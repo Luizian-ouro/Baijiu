@@ -35,7 +35,9 @@ for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
 	set -- $p
 	checkout "$@"
 	dir=$SRC/$1 ours=$SRC/$1/.git/lsw.diff	# the patches that this script has applied
-	if git -C "$dir" diff | cmp -s - "$ours" || git -C "$dir" diff --quiet || [ "$force" = -f ]; then
+	if git -C "$dir" diff HEAD 2>/dev/null | cmp -s - "$ours" || git -C "$dir" diff --quiet HEAD 2>/dev/null ||
+	   ! git -C "$dir" rev-parse -q --verify HEAD >/dev/null || [ "$force" = -f ]; then
+		git -C "$dir" reset -q --hard	# also deletes the files that patches have added
 		git -C "$dir" checkout -q -f "$3"
 	else
 		echo "$dir has local changes; use -f to discard them" >&2
@@ -45,9 +47,9 @@ for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
 	for p in "$top/patches/$1"/*.patch; do
 		[ -f "$p" ] || continue
 		echo "applying ${p##*/}"
-		git -C "$dir" apply "$p"
+		git -C "$dir" apply --index "$p"
 	done
-	git -C "$dir" diff > "$ours"
+	git -C "$dir" diff HEAD > "$ours"
 done
 
 checkout kmdf "$KMDF_URL" "$KMDF_REV"	# scripts/build-kmdf.sh makes a copy

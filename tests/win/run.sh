@@ -44,7 +44,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp syscalls win7 driver registry wdf filter hardware d3d8 d3d9 d3d11 d3d12}
+tests=${*:-exec console sync iocp syscalls win7 driver registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp}
 for t in $tests; do
 	case $t in
 	exec)
@@ -95,7 +95,7 @@ for t in $tests; do
 		check "filter64 with a 32-bit driver" 0 "0 failures" "$bin/filter64.exe" 32
 		;;
 	*)
-		if [[ $t == d3d* ]] && [ -z "$have_desktop" ]; then
+		if [[ $t == d3d* || $t == dcomp ]] && [ -z "$have_desktop" ]; then
 			desktop
 			have_desktop=1
 		fi

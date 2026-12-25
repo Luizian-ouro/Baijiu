@@ -5,7 +5,7 @@ without a graphics card and without hardware virtualization, so:
 
 * the module has only ever run in QEMU, with software emulation of the processor,
 * Direct3D has only been tested with Mesa's software renderer (lavapipe),
-* **no game, and no real GPU, has been tested.**
+* **no real GPU has been tested, and only a few 3D programs, see below.**
 
 | Part | State | Tested |
 |------|-------|--------|
@@ -16,6 +16,7 @@ without a graphics card and without hardware virtualization, so:
 | Direct3D 11 | works | own test, 6.8, 7.0 |
 | Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |
 | Direct3D 8, 9, 10 | works | own tests, 7.0 |
+| DirectComposition | swap chains that a program moves, scales, clips and stacks in its windows; all of them opaque. No rotation, effects or animations over time, no surfaces to draw to (`CreateSurface`) | own test, 32-bit and 64-bit, on 7.0, with the X11 driver. With Wayland one visual should work, **not tested** |
 | Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
 | Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, and ViGEmBus 1.22 (64-bit), on 7.0 |
 | Plug and play drivers, installing drivers | works for devices without hardware | own bus driver with devices behind it, installed from `.inf` files, and ViGEmBus with its own installer, on 7.0 |
@@ -32,6 +33,11 @@ With the module, on Linux 7.0: 7-Zip (32-bit and 64-bit), SQLite, ripgrep, Pytho
 PowerShell 7.4 (.NET 8), PuTTY and Notepad++. LibreHardwareMonitor starts and shows its
 window; whether it shows the right values can only be seen on a real machine, because the
 virtual one has no sensors.
+
+3D programs, without the module and with the software renderer: the examples of Dear ImGui for Direct3D 9
+and 11 (32-bit), a project in Godot 4.5.1 with its Direct3D 12 renderer, which presents through DirectComposition
+(32-bit and 64-bit), and Daggerfall Unity (Unity 2019.4, Direct3D 11, 64-bit) up to its setup menu, because
+the data of the game was not there.
 
 ViGEmBus, the driver behind most programs that emulate a game controller, installs with its
 own setup program. Its Xbox 360 controllers reach programs through XInput and DirectInput, its

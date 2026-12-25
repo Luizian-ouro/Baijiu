@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+/* DirectComposition: swap chains without a window, shown as visuals of one. The pixels are read from
+ * the screen, so nothing else may cover the window.
+ * This is C++ because the header of mingw-w64 cannot be used from C. */
+#include "wintest.h"
+#include <d3d11_1.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <dcomp.h>
+
+#define RED     RGB(255, 0, 0)
+#define GREEN   RGB(0, 255, 0)
+#define BLUE    RGB(0, 0, 255)
+#define YELLOW  RGB(255, 255, 0)
+#define WHITE   RGB(255, 255, 255)
+#define BACK    RGB(64, 0, 64)
+
+static HWND window;
+static ID3D11Device *d3d;
+static ID3D11DeviceContext1 *context;
+static IDXGIFactory2 *factory;
+static IDCompositionDevice *dcomp;
+static IDCompositionTarget *target;
+
+static void pump(void)
+{
+	MSG msg;
+
+	while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+		DispatchMessageW(&msg);
+}
+
+static COLORREF pixel(int x, int y)
+{
+	POINT pt = { x, y };
+	HDC dc = GetDC(NULL);
+	COLORREF color;
+
+	ClientToScreen(window, &pt);
+	color = GetPixel(dc, pt.x, pt.y);
+	ReleaseDC(NULL, dc);
+	return color;
+}
+
+/* What is presented or committed appears some time later. */
+static void expect_at(int line, int x, int y, COLORREF color)
+{
+	double end = seconds() + 10;
+	COLORREF is;
+
+	do {
+		pump();
+		is = pixel(x, y);
+		if (is == color)
+			break;
+		Sleep(10);
+	} while (seconds() < end);
+	CHECK(is == color, "line %d: (%d,%d) is %06lx, not %06lx", line, x, y, is, color);
+}
+#define EXPECT(x, y, color) expect_at(__LINE__, x, y, color)
+
+static void commit(void)
+{
+	HRESULT hr = dcomp->Commit();
+
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = dcomp->WaitForCommitCompletion();
+	CHECK(hr == S_OK, "%#lx", hr);
+}
+
+static void fill_desc(DXGI_SWAP_CHAIN_DESC1 *desc, UINT width, UINT height)
+{
+	memset(desc, 0, sizeof(*desc));
+	desc->Width = width;
+	desc->Height = height;
+	desc->Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+	desc->SampleDesc.Count = 1;
+	desc->BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	desc->BufferCount = 2;
+	desc->Scaling = DXGI_SCALING_STRETCH;
+	desc->SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+	desc->AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+}
+
+static IDXGISwapChain1 *create_swapchain(IUnknown *device, UINT width, UINT height)
+{
+	IDXGISwapChain1 *swapchain = NULL;
+	DXGI_SWAP_CHAIN_DESC1 desc;
+	HRESULT hr;
+
+	fill_desc(&desc, width, height);
+	hr = factory->CreateSwapChainForComposition(device, &desc, NULL, &swapchain);
+	CHECK(hr == S_OK, "%#lx", hr);
+	return swapchain;
+}
+
+/* The upper left quarter gets the color, the others white, blue and yellow. */
+static void present(IDXGISwapChain1 *swapchain, COLORREF color)
+{
+	static const float white[4] = { 1, 1, 1, 1 }, blue[4] = { 0, 0, 1, 1 }, yellow[4] = { 1, 1, 0, 1 };
+	float first[4] = { GetRValue(color) / 255.0f, GetGValue(color) / 255.0f, GetBValue(color) / 255.0f, 1 };
+	ID3D11RenderTargetView *view = NULL;
+	ID3D11Texture2D *texture = NULL;
+	DXGI_SWAP_CHAIN_DESC1 desc;
+	D3D11_RECT rect;
+	HRESULT hr;
+
+	swapchain->GetDesc1(&desc);
+	hr = swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&texture);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!texture)
+		return;
+	hr = d3d->CreateRenderTargetView(texture, NULL, &view);
+	CHECK(hr == S_OK, "%#lx", hr);
+	context->ClearRenderTargetView(view, first);
+	SetRect(&rect, desc.Width / 2, 0, desc.Width, desc.Height / 2);
+	context->ClearView(view, white, &rect, 1);
+	SetRect(&rect, 0, desc.Height / 2, desc.Width / 2, desc.Height);
+	context->ClearView(view, blue, &rect, 1);
+	SetRect(&rect, desc.Width / 2, desc.Height / 2, desc.Width, desc.Height);
+	context->ClearView(view, yellow, &rect, 1);
+	view->Release();
+	texture->Release();
+	hr = swapchain->Present(0, 0);
+	CHECK(hr == S_OK, "%#lx", hr);
+}
+
+/* A content of this size at this place is shown, with nothing around it. */
+static void expect_content_at(int line, int x, int y, int width, int height, COLORREF color)
+{
+	expect_at(line, x + 1, y + 1, color);
+	expect_at(line, x + width / 2 - 2, y + height / 2 - 2, color);
+	expect_at(line, x + width / 2 + 1, y + 1, WHITE);
+	expect_at(line, x + 1, y + height / 2 + 1, BLUE);
+	expect_at(line, x + width - 2, y + height - 2, YELLOW);
+	expect_at(line, x - 2, y + height / 2, BACK);
+	expect_at(line, x + width + 1, y + height / 2, BACK);
+	expect_at(line, x + width / 2, y - 2, BACK);
+	expect_at(line, x + width / 2, y + height + 1, BACK);
+}
+#define EXPECT_CONTENT(x, y, w, h, color) expect_content_at(__LINE__, x, y, w, h, color)
+
+static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+	return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+static void test_devices(void)
+{
+	IDCompositionTarget *second = NULL;
+	ID3D11DeviceContext *immediate = NULL;
+	IDXGIDevice *dxgi = NULL;
+	BOOL valid = FALSE;
+	WNDCLASSW cls = {};
+	HWND desktop;
+	HRESULT hr;
+
+	cls.lpfnWndProc = window_proc;
+	cls.lpszClassName = L"lsw dcomp";
+	cls.hbrBackground = CreateSolidBrush(BACK);
+	RegisterClassW(&cls);
+	window = CreateWindowExW(WS_EX_TOPMOST, L"lsw dcomp", L"lsw dcomp", WS_POPUP | WS_VISIBLE,
+				 40, 40, 500, 400, NULL, NULL, NULL, NULL);
+	CHECK(window != NULL);
+	UpdateWindow(window);
+
+	hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+			       D3D11_SDK_VERSION, &d3d, NULL, &immediate);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!d3d)
+		return;
+	hr = immediate->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&context);
+	CHECK(hr == S_OK, "%#lx", hr);
+	immediate->Release();
+	hr = CreateDXGIFactory1(__uuidof(IDXGIFactory2), (void **)&factory);
+	CHECK(hr == S_OK, "%#lx", hr);
+
+	hr = d3d->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = DCompositionCreateDevice(dxgi, __uuidof(IDCompositionDevice), (void **)&dcomp);
+	CHECK(hr == S_OK, "%#lx", hr);
+	dxgi->Release();
+	if (!dcomp)
+		return;
+	hr = dcomp->CheckDeviceState(&valid);
+	CHECK(hr == S_OK && valid, "%#lx", hr);
+
+	desktop = GetDesktopWindow();
+	hr = dcomp->CreateTargetForHwnd(NULL, TRUE, &second);
+	CHECK(hr == E_INVALIDARG, "%#lx", hr);
+	hr = dcomp->CreateTargetForHwnd(desktop, TRUE, &second);
+	CHECK(FAILED(hr), "%#lx", hr);
+
+	/* one above the child windows and one below them */
+	hr = dcomp->CreateTargetForHwnd(window, TRUE, &target);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = dcomp->CreateTargetForHwnd(window, TRUE, &second);
+	CHECK(hr == (HRESULT)0x88980800, "%#lx", hr);
+	hr = dcomp->CreateTargetForHwnd(window, FALSE, &second);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (second)
+		second->Release();
+}
+
+static void test_swapchain(void)
+{
+	IDXGISwapChain1 *swapchain = NULL;
+	DXGI_SWAP_CHAIN_DESC1 desc;
+	HWND hwnd = NULL;
+	HRESULT hr;
+
+	fill_desc(&desc, 0, 0);
+	hr = factory->CreateSwapChainForComposition(d3d, &desc, NULL, &swapchain);
+	CHECK(hr == DXGI_ERROR_INVALID_CALL, "%#lx", hr);
+	fill_desc(&desc, 64, 64);
+	desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+	hr = factory->CreateSwapChainForComposition(d3d, &desc, NULL, &swapchain);
+	CHECK(hr == DXGI_ERROR_INVALID_CALL, "%#lx", hr);
+	fill_desc(&desc, 64, 64);
+	desc.Scaling = DXGI_SCALING_NONE;
+	hr = factory->CreateSwapChainForComposition(d3d, &desc, NULL, &swapchain);
+	CHECK(hr == DXGI_ERROR_INVALID_CALL, "%#lx", hr);
+
+	swapchain = create_swapchain(d3d, 64, 48);
+	if (!swapchain)
+		return;
+	hr = swapchain->GetDesc1(&desc);
+	CHECK(hr == S_OK, "%#lx", hr);
+	CHECK(desc.Width == 64 && desc.Height == 48, "%ux%u", desc.Width, desc.Height);
+	hr = swapchain->GetHwnd(&hwnd);
+	CHECK(hr == DXGI_ERROR_INVALID_CALL, "%#lx", hr);
+	/* not shown anywhere */
+	present(swapchain, RED);
+	present(swapchain, RED);
+	swapchain->Release();
+}
+
+static void test_one(void)
+{
+	D2D_MATRIX_3X2_F matrix = {};
+	IDCompositionVisual *visual = NULL;
+	IDXGISwapChain1 *swapchain = create_swapchain(d3d, 100, 80);
+	D2D_RECT_F clip = { 10, 10, 90, 60 };
+	HRESULT hr;
+
+	if (!swapchain)
+		return;
+	present(swapchain, RED);
+	hr = dcomp->CreateVisual(&visual);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = visual->SetContent(swapchain);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = visual->SetOffsetX(20.0f);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = visual->SetOffsetY(30.0f);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = target->SetRoot(visual);
+	CHECK(hr == S_OK, "%#lx", hr);
+
+	/* nothing happens before the commit */
+	Sleep(200);
+	EXPECT(30, 40, BACK);
+	commit();
+	EXPECT_CONTENT(20, 30, 100, 80, RED);
+	/* a frame that is presented later appears without a commit */
+	present(swapchain, GREEN);
+	EXPECT_CONTENT(20, 30, 100, 80, GREEN);
+
+	/* what was presented before moves along */
+	visual->SetOffsetX(200.0f);
+	Sleep(100);
+	EXPECT_CONTENT(20, 30, 100, 80, GREEN);
+	commit();
+	EXPECT_CONTENT(200, 30, 100, 80, GREEN);
+	EXPECT(30, 40, BACK);
+
+	/* twice as wide, one and a half times as high */
+	matrix._11 = 2.0f;
+	matrix._22 = 1.5f;
+	hr = visual->SetTransform(matrix);
+	CHECK(hr == S_OK, "%#lx", hr);
+	commit();
+	EXPECT_CONTENT(200, 30, 200, 120, GREEN);
+	present(swapchain, RED);
+	EXPECT_CONTENT(200, 30, 200, 120, RED);
+
+	/* the offset is applied after the transform, the clip is in front of both */
+	hr = visual->SetClip(clip);
+	CHECK(hr == S_OK, "%#lx", hr);
+	commit();
+	EXPECT(222, 47, RED);
+	EXPECT(217, 47, BACK);
+	EXPECT(222, 43, BACK);
+	EXPECT(377, 118, YELLOW);
+	EXPECT(383, 118, BACK);
+	EXPECT(377, 122, BACK);
+	hr = visual->SetClip((IDCompositionClip *)NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = visual->SetTransform((IDCompositionTransform *)NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	commit();
+	EXPECT_CONTENT(200, 30, 100, 80, RED);
+
+	/* painting the window doesn't change the visual */
+	InvalidateRect(window, NULL, TRUE);
+	pump();
+	Sleep(200);
+	EXPECT_CONTENT(200, 30, 100, 80, RED);
+	SetWindowPos(window, NULL, 60, 50, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+	EXPECT_CONTENT(200, 30, 100, 80, RED);
+	SetWindowPos(window, NULL, 40, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+	EXPECT_CONTENT(200, 30, 100, 80, RED);
+
+	hr = swapchain->ResizeBuffers(0, 160, 120, DXGI_FORMAT_UNKNOWN, 0);
+	CHECK(hr == S_OK, "%#lx", hr);
+	present(swapchain, GREEN);
+	EXPECT_CONTENT(200, 30, 160, 120, GREEN);
+	present(swapchain, RED);
+	EXPECT_CONTENT(200, 30, 160, 120, RED);
+
+	/* nothing is shown without content, and what is presented meanwhile appears later */
+	hr = visual->SetContent(NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	commit();
+	EXPECT(210, 40, BACK);
+	present(swapchain, GREEN);
+	Sleep(200);
+	EXPECT(210, 40, BACK);
+	hr = visual->SetContent(swapchain);
+	CHECK(hr == S_OK, "%#lx", hr);
+	commit();
+	EXPECT_CONTENT(200, 30, 160, 120, GREEN);
+
+	hr = target->SetRoot(NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	commit();
+	EXPECT(210, 40, BACK);
+	visual->Release();
+	swapchain->Release();
+}
+
+static void test_tree(void)
+{
+	IDCompositionVisual *root = NULL, *visual[3] = {};
+	IDXGISwapChain1 *swapchain[3];
+	static const COLORREF colors[3] = { RED, GREEN, RGB(0, 255, 255) };
+	IDCompositionTranslateTransform *translate = NULL;
+	IDCompositionScaleTransform *scale = NULL;
+	IDCompositionTransform *group = NULL, *both[2];
+	IDCompositionRectangleClip *clip = NULL;
+	HRESULT hr;
+	int i;
+
+	hr = dcomp->CreateVisual(&root);
+	CHECK(hr == S_OK, "%#lx", hr);
+	root->SetOffsetX(10.0f);
+	root->SetOffsetY(10.0f);
+	for (i = 0; i < 3; i++) {
+		swapchain[i] = create_swapchain(d3d, 120, 120);
+		if (!swapchain[i])
+			return;
+		dcomp->CreateVisual(&visual[i]);
+		visual[i]->SetContent(swapchain[i]);
+		visual[i]->SetOffsetX(i * 30.0f);
+		visual[i]->SetOffsetY(i * 30.0f);
+	}
+	/* with no reference: TRUE puts it below all others, FALSE above them */
+	hr = root->AddVisual(visual[1], FALSE, NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = root->AddVisual(visual[2], FALSE, NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = root->AddVisual(visual[0], TRUE, NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = root->AddVisual(visual[0], TRUE, NULL);
+	CHECK(FAILED(hr), "%#lx", hr);
+	hr = visual[0]->AddVisual(root, TRUE, NULL);
+	CHECK(FAILED(hr), "%#lx", hr);
+	hr = target->SetRoot(root);
+	CHECK(hr == S_OK, "%#lx", hr);
+	commit();
+	for (i = 0; i < 3; i++)
+		present(swapchain[i], colors[i]);
+	EXPECT(15, 15, colors[0]);
+	EXPECT(45, 45, colors[1]);
+	EXPECT(75, 75, colors[2]);
+	/* also when the lowest one is the last that is drawn */
+	present(swapchain[0], BLUE);
+	EXPECT(15, 15, BLUE);
+	EXPECT(45, 45, colors[1]);
+	EXPECT(75, 75, colors[2]);
+	present(swapchain[0], colors[0]);
+	EXPECT(15, 15, colors[0]);
+	EXPECT(45, 45, colors[1]);
+
+	/* move the lowest one to the middle */
+	hr = root->RemoveVisual(visual[0]);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = root->RemoveVisual(visual[0]);
+	CHECK(FAILED(hr), "%#lx", hr);
+	hr = root->AddVisual(visual[0], TRUE, visual[1]);
+	CHECK(hr == S_OK, "%#lx", hr);
+	commit();
+	EXPECT(45, 45, colors[0]);
+	EXPECT(165, 15 + 45, BACK);
+	EXPECT(135, 45, WHITE);
+	EXPECT(75, 75, colors[2]);
+
+	/* a child is in front of the content of its parent, and moves with it */
+	hr = root->RemoveAllVisuals();
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = root->AddVisual(visual[0], FALSE, NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = visual[0]->AddVisual(visual[1], FALSE, NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = dcomp->CreateTranslateTransform(&translate);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = dcomp->CreateScaleTransform(&scale);
+	CHECK(hr == S_OK, "%#lx", hr);
+	translate->SetOffsetX(50.0f);
+	scale->SetScaleX(2.0f);
+	scale->SetScaleY(2.0f);
+	both[0] = translate;
+	both[1] = scale;
+	hr = dcomp->CreateTransformGroup(both, 2, &group);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = visual[0]->SetTransform(group);
+	CHECK(hr == S_OK, "%#lx", hr);
+	commit();
+	EXPECT(105, 15, BACK);
+	EXPECT(115, 15, colors[0]);
+	EXPECT(165, 65, colors[0]);
+	EXPECT(175, 75, colors[1]);
+	EXPECT(405, 305, YELLOW);
+	EXPECT(415, 305, BACK);
+	/* the third one is not part of the tree any more */
+	EXPECT(75, 75, BACK);
+
+	/* a clip applies to the children too; changing a shared object takes effect with the commit */
+	hr = dcomp->CreateRectangleClip(&clip);
+	CHECK(hr == S_OK, "%#lx", hr);
+	clip->SetLeft(120.0f);
+	clip->SetTop(0.0f);
+	clip->SetRight(190.0f);
+	clip->SetBottom(100.0f);
+	hr = root->SetClip(clip);
+	CHECK(hr == S_OK, "%#lx", hr);
+	translate->SetOffsetX(40.0f);
+	commit();
+	EXPECT(125, 15, BACK);
+	EXPECT(135, 15, colors[0]);
+	EXPECT(155, 75, colors[1]);
+	EXPECT(195, 75, colors[1]);
+	EXPECT(205, 75, BACK);
+	EXPECT(155, 115, BACK);
+
+	/* everything disappears with the target */
+	target->Release();
+	EXPECT(155, 75, BACK);
+	hr = dcomp->CreateTargetForHwnd(window, TRUE, &target);
+	CHECK(hr == S_OK, "%#lx", hr);
+
+	group->Release();
+	scale->Release();
+	translate->Release();
+	clip->Release();
+	for (i = 0; i < 3; i++) {
+		visual[i]->Release();
+		swapchain[i]->Release();
+	}
+	root->Release();
+	commit();
+}
+
+/* The contents of one target are in front of the child windows, those of the other one behind them. */
+static void test_children(void)
+{
+	IDCompositionTarget *behind = NULL;
+	IDCompositionVisual *visual[2] = {};
+	IDXGISwapChain1 *swapchain[2] = {};
+	HWND child;
+	HRESULT hr;
+	int i;
+
+	child = CreateWindowExW(0, L"static", L"", WS_CHILD | WS_VISIBLE | SS_WHITERECT, 50, 50, 100, 100,
+				window, NULL, NULL, NULL);
+	CHECK(child != NULL);
+	EXPECT(60, 60, WHITE);
+
+	hr = dcomp->CreateTargetForHwnd(window, FALSE, &behind);
+	CHECK(hr == S_OK, "%#lx", hr);
+	for (i = 0; i < 2; i++) {
+		swapchain[i] = create_swapchain(d3d, 100, 100);
+		if (!swapchain[i])
+			return;
+		present(swapchain[i], i ? GREEN : RED);
+		dcomp->CreateVisual(&visual[i]);
+		visual[i]->SetContent(swapchain[i]);
+		visual[i]->SetOffsetX(i ? 100.0f : 20.0f);
+		visual[i]->SetOffsetY(i ? 100.0f : 20.0f);
+	}
+	behind->SetRoot(visual[0]);
+	commit();
+	EXPECT(30, 30, RED);
+	EXPECT(60, 60, WHITE);
+	target->SetRoot(visual[1]);
+	commit();
+	EXPECT(30, 30, RED);
+	EXPECT(60, 60, WHITE);
+	EXPECT(110, 110, GREEN);
+	EXPECT(170, 110, WHITE);
+
+	InvalidateRect(child, NULL, TRUE);
+	pump();
+	Sleep(200);
+	EXPECT(60, 60, WHITE);
+	EXPECT(110, 110, GREEN);
+	present(swapchain[0], BLUE);
+	EXPECT(30, 30, BLUE);
+	EXPECT(60, 60, WHITE);
+	EXPECT(110, 110, GREEN);
+
+	DestroyWindow(child);
+	EXPECT(60, 60, BLUE);
+	EXPECT(110, 110, GREEN);
+	EXPECT(145, 60, BACK);
+
+	behind->Release();
+	EXPECT(30, 30, BACK);
+	EXPECT(110, 110, GREEN);
+	target->SetRoot(NULL);
+	commit();
+	EXPECT(110, 110, BACK);
+	for (i = 0; i < 2; i++) {
+		visual[i]->Release();
+		swapchain[i]->Release();
+	}
+}
+
+/* the same swap chains for Direct3D 12 */
+static void test_d3d12(void)
+{
+	typedef HRESULT (WINAPI *create_t)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
+	create_t create = (create_t)(void *)GetProcAddress(LoadLibraryW(L"d3d12.dll"), "D3D12CreateDevice");
+	static const float clear[4] = { 0, 1, 0, 1 };
+	D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
+	D3D12_COMMAND_QUEUE_DESC queue_desc = {};
+	D3D12_CPU_DESCRIPTOR_HANDLE handle;
+	D3D12_RESOURCE_BARRIER barrier = {};
+	ID3D12GraphicsCommandList *list = NULL;
+	ID3D12CommandAllocator *allocator = NULL;
+	IDCompositionVisual *visual = NULL;
+	ID3D12DescriptorHeap *heap = NULL;
+	IDXGISwapChain1 *swapchain = NULL;
+	ID3D12CommandQueue *queue = NULL;
+	ID3D12Resource *buffer = NULL;
+	ID3D12Device *device = NULL;
+	ID3D12Fence *fence = NULL;
+	HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+	HRESULT hr;
+
+	CHECK(create != NULL);
+	hr = create ? create(NULL, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&device) : E_FAIL;
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!device)
+		return;
+	hr = device->CreateCommandQueue(&queue_desc, __uuidof(ID3D12CommandQueue), (void **)&queue);
+	CHECK(hr == S_OK, "%#lx", hr);
+	swapchain = create_swapchain(queue, 90, 70);
+	if (!swapchain)
+		return;
+
+	heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	heap_desc.NumDescriptors = 1;
+	device->CreateDescriptorHeap(&heap_desc, __uuidof(ID3D12DescriptorHeap), (void **)&heap);
+	handle = heap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+				       (void **)&allocator);
+	device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL,
+				  __uuidof(ID3D12GraphicsCommandList), (void **)&list);
+	device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fence);
+	hr = swapchain->GetBuffer(0, __uuidof(ID3D12Resource), (void **)&buffer);
+	CHECK(hr == S_OK, "%#lx", hr);
+	device->CreateRenderTargetView(buffer, NULL, handle);
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition.pResource = buffer;
+	barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+	barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+	list->ResourceBarrier(1, &barrier);
+	list->ClearRenderTargetView(handle, clear, 0, NULL);
+	barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+	barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+	list->ResourceBarrier(1, &barrier);
+	hr = list->Close();
+	CHECK(hr == S_OK, "%#lx", hr);
+
+	dcomp->CreateVisual(&visual);
+	visual->SetContent(swapchain);
+	visual->SetOffsetX(33.0f);
+	visual->SetOffsetY(44.0f);
+	target->SetRoot(visual);
+	commit();
+
+	queue->ExecuteCommandLists(1, (ID3D12CommandList **)&list);
+	hr = swapchain->Present(0, 0);
+	CHECK(hr == S_OK, "%#lx", hr);
+	queue->Signal(fence, 1);
+	fence->SetEventOnCompletion(1, event);
+	CHECK(WaitForSingleObject(event, 60000) == WAIT_OBJECT_0);
+	EXPECT(34, 45, GREEN);
+	EXPECT(31, 45, BACK);
+	EXPECT(34, 42, BACK);
+	EXPECT(121, 112, GREEN);
+	EXPECT(124, 112, BACK);
+	EXPECT(121, 115, BACK);
+
+	target->SetRoot(NULL);
+	commit();
+	EXPECT(34, 45, BACK);
+	visual->Release();
+	buffer->Release();
+	swapchain->Release();
+	list->Release();
+	allocator->Release();
+	heap->Release();
+	fence->Release();
+	queue->Release();
+	device->Release();
+}
+
+int main(void)
+{
+	RUN(test_devices);
+	if (!d3d || !dcomp || !target)
+		return finish("dcomp") + 1;
+	RUN(test_swapchain);
+	RUN(test_one);
+	RUN(test_tree);
+	RUN(test_children);
+	RUN(test_d3d12);
+	target->Release();
+	dcomp->Release();
+	DestroyWindow(window);
+	return finish("dcomp");
+}

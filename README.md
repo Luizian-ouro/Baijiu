@@ -43,7 +43,7 @@ Proton runs; not every Windows program is among that.
 sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoconf \
   gcc-mingw-w64 g++-mingw-w64 meson ninja-build glslang-tools git curl \
   libx11-dev libxext-dev libxrandr-dev libxi-dev libxcursor-dev libxfixes-dev \
-  libxinerama-dev libxcomposite-dev libxxf86vm-dev libwayland-dev libxkbcommon-dev \
+  libxinerama-dev libxcomposite-dev libxdamage-dev libxxf86vm-dev libwayland-dev libxkbcommon-dev \
   libvulkan-dev libgl-dev libegl-dev libfreetype-dev libfontconfig-dev libpulse-dev \
   libasound2-dev libgnutls28-dev libdbus-1-dev libudev-dev libusb-1.0-0-dev libsdl2-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libcups2-dev libunwind-dev
