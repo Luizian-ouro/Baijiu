@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Tests for what /dev/lsw adds to the ntsync ABI, and above all for the
+ * interplay of lock-free user-space operations with the kernel's.
+ */
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/ucontext.h>
+#include <sys/wait.h>
+
+#include "../../lib/lsw_client.h"
+#include "upstream/kselftest_harness.h"
+
+#define MS 1000000ull
+
+static struct lsw_dev dev;	/* also the name of the fixture */
+
+static void sleep_ms(int ms)
+{
+	usleep(ms * 1000);
+}
+
+static uint64_t in_ms(int ms)
+{
+	return lsw_now() + ms * MS;
+}
+
+/* Run fn(arg) in a thread; the thread's result ends up in the struct. */
+struct job {
+	pthread_t thread;
+	struct lsw_handle *objs[4];
+	int n, all, alertable;
+	uint32_t owner;
+	uint64_t timeout;
+	struct lsw_handle *alert;
+	uint32_t dead_index;
+	volatile int done;
+	int ret;
+	struct lsw_packet pkts[8];
+};
+
+static void *wait_fn(void *arg)
+{
+	struct job *j = arg;
+
+	j->ret = lsw_wait_objs(&dev, j->objs, j->n, j->all, j->owner, j->timeout,
+			       j->alert, &j->dead_index);
+	__atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void *remove_fn(void *arg)
+{
+	struct job *j = arg;
+
+	j->ret = lsw_remove(j->objs[0], j->pkts, j->n, j->timeout, j->alert);
+	__atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static int kernel_owned(struct lsw_handle *h)
+{
+	return !!(lsw_load(h->slot) & LSW_STATE_KERNEL);
+}
+
+FIXTURE(dev) { int unused; };
+
+FIXTURE_SETUP(dev)
+{
+	ASSERT_EQ(0, lsw_open_dev(&dev, "/dev/lsw"));
+	ASSERT_NE(NULL, dev.arena);
+}
+
+FIXTURE_TEARDOWN(dev)
+{
+	lsw_close_dev(&dev);
+}
+
+/* ---- fast path ---------------------------------------------------- */
+
+/* What user space does to the word is what the kernel sees, and vice versa. */
+TEST_F(dev, state_is_shared)
+{
+	struct ntsync_mutex_args margs;
+	struct ntsync_event_args eargs;
+	struct ntsync_sem_args sargs;
+	struct lsw_handle e, s, m;
+	uint32_t prev;
+
+	ASSERT_EQ(0, lsw_event(&dev, &e, 0, 0));
+	ASSERT_EQ(0, lsw_sem(&dev, &s, 2, 5));
+	ASSERT_EQ(0, lsw_mutex(&dev, &m, 0, 0));
+	ASSERT_NE(NULL, e.slot);
+	ASSERT_NE(NULL, s.slot);
+	ASSERT_NE(NULL, m.slot);
+	EXPECT_EQ(LSW_OBJ_EVENT, e.type);
+	EXPECT_EQ(LSW_OBJ_SEM, s.type);
+	EXPECT_EQ(5, s.max);
+	EXPECT_EQ(LSW_OBJ_MUTEX, m.type);
+
+	EXPECT_EQ(LSW_DONE, lsw_fast_event(e.slot, 1, &prev));
+	EXPECT_EQ(0, prev);
+	EXPECT_EQ(0, ioctl(e.fd, NTSYNC_IOC_EVENT_READ, &eargs));
+	EXPECT_EQ(1, eargs.signaled);
+	EXPECT_EQ(0, ioctl(e.fd, NTSYNC_IOC_EVENT_RESET, &prev));
+	EXPECT_EQ(1, prev);
+	EXPECT_EQ(LSW_BUSY, lsw_fast_acquire(e.slot, e.type, e.manual, 1));
+
+	EXPECT_EQ(LSW_DONE, lsw_fast_sem_release(s.slot, s.max, 3, &prev));
+	EXPECT_EQ(2, prev);
+	EXPECT_EQ(LSW_LIMIT, lsw_fast_sem_release(s.slot, s.max, 1, &prev));
+	EXPECT_EQ(LSW_LIMIT, lsw_fast_sem_release(s.slot, s.max, ~0u, &prev));
+	EXPECT_EQ(LSW_DONE, lsw_fast_acquire(s.slot, s.type, 0, 1));
+	EXPECT_EQ(0, ioctl(s.fd, NTSYNC_IOC_SEM_READ, &sargs));
+	EXPECT_EQ(4, sargs.count);
+
+	EXPECT_EQ(LSW_DONE, lsw_fast_acquire(m.slot, m.type, 0, 77));
+	EXPECT_EQ(LSW_DONE, lsw_fast_acquire(m.slot, m.type, 0, 77));
+	EXPECT_EQ(LSW_BUSY, lsw_fast_acquire(m.slot, m.type, 0, 78));
+	EXPECT_EQ(0, ioctl(m.fd, NTSYNC_IOC_MUTEX_READ, &margs));
+	EXPECT_EQ(77, margs.owner);
+	EXPECT_EQ(2, margs.count);
+	EXPECT_EQ(LSW_NOT_OWNER, lsw_fast_mutex_release(m.slot, 78, &prev));
+	margs.owner = 77;
+	EXPECT_EQ(0, ioctl(m.fd, NTSYNC_IOC_MUTEX_UNLOCK, &margs));
+	EXPECT_EQ(2, margs.count);
+	EXPECT_EQ(LSW_DONE, lsw_fast_mutex_release(m.slot, 77, &prev));
+	EXPECT_EQ(1, prev);
+	EXPECT_EQ(LSW_DONE, lsw_fast_acquire(m.slot, m.type, 0, 78));
+
+	close(e.fd);
+	close(s.fd);
+	close(m.fd);
+}
+
+/* While somebody waits the word belongs to the kernel, and only then. */
+TEST_F(dev, ownership_follows_waiters)
+{
+	struct lsw_handle a, b;
+	struct job j = { .n = 2, .owner = 1, .timeout = ~0ull };
+	int all;
+
+	for (all = 0; all < 2; all++) {
+		ASSERT_EQ(0, lsw_event(&dev, &a, 0, 0));
+		ASSERT_EQ(0, lsw_event(&dev, &b, 0, 0));
+		j.objs[0] = &a;
+		j.objs[1] = &b;
+		j.all = all;
+		j.done = 0;
+		EXPECT_EQ(0, kernel_owned(&a));
+		pthread_create(&j.thread, NULL, wait_fn, &j);
+		while (!kernel_owned(&a) || !kernel_owned(&b))
+			sched_yield();
+		sleep_ms(20);
+		EXPECT_EQ(0, j.done);
+		EXPECT_EQ(0, lsw_set_event(&b));
+		if (all) {
+			sleep_ms(20);
+			EXPECT_EQ(0, j.done);
+			/* b stays signaled and kernel owned until a follows */
+			EXPECT_EQ(1, kernel_owned(&b));
+			EXPECT_EQ(0, lsw_set_event(&a));
+		}
+		pthread_join(j.thread, NULL);
+		EXPECT_EQ(all ? 0 : 1, j.ret);
+		EXPECT_EQ(0, lsw_load(a.slot));
+		EXPECT_EQ(0, lsw_load(b.slot));
+		close(a.fd);
+		close(b.fd);
+	}
+}
+
+TEST_F(dev, abandoned_mutex)
+{
+	struct ntsync_mutex_args margs;
+	struct lsw_handle m;
+	uint32_t owner = 5, dead = ~0u;
+	struct lsw_handle *objs[1] = { &m };
+
+	ASSERT_EQ(0, lsw_mutex(&dev, &m, 0, 0));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &m, 5, 0));
+	EXPECT_EQ(0, ioctl(m.fd, NTSYNC_IOC_MUTEX_KILL, &owner));
+	/* no fast path for abandoned mutexes */
+	EXPECT_EQ(LSW_SLOW, lsw_fast_acquire(m.slot, m.type, 0, 6));
+	EXPECT_EQ(-1, ioctl(m.fd, NTSYNC_IOC_MUTEX_READ, &margs));
+	EXPECT_EQ(EOWNERDEAD, errno);
+	EXPECT_EQ(-EOWNERDEAD, lsw_wait_objs(&dev, objs, 1, 0, 6, 0, NULL, &dead));
+	EXPECT_EQ(0, dead);
+	/* acquired all the same, and no longer abandoned */
+	EXPECT_EQ(1, lsw_release_mutex(&m, 6));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &m, 7, 0));
+	close(m.fd);
+}
+
+/* Owner ids that do not fit the shared word must still work. */
+TEST_F(dev, large_owner)
+{
+	struct ntsync_mutex_args margs;
+	struct lsw_handle m;
+
+	ASSERT_EQ(0, lsw_mutex(&dev, &m, 0, 0));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &m, 0xfffffff0, 0));
+	EXPECT_EQ(1, kernel_owned(&m));
+	EXPECT_EQ(0, ioctl(m.fd, NTSYNC_IOC_MUTEX_READ, &margs));
+	EXPECT_EQ(0xfffffff0, margs.owner);
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &m, 0x3ffffff0, 0));
+	EXPECT_EQ(1, lsw_release_mutex(&m, 0xfffffff0));
+	EXPECT_EQ(0, kernel_owned(&m));
+	close(m.fd);
+}
+
+/* Slots are recycled; a new object must not inherit the old one's state. */
+TEST_F(dev, slot_reuse)
+{
+	struct lsw_handle h[200];
+	int i, round;
+
+	for (round = 0; round < 20; round++) {
+		for (i = 0; i < 200; i++) {
+			ASSERT_EQ(0, lsw_event(&dev, &h[i], 1, i & 1));
+			ASSERT_NE(NULL, h[i].slot);
+			EXPECT_EQ(i & 1, lsw_load(h[i].slot));
+		}
+		for (i = 0; i < 200; i++) {
+			lsw_set_event(&h[i]);
+			close(h[i].fd);
+		}
+	}
+}
+
+/*
+ * The arena is writable by every process of the instance, so the kernel must
+ * survive any contents.  Correct results are not expected here, only that
+ * nothing hangs or crashes.
+ */
+static volatile int stop;
+
+static void *scribble_fn(void *arg)
+{
+	struct lsw_handle *h = arg;
+	unsigned int seed = 1;
+
+	while (!stop) {
+		int i = rand_r(&seed) % 4;
+		uint64_t v = (uint64_t)rand_r(&seed) << 33 ^ rand_r(&seed);
+
+		__atomic_store_n(&h[i].slot->state, v, __ATOMIC_RELAXED);
+	}
+	return NULL;
+}
+
+static void *abuse_fn(void *arg)
+{
+	struct lsw_handle *h = arg, *objs[4] = { &h[0], &h[1], &h[2], &h[3] };
+	unsigned int seed = (uintptr_t)&objs;
+
+	while (!stop) {
+		switch (rand_r(&seed) % 6) {
+		case 0: lsw_set_event(&h[0]); break;
+		case 1: lsw_release_sem(&h[1], 1); break;
+		case 2: lsw_release_mutex(&h[2], 9); break;
+		case 3: lsw_post(&h[3], 1, 2, 3, 4); break;
+		case 4: lsw_wait_objs(&dev, objs, 4, 0, 9, lsw_now() + 100000, NULL, NULL); break;
+		case 5: lsw_wait_objs(&dev, objs, 4, 1, 9, lsw_now() + 100000, NULL, NULL); break;
+		}
+	}
+	return NULL;
+}
+
+TEST_F(dev, hostile_arena)
+{
+	struct lsw_handle h[4];
+	pthread_t t[5];
+	int i;
+
+	ASSERT_EQ(0, lsw_event(&dev, &h[0], 0, 0));
+	ASSERT_EQ(0, lsw_sem(&dev, &h[1], 0, 10));
+	ASSERT_EQ(0, lsw_mutex(&dev, &h[2], 0, 0));
+	ASSERT_EQ(0, lsw_port(&dev, &h[3]));
+	stop = 0;
+	pthread_create(&t[0], NULL, scribble_fn, h);
+	for (i = 1; i < 5; i++)
+		pthread_create(&t[i], NULL, abuse_fn, h);
+	sleep(3);
+	stop = 1;
+	for (i = 0; i < 5; i++)
+		pthread_join(t[i], NULL);
+	for (i = 0; i < 4; i++)
+		close(h[i].fd);
+}
+
+TEST_F(dev, mmap_limits)
+{
+	size_t page = sysconf(_SC_PAGESIZE);
+
+	EXPECT_EQ(MAP_FAILED, mmap(NULL, page, PROT_READ, MAP_PRIVATE, dev.fd, 0));
+	EXPECT_EQ(MAP_FAILED, mmap(NULL, page, PROT_READ | PROT_EXEC, MAP_SHARED, dev.fd, 0));
+	EXPECT_EQ(MAP_FAILED, mmap(NULL, 2 * page, PROT_READ, MAP_SHARED, dev.fd,
+				   dev.arena_size - page));
+	/* pages that no object lives in yet are not there */
+	if (!fork()) {
+		signal(SIGBUS, SIG_DFL);
+		(void)lsw_load(&dev.arena[dev.arena_size / 64 - 1]);
+		_exit(0);
+	} else {
+		int status;
+
+		wait(&status);
+		EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS);
+	}
+}
+
+/* ---- stress: nothing lost, nothing duplicated --------------------- */
+
+#define THREADS 6
+#define ROUNDS	20000
+
+static struct lsw_handle g_mutex, g_sem, g_auto[2], g_port;
+static volatile long g_plain;
+static long g_acquired;
+static int g_errors;
+
+static void *mutex_stress_fn(void *arg)
+{
+	uint32_t owner = 100 + (uintptr_t)arg;
+	int i;
+
+	for (i = 0; i < ROUNDS; i++) {
+		if (lsw_wait_one(&dev, &g_mutex, owner, ~0ull) != 0)
+			__atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+		g_plain++;		/* not atomic on purpose */
+		if (i % 64 == 0) {	/* recursion */
+			lsw_wait_one(&dev, &g_mutex, owner, ~0ull);
+			lsw_release_mutex(&g_mutex, owner);
+		}
+		if (lsw_release_mutex(&g_mutex, owner) != 1)
+			__atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+	}
+	return NULL;
+}
+
+TEST_F_TIMEOUT(dev, stress_mutex, 300)
+{
+	pthread_t t[THREADS];
+	long i;
+
+	g_plain = g_errors = 0;
+	ASSERT_EQ(0, lsw_mutex(&dev, &g_mutex, 0, 0));
+	for (i = 0; i < THREADS; i++)
+		pthread_create(&t[i], NULL, mutex_stress_fn, (void *)i);
+	for (i = 0; i < THREADS; i++)
+		pthread_join(t[i], NULL);
+	EXPECT_EQ(THREADS * ROUNDS, g_plain);
+	EXPECT_EQ(0, g_errors);
+	EXPECT_EQ(0, lsw_load(g_mutex.slot));
+	close(g_mutex.fd);
+}
+
+static void *sem_consumer_fn(void *arg)
+{
+	long n = 0;
+	int i = (uintptr_t)arg;
+
+	for (;;) {
+		/* mix infinite, short and polling waits */
+		uint64_t timeout = i % 3 == 0 ? ~0ull : i % 3 == 1 ? lsw_now() + 20000 : 0;
+		int ret = lsw_wait_one(&dev, &g_sem, 1, timeout);
+
+		i++;
+		if (ret == 0)
+			n++;
+		else if (ret != -ETIMEDOUT)
+			__atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+		if (ret == 0 && __atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 2)
+			break;		/* the extra token that ends us */
+	}
+	__atomic_fetch_add(&g_acquired, n, __ATOMIC_RELAXED);
+	return NULL;
+}
+
+static void *sem_producer_fn(void *arg)
+{
+	int i;
+
+	for (i = 0; i < ROUNDS; i++)
+		if (lsw_release_sem(&g_sem, 1 + i % 2) < 0)
+			__atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+	return NULL;
+}
+
+TEST_F_TIMEOUT(dev, stress_semaphore, 300)
+{
+	const long produced = 2 * (ROUNDS + ROUNDS / 2);
+	struct ntsync_sem_args sargs;
+	pthread_t prod[2], cons[4];
+	long i;
+
+	g_acquired = g_errors = stop = 0;
+	ASSERT_EQ(0, lsw_sem(&dev, &g_sem, 0, 0x7fffffff));
+	for (i = 0; i < 4; i++)
+		pthread_create(&cons[i], NULL, sem_consumer_fn, (void *)i);
+	for (i = 0; i < 2; i++)
+		pthread_create(&prod[i], NULL, sem_producer_fn, NULL);
+	for (i = 0; i < 2; i++)
+		pthread_join(prod[i], NULL);
+	do {
+		sleep_ms(10);
+		ioctl(g_sem.fd, NTSYNC_IOC_SEM_READ, &sargs);
+	} while (sargs.count);
+	__atomic_store_n(&stop, 2, __ATOMIC_RELEASE);
+	lsw_release_sem(&g_sem, 4);
+	for (i = 0; i < 4; i++)
+		pthread_join(cons[i], NULL);
+	EXPECT_EQ(produced + 4, g_acquired);
+	EXPECT_EQ(0, g_errors);
+	EXPECT_EQ(0, lsw_load(g_sem.slot));
+	close(g_sem.fd);
+}
+
+/* Lost wake-ups show up as a hang of this ping-pong. */
+static void *pong_fn(void *arg)
+{
+	int i;
+
+	for (i = 0; i < ROUNDS; i++) {
+		if (lsw_wait_one(&dev, &g_auto[0], 1, ~0ull))
+			__atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+		if (i & 1)
+			sched_yield();
+		lsw_set_event(&g_auto[1]);
+	}
+	return NULL;
+}
+
+TEST_F_TIMEOUT(dev, stress_ping_pong, 300)
+{
+	pthread_t t;
+	int i;
+
+	g_errors = 0;
+	ASSERT_EQ(0, lsw_event(&dev, &g_auto[0], 0, 0));
+	ASSERT_EQ(0, lsw_event(&dev, &g_auto[1], 0, 0));
+	pthread_create(&t, NULL, pong_fn, NULL);
+	for (i = 0; i < ROUNDS; i++) {
+		if (i % 3 == 0) {
+			EXPECT_EQ(0, lsw_signal_and_wait(&dev, &g_auto[0], &g_auto[1], 2, ~0ull));
+		} else {
+			EXPECT_EQ(0, lsw_set_event(&g_auto[0]));
+			EXPECT_EQ(0, lsw_wait_one(&dev, &g_auto[1], 2, ~0ull));
+		}
+	}
+	pthread_join(t, NULL);
+	EXPECT_EQ(0, g_errors);
+	close(g_auto[0].fd);
+	close(g_auto[1].fd);
+}
+
+/*
+ * Dining philosophers with wait-all: forks are auto-reset events that are put
+ * back lock-free.  Checks atomicity (no fork held twice) and progress.
+ */
+static struct lsw_handle forks[5];
+static int fork_users[5];
+
+static void *philosopher_fn(void *arg)
+{
+	int me = (uintptr_t)arg, i;
+	int left = me, right = (me + 1) % 5;
+	struct lsw_handle *objs[2] = { &forks[left], &forks[right] };
+
+	for (i = 0; i < ROUNDS / 5; i++) {
+		int ret = lsw_wait_objs(&dev, objs, 2, 1, 1 + me,
+					i % 4 ? ~0ull : lsw_now() + 50000, NULL, NULL);
+		if (ret == -ETIMEDOUT) {
+			i--;
+			continue;
+		}
+		if (ret || __atomic_add_fetch(&fork_users[left], 1, __ATOMIC_SEQ_CST) != 1 ||
+		    __atomic_add_fetch(&fork_users[right], 1, __ATOMIC_SEQ_CST) != 1)
+			__atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_sub(&fork_users[left], 1, __ATOMIC_SEQ_CST);
+		__atomic_fetch_sub(&fork_users[right], 1, __ATOMIC_SEQ_CST);
+		lsw_set_event(&forks[left]);
+		lsw_set_event(&forks[right]);
+	}
+	return NULL;
+}
+
+TEST_F_TIMEOUT(dev, stress_wait_all, 300)
+{
+	pthread_t t[5];
+	long i;
+
+	g_errors = 0;
+	for (i = 0; i < 5; i++)
+		ASSERT_EQ(0, lsw_event(&dev, &forks[i], 0, 1));
+	for (i = 0; i < 5; i++)
+		pthread_create(&t[i], NULL, philosopher_fn, (void *)i);
+	for (i = 0; i < 5; i++)
+		pthread_join(t[i], NULL);
+	EXPECT_EQ(0, g_errors);
+	for (i = 0; i < 5; i++) {
+		EXPECT_EQ(1, lsw_load(forks[i].slot));
+		close(forks[i].fd);
+	}
+}
+
+/* ---- signal and wait ---------------------------------------------- */
+
+TEST_F(dev, signal_and_wait)
+{
+	struct lsw_handle e, s, m, full;
+
+	ASSERT_EQ(0, lsw_event(&dev, &e, 1, 0));
+	ASSERT_EQ(0, lsw_sem(&dev, &s, 0, 1));
+	ASSERT_EQ(0, lsw_mutex(&dev, &m, 3, 1));
+	ASSERT_EQ(0, lsw_sem(&dev, &full, 1, 1));
+
+	/* the object signaled may be the one waited for */
+	EXPECT_EQ(0, lsw_signal_and_wait(&dev, &s, &s, 3, 0));
+	EXPECT_EQ(-ETIMEDOUT, lsw_signal_and_wait(&dev, &e, &s, 3, in_ms(5)));
+	EXPECT_EQ(1, lsw_load(e.slot));
+
+	/* if the signal fails, nothing is waited for or consumed */
+	EXPECT_EQ(-EPERM, lsw_signal_and_wait(&dev, &m, &full, 4, 0));
+	EXPECT_EQ(-EOVERFLOW, lsw_signal_and_wait(&dev, &full, &full, 4, 0));
+	EXPECT_EQ(1, lsw_load(full.slot));
+	EXPECT_EQ(0, lsw_signal_and_wait(&dev, &m, &full, 3, 0));
+	EXPECT_EQ(0, lsw_load(m.slot));
+	EXPECT_EQ(0, lsw_load(full.slot));
+
+	close(e.fd);
+	close(s.fd);
+	close(m.fd);
+	close(full.fd);
+}
+
+static void nop_handler(int sig)
+{
+}
+
+static struct lsw_handle eintr_sem, eintr_event;
+
+static void *eintr_fn(void *arg)
+{
+	return (void *)(long)lsw_signal_and_wait(&dev, &eintr_sem, &eintr_event, 1, ~0ull);
+}
+
+/* A signal handler interrupting the wait must not repeat the signal half. */
+TEST_F(dev, signal_and_wait_signals_once)
+{
+	struct sigaction sa = { .sa_handler = nop_handler };
+	int i, restart;
+	pthread_t t;
+	void *ret;
+
+	for (restart = 0; restart < 2; restart++) {
+		sa.sa_flags = restart ? SA_RESTART : 0;
+		sigaction(SIGUSR1, &sa, NULL);
+		ASSERT_EQ(0, lsw_sem(&dev, &eintr_sem, 0, 100));
+		ASSERT_EQ(0, lsw_event(&dev, &eintr_event, 0, 0));
+		pthread_create(&t, NULL, eintr_fn, NULL);
+		for (i = 0; i < 10; i++) {
+			sleep_ms(10);
+			pthread_kill(t, SIGUSR1);
+		}
+		sleep_ms(10);
+		EXPECT_EQ(1, lsw_load(eintr_sem.slot));
+		lsw_set_event(&eintr_event);
+		pthread_join(t, &ret);
+		EXPECT_EQ(NULL, ret);
+		EXPECT_EQ(1, lsw_load(eintr_sem.slot));
+		close(eintr_sem.fd);
+		close(eintr_event.fd);
+	}
+}
+
+/* ---- completion ports --------------------------------------------- */
+
+TEST_F(dev, port_basic)
+{
+	struct lsw_packet pkts[8];
+	struct lsw_handle port, *objs[1] = { &port };
+	struct ntsync_event_args dummy;
+	uint32_t depth;
+	int i;
+
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	EXPECT_EQ(LSW_OBJ_PORT, port.type);
+	EXPECT_EQ(-ETIMEDOUT, lsw_remove(&port, pkts, 8, 0, NULL));
+	EXPECT_EQ(-ETIMEDOUT, lsw_remove(&port, pkts, 8, in_ms(5), NULL));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_objs(&dev, objs, 1, 0, 1, 0, NULL, NULL));
+
+	for (i = 0; i < 5; i++)
+		EXPECT_EQ(0, lsw_post(&port, i, i * 10, 0xc0000000 + i, 1ull << 40));
+	EXPECT_EQ(0, ioctl(port.fd, LSW_IOC_PORT_QUERY, &depth));
+	EXPECT_EQ(5, depth);
+	EXPECT_EQ(5, lsw_load(port.slot) & LSW_STATE_COUNT_MASK);
+	EXPECT_EQ(1, kernel_owned(&port));
+
+	/* waiting on the handle takes nothing off the queue */
+	EXPECT_EQ(0, lsw_wait_objs(&dev, objs, 1, 0, 1, 0, NULL, NULL));
+
+	EXPECT_EQ(1, lsw_remove(&port, pkts, 1, 0, NULL));
+	EXPECT_EQ(0, pkts[0].key);
+	EXPECT_EQ(4, lsw_remove(&port, pkts, 8, 0, NULL));
+	for (i = 0; i < 4; i++) {
+		EXPECT_EQ(i + 1, pkts[i].key);
+		EXPECT_EQ((i + 1) * 10, pkts[i].value);
+		EXPECT_EQ(0xc0000001 + i, pkts[i].status);
+		EXPECT_EQ(1ull << 40, pkts[i].information);
+	}
+	EXPECT_EQ(-ETIMEDOUT, lsw_remove(&port, pkts, 8, 0, NULL));
+
+	/* wrong object types */
+	EXPECT_EQ(-1, ioctl(port.fd, NTSYNC_IOC_EVENT_READ, &dummy));
+	EXPECT_EQ(EINVAL, errno);
+	/* packets still queued when the port goes away are freed */
+	EXPECT_EQ(0, lsw_post(&port, 1, 2, 3, 4));
+	close(port.fd);
+}
+
+/* Most recent waiter first, one packet each. */
+TEST_F(dev, port_lifo_waiters)
+{
+	struct lsw_handle port;
+	struct job j[3] = { };
+	int i;
+
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	for (i = 0; i < 3; i++) {
+		j[i].objs[0] = &port;
+		j[i].n = 8;
+		j[i].timeout = ~0ull;
+		pthread_create(&j[i].thread, NULL, remove_fn, &j[i]);
+		sleep_ms(100);
+	}
+	for (i = 2; i >= 0; i--) {
+		EXPECT_EQ(0, lsw_post(&port, i, 0, 0, 0));
+		pthread_join(j[i].thread, NULL);
+		EXPECT_EQ(1, j[i].ret);
+		EXPECT_EQ(i, j[i].pkts[0].key);
+	}
+	close(port.fd);
+}
+
+TEST_F(dev, port_alert)
+{
+	struct lsw_handle port, alert;
+	struct lsw_packet pkts[2];
+	struct job j = { .n = 1, .timeout = ~0ull };
+
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	ASSERT_EQ(0, lsw_event(&dev, &alert, 1, 0));
+	j.objs[0] = &port;
+	j.alert = &alert;
+	pthread_create(&j.thread, NULL, remove_fn, &j);
+	sleep_ms(50);
+	EXPECT_EQ(0, j.done);
+	EXPECT_EQ(0, lsw_set_event(&alert));
+	pthread_join(j.thread, NULL);
+	EXPECT_EQ(0, j.ret);
+
+	/* packets win over the alert */
+	EXPECT_EQ(0, lsw_post(&port, 1, 2, 3, 4));
+	EXPECT_EQ(1, lsw_remove(&port, pkts, 2, 0, &alert));
+	EXPECT_EQ(0, lsw_remove(&port, pkts, 2, 0, &alert));
+	close(port.fd);
+	close(alert.fd);
+}
+
+TEST_F(dev, port_shutdown)
+{
+	struct lsw_handle port;
+	struct lsw_packet pkt;
+	struct job j[2] = { };
+	int i;
+
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	for (i = 0; i < 2; i++) {
+		j[i].objs[0] = &port;
+		j[i].n = 1;
+		j[i].timeout = ~0ull;
+		pthread_create(&j[i].thread, NULL, remove_fn, &j[i]);
+	}
+	sleep_ms(50);
+	EXPECT_EQ(0, ioctl(port.fd, LSW_IOC_PORT_SHUTDOWN));
+	for (i = 0; i < 2; i++) {
+		pthread_join(j[i].thread, NULL);
+		EXPECT_EQ(-EOWNERDEAD, j[i].ret);
+	}
+	EXPECT_EQ(-EOWNERDEAD, lsw_remove(&port, &pkt, 1, ~0ull, NULL));
+	close(port.fd);
+}
+
+static uint8_t *seen;
+
+static void *port_producer_fn(void *arg)
+{
+	long i, base = (long)arg * ROUNDS;
+
+	for (i = 0; i < ROUNDS; i++)
+		if (lsw_post(&g_port, base + i, 0, 0, 0))
+			__atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+	return NULL;
+}
+
+static void *port_consumer_fn(void *arg)
+{
+	struct lsw_packet pkts[8];
+	int i, n, max = 1 + (long)arg * 3;
+
+	for (;;) {
+		n = lsw_remove(&g_port, pkts, max, ~0ull, NULL);
+		if (n == -EOWNERDEAD)
+			return NULL;
+		if (n <= 0)
+			__atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+		for (i = 0; i < n; i++)
+			__atomic_fetch_add(&seen[pkts[i].key], 1, __ATOMIC_RELAXED);
+	}
+}
+
+TEST_F_TIMEOUT(dev, stress_port, 300)
+{
+	pthread_t prod[3], cons[3];
+	uint32_t depth;
+	long i, bad = 0;
+
+	g_errors = 0;
+	seen = calloc(3, ROUNDS);
+	ASSERT_EQ(0, lsw_port(&dev, &g_port));
+	for (i = 0; i < 3; i++) {
+		pthread_create(&cons[i], NULL, port_consumer_fn, (void *)i);
+		pthread_create(&prod[i], NULL, port_producer_fn, (void *)i);
+	}
+	for (i = 0; i < 3; i++)
+		pthread_join(prod[i], NULL);
+	do {
+		sleep_ms(10);
+		ioctl(g_port.fd, LSW_IOC_PORT_QUERY, &depth);
+	} while (depth);
+	ioctl(g_port.fd, LSW_IOC_PORT_SHUTDOWN);
+	for (i = 0; i < 3; i++)
+		pthread_join(cons[i], NULL);
+	for (i = 0; i < 3 * ROUNDS; i++)
+		bad += seen[i] != 1;
+	EXPECT_EQ(0, bad);
+	EXPECT_EQ(0, g_errors);
+	free(seen);
+	close(g_port.fd);
+}
+
+/* ---- raw system calls --------------------------------------------- */
+
+/*
+ * "Windows" code lives below 4 GiB here.  The stub loads a call number that
+ * means something else on Linux and issues a bare syscall, like the stubs in
+ * packed executables do.
+ */
+static const uint8_t stub_code[] = {
+	0x49, 0x89, 0xca,		/* mov %rcx,%r10 */
+	0xb8, 0x3c, 0x00, 0x00, 0x00,	/* mov $60,%eax: exit(2) on Linux */
+	0x0f, 0x05,			/* syscall */
+	0xc3,				/* ret */
+};
+
+static struct lsw_syscall_desc desc;
+static volatile int sigsys_count;
+
+/* Returns a mix of everything the caller passed; pops the return address. */
+extern char test_dispatcher[];
+asm(".text\n"
+    ".globl test_dispatcher\n"
+    "test_dispatcher:\n"
+    "	addq %r10, %rax\n"
+    "	addq %rdx, %rax\n"
+    "	addq %r8, %rax\n"
+    "	addq %r9, %rax\n"
+    "	ret\n");
+
+static void sigsys_handler(int sig, siginfo_t *info, void *ctx)
+{
+	ucontext_t *uc = ctx;
+
+	sigsys_count++;
+	uc->uc_mcontext.gregs[REG_RAX] = -1;
+}
+
+typedef uint64_t (__attribute__((ms_abi)) *stub_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+#ifndef PR_SET_SYSCALL_USER_DISPATCH
+#define PR_SET_SYSCALL_USER_DISPATCH 59
+#endif
+
+TEST_F(dev, raw_syscall)
+{
+	struct sigaction sa = { .sa_sigaction = sigsys_handler, .sa_flags = SA_SIGINFO };
+	const uint64_t native = 0x100000000ull;
+	uint64_t rsp_before, rsp_after;
+	stub_t stub;
+	int i;
+
+	if (!(dev.features & LSW_FEAT_SYSCALL))
+		SKIP(return, "no ftrace support in this kernel");
+
+	stub = mmap((void *)0x10000000, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	ASSERT_EQ((void *)0x10000000, (void *)stub);
+	memcpy(stub, stub_code, sizeof(stub_code));
+
+	sigaction(SIGSYS, &sa, NULL);
+	desc.selector = 1;	/* SYSCALL_DISPATCH_FILTER_BLOCK */
+	desc.magic = LSW_SYSCALL_MAGIC;
+	desc.dispatcher = (uintptr_t)test_dispatcher;
+	ASSERT_EQ(0, prctl(PR_SET_SYSCALL_USER_DISPATCH, 1, native, (1ull << 47) - native,
+			   &desc.selector));
+
+	asm volatile("movq %%rsp,%0" : "=r"(rsp_before));
+	for (i = 0; i < 1000; i++)
+		EXPECT_EQ(60 + 1000 + 200 + 30 + i, stub(1000, 200, 30, i));
+	asm volatile("movq %%rsp,%0" : "=r"(rsp_after));
+	EXPECT_EQ(rsp_before, rsp_after);
+	EXPECT_EQ(0, sigsys_count);
+
+	/* native system calls are unaffected */
+	EXPECT_EQ(getpid(), syscall(SYS_getpid));
+
+	/* without our magic it is plain Syscall User Dispatch */
+	desc.magic = 0;
+	EXPECT_EQ((uint64_t)-1, stub(1, 2, 3, 4));
+	EXPECT_EQ(1, sigsys_count);
+
+	/* a wild dispatcher must not be jumped to with a kernel address */
+	desc.magic = LSW_SYSCALL_MAGIC;
+	desc.dispatcher = 0xffffffff81000000ull;
+	EXPECT_EQ((uint64_t)-1, stub(1, 2, 3, 4));
+	EXPECT_EQ(2, sigsys_count);
+
+	prctl(PR_SET_SYSCALL_USER_DISPATCH, 0, 0, 0, 0);
+	munmap(stub, 4096);
+}
+
+TEST_HARNESS_MAIN

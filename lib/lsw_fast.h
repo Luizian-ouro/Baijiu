@@ -1,0 +1,145 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * lsw_fast.h - user-space fast paths for LSW objects
+ *
+ * Every function here either completes the operation with one compare-and-swap
+ * on the object's shared state word, or returns LSW_SLOW without having done
+ * anything, in which case the caller issues the corresponding ioctl.  See the
+ * description of the state word in uapi/lsw.h.
+ *
+ * All functions are async-signal-safe and accept slot == NULL (always slow).
+ */
+#ifndef LSW_FAST_H
+#define LSW_FAST_H
+
+#include <stdint.h>
+
+enum lsw_fast {
+	LSW_SLOW = -1,		/* use the ioctl */
+	LSW_DONE = 0,
+	LSW_BUSY,		/* acquire: not signaled */
+	LSW_LIMIT,		/* semaphore or recursion limit exceeded */
+	LSW_NOT_OWNER,		/* mutex not owned by the caller */
+};
+
+typedef struct lsw_slot lsw_slot_t;
+
+/* A full barrier even on failure, like the NT primitives. */
+static inline int lsw_cas(lsw_slot_t *slot, uint64_t *old, uint64_t val)
+{
+	return __atomic_compare_exchange_n((uint64_t *)&slot->state, old, val, 0,
+					   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+static inline uint64_t lsw_load(lsw_slot_t *slot)
+{
+	return __atomic_load_n((uint64_t *)&slot->state, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * Set (@value 1) or reset (@value 0) an event.  Pulsing an event nobody waits
+ * for is the same as resetting it, and whether somebody waits is exactly what
+ * the kernel bit says.
+ */
+static inline enum lsw_fast lsw_fast_event(lsw_slot_t *slot, uint32_t value, uint32_t *prev)
+{
+	uint64_t v;
+
+	if (!slot)
+		return LSW_SLOW;
+	v = lsw_load(slot);
+	do {
+		if (v & LSW_STATE_KERNEL)
+			return LSW_SLOW;
+	} while (!lsw_cas(slot, &v, value));
+	*prev = v & 1;
+	return LSW_DONE;
+}
+
+static inline enum lsw_fast lsw_fast_sem_release(lsw_slot_t *slot, uint32_t max,
+						 uint32_t count, uint32_t *prev)
+{
+	uint64_t v;
+
+	if (!slot)
+		return LSW_SLOW;
+	v = lsw_load(slot);
+	do {
+		if (v & LSW_STATE_KERNEL)
+			return LSW_SLOW;
+		if (v > max || count > max - v)
+			return LSW_LIMIT;
+	} while (!lsw_cas(slot, &v, v + count));
+	*prev = v;
+	return LSW_DONE;
+}
+
+static inline enum lsw_fast lsw_fast_mutex_release(lsw_slot_t *slot, uint32_t owner,
+						   uint32_t *prev)
+{
+	uint64_t v, next;
+
+	if (!slot || !owner || (owner & ~LSW_STATE_OWNER_MASK))
+		return LSW_SLOW;
+	v = lsw_load(slot);
+	do {
+		if (v & (LSW_STATE_KERNEL | LSW_STATE_ABANDONED))
+			return LSW_SLOW;
+		if ((v >> LSW_STATE_OWNER_SHIFT) != owner)
+			return LSW_NOT_OWNER;
+		next = v - 1;
+		if (!(next & LSW_STATE_COUNT_MASK))
+			next = 0;
+	} while (!lsw_cas(slot, &v, next));
+	*prev = v & LSW_STATE_COUNT_MASK;
+	return LSW_DONE;
+}
+
+/*
+ * Try to satisfy a wait on a single object.  For a wait-any on several objects
+ * call this on each in order and stop at the first result other than LSW_BUSY.
+ */
+static inline enum lsw_fast lsw_fast_acquire(lsw_slot_t *slot, uint32_t type, int manual,
+					     uint32_t owner)
+{
+	uint64_t v, next;
+
+	if (!slot)
+		return LSW_SLOW;
+	v = lsw_load(slot);
+	do {
+		if (v & LSW_STATE_KERNEL)
+			return LSW_SLOW;
+		switch (type) {
+		case LSW_OBJ_EVENT:
+			if (!v)
+				return LSW_BUSY;
+			next = manual ? v : 0;
+			break;
+		case LSW_OBJ_SEM:
+			if (!v)
+				return LSW_BUSY;
+			next = v - 1;
+			break;
+		case LSW_OBJ_MUTEX:
+			if ((v & LSW_STATE_ABANDONED) || !owner ||
+			    (owner & ~LSW_STATE_OWNER_MASK))
+				return LSW_SLOW;
+			if (!v) {
+				next = (uint64_t)owner << LSW_STATE_OWNER_SHIFT | 1;
+			} else {
+				if ((v >> LSW_STATE_OWNER_SHIFT) != owner)
+					return LSW_BUSY;
+				if ((v & LSW_STATE_COUNT_MASK) == LSW_STATE_COUNT_MASK)
+					return LSW_BUSY;
+				next = v + 1;
+			}
+			break;
+		default:
+			return LSW_SLOW;
+		}
+	} while (!lsw_cas(slot, &v, next));
+	return LSW_DONE;
+}
+
+#endif /* LSW_FAST_H */

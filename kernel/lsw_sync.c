@@ -1,0 +1,1180 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * lsw_sync.c - NT dispatcher objects and I/O completion ports
+ *
+ * Semantics (and the NTSYNC_IOC_* ABI) follow drivers/misc/ntsync.c by
+ * Elizabeth Figura.  The implementation differs in that
+ *
+ *  - an object's state lives in a word shared with user space whenever nobody
+ *    is waiting on it, so uncontended operations need no system call at all;
+ *  - a wait queues itself and tests each object in one pass, and the waker
+ *    dequeues the thread it wakes, so the wakee does not have to come back
+ *    for a lock the waker is likely still holding;
+ *  - wake-ups are issued after the object lock has been dropped.
+ */
+#include <linux/anon_inodes.h>
+#include <linux/file.h>
+#include <linux/hrtimer.h>
+#include <linux/ktime.h>
+#include <linux/nsproxy.h>
+#include <linux/overflow.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task.h>
+#include <linux/slab.h>
+#include <linux/time_namespace.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+
+#include "lsw.h"
+
+static struct kmem_cache *lsw_obj_cache;
+static struct kmem_cache *lsw_msg_cache;
+
+/* ---- waiters ------------------------------------------------------ */
+
+#define W_WAITING	(-1)
+#define W_CLAIMED	(-2)	/* a waker won the race and is finishing up */
+
+struct lsw_waiter;
+
+struct lsw_wentry {
+	struct list_head node;
+	struct lsw_waiter *w;
+	struct lsw_obj *obj;
+	u32 index;
+	bool queued;		/* protected by the lock that guards the list */
+};
+
+/*
+ * Lives on the waiting thread's stack (or heap, for long lists).  It may
+ * disappear as soon as ->state becomes >= 0, so that is always the last thing
+ * a waker writes.
+ */
+struct lsw_waiter {
+	struct task_struct *task;
+	u32 owner;
+	u32 count;		/* objects, not counting the alert event */
+	bool all;
+	bool dead;		/* acquired an abandoned mutex */
+	bool remove;		/* wants a packet from a port */
+	bool shutdown;		/* the port went away */
+	atomic_t state;		/* W_* or the index of the signaled object */
+	struct lsw_msg *msg;
+	struct lsw_wentry *entries;
+};
+
+/* Threads to wake once the locks are dropped. */
+struct lsw_wake {
+	unsigned int nr;
+	struct task_struct *tasks[8];
+};
+
+static void wake_flush(struct lsw_wake *wake, bool sync)
+{
+	unsigned int i;
+
+	for (i = 0; i < wake->nr; i++) {
+		struct task_struct *task = wake->tasks[i];
+
+		if (sync) {
+			/*
+			 * The caller is about to sleep: hint the scheduler to
+			 * run the wakee right here instead of on an idle CPU.
+			 */
+			struct wait_queue_head head;
+			struct wait_queue_entry entry = {
+				.private = task,
+				.func = default_wake_function,
+			};
+
+			init_waitqueue_head(&head);
+			INIT_LIST_HEAD(&entry.entry);
+			__add_wait_queue(&head, &entry);
+			__wake_up_sync(&head, TASK_NORMAL);
+		} else {
+			wake_up_process(task);
+		}
+		put_task_struct(task);
+	}
+	wake->nr = 0;
+}
+
+static bool waiter_claim(struct lsw_waiter *w)
+{
+	int old = W_WAITING;
+
+	return atomic_try_cmpxchg(&w->state, &old, W_CLAIMED);
+}
+
+/* Finish a claimed waiter.  @w must not be touched afterwards. */
+static void waiter_complete(struct lsw_waiter *w, int index, struct lsw_wake *wake)
+{
+	struct task_struct *task = w->task;
+
+	if (!wake) {	/* completing ourselves */
+		atomic_set(&w->state, index);
+		return;
+	}
+
+	if (wake->nr == ARRAY_SIZE(wake->tasks))
+		wake_flush(wake, false);
+	wake->tasks[wake->nr++] = get_task_struct(task);
+	atomic_set_release(&w->state, index);
+}
+
+/* ---- object state ------------------------------------------------- */
+
+static void obj_load(struct lsw_obj *obj)
+{
+	u64 v;
+
+	lockdep_assert_held(&obj->lock);
+	if (obj->kowned)
+		return;
+
+	/* Stop user space from changing the word, then take what it left. */
+	v = (u64)atomic64_fetch_or((s64)LSW_STATE_KERNEL, obj->state);
+
+	/* User space can write anything here; force it into a valid state. */
+	obj->count = v & LSW_STATE_COUNT_MASK;
+	switch (obj->type) {
+	case LSW_OBJ_EVENT:
+		obj->count = !!obj->count;
+		break;
+	case LSW_OBJ_SEM:
+		obj->count = min(obj->count, obj->max);
+		break;
+	case LSW_OBJ_MUTEX:
+		obj->owner = (v >> LSW_STATE_OWNER_SHIFT) & LSW_STATE_OWNER_MASK;
+		obj->dead = !!(v & LSW_STATE_ABANDONED);
+		if (!obj->owner || !obj->count)
+			obj->owner = obj->count = 0;
+		break;
+	}
+}
+
+static void obj_store(struct lsw_obj *obj)
+{
+	u64 v = obj->count;
+
+	lockdep_assert_held(&obj->lock);
+
+	obj->kowned = !list_empty(&obj->any_waiters) || obj->all_count ||
+		      obj->type == LSW_OBJ_PORT;
+
+	if (obj->type == LSW_OBJ_MUTEX) {
+		if (obj->owner & ~(u32)LSW_STATE_OWNER_MASK)
+			obj->kowned = true;	/* does not fit */
+		v |= (obj->owner & LSW_STATE_OWNER_MASK) << LSW_STATE_OWNER_SHIFT;
+		if (obj->dead)
+			v |= LSW_STATE_ABANDONED;
+	}
+	if (obj->kowned)
+		v |= LSW_STATE_KERNEL;
+	atomic64_set_release(obj->state, (s64)v);
+}
+
+/*
+ * Lock one object.  If somebody is queued on it for a wait-all, changing its
+ * state may satisfy that wait, which needs all objects of the wait locked;
+ * so take all_lock first in that case.  Returns whether that happened.
+ */
+static bool obj_lock(struct lsw_obj *obj)
+{
+	struct lsw_inst *inst = obj->inst;
+
+	for (;;) {
+		if (unlikely(READ_ONCE(obj->all_count))) {
+			spin_lock(&inst->all_lock);
+			spin_lock_nest_lock(&obj->lock, &inst->all_lock);
+			obj_load(obj);
+			return true;
+		}
+		spin_lock(&obj->lock);
+		if (likely(!obj->all_count)) {
+			obj_load(obj);
+			return false;
+		}
+		spin_unlock(&obj->lock);
+	}
+}
+
+static void obj_unlock(struct lsw_obj *obj, bool all)
+{
+	obj_store(obj);
+	spin_unlock(&obj->lock);
+	if (all)
+		spin_unlock(&obj->inst->all_lock);
+}
+
+static bool obj_signaled(const struct lsw_obj *obj, u32 owner)
+{
+	switch (obj->type) {
+	case LSW_OBJ_MUTEX:
+		if (obj->owner && obj->owner != owner)
+			return false;
+		return obj->count < U32_MAX;
+	case LSW_OBJ_PORT:
+		return obj->count || obj->shutdown;
+	default:
+		return obj->count;
+	}
+}
+
+/* A wait by @w has been satisfied by @obj: apply the side effects. */
+static void obj_consume(struct lsw_obj *obj, struct lsw_waiter *w)
+{
+	switch (obj->type) {
+	case LSW_OBJ_SEM:
+		obj->count--;
+		break;
+	case LSW_OBJ_MUTEX:
+		if (obj->dead)
+			w->dead = true;
+		obj->dead = false;
+		obj->owner = w->owner;
+		obj->count++;
+		break;
+	case LSW_OBJ_EVENT:
+		if (!obj->manual)
+			obj->count = 0;
+		break;
+	case LSW_OBJ_PORT:
+		if (!w->remove)
+			break;		/* plain wait on the port handle */
+		if (obj->count) {
+			w->msg = list_first_entry(&obj->msgs, struct lsw_msg, node);
+			list_del(&w->msg->node);
+			obj->count--;
+		} else {
+			w->shutdown = true;
+		}
+		break;
+	}
+}
+
+static void wake_any(struct lsw_obj *obj, struct lsw_wake *wake)
+{
+	struct lsw_wentry *e, *next;
+
+	lockdep_assert_held(&obj->lock);
+
+	list_for_each_entry_safe(e, next, &obj->any_waiters, node) {
+		struct lsw_waiter *w = e->w;
+
+		if (!obj_signaled(obj, w->owner)) {
+			/* Only for mutexes does the answer depend on the thread. */
+			if (obj->type == LSW_OBJ_MUTEX)
+				continue;
+			break;
+		}
+		if (!waiter_claim(w))
+			continue;	/* woken by another object already */
+		obj_consume(obj, w);
+		list_del(&e->node);
+		e->queued = false;
+		waiter_complete(w, e->index, wake);
+	}
+}
+
+/*
+ * Try to satisfy the wait-all @w.  @locked, if any, is already locked by the
+ * caller.  @wake is NULL if @w is the calling thread's.
+ */
+static bool try_wake_all(struct lsw_inst *inst, struct lsw_waiter *w,
+			 struct lsw_obj *locked, struct lsw_wake *wake)
+{
+	bool ready = true;
+	u32 i;
+
+	lockdep_assert_held(&inst->all_lock);
+
+	for (i = 0; i < w->count; i++) {
+		struct lsw_obj *obj = w->entries[i].obj;
+
+		if (obj != locked) {
+			spin_lock_nest_lock(&obj->lock, &inst->all_lock);
+			obj_load(obj);
+		}
+		ready = ready && obj_signaled(obj, w->owner);
+	}
+
+	if (ready && waiter_claim(w)) {
+		for (i = 0; i < w->count; i++) {
+			struct lsw_wentry *e = &w->entries[i];
+
+			obj_consume(e->obj, w);
+			if (e->queued) {
+				list_del(&e->node);
+				e->queued = false;
+				WRITE_ONCE(e->obj->all_count, e->obj->all_count - 1);
+			}
+		}
+	} else {
+		ready = false;
+	}
+
+	for (i = w->count; i--; ) {
+		struct lsw_obj *obj = w->entries[i].obj;
+
+		if (obj != locked) {
+			obj_store(obj);
+			spin_unlock(&obj->lock);
+		}
+	}
+
+	if (ready)
+		waiter_complete(w, 0, wake);
+	return ready;
+}
+
+/* The state of @obj changed in a way that may satisfy waiters. */
+static void obj_wake(struct lsw_obj *obj, bool all, struct lsw_wake *wake)
+{
+	struct lsw_wentry *e, *next;
+
+	if (all)
+		list_for_each_entry_safe(e, next, &obj->all_waiters, node)
+			try_wake_all(obj->inst, e->w, obj, wake);
+	wake_any(obj, wake);
+}
+
+/* ---- operations --------------------------------------------------- */
+
+static int sem_release(struct lsw_obj *obj, u32 count, u32 *prev,
+		       struct lsw_wake *wake)
+{
+	bool all;
+	u32 sum;
+	int ret = 0;
+
+	if (obj->type != LSW_OBJ_SEM)
+		return -EINVAL;
+
+	all = obj_lock(obj);
+	*prev = obj->count;
+	if (check_add_overflow(obj->count, count, &sum) || sum > obj->max) {
+		ret = -EOVERFLOW;
+	} else {
+		obj->count = sum;
+		obj_wake(obj, all, wake);
+	}
+	obj_unlock(obj, all);
+	return ret;
+}
+
+static int mutant_release(struct lsw_obj *obj, u32 owner, u32 *prev,
+			 struct lsw_wake *wake)
+{
+	bool all;
+	int ret = 0;
+
+	if (obj->type != LSW_OBJ_MUTEX || !owner)
+		return -EINVAL;
+
+	all = obj_lock(obj);
+	*prev = obj->count;
+	if (obj->owner != owner) {
+		ret = -EPERM;
+	} else {
+		if (!--obj->count)
+			obj->owner = 0;
+		/* also when still owned: ->count may have been at its maximum */
+		obj_wake(obj, all, wake);
+	}
+	obj_unlock(obj, all);
+	return ret;
+}
+
+static int mutant_kill(struct lsw_obj *obj, u32 owner, struct lsw_wake *wake)
+{
+	bool all;
+	int ret = 0;
+
+	if (obj->type != LSW_OBJ_MUTEX || !owner)
+		return -EINVAL;
+
+	all = obj_lock(obj);
+	if (obj->owner != owner) {
+		ret = -EPERM;
+	} else {
+		obj->dead = true;
+		obj->owner = 0;
+		obj->count = 0;
+		obj_wake(obj, all, wake);
+	}
+	obj_unlock(obj, all);
+	return ret;
+}
+
+enum event_op { EVENT_SET, EVENT_RESET, EVENT_PULSE };
+
+static int event_op(struct lsw_obj *obj, enum event_op op, u32 *prev,
+		    struct lsw_wake *wake)
+{
+	bool all;
+
+	if (obj->type != LSW_OBJ_EVENT)
+		return -EINVAL;
+
+	all = obj_lock(obj);
+	*prev = obj->count;
+	if (op == EVENT_RESET) {
+		obj->count = 0;
+	} else {
+		obj->count = 1;
+		obj_wake(obj, all, wake);
+		if (op == EVENT_PULSE)
+			obj->count = 0;
+	}
+	obj_unlock(obj, all);
+	return 0;
+}
+
+/* The "signal" half of SignalObjectAndWait. */
+static int signal_obj(struct lsw_obj *obj, u32 owner, struct lsw_wake *wake)
+{
+	u32 prev;
+
+	switch (obj->type) {
+	case LSW_OBJ_SEM:
+		return sem_release(obj, 1, &prev, wake);
+	case LSW_OBJ_MUTEX:
+		return mutant_release(obj, owner, &prev, wake);
+	case LSW_OBJ_EVENT:
+		return event_op(obj, EVENT_SET, &prev, wake);
+	default:
+		return -EINVAL;
+	}
+}
+
+/* ---- completion ports --------------------------------------------- */
+
+static long port_post(struct lsw_obj *obj, void __user *argp)
+{
+	struct lsw_wake wake = { };
+	struct lsw_msg *msg;
+	bool all;
+
+	if (obj->type != LSW_OBJ_PORT)
+		return -EINVAL;
+
+	msg = kmem_cache_alloc(lsw_msg_cache, GFP_KERNEL_ACCOUNT);
+	if (!msg)
+		return -ENOMEM;
+	if (copy_from_user(&msg->pkt, argp, sizeof(msg->pkt))) {
+		kmem_cache_free(lsw_msg_cache, msg);
+		return -EFAULT;
+	}
+	msg->pkt.pad = 0;
+
+	all = obj_lock(obj);
+	list_add_tail(&msg->node, &obj->msgs);
+	obj->count++;
+	obj_wake(obj, all, &wake);
+	obj_unlock(obj, all);
+	wake_flush(&wake, false);
+	return 0;
+}
+
+static long port_shutdown(struct lsw_obj *obj)
+{
+	struct lsw_wake wake = { };
+	bool all;
+
+	if (obj->type != LSW_OBJ_PORT)
+		return -EINVAL;
+
+	all = obj_lock(obj);
+	obj->shutdown = true;
+	obj_wake(obj, all, &wake);
+	obj_unlock(obj, all);
+	wake_flush(&wake, false);
+	return 0;
+}
+
+/* ---- waiting ------------------------------------------------------ */
+
+/* Convert a CLOCK_MONOTONIC time from the caller's time namespace. */
+static ktime_t monotonic_to_host(ktime_t t)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+	return timens_ktime_to_host(CLOCK_MONOTONIC, t);
+#elif defined(CONFIG_TIME_NS)
+	/* the helper's slow path is not exported yet */
+	ktime_t offset = timespec64_to_ktime(current->nsproxy->time_ns->offsets.monotonic);
+
+	return t < offset ? 0 : ktime_sub(t, offset);
+#else
+	return t;
+#endif
+}
+
+static int lsw_sleep(struct lsw_waiter *w, u64 timeout, bool realtime)
+{
+	clockid_t clock = realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+	ktime_t expires = ns_to_ktime(timeout);
+	ktime_t *ptr = timeout == U64_MAX ? NULL : &expires;
+	int ret = 0;
+
+	if (!realtime && ptr)
+		expires = monotonic_to_host(expires);
+
+	for (;;) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (atomic_read(&w->state) != W_WAITING)
+			break;
+		if (ret == 0 && ptr && timeout == 0)
+			ret = -ETIMEDOUT;
+		if (ret)
+			break;
+		if (signal_pending(current)) {
+			ret = -ERESTARTSYS;
+			break;
+		}
+		if (!schedule_hrtimeout_range_clock(ptr, 0, HRTIMER_MODE_ABS, clock))
+			ret = -ETIMEDOUT;	/* but look at ->state once more */
+	}
+	__set_current_state(TASK_RUNNING);
+	return ret;
+}
+
+/* Take @w off every list it is still on and settle races with wakers. */
+static void waiter_dequeue(struct lsw_inst *inst, struct lsw_waiter *w, u32 total)
+{
+	int state = atomic_read_acquire(&w->state);
+	u32 i;
+
+	/*
+	 * A single entry was dequeued by whoever completed it, and nobody else
+	 * knows about us.  This is the common case and needs no lock.
+	 */
+	if (total == 1 && state >= 0)
+		return;
+
+	if (w->all) {
+		spin_lock(&inst->all_lock);
+		for (i = 0; i < w->count; i++) {
+			struct lsw_wentry *e = &w->entries[i];
+
+			if (!e->queued)
+				continue;
+			spin_lock_nest_lock(&e->obj->lock, &inst->all_lock);
+			obj_load(e->obj);
+			list_del(&e->node);
+			e->queued = false;
+			WRITE_ONCE(e->obj->all_count, e->obj->all_count - 1);
+			obj_store(e->obj);
+			spin_unlock(&e->obj->lock);
+		}
+		spin_unlock(&inst->all_lock);
+		i = w->count;		/* the alert event is on an "any" list */
+	} else {
+		i = 0;
+	}
+
+	/*
+	 * Wakers claim and complete us under the object lock, so after having
+	 * held each lock once ->state is final and nobody refers to us.
+	 */
+	for (; i < total; i++) {
+		struct lsw_wentry *e = &w->entries[i];
+		bool all;
+
+		all = obj_lock(e->obj);
+		if (e->queued) {
+			list_del(&e->node);
+			e->queued = false;
+		}
+		obj_unlock(e->obj, all);
+	}
+}
+
+/*
+ * Test entries [first, total) in order and queue @w on those that are not
+ * signaled.  Stops early once @w is satisfied.
+ */
+static void queue_any(struct lsw_waiter *w, u32 first, u32 total, bool queue)
+{
+	u32 i;
+
+	for (i = first; i < total; i++) {
+		struct lsw_wentry *e = &w->entries[i];
+		struct lsw_obj *obj = e->obj;
+		bool all;
+
+		if (atomic_read(&w->state) != W_WAITING)
+			return;
+
+		all = obj_lock(obj);
+		if (obj_signaled(obj, w->owner)) {
+			if (waiter_claim(w)) {
+				obj_consume(obj, w);
+				waiter_complete(w, i, NULL);
+			}
+		} else if (queue) {
+			/*
+			 * Completion ports hand packets to the most recent
+			 * waiter first: its cache is warm.
+			 */
+			if (w->remove && obj->type == LSW_OBJ_PORT)
+				list_add(&e->node, &obj->any_waiters);
+			else
+				list_add_tail(&e->node, &obj->any_waiters);
+			e->queued = true;
+		}
+		obj_unlock(obj, all);
+	}
+}
+
+static void queue_all(struct lsw_inst *inst, struct lsw_waiter *w, bool queue)
+{
+	u32 i;
+
+	spin_lock(&inst->all_lock);
+	if (!try_wake_all(inst, w, NULL, NULL) && queue) {
+		for (i = 0; i < w->count; i++) {
+			struct lsw_wentry *e = &w->entries[i];
+			struct lsw_obj *obj = e->obj;
+
+			spin_lock_nest_lock(&obj->lock, &inst->all_lock);
+			obj_load(obj);
+			list_add_tail(&e->node, &obj->all_waiters);
+			e->queued = true;
+			WRITE_ONCE(obj->all_count, obj->all_count + 1);
+			obj_store(obj);
+			spin_unlock(&obj->lock);
+		}
+		/*
+		 * User space may have changed an object between the test and
+		 * the moment queueing made it kernel owned.  Test again now
+		 * that nothing can change behind our back.
+		 */
+		try_wake_all(inst, w, NULL, NULL);
+	}
+	spin_unlock(&inst->all_lock);
+}
+
+/*
+ * Common wait path.  @entries has @total entries with ->obj filled in; entries
+ * past w->count (at most one) are the alert event.  Returns 0 with the index
+ * in *index, or a negative error.
+ */
+static int do_wait(struct lsw_inst *inst, struct lsw_waiter *w, u32 total,
+		   u64 timeout, bool realtime, u32 *index)
+{
+	bool queue = timeout != 0;
+	int ret, state;
+	u32 i;
+
+	w->task = current;
+	atomic_set(&w->state, W_WAITING);
+	for (i = 0; i < total; i++) {
+		w->entries[i].w = w;
+		w->entries[i].index = i;
+		w->entries[i].queued = false;
+	}
+
+	if (w->all) {
+		queue_all(inst, w, queue);
+		queue_any(w, w->count, total, queue);
+	} else {
+		queue_any(w, 0, total, queue);
+	}
+
+	ret = lsw_sleep(w, timeout, realtime);
+	if (queue)
+		waiter_dequeue(inst, w, total);
+
+	/* A wake-up that raced with a signal or the timeout wins. */
+	state = atomic_read_acquire(&w->state);
+	if (state >= 0) {
+		*index = state;
+		return 0;
+	}
+	return ret;
+}
+
+static const struct file_operations lsw_obj_fops;
+
+static struct lsw_obj *get_obj(struct lsw_inst *inst, int fd)
+{
+	struct file *file = fget(fd);
+	struct lsw_obj *obj;
+
+	if (!file)
+		return NULL;
+	obj = file->private_data;
+	if (file->f_op != &lsw_obj_fops || obj->inst != inst) {
+		fput(file);
+		return NULL;
+	}
+	return obj;
+}
+
+static void put_obj(struct lsw_obj *obj)
+{
+	fput(obj->file);
+}
+
+#define LSW_STACK_ENTRIES 4
+
+static int wait_objs(struct lsw_inst *inst, struct lsw_wait_args *args, bool *signaled)
+{
+	struct lsw_wentry stack_entries[LSW_STACK_ENTRIES];
+	int fds[NTSYNC_MAX_WAIT_COUNT + 1];
+	struct lsw_waiter w = {
+		.owner = args->owner,
+		.count = args->count,
+		.all = args->flags & LSW_WAIT_ALL,
+		.entries = stack_entries,
+	};
+	struct lsw_obj *sig = NULL;
+	u32 i, j, total = args->count;
+	int ret;
+
+	if (!args->owner || args->count > NTSYNC_MAX_WAIT_COUNT)
+		return -EINVAL;
+	if (copy_from_user(fds, u64_to_user_ptr(args->objs), args->count * sizeof(*fds)))
+		return -EFAULT;
+	if (args->alert)
+		fds[total++] = args->alert;
+
+	/*
+	 * An empty wait-all is satisfied at once in ntsync; an empty wait-any
+	 * just sleeps.  Both fall out of the code below.
+	 */
+	if (total > ARRAY_SIZE(stack_entries)) {
+		w.entries = kmalloc_array(total, sizeof(*w.entries), GFP_KERNEL_ACCOUNT);
+		if (!w.entries)
+			return -ENOMEM;
+	}
+
+	ret = -EINVAL;
+	for (i = 0; i < total; i++) {
+		struct lsw_obj *obj = get_obj(inst, fds[i]);
+
+		if (!obj)
+			goto out;
+		w.entries[i].obj = obj;
+		if (!w.all)
+			continue;
+		for (j = 0; j < i; j++) {
+			if (w.entries[j].obj == obj) {
+				i++;		/* also drop this one */
+				goto out;
+			}
+		}
+	}
+
+	if (args->flags & LSW_WAIT_SIGNAL) {
+		struct lsw_wake wake = { };
+
+		sig = get_obj(inst, args->signal_fd);
+		if (!sig)
+			goto out;
+		ret = signal_obj(sig, args->owner, &wake);
+		wake_flush(&wake, true);
+		if (ret)
+			goto out;
+		*signaled = true;
+	}
+
+	ret = do_wait(inst, &w, total, args->timeout, args->flags & LSW_WAIT_REALTIME,
+		      &args->index);
+	if (!ret && w.dead)
+		ret = -EOWNERDEAD;
+out:
+	while (i--)
+		put_obj(w.entries[i].obj);
+	if (sig)
+		put_obj(sig);
+	if (w.entries != stack_entries)
+		kfree(w.entries);
+	return ret;
+}
+
+long lsw_wait(struct lsw_inst *inst, void __user *argp)
+{
+	struct lsw_wait_args __user *uargs = argp;
+	struct lsw_wait_args args;
+	bool signaled = false;
+	int ret;
+
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (args.flags & ~(LSW_WAIT_REALTIME | LSW_WAIT_ALL | LSW_WAIT_SIGNAL))
+		return -EINVAL;
+
+	ret = wait_objs(inst, &args, &signaled);
+
+	/*
+	 * If we are going to be restarted (by the kernel or by the caller after
+	 * EINTR), the signal half must not run twice.
+	 */
+	if (signaled && put_user(args.flags & ~LSW_WAIT_SIGNAL, &uargs->flags))
+		return -EFAULT;
+	if ((!ret || ret == -EOWNERDEAD) && put_user(args.index, &uargs->index))
+		return -EFAULT;
+	return ret;
+}
+
+long lsw_ntsync_wait(struct lsw_inst *inst, void __user *argp, bool all)
+{
+	struct ntsync_wait_args __user *uargs = argp;
+	struct ntsync_wait_args args;
+	struct lsw_wait_args lsw;
+	bool signaled = false;
+	int ret;
+
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (args.pad || (args.flags & ~NTSYNC_WAIT_REALTIME))
+		return -EINVAL;
+
+	lsw = (struct lsw_wait_args) {
+		.timeout = args.timeout,
+		.objs = args.objs,
+		.count = args.count,
+		.flags = args.flags | (all ? LSW_WAIT_ALL : 0),
+		.owner = args.owner,
+		.alert = args.alert,
+	};
+	ret = wait_objs(inst, &lsw, &signaled);
+	if ((!ret || ret == -EOWNERDEAD) && put_user(lsw.index, &uargs->index))
+		return -EFAULT;
+	return ret;
+}
+
+static long port_remove(struct lsw_obj *port, void __user *argp)
+{
+	struct lsw_port_remove_args __user *uargs = argp;
+	struct lsw_packet __user *out;
+	struct lsw_port_remove_args args;
+	struct lsw_wentry entries[2];
+	struct lsw_waiter w = {
+		.count = 1,
+		.remove = true,
+		.entries = entries,
+	};
+	struct lsw_obj *alert = NULL;
+	struct lsw_msg *msg, *next;
+	LIST_HEAD(msgs);
+	u32 index, total = 1, count = 0;
+	int ret;
+
+	if (port->type != LSW_OBJ_PORT)
+		return -EINVAL;
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (!args.max || (args.flags & ~LSW_WAIT_REALTIME) || args.pad)
+		return -EINVAL;
+
+	entries[0].obj = port;
+	if (args.alert) {
+		alert = get_obj(port->inst, args.alert);
+		if (!alert)
+			return -EINVAL;
+		entries[total++].obj = alert;
+	}
+
+	ret = do_wait(port->inst, &w, total, args.timeout,
+		      args.flags & LSW_WAIT_REALTIME, &index);
+	if (alert)
+		put_obj(alert);
+	if (ret)
+		return ret;
+	if (w.shutdown)
+		return -EOWNERDEAD;
+
+	if (w.msg) {
+		list_add_tail(&w.msg->node, &msgs);
+
+		/* The rest of a batch is whatever is there right now. */
+		if (args.max > 1) {
+			bool all = obj_lock(port);
+			u32 want = args.max - 1;
+
+			while (want-- && port->count) {
+				list_move_tail(port->msgs.next, &msgs);
+				port->count--;
+			}
+			obj_unlock(port, all);
+		}
+	}
+
+	/*
+	 * Packets that cannot be delivered because of a bad pointer are lost.
+	 * The same happens on NT, where they are dequeued before the probe.
+	 */
+	out = u64_to_user_ptr(args.packets);
+	list_for_each_entry_safe(msg, next, &msgs, node) {
+		if (!ret && copy_to_user(&out[count], &msg->pkt, sizeof(msg->pkt)))
+			ret = -EFAULT;
+		else
+			count++;
+		kmem_cache_free(lsw_msg_cache, msg);
+	}
+	if (put_user(count, &uargs->count) || put_user(index == 1, &uargs->alerted))
+		ret = -EFAULT;
+	return ret;
+}
+
+/* ---- object files ------------------------------------------------- */
+
+static long obj_ioctl(struct file *file, unsigned int cmd, unsigned long parm)
+{
+	struct lsw_obj *obj = file->private_data;
+	void __user *argp = (void __user *)parm;
+	struct lsw_wake wake = { };
+	u32 val, prev;
+	bool all;
+	int ret;
+
+	switch (cmd) {
+	case NTSYNC_IOC_SEM_RELEASE:
+		if (get_user(val, (u32 __user *)argp))
+			return -EFAULT;
+		ret = sem_release(obj, val, &prev, &wake);
+		break;
+
+	case NTSYNC_IOC_MUTEX_UNLOCK: {
+		struct ntsync_mutex_args __user *args = argp;
+
+		if (get_user(val, &args->owner))
+			return -EFAULT;
+		ret = mutant_release(obj, val, &prev, &wake);
+		argp = &args->count;
+		break;
+	}
+
+	case NTSYNC_IOC_MUTEX_KILL:
+		if (get_user(val, (u32 __user *)argp))
+			return -EFAULT;
+		ret = mutant_kill(obj, val, &wake);
+		wake_flush(&wake, false);
+		return ret;
+
+	case NTSYNC_IOC_EVENT_SET:
+		ret = event_op(obj, EVENT_SET, &prev, &wake);
+		break;
+	case NTSYNC_IOC_EVENT_RESET:
+		ret = event_op(obj, EVENT_RESET, &prev, &wake);
+		break;
+	case NTSYNC_IOC_EVENT_PULSE:
+		ret = event_op(obj, EVENT_PULSE, &prev, &wake);
+		break;
+
+	case NTSYNC_IOC_SEM_READ: {
+		struct ntsync_sem_args args;
+
+		if (obj->type != LSW_OBJ_SEM)
+			return -EINVAL;
+		all = obj_lock(obj);
+		args.count = obj->count;
+		args.max = obj->max;
+		obj_unlock(obj, all);
+		return copy_to_user(argp, &args, sizeof(args)) ? -EFAULT : 0;
+	}
+	case NTSYNC_IOC_MUTEX_READ: {
+		struct ntsync_mutex_args args;
+
+		if (obj->type != LSW_OBJ_MUTEX)
+			return -EINVAL;
+		all = obj_lock(obj);
+		args.count = obj->count;
+		args.owner = obj->owner;
+		ret = obj->dead ? -EOWNERDEAD : 0;
+		obj_unlock(obj, all);
+		return copy_to_user(argp, &args, sizeof(args)) ? -EFAULT : ret;
+	}
+	case NTSYNC_IOC_EVENT_READ: {
+		struct ntsync_event_args args;
+
+		if (obj->type != LSW_OBJ_EVENT)
+			return -EINVAL;
+		all = obj_lock(obj);
+		args.manual = obj->manual;
+		args.signaled = obj->count;
+		obj_unlock(obj, all);
+		return copy_to_user(argp, &args, sizeof(args)) ? -EFAULT : 0;
+	}
+
+	case LSW_IOC_OBJ_INFO: {
+		struct lsw_obj_info info = {
+			.type = obj->type,
+			.slot = obj->slot,
+			.manual = obj->manual,
+			.max = obj->max,
+		};
+
+		return copy_to_user(argp, &info, sizeof(info)) ? -EFAULT : 0;
+	}
+
+	case LSW_IOC_PORT_POST:
+		return port_post(obj, argp);
+	case LSW_IOC_PORT_REMOVE:
+		return port_remove(obj, argp);
+	case LSW_IOC_PORT_SHUTDOWN:
+		return port_shutdown(obj);
+	case LSW_IOC_PORT_QUERY:
+		if (obj->type != LSW_OBJ_PORT)
+			return -EINVAL;
+		return put_user(READ_ONCE(obj->count), (u32 __user *)argp);
+
+	default:
+		return -ENOIOCTLCMD;
+	}
+
+	wake_flush(&wake, false);
+	if (!ret && put_user(prev, (u32 __user *)argp))
+		ret = -EFAULT;
+	return ret;
+}
+
+static void free_obj(struct lsw_obj *obj)
+{
+	struct lsw_msg *msg, *next;
+
+	list_for_each_entry_safe(msg, next, &obj->msgs, node)
+		kmem_cache_free(lsw_msg_cache, msg);
+	lsw_slot_free(obj->inst, obj);
+	lsw_inst_put(obj->inst);
+	kmem_cache_free(lsw_obj_cache, obj);
+}
+
+static int obj_release(struct inode *inode, struct file *file)
+{
+	free_obj(file->private_data);
+	return 0;
+}
+
+static const struct file_operations lsw_obj_fops = {
+	.owner		= THIS_MODULE,
+	.release	= obj_release,
+	.unlocked_ioctl	= obj_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
+};
+
+static struct lsw_obj *alloc_obj(struct lsw_inst *inst, enum lsw_obj_type type)
+{
+	struct lsw_obj *obj;
+
+	obj = kmem_cache_zalloc(lsw_obj_cache, GFP_KERNEL_ACCOUNT);
+	if (!obj)
+		return NULL;
+	spin_lock_init(&obj->lock);
+	INIT_LIST_HEAD(&obj->any_waiters);
+	INIT_LIST_HEAD(&obj->all_waiters);
+	INIT_LIST_HEAD(&obj->msgs);
+	obj->type = type;
+	obj->inst = inst;
+	lsw_inst_get(inst);
+
+	/* Without a slot the object still works, just never without a syscall. */
+	obj->slot = LSW_NO_SLOT;
+	obj->state = &obj->private_state;
+	lsw_slot_alloc(inst, obj);
+	return obj;
+}
+
+/* Publish the initial state and return a new fd for @obj, consuming it. */
+static long install_obj(struct lsw_obj *obj)
+{
+	struct file *file;
+	int fd;
+
+	spin_lock(&obj->lock);
+	obj_store(obj);
+	spin_unlock(&obj->lock);
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		free_obj(obj);
+		return fd;
+	}
+	file = anon_inode_getfile("lsw", &lsw_obj_fops, obj, O_RDWR);
+	if (IS_ERR(file)) {
+		put_unused_fd(fd);
+		free_obj(obj);
+		return PTR_ERR(file);
+	}
+	obj->file = file;
+	fd_install(fd, file);
+	return fd;
+}
+
+long lsw_create_sem(struct lsw_inst *inst, void __user *argp)
+{
+	struct ntsync_sem_args args;
+	struct lsw_obj *obj;
+
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (args.count > args.max)
+		return -EINVAL;
+	obj = alloc_obj(inst, LSW_OBJ_SEM);
+	if (!obj)
+		return -ENOMEM;
+	obj->count = args.count;
+	obj->max = args.max;
+	return install_obj(obj);
+}
+
+long lsw_create_mutex(struct lsw_inst *inst, void __user *argp)
+{
+	struct ntsync_mutex_args args;
+	struct lsw_obj *obj;
+
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (!args.owner != !args.count)
+		return -EINVAL;
+	obj = alloc_obj(inst, LSW_OBJ_MUTEX);
+	if (!obj)
+		return -ENOMEM;
+	obj->count = args.count;
+	obj->owner = args.owner;
+	return install_obj(obj);
+}
+
+long lsw_create_event(struct lsw_inst *inst, void __user *argp)
+{
+	struct ntsync_event_args args;
+	struct lsw_obj *obj;
+
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	obj = alloc_obj(inst, LSW_OBJ_EVENT);
+	if (!obj)
+		return -ENOMEM;
+	obj->manual = !!args.manual;
+	obj->count = !!args.signaled;
+	return install_obj(obj);
+}
+
+long lsw_create_port(struct lsw_inst *inst)
+{
+	struct lsw_obj *obj = alloc_obj(inst, LSW_OBJ_PORT);
+
+	return obj ? install_obj(obj) : -ENOMEM;
+}
+
+int __init lsw_sync_init(void)
+{
+	lsw_obj_cache = KMEM_CACHE(lsw_obj, SLAB_HWCACHE_ALIGN);
+	if (!lsw_obj_cache)
+		return -ENOMEM;
+	lsw_msg_cache = KMEM_CACHE(lsw_msg, 0);
+	if (!lsw_msg_cache) {
+		kmem_cache_destroy(lsw_obj_cache);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+void lsw_sync_exit(void)
+{
+	kmem_cache_destroy(lsw_msg_cache);
+	kmem_cache_destroy(lsw_obj_cache);
+}

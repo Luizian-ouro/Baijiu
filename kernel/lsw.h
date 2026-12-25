@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _LSW_H
+#define _LSW_H
+
+#include <linux/atomic.h>
+#include <linux/fs.h>
+#include <linux/idr.h>
+#include <linux/kref.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/sched.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+#include <linux/version.h>
+
+#include "../include/uapi/lsw.h"
+
+#undef pr_fmt
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+#define LSW_SLOTS_PER_PAGE	(PAGE_SIZE / sizeof(struct lsw_slot))
+#define LSW_ARENA_PAGES		(1u << 14)	/* 64 MiB, 1M objects */
+#define LSW_MAX_SLOTS		(LSW_ARENA_PAGES * LSW_SLOTS_PER_PAGE)
+
+/* One open of /dev/lsw: a private namespace of objects, like an ntsync fd. */
+struct lsw_inst {
+	struct kref ref;
+
+	/*
+	 * Serialises everything that has to look at several objects at once.
+	 * Lock order: all_lock, then any number of obj->lock.  Nobody who
+	 * holds only an obj->lock ever waits for all_lock, so the order in
+	 * which obj->locks are taken under it is irrelevant.
+	 */
+	spinlock_t all_lock;
+
+	struct mutex arena_lock;	/* allocation of arena pages */
+	struct ida slots;
+	struct page **arena;		/* LSW_ARENA_PAGES entries */
+};
+
+struct lsw_msg {
+	struct list_head node;
+	struct lsw_packet pkt;
+};
+
+struct lsw_obj {
+	spinlock_t lock;
+	u8 type;			/* enum lsw_obj_type */
+	bool manual;			/* event */
+	bool shutdown;			/* port */
+
+	/*
+	 * True while the kernel copy below stays authoritative between two
+	 * operations, i.e. while there are waiters or the state cannot be
+	 * expressed in the shared word.
+	 */
+	bool kowned;
+	bool dead;			/* mutex was abandoned */
+	u32 owner;			/* mutex */
+	u32 count;			/* signaled / count / recursion / depth */
+	u32 max;			/* semaphore */
+	u32 all_count;			/* length of all_waiters */
+
+	atomic64_t *state;		/* shared word, or &private_state */
+	struct list_head any_waiters;
+	struct list_head all_waiters;
+
+	struct lsw_inst *inst;
+	struct file *file;
+	u32 slot;
+	struct list_head msgs;		/* port */
+	atomic64_t private_state;
+};
+
+/* lsw_main.c */
+void lsw_inst_get(struct lsw_inst *inst);
+void lsw_inst_put(struct lsw_inst *inst);
+int lsw_slot_alloc(struct lsw_inst *inst, struct lsw_obj *obj);
+void lsw_slot_free(struct lsw_inst *inst, struct lsw_obj *obj);
+
+/* lsw_sync.c */
+int lsw_sync_init(void);
+void lsw_sync_exit(void);
+long lsw_create_sem(struct lsw_inst *inst, void __user *argp);
+long lsw_create_mutex(struct lsw_inst *inst, void __user *argp);
+long lsw_create_event(struct lsw_inst *inst, void __user *argp);
+long lsw_create_port(struct lsw_inst *inst);
+long lsw_ntsync_wait(struct lsw_inst *inst, void __user *argp, bool all);
+long lsw_wait(struct lsw_inst *inst, void __user *argp);
+
+/* lsw_binfmt.c */
+int lsw_binfmt_init(void);
+void lsw_binfmt_exit(void);
+
+/* lsw_syscall.c */
+int lsw_syscall_init(void);
+void lsw_syscall_exit(void);
+bool lsw_syscall_available(void);
+
+#endif

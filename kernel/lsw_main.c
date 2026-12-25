@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * lsw_main.c - device node, instances and the shared state arena
+ */
+#include <linux/compat.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include "lsw.h"
+
+static bool ntsync_node;
+module_param(ntsync_node, bool, 0444);
+MODULE_PARM_DESC(ntsync_node,
+		 "also provide /dev/ntsync, for kernels without the ntsync driver");
+
+/* ---- arena -------------------------------------------------------- */
+
+/* Give @obj a word in the shared arena.  Failure is not fatal for callers. */
+int lsw_slot_alloc(struct lsw_inst *inst, struct lsw_obj *obj)
+{
+	struct lsw_slot *slot;
+	struct page *page;
+	int id;
+
+	id = ida_alloc_max(&inst->slots, LSW_MAX_SLOTS - 1, GFP_KERNEL);
+	if (id < 0)
+		return id;
+
+	page = smp_load_acquire(&inst->arena[id / LSW_SLOTS_PER_PAGE]);
+	if (!page) {
+		mutex_lock(&inst->arena_lock);
+		page = inst->arena[id / LSW_SLOTS_PER_PAGE];
+		if (!page) {
+			page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+			/* pairs with the acquire above and in the fault handler */
+			smp_store_release(&inst->arena[id / LSW_SLOTS_PER_PAGE], page);
+		}
+		mutex_unlock(&inst->arena_lock);
+		if (!page) {
+			ida_free(&inst->slots, id);
+			return -ENOMEM;
+		}
+	}
+
+	slot = (struct lsw_slot *)page_address(page) + id % LSW_SLOTS_PER_PAGE;
+	obj->slot = id;
+	obj->state = (atomic64_t *)&slot->state;
+	return 0;
+}
+
+void lsw_slot_free(struct lsw_inst *inst, struct lsw_obj *obj)
+{
+	if (obj->slot == LSW_NO_SLOT)
+		return;
+	atomic64_set(obj->state, (s64)LSW_STATE_KERNEL);
+	ida_free(&inst->slots, obj->slot);
+}
+
+static vm_fault_t lsw_arena_fault(struct vm_fault *vmf)
+{
+	struct lsw_inst *inst = vmf->vma->vm_private_data;
+	struct page *page;
+
+	if (vmf->pgoff >= LSW_ARENA_PAGES)
+		return VM_FAULT_SIGBUS;
+	page = smp_load_acquire(&inst->arena[vmf->pgoff]);
+	if (!page)
+		return VM_FAULT_SIGBUS;
+	get_page(page);
+	vmf->page = page;
+	return 0;
+}
+
+static const struct vm_operations_struct lsw_arena_vm_ops = {
+	.fault = lsw_arena_fault,
+};
+
+static int lsw_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	if (!(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
+		return -EINVAL;
+	if (vma->vm_pgoff + vma_pages(vma) > LSW_ARENA_PAGES)
+		return -EINVAL;
+
+	/* The vma pins the file and the file pins the instance. */
+	vma->vm_private_data = file->private_data;
+	vma->vm_ops = &lsw_arena_vm_ops;
+	vm_flags_mod(vma, VM_DONTEXPAND | VM_DONTDUMP, VM_MAYEXEC);
+	return 0;
+}
+
+/* ---- instances ---------------------------------------------------- */
+
+static void lsw_inst_free(struct kref *ref)
+{
+	struct lsw_inst *inst = container_of(ref, struct lsw_inst, ref);
+	unsigned int i;
+
+	for (i = 0; i < LSW_ARENA_PAGES; i++)
+		if (inst->arena[i])
+			put_page(inst->arena[i]);
+	kvfree(inst->arena);
+	ida_destroy(&inst->slots);
+	kfree(inst);
+}
+
+void lsw_inst_get(struct lsw_inst *inst)
+{
+	kref_get(&inst->ref);
+}
+
+void lsw_inst_put(struct lsw_inst *inst)
+{
+	kref_put(&inst->ref, lsw_inst_free);
+}
+
+static int lsw_open(struct inode *inode, struct file *file)
+{
+	struct lsw_inst *inst;
+
+	inst = kzalloc(sizeof(*inst), GFP_KERNEL_ACCOUNT);
+	if (!inst)
+		return -ENOMEM;
+	inst->arena = kvcalloc(LSW_ARENA_PAGES, sizeof(*inst->arena),
+			       GFP_KERNEL_ACCOUNT);
+	if (!inst->arena) {
+		kfree(inst);
+		return -ENOMEM;
+	}
+	kref_init(&inst->ref);
+	spin_lock_init(&inst->all_lock);
+	mutex_init(&inst->arena_lock);
+	ida_init(&inst->slots);
+
+	file->private_data = inst;
+	return nonseekable_open(inode, file);
+}
+
+static int lsw_release(struct inode *inode, struct file *file)
+{
+	lsw_inst_put(file->private_data);
+	return 0;
+}
+
+static long lsw_get_version(void __user *argp)
+{
+	struct lsw_version_args args = {
+		.abi = LSW_ABI_VERSION,
+		.features = LSW_FEAT_ARENA | LSW_FEAT_PORTS | LSW_FEAT_SIGNAL_WAIT,
+		.arena_size = (u64)LSW_ARENA_PAGES * PAGE_SIZE,
+	};
+
+	if (lsw_syscall_available())
+		args.features |= LSW_FEAT_SYSCALL;
+	return copy_to_user(argp, &args, sizeof(args)) ? -EFAULT : 0;
+}
+
+static long lsw_ioctl(struct file *file, unsigned int cmd, unsigned long parm)
+{
+	struct lsw_inst *inst = file->private_data;
+	void __user *argp = (void __user *)parm;
+
+	switch (cmd) {
+	case NTSYNC_IOC_CREATE_SEM:
+		return lsw_create_sem(inst, argp);
+	case NTSYNC_IOC_CREATE_MUTEX:
+		return lsw_create_mutex(inst, argp);
+	case NTSYNC_IOC_CREATE_EVENT:
+		return lsw_create_event(inst, argp);
+	case NTSYNC_IOC_WAIT_ANY:
+		return lsw_ntsync_wait(inst, argp, false);
+	case NTSYNC_IOC_WAIT_ALL:
+		return lsw_ntsync_wait(inst, argp, true);
+	case LSW_IOC_VERSION:
+		return lsw_get_version(argp);
+	case LSW_IOC_WAIT:
+		return lsw_wait(inst, argp);
+	case LSW_IOC_CREATE_PORT:
+		return lsw_create_port(inst);
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+
+static const struct file_operations lsw_fops = {
+	.owner		= THIS_MODULE,
+	.open		= lsw_open,
+	.release	= lsw_release,
+	.unlocked_ioctl	= lsw_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
+	.mmap		= lsw_mmap,
+};
+
+static struct miscdevice lsw_misc = {
+	.minor	= MISC_DYNAMIC_MINOR,
+	.name	= "lsw",
+	.fops	= &lsw_fops,
+	.mode	= 0666,
+};
+
+static struct miscdevice lsw_ntsync_misc = {
+	.minor	= MISC_DYNAMIC_MINOR,
+	.name	= "ntsync",
+	.fops	= &lsw_fops,
+	.mode	= 0666,
+};
+
+static int __init lsw_init(void)
+{
+	int ret;
+
+	BUILD_BUG_ON(sizeof(struct lsw_slot) != 64);
+	BUILD_BUG_ON(sizeof(struct lsw_wait_args) != 40);
+	BUILD_BUG_ON(sizeof(struct lsw_packet) != 32);
+	BUILD_BUG_ON(sizeof(struct lsw_port_remove_args) != 40);
+
+	ret = lsw_sync_init();
+	if (ret)
+		return ret;
+
+	/* Optional: without ftrace we simply do not advertise the feature. */
+	ret = lsw_syscall_init();
+	if (ret)
+		pr_info("raw NT syscall redirection unavailable (%d)\n", ret);
+
+	ret = misc_register(&lsw_misc);
+	if (ret)
+		goto err_syscall;
+	if (ntsync_node) {
+		ret = misc_register(&lsw_ntsync_misc);
+		if (ret) {
+			pr_err("cannot register /dev/ntsync (%d); is the ntsync driver loaded?\n",
+			       ret);
+			goto err_misc;
+		}
+	}
+	ret = lsw_binfmt_init();
+	if (ret)
+		goto err_ntsync;
+
+	pr_info("Linux Subsystem for Windows, ABI %d\n", LSW_ABI_VERSION);
+	return 0;
+
+err_ntsync:
+	if (ntsync_node)
+		misc_deregister(&lsw_ntsync_misc);
+err_misc:
+	misc_deregister(&lsw_misc);
+err_syscall:
+	lsw_syscall_exit();
+	lsw_sync_exit();
+	return ret;
+}
+
+static void __exit lsw_exit(void)
+{
+	lsw_binfmt_exit();
+	if (ntsync_node)
+		misc_deregister(&lsw_ntsync_misc);
+	misc_deregister(&lsw_misc);
+	lsw_syscall_exit();
+	lsw_sync_exit();
+}
+
+module_init(lsw_init);
+module_exit(lsw_exit);
+
+MODULE_DESCRIPTION("Linux Subsystem for Windows");
+MODULE_LICENSE("GPL");
+MODULE_ALIAS("devname:lsw");
