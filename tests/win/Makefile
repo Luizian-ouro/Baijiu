@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = sync iocp syscalls bench args win7 d3d11 d3d12
+CONSOLE = console sync iocp syscalls bench args win7 d3d11 d3d12
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll)
 
 CC32 = i686-w64-mingw32-gcc

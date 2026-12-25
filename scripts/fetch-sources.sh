@@ -15,18 +15,20 @@ checkout() {	# name url rev
 		git -C "$dir" fetch -q --depth 1 origin "$3"
 }
 
-# .NET (wine-mono) and HTML (wine-gecko) support
-fetch() {	# path sha256
+# .NET (wine-mono), HTML (wine-gecko) and Unicode (ICU) support
+fetch() {	# url sha256
 	file=$SRC/dl/${1##*/}
-	[ -f "$file" ] || curl -fL -o "$file" "$WINEHQ/$1"
+	[ -f "$file" ] || curl -fsSL -o "$file" "$1"
 	echo "$2  $file" | sha256sum -c --quiet - || { rm -f "$file"; exit 1; }
 }
 
 mkdir -p "$SRC/dl"
 if [ -z "$LSW_NO_ADDONS" ]; then
-	fetch "$MONO" "$MONO_SHA"
-	fetch "$GECKO32" "$GECKO32_SHA"
-	fetch "$GECKO64" "$GECKO64_SHA"
+	fetch "$WINEHQ/$MONO" "$MONO_SHA"
+	fetch "$WINEHQ/$GECKO32" "$GECKO32_SHA"
+	fetch "$WINEHQ/$GECKO64" "$GECKO64_SHA"
+	fetch "$PROTON_RAW/$ICU32" "$ICU32_SHA"
+	fetch "$PROTON_RAW/$ICU64" "$ICU64_SHA"
 fi
 for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
 	# shellcheck disable=SC2086

@@ -24,6 +24,14 @@ GECKO32_SHA=2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6
 GECKO64=wine-gecko/2.47.4/wine-gecko-2.47.4-x86_64.tar.xz
 GECKO64_SHA=fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814
 
+# Windows 10 has ICU, and .NET uses it.  Wine's icu.dll forwards to these DLLs,
+# which are part of Proton.
+PROTON_RAW=https://raw.githubusercontent.com/ValveSoftware/Proton/e78e12322b45bb31e95420a98d41e9aa13c2c07f
+ICU32=icu/icu-6.8.2-x86.tar.xz
+ICU32_SHA=baca946cfcd542ef6db86193660dfd65040673ce293ee46ad9442fdd3286b640
+ICU64=icu/icu-6.8.2-x86_64.tar.xz
+ICU64_SHA=5fc3a5cf3af42d96f11c59db3033401ebd9488a2807175dd1931c873ca9a3387
+
 # replaces Wine's copy of vkd3d, whose HLSL compiler is behind D3DCompile()
 VKD3D_LIB=2.2
 VKD3D_LIB_SHA=6f8cdbfc52e36eb74ab6aff42b1e958c3d9af912ab8f23d16d63711f2bab051b

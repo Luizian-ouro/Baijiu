@@ -1,0 +1,156 @@
+#!/bin/bash
+# Run well-known Windows programs, as their authors distribute them, through
+# the kernel's PE handler.
+#
+#   tests/apps/run.sh fetch                               download them (380 MB)
+#   tests/qemu/run.sh -k <release> -m 6G -t 3600 -- tests/apps/run.sh [test...]
+#
+# LSW_APPS is the download directory, build/apps by default.  LSW_PREFIX may
+# point to a ready-made prefix.
+top=$(cd "$(dirname "$0")/../.." && pwd)
+here=$top/tests/apps
+apps=${LSW_APPS:-$top/build/apps}
+
+list="
+78afa2a1c773caf3cf7edf62f857d2a8a5da55fb0fff5da416074c0d28b2b55f 7z64.exe https://github.com/ip7z/7zip/releases/download/25.01/7z2501-x64.exe
+b96831eec5928384f0543d6b57c1f802952a0f2668e662882c0a785a2b52fb3b 7z32.exe https://github.com/ip7z/7zip/releases/download/25.01/7z2501.exe
+8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb py312.zip https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip
+760dc79bcb434ee80b1001a30bb6f798287881851bac6d8137867894d40ef1fc py38-32.zip https://www.python.org/ftp/python/3.8.10/python-3.8.10-embed-win32.zip
+2b8f2256382f97ad51e29ff71f702961af466c4616393f767455501e6aece9b8 node.zip https://nodejs.org/dist/v22.12.0/node-v22.12.0-win-x64.zip
+16c59ac9196b63afb872ce9b47f945b9821a3e1542ec125f16f6085a1c0f3c39 go.zip https://go.dev/dl/go1.23.4.windows-amd64.zip
+8c7fffbf4eec1f43e63153cca6deb018e4360d4d6b0d99bbdd2a541c53b7fa1c sqlite.zip https://www.sqlite.org/2024/sqlite-tools-win-x64-3470200.zip
+63e57c907ba20e3a29753810945b42528beff1c029c2f0723a2882458994ed8e npp.zip https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.5/npp.8.7.5.portable.x64.zip
+2f109b4bed56fa320c542f1d65eaddf1b2a01faa2a533654149ccf96b1eefa53 putty.exe https://the.earth.li/~sgtatham/putty/0.82/w32/putty.exe
+d0f534024c42afd6cb4d38907c25cd2b249b79bbe6cc1dbee8e3e37c2b6e25a1 rg.zip https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip
+64f467376f2ee364ba389461df4a29a8f8dd9aa38120d29046e70b9c82045d97 nuget.exe https://dist.nuget.org/win-x86-commandline/v6.12.2/nuget.exe
+ed49ce5adb2162cc4a835d740486be729ba904627cca71fcb6c2b95be11b993d pwsh.zip https://github.com/PowerShell/PowerShell/releases/download/v7.4.6/PowerShell-7.4.6-win-x64.zip
+"
+
+if [ "$1" = fetch ]; then
+	mkdir -p "$apps"
+	while read -r sum name url; do
+		[ "$url" ] || continue
+		[ -f "$apps/$name" ] || curl -sSfL -o "$apps/$name" "$url" || exit 1
+		echo "$sum  $apps/$name" | sha256sum -c - || exit 1
+	done <<< "$list"
+	exit
+fi
+
+export HOME=${HOME:-/root}
+status=0
+insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" loader="$top/build/tools/lsw" || exit 1
+chmod 666 /dev/lsw
+ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || busybox ip link set lo up
+. "$top/tests/desktop.sh"
+xserver
+work=$(mktemp -d)
+cd "$work" || exit 1
+
+check() {	# name expected-text command...
+	local name=$1 text=$2 out rc start=$SECONDS
+	shift 2
+	out=$(timeout "${TIMEOUT:-900}" "$@" 2>&1 < /dev/null)
+	rc=$?
+	out=${out//$'\r'/}
+	if [ $rc = 0 ] && [[ $out == *"$text"* ]]; then
+		echo "PASS $name ($((SECONDS - start))s)"
+		[ "$VERBOSE" ] && echo "$out" | tail -n 25 | sed 's/^/     /'
+	else
+		echo "FAIL $name (status $rc, $((SECONDS - start))s)"
+		status=1
+		echo "$out" | tail -n 40 | sed 's/^/     /'
+	fi
+}
+
+unpack() {
+	mkdir -p "$1" && python3 -I -m zipfile -e "$apps/$1.zip" "$1"
+	find "$1" -name '*.exe' -exec chmod +x {} +
+}
+
+# Files are on the work disk, which programs see as drive Z:.
+win() { echo "Z:${1//\//\\}"; }
+
+screenshot() {	# name window-title seconds
+	local i
+	for ((i = 0; i < $3; i++)); do
+		if xwininfo -root -tree 2>/dev/null | grep -q "$2"; then
+			sleep 15
+			[ "$LSW_OUT" ] && xwd -root -silent > "$LSW_OUT/$1.xwd"
+			echo "PASS $1 shows its window"
+			return
+		fi
+		sleep 1
+	done
+	echo "FAIL $1: no window"
+	status=1
+}
+
+for t in ${*:-7z sqlite rg python node go dotnet pwsh gui}; do
+	case $t in
+	7z)
+		for a in 64 32; do
+			# the installer, then the program it installed
+			cp "$apps/7z$a.exe" . && chmod +x "7z$a.exe"
+			check "7-Zip $a-bit installer" "" "./7z$a.exe" /S "/D=$(win "$work/7zip$a")"
+			chmod +x 7zip$a/*.exe
+			check "7-Zip $a-bit compress" "Everything is Ok" "./7zip$a/7z.exe" a -mx3 -mmt4 "t$a.7z" "$(win "$top/kernel")" "$(win "$apps/sqlite.zip")"
+			check "7-Zip $a-bit test" "Everything is Ok" "./7zip$a/7z.exe" t "t$a.7z"
+		done
+		;;
+	sqlite)
+		unpack sqlite
+		check "SQLite" "333283335000" ./sqlite/sqlite3.exe t.db \
+			"create table t(a); with recursive n(i) as (select 1 union all select i+1 from n where i<9999) insert into t select i from n; create index x on t(a); select sum(a*a) from t;"
+		;;
+	rg)
+		unpack rg
+		check "ripgrep" "obj_consume" ./rg/*/rg.exe -n obj_consume "$(win "$top/kernel")"
+		;;
+	python)
+		unpack py312
+		unpack py38-32
+		cp "$here/check.py" .
+		check "Python 3.12 64-bit" ": 0 failures" ./py312/python.exe check.py
+		check "Python 3.8 32-bit" ": 0 failures" ./py38-32/python.exe check.py
+		;;
+	node)
+		unpack node
+		cp "$here/check.js" .
+		check "Node.js 22" ": 0 failures" ./node/*/node.exe check.js
+		;;
+	go)
+		unpack go
+		cp "$here/main.go.txt" main.go
+		export GOFLAGS=-mod=mod GOTOOLCHAIN=local GOCACHE GOTMPDIR
+		GOCACHE=$(win "$work/gocache")
+		check "Go 1.23 compiles" "" ./go/go/bin/go.exe build -o t.exe main.go
+		chmod +x t.exe
+		check "Go 1.23 program" "0 failures" ./t.exe
+		;;
+	dotnet)
+		# .NET Framework, that is wine-mono
+		cp "$apps/nuget.exe" . && chmod +x nuget.exe
+		check ".NET Framework 4 (NuGet)" "NuGet Version: 6.12.2" ./nuget.exe help
+		;;
+	pwsh)
+		unpack pwsh
+		export POWERSHELL_TELEMETRY_OPTOUT=1
+		check ".NET 8 (PowerShell 7.4)" "sum=5050 Win32NT" ./pwsh/pwsh.exe -NoProfile -NonInteractive -Command \
+			'$s = (1..100 | ForEach-Object -Parallel { $_ } -ThrottleLimit 4 | Measure-Object -Sum).Sum; "sum=$s $([Environment]::OSVersion.Platform)"'
+		;;
+	gui)
+		desktop
+		unpack npp
+		cp "$apps/putty.exe" . && chmod +x putty.exe
+		./putty.exe &
+		screenshot PuTTY "PuTTY" 120
+		./npp/notepad++.exe "$(win "$top/README.md")" &
+		screenshot Notepad++ "Notepad++" 300
+		;;
+	esac
+done
+"$top/build/tools/lsw" kill
+sleep 1
+[ "$xvfb" ] && kill "$xvfb"
+rmmod lsw || { echo "FAIL rmmod"; status=1; }
+exit $status

@@ -18,12 +18,8 @@ insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" loader="$lsw" || exit 1
 modprobe ntsync 2>/dev/null
 chmod 666 /dev/lsw /dev/ntsync 2>/dev/null
 
-if command -v Xvfb >/dev/null; then
-	mkdir -p /tmp/.X11-unix
-	Xvfb :5 -screen 0 1024x768x24 >/dev/null 2>&1 &
-	xvfb=$!
-	export DISPLAY=:5
-fi
+. "$top/tests/desktop.sh"
+xserver
 
 default="ntdll:sync ntdll:file ntdll:threadpool ntdll:om ntdll:thread ntdll:exception
 	ntdll:pipe ntdll:virtual ntdll:time ntdll:wow64
@@ -36,6 +32,7 @@ run() {	# mode arch module test
 	local log=$out/$3-$4-$2-$1.txt env=()
 	[ "$1" = ntsync ] && env=(LSW_DISABLE=1)
 	mkdir -p /tmp/work
+	desktop "${env[@]}" >&2
 	(cd /tmp/work && env "${env[@]}" timeout "${TIMEOUT:-300}" "$lsw" "$exe" "$4" < /dev/null) 2>&1 |
 		tr -d '\r' > "$log"
 	local rc=${PIPESTATUS[0]}

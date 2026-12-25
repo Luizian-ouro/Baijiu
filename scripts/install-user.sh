@@ -17,15 +17,27 @@ cp "$top/VERSION" "$marker"
 # STRIP=1 leaves the debugging information out
 make -C "$OBJ/wine" install-lib DESTDIR="$DESTDIR" ${STRIP:+INSTALL_PROGRAM_FLAGS=-s} >/dev/null
 
+# only DLLs with this mark are looked up outside the prefix
+builtin() {
+	"$OBJ/wine/tools/winebuild/winebuild" --builtin "$1"
+}
+
 # next to Wine's own DLLs; the patched loader prefers these
 for arch in x86_64 i386; do
 	mkdir -p "$root/lib/wine/dxvk/$arch-windows"
 	for f in "$OBJ/d3d/dxvk-$arch"/out/bin/*.dll "$OBJ/d3d/vkd3d-proton-$arch"/out/bin/*.dll; do
 		[ -f "$f" ] || continue
 		cp "$f" "$root/lib/wine/dxvk/$arch-windows/"
-		# only DLLs with this mark are looked up outside the prefix
-		"$OBJ/wine/tools/winebuild/winebuild" --builtin \
-			"$root/lib/wine/dxvk/$arch-windows/${f##*/}"
+		builtin "$root/lib/wine/dxvk/$arch-windows/${f##*/}"
+	done
+done
+
+for p in "x86_64 ${ICU64##*/}" "i386 ${ICU32##*/}"; do
+	dir=$root/lib/wine/${p% *}-windows
+	[ -f "$SRC/dl/${p#* }" ] || continue
+	for f in $(tar -tf "$SRC/dl/${p#* }"); do
+		tar -xf "$SRC/dl/${p#* }" -C "$dir" --no-same-owner "$f"
+		builtin "$dir/$f"
 	done
 done
 

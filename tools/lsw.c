@@ -14,7 +14,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <langinfo.h>
 #include <limits.h>
+#include <locale.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -104,6 +106,25 @@ static void prepend_path(const char *var, const char *dir, const char *fallback)
 	setenv(var, old ? format("%s:%s", dir, old) : dir, 1);
 }
 
+/*
+ * In the C locale, which is what services and cron jobs get, Wine would think
+ * that file names can only be ASCII.
+ */
+static void fix_locale(void)
+{
+	const char *all = getenv("LC_ALL");
+
+	if (!setlocale(LC_CTYPE, "") || strcmp(nl_langinfo(CODESET), "ANSI_X3.4-1968"))
+		return;
+	if (!setlocale(LC_CTYPE, "C.UTF-8"))
+		return;
+	if (all && *all) {
+		setenv("LANG", all, 1);
+		unsetenv("LC_ALL");
+	}
+	setenv("LC_CTYPE", "C.UTF-8", 1);
+}
+
 static void setup_environment(void)
 {
 	const char *prefix = prefix_path();
@@ -113,6 +134,8 @@ static void setup_environment(void)
 	setenv("WINELOADER", format("%s/bin/wine", root), 1);
 	setenv("WINESERVER", format("%s/bin/wineserver", root), 1);
 	prepend_path("PATH", format("%s/bin", root), "/usr/local/bin:/usr/bin:/bin");
+
+	fix_locale();
 
 	/* Quiet unless asked otherwise, and no offers to download anything. */
 	setenv("WINEDEBUG", "-all", 0);
@@ -248,7 +271,7 @@ static int status(void)
 	printf("d3d:      %s\n", access(format("%s/lib/wine/dxvk", root), F_OK) ?
 	       "wined3d (DXVK is not installed)" : "DXVK, vkd3d-proton");
 	printf("prefix:   %s%s\n", prefix_path(),
-	       stat(format("%s/system.reg", prefix_path()), &st) ? " (will be created)" : "");
+	       stat(format("%s/drive_c", prefix_path()), &st) ? " (will be created)" : "");
 	fd = open("/dev/lsw", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		printf("module:   no /dev/lsw: %s\n", strerror(errno));
