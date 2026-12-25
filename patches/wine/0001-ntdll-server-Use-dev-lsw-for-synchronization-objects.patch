@@ -1,0 +1,1522 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 05:52:25 +0000
+Subject: [PATCH] ntdll, server: Use /dev/lsw for synchronization objects and
+ completion ports.
+
+/dev/lsw is a superset of /dev/ntsync.  The state of every object is also in
+memory shared with the kernel and all processes of the prefix, so operations
+that neither block nor wake anyone need no system call.  Completion ports live
+in the kernel, too; packets no longer go through the server.
+
+LSW_DISABLE=1 in the server's environment goes back to ntsync.
+---
+ dlls/ntdll/unix/server.c       |   2 +-
+ dlls/ntdll/unix/sync.c         | 517 ++++++++++++++++++++++++++++++---
+ dlls/ntdll/unix/unix_private.h |   4 +
+ dlls/ntdll/unix/virtual.c      |   2 +
+ include/wine/lsw.h             | 204 +++++++++++++
+ include/wine/lsw_fast.h        | 164 +++++++++++
+ server/completion.c            |  21 +-
+ server/inproc_sync.c           | 136 ++++++++-
+ server/object.h                |   4 +
+ server/protocol.def            |   1 +
+ 10 files changed, 1009 insertions(+), 46 deletions(-)
+ create mode 100644 include/wine/lsw.h
+ create mode 100644 include/wine/lsw_fast.h
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 112157b..37767d4 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1705,7 +1705,7 @@ size_t server_init_process(void)
+             }
+             else if (reply->inproc_device)
+             {
+-                inproc_device_fd = wine_server_receive_fd( &handle );
++                init_inproc_sync( wine_server_receive_fd( &handle ));
+                 assert( handle == reply->inproc_device );
+             }
+         }
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 5b1ed88..9609d4e 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -62,6 +62,10 @@
+ #endif
+ 
+ # include "ntsync_tmp.h"
++#ifdef NTSYNC_IOC_EVENT_READ
++# include "wine/lsw.h"
++# include "wine/lsw_fast.h"
++#endif
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -312,6 +316,58 @@ static unsigned int validate_open_object_attributes( const OBJECT_ATTRIBUTES *at
+ 
+ #ifdef NTSYNC_IOC_EVENT_READ
+ 
++/* The LSW kernel module implements the ntsync interface. In addition to that it
++ * keeps the state of every object in shared memory, where it can be modified
++ * without a system call as long as nobody is waiting; it does signal-and-wait
++ * in a single call, and it has completion ports. */
++static struct lsw_slot *lsw_arena;
++static unsigned int lsw_features;
++
++void init_inproc_sync( int fd )
++{
++    struct lsw_version_args args;
++    void *arena;
++
++    inproc_device_fd = fd;
++    if (fd < 0) return;
++    if (ioctl( fd, LSW_IOC_VERSION, &args ) < 0) return;  /* ntsync */
++    lsw_features = args.features;
++    if (lsw_features & LSW_FEAT_ARENA)
++    {
++        arena = mmap( NULL, args.arena_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
++        if (arena != MAP_FAILED) lsw_arena = arena;
++        else ERR( "failed to map shared state: %s\n", strerror( errno ));
++    }
++}
++
++/* does the kernel turn raw syscalls into calls to our dispatcher? */
++BOOL has_lsw_syscalls(void)
++{
++    return !!(lsw_features & LSW_FEAT_SYSCALL);
++}
++
++/* everything about an object that doesn't change */
++struct lsw_object
++{
++    struct lsw_slot *slot;    /* shared state, or NULL */
++    unsigned int     max;     /* limit of a semaphore */
++    unsigned short   type;    /* enum lsw_obj_type */
++    unsigned short   manual;  /* is this a manual reset event? */
++};
++
++static void get_lsw_object( int fd, struct lsw_object *obj )
++{
++    struct lsw_obj_info info;
++
++    memset( obj, 0, sizeof(*obj) );
++    if (!lsw_arena || fd < 0) return;
++    if (ioctl( fd, LSW_IOC_OBJ_INFO, &info ) < 0) return;
++    if (info.slot != LSW_NO_SLOT) obj->slot = &lsw_arena[info.slot];
++    obj->type   = info.type;
++    obj->max    = info.max;
++    obj->manual = info.manual;
++}
++
+ static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
+ {
+     if (ioctl( obj, NTSYNC_IOC_SEM_RELEASE, &count ) < 0)
+@@ -398,29 +454,41 @@ static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
+-                                 int alert_fd, const LARGE_INTEGER *timeout )
++/* convert an NT timeout to an absolute time in ns */
++static __u64 get_linux_timeout( const LARGE_INTEGER *timeout, __u32 *flags )
+ {
+-    struct ntsync_wait_args args = {0};
+-    unsigned long request;
+     struct timespec now;
+-    int ret;
+ 
+-    if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)
+-    {
+-        args.timeout = ~(__u64)0;
+-    }
+-    else if (timeout->QuadPart <= 0)
++    if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE) return ~(__u64)0;
++    if (!timeout->QuadPart) return 0;
++    if (timeout->QuadPart < 0)
+     {
+         clock_gettime( CLOCK_MONOTONIC, &now );
+-        args.timeout = ((ULONGLONG)now.tv_sec * NSECPERSEC) + now.tv_nsec + (-timeout->QuadPart * 100);
+-    }
+-    else
+-    {
+-        args.timeout = (timeout->QuadPart * 100) - (SECS_1601_TO_1970 * NSECPERSEC);
+-        args.flags |= NTSYNC_WAIT_REALTIME;
++        return ((ULONGLONG)now.tv_sec * NSECPERSEC) + now.tv_nsec + (-timeout->QuadPart * 100);
+     }
++    *flags |= NTSYNC_WAIT_REALTIME;
++    return (timeout->QuadPart * 100) - (SECS_1601_TO_1970 * NSECPERSEC);
++}
+ 
++/* the alert event has been signaled, fetch the user APC */
++static NTSTATUS linux_user_apc(void)
++{
++    static const LARGE_INTEGER timeout;
++    NTSTATUS ret;
++
++    ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &timeout );
++    assert( ret == STATUS_USER_APC );
++    return ret;
++}
++
++static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
++                                 int alert_fd, const LARGE_INTEGER *timeout )
++{
++    struct ntsync_wait_args args = {0};
++    unsigned long request;
++    int ret;
++
++    args.timeout = get_linux_timeout( timeout, &args.flags );
+     args.objs = (uintptr_t)objs;
+     args.count = count;
+     args.owner = GetCurrentThreadId();
+@@ -435,15 +503,7 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
+ 
+     if (!ret)
+     {
+-        if (args.index == count)
+-        {
+-            static const LARGE_INTEGER timeout;
+-
+-            ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &timeout );
+-            assert( ret == STATUS_USER_APC );
+-            return ret;
+-        }
+-
++        if (args.index == count) return linux_user_apc();
+         return type != WaitAll ? args.index : 0;
+     }
+     if (errno == EOWNERDEAD) return STATUS_ABANDONED + (type != WaitAll ? args.index : 0);
+@@ -451,8 +511,285 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
+     return errno_to_status( errno );
+ }
+ 
++/* The lsw_* functions below return STATUS_NOT_IMPLEMENTED if the operation needs the kernel. */
++
++static NTSTATUS lsw_release_semaphore( const struct lsw_object *obj, ULONG count, ULONG *prev_count )
++{
++    unsigned int prev;
++
++    switch (lsw_fast_sem_release( obj->slot, obj->max, count, &prev ))
++    {
++    case LSW_DONE:  break;
++    case LSW_LIMIT: return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++    default:        return STATUS_NOT_IMPLEMENTED;
++    }
++    if (prev_count) *prev_count = prev;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS lsw_change_event( const struct lsw_object *obj, unsigned int state, LONG *prev_state )
++{
++    unsigned int prev;
++
++    if (lsw_fast_event( obj->slot, state, &prev ) != LSW_DONE) return STATUS_NOT_IMPLEMENTED;
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS lsw_release_mutex( const struct lsw_object *obj, LONG *prev_count )
++{
++    unsigned int prev;
++
++    switch (lsw_fast_mutex_release( obj->slot, GetCurrentThreadId(), &prev ))
++    {
++    case LSW_DONE:      break;
++    case LSW_NOT_OWNER: return STATUS_MUTANT_NOT_OWNED;
++    default:            return STATUS_NOT_IMPLEMENTED;
++    }
++    if (prev_count) *prev_count = 1 - prev;
++    return STATUS_SUCCESS;
++}
++
++/* satisfy a wait-any (or a wait-all on a single object) without a system call */
++static NTSTATUS lsw_try_wait( const struct lsw_object *const *objs, DWORD count )
++{
++    DWORD i, tid = GetCurrentThreadId();
++
++    for (i = 0; i < count; i++)
++    {
++        switch (lsw_fast_acquire( objs[i]->slot, objs[i]->type, objs[i]->manual, tid ))
++        {
++        case LSW_DONE: return i;
++        case LSW_BUSY: continue;
++        default:       return STATUS_NOT_IMPLEMENTED;
++        }
++    }
++    return STATUS_TIMEOUT;
++}
++
++static BOOL lsw_query_count( const struct lsw_object *obj, unsigned int *count )
++{
++    if (!obj->slot) return FALSE;
++    *count = lsw_fast_count( obj->slot );
++    return TRUE;
++}
++
++/* are there user APCs for the current thread? */
++static BOOL is_thread_alerted(void)
++{
++    struct ntsync_event_args args = {0};
++    struct lsw_object alert = {0};
++    unsigned int count;
++    int fd;
++
++    if ((fd = get_inproc_alert_fd()) < 0) return FALSE;
++    alert.slot = ntdll_get_thread_data()->alert_slot;
++    if (lsw_query_count( &alert, &count )) return !!count;
++    return !ioctl( fd, NTSYNC_IOC_EVENT_READ, &args ) && args.signaled;
++}
++
++static NTSTATUS lsw_signal_and_wait( int device, int signal, int wait, int alert_fd,
++                                     const LARGE_INTEGER *timeout )
++{
++    struct lsw_wait_args args = {0};
++    int ret;
++
++    if (!(lsw_features & LSW_FEAT_SIGNAL_WAIT)) return STATUS_NOT_IMPLEMENTED;
++
++    args.timeout   = get_linux_timeout( timeout, &args.flags );
++    args.flags    |= LSW_WAIT_SIGNAL;
++    args.objs      = (uintptr_t)&wait;
++    args.count     = 1;
++    args.owner     = GetCurrentThreadId();
++    args.alert     = alert_fd;
++    args.signal_fd = signal;
++
++    /* the kernel clears LSW_WAIT_SIGNAL once that part is done, so restarting is fine */
++    do { ret = ioctl( device, LSW_IOC_WAIT, &args ); }
++    while (ret < 0 && errno == EINTR);
++
++    if (!ret) return args.index ? linux_user_apc() : STATUS_SUCCESS;
++    switch (errno)
++    {
++    case EOWNERDEAD: return STATUS_ABANDONED;
++    case ETIMEDOUT:  return STATUS_TIMEOUT;
++    case EPERM:      return STATUS_MUTANT_NOT_OWNED;
++    case EOVERFLOW:  return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++    default:         return errno_to_status( errno );
++    }
++}
++
++static BOOL use_lsw_ports(void)
++{
++    return !!(lsw_features & LSW_FEAT_PORTS);
++}
++
++static NTSTATUS lsw_port_post( int port, ULONG_PTR key, ULONG_PTR value, NTSTATUS status, SIZE_T count )
++{
++    struct lsw_packet packet = { .key = key, .value = value, .information = count, .status = status };
++
++    if (ioctl( port, LSW_IOC_PORT_POST, &packet ) < 0) return errno_to_status( errno );
++    return STATUS_SUCCESS;
++}
++
++/* Is the current thread associated with the port? That matters if both a packet and a user APC
++ * are available: the APC goes first, unless the thread has removed packets from the port before. */
++static BOOL lsw_port_associate( const struct lsw_object *port, BOOL alerted )
++{
++    struct ntdll_thread_data *data = ntdll_get_thread_data();
++    ULONG64 id = port->slot ? port->slot->id : 0;
++
++    if (id && data->lsw_port == id) return TRUE;
++    if (alerted) return FALSE;
++    data->lsw_port = id;
++    return TRUE;
++}
++
++static NTSTATUS lsw_port_remove( int fd, const struct lsw_object *port, FILE_IO_COMPLETION_INFORMATION *info,
++                                 ULONG count, ULONG *written, BOOL alertable, const LARGE_INTEGER *timeout )
++{
++    struct lsw_packet stack[16], *packets = stack;
++    struct lsw_port_remove_args args = {0};
++    BOOL alerted = FALSE;
++    unsigned int depth;
++    NTSTATUS status;
++    int ret;
++
++    if (alertable)
++    {
++        args.alert = get_inproc_alert_fd();
++        alerted = is_thread_alerted();
++    }
++    if (!lsw_port_associate( port, alerted )) return linux_user_apc();
++
++    if (timeout && !timeout->QuadPart && !alerted && lsw_query_count( port, &depth ) && !depth)
++        return STATUS_TIMEOUT;
++
++    if (count > ARRAY_SIZE(stack))
++    {
++        count = min( count, 1024 );
++        if (!(packets = malloc( count * sizeof(*packets) )))
++        {
++            packets = stack;
++            count = ARRAY_SIZE(stack);
++        }
++    }
++
++    args.timeout = get_linux_timeout( timeout, &args.flags );
++    args.packets = (uintptr_t)packets;
++    args.max     = count;
++
++    do { ret = ioctl( fd, LSW_IOC_PORT_REMOVE, &args ); }
++    while (ret < 0 && errno == EINTR);
++
++    if (ret < 0)
++    {
++        if (errno == EOWNERDEAD) status = STATUS_ABANDONED_WAIT_0;
++        else if (errno == ETIMEDOUT) status = STATUS_TIMEOUT;
++        else status = errno_to_status( errno );
++    }
++    else if (args.alerted) status = linux_user_apc();
++    else
++    {
++        for (ULONG i = 0; i < args.count; i++)
++        {
++            info[i].CompletionKey             = packets[i].key;
++            info[i].CompletionValue           = packets[i].value;
++            info[i].IoStatusBlock.Information = packets[i].information;
++            info[i].IoStatusBlock.Status      = packets[i].status;
++        }
++        *written = args.count;
++        status = STATUS_SUCCESS;
++    }
++
++    if (packets != stack) free( packets );
++    return status;
++}
++
++static NTSTATUS lsw_port_query( int port, ULONG *depth )
++{
++    if (ioctl( port, LSW_IOC_PORT_QUERY, depth ) < 0) return errno_to_status( errno );
++    return STATUS_SUCCESS;
++}
++
+ #else /* NTSYNC_IOC_EVENT_READ */
+ 
++struct lsw_object
++{
++    struct lsw_slot *slot;
++};
++
++void init_inproc_sync( int fd )
++{
++    inproc_device_fd = fd;
++}
++
++BOOL has_lsw_syscalls(void)
++{
++    return FALSE;
++}
++
++static void get_lsw_object( int fd, struct lsw_object *obj )
++{
++}
++
++static NTSTATUS lsw_release_semaphore( const struct lsw_object *obj, ULONG count, ULONG *prev_count )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS lsw_change_event( const struct lsw_object *obj, unsigned int state, LONG *prev_state )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS lsw_release_mutex( const struct lsw_object *obj, LONG *prev_count )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS lsw_try_wait( const struct lsw_object *const *objs, DWORD count )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static BOOL lsw_query_count( const struct lsw_object *obj, unsigned int *count )
++{
++    return FALSE;
++}
++
++static BOOL is_thread_alerted(void)
++{
++    return TRUE;
++}
++
++static NTSTATUS lsw_signal_and_wait( int device, int signal, int wait, int alert_fd,
++                                     const LARGE_INTEGER *timeout )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static BOOL use_lsw_ports(void)
++{
++    return FALSE;
++}
++
++static NTSTATUS lsw_port_post( int port, ULONG_PTR key, ULONG_PTR value, NTSTATUS status, SIZE_T count )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS lsw_port_remove( int fd, const struct lsw_object *port, FILE_IO_COMPLETION_INFORMATION *info,
++                                 ULONG count, ULONG *written, BOOL alertable, const LARGE_INTEGER *timeout )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS lsw_port_query( int port, ULONG *depth )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
+ static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
+ {
+     return STATUS_NOT_IMPLEMENTED;
+@@ -542,10 +879,11 @@ struct inproc_sync
+     unsigned int   access;    /* handle access rights */
+     unsigned short type;      /* enum inproc_sync_type as short to save space */
+     unsigned short closed;    /* fd has been closed but sync is still referenced */
++    struct lsw_object lsw;    /* shared state for lsw */
+ };
+ 
+ #define INPROC_SYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct inproc_sync))
+-#define INPROC_SYNC_CACHE_ENTRIES     128
++#define INPROC_SYNC_CACHE_ENTRIES     256
+ 
+ static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
+ static struct inproc_sync inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOCK_SIZE];
+@@ -604,6 +942,7 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync
+     cache->access = sync->access;
+     cache->type = sync->type;
+     cache->closed = sync->closed;
++    cache->lsw = sync->lsw;
+     /* Make sure we set the other members before the refcount; this store needs
+      * release semantics [paired with the load in get_cached_inproc_sync()].
+      * Set the refcount to 2 (one for the handle, one for the caller). */
+@@ -682,6 +1021,7 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync
+             sync->access = reply->access;
+             sync->type = reply->type;
+             sync->closed = 0;
++            get_lsw_object( sync->fd, &sync->lsw );
+         }
+     }
+     SERVER_END_REQ;
+@@ -754,6 +1094,8 @@ extern NTSTATUS check_signal_access( struct inproc_sync *sync )
+     case INPROC_SYNC_SEMAPHORE:
+         if (!(sync->access & SEMAPHORE_MODIFY_STATE)) return STATUS_ACCESS_DENIED;
+         return STATUS_SUCCESS;
++    case INPROC_SYNC_PORT:
++        return STATUS_OBJECT_TYPE_MISMATCH;
+     }
+ 
+     assert( 0 );
+@@ -789,7 +1131,8 @@ static NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *pre
+ 
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_MODIFY_STATE, &stack, &sync ))) return ret;
+-    ret = linux_release_semaphore_obj( sync->fd, count, prev_count );
++    if ((ret = lsw_release_semaphore( &sync->lsw, count, prev_count )) == STATUS_NOT_IMPLEMENTED)
++        ret = linux_release_semaphore_obj( sync->fd, count, prev_count );
+     release_inproc_sync( sync );
+     return ret;
+ }
+@@ -797,13 +1140,19 @@ static NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *pre
+ static NTSTATUS inproc_query_semaphore( HANDLE handle, SEMAPHORE_BASIC_INFORMATION *info )
+ {
+     struct inproc_sync stack, *sync;
++    unsigned int count;
+     NTSTATUS ret;
+ 
+     if (do_fsync()) return fsync_query_semaphore( handle, info );
+ 
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_QUERY_STATE, &stack, &sync ))) return ret;
+-    ret = linux_query_semaphore_obj( sync->fd, info );
++    if (lsw_query_count( &sync->lsw, &count ))
++    {
++        info->CurrentCount = count;
++        info->MaximumCount = sync->lsw.max;
++    }
++    else ret = linux_query_semaphore_obj( sync->fd, info );
+     release_inproc_sync( sync );
+     return ret;
+ }
+@@ -817,7 +1166,8 @@ static NTSTATUS inproc_set_event( HANDLE handle, LONG *prev_state )
+ 
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
+-    ret = linux_set_event_obj( sync->fd, prev_state );
++    if ((ret = lsw_change_event( &sync->lsw, 1, prev_state )) == STATUS_NOT_IMPLEMENTED)
++        ret = linux_set_event_obj( sync->fd, prev_state );
+     release_inproc_sync( sync );
+     return ret;
+ }
+@@ -831,7 +1181,8 @@ static NTSTATUS inproc_reset_event( HANDLE handle, LONG *prev_state )
+ 
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
+-    ret = linux_reset_event_obj( sync->fd, prev_state );
++    if ((ret = lsw_change_event( &sync->lsw, 0, prev_state )) == STATUS_NOT_IMPLEMENTED)
++        ret = linux_reset_event_obj( sync->fd, prev_state );
+     release_inproc_sync( sync );
+     return ret;
+ }
+@@ -845,7 +1196,9 @@ static NTSTATUS inproc_pulse_event( HANDLE handle, LONG *prev_state )
+ 
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
+-    ret = linux_pulse_event_obj( sync->fd, prev_state );
++    /* without waiters that's the same as a reset */
++    if ((ret = lsw_change_event( &sync->lsw, 0, prev_state )) == STATUS_NOT_IMPLEMENTED)
++        ret = linux_pulse_event_obj( sync->fd, prev_state );
+     release_inproc_sync( sync );
+     return ret;
+ }
+@@ -853,13 +1206,19 @@ static NTSTATUS inproc_pulse_event( HANDLE handle, LONG *prev_state )
+ static NTSTATUS inproc_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info )
+ {
+     struct inproc_sync stack, *sync;
++    unsigned int count;
+     NTSTATUS ret;
+ 
+     if (do_fsync()) return fsync_query_event( handle, info );
+ 
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_QUERY_STATE, &stack, &sync ))) return ret;
+-    ret = linux_query_event_obj( sync->fd, info );
++    if (lsw_query_count( &sync->lsw, &count ))
++    {
++        info->EventType = sync->lsw.manual ? NotificationEvent : SynchronizationEvent;
++        info->EventState = count;
++    }
++    else ret = linux_query_event_obj( sync->fd, info );
+     release_inproc_sync( sync );
+     return ret;
+ }
+@@ -873,7 +1232,8 @@ static NTSTATUS inproc_release_mutex( HANDLE handle, LONG *prev_count )
+ 
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_MUTEX, 0, &stack, &sync ))) return ret;
+-    ret = linux_release_mutex_obj( sync->fd, prev_count );
++    if ((ret = lsw_release_mutex( &sync->lsw, prev_count )) == STATUS_NOT_IMPLEMENTED)
++        ret = linux_release_mutex_obj( sync->fd, prev_count );
+     release_inproc_sync( sync );
+     return ret;
+ }
+@@ -910,8 +1270,12 @@ int get_inproc_alert_fd(void)
+                 if (do_fsync()) fd = reply->fsync_shm_idx;
+                 else
+                 {
++                    struct lsw_object alert = {0};
++
+                     data->alert_fd = fd = wine_server_receive_fd( &token );
+                     assert( token == reply->handle );
++                    get_lsw_object( fd, &alert );
++                    data->alert_slot = alert.slot;
+                 }
+             }
+         }
+@@ -927,6 +1291,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                              BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+     struct inproc_sync *syncs[64], stack[ARRAY_SIZE(syncs)];
++    const struct lsw_object *lsw_objs[ARRAY_SIZE(syncs)];
+     int objs[ARRAY_SIZE(syncs)], alert_fd = 0;
+     NTSTATUS ret;
+ 
+@@ -944,11 +1309,24 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+             return ret;
+         }
+         objs[i] = syncs[i]->fd;
++        lsw_objs[i] = &syncs[i]->lsw;
++    }
++
++    if (type != WaitAll || count == 1)
++    {
++        ret = lsw_try_wait( lsw_objs, count );
++        if (ret == STATUS_TIMEOUT)
++        {
++            /* that's the final answer only for a poll */
++            if (!timeout || timeout->QuadPart || (alertable && is_thread_alerted())) ret = STATUS_NOT_IMPLEMENTED;
++        }
++        if (ret != STATUS_NOT_IMPLEMENTED) goto done;
+     }
+ 
+     if (alertable) alert_fd = get_inproc_alert_fd();
+     ret = linux_wait_objs( inproc_device_fd, count, objs, type, alert_fd, timeout );
+ 
++done:
+     while (count--) release_inproc_sync( syncs[count] );
+     return ret;
+ }
+@@ -969,6 +1347,14 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
+ 
+     if ((ret = get_inproc_sync( wait, INPROC_SYNC_UNKNOWN, SYNCHRONIZE, &stack_wait, &wait_sync ))) goto done;
+ 
++    if (alertable) alert_fd = get_inproc_alert_fd();
++    ret = lsw_signal_and_wait( inproc_device_fd, signal_sync->fd, wait_sync->fd, alert_fd, timeout );
++    if (ret != STATUS_NOT_IMPLEMENTED)
++    {
++        release_inproc_sync( wait_sync );
++        goto done;
++    }
++
+     switch (signal_sync->type)
+     {
+     case INPROC_SYNC_EVENT:     ret = linux_set_event_obj( signal_sync->fd, NULL ); break;
+@@ -977,11 +1363,7 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
+     default: assert( 0 ); break;
+     }
+ 
+-    if (!ret)
+-    {
+-        if (alertable) alert_fd = get_inproc_alert_fd();
+-        ret = linux_wait_objs( inproc_device_fd, 1, &wait_sync->fd, WaitAny, alert_fd, timeout );
+-    }
++    if (!ret) ret = linux_wait_objs( inproc_device_fd, 1, &wait_sync->fd, WaitAny, alert_fd, timeout );
+ 
+     release_inproc_sync( wait_sync );
+ done:
+@@ -989,6 +1371,44 @@ done:
+     return ret;
+ }
+ 
++static NTSTATUS inproc_post_completion( HANDLE handle, ULONG_PTR key, ULONG_PTR value,
++                                        NTSTATUS status, SIZE_T count )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++    if (!use_lsw_ports()) return STATUS_NOT_IMPLEMENTED;
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_PORT, IO_COMPLETION_MODIFY_STATE, &stack, &sync ))) return ret;
++    ret = lsw_port_post( sync->fd, key, value, status, count );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++static NTSTATUS inproc_remove_completion( HANDLE handle, FILE_IO_COMPLETION_INFORMATION *info, ULONG count,
++                                          ULONG *written, const LARGE_INTEGER *timeout, BOOLEAN alertable )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++    if (!use_lsw_ports()) return STATUS_NOT_IMPLEMENTED;
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_PORT, IO_COMPLETION_MODIFY_STATE, &stack, &sync ))) return ret;
++    ret = lsw_port_remove( sync->fd, &sync->lsw, info, count, written, alertable, timeout );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++static NTSTATUS inproc_query_completion( HANDLE handle, ULONG *depth )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++    if (!use_lsw_ports()) return STATUS_NOT_IMPLEMENTED;
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_PORT, IO_COMPLETION_QUERY_STATE, &stack, &sync ))) return ret;
++    ret = lsw_port_query( sync->fd, depth );
++    release_inproc_sync( sync );
++    return ret;
++}
++
+ 
+ /******************************************************************************
+  *              NtCreateSemaphore (NTDLL.@)
+@@ -2814,6 +3234,9 @@ NTSTATUS WINAPI NtSetIoCompletion( HANDLE handle, ULONG_PTR key, ULONG_PTR value
+ 
+     TRACE( "(%p, %lx, %lx, %x, %lx)\n", handle, key, value, status, count );
+ 
++    if ((ret = inproc_post_completion( handle, key, value, status, count )) != STATUS_NOT_IMPLEMENTED)
++        return ret;
++
+     SERVER_START_REQ( add_completion )
+     {
+         req->handle      = wine_server_obj_handle( handle );
+@@ -2863,11 +3286,25 @@ NTSTATUS WINAPI NtSetIoCompletionEx( HANDLE completion_handle, HANDLE completion
+ NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *value,
+                                       IO_STATUS_BLOCK *io, LARGE_INTEGER *timeout )
+ {
++    FILE_IO_COMPLETION_INFORMATION info;
+     HANDLE wait_handle = NULL;
+     unsigned int status;
++    ULONG count;
+ 
+     TRACE( "(%p, %p, %p, %p, %p)\n", handle, key, value, io, timeout );
+ 
++    status = inproc_remove_completion( handle, &info, 1, &count, timeout, FALSE );
++    if (status != STATUS_NOT_IMPLEMENTED)
++    {
++        if (!status)
++        {
++            *key   = info.CompletionKey;
++            *value = info.CompletionValue;
++            *io    = info.IoStatusBlock;
++        }
++        return status;
++    }
++
+     if (timeout && !timeout->QuadPart && inproc_device_fd >= 0)
+     {
+         status = NtWaitForSingleObject( handle, FALSE, timeout );
+@@ -2923,6 +3360,9 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
+ 
+     if (!count) return STATUS_INVALID_PARAMETER;
+ 
++    status = inproc_remove_completion( handle, info, count, &i, timeout, alertable );
++    if (status != STATUS_NOT_IMPLEMENTED) goto done;
++
+     if (timeout && !timeout->QuadPart && inproc_device_fd >= 0)
+     {
+         status = NtWaitForSingleObject( handle, alertable, timeout );
+@@ -3002,6 +3442,7 @@ NTSTATUS WINAPI NtQueryIoCompletion( HANDLE handle, IO_COMPLETION_INFORMATION_CL
+         if (ret_len) *ret_len = sizeof(*info);
+         if (len == sizeof(*info))
+         {
++            if ((status = inproc_query_completion( handle, info )) != STATUS_NOT_IMPLEMENTED) break;
+             SERVER_START_REQ( query_completion )
+             {
+                 req->handle = wine_server_obj_handle( handle );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 41163e0..eafd765 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -117,6 +117,8 @@ struct ntdll_thread_data
+     void                     *param;         /* thread entry point parameter */
+     void                     *jmp_buf;       /* setjmp buffer for exception handling */
+     int                      *fsync_apc_futex;
++    struct lsw_slot          *alert_slot;    /* shared state of alert_fd, if it has any */
++    ULONG64                   lsw_port;      /* id of the completion port the thread is associated with */
+ };
+ 
+ C_ASSERT( sizeof(struct ntdll_thread_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
+@@ -203,6 +205,8 @@ extern BOOL terminate_process_running;
+ extern LONG terminate_process_exit_code;
+ extern HANDLE keyed_event;
+ extern int inproc_device_fd;
++extern void init_inproc_sync( int fd );
++extern BOOL has_lsw_syscalls(void);
+ extern timeout_t server_start_time;
+ extern sigset_t server_block_set;
+ extern pthread_mutex_t fd_cache_mutex;
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 1cf3efc..e09edc8 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4294,6 +4294,8 @@ static TEB *init_teb( void *ptr, BOOL is_wow )
+     thread_data->wait_fd[0] = -1;
+     thread_data->wait_fd[1] = -1;
+     thread_data->alert_fd   = -1;
++    thread_data->alert_slot = NULL;
++    thread_data->lsw_port   = 0;
+     list_add_head( &teb_list, &thread_data->entry );
+     thread_data->fsync_apc_futex = NULL;
+     return teb;
+diff --git a/include/wine/lsw.h b/include/wine/lsw.h
+new file mode 100644
+index 0000000..99646ff
+--- /dev/null
++++ b/include/wine/lsw.h
+@@ -0,0 +1,204 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++/*
++ * LSW - Linux Subsystem for Windows
++ * Kernel <-> user ABI for /dev/lsw.
++ *
++ * /dev/lsw is a strict superset of mainline /dev/ntsync: every NTSYNC_IOC_*
++ * request below has the same number, layout and semantics, so a client written
++ * for ntsync works unmodified.  Everything prefixed LSW_ is an extension.
++ */
++#ifndef _UAPI_LSW_H
++#define _UAPI_LSW_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++/* ------------------------------------------------------------------ */
++/* ntsync-compatible part                                              */
++/* ------------------------------------------------------------------ */
++#ifndef NTSYNC_IOC_CREATE_SEM
++
++struct ntsync_sem_args {
++	__u32 count;
++	__u32 max;
++};
++
++struct ntsync_mutex_args {
++	__u32 owner;
++	__u32 count;
++};
++
++struct ntsync_event_args {
++	__u32 manual;
++	__u32 signaled;
++};
++
++#define NTSYNC_WAIT_REALTIME	0x1
++
++struct ntsync_wait_args {
++	__u64 timeout;
++	__u64 objs;
++	__u32 count;
++	__u32 index;
++	__u32 flags;
++	__u32 owner;
++	__u32 alert;
++	__u32 pad;
++};
++
++#define NTSYNC_MAX_WAIT_COUNT 64
++
++#define NTSYNC_IOC_CREATE_SEM		_IOW ('N', 0x80, struct ntsync_sem_args)
++#define NTSYNC_IOC_SEM_RELEASE		_IOWR('N', 0x81, __u32)
++#define NTSYNC_IOC_WAIT_ANY		_IOWR('N', 0x82, struct ntsync_wait_args)
++#define NTSYNC_IOC_WAIT_ALL		_IOWR('N', 0x83, struct ntsync_wait_args)
++#define NTSYNC_IOC_CREATE_MUTEX		_IOW ('N', 0x84, struct ntsync_mutex_args)
++#define NTSYNC_IOC_MUTEX_UNLOCK		_IOWR('N', 0x85, struct ntsync_mutex_args)
++#define NTSYNC_IOC_MUTEX_KILL		_IOW ('N', 0x86, __u32)
++#define NTSYNC_IOC_CREATE_EVENT		_IOW ('N', 0x87, struct ntsync_event_args)
++#define NTSYNC_IOC_EVENT_SET		_IOR ('N', 0x88, __u32)
++#define NTSYNC_IOC_EVENT_RESET		_IOR ('N', 0x89, __u32)
++#define NTSYNC_IOC_EVENT_PULSE		_IOR ('N', 0x8a, __u32)
++#define NTSYNC_IOC_SEM_READ		_IOR ('N', 0x8b, struct ntsync_sem_args)
++#define NTSYNC_IOC_MUTEX_READ		_IOR ('N', 0x8c, struct ntsync_mutex_args)
++#define NTSYNC_IOC_EVENT_READ		_IOR ('N', 0x8d, struct ntsync_event_args)
++
++#endif /* NTSYNC_IOC_CREATE_SEM */
++
++/* ------------------------------------------------------------------ */
++/* LSW extensions                                                      */
++/* ------------------------------------------------------------------ */
++#define LSW_ABI_VERSION		1
++
++#define LSW_FEAT_ARENA		(1u << 0)	/* shared state words, mmap at 0 */
++#define LSW_FEAT_PORTS		(1u << 1)	/* I/O completion ports */
++#define LSW_FEAT_SIGNAL_WAIT	(1u << 2)	/* one-call SignalObjectAndWait */
++#define LSW_FEAT_SYSCALL	(1u << 3)	/* signal-free raw NT syscalls */
++
++struct lsw_version_args {
++	__u32 abi;
++	__u32 features;
++	__u64 arena_size;	/* bytes to map at offset 0 */
++};
++
++enum lsw_obj_type {
++	LSW_OBJ_SEM	= 1,
++	LSW_OBJ_MUTEX	= 2,
++	LSW_OBJ_EVENT	= 3,
++	LSW_OBJ_PORT	= 4,
++};
++
++/*
++ * Shared state.
++ *
++ * Each object owns one slot in an arena that every process holding the
++ * instance fd can map.  While LSW_STATE_KERNEL is clear, user space owns the
++ * word and may change it with a 64-bit compare-and-swap; no system call is
++ * needed for an uncontended operation.  The kernel sets LSW_STATE_KERNEL when
++ * it works on the object and leaves it set for as long as somebody is queued
++ * on it, which forces everyone else onto the ioctl path.  Nothing in the arena
++ * is trusted by the kernel: a process scribbling over it can only confuse
++ * processes that already share its instance.
++ *
++ * The rest of the word stays readable while LSW_STATE_KERNEL is set: it holds
++ * the state as of the last completed kernel operation.
++ *
++ *   event      [31:0] 0/1 signaled
++ *   semaphore  [31:0] count
++ *   mutex      [31:0] recursion count, [61:32] owner, [62] abandoned
++ *   port       [31:0] queue depth (informational; always kernel owned)
++ */
++#define LSW_STATE_KERNEL	(1ull << 63)
++#define LSW_STATE_ABANDONED	(1ull << 62)
++#define LSW_STATE_OWNER_SHIFT	32
++#define LSW_STATE_OWNER_MASK	0x3fffffffull
++#define LSW_STATE_COUNT_MASK	0xffffffffull
++
++struct lsw_slot {
++	__u64 state;
++	__u64 id;		/* never reused, unlike the slot itself */
++	__u64 reserved[6];	/* one cache line per object */
++};
++
++#define LSW_NO_SLOT		0xffffffffu
++
++struct lsw_obj_info {
++	__u32 type;		/* enum lsw_obj_type */
++	__u32 slot;		/* index into the arena or LSW_NO_SLOT */
++	__u32 manual;		/* events */
++	__u32 max;		/* semaphores */
++};
++
++#define LSW_WAIT_REALTIME	0x1	/* timeout is CLOCK_REALTIME */
++#define LSW_WAIT_ALL		0x2
++#define LSW_WAIT_SIGNAL		0x4	/* signal signal_fd first */
++
++struct lsw_wait_args {
++	__u64 timeout;		/* absolute ns; ~0 infinite; 0 poll */
++	__u64 objs;		/* __s32 fds[count] */
++	__u32 count;
++	__u32 index;		/* out */
++	__u32 flags;
++	__u32 owner;
++	__u32 alert;		/* event fd, 0 for none */
++	__u32 signal_fd;	/* with LSW_WAIT_SIGNAL */
++};
++
++struct lsw_packet {
++	__u64 key;
++	__u64 value;
++	__u64 information;
++	__u32 status;
++	__u32 pad;
++};
++
++struct lsw_port_remove_args {
++	__u64 timeout;		/* as in lsw_wait_args */
++	__u64 packets;		/* struct lsw_packet[max] */
++	__u32 max;
++	__u32 count;		/* out */
++	__u32 flags;		/* LSW_WAIT_REALTIME */
++	__u32 alert;
++	__u32 alerted;		/* out: woken by the alert event */
++	__u32 pad;
++};
++
++/*
++ * Signal-free raw NT system calls (LSW_FEAT_SYSCALL).
++ *
++ * Windows code that contains a bare "syscall" instruction must not reach the
++ * Linux system call table.  Arm Syscall User Dispatch on the thread so that
++ * calls from Windows code are blocked, with the selector pointing at one of
++ * these instead of at a plain byte:
++ *
++ *	prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
++ *	      native_start, native_len, &desc.selector);
++ *
++ * The kernel then does not raise SIGSYS but behaves as if the instruction had
++ * been "call dispatcher": it pushes the address of the next instruction and
++ * continues at dispatcher with %rax and all argument registers intact; %rcx
++ * and %r11 are clobbered as for any system call.  Without the module, or with
++ * a different magic, the thread gets the usual SIGSYS.
++ */
++#define LSW_SYSCALL_MAGIC	0x4c4c4143534c4157ull
++
++struct lsw_syscall_desc {
++	__u8  selector;		/* SYSCALL_DISPATCH_FILTER_BLOCK */
++	__u8  pad[7];
++	__u64 magic;
++	__u64 dispatcher;
++};
++
++#define LSW_IOC_MAGIC	0xF7
++
++#define LSW_IOC_VERSION		_IOR (LSW_IOC_MAGIC, 0x00, struct lsw_version_args)
++#define LSW_IOC_WAIT		_IOWR(LSW_IOC_MAGIC, 0x01, struct lsw_wait_args)
++#define LSW_IOC_CREATE_PORT	_IO  (LSW_IOC_MAGIC, 0x02)
++
++#define LSW_IOC_OBJ_INFO	_IOR (LSW_IOC_MAGIC, 0x20, struct lsw_obj_info)
++#define LSW_IOC_PORT_POST	_IOW (LSW_IOC_MAGIC, 0x21, struct lsw_packet)
++#define LSW_IOC_PORT_REMOVE	_IOWR(LSW_IOC_MAGIC, 0x22, struct lsw_port_remove_args)
++#define LSW_IOC_PORT_QUERY	_IOR (LSW_IOC_MAGIC, 0x23, __u32)
++#define LSW_IOC_PORT_SHUTDOWN	_IO  (LSW_IOC_MAGIC, 0x24)
++
++#endif /* _UAPI_LSW_H */
+diff --git a/include/wine/lsw_fast.h b/include/wine/lsw_fast.h
+new file mode 100644
+index 0000000..75d17d7
+--- /dev/null
++++ b/include/wine/lsw_fast.h
+@@ -0,0 +1,164 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * lsw_fast.h - user-space fast paths for LSW objects
++ *
++ * Every function here either completes the operation with one compare-and-swap
++ * on the object's shared state word, or returns LSW_SLOW without having done
++ * anything, in which case the caller issues the corresponding ioctl.  See the
++ * description of the state word in uapi/lsw.h.
++ *
++ * All functions are async-signal-safe and accept slot == NULL (always slow).
++ */
++#ifndef LSW_FAST_H
++#define LSW_FAST_H
++
++#include <stdint.h>
++
++enum lsw_fast {
++	LSW_SLOW = -1,		/* use the ioctl */
++	LSW_DONE = 0,
++	LSW_BUSY,		/* acquire: not signaled */
++	LSW_LIMIT,		/* semaphore or recursion limit exceeded */
++	LSW_NOT_OWNER,		/* mutex not owned by the caller */
++};
++
++typedef struct lsw_slot lsw_slot_t;
++
++/* A full barrier even on failure, like the NT primitives. */
++static inline int lsw_cas(lsw_slot_t *slot, uint64_t *old, uint64_t val)
++{
++	return __atomic_compare_exchange_n((uint64_t *)&slot->state, old, val, 0,
++					   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++}
++
++static inline uint64_t lsw_load(lsw_slot_t *slot)
++{
++	return __atomic_load_n((uint64_t *)&slot->state, __ATOMIC_ACQUIRE);
++}
++
++/*
++ * Set (@value 1) or reset (@value 0) an event.  Pulsing an event nobody waits
++ * for is the same as resetting it, and whether somebody waits is exactly what
++ * the kernel bit says.
++ */
++static inline enum lsw_fast lsw_fast_event(lsw_slot_t *slot, uint32_t value, uint32_t *prev)
++{
++	uint64_t v;
++
++	if (!slot)
++		return LSW_SLOW;
++	v = lsw_load(slot);
++	do {
++		if (v & LSW_STATE_KERNEL)
++			return LSW_SLOW;
++	} while (!lsw_cas(slot, &v, value));
++	*prev = v & 1;
++	return LSW_DONE;
++}
++
++static inline enum lsw_fast lsw_fast_sem_release(lsw_slot_t *slot, uint32_t max,
++						 uint32_t count, uint32_t *prev)
++{
++	uint64_t v;
++
++	if (!slot)
++		return LSW_SLOW;
++	v = lsw_load(slot);
++	do {
++		if (v & LSW_STATE_KERNEL)
++			return LSW_SLOW;
++		if (v > max || count > max - v)
++			return LSW_LIMIT;
++	} while (!lsw_cas(slot, &v, v + count));
++	*prev = v;
++	return LSW_DONE;
++}
++
++static inline enum lsw_fast lsw_fast_mutex_release(lsw_slot_t *slot, uint32_t owner,
++						   uint32_t *prev)
++{
++	uint64_t v, next;
++
++	if (!slot || !owner || (owner & ~LSW_STATE_OWNER_MASK))
++		return LSW_SLOW;
++	v = lsw_load(slot);
++	do {
++		if (v & (LSW_STATE_KERNEL | LSW_STATE_ABANDONED))
++			return LSW_SLOW;
++		if ((v >> LSW_STATE_OWNER_SHIFT) != owner)
++			return LSW_NOT_OWNER;
++		next = v - 1;
++		if (!(next & LSW_STATE_COUNT_MASK))
++			next = 0;
++	} while (!lsw_cas(slot, &v, next));
++	*prev = v & LSW_STATE_COUNT_MASK;
++	return LSW_DONE;
++}
++
++/*
++ * Try to satisfy a wait on a single object.  For a wait-any on several objects
++ * call this on each in order and stop at the first result other than LSW_BUSY.
++ *
++ * LSW_BUSY can be told even while the kernel owns the word, so polling an
++ * object that others are waiting for stays cheap.  The answer is only good if
++ * everything the caller wrote before is visible to whoever signals the object
++ * next, hence the fence.
++ */
++static inline enum lsw_fast lsw_fast_acquire(lsw_slot_t *slot, uint32_t type, int manual,
++					     uint32_t owner)
++{
++	uint64_t v, next = 0;
++	int busy, fenced = 0;
++
++	if (!slot)
++		return LSW_SLOW;
++	v = lsw_load(slot);
++	for (;;) {
++		switch (type) {
++		case LSW_OBJ_EVENT:
++			busy = !(v & LSW_STATE_COUNT_MASK);
++			next = manual ? v : 0;
++			break;
++		case LSW_OBJ_SEM:
++			busy = !(v & LSW_STATE_COUNT_MASK);
++			next = v - 1;
++			break;
++		case LSW_OBJ_MUTEX:
++			if ((v & LSW_STATE_ABANDONED) || !owner ||
++			    (owner & ~LSW_STATE_OWNER_MASK))
++				return LSW_SLOW;
++			busy = (v & LSW_STATE_COUNT_MASK) &&
++			       (((v >> LSW_STATE_OWNER_SHIFT) & LSW_STATE_OWNER_MASK) != owner ||
++				(v & LSW_STATE_COUNT_MASK) == LSW_STATE_COUNT_MASK);
++			next = v ? v + 1 : ((uint64_t)owner << LSW_STATE_OWNER_SHIFT | 1);
++			break;
++		default:
++			return LSW_SLOW;
++		}
++
++		if (busy) {
++			if (fenced)
++				return LSW_BUSY;
++			__atomic_thread_fence(__ATOMIC_SEQ_CST);
++			fenced = 1;
++			v = lsw_load(slot);
++			continue;
++		}
++		if (v & LSW_STATE_KERNEL)
++			return LSW_SLOW;
++		if (lsw_cas(slot, &v, next))
++			return LSW_DONE;
++	}
++}
++
++/*
++ * What a query returns: the count of a semaphore, the state of an event, the
++ * depth of a port.  Works whoever owns the word.
++ */
++static inline uint32_t lsw_fast_count(lsw_slot_t *slot)
++{
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	return lsw_load(slot) & LSW_STATE_COUNT_MASK;
++}
++
++#endif /* LSW_FAST_H */
+diff --git a/server/completion.c b/server/completion.c
+index dbcf4e2..5597d1b 100644
+--- a/server/completion.c
++++ b/server/completion.c
+@@ -279,7 +279,8 @@ static struct completion *create_completion( struct object *root, const struct u
+             list_init( &completion->wait_queue );
+             completion->depth = 0;
+ 
+-            if (!(completion->sync = create_internal_sync( 1, 0 )))
++            if (!(completion->sync = (struct object *)create_inproc_port_sync()) &&
++                !(completion->sync = create_internal_sync( 1, 0 )))
+             {
+                 release_object( completion );
+                 return NULL;
+@@ -298,10 +299,12 @@ struct completion *get_completion_obj( struct process *process, obj_handle_t han
+ void add_completion( struct completion *completion, apc_param_t ckey, apc_param_t cvalue,
+                      unsigned int status, apc_param_t information )
+ {
+-    struct comp_msg *msg = mem_alloc( sizeof( *msg ) );
++    struct comp_msg *msg;
+     struct completion_wait *wait;
+ 
+-    if (!msg)
++    if (inproc_port_post( completion->sync, ckey, cvalue, status, information )) return;
++
++    if (!(msg = mem_alloc( sizeof( *msg ) )))
+         return;
+ 
+     msg->ckey = ckey;
+@@ -382,6 +385,14 @@ DECL_HANDLER(remove_completion)
+ 
+     if (!completion) return;
+ 
++    if (inproc_port_depth( completion->sync ) >= 0)
++    {
++        /* packets are in the kernel, clients take them from there */
++        set_error( STATUS_NOT_SUPPORTED );
++        release_object( completion );
++        return;
++    }
++
+     entry = list_head( &completion->queue );
+     if (req->alertable && !list_empty( &current->user_apc )
+         && !(entry && current->completion_wait && current->completion_wait->completion == completion))
+@@ -447,10 +458,12 @@ DECL_HANDLER(get_thread_completion)
+ DECL_HANDLER(query_completion)
+ {
+     struct completion* completion = get_completion_obj( current->process, req->handle, IO_COMPLETION_QUERY_STATE );
++    int depth;
+ 
+     if (!completion) return;
+ 
+-    reply->depth = completion->depth;
++    if ((depth = inproc_port_depth( completion->sync )) < 0) depth = completion->depth;
++    reply->depth = depth;
+ 
+     release_object( completion );
+ }
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index a7020ef..2969c97 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -42,14 +42,53 @@
+ 
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
++#include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include "wine/lsw.h"
++#include "wine/lsw_fast.h"
++
++/* The LSW kernel module implements the ntsync interface, plus an arena with the
++ * state of all objects in shared memory and completion ports in the kernel. */
++static struct lsw_slot *lsw_arena;
++static unsigned int lsw_features;
++
++static int open_lsw_device(void)
++{
++    const char *env = getenv( "LSW_DISABLE" );
++    struct lsw_version_args args;
++    void *arena;
++    int fd;
++
++    if (env && atoi( env )) return -1;
++    if ((fd = open( "/dev/lsw", O_CLOEXEC | O_RDWR )) < 0) return -1;
++    if (ioctl( fd, LSW_IOC_VERSION, &args ) < 0 || args.abi != LSW_ABI_VERSION)
++    {
++        fprintf( stderr, "lsw: /dev/lsw has an unknown version, not using it.\n" );
++        close( fd );
++        return -1;
++    }
++    lsw_features = args.features;
++    if (lsw_features & LSW_FEAT_ARENA)
++    {
++        arena = mmap( NULL, args.arena_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
++        if (arena != MAP_FAILED) lsw_arena = arena;
++    }
++    return fd;
++}
++
+ int get_inproc_device_fd(void)
+ {
+     static int fd = -2;
+     if (fd == -2)
+     {
++        if ((fd = open_lsw_device()) >= 0)
++        {
++            do_fsync_cached = 0;
++            fprintf( stderr, "lsw: up and running.\n" );
++            return fd;
++        }
+         if (getenv( "PROTON_NO_NTSYNC" ) && atoi(getenv( "PROTON_NO_NTSYNC" )))
+             fd = -1;
+         else
+@@ -70,6 +109,7 @@ struct inproc_sync
+     struct object          obj;  /* object header */
+     enum inproc_sync_type  type;
+     int                    fd;
++    struct lsw_slot       *slot; /* shared state, NULL without lsw */
+     struct list            entry;
+ };
+ 
+@@ -110,6 +150,16 @@ int get_inproc_sync_fd( struct inproc_sync *sync )
+     return sync->fd;
+ }
+ 
++/* find the shared state of a new object */
++static struct lsw_slot *get_lsw_slot( int fd )
++{
++    struct lsw_obj_info info;
++
++    if (!lsw_arena || fd < 0) return NULL;
++    if (ioctl( fd, LSW_IOC_OBJ_INFO, &info ) < 0 || info.slot == LSW_NO_SLOT) return NULL;
++    return &lsw_arena[info.slot];
++}
++
+ struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )
+ {
+     struct ntsync_event_args args = {.signaled = signaled, .manual = manual};
+@@ -126,6 +176,7 @@ struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )
+         event->type = INPROC_SYNC_INTERNAL;
+         event->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_EVENT, &args );
+     }
++    event->slot = do_fsync() ? NULL : get_lsw_slot( event->fd );
+     list_init( &event->entry );
+ 
+     if (event->fd == -1)
+@@ -153,6 +204,7 @@ struct inproc_sync *create_inproc_event_sync( int manual, int signaled )
+         event->type = INPROC_SYNC_EVENT;
+         event->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_EVENT, &args );
+     }
++    event->slot = do_fsync() ? NULL : get_lsw_slot( event->fd );
+     list_init( &event->entry );
+ 
+     if (event->fd == -1)
+@@ -180,6 +232,7 @@ struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int co
+         mutex->type = INPROC_SYNC_MUTEX;
+         mutex->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_MUTEX, &args );
+     }
++    mutex->slot = do_fsync() ? NULL : get_lsw_slot( mutex->fd );
+     list_add_tail( &inproc_mutexes, &mutex->entry );
+ 
+     if (mutex->fd == -1)
+@@ -208,6 +261,7 @@ struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned
+         sem->type = INPROC_SYNC_SEMAPHORE;
+         sem->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_SEM, &args );
+     }
++    sem->slot = do_fsync() ? NULL : get_lsw_slot( sem->fd );
+     list_init( &sem->entry );
+ 
+     if (sem->fd == -1)
+@@ -219,6 +273,54 @@ struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned
+     return sem;
+ }
+ 
++/* returns NULL without an error if the kernel has no completion ports */
++struct inproc_sync *create_inproc_port_sync(void)
++{
++    struct inproc_sync *port;
++    int fd;
++
++    if ((fd = get_inproc_device_fd()) < 0 || !(lsw_features & LSW_FEAT_PORTS)) return NULL;
++    if (!(port = alloc_object( &inproc_sync_ops ))) return NULL;
++    port->type = INPROC_SYNC_PORT;
++    port->fd   = ioctl( fd, LSW_IOC_CREATE_PORT );
++    port->slot = get_lsw_slot( port->fd );
++    list_init( &port->entry );
++
++    if (port->fd == -1)
++    {
++        set_error( STATUS_TOO_MANY_OPENED_FILES );
++        release_object( port );
++        return NULL;
++    }
++    return port;
++}
++
++/* queue a packet; returns 0 if the sync object is not a port */
++int inproc_port_post( struct object *obj, apc_param_t ckey, apc_param_t cvalue,
++                      unsigned int status, apc_param_t information )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    struct lsw_packet packet =
++    {
++        .key = ckey, .value = cvalue, .information = information, .status = status
++    };
++
++    if (obj->ops != &inproc_sync_ops || sync->type != INPROC_SYNC_PORT) return 0;
++    if (ioctl( sync->fd, LSW_IOC_PORT_POST, &packet ) < 0) set_error( STATUS_NO_MEMORY );
++    return 1;
++}
++
++/* returns -1 if the sync object is not a port */
++int inproc_port_depth( struct object *obj )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    __u32 depth = 0;
++
++    if (obj->ops != &inproc_sync_ops || sync->type != INPROC_SYNC_PORT) return -1;
++    ioctl( sync->fd, LSW_IOC_PORT_QUERY, &depth );
++    return depth;
++}
++
+ static void inproc_sync_dump( struct object *obj, int verbose )
+ {
+     struct inproc_sync *sync = (struct inproc_sync *)obj;
+@@ -231,7 +333,9 @@ void signal_inproc_sync( struct inproc_sync *sync )
+     __u32 count;
+     if (debug_level) fprintf( stderr, "set_inproc_event %d\n", sync->fd );
+     if (do_fsync()) fsync_set_event( sync->fd );
+-    else            ioctl( sync->fd, NTSYNC_IOC_EVENT_SET, &count );
++    else if (sync->type == INPROC_SYNC_PORT) ioctl( sync->fd, LSW_IOC_PORT_SHUTDOWN );
++    else if (lsw_fast_event( sync->slot, 1, &count ) != LSW_DONE)
++        ioctl( sync->fd, NTSYNC_IOC_EVENT_SET, &count );
+ }
+ 
+ void reset_inproc_sync( struct inproc_sync *sync )
+@@ -239,7 +343,8 @@ void reset_inproc_sync( struct inproc_sync *sync )
+     __u32 count;
+     if (debug_level) fprintf( stderr, "reset_inproc_event %d\n", sync->fd );
+     if (do_fsync()) fsync_reset_event( sync->fd );
+-    else            ioctl( sync->fd, NTSYNC_IOC_EVENT_RESET, &count );
++    else if (lsw_fast_event( sync->slot, 0, &count ) != LSW_DONE)
++        ioctl( sync->fd, NTSYNC_IOC_EVENT_RESET, &count );
+ }
+ 
+ static int inproc_sync_signal( struct object *obj, unsigned int access, int signal )
+@@ -248,7 +353,8 @@ static int inproc_sync_signal( struct object *obj, unsigned int access, int sign
+     assert( obj->ops == &inproc_sync_ops );
+ 
+     if (!do_fsync())
+-        assert( sync->type == INPROC_SYNC_INTERNAL || sync->type == INPROC_SYNC_EVENT ); /* never called for mutex / semaphore */
++        assert( sync->type == INPROC_SYNC_INTERNAL || sync->type == INPROC_SYNC_EVENT ||
++                (sync->type == INPROC_SYNC_PORT && signal) ); /* never called for mutex / semaphore */
+     assert( signal == 0 || signal == 1 ); /* never called from signal_object */
+ 
+     if (signal) signal_inproc_sync( sync );
+@@ -277,7 +383,15 @@ void abandon_inproc_mutexes( thread_id_t tid )
+     }
+ 
+     LIST_FOR_EACH_ENTRY( mutex, &inproc_mutexes, struct inproc_sync, entry )
++    {
++        if (mutex->slot)
++        {
++            /* most mutexes are not owned by the thread, don't bother the kernel with them */
++            __u64 owner = lsw_load( mutex->slot ) >> LSW_STATE_OWNER_SHIFT;
++            if ((owner & LSW_STATE_OWNER_MASK) != (tid & LSW_STATE_OWNER_MASK)) continue;
++        }
+         ioctl( mutex->fd, NTSYNC_IOC_MUTEX_KILL, &tid );
++    }
+ }
+ 
+ static int get_obj_inproc_sync( struct object *obj, int *type )
+@@ -329,6 +443,22 @@ struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned
+     return NULL;
+ }
+ 
++struct inproc_sync *create_inproc_port_sync(void)
++{
++    return NULL;
++}
++
++int inproc_port_post( struct object *sync, apc_param_t ckey, apc_param_t cvalue,
++                      unsigned int status, apc_param_t information )
++{
++    return 0;
++}
++
++int inproc_port_depth( struct object *sync )
++{
++    return -1;
++}
++
+ void signal_inproc_sync( struct inproc_sync *sync )
+ {
+ }
+diff --git a/server/object.h b/server/object.h
+index 21f5ea8..8828772 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -254,6 +254,10 @@ extern struct inproc_sync *create_inproc_internal_sync( int manual, int signaled
+ extern struct inproc_sync *create_inproc_event_sync( int manual, int signaled );
+ extern struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned int max );
+ extern struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int count );
++extern struct inproc_sync *create_inproc_port_sync(void);
++extern int inproc_port_post( struct object *sync, apc_param_t ckey, apc_param_t cvalue,
++                             unsigned int status, apc_param_t information );
++extern int inproc_port_depth( struct object *sync );
+ extern void abandon_inproc_mutexes( thread_id_t owner );
+ extern void signal_inproc_sync( struct inproc_sync *sync );
+ extern void reset_inproc_sync( struct inproc_sync *sync );
+diff --git a/server/protocol.def b/server/protocol.def
+index f1b7dee..271e371 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4228,6 +4228,7 @@ enum inproc_sync_type
+     INPROC_SYNC_EVENT     = 2,
+     INPROC_SYNC_MUTEX     = 3,
+     INPROC_SYNC_SEMAPHORE = 4,
++    INPROC_SYNC_PORT      = 5,  /* completion port, only with /dev/lsw */
+ };
+ 
+ /* Get the in-process synchronization fd associated with the waitable handle */
+-- 
+2.43.0
+

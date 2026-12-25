@@ -1,0 +1,58 @@
+#!/bin/bash
+# Run the Windows test programs through the kernel's PE handler: they are
+# executed directly, like any other program.  As root, in a VM:
+#
+#   tests/qemu/run.sh -k <release> -- tests/win/run.sh [test...]
+#
+# LSW_PREFIX may point to a ready-made prefix, which saves minutes under
+# emulation.  With STOCK=1 the module is loaded but Wine is told not to use it.
+top=$(cd "$(dirname "$0")/../.." && pwd)
+bin=$top/build/win
+export HOME=${HOME:-/root}
+[ "$STOCK" ] && export LSW_DISABLE=1
+status=0
+insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" loader="$top/build/tools/lsw" || exit 1
+chmod 666 /dev/lsw
+
+check() {	# name expected-status expected-output command...
+	local name=$1 want=$2 text=$3 out rc
+	shift 3
+	out=$(timeout "${TIMEOUT:-300}" "$@" 2>&1 < <(echo hello))
+	rc=$?
+	out=${out//$'\r'/}
+	if [ $rc = "$want" ] && [[ $out == *"$text"* ]]; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name (status $rc, expected $want)"
+		status=1
+		echo "$out" | tail -n 60 | sed 's/^/     /'
+		return
+	fi
+	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
+}
+
+tests=${*:-exec sync iocp syscalls win7}
+for t in $tests; do
+	case $t in
+	exec)
+		cd "$bin" || exit 1
+		for a in 64 32; do
+			check "./args$a.exe" 42 $'arg1=[a b]\narg2=[c"d]\nstdin=[hello' ./args$a.exe 'a b' 'c"d'
+			check "testdll$a.dll" 0 "dll $a-bit attached=1 args=[x y]" ./testdll$a.dll Entry x y
+		done
+		check "from PATH" 42 "64-bit" env PATH="$bin:$PATH" args64.exe
+		;;
+	syscalls)
+		check syscalls64 0 "0 failures" "$bin/syscalls64.exe" ${STOCK:-int80}
+		;;
+	*)
+		for a in 64 32; do
+			check $t$a 0 "0 failures" "$bin/$t$a.exe"
+		done
+		;;
+	esac
+done
+"$top/build/tools/lsw" kill
+sleep 1
+rmmod lsw || { echo "FAIL rmmod"; status=1; }
+exit $status

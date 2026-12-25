@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 05:52:25 +0000
+Subject: [PATCH] ntdll: Let the LSW kernel module dispatch raw system calls.
+
+Programs that execute a syscall instruction on their own used to need a
+seccomp filter on every system call of the process and a SIGSYS signal per
+call.  With LSW, syscall user dispatch catches the instruction and the kernel
+returns straight to our dispatcher.  int 0x80 is an access violation, like on
+Windows.
+---
+ dlls/ntdll/unix/signal_x86_64.c | 127 +++++++++++++++++++++++++++++++-
+ 1 file changed, 124 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index f1da0de..2ea35a5 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -82,6 +82,11 @@ extern void _thread_set_tsd_base(uint64_t);
+ # include <linux/seccomp.h>
+ # include <sys/prctl.h>
+ # include <linux/audit.h>
++# include "wine/lsw.h"
++# ifndef PR_SET_SYSCALL_USER_DISPATCH
++#  define PR_SET_SYSCALL_USER_DISPATCH 59
++#  define PR_SYS_DISPATCH_ON 1
++# endif
+ #endif
+ 
+ #include "ntstatus.h"
+@@ -549,6 +554,18 @@ extern void __wine_syscall_dispatcher_instrumentation(void);
+ static void *instrumentation_callback;
+ static pthread_mutex_t instrumentation_callback_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
++#ifdef HAVE_SECCOMP
++/* With the LSW kernel module, a raw syscall instruction in Windows code acts like a call to the
++ * dispatcher specified here, without the need for a seccomp filter or a signal. */
++extern void __wine_syscall_dispatcher_raw(void);
++extern void __wine_syscall_dispatcher_raw_instrumentation(void);
++static struct lsw_syscall_desc lsw_syscall_desc =
++{
++    1 /* SYSCALL_DISPATCH_FILTER_BLOCK */, {0}, LSW_SYSCALL_MAGIC, (ULONG_PTR)__wine_syscall_dispatcher_raw
++};
++static BOOL lsw_syscall_dispatch;
++#endif
++
+ void set_process_instrumentation_callback( void *callback )
+ {
+     void *ptr = (char *)user_shared_data + page_size;
+@@ -559,6 +576,11 @@ void set_process_instrumentation_callback( void *callback )
+     old = InterlockedExchangePointer( &instrumentation_callback, callback );
+     if (!old && callback)      InterlockedExchangePointer( ptr, __wine_syscall_dispatcher_instrumentation );
+     else if (old && !callback) InterlockedExchangePointer( ptr, __wine_syscall_dispatcher );
++#ifdef HAVE_SECCOMP
++    InterlockedExchangePointer( (void **)&lsw_syscall_desc.dispatcher,
++                                callback ? __wine_syscall_dispatcher_raw_instrumentation
++                                         : __wine_syscall_dispatcher_raw );
++#endif
+     server_leave_uninterrupted_section( &instrumentation_callback_mutex, &sigset );
+ }
+ 
+@@ -2052,6 +2074,20 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ 
+     TRACE_(seh)("SIGSYS, rax %#llx, rip %#llx.\n", RAX_sig(ucontext), RIP_sig(ucontext));
+ 
++    if (siginfo->si_arch != AUDIT_ARCH_X86_64)
++    {
++        /* int 0x80 or a syscall in 32-bit code (only with lsw), meaningless on Windows */
++        EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_ACCESS_VIOLATION, .NumberParameters = 2 };
++        struct xcontext context;
++
++        RIP_sig(ucontext) -= 2;
++        rec.ExceptionAddress = (void *)RIP_sig(ucontext);
++        rec.ExceptionInformation[1] = ~(ULONG_PTR)0;
++        save_context( &context, ucontext );
++        setup_raise_exception( ucontext, &rec, &context );
++        return;
++    }
++
+     if (RAX_sig(ucontext) == 0xffff)
+     {
+         /* Test syscall from the Unix side (install_bpf). */
+@@ -2111,6 +2147,38 @@ static void check_bpf_jit_enable(void)
+     close(fd);
+ }
+ 
++#ifdef HAVE_SECCOMP
++#define NATIVE_SYSCALL_ADDRESS_START 0x700000000000
++
++/***********************************************************************
++ *           arm_syscall_dispatch
++ *
++ * Make syscalls from Windows code go to the dispatcher in lsw_syscall_desc. This is per-thread.
++ */
++static BOOL arm_syscall_dispatch(void)
++{
++    return !prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, NATIVE_SYSCALL_ADDRESS_START,
++                   0x800000000000 - NATIVE_SYSCALL_ADDRESS_START, &lsw_syscall_desc.selector );
++}
++
++/***********************************************************************
++ *           init_lsw_syscalls
++ */
++static BOOL init_lsw_syscalls( struct sigaction *sig_act )
++{
++    if (!has_lsw_syscalls()) return FALSE;
++    if ((ULONG_PTR)syscall < NATIVE_SYSCALL_ADDRESS_START ||
++        (ULONG_PTR)__wine_syscall_dispatcher < NATIVE_SYSCALL_ADDRESS_START) return FALSE;
++
++    /* still needed for the cases that the kernel doesn't handle, like single-stepping */
++    sig_act->sa_sigaction = sigsys_handler;
++    sigaction( SIGSYS, sig_act, NULL );
++    lsw_syscall_dispatch = arm_syscall_dispatch();
++    if (!lsw_syscall_dispatch) WARN_(seh)( "failed to enable syscall user dispatch: %s\n", strerror(errno) );
++    return lsw_syscall_dispatch;
++}
++#endif
++
+ static void install_bpf(struct sigaction *sig_act)
+ {
+ #ifdef HAVE_SECCOMP
+@@ -2129,8 +2197,6 @@ static void install_bpf(struct sigaction *sig_act)
+     };
+     static const unsigned int flags = SECCOMP_FILTER_FLAG_SPEC_ALLOW;
+ 
+-#define NATIVE_SYSCALL_ADDRESS_START 0x700000000000
+-
+     static struct sock_filter filter[] =
+     {
+         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
+@@ -2598,6 +2664,9 @@ static inline BOOL check_invalid_gsbase( ucontext_t *ucontext )
+ {
+     extern const void *__wine_syscall_dispatcher_gs_load_ptr;
+     extern const void *__wine_unix_call_dispatcher_gs_load_ptr;
++#ifdef HAVE_SECCOMP
++    extern const void *__wine_syscall_dispatcher_raw_gs_load_ptr;
++#endif
+ 
+     const void *rip = (void *)RIP_sig(ucontext);
+     BYTE instr[16];
+@@ -2622,7 +2691,11 @@ static inline BOOL check_invalid_gsbase( ucontext_t *ucontext )
+ 
+     if (cur_gsbase == (ULONG_PTR)teb) return FALSE;
+ 
+-    if (rip != __wine_syscall_dispatcher_gs_load_ptr && rip != __wine_unix_call_dispatcher_gs_load_ptr)
++    if (rip != __wine_syscall_dispatcher_gs_load_ptr && rip != __wine_unix_call_dispatcher_gs_load_ptr
++#ifdef HAVE_SECCOMP
++        && rip != __wine_syscall_dispatcher_raw_gs_load_ptr
++#endif
++        )
+     {
+         len = virtual_uninterrupted_read_memory( rip, instr, sizeof(instr) );
+         if (!len) return FALSE;
+@@ -3194,6 +3267,9 @@ void signal_init_process(void)
+ #ifdef __APPLE__
+     sig_act.sa_sigaction = sigsys_handler;
+     if (sigaction( SIGSYS, &sig_act, NULL ) == -1) goto error;
++#endif
++#ifdef HAVE_SECCOMP
++    if (!init_lsw_syscalls( &sig_act ))
+ #endif
+     install_bpf(&sig_act);
+ 
+@@ -3231,6 +3307,9 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend,
+         arch_prctl( ARCH_GET_FS, &thread_data->pthread_teb );
+         alloc_fs_sel( fs32_sel >> 3, get_wow_teb( teb ));
+     }
++#ifdef HAVE_SECCOMP
++    if (lsw_syscall_dispatch) arm_syscall_dispatch();
++#endif
+ #elif defined (__FreeBSD__) || defined (__FreeBSD_kernel__)
+     amd64_set_gsbase( teb );
+ #elif defined(__NetBSD__)
+@@ -3678,6 +3757,48 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_instrumentation,
+                    "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_prolog_end") )
+ 
+ 
++#ifdef HAVE_SECCOMP
++/***********************************************************************
++ *           __wine_syscall_dispatcher_raw
++ *
++ * Entered by way of the LSW kernel module when Windows code executes a syscall instruction.
++ * The kernel has pushed the address of the next instruction to the stack.
++ */
++__ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_raw,
++                   __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_raw_gs_load") ":\n\t"
++                   "movq %gs:0x378,%rcx\n\t"       /* thread_data->syscall_frame */
++                   "popq 0x70(%rcx)\n\t"           /* frame->rip */
++                   __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
++                   __ASM_CFI_REG_IS_AT2(rip, rcx, 0xf0,0x00)
++                   "pushfq\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset 8\n\t")
++                   "popq 0x80(%rcx)\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
++                   "movl $0,0xb4(%rcx)\n\t"  /* frame->restore_flags */
++                   "movq 0x70(%rcx),%r11\n\t"
++                   "movq %r11,0x10(%rcx)\n\t"      /* frame->rcx */
++                   "addq $0xb,0x70(%rcx)\n\t"     /* will be subtracted again */
++                   "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_prolog_end") )
++
++__ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_raw_instrumentation,
++                   "movq %gs:0x378,%rcx\n\t"       /* thread_data->syscall_frame */
++                   "popq 0x70(%rcx)\n\t"           /* frame->rip */
++                   __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
++                   __ASM_CFI_REG_IS_AT2(rip, rcx, 0xf0,0x00)
++                   "pushfq\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset 8\n\t")
++                   "popq 0x80(%rcx)\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
++                   "movl $0x10000,0xb4(%rcx)\n\t"  /* frame->restore_flags */
++                   "movq 0x70(%rcx),%r11\n\t"
++                   "movq %r11,0x10(%rcx)\n\t"      /* frame->rcx */
++                   "addq $0xb,0x70(%rcx)\n\t"     /* will be subtracted again */
++                   "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_prolog_end") )
++
++__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_raw_gs_load_ptr"),
++                      __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_raw_gs_load") )
++#endif
++
+ /***********************************************************************
+  *           __wine_unix_call_dispatcher
+  */
+-- 
+2.43.0
+

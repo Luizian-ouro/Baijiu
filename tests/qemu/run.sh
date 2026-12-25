@@ -67,6 +67,7 @@ $b mount -t sysfs sys /new/sys
 $b mount -t tmpfs -o mode=1777 tmp /new/tmp
 $b mount -t tmpfs run /new/run
 $b mkdir -p /new/dev/pts /new/dev/shm /new/run/lsw-out
+$b ln -s /proc/self/fd /new/dev/fd
 $b mount -t devpts pts /new/dev/pts
 $b mount -t tmpfs -o mode=1777 shm /new/dev/shm
 $b mount -t 9p -o $o,cache=none out /new/run/lsw-out
@@ -96,19 +97,21 @@ chmod +x "$work/out/stage2"
 
 (cd "$work/root" && find . | cpio -o -H newc --quiet) > "$work/initrd"
 
-accel=tcg,thread=multi
-[ -w /dev/kvm ] && accel=kvm
+# QEMU before 9.1 faults on an IRET from user mode to user mode, which Wine
+# uses, when it emulates SMAP.
+accel=tcg,thread=multi cpu=max,smap=off
+[ -w /dev/kvm ] && accel=kvm cpu=max
 
 set +e
 timeout --foreground "$timeout" qemu-system-x86_64 \
-	-accel "$accel" -cpu max -smp "$cpus" -m "$mem" \
+	-accel "$accel" -cpu "$cpu" -smp "$cpus" -m "$mem" \
 	-nodefaults -no-user-config -display none -no-reboot -serial stdio \
 	-device virtio-rng-pci \
 	-virtfs local,path=/,mount_tag=hostroot,security_model=none,readonly=on,multidevs=remap \
 	-virtfs local,path="$work/out",mount_tag=out,security_model=none,multidevs=remap \
 	-kernel "$image" -initrd "$work/initrd" \
 	-append "console=ttyS0 loglevel=4 panic=-1 oops=panic sysrq_always_enabled mitigations=${MITIGATIONS:-auto} ${APPEND:-}" \
-	< /dev/null | tr -d '\r'
+	< /dev/null | stdbuf -o0 tr -d '\r'
 qemu=${PIPESTATUS[0]}
 
 [ -n "$export_dir" ] && mkdir -p "$export_dir" && cp -r "$work/out/files/." "$export_dir/" 2>/dev/null
