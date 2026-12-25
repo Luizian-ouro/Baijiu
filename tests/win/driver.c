@@ -397,7 +397,7 @@ static void test_hardware(void)
 		CHECK(hw_read(HW_PORT_READ, 0x80, 2) == 0xaaaaffff);
 		CHECK(hw_read(HW_PORT_READ, 0x80, 4) == 0xffffffff);
 		CHECK(hw_read(HW_PORT_STRING, 0x71, 1) == 0xffffffff);
-		CHECK(hardware(HW_MAP_READ, 0xf0000, 4, NULL));
+		CHECK(hw_read(HW_MAP_READ, 0xf0000, 4) == 0xffffffff);
 		return;
 	}
 	CHECK(v < 0x60 && (v & 0xf) < 10, "%#llx", v);
@@ -424,7 +424,7 @@ static void test_hardware(void)
 	/* no DMA, and no RAM */
 	v = hw_read(HW_PCI_READ, edu << 16 | 4, 2) | 4;
 	CHECK(hardware(HW_PCI_WRITE, edu << 16 | 4, 2, &v));
-	CHECK(hardware(HW_MAP_READ, 0x1000000, 4, NULL));
+	CHECK(hw_read(HW_MAP_READ, 0x1000000, 4) == 0xffffffff);
 	hw_write(HW_PCI_WRITE, edu << 16 | 0x3c, 1, 0x42);
 	CHECK(hw_read(HW_PCI_READ, edu << 16 | 0x3c, 1) == 0x42);
 }

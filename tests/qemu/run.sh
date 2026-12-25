@@ -92,8 +92,7 @@ echo \$? > /run/lsw-out/status
 dmesg > /run/lsw-out/dmesg
 sync
 exec 2> /dev/null	# the root file system goes away first
-echo o > /proc/sysrq-trigger
-sleep 60
+{ echo o > /proc/sysrq-trigger; while :; do :; done; }	# nothing can be read any more
 STAGE2
 chmod +x "$work/out/stage2"
 
@@ -101,7 +100,9 @@ chmod +x "$work/out/stage2"
 
 # QEMU before 9.1 faults on an IRET from user mode to user mode, which Wine
 # uses, when it emulates SMAP.
-accel=tcg,thread=multi cpu=max,smap=off
+# With AVX2, threads of Mesa's software renderer fault on addresses that their
+# registers cannot give (QEMU 8.2, with and without LSW).
+accel=tcg,thread=multi cpu=max,smap=off,avx2=off
 [ -w /dev/kvm ] && accel=kvm cpu=max
 
 set +e

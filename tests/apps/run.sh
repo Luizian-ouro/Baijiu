@@ -24,6 +24,9 @@ b96831eec5928384f0543d6b57c1f802952a0f2668e662882c0a785a2b52fb3b 7z32.exe https:
 d0f534024c42afd6cb4d38907c25cd2b249b79bbe6cc1dbee8e3e37c2b6e25a1 rg.zip https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip
 64f467376f2ee364ba389461df4a29a8f8dd9aa38120d29046e70b9c82045d97 nuget.exe https://dist.nuget.org/win-x86-commandline/v6.12.2/nuget.exe
 ed49ce5adb2162cc4a835d740486be729ba904627cca71fcb6c2b95be11b993d pwsh.zip https://github.com/PowerShell/PowerShell/releases/download/v7.4.6/PowerShell-7.4.6-win-x64.zip
+bc9320fe54a376e7496c7effb4ea9b4f6f4cb8ee11fa9d2251b1f1a15cbaa1f2 WinRing0x64.gz https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.4/LibreHardwareMonitorLib/Resources/WinRing0x64.gz
+b5fb3be37f1f0e8d3e717277bf6efb3ecdc28d13fb7c6ecb248a91f417c7141d WinRing0.gz https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.4/LibreHardwareMonitorLib/Resources/WinRing0.gz
+d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.4/LibreHardwareMonitor-net472.zip
 "
 
 if [ "$1" = fetch ]; then
@@ -38,8 +41,11 @@ fi
 
 export HOME=${HOME:-/root}
 status=0
-insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" loader="$top/build/tools/lsw" || exit 1
-chmod 666 /dev/lsw
+load() {
+	insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" loader="$top/build/tools/lsw" "$@" || exit 1
+	chmod 666 /dev/lsw
+}
+load
 ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || busybox ip link set lo up
 . "$top/tests/desktop.sh"
 xserver
@@ -85,7 +91,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go dotnet pwsh gui}; do
+for t in ${*:-7z sqlite rg python node go dotnet pwsh gui winring0}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -137,6 +143,27 @@ for t in ${*:-7z sqlite rg python node go dotnet pwsh gui}; do
 		export POWERSHELL_TELEMETRY_OPTOUT=1
 		check ".NET 8 (PowerShell 7.4)" "sum=5050 Win32NT" ./pwsh/pwsh.exe -NoProfile -NonInteractive -Command \
 			'$s = (1..100 | ForEach-Object -Parallel { $_ } -ThrottleLimit 4 | Measure-Object -Sum).Sum; "sum=$s $([Environment]::OSVersion.Platform)"'
+		;;
+	winring0)
+		# a driver for hardware; "full" is only for the virtual machine
+		for level in off sensors ${QEMU:+full}; do
+			"$top/build/tools/lsw" kill
+			sleep 2
+			rmmod lsw && load hw=$level
+			for a in x64:64 :32; do
+				# there is a byte in front of the gzip header
+				tail -c +2 "$apps/WinRing0${a%:*}.gz" | gunzip > "WinRing0${a%:*}.sys"
+				check "WinRing0 ${a#*:}-bit hw=$level" ": " "$top/build/win/winring0${a#*:}.exe" \
+					"WinRing0${a%:*}.sys" $level
+			done
+		done
+		;;
+	lhm)
+		# reads the hardware with WinRing0, needs .NET Framework
+		desktop
+		unpack lhm
+		./lhm/LibreHardwareMonitor.exe &
+		screenshot LibreHardwareMonitor "Libre Hardware Monitor" 300
 		;;
 	gui)
 		desktop

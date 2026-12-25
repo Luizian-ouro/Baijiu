@@ -124,7 +124,8 @@ them. LSW adds:
 * **Hardware.** `in`, `out`, `rdmsr`, `wrmsr`, `HalGetBusData()` and `MmMapIoSpace()` go to
   `/dev/lsw-hw`, a device of `lsw.ko` that only exists if the administrator has asked for it
   (`hw=sensors` or `hw=full`). Without it, port reads return all ones, as if there was
-  nothing at that port, MSRs read as zero, writes are dropped, and mapping fails.
+  nothing at that port, and so does device memory; MSRs read as zero and writes are dropped.
+  Drivers seldom check for errors here, because on Windows there are none.
 
 Why not in the Linux kernel? Windows drivers are written for one kernel with its own
 memory layout, scheduler and structures. A bug in one would crash Linux, and any program

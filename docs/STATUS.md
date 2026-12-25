@@ -14,10 +14,10 @@ without a graphics card and without hardware virtualization, so:
 | Running `.exe` and `.dll` files directly | works | 6.8, 7.0 |
 | Win32 programs, 32-bit and 64-bit | works | own tests; Wine's conformance tests for ntdll and part of kernel32, see below |
 | Direct3D 11 | works | own test, 6.8, 7.0 |
-| Direct3D 12 | works outside of the virtual machine, **crashes in it** | own test; not yet understood |
+| Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |
 | Direct3D 8, 9, 10 | not tested | |
 | Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
-| Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0 with devices that QEMU emulates, **not on a real machine and not with a real tool** |
+| Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine** |
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
 | Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
 
@@ -25,7 +25,9 @@ without a graphics card and without hardware virtualization, so:
 
 With the module, on Linux 7.0: 7-Zip (32-bit and 64-bit), SQLite, ripgrep, Python 3.8
 (32-bit) and 3.12, Node.js 22, Go 1.23, NuGet (.NET Framework, on Wine's Mono),
-PowerShell 7.4 (.NET 8), PuTTY and Notepad++.
+PowerShell 7.4 (.NET 8), PuTTY and Notepad++. LibreHardwareMonitor starts and shows its
+window; whether it shows the right values can only be seen on a real machine, because the
+virtual one has no sensors.
 
 ## Wine's conformance tests
 
@@ -44,3 +46,8 @@ deleted those that had none in use.
 
 Drivers and anti-cheat systems that need the real Windows kernel, and drivers that need
 interrupts or DMA; see the README.
+
+These kinds of drivers don't work yet: file systems and file system filters (Dokan,
+WinFsp), network filters (WinDivert, virtual network adapters), and drivers that are
+written for one of Microsoft's frameworks (KMDF, UMDF). The first two need large parts of
+the Windows kernel that Wine doesn't have.

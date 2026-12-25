@@ -45,8 +45,9 @@ static void check(int ok, int line, const char *what)
 	report->failures++;
 	while (*p)
 		p++;
-	if (p + strlen(what) + 12 > end)
+	if (p + strlen(what) + 13 > end)
 		return;
+	*p++ = '0' + line / 1000 % 10;
 	*p++ = '0' + line / 100 % 10;
 	*p++ = '0' + line / 10 % 10;
 	*p++ = '0' + line % 10;
@@ -252,6 +253,447 @@ static void test_system(void)
 	ZwClose(file);
 }
 
+/* ---- functions that are not in the import library ---- */
+
+#define FN(ret, name, args) ret (NTAPI *p##name) args = (ret (NTAPI *) args)routine(L"" #name)
+
+struct avl_table {
+	struct avl_links {
+		struct avl_links *parent, *left, *right;
+		CHAR balance;
+		UCHAR reserved[3];
+	} root;
+	void *ordered;
+	ULONG which, count, depth;
+	void *restart;
+	ULONG delete_count;
+	void *compare, *allocate, *free, *context;
+};
+
+static LONG avl_allocated;
+
+static ULONG NTAPI avl_compare(struct avl_table *table, void *a, void *b)
+{
+	ULONG x = *(ULONG *)a, y = *(ULONG *)b;
+
+	return x < y ? 0 : x > y ? 1 : 2;
+}
+
+static void *NTAPI avl_allocate(struct avl_table *table, ULONG size)
+{
+	avl_allocated++;
+	return ExAllocatePoolWithTag(PagedPool, size, TAG);
+}
+
+static void NTAPI avl_free(struct avl_table *table, void *p)
+{
+	avl_allocated--;
+	ExFreePoolWithTag(p, TAG);
+}
+
+/* the height of a tree, or -1 if it isn't a proper one */
+static LONG avl_height(struct avl_links *node)
+{
+	LONG left, right;
+
+	if (!node)
+		return 0;
+	if ((node->left && node->left->parent != node) || (node->right && node->right->parent != node))
+		return -1;
+	left = avl_height(node->left);
+	right = avl_height(node->right);
+	if (left < 0 || right < 0 || right - left != node->balance || right - left > 1 || left - right > 1)
+		return -1;
+	return 1 + (left > right ? left : right);
+}
+
+static void test_avl(void)
+{
+	FN(void, RtlInitializeGenericTableAvl, (struct avl_table *, void *, void *, void *, void *));
+	FN(ULONG *, RtlInsertElementGenericTableAvl, (struct avl_table *, void *, ULONG, BOOLEAN *));
+	FN(BOOLEAN, RtlDeleteElementGenericTableAvl, (struct avl_table *, void *));
+	FN(ULONG *, RtlLookupElementGenericTableAvl, (struct avl_table *, void *));
+	FN(ULONG *, RtlEnumerateGenericTableAvl, (struct avl_table *, BOOLEAN));
+	FN(ULONG *, RtlGetElementGenericTableAvl, (struct avl_table *, ULONG));
+	FN(BOOLEAN, RtlIsGenericTableEmptyAvl, (struct avl_table *));
+	struct avl_table table;
+	ULONG i, value, *p, bad = 0, n, last, seed = 1;
+	BOOLEAN added;
+
+	CHECK(pRtlInitializeGenericTableAvl && pRtlInsertElementGenericTableAvl && pRtlDeleteElementGenericTableAvl &&
+	      pRtlLookupElementGenericTableAvl && pRtlEnumerateGenericTableAvl && pRtlGetElementGenericTableAvl &&
+	      pRtlIsGenericTableEmptyAvl);
+	if (report->failures)
+		return;
+	pRtlInitializeGenericTableAvl(&table, avl_compare, avl_allocate, avl_free, NULL);
+	CHECK(pRtlIsGenericTableEmptyAvl(&table));
+	CHECK(!pRtlEnumerateGenericTableAvl(&table, TRUE));
+
+	/* 7919 is prime, so this gives every number below 1024 once */
+	for (i = 0; i < 1024; i++) {
+		value = i * 7919 % 1024;
+		added = FALSE;
+		p = pRtlInsertElementGenericTableAvl(&table, &value, sizeof(value), &added);
+		if (!p || *p != value || !added || avl_height(table.root.right) != (LONG)table.depth)
+			bad++;
+	}
+	CHECK(!bad);
+	CHECK(table.count == 1024 && avl_allocated == 1024);
+	CHECK(table.depth >= 11 && table.depth <= 14);
+	value = 5;
+	added = TRUE;
+	p = pRtlInsertElementGenericTableAvl(&table, &value, sizeof(value), &added);
+	CHECK(p && *p == 5 && !added);
+	CHECK((p = pRtlGetElementGenericTableAvl(&table, 700)) && *p == 700);
+	CHECK((p = pRtlGetElementGenericTableAvl(&table, 690)) && *p == 690);
+	CHECK((p = pRtlGetElementGenericTableAvl(&table, 3)) && *p == 3);
+	CHECK(!pRtlGetElementGenericTableAvl(&table, 1024));
+
+	for (i = 0; i < 700; i++) {
+		seed = seed * 1103515245 + 12345;
+		value = seed / 65536 % 1024;
+		added = pRtlLookupElementGenericTableAvl(&table, &value) != NULL;
+		if (pRtlDeleteElementGenericTableAvl(&table, &value) != added || pRtlLookupElementGenericTableAvl(&table, &value) ||
+		    avl_height(table.root.right) != (LONG)table.depth)
+			bad++;
+	}
+	CHECK(!bad);
+	CHECK((LONG)table.count == avl_allocated && table.count > 300 && table.count < 1024);
+
+	/* in order, also when elements go meanwhile */
+	n = 0;
+	last = 0;
+	for (p = pRtlEnumerateGenericTableAvl(&table, TRUE); p; p = pRtlEnumerateGenericTableAvl(&table, FALSE)) {
+		if (n++ && *p <= last)
+			bad++;
+		last = *p;
+		pRtlDeleteElementGenericTableAvl(&table, p);
+	}
+	CHECK(!bad && n > 300);
+	CHECK(pRtlIsGenericTableEmptyAvl(&table) && !avl_allocated && !table.depth);
+}
+
+typedef LONG EX_SPIN_LOCK;
+
+static LONG shared_value;
+static EX_SPIN_LOCK rw_lock;
+
+static void NTAPI rw_thread(void *context)
+{
+	FN(KIRQL, ExAcquireSpinLockExclusive, (EX_SPIN_LOCK *));
+	FN(void, ExReleaseSpinLockExclusive, (EX_SPIN_LOCK *, KIRQL));
+	KIRQL irql;
+	ULONG i;
+
+	for (i = 0; i < 20000; i++) {
+		irql = pExAcquireSpinLockExclusive(&rw_lock);
+		*(volatile LONG *)&shared_value = shared_value + 1;
+		pExReleaseSpinLockExclusive(&rw_lock, irql);
+	}
+	PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static void test_newer_locks(void)
+{
+	FN(KIRQL, ExAcquireSpinLockShared, (EX_SPIN_LOCK *));
+	FN(void, ExReleaseSpinLockShared, (EX_SPIN_LOCK *, KIRQL));
+	FN(ULONG, ExTryConvertSharedSpinLockExclusive, (EX_SPIN_LOCK *));
+	FN(void, ExReleaseSpinLockExclusive, (EX_SPIN_LOCK *, KIRQL));
+	FN(ULONG, KeRemoveQueueEx, (KQUEUE *, KPROCESSOR_MODE, BOOLEAN, LARGE_INTEGER *, LIST_ENTRY **, ULONG));
+	LARGE_INTEGER zero;
+	LIST_ENTRY entries[3], *removed[4];
+	HANDLE threads[3];
+	void *thread;
+	KQUEUE queue;
+	KIRQL irql;
+	ULONG i;
+
+	CHECK(pExAcquireSpinLockShared && pExReleaseSpinLockShared && pExTryConvertSharedSpinLockExclusive &&
+	      pExReleaseSpinLockExclusive && pKeRemoveQueueEx);
+	if (!pExAcquireSpinLockShared || !pExReleaseSpinLockShared || !pExTryConvertSharedSpinLockExclusive ||
+	    !pExReleaseSpinLockExclusive || !pKeRemoveQueueEx)
+		return;
+
+	irql = pExAcquireSpinLockShared(&rw_lock);
+	CHECK(irql == PASSIVE_LEVEL && KeGetCurrentIrql() == DISPATCH_LEVEL);
+	pExAcquireSpinLockShared(&rw_lock);
+	CHECK(!pExTryConvertSharedSpinLockExclusive(&rw_lock));
+	pExReleaseSpinLockShared(&rw_lock, DISPATCH_LEVEL);
+	CHECK(pExTryConvertSharedSpinLockExclusive(&rw_lock));
+	pExReleaseSpinLockExclusive(&rw_lock, irql);
+	CHECK(!rw_lock && KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+	shared_value = 0;
+	for (i = 0; i < 3; i++)
+		if (PsCreateSystemThread(&threads[i], THREAD_ALL_ACCESS, NULL, NULL, NULL, rw_thread, NULL))
+			threads[i] = NULL;
+	for (i = 0; i < 3; i++) {
+		if (!threads[i])
+			continue;
+		if (!ObReferenceObjectByHandle(threads[i], SYNCHRONIZE, thread_type, KernelMode, &thread, NULL)) {
+			KeWaitForSingleObject(thread, Executive, KernelMode, FALSE, NULL);
+			ObDereferenceObject(thread);
+		}
+		ZwClose(threads[i]);
+	}
+	CHECK(shared_value == 60000);
+
+	KeInitializeQueue(&queue, 0);
+	zero.QuadPart = 0;
+	CHECK(pKeRemoveQueueEx(&queue, KernelMode, FALSE, &zero, removed, 4) == STATUS_TIMEOUT);
+	for (i = 0; i < 3; i++)
+		KeInsertQueue(&queue, &entries[i]);
+	CHECK(pKeRemoveQueueEx(&queue, KernelMode, FALSE, &zero, removed, 2) == 2);
+	CHECK(removed[0] == &entries[0] && removed[1] == &entries[1]);
+	CHECK(pKeRemoveQueueEx(&queue, KernelMode, FALSE, &zero, removed, 4) == 1 && removed[0] == &entries[2]);
+	KeRundownQueue(&queue);
+}
+
+static LONG ex_calls, ex_deleted;
+static KEVENT ex_event;
+
+static void NTAPI ex_timer_routine(void *ex_timer, void *context)
+{
+	if (KeGetCurrentIrql() == DISPATCH_LEVEL)
+		InterlockedIncrement(&ex_calls);
+	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
+}
+
+static void NTAPI ex_timer_deleted(void *context)
+{
+	InterlockedIncrement(&ex_deleted);
+	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
+}
+
+static void NTAPI work_routine_ex(void *object, void *context, PIO_WORKITEM item)
+{
+	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
+}
+
+static void test_newer_timers(void)
+{
+	FN(void *, ExAllocateTimer, (void *, void *, ULONG));
+	FN(BOOLEAN, ExSetTimer, (void *, LONGLONG, LONGLONG, void *));
+	FN(BOOLEAN, ExDeleteTimer, (void *, BOOLEAN, BOOLEAN, void *));
+	FN(ULONG, IoSizeofWorkItem, (void));
+	FN(void, IoInitializeWorkItem, (void *, PIO_WORKITEM));
+	FN(void, IoUninitializeWorkItem, (PIO_WORKITEM));
+	FN(void, IoQueueWorkItemEx, (PIO_WORKITEM, void *, WORK_QUEUE_TYPE, void *));
+	struct {
+		ULONG version, reserved;
+		void *callback, *context;
+	} params = { 0, 0, ex_timer_deleted, &ex_event };
+	LARGE_INTEGER timeout;
+	PIO_WORKITEM item;
+	void *t;
+	ULONG i;
+
+	timeout.QuadPart = -10 * 10000000ll;
+	KeInitializeEvent(&ex_event, SynchronizationEvent, FALSE);
+	ex_calls = ex_deleted = 0;
+
+	CHECK(pExAllocateTimer && pExSetTimer && pExDeleteTimer);
+	if (pExAllocateTimer && pExSetTimer && pExDeleteTimer) {
+		CHECK((t = pExAllocateTimer(ex_timer_routine, &ex_event, 0)));
+		CHECK(!pExSetTimer(t, -10000, 10000, NULL));
+		for (i = 0; i < 3; i++)
+			CHECK(!KeWaitForSingleObject(&ex_event, Executive, KernelMode, FALSE, &timeout));
+		CHECK(pExDeleteTimer(t, TRUE, TRUE, NULL));
+		CHECK(ex_calls >= 3 && !ex_deleted);
+
+		/* one that goes after it has expired */
+		KeClearEvent(&ex_event);
+		ex_calls = 0;
+		CHECK((t = pExAllocateTimer(ex_timer_routine, &ex_event, 8)));
+		pExSetTimer(t, -20 * 10000, 0, NULL);
+		CHECK(!pExDeleteTimer(t, FALSE, FALSE, &params));
+		for (i = 0; i < 2 && !ex_deleted; i++)
+			CHECK(!KeWaitForSingleObject(&ex_event, Executive, KernelMode, FALSE, &timeout));
+		CHECK(ex_calls == 1 && ex_deleted == 1);
+	}
+
+	KeClearEvent(&ex_event);
+	CHECK(pIoSizeofWorkItem && pIoInitializeWorkItem && pIoUninitializeWorkItem && pIoQueueWorkItemEx);
+	if (!pIoSizeofWorkItem || !pIoInitializeWorkItem || !pIoUninitializeWorkItem || !pIoQueueWorkItemEx)
+		return;
+	CHECK((item = ExAllocatePoolWithTag(NonPagedPool, pIoSizeofWorkItem(), TAG)));
+	pIoInitializeWorkItem(device, item);
+	pIoQueueWorkItemEx(item, work_routine_ex, DelayedWorkQueue, &ex_event);
+	CHECK(!KeWaitForSingleObject(&ex_event, Executive, KernelMode, FALSE, &timeout));
+	pIoUninitializeWorkItem(item);
+	ExFreePoolWithTag(item, TAG);
+}
+
+struct module_info {
+	HANDLE section;
+	void *mapped_base, *base;
+	ULONG size, flags;
+	USHORT load_index, init_index, load_count, name_offset;
+	char name[256];
+};
+
+struct module_list {
+	ULONG count;
+	struct module_info modules[1];
+};
+
+static int same_name(const char *a, const char *b)
+{
+	while (*a && (*a | 32) == (*b | 32))
+		a++, b++;
+	return !*a && !*b;
+}
+
+/* find a function in the way that drivers do when they don't trust MmGetSystemRoutineAddress */
+static void *find_export(char *base, const char *name)
+{
+	/* offsets, because the kernel headers don't have these structures */
+	ULONG *exp = (void *)(base + *(ULONG *)(base + *(ULONG *)(base + 0x3c) + (sizeof(void *) == 8 ? 0x88 : 0x78)));
+	ULONG count = exp[6], *funcs = (void *)(base + exp[7]), *names = (void *)(base + exp[8]), i;
+	USHORT *ordinals = (void *)(base + exp[9]);
+
+	for (i = 0; i < count; i++)
+		if (same_name(base + names[i], name))
+			return base + funcs[ordinals[i]];
+	return NULL;
+}
+
+static void test_modules(void)
+{
+	FN(NTSTATUS, ZwQuerySystemInformation, (ULONG, void *, ULONG, ULONG *));
+	LIST_ENTRY *head = routine(L"PsLoadedModuleList"), *entry;
+	void *self = device->DriverObject->DriverSection, *base = NULL;
+	struct module_list *list;
+	ULONG size = 0, i, found = 0;
+	NTSTATUS status;
+
+	CHECK(head && !IsListEmpty(head));
+	for (entry = head ? head->Flink : NULL; entry && entry != head; entry = entry->Flink)
+		if (entry == self)
+			found++;
+	CHECK(found == 1);
+
+	status = pZwQuerySystemInformation(11 /* SystemModuleInformation */, NULL, 0, &size);
+	CHECK(status == STATUS_INFO_LENGTH_MISMATCH && size > sizeof(struct module_info));
+	if (!size || !(list = ExAllocatePoolWithTag(PagedPool, size, TAG)))
+		return;
+	CHECK(!pZwQuerySystemInformation(11, list, size, &size));
+	found = 0;
+	for (i = 0; i < list->count; i++) {
+		struct module_info *m = &list->modules[i];
+
+		if (same_name(m->name + m->name_offset, "ntoskrnl.exe"))
+			base = m->base;
+		if (m->base == device->DriverObject->DriverStart && m->size == device->DriverObject->DriverSize)
+			found++;
+	}
+	CHECK(found == 1);
+	CHECK(base == list->modules[0].base);
+	ExFreePoolWithTag(list, TAG);
+	CHECK(base && *(USHORT *)base == 0x5a4d);
+	if (base)
+		CHECK(find_export(base, "ObReferenceObjectByHandle") == routine(L"ObReferenceObjectByHandle"));
+}
+
+static ULONG power_setting = 99;
+
+static NTSTATUS NTAPI power_callback(const GUID *setting, void *value, ULONG size, void *context)
+{
+	if (size == sizeof(ULONG) && context == &power_setting)
+		power_setting = *(ULONG *)value;
+	return STATUS_SUCCESS;
+}
+
+static void test_newer_system(void)
+{
+	static const GUID acdc = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } };
+	FN(NTSTATUS, MmCopyMemory, (void *, LARGE_INTEGER, SIZE_T, ULONG, SIZE_T *));
+	FN(NTSTATUS, RtlUnicodeStringToUTF8String, (STRING *, UNICODE_STRING *, BOOLEAN));
+	FN(void, RtlFreeUTF8String, (STRING *));
+	FN(NTSTATUS, EtwRegister, (const GUID *, void *, void *, ULONGLONG *));
+	FN(BOOLEAN, EtwProviderEnabled, (ULONGLONG, UCHAR, ULONGLONG));
+	FN(NTSTATUS, EtwUnregister, (ULONGLONG));
+	FN(NTSTATUS, PoRegisterPowerSettingCallback, (void *, const GUID *, void *, void *, void **));
+	FN(NTSTATUS, PoUnregisterPowerSettingCallback, (void *));
+	FN(NTSTATUS, KeGetProcessorNumberFromIndex, (ULONG, PROCESSOR_NUMBER *));
+	FN(ULONG, KeGetProcessorIndexFromNumber, (PROCESSOR_NUMBER *));
+	FN(NTSTATUS, SeCreateClientSecurity, (PETHREAD, SECURITY_QUALITY_OF_SERVICE *, BOOLEAN, void *));
+	FN(NTSTATUS, SeImpersonateClientEx, (void *, PETHREAD));
+	FN(NTSTATUS, IoEnumerateDeviceObjectList, (DRIVER_OBJECT *, DEVICE_OBJECT **, ULONG, ULONG *));
+	static WCHAR text[] = L"\x20ac uro";
+	SECURITY_QUALITY_OF_SERVICE qos = { sizeof(qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, FALSE };
+	struct {
+		SECURITY_QUALITY_OF_SERVICE qos;
+		void *token;
+		ULONG_PTR more[16];
+	} client;
+	ULONGLONG before, after, handle = 0;
+	DEVICE_OBJECT *devices[4];
+	PROCESSOR_NUMBER number;
+	LARGE_INTEGER delay, address;
+	UNICODE_STRING str;
+	STRING utf8 = { 0 };
+	ULONG value = 1234, copy = 0, count = 0;
+	void *power = NULL;
+	SIZE_T size = 0;
+
+	/* in units of 100 ns */
+	before = KeQueryInterruptTime();
+	delay.QuadPart = -100 * 10000;
+	KeDelayExecutionThread(KernelMode, FALSE, &delay);
+	after = KeQueryInterruptTime();
+	CHECK(after - before > 80 * 10000 && after - before < 60 * 10000000ull);
+
+	CHECK(pMmCopyMemory);
+	if (pMmCopyMemory) {
+		address.QuadPart = (ULONG_PTR)&value;
+		CHECK(!pMmCopyMemory(&copy, address, sizeof(copy), 2 /* virtual */, &size) && copy == 1234 && size == 4);
+		address.QuadPart = 0x1000;
+		size = 99;
+		CHECK(pMmCopyMemory(&copy, address, sizeof(copy), 2, &size) && !size);
+		address = MmGetPhysicalAddress(&value);
+		copy = 0;
+		CHECK(!pMmCopyMemory(&copy, address, sizeof(copy), 1 /* physical */, &size) && copy == 1234 && size == 4);
+	}
+
+	CHECK(pRtlUnicodeStringToUTF8String && pRtlFreeUTF8String);
+	if (pRtlUnicodeStringToUTF8String && pRtlFreeUTF8String) {
+		RtlInitUnicodeString(&str, text);
+		CHECK(!pRtlUnicodeStringToUTF8String(&utf8, &str, TRUE));
+		CHECK(utf8.Length == 7 && RtlCompareMemory(utf8.Buffer, "\xe2\x82\xac uro", 8) == 8);
+		pRtlFreeUTF8String(&utf8);
+	}
+
+	CHECK(pEtwRegister && !pEtwRegister(&acdc, NULL, NULL, &handle) && handle);
+	CHECK(pEtwProviderEnabled && !pEtwProviderEnabled(handle, 5, 0));
+	CHECK(pEtwUnregister && !pEtwUnregister(handle));
+
+	CHECK(pPoRegisterPowerSettingCallback && pPoUnregisterPowerSettingCallback);
+	if (pPoRegisterPowerSettingCallback && pPoUnregisterPowerSettingCallback) {
+		CHECK(!pPoRegisterPowerSettingCallback(NULL, &acdc, power_callback, &power_setting, &power) && power);
+		CHECK(power_setting <= 2);
+		CHECK(!pPoUnregisterPowerSettingCallback(power));
+	}
+
+	CHECK(pKeGetProcessorNumberFromIndex && !pKeGetProcessorNumberFromIndex(0, &number) && !number.Group);
+	CHECK(pKeGetProcessorIndexFromNumber && !pKeGetProcessorIndexFromNumber(&number));
+	CHECK(pKeGetProcessorNumberFromIndex && pKeGetProcessorNumberFromIndex(1000, &number) == STATUS_INVALID_PARAMETER);
+
+	CHECK(pSeCreateClientSecurity && !pSeCreateClientSecurity(PsGetCurrentThread(), &qos, FALSE, &client));
+	CHECK(!PsIsThreadTerminating(PsGetCurrentThread()));
+	CHECK(pSeImpersonateClientEx && !pSeImpersonateClientEx(&client, NULL));
+	PsRevertToSelf();
+	ObDereferenceObject(client.token);
+
+	CHECK(pIoEnumerateDeviceObjectList);
+	if (pIoEnumerateDeviceObjectList) {
+		CHECK(pIoEnumerateDeviceObjectList(device->DriverObject, NULL, 0, &count) == STATUS_BUFFER_TOO_SMALL && count);
+		CHECK(!pIoEnumerateDeviceObjectList(device->DriverObject, devices, sizeof(devices), &count));
+		for (value = 0; value < count; value++)
+			ObDereferenceObject(devices[value]);
+	}
+}
+
 static void NTAPI self_test(void *context)
 {
 	test_memory();
@@ -259,6 +701,11 @@ static void NTAPI self_test(void *context)
 	test_threads();
 	test_locks();
 	test_system();
+	test_avl();
+	test_newer_locks();
+	test_newer_timers();
+	test_modules();
+	test_newer_system();
 	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
 	PsTerminateSystemThread(STATUS_SUCCESS);
 }
