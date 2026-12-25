@@ -940,6 +940,30 @@ static NTSTATUS process_info(ULONG pid, struct process_info *info)
 
 /* ---- entry points ---- */
 
+/* the kernel is above permissions, unless it asks for them */
+static void read_key(struct key *result)
+{
+	UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+	KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buf;
+	OBJECT_ATTRIBUTES attr;
+	UNICODE_STRING name;
+	HANDLE key;
+	ULONG size;
+
+	result->query = STATUS_UNSUCCESSFUL;
+	RtlInitUnicodeString(&name, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\lswtest\\Parameters");
+	InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | result->attributes,
+				   NULL, NULL);
+	result->open = ZwOpenKey(&key, result->access, &attr);
+	if (!NT_SUCCESS(result->open))
+		return;
+	RtlInitUnicodeString(&name, L"value");
+	result->query = ZwQueryValueKey(key, &name, KeyValuePartialInformation, info, sizeof(buf), &size);
+	if (NT_SUCCESS(result->query))
+		result->value = *(ULONG *)info->Data;
+	ZwClose(key);
+}
+
 static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 {
 	IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
@@ -1047,6 +1071,13 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 			break;
 		((struct hardware *)buf)->status = hardware(buf);
 		size = sizeof(struct hardware);
+		status = STATUS_SUCCESS;
+		break;
+	case IOCTL_READ_KEY:
+		if (in < sizeof(struct key) || out < sizeof(struct key))
+			break;
+		read_key(buf);
+		size = sizeof(struct key);
 		status = STATUS_SUCCESS;
 		break;
 	default:

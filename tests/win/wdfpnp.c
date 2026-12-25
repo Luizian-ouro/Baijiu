@@ -102,8 +102,42 @@ static void test_power(HANDLE bus)
 	CHECK(state.prepared == 1 && !state.released);
 }
 
-static void test_children(HANDLE bus)
+/* the number of devices below the bus in the tree; the instance ID of the one with the serial number gets found */
+static ULONG count_children(DEVINST bus, ULONG serial, char *found, ULONG *problems)
 {
+	ULONG n = 0, status, problem, depth;
+	DEVINST child, parent;
+	char id[200], *p;
+	CONFIGRET ret;
+
+	*problems = 0;
+	for (ret = CM_Get_Child(&child, bus, 0); !ret; ret = CM_Get_Sibling(&child, child, 0)) {
+		n++;
+		CHECK(!CM_Get_Parent(&parent, child, 0) && parent == bus, "%lu %lu", parent, bus);
+		CHECK(!CM_Get_Depth(&depth, child, 0) && depth == 2, "%lu", depth);
+		CHECK(!CM_Get_Device_IDA(child, id, sizeof(id), 0) && !strnicmp(id, "LSWTEST\\CHILD\\", 14), "%s", id);
+		CHECK(!CM_Get_DevNode_Status(&status, &problem, child, 0));
+		if (status & DN_HAS_PROBLEM) {
+			CHECK(problem == CM_PROB_FAILED_POST_START, "%lu", problem);
+			CHECK(!(status & DN_STARTED), "%#lx", status);
+			++*problems;
+		} else {
+			CHECK(!problem, "%lu", problem);
+			CHECK((status & (DN_STARTED | DN_DRIVER_LOADED)) == (DN_STARTED | DN_DRIVER_LOADED), "%#lx", status);
+		}
+		p = strrchr(id, '&') ? strrchr(id, '&') + 1 : strrchr(id, '\\') + 1;
+		if (found && strtoul(p, NULL, 10) == serial)
+			strcpy(found, id);
+	}
+	CHECK(ret == CR_NO_SUCH_DEVNODE, "%#lx", ret);
+	return n;
+}
+
+static void test_children(HANDLE bus, DEVINST bus_node)
+{
+	char child_id[200] = "";
+	ULONG problems;
+	DEVINST node;
 	char paths[4][200], path[200], text[200];
 	SP_DEVINFO_DATA device = { sizeof(device) };
 	OVERLAPPED ov = { 0 };
@@ -145,6 +179,9 @@ static void test_children(HANDLE bus)
 	}
 	CHECK(i == 3, "%lu", i);
 	SetupDiDestroyDeviceInfoList(set);
+	CHECK((n = count_children(bus_node, 17, child_id, &problems)) == 3 && !problems, "%lu %lu", n, problems);
+	CHECK(child_id[0]);
+	CHECK(!CM_Locate_DevNodeA(&node, child_id, CM_LOCATE_DEVNODE_NORMAL));
 
 	/* unplug it while it is in use */
 	waiting = open_path(path, FILE_FLAG_OVERLAPPED);
@@ -165,6 +202,10 @@ static void test_children(HANDLE bus)
 	for (i = 0; i < 100 && control(bus, IOCTL_WDF_PNP_UNPLUG, 17); i++)
 		Sleep(50);
 	CHECK(!control(bus, IOCTL_WDF_PNP_UNPLUG, 17));
+	CHECK((n = count_children(bus_node, 0, NULL, &problems)) == 2 && !problems, "%lu %lu", n, problems);
+	CHECK((n = CM_Locate_DevNodeA(&node, child_id, CM_LOCATE_DEVNODE_NORMAL)) == CR_NO_SUCH_DEVNODE, "%#lx", n);
+	CHECK((n = CM_Locate_DevNodeA(&node, child_id, CM_LOCATE_DEVNODE_PHANTOM)) == CR_SUCCESS, "%#lx", n);
+	CHECK((n = CM_Get_DevNode_Status(&i, &serial, node, 0)) == CR_NO_SUCH_DEVNODE, "%#lx", n);
 
 	/* one says that it doesn't work any more, and loses its driver */
 	CHECK(control(bus, IOCTL_WDF_PNP_PLUG, 3));
@@ -177,6 +218,10 @@ static void test_children(HANDLE bus)
 		CloseHandle(child);
 	}
 	CHECK((n = wait_for(&child_interface, paths, 4, 2)) == 2, "%lu", n);
+	/* it is still there, with a problem */
+	for (i = 0; i < 50 && count_children(bus_node, 0, NULL, &problems) == 3 && !problems; i++)
+		Sleep(50);
+	CHECK((n = count_children(bus_node, 0, NULL, &problems)) == 3 && problems == 1, "%lu %lu", n, problems);
 	CHECK(control(bus, IOCTL_WDF_PNP_UNPLUG, 3));
 
 	/* and another one with the same name */
@@ -206,6 +251,7 @@ int main(int argc, char **argv)
 	char path[MAX_PATH], dir[MAX_PATH], paths[2][200], text[200];
 	SERVICE_STATUS status;
 	SC_HANDLE manager, service;
+	ULONG status_flags, problem;
 	BOOL reboot = TRUE;
 	HDEVINFO set;
 	HANDLE bus;
@@ -248,7 +294,10 @@ int main(int argc, char **argv)
 	CHECK(bus != INVALID_HANDLE_VALUE, "%s", paths[0]);
 	if (bus != INVALID_HANDLE_VALUE) {
 		test_power(bus);
-		test_children(bus);
+		CHECK(!CM_Get_DevNode_Status(&status_flags, &problem, device.DevInst, 0));
+		CHECK((status_flags & (DN_STARTED | DN_ROOT_ENUMERATED)) == (DN_STARTED | DN_ROOT_ENUMERATED) && !problem,
+		      "%#lx %lu", status_flags, problem);
+		test_children(bus, device.DevInst);
 		/* some that are still there when the bus is removed */
 		CHECK(control(bus, IOCTL_WDF_PNP_PLUG, 5));
 		CHECK((n = wait_for(&child_interface, paths, 1, 1)) == 1, "%d", n);
@@ -264,6 +313,7 @@ int main(int argc, char **argv)
 	CHECK(SetupDiCallClassInstaller(DIF_REMOVE, set, &device));
 	CHECK((n = wait_for(&bus_interface, paths, 2, 0)) == 0, "%d", n);
 	CHECK((n = wait_for(&child_interface, paths, 2, 0)) == 0, "%d", n);
+	CHECK((n = CM_Get_DevNode_Status(&status_flags, &problem, device.DevInst, 0)) == CR_NO_SUCH_DEVNODE, "%#x", n);
 	SetupDiDestroyDeviceInfoList(set);
 	set = SetupDiGetClassDevsA(NULL, "LSWTEST", NULL, DIGCF_ALLCLASSES);
 	for (i = 0; SetupDiEnumDeviceInfo(set, i, &device); i++)

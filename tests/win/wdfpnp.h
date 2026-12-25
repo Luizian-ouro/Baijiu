@@ -9,6 +9,7 @@
 #include <winsvc.h>
 #include <setupapi.h>
 #include <newdev.h>
+#include <cfgmgr32.h>
 #include "testwdf.h"
 
 DEFINE_GUID(bus_interface, 0x3b5a52a1, 0x6d41, 0x4e4a, 0x9c, 0x59, 0x0e, 0x1d, 0x3a, 0x2b, 0x77, 0x01);

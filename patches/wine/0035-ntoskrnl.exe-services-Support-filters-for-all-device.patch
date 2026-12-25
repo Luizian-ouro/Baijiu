@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 17:16:59 +0000
+Subject: [PATCH] ntoskrnl.exe, services: Support filters for all devices of a
+ class.
+
+Also for devices without a driver of their own, such as HID devices.  Filters and the drivers of
+devices run in one process now, since they call each other.  Devices are looked for before
+programs are started.  Two threads don't enumerate the devices of a bus at the same time.
+---
+ dlls/hidclass.sys/pnp.c              | 10 ++++
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |  2 +
+ dlls/ntoskrnl.exe/pnp.c              | 34 ++++++++++-
+ dlls/winebus.sys/main.c              |  6 ++
+ programs/services/services.c         | 85 ++++++++++++++++++++++++----
+ 5 files changed, 123 insertions(+), 14 deletions(-)
+
+diff --git a/dlls/hidclass.sys/pnp.c b/dlls/hidclass.sys/pnp.c
+index 0b6be2f..6d4371b 100644
+--- a/dlls/hidclass.sys/pnp.c
++++ b/dlls/hidclass.sys/pnp.c
+@@ -633,6 +633,16 @@ static NTSTATUS pdo_pnp( DEVICE_OBJECT *device, IRP *irp )
+             break;
+         }
+ 
++        case IRP_MN_QUERY_DEVICE_RELATIONS:
++        case IRP_MN_QUERY_INTERFACE:
++        case IRP_MN_QUERY_RESOURCES:
++        case IRP_MN_QUERY_RESOURCE_REQUIREMENTS:
++        case IRP_MN_FILTER_RESOURCE_REQUIREMENTS:
++        case IRP_MN_QUERY_PNP_DEVICE_STATE:
++        case IRP_MN_QUERY_BUS_INFORMATION:
++            TRACE("Nothing to say about minor function %#x.\n", irpsp->MinorFunction);
++            break;
++
+         default:
+             FIXME("Unhandled minor function %#x.\n", irpsp->MinorFunction);
+     }
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 67c6b03..57aab2b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -282,6 +282,8 @@ struct wine_device
+ 
+     DEVICE_OBJECT *parent;
+     DEVICE_RELATIONS *children;
++    BOOL enumerating;            /* a thread is updating the children */
++    BOOL enumerate_again;        /* and has to look again when it's done */
+     DEVICE_POWER_STATE power_state;
+     HKEY dyn_data_key;
+     HKEY control_key;
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+index aab7dc6..f536f56 100644
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -310,11 +310,12 @@ static void load_function_driver( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVINF
+     WCHAR driver[MAX_SERVICE_NAME] = {0}, filters[1024] = {0};
+     const DWORD filters_size = sizeof(filters) - 2 * sizeof(WCHAR);
+ 
++    /* a device that its bus driver handles alone can have filters nevertheless */
+     if (!SetupDiGetDeviceRegistryPropertyW( set, sp_device, SPDRP_SERVICE,
+             NULL, (BYTE *)driver, sizeof(driver), NULL ))
+     {
+         WARN("No driver registered for device %p.\n", device);
+-        return;
++        driver[0] = 0;
+     }
+ 
+     if (SetupDiGetDeviceRegistryPropertyW( set, sp_device, SPDRP_LOWERFILTERS, NULL,
+@@ -322,7 +323,7 @@ static void load_function_driver( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVINF
+         add_filters_to_device( device, filters );
+     add_class_filters( device, set, sp_device, L"LowerFilters" );
+ 
+-    if (!add_driver_to_device( device, driver )) return;
++    if (driver[0] && !add_driver_to_device( device, driver )) return;
+ 
+     memset( filters, 0, sizeof(filters) );
+     if (SetupDiGetDeviceRegistryPropertyW( set, sp_device, SPDRP_UPPERFILTERS, NULL,
+@@ -710,7 +711,7 @@ static BOOL device_in_list( const DEVICE_RELATIONS *list, const DEVICE_OBJECT *d
+     return FALSE;
+ }
+ 
+-static void handle_bus_relations( DEVICE_OBJECT *parent )
++static void update_children( DEVICE_OBJECT *parent )
+ {
+     struct wine_device *wine_parent = get_wine_device( parent );
+     SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
+@@ -774,6 +775,33 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
+     SetupDiDestroyDeviceInfoList( set );
+ }
+ 
++DECLARE_CRITICAL_SECTION(pnp_cs);
++
++/* Drivers can say from any thread that the children have changed, also while they are being looked at:
++ * that must not make two of them for the same child. */
++static void handle_bus_relations( DEVICE_OBJECT *parent )
++{
++    struct wine_device *wine_parent = get_wine_device( parent );
++    BOOL again;
++
++    EnterCriticalSection( &pnp_cs );
++    if ((again = wine_parent->enumerating)) wine_parent->enumerate_again = TRUE;
++    else wine_parent->enumerating = TRUE;
++    LeaveCriticalSection( &pnp_cs );
++    if (again) return;
++
++    do
++    {
++        update_children( parent );
++
++        EnterCriticalSection( &pnp_cs );
++        again = wine_parent->enumerate_again;
++        wine_parent->enumerate_again = FALSE;
++        wine_parent->enumerating = again;
++        LeaveCriticalSection( &pnp_cs );
++    } while (again);
++}
++
+ /* Work of the PnP manager that has to happen outside of the caller's context.  Drivers may ask for
+  * it with a lock held, or while they handle a request of the PnP manager. */
+ struct pnp_work
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 4bc9671..96d3a74 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -1509,6 +1509,12 @@ static NTSTATUS pdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+             /* fall through */
+ 
+         case IRP_MN_QUERY_DEVICE_RELATIONS:
++        case IRP_MN_QUERY_INTERFACE:
++        case IRP_MN_QUERY_RESOURCES:
++        case IRP_MN_QUERY_RESOURCE_REQUIREMENTS:
++        case IRP_MN_FILTER_RESOURCE_REQUIREMENTS:
++        case IRP_MN_QUERY_PNP_DEVICE_STATE:
++        case IRP_MN_QUERY_BUS_INFORMATION:
+             break;
+     }
+ 
+diff --git a/programs/services/services.c b/programs/services/services.c
+index 10a059d..6c466aa 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -292,12 +292,25 @@ static void scmdatabase_remove_service(struct scmdatabase *db, struct service_en
+     service->entry.next = service->entry.prev = NULL;
+ }
+ 
++/* Drivers of devices, which are started on demand, come before services and programs that are started
++ * automatically: Windows finds its devices before it starts the service control manager. */
++static unsigned int get_start_order(const struct service_entry *service)
++{
++    switch (service->config.dwStartType)
++    {
++    case SERVICE_BOOT_START:   return 0;
++    case SERVICE_SYSTEM_START: return 1;
++    case SERVICE_DEMAND_START: return 2;
++    default:                   return 3;
++    }
++}
++
+ static int __cdecl compare_service(const void *a, const void *b)
+ {
+     struct service_entry *service_a = *(struct service_entry **)a;
+     struct service_entry *service_b = *(struct service_entry **)b;
+-    if (service_a->config.dwStartType != service_b->config.dwStartType)
+-        return service_a->config.dwStartType - service_b->config.dwStartType;
++    if (get_start_order(service_a) != get_start_order(service_b))
++        return get_start_order(service_a) - get_start_order(service_b);
+     return service_a->config.dwTagId - service_b->config.dwTagId;
+ }
+ 
+@@ -839,11 +852,60 @@ static DWORD get_winedevice_binary_path(struct service_entry *service_entry, WCH
+     return ERROR_SUCCESS;
+ }
+ 
+-static struct process_entry *get_winedevice_process(struct service_entry *service_entry, WCHAR *path, BOOL is_wow64)
++static BOOL is_name_in_value(HKEY key, const WCHAR *value, const WCHAR *name)
++{
++    WCHAR names[1024];
++    DWORD size = sizeof(names);
++    const WCHAR *p;
++
++    if (RegGetValueW(key, NULL, value, RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ, NULL, names, &size)) return FALSE;
++    names[min(size / sizeof(WCHAR), ARRAY_SIZE(names) - 1)] = 0;
++    for (p = names; *p; p += wcslen(p) + 1) if (!wcsicmp(p, name)) return TRUE;
++    return FALSE;
++}
++
++/* look for the driver in the keys at some depth below this one */
++static BOOL is_driver_in_keys(HKEY parent, const WCHAR *path, unsigned int depth, const WCHAR *name)
++{
++    WCHAR subkey[MAX_PATH];
++    BOOL found = FALSE;
++    DWORD i, len;
++    HKEY key;
++
++    if (RegOpenKeyExW(parent, path, 0, KEY_READ, &key)) return FALSE;
++    if (!depth)
++        found = is_name_in_value(key, L"UpperFilters", name) || is_name_in_value(key, L"LowerFilters", name)
++                || is_name_in_value(key, L"Service", name);
++    for (i = 0; depth && !found; i++)
++    {
++        len = ARRAY_SIZE(subkey);
++        if (RegEnumKeyExW(key, i, subkey, &len, NULL, NULL, NULL, NULL)) break;
++        found = is_driver_in_keys(key, subkey, depth - 1, name);
++    }
++    RegCloseKey(key);
++    return found;
++}
++
++/* Drivers of the same group share a process.  Those of devices have to, whatever their group is: several
++ * of them make up the stack of a device, and a filter gets devices of all kinds of drivers. */
++static const WCHAR *get_driver_group(const struct service_entry *service)
++{
++    static const WCHAR device_group[] = L"WinePlugPlay";
++
++    if (service->config.lpLoadOrderGroup && !wcscmp(service->config.lpLoadOrderGroup, device_group))
++        return device_group;
++    if (is_driver_in_keys(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\Class", 1, service->name)
++            || is_driver_in_keys(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Enum\\ROOT", 2, service->name))
++        return device_group;
++    return service->config.lpLoadOrderGroup;
++}
++
++static struct process_entry *get_winedevice_process(struct service_entry *service_entry, const WCHAR *group,
++                                                    WCHAR *path, BOOL is_wow64)
+ {
+     struct service_entry *winedevice_entry;
+ 
+-    if (!service_entry->config.lpLoadOrderGroup)
++    if (!group)
+         return NULL;
+ 
+     LIST_FOR_EACH_ENTRY(winedevice_entry, &service_entry->db->services, struct service_entry, entry)
+@@ -857,7 +919,7 @@ static struct process_entry *get_winedevice_process(struct service_entry *servic
+         if (lstrcmpW(winedevice_entry->config.lpBinaryPathName, path)) continue;
+ 
+         if (!winedevice_entry->config.lpLoadOrderGroup) continue;
+-        if (lstrcmpW(winedevice_entry->config.lpLoadOrderGroup, service_entry->config.lpLoadOrderGroup)) continue;
++        if (lstrcmpW(winedevice_entry->config.lpLoadOrderGroup, group)) continue;
+ 
+         return grab_process(winedevice_entry->process);
+     }
+@@ -865,8 +927,8 @@ static struct process_entry *get_winedevice_process(struct service_entry *servic
+     return NULL;
+ }
+ 
+-static DWORD add_winedevice_service(const struct service_entry *service, WCHAR *path, BOOL is_wow64,
+-                                    struct service_entry **entry)
++static DWORD add_winedevice_service(const struct service_entry *service, const WCHAR *group, WCHAR *path,
++                                    BOOL is_wow64, struct service_entry **entry)
+ {
+     static WCHAR name[ARRAY_SIZE(L"Winedevice") + 10]; /* lstrlenW("4294967295") */
+     static DWORD current = 0;
+@@ -894,8 +956,7 @@ static DWORD add_winedevice_service(const struct service_entry *service, WCHAR *
+         goto error;
+     if (!((*entry)->config.lpDisplayName = wcsdup(name)))
+         goto error;
+-    if (service->config.lpLoadOrderGroup &&
+-        !((*entry)->config.lpLoadOrderGroup = wcsdup(service->config.lpLoadOrderGroup)))
++    if (group && !((*entry)->config.lpLoadOrderGroup = wcsdup(group)))
+         goto error;
+ 
+     (*entry)->db = db;
+@@ -947,6 +1008,7 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
+         service_entry->config.dwServiceType == SERVICE_FILE_SYSTEM_DRIVER)
+     {
+         struct service_entry *winedevice_entry;
++        const WCHAR *driver_group;
+         WCHAR *group;
+ 
+         if ((err = get_winedevice_binary_path(service_entry, &path, &is_wow64)))
+@@ -956,13 +1018,14 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
+             return err;
+         }
+ 
+-        if ((process = get_winedevice_process(service_entry, path, is_wow64)))
++        driver_group = get_driver_group(service_entry);
++        if ((process = get_winedevice_process(service_entry, driver_group, path, is_wow64)))
+         {
+             free(path);
+             goto found;
+         }
+ 
+-        err = add_winedevice_service(service_entry, path, is_wow64, &winedevice_entry);
++        err = add_winedevice_service(service_entry, driver_group, path, is_wow64, &winedevice_entry);
+         free(path);
+         if (err != ERROR_SUCCESS)
+         {
+-- 
+2.43.0
+

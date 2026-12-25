@@ -2,7 +2,7 @@
 # Run well-known Windows programs, as their authors distribute them, through
 # the kernel's PE handler.
 #
-#   tests/apps/run.sh fetch                               download them (380 MB)
+#   tests/apps/run.sh fetch                               download them (320 MB)
 #   tests/qemu/run.sh -k <release> -m 6G -t 3600 -- tests/apps/run.sh [test...]
 #
 # LSW_APPS is the download directory, build/apps by default.  LSW_PREFIX may
@@ -27,6 +27,9 @@ ed49ce5adb2162cc4a835d740486be729ba904627cca71fcb6c2b95be11b993d pwsh.zip https:
 bc9320fe54a376e7496c7effb4ea9b4f6f4cb8ee11fa9d2251b1f1a15cbaa1f2 WinRing0x64.gz https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.4/LibreHardwareMonitorLib/Resources/WinRing0x64.gz
 b5fb3be37f1f0e8d3e717277bf6efb3ecdc28d13fb7c6ecb248a91f417c7141d WinRing0.gz https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.4/LibreHardwareMonitorLib/Resources/WinRing0.gz
 89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a vigem.exe https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe
+f4bbbcb82e6258641b887c74bc81c4c5f66e4aa811808dfc304347687b7605f6 hidhide.exe https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe
+cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b vcredist64.exe https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe
+0c09f2611660441084ce0df425c51c11e147e6447963c3690f97e0b25c55ed64 vcredist32.exe https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/0C09F2611660441084CE0DF425C51C11E147E6447963C3690F97E0B25C55ED64/VC_redist.x86.exe
 d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.4/LibreHardwareMonitor-net472.zip
 "
 
@@ -92,7 +95,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go dotnet pwsh gui winring0 vigem}; do
+for t in ${*:-7z sqlite rg python node go dotnet pwsh gui winring0 vigem vcredist hidhide}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -165,6 +168,25 @@ for t in ${*:-7z sqlite rg python node go dotnet pwsh gui winring0 vigem}; do
 		check "ViGEmBus installer" "" ./vigem.exe /exenoui /qn
 		for a in 64 32; do
 			check "ViGEmBus controllers $a-bit" ", 0 failures" "$top/build/win/vigem$a.exe"
+		done
+		;;
+	vcredist)
+		for a in 64 32; do
+			cp "$apps/vcredist$a.exe" . && chmod +x "vcredist$a.exe"
+			check "Visual C++ runtime installer $a-bit" "" "./vcredist$a.exe" /install /quiet /norestart
+		done
+		;;
+	hidhide)
+		# a filter driver that hides game controllers from programs, seen with virtual ones
+		for i in vigem hidhide; do
+			cp "$apps/$i.exe" . && chmod +x $i.exe
+			check "$i installer" "" ./$i.exe /exenoui /qn
+		done
+		# it wants a reboot
+		"$top/build/tools/lsw" kill
+		sleep 2
+		for a in 64 32; do
+			check "HidHide $a-bit" "HidHide hid them" "$top/build/win/vigem$a.exe"
 		done
 		;;
 	lhm)

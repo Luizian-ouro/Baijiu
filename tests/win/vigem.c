@@ -2,7 +2,8 @@
 /*
  * Plug in virtual game controllers with ViGEmBus.sys, a bus driver that many
  * programs use, and see whether games get to see them.  The driver must be
- * installed.
+ * installed.  If the filter driver HidHide.sys is there too, see whether it
+ * hides them.
  *
  *	vigem.exe [count]
  */
@@ -12,6 +13,7 @@
 #include <winioctl.h>
 #include <initguid.h>
 #include <setupapi.h>
+#include <cfgmgr32.h>
 #include <hidsdi.h>
 #include <xinput.h>
 #include <dinput.h>
@@ -400,11 +402,145 @@ static void many(void)
 		CHECK(wait_pad(i, FALSE) == ERROR_DEVICE_NOT_CONNECTED, "%lu", i);
 }
 
+#define HIDHIDE(n)	CTL_CODE(32769, 2048 + (n), METHOD_BUFFERED, FILE_READ_DATA)
+#define GET_PROGRAMS	HIDHIDE(0)
+#define SET_PROGRAMS	HIDHIDE(1)
+#define GET_HIDDEN	HIDHIDE(2)
+#define SET_HIDDEN	HIDHIDE(3)
+#define GET_ACTIVE	HIDHIDE(4)
+#define SET_ACTIVE	HIDHIDE(5)
+
+enum { SEE_XINPUT = 1, SEE_DS4 = 2, SEE_XBOX_HID = 4, SEE_ALL = 7 };
+
+/* what this process gets to see, for the exit code */
+static int look(void)
+{
+	HIDD_ATTRIBUTES attr = { sizeof(attr) };
+	int seen = 0;
+	HANDLE handle;
+	GUID guid;
+	DWORD i;
+
+	HidD_GetHidGuid(&guid);
+	for (i = 0; (handle = open_interface(&guid, i, 0)); i++) {
+		if (handle == INVALID_HANDLE_VALUE)
+			continue;
+		if (HidD_GetAttributes(handle, &attr) && attr.VendorID == 0x054c && attr.ProductID == 0x05c4)
+			seen |= SEE_DS4;
+		if (HidD_GetAttributes(handle, &attr) && attr.VendorID == 0x045e && attr.ProductID == 0x028e)
+			seen |= SEE_XBOX_HID;
+		CloseHandle(handle);
+	}
+	if (!wait_pad(0, TRUE))
+		seen |= SEE_XINPUT;
+	return seen;
+}
+
+static DWORD look_from_new_process(void)
+{
+	STARTUPINFOW si = { sizeof(si) };
+	WCHAR name[MAX_PATH], cmd[MAX_PATH + 20];
+	PROCESS_INFORMATION pi;
+	DWORD code = ~0u;
+
+	GetModuleFileNameW(NULL, name, ARRAYSIZE(name));
+	swprintf(cmd, ARRAYSIZE(cmd), L"\"%ls\" look", name);
+	CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+	CHECK(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0);
+	GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hProcess);
+	CloseHandle(pi.hThread);
+	return code;
+}
+
+/* append the names of the devices with this text in it, and those above them up to the bus */
+static WCHAR *add_devices(WCHAR *list, const WCHAR *text)
+{
+	SP_DEVINFO_DATA device = { sizeof(device) };
+	WCHAR id[200];
+	DWORD i, n = 0;
+	HDEVINFO set;
+
+	set = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+	for (i = 0; SetupDiEnumDeviceInfo(set, i, &device); i++) {
+		if (!SetupDiGetDeviceInstanceIdW(set, &device, id, ARRAYSIZE(id), NULL) || !wcsstr(id, text))
+			continue;
+		wcscpy(list, id);
+		list += wcslen(list) + 1;
+		n++;
+	}
+	SetupDiDestroyDeviceInfoList(set);
+	CHECK(n >= 2, "%lu devices with %ls", n, text);
+	*list = 0;
+	return list;
+}
+
+static void hide(void)
+{
+	WCHAR *hidden = calloc(4096, sizeof(WCHAR)), *end, name[MAX_PATH + 1] = L"";
+	WCHAR *old_programs = calloc(4096, sizeof(WCHAR)), *old_hidden = calloc(4096, sizeof(WCHAR));
+	DWORD i, seen, size, len, programs_size = 0, hidden_size = 0;
+	BOOLEAN active, old_active;
+	HANDLE driver;
+
+	driver = CreateFileW(L"\\\\.\\HidHide", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+			     OPEN_EXISTING, 0, NULL);
+	if (driver == INVALID_HANDLE_VALUE) {
+		printf("     HidHide isn't installed\n");
+		return;
+	}
+	CHECK(DeviceIoControl(driver, GET_PROGRAMS, NULL, 0, old_programs, 8192, &programs_size, NULL));
+	CHECK(DeviceIoControl(driver, GET_HIDDEN, NULL, 0, old_hidden, 8192, &hidden_size, NULL));
+	CHECK(DeviceIoControl(driver, GET_ACTIVE, NULL, 0, &old_active, 1, &size, NULL) && size == 1);
+
+	plug_in(1, XBOX360);
+	plug_in(2, DUALSHOCK4);
+	for (i = 0; i < 100 && (seen = look()) != SEE_ALL; i++)
+		Sleep(50);
+	CHECK(seen == SEE_ALL, "%lu", seen);
+
+	end = add_devices(hidden, L"VID_045E&PID_028E");
+	end = add_devices(end, L"VID_054C&PID_05C4");
+	CHECK(DeviceIoControl(driver, SET_PROGRAMS, L"\0", 2, NULL, 0, &size, NULL));
+	CHECK(DeviceIoControl(driver, SET_HIDDEN, hidden, (end + 1 - hidden) * sizeof(WCHAR), NULL, 0, &size, NULL));
+	memset(name, 0xcc, sizeof(name));
+	CHECK(DeviceIoControl(driver, GET_HIDDEN, NULL, 0, NULL, 0, &size, NULL) && size > 100, "%lu", size);
+
+	active = FALSE;
+	CHECK(DeviceIoControl(driver, SET_ACTIVE, &active, 1, NULL, 0, &size, NULL));
+	CHECK((seen = look_from_new_process()) == SEE_ALL, "off: %lu", seen);
+	active = TRUE;
+	CHECK(DeviceIoControl(driver, SET_ACTIVE, &active, 1, NULL, 0, &size, NULL));
+	CHECK((seen = look_from_new_process()) == 0, "on: %lu", seen);
+	if (!seen)
+		printf("     HidHide hid them\n");
+
+	/* programs in the list still see everything */
+	memset(name, 0, sizeof(name));
+	len = MAX_PATH;
+	CHECK(QueryFullProcessImageNameW(GetCurrentProcess(), PROCESS_NAME_NATIVE, name, &len));
+	CHECK(DeviceIoControl(driver, SET_PROGRAMS, name, (wcslen(name) + 2) * sizeof(WCHAR), NULL, 0, &size, NULL));
+	CHECK((seen = look_from_new_process()) == SEE_ALL, "for %ls: %lu", name, seen);
+
+	CHECK(DeviceIoControl(driver, SET_PROGRAMS, old_programs, max(programs_size, 2), NULL, 0, &size, NULL));
+	CHECK(DeviceIoControl(driver, SET_HIDDEN, old_hidden, max(hidden_size, 2), NULL, 0, &size, NULL));
+	CHECK(DeviceIoControl(driver, SET_ACTIVE, &old_active, 1, NULL, 0, &size, NULL));
+	CloseHandle(driver);
+	unplug(1);
+	unplug(2);
+	CHECK(wait_pad(0, FALSE) == ERROR_DEVICE_NOT_CONNECTED);
+	free(hidden);
+	free(old_programs);
+	free(old_hidden);
+}
+
 int main(int argc, char **argv)
 {
 	int count = argc > 1 ? atoi(argv[1]) : 2;
 	DWORD version[2] = { sizeof(version), 1 };
 
+	if (argc > 1 && !strcmp(argv[1], "look"))
+		return look();
 	bus = open_interface(&GUID_VIGEM, 0, FILE_FLAG_OVERLAPPED);
 	CHECK(bus && bus != INVALID_HANDLE_VALUE, "is ViGEmBus installed?");
 	if (!bus || bus == INVALID_HANDLE_VALUE)
@@ -416,6 +552,7 @@ int main(int argc, char **argv)
 		RUN(remove_xbox360);
 		RUN(many);
 	}
+	RUN(hide);
 	CloseHandle(bus);
 	return finish("vigem");
 }

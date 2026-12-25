@@ -9,6 +9,7 @@
 #include "wintest.h"
 #include <winioctl.h>
 #include <winsvc.h>
+#include <sddl.h>
 #include "testdrv.h"
 
 static HANDLE dev = INVALID_HANDLE_VALUE;
@@ -124,6 +125,51 @@ static void test_requests(void)
 }
 
 /* start this program again, with arguments */
+static ULONG read_key(ULONG attributes, ULONG access, struct key *result)
+{
+	memset(result, 0, sizeof(*result));
+	result->attributes = attributes;
+	result->access = access;
+	CHECK(ioctl(IOCTL_READ_KEY, result, sizeof(*result), result, sizeof(*result), NULL));
+	return result->open;
+}
+
+static void test_permissions(void)
+{
+	static const char path[] = "System\\CurrentControlSet\\Services\\lswtest\\Parameters";
+	SECURITY_DESCRIPTOR *none = NULL, *all = NULL;
+	ULONG value = 0x1234;
+	struct key result;
+	HKEY key, other;
+	LSTATUS ret;
+
+	ret = RegCreateKeyExA(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL);
+	CHECK(!ret, "%ld", ret);
+	CHECK(!RegSetValueExA(key, "value", 0, REG_DWORD, (BYTE *)&value, sizeof(value)));
+	CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(D;;GA;;;WD)", SDDL_REVISION_1,
+								   (void **)&none, NULL));
+	CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(A;;GA;;;WD)", SDDL_REVISION_1,
+								   (void **)&all, NULL));
+	CHECK(!RegSetKeySecurity(key, DACL_SECURITY_INFORMATION, none));
+
+	/* no program gets at the key, but the driver does, and it needn't say what it wants */
+	ret = RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &other);
+	CHECK(ret == ERROR_ACCESS_DENIED, "%ld", ret);
+	CHECK(!read_key(0, KEY_READ, &result) && !result.query && result.value == value, "%#lx %#lx %#lx",
+	      result.open, result.query, result.value);
+	CHECK(!read_key(0, READ_CONTROL, &result) && !result.query && result.value == value, "%#lx %#lx %#lx",
+	      result.open, result.query, result.value);
+	/* OBJ_FORCE_ACCESS_CHECK */
+	CHECK(read_key(0x400, KEY_READ, &result) == 0xc0000022, "%#lx", result.open);
+
+	CHECK(!RegSetKeySecurity(key, DACL_SECURITY_INFORMATION, all));
+	RegCloseKey(key);
+	ret = RegDeleteKeyA(HKEY_LOCAL_MACHINE, path);
+	CHECK(!ret, "%ld", ret);
+	LocalFree(none);
+	LocalFree(all);
+}
+
 static HANDLE spawn(const char *args, HANDLE out, PROCESS_INFORMATION *pi)
 {
 	STARTUPINFOA si = { sizeof(si) };
@@ -463,6 +509,7 @@ int main(int argc, char **argv)
 	if (start_driver(argc > 1 ? argv[1] : NULL)) {
 		RUN(test_self);
 		RUN(test_requests);
+		RUN(test_permissions);
 		RUN(test_other_process);
 		RUN(test_notifications);
 		RUN(test_protection);

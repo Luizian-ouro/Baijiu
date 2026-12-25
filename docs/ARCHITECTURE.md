@@ -117,6 +117,9 @@ them. LSW adds:
 * **Notifications** of processes, threads and images, and object callbacks. `wineserver`
   asks the drivers that want to know and holds up the thread in question, so that they
   can refuse a process, or take rights away from a handle, before anybody uses it.
+* **No access checks.** The rights of a handle and the security of an object don't matter to a
+  driver, unless it asks for the check with `OBJ_FORCE_ACCESS_CHECK`. This gives a driver nothing
+  that the user couldn't have: the files and processes of others are out of reach for all of Wine.
 * **Interrupt levels, DPCs, APCs** and the locks that depend on them, as far as they make
   sense for threads that the Linux scheduler can preempt at any time.
 * **Privileged instructions** are emulated if they have a meaning here, such as reading
@@ -147,6 +150,22 @@ follows Windows closely where devices are concerned:
   are loaded, and the drivers for their opinion on the resources, then for the state of the
   device and the devices behind it, in the order in which Windows does,
 * a driver can say later on that its device has failed, and it is removed.
+
+### The stack of a device
+
+A device has a driver for its bus, one for its function, and any number of filters above and
+below that. They call each other directly, so all drivers of devices run in one process, one
+for 64-bit and one for 32-bit drivers. `services.exe` recognizes them by the devices and device
+classes in the registry that refer to them; every other driver gets a process for itself.
+
+The filters of a class (`UpperFilters` and `LowerFilters` in its key) are attached to each of its
+devices, and that includes devices that need no driver besides that of their bus, like those of
+HID controllers. `ntoskrnl.exe` looks for devices before the system starts any service that is
+started automatically, as Windows does; HidHide has a service that removes the filter again when
+the driver isn't running by then.
+
+The parent, the status and the problem code of each device are in its registry key. From there
+the functions of `cfgmgr32.dll` and `setupapi.dll` that walk the device tree read them.
 
 ### Devices on a USB of their own (`hidusb.sys`, `xusb22.sys`)
 
@@ -195,3 +214,7 @@ OpenGL-based Direct3D for all programs. `LSW_WINED3D=1` brings the latter back,
 for machines without a Vulkan 1.3 driver. Shaders that programs compile at run time
 with `D3DCompile()` go through vkd3d's HLSL compiler, which LSW updates to a
 newer version than Proton has.
+
+`patches/dxvk` has one change. DXVK gives up on a graphics card that takes longer than five
+seconds, and most programs crash then. A software renderer can need that time on a busy
+machine, while it compiles the first shaders, so it may take as long as it wants.

@@ -84,15 +84,17 @@ says. These variables turn things off when looking for the cause of a problem:
 
 Programs can install and start drivers for Windows, 32-bit and 64-bit. Each runs in a
 process of its own, with the rights of the user, and never in the Linux kernel: a bug in
-it, or a program that abuses it, cannot take the machine down or take it over. Inside
-that process it finds the kernel functions that it expects, can use the memory of the
+it, or a program that abuses it, cannot take the machine down or take it over. Only the
+drivers of devices share a process, because several of them work on one device. Inside
+that process a driver finds the kernel functions that it expects, can use the memory of the
 programs that call it, and is told about new processes, threads, images and handles.
 
 Drivers that are written for Microsoft's Kernel-Mode Driver Framework (KMDF), as most newer
 ones are, run on that framework itself: Microsoft has published its source, and LSW builds
 it. Drivers for plug and play devices work too, with `.inf` files, the driver store, and
 buses that have devices of their own. Setup programs for drivers have to be 64-bit, as on
-64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games.
+64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games, and
+HidHide can hide controllers from them.
 
 By default drivers do not reach any hardware except USB and HID devices, which Proton
 supports. Tools for monitoring, tuning and flashing need more than that, and the

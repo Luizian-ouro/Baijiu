@@ -17,6 +17,7 @@
 #define IOCTL_PEND_FOREVER	TESTDRV_CTL(9, METHOD_BUFFERED)	/* until it is canceled */
 #define IOCTL_PROCESS_INFO	TESTDRV_CTL(10, METHOD_BUFFERED) /* in: ULONG pid, out: struct process_info */
 #define IOCTL_HARDWARE		TESTDRV_CTL(11, METHOD_BUFFERED) /* in, out: struct hardware */
+#define IOCTL_READ_KEY		TESTDRV_CTL(12, METHOD_BUFFERED) /* in, out: struct key */
 
 struct report {
 	ULONG checks, failures;
@@ -32,6 +33,12 @@ struct pointers {
 struct memory {
 	ULONGLONG address;
 	ULONG pid, size, add;
+};
+
+/* opens the key "Parameters" of the driver's service and reads "value" */
+struct key {
+	ULONG attributes, access;
+	ULONG open, query, value;	/* two statuses */
 };
 
 enum event_type { EV_PROCESS_START, EV_PROCESS_EXIT, EV_THREAD_START, EV_THREAD_EXIT, EV_IMAGE };

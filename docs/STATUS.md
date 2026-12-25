@@ -15,7 +15,7 @@ without a graphics card and without hardware virtualization, so:
 | Win32 programs, 32-bit and 64-bit | works | own tests; Wine's conformance tests for ntdll and part of kernel32, see below |
 | Direct3D 11 | works | own test, 6.8, 7.0 |
 | Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |
-| Direct3D 8, 9, 10 | not tested | |
+| Direct3D 8, 9, 10 | works | own tests, 7.0 |
 | Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
 | Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, and ViGEmBus 1.22 (64-bit), on 7.0 |
 | Plug and play drivers, installing drivers | works for devices without hardware | own bus driver with devices behind it, installed from `.inf` files, and ViGEmBus with its own installer, on 7.0 |
@@ -36,6 +36,12 @@ own setup program. Its Xbox 360 controllers reach programs through XInput and Di
 DualShock 4 controllers through HID and DirectInput; input, rumble, lights and unplugging work,
 from 32-bit and 64-bit programs.
 
+HidHide 1.5, which hides controllers from programs, installs with its own setup program. It hides
+the controllers of ViGEmBus from HID, XInput and DirectInput, except for the programs on its list.
+A restart of LSW (`lsw kill`) takes the place of the reboot that it asks for.
+
+The setup programs of the Visual C++ 2015-2022 runtime, 32-bit and 64-bit, run to the end.
+
 ## Wine's conformance tests
 
 Compared with the same Wine on the stock ntsync driver, there is no test that fails
@@ -51,6 +57,8 @@ deleted those that had none in use. The tests for game controllers and other HID
 (`dinput:hid`, `dinput:hotplug`, `hid:device`), which bring their own drivers along, have no
 failures either.
 
+The tests for the device tree in `cfgmgr32:cfgmgr32` are new and have not been run on Windows.
+
 ## What cannot work
 
 Drivers and anti-cheat systems that need the real Windows kernel, and drivers that need
@@ -60,3 +68,5 @@ These kinds of drivers don't work yet: file systems and file system filters (Dok
 WinFsp), network filters (WinDivert, virtual network adapters), and drivers for the
 User-Mode Driver Framework (UMDF). The first two need large parts of the Windows kernel that
 Wine doesn't have.
+
+Tasks for the task scheduler are stored and can be read back, but nothing runs them.
