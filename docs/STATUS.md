@@ -1,10 +1,44 @@
 # Status
 
-| Part | State | Tested on |
-|------|-------|-----------|
-| `/dev/lsw`: ntsync-compatible NT sync objects with lock-free user-space path | works | Linux 6.8, 7.0 (QEMU) |
-| `/dev/lsw`: I/O completion ports | works | Linux 6.8, 7.0 (QEMU) |
-| Raw NT `syscall` redirection without signals | works | Linux 6.8, 7.0 (QEMU) |
-| `execve()` of PE images | builds, untested | |
-| Wine/Proton integration | in progress | |
-| Direct3D 11 / 12 on Vulkan | in progress | |
+What has been tested, and what has not. All of it was developed on one machine
+without a graphics card and without hardware virtualization, so:
+
+* the module has only ever run in QEMU, with software emulation of the processor,
+* Direct3D has only been tested with Mesa's software renderer (lavapipe),
+* **no game, and no real GPU, has been tested.**
+
+| Part | State | Tested |
+|------|-------|--------|
+| Synchronization objects, completion ports in `lsw.ko` | works | own tests, the kernel's ntsync tests and a fuzzer on Linux 6.8 and 7.0, and on 7.4 with the debugging options |
+| Raw NT system calls | works | 6.8, 7.0 |
+| Running `.exe` and `.dll` files directly | works | 6.8, 7.0 |
+| Win32 programs, 32-bit and 64-bit | works | own tests; Wine's conformance tests for ntdll and part of kernel32, see below |
+| Direct3D 11 | works | own test, 6.8, 7.0 |
+| Direct3D 12 | works outside of the virtual machine, **crashes in it** | own test; not yet understood |
+| Direct3D 8, 9, 10 | not tested | |
+| Kernel drivers that serve programs | works | own driver and Wine's driver tests, without the module so far |
+| Kernel drivers for hardware | no access to hardware | |
+| EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
+| Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
+
+## Programs that have been run
+
+With the module, on Linux 7.0: 7-Zip (32-bit and 64-bit), SQLite, ripgrep, Python 3.8
+(32-bit) and 3.12, Node.js 22, Go 1.23, NuGet (.NET Framework, on Wine's Mono),
+PowerShell 7.4 (.NET 8), PuTTY and Notepad++.
+
+## Wine's conformance tests
+
+Compared with the same Wine on the stock ntsync driver, there is no test that fails
+because of LSW, as far as they have been run. Three results differ from run to run and
+are to be repeated on a faster machine: `ntdll:exception` on x86-64 and i386, which
+depends on timing or runs out of time, and `kernel32:sync` on i386. Not run yet: the
+process and mailslot tests of `kernel32`, `kernelbase`, `ws2_32`.
+
+In Wine's driver test, nine checks that are marked as known failures of Wine now
+succeed. 21 others fail with and without LSW, nearly all of them because the test's
+plug and play driver does not start here.
+
+## What cannot work
+
+Drivers and anti-cheat systems that need the real Windows kernel; see the README.

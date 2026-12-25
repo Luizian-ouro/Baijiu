@@ -99,6 +99,33 @@ then the server.
 operations. Wine has a copy of both; `scripts/export-patches.sh` checks that
 they are the same.
 
+## Kernel drivers (`dlls/ntoskrnl.exe`)
+
+Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel
+and `wineserver` passes on the requests of programs. That is enough for the drivers Wine
+brings along, but others count on being in the address space of the program that calls
+them. LSW adds:
+
+* **An address range of its own.** On Windows, programs and the kernel share one address
+  space and use different ends of it. A driver process keeps everything that is its own
+  above `0x700000000000` (`0x80000000` for 32-bit drivers), so the addresses of programs
+  are free. When a driver uses one, it faults, and `ntoskrnl.exe` fetches those pages
+  from the program; changes are written back when the driver waits or returns. This also
+  holds for the time between `KeStackAttachProcess()` and `KeUnstackDetachProcess()`.
+* **Handles that can be told apart.** Those of the driver process have bit 31 set, like
+  the kernel's own on Windows. All others are the program's.
+* **Notifications** of processes, threads and images, and object callbacks. `wineserver`
+  asks the drivers that want to know and holds up the thread in question, so that they
+  can refuse a process, or take rights away from a handle, before anybody uses it.
+* **Interrupt levels, DPCs, APCs** and the locks that depend on them, as far as they make
+  sense for threads that the Linux scheduler can preempt at any time.
+* **Privileged instructions** are emulated if they have a meaning here, such as reading
+  `cr8`, the interrupt level.
+
+Why not in the Linux kernel? Windows drivers are written for one kernel with its own
+memory layout, scheduler and structures. A bug in one would crash Linux, and any program
+could load one and own the machine.
+
 ## Direct3D
 
 DXVK and vkd3d-proton are installed in `lib/wine/dxvk` and take the place of Wine's

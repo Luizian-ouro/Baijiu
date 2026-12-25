@@ -21,12 +21,12 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
   instruction in shared memory
 * NT system calls that programs make themselves go straight to the implementation,
   without a signal or a seccomp filter
+* kernel drivers (`.sys`) that serve programs run in a process of their own, see below
 * everything goes on working, as in Proton, on kernels where the module is not loaded
 
 **This is new software.** Read [docs/STATUS.md](docs/STATUS.md) for what has been
-tested and what has not, before relying on it. It runs what Proton runs; it does not
-make programs work that Proton cannot run, such as kernel drivers and the anti-cheat
-systems that need them.
+tested and what has not, before relying on it. It is built on Proton and runs what
+Proton runs; not every Windows program is among that.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how it works,
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) what it gains.
@@ -80,6 +80,29 @@ says. These variables turn things off when looking for the cause of a problem:
 | `LSW_WINED3D=1` | Direct3D on OpenGL (Wine's) instead of Vulkan |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 
+## Kernel drivers
+
+Programs can install and start drivers for Windows, 32-bit and 64-bit. Each runs in a
+process of its own, with the rights of the user, and never in the Linux kernel: a bug in
+it, or a program that abuses it, cannot take the machine down or take it over. Inside
+that process it finds the kernel functions that it expects, can use the memory of the
+programs that call it, and is told about new processes, threads, images and handles.
+
+Drivers for hardware do not work, except those for USB and HID devices that Proton
+supports: there is no access to ports, device memory, or interrupts. Neither do drivers
+that look into undocumented structures of the Windows kernel, or patch it.
+
+## Anti-cheat systems
+
+EasyAntiCheat and BattlEye have clients for Linux. Steam distributes them as "Proton
+EasyAntiCheat Runtime" and "Proton BattlEye Runtime"; LSW finds them in the libraries of
+Steam, Lutris and Heroic, and `lsw status` shows whether it did. They work in the games
+whose developers have enabled them, and in no others.
+
+Systems that check that they run on a genuine Windows kernel, such as Vanguard or
+Ricochet, do not work. LSW does not pretend to be one: that would be circumventing them,
+and get players banned. Only their makers can change this.
+
 ## Testing
 
 `make check` runs the module's and the Windows tests in a virtual machine, so that a
@@ -92,6 +115,9 @@ LSW and with the stock ntsync driver and compares the results.
 sandboxed: they run with the rights of the user who starts them, and `Z:` is the whole
 file system. With the module loaded, *executing* an untrusted `.exe` is as easy, and as
 dangerous, as executing an untrusted ELF file.
+
+Drivers have no more rights than the programs of the same user, so a driver that refuses
+access to a process protects it from other Windows programs only, not from Linux ones.
 
 ## License
 

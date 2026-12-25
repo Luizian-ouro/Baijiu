@@ -33,7 +33,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp syscalls win7 d3d11 d3d12}
+tests=${*:-exec console sync iocp syscalls win7 driver d3d11 d3d12}
 for t in $tests; do
 	case $t in
 	exec)

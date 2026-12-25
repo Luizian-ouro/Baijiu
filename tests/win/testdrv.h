@@ -1,0 +1,62 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* What driver.c and testdrv.c say to each other. */
+#ifndef TESTDRV_H
+#define TESTDRV_H
+
+#define TESTDRV_CTL(n, method) CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800 + (n), method, FILE_ANY_ACCESS)
+
+#define IOCTL_SELF_TEST		TESTDRV_CTL(0, METHOD_BUFFERED)	/* out: struct report */
+#define IOCTL_DIRECT		TESTDRV_CTL(1, METHOD_OUT_DIRECT) /* adds 1 to every byte of the output */
+#define IOCTL_NEITHER		TESTDRV_CTL(2, METHOD_NEITHER)	/* in: struct pointers */
+#define IOCTL_COPY		TESTDRV_CTL(3, METHOD_BUFFERED)	/* in: struct memory, MmCopyVirtualMemory */
+#define IOCTL_ATTACH		TESTDRV_CTL(4, METHOD_BUFFERED)	/* in: struct memory, KeStackAttachProcess */
+#define IOCTL_WATCH		TESTDRV_CTL(5, METHOD_BUFFERED)	/* in: ULONG on */
+#define IOCTL_GET_EVENTS	TESTDRV_CTL(6, METHOD_BUFFERED)	/* out: struct event[] */
+#define IOCTL_PROTECT		TESTDRV_CTL(7, METHOD_BUFFERED)	/* in: ULONG pid, or 0 */
+#define IOCTL_PEND		TESTDRV_CTL(8, METHOD_BUFFERED)	/* completed by a timer after 100 ms */
+#define IOCTL_PEND_FOREVER	TESTDRV_CTL(9, METHOD_BUFFERED)	/* until it is canceled */
+#define IOCTL_PROCESS_INFO	TESTDRV_CTL(10, METHOD_BUFFERED) /* in: ULONG pid, out: struct process_info */
+#define IOCTL_HARDWARE		TESTDRV_CTL(11, METHOD_BUFFERED) /* in, out: struct hardware */
+
+struct report {
+	ULONG checks, failures;
+	char text[4000];
+};
+
+/* reads *in, writes *in + 1 to *out */
+struct pointers {
+	ULONGLONG in, out;
+};
+
+/* every ULONG in [address, address + size) gets "add" added */
+struct memory {
+	ULONGLONG address;
+	ULONG pid, size, add;
+};
+
+enum event_type { EV_PROCESS_START, EV_PROCESS_EXIT, EV_THREAD_START, EV_THREAD_EXIT, EV_IMAGE };
+
+struct event {
+	ULONG type, pid, other;		/* parent, or thread */
+	ULONGLONG base;
+	WCHAR name[100], command[100];
+};
+
+struct process_info {
+	ULONGLONG peb, base;
+	ULONG exists, wow64;
+	char name[16];
+};
+
+enum hardware_op { HW_MSR, HW_PORT_READ, HW_PORT_WRITE, HW_PCI, HW_MAP, HW_MAP_WRITE };
+
+struct hardware {
+	ULONG op, size;
+	ULONGLONG address, value;
+	ULONG status;
+};
+
+/* processes whose command line has this are not allowed to start */
+#define FORBIDDEN L"forbidden-by-driver"
+
+#endif

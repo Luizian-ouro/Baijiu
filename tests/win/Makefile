@@ -2,8 +2,8 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console sync iocp syscalls bench args win7 d3d11 d3d12
-TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll)
+CONSOLE = console driver sync iocp syscalls bench args win7 d3d11 d3d12
+TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys)
 
 CC32 = i686-w64-mingw32-gcc
 CC64 = x86_64-w64-mingw32-gcc
@@ -21,6 +21,16 @@ $(O)/win7%.exe: win7.c wintest.h | $(O)
 
 $(O)/testdll%.dll: testdll.c | $(O)
 	$(CC$*) $(CFLAGS) -shared -s -o $@ $< -Wl,--kill-at
+
+# a kernel driver: no C runtime, imports from ntoskrnl.exe
+DRVFLAGS = -Wno-multichar -D_WIN32_WINNT=0x0601 -DNTDDI_VERSION=0x06010000 \
+	-shared -nostdlib -s -Wl,--subsystem,native -Wl,--image-base,0x10000 -Wl,--entry,
+$(O)/testdrv32.sys: testdrv.c testdrv.h testhw.h | $(O)
+	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
+$(O)/testdrv64.sys: testdrv.c testdrv.h testhw.h | $(O)
+	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
+
+$(O)/driver32.exe $(O)/driver64.exe: testdrv.h
 
 define console
 $(O)/$(1)$(2).exe: $(1).c wintest.h | $(O)
