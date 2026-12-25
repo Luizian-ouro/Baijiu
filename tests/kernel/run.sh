@@ -1,0 +1,18 @@
+#!/bin/bash
+# Run the module's tests; as root, on a machine whose kernel may crash.
+# tests/qemu/run.sh -k <release> -- tests/kernel/run.sh
+top=$(cd "$(dirname "$0")/../.." && pwd)
+bin=$top/build/tests
+status=0
+insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" "$@" || exit 1
+"$bin/lsw_test" || status=1
+# the stock ntsync tests, against our device
+if [ -e /dev/ntsync ]; then
+	mount --bind /dev/lsw /dev/ntsync || status=1
+else
+	ln -s lsw /dev/ntsync
+fi
+"$bin/ntsync_test" || status=1
+umount /dev/ntsync 2>/dev/null
+rmmod lsw || status=1
+exit $status

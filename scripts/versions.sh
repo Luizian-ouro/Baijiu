@@ -1,0 +1,25 @@
+# shellcheck shell=sh disable=SC2034
+# What LSW is built from.  Sourced by the other scripts.
+top=$(cd "$(dirname "$0")/.." && pwd)
+SRC=${LSW_SRC:-$top/src}		# checkouts
+OBJ=${LSW_OBJ:-$top/build}		# everything generated
+PREFIX=${LSW_ROOT:-/opt/lsw}		# where the result is installed
+JOBS=${JOBS:-$(nproc)}
+
+WINE_URL=https://github.com/ValveSoftware/wine.git
+WINE_REV=957ac7cfa4f533fe995b3cccdddf9646b25f16f0		# proton_11.0
+
+DXVK_URL=https://github.com/doitsujin/dxvk.git
+DXVK_REV=83247ae03db742faee609d31619a86dcdbfe0a3e		# v3.2.1
+
+VKD3D_URL=https://github.com/HansKristian-Work/vkd3d-proton.git
+VKD3D_REV=16ff748bd71a8662ac993fdf66f79370357608c4		# v3.2
+
+# .NET and HTML support, in the versions this Wine expects
+WINEHQ=https://dl.winehq.org/wine
+MONO=wine-mono/10.4.1/wine-mono-10.4.1-x86.tar.xz
+MONO_SHA=a16606ef0724202e6a6848ece6e0cbba64d11e2f11aefe744af1d93c6d9f99bb
+GECKO32=wine-gecko/2.47.4/wine-gecko-2.47.4-x86.tar.xz
+GECKO32_SHA=2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6
+GECKO64=wine-gecko/2.47.4/wine-gecko-2.47.4-x86_64.tar.xz
+GECKO64_SHA=fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814

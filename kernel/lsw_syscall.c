@@ -14,6 +14,7 @@
  * here and turned into a jump to the user-space dispatcher.  Only blocked calls
  * get that far, so native system calls never see the hook.
  */
+#include <linux/audit.h>
 #include <linux/delay.h>
 #include <linux/ftrace.h>
 #include <linux/module.h>
@@ -79,7 +80,14 @@ static void notrace hook(unsigned long ip, unsigned long parent_ip,
 
 	if (info->si_signo != SIGSYS || info->si_code != SYS_USER_DISPATCH)
 		return;
-	if (!udesc || !user_64bit_mode(current_pt_regs()) ||
+	/*
+	 * Leave int 0x80 and 32-bit code, which mean nothing to NT, and
+	 * single-stepping, which would trap in the dispatcher, to user space.
+	 */
+	if (info->si_arch != AUDIT_ARCH_X86_64 || !user_64bit_mode(current_pt_regs()) ||
+	    (current_pt_regs()->flags & X86_EFLAGS_TF))
+		return;
+	if (!udesc ||
 	    copy_from_user_nofault(&desc, udesc, sizeof(desc)) || !desc_valid(&desc))
 		return;
 

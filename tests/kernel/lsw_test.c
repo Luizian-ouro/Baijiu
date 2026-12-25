@@ -158,8 +158,13 @@ TEST_F(dev, ownership_follows_waiters)
 			sched_yield();
 		sleep_ms(20);
 		EXPECT_EQ(0, j.done);
+		/* polling needs no system call even then */
+		EXPECT_EQ(LSW_BUSY, lsw_fast_acquire(a.slot, a.type, 0, 2));
+		EXPECT_EQ(LSW_BUSY, lsw_fast_acquire(b.slot, b.type, 0, 2));
 		EXPECT_EQ(0, lsw_set_event(&b));
 		if (all) {
+			EXPECT_EQ(LSW_SLOW, lsw_fast_acquire(b.slot, b.type, 0, 2));
+			EXPECT_EQ(1, lsw_fast_count(b.slot));
 			sleep_ms(20);
 			EXPECT_EQ(0, j.done);
 			/* b stays signaled and kernel owned until a follows */
@@ -195,6 +200,26 @@ TEST_F(dev, abandoned_mutex)
 	EXPECT_EQ(1, lsw_release_mutex(&m, 6));
 	EXPECT_EQ(0, lsw_wait_one(&dev, &m, 7, 0));
 	close(m.fd);
+}
+
+/* Slots are recycled, ids are not. */
+TEST_F(dev, slot_ids)
+{
+	struct lsw_handle p;
+	uint64_t last = 0;
+	uint32_t i;
+
+	for (i = 0; i < 100; i++) {
+		ASSERT_EQ(0, lsw_port(&dev, &p));
+		ASSERT_NE(NULL, p.slot);
+		EXPECT_LT(last, p.slot->id);
+		last = p.slot->id;
+		EXPECT_EQ(0, lsw_fast_count(p.slot));
+		EXPECT_EQ(0, lsw_post(&p, 1, 2, 3, 4));
+		EXPECT_EQ(0, lsw_post(&p, 1, 2, 3, 4));
+		EXPECT_EQ(2, lsw_fast_count(p.slot));
+		close(p.fd);
+	}
 }
 
 /* Owner ids that do not fit the shared word must still work. */

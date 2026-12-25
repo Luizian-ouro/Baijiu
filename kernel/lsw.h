@@ -36,6 +36,7 @@ struct lsw_inst {
 
 	struct mutex arena_lock;	/* allocation of arena pages */
 	struct ida slots;
+	atomic64_t last_id;		/* of an object with a slot */
 	struct page **arena;		/* LSW_ARENA_PAGES entries */
 };
 

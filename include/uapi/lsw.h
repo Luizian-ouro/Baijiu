@@ -100,6 +100,9 @@ enum lsw_obj_type {
  * is trusted by the kernel: a process scribbling over it can only confuse
  * processes that already share its instance.
  *
+ * The rest of the word stays readable while LSW_STATE_KERNEL is set: it holds
+ * the state as of the last completed kernel operation.
+ *
  *   event      [31:0] 0/1 signaled
  *   semaphore  [31:0] count
  *   mutex      [31:0] recursion count, [61:32] owner, [62] abandoned
@@ -113,7 +116,8 @@ enum lsw_obj_type {
 
 struct lsw_slot {
 	__u64 state;
-	__u64 reserved[7];	/* one cache line per object */
+	__u64 id;		/* never reused, unlike the slot itself */
+	__u64 reserved[6];	/* one cache line per object */
 };
 
 #define LSW_NO_SLOT		0xffffffffu

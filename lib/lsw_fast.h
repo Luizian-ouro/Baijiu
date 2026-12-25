@@ -98,48 +98,67 @@ static inline enum lsw_fast lsw_fast_mutex_release(lsw_slot_t *slot, uint32_t ow
 /*
  * Try to satisfy a wait on a single object.  For a wait-any on several objects
  * call this on each in order and stop at the first result other than LSW_BUSY.
+ *
+ * LSW_BUSY can be told even while the kernel owns the word, so polling an
+ * object that others are waiting for stays cheap.  The answer is only good if
+ * everything the caller wrote before is visible to whoever signals the object
+ * next, hence the fence.
  */
 static inline enum lsw_fast lsw_fast_acquire(lsw_slot_t *slot, uint32_t type, int manual,
 					     uint32_t owner)
 {
-	uint64_t v, next;
+	uint64_t v, next = 0;
+	int busy, fenced = 0;
 
 	if (!slot)
 		return LSW_SLOW;
 	v = lsw_load(slot);
-	do {
-		if (v & LSW_STATE_KERNEL)
-			return LSW_SLOW;
+	for (;;) {
 		switch (type) {
 		case LSW_OBJ_EVENT:
-			if (!v)
-				return LSW_BUSY;
+			busy = !(v & LSW_STATE_COUNT_MASK);
 			next = manual ? v : 0;
 			break;
 		case LSW_OBJ_SEM:
-			if (!v)
-				return LSW_BUSY;
+			busy = !(v & LSW_STATE_COUNT_MASK);
 			next = v - 1;
 			break;
 		case LSW_OBJ_MUTEX:
 			if ((v & LSW_STATE_ABANDONED) || !owner ||
 			    (owner & ~LSW_STATE_OWNER_MASK))
 				return LSW_SLOW;
-			if (!v) {
-				next = (uint64_t)owner << LSW_STATE_OWNER_SHIFT | 1;
-			} else {
-				if ((v >> LSW_STATE_OWNER_SHIFT) != owner)
-					return LSW_BUSY;
-				if ((v & LSW_STATE_COUNT_MASK) == LSW_STATE_COUNT_MASK)
-					return LSW_BUSY;
-				next = v + 1;
-			}
+			busy = (v & LSW_STATE_COUNT_MASK) &&
+			       (((v >> LSW_STATE_OWNER_SHIFT) & LSW_STATE_OWNER_MASK) != owner ||
+				(v & LSW_STATE_COUNT_MASK) == LSW_STATE_COUNT_MASK);
+			next = v ? v + 1 : ((uint64_t)owner << LSW_STATE_OWNER_SHIFT | 1);
 			break;
 		default:
 			return LSW_SLOW;
 		}
-	} while (!lsw_cas(slot, &v, next));
-	return LSW_DONE;
+
+		if (busy) {
+			if (fenced)
+				return LSW_BUSY;
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			fenced = 1;
+			v = lsw_load(slot);
+			continue;
+		}
+		if (v & LSW_STATE_KERNEL)
+			return LSW_SLOW;
+		if (lsw_cas(slot, &v, next))
+			return LSW_DONE;
+	}
+}
+
+/*
+ * What a query returns: the count of a semaphore, the state of an event, the
+ * depth of a port.  Works whoever owns the word.
+ */
+static inline uint32_t lsw_fast_count(lsw_slot_t *slot)
+{
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	return lsw_load(slot) & LSW_STATE_COUNT_MASK;
 }
 
 #endif /* LSW_FAST_H */

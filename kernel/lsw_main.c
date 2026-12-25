@@ -46,6 +46,7 @@ int lsw_slot_alloc(struct lsw_inst *inst, struct lsw_obj *obj)
 	}
 
 	slot = (struct lsw_slot *)page_address(page) + id % LSW_SLOTS_PER_PAGE;
+	WRITE_ONCE(slot->id, atomic64_inc_return(&inst->last_id));
 	obj->slot = id;
 	obj->state = (atomic64_t *)&slot->state;
 	return 0;
