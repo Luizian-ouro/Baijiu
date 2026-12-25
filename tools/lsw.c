@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "../include/uapi/lsw.h"
+#include "lsw.h"
 
 #ifndef LSW_VERSION
 #define LSW_VERSION "unknown"
@@ -53,7 +54,7 @@ static void __attribute__((noreturn, format(printf, 1, 2))) die(const char *fmt,
 	exit(126);
 }
 
-static char *format(const char *fmt, ...)
+char *format(const char *fmt, ...)
 {
 	va_list ap;
 	char *s;
@@ -125,9 +126,31 @@ static void fix_locale(void)
 	setenv("LC_CTYPE", "C.UTF-8", 1);
 }
 
+/* Which DLLs come from Wine (b) and which from the program (n), as in Proton. */
+static void set_overrides(void)
+{
+	const char *user = getenv("WINEDLLOVERRIDES");
+	int mono = !access(format("%s/share/wine/mono", root), F_OK);
+	int gecko = !access(format("%s/share/wine/gecko", root), F_OK);
+
+	/* what comes last wins */
+	setenv("WINEDLLOVERRIDES",
+	       format("%s%s%s;%s;%s;%s",
+		      mono ? "" : "mscoree=;", gecko ? "" : "mshtml=;",
+		      /* its client for Linux, if there is one */
+		      "beclient,beclient_x64=b,n",
+		      /* the installer of .NET 3.5 cannot work */
+		      "dotnetfx35.exe,dotnetfx35setup.exe=b",
+		      /* crashes the process that hosts the drivers */
+		      "winebth.sys=d",
+		      user ? user : ""), 1);
+}
+
 static void setup_environment(void)
 {
 	const char *prefix = prefix_path();
+	struct anticheat *ac;
+	char *dir;
 
 	make_dirs(prefix);
 	setenv("WINEPREFIX", prefix, 1);
@@ -137,19 +160,16 @@ static void setup_environment(void)
 
 	fix_locale();
 
+	for (ac = anticheats; ac->name; ac++)
+		if ((dir = find_anticheat(ac)))
+			setenv(ac->variable, dir, 1);
+
 	/* Quiet unless asked otherwise, and no offers to download anything. */
 	setenv("WINEDEBUG", "-all", 0);
 	setenv("DXVK_LOG_LEVEL", "none", 0);
 	setenv("VKD3D_DEBUG", "none", 0);
 	setenv("VKD3D_SHADER_DEBUG", "none", 0);
-	if (!getenv("WINEDLLOVERRIDES")) {
-		int mono = !access(format("%s/share/wine/mono", root), F_OK);
-		int gecko = !access(format("%s/share/wine/gecko", root), F_OK);
-
-		if (!mono || !gecko)
-			setenv("WINEDLLOVERRIDES", mono ? "mshtml=" : gecko ? "mscoree=" :
-			       "mscoree,mshtml=", 1);
-	}
+	set_overrides();
 }
 
 static void __attribute__((noreturn)) exec_wine(char **args)
@@ -261,8 +281,9 @@ static int module_param(const char *name, char *buf, size_t size)
 static int status(void)
 {
 	struct lsw_version_args args = { 0 };
+	struct anticheat *ac;
 	struct stat st;
-	char buf[PATH_MAX];
+	char buf[PATH_MAX], *dir;
 	int fd, ok = 1;
 
 	printf("lsw %s\n", LSW_VERSION);
@@ -272,6 +293,12 @@ static int status(void)
 	       "wined3d (DXVK is not installed)" : "DXVK, vkd3d-proton");
 	printf("prefix:   %s%s\n", prefix_path(),
 	       stat(format("%s/drive_c", prefix_path()), &st) ? " (will be created)" : "");
+	for (ac = anticheats; ac->name; ac++) {
+		dir = find_anticheat(ac);
+		printf("%-9s %s\n", ac == anticheats ? "games:" : "",
+		       dir ? format("%s runtime in %s", ac->name, dir) :
+		       format("no %s runtime (steam://install/%u)", ac->name, ac->steam_app));
+	}
 	fd = open("/dev/lsw", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		printf("module:   no /dev/lsw: %s\n", strerror(errno));

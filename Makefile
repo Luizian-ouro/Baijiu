@@ -28,6 +28,7 @@ test-programs:
 	$(MAKE) -C tests/kernel
 	$(MAKE) -C tests/win
 check: module tools test-programs
+	tests/launcher.sh
 	tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
 	tests/qemu/run.sh -k $(KVER) -t 1800 -- tests/win/run.sh
 

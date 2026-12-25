@@ -4,7 +4,7 @@ O ?= ../build/tools
 LSW_ROOT ?= /opt/lsw
 LSW_VERSION ?= $(shell git describe --always --dirty --tags 2>/dev/null || echo unknown)
 
-$(O)/lsw: lsw.c ../include/uapi/lsw.h
+$(O)/lsw: lsw.c anticheat.c lsw.h ../include/uapi/lsw.h
 	mkdir -p $(O)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(LDFLAGS) \
-		-DLSW_ROOT='"$(LSW_ROOT)"' -DLSW_VERSION='"$(LSW_VERSION)"' -o $@ $<
+		-DLSW_ROOT='"$(LSW_ROOT)"' -DLSW_VERSION='"$(LSW_VERSION)"' -o $@ $(filter %.c,$^)
