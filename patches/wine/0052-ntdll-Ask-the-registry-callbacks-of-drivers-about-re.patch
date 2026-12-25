@@ -1,0 +1,1176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 20:34:37 +0000
+Subject: [PATCH] ntdll: Ask the registry callbacks of drivers about registry
+ operations.
+
+---
+ dlls/ntdll/Makefile.in            |   1 +
+ dlls/ntdll/unix/filter.c          |  41 +-
+ dlls/ntdll/unix/registry.c        | 127 ++-----
+ dlls/ntdll/unix/registry_filter.c | 605 ++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/security.c        |  71 ++--
+ dlls/ntdll/unix/server.c          |   6 +-
+ dlls/ntdll/unix/unix_private.h    |  38 ++
+ 7 files changed, 745 insertions(+), 144 deletions(-)
+ create mode 100644 dlls/ntdll/unix/registry_filter.c
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index 22afecd..996a4c0 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -56,6 +56,7 @@ SOURCES = \
+ 	unix/loadorder.c \
+ 	unix/process.c \
+ 	unix/registry.c \
++	unix/registry_filter.c \
+ 	unix/security.c \
+ 	unix/serial.c \
+ 	unix/server.c \
+diff --git a/dlls/ntdll/unix/filter.c b/dlls/ntdll/unix/filter.c
+index 4d0c3ca..e3c55db 100644
+--- a/dlls/ntdll/unix/filter.c
++++ b/dlls/ntdll/unix/filter.c
+@@ -57,8 +57,7 @@ static const WCHAR device_name_32[] =
+     '3','2',0
+ };
+ 
+-static const WCHAR * const device_names[2] = { device_name_64, device_name_32 };
+-static HANDLE devices[2];
++static struct filter_device devices[2] = { { device_name_64 }, { device_name_32 } };
+ static pthread_mutex_t device_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+ static UINT64 get_filter_mask( int host )
+@@ -69,7 +68,7 @@ static UINT64 get_filter_mask( int host )
+ 
+ /* Nobody asks the filters while the process starts: a driver couldn't look at the process yet, and it
+  * is the parent that has opened the program.  Drivers and those who start them would wait for themselves. */
+-static BOOL is_exempt_process = TRUE;
++BOOL is_filter_exempt_process = TRUE;
+ 
+ void init_file_filters( const UNICODE_STRING *image )
+ {
+@@ -90,7 +89,7 @@ void init_file_filters( const UNICODE_STRING *image )
+         len = wcslen( names[i] );
+         if (end - name == len && !wcsnicmp( name, names[i], len )) return;
+     }
+-    is_exempt_process = FALSE;
++    is_filter_exempt_process = FALSE;
+ }
+ 
+ static BOOL is_rename_class( int class )
+@@ -107,7 +106,7 @@ BOOL is_file_op_filtered( int major )
+ {
+     UINT64 mask = get_filter_mask( 0 ) | get_filter_mask( 1 );
+ 
+-    return (mask & FILE_FILTER_BIT( major )) && !is_exempt_process;
++    return (mask & FILE_FILTER_BIT( major )) && !is_filter_exempt_process;
+ }
+ 
+ /* Does somebody want to see this operation?  The filter manager has to know the names of files. */
+@@ -121,7 +120,7 @@ static BOOL is_op_wanted( int host, const struct file_filter_op *op )
+ 
+ static BOOL has_filters(void)
+ {
+-    return (get_filter_mask( 0 ) | get_filter_mask( 1 )) && !is_exempt_process;
++    return (get_filter_mask( 0 ) | get_filter_mask( 1 )) && !is_filter_exempt_process;
+ }
+ 
+ /* the program may have closed our handle and opened something else, or the filter manager has been started again */
+@@ -142,7 +141,7 @@ static BOOL is_lost_device( NTSTATUS status )
+     }
+ }
+ 
+-static HANDLE get_filter_device( int host, HANDLE previous )
++static HANDLE get_filter_device( struct filter_device *device, HANDLE previous )
+ {
+     OBJECT_ATTRIBUTES attr;
+     UNICODE_STRING name;
+@@ -151,26 +150,27 @@ static HANDLE get_filter_device( int host, HANDLE previous )
+     sigset_t sigset;
+ 
+     server_enter_uninterrupted_section( &device_mutex, &sigset );
+-    if (devices[host] == previous)
++    if (device->handle == previous)
+     {
+-        devices[host] = 0;
+-        name.Buffer = (WCHAR *)device_names[host];
++        device->handle = 0;
++        name.Buffer = (WCHAR *)device->name;
+         name.Length = wcslen( name.Buffer ) * sizeof(WCHAR);
+         name.MaximumLength = name.Length + sizeof(WCHAR);
+         InitializeObjectAttributes( &attr, &name, 0, 0, NULL );
+         if (!NtOpenFile( &handle, SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA, &attr, &io,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT ))
+-            devices[host] = handle;
++            device->handle = handle;
+     }
+-    handle = devices[host];
++    handle = device->handle;
+     server_leave_uninterrupted_section( &device_mutex, &sigset );
+     return handle;
+ }
+ 
+-static BOOL send_filter_request( int host, unsigned int code, const void *request, ULONG size,
+-                                 void *reply, ULONG reply_size )
++/* The second request for an operation is only of use for the process that has got the first one. */
++BOOL send_filter_request( struct filter_device *device, unsigned int code, const void *request, ULONG size,
++                          void *reply, ULONG reply_size, BOOL first )
+ {
+-    HANDLE handle = devices[host], previous;
++    HANDLE handle = device->handle, previous;
+     IO_STATUS_BLOCK32 io32;
+     ULONG_PTR information;
+     IO_STATUS_BLOCK io;
+@@ -179,7 +179,7 @@ static BOOL send_filter_request( int host, unsigned int code, const void *reques
+ 
+     for (retry = 0; retry < 2; retry++)
+     {
+-        if (!handle && !(handle = get_filter_device( host, 0 ))) return FALSE;
++        if (!handle && !(handle = get_filter_device( device, 0 ))) return FALSE;
+         io32.Information = 0;
+         io.Information = 0;
+         io.Pointer = &io32;  /* that's where the result of an asynchronous request goes in WoW64 processes */
+@@ -187,9 +187,9 @@ static BOOL send_filter_request( int host, unsigned int code, const void *reques
+         information = io.Information ? io.Information : io32.Information;
+         if (!status) return information || !reply_size;
+         WARN( "request %x failed, status %x\n", code, status );
+-        if (code == IOCTL_FILE_FILTER_POST || !is_lost_device( status )) break;
++        if (!first || !is_lost_device( status )) break;
+         previous = handle;
+-        handle = get_filter_device( host, previous );
++        handle = get_filter_device( device, previous );
+     }
+     return FALSE;
+ }
+@@ -232,7 +232,7 @@ static BOOL filter_file_op_reply( struct file_filter_request *request, UINT64 co
+         if (!is_op_wanted( host, op )) continue;
+         /* 32-bit drivers cannot reach the memory of 64-bit programs, but they may see their files */
+         if (host == 1 && !is_wow64() && op->major != IRP_MJ_CREATE) continue;
+-        if (!send_filter_request( host, IOCTL_FILE_FILTER_PRE, request, size, reply, reply_size )) continue;
++        if (!send_filter_request( &devices[host], IOCTL_FILE_FILTER_PRE, request, size, reply, reply_size, TRUE )) continue;
+         cookies[host] = reply->cookie;
+         if (reply->action == FILE_FILTER_COMPLETE)
+         {
+@@ -291,7 +291,8 @@ static void filter_file_op_done( struct file_filter_op *op, const UINT64 cookies
+         op->status      = *status;
+         op->information = *information;
+         op->name_len    = 0;
+-        if (!send_filter_request( host, IOCTL_FILE_FILTER_POST, op, sizeof(*op), &reply, sizeof(reply) )) continue;
++        if (!send_filter_request( &devices[host], IOCTL_FILE_FILTER_POST, op, sizeof(*op), &reply, sizeof(reply), FALSE ))
++            continue;
+         *status      = reply.status;
+         *information = reply.information;
+     }
+diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
+index 6b4457d..c9bfadd 100644
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -316,11 +316,9 @@ static char *save_all_subkeys( char *data, FILE *f )
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtCreateKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtCreateKey( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+-                             ULONG index, const UNICODE_STRING *class, ULONG options, ULONG *dispos )
++/* NtCreateKey */
++NTSTATUS create_key( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
++                     ULONG index, const UNICODE_STRING *class, ULONG options, ULONG *dispos )
+ {
+     unsigned int ret;
+     data_size_t len;
+@@ -375,10 +373,8 @@ NTSTATUS WINAPI NtCreateKeyTransacted( HANDLE *key, ACCESS_MASK access, const OB
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtOpenKeyEx  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtOpenKeyEx( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, ULONG options )
++/* NtOpenKeyEx */
++NTSTATUS open_key( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, ULONG options )
+ {
+     unsigned int ret;
+     ULONG attributes;
+@@ -408,15 +404,6 @@ NTSTATUS WINAPI NtOpenKeyEx( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRI
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtOpenKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtOpenKey( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
+-{
+-    return NtOpenKeyEx( key, access, attr, 0 );
+-}
+-
+-
+ /******************************************************************************
+  *              NtOpenKeyTransactedEx  (NTDLL.@)
+  */
+@@ -438,10 +425,8 @@ NTSTATUS WINAPI NtOpenKeyTransacted( HANDLE *key, ACCESS_MASK access, const OBJE
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtDeleteKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtDeleteKey( HANDLE key )
++/* NtDeleteKey */
++NTSTATUS delete_key( HANDLE key )
+ {
+     unsigned int ret;
+ 
+@@ -457,10 +442,8 @@ NTSTATUS WINAPI NtDeleteKey( HANDLE key )
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtRenameKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtRenameKey( HANDLE key, UNICODE_STRING *name )
++/* NtRenameKey */
++NTSTATUS rename_key( HANDLE key, UNICODE_STRING *name )
+ {
+     unsigned int ret;
+ 
+@@ -485,7 +468,7 @@ NTSTATUS WINAPI NtRenameKey( HANDLE key, UNICODE_STRING *name )
+  *
+  * Implementation of NtQueryKey and NtEnumerateKey
+  */
+-static NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_class,
++NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_class,
+                                void *info, DWORD length, DWORD *result_len )
+ 
+ {
+@@ -599,38 +582,6 @@ static NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS i
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtEnumerateKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtEnumerateKey( HANDLE handle, ULONG index, KEY_INFORMATION_CLASS info_class,
+-                                void *info, DWORD length, DWORD *result_len )
+-{
+-    /* -1 means query key, so avoid it here */
+-    if (index == (ULONG)-1) return STATUS_NO_MORE_ENTRIES;
+-    return enumerate_key( handle, index, info_class, info, length, result_len );
+-}
+-
+-
+-/******************************************************************************
+- *              NtQueryKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtQueryKey( HANDLE handle, KEY_INFORMATION_CLASS info_class,
+-                            void *info, DWORD length, DWORD *result_len )
+-{
+-    return enumerate_key( handle, -1, info_class, info, length, result_len );
+-}
+-
+-
+-/******************************************************************************
+- *              NtSetInformationKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtSetInformationKey( HANDLE key, int class, void *info, ULONG length )
+-{
+-    FIXME( "(%p,0x%08x,%p,0x%08x) stub\n", key, class, info, length );
+-    return STATUS_SUCCESS;
+-}
+-
+-
+ /* fill the key value info structure for a specific info class */
+ static void copy_key_value_info( KEY_VALUE_INFORMATION_CLASS info_class, void *info,
+                                  DWORD length, int type, int name_len, int data_len )
+@@ -688,11 +639,9 @@ static void copy_key_value_info( KEY_VALUE_INFORMATION_CLASS info_class, void *i
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtEnumerateValueKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtEnumerateValueKey( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_CLASS info_class,
+-                                     void *info, DWORD length, DWORD *result_len )
++/* NtEnumerateValueKey */
++NTSTATUS enumerate_value_key( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_CLASS info_class,
++                              void *info, DWORD length, DWORD *result_len )
+ {
+     unsigned int ret;
+     void *ptr;
+@@ -731,12 +680,10 @@ NTSTATUS WINAPI NtEnumerateValueKey( HANDLE handle, ULONG index, KEY_VALUE_INFOR
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtQueryValueKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtQueryValueKey( HANDLE handle, const UNICODE_STRING *name,
+-                                 KEY_VALUE_INFORMATION_CLASS info_class,
+-                                 void *info, DWORD length, DWORD *result_len )
++/* NtQueryValueKey */
++NTSTATUS query_value_key( HANDLE handle, const UNICODE_STRING *name,
++                          KEY_VALUE_INFORMATION_CLASS info_class,
++                          void *info, DWORD length, DWORD *result_len )
+ {
+     unsigned int ret;
+     UCHAR *data_ptr;
+@@ -816,11 +763,9 @@ NTSTATUS WINAPI NtQueryMultipleValueKey( HANDLE key, KEY_MULTIPLE_VALUE_INFORMAT
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtSetValueKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtSetValueKey( HANDLE key, const UNICODE_STRING *name, ULONG index,
+-                               ULONG type, const void *data, ULONG count )
++/* NtSetValueKey */
++NTSTATUS set_value_key( HANDLE key, const UNICODE_STRING *name, ULONG index,
++                        ULONG type, const void *data, ULONG count )
+ {
+     unsigned int ret;
+ 
+@@ -842,10 +787,8 @@ NTSTATUS WINAPI NtSetValueKey( HANDLE key, const UNICODE_STRING *name, ULONG ind
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtDeleteValueKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtDeleteValueKey( HANDLE key, const UNICODE_STRING *name )
++/* NtDeleteValueKey */
++NTSTATUS delete_value_key( HANDLE key, const UNICODE_STRING *name )
+ {
+     unsigned int ret;
+ 
+@@ -1015,10 +958,8 @@ done:
+     return ret;
+ }
+ 
+-/******************************************************************************
+- *              NtFlushKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtFlushKey( HANDLE key )
++/* NtFlushKey */
++NTSTATUS flush_key( HANDLE key )
+ {
+     abstime_t timestamp_counter;
+     data_size_t size = 0;
+@@ -1096,11 +1037,9 @@ NTSTATUS WINAPI NtLoadKey2( const OBJECT_ATTRIBUTES *attr, OBJECT_ATTRIBUTES *fi
+     return NtLoadKeyEx( attr, file, flags, 0, 0, 0, NULL, NULL );
+ }
+ 
+-/******************************************************************************
+- *              NtLoadKeyEx  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtLoadKeyEx( const OBJECT_ATTRIBUTES *attr, OBJECT_ATTRIBUTES *file, ULONG flags, HANDLE trustkey,
+-                             HANDLE event, ACCESS_MASK access, HANDLE *roothandle, IO_STATUS_BLOCK *iostatus )
++/* NtLoadKeyEx */
++NTSTATUS load_key( const OBJECT_ATTRIBUTES *attr, OBJECT_ATTRIBUTES *file, ULONG flags, HANDLE trustkey,
++                   HANDLE event, ACCESS_MASK access, HANDLE *roothandle, IO_STATUS_BLOCK *iostatus )
+ {
+     unsigned int ret;
+     HANDLE key;
+@@ -1147,10 +1086,8 @@ NTSTATUS WINAPI NtLoadKeyEx( const OBJECT_ATTRIBUTES *attr, OBJECT_ATTRIBUTES *f
+     return ret;
+ }
+ 
+-/******************************************************************************
+- *              NtUnloadKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtUnloadKey( OBJECT_ATTRIBUTES *attr )
++/* NtUnloadKey */
++NTSTATUS unload_key( OBJECT_ATTRIBUTES *attr )
+ {
+     unsigned int ret;
+ 
+@@ -1172,10 +1109,8 @@ NTSTATUS WINAPI NtUnloadKey( OBJECT_ATTRIBUTES *attr )
+ }
+ 
+ 
+-/******************************************************************************
+- *              NtSaveKey  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtSaveKey( HANDLE key, HANDLE file )
++/* NtSaveKey */
++NTSTATUS save_key( HANDLE key, HANDLE file )
+ {
+     data_size_t size = 0;
+     unsigned int ret;
+diff --git a/dlls/ntdll/unix/registry_filter.c b/dlls/ntdll/unix/registry_filter.c
+new file mode 100644
+index 0000000..7c70ec8
+--- /dev/null
++++ b/dlls/ntdll/unix/registry_filter.c
+@@ -0,0 +1,605 @@
++/*
++ * Registry operations that the callbacks of drivers want to see
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/wdm.h"
++#include "unix_private.h"
++#include "wine/registry_filter.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(reg);
++
++/* Drivers run in other processes.  Those with registry callbacks (CmRegisterCallbackEx) get a request
++ * before and one after each operation, and can refuse it, do it themselves or change its result.
++ * The server keeps a mask of these processes in shared memory. */
++
++#define MAX_HOSTS 32
++
++/* an operation and what is needed to tell what has come out of it */
++struct registry_op
++{
++    struct registry_filter_op params;
++    const void               *name;
++    const void               *class;
++    const void               *data;
++    unsigned int              asked;               /* hosts that want to know the result */
++    UINT64                    cookies[MAX_HOSTS];
++};
++
++static struct filter_device devices[MAX_HOSTS];
++
++static unsigned int get_hosts(void)
++{
++    return __atomic_load_n( (const unsigned int *)((const char *)user_shared_data + REGISTRY_FILTER_MASK_OFFSET),
++                            __ATOMIC_RELAXED );
++}
++
++static inline BOOL has_callbacks(void)
++{
++    return get_hosts() && !is_filter_exempt_process;
++}
++
++static struct filter_device *get_device( unsigned int host )
++{
++    static WCHAR names[MAX_HOSTS][32];
++
++    /* the names don't change, so it doesn't matter who writes them */
++    if (!__atomic_load_n( &devices[host].name, __ATOMIC_ACQUIRE ))
++    {
++        /* REGISTRY_FILTER_DEVICE */
++        char buffer[32];
++        int len = snprintf( buffer, sizeof(buffer), "\\Device\\RegistryFilter%02u", host );
++
++        ascii_to_unicode( names[host], buffer, len + 1 );
++        __atomic_store_n( &devices[host].name, names[host], __ATOMIC_RELEASE );
++    }
++    return &devices[host];
++}
++
++static void init_op( struct registry_op *op, REG_NOTIFY_CLASS class, HANDLE key )
++{
++    memset( op, 0, offsetof( struct registry_op, cookies ));
++    op->params.op  = class;
++    op->params.key = wine_server_obj_handle( key );
++}
++
++static void set_name( struct registry_op *op, const UNICODE_STRING *name )
++{
++    if (!name) return;
++    op->name = name->Buffer;
++    op->params.name_len = name->Length;
++}
++
++static void set_buffer( struct registry_op *op, const void *buffer, ULONG length, const ULONG *result_len )
++{
++    op->params.buffer     = (ULONG_PTR)buffer;
++    op->params.length     = length;
++    op->params.result_len = (ULONG_PTR)result_len;
++}
++
++static BOOL is_create( const struct registry_op *op )
++{
++    return op->params.op == RegNtPreCreateKeyEx || op->params.op == RegNtPreOpenKeyEx;
++}
++
++/* a callback can give the program another key */
++static void set_new_key( const struct registry_op *op, const struct registry_filter_reply *reply,
++                         HANDLE *key, ULONG *disposition )
++{
++    HANDLE new_key = wine_server_ptr_handle( reply->key );
++
++    if (!is_create( op )) return;
++    if (reply->status < 0) new_key = 0;
++    if (*key && *key != new_key) close_object( *key );
++    *key = new_key;
++    if (reply->status >= 0) *disposition = reply->disposition;
++}
++
++/* After an operation: tell those who want to know.  They can change the result. */
++static NTSTATUS op_done( struct registry_op *op, NTSTATUS status, HANDLE *key, ULONG *disposition )
++{
++    struct registry_filter_result result;
++    struct registry_filter_reply reply;
++    int host;
++
++    for (host = MAX_HOSTS - 1; op->asked && host >= 0; host--)
++    {
++        if (!(op->asked & (1u << host))) continue;
++        op->asked &= ~(1u << host);
++        memset( &result, 0, sizeof(result) );
++        result.cookie = op->cookies[host];
++        result.status = status;
++        if (is_create( op ))
++        {
++            result.key         = wine_server_obj_handle( *key );
++            result.disposition = *disposition;
++        }
++        if (!send_filter_request( get_device( host ), IOCTL_REGISTRY_FILTER_POST, &result, sizeof(result),
++                                  &reply, sizeof(reply), FALSE )) continue;
++        status = reply.status;
++        set_new_key( op, &reply, key, disposition );
++    }
++    return status;
++}
++
++/* Before an operation: returns TRUE if a callback has decided what comes out, with that in status. */
++static BOOL ask_callbacks( struct registry_op *op, NTSTATUS *status, HANDLE *key, ULONG *disposition )
++{
++    const struct registry_filter_op *params = &op->params;
++    ULONG size = sizeof(*params) + params->name_len + params->class_len + params->data_len;
++    unsigned int host, hosts = get_hosts();
++    struct registry_filter_reply reply;
++    char buffer[1024], *request = buffer, *ptr;
++    BOOL ret = FALSE;
++
++    if (size > sizeof(buffer) && !(request = malloc( size ))) return FALSE;
++    memcpy( request, params, sizeof(*params) );
++    ptr = request + sizeof(*params);
++    if (params->name_len) memcpy( ptr, op->name, params->name_len );
++    ptr += params->name_len;
++    if (params->class_len) memcpy( ptr, op->class, params->class_len );
++    ptr += params->class_len;
++    if (params->data_len) memcpy( ptr, op->data, params->data_len );
++
++    for (host = 0; host < MAX_HOSTS && !ret; host++)
++    {
++        if (!(hosts & (1u << host))) continue;
++        if (!send_filter_request( get_device( host ), IOCTL_REGISTRY_FILTER_PRE, request, size,
++                                  &reply, sizeof(reply), TRUE )) continue;
++        if (reply.cookie)
++        {
++            op->cookies[host] = reply.cookie;
++            op->asked |= 1u << host;
++        }
++        if (!reply.done) continue;
++        TRACE( "operation %d: status %x\n", params->op, reply.status );
++        *status = reply.status;
++        set_new_key( op, &reply, key, disposition );
++        ret = TRUE;
++    }
++    if (request != buffer) free( request );
++    if (ret) *status = op_done( op, *status, key, disposition );
++    return ret;
++}
++
++static BOOL is_key_handle( HANDLE handle )
++{
++    char buffer[sizeof(OBJECT_TYPE_INFORMATION) + 64 * sizeof(WCHAR)];
++    OBJECT_TYPE_INFORMATION *info = (OBJECT_TYPE_INFORMATION *)buffer;
++    static const WCHAR keyW[] = {'K','e','y'};
++
++    return !NtQueryObject( handle, ObjectTypeInformation, info, sizeof(buffer), NULL ) &&
++           info->TypeName.Length == sizeof(keyW) && !memcmp( info->TypeName.Buffer, keyW, sizeof(keyW) );
++}
++
++
++/**************************************************************************
++ *           NtClose
++ */
++NTSTATUS WINAPI NtClose( HANDLE handle )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks() || !is_key_handle( handle )) return close_object( handle );
++    init_op( &op, RegNtPreKeyHandleClose, handle );
++    ask_callbacks( &op, &status, NULL, NULL );  /* nobody can refuse this one */
++    return op_done( &op, close_object( handle ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtCreateKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtCreateKey( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
++                             ULONG index, const UNICODE_STRING *class, ULONG options, ULONG *dispos )
++{
++    struct registry_op op;
++    ULONG disposition = 0;
++    HANDLE handle = 0;
++    NTSTATUS status;
++
++    if (!has_callbacks() || attr->Length != sizeof(*attr) || !attr->ObjectName)
++        return create_key( key, access, attr, index, class, options, dispos );
++
++    init_op( &op, RegNtPreCreateKeyEx, attr->RootDirectory );
++    set_name( &op, attr->ObjectName );
++    if (class)
++    {
++        op.class = class->Buffer;
++        op.params.class_len = class->Length;
++    }
++    op.params.access     = access;
++    op.params.options    = options;
++    op.params.attributes = attr->Attributes;
++
++    *key = 0;
++    if (!ask_callbacks( &op, &status, &handle, &disposition ))
++    {
++        status = create_key( &handle, access, attr, index, class, options, &disposition );
++        status = op_done( &op, status, &handle, &disposition );
++    }
++    *key = handle;
++    if (dispos && !status) *dispos = disposition;
++    return status;
++}
++
++
++/******************************************************************************
++ *              NtOpenKeyEx  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtOpenKeyEx( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, ULONG options )
++{
++    struct registry_op op;
++    ULONG disposition = 0;
++    HANDLE handle = 0;
++    NTSTATUS status;
++
++    if (!has_callbacks() || attr->Length != sizeof(*attr) || !attr->ObjectName)
++        return open_key( key, access, attr, options );
++
++    init_op( &op, RegNtPreOpenKeyEx, attr->RootDirectory );
++    set_name( &op, attr->ObjectName );
++    op.params.access     = access;
++    op.params.options    = options;
++    op.params.attributes = attr->Attributes;
++
++    *key = 0;
++    if (!ask_callbacks( &op, &status, &handle, &disposition ))
++    {
++        status = open_key( &handle, access, attr, options );
++        status = op_done( &op, status, &handle, &disposition );
++    }
++    *key = handle;
++    return status;
++}
++
++
++/******************************************************************************
++ *              NtOpenKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtOpenKey( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
++{
++    return NtOpenKeyEx( key, access, attr, 0 );
++}
++
++
++/******************************************************************************
++ *              NtDeleteKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtDeleteKey( HANDLE key )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks()) return delete_key( key );
++    init_op( &op, RegNtPreDeleteKey, key );
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, delete_key( key ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtRenameKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtRenameKey( HANDLE key, UNICODE_STRING *name )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks()) return rename_key( key, name );
++    init_op( &op, RegNtPreRenameKey, key );
++    set_name( &op, name );
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, rename_key( key, name ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtEnumerateKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtEnumerateKey( HANDLE handle, ULONG index, KEY_INFORMATION_CLASS info_class,
++                                void *info, DWORD length, DWORD *result_len )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    /* -1 means query key, so avoid it here */
++    if (index == (ULONG)-1) return STATUS_NO_MORE_ENTRIES;
++    if (!has_callbacks()) return enumerate_key( handle, index, info_class, info, length, result_len );
++
++    init_op( &op, RegNtPreEnumerateKey, handle );
++    set_buffer( &op, info, length, result_len );
++    op.params.index      = index;
++    op.params.info_class = info_class;
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, enumerate_key( handle, index, info_class, info, length, result_len ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtQueryKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtQueryKey( HANDLE handle, KEY_INFORMATION_CLASS info_class,
++                            void *info, DWORD length, DWORD *result_len )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks()) return enumerate_key( handle, -1, info_class, info, length, result_len );
++    init_op( &op, RegNtPreQueryKey, handle );
++    set_buffer( &op, info, length, result_len );
++    op.params.info_class = info_class;
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, enumerate_key( handle, -1, info_class, info, length, result_len ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtSetInformationKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtSetInformationKey( HANDLE key, int class, void *info, ULONG length )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    FIXME( "(%p,0x%08x,%p,0x%08x) stub\n", key, class, info, length );
++    if (!has_callbacks()) return STATUS_SUCCESS;
++    init_op( &op, RegNtPreSetInformationKey, key );
++    op.params.info_class = class;
++    op.params.data_len   = info ? length : 0;
++    op.data = info;
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, STATUS_SUCCESS, NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtEnumerateValueKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtEnumerateValueKey( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_CLASS info_class,
++                                     void *info, DWORD length, DWORD *result_len )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks()) return enumerate_value_key( handle, index, info_class, info, length, result_len );
++    init_op( &op, RegNtPreEnumerateValueKey, handle );
++    set_buffer( &op, info, length, result_len );
++    op.params.index      = index;
++    op.params.info_class = info_class;
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, enumerate_value_key( handle, index, info_class, info, length, result_len ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtQueryValueKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtQueryValueKey( HANDLE handle, const UNICODE_STRING *name,
++                                 KEY_VALUE_INFORMATION_CLASS info_class,
++                                 void *info, DWORD length, DWORD *result_len )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks()) return query_value_key( handle, name, info_class, info, length, result_len );
++    init_op( &op, RegNtPreQueryValueKey, handle );
++    set_name( &op, name );
++    set_buffer( &op, info, length, result_len );
++    op.params.info_class = info_class;
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, query_value_key( handle, name, info_class, info, length, result_len ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtSetValueKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtSetValueKey( HANDLE key, const UNICODE_STRING *name, ULONG index,
++                               ULONG type, const void *data, ULONG count )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks()) return set_value_key( key, name, index, type, data, count );
++    init_op( &op, RegNtPreSetValueKey, key );
++    set_name( &op, name );
++    op.params.index      = index;
++    op.params.info_class = type;
++    op.params.data_len   = count;
++    op.data = data;
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, set_value_key( key, name, index, type, data, count ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtDeleteValueKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtDeleteValueKey( HANDLE key, const UNICODE_STRING *name )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks()) return delete_value_key( key, name );
++    init_op( &op, RegNtPreDeleteValueKey, key );
++    set_name( &op, name );
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, delete_value_key( key, name ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtFlushKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtFlushKey( HANDLE key )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks()) return flush_key( key );
++    init_op( &op, RegNtPreFlushKey, key );
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, flush_key( key ), NULL, NULL );
++}
++
++
++/* Loading and unloading a key: there is no handle of the key itself.  Drivers get the parent in the first
++ * case and the key in the second. */
++static HANDLE open_parent_key( const OBJECT_ATTRIBUTES *attr, UNICODE_STRING *name )
++{
++    OBJECT_ATTRIBUTES parent_attr = *attr;
++    UNICODE_STRING parent = *attr->ObjectName;
++    unsigned int len = parent.Length / sizeof(WCHAR), pos;
++    HANDLE handle;
++
++    while (len && parent.Buffer[len - 1] == '\\') len--;
++    for (pos = len; pos && parent.Buffer[pos - 1] != '\\'; pos--) /* nothing */;
++    name->Buffer = parent.Buffer + pos;
++    name->Length = name->MaximumLength = (len - pos) * sizeof(WCHAR);
++    parent.Length = (pos ? pos - 1 : 0) * sizeof(WCHAR);
++    parent_attr.ObjectName = &parent;
++    if (!parent.Length && !attr->RootDirectory) return 0;
++    return open_key( &handle, KEY_READ, &parent_attr, 0 ) ? 0 : handle;
++}
++
++/******************************************************************************
++ *              NtLoadKeyEx  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtLoadKeyEx( const OBJECT_ATTRIBUTES *attr, OBJECT_ATTRIBUTES *file, ULONG flags, HANDLE trustkey,
++                             HANDLE event, ACCESS_MASK access, HANDLE *roothandle, IO_STATUS_BLOCK *iostatus )
++{
++    struct registry_op op;
++    UNICODE_STRING name;
++    HANDLE parent;
++    NTSTATUS status;
++
++    if (!has_callbacks() || !(parent = open_parent_key( attr, &name )))
++        return load_key( attr, file, flags, trustkey, event, access, roothandle, iostatus );
++
++    init_op( &op, RegNtPreLoadKey, parent );
++    set_name( &op, &name );
++    op.class = file->ObjectName->Buffer;
++    op.params.class_len = file->ObjectName->Length;
++    op.params.options   = flags;
++    op.params.access    = access;
++    if (!ask_callbacks( &op, &status, NULL, NULL ))
++        status = op_done( &op, load_key( attr, file, flags, trustkey, event, access, roothandle, iostatus ), NULL, NULL );
++    close_object( parent );
++    return status;
++}
++
++
++/******************************************************************************
++ *              NtUnloadKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtUnloadKey( OBJECT_ATTRIBUTES *attr )
++{
++    struct registry_op op;
++    NTSTATUS status;
++    HANDLE key;
++
++    if (!has_callbacks() || !attr || !attr->ObjectName || attr->Length != sizeof(*attr) ||
++        open_key( &key, KEY_READ, attr, 0 )) return unload_key( attr );
++
++    init_op( &op, RegNtPreUnLoadKey, key );
++    if (ask_callbacks( &op, &status, NULL, NULL ))
++    {
++        close_object( key );
++        return status;
++    }
++    close_object( key );
++    return op_done( &op, unload_key( attr ), NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtSaveKey  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtSaveKey( HANDLE key, HANDLE file )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks()) return save_key( key, file );
++    init_op( &op, RegNtPreSaveKey, key );
++    op.params.result_len = wine_server_obj_handle( file );
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, save_key( key, file ), NULL, NULL );
++}
++
++
++/***********************************************************************
++ *             NtQuerySecurityObject  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtQuerySecurityObject( HANDLE handle, SECURITY_INFORMATION info,
++                                       PSECURITY_DESCRIPTOR descr, ULONG length, ULONG *retlen )
++{
++    struct registry_op op;
++    NTSTATUS status;
++
++    if (!has_callbacks() || !is_key_handle( handle ))
++        return query_security_object( handle, info, descr, length, retlen );
++
++    init_op( &op, RegNtPreQueryKeySecurity, handle );
++    set_buffer( &op, descr, length, retlen );
++    op.params.info_class = info;
++    if (ask_callbacks( &op, &status, NULL, NULL )) return status;
++    return op_done( &op, query_security_object( handle, info, descr, length, retlen ), NULL, NULL );
++}
++
++
++/***********************************************************************
++ *             NtSetSecurityObject  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtSetSecurityObject( HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR descr )
++{
++    struct registry_op op;
++    NTSTATUS status;
++    void *copy;
++    ULONG size;
++
++    if (!has_callbacks() || !descr || !is_key_handle( handle ) || copy_security_descriptor( descr, &copy, &size ))
++        return set_security_object( handle, info, descr );
++
++    init_op( &op, RegNtPreSetKeySecurity, handle );
++    op.params.info_class = info;
++    op.params.data_len   = size;
++    op.data = copy;
++    if (!ask_callbacks( &op, &status, NULL, NULL ))
++        status = op_done( &op, set_security_object( handle, info, descr ), NULL, NULL );
++    free( copy );
++    return status;
++}
+diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+index 9931239..8c5c310 100644
+--- a/dlls/ntdll/unix/security.c
++++ b/dlls/ntdll/unix/security.c
+@@ -1006,11 +1006,49 @@ NTSTATUS WINAPI NtCloseObjectAuditAlarm( UNICODE_STRING *subsystem, HANDLE handl
+ }
+ 
+ 
+-/***********************************************************************
+- *             NtQuerySecurityObject  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtQuerySecurityObject( HANDLE handle, SECURITY_INFORMATION info,
+-                                       PSECURITY_DESCRIPTOR descr, ULONG length, ULONG *retlen )
++static ULONG get_relative_sd_size( const struct security_descriptor *sd )
++{
++    return sizeof(SECURITY_DESCRIPTOR_RELATIVE) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
++}
++
++static void make_relative_sd( const struct security_descriptor *sd, SECURITY_DESCRIPTOR_RELATIVE *psd )
++{
++    DWORD len = sizeof(*psd);
++
++    memset( psd, 0, len );
++    psd->Revision = SECURITY_DESCRIPTOR_REVISION;
++    psd->Control = sd->control | SE_SELF_RELATIVE;
++    if (sd->owner_len) { psd->Owner = len; len += sd->owner_len; }
++    if (sd->group_len) { psd->Group = len; len += sd->group_len; }
++    if (sd->sacl_len) { psd->Sacl = len; len += sd->sacl_len; }
++    if (sd->dacl_len) { psd->Dacl = len; len += sd->dacl_len; }
++    /* owner, group, sacl and dacl are the same type as in the server
++     * and in the same order so we copy the memory in one block */
++    memcpy( psd + 1, sd + 1, len - sizeof(*psd) );
++}
++
++/* A copy of a security descriptor in one piece.  The caller has to free it. */
++NTSTATUS copy_security_descriptor( PSECURITY_DESCRIPTOR descr, void **ret, ULONG *size )
++{
++    struct object_attributes *objattr;
++    struct security_descriptor *sd;
++    OBJECT_ATTRIBUTES attr;
++    data_size_t len;
++    NTSTATUS status;
++
++    InitializeObjectAttributes( &attr, NULL, 0, 0, descr );
++    if ((status = alloc_object_attributes( &attr, &objattr, &len ))) return status;
++    sd = (struct security_descriptor *)(objattr + 1);
++    *size = get_relative_sd_size( sd );
++    if ((*ret = malloc( *size ))) make_relative_sd( sd, *ret );
++    else status = STATUS_NO_MEMORY;
++    free( objattr );
++    return status;
++}
++
++/* NtQuerySecurityObject */
++NTSTATUS query_security_object( HANDLE handle, SECURITY_INFORMATION info,
++                                PSECURITY_DESCRIPTOR descr, ULONG length, ULONG *retlen )
+ {
+     SECURITY_DESCRIPTOR_RELATIVE *psd = descr;
+     unsigned int status;
+@@ -1043,21 +1081,8 @@ NTSTATUS WINAPI NtQuerySecurityObject( HANDLE handle, SECURITY_INFORMATION info,
+             struct security_descriptor *sd = buffer;
+ 
+             if (!buffer_size) memset( sd, 0, sizeof(*sd) );
+-            *retlen = sizeof(*psd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
+-            if (length >= *retlen)
+-            {
+-                DWORD len = sizeof(*psd);
+-                memset( psd, 0, len );
+-                psd->Revision = SECURITY_DESCRIPTOR_REVISION;
+-                psd->Control = sd->control | SE_SELF_RELATIVE;
+-                if (sd->owner_len) { psd->Owner = len; len += sd->owner_len; }
+-                if (sd->group_len) { psd->Group = len; len += sd->group_len; }
+-                if (sd->sacl_len) { psd->Sacl = len; len += sd->sacl_len; }
+-                if (sd->dacl_len) { psd->Dacl = len; len += sd->dacl_len; }
+-                /* owner, group, sacl and dacl are the same type as in the server
+-                 * and in the same order so we copy the memory in one block */
+-                memcpy( psd + 1, sd + 1, len - sizeof(*psd) );
+-            }
++            *retlen = get_relative_sd_size( sd );
++            if (length >= *retlen) make_relative_sd( sd, psd );
+             else status = STATUS_BUFFER_TOO_SMALL;
+         }
+         free( buffer );
+@@ -1066,10 +1091,8 @@ NTSTATUS WINAPI NtQuerySecurityObject( HANDLE handle, SECURITY_INFORMATION info,
+ }
+ 
+ 
+-/***********************************************************************
+- *             NtSetSecurityObject  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtSetSecurityObject( HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR descr )
++/* NtSetSecurityObject */
++NTSTATUS set_security_object( HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR descr )
+ {
+     struct object_attributes *objattr;
+     struct security_descriptor *sd;
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 868f9d5..fe73864 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1968,10 +1968,8 @@ NTSTATUS WINAPI NtCompareTokens( HANDLE first, HANDLE second, BOOLEAN *equal )
+ }
+ 
+ 
+-/**************************************************************************
+- *           NtClose
+- */
+-NTSTATUS WINAPI NtClose( HANDLE handle )
++/* NtClose */
++NTSTATUS close_object( HANDLE handle )
+ {
+     sigset_t sigset;
+     HANDLE port;
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index c1fba7f..9787ca6 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -442,6 +442,44 @@ extern BOOL filter_create_file( const OBJECT_ATTRIBUTES *attr, struct file_filte
+ extern void filter_create_file_done( struct file_filter_op *op, const UINT64 cookies[2], HANDLE *handle,
+                                      NTSTATUS *status, ULONG_PTR *information );
+ extern NTSTATUS filter_create_section( HANDLE file, ULONG protect );
++
++/* a device that belongs to a process with drivers that want to see operations */
++struct filter_device
++{
++    const WCHAR *name;
++    HANDLE       handle;
++};
++
++extern BOOL is_filter_exempt_process;
++extern BOOL send_filter_request( struct filter_device *device, unsigned int code, const void *request, ULONG size,
++                                 void *reply, ULONG reply_size, BOOL first );
++
++/* registry operations without the callbacks of drivers, for registry_filter.c */
++extern NTSTATUS create_key( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, ULONG index,
++                            const UNICODE_STRING *class, ULONG options, ULONG *dispos );
++extern NTSTATUS open_key( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, ULONG options );
++extern NTSTATUS delete_key( HANDLE key );
++extern NTSTATUS rename_key( HANDLE key, UNICODE_STRING *name );
++extern NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_class,
++                               void *info, DWORD length, DWORD *result_len );
++extern NTSTATUS enumerate_value_key( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_CLASS info_class,
++                                     void *info, DWORD length, DWORD *result_len );
++extern NTSTATUS query_value_key( HANDLE handle, const UNICODE_STRING *name, KEY_VALUE_INFORMATION_CLASS info_class,
++                                 void *info, DWORD length, DWORD *result_len );
++extern NTSTATUS set_value_key( HANDLE key, const UNICODE_STRING *name, ULONG index, ULONG type,
++                               const void *data, ULONG count );
++extern NTSTATUS delete_value_key( HANDLE key, const UNICODE_STRING *name );
++extern NTSTATUS flush_key( HANDLE key );
++extern NTSTATUS load_key( const OBJECT_ATTRIBUTES *attr, OBJECT_ATTRIBUTES *file, ULONG flags, HANDLE trustkey,
++                          HANDLE event, ACCESS_MASK access, HANDLE *roothandle, IO_STATUS_BLOCK *iostatus );
++extern NTSTATUS unload_key( OBJECT_ATTRIBUTES *attr );
++extern NTSTATUS save_key( HANDLE key, HANDLE file );
++extern NTSTATUS query_security_object( HANDLE handle, SECURITY_INFORMATION info,
++                                       PSECURITY_DESCRIPTOR descr, ULONG length, ULONG *retlen );
++extern NTSTATUS set_security_object( HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR descr );
++extern NTSTATUS copy_security_descriptor( PSECURITY_DESCRIPTOR descr, void **ret, ULONG *size );
++extern NTSTATUS close_object( HANDLE handle );
++
+ extern void fill_cpu_override(void);
+ extern void init_cpu_info(void);
+ extern void init_shared_data_cpuinfo( struct _KUSER_SHARED_DATA *data );
+-- 
+2.43.0
+

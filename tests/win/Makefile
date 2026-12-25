@@ -2,8 +2,8 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp syscalls bench args winring0 vigem win7 d3d8 d3d9 d3d11 d3d12
-TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys)
+CONSOLE = console driver sync iocp syscalls bench args winring0 vigem registry win7 d3d8 d3d9 d3d11 d3d12
+TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys)
 
 CC32 = i686-w64-mingw32-gcc
 CC64 = x86_64-w64-mingw32-gcc
@@ -28,6 +28,8 @@ endif
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
+driver_LIBS = -lntdll
+registry_LIBS = -lntdll
 vigem_LIBS = -lsetupapi -lhid -lxinput1_3 -ldinput8 -ldxguid
 d3d9_LIBS = -ld3d9 -ld3d10 -ldxgi -ld3dcompiler_47
 d3d11_LIBS = -ld3d11 -ldxgi -ld3dcompiler_47
@@ -52,7 +54,13 @@ $(O)/testdrv32.sys: testdrv.c testdrv.h testhw.h | $(O)
 $(O)/testdrv64.sys: testdrv.c testdrv.h testhw.h | $(O)
 	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
+$(O)/testreg32.sys: testreg.c testreg.h | $(O)
+	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
+$(O)/testreg64.sys: testreg.c testreg.h | $(O)
+	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
+
 $(O)/driver32.exe $(O)/driver64.exe: testdrv.h
+$(O)/registry32.exe $(O)/registry64.exe: testreg.h
 
 # Wine's "make all" leaves out libraries that nothing in Wine uses
 $(foreach a,i386 x86_64,$(call FLTMGR,$(a))): $(WINESRC)/dlls/fltmgr.sys/fltmgr.sys.spec

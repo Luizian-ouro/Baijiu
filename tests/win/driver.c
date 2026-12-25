@@ -10,11 +10,15 @@
 #include <winioctl.h>
 #include <winsvc.h>
 #include <sddl.h>
+#include <winternl.h>
 #include "testdrv.h"
+
+NTSTATUS NTAPI NtLoadDriver(UNICODE_STRING *);
+NTSTATUS NTAPI NtUnloadDriver(UNICODE_STRING *);
 
 static HANDLE dev = INVALID_HANDLE_VALUE;
 static SC_HANDLE service;
-static char self[MAX_PATH];
+static char self[MAX_PATH], driver_path[MAX_PATH];
 static struct event events[200];
 
 static int ioctl(DWORD code, void *in, DWORD in_size, void *out, DWORD out_size, DWORD *size)
@@ -26,7 +30,7 @@ static int ioctl(DWORD code, void *in, DWORD in_size, void *out, DWORD out_size,
 
 static int start_driver(const char *arg)
 {
-	char path[MAX_PATH], full[MAX_PATH], *p;
+	char path[MAX_PATH], *p;
 	SC_HANDLE manager;
 	SERVICE_STATUS status;
 
@@ -37,7 +41,7 @@ static int start_driver(const char *arg)
 		p = strrchr(path, '\\');
 		sprintf(p + 1, "testdrv%d.sys", (int)sizeof(void *) * 8);
 	}
-	GetFullPathNameA(path, sizeof(full), full, NULL);
+	GetFullPathNameA(path, sizeof(driver_path), driver_path, NULL);
 	CHECK((manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS)) != NULL);
 	if (!manager)
 		return 0;
@@ -48,11 +52,11 @@ static int start_driver(const char *arg)
 		CloseServiceHandle(service);
 	}
 	service = CreateServiceA(manager, "lswtest", "lswtest", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
-				 SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, full, NULL, NULL, NULL, NULL, NULL);
+				 SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, driver_path, NULL, NULL, NULL, NULL, NULL);
 	CHECK(service != NULL);
 	if (!service)
 		return 0;
-	CHECK(StartServiceA(service, 0, NULL), "%s", full);
+	CHECK(StartServiceA(service, 0, NULL), "%s", driver_path);
 	dev = CreateFileA("\\\\.\\LswTest", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
 			  FILE_ATTRIBUTE_NORMAL, NULL);
 	CHECK(dev != INVALID_HANDLE_VALUE);
@@ -388,6 +392,113 @@ static void test_unload(void)
 	CHECK(CreateFileA("\\\\.\\LswTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE);
 }
 
+#define LOAD_KEY "System\\CurrentControlSet\\Services\\lswload"
+#define PRIVILEGE_NOT_HELD	((NTSTATUS)0xc0000061)
+#define NAME_NOT_FOUND		((NTSTATUS)0xc0000034)
+#define ALREADY_LOADED		((NTSTATUS)0xc000010e)
+#define DEVICE_NOT_READY	((NTSTATUS)0xc00000a3)
+
+static int set_load_privilege(BOOL enable)
+{
+	TOKEN_PRIVILEGES privs = { 1 };
+	HANDLE token;
+	int ret;
+
+	OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token);
+	LookupPrivilegeValueA(NULL, "SeLoadDriverPrivilege", &privs.Privileges[0].Luid);
+	privs.Privileges[0].Attributes = enable ? SE_PRIVILEGE_ENABLED : 0;
+	ret = AdjustTokenPrivileges(token, FALSE, &privs, 0, NULL, NULL) && !GetLastError();
+	CloseHandle(token);
+	return ret;
+}
+
+static int have_device(void)
+{
+	HANDLE handle = CreateFileA("\\\\.\\LswTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+
+	if (handle == INVALID_HANDLE_VALUE)
+		return 0;
+	CloseHandle(handle);
+	return 1;
+}
+
+/* programs that bring a driver often have no service for it, only a key */
+static void test_load(void)
+{
+	SC_HANDLE manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), other;
+	char path[MAX_PATH + 4];
+	SERVICE_STATUS state;
+	UNICODE_STRING name;
+	NTSTATUS status;
+	DWORD value;
+	HKEY key;
+
+	RegDeleteTreeA(HKEY_LOCAL_MACHINE, LOAD_KEY);
+	RtlInitUnicodeString(&name, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\lswload");
+
+	CHECK(set_load_privilege(FALSE));
+	CHECK((status = NtLoadDriver(&name)) == PRIVILEGE_NOT_HELD, "%#lx", status);
+	CHECK((status = NtUnloadDriver(&name)) == PRIVILEGE_NOT_HELD, "%#lx", status);
+	CHECK(set_load_privilege(TRUE));
+	CHECK((status = NtLoadDriver(&name)) == NAME_NOT_FOUND, "%#lx", status);
+	CHECK((status = NtUnloadDriver(&name)) == NAME_NOT_FOUND, "%#lx", status);
+
+	/* no such file */
+	CHECK(!RegCreateKeyA(HKEY_LOCAL_MACHINE, LOAD_KEY, &key));
+	sprintf(path, "\\??\\%s.none", driver_path);
+	RegSetValueExA(key, "ImagePath", 0, REG_EXPAND_SZ, (BYTE *)path, strlen(path) + 1);
+	value = 1;
+	RegSetValueExA(key, "Type", 0, REG_DWORD, (BYTE *)&value, 4);
+	value = 3;
+	RegSetValueExA(key, "Start", 0, REG_DWORD, (BYTE *)&value, 4);
+	CHECK((status = NtLoadDriver(&name)) == NAME_NOT_FOUND, "%#lx", status);
+
+	/* one that doesn't want to */
+	sprintf(path, "\\??\\%s", driver_path);
+	RegSetValueExA(key, "ImagePath", 0, REG_EXPAND_SZ, (BYTE *)path, strlen(path) + 1);
+	value = DEVICE_NOT_READY;
+	RegSetValueExA(key, "Fail", 0, REG_DWORD, (BYTE *)&value, 4);
+	CHECK((status = NtLoadDriver(&name)) == DEVICE_NOT_READY, "%#lx", status);
+	CHECK(!have_device());
+	RegDeleteValueA(key, "Fail");
+
+	CHECK((status = NtUnloadDriver(&name)) == NAME_NOT_FOUND, "%#lx", status);
+	CHECK((status = NtLoadDriver(&name)) == 0, "%#lx", status);
+	CHECK(have_device());
+	CHECK((status = NtLoadDriver(&name)) == ALREADY_LOADED, "%#lx", status);
+	CHECK((status = NtUnloadDriver(&name)) == 0, "%#lx", status);
+	CHECK(!have_device());
+	CHECK((status = NtUnloadDriver(&name)) == NAME_NOT_FOUND, "%#lx", status);
+
+	/* the driver doesn't need the key once it runs */
+	CHECK((status = NtLoadDriver(&name)) == 0, "%#lx", status);
+	RegCloseKey(key);
+	CHECK(!RegDeleteTreeA(HKEY_LOCAL_MACHINE, LOAD_KEY));
+	CHECK(have_device());
+	CHECK((status = NtUnloadDriver(&name)) == NAME_NOT_FOUND, "%#lx", status);
+	CHECK(have_device());
+
+	/* and can still become a service */
+	other = CreateServiceA(manager, "lswload", "lswload", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+			       SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, driver_path, NULL, NULL, NULL, NULL, NULL);
+	CHECK(other != NULL);
+	CHECK((status = NtUnloadDriver(&name)) == 0, "%#lx", status);
+	CHECK(!have_device());
+	CHECK(QueryServiceStatus(other, &state) && state.dwCurrentState == SERVICE_STOPPED);
+
+	/* or be loaded like this though it is one */
+	CHECK((status = NtLoadDriver(&name)) == 0, "%#lx", status);
+	CHECK(have_device());
+	CHECK(ControlService(other, SERVICE_CONTROL_STOP, &state));
+	CHECK(!have_device());
+	CHECK(DeleteService(other));
+	CloseServiceHandle(other);
+	other = OpenServiceA(manager, "lswload", SERVICE_QUERY_STATUS);
+	CHECK(!other && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+	CHECK(RegOpenKeyA(HKEY_LOCAL_MACHINE, LOAD_KEY, &key) == ERROR_FILE_NOT_FOUND);
+	CloseServiceHandle(manager);
+}
+
 static ULONG hardware(enum hardware_op op, ULONGLONG address, ULONG size, ULONGLONG *value)
 {
 	struct hardware hw = { .op = op, .size = size, .address = address, .value = value ? *value : 0 };
@@ -514,6 +625,7 @@ int main(int argc, char **argv)
 		RUN(test_notifications);
 		RUN(test_protection);
 		RUN(test_unload);
+		RUN(test_load);
 	}
 	return finish("driver");
 }

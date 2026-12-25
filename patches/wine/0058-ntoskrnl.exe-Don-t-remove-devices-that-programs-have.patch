@@ -1,0 +1,602 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 21:11:07 +0000
+Subject: [PATCH] ntoskrnl.exe: Don't remove devices that programs have open.
+
+The drivers hear at once that the device is gone, and programs that its interfaces are, but
+IRP_MN_REMOVE_DEVICE has to wait until the last file is closed. The driver frees what it has for the
+device then. Wine's own drivers don't mind and are treated as before.
+---
+ dlls/ntoskrnl.exe/file.c             |  49 ++++--
+ dlls/ntoskrnl.exe/ntoskrnl.c         |  10 +-
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |   2 +
+ dlls/ntoskrnl.exe/pnp.c              | 246 ++++++++++++++++++++++++---
+ dlls/ntoskrnl.exe/tests/driver_pnp.c |   2 +-
+ dlls/ntoskrnl.exe/tests/ntoskrnl.c   |   4 +-
+ 6 files changed, 266 insertions(+), 47 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/file.c b/dlls/ntoskrnl.exe/file.c
+index 0d0bef6..de65c5d 100644
+--- a/dlls/ntoskrnl.exe/file.c
++++ b/dlls/ntoskrnl.exe/file.c
+@@ -29,6 +29,7 @@ struct file_private
+     LONG                        pending;       /* requests that the driver has not completed */
+     LONG                        needs_close;   /* tell the driver when nobody uses it any more */
+     BOOL                        deleted;       /* the device is gone */
++    DEVICE_OBJECT              *device;        /* the device whose references include this file */
+     struct list                 entry;         /* in closing_files */
+     DEVICE_OBJECT              *forwarder;     /* device object for a file of another process */
+     /* what a driver may look at until it has completed the create request */
+@@ -122,15 +123,12 @@ static void close_file( FILE_OBJECT *file )
+ 
+     TRACE( "file %p%s\n", file, deleted ? ", device is gone" : "" );
+ 
+-    if (!deleted)
++    if (!deleted && (irp = build_close_irp( file, IRP_MJ_CLOSE, &device )))
+     {
+-        dereference_file_device( file );
+-        if ((irp = build_close_irp( file, IRP_MJ_CLOSE, &device )))
+-        {
+-            call_driver_sync( device, irp );
+-            IoFreeIrp( irp );
+-        }
++        call_driver_sync( device, irp );
++        IoFreeIrp( irp );
+     }
++    dereference_file_device( file );
+     ObDereferenceObject( file );
+ }
+ 
+@@ -177,21 +175,41 @@ void forget_device_files( DEVICE_OBJECT *device )
+     LeaveCriticalSection( &closing_cs );
+ }
+ 
+-/* only one file may be open on an exclusive device */
+-NTSTATUS reference_file_device( FILE_OBJECT *file )
++static void release_file_device( DEVICE_OBJECT *device )
++{
++    /* somebody may wait for this to remove the device */
++    if (!InterlockedDecrement( &device->ReferenceCount ) && ReadAcquire( &get_wine_device( device )->removed ))
++        continue_device_removal( device );
++}
++
++/* The device stays around as long as the file, even if the driver deletes it.
++ * Only one file may be open on an exclusive device. */
++static NTSTATUS reference_file_device( FILE_OBJECT *file )
+ {
+     DEVICE_OBJECT *device = file->DeviceObject;
++    NTSTATUS status = STATUS_SUCCESS;
+ 
+-    if (InterlockedIncrement( &device->ReferenceCount ) == 1 || !(device->Flags & DO_EXCLUSIVE) ||
+-        file->RelatedFileObject || is_builtin_driver( device->DriverObject ))
+-        return STATUS_SUCCESS;
+-    InterlockedDecrement( &device->ReferenceCount );
+-    return STATUS_ACCESS_DENIED;
++    if (InterlockedIncrement( &device->ReferenceCount ) > 1 && (device->Flags & DO_EXCLUSIVE) &&
++        !file->RelatedFileObject && !is_builtin_driver( device->DriverObject ))
++        status = STATUS_ACCESS_DENIED;
++    if (ReadAcquire( &get_wine_device( device )->removed )) status = STATUS_NO_SUCH_DEVICE;
++    if (status)
++    {
++        release_file_device( device );
++        return status;
++    }
++    ObReferenceObject( device );
++    get_file_private( file )->device = device;
++    return STATUS_SUCCESS;
+ }
+ 
+ void dereference_file_device( FILE_OBJECT *file )
+ {
+-    InterlockedDecrement( &file->DeviceObject->ReferenceCount );
++    DEVICE_OBJECT *device = InterlockedExchangePointer( (void **)&get_file_private( file )->device, NULL );
++
++    if (!device) return;
++    release_file_device( device );
++    ObDereferenceObject( device );
+ }
+ 
+ /***********************************************************************
+@@ -696,6 +714,7 @@ void free_file_object( FILE_OBJECT *file )
+ {
+     DEVICE_OBJECT *device = get_file_private( file )->forwarder;
+ 
++    dereference_file_device( file );  /* if the driver was never told about the end of the file */
+     if (device) free_kernel_object( device );
+     ExFreePool( file->FileName.Buffer );
+     free_kernel_object( file );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 68b1b25..a902e72 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -607,7 +607,8 @@ static void finish_dispatch_irp( IRP *irp )
+     {
+         if (NT_ERROR( irp->IoStatus.Status )) dereference_file_device( file );
+     }
+-    else if (!(irp->Flags & IRP_CLOSE_OPERATION)) finish_file_request( file );
++    else if (irp->Flags & IRP_CLOSE_OPERATION) dereference_file_device( file );
++    else finish_file_request( file );
+ }
+ 
+ /* transfer result of IRP back to wineserver */
+@@ -741,8 +742,11 @@ static NTSTATUS dispatch_close( struct dispatch_context *context )
+         if (delay_file_close( file )) return STATUS_SUCCESS;
+     }
+ 
+-    dereference_file_device( file );
+-    if (!(irp = build_close_irp( file, IRP_MJ_CLOSE, &device ))) return STATUS_NO_MEMORY;
++    if (!(irp = build_close_irp( file, IRP_MJ_CLOSE, &device )))
++    {
++        dereference_file_device( file );
++        return STATUS_NO_MEMORY;
++    }
+     return dispatch_irp( device, irp, context );
+ }
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index afc2c54..795860f 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -196,6 +196,7 @@ NTSTATUS open_file_object( UNICODE_STRING *name, ACCESS_MASK access, ULONG optio
+ void add_file_request( FILE_OBJECT *file );
+ void finish_file_request( FILE_OBJECT *file );
+ void dereference_file_device( FILE_OBJECT *file );
++void continue_device_removal( DEVICE_OBJECT *device );
+ BOOL delay_file_close( FILE_OBJECT *file );
+ BOOL file_wants_close( FILE_OBJECT *file );
+ void close_unused_file( FILE_OBJECT *file, BOOL can_wait );
+@@ -304,6 +305,7 @@ struct wine_device
+     PNP_BUS_INFORMATION bus_info;
+     BOOL has_bus_info;
+     BOOL stopped;          /* the drivers were removed, but not the device */
++    LONG removed;          /* nobody may open it any more */
+     ULONG address;
+ };
+ 
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+index f536f56..3c77f08 100644
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -63,8 +63,39 @@ static int interface_rb_compare( const void *key, const struct wine_rb_entry *en
+     return RtlCompareUnicodeString( k, &iface->symbolic_link, FALSE );
+ }
+ 
++DECLARE_CRITICAL_SECTION(interfaces_cs);
+ static struct wine_rb_tree device_interfaces = { interface_rb_compare };
+ 
++/* they are never freed */
++static struct device_interface *find_interface( const UNICODE_STRING *name )
++{
++    struct wine_rb_entry *entry;
++
++    EnterCriticalSection( &interfaces_cs );
++    entry = wine_rb_get( &device_interfaces, name );
++    LeaveCriticalSection( &interfaces_cs );
++    return entry ? WINE_RB_ENTRY_VALUE( entry, struct device_interface, entry ) : NULL;
++}
++
++/* Programs are told that a device is gone when that happens, even if its driver takes its time. */
++static void disable_interfaces( DEVICE_OBJECT *device )
++{
++    struct device_interface *iface, *found;
++
++    do
++    {
++        found = NULL;
++        EnterCriticalSection( &interfaces_cs );
++        WINE_RB_FOR_EACH_ENTRY( iface, &device_interfaces, struct device_interface, entry )
++        {
++            if (iface->device != device || !iface->enabled) continue;
++            found = iface;
++            break;
++        }
++        LeaveCriticalSection( &interfaces_cs );
++    } while (found && !IoSetDeviceInterfaceState( &found->symbolic_link, FALSE ));
++}
++
+ /* send a request to the top of a device stack; info is IoStatus.Information, in both directions */
+ static NTSTATUS call_pnp_drivers( DEVICE_OBJECT *device, const IO_STACK_LOCATION *params, ULONG_PTR *info )
+ {
+@@ -497,20 +528,26 @@ static void create_dyn_data_key( DEVICE_OBJECT *device )
+ 
+ static void handle_bus_relations( DEVICE_OBJECT *parent );
+ static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code );
++static void finish_removal( DEVICE_OBJECT *device, BOOL failed, BOOL force );
+ 
+ /* take down the drivers of a device that is still there, but that doesn't work */
+ static void stop_failed_device( DEVICE_OBJECT *device, BOOL started, DWORD problem )
+ {
+     struct wine_device *wine_device = get_wine_device( device );
+-    DEVICE_RELATIONS *children;
+-    ULONG i;
+ 
+     if (wine_device->stopped) return;
+     if (started) send_remove_device_irp( device, IRP_MN_SURPRISE_REMOVAL );
+-    send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
+     wine_device->stopped = TRUE;
+-
+     set_device_state( device, 0, problem );
++    finish_removal( device, TRUE, FALSE );
++}
++
++/* the drivers of a bus were removed, and the devices behind it */
++static void release_children( DEVICE_OBJECT *device )
++{
++    struct wine_device *wine_device = get_wine_device( device );
++    DEVICE_RELATIONS *children;
++    ULONG i;
+ 
+     if (!(children = wine_device->children)) return;
+     wine_device->children = NULL;
+@@ -684,7 +721,148 @@ static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code )
+     send_pnp_irp( device, code );
+ }
+ 
+-static void remove_device( DEVICE_OBJECT *device )
++/* Drivers are told that a device is gone at once, but they may free what they have for it only when no
++ * program has it open any more. Then they get IRP_MN_REMOVE_DEVICE, children before their parents. */
++struct removal
++{
++    struct list    entry;
++    DEVICE_OBJECT *device;
++    BOOL           failed;   /* the device is still there */
++    BOOL           running;
++};
++
++DECLARE_CRITICAL_SECTION(pnp_cs);
++static struct list removals = LIST_INIT(removals);
++
++/* Wine's own drivers don't need this */
++static BOOL has_native_driver( DEVICE_OBJECT *device )
++{
++    DEVICE_RELATIONS *children = get_wine_device( device )->children;
++    DEVICE_OBJECT *attached;
++    ULONG i;
++
++    for (attached = device; attached; attached = attached->AttachedDevice)
++        if (!is_builtin_driver( attached->DriverObject )) return TRUE;
++    if (children)
++        for (i = 0; i < children->Count; i++) if (has_native_driver( children->Objects[i] )) return TRUE;
++    return FALSE;
++}
++
++static BOOL uses_driver( DEVICE_OBJECT *device, DRIVER_OBJECT *driver )
++{
++    DEVICE_RELATIONS *children = get_wine_device( device )->children;
++    DEVICE_OBJECT *attached;
++    ULONG i;
++
++    for (attached = device; attached; attached = attached->AttachedDevice)
++        if (attached->DriverObject == driver) return TRUE;
++    if (children)
++        for (i = 0; i < children->Count; i++) if (uses_driver( children->Objects[i], driver )) return TRUE;
++    return FALSE;
++}
++
++/* no file can be opened from now on */
++static void set_removed( DEVICE_OBJECT *device )
++{
++    DEVICE_RELATIONS *children = get_wine_device( device )->children;
++    DEVICE_OBJECT *attached;
++    ULONG i;
++
++    if (children)
++        for (i = 0; i < children->Count; i++) set_removed( children->Objects[i] );
++    for (attached = device; attached; attached = attached->AttachedDevice)
++        InterlockedExchange( &get_wine_device( attached )->removed, TRUE );
++    disable_interfaces( device );
++}
++
++/* must be called with pnp_cs held */
++static BOOL is_in_use( DEVICE_OBJECT *device )
++{
++    DEVICE_RELATIONS *children = get_wine_device( device )->children;
++    DEVICE_OBJECT *attached;
++    struct removal *removal;
++    ULONG i;
++
++    for (attached = device; attached; attached = attached->AttachedDevice)
++        if (ReadAcquire( &attached->ReferenceCount )) return TRUE;
++    if (children)
++        for (i = 0; i < children->Count; i++) if (is_in_use( children->Objects[i] )) return TRUE;
++    /* children that have vanished before */
++    LIST_FOR_EACH_ENTRY( removal, &removals, struct removal, entry )
++        if (get_wine_device( removal->device )->parent == device) return TRUE;
++    return FALSE;
++}
++
++/* If there is a driver, it is about to be unloaded, and its devices cannot wait. */
++static void run_removals( DRIVER_OBJECT *driver )
++{
++    struct removal *removal, *found;
++
++    for (;;)
++    {
++        found = NULL;
++        EnterCriticalSection( &pnp_cs );
++        LIST_FOR_EACH_ENTRY( removal, &removals, struct removal, entry )
++        {
++            if (removal->running) continue;
++            if (driver ? !uses_driver( removal->device, driver ) : is_in_use( removal->device )) continue;
++            found = removal;
++            found->running = TRUE;
++            break;
++        }
++        LeaveCriticalSection( &pnp_cs );
++        if (!found) return;
++
++        send_remove_device_irp( found->device, IRP_MN_REMOVE_DEVICE );
++        if (found->failed) release_children( found->device );
++
++        EnterCriticalSection( &pnp_cs );
++        list_remove( &found->entry );
++        LeaveCriticalSection( &pnp_cs );
++        ObDereferenceObject( found->device );
++        free( found );
++    }
++}
++
++static void finish_removal( DEVICE_OBJECT *device, BOOL failed, BOOL force )
++{
++    struct removal *removal;
++
++    if (!force && has_native_driver( device ) && (removal = calloc( 1, sizeof(*removal) )))
++    {
++        ObReferenceObject( device );
++        removal->device = device;
++        removal->failed = failed;
++        set_removed( device );
++        EnterCriticalSection( &pnp_cs );
++        list_add_tail( &removals, &removal->entry );
++        LeaveCriticalSection( &pnp_cs );
++        run_removals( NULL );
++        return;
++    }
++    send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
++    if (failed) release_children( device );
++}
++
++/* a device that has failed before is gone now */
++static BOOL is_being_removed( DEVICE_OBJECT *device )
++{
++    struct removal *removal;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &pnp_cs );
++    LIST_FOR_EACH_ENTRY( removal, &removals, struct removal, entry )
++    {
++        if (removal->device != device || removal->running) continue;
++        removal->failed = FALSE;
++        ret = TRUE;
++        break;
++    }
++    LeaveCriticalSection( &pnp_cs );
++    return ret;
++}
++
++static void remove_device( DEVICE_OBJECT *device, BOOL force )
+ {
+     struct wine_device *wine_device = get_wine_device( device );
+ 
+@@ -696,8 +874,9 @@ static void remove_device( DEVICE_OBJECT *device )
+     }
+     remove_from_device_tree( device );
+ 
++    if (is_being_removed( device )) return;
+     send_remove_device_irp( device, IRP_MN_SURPRISE_REMOVAL );
+-    send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
++    finish_removal( device, FALSE, force );
+ }
+ 
+ static BOOL device_in_list( const DEVICE_RELATIONS *list, const DEVICE_OBJECT *device )
+@@ -724,6 +903,7 @@ static void update_children( DEVICE_OBJECT *parent )
+ 
+     TRACE( "(%p)\n", parent );
+ 
++    if (ReadAcquire( &wine_parent->removed )) return;
+     params.Parameters.QueryDeviceRelations.Type = BusRelations;
+     status = call_pnp_drivers( parent, &params, &info );
+     relations = (DEVICE_RELATIONS *)info;
+@@ -763,7 +943,7 @@ static void update_children( DEVICE_OBJECT *parent )
+             if (!device_in_list( relations, child ))
+             {
+                 TRACE("Removing device %p.\n", child);
+-                remove_device( child );
++                remove_device( child, FALSE );
+             }
+             ObDereferenceObject( child );
+         }
+@@ -775,8 +955,6 @@ static void update_children( DEVICE_OBJECT *parent )
+     SetupDiDestroyDeviceInfoList( set );
+ }
+ 
+-DECLARE_CRITICAL_SECTION(pnp_cs);
+-
+ /* Drivers can say from any thread that the children have changed, also while they are being looked at:
+  * that must not make two of them for the same child. */
+ static void handle_bus_relations( DEVICE_OBJECT *parent )
+@@ -861,6 +1039,17 @@ static void queue_pnp_work( void (*func)( DEVICE_OBJECT * ), DEVICE_OBJECT *devi
+     WakeConditionVariable( &pnp_work_cv );
+ }
+ 
++static void do_run_removals( DEVICE_OBJECT *device )
++{
++    run_removals( NULL );
++}
++
++/* the last program has closed a device that is being removed */
++void continue_device_removal( DEVICE_OBJECT *device )
++{
++    queue_pnp_work( do_run_removals, device );
++}
++
+ /***********************************************************************
+  *           IoInvalidateDeviceRelations (NTOSKRNL.EXE.@)
+  */
+@@ -898,6 +1087,7 @@ static void eject_device( DEVICE_OBJECT *device )
+     DEVICE_OBJECT *parent = wine_device->parent;
+     DEVICE_RELATIONS *children;
+     NTSTATUS status;
++    BOOL in_use;
+     ULONG i;
+ 
+     if (!parent || !(children = get_wine_device( parent )->children)) return;
+@@ -910,6 +1100,15 @@ static void eject_device( DEVICE_OBJECT *device )
+         send_pnp_irp( device, IRP_MN_CANCEL_REMOVE_DEVICE );
+         return;
+     }
++    EnterCriticalSection( &pnp_cs );
++    in_use = is_in_use( device );
++    LeaveCriticalSection( &pnp_cs );
++    if (in_use)
++    {
++        TRACE( "%p is still open.\n", device );
++        send_pnp_irp( device, IRP_MN_CANCEL_REMOVE_DEVICE );
++        return;
++    }
+     children->Objects[i] = children->Objects[--children->Count];
+     send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
+     send_pnp_irp( device, IRP_MN_EJECT );
+@@ -1198,7 +1397,6 @@ NTSTATUS WINAPI IoSetDeviceInterfacePropertyData( UNICODE_STRING *name, const DE
+ {
+     SP_DEVICE_INTERFACE_DATA iface_data = {0};
+     WCHAR device_path[MAX_PATH];
+-    struct wine_rb_entry *entry;
+     DWORD err = ERROR_SUCCESS;
+     HDEVINFO set;
+ 
+@@ -1207,8 +1405,7 @@ NTSTATUS WINAPI IoSetDeviceInterfacePropertyData( UNICODE_STRING *name, const DE
+ 
+     if (lcid != LOCALE_NEUTRAL) FIXME( "only LOCALE_NEUTRAL is supported\n" );
+ 
+-    if (!(entry = wine_rb_get( &device_interfaces, name )))
+-        return STATUS_OBJECT_NAME_NOT_FOUND;
++    if (!find_interface( name )) return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+     swprintf( device_path, ARRAY_SIZE( device_path ), L"\\\\%s", &name->Buffer[2] );
+ 
+@@ -1264,15 +1461,13 @@ NTSTATUS WINAPI IoGetDeviceInterfacePropertyData( UNICODE_STRING *name, const DE
+ {
+     SP_DEVICE_INTERFACE_DATA iface_data = {0};
+     WCHAR device_path[MAX_PATH];
+-    struct wine_rb_entry *entry;
+     DWORD err = ERROR_SUCCESS;
+     HDEVINFO set;
+ 
+     TRACE( "name %s, key %s, lcid %#lx, flags %#lx, size %lu, buf %p, required %p, type %p\n",
+            debugstr_us( name ), debugstr_propkey( key ), lcid, flags, size, buf, required, type );
+ 
+-    if (!(entry = wine_rb_get( &device_interfaces, name )))
+-        return STATUS_OBJECT_NAME_NOT_FOUND;
++    if (!find_interface( name )) return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+     swprintf( device_path, ARRAY_SIZE( device_path ), L"\\\\%s", &name->Buffer[2] );
+ 
+@@ -1335,7 +1530,6 @@ NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable
+     struct device_interface *iface;
+     HANDLE iface_key, control_key;
+     OBJECT_ATTRIBUTES attr = {0};
+-    struct wine_rb_entry *entry;
+     UNICODE_STRING control = RTL_CONSTANT_STRING( L"Control" );
+     UNICODE_STRING linked = RTL_CONSTANT_STRING( L"Linked" );
+     WCHAR *path, *refstr, *p;
+@@ -1346,12 +1540,9 @@ NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable
+ 
+     TRACE("device %s, enable %u.\n", debugstr_us(name), enable);
+ 
+-    entry = wine_rb_get( &device_interfaces, name );
+-    if (!entry)
++    if (!(iface = find_interface( name )))
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+-    iface = WINE_RB_ENTRY_VALUE( entry, struct device_interface, entry );
+-
+     if (!enable && !iface->enabled)
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+@@ -1487,7 +1678,6 @@ NTSTATUS WINAPI IoRegisterDeviceInterface(DEVICE_OBJECT *device, const GUID *cla
+     NTSTATUS status = STATUS_SUCCESS;
+     UNICODE_STRING device_path;
+     struct device_interface *iface;
+-    struct wine_rb_entry *entry;
+     HDEVINFO set;
+     WCHAR *p;
+ 
+@@ -1536,10 +1726,8 @@ NTSTATUS WINAPI IoRegisterDeviceInterface(DEVICE_OBJECT *device, const GUID *cla
+ 
+     TRACE("Returning path %s.\n", debugstr_us(&device_path));
+ 
+-    entry = wine_rb_get( &device_interfaces, &device_path );
+-    if (entry)
++    if ((iface = find_interface( &device_path )))
+     {
+-        iface = WINE_RB_ENTRY_VALUE( entry, struct device_interface, entry );
+         if (iface->enabled)
+             ERR("Device interface %s is still enabled.\n", debugstr_us(&iface->symbolic_link));
+     }
+@@ -1547,8 +1735,10 @@ NTSTATUS WINAPI IoRegisterDeviceInterface(DEVICE_OBJECT *device, const GUID *cla
+     {
+         iface = calloc( 1, sizeof(struct device_interface) );
+         RtlDuplicateUnicodeString( 1, &device_path, &iface->symbolic_link );
++        EnterCriticalSection( &interfaces_cs );
+         if (wine_rb_put( &device_interfaces, &iface->symbolic_link, &iface->entry ))
+             ERR("Failed to insert interface %s into tree.\n", debugstr_us(&iface->symbolic_link));
++        LeaveCriticalSection( &interfaces_cs );
+     }
+ 
+     iface->device = device;
+@@ -1905,7 +2095,8 @@ void pnp_manager_stop_driver( struct wine_driver *driver )
+     struct root_pnp_device *device, *next;
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( device, next, &driver->root_pnp_devices, struct root_pnp_device, entry )
+-        remove_device( device->device );
++        remove_device( device->device, TRUE );
++    run_removals( &driver->driver_obj );
+ }
+ 
+ void pnp_manager_stop(void)
+@@ -1985,7 +2176,10 @@ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name )
+     LIST_FOR_EACH_ENTRY_SAFE( pnp_device, next, &driver->root_pnp_devices, struct root_pnp_device, entry )
+     {
+         TRACE("Removing device %s.\n", debugstr_w(pnp_device->id));
+-        remove_device( pnp_device->device );
++        /* it can be enabled again before the removal is finished */
++        list_remove( &pnp_device->entry );
++        list_init( &pnp_device->entry );
++        remove_device( pnp_device->device, FALSE );
+     }
+ 
+     list_move_head( &driver->root_pnp_devices, &new_list );
+diff --git a/dlls/ntoskrnl.exe/tests/driver_pnp.c b/dlls/ntoskrnl.exe/tests/driver_pnp.c
+index 89ff9d5..cd1fa52 100644
+--- a/dlls/ntoskrnl.exe/tests/driver_pnp.c
++++ b/dlls/ntoskrnl.exe/tests/driver_pnp.c
+@@ -353,7 +353,7 @@ static NTSTATUS pdo_pnp(DEVICE_OBJECT *device_obj, IRP *irp)
+         case IRP_MN_REMOVE_DEVICE:
+             /* should've been checked and reset by IOCTL_WINETEST_CHILD_CHECK_REMOVED */
+             ok(remove_device_count == 0, "expected no IRP_MN_REMOVE_DEVICE\n");
+-            todo_wine ok(surprise_removal_count == 0, "expected no IRP_MN_SURPRISE_REMOVAL\n");
++            ok(surprise_removal_count == 0, "expected no IRP_MN_SURPRISE_REMOVAL\n");
+             ok(query_remove_device_count == 0, "expected no IRP_MN_QUERY_REMOVE_DEVICE\n");
+             ok(cancel_remove_device_count == 0, "expected no IRP_MN_CANCEL_REMOVE_DEVICE\n");
+ 
+diff --git a/dlls/ntoskrnl.exe/tests/ntoskrnl.c b/dlls/ntoskrnl.exe/tests/ntoskrnl.c
+index 11db0d6..80da6df 100644
+--- a/dlls/ntoskrnl.exe/tests/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/tests/ntoskrnl.c
+@@ -2266,10 +2266,10 @@ static void test_pnp_devices(void)
+     }
+ 
+     ret = DeviceIoControl(child, IOCTL_WINETEST_CHILD_CHECK_REMOVED, NULL, 0, NULL, 0, &size, NULL);
+-    todo_wine ok(ret, "got error %lu\n", GetLastError());
++    ok(ret, "got error %lu\n", GetLastError());
+ 
+     ret = NtOpenFile(&tmp, SYNCHRONIZE, &attr, &io, 0, FILE_SYNCHRONOUS_IO_NONALERT);
+-    todo_wine ok(ret == STATUS_NO_SUCH_DEVICE, "got %#x\n", ret);
++    ok(ret == STATUS_NO_SUCH_DEVICE, "got %#x\n", ret);
+ 
+     ret = GetOverlappedResult(child, &ovl, &size, TRUE);
+     ok(!ret, "unexpected success.\n");
+-- 
+2.43.0
+

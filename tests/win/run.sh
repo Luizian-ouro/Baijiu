@@ -44,7 +44,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp syscalls win7 driver wdf filter hardware d3d8 d3d9 d3d11 d3d12}
+tests=${*:-exec console sync iocp syscalls win7 driver registry wdf filter hardware d3d8 d3d9 d3d11 d3d12}
 for t in $tests; do
 	case $t in
 	exec)
@@ -68,6 +68,12 @@ for t in $tests; do
 		;;
 	syscalls)
 		check syscalls64 0 "0 failures" "$bin/syscalls64.exe" ${STOCK:-int80}
+		;;
+	registry)
+		check registry64 0 "0 failures" "$bin/registry64.exe"
+		check registry32 0 "0 failures" "$bin/registry32.exe"
+		check "registry32 with a 64-bit driver" 0 "0 failures" "$bin/registry32.exe" 64
+		check "registry64 with a 32-bit driver" 0 "0 failures" "$bin/registry64.exe" 32
 		;;
 	wdf)
 		# needs the driver framework, scripts/build-kmdf.sh

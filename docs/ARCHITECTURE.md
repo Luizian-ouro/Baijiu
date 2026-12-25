@@ -149,7 +149,10 @@ follows Windows closely where devices are concerned:
 * a new device is asked for its IDs, capabilities, texts, resources and bus before its drivers
   are loaded, and the drivers for their opinion on the resources, then for the state of the
   device and the devices behind it, in the order in which Windows does,
-* a driver can say later on that its device has failed, and it is removed.
+* a driver can say later on that its device has failed, and it is removed,
+* a driver hears at once that a device is gone, and programs do, but it is only asked to forget the
+  device (`IRP_MN_REMOVE_DEVICE`) when no program has it open any more, and nobody can open it until
+  then.
 
 ### The stack of a device
 
@@ -202,6 +205,37 @@ What differs from Windows:
   that waited for the filter, would never end.
 * File locks, oplocks and notifications about directories that filters handle themselves
   (`FltProcessFileLock()`, `FltOplockFsctrl()` and their relatives) are missing.
+* A program that closes a file doesn't wait for the filters. They hear about it a little later, still
+  in the context of the thread that had opened the file.
+
+### Registry callbacks (`CmRegisterCallbackEx()`)
+
+The registry lives in `wineserver`, which can't call a driver either, so `ntdll` asks here, too: before
+and after the operation, with the parameters, in the context of the program. A mask in the shared
+memory has one bit for each driver process that has callbacks. Without any, that is all that is looked
+at.
+
+A callback can refuse an operation, do it itself, change its result, and attach its own context to a
+key. What it does in the registry itself is only reported to callbacks with a lower altitude. If the
+first callback lets an operation pass and the second refuses it, the first hears about the result and
+the second doesn't, as on Windows.
+
+What differs from Windows:
+
+* `NtQueryMultipleValueKey()`, asking for the name of a key, replacing and restoring keys, and
+  transactions are not reported.
+* What drivers do in the registry is only seen by callbacks in the same process.
+* If a program ends without closing its keys, callbacks get their contexts back, but are not told that
+  the keys are closed. The copy of a handle counts as a key of its own.
+* 32-bit callbacks don't see operations of 64-bit programs that have their data beyond 4 GB.
+
+### Loading drivers without a service
+
+Many tools that bring a driver along write its registry key themselves and call `NtLoadDriver()`.
+`ntdll` checks that the program has the privilege to do so (`SeLoadDriverPrivilege`, which has to be
+enabled first) and passes the name of the key on to `services.exe`, because that is where it is decided
+which process a driver runs in. The driver becomes an entry in the list of services only when somebody
+creates a service with its name.
 
 ### Devices on a USB of their own (`hidusb.sys`, `xusb22.sys`)
 

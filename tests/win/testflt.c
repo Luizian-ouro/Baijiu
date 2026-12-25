@@ -630,6 +630,8 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_other(FLT_CALLBACK_DATA *data, const 
 	*context = NULL;
 	if (!name)
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+	if (data->Iopb->MajorFunction != IRP_MJ_CLOSE)
+		CHECK(PsGetCurrentProcessId() == client_pid);
 	log_op(data, objs, 0, &name->Name, NULL);
 	FltReleaseFileNameInformation(name);
 	return data->Iopb->MajorFunction == IRP_MJ_CLOSE ? FLT_PREOP_SUCCESS_NO_CALLBACK : FLT_PREOP_SUCCESS_WITH_CALLBACK;

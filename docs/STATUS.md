@@ -20,6 +20,7 @@ without a graphics card and without hardware virtualization, so:
 | Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, and ViGEmBus 1.22 (64-bit), on 7.0 |
 | Plug and play drivers, installing drivers | works for devices without hardware | own bus driver with devices behind it, installed from `.inf` files, and ViGEmBus with its own installer, on 7.0 |
 | File system filters (minifilters) | work, except for mapped files | own filter, 32-bit and 64-bit, on 7.0; Microsoft's samples (passThrough, minispy, scanner, simrep and others), without the module |
+| Registry callbacks of drivers | work | own driver, 32-bit and 64-bit, on 7.0; Microsoft's sample (regfltr) except for transactions, without the module |
 | Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine** |
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
 | Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
@@ -41,6 +42,10 @@ HidHide 1.5, which hides controllers from programs, installs with its own setup 
 the controllers of ViGEmBus from HID, XInput and DirectInput, except for the programs on its list.
 A restart of LSW (`lsw kill`) takes the place of the reboot that it asks for.
 
+Process Monitor 4 records what programs do with files, the registry, processes and threads, and
+Process Explorer 17 shows its list of processes. Both load their own driver. Process Monitor shows no
+network activity, because Wine has no event tracing. They have been run without the module so far.
+
 The setup programs of the Visual C++ 2015-2022 runtime, 32-bit and 64-bit, run to the end.
 
 ## Wine's conformance tests
@@ -51,7 +56,7 @@ are to be repeated on a faster machine: `ntdll:exception` on x86-64 and i386, wh
 depends on timing or runs out of time, and `kernel32:sync` on i386. Not run yet: the
 process and mailslot tests of `kernel32`, `kernelbase`, `ws2_32`.
 
-Wine's driver test (`ntoskrnl.exe:ntoskrnl`, x86-64) has no failures with LSW, and 14
+Wine's driver test (`ntoskrnl.exe:ntoskrnl`, x86-64) has no failures with LSW, and 17
 checks that are marked as known failures of Wine now succeed. With the same Wine without
 these changes 22 fail, most of them because listing the devices that have an interface
 deleted those that had none in use. The tests for game controllers and other HID devices
@@ -60,7 +65,8 @@ failures either.
 
 With a filter on every file operation (Microsoft's minispy and swapBuffers for 64-bit,
 passThrough for 32-bit), `ntdll:file`, `ntdll:directory` and `kernel32:file` have no failures that
-they don't have without one.
+they don't have without one. The same is true for `ntdll:reg` and `advapi32:registry` with two
+registry callbacks.
 
 The tests for the device tree in `cfgmgr32:cfgmgr32` are new and have not been run on Windows.
 

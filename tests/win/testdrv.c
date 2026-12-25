@@ -1108,7 +1108,16 @@ static void NTAPI unload(DRIVER_OBJECT *driver)
 
 NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
 {
+	RTL_QUERY_REGISTRY_TABLE query[2] = { { 0 } };
+	ULONG fail = 0;
 	NTSTATUS status;
+
+	query[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+	query[0].Name = (WCHAR *)L"Fail";
+	query[0].EntryContext = &fail;
+	RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, registry->Buffer, query, NULL, NULL);
+	if (fail)
+		return fail;
 
 	RtlInitUnicodeString(&device_name, L"\\Device\\LswTest");
 	RtlInitUnicodeString(&link_name, L"\\DosDevices\\LswTest");

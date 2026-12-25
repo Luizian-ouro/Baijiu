@@ -109,6 +109,22 @@ static struct entry *find(int major, int post, const WCHAR *name)
 	return find_nth(major, post, name, 0);
 }
 
+/* the driver hears about a closed file a little later */
+static struct entry *wait_for(int major, const WCHAR *name)
+{
+	struct entry *entry;
+	DWORD size, i;
+
+	for (i = 0; !(entry = find(major, 0, name)) && i < 200 && entry_count < sizeof(entries) / sizeof(entries[0]); i++) {
+		Sleep(10);
+		size = 0;
+		if (command(CMD_LOG, entries + entry_count, sizeof(entries) - entry_count * sizeof(entries[0]), &size))
+			break;
+		entry_count += size / sizeof(entries[0]);
+	}
+	return entry;
+}
+
 static void print_log(void)
 {
 	DWORD i;
@@ -331,19 +347,19 @@ static void test_operations(void)
 		CHECK(e->length >> 24 == 5 /* FILE_OVERWRITE_IF */, "%lx", e->length);
 	}
 	CHECK((e = find(CREATE, 1, NULL)) && e->status == 0 && e->information == 2 /* FILE_CREATED */);
-	CHECK((e = find(CLEANUP, 0, L"plain.txt")) != NULL);
-	CHECK((f = find(CLOSE, 0, L"plain.txt")) != NULL && f > e);
+	CHECK((e = wait_for(CLEANUP, L"plain.txt")) != NULL);
+	CHECK((f = wait_for(CLOSE, L"plain.txt")) != NULL && f > e);
 
 	/* no cleanup as long as there's another handle */
 	handle = open_file("plain.txt", GENERIC_READ, OPEN_EXISTING, 0);
 	CHECK(DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &second, 0, FALSE, DUPLICATE_SAME_ACCESS));
 	clear_log();
 	CloseHandle(handle);
+	Sleep(100);
 	get_log();
 	CHECK(!find(CLEANUP, 0, L"plain.txt"));
 	CloseHandle(second);
-	get_log();
-	CHECK(find(CLEANUP, 0, L"plain.txt") != NULL);
+	CHECK(wait_for(CLEANUP, L"plain.txt") != NULL);
 
 	/* a file that isn't there */
 	clear_log();
@@ -671,7 +687,7 @@ static void test_rename(void)
 		CHECK((e = find(SET_INFO, 0, L"plain.txt")) && !wcsicmp(e->target, L"moved.txt") && e > &entries[i]);
 		CHECK((e = find(SET_INFO, 1, NULL)) && e->status == 0);
 		/* the handle that was used has the new name */
-		CHECK(find(CLEANUP, 0, L"moved.txt") != NULL);
+		CHECK(wait_for(CLEANUP, L"moved.txt") != NULL);
 	}
 
 	clear_log();

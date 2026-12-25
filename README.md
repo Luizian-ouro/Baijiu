@@ -99,7 +99,8 @@ HidHide can hide controllers from them.
 File system filters (minifilters), which security software, encryption and monitoring programs
 install, are asked about what Windows programs do with files, and can refuse, change or redirect
 it. They don't see what Linux programs do, and don't protect files from them. `fltmc` loads,
-lists and unloads them, as on Windows.
+lists and unloads them, as on Windows. In the same way, drivers can watch and control what
+programs do with the registry. Process Monitor, for example, uses both to show what a program does.
 
 By default drivers do not reach any hardware except USB and HID devices, which Proton
 supports. Tools for monitoring, tuning and flashing need more than that, and the
