@@ -6,6 +6,7 @@ bin=$top/build/tests
 status=0
 insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" "$@" || exit 1
 "$bin/lsw_test" || status=1
+"$bin/lsw_fuzz" "${FUZZ:-10}" || status=1
 # the stock ntsync tests, against our device
 if [ -e /dev/ntsync ]; then
 	mount --bind /dev/lsw /dev/ntsync || status=1

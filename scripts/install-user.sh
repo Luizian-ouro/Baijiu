@@ -5,6 +5,15 @@ set -e
 . "$(dirname "$0")/versions.sh"
 root=$DESTDIR$PREFIX
 
+# The directory has to be ours alone, because uninstall.sh removes it.
+marker=$root/.lsw-install
+if [ ! -f "$marker" ] && [ -d "$root" ] && [ -n "$(ls -A "$root")" ]; then
+	echo "$root exists and was not made by this script; set LSW_ROOT to another directory" >&2
+	exit 1
+fi
+mkdir -p "$root"
+cp "$top/VERSION" "$marker"
+
 # STRIP=1 leaves the debugging information out
 make -C "$OBJ/wine" install-lib DESTDIR="$DESTDIR" ${STRIP:+INSTALL_PROGRAM_FLAGS=-s} >/dev/null
 

@@ -156,7 +156,7 @@ struct lsw_port_remove_args {
 	__u64 timeout;		/* as in lsw_wait_args */
 	__u64 packets;		/* struct lsw_packet[max] */
 	__u32 max;
-	__u32 count;		/* out */
+	__u32 count;		/* out: may be less than there are */
 	__u32 flags;		/* LSW_WAIT_REALTIME */
 	__u32 alert;
 	__u32 alerted;		/* out: woken by the alert event */

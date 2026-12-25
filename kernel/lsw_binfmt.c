@@ -11,6 +11,7 @@
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/module.h>
+#include <linux/string.h>
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 #include <linux/unaligned.h>
@@ -124,6 +125,7 @@ static int lsw_load_binary(struct linux_binprm *bprm)
 	kernel_param_lock(THIS_MODULE);
 	strscpy(path, loader, sizeof(path));
 	kernel_param_unlock(THIS_MODULE);
+	path[strcspn(path, "\n")] = 0;		/* echo path > .../loader */
 
 	/*
 	 * Look for the loader before touching bprm: if it does not exist in

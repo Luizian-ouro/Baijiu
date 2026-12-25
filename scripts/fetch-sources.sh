@@ -2,6 +2,7 @@
 # Check out Proton's Wine, DXVK and vkd3d-proton at the versions LSW is tested
 # with, and apply our patches to Wine.
 set -e
+force=$1
 . "$(dirname "$0")/versions.sh"
 
 checkout() {	# name url rev
@@ -37,13 +38,21 @@ done
 
 checkout wine "$WINE_URL" "$WINE_REV"
 cd "$SRC/wine"
-if [ -n "$(git status --porcelain --untracked-files=no)" ] && [ "$1" != -f ]; then
-	echo "$SRC/wine has local changes, not touching it" >&2
-	exit 1
+# refs/lsw/fetched is what this script left behind the last time
+if [ -n "$(git status --porcelain --untracked-files=no)" ] ||
+   { git rev-parse -q --verify refs/heads/lsw >/dev/null &&
+     [ "$(git rev-parse lsw)" != "$(git rev-parse -q --verify refs/lsw/fetched)" ]; }; then
+	if [ "$force" != -f ]; then
+		echo "$SRC/wine has local changes or commits; use -f to discard them" >&2
+		exit 1
+	fi
 fi
-git checkout -q -B lsw "$WINE_REV"
+git checkout -q -f -B lsw "$WINE_REV"
 git -c user.name=lsw -c user.email=lsw@localhost am -q "$top"/patches/wine/*.patch
 cmp include/wine/lsw.h "$top/include/uapi/lsw.h"
 cmp include/wine/lsw_fast.h "$top/lib/lsw_fast.h"
 "$top/scripts/update-vkd3d.sh" "$SRC/wine"
 ./autogen.sh	# files that Wine generates and Proton does not commit
+git add -A
+git -c user.name=lsw -c user.email=lsw@localhost commit -q -m "generated files"
+git update-ref refs/lsw/fetched HEAD

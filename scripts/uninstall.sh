@@ -1,5 +1,5 @@
 #!/bin/sh
-# Undo install-module.sh and build-wine.sh.  Prefixes, with the programs
+# Undo install-module.sh and install-user.sh.  Prefixes, with the programs
 # installed in them, stay.
 set -e
 . "$(dirname "$0")/versions.sh"
@@ -15,7 +15,8 @@ rm -f /usr/bin/lsw /usr/lib/modules-load.d/lsw.conf /usr/share/applications/lsw.
 if [ -d "/usr/src/lsw-$version" ]; then
 	rm -r "/usr/src/lsw-$version"
 fi
-if [ -x "$PREFIX/bin/wineserver" ]; then
-	rm -r "$PREFIX/bin" "$PREFIX/lib/wine" "$PREFIX/share/wine"
-	rmdir "$PREFIX/lib" "$PREFIX/share" "$PREFIX" 2>/dev/null || true
+# only what install-user.sh made, which is never a directory shared with others
+if [ -f "$PREFIX/.lsw-install" ]; then
+	rm -r "$PREFIX/bin" "$PREFIX/lib" "$PREFIX/share" "$PREFIX/.lsw-install"
+	rmdir "$PREFIX" 2>/dev/null || echo "$PREFIX has other files, keeping those" >&2
 fi

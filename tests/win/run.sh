@@ -37,6 +37,24 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
+# Wine gives the desktop 10 seconds to appear, which is not enough for an
+# emulated CPU; have it there before the tests that need it, and keep it.
+desktop() {
+	local i notepad
+	[ "$DISPLAY" ] && [ -z "$desktop" ] || return
+	desktop=1
+	for ((i = 0; i < 300; i++)); do
+		# it ends at once if there is no desktop yet
+		if ! kill -0 "$notepad" 2>/dev/null; then
+			"$top/build/tools/lsw" wine notepad >/dev/null 2>&1 &
+			notepad=$!
+		fi
+		xwininfo -root -tree 2>/dev/null | grep -qi notepad && return
+		sleep 1
+	done
+	echo "no desktop"
+}
+
 tests=${*:-exec sync iocp syscalls win7 d3d11 d3d12}
 for t in $tests; do
 	case $t in
@@ -52,6 +70,7 @@ for t in $tests; do
 		check syscalls64 0 "0 failures" "$bin/syscalls64.exe" ${STOCK:-int80}
 		;;
 	*)
+		[[ $t == d3d* ]] && desktop
 		for a in 64 32; do
 			check $t$a 0 "0 failures" "$bin/$t$a.exe"
 		done

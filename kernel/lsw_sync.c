@@ -846,6 +846,8 @@ long lsw_ntsync_wait(struct lsw_inst *inst, void __user *argp, bool all)
 	return ret;
 }
 
+#define LSW_MAX_BATCH 1024u
+
 static long port_remove(struct lsw_obj *port, void __user *argp)
 {
 	struct lsw_port_remove_args __user *uargs = argp;
@@ -890,10 +892,13 @@ static long port_remove(struct lsw_obj *port, void __user *argp)
 	if (w.msg) {
 		list_add_tail(&w.msg->node, &msgs);
 
-		/* The rest of a batch is whatever is there right now. */
+		/*
+		 * The rest of a batch is whatever is there right now, up to
+		 * what is reasonable to do with a spinlock held.
+		 */
 		if (args.max > 1) {
 			bool all = obj_lock(port);
-			u32 want = args.max - 1;
+			u32 want = min(args.max, LSW_MAX_BATCH) - 1;
 
 			while (want-- && port->count) {
 				list_move_tail(port->msgs.next, &msgs);
@@ -1036,8 +1041,10 @@ static void free_obj(struct lsw_obj *obj)
 {
 	struct lsw_msg *msg, *next;
 
-	list_for_each_entry_safe(msg, next, &obj->msgs, node)
+	list_for_each_entry_safe(msg, next, &obj->msgs, node) {
 		kmem_cache_free(lsw_msg_cache, msg);
+		cond_resched();
+	}
 	lsw_slot_free(obj->inst, obj);
 	lsw_inst_put(obj->inst);
 	kmem_cache_free(lsw_obj_cache, obj);
