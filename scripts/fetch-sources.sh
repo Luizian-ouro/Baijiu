@@ -52,6 +52,7 @@ fi
 git checkout -q -f -B lsw "$WINE_REV"
 git -c user.name=lsw -c user.email=lsw@localhost am -q "$top"/patches/wine/*.patch
 cmp include/wine/lsw.h "$top/include/uapi/lsw.h"
+cmp include/wine/lsw_hw.h "$top/include/uapi/lsw_hw.h"
 cmp include/wine/lsw_fast.h "$top/lib/lsw_fast.h"
 "$top/scripts/update-vkd3d.sh" "$SRC/wine"
 ./autogen.sh	# files that Wine generates and Proton does not commit

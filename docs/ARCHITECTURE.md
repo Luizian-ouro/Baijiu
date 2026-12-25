@@ -121,10 +121,30 @@ them. LSW adds:
   sense for threads that the Linux scheduler can preempt at any time.
 * **Privileged instructions** are emulated if they have a meaning here, such as reading
   `cr8`, the interrupt level.
+* **Hardware.** `in`, `out`, `rdmsr`, `wrmsr`, `HalGetBusData()` and `MmMapIoSpace()` go to
+  `/dev/lsw-hw`, a device of `lsw.ko` that only exists if the administrator has asked for it
+  (`hw=sensors` or `hw=full`). Without it, port reads return all ones, as if there was
+  nothing at that port, MSRs read as zero, writes are dropped, and mapping fails.
 
 Why not in the Linux kernel? Windows drivers are written for one kernel with its own
 memory layout, scheduler and structures. A bug in one would crash Linux, and any program
 could load one and own the machine.
+
+### `/dev/lsw-hw`
+
+The interface (`include/uapi/lsw_hw.h`) has one operation for ports, PCI configuration space
+and MSRs, and `mmap()` for device memory. What the module refuses at every level:
+
+* RAM, persistent memory, and the registers of interrupt controllers, IOMMUs and the HPET,
+* writes to MSRs that decide where the kernel is entered and what it may execute, to the
+  interrupt controllers, the timer, the DMA controllers and the reset port,
+* **devices that do DMA** (bus masters), and turning that on. Drivers are given made-up
+  physical addresses for their memory. A device that was told to write there would write to
+  the memory of somebody else.
+
+The index registers of the PCI and CMOS ports (`0xcf8`, `0x70`) exist once per open file, so
+that a driver and the kernel, or two drivers, do not disturb each other between selecting a
+register and using it. MSR writes taint the kernel, and kernel lockdown applies.
 
 ## Direct3D
 

@@ -30,6 +30,8 @@ test-programs:
 check: module tools test-programs
 	tests/launcher.sh
 	tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
+	QEMU_ARGS="-machine q35 -device intel-iommu" \
+		tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
 	tests/qemu/run.sh -k $(KVER) -t 1800 -- tests/win/run.sh
 
 .PHONY: all fetch module tools wine d3d install uninstall test-programs check

@@ -3,7 +3,8 @@
  * Install and start a kernel driver, testdrv.sys, and check from outside what
  * it does.
  *
- *	driver.exe [driver [hardware]]
+ *	driver.exe [driver]
+ *	driver.exe --hardware off|sensors|full
  */
 #include "wintest.h"
 #include <winioctl.h>
@@ -329,6 +330,105 @@ static void test_unload(void)
 	CHECK(CreateFileA("\\\\.\\LswTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE);
 }
 
+static ULONG hardware(enum hardware_op op, ULONGLONG address, ULONG size, ULONGLONG *value)
+{
+	struct hardware hw = { .op = op, .size = size, .address = address, .value = value ? *value : 0 };
+	DWORD n;
+
+	CHECK(ioctl(IOCTL_HARDWARE, &hw, sizeof(hw), &hw, sizeof(hw), &n) && n == sizeof(hw));
+	if (value)
+		*value = hw.value;
+	return hw.status;
+}
+
+static ULONGLONG hw_read(enum hardware_op op, ULONGLONG address, ULONG size)
+{
+	ULONGLONG value = 0;
+
+	CHECK(!hardware(op, address, size, &value));
+	return value;
+}
+
+static void hw_write(enum hardware_op op, ULONGLONG address, ULONG size, ULONGLONG value)
+{
+	CHECK(!hardware(op, address, size, &value));
+}
+
+/* What drivers get to see with each of the levels of the module parameter "hw".
+ * This is for a virtual machine that has QEMU's "edu" device. */
+static const char *hw_level;
+
+static void test_hardware(void)
+{
+	int sensors = !strcmp(hw_level, "sensors"), full = !strcmp(hw_level, "full");
+	ULONGLONG v, w, bar = 0;
+	ULONG slot, edu = 0, status;
+	int i;
+
+	/* registers of the processor; without access to them they are 0 */
+	v = hw_read(HW_MSR_READ, 0x198, 8);
+	CHECK(sensors || full ? v != 0 : v == 0, "%#llx", v);
+	/* where the kernel is entered: a function of our own */
+	if (sizeof(void *) == 8)
+		CHECK(hw_read(HW_MSR_READ, 0xc0000082, 8) >> 32);
+	/* must not have an effect, or this was the last system call */
+	hw_write(HW_MSR_WRITE, 0xc0000082, 8, 0x1234);
+
+	/* the host bridge is made by Intel, and there is no slot 31, function 7 */
+	status = hardware(HW_PCI_READ, 0, 2, &v);
+	if (sensors || full) {
+		CHECK(!status && v == 0x8086, "%#llx", v);
+		CHECK(!hardware(HW_PCI_READ, 0, 4, &v) && (v & 0xffff) == 0x8086);
+		v = 0;
+		CHECK(hardware(HW_PCI_READ, 0xff << 16, 4, &v) == 0xc000000e && v == 0xffff, "%#llx", v);
+		hw_write(HW_PORT_WRITE, 0xcf8, 4, 0x80000000);
+		CHECK(hw_read(HW_PORT_READ, 0xcfc, 4) == hw_read(HW_PCI_READ, 0, 4));
+	} else {
+		CHECK(status == 0xc0000001);
+	}
+
+	/* the clock; without access there is nothing at any port */
+	hw_write(HW_PORT_WRITE, 0x70, 1, 0);
+	v = hw_read(HW_PORT_READ, 0x71, 1);
+	CHECK(v >> 8 == 0xaaaaaa, "%#llx", v);
+	v &= 0xff;
+	if (!full) {
+		CHECK(v == 0xff, "%#llx", v);
+		CHECK(hw_read(HW_PORT_READ, 0x80, 2) == 0xaaaaffff);
+		CHECK(hw_read(HW_PORT_READ, 0x80, 4) == 0xffffffff);
+		CHECK(hw_read(HW_PORT_STRING, 0x71, 1) == 0xffffffff);
+		CHECK(hardware(HW_MAP_READ, 0xf0000, 4, NULL));
+		return;
+	}
+	CHECK(v < 0x60 && (v & 0xf) < 10, "%#llx", v);
+	for (i = 0; i < 40 && (hw_read(HW_PORT_READ, 0x71, 1) & 0xff) == v; i++)
+		Sleep(100);
+	CHECK(i < 40);
+	hw_write(HW_PORT_WRITE, 0x70, 1, 0x7e);
+	v = hw_read(HW_PORT_READ, 0x71, 1);
+	hw_write(HW_PORT_WRITE, 0x71, 1, 0x5a);
+	CHECK(hw_read(HW_PORT_STRING, 0x71, 1) == 0x5a5a5a5a);
+	hw_write(HW_PORT_WRITE, 0x71, 1, v & 0xff);
+
+	/* a device with memory */
+	for (slot = 0; slot < 32 && !edu; slot++) {
+		v = 0;
+		if (!hardware(HW_PCI_READ, slot << 16, 4, &v) && v == 0x11e81234)
+			edu = slot;
+	}
+	CHECK(edu);
+	bar = hw_read(HW_PCI_READ, edu << 16 | 0x10, 4) & ~0xfull;
+	CHECK((hw_read(HW_MAP_READ, bar, 4) & 0xff) == 0xed);
+	w = 0x12345678;
+	CHECK(!hardware(HW_MAP_WRITE, bar + 4, 4, &w) && w == 0xedcba987, "%#llx", w);
+	/* no DMA, and no RAM */
+	v = hw_read(HW_PCI_READ, edu << 16 | 4, 2) | 4;
+	CHECK(hardware(HW_PCI_WRITE, edu << 16 | 4, 2, &v));
+	CHECK(hardware(HW_MAP_READ, 0x1000000, 4, NULL));
+	hw_write(HW_PCI_WRITE, edu << 16 | 0x3c, 1, 0x42);
+	CHECK(hw_read(HW_PCI_READ, edu << 16 | 0x3c, 1) == 0x42);
+}
+
 int main(int argc, char **argv)
 {
 	GetModuleFileNameA(NULL, self, sizeof(self));
@@ -339,6 +439,14 @@ int main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "--sleep")) {
 		Sleep(60000);
 		return 0;
+	}
+	if (argc > 2 && !strcmp(argv[1], "--hardware")) {
+		hw_level = argv[2];
+		if (start_driver(NULL)) {
+			RUN(test_hardware);
+			RUN(test_unload);
+		}
+		return finish("hardware");
 	}
 	if (start_driver(argc > 1 ? argv[1] : NULL)) {
 		RUN(test_self);

@@ -3,7 +3,7 @@ CFLAGS ?= -O2 -g
 CFLAGS += -Wall -Wno-unused-function -pthread
 O ?= ../../build/tests
 
-all: $(O)/lsw_test $(O)/ntsync_test $(O)/lsw_bench $(O)/lsw_fuzz
+all: $(O)/lsw_test $(O)/ntsync_test $(O)/lsw_bench $(O)/lsw_fuzz $(O)/lsw_hw_test
 
 $(O):
 	mkdir -p $@
@@ -15,6 +15,9 @@ $(O)/lsw_bench: lsw_bench.c ../../lib/lsw_client.h ../../lib/lsw_fast.h ../../in
 	$(CC) $(CFLAGS) -o $@ $<
 
 $(O)/lsw_fuzz: lsw_fuzz.c ../../lib/lsw_client.h ../../lib/lsw_fast.h ../../include/uapi/lsw.h | $(O)
+	$(CC) $(CFLAGS) -o $@ $<
+
+$(O)/lsw_hw_test: lsw_hw_test.c ../../include/uapi/lsw_hw.h | $(O)
 	$(CC) $(CFLAGS) -o $@ $<
 
 # The unmodified selftest of the mainline ntsync driver.  It has a data race the

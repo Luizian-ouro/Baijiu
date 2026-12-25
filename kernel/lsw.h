@@ -99,4 +99,8 @@ int lsw_syscall_init(void);
 void lsw_syscall_exit(void);
 bool lsw_syscall_available(void);
 
+/* lsw_hw.c */
+int lsw_hw_init(void);
+void lsw_hw_exit(void);
+
 #endif

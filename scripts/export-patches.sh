@@ -17,5 +17,6 @@ for c in $(git -C "$wine" rev-list --reverse "$WINE_REV..HEAD"); do
 	n=$((n + 1))
 done
 cmp "$wine/include/wine/lsw.h" "$top/include/uapi/lsw.h"
+cmp "$wine/include/wine/lsw_hw.h" "$top/include/uapi/lsw_hw.h"
 cmp "$wine/include/wine/lsw_fast.h" "$top/lib/lsw_fast.h"
 ls "$top/patches/wine"

@@ -88,9 +88,34 @@ it, or a program that abuses it, cannot take the machine down or take it over. I
 that process it finds the kernel functions that it expects, can use the memory of the
 programs that call it, and is told about new processes, threads, images and handles.
 
-Drivers for hardware do not work, except those for USB and HID devices that Proton
-supports: there is no access to ports, device memory, or interrupts. Neither do drivers
-that look into undocumented structures of the Windows kernel, or patch it.
+By default drivers do not reach any hardware except USB and HID devices, which Proton
+supports. Tools for monitoring, tuning and flashing need more than that, and the
+administrator can let them have it with a parameter of the module:
+
+| `hw=` | Drivers can |
+|-------|-------------|
+| `off` | do nothing; this is the default |
+| `sensors` | read the processor's clock and temperature registers and identify PCI devices |
+| `full` | use I/O ports, processor registers, PCI configuration space and device memory |
+
+```sh
+echo 'options lsw hw=sensors' | sudo tee /etc/modprobe.d/lsw.conf
+# only root can open the device, unless you say otherwise; this is for a group "lsw-hw"
+sudo groupadd -f lsw-hw && sudo usermod -aG lsw-hw "$USER"
+echo 'KERNEL=="lsw-hw", GROUP="lsw-hw", MODE="0660"' | sudo tee /etc/udev/rules.d/70-lsw.rules
+```
+
+It takes effect when you start the machine again; `lsw status` shows whether it did.
+
+**Treat `full` like root access.** Whoever may open `/dev/lsw-hw` then, and any Windows
+program they run, can break the machine for good, for example by overwriting its firmware,
+and could take it over. The module refuses access to RAM, to registers that the kernel
+depends on, and to devices that write to RAM on their own, but that does not make it safe.
+If the kernel is locked down, as it is with Secure Boot on many distributions, only reading
+processor registers and PCI configuration space remains.
+
+What does not work: drivers that need interrupts or DMA, which most drivers for PCI cards
+do, and drivers that look into undocumented structures of the Windows kernel, or patch it.
 
 ## Anti-cheat systems
 
@@ -116,7 +141,8 @@ sandboxed: they run with the rights of the user who starts them, and `Z:` is the
 file system. With the module loaded, *executing* an untrusted `.exe` is as easy, and as
 dangerous, as executing an untrusted ELF file.
 
-Drivers have no more rights than the programs of the same user, so a driver that refuses
+Unless the administrator has allowed them to access hardware, see above, drivers have no
+more rights than the programs of the same user. So a driver that refuses
 access to a process protects it from other Windows programs only, not from Linux ones.
 
 ## License

@@ -321,6 +321,10 @@ static int status(void)
 	if (module_param("loader", buf, sizeof(buf)))
 		printf("exec:     .exe files are handed to %s%s\n", buf,
 		       access(buf, X_OK) ? " (missing)" : "");
+	if (module_param("hw", buf, sizeof(buf)))
+		printf("hardware: hw=%s%s\n", buf, !strcmp(buf, "off") ?
+		       ", drivers have no access" : access("/dev/lsw-hw", R_OK | W_OK) ?
+		       ", but not for this user, see /dev/lsw-hw" : ", for drivers");
 	close(fd);
 	return !ok;
 }

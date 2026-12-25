@@ -16,8 +16,8 @@ without a graphics card and without hardware virtualization, so:
 | Direct3D 11 | works | own test, 6.8, 7.0 |
 | Direct3D 12 | works outside of the virtual machine, **crashes in it** | own test; not yet understood |
 | Direct3D 8, 9, 10 | not tested | |
-| Kernel drivers that serve programs | works | own driver and Wine's driver tests, without the module so far |
-| Kernel drivers for hardware | no access to hardware | |
+| Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
+| Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0 with devices that QEMU emulates, **not on a real machine and not with a real tool** |
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
 | Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
 
@@ -35,10 +35,12 @@ are to be repeated on a faster machine: `ntdll:exception` on x86-64 and i386, wh
 depends on timing or runs out of time, and `kernel32:sync` on i386. Not run yet: the
 process and mailslot tests of `kernel32`, `kernelbase`, `ws2_32`.
 
-In Wine's driver test, nine checks that are marked as known failures of Wine now
-succeed. 21 others fail with and without LSW, nearly all of them because the test's
-plug and play driver does not start here.
+Wine's driver test (`ntoskrnl.exe:ntoskrnl`, x86-64) has no failures with LSW, and nine
+checks that are marked as known failures of Wine now succeed. With the same Wine without
+these changes 22 fail, most of them because listing the devices that have an interface
+deleted those that had none in use.
 
 ## What cannot work
 
-Drivers and anti-cheat systems that need the real Windows kernel; see the README.
+Drivers and anti-cheat systems that need the real Windows kernel, and drivers that need
+interrupts or DMA; see the README.

@@ -75,7 +75,7 @@ screenshot() {	# name window-title seconds
 	for ((i = 0; i < $3; i++)); do
 		if xwininfo -root -tree 2>/dev/null | grep -q "$2"; then
 			sleep 15
-			[ "$LSW_OUT" ] && xwd -root -silent > "$LSW_OUT/$1.xwd"
+			[ "$LSW_OUT" ] && command -v xwd >/dev/null && xwd -root -silent > "$LSW_OUT/$1.xwd"
 			echo "PASS $1 shows its window"
 			return
 		fi

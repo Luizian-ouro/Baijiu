@@ -7,6 +7,7 @@
 # The exit status is that of the command; 124 on timeout, 125 if the guest
 # died before finishing.  Kernel warnings and oopses make the run fail (126).
 # With -e, files the command leaves in $LSW_OUT are copied to that directory.
+# QEMU_ARGS holds more arguments for QEMU, APPEND more for the kernel.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
@@ -80,7 +81,7 @@ printf '%q ' "$@" > "$work/out/command"
 cat > "$work/out/stage2" <<STAGE2
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export HOME=/root TERM=dumb LSW_TOP=$top LSW_OUT=/run/lsw-out/files
+export HOME=/root TERM=dumb QEMU=1 LSW_TOP=$top LSW_OUT=/run/lsw-out/files
 mkdir -p \$LSW_OUT
 [ -d /sys/kernel/tracing ] && mount -t tracefs t /sys/kernel/tracing 2>/dev/null
 hostname lsw-test
@@ -90,6 +91,7 @@ bash /run/lsw-out/command < /dev/null
 echo \$? > /run/lsw-out/status
 dmesg > /run/lsw-out/dmesg
 sync
+exec 2> /dev/null	# the root file system goes away first
 echo o > /proc/sysrq-trigger
 sleep 60
 STAGE2
@@ -106,10 +108,10 @@ set +e
 timeout --foreground "$timeout" qemu-system-x86_64 \
 	-accel "$accel" -cpu "$cpu" -smp "$cpus" -m "$mem" \
 	-nodefaults -no-user-config -display none -no-reboot -serial stdio \
-	-device virtio-rng-pci \
+	-device virtio-rng-pci -device edu \
 	-virtfs local,path=/,mount_tag=hostroot,security_model=none,readonly=on,multidevs=remap \
 	-virtfs local,path="$work/out",mount_tag=out,security_model=none,multidevs=remap \
-	-kernel "$image" -initrd "$work/initrd" \
+	$QEMU_ARGS -kernel "$image" -initrd "$work/initrd" \
 	-append "console=ttyS0 loglevel=4 panic=-1 oops=panic sysrq_always_enabled mitigations=${MITIGATIONS:-auto} ${APPEND:-}" \
 	< /dev/null | stdbuf -o0 tr -d '\r'
 qemu=${PIPESTATUS[0]}

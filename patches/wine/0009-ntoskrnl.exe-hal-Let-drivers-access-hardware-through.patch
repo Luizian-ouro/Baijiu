@@ -1,0 +1,1174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 10:16:41 +0000
+Subject: [PATCH] ntoskrnl.exe, hal: Let drivers access hardware through the
+ lsw module
+
+Port, MSR, PCI configuration and device memory accesses go to /dev/lsw-hw,
+which the administrator has to turn on.  Without it, drivers find ports that
+nothing is connected to, instead of being terminated.
+---
+ dlls/hal/hal.c                       | 148 ++++++++++---
+ dlls/hal/hal.spec                    |  20 +-
+ dlls/ntoskrnl.exe/Makefile.in        |   3 +
+ dlls/ntoskrnl.exe/hw.c               | 310 +++++++++++++++++++++++++++
+ dlls/ntoskrnl.exe/hw_unix.c          | 151 +++++++++++++
+ dlls/ntoskrnl.exe/instr.c            |  44 ++--
+ dlls/ntoskrnl.exe/memory.c           |   2 +-
+ dlls/ntoskrnl.exe/ntoskrnl.c         |  19 --
+ dlls/ntoskrnl.exe/ntoskrnl.exe.spec  |  24 ++-
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |   7 +
+ dlls/ntoskrnl.exe/unixlib.h          |  55 +++++
+ include/Makefile.in                  |   1 +
+ include/ddk/ntddk.h                  |  19 ++
+ include/ddk/wdm.h                    |   3 +
+ include/wine/lsw_hw.h                |  52 +++++
+ 15 files changed, 770 insertions(+), 88 deletions(-)
+ create mode 100644 dlls/ntoskrnl.exe/hw.c
+ create mode 100644 dlls/ntoskrnl.exe/hw_unix.c
+ create mode 100644 dlls/ntoskrnl.exe/unixlib.h
+ create mode 100644 include/wine/lsw_hw.h
+
+diff --git a/dlls/hal/hal.c b/dlls/hal/hal.c
+index be28758..8627cdd 100644
+--- a/dlls/hal/hal.c
++++ b/dlls/hal/hal.c
+@@ -36,6 +36,10 @@ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+  * It keeps nothing from running. */
+ #define TEB_IRQL Instrumentation[2]
+ 
++/* from ntoskrnl.exe, see hw.c there */
++enum hw_space { HW_PORT, HW_PCI };
++extern NTSTATUS CDECL __wine_hw_access( ULONG space, UINT64 address, ULONG size, BOOL write, UINT64 *value );
++
+ static inline KIRQL get_irql(void)
+ {
+     return (KIRQL)(ULONG_PTR)NtCurrentTeb()->TEB_IRQL;
+@@ -179,32 +183,48 @@ VOID WINAPI HAL_KeLowerIrql(KIRQL irql)
+     set_irql( irql );
+ }
+ 
+-KIRQL WINAPI KeGetCurrentIrql(VOID)
++static ULONG read_port( void *port, ULONG size )
+ {
+-    return get_irql();
+-}
++    UINT64 value = 0;
+ 
+-UCHAR WINAPI READ_PORT_UCHAR(UCHAR *port)
+-{
+-    FIXME("(%p) stub!\n", port);
+-    return 0;
++    if (__wine_hw_access( HW_PORT, (ULONG_PTR)port, size, FALSE, &value )) return ~0u >> (32 - 8 * size);
++    return value;
+ }
+ 
+-ULONG WINAPI READ_PORT_ULONG(ULONG *port)
++static void write_port( void *port, ULONG size, ULONG data )
+ {
+-    FIXME("(%p) stub!\n", port);
+-    return 0;
++    UINT64 value = data;
++
++    __wine_hw_access( HW_PORT, (ULONG_PTR)port, size, TRUE, &value );
+ }
+ 
+-void WINAPI WRITE_PORT_UCHAR(UCHAR *port, UCHAR value)
++KIRQL WINAPI KeGetCurrentIrql(VOID)
+ {
+-    FIXME("(%p %d) stub!\n", port, value);
++    return get_irql();
+ }
+ 
+-void WINAPI WRITE_PORT_ULONG(ULONG *port, ULONG value)
+-{
+-    FIXME("(%p %ld) stub!\n", port, value);
++#define DEFINE_PORT_FUNCS(name,type) \
++type WINAPI READ_PORT_##name(type *port) \
++{ \
++    return read_port( port, sizeof(type) ); \
++} \
++void WINAPI WRITE_PORT_##name(type *port, type value) \
++{ \
++    write_port( port, sizeof(type), value ); \
++} \
++void WINAPI READ_PORT_BUFFER_##name(type *port, type *buffer, ULONG count) \
++{ \
++    while (count--) *buffer++ = read_port( port, sizeof(type) ); \
++} \
++void WINAPI WRITE_PORT_BUFFER_##name(type *port, type *buffer, ULONG count) \
++{ \
++    while (count--) write_port( port, sizeof(type), *buffer++ ); \
+ }
++
++DEFINE_PORT_FUNCS( UCHAR, UCHAR )
++DEFINE_PORT_FUNCS( USHORT, USHORT )
++DEFINE_PORT_FUNCS( ULONG, ULONG )
++
+ #endif /* __i386__ || __arm__ || __arm64__ */
+ 
+ KIRQL WINAPI KeRaiseIrqlToDpcLevel(void)
+@@ -231,26 +251,98 @@ void WINAPI KeStallExecutionProcessor(ULONG usec)
+     } while ((now.QuadPart - start.QuadPart) * 1000000 < (LONGLONG)usec * freq.QuadPart);
+ }
+ 
+-ULONG WINAPI HalGetBusData(BUS_DATA_TYPE BusDataType, ULONG BusNumber, ULONG SlotNumber, PVOID Buffer, ULONG Length)
++/* returns the number of bytes */
++static ULONG access_pci_config(BOOL write, ULONG bus, ULONG slot, BYTE *buffer, ULONG offset, ULONG length)
+ {
+-    FIXME("(%u %lu %lu %p %lu) stub!\n", BusDataType, BusNumber, SlotNumber, Buffer, Length);
+-    /* Claim that there is no such bus */
+-    return 0;
++    PCI_SLOT_NUMBER number;
++    ULONG done = 0, size;
++    NTSTATUS status;
++    UINT64 address, value;
++
++    number.u.AsULONG = slot;
++    if (bus > 0xffffff || offset > 0x1000) return 0;
++    length = min( length, 0x1000 - offset );
++    address = (UINT64)bus << 20 | number.u.bits.DeviceNumber << 15 | number.u.bits.FunctionNumber << 12;
++
++    while (done < length)
++    {
++        ULONG pos = offset + done, left = length - done;
++
++        size = (!(pos & 3) && left >= 4) ? 4 : (!(pos & 1) && left >= 2) ? 2 : 1;
++        value = 0;
++        if (write) memcpy( &value, buffer + done, size );
++        if ((status = __wine_hw_access( HW_PCI, address + pos, size, write, &value )))
++        {
++            if (status != STATUS_NO_SUCH_DEVICE || write || done || length < 2) break;
++            /* the bus exists, but the slot is empty */
++            memset( buffer, 0xff, 2 );
++            return 2;
++        }
++        if (!write) memcpy( buffer + done, &value, size );
++        done += size;
++    }
++    return done;
+ }
+ 
+-ULONG WINAPI HalGetBusDataByOffset(BUS_DATA_TYPE BusDataType, ULONG BusNumber, ULONG SlotNumber, PVOID Buffer, ULONG Offset, ULONG Length)
++static ULONG access_cmos(BOOL write, ULONG address, BYTE *buffer, ULONG length)
+ {
+-    FIXME("(%u %lu %lu %p %lu %lu) stub!\n", BusDataType, BusNumber, SlotNumber, Buffer, Offset, Length);
+-    /* Claim that there is no such bus */
+-    return 0;
++    ULONG done;
++    UINT64 value;
++
++    for (done = 0; done < length && address + done < 0x80; done++)
++    {
++        value = address + done;
++        if (__wine_hw_access( HW_PORT, 0x70, 1, TRUE, &value )) break;
++        value = buffer[done];
++        if (__wine_hw_access( HW_PORT, 0x71, 1, write, &value )) break;
++        buffer[done] = value;
++    }
++    return done;
+ }
+ 
+-BOOLEAN WINAPI HalTranslateBusAddress(INTERFACE_TYPE InterfaceType, ULONG BusNumber, PHYSICAL_ADDRESS BusAddress,
+-		                              PULONG AddressSpace, PPHYSICAL_ADDRESS TranslatedAddress)
++static ULONG access_bus_data(BOOL write, BUS_DATA_TYPE type, ULONG bus, ULONG slot, void *buffer, ULONG offset, ULONG length)
+ {
+-    FIXME("(%d %ld %s %p %p) stub!\n", InterfaceType, BusNumber,
+-		wine_dbgstr_longlong(BusAddress.QuadPart), AddressSpace, TranslatedAddress);
+-    return FALSE;
++    switch (type)
++    {
++    case Cmos:
++        return bus ? 0 : access_cmos( write, slot + offset, buffer, length );
++    case PCIConfiguration:
++        return access_pci_config( write, bus, slot, buffer, offset, length );
++    default:
++        FIXME( "bus type %u is not supported\n", type );
++        return 0;  /* there is no such bus */
++    }
++}
++
++ULONG WINAPI HalGetBusDataByOffset(BUS_DATA_TYPE type, ULONG bus, ULONG slot, void *buffer, ULONG offset, ULONG length)
++{
++    TRACE( "%u %lu %#lx %p %#lx %lu\n", type, bus, slot, buffer, offset, length );
++    return access_bus_data( FALSE, type, bus, slot, buffer, offset, length );
++}
++
++ULONG WINAPI HalGetBusData(BUS_DATA_TYPE type, ULONG bus, ULONG slot, void *buffer, ULONG length)
++{
++    return HalGetBusDataByOffset( type, bus, slot, buffer, 0, length );
++}
++
++ULONG WINAPI HalSetBusDataByOffset(BUS_DATA_TYPE type, ULONG bus, ULONG slot, void *buffer, ULONG offset, ULONG length)
++{
++    TRACE( "%u %lu %#lx %p %#lx %lu\n", type, bus, slot, buffer, offset, length );
++    return access_bus_data( TRUE, type, bus, slot, buffer, offset, length );
++}
++
++ULONG WINAPI HalSetBusData(BUS_DATA_TYPE type, ULONG bus, ULONG slot, void *buffer, ULONG length)
++{
++    return HalSetBusDataByOffset( type, bus, slot, buffer, 0, length );
++}
++
++BOOLEAN WINAPI HalTranslateBusAddress(INTERFACE_TYPE type, ULONG bus, PHYSICAL_ADDRESS address,
++                                      ULONG *space, PHYSICAL_ADDRESS *translated)
++{
++    TRACE( "%d %lu %s %p %p\n", type, bus, wine_dbgstr_longlong(address.QuadPart), space, translated );
++    /* they are the same on PCs; ports remain ports and memory remains memory */
++    *translated = address;
++    return TRUE;
+ }
+ 
+ ULONGLONG WINAPI KeQueryPerformanceCounter(LARGE_INTEGER *frequency)
+diff --git a/dlls/hal/hal.spec b/dlls/hal/hal.spec
+index 6d019f0..e7c111b 100644
+--- a/dlls/hal/hal.spec
++++ b/dlls/hal/hal.spec
+@@ -48,8 +48,8 @@
+ @ stub HalReportResourceUsage
+ @ stub HalRequestIpi
+ @ stub HalReturnToFirmware
+-@ stub HalSetBusData
+-@ stub HalSetBusDataByOffset
++@ stdcall HalSetBusData(long long long ptr long)
++@ stdcall HalSetBusDataByOffset(long long long ptr long long)
+ @ stub HalSetDisplayParameters
+ @ stub HalSetEnvironmentVariable
+ @ stub HalSetProfileInterval
+@@ -79,15 +79,15 @@
+ @ stdcall KeRaiseIrqlToSynchLevel()
+ @ stdcall -arch=i386 KeReleaseSpinLock(ptr long)
+ @ stdcall KeStallExecutionProcessor(long)
+-@ stub READ_PORT_BUFFER_UCHAR
+-@ stub READ_PORT_BUFFER_ULONG
+-@ stub READ_PORT_BUFFER_USHORT
++@ stdcall -arch=arm,arm64,i386 READ_PORT_BUFFER_UCHAR(ptr ptr long)
++@ stdcall -arch=arm,arm64,i386 READ_PORT_BUFFER_ULONG(ptr ptr long)
++@ stdcall -arch=arm,arm64,i386 READ_PORT_BUFFER_USHORT(ptr ptr long)
+ @ stdcall -arch=arm,arm64,i386 READ_PORT_UCHAR(ptr)
+ @ stdcall -arch=arm,arm64,i386 READ_PORT_ULONG(ptr)
+-@ stub READ_PORT_USHORT
+-@ stub WRITE_PORT_BUFFER_UCHAR
+-@ stub WRITE_PORT_BUFFER_ULONG
+-@ stub WRITE_PORT_BUFFER_USHORT
++@ stdcall -arch=arm,arm64,i386 READ_PORT_USHORT(ptr)
++@ stdcall -arch=arm,arm64,i386 WRITE_PORT_BUFFER_UCHAR(ptr ptr long)
++@ stdcall -arch=arm,arm64,i386 WRITE_PORT_BUFFER_ULONG(ptr ptr long)
++@ stdcall -arch=arm,arm64,i386 WRITE_PORT_BUFFER_USHORT(ptr ptr long)
+ @ stdcall -arch=arm,arm64,i386 WRITE_PORT_UCHAR(ptr long)
+ @ stdcall -arch=arm,arm64,i386 WRITE_PORT_ULONG(ptr long)
+-@ stub WRITE_PORT_USHORT
++@ stdcall -arch=arm,arm64,i386 WRITE_PORT_USHORT(ptr long)
+diff --git a/dlls/ntoskrnl.exe/Makefile.in b/dlls/ntoskrnl.exe/Makefile.in
+index 4deb050..90bfa84 100644
+--- a/dlls/ntoskrnl.exe/Makefile.in
++++ b/dlls/ntoskrnl.exe/Makefile.in
+@@ -1,9 +1,12 @@
+ MODULE    = ntoskrnl.exe
++UNIXLIB   = ntoskrnl.so
+ IMPORTLIB = ntoskrnl
+ IMPORTS   = advapi32 hal msvcrt
+ DELAYIMPORTS = rpcrt4 setupapi
+ 
+ SOURCES = \
++	hw.c \
++	hw_unix.c \
+ 	instr.c \
+ 	io.c \
+ 	irql.c \
+diff --git a/dlls/ntoskrnl.exe/hw.c b/dlls/ntoskrnl.exe/hw.c
+new file mode 100644
+index 0000000..e76e820
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/hw.c
+@@ -0,0 +1,310 @@
++/*
++ * Hardware access for drivers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "ddk/wdm.h"
++#include "ddk/ntddk.h"
++#include "excpt.h"
++#include "wine/debug.h"
++#include "wine/list.h"
++#include "ntoskrnl_private.h"
++#include "unixlib.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
++
++struct io_mapping
++{
++    struct list entry;
++    UINT64      physical;
++    BYTE       *base;
++    SIZE_T      size;
++};
++
++static struct list io_mappings = LIST_INIT( io_mappings );
++
++static CRITICAL_SECTION hw_cs;
++static CRITICAL_SECTION_DEBUG hw_cs_debug =
++{
++    0, 0, &hw_cs,
++    { &hw_cs_debug.ProcessLocksList, &hw_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": hw_cs") }
++};
++static CRITICAL_SECTION hw_cs = { &hw_cs_debug, -1, 0, 0, 0, 0 };
++
++static BOOL WINAPI init_hw( INIT_ONCE *once, void *param, void **context )
++{
++    static NTSTATUS status;
++
++    if (!(status = __wine_init_unix_call())) status = WINE_UNIX_CALL( unix_hw_open, NULL );
++    if (status)
++    {
++        FIXME( "a driver tries to use hardware, but there is no access to it, status %#lx\n", status );
++        /* not to be confused with the status of an access */
++        status = STATUS_NOT_SUPPORTED;
++    }
++    *context = &status;
++    return TRUE;
++}
++
++static NTSTATUS open_hw(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    void *status;
++
++    InitOnceExecuteOnce( &once, init_hw, NULL, &status );
++    return *(NTSTATUS *)status;
++}
++
++/***********************************************************************
++ *           __wine_hw_access   (NTOSKRNL.EXE.@)
++ *
++ * For hal.dll.
++ */
++NTSTATUS CDECL __wine_hw_access( ULONG space, UINT64 address, ULONG size, BOOL write, UINT64 *value )
++{
++    struct hw_access_params params = { address, *value, space, size, write };
++    NTSTATUS status;
++
++    if (!(status = open_hw())) status = WINE_UNIX_CALL( unix_hw_access, &params );
++    if (!status && !write) *value = params.value;
++    TRACE( "%s space %lu address %I64x size %lu value %I64x status %#lx\n", write ? "write" : "read",
++           space, address, size, *value, status );
++    return status;
++}
++
++/* without a device, nobody drives the lines of the bus */
++static ULONG read_port( USHORT port, unsigned int size )
++{
++    UINT64 value = 0;
++
++    if (__wine_hw_access( HW_PORT, port, size, FALSE, &value )) value = 0xffffffff >> (32 - 8 * size);
++    return value;
++}
++
++static void write_port( USHORT port, unsigned int size, ULONG data )
++{
++    UINT64 value = data;
++
++    __wine_hw_access( HW_PORT, port, size, TRUE, &value );
++}
++
++#if defined(__i386__) || defined(__x86_64__)
++
++#ifdef __x86_64__
++#define REG(context,name) (context)->R##name
++#else
++#define REG(context,name) (context)->E##name
++#endif
++
++static void set_low_bytes( void *reg, ULONG value, unsigned int size )
++{
++#ifdef __x86_64__
++    if (size == 4) *(ULONG64 *)reg = value;  /* the upper half is cleared */
++    else
++#endif
++    memcpy( reg, &value, size );
++}
++
++/* the in and out instructions; instr is after the prefixes */
++BOOL emulate_port_instruction( CONTEXT *context, const BYTE *instr, unsigned int prefixlen, BOOL long_op,
++                               BOOL long_addr, BOOL repeat )
++{
++    unsigned int size = (*instr & 1) ? (long_op ? 4 : 2) : 1;
++    USHORT port = REG( context, dx );
++
++    switch (*instr)
++    {
++    case 0xe4: case 0xe5:  /* in $imm,%eax */
++        set_low_bytes( &REG( context, ax ), read_port( instr[1], size ), size );
++        REG( context, ip ) += prefixlen + 2;
++        return TRUE;
++    case 0xe6: case 0xe7:  /* out %eax,$imm */
++        write_port( instr[1], size, REG( context, ax ));
++        REG( context, ip ) += prefixlen + 2;
++        return TRUE;
++    case 0xec: case 0xed:  /* in (%dx),%eax */
++        set_low_bytes( &REG( context, ax ), read_port( port, size ), size );
++        REG( context, ip ) += prefixlen + 1;
++        return TRUE;
++    case 0xee: case 0xef:  /* out %eax,(%dx) */
++        write_port( port, size, REG( context, ax ));
++        REG( context, ip ) += prefixlen + 1;
++        return TRUE;
++    case 0x6c: case 0x6d:  /* ins */
++    case 0x6e: case 0x6f:  /* outs */
++    {
++        INT_PTR step = (context->EFlags & 0x400) ? -(INT_PTR)size : size;
++        ULONG value;
++
++        if (!long_addr) return FALSE;
++        /* registers are updated after each step, in case that the memory is not there */
++        while (!repeat || REG( context, cx ))
++        {
++            if (*instr & 2)
++            {
++                value = 0;
++                memcpy( &value, (void *)REG( context, si ), size );
++                write_port( port, size, value );
++                REG( context, si ) += step;
++            }
++            else
++            {
++                value = read_port( port, size );
++                memcpy( (void *)REG( context, di ), &value, size );
++                REG( context, di ) += step;
++            }
++            if (!repeat) break;
++            REG( context, cx )--;
++        }
++        REG( context, ip ) += prefixlen + 1;
++        return TRUE;
++    }
++    }
++    return FALSE;
++}
++
++/* rdmsr and wrmsr */
++BOOL emulate_msr_instruction( CONTEXT *context, BOOL write, unsigned int len )
++{
++    ULONG reg = REG( context, cx );
++    UINT64 value = (UINT64)(ULONG)REG( context, dx ) << 32 | (ULONG)REG( context, ax );
++    NTSTATUS status = __wine_hw_access( HW_MSR, reg, 8, write, &value );
++
++    /* the processor does not have it, which is an exception on Windows, too */
++    if (status == STATUS_IO_DEVICE_ERROR) return FALSE;
++    if (status)
++    {
++        FIXME( "%s %#lx ignored\n", write ? "wrmsr" : "rdmsr", reg );
++        value = 0;
++    }
++    if (!write)
++    {
++        set_low_bytes( &REG( context, ax ), value, 4 );
++        set_low_bytes( &REG( context, dx ), value >> 32, 4 );
++    }
++    REG( context, ip ) += len;
++    return TRUE;
++}
++
++#endif  /* __i386__ || __x86_64__ */
++
++/***********************************************************************
++ *           MmMapIoSpaceEx   (NTOSKRNL.EXE.@)
++ */
++void * WINAPI MmMapIoSpaceEx( PHYSICAL_ADDRESS physical, SIZE_T size, ULONG protect )
++{
++    const SIZE_T offset = physical.QuadPart & (PAGE_SIZE - 1);
++    struct hw_map_params params = { physical.QuadPart - offset };
++    struct io_mapping *mapping;
++    void *base = NULL;
++    NTSTATUS status;
++    SIZE_T total;
++
++    if (!size || size > ~(SIZE_T)0 - 2 * PAGE_SIZE || open_hw()) return NULL;
++
++    total = (offset + size + PAGE_SIZE - 1) & ~(SIZE_T)(PAGE_SIZE - 1);
++    if (!(mapping = HeapAlloc( GetProcessHeap(), 0, sizeof(*mapping) ))) return NULL;
++    if (!(status = NtAllocateVirtualMemory( GetCurrentProcess(), &base, 0, &total, MEM_RESERVE, PAGE_NOACCESS )))
++    {
++        params.address = (UINT_PTR)base;
++        params.size    = total;
++        params.write   = !(protect & (PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE));
++        if ((status = WINE_UNIX_CALL( unix_hw_map, &params )))
++        {
++            total = 0;
++            NtFreeVirtualMemory( GetCurrentProcess(), &base, &total, MEM_RELEASE );
++        }
++    }
++    if (status)
++    {
++        FIXME( "cannot map %#I64x, size %#Ix, status %#lx\n", physical.QuadPart, size, status );
++        HeapFree( GetProcessHeap(), 0, mapping );
++        return NULL;
++    }
++
++    mapping->physical = params.physical;
++    mapping->base     = base;
++    mapping->size     = total;
++    EnterCriticalSection( &hw_cs );
++    list_add_head( &io_mappings, &mapping->entry );
++    LeaveCriticalSection( &hw_cs );
++    TRACE( "%#I64x, size %#Ix at %p\n", physical.QuadPart, size, mapping->base + offset );
++    return mapping->base + offset;
++}
++
++/***********************************************************************
++ *           MmMapIoSpace   (NTOSKRNL.EXE.@)
++ */
++void * WINAPI MmMapIoSpace( PHYSICAL_ADDRESS physical, SIZE_T size, MEMORY_CACHING_TYPE cache )
++{
++    return MmMapIoSpaceEx( physical, size, PAGE_READWRITE );
++}
++
++/***********************************************************************
++ *           MmUnmapIoSpace   (NTOSKRNL.EXE.@)
++ */
++void WINAPI MmUnmapIoSpace( void *addr, SIZE_T size )
++{
++    struct io_mapping *mapping, *found = NULL;
++    void *base = (void *)((ULONG_PTR)addr & ~(ULONG_PTR)(PAGE_SIZE - 1));
++    SIZE_T zero = 0;
++
++    TRACE( "%p %Iu\n", addr, size );
++
++    EnterCriticalSection( &hw_cs );
++    LIST_FOR_EACH_ENTRY( mapping, &io_mappings, struct io_mapping, entry )
++    {
++        if (mapping->base != base) continue;
++        list_remove( &mapping->entry );
++        found = mapping;
++        break;
++    }
++    LeaveCriticalSection( &hw_cs );
++
++    if (!found)
++    {
++        ERR( "%p is not mapped\n", addr );
++        return;
++    }
++    NtFreeVirtualMemory( GetCurrentProcess(), &base, &zero, MEM_RELEASE );
++    HeapFree( GetProcessHeap(), 0, found );
++}
++
++/* Is this device memory? */
++BOOL get_io_physical_address( const void *addr, PHYSICAL_ADDRESS *physical )
++{
++    struct io_mapping *mapping;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &hw_cs );
++    LIST_FOR_EACH_ENTRY( mapping, &io_mappings, struct io_mapping, entry )
++    {
++        if ((const BYTE *)addr < mapping->base || (const BYTE *)addr >= mapping->base + mapping->size) continue;
++        physical->QuadPart = mapping->physical + ((const BYTE *)addr - mapping->base);
++        ret = TRUE;
++        break;
++    }
++    LeaveCriticalSection( &hw_cs );
++    return ret;
++}
+diff --git a/dlls/ntoskrnl.exe/hw_unix.c b/dlls/ntoskrnl.exe/hw_unix.c
+new file mode 100644
+index 0000000..de48df5
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/hw_unix.c
+@@ -0,0 +1,151 @@
++/*
++ * Hardware access through the lsw kernel module
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <sched.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "unixlib.h"
++
++#if defined(__linux__) && defined(__x86_64__)
++
++#include "wine/lsw_hw.h"
++
++C_ASSERT( HW_PORT == LSW_HW_PORT );
++C_ASSERT( HW_PCI == LSW_HW_PCI );
++C_ASSERT( HW_MSR == LSW_HW_MSR );
++
++static int hw_fd = -1;
++
++static NTSTATUS get_status(void)
++{
++    switch (errno)
++    {
++    case EPERM:
++    case EACCES:
++    case EBADF:   return STATUS_ACCESS_DENIED;
++    case ENODEV:
++    case ENXIO:
++    case ENOENT:  return STATUS_NO_SUCH_DEVICE;
++    case EIO:     return STATUS_IO_DEVICE_ERROR;
++    case ENOMEM:  return STATUS_NO_MEMORY;
++    default:      return STATUS_INVALID_PARAMETER;
++    }
++}
++
++static NTSTATUS hw_open( void *args )
++{
++    struct lsw_hw_info info;
++    int fd;
++
++    if ((fd = open( "/dev/lsw-hw", O_RDWR | O_CLOEXEC )) == -1 && errno == EACCES)
++        fd = open( "/dev/lsw-hw", O_RDONLY | O_CLOEXEC );
++    if (fd == -1) return get_status();
++    if (ioctl( fd, LSW_HW_IOC_INFO, &info ) == -1 || info.version != LSW_HW_ABI_VERSION)
++    {
++        close( fd );
++        return STATUS_REVISION_MISMATCH;
++    }
++    hw_fd = fd;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS hw_access( void *args )
++{
++    struct hw_access_params *params = args;
++    struct lsw_hw_access access = { 0 };
++
++    access.address = params->address;
++    access.value   = params->value;
++    access.space   = params->space;
++    access.size    = params->size;
++    access.write   = !!params->write;
++    /* a driver that cares has set the affinity of its thread */
++    if (params->space == HW_MSR) access.cpu = sched_getcpu();
++
++    if (ioctl( hw_fd, LSW_HW_IOC_ACCESS, &access ) == -1) return get_status();
++    params->value = access.value;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS hw_map( void *args )
++{
++    const struct hw_map_params *params = args;
++
++    /* the caller has reserved the address */
++    if (mmap( (void *)(uintptr_t)params->address, params->size, PROT_READ | (params->write ? PROT_WRITE : 0),
++              MAP_SHARED | MAP_FIXED, hw_fd, params->physical ) == MAP_FAILED) return get_status();
++    return STATUS_SUCCESS;
++}
++
++#else
++
++static NTSTATUS hw_open( void *args )
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS hw_access( void *args )
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS hw_map( void *args )
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++#endif
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    hw_open,
++    hw_access,
++    hw_map,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
++
++#ifdef _WIN64
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    hw_open,
++    hw_access,
++    hw_map,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
++
++#endif
+diff --git a/dlls/ntoskrnl.exe/instr.c b/dlls/ntoskrnl.exe/instr.c
+index 5f8e30a..53dc427 100644
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -282,7 +282,7 @@ static void *INSTR_GetOperandAddr( CONTEXT *context, BYTE *instr,
+ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+ {
+     static const char *reg_names[8] = { "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
+-    int prefix, segprefix, prefixlen, len, long_op, long_addr;
++    int prefix, segprefix, prefixlen, len, long_op, long_addr, repeat = 0;
+     BYTE *instr;
+ 
+     long_op = long_addr = 1;
+@@ -325,8 +325,8 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+         case 0xf0:  /* lock */
+ 	    break;
+         case 0xf2:  /* repne */
+-	    break;
+         case 0xf3:  /* repe */
++            repeat = 1;
+             break;
+         default:
+             prefix = 0;  /* no more prefixes */
+@@ -427,6 +427,10 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+                 context->Eip += prefixlen + 3;
+                 return ExceptionContinueExecution;
+             }
++        case 0x30: /* wrmsr */
++        case 0x32: /* rdmsr */
++            if (!emulate_msr_instruction( context, instr[1] == 0x30, prefixlen + 2 )) break;
++            return ExceptionContinueExecution;
+         }
+         break;
+ 
+@@ -456,6 +460,12 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+         break;  /* Unable to emulate it */
+     }
+ 
++    case 0x6c: case 0x6d: case 0x6e: case 0x6f: /* ins, outs */
++    case 0xe4: case 0xe5: case 0xe6: case 0xe7: /* in, out */
++    case 0xec: case 0xed: case 0xee: case 0xef:
++        if (!emulate_port_instruction( context, instr, prefixlen, long_op, long_addr, repeat )) break;
++        return ExceptionContinueExecution;
++
+     case 0xf4: /* hlt */
+         NtYieldExecution();
+         /* fall through */
+@@ -693,7 +703,7 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+ {
+     static const char *reg_names[16] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
+-    int prefix, segprefix, prefixlen, len, long_op, long_addr, rex;
++    int prefix, segprefix, prefixlen, len, long_op, long_addr, rex, repeat = 0;
+     BYTE *instr;
+ 
+     long_op = long_addr = 1;
+@@ -755,8 +765,8 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+         case 0xf0:  /* lock */
+             break;
+         case 0xf2:  /* repne */
+-            break;
+         case 0xf3:  /* repe */
++            repeat = 1;
+             break;
+         default:
+             prefix = 0;  /* no more prefixes */
+@@ -865,28 +875,18 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+             context->Rip += prefixlen + 3;
+             return ExceptionContinueExecution;
+         }
++        case 0x30: /* wrmsr */
+         case 0x32: /* rdmsr */
+-        {
+-            ULONG reg = context->Rcx;
+-            TRACE("rdmsr CR 0x%08lx\n", reg);
+-            switch (reg)
+-            {
+-            case MSR_LSTAR:
++            if (instr[1] == 0x32 && (ULONG)context->Rcx == MSR_LSTAR)
+             {
+                 ULONG_PTR syscall_address = (ULONG_PTR)fake_syscall_function;
+                 context->Rdx = (ULONG)(syscall_address >> 32);
+                 context->Rax = (ULONG)syscall_address;
+-                break;
+-            }
+-            default:
+-                FIXME("reg %#lx, returning 0.\n", reg);
+-                context->Rdx = 0;
+-                context->Rax = 0;
+-                break;
++                context->Rip += prefixlen + 2;
++                return ExceptionContinueExecution;
+             }
+-            context->Rip += prefixlen + 2;
++            if (!emulate_msr_instruction( context, instr[1] == 0x30, prefixlen + 2 )) break;
+             return ExceptionContinueExecution;
+-        }
+         case 0xb6: /* movzx Eb, Gv */
+         case 0xb7: /* movzx Ew, Gv */
+         {
+@@ -1029,6 +1029,12 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+         break;  /* Unable to emulate it */
+     }
+ 
++    case 0x6c: case 0x6d: case 0x6e: case 0x6f: /* ins, outs */
++    case 0xe4: case 0xe5: case 0xe6: case 0xe7: /* in, out */
++    case 0xec: case 0xed: case 0xee: case 0xef:
++        if (!emulate_port_instruction( context, instr, prefixlen, long_op, long_addr, repeat )) break;
++        return ExceptionContinueExecution;
++
+     case 0xf4: /* hlt */
+         NtYieldExecution();
+         /* fall through */
+diff --git a/dlls/ntoskrnl.exe/memory.c b/dlls/ntoskrnl.exe/memory.c
+index da948d0..1d051f0 100644
+--- a/dlls/ntoskrnl.exe/memory.c
++++ b/dlls/ntoskrnl.exe/memory.c
+@@ -388,7 +388,7 @@ PHYSICAL_ADDRESS WINAPI MmGetPhysicalAddress( void *addr )
+ {
+     PHYSICAL_ADDRESS ret;
+     TRACE( "%p\n", addr );
+-    ret.QuadPart = (ULONG_PTR)addr;
++    if (!get_io_physical_address( addr, &ret )) ret.QuadPart = (ULONG_PTR)addr;
+     return ret;
+ }
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index e765af6..006969c 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2860,16 +2860,6 @@ VOID WINAPI IoUnregisterFileSystem(PDEVICE_OBJECT DeviceObject)
+     FIXME("(%p): stub\n", DeviceObject);
+ }
+ 
+-/***********************************************************************
+- *           MmMapIoSpace   (NTOSKRNL.EXE.@)
+- */
+-PVOID WINAPI MmMapIoSpace( PHYSICAL_ADDRESS PhysicalAddress, DWORD NumberOfBytes, DWORD CacheType )
+-{
+-    FIXME( "stub: 0x%08lx%08lx, %ld, %ld\n", PhysicalAddress.HighPart, PhysicalAddress.LowPart, NumberOfBytes, CacheType );
+-    return NULL;
+-}
+-
+-
+ /***********************************************************************
+  *           MmPageEntireDriver   (NTOSKRNL.EXE.@)
+  */
+@@ -2890,15 +2880,6 @@ void WINAPI MmResetDriverPaging(PVOID AddrInSection)
+ 
+ 
+ /***********************************************************************
+- *           MmUnmapIoSpace   (NTOSKRNL.EXE.@)
+- */
+-VOID WINAPI MmUnmapIoSpace( PVOID BaseAddress, SIZE_T NumberOfBytes )
+-{
+-    FIXME( "stub: %p, %Iu\n", BaseAddress, NumberOfBytes );
+-}
+-
+-
+- /***********************************************************************
+  *           ObReferenceObjectByName    (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI ObReferenceObjectByName( UNICODE_STRING *ObjectName,
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 7dc9456..68de891 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -771,6 +771,7 @@
+ @ stub MmLockPagableImageSection
+ @ stdcall MmLockPagableSectionByHandle(ptr)
+ @ stdcall MmMapIoSpace(int64 long long)
++@ stdcall MmMapIoSpaceEx(int64 long long)
+ @ stdcall MmMapLockedPages(ptr long)
+ @ stdcall MmMapLockedPagesSpecifyCache(ptr long long ptr long long)
+ @ stub MmMapLockedPagesWithReservedMapping
+@@ -1035,11 +1036,11 @@
+ @ stdcall PsTerminateSystemThread(long)
+ @ extern PsThreadType
+ @ stdcall READ_REGISTER_BUFFER_UCHAR(ptr ptr long)
+-@ stub READ_REGISTER_BUFFER_ULONG
+-@ stub READ_REGISTER_BUFFER_USHORT
+-@ stub READ_REGISTER_UCHAR
+-@ stub READ_REGISTER_ULONG
+-@ stub READ_REGISTER_USHORT
++@ stdcall READ_REGISTER_BUFFER_ULONG(ptr ptr long)
++@ stdcall READ_REGISTER_BUFFER_USHORT(ptr ptr long)
++@ stdcall READ_REGISTER_UCHAR(ptr)
++@ stdcall READ_REGISTER_ULONG(ptr)
++@ stdcall READ_REGISTER_USHORT(ptr)
+ @ stdcall RtlAbsoluteToSelfRelativeSD(ptr ptr ptr)
+ @ stdcall RtlAddAccessAllowedAce(ptr long long ptr)
+ @ stdcall RtlAddAccessAllowedAceEx(ptr long long long ptr)
+@@ -1438,12 +1439,12 @@
+ @ stub VfFailSystemBIOS
+ @ stub VfIsVerificationEnabled
+ @ stdcall WdmlibIoCreateDeviceSecure(ptr long ptr long long long ptr ptr ptr) IoCreateDeviceSecure
+-@ stub WRITE_REGISTER_BUFFER_UCHAR
+-@ stub WRITE_REGISTER_BUFFER_ULONG
+-@ stub WRITE_REGISTER_BUFFER_USHORT
+-@ stub WRITE_REGISTER_UCHAR
+-@ stub WRITE_REGISTER_ULONG
+-@ stub WRITE_REGISTER_USHORT
++@ stdcall WRITE_REGISTER_BUFFER_UCHAR(ptr ptr long)
++@ stdcall WRITE_REGISTER_BUFFER_ULONG(ptr ptr long)
++@ stdcall WRITE_REGISTER_BUFFER_USHORT(ptr ptr long)
++@ stdcall WRITE_REGISTER_UCHAR(ptr long)
++@ stdcall WRITE_REGISTER_ULONG(ptr long)
++@ stdcall WRITE_REGISTER_USHORT(ptr long)
+ @ stub WmiFlushTrace
+ @ stub WmiQueryTrace
+ @ stub WmiQueryTraceInformation
+@@ -1768,3 +1769,4 @@
+ 
+ @ cdecl wine_ntoskrnl_main_loop(long)
+ @ cdecl wine_enumerate_root_devices(wstr)
++@ cdecl __wine_hw_access(long int64 long long ptr)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 7a87c9a..19802ef 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -106,6 +106,13 @@ extern ULONG_PTR MmUserProbeAddress;
+ /* user.c */
+ BOOL is_user_address( const void *addr );
+ BOOL handle_user_fault( void *addr, BOOL write );
++
++/* hw.c */
++NTSTATUS CDECL __wine_hw_access( ULONG space, UINT64 address, ULONG size, BOOL write, UINT64 *value );
++BOOL emulate_port_instruction( CONTEXT *context, const BYTE *instr, unsigned int prefixlen, BOOL long_op,
++                               BOOL long_addr, BOOL repeat );
++BOOL emulate_msr_instruction( CONTEXT *context, BOOL write, unsigned int len );
++BOOL get_io_physical_address( const void *addr, PHYSICAL_ADDRESS *physical );
+ void enter_user_context( struct user_context *ctx, PEPROCESS process );
+ void leave_user_context( struct user_context *ctx );
+ BOOL is_client_context(void);
+diff --git a/dlls/ntoskrnl.exe/unixlib.h b/dlls/ntoskrnl.exe/unixlib.h
+new file mode 100644
+index 0000000..6a6fb37
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/unixlib.h
+@@ -0,0 +1,55 @@
++/*
++ * Unix library interface of ntoskrnl.exe
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __NTOSKRNL_UNIXLIB_H
++#define __NTOSKRNL_UNIXLIB_H
++
++#include "wine/unixlib.h"
++
++/* the layout is the same for 32-bit and 64-bit callers */
++
++enum hw_space { HW_PORT, HW_PCI, HW_MSR };  /* as in wine/lsw_hw.h */
++
++struct hw_access_params
++{
++    UINT64 address;
++    UINT64 value;
++    UINT   space;
++    UINT   size;
++    UINT   write;
++    UINT   pad;
++};
++
++struct hw_map_params
++{
++    UINT64 physical;
++    UINT64 address;
++    UINT64 size;
++    UINT   write;
++    UINT   pad;
++};
++
++enum ntoskrnl_funcs
++{
++    unix_hw_open,
++    unix_hw_access,
++    unix_hw_map,
++    unix_funcs_count
++};
++
++#endif  /* __NTOSKRNL_UNIXLIB_H */
+diff --git a/include/Makefile.in b/include/Makefile.in
+index dd4650a..d3e0453 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -980,6 +980,7 @@ SOURCES = \
+ 	wine/list.h \
+ 	wine/lsw.h \
+ 	wine/lsw_fast.h \
++	wine/lsw_hw.h \
+ 	wine/mfinternal.idl \
+ 	wine/mmsystem16.h \
+ 	wine/mscvpdb.h \
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+index 887d174..d95bfae 100644
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -46,6 +46,20 @@ typedef enum _BUS_DATA_TYPE
+     MaximumBusDataType
+ } BUS_DATA_TYPE, *PBUS_DATA_TYPE;
+ 
++typedef struct _PCI_SLOT_NUMBER
++{
++    union
++    {
++        struct
++        {
++            ULONG DeviceNumber : 5;
++            ULONG FunctionNumber : 3;
++            ULONG Reserved : 24;
++        } bits;
++        ULONG AsULONG;
++    } u;
++} PCI_SLOT_NUMBER, *PPCI_SLOT_NUMBER;
++
+ typedef struct _CONFIGURATION_INFORMATION
+ {
+     ULONG DiskCount;
+@@ -277,6 +291,11 @@ typedef EXPAND_STACK_CALLOUT *PEXPAND_STACK_CALLOUT;
+ typedef GUID UUID;
+ #endif
+ 
++ULONG     WINAPI HalGetBusData(BUS_DATA_TYPE,ULONG,ULONG,void*,ULONG);
++ULONG     WINAPI HalGetBusDataByOffset(BUS_DATA_TYPE,ULONG,ULONG,void*,ULONG,ULONG);
++ULONG     WINAPI HalSetBusData(BUS_DATA_TYPE,ULONG,ULONG,void*,ULONG);
++ULONG     WINAPI HalSetBusDataByOffset(BUS_DATA_TYPE,ULONG,ULONG,void*,ULONG,ULONG);
++BOOLEAN   WINAPI HalTranslateBusAddress(INTERFACE_TYPE,ULONG,PHYSICAL_ADDRESS,ULONG*,PHYSICAL_ADDRESS*);
+ NTSTATUS  WINAPI ExUuidCreate(UUID*);
+ NTSTATUS  WINAPI IoQueryDeviceDescription(PINTERFACE_TYPE,PULONG,PCONFIGURATION_TYPE,PULONG,
+                                   PCONFIGURATION_TYPE,PULONG,PIO_QUERY_DEVICE_ROUTINE,PVOID);
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index ee87ccc..729546b 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1926,10 +1926,13 @@ PMDL      WINAPI MmAllocatePagesForMdl(PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,PHYSICA
+ void      WINAPI MmBuildMdlForNonPagedPool(MDL*);
+ NTSTATUS  WINAPI MmCopyVirtualMemory(PEPROCESS,void*,PEPROCESS,void*,SIZE_T,KPROCESSOR_MODE,SIZE_T*);
+ void *    WINAPI MmGetSystemRoutineAddress(UNICODE_STRING*);
++void *    WINAPI MmMapIoSpace(PHYSICAL_ADDRESS,SIZE_T,MEMORY_CACHING_TYPE);
++void *    WINAPI MmMapIoSpaceEx(PHYSICAL_ADDRESS,SIZE_T,ULONG);
+ PVOID     WINAPI MmMapLockedPages(MDL*,KPROCESSOR_MODE);
+ PVOID     WINAPI MmMapLockedPagesSpecifyCache(PMDLX,KPROCESSOR_MODE,MEMORY_CACHING_TYPE,PVOID,ULONG,MM_PAGE_PRIORITY);
+ MM_SYSTEMSIZE WINAPI MmQuerySystemSize(void);
+ void      WINAPI MmProbeAndLockPages(PMDLX, KPROCESSOR_MODE, LOCK_OPERATION);
++void      WINAPI MmUnmapIoSpace(void*,SIZE_T);
+ void      WINAPI MmUnmapLockedPages(void*, PMDL);
+ void      WINAPI MmUnlockPages(PMDLX);
+ 
+diff --git a/include/wine/lsw_hw.h b/include/wine/lsw_hw.h
+new file mode 100644
+index 0000000..6afb2aa
+--- /dev/null
++++ b/include/wine/lsw_hw.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++/*
++ * /dev/lsw-hw: access to hardware for Windows drivers that run in user space.
++ *
++ * The device only exists if the module was loaded with hw=sensors or hw=full,
++ * and only root can open it until the administrator changes its permissions.
++ */
++#ifndef _UAPI_LSW_HW_H
++#define _UAPI_LSW_HW_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define LSW_HW_ABI_VERSION	1
++
++/* lsw_hw_info.level */
++#define LSW_HW_SENSORS		1	/* read what tells clocks and temperatures */
++#define LSW_HW_FULL		2	/* everything but RAM, DMA and kernel registers */
++
++struct lsw_hw_info {
++	__u32 version;
++	__u32 level;
++};
++
++/* lsw_hw_access.space */
++#define LSW_HW_PORT		0	/* I/O ports; size 1, 2 or 4 */
++#define LSW_HW_PCI		1	/* PCI configuration space; size 1, 2 or 4 */
++#define LSW_HW_MSR		2	/* model specific registers; size 8 */
++
++/* lsw_hw_access.address for LSW_HW_PCI, as in PCI Express ECAM */
++#define LSW_HW_PCI_ADDRESS(domain, bus, dev, fn, offset) \
++	((__u64)(domain) << 28 | (__u64)(bus) << 20 | (__u64)(dev) << 15 | \
++	 (__u64)(fn) << 12 | (offset))
++
++struct lsw_hw_access {
++	__u64 address;
++	__u64 value;
++	__u32 cpu;		/* for LSW_HW_MSR */
++	__u16 space;
++	__u8  size;		/* in bytes */
++	__u8  write;
++};
++
++#define LSW_HW_IOC_INFO		_IOR('H', 0xf0, struct lsw_hw_info)
++#define LSW_HW_IOC_ACCESS	_IOWR('H', 0xf1, struct lsw_hw_access)
++
++/*
++ * mmap() maps device memory (LSW_HW_FULL only); the offset is the physical
++ * address.  RAM and the registers of devices that do DMA are refused.
++ */
++
++#endif /* _UAPI_LSW_HW_H */
+-- 
+2.43.0
+

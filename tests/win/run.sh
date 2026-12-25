@@ -13,8 +13,19 @@ export HOME=${HOME:-/root}
 status=0
 . "$top/tests/desktop.sh"
 xserver
-insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" loader="$top/build/tools/lsw" || exit 1
-chmod 666 /dev/lsw
+load() {
+	insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" loader="$top/build/tools/lsw" "$@" || exit 1
+	chmod 666 /dev/lsw
+}
+reload() {
+	"$top/build/tools/lsw" kill > /dev/null 2>&1
+	for i in $(seq 30); do
+		rmmod lsw 2>/dev/null && break
+		sleep 1
+	done
+	load "$@"
+}
+load
 
 check() {	# name expected-status expected-output command...
 	local name=$1 want=$2 text=$3 out rc
@@ -33,7 +44,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp syscalls win7 driver d3d11 d3d12}
+tests=${*:-exec console sync iocp syscalls win7 driver hardware d3d11 d3d12}
 for t in $tests; do
 	case $t in
 	exec)
@@ -43,6 +54,17 @@ for t in $tests; do
 			check "testdll$a.dll" 0 "dll $a-bit attached=1 args=[x y]" ./testdll$a.dll Entry x y
 		done
 		check "from PATH" 42 "64-bit" env PATH="$bin:$PATH" args64.exe
+		;;
+	hardware)
+		# only for the virtual machine: this writes to devices
+		[ "$QEMU" ] || continue
+		for level in off sensors full; do
+			reload hw=$level
+			for a in 64 32; do
+				check "driver$a hw=$level" 0 "0 failures" "$bin/driver$a.exe" --hardware $level
+			done
+		done
+		reload
 		;;
 	syscalls)
 		check syscalls64 0 "0 failures" "$bin/syscalls64.exe" ${STOCK:-int80}

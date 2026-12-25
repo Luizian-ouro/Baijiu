@@ -48,7 +48,12 @@ struct process_info {
 	char name[16];
 };
 
-enum hardware_op { HW_MSR, HW_PORT_READ, HW_PORT_WRITE, HW_PCI, HW_MAP, HW_MAP_WRITE };
+enum hardware_op {
+	HW_MSR_READ, HW_MSR_WRITE,
+	HW_PORT_READ, HW_PORT_WRITE, HW_PORT_STRING,
+	HW_PCI_READ, HW_PCI_WRITE,	/* address: slot number << 16 | offset */
+	HW_MAP_READ, HW_MAP_WRITE,
+};
 
 struct hardware {
 	ULONG op, size;

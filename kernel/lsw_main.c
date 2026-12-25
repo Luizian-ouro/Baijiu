@@ -238,13 +238,18 @@ static int __init lsw_init(void)
 			goto err_misc;
 		}
 	}
-	ret = lsw_binfmt_init();
+	ret = lsw_hw_init();
 	if (ret)
 		goto err_ntsync;
+	ret = lsw_binfmt_init();
+	if (ret)
+		goto err_hw;
 
 	pr_info("Linux Subsystem for Windows, ABI %d\n", LSW_ABI_VERSION);
 	return 0;
 
+err_hw:
+	lsw_hw_exit();
 err_ntsync:
 	if (ntsync_node)
 		misc_deregister(&lsw_ntsync_misc);
@@ -259,6 +264,7 @@ err_syscall:
 static void __exit lsw_exit(void)
 {
 	lsw_binfmt_exit();
+	lsw_hw_exit();
 	if (ntsync_node)
 		misc_deregister(&lsw_ntsync_misc);
 	misc_deregister(&lsw_misc);

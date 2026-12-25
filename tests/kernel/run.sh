@@ -4,7 +4,15 @@
 top=$(cd "$(dirname "$0")/../.." && pwd)
 bin=$top/build/tests
 status=0
-insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" "$@" || exit 1
+module=$top/build/module/$(uname -r)/kernel/lsw.ko
+insmod "$module" hw=everything 2>/dev/null && { echo "FAIL hw=everything is accepted"; status=1; }
+# hardware access; "full" would do as it says anywhere but in a virtual machine
+for level in off sensors ${QEMU:+full}; do
+	insmod "$module" hw=$level || exit 1
+	"$bin/lsw_hw_test" $level || status=1
+	rmmod lsw || exit 1
+done
+insmod "$module" "$@" || exit 1
 "$bin/lsw_test" || status=1
 "$bin/lsw_fuzz" "${FUZZ:-10}" || status=1
 # the stock ntsync tests, against our device
