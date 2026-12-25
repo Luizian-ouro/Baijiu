@@ -36,6 +36,10 @@ ICU32_SHA=baca946cfcd542ef6db86193660dfd65040673ce293ee46ad9442fdd3286b640
 ICU64=icu/icu-6.8.2-x86_64.tar.xz
 ICU64_SHA=5fc3a5cf3af42d96f11c59db3033401ebd9488a2807175dd1931c873ca9a3387
 
+# free fonts with the metrics of Arial, Times New Roman and Courier New
+LIBERATION=https://dev-www.libreoffice.org/src/liberation-fonts-ttf-2.1.5.tar.gz
+LIBERATION_SHA=7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
+
 # replaces Wine's copy of vkd3d, whose HLSL compiler is behind D3DCompile()
 VKD3D_LIB=2.2
 VKD3D_LIB_SHA=6f8cdbfc52e36eb74ab6aff42b1e958c3d9af912ab8f23d16d63711f2bab051b

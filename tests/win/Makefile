@@ -2,7 +2,9 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp syscalls bench args winring0 vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp
+CONSOLE = console driver sync iocp syscalls bench args winring0 vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp fonts
+# these use headers that C cannot
+CPLUSPLUS = dcomp fonts
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys)
 
 CC32 = i686-w64-mingw32-gcc
@@ -37,6 +39,7 @@ d3d9_LIBS = -ld3d9 -ld3d10 -ldxgi -ld3dcompiler_47
 d3d11_LIBS = -ld3d11 -ldxgi -ld3dcompiler_47
 d3d12_LIBS = -ld3d12 -ldxgi -ld3dcompiler_47
 dcomp_LIBS = -ld3d11 -ldxgi -ldcomp -lgdi32
+fonts_LIBS = -ldwrite -lgdi32 -ladvapi32
 
 all: $(TARGETS)
 
@@ -109,9 +112,12 @@ define console
 $(O)/$(1)$(2).exe: $(1).c wintest.h | $(O)
 	$$(CC$(2)) $$(CFLAGS) -s -o $$@ $$< $$($(1)_LIBS) $$(LIBS)
 endef
-$(foreach p,$(filter-out win7 dcomp,$(CONSOLE)),$(foreach a,32 64,$(eval $(call console,$(p),$(a)))))
+$(foreach p,$(filter-out win7 $(CPLUSPLUS),$(CONSOLE)),$(foreach a,32 64,$(eval $(call console,$(p),$(a)))))
 
-$(O)/dcomp%.exe: dcomp.cpp wintest.h | $(O)
-	$(CXX$*) $(CFLAGS) -static-libstdc++ -fno-exceptions -fno-rtti -s -o $@ $< $(dcomp_LIBS) $(LIBS)
+define cplusplus
+$(O)/$(1)$(2).exe: $(1).cpp wintest.h | $(O)
+	$$(CXX$(2)) $$(CFLAGS) -static-libstdc++ -fno-exceptions -fno-rtti -s -o $$@ $$< $$($(1)_LIBS) $$(LIBS)
+endef
+$(foreach p,$(CPLUSPLUS),$(foreach a,32 64,$(eval $(call cplusplus,$(p),$(a)))))
 
 .PHONY: all

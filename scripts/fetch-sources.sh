@@ -15,7 +15,7 @@ checkout() {	# name url rev
 		git -C "$dir" fetch -q --depth 1 origin "$3"
 }
 
-# .NET (wine-mono), HTML (wine-gecko) and Unicode (ICU) support
+# .NET (wine-mono), HTML (wine-gecko) and Unicode (ICU) support, and fonts
 fetch() {	# url sha256
 	file=$SRC/dl/${1##*/}
 	[ -f "$file" ] || curl -fsSL -o "$file" "$1"
@@ -29,6 +29,7 @@ if [ -z "$LSW_NO_ADDONS" ]; then
 	fetch "$WINEHQ/$GECKO64" "$GECKO64_SHA"
 	fetch "$PROTON_RAW/$ICU32" "$ICU32_SHA"
 	fetch "$PROTON_RAW/$ICU64" "$ICU64_SHA"
+	fetch "$LIBERATION" "$LIBERATION_SHA"
 fi
 for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
 	# shellcheck disable=SC2086

@@ -36,12 +36,13 @@ Proton runs; not every Windows program is among that.
 * x86-64, Linux 6.8 or later with `CONFIG_FTRACE` and kernel headers. Secure Boot
   needs the module to be signed, which DKMS does if it has been set up to.
 * a Vulkan 1.3 driver for Direct3D
+* fonts for Chinese, Japanese or Korean if programs need them, for example `fonts-noto-cjk`
 * to build: gcc, mingw-w64 for both architectures, meson, ninja, glslang, flex,
   bison, autoconf, and the development files Wine needs. On Ubuntu 24.04:
 
 ```
 sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoconf \
-  gcc-mingw-w64 g++-mingw-w64 meson ninja-build glslang-tools git curl \
+  gcc-mingw-w64 g++-mingw-w64 meson ninja-build glslang-tools git curl python3 \
   libx11-dev libxext-dev libxrandr-dev libxi-dev libxcursor-dev libxfixes-dev \
   libxinerama-dev libxcomposite-dev libxdamage-dev libxxf86vm-dev libwayland-dev libxkbcommon-dev \
   libvulkan-dev libgl-dev libegl-dev libfreetype-dev libfontconfig-dev libpulse-dev \
@@ -165,4 +166,5 @@ access to a process protects it from other Windows programs only, not from Linux
 
 The kernel module is GPL-2.0. The launcher, scripts, tests and Wine patches are
 LGPL-2.1-or-later, like Wine. DXVK is under the zlib license, vkd3d-proton under
-LGPL-2.1, and Microsoft's driver framework under the MIT license (`kmdf/LICENSE.MIT`).
+LGPL-2.1, Microsoft's driver framework under the MIT license (`kmdf/LICENSE.MIT`), and the fonts, which are the
+Liberation fonts under the names that Windows uses, under the SIL Open Font License.

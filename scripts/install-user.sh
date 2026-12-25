@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install Wine, DXVK, vkd3d-proton, the driver framework and the .NET and HTML
-# packages to $LSW_ROOT (/opt/lsw).
+# Install Wine, DXVK, vkd3d-proton, the driver framework, the .NET and HTML
+# packages and fonts to $LSW_ROOT (/opt/lsw).
 set -e
 . "$(dirname "$0")/versions.sh"
 root=$DESTDIR$PREFIX
@@ -56,3 +56,26 @@ unpack() {	# file directory
 unpack "${MONO##*/}" mono
 unpack "${GECKO32##*/}" gecko
 unpack "${GECKO64##*/}" gecko
+
+# Programs expect the fonts of Windows, and some open the files by name.  A
+# prefix gets a copy of what is in this directory.
+fonts() {	# Liberation font, name on Windows, files for regular, bold, italic and bold italic
+	for p in "Regular:$3:Regular" "Bold:$4:Bold" "Italic:$5:Italic" "BoldItalic:$6:Bold Italic"; do
+		style=${p##*:} from=${p%%:*} to=${p#*:} to=${to%%:*}
+		[ -z "$to" ] || python3 -I "$top/scripts/rename-font.py" "$tmp/$1-$from.ttf" \
+			"$root/share/wine/fonts/$to.ttf" "$2" "$style"
+	done
+}
+if [ -f "$SRC/dl/${LIBERATION##*/}" ]; then
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	tar -xf "$SRC/dl/${LIBERATION##*/}" -C "$tmp" --no-same-owner --strip-components=1
+	fonts LiberationSans "Arial" arial arialbd ariali arialbi
+	fonts LiberationSans "Segoe UI" segoeui segoeuib segoeuii segoeuiz
+	fonts LiberationSans "Microsoft Sans Serif" micross
+	fonts LiberationSerif "Times New Roman" times timesbd timesi timesbi
+	fonts LiberationMono "Courier New" cour courbd couri courbi
+	fonts LiberationMono "Consolas" consola consolab consolai consolaz
+	fonts LiberationMono "Lucida Console" lucon
+	cp "$tmp/LICENSE" "$root/share/wine/fonts/LICENSE.liberation"
+fi
