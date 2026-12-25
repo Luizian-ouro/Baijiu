@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* What filter.c and testflt.c say to each other. */
+#ifndef TESTFLT_H
+#define TESTFLT_H
+
+#define FLT_PORT_NAME		L"\\LswFltPort"
+#define FLT_ALTITUDE		L"385777"
+#define FLT_SECOND_ALTITUDE	L"370777"
+
+/* The filter looks only at files in directories with this name.  What it does with a file
+ * depends on how the name of the file starts. */
+#define FLT_DIR			L"\\lswflt\\"
+
+enum behaviour {
+	B_NONE,
+	B_DENY,		/* cannot be opened */
+	B_NOEXEC,	/* cannot be opened for execution */
+	B_REDIRECT,	/* is target.txt */
+	B_XOR,		/* on the disk, every byte is xor'ed with XOR_KEY */
+	B_VIRTUAL,	/* has VIRTUAL_SIZE bytes that the filter makes up */
+	B_KEEP,		/* cannot be renamed or deleted */
+	B_SCAN,		/* the program decides whether it can be opened */
+	B_PEND,		/* reads are held back for a while */
+	B_WORKER,	/* reads are held back, and completed by a worker */
+	B_SYNC,		/* the filter wants to be called in the same thread afterwards */
+	B_NOMAP,	/* cannot be mapped */
+	B_SIZE,		/* pretends to have FAKE_SIZE bytes */
+	B_HIDDEN,	/* isn't in the list of files */
+	B_NOTARGET,	/* nothing can be renamed to this */
+	B_FAIL,		/* closed again after it has been opened */
+	B_SHORT,	/* reads get half of what they ask for */
+	B_COUNT
+};
+
+#define BEHAVIOURS \
+	L"", L"deny", L"noexec", L"redirect", L"xor", L"virtual", L"keep", L"scan", L"pend", L"worker", \
+	L"sync", L"nomap", L"size", L"hidden", L"notarget", L"fail", L"short"
+
+#define XOR_KEY		0x5a
+#define VIRTUAL_SIZE	3000
+#define VIRTUAL_BYTE(offset) ((UCHAR)((offset) * 7 + 3))
+#define FAKE_SIZE	0x123456789LL
+
+/* answered by the filter: every byte of the input is inverted */
+#define FSCTL_LSW_INVERT CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xe77, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+enum command_code {
+	CMD_REPORT,	/* struct report */
+	CMD_LOG,	/* struct entry[]; they are deleted */
+	CMD_KERNEL_IO,	/* work with a file in the driver; path is its directory */
+	CMD_COUNTS,	/* struct counts */
+	CMD_REFUSE	/* fails with STATUS_ACCESS_DENIED */
+};
+
+struct command {
+	ULONG code;
+	WCHAR path[260];
+};
+
+struct report {
+	ULONG checks, failures;
+	char text[4000];
+};
+
+struct entry {
+	UCHAR major, minor, post, instance;
+	ULONG flags;		/* OperationFlags */
+	ULONG status;		/* afterwards */
+	ULONG access;		/* or information class, or control code */
+	ULONG length;
+	ULONGLONG offset;
+	ULONGLONG information;
+	WCHAR name[60];		/* after FLT_DIR */
+	WCHAR target[60];
+};
+
+struct counts {
+	ULONG setups, teardown_starts, teardowns;
+	ULONG contexts[3], cleanups[3];	/* instances, streams, handles */
+	ULONG disconnects;
+	ULONG synchronized;
+};
+
+/* the filter asks whether this is good */
+struct question {
+	ULONG length;
+	UCHAR data[64];
+	WCHAR name[60];
+};
+
+struct answer {
+	ULONG good;
+};
+
+struct connect {
+	ULONG magic;
+	ULONG pid;
+};
+#define CONNECT_MAGIC 0x4c535746
+
+#endif

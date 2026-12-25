@@ -1,0 +1,1119 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+/*
+ * A file system minifilter that does what the ones in security software,
+ * encryption and backup programs do, for filter.c to look at from outside.
+ * It uses documented interfaces only.
+ */
+#include <ntifs.h>
+#define __WINE_ALLOC_SIZE(...)
+#define PFS_FILTER_SECTION_SYNC_OUTPUT void *
+#include <fltkernel.h>
+#include "testflt.h"
+
+#ifndef FLT_PORT_ALL_ACCESS
+#define FLT_PORT_ALL_ACCESS (0x0001 | STANDARD_RIGHTS_ALL)
+#endif
+
+#define TAG 'fwsl'
+#define MAX_ENTRIES 300
+
+typedef NTSTATUS (NTAPI *replace_name_fn)(PFILE_OBJECT, const WCHAR *, USHORT);
+
+struct instance_context {
+	ULONG number;
+};
+
+struct stream_context {
+	LONG opens;
+};
+
+struct handle_context {
+	enum behaviour behaviour;
+};
+
+/* for the callback after a read or write */
+struct swap {
+	UCHAR *buffer;
+	MDL *mdl;
+};
+
+static const WCHAR * const names[] = { BEHAVIOURS };
+static PFLT_FILTER filter;
+static PFLT_PORT server_port, client_port;
+static HANDLE client_pid;
+static replace_name_fn replace_name;
+static struct report *report;
+static struct counts counts;
+static LONG instances;
+
+static KSPIN_LOCK lock;
+static struct entry *entries;
+static ULONG entry_count;
+
+static void check(int ok, int line, const char *what)
+{
+	char *p = report->text, *end = p + sizeof(report->text) - 1;
+
+	report->checks++;
+	if (ok)
+		return;
+	report->failures++;
+	while (*p)
+		p++;
+	if (p + strlen(what) + 13 > end)
+		return;
+	*p++ = '0' + line / 1000 % 10;
+	*p++ = '0' + line / 100 % 10;
+	*p++ = '0' + line / 10 % 10;
+	*p++ = '0' + line % 10;
+	*p++ = ':';
+	*p++ = ' ';
+	while (*what)
+		*p++ = *what++;
+	*p++ = '\n';
+	*p = 0;
+}
+#define CHECK(cond) check(!!(cond), __LINE__, #cond)
+
+static WCHAR lower(WCHAR c)
+{
+	return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+/* does a string start with this? */
+static int starts_with(const WCHAR *str, ULONG len, const WCHAR *prefix)
+{
+	ULONG i;
+
+	for (i = 0; prefix[i]; i++)
+		if (i >= len || lower(str[i]) != prefix[i])
+			return 0;
+	return 1;
+}
+
+/* the part after FLT_DIR, or NULL if it isn't in such a directory */
+static const WCHAR *in_dir(const UNICODE_STRING *path, ULONG *len)
+{
+	const ULONG dir_len = sizeof(FLT_DIR) / sizeof(WCHAR) - 1;
+	ULONG i;
+
+	*len = path->Length / sizeof(WCHAR);
+	for (i = 0; i < *len; i++) {
+		if (starts_with(path->Buffer + i, *len - i, FLT_DIR)) {
+			*len -= i + dir_len;
+			return path->Buffer + i + dir_len;
+		}
+	}
+	return NULL;
+}
+
+static enum behaviour behaviour_of(const UNICODE_STRING *final)
+{
+	int i;
+
+	for (i = 1; i < B_COUNT; i++)
+		if (starts_with(final->Buffer, final->Length / sizeof(WCHAR), names[i]))
+			return i;
+	return B_NONE;
+}
+
+static void copy_name(WCHAR *dst, const UNICODE_STRING *path)
+{
+	ULONG len;
+	const WCHAR *name = in_dir(path, &len);
+
+	if (!name) {
+		name = path->Buffer;
+		len = path->Length / sizeof(WCHAR);
+	}
+	if (len > 59)
+		len = 59;
+	memcpy(dst, name, len * sizeof(WCHAR));
+	dst[len] = 0;
+}
+
+static ULONG instance_number(const FLT_RELATED_OBJECTS *objs)
+{
+	struct instance_context *context;
+	ULONG ret = 0xff;
+
+	if (!FltGetInstanceContext(objs->Instance, (PFLT_CONTEXT *)&context)) {
+		ret = context->number;
+		FltReleaseContext(context);
+	}
+	return ret;
+}
+
+static void log_op(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, int post,
+		   const UNICODE_STRING *path, const UNICODE_STRING *target)
+{
+	const FLT_IO_PARAMETER_BLOCK *iopb = data->Iopb;
+	const FLT_PARAMETERS *params = &iopb->Parameters;
+	struct entry entry;
+	KIRQL irql;
+
+	memset(&entry, 0, sizeof(entry));
+	entry.major = iopb->MajorFunction;
+	entry.minor = iopb->MinorFunction;
+	entry.post = post;
+	entry.instance = instance_number(objs);
+	entry.flags = iopb->OperationFlags;
+	entry.status = data->IoStatus.Status;
+	entry.information = data->IoStatus.Information;
+	switch (iopb->MajorFunction) {
+	case IRP_MJ_CREATE:
+		entry.access = params->Create.SecurityContext->DesiredAccess;
+		entry.length = params->Create.Options;
+		break;
+	case IRP_MJ_READ:
+	case IRP_MJ_WRITE:
+		entry.length = params->Read.Length;
+		entry.offset = params->Read.ByteOffset.QuadPart;
+		break;
+	case IRP_MJ_QUERY_INFORMATION:
+	case IRP_MJ_SET_INFORMATION:
+		entry.length = params->QueryFileInformation.Length;
+		entry.access = params->QueryFileInformation.FileInformationClass;
+		break;
+	case IRP_MJ_LOCK_CONTROL:
+		entry.length = params->LockControl.Length->QuadPart;
+		entry.offset = params->LockControl.ByteOffset.QuadPart;
+		entry.access = params->LockControl.ExclusiveLock;
+		break;
+	case IRP_MJ_FILE_SYSTEM_CONTROL:
+		entry.access = params->FileSystemControl.Common.FsControlCode;
+		entry.length = params->FileSystemControl.Common.InputBufferLength;
+		break;
+	}
+	if (path)
+		copy_name(entry.name, path);
+	if (target)
+		copy_name(entry.target, target);
+
+	KeAcquireSpinLock(&lock, &irql);
+	if (entry_count < MAX_ENTRIES)
+		entries[entry_count++] = entry;
+	KeReleaseSpinLock(&lock, irql);
+}
+
+/* Is it a file of the test?  The name has to be released then. */
+static FLT_FILE_NAME_INFORMATION *get_name(FLT_CALLBACK_DATA *data)
+{
+	FLT_FILE_NAME_INFORMATION *name;
+	ULONG len;
+
+	if (FltGetRequestorProcessId(data) != HandleToULong(client_pid))
+		return NULL;
+	if (FltGetFileNameInformation(data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &name))
+		return NULL;
+	if (!in_dir(&name->Name, &len) || FltParseFileNameInformation(name)) {
+		FltReleaseFileNameInformation(name);
+		return NULL;
+	}
+	return name;
+}
+
+static enum behaviour get_behaviour(const FLT_RELATED_OBJECTS *objs)
+{
+	struct handle_context *context;
+	enum behaviour ret = B_NONE;
+
+	if (!FltGetStreamHandleContext(objs->Instance, objs->FileObject, (PFLT_CONTEXT *)&context)) {
+		ret = context->behaviour;
+		FltReleaseContext(context);
+	}
+	return ret;
+}
+
+static FLT_PREOP_CALLBACK_STATUS complete(FLT_CALLBACK_DATA *data, NTSTATUS status, ULONG_PTR info)
+{
+	data->IoStatus.Status = status;
+	data->IoStatus.Information = info;
+	return FLT_PREOP_COMPLETE;
+}
+
+/* the file is another one */
+static FLT_PREOP_CALLBACK_STATUS redirect(FLT_CALLBACK_DATA *data, const FLT_FILE_NAME_INFORMATION *info)
+{
+	static const WCHAR target[] = L"target.txt";
+	ULONG len = info->Name.Length - info->FinalComponent.Length;
+	NTSTATUS status;
+	WCHAR *name;
+
+	name = ExAllocatePoolWithTag(PagedPool, len + sizeof(target), TAG);
+	if (!name)
+		return complete(data, STATUS_INSUFFICIENT_RESOURCES, 0);
+	memcpy(name, info->Name.Buffer, len);
+	memcpy(name + len / sizeof(WCHAR), target, sizeof(target));
+	status = replace_name(data->Iopb->TargetFileObject, name, len + sizeof(target) - sizeof(WCHAR));
+	ExFreePoolWithTag(name, TAG);
+	return complete(data, status ? status : STATUS_REPARSE, 0 /* IO_REPARSE */);
+}
+
+static FLT_PREOP_CALLBACK_STATUS NTAPI pre_create(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs,
+						  void **context)
+{
+	UCHAR target = data->Iopb->OperationFlags & SL_OPEN_TARGET_DIRECTORY;
+	FLT_PREOP_CALLBACK_STATUS ret = FLT_PREOP_SUCCESS_WITH_CALLBACK;
+	ULONG access = data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
+	FLT_FILE_NAME_INFORMATION *name, *dir;
+	enum behaviour behaviour;
+
+	/* with this flag, the name is that of the directory that will be opened */
+	data->Iopb->OperationFlags &= ~SL_OPEN_TARGET_DIRECTORY;
+	name = get_name(data);
+	data->Iopb->OperationFlags |= target;
+	if (!name)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+	if (target) {
+		log_op(data, objs, 0, NULL, &name->Name);
+		if (!FltGetFileNameInformation(data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &dir)) {
+			CHECK(dir->Name.Length < name->Name.Length);
+			CHECK(starts_with(name->Name.Buffer, name->Name.Length / sizeof(WCHAR), L"\\device\\"));
+			CHECK(!memcmp(dir->Name.Buffer, name->Name.Buffer, dir->Name.Length));
+			FltReleaseFileNameInformation(dir);
+		} else {
+			CHECK(!"FltGetFileNameInformation");
+		}
+		if (behaviour_of(&name->FinalComponent) == B_NOTARGET)
+			ret = complete(data, STATUS_ACCESS_DENIED, 0);
+		else if (behaviour_of(&name->FinalComponent) == B_REDIRECT)
+			ret = redirect(data, name);
+		FltReleaseFileNameInformation(name);
+		*context = NULL;
+		return ret;
+	}
+
+	log_op(data, objs, 0, &name->Name, NULL);
+	behaviour = behaviour_of(&name->FinalComponent);
+	if (instance_number(objs) != 0)
+		behaviour = B_NONE;	/* the second instance only watches */
+	switch (behaviour) {
+	case B_DENY:
+		ret = complete(data, STATUS_ACCESS_DENIED, 0);
+		break;
+	case B_NOEXEC:
+		if (access & (FILE_EXECUTE | GENERIC_EXECUTE))
+			ret = complete(data, STATUS_ACCESS_DENIED, 0);
+		break;
+	case B_REDIRECT:
+		ret = redirect(data, name);
+		break;
+	case B_KEEP:
+		if (data->Iopb->Parameters.Create.Options & FILE_DELETE_ON_CLOSE)
+			ret = complete(data, STATUS_CANNOT_DELETE, 0);
+		break;
+	default:
+		break;
+	}
+	FltReleaseFileNameInformation(name);
+	*context = (void *)(ULONG_PTR)behaviour;
+	return ret;
+}
+
+/* let the program have a look at the file */
+static int is_good(const FLT_RELATED_OBJECTS *objs, const UNICODE_STRING *path)
+{
+	struct question *question;
+	struct answer answer = { 0 };
+	ULONG size = 0, answer_size = sizeof(answer);
+	LARGE_INTEGER offset, timeout;
+	NTSTATUS status;
+	int ret = 0;
+
+	question = ExAllocatePoolWithTag(NonPagedPool, sizeof(*question), TAG);
+	if (!question)
+		return 0;
+	memset(question, 0, sizeof(*question));
+	copy_name(question->name, path);
+	offset.QuadPart = 0;
+	status = FltReadFile(objs->Instance, objs->FileObject, &offset, sizeof(question->data), question->data,
+			     FLTFL_IO_OPERATION_DO_NOT_UPDATE_BYTE_OFFSET, &size, NULL, NULL);
+	CHECK(!status || status == STATUS_END_OF_FILE);
+	question->length = size;
+	timeout.QuadPart = -30 * 10000000LL;
+	status = FltSendMessage(filter, &client_port, question, sizeof(*question), &answer, &answer_size, &timeout);
+	CHECK(!status);
+	CHECK(answer_size == sizeof(answer));
+	if (!status)
+		ret = answer.good;
+	ExFreePoolWithTag(question, TAG);
+	return ret;
+}
+
+static FLT_POSTOP_CALLBACK_STATUS NTAPI post_create(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs,
+						    void *completion, FLT_POST_OPERATION_FLAGS flags)
+{
+	enum behaviour behaviour = (ULONG_PTR)completion;
+	FLT_FILE_NAME_INFORMATION *name;
+	struct handle_context *handle;
+	struct stream_context *stream, *old;
+	NTSTATUS status;
+	BOOLEAN dir;
+
+	if (flags & FLTFL_POST_OPERATION_DRAINING)
+		return FLT_POSTOP_FINISHED_PROCESSING;
+	name = get_name(data);
+	log_op(data, objs, 1, name ? &name->Name : NULL, NULL);
+
+	if (!NT_SUCCESS(data->IoStatus.Status) || data->IoStatus.Status == STATUS_REPARSE)
+		goto done;
+	if (data->Iopb->OperationFlags & SL_OPEN_TARGET_DIRECTORY) {
+		CHECK(!FltIsDirectory(objs->FileObject, objs->Instance, &dir) && dir);
+		CHECK(data->IoStatus.Information == FILE_EXISTS || data->IoStatus.Information == FILE_DOES_NOT_EXIST);
+		goto done;
+	}
+	CHECK(name != NULL);
+
+	if (!FltAllocateContext(filter, FLT_STREAMHANDLE_CONTEXT, sizeof(*handle), PagedPool, (PFLT_CONTEXT *)&handle)) {
+		handle->behaviour = behaviour;
+		status = FltSetStreamHandleContext(objs->Instance, objs->FileObject, FLT_SET_CONTEXT_KEEP_IF_EXISTS, handle, NULL);
+		CHECK(!status);
+		if (!status)
+			InterlockedIncrement((LONG *)&counts.contexts[2]);
+		else
+			InterlockedDecrement((LONG *)&counts.cleanups[2]);
+		FltReleaseContext(handle);
+	}
+
+	if (!FltAllocateContext(filter, FLT_STREAM_CONTEXT, sizeof(*stream), PagedPool, (PFLT_CONTEXT *)&stream)) {
+		stream->opens = 1;
+		old = NULL;
+		status = FltSetStreamContext(objs->Instance, objs->FileObject, FLT_SET_CONTEXT_KEEP_IF_EXISTS, stream,
+					     (PFLT_CONTEXT *)&old);
+		if (!status) {
+			InterlockedIncrement((LONG *)&counts.contexts[1]);
+		} else {
+			CHECK(status == STATUS_FLT_CONTEXT_ALREADY_DEFINED);
+			CHECK(old != NULL);
+			InterlockedDecrement((LONG *)&counts.cleanups[1]);
+			if (old) {
+				InterlockedIncrement(&old->opens);
+				FltReleaseContext(old);
+			}
+		}
+		FltReleaseContext(stream);
+	}
+
+	if (behaviour == B_FAIL || (behaviour == B_SCAN && !is_good(objs, &name->Name))) {
+		FltCancelFileOpen(objs->Instance, objs->FileObject);
+		data->IoStatus.Status = behaviour == B_FAIL ? STATUS_ACCESS_DENIED : STATUS_VIRUS_INFECTED;
+		data->IoStatus.Information = 0;
+	}
+done:
+	if (name)
+		FltReleaseFileNameInformation(name);
+	return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+static void xor(UCHAR *dst, const UCHAR *src, ULONG_PTR size)
+{
+	while (size--)
+		*dst++ = *src++ ^ XOR_KEY;
+}
+
+/* the memory of the program, which is available in every process */
+static UCHAR *map_buffer(FLT_CALLBACK_DATA *data)
+{
+	MDL **mdl, *found;
+
+	if (FltDecodeParameters(data, &mdl, NULL, NULL, NULL))
+		return NULL;
+	if (!*mdl && FltLockUserBuffer(data))
+		return NULL;
+	found = *mdl;
+	return found ? MmGetSystemAddressForMdlSafe(found, NormalPagePriority) : NULL;
+}
+
+/* the operation is to work with another buffer */
+static struct swap *swap_buffer(FLT_CALLBACK_DATA *data, UCHAR *old)
+{
+	ULONG len = data->Iopb->Parameters.Write.Length;
+	struct swap *swap = ExAllocatePoolWithTag(NonPagedPool, sizeof(*swap), TAG);
+
+	if (!swap)
+		return NULL;
+	swap->buffer = ExAllocatePoolWithTag(NonPagedPool, len, TAG);
+	swap->mdl = swap->buffer ? IoAllocateMdl(swap->buffer, len, FALSE, FALSE, NULL) : NULL;
+	if (!swap->mdl) {
+		if (swap->buffer)
+			ExFreePoolWithTag(swap->buffer, TAG);
+		ExFreePoolWithTag(swap, TAG);
+		return NULL;
+	}
+	MmBuildMdlForNonPagedPool(swap->mdl);
+	if (data->Iopb->MajorFunction == IRP_MJ_WRITE) {
+		xor(swap->buffer, old, len);
+		data->Iopb->Parameters.Write.WriteBuffer = swap->buffer;
+		data->Iopb->Parameters.Write.MdlAddress = swap->mdl;
+	} else {
+		data->Iopb->Parameters.Read.ReadBuffer = swap->buffer;
+		data->Iopb->Parameters.Read.MdlAddress = swap->mdl;
+	}
+	FltSetCallbackDataDirty(data);
+	return swap;
+}
+
+static void fill_virtual(FLT_CALLBACK_DATA *data, UCHAR *buffer)
+{
+	ULONGLONG offset = data->Iopb->Parameters.Read.ByteOffset.QuadPart;
+	ULONG len = data->Iopb->Parameters.Read.Length, i;
+
+	if (offset >= VIRTUAL_SIZE) {
+		complete(data, STATUS_END_OF_FILE, 0);
+		return;
+	}
+	if (len > VIRTUAL_SIZE - offset)
+		len = VIRTUAL_SIZE - offset;
+	for (i = 0; i < len; i++)
+		buffer[i] = VIRTUAL_BYTE(offset + i);
+	complete(data, STATUS_SUCCESS, len);
+}
+
+static void NTAPI work_item(PFLT_DEFERRED_IO_WORKITEM item, FLT_CALLBACK_DATA *data, void *context)
+{
+	LARGE_INTEGER time;
+	UCHAR *buffer = context;
+
+	time.QuadPart = -500000;	/* 50 ms */
+	KeDelayExecutionThread(KernelMode, FALSE, &time);
+	if (buffer) {
+		fill_virtual(data, buffer);
+		FltCompletePendedPreOperation(data, FLT_PREOP_COMPLETE, NULL);
+	} else {
+		FltCompletePendedPreOperation(data, FLT_PREOP_SUCCESS_NO_CALLBACK, NULL);
+	}
+	FltFreeDeferredIoWorkItem(item);
+}
+
+static FLT_PREOP_CALLBACK_STATUS NTAPI pre_io(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, void **context)
+{
+	FLT_FILE_NAME_INFORMATION *name = get_name(data);
+	enum behaviour behaviour = get_behaviour(objs);
+	int is_read = data->Iopb->MajorFunction == IRP_MJ_READ;
+	PFLT_DEFERRED_IO_WORKITEM item;
+	UCHAR *buffer;
+
+	*context = NULL;
+	if (!name)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+	log_op(data, objs, 0, &name->Name, NULL);
+	FltReleaseFileNameInformation(name);
+	if (!data->Iopb->Parameters.Read.Length)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+	switch (behaviour) {
+	case B_XOR:
+		buffer = map_buffer(data);
+		CHECK(buffer != NULL);
+		if (buffer && (*context = swap_buffer(data, buffer)))
+			return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+		return complete(data, STATUS_INSUFFICIENT_RESOURCES, 0);
+	case B_VIRTUAL:
+		if (!is_read)
+			return complete(data, STATUS_MEDIA_WRITE_PROTECTED, 0);
+		buffer = map_buffer(data);
+		CHECK(buffer != NULL);
+		if (buffer)
+			fill_virtual(data, buffer);
+		return FLT_PREOP_COMPLETE;
+	case B_PEND:
+	case B_WORKER:
+		if (!is_read)
+			break;
+		buffer = NULL;
+		if (behaviour == B_WORKER) {
+			buffer = map_buffer(data);
+			CHECK(buffer != NULL);
+		}
+		item = FltAllocateDeferredIoWorkItem();
+		CHECK(item != NULL);
+		if (FltQueueDeferredIoWorkItem(item, data, work_item, DelayedWorkQueue, buffer)) {
+			CHECK(!"FltQueueDeferredIoWorkItem");
+			FltFreeDeferredIoWorkItem(item);
+			break;
+		}
+		return FLT_PREOP_PENDING;
+	case B_SYNC:
+		*context = KeGetCurrentThread();
+		return FLT_PREOP_SYNCHRONIZE;
+	case B_SHORT:
+		if (is_read && data->Iopb->Parameters.Read.Length > 1) {
+			data->Iopb->Parameters.Read.Length /= 2;
+			FltSetCallbackDataDirty(data);
+		}
+		break;
+	default:
+		break;
+	}
+	return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+
+static FLT_POSTOP_CALLBACK_STATUS NTAPI post_io_safe(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs,
+						     void *completion, FLT_POST_OPERATION_FLAGS flags)
+{
+	struct swap *swap = completion;
+	UCHAR *buffer;
+
+	if (data->Iopb->MajorFunction == IRP_MJ_READ && NT_SUCCESS(data->IoStatus.Status) &&
+	    !(flags & FLTFL_POST_OPERATION_DRAINING)) {
+		/* these are the program's own parameters again */
+		CHECK(data->Iopb->Parameters.Read.ReadBuffer != swap->buffer);
+		buffer = map_buffer(data);
+		CHECK(buffer != NULL);
+		if (buffer)
+			xor(buffer, swap->buffer, data->IoStatus.Information);
+	}
+	ExFreePoolWithTag(swap->buffer, TAG);
+	ExFreePoolWithTag(swap, TAG);
+	return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+static FLT_POSTOP_CALLBACK_STATUS NTAPI post_io(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs,
+						void *completion, FLT_POST_OPERATION_FLAGS flags)
+{
+	FLT_POSTOP_CALLBACK_STATUS ret = FLT_POSTOP_FINISHED_PROCESSING;
+	enum behaviour behaviour = get_behaviour(objs);
+
+	log_op(data, objs, 1, NULL, NULL);
+	if (behaviour == B_SYNC && completion) {
+		if (completion == KeGetCurrentThread())
+			InterlockedIncrement((LONG *)&counts.synchronized);
+	} else if (completion) {
+		if (!FltDoCompletionProcessingWhenSafe(data, objs, completion, flags, post_io_safe, &ret))
+			CHECK(!"FltDoCompletionProcessingWhenSafe");
+	}
+	return ret;
+}
+
+static FLT_PREOP_CALLBACK_STATUS NTAPI pre_set_info(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, void **context)
+{
+	ULONG class = data->Iopb->Parameters.SetFileInformation.FileInformationClass;
+	FLT_FILE_NAME_INFORMATION *name = get_name(data), *target = NULL;
+	FILE_RENAME_INFORMATION *info = data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+	FLT_PREOP_CALLBACK_STATUS ret = FLT_PREOP_SUCCESS_WITH_CALLBACK;
+
+	*context = NULL;
+	if (!name)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+	switch (class) {
+	case 65:	/* FileRenameInformationEx */
+	case FileRenameInformation:
+	case FileLinkInformation:
+		if (FltGetDestinationFileNameInformation(objs->Instance, objs->FileObject, info->RootDirectory, info->FileName,
+							 info->FileNameLength, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+							 &target))
+			CHECK(!"FltGetDestinationFileNameInformation");
+		CHECK(data->Iopb->Parameters.SetFileInformation.ParentOfTarget != NULL ||
+		      (!info->RootDirectory && info->FileName[0] != '\\'));
+		/* fall through */
+	case 64:	/* FileDispositionInformationEx */
+	case FileDispositionInformation:
+		if (get_behaviour(objs) == B_KEEP && class != FileLinkInformation)
+			ret = complete(data, STATUS_ACCESS_DENIED, 0);
+		break;
+	}
+	log_op(data, objs, 0, &name->Name, target ? &target->Name : NULL);
+	if (target)
+		FltReleaseFileNameInformation(target);
+	FltReleaseFileNameInformation(name);
+	return ret;
+}
+
+/* other operations that are only written down */
+static FLT_PREOP_CALLBACK_STATUS NTAPI pre_other(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, void **context)
+{
+	FLT_FILE_NAME_INFORMATION *name = get_name(data);
+
+	*context = NULL;
+	if (!name)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+	log_op(data, objs, 0, &name->Name, NULL);
+	FltReleaseFileNameInformation(name);
+	return data->Iopb->MajorFunction == IRP_MJ_CLOSE ? FLT_PREOP_SUCCESS_NO_CALLBACK : FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+
+static FLT_POSTOP_CALLBACK_STATUS NTAPI post_other(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs,
+						   void *completion, FLT_POST_OPERATION_FLAGS flags)
+{
+	FILE_STANDARD_INFORMATION *info = data->Iopb->Parameters.QueryFileInformation.InfoBuffer;
+
+	if (flags & FLTFL_POST_OPERATION_DRAINING)
+		return FLT_POSTOP_FINISHED_PROCESSING;
+	if (data->Iopb->MajorFunction == IRP_MJ_QUERY_INFORMATION && NT_SUCCESS(data->IoStatus.Status) &&
+	    data->Iopb->Parameters.QueryFileInformation.FileInformationClass == FileStandardInformation &&
+	    get_behaviour(objs) == B_SIZE)
+		info->EndOfFile.QuadPart = FAKE_SIZE;
+	log_op(data, objs, 1, NULL, NULL);
+	return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+static FLT_PREOP_CALLBACK_STATUS NTAPI pre_fsctl(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, void **context)
+{
+	FLT_PARAMETERS *params = &data->Iopb->Parameters;
+	UCHAR *buffer = params->FileSystemControl.Buffered.SystemBuffer;
+	FLT_FILE_NAME_INFORMATION *name = get_name(data);
+	ULONG i, len;
+
+	*context = NULL;
+	if (!name)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+	log_op(data, objs, 0, &name->Name, NULL);
+	FltReleaseFileNameInformation(name);
+	if (params->FileSystemControl.Common.FsControlCode != FSCTL_LSW_INVERT)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+	len = params->FileSystemControl.Buffered.InputBufferLength;
+	if (len > params->FileSystemControl.Buffered.OutputBufferLength)
+		return complete(data, STATUS_BUFFER_TOO_SMALL, 0);
+	for (i = 0; i < len; i++)
+		buffer[i] = ~buffer[i];
+	return complete(data, STATUS_SUCCESS, len);
+}
+
+static FLT_PREOP_CALLBACK_STATUS NTAPI pre_section(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, void **context)
+{
+	*context = NULL;
+	if (get_behaviour(objs) != B_NOMAP)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+	return complete(data, STATUS_ACCESS_DENIED, 0);
+}
+
+static FLT_PREOP_CALLBACK_STATUS NTAPI pre_dir(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, void **context)
+{
+	FLT_FILE_NAME_INFORMATION *name = get_name(data);
+
+	*context = NULL;
+	if (!name)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+	FltReleaseFileNameInformation(name);
+	if (data->Iopb->MinorFunction != IRP_MN_QUERY_DIRECTORY)
+		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+	return FLT_PREOP_SYNCHRONIZE;
+}
+
+/* Take the hidden files out of the list.  Returns 0 if nothing is left. */
+static int hide_files(UCHAR *buffer, ULONG class)
+{
+	ULONG *next = (ULONG *)buffer, *prev = NULL, offset, len;
+	UCHAR *entry = buffer;
+	int count = 0;
+
+	switch (class) {
+	case FileDirectoryInformation:		offset = 64; break;
+	case FileFullDirectoryInformation:	offset = 68; break;
+	case FileBothDirectoryInformation:	offset = 94; break;
+	case FileNamesInformation:		offset = 12; break;
+	case FileIdBothDirectoryInformation:	offset = 104; break;
+	case FileIdFullDirectoryInformation:	offset = 80; break;
+	default: return 1;
+	}
+	for (;;) {
+		next = (ULONG *)entry;
+		len = *(ULONG *)(entry + (class == FileNamesInformation ? 8 : 60)) / sizeof(WCHAR);
+		if (starts_with((WCHAR *)(entry + offset), len, names[B_HIDDEN])) {
+			if (prev && *next) {
+				*prev += *next;
+			} else if (prev) {
+				*prev = 0;
+			} else if (*next) {
+				/* the first one; what comes after it moves to the front */
+				UCHAR *second = entry + *next, *end = second;
+				ULONG name_len;
+
+				while (*(ULONG *)end)
+					end += *(ULONG *)end;
+				name_len = *(ULONG *)(end + (class == FileNamesInformation ? 8 : 60));
+				memmove(entry, second, end + offset + name_len - second);
+				continue;
+			}
+		} else {
+			prev = next;
+			count++;
+		}
+		if (!*next)
+			return count;
+		entry += *next;
+	}
+}
+
+static FLT_POSTOP_CALLBACK_STATUS NTAPI post_dir(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs,
+						 void *completion, FLT_POST_OPERATION_FLAGS flags)
+{
+	FLT_PARAMETERS *params = &data->Iopb->Parameters;
+	UCHAR *buffer;
+
+	if (flags & FLTFL_POST_OPERATION_DRAINING)
+		return FLT_POSTOP_FINISHED_PROCESSING;
+	buffer = NT_SUCCESS(data->IoStatus.Status) ? map_buffer(data) : NULL;
+	while (buffer && NT_SUCCESS(data->IoStatus.Status) &&
+	       !hide_files(buffer, params->DirectoryControl.QueryDirectory.FileInformationClass)) {
+		/* it would mean the end of the list; ask for the next ones */
+		data->Iopb->OperationFlags &= ~SL_RESTART_SCAN;
+		FltSetCallbackDataDirty(data);
+		FltReissueSynchronousIo(objs->Instance, data);
+	}
+	return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+static const FLT_OPERATION_REGISTRATION operations[] = {
+	{ IRP_MJ_CREATE, 0, pre_create, post_create },
+	{ IRP_MJ_READ, 0, pre_io, post_io },
+	{ IRP_MJ_WRITE, 0, pre_io, post_io },
+	{ IRP_MJ_SET_INFORMATION, 0, pre_set_info, post_other },
+	{ IRP_MJ_QUERY_INFORMATION, 0, pre_other, post_other },
+	{ IRP_MJ_DIRECTORY_CONTROL, 0, pre_dir, post_dir },
+	{ IRP_MJ_FILE_SYSTEM_CONTROL, 0, pre_fsctl, NULL },
+	{ IRP_MJ_LOCK_CONTROL, 0, pre_other, post_other },
+	{ IRP_MJ_FLUSH_BUFFERS, 0, pre_other, post_other },
+	{ IRP_MJ_CLEANUP, 0, pre_other, post_other },
+	{ IRP_MJ_CLOSE, 0, pre_other, NULL },
+	{ IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION, 0, pre_section, NULL },
+	{ IRP_MJ_OPERATION_END }
+};
+
+static void NTAPI context_cleanup(PFLT_CONTEXT context, FLT_CONTEXT_TYPE type)
+{
+	int i = type == FLT_INSTANCE_CONTEXT ? 0 : type == FLT_STREAM_CONTEXT ? 1 : 2;
+
+	InterlockedIncrement((LONG *)&counts.cleanups[i]);
+}
+
+static const FLT_CONTEXT_REGISTRATION contexts[] = {
+	{ FLT_INSTANCE_CONTEXT, 0, context_cleanup, sizeof(struct instance_context), TAG },
+	{ FLT_STREAM_CONTEXT, 0, context_cleanup, sizeof(struct stream_context), TAG },
+	{ FLT_STREAMHANDLE_CONTEXT, 0, context_cleanup, sizeof(struct handle_context), TAG },
+	{ FLT_CONTEXT_END }
+};
+
+static NTSTATUS NTAPI instance_setup(const FLT_RELATED_OBJECTS *objs, FLT_INSTANCE_SETUP_FLAGS flags,
+				     DEVICE_TYPE type, FLT_FILESYSTEM_TYPE fs)
+{
+	FLT_VOLUME_PROPERTIES props;
+	struct instance_context *context;
+	WCHAR name[100];
+	UNICODE_STRING str = { 0, sizeof(name), name };
+	ULONG size = 0;
+	NTSTATUS status;
+
+	CHECK(type == FILE_DEVICE_DISK_FILE_SYSTEM || type == FILE_DEVICE_NETWORK_FILE_SYSTEM ||
+	      type == FILE_DEVICE_CD_ROM_FILE_SYSTEM);
+	CHECK(fs != FLT_FSTYPE_UNKNOWN);
+	if (type != FILE_DEVICE_DISK_FILE_SYSTEM)
+		return STATUS_FLT_DO_NOT_ATTACH;
+	CHECK(objs->Filter == filter && objs->Volume && objs->Instance && !objs->FileObject);
+
+	status = FltGetVolumeProperties(objs->Volume, &props, sizeof(props), &size);
+	CHECK(!status || status == STATUS_BUFFER_OVERFLOW);
+	CHECK(props.SectorSize && !(props.SectorSize & (props.SectorSize - 1)));
+	CHECK(!FltGetVolumeName(objs->Volume, &str, &size));
+	CHECK(str.Length == size && starts_with(str.Buffer, str.Length / sizeof(WCHAR), L"\\device\\"));
+
+	status = FltAllocateContext(filter, FLT_INSTANCE_CONTEXT, sizeof(*context), NonPagedPool, (PFLT_CONTEXT *)&context);
+	CHECK(!status);
+	if (status)
+		return STATUS_FLT_DO_NOT_ATTACH;
+	/* the test attaches a second one by hand */
+	context->number = (flags & FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT) ? 1 : 0;
+	status = FltSetInstanceContext(objs->Instance, FLT_SET_CONTEXT_KEEP_IF_EXISTS, context, NULL);
+	CHECK(!status);
+	InterlockedIncrement((LONG *)&counts.contexts[0]);
+	FltReleaseContext(context);
+	InterlockedIncrement((LONG *)&counts.setups);
+	InterlockedIncrement(&instances);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI query_teardown(const FLT_RELATED_OBJECTS *objs, FLT_INSTANCE_QUERY_TEARDOWN_FLAGS flags)
+{
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI teardown_start(const FLT_RELATED_OBJECTS *objs, FLT_INSTANCE_TEARDOWN_FLAGS flags)
+{
+	InterlockedIncrement((LONG *)&counts.teardown_starts);
+}
+
+static void NTAPI teardown_complete(const FLT_RELATED_OBJECTS *objs, FLT_INSTANCE_TEARDOWN_FLAGS flags)
+{
+	InterlockedIncrement((LONG *)&counts.teardowns);
+	InterlockedDecrement(&instances);
+}
+
+/* A filter works with files itself, without being asked about that. */
+/* what security software asks to find out about others and itself */
+static void test_information(PFLT_VOLUME volume, PFLT_INSTANCE instance)
+{
+	union {
+		FILTER_AGGREGATE_BASIC_INFORMATION filter;
+		INSTANCE_FULL_INFORMATION instance;
+		FILTER_VOLUME_BASIC_INFORMATION volume;
+		WCHAR text[300];
+	} info;
+	ULONG size, i, found = 0;
+	NTSTATUS status;
+
+	CHECK(FltGetFilterInformation(filter, FilterAggregateBasicInformation, &info, 0, &size) == STATUS_BUFFER_TOO_SMALL);
+	CHECK(size == sizeof(info.filter) + 2 * 6 * sizeof(WCHAR));
+	CHECK(!FltGetFilterInformation(filter, FilterAggregateBasicInformation, &info, size, &size));
+	CHECK(info.filter.Type.MiniFilter.FilterNameLength == 6 * sizeof(WCHAR));
+	CHECK(info.filter.Type.MiniFilter.FilterAltitudeLength == 6 * sizeof(WCHAR));
+	CHECK(info.text[info.filter.Type.MiniFilter.FilterAltitudeBufferOffset / sizeof(WCHAR)] == FLT_ALTITUDE[0]);
+
+	for (i = 0; i < 100; i++) {
+		status = FltEnumerateFilterInformation(i, FilterAggregateBasicInformation, &info, sizeof(info), &size);
+		if (status)
+			break;
+		if (info.text[info.filter.Type.MiniFilter.FilterNameBufferOffset / sizeof(WCHAR)] == 'l')
+			found++;
+	}
+	CHECK(status == STATUS_NO_MORE_ENTRIES && found == 1);
+
+	CHECK(!FltGetInstanceInformation(instance, InstanceFullInformation, &info, sizeof(info), &size));
+	CHECK(info.instance.FilterNameLength == 6 * sizeof(WCHAR) && info.instance.AltitudeLength == 6 * sizeof(WCHAR));
+	CHECK(info.text[info.instance.FilterNameBufferOffset / sizeof(WCHAR)] == 'l');
+	CHECK(info.text[info.instance.VolumeNameBufferOffset / sizeof(WCHAR)] == '\\');
+
+	for (i = 0; !(status = FltEnumerateInstanceInformationByFilter(filter, i, InstanceFullInformation, &info,
+								       sizeof(info), &size)); i++)
+		CHECK(info.text[info.instance.FilterNameBufferOffset / sizeof(WCHAR)] == 'l');
+	CHECK(status == STATUS_NO_MORE_ENTRIES && i >= 1);
+	for (i = 0; !(status = FltEnumerateInstanceInformationByVolume(volume, i, InstanceFullInformation, &info,
+								       sizeof(info), &size)); i++)
+		;
+	CHECK(status == STATUS_NO_MORE_ENTRIES && i >= 1);
+	for (i = 0; !(status = FltEnumerateVolumeInformation(filter, i, FilterVolumeBasicInformation, &info,
+							     sizeof(info), &size)); i++)
+		CHECK(info.volume.FilterVolumeName[0] == '\\');
+	CHECK(status == STATUS_NO_MORE_ENTRIES && i >= 1);
+}
+
+static NTSTATUS kernel_io(const WCHAR *dir)
+{
+	static const char text[] = "written by the filter";
+	PFLT_INSTANCE *list = NULL;
+	PFLT_INSTANCE instance = NULL;
+	PFLT_VOLUME volume = NULL;
+	DEVICE_OBJECT *disk = NULL;
+	UNICODE_STRING str, drive;
+	OBJECT_ATTRIBUTES attr;
+	IO_STATUS_BLOCK io;
+	FILE_STANDARD_INFORMATION std;
+	FILE_END_OF_FILE_INFORMATION eof;
+	FILE_DISPOSITION_INFORMATION disposition;
+	FILE_OBJECT *file = NULL;
+	LARGE_INTEGER offset;
+	WCHAR *path;
+	char buffer[64];
+	HANDLE handle;
+	ULONG count = 0, size, len = 0, before = entry_count;
+	NTSTATUS status;
+	BOOLEAN flag;
+
+	path = ExAllocatePoolWithTag(PagedPool, 1024, TAG);
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	while (dir[len] && len < 400) {
+		path[len] = dir[len];
+		len++;
+	}
+	memcpy(path + len, L"\\kernel.txt", sizeof(L"\\kernel.txt"));
+	RtlInitUnicodeString(&str, path);
+	/* the drive, for a short while */
+	str.Length = 6 * sizeof(WCHAR);
+	CHECK(!FltGetVolumeFromName(filter, &str, &volume) && volume);
+	str.Length = (len + 11) * sizeof(WCHAR);
+	if (!volume)
+		goto done;
+
+	/* from the volume to its drive letter */
+	CHECK(!FltGetDiskDeviceObject(volume, &disk) && disk);
+	if (disk) {
+		status = IoVolumeDeviceToDosName(disk, &drive);
+		CHECK(!status);
+		if (!status) {
+			CHECK(drive.Length == 2 * sizeof(WCHAR) && drive.Buffer[0] == path[4] && drive.Buffer[1] == ':');
+			ExFreePool(drive.Buffer);
+		}
+		ObDereferenceObject(disk);
+	}
+
+	status = FltEnumerateInstances(volume, filter, NULL, 0, &count);
+	CHECK(status == STATUS_BUFFER_TOO_SMALL && count >= 1);
+	list = ExAllocatePoolWithTag(PagedPool, count * sizeof(*list), TAG);
+	CHECK(!FltEnumerateInstances(volume, filter, list, count, &count));
+	instance = list[0];
+	while (count > 1)
+		FltObjectDereference(list[--count]);
+	test_information(volume, instance);
+	FltObjectDereference(volume);
+
+	InitializeObjectAttributes(&attr, &str, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+	status = FltCreateFileEx(filter, instance, &handle, &file, GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE, &attr, &io,
+				 NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
+				 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0, IO_IGNORE_SHARE_ACCESS_CHECK);
+	CHECK(!status);
+	CHECK(io.Information == FILE_CREATED);
+	if (status)
+		goto done;
+	CHECK(file && file->Type == 5 /* IO_TYPE_FILE */);
+
+	offset.QuadPart = 100;
+	size = 0;
+	CHECK(!FltWriteFile(instance, file, &offset, sizeof(text), (void *)text, 0, &size, NULL, NULL));
+	CHECK(size == sizeof(text));
+	CHECK(!FltQueryInformationFile(instance, file, &std, sizeof(std), FileStandardInformation, &size));
+	CHECK(size == sizeof(std));
+	CHECK(std.EndOfFile.QuadPart == 100 + sizeof(text) && !std.Directory && std.NumberOfLinks == 1);
+	size = 0;
+	memset(buffer, 1, sizeof(buffer));
+	CHECK(!FltReadFile(instance, file, &offset, sizeof(buffer), buffer, 0, &size, NULL, NULL));
+	CHECK(size == sizeof(text) && RtlCompareMemory(buffer, text, size) == size && buffer[size] == 1);
+	eof.EndOfFile.QuadPart = 7;
+	CHECK(!FltSetInformationFile(instance, file, &eof, sizeof(eof), FileEndOfFileInformation));
+	CHECK(!FltQueryInformationFile(instance, file, &std, sizeof(std), FileStandardInformation, NULL));
+	CHECK(std.EndOfFile.QuadPart == 7);
+	CHECK(FltReadFile(instance, file, &offset, sizeof(buffer), buffer, 0, &size, NULL, NULL) == STATUS_END_OF_FILE);
+	CHECK(!FltFlushBuffers(instance, file));
+	CHECK(!FltIsDirectory(file, instance, &flag) && !flag);
+	disposition.DeleteFile = TRUE;
+	CHECK(!FltSetInformationFile(instance, file, &disposition, sizeof(disposition), FileDispositionInformation));
+	ObDereferenceObject(file);
+	CHECK(!FltClose(handle));
+	CHECK(FltCreateFile(filter, instance, &handle, GENERIC_READ | SYNCHRONIZE, &attr, &io, NULL, 0, 7, FILE_OPEN,
+			    FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0, 0) == STATUS_OBJECT_NAME_NOT_FOUND);
+	CHECK(entry_count == before);
+done:
+	if (instance)
+		FltObjectDereference(instance);
+	if (list)
+		ExFreePoolWithTag(list, TAG);
+	ExFreePoolWithTag(path, TAG);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI port_connect(PFLT_PORT port, void *cookie, void *context, ULONG size, void **connection)
+{
+	struct connect *connect = context;
+
+	CHECK(cookie == &client_port);
+	if (size != sizeof(*connect) || connect->magic != CONNECT_MAGIC)
+		return STATUS_INVALID_PARAMETER;
+	CHECK(PsGetCurrentProcessId() == ULongToHandle(connect->pid));
+	client_pid = PsGetCurrentProcessId();
+	client_port = port;
+	*connection = &client_pid;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI port_disconnect(void *connection)
+{
+	InterlockedIncrement((LONG *)&counts.disconnects);
+	client_pid = 0;
+	FltCloseClientPort(filter, &client_port);
+}
+
+static NTSTATUS answer(void *output, ULONG size, ULONG *ret, const void *data, ULONG len)
+{
+	if (size < len)
+		return STATUS_BUFFER_TOO_SMALL;
+	memcpy(output, data, len);
+	*ret = len;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI port_message(void *connection, void *input, ULONG in_size, void *output, ULONG out_size, ULONG *ret)
+{
+	struct command *command = input;
+	struct entry *copy;
+	ULONG count;
+	NTSTATUS status;
+	KIRQL irql;
+
+	CHECK(connection == &client_pid);
+	*ret = 0;
+	if (in_size != sizeof(*command))
+		return STATUS_INVALID_PARAMETER;
+	switch (command->code) {
+	case CMD_REPORT:
+		return answer(output, out_size, ret, report, sizeof(*report));
+	case CMD_COUNTS:
+		return answer(output, out_size, ret, &counts, sizeof(counts));
+	case CMD_LOG:
+		/* the memory of the program isn't available with a spin lock */
+		copy = ExAllocatePoolWithTag(NonPagedPool, MAX_ENTRIES * sizeof(*copy), TAG);
+		if (!copy)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		KeAcquireSpinLock(&lock, &irql);
+		count = entry_count;
+		memcpy(copy, entries, count * sizeof(*copy));
+		entry_count = 0;
+		KeReleaseSpinLock(&lock, irql);
+		status = answer(output, out_size, ret, copy, count * sizeof(*copy));
+		ExFreePoolWithTag(copy, TAG);
+		return status;
+	case CMD_KERNEL_IO:
+		return kernel_io(command->path);
+	default:
+		return STATUS_ACCESS_DENIED;
+	}
+}
+
+static NTSTATUS NTAPI unload(FLT_FILTER_UNLOAD_FLAGS flags)
+{
+	FltCloseCommunicationPort(server_port);
+	FltUnregisterFilter(filter);
+	ExFreePoolWithTag(entries, TAG);
+	ExFreePoolWithTag(report, TAG);
+	return STATUS_SUCCESS;
+}
+
+static const FLT_REGISTRATION registration = {
+	.Size = sizeof(registration),
+	.Version = FLT_REGISTRATION_VERSION,
+	.ContextRegistration = contexts,
+	.OperationRegistration = operations,
+	.FilterUnloadCallback = unload,
+	.InstanceSetupCallback = instance_setup,
+	.InstanceQueryTeardownCallback = query_teardown,
+	.InstanceTeardownStartCallback = teardown_start,
+	.InstanceTeardownCompleteCallback = teardown_complete,
+};
+
+NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
+{
+	PSECURITY_DESCRIPTOR sd;
+	OBJECT_ATTRIBUTES attr;
+	UNICODE_STRING str;
+	NTSTATUS status;
+
+	KeInitializeSpinLock(&lock);
+	RtlInitUnicodeString(&str, L"IoReplaceFileObjectName");
+	replace_name = (replace_name_fn)MmGetSystemRoutineAddress(&str);
+	report = ExAllocatePoolWithTag(NonPagedPool, sizeof(*report), TAG);
+	entries = ExAllocatePoolWithTag(NonPagedPool, MAX_ENTRIES * sizeof(*entries), TAG);
+	if (!report || !entries || !replace_name)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	memset(report, 0, sizeof(*report));
+
+	status = FltRegisterFilter(driver, &registration, &filter);
+	if (status)
+		return status;
+	status = FltBuildDefaultSecurityDescriptor(&sd, FLT_PORT_ALL_ACCESS);
+	if (!status) {
+		RtlInitUnicodeString(&str, FLT_PORT_NAME);
+		InitializeObjectAttributes(&attr, &str, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, sd);
+		status = FltCreateCommunicationPort(filter, &server_port, &attr, &client_port, port_connect, port_disconnect,
+						    port_message, 1);
+		FltFreeSecurityDescriptor(sd);
+	}
+	if (!status) {
+		status = FltStartFiltering(filter);
+		if (status)
+			FltCloseCommunicationPort(server_port);
+	}
+	if (status)
+		FltUnregisterFilter(filter);
+	return status;
+}

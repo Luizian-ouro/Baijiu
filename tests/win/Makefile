@@ -15,6 +15,16 @@ CONSOLE += wdf wdfpnp drvinst
 TARGETS += $(WDFDRIVERS:%=$(O)/%32.sys) $(WDFDRIVERS:%=$(O)/%64.sys)
 endif
 
+# file system filters need the header and the libraries of the filter manager in LSW's Wine
+WINESRC ?= $(or $(LSW_SRC),../../src)/proton-wine
+WINEOBJ ?= $(or $(LSW_OBJ),../../build)/wine
+FLTMGR = $(WINEOBJ)/dlls/fltmgr.sys/$(1)-windows/libfltmgr.a
+FLTLIB = $(WINEOBJ)/dlls/fltlib/$(1)-windows/libfltlib.a
+ifneq ($(and $(wildcard $(WINESRC)/include/ddk/fltkernel.h),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += filter
+TARGETS += $(O)/testflt32.sys $(O)/testflt64.sys
+endif
+
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
@@ -43,6 +53,29 @@ $(O)/testdrv64.sys: testdrv.c testdrv.h testhw.h | $(O)
 	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
 $(O)/driver32.exe $(O)/driver64.exe: testdrv.h
+
+# Wine's "make all" leaves out libraries that nothing in Wine uses
+$(foreach a,i386 x86_64,$(call FLTMGR,$(a))): $(WINESRC)/dlls/fltmgr.sys/fltmgr.sys.spec
+	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
+$(foreach a,i386 x86_64,$(call FLTLIB,$(a))): $(WINESRC)/dlls/fltlib/fltlib.spec
+	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
+
+$(O)/include/fltkernel.h: $(WINESRC)/include/ddk/fltkernel.h
+	mkdir -p $(@D)
+	cp $< $@
+FLTFLAGS = -Wno-unknown-pragmas -Wno-attributes -Wno-array-bounds -I$(O)/include
+$(O)/testflt32.sys: testflt.c testflt.h $(O)/include/fltkernel.h $(call FLTMGR,i386)
+	$(CC32) $(CFLAGS) $(FLTFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+		$(call FLTMGR,i386) -lntoskrnl -lhal -lgcc
+$(O)/testflt64.sys: testflt.c testflt.h $(O)/include/fltkernel.h $(call FLTMGR,x86_64)
+	$(CC64) $(CFLAGS) $(FLTFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+		$(call FLTMGR,x86_64) -lntoskrnl -lhal -lgcc
+
+$(O)/filter32.exe $(O)/filter64.exe: testflt.h
+$(O)/filter32.exe: $(call FLTLIB,i386)
+$(O)/filter32.exe: filter_LIBS = $(call FLTLIB,i386) -lntdll
+$(O)/filter64.exe: $(call FLTLIB,x86_64)
+$(O)/filter64.exe: filter_LIBS = $(call FLTLIB,x86_64) -lntdll
 
 # KMDF_VERSION is the minor version whose headers the driver is built with
 KMDF_VERSION ?= 15

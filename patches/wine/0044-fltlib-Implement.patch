@@ -1,0 +1,773 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 19:58:25 +0000
+Subject: [PATCH] fltlib: Implement.
+
+---
+ dlls/fltlib/Makefile.in |   5 +-
+ dlls/fltlib/fltlib.c    | 640 ++++++++++++++++++++++++++++++++++++++--
+ dlls/fltlib/fltlib.spec |  46 +--
+ 3 files changed, 643 insertions(+), 48 deletions(-)
+
+diff --git a/dlls/fltlib/Makefile.in b/dlls/fltlib/Makefile.in
+index dc889c3..1a43c6b 100644
+--- a/dlls/fltlib/Makefile.in
++++ b/dlls/fltlib/Makefile.in
+@@ -1,7 +1,8 @@
+ MODULE    = fltlib.dll
+-
+-EXTRADLLFLAGS = -Wb,--prefer-native
++IMPORTLIB = fltlib
++IMPORTS   = advapi32
+ 
+ SOURCES = \
+ 	fltlib.c \
++	fltlib.spec \
+ 	rsrc.rc
+diff --git a/dlls/fltlib/fltlib.c b/dlls/fltlib/fltlib.c
+index a6cf060..ed4e7df 100644
+--- a/dlls/fltlib/fltlib.c
++++ b/dlls/fltlib/fltlib.c
+@@ -18,65 +18,659 @@
+ 
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
++#include "winsvc.h"
++#include "winioctl.h"
++#include "winternl.h"
++#include "fltuser.h"
++#include "wine/file_filter.h"
++#include "wine/filter_info.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(fltlib);
+ 
++/* a filter, an instance, or a search */
++struct object
++{
++    struct filter_query_params params;
++    WCHAR                      instance[128];
++    int                        host;            /* the next one to ask */
++};
++
++static const WCHAR * const device_names[] = { FILE_FILTER_DEVICE_64, FILE_FILTER_DEVICE_32 };
++
++static HRESULT hresult_from_status( NTSTATUS status )
++{
++    if (!status) return S_OK;
++    /* the errors of the filter manager have the same numbers */
++    if ((status & 0x0fff0000) == 0x001c0000) return (status & 0xffff) | (NT_ERROR( status ) ? 0x801f0000 : 0x001f0000);
++    return HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ));
++}
++
++static NTSTATUS open_device( const WCHAR *path, ACCESS_MASK access, ULONG options, SECURITY_ATTRIBUTES *sa, HANDLE *handle )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    IO_STATUS_BLOCK io;
++
++    RtlInitUnicodeString( &name, path );
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, sa ? sa->lpSecurityDescriptor : NULL );
++    if (sa && sa->bInheritHandle) attr.Attributes |= OBJ_INHERIT;
++    return NtOpenFile( handle, access, &attr, &io, 0, options );
++}
++
++/* requests fail like this once the driver is gone */
++static NTSTATUS get_port_status( NTSTATUS status )
++{
++    return status == STATUS_FILE_DELETED ? STATUS_PORT_DISCONNECTED : status;
++}
++
++/* send a request and wait for its end, also if somebody else uses the handle at the same time */
++static NTSTATUS call_device( HANDLE handle, ULONG code, const void *in, ULONG in_size, void *out, ULONG out_size, ULONG *ret_size )
++{
++    IO_STATUS_BLOCK io = {{0}};
++    NTSTATUS status;
++    HANDLE event;
++
++    if ((status = NtCreateEvent( &event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE ))) return status;
++    status = NtDeviceIoControlFile( handle, event, NULL, NULL, &io, code, (void *)in, in_size, out, out_size );
++    if (status == STATUS_PENDING)
++    {
++        NtWaitForSingleObject( event, FALSE, NULL );
++        status = io.Status;
++    }
++    if (ret_size) *ret_size = NT_ERROR( status ) ? 0 : io.Information;
++    NtClose( event );
++    return status;
++}
++
++static void start_filter_manager(void)
++{
++    SC_HANDLE manager, service;
++
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return;
++    if ((service = OpenServiceW( manager, L"FltMgr", SERVICE_START )))
++    {
++        StartServiceW( service, 0, NULL );
++        CloseServiceHandle( service );
++    }
++    CloseServiceHandle( manager );
++}
++
++/* ask the filter managers; 32-bit drivers have their own one */
++static NTSTATUS call_manager( int host, ULONG code, const void *in, ULONG in_size, void *out, ULONG out_size )
++{
++    NTSTATUS status;
++    HANDLE handle;
++
++    status = open_device( device_names[host], SYNCHRONIZE | GENERIC_READ | GENERIC_WRITE, FILE_SYNCHRONOUS_IO_NONALERT,
++                          NULL, &handle );
++    if (status) return status;
++    status = call_device( handle, code, in, in_size, out, out_size, NULL );
++    NtClose( handle );
++    return status;
++}
++
++static BOOL is_manager_missing( NTSTATUS status )
++{
++    return status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND ||
++           status == STATUS_NO_SUCH_DEVICE || status == STATUS_FILE_DELETED;
++}
++
++/* get the next answer to a question */
++static NTSTATUS query_next( struct object *obj, struct filter_query_reply *reply )
++{
++    BOOL found = FALSE;
++    NTSTATUS status;
++
++    for ( ; obj->host < ARRAY_SIZE(device_names); obj->host++, obj->params.index = 0)
++    {
++        status = call_manager( obj->host, IOCTL_FILTER_QUERY, &obj->params, sizeof(obj->params), reply, sizeof(*reply) );
++        if (!status)
++        {
++            obj->params.index++;
++            return STATUS_SUCCESS;
++        }
++        if (!is_manager_missing( status )) found = TRUE;
++        /* both know the same volumes */
++        if (status == STATUS_NO_MORE_ENTRIES && obj->params.type == FILTER_QUERY_VOLUMES) obj->host++;
++        else if (status != STATUS_NO_MORE_ENTRIES && !is_manager_missing( status ) &&
++                 status != STATUS_FLT_FILTER_NOT_FOUND) return status;
++    }
++    return found || obj->params.index ? STATUS_NO_MORE_ENTRIES : STATUS_NO_SUCH_DEVICE;
++}
++
++/* send a command to the filter manager that knows the filter */
++static NTSTATUS call_for_filter( ULONG code, const struct filter_attach_params *params, struct filter_attach_params *result )
++{
++    NTSTATUS status, ret = STATUS_FLT_FILTER_NOT_FOUND;
++    int host;
++
++    for (host = 0; host < ARRAY_SIZE(device_names); host++)
++    {
++        status = call_manager( host, code, params, sizeof(*params), result, result ? sizeof(*result) : 0 );
++        if (status != STATUS_FLT_FILTER_NOT_FOUND && !is_manager_missing( status )) return status;
++    }
++    return ret;
++}
++
++static BOOL copy_name( WCHAR *dst, const WCHAR *src, DWORD count )
++{
++    if (src && wcslen( src ) >= count) return FALSE;
++    wcscpy( dst, src ? src : L"" );
++    return TRUE;
++}
++
++/* the filter manager knows volumes by their device or drive letter */
++static BOOL copy_volume( WCHAR *dst, const WCHAR *src, DWORD count )
++{
++    WCHAR root[] = L"A:\\", guid[64];
++    DWORD len = src ? wcslen( src ) : 0;
++
++    if (!len) return FALSE;
++    if (!wcsnicmp( src, L"\\\\?\\Volume{", 11 ) || !wcsnicmp( src, L"\\??\\Volume{", 11 ))
++    {
++        for ( ; root[0] <= 'Z'; root[0]++)
++        {
++            if (!GetVolumeNameForVolumeMountPointW( root, guid, ARRAY_SIZE(guid) )) continue;
++            if (wcsnicmp( guid + 4, src + 4, wcslen( guid ) - 5 )) continue;
++            return copy_name( dst, root, count );
++        }
++        return FALSE;
++    }
++    return copy_name( dst, src, count );
++}
++
++static struct object *create_object( enum filter_query type )
++{
++    struct object *obj;
++
++    if ((obj = calloc( 1, sizeof(*obj) ))) obj->params.type = type;
++    return obj;
++}
++
++
++static HRESULT find_next( struct object *obj, int class, void *buffer, DWORD size, DWORD *ret_size )
++{
++    struct filter_query_reply reply;
++    NTSTATUS status;
++
++    if ((status = query_next( obj, &reply )))
++    {
++        if (status == STATUS_NO_SUCH_DEVICE) status = STATUS_NO_MORE_ENTRIES;
++        return hresult_from_status( status );
++    }
++    switch (obj->params.type)
++    {
++    case FILTER_QUERY_FILTERS: status = put_filter_info( &reply, class, buffer, size, ret_size ); break;
++    case FILTER_QUERY_VOLUMES: status = put_volume_info( &reply, class, buffer, size, ret_size ); break;
++    default:                   status = put_instance_info( &reply, class, buffer, size, ret_size ); break;
++    }
++    if (status) obj->params.index--;  /* for another try */
++    return hresult_from_status( status );
++}
++
++static HRESULT find_first( struct object *obj, int class, void *buffer, DWORD size, DWORD *ret_size, HANDLE *handle )
++{
++    HRESULT hr;
++
++    *handle = INVALID_HANDLE_VALUE;
++    if (!obj) return E_OUTOFMEMORY;
++    if (FAILED( hr = find_next( obj, class, buffer, size, ret_size ))) free( obj );
++    else *handle = obj;
++    return hr;
++}
++
++static HRESULT close_object( HANDLE handle )
++{
++    if (!handle || handle == INVALID_HANDLE_VALUE) return E_HANDLE;
++    free( handle );
++    return S_OK;
++}
++
++
+ /**********************************************************************
+  *      FilterConnectCommunicationPort         (FLTLIB.@)
+  */
+-HRESULT WINAPI FilterConnectCommunicationPort(LPCWSTR lpPortName, DWORD dwOptions,
+-                                              LPVOID lpContext, DWORD dwSizeOfContext,
+-                                              LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+-                                              HANDLE *hPort)
++HRESULT WINAPI FilterConnectCommunicationPort( const WCHAR *name, DWORD options, const void *context, WORD size,
++                                               SECURITY_ATTRIBUTES *sa, HANDLE *port )
++{
++    NTSTATUS status;
++    HANDLE handle;
++
++    TRACE( "%s, options %lx, context %p, size %u\n", debugstr_w(name), options, context, size );
++
++    if (!port) return E_INVALIDARG;
++    *port = INVALID_HANDLE_VALUE;
++    if (!name || (!context && size) || (options & ~FLT_PORT_FLAG_SYNC_HANDLE)) return E_INVALIDARG;
++
++    status = open_device( name, SYNCHRONIZE | GENERIC_READ | GENERIC_WRITE,
++                          options & FLT_PORT_FLAG_SYNC_HANDLE ? FILE_SYNCHRONOUS_IO_NONALERT : 0, sa, &handle );
++    if (status) return hresult_from_status( status );
++    if ((status = call_device( handle, IOCTL_FILTER_PORT_CONNECT, context, size, NULL, 0, NULL )))
++    {
++        NtClose( handle );
++        return hresult_from_status( status );
++    }
++    *port = handle;
++    return S_OK;
++}
++
++/**********************************************************************
++ *      FilterSendMessage         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterSendMessage( HANDLE port, void *in, DWORD in_size, void *out, DWORD out_size, DWORD *ret_size )
++{
++    struct filter_port_send params = { 0 };
++    ULONG length = 0;
++    NTSTATUS status;
++
++    params.in_buffer  = (ULONG_PTR)in;
++    params.in_length  = in_size;
++    params.out_buffer = (ULONG_PTR)out;
++    params.out_length = out_size;
++    status = get_port_status( call_device( port, IOCTL_FILTER_PORT_SEND, &params, sizeof(params),
++                                           &length, sizeof(length), NULL ));
++#ifdef _WIN64
++    if (status == STATUS_INVALID_ADDRESS)
++    {
++        /* a 32-bit driver */
++        SIZE_T out_pos = ((SIZE_T)in_size + 15) & ~15, size = out_pos + out_size;
++        char *copy = NULL;
++
++        if ((status = NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&copy, 0x7fffffff, &size,
++                                               MEM_COMMIT, PAGE_READWRITE ))) return hresult_from_status( status );
++        memcpy( copy, in, in_size );
++        params.in_buffer = (ULONG_PTR)copy;
++        params.out_buffer = out ? (ULONG_PTR)copy + out_pos : 0;
++        status = get_port_status( call_device( port, IOCTL_FILTER_PORT_SEND, &params, sizeof(params),
++                                               &length, sizeof(length), NULL ));
++        if (!NT_ERROR( status ) && out) memcpy( out, copy + out_pos, min( length, out_size ));
++        VirtualFree( copy, 0, MEM_RELEASE );
++    }
++#endif
++    if (ret_size) *ret_size = NT_ERROR( status ) ? 0 : length;
++    return hresult_from_status( status );
++}
++
++/**********************************************************************
++ *      FilterGetMessage         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterGetMessage( HANDLE port, FILTER_MESSAGE_HEADER *buffer, DWORD size, OVERLAPPED *overlapped )
++{
++    if (!overlapped)
++        return hresult_from_status( get_port_status( call_device( port, IOCTL_FILTER_PORT_GET, NULL, 0,
++                                                                  buffer, size, NULL )));
++    if (DeviceIoControl( port, IOCTL_FILTER_PORT_GET, NULL, 0, buffer, size, NULL, overlapped )) return S_OK;
++    if (RtlGetLastNtStatus() == STATUS_FILE_DELETED) return hresult_from_status( STATUS_PORT_DISCONNECTED );
++    return HRESULT_FROM_WIN32( GetLastError() );
++}
++
++/**********************************************************************
++ *      FilterReplyMessage         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterReplyMessage( HANDLE port, FILTER_REPLY_HEADER *buffer, DWORD size )
++{
++    return hresult_from_status( get_port_status( call_device( port, IOCTL_FILTER_PORT_REPLY, buffer, size, NULL, 0, NULL )));
++}
++
++
++/**********************************************************************
++ *      FilterLoad              (FLTLIB.@)
++ */
++HRESULT WINAPI FilterLoad( const WCHAR *name )
++{
++    SC_HANDLE manager, service;
++    HRESULT hr = S_OK;
++
++    TRACE( "%s\n", debugstr_w(name) );
++
++    if (!name) return E_INVALIDARG;
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return HRESULT_FROM_WIN32( GetLastError() );
++    if ((service = OpenServiceW( manager, name, SERVICE_START )))
++    {
++        if (!StartServiceW( service, 0, NULL )) hr = HRESULT_FROM_WIN32( GetLastError() );
++        CloseServiceHandle( service );
++    }
++    else hr = HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++    CloseServiceHandle( manager );
++    return hr;
++}
++
++/**********************************************************************
++ *      FilterUnload            (FLTLIB.@)
++ */
++HRESULT WINAPI FilterUnload( const WCHAR *name )
++{
++    struct filter_attach_params params = { 0 };
++    SC_HANDLE manager, service;
++    SERVICE_STATUS ss;
++    NTSTATUS status;
++
++    TRACE( "%s\n", debugstr_w(name) );
++
++    if (!name || !copy_name( params.filter, name, ARRAY_SIZE(params.filter) )) return E_INVALIDARG;
++    /* the filter may refuse, and is asked before the service is stopped */
++    if ((status = call_for_filter( IOCTL_FILTER_UNLOAD, &params, NULL ))) return hresult_from_status( status );
++
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return HRESULT_FROM_WIN32( GetLastError() );
++    if ((service = OpenServiceW( manager, name, SERVICE_STOP )))
++    {
++        ControlService( service, SERVICE_CONTROL_STOP, &ss );
++        CloseServiceHandle( service );
++    }
++    CloseServiceHandle( manager );
++    return S_OK;
++}
++
++
++/**********************************************************************
++ *      FilterCreate            (FLTLIB.@)
++ */
++HRESULT WINAPI FilterCreate( const WCHAR *name, HFILTER *filter )
++{
++    struct filter_query_reply reply;
++    struct object *obj;
++    NTSTATUS status;
++
++    *filter = INVALID_HANDLE_VALUE;
++    if (!name || !*name) return E_INVALIDARG;
++    if (!(obj = create_object( FILTER_QUERY_FILTERS ))) return E_OUTOFMEMORY;
++    if (!copy_name( obj->params.filter, name, ARRAY_SIZE(obj->params.filter) )) status = STATUS_FLT_FILTER_NOT_FOUND;
++    else if ((status = query_next( obj, &reply ))) status = STATUS_FLT_FILTER_NOT_FOUND;
++    if (status)
++    {
++        free( obj );
++        return hresult_from_status( status );
++    }
++    *filter = obj;
++    return S_OK;
++}
++
++/**********************************************************************
++ *      FilterClose            (FLTLIB.@)
++ */
++HRESULT WINAPI FilterClose( HFILTER filter )
+ {
+-    FIXME("(%s, %ld, %p, %ld, %p, %p) stub\n", debugstr_w(lpPortName), dwOptions,
+-        lpContext, dwSizeOfContext, lpSecurityAttributes, hPort);
++    return close_object( filter );
++}
+ 
+-    *hPort = INVALID_HANDLE_VALUE;
+-    return E_NOTIMPL;
++/**********************************************************************
++ *      FilterGetInformation            (FLTLIB.@)
++ */
++HRESULT WINAPI FilterGetInformation( HFILTER filter, FILTER_INFORMATION_CLASS class, void *buffer, DWORD size, DWORD *ret_size )
++{
++    struct object obj = *(struct object *)filter;
++    HRESULT hr;
++
++    obj.params.index = 0;
++    obj.host = 0;
++    hr = find_next( &obj, class, buffer, size, ret_size );
++    return hr == HRESULT_FROM_WIN32( ERROR_NO_MORE_ITEMS ) ? ERROR_FLT_FILTER_NOT_FOUND : hr;
+ }
+ 
+ /**********************************************************************
+  *      FilterFindFirst         (FLTLIB.@)
+  */
+-HRESULT WINAPI FilterFindFirst(DWORD class, LPVOID buffer, DWORD size, LPDWORD bytes_returned,
+-                               LPHANDLE handle)
++HRESULT WINAPI FilterFindFirst( FILTER_INFORMATION_CLASS class, void *buffer, DWORD size, DWORD *ret_size, HANDLE *handle )
+ {
+-    FIXME("(%lu, %p, %lu, %p, %p) stub\n", class, buffer, size, bytes_returned, handle);
+-    return HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS);
++    return find_first( create_object( FILTER_QUERY_FILTERS ), class, buffer, size, ret_size, handle );
++}
++
++/**********************************************************************
++ *      FilterFindNext         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterFindNext( HANDLE handle, FILTER_INFORMATION_CLASS class, void *buffer, DWORD size, DWORD *ret_size )
++{
++    return find_next( handle, class, buffer, size, ret_size );
+ }
+ 
+ /**********************************************************************
+  *      FilterFindClose         (FLTLIB.@)
+  */
+-HRESULT WINAPI FilterFindClose(HANDLE handle)
++HRESULT WINAPI FilterFindClose( HANDLE handle )
++{
++    return close_object( handle );
++}
++
++
++/**********************************************************************
++ *      FilterVolumeFindFirst         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterVolumeFindFirst( FILTER_VOLUME_INFORMATION_CLASS class, void *buffer, DWORD size, DWORD *ret_size,
++                                      HANDLE *handle )
++{
++    HRESULT hr;
++
++    hr = find_first( create_object( FILTER_QUERY_VOLUMES ), class, buffer, size, ret_size, handle );
++    if (hr != HRESULT_FROM_WIN32( ERROR_NO_MORE_ITEMS )) return hr;
++    /* there are always volumes */
++    start_filter_manager();
++    return find_first( create_object( FILTER_QUERY_VOLUMES ), class, buffer, size, ret_size, handle );
++}
++
++/**********************************************************************
++ *      FilterVolumeFindNext         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterVolumeFindNext( HANDLE handle, FILTER_VOLUME_INFORMATION_CLASS class, void *buffer, DWORD size,
++                                     DWORD *ret_size )
++{
++    return find_next( handle, class, buffer, size, ret_size );
++}
++
++/**********************************************************************
++ *      FilterVolumeFindClose         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterVolumeFindClose( HANDLE handle )
++{
++    return close_object( handle );
++}
++
++
++/**********************************************************************
++ *      FilterInstanceFindFirst         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterInstanceFindFirst( const WCHAR *filter, INSTANCE_INFORMATION_CLASS class, void *buffer, DWORD size,
++                                        DWORD *ret_size, HANDLE *handle )
++{
++    struct object *obj;
++    HFILTER object;
++    HRESULT hr;
++
++    *handle = INVALID_HANDLE_VALUE;
++    if (FAILED( hr = FilterCreate( filter, &object ))) return hr;
++    FilterClose( object );
++    if ((obj = create_object( FILTER_QUERY_INSTANCES ))) wcscpy( obj->params.filter, filter );
++    return find_first( obj, class, buffer, size, ret_size, handle );
++}
++
++/**********************************************************************
++ *      FilterInstanceFindNext         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterInstanceFindNext( HANDLE handle, INSTANCE_INFORMATION_CLASS class, void *buffer, DWORD size, DWORD *ret_size )
++{
++    return find_next( handle, class, buffer, size, ret_size );
++}
++
++/**********************************************************************
++ *      FilterInstanceFindClose         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterInstanceFindClose( HANDLE handle )
++{
++    return close_object( handle );
++}
++
++/**********************************************************************
++ *      FilterVolumeInstanceFindFirst         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterVolumeInstanceFindFirst( const WCHAR *volume, INSTANCE_INFORMATION_CLASS class, void *buffer, DWORD size,
++                                              DWORD *ret_size, HANDLE *handle )
++{
++    struct object *obj;
++
++    *handle = INVALID_HANDLE_VALUE;
++    if (!(obj = create_object( FILTER_QUERY_INSTANCES ))) return E_OUTOFMEMORY;
++    if (!copy_volume( obj->params.volume, volume, ARRAY_SIZE(obj->params.volume) ))
++    {
++        free( obj );
++        return ERROR_FLT_VOLUME_NOT_FOUND;
++    }
++    return find_first( obj, class, buffer, size, ret_size, handle );
++}
++
++/**********************************************************************
++ *      FilterVolumeInstanceFindNext         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterVolumeInstanceFindNext( HANDLE handle, INSTANCE_INFORMATION_CLASS class, void *buffer, DWORD size,
++                                             DWORD *ret_size )
+ {
+-    FIXME("(%p) stub\n", handle);
++    return find_next( handle, class, buffer, size, ret_size );
++}
++
++/**********************************************************************
++ *      FilterVolumeInstanceFindClose         (FLTLIB.@)
++ */
++HRESULT WINAPI FilterVolumeInstanceFindClose( HANDLE handle )
++{
++    return close_object( handle );
++}
++
++
++static NTSTATUS find_instance( struct object *obj, struct filter_query_reply *reply )
++{
++    struct object search = *obj;
++    NTSTATUS status;
++
++    search.params.index = 0;
++    search.host = 0;
++    while (!(status = query_next( &search, reply )))
++        if (!obj->instance[0] || !wcsicmp( reply->instance, obj->instance )) return STATUS_SUCCESS;
++    return status == STATUS_NO_MORE_ENTRIES || status == STATUS_NO_SUCH_DEVICE ? STATUS_FLT_INSTANCE_NOT_FOUND : status;
++}
++
++/**********************************************************************
++ *      FilterInstanceCreate            (FLTLIB.@)
++ */
++HRESULT WINAPI FilterInstanceCreate( const WCHAR *filter, const WCHAR *volume, const WCHAR *instance, HFILTER_INSTANCE *ret )
++{
++    struct filter_query_reply reply;
++    struct object *obj;
++    HFILTER object;
++    NTSTATUS status;
++    HRESULT hr;
++
++    *ret = INVALID_HANDLE_VALUE;
++    if (FAILED( hr = FilterCreate( filter, &object ))) return hr;
++    FilterClose( object );
++    if (!(obj = create_object( FILTER_QUERY_INSTANCES ))) return E_OUTOFMEMORY;
++    wcscpy( obj->params.filter, filter );
++    if (!copy_volume( obj->params.volume, volume, ARRAY_SIZE(obj->params.volume) )) status = STATUS_FLT_VOLUME_NOT_FOUND;
++    else if (!copy_name( obj->instance, instance, ARRAY_SIZE(obj->instance) )) status = STATUS_FLT_INSTANCE_NOT_FOUND;
++    else status = find_instance( obj, &reply );
++    if (status)
++    {
++        free( obj );
++        return hresult_from_status( status );
++    }
++    *ret = obj;
+     return S_OK;
+ }
+ 
+ /**********************************************************************
+- *      FilterLoad              (FLTLIB.@)
++ *      FilterInstanceClose            (FLTLIB.@)
+  */
+-HRESULT WINAPI FilterLoad(LPCWSTR filtername)
++HRESULT WINAPI FilterInstanceClose( HFILTER_INSTANCE instance )
+ {
+-    FIXME("(%s) stub\n", debugstr_w(filtername));
+-    return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
++    return close_object( instance );
+ }
+ 
+ /**********************************************************************
+- *      FilterUnload            (FLTLIB.@)
++ *      FilterInstanceGetInformation            (FLTLIB.@)
+  */
+-HRESULT WINAPI FilterUnload(LPCWSTR filtername)
++HRESULT WINAPI FilterInstanceGetInformation( HFILTER_INSTANCE instance, INSTANCE_INFORMATION_CLASS class, void *buffer,
++                                             DWORD size, DWORD *ret_size )
+ {
+-    FIXME("(%s) stub\n", debugstr_w(filtername));
++    struct filter_query_reply reply;
++    NTSTATUS status;
++
++    if ((status = find_instance( instance, &reply ))) return hresult_from_status( status );
++    return hresult_from_status( put_instance_info( &reply, class, buffer, size, ret_size ));
++}
++
+ 
+-    if (!filtername)
+-        return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
++/**********************************************************************
++ *      FilterAttachAtAltitude            (FLTLIB.@)
++ */
++HRESULT WINAPI FilterAttachAtAltitude( const WCHAR *filter, const WCHAR *volume, const WCHAR *altitude, const WCHAR *instance,
++                                       DWORD size, WCHAR *name )
++{
++    struct filter_attach_params params = { 0 }, result;
++    NTSTATUS status;
+ 
++    TRACE( "%s, volume %s, altitude %s, instance %s\n", debugstr_w(filter), debugstr_w(volume),
++           debugstr_w(altitude), debugstr_w(instance) );
++
++    if (!filter || !volume) return E_INVALIDARG;
++    if (!copy_name( params.filter, filter, ARRAY_SIZE(params.filter) )) return ERROR_FLT_FILTER_NOT_FOUND;
++    if (!copy_volume( params.volume, volume, ARRAY_SIZE(params.volume) )) return ERROR_FLT_VOLUME_NOT_FOUND;
++    if (!copy_name( params.instance, instance, ARRAY_SIZE(params.instance) ) ||
++        !copy_name( params.altitude, altitude, ARRAY_SIZE(params.altitude) )) return E_INVALIDARG;
++    if ((status = call_for_filter( IOCTL_FILTER_ATTACH, &params, &result ))) return hresult_from_status( status );
++    if (name && size)
++    {
++        if (size < (wcslen( result.instance ) + 1) * sizeof(WCHAR)) return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
++        wcscpy( name, result.instance );
++    }
+     return S_OK;
+ }
++
++/**********************************************************************
++ *      FilterAttach            (FLTLIB.@)
++ */
++HRESULT WINAPI FilterAttach( const WCHAR *filter, const WCHAR *volume, const WCHAR *instance, DWORD size, WCHAR *name )
++{
++    return FilterAttachAtAltitude( filter, volume, NULL, instance, size, name );
++}
++
++/**********************************************************************
++ *      FilterDetach            (FLTLIB.@)
++ */
++HRESULT WINAPI FilterDetach( const WCHAR *filter, const WCHAR *volume, const WCHAR *instance )
++{
++    struct filter_attach_params params = { 0 };
++
++    TRACE( "%s, volume %s, instance %s\n", debugstr_w(filter), debugstr_w(volume), debugstr_w(instance) );
++
++    if (!filter || !volume) return E_INVALIDARG;
++    if (!copy_name( params.filter, filter, ARRAY_SIZE(params.filter) )) return ERROR_FLT_FILTER_NOT_FOUND;
++    if (!copy_volume( params.volume, volume, ARRAY_SIZE(params.volume) )) return ERROR_FLT_VOLUME_NOT_FOUND;
++    if (!copy_name( params.instance, instance, ARRAY_SIZE(params.instance) )) return ERROR_FLT_INSTANCE_NOT_FOUND;
++    return hresult_from_status( call_for_filter( IOCTL_FILTER_DETACH, &params, NULL ));
++}
++
++/**********************************************************************
++ *      FilterGetDosName            (FLTLIB.@)
++ */
++HRESULT WINAPI FilterGetDosName( const WCHAR *volume, WCHAR *name, DWORD size )
++{
++    WCHAR drive[] = L"A:", target[MAX_PATH];
++    DWORD len;
++
++    if (!volume || !name) return E_INVALIDARG;
++    len = wcslen( volume );
++    while (len && volume[len - 1] == '\\') len--;
++    for ( ; drive[0] <= 'Z'; drive[0]++)
++    {
++        if (!QueryDosDeviceW( drive, target, ARRAY_SIZE(target) )) continue;
++        if (wcslen( target ) != len || wcsnicmp( target, volume, len )) continue;
++        if (size < ARRAY_SIZE(drive)) return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
++        wcscpy( name, drive );
++        return S_OK;
++    }
++    return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++}
+diff --git a/dlls/fltlib/fltlib.spec b/dlls/fltlib/fltlib.spec
+index 226a615..e22fbe7 100644
+--- a/dlls/fltlib/fltlib.spec
++++ b/dlls/fltlib/fltlib.spec
+@@ -1,29 +1,29 @@
+-@ stub FilterAttach
+-@ stub FilterAttachAtAltitude
+-@ stub FilterClose
++@ stdcall FilterAttach(wstr wstr wstr long ptr)
++@ stdcall FilterAttachAtAltitude(wstr wstr wstr wstr long ptr)
++@ stdcall FilterClose(ptr)
+ @ stdcall FilterConnectCommunicationPort(wstr long ptr long ptr ptr)
+-@ stub FilterCreate
+-@ stub FilterDetach
++@ stdcall FilterCreate(wstr ptr)
++@ stdcall FilterDetach(wstr wstr wstr)
+ @ stdcall FilterFindClose(ptr)
+ @ stdcall FilterFindFirst(long ptr long ptr ptr)
+-@ stub FilterFindNext
+-@ stub FilterGetDosName
+-@ stub FilterGetInformation
+-@ stub FilterGetMessage
+-@ stub FilterInstanceClose
+-@ stub FilterInstanceCreate
+-@ stub FilterInstanceFindClose
+-@ stub FilterInstanceFindFirst
+-@ stub FilterInstanceFindNext
+-@ stub FilterInstanceGetInformation
++@ stdcall FilterFindNext(ptr long ptr long ptr)
++@ stdcall FilterGetDosName(wstr ptr long)
++@ stdcall FilterGetInformation(ptr long ptr long ptr)
++@ stdcall FilterGetMessage(ptr ptr long ptr)
++@ stdcall FilterInstanceClose(ptr)
++@ stdcall FilterInstanceCreate(wstr wstr wstr ptr)
++@ stdcall FilterInstanceFindClose(ptr)
++@ stdcall FilterInstanceFindFirst(wstr long ptr long ptr ptr)
++@ stdcall FilterInstanceFindNext(ptr long ptr long ptr)
++@ stdcall FilterInstanceGetInformation(ptr long ptr long ptr)
+ @ stdcall FilterLoad(wstr)
+-@ stub FilterReplyMessage
+-@ stub FilterSendMessage
++@ stdcall FilterReplyMessage(ptr ptr long)
++@ stdcall FilterSendMessage(ptr ptr long ptr long ptr)
+ @ stdcall FilterUnload(wstr)
+ @ stub FilterVolumeClose
+-@ stub FilterVolumeFindClose
+-@ stub FilterVolumeFindFirst
+-@ stub FilterVolumeFindNext
+-@ stub FilterVolumeInstanceFindClose
+-@ stub FilterVolumeInstanceFindFirst
+-@ stub FilterVolumeInstanceFindNext
++@ stdcall FilterVolumeFindClose(ptr)
++@ stdcall FilterVolumeFindFirst(long ptr long ptr ptr)
++@ stdcall FilterVolumeFindNext(ptr long ptr long ptr)
++@ stdcall FilterVolumeInstanceFindClose(ptr)
++@ stdcall FilterVolumeInstanceFindFirst(wstr long ptr long ptr ptr)
++@ stdcall FilterVolumeInstanceFindNext(ptr long ptr long ptr)
+-- 
+2.43.0
+

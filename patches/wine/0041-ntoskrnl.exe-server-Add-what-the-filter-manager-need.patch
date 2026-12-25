@@ -1,0 +1,986 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 19:58:24 +0000
+Subject: [PATCH] ntoskrnl.exe, server: Add what the filter manager needs.
+
+A driver can choose the file operations that programs have to ask about. The server puts the
+mask where all processes see it.  Volumes have a device each, which knows its drive letter.
+---
+ dlls/ntoskrnl.exe/file.c             | 208 +++++++++++++++++++++++++--
+ dlls/ntoskrnl.exe/misc.c             |  11 --
+ dlls/ntoskrnl.exe/ntoskrnl.c         |  51 ++++++-
+ dlls/ntoskrnl.exe/ntoskrnl.exe.spec  |   8 +-
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |   3 +-
+ dlls/ntoskrnl.exe/user.c             |  19 +++
+ include/ddk/ntifs.h                  |  53 +++++++
+ include/ddk/wdm.h                    |  66 ++++++++-
+ include/wine/file_filter.h           | 175 ++++++++++++++++++++++
+ server/device.c                      |  39 +++++
+ server/protocol.def                  |   7 +
+ 11 files changed, 606 insertions(+), 34 deletions(-)
+ create mode 100644 include/wine/file_filter.h
+
+diff --git a/dlls/ntoskrnl.exe/file.c b/dlls/ntoskrnl.exe/file.c
+index 6dda984..0d0bef6 100644
+--- a/dlls/ntoskrnl.exe/file.c
++++ b/dlls/ntoskrnl.exe/file.c
+@@ -47,20 +47,20 @@ static FILE_OBJECT *alloc_file_object( HANDLE handle, const WCHAR *name, ULONG l
+     struct file_private *private;
+     FILE_OBJECT *file;
+ 
+-    if (!(file = alloc_kernel_object( IoFileObjectType, handle,
+-                                      sizeof(*file) + sizeof(*private) + len + sizeof(WCHAR), 0 )))
++    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file) + sizeof(*private), 0 )))
+         return NULL;
+     private = get_file_private( file );
+     file->Type = 5;  /* MSDN */
+     file->Size = sizeof(*file);
+     KeInitializeEvent( &file->Lock, SynchronizationEvent, FALSE );
+     KeInitializeEvent( &file->Event, NotificationEvent, FALSE );
+-    if (len)
++    /* filters may free the name and put another one there */
++    if (len && (file->FileName.Buffer = ExAllocatePool( PagedPool, len + sizeof(WCHAR) )))
+     {
+-        file->FileName.Buffer = (WCHAR *)(private + 1);
+         file->FileName.Length = len;
+         file->FileName.MaximumLength = len + sizeof(WCHAR);
+         memcpy( file->FileName.Buffer, name, len );
++        file->FileName.Buffer[len / sizeof(WCHAR)] = 0;
+     }
+     return file;
+ }
+@@ -452,7 +452,8 @@ struct forwarded_request
+ 
+ struct forwarder_extension
+ {
+-    FILE_OBJECT      *file;   /* for requests that don't tell */
++    FILE_OBJECT      *file;        /* for requests that don't tell */
++    WCHAR             volume[40];  /* drive letter or device name, for files on disk */
+ };
+ 
+ static void *get_request_buffer( IRP *irp )
+@@ -626,7 +627,15 @@ static DEVICE_OBJECT *create_forwarder( FILE_OBJECT *file, const WCHAR *name, BO
+         return NULL;
+     ext = device->DeviceExtension;
+     ext->file = file;
+-    if (disk) device->DeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
++    if (disk)
++    {
++        const WCHAR *end;
++
++        device->DeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
++        if (!wcsncmp( name, L"\\??\\", 4 )) name += 4;
++        end = wcschr( name[0] == '\\' ? name + ARRAY_SIZE( L"\\Device" ) : name, '\\' );
++        lstrcpynW( ext->volume, name, min( ARRAY_SIZE(ext->volume), end ? end - name + 1 : ~0u ));
++    }
+     else if (!wcsnicmp( name, L"\\Device\\NamedPipe\\", 18 )) device->DeviceType = FILE_DEVICE_NAMED_PIPE;
+     return device;
+ }
+@@ -637,6 +646,9 @@ void *create_file_object( HANDLE handle )
+     char buffer[sizeof(OBJECT_NAME_INFORMATION) + 1024];
+     OBJECT_NAME_INFORMATION *info = (OBJECT_NAME_INFORMATION *)buffer;
+     const WCHAR *path = L"";
++    OBJECT_BASIC_INFORMATION basic;
++    FILE_MODE_INFORMATION mode;
++    IO_STATUS_BLOCK io;
+     BOOL disk = FALSE;
+     FILE_OBJECT *file;
+     ULONG size, len = 0;
+@@ -662,6 +674,20 @@ void *create_file_object( HANDLE handle )
+     }
+ 
+     if (!(file = alloc_file_object( handle, name, len ))) return NULL;
++    if (!NtQueryObject( handle, ObjectBasicInformation, &basic, sizeof(basic), NULL ))
++    {
++        file->ReadAccess   = !!(basic.GrantedAccess & (FILE_READ_DATA | FILE_EXECUTE));
++        file->WriteAccess  = !!(basic.GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA));
++        file->DeleteAccess = !!(basic.GrantedAccess & DELETE);
++    }
++    if (disk && !NtQueryInformationFile( handle, &io, &mode, sizeof(mode), FileModeInformation ))
++    {
++        if (mode.Mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) file->Flags |= FO_SYNCHRONOUS_IO;
++        if (mode.Mode & FILE_SYNCHRONOUS_IO_ALERT) file->Flags |= FO_ALERTABLE_IO;
++        if (mode.Mode & FILE_NO_INTERMEDIATE_BUFFERING) file->Flags |= FO_NO_INTERMEDIATE_BUFFERING;
++        if (mode.Mode & FILE_WRITE_THROUGH) file->Flags |= FO_WRITE_THROUGH;
++        if (mode.Mode & FILE_SEQUENTIAL_ONLY) file->Flags |= FO_SEQUENTIAL_ONLY;
++    }
+     get_file_private( file )->forwarder = file->DeviceObject = create_forwarder( file, path, disk );
+     return file;
+ }
+@@ -671,6 +697,7 @@ void free_file_object( FILE_OBJECT *file )
+     DEVICE_OBJECT *device = get_file_private( file )->forwarder;
+ 
+     if (device) free_kernel_object( device );
++    ExFreePool( file->FileName.Buffer );
+     free_kernel_object( file );
+ }
+ 
+@@ -691,14 +718,97 @@ NTSTATUS open_file_object( UNICODE_STRING *name, ACCESS_MASK access, ULONG optio
+     return status;
+ }
+ 
++static NTSTATUS WINAPI dummy_disk_irp( DEVICE_OBJECT *device, IRP *irp )
++{
++    irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
++    irp->IoStatus.Information = 0;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return STATUS_INVALID_DEVICE_REQUEST;
++}
++
++struct disk_extension
++{
++    struct list entry;
++    WCHAR       name[64];
++};
++
++DECLARE_CRITICAL_SECTION( disks_cs );
++
++/* volumes are directories of the host, there is no device object behind them */
++static DEVICE_OBJECT *get_dummy_disk( const UNICODE_STRING *name )
++{
++    static struct list disks = LIST_INIT( disks );
++    static struct wine_driver *driver;
++    struct disk_extension *ext;
++    DEVICE_OBJECT *device = NULL;
++    unsigned int i;
++    WCHAR buffer[ARRAY_SIZE(ext->name)];
++
++    lstrcpynW( buffer, name->Buffer, min( ARRAY_SIZE(buffer), name->Length / sizeof(WCHAR) + 1 ));
++
++    EnterCriticalSection( &disks_cs );
++    LIST_FOR_EACH_ENTRY( ext, &disks, struct disk_extension, entry )
++    {
++        if (wcsicmp( ext->name, buffer )) continue;
++        device = (DEVICE_OBJECT *)ext - 1;
++        goto done;
++    }
++    if (!driver)
++    {
++        if (!(driver = alloc_kernel_object( IoDriverObjectType, NULL, sizeof(*driver), 1 ))) goto done;
++        driver->driver_obj.Type            = IO_TYPE_DRIVER;
++        driver->driver_obj.Size            = sizeof(driver->driver_obj);
++        driver->driver_obj.DriverExtension = &driver->driver_extension;
++        driver->driver_extension.DriverObject = &driver->driver_obj;
++        RtlInitUnicodeString( &driver->driver_obj.DriverName, L"\\Driver\\volmgr" );
++        for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) driver->driver_obj.MajorFunction[i] = dummy_disk_irp;
++    }
++    if (!(device = alloc_device_object( &driver->driver_obj, FILE_DEVICE_DISK, sizeof(*ext), TRUE ))) goto done;
++    device->StackSize = 0x80;  /* minimum value to appease SecuROM 5.x */
++    ext = device->DeviceExtension;
++    wcscpy( ext->name, buffer );
++    list_add_tail( &disks, &ext->entry );
++done:
++    LeaveCriticalSection( &disks_cs );
++    return device;
++}
++
++/***********************************************************************
++ *           IoVolumeDeviceToDosName   (NTOSKRNL.EXE.@)
++ *           RtlVolumeDeviceToDosName  (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoVolumeDeviceToDosName( void *object, UNICODE_STRING *name )
++{
++    DEVICE_OBJECT *device = object;
++    WCHAR drive[] = L"A:", target[MAX_PATH];
++    const WCHAR *volume;
++
++    TRACE( "%p %p\n", device, name );
++
++    memset( name, 0, sizeof(*name) );
++    if (device->DriverObject->MajorFunction[IRP_MJ_CREATE] == forward_irp)
++        volume = ((struct forwarder_extension *)device->DeviceExtension)->volume;
++    else if (device->DriverObject->MajorFunction[IRP_MJ_CREATE] == dummy_disk_irp)
++        volume = ((struct disk_extension *)device->DeviceExtension)->name;
++    else return STATUS_INVALID_DEVICE_REQUEST;
++
++    if (!volume[0]) return STATUS_INVALID_DEVICE_REQUEST;
++    if (volume[1] == ':') drive[0] = volume[0];
++    else
++    {
++        for ( ; drive[0] <= 'Z'; drive[0]++)
++            if (QueryDosDeviceW( drive, target, ARRAY_SIZE(target) ) && !wcsicmp( target, volume )) break;
++        if (drive[0] > 'Z') return STATUS_OBJECT_NAME_NOT_FOUND;
++    }
++    return RtlCreateUnicodeString( name, drive ) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
++}
++
+ /***********************************************************************
+  *           IoGetDeviceObjectPointer   (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI IoGetDeviceObjectPointer( UNICODE_STRING *name, ACCESS_MASK access, FILE_OBJECT **file,
+                                           DEVICE_OBJECT **device )
+ {
+-    static DEVICE_OBJECT stub_device;
+-    static DRIVER_OBJECT stub_driver;
+     NTSTATUS status;
+ 
+     TRACE( "%s %lx %p %p\n", debugstr_us(name), access, file, device );
+@@ -713,13 +823,85 @@ NTSTATUS WINAPI IoGetDeviceObjectPointer( UNICODE_STRING *name, ACCESS_MASK acce
+     if (name->Length > 16 * sizeof(WCHAR) && (!wcsnicmp( name->Buffer, L"\\Device\\Harddisk", 16 ) ||
+                                               !wcsnicmp( name->Buffer, L"\\Device\\CdRom", 13 )))
+     {
+-        FIXME( "%s: %#lx, returning a dummy device\n", debugstr_us(name), status );
+-        stub_device.StackSize = 0x80; /* minimum value to appease SecuROM 5.x */
+-        stub_device.DriverObject = &stub_driver;
+-        *file  = NULL;
+-        *device = &stub_device;
++        TRACE( "%s: %#lx, returning a dummy device\n", debugstr_us(name), status );
++        if (!(*device = get_dummy_disk( name ))) return STATUS_NO_MEMORY;
++        if (!(*file = alloc_file_object( 0, name->Buffer, name->Length ))) return STATUS_NO_MEMORY;
++        (*file)->DeviceObject = *device;
++        make_local_object( *file, TRUE );
++        ObReferenceObject( *file );
+         return STATUS_SUCCESS;
+     }
+     WARN( "%s: %#lx\n", debugstr_us(name), status );
+     return status;
+ }
++
++
++/* The filter manager sees the files of programs before they are opened, and wants to know when they
++ * are closed.  It uses the following functions for that. */
++
++static BOOL (CDECL *file_filter_closed)( FILE_OBJECT *file );
++
++/* a file that somebody is going to open */
++FILE_OBJECT * CDECL __wine_create_file_object( const UNICODE_STRING *name, const WCHAR *path )
++{
++    FILE_OBJECT *file;
++
++    if (!(file = alloc_file_object( 0, name->Buffer, name->Length ))) return NULL;
++    get_file_private( file )->forwarder = file->DeviceObject = create_forwarder( file, path, TRUE );
++    make_local_object( file, TRUE );
++    ObReferenceObject( file );
++    return file;
++}
++
++/* it is open now; the handle belongs to the program that we work for */
++NTSTATUS CDECL __wine_attach_file_object( FILE_OBJECT *file, HANDLE handle )
++{
++    NTSTATUS status;
++    HANDLE copy;
++
++    if ((status = get_client_handle( handle, 0, &copy ))) return status;
++    SERVER_START_REQ( set_kernel_object_ptr )
++    {
++        req->manager  = wine_server_obj_handle( get_device_manager() );
++        req->handle   = wine_server_obj_handle( copy );
++        req->user_ptr = wine_server_client_ptr( file );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    if (!status)
++    {
++        make_local_object( file, FALSE );
++        SERVER_START_REQ( grab_kernel_object )
++        {
++            req->manager  = wine_server_obj_handle( get_device_manager() );
++            req->user_ptr = wine_server_client_ptr( file );
++            if (wine_server_call( req )) FIXME( "failed to grab %p reference\n", file );
++        }
++        SERVER_END_REQ;
++    }
++    NtClose( copy );
++    return status;
++}
++
++/* The program has closed a file.  The filter manager returns TRUE if it knows the file; it has to
++ * release the object then. */
++BOOL file_is_filtered( FILE_OBJECT *file )
++{
++    return file_filter_closed && file_filter_closed( file );
++}
++
++/* choose the operations that programs have to ask about */
++NTSTATUS CDECL __wine_set_file_filter( UINT64 mask, BOOL (CDECL *closed)( FILE_OBJECT * ) )
++{
++    NTSTATUS status;
++
++    file_filter_closed = closed;
++    SERVER_START_REQ( set_file_filter )
++    {
++        req->manager = wine_server_obj_handle( get_device_manager() );
++        req->mask    = mask;
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return status;
++}
+diff --git a/dlls/ntoskrnl.exe/misc.c b/dlls/ntoskrnl.exe/misc.c
+index ced7366..ae75bdf 100644
+--- a/dlls/ntoskrnl.exe/misc.c
++++ b/dlls/ntoskrnl.exe/misc.c
+@@ -612,17 +612,6 @@ NTSTATUS WINAPI IoGetDeviceInterfaceAlias( UNICODE_STRING *name, const GUID *cla
+     return STATUS_OBJECT_NAME_NOT_FOUND;
+ }
+ 
+-/***********************************************************************
+- *           IoVolumeDeviceToDosName   (NTOSKRNL.EXE.@)
+- *           RtlVolumeDeviceToDosName  (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoVolumeDeviceToDosName( void *device, UNICODE_STRING *name )
+-{
+-    FIXME( "%p: volumes are not devices of this process\n", device );
+-    memset( name, 0, sizeof(*name) );
+-    return STATUS_INVALID_DEVICE_REQUEST;
+-}
+-
+ /***********************************************************************
+  *           IoRaiseHardError   (NTOSKRNL.EXE.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 591d8de..61f5b7b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -167,7 +167,7 @@ void *alloc_kernel_object( POBJECT_TYPE type, HANDLE handle, SIZE_T size, LONG r
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
+-        if (status) FIXME( "set_object_reference failed: %#lx\n", status );
++        if (status) FIXME( "set_object_reference for %s failed: %#lx\n", debugstr_w(type->name), status );
+     }
+ 
+     header->ref = ref;
+@@ -185,6 +185,12 @@ void *alloc_local_object( POBJECT_TYPE type, SIZE_T size, LONG ref )
+     return obj;
+ }
+ 
++/* does the server know about it? */
++void make_local_object( void *obj, BOOL local )
++{
++    ((struct object_header *)obj - 1)->local = local;
++}
++
+ DECLARE_CRITICAL_SECTION(obref_cs);
+ 
+ /***********************************************************************
+@@ -214,7 +220,8 @@ void WINAPI ObDereferenceObject( void *obj )
+         }
+         else if (header->local)
+         {
+-            free_kernel_object( obj );
++            if (header->type == IoFileObjectType) free_file_object( obj );
++            else free_kernel_object( obj );
+         }
+         else
+         {
+@@ -983,7 +990,12 @@ static NTSTATUS dispatch_free( struct dispatch_context *context )
+ {
+     void *obj = wine_server_get_ptr( context->params.free.obj );
+     TRACE( "freeing %p object\n", obj );
+-    if (ObGetObjectType( obj ) == IoFileObjectType) free_file_object( obj );
++    if (ObGetObjectType( obj ) == IoFileObjectType)
++    {
++        make_local_object( obj, TRUE );
++        ObReferenceObject( obj );
++        if (!file_is_filtered( obj )) ObDereferenceObject( obj );
++    }
+     else free_kernel_object( obj );
+     return STATUS_SUCCESS;
+ }
+@@ -1640,6 +1652,8 @@ static void build_driver_keypath( const WCHAR *name, UNICODE_STRING *keypath )
+     }
+     if (wcsncmp( name, driverW, lstrlenW(driverW) ) == 0)
+         name += lstrlenW(driverW);
++    else if (!wcsncmp( name, L"\\FileSystem\\", 12 ))
++        name += 12;
+     else
+         FIXME( "Driver name %s does not properly begin with \\Driver\\\n", debugstr_w(name) );
+ 
+@@ -3894,6 +3908,37 @@ NTSTATUS WINAPI FsRtlRegisterFileSystemFilterCallbacks( DRIVER_OBJECT *object, P
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
++/*********************************************************************
++ *           FsRtlIsPagingFile    (NTOSKRNL.@)
++ */
++BOOLEAN WINAPI FsRtlIsPagingFile( FILE_OBJECT *file )
++{
++    /* the memory of Windows programs is paged by the host */
++    return FALSE;
++}
++
++/*********************************************************************
++ *           IoReplaceFileObjectName    (NTOSKRNL.@)
++ */
++NTSTATUS WINAPI IoReplaceFileObjectName( FILE_OBJECT *file, WCHAR *name, USHORT size )
++{
++    UNICODE_STRING str;
++
++    TRACE( "file %p, name %s\n", file, debugstr_wn(name, size / sizeof(WCHAR)) );
++
++    if (size > file->FileName.MaximumLength || !file->FileName.Buffer)
++    {
++        if (!(str.Buffer = ExAllocatePool( PagedPool, size + sizeof(WCHAR) ))) return STATUS_INSUFFICIENT_RESOURCES;
++        str.Length = 0;
++        str.MaximumLength = size + sizeof(WCHAR);
++        if (file->FileName.Buffer) ExFreePool( file->FileName.Buffer );
++        file->FileName = str;
++    }
++    memcpy( file->FileName.Buffer, name, size );
++    file->FileName.Length = size;
++    return STATUS_SUCCESS;
++}
++
+ /*********************************************************************
+  *           DbgQueryDebugFilterState    (NTOSKRNL.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 5a4f8c2..5657954 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -310,7 +310,7 @@
+ @ stub FsRtlIsHpfsDbcsLegal
+ @ stdcall FsRtlIsNameInExpression(ptr ptr long ptr)
+ @ stdcall FsRtlIsNtstatusExpected(long)
+-@ stub FsRtlIsPagingFile
++@ stdcall FsRtlIsPagingFile(ptr)
+ @ stub FsRtlIsTotalDeviceFailure
+ @ stub FsRtlLegalAnsiCharacterArray
+ @ stub FsRtlLookupLargeMcbEntry
+@@ -533,6 +533,7 @@
+ @ stdcall IoReleaseRemoveLockEx(ptr ptr long)
+ @ stub IoReleaseVpbSpinLock
+ @ stdcall IoRemoveShareAccess(ptr ptr)
++@ stdcall IoReplaceFileObjectName(ptr wstr long)
+ @ stub IoReportDetectedDevice
+ @ stub IoReportHalResourceUsage
+ @ stdcall IoReportResourceForDetection(ptr ptr long ptr ptr long ptr)
+@@ -1887,3 +1888,8 @@
+ @ cdecl wine_enumerate_root_devices(wstr)
+ @ cdecl __wine_hw_access(long int64 long long ptr)
+ @ cdecl _vscwprintf(wstr ptr)
++# for fltmgr.sys
++@ cdecl __wine_attach_file_object(ptr long)
++@ cdecl __wine_call_for_thread(ptr ptr ptr)
++@ cdecl __wine_create_file_object(ptr wstr)
++@ cdecl __wine_set_file_filter(int64 ptr)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 57aab2b..9d5e142 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -140,7 +140,6 @@ void free_driver_extensions( DRIVER_OBJECT *driver );
+ /* functions that the DDK headers don't declare */
+ void WINAPI ExQueueWorkItem( WORK_QUEUE_ITEM *item, WORK_QUEUE_TYPE type );
+ BOOLEAN WINAPI ExTryToAcquireFastMutex( FAST_MUTEX *mutex );
+-PEPROCESS WINAPI IoThreadToProcess( PETHREAD thread );
+ void WINAPI ExRaiseAccessViolation(void);
+ void WINAPI ExRaiseDatatypeMisalignment(void);
+ void WINAPI ExRaiseStatus( NTSTATUS status );
+@@ -170,6 +169,7 @@ NTSTATUS WINAPI ZwQueryVirtualMemory( HANDLE process, const void *addr, MEMORY_I
+ HANDLE get_device_manager(void);
+ void free_kernel_object( void *obj );
+ void *alloc_kernel_object( POBJECT_TYPE type, HANDLE handle, SIZE_T size, LONG ref );
++void make_local_object( void *obj, BOOL local );
+ NTSTATUS kernel_object_from_handle( HANDLE handle, POBJECT_TYPE type, void **ret );
+ HANDLE open_kernel_object( void *obj, ACCESS_MASK access );
+ void *alloc_local_object( POBJECT_TYPE type, SIZE_T size, LONG ref );
+@@ -181,6 +181,7 @@ union irp_params;
+ struct create_name;
+ void *create_file_object( HANDLE handle );
+ void free_file_object( FILE_OBJECT *file );
++BOOL file_is_filtered( FILE_OBJECT *file );
+ NTSTATUS open_file_object( UNICODE_STRING *name, ACCESS_MASK access, ULONG options, FILE_OBJECT **file );
+ void add_file_request( FILE_OBJECT *file );
+ void finish_file_request( FILE_OBJECT *file );
+diff --git a/dlls/ntoskrnl.exe/user.c b/dlls/ntoskrnl.exe/user.c
+index ec0ced9..a505076 100644
+--- a/dlls/ntoskrnl.exe/user.c
++++ b/dlls/ntoskrnl.exe/user.c
+@@ -366,6 +366,25 @@ void WINAPI KeDetachProcess(void)
+     KeUnstackDetachProcess( &state );
+ }
+ 
++/* call a function of a driver for the thread of a program, like for a request of it (for fltmgr.sys) */
++void CDECL __wine_call_for_thread( PETHREAD thread, void (CDECL *func)( void * ), void *arg )
++{
++    struct user_context ctx;
++    void *prev_thread;
++
++    init_driver_thread();
++    prev_thread = NtCurrentTeb()->TEB_THREAD;
++    NtCurrentTeb()->TEB_THREAD = thread;
++    sync_locked_mappings();
++    enter_user_context( &ctx, ((KTHREAD *)thread)->process );
++    KeEnterCriticalRegion();
++    func( arg );
++    KeLeaveCriticalRegion();
++    leave_user_context( &ctx );
++    sync_locked_mappings();
++    NtCurrentTeb()->TEB_THREAD = prev_thread;
++}
++
+ /***********************************************************************
+  *           KeIsAttachedProcess   (NTOSKRNL.EXE.@)
+  */
+diff --git a/include/ddk/ntifs.h b/include/ddk/ntifs.h
+index 68e0a0d..229f1e8 100644
+--- a/include/ddk/ntifs.h
++++ b/include/ddk/ntifs.h
+@@ -41,6 +41,52 @@ typedef struct _EX_PUSH_LOCK
+     };
+ } EX_PUSH_LOCK, *PEX_PUSH_LOCK;
+ 
++#define FSRTL_FLAG_FILE_MODIFIED                    0x01
++#define FSRTL_FLAG_FILE_LENGTH_CHANGED              0x02
++#define FSRTL_FLAG_LIMIT_MODIFIED_PAGES             0x04
++#define FSRTL_FLAG_ACQUIRE_MAIN_RSRC_EX             0x08
++#define FSRTL_FLAG_ACQUIRE_MAIN_RSRC_SH             0x10
++#define FSRTL_FLAG_USER_MAPPED_FILE                 0x20
++#define FSRTL_FLAG_ADVANCED_HEADER                  0x40
++#define FSRTL_FLAG_EOF_ADVANCE_ACTIVE               0x80
++#define FSRTL_FLAG2_DO_MODIFIED_WRITE               0x01
++#define FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS        0x02
++#define FSRTL_FLAG2_PURGE_WHEN_MAPPED               0x04
++#define FSRTL_FLAG2_IS_PAGING_FILE                  0x08
++
++#define FSRTL_FCB_HEADER_V0  0x00
++#define FSRTL_FCB_HEADER_V1  0x01
++#define FSRTL_FCB_HEADER_V2  0x02
++
++#define FSRTL_COMMON_FCB_HEADER_LAYOUT \
++    CSHORT        NodeTypeCode; \
++    CSHORT        NodeByteSize; \
++    UCHAR         Flags; \
++    UCHAR         IsFastIoPossible; \
++    UCHAR         Flags2; \
++    UCHAR         Reserved : 4; \
++    UCHAR         Version : 4; \
++    PERESOURCE    Resource; \
++    PERESOURCE    PagingIoResource; \
++    LARGE_INTEGER AllocationSize; \
++    LARGE_INTEGER FileSize; \
++    LARGE_INTEGER ValidDataLength;
++
++typedef struct _FSRTL_COMMON_FCB_HEADER
++{
++    FSRTL_COMMON_FCB_HEADER_LAYOUT
++} FSRTL_COMMON_FCB_HEADER, *PFSRTL_COMMON_FCB_HEADER;
++
++/* the start of what a file system keeps for a file, which FsContext points to */
++typedef struct _FSRTL_ADVANCED_FCB_HEADER
++{
++    FSRTL_COMMON_FCB_HEADER_LAYOUT
++    PFAST_MUTEX  FastMutex;
++    LIST_ENTRY   FilterContexts;
++    EX_PUSH_LOCK PushLock;
++    void       **FileContextSupportPointer;
++} FSRTL_ADVANCED_FCB_HEADER, *PFSRTL_ADVANCED_FCB_HEADER;
++
+ typedef enum _FS_FILTER_SECTION_SYNC_TYPE
+ {
+     SyncTypeOther = 0,
+@@ -210,9 +256,16 @@ typedef struct _REPARSE_GUID_DATA_BUFFER
+ #define COMPRESSION_FORMAT_MASK         0x00ff
+ #define COMPRESSION_ENGINE_MASK         0xff00
+ 
++#define FsRtlEnterFileSystem() KeEnterCriticalRegion()
++#define FsRtlExitFileSystem()  KeLeaveCriticalRegion()
++
++BOOLEAN WINAPI FsRtlIsNtstatusExpected(NTSTATUS);
+ BOOLEAN WINAPI FsRtlIsNameInExpression(PUNICODE_STRING, PUNICODE_STRING, BOOLEAN, PWCH);
+ DEVICE_OBJECT * WINAPI IoGetAttachedDevice(DEVICE_OBJECT*);
+ PEPROCESS WINAPI IoGetRequestorProcess(IRP*);
++IRP * WINAPI IoGetTopLevelIrp(void);
++void WINAPI IoSetTopLevelIrp(IRP*);
++PEPROCESS WINAPI IoThreadToProcess(PETHREAD);
+ void WINAPI KeStackAttachProcess(KPROCESS*,KAPC_STATE*);
+ void WINAPI KeUnstackDetachProcess(KAPC_STATE*);
+ NTSTATUS WINAPI ObOpenObjectByPointer(void*,ULONG,PACCESS_STATE,ACCESS_MASK,POBJECT_TYPE,KPROCESSOR_MODE,HANDLE*);
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 1ad312f..3b3de48 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -63,11 +63,16 @@ struct _KPROCESS;
+ typedef VOID (WINAPI *PKDEFERRED_ROUTINE)(struct _KDPC *, PVOID, PVOID, PVOID);
+ typedef VOID (WINAPI *PKSTART_ROUTINE)(PVOID);
+ 
+-typedef NTSTATUS (WINAPI *PDRIVER_INITIALIZE)(struct _DRIVER_OBJECT *, PUNICODE_STRING);
+-typedef NTSTATUS (WINAPI *PDRIVER_DISPATCH)(struct _DEVICE_OBJECT *, struct _IRP *);
+-typedef void (WINAPI *PDRIVER_STARTIO)(struct _DEVICE_OBJECT *, struct _IRP *);
+-typedef void (WINAPI *PDRIVER_UNLOAD)(struct _DRIVER_OBJECT *);
+-typedef NTSTATUS (WINAPI *PDRIVER_ADD_DEVICE)(struct _DRIVER_OBJECT *, struct _DEVICE_OBJECT *);
++typedef NTSTATUS (WINAPI DRIVER_INITIALIZE)(struct _DRIVER_OBJECT *, PUNICODE_STRING);
++typedef NTSTATUS (WINAPI DRIVER_DISPATCH)(struct _DEVICE_OBJECT *, struct _IRP *);
++typedef void (WINAPI DRIVER_STARTIO)(struct _DEVICE_OBJECT *, struct _IRP *);
++typedef void (WINAPI DRIVER_UNLOAD)(struct _DRIVER_OBJECT *);
++typedef NTSTATUS (WINAPI DRIVER_ADD_DEVICE)(struct _DRIVER_OBJECT *, struct _DEVICE_OBJECT *);
++typedef DRIVER_INITIALIZE *PDRIVER_INITIALIZE;
++typedef DRIVER_DISPATCH *PDRIVER_DISPATCH;
++typedef DRIVER_STARTIO *PDRIVER_STARTIO;
++typedef DRIVER_UNLOAD *PDRIVER_UNLOAD;
++typedef DRIVER_ADD_DEVICE *PDRIVER_ADD_DEVICE;
+ typedef void (WINAPI *PDEVICE_CHANGE_COMPLETE_CALLBACK)(void*);
+ 
+ typedef struct _DISPATCHER_HEADER {
+@@ -426,6 +431,38 @@ typedef struct _WAIT_CONTEXT_BLOCK {
+ #define IRP_MN_SURPRISE_REMOVAL             0x17
+ #define IRP_MN_QUERY_LEGACY_BUS_INFORMATION 0x18
+ 
++/* flags of stack locations */
++#define SL_KEY_SPECIFIED                    0x01
++#define SL_OVERRIDE_VERIFY_VOLUME           0x02
++#define SL_WRITE_THROUGH                    0x04
++#define SL_FORCE_ACCESS_CHECK               0x01
++#define SL_OPEN_PAGING_FILE                 0x02
++#define SL_OPEN_TARGET_DIRECTORY            0x04
++#define SL_STOP_ON_SYMLINK                  0x08
++#define SL_CASE_SENSITIVE                   0x80
++#define SL_RESTART_SCAN                     0x01
++#define SL_RETURN_SINGLE_ENTRY              0x02
++#define SL_INDEX_SPECIFIED                  0x04
++#define SL_WATCH_TREE                       0x01
++#define SL_FAIL_IMMEDIATELY                 0x01
++#define SL_EXCLUSIVE_LOCK                   0x02
++
++#define IRP_MN_QUERY_DIRECTORY              0x01
++#define IRP_MN_NOTIFY_CHANGE_DIRECTORY      0x02
++#define IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX   0x03
++
++#define IRP_MN_USER_FS_REQUEST              0x00
++#define IRP_MN_MOUNT_VOLUME                 0x01
++#define IRP_MN_VERIFY_VOLUME                0x02
++#define IRP_MN_LOAD_FILE_SYSTEM             0x03
++#define IRP_MN_TRACK_LINK                   0x04
++#define IRP_MN_KERNEL_CALL                  0x04
++
++#define IRP_MN_LOCK                         0x01
++#define IRP_MN_UNLOCK_SINGLE                0x02
++#define IRP_MN_UNLOCK_ALL                   0x03
++#define IRP_MN_UNLOCK_ALL_BY_KEY            0x04
++
+ #define IRP_MN_WAIT_WAKE                    0x00
+ #define IRP_MN_POWER_SEQUENCE               0x01
+ #define IRP_MN_SET_POWER                    0x02
+@@ -683,8 +720,20 @@ typedef enum _DEVICE_RELATION_TYPE {
+ #define FO_NO_INTERMEDIATE_BUFFERING    0x00000008
+ #define FO_WRITE_THROUGH                0x00000010
+ #define FO_SEQUENTIAL_ONLY              0x00000020
++#define FO_CACHE_SUPPORTED              0x00000040
++#define FO_NAMED_PIPE                   0x00000080
++#define FO_STREAM_FILE                  0x00000100
++#define FO_MAILSLOT                     0x00000200
++#define FO_FILE_MODIFIED                0x00001000
++#define FO_FILE_SIZE_CHANGED            0x00002000
+ #define FO_CLEANUP_COMPLETE             0x00004000
++#define FO_TEMPORARY_FILE               0x00008000
++#define FO_DELETE_ON_CLOSE              0x00010000
++#define FO_OPENED_CASE_SENSITIVE        0x00020000
+ #define FO_HANDLE_CREATED               0x00040000
++#define FO_RANDOM_ACCESS                0x00100000
++#define FO_FILE_OPEN_CANCELLED          0x00200000
++#define FO_VOLUME_OPEN                  0x00400000
+ 
+ typedef struct _SHARE_ACCESS {
+   ULONG  OpenCount;
+@@ -1070,6 +1119,12 @@ typedef NTSTATUS (WINAPI *PIO_COMPLETION_ROUTINE)(
+   IN struct _IRP  *Irp,
+   IN PVOID  Context);
+ 
++#define IO_FORCE_ACCESS_CHECK           0x0001
++#define IO_OPEN_PAGING_FILE             0x0002
++#define IO_OPEN_TARGET_DIRECTORY        0x0004
++#define IO_STOP_ON_SYMLINK              0x0008
++#define IO_NO_PARAMETER_CHECKING        0x0100
++
+ #define SL_PENDING_RETURNED             0x01
+ #define SL_INVOKE_ON_CANCEL             0x20
+ #define SL_INVOKE_ON_SUCCESS            0x40
+@@ -1983,6 +2038,7 @@ void      WINAPI IoReuseIrp(IRP*,NTSTATUS);
+ NTSTATUS  WINAPI IoSetDeviceInterfacePropertyData(UNICODE_STRING*,const DEVPROPKEY*,LCID,ULONG,DEVPROPTYPE,ULONG,void*);
+ NTSTATUS  WINAPI IoSetDeviceInterfaceState(UNICODE_STRING*,BOOLEAN);
+ NTSTATUS  WINAPI IoSetDevicePropertyData(DEVICE_OBJECT*,const DEVPROPKEY*,LCID,ULONG,DEVPROPTYPE,ULONG,void*);
++NTSTATUS  WINAPI IoVolumeDeviceToDosName(void*,UNICODE_STRING*);
+ NTSTATUS  WINAPI IoWMIRegistrationControl(PDEVICE_OBJECT,ULONG);
+ 
+ void    FASTCALL KeAcquireInStackQueuedSpinLockAtDpcLevel(KSPIN_LOCK*,KLOCK_QUEUE_HANDLE*);
+diff --git a/include/wine/file_filter.h b/include/wine/file_filter.h
+new file mode 100644
+index 0000000..9f94cd5
+--- /dev/null
++++ b/include/wine/file_filter.h
+@@ -0,0 +1,175 @@
++/*
++ * What ntdll and the filter manager (fltmgr.sys) tell each other about file operations
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINE_FILE_FILTER_H
++#define __WINE_WINE_FILE_FILTER_H
++
++/* The server keeps two masks at the end of the page with the user shared data: the operations
++ * that 64-bit and 32-bit file system filters want to see.  While they are 0, nothing else of
++ * this is used. */
++#define FILE_FILTER_MASK_OFFSET 0xff0
++
++/* bits of the masks; the operations that have no major function code are negative */
++#define FILE_FILTER_BIT(major) ((UINT64)1 << ((major) & 0x3f))
++
++#define FILTER_OP_ACQUIRE_FOR_SECTION_SYNC (-1)
++
++/* devices of the filter managers, in the same order as the masks */
++#define FILE_FILTER_DEVICE_64 L"\\Device\\FltMgrOperation64"
++#define FILE_FILTER_DEVICE_32 L"\\Device\\FltMgrOperation32"
++
++/* a request before (IOCTL_FILE_FILTER_PRE) and after (IOCTL_FILE_FILTER_POST) an operation */
++#define IOCTL_FILE_FILTER_PRE  CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe00, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_FILE_FILTER_POST CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe01, METHOD_BUFFERED, FILE_ANY_ACCESS )
++
++struct file_filter_op
++{
++    int    major;        /* IRP_MJ_* or FILTER_OP_* */
++    int    minor;
++    int    flags;        /* SL_* */
++    int    name_len;     /* in bytes, of the NT path (for a new handle) or mask (for a directory) that follows */
++    UINT64 cookie;       /* for the request after the operation */
++    UINT64 handle;       /* the file, except before it is opened */
++    UINT64 information;  /* result */
++    int    status;       /* result */
++    union
++    {
++        struct
++        {
++            UINT64       ea_buffer;
++            unsigned int ea_length;
++            unsigned int access;
++            unsigned int options;       /* disposition in the upper 8 bits */
++            unsigned int attributes;
++            unsigned int sharing;
++        } create;
++        struct
++        {
++            UINT64       buffer;
++            INT64        offset;
++            unsigned int length;
++            unsigned int key;
++        } rw;
++        struct
++        {
++            UINT64       buffer;
++            unsigned int length;
++            int          info_class;
++            UINT64       target;        /* the directory where a renamed file or a link goes */
++        } info;
++        struct
++        {
++            UINT64       in_buffer;
++            UINT64       out_buffer;
++            unsigned int in_length;
++            unsigned int out_length;
++            unsigned int code;
++        } control;
++        struct
++        {
++            INT64        offset;
++            INT64        length;
++            unsigned int key;
++            unsigned int wait;
++            unsigned int exclusive;
++        } lock;
++        struct
++        {
++            unsigned int protect;
++        } section;
++    } u;
++};
++
++enum file_filter_action
++{
++    FILE_FILTER_CONTINUE,  /* go on with the parameters in the reply */
++    FILE_FILTER_COMPLETE   /* the filter has done it, with this status and information */
++};
++
++struct file_filter_reply
++{
++    enum file_filter_action action;
++    int                     status;
++    UINT64                  information;
++    UINT64                  cookie;     /* not 0 if a filter wants to know what comes out */
++    unsigned int            access;     /* parameters for creating a file */
++    unsigned int            options;
++    unsigned int            attributes;
++    unsigned int            sharing;
++    int                     name_len;   /* of the new path that follows, for STATUS_REPARSE */
++};
++
++/* communication between the filter manager and fltlib.dll */
++#define IOCTL_FILTER_PORT_CONNECT  CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe10, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_FILTER_PORT_SEND     CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe11, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_FILTER_PORT_GET      CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe12, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_FILTER_PORT_REPLY    CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe13, METHOD_BUFFERED, FILE_ANY_ACCESS )
++
++/* The driver works with the buffers of the program.  The status is STATUS_INVALID_ADDRESS if it cannot reach them. */
++struct filter_port_send
++{
++    UINT64       in_buffer;
++    UINT64       out_buffer;
++    unsigned int in_length;
++    unsigned int out_length;
++};
++
++/* questions about filters, volumes and instances */
++#define IOCTL_FILTER_QUERY    CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe20, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_FILTER_ATTACH   CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe21, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_FILTER_DETACH   CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe22, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_FILTER_UNLOAD   CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe23, METHOD_BUFFERED, FILE_ANY_ACCESS )
++
++enum filter_query
++{
++    FILTER_QUERY_FILTERS,
++    FILTER_QUERY_VOLUMES,
++    FILTER_QUERY_INSTANCES
++};
++
++struct filter_query_params
++{
++    enum filter_query type;
++    unsigned int      index;
++    WCHAR             filter[128];    /* empty for all */
++    WCHAR             volume[260];
++};
++
++struct filter_query_reply
++{
++    unsigned int flags;
++    unsigned int frame;
++    unsigned int instances;
++    unsigned int fs_type;
++    WCHAR        filter[128];
++    WCHAR        volume[260];
++    WCHAR        instance[128];
++    WCHAR        altitude[64];
++};
++
++/* The instance name may be empty, the altitude only if the registry has one.  Unloading a filter
++ * needs only its name. */
++struct filter_attach_params
++{
++    WCHAR        filter[128];
++    WCHAR        volume[260];
++    WCHAR        instance[128];
++    WCHAR        altitude[64];
++};
++
++#endif  /* __WINE_WINE_FILE_FILTER_H */
+diff --git a/server/device.c b/server/device.c
+index e39713b..cf60d6a 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -33,6 +33,7 @@
+ #include "winioctl.h"
+ #include "ddk/wdm.h"
+ #include "wine/rbtree.h"
++#include "wine/file_filter.h"
+ 
+ #include "object.h"
+ #include "file.h"
+@@ -108,9 +109,13 @@ struct device_manager
+     unsigned int           notify_id;      /* id of the last notification */
+     struct event          *notify_event;   /* signaled while there are notifications */
+     struct list            notifications;  /* list of notifications */
++    struct list            filter_entry;   /* entry in list of managers with file system filters */
++    unsigned __int64       filter_mask;    /* file operations that they want to see */
++    int                    is_64bit;       /* are the drivers 64-bit ones? */
+ };
+ 
+ static struct list notify_managers = LIST_INIT( notify_managers );
++static struct list filter_managers = LIST_INIT( filter_managers );
+ 
+ /* something that drivers are told about; it goes on when all of them have finished */
+ 
+@@ -990,6 +995,24 @@ static void set_notify_mask( struct device_manager *manager, unsigned int mask )
+     manager->notify_mask = mask;
+ }
+ 
++/* let all programs know which file operations are of interest */
++static void set_filter_mask( struct device_manager *manager, unsigned __int64 mask )
++{
++    unsigned __int64 *shared, masks[2] = { 0, 0 };
++
++    if (mask && !manager->filter_mask) list_add_tail( &filter_managers, &manager->filter_entry );
++    if (!mask && manager->filter_mask) list_remove( &manager->filter_entry );
++    manager->filter_mask = mask;
++
++    LIST_FOR_EACH_ENTRY( manager, &filter_managers, struct device_manager, filter_entry )
++        masks[!manager->is_64bit] |= manager->filter_mask;
++
++    if (!user_shared_data) return;
++    shared = (unsigned __int64 *)((char *)user_shared_data + FILE_FILTER_MASK_OFFSET);
++    __atomic_store_n( &shared[0], masks[0], __ATOMIC_SEQ_CST );
++    __atomic_store_n( &shared[1], masks[1], __ATOMIC_SEQ_CST );
++}
++
+ static int wants_notification( const struct device_manager *manager, enum notify_type type,
+                                const struct process *process )
+ {
+@@ -1215,6 +1238,7 @@ static void device_manager_destroy( struct object *obj )
+     }
+ 
+     set_notify_mask( manager, 0 );
++    set_filter_mask( manager, 0 );
+     while ((ptr = list_head( &manager->notifications )))
+         finish_notification( LIST_ENTRY( ptr, struct notification, entry ), 0, ~0u );
+     if (manager->notify_event) release_object( manager->notify_event );
+@@ -1234,6 +1258,8 @@ static struct device_manager *create_device_manager(void)
+         manager->notify_mask  = 0;
+         manager->notify_id    = 0;
+         manager->notify_event = NULL;
++        manager->filter_mask  = 0;
++        manager->is_64bit     = is_machine_64bit( current->process->machine );
+         list_init( &manager->notifications );
+         list_init( &manager->devices );
+         list_init( &manager->requests );
+@@ -1704,6 +1730,19 @@ DECL_HANDLER(set_device_manager_notify)
+ }
+ 
+ 
++/* choose the file operations that the filters in this process want to see */
++DECL_HANDLER(set_file_filter)
++{
++    struct device_manager *manager;
++
++    if (!(manager = (struct device_manager *)get_handle_obj( current->process, req->manager,
++                                                             0, &device_manager_ops )))
++        return;
++    set_filter_mask( manager, req->mask );
++    release_object( manager );
++}
++
++
+ /* finish a notification and get the next one */
+ DECL_HANDLER(get_next_notification)
+ {
+diff --git a/server/protocol.def b/server/protocol.def
+index 1a3beeb..0e3998b 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -3945,6 +3945,13 @@ enum notify_type
+ @END
+ 
+ 
++/* Choose the file operations that programs have to ask the filters of this process about */
++@REQ(set_file_filter)
++    obj_handle_t manager;         /* handle to the device manager */
++    unsigned __int64 mask;        /* FILE_FILTER_BIT of each operation */
++@END
++
++
+ /* Finish a notification and get the next one */
+ @REQ(get_next_notification)
+     obj_handle_t manager;         /* handle to the device manager */
+-- 
+2.43.0
+

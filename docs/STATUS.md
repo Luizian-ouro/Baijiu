@@ -19,6 +19,7 @@ without a graphics card and without hardware virtualization, so:
 | Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
 | Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, and ViGEmBus 1.22 (64-bit), on 7.0 |
 | Plug and play drivers, installing drivers | works for devices without hardware | own bus driver with devices behind it, installed from `.inf` files, and ViGEmBus with its own installer, on 7.0 |
+| File system filters (minifilters) | work, except for mapped files | own filter, 32-bit and 64-bit, on 7.0; Microsoft's samples (passThrough, minispy, scanner, simrep and others), without the module |
 | Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine** |
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
 | Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
@@ -57,6 +58,10 @@ deleted those that had none in use. The tests for game controllers and other HID
 (`dinput:hid`, `dinput:hotplug`, `hid:device`), which bring their own drivers along, have no
 failures either.
 
+With a filter on every file operation (Microsoft's minispy and swapBuffers for 64-bit,
+passThrough for 32-bit), `ntdll:file`, `ntdll:directory` and `kernel32:file` have no failures that
+they don't have without one.
+
 The tests for the device tree in `cfgmgr32:cfgmgr32` are new and have not been run on Windows.
 
 ## What cannot work
@@ -64,9 +69,8 @@ The tests for the device tree in `cfgmgr32:cfgmgr32` are new and have not been r
 Drivers and anti-cheat systems that need the real Windows kernel, and drivers that need
 interrupts or DMA; see the README.
 
-These kinds of drivers don't work yet: file systems and file system filters (Dokan,
-WinFsp), network filters (WinDivert, virtual network adapters), and drivers for the
-User-Mode Driver Framework (UMDF). The first two need large parts of the Windows kernel that
-Wine doesn't have.
+These kinds of drivers don't work yet: file systems (Dokan, WinFsp), network filters (WinDivert,
+virtual network adapters), and drivers for the User-Mode Driver Framework (UMDF). The first two
+need large parts of the Windows kernel that Wine doesn't have.
 
 Tasks for the task scheduler are stored and can be read back, but nothing runs them.

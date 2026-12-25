@@ -96,6 +96,11 @@ buses that have devices of their own. Setup programs for drivers have to be 64-b
 64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games, and
 HidHide can hide controllers from them.
 
+File system filters (minifilters), which security software, encryption and monitoring programs
+install, are asked about what Windows programs do with files, and can refuse, change or redirect
+it. They don't see what Linux programs do, and don't protect files from them. `fltmc` loads,
+lists and unloads them, as on Windows.
+
 By default drivers do not reach any hardware except USB and HID devices, which Proton
 supports. Tools for monitoring, tuning and flashing need more than that, and the
 administrator can let them have it with a parameter of the module:
@@ -124,8 +129,8 @@ processor registers and PCI configuration space remains.
 
 What does not work: drivers that need interrupts or DMA, which most drivers for PCI cards
 do, and drivers that look into undocumented structures of the Windows kernel, or patch it. File
-systems, network filters and network adapters need parts of the Windows kernel that LSW does
-not have yet.
+systems (as opposed to filters for them), network filters and network adapters need parts of the
+Windows kernel that LSW does not have yet.
 
 ## Anti-cheat systems
 

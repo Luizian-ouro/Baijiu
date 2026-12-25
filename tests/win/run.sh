@@ -44,7 +44,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp syscalls win7 driver wdf hardware d3d8 d3d9 d3d11 d3d12}
+tests=${*:-exec console sync iocp syscalls win7 driver wdf filter hardware d3d8 d3d9 d3d11 d3d12}
 for t in $tests; do
 	case $t in
 	exec)
@@ -79,6 +79,14 @@ for t in $tests; do
 		check wdfpnp64 0 "0 failures" "$bin/wdfpnp64.exe"
 		check drvinst64 0 "0 failures" "$bin/drvinst64.exe"
 		check drvinst32 0 "0 failures" "$bin/drvinst32.exe"
+		;;
+	filter)
+		# needs the filter manager of LSW's Wine
+		[ -f "$bin/testflt64.sys" ] || { echo "SKIP filter"; continue; }
+		check filter64 0 "0 failures" "$bin/filter64.exe"
+		check filter32 0 "0 failures" "$bin/filter32.exe"
+		check "filter32 with a 64-bit driver" 0 "0 failures" "$bin/filter32.exe" 64
+		check "filter64 with a 32-bit driver" 0 "0 failures" "$bin/filter64.exe" 32
 		;;
 	*)
 		if [[ $t == d3d* ]] && [ -z "$have_desktop" ]; then

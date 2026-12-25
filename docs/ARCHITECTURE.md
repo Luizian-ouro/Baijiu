@@ -167,6 +167,42 @@ the driver isn't running by then.
 The parent, the status and the problem code of each device are in its registry key. From there
 the functions of `cfgmgr32.dll` and `setupapi.dll` that walk the device tree read them.
 
+### File system filters (`fltmgr.sys`, `fltlib.dll`)
+
+Files are not opened by a driver here: `ntdll` and `wineserver` do it with the system calls of
+Linux. So there is no stack of drivers that a filter could join, and no place in the kernel where
+it would see every file operation. Instead, `ntdll` asks the filter manager in a driver process
+before an operation, and after it if a filter wants to know how it went. A mask in the memory that
+all processes share says which operations any filter has registered for. If the bit isn't set,
+which is always so without filters, that is all it costs.
+
+`fltmgr.sys` does what it does on Windows: it calls the filters in the order of their altitudes,
+gives each of them the parameters the way the ones above have left them, calls them again in the
+opposite order afterwards, and keeps the contexts that they attach to volumes, instances, files,
+streams and open files. When a filter reads a file or opens one itself, only the filters below see
+it. The operations are creating and opening, reading and writing, listing directories, querying and
+setting information, including renaming and deleting, control codes, locks, creating a
+section, flushing, and closing.
+
+The work is done in the process of the program, so a filter's change to a parameter travels back in
+the reply. The buffers stay where they are; a filter that looks into one gets its pages like any
+driver gets the memory of a program. A read or write that a filter wants to see afterwards runs
+with a private status block, and the program is told only when the filter is through.
+
+If the process with the filters dies, programs carry on without them.
+
+What differs from Windows:
+
+* Filters see reads and writes, but not what a program does through a mapped file. They can refuse
+  the mapping.
+* All filters of one kind, 64-bit or 32-bit, share a process. Windows has no 32-bit filters on
+  64-bit systems; here they can see how 64-bit programs open files, but nothing else that those do,
+  because they can't reach their memory.
+* The services that are part of Wine are not filtered. A filter that waited for one of them, while
+  that waited for the filter, would never end.
+* File locks, oplocks and notifications about directories that filters handle themselves
+  (`FltProcessFileLock()`, `FltOplockFsctrl()` and their relatives) are missing.
+
 ### Devices on a USB of their own (`hidusb.sys`, `xusb22.sys`)
 
 Real controllers come from Linux, by way of `winebus.sys`. A Windows driver can create devices

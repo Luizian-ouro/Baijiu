@@ -1,0 +1,1599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 19:58:25 +0000
+Subject: [PATCH] ntdll: Ask file system filters about file operations.
+
+Files are opened, read and written here, and not by a driver that others could get in front of.
+So ask the filter manager before and after each operation that a filter wants to see.
+---
+ dlls/ntdll/Makefile.in         |   1 +
+ dlls/ntdll/loader.c            |   2 +-
+ dlls/ntdll/unix/file.c         | 278 +++++++---
+ dlls/ntdll/unix/filter.c       | 919 +++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/process.c      |  59 ++-
+ dlls/ntdll/unix/server.c       |   1 +
+ dlls/ntdll/unix/sync.c         |   1 +
+ dlls/ntdll/unix/unix_private.h |  46 ++
+ 8 files changed, 1244 insertions(+), 63 deletions(-)
+ create mode 100644 dlls/ntdll/unix/filter.c
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index 38c865b..22afecd 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -50,6 +50,7 @@ SOURCES = \
+ 	unix/debug.c \
+ 	unix/env.c \
+ 	unix/file.c \
++	unix/filter.c \
+ 	unix/fsync.c \
+ 	unix/loader.c \
+ 	unix/loadorder.c \
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 52b6e70..6ca41cd 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -2831,7 +2831,7 @@ static NTSTATUS open_dll_file( UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDL
+     if ((*pwm = find_fullname_module( nt_name ))) return STATUS_SUCCESS;
+ 
+     InitializeObjectAttributes( &attr, nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
+-    if ((status = NtOpenFile( &handle, GENERIC_READ | SYNCHRONIZE, &attr, &io,
++    if ((status = NtOpenFile( &handle, GENERIC_READ | FILE_EXECUTE | SYNCHRONIZE, &attr, &io,
+                               FILE_SHARE_READ | FILE_SHARE_DELETE,
+                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE )))
+     {
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 90d281e..5ab9b0d 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -121,6 +121,7 @@
+ #include "wine/server.h"
+ #include "wine/list.h"
+ #include "wine/debug.h"
++#include "wine/file_filter.h"
+ #include "unix_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(file);
+@@ -2953,12 +2954,12 @@ static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io,
+ }
+ 
+ /******************************************************************************
+- *              NtQueryDirectoryFile   (NTDLL.@)
++ *              query_directory_file  (see NtQueryDirectoryFile in filter.c)
+  */
+-NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_routine,
+-                                      void *apc_context, IO_STATUS_BLOCK *io, void *buffer, ULONG length,
+-                                      FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry,
+-                                      UNICODE_STRING *mask, BOOLEAN restart_scan )
++NTSTATUS query_directory_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_routine,
++                               void *apc_context, IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                               FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry,
++                               UNICODE_STRING *mask, BOOLEAN restart_scan )
+ {
+     int cwd, fd, needs_close;
+     enum server_fd_type type;
+@@ -4923,6 +4924,8 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+     char *unix_name = NULL;
+     BOOL name_hidden = FALSE;
+     BOOL created = FALSE;
++    UINT64 cookies[2] = { 0, 0 };
++    struct file_filter_op op;
+     unsigned int status;
+ 
+     TRACE( "handle=%p access=%08x name=%s objattr=%08x root=%p sec=%p io=%p alloc_size=%p "
+@@ -4954,6 +4957,50 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+         goto done;
+     }
+ 
++    if (is_file_op_filtered( IRP_MJ_CREATE ))
++    {
++        static __thread int depth;
++        UNICODE_STRING new_name;
++        ULONG_PTR information = 0;
++        NTSTATUS filter_status;
++
++        memset( &op, 0, sizeof(op) );
++        op.major               = IRP_MJ_CREATE;
++        op.u.create.ea_buffer  = (ULONG_PTR)ea_buffer;
++        op.u.create.ea_length  = ea_length;
++        op.u.create.access     = access;
++        op.u.create.options    = (options & 0xffffff) | (disposition << 24);
++        op.u.create.attributes = attributes;
++        op.u.create.sharing    = sharing;
++        if (filter_create_file( &new_attr, &op, cookies, &filter_status, &information, &new_name ))
++        {
++            status = filter_status;
++            if (status == STATUS_REPARSE && new_name.Buffer)
++            {
++                if (depth < 32)
++                {
++                    TRACE( "%s is %s\n", debugstr_us(attr->ObjectName), debugstr_us(&new_name) );
++                    new_attr = *attr;
++                    new_attr.ObjectName = &new_name;
++                    new_attr.RootDirectory = 0;
++                    depth++;
++                    status = NtCreateFile( handle, access, &new_attr, io, alloc_size, attributes, sharing,
++                                           disposition, options & ~FILE_OPEN_BY_FILE_ID, ea_buffer, ea_length );
++                    depth--;
++                }
++                else status = STATUS_REPARSE_POINT_NOT_RESOLVED;
++                free( new_name.Buffer );
++            }
++            else io->Information = information;
++            goto done;
++        }
++        access      = op.u.create.access;
++        options     = (options & 0xff000000) | (op.u.create.options & 0xffffff);
++        disposition = op.u.create.options >> 24;
++        attributes  = op.u.create.attributes;
++        sharing     = op.u.create.sharing;
++    }
++
+     if (status == STATUS_NO_SUCH_FILE && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
+     {
+         created = TRUE;
+@@ -5010,6 +5057,16 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+         if (!once++) ERR_(winediag)( "Too many open files, ulimit -n probably needs to be increased\n" );
+     }
+ 
++    if (cookies[0] || cookies[1])
++    {
++        ULONG_PTR information = NT_ERROR( status ) ? 0 : io->Information;
++        NTSTATUS filter_status = status;
++
++        filter_create_file_done( &op, cookies, handle, &filter_status, &information );
++        status = filter_status;
++        io->Information = information;
++    }
++
+  done:
+     free( unix_name );
+     free( nt_name.Buffer );
+@@ -5017,6 +5074,76 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+ }
+ 
+ 
++/******************************************************************************
++ *              open_target_directory
++ *
++ * Before a file is renamed or gets another link, the system opens the directory where that goes.
++ * Filters can refuse it or give the target another name, which is returned in new_name then.
++ */
++NTSTATUS open_target_directory( HANDLE *handle, HANDLE root, UNICODE_STRING *name, UNICODE_STRING *new_name )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING nt_name, dir_name, next_name;
++    struct file_filter_op op;
++    ULONG_PTR information;
++    UINT64 cookies[2];
++    unsigned int count, len, status;
++    NTSTATUS filter_status;
++    char *unix_name, *ptr;
++    BOOL done;
++
++    *handle = 0;
++    memset( new_name, 0, sizeof(*new_name) );
++    InitializeObjectAttributes( &attr, name, OBJ_CASE_INSENSITIVE, root, NULL );
++
++    for (count = 0; count < 32; count++)
++    {
++        status = get_nt_and_unix_names( &attr, &nt_name, &unix_name, FILE_OPEN_IF, TRUE );
++        if (status && status != STATUS_NO_SUCH_FILE)
++        {
++            free( unix_name );
++            free( nt_name.Buffer );
++            return status;
++        }
++        information = status ? FILE_DOES_NOT_EXIST : FILE_EXISTS;
++
++        memset( &op, 0, sizeof(op) );
++        op.major            = IRP_MJ_CREATE;
++        op.flags            = SL_OPEN_TARGET_DIRECTORY;
++        op.u.create.access  = FILE_WRITE_DATA | SYNCHRONIZE;
++        op.u.create.options = FILE_OPEN_FOR_BACKUP_INTENT | (FILE_OPEN << 24);
++        op.u.create.sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
++        done = filter_create_file( &attr, &op, cookies, &filter_status, &information, &next_name );
++        if (!done)
++        {
++            dir_name = *attr.ObjectName;
++            for (len = dir_name.Length / sizeof(WCHAR); len && dir_name.Buffer[len - 1] != '\\'; len--) ;
++            if (len && !(len >= 2 && dir_name.Buffer[len - 2] == ':')) len--;
++            dir_name.Length = len * sizeof(WCHAR);
++            attr.ObjectName = &dir_name;
++            if ((ptr = strrchr( unix_name, '/' ))) *ptr = 0;
++            else strcpy( unix_name, "." );
++
++            filter_status = open_unix_file( handle, unix_name, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, 0,
++                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
++                                            FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT, NULL, 0 );
++            if (cookies[0] || cookies[1])
++                filter_create_file_done( &op, cookies, handle, &filter_status, &information );
++        }
++        free( unix_name );
++        free( nt_name.Buffer );
++        if (!done || filter_status != STATUS_REPARSE || !next_name.Buffer) return filter_status;
++
++        TRACE( "%s is %s\n", debugstr_us(name), debugstr_us(&next_name) );
++        free( new_name->Buffer );
++        *new_name = next_name;
++        attr.ObjectName    = new_name;
++        attr.RootDirectory = 0;
++    }
++    return STATUS_REPARSE_POINT_NOT_RESOLVED;
++}
++
++
+ /******************************************************************************
+  *              NtOpenFile   (NTDLL.@)
+  */
+@@ -5139,6 +5266,23 @@ NTSTATUS WINAPI NtDeleteFile( OBJECT_ATTRIBUTES *attr )
+ }
+ 
+ 
++/* get information about a file in the way that filters can see */
++static NTSTATUS query_file_with_filters( const OBJECT_ATTRIBUTES *attr, void *info, ULONG size,
++                                         FILE_INFORMATION_CLASS class )
++{
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    HANDLE handle;
++
++    status = NtOpenFile( &handle, FILE_READ_ATTRIBUTES, (OBJECT_ATTRIBUTES *)attr, &io,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN_REPARSE_POINT );
++    if (status) return status;
++    status = NtQueryInformationFile( handle, &io, info, size, class );
++    NtClose( handle );
++    return status;
++}
++
++
+ /******************************************************************************
+  *              NtQueryFullAttributesFile   (NTDLL.@)
+  */
+@@ -5150,6 +5294,9 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
+     UNICODE_STRING nt_name;
+     OBJECT_ATTRIBUTES new_attr = *attr;
+ 
++    if (is_file_op_filtered( IRP_MJ_CREATE ))
++        return query_file_with_filters( attr, info, sizeof(*info), FileNetworkOpenInformation );
++
+     if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
+     {
+         ULONG attributes;
+@@ -5179,6 +5326,9 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
+     UNICODE_STRING nt_name;
+     OBJECT_ATTRIBUTES new_attr = *attr;
+ 
++    if (is_file_op_filtered( IRP_MJ_CREATE ))
++        return query_file_with_filters( attr, info, sizeof(*info), FileBasicInformation );
++
+     if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
+     {
+         ULONG attributes;
+@@ -5199,10 +5349,10 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
+ 
+ 
+ /******************************************************************************
+- *              NtQueryInformationFile   (NTDLL.@)
++ *              query_information_file  (see NtQueryInformationFile in filter.c)
+  */
+-NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+-                                        void *ptr, ULONG len, FILE_INFORMATION_CLASS class )
++NTSTATUS query_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
++                                 void *ptr, ULONG len, FILE_INFORMATION_CLASS class )
+ {
+     static const size_t info_sizes[FileMaximumInformation] =
+     {
+@@ -5460,10 +5610,10 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+ 
+ 
+ /******************************************************************************
+- *              NtSetInformationFile   (NTDLL.@)
++ *              set_information_file  (see NtSetInformationFile in filter.c)
+  */
+-NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+-                                      void *ptr, ULONG len, FILE_INFORMATION_CLASS class )
++NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
++                               void *ptr, ULONG len, FILE_INFORMATION_CLASS class )
+ {
+     int fd, needs_close;
+     unsigned int status = STATUS_SUCCESS;
+@@ -6289,8 +6439,9 @@ void set_async_direct_result( HANDLE *async_handle, unsigned int options, IO_STA
+ }
+ 
+ /* complete async file I/O, signaling completion in all ways necessary */
+-void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+-                          IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information )
++/* finish a read or write.  If the file is asynchronous, the program is told that it is pending. */
++void file_complete_io( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                       IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information, BOOL pending )
+ {
+     ULONG_PTR iosb_ptr = iosb_client_ptr(io);
+ 
+@@ -6299,7 +6450,13 @@ void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO
+     if (apc)
+         NtQueueApcThread( GetCurrentThread(), (PNTAPCFUNC)apc, (ULONG_PTR)apc_user, iosb_ptr, 0 );
+     else if (apc_user && !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))
+-        add_completion( handle, (ULONG_PTR)apc_user, status, information, FALSE );
++        add_completion( handle, (ULONG_PTR)apc_user, status, information, pending );
++}
++
++void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                          IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information )
++{
++    file_complete_io( handle, options, event, apc, apc_user, io, status, information, FALSE );
+ }
+ 
+ 
+@@ -6556,11 +6713,11 @@ static NTSTATUS cancel_async_file_read( HANDLE handle, IO_STATUS_BLOCK *io )
+ }
+ 
+ /******************************************************************************
+- *              NtReadFile   (NTDLL.@)
++ *              read_file  (see NtReadFile in filter.c)
+  */
+-NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+-                            IO_STATUS_BLOCK *io, void *buffer, ULONG length,
+-                            LARGE_INTEGER *offset, ULONG *key )
++NTSTATUS read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                    IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                    LARGE_INTEGER *offset, ULONG *key )
+ {
+     int result, unix_handle, needs_close;
+     unsigned int options;
+@@ -6766,11 +6923,11 @@ err:
+ 
+ 
+ /******************************************************************************
+- *              NtReadFileScatter   (NTDLL.@)
++ *              read_file_scatter  (see NtReadFileScatter in filter.c)
+  */
+-NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+-                                   IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
+-                                   ULONG length, LARGE_INTEGER *offset, ULONG *key )
++NTSTATUS read_file_scatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                            IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
++                            ULONG length, LARGE_INTEGER *offset, ULONG *key )
+ {
+     int result, unix_handle, needs_close;
+     unsigned int options, status;
+@@ -6842,11 +6999,11 @@ error:
+ 
+ 
+ /******************************************************************************
+- *              NtWriteFile   (NTDLL.@)
++ *              write_file  (see NtWriteFile in filter.c)
+  */
+-NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+-                             IO_STATUS_BLOCK *io, const void *buffer, ULONG length,
+-                             LARGE_INTEGER *offset, ULONG *key )
++NTSTATUS write_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                     IO_STATUS_BLOCK *io, const void *buffer, ULONG length,
++                     LARGE_INTEGER *offset, ULONG *key )
+ {
+     int result, unix_handle, needs_close;
+     unsigned int options;
+@@ -7068,11 +7225,11 @@ err:
+ 
+ 
+ /******************************************************************************
+- *              NtWriteFileGather   (NTDLL.@)
++ *              write_file_gather  (see NtWriteFileGather in filter.c)
+  */
+-NTSTATUS WINAPI NtWriteFileGather( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+-                                   IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
+-                                   ULONG length, LARGE_INTEGER *offset, ULONG *key )
++NTSTATUS write_file_gather( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                            IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
++                            ULONG length, LARGE_INTEGER *offset, ULONG *key )
+ {
+     int result, unix_handle, needs_close;
+     unsigned int options, status;
+@@ -7232,11 +7389,11 @@ static void ignore_server_ioctl_struct_holes( ULONG code, const void *in_buffer,
+ 
+ 
+ /******************************************************************************
+- *              NtFsControlFile   (NTDLL.@)
++ *              fs_control_file  (see NtFsControlFile in filter.c)
+  */
+-NTSTATUS WINAPI NtFsControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
+-                                 IO_STATUS_BLOCK *io, ULONG code, void *in_buffer, ULONG in_size,
+-                                 void *out_buffer, ULONG out_size )
++NTSTATUS fs_control_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
++                          IO_STATUS_BLOCK *io, ULONG code, void *in_buffer, ULONG in_size,
++                          void *out_buffer, ULONG out_size )
+ {
+     unsigned int options;
+     int fd, needs_close;
+@@ -7345,9 +7502,9 @@ NTSTATUS WINAPI NtFlushBuffersFile( HANDLE handle, IO_STATUS_BLOCK *io )
+ 
+ 
+ /******************************************************************************
+- *              NtFlushBuffersFileEx   (NTDLL.@)
++ *              flush_buffers_file  (see NtFlushBuffersFileEx in filter.c)
+  */
+-NTSTATUS WINAPI NtFlushBuffersFileEx( HANDLE handle, ULONG flags, void *params, ULONG size, IO_STATUS_BLOCK *io )
++NTSTATUS flush_buffers_file( HANDLE handle, ULONG flags, void *params, ULONG size, IO_STATUS_BLOCK *io )
+ {
+     NTSTATUS ret;
+     HANDLE wait_handle;
+@@ -7494,23 +7651,19 @@ NTSTATUS WINAPI NtCancelSynchronousIoFile( HANDLE handle, IO_STATUS_BLOCK *io, I
+ }
+ 
+ /******************************************************************
+- *           NtLockFile   (NTDLL.@)
++ *           lock_file  (see NtLockFile in filter.c)
+  */
+-NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void* apc_user,
+-                            IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
+-                            LARGE_INTEGER *count, ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive )
++NTSTATUS lock_file( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void* apc_user,
++                    IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
++                    LARGE_INTEGER *count, ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive )
+ {
+-    static int warn;
+-    unsigned int ret;
++    unsigned int ret, options;
++    int fd, needs_close;
+     HANDLE handle;
+     BOOLEAN async;
+ 
+-    if (apc || io_status || key)
+-    {
+-        FIXME("Unimplemented yet parameter\n");
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (apc_user && !warn++) FIXME("I/O completion on lock not implemented yet\n");
++    /* the locks of all keys are the same */
++    if (key && *key) FIXME( "key %#x not supported\n", *key );
+ 
+     for (;;)
+     {
+@@ -7528,7 +7681,14 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+         SERVER_END_REQ;
+         if (ret != STATUS_PENDING)
+         {
+-            if (!ret && event) NtSetEvent( event, NULL );
++            if (NT_ERROR( ret )) return ret;
++            if (io_status)
++            {
++                if (server_get_unix_fd( file, 0, &fd, &needs_close, NULL, &options )) return ret;
++                if (needs_close) close( fd );
++                file_complete_async( file, options, event, apc, apc_user, io_status, ret, 0 );
++            }
++            else if (event) NtSetEvent( event, NULL );
+             return ret;
+         }
+         if (async)
+@@ -7553,10 +7713,10 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+ 
+ 
+ /******************************************************************
+- *           NtUnlockFile   (NTDLL.@)
++ *           unlock_file  (see NtUnlockFile in filter.c)
+  */
+-NTSTATUS WINAPI NtUnlockFile( HANDLE handle, IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
+-                              LARGE_INTEGER *count, ULONG *key )
++NTSTATUS unlock_file( HANDLE handle, IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
++                      LARGE_INTEGER *count, ULONG *key )
+ {
+     unsigned int status;
+ 
+@@ -7564,11 +7724,7 @@ NTSTATUS WINAPI NtUnlockFile( HANDLE handle, IO_STATUS_BLOCK *io_status, LARGE_I
+            handle, io_status, wine_dbgstr_longlong(offset->QuadPart), wine_dbgstr_longlong(count->QuadPart) );
+ 
+     io_status->Information = 0;
+-    if (key)
+-    {
+-        FIXME("Unimplemented yet parameter\n");
+-        return (io_status->Status = STATUS_NOT_IMPLEMENTED);
+-    }
++    if (key && *key) FIXME( "key %#x not supported\n", *key );
+ 
+     SERVER_START_REQ( unlock_file )
+     {
+@@ -8020,11 +8176,11 @@ static unsigned int get_driver_file_name( HANDLE handle, OBJECT_NAME_INFORMATION
+ 
+ 
+ /******************************************************************************
+- *              NtQueryVolumeInformationFile   (NTDLL.@)
++ *              query_volume_information_file  (see NtQueryVolumeInformationFile in filter.c)
+  */
+-NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+-                                              void *buffer, ULONG length,
+-                                              FS_INFORMATION_CLASS info_class )
++NTSTATUS query_volume_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
++                                        void *buffer, ULONG length,
++                                        FS_INFORMATION_CLASS info_class )
+ {
+     enum server_fd_type fd_type;
+     int fd, needs_close;
+diff --git a/dlls/ntdll/unix/filter.c b/dlls/ntdll/unix/filter.c
+new file mode 100644
+index 0000000..4d0c3ca
+--- /dev/null
++++ b/dlls/ntdll/unix/filter.c
+@@ -0,0 +1,919 @@
++/*
++ * File operations that file system filters want to see
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <pthread.h>
++#include <stdarg.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/wdm.h"
++#include "unix_private.h"
++#include "wine/file_filter.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(file);
++
++/* Drivers run in other processes.  The one with the filter manager gets a request before and one
++ * after each operation, and can change or refuse it.  Nobody has to ask as long as there are no
++ * filters: the server keeps the operations that they want to see in shared memory. */
++
++/* FILE_FILTER_DEVICE_64 and FILE_FILTER_DEVICE_32 */
++static const WCHAR device_name_64[] =
++{
++    '\\','D','e','v','i','c','e','\\','F','l','t','M','g','r','O','p','e','r','a','t','i','o','n',
++    '6','4',0
++};
++static const WCHAR device_name_32[] =
++{
++    '\\','D','e','v','i','c','e','\\','F','l','t','M','g','r','O','p','e','r','a','t','i','o','n',
++    '3','2',0
++};
++
++static const WCHAR * const device_names[2] = { device_name_64, device_name_32 };
++static HANDLE devices[2];
++static pthread_mutex_t device_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static UINT64 get_filter_mask( int host )
++{
++    return __atomic_load_n( (const UINT64 *)((const char *)user_shared_data + FILE_FILTER_MASK_OFFSET) + host,
++                            __ATOMIC_RELAXED );
++}
++
++/* Nobody asks the filters while the process starts: a driver couldn't look at the process yet, and it
++ * is the parent that has opened the program.  Drivers and those who start them would wait for themselves. */
++static BOOL is_exempt_process = TRUE;
++
++void init_file_filters( const UNICODE_STRING *image )
++{
++    static const WCHAR names[][16] =
++    {
++        {'w','i','n','e','d','e','v','i','c','e','.','e','x','e',0},
++        {'s','e','r','v','i','c','e','s','.','e','x','e',0},
++        /* these start when a driver crashes */
++        {'w','i','n','e','d','b','g','.','e','x','e',0},
++        {'c','o','n','h','o','s','t','.','e','x','e',0},
++    };
++    const WCHAR *name = image->Buffer, *end = name + image->Length / sizeof(WCHAR), *p;
++    unsigned int i, len;
++
++    for (p = name; p < end; p++) if (*p == '\\' || *p == '/') name = p + 1;
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        len = wcslen( names[i] );
++        if (end - name == len && !wcsnicmp( name, names[i], len )) return;
++    }
++    is_exempt_process = FALSE;
++}
++
++static BOOL is_rename_class( int class )
++{
++    return class == FileRenameInformation || class == FileRenameInformationEx;
++}
++
++static BOOL is_link_class( int class )
++{
++    return class == FileLinkInformation || class == FileLinkInformationEx;
++}
++
++BOOL is_file_op_filtered( int major )
++{
++    UINT64 mask = get_filter_mask( 0 ) | get_filter_mask( 1 );
++
++    return (mask & FILE_FILTER_BIT( major )) && !is_exempt_process;
++}
++
++/* Does somebody want to see this operation?  The filter manager has to know the names of files. */
++static BOOL is_op_wanted( int host, const struct file_filter_op *op )
++{
++    UINT64 mask = get_filter_mask( host );
++
++    if (mask & FILE_FILTER_BIT( op->major )) return TRUE;
++    return mask && op->major == IRP_MJ_SET_INFORMATION && is_rename_class( op->u.info.info_class );
++}
++
++static BOOL has_filters(void)
++{
++    return (get_filter_mask( 0 ) | get_filter_mask( 1 )) && !is_exempt_process;
++}
++
++/* the program may have closed our handle and opened something else, or the filter manager has been started again */
++static BOOL is_lost_device( NTSTATUS status )
++{
++    switch (status)
++    {
++    case STATUS_INVALID_HANDLE:
++    case STATUS_OBJECT_TYPE_MISMATCH:
++    case STATUS_ACCESS_DENIED:
++    case STATUS_NOT_SUPPORTED:
++    case STATUS_BAD_DEVICE_TYPE:
++    case STATUS_INVALID_DEVICE_REQUEST:
++    case STATUS_FILE_DELETED:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++static HANDLE get_filter_device( int host, HANDLE previous )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    IO_STATUS_BLOCK io;
++    HANDLE handle = 0;
++    sigset_t sigset;
++
++    server_enter_uninterrupted_section( &device_mutex, &sigset );
++    if (devices[host] == previous)
++    {
++        devices[host] = 0;
++        name.Buffer = (WCHAR *)device_names[host];
++        name.Length = wcslen( name.Buffer ) * sizeof(WCHAR);
++        name.MaximumLength = name.Length + sizeof(WCHAR);
++        InitializeObjectAttributes( &attr, &name, 0, 0, NULL );
++        if (!NtOpenFile( &handle, SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA, &attr, &io,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT ))
++            devices[host] = handle;
++    }
++    handle = devices[host];
++    server_leave_uninterrupted_section( &device_mutex, &sigset );
++    return handle;
++}
++
++static BOOL send_filter_request( int host, unsigned int code, const void *request, ULONG size,
++                                 void *reply, ULONG reply_size )
++{
++    HANDLE handle = devices[host], previous;
++    IO_STATUS_BLOCK32 io32;
++    ULONG_PTR information;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    int retry;
++
++    for (retry = 0; retry < 2; retry++)
++    {
++        if (!handle && !(handle = get_filter_device( host, 0 ))) return FALSE;
++        io32.Information = 0;
++        io.Information = 0;
++        io.Pointer = &io32;  /* that's where the result of an asynchronous request goes in WoW64 processes */
++        status = NtDeviceIoControlFile( handle, 0, NULL, NULL, &io, code, (void *)request, size, reply, reply_size );
++        information = io.Information ? io.Information : io32.Information;
++        if (!status) return information || !reply_size;
++        WARN( "request %x failed, status %x\n", code, status );
++        if (code == IOCTL_FILE_FILTER_POST || !is_lost_device( status )) break;
++        previous = handle;
++        handle = get_filter_device( host, previous );
++    }
++    return FALSE;
++}
++
++static int get_host_order( int index, int post )
++{
++    /* 64-bit filters are above the others */
++    return post ? !index : index;
++}
++
++struct file_filter_request
++{
++    struct file_filter_op op;
++    WCHAR                 name[1];
++};
++
++static void filter_file_op_done( struct file_filter_op *op, const UINT64 cookies[2],
++                                 NTSTATUS *status, ULONG_PTR *information );
++
++/***********************************************************************
++ *           filter_file_op_reply
++ *
++ * Ask the filters.  Returns TRUE if one of them has done the operation; TRUE with STATUS_REPARSE if
++ * the file has another name, which is in new_name then.
++ */
++static BOOL filter_file_op_reply( struct file_filter_request *request, UINT64 cookies[2],
++                                  NTSTATUS *status, ULONG_PTR *information, UNICODE_STRING *new_name,
++                                  struct file_filter_reply *reply, ULONG reply_size )
++{
++    struct file_filter_op *op = &request->op;
++    ULONG size = offsetof( struct file_filter_request, name[op->name_len / sizeof(WCHAR)] );
++    BOOL ret = FALSE;
++    int i, host;
++
++    cookies[0] = cookies[1] = 0;
++
++    for (i = 0; i < 2 && !ret; i++)
++    {
++        host = get_host_order( i, 0 );
++        if (!is_op_wanted( host, op )) continue;
++        /* 32-bit drivers cannot reach the memory of 64-bit programs, but they may see their files */
++        if (host == 1 && !is_wow64() && op->major != IRP_MJ_CREATE) continue;
++        if (!send_filter_request( host, IOCTL_FILE_FILTER_PRE, request, size, reply, reply_size )) continue;
++        cookies[host] = reply->cookie;
++        if (reply->action == FILE_FILTER_COMPLETE)
++        {
++            *status = reply->status;
++            *information = reply->information;
++            if (reply->status == STATUS_REPARSE && new_name && reply->name_len)
++            {
++                if ((new_name->Buffer = malloc( reply->name_len + sizeof(WCHAR) )))
++                {
++                    new_name->Length = reply->name_len;
++                    new_name->MaximumLength = reply->name_len + sizeof(WCHAR);
++                    memcpy( new_name->Buffer, reply + 1, reply->name_len );
++                    new_name->Buffer[reply->name_len / sizeof(WCHAR)] = 0;
++                }
++                else *status = STATUS_NO_MEMORY;
++            }
++            ret = TRUE;
++        }
++        else if (op->major == IRP_MJ_CREATE)
++        {
++            op->u.create.access     = reply->access;
++            op->u.create.options    = reply->options;
++            op->u.create.attributes = reply->attributes;
++            op->u.create.sharing    = reply->sharing;
++        }
++    }
++    /* the filters above that one */
++    if (ret && (cookies[0] || cookies[1])) filter_file_op_done( op, cookies, status, information );
++    return ret;
++}
++
++static BOOL filter_file_op( struct file_filter_request *request, UINT64 cookies[2],
++                            NTSTATUS *status, ULONG_PTR *information )
++{
++    struct file_filter_reply reply;
++
++    return filter_file_op_reply( request, cookies, status, information, NULL, &reply, sizeof(reply) );
++}
++
++/***********************************************************************
++ *           filter_file_op_done
++ *
++ * Tell the filters that want to know what has come out; they can change it.
++ */
++static void filter_file_op_done( struct file_filter_op *op, const UINT64 cookies[2],
++                                 NTSTATUS *status, ULONG_PTR *information )
++{
++    struct file_filter_reply reply;
++    int i, host;
++
++    for (i = 0; i < 2; i++)
++    {
++        host = get_host_order( i, 1 );
++        if (!cookies[host]) continue;
++        op->cookie      = cookies[host];
++        op->status      = *status;
++        op->information = *information;
++        op->name_len    = 0;
++        if (!send_filter_request( host, IOCTL_FILE_FILTER_POST, op, sizeof(*op), &reply, sizeof(reply) )) continue;
++        *status      = reply.status;
++        *information = reply.information;
++    }
++}
++
++/***********************************************************************
++ *           filter_create_file
++ *
++ * A file is about to be opened.  Returns TRUE if that has been decided already.
++ */
++BOOL filter_create_file( const OBJECT_ATTRIBUTES *attr, struct file_filter_op *op, UINT64 cookies[2],
++                         NTSTATUS *status, ULONG_PTR *information, UNICODE_STRING *new_name )
++{
++    /* replies can only be written to memory that ntdll manages, like this stack */
++    char buffer[sizeof(struct file_filter_reply) + 0x10000];
++    const WCHAR *name = attr->ObjectName->Buffer;
++    ULONG len = attr->ObjectName->Length / sizeof(WCHAR), root_len = 0;
++    OBJECT_NAME_INFORMATION *root = (OBJECT_NAME_INFORMATION *)buffer;
++    struct file_filter_request *request;
++    BOOL ret;
++
++    memset( new_name, 0, sizeof(*new_name) );
++    cookies[0] = cookies[1] = 0;
++    if (attr->RootDirectory)
++    {
++        if (NtQueryObject( attr->RootDirectory, ObjectNameInformation, root, sizeof(buffer), NULL )) return FALSE;
++        root_len = root->Name.Length / sizeof(WCHAR);
++        while (root_len && root->Name.Buffer[root_len - 1] == '\\') root_len--;
++        if (!root_len) return FALSE;
++        if (len && name[0] == '.' && (len == 1 || name[1] == '\\'))
++        {
++            name++;
++            len--;
++        }
++        while (len && name[0] == '\\')
++        {
++            name++;
++            len--;
++        }
++    }
++
++    if (!(request = malloc( offsetof( struct file_filter_request, name[root_len + 1 + len] )))) return FALSE;
++    if (root_len)
++    {
++        memcpy( request->name, root->Name.Buffer, root_len * sizeof(WCHAR) );
++        /* the root directory of a drive needs it */
++        if (len || request->name[root_len - 1] == ':') request->name[root_len++] = '\\';
++    }
++    memcpy( request->name + root_len, name, len * sizeof(WCHAR) );
++    op->name_len = (root_len + len) * sizeof(WCHAR);
++    request->op = *op;
++    ret = filter_file_op_reply( request, cookies, status, information, new_name,
++                                (struct file_filter_reply *)buffer, sizeof(buffer) );
++    *op = request->op;
++    free( request );
++    return ret;
++}
++
++void filter_create_file_done( struct file_filter_op *op, const UINT64 cookies[2], HANDLE *handle,
++                              NTSTATUS *status, ULONG_PTR *information )
++{
++    op->handle = wine_server_obj_handle( *handle );
++    filter_file_op_done( op, cookies, status, information );
++    /* a filter has changed its mind */
++    if (NT_ERROR( *status ) && *handle)
++    {
++        NtClose( *handle );
++        *handle = 0;
++    }
++}
++
++/* only files on disks have filters, not devices and pipes */
++static BOOL is_filtered_file( HANDLE handle )
++{
++    enum server_fd_type type;
++    int fd, needs_close;
++
++    if (server_get_unix_fd( handle, 0, &fd, &needs_close, &type, NULL )) return FALSE;
++    if (needs_close) close( fd );
++    return type == FD_TYPE_FILE || type == FD_TYPE_DIR;
++}
++
++static BOOL start_file_op( struct file_filter_request *request, int major, HANDLE handle )
++{
++    if (!is_filtered_file( handle )) return FALSE;
++    memset( request, 0, sizeof(*request) );
++    request->op.major = major;
++    request->op.handle = wine_server_obj_handle( handle );
++    return TRUE;
++}
++
++/* Wrong requests fail before a filter sees them.  Returns FALSE for those; the operation finds out itself
++ * what the error is. */
++static BOOL check_file_access( HANDLE handle, ACCESS_MASK access, unsigned int *options, LONGLONG *pos )
++{
++    int fd, needs_close;
++
++    if (server_get_unix_fd( handle, access, &fd, &needs_close, NULL, options )) return FALSE;
++    if (pos) *pos = lseek( fd, 0, SEEK_CUR );
++    if (needs_close) close( fd );
++    return TRUE;
++}
++
++/* get the offset that filters see */
++static BOOL get_offset( unsigned int options, const LARGE_INTEGER *offset, LONGLONG pos, BOOL write, LONGLONG *ret )
++{
++    if (offset && (offset->QuadPart >= 0 || (write && offset->QuadPart == -1 /* FILE_WRITE_TO_END_OF_FILE */)))
++    {
++        *ret = offset->QuadPart;
++        return TRUE;
++    }
++    if (!(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))) return FALSE;
++    *ret = pos;
++    return !offset || offset->QuadPart == -2 /* FILE_USE_FILE_POINTER_POSITION */;
++}
++
++static BOOL start_read( struct file_filter_request *request, HANDLE handle, void *buffer, ULONG length,
++                        const LARGE_INTEGER *offset, const ULONG *key )
++{
++    unsigned int options;
++    LONGLONG pos;
++
++    if (!start_file_op( request, IRP_MJ_READ, handle )) return FALSE;
++    if (!check_file_access( handle, FILE_READ_DATA, &options, &pos )) return FALSE;
++    if (!get_offset( options, offset, pos, FALSE, &pos )) return FALSE;
++    if (!virtual_check_buffer_for_write( buffer, length )) return FALSE;
++    request->op.u.rw.buffer = (ULONG_PTR)buffer;
++    request->op.u.rw.length = length;
++    request->op.u.rw.offset = pos;
++    request->op.u.rw.key    = key ? *key : 0;
++    return TRUE;
++}
++
++static BOOL start_write( struct file_filter_request *request, HANDLE handle, const void *buffer, ULONG length,
++                         const LARGE_INTEGER *offset, const ULONG *key )
++{
++    unsigned int options;
++    BOOL append = FALSE;
++    LONGLONG pos;
++
++    if (!start_file_op( request, IRP_MJ_WRITE, handle )) return FALSE;
++    if (!check_file_access( handle, FILE_WRITE_DATA, &options, &pos ) &&
++        !(append = check_file_access( handle, FILE_APPEND_DATA, &options, &pos ))) return FALSE;
++    if (!get_offset( options, offset, pos, TRUE, &pos )) return FALSE;
++    if (!virtual_check_buffer_for_read( buffer, length )) return FALSE;
++    request->op.u.rw.buffer = (ULONG_PTR)buffer;
++    request->op.u.rw.length = length;
++    request->op.u.rw.offset = append ? -1 : pos;
++    request->op.u.rw.key    = key ? *key : 0;
++    return TRUE;
++}
++
++/* finish an operation that a filter has done, in the way in which the system does */
++static NTSTATUS complete_file_op( int major, HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                  IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information )
++{
++    BOOL eof = major == IRP_MJ_READ && status == STATUS_END_OF_FILE, pending = FALSE;
++    unsigned int options = 0;
++    int fd, needs_close;
++
++    if (NT_ERROR( status ) && !eof)
++    {
++        if (event) NtResetEvent( event, NULL );
++        io->Status = status;
++        return status;
++    }
++    if (server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &options )) needs_close = 0;
++    if (needs_close) close( fd );
++    /* see read_file and write_file */
++    if (major == IRP_MJ_READ || major == IRP_MJ_WRITE)
++        pending = !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT));
++    if (eof && !pending) apc = NULL;
++    file_complete_io( handle, options, event, apc, apc_user, io, status, information, pending );
++    return pending ? STATUS_PENDING : status;
++}
++
++/* If a 32-bit program does asynchronous I/O, the result goes straight to its own status block. */
++static ULONG_PTR get_iosb_information( const IO_STATUS_BLOCK *io, void *client_io )
++{
++    if (in_wow64_call() && client_io && io->Pointer == client_io)
++        return ((IO_STATUS_BLOCK32 *)client_io)->Information;
++    return io->Information;
++}
++
++/* The program must not hear about the end of an operation before the filters have seen what came out:
++ * the operation gets a status block of its own, and no event, APC or completion port. */
++struct private_io
++{
++    IO_STATUS_BLOCK   io;
++    IO_STATUS_BLOCK32 io32;
++};
++
++static IO_STATUS_BLOCK *init_private_io( struct private_io *own )
++{
++    memset( own, 0, sizeof(*own) );
++    own->io.Pointer = &own->io32;
++    return &own->io;
++}
++
++static NTSTATUS finish_file_op( struct file_filter_request *request, const UINT64 cookies[2], HANDLE handle,
++                                HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io,
++                                NTSTATUS status, const struct private_io *own )
++{
++    ULONG_PTR information = 0;
++
++    if (!NT_ERROR( status ))
++    {
++        /* files are never really asynchronous, see read_file */
++        if (in_wow64_call() && own->io.Pointer == &own->io32)
++        {
++            if (status == STATUS_PENDING) status = own->io32.Status;
++            information = own->io32.Information;
++        }
++        else
++        {
++            if (status == STATUS_PENDING) status = own->io.Status;
++            information = own->io.Information;
++        }
++    }
++    filter_file_op_done( &request->op, cookies, &status, &information );
++    return complete_file_op( request->op.major, handle, event, apc, apc_user, io, status, information );
++}
++
++/* what is needed around an operation that has a status block */
++#define FILTERED_FILE_OP( request, call, event, apc, apc_user ) \
++    do { \
++        UINT64 cookies[2]; \
++        NTSTATUS status, new_status; \
++        ULONG_PTR information = 0; \
++        void *client_io; \
++        if (!virtual_check_buffer_for_write( io, sizeof(*io) )) return call; \
++        client_io = io->Pointer; \
++        if (filter_file_op( &(request), cookies, &status, &information )) \
++            return complete_file_op( (request).op.major, handle, event, apc, apc_user, io, status, information ); \
++        status = new_status = call; \
++        if (!cookies[0] && !cookies[1]) return status; \
++        if (!NT_ERROR( status ) && status != STATUS_PENDING) information = get_iosb_information( io, client_io ); \
++        filter_file_op_done( &(request).op, cookies, &new_status, &information ); \
++        if (status == STATUS_PENDING) return status; \
++        if (!NT_ERROR( status ) || new_status != status) \
++        { \
++            io->Status = new_status; \
++            io->Information = information; \
++        } \
++        return new_status; \
++    } while (0)
++
++
++/******************************************************************************
++ *              NtReadFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                            IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                            LARGE_INTEGER *offset, ULONG *key )
++{
++    struct file_filter_request request;
++    ULONG_PTR information = 0;
++    struct private_io own;
++    UINT64 cookies[2];
++    NTSTATUS status;
++
++    if (!is_file_op_filtered( IRP_MJ_READ ) || !start_read( &request, handle, buffer, length, offset, key ))
++        return read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
++
++    if (!virtual_check_buffer_for_write( io, sizeof(*io) ))
++        return read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
++    if (filter_file_op( &request, cookies, &status, &information ))
++        return complete_file_op( IRP_MJ_READ, handle, event, apc, apc_user, io, status, information );
++    if (!cookies[0] && !cookies[1])
++        return read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
++    status = read_file( handle, 0, NULL, NULL, init_private_io( &own ), buffer, length, offset, key );
++    return finish_file_op( &request, cookies, handle, event, apc, apc_user, io, status, &own );
++}
++
++
++/* memory of the program for data that is to be in one piece */
++static NTSTATUS alloc_bounce_buffer( void **buffer, SIZE_T size )
++{
++    *buffer = NULL;
++    return NtAllocateVirtualMemory( NtCurrentProcess(), buffer, is_wow64() ? 0x7fffffff : 0, &size, MEM_COMMIT, PAGE_READWRITE );
++}
++
++static void copy_segments( FILE_SEGMENT_ELEMENT *segments, char *buffer, SIZE_T size, BOOL write )
++{
++    SIZE_T pos, len;
++
++    for (pos = 0; pos < size; pos += len, segments++)
++    {
++        len = min( size - pos, page_size );
++        if (write) memcpy( buffer + pos, segments->Buffer, len );
++        else memcpy( segments->Buffer, buffer + pos, len );
++    }
++}
++
++
++/******************************************************************************
++ *              NtReadFileScatter   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtReadFileScatter( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                   IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
++                                   ULONG length, LARGE_INTEGER *offset, ULONG *key )
++{
++    struct private_io own;
++    NTSTATUS status;
++    SIZE_T size = 0;
++    void *buffer;
++
++    if (!is_file_op_filtered( IRP_MJ_READ ) || !io || !length || !is_filtered_file( handle ))
++        return read_file_scatter( handle, event, apc, apc_user, io, segments, length, offset, key );
++
++    if ((status = alloc_bounce_buffer( &buffer, length ))) return status;
++    status = NtReadFile( handle, 0, NULL, NULL, init_private_io( &own ), buffer, length, offset, key );
++    if (status == STATUS_PENDING)
++    {
++        ULONG_PTR information = in_wow64_call() ? own.io32.Information : own.io.Information;
++
++        status = in_wow64_call() ? own.io32.Status : own.io.Status;
++        if (!status) copy_segments( segments, buffer, information, FALSE );
++        status = complete_file_op( IRP_MJ_READ, handle, event, apc, apc_user, io, status, information );
++    }
++    else if (!NT_ERROR( status )) status = STATUS_INVALID_PARAMETER;  /* only for asynchronous I/O */
++    NtFreeVirtualMemory( NtCurrentProcess(), &buffer, &size, MEM_RELEASE );
++    return status;
++}
++
++
++/******************************************************************************
++ *              NtWriteFileGather   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtWriteFileGather( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                   IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
++                                   ULONG length, LARGE_INTEGER *offset, ULONG *key )
++{
++    struct private_io own;
++    unsigned int options;
++    NTSTATUS status;
++    SIZE_T size = 0;
++    void *buffer;
++
++    if (!is_file_op_filtered( IRP_MJ_WRITE ) || !io || !length || length % page_size || !is_filtered_file( handle ) ||
++        !check_file_access( handle, FILE_WRITE_DATA, &options, NULL ) ||
++        (options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))
++        return write_file_gather( handle, event, apc, apc_user, io, segments, length, offset, key );
++
++    if ((status = alloc_bounce_buffer( &buffer, length ))) return status;
++    copy_segments( segments, buffer, length, TRUE );
++    status = NtWriteFile( handle, 0, NULL, NULL, init_private_io( &own ), buffer, length, offset, key );
++    if (status == STATUS_PENDING)
++        status = complete_file_op( IRP_MJ_WRITE, handle, event, apc, apc_user, io,
++                                   in_wow64_call() ? own.io32.Status : own.io.Status,
++                                   in_wow64_call() ? own.io32.Information : own.io.Information );
++    NtFreeVirtualMemory( NtCurrentProcess(), &buffer, &size, MEM_RELEASE );
++    return status;
++}
++
++
++/******************************************************************************
++ *              NtWriteFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                             IO_STATUS_BLOCK *io, const void *buffer, ULONG length,
++                             LARGE_INTEGER *offset, ULONG *key )
++{
++    struct file_filter_request request;
++    ULONG_PTR information = 0;
++    struct private_io own;
++    UINT64 cookies[2];
++    NTSTATUS status;
++
++    if (!is_file_op_filtered( IRP_MJ_WRITE ) || !start_write( &request, handle, buffer, length, offset, key ))
++        return write_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
++
++    if (!virtual_check_buffer_for_write( io, sizeof(*io) ))
++        return write_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
++    if (filter_file_op( &request, cookies, &status, &information ))
++        return complete_file_op( IRP_MJ_WRITE, handle, event, apc, apc_user, io, status, information );
++    if (!cookies[0] && !cookies[1])
++        return write_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
++    status = write_file( handle, 0, NULL, NULL, init_private_io( &own ), buffer, length, offset, key );
++    return finish_file_op( &request, cookies, handle, event, apc, apc_user, io, status, &own );
++}
++
++
++/******************************************************************************
++ *              NtQueryInformationFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io, void *ptr, ULONG len,
++                                        FILE_INFORMATION_CLASS class )
++{
++    struct file_filter_request request;
++
++    if (!is_file_op_filtered( IRP_MJ_QUERY_INFORMATION ) || !start_file_op( &request, IRP_MJ_QUERY_INFORMATION, handle ))
++        return query_information_file( handle, io, ptr, len, class );
++
++    request.op.u.info.buffer     = (ULONG_PTR)ptr;
++    request.op.u.info.length     = len;
++    request.op.u.info.info_class = class;
++    FILTERED_FILE_OP( request, query_information_file( handle, io, ptr, len, class ), 0, NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtSetInformationFile   (NTDLL.@)
++ */
++static NTSTATUS set_information_with_filters( HANDLE handle, IO_STATUS_BLOCK *io, void *ptr, ULONG len,
++                                              FILE_INFORMATION_CLASS class, HANDLE target )
++{
++    struct file_filter_request request;
++
++    if (!(is_file_op_filtered( IRP_MJ_SET_INFORMATION ) || (is_rename_class( class ) && has_filters())) ||
++        !start_file_op( &request, IRP_MJ_SET_INFORMATION, handle ))
++        return set_information_file( handle, io, ptr, len, class );
++
++    request.op.u.info.buffer     = (ULONG_PTR)ptr;
++    request.op.u.info.length     = len;
++    request.op.u.info.info_class = class;
++    request.op.u.info.target     = wine_server_obj_handle( target );
++    FILTERED_FILE_OP( request, set_information_file( handle, io, ptr, len, class ), 0, NULL, NULL );
++}
++
++NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io, void *ptr, ULONG len,
++                                      FILE_INFORMATION_CLASS class )
++{
++    const ULONG header = offsetof( FILE_RENAME_INFORMATION, FileName );  /* the same for links */
++    FILE_RENAME_INFORMATION *info = ptr;
++    UNICODE_STRING name, new_name;
++    void *new_ptr = NULL;
++    HANDLE target = 0;
++    NTSTATUS status;
++    SIZE_T size;
++
++    if (!is_file_op_filtered( IRP_MJ_CREATE ) || !(is_rename_class( class ) || is_link_class( class )) ||
++        len < sizeof(*info) || !virtual_check_buffer_for_read( ptr, len ) ||
++        !virtual_check_buffer_for_write( io, sizeof(*io) ) ||
++        !info->FileNameLength || info->FileNameLength > 0xfffc || info->FileNameLength > len - header ||
++        !(info->RootDirectory || info->FileName[0] == '\\') || !is_filtered_file( handle ))
++        return set_information_with_filters( handle, io, ptr, len, class, 0 );
++
++    name.Buffer = info->FileName;
++    name.Length = name.MaximumLength = info->FileNameLength;
++    status = open_target_directory( &target, info->RootDirectory, &name, &new_name );
++    if (!NT_ERROR( status ) && new_name.Buffer)
++    {
++        /* drivers must be able to reach it like the memory of the program */
++        len = size = max( header + new_name.Length, sizeof(*info) );
++        status = NtAllocateVirtualMemory( GetCurrentProcess(), &new_ptr, is_wow64() ? 0x7fffffff : 0, &size,
++                                          MEM_COMMIT, PAGE_READWRITE );
++        if (!status)
++        {
++            memcpy( new_ptr, info, header );
++            info = ptr = new_ptr;
++            info->RootDirectory  = 0;
++            info->FileNameLength = new_name.Length;
++            memcpy( info->FileName, new_name.Buffer, new_name.Length );
++        }
++    }
++    free( new_name.Buffer );
++
++    if (!NT_ERROR( status )) status = set_information_with_filters( handle, io, ptr, len, class, target );
++    else
++    {
++        io->Status      = status;
++        io->Information = 0;
++    }
++    if (new_ptr)
++    {
++        size = 0;
++        NtFreeVirtualMemory( GetCurrentProcess(), &new_ptr, &size, MEM_RELEASE );
++    }
++    if (target) NtClose( target );
++    return status;
++}
++
++
++/******************************************************************************
++ *              NtQueryDirectoryFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                      IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                                      FILE_INFORMATION_CLASS class, BOOLEAN single_entry,
++                                      UNICODE_STRING *mask, BOOLEAN restart_scan )
++{
++    char data[sizeof(struct file_filter_request) + 256 * sizeof(WCHAR)];
++    struct file_filter_request *request = (struct file_filter_request *)data;
++
++    if (!is_file_op_filtered( IRP_MJ_DIRECTORY_CONTROL ) ||
++        !start_file_op( request, IRP_MJ_DIRECTORY_CONTROL, handle ) ||
++        !check_file_access( handle, FILE_LIST_DIRECTORY, NULL, NULL ) ||
++        !virtual_check_buffer_for_write( buffer, length ))
++        return query_directory_file( handle, event, apc, apc_user, io, buffer, length, class,
++                                     single_entry, mask, restart_scan );
++
++    request->op.minor             = IRP_MN_QUERY_DIRECTORY;
++    request->op.flags             = (restart_scan ? SL_RESTART_SCAN : 0) | (single_entry ? SL_RETURN_SINGLE_ENTRY : 0);
++    request->op.u.info.buffer     = (ULONG_PTR)buffer;
++    request->op.u.info.length     = length;
++    request->op.u.info.info_class = class;
++    if (mask)
++    {
++        request->op.name_len = min( mask->Length, 256 * sizeof(WCHAR) );
++        memcpy( request->name, mask->Buffer, request->op.name_len );
++    }
++    FILTERED_FILE_OP( *request, query_directory_file( handle, event, apc, apc_user, io, buffer, length, class,
++                                                     single_entry, mask, restart_scan ),
++                      event, apc, apc_user );
++}
++
++
++/******************************************************************************
++ *              NtQueryVolumeInformationFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io, void *buffer,
++                                              ULONG length, FS_INFORMATION_CLASS class )
++{
++    struct file_filter_request request;
++
++    if (!is_file_op_filtered( IRP_MJ_QUERY_VOLUME_INFORMATION ) || !start_file_op( &request, IRP_MJ_QUERY_VOLUME_INFORMATION, handle ))
++        return query_volume_information_file( handle, io, buffer, length, class );
++
++    request.op.u.info.buffer     = (ULONG_PTR)buffer;
++    request.op.u.info.length     = length;
++    request.op.u.info.info_class = class;
++    FILTERED_FILE_OP( request, query_volume_information_file( handle, io, buffer, length, class ), 0, NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtFlushBuffersFileEx   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtFlushBuffersFileEx( HANDLE handle, ULONG flags, void *params, ULONG size, IO_STATUS_BLOCK *io )
++{
++    struct file_filter_request request;
++
++    if (!is_file_op_filtered( IRP_MJ_FLUSH_BUFFERS ) || !start_file_op( &request, IRP_MJ_FLUSH_BUFFERS, handle ))
++        return flush_buffers_file( handle, flags, params, size, io );
++
++    FILTERED_FILE_OP( request, flush_buffers_file( handle, flags, params, size, io ), 0, NULL, NULL );
++}
++
++
++/******************************************************************************
++ *              NtFsControlFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtFsControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                 IO_STATUS_BLOCK *io, ULONG code, void *in_buffer, ULONG in_size,
++                                 void *out_buffer, ULONG out_size )
++{
++    struct file_filter_request request;
++
++    if (!is_file_op_filtered( IRP_MJ_FILE_SYSTEM_CONTROL ) || !start_file_op( &request, IRP_MJ_FILE_SYSTEM_CONTROL, handle ))
++        return fs_control_file( handle, event, apc, apc_user, io, code, in_buffer, in_size, out_buffer, out_size );
++
++    request.op.u.control.in_buffer  = (ULONG_PTR)in_buffer;
++    request.op.u.control.out_buffer = (ULONG_PTR)out_buffer;
++    request.op.u.control.in_length  = in_size;
++    request.op.u.control.out_length = out_size;
++    request.op.u.control.code       = code;
++    FILTERED_FILE_OP( request, fs_control_file( handle, event, apc, apc_user, io, code, in_buffer, in_size,
++                                                out_buffer, out_size ), event, apc, apc_user );
++}
++
++
++/******************************************************************************
++ *              NtLockFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtLockFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void* apc_user,
++                            IO_STATUS_BLOCK *io, LARGE_INTEGER *offset, LARGE_INTEGER *count,
++                            ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive )
++{
++    struct file_filter_request request;
++
++    if (!is_file_op_filtered( IRP_MJ_LOCK_CONTROL ) || !start_file_op( &request, IRP_MJ_LOCK_CONTROL, handle ))
++        return lock_file( handle, event, apc, apc_user, io, offset, count, key, dont_wait, exclusive );
++
++    request.op.minor            = IRP_MN_LOCK;
++    request.op.u.lock.offset    = offset ? offset->QuadPart : 0;
++    request.op.u.lock.length    = count ? count->QuadPart : 0;
++    request.op.u.lock.key       = key ? *key : 0;
++    request.op.u.lock.wait      = !dont_wait;
++    request.op.u.lock.exclusive = exclusive;
++    FILTERED_FILE_OP( request, lock_file( handle, event, apc, apc_user, io, offset, count, key,
++                                          dont_wait, exclusive ), event, apc, apc_user );
++}
++
++
++/******************************************************************************
++ *              NtUnlockFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtUnlockFile( HANDLE handle, IO_STATUS_BLOCK *io, LARGE_INTEGER *offset,
++                              LARGE_INTEGER *count, ULONG *key )
++{
++    struct file_filter_request request;
++
++    if (!is_file_op_filtered( IRP_MJ_LOCK_CONTROL ) || !start_file_op( &request, IRP_MJ_LOCK_CONTROL, handle ))
++        return unlock_file( handle, io, offset, count, key );
++
++    request.op.minor         = IRP_MN_UNLOCK_SINGLE;
++    request.op.u.lock.offset = offset ? offset->QuadPart : 0;
++    request.op.u.lock.length = count ? count->QuadPart : 0;
++    request.op.u.lock.key    = key ? *key : 0;
++    FILTERED_FILE_OP( request, unlock_file( handle, io, offset, count, key ), 0, NULL, NULL );
++}
++
++
++/***********************************************************************
++ *           filter_create_section
++ *
++ * A file is about to be mapped, which filters see as a lock that the memory manager takes.
++ */
++NTSTATUS filter_create_section( HANDLE file, ULONG protect )
++{
++    struct file_filter_request request;
++    ULONG_PTR information = 0;
++    UINT64 cookies[2];
++    NTSTATUS status;
++
++    if (!file || !is_file_op_filtered( FILTER_OP_ACQUIRE_FOR_SECTION_SYNC ) ||
++        !start_file_op( &request, FILTER_OP_ACQUIRE_FOR_SECTION_SYNC, file )) return STATUS_SUCCESS;
++    request.op.u.section.protect = protect;
++    if (filter_file_op( &request, cookies, &status, &information ))
++        return NT_ERROR( status ) ? status : STATUS_SUCCESS;
++    status = STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
++    filter_file_op_done( &request.op, cookies, &status, &information );
++    return STATUS_SUCCESS;
++}
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 5e91400..c973217 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -257,6 +257,58 @@ static NTSTATUS get_non_pe_file_info( int fd, struct pe_image_info *info )
+ }
+ 
+ 
++/***********************************************************************
++ *           open_filtered_pe_file
++ *
++ * File system filters may refuse to run a program, or run another one.
++ */
++static NTSTATUS open_filtered_pe_file( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name, char **unix_name, HANDLE *handle )
++{
++    char buffer[sizeof(OBJECT_NAME_INFORMATION) + 0x10000];
++    OBJECT_NAME_INFORMATION *info = (OBJECT_NAME_INFORMATION *)buffer;
++    UNICODE_STRING new_nt_name, name;
++    char *new_unix_name;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++
++    if ((status = NtOpenFile( handle, GENERIC_READ | FILE_EXECUTE | SYNCHRONIZE, attr, &io,
++                              FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_SYNCHRONOUS_IO_NONALERT )))
++        return status;
++    if (NtQueryObject( *handle, ObjectNameInformation, info, sizeof(buffer), NULL )) return STATUS_SUCCESS;
++    if (info->Name.Length == attr->ObjectName->Length &&
++        !wcsnicmp( info->Name.Buffer, attr->ObjectName->Buffer, info->Name.Length / sizeof(WCHAR) ))
++        return STATUS_SUCCESS;
++
++    if (!(name.Buffer = malloc( info->Name.Length + sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    name.Length = info->Name.Length;
++    name.MaximumLength = name.Length + sizeof(WCHAR);
++    memcpy( name.Buffer, info->Name.Buffer, name.Length );
++    name.Buffer[name.Length / sizeof(WCHAR)] = 0;
++    attr->ObjectName = &name;
++    status = get_nt_and_unix_names( attr, &new_nt_name, &new_unix_name, FILE_OPEN, FALSE );
++    if (!status)
++    {
++        TRACE( "running %s\n", debugstr_us( &name ) );
++        free( nt_name->Buffer );
++        free( *unix_name );
++        *unix_name = new_unix_name;
++        if (new_nt_name.Buffer)
++        {
++            *nt_name = new_nt_name;
++            free( name.Buffer );
++        }
++        else *nt_name = name;
++        attr->ObjectName = nt_name;
++        return STATUS_SUCCESS;
++    }
++    free( new_nt_name.Buffer );
++    free( new_unix_name );
++    free( name.Buffer );
++    attr->ObjectName = nt_name;
++    return status;
++}
++
++
+ /***********************************************************************
+  *           get_pe_file_info
+  */
+@@ -270,7 +322,12 @@ static unsigned int get_pe_file_info( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *n
+     memset( info, 0, sizeof(*info) );
+     if (!(status = get_nt_and_unix_names( attr, nt_name, unix_name, FILE_OPEN, FALSE )))
+     {
+-        status = open_unix_file( handle, *unix_name, GENERIC_READ, attr, 0,
++        if (is_file_op_filtered( IRP_MJ_CREATE ))
++        {
++            status = open_filtered_pe_file( attr, nt_name, unix_name, handle );
++            if (NT_ERROR( status )) return status;
++        }
++        else status = open_unix_file( handle, *unix_name, GENERIC_READ, attr, 0,
+                                  FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                  FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0 );
+     }
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 65153e9..042b403 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1802,6 +1802,7 @@ void server_init_process_done(void)
+             wow64_params->Flags &= ~PROCESS_PARAMS_IMAGE_KEY_MISSING;
+         }
+     }
++    init_file_filters( &peb->ProcessParameters->ImagePathName );
+     signal_start_thread( main_image_info.TransferAddress, peb, suspend, NtCurrentTeb() );
+ }
+ 
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index d3c7c36..a0dfe97 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -3495,6 +3495,7 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
+         return STATUS_INVALID_PAGE_PROTECTION;
+     }
+ 
++    if ((ret = filter_create_section( file, protect ))) return ret;
+     if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+ 
+     SERVER_START_REQ( create_mapping )
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index eafd765..c1fba7f 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -398,9 +398,55 @@ extern NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MA
+                                 ULONG options, void *ea_buffer, ULONG ea_length );
+ extern NTSTATUS get_device_info( int fd, struct _FILE_FS_DEVICE_INFORMATION *info );
+ extern void init_files(void);
++
++/* file operations without file system filters, for filter.c */
++extern NTSTATUS read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                           IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                           LARGE_INTEGER *offset, ULONG *key );
++extern NTSTATUS write_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                            IO_STATUS_BLOCK *io, const void *buffer, ULONG length,
++                            LARGE_INTEGER *offset, ULONG *key );
++extern NTSTATUS read_file_scatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                   IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
++                                   ULONG length, LARGE_INTEGER *offset, ULONG *key );
++extern NTSTATUS write_file_gather( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                   IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
++                                   ULONG length, LARGE_INTEGER *offset, ULONG *key );
++extern NTSTATUS query_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
++                                        void *ptr, ULONG len, FILE_INFORMATION_CLASS class );
++extern NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
++                                      void *ptr, ULONG len, FILE_INFORMATION_CLASS class );
++extern NTSTATUS query_directory_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_routine,
++                                      void *apc_context, IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                                      FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry,
++                                      UNICODE_STRING *mask, BOOLEAN restart_scan );
++extern NTSTATUS query_volume_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
++                                               void *buffer, ULONG length,
++                                               FS_INFORMATION_CLASS info_class );
++extern NTSTATUS flush_buffers_file( HANDLE handle, ULONG flags, void *params, ULONG size, IO_STATUS_BLOCK *io );
++extern NTSTATUS fs_control_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
++                                 IO_STATUS_BLOCK *io, ULONG code, void *in_buffer, ULONG in_size,
++                                 void *out_buffer, ULONG out_size );
++extern NTSTATUS lock_file( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void* apc_user,
++                           IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
++                           LARGE_INTEGER *count, ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive );
++extern NTSTATUS unlock_file( HANDLE handle, IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
++                             LARGE_INTEGER *count, ULONG *key );
++
++struct file_filter_op;
++extern NTSTATUS open_target_directory( HANDLE *handle, HANDLE root, UNICODE_STRING *name, UNICODE_STRING *new_name );
++extern void init_file_filters( const UNICODE_STRING *image );
++extern BOOL is_file_op_filtered( int major );
++extern BOOL filter_create_file( const OBJECT_ATTRIBUTES *attr, struct file_filter_op *op, UINT64 cookies[2],
++                                NTSTATUS *status, ULONG_PTR *information, UNICODE_STRING *new_name );
++extern void filter_create_file_done( struct file_filter_op *op, const UINT64 cookies[2], HANDLE *handle,
++                                     NTSTATUS *status, ULONG_PTR *information );
++extern NTSTATUS filter_create_section( HANDLE file, ULONG protect );
+ extern void fill_cpu_override(void);
+ extern void init_cpu_info(void);
+ extern void init_shared_data_cpuinfo( struct _KUSER_SHARED_DATA *data );
++extern void file_complete_io( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                              IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information, BOOL pending );
+ extern void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                  IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information );
+ extern void set_async_direct_result( HANDLE *async_handle, unsigned int options, IO_STATUS_BLOCK *io,
+-- 
+2.43.0
+
