@@ -17,8 +17,8 @@ without a graphics card and without hardware virtualization, so:
 | Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |
 | Direct3D 8, 9, 10 | not tested | |
 | Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
-| Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, on 7.0; **no driver of anybody else yet** |
-| Plug and play drivers, installing drivers | works for devices without hardware | own bus driver with devices behind it, installed from `.inf` files, on 7.0 |
+| Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, and ViGEmBus 1.22 (64-bit), on 7.0 |
+| Plug and play drivers, installing drivers | works for devices without hardware | own bus driver with devices behind it, installed from `.inf` files, and ViGEmBus with its own installer, on 7.0 |
 | Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine** |
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
 | Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
@@ -30,6 +30,11 @@ With the module, on Linux 7.0: 7-Zip (32-bit and 64-bit), SQLite, ripgrep, Pytho
 PowerShell 7.4 (.NET 8), PuTTY and Notepad++. LibreHardwareMonitor starts and shows its
 window; whether it shows the right values can only be seen on a real machine, because the
 virtual one has no sensors.
+
+ViGEmBus, the driver behind most programs that emulate a game controller, installs with its
+own setup program. Its Xbox 360 controllers reach programs through XInput and DirectInput, its
+DualShock 4 controllers through HID and DirectInput; input, rumble, lights and unplugging work,
+from 32-bit and 64-bit programs.
 
 ## Wine's conformance tests
 

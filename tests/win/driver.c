@@ -103,6 +103,18 @@ static void test_requests(void)
 	CHECK(CancelIo(dev));
 	CHECK(WaitForSingleObject(ov.hEvent, 10000) == WAIT_OBJECT_0);
 	CHECK(!GetOverlappedResult(dev, &ov, &n, FALSE) && GetLastError() == ERROR_OPERATION_ABORTED);
+
+	/* programs rely on this driver having finished when the function returns */
+	for (i = 0; i < 100; i++) {
+		CHECK(!DeviceIoControl(dev, IOCTL_PEND_FOREVER, NULL, 0, NULL, 0, &n, &ov) &&
+		      GetLastError() == ERROR_IO_PENDING);
+		CHECK(CancelIoEx(dev, &ov));
+		if (!HasOverlappedIoCompleted(&ov) || WaitForSingleObject(ov.hEvent, 0))
+			break;
+	}
+	CHECK(i == 100, "%lu", i);
+	CHECK(!CancelIoEx(dev, &ov) && GetLastError() == ERROR_NOT_FOUND);
+	WaitForSingleObject(ov.hEvent, 10000);
 	CloseHandle(ov.hEvent);
 	CloseHandle(dev);
 	dev = save;

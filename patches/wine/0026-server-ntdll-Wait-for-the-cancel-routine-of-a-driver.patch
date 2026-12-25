@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 15:19:13 +0000
+Subject: [PATCH] server, ntdll: Wait for the cancel routine of a driver in
+ CancelIoEx().
+
+Windows runs it before the function returns, so the request has usually
+finished by then and programs may reuse the OVERLAPPED structure, which is
+often on the stack. Here the driver runs in another process.
+---
+ dlls/ntdll/unix/file.c |  5 ++++-
+ server/async.c         | 44 +++++++++++++++++++++++++++++++-----------
+ server/device.c        | 13 +++++++++++++
+ server/file.h          |  2 ++
+ 4 files changed, 52 insertions(+), 12 deletions(-)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index d75741a..d340c33 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -7420,7 +7420,10 @@ static NTSTATUS cancel_io( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *
+ 
+     if (!status && cancel_handle)
+     {
+-        NtWaitForSingleObject( cancel_handle, TRUE, NULL );
++        /* the driver may be busy with another request, for which Windows would not wait */
++        LARGE_INTEGER timeout = { .QuadPart = -10000000 };
++
++        NtWaitForSingleObject( cancel_handle, only_thread, only_thread ? NULL : &timeout );
+         NtClose( cancel_handle );
+     }
+     else if (status == STATUS_INVALID_HANDLE)
+diff --git a/server/async.c b/server/async.c
+index 907d5f5..3bd160f 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -39,6 +39,7 @@ struct async_cancel
+     struct object        obj;                 /* object header */
+     struct object       *sync;                /* sync object for wait/signal */
+     unsigned int         count;               /* count of the asyncs in the cancel group */
++    int                  finish;              /* wait until they have finished, no matter how long */
+ };
+ 
+ static void async_cancel_dump( struct object *obj, int verbose );
+@@ -93,13 +94,14 @@ static void async_cancel_destroy( struct object *obj )
+     if (cancel->sync) release_object( cancel->sync );
+ }
+ 
+-static struct async_cancel *create_async_cancel( struct process *process )
++static struct async_cancel *create_async_cancel( int finish )
+ {
+     struct async_cancel *cancel;
+ 
+     if (!(cancel = alloc_object( &async_cancel_ops ))) return NULL;
+     cancel->sync = NULL;
+-    cancel->count = 0;
++    cancel->count = 1;  /* until all asyncs have been added */
++    cancel->finish = finish;
+ 
+     if (!(cancel->sync = create_internal_sync( 1, 0 )))
+     {
+@@ -130,6 +132,7 @@ struct async
+     unsigned int         alerted :1;      /* fd is signaled, but we are waiting for client-side I/O */
+     unsigned int         terminated :1;   /* async has been terminated */
+     unsigned int         canceled :1;     /* have we already queued cancellation for this async? */
++    unsigned int         cancel_pending :1; /* a driver has been asked to cancel it and hasn't answered */
+     unsigned int         unknown_status :1; /* initial status is not known yet */
+     unsigned int         blocking :1;     /* async is blocking */
+     unsigned int         is_system :1;    /* background system operation not affecting userspace visible state. */
+@@ -354,6 +357,7 @@ struct async *create_async( struct fd *fd, struct thread *thread, const struct a
+     async->alerted       = 0;
+     async->terminated    = 0;
+     async->canceled      = 0;
++    async->cancel_pending = 0;
+     async->unknown_status = 0;
+     async->blocking      = !is_fd_overlapped( fd );
+     async->is_system     = 0;
+@@ -577,6 +581,20 @@ static void async_complete_cancel( struct async *async )
+     }
+ }
+ 
++/* a driver has been asked to cancel an async */
++void async_set_cancel_pending( struct async *async )
++{
++    async->cancel_pending = 1;
++}
++
++/* the driver has done what it does to cancel an async, which may be nothing */
++void async_cancel_handled( struct async *async )
++{
++    async->cancel_pending = 0;
++    if (async->terminated) return;  /* wait for the client to store the result */
++    if (async->async_cancel && !async->async_cancel->finish) async_complete_cancel( async );
++}
++
+ /* store the result of the client-side async callback */
+ void async_set_result( struct object *obj, unsigned int status, apc_param_t total )
+ {
+@@ -685,6 +703,10 @@ static struct async *find_async_from_user( struct process *process, client_ptr_t
+     return NULL;
+ }
+ 
++/* Windows calls the cancel routine of the driver right here, and most drivers complete the request in
++ * it. So programs don't expect that something is still written to the I/O status block after they have
++ * canceled a request of the same thread. Let them wait for that; if thread is set, until the requests
++ * have finished. */
+ static int cancel_process_async( struct process *process, struct object *obj, struct thread *thread, client_ptr_t iosb, obj_handle_t *wait_handle )
+ {
+     struct async_cancel *cancel = NULL;
+@@ -692,7 +714,7 @@ static int cancel_process_async( struct process *process, struct object *obj, st
+     struct list tracked;
+     int count = 0;
+ 
+-    if (thread && !(cancel = create_async_cancel( process ))) return 0;
++    if (!(cancel = create_async_cancel( !!thread ))) return 0;
+ 
+     list_init( &tracked );
+ 
+@@ -708,15 +730,18 @@ restart:
+             (!thread || async->thread == thread) &&
+             (!iosb || async->data.iosb == iosb))
+         {
+-            if (!async->canceled) cancel_async( async );
+-            if (cancel)
++            grab_object( async );
++            if (async->thread == current)
+             {
+-                assert( !async->async_cancel );
++                async_complete_cancel( async );  /* the client has given up waiting */
+                 async->async_cancel = cancel;
+                 cancel->count++;
+             }
++            if (!async->canceled) cancel_async( async );
++            if (!async->cancel_pending) async_cancel_handled( async );
+             list_remove( &async->process_entry );
+             list_add_tail( &tracked, &async->process_entry );
++            release_object( async );
+             count++;
+             goto restart;
+         }
+@@ -727,11 +752,8 @@ restart:
+         list_remove( &async->process_entry );
+         list_add_tail( &process->asyncs, &async->process_entry );
+     }
+-    if (cancel)
+-    {
+-        if (!cancel->count) release_object( cancel );
+-        else *wait_handle = alloc_handle( process, cancel, SYNCHRONIZE, 0 );
+-    }
++    if (!--cancel->count) release_object( cancel );
++    else *wait_handle = alloc_handle( process, cancel, SYNCHRONIZE, 0 );
+     return count;
+ }
+ 
+diff --git a/server/device.c b/server/device.c
+index 18663ee..d38e877 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -50,6 +50,7 @@ struct irp_call
+     struct device_file    *file;          /* file containing this irp */
+     struct thread         *thread;        /* thread that queued the irp */
+     struct async          *async;         /* pending async op */
++    struct async          *canceled_async; /* async op that this call cancels */
+     union irp_params       params;        /* irp parameters */
+     struct iosb           *iosb;          /* I/O status block */
+     int                    canceled;      /* the call was canceled */
+@@ -403,6 +404,11 @@ static void irp_call_destroy( struct object *obj )
+         async_terminate( irp->async, STATUS_CANCELLED );
+         release_object( irp->async );
+     }
++    if (irp->canceled_async)
++    {
++        async_cancel_handled( irp->canceled_async );
++        release_object( irp->canceled_async );
++    }
+     if (irp->iosb) release_object( irp->iosb );
+     if (irp->file) release_object( irp->file );
+     if (irp->thread) release_object( irp->thread );
+@@ -431,6 +437,7 @@ static struct irp_call *create_irp( struct device_file *file, const union irp_pa
+         irp->file     = file ? (struct device_file *)grab_object( file ) : NULL;
+         irp->thread   = NULL;
+         irp->async    = NULL;
++        irp->canceled_async = NULL;
+         irp->params   = *params;
+         irp->iosb     = NULL;
+         irp->canceled = 0;
+@@ -868,6 +875,12 @@ static void cancel_irp_call( struct irp_call *irp )
+ 
+     if ((cancel_irp = create_irp( NULL, &params, NULL )))
+     {
++        /* a driver that cancels its own request has to do it while the client waits */
++        if (irp->async && (!current || current->process->id != irp->file->device->manager->pid))
++        {
++            cancel_irp->canceled_async = (struct async *)grab_object( irp->async );
++            async_set_cancel_pending( irp->async );
++        }
+         add_irp_to_queue( irp->file->device->manager, cancel_irp, NULL );
+         release_object( cancel_irp );
+     }
+diff --git a/server/file.h b/server/file.h
+index 48a405d..e862251 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -289,6 +289,8 @@ extern struct completion *fd_get_completion( struct fd *fd, apc_param_t *p_key )
+ extern void fd_copy_completion( struct fd *src, struct fd *dst );
+ extern struct iosb *async_get_iosb( struct async *async );
+ extern struct thread *async_get_thread( struct async *async );
++extern void async_set_cancel_pending( struct async *async );
++extern void async_cancel_handled( struct async *async );
+ extern struct async *find_pending_async( struct async_queue *queue );
+ extern void cancel_terminating_process_asyncs( struct process *process );
+ extern void cancel_terminating_thread_asyncs( struct thread *thread );
+-- 
+2.43.0
+

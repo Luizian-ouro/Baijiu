@@ -148,6 +148,16 @@ follows Windows closely where devices are concerned:
   device and the devices behind it, in the order in which Windows does,
 * a driver can say later on that its device has failed, and it is removed.
 
+### Devices on a USB of their own (`hidusb.sys`, `xusb22.sys`)
+
+Real controllers come from Linux, by way of `winebus.sys`. A Windows driver can create devices
+too: ViGEmBus is a bus whose devices speak USB, and expects the drivers that Windows has for
+them. `hidusb.sys` serves HID devices, `xusb22.sys` Xbox 360 controllers. They keep eight
+requests for input in the pipe, since a driver may drop what comes in when there is none.
+
+When a program cancels a request with `CancelIoEx()`, the function returns after the driver's
+cancel routine has. Programs with their `OVERLAPPED` structure on the stack depend on that.
+
 ### Installing drivers (`setupapi.dll`, `newdev.dll`)
 
 A driver package goes into the driver store (`C:\windows\system32\driverstore`), from where

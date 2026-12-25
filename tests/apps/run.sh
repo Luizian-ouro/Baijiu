@@ -26,6 +26,7 @@ d0f534024c42afd6cb4d38907c25cd2b249b79bbe6cc1dbee8e3e37c2b6e25a1 rg.zip https://
 ed49ce5adb2162cc4a835d740486be729ba904627cca71fcb6c2b95be11b993d pwsh.zip https://github.com/PowerShell/PowerShell/releases/download/v7.4.6/PowerShell-7.4.6-win-x64.zip
 bc9320fe54a376e7496c7effb4ea9b4f6f4cb8ee11fa9d2251b1f1a15cbaa1f2 WinRing0x64.gz https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.4/LibreHardwareMonitorLib/Resources/WinRing0x64.gz
 b5fb3be37f1f0e8d3e717277bf6efb3ecdc28d13fb7c6ecb248a91f417c7141d WinRing0.gz https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.4/LibreHardwareMonitorLib/Resources/WinRing0.gz
+89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a vigem.exe https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe
 d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.4/LibreHardwareMonitor-net472.zip
 "
 
@@ -91,7 +92,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go dotnet pwsh gui winring0}; do
+for t in ${*:-7z sqlite rg python node go dotnet pwsh gui winring0 vigem}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -156,6 +157,14 @@ for t in ${*:-7z sqlite rg python node go dotnet pwsh gui winring0}; do
 				check "WinRing0 ${a#*:}-bit hw=$level" ": " "$top/build/win/winring0${a#*:}.exe" \
 					"WinRing0${a%:*}.sys" $level
 			done
+		done
+		;;
+	vigem)
+		# a bus driver for virtual game controllers, with its installer
+		cp "$apps/vigem.exe" . && chmod +x vigem.exe
+		check "ViGEmBus installer" "" ./vigem.exe /exenoui /qn
+		for a in 64 32; do
+			check "ViGEmBus controllers $a-bit" ", 0 failures" "$top/build/win/vigem$a.exe"
 		done
 		;;
 	lhm)

@@ -92,7 +92,7 @@ Drivers that are written for Microsoft's Kernel-Mode Driver Framework (KMDF), as
 ones are, run on that framework itself: Microsoft has published its source, and LSW builds
 it. Drivers for plug and play devices work too, with `.inf` files, the driver store, and
 buses that have devices of their own. Setup programs for drivers have to be 64-bit, as on
-64-bit Windows.
+64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games.
 
 By default drivers do not reach any hardware except USB and HID devices, which Proton
 supports. Tools for monitoring, tuning and flashing need more than that, and the
