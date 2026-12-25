@@ -121,15 +121,46 @@ them. LSW adds:
   sense for threads that the Linux scheduler can preempt at any time.
 * **Privileged instructions** are emulated if they have a meaning here, such as reading
   `cr8`, the interrupt level.
+* **A say in what happens to files.** A driver can refuse to open one of its devices, or
+  leave the answer for later; it is asked for information about files, and sees the name
+  behind the name of a device (`\\.\Device\name`).
 * **Hardware.** `in`, `out`, `rdmsr`, `wrmsr`, `HalGetBusData()` and `MmMapIoSpace()` go to
   `/dev/lsw-hw`, a device of `lsw.ko` that only exists if the administrator has asked for it
   (`hw=sensors` or `hw=full`). Without it, port reads return all ones, as if there was
   nothing at that port, and so does device memory; MSRs read as zero and writes are dropped.
   Drivers seldom check for errors here, because on Windows there are none.
 
-Why not in the Linux kernel? Windows drivers are written for one kernel with its own
-memory layout, scheduler and structures. A bug in one would crash Linux, and any program
-could load one and own the machine.
+### Microsoft's driver framework (`kmdf/`)
+
+Drivers for the Kernel-Mode Driver Framework contain little more than callbacks; what
+belongs to every driver is in `wdf01000.sys`. LSW does not imitate it. Microsoft has published
+the source, `scripts/build-kmdf.sh` builds it with GCC, and `patches/kmdf` and `kmdf/compat`
+have what that takes. It is version 1.33, which also serves drivers for older versions; the
+tests go back to 1.15. `wdfldr.sys`, which connects drivers to the framework, is new and part
+of the Wine patches.
+
+The framework relies on more of the Windows kernel than most drivers do, so `ntoskrnl.exe`
+follows Windows closely where devices are concerned:
+
+* a driver's extension of a device lies directly behind the device,
+* a new device is asked for its IDs, capabilities, texts, resources and bus before its drivers
+  are loaded, and the drivers for their opinion on the resources, then for the state of the
+  device and the devices behind it, in the order in which Windows does,
+* a driver can say later on that its device has failed, and it is removed.
+
+### Installing drivers (`setupapi.dll`, `newdev.dll`)
+
+A driver package goes into the driver store (`C:\windows\system32\driverstore`), from where
+devices that show up later get their driver. A device that has no parent, like most virtual
+ones, can be given another driver, disabled, enabled and restarted while the system runs. For
+the devices behind a bus this takes effect the next time they show up, and programs are told
+that they should restart the computer.
+
+### Why not in the Linux kernel?
+
+Windows drivers are written for one kernel with its own memory layout, scheduler and
+structures. A bug in one would crash Linux, and any program could load one and own the
+machine.
 
 ### `/dev/lsw-hw`
 

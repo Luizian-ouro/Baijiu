@@ -1,0 +1,936 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Fri, 25 Dec 2026 14:56:50 +0000
+Subject: [PATCH] ntoskrnl.exe: Start and stop devices the way Windows does.
+
+The extension of a driver comes right after the DEVICE_OBJECT now, which is
+where Microsoft's framework looks for it. What we know about a device is in
+the extension that DeviceObjectExtension points to.
+
+Bus drivers are asked for resources and bus information, and function drivers
+for what they want to change about that and for the state of their device.
+The framework registers the interfaces of a new device in one of these
+requests. The answers are available as properties of the device.
+
+Drivers can say that their device doesn't work, with IoInvalidateDeviceState
+or by not starting it, and are removed then.
+---
+ dlls/ntoskrnl.exe/file.c             |  16 +-
+ dlls/ntoskrnl.exe/misc.c             |   8 -
+ dlls/ntoskrnl.exe/ntoskrnl.c         |  69 ++++--
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |  31 ++-
+ dlls/ntoskrnl.exe/pnp.c              | 335 ++++++++++++++++++---------
+ dlls/ntoskrnl.exe/power.c            |   2 +-
+ dlls/ntoskrnl.exe/tests/driver_pnp.c |   4 +-
+ dlls/ntoskrnl.exe/tests/ntoskrnl.c   |   6 +-
+ include/ddk/wdm.h                    |  18 +-
+ 9 files changed, 326 insertions(+), 163 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/file.c b/dlls/ntoskrnl.exe/file.c
+index f5b2484..6dda984 100644
+--- a/dlls/ntoskrnl.exe/file.c
++++ b/dlls/ntoskrnl.exe/file.c
+@@ -374,6 +374,7 @@ static NTSTATUS create_own_file( HANDLE *handle, IO_STATUS_BLOCK *io, NTSTATUS o
+             result = reply->result;
+         }
+         SERVER_END_REQ;
++        NtClose( wait );
+     }
+     else if (next)
+     {
+@@ -599,7 +600,6 @@ static DEVICE_OBJECT *create_forwarder( FILE_OBJECT *file, const WCHAR *name, BO
+     static struct wine_driver *disk_driver, *other_driver;
+     struct forwarder_extension *ext;
+     struct wine_driver *driver, **driver_ptr;
+-    struct wine_device *wine_device;
+     DEVICE_OBJECT *device;
+ 
+     driver_ptr = disk ? &disk_driver : &other_driver;
+@@ -622,22 +622,12 @@ static DEVICE_OBJECT *create_forwarder( FILE_OBJECT *file, const WCHAR *name, BO
+         }
+     }
+ 
+-    if (!(wine_device = alloc_local_object( IoDeviceObjectType, sizeof(*wine_device) + sizeof(*ext), 1 )))
++    if (!(device = alloc_device_object( &driver->driver_obj, FILE_DEVICE_UNKNOWN, sizeof(*ext), TRUE )))
+         return NULL;
+-    ext = (struct forwarder_extension *)(wine_device + 1);
++    ext = device->DeviceExtension;
+     ext->file = file;
+-    device = &wine_device->device_obj;
+-    device->Type            = IO_TYPE_DEVICE;
+-    device->Size            = sizeof(*device) + sizeof(*ext);
+-    device->DriverObject    = &driver->driver_obj;
+-    device->DeviceExtension = ext;
+     if (disk) device->DeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
+     else if (!wcsnicmp( name, L"\\Device\\NamedPipe\\", 18 )) device->DeviceType = FILE_DEVICE_NAMED_PIPE;
+-    else device->DeviceType = FILE_DEVICE_UNKNOWN;
+-    device->StackSize       = 1;
+-    device->SectorSize      = 512;
+-    KeInitializeEvent( &device->DeviceLock, SynchronizationEvent, TRUE );
+-    KeInitializeDeviceQueue( &device->DeviceQueue );
+     return device;
+ }
+ 
+diff --git a/dlls/ntoskrnl.exe/misc.c b/dlls/ntoskrnl.exe/misc.c
+index 68cd50e..ced7366 100644
+--- a/dlls/ntoskrnl.exe/misc.c
++++ b/dlls/ntoskrnl.exe/misc.c
+@@ -602,14 +602,6 @@ void * WINAPI IoGetDmaAdapter( DEVICE_OBJECT *device, void *description, ULONG *
+     return NULL;
+ }
+ 
+-/***********************************************************************
+- *           IoInvalidateDeviceState   (NTOSKRNL.EXE.@)
+- */
+-void WINAPI IoInvalidateDeviceState( DEVICE_OBJECT *device )
+-{
+-    FIXME( "%p: stub\n", device );
+-}
+-
+ /***********************************************************************
+  *           IoGetDeviceInterfaceAlias   (NTOSKRNL.EXE.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 9cf1f69..3b8ea75 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1472,6 +1472,7 @@ DEVICE_OBJECT* WINAPI IoGetAttachedDevice( DEVICE_OBJECT *device )
+ 
+ void WINAPI IoDetachDevice( DEVICE_OBJECT *device )
+ {
++    if (device->AttachedDevice) get_wine_device( device->AttachedDevice )->attached_to = NULL;
+     device->AttachedDevice = NULL;
+ }
+ 
+@@ -1484,6 +1485,7 @@ PDEVICE_OBJECT WINAPI IoAttachDeviceToDeviceStack( DEVICE_OBJECT *source,
+     TRACE( "%p, %p\n", source, target );
+     target = IoGetAttachedDevice( target );
+     target->AttachedDevice = source;
++    get_wine_device( source )->attached_to = target;
+     source->StackSize = target->StackSize + 1;
+     return target;
+ }
+@@ -1785,6 +1787,40 @@ NTSTATUS WINAPI IoCreateDeviceSecure( DRIVER_OBJECT *driver, ULONG ext_size,
+     return IoCreateDevice( driver, ext_size, name, type, characteristics, exclusive, ret_device );
+ }
+ 
++DEVICE_OBJECT *alloc_device_object( DRIVER_OBJECT *driver, DEVICE_TYPE type, ULONG ext_size, BOOL local )
++{
++    SIZE_T offset = (sizeof(DEVICE_OBJECT) + (SIZE_T)ext_size + 15) & ~(SIZE_T)15;
++    struct wine_device *wine_device;
++    DEVICE_OBJECT *device;
++
++    /* also known to drivers */
++    C_ASSERT( sizeof(DEVICE_OBJECT) == (sizeof(void *) == 8 ? 0x150 : 0xb8) );
++
++    if (local) device = alloc_local_object( IoDeviceObjectType, offset + sizeof(*wine_device), 1 );
++    else device = alloc_kernel_object( IoDeviceObjectType, NULL, offset + sizeof(*wine_device), 1 );
++    if (!device) return NULL;
++
++    wine_device = (struct wine_device *)((char *)device + offset);
++    wine_device->type   = IO_TYPE_DEVICE_OBJECT_EXTENSION;
++    wine_device->device = device;
++    wine_device->address = 0xffffffff;
++    InitializeListHead( &wine_device->dependents );
++    InitializeListHead( &wine_device->providers );
++
++    device->Type                  = IO_TYPE_DEVICE;
++    device->Size                  = sizeof(*device) + ext_size;
++    device->DriverObject          = driver;
++    device->DeviceType            = type;
++    device->StackSize             = 1;
++    device->SectorSize            = 512;
++    device->DeviceObjectExtension = (struct _DEVOBJ_EXTENSION *)wine_device;
++    if (ext_size) device->DeviceExtension = device + 1;
++    KeInitializeEvent( &device->DeviceLock, SynchronizationEvent, TRUE );
++    KeInitializeDeviceQueue( &device->DeviceQueue );
++    return device;
++}
++
++
+ /***********************************************************************
+  *           IoCreateDevice   (NTOSKRNL.EXE.@)
+  */
+@@ -1795,7 +1831,6 @@ NTSTATUS WINAPI IoCreateDevice( DRIVER_OBJECT *driver, ULONG ext_size,
+ {
+     static const WCHAR auto_format[] = {'\\','D','e','v','i','c','e','\\','%','0','8','x',0};
+     NTSTATUS status;
+-    struct wine_device *wine_device;
+     DEVICE_OBJECT *device;
+     HANDLE manager = get_device_manager();
+     static unsigned int auto_idx = 0;
+@@ -1804,21 +1839,10 @@ NTSTATUS WINAPI IoCreateDevice( DRIVER_OBJECT *driver, ULONG ext_size,
+     TRACE( "(%p, %lu, %s, %lu, %lx, %u, %p)\n",
+            driver, ext_size, debugstr_us(name), type, characteristics, exclusive, ret_device );
+ 
+-    if (!(wine_device = alloc_kernel_object( IoDeviceObjectType, NULL, sizeof(struct wine_device) + ext_size, 1 )))
+-        return STATUS_NO_MEMORY;
+-    device = &wine_device->device_obj;
+-
+-    device->DriverObject    = driver;
+-    device->DeviceExtension = wine_device + 1;
+-    device->DeviceType      = type;
+-    device->StackSize       = 1;
+-    device->Type            = IO_TYPE_DEVICE;
+-    device->Size            = sizeof(*device) + ext_size;
++    if (!(device = alloc_device_object( driver, type, ext_size, FALSE ))) return STATUS_NO_MEMORY;
++
+     device->Flags           = DO_DEVICE_INITIALIZING | (exclusive ? DO_EXCLUSIVE : 0);
+     device->Characteristics = characteristics;
+-    device->SectorSize      = 512;
+-    KeInitializeEvent( &device->DeviceLock, SynchronizationEvent, TRUE );
+-    KeInitializeDeviceQueue( &device->DeviceQueue );
+ 
+     if (characteristics & FILE_AUTOGENERATED_DEVICE_NAME)
+     {
+@@ -1856,7 +1880,7 @@ NTSTATUS WINAPI IoCreateDevice( DRIVER_OBJECT *driver, ULONG ext_size,
+     }
+ 
+     if (name && !(characteristics & FILE_AUTOGENERATED_DEVICE_NAME))
+-        RtlDuplicateUnicodeString( 1, name, &wine_device->name );
++        RtlDuplicateUnicodeString( 1, name, &get_wine_device( device )->name );
+ 
+     device->NextDevice   = driver->DeviceObject;
+     driver->DeviceObject = device;
+@@ -1886,7 +1910,7 @@ void WINAPI IoDeleteDevice( DEVICE_OBJECT *device )
+ 
+     if (status == STATUS_SUCCESS)
+     {
+-        struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++        struct wine_device *wine_device = get_wine_device( device );
+         DEVICE_OBJECT **prev = &device->DriverObject->DeviceObject;
+         DEVICE_RELATIONS *children;
+         unsigned int i;
+@@ -1894,6 +1918,7 @@ void WINAPI IoDeleteDevice( DEVICE_OBJECT *device )
+         while (*prev && *prev != device) prev = &(*prev)->NextDevice;
+         if (*prev) *prev = (*prev)->NextDevice;
+         RtlFreeUnicodeString( &wine_device->name );
++        if (wine_device->requirements) ExFreePool( wine_device->requirements );
+         if ((children = wine_device->children))
+         {
+             for (i = 0; i < children->Count; ++i)
+@@ -2007,7 +2032,7 @@ static DEVICE_OBJECT *find_device( const UNICODE_STRING *name )
+         {
+             for (device = driver->driver_obj.DeviceObject; device; device = device->NextDevice)
+             {
+-                struct wine_device *wine_device = CONTAINING_RECORD( device, struct wine_device, device_obj );
++                struct wine_device *wine_device = get_wine_device( device );
+                 if (!wine_device->name.Length || !RtlEqualUnicodeString( &wine_device->name, name, TRUE )) continue;
+                 LeaveCriticalSection( &drivers_cs );
+                 return device;
+@@ -2081,16 +2106,10 @@ PDEVICE_OBJECT WINAPI IoGetRelatedDeviceObject( PFILE_OBJECT obj )
+  */
+ DEVICE_OBJECT * WINAPI IoGetLowerDeviceObject( DEVICE_OBJECT *device )
+ {
+-    DEVICE_OBJECT *lower, *ret = NULL;
+-    struct wine_driver *driver;
++    DEVICE_OBJECT *ret = get_wine_device( device )->attached_to;
+ 
+-    TRACE( "%p\n", device );
++    TRACE( "%p, returning %p\n", device, ret );
+ 
+-    EnterCriticalSection( &drivers_cs );
+-    WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
+-        for (lower = driver->driver_obj.DeviceObject; lower && !ret; lower = lower->NextDevice)
+-            if (lower->AttachedDevice == device) ret = lower;
+-    LeaveCriticalSection( &drivers_cs );
+     if (ret) ObReferenceObject( ret );
+     return ret;
+ }
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index a4f8097..7627ce1 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -260,13 +260,42 @@ static const WCHAR servicesW[] = {'\\','R','e','g','i','s','t','r','y',
+                                   '\\','S','e','r','v','i','c','e','s',
+                                   '\\',0};
+ 
++/* What DeviceObjectExtension points to.  It comes after the extension of the driver, because drivers,
++ * Microsoft's framework among them, expect that one right after the DEVICE_OBJECT. */
+ struct wine_device
+ {
+-    DEVICE_OBJECT device_obj;
++    /* DEVOBJ_EXTENSION of Windows 7 */
++    CSHORT type;
++    USHORT size;
++    DEVICE_OBJECT *device;
++    ULONG power_flags;
++    void *dope;
++    ULONG extension_flags;
++    void *device_node;
++    DEVICE_OBJECT *attached_to;
++    LONG start_io_count;
++    LONG start_io_key;
++    ULONG start_io_flags;
++    VPB *vpb;
++    LIST_ENTRY dependents;
++    LIST_ENTRY providers;
++
+     DEVICE_OBJECT *parent;
+     DEVICE_RELATIONS *children;
+     DEVICE_POWER_STATE power_state;
+     HKEY dyn_data_key;
+     UNICODE_STRING name;
++    IO_RESOURCE_REQUIREMENTS_LIST *requirements;
++    PNP_BUS_INFORMATION bus_info;
++    BOOL has_bus_info;
++    BOOL stopped;          /* the drivers were removed, but not the device */
++    ULONG address;
+ };
++
++static inline struct wine_device *get_wine_device( DEVICE_OBJECT *device )
++{
++    return (struct wine_device *)device->DeviceObjectExtension;
++}
++
++DEVICE_OBJECT *alloc_device_object( DRIVER_OBJECT *driver, DEVICE_TYPE type, ULONG ext_size, BOOL local );
+ #endif
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+index 5b43caf..da399be 100644
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -64,7 +64,8 @@ static int interface_rb_compare( const void *key, const struct wine_rb_entry *en
+ 
+ static struct wine_rb_tree device_interfaces = { interface_rb_compare };
+ 
+-static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WCHAR **id )
++/* send a request to the top of a device stack; info is IoStatus.Information, in both directions */
++static NTSTATUS call_pnp_drivers( DEVICE_OBJECT *device, const IO_STACK_LOCATION *params, ULONG_PTR *info )
+ {
+     IO_STACK_LOCATION *irpsp;
+     IO_STATUS_BLOCK irp_status;
+@@ -78,67 +79,48 @@ static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WC
+         return STATUS_NO_MEMORY;
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MinorFunction = IRP_MN_QUERY_ID;
+-    irpsp->Parameters.QueryId.IdType = type;
++    irpsp->MinorFunction = params->MinorFunction;
++    irpsp->Parameters = params->Parameters;
+ 
+     irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
++    if (info) irp->IoStatus.Information = *info;
+     if (IoCallDriver( device, irp ) == STATUS_PENDING)
+         KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
+ 
+-    *id = (WCHAR *)irp_status.Information;
++    if (info) *info = irp_status.Information;
+     return irp_status.Status;
+ }
+ 
+-static NTSTATUS get_device_text( DEVICE_OBJECT *device, DEVICE_TEXT_TYPE type, WCHAR **text )
++static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WCHAR **id )
+ {
+-    IO_STACK_LOCATION *irpsp;
+-    IO_STATUS_BLOCK irp_status;
+-    KEVENT event;
+-    IRP *irp;
+-
+-    device = IoGetAttachedDevice( device );
+-
+-    KeInitializeEvent( &event, NotificationEvent, FALSE );
+-    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, &event, &irp_status )))
+-        return STATUS_NO_MEMORY;
++    IO_STACK_LOCATION params = {.MinorFunction = IRP_MN_QUERY_ID};
++    ULONG_PTR info = 0;
++    NTSTATUS status;
+ 
+-    irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MinorFunction = IRP_MN_QUERY_DEVICE_TEXT;
+-    irpsp->Parameters.QueryDeviceText.DeviceTextType = type;
+-    irpsp->Parameters.QueryDeviceText.LocaleId = 0;
++    params.Parameters.QueryId.IdType = type;
++    status = call_pnp_drivers( device, &params, &info );
++    *id = (WCHAR *)info;
++    return status;
++}
+ 
+-    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+-    if (IoCallDriver( device, irp ) == STATUS_PENDING)
+-        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
++static NTSTATUS get_device_text( DEVICE_OBJECT *device, DEVICE_TEXT_TYPE type, WCHAR **text )
++{
++    IO_STACK_LOCATION params = {.MinorFunction = IRP_MN_QUERY_DEVICE_TEXT};
++    ULONG_PTR info = 0;
++    NTSTATUS status;
+ 
+-    *text = (WCHAR *)irp_status.Information;
+-    return irp_status.Status;
++    params.Parameters.QueryDeviceText.DeviceTextType = type;
++    params.Parameters.QueryDeviceText.LocaleId = GetSystemDefaultLCID();
++    status = call_pnp_drivers( device, &params, &info );
++    *text = (WCHAR *)info;
++    return status;
+ }
+ 
+ static NTSTATUS send_pnp_irp( DEVICE_OBJECT *device, UCHAR minor )
+ {
+-    IO_STACK_LOCATION *irpsp;
+-    IO_STATUS_BLOCK irp_status;
+-    KEVENT event;
+-    IRP *irp;
+-
+-    device = IoGetAttachedDevice( device );
+-
+-    KeInitializeEvent( &event, NotificationEvent, FALSE );
+-    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, &event, &irp_status )))
+-        return STATUS_NO_MEMORY;
+-
+-    irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MinorFunction = minor;
+-
+-    irpsp->Parameters.StartDevice.AllocatedResources = NULL;
+-    irpsp->Parameters.StartDevice.AllocatedResourcesTranslated = NULL;
++    IO_STACK_LOCATION params = {.MinorFunction = minor};
+ 
+-    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+-    if (IoCallDriver( device, irp ) == STATUS_PENDING)
+-        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
+-
+-    return irp_status.Status;
++    return call_pnp_drivers( device, &params, NULL );
+ }
+ 
+ static NTSTATUS get_device_instance_id( DEVICE_OBJECT *device, WCHAR *buffer )
+@@ -173,10 +155,7 @@ static NTSTATUS get_device_instance_id( DEVICE_OBJECT *device, WCHAR *buffer )
+ 
+ static NTSTATUS get_device_caps( DEVICE_OBJECT *device, DEVICE_CAPABILITIES *caps )
+ {
+-    IO_STACK_LOCATION *irpsp;
+-    IO_STATUS_BLOCK irp_status;
+-    KEVENT event;
+-    IRP *irp;
++    IO_STACK_LOCATION params = {.MinorFunction = IRP_MN_QUERY_CAPABILITIES};
+ 
+     memset( caps, 0, sizeof(*caps) );
+     caps->Size = sizeof(*caps);
+@@ -184,21 +163,84 @@ static NTSTATUS get_device_caps( DEVICE_OBJECT *device, DEVICE_CAPABILITIES *cap
+     caps->Address = 0xffffffff;
+     caps->UINumber = 0xffffffff;
+ 
+-    device = IoGetAttachedDevice( device );
++    params.Parameters.DeviceCapabilities.Capabilities = caps;
++    return call_pnp_drivers( device, &params, NULL );
++}
+ 
+-    KeInitializeEvent( &event, NotificationEvent, FALSE );
+-    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, &event, &irp_status )))
+-        return STATUS_NO_MEMORY;
++static void set_device_dword( HDEVINFO set, SP_DEVINFO_DATA *sp_device, DWORD property, DWORD value )
++{
++    if (!SetupDiSetDeviceRegistryPropertyW( set, sp_device, property, (BYTE *)&value, sizeof(value) ))
++        WARN( "Failed to set property %#lx, error %#lx.\n", property, GetLastError() );
++}
+ 
+-    irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MinorFunction = IRP_MN_QUERY_CAPABILITIES;
+-    irpsp->Parameters.DeviceCapabilities.Capabilities = caps;
++static void store_device_caps( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVINFO_DATA *sp_device,
++                               const DEVICE_CAPABILITIES *caps )
++{
++    DWORD flags = 0;
++
++    if (caps->LockSupported)     flags |= CM_DEVCAP_LOCKSUPPORTED;
++    if (caps->EjectSupported)    flags |= CM_DEVCAP_EJECTSUPPORTED;
++    if (caps->Removable)         flags |= CM_DEVCAP_REMOVABLE;
++    if (caps->DockDevice)        flags |= CM_DEVCAP_DOCKDEVICE;
++    if (caps->UniqueID)          flags |= CM_DEVCAP_UNIQUEID;
++    if (caps->SilentInstall)     flags |= CM_DEVCAP_SILENTINSTALL;
++    if (caps->RawDeviceOK)       flags |= CM_DEVCAP_RAWDEVICEOK;
++    if (caps->SurpriseRemovalOK) flags |= CM_DEVCAP_SURPRISEREMOVALOK;
++    if (caps->HardwareDisabled)  flags |= CM_DEVCAP_HARDWAREDISABLED;
++    if (caps->NonDynamic)        flags |= CM_DEVCAP_NONDYNAMIC;
++    set_device_dword( set, sp_device, SPDRP_CAPABILITIES, flags );
++    if (caps->UINumber != 0xffffffff) set_device_dword( set, sp_device, SPDRP_UI_NUMBER, caps->UINumber );
++    get_wine_device( device )->address = caps->Address;
++}
+ 
+-    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+-    if (IoCallDriver( device, irp ) == STATUS_PENDING)
+-        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
++/* Things Windows wants to know before it looks for a driver.  There are no resources to hand out, but
++ * drivers do other work when they are asked: Microsoft's framework registers the interfaces of a device
++ * that is new on a bus only now. */
++static void query_bus_driver( DEVICE_OBJECT *device )
++{
++    static const UCHAR requests[] =
++    {
++        IRP_MN_QUERY_RESOURCES,
++        IRP_MN_QUERY_RESOURCE_REQUIREMENTS,
++        IRP_MN_QUERY_BUS_INFORMATION,
++    };
++    struct wine_device *wine_device = get_wine_device( device );
++    unsigned int i;
+ 
+-    return irp_status.Status;
++    for (i = 0; i < ARRAY_SIZE(requests); i++)
++    {
++        IO_STACK_LOCATION params = {.MinorFunction = requests[i]};
++        ULONG_PTR info = 0;
++
++        if (call_pnp_drivers( device, &params, &info ) || !info) continue;
++        switch (requests[i])
++        {
++        case IRP_MN_QUERY_RESOURCE_REQUIREMENTS:
++            if (wine_device->requirements) ExFreePool( wine_device->requirements );
++            wine_device->requirements = (IO_RESOURCE_REQUIREMENTS_LIST *)info;
++            break;
++        case IRP_MN_QUERY_BUS_INFORMATION:
++            wine_device->bus_info = *(PNP_BUS_INFORMATION *)info;
++            wine_device->has_bus_info = TRUE;
++            /* fall through */
++        default:
++            ExFreePool( (void *)info );
++            break;
++        }
++    }
++}
++
++/* the function driver may have its own idea of what the device needs */
++static void filter_resource_requirements( DEVICE_OBJECT *device )
++{
++    IO_STACK_LOCATION params = {.MinorFunction = IRP_MN_FILTER_RESOURCE_REQUIREMENTS};
++    struct wine_device *wine_device = get_wine_device( device );
++    ULONG_PTR info = (ULONG_PTR)wine_device->requirements;
++
++    /* a driver that replaces the list frees the old one */
++    params.Parameters.FilterResourceRequirements.IoResourceRequirementList = wine_device->requirements;
++    if (!call_pnp_drivers( device, &params, &info ))
++        wine_device->requirements = (IO_RESOURCE_REQUIREMENTS_LIST *)info;
+ }
+ 
+ static BOOL add_driver_to_device( DEVICE_OBJECT *device, const WCHAR *driver )
+@@ -366,7 +408,7 @@ static BOOL install_device_driver( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVIN
+ 
+ static void create_dyn_data_key( DEVICE_OBJECT *device )
+ {
+-    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++    struct wine_device *wine_device = get_wine_device( device );
+     WCHAR device_instance_id[MAX_DEVICE_ID_LEN];
+     static unsigned int counter;
+     WCHAR key_path[29];
+@@ -401,22 +443,70 @@ static void create_dyn_data_key( DEVICE_OBJECT *device )
+ }
+ 
+ static void handle_bus_relations( DEVICE_OBJECT *parent );
++static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code );
++
++/* take down the drivers of a device that is still there, but that doesn't work */
++static void stop_failed_device( DEVICE_OBJECT *device, BOOL started )
++{
++    struct wine_device *wine_device = get_wine_device( device );
++    DEVICE_RELATIONS *children;
++    ULONG i;
++
++    if (wine_device->stopped) return;
++    if (started) send_remove_device_irp( device, IRP_MN_SURPRISE_REMOVAL );
++    send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
++    wine_device->stopped = TRUE;
++
++    if (!(children = wine_device->children)) return;
++    wine_device->children = NULL;
++    for (i = 0; i < children->Count; i++) ObDereferenceObject( children->Objects[i] );
++    ExFreePool( children );
++}
++
++/* ask the drivers how the device is doing */
++static void update_device_state( DEVICE_OBJECT *device )
++{
++    IO_STACK_LOCATION params = {.MinorFunction = IRP_MN_QUERY_PNP_DEVICE_STATE};
++    ULONG_PTR state = 0;
++
++    if (get_wine_device( device )->stopped) return;
++    if (call_pnp_drivers( device, &params, &state )) return;
++    TRACE( "device %p, state %#Ix.\n", device, state );
++    if (state & (PNP_DEVICE_REMOVED | PNP_DEVICE_FAILED))
++    {
++        ERR( "The drivers of device %p say that it failed, removing them.\n", device );
++        stop_failed_device( device, TRUE );
++    }
++}
+ 
+ /* Load the function driver for a newly created PDO, if one is present, and
+  * send IRPs to start the device. */
+ static void start_device( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVINFO_DATA *sp_device )
+ {
+     NTSTATUS status = STATUS_SUCCESS;
++    DEVICE_CAPABILITIES caps;
++    BOOL builtin;
+ 
+     load_function_driver( device, set, sp_device );
++    builtin = is_builtin_driver( IoGetAttachedDevice( device )->DriverObject );
++    if (!builtin) filter_resource_requirements( device );
+     if (device->DriverObject)
+         status = send_pnp_irp( device, IRP_MN_START_DEVICE );
+ 
++    if (!NT_SUCCESS(status) && !builtin)
++    {
++        ERR( "Failed to start device %p, status %#lx.\n", device, status );
++        stop_failed_device( device, FALSE );
++        return;
++    }
++
+     create_dyn_data_key( device );
+ 
+     /* Our own bus drivers say when they have devices.  Others wait to be asked. */
+-    if (NT_SUCCESS(status) && !is_builtin_driver( IoGetAttachedDevice( device )->DriverObject ))
+-        handle_bus_relations( device );
++    if (builtin) return;
++    if (!get_device_caps( device, &caps )) store_device_caps( device, set, sp_device, &caps );
++    update_device_state( device );
++    if (!get_wine_device( device )->stopped) handle_bus_relations( device );
+ }
+ 
+ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set )
+@@ -443,6 +533,10 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set )
+ 
+     TRACE("Creating new device %s.\n", debugstr_w(device_instance_id));
+ 
++    /* drivers may ask for things that need the registry key of the device from now on */
++    if (!SetupDiRegisterDeviceInfo( set, &sp_device, 0, NULL, NULL, NULL ))
++        ERR( "Failed to register device %s, error %#lx.\n", debugstr_w(device_instance_id), GetLastError() );
++
+     /* Check if the device already has a driver registered; if not, find one
+      * and install it. */
+     key = SetupDiOpenDevRegKey( set, &sp_device, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ );
+@@ -458,6 +552,7 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set )
+         ERR("Failed to get caps for device %s, status %#lx.\n", debugstr_w(device_instance_id), status);
+         return;
+     }
++    store_device_caps( device, set, &sp_device, &caps );
+ 
+     if (!get_device_id(device, BusQueryContainerID, &id) && id)
+     {
+@@ -474,6 +569,15 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set )
+         ExFreePool( id );
+     }
+ 
++    if (!get_device_text( device, DeviceTextLocationInformation, &id ) && id)
++    {
++        SetupDiSetDeviceRegistryPropertyW( set, &sp_device, SPDRP_LOCATION_INFORMATION, (BYTE *)id,
++                                           (lstrlenW( id ) + 1) * sizeof(WCHAR) );
++        ExFreePool( id );
++    }
++
++    if (!is_builtin_driver( device->DriverObject )) query_bus_driver( device );
++
+     if (need_driver && !install_device_driver( device, set, &sp_device ) && !caps.RawDeviceOK)
+     {
+         ERR("Unable to install a function driver for device %s.\n", debugstr_w(device_instance_id));
+@@ -485,10 +589,12 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set )
+ 
+ static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code )
+ {
+-    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++    struct wine_device *wine_device = get_wine_device( device );
+ 
+     TRACE( "Removing device %p, code %x.\n", device, code );
+ 
++    if (wine_device->stopped && code == IRP_MN_SURPRISE_REMOVAL) return;
++
+     if (wine_device->children)
+     {
+         ULONG i;
+@@ -501,7 +607,7 @@ static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code )
+ 
+ static void remove_device( DEVICE_OBJECT *device )
+ {
+-    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++    struct wine_device *wine_device = get_wine_device( device );
+ 
+     if (wine_device->dyn_data_key)
+     {
+@@ -527,51 +633,33 @@ static BOOL device_in_list( const DEVICE_RELATIONS *list, const DEVICE_OBJECT *d
+ 
+ static void handle_bus_relations( DEVICE_OBJECT *parent )
+ {
+-    struct wine_device *wine_parent = CONTAINING_RECORD(parent, struct wine_device, device_obj);
++    struct wine_device *wine_parent = get_wine_device( parent );
+     SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
+     DEVICE_RELATIONS *relations;
+-    IO_STATUS_BLOCK irp_status;
+-    IO_STACK_LOCATION *irpsp;
++    IO_STACK_LOCATION params = {.MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS};
++    ULONG_PTR info = 0;
++    NTSTATUS status;
+     HDEVINFO set;
+-    KEVENT event;
+-    IRP *irp;
+     ULONG i;
+ 
+     TRACE( "(%p)\n", parent );
+ 
+-    set = SetupDiCreateDeviceInfoList( NULL, NULL );
+-
+-    parent = IoGetAttachedDevice( parent );
+-
+-    KeInitializeEvent( &event, NotificationEvent, FALSE );
+-    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, parent, NULL, 0, NULL, &event, &irp_status )))
+-    {
+-        SetupDiDestroyDeviceInfoList( set );
+-        return;
+-    }
+-
+-    irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS;
+-    irpsp->Parameters.QueryDeviceRelations.Type = BusRelations;
+-
+-    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+-    if (IoCallDriver( parent, irp ) == STATUS_PENDING)
+-        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
+-
+-    relations = (DEVICE_RELATIONS *)irp_status.Information;
+-    if (irp_status.Status == STATUS_NOT_SUPPORTED || (!irp_status.Status && !relations))
++    params.Parameters.QueryDeviceRelations.Type = BusRelations;
++    status = call_pnp_drivers( parent, &params, &info );
++    relations = (DEVICE_RELATIONS *)info;
++    if (status == STATUS_NOT_SUPPORTED || (!status && !relations))
+     {
+         TRACE( "%p is not a bus.\n", parent );
+-        SetupDiDestroyDeviceInfoList( set );
+         return;
+     }
+-    if (irp_status.Status)
++    if (status)
+     {
+-        ERR("Failed to enumerate child devices, status %#lx.\n", irp_status.Status);
+-        SetupDiDestroyDeviceInfoList( set );
++        ERR("Failed to enumerate child devices, status %#lx.\n", status);
+         return;
+     }
+ 
++    set = SetupDiCreateDeviceInfoList( NULL, NULL );
++
+     TRACE("Got %lu devices.\n", relations->Count);
+ 
+     for (i = 0; i < relations->Count; ++i)
+@@ -581,7 +669,7 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
+         if (!wine_parent->children || !device_in_list( wine_parent->children, child ))
+         {
+             TRACE("Adding new device %p.\n", child);
+-            CONTAINING_RECORD( child, struct wine_device, device_obj )->parent = &wine_parent->device_obj;
++            get_wine_device( child )->parent = wine_parent->device;
+             enumerate_new_device( child, set );
+         }
+     }
+@@ -688,15 +776,24 @@ void WINAPI IoInvalidateDeviceRelations( DEVICE_OBJECT *device_object, DEVICE_RE
+     }
+ }
+ 
++/***********************************************************************
++ *           IoInvalidateDeviceState   (NTOSKRNL.EXE.@)
++ */
++void WINAPI IoInvalidateDeviceState( DEVICE_OBJECT *device )
++{
++    TRACE( "device %p.\n", device );
++    queue_pnp_work( update_device_state, device );
++}
++
+ static void eject_device( DEVICE_OBJECT *device )
+ {
+-    struct wine_device *wine_device = CONTAINING_RECORD( device, struct wine_device, device_obj );
++    struct wine_device *wine_device = get_wine_device( device );
+     DEVICE_OBJECT *parent = wine_device->parent;
+     DEVICE_RELATIONS *children;
+     NTSTATUS status;
+     ULONG i;
+ 
+-    if (!parent || !(children = CONTAINING_RECORD( parent, struct wine_device, device_obj )->children)) return;
++    if (!parent || !(children = get_wine_device( parent )->children)) return;
+     for (i = 0; i < children->Count; i++) if (children->Objects[i] == device) break;
+     if (i == children->Count) return;
+ 
+@@ -771,12 +868,21 @@ NTSTATUS WINAPI IoGetDevicePropertyData( DEVICE_OBJECT *device, const DEVPROPKEY
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS return_property( const void *value, ULONG size, ULONG length, void *buffer, ULONG *needed )
++{
++    *needed = size;
++    if (length < size) return STATUS_BUFFER_TOO_SMALL;
++    memcpy( buffer, value, size );
++    return STATUS_SUCCESS;
++}
++
+ /***********************************************************************
+  *           IoGetDeviceProperty   (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI IoGetDeviceProperty( DEVICE_OBJECT *device, DEVICE_REGISTRY_PROPERTY property,
+                                      ULONG length, void *buffer, ULONG *needed )
+ {
++    const struct wine_device *wine_device = get_wine_device( device );
+     SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
+     WCHAR device_instance_id[MAX_DEVICE_ID_LEN];
+     DWORD sp_property = -1;
+@@ -871,17 +977,17 @@ NTSTATUS WINAPI IoGetDeviceProperty( DEVICE_OBJECT *device, DEVICE_REGISTRY_PROP
+             sp_property = SPDRP_LOCATION_INFORMATION;
+             break;
+         case DevicePropertyBusTypeGuid:
+-            sp_property = SPDRP_BUSTYPEGUID;
+-            break;
++            if (!wine_device->has_bus_info) return STATUS_OBJECT_NAME_NOT_FOUND;
++            return return_property( &wine_device->bus_info.BusTypeGuid, sizeof(GUID), length, buffer, needed );
+         case DevicePropertyLegacyBusType:
+-            sp_property = SPDRP_LEGACYBUSTYPE;
+-            break;
++            if (!wine_device->has_bus_info) return STATUS_OBJECT_NAME_NOT_FOUND;
++            return return_property( &wine_device->bus_info.LegacyBusType, sizeof(INTERFACE_TYPE), length, buffer, needed );
+         case DevicePropertyBusNumber:
+-            sp_property = SPDRP_BUSNUMBER;
+-            break;
++            if (!wine_device->has_bus_info) return STATUS_OBJECT_NAME_NOT_FOUND;
++            return return_property( &wine_device->bus_info.BusNumber, sizeof(ULONG), length, buffer, needed );
+         case DevicePropertyAddress:
+-            sp_property = SPDRP_ADDRESS;
+-            break;
++            if (wine_device->address == 0xffffffff) return STATUS_OBJECT_NAME_NOT_FOUND;
++            return return_property( &wine_device->address, sizeof(ULONG), length, buffer, needed );
+         case DevicePropertyUINumber:
+             sp_property = SPDRP_UI_NUMBER;
+             break;
+@@ -902,20 +1008,22 @@ NTSTATUS WINAPI IoGetDeviceProperty( DEVICE_OBJECT *device, DEVICE_REGISTRY_PROP
+     if ((set = SetupDiCreateDeviceInfoList( &GUID_NULL, NULL )) == INVALID_HANDLE_VALUE)
+     {
+         ERR("Failed to create device list, error %#lx.\n", GetLastError());
+-        return GetLastError();
++        return STATUS_NO_MEMORY;
+     }
+ 
+     if (!SetupDiOpenDeviceInfoW( set, device_instance_id, NULL, 0, &sp_device))
+     {
+         ERR("Failed to open device, error %#lx.\n", GetLastError());
+         SetupDiDestroyDeviceInfoList( set );
+-        return GetLastError();
++        return STATUS_INVALID_DEVICE_REQUEST;
+     }
+ 
+     if (SetupDiGetDeviceRegistryPropertyW( set, &sp_device, sp_property, NULL, buffer, length, needed ))
+         status = STATUS_SUCCESS;
++    else if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
++        status = STATUS_BUFFER_TOO_SMALL;
+     else
+-        status = GetLastError();
++        status = STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+     SetupDiDestroyDeviceInfoList( set );
+ 
+@@ -1583,6 +1691,15 @@ static NTSTATUS WINAPI pnp_manager_device_pnp( DEVICE_OBJECT *device, IRP *irp )
+         }
+         break;
+     }
++    case IRP_MN_QUERY_INTERFACE:
++    case IRP_MN_QUERY_RESOURCES:
++    case IRP_MN_QUERY_RESOURCE_REQUIREMENTS:
++    case IRP_MN_FILTER_RESOURCE_REQUIREMENTS:
++    case IRP_MN_QUERY_DEVICE_TEXT:
++    case IRP_MN_QUERY_BUS_INFORMATION:
++    case IRP_MN_QUERY_PNP_DEVICE_STATE:
++        /* nothing to add to what the drivers above said */
++        break;
+     default:
+         FIXME("Unhandled PnP request %#x.\n", stack->MinorFunction);
+     }
+diff --git a/dlls/ntoskrnl.exe/power.c b/dlls/ntoskrnl.exe/power.c
+index 3e4db5b..6deaaeb 100644
+--- a/dlls/ntoskrnl.exe/power.c
++++ b/dlls/ntoskrnl.exe/power.c
+@@ -129,7 +129,7 @@ NTSTATUS WINAPI PoRequestPowerIrp( DEVICE_OBJECT *device, UCHAR minor, POWER_STA
+  */
+ POWER_STATE WINAPI PoSetPowerState( DEVICE_OBJECT *device, POWER_STATE_TYPE type, POWER_STATE state )
+ {
+-    struct wine_device *wine_device = CONTAINING_RECORD( device, struct wine_device, device_obj );
++    struct wine_device *wine_device = get_wine_device( device );
+     POWER_STATE old;
+ 
+     TRACE( "device %p, type %u, state %u.\n", device, type, state.DeviceState );
+diff --git a/dlls/ntoskrnl.exe/tests/driver_pnp.c b/dlls/ntoskrnl.exe/tests/driver_pnp.c
+index 40f225e..89ff9d5 100644
+--- a/dlls/ntoskrnl.exe/tests/driver_pnp.c
++++ b/dlls/ntoskrnl.exe/tests/driver_pnp.c
+@@ -275,14 +275,14 @@ static NTSTATUS query_text(struct device *device, IRP *irp, DEVICE_TEXT_TYPE typ
+     switch (type)
+     {
+         case DeviceTextDescription:
+-            todo_wine ok(locale, "Expected locale to be set.\n");
++            ok(locale, "Expected locale to be set.\n");
+             if (!(text = ExAllocatePool(PagedPool, sizeof(device_text))))
+                 return STATUS_NO_MEMORY;
+             wcscpy(text, device_text);
+             break;
+ 
+         case DeviceTextLocationInformation:
+-            todo_wine ok(locale, "Expected locale to be set.\n");
++            ok(locale, "Expected locale to be set.\n");
+             if (!(text = ExAllocatePool(PagedPool, sizeof(device_text2))))
+                 return STATUS_NO_MEMORY;
+             wcscpy(text, device_text2);
+diff --git a/dlls/ntoskrnl.exe/tests/ntoskrnl.c b/dlls/ntoskrnl.exe/tests/ntoskrnl.c
+index 1fc6a37..9681168 100644
+--- a/dlls/ntoskrnl.exe/tests/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/tests/ntoskrnl.c
+@@ -2068,7 +2068,7 @@ static void test_pnp_devices(void)
+ 
+     ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_CAPABILITIES,
+             &type, (BYTE *)&dword, sizeof(dword), NULL);
+-    todo_wine ok(ret, "got error %#lx\n", GetLastError());
++    ok(ret, "got error %#lx\n", GetLastError());
+     if (ret)
+     {
+         ok(dword == (CM_DEVCAP_EJECTSUPPORTED | CM_DEVCAP_UNIQUEID
+@@ -2132,7 +2132,7 @@ static void test_pnp_devices(void)
+ 
+     ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_LOCATION_INFORMATION, &type, (BYTE *)buffer,
+             sizeof(buffer), &size);
+-    todo_wine ok(ret, "Got error %#lx.\n", GetLastError());
++    ok(ret, "Got error %#lx.\n", GetLastError());
+     if (ret)
+     {
+         ok(type == REG_SZ, "Got type %lu.\n", type);
+@@ -2187,7 +2187,7 @@ static void test_pnp_devices(void)
+     memset(buffer_w, 0, sizeof(buffer_w));
+     ret = SetupDiGetDevicePropertyW(set, &device, &DEVPKEY_Device_LocationInfo, &prop_type, (BYTE *)buffer_w,
+                                     sizeof(buffer_w), &size, 0);
+-    todo_wine ok(ret, "Got error %#lx.\n", GetLastError());
++    ok(ret, "Got error %#lx.\n", GetLastError());
+     if (ret)
+     {
+         ok(prop_type == DEVPROP_TYPE_STRING, "got type %#lx\n", prop_type);
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index e3caa3e..0f53b7a 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -451,7 +451,7 @@ typedef struct _WAIT_CONTEXT_BLOCK {
+ #define IO_TYPE_DEVICE_OBJECT_EXTENSION 0x0d
+ #define IO_TYPE_DEVICE_QUEUE            0x14
+ 
+-typedef struct _DEVICE_OBJECT {
++typedef struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _DEVICE_OBJECT {
+   CSHORT  Type;
+   USHORT  Size;
+   LONG  ReferenceCount;
+@@ -848,6 +848,22 @@ typedef enum _INTERFACE_TYPE {
+   MaximumInterfaceType
+ } INTERFACE_TYPE, *PINTERFACE_TYPE;
+ 
++typedef struct _PNP_BUS_INFORMATION {
++  GUID BusTypeGuid;
++  INTERFACE_TYPE LegacyBusType;
++  ULONG BusNumber;
++} PNP_BUS_INFORMATION, *PPNP_BUS_INFORMATION;
++
++typedef ULONG PNP_DEVICE_STATE, *PPNP_DEVICE_STATE;
++
++#define PNP_DEVICE_DISABLED                      0x00000001
++#define PNP_DEVICE_DONT_DISPLAY_IN_UI            0x00000002
++#define PNP_DEVICE_FAILED                        0x00000004
++#define PNP_DEVICE_REMOVED                       0x00000008
++#define PNP_DEVICE_RESOURCE_REQUIREMENTS_CHANGED 0x00000010
++#define PNP_DEVICE_NOT_DISABLEABLE               0x00000020
++#define PNP_DEVICE_DISCONNECTED                  0x00000040
++
+ typedef LARGE_INTEGER PHYSICAL_ADDRESS, *PPHYSICAL_ADDRESS;
+ 
+ #define IO_RESOURCE_PREFERRED             0x01
+-- 
+2.43.0
+

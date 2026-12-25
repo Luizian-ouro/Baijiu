@@ -25,7 +25,8 @@ default="ntdll:sync ntdll:file ntdll:threadpool ntdll:om ntdll:thread ntdll:exce
 	ntdll:pipe ntdll:virtual ntdll:time ntdll:wow64
 	kernel32:sync kernel32:thread kernel32:pipe kernel32:file kernel32:timer
 	kernel32:process kernel32:mailslot kernelbase:sync kernelbase:process
-	ws2_32:afd ws2_32:sock"
+	ws2_32:afd ws2_32:sock
+	ntoskrnl.exe:ntoskrnl dinput:hid dinput:hotplug hid:device setupapi:install"
 
 run() {	# mode arch module test
 	local exe=$WINE_TESTS/dlls/$3/tests/$2-windows/$3_test.exe

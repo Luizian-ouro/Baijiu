@@ -15,6 +15,10 @@ DXVK_REV=83247ae03db742faee609d31619a86dcdbfe0a3e		# v3.2.1
 VKD3D_URL=https://github.com/HansKristian-Work/vkd3d-proton.git
 VKD3D_REV=16ff748bd71a8662ac993fdf66f79370357608c4		# v3.2
 
+# the Kernel-Mode Driver Framework, 1.33
+KMDF_URL=https://github.com/microsoft/Windows-Driver-Frameworks.git
+KMDF_REV=b6191d9543441329154da32f7ab9bdd97228dd3c
+
 # .NET and HTML support, in the versions this Wine expects
 WINEHQ=https://dl.winehq.org/wine
 MONO=wine-mono/10.4.1/wine-mono-10.4.1-x86.tar.xz

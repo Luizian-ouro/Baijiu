@@ -17,6 +17,8 @@ without a graphics card and without hardware virtualization, so:
 | Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |
 | Direct3D 8, 9, 10 | not tested | |
 | Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
+| Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, on 7.0; **no driver of anybody else yet** |
+| Plug and play drivers, installing drivers | works for devices without hardware | own bus driver with devices behind it, installed from `.inf` files, on 7.0 |
 | Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine** |
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
 | Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
@@ -37,10 +39,12 @@ are to be repeated on a faster machine: `ntdll:exception` on x86-64 and i386, wh
 depends on timing or runs out of time, and `kernel32:sync` on i386. Not run yet: the
 process and mailslot tests of `kernel32`, `kernelbase`, `ws2_32`.
 
-Wine's driver test (`ntoskrnl.exe:ntoskrnl`, x86-64) has no failures with LSW, and nine
+Wine's driver test (`ntoskrnl.exe:ntoskrnl`, x86-64) has no failures with LSW, and 14
 checks that are marked as known failures of Wine now succeed. With the same Wine without
 these changes 22 fail, most of them because listing the devices that have an interface
-deleted those that had none in use.
+deleted those that had none in use. The tests for game controllers and other HID devices
+(`dinput:hid`, `dinput:hotplug`, `hid:device`), which bring their own drivers along, have no
+failures either.
 
 ## What cannot work
 
@@ -48,6 +52,6 @@ Drivers and anti-cheat systems that need the real Windows kernel, and drivers th
 interrupts or DMA; see the README.
 
 These kinds of drivers don't work yet: file systems and file system filters (Dokan,
-WinFsp), network filters (WinDivert, virtual network adapters), and drivers that are
-written for one of Microsoft's frameworks (KMDF, UMDF). The first two need large parts of
-the Windows kernel that Wine doesn't have.
+WinFsp), network filters (WinDivert, virtual network adapters), and drivers for the
+User-Mode Driver Framework (UMDF). The first two need large parts of the Windows kernel that
+Wine doesn't have.

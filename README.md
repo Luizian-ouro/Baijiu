@@ -52,7 +52,7 @@ sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoc
 ## Installing
 
 ```
-make fetch           # Wine, DXVK and vkd3d-proton, at fixed versions
+make fetch           # Wine, DXVK, vkd3d-proton and Microsoft's driver framework, at fixed versions
 make                 # takes about an hour
 sudo make install    # to /opt/lsw, /usr/bin/lsw and DKMS
 lsw status
@@ -88,6 +88,12 @@ it, or a program that abuses it, cannot take the machine down or take it over. I
 that process it finds the kernel functions that it expects, can use the memory of the
 programs that call it, and is told about new processes, threads, images and handles.
 
+Drivers that are written for Microsoft's Kernel-Mode Driver Framework (KMDF), as most newer
+ones are, run on that framework itself: Microsoft has published its source, and LSW builds
+it. Drivers for plug and play devices work too, with `.inf` files, the driver store, and
+buses that have devices of their own. Setup programs for drivers have to be 64-bit, as on
+64-bit Windows.
+
 By default drivers do not reach any hardware except USB and HID devices, which Proton
 supports. Tools for monitoring, tuning and flashing need more than that, and the
 administrator can let them have it with a parameter of the module:
@@ -115,7 +121,9 @@ If the kernel is locked down, as it is with Secure Boot on many distributions, o
 processor registers and PCI configuration space remains.
 
 What does not work: drivers that need interrupts or DMA, which most drivers for PCI cards
-do, and drivers that look into undocumented structures of the Windows kernel, or patch it.
+do, and drivers that look into undocumented structures of the Windows kernel, or patch it. File
+systems, network filters and network adapters need parts of the Windows kernel that LSW does
+not have yet.
 
 ## Anti-cheat systems
 
@@ -149,4 +157,4 @@ access to a process protects it from other Windows programs only, not from Linux
 
 The kernel module is GPL-2.0. The launcher, scripts, tests and Wine patches are
 LGPL-2.1-or-later, like Wine. DXVK is under the zlib license, vkd3d-proton under
-LGPL-2.1.
+LGPL-2.1, and Microsoft's driver framework under the MIT license (`kmdf/LICENSE.MIT`).

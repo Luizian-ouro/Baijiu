@@ -7,7 +7,17 @@ TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O
 
 CC32 = i686-w64-mingw32-gcc
 CC64 = x86_64-w64-mingw32-gcc
+# drivers for the Kernel-Mode Driver Framework need its headers
+KMDF ?= $(or $(LSW_OBJ),../../build)/kmdf
+ifneq ($(wildcard $(KMDF)/x86_64/wdf01000.sys),)
+WDFDRIVERS = testwdf testwdfpnp
+CONSOLE += wdf wdfpnp drvinst
+TARGETS += $(WDFDRIVERS:%=$(O)/%32.sys) $(WDFDRIVERS:%=$(O)/%64.sys)
+endif
+
 LIBS = -lole32 -luuid -lshell32 -lws2_32
+wdfpnp_LIBS = -lsetupapi -lnewdev
+drvinst_LIBS = -lsetupapi -lnewdev
 d3d11_LIBS = -ld3d11 -ldxgi -ld3dcompiler_47
 d3d12_LIBS = -ld3d12 -ldxgi -ld3dcompiler_47
 
@@ -31,6 +41,22 @@ $(O)/testdrv64.sys: testdrv.c testdrv.h testhw.h | $(O)
 	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
 $(O)/driver32.exe $(O)/driver64.exe: testdrv.h
+
+# KMDF_VERSION is the minor version whose headers the driver is built with
+KMDF_VERSION ?= 15
+WDFFLAGS = -Wno-multichar -Wno-unknown-pragmas -Wno-unused-function -Wno-attributes -Wno-switch \
+	-fms-extensions -DKMDF_VERSION_MAJOR=1 -DKMDF_VERSION_MINOR=$(KMDF_VERSION) \
+	-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000 -I../../kmdf/compat \
+	-isystem $(KMDF)/src/publicinc/wdf/kmdf/1.$(KMDF_VERSION) \
+	-shared -nostdlib -s -Wl,--subsystem,native -Wl,--image-base,0x10000 -Wl,--entry,
+WDFLIBS = $(patsubst %,$(KMDF)/$(1)/lib%.a,wdfldr ntoskrnl hal) -lgcc
+$(WDFDRIVERS:%=$(O)/%32.sys): $(O)/%32.sys: %.c testwdf.h wdfentry.h | $(O)
+	$(CC32) $(CFLAGS) -mrtd $(WDFFLAGS)_WdfDriverEntry -isystem /usr/i686-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,i386)
+$(WDFDRIVERS:%=$(O)/%64.sys): $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
+	$(CC64) $(CFLAGS) $(WDFFLAGS)WdfDriverEntry -isystem /usr/x86_64-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,x86_64)
+
+$(foreach a,32 64,$(O)/wdf$(a).exe $(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): testwdf.h
+$(foreach a,32 64,$(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): wdfpnp.h
 
 define console
 $(O)/$(1)$(2).exe: $(1).c wintest.h | $(O)

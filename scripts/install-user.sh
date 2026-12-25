@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install Wine, DXVK, vkd3d-proton and the .NET and HTML packages to $LSW_ROOT
-# (/opt/lsw).
+# Install Wine, DXVK, vkd3d-proton, the driver framework and the .NET and HTML
+# packages to $LSW_ROOT (/opt/lsw).
 set -e
 . "$(dirname "$0")/versions.sh"
 root=$DESTDIR$PREFIX
@@ -30,6 +30,12 @@ for arch in x86_64 i386; do
 		cp "$f" "$root/lib/wine/dxvk/$arch-windows/"
 		builtin "$root/lib/wine/dxvk/$arch-windows/${f##*/}"
 	done
+done
+
+# drivers find it like the ones that are part of Wine
+for arch in x86_64 i386; do
+	[ -f "$OBJ/kmdf/$arch/wdf01000.sys" ] || continue
+	cp "$OBJ/kmdf/$arch/wdf01000.sys" "$root/lib/wine/$arch-windows/"
 done
 
 for p in "x86_64 ${ICU64##*/}" "i386 ${ICU32##*/}"; do

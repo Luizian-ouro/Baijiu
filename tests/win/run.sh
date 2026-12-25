@@ -44,7 +44,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp syscalls win7 driver hardware d3d11 d3d12}
+tests=${*:-exec console sync iocp syscalls win7 driver wdf hardware d3d11 d3d12}
 for t in $tests; do
 	case $t in
 	exec)
@@ -68,6 +68,17 @@ for t in $tests; do
 		;;
 	syscalls)
 		check syscalls64 0 "0 failures" "$bin/syscalls64.exe" ${STOCK:-int80}
+		;;
+	wdf)
+		# needs the driver framework, scripts/build-kmdf.sh
+		[ -f "$bin/testwdf64.sys" ] || { echo "SKIP wdf"; continue; }
+		for a in 64 32; do
+			check wdf$a 0 "0 failures" "$bin/wdf$a.exe"
+		done
+		# as on 64-bit Windows, only 64-bit programs can install devices
+		check wdfpnp64 0 "0 failures" "$bin/wdfpnp64.exe"
+		check drvinst64 0 "0 failures" "$bin/drvinst64.exe"
+		check drvinst32 0 "0 failures" "$bin/drvinst32.exe"
 		;;
 	*)
 		if [[ $t == d3d* ]] && [ -z "$have_desktop" ]; then

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Check out Proton's Wine, DXVK and vkd3d-proton at the versions LSW is tested
-# with, and apply our patches to Wine.
+# Check out Proton's Wine, DXVK, vkd3d-proton and the driver framework at the
+# versions LSW is tested with, and apply our patches to Wine.
 set -e
 force=$1
 . "$(dirname "$0")/versions.sh"
@@ -37,6 +37,8 @@ for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
 	git -C "$SRC/$1" checkout -q "$3"
 	git -C "$SRC/$1" submodule update --init --recursive --depth 1
 done
+
+checkout kmdf "$KMDF_URL" "$KMDF_REV"	# scripts/build-kmdf.sh makes a copy
 
 checkout wine "$WINE_URL" "$WINE_REV"
 cd "$SRC/wine"
