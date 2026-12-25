@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp syscalls bench args winring0 vigem win7 d3d11 d3d12
+CONSOLE = console driver sync iocp syscalls bench args winring0 vigem win7 d3d8 d3d9 d3d11 d3d12
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys)
 
 CC32 = i686-w64-mingw32-gcc
@@ -16,9 +16,10 @@ TARGETS += $(WDFDRIVERS:%=$(O)/%32.sys) $(WDFDRIVERS:%=$(O)/%64.sys)
 endif
 
 LIBS = -lole32 -luuid -lshell32 -lws2_32
-wdfpnp_LIBS = -lsetupapi -lnewdev
+wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
 vigem_LIBS = -lsetupapi -lhid -lxinput1_3 -ldinput8 -ldxguid
+d3d9_LIBS = -ld3d9 -ld3d10 -ldxgi -ld3dcompiler_47
 d3d11_LIBS = -ld3d11 -ldxgi -ld3dcompiler_47
 d3d12_LIBS = -ld3d12 -ldxgi -ld3dcompiler_47
 
@@ -56,6 +57,7 @@ $(WDFDRIVERS:%=$(O)/%32.sys): $(O)/%32.sys: %.c testwdf.h wdfentry.h | $(O)
 $(WDFDRIVERS:%=$(O)/%64.sys): $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
 	$(CC64) $(CFLAGS) $(WDFFLAGS)WdfDriverEntry -isystem /usr/x86_64-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,x86_64)
 
+$(foreach a,32 64,$(O)/d3d8$(a).exe $(O)/d3d9$(a).exe): d3dtest.h
 $(foreach a,32 64,$(O)/wdf$(a).exe $(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): testwdf.h
 $(foreach a,32 64,$(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): wdfpnp.h
 

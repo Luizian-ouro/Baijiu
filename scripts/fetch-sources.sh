@@ -1,6 +1,6 @@
 #!/bin/sh
 # Check out Proton's Wine, DXVK, vkd3d-proton and the driver framework at the
-# versions LSW is tested with, and apply our patches to Wine.
+# versions LSW is tested with, and apply our patches.
 set -e
 force=$1
 . "$(dirname "$0")/versions.sh"
@@ -34,8 +34,20 @@ for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
 	# shellcheck disable=SC2086
 	set -- $p
 	checkout "$@"
-	git -C "$SRC/$1" checkout -q "$3"
-	git -C "$SRC/$1" submodule update --init --recursive --depth 1
+	dir=$SRC/$1 ours=$SRC/$1/.git/lsw.diff	# the patches that this script has applied
+	if git -C "$dir" diff | cmp -s - "$ours" || git -C "$dir" diff --quiet || [ "$force" = -f ]; then
+		git -C "$dir" checkout -q -f "$3"
+	else
+		echo "$dir has local changes; use -f to discard them" >&2
+		exit 1
+	fi
+	git -C "$dir" submodule update --init --recursive --depth 1
+	for p in "$top/patches/$1"/*.patch; do
+		[ -f "$p" ] || continue
+		echo "applying ${p##*/}"
+		git -C "$dir" apply "$p"
+	done
+	git -C "$dir" diff > "$ours"
 done
 
 checkout kmdf "$KMDF_URL" "$KMDF_REV"	# scripts/build-kmdf.sh makes a copy
