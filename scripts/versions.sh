@@ -23,3 +23,7 @@ GECKO32=wine-gecko/2.47.4/wine-gecko-2.47.4-x86.tar.xz
 GECKO32_SHA=2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6
 GECKO64=wine-gecko/2.47.4/wine-gecko-2.47.4-x86_64.tar.xz
 GECKO64_SHA=fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814
+
+# replaces Wine's copy of vkd3d, whose HLSL compiler is behind D3DCompile()
+VKD3D_LIB=2.2
+VKD3D_LIB_SHA=6f8cdbfc52e36eb74ab6aff42b1e958c3d9af912ab8f23d16d63711f2bab051b

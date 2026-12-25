@@ -11,6 +11,12 @@ bin=$top/build/win
 export HOME=${HOME:-/root}
 [ "$STOCK" ] && export LSW_DISABLE=1
 status=0
+if command -v Xvfb >/dev/null; then
+	mkdir -p /tmp/.X11-unix
+	Xvfb :5 -screen 0 1024x768x24 >/dev/null 2>&1 &
+	xvfb=$!
+	export DISPLAY=:5
+fi
 insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" loader="$top/build/tools/lsw" || exit 1
 chmod 666 /dev/lsw
 
@@ -31,7 +37,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec sync iocp syscalls win7}
+tests=${*:-exec sync iocp syscalls win7 d3d11 d3d12}
 for t in $tests; do
 	case $t in
 	exec)
@@ -54,5 +60,6 @@ for t in $tests; do
 done
 "$top/build/tools/lsw" kill
 sleep 1
+[ "$xvfb" ] && kill "$xvfb"
 rmmod lsw || { echo "FAIL rmmod"; status=1; }
 exit $status

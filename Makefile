@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# make fetch      check out Wine, DXVK and vkd3d-proton into src/ (needs network)
+# make            build the module, the launcher and all of the user space
+# make install    install everything (as root)
+# make check      run the tests in a virtual machine, on the installed kernel $(KVER)
+KVER ?= $(shell uname -r)
+export KVER
+
+all: module tools wine d3d
+
+fetch:
+	scripts/fetch-sources.sh
+module:
+	scripts/build-module.sh $(KVER)
+tools:
+	$(MAKE) -C tools
+wine:
+	scripts/build-wine.sh
+d3d: wine
+	scripts/build-d3d.sh
+install:
+	scripts/install-user.sh
+	scripts/install-module.sh
+uninstall:
+	scripts/uninstall.sh
+
+test-programs:
+	$(MAKE) -C tests/kernel
+	$(MAKE) -C tests/win
+check: module tools test-programs
+	tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
+	tests/qemu/run.sh -k $(KVER) -t 1800 -- tests/win/run.sh
+
+.PHONY: all fetch module tools wine d3d install uninstall test-programs check

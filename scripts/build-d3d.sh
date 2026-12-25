@@ -1,7 +1,6 @@
 #!/bin/sh
 # Build DXVK (Direct3D 8-11 on Vulkan) and vkd3d-proton (Direct3D 12 on Vulkan)
-# for both architectures and install them next to Wine's own DLLs, where the
-# patched loader prefers them.  Needs a finished Wine build for its tools.
+# for both architectures.  Needs a finished Wine build for its tools.
 set -e
 . "$(dirname "$0")/versions.sh"
 wine=$OBJ/wine
@@ -11,6 +10,10 @@ wine=$OBJ/wine
 cross_file() {
 	cpu=$1 family=$2 posix=
 	command -v "$cpu-w64-mingw32-g++-posix" >/dev/null && posix=-posix
+	# missing from the headers of mingw-w64 before version 12
+	args=
+	printf '#include <windows.h>\n#include <pathcch.h>\nint i = PATHCCH_NONE;\n' |
+		"$cpu-w64-mingw32-gcc" -fsyntax-only -xc - 2>/dev/null || args="'-DPATHCCH_NONE=0'"
 	cat <<-EOF
 	[binaries]
 	c = '$cpu-w64-mingw32-gcc$posix'
@@ -19,6 +22,9 @@ cross_file() {
 	strip = '$cpu-w64-mingw32-strip'
 	windres = '$cpu-w64-mingw32-windres'
 	widl = ['$wine/tools/widl/widl', '--nostdinc', '-I$SRC/wine/include', '-I$wine/include', '$3']
+	[built-in options]
+	c_args = [$args]
+	cpp_args = [$args]
 	[properties]
 	needs_exe_wrapper = true
 	[host_machine]
@@ -43,10 +49,4 @@ for arch in x86_64 i386; do
 		ninja -C "$dir" -j "$JOBS"
 		meson install -C "$dir" --skip-subprojects --quiet
 	done
-	dest=$DESTDIR$PREFIX/lib/wine/dxvk/$arch-windows
-	mkdir -p "$dest"
-	cp "$OBJ/d3d/dxvk-$arch"/out/bin/*.dll "$OBJ/d3d/vkd3d-proton-$arch"/out/bin/*.dll "$dest/"
-	# only DLLs with this mark are looked up outside the prefix
-	"$wine/tools/winebuild/winebuild" --builtin "$dest"/*.dll
-	ls -l "$dest"
 done
