@@ -1,0 +1,2018 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sat, 26 Dec 2026 11:10:03 +0000
+Subject: [PATCH] dcomp: Show translucent contents and the visuals of
+ Windows.UI.Composition.
+
+Contents with alpha are mixed with the color behind them, as long as there is
+only one. Colors come from what is composed below in the same window or in the
+windows behind it. The compositor of Windows.UI.Composition shows sprites with
+color brushes, which is how WinUI 3 paints the background of its windows.
+
+win32u keeps composed contents out of the windows in front that have some.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/dcomp/compositor.c                    | 488 +++++++++++++++++++--
+ dlls/dcomp/dcomp_private.h                 |  31 +-
+ dlls/dcomp/device.c                        | 426 ++++++++++++++++--
+ dlls/dcomp/partner.c                       |  39 +-
+ dlls/dcomp/surface.c                       |  98 ++++-
+ dlls/win32u/window.c                       |  63 ++-
+ include/Makefile.in                        |   1 +
+ include/windows.ui.composition.desktop.idl |  51 +++
+ include/windows.ui.composition.idl         |  43 +-
+ include/windows.ui.composition.interop.idl |  27 ++
+ 10 files changed, 1170 insertions(+), 97 deletions(-)
+ create mode 100644 include/windows.ui.composition.desktop.idl
+
+diff --git a/dlls/dcomp/compositor.c b/dlls/dcomp/compositor.c
+index 072e5b9..58679fb 100644
+--- a/dlls/dcomp/compositor.c
++++ b/dlls/dcomp/compositor.c
+@@ -25,6 +25,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winstring.h"
++#include "dcomp_private.h"
+ 
+ #include "initguid.h"
+ #include "activation.h"
+@@ -36,15 +37,15 @@
+ #define WIDL_using_Windows_UI
+ #define WIDL_using_Windows_UI_Core
+ #define WIDL_using_Windows_UI_Composition
++#define WIDL_using_Windows_UI_Composition_Desktop
+ #include "windows.ui.composition.h"
+-
+-#include "wine/debug.h"
+-#include "wine/list.h"
++#include "windows.ui.composition.desktop.h"
++#include "windows.ui.composition.interop.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(composition);
+ 
+-/* The objects keep what they are told, so that programs that only decorate their windows
+- * with them can run. Nothing draws the visuals yet. */
++/* Visuals are visuals of DirectComposition too, which draws those with brushes of a single colour.
++ * There are no animations and effects, the objects only keep what they are told. */
+ 
+ static IActivationFactory compositor_factory, capabilities_factory;
+ 
+@@ -52,7 +53,9 @@ struct compositor
+ {
+     ICompositor ICompositor_iface;
+     IClosable IClosable_iface;
++    ICompositorDesktopInterop ICompositorDesktopInterop_iface;
+     LONG ref;
++    struct device *device;
+ };
+ 
+ enum object_type
+@@ -60,6 +63,7 @@ enum object_type
+     OBJECT_COLOR_BRUSH,
+     OBJECT_CONTAINER_VISUAL,
+     OBJECT_SPRITE_VISUAL,
++    OBJECT_DESKTOP_TARGET,
+ };
+ 
+ struct object
+@@ -69,9 +73,15 @@ struct object
+     ICompositionBrush ICompositionBrush_iface;
+     ICompositionColorBrush ICompositionColorBrush_iface;
+     IVisual IVisual_iface;
++    IVisual2 IVisual2_iface;
++    IVisual3 IVisual3_iface;
++    IVisual4 IVisual4_iface;
+     IContainerVisual IContainerVisual_iface;
+     ISpriteVisual ISpriteVisual_iface;
+     IVisualCollection IVisualCollection_iface;
++    ICompositionTarget ICompositionTarget_iface;
++    IDesktopWindowTarget IDesktopWindowTarget_iface;
++    IDesktopWindowTargetInterop IDesktopWindowTargetInterop_iface;
+     LONG ref;
+ 
+     enum object_type type;
+@@ -79,8 +89,16 @@ struct object
+ 
+     /* brushes */
+     Color color;
++    struct color_content *content;
++
++    /* targets */
++    IDCompositionTarget *target;
++    struct object *root;
++    HWND hwnd;
++    boolean topmost;
+ 
+     /* visuals */
++    struct visual *visual;
+     struct object *parent;
+     struct list entry;                  /* in the list of the parent, which has a reference */
+     struct list children;               /* from the bottom to the top */
+@@ -100,6 +118,11 @@ struct object
+     Vector3 scale;
+     Quaternion orientation;
+     Matrix4x4 transform;
++    IVisual *transform_parent;
++    Vector3 relative_offset;            /* in sizes of the parent */
++    Vector2 relative_size;
++    boolean hit_test;
++    boolean pixel_snapping;
+ };
+ 
+ static const WCHAR *const class_names[] =
+@@ -107,17 +130,9 @@ static const WCHAR *const class_names[] =
+     L"Windows.UI.Composition.CompositionColorBrush",
+     L"Windows.UI.Composition.ContainerVisual",
+     L"Windows.UI.Composition.SpriteVisual",
++    L"Windows.UI.Composition.Desktop.DesktopWindowTarget",
+ };
+ 
+-static CRITICAL_SECTION tree_cs;
+-static CRITICAL_SECTION_DEBUG tree_cs_debug =
+-{
+-    0, 0, &tree_cs,
+-    { &tree_cs_debug.ProcessLocksList, &tree_cs_debug.ProcessLocksList },
+-      0, 0, { (DWORD_PTR)(__FILE__ ": tree_cs") }
+-};
+-static CRITICAL_SECTION tree_cs = { &tree_cs_debug, -1, 0, 0, 0, 0 };
+-
+ static HRESULT get_agile_marshal( IUnknown *outer, void **out )
+ {
+     IUnknown *marshal;
+@@ -141,6 +156,70 @@ static BOOL is_visual( const struct object *object )
+     return object->type == OBJECT_CONTAINER_VISUAL || object->type == OBJECT_SPRITE_VISUAL;
+ }
+ 
++static IDCompositionVisual *get_visual( struct object *object )
++{
++    return (IDCompositionVisual *)&object->visual->IDCompositionVisual3_iface;
++}
++
++/* scale and rotate around the center, in two dimensions */
++static void get_visual_matrix( const struct object *object, D2D_MATRIX_3X2_F *matrix )
++{
++    const Quaternion *q = &object->orientation;
++    float angle = object->angle, s, c;
++    D2D_MATRIX_3X2_F m;
++
++    if (object->axis.Z < 0.0f) angle = -angle;
++    if (object->axis.X || object->axis.Y || q->X || q->Y) FIXME( "Rotation in three dimensions is not supported.\n" );
++    angle += 2.0f * atan2f( q->Z, q->W );
++    s = sinf( angle );
++    c = cosf( angle );
++    m._11 = object->scale.X * c;
++    m._12 = object->scale.X * s;
++    m._21 = object->scale.Y * -s;
++    m._22 = object->scale.Y * c;
++    m._31 = object->center.X - object->center.X * m._11 - object->center.Y * m._21;
++    m._32 = object->center.Y - object->center.X * m._12 - object->center.Y * m._22;
++
++    matrix->_11 = object->transform.M11;
++    matrix->_12 = object->transform.M12;
++    matrix->_21 = object->transform.M21;
++    matrix->_22 = object->transform.M22;
++    matrix->_31 = object->transform.M41;
++    matrix->_32 = object->transform.M42;
++    matrix_multiply( matrix, &m, matrix );
++}
++
++static struct object *unsafe_impl_from_brush( ICompositionBrush *iface );
++
++/* something of the visual has changed */
++static void update_visual( struct object *object )
++{
++    struct visual *visual = object->visual;
++    struct object *brush;
++
++    EnterCriticalSection( &dcomp_cs );
++    visual->x = object->offset.X - object->anchor.X * object->size.X;
++    visual->y = object->offset.Y - object->anchor.Y * object->size.Y;
++    visual->relative_x = object->relative_offset.X - object->anchor.X * object->relative_size.X;
++    visual->relative_y = object->relative_offset.Y - object->anchor.Y * object->relative_size.Y;
++    visual->width = object->size.X;
++    visual->height = object->size.Y;
++    visual->relative_width = object->relative_size.X;
++    visual->relative_height = object->relative_size.Y;
++    visual->opacity = object->opacity;
++    visual->hidden = !object->visible;
++    get_visual_matrix( object, &visual->matrix );
++    if (visual->content) IUnknown_Release( visual->content );
++    visual->content = NULL;
++    if ((brush = unsafe_impl_from_brush( object->brush )) && brush->content)
++    {
++        visual->content = &brush->content->IUnknown_iface;
++        IUnknown_AddRef( visual->content );
++    }
++    LeaveCriticalSection( &dcomp_cs );
++    device_changed( object->compositor->device );
++}
++
+ static HRESULT object_query_interface( struct object *object, REFIID iid, void **out )
+ {
+     TRACE( "object %p, iid %s, out %p.\n", object, debugstr_guid( iid ), out );
+@@ -158,10 +237,22 @@ static HRESULT object_query_interface( struct object *object, REFIID iid, void *
+         *out = &object->ICompositionColorBrush_iface;
+     else if (is_visual( object ) && IsEqualGUID( iid, &IID_IVisual ))
+         *out = &object->IVisual_iface;
++    else if (is_visual( object ) && IsEqualGUID( iid, &IID_IVisual2 ))
++        *out = &object->IVisual2_iface;
++    else if (is_visual( object ) && IsEqualGUID( iid, &IID_IVisual3 ))
++        *out = &object->IVisual3_iface;
++    else if (is_visual( object ) && IsEqualGUID( iid, &IID_IVisual4 ))
++        *out = &object->IVisual4_iface;
+     else if (is_visual( object ) && IsEqualGUID( iid, &IID_IContainerVisual ))
+         *out = &object->IContainerVisual_iface;
+     else if (object->type == OBJECT_SPRITE_VISUAL && IsEqualGUID( iid, &IID_ISpriteVisual ))
+         *out = &object->ISpriteVisual_iface;
++    else if (object->type == OBJECT_DESKTOP_TARGET && IsEqualGUID( iid, &IID_ICompositionTarget ))
++        *out = &object->ICompositionTarget_iface;
++    else if (object->type == OBJECT_DESKTOP_TARGET && IsEqualGUID( iid, &IID_IDesktopWindowTarget ))
++        *out = &object->IDesktopWindowTarget_iface;
++    else if (object->type == OBJECT_DESKTOP_TARGET && IsEqualGUID( iid, &IID_IDesktopWindowTargetInterop ))
++        *out = &object->IDesktopWindowTargetInterop_iface;
+     else if (IsEqualGUID( iid, &IID_IMarshal ))
+         return get_agile_marshal( (IUnknown *)&object->ICompositionObject_iface, out );
+     else
+@@ -194,6 +285,15 @@ static ULONG object_release( struct object *object )
+     if (!ref)
+     {
+         remove_children( object );
++        if (object->target)
++        {
++            IDCompositionTarget_SetRoot( object->target, NULL );
++            IDCompositionTarget_Release( object->target );
++        }
++        if (object->root) object_release( object->root );
++        if (object->visual) IDCompositionVisual_Release( get_visual( object ) );
++        if (object->content) IUnknown_Release( &object->content->IUnknown_iface );
++        if (object->transform_parent) IVisual_Release( object->transform_parent );
+         if (object->brush) ICompositionBrush_Release( object->brush );
+         if (object->clip) ICompositionClip_Release( object->clip );
+         ICompositor_Release( &object->compositor->ICompositor_iface );
+@@ -322,8 +422,20 @@ static const struct ICompositionBrushVtbl brush_vtbl =
+     OBJECT_METHODS( brush ),
+ };
+ 
++static struct object *unsafe_impl_from_brush( ICompositionBrush *iface )
++{
++    if (!iface || iface->lpVtbl != &brush_vtbl) return NULL;
++    return impl_from_ICompositionBrush( iface );
++}
++
+ DEFINE_OBJECT_INTERFACE( color_brush, ICompositionColorBrush )
+ 
++static D3DCOLORVALUE get_color_value( Color color )
++{
++    D3DCOLORVALUE value = { color.R / 255.0f, color.G / 255.0f, color.B / 255.0f, color.A / 255.0f };
++    return value;
++}
++
+ static HRESULT WINAPI color_brush_get_Color( ICompositionColorBrush *iface, Color *value )
+ {
+     struct object *object = impl_from_ICompositionColorBrush( iface );
+@@ -341,7 +453,11 @@ static HRESULT WINAPI color_brush_put_Color( ICompositionColorBrush *iface, Colo
+ 
+     TRACE( "iface %p, value %02x%02x%02x%02x.\n", iface, value.A, value.R, value.G, value.B );
+ 
++    EnterCriticalSection( &dcomp_cs );
+     object->color = value;
++    object->content->color = get_color_value( value );
++    LeaveCriticalSection( &dcomp_cs );
++    device_changed( object->compositor->device );
+     return S_OK;
+ }
+ 
+@@ -370,6 +486,7 @@ DEFINE_OBJECT_INTERFACE( visual, IVisual )
+         struct object *object = impl_from_IVisual( iface );                                        \
+         TRACE( "iface %p.\n", iface );                                                             \
+         object->member = value;                                                                    \
++        update_visual( object );                                                                   \
+         return S_OK;                                                                               \
+     }
+ 
+@@ -408,6 +525,7 @@ static HRESULT WINAPI visual_put_Clip( IVisual *iface, ICompositionClip *value )
+     if (value) ICompositionClip_AddRef( value );
+     if (object->clip) ICompositionClip_Release( object->clip );
+     object->clip = value;
++    if (value) FIXME( "Clips are not supported.\n" );
+     return S_OK;
+ }
+ 
+@@ -418,9 +536,9 @@ static HRESULT WINAPI visual_get_Parent( IVisual *iface, IContainerVisual **valu
+     TRACE( "iface %p, value %p.\n", iface, value );
+ 
+     if (!value) return E_POINTER;
+-    EnterCriticalSection( &tree_cs );
++    EnterCriticalSection( &dcomp_cs );
+     if ((*value = object->parent ? &object->parent->IContainerVisual_iface : NULL)) IContainerVisual_AddRef( *value );
+-    LeaveCriticalSection( &tree_cs );
++    LeaveCriticalSection( &dcomp_cs );
+     return S_OK;
+ }
+ 
+@@ -442,6 +560,7 @@ static HRESULT WINAPI visual_put_RotationAngleInDegrees( IVisual *iface, FLOAT v
+     TRACE( "iface %p, value %.8e.\n", iface, value );
+ 
+     object->angle = value * M_PI / 180.0f;
++    update_visual( object );
+     return S_OK;
+ }
+ 
+@@ -483,11 +602,94 @@ static const struct IVisualVtbl visual_vtbl =
+     visual_put_TransformMatrix,
+ };
+ 
++/* the properties that were added later */
++
++#undef VISUAL_PROPERTY
++#define VISUAL_PROPERTY( pfx, iface_type, name, type, member )                                     \
++    static HRESULT WINAPI pfx##_get_##name( iface_type *iface, type *value )                       \
++    {                                                                                              \
++        struct object *object = impl_from_##iface_type( iface );                                   \
++        TRACE( "iface %p, value %p.\n", iface, value );                                            \
++        if (!value) return E_POINTER;                                                              \
++        *value = object->member;                                                                   \
++        return S_OK;                                                                               \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_put_##name( iface_type *iface, type value )                        \
++    {                                                                                              \
++        struct object *object = impl_from_##iface_type( iface );                                   \
++        TRACE( "iface %p.\n", iface );                                                             \
++        object->member = value;                                                                    \
++        update_visual( object );                                                                   \
++        return S_OK;                                                                               \
++    }
++
++DEFINE_OBJECT_INTERFACE( visual2, IVisual2 )
++
++VISUAL_PROPERTY( visual2, IVisual2, RelativeOffsetAdjustment, Vector3, relative_offset )
++VISUAL_PROPERTY( visual2, IVisual2, RelativeSizeAdjustment, Vector2, relative_size )
++
++static HRESULT WINAPI visual2_get_ParentForTransform( IVisual2 *iface, IVisual **value )
++{
++    struct object *object = impl_from_IVisual2( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if ((*value = object->transform_parent)) IVisual_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI visual2_put_ParentForTransform( IVisual2 *iface, IVisual *value )
++{
++    struct object *object = impl_from_IVisual2( iface );
++
++    FIXME( "iface %p, value %p semi-stub!\n", iface, value );
++
++    if (value) IVisual_AddRef( value );
++    if (object->transform_parent) IVisual_Release( object->transform_parent );
++    object->transform_parent = value;
++    return S_OK;
++}
++
++static const struct IVisual2Vtbl visual2_vtbl =
++{
++    OBJECT_METHODS( visual2 ),
++    visual2_get_ParentForTransform,
++    visual2_put_ParentForTransform,
++    visual2_get_RelativeOffsetAdjustment,
++    visual2_put_RelativeOffsetAdjustment,
++    visual2_get_RelativeSizeAdjustment,
++    visual2_put_RelativeSizeAdjustment,
++};
++
++DEFINE_OBJECT_INTERFACE( visual3, IVisual3 )
++
++VISUAL_PROPERTY( visual3, IVisual3, IsHitTestVisible, boolean, hit_test )
++
++static const struct IVisual3Vtbl visual3_vtbl =
++{
++    OBJECT_METHODS( visual3 ),
++    visual3_get_IsHitTestVisible,
++    visual3_put_IsHitTestVisible,
++};
++
++DEFINE_OBJECT_INTERFACE( visual4, IVisual4 )
++
++VISUAL_PROPERTY( visual4, IVisual4, IsPixelSnappingEnabled, boolean, pixel_snapping )
++
++static const struct IVisual4Vtbl visual4_vtbl =
++{
++    OBJECT_METHODS( visual4 ),
++    visual4_get_IsPixelSnappingEnabled,
++    visual4_put_IsPixelSnappingEnabled,
++};
++
+ /* the object must be in no other place of the tree */
+ static HRESULT insert_child( struct object *parent, IVisual *visual, struct list *(*get_pos)( struct object *, struct object * ),
+                              IVisual *sibling )
+ {
+     struct object *child, *other = NULL, *obj;
++    struct list *below;
+     HRESULT hr = S_OK;
+ 
+     if (!visual || visual->lpVtbl != &visual_vtbl) return E_INVALIDARG;
+@@ -495,16 +697,24 @@ static HRESULT insert_child( struct object *parent, IVisual *visual, struct list
+     child = impl_from_IVisual( visual );
+     if (sibling) other = impl_from_IVisual( sibling );
+ 
+-    EnterCriticalSection( &tree_cs );
++    EnterCriticalSection( &dcomp_cs );
+     for (obj = parent; obj; obj = obj->parent) if (obj == child) hr = E_INVALIDARG;
+     if (child->parent || (other && other->parent != parent)) hr = E_INVALIDARG;
+     if (SUCCEEDED(hr))
++    {
++        below = get_pos( parent, other );
++        /* above none of them means below all of them */
++        hr = IDCompositionVisual_AddVisual( get_visual( parent ), get_visual( child ), TRUE, below == &parent->children ?
++                                            NULL : get_visual( LIST_ENTRY( below, struct object, entry ) ) );
++    }
++    if (SUCCEEDED(hr))
+     {
+         object_addref( child );
+         child->parent = parent;
+-        list_add_after( get_pos( parent, other ), &child->entry );
++        list_add_after( below, &child->entry );
+     }
+-    LeaveCriticalSection( &tree_cs );
++    LeaveCriticalSection( &dcomp_cs );
++    if (SUCCEEDED(hr)) device_changed( parent->compositor->device );
+     return hr;
+ }
+ 
+@@ -530,21 +740,23 @@ static struct list *pos_bottom( struct object *parent, struct object *other )
+ 
+ static void remove_children( struct object *object )
+ {
+-    struct object *child;
++    struct object *child = NULL;
+     struct list *entry;
+ 
+     for (;;)
+     {
+-        EnterCriticalSection( &tree_cs );
++        EnterCriticalSection( &dcomp_cs );
+         if ((entry = list_head( &object->children )))
+         {
++            child = LIST_ENTRY( entry, struct object, entry );
+             list_remove( entry );
+-            LIST_ENTRY( entry, struct object, entry )->parent = NULL;
++            child->parent = NULL;
++            IDCompositionVisual_RemoveVisual( get_visual( object ), get_visual( child ) );
+         }
+-        LeaveCriticalSection( &tree_cs );
++        LeaveCriticalSection( &dcomp_cs );
+         if (!entry) break;
+-        child = LIST_ENTRY( entry, struct object, entry );
+         object_release( child );
++        device_changed( object->compositor->device );
+     }
+ }
+ 
+@@ -609,9 +821,9 @@ static HRESULT WINAPI collection_get_Count( IVisualCollection *iface, INT32 *val
+     TRACE( "iface %p, value %p.\n", iface, value );
+ 
+     if (!value) return E_POINTER;
+-    EnterCriticalSection( &tree_cs );
++    EnterCriticalSection( &dcomp_cs );
+     *value = list_count( &object->children );
+-    LeaveCriticalSection( &tree_cs );
++    LeaveCriticalSection( &dcomp_cs );
+     return S_OK;
+ }
+ 
+@@ -653,17 +865,19 @@ static HRESULT WINAPI collection_Remove( IVisualCollection *iface, IVisual *visu
+     if (!visual || visual->lpVtbl != &visual_vtbl) return E_INVALIDARG;
+     child = impl_from_IVisual( visual );
+ 
+-    EnterCriticalSection( &tree_cs );
++    EnterCriticalSection( &dcomp_cs );
+     if (child->parent == object)
+     {
+         list_remove( &child->entry );
+         child->parent = NULL;
++        IDCompositionVisual_RemoveVisual( get_visual( object ), get_visual( child ) );
+         found = TRUE;
+     }
+-    LeaveCriticalSection( &tree_cs );
++    LeaveCriticalSection( &dcomp_cs );
+ 
+     if (!found) return E_INVALIDARG;
+     object_release( child );
++    device_changed( object->compositor->device );
+     return S_OK;
+ }
+ 
+@@ -728,6 +942,8 @@ static HRESULT WINAPI sprite_put_Brush( ISpriteVisual *iface, ICompositionBrush
+     if (value) ICompositionBrush_AddRef( value );
+     if (object->brush) ICompositionBrush_Release( object->brush );
+     object->brush = value;
++    if (value && !unsafe_impl_from_brush( value )) FIXME( "Unsupported brush %p.\n", value );
++    update_visual( object );
+     return S_OK;
+ }
+ 
+@@ -738,25 +954,140 @@ static const struct ISpriteVisualVtbl sprite_vtbl =
+     sprite_put_Brush,
+ };
+ 
++/* targets */
++
++DEFINE_OBJECT_INTERFACE( target, ICompositionTarget )
++
++static HRESULT WINAPI target_get_Root( ICompositionTarget *iface, IVisual **value )
++{
++    struct object *object = impl_from_ICompositionTarget( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &dcomp_cs );
++    if ((*value = object->root ? &object->root->IVisual_iface : NULL)) IVisual_AddRef( *value );
++    LeaveCriticalSection( &dcomp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI target_put_Root( ICompositionTarget *iface, IVisual *value )
++{
++    struct object *object = impl_from_ICompositionTarget( iface ), *root = NULL, *old;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (value && value->lpVtbl != &visual_vtbl) return E_INVALIDARG;
++    if (value) root = impl_from_IVisual( value );
++    EnterCriticalSection( &dcomp_cs );
++    if (SUCCEEDED(hr = IDCompositionTarget_SetRoot( object->target, root ? get_visual( root ) : NULL )))
++    {
++        old = object->root;
++        if ((object->root = root)) object_addref( root );
++    }
++    LeaveCriticalSection( &dcomp_cs );
++    if (SUCCEEDED(hr) && old) object_release( old );
++    return hr;
++}
++
++static const struct ICompositionTargetVtbl target_vtbl =
++{
++    OBJECT_METHODS( target ),
++    target_get_Root,
++    target_put_Root,
++};
++
++DEFINE_OBJECT_INTERFACE( window_target, IDesktopWindowTarget )
++
++static HRESULT WINAPI window_target_get_IsTopmost( IDesktopWindowTarget *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = impl_from_IDesktopWindowTarget( iface )->topmost;
++    return S_OK;
++}
++
++static const struct IDesktopWindowTargetVtbl window_target_vtbl =
++{
++    OBJECT_METHODS( window_target ),
++    window_target_get_IsTopmost,
++};
++
++static inline struct object *impl_from_IDesktopWindowTargetInterop( IDesktopWindowTargetInterop *iface )
++{
++    return CONTAINING_RECORD( iface, struct object, IDesktopWindowTargetInterop_iface );
++}
++
++static HRESULT WINAPI target_interop_QueryInterface( IDesktopWindowTargetInterop *iface, REFIID iid, void **out )
++{
++    return object_query_interface( impl_from_IDesktopWindowTargetInterop( iface ), iid, out );
++}
++
++static ULONG WINAPI target_interop_AddRef( IDesktopWindowTargetInterop *iface )
++{
++    return object_addref( impl_from_IDesktopWindowTargetInterop( iface ) );
++}
++
++static ULONG WINAPI target_interop_Release( IDesktopWindowTargetInterop *iface )
++{
++    return object_release( impl_from_IDesktopWindowTargetInterop( iface ) );
++}
++
++static HRESULT WINAPI target_interop_get_Hwnd( IDesktopWindowTargetInterop *iface, HWND *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = impl_from_IDesktopWindowTargetInterop( iface )->hwnd;
++    return S_OK;
++}
++
++static const struct IDesktopWindowTargetInteropVtbl target_interop_vtbl =
++{
++    target_interop_QueryInterface,
++    target_interop_AddRef,
++    target_interop_Release,
++    target_interop_get_Hwnd,
++};
++
+ static struct object *create_object( struct compositor *compositor, enum object_type type )
+ {
++    IDCompositionVisual *visual = NULL;
+     struct object *object;
+ 
+     if (!(object = calloc( 1, sizeof(*object) ))) return NULL;
++    object->type = type;
++    if (is_visual( object ))
++    {
++        if (FAILED(create_visual( compositor->device, NULL, &visual )))
++        {
++            free( object );
++            return NULL;
++        }
++        object->visual = unsafe_impl_from_IDCompositionVisual( visual );
++    }
+     object->ICompositionObject_iface.lpVtbl = &object_vtbl;
+     object->IClosable_iface.lpVtbl = &closable_vtbl;
+     object->ICompositionBrush_iface.lpVtbl = &brush_vtbl;
+     object->ICompositionColorBrush_iface.lpVtbl = &color_brush_vtbl;
+     object->IVisual_iface.lpVtbl = &visual_vtbl;
++    object->IVisual2_iface.lpVtbl = &visual2_vtbl;
++    object->IVisual3_iface.lpVtbl = &visual3_vtbl;
++    object->IVisual4_iface.lpVtbl = &visual4_vtbl;
+     object->IContainerVisual_iface.lpVtbl = &container_vtbl;
+     object->ISpriteVisual_iface.lpVtbl = &sprite_vtbl;
+     object->IVisualCollection_iface.lpVtbl = &collection_vtbl;
++    object->ICompositionTarget_iface.lpVtbl = &target_vtbl;
++    object->IDesktopWindowTarget_iface.lpVtbl = &window_target_vtbl;
++    object->IDesktopWindowTargetInterop_iface.lpVtbl = &target_interop_vtbl;
+     object->ref = 1;
+-    object->type = type;
+     ICompositor_AddRef( &(object->compositor = compositor)->ICompositor_iface );
+     list_init( &object->children );
+ 
+     object->visible = TRUE;
++    object->hit_test = TRUE;
+     object->opacity = 1.0f;
+     object->axis.Z = 1.0f;
+     object->scale.X = object->scale.Y = object->scale.Z = 1.0f;
+@@ -767,6 +1098,19 @@ static struct object *create_object( struct compositor *compositor, enum object_
+     return object;
+ }
+ 
++/* the visual that belongs to an object of this file */
++struct visual *get_visual_of_object( IUnknown *unk )
++{
++    const void *vtbl = unk->lpVtbl;
++
++    if (vtbl == &object_vtbl) return impl_from_ICompositionObject( (ICompositionObject *)unk )->visual;
++    if (vtbl == &visual_vtbl) return impl_from_IVisual( (IVisual *)unk )->visual;
++    if (vtbl == &visual2_vtbl) return impl_from_IVisual2( (IVisual2 *)unk )->visual;
++    if (vtbl == &container_vtbl) return impl_from_IContainerVisual( (IContainerVisual *)unk )->visual;
++    if (vtbl == &sprite_vtbl) return impl_from_ISpriteVisual( (ISpriteVisual *)unk )->visual;
++    return NULL;
++}
++
+ /* the compositor */
+ 
+ static inline struct compositor *impl_from_ICompositor( ICompositor *iface )
+@@ -787,8 +1131,12 @@ static HRESULT WINAPI compositor_QueryInterface( ICompositor *iface, REFIID iid,
+         *out = &compositor->ICompositor_iface;
+     else if (IsEqualGUID( iid, &IID_IClosable ))
+         *out = &compositor->IClosable_iface;
++    else if (IsEqualGUID( iid, &IID_ICompositorDesktopInterop ))
++        *out = &compositor->ICompositorDesktopInterop_iface;
+     else if (IsEqualGUID( iid, &IID_IMarshal ))
+         return get_agile_marshal( (IUnknown *)iface, out );
++    else if (query_device_partner( compositor->device, iid, out ))
++        return S_OK;
+     else
+     {
+         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+@@ -815,7 +1163,11 @@ static ULONG WINAPI compositor_Release( ICompositor *iface )
+ 
+     TRACE( "iface %p, ref %lu.\n", iface, ref );
+ 
+-    if (!ref) free( compositor );
++    if (!ref)
++    {
++        IDCompositionDevice_Release( &compositor->device->IDCompositionDevice_iface );
++        free( compositor );
++    }
+     return ref;
+ }
+ 
+@@ -838,6 +1190,7 @@ static HRESULT WINAPI compositor_GetTrustLevel( ICompositor *iface, TrustLevel *
+ 
+ static HRESULT WINAPI compositor_CreateColorBrushWithColor( ICompositor *iface, Color color, ICompositionColorBrush **result )
+ {
++    D3DCOLORVALUE value = get_color_value( color );
+     struct object *object;
+ 
+     TRACE( "iface %p, color %02x%02x%02x%02x, result %p.\n", iface, color.A, color.R, color.G, color.B, result );
+@@ -846,6 +1199,11 @@ static HRESULT WINAPI compositor_CreateColorBrushWithColor( ICompositor *iface,
+     *result = NULL;
+     if (!(object = create_object( impl_from_ICompositor( iface ), OBJECT_COLOR_BRUSH ))) return E_OUTOFMEMORY;
+     object->color = color;
++    if (FAILED(create_color_content( &value, &object->content )))
++    {
++        object_release( object );
++        return E_OUTOFMEMORY;
++    }
+     *result = &object->ICompositionColorBrush_iface;
+     return S_OK;
+ }
+@@ -1092,7 +1450,68 @@ static const struct IClosableVtbl compositor_closable_vtbl =
+     compositor_closable_Close,
+ };
+ 
+-/* What the system can do. Nothing is drawn yet, so programs should not count on effects. */
++/* for programs with windows of their own */
++
++static inline struct compositor *compositor_from_ICompositorDesktopInterop( ICompositorDesktopInterop *iface )
++{
++    return CONTAINING_RECORD( iface, struct compositor, ICompositorDesktopInterop_iface );
++}
++
++static HRESULT WINAPI desktop_interop_QueryInterface( ICompositorDesktopInterop *iface, REFIID iid, void **out )
++{
++    return compositor_QueryInterface( &compositor_from_ICompositorDesktopInterop( iface )->ICompositor_iface, iid, out );
++}
++
++static ULONG WINAPI desktop_interop_AddRef( ICompositorDesktopInterop *iface )
++{
++    return compositor_AddRef( &compositor_from_ICompositorDesktopInterop( iface )->ICompositor_iface );
++}
++
++static ULONG WINAPI desktop_interop_Release( ICompositorDesktopInterop *iface )
++{
++    return compositor_Release( &compositor_from_ICompositorDesktopInterop( iface )->ICompositor_iface );
++}
++
++static HRESULT WINAPI desktop_interop_CreateDesktopWindowTarget( ICompositorDesktopInterop *iface, HWND hwnd, BOOL topmost,
++                                                                 IDesktopWindowTarget **result )
++{
++    struct compositor *compositor = compositor_from_ICompositorDesktopInterop( iface );
++    struct object *object;
++    HRESULT hr;
++
++    TRACE( "iface %p, hwnd %p, topmost %d, result %p.\n", iface, hwnd, topmost, result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (!(object = create_object( compositor, OBJECT_DESKTOP_TARGET ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = IDCompositionDevice_CreateTargetForHwnd( &compositor->device->IDCompositionDevice_iface, hwnd,
++                                                             topmost, &object->target )))
++    {
++        object_release( object );
++        return hr;
++    }
++    object->hwnd = hwnd;
++    object->topmost = !!topmost;
++    *result = &object->IDesktopWindowTarget_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI desktop_interop_EnsureOnThread( ICompositorDesktopInterop *iface, DWORD thread )
++{
++    TRACE( "iface %p, thread %#lx.\n", iface, thread );
++    return S_OK;
++}
++
++static const struct ICompositorDesktopInteropVtbl desktop_interop_vtbl =
++{
++    desktop_interop_QueryInterface,
++    desktop_interop_AddRef,
++    desktop_interop_Release,
++    desktop_interop_CreateDesktopWindowTarget,
++    desktop_interop_EnsureOnThread,
++};
++
++/* What the system can do. There are no effects, so programs should not count on them. */
+ 
+ static HRESULT WINAPI capabilities_QueryInterface( ICompositionCapabilities *iface, REFIID iid, void **out )
+ {
+@@ -1281,6 +1700,7 @@ static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLev
+ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+ {
+     struct compositor *compositor;
++    HRESULT hr;
+ 
+     TRACE( "iface %p, instance %p.\n", iface, instance );
+ 
+@@ -1290,7 +1710,13 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
+     if (!(compositor = calloc( 1, sizeof(*compositor) ))) return E_OUTOFMEMORY;
+     compositor->ICompositor_iface.lpVtbl = &compositor_vtbl;
+     compositor->IClosable_iface.lpVtbl = &compositor_closable_vtbl;
++    compositor->ICompositorDesktopInterop_iface.lpVtbl = &desktop_interop_vtbl;
+     compositor->ref = 1;
++    if (FAILED(hr = create_implicit_device( &compositor->device )))
++    {
++        free( compositor );
++        return hr;
++    }
+ 
+     *instance = (IInspectable *)&compositor->ICompositor_iface;
+     TRACE( "created Compositor %p.\n", *instance );
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 66c10d4..f41d8c9 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -25,6 +25,7 @@
+ #include "wingdi.h"
+ #include "winuser.h"
+ #include "objidl.h"
++#include "d3d11.h"
+ #include "dxgi1_2.h"
+ #include "dcomp.h"
+ #include "wine/debug.h"
+@@ -63,6 +64,8 @@ struct device
+     HANDLE commit_event;      /* set after each commit */
+     UINT batch;               /* number of the next commit */
+     struct list changed_surfaces; /* that the next commit has to update */
++    TP_TIMER *commit_timer;   /* of devices that commit changes by themselves */
++    LONG commit_pending;
+ };
+ 
+ /* connects visuals and targets that were created for the same handle */
+@@ -86,6 +89,9 @@ struct target
+     struct shared *shared;    /* or how visuals find it */
+     BOOL topmost;
+     BOOL uses_shared;         /* the last commit found visuals that show other targets */
++    struct backdrop *backdrops;   /* what contents of windows above this one are mixed with, */
++    UINT backdrop_count;          /* from the bottom to the top */
++    UINT backdrop_capacity;
+     struct visual *root;
+ };
+ 
+@@ -112,8 +118,25 @@ struct visual
+     IDCompositionClip *clip;
+     IDCompositionEffect *effect;
+     IUnknown *content;
++    IDXGISwapChain1 *color_swapchain;       /* shows content of a single colour, which is now */
++    D3DCOLORVALUE color;                    /* this one */
+ };
+ 
++/* content of a single colour */
++struct color_content
++{
++    IUnknown IUnknown_iface;
++    LONG ref;
++    D3DCOLORVALUE color;      /* alpha is not premultiplied */
++    BOOL has_rect;            /* it fills the whole visual otherwise */
++    D2D_RECT_F rect;
++    D2D_MATRIX_3X2_F matrix;
++};
++
++extern HRESULT create_device( IUnknown *rendering_device, REFIID iid, void **out );
++extern HRESULT create_implicit_device( struct device **out );
++extern void device_changed( struct device *device );
++
+ extern HRESULT create_visual( struct device *device, HANDLE handle, IDCompositionVisual **out );
+ extern HRESULT create_shared_handle( HANDLE *handle );
+ extern HRESULT create_shared_target( struct device *device, HANDLE handle, IDCompositionTarget **out );
+@@ -128,12 +151,18 @@ extern HRESULT create_surface_factory( struct device *device, IUnknown *renderin
+ extern BOOL is_surface( IUnknown *unk );
+ extern IUnknown *get_surface_swapchain( IUnknown *unk );
+ extern void commit_surfaces( struct device *device );
++extern HRESULT create_swapchain( ID3D11Device *d3d_device, UINT width, UINT height, DXGI_FORMAT format,
++                                 DXGI_ALPHA_MODE alpha_mode, IDXGISwapChain1 **swapchain );
++extern HRESULT show_color( struct visual *visual, const D3DCOLORVALUE *color );
+ 
+ extern void init_device_partner( struct device *device );
+ extern void init_target_partner( struct target *target );
+ extern BOOL query_device_partner( struct device *device, REFIID iid, void **out );
+ extern BOOL query_visual_partner( struct visual *visual, REFIID iid, void **out );
+-extern BOOL is_color_content( IUnknown *content );
++
++extern HRESULT create_color_content( const D3DCOLORVALUE *color, struct color_content **out );
++extern struct color_content *get_color_content( IUnknown *content );
++extern struct visual *get_visual_of_object( IUnknown *object );
+ 
+ extern HRESULT create_transform( enum transform_type type, IDCompositionTransform **children, UINT count, void **out );
+ extern HRESULT create_rectangle_clip( IDCompositionRectangleClip **out );
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 29e5618..384fe72 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -56,13 +56,33 @@ struct content
+ {
+     struct list entry;
+     struct target *target;
+-    IUnknown *swapchain;
++    IDXGISwapChain1 *swapchain;
+     HWND window;
+     BOOL used;
++    BOOL needs_backdrop;      /* there is nothing to mix the contents with in its own window */
++    RECT rect;                /* visible part of the target */
++    D3DCOLORVALUE background; /* that the contents are mixed with */
+     struct d3dkmt_composition_wine params;
+ };
+ 
++/* a part of a target that has a single colour, apart from what may be drawn on top of it */
++struct backdrop
++{
++    RECT rect;
++    BOOL valid;               /* FALSE if the colour is not known */
++    D3DCOLORVALUE color;
++};
++
++/* a colour that a swap chain is going to be mixed with */
++struct background
++{
++    struct list entry;
++    IDXGISwapChain1 *swapchain;
++    D3DCOLORVALUE color;
++};
++
+ static struct list global_targets = LIST_INIT( global_targets );
++static struct list global_backgrounds = LIST_INIT( global_backgrounds );
+ static struct list global_contents = LIST_INIT( global_contents );
+ static struct list global_shared = LIST_INIT( global_shared );
+ 
+@@ -91,7 +111,7 @@ static void hide_content( struct content *content )
+ 
+     set_composition( content->window, &params );
+     list_remove( &content->entry );
+-    IUnknown_Release( content->swapchain );
++    IDXGISwapChain1_Release( content->swapchain );
+     free( content );
+ }
+ 
+@@ -107,15 +127,34 @@ static HWND get_content_window( IUnknown *unk )
+     return UlongToHandle( window );
+ }
+ 
++/* what is drawn for a target, from the bottom to the top */
++struct item
++{
++    struct visual *visual;
++    IUnknown *content;
++    IDXGISwapChain1 *swapchain;     /* NULL for a single colour */
++    HWND window;
++    D3DCOLORVALUE color;
++    BOOL blend;                     /* the swap chain has premultiplied alpha */
++    BOOL visible;
++    RECT rect;                      /* visible part of the target */
++    struct d3dkmt_composition_wine params;
++};
++
+ struct draw_state
+ {
+     struct target *target;
+     D2D_MATRIX_3X2_F matrix;
+     D2D_RECT_F clip;
++    RECT client;            /* visible part of the target */
+     float width, height;    /* size of the parent */
++    float opacity;
+     UINT order;
+ };
+ 
++static struct item *items;
++static UINT item_count, item_capacity;
++
+ static LONG round_coord( float value )
+ {
+     if (value <= -NO_CLIP) return -NO_CLIP;
+@@ -123,40 +162,241 @@ static LONG round_coord( float value )
+     return floorf( value + 0.5f );
+ }
+ 
+-static void show_content( const struct draw_state *state, IUnknown *unk )
++static struct item *add_item( const struct draw_state *state, struct visual *visual, const D2D_MATRIX_3X2_F *m,
++                              float width, float height )
+ {
+-    const D2D_MATRIX_3X2_F *m = &state->matrix;
+-    struct d3dkmt_composition_wine params = {0};
+-    struct content *content;
+-    BOOL found = FALSE;
++    struct item *item;
++    D2D_RECT_F rect;
++
++    if (item_count == item_capacity)
++    {
++        UINT capacity = max( 16, item_capacity * 2 );
++        if (!(item = realloc( items, capacity * sizeof(*items) ))) return NULL;
++        items = item;
++        item_capacity = capacity;
++    }
++
++    if (fabsf( m->_12 ) > 0.0001f || fabsf( m->_21 ) > 0.0001f || m->_11 < 0.0f || m->_22 < 0.0f)
++        FIXME( "Rotated contents are not supported.\n" );
++
++    item = &items[item_count++];
++    memset( item, 0, sizeof(*item) );
++    item->visual = visual;
++    item->visible = TRUE;
++    item->params.target = HandleToUlong( state->target->hwnd );
++    item->params.x = round_coord( m->_31 );
++    item->params.y = round_coord( m->_32 );
++    item->params.scale_x = fabsf( m->_11 ) * 0x10000 + 0.5f;
++    item->params.scale_y = fabsf( m->_22 ) * 0x10000 + 0.5f;
++    item->params.clip.left = round_coord( state->clip.left );
++    item->params.clip.top = round_coord( state->clip.top );
++    item->params.clip.right = max( item->params.clip.left, round_coord( state->clip.right ) );
++    item->params.clip.bottom = max( item->params.clip.top, round_coord( state->clip.bottom ) );
++    item->params.order = state->order + (state->target->topmost ? 0x10000 : 0);
++    item->params.topmost = state->target->topmost;
++
++    rect.left = max( m->_31, state->clip.left );
++    rect.top = max( m->_32, state->clip.top );
++    rect.right = min( m->_31 + width * fabsf( m->_11 ), state->clip.right );
++    rect.bottom = min( m->_32 + height * fabsf( m->_22 ), state->clip.bottom );
++    SetRect( &item->rect, round_coord( rect.left ), round_coord( rect.top ),
++             round_coord( rect.right ), round_coord( rect.bottom ) );
++    IntersectRect( &item->rect, &item->rect, &state->client );
++    return item;
++}
++
++static void add_color( const struct draw_state *state, struct visual *visual, const struct color_content *content )
++{
++    D2D_RECT_F rect = { 0.0f, 0.0f, state->width, state->height };
++    D2D_MATRIX_3X2_F matrix, m = state->matrix;
++    struct item *item;
++
++    if (content->has_rect)
++    {
++        rect = content->rect;
++        matrix_multiply( &m, &content->matrix, &state->matrix );
++    }
++
++    /* the swap chain has only a single pixel */
++    matrix._11 = rect.right - rect.left;
++    matrix._12 = matrix._21 = 0.0f;
++    matrix._22 = rect.bottom - rect.top;
++    matrix._31 = rect.left;
++    matrix._32 = rect.top;
++    if (matrix._11 <= 0.0f || matrix._22 <= 0.0f || content->color.a * state->opacity <= 0.0f) return;
++    matrix_multiply( &m, &matrix, &m );
++
++    if (!(item = add_item( state, visual, &m, 1.0f, 1.0f ))) return;
++    item->color = content->color;
++    item->color.a *= state->opacity;
++}
++
++static void add_content( const struct draw_state *state, struct visual *visual )
++{
++    IUnknown *unk = visual->content;
++    IDXGISwapChain1 *swapchain;
++    DXGI_SWAP_CHAIN_DESC1 desc;
++    struct color_content *color;
++    struct item *item;
+     HWND window;
+ 
+-    if (is_color_content( unk ))
++    if ((color = get_color_content( unk )))
+     {
+-        FIXME( "Contents of a single colour are not drawn.\n" );
++        add_color( state, visual, color );
+         return;
+     }
+     if (is_surface( unk ) && !(unk = get_surface_swapchain( unk ))) return;  /* nothing drawn yet */
+-    if (!(window = get_content_window( unk )))
++    if (!(window = get_content_window( unk )) ||
++        FAILED(IUnknown_QueryInterface( unk, &IID_IDXGISwapChain1, (void **)&swapchain )))
+     {
+         FIXME( "Unsupported content %p.\n", unk );
+         return;
+     }
++    if (FAILED(IDXGISwapChain1_GetDesc1( swapchain, &desc ))) memset( &desc, 0, sizeof(desc) );
++    IDXGISwapChain1_Release( swapchain );  /* the visual has a reference */
+ 
+-    if (fabsf( m->_12 ) > 0.0001f || fabsf( m->_21 ) > 0.0001f || m->_11 < 0.0f || m->_22 < 0.0f)
+-        FIXME( "Rotated contents are not supported.\n" );
++    if (!(item = add_item( state, visual, &state->matrix, desc.Width, desc.Height ))) return;
++    item->content = visual->content;
++    item->swapchain = swapchain;
++    item->window = window;
++    item->blend = desc.AlphaMode == DXGI_ALPHA_MODE_PREMULTIPLIED;
++}
++
++static BOOL contains_rect( const RECT *outer, const RECT *inner )
++{
++    return outer->left <= inner->left && outer->top <= inner->top &&
++           outer->right >= inner->right && outer->bottom >= inner->bottom;
++}
++
++/* the colour that everything below an item has at its place, if it is only one */
++static BOOL get_background( const struct item *item, D3DCOLORVALUE *color )
++{
++    const struct item *other = item;
++
++    while (other-- > items)
++    {
++        if (!other->visible || !contains_rect( &other->rect, &item->rect )) continue;
++        if (other->swapchain) break;
++        *color = other->color;
++        return TRUE;
++    }
++    memset( color, 0, sizeof(*color) );
++    return FALSE;
++}
++
++static void add_backdrop( struct target *target, const RECT *rect, const D3DCOLORVALUE *color )
++{
++    struct backdrop *backdrop;
++
++    if (target->backdrop_count == target->backdrop_capacity)
++    {
++        UINT capacity = max( 16, target->backdrop_capacity * 2 );
++        if (!(backdrop = realloc( target->backdrops, capacity * sizeof(*backdrop) ))) return;
++        target->backdrops = backdrop;
++        target->backdrop_capacity = capacity;
++    }
++    backdrop = &target->backdrops[target->backdrop_count++];
++    backdrop->rect = *rect;
++    if ((backdrop->valid = !!color)) backdrop->color = *color;
++}
++
++/* what a window has at some place, whose coordinates are relative to another window */
++static const struct backdrop *find_window_backdrop( HWND hwnd, BOOL topmost, HWND from, POINT pt )
++{
++    struct target *target;
++    UINT i;
+ 
+-    params.target = HandleToUlong( state->target->hwnd );
+-    params.x = round_coord( m->_31 );
+-    params.y = round_coord( m->_32 );
+-    params.scale_x = fabsf( m->_11 ) * 0x10000 + 0.5f;
+-    params.scale_y = fabsf( m->_22 ) * 0x10000 + 0.5f;
+-    params.clip.left = round_coord( state->clip.left );
+-    params.clip.top = round_coord( state->clip.top );
+-    params.clip.right = max( params.clip.left, round_coord( state->clip.right ) );
+-    params.clip.bottom = max( params.clip.top, round_coord( state->clip.bottom ) );
+-    params.order = state->order + (state->target->topmost ? 0x10000 : 0);
+-    params.topmost = state->target->topmost;
++    MapWindowPoints( from, hwnd, &pt, 1 );
++    LIST_FOR_EACH_ENTRY( target, &global_targets, struct target, global_entry )
++    {
++        if (target->hwnd != hwnd || target->topmost != topmost) continue;
++        for (i = target->backdrop_count; i; i--)
++            if (PtInRect( &target->backdrops[i - 1].rect, pt )) return &target->backdrops[i - 1];
++    }
++    return NULL;
++}
++
++/* the same for a window and its children */
++static const struct backdrop *find_tree_backdrop( HWND hwnd, HWND from, POINT pt )
++{
++    const struct backdrop *ret;
++    HWND child;
++
++    if (!IsWindowVisible( hwnd )) return NULL;
++    if ((ret = find_window_backdrop( hwnd, TRUE, from, pt ))) return ret;
++    for (child = GetWindow( hwnd, GW_CHILD ); child; child = GetWindow( child, GW_HWNDNEXT ))
++        if ((ret = find_tree_backdrop( child, from, pt ))) return ret;
++    return find_window_backdrop( hwnd, FALSE, from, pt );
++}
++
++/* the contents of the windows below a target */
++static const struct backdrop *find_backdrop( const struct target *target, const RECT *rect )
++{
++    POINT pt = { (rect->left + rect->right) / 2, (rect->top + rect->bottom) / 2 };
++    HWND hwnd = target->hwnd, window;
++    const struct backdrop *ret;
++
++    if (target->topmost)
++    {
++        for (window = GetWindow( hwnd, GW_CHILD ); window; window = GetWindow( window, GW_HWNDNEXT ))
++            if ((ret = find_tree_backdrop( window, target->hwnd, pt ))) return ret;
++        if ((ret = find_window_backdrop( hwnd, FALSE, target->hwnd, pt ))) return ret;
++    }
++    while (GetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD)
++    {
++        for (window = GetWindow( hwnd, GW_HWNDNEXT ); window; window = GetWindow( window, GW_HWNDNEXT ))
++            if ((ret = find_tree_backdrop( window, target->hwnd, pt ))) return ret;
++        if (!(hwnd = GetAncestor( hwnd, GA_PARENT ))) break;
++        if ((ret = find_window_backdrop( hwnd, FALSE, target->hwnd, pt ))) return ret;
++    }
++    return NULL;
++}
++
++static void set_background( struct content *content, const D3DCOLORVALUE *color )
++{
++    struct background *background;
++
++    if (!memcmp( &content->background, color, sizeof(*color) )) return;
++    if (!(background = malloc( sizeof(*background) ))) return;
++    content->background = *color;
++    background->color = *color;
++    background->swapchain = content->swapchain;
++    IDXGISwapChain1_AddRef( background->swapchain );
++    list_add_tail( &global_backgrounds, &background->entry );
++}
++
++/* This draws what the swap chains show again. It uses the device of the program, which may be locked by a thread
++ * that is going to commit something, so dcomp_cs must not be held. */
++static void apply_backgrounds(void)
++{
++    static BOOL busy;
++    struct background *background;
++    struct list *entry;
++
++    EnterCriticalSection( &dcomp_cs );
++    if (!busy) /* otherwise the other thread applies them, in the right order */
++    {
++        busy = TRUE;
++        while ((entry = list_head( &global_backgrounds )))
++        {
++            list_remove( entry );
++            LeaveCriticalSection( &dcomp_cs );
++            background = LIST_ENTRY( entry, struct background, entry );
++            IDXGISwapChain1_SetBackgroundColor( background->swapchain, (const DXGI_RGBA *)&background->color );
++            IDXGISwapChain1_Release( background->swapchain );
++            free( background );
++            EnterCriticalSection( &dcomp_cs );
++        }
++        busy = FALSE;
++    }
++    LeaveCriticalSection( &dcomp_cs );
++}
++
++static void show_window( struct target *target, IDXGISwapChain1 *swapchain, HWND window, const RECT *rect,
++                         const struct d3dkmt_composition_wine *params, const D3DCOLORVALUE *background )
++{
++    struct content *content;
++    BOOL found = FALSE;
+ 
+     LIST_FOR_EACH_ENTRY( content, &global_contents, struct content, entry )
+         if ((found = content->window == window)) break;
+@@ -165,15 +405,71 @@ static void show_content( const struct draw_state *state, IUnknown *unk )
+     {
+         if (!(content = calloc( 1, sizeof(*content) ))) return;
+         content->window = window;
+-        content->swapchain = unk;
+-        IUnknown_AddRef( unk );
++        content->swapchain = swapchain;
++        IDXGISwapChain1_AddRef( swapchain );
+         list_add_tail( &global_contents, &content->entry );
+     }
+     content->used = TRUE;
+-    content->target = state->target;
+-    if (found && !memcmp( &content->params, &params, sizeof(params) )) return;
+-    content->params = params;
+-    set_composition( window, &params );
++    content->target = target;
++    content->rect = *rect;
++    if (!(content->needs_backdrop = !background)) set_background( content, background );
++    if (found && !memcmp( &content->params, params, sizeof(*params) )) return;
++    content->params = *params;
++    set_composition( window, &content->params );
++}
++
++/* Every swap chain has a window of its own, and windows are opaque. So whatever is translucent
++ * can only be shown where there is a single colour below it, that it is mixed with. */
++static void show_items( struct target *target )
++{
++    static const D3DCOLORVALUE black;
++    D3DCOLORVALUE background;
++    struct item *item, *other, *end = items + item_count;
++    HWND window;
++    BOOL found;
++
++    target->backdrop_count = 0;
++
++    for (item = items; item != end; item++)
++    {
++        if (item->swapchain || item->color.a >= 1.0f) continue;
++        if (get_background( item, &background ))
++        {
++            item->color.r = item->color.r * item->color.a + background.r * (1.0f - item->color.a);
++            item->color.g = item->color.g * item->color.a + background.g * (1.0f - item->color.a);
++            item->color.b = item->color.b * item->color.a + background.b * (1.0f - item->color.a);
++            item->color.a = 1.0f;
++        }
++        else
++        {
++            FIXME( "Translucent colours over other contents are not drawn.\n" );
++            item->visible = FALSE;
++        }
++    }
++
++    for (item = items; item != end; item++)
++    {
++        if (!item->visible) continue;
++        if (item->swapchain)
++        {
++            if (item->blend) found = get_background( item, &background );
++            else background = black;
++            show_window( target, item->swapchain, item->window, &item->rect, &item->params,
++                         !item->blend || found ? &background : NULL );
++            if (!item->blend) add_backdrop( target, &item->rect, NULL );
++            continue;
++        }
++
++        add_backdrop( target, &item->rect, &item->color );
++
++        /* most colours are only the background of something else */
++        for (other = item + 1; other != end; other++)
++            if (other->visible && contains_rect( &other->rect, &item->rect )) break;
++        if (other != end) continue;
++        if (SUCCEEDED(show_color( item->visual, &item->color )) &&
++            (window = get_content_window( (IUnknown *)item->visual->color_swapchain )))
++            show_window( target, item->visual->color_swapchain, window, &item->rect, &item->params, &black );
++    }
+ }
+ 
+ static void intersect_clip( D2D_RECT_F *clip, const D2D_RECT_F *rect, const D2D_MATRIX_3X2_F *m )
+@@ -187,14 +483,19 @@ static void intersect_clip( D2D_RECT_F *clip, const D2D_RECT_F *rect, const D2D_
+     clip->bottom = min( clip->bottom, max( top, bottom ) );
+ }
+ 
+-static void draw_visual( struct draw_state *state, const struct visual *visual )
++static void draw_visual( struct draw_state *state, struct visual *visual )
+ {
+     struct draw_state saved = *state;
+     D2D_MATRIX_3X2_F matrix = visual->matrix;
+     struct visual *child;
+     D2D_RECT_F rect;
+ 
+-    if (visual->hidden || visual->opacity <= 0.0f || get_effect_opacity( visual->effect ) <= 0.0f) return;
++    state->opacity = saved.opacity * min( visual->opacity, 1.0f ) * get_effect_opacity( visual->effect );
++    if (visual->hidden || state->opacity <= 0.0f)
++    {
++        state->opacity = saved.opacity;
++        return;
++    }
+ 
+     if (visual->transform) get_transform_matrix( visual->transform, &matrix );
+     matrix._31 += visual->x + visual->relative_x * saved.width;
+@@ -210,7 +511,7 @@ static void draw_visual( struct draw_state *state, const struct visual *visual )
+         intersect_clip( &state->clip, &rect, &state->matrix );
+     }
+ 
+-    if (visual->content) show_content( state, visual->content );
++    if (visual->content) add_content( state, visual );
+     state->order++;
+     if (visual->shared)
+     {
+@@ -237,6 +538,7 @@ static BOOL is_target_affected( const struct target *target, const struct device
+ 
+ static void commit_device( struct device *device )
+ {
++    static const D3DCOLORVALUE black;
+     struct content *content, *next;
+     struct target *target;
+ 
+@@ -250,19 +552,32 @@ static void commit_device( struct device *device )
+             .target = target,
+             .matrix = identity,
+             .clip = { -NO_CLIP, -NO_CLIP, NO_CLIP, NO_CLIP },
++            .opacity = 1.0f,
+         };
+         RECT rect = {0};
+ 
+         if (!target->hwnd || !is_target_affected( target, device )) continue;
+         target->uses_shared = FALSE;
+         GetClientRect( target->hwnd, &rect );
++        state.client = rect;
+         state.width = rect.right;
+         state.height = rect.bottom;
++        item_count = 0;
+         if (target->root) draw_visual( &state, target->root );
++        show_items( target );
+     }
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( content, next, &global_contents, struct content, entry )
+         if (!content->used) hide_content( content );
++
++    LIST_FOR_EACH_ENTRY( content, &global_contents, struct content, entry )
++    {
++        const struct backdrop *backdrop;
++
++        if (!content->needs_backdrop) continue;
++        backdrop = find_backdrop( content->target, &content->rect );
++        set_background( content, backdrop && backdrop->valid ? &backdrop->color : &black );
++    }
+ }
+ 
+ /* shared visuals */
+@@ -395,6 +710,7 @@ static ULONG STDMETHODCALLTYPE visual_Release( IDCompositionVisual3 *iface )
+         if (visual->clip) IDCompositionClip_Release( visual->clip );
+         if (visual->effect) IDCompositionEffect_Release( visual->effect );
+         if (visual->content) IUnknown_Release( visual->content );
++        if (visual->color_swapchain) IDXGISwapChain1_Release( visual->color_swapchain );
+         if (visual->shared) release_shared( visual->shared );
+         IDCompositionDevice_Release( &visual->device->IDCompositionDevice_iface );
+         free( visual );
+@@ -520,7 +836,7 @@ static HRESULT STDMETHODCALLTYPE visual_SetContent( IDCompositionVisual3 *iface,
+ {
+     TRACE( "iface %p, content %p.\n", iface, content );
+ 
+-    if (content && !is_surface( content ) && !is_color_content( content ) && !get_content_window( content ))
++    if (content && !is_surface( content ) && !get_color_content( content ) && !get_content_window( content ))
+     {
+         FIXME( "Unsupported content %p.\n", content );
+         return E_INVALIDARG;
+@@ -862,6 +1178,7 @@ static ULONG STDMETHODCALLTYPE target_Release( IDCompositionTarget *iface )
+ 
+         if (target->root) IDCompositionVisual3_Release( &target->root->IDCompositionVisual3_iface );
+         if (target->shared) release_shared( target->shared );
++        free( target->backdrops );
+         free( target );
+         IDCompositionDevice_Release( &device->IDCompositionDevice_iface );
+     }
+@@ -900,6 +1217,7 @@ static HRESULT STDMETHODCALLTYPE target_SetRoot( IDCompositionTarget *iface, IDC
+     LeaveCriticalSection( &dcomp_cs );
+ 
+     if (old) IDCompositionVisual3_Release( &old->IDCompositionVisual3_iface );
++    device_changed( target->device );
+     return S_OK;
+ }
+ 
+@@ -991,6 +1309,7 @@ static ULONG STDMETHODCALLTYPE device_Release( IDCompositionDevice *iface )
+     {
+         if (device->rendering_device) IUnknown_Release( device->rendering_device );
+         if (device->commit_event) CloseHandle( device->commit_event );
++        if (device->commit_timer) CloseThreadpoolTimer( device->commit_timer );
+         free( device );
+     }
+     return ref;
+@@ -1008,6 +1327,7 @@ static HRESULT STDMETHODCALLTYPE device_Commit( IDCompositionDevice *iface )
+     device->batch++;
+     if (device->commit_event) SetEvent( device->commit_event );
+     LeaveCriticalSection( &dcomp_cs );
++    apply_backgrounds();
+     return S_OK;
+ }
+ 
+@@ -1468,7 +1788,7 @@ static const IDCompositionDesktopDeviceVtbl desktop_device_vtbl =
+     desktop_device_CreateSurfaceFromHwnd,
+ };
+ 
+-static HRESULT create_device( IUnknown *rendering_device, REFIID iid, void **out )
++HRESULT create_device( IUnknown *rendering_device, REFIID iid, void **out )
+ {
+     struct device *device;
+     HRESULT hr;
+@@ -1490,6 +1810,44 @@ static HRESULT create_device( IUnknown *rendering_device, REFIID iid, void **out
+     return hr;
+ }
+ 
++/* Windows.UI.Composition has no commits, changes appear soon after they were made */
++
++static void CALLBACK commit_timer_proc( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
++{
++    struct device *device = context;
++
++    InterlockedExchange( &device->commit_pending, 0 );
++    IDCompositionDevice_Commit( &device->IDCompositionDevice_iface );
++    IDCompositionDevice_Release( &device->IDCompositionDevice_iface );
++}
++
++void device_changed( struct device *device )
++{
++    LARGE_INTEGER due = {.QuadPart = -20000};  /* what is changed together should appear together */
++    FILETIME time = { due.LowPart, due.HighPart };
++
++    if (!device->commit_timer || InterlockedExchange( &device->commit_pending, 1 )) return;
++    IDCompositionDevice_AddRef( &device->IDCompositionDevice_iface );
++    SetThreadpoolTimer( device->commit_timer, &time, 0, 0 );
++}
++
++HRESULT create_implicit_device( struct device **out )
++{
++    IDCompositionDevice *iface;
++    HRESULT hr;
++
++    *out = NULL;
++    if (FAILED(hr = create_device( NULL, &IID_IDCompositionDevice, (void **)&iface ))) return hr;
++    if (!(impl_from_IDCompositionDevice( iface )->commit_timer =
++          CreateThreadpoolTimer( commit_timer_proc, impl_from_IDCompositionDevice( iface ), NULL )))
++    {
++        IDCompositionDevice_Release( iface );
++        return HRESULT_FROM_WIN32( GetLastError() );
++    }
++    *out = impl_from_IDCompositionDevice( iface );
++    return S_OK;
++}
++
+ HRESULT WINAPI DCompositionCreateDevice( IDXGIDevice *dxgi_device, REFIID iid, void **device )
+ {
+     TRACE( "%p, %s, %p.\n", dxgi_device, debugstr_guid( iid ), device );
+diff --git a/dlls/dcomp/partner.c b/dlls/dcomp/partner.c
+index 0808aef..c59846f 100644
+--- a/dlls/dcomp/partner.c
++++ b/dlls/dcomp/partner.c
+@@ -157,8 +157,13 @@ static HRESULT STDMETHODCALLTYPE root_GetRoot( struct partner *iface, IDComposit
+ 
+ static HRESULT STDMETHODCALLTYPE root_SetRoot( struct partner *iface, IDCompositionVisual *root )
+ {
++    struct visual *visual;
++
+     TRACE( "iface %p, root %p.\n", iface, root );
+ 
++    /* visuals of the system's compositor have other interfaces */
++    if (root && (visual = get_visual_of_object( (IUnknown *)root )))
++        root = (IDCompositionVisual *)&visual->IDCompositionVisual3_iface;
+     return IDCompositionTarget_SetRoot( &impl_from_root( iface )->IDCompositionTarget_iface, root );
+ }
+ 
+@@ -258,13 +263,6 @@ static const void *const open_vtbl[56] =
+ 
+ /* contents */
+ 
+-struct color_content
+-{
+-    IUnknown IUnknown_iface;
+-    LONG ref;
+-    D3DCOLORVALUE color;
+-};
+-
+ static HRESULT STDMETHODCALLTYPE color_content_QueryInterface( IUnknown *iface, REFIID iid, void **out )
+ {
+     TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+@@ -305,24 +303,41 @@ static const IUnknownVtbl color_content_vtbl =
+     color_content_Release,
+ };
+ 
+-BOOL is_color_content( IUnknown *content )
++struct color_content *get_color_content( IUnknown *content )
+ {
+-    return content->lpVtbl == &color_content_vtbl;
++    if (content->lpVtbl != &color_content_vtbl) return NULL;
++    return CONTAINING_RECORD( content, struct color_content, IUnknown_iface );
++}
++
++HRESULT create_color_content( const D3DCOLORVALUE *color, struct color_content **out )
++{
++    struct color_content *content;
++
++    *out = NULL;
++    if (!(content = calloc( 1, sizeof(*content) ))) return E_OUTOFMEMORY;
++    content->IUnknown_iface.lpVtbl = &color_content_vtbl;
++    content->ref = 1;
++    content->color = *color;
++    *out = content;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE content_CreateColorContent( struct partner *iface, const D2D_RECT_F *rect,
+         const D2D_MATRIX_3X2_F *matrix, float opacity, UINT unknown1, UINT unknown2, UINT unknown3,
+         const D3DCOLORVALUE *color, IUnknown **out )
+ {
++    static const D2D_MATRIX_3X2_F identity = {{{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }}};
+     struct color_content *content;
++    HRESULT hr;
+ 
+     FIXME( "iface %p, rect %p, matrix %p, opacity %f, unknown %u, %u, %u, color %p, out %p: semi-stub.\n",
+            iface, rect, matrix, opacity, unknown1, unknown2, unknown3, color, out );
+ 
+     *out = NULL;
+-    if (!(content = calloc( 1, sizeof(*content) ))) return E_OUTOFMEMORY;
+-    content->IUnknown_iface.lpVtbl = &color_content_vtbl;
+-    content->ref = 1;
++    if (FAILED(hr = create_color_content( color, &content ))) return hr;
++    content->color.a *= opacity;
++    if ((content->has_rect = !!rect)) content->rect = *rect;
++    content->matrix = matrix ? *matrix : identity;
+     *out = &content->IUnknown_iface;
+     return S_OK;
+ }
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index ac4c75c..eaff316 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -27,7 +27,7 @@
+ #define COBJMACROS
+ #include "initguid.h"
+ #include "dcomp_private.h"
+-#include "d3d11.h"
++#include "d3d11_4.h"
+ #include "d2d1_3.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
+@@ -258,7 +258,6 @@ static HRESULT STDMETHODCALLTYPE surface_EndDraw( IDCompositionVirtualSurface *i
+     TRACE( "iface %p.\n", iface );
+ 
+     if (!surface->drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED;
+-    surface->drawing = FALSE;
+ 
+     if (surface->d2d_context)
+     {
+@@ -269,6 +268,7 @@ static HRESULT STDMETHODCALLTYPE surface_EndDraw( IDCompositionVirtualSurface *i
+     }
+ 
+     set_changed( surface );
++    surface->drawing = FALSE;
+     return hr;
+ }
+ 
+@@ -341,6 +341,21 @@ static const IDCompositionVirtualSurfaceVtbl surface_vtbl =
+     surface_Trim,
+ };
+ 
++/* other threads than those of the program use the device too */
++static void protect_d3d_device( ID3D11Device *device )
++{
++    ID3D11DeviceContext *context;
++    ID3D11Multithread *multithread;
++
++    ID3D11Device_GetImmediateContext( device, &context );
++    if (SUCCEEDED(ID3D11DeviceContext_QueryInterface( context, &IID_ID3D11Multithread, (void **)&multithread )))
++    {
++        ID3D11Multithread_SetMultithreadProtected( multithread, TRUE );
++        ID3D11Multithread_Release( multithread );
++    }
++    ID3D11DeviceContext_Release( context );
++}
++
+ static HRESULT get_d3d_device( IUnknown *rendering_device, ID3D11Device **d3d_device, ID2D1Device **d2d_device )
+ {
+     ID2D1Device2 *d2d_device2;
+@@ -389,6 +404,7 @@ HRESULT create_surface( struct device *device, IUnknown *rendering_device, BOOL
+         free( surface );
+         return hr;
+     }
++    protect_d3d_device( surface->d3d_device );
+     surface->IDCompositionVirtualSurface_iface.lpVtbl = &surface_vtbl;
+     surface->ref = 1;
+     surface->virtual = virtual;
+@@ -421,7 +437,8 @@ IUnknown *get_surface_swapchain( IUnknown *unk )
+     return (IUnknown *)unsafe_impl_from_IUnknown( unk )->swapchain;
+ }
+ 
+-static HRESULT create_swapchain( struct surface *surface )
++HRESULT create_swapchain( ID3D11Device *d3d_device, UINT width, UINT height, DXGI_FORMAT format,
++                          DXGI_ALPHA_MODE alpha_mode, IDXGISwapChain1 **swapchain )
+ {
+     DXGI_SWAP_CHAIN_DESC1 desc = {0};
+     IDXGIFactory2 *factory;
+@@ -429,7 +446,7 @@ static HRESULT create_swapchain( struct surface *surface )
+     IDXGIDevice *device;
+     HRESULT hr;
+ 
+-    if (FAILED(hr = ID3D11Device_QueryInterface( surface->d3d_device, &IID_IDXGIDevice, (void **)&device ))) return hr;
++    if (FAILED(hr = ID3D11Device_QueryInterface( d3d_device, &IID_IDXGIDevice, (void **)&device ))) return hr;
+     hr = IDXGIDevice_GetAdapter( device, &adapter );
+     IDXGIDevice_Release( device );
+     if (FAILED(hr)) return hr;
+@@ -437,17 +454,16 @@ static HRESULT create_swapchain( struct surface *surface )
+     IDXGIAdapter_Release( adapter );
+     if (FAILED(hr)) return hr;
+ 
+-    desc.Width = surface->texture_width;
+-    desc.Height = surface->texture_height;
+-    desc.Format = surface->format;
++    desc.Width = width;
++    desc.Height = height;
++    desc.Format = format;
+     desc.SampleDesc.Count = 1;
+     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+     desc.BufferCount = 2;
+     desc.Scaling = DXGI_SCALING_STRETCH;
+     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+-    desc.AlphaMode = surface->alpha_mode;
+-    hr = IDXGIFactory2_CreateSwapChainForComposition( factory, (IUnknown *)surface->d3d_device, &desc, NULL,
+-                                                      &surface->swapchain );
++    desc.AlphaMode = alpha_mode;
++    hr = IDXGIFactory2_CreateSwapChainForComposition( factory, (IUnknown *)d3d_device, &desc, NULL, swapchain );
+     IDXGIFactory2_Release( factory );
+     return hr;
+ }
+@@ -459,7 +475,10 @@ static HRESULT present_surface( struct surface *surface )
+     ID3D11Texture2D *buffer;
+     HRESULT hr;
+ 
+-    if (!surface->swapchain && FAILED(hr = create_swapchain( surface ))) return hr;
++    if (!surface->swapchain &&
++        FAILED(hr = create_swapchain( surface->d3d_device, surface->texture_width, surface->texture_height,
++                                      surface->format, surface->alpha_mode, &surface->swapchain )))
++        return hr;
+ 
+     IDXGISwapChain1_GetDesc1( surface->swapchain, &desc );
+     if ((desc.Width != surface->texture_width || desc.Height != surface->texture_height) &&
+@@ -500,6 +519,63 @@ void commit_surfaces( struct device *device )
+     }
+ }
+ 
++/* contents of a single colour are swap chains with a single pixel */
++
++static ID3D11Device *get_color_device(void)
++{
++    HRESULT (WINAPI *pD3D11CreateDevice)( IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *,
++                                          UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext ** );
++    static ID3D11Device *color_device;
++    static BOOL failed;
++    HMODULE module;
++    HRESULT hr;
++
++    if (color_device || failed) return color_device;
++    if (!(module = LoadLibraryW( L"d3d11.dll" )) ||
++        !(pD3D11CreateDevice = (void *)GetProcAddress( module, "D3D11CreateDevice" )))
++        hr = E_NOTIMPL;
++    else
++        hr = pD3D11CreateDevice( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
++                                 D3D11_SDK_VERSION, &color_device, NULL, NULL );
++    if (FAILED(hr))
++    {
++        WARN( "Failed to create a device, hr %#lx.\n", hr );
++        failed = TRUE;
++    }
++    return color_device;
++}
++
++/* dcomp_cs is held */
++HRESULT show_color( struct visual *visual, const D3DCOLORVALUE *color )
++{
++    float rgba[4] = { color->r, color->g, color->b, 1.0f };
++    ID3D11RenderTargetView *view;
++    ID3D11DeviceContext *context;
++    ID3D11Texture2D *buffer;
++    ID3D11Device *device;
++    HRESULT hr;
++
++    if (visual->color_swapchain && !memcmp( &visual->color, color, sizeof(*color) )) return S_OK;
++    if (!(device = get_color_device())) return E_FAIL;
++    if (!visual->color_swapchain &&
++        FAILED(hr = create_swapchain( device, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE,
++                                      &visual->color_swapchain )))
++        return hr;
++
++    if (FAILED(hr = IDXGISwapChain1_GetBuffer( visual->color_swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer )))
++        return hr;
++    hr = ID3D11Device_CreateRenderTargetView( device, (ID3D11Resource *)buffer, NULL, &view );
++    ID3D11Texture2D_Release( buffer );
++    if (FAILED(hr)) return hr;
++
++    ID3D11Device_GetImmediateContext( device, &context );
++    ID3D11DeviceContext_ClearRenderTargetView( context, view, rgba );
++    ID3D11DeviceContext_Release( context );
++    ID3D11RenderTargetView_Release( view );
++    visual->color = *color;
++    return IDXGISwapChain1_Present( visual->color_swapchain, 0, 0 );
++}
++
+ /* factories for surfaces of another rendering device */
+ 
+ static struct surface_factory *impl_from_IDCompositionSurfaceFactory( IDCompositionSurfaceFactory *iface )
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index ca9e3bb..048d25a 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -330,14 +330,67 @@ static void get_composition_rects( struct composition *composition, RECT *src, R
+     *clip = map_dpi_rect( *clip, dpi_from, dpi );
+ }
+ 
+-/* get a device context for the part of a window that shows the contents of a visual */
+-static HDC get_composition_dc( HWND target, BOOL topmost )
++/* whether a window is in front of another one, neither of them being an ancestor of the other */
++static BOOL is_window_above( HWND hwnd, HWND other, HWND toplevel )
++{
++    HWND parent, child, other_child;
++
++    for (other_child = other; other_child && other_child != toplevel; other_child = parent)
++    {
++        if (!(parent = NtUserGetAncestor( other_child, GA_PARENT ))) break;
++        for (child = hwnd; child && child != toplevel; child = NtUserGetAncestor( child, GA_PARENT ))
++        {
++            if (child == other_child) return FALSE;
++            if (NtUserGetAncestor( child, GA_PARENT ) != parent) continue;
++            while ((other_child = NtUserGetWindowRelative( other_child, GW_HWNDPREV )))
++                if (other_child == child) return TRUE;
++            return FALSE;
++        }
++    }
++    return FALSE;
++}
++
++/* Get the region of the screen that contents of windows above some other cover. Those windows can be
++ * transparent elsewhere, and need not be clipped by the style of the window below them.
++ * surfaces_lock must be held */
++static HRGN get_region_above( HWND target )
++{
++    HWND toplevel = NtUserGetAncestor( target, GA_ROOT );
++    struct composition *composition;
++    RECT src, dst, clip, client;
++    HRGN ret = 0, region;
++
++    LIST_FOR_EACH_ENTRY( composition, &compositions, struct composition, entry )
++    {
++        HWND other = composition->target;
++
++        if (!other || other == target || NtUserGetAncestor( other, GA_ROOT ) != toplevel) continue;
++        if (!NtUserIsWindowVisible( other ) || !is_window_above( other, target, toplevel )) continue;
++        get_composition_rects( composition, &src, &dst, &clip, get_thread_dpi() );
++        NtUserGetClientRect( other, &client, get_thread_dpi() );
++        if (!intersect_rect( &clip, &clip, &client )) continue;
++        NtUserMapWindowPoints( other, 0, (POINT *)&clip, 2, get_thread_dpi() );
++        if (!(region = NtGdiCreateRectRgn( clip.left, clip.top, clip.right, clip.bottom ))) continue;
++        if (!ret) ret = region;
++        else
++        {
++            NtGdiCombineRgn( ret, ret, region, RGN_OR );
++            NtGdiDeleteObjectApp( region );
++        }
++    }
++    return ret;
++}
++
++/* Get a device context for the part of a window that shows the contents of a visual. The excluded
++ * region belongs to the device context then. */
++static HDC get_composition_dc( HWND target, BOOL topmost, HRGN exclude )
+ {
+     DWORD flags = DCX_CACHE;
+ 
++    if (exclude) flags |= DCX_EXCLUDERGN;
+     if (!topmost) flags |= DCX_CLIPCHILDREN; /* even if the window doesn't do this itself */
+     if (get_window_long( target, GWL_STYLE ) & WS_CLIPSIBLINGS) flags |= DCX_CLIPSIBLINGS;
+-    return NtUserGetDCEx( target, 0, flags );
++    return NtUserGetDCEx( target, exclude, flags );
+ }
+ 
+ /* surfaces_lock must be held */
+@@ -395,7 +448,7 @@ static void present_client_surface( struct client_surface *surface )
+ 
+     if (surface->offscreen)
+     {
+-        if (composition) hdc = get_composition_dc( hwnd, composition->params.topmost );
++        if (composition) hdc = get_composition_dc( hwnd, composition->params.topmost, get_region_above( hwnd ) );
+         else if (!find_composition( hwnd )) hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE );
+     }
+     surface->funcs->present( surface, hdc );
+@@ -491,7 +544,7 @@ static HRGN get_composed_region( HWND toplevel )
+     for (i = 0; i < count; i++)
+     {
+         if (NtUserGetAncestor( items[i].target, GA_ROOT ) != toplevel) continue;
+-        if (!(hdc = get_composition_dc( items[i].target, items[i].topmost ))) continue;
++        if (!(hdc = get_composition_dc( items[i].target, items[i].topmost, 0 ))) continue;
+         visible = NtGdiCreateRectRgn( 0, 0, 0, 0 );
+         if (visible && NtGdiGetRandomRgn( hdc, visible, SYSRGN ) > 0)
+         {
+diff --git a/include/Makefile.in b/include/Makefile.in
+index e6202e8..a776dd0 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -950,6 +950,7 @@ SOURCES = \
+ 	windows.system.profile.systemmanufacturers.idl \
+ 	windows.system.threading.idl \
+ 	windows.system.userprofile.idl \
++	windows.ui.composition.desktop.idl \
+ 	windows.ui.composition.idl \
+ 	windows.ui.composition.interop.idl \
+ 	windows.ui.core.idl \
+diff --git a/include/windows.ui.composition.desktop.idl b/include/windows.ui.composition.desktop.idl
+new file mode 100644
+index 0000000..41da4b0
+--- /dev/null
++++ b/include/windows.ui.composition.desktop.idl
+@@ -0,0 +1,51 @@
++/*
++ * Copyright (C) 2026 the LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.ui.composition.idl";
++
++namespace Windows.UI.Composition.Desktop {
++    interface IDesktopWindowTarget;
++
++    runtimeclass DesktopWindowTarget;
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Composition.Desktop.DesktopWindowTarget),
++        uuid(6329d6ca-3366-490e-9db3-25312929ac51)
++    ]
++    interface IDesktopWindowTarget : IInspectable
++    {
++        [propget] HRESULT IsTopmost([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass DesktopWindowTarget : Windows.UI.Composition.CompositionTarget
++    {
++        [default] interface Windows.UI.Composition.Desktop.IDesktopWindowTarget;
++    }
++}
+diff --git a/include/windows.ui.composition.idl b/include/windows.ui.composition.idl
+index 5cdd36f..9241ec8 100644
+--- a/include/windows.ui.composition.idl
++++ b/include/windows.ui.composition.idl
+@@ -904,6 +904,43 @@ namespace Windows.UI.Composition {
+         [propput] HRESULT TransformMatrix([in] Windows.Foundation.Numerics.Matrix4x4 value);
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Composition.Visual),
++        uuid(3052b611-56c3-4c3e-8bf3-f6e1ad473f06)
++    ]
++    interface IVisual2 : IInspectable
++    {
++        [propget] HRESULT ParentForTransform([out, retval] Windows.UI.Composition.Visual **value);
++        [propput] HRESULT ParentForTransform([in] Windows.UI.Composition.Visual *value);
++        [propget] HRESULT RelativeOffsetAdjustment([out, retval] Windows.Foundation.Numerics.Vector3 *value);
++        [propput] HRESULT RelativeOffsetAdjustment([in] Windows.Foundation.Numerics.Vector3 value);
++        [propget] HRESULT RelativeSizeAdjustment([out, retval] Windows.Foundation.Numerics.Vector2 *value);
++        [propput] HRESULT RelativeSizeAdjustment([in] Windows.Foundation.Numerics.Vector2 value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 11.0),
++        exclusiveto(Windows.UI.Composition.Visual),
++        uuid(30be580d-f4b6-4ab7-80dd-3738cbac9f2c)
++    ]
++    interface IVisual3 : IInspectable
++    {
++        [propget] HRESULT IsHitTestVisible([out, retval] boolean *value);
++        [propput] HRESULT IsHitTestVisible([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 12.0),
++        exclusiveto(Windows.UI.Composition.Visual),
++        uuid(9476bf11-e24b-5bf9-9ebe-6274109b2711)
++    ]
++    interface IVisual4 : IInspectable
++    {
++        [propget] HRESULT IsPixelSnappingEnabled([out, retval] boolean *value);
++        [propput] HRESULT IsPixelSnappingEnabled([in] boolean value);
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 2.0),
+         exclusiveto(Windows.UI.Composition.Visual),
+@@ -1291,9 +1328,9 @@ namespace Windows.UI.Composition {
+     runtimeclass Visual : Windows.UI.Composition.CompositionObject
+     {
+         [default] interface Windows.UI.Composition.IVisual;
+-        /* [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.IVisual2; */
+-        /* [contract(Windows.Foundation.UniversalApiContract, 11.0)] interface Windows.UI.Composition.IVisual3; */
+-        /* [contract(Windows.Foundation.UniversalApiContract, 12.0)] interface Windows.UI.Composition.IVisual4; */
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.IVisual2;
++        [contract(Windows.Foundation.UniversalApiContract, 11.0)] interface Windows.UI.Composition.IVisual3;
++        [contract(Windows.Foundation.UniversalApiContract, 12.0)] interface Windows.UI.Composition.IVisual4;
+     }
+ 
+     [
+diff --git a/include/windows.ui.composition.interop.idl b/include/windows.ui.composition.interop.idl
+index d3a39d4..c14a3db 100644
+--- a/include/windows.ui.composition.interop.idl
++++ b/include/windows.ui.composition.interop.idl
+@@ -21,6 +21,7 @@
+ #endif
+ 
+ import "windows.ui.composition.idl";
++import "windows.ui.composition.desktop.idl";
+ import "sdkddkver.h";
+ 
+ namespace Windows.UI.Composition {
+@@ -38,3 +39,29 @@ namespace Windows.UI.Composition {
+         HRESULT CreateGraphicsDevice([in] IUnknown *device, [out, retval] ICompositionGraphicsDevice **result);
+     };
+ }
++
++namespace Windows.UI.Composition.Desktop {
++    interface ICompositorDesktopInterop;
++    interface IDesktopWindowTargetInterop;
++
++    [
++        object,
++        uuid(29e691fa-4567-4dca-b319-d0f207eb6807),
++        pointer_default(unique)
++    ]
++    interface ICompositorDesktopInterop : IUnknown
++    {
++        HRESULT CreateDesktopWindowTarget([in] HWND hwnd, [in] BOOL topmost, [out, retval] IDesktopWindowTarget **result);
++        HRESULT EnsureOnThread([in] DWORD thread);
++    };
++
++    [
++        object,
++        uuid(35dbf59e-e3f9-45b0-81e7-fe75f4145dc9),
++        pointer_default(unique)
++    ]
++    interface IDesktopWindowTargetInterop : IUnknown
++    {
++        [propget] HRESULT Hwnd([out, retval] HWND *value);
++    };
++}
+-- 
+2.43.0
+

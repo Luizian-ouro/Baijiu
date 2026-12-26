@@ -21,7 +21,7 @@ without a graphics card and without hardware virtualization, so:
 | Direct3D 11 | works | own test, 6.8, 7.0 |
 | Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |
 | Direct3D 8, 9, 10 | works | own tests, 7.0 |
-| DirectComposition | swap chains and surfaces that a program moves, scales, clips and stacks in its windows; all of them opaque. No rotation, effects or animations over time | own test, 32-bit and 64-bit, on 7.0, with the X11 driver; surfaces only without the module. With Wayland one visual should work, **not tested** |
+| DirectComposition | swap chains and surfaces that a program moves, scales, clips and stacks in its windows, and plain colours from `Windows.UI.Composition`. Translucent contents are mixed with what is behind them if that is a single colour, and not at all for Direct3D 12. No rotation, effects or animations over time | own test, 32-bit and 64-bit, on 7.0, with the X11 driver; surfaces only without the module. With Wayland one visual should work, **not tested** |
 | Direct2D geometries | combinations, outlines, comparisons, areas, lengths, bounds, arcs. `Widen()` and `Tessellate()` are missing | own test, 32-bit and 64-bit, without the module |
 | Resources in files for languages (`.mui`) | work, except for `GetFileMUIPath()` | own test, 32-bit and 64-bit, without the module |
 | Fonts | Arial, Times New Roman, Courier New, Consolas, Segoe UI, Lucida Console and Microsoft Sans Serif are replaced by the Liberation fonts, with the right widths for the first three; other Windows fonts by the closest one that is installed on the host | own test, 32-bit and 64-bit; Wine's tests for DirectWrite |
@@ -61,8 +61,8 @@ These don't work:
 * Windows Terminal, and everything else that is built on the XAML of Windows itself (`Windows.UI.Xaml`:
   UWP and WinUI 2). Wine doesn't have it, and it can't be installed.
 * Programs with WinUI 3, which bring their own XAML and compositor along, are only half there. The hosts
-  file editor of PowerToys 0.87 draws its dialogs, buttons and texts, but the background of the window
-  stays black, icons are empty boxes, and mouse and keyboard have not been tried.
+  file editor of PowerToys 0.87 looks right, with its title bar, dialogs and buttons, except that icons
+  are empty boxes. The keyboard works, the mouse does not yet.
 * PowerToys as a whole: its main program ends right after it has started, FancyZones crashes.
 
 3D programs, without the module and with the software renderer: the examples of Dear ImGui for Direct3D 9

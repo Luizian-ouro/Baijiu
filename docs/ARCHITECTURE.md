@@ -297,7 +297,7 @@ for machines without a Vulkan 1.3 driver. Shaders that programs compile at run t
 with `D3DCompile()` go through vkd3d's HLSL compiler, which LSW updates to a
 newer version than Proton has.
 
-`patches/dxvk` has three changes:
+`patches/dxvk` has four changes:
 
 * DXVK gives up on a graphics card that takes longer than five seconds, and most programs crash
   then. A software renderer can need that time on a busy machine, while it compiles the first
@@ -306,6 +306,10 @@ newer version than Proton has.
   and `dcomp.dll` tells `win32u` where the contents of that window belong. Surfaces of
   DirectComposition are textures that `dcomp.dll` copies to such a swap chain with each commit.
 * The interfaces that WinUI 3 programs ask the device for, whose compositor comes with the program.
+* Swap chains with alpha are mixed with a background colour when they are presented. X11 can't blend
+  the hidden windows, so `dcomp.dll` looks up which colour is behind the contents and tells DXVK. The
+  values are mixed as they are stored (gamma-encoded), as Windows does. When the colour changes, the
+  last image is shown again.
 
 That compositor also puts its shaders together at run time, from functions of a compiled library.
 `d3dcompiler_47.dll` does this now: every call of a function in the graph gets registers of its own,

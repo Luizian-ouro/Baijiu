@@ -9,6 +9,8 @@
 #include <dcomp.h>
 #include <d2d1_1.h>
 #include <d2d1helper.h>
+#include <winstring.h>
+#include <inspectable.h>
 
 /* missing in the headers of mingw-w64 */
 #define SURFACE_BEING_RENDERED      ((HRESULT)0x88980801)
@@ -909,6 +911,338 @@ static void test_d3d12(void)
 	device->Release();
 }
 
+/* The system's compositor shows visuals of a single colour. Content with premultiplied alpha is mixed with
+ * the colour below it, also with that of a window below its own. */
+
+/* only as much of the interfaces as is needed, the header of mingw-w64 can't be used from C++ */
+#define SLOT(name) virtual HRESULT STDMETHODCALLTYPE name(void) = 0;
+#define GET(name, type) virtual HRESULT STDMETHODCALLTYPE get_##name(type *value) = 0;
+#define PROP(name, type) GET(name, type) virtual HRESULT STDMETHODCALLTYPE put_##name(type value) = 0;
+
+struct Vec2 { float X, Y; };
+struct Vec3 { float X, Y, Z; };
+struct Vec4 { float X, Y, Z, W; };
+struct Matrix { float m[4][4]; };
+struct Argb { BYTE A, R, G, B; };
+
+struct ICompositionBrush : public IInspectable {
+};
+
+struct ICompositionColorBrush : public IInspectable {
+	PROP(Color, Argb)
+};
+
+struct ISpriteVisual : public IInspectable {
+	PROP(Brush, ICompositionBrush *)
+};
+
+struct IVisual : public IInspectable {
+	PROP(AnchorPoint, Vec2)
+	PROP(BackfaceVisibility, int)
+	PROP(BorderMode, int)
+	PROP(CenterPoint, Vec3)
+	PROP(Clip, IInspectable *)
+	PROP(CompositeMode, int)
+	PROP(IsVisible, boolean)
+	PROP(Offset, Vec3)
+	PROP(Opacity, float)
+	PROP(Orientation, Vec4)
+	GET(Parent, IInspectable *)
+	PROP(RotationAngle, float)
+	PROP(RotationAngleInDegrees, float)
+	PROP(RotationAxis, Vec3)
+	PROP(Scale, Vec3)
+	PROP(Size, Vec2)
+	PROP(TransformMatrix, Matrix)
+};
+
+struct IVisualRelative : public IInspectable {
+	PROP(ParentForTransform, IVisual *)
+	PROP(RelativeOffsetAdjustment, Vec3)
+	PROP(RelativeSizeAdjustment, Vec2)
+};
+
+struct IVisualCollection : public IInspectable {
+	GET(Count, INT32)
+	virtual HRESULT STDMETHODCALLTYPE InsertAbove(IVisual *child, IVisual *sibling) = 0;
+	virtual HRESULT STDMETHODCALLTYPE InsertAtBottom(IVisual *child) = 0;
+	virtual HRESULT STDMETHODCALLTYPE InsertAtTop(IVisual *child) = 0;
+	virtual HRESULT STDMETHODCALLTYPE InsertBelow(IVisual *child, IVisual *sibling) = 0;
+	virtual HRESULT STDMETHODCALLTYPE Remove(IVisual *child) = 0;
+	virtual HRESULT STDMETHODCALLTYPE RemoveAll(void) = 0;
+};
+
+struct IContainerVisual : public IInspectable {
+	GET(Children, IVisualCollection *)
+};
+
+struct ICompositionTarget : public IInspectable {
+	PROP(Root, IVisual *)
+};
+
+struct ICompositor : public IInspectable {
+	SLOT(CreateColorKeyFrameAnimation)
+	SLOT(CreateColorBrush)
+	virtual HRESULT STDMETHODCALLTYPE CreateColorBrushWithColor(Argb color, ICompositionColorBrush **brush) = 0;
+	SLOT(CreateContainerVisual)
+	SLOT(CreateCubicBezierEasingFunction)
+	SLOT(CreateEffectFactory)
+	SLOT(CreateEffectFactoryWithProperties)
+	SLOT(CreateExpressionAnimation)
+	SLOT(CreateExpressionAnimationWithExpression)
+	SLOT(CreateInsetClip)
+	SLOT(CreateInsetClipWithInsets)
+	SLOT(CreateLinearEasingFunction)
+	SLOT(CreatePropertySet)
+	SLOT(CreateQuaternionKeyFrameAnimation)
+	SLOT(CreateScalarKeyFrameAnimation)
+	SLOT(CreateScopedBatch)
+	virtual HRESULT STDMETHODCALLTYPE CreateSpriteVisual(ISpriteVisual **visual) = 0;
+};
+
+static const GUID iid_compositor = {0xb403ca50, 0x7f8c, 0x4e83, {0x98, 0x5f, 0xcc, 0x45, 0x06, 0x00, 0x36, 0xd8}};
+static const GUID iid_desktop = {0x29e691fa, 0x4567, 0x4dca, {0xb3, 0x19, 0xd0, 0xf2, 0x07, 0xeb, 0x68, 0x07}};
+static const GUID iid_window_target = {0x35dbf59e, 0xe3f9, 0x45b0, {0x81, 0xe7, 0xfe, 0x75, 0xf4, 0x14, 0x5d, 0xc9}};
+static const GUID iid_target = {0xa1bea8ba, 0xd726, 0x4663, {0x81, 0x29, 0x6b, 0x5e, 0x79, 0x27, 0xff, 0xa6}};
+static const GUID iid_visual = {0x117e202d, 0xa859, 0x4c89, {0x87, 0x3b, 0xc2, 0xaa, 0x56, 0x67, 0x88, 0xe3}};
+static const GUID iid_visual2 = {0x3052b611, 0x56c3, 0x4c3e, {0x8b, 0xf3, 0xf6, 0xe1, 0xad, 0x47, 0x3f, 0x06}};
+static const GUID iid_container = {0x02f6bc74, 0xed20, 0x4773, {0xaf, 0xe6, 0xd4, 0x9b, 0x4a, 0x93, 0xdb, 0x32}};
+static const GUID iid_brush = {0xab0d7608, 0x30c0, 0x40e9, {0xb5, 0x68, 0xb6, 0x0a, 0x6b, 0xd1, 0xfb, 0x46}};
+
+struct ICompositorDesktop : public IUnknown {
+	virtual HRESULT STDMETHODCALLTYPE CreateDesktopWindowTarget(HWND hwnd, BOOL topmost, IInspectable **target) = 0;
+	virtual HRESULT STDMETHODCALLTYPE EnsureOnThread(DWORD thread) = 0;
+};
+
+struct IWindowTargetInterop : public IUnknown {
+	virtual HRESULT STDMETHODCALLTYPE get_Hwnd(HWND *hwnd) = 0;
+};
+
+static ICompositor *create_compositor(void)
+{
+	struct { DWORD size; int thread, apartment; } options = { sizeof(options), 2, 2 };
+	HRESULT (WINAPI *create_queue)(decltype(options), IUnknown **);
+	HRESULT (WINAPI *activate)(HSTRING, IInspectable **);
+	HRESULT (WINAPI *create_string)(const WCHAR *, UINT32, HSTRING *);
+	const WCHAR *name = L"Windows.UI.Composition.Compositor";
+	HMODULE combase = LoadLibraryW(L"combase.dll");
+	ICompositor *compositor = NULL;
+	IInspectable *object = NULL;
+	IUnknown *queue = NULL;
+	HSTRING str = NULL;
+	HRESULT hr;
+
+	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+	/* threads with a compositor need such a queue */
+	create_queue = (decltype(create_queue))GetProcAddress(LoadLibraryW(L"coremessaging.dll"),
+							      "CreateDispatcherQueueController");
+	if (create_queue)
+		create_queue(options, &queue);
+	activate = (decltype(activate))GetProcAddress(combase, "RoActivateInstance");
+	create_string = (decltype(create_string))GetProcAddress(combase, "WindowsCreateString");
+	create_string(name, lstrlenW(name), &str);
+	hr = activate(str, &object);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!object)
+		return NULL;
+	hr = object->QueryInterface(iid_compositor, (void **)&compositor);
+	CHECK(hr == S_OK, "%#lx", hr);
+	object->Release();
+	return compositor;
+}
+
+/* a visual of one colour */
+static IVisual *add_sprite(ICompositor *compositor, IVisual *parent, COLORREF color, BYTE alpha,
+			   float x, float y, float width, float height, ICompositionColorBrush **ret)
+{
+	Argb value = { alpha, GetRValue(color), GetGValue(color), GetBValue(color) };
+	ICompositionColorBrush *colors = NULL;
+	IVisualCollection *children = NULL;
+	IContainerVisual *container = NULL;
+	ICompositionBrush *brush = NULL;
+	Vec3 offset = { x, y, 0 };
+	Vec2 size = { width, height };
+	ISpriteVisual *sprite = NULL;
+	IVisual *visual = NULL;
+	HRESULT hr;
+
+	hr = compositor->CreateColorBrushWithColor(value, &colors);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = compositor->CreateSpriteVisual(&sprite);
+	CHECK(hr == S_OK, "%#lx", hr);
+	colors->QueryInterface(iid_brush, (void **)&brush);
+	hr = sprite->put_Brush(brush);
+	CHECK(hr == S_OK, "%#lx", hr);
+	brush->Release();
+	if (ret)
+		*ret = colors;
+	else
+		colors->Release();
+	sprite->QueryInterface(iid_visual, (void **)&visual);
+	sprite->Release();
+	hr = visual->put_Offset(offset);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = visual->put_Size(size);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (parent) {
+		parent->QueryInterface(iid_container, (void **)&container);
+		hr = container->get_Children(&children);
+		CHECK(hr == S_OK, "%#lx", hr);
+		hr = children->InsertAtTop(visual);
+		CHECK(hr == S_OK, "%#lx", hr);
+		children->Release();
+		container->Release();
+	}
+	return visual;
+}
+
+/* what is translucent has a third of black */
+static void present_shade(IDXGISwapChain1 *swapchain)
+{
+	const float shade[4] = { 0, 0, 0, 85 / 255.0f };
+	ID3D11RenderTargetView *view = NULL;
+	ID3D11Texture2D *texture = NULL;
+	HRESULT hr;
+
+	swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&texture);
+	d3d->CreateRenderTargetView(texture, NULL, &view);
+	context->ClearRenderTargetView(view, shade);
+	view->Release();
+	texture->Release();
+	hr = swapchain->Present(0, 0);
+	CHECK(hr == S_OK, "%#lx", hr);
+}
+
+static void test_compositor(void)
+{
+	IVisual *root, *inner, *half, *got = NULL;
+	ICompositionTarget *window_target = NULL;
+	IDCompositionTarget *upper_target = NULL;
+	IWindowTargetInterop *interop = NULL;
+	ICompositionColorBrush *brush = NULL;
+	IDCompositionVisual *shade = NULL;
+	ICompositorDesktop *desktop = NULL;
+	IVisualRelative *relative = NULL;
+	IDXGISwapChain1 *swapchain;
+	IInspectable *object = NULL;
+	Vec2 anchor = { 0.5f, 0.5f }, ratio = { 0.5f, 1.0f }, zero = { 0, 0 };
+	Argb blue = { 255, 0, 0, 255 };
+	ICompositor *compositor;
+	HWND lower, upper, hwnd;
+	Vec3 scale = { 2, 1, 1 };
+	HRESULT hr;
+
+	if (!(compositor = create_compositor()))
+		return;
+	lower = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"lsw dcomp", NULL, WS_CHILD | WS_VISIBLE,
+				20, 20, 200, 150, window, NULL, NULL, NULL);
+	upper = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"lsw dcomp", NULL, WS_CHILD | WS_VISIBLE,
+				120, 40, 60, 50, window, NULL, NULL, NULL);
+	SetWindowPos(upper, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
+	hr = compositor->QueryInterface(iid_desktop, (void **)&desktop);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = desktop->CreateDesktopWindowTarget(lower, FALSE, &object);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = object->QueryInterface(iid_target, (void **)&window_target);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = object->QueryInterface(iid_window_target, (void **)&interop);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = interop->get_Hwnd(&hwnd);
+	CHECK(hr == S_OK && hwnd == lower, "%#lx", hr);
+	interop->Release();
+	object->Release();
+
+	/* there is no commit, everything appears soon */
+	root = add_sprite(compositor, NULL, GREEN, 255, 0, 0, 200, 150, &brush);
+	inner = add_sprite(compositor, root, RED, 255, 10, 10, 40, 40, NULL);
+	hr = window_target->put_Root(root);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = window_target->get_Root(&got);
+	CHECK(hr == S_OK && got == root, "%#lx", hr);
+	got->Release();
+	EXPECT(25, 25, GREEN);
+	EXPECT(215, 165, GREEN);
+	EXPECT(225, 165, BACK);
+	EXPECT(31, 31, RED);
+	EXPECT(68, 68, RED);
+	EXPECT(72, 72, GREEN);
+
+	/* properties of the visual */
+	inner->put_AnchorPoint(anchor);
+	EXPECT(48, 48, RED);
+	EXPECT(52, 52, GREEN);
+	EXPECT(21, 21, RED);
+	inner->put_AnchorPoint(zero);
+	inner->put_Scale(scale);
+	EXPECT(108, 68, RED);
+	EXPECT(112, 68, GREEN);
+	inner->put_IsVisible(FALSE);
+	EXPECT(31, 31, GREEN);
+	inner->put_IsVisible(TRUE);
+	EXPECT(31, 31, RED);
+	scale.X = 1;
+	inner->put_Scale(scale);
+	EXPECT(72, 68, GREEN);
+	hr = inner->QueryInterface(iid_visual2, (void **)&relative);
+	CHECK(hr == S_OK, "%#lx", hr);
+	inner->put_Size(zero);
+	hr = relative->put_RelativeSizeAdjustment(ratio);
+	CHECK(hr == S_OK, "%#lx", hr);
+	EXPECT(128, 165, RED);
+	EXPECT(132, 165, GREEN);
+	relative->Release();
+	inner->put_IsVisible(FALSE);
+
+	/* a third of the colour, by the brush or the visual */
+	half = add_sprite(compositor, root, BLUE, 85, 10, 110, 30, 30, NULL);
+	EXPECT(40, 140, RGB(0, 170, 85));
+	half->Release();
+	half = add_sprite(compositor, root, BLUE, 255, 50, 110, 30, 30, NULL);
+	half->put_Opacity(85 / 255.0f);
+	EXPECT(80, 140, RGB(0, 170, 85));
+
+	/* another window in front, where only a part is covered */
+	hr = dcomp->CreateTargetForHwnd(upper, TRUE, &upper_target);
+	CHECK(hr == S_OK, "%#lx", hr);
+	dcomp->CreateVisual(&shade);
+	swapchain = create_swapchain(d3d, 40, 50);
+	present_shade(swapchain);
+	shade->SetContent(swapchain);
+	upper_target->SetRoot(shade);
+	commit();
+	EXPECT(125, 45, RGB(0, 170, 0));
+	EXPECT(158, 88, RGB(0, 170, 0));
+	EXPECT(165, 88, GREEN);
+	/* the window below shows something new, and the one above stays in front */
+	hr = brush->put_Color(blue);
+	CHECK(hr == S_OK, "%#lx", hr);
+	EXPECT(165, 88, BLUE);
+	present_shade(swapchain);
+	EXPECT(125, 45, RGB(0, 0, 170));
+	EXPECT(158, 88, RGB(0, 0, 170));
+
+	upper_target->Release();
+	DestroyWindow(upper);
+	EXPECT(125, 45, BLUE);
+	hr = window_target->put_Root(NULL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	InvalidateRect(lower, NULL, TRUE);
+	EXPECT(25, 25, BACK);
+
+	shade->Release();
+	swapchain->Release();
+	brush->Release();
+	half->Release();
+	inner->Release();
+	root->Release();
+	window_target->Release();
+	desktop->Release();
+	compositor->Release();
+	DestroyWindow(lower);
+	EXPECT(25, 25, BACK);
+}
+
 int main(void)
 {
 	RUN(test_devices);
@@ -922,6 +1256,7 @@ int main(void)
 	RUN(test_d2d_surface);
 	RUN(test_subresources);
 	RUN(test_d3d12);
+	RUN(test_compositor);
 	target->Release();
 	dcomp->Release();
 	DestroyWindow(window);
