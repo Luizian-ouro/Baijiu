@@ -333,6 +333,7 @@ static void usage(FILE *out)
 {
 	fprintf(out,
 		"usage: lsw program.exe [arguments]\n"
+		"       lsw name [arguments]    a program that comes with Windows, e.g. lsw cmd\n"
 		"       lsw library.dll entry-point [arguments]\n"
 		"       lsw status              what is installed and in use\n"
 		"       lsw wine arguments...   run Wine tools in the prefix, e.g. lsw wine winecfg\n"
@@ -391,6 +392,9 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
+	/* not here, but it may be one of the programs in the prefix, e.g. cmd */
+	if (access(cmd, F_OK) && !strchr(cmd, '/'))
+		exec_wine(argv + 1);
 	if (!read_pe(cmd, &pe))
 		die("%s is not a Windows program", cmd);
 	if (pe.characteristics & DLL_CHARACTERISTIC)

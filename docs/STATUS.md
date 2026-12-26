@@ -16,6 +16,8 @@ without a graphics card and without hardware virtualization, so:
 | Wait completion packets | work | own tests on 6.8, 7.0 and 7.4; without the module as well |
 | Local procedure calls (ALPC) | requests, datagrams, callbacks, handles, shared memory, impersonation, completion ports. No completion lists, no security contexts, not the older LPC functions | own test with clients in threads and processes, 32-bit and 64-bit, on 7.0; without the module as well |
 | Windows Runtime | what desktop programs with .NET or WinUI 3 have asked for so far: error information, addresses, deferrals, the application object, dispatcher queues, settings of the user interface, languages, private message endpoints of CoreMessaging | own test, 32-bit and 64-bit, without the module |
+| Consoles | the console window, consoles on a Unix terminal and pseudo consoles (`CreatePseudoConsole()`, and the `conpty.dll` that terminal programs bring along), with the usual terminal sequences: colours, styles, wide characters, the alternate screen, mouse, pasting, new sizes. No sixel graphics, no handing over to another terminal | own test that compares the screen of a pseudo console with what programs have written, 32-bit and 64-bit, without the module; Wine's console tests |
+| Unix sockets (`AF_UNIX`) | stream sockets, also between Windows and Linux programs, for paths below the drives of the prefix. Binding relative to a directory handle is missing | own test, 32-bit and 64-bit, without the module |
 | App containers | programs start in them, with the tokens, capabilities, names and directories that they expect. **They don't protect anything**: access rights ignore the container, so the sandbox of a browser is weaker than on Windows | own test, 32-bit and 64-bit, and Firefox 153, without the module |
 | Touch and pen input | the functions exist and touch events of X11 arrive as pointer messages; the size of a contact is unknown, and there are no data from pens (pressure, tilt) | Wine's tests, **not with a touch screen** |
 | Gestures (interaction contexts) | tapping, holding, dragging, scaling, rotating, inertia, cross slides and the mouse wheel. The distances and times are our own choice where Microsoft doesn't document them | own test, 32-bit and 64-bit, without the module |
@@ -55,7 +57,11 @@ been run on the machine that LSW is developed on:
 
 * Office and tools: Firefox 128 and 153 ESR (including an update of itself), Visual Studio Code 1.96, KeePassXC,
   WinMerge, Everything, NotepadNext, CMake 3.31, ILSpy, ShareX, ScreenToGif, Git Bash, Git GUI and gitk,
-  MSYS2's terminal, Java 21 (`-version`), the Image Resizer of PowerToys 0.87 (.NET 9, WPF).
+  MSYS2's terminal, WezTerm, Java 21 (`-version`), the Image Resizer of PowerToys 0.87 (.NET 9, WPF),
+  System Informer 3.2, WinDirStat 2.2, Rufus 4.6 (its window only), AutoHotkey 2, ImHex 1.36, Flow Launcher 1.19,
+  dnSpyEx 6.5.
+* In a terminal: `cmd`, PowerShell 7.4 with its line editor, the prompts of Python 3.12 and Node.js 22, and the shell, Vim,
+  less and nano of Git for Windows, including typing, new window sizes and Ctrl+C.
 * Media and graphics: VLC, OBS Studio 31, Audacity, GIMP 2.10 (installed with its setup program), Krita 5.2,
   Inkscape 1.4, Blender 4.2, paint.net 5.1 (.NET 9; painting, filling and its windows work).
 * Games and emulators: Luanti 5.10, OpenTTD 14.1, ScummVM 2.9, OpenMW 0.48 (launcher and editor), DuckStation,

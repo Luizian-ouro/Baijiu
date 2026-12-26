@@ -44,7 +44,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api driver registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp}
+tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api unixsock conpty driver registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp}
 for t in $tests; do
 	case $t in
 	exec)
@@ -93,6 +93,12 @@ for t in $tests; do
 		check filter32 0 "0 failures" "$bin/filter32.exe"
 		check "filter32 with a 64-bit driver" 0 "0 failures" "$bin/filter32.exe" 64
 		check "filter64 with a 32-bit driver" 0 "0 failures" "$bin/filter64.exe" 32
+		;;
+	d2stroke)
+		# slow in an emulated machine
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-1500} check $t$a 0 "0 failures" "$bin/$t$a.exe"
+		done
 		;;
 	*)
 		if [[ $t == d3d* || $t == dcomp || $t == api ]] && [ -z "$have_desktop" ]; then
