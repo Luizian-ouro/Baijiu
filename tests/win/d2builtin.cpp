@@ -1145,6 +1145,31 @@ static void test_colour_spaces(void)
 		}
 		free(profile);
 	}
+
+	/* Also scRGB has one: the same primaries, but linear. */
+	size = scrgb->GetProfileSize();
+	CHECK(size > 128, "got %u", size);
+	if (size > 128) {
+		BYTE *profile = (BYTE *)malloc(size);
+		ID2D1ColorContext *custom = NULL;
+
+		hr = scrgb->GetProfile(profile, size - 1);
+		CHECK(FAILED(hr), "hr %#lx", hr);
+		hr = scrgb->GetProfile(profile, size);
+		CHECK(hr == S_OK, "hr %#lx", hr);
+		CHECK(!memcmp(profile + 36, "acsp", 4), "not a profile");
+		hr = context->CreateColorContext(D2D1_COLOR_SPACE_CUSTOM, profile, size, &custom);
+		CHECK(hr == S_OK, "hr %#lx", hr);
+		if (hr == S_OK) {
+			CHECK(custom->GetColorSpace() == D2D1_COLOR_SPACE_CUSTOM, "got %d", custom->GetColorSpace());
+			set_object(e, 0, srgb, D2D1_PROPERTY_TYPE_COLOR_CONTEXT);
+			set_object(e, 2, custom, D2D1_PROPERTY_TYPE_COLOR_CONTEXT);
+			SHOW(e);
+			PIXEL(8, 8, premultiplied(srgb_to_linear(s.r), srgb_to_linear(s.g), srgb_to_linear(s.b), s.a));
+			custom->Release();
+		}
+		free(profile);
+	}
 	e->Release();
 	srgb->Release();
 	scrgb->Release();

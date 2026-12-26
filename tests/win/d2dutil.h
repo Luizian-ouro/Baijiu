@@ -37,7 +37,7 @@ static colour pixel(int x, int y)
 	return c;
 }
 
-static colour premultiplied(float r, float g, float b, float a)
+static inline colour premultiplied(float r, float g, float b, float a)
 {
 	colour c = {r * a, g * a, b * a, a};
 	return c;
