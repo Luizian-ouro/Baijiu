@@ -418,6 +418,219 @@ static void test_transforms(void)
 }
 
 /* the frame's palette is what a source is converted with */
+static IWICBitmapScaler *create_scaler(IWICBitmapSource *source, UINT width, UINT height, int mode)
+{
+	IWICBitmapScaler *scaler;
+	HRESULT hr;
+
+	hr = IWICImagingFactory_CreateBitmapScaler(factory, &scaler);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = IWICBitmapScaler_Initialize(scaler, source, width, height, mode);
+	CHECK(hr == S_OK, "mode %d: %#lx", mode, hr);
+	return scaler;
+}
+
+static double cubic(double x)
+{
+	x = fabs(x);
+	if (x < 1)
+		return 1.5 * x * x * x - 2.5 * x * x + 1;
+	return x < 2 ? -0.5 * x * x * x + 2.5 * x * x - 4 * x + 2 : 0;
+}
+
+/* how much of a source pixel is in a pixel of the result, along one axis */
+static double get_share(int mode, UINT from, UINT to, UINT x, int pixel)
+{
+	double scale = (double)from / to, center = (x + 0.5) * scale, distance = fabs(pixel + 0.5 - center);
+
+	switch (mode) {
+	case 0:
+		return pixel == (int)(x * from / to);
+	case 2:
+		return cubic(distance);
+	case 3:
+		if (scale > 1)
+			return max(0, min(pixel + 1, center + scale / 2) - max(pixel, center - scale / 2));
+		break;
+	case 4:
+		return cubic(distance / max(scale, 1));
+	}
+	return distance < 1 ? 1 - distance : 0;
+}
+
+static void test_scaler(void)
+{
+	static const struct { UINT from_x, from_y, to_x, to_y; } sizes[] = {
+		{7, 5, 7, 5}, {8, 6, 4, 3}, {4, 3, 8, 6}, {9, 11, 4, 17}, {30, 31, 7, 5}, {3, 2, 31, 40}, {1, 1, 5, 4},
+		{40, 40, 1, 1}, {13, 1, 29, 1},
+	};
+	static const GUID *formats[] = {&bgr24, &bgra32, &pbgra32, &bgr565, &rgba64, &rgba128float, &cmyk32};
+	static BYTE in[70000], out[70000], part[4 * 40 * 40];
+	static const DWORD alpha[4] = {0xffff0000, 0x0000ff00, 0xffff0000, 0x0000ff00};
+	WICColor colors[2] = {0xff000000, 0xffffffff};
+	IWICBitmapSource *source;
+	IWICBitmapScaler *scaler;
+	IWICPalette *palette;
+	IWICBitmap *bitmap;
+	DWORD pixels[4];
+	WICRect rect;
+	double start;
+	HRESULT hr;
+	GUID format;
+
+	srand(2);
+	for (unsigned int i = 0; i < ARRAYSIZE(sizes); i++) {
+		UINT w = sizes[i].from_x, h = sizes[i].from_y, dw = sizes[i].to_x, dh = sizes[i].to_y;
+
+		for (UINT j = 0; j < w * h; j++)
+			in[j] = rand();
+		source = create_source(&gray8, w, h, w, in);
+		for (int mode = 0; mode < 5; mode++) {
+			double worst = 0;
+
+			scaler = create_scaler(source, dw, dh, mode);
+			hr = IWICBitmapScaler_CopyPixels(scaler, NULL, dw, sizeof(out), out);
+			CHECK(hr == S_OK, "%u, mode %d: %#lx", i, mode, hr);
+			for (UINT y = 0; y < dh; y++) {
+				for (UINT x = 0; x < dw; x++) {
+					double sum = 0, total = 0;
+
+					for (int sy = -200; sy < 200; sy++) {
+						double share = get_share(mode, h, dh, y, sy);
+						if (!share)
+							continue;
+						for (int sx = -200; sx < 200; sx++) {
+							double both = share * get_share(mode, w, dw, x, sx);
+							sum += both * in[min(max(sy, 0), (int)h - 1) * w + min(max(sx, 0), (int)w - 1)];
+							total += both;
+						}
+					}
+					sum = max(0, min(sum / total, 255));
+					worst = max(worst, fabs(sum - out[y * dw + x]));
+				}
+			}
+			CHECK(worst < 0.52, "%u, mode %d: off by %f", i, mode, worst);
+
+			/* parts are the same as in the whole */
+			rect.X = dw / 3;
+			rect.Y = dh / 2;
+			rect.Width = (dw - rect.X + 1) / 2;
+			rect.Height = (dh - rect.Y + 1) / 2;
+			hr = IWICBitmapScaler_CopyPixels(scaler, &rect, 40, sizeof(part), part);
+			CHECK(hr == S_OK, "%u, mode %d: %#lx", i, mode, hr);
+			for (int y = 0; y < rect.Height; y++)
+				CHECK(!memcmp(part + 40 * y, out + (rect.Y + y) * dw + rect.X, rect.Width), "%u, mode %d, row %d", i, mode, y);
+			rect.X = dw;
+			hr = IWICBitmapScaler_CopyPixels(scaler, &rect, 40, sizeof(part), part);
+			CHECK(hr == E_INVALIDARG, "%u, mode %d: %#lx", i, mode, hr);
+			IWICBitmapScaler_Release(scaler);
+		}
+		IWICBitmapSource_Release(source);
+	}
+
+	/* without a change of the size, nothing changes */
+	for (unsigned int i = 0; i < ARRAYSIZE(formats); i++) {
+		for (UINT j = 0; j < 1024; j++)
+			in[j] = formats[i] == &pbgra32 ? 0x20 : rand() | 1;
+		if (formats[i] == &pbgra32)
+			for (UINT j = 3; j < 1024; j += 4)
+				in[j] = 0x80;
+		if (formats[i] == &rgba128float)
+			for (UINT j = 0; j < 256; j++)
+				((float *)in)[j] = (j & 3) == 3 ? 1.0f : j / 100.0f;
+		source = create_source(formats[i], 8, 8, 128, in);
+		for (int mode = 0; mode < 5; mode++) {
+			UINT size = formats[i] == &bgr24 ? 24 : formats[i] == &bgr565 ? 16 : formats[i] == &rgba64 ? 64 :
+				formats[i] == &rgba128float ? 128 : 32;
+			UINT wrong = 0;
+
+			scaler = create_scaler(source, 8, 8, mode);
+			hr = IWICBitmapScaler_GetPixelFormat(scaler, &format);
+			CHECK(hr == S_OK && IsEqualGUID(&format, formats[i]), "%u, mode %d: %#lx", i, mode, hr);
+			hr = IWICBitmapScaler_CopyPixels(scaler, NULL, 128, sizeof(out), out);
+			CHECK(hr == S_OK, "%u, mode %d: %#lx", i, mode, hr);
+			for (UINT y = 0; y < 8; y++) {
+				/* what is multiplied with alpha and divided again can be off by a bit */
+				if (formats[i] == &bgra32 || formats[i] == &rgba64 || formats[i] == &rgba128float) {
+					for (UINT x = 0; x < 32; x++) {
+						const BYTE *a = in + 128 * y, *b = out + 128 * y;
+						if (size == 32) wrong += abs(a[x] - b[x]) > 0;
+						if (size == 64) wrong += abs(((WORD *)a)[x] - ((WORD *)b)[x]) > 1;
+						if (size == 128) wrong += fabsf(((float *)a)[x] - ((float *)b)[x]) > 1e-6f;
+					}
+				} else
+					wrong += memcmp(in + 128 * y, out + 128 * y, size) != 0;
+			}
+			CHECK(!wrong, "%u, mode %d: %u differences", i, mode, wrong);
+			IWICBitmapScaler_Release(scaler);
+		}
+		IWICBitmapSource_Release(source);
+	}
+
+	/* the colors of transparent pixels don't matter */
+	source = create_source(&bgra32, 2, 2, 8, alpha);
+	for (int mode = 1; mode < 5; mode++) {
+		scaler = create_scaler(source, 1, 1, mode);
+		hr = IWICBitmapScaler_CopyPixels(scaler, NULL, 4, 4, (BYTE *)pixels);
+		CHECK(hr == S_OK && pixels[0] == 0x80ff0000, "mode %d: %#lx, %08lx", mode, hr, pixels[0]);
+		IWICBitmapScaler_Release(scaler);
+	}
+	IWICBitmapSource_Release(source);
+
+	/* there are no colors between those of a palette */
+	in[0] = 0x00;
+	in[1] = 0x01;
+	hr = IWICImagingFactory_CreateBitmapFromMemory(factory, 2, 1, &indexed8, 2, 2, in, &bitmap);
+	CHECK(hr == S_OK, "%#lx", hr);
+	IWICImagingFactory_CreatePalette(factory, &palette);
+	IWICPalette_InitializeCustom(palette, colors, 2);
+	IWICBitmap_SetPalette(bitmap, palette);
+	scaler = create_scaler((IWICBitmapSource *)bitmap, 4, 1, WICBitmapInterpolationModeNearestNeighbor);
+	IWICBitmapScaler_GetPixelFormat(scaler, &format);
+	CHECK(IsEqualGUID(&format, &indexed8), "another format");
+	hr = IWICBitmapScaler_CopyPixels(scaler, NULL, 4, 4, out);
+	CHECK(hr == S_OK && *(DWORD *)out == 0x01010000, "%#lx, %08lx", hr, *(DWORD *)out);
+	IWICBitmapScaler_Release(scaler);
+	scaler = create_scaler((IWICBitmapSource *)bitmap, 4, 1, WICBitmapInterpolationModeLinear);
+	IWICBitmapScaler_GetPixelFormat(scaler, &format);
+	CHECK(IsEqualGUID(&format, &bgra32), "another format");
+	hr = IWICBitmapScaler_CopyPixels(scaler, NULL, 16, 16, (BYTE *)pixels);
+	CHECK(hr == S_OK && pixels[0] == 0xff000000 && pixels[1] == 0xff404040 && pixels[2] == 0xffbfbfbf && pixels[3] == 0xffffffff,
+	      "%#lx, %08lx %08lx %08lx %08lx", hr, pixels[0], pixels[1], pixels[2], pixels[3]);
+	IWICBitmapScaler_Release(scaler);
+	IWICPalette_Release(palette);
+	IWICBitmap_Release(bitmap);
+
+	/* positions beyond the range of 32-bit integers */
+	for (UINT j = 0; j < 70000; j++)
+		in[j] = j / 300;
+	source = create_source(&gray8, 70000, 1, 70000, in);
+	for (int mode = 0; mode < 5; mode++) {
+		scaler = create_scaler(source, 69999, 1, mode);
+		hr = IWICBitmapScaler_CopyPixels(scaler, NULL, 69999, 69999, out);
+		CHECK(hr == S_OK && out[0] == in[0] && abs(out[65000] - in[65000]) <= 1 && out[69998] == in[69999],
+		      "mode %d: %#lx, %u %u %u", mode, hr, out[0], out[65000], out[69998]);
+		IWICBitmapScaler_Release(scaler);
+	}
+	IWICBitmapSource_Release(source);
+
+	/* a photo */
+	hr = IWICImagingFactory_CreateBitmap(factory, 4000, 3000, &bgra32, WICBitmapCacheOnLoad, &bitmap);
+	CHECK(hr == S_OK, "%#lx", hr);
+	for (int mode = 0; mode < 5; mode++) {
+		BYTE *data = malloc(1000 * 750 * 4);
+
+		scaler = create_scaler((IWICBitmapSource *)bitmap, 1000, 750, mode);
+		start = seconds();
+		hr = IWICBitmapScaler_CopyPixels(scaler, NULL, 4000, 1000 * 750 * 4, data);
+		CHECK(hr == S_OK, "%#lx", hr);
+		printf("  12 million pixels to 0.75 million, mode %d: %.0f ms\n", mode, (seconds() - start) * 1000);
+		IWICBitmapScaler_Release(scaler);
+		free(data);
+	}
+	IWICBitmap_Release(bitmap);
+}
+
 static void test_encoder(void)
 {
 	static const DWORD pixels[4] = {0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff};
@@ -493,6 +706,7 @@ int main(void)
 		RUN(test_palettes);
 		RUN(test_transforms);
 		RUN(test_encoder);
+		RUN(test_scaler);
 	}
 	return finish("wic");
 }

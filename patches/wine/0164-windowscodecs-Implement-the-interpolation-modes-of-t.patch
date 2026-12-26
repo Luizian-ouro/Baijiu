@@ -1,0 +1,570 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sat, 26 Dec 2026 20:08:28 +0000
+Subject: [PATCH] windowscodecs: Implement the interpolation modes of the
+ scaler.
+
+Linear, cubic and high quality cubic interpolation and Fant's algorithm, for
+all formats that the converters know. The colors of transparent pixels don't
+count. All modes took the nearest pixel before, whose position also was wrong
+for sizes whose product doesn't fit into 32 bits.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/windowscodecs/scaler.c | 426 +++++++++++++++++++++++++++---------
+ include/wincodec.idl        |   1 +
+ 2 files changed, 324 insertions(+), 103 deletions(-)
+
+diff --git a/dlls/windowscodecs/scaler.c b/dlls/windowscodecs/scaler.c
+index 3710944..7c05f2e 100644
+--- a/dlls/windowscodecs/scaler.c
++++ b/dlls/windowscodecs/scaler.c
+@@ -25,12 +25,26 @@
+ #include "winbase.h"
+ #include "objbase.h"
+ 
++#include <math.h>
++
+ #include "wincodecs_private.h"
+ 
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wincodecs);
+ 
++/* The source pixels that go into each pixel along one axis of the result, and their weights. */
++struct filter
++{
++    struct filter_entry
++    {
++        UINT start, count;
++        size_t weight;      /* index of the first one */
++    } *entries;
++    float *weights;
++    UINT max_count;
++};
++
+ typedef struct BitmapScaler {
+     IWICBitmapScaler IWICBitmapScaler_iface;
+     LONG ref;
+@@ -38,10 +52,9 @@ typedef struct BitmapScaler {
+     IWICBitmapSource *source;
+     UINT width, height;
+     UINT src_width, src_height;
+-    WICBitmapInterpolationMode mode;
+     UINT bpp;
+-    void (*fn_get_required_source_rect)(struct BitmapScaler*,UINT,UINT,WICRect*);
+-    void (*fn_copy_scanline)(struct BitmapScaler*,UINT,UINT,UINT,BYTE**,UINT,UINT,BYTE*);
++    const struct pixel_layout *layout; /* NULL to take the nearest pixels */
++    struct filter columns, rows;
+     CRITICAL_SECTION lock; /* must be held when initialized */
+ } BitmapScaler;
+ 
+@@ -55,6 +68,107 @@ static inline BitmapScaler *impl_from_IMILBitmapScaler(IMILBitmapScaler *iface)
+     return CONTAINING_RECORD(iface, BitmapScaler, IMILBitmapScaler_iface);
+ }
+ 
++static void free_filter(struct filter *filter)
++{
++    free(filter->entries);
++    free(filter->weights);
++    memset(filter, 0, sizeof(*filter));
++}
++
++/* The cubic spline that goes through the original values (Catmull-Rom). */
++static double get_cubic_weight(double x)
++{
++    x = fabs(x);
++    if (x >= 2.0) return 0.0;
++    if (x >= 1.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
++    return (1.5 * x - 2.5) * x * x + 1.0;
++}
++
++/* Get the weight of the source pixel from x to x + 1 for the part of the source around a center. */
++static double get_weight(WICBitmapInterpolationMode mode, double scale, double center, double x)
++{
++    switch (mode)
++    {
++    case WICBitmapInterpolationModeCubic:
++        return get_cubic_weight(x + 0.5 - center);
++
++    case WICBitmapInterpolationModeHighQualityCubic:
++        return get_cubic_weight((x + 0.5 - center) / max(scale, 1.0));
++
++    case WICBitmapInterpolationModeFant:
++        if (scale > 1.0) /* the part of the pixel that is covered */
++            return max(0.0, min(x + 1.0, center + scale / 2.0) - max(x, center - scale / 2.0));
++        /* fall through */
++
++    default:
++        return max(0.0, 1.0 - fabs(x + 0.5 - center));
++    }
++}
++
++static HRESULT init_filter(struct filter *filter, WICBitmapInterpolationMode mode, UINT src_size, UINT dst_size)
++{
++    double scale = (double)src_size / dst_size, radius;
++    size_t capacity, used = 0;
++    UINT i;
++
++    switch (mode)
++    {
++    case WICBitmapInterpolationModeCubic: radius = 2.0; break;
++    case WICBitmapInterpolationModeHighQualityCubic: radius = 2.0 * max(scale, 1.0); break;
++    case WICBitmapInterpolationModeFant: radius = max(scale / 2.0, 1.0); break;
++    default: radius = 1.0; break;
++    }
++
++    capacity = min(2.0 * radius + 3.0, src_size) + 1;
++    if (capacity > (SIZE_T)-1 / sizeof(*filter->weights) / dst_size) return E_OUTOFMEMORY;
++    filter->entries = malloc(dst_size * sizeof(*filter->entries));
++    filter->weights = malloc(dst_size * capacity * sizeof(*filter->weights));
++    if (!filter->entries || !filter->weights) return E_OUTOFMEMORY;
++
++    for (i = 0; i < dst_size; ++i)
++    {
++        double center = (i + 0.5) * scale, first = floor(center - radius), last = ceil(center + radius) - 1.0, x, sum = 0.0;
++        struct filter_entry *entry = &filter->entries[i];
++        float *weights = filter->weights + used;
++        UINT j;
++
++        entry->start = min(max(first, 0.0), src_size - 1);
++        entry->count = min(max(last, 0.0), src_size - 1) - entry->start + 1;
++        memset(weights, 0, entry->count * sizeof(*weights));
++        /* the pixels at the edges continue outside of the source */
++        for (x = first; x <= last; x += 1.0)
++        {
++            double weight = get_weight(mode, scale, center, x);
++            weights[(UINT)min(max(x, 0.0), src_size - 1) - entry->start] += weight;
++            sum += weight;
++        }
++        for (j = 0; j < entry->count; ++j) weights[j] /= sum;
++
++        while (entry->count > 1 && fabsf(weights[entry->count - 1]) < 1e-6f) --entry->count;
++        for (j = 0; j < entry->count - 1 && fabsf(weights[j]) < 1e-6f; ++j) ;
++        entry->start += j;
++        entry->count -= j;
++        entry->weight = used + j;
++        used += j + entry->count;
++    }
++
++    /* no pixel may need an earlier one of the source than the pixel before it */
++    for (i = dst_size; i-- > 0;)
++    {
++        struct filter_entry *entry = &filter->entries[i];
++
++        if (i < dst_size - 1 && entry->start > entry[1].start)
++        {
++            UINT diff = entry->start - entry[1].start;
++            entry->start -= diff;
++            entry->count += diff;
++            entry->weight -= diff;
++        }
++        filter->max_count = max(filter->max_count, entry->count);
++    }
++    return S_OK;
++}
++
+ static HRESULT WINAPI BitmapScaler_QueryInterface(IWICBitmapScaler *iface, REFIID iid,
+     void **ppv)
+ {
+@@ -106,6 +220,8 @@ static ULONG WINAPI BitmapScaler_Release(IWICBitmapScaler *iface)
+         This->lock.DebugInfo->Spare[0] = 0;
+         DeleteCriticalSection(&This->lock);
+         if (This->source) IWICBitmapSource_Release(This->source);
++        free_filter(&This->columns);
++        free_filter(&This->rows);
+         free(This);
+     }
+ 
+@@ -178,29 +294,178 @@ static HRESULT WINAPI BitmapScaler_CopyPalette(IWICBitmapScaler *iface,
+     return IWICBitmapSource_CopyPalette(This->source, pIPalette);
+ }
+ 
+-static void NearestNeighbor_GetRequiredSourceRect(BitmapScaler *This,
+-    UINT x, UINT y, WICRect *src_rect)
++static HRESULT copy_nearest_pixels(BitmapScaler *This, const WICRect *rect, UINT stride, BYTE *buffer)
++{
++    UINT src_x = (ULONGLONG)rect->X * This->src_width / This->width;
++    UINT src_y = (ULONGLONG)rect->Y * This->src_height / This->height;
++    UINT size = This->bpp / 8, src_stride, x, y;
++    WICRect src_rect;
++    ULONGLONG src_size;
++    BYTE *data;
++    HRESULT hr;
++
++    src_rect.X = src_x;
++    src_rect.Y = src_y;
++    src_rect.Width = (ULONGLONG)(rect->X + rect->Width - 1) * This->src_width / This->width - src_x + 1;
++    src_rect.Height = (ULONGLONG)(rect->Y + rect->Height - 1) * This->src_height / This->height - src_y + 1;
++
++    src_stride = src_rect.Width * size;
++    src_size = (ULONGLONG)src_stride * src_rect.Height;
++    if (src_size > 0x7fffffff || !(data = malloc(src_size))) return E_OUTOFMEMORY;
++
++    hr = IWICBitmapSource_CopyPixels(This->source, &src_rect, src_stride, src_size, data);
++    for (y = 0; SUCCEEDED(hr) && y < rect->Height; ++y)
++    {
++        const BYTE *src = data + (size_t)((ULONGLONG)(rect->Y + y) * This->src_height / This->height - src_y) * src_stride;
++        BYTE *dst = buffer + (size_t)y * stride;
++
++        for (x = 0; x < rect->Width; ++x)
++            memcpy(dst + x * size, src + ((ULONGLONG)(rect->X + x) * This->src_width / This->width - src_x) * size, size);
++    }
++
++    free(data);
++    return hr;
++}
++
++/* Colors only have the weight of their alpha value, otherwise those of invisible pixels would show. */
++static void premultiply_pixels(struct pixel *pixels, UINT count)
++{
++    UINT i, c;
++
++    for (i = 0; i < count; ++i)
++        for (c = 0; c < 4; ++c) pixels[i].v[c] *= pixels[i].a;
++}
++
++static void unpremultiply_pixels(struct pixel *pixels, UINT count)
++{
++    UINT i, c;
++
++    for (i = 0; i < count; ++i)
++    {
++        float factor = pixels[i].a > 1e-6f ? 1.0f / pixels[i].a : 0.0f;
++        for (c = 0; c < 4; ++c) pixels[i].v[c] *= factor;
++    }
++}
++
++/* cubic interpolation can leave the range of alpha values, and that of the colors that belong to them */
++static void limit_pixels(const struct pixel_layout *layout, struct pixel *pixels, UINT count)
++{
++    UINT i, c;
++
++    for (i = 0; i < count; ++i)
++    {
++        pixels[i].a = max(0.0f, min(pixels[i].a, 1.0f));
++        if (!layout->premultiplied || layout->type == VALUE_HALF || layout->type == VALUE_FLOAT) continue;
++        for (c = 0; c < 4; ++c) pixels[i].v[c] = min(pixels[i].v[c], pixels[i].a);
++    }
++}
++
++static void filter_row(const struct filter *filter, const struct pixel *src, UINT src_x, struct pixel *dst, UINT x, UINT count)
+ {
+-    src_rect->X = x * This->src_width / This->width;
+-    src_rect->Y = y * This->src_height / This->height;
+-    src_rect->Width = src_rect->Height = 1;
++    UINT i, j;
++
++    for (i = 0; i < count; ++i)
++    {
++        const struct filter_entry *entry = &filter->entries[x + i];
++        const float *weights = filter->weights + entry->weight;
++        const struct pixel *p = src + (entry->start - src_x);
++        struct pixel sum = {{0.0f}};
++
++        for (j = 0; j < entry->count; ++j, ++p)
++        {
++            sum.v[0] += p->v[0] * weights[j];
++            sum.v[1] += p->v[1] * weights[j];
++            sum.v[2] += p->v[2] * weights[j];
++            sum.v[3] += p->v[3] * weights[j];
++            sum.a += p->a * weights[j];
++        }
++        dst[i] = sum;
++    }
+ }
+ 
+-static void NearestNeighbor_CopyScanline(BitmapScaler *This,
+-    UINT dst_x, UINT dst_y, UINT dst_width,
+-    BYTE **src_data, UINT src_data_x, UINT src_data_y, BYTE *pbBuffer)
++static void add_row(struct pixel *dst, const struct pixel *src, float weight, UINT count)
+ {
+     UINT i;
+-    UINT bytesperpixel = This->bpp/8;
+-    UINT src_x, src_y;
+ 
+-    src_y = dst_y * This->src_height / This->height - src_data_y;
++    for (i = 0; i < count; ++i)
++    {
++        dst[i].v[0] += src[i].v[0] * weight;
++        dst[i].v[1] += src[i].v[1] * weight;
++        dst[i].v[2] += src[i].v[2] * weight;
++        dst[i].v[3] += src[i].v[3] * weight;
++        dst[i].a += src[i].a * weight;
++    }
++}
++
++/* Rows of the source are read in groups, filtered horizontally, and kept as long as a row of the result needs them. */
++static HRESULT copy_filtered_pixels(BitmapScaler *This, const WICRect *rect, UINT stride, BYTE *buffer)
++{
++    static const UINT group_size = 0x100000;
++    const struct filter_entry *entry = &This->columns.entries[rect->X], *row;
++    const struct pixel_layout *layout = This->layout;
++    BOOL straight_alpha = layout->alpha >= 0 && !layout->premultiplied;
++    UINT src_x = entry->start, src_end = 0, ring_size = This->rows.max_count;
++    UINT src_stride, group_rows, group_start = 0, group_end = 0, next_row, last_row, x, y, i;
++    struct pixel *ring = NULL, *line = NULL, *result = NULL;
++    size_t width = rect->Width;
++    BYTE *data = NULL;
++    HRESULT hr = S_OK;
++
++    for (x = 0; x < width; ++x)
++    {
++        src_x = min(src_x, entry[x].start);
++        src_end = max(src_end, entry[x].start + entry[x].count);
++    }
++    next_row = This->rows.entries[rect->Y].start;
++    row = &This->rows.entries[rect->Y + rect->Height - 1];
++    last_row = row->start + row->count;
++
++    src_stride = (get_row_size(layout, src_end - src_x) + 3) & ~3;
++    group_rows = max(1, min(group_size / src_stride, last_row - next_row));
++
++    if (ring_size > (SIZE_T)-1 / sizeof(*ring) / width) return E_OUTOFMEMORY;
++    ring = malloc(ring_size * width * sizeof(*ring));
++    line = malloc((src_end - src_x) * sizeof(*line));
++    result = malloc(width * sizeof(*result));
++    data = malloc((size_t)src_stride * group_rows);
++    if (!ring || !line || !result || !data) hr = E_OUTOFMEMORY;
+ 
+-    for (i=0; i<dst_width; i++)
++    for (y = 0; SUCCEEDED(hr) && y < rect->Height; ++y)
+     {
+-        src_x = (dst_x + i) * This->src_width / This->width - src_data_x;
+-        memcpy(pbBuffer + bytesperpixel * i, src_data[src_y] + bytesperpixel * src_x, bytesperpixel);
++        row = &This->rows.entries[rect->Y + y];
++
++        for (next_row = max(next_row, row->start); next_row < row->start + row->count; ++next_row)
++        {
++            if (next_row >= group_end)
++            {
++                WICRect src_rect = {src_x, next_row, src_end - src_x, min(group_rows, last_row - next_row)};
++
++                hr = IWICBitmapSource_CopyPixels(This->source, &src_rect, src_stride, src_stride * src_rect.Height, data);
++                if (FAILED(hr)) break;
++                group_start = next_row;
++                group_end = next_row + src_rect.Height;
++            }
++
++            load_pixels(layout, data + (size_t)(next_row - group_start) * src_stride, NULL, line, src_end - src_x);
++            if (straight_alpha) premultiply_pixels(line, src_end - src_x);
++            filter_row(&This->columns, line, src_x, ring + next_row % ring_size * width, rect->X, width);
++        }
++        if (FAILED(hr)) break;
++
++        memset(result, 0, width * sizeof(*result));
++        for (i = 0; i < row->count; ++i)
++            add_row(result, ring + (row->start + i) % ring_size * width, This->rows.weights[row->weight + i], width);
++
++        if (layout->alpha >= 0) limit_pixels(layout, result, width);
++        if (straight_alpha) unpremultiply_pixels(result, width);
++        store_pixels(layout, result, buffer + (size_t)y * stride, width);
+     }
++
++    free(ring);
++    free(line);
++    free(result);
++    free(data);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI BitmapScaler_CopyPixels(IWICBitmapScaler *iface,
+@@ -209,13 +474,7 @@ static HRESULT WINAPI BitmapScaler_CopyPixels(IWICBitmapScaler *iface,
+     BitmapScaler *This = impl_from_IWICBitmapScaler(iface);
+     HRESULT hr;
+     WICRect dest_rect;
+-    WICRect src_rect_ul, src_rect_br, src_rect;
+-    BYTE **src_rows;
+-    BYTE *src_bits;
+     ULONG bytesperrow;
+-    ULONG src_bytesperrow;
+-    ULONG buffer_size;
+-    UINT y;
+ 
+     TRACE("(%p,%s,%u,%u,%p)\n", iface, debug_wic_rect(prc), cbStride, cbBufferSize, pbBuffer);
+ 
+@@ -236,8 +495,9 @@ static HRESULT WINAPI BitmapScaler_CopyPixels(IWICBitmapScaler *iface,
+         dest_rect.Height = This->height;
+     }
+ 
+-    if (dest_rect.X < 0 || dest_rect.Y < 0 ||
+-        dest_rect.X+dest_rect.Width > This->width|| dest_rect.Y+dest_rect.Height > This->height)
++    if (dest_rect.X < 0 || dest_rect.Y < 0 || dest_rect.Width <= 0 || dest_rect.Height <= 0 ||
++        dest_rect.X > This->width || dest_rect.Width > This->width - dest_rect.X ||
++        dest_rect.Y > This->height || dest_rect.Height > This->height - dest_rect.Y)
+     {
+         hr = E_INVALIDARG;
+         goto end;
+@@ -251,60 +511,16 @@ static HRESULT WINAPI BitmapScaler_CopyPixels(IWICBitmapScaler *iface,
+         goto end;
+     }
+ 
+-    if (cbStride * (dest_rect.Height - 1) + bytesperrow > cbBufferSize)
++    if ((ULONGLONG)cbStride * (dest_rect.Height - 1) + bytesperrow > cbBufferSize)
+     {
+         hr = E_INVALIDARG;
+         goto end;
+     }
+ 
+-    /* MSDN recommends calling CopyPixels once for each scanline from top to
+-     * bottom, and claims codecs optimize for this. Ideally, when called in this
+-     * way, we should avoid requesting a scanline from the source more than
+-     * once, by saving the data that will be useful for the next scanline after
+-     * the call returns. The GetRequiredSourceRect/CopyScanline functions are
+-     * designed to make it possible to do this in a generic way, but for now we
+-     * just grab all the data we need in each call. */
+-
+-    This->fn_get_required_source_rect(This, dest_rect.X, dest_rect.Y, &src_rect_ul);
+-    This->fn_get_required_source_rect(This, dest_rect.X+dest_rect.Width-1,
+-        dest_rect.Y+dest_rect.Height-1, &src_rect_br);
+-
+-    src_rect.X = src_rect_ul.X;
+-    src_rect.Y = src_rect_ul.Y;
+-    src_rect.Width = src_rect_br.Width + src_rect_br.X - src_rect_ul.X;
+-    src_rect.Height = src_rect_br.Height + src_rect_br.Y - src_rect_ul.Y;
+-
+-    src_bytesperrow = (src_rect.Width * This->bpp + 7)/8;
+-    buffer_size = src_bytesperrow * src_rect.Height;
+-
+-    src_rows = malloc(sizeof(BYTE*) * src_rect.Height);
+-    src_bits = malloc(buffer_size);
+-
+-    if (!src_rows || !src_bits)
+-    {
+-        free(src_rows);
+-        free(src_bits);
+-        hr = E_OUTOFMEMORY;
+-        goto end;
+-    }
+-
+-    for (y=0; y<src_rect.Height; y++)
+-        src_rows[y] = src_bits + y * src_bytesperrow;
+-
+-    hr = IWICBitmapSource_CopyPixels(This->source, &src_rect, src_bytesperrow,
+-        buffer_size, src_bits);
+-
+-    if (SUCCEEDED(hr))
+-    {
+-        for (y=0; y < dest_rect.Height; y++)
+-        {
+-            This->fn_copy_scanline(This, dest_rect.X, dest_rect.Y+y, dest_rect.Width,
+-                src_rows, src_rect.X, src_rect.Y, pbBuffer + cbStride * y);
+-        }
+-    }
+-
+-    free(src_rows);
+-    free(src_bits);
++    if (This->layout)
++        hr = copy_filtered_pixels(This, &dest_rect, cbStride, pbBuffer);
++    else
++        hr = copy_nearest_pixels(This, &dest_rect, cbStride, pbBuffer);
+ 
+ end:
+     LeaveCriticalSection(&This->lock);
+@@ -335,8 +551,6 @@ static HRESULT WINAPI BitmapScaler_Initialize(IWICBitmapScaler *iface,
+ 
+     This->width = uiWidth;
+     This->height = uiHeight;
+-    This->mode = mode;
+-
+     hr = IWICBitmapSource_GetSize(pISource, &This->src_width, &This->src_height);
+ 
+     if (SUCCEEDED(hr))
+@@ -347,28 +561,41 @@ static HRESULT WINAPI BitmapScaler_Initialize(IWICBitmapScaler *iface,
+         hr = get_pixelformat_bpp(&src_pixelformat, &This->bpp);
+     }
+ 
++    if (SUCCEEDED(hr) && mode != WICBitmapInterpolationModeNearestNeighbor)
++    {
++        if (mode > WICBitmapInterpolationModeHighQualityCubic)
++            FIXME("unsupported mode %i\n", mode);
++        else if (!(This->layout = get_pixel_layout(&src_pixelformat)))
++            FIXME("no interpolation for format %s\n", debugstr_guid(&src_pixelformat));
++    }
++
+     if (SUCCEEDED(hr))
+     {
+-        switch (mode)
++        /* there are no colors between those of a palette */
++        if (This->bpp % 8 || (This->layout && This->layout->type == VALUE_INDEX))
+         {
+-        default:
+-            FIXME("unsupported mode %i\n", mode);
+-            /* fall-through */
+-        case WICBitmapInterpolationModeNearestNeighbor:
+-            if ((This->bpp % 8) == 0)
+-            {
+-                IWICBitmapSource_AddRef(pISource);
+-                This->source = pISource;
+-            }
+-            else
+-            {
+-                hr = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA,
+-                    pISource, &This->source);
+-                This->bpp = 32;
+-            }
+-            This->fn_get_required_source_rect = NearestNeighbor_GetRequiredSourceRect;
+-            This->fn_copy_scanline = NearestNeighbor_CopyScanline;
+-            break;
++            hr = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, pISource, &This->source);
++            if (This->layout) This->layout = get_pixel_layout(&GUID_WICPixelFormat32bppBGRA);
++            This->bpp = 32;
++        }
++        else
++        {
++            IWICBitmapSource_AddRef(pISource);
++            This->source = pISource;
++        }
++    }
++
++    if (SUCCEEDED(hr) && This->layout)
++    {
++        hr = init_filter(&This->columns, mode, This->src_width, This->width);
++        if (SUCCEEDED(hr)) hr = init_filter(&This->rows, mode, This->src_height, This->height);
++        if (FAILED(hr))
++        {
++            free_filter(&This->columns);
++            free_filter(&This->rows);
++            IWICBitmapSource_Release(This->source);
++            This->source = NULL;
++            This->layout = NULL;
+         }
+     }
+ 
+@@ -514,19 +741,12 @@ HRESULT BitmapScaler_Create(IWICBitmapScaler **scaler)
+ {
+     BitmapScaler *This;
+ 
+-    This = malloc(sizeof(BitmapScaler));
++    This = calloc(1, sizeof(BitmapScaler));
+     if (!This) return E_OUTOFMEMORY;
+ 
+     This->IWICBitmapScaler_iface.lpVtbl = &BitmapScaler_Vtbl;
+     This->IMILBitmapScaler_iface.lpVtbl = &IMILBitmapScaler_Vtbl;
+     This->ref = 1;
+-    This->source = NULL;
+-    This->width = 0;
+-    This->height = 0;
+-    This->src_width = 0;
+-    This->src_height = 0;
+-    This->mode = 0;
+-    This->bpp = 0;
+     InitializeCriticalSectionEx(&This->lock, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+     This->lock.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": BitmapScaler.lock");
+ 
+diff --git a/include/wincodec.idl b/include/wincodec.idl
+index 5ff1371..df8028b 100644
+--- a/include/wincodec.idl
++++ b/include/wincodec.idl
+@@ -81,6 +81,7 @@ typedef enum WICBitmapInterpolationMode {
+     WICBitmapInterpolationModeLinear = 0x00000001,
+     WICBitmapInterpolationModeCubic = 0x00000002,
+     WICBitmapInterpolationModeFant = 0x00000003,
++    WICBitmapInterpolationModeHighQualityCubic = 0x00000004,
+     WICBITMAPINTERPOLATIONMODE_FORCE_DWORD = CODEC_FORCE_DWORD
+ } WICBitmapInterpolationMode;
+ 
+-- 
+2.43.0
+
