@@ -14,6 +14,8 @@ without a graphics card and without hardware virtualization, so:
 | Running `.exe` and `.dll` files directly | works | 6.8, 7.0 |
 | Win32 programs, 32-bit and 64-bit | works | own tests; Wine's conformance tests for ntdll and part of kernel32, see below |
 | Wait completion packets | work | own tests on 6.8, 7.0 and 7.4; without the module as well |
+| Local procedure calls (ALPC) | requests, datagrams, callbacks, handles, shared memory, impersonation, completion ports. No completion lists, no security contexts, not the older LPC functions | own test with clients in threads and processes, 32-bit and 64-bit, on 7.0; without the module as well |
+| Windows Runtime | what desktop programs with .NET or WinUI 3 have asked for so far: error information, addresses, deferrals, the application object, private message endpoints of CoreMessaging | own test, 32-bit and 64-bit, without the module |
 | Touch and pen input | the functions exist and touch events of X11 arrive as pointer messages; the size of a contact is unknown, and there are no data from pens (pressure, tilt) | Wine's tests, **not with a touch screen** |
 | Direct3D 11 | works | own test, 6.8, 7.0 |
 | Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |

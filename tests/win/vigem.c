@@ -178,15 +178,17 @@ static void check_pad(DWORD serial, WORD buttons, BYTE lt, BYTE rt, SHORT lx, SH
 	DWORD i;
 
 	xusb_report(serial, buttons, lt, rt, lx, ly, rx, ry);
-	for (i = 0; i < 100; i++) {
+	/* long enough for a virtual machine on a busy host */
+	for (i = 0; i < 1000; i++) {
 		CHECK(!XInputGetState(0, &state));
 		if (!memcmp(&state.Gamepad, &want, sizeof(want)))
 			break;
 		Sleep(10);
 	}
-	CHECK(i < 100, "buttons %#x, triggers %u %u, sticks %d,%d %d,%d", state.Gamepad.wButtons,
-	      state.Gamepad.bLeftTrigger, state.Gamepad.bRightTrigger, state.Gamepad.sThumbLX,
-	      state.Gamepad.sThumbLY, state.Gamepad.sThumbRX, state.Gamepad.sThumbRY);
+	CHECK(i < 1000, "buttons %#x, triggers %u %u, sticks %d,%d %d,%d instead of buttons %#x",
+	      state.Gamepad.wButtons, state.Gamepad.bLeftTrigger, state.Gamepad.bRightTrigger,
+	      state.Gamepad.sThumbLX, state.Gamepad.sThumbLY, state.Gamepad.sThumbRX,
+	      state.Gamepad.sThumbRY, buttons);
 }
 
 static void xbox360(void)

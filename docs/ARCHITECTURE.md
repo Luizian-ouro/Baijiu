@@ -105,6 +105,12 @@ then the server.
 operations. Wine has a copy of both; `scripts/export-patches.sh` checks that
 they are the same.
 
+Not everything belongs in the module. Advanced local procedure calls (ALPC), for example,
+are a kernel interface on Windows, but here they live in `wineserver` (`server/alpc.c`):
+a message always means a switch to another process, checks of who the sender is, and
+views of shared memory, all of which the server knows about already. The events, semaphores
+and completion ports that announce the messages are those of the module.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel
