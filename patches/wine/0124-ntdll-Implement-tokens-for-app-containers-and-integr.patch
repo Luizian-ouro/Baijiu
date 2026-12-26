@@ -1,0 +1,869 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sat, 26 Dec 2026 08:51:11 +0000
+Subject: [PATCH] ntdll: Implement tokens for app containers and integrity
+ levels of tokens.
+
+NtCreateLowBoxToken() returned no token. Now it returns one that knows its
+container, its capabilities and its integrity level, which programs can also
+change. Access checks ignore containers, because files and most objects have no
+access rights for them here.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/security.c | 208 +++++++++++++++++++++++++++++++++----
+ dlls/wow64/security.c      |  64 +++++++++++-
+ dlls/wow64/struct32.h      |  24 +++++
+ include/winnt.h            |   8 ++
+ include/winternl.h         |  41 ++++++++
+ server/directory.c         |  13 ++-
+ server/protocol.def        |  30 ++++++
+ server/token.c             | 177 ++++++++++++++++++++++++++++++-
+ 8 files changed, 536 insertions(+), 29 deletions(-)
+
+diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+index 8c5c310..3ec2ad1 100644
+--- a/dlls/ntdll/unix/security.c
++++ b/dlls/ntdll/unix/security.c
+@@ -357,8 +357,8 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         0,    /* TokenLogonSid */
+         sizeof(DWORD), /* TokenIsAppContainer */
+         0,    /* TokenCapabilities */
+-        sizeof(TOKEN_APPCONTAINER_INFORMATION) + sizeof(SID), /* TokenAppContainerSid */
+-        0,    /* TokenAppContainerNumber */
++        0,    /* TokenAppContainerSid */
++        sizeof(DWORD), /* TokenAppContainerNumber */
+         0,    /* TokenUserClaimAttributes*/
+         0,    /* TokenDeviceClaimAttributes */
+         0,    /* TokenRestrictedUserClaimAttributes */
+@@ -367,7 +367,12 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         0,    /* TokenRestrictedDeviceGroups */
+         0,    /* TokenSecurityAttributes */
+         0,    /* TokenIsRestricted */
+-        0     /* TokenProcessTrustLevel */
++        0,    /* TokenProcessTrustLevel */
++        0,    /* TokenPrivateNameSpace */
++        0,    /* TokenSingletonAttributes */
++        0,    /* TokenBnoIsolation */
++        0,    /* TokenChildProcessFlags */
++        sizeof(DWORD), /* TokenIsLessPrivilegedAppContainer */
+     };
+ 
+     ULONG len = 0;
+@@ -375,7 +380,7 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+ 
+     TRACE( "(%p,%s,%p,%d,%p)\n", token, debugstr_TokenInformationClass(class), info, length, retlen );
+ 
+-    if (class < MaxTokenInfoClass) len = info_len[class];
++    if (class < ARRAY_SIZE(info_len)) len = info_len[class];
+     if (retlen) *retlen = len;
+     if (length < len) return STATUS_BUFFER_TOO_SMALL;
+ 
+@@ -426,6 +431,7 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+ 
+     case TokenGroups:
+     case TokenLogonSid:
++    case TokenCapabilities:
+     {
+         /* reply buffer is always shorter than output one */
+         void *buffer = malloc( length );
+@@ -436,6 +442,7 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         {
+             req->handle = wine_server_obj_handle( token );
+             req->attr_mask = (class == TokenLogonSid) ? SE_GROUP_LOGON_ID : 0;
++            req->capabilities = (class == TokenCapabilities);
+             wine_server_set_reply( req, buffer, length );
+             status = wine_server_call( req );
+ 
+@@ -633,16 +640,26 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+ 
+     case TokenIntegrityLevel:
+         {
+-            /* report always "S-1-16-12288" (high mandatory level) for now */
++            /* "S-1-16-12288" (high mandatory level) unless programs have changed it */
+             static const SID high_level = {SID_REVISION, 1, {SECURITY_MANDATORY_LABEL_AUTHORITY},
+                                                             {SECURITY_MANDATORY_HIGH_RID}};
+ 
+             TOKEN_MANDATORY_LABEL *tml = info;
+-            PSID psid = tml + 1;
++            SID *sid = (SID *)(tml + 1);
+ 
+-            tml->Label.Sid = psid;
+-            tml->Label.Attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
+-            memcpy( psid, &high_level, sizeof(SID) );
++            SERVER_START_REQ( get_token_info )
++            {
++                req->handle = wine_server_obj_handle( token );
++                status = wine_server_call( req );
++                if (!status)
++                {
++                    tml->Label.Sid = sid;
++                    tml->Label.Attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
++                    *sid = high_level;
++                    sid->SubAuthority[0] = reply->integrity;
++                }
++            }
++            SERVER_END_REQ;
+         }
+         break;
+ 
+@@ -654,17 +671,45 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+     case TokenAppContainerSid:
+         {
+             TOKEN_APPCONTAINER_INFORMATION *container = info;
+-            FIXME("QueryInformationToken( ..., TokenAppContainerSid, ...) semi-stub\n");
+-            container->TokenAppContainer = NULL;
++            SID *sid = (SID *)(container + 1);
++            data_size_t size = 0;
++
++            SERVER_START_REQ( get_token_sid )
++            {
++                req->handle = wine_server_obj_handle( token );
++                req->which_sid = class;
++                if (length > sizeof(*container)) wine_server_set_reply( req, sid, length - sizeof(*container) );
++                status = wine_server_call( req );
++                size = reply->sid_len;
++            }
++            SERVER_END_REQ;
++
++            if (status == STATUS_NOT_FOUND)
++            {
++                /* programs outside of containers get no SID */
++                status = STATUS_SUCCESS;
++                sid = NULL;
++                if (length < sizeof(*container)) status = STATUS_BUFFER_TOO_SMALL;
++            }
++            if (retlen && (!status || status == STATUS_BUFFER_TOO_SMALL)) *retlen = sizeof(*container) + size;
++            if (!status) container->TokenAppContainer = sid;
+         }
+         break;
+ 
+     case TokenIsAppContainer:
++    case TokenAppContainerNumber:
++    case TokenIsLessPrivilegedAppContainer:
++        SERVER_START_REQ( get_token_info )
+         {
+-            TRACE("TokenIsAppContainer semi-stub\n");
+-            *(DWORD *)info = 0;
+-            break;
++            req->handle = wine_server_obj_handle( token );
++            status = wine_server_call( req );
++            if (status) /* nothing */;
++            else if (class == TokenIsAppContainer) *(DWORD *)info = !!reply->container;
++            else if (class == TokenAppContainerNumber) *(DWORD *)info = reply->container;
++            else *(DWORD *)info = reply->no_all_packages;
+         }
++        SERVER_END_REQ;
++        break;
+ 
+     case TokenLinkedToken:
+         SERVER_START_REQ( create_linked_token )
+@@ -739,9 +784,75 @@ NTSTATUS WINAPI NtSetInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS cla
+         break;
+ 
+     case TokenIntegrityLevel:
+-        FIXME( "TokenIntegrityLevel stub!\n" );
++    {
++        const TOKEN_MANDATORY_LABEL *label = info;
++        const SID *sid;
++
++        if (length < sizeof(*label))
++        {
++            ret = STATUS_INFO_LENGTH_MISMATCH;
++            break;
++        }
++        if (!label || !(sid = label->Label.Sid))
++        {
++            ret = STATUS_ACCESS_VIOLATION;
++            break;
++        }
++        if (sid->SubAuthorityCount != 1 || sid->IdentifierAuthority.Value[5] != 16 /* label authority */)
++        {
++            ret = STATUS_INVALID_SID;
++            break;
++        }
++        SERVER_START_REQ( set_token_info )
++        {
++            req->handle    = wine_server_obj_handle( token );
++            req->mask      = SET_TOKEN_INFO_INTEGRITY;
++            req->integrity = sid->SubAuthority[0];
++            ret = wine_server_call( req );
++        }
++        SERVER_END_REQ;
++        break;
++    }
++
++    case TokenSecurityAttributes:
++    {
++        static const WCHAR no_packagesW[] = {'W','I','N',':','/','/','N','O','A','L','L','A','P','P','P','K','G'};
++        const TOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION *attrs = info;
++        ULONG i;
++
++        if (length < sizeof(*attrs))
++        {
++            ret = STATUS_INFO_LENGTH_MISMATCH;
++            break;
++        }
++        if (!attrs || !attrs->Attributes || !attrs->Operations)
++        {
++            ret = STATUS_ACCESS_VIOLATION;
++            break;
++        }
+         ret = STATUS_SUCCESS;
++        for (i = 0; i < attrs->Attributes->AttributeCount && !ret; i++)
++        {
++            const TOKEN_SECURITY_ATTRIBUTE_V1 *attr = &attrs->Attributes->Attribute.pAttributeV1[i];
++
++            if (attr->Name.Length != sizeof(no_packagesW) ||
++                memcmp( attr->Name.Buffer, no_packagesW, sizeof(no_packagesW) ) ||
++                attrs->Operations[i] == TOKEN_SECURITY_ATTRIBUTE_OPERATION_DELETE)
++            {
++                FIXME( "ignoring attribute %s, operation %u\n",
++                       debugstr_us( &attr->Name ), attrs->Operations[i] );
++                continue;
++            }
++            SERVER_START_REQ( set_token_info )
++            {
++                req->handle = wine_server_obj_handle( token );
++                req->mask   = SET_TOKEN_INFO_NO_ALL_PACKAGES;
++                ret = wine_server_call( req );
++            }
++            SERVER_END_REQ;
++        }
+         break;
++    }
+ 
+     default:
+         FIXME( "unimplemented class %u\n", class );
+@@ -758,12 +869,69 @@ NTSTATUS WINAPI NtCreateLowBoxToken( HANDLE *token_handle, HANDLE token, ACCESS_
+                                      OBJECT_ATTRIBUTES *attr, SID *sid, ULONG count,
+                                      SID_AND_ATTRIBUTES *capabilities, ULONG handle_count, HANDLE *handle )
+ {
+-    FIXME("(%p, %p, %x, %p, %p, %u, %p, %u, %p): stub\n",
+-          token_handle, token, access, attr, sid, count, capabilities, handle_count, handle );
++    static const SID_IDENTIFIER_AUTHORITY package_authority = { SECURITY_APP_PACKAGE_AUTHORITY };
++    OBJECT_ATTRIBUTES default_attr = { sizeof(default_attr) };
++    struct object_attributes *objattr;
++    data_size_t objattr_len, len, size;
++    unsigned int status;
++    obj_handle_t *handles;
++    ULONG i, *attrs;
++    char *data, *ptr;
+ 
+-    /* we need to return a NULL handle since later it will be passed to NtClose and that must not fail */
+-    *token_handle = NULL;
+-    return STATUS_SUCCESS;
++    TRACE( "(%p, %p, %x, %p, %p, %u, %p, %u, %p)\n",
++           token_handle, token, access, attr, sid, count, capabilities, handle_count, handle );
++
++    *token_handle = 0;
++
++    if (!sid || memcmp( &sid->IdentifierAuthority, &package_authority, sizeof(package_authority) ) ||
++        !sid->SubAuthorityCount || sid->SubAuthority[0] != SECURITY_APP_PACKAGE_BASE_RID)
++        return STATUS_INVALID_PARAMETER;
++    if (handle_count > 1024 || count > 1024) return STATUS_INVALID_PARAMETER;
++
++    size = handle_count * sizeof(*handles) + offsetof( SID, SubAuthority[sid->SubAuthorityCount] ) +
++           count * sizeof(*attrs);
++    for (i = 0; i < count; i++)
++        size += offsetof( SID, SubAuthority[((SID *)capabilities[i].Sid)->SubAuthorityCount] );
++
++    if ((status = alloc_object_attributes( attr ? attr : &default_attr, &objattr, &objattr_len ))) return status;
++    if (!(data = malloc( size )))
++    {
++        free( objattr );
++        return STATUS_NO_MEMORY;
++    }
++
++    handles = (obj_handle_t *)data;
++    for (i = 0; i < handle_count; i++) handles[i] = wine_server_obj_handle( handle[i] );
++    ptr = (char *)(handles + handle_count);
++    len = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
++    memcpy( ptr, sid, len );
++    attrs = (ULONG *)(ptr + len);
++    ptr = (char *)(attrs + count);
++    for (i = 0; i < count; i++)
++    {
++        const SID *capability = capabilities[i].Sid;
++
++        attrs[i] = capabilities[i].Attributes;
++        len = offsetof( SID, SubAuthority[capability->SubAuthorityCount] );
++        memcpy( ptr, capability, len );
++        ptr += len;
++    }
++
++    SERVER_START_REQ( create_lowbox_token )
++    {
++        req->handle       = wine_server_obj_handle( token );
++        req->access       = access;
++        req->attrs_size   = count * sizeof(*attrs);
++        req->handles_size = handle_count * sizeof(*handles);
++        wine_server_add_data( req, objattr, objattr_len );
++        wine_server_add_data( req, data, size );
++        if (!(status = wine_server_call( req ))) *token_handle = wine_server_ptr_handle( reply->token );
++    }
++    SERVER_END_REQ;
++
++    free( data );
++    free( objattr );
++    return status;
+ }
+ 
+ 
+diff --git a/dlls/wow64/security.c b/dlls/wow64/security.c
+index 0c00aa7..a717c8b 100644
+--- a/dlls/wow64/security.c
++++ b/dlls/wow64/security.c
+@@ -205,11 +205,27 @@ NTSTATUS WINAPI wow64_NtCreateLowBoxToken( UINT *args )
+     ULONG handle_count = get_ulong( &args );
+     ULONG *handles32 = get_ptr( &args );
+ 
+-    FIXME( "%p %p %lx %p %p %lu %p %lu %p: stub\n",
+-           handle_ptr, token, access, attr32, sid, count, capabilities32, handle_count, handles32 );
++    SID_AND_ATTRIBUTES *capabilities;
++    struct object_attr64 attr;
++    HANDLE handle = 0, *handles;
++    NTSTATUS status;
++    ULONG i;
+ 
+     *handle_ptr = 0;
+-    return STATUS_SUCCESS;
++    if (count > 1024 || handle_count > 1024) return STATUS_INVALID_PARAMETER;
++    capabilities = Wow64AllocateTemp( count * sizeof(*capabilities) );
++    for (i = 0; i < count; i++)
++    {
++        capabilities[i].Sid = ULongToPtr( capabilities32[i].Sid );
++        capabilities[i].Attributes = capabilities32[i].Attributes;
++    }
++    handles = Wow64AllocateTemp( handle_count * sizeof(*handles) );
++    for (i = 0; i < handle_count; i++) handles[i] = LongToHandle( handles32[i] );
++
++    status = NtCreateLowBoxToken( &handle, token, access, objattr_32to64( &attr, attr32 ), sid,
++                                  count, capabilities, handle_count, handles );
++    put_handle( handle_ptr, handle );
++    return status;
+ }
+ 
+ 
+@@ -437,6 +453,8 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
+     case TokenVirtualizationEnabled:  /* ULONG */
+     case TokenUIAccess:  /* ULONG */
+     case TokenIsAppContainer:  /* ULONG */
++    case TokenAppContainerNumber:  /* ULONG */
++    case TokenIsLessPrivilegedAppContainer:  /* ULONG */
+         /* nothing to map */
+         return NtQueryInformationToken( handle, class, info, len, retlen );
+ 
+@@ -475,10 +493,10 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
+         status = NtQueryInformationToken( handle, class, &buffer, sizeof(buffer), &ret_size );
+         if (status) return status;
+         sid = owner->Owner;
+-        sid_len = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
++        sid_len = sid ? offsetof( SID, SubAuthority[sid->SubAuthorityCount] ) : 0;
+         if (len >= sizeof(*owner32) + sid_len)
+         {
+-            owner32->Owner = PtrToUlong( owner32 + 1 );
++            owner32->Owner = sid ? PtrToUlong( owner32 + 1 ) : 0;
+             memcpy( owner32 + 1, sid, sid_len );
+         }
+         else status = STATUS_BUFFER_TOO_SMALL;
+@@ -488,6 +506,7 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
+ 
+     case TokenGroups:  /* TOKEN_GROUPS */
+     case TokenLogonSid:   /* TOKEN_GROUPS */
++    case TokenCapabilities:   /* TOKEN_GROUPS */
+     {
+         TOKEN_GROUPS32 *groups32 = info;
+         TOKEN_GROUPS *groups;
+@@ -606,6 +625,41 @@ NTSTATUS WINAPI wow64_NtSetInformationToken( UINT *args )
+         }
+         else return STATUS_INFO_LENGTH_MISMATCH;
+ 
++    case TokenSecurityAttributes:   /* TOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION */
++        if (len >= sizeof(TOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION32))
++        {
++            TOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION32 *info32 = ptr;
++            TOKEN_SECURITY_ATTRIBUTES_INFORMATION32 *attrs32 = ULongToPtr( info32->Attributes );
++            TOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION info;
++            TOKEN_SECURITY_ATTRIBUTES_INFORMATION attrs = { 0 };
++            TOKEN_SECURITY_ATTRIBUTE_V1_32 *attr32;
++            TOKEN_SECURITY_ATTRIBUTE_V1 *attr;
++            ULONG i;
++
++            info.Attributes = attrs32 ? &attrs : NULL;
++            info.Operations = ULongToPtr( info32->Operations );
++            if (attrs32)
++            {
++                attr32 = ULongToPtr( attrs32->Attributes );
++                attr = Wow64AllocateTemp( attrs32->AttributeCount * sizeof(*attr) );
++                attrs.Version = attrs32->Version;
++                attrs.AttributeCount = attrs32->AttributeCount;
++                attrs.Attribute.pAttributeV1 = attr;
++                for (i = 0; i < attrs.AttributeCount; i++)
++                {
++                    unicode_str_32to64( &attr[i].Name, &attr32[i].Name );
++                    attr[i].ValueType  = attr32[i].ValueType;
++                    attr[i].Reserved   = attr32[i].Reserved;
++                    attr[i].Flags      = attr32[i].Flags;
++                    attr[i].ValueCount = attr32[i].ValueCount;
++                    /* strings and other types with pointers are not converted */
++                    attr[i].Values.pInt64 = ULongToPtr( attr32[i].Values );
++                }
++            }
++            return NtSetInformationToken( handle, class, &info, sizeof(info) );
++        }
++        else return STATUS_INFO_LENGTH_MISMATCH;
++
+     default:
+         FIXME( "unsupported class %u\n", class );
+         return STATUS_NOT_IMPLEMENTED;
+diff --git a/dlls/wow64/struct32.h b/dlls/wow64/struct32.h
+index be32349..df79088 100644
+--- a/dlls/wow64/struct32.h
++++ b/dlls/wow64/struct32.h
+@@ -429,6 +429,30 @@ typedef struct
+     SID_AND_ATTRIBUTES32 User;
+ } TOKEN_USER32;
+ 
++typedef struct
++{
++    UNICODE_STRING32 Name;
++    USHORT           ValueType;
++    USHORT           Reserved;
++    ULONG            Flags;
++    ULONG            ValueCount;
++    ULONG            Values;
++} TOKEN_SECURITY_ATTRIBUTE_V1_32;
++
++typedef struct
++{
++    USHORT Version;
++    USHORT Reserved;
++    ULONG  AttributeCount;
++    ULONG  Attributes;
++} TOKEN_SECURITY_ATTRIBUTES_INFORMATION32;
++
++typedef struct
++{
++    ULONG Attributes;
++    ULONG Operations;
++} TOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION32;
++
+ typedef struct
+ {
+     NTSTATUS    ExitStatus;
+diff --git a/include/winnt.h b/include/winnt.h
+index bdc86af..99dc5af 100644
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -5113,6 +5113,14 @@ typedef struct _TOKEN_MANDATORY_POLICY {
+   DWORD Policy;
+ } TOKEN_MANDATORY_POLICY, *PTOKEN_MANDATORY_POLICY;
+ 
++typedef struct _SECURITY_CAPABILITIES
++{
++    PSID                AppContainerSid;
++    PSID_AND_ATTRIBUTES Capabilities;
++    DWORD               CapabilityCount;
++    DWORD               Reserved;
++} SECURITY_CAPABILITIES, *PSECURITY_CAPABILITIES, *LPSECURITY_CAPABILITIES;
++
+ typedef struct _TOKEN_APPCONTAINER_INFORMATION {
+   PSID TokenAppContainer;
+ } TOKEN_APPCONTAINER_INFORMATION, * PTOKEN_APPCONTAINER_INFORMATION;
+diff --git a/include/winternl.h b/include/winternl.h
+index 0344b00..7538dfe 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -4931,6 +4931,47 @@ NTSYSAPI NTSTATUS  WINAPI NtCreateJobObject(PHANDLE,ACCESS_MASK,const OBJECT_ATT
+ NTSYSAPI NTSTATUS  WINAPI NtCreateKey(PHANDLE,ACCESS_MASK,const OBJECT_ATTRIBUTES*,ULONG,const UNICODE_STRING*,ULONG,PULONG);
+ NTSYSAPI NTSTATUS  WINAPI NtCreateKeyTransacted(PHANDLE,ACCESS_MASK,const OBJECT_ATTRIBUTES*,ULONG,const UNICODE_STRING*,ULONG,HANDLE,ULONG*);
+ NTSYSAPI NTSTATUS  WINAPI NtCreateKeyedEvent(HANDLE*,ACCESS_MASK,const OBJECT_ATTRIBUTES*,ULONG);
++typedef struct _TOKEN_SECURITY_ATTRIBUTE_V1
++{
++    UNICODE_STRING Name;
++    USHORT         ValueType;
++    USHORT         Reserved;
++    ULONG          Flags;
++    ULONG          ValueCount;
++    union
++    {
++        LONG64         *pInt64;
++        ULONG64        *pUint64;
++        UNICODE_STRING *pString;
++    } Values;
++} TOKEN_SECURITY_ATTRIBUTE_V1, *PTOKEN_SECURITY_ATTRIBUTE_V1;
++
++typedef struct _TOKEN_SECURITY_ATTRIBUTES_INFORMATION
++{
++    USHORT Version;
++    USHORT Reserved;
++    ULONG  AttributeCount;
++    union
++    {
++        TOKEN_SECURITY_ATTRIBUTE_V1 *pAttributeV1;
++    } Attribute;
++} TOKEN_SECURITY_ATTRIBUTES_INFORMATION, *PTOKEN_SECURITY_ATTRIBUTES_INFORMATION;
++
++typedef enum _TOKEN_SECURITY_ATTRIBUTE_OPERATION
++{
++    TOKEN_SECURITY_ATTRIBUTE_OPERATION_NONE,
++    TOKEN_SECURITY_ATTRIBUTE_OPERATION_REPLACE_ALL,
++    TOKEN_SECURITY_ATTRIBUTE_OPERATION_ADD,
++    TOKEN_SECURITY_ATTRIBUTE_OPERATION_DELETE,
++    TOKEN_SECURITY_ATTRIBUTE_OPERATION_REPLACE
++} TOKEN_SECURITY_ATTRIBUTE_OPERATION, *PTOKEN_SECURITY_ATTRIBUTE_OPERATION;
++
++typedef struct _TOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION
++{
++    TOKEN_SECURITY_ATTRIBUTES_INFORMATION *Attributes;
++    TOKEN_SECURITY_ATTRIBUTE_OPERATION    *Operations;
++} TOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION, *PTOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION;
++
+ NTSYSAPI NTSTATUS  WINAPI NtCreateLowBoxToken(HANDLE*,HANDLE,ACCESS_MASK,OBJECT_ATTRIBUTES*,SID*,ULONG,SID_AND_ATTRIBUTES*,ULONG,HANDLE*);
+ NTSYSAPI NTSTATUS  WINAPI NtCreateMailslotFile(PHANDLE,ACCESS_MASK,POBJECT_ATTRIBUTES,PIO_STATUS_BLOCK,ULONG,ULONG,ULONG,PLARGE_INTEGER);
+ NTSYSAPI NTSTATUS  WINAPI NtCreateMutant(HANDLE*,ACCESS_MASK,const OBJECT_ATTRIBUTES*,BOOLEAN);
+diff --git a/server/directory.c b/server/directory.c
+index 559787c..166027a 100644
+--- a/server/directory.c
++++ b/server/directory.c
+@@ -294,6 +294,9 @@ static void create_session( unsigned int id )
+     static const WCHAR dir_dosdevicesW[] = {'D','o','s','D','e','v','i','c','e','s'};
+     static const WCHAR dir_windowsW[] = {'W','i','n','d','o','w','s'};
+     static const WCHAR dir_winstationsW[] = {'W','i','n','d','o','w','S','t','a','t','i','o','n','s'};
++    static const WCHAR dir_containersW[] = {'A','p','p','C','o','n','t','a','i','n','e','r',
++                                            'N','a','m','e','d','O','b','j','e','c','t','s'};
++    static const struct unicode_str dir_containers_str = {dir_containersW, sizeof(dir_containersW)};
+     static const struct unicode_str dir_sessions_str = {dir_sessionsW, sizeof(dir_sessionsW)};
+     static const struct unicode_str dir_bnolinks_str = {dir_bnolinksW, sizeof(dir_bnolinksW)};
+     static const struct unicode_str dir_bno_str = {dir_bnoW, sizeof(dir_bnoW)};
+@@ -310,8 +313,8 @@ static void create_session( unsigned int id )
+     static const struct unicode_str link_session_str = {link_sessionW, sizeof(link_sessionW)};
+ 
+     static struct directory *dir_bno_global, *dir_sessions, *dir_bnolinks;
+-    struct directory *dir_id, *dir_bno, *dir_dosdevices, *dir_windows, *dir_winstation;
+-    struct object *link_global, *link_local, *link_session, *link_bno, *link_windows;
++    struct directory *dir_id, *dir_bno, *dir_dosdevices, *dir_windows, *dir_winstation, *dir_containers;
++    struct object *link_global, *link_local, *link_session, *link_bno, *link_windows, *link_containers;
+     struct unicode_str id_str;
+     char id_strA[10];
+     WCHAR *id_strW;
+@@ -353,6 +356,12 @@ static void create_session( unsigned int id )
+     link_local   = create_obj_symlink( &dir_bno->obj, &link_local_str, OBJ_PERMANENT, &dir_bno->obj, NULL );
+     link_session = create_obj_symlink( &dir_bno->obj, &link_session_str, OBJ_PERMANENT, &dir_bnolinks->obj, NULL );
+     link_bno     = create_obj_symlink( &dir_bnolinks->obj, &id_str, OBJ_PERMANENT, &dir_bno->obj, NULL );
++
++    /* objects of programs in app containers */
++    dir_containers  = create_directory( &dir_id->obj, &dir_containers_str, OBJ_PERMANENT, HASH_SIZE, NULL );
++    link_containers = create_obj_symlink( &dir_bno->obj, &dir_containers_str, OBJ_PERMANENT, &dir_containers->obj, NULL );
++    release_object( dir_containers );
++    release_object( link_containers );
+     release_object( link_global );
+     release_object( link_local );
+     release_object( link_session );
+diff --git a/server/protocol.def b/server/protocol.def
+index 95bbf37..8c3f892 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -3616,6 +3616,7 @@ enum caret_state
+ @REQ(get_token_groups)
+     obj_handle_t    handle;       /* handle to the token */
+     unsigned int    attr_mask;    /* mask for wanted attributes */
++    int             capabilities; /* get the capabilities of the app container instead? */
+ @REPLY
+     data_size_t     attr_len;     /* length needed to store attrs */
+     data_size_t     sid_len;      /* length needed to store sids */
+@@ -4012,9 +4013,38 @@ enum notify_type
+     int            is_elevated;   /* is the token elevated as per GetTokenInformation(TokenElevation) */
+     int            group_count;   /* the number of groups the token is a member of */
+     int            privilege_count; /* the number of privileges the token has */
++    unsigned int   integrity;     /* integrity level */
++    unsigned int   container;     /* number of the app container, 0 if the token is for none */
++    int            no_all_packages; /* is the container without the rights of all packages? */
+ @END
+ 
+ 
++/* Create a token for programs in an app container */
++@REQ(create_lowbox_token)
++    obj_handle_t   handle;        /* handle to the token to start from */
++    unsigned int   access;        /* access rights to the new token */
++    data_size_t    attrs_size;    /* size of the attributes */
++    data_size_t    handles_size;  /* size of the handles */
++    VARARG(objattr,object_attributes); /* object attributes */
++    VARARG(handles,uints,handles_size); /* objects that have to exist as long as the token */
++    VARARG(container,sid);        /* sid of the container */
++    VARARG(attrs,uints,attrs_size); /* attributes of the capabilities */
++    VARARG(capabilities,sids);    /* sids of the capabilities */
++@REPLY
++    obj_handle_t   token;         /* handle to the new token */
++@END
++
++
++/* Set integer values of a token */
++@REQ(set_token_info)
++    obj_handle_t   handle;        /* handle to the token */
++    unsigned int   mask;          /* values to set (see below) */
++    unsigned int   integrity;     /* integrity level */
++@END
++#define SET_TOKEN_INFO_INTEGRITY       0x01
++#define SET_TOKEN_INFO_NO_ALL_PACKAGES 0x02
++
++
+ /* Create a token which is an elevation counterpart to this token */
+ @REQ(create_linked_token)
+     obj_handle_t   handle;        /* handle to the token */
+diff --git a/server/token.c b/server/token.c
+index b75a589..8e71b66 100644
+--- a/server/token.c
++++ b/server/token.c
+@@ -120,6 +120,13 @@ struct token
+     struct acl    *default_dacl;    /* the default DACL to assign to objects created by this user */
+     int            impersonation_level; /* impersonation level this token is capable of if non-primary token */
+     int            elevation;       /* elevation type */
++    unsigned int   integrity;       /* integrity level */
++    unsigned int   container_id;    /* number of the app container, 0 if there is none */
++    int            no_all_packages; /* container without the rights of all packages */
++    struct sid    *container;       /* SID of the app container */
++    struct list    capabilities;    /* capabilities in the app container (sid_and_attributes) */
++    struct object **objects;        /* objects that live as long as the token */
++    unsigned int   object_count;
+ };
+ 
+ struct privilege
+@@ -489,6 +496,16 @@ static void token_destroy( struct object *obj )
+         free( group );
+     }
+ 
++    LIST_FOR_EACH_SAFE( cursor, cursor_next, &token->capabilities )
++    {
++        struct group *group = LIST_ENTRY( cursor, struct group, entry );
++        list_remove( &group->entry );
++        free( group );
++    }
++
++    while (token->object_count) release_object( token->objects[--token->object_count] );
++    free( token->objects );
++    free( token->container );
+     free( token->default_dacl );
+ }
+ 
+@@ -518,6 +535,14 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
+             allocate_luid( &token->modified_id );
+         list_init( &token->privileges );
+         list_init( &token->groups );
++        list_init( &token->capabilities );
++        token->integrity = SECURITY_MANDATORY_HIGH_RID;
++        token->container_id = 0;
++        token->no_all_packages = 0;
++        token->container = NULL;
++        token->objects = NULL;
++        token->object_count = 0;
++        token->user = NULL;
+         token->primary = primary;
+         token->session_id = session_id;
+         /* primary tokens don't have impersonation levels */
+@@ -607,6 +632,39 @@ static int filter_privilege( struct privilege *privilege, const struct luid_attr
+     return 0;
+ }
+ 
++static int add_capability( struct token *token, const struct sid *sid, unsigned int attrs )
++{
++    struct group *group = mem_alloc( offsetof( struct group, sid.sub_auth[sid->sub_count] ));
++
++    if (!group) return 0;
++    group->attrs = attrs;
++    copy_sid( &group->sid, sid );
++    list_add_tail( &token->capabilities, &group->entry );
++    return 1;
++}
++
++/* put a token into the app container of another one */
++static int copy_container( struct token *token, const struct token *src )
++{
++    const struct group *group;
++
++    if (!(token->container = memdup( src->container, sid_len( src->container )))) return 0;
++    token->container_id = src->container_id;
++    token->no_all_packages = src->no_all_packages;
++    LIST_FOR_EACH_ENTRY( group, &src->capabilities, const struct group, entry )
++        if (!add_capability( token, &group->sid, group->attrs )) return 0;
++    if (src->object_count)
++    {
++        if (!(token->objects = mem_alloc( src->object_count * sizeof(*token->objects) ))) return 0;
++        while (token->object_count < src->object_count)
++        {
++            token->objects[token->object_count] = grab_object( src->objects[token->object_count] );
++            token->object_count++;
++        }
++    }
++    return 1;
++}
++
+ struct token *token_duplicate( struct token *src_token, unsigned primary,
+                                int impersonation_level, const struct security_descriptor *sd,
+                                const struct luid_attr *remove_privs, unsigned int remove_priv_count,
+@@ -659,6 +717,13 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
+     }
+     assert( token->primary_group );
+ 
++    token->integrity = src_token->integrity;
++    if (src_token->container && !copy_container( token, src_token ))
++    {
++        release_object( token );
++        return NULL;
++    }
++
+     /* copy privileges */
+     LIST_FOR_EACH_ENTRY( privilege, &src_token->privileges, struct privilege, entry )
+     {
+@@ -1510,6 +1575,9 @@ DECL_HANDLER(get_token_sid)
+         case TokenOwner:
+             sid = token->owner;
+             break;
++        case TokenAppContainerSid:
++            if (!(sid = token->container)) set_error( STATUS_NOT_FOUND );
++            break;
+         default:
+             set_error( STATUS_INVALID_PARAMETER );
+             break;
+@@ -1532,10 +1600,11 @@ DECL_HANDLER(get_token_groups)
+ 
+     if ((token = (struct token *)get_handle_obj( current->process, req->handle, TOKEN_QUERY, &token_ops )))
+     {
++        const struct list *groups = req->capabilities ? &token->capabilities : &token->groups;
+         unsigned int group_count = 0;
+         const struct group *group;
+ 
+-        LIST_FOR_EACH_ENTRY( group, &token->groups, const struct group, entry )
++        LIST_FOR_EACH_ENTRY( group, groups, const struct group, entry )
+         {
+             if (req->attr_mask && !(group->attrs & req->attr_mask)) continue;
+             group_count++;
+@@ -1550,7 +1619,7 @@ DECL_HANDLER(get_token_groups)
+ 
+             if (attr_ptr)
+             {
+-                LIST_FOR_EACH_ENTRY( group, &token->groups, const struct group, entry )
++                LIST_FOR_EACH_ENTRY( group, groups, const struct group, entry )
+                 {
+                     if (req->attr_mask && !(group->attrs & req->attr_mask)) continue;
+                     sid = copy_sid( sid, &group->sid );
+@@ -1585,10 +1654,114 @@ DECL_HANDLER(get_token_info)
+             reply->is_elevated = token->elevation == TokenElevationTypeFull;
+         reply->group_count = list_count( &token->groups );
+         reply->privilege_count = list_count( &token->privileges );
++        reply->integrity = token->integrity;
++        reply->container = token->container_id;
++        reply->no_all_packages = token->no_all_packages;
+         release_object( token );
+     }
+ }
+ 
++DECL_HANDLER(set_token_info)
++{
++    struct token *token;
++
++    if ((token = (struct token *)get_handle_obj( current->process, req->handle, TOKEN_ADJUST_DEFAULT, &token_ops )))
++    {
++        if (req->mask & SET_TOKEN_INFO_INTEGRITY)
++        {
++            struct sid sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { req->integrity } };
++
++            token->integrity = req->integrity;
++            token_assign_label( token, &sid );
++        }
++        if (req->mask & SET_TOKEN_INFO_NO_ALL_PACKAGES) token->no_all_packages = 1;
++        allocate_luid( &token->modified_id );
++        release_object( token );
++    }
++}
++
++/* create a token for programs in an app container */
++DECL_HANDLER(create_lowbox_token)
++{
++    static const struct sid low_label_sid =
++        { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_LOW_RID } };
++    static unsigned int last_id;
++    const struct security_descriptor *sd;
++    const struct object_attributes *objattr;
++    const struct sid *container, *sid;
++    const obj_handle_t *handles;
++    const unsigned int *attrs;
++    struct token *src, *token;
++    struct unicode_str name;
++    data_size_t size;
++    unsigned int i, count;
++
++    if (!(objattr = get_req_object_attributes( &sd, &name, NULL ))) return;
++    handles = get_req_data_after_objattr( objattr, &size );
++    container = (const struct sid *)((const char *)handles + req->handles_size);
++    if (!handles || req->handles_size % sizeof(*handles) || req->handles_size > size ||
++        !sid_valid_size( container, size - req->handles_size ))
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    size -= req->handles_size + sid_len( container );
++    attrs = (const unsigned int *)((const char *)container + sid_len( container ));
++    count = req->attrs_size / sizeof(*attrs);
++    if (req->attrs_size % sizeof(*attrs) || req->attrs_size > size)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    sid = (const struct sid *)(attrs + count);
++    size -= req->attrs_size;
++
++    if (!(src = (struct token *)get_handle_obj( current->process, req->handle, TOKEN_DUPLICATE, &token_ops )))
++        return;
++    token = token_duplicate( src, TRUE, 0, sd, NULL, 0, NULL, 0 );
++    release_object( src );
++    if (!token) return;
++
++    if (token->container)
++    {
++        /* containers in containers are not possible that way */
++        set_error( STATUS_INVALID_PARAMETER );
++        goto done;
++    }
++    if (!(token->container = memdup( container, sid_len( container )))) goto done;
++    token->container_id = ++last_id;
++    for (i = 0; i < count; i++)
++    {
++        if (!sid_valid_size( sid, size ))
++        {
++            set_error( STATUS_INVALID_PARAMETER );
++            goto done;
++        }
++        if (!add_capability( token, sid, attrs[i] )) goto done;
++        size -= sid_len( sid );
++        sid = (const struct sid *)((const char *)sid + sid_len( sid ));
++    }
++    if (req->handles_size)
++    {
++        if (!(token->objects = mem_alloc( req->handles_size / sizeof(*handles) * sizeof(*token->objects) ))) goto done;
++        for (i = 0; i < req->handles_size / sizeof(*handles); i++)
++        {
++            struct object *obj = get_handle_obj( current->process, handles[i], 0, NULL );
++            if (!obj) goto done;
++            token->objects[token->object_count++] = obj;
++        }
++    }
++    if (token->integrity > SECURITY_MANDATORY_LOW_RID)
++    {
++        token->integrity = SECURITY_MANDATORY_LOW_RID;
++        token_assign_label( token, &low_label_sid );
++    }
++    reply->token = alloc_handle_no_access_check( current->process, token, req->access, objattr->attributes );
++
++done:
++    release_object( token );
++}
++
+ DECL_HANDLER(get_token_default_dacl)
+ {
+     struct token *token;
+-- 
+2.43.0
+

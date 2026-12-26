@@ -16,6 +16,7 @@ without a graphics card and without hardware virtualization, so:
 | Wait completion packets | work | own tests on 6.8, 7.0 and 7.4; without the module as well |
 | Local procedure calls (ALPC) | requests, datagrams, callbacks, handles, shared memory, impersonation, completion ports. No completion lists, no security contexts, not the older LPC functions | own test with clients in threads and processes, 32-bit and 64-bit, on 7.0; without the module as well |
 | Windows Runtime | what desktop programs with .NET or WinUI 3 have asked for so far: error information, addresses, deferrals, the application object, dispatcher queues, settings of the user interface, languages, private message endpoints of CoreMessaging | own test, 32-bit and 64-bit, without the module |
+| App containers | programs start in them, with the tokens, capabilities, names and directories that they expect. **They don't protect anything**: access rights ignore the container, so the sandbox of a browser is weaker than on Windows | own test, 32-bit and 64-bit, and Firefox 153, without the module |
 | Touch and pen input | the functions exist and touch events of X11 arrive as pointer messages; the size of a contact is unknown, and there are no data from pens (pressure, tilt) | Wine's tests, **not with a touch screen** |
 | Direct3D 11 | works | own test, 6.8, 7.0 |
 | Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |
@@ -45,7 +46,7 @@ virtual one has no sensors.
 Without the module, and only as far as their first windows unless something else is said, more programs have
 been run on the machine that LSW is developed on:
 
-* Office and tools: Firefox 128 ESR (including an update of itself), Visual Studio Code 1.96, KeePassXC,
+* Office and tools: Firefox 128 and 153 ESR (including an update of itself), Visual Studio Code 1.96, KeePassXC,
   WinMerge, Everything, NotepadNext, CMake 3.31, ILSpy, ShareX, ScreenToGif, Git Bash, Git GUI and gitk,
   MSYS2's terminal, Java 21 (`-version`), the Image Resizer of PowerToys 0.87 (.NET 9, WPF).
 * Media and graphics: VLC, OBS Studio 31, Audacity, GIMP 2.10 (installed with its setup program), Krita 5.2,
@@ -62,7 +63,6 @@ These don't work:
 * Programs with WinUI 3, which bring their own XAML and compositor along. They start, but their windows
   stay white. This was tried with the hosts file editor of PowerToys 0.87.
 * PowerToys as a whole: its main program ends right after it has started, FancyZones crashes.
-* Firefox 153 ESR crashes when it starts. 128 ESR works.
 
 3D programs, without the module and with the software renderer: the examples of Dear ImGui for Direct3D 9
 and 11 (32-bit), a project in Godot 4.5.1 with its Direct3D 12 renderer, which presents through DirectComposition
