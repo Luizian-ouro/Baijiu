@@ -998,7 +998,101 @@ struct ICompositor : public IInspectable {
 	SLOT(CreateScalarKeyFrameAnimation)
 	SLOT(CreateScopedBatch)
 	virtual HRESULT STDMETHODCALLTYPE CreateSpriteVisual(ISpriteVisual **visual) = 0;
+	virtual HRESULT STDMETHODCALLTYPE CreateSurfaceBrush(struct ICompositionSurfaceBrush **brush) = 0;
+	virtual HRESULT STDMETHODCALLTYPE CreateSurfaceBrushWithSurface(IInspectable *surface,
+									struct ICompositionSurfaceBrush **brush) = 0;
 };
+
+struct ICompositionSurfaceBrush : public IInspectable {
+	PROP(BitmapInterpolationMode, int)
+	PROP(HorizontalAlignmentRatio, float)
+	PROP(Stretch, int)
+	PROP(Surface, IInspectable *)
+	PROP(VerticalAlignmentRatio, float)
+};
+
+struct ICompositionSurfaceBrush2 : public IInspectable {
+	PROP(AnchorPoint, Vec2)
+	PROP(CenterPoint, Vec2)
+	PROP(Offset, Vec2)
+	PROP(RotationAngle, float)
+	PROP(RotationAngleInDegrees, float)
+	PROP(Scale, Vec2)
+};
+
+struct IInsetClip : public IInspectable {
+	PROP(BottomInset, float)
+	PROP(LeftInset, float)
+	PROP(RightInset, float)
+	PROP(TopInset, float)
+};
+
+struct ICompositionGraphicsDevice2 : public IInspectable {
+	virtual HRESULT STDMETHODCALLTYPE CreateDrawingSurface2(SIZE size, int format, int alpha, IInspectable **surface) = 0;
+	virtual HRESULT STDMETHODCALLTYPE CreateVirtualDrawingSurface(SIZE size, int format, int alpha,
+								      IInspectable **surface) = 0;
+};
+
+struct ICompositionDrawingSurface : public IInspectable {
+	GET(AlphaMode, int)
+	GET(PixelFormat, int)
+	GET(Size, Vec2)
+};
+
+struct ICompositorInterop : public IUnknown {
+	virtual HRESULT STDMETHODCALLTYPE CreateCompositionSurfaceForHandle(HANDLE handle, IInspectable **surface) = 0;
+	virtual HRESULT STDMETHODCALLTYPE CreateCompositionSurfaceForSwapChain(IUnknown *swapchain, IInspectable **surface) = 0;
+	virtual HRESULT STDMETHODCALLTYPE CreateGraphicsDevice(IUnknown *device, IInspectable **result) = 0;
+};
+
+struct IGraphicsDeviceInterop : public IUnknown {
+	virtual HRESULT STDMETHODCALLTYPE GetRenderingDevice(IUnknown **device) = 0;
+	virtual HRESULT STDMETHODCALLTYPE SetRenderingDevice(IUnknown *device) = 0;
+};
+
+struct IDrawingSurfaceInterop : public IUnknown {
+	virtual HRESULT STDMETHODCALLTYPE BeginDraw(const RECT *rect, REFIID iid, void **object, POINT *offset) = 0;
+	virtual HRESULT STDMETHODCALLTYPE EndDraw(void) = 0;
+	virtual HRESULT STDMETHODCALLTYPE Resize(SIZE size) = 0;
+	virtual HRESULT STDMETHODCALLTYPE Scroll(const RECT *scroll, const RECT *clip, int x, int y) = 0;
+	virtual HRESULT STDMETHODCALLTYPE ResumeDraw(void) = 0;
+	virtual HRESULT STDMETHODCALLTYPE SuspendDraw(void) = 0;
+};
+
+struct IHandler : public IUnknown {
+	virtual HRESULT STDMETHODCALLTYPE Invoke(IInspectable *sender, IInspectable *args) = 0;
+};
+
+struct IAction : public IInspectable {
+	SLOT(put_Completed)
+	SLOT(get_Completed)
+	virtual HRESULT STDMETHODCALLTYPE GetResults(void) = 0;
+};
+
+struct IAsyncInfoSlots : public IInspectable {
+	GET(Id, UINT32)
+	GET(Status, int)
+};
+
+struct ICompositorController : public IInspectable {
+	GET(Compositor, ICompositor *)
+	virtual HRESULT STDMETHODCALLTYPE Commit(void) = 0;
+	virtual HRESULT STDMETHODCALLTYPE EnsurePreviousCommitCompletedAsync(IAction **action) = 0;
+	virtual HRESULT STDMETHODCALLTYPE add_CommitNeeded(IHandler *handler, INT64 *token) = 0;
+	virtual HRESULT STDMETHODCALLTYPE remove_CommitNeeded(INT64 token) = 0;
+};
+
+static const GUID iid_sprite = {0x08e05581, 0x1ad1, 0x4f97, {0x97, 0x57, 0x40, 0x2d, 0x76, 0xe4, 0x23, 0x3b}};
+static const GUID iid_composition_surface = {0x1527540d, 0x42c7, 0x47a6, {0xa4, 0x08, 0x66, 0x8f, 0x79, 0xa9, 0x0d, 0xfb}};
+static const GUID iid_clip = {0x1ccd2a52, 0xcfc7, 0x4ace, {0x99, 0x83, 0x14, 0x6b, 0xb8, 0xeb, 0x6a, 0x3c}};
+static const GUID iid_surface_brush2 = {0xd27174d5, 0x64f5, 0x4692, {0x9d, 0xc7, 0x71, 0xb6, 0x1d, 0x7e, 0x58, 0x80}};
+static const GUID iid_graphics_device2 = {0x0fb8bdf6, 0xc0f0, 0x4bcc, {0x9f, 0xb8, 0x08, 0x49, 0x82, 0x49, 0x0d, 0x7d}};
+static const GUID iid_drawing_surface = {0xa166c300, 0xfad0, 0x4d11, {0x9e, 0x67, 0xe4, 0x33, 0x16, 0x2f, 0xf4, 0x9e}};
+static const GUID iid_compositor_interop = {0x25297d5c, 0x3ad4, 0x4c9c, {0xb5, 0xcf, 0xe3, 0x6a, 0x38, 0x51, 0x23, 0x30}};
+static const GUID iid_device_interop = {0xa116ff71, 0xf8bf, 0x4c8a, {0x9c, 0x98, 0x70, 0x77, 0x9a, 0x32, 0xa9, 0xc8}};
+static const GUID iid_surface_interop = {0xfd04e6e3, 0xfe0c, 0x4c3c, {0xab, 0x19, 0xa0, 0x76, 0x01, 0xa5, 0x76, 0xee}};
+static const GUID iid_controller = {0x2d75f35a, 0x70a7, 0x4395, {0xba, 0x2d, 0xce, 0xf0, 0xb1, 0x83, 0x99, 0xf9}};
+static const GUID iid_async_info = {0x00000036, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
 static const GUID iid_compositor = {0xb403ca50, 0x7f8c, 0x4e83, {0x98, 0x5f, 0xcc, 0x45, 0x06, 0x00, 0x36, 0xd8}};
 static const GUID iid_desktop = {0x29e691fa, 0x4567, 0x4dca, {0xb3, 0x19, 0xd0, 0xf2, 0x07, 0xeb, 0x68, 0x07}};
@@ -1018,17 +1112,16 @@ struct IWindowTargetInterop : public IUnknown {
 	virtual HRESULT STDMETHODCALLTYPE get_Hwnd(HWND *hwnd) = 0;
 };
 
-static ICompositor *create_compositor(void)
+/* an object of a class of the compositor */
+static IInspectable *activate_object(const WCHAR *name)
 {
 	struct { DWORD size; int thread, apartment; } options = { sizeof(options), 2, 2 };
 	HRESULT (WINAPI *create_queue)(decltype(options), IUnknown **);
 	HRESULT (WINAPI *activate)(HSTRING, IInspectable **);
 	HRESULT (WINAPI *create_string)(const WCHAR *, UINT32, HSTRING *);
-	const WCHAR *name = L"Windows.UI.Composition.Compositor";
 	HMODULE combase = LoadLibraryW(L"combase.dll");
-	ICompositor *compositor = NULL;
+	static IUnknown *queue;
 	IInspectable *object = NULL;
-	IUnknown *queue = NULL;
 	HSTRING str = NULL;
 	HRESULT hr;
 
@@ -1036,13 +1129,22 @@ static ICompositor *create_compositor(void)
 	/* threads with a compositor need such a queue */
 	create_queue = (decltype(create_queue))GetProcAddress(LoadLibraryW(L"coremessaging.dll"),
 							      "CreateDispatcherQueueController");
-	if (create_queue)
+	if (create_queue && !queue)
 		create_queue(options, &queue);
 	activate = (decltype(activate))GetProcAddress(combase, "RoActivateInstance");
 	create_string = (decltype(create_string))GetProcAddress(combase, "WindowsCreateString");
 	create_string(name, lstrlenW(name), &str);
 	hr = activate(str, &object);
 	CHECK(hr == S_OK, "%#lx", hr);
+	return object;
+}
+
+static ICompositor *create_compositor(void)
+{
+	IInspectable *object = activate_object(L"Windows.UI.Composition.Compositor");
+	ICompositor *compositor = NULL;
+	HRESULT hr;
+
 	if (!object)
 		return NULL;
 	hr = object->QueryInterface(iid_compositor, (void **)&compositor);
@@ -1245,6 +1347,396 @@ static void test_compositor(void)
 
 /* What compositors use and Microsoft doesn't document: surfaces of a new size, and visuals whose input goes to
  * another window. */
+/* The upper left quarter gets the color, the others white, blue and yellow. */
+static void draw_quarters(IDrawingSurfaceInterop *surface, int width, int height, COLORREF color)
+{
+	const COLORREF colors[] = { color, WHITE, BLUE, YELLOW };
+	ID3D11RenderTargetView *view = NULL;
+	ID3D11Texture2D *texture = NULL;
+	POINT offset = { -1, -1 };
+	HRESULT hr;
+
+	hr = surface->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&texture, &offset);
+	CHECK(hr == S_OK && texture, "%#lx", hr);
+	if (hr != S_OK)
+		return;
+	d3d->CreateRenderTargetView(texture, NULL, &view);
+	for (int i = 0; i < 4; i++) {
+		const float values[4] = { GetRValue(colors[i]) / 255.0f, GetGValue(colors[i]) / 255.0f, GetBValue(colors[i]) / 255.0f, 1 };
+		RECT rect = { i & 1 ? width / 2 : 0, i & 2 ? height / 2 : 0, i & 1 ? width : width / 2, i & 2 ? height : height / 2 };
+
+		OffsetRect(&rect, offset.x, offset.y);
+		context->ClearView(view, values, &rect, 1);
+	}
+	view->Release();
+	texture->Release();
+	hr = surface->EndDraw();
+	CHECK(hr == S_OK, "%#lx", hr);
+}
+
+/* Compositor and window for the next tests: a green visual of 200x150 that fills a child window at 20,20. */
+static ICompositionTarget *create_scene(ICompositor *compositor, HWND *hwnd, IVisual **root)
+{
+	ICompositionTarget *window_target = NULL;
+	ICompositorDesktop *desktop = NULL;
+	IInspectable *object = NULL;
+	HRESULT hr;
+
+	*hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"lsw dcomp", NULL, WS_CHILD | WS_VISIBLE,
+				20, 20, 200, 150, window, NULL, NULL, NULL);
+	hr = compositor->QueryInterface(iid_desktop, (void **)&desktop);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = desktop->CreateDesktopWindowTarget(*hwnd, FALSE, &object);
+	CHECK(hr == S_OK, "%#lx", hr);
+	object->QueryInterface(iid_target, (void **)&window_target);
+	object->Release();
+	desktop->Release();
+	*root = add_sprite(compositor, NULL, GREEN, 255, 0, 0, 200, 150, NULL);
+	hr = window_target->put_Root(*root);
+	CHECK(hr == S_OK, "%#lx", hr);
+	return window_target;
+}
+
+static void set_brush(IVisual *visual, IUnknown *object)
+{
+	ICompositionBrush *brush = NULL;
+	ISpriteVisual *sprite = NULL;
+	HRESULT hr;
+
+	visual->QueryInterface(iid_sprite, (void **)&sprite);
+	object->QueryInterface(iid_brush, (void **)&brush);
+	hr = sprite->put_Brush(brush);
+	CHECK(hr == S_OK, "%#lx", hr);
+	brush->Release();
+	sprite->Release();
+}
+
+/* Pictures that a program draws, on visuals of another size. */
+static void test_surface_brush(void)
+{
+	enum { STRETCH_NONE, STRETCH_FILL, STRETCH_UNIFORM, STRETCH_UNIFORM_TO_FILL };
+	enum { FORMAT_BGRA = 87, ALPHA_PREMULTIPLIED = 1 };
+	IInspectable *device = NULL, *object = NULL, *swapchain_surface = NULL, *picture = NULL, *any_clip = NULL;
+	Vec2 offset = { 15, 5 }, doubled = { 2, 2 }, one = { 1, 1 }, zero = { 0, 0 };
+	SIZE size = { 40, 30 }, bigger = { 80, 80 };
+	ICompositionDrawingSurface *drawing = NULL;
+	ICompositionGraphicsDevice2 *device2 = NULL;
+	IGraphicsDeviceInterop *device_interop = NULL;
+	ICompositionSurfaceBrush *brush = NULL;
+	ICompositionSurfaceBrush2 *brush2 = NULL;
+	IDrawingSurfaceInterop *surface = NULL;
+	ICompositionTarget *window_target;
+	ICompositorInterop *interop = NULL;
+	IUnknown *rendering = NULL;
+	IDXGISwapChain1 *swapchain;
+	ICompositor *compositor;
+	IVisual *root, *visual;
+	IInsetClip *clip = NULL;
+	Vec2 got = { 0, 0 };
+	int value = -1;
+	HRESULT hr;
+	HWND hwnd;
+
+	if (!(compositor = create_compositor()))
+		return;
+	window_target = create_scene(compositor, &hwnd, &root);
+	EXPECT(25, 25, GREEN);
+
+	hr = compositor->QueryInterface(iid_compositor_interop, (void **)&interop);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = interop->CreateGraphicsDevice(d3d, &device);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = device->QueryInterface(iid_device_interop, (void **)&device_interop);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = device_interop->GetRenderingDevice(&rendering);
+	CHECK(hr == S_OK && rendering, "%#lx", hr);
+	if (rendering) {
+		ID3D11Device *same = NULL;
+		hr = rendering->QueryInterface(__uuidof(ID3D11Device), (void **)&same);
+		CHECK(hr == S_OK && same == d3d, "%#lx", hr);
+		if (same)
+			same->Release();
+		rendering->Release();
+	}
+	device_interop->Release();
+	hr = device->QueryInterface(iid_graphics_device2, (void **)&device2);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = device2->CreateDrawingSurface2(size, FORMAT_BGRA, ALPHA_PREMULTIPLIED, &object);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = object->QueryInterface(iid_drawing_surface, (void **)&drawing);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = drawing->get_Size(&got);
+	CHECK(hr == S_OK && got.X == 40 && got.Y == 30, "%#lx, %.1fx%.1f", hr, got.X, got.Y);
+	hr = drawing->get_PixelFormat(&value);
+	CHECK(hr == S_OK && value == FORMAT_BGRA, "%#lx, %d", hr, value);
+	hr = drawing->get_AlphaMode(&value);
+	CHECK(hr == S_OK && value == ALPHA_PREMULTIPLIED, "%#lx, %d", hr, value);
+	hr = object->QueryInterface(iid_surface_interop, (void **)&surface);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = surface->EndDraw();
+	CHECK(hr == SURFACE_NOT_BEING_RENDERED, "%#lx", hr);
+	draw_quarters(surface, 40, 30, RED);
+
+	/* in the middle and as large as possible: 80x60 at 20,30 */
+	hr = compositor->CreateSurfaceBrush(&brush);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = brush->get_Stretch(&value);
+	CHECK(hr == S_OK && value == STRETCH_UNIFORM, "%#lx, %d", hr, value);
+	hr = object->QueryInterface(iid_composition_surface, (void **)&picture);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = brush->put_Surface(picture);
+	CHECK(hr == S_OK, "%#lx", hr);
+	visual = add_sprite(compositor, root, BLUE, 255, 20, 20, 80, 80, NULL);
+	EXPECT(41, 41, BLUE);
+	set_brush(visual, brush);
+	EXPECT(45, 45, GREEN);
+	EXPECT(45, 55, RED);
+	EXPECT(75, 75, RED);
+	EXPECT(85, 75, WHITE);
+	EXPECT(75, 85, BLUE);
+	EXPECT(115, 105, YELLOW);
+	EXPECT(115, 113, GREEN);
+
+	hr = brush->put_VerticalAlignmentRatio(0);
+	CHECK(hr == S_OK, "%#lx", hr);
+	EXPECT(45, 45, RED);
+	EXPECT(115, 95, YELLOW);
+	EXPECT(115, 103, GREEN);
+	brush->put_VerticalAlignmentRatio(0.5f);
+
+	hr = brush->put_Stretch(STRETCH_FILL);
+	CHECK(hr == S_OK, "%#lx", hr);
+	EXPECT(45, 45, RED);
+	EXPECT(75, 75, RED);
+	EXPECT(85, 75, WHITE);
+	EXPECT(115, 115, YELLOW);
+
+	/* 107x80, cut on both sides */
+	brush->put_Stretch(STRETCH_UNIFORM_TO_FILL);
+	EXPECT(39, 45, GREEN);
+	EXPECT(42, 45, RED);
+	EXPECT(117, 115, YELLOW);
+	EXPECT(122, 115, GREEN);
+
+	/* 40x30 at 40,45 */
+	brush->put_Stretch(STRETCH_NONE);
+	EXPECT(57, 70, GREEN);
+	EXPECT(62, 67, RED);
+	EXPECT(98, 92, YELLOW);
+	EXPECT(102, 92, GREEN);
+	EXPECT(98, 97, GREEN);
+	brush->put_HorizontalAlignmentRatio(0);
+	brush->put_VerticalAlignmentRatio(0);
+	EXPECT(42, 42, RED);
+	EXPECT(78, 68, YELLOW);
+	EXPECT(82, 68, GREEN);
+
+	/* the picture moves in the visual, but doesn't leave it */
+	hr = brush->QueryInterface(iid_surface_brush2, (void **)&brush2);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = brush2->put_Offset(offset);
+	CHECK(hr == S_OK, "%#lx", hr);
+	EXPECT(53, 43, GREEN);
+	EXPECT(57, 47, RED);
+	EXPECT(93, 73, YELLOW);
+	hr = brush2->put_Scale(doubled);
+	CHECK(hr == S_OK, "%#lx", hr);
+	EXPECT(57, 47, RED);
+	EXPECT(97, 47, WHITE);
+	EXPECT(118, 47, WHITE);
+	EXPECT(122, 47, GREEN);
+	EXPECT(118, 103, YELLOW);
+	EXPECT(118, 107, GREEN);
+	brush2->put_Scale(one);
+	brush2->put_Offset(zero);
+
+	/* new pictures appear without anything else */
+	EXPECT(42, 42, RED);
+	draw_quarters(surface, 40, 30, YELLOW);
+	EXPECT(42, 42, YELLOW);
+	hr = surface->Resize(bigger);
+	CHECK(hr == S_OK, "%#lx", hr);
+	draw_quarters(surface, 80, 80, RED);
+	EXPECT(78, 78, RED);
+	EXPECT(118, 118, YELLOW);
+	hr = drawing->get_Size(&got);
+	CHECK(hr == S_OK && got.X == 80 && got.Y == 80, "%#lx, %.1fx%.1f", hr, got.X, got.Y);
+
+	/* only what is inside of the clip */
+	{
+		typedef HRESULT (STDMETHODCALLTYPE *create_clip_fn)(ICompositor *, float, float, float, float, IInsetClip **);
+		create_clip_fn create_clip = (*(create_clip_fn **)compositor)[6 + 10];
+
+		hr = create_clip(compositor, 10, 5, 30, 20, &clip);
+		CHECK(hr == S_OK && clip, "%#lx", hr);
+	}
+	hr = clip->QueryInterface(iid_clip, (void **)&any_clip);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = visual->put_Clip(any_clip);
+	CHECK(hr == S_OK, "%#lx", hr);
+	any_clip->Release();
+	EXPECT(48, 47, GREEN);
+	EXPECT(52, 43, GREEN);
+	EXPECT(52, 47, RED);
+	EXPECT(88, 98, YELLOW);
+	EXPECT(92, 98, GREEN);
+	EXPECT(88, 102, GREEN);
+	hr = clip->put_RightInset(0);
+	CHECK(hr == S_OK, "%#lx", hr);
+	EXPECT(92, 98, YELLOW);
+	EXPECT(118, 98, YELLOW);
+	visual->put_Clip(NULL);
+	EXPECT(42, 42, RED);
+	clip->Release();
+
+	/* a swap chain is a picture, too */
+	swapchain = create_swapchain(d3d, 80, 80);
+	present(swapchain, YELLOW);
+	hr = interop->CreateCompositionSurfaceForSwapChain(swapchain, &swapchain_surface);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = brush->put_Surface(swapchain_surface);
+	CHECK(hr == S_OK, "%#lx", hr);
+	EXPECT(42, 42, YELLOW);
+	EXPECT(82, 42, WHITE);
+	present(swapchain, RED);
+	EXPECT(42, 42, RED);
+
+	brush->put_Surface(NULL);
+	EXPECT(42, 42, GREEN);
+
+	window_target->put_Root(NULL);
+	DestroyWindow(hwnd);
+	EXPECT(42, 42, BACK);
+	swapchain_surface->Release();
+	swapchain->Release();
+	visual->Release();
+	root->Release();
+	brush2->Release();
+	brush->Release();
+	surface->Release();
+	drawing->Release();
+	picture->Release();
+	object->Release();
+	device2->Release();
+	device->Release();
+	interop->Release();
+	window_target->Release();
+	compositor->Release();
+}
+
+struct Counter : public IHandler {
+	LONG refs = 1, calls = 0;
+	IInspectable *sender = NULL;
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object)
+	{
+		AddRef();
+		*object = this;
+		return S_OK;
+	}
+	ULONG STDMETHODCALLTYPE AddRef(void) { return InterlockedIncrement(&refs); }
+	ULONG STDMETHODCALLTYPE Release(void) { return InterlockedDecrement(&refs); }
+	HRESULT STDMETHODCALLTYPE Invoke(IInspectable *from, IInspectable *)
+	{
+		sender = from;
+		InterlockedIncrement(&calls);
+		return S_OK;
+	}
+};
+
+/* With a controller the program says when changes appear. */
+static void test_controller(void)
+{
+	IInspectable *object = activate_object(L"Windows.UI.Composition.Core.CompositorController");
+	ICompositorController *controller = NULL;
+	ICompositionTarget *window_target;
+	ICompositor *compositor = NULL;
+	IVisual *root, *visual;
+	IAsyncInfoSlots *info = NULL;
+	IAction *action = NULL;
+	Counter counter;
+	Vec3 offset = { 60, 10, 0 };
+	double end;
+	INT64 token = 0;
+	int status = 0;
+	LONG calls;
+	HRESULT hr;
+	HWND hwnd;
+
+	if (!object)
+		return;
+	hr = object->QueryInterface(iid_controller, (void **)&controller);
+	CHECK(hr == S_OK, "%#lx", hr);
+	object->Release();
+	hr = controller->get_Compositor(&compositor);
+	CHECK(hr == S_OK && compositor, "%#lx", hr);
+	hr = controller->add_CommitNeeded(&counter, &token);
+	CHECK(hr == S_OK, "%#lx", hr);
+
+	window_target = create_scene(compositor, &hwnd, &root);
+	visual = add_sprite(compositor, root, RED, 255, 10, 10, 40, 40, NULL);
+	for (end = seconds() + 5; !counter.calls && seconds() < end; Sleep(5))
+		pump();
+	CHECK(counter.calls == 1, "%ld", counter.calls);
+	for (end = seconds() + 0.3; seconds() < end; Sleep(5))
+		pump();
+	CHECK(pixel(35, 35) != RED && pixel(35, 35) != GREEN, "%#lx", pixel(35, 35));
+	hr = controller->Commit();
+	CHECK(hr == S_OK, "%#lx", hr);
+	EXPECT(35, 35, RED);
+	EXPECT(25, 25, GREEN);
+
+	/* once for all changes until the next commit */
+	calls = counter.calls;
+	visual->put_Offset(offset);
+	offset.X = 70;
+	visual->put_Offset(offset);
+	for (end = seconds() + 0.3; seconds() < end; Sleep(5))
+		pump();
+	CHECK(counter.calls == calls + 1, "%ld", counter.calls - calls);
+	CHECK(pixel(35, 35) == RED, "%#lx", pixel(35, 35));
+	controller->Commit();
+	EXPECT(95, 35, RED);
+	EXPECT(35, 35, GREEN);
+
+	hr = controller->EnsurePreviousCommitCompletedAsync(&action);
+	CHECK(hr == S_OK && action, "%#lx", hr);
+	if (action) {
+		hr = action->QueryInterface(iid_async_info, (void **)&info);
+		CHECK(hr == S_OK, "%#lx", hr);
+		for (end = seconds() + 5; seconds() < end; Sleep(5)) {
+			hr = info->get_Status(&status);
+			if (hr != S_OK || status)
+				break;
+			pump();
+		}
+		CHECK(hr == S_OK && status == 1 /* Completed */, "%#lx, %d", hr, status);
+		hr = action->GetResults();
+		CHECK(hr == S_OK, "%#lx", hr);
+		info->Release();
+		action->Release();
+	}
+
+	hr = controller->remove_CommitNeeded(token);
+	CHECK(hr == S_OK, "%#lx", hr);
+	CHECK(counter.refs == 1, "%ld", counter.refs);
+	calls = counter.calls;
+	visual->put_IsVisible(FALSE);
+	controller->Commit();
+	EXPECT(95, 35, GREEN);
+	CHECK(counter.calls == calls, "%ld", counter.calls - calls);
+
+	window_target->put_Root(NULL);
+	controller->Commit();
+	DestroyWindow(hwnd);
+	EXPECT(42, 42, BACK);
+	visual->Release();
+	root->Release();
+	window_target->Release();
+	compositor->Release();
+	controller->Release();
+}
+
 static const GUID iid_visual3 = {0x2775f462, 0xb6c1, 0x4015, {0xb0, 0xbe, 0xb3, 0xe7, 0xd6, 0xa4, 0x97, 0x6d}};
 static const GUID iid_surface_partner = {0x5680c979, 0x14c8, 0x48b5, {0x8b, 0x92, 0x32, 0x47, 0x37, 0x9f, 0xd9, 0x07}};
 
@@ -1560,23 +2052,40 @@ static void test_transparent_window(void)
 	EXPECT(45, 80, BACK);
 }
 
-int main(void)
+/* "dcomp64 name..." runs only the tests whose names contain one of these */
+static int wanted_count;
+static char **wanted;
+
+static bool is_wanted(const char *name)
 {
+	for (int i = 0; i < wanted_count; i++)
+		if (strstr(name, wanted[i]))
+			return true;
+	return !wanted_count;
+}
+#define WANTED(test) do { if (is_wanted(#test)) RUN(test); } while (0)
+
+int main(int argc, char **argv)
+{
+	wanted = argv + 1;
+	wanted_count = argc - 1;
 	RUN(test_devices);
 	if (!d3d || !dcomp || !target)
 		return finish("dcomp") + 1;
-	RUN(test_swapchain);
-	RUN(test_one);
-	RUN(test_tree);
-	RUN(test_children);
-	RUN(test_surface);
-	RUN(test_d2d_surface);
-	RUN(test_subresources);
-	RUN(test_d3d12);
-	RUN(test_compositor);
-	RUN(test_surface_resize);
-	RUN(test_input_sink);
-	RUN(test_transparent_window);
+	WANTED(test_swapchain);
+	WANTED(test_one);
+	WANTED(test_tree);
+	WANTED(test_children);
+	WANTED(test_surface);
+	WANTED(test_d2d_surface);
+	WANTED(test_subresources);
+	WANTED(test_d3d12);
+	WANTED(test_compositor);
+	WANTED(test_surface_brush);
+	WANTED(test_controller);
+	WANTED(test_surface_resize);
+	WANTED(test_input_sink);
+	WANTED(test_transparent_window);
 	target->Release();
 	dcomp->Release();
 	DestroyWindow(window);

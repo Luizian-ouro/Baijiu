@@ -1,0 +1,777 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sat, 26 Dec 2026 18:02:36 +0000
+Subject: [PATCH] uxtheme: Implement buffered animations.
+
+BeginBufferedAnimation() gives the program a buffer for the old and one for
+the new state. A timer lets the window paint itself, and
+BufferedPaintRenderAnimation() draws a mix of the two then. Other paint
+messages are the program's own and end the animation where they draw.
+
+Buffered painting now has its parameters: cleared buffers, a rectangle that
+is left out, and blending with the target. BufferedPaintClear() and
+BufferedPaintSetAlpha() work for all formats.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/uxtheme/buffer.c       | 597 +++++++++++++++++++++++++++++++-----
+ dlls/uxtheme/tests/system.c |   2 -
+ include/uxtheme.h           |   4 +
+ 3 files changed, 529 insertions(+), 74 deletions(-)
+
+diff --git a/dlls/uxtheme/buffer.c b/dlls/uxtheme/buffer.c
+index 7003d3d..2df6d64 100644
+--- a/dlls/uxtheme/buffer.c
++++ b/dlls/uxtheme/buffer.c
+@@ -21,6 +21,7 @@
+ 
+ #include <stdlib.h>
+ #include <stdarg.h>
++#include <math.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -30,6 +31,7 @@
+ #include "uxtheme.h"
+ 
+ #include "wine/debug.h"
++#include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(uxtheme);
+ 
+@@ -40,12 +42,58 @@ struct paintbuffer
+     HBITMAP bitmap;
+     RECT rect;
+     void *bits;
++    int bpp;
++    BOOL bottom_up;
++    DWORD flags;
++    RECT exclude;
++    BLENDFUNCTION blend;
++    BOOL has_blend;
+ };
+ 
++/* A cross-fade between two buffers. It belongs to the program until EndBufferedAnimation(), then to the
++ * window it plays in. */
++struct animation
++{
++    struct list entry;
++    HWND hwnd;
++    HDC target;
++    RECT rect;
++    DWORD flags;
++    BP_ANIMATIONSTYLE style;
++    DWORD duration;
++    DWORD start;
++    BOOL finished;              /* the last frame has been drawn */
++    struct paintbuffer *from;
++    struct paintbuffer *to;
++};
++
++struct animated_window
++{
++    struct list entry;
++    HWND hwnd;
++    UINT_PTR timer;
++    BOOL rendering;             /* the current WM_PAINT comes from the timer */
++    struct list animations;
++};
++
++#define ANIMATION_INTERVAL 15
++
++static struct list animated_windows = LIST_INIT( animated_windows );
++
++static CRITICAL_SECTION animation_cs;
++static CRITICAL_SECTION_DEBUG animation_cs_debug =
++{
++    0, 0, &animation_cs,
++    { &animation_cs_debug.ProcessLocksList, &animation_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": animation_cs") }
++};
++static CRITICAL_SECTION animation_cs = { &animation_cs_debug, -1, 0, 0, 0, 0 };
++
+ static void free_paintbuffer(struct paintbuffer *buffer)
+ {
+-    DeleteObject(buffer->bitmap);
++    if (!buffer) return;
+     DeleteDC(buffer->memorydc);
++    DeleteObject(buffer->bitmap);
+     free(buffer);
+ }
+ 
+@@ -54,56 +102,36 @@ static struct paintbuffer *get_buffer_obj(HPAINTBUFFER handle)
+     return handle;
+ }
+ 
+-/***********************************************************************
+- *      BufferedPaintInit                                  (UXTHEME.@)
+- */
+-HRESULT WINAPI BufferedPaintInit(VOID)
+-{
+-    FIXME("Stub ()\n");
+-    return S_OK;
+-}
+-
+-/***********************************************************************
+- *      BufferedPaintUnInit                                (UXTHEME.@)
+- */
+-HRESULT WINAPI BufferedPaintUnInit(VOID)
+-{
+-    FIXME("Stub ()\n");
+-    return S_OK;
+-}
+-
+-/***********************************************************************
+- *      BeginBufferedPaint                                 (UXTHEME.@)
+- */
+-HPAINTBUFFER WINAPI BeginBufferedPaint(HDC targetdc, const RECT *rect,
+-        BP_BUFFERFORMAT format, BP_PAINTPARAMS *params, HDC *retdc)
++static struct paintbuffer *create_paintbuffer(HDC targetdc, const RECT *rect, BP_BUFFERFORMAT format,
++        const BP_PAINTPARAMS *params)
+ {
+     char bmibuf[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
+     BITMAPINFO *bmi = (BITMAPINFO *)bmibuf;
+     struct paintbuffer *buffer;
++    BITMAP bitmap;
+ 
+-    TRACE("(%p %s %d %p %p)\n", targetdc, wine_dbgstr_rect(rect), format,
+-          params, retdc);
+-
+-    if (retdc)
+-        *retdc = NULL;
+-
+-    if (!targetdc || IsRectEmpty(rect))
++    if (!(buffer = calloc(1, sizeof(*buffer))))
+         return NULL;
+-
+-    if (params)
+-        FIXME("painting parameters are ignored\n");
+-
+-    buffer = malloc(sizeof(*buffer));
+     buffer->targetdc = targetdc;
+     buffer->rect = *rect;
+     buffer->memorydc = CreateCompatibleDC(targetdc);
+ 
++    if (params)
++    {
++        buffer->flags = params->dwFlags;
++        if (params->prcExclude) buffer->exclude = *params->prcExclude;
++        if (params->pBlendFunction)
++        {
++            buffer->blend = *params->pBlendFunction;
++            buffer->has_blend = TRUE;
++        }
++    }
++
+     switch (format)
+     {
+     case BPBF_COMPATIBLEBITMAP:
+         buffer->bitmap = CreateCompatibleBitmap(targetdc, rect->right - rect->left, rect->bottom - rect->top);
+-        buffer->bits = NULL;
++        if (GetObjectW(buffer->bitmap, sizeof(bitmap), &bitmap)) buffer->bpp = bitmap.bmBitsPixel;
+         break;
+     case BPBF_DIB:
+     case BPBF_TOPDOWNDIB:
+@@ -117,13 +145,15 @@ HPAINTBUFFER WINAPI BeginBufferedPaint(HDC targetdc, const RECT *rect,
+         bmi->bmiHeader.biBitCount = format == BPBF_TOPDOWNMONODIB ? 1 : 32;
+         bmi->bmiHeader.biPlanes = 1;
+         bmi->bmiHeader.biCompression = BI_RGB;
++        if (format == BPBF_TOPDOWNMONODIB)
++            bmi->bmiColors[1].rgbRed = bmi->bmiColors[1].rgbGreen = bmi->bmiColors[1].rgbBlue = 0xff;
+         buffer->bitmap = CreateDIBSection(buffer->memorydc, bmi, DIB_RGB_COLORS, &buffer->bits, NULL, 0);
++        buffer->bottom_up = format == BPBF_DIB;
++        buffer->bpp = bmi->bmiHeader.biBitCount;
+         break;
+     default:
+         WARN("Unknown buffer format %d\n", format);
+-        buffer->bitmap = NULL;
+-        free_paintbuffer(buffer);
+-        return NULL;
++        break;
+     }
+ 
+     if (!buffer->bitmap)
+@@ -135,9 +165,83 @@ HPAINTBUFFER WINAPI BeginBufferedPaint(HDC targetdc, const RECT *rect,
+ 
+     SetWindowOrgEx(buffer->memorydc, rect->left, rect->top, NULL);
+     IntersectClipRect(buffer->memorydc, rect->left, rect->top, rect->right, rect->bottom);
+-    DeleteObject(SelectObject(buffer->memorydc, buffer->bitmap));
++    if (!IsRectEmpty(&buffer->exclude))
++        ExcludeClipRect(buffer->memorydc, buffer->exclude.left, buffer->exclude.top,
++                buffer->exclude.right, buffer->exclude.bottom);
++    SelectObject(buffer->memorydc, buffer->bitmap);
++
++    if (buffer->flags & BPPF_ERASE) BufferedPaintClear(buffer, NULL);
++
++    return buffer;
++}
++
++/* Copy a buffer to a target device context as its paint parameters ask for. */
++static BOOL draw_paintbuffer(const struct paintbuffer *buffer, HDC target)
++{
++    const RECT *rect = &buffer->rect;
++    int width = rect->right - rect->left, height = rect->bottom - rect->top, saved = 0;
++    BOOL ret;
++
++    if (!IsRectEmpty(&buffer->exclude))
++    {
++        saved = SaveDC(target);
++        ExcludeClipRect(target, buffer->exclude.left, buffer->exclude.top,
++                buffer->exclude.right, buffer->exclude.bottom);
++    }
++
++    if (buffer->has_blend)
++        ret = AlphaBlend(target, rect->left, rect->top, width, height,
++                buffer->memorydc, rect->left, rect->top, width, height, buffer->blend);
++    else
++        ret = BitBlt(target, rect->left, rect->top, width, height,
++                buffer->memorydc, rect->left, rect->top, SRCCOPY);
++
++    if (saved) RestoreDC(target, saved);
++    return ret;
++}
++
++/***********************************************************************
++ *      BufferedPaintInit                                  (UXTHEME.@)
++ */
++HRESULT WINAPI BufferedPaintInit(VOID)
++{
++    TRACE("\n");
++
++    /* Nothing is kept between two paint operations. */
++    return S_OK;
++}
++
++/***********************************************************************
++ *      BufferedPaintUnInit                                (UXTHEME.@)
++ */
++HRESULT WINAPI BufferedPaintUnInit(VOID)
++{
++    TRACE("\n");
++
++    return S_OK;
++}
++
++/***********************************************************************
++ *      BeginBufferedPaint                                 (UXTHEME.@)
++ */
++HPAINTBUFFER WINAPI BeginBufferedPaint(HDC targetdc, const RECT *rect,
++        BP_BUFFERFORMAT format, BP_PAINTPARAMS *params, HDC *retdc)
++{
++    struct paintbuffer *buffer;
+ 
+-    *retdc = buffer->memorydc;
++    TRACE("(%p %s %d %p %p)\n", targetdc, wine_dbgstr_rect(rect), format,
++          params, retdc);
++
++    if (retdc)
++        *retdc = NULL;
++
++    if (!targetdc || !rect || IsRectEmpty(rect))
++        return NULL;
++
++    if (!(buffer = create_paintbuffer(targetdc, rect, format, params)))
++        return NULL;
++
++    if (retdc) *retdc = buffer->memorydc;
+ 
+     return (HPAINTBUFFER)buffer;
+ }
+@@ -154,36 +258,116 @@ HRESULT WINAPI EndBufferedPaint(HPAINTBUFFER bufferhandle, BOOL update)
+     if (!buffer)
+         return E_INVALIDARG;
+ 
+-    if (update)
+-    {
+-        if (!BitBlt(buffer->targetdc, buffer->rect.left, buffer->rect.top,
+-                buffer->rect.right - buffer->rect.left, buffer->rect.bottom - buffer->rect.top,
+-                buffer->memorydc, buffer->rect.left, buffer->rect.top, SRCCOPY))
+-        {
+-            WARN("BitBlt() failed\n");
+-        }
+-    }
++    if (update && !draw_paintbuffer(buffer, buffer->targetdc))
++        WARN("Failed to update the target.\n");
+ 
+     free_paintbuffer(buffer);
+     return S_OK;
+ }
+ 
++/* The part of a buffer that a program means, from its top left corner. */
++static BOOL get_buffer_rect(const struct paintbuffer *buffer, const RECT *rect, RECT *ret)
++{
++    if (!rect) *ret = buffer->rect;
++    else if (!IntersectRect(ret, rect, &buffer->rect)) return FALSE;
++    OffsetRect(ret, -buffer->rect.left, -buffer->rect.top);
++    return TRUE;
++}
++
++static RGBQUAD *get_buffer_row(const struct paintbuffer *buffer, int y)
++{
++    if (buffer->bottom_up) y = buffer->rect.bottom - buffer->rect.top - 1 - y;
++    return (RGBQUAD *)buffer->bits + y * (buffer->rect.right - buffer->rect.left);
++}
++
+ /***********************************************************************
+  *      BufferedPaintClear                                 (UXTHEME.@)
+  */
+-HRESULT WINAPI BufferedPaintClear(HPAINTBUFFER hBufferedPaint, const RECT *prc)
++HRESULT WINAPI BufferedPaintClear(HPAINTBUFFER bufferhandle, const RECT *prc)
+ {
+-    FIXME("Stub (%p %p)\n", hBufferedPaint, prc);
+-    return E_NOTIMPL;
++    struct paintbuffer *buffer = get_buffer_obj(bufferhandle);
++    RECT rect;
++    int y;
++
++    TRACE("(%p %s)\n", buffer, wine_dbgstr_rect(prc));
++
++    if (!buffer)
++        return E_FAIL;
++
++    if (!get_buffer_rect(buffer, prc, &rect))
++        return S_OK;
++
++    if (buffer->bits && buffer->bpp == 32)
++    {
++        GdiFlush();
++        for (y = rect.top; y < rect.bottom; y++)
++            memset(get_buffer_row(buffer, y) + rect.left, 0, (rect.right - rect.left) * sizeof(RGBQUAD));
++    }
++    else
++    {
++        int saved = SaveDC(buffer->memorydc);
++
++        SelectClipRgn(buffer->memorydc, NULL);
++        SetWindowOrgEx(buffer->memorydc, 0, 0, NULL);
++        PatBlt(buffer->memorydc, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, BLACKNESS);
++        RestoreDC(buffer->memorydc, saved);
++    }
++
++    return S_OK;
+ }
+ 
+ /***********************************************************************
+  *      BufferedPaintSetAlpha                              (UXTHEME.@)
+  */
+-HRESULT WINAPI BufferedPaintSetAlpha(HPAINTBUFFER hBufferedPaint, const RECT *prc, BYTE alpha)
++HRESULT WINAPI BufferedPaintSetAlpha(HPAINTBUFFER bufferhandle, const RECT *prc, BYTE alpha)
+ {
+-    FIXME("Stub (%p %p %u)\n", hBufferedPaint, prc, alpha);
+-    return E_NOTIMPL;
++    struct paintbuffer *buffer = get_buffer_obj(bufferhandle);
++    int x, y, width;
++    RECT rect;
++
++    TRACE("(%p %s %u)\n", buffer, wine_dbgstr_rect(prc), alpha);
++
++    if (!buffer)
++        return E_FAIL;
++
++    if (buffer->bpp != 32 || !get_buffer_rect(buffer, prc, &rect))
++        return S_OK;
++
++    if (buffer->bits)
++    {
++        GdiFlush();
++        for (y = rect.top; y < rect.bottom; y++)
++        {
++            RGBQUAD *row = get_buffer_row(buffer, y);
++
++            for (x = rect.left; x < rect.right; x++) row[x].rgbReserved = alpha;
++        }
++    }
++    else
++    {
++        BITMAPINFO info = {{ sizeof(info.bmiHeader) }};
++        RGBQUAD *row;
++
++        width = buffer->rect.right - buffer->rect.left;
++        if (!(row = malloc(width * sizeof(*row)))) return E_OUTOFMEMORY;
++
++        info.bmiHeader.biWidth = width;
++        info.bmiHeader.biHeight = buffer->rect.bottom - buffer->rect.top;
++        info.bmiHeader.biPlanes = 1;
++        info.bmiHeader.biBitCount = 32;
++        info.bmiHeader.biCompression = BI_RGB;
++        for (y = rect.top; y < rect.bottom; y++)
++        {
++            UINT line = buffer->rect.bottom - buffer->rect.top - 1 - y;
++
++            if (!GetDIBits(buffer->memorydc, buffer->bitmap, line, 1, row, &info, DIB_RGB_COLORS)) break;
++            for (x = rect.left; x < rect.right; x++) row[x].rgbReserved = alpha;
++            SetDIBits(buffer->memorydc, buffer->bitmap, line, 1, row, &info, DIB_RGB_COLORS);
++        }
++        free(row);
++    }
++
++    return S_OK;
+ }
+ 
+ /***********************************************************************
+@@ -250,28 +434,248 @@ HRESULT WINAPI GetBufferedPaintTargetRect(HPAINTBUFFER bufferhandle, RECT *rect)
+     return S_OK;
+ }
+ 
++static void free_animation(struct animation *animation)
++{
++    free_paintbuffer(animation->from);
++    free_paintbuffer(animation->to);
++    free(animation);
++}
++
++static struct animated_window *find_animated_window(HWND hwnd)
++{
++    struct animated_window *window;
++
++    LIST_FOR_EACH_ENTRY(window, &animated_windows, struct animated_window, entry)
++        if (window->hwnd == hwnd) return window;
++    return NULL;
++}
++
++/* A timer of another thread cannot be ended from here, it ends itself then. */
++static void free_animated_window(struct animated_window *window)
++{
++    struct animation *animation, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE(animation, next, &window->animations, struct animation, entry)
++        free_animation(animation);
++    KillTimer(NULL, window->timer);
++    list_remove(&window->entry);
++    free(window);
++}
++
++/* End the animations of a part of a window, because something else is drawn there. */
++static void stop_animations(struct animated_window *window, const RECT *rect)
++{
++    struct animation *animation, *next;
++    RECT dummy;
++
++    LIST_FOR_EACH_ENTRY_SAFE(animation, next, &window->animations, struct animation, entry)
++    {
++        if (!IntersectRect(&dummy, &animation->rect, rect)) continue;
++        list_remove(&animation->entry);
++        free_animation(animation);
++    }
++}
++
++static BOOL draw_animation(const struct animation *animation, HDC target, DWORD time)
++{
++    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 0, 0 };
++    const RECT *rect = &animation->rect;
++    int width = rect->right - rect->left, height = rect->bottom - rect->top;
++    struct paintbuffer *frame;
++    double pos;
++    BOOL ret;
++
++    if (!animation->from || time >= animation->duration)
++        return draw_paintbuffer(animation->to, target);
++
++    pos = (double)time / animation->duration;
++    if (animation->style == BPAS_CUBIC) pos = pos * pos * (3.0 - 2.0 * pos);
++    else if (animation->style == BPAS_SINE) pos = (1.0 - cos(pos * M_PI)) / 2.0;
++
++    blend.SourceConstantAlpha = pos * 255.0 + 0.5;
++    if (!blend.SourceConstantAlpha)
++        return draw_paintbuffer(animation->from, target);
++
++    /* The state at the beginning stays as it is, mix the two in a third buffer. */
++    if (animation->to->bits)
++        frame = create_paintbuffer(target, rect, animation->to->bottom_up ? BPBF_DIB
++                : animation->to->bpp == 1 ? BPBF_TOPDOWNMONODIB : BPBF_TOPDOWNDIB, NULL);
++    else
++        frame = create_paintbuffer(target, rect, BPBF_COMPATIBLEBITMAP, NULL);
++    if (!frame) return FALSE;
++
++    BitBlt(frame->memorydc, rect->left, rect->top, width, height,
++            animation->from->memorydc, rect->left, rect->top, SRCCOPY);
++    AlphaBlend(frame->memorydc, rect->left, rect->top, width, height,
++            animation->to->memorydc, rect->left, rect->top, width, height, blend);
++
++    frame->exclude = animation->to->exclude;
++    frame->blend = animation->to->blend;
++    frame->has_blend = animation->to->has_blend;
++    ret = draw_paintbuffer(frame, target);
++    free_paintbuffer(frame);
++    return ret;
++}
++
++/* Let the window paint itself, its WM_PAINT handler calls BufferedPaintRenderAnimation(). */
++static void CALLBACK animation_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
++{
++    struct animated_window *window;
++    struct animation *animation, *next;
++    UINT flags = RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN;
++    HRGN region, part;
++    BOOL found = FALSE;
++
++    EnterCriticalSection(&animation_cs);
++
++    LIST_FOR_EACH_ENTRY(window, &animated_windows, struct animated_window, entry)
++        if ((found = window->timer == id)) break;
++
++    if (!found)
++    {
++        LeaveCriticalSection(&animation_cs);
++        KillTimer(NULL, id);
++        return;
++    }
++
++    if (window->rendering)
++    {
++        LeaveCriticalSection(&animation_cs);
++        return;
++    }
++
++    if (list_empty(&window->animations) || !IsWindow(window->hwnd))
++    {
++        free_animated_window(window);
++        LeaveCriticalSection(&animation_cs);
++        return;
++    }
++
++    hwnd = window->hwnd;
++
++    /* The program wants to draw something new. */
++    if (GetUpdateRect(hwnd, NULL, FALSE))
++    {
++        LeaveCriticalSection(&animation_cs);
++        return;
++    }
++
++    region = CreateRectRgn(0, 0, 0, 0);
++    LIST_FOR_EACH_ENTRY(animation, &window->animations, struct animation, entry)
++    {
++        RECT rect = animation->rect;
++
++        if (animation->flags & BPPF_NONCLIENT)
++        {
++            POINT origin = { 0, 0 };
++            RECT window_rect;
++
++            ClientToScreen(hwnd, &origin);
++            GetWindowRect(hwnd, &window_rect);
++            OffsetRect(&rect, window_rect.left - origin.x, window_rect.top - origin.y);
++            flags |= RDW_FRAME;
++        }
++        part = CreateRectRgnIndirect(&rect);
++        CombineRgn(region, region, part, RGN_OR);
++        DeleteObject(part);
++    }
++    window->rendering = TRUE;
++
++    LeaveCriticalSection(&animation_cs);
++
++    RedrawWindow(hwnd, NULL, region, flags);
++    DeleteObject(region);
++
++    EnterCriticalSection(&animation_cs);
++
++    if ((window = find_animated_window(hwnd)))
++    {
++        DWORD now = GetTickCount();
++
++        window->rendering = FALSE;
++        LIST_FOR_EACH_ENTRY_SAFE(animation, next, &window->animations, struct animation, entry)
++        {
++            /* Hidden and covered windows do not paint themselves. */
++            if (!animation->finished && now - animation->start < animation->duration + 1000) continue;
++            list_remove(&animation->entry);
++            free_animation(animation);
++        }
++        if (list_empty(&window->animations)) free_animated_window(window);
++    }
++
++    LeaveCriticalSection(&animation_cs);
++}
++
+ /***********************************************************************
+  *      BeginBufferedAnimation                             (UXTHEME.@)
+  */
+-HANIMATIONBUFFER WINAPI BeginBufferedAnimation(HWND hwnd, HDC hdcTarget, const RECT *rcTarget,
+-                                               BP_BUFFERFORMAT dwFormat, BP_PAINTPARAMS *pPaintParams,
+-                                               BP_ANIMATIONPARAMS *pAnimationParams, HDC *phdcFrom,
+-                                               HDC *phdcTo)
++HANIMATIONBUFFER WINAPI BeginBufferedAnimation(HWND hwnd, HDC target, const RECT *rect,
++                                               BP_BUFFERFORMAT format, BP_PAINTPARAMS *paint_params,
++                                               BP_ANIMATIONPARAMS *params, HDC *from, HDC *to)
+ {
+-    FIXME("Stub (%p %p %p %u %p %p %p %p)\n", hwnd, hdcTarget, rcTarget, dwFormat,
+-          pPaintParams, pAnimationParams, phdcFrom, phdcTo);
++    struct animated_window *window;
++    struct animation *animation;
+ 
+-    return NULL;
++    TRACE("(%p %p %s %u %p %p %p %p)\n", hwnd, target, wine_dbgstr_rect(rect), format,
++          paint_params, params, from, to);
++
++    if (from) *from = NULL;
++    if (to) *to = NULL;
++
++    if (!target || !rect || IsRectEmpty(rect) || !params || !from || !to || !IsWindow(hwnd))
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return NULL;
++    }
++
++    if (!(animation = calloc(1, sizeof(*animation)))) return NULL;
++    animation->hwnd = hwnd;
++    animation->target = target;
++    animation->rect = *rect;
++    animation->flags = paint_params ? paint_params->dwFlags : 0;
++    animation->style = params->style;
++    animation->duration = params->style == BPAS_NONE ? 0 : params->dwDuration;
++
++    if (!(animation->to = create_paintbuffer(target, rect, format, paint_params))
++            || (animation->duration && !(animation->from = create_paintbuffer(target, rect, format, paint_params))))
++    {
++        free_animation(animation);
++        return NULL;
++    }
++
++    EnterCriticalSection(&animation_cs);
++    if ((window = find_animated_window(hwnd))) stop_animations(window, rect);
++    LeaveCriticalSection(&animation_cs);
++
++    if (animation->from) *from = animation->from->memorydc;
++    *to = animation->to->memorydc;
++    return animation;
+ }
+ 
+ /***********************************************************************
+  *      BufferedPaintRenderAnimation                       (UXTHEME.@)
+  */
+-BOOL WINAPI BufferedPaintRenderAnimation(HWND hwnd, HDC hdcTarget)
++BOOL WINAPI BufferedPaintRenderAnimation(HWND hwnd, HDC target)
+ {
+-    FIXME("Stub (%p %p)\n", hwnd, hdcTarget);
++    struct animated_window *window;
++    struct animation *animation;
++    DWORD now = GetTickCount();
++    BOOL ret = FALSE;
+ 
+-    return FALSE;
++    TRACE("(%p %p)\n", hwnd, target);
++
++    EnterCriticalSection(&animation_cs);
++    if ((window = find_animated_window(hwnd)) && window->rendering)
++    {
++        LIST_FOR_EACH_ENTRY(animation, &window->animations, struct animation, entry)
++        {
++            if (!draw_animation(animation, target, now - animation->start)) continue;
++            if (now - animation->start >= animation->duration) animation->finished = TRUE;
++            ret = TRUE;
++        }
++    }
++    LeaveCriticalSection(&animation_cs);
++    return ret;
+ }
+ 
+ /***********************************************************************
+@@ -279,17 +683,66 @@ BOOL WINAPI BufferedPaintRenderAnimation(HWND hwnd, HDC hdcTarget)
+  */
+ HRESULT WINAPI BufferedPaintStopAllAnimations(HWND hwnd)
+ {
+-    FIXME("Stub (%p)\n", hwnd);
++    struct animated_window *window;
++
++    TRACE("(%p)\n", hwnd);
+ 
+-    return E_NOTIMPL;
++    EnterCriticalSection(&animation_cs);
++    if ((window = find_animated_window(hwnd))) free_animated_window(window);
++    LeaveCriticalSection(&animation_cs);
++    return S_OK;
+ }
+ 
+ /***********************************************************************
+  *      EndBufferedAnimation                               (UXTHEME.@)
+  */
+-HRESULT WINAPI EndBufferedAnimation(HANIMATIONBUFFER hbpAnimation, BOOL fUpdateTarget)
++HRESULT WINAPI EndBufferedAnimation(HANIMATIONBUFFER handle, BOOL update)
+ {
+-    FIXME("Stub (%p %u)\n", hbpAnimation, fUpdateTarget);
++    struct animation *animation = handle;
++    struct animated_window *window;
++    HRESULT hr = S_OK;
++
++    TRACE("(%p %u)\n", handle, update);
++
++    if (!animation)
++        return E_INVALIDARG;
++
++    if (!update)
++    {
++        free_animation(animation);
++        return S_OK;
++    }
++
++    if (!draw_animation(animation, animation->target, 0))
++        WARN("Failed to update the target.\n");
++
++    if (!animation->duration)
++    {
++        free_animation(animation);
++        return S_OK;
++    }
++
++    EnterCriticalSection(&animation_cs);
++
++    if (!(window = find_animated_window(animation->hwnd)) && (window = calloc(1, sizeof(*window))))
++    {
++        window->hwnd = animation->hwnd;
++        list_init(&window->animations);
++        list_add_tail(&animated_windows, &window->entry);
++        window->timer = SetTimer(NULL, 0, ANIMATION_INTERVAL, animation_timer);
++    }
++
++    if (window)
++    {
++        animation->start = GetTickCount();
++        list_add_tail(&window->animations, &animation->entry);
++    }
++    else
++    {
++        free_animation(animation);
++        hr = E_OUTOFMEMORY;
++    }
+ 
+-    return E_NOTIMPL;
++    LeaveCriticalSection(&animation_cs);
++    return hr;
+ }
+diff --git a/dlls/uxtheme/tests/system.c b/dlls/uxtheme/tests/system.c
+index 1e3daee..4b7e462 100644
+--- a/dlls/uxtheme/tests/system.c
++++ b/dlls/uxtheme/tests/system.c
+@@ -1032,11 +1032,9 @@ static void test_buffered_paint(void)
+ 
+     /* clearing */
+     hr = pBufferedPaintClear(NULL, NULL);
+-    todo_wine
+     ok(hr == E_FAIL, "Unexpected return code %#lx\n", hr);
+ 
+     hr = pBufferedPaintClear(buffer, NULL);
+-    todo_wine
+     ok(hr == S_OK, "Unexpected return code %#lx\n", hr);
+ 
+     /* access buffer attributes */
+diff --git a/include/uxtheme.h b/include/uxtheme.h
+index 00b413d..9d2cbbe 100644
+--- a/include/uxtheme.h
++++ b/include/uxtheme.h
+@@ -341,6 +341,10 @@ typedef enum _BP_BUFFERFORMAT
+ 	BPBF_TOPDOWNMONODIB
+ } BP_BUFFERFORMAT;
+ 
++#define BPPF_ERASE     0x0001
++#define BPPF_NOCLIP    0x0002
++#define BPPF_NONCLIENT 0x0004
++
+ typedef struct _BP_PAINTPARAMS
+ {
+ 	DWORD cbSize;
+-- 
+2.43.0
+

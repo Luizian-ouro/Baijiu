@@ -1093,6 +1093,88 @@ static void test_compute_shader(void)
 	steps->Release();
 }
 
+/* What one pass has drawn is what the next one reads. */
+static void test_chains(void)
+{
+	static const char source[] =
+		"Texture2D t0 : register(t0); SamplerState s0 : register(s0);\n"
+		"float4 swap(float4 p : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv : TEXCOORD0) : SV_TARGET\n"
+		"{ return t0.Sample(s0, uv.xy).gbra; }\n";
+	static const char compute[] =
+		"cbuffer system : register(b0) { int4 rect; int2 offset; float2 x0; float2 y0; };\n"
+		"Texture2D t0 : register(t0); SamplerState s0 : register(s0);\n"
+		"RWTexture2D<float4> output : register(u0);\n"
+		"[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)\n"
+		"{\n"
+		"    if (id.x < uint(rect.z - rect.x) && id.y < uint(rect.w - rect.y))\n"
+		"    {\n"
+		"        float2 scene = id.xy + rect.xy + 0.5;\n"
+		"        float2 uv = float2(scene.x * x0[0] + x0[1], scene.y * y0[0] + y0[1]);\n"
+		"        output[id.xy + offset] = t0.SampleLevel(s0, uv, 0.0).gbra;\n"
+		"    }\n"
+		"}\n";
+	static const colour c = {0.8f, 0.4f, 0.2f, 1.0f};
+	/* each pass moves the channels by one */
+	static const colour want[] = {{0.4f, 0.2f, 0.8f, 1.0f}, {0.2f, 0.8f, 0.4f, 1.0f}, c};
+	ID2D1Bitmap1 *input = bitmap(24, 24, c);
+
+	/* bit n: pass n is a compute shader */
+	for (int kinds = 0; kinds < 8; kinds++) {
+		Transform *transforms[3];
+		ID2D1Effect *effects[3];
+		char name[32];
+
+		sprintf(name, "kinds %d", kinds);
+		for (int i = 0; i < 3; i++) {
+			bool is_compute = kinds >> i & 1;
+
+			transforms[i] = new Transform(is_compute ? Transform::COMPUTE : Transform::DRAW, 1);
+			transforms[i]->draw_setup = [&](ID2D1DrawInfo *info) {
+				return info->SetPixelShader(load(0, source, "swap", "ps_4_0"));
+			};
+			transforms[i]->compute_setup = [&](ID2D1ComputeInfo *info) {
+				return info->SetComputeShader(load(2, compute, "main", "cs_5_0"));
+			};
+			effects[i] = SINGLE(transforms[i]);
+			if (i)
+				effects[i]->SetInputEffect(0, effects[i - 1]);
+			else
+				effects[i]->SetInput(0, input);
+		}
+		for (int i = 0; i < 3; i++) {
+			begin(0, 0, 0, 0);
+			draw(effects[i], 8, 8);
+			end(S_OK, __LINE__);
+			PIXEL(20, 20, want[i]);
+			PIXEL(9, 30, want[i]);
+			PIXEL(4, 4, none);
+		}
+
+		/* a picture recorded by the program */
+		ID2D1CommandList *list;
+		context->CreateCommandList(&list);
+		begin(0, 0, 0, 0);
+		context->SetTarget(list);
+		context->FillRectangle(D2D1::RectF(0, 0, 24, 24), brush(c.r, c.g, c.b, c.a));
+		draw(effects[1], 24, 0);
+		context->SetTarget(target);
+		list->Close();
+		effects[0]->SetInput(0, list);
+		draw(effects[2]);
+		end(S_OK, __LINE__);
+		PIXEL(12, 12, want[2]);
+		PIXEL(36, 12, want[1]);
+		effects[0]->SetInput(0, NULL);
+		list->Release();
+
+		for (int i = 0; i < 3; i++) {
+			effects[i]->Release();
+			transforms[i]->Release();
+		}
+	}
+	input->Release();
+}
+
 static void test_source(void)
 {
 	Transform *transform = new Transform(Transform::SOURCE, 0);
@@ -1261,6 +1343,7 @@ int main(void)
 		RUN(test_resource_textures);
 		RUN(test_vertex_shader);
 		RUN(test_compute_shader);
+		RUN(test_chains);
 		RUN(test_source);
 		RUN(test_precision);
 		RUN(test_input_count);

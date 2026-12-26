@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <dwrite.h>
 #include <d2d1effects.h>
+#include <wincodec.h>
 #include "d2dutil.h"
 
 static IDWriteTextFormat *text_format;
@@ -1350,11 +1351,155 @@ static void test_formats(void)
 		CHECK(!context->IsDxgiFormatSupported(bad[i]), "format %d is supported", bad[i]);
 }
 
+/* Pictures of WIC keep their format where Direct2D can draw it. */
+static void test_wic_bitmaps(void)
+{
+	static const UINT32 pbgra = 0x80204060, bgra = 0x804080c0, bgr = 0x004080c0;
+	static const BYTE alpha = 0x40;
+	static const USHORT prgba16[4] = {0x2000, 0x4000, 0x6000, 0x8000};
+	static const USHORT prgba_half[4] = {0x3400, 0x3800, 0x3a00, 0x3c00};	/* 0.25, 0.5, 0.75, 1 */
+	static const float prgba_float[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+	const HRESULT unsupported = (HRESULT)0x88982f80;	/* WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT */
+	const struct {
+		const GUID *format;
+		const void *pixel;
+		UINT size;
+		HRESULT hr;
+		DXGI_FORMAT dxgi;
+		D2D1_ALPHA_MODE mode;
+		colour want;
+	} tests[] = {
+		{&GUID_WICPixelFormat32bppPBGRA, &pbgra, 4, S_OK, DXGI_FORMAT_B8G8R8A8_UNORM,
+			D2D1_ALPHA_MODE_PREMULTIPLIED, {0x20 / 255.0f, 0x40 / 255.0f, 0x60 / 255.0f, 0x80 / 255.0f}},
+		{&GUID_WICPixelFormat32bppPRGBA, &pbgra, 4, S_OK, DXGI_FORMAT_R8G8B8A8_UNORM,
+			D2D1_ALPHA_MODE_PREMULTIPLIED, {0x60 / 255.0f, 0x40 / 255.0f, 0x20 / 255.0f, 0x80 / 255.0f}},
+		{&GUID_WICPixelFormat32bppBGR, &bgr, 4, S_OK, DXGI_FORMAT_B8G8R8A8_UNORM,
+			D2D1_ALPHA_MODE_IGNORE, {0x40 / 255.0f, 0x80 / 255.0f, 0xc0 / 255.0f, 1}},
+		{&GUID_WICPixelFormat8bppAlpha, &alpha, 1, S_OK, DXGI_FORMAT_A8_UNORM,
+			D2D1_ALPHA_MODE_PREMULTIPLIED, {0, 0, 0, 0x40 / 255.0f}},
+		{&GUID_WICPixelFormat64bppPRGBA, prgba16, 8, S_OK, DXGI_FORMAT_R16G16B16A16_UNORM,
+			D2D1_ALPHA_MODE_PREMULTIPLIED, {0.125f, 0.25f, 0.375f, 0.5f}},
+		{&GUID_WICPixelFormat64bppPRGBAHalf, prgba_half, 8, S_OK, DXGI_FORMAT_R16G16B16A16_FLOAT,
+			D2D1_ALPHA_MODE_PREMULTIPLIED, {0.25f, 0.5f, 0.75f, 1}},
+		{&GUID_WICPixelFormat128bppPRGBAFloat, prgba_float, 16, S_OK, DXGI_FORMAT_R32G32B32A32_FLOAT,
+			D2D1_ALPHA_MODE_PREMULTIPLIED, {0.25f, 0.5f, 0.75f, 1}},
+		{&GUID_WICPixelFormat32bppBGRA, &bgra, 4, unsupported},
+		{&GUID_WICPixelFormat32bppRGBA, &bgra, 4, unsupported},
+		{&GUID_WICPixelFormat24bppBGR, &bgra, 3, unsupported},
+		{&GUID_WICPixelFormat32bppCMYK, &bgra, 4, unsupported},
+	};
+	IWICImagingFactory *wic;
+	HRESULT hr;
+
+	hr = CoCreateInstance(CLSID_WICImagingFactory1, NULL, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), (void **)&wic);
+	CHECK(hr == S_OK, "hr %#lx", hr);
+	if (hr != S_OK)
+		return;
+
+	for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
+		const int width = 8, height = 6;
+		BYTE bits[width * height * 16];
+		IWICBitmap *source = NULL;
+		ID2D1Bitmap1 *bitmap = NULL;
+		char name[32];
+
+		sprintf(name, "format %u", (unsigned int)i);
+		for (int j = 0; j < width * height; j++)
+			memcpy(bits + j * tests[i].size, tests[i].pixel, tests[i].size);
+		hr = wic->CreateBitmapFromMemory(width, height, *tests[i].format, width * tests[i].size,
+						 width * height * tests[i].size, bits, &source);
+		CHECK(hr == S_OK, "%s: hr %#lx", name, hr);
+		if (hr != S_OK)
+			continue;
+		hr = context->CreateBitmapFromWicBitmap(source, (const D2D1_BITMAP_PROPERTIES1 *)NULL, &bitmap);
+		CHECK(hr == tests[i].hr, "%s: hr %#lx", name, hr);
+		source->Release();
+		if (hr != S_OK)
+			continue;
+		CHECK((int)bitmap->GetPixelFormat().format == (int)tests[i].dxgi, "%s: format %d", name, bitmap->GetPixelFormat().format);
+		CHECK((int)bitmap->GetPixelFormat().alphaMode == (int)tests[i].mode, "%s: alpha %d", name,
+		      bitmap->GetPixelFormat().alphaMode);
+		CHECK(bitmap->GetPixelSize().width == (UINT32)width && bitmap->GetPixelSize().height == (UINT32)height);
+
+		begin(0, 0, 0, 0);
+		context->DrawBitmap(bitmap, D2D1::RectF(10, 10, 10 + width, 10 + height), 1.0f,
+				    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+		end(S_OK, __LINE__);
+		PIXEL(10, 10, tests[i].want);
+		PIXEL(17, 15, tests[i].want);
+		PIXEL(18, 15, colour{0, 0, 0, 0});
+		bitmap->Release();
+	}
+	wic->Release();
+}
+
+/* Drawing goes over what is in the device context, also through the interface for device contexts. */
+static void test_dc_target(void)
+{
+	D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+			D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+	BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), 40, -30, 1, 32, BI_RGB}};
+	const RECT area = {5, 5, 35, 25};
+	ID2D1DCRenderTarget *dc_target;
+	ID2D1DeviceContext *dc_context;
+	ID2D1SolidColorBrush *solid;
+	UINT32 *bits;
+	HRESULT hr;
+	HDC hdc;
+
+	hdc = CreateCompatibleDC(NULL);
+	SelectObject(hdc, CreateDIBSection(hdc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0));
+	hr = factory->CreateDCRenderTarget(&properties, &dc_target);
+	CHECK(hr == S_OK, "hr %#lx", hr);
+	hr = dc_target->QueryInterface(__uuidof(ID2D1DeviceContext), (void **)&dc_context);
+	CHECK(hr == S_OK, "hr %#lx", hr);
+	hr = dc_target->CreateSolidColorBrush(D2D1::ColorF(0, 0, 1, 0.5f), &solid);
+	CHECK(hr == S_OK, "hr %#lx", hr);
+#define AT(x, y) (GdiFlush(), bits[(y) * 40 + (x)] & 0xffffff)
+
+	for (int i = 0; i < 4; i++) {
+		ID2D1RenderTarget *used = i & 1 ? (ID2D1RenderTarget *)dc_context : (ID2D1RenderTarget *)dc_target;
+
+		for (int j = 0; j < 40 * 30; j++)
+			bits[j] = i & 2 ? 0x804020 : 0x206040;
+		hr = dc_target->BindDC(hdc, &area);
+		CHECK(hr == S_OK, "%d: hr %#lx", i, hr);
+
+		used->BeginDraw();
+		used->FillRectangle(D2D1::RectF(0, 0, 10, 10), solid);
+		hr = used->EndDraw();
+		CHECK(hr == S_OK, "%d: hr %#lx", i, hr);
+
+		UINT32 old = i & 2 ? 0x804020 : 0x206040, mixed = AT(5, 5);
+		CHECK(abs((int)(mixed & 0xff) - (int)((old & 0xff) + 0xff) / 2) <= 1 &&
+		      abs((int)(mixed >> 16) - (int)(old >> 16) / 2) <= 1, "%d: %#x", i, mixed);
+		CHECK(AT(14, 14) == mixed, "%d: %#x", i, (UINT32)AT(14, 14));
+		CHECK(AT(4, 5) == old, "%d: %#x", i, (UINT32)AT(4, 5));
+		CHECK(AT(15, 14) == old, "%d: %#x", i, (UINT32)AT(15, 14));
+		CHECK(AT(34, 24) == old, "%d: %#x", i, (UINT32)AT(34, 24));
+
+		/* what GDI draws between two pictures stays, too */
+		SetPixel(hdc, 20, 20, RGB(1, 2, 3));
+		used->BeginDraw();
+		used->FillRectangle(D2D1::RectF(0, 0, 2, 2), solid);
+		hr = used->EndDraw();
+		CHECK(hr == S_OK, "%d: hr %#lx", i, hr);
+		CHECK(AT(20, 20) == 0x010203, "%d: %#x", i, (UINT32)AT(20, 20));
+		CHECK(AT(14, 14) == mixed, "%d: %#x", i, (UINT32)AT(14, 14));
+	}
+#undef AT
+	solid->Release();
+	dc_context->Release();
+	dc_target->Release();
+	DeleteDC(hdc);
+}
+
 int main(void)
 {
 	IDWriteFactory *dwrite;
 	HRESULT hr;
 
+	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 	hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), NULL, (void **)&factory);
 	CHECK(hr == S_OK, "hr %#lx", hr);
 	hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown **)&dwrite);
@@ -1375,6 +1520,8 @@ int main(void)
 		RUN(test_masks);
 		RUN(test_gradients);
 		RUN(test_formats);
+		RUN(test_wic_bitmaps);
+		RUN(test_dc_target);
 	}
 	return finish("d2list");
 }
