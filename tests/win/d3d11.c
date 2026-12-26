@@ -13,6 +13,10 @@
 DEFINE_GUID(IID_IDXGIVkInteropDevice, 0xe2ef5fa5, 0xdc21, 0x4af7,
 	    0x90, 0xc4, 0xf6, 0x7e, 0xf6, 0xa0, 0x93, 0x23);
 
+/* the private interface for compositors, which put many surfaces into one texture */
+DEFINE_GUID(IID_ID3D11PartnerDevice, 0x26c5dc23, 0xe49c, 0x4b0a,
+	    0x8f, 0x79, 0xe7, 0xb1, 0xac, 0x80, 0x4d, 0x32);
+
 static const char hlsl[] =
 	"cbuffer cb : register(b0) { float4 tint; };\n"
 	"struct v2p { float4 pos : SV_Position; float4 col : COLOR; };\n"
@@ -144,6 +148,70 @@ static void draw_triangle(ID3D11RenderTargetView *rtv, ID3D11PixelShader *ps)
 	ID3D11DeviceContext_Draw(ctx, 3, 0);
 }
 
+static void clear(ID3D11RenderTargetView *rtv, float r, float g, float b)
+{
+	const float color[4] = { r, g, b, 1 };
+
+	ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, color);
+}
+
+/* While a compositor lets a program draw a part of a texture, the rest does not change, whatever the program does. */
+static void partner(ID3D11PixelShader *ps)
+{
+	ID3D11Texture2D *target = texture(D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, NULL);
+	const RECT part = { 8, 32, 24, 48 }, corner = { 60, 60, 80, 80 };
+	static DWORD px[SIZE * SIZE];
+	ID3D11RenderTargetView *rtv;
+	IUnknown *partner = NULL;
+	HRESULT hr;
+
+#define CALL(n, ...) ((HRESULT (WINAPI *)(IUnknown *, ID3D11Resource *, ##__VA_ARGS__))\
+	(*(void ***)partner)[n])
+	hr = ID3D11Device_QueryInterface(dev, &IID_ID3D11PartnerDevice, (void **)&partner);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (hr != S_OK)
+		return;
+	CHECK(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)target, NULL, &rtv) == S_OK);
+	clear(rtv, 1, 0, 0);
+
+	CHECK(CALL(6, const RECT *)(partner, (ID3D11Resource *)target, &part) == S_OK);
+	clear(rtv, 0, 0, 1);
+	read_pixels(target, px);
+	CHECK(px[32 * SIZE + 8] == 0xffff0000 && px[47 * SIZE + 23] == 0xffff0000, "%#lx %#lx",
+	      px[32 * SIZE + 8], px[47 * SIZE + 23]);
+	CHECK(px[0] == 0xff0000ff && px[31 * SIZE + 8] == 0xff0000ff && px[32 * SIZE + 24] == 0xff0000ff, "%#lx", px[0]);
+	draw_triangle(rtv, ps);
+	read_pixels(target, px);
+	CHECK(close_to(px[47 * SIZE + 8], 0xff008000), "%#lx", px[47 * SIZE + 8]);
+	CHECK(px[50 * SIZE + 8] == 0xff0000ff && px[47 * SIZE + 7] == 0xff0000ff, "%#lx", px[50 * SIZE + 8]);
+	CHECK(px[4 * SIZE + SIZE - 4] == 0xff0000ff);
+
+	/* another part while the texture is bound */
+	CHECK(CALL(7)(partner, (ID3D11Resource *)target) == S_OK);
+	CHECK(CALL(6, const RECT *)(partner, (ID3D11Resource *)target, &corner) == S_OK);
+	ID3D11DeviceContext_Draw(ctx, 3, 0);
+	clear(rtv, 0, 1, 0);
+	read_pixels(target, px);
+	CHECK(px[63 * SIZE + 63] == 0xff00ff00, "%#lx", px[63 * SIZE + 63]);
+	CHECK(px[59 * SIZE + 4] == 0xff0000ff && close_to(px[47 * SIZE + 8], 0xff008000), "%#lx", px[59 * SIZE + 4]);
+
+	/* none, and all of it */
+	CHECK(CALL(7)(partner, (ID3D11Resource *)target) == S_OK);
+	clear(rtv, 0, 0, 1);
+	ID3D11DeviceContext_Draw(ctx, 3, 0);
+	read_pixels(target, px);
+	CHECK(px[63 * SIZE + 63] == 0xff00ff00 && px[59 * SIZE + 4] == 0xff0000ff);
+	CHECK(CALL(8)(partner, (ID3D11Resource *)target) == S_OK);
+	draw_triangle(rtv, ps);
+	read_pixels(target, px);
+	CHECK(close_to(px[(SIZE - 4) * SIZE + 4], 0xff008000), "%#lx", px[(SIZE - 4) * SIZE + 4]);
+	CHECK(close_to(px[4 * SIZE + SIZE - 4], 0xff000040), "%#lx", px[4 * SIZE + SIZE - 4]);
+#undef CALL
+	IUnknown_Release(partner);
+	ID3D11RenderTargetView_Release(rtv);
+	ID3D11Texture2D_Release(target);
+}
+
 static void test_draw(void)
 {
 	static const float verts[3][6] = {
@@ -201,6 +269,7 @@ static void test_draw(void)
 			ID3D11Texture2D_Release(back);
 		}
 	}
+	partner(ps);
 	ID3D11RenderTargetView_Release(rtv);
 	ID3D11Texture2D_Release(target);
 	ID3D11PixelShader_Release(ps);

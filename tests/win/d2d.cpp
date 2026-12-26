@@ -313,6 +313,64 @@ static void check_rect(const D2D1_RECT_F *b, float left, float top, float right,
 			b->left, b->top, b->right, b->bottom);
 }
 
+/* what another sink receives of a path */
+class recorder : public ID2D1GeometrySink
+{
+public:
+	char log[200] = "";
+
+	void add(const char *text) { strcat(log, text); }
+	STDMETHODIMP QueryInterface(REFIID iid, void **out) { *out = NULL; return E_NOINTERFACE; }
+	STDMETHODIMP_(ULONG) AddRef() { return 2; }
+	STDMETHODIMP_(ULONG) Release() { return 1; }
+	STDMETHODIMP_(void) SetFillMode(D2D1_FILL_MODE mode) { add(mode == D2D1_FILL_MODE_WINDING ? "W" : "A"); }
+	STDMETHODIMP_(void) SetSegmentFlags(D2D1_PATH_SEGMENT flags) { }
+	STDMETHODIMP_(void) BeginFigure(D2D1_POINT_2F p, D2D1_FIGURE_BEGIN begin)
+	{ point(begin == D2D1_FIGURE_BEGIN_FILLED ? "F" : "H", p); }
+	STDMETHODIMP_(void) AddLines(const D2D1_POINT_2F *p, UINT32 count)
+	{ while (count--) point("L", *p++); }
+	STDMETHODIMP_(void) AddBeziers(const D2D1_BEZIER_SEGMENT *b, UINT32 count)
+	{ while (count--) point("B", (b++)->point3); }
+	STDMETHODIMP_(void) EndFigure(D2D1_FIGURE_END end) { add(end == D2D1_FIGURE_END_CLOSED ? "C" : "O"); }
+	STDMETHODIMP Close() { add("!"); return S_OK; }
+	STDMETHODIMP_(void) AddLine(D2D1_POINT_2F p) { point("L", p); }
+	STDMETHODIMP_(void) AddBezier(const D2D1_BEZIER_SEGMENT *b) { point("B", b->point3); }
+	STDMETHODIMP_(void) AddQuadraticBezier(const D2D1_QUADRATIC_BEZIER_SEGMENT *b) { point("Q", b->point2); }
+	STDMETHODIMP_(void) AddQuadraticBeziers(const D2D1_QUADRATIC_BEZIER_SEGMENT *b, UINT32 count)
+	{ while (count--) point("Q", (b++)->point2); }
+	STDMETHODIMP_(void) AddArc(const D2D1_ARC_SEGMENT *a) { point("R", a->point); }
+
+private:
+	void point(const char *text, D2D1_POINT_2F p)
+	{
+		sprintf(log + strlen(log), "%s%d,%d ", text, (int)p.x, (int)p.y);
+	}
+};
+
+static void test_stream(void)
+{
+	ID2D1PathGeometry *path;
+	ID2D1GeometrySink *sink;
+	recorder got;
+
+	path = begin_path(&sink);
+	CHECK(FAILED(path->Stream(&got)));
+	sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+	sink->BeginFigure(D2D1::Point2F(1, 2), D2D1_FIGURE_BEGIN_FILLED);
+	sink->AddLine(D2D1::Point2F(3, 4));
+	sink->AddLine(D2D1::Point2F(5, 6));
+	sink->AddBezier(D2D1::BezierSegment(D2D1::Point2F(1, 1), D2D1::Point2F(2, 2), D2D1::Point2F(7, 8)));
+	sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+	sink->BeginFigure(D2D1::Point2F(10, 20), D2D1_FIGURE_BEGIN_HOLLOW);
+	sink->AddLine(D2D1::Point2F(30, 40));
+	sink->EndFigure(D2D1_FIGURE_END_OPEN);
+	end_path(sink);
+	got.log[0] = 0;
+	CHECK(path->Stream(&got) == S_OK);
+	CHECK(!strcmp(got.log, "WF1,2 L3,4 L5,6 B7,8 CH10,20 L30,40 O"), "%s", got.log);
+	path->Release();
+}
+
 static void test_bounds(void)
 {
 	ID2D1RoundedRectangleGeometry *round;
@@ -408,6 +466,7 @@ int main(void)
 		RUN(test_border);
 		RUN(test_arc);
 		RUN(test_bounds);
+		RUN(test_stream);
 		factory->Release();
 	}
 	return finish("d2d");

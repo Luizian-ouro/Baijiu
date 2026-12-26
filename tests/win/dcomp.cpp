@@ -662,6 +662,91 @@ static void test_surface(void)
 	surface->Release();
 }
 
+static DWORD texel(ID3D11Texture2D *texture, UINT subresource, UINT x, UINT y)
+{
+	D3D11_MAPPED_SUBRESOURCE map;
+	ID3D11Texture2D *staging;
+	D3D11_TEXTURE2D_DESC desc;
+	DWORD ret = 0;
+
+	texture->GetDesc(&desc);
+	desc.Usage = D3D11_USAGE_STAGING;
+	desc.BindFlags = 0;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	CHECK(d3d->CreateTexture2D(&desc, NULL, &staging) == S_OK);
+	context->CopyResource(staging, texture);
+	if (context->Map(staging, subresource, D3D11_MAP_READ, 0, &map) == S_OK) {
+		ret = *(DWORD *)((BYTE *)map.pData + y * map.RowPitch + x * 4);
+		context->Unmap(staging, subresource);
+	}
+	staging->Release();
+	return ret;
+}
+
+/* Direct2D bitmaps that are one level or one element of a texture */
+static void test_subresources(void)
+{
+	D3D11_TEXTURE2D_DESC desc = { 64, 64, 2, 3, DXGI_FORMAT_B8G8R8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+				      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE };
+	ID2D1DeviceContext *draw = NULL;
+	ID2D1SolidColorBrush *brush;
+	ID2D1Factory1 *d2d_factory;
+	IDXGIResource1 *resource;
+	ID3D11Texture2D *texture;
+	ID2D1Bitmap1 *bitmap;
+	ID2D1Device *d2d;
+	IDXGIDevice *dxgi;
+	HRESULT hr;
+
+	d3d->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi);
+	CHECK(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), NULL,
+				(void **)&d2d_factory) == S_OK);
+	CHECK(d2d_factory->CreateDevice(dxgi, &d2d) == S_OK);
+	CHECK(d2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &draw) == S_OK);
+	CHECK(draw->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Blue), &brush) == S_OK);
+	CHECK(d3d->CreateTexture2D(&desc, NULL, &texture) == S_OK);
+	texture->QueryInterface(__uuidof(IDXGIResource1), (void **)&resource);
+	for (UINT i = 0; i < 6; i++) {
+		static const D2D1::ColorF::Enum colors[] = {
+			D2D1::ColorF::Red, D2D1::ColorF::Lime, D2D1::ColorF::White,
+			D2D1::ColorF::Yellow, D2D1::ColorF::Fuchsia, D2D1::ColorF::Aqua };
+		IDXGISurface2 *surface = NULL;
+		UINT size = 64 >> i % 2;
+
+		hr = resource->CreateSubresourceSurface(i, &surface);
+		CHECK(hr == S_OK, "%#lx", hr);
+		if (!surface)
+			continue;
+		hr = draw->CreateBitmapFromDxgiSurface(surface, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
+			D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &bitmap);
+		CHECK(hr == S_OK, "%#lx", hr);
+		if (hr == S_OK) {
+			CHECK(bitmap->GetPixelSize().width == size, "%u", bitmap->GetPixelSize().width);
+			draw->SetTarget(bitmap);
+			draw->BeginDraw();
+			draw->Clear(D2D1::ColorF(colors[i]));
+			draw->FillRectangle(D2D1::RectF(0, 0, 8, 8), brush);
+			/* without the end of the drawing */
+			hr = draw->Flush();
+			CHECK(hr == S_OK, "%#lx", hr);
+			CHECK(texel(texture, i, 0, 0) == 0xff0000ff, "%u: %#lx", i, texel(texture, i, 0, 0));
+			CHECK(texel(texture, i, size - 1, 9) == (0xff000000 | colors[i]), "%u: %#lx", i,
+			      texel(texture, i, size - 1, 9));
+			CHECK(draw->EndDraw() == S_OK);
+			draw->SetTarget(NULL);
+			bitmap->Release();
+		}
+		surface->Release();
+	}
+	resource->Release();
+	texture->Release();
+	brush->Release();
+	draw->Release();
+	d2d->Release();
+	d2d_factory->Release();
+	dxgi->Release();
+}
+
 /* a device of Windows 8.1, whose surfaces are drawn with Direct2D */
 static void test_d2d_surface(void)
 {
@@ -835,6 +920,7 @@ int main(void)
 	RUN(test_children);
 	RUN(test_surface);
 	RUN(test_d2d_surface);
+	RUN(test_subresources);
 	RUN(test_d3d12);
 	target->Release();
 	dcomp->Release();
