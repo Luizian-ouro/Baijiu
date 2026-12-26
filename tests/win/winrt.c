@@ -23,6 +23,10 @@ static const GUID iid_deferral_factory = {0x65a1ecc5, 0x3fb5, 0x4832, {0x8c, 0xa
 static const GUID iid_closable = {0x30d5a829, 0x7fa4, 0x4026, {0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e}};
 static const GUID iid_core_app = {0x0aacf7a4, 0x5e1d, 0x49df, {0x80, 0x34, 0xfb, 0x6a, 0x68, 0xbc, 0x5e, 0xd1}};
 
+static const GUID iid_keyboard = {0x3a3f9b56, 0x6798, 0x4bbc, {0x83, 0x3e, 0x0f, 0x34, 0xb1, 0x7c, 0x65, 0xff}};
+static const GUID iid_mouse = {0xbca5e023, 0x7dd9, 0x4b6b, {0x9a, 0x92, 0x55, 0xd4, 0x3c, 0xb3, 0x8f, 0x73}};
+static const GUID iid_touch = {0x20dd55f9, 0x13f1, 0x46c8, {0x92, 0x85, 0x2c, 0x05, 0xfa, 0x3e, 0xda, 0x6f}};
+
 static HRESULT (WINAPI *pRoInitialize)(int);
 static HRESULT (WINAPI *pRoGetActivationFactory)(HSTRING, REFIID, void **);
 static BOOL (WINAPI *pRoOriginateErrorW)(HRESULT, UINT, const WCHAR *);
@@ -389,6 +393,61 @@ static void reports(void)
 	CHECK(hr == S_OK && flags == 4, "%#lx %#lx", hr, flags);
 }
 
+/* an instance of a class that needs no parameters */
+static obj instance(const WCHAR *class, const GUID *iid)
+{
+	static const GUID iid_activation = {0x35, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+	obj activation = factory(class, &iid_activation), inspectable = NULL, object = NULL;
+	HRESULT hr;
+
+	if (!activation)
+		return NULL;
+	hr = M(activation, 6, obj *)(activation, &inspectable);
+	CHECK(hr == S_OK, "%#lx", hr);
+	activation->lpVtbl->Release(activation);
+	if (hr != S_OK)
+		return NULL;
+	hr = inspectable->lpVtbl->QueryInterface(inspectable, iid, (void **)&object);
+	CHECK(hr == S_OK, "%#lx", hr);
+	inspectable->lpVtbl->Release(inspectable);
+	return object;
+}
+
+/* what is attached to the computer */
+static void input_devices(void)
+{
+	obj object;
+	INT32 value;
+
+	if ((object = instance(L"Windows.Devices.Input.KeyboardCapabilities", &iid_keyboard))) {
+		value = -1;
+		CHECK(M(object, 6, INT32 *)(object, &value) == S_OK && (value == 0 || value == 1), "%d", value);
+		object->lpVtbl->Release(object);
+	}
+	if ((object = instance(L"Windows.Devices.Input.MouseCapabilities", &iid_mouse))) {
+		value = -1;
+		CHECK(M(object, 6, INT32 *)(object, &value) == S_OK, "failed");
+		CHECK(value == !!GetSystemMetrics(SM_MOUSEPRESENT), "%d", value);
+		value = -1;
+		CHECK(M(object, 7, INT32 *)(object, &value) == S_OK, "failed");
+		CHECK(value == !!GetSystemMetrics(SM_MOUSEWHEELPRESENT), "%d", value);
+		value = -1;
+		CHECK(M(object, 9, INT32 *)(object, &value) == S_OK, "failed");
+		CHECK(value == !!GetSystemMetrics(SM_SWAPBUTTON), "%d", value);
+		value = -1;
+		CHECK(M(object, 10, INT32 *)(object, &value) == S_OK, "failed");
+		CHECK(value == GetSystemMetrics(SM_CMOUSEBUTTONS), "%d", value);
+		object->lpVtbl->Release(object);
+	}
+	if ((object = instance(L"Windows.Devices.Input.TouchCapabilities", &iid_touch))) {
+		value = -1;
+		CHECK(M(object, 6, INT32 *)(object, &value) == S_OK && (value == 0 || value == 1), "%d", value);
+		CHECK(M(object, 7, INT32 *)(object, &value) == S_OK, "failed");
+		CHECK(value == GetSystemMetrics(SM_MAXIMUMTOUCHES), "%d", value);
+		object->lpVtbl->Release(object);
+	}
+}
+
 int main(void)
 {
 	load();
@@ -401,5 +460,6 @@ int main(void)
 	RUN(deferrals);
 	RUN(application);
 	RUN(reports);
+	RUN(input_devices);
 	return finish("winrt");
 }

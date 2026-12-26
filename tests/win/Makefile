@@ -29,6 +29,12 @@ CONSOLE += filter
 TARGETS += $(O)/testflt32.sys $(O)/testflt64.sys
 endif
 
+# mingw-w64 has no header for interaction contexts
+ifneq ($(wildcard $(WINESRC)/include/interactioncontext.h),)
+CONSOLE += gesture
+TARGETS += $(foreach a,32 64,$(O)/gesture$(a).exe)
+endif
+
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
@@ -95,6 +101,12 @@ $(O)/filter32.exe: $(call FLTLIB,i386)
 $(O)/filter32.exe: filter_LIBS = $(call FLTLIB,i386) -lntdll
 $(O)/filter64.exe: $(call FLTLIB,x86_64)
 $(O)/filter64.exe: filter_LIBS = $(call FLTLIB,x86_64) -lntdll
+
+$(O)/include/interactioncontext.h: $(WINESRC)/include/interactioncontext.h
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/gesture32.exe $(O)/gesture64.exe: $(O)/include/interactioncontext.h
+$(O)/gesture32.exe $(O)/gesture64.exe: CFLAGS += -I$(O)/include
 
 # KMDF_VERSION is the minor version whose headers the driver is built with
 KMDF_VERSION ?= 15

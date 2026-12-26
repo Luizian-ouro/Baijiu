@@ -305,6 +305,9 @@ newer version than Proton has.
 * Swap chains for DirectComposition, which have no window. DXVK presents them to a hidden window,
   and `dcomp.dll` tells `win32u` where the contents of that window belong. Surfaces of
   DirectComposition are textures that `dcomp.dll` copies to such a swap chain with each commit.
+  Popups that have no contents of their own (`WS_EX_NOREDIRECTIONBITMAP`) need an alpha channel where
+  the visuals leave something free. `dcomp.dll` mixes the visuals of such windows itself and hands
+  `win32u` an image, which appears like the contents of a layered window.
 * The interfaces that WinUI 3 programs ask the device for, whose compositor comes with the program.
 * Swap chains with alpha are mixed with a background colour when they are presented. X11 can't blend
   the hidden windows, so `dcomp.dll` looks up which colour is behind the contents and tells DXVK. The

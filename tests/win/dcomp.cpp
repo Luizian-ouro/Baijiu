@@ -1243,6 +1243,291 @@ static void test_compositor(void)
 	EXPECT(25, 25, BACK);
 }
 
+/* What compositors use and Microsoft doesn't document: surfaces of a new size, and visuals whose input goes to
+ * another window. */
+static const GUID iid_visual3 = {0x2775f462, 0xb6c1, 0x4015, {0xb0, 0xbe, 0xb3, 0xe7, 0xd6, 0xa4, 0x97, 0x6d}};
+static const GUID iid_surface_partner = {0x5680c979, 0x14c8, 0x48b5, {0x8b, 0x92, 0x32, 0x47, 0x37, 0x9f, 0xd9, 0x07}};
+
+typedef HRESULT (STDMETHODCALLTYPE *resize_t)(IUnknown *surface, UINT width, UINT height);
+typedef HRESULT (STDMETHODCALLTYPE *set_input_sink_t)(IUnknown *visual, HANDLE sink);
+
+/* a method that is not in any header */
+static void *method(IUnknown *object, unsigned int index)
+{
+	return (*(void ***)object)[index];
+}
+
+static void test_surface_resize(void)
+{
+	IDCompositionSurface *surface = NULL;
+	IDCompositionVisual *visual = NULL;
+	IUnknown *partner = NULL;
+	RECT all = { 0, 0, 80, 60 }, right = { 40, 0, 80, 60 };
+	HRESULT hr;
+
+	hr = dcomp->CreateSurface(40, 60, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &surface);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = surface->QueryInterface(iid_surface_partner, (void **)&partner);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (hr != S_OK) {
+		surface->Release();
+		return;
+	}
+	all.right = 40;
+	fill_surface(surface, &all, RED);
+	dcomp->CreateVisual(&visual);
+	visual->SetContent(surface);
+	target->SetRoot(visual);
+	commit();
+	EXPECT(30, 30, RED);
+	EXPECT(50, 30, BACK);
+
+	/* the old contents stay */
+	hr = ((resize_t)method(partner, 10))(partner, 80, 60);
+	CHECK(hr == S_OK, "%#lx", hr);
+	fill_surface(surface, &right, GREEN);
+	commit();
+	EXPECT(30, 30, RED);
+	EXPECT(50, 30, GREEN);
+	EXPECT(85, 30, BACK);
+
+	target->SetRoot(NULL);
+	commit();
+	EXPECT(30, 30, BACK);
+	partner->Release();
+	visual->Release();
+	surface->Release();
+}
+
+struct input_sink_desc
+{
+	SIZE_T size;
+	struct {
+		UINT type;	/* 2 for a window */
+		HWND hwnd;
+		UINT64 unknown[5];
+	} targets[4];
+};
+
+static struct { UINT msg; WPARAM wparam; LPARAM lparam; } sink_messages[32];
+static unsigned int sink_count, sink_index;
+
+static LRESULT CALLBACK sink_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+	if ((msg >= WM_POINTERUPDATE && msg <= WM_POINTERHWHEEL) && sink_count < ARRAYSIZE(sink_messages)) {
+		sink_messages[sink_count].msg = msg;
+		sink_messages[sink_count].wparam = wparam;
+		sink_messages[sink_count++].lparam = lparam;
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+/* Wait for the message, after the one that this found before. Others may come in between. */
+static BOOL sink_gets(UINT msg)
+{
+	double end = seconds() + 5;
+	unsigned int i;
+
+	do {
+		pump();
+		for (i = sink_index; i < sink_count; i++) {
+			if (sink_messages[i].msg != msg)
+				continue;
+			sink_index = i + 1;
+			return TRUE;
+		}
+		Sleep(10);
+	} while (seconds() < end);
+	return FALSE;
+}
+
+static WPARAM sink_wparam(void)
+{
+	return sink_index ? sink_messages[sink_index - 1].wparam : 0;
+}
+
+static void move_mouse(int x, int y)
+{
+	POINT pt = { x, y };
+
+	ClientToScreen(window, &pt);
+	SetCursorPos(pt.x, pt.y);
+}
+
+static void press_mouse(DWORD flags, DWORD data)
+{
+	INPUT input = {};
+
+	input.type = INPUT_MOUSE;
+	input.mi.dwFlags = flags;
+	input.mi.mouseData = data;
+	SendInput(1, &input, sizeof(input));
+}
+
+static void test_input_sink(void)
+{
+	NTSTATUS (WINAPI *create_sink)(const struct input_sink_desc *desc, HANDLE *handle);
+	NTSTATUS (WINAPI *close_sink)(HANDLE handle);
+	HMODULE win32u = LoadLibraryW(L"win32u.dll"), user32 = GetModuleHandleW(L"user32.dll");
+	BOOL (WINAPI *get_transform)(UINT32 id, UINT32 count, float (*matrix)[4][4]);
+	BOOL (WINAPI *get_info)(UINT32 id, POINTER_INFO *info);
+	struct input_sink_desc desc = {};
+	IDCompositionVisual *visual = NULL, *visual1 = NULL;
+	IDXGISwapChain1 *swapchain;
+	WNDCLASSW cls = {};
+	POINTER_INFO info;
+	float matrix[4][4];
+	unsigned int i;
+	HANDLE handle = NULL;
+	HWND host, sink;
+	POINT pt = { 40, 50 }, at;
+	NTSTATUS status;
+	HRESULT hr;
+
+	create_sink = (decltype(create_sink))(void *)GetProcAddress(win32u, "NtCreateCompositionInputSink");
+	close_sink = (decltype(close_sink))(void *)GetProcAddress(win32u, "NtCloseCompositionInputSink");
+	get_transform = (decltype(get_transform))(void *)GetProcAddress(user32, "GetPointerInputTransform");
+	get_info = (decltype(get_info))(void *)GetProcAddress(user32, "GetPointerInfo");
+	if (!create_sink || !close_sink || !get_transform || !get_info) {
+		CHECK(0, "functions for input sinks missing");
+		return;
+	}
+
+	cls.lpfnWndProc = sink_proc;
+	cls.lpszClassName = L"lsw dcomp sink";
+	RegisterClassW(&cls);
+	sink = CreateWindowW(cls.lpszClassName, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+	desc.size = sizeof(desc);
+	desc.targets[0].type = 2;
+	desc.targets[0].hwnd = sink;
+	status = create_sink(&desc, &handle);
+	CHECK(!status && handle, "%#lx", status);
+
+	host = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"lsw dcomp", NULL, WS_CHILD | WS_VISIBLE,
+			       20, 20, 200, 150, window, NULL, NULL, NULL);
+	IDCompositionTarget *host_target = NULL;
+	hr = dcomp->CreateTargetForHwnd(host, FALSE, &host_target);
+	CHECK(hr == S_OK, "%#lx", hr);
+	dcomp->CreateVisual(&visual1);
+	hr = visual1->QueryInterface(iid_visual3, (void **)&visual);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (hr != S_OK)
+		return;
+	swapchain = create_swapchain(d3d, 100, 80);
+	present(swapchain, RED);
+	visual->SetContent(swapchain);
+	visual->SetOffsetX(10.0f);
+	visual->SetOffsetY(20.0f);
+	hr = ((set_input_sink_t)method(visual, 35))(visual, handle);
+	CHECK(hr == S_OK, "%#lx", hr);
+	host_target->SetRoot(visual);
+	move_mouse(300, 200);
+	commit();
+	EXPECT(60, 70, RED);
+	CHECK(!sink_count, "%u messages", sink_count);
+
+	/* the mouse moves over it */
+	move_mouse(60, 70);
+	CHECK(sink_gets(WM_POINTERUPDATE), "%u messages", sink_count);
+	CHECK(sink_messages[0].msg == WM_POINTERENTER, "%#x", sink_messages[0].msg);
+	i = sink_index ? sink_index - 1 : 0;
+	at.x = 60;
+	at.y = 70;
+	ClientToScreen(window, &at);
+	CHECK((short)LOWORD(sink_messages[i].lparam) == at.x && (short)HIWORD(sink_messages[i].lparam) == at.y,
+	      "%#lx, not %ld,%ld", (long)sink_messages[i].lparam, at.x, at.y);
+	memset(&info, 0, sizeof(info));
+	CHECK(get_info(LOWORD(sink_messages[i].wparam), &info), "no pointer");
+	CHECK(info.pointerType == PT_MOUSE, "type %d", (int)info.pointerType);
+	CHECK(info.pointerFlags & 0x00400000 /* POINTER_FLAG_HASTRANSFORM */, "flags %#x", info.pointerFlags);
+	CHECK(info.ptPixelLocation.x == at.x && info.ptPixelLocation.y == at.y, "%ld,%ld",
+	      info.ptPixelLocation.x, info.ptPixelLocation.y);
+
+	/* the transform leads from the visual to the screen */
+	memset(matrix, 0, sizeof(matrix));
+	CHECK(get_transform(LOWORD(sink_messages[i].wparam), 1, &matrix), "no transform");
+	pt.x = 30;
+	pt.y = 40;
+	ClientToScreen(window, &pt);
+	CHECK(matrix[0][0] == 1 && matrix[1][1] == 1 && matrix[3][0] == pt.x && matrix[3][1] == pt.y,
+	      "scale %f,%f, at %f,%f, not %ld,%ld", matrix[0][0], matrix[1][1], matrix[3][0], matrix[3][1], pt.x, pt.y);
+
+	/* buttons, also outside while one is pressed, and the wheel */
+	press_mouse(MOUSEEVENTF_LEFTDOWN, 0);
+	CHECK(sink_gets(WM_POINTERDOWN), "%u messages", sink_count);
+	CHECK(HIWORD(sink_wparam()) & POINTER_MESSAGE_FLAG_FIRSTBUTTON, "%#lx",
+	      (long)sink_wparam());
+	press_mouse(MOUSEEVENTF_LEFTUP, 0);
+	CHECK(sink_gets(WM_POINTERUP), "%u messages", sink_count);
+	press_mouse(MOUSEEVENTF_WHEEL, (DWORD)-120);
+	CHECK(sink_gets(WM_POINTERWHEEL), "%u messages", sink_count);
+	CHECK((short)HIWORD(sink_wparam()) == -120, "%#lx", (long)sink_wparam());
+
+	/* and it goes away */
+	move_mouse(300, 200);
+	CHECK(sink_gets(WM_POINTERLEAVE), "%u messages", sink_count);
+
+	host_target->SetRoot(NULL);
+	commit();
+	host_target->Release();
+	visual->Release();
+	visual1->Release();
+	swapchain->Release();
+	status = close_sink(handle);
+	CHECK(!status, "%#lx", status);
+	DestroyWindow(host);
+	DestroyWindow(sink);
+	EXPECT(60, 70, BACK);
+}
+
+/* a window without a background of its own is transparent where nothing is composed */
+static void test_transparent_window(void)
+{
+	IDCompositionTarget *popup_target = NULL;
+	IDCompositionVisual *visual = NULL;
+	IDXGISwapChain1 *swapchain;
+	POINT pt = { 40, 40 };
+	HWND popup;
+	HRESULT hr;
+
+	ClientToScreen(window, &pt);
+	popup = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"lsw dcomp", NULL,
+				WS_POPUP, pt.x, pt.y, 120, 80, window, NULL, NULL, NULL);
+	hr = dcomp->CreateTargetForHwnd(popup, FALSE, &popup_target);
+	CHECK(hr == S_OK, "%#lx", hr);
+	dcomp->CreateVisual(&visual);
+	swapchain = create_swapchain(d3d, 60, 40);
+	present(swapchain, GREEN);
+	visual->SetContent(swapchain);
+	visual->SetOffsetX(30.0f);
+	visual->SetOffsetY(20.0f);
+	popup_target->SetRoot(visual);
+	commit();
+	ShowWindow(popup, SW_SHOWNOACTIVATE);
+	EXPECT_CONTENT(70, 60, 60, 40, GREEN);
+	EXPECT(45, 45, BACK);
+	EXPECT(155, 115, BACK);
+
+	/* the program shows something new without a commit */
+	present(swapchain, BLUE);
+	EXPECT_CONTENT(70, 60, 60, 40, BLUE);
+
+	/* the visual moves */
+	visual->SetOffsetX(0.0f);
+	commit();
+	EXPECT_CONTENT(40, 60, 60, 40, BLUE);
+	EXPECT(105, 80, BACK);
+
+	popup_target->SetRoot(NULL);
+	commit();
+	popup_target->Release();
+	visual->Release();
+	swapchain->Release();
+	DestroyWindow(popup);
+	EXPECT(45, 80, BACK);
+}
+
 int main(void)
 {
 	RUN(test_devices);
@@ -1257,6 +1542,9 @@ int main(void)
 	RUN(test_subresources);
 	RUN(test_d3d12);
 	RUN(test_compositor);
+	RUN(test_surface_resize);
+	RUN(test_input_sink);
+	RUN(test_transparent_window);
 	target->Release();
 	dcomp->Release();
 	DestroyWindow(window);

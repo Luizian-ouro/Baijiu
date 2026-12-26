@@ -1,0 +1,1996 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sat, 26 Dec 2026 12:29:44 +0000
+Subject: [PATCH] ninput: Implement interaction contexts.
+
+They recognise taps, holding, manipulations with inertia, cross slides and the
+mouse wheel in the messages of pointers. The gesture recognisers of WinUI and
+DirectManipulation are built on them.
+---
+ dlls/ninput/Makefile.in      |    1 +
+ dlls/ninput/main.c           | 1626 +++++++++++++++++++++++++++++++++-
+ dlls/ninput/ninput.spec      |   43 +-
+ include/interactioncontext.h |  134 ++-
+ 4 files changed, 1774 insertions(+), 30 deletions(-)
+
+diff --git a/dlls/ninput/Makefile.in b/dlls/ninput/Makefile.in
+index c9a479a..ee1fc70 100644
+--- a/dlls/ninput/Makefile.in
++++ b/dlls/ninput/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE    = ninput.dll
+ IMPORTLIB = ninput
++IMPORTS   = user32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/ninput/main.c b/dlls/ninput/main.c
+index e89e719..9d13a52 100644
+--- a/dlls/ninput/main.c
++++ b/dlls/ninput/main.c
+@@ -17,25 +17,1183 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
++#include <float.h>
++#include <math.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "winuser.h"
++#include "winerror.h"
+ #include "wine/debug.h"
++#include "wine/list.h"
+ 
+ #include "interactioncontext.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ninput);
+ 
++/* What functions return that must not be called from the output callback. There is no public name for it. */
++#define E_REENTRANT ((HRESULT)0x80400001)
++
++#define MAX_CONTACTS   16
++#define MAX_SAMPLES    16
++
++#define PI 3.14159265358979f
++
++/* Times are in microseconds. The documentation doesn't mention the values of any of these. */
++#define VELOCITY_WINDOW     100000   /* the velocity is the average over this time */
++#define HOLD_DELAY          500000
++#define TOUCH_THRESHOLD     10.0f    /* in pixels at 96 dpi */
++#define DOUBLE_TAP_DISTANCE 40.0f
++
++struct vector
++{
++    float x, y;
++};
++
++struct packet
++{
++    POINTER_INPUT_TYPE type;
++    UINT32 id;
++    UINT32 frame;
++    POINTER_FLAGS flags;
++    struct vector pos;
++    UINT64 time;
++    int wheel;
++    DWORD keys;
++};
++
++struct contact
++{
++    UINT32 id;
++    struct vector start;
++    struct vector prev;
++    struct vector pos;
++};
++
++/* where the manipulation was at some time */
++struct sample
++{
++    UINT64 time;
++    MANIPULATION_TRANSFORM transform;
++};
++
++enum interaction_button
++{
++    BUTTON_NONE,
++    BUTTON_PRIMARY,
++    BUTTON_SECONDARY,
++};
++
+ struct interaction_context
+ {
++    /* settings */
+     BOOL filter_pointers;
++    BOOL ui_feedback;
++    UINT32 units;                                 /* 0 for HIMETRIC, 1 for pixels */
++    UINT32 config[INTERACTION_ID_CROSS_SLIDE + 1];
++    float inertia_params[INERTIA_PARAMETER_EXPANSION_EXPANSION + 1];     /* FLT_MAX if not set */
++    float wheel_params[MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y + 1];
++    float cross_slide_params[CROSS_SLIDE_THRESHOLD_COUNT];
++    float tap_params[TAP_PARAMETER_MAX_CONTACT_COUNT + 1];
++    float hold_params[HOLD_PARAMETER_THRESHOLD_START_DELAY + 1];         /* FLT_MAX if not set */
++    float translation_params[TRANSLATION_PARAMETER_MAX_CONTACT_COUNT + 1];
++    struct vector pivot;
++    float pivot_radius;
++
++    INTERACTION_CONTEXT_OUTPUT_CALLBACK callback;
++    INTERACTION_CONTEXT_OUTPUT_CALLBACK2 callback2;
++    void *callback_data;
++    unsigned int processing;                      /* set during the callbacks */
++    BOOL destroyed;
++
++    UINT32 *pointers;                             /* that were added */
++    unsigned int pointer_count;
++
++    struct packet *packets;                       /* that weren't processed yet */
++    unsigned int packet_count;
++    unsigned int packet_capacity;
++
++    /* interactions in progress */
++    struct contact contacts[MAX_CONTACTS];
++    unsigned int contact_count;
++    unsigned int max_contact_count;               /* since the first contact went down */
++    UINT32 ignored[MAX_CONTACTS];                 /* contacts that went down before we were stopped */
++    unsigned int ignored_count;
++    POINTER_INPUT_TYPE type;
++    enum interaction_button button;
++    struct vector start, last;                    /* of the first contact */
++    UINT64 start_time;
++    BOOL tick_time;                               /* times are from GetTickCount() */
++    BOOL moved;                                   /* too far for a tap */
++    BOOL holding;
++    BOOL held;
++    BOOL dragging;
++    BOOL cross_sliding;
++    BOOL manipulating;
++    BOOL inertia;
++
++    UINT32 tap_count;                             /* of the last tap */
++    UINT64 tap_time;
++    struct vector tap_pos;
++
++    MANIPULATION_TRANSFORM cumulative;
++    MANIPULATION_RAILS_STATE rails;
++    BOOL rails_x, rails_y;                        /* only moves along this axis */
++    struct vector center;
++    float radius;                                 /* average distance of the contacts from the center */
++    struct sample samples[MAX_SAMPLES];
++    unsigned int sample_count;
++
++    /* inertia */
++    UINT64 inertia_start;
++    MANIPULATION_VELOCITY inertia_velocity;       /* at the start */
++    MANIPULATION_TRANSFORM inertia_transform;     /* since then */
++
++    /* timer for holding */
++    struct list entry;
++    UINT_PTR timer;
++    DWORD timer_thread;
+ };
+ 
++static struct list timers = LIST_INIT(timers);
++
++static CRITICAL_SECTION timers_cs;
++static CRITICAL_SECTION_DEBUG timers_cs_debug =
++{
++    0, 0, &timers_cs,
++    { &timers_cs_debug.ProcessLocksList, &timers_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": timers_cs") }
++};
++static CRITICAL_SECTION timers_cs = { &timers_cs_debug, -1, 0, 0, 0, 0 };
++
++static const MANIPULATION_TRANSFORM identity = { .scale = 1.0f };
++
+ static struct interaction_context *context_from_handle(HINTERACTIONCONTEXT handle)
+ {
+     return (struct interaction_context *)handle;
+ }
+ 
++static float vector_length(float x, float y)
++{
++    return sqrtf(x * x + y * y);
++}
++
++static float vector_distance(struct vector a, struct vector b)
++{
++    return vector_length(a.x - b.x, a.y - b.y);
++}
++
++/* convert pixels at 96 dpi to the units that the context uses */
++static float from_pixels(const struct interaction_context *context, float pixels)
++{
++    if (context->units) return pixels * GetDpiForSystem() / 96.0f;
++    return pixels * 2540.0f / 96.0f;
++}
++
++static UINT64 performance_counter_to_time(UINT64 counter)
++{
++    static LARGE_INTEGER frequency;
++
++    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
++    return counter / frequency.QuadPart * 1000000
++            + counter % frequency.QuadPart * 1000000 / frequency.QuadPart;
++}
++
++static UINT64 get_current_time(const struct interaction_context *context)
++{
++    LARGE_INTEGER counter;
++
++    if (context->tick_time) return (UINT64)GetTickCount() * 1000;
++    QueryPerformanceCounter(&counter);
++    return performance_counter_to_time(counter.QuadPart);
++}
++
++static void set_defaults(struct interaction_context *context)
++{
++    unsigned int i;
++
++    context->filter_pointers = TRUE;
++    context->ui_feedback = TRUE;
++    context->units = 1;
++    memset(context->config, 0, sizeof(context->config));
++    for (i = 0; i < ARRAY_SIZE(context->inertia_params); ++i)
++        context->inertia_params[i] = FLT_MAX;
++
++    context->wheel_params[MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X] = from_pixels(context, 16.0f);
++    context->wheel_params[MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y] = from_pixels(context, 16.0f);
++    context->wheel_params[MOUSE_WHEEL_PARAMETER_DELTA_SCALE] = 1.1f;
++    context->wheel_params[MOUSE_WHEEL_PARAMETER_DELTA_ROTATION] = PI / 36.0f;
++    context->wheel_params[MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_X] = from_pixels(context, 400.0f);
++    context->wheel_params[MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y] = from_pixels(context, 400.0f);
++
++    context->cross_slide_params[CROSS_SLIDE_THRESHOLD_SELECT_START] = from_pixels(context, 10.0f);
++    context->cross_slide_params[CROSS_SLIDE_THRESHOLD_SPEED_BUMP_START] = from_pixels(context, 40.0f);
++    context->cross_slide_params[CROSS_SLIDE_THRESHOLD_SPEED_BUMP_END] = from_pixels(context, 50.0f);
++    context->cross_slide_params[CROSS_SLIDE_THRESHOLD_REARRANGE_START] = from_pixels(context, 50.0f);
++
++    context->tap_params[TAP_PARAMETER_MIN_CONTACT_COUNT] = 1.0f;
++    context->tap_params[TAP_PARAMETER_MAX_CONTACT_COUNT] = 1.0f;
++    context->hold_params[HOLD_PARAMETER_MIN_CONTACT_COUNT] = 1.0f;
++    context->hold_params[HOLD_PARAMETER_MAX_CONTACT_COUNT] = 1.0f;
++    context->hold_params[HOLD_PARAMETER_THRESHOLD_RADIUS] = FLT_MAX;
++    context->hold_params[HOLD_PARAMETER_THRESHOLD_START_DELAY] = HOLD_DELAY / 1000.0f;
++    context->translation_params[TRANSLATION_PARAMETER_MIN_CONTACT_COUNT] = 1.0f;
++    context->translation_params[TRANSLATION_PARAMETER_MAX_CONTACT_COUNT] = MAX_CONTACTS;
++    context->pivot.x = context->pivot.y = context->pivot_radius = 0.0f;
++
++    context->callback = NULL;
++    context->callback2 = NULL;
++    context->callback_data = NULL;
++}
++
++/* how far a contact may move before that means something */
++static float get_threshold(const struct interaction_context *context)
++{
++    if (context->type == PT_TOUCH) return from_pixels(context, TOUCH_THRESHOLD);
++    return from_pixels(context, max(GetSystemMetricsForDpi(SM_CXDRAG, 96), 1));
++}
++
++static BOOL is_contact_count_allowed(const float *params, unsigned int count)
++{
++    return count >= params[0] && count <= params[1];
++}
++
++static void output(struct interaction_context *context, INTERACTION_ID id, UINT32 flags,
++        struct vector pos, const INTERACTION_ARGUMENTS_MANIPULATION *manipulation, UINT32 value)
++{
++    INTERACTION_CONTEXT_OUTPUT2 output2 = {0};
++    INTERACTION_CONTEXT_OUTPUT output = {0};
++
++    TRACE("context %p, id %u, flags %#x, pos %.8e,%.8e, value %u.\n", context, id, flags, pos.x, pos.y, value);
++    if (manipulation)
++        TRACE("delta %.8e,%.8e, scale %.8e, expansion %.8e, rotation %.8e, rails %u.\n",
++                manipulation->delta.translationX, manipulation->delta.translationY,
++                manipulation->delta.scale, manipulation->delta.expansion,
++                manipulation->delta.rotation, manipulation->railsState);
++
++    if (context->destroyed) return;
++
++    if (context->callback)
++    {
++        output.interactionId = id;
++        output.interactionFlags = flags;
++        output.inputType = context->type;
++        output.x = pos.x;
++        output.y = pos.y;
++        if (manipulation) output.arguments.manipulation = *manipulation;
++        else if (id == INTERACTION_ID_CROSS_SLIDE) output.arguments.crossSlide.flags = value;
++        else output.arguments.tap.count = value;
++
++        ++context->processing;
++        context->callback(context->callback_data, &output);
++        --context->processing;
++    }
++    else if (context->callback2)
++    {
++        output2.interactionId = id;
++        output2.interactionFlags = flags;
++        output2.inputType = context->type;
++        output2.contactCount = context->max_contact_count;
++        output2.currentContactCount = context->contact_count;
++        output2.x = pos.x;
++        output2.y = pos.y;
++        if (manipulation) output2.arguments.manipulation = *manipulation;
++        else if (id == INTERACTION_ID_CROSS_SLIDE) output2.arguments.crossSlide.flags = value;
++        else output2.arguments.tap.count = value;
++
++        ++context->processing;
++        context->callback2(context->callback_data, &output2);
++        --context->processing;
++    }
++}
++
++static void stop_timer(struct interaction_context *context)
++{
++    EnterCriticalSection(&timers_cs);
++    if (context->timer)
++    {
++        /* if this isn't the thread that it belongs to, then it ends when it doesn't find us in the list */
++        if (context->timer_thread == GetCurrentThreadId()) KillTimer(NULL, context->timer);
++        list_remove(&context->entry);
++        context->timer = 0;
++    }
++    LeaveCriticalSection(&timers_cs);
++}
++
++static void context_free(struct interaction_context *context)
++{
++    stop_timer(context);
++    free(context->pointers);
++    free(context->packets);
++    free(context);
++}
++
++static void end_processing(struct interaction_context *context)
++{
++    if (context->destroyed && !context->processing) context_free(context);
++}
++
++static BOOL is_hold_enabled(const struct interaction_context *context)
++{
++    UINT32 config = context->config[INTERACTION_ID_HOLD];
++
++    if (!(config & INTERACTION_CONFIGURATION_FLAG_HOLD)) return FALSE;
++    if (context->type == PT_MOUSE && !(config & INTERACTION_CONFIGURATION_FLAG_HOLD_MOUSE)) return FALSE;
++    if (context->button != BUTTON_PRIMARY) return FALSE;
++    if (context->contact_count > 1 && !(config & INTERACTION_CONFIGURATION_FLAG_HOLD_MULTIPLE_FINGER)) return FALSE;
++    return is_contact_count_allowed(context->hold_params, context->contact_count);
++}
++
++static void begin_hold(struct interaction_context *context)
++{
++    context->held = TRUE;
++    if (!is_hold_enabled(context)) return;
++    context->holding = TRUE;
++    output(context, INTERACTION_ID_HOLD, INTERACTION_FLAG_BEGIN, context->last, NULL, 0);
++}
++
++static void end_hold(struct interaction_context *context, UINT32 flags)
++{
++    if (!context->holding) return;
++    context->holding = FALSE;
++    output(context, INTERACTION_ID_HOLD, INTERACTION_FLAG_END | flags, context->last, NULL, 0);
++}
++
++static UINT64 get_hold_delay(const struct interaction_context *context)
++{
++    return context->hold_params[HOLD_PARAMETER_THRESHOLD_START_DELAY] * 1000.0f;
++}
++
++static BOOL is_waiting_for_hold(const struct interaction_context *context)
++{
++    return context->contact_count && !context->held && !context->moved && !context->manipulating
++            && !context->dragging && !context->cross_sliding && is_hold_enabled(context);
++}
++
++/* nothing arrives while a contact stays where it is */
++static void CALLBACK hold_timer_proc(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
++{
++    struct interaction_context *context;
++    BOOL found = FALSE;
++
++    KillTimer(NULL, id);
++
++    EnterCriticalSection(&timers_cs);
++    LIST_FOR_EACH_ENTRY(context, &timers, struct interaction_context, entry)
++    {
++        if (context->timer != id || context->timer_thread != GetCurrentThreadId()) continue;
++        list_remove(&context->entry);
++        context->timer = 0;
++        found = TRUE;
++        break;
++    }
++    LeaveCriticalSection(&timers_cs);
++
++    if (!found || context->processing || !is_waiting_for_hold(context)) return;
++    begin_hold(context);
++    end_processing(context);
++}
++
++static void start_timer(struct interaction_context *context)
++{
++    UINT_PTR timer;
++
++    stop_timer(context);
++    if (!(timer = SetTimer(NULL, 0, context->hold_params[HOLD_PARAMETER_THRESHOLD_START_DELAY],
++            hold_timer_proc)))
++        return;
++
++    EnterCriticalSection(&timers_cs);
++    context->timer = timer;
++    context->timer_thread = GetCurrentThreadId();
++    list_add_tail(&timers, &context->entry);
++    LeaveCriticalSection(&timers_cs);
++}
++
++static struct vector get_center(const struct interaction_context *context, BOOL prev)
++{
++    struct vector center = {0};
++    unsigned int i;
++
++    for (i = 0; i < context->contact_count; ++i)
++    {
++        const struct vector *pos = prev ? &context->contacts[i].prev : &context->contacts[i].pos;
++
++        center.x += pos->x / context->contact_count;
++        center.y += pos->y / context->contact_count;
++    }
++    return center;
++}
++
++static float get_radius(const struct interaction_context *context, BOOL prev)
++{
++    struct vector center = get_center(context, prev);
++    float radius = 0.0f;
++    unsigned int i;
++
++    for (i = 0; i < context->contact_count; ++i)
++        radius += vector_distance(prev ? context->contacts[i].prev : context->contacts[i].pos, center)
++                / context->contact_count;
++    return radius;
++}
++
++/* the contacts that move from now on start here */
++static void rebase_contacts(struct interaction_context *context)
++{
++    unsigned int i;
++
++    for (i = 0; i < context->contact_count; ++i)
++        context->contacts[i].prev = context->contacts[i].pos;
++    if (context->contact_count)
++    {
++        context->center = get_center(context, FALSE);
++        context->radius = get_radius(context, FALSE);
++    }
++}
++
++static float get_angle(struct vector from, struct vector to, struct vector prev_center, struct vector center)
++{
++    float x0 = from.x - prev_center.x, y0 = from.y - prev_center.y;
++    float x1 = to.x - center.x, y1 = to.y - center.y;
++
++    if ((!x0 && !y0) || (!x1 && !y1)) return 0.0f;
++    return atan2f(x0 * y1 - y0 * x1, x0 * x1 + y0 * y1);
++}
++
++/* get what the contacts did since they were rebased, as far as we should care */
++static MANIPULATION_TRANSFORM get_transform(const struct interaction_context *context)
++{
++    UINT32 config = context->config[INTERACTION_ID_MANIPULATION];
++    struct vector prev_center = get_center(context, TRUE), center = get_center(context, FALSE);
++    float prev_radius = get_radius(context, TRUE), radius = get_radius(context, FALSE);
++    MANIPULATION_TRANSFORM transform = identity;
++    unsigned int i;
++
++    if (is_contact_count_allowed(context->translation_params, context->contact_count))
++    {
++        if (config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X)
++            transform.translationX = center.x - prev_center.x;
++        if (config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y)
++            transform.translationY = center.y - prev_center.y;
++    }
++
++    if (context->contact_count > 1)
++    {
++        if ((config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING) && prev_radius > 0.0f && radius > 0.0f)
++        {
++            transform.scale = radius / prev_radius;
++            transform.expansion = radius - prev_radius;
++        }
++        if (config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION)
++        {
++            for (i = 0; i < context->contact_count; ++i)
++                transform.rotation += get_angle(context->contacts[i].prev, context->contacts[i].pos,
++                        prev_center, center) / context->contact_count;
++        }
++    }
++    else if (context->pivot_radius > 0.0f && (config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION))
++    {
++        /* close to the pivot, small moves would be large angles */
++        transform.rotation = get_angle(prev_center, center, context->pivot, context->pivot)
++                * min(vector_distance(center, context->pivot) / context->pivot_radius, 1.0f);
++    }
++    return transform;
++}
++
++static void add_sample(struct interaction_context *context, UINT64 time)
++{
++    if (context->sample_count == MAX_SAMPLES)
++        memmove(context->samples, context->samples + 1, --context->sample_count * sizeof(*context->samples));
++    context->samples[context->sample_count].time = time;
++    context->samples[context->sample_count].transform = context->cumulative;
++    ++context->sample_count;
++}
++
++/* get the current velocity in units per millisecond */
++static MANIPULATION_VELOCITY get_velocity(const struct interaction_context *context)
++{
++    const struct sample *first, *last;
++    MANIPULATION_VELOCITY velocity = {0};
++    unsigned int i;
++    float elapsed;
++
++    if (context->sample_count < 2) return velocity;
++    last = &context->samples[context->sample_count - 1];
++    for (i = 0; i < context->sample_count - 2; ++i)
++        if (last->time - context->samples[i].time <= VELOCITY_WINDOW) break;
++    first = &context->samples[i];
++    if (last->time <= first->time) return velocity;
++
++    elapsed = (last->time - first->time) / 1000.0f;
++    velocity.velocityX = (last->transform.translationX - first->transform.translationX) / elapsed;
++    velocity.velocityY = (last->transform.translationY - first->transform.translationY) / elapsed;
++    velocity.velocityExpansion = (last->transform.expansion - first->transform.expansion) / elapsed;
++    velocity.velocityAngular = (last->transform.rotation - first->transform.rotation) / elapsed;
++    return velocity;
++}
++
++static void output_manipulation(struct interaction_context *context, UINT32 flags,
++        const MANIPULATION_TRANSFORM *delta, const MANIPULATION_VELOCITY *velocity)
++{
++    INTERACTION_ARGUMENTS_MANIPULATION arguments;
++
++    context->cumulative.translationX += delta->translationX;
++    context->cumulative.translationY += delta->translationY;
++    context->cumulative.scale *= delta->scale;
++    context->cumulative.expansion += delta->expansion;
++    context->cumulative.rotation += delta->rotation;
++
++    arguments.delta = *delta;
++    arguments.cumulative = context->cumulative;
++    arguments.velocity = *velocity;
++    arguments.railsState = context->rails;
++    output(context, INTERACTION_ID_MANIPULATION, flags, context->center, &arguments, 0);
++}
++
++static void end_manipulation(struct interaction_context *context, UINT32 flags)
++{
++    static const MANIPULATION_VELOCITY velocity;
++
++    if (!context->manipulating) return;
++    if (context->inertia) flags |= INTERACTION_FLAG_INERTIA;
++    context->manipulating = context->inertia = FALSE;
++    output_manipulation(context, INTERACTION_FLAG_END | flags, &identity, &velocity);
++}
++
++/* What was there of a move and of the contacts until we could tell that it's a manipulation isn't part
++ * of it, unless the program wants to have it. */
++static void subtract_threshold(const struct interaction_context *context, MANIPULATION_TRANSFORM *transform)
++{
++    float length = vector_length(transform->translationX, transform->translationY);
++    float factor, threshold = get_threshold(context);
++
++    if (context->config[INTERACTION_ID_MANIPULATION] & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_EXACT) return;
++    factor = length > threshold ? 1.0f - threshold / length : 0.0f;
++    transform->translationX *= factor;
++    transform->translationY *= factor;
++    transform->scale = 1.0f;
++    transform->expansion = 0.0f;
++    transform->rotation = 0.0f;
++}
++
++static void apply_rails(const struct interaction_context *context, MANIPULATION_TRANSFORM *transform)
++{
++    if (context->rails_x) transform->translationY = 0.0f;
++    if (context->rails_y) transform->translationX = 0.0f;
++}
++
++static BOOL is_manipulation_start(const struct interaction_context *context, const MANIPULATION_TRANSFORM *transform)
++{
++    float threshold = get_threshold(context), radius;
++
++    if (vector_length(transform->translationX, transform->translationY) > threshold) return TRUE;
++    if (fabsf(transform->expansion) > threshold / 2.0f) return TRUE;
++    radius = context->contact_count > 1 ? get_radius(context, FALSE)
++            : vector_distance(context->contacts[0].pos, context->pivot);
++    return fabsf(transform->rotation) * radius > threshold / 2.0f;
++}
++
++static void begin_manipulation(struct interaction_context *context, MANIPULATION_TRANSFORM *transform, UINT64 time)
++{
++    UINT32 config = context->config[INTERACTION_ID_MANIPULATION];
++    float x = fabsf(transform->translationX), y = fabsf(transform->translationY);
++    static const MANIPULATION_VELOCITY velocity;
++
++    context->manipulating = TRUE;
++    context->cumulative = identity;
++    context->sample_count = 0;
++    context->rails_x = context->rails_y = FALSE;
++    context->rails = MANIPULATION_RAILS_STATE_UNDECIDED;
++    add_sample(context, time);
++
++    if (config & (INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_X
++            | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_Y))
++    {
++        /* a move is along an axis if it's less than 22.5 degrees away from it */
++        if ((config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_X) && y < x * 0.4142f)
++            context->rails_x = TRUE;
++        else if ((config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_Y) && x < y * 0.4142f)
++            context->rails_y = TRUE;
++        context->rails = context->rails_x || context->rails_y
++                ? MANIPULATION_RAILS_STATE_RAILED : MANIPULATION_RAILS_STATE_FREE;
++    }
++
++    subtract_threshold(context, transform);
++    apply_rails(context, transform);
++    output_manipulation(context, INTERACTION_FLAG_BEGIN, transform, &velocity);
++}
++
++static UINT32 get_cross_slide_flags(const struct interaction_context *context)
++{
++    UINT32 config = context->config[INTERACTION_ID_CROSS_SLIDE], flags = CROSS_SLIDE_FLAGS_NONE;
++    const float *params = context->cross_slide_params;
++    float distance;
++
++    distance = config & INTERACTION_CONFIGURATION_FLAG_CROSS_SLIDE_HORIZONTAL
++            ? fabsf(context->last.x - context->start.x) : fabsf(context->last.y - context->start.y);
++    if (!(config & INTERACTION_CONFIGURATION_FLAG_CROSS_SLIDE_EXACT)) distance -= get_threshold(context);
++
++    if ((config & INTERACTION_CONFIGURATION_FLAG_CROSS_SLIDE_REARRANGE)
++            && distance >= params[CROSS_SLIDE_THRESHOLD_REARRANGE_START])
++        return CROSS_SLIDE_FLAGS_REARRANGE;
++    if ((config & INTERACTION_CONFIGURATION_FLAG_CROSS_SLIDE_SELECT)
++            && distance >= params[CROSS_SLIDE_THRESHOLD_SELECT_START])
++        flags |= CROSS_SLIDE_FLAGS_SELECT;
++    if ((config & INTERACTION_CONFIGURATION_FLAG_CROSS_SLIDE_SPEED_BUMP)
++            && distance >= params[CROSS_SLIDE_THRESHOLD_SPEED_BUMP_START]
++            && distance < params[CROSS_SLIDE_THRESHOLD_SPEED_BUMP_END])
++        flags |= CROSS_SLIDE_FLAGS_SPEED_BUMP;
++    return flags;
++}
++
++static BOOL is_cross_slide_start(const struct interaction_context *context)
++{
++    UINT32 config = context->config[INTERACTION_ID_CROSS_SLIDE];
++    float x = fabsf(context->last.x - context->start.x), y = fabsf(context->last.y - context->start.y);
++
++    if (!(config & INTERACTION_CONFIGURATION_FLAG_CROSS_SLIDE)) return FALSE;
++    if (context->type != PT_TOUCH || context->max_contact_count > 1 || context->manipulating) return FALSE;
++    return config & INTERACTION_CONFIGURATION_FLAG_CROSS_SLIDE_HORIZONTAL ? x > y : y > x;
++}
++
++/* the contacts have moved */
++static void process_moves(struct interaction_context *context, UINT64 time)
++{
++    float hold_radius = context->hold_params[HOLD_PARAMETER_THRESHOLD_RADIUS];
++    UINT32 config = context->config[INTERACTION_ID_MANIPULATION];
++    MANIPULATION_TRANSFORM transform;
++    MANIPULATION_VELOCITY velocity;
++    BOOL just_moved = FALSE;
++    unsigned int i;
++
++    for (i = 0; i < context->contact_count; ++i)
++        if (vector_distance(context->contacts[i].start, context->contacts[i].pos) > get_threshold(context))
++            break;
++    if (i < context->contact_count && !context->moved) context->moved = just_moved = TRUE;
++
++    if (context->holding && (hold_radius == FLT_MAX ? context->moved
++            : vector_distance(context->start, context->last) > hold_radius))
++        end_hold(context, INTERACTION_FLAG_CANCEL);
++
++    /* the timer may be late */
++    if (is_waiting_for_hold(context) && time - context->start_time >= get_hold_delay(context))
++        begin_hold(context);
++
++    if (context->button != BUTTON_PRIMARY) return;
++
++    if (context->cross_sliding)
++    {
++        output(context, INTERACTION_ID_CROSS_SLIDE, INTERACTION_FLAG_NONE, context->last, NULL,
++                get_cross_slide_flags(context));
++        return;
++    }
++    if (just_moved && is_cross_slide_start(context))
++    {
++        context->cross_sliding = TRUE;
++        output(context, INTERACTION_ID_CROSS_SLIDE, INTERACTION_FLAG_BEGIN, context->last, NULL,
++                get_cross_slide_flags(context));
++        return;
++    }
++
++    if (context->dragging)
++        output(context, INTERACTION_ID_DRAG, INTERACTION_FLAG_NONE, context->last, NULL, 0);
++    else if (just_moved && context->type != PT_TOUCH
++            && (context->config[INTERACTION_ID_DRAG] & INTERACTION_CONFIGURATION_FLAG_DRAG))
++    {
++        context->dragging = TRUE;
++        output(context, INTERACTION_ID_DRAG, INTERACTION_FLAG_BEGIN, context->last, NULL, 0);
++    }
++
++    if (!(config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION)) return;
++    transform = get_transform(context);
++    if (!context->manipulating)
++    {
++        if (!is_manipulation_start(context, &transform)) return;
++        rebase_contacts(context);
++        end_hold(context, INTERACTION_FLAG_CANCEL);
++        begin_manipulation(context, &transform, time);
++        add_sample(context, time);
++        return;
++    }
++
++    rebase_contacts(context);
++    apply_rails(context, &transform);
++    context->cumulative.translationX += transform.translationX;
++    context->cumulative.translationY += transform.translationY;
++    context->cumulative.expansion += transform.expansion;
++    context->cumulative.rotation += transform.rotation;
++    add_sample(context, time);
++    velocity = get_velocity(context);
++    context->cumulative.translationX -= transform.translationX;
++    context->cumulative.translationY -= transform.translationY;
++    context->cumulative.expansion -= transform.expansion;
++    context->cumulative.rotation -= transform.rotation;
++    output_manipulation(context, INTERACTION_FLAG_NONE, &transform, &velocity);
++}
++
++/* get how fast something gets slower, in units per square millisecond */
++static float get_deceleration(const struct interaction_context *context, INERTIA_PARAMETER deceleration,
++        INERTIA_PARAMETER distance, float velocity, float default_value)
++{
++    float value;
++
++    value = context->inertia_params[distance];
++    if (value != FLT_MAX && value > 0.0f) return velocity * velocity / (2.0f * value);
++    value = context->inertia_params[deceleration];
++    if (value != FLT_MAX && value > 0.0f) return value;
++    return default_value;
++}
++
++/* get how far something came that gets slower, FALSE if it has stopped */
++static BOOL get_inertia(float velocity, float deceleration, float elapsed, float *distance, float *current)
++{
++    float speed = fabsf(velocity), end = deceleration > 0.0f ? speed / deceleration : 0.0f;
++    float value, time = min(elapsed, end);
++
++    value = speed * time - deceleration * time * time / 2.0f;
++    *distance = copysignf(value, velocity);
++    *current = copysignf(max(speed - deceleration * time, 0.0f), velocity);
++    return elapsed < end;
++}
++
++static void process_inertia(struct interaction_context *context, UINT64 time)
++{
++    MANIPULATION_TRANSFORM transform = identity, delta;
++    MANIPULATION_VELOCITY velocity;
++    float elapsed, speed, distance, current, radius, prev_radius;
++    BOOL active;
++
++    if (!context->inertia) return;
++    elapsed = time > context->inertia_start ? (time - context->inertia_start) / 1000.0f : 0.0f;
++
++    velocity = context->inertia_velocity;
++    speed = vector_length(velocity.velocityX, velocity.velocityY);
++    active = get_inertia(speed, get_deceleration(context, INERTIA_PARAMETER_TRANSLATION_DECELERATION,
++            INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT, speed, from_pixels(context, 0.001f)),
++            elapsed, &distance, &current);
++    if (speed > 0.0f)
++    {
++        transform.translationX = velocity.velocityX / speed * distance;
++        transform.translationY = velocity.velocityY / speed * distance;
++        velocity.velocityX *= current / speed;
++        velocity.velocityY *= current / speed;
++    }
++    active |= get_inertia(velocity.velocityExpansion, get_deceleration(context,
++            INERTIA_PARAMETER_EXPANSION_DECELERATION, INERTIA_PARAMETER_EXPANSION_EXPANSION,
++            velocity.velocityExpansion, from_pixels(context, 0.001f)),
++            elapsed, &transform.expansion, &velocity.velocityExpansion);
++    active |= get_inertia(velocity.velocityAngular, get_deceleration(context,
++            INERTIA_PARAMETER_ROTATION_DECELERATION, INERTIA_PARAMETER_ROTATION_ANGLE,
++            velocity.velocityAngular, PI / 180.0f * 0.0001f),
++            elapsed, &transform.rotation, &velocity.velocityAngular);
++
++    delta.translationX = transform.translationX - context->inertia_transform.translationX;
++    delta.translationY = transform.translationY - context->inertia_transform.translationY;
++    delta.expansion = transform.expansion - context->inertia_transform.expansion;
++    delta.rotation = transform.rotation - context->inertia_transform.rotation;
++    delta.scale = 1.0f;
++    prev_radius = context->radius + context->inertia_transform.expansion;
++    radius = context->radius + transform.expansion;
++    if (prev_radius > 0.0f && radius > 0.0f) delta.scale = radius / prev_radius;
++    context->inertia_transform = transform;
++    context->center.x += delta.translationX;
++    context->center.y += delta.translationY;
++
++    if (!active) context->manipulating = context->inertia = FALSE;
++    output_manipulation(context, active ? INTERACTION_FLAG_INERTIA : INTERACTION_FLAG_INERTIA | INTERACTION_FLAG_END,
++            &delta, &velocity);
++}
++
++static BOOL start_inertia(struct interaction_context *context, UINT64 time)
++{
++    UINT32 config = context->config[INTERACTION_ID_MANIPULATION];
++    MANIPULATION_VELOCITY velocity = get_velocity(context);
++
++    if (!(config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA)
++            || vector_length(velocity.velocityX, velocity.velocityY) < from_pixels(context, 0.05f))
++        velocity.velocityX = velocity.velocityY = 0.0f;
++    if (!(config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING_INERTIA)
++            || fabsf(velocity.velocityExpansion) < from_pixels(context, 0.05f))
++        velocity.velocityExpansion = 0.0f;
++    if (!(config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION_INERTIA)
++            || fabsf(velocity.velocityAngular) < PI / 180.0f * 0.01f)
++        velocity.velocityAngular = 0.0f;
++    if (!velocity.velocityX && !velocity.velocityY && !velocity.velocityExpansion && !velocity.velocityAngular)
++        return FALSE;
++
++    context->inertia = TRUE;
++    context->inertia_start = time;
++    context->inertia_velocity = velocity;
++    context->inertia_transform = identity;
++    output_manipulation(context, INTERACTION_FLAG_INERTIA, &identity, &velocity);
++    return TRUE;
++}
++
++static void process_tap(struct interaction_context *context, UINT64 time)
++{
++    UINT32 config = context->config[INTERACTION_ID_TAP];
++    BOOL secondary;
++
++    if (context->moved || context->manipulating || context->dragging || context->cross_sliding) return;
++
++    /* touching something for a long time is what the right button does */
++    secondary = context->button == BUTTON_SECONDARY;
++    if (context->type == PT_TOUCH && context->max_contact_count == 1
++            && time - context->start_time >= get_hold_delay(context))
++        secondary = !!(context->config[INTERACTION_ID_SECONDARY_TAP] & INTERACTION_CONFIGURATION_FLAG_SECONDARY_TAP);
++    if (secondary)
++    {
++        context->tap_count = 0;
++        if (context->max_contact_count == 1
++                && (context->config[INTERACTION_ID_SECONDARY_TAP] & INTERACTION_CONFIGURATION_FLAG_SECONDARY_TAP))
++            output(context, INTERACTION_ID_SECONDARY_TAP, INTERACTION_FLAG_NONE, context->start, NULL, 0);
++        return;
++    }
++
++    if (context->held && is_hold_enabled(context)) return;
++    if (!(config & INTERACTION_CONFIGURATION_FLAG_TAP)) return;
++    if (context->max_contact_count > 1 && !(config & INTERACTION_CONFIGURATION_FLAG_TAP_MULTIPLE_FINGER)) return;
++    if (!is_contact_count_allowed(context->tap_params, context->max_contact_count)) return;
++
++    if ((config & INTERACTION_CONFIGURATION_FLAG_TAP_DOUBLE) && context->tap_count == 1
++            && context->start_time - context->tap_time <= GetDoubleClickTime() * 1000
++            && vector_distance(context->start, context->tap_pos) <= from_pixels(context, DOUBLE_TAP_DISTANCE))
++        context->tap_count = 2;
++    else
++        context->tap_count = 1;
++    context->tap_time = time;
++    context->tap_pos = context->start;
++    output(context, INTERACTION_ID_TAP, INTERACTION_FLAG_NONE, context->start, NULL, context->tap_count);
++}
++
++/* the last contact is gone, or we should behave as if it was */
++static void end_interactions(struct interaction_context *context, UINT64 time, UINT32 flags, BOOL inertia)
++{
++    BOOL hold_enabled = is_hold_enabled(context);
++
++    stop_timer(context);
++    if (is_waiting_for_hold(context) && time - context->start_time >= get_hold_delay(context) && !flags && inertia)
++        begin_hold(context);
++    end_hold(context, flags);
++    if (context->cross_sliding)
++    {
++        context->cross_sliding = FALSE;
++        output(context, INTERACTION_ID_CROSS_SLIDE, INTERACTION_FLAG_END | flags, context->last, NULL,
++                get_cross_slide_flags(context));
++    }
++    else if (!flags && inertia)
++    {
++        if (hold_enabled || !context->held) process_tap(context, time);
++        else
++        {
++            context->held = FALSE;
++            process_tap(context, time);
++        }
++    }
++    if (context->dragging)
++    {
++        context->dragging = FALSE;
++        output(context, INTERACTION_ID_DRAG, INTERACTION_FLAG_END | flags, context->last, NULL, 0);
++    }
++    if (context->manipulating && !context->inertia)
++    {
++        context->contact_count = 0;
++        add_sample(context, time);
++        if (!flags && inertia && start_inertia(context, time)) return;
++        end_manipulation(context, flags);
++    }
++    else if (context->manipulating && (flags || !inertia))
++        end_manipulation(context, flags);
++}
++
++static BOOL is_ignored(const struct interaction_context *context, UINT32 id)
++{
++    unsigned int i;
++
++    for (i = 0; i < context->ignored_count; ++i)
++        if (context->ignored[i] == id) return TRUE;
++    return FALSE;
++}
++
++static void remove_ignored(struct interaction_context *context, UINT32 id)
++{
++    unsigned int i;
++
++    for (i = 0; i < context->ignored_count; ++i)
++    {
++        if (context->ignored[i] != id) continue;
++        context->ignored[i] = context->ignored[--context->ignored_count];
++        return;
++    }
++}
++
++/* stop everything, what is in contact now doesn't matter any more */
++static void stop(struct interaction_context *context, UINT64 time, UINT32 flags)
++{
++    unsigned int i;
++
++    end_interactions(context, time, flags, FALSE);
++    for (i = 0; i < context->contact_count && context->ignored_count < MAX_CONTACTS; ++i)
++        context->ignored[context->ignored_count++] = context->contacts[i].id;
++    context->contact_count = 0;
++}
++
++static struct contact *find_contact(struct interaction_context *context, UINT32 id)
++{
++    unsigned int i;
++
++    for (i = 0; i < context->contact_count; ++i)
++        if (context->contacts[i].id == id) return &context->contacts[i];
++    return NULL;
++}
++
++static enum interaction_button get_button(const struct packet *packet)
++{
++    if (packet->flags & POINTER_FLAG_SECONDBUTTON) return BUTTON_SECONDARY;
++    if (packet->flags & POINTER_FLAG_FIRSTBUTTON) return BUTTON_PRIMARY;
++    if (packet->flags & (POINTER_FLAG_THIRDBUTTON | POINTER_FLAG_FOURTHBUTTON | POINTER_FLAG_FIFTHBUTTON))
++        return BUTTON_NONE;
++    return BUTTON_PRIMARY;
++}
++
++static void process_down(struct interaction_context *context, const struct packet *packet)
++{
++    struct contact *contact;
++
++    if (context->contact_count == MAX_CONTACTS) return;
++    if (context->contact_count && packet->type != context->type) return;
++
++    if (!context->contact_count)
++    {
++        /* it holds what was still moving */
++        end_manipulation(context, INTERACTION_FLAG_NONE);
++
++        context->type = packet->type;
++        context->button = packet->type == PT_TOUCH ? BUTTON_PRIMARY : get_button(packet);
++        context->max_contact_count = 0;
++        context->start = context->last = packet->pos;
++        context->start_time = packet->time;
++        context->moved = context->held = FALSE;
++    }
++
++    contact = &context->contacts[context->contact_count++];
++    contact->id = packet->id;
++    contact->start = contact->prev = contact->pos = packet->pos;
++    context->max_contact_count = max(context->max_contact_count, context->contact_count);
++
++    /* what the others did up to now has been reported */
++    if (context->contact_count > 1) end_hold(context, INTERACTION_FLAG_CANCEL);
++    rebase_contacts(context);
++
++    if (is_waiting_for_hold(context)) start_timer(context);
++    else stop_timer(context);
++}
++
++static void process_up(struct interaction_context *context, const struct packet *packet)
++{
++    struct contact *contact = find_contact(context, packet->id);
++
++    remove_ignored(context, packet->id);
++    if (!contact) return;
++
++    if (packet->flags & (POINTER_FLAG_CANCELED | POINTER_FLAG_CAPTURECHANGED))
++    {
++        stop(context, packet->time, INTERACTION_FLAG_CANCEL);
++        remove_ignored(context, packet->id);
++        return;
++    }
++
++    if (context->contact_count == 1)
++    {
++        end_interactions(context, packet->time, 0, TRUE);
++        context->contact_count = 0;
++        return;
++    }
++    if (contact == &context->contacts[0]) context->last = context->contacts[1].pos;
++    memmove(contact, contact + 1, (context->contacts + --context->contact_count - contact) * sizeof(*contact));
++    rebase_contacts(context);
++}
++
++static void process_wheel(struct interaction_context *context, const struct packet *packet)
++{
++    UINT32 config = context->config[INTERACTION_ID_MANIPULATION];
++    BOOL horizontal = !!(packet->flags & POINTER_FLAG_HWHEEL), page;
++    float amount = packet->wheel / (float)WHEEL_DELTA, distance;
++    static const MANIPULATION_VELOCITY velocity;
++    MANIPULATION_TRANSFORM transform = identity;
++    UINT lines = 3;
++
++    if (!(config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION) || context->contact_count || !packet->wheel)
++        return;
++
++    if (packet->keys & POINTER_MOD_CTRL)
++    {
++        if (packet->keys & POINTER_MOD_SHIFT)
++        {
++            if (!(config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION)) return;
++            transform.rotation = context->wheel_params[MOUSE_WHEEL_PARAMETER_DELTA_ROTATION] * amount;
++        }
++        else
++        {
++            if (!(config & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING)) return;
++            if (context->wheel_params[MOUSE_WHEEL_PARAMETER_DELTA_SCALE] > 0.0f)
++                transform.scale = powf(context->wheel_params[MOUSE_WHEEL_PARAMETER_DELTA_SCALE], amount);
++        }
++    }
++    else
++    {
++        if (packet->keys & POINTER_MOD_SHIFT) horizontal = TRUE;
++        if (!(config & (horizontal ? INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X
++                : INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y)))
++            return;
++
++        SystemParametersInfoW(horizontal ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
++        page = lines == WHEEL_PAGESCROLL;
++        if (horizontal)
++            distance = context->wheel_params[page ? MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_X
++                    : MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X];
++        else
++            distance = context->wheel_params[page ? MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y
++                    : MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y];
++        distance *= page ? amount : amount * lines;
++        /* the wheel to the right shows what is on the right */
++        if (packet->flags & POINTER_FLAG_HWHEEL) distance = -distance;
++        if (horizontal) transform.translationX = distance;
++        else transform.translationY = distance;
++    }
++
++    end_manipulation(context, INTERACTION_FLAG_NONE);
++    context->type = packet->type;
++    context->max_contact_count = 0;
++    context->center = packet->pos;
++    context->cumulative = identity;
++    context->rails = MANIPULATION_RAILS_STATE_UNDECIDED;
++    context->manipulating = TRUE;
++    output_manipulation(context, INTERACTION_FLAG_BEGIN, &identity, &velocity);
++    if (context->manipulating) output_manipulation(context, INTERACTION_FLAG_NONE, &transform, &velocity);
++    end_manipulation(context, INTERACTION_FLAG_NONE);
++}
++
++static BOOL is_pointer_added(const struct interaction_context *context, UINT32 id)
++{
++    unsigned int i;
++
++    if (!context->filter_pointers) return TRUE;
++    for (i = 0; i < context->pointer_count; ++i)
++        if (context->pointers[i] == id) return TRUE;
++    return FALSE;
++}
++
++/* process what happened to several pointers at the same time */
++static void process_frame(struct interaction_context *context, const struct packet *packets, unsigned int count)
++{
++    struct contact *contact;
++    BOOL moved = FALSE;
++    unsigned int i;
++
++    for (i = 0; i < count; ++i)
++    {
++        if (!is_pointer_added(context, packets[i].id)) continue;
++        if (!(contact = find_contact(context, packets[i].id))) continue;
++        if (contact->pos.x == packets[i].pos.x && contact->pos.y == packets[i].pos.y
++                && !(packets[i].flags & POINTER_FLAG_INCONTACT))
++            continue;
++        if (packets[i].flags & (POINTER_FLAG_CANCELED | POINTER_FLAG_CAPTURECHANGED)) continue;
++        contact->pos = packets[i].pos;
++        if (contact == &context->contacts[0]) context->last = packets[i].pos;
++        moved = TRUE;
++    }
++    if (moved) process_moves(context, packets[0].time);
++
++    for (i = 0; i < count; ++i)
++    {
++        const struct packet *packet = &packets[i];
++
++        if (!is_pointer_added(context, packet->id)) continue;
++        if (packet->flags & (POINTER_FLAG_WHEEL | POINTER_FLAG_HWHEEL))
++            process_wheel(context, packet);
++        else if (!(packet->flags & POINTER_FLAG_INCONTACT)
++                || (packet->flags & (POINTER_FLAG_CANCELED | POINTER_FLAG_CAPTURECHANGED)))
++            process_up(context, packet);
++        else if (!find_contact(context, packet->id))
++        {
++            if (packet->flags & POINTER_FLAG_DOWN) remove_ignored(context, packet->id);
++            if (!is_ignored(context, packet->id)) process_down(context, packet);
++        }
++    }
++}
++
++static struct packet packet_from_info(struct interaction_context *context, const POINTER_INFO *info)
++{
++    const POINT *pos = context->units ? &info->ptPixelLocation : &info->ptHimetricLocation;
++    struct packet packet;
++
++    packet.type = info->pointerType;
++    packet.id = info->pointerId;
++    packet.frame = info->frameId;
++    packet.flags = info->pointerFlags;
++    packet.pos.x = pos->x;
++    packet.pos.y = pos->y;
++    packet.wheel = info->InputData;
++    packet.keys = info->dwKeyStates;
++    if (info->PerformanceCount) packet.time = performance_counter_to_time(info->PerformanceCount);
++    else packet.time = (UINT64)info->dwTime * 1000;
++    return packet;
++}
++
++static HRESULT buffer_packets(struct interaction_context *context, UINT32 count, const POINTER_INFO *info)
++{
++    struct packet *packets, packet;
++    unsigned int capacity, i, j;
++
++    if (count > context->packet_capacity - context->packet_count)
++    {
++        if (count > 0x10000 - context->packet_count) return E_INVALIDARG;
++        capacity = max(context->packet_capacity * 2, context->packet_count + count);
++        if (!(packets = realloc(context->packets, capacity * sizeof(*packets)))) return E_OUTOFMEMORY;
++        context->packets = packets;
++        context->packet_capacity = capacity;
++    }
++
++    /* the first one is the newest, and there may be several pointers with their own history */
++    for (i = count; i > 0; --i)
++    {
++        context->tick_time = !info[i - 1].PerformanceCount;
++        packet = packet_from_info(context, &info[i - 1]);
++        for (j = context->packet_count++; j > 0 && context->packets[j - 1].time > packet.time; --j)
++            context->packets[j] = context->packets[j - 1];
++        context->packets[j] = packet;
++    }
++    return S_OK;
++}
++
++static HRESULT process_packets(struct interaction_context *context)
++{
++    struct packet *packets = context->packets;
++    unsigned int count = context->packet_count, i, j, k;
++
++    if (context->processing) return E_REENTRANT;
++
++    context->packets = NULL;
++    context->packet_count = context->packet_capacity = 0;
++
++    for (i = 0; i < count && !context->destroyed; i = j)
++    {
++        for (j = i + 1; j < count; ++j)
++        {
++            if (packets[j].frame != packets[i].frame || packets[j].time != packets[i].time) break;
++            for (k = i; k < j; ++k)
++                if (packets[k].id == packets[j].id) break;
++            if (k < j) break;
++        }
++        process_frame(context, &packets[i], j - i);
++    }
++    free(packets);
++    end_processing(context);
++    return S_OK;
++}
++
+ HRESULT WINAPI CreateInteractionContext(HINTERACTIONCONTEXT *handle)
+ {
+     struct interaction_context *context;
+@@ -45,10 +1203,10 @@ HRESULT WINAPI CreateInteractionContext(HINTERACTIONCONTEXT *handle)
+     if (!handle)
+         return E_POINTER;
+ 
+-    if (!(context = malloc(sizeof(*context))))
++    if (!(context = calloc(1, sizeof(*context))))
+         return E_OUTOFMEMORY;
+ 
+-    context->filter_pointers = TRUE;
++    set_defaults(context);
+ 
+     TRACE("Created context %p.\n", context);
+ 
+@@ -66,7 +1224,8 @@ HRESULT WINAPI DestroyInteractionContext(HINTERACTIONCONTEXT handle)
+     if (!context)
+         return E_HANDLE;
+ 
+-    free(context);
++    context->destroyed = TRUE;
++    end_processing(context);
+     return S_OK;
+ }
+ 
+@@ -85,10 +1244,12 @@ HRESULT WINAPI GetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
+     switch (property)
+     {
+         case INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS:
++            *value = context->units;
++            return S_OK;
++
+         case INTERACTION_CONTEXT_PROPERTY_INTERACTION_UI_FEEDBACK:
+-            FIXME("Unhandled property %#x.\n", property);
+-            *value = 0;
+-            return E_NOTIMPL;
++            *value = context->ui_feedback;
++            return S_OK;
+ 
+         case INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS:
+             *value = context->filter_pointers;
+@@ -104,6 +1265,8 @@ HRESULT WINAPI SetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
+         INTERACTION_CONTEXT_PROPERTY property, UINT32 value)
+ {
+     struct interaction_context *context = context_from_handle(handle);
++    float factor;
++    unsigned int i;
+ 
+     TRACE("context %p, property %#x, value %#x.\n", context, property, value);
+ 
+@@ -113,9 +1276,27 @@ HRESULT WINAPI SetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
+     switch (property)
+     {
+         case INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS:
++            if (value > 1)
++                return E_INVALIDARG;
++            if (value == context->units)
++                return S_OK;
++            factor = 1.0f / from_pixels(context, 1.0f);
++            context->units = value;
++            factor *= from_pixels(context, 1.0f);
++            for (i = 0; i < ARRAY_SIZE(context->cross_slide_params); ++i)
++                context->cross_slide_params[i] *= factor;
++            context->wheel_params[MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X] *= factor;
++            context->wheel_params[MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y] *= factor;
++            context->wheel_params[MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_X] *= factor;
++            context->wheel_params[MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y] *= factor;
++            return S_OK;
++
+         case INTERACTION_CONTEXT_PROPERTY_INTERACTION_UI_FEEDBACK:
+-            FIXME("Unhandled property %#x.\n", property);
+-            return E_NOTIMPL;
++            /* there are no animations for gestures here */
++            if (value != FALSE && value != TRUE)
++                return E_INVALIDARG;
++            context->ui_feedback = value;
++            return S_OK;
+ 
+         case INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS:
+             if (value != FALSE && value != TRUE)
+@@ -129,12 +1310,36 @@ HRESULT WINAPI SetPropertyInteractionContext(HINTERACTIONCONTEXT handle,
+     }
+ }
+ 
++HRESULT WINAPI GetInteractionConfigurationInteractionContext(HINTERACTIONCONTEXT handle,
++        UINT32 count, INTERACTION_CONTEXT_CONFIGURATION *configuration)
++{
++    struct interaction_context *context = context_from_handle(handle);
++    unsigned int i;
++
++    TRACE("context %p, count %u, configuration %p.\n", context, count, configuration);
++
++    if (!context)
++        return E_HANDLE;
++    if (!count)
++        return E_INVALIDARG;
++    if (!configuration)
++        return E_POINTER;
++
++    for (i = 0; i < count; ++i)
++        if (!configuration[i].interactionId || configuration[i].interactionId >= ARRAY_SIZE(context->config))
++            return E_INVALIDARG;
++    for (i = 0; i < count; ++i)
++        configuration[i].enable = context->config[configuration[i].interactionId];
++    return S_OK;
++}
++
+ HRESULT WINAPI SetInteractionConfigurationInteractionContext(HINTERACTIONCONTEXT handle,
+         UINT32 count, const INTERACTION_CONTEXT_CONFIGURATION *configuration)
+ {
+     struct interaction_context *context = context_from_handle(handle);
++    unsigned int i;
+ 
+-    FIXME("context %p, count %u, configuration %p: stub!.\n", context, count, configuration);
++    TRACE("context %p, count %u, configuration %p.\n", context, count, configuration);
+ 
+     if (!context)
+         return E_HANDLE;
+@@ -143,6 +1348,14 @@ HRESULT WINAPI SetInteractionConfigurationInteractionContext(HINTERACTIONCONTEXT
+     if (!configuration)
+         return E_POINTER;
+ 
++    for (i = 0; i < count; ++i)
++        if (!configuration[i].interactionId || configuration[i].interactionId >= ARRAY_SIZE(context->config))
++            return E_INVALIDARG;
++    for (i = 0; i < count; ++i)
++    {
++        TRACE("interaction %u, flags %#x.\n", configuration[i].interactionId, configuration[i].enable);
++        context->config[configuration[i].interactionId] = configuration[i].enable;
++    }
+     return S_OK;
+ }
+ 
+@@ -151,16 +1364,403 @@ HRESULT WINAPI RegisterOutputCallbackInteractionContext(HINTERACTIONCONTEXT hand
+ {
+     struct interaction_context *context = context_from_handle(handle);
+ 
+-    FIXME("context %p, callback %p, data %p: stub!.\n", context, callback, data);
++    TRACE("context %p, callback %p, data %p.\n", context, callback, data);
++
++    if (!context)
++        return E_HANDLE;
++
++    context->callback = callback;
++    context->callback2 = NULL;
++    context->callback_data = data;
++    return S_OK;
++}
++
++HRESULT WINAPI RegisterOutputCallbackInteractionContext2(HINTERACTIONCONTEXT handle,
++        INTERACTION_CONTEXT_OUTPUT_CALLBACK2 callback, void *data)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, callback %p, data %p.\n", context, callback, data);
++
++    if (!context)
++        return E_HANDLE;
++
++    context->callback = NULL;
++    context->callback2 = callback;
++    context->callback_data = data;
++    return S_OK;
++}
++
++HRESULT WINAPI AddPointerInteractionContext(HINTERACTIONCONTEXT handle, UINT32 id)
++{
++    struct interaction_context *context = context_from_handle(handle);
++    unsigned int i;
++    UINT32 *array;
++
++    TRACE("context %p, id %u.\n", context, id);
++
++    if (!context)
++        return E_HANDLE;
++
++    for (i = 0; i < context->pointer_count; ++i)
++        if (context->pointers[i] == id) return S_OK;
++    if (!(array = realloc(context->pointers, (context->pointer_count + 1) * sizeof(*array))))
++        return E_OUTOFMEMORY;
++    context->pointers = array;
++    context->pointers[context->pointer_count++] = id;
++    return S_OK;
++}
++
++HRESULT WINAPI RemovePointerInteractionContext(HINTERACTIONCONTEXT handle, UINT32 id)
++{
++    struct interaction_context *context = context_from_handle(handle);
++    struct contact *contact;
++    unsigned int i;
++
++    TRACE("context %p, id %u.\n", context, id);
++
++    if (!context)
++        return E_HANDLE;
++    if (context->processing)
++        return E_REENTRANT;
++
++    for (i = 0; i < context->pointer_count; ++i)
++        if (context->pointers[i] == id) break;
++    if (i == context->pointer_count)
++        return E_INVALIDARG;
++    context->pointers[i] = context->pointers[--context->pointer_count];
++
++    if ((contact = find_contact(context, id)))
++    {
++        struct packet packet = { context->type, id, 0, 0, contact->pos, get_current_time(context) };
++
++        /* that isn't the same as lifting it, so there is no tap */
++        context->moved = TRUE;
++        process_up(context, &packet);
++        end_processing(context);
++    }
++    return S_OK;
++}
++
++HRESULT WINAPI BufferPointerPacketsInteractionContext(HINTERACTIONCONTEXT handle,
++        UINT32 count, const POINTER_INFO *info)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, count %u, info %p.\n", context, count, info);
++
++    if (!context)
++        return E_HANDLE;
++    if (!count)
++        return E_INVALIDARG;
++    if (!info)
++        return E_POINTER;
++    return buffer_packets(context, count, info);
++}
++
++HRESULT WINAPI ProcessBufferedPacketsInteractionContext(HINTERACTIONCONTEXT handle)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p.\n", context);
++
++    if (!context)
++        return E_HANDLE;
++    return process_packets(context);
++}
++
++HRESULT WINAPI ProcessPointerFramesInteractionContext(HINTERACTIONCONTEXT handle,
++        UINT32 entry_count, UINT32 pointer_count, const POINTER_INFO *info)
++{
++    struct interaction_context *context = context_from_handle(handle);
++    HRESULT hr;
++
++    TRACE("context %p, entry_count %u, pointer_count %u, info %p.\n", context, entry_count, pointer_count, info);
++
++    if (!context)
++        return E_HANDLE;
++    if (!entry_count || !pointer_count || entry_count > ~0u / pointer_count)
++        return E_INVALIDARG;
++    if (!info)
++        return E_POINTER;
++    if (context->processing)
++        return E_REENTRANT;
++
++    if (FAILED(hr = buffer_packets(context, entry_count * pointer_count, info)))
++        return hr;
++    return process_packets(context);
++}
++
++/* what ProcessInertiaInteractionContext() does, but for some time in microseconds */
++HRESULT WINAPI process_inertia_at_time(HINTERACTIONCONTEXT handle, UINT64 time)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, time %s.\n", context, wine_dbgstr_longlong(time));
++
++    if (!context)
++        return E_HANDLE;
++    if (context->processing)
++        return E_REENTRANT;
++
++    if (is_waiting_for_hold(context) && time >= context->start_time + get_hold_delay(context))
++        begin_hold(context);
++    process_inertia(context, time);
++    end_processing(context);
++    return S_OK;
++}
++
++HRESULT WINAPI ProcessInertiaInteractionContext(HINTERACTIONCONTEXT handle)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    if (!context)
++        return E_HANDLE;
++    return process_inertia_at_time(handle, get_current_time(context));
++}
++
++/* what StopInteractionContext() does, but for some time in microseconds */
++HRESULT WINAPI stop_at_time(HINTERACTIONCONTEXT handle, UINT64 time)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, time %s.\n", context, wine_dbgstr_longlong(time));
+ 
+     if (!context)
+         return E_HANDLE;
++    if (context->processing)
++        return E_REENTRANT;
+ 
++    context->packet_count = 0;
++    stop(context, time, INTERACTION_FLAG_NONE);
++    context->tap_count = 0;
++    end_processing(context);
+     return S_OK;
+ }
+ 
+-HRESULT WINAPI ProcessInertiaInteractionContext(HINTERACTIONCONTEXT context)
++HRESULT WINAPI StopInteractionContext(HINTERACTIONCONTEXT handle)
+ {
+-    FIXME("context %p: stub!\n", context);
+-    return E_NOTIMPL;
++    struct interaction_context *context = context_from_handle(handle);
++
++    if (!context)
++        return E_HANDLE;
++    return stop_at_time(handle, get_current_time(context));
++}
++
++HRESULT WINAPI ResetInteractionContext(HINTERACTIONCONTEXT handle)
++{
++    struct interaction_context *context = context_from_handle(handle);
++    unsigned int i;
++
++    TRACE("context %p.\n", context);
++
++    if (!context)
++        return E_HANDLE;
++    if (context->processing)
++        return E_REENTRANT;
++
++    stop_timer(context);
++    for (i = 0; i < context->contact_count && context->ignored_count < MAX_CONTACTS; ++i)
++        context->ignored[context->ignored_count++] = context->contacts[i].id;
++    context->contact_count = 0;
++    context->pointer_count = 0;
++    context->packet_count = 0;
++    context->tap_count = 0;
++    context->holding = context->dragging = context->cross_sliding = FALSE;
++    context->manipulating = context->inertia = FALSE;
++    set_defaults(context);
++    return S_OK;
++}
++
++HRESULT WINAPI GetStateInteractionContext(HINTERACTIONCONTEXT handle,
++        const POINTER_INFO *info, INTERACTION_STATE *state)
++{
++    struct interaction_context *context = context_from_handle(handle);
++    struct packet packet;
++    UINT64 time;
++
++    TRACE("context %p, info %p, state %p.\n", context, info, state);
++
++    if (!context)
++        return E_HANDLE;
++    if (!state)
++        return E_POINTER;
++
++    *state = INTERACTION_STATE_IDLE;
++    if (context->contact_count || context->manipulating)
++    {
++        *state = INTERACTION_STATE_IN_INTERACTION;
++        return S_OK;
++    }
++    if (!(context->config[INTERACTION_ID_TAP] & INTERACTION_CONFIGURATION_FLAG_TAP_DOUBLE) || context->tap_count != 1)
++        return S_OK;
++
++    if (info)
++    {
++        packet = packet_from_info(context, info);
++        time = packet.time;
++        if (packet.type != context->type
++                || vector_distance(packet.pos, context->tap_pos) > from_pixels(context, DOUBLE_TAP_DISTANCE))
++            return S_OK;
++    }
++    else time = get_current_time(context);
++    if (time < context->tap_time || time - context->tap_time <= GetDoubleClickTime() * 1000)
++        *state = INTERACTION_STATE_POSSIBLE_DOUBLE_TAP;
++    return S_OK;
++}
++
++static HRESULT get_parameter(struct interaction_context *context, const float *params,
++        unsigned int first, unsigned int count, unsigned int parameter, float *value)
++{
++    TRACE("context %p, parameter %#x, value %p.\n", context, parameter, value);
++
++    if (!context)
++        return E_HANDLE;
++    if (!value)
++        return E_POINTER;
++    if (parameter < first || parameter >= count)
++        return E_INVALIDARG;
++    *value = params[parameter];
++    return S_OK;
++}
++
++static HRESULT set_parameter(struct interaction_context *context, float *params,
++        unsigned int first, unsigned int count, unsigned int parameter, float value)
++{
++    TRACE("context %p, parameter %#x, value %.8e.\n", context, parameter, value);
++
++    if (!context)
++        return E_HANDLE;
++    if (parameter < first || parameter >= count)
++        return E_INVALIDARG;
++    params[parameter] = value;
++    return S_OK;
++}
++
++HRESULT WINAPI GetInertiaParameterInteractionContext(HINTERACTIONCONTEXT handle,
++        INERTIA_PARAMETER parameter, float *value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return get_parameter(context, context->inertia_params, 1, ARRAY_SIZE(context->inertia_params), parameter, value);
++}
++
++HRESULT WINAPI SetInertiaParameterInteractionContext(HINTERACTIONCONTEXT handle,
++        INERTIA_PARAMETER parameter, float value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return set_parameter(context, context->inertia_params, 1, ARRAY_SIZE(context->inertia_params), parameter, value);
++}
++
++HRESULT WINAPI GetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT handle,
++        MOUSE_WHEEL_PARAMETER parameter, float *value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return get_parameter(context, context->wheel_params, 1, ARRAY_SIZE(context->wheel_params), parameter, value);
++}
++
++HRESULT WINAPI SetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT handle,
++        MOUSE_WHEEL_PARAMETER parameter, float value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return set_parameter(context, context->wheel_params, 1, ARRAY_SIZE(context->wheel_params), parameter, value);
++}
++
++HRESULT WINAPI GetTapParameterInteractionContext(HINTERACTIONCONTEXT handle, TAP_PARAMETER parameter, float *value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return get_parameter(context, context->tap_params, 0, ARRAY_SIZE(context->tap_params), parameter, value);
++}
++
++HRESULT WINAPI SetTapParameterInteractionContext(HINTERACTIONCONTEXT handle, TAP_PARAMETER parameter, float value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return set_parameter(context, context->tap_params, 0, ARRAY_SIZE(context->tap_params), parameter, value);
++}
++
++HRESULT WINAPI GetHoldParameterInteractionContext(HINTERACTIONCONTEXT handle, HOLD_PARAMETER parameter, float *value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++    HRESULT hr;
++
++    hr = get_parameter(context, context->hold_params, 0, ARRAY_SIZE(context->hold_params), parameter, value);
++    if (hr == S_OK && *value == FLT_MAX)
++        *value = from_pixels(context, TOUCH_THRESHOLD);
++    return hr;
++}
++
++HRESULT WINAPI SetHoldParameterInteractionContext(HINTERACTIONCONTEXT handle, HOLD_PARAMETER parameter, float value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return set_parameter(context, context->hold_params, 0, ARRAY_SIZE(context->hold_params), parameter, value);
++}
++
++HRESULT WINAPI GetTranslationParameterInteractionContext(HINTERACTIONCONTEXT handle,
++        TRANSLATION_PARAMETER parameter, float *value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return get_parameter(context, context->translation_params, 0, ARRAY_SIZE(context->translation_params),
++            parameter, value);
++}
++
++HRESULT WINAPI SetTranslationParameterInteractionContext(HINTERACTIONCONTEXT handle,
++        TRANSLATION_PARAMETER parameter, float value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return set_parameter(context, context->translation_params, 0, ARRAY_SIZE(context->translation_params),
++            parameter, value);
++}
++
++HRESULT WINAPI GetCrossSlideParameterInteractionContext(HINTERACTIONCONTEXT handle,
++        CROSS_SLIDE_THRESHOLD threshold, float *distance)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    return get_parameter(context, context->cross_slide_params, 0, ARRAY_SIZE(context->cross_slide_params),
++            threshold, distance);
++}
++
++HRESULT WINAPI SetCrossSlideParametersInteractionContext(HINTERACTIONCONTEXT handle,
++        UINT32 count, CROSS_SLIDE_PARAMETER *parameters)
++{
++    struct interaction_context *context = context_from_handle(handle);
++    unsigned int i;
++
++    TRACE("context %p, count %u, parameters %p.\n", context, count, parameters);
++
++    if (!context)
++        return E_HANDLE;
++    if (!count)
++        return E_INVALIDARG;
++    if (!parameters)
++        return E_POINTER;
++
++    for (i = 0; i < count; ++i)
++        if (parameters[i].threshold >= CROSS_SLIDE_THRESHOLD_COUNT) return E_INVALIDARG;
++    for (i = 0; i < count; ++i)
++        context->cross_slide_params[parameters[i].threshold] = parameters[i].distance;
++    return S_OK;
++}
++
++HRESULT WINAPI SetPivotInteractionContext(HINTERACTIONCONTEXT handle, float x, float y, float radius)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, x %.8e, y %.8e, radius %.8e.\n", context, x, y, radius);
++
++    if (!context)
++        return E_HANDLE;
++
++    context->pivot.x = x;
++    context->pivot.y = y;
++    context->pivot_radius = radius;
++    return S_OK;
+ }
+diff --git a/dlls/ninput/ninput.spec b/dlls/ninput/ninput.spec
+index e289787..b3d9ef2 100644
+--- a/dlls/ninput/ninput.spec
++++ b/dlls/ninput/ninput.spec
+@@ -1,24 +1,35 @@
+ @ stub DefaultInputHandler
+-@ stub AddPointerInteractionContext
+-@ stub BufferPointerPacketsInteractionContext
++@ stdcall AddPointerInteractionContext(ptr long)
++@ stdcall BufferPointerPacketsInteractionContext(ptr long ptr)
+ @ stdcall CreateInteractionContext(ptr)
+ @ stdcall DestroyInteractionContext(ptr)
+-@ stub GetCrossSlideParameterInteractionContext
+-@ stub GetInertiaParameterInteractionContext
+-@ stub GetInteractionConfigurationInteractionContext
+-@ stub GetMouseWheelParameterInteractionContext
++@ stdcall GetCrossSlideParameterInteractionContext(ptr long ptr)
++@ stdcall GetHoldParameterInteractionContext(ptr long ptr)
++@ stdcall GetInertiaParameterInteractionContext(ptr long ptr)
++@ stdcall GetInteractionConfigurationInteractionContext(ptr long ptr)
++@ stdcall GetMouseWheelParameterInteractionContext(ptr long ptr)
+ @ stdcall GetPropertyInteractionContext(ptr long ptr)
+-@ stub GetStateInteractionContext
+-@ stub ProcessBufferedPacketsInteractionContext
++@ stdcall GetStateInteractionContext(ptr ptr ptr)
++@ stdcall GetTapParameterInteractionContext(ptr long ptr)
++@ stdcall GetTranslationParameterInteractionContext(ptr long ptr)
++@ stdcall ProcessBufferedPacketsInteractionContext(ptr)
+ @ stdcall ProcessInertiaInteractionContext(ptr)
+-@ stub ProcessPointerFramesInteractionContext
++@ stdcall ProcessPointerFramesInteractionContext(ptr long long ptr)
+ @ stdcall RegisterOutputCallbackInteractionContext(ptr ptr ptr)
+-@ stub RemovePointerInteractionContext
+-@ stub ResetInteractionContext
+-@ stub SetCrossSlideParametersInteractionContext
+-@ stub SetInertiaParameterInteractionContext
++@ stdcall RegisterOutputCallbackInteractionContext2(ptr ptr ptr)
++@ stdcall RemovePointerInteractionContext(ptr long)
++@ stdcall ResetInteractionContext(ptr)
++@ stdcall SetCrossSlideParametersInteractionContext(ptr long ptr)
++@ stdcall SetHoldParameterInteractionContext(ptr long float)
++@ stdcall SetInertiaParameterInteractionContext(ptr long float)
+ @ stdcall SetInteractionConfigurationInteractionContext(ptr long ptr)
+-@ stub SetMouseWheelParameterInteractionContext
+-@ stub SetPivotInteractionContext
++@ stdcall SetMouseWheelParameterInteractionContext(ptr long float)
++@ stdcall SetPivotInteractionContext(ptr float float float)
+ @ stdcall SetPropertyInteractionContext(ptr long long)
+-@ stub StopInteractionContext
++@ stdcall SetTapParameterInteractionContext(ptr long float)
++@ stdcall SetTranslationParameterInteractionContext(ptr long float)
++@ stdcall StopInteractionContext(ptr)
++
++# the names of these aren't known
++2501 stdcall -noname process_inertia_at_time(ptr int64)
++2502 stdcall -noname stop_at_time(ptr int64)
+diff --git a/include/interactioncontext.h b/include/interactioncontext.h
+index c089285..711fdcc 100644
+--- a/include/interactioncontext.h
++++ b/include/interactioncontext.h
+@@ -72,14 +72,17 @@ typedef enum INTERACTION_CONFIGURATION_FLAGS
+     INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_X             = 0x00000100,
+     INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_Y             = 0x00000200,
+     INTERACTION_CONFIGURATION_FLAG_MANIPULATION_EXACT               = 0x00000400,
++    INTERACTION_CONFIGURATION_FLAG_MANIPULATION_MULTIPLE_FINGER_PANNING = 0x00000800,
+ 
+     INTERACTION_CONFIGURATION_FLAG_TAP                              = 0x00000001,
+     INTERACTION_CONFIGURATION_FLAG_TAP_DOUBLE                       = 0x00000002,
++    INTERACTION_CONFIGURATION_FLAG_TAP_MULTIPLE_FINGER              = 0x00000004,
+ 
+     INTERACTION_CONFIGURATION_FLAG_SECONDARY_TAP                    = 0x00000001,
+ 
+     INTERACTION_CONFIGURATION_FLAG_HOLD                             = 0x00000001,
+     INTERACTION_CONFIGURATION_FLAG_HOLD_MOUSE                       = 0x00000002,
++    INTERACTION_CONFIGURATION_FLAG_HOLD_MULTIPLE_FINGER             = 0x00000004,
+ 
+     INTERACTION_CONFIGURATION_FLAG_DRAG                             = 0x00000001,
+ 
+@@ -129,7 +132,7 @@ typedef struct INTERACTION_ARGUMENTS_MANIPULATION
+ {
+     MANIPULATION_TRANSFORM delta;
+     MANIPULATION_TRANSFORM cumulative;
+-    MANIPULATION_VELOCITY veolcity;
++    MANIPULATION_VELOCITY velocity;
+     MANIPULATION_RAILS_STATE railsState;
+ } INTERACTION_ARGUMENTS_MANIPULATION;
+ 
+@@ -167,16 +170,119 @@ typedef struct INTERACTION_CONTEXT_OUTPUT
+     } arguments;
+ } INTERACTION_CONTEXT_OUTPUT;
+ 
++typedef struct INTERACTION_CONTEXT_OUTPUT2
++{
++    INTERACTION_ID interactionId;
++    INTERACTION_FLAGS interactionFlags;
++    POINTER_INPUT_TYPE inputType;
++    UINT32 contactCount;
++    UINT32 currentContactCount;
++    float x;
++    float y;
++    union
++    {
++        INTERACTION_ARGUMENTS_MANIPULATION manipulation;
++        INTERACTION_ARGUMENTS_TAP tap;
++        INTERACTION_ARGUMENTS_CROSS_SLIDE crossSlide;
++    } arguments;
++} INTERACTION_CONTEXT_OUTPUT2;
++
+ typedef void (CALLBACK *INTERACTION_CONTEXT_OUTPUT_CALLBACK)(void *data,
+         const INTERACTION_CONTEXT_OUTPUT *output);
++typedef void (CALLBACK *INTERACTION_CONTEXT_OUTPUT_CALLBACK2)(void *data,
++        const INTERACTION_CONTEXT_OUTPUT2 *output);
++
++typedef enum INERTIA_PARAMETER
++{
++    INERTIA_PARAMETER_TRANSLATION_DECELERATION = 1,
++    INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT = 2,
++    INERTIA_PARAMETER_ROTATION_DECELERATION    = 3,
++    INERTIA_PARAMETER_ROTATION_ANGLE           = 4,
++    INERTIA_PARAMETER_EXPANSION_DECELERATION   = 5,
++    INERTIA_PARAMETER_EXPANSION_EXPANSION      = 6,
++    INERTIA_PARAMETER_MAX                      = 0xffffffff,
++} INERTIA_PARAMETER;
++
++typedef enum INTERACTION_STATE
++{
++    INTERACTION_STATE_IDLE                = 0,
++    INTERACTION_STATE_IN_INTERACTION      = 1,
++    INTERACTION_STATE_POSSIBLE_DOUBLE_TAP = 2,
++    INTERACTION_STATE_MAX                 = 0xffffffff,
++} INTERACTION_STATE;
++
++typedef enum CROSS_SLIDE_THRESHOLD
++{
++    CROSS_SLIDE_THRESHOLD_SELECT_START     = 0,
++    CROSS_SLIDE_THRESHOLD_SPEED_BUMP_START = 1,
++    CROSS_SLIDE_THRESHOLD_SPEED_BUMP_END   = 2,
++    CROSS_SLIDE_THRESHOLD_REARRANGE_START  = 3,
++    CROSS_SLIDE_THRESHOLD_COUNT            = 4,
++    CROSS_SLIDE_THRESHOLD_MAX              = 0xffffffff,
++} CROSS_SLIDE_THRESHOLD;
++
++typedef struct CROSS_SLIDE_PARAMETER
++{
++    CROSS_SLIDE_THRESHOLD threshold;
++    float distance;
++} CROSS_SLIDE_PARAMETER;
++
++typedef enum MOUSE_WHEEL_PARAMETER
++{
++    MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X = 1,
++    MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y = 2,
++    MOUSE_WHEEL_PARAMETER_DELTA_SCALE        = 3,
++    MOUSE_WHEEL_PARAMETER_DELTA_ROTATION     = 4,
++    MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_X = 5,
++    MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y = 6,
++    MOUSE_WHEEL_PARAMETER_MAX                = 0xffffffff,
++} MOUSE_WHEEL_PARAMETER;
++
++typedef enum TAP_PARAMETER
++{
++    TAP_PARAMETER_MIN_CONTACT_COUNT = 0,
++    TAP_PARAMETER_MAX_CONTACT_COUNT = 1,
++    TAP_PARAMETER_MAX               = 0xffffffff,
++} TAP_PARAMETER;
++
++typedef enum HOLD_PARAMETER
++{
++    HOLD_PARAMETER_MIN_CONTACT_COUNT     = 0,
++    HOLD_PARAMETER_MAX_CONTACT_COUNT     = 1,
++    HOLD_PARAMETER_THRESHOLD_RADIUS      = 2,
++    HOLD_PARAMETER_THRESHOLD_START_DELAY = 3,
++    HOLD_PARAMETER_MAX                   = 0xffffffff,
++} HOLD_PARAMETER;
++
++typedef enum TRANSLATION_PARAMETER
++{
++    TRANSLATION_PARAMETER_MIN_CONTACT_COUNT = 0,
++    TRANSLATION_PARAMETER_MAX_CONTACT_COUNT = 1,
++    TRANSLATION_PARAMETER_MAX               = 0xffffffff,
++} TRANSLATION_PARAMETER;
+ 
+ HRESULT WINAPI CreateInteractionContext(HINTERACTIONCONTEXT *context);
+ HRESULT WINAPI DestroyInteractionContext(HINTERACTIONCONTEXT context);
+ 
++HRESULT WINAPI AddPointerInteractionContext(HINTERACTIONCONTEXT context, UINT32 id);
++HRESULT WINAPI RemovePointerInteractionContext(HINTERACTIONCONTEXT context, UINT32 id);
++
++HRESULT WINAPI BufferPointerPacketsInteractionContext(HINTERACTIONCONTEXT context,
++        UINT32 count, const POINTER_INFO *info);
++HRESULT WINAPI ProcessBufferedPacketsInteractionContext(HINTERACTIONCONTEXT context);
++HRESULT WINAPI ProcessPointerFramesInteractionContext(HINTERACTIONCONTEXT context,
++        UINT32 entry_count, UINT32 pointer_count, const POINTER_INFO *info);
+ HRESULT WINAPI ProcessInertiaInteractionContext(HINTERACTIONCONTEXT context);
++HRESULT WINAPI StopInteractionContext(HINTERACTIONCONTEXT context);
++HRESULT WINAPI ResetInteractionContext(HINTERACTIONCONTEXT context);
++
++HRESULT WINAPI GetStateInteractionContext(HINTERACTIONCONTEXT context,
++        const POINTER_INFO *info, INTERACTION_STATE *state);
+ 
+ HRESULT WINAPI RegisterOutputCallbackInteractionContext(HINTERACTIONCONTEXT context,
+         INTERACTION_CONTEXT_OUTPUT_CALLBACK callback, void *data);
++HRESULT WINAPI RegisterOutputCallbackInteractionContext2(HINTERACTIONCONTEXT context,
++        INTERACTION_CONTEXT_OUTPUT_CALLBACK2 callback, void *data);
+ 
+ HRESULT WINAPI GetInteractionConfigurationInteractionContext(HINTERACTIONCONTEXT context,
+         UINT32 count, INTERACTION_CONTEXT_CONFIGURATION *configuration);
+@@ -188,6 +294,32 @@ HRESULT WINAPI GetPropertyInteractionContext(HINTERACTIONCONTEXT context,
+ HRESULT WINAPI SetPropertyInteractionContext(HINTERACTIONCONTEXT context,
+         INTERACTION_CONTEXT_PROPERTY property, UINT32 value);
+ 
++HRESULT WINAPI GetCrossSlideParameterInteractionContext(HINTERACTIONCONTEXT context,
++        CROSS_SLIDE_THRESHOLD threshold, float *distance);
++HRESULT WINAPI SetCrossSlideParametersInteractionContext(HINTERACTIONCONTEXT context,
++        UINT32 count, CROSS_SLIDE_PARAMETER *parameters);
++HRESULT WINAPI GetHoldParameterInteractionContext(HINTERACTIONCONTEXT context,
++        HOLD_PARAMETER parameter, float *value);
++HRESULT WINAPI SetHoldParameterInteractionContext(HINTERACTIONCONTEXT context,
++        HOLD_PARAMETER parameter, float value);
++HRESULT WINAPI GetInertiaParameterInteractionContext(HINTERACTIONCONTEXT context,
++        INERTIA_PARAMETER parameter, float *value);
++HRESULT WINAPI SetInertiaParameterInteractionContext(HINTERACTIONCONTEXT context,
++        INERTIA_PARAMETER parameter, float value);
++HRESULT WINAPI GetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT context,
++        MOUSE_WHEEL_PARAMETER parameter, float *value);
++HRESULT WINAPI SetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT context,
++        MOUSE_WHEEL_PARAMETER parameter, float value);
++HRESULT WINAPI SetPivotInteractionContext(HINTERACTIONCONTEXT context, float x, float y, float radius);
++HRESULT WINAPI GetTapParameterInteractionContext(HINTERACTIONCONTEXT context,
++        TAP_PARAMETER parameter, float *value);
++HRESULT WINAPI SetTapParameterInteractionContext(HINTERACTIONCONTEXT context,
++        TAP_PARAMETER parameter, float value);
++HRESULT WINAPI GetTranslationParameterInteractionContext(HINTERACTIONCONTEXT context,
++        TRANSLATION_PARAMETER parameter, float *value);
++HRESULT WINAPI SetTranslationParameterInteractionContext(HINTERACTIONCONTEXT context,
++        TRANSLATION_PARAMETER parameter, float value);
++
+ #ifdef __cplusplus
+ } /* extern "C" */
+ #endif /* defined(__cplusplus) */
+-- 
+2.43.0
+
