@@ -297,6 +297,12 @@ for machines without a Vulkan 1.3 driver. Shaders that programs compile at run t
 with `D3DCompile()` go through vkd3d's HLSL compiler, which LSW updates to a
 newer version than Proton has.
 
-`patches/dxvk` has one change. DXVK gives up on a graphics card that takes longer than five
-seconds, and most programs crash then. A software renderer can need that time on a busy
-machine, while it compiles the first shaders, so it may take as long as it wants.
+`patches/dxvk` has three changes:
+
+* DXVK gives up on a graphics card that takes longer than five seconds, and most programs crash
+  then. A software renderer can need that time on a busy machine, while it compiles the first
+  shaders, so it may take as long as it wants.
+* Swap chains for DirectComposition, which have no window. DXVK presents them to a hidden window,
+  and `dcomp.dll` tells `win32u` where the contents of that window belong. Surfaces of
+  DirectComposition are textures that `dcomp.dll` copies to such a swap chain with each commit.
+* The interfaces that WinUI 3 programs ask the device for, whose compositor comes with the program.

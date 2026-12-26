@@ -2,9 +2,9 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt syscalls bench args winring0 vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp fonts api
+CONSOLE = console driver sync iocp alpc winrt mui syscalls bench args winring0 vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d fonts api
 # these use headers that C cannot
-CPLUSPLUS = dcomp fonts
+CPLUSPLUS = dcomp d2d fonts
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys)
 
 CC32 = i686-w64-mingw32-gcc
@@ -41,7 +41,8 @@ vigem_LIBS = -lsetupapi -lhid -lxinput1_3 -ldinput8 -ldxguid
 d3d9_LIBS = -ld3d9 -ld3d10 -ldxgi -ld3dcompiler_47
 d3d11_LIBS = -ld3d11 -ldxgi -ld3dcompiler_47
 d3d12_LIBS = -ld3d12 -ldxgi -ld3dcompiler_47
-dcomp_LIBS = -ld3d11 -ldxgi -ldcomp -lgdi32
+dcomp_LIBS = -ld3d11 -ld2d1 -ldxgi -ldcomp -lgdi32
+d2d_LIBS = -ld2d1
 fonts_LIBS = -ldwrite -lgdi32 -ladvapi32
 
 all: $(TARGETS)

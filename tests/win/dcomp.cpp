@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-/* DirectComposition: swap chains without a window, shown as visuals of one. The pixels are read from
+/* DirectComposition: swap chains without a window and surfaces, shown as visuals of one. The pixels are read from
  * the screen, so nothing else may cover the window.
  * This is C++ because the header of mingw-w64 cannot be used from C. */
 #include "wintest.h"
@@ -7,6 +7,12 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <dcomp.h>
+#include <d2d1_1.h>
+#include <d2d1helper.h>
+
+/* missing in the headers of mingw-w64 */
+#define SURFACE_BEING_RENDERED      ((HRESULT)0x88980801)
+#define SURFACE_NOT_BEING_RENDERED  ((HRESULT)0x88980802)
 
 #define RED     RGB(255, 0, 0)
 #define GREEN   RGB(0, 255, 0)
@@ -537,6 +543,197 @@ static void test_children(void)
 }
 
 /* the same swap chains for Direct3D 12 */
+/* Fill a rectangle of a surface that belongs to a Direct3D device. */
+static void fill_surface(IDCompositionSurface *surface, const RECT *rect, COLORREF color)
+{
+	float value[4] = { GetRValue(color) / 255.0f, GetGValue(color) / 255.0f, GetBValue(color) / 255.0f, 1 };
+	ID3D11RenderTargetView *view = NULL;
+	ID3D11Texture2D *texture = NULL;
+	D3D11_TEXTURE2D_DESC desc;
+	POINT offset = { -1, -1 };
+	RECT area = *rect;
+	HRESULT hr;
+
+	hr = surface->BeginDraw(rect, __uuidof(ID3D11Texture2D), (void **)&texture, &offset);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!texture)
+		return;
+	texture->GetDesc(&desc);
+	OffsetRect(&area, offset.x - rect->left, offset.y - rect->top);
+	CHECK(area.left >= 0 && area.top >= 0 && area.right <= (int)desc.Width && area.bottom <= (int)desc.Height,
+	      "(%ld,%ld) in %ux%u", offset.x, offset.y, desc.Width, desc.Height);
+	hr = d3d->CreateRenderTargetView(texture, NULL, &view);
+	CHECK(hr == S_OK, "%#lx", hr);
+	context->ClearView(view, value, &area, 1);
+	view->Release();
+	texture->Release();
+	hr = surface->EndDraw();
+	CHECK(hr == S_OK, "%#lx", hr);
+}
+
+static void test_surface(void)
+{
+	static const RECT all = { 0, 0, 100, 80 }, part = { 20, 10, 60, 50 }, outside = { 50, 50, 101, 60 };
+	IDCompositionVirtualSurface *virt = NULL;
+	IDCompositionSurface *surface = NULL;
+	IDCompositionVisual *visual = NULL;
+	ID3D11Texture2D *texture = NULL;
+	POINT offset;
+	RECT rect;
+	HRESULT hr;
+
+	hr = dcomp->CreateSurface(100, 80, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!surface)
+		return;
+	CHECK(dcomp->CreateVisual(&visual) == S_OK);
+	hr = visual->SetContent(surface);
+	CHECK(hr == S_OK, "%#lx", hr);
+	visual->SetOffsetX(20.0f);
+	visual->SetOffsetY(30.0f);
+	target->SetRoot(visual);
+	commit();
+
+	/* what is drawn appears with the next commit */
+	fill_surface(surface, &all, RED);
+	Sleep(200);
+	EXPECT(30, 40, BACK);
+	commit();
+	EXPECT(21, 31, RED);
+	EXPECT(118, 108, RED);
+	EXPECT(18, 40, BACK);
+	EXPECT(121, 40, BACK);
+	EXPECT(60, 111, BACK);
+
+	/* the rest of the contents remains */
+	fill_surface(surface, &part, GREEN);
+	commit();
+	EXPECT(41, 41, GREEN);
+	EXPECT(78, 78, GREEN);
+	EXPECT(38, 41, RED);
+	EXPECT(81, 78, RED);
+	EXPECT(41, 38, RED);
+	EXPECT(78, 81, RED);
+
+	hr = surface->EndDraw();
+	CHECK(hr == SURFACE_NOT_BEING_RENDERED, "%#lx", hr);
+	hr = surface->BeginDraw(&outside, __uuidof(ID3D11Texture2D), (void **)&texture, &offset);
+	CHECK(hr == E_INVALIDARG && !texture, "%#lx", hr);
+	hr = surface->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&texture, &offset);
+	CHECK(hr == S_OK && texture, "%#lx", hr);
+	if (texture)
+		texture->Release();
+	texture = NULL;
+	hr = surface->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&texture, &offset);
+	CHECK(hr == SURFACE_BEING_RENDERED && !texture, "%#lx", hr);
+	hr = surface->SuspendDraw();
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = surface->ResumeDraw();
+	CHECK(hr == S_OK, "%#lx", hr);
+	CHECK(surface->EndDraw() == S_OK);
+
+	/* a virtual surface can be larger than any texture */
+	hr = dcomp->CreateVirtualSurface(100000, 50000, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &virt);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (virt) {
+		SetRect(&rect, 0, 0, 150, 120);
+		fill_surface(virt, &rect, BLUE);
+		SetRect(&rect, 100, 80, 150, 120);
+		fill_surface(virt, &rect, YELLOW);
+		CHECK(visual->SetContent(virt) == S_OK);
+		commit();
+		EXPECT(21, 31, BLUE);
+		EXPECT(118, 108, BLUE);
+		EXPECT(121, 111, YELLOW);
+		EXPECT(168, 148, YELLOW);
+		hr = virt->Resize(110, 100);
+		CHECK(hr == S_OK, "%#lx", hr);
+		commit();
+		EXPECT(131, 111, BACK);
+		EXPECT(121, 111, YELLOW);
+		EXPECT(21, 31, BLUE);
+		virt->Release();
+	}
+
+	target->SetRoot(NULL);
+	commit();
+	EXPECT(30, 40, BACK);
+	visual->Release();
+	surface->Release();
+}
+
+/* a device of Windows 8.1, whose surfaces are drawn with Direct2D */
+static void test_d2d_surface(void)
+{
+	IDCompositionDesktopDevice *device = NULL;
+	IDCompositionSurface *surface = NULL;
+	IDCompositionTarget *second = NULL;
+	IDCompositionVisual2 *visual = NULL;
+	ID2D1DeviceContext *draw = NULL;
+	ID2D1SolidColorBrush *brush = NULL;
+	ID2D1Factory1 *d2d_factory = NULL;
+	ID2D1Device *d2d = NULL;
+	IDXGIDevice *dxgi = NULL;
+	RECT part = { 50, 0, 100, 80 };
+	POINT offset;
+	HRESULT hr;
+	HWND child;
+
+	d3d->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi);
+	hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), NULL, (void **)&d2d_factory);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = d2d_factory->CreateDevice(dxgi, &d2d);
+	CHECK(hr == S_OK, "%#lx", hr);
+	d2d_factory->Release();
+	dxgi->Release();
+	hr = DCompositionCreateDevice2(d2d, __uuidof(IDCompositionDesktopDevice), (void **)&device);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!device)
+		return;
+	child = CreateWindowExW(0, L"lsw dcomp", NULL, WS_CHILD | WS_VISIBLE, 200, 100, 200, 200, window, NULL, NULL, NULL);
+	hr = device->CreateTargetForHwnd(child, TRUE, &second);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = device->CreateVisual(&visual);
+	CHECK(hr == S_OK, "%#lx", hr);
+	hr = device->CreateSurface(100, 80, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (surface && visual && second) {
+		hr = surface->BeginDraw(NULL, __uuidof(ID2D1DeviceContext), (void **)&draw, &offset);
+		CHECK(hr == S_OK, "%#lx", hr);
+		draw->SetTransform(D2D1::Matrix3x2F::Translation(offset.x, offset.y));
+		draw->Clear(D2D1::ColorF(D2D1::ColorF::Red));
+		CHECK(surface->EndDraw() == S_OK);
+		draw->Release();
+
+		hr = surface->BeginDraw(&part, __uuidof(ID2D1DeviceContext), (void **)&draw, &offset);
+		CHECK(hr == S_OK, "%#lx", hr);
+		draw->SetTransform(D2D1::Matrix3x2F::Translation(offset.x, offset.y));
+		CHECK(draw->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Blue), &brush) == S_OK);
+		draw->FillRectangle(D2D1::RectF(0, 0, 50, 80), brush);
+		brush->Release();
+		CHECK(surface->EndDraw() == S_OK);
+		draw->Release();
+
+		CHECK(visual->SetContent(surface) == S_OK);
+		CHECK(second->SetRoot(visual) == S_OK);
+		CHECK(device->Commit() == S_OK);
+		EXPECT(202, 102, RED);
+		EXPECT(248, 178, RED);
+		EXPECT(251, 102, BLUE);
+		EXPECT(298, 178, BLUE);
+		EXPECT(301, 178, BACK);
+	}
+	if (surface)
+		surface->Release();
+	if (visual)
+		visual->Release();
+	if (second)
+		second->Release();
+	device->Release();
+	d2d->Release();
+	DestroyWindow(child);
+}
+
 static void test_d3d12(void)
 {
 	typedef HRESULT (WINAPI *create_t)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
@@ -636,6 +833,8 @@ int main(void)
 	RUN(test_one);
 	RUN(test_tree);
 	RUN(test_children);
+	RUN(test_surface);
+	RUN(test_d2d_surface);
 	RUN(test_d3d12);
 	target->Release();
 	dcomp->Release();

@@ -19,6 +19,7 @@
 #define PORT_REFUSED ST(0xc0000041)
 #define SID_MISMATCH ST(0xc00002a0)
 #define MESSAGE_TOO_LONG ST(0xc000002f)
+#define UNSUCCESSFUL ST(0xc0000001)
 
 #define TYPE_REQUEST 1
 #define TYPE_REPLY 2
@@ -270,6 +271,34 @@ static void test_create(void)
 		CHECK(pNtAlpcCreatePort(&port, &oa, NULL) == OK);
 		CHECK(pNtClose(port) == OK);
 	}
+}
+
+/* the owner of a waitable port waits for the port itself; asking an empty one for a message never blocks */
+static void test_waitable(void)
+{
+	struct port_attr attr = { 0 };
+	OBJECT_ATTRIBUTES oa;
+	struct message msg;
+	HANDLE port;
+	int i;
+
+	InitializeObjectAttributes(&oa, NULL, 0, 0, NULL);
+	attr.flags = 0x10000 | 0x20000 | 0x40000;
+	attr.qos.Length = sizeof(attr.qos);
+	attr.max_len = 0x1000;
+	CHECK(pNtAlpcCreatePort(&port, &oa, &attr) == OK);
+	CHECK(WaitForSingleObject(port, 0) == WAIT_TIMEOUT);
+	CHECK(receive(port, &msg, NULL, 1000) == UNSUCCESSFUL);
+	for (i = 0; i < 2; i++)
+		CHECK(pNtAlpcSendWaitReceivePort(port, RELEASE_MESSAGE, fill(&msg, "wake up"), NULL, NULL, NULL, NULL, NULL)
+		      == OK);
+	for (i = 0; i < 2; i++) {
+		CHECK(WaitForSingleObject(port, 1000) == WAIT_OBJECT_0);
+		CHECK(receive(port, &msg, NULL, 1000) == OK && !strcmp(msg.data, "wake up"));
+	}
+	CHECK(WaitForSingleObject(port, 0) == WAIT_TIMEOUT);
+	CHECK(receive(port, &msg, NULL, 1000) == UNSUCCESSFUL);
+	CHECK(pNtClose(port) == OK);
 }
 
 /* what the client does; the server is run_server */
@@ -885,6 +914,7 @@ int main(int argc, char **argv)
 	swprintf(port_name, ARRAYSIZE(port_name), L"\\RPC Control\\lsw-test-%lu", GetCurrentProcessId());
 	RUN(test_attributes);
 	RUN(test_create);
+	RUN(test_waitable);
 	test_thread(0);
 	test_thread(1);
 	GetModuleFileNameA(NULL, exe, sizeof(exe));

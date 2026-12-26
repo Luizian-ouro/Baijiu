@@ -15,12 +15,14 @@ without a graphics card and without hardware virtualization, so:
 | Win32 programs, 32-bit and 64-bit | works | own tests; Wine's conformance tests for ntdll and part of kernel32, see below |
 | Wait completion packets | work | own tests on 6.8, 7.0 and 7.4; without the module as well |
 | Local procedure calls (ALPC) | requests, datagrams, callbacks, handles, shared memory, impersonation, completion ports. No completion lists, no security contexts, not the older LPC functions | own test with clients in threads and processes, 32-bit and 64-bit, on 7.0; without the module as well |
-| Windows Runtime | what desktop programs with .NET or WinUI 3 have asked for so far: error information, addresses, deferrals, the application object, private message endpoints of CoreMessaging | own test, 32-bit and 64-bit, without the module |
+| Windows Runtime | what desktop programs with .NET or WinUI 3 have asked for so far: error information, addresses, deferrals, the application object, dispatcher queues, settings of the user interface, languages, private message endpoints of CoreMessaging | own test, 32-bit and 64-bit, without the module |
 | Touch and pen input | the functions exist and touch events of X11 arrive as pointer messages; the size of a contact is unknown, and there are no data from pens (pressure, tilt) | Wine's tests, **not with a touch screen** |
 | Direct3D 11 | works | own test, 6.8, 7.0 |
 | Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |
 | Direct3D 8, 9, 10 | works | own tests, 7.0 |
-| DirectComposition | swap chains that a program moves, scales, clips and stacks in its windows; all of them opaque. No rotation, effects or animations over time, no surfaces to draw to (`CreateSurface`) | own test, 32-bit and 64-bit, on 7.0, with the X11 driver. With Wayland one visual should work, **not tested** |
+| DirectComposition | swap chains and surfaces that a program moves, scales, clips and stacks in its windows; all of them opaque. No rotation, effects or animations over time | own test, 32-bit and 64-bit, on 7.0, with the X11 driver; surfaces only without the module. With Wayland one visual should work, **not tested** |
+| Direct2D geometries | combinations, outlines, comparisons, areas, lengths, bounds, arcs. `Widen()` and `Tessellate()` are missing | own test, 32-bit and 64-bit, without the module |
+| Resources in files for languages (`.mui`) | work, except for `GetFileMUIPath()` | own test, 32-bit and 64-bit, without the module |
 | Fonts | Arial, Times New Roman, Courier New, Consolas, Segoe UI, Lucida Console and Microsoft Sans Serif are replaced by the Liberation fonts, with the right widths for the first three; other Windows fonts by the closest one that is installed on the host | own test, 32-bit and 64-bit; Wine's tests for DirectWrite |
 | Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
 | Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, and ViGEmBus 1.22 (64-bit), on 7.0 |
@@ -57,7 +59,10 @@ These don't work:
 
 * Windows Terminal, and everything else that is built on the XAML of Windows itself (`Windows.UI.Xaml`:
   UWP and WinUI 2). Wine doesn't have it, and it can't be installed.
+* Programs with WinUI 3, which bring their own XAML and compositor along. They start, but their windows
+  stay white. This was tried with the hosts file editor of PowerToys 0.87.
 * PowerToys as a whole: its main program ends right after it has started, FancyZones crashes.
+* Firefox 153 ESR crashes when it starts. 128 ESR works.
 
 3D programs, without the module and with the software renderer: the examples of Dear ImGui for Direct3D 9
 and 11 (32-bit), a project in Godot 4.5.1 with its Direct3D 12 renderer, which presents through DirectComposition
