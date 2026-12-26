@@ -55,7 +55,7 @@ static colour plus(const colour &a, const colour &b)
 	return r;
 }
 
-static colour over(const colour &s, const colour &d)
+static inline colour over(const colour &s, const colour &d)
 {
 	return plus(s, times(d, 1.0f - s.a));
 }
