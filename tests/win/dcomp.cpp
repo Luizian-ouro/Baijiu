@@ -1486,6 +1486,7 @@ static void test_transparent_window(void)
 {
 	IDCompositionTarget *popup_target = NULL;
 	IDCompositionVisual *visual = NULL;
+	IDCompositionRectangleClip *clip;
 	IDXGISwapChain1 *swapchain;
 	POINT pt = { 40, 40 };
 	HWND popup;
@@ -1518,6 +1519,37 @@ static void test_transparent_window(void)
 	commit();
 	EXPECT_CONTENT(40, 60, 60, 40, BLUE);
 	EXPECT(105, 80, BACK);
+
+	/* round corners, one of them larger and one not round */
+	hr = dcomp->CreateRectangleClip(&clip);
+	CHECK(hr == S_OK, "%#lx", hr);
+	clip->SetLeft(10.0f);
+	clip->SetTop(4.0f);
+	clip->SetRight(50.0f);
+	clip->SetBottom(36.0f);
+	clip->SetTopLeftRadiusX(8.0f);
+	clip->SetTopLeftRadiusY(8.0f);
+	clip->SetTopRightRadiusX(8.0f);
+	clip->SetTopRightRadiusY(8.0f);
+	clip->SetBottomRightRadiusX(16.0f);
+	clip->SetBottomRightRadiusY(12.0f);
+	visual->SetClip(clip);
+	commit();
+	EXPECT(50, 90, BLUE); /* the corner that isn't round */
+	EXPECT(51, 95, BLUE);
+	EXPECT(49, 80, BACK);
+	EXPECT(50, 64, BACK);
+	EXPECT(51, 65, BACK);
+	EXPECT(54, 68, BLUE);
+	EXPECT(50, 75, BLUE);
+	EXPECT(89, 64, BACK);
+	EXPECT(85, 68, WHITE);
+	EXPECT(89, 95, BACK);
+	EXPECT(86, 93, BACK);
+	EXPECT(83, 90, YELLOW);
+	EXPECT(70, 95, YELLOW);
+	EXPECT(70, 96, BACK);
+	clip->Release();
 
 	popup_target->SetRoot(NULL);
 	commit();
