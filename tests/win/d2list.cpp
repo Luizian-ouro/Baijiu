@@ -1434,6 +1434,73 @@ static void test_wic_bitmaps(void)
 }
 
 /* Drawing goes over what is in the device context, also through the interface for device contexts. */
+/* Text may be anywhere, only what is in the target gets drawn. */
+static void test_text_positions(void)
+{
+	static const D2D1_TEXT_ANTIALIAS_MODE modes[] = {
+		D2D1_TEXT_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+	};
+	static const float far_away[] = {-2147483648.0f, 2147483648.0f, 1e6f, -1e6f, 4e9f, -4e9f, 1e20f, -1e20f};
+	static UINT32 whole[SIZE][SIZE];
+	ID2D1SolidColorBrush *black;
+	D2D1_RECT_F box = D2D1::RectF(4, 4, 500, 60);
+	HRESULT hr;
+
+	context->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &black);
+	context->SetTarget(target);
+	for (unsigned int m = 0; m < ARRAYSIZE(modes); m++) {
+		int dark = 0, wrong = 0, outside = 0;
+
+		context->SetTextAntialiasMode(modes[m]);
+		for (unsigned int i = 0; i < ARRAYSIZE(far_away) * 3; i++) {
+			float d = far_away[i / 3];
+
+			context->BeginDraw();
+			context->Clear(D2D1::ColorF(1, 1, 1, 1));
+			context->SetTransform(D2D1::Matrix3x2F::Translation(i % 3 == 1 ? 0 : d, i % 3 == 2 ? 0 : d));
+			context->DrawText(L"Far away", 8, text_format, box, black);
+			context->SetTransform(D2D1::Matrix3x2F::Identity());
+			hr = context->EndDraw();
+			CHECK(hr == S_OK, "%08lx", hr);
+			read_target();
+			for (int y = 0; y < SIZE; y++)
+				for (int x = 0; x < SIZE; x++)
+					outside += image[y][x] != 0xffffffff;
+		}
+		CHECK(!outside, "mode %u: %d", m, outside);
+
+		/* a long text and a part of it */
+		context->BeginDraw();
+		context->Clear(D2D1::ColorF(1, 1, 1, 1));
+		context->DrawText(L"Text that leaves the target", 27, text_format, box, black);
+		hr = context->EndDraw();
+		CHECK(hr == S_OK, "%08lx", hr);
+		read_target();
+		memcpy(whole, image, sizeof(whole));
+
+		context->BeginDraw();
+		context->Clear(D2D1::ColorF(1, 1, 1, 1));
+		context->PushAxisAlignedClip(D2D1::RectF(10, 8, 33, 17), D2D1_ANTIALIAS_MODE_ALIASED);
+		context->DrawText(L"Text that leaves the target", 27, text_format, box, black);
+		context->PopAxisAlignedClip();
+		hr = context->EndDraw();
+		CHECK(hr == S_OK, "%08lx", hr);
+		read_target();
+		for (int y = 0; y < SIZE; y++) {
+			for (int x = 0; x < SIZE; x++) {
+				bool inside = x >= 10 && x < 33 && y >= 8 && y < 17;
+
+				dark += (whole[y][x] & 0xff) < 0x80;
+				wrong += image[y][x] != (inside ? whole[y][x] : 0xffffffff);
+			}
+		}
+		CHECK(dark > 50 && !wrong, "mode %u: %d %d", m, dark, wrong);
+	}
+	context->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+	context->SetTarget(NULL);
+	black->Release();
+}
+
 static void test_dc_target(void)
 {
 	D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -1522,6 +1589,7 @@ int main(void)
 		RUN(test_formats);
 		RUN(test_wic_bitmaps);
 		RUN(test_dc_target);
+		RUN(test_text_positions);
 	}
 	return finish("d2list");
 }
