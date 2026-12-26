@@ -114,7 +114,8 @@ static void create(struct rng *r)
 	struct ntsync_mutex_args mutex = { val(r), val(r) };
 	struct ntsync_event_args event = { val(r), val(r) };
 
-	switch (rnd(r) % 5) {
+	switch (rnd(r) % 6) {
+	case 5: replace(r, ioctl(dev.fd, LSW_IOC_CREATE_WAIT_PACKET)); break;
 	case 0: replace(r, ioctl(dev.fd, NTSYNC_IOC_CREATE_SEM, &sem)); break;
 	case 1: replace(r, ioctl(dev.fd, NTSYNC_IOC_CREATE_MUTEX, &mutex)); break;
 	case 2: replace(r, ioctl(dev.fd, NTSYNC_IOC_CREATE_EVENT, &event)); break;
@@ -168,6 +169,24 @@ static void do_port(struct rng *r)
 	}
 }
 
+static void do_wait_packet(struct rng *r)
+{
+	struct lsw_associate_args a = {
+		.packet = { rnd(r), rnd(r), rnd(r), rnd(r), 0 },
+		.port = pick(r), .target = pick(r), .pad = rnd(r) % 64 ? 0 : val(r),
+	};
+	uint32_t i, remove = val(r);
+
+	/* most of the objects are of the wrong type */
+	for (i = 0; i < 16; i++, a.port = pick(r), a.target = pick(r))
+		if (rnd(r) % 4)
+			ioctl(pick(r), LSW_IOC_WAIT_PACKET_ASSOCIATE,
+			      rnd(r) % 64 ? (void *)&a : (void *)(uintptr_t)rnd(r));
+		else
+			ioctl(pick(r), LSW_IOC_WAIT_PACKET_CANCEL,
+			      rnd(r) % 64 ? (void *)&remove : (void *)(uintptr_t)rnd(r));
+}
+
 static void do_object(struct rng *r)
 {
 	static const unsigned long cmds[] = {
@@ -211,6 +230,7 @@ static void *thread(void *arg)
 		case 3 ... 6: do_wait(&r); break;
 		case 7 ... 9: do_port(&r); break;
 		case 10: scribble(&r); break;
+		case 11: do_wait_packet(&r); break;
 		default: do_object(&r); break;
 		}
 	}

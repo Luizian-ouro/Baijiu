@@ -781,6 +781,332 @@ TEST_F_TIMEOUT(dev, stress_port, 300)
 	close(g_port.fd);
 }
 
+/* ---- wait packets ------------------------------------------------- */
+
+TEST_F(dev, wait_packet_basic)
+{
+	struct lsw_handle port, autoev, manual, sem, packet, other;
+	struct lsw_packet pkts[4];
+	struct lsw_associate_args args = { };
+
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	ASSERT_EQ(0, lsw_event(&dev, &autoev, 0, 0));
+	ASSERT_EQ(0, lsw_event(&dev, &manual, 1, 1));
+	ASSERT_EQ(0, lsw_sem(&dev, &sem, 0, 5));
+	ASSERT_EQ(0, lsw_wait_packet(&dev, &packet));
+	ASSERT_EQ(0, lsw_wait_packet(&dev, &other));
+	EXPECT_EQ(LSW_OBJ_WAIT_PACKET, packet.type);
+
+	EXPECT_EQ(LSW_CANCEL_NOT_IN_USE, lsw_cancel(&packet, 0));
+	EXPECT_EQ(LSW_CANCEL_NOT_IN_USE, lsw_cancel(&packet, 1));
+
+	/* not signaled yet */
+	args.packet = (struct lsw_packet){ .key = 1, .value = 2, .information = 1ull << 33,
+					   .status = 0xc0000001 };
+	args.port = port.fd;
+	args.target = autoev.fd;
+	args.signaled = 1;
+	EXPECT_EQ(0, ioctl(packet.fd, LSW_IOC_WAIT_PACKET_ASSOCIATE, &args));
+	EXPECT_EQ(0, args.signaled);
+	EXPECT_EQ(1, kernel_owned(&autoev));
+	EXPECT_EQ(-ETIMEDOUT, lsw_remove(&port, pkts, 4, 0, NULL));
+	EXPECT_EQ(-EBUSY, lsw_associate(&packet, &port, &autoev, 5, 6));
+	EXPECT_EQ(0, lsw_set_event(&autoev));
+	/* the wait took the signal with it */
+	EXPECT_EQ(0, kernel_owned(&autoev));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &autoev, 1, 0));
+	/* it is in use for as long as it is in the port */
+	EXPECT_EQ(-EBUSY, lsw_associate(&packet, &port, &autoev, 5, 6));
+	EXPECT_EQ(LSW_CANCEL_PENDING, lsw_cancel(&packet, 0));
+	EXPECT_EQ(1, lsw_remove(&port, pkts, 4, 0, NULL));
+	EXPECT_EQ(1, pkts[0].key);
+	EXPECT_EQ(2, pkts[0].value);
+	EXPECT_EQ(1ull << 33, pkts[0].information);
+	EXPECT_EQ(0xc0000001, pkts[0].status);
+	EXPECT_EQ(LSW_CANCEL_NOT_IN_USE, lsw_cancel(&packet, 1));
+	/* and waits just once */
+	EXPECT_EQ(0, lsw_set_event(&autoev));
+	EXPECT_EQ(-ETIMEDOUT, lsw_remove(&port, pkts, 4, 0, NULL));
+
+	/* signaled already */
+	EXPECT_EQ(1, lsw_associate(&packet, &port, &autoev, 3, 4));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &autoev, 1, 0));
+	EXPECT_EQ(1, lsw_associate(&other, &port, &manual, 7, 8));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &manual, 1, 0));
+	EXPECT_EQ(2, lsw_remove(&port, pkts, 4, 0, NULL));
+	EXPECT_EQ(3, pkts[0].key);
+	EXPECT_EQ(7, pkts[1].key);
+
+	/* take a message back */
+	EXPECT_EQ(1, lsw_associate(&packet, &port, &manual, 1, 0));
+	EXPECT_EQ(1, lsw_associate(&other, &port, &manual, 2, 0));
+	EXPECT_EQ(LSW_CANCEL_DONE, lsw_cancel(&packet, 1));
+	EXPECT_EQ(1, lsw_remove(&port, pkts, 4, 0, NULL));
+	EXPECT_EQ(2, pkts[0].key);
+
+	/* cancel a wait */
+	EXPECT_EQ(0, lsw_associate(&packet, &port, &sem, 1, 0));
+	EXPECT_EQ(0, lsw_associate(&other, &port, &sem, 2, 0));
+	EXPECT_EQ(LSW_CANCEL_DONE, lsw_cancel(&packet, 0));
+	EXPECT_EQ(LSW_CANCEL_NOT_IN_USE, lsw_cancel(&packet, 0));
+	EXPECT_EQ(0, lsw_release_sem(&sem, 2));
+	EXPECT_EQ(1, lsw_load(sem.slot) & LSW_STATE_COUNT_MASK);
+	EXPECT_EQ(1, lsw_remove(&port, pkts, 4, 0, NULL));
+	EXPECT_EQ(2, pkts[0].key);
+
+	close(port.fd);
+	close(autoev.fd);
+	close(manual.fd);
+	close(sem.fd);
+	close(packet.fd);
+	close(other.fd);
+}
+
+TEST_F(dev, wait_packet_invalid)
+{
+	struct lsw_handle port, event, mutex, packet, bad = { .fd = -1 };
+	struct lsw_associate_args args = { };
+	struct lsw_packet pkt;
+
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	ASSERT_EQ(0, lsw_event(&dev, &event, 0, 1));
+	ASSERT_EQ(0, lsw_mutex(&dev, &mutex, 0, 0));
+	ASSERT_EQ(0, lsw_wait_packet(&dev, &packet));
+
+	EXPECT_EQ(-EINVAL, lsw_associate(&packet, &event, &event, 0, 0));
+	EXPECT_EQ(-EINVAL, lsw_associate(&packet, &bad, &event, 0, 0));
+	EXPECT_EQ(-EINVAL, lsw_associate(&packet, &port, &bad, 0, 0));
+	EXPECT_EQ(-EINVAL, lsw_associate(&event, &port, &event, 0, 0));
+	EXPECT_EQ(-EOPNOTSUPP, lsw_associate(&packet, &port, &mutex, 0, 0));
+	EXPECT_EQ(-EOPNOTSUPP, lsw_associate(&packet, &port, &packet, 0, 0));
+	EXPECT_EQ(-EINVAL, lsw_cancel(&event, 0));
+	EXPECT_EQ(-1, ioctl(packet.fd, LSW_IOC_WAIT_PACKET_ASSOCIATE, NULL));
+	EXPECT_EQ(EFAULT, errno);
+	args.port = port.fd;
+	args.target = event.fd;
+	args.pad = 1;
+	EXPECT_EQ(-1, ioctl(packet.fd, LSW_IOC_WAIT_PACKET_ASSOCIATE, &args));
+	EXPECT_EQ(EINVAL, errno);
+
+	/* nothing of that had an effect */
+	EXPECT_EQ(0, lsw_wait_one(&dev, &event, 1, 0));
+	EXPECT_EQ(-ETIMEDOUT, lsw_remove(&port, &pkt, 1, 0, NULL));
+	/* waiting on a wait packet is pointless, but not harmful */
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &packet, 1, in_ms(1)));
+
+	close(port.fd);
+	close(event.fd);
+	close(mutex.fd);
+	close(packet.fd);
+}
+
+/* Everything can be closed in any order. */
+TEST_F(dev, wait_packet_close)
+{
+	struct lsw_handle port, event, packet, dup_event;
+	struct lsw_packet pkt;
+
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	ASSERT_EQ(0, lsw_event(&dev, &event, 0, 0));
+
+	/* the packet while it waits */
+	ASSERT_EQ(0, lsw_wait_packet(&dev, &packet));
+	EXPECT_EQ(0, lsw_associate(&packet, &port, &event, 1, 0));
+	close(packet.fd);
+	EXPECT_EQ(0, lsw_set_event(&event));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &event, 1, 0));
+	EXPECT_EQ(-ETIMEDOUT, lsw_remove(&port, &pkt, 1, 0, NULL));
+
+	/* the packet while it is in the port */
+	ASSERT_EQ(0, lsw_wait_packet(&dev, &packet));
+	EXPECT_EQ(0, lsw_associate(&packet, &port, &event, 1, 0));
+	EXPECT_EQ(0, lsw_set_event(&event));
+	close(packet.fd);
+	EXPECT_EQ(-ETIMEDOUT, lsw_remove(&port, &pkt, 1, 0, NULL));
+
+	/* the target */
+	ASSERT_EQ(0, lsw_wait_packet(&dev, &packet));
+	EXPECT_EQ(0, lsw_associate(&packet, &port, &event, 1, 0));
+	dup_event = event;
+	dup_event.fd = dup(event.fd);
+	close(event.fd);
+	EXPECT_EQ(0, lsw_set_event(&dup_event));
+	EXPECT_EQ(1, lsw_remove(&port, &pkt, 1, 0, NULL));
+	EXPECT_EQ(0, lsw_associate(&packet, &port, &dup_event, 1, 0));
+	close(dup_event.fd);
+
+	/* the port */
+	close(port.fd);
+	EXPECT_EQ(LSW_CANCEL_DONE, lsw_cancel(&packet, 1));
+	close(packet.fd);
+
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	ASSERT_EQ(0, lsw_event(&dev, &event, 1, 1));
+	ASSERT_EQ(0, lsw_wait_packet(&dev, &packet));
+	EXPECT_EQ(1, lsw_associate(&packet, &port, &event, 1, 0));
+	close(port.fd);
+	EXPECT_EQ(LSW_CANCEL_DONE, lsw_cancel(&packet, 1));
+	close(packet.fd);
+	close(event.fd);
+}
+
+/* A packet that waits on a port, and what a thread and a packet wait for at once. */
+TEST_F(dev, wait_packet_chain)
+{
+	struct lsw_handle port[2], packet[2], event;
+	struct lsw_packet pkt;
+	struct job j = { .n = 1, .owner = 1, .timeout = ~0ull };
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		ASSERT_EQ(0, lsw_port(&dev, &port[i]));
+		ASSERT_EQ(0, lsw_wait_packet(&dev, &packet[i]));
+	}
+	ASSERT_EQ(0, lsw_event(&dev, &event, 0, 0));
+	EXPECT_EQ(0, lsw_associate(&packet[0], &port[0], &event, 1, 0));
+	EXPECT_EQ(0, lsw_associate(&packet[1], &port[1], &port[0], 2, 0));
+	EXPECT_EQ(0, lsw_set_event(&event));
+	EXPECT_EQ(1, lsw_remove(&port[1], &pkt, 1, 0, NULL));
+	EXPECT_EQ(2, pkt.key);
+	EXPECT_EQ(1, lsw_remove(&port[0], &pkt, 1, 0, NULL));
+	EXPECT_EQ(1, pkt.key);
+
+	/* first come, first served */
+	EXPECT_EQ(0, lsw_associate(&packet[0], &port[0], &event, 1, 0));
+	j.objs[0] = &event;
+	pthread_create(&j.thread, NULL, wait_fn, &j);
+	sleep_ms(50);
+	EXPECT_EQ(0, lsw_associate(&packet[1], &port[1], &event, 2, 0));
+	EXPECT_EQ(0, lsw_set_event(&event));
+	EXPECT_EQ(1, lsw_remove(&port[0], &pkt, 1, 0, NULL));
+	EXPECT_EQ(0, j.done);
+	EXPECT_EQ(0, lsw_set_event(&event));
+	pthread_join(j.thread, NULL);
+	EXPECT_EQ(0, j.ret);
+	EXPECT_EQ(-ETIMEDOUT, lsw_remove(&port[1], &pkt, 1, 0, NULL));
+	EXPECT_EQ(0, lsw_set_event(&event));
+	EXPECT_EQ(1, lsw_remove(&port[1], &pkt, 1, 0, NULL));
+
+	close(event.fd);
+	for (i = 0; i < 2; i++) {
+		close(port[i].fd);
+		close(packet[i].fd);
+	}
+}
+
+/*
+ * Threads release a semaphore; packets that wait for it are associated again as
+ * soon as they come out of the port, and cancelled at random in between.  In the
+ * end every count must be accounted for.
+ */
+static struct lsw_handle g_packets[4];
+static pthread_mutex_t g_plock[4];
+static long g_taken, g_cancelled;
+
+static void associate_again(long n)
+{
+	int ret;
+
+	ret = lsw_associate(&g_packets[n], &g_port, &g_sem, n, 0);
+	if (ret < 0)
+		__atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+}
+
+static void *packet_producer_fn(void *arg)
+{
+	int i;
+
+	for (i = 0; i < ROUNDS; i++)
+		while (lsw_release_sem(&g_sem, 1) < 0)
+			sched_yield();		/* the semaphore is at its limit */
+	return NULL;
+}
+
+static void *packet_consumer_fn(void *arg)
+{
+	struct lsw_packet pkts[4];
+	int i, n;
+
+	while ((n = lsw_remove(&g_port, pkts, 4, ~0ull, NULL)) > 0) {
+		__atomic_fetch_add(&g_taken, n, __ATOMIC_RELAXED);
+		for (i = 0; i < n; i++) {
+			pthread_mutex_lock(&g_plock[pkts[i].key]);
+			associate_again(pkts[i].key);
+			pthread_mutex_unlock(&g_plock[pkts[i].key]);
+		}
+	}
+	return NULL;
+}
+
+static void *packet_cancel_fn(void *arg)
+{
+	unsigned int i = 0;
+
+	while (!stop) {
+		long n = i++ % 4;
+		uint32_t before;
+
+		pthread_mutex_lock(&g_plock[n]);
+		/* a semaphore count is lost if the message was in the port already */
+		before = lsw_cancel(&g_packets[n], 0);
+		if (before == LSW_CANCEL_DONE) {
+			associate_again(n);
+		} else if (before == LSW_CANCEL_PENDING &&
+			   lsw_cancel(&g_packets[n], 1) == LSW_CANCEL_DONE) {
+			__atomic_fetch_add(&g_cancelled, 1, __ATOMIC_RELAXED);
+			associate_again(n);
+		}
+		pthread_mutex_unlock(&g_plock[n]);
+		if (!(i % 64))
+			sched_yield();
+	}
+	return NULL;
+}
+
+TEST_F_TIMEOUT(dev, stress_wait_packet, 300)
+{
+	pthread_t prod[2], cons[2], cancel;
+	struct ntsync_sem_args args;
+	uint32_t depth;
+	long i;
+
+	g_errors = 0;
+	g_taken = g_cancelled = 0;
+	stop = 0;
+	ASSERT_EQ(0, lsw_port(&dev, &g_port));
+	ASSERT_EQ(0, lsw_sem(&dev, &g_sem, 0, 1000));
+	for (i = 0; i < 4; i++) {
+		pthread_mutex_init(&g_plock[i], NULL);
+		ASSERT_EQ(0, lsw_wait_packet(&dev, &g_packets[i]));
+		associate_again(i);
+	}
+	for (i = 0; i < 2; i++) {
+		pthread_create(&cons[i], NULL, packet_consumer_fn, NULL);
+		pthread_create(&prod[i], NULL, packet_producer_fn, NULL);
+	}
+	pthread_create(&cancel, NULL, packet_cancel_fn, NULL);
+	for (i = 0; i < 2; i++)
+		pthread_join(prod[i], NULL);
+	stop = 1;
+	pthread_join(cancel, NULL);
+	do {
+		sleep_ms(10);
+		ioctl(g_port.fd, LSW_IOC_PORT_QUERY, &depth);
+		ioctl(g_sem.fd, NTSYNC_IOC_SEM_READ, &args);
+	} while (depth || args.count);
+	ioctl(g_port.fd, LSW_IOC_PORT_SHUTDOWN);
+	for (i = 0; i < 2; i++)
+		pthread_join(cons[i], NULL);
+	EXPECT_EQ(2 * ROUNDS, g_taken + g_cancelled);
+	EXPECT_EQ(0, g_errors);
+	for (i = 0; i < 4; i++) {
+		EXPECT_EQ(LSW_CANCEL_DONE, lsw_cancel(&g_packets[i], 0));
+		close(g_packets[i].fd);
+	}
+	close(g_sem.fd);
+	close(g_port.fd);
+}
+
 /* ---- raw system calls --------------------------------------------- */
 
 /*

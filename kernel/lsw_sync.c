@@ -13,6 +13,7 @@
  *  - wake-ups are issued after the object lock has been dropped.
  */
 #include <linux/anon_inodes.h>
+#include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
@@ -34,6 +35,8 @@ static struct kmem_cache *lsw_msg_cache;
 
 #define W_WAITING	(-1)
 #define W_CLAIMED	(-2)	/* a waker won the race and is finishing up */
+#define W_QUEUED	(-3)	/* wait packets only: is in the port */
+#define W_IDLE		0	/* wait packets only: can be used */
 
 struct lsw_waiter;
 
@@ -61,15 +64,36 @@ struct lsw_waiter {
 	atomic_t state;		/* W_* or the index of the signaled object */
 	struct lsw_msg *msg;
 	struct lsw_wentry *entries;
+	struct lsw_wpkt *wpkt;	/* it is this packet that waits, not a thread */
 };
 
-/* Threads to wake once the locks are dropped. */
+/*
+ * A wait packet.  While it is associated, w.state goes from W_WAITING, when
+ * ->entry is queued on the target, to W_CLAIMED, when somebody signaled the
+ * target and is on the way to the port, to W_QUEUED, when ->msg is in the port.
+ * The latter two steps, and the one back to W_IDLE when the message is removed,
+ * are made with the lock of the port held.
+ */
+struct lsw_wpkt {
+	struct kref ref;
+	struct mutex mutex;	/* serialises associating and cancelling */
+	struct lsw_waiter w;
+	struct lsw_wentry entry;
+	struct lsw_msg *msg;
+	struct lsw_obj *port;	/* these two are kept until the next use */
+	struct lsw_obj *target;
+	struct lsw_wpkt *next;	/* on the list of a struct lsw_wake */
+	bool closed;		/* protected by the lock of the port */
+};
+
+/* Threads to wake and packets to queue once the locks are dropped. */
 struct lsw_wake {
 	unsigned int nr;
 	struct task_struct *tasks[8];
+	struct lsw_wpkt *wpkts, *last_wpkt;
 };
 
-static void wake_flush(struct lsw_wake *wake, bool sync)
+static void wake_threads(struct lsw_wake *wake, bool sync)
 {
 	unsigned int i;
 
@@ -116,8 +140,20 @@ static void waiter_complete(struct lsw_waiter *w, int index, struct lsw_wake *wa
 		return;
 	}
 
+	if (w->wpkt) {
+		/* stays claimed until it is in the port, see wpkt_post() */
+		kref_get(&w->wpkt->ref);
+		w->wpkt->next = NULL;
+		if (wake->wpkts)
+			wake->last_wpkt->next = w->wpkt;
+		else
+			wake->wpkts = w->wpkt;
+		wake->last_wpkt = w->wpkt;
+		return;
+	}
+
 	if (wake->nr == ARRAY_SIZE(wake->tasks))
-		wake_flush(wake, false);
+		wake_threads(wake, false);
 	wake->tasks[wake->nr++] = get_task_struct(task);
 	atomic_set_release(&w->state, index);
 }
@@ -221,6 +257,23 @@ static bool obj_signaled(const struct lsw_obj *obj, u32 owner)
 	}
 }
 
+/* Take the first message out of a port.  It belongs to the caller then. */
+static struct lsw_msg *port_pop(struct lsw_obj *port)
+{
+	struct lsw_msg *msg = list_first_entry(&port->msgs, struct lsw_msg, node);
+	struct lsw_wpkt *p = msg->wpkt;
+
+	lockdep_assert_held(&port->lock);
+	list_del(&msg->node);
+	port->count--;
+	if (p) {
+		msg->wpkt = NULL;
+		p->msg = NULL;
+		atomic_set_release(&p->w.state, W_IDLE);	/* can be used again */
+	}
+	return msg;
+}
+
 /* A wait by @w has been satisfied by @obj: apply the side effects. */
 static void obj_consume(struct lsw_obj *obj, struct lsw_waiter *w)
 {
@@ -243,9 +296,7 @@ static void obj_consume(struct lsw_obj *obj, struct lsw_waiter *w)
 		if (!w->remove)
 			break;		/* plain wait on the port handle */
 		if (obj->count) {
-			w->msg = list_first_entry(&obj->msgs, struct lsw_msg, node);
-			list_del(&w->msg->node);
-			obj->count--;
+			w->msg = port_pop(obj);
 		} else {
 			w->shutdown = true;
 		}
@@ -337,6 +388,58 @@ static void obj_wake(struct lsw_obj *obj, bool all, struct lsw_wake *wake)
 		list_for_each_entry_safe(e, next, &obj->all_waiters, node)
 			try_wake_all(obj->inst, e->w, obj, wake);
 	wake_any(obj, wake);
+}
+
+static void put_obj(struct lsw_obj *obj)
+{
+	fput(obj->file);
+}
+
+static void wpkt_free(struct kref *ref)
+{
+	struct lsw_wpkt *p = container_of(ref, struct lsw_wpkt, ref);
+
+	if (p->msg)
+		kmem_cache_free(lsw_msg_cache, p->msg);
+	if (p->port)
+		put_obj(p->port);
+	if (p->target)
+		put_obj(p->target);
+	kfree(p);
+}
+
+/* Queue the message of a claimed packet to its port. */
+static void wpkt_post(struct lsw_wpkt *p, struct lsw_wake *wake)
+{
+	struct lsw_obj *port = p->port;
+	bool all;
+
+	/* once the message is out, @p may be used with another port */
+	get_file(port->file);
+	all = obj_lock(port);
+	if (!p->closed) {
+		p->msg->wpkt = p;
+		list_add_tail(&p->msg->node, &port->msgs);
+		port->count++;
+		atomic_set(&p->w.state, W_QUEUED);
+		obj_wake(port, all, wake);
+	}
+	obj_unlock(port, all);
+	put_obj(port);
+}
+
+/* To be called without any lock. */
+static void wake_flush(struct lsw_wake *wake, bool sync)
+{
+	struct lsw_wpkt *p;
+
+	wake_threads(wake, sync);
+	while ((p = wake->wpkts)) {
+		wake->wpkts = p->next;
+		wpkt_post(p, wake);
+		kref_put(&p->ref, wpkt_free);
+	}
+	wake_threads(wake, sync);
 }
 
 /* ---- operations --------------------------------------------------- */
@@ -467,6 +570,7 @@ static long port_post(struct lsw_obj *obj, void __user *argp)
 		return -EFAULT;
 	}
 	msg->pkt.pad = 0;
+	msg->wpkt = NULL;
 
 	all = obj_lock(obj);
 	list_add_tail(&msg->node, &obj->msgs);
@@ -712,11 +816,6 @@ static struct lsw_obj *get_obj(struct lsw_inst *inst, int fd)
 	return obj;
 }
 
-static void put_obj(struct lsw_obj *obj)
-{
-	fput(obj->file);
-}
-
 #define LSW_STACK_ENTRIES 4
 
 static int wait_objs(struct lsw_inst *inst, struct lsw_wait_args *args, bool *signaled)
@@ -900,10 +999,8 @@ static long port_remove(struct lsw_obj *port, void __user *argp)
 			bool all = obj_lock(port);
 			u32 want = min(args.max, LSW_MAX_BATCH) - 1;
 
-			while (want-- && port->count) {
-				list_move_tail(port->msgs.next, &msgs);
-				port->count--;
-			}
+			while (want-- && port->count)
+				list_add_tail(&port_pop(port)->node, &msgs);
 			obj_unlock(port, all);
 		}
 	}
@@ -923,6 +1020,143 @@ static long port_remove(struct lsw_obj *port, void __user *argp)
 	if (put_user(count, &uargs->count) || put_user(index == 1, &uargs->alerted))
 		ret = -EFAULT;
 	return ret;
+}
+
+/* ---- wait packets ------------------------------------------------- */
+
+static long wpkt_associate(struct lsw_obj *obj, void __user *argp)
+{
+	struct lsw_associate_args __user *uargs = argp;
+	struct lsw_obj *port, *target = NULL;
+	struct lsw_associate_args args;
+	struct lsw_wpkt *p = obj->wpkt;
+	struct lsw_wake wake = { };
+	struct lsw_msg *msg = NULL;
+	bool all, signaled;
+	int ret = -EINVAL;
+
+	if (obj->type != LSW_OBJ_WAIT_PACKET)
+		return -EINVAL;
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (args.pad)
+		return -EINVAL;
+
+	port = get_obj(obj->inst, args.port);
+	if (!port || port->type != LSW_OBJ_PORT)
+		goto out;
+	target = get_obj(obj->inst, args.target);
+	if (!target)
+		goto out;
+	ret = -EOPNOTSUPP;
+	if (target->type == LSW_OBJ_MUTEX || target->type == LSW_OBJ_WAIT_PACKET)
+		goto out;
+	ret = -ENOMEM;
+	msg = kmem_cache_alloc(lsw_msg_cache, GFP_KERNEL_ACCOUNT);
+	if (!msg)
+		goto out;
+	msg->pkt = args.packet;
+	msg->pkt.pad = 0;
+	msg->wpkt = NULL;
+
+	mutex_lock(&p->mutex);
+	ret = -EBUSY;
+	if (atomic_read_acquire(&p->w.state) != W_IDLE) {
+		mutex_unlock(&p->mutex);
+		goto out;
+	}
+	swap(p->port, port);		/* the old ones are released below */
+	swap(p->target, target);
+	p->msg = msg;
+	msg = NULL;
+	p->entry.obj = p->target;
+	atomic_set(&p->w.state, W_WAITING);
+
+	all = obj_lock(p->target);
+	signaled = obj_signaled(p->target, 0);
+	if (signaled) {
+		waiter_claim(&p->w);	/* nobody else knows about it */
+		obj_consume(p->target, &p->w);
+		waiter_complete(&p->w, 0, &wake);
+	} else {
+		list_add_tail(&p->entry.node, &p->target->any_waiters);
+		p->entry.queued = true;
+	}
+	obj_unlock(p->target, all);
+	mutex_unlock(&p->mutex);
+
+	wake_flush(&wake, false);
+	ret = put_user(signaled, &uargs->signaled);
+out:
+	if (msg)
+		kmem_cache_free(lsw_msg_cache, msg);
+	if (port)
+		put_obj(port);
+	if (target)
+		put_obj(target);
+	return ret;
+}
+
+/* Returns LSW_CANCEL_*.  With @close whoever still works on it will notice. */
+static int wpkt_cancel(struct lsw_wpkt *p, bool remove, bool close)
+{
+	struct lsw_msg *msg = NULL;
+	int state, ret = LSW_CANCEL_NOT_IN_USE;
+	bool all;
+
+	lockdep_assert_held(&p->mutex);
+
+	if (waiter_claim(&p->w)) {
+		all = obj_lock(p->target);
+		list_del(&p->entry.node);
+		p->entry.queued = false;
+		obj_unlock(p->target, all);
+		swap(msg, p->msg);
+		atomic_set(&p->w.state, W_IDLE);
+		ret = LSW_CANCEL_DONE;
+	} else if (atomic_read(&p->w.state) != W_IDLE) {
+		all = obj_lock(p->port);
+		state = atomic_read(&p->w.state);
+		if (state == W_CLAIMED) {
+			p->closed = close;
+			ret = LSW_CANCEL_PENDING;
+		} else if (state == W_QUEUED && !remove) {
+			ret = LSW_CANCEL_PENDING;
+		} else if (state == W_QUEUED) {
+			swap(msg, p->msg);
+			list_del(&msg->node);
+			p->port->count--;
+			atomic_set(&p->w.state, W_IDLE);
+			ret = LSW_CANCEL_DONE;
+		}
+		obj_unlock(p->port, all);
+	}
+	if (msg)
+		kmem_cache_free(lsw_msg_cache, msg);
+	return ret;
+}
+
+static long wpkt_cancel_ioctl(struct lsw_obj *obj, u32 __user *argp)
+{
+	struct lsw_wpkt *p = obj->wpkt;
+	unsigned int tries = 0;
+	u32 remove, ret;
+
+	if (obj->type != LSW_OBJ_WAIT_PACKET)
+		return -EINVAL;
+	if (get_user(remove, argp))
+		return -EFAULT;
+
+	for (;;) {
+		mutex_lock(&p->mutex);
+		ret = wpkt_cancel(p, remove, false);
+		mutex_unlock(&p->mutex);
+		if (!remove || ret != LSW_CANCEL_PENDING || tries++ == 100)
+			break;
+		/* somebody is about to queue it: it can be taken back then */
+		usleep_range(10, 50);
+	}
+	return put_user(ret, argp);
 }
 
 /* ---- object files ------------------------------------------------- */
@@ -1027,6 +1261,11 @@ static long obj_ioctl(struct file *file, unsigned int cmd, unsigned long parm)
 			return -EINVAL;
 		return put_user(READ_ONCE(obj->count), (u32 __user *)argp);
 
+	case LSW_IOC_WAIT_PACKET_ASSOCIATE:
+		return wpkt_associate(obj, argp);
+	case LSW_IOC_WAIT_PACKET_CANCEL:
+		return wpkt_cancel_ioctl(obj, argp);
+
 	default:
 		return -ENOIOCTLCMD;
 	}
@@ -1041,6 +1280,13 @@ static void free_obj(struct lsw_obj *obj)
 {
 	struct lsw_msg *msg, *next;
 
+	if (obj->wpkt) {
+		mutex_lock(&obj->wpkt->mutex);
+		wpkt_cancel(obj->wpkt, true, true);
+		mutex_unlock(&obj->wpkt->mutex);
+		kref_put(&obj->wpkt->ref, wpkt_free);
+	}
+	/* those of wait packets are gone, they hold a reference to the port */
 	list_for_each_entry_safe(msg, next, &obj->msgs, node) {
 		kmem_cache_free(lsw_msg_cache, msg);
 		cond_resched();
@@ -1081,7 +1327,8 @@ static struct lsw_obj *alloc_obj(struct lsw_inst *inst, enum lsw_obj_type type)
 	/* Without a slot the object still works, just never without a syscall. */
 	obj->slot = LSW_NO_SLOT;
 	obj->state = &obj->private_state;
-	lsw_slot_alloc(inst, obj);
+	if (type != LSW_OBJ_WAIT_PACKET)
+		lsw_slot_alloc(inst, obj);
 	return obj;
 }
 
@@ -1165,6 +1412,31 @@ long lsw_create_port(struct lsw_inst *inst)
 	struct lsw_obj *obj = alloc_obj(inst, LSW_OBJ_PORT);
 
 	return obj ? install_obj(obj) : -ENOMEM;
+}
+
+long lsw_create_wait_packet(struct lsw_inst *inst)
+{
+	struct lsw_obj *obj;
+	struct lsw_wpkt *p;
+
+	p = kzalloc(sizeof(*p), GFP_KERNEL_ACCOUNT);
+	if (!p)
+		return -ENOMEM;
+	kref_init(&p->ref);
+	mutex_init(&p->mutex);
+	p->w.wpkt = p;
+	p->w.count = 1;
+	p->w.entries = &p->entry;
+	p->entry.w = &p->w;
+	atomic_set(&p->w.state, W_IDLE);
+
+	obj = alloc_obj(inst, LSW_OBJ_WAIT_PACKET);
+	if (!obj) {
+		kfree(p);
+		return -ENOMEM;
+	}
+	obj->wpkt = p;
+	return install_obj(obj);
 }
 
 int __init lsw_sync_init(void)

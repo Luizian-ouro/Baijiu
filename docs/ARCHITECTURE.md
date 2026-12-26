@@ -61,6 +61,12 @@ process, so every packet costs several round trips. LSW has them in the kernel:
 packets are queued by an ioctl, threads are released last-in first-out, several
 packets can be removed at once, and a port can be waited on like any object.
 
+**Wait completion packets** (`NtCreateWaitCompletionPacket()` and its relatives) wait for an object in
+place of a thread and queue a packet to a port when it is signaled. Programs written in Go use them for
+their timers, WinUI 3 for its event loop. In `lsw.ko` such a packet stands in the queue of the object
+like a thread would, and whoever signals the object passes it on to the port once all locks are
+dropped. Without the module, a thread of the program's own thread pool does the waiting.
+
 **Signal and wait in one call**, for `SignalObjectAndWait()`.
 
 ## Raw system calls (`kernel/lsw_syscall.c`)

@@ -2,7 +2,7 @@
 # Run well-known Windows programs, as their authors distribute them, through
 # the kernel's PE handler.
 #
-#   tests/apps/run.sh fetch                               download them (540 MB)
+#   tests/apps/run.sh fetch                               download them (590 MB)
 #   tests/qemu/run.sh -k <release> -m 6G -t 3600 -- tests/apps/run.sh [test...]
 #
 # LSW_APPS is the download directory, build/apps by default.  LSW_PREFIX may
@@ -33,6 +33,7 @@ cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b vcredist64.exe 
 d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.4/LibreHardwareMonitor-net472.zip
 9f2cb12d87761a5e0bbd69960507172223132cbbfc32737dc4ed9803ae971288 electron64.zip https://github.com/electron/electron/releases/download/v33.2.0/electron-v33.2.0-win32-x64.zip
 2ccd1d40f84937cd71aa95993878fbeea3e3f24eddc29b9ee3d075c3d6fadd17 electron32.zip https://github.com/electron/electron/releases/download/v33.2.0/electron-v33.2.0-win32-ia32.zip
+50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a git.zip https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip
 "
 
 if [ "$1" = fetch ]; then
@@ -97,7 +98,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go dotnet pwsh gui electron winring0 vigem vcredist hidhide}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 vigem vcredist hidhide}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -138,6 +139,13 @@ for t in ${*:-7z sqlite rg python node go dotnet pwsh gui electron winring0 vige
 		check "Go 1.23 compiles" "" ./go/go/bin/go.exe build -o t.exe main.go
 		chmod +x t.exe
 		check "Go 1.23 program" "0 failures" ./t.exe
+		;;
+	git)
+		# with a shell that needs Cygwin's fork()
+		unpack git
+		cp "$here/check.sh" .
+		check "Git 2.47 and its shell" ": 0 failures" env WINEPATH="$(win "$work/git/cmd");$(win "$work/git/usr/bin")" \
+			./git/usr/bin/sh.exe check.sh
 		;;
 	dotnet)
 		# .NET Framework, that is wine-mono

@@ -112,6 +112,33 @@ static inline int lsw_port(struct lsw_dev *dev, struct lsw_handle *h)
 	return lsw_import(dev, h, ioctl(dev->fd, LSW_IOC_CREATE_PORT));
 }
 
+static inline int lsw_wait_packet(struct lsw_dev *dev, struct lsw_handle *h)
+{
+	return lsw_import(dev, h, ioctl(dev->fd, LSW_IOC_CREATE_WAIT_PACKET));
+}
+
+/* Returns whether the target was signaled already, or a negative error. */
+static inline int lsw_associate(struct lsw_handle *packet, struct lsw_handle *port,
+				struct lsw_handle *target, uint64_t key, uint64_t value)
+{
+	struct lsw_associate_args args = {
+		.packet = { .key = key, .value = value },
+		.port = port->fd, .target = target->fd,
+	};
+
+	if (ioctl(packet->fd, LSW_IOC_WAIT_PACKET_ASSOCIATE, &args) < 0)
+		return -errno;
+	return args.signaled;
+}
+
+/* Returns LSW_CANCEL_* or a negative error. */
+static inline int lsw_cancel(struct lsw_handle *packet, int remove)
+{
+	uint32_t arg = remove;
+
+	return ioctl(packet->fd, LSW_IOC_WAIT_PACKET_CANCEL, &arg) < 0 ? -errno : (int)arg;
+}
+
 static inline int lsw_set_event(struct lsw_handle *h)
 {
 	uint32_t prev;

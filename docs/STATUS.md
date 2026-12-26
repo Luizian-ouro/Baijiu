@@ -13,6 +13,8 @@ without a graphics card and without hardware virtualization, so:
 | Raw NT system calls | works | 6.8, 7.0 |
 | Running `.exe` and `.dll` files directly | works | 6.8, 7.0 |
 | Win32 programs, 32-bit and 64-bit | works | own tests; Wine's conformance tests for ntdll and part of kernel32, see below |
+| Wait completion packets | work | own tests on 6.8, 7.0 and 7.4; without the module as well |
+| Touch and pen input | the functions exist and touch events of X11 arrive as pointer messages; the size of a contact is unknown, and there are no data from pens (pressure, tilt) | Wine's tests, **not with a touch screen** |
 | Direct3D 11 | works | own test, 6.8, 7.0 |
 | Direct3D 12 | works | own test, 7.0. QEMU 8.2 executes an AVX2 instruction of lavapipe wrongly and the test crashes, with or without LSW, unless AVX2 is switched off |
 | Direct3D 8, 9, 10 | works | own tests, 7.0 |
@@ -31,10 +33,29 @@ without a graphics card and without hardware virtualization, so:
 
 With the module, on Linux 7.0: 7-Zip (32-bit and 64-bit), SQLite, ripgrep, Python 3.8
 (32-bit) and 3.12, Node.js 22, Go 1.23, NuGet (.NET Framework, on Wine's Mono),
-PowerShell 7.4 (.NET 8), PuTTY, Notepad++, and Electron 33 (Chromium 130, 32-bit and 64-bit) with a page
-that uses WebGL. LibreHardwareMonitor starts and shows its
+PowerShell 7.4 (.NET 8), PuTTY, Notepad++, Git 2.47 for Windows with its shell (MSYS2, a relative of
+Cygwin), and Electron 33 (Chromium 130, 32-bit and 64-bit) with a page that uses WebGL. LibreHardwareMonitor starts and shows its
 window; whether it shows the right values can only be seen on a real machine, because the
 virtual one has no sensors.
+
+Without the module, and only as far as their first windows unless something else is said, more programs have
+been run on the machine that LSW is developed on:
+
+* Office and tools: Firefox 128 ESR (including an update of itself), Visual Studio Code 1.96, KeePassXC,
+  WinMerge, Everything, NotepadNext, CMake 3.31, ILSpy, ShareX, ScreenToGif, Git Bash, Git GUI and gitk,
+  MSYS2's terminal, Java 21 (`-version`), the Image Resizer of PowerToys 0.87 (.NET 9, WPF).
+* Media and graphics: VLC, OBS Studio 31, Audacity, GIMP 2.10 (installed with its setup program), Krita 5.2,
+  Inkscape 1.4, Blender 4.2.
+* Games and emulators: Luanti 5.10, OpenTTD 14.1, ScummVM 2.9, OpenMW 0.48 (launcher and editor), DuckStation,
+  Cemu 2.5, Dolphin 2412, PCSX2, PPSSPP (32-bit and 64-bit), RetroArch 1.19, xemu, Playnite, Heroic 2.15,
+  Prism Launcher, the first page of Steam's setup program. OpenRCT2 gets as far as asking for the data of
+  the game. xemu needs a sound device.
+
+These don't work:
+
+* Windows Terminal, and everything else that is built on the XAML of Windows itself (`Windows.UI.Xaml`:
+  UWP and WinUI 2). Wine doesn't have it, and it can't be installed.
+* PowerToys as a whole: its main program ends right after it has started, FancyZones crashes.
 
 3D programs, without the module and with the software renderer: the examples of Dear ImGui for Direct3D 9
 and 11 (32-bit), a project in Godot 4.5.1 with its Direct3D 12 renderer, which presents through DirectComposition
@@ -75,6 +96,11 @@ With a filter on every file operation (Microsoft's minispy and swapBuffers for 6
 passThrough for 32-bit), `ntdll:file`, `ntdll:directory` and `kernel32:file` have no failures that
 they don't have without one. The same is true for `ntdll:reg` and `advapi32:registry` with two
 registry callbacks.
+
+Later changes to Wine were compared without the module. `advapi32:security` has the same 24 failures with and
+without them, `ntdll:file` 6, `iphlpapi` 66, `dxgi:dxgi` 34. `user32:input` went from 4 failures to none,
+`win32u:win32u` (x86-64) from 5 to none. Because the fonts of Windows are replaced by others, `gdi32:font` has 370
+failures and `gdiplus:font` 4. `mfplat:mfplat` crashes with this version of Wine, with or without LSW.
 
 The tests for the device tree in `cfgmgr32:cfgmgr32` are new and have not been run on Windows.
 

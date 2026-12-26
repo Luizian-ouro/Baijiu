@@ -74,6 +74,7 @@ struct ntsync_wait_args {
 #define LSW_FEAT_PORTS		(1u << 1)	/* I/O completion ports */
 #define LSW_FEAT_SIGNAL_WAIT	(1u << 2)	/* one-call SignalObjectAndWait */
 #define LSW_FEAT_SYSCALL	(1u << 3)	/* signal-free raw NT syscalls */
+#define LSW_FEAT_WAIT_PACKETS	(1u << 4)	/* waits that end in a port */
 
 struct lsw_version_args {
 	__u32 abi;
@@ -86,6 +87,7 @@ enum lsw_obj_type {
 	LSW_OBJ_MUTEX	= 2,
 	LSW_OBJ_EVENT	= 3,
 	LSW_OBJ_PORT	= 4,
+	LSW_OBJ_WAIT_PACKET = 5,
 };
 
 /*
@@ -164,6 +166,28 @@ struct lsw_port_remove_args {
 };
 
 /*
+ * A wait completion packet waits for one object in place of a thread: once the
+ * object is signaled the wait is satisfied, with the usual effect on the
+ * object, and a packet is queued to a port.  From then on until that has been
+ * removed from the port the wait packet cannot be used again (-EBUSY).
+ * Mutexes need a thread to own them and are refused (-EOPNOTSUPP).  Closing a
+ * wait packet cancels everything.
+ */
+struct lsw_associate_args {
+	struct lsw_packet packet;	/* what to queue */
+	__u32 port;			/* fd */
+	__u32 target;			/* fd */
+	__u32 signaled;			/* out: the target was signaled already */
+	__u32 pad;
+};
+
+/* LSW_IOC_WAIT_PACKET_CANCEL takes a boolean, whether to take back a packet
+ * that is in the port already, and returns one of these in its place. */
+#define LSW_CANCEL_DONE		0
+#define LSW_CANCEL_PENDING	1	/* signaled and not removed from the port */
+#define LSW_CANCEL_NOT_IN_USE	2
+
+/*
  * Signal-free raw NT system calls (LSW_FEAT_SYSCALL).
  *
  * Windows code that contains a bare "syscall" instruction must not reach the
@@ -194,11 +218,14 @@ struct lsw_syscall_desc {
 #define LSW_IOC_VERSION		_IOR (LSW_IOC_MAGIC, 0x00, struct lsw_version_args)
 #define LSW_IOC_WAIT		_IOWR(LSW_IOC_MAGIC, 0x01, struct lsw_wait_args)
 #define LSW_IOC_CREATE_PORT	_IO  (LSW_IOC_MAGIC, 0x02)
+#define LSW_IOC_CREATE_WAIT_PACKET	_IO  (LSW_IOC_MAGIC, 0x03)
 
 #define LSW_IOC_OBJ_INFO	_IOR (LSW_IOC_MAGIC, 0x20, struct lsw_obj_info)
 #define LSW_IOC_PORT_POST	_IOW (LSW_IOC_MAGIC, 0x21, struct lsw_packet)
 #define LSW_IOC_PORT_REMOVE	_IOWR(LSW_IOC_MAGIC, 0x22, struct lsw_port_remove_args)
 #define LSW_IOC_PORT_QUERY	_IOR (LSW_IOC_MAGIC, 0x23, __u32)
 #define LSW_IOC_PORT_SHUTDOWN	_IO  (LSW_IOC_MAGIC, 0x24)
+#define LSW_IOC_WAIT_PACKET_ASSOCIATE	_IOWR(LSW_IOC_MAGIC, 0x25, struct lsw_associate_args)
+#define LSW_IOC_WAIT_PACKET_CANCEL	_IOWR(LSW_IOC_MAGIC, 0x26, __u32)
 
 #endif /* _UAPI_LSW_H */

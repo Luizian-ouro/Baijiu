@@ -198,6 +198,171 @@ static void test_threadpool(void)
 	CloseHandle(e);
 }
 
+/* Wait completion packets: undocumented for long, but every Go program and WinUI use them. */
+static NTSTATUS (WINAPI *create_packet)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *);
+static NTSTATUS (WINAPI *associate)(HANDLE, HANDLE, HANDLE, void *, void *, NTSTATUS, ULONG_PTR, BOOLEAN *);
+static NTSTATUS (WINAPI *cancel)(HANDLE, BOOLEAN);
+
+#define ST_PENDING	((NTSTATUS)0x00000103)
+#define ST_CANCELLED	((NTSTATUS)0xc0000120)
+#define ST_HANDLE	((NTSTATUS)0xc0000008)
+#define ST_MISMATCH	((NTSTATUS)0xc0000024)
+#define ST_PARAM_1	((NTSTATUS)0xc00000ef)
+#define ST_PARAM_3	((NTSTATUS)0xc00000f1)
+
+/* Takes one packet off the port; returns its key, or 0 if there is none in time. */
+static ULONG_PTR next_key(HANDLE port, DWORD timeout)
+{
+	OVERLAPPED_ENTRY e;
+	ULONG got;
+
+	return GetQueuedCompletionStatusEx(port, &e, 1, &got, timeout, FALSE) ? e.lpCompletionKey : 0;
+}
+
+static DWORD WINAPI set_later(void *arg)
+{
+	Sleep(100);
+	return SetEvent(arg);
+}
+
+static void test_wait_packets(void)
+{
+	HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+	HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL), manual = CreateEventW(NULL, TRUE, TRUE, NULL);
+	HANDLE mutex = CreateMutexW(NULL, FALSE, NULL), sem = CreateSemaphoreW(NULL, 0, 10, NULL);
+	HANDLE packet = NULL, other = NULL, thread, timer, file;
+	HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+	OVERLAPPED_ENTRY e;
+	LARGE_INTEGER due;
+	NTSTATUS status;
+	BOOLEAN signaled;
+	double start;
+	ULONG got;
+	int i;
+
+	create_packet = (void *)GetProcAddress(ntdll, "NtCreateWaitCompletionPacket");
+	associate = (void *)GetProcAddress(ntdll, "NtAssociateWaitCompletionPacket");
+	cancel = (void *)GetProcAddress(ntdll, "NtCancelWaitCompletionPacket");
+	CHECK(create_packet && associate && cancel);
+	if (!create_packet || !associate || !cancel)
+		return;
+
+	status = create_packet(&packet, GENERIC_ALL, NULL);
+	CHECK(!status && packet, "%lx", status);
+	status = create_packet(&other, MAXIMUM_ALLOWED, NULL);
+	CHECK(!status && other, "%lx", status);
+	CHECK(cancel(packet, FALSE) == ST_CANCELLED);
+	CHECK(cancel(packet, TRUE) == ST_CANCELLED);
+
+	/* wrong objects */
+	CHECK(associate((HANDLE)0xdeadbee0, port, event, NULL, NULL, 0, 0, NULL) == ST_HANDLE);
+	CHECK(associate(packet, (HANDLE)0xdeadbee0, event, NULL, NULL, 0, 0, NULL) == ST_HANDLE);
+	CHECK(associate(packet, port, (HANDLE)0xdeadbee0, NULL, NULL, 0, 0, NULL) == ST_HANDLE);
+	CHECK(associate(event, port, event, NULL, NULL, 0, 0, NULL) == ST_MISMATCH);
+	CHECK(associate(packet, event, event, NULL, NULL, 0, 0, NULL) == ST_MISMATCH);
+	status = associate(packet, port, mutex, NULL, NULL, 0, 0, NULL);
+	CHECK(status == ST_PARAM_3, "%lx", status);
+	CHECK(cancel(event, FALSE) == ST_MISMATCH);
+
+	/* signaled later */
+	signaled = 0xcc;
+	status = associate(packet, port, event, (void *)1, (void *)2, 0xc0000001, 77, &signaled);
+	CHECK(!status && signaled == FALSE, "%lx %d", status, signaled);
+	CHECK(associate(packet, port, event, (void *)1, (void *)2, 0, 0, NULL) == ST_PARAM_1);
+	CHECK(!next_key(port, 20));
+	SetEvent(event);
+	memset(&e, 0xcc, sizeof(e));
+	CHECK(GetQueuedCompletionStatusEx(port, &e, 1, &got, 5000, FALSE) && got == 1);
+	CHECK(e.lpCompletionKey == 1 && e.lpOverlapped == (void *)2 && e.dwNumberOfBytesTransferred == 77 &&
+	      (ULONG)e.Internal == 0xc0000001);
+	CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+	CHECK(cancel(packet, TRUE) == ST_CANCELLED);
+
+	/* signaled already */
+	SetEvent(event);
+	status = associate(packet, port, event, (void *)3, NULL, 0, 0, &signaled);
+	CHECK(!status && signaled == TRUE, "%lx %d", status, signaled);
+	CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+	CHECK(associate(packet, port, event, (void *)3, NULL, 0, 0, NULL) == ST_PARAM_1);
+	CHECK(cancel(packet, FALSE) == ST_PENDING);
+	CHECK(next_key(port, 5000) == 3);
+
+	/* take it back from the port, and only that one */
+	CHECK(!associate(packet, port, manual, (void *)4, NULL, 0, 0, NULL));
+	CHECK(!associate(other, port, manual, (void *)5, NULL, 0, 0, NULL));
+	CHECK(!cancel(packet, TRUE));
+	CHECK(next_key(port, 5000) == 5);
+	CHECK(!next_key(port, 0));
+	CHECK(WaitForSingleObject(port, 0) == WAIT_TIMEOUT);
+
+	/* stop waiting */
+	CHECK(!associate(packet, port, sem, (void *)6, NULL, 0, 0, NULL));
+	CHECK(!associate(other, port, sem, (void *)7, NULL, 0, 0, NULL));
+	CHECK(!cancel(packet, FALSE));
+	ReleaseSemaphore(sem, 2, NULL);
+	CHECK(next_key(port, 5000) == 7);
+	CHECK(!next_key(port, 20));
+	CHECK(WaitForSingleObject(sem, 0) == WAIT_OBJECT_0);
+	CHECK(WaitForSingleObject(sem, 0) == WAIT_TIMEOUT);
+
+	/* a thread is blocked on the port when it happens */
+	thread = CreateThread(NULL, 0, set_later, event, 0, NULL);
+	CHECK(!associate(packet, port, event, (void *)8, NULL, 0, 0, NULL));
+	CHECK(next_key(port, 10000) == 8);
+	/* threads and processes are fine as well */
+	CHECK(!associate(packet, port, thread, (void *)9, NULL, 0, 0, NULL));
+	CHECK(next_key(port, 10000) == 9);
+	CloseHandle(thread);
+
+	/* timers */
+	timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	CHECK(timer != NULL);
+	for (i = 0; i < 20; i++) {
+		due.QuadPart = -20000;
+		start = seconds();
+		CHECK(SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE));
+		CHECK(!associate(packet, port, timer, (void *)10, NULL, 0, 0, NULL));
+		CHECK(next_key(port, 10000) == 10);
+		CHECK(seconds() - start > 0.0015, "%f", seconds() - start);
+	}
+	due.QuadPart = -100000000;
+	CHECK(SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE));
+	CHECK(!associate(packet, port, timer, (void *)11, NULL, 0, 0, &signaled) && !signaled);
+	CHECK(!cancel(packet, TRUE));
+	CloseHandle(timer);
+
+	/* the target may be closed */
+	thread = CreateThread(NULL, 0, set_later, event, 0, NULL);
+	DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &file, 0, FALSE, DUPLICATE_SAME_ACCESS);
+	CHECK(!associate(packet, port, file, (void *)12, NULL, 0, 0, NULL));
+	CloseHandle(file);
+	CHECK(next_key(port, 10000) == 12);
+	WaitForSingleObject(thread, INFINITE);
+	CloseHandle(thread);
+
+	/* closing a packet cancels it, wherever it is */
+	CHECK(!associate(packet, port, manual, (void *)13, NULL, 0, 0, NULL));
+	CloseHandle(packet);
+	CHECK(!next_key(port, 0));
+	CHECK(cancel(packet, TRUE) == ST_HANDLE);
+	CHECK(!create_packet(&packet, GENERIC_ALL, NULL));
+	CHECK(!associate(packet, port, event, (void *)14, NULL, 0, 0, NULL));
+	SetEvent(event);
+	CHECK(next_key(port, 5000) == 14);
+
+	/* and closing the port does no harm */
+	CHECK(!associate(packet, port, event, (void *)15, NULL, 0, 0, NULL));
+	CHECK(!associate(other, port, manual, (void *)16, NULL, 0, 0, NULL));
+	CloseHandle(port);
+	SetEvent(event);
+	CloseHandle(packet);
+	CloseHandle(other);
+	CloseHandle(event);
+	CloseHandle(manual);
+	CloseHandle(mutex);
+	CloseHandle(sem);
+}
+
 int main(void)
 {
 	RUN(test_basic);
@@ -206,5 +371,6 @@ int main(void)
 	RUN(test_apc);
 	RUN(test_close);
 	RUN(test_threadpool);
+	RUN(test_wait_packets);
 	return finish("iocp");
 }

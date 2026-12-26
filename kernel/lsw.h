@@ -40,8 +40,11 @@ struct lsw_inst {
 	struct page **arena;		/* LSW_ARENA_PAGES entries */
 };
 
+struct lsw_wpkt;
+
 struct lsw_msg {
 	struct list_head node;
+	struct lsw_wpkt *wpkt;		/* the wait packet it belongs to, if any */
 	struct lsw_packet pkt;
 };
 
@@ -71,6 +74,7 @@ struct lsw_obj {
 	struct file *file;
 	u32 slot;
 	struct list_head msgs;		/* port */
+	struct lsw_wpkt *wpkt;		/* wait packet */
 	atomic64_t private_state;
 };
 
@@ -87,6 +91,7 @@ long lsw_create_sem(struct lsw_inst *inst, void __user *argp);
 long lsw_create_mutex(struct lsw_inst *inst, void __user *argp);
 long lsw_create_event(struct lsw_inst *inst, void __user *argp);
 long lsw_create_port(struct lsw_inst *inst);
+long lsw_create_wait_packet(struct lsw_inst *inst);
 long lsw_ntsync_wait(struct lsw_inst *inst, void __user *argp, bool all);
 long lsw_wait(struct lsw_inst *inst, void __user *argp);
 
