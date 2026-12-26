@@ -306,3 +306,10 @@ newer version than Proton has.
   and `dcomp.dll` tells `win32u` where the contents of that window belong. Surfaces of
   DirectComposition are textures that `dcomp.dll` copies to such a swap chain with each commit.
 * The interfaces that WinUI 3 programs ask the device for, whose compositor comes with the program.
+
+That compositor also puts its shaders together at run time, from functions of a compiled library.
+`d3dcompiler_47.dll` does this now: every call of a function in the graph gets registers of its own,
+the resources get the slots that the program asked for, and the inputs and outputs are placed as
+Microsoft's linker places them, because the two shaders of a pipeline are linked one by one and
+have to agree. For the 230 functions in the two libraries of that compositor the signatures were
+the same as Microsoft's, and so were the pixels drawn with them (up to rounding).

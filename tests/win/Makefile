@@ -110,6 +110,7 @@ $(WDFDRIVERS:%=$(O)/%64.sys): $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
 	$(CC64) $(CFLAGS) $(WDFFLAGS)WdfDriverEntry -isystem /usr/x86_64-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,x86_64)
 
 $(foreach a,32 64,$(O)/d3d8$(a).exe $(O)/d3d9$(a).exe): d3dtest.h
+$(O)/d3d1132.exe $(O)/d3d1164.exe: linklib.h
 $(foreach a,32 64,$(O)/wdf$(a).exe $(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): testwdf.h
 $(foreach a,32 64,$(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): wdfpnp.h
 

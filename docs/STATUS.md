@@ -60,10 +60,9 @@ These don't work:
 
 * Windows Terminal, and everything else that is built on the XAML of Windows itself (`Windows.UI.Xaml`:
   UWP and WinUI 2). Wine doesn't have it, and it can't be installed.
-* Programs with WinUI 3, which bring their own XAML and compositor along. They start, but their windows
-  stay white, because their shaders are linked at run time and LSW's `d3dcompiler_47.dll` can't do that yet.
-  With Microsoft's `d3dcompiler_47.dll` the hosts file editor of PowerToys 0.87 draws its dialogs, buttons
-  and texts; the background of the window stays black, and mouse and keyboard have not been tried.
+* Programs with WinUI 3, which bring their own XAML and compositor along, are only half there. The hosts
+  file editor of PowerToys 0.87 draws its dialogs, buttons and texts, but the background of the window
+  stays black, icons are empty boxes, and mouse and keyboard have not been tried.
 * PowerToys as a whole: its main program ends right after it has started, FancyZones crashes.
 
 3D programs, without the module and with the software renderer: the examples of Dear ImGui for Direct3D 9
