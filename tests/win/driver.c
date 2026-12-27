@@ -7,6 +7,7 @@
  *	driver.exe --hardware off|sensors|full
  */
 #include "wintest.h"
+#include <stddef.h>
 #include <winioctl.h>
 #include <winsvc.h>
 #include <sddl.h>
@@ -77,6 +78,7 @@ static void test_self(void)
 
 static void test_requests(void)
 {
+	struct buffers buffers;
 	struct pointers ptrs;
 	ULONG number = 41, answer = 0, i;
 	UCHAR buf[10000];
@@ -123,6 +125,13 @@ static void test_requests(void)
 	CloseHandle(ov.hEvent);
 	CloseHandle(dev);
 	dev = save;
+
+	/* the system buffer is another one */
+	memset(&buffers, 0, sizeof(buffers));
+	CHECK(ioctl(IOCTL_USER_BUFFER, NULL, 0, &buffers, sizeof(buffers), &n) && n == offsetof(struct buffers, direct));
+	CHECK(buffers.user == (ULONG_PTR)&buffers, "%#llx instead of %p", buffers.user, &buffers);
+	CHECK(buffers.system && buffers.system != buffers.user);
+	CHECK(buffers.direct == 0x12345678, "%#lx", buffers.direct);
 
 	CHECK(!ioctl(TESTDRV_CTL(100, METHOD_BUFFERED), NULL, 0, NULL, 0, NULL) &&
 	      GetLastError() == ERROR_INVALID_FUNCTION);

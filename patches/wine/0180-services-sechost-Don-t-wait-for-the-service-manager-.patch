@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 06:10:31 +0000
+Subject: [PATCH] services, sechost: Don't wait for the service manager in
+ normal programs.
+
+Many programs are both: they call StartServiceCtrlDispatcher() to find out
+whether they have been started as a service, and expect
+ERROR_FAILED_SERVICE_CONTROLLER_CONNECT at once if not. We waited for a
+pipe for 30 seconds if any other service was starting at the moment.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/sechost/service.c       | 48 +++++++++++++++++++++++++++---------
+ programs/services/services.c | 24 ++++++++++++++++--
+ programs/services/services.h |  1 +
+ 3 files changed, 60 insertions(+), 13 deletions(-)
+
+diff --git a/dlls/sechost/service.c b/dlls/sechost/service.c
+index 29a2319..20fcf46 100644
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -1624,22 +1624,48 @@ static WCHAR *service_get_pipe_name(void)
+     return name;
+ }
+ 
++/* Does the service manager wait for this process, or for one that has started it? Many programs call
++ * StartServiceCtrlDispatcher to find out if they run as a service, they must not get the pipe of another one. */
++static BOOL is_service_process(void)
++{
++    ULONG_PTR pid = GetCurrentProcessId();
++    HANDLE process, event;
++    unsigned int i;
++
++    for (i = 0; i < 4 && pid; i++)
++    {
++        PROCESS_BASIC_INFORMATION info;
++        WCHAR name[64];
++        NTSTATUS status;
++
++        swprintf( name, ARRAY_SIZE(name), L"Global\\__wine_service_process_%Ix", pid );
++        if ((event = OpenEventW( SYNCHRONIZE, FALSE, name )))
++        {
++            CloseHandle( event );
++            return TRUE;
++        }
++        if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid ))) break;
++        status = NtQueryInformationProcess( process, ProcessBasicInformation, &info, sizeof(info), NULL );
++        CloseHandle( process );
++        if (status) break;
++        pid = info.InheritedFromUniqueProcessId;
++    }
++    return FALSE;
++}
++
+ static HANDLE service_open_pipe(void)
+ {
+-    WCHAR *pipe_name = service_get_pipe_name();
+-    HANDLE handle = INVALID_HANDLE_VALUE;
++    WCHAR *pipe_name;
++    HANDLE handle;
+ 
+-    do
++    if (!is_service_process())
+     {
+-        handle = CreateFileW( pipe_name, GENERIC_READ|GENERIC_WRITE,
+-                              0, NULL, OPEN_ALWAYS, 0, NULL );
+-        if (handle != INVALID_HANDLE_VALUE)
+-            break;
+-        if (GetLastError() != ERROR_PIPE_BUSY)
+-            break;
+-    } while (WaitNamedPipeW( pipe_name, NMPWAIT_USE_DEFAULT_WAIT ));
++        SetLastError( ERROR_ACCESS_DENIED );
++        return INVALID_HANDLE_VALUE;
++    }
++    pipe_name = service_get_pipe_name();
++    handle = CreateFileW( pipe_name, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, 0, NULL );
+     free(pipe_name);
+-
+     return handle;
+ }
+ 
+diff --git a/programs/services/services.c b/programs/services/services.c
+index 048e8b5..68c1408 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -88,6 +88,7 @@ static void free_process_entry(struct process_entry *entry)
+     CloseHandle(entry->control_mutex);
+     CloseHandle(entry->control_pipe);
+     CloseHandle(entry->overlapped_event);
++    if (entry->connect_event) CloseHandle(entry->connect_event);
+     free(entry);
+ }
+ 
+@@ -1042,6 +1043,7 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
+     PROCESS_INFORMATION pi;
+     STARTUPINFOW si;
+     BOOL is_wow64 = FALSE;
++    WCHAR event_name[64];
+     HANDLE token;
+     WCHAR *path;
+     DWORD err;
+@@ -1198,7 +1200,8 @@ found:
+     process->use_count++;
+     service_unlock(service_entry);
+ 
+-    r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
++    r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_SUSPENDED,
++                       environment, NULL, &si, &pi);
+     free(path);
+     if (!r)
+     {
+@@ -1212,6 +1215,12 @@ found:
+ 
+     process->process_id = pi.dwProcessId;
+     process->process = pi.hProcess;
++
++    /* tells StartServiceCtrlDispatcher that this process has been started as a service */
++    swprintf(event_name, ARRAY_SIZE(event_name), L"Global\\__wine_service_process_%lx", pi.dwProcessId);
++    process->connect_event = CreateEventW(NULL, TRUE, FALSE, event_name);
++
++    ResumeThread( pi.hThread );
+     CloseHandle( pi.hThread );
+ 
+     *new_process = process;
+@@ -1235,6 +1244,12 @@ static DWORD service_wait_for_startup(struct service_entry *service, struct proc
+            ERROR_SUCCESS : ERROR_SERVICE_REQUEST_TIMEOUT;
+ }
+ 
++static void close_connect_event(struct process_entry *process)
++{
++    HANDLE event = InterlockedExchangePointer(&process->connect_event, NULL);
++    if (event) CloseHandle(event);
++}
++
+ /******************************************************************************
+  * process_send_start_message
+  */
+@@ -1244,6 +1259,7 @@ static DWORD process_send_start_message(struct process_entry *process, BOOL shar
+     OVERLAPPED overlapped;
+     DWORD i, len, result;
+     WCHAR *str, *p;
++    BOOL ret;
+ 
+     WINE_TRACE("%p %s %p %ld\n", process, wine_dbgstr_w(name), argv, argc);
+ 
+@@ -1257,7 +1273,9 @@ static DWORD process_send_start_message(struct process_entry *process, BOOL shar
+             handles[1] = process->process;
+             if (WaitForMultipleObjects( 2, handles, FALSE, service_pipe_timeout ) != WAIT_OBJECT_0)
+                 CancelIo(process->control_pipe);
+-            if (!GetOverlappedResult(process->control_pipe, &overlapped, &len, FALSE))
++            ret = GetOverlappedResult(process->control_pipe, &overlapped, &len, FALSE);
++            close_connect_event(process);
++            if (!ret)
+             {
+                 WINE_ERR("service %s failed to start\n", wine_dbgstr_w(name));
+                 return ERROR_SERVICE_REQUEST_TIMEOUT;
+@@ -1266,9 +1284,11 @@ static DWORD process_send_start_message(struct process_entry *process, BOOL shar
+         else if (GetLastError() != ERROR_PIPE_CONNECTED)
+         {
+             WINE_ERR("pipe connect failed\n");
++            close_connect_event(process);
+             return ERROR_SERVICE_REQUEST_TIMEOUT;
+         }
+     }
++    close_connect_event(process);
+ 
+     len = lstrlenW(name) + 1;
+     for (i = 0; i < argc; i++)
+diff --git a/programs/services/services.h b/programs/services/services.h
+index 6e5f214..70c6fc5 100644
+--- a/programs/services/services.h
++++ b/programs/services/services.h
+@@ -43,6 +43,7 @@ struct process_entry
+     HANDLE control_mutex;
+     HANDLE control_pipe;
+     HANDLE overlapped_event;
++    HANDLE connect_event;  /* exists as long as we wait for the process */
+ };
+ 
+ struct service_entry
+-- 
+2.43.0
+

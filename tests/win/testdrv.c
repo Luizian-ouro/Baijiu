@@ -440,7 +440,10 @@ static void test_newer_locks(void)
 
 	KeInitializeQueue(&queue, 0);
 	zero.QuadPart = 0;
-	CHECK(pKeRemoveQueueEx(&queue, KernelMode, FALSE, &zero, removed, 4) == STATUS_TIMEOUT);
+	/* the status takes the place of the first entry */
+	removed[0] = NULL;
+	CHECK(pKeRemoveQueueEx(&queue, KernelMode, FALSE, &zero, removed, 4) == 1);
+	CHECK((LONG_PTR)removed[0] == STATUS_TIMEOUT);
 	for (i = 0; i < 3; i++)
 		KeInsertQueue(&queue, &entries[i]);
 	CHECK(pKeRemoveQueueEx(&queue, KernelMode, FALSE, &zero, removed, 2) == 2);
@@ -1021,6 +1024,19 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 		ProbeForRead(from, sizeof(*from), sizeof(*from));
 		ProbeForWrite(to, sizeof(*to), sizeof(*to));
 		*to = *from + 1;
+		status = STATUS_SUCCESS;
+		break;
+	}
+	case IOCTL_USER_BUFFER: {
+		struct buffers *p = buf, *user = irp->UserBuffer;
+
+		if (out < sizeof(*p))
+			break;
+		ProbeForWrite(user, sizeof(*user), 1);
+		user->direct = 0x12345678;
+		p->user = (ULONG_PTR)user;
+		p->system = (ULONG_PTR)p;
+		size = offsetof(struct buffers, direct);
 		status = STATUS_SUCCESS;
 		break;
 	}

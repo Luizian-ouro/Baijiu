@@ -18,6 +18,7 @@
 #define IOCTL_PROCESS_INFO	TESTDRV_CTL(10, METHOD_BUFFERED) /* in: ULONG pid, out: struct process_info */
 #define IOCTL_HARDWARE		TESTDRV_CTL(11, METHOD_BUFFERED) /* in, out: struct hardware */
 #define IOCTL_READ_KEY		TESTDRV_CTL(12, METHOD_BUFFERED) /* in, out: struct key */
+#define IOCTL_USER_BUFFER	TESTDRV_CTL(13, METHOD_BUFFERED) /* out: struct buffers */
 
 struct report {
 	ULONG checks, failures;
@@ -27,6 +28,12 @@ struct report {
 /* reads *in, writes *in + 1 to *out */
 struct pointers {
 	ULONGLONG in, out;
+};
+
+/* writes both addresses of the output, and "direct" to the program's memory */
+struct buffers {
+	ULONGLONG user, system;
+	ULONG direct;
 };
 
 /* every ULONG in [address, address + size) gets "add" added */

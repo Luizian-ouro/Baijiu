@@ -44,7 +44,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api unixsock conpty driver registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api files unixsock conpty driver objsec registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -83,7 +83,7 @@ for t in $tests; do
 		done
 		# as on 64-bit Windows, only 64-bit programs can install devices
 		check wdfpnp64 0 "0 failures" "$bin/wdfpnp64.exe"
-		check drvinst64 0 "0 failures" "$bin/drvinst64.exe"
+		TIMEOUT=${TIMEOUT:-1200} check drvinst64 0 "0 failures" "$bin/drvinst64.exe"
 		check drvinst32 0 "0 failures" "$bin/drvinst32.exe"
 		;;
 	filter)

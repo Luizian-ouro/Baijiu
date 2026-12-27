@@ -39,6 +39,7 @@ without a graphics card and without hardware virtualization, so:
 | Plug and play drivers, installing drivers, `pnputil` | works for virtual devices and USB devices | own bus driver with devices behind it, installed from `.inf` files, an emulated USB device, and ViGEmBus and HidHide with their own installers, on 7.0 |
 | USB devices (WinUSB, libusb), devices with several functions | works, with access to `/dev/bus/usb`; no streams, no power management | own test with an emulated device, 32-bit and 64-bit, and the programs that come with libusb 1.0.27, on 7.0, **not with a real device** |
 | File system filters (minifilters) | work, except for mapped files | own filter, 32-bit and 64-bit, on 7.0; Microsoft's samples (passThrough, minispy, scanner, simrep and others), without the module |
+| File system drivers | WinFsp and Dokan work: drives, folders, network shares, mapped files, programs that are started from there, locks, oplocks, notifications, streams, reparse points, security. File systems that use the cache manager's functions for metadata (pinning), as those for disks do, don't | all of WinFsp's own tests that its test program runs by default, for 2.1, 32-bit and 64-bit, on a drive, in a folder and as a share; an own test of about 1150 checks on the memory file systems of WinFsp 2.1 (C and .NET) and Dokan 2.3.1 and on Dokan's mirror, as a drive, in a folder, as a removable and a network drive and as a share, **so far without the module** |
 | Registry callbacks of drivers | work | own driver, 32-bit and 64-bit, on 7.0; Microsoft's sample (regfltr) except for transactions, without the module |
 | Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine**; PawnIO 2.2 with its installer and signed modules, so far without the module and so without hardware |
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
@@ -136,7 +137,7 @@ The tests for the device tree in `cfgmgr32:cfgmgr32` are new and have not been r
 Drivers and anti-cheat systems that need the real Windows kernel, and drivers that need
 interrupts or DMA; see the README.
 
-These kinds of drivers don't work yet: file systems (Dokan, WinFsp), network filters (WinDivert,
+These kinds of drivers don't work yet: file systems for disks, network filters (WinDivert,
 virtual network adapters), and drivers for the User-Mode Driver Framework (UMDF). The first two
 need large parts of the Windows kernel that Wine doesn't have.
 

@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys)
@@ -61,6 +61,9 @@ buffer_LIBS = -luxtheme -lgdi32
 dwm_LIBS = -ldwmapi -lgdi32
 wic_LIBS = -lwindowscodecs
 usb_LIBS = -lsetupapi -lcfgmgr32 -lwinusb
+objsec_LIBS = -ladvapi32
+files_LIBS = -municode
+fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
 all: $(TARGETS)
 

@@ -220,6 +220,51 @@ What differs from Windows:
 * A program that closes a file doesn't wait for the filters. They hear about it a little later, still
   in the context of the thread that had opened the file.
 
+### File system drivers
+
+Here a driver does own the files. `wineserver` finds out that a name leads to a device of a driver,
+behind a drive letter, a directory, `\\?\Volume{...}` or `\\server\share`, and sends the
+request to the driver process: opening with everything that belongs to it, reading, writing, listing
+directories, information about files and volumes, locks, control codes, notifications, security. There
+is no Unix file behind such a handle, and nothing in `ntdll` tries to find one.
+
+`ntoskrnl.exe` has what a file system expects around it:
+
+* **Volumes.** A device for a disk has a volume parameter block. The first program that opens a file
+  makes the system ask the registered file systems whether they know the disk. Those that only want
+  to ask the disk itself reach its driver.
+* **Worker threads.** Requests of different programs don't wait for each other; a driver may keep as
+  many as it likes. A file that was opened for synchronous access is locked, as on Windows.
+* **Sections and the cache manager.** A program that maps a file, or is started from it, needs memory
+  that Linux can map. The first section of a file gets a temporary file, which is filled with the
+  driver's data; what programs change there is written to the driver when they flush or unmap it. The
+  cache manager's copy functions (`CcCopyRead()` and so on) use the same memory, so that mapped and
+  read data agree. All sections of a file share it, and the driver's locks and callbacks are used in
+  the order that Windows defines.
+* **The run-time library for file systems** (`FsRtl...`): locks, oplocks, notifications, names with
+  wildcards, and the rest that isn't meant for disks.
+* **Shares.** `\Device\Mup` asks the registered network redirectors which of them knows a server and
+  a share, and remembers the answer with the file. A share in the directory `dosdevices/unc` of the
+  prefix comes first.
+* **Links.** A driver can say that a file is somewhere else, with another name or with a reparse
+  point. The search goes on there, on another driver's volume or in a Linux file system.
+
+The mount manager (`mountmgr.sys`) deals with volumes of drivers: it gives them their names and drive
+letters, remembers these by the volume's unique ID, and forgets them when the volume disappears. It
+keeps a list of the directories on which volumes are mounted. The network providers that come with
+file systems (`mpr.dll`) connect drives to shares, which is what `net use` does.
+
+All file system drivers of one kind, 64-bit or 32-bit, share a process, because they share
+`\Device\Mup`.
+
+What differs from Windows:
+
+* All of a file is read when it is mapped for the first time, not page by page.
+* Programs notice changes to a mapped file that another computer makes only when the driver purges the
+  cache.
+* Pinning data in the cache, which file systems for disks do with their metadata, is missing.
+* Shares can only come from the 64-bit or the 32-bit drivers, not from both at the same time.
+
 ### Registry callbacks (`CmRegisterCallbackEx()`)
 
 The registry lives in `wineserver`, which can't call a driver either, so `ntdll` asks here, too: before

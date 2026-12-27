@@ -31,6 +31,9 @@ b5fb3be37f1f0e8d3e717277bf6efb3ecdc28d13fb7c6ecb248a91f417c7141d WinRing0.gz htt
 d260e038a592790fca010ca7e0aacfac8ab65adca3cc5880e8e817438b4c749c pawnio-modules.zip https://github.com/namazso/PawnIO.Modules/releases/download/0.2.3/release_0_2_3.zip
 f4bbbcb82e6258641b887c74bc81c4c5f66e4aa811808dfc304347687b7605f6 hidhide.exe https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe
 cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b vcredist64.exe https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe
+073a70e00f77423e34bed98b86e600def93393ba5822204fac57a29324db9f7a winfsp.msi https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi
+0cfc68791703c80f96c729ebd38b63187de53e19baa1c603a7059d6ea87c5f52 winfsp-tests.zip https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-tests-2.1.25156.zip
+69ff8cb37bfec3a75921c85ffd1c6370b50a9ec4ecef2cf3a009d488dcbf5465 dokan.msi https://github.com/dokan-dev/dokany/releases/download/v2.3.1.1000/Dokan_x64.msi
 0c09f2611660441084ce0df425c51c11e147e6447963c3690f97e0b25c55ed64 vcredist32.exe https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/0C09F2611660441084CE0DF425C51C11E147E6447963C3690F97E0B25C55ED64/VC_redist.x86.exe
 d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.4/LibreHardwareMonitor-net472.zip
 9f2cb12d87761a5e0bbd69960507172223132cbbfc32737dc4ed9803ae971288 electron64.zip https://github.com/electron/electron/releases/download/v33.2.0/electron-v33.2.0-win32-x64.zip
@@ -100,7 +103,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -220,6 +223,56 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		for a in 64 32; do
 			check "HidHide $a-bit" "HidHide hid them" "$top/build/win/vigem$a.exe"
 		done
+		;;
+	winfsp)
+		# a driver for file systems that are programs, with its installer and a file system in memory
+		unpack winfsp-tests
+		cp "$apps/winfsp.msi" .
+		bin='C:\Program Files (x86)\WinFsp\bin'
+		check "WinFsp installer" "" "$top/build/tools/lsw" msiexec /i "$(win "$work/winfsp.msi")" /qn INSTALLLEVEL=1000
+		"$top/build/tools/lsw" cmd /c "$bin\memfs-x64.exe" -i -m X: > /dev/null 2>&1 < /dev/null &
+		for ((i = 0; i < 120; i++)); do
+			"$top/build/tools/lsw" cmd /c 'if not exist X:\ exit 1' > /dev/null 2>&1 < /dev/null && break
+			sleep 1
+		done
+		for a in 64 32; do
+			check "WinFsp drive $a-bit" ", 0 failures" "$top/build/win/fsdrive$a.exe" X:
+		done
+		# its service starts the file system for the share
+		check "WinFsp network drive" "is now connected" "$top/build/tools/lsw" net use Y: '\\memfs64\test'
+		check "WinFsp network drive's name" '\\memfs64\test' "$top/build/tools/lsw" net use
+		for d in Y: '\\memfs64\test'; do
+			check "WinFsp share as $d" ", 0 failures" "$top/build/win/fsdrive64.exe" "$d"
+		done
+		check "WinFsp network drive disconnected" "deleted" "$top/build/tools/lsw" net use Y: /delete
+		"$top/build/tools/lsw" cmd /c copy "$bin\winfsp-x*.dll" winfsp-tests > /dev/null 2>&1 < /dev/null
+		for a in 64 32; do
+			check "WinFsp's own tests $a-bit" "COMPLETE" "./winfsp-tests/winfsp-tests-x${a/32/86}.exe"
+		done
+		"$top/build/tools/lsw" kill
+		;;
+	dokan)
+		# the other widespread one: a file system in memory, one that shows a directory, and a network drive
+		cp "$apps/dokan.msi" .
+		check "Dokan installer" "" "$top/build/tools/lsw" msiexec /i "$(win "$work/dokan.msi")" /qn INSTALLLEVEL=1000
+		drive=${LSW_PREFIX:-$HOME/.local/share/lsw/prefix}/drive_c
+		dokan=$(echo "$drive/Program Files/Dokan/"DokanLibrary-*)
+		mkdir -p "$drive/mirrored"
+		for a in 64 32; do
+			dir="$dokan$([ $a = 32 ] && echo /x86)/sample"
+			for args in "memfs/memfs /l X:" "memfs/memfs /l X: /n \\myfs\\fs1" "mirror/mirror /r C:\\mirrored /l X:"; do
+				set -- $args
+				"$dir/$1.exe" "${@:2}" > /dev/null 2>&1 < /dev/null &
+				for ((i = 0; i < 120; i++)); do
+					"$top/build/tools/lsw" cmd /c 'if not exist X:\ exit 1' > /dev/null 2>&1 < /dev/null && break
+					sleep 1
+				done
+				check "Dokan $a-bit $args" ", 0 failures" "$top/build/win/fsdrive$a.exe" X:
+				"$dokan/dokanctl.exe" /u X: > /dev/null 2>&1 < /dev/null
+				sleep 2
+			done
+		done
+		"$top/build/tools/lsw" kill
 		;;
 	electron)
 		desktop
