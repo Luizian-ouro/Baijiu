@@ -26,6 +26,8 @@ without a graphics card and without hardware virtualization, so:
 | Direct3D 8, 9, 10 | works | own tests, 7.0 |
 | DirectComposition | swap chains and surfaces that a program moves, scales, clips and stacks in its windows. From `Windows.UI.Composition`: plain colours, brushes with drawn surfaces and swap chains, inset clips, and compositors that the program commits itself. Translucent contents are mixed with what is behind them if that is a single colour, and not at all for Direct3D 12. Windows without contents of their own are transparent where nothing is shown, and only there clips have round corners. Visuals can send the mouse to another window. No rotation, effects or animations over time | own test, 32-bit and 64-bit, on 7.0, with the X11 driver; surfaces only without the module. With Wayland one visual should work, **not tested** |
 | Pictures (WIC) | conversion between all pixel formats with colours, from 1 bit to floating point and CMYK, with palettes and dithering; colour transforms with ICC profiles. Scaling with all interpolation modes; which cubic curve Windows uses isn't documented. Formats with unnamed channels or YCbCr are not converted | own test, 32-bit and 64-bit, without the module; Wine's tests for the codecs |
+| Property system (`propsys.dll`) | values and their conversions, memory stores, the serialized format, property changes, and descriptions of the properties that Windows documents. Schemas that programs register are ignored | own test, 32-bit and 64-bit, without the module; Wine's tests |
+| List views (common controls 6) | groups in all views, with headers, footers, links, collapsing and the keyboard; the tile view. Missing: groups in lists whose items belong to the program (`LVS_OWNERDATA`), insertion marks, work areas | own test, 32-bit and 64-bit, without the module; Wine's tests |
 | Buffered painting (uxtheme) | buffers of all formats with alpha, blending and excluded parts; animations between two states | own test, 32-bit and 64-bit, without the module |
 | Window frames (`dwmapi.dll`) | frames that reach into the client area (`DwmExtendFrameIntoClientArea()`), as title bars of programs need them: what is painted with alpha is mixed with the frame, and the system draws the caption buttons and reacts to them. Light, dark and chosen colours. The frame doesn't show through Direct3D contents or windows without borders, and there are no thumbnails, no cloaking and no blurred backgrounds | own test, 32-bit and 64-bit, without the module |
 | Direct2D geometries | combinations, outlines, comparisons, areas, lengths, bounds, arcs, strokes (`Widen()`, hit tests, bounds) and groups. Geometry realizations, gradient meshes and ink are missing | own tests, 32-bit and 64-bit, without the module; Wine's tests for Direct2D |
@@ -59,13 +61,14 @@ Without the module, and only as far as their first windows unless something else
 been run on the machine that LSW is developed on:
 
 * Office and tools: Firefox 128 and 153 ESR (including an update of itself), Visual Studio Code 1.96, KeePassXC,
+  KeePass 2, FileZilla 3.68, Transmission 4.0 (installed with its MSI), Ditto, DB Browser for SQLite, WinSCP, CrystalDiskInfo (finds no disks in a container), Telegram, x64dbg, Greenshot,
   WinMerge, Everything, NotepadNext, CMake 3.31, ILSpy, ShareX, ScreenToGif, Git Bash, Git GUI and gitk,
   MSYS2's terminal, WezTerm, Java 21 (`-version`), the Image Resizer of PowerToys 0.87 (.NET 9, WPF),
   System Informer 3.2, WinDirStat 2.2, Rufus 4.6 (its window only), AutoHotkey 2, ImHex 1.36, Flow Launcher 1.19,
   dnSpyEx 6.5, Obsidian 1.7, Mumble 1.5.
 * In a terminal: `cmd`, PowerShell 7.4 with its line editor, the prompts of Python 3.12 and Node.js 22, and the shell, Vim,
   less and nano of Git for Windows, including typing, new window sizes and Ctrl+C.
-* Media and graphics: VLC, OBS Studio 31, Audacity, GIMP 2.10 (installed with its setup program), Krita 5.2,
+* Media and graphics: VLC, mpv, MPC-HC, HandBrakeCLI 1.8 (encodes H.264, HEVC and AV1), OBS Studio 31, Audacity, GIMP 2.10 (installed with its setup program), Krita 5.2,
   Inkscape 1.4, Blender 4.2, paint.net 5.1 (.NET 9; painting, filling and its windows work).
 * Games and emulators: Luanti 5.10, OpenTTD 14.1, ScummVM 2.9, OpenMW 0.48 (launcher and editor), DuckStation,
   Cemu 2.5, Dolphin 2412, PCSX2, PPSSPP (32-bit and 64-bit), RetroArch 1.19, xemu, Playnite, Heroic 2.15,

@@ -230,7 +230,9 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		cp "$apps/winfsp.msi" .
 		bin='C:\Program Files (x86)\WinFsp\bin'
 		check "WinFsp installer" "" "$top/build/tools/lsw" msiexec /i "$(win "$work/winfsp.msi")" /qn INSTALLLEVEL=1000
-		"$top/build/tools/lsw" cmd /c "$bin\memfs-x64.exe" -i -m X: > /dev/null 2>&1 < /dev/null &
+		# (not directly: cmd /c removes the quotes of a path with parentheses if there are arguments)
+		printf '@"%s\\memfs-x64.exe" -i -m X:\r\n' "$bin" > memfs.cmd
+		"$top/build/tools/lsw" cmd /c memfs.cmd > /dev/null 2>&1 < /dev/null &
 		for ((i = 0; i < 120; i++)); do
 			"$top/build/tools/lsw" cmd /c 'if not exist X:\ exit 1' > /dev/null 2>&1 < /dev/null && break
 			sleep 1

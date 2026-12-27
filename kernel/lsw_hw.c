@@ -81,6 +81,7 @@ static bool msr_in(u32 msr, const struct msr_range *ranges, unsigned int count)
 static const struct msr_range sensor_msrs[] = {
 	{ 0x00000010, 0x00000010 },	/* TSC */
 	{ 0x00000017, 0x00000017 },	/* PLATFORM_ID */
+	{ 0x0000002a, 0x0000002a },	/* EBL_CR_POWERON: bus ratio */
 	{ 0x0000008b, 0x0000008b },	/* microcode revision */
 	{ 0x000000cd, 0x000000ce },	/* FSB_FREQ, PLATFORM_INFO */
 	{ 0x000000e7, 0x000000e8 },	/* MPERF, APERF */
@@ -94,6 +95,9 @@ static const struct msr_range sensor_msrs[] = {
 	{ 0x00000610, 0x00000610 },	/* PKG_POWER_LIMIT */
 	{ 0x00000614, 0x00000614 },	/* PKG_POWER_INFO */
 	{ 0x00000620, 0x00000621 },	/* UNCORE_RATIO_LIMIT, UNCORE_PERF_STATUS */
+	{ 0x0000064f, 0x00000650 },	/* PERF_LIMIT_REASONS, SECONDARY_TURBO_RATIO_LIMIT */
+	{ 0x00000690, 0x00000690 },	/* PERF_LIMIT_REASONS of older processors */
+	{ 0x000006b0, 0x000006b1 },	/* the same for graphics and ring */
 	{ 0x00000770, 0x00000777 },	/* HWP */
 	{ 0xc0010015, 0xc0010015 },	/* HWCR */
 	{ 0xc0010061, 0xc0010071 },	/* P-states, COFVID_STATUS */
@@ -122,7 +126,9 @@ static const struct msr_range kernel_msrs[] = {
 	{ 0x00000480, 0x00000493 },	/* VMX */
 	{ 0x00000560, 0x0000058b },	/* processor trace: writes to RAM */
 	{ 0x00000600, 0x00000600 },	/* DS_AREA: likewise */
-	{ 0x00000680, 0x000006ff },	/* last branches, CET, UINTR */
+	{ 0x00000680, 0x0000068f },	/* last branches */
+	{ 0x00000691, 0x000006af },	/* CET */
+	{ 0x000006b2, 0x000006ff },	/* last branches */
 	{ 0x00000800, 0x000008ff },	/* x2APIC */
 	{ 0x00000d90, 0x00000dff },	/* BNDCFGS, XSS, last branches */
 	{ 0x00001200, 0x000015ff },	/* last branches */
