@@ -99,8 +99,8 @@ static void answer_packet(const BYTE *packet, DWORD size)
 		if (sum > 0xff && !++data[23])
 			data[22]++;
 	}
-	pWintunSendPacket(session, data);
 	InterlockedIncrement(&answers);
+	pWintunSendPacket(session, data);
 }
 
 static DWORD WINAPI network_thread(void *arg)

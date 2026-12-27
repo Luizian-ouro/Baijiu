@@ -35,6 +35,13 @@ CONSOLE += gesture
 TARGETS += $(foreach a,32 64,$(O)/gesture$(a).exe)
 endif
 
+# mingw-w64's headers for the Windows Filtering Platform lack the names of layers, conditions and flags
+FWPHDRS = $(addprefix $(O)/include/,fwpmu.h fwpmtypes.h fwptypes.h iketypes.h ipsectypes.h)
+ifneq ($(wildcard $(WINESRC)/include/fwpmtypes.h),)
+CONSOLE += wfp
+TARGETS += $(foreach a,32 64,$(O)/wfp$(a).exe)
+endif
+
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
@@ -69,6 +76,7 @@ tasks_LIBS = -municode -loleaut32 -ladvapi32 -ltaskschd
 tap_LIBS = -liphlpapi -lws2_32 -lole32 -ladvapi32
 wintun_LIBS = -liphlpapi -lws2_32 -lole32
 firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32
+wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32
 swdevice_LIBS = -lsetupapi -lcfgmgr32 -ladvapi32 -luser32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
@@ -127,6 +135,12 @@ $(O)/include/interactioncontext.h: $(WINESRC)/include/interactioncontext.h
 	cp $< $@
 $(O)/gesture32.exe $(O)/gesture64.exe: $(O)/include/interactioncontext.h
 $(O)/gesture32.exe $(O)/gesture64.exe: CFLAGS += -I$(O)/include
+
+$(FWPHDRS): $(O)/include/%.h: $(WINESRC)/include/%.h
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/wfp32.exe $(O)/wfp64.exe: $(FWPHDRS)
+$(O)/wfp32.exe $(O)/wfp64.exe: CFLAGS += -I$(O)/include
 
 # KMDF_VERSION is the minor version whose headers the driver is built with
 KMDF_VERSION ?= 15

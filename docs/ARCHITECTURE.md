@@ -412,8 +412,14 @@ The firewall of Windows is only a list here. Programs can add, change and look u
 many give up when it fails. The rules are in the registry where Windows has them. **Nothing enforces them**, and so the
 firewall says that it is off until a program turns it on. What may come in and go out is up to the firewall of Linux.
 
-What is missing: filter and protocol drivers, drivers for NDIS 5, the Windows Filtering Platform, addresses that an
-adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
+The Windows Filtering Platform, which firewalls and VPN clients use directly (`fwpuclnt.dll`), has its engine in a service
+as on Windows (`dlls/bfe`, the Base Filtering Engine), which starts when the first program needs it. It keeps the
+providers, sublayers, callouts, provider contexts and filters, with sessions, transactions, notifications, access rights and
+the objects that outlive a restart, and it knows the layers of Windows with their fields, so filters are checked and
+weighted as there. **It doesn't filter anything yet.**
+
+What is missing: filter and protocol drivers, drivers for NDIS 5, callouts of drivers for the Windows Filtering Platform,
+addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
 network cards need interrupts and DMA, so their drivers don't work at all.
 
 ### Installing drivers (`setupapi.dll`, `newdev.dll`, `pnputil.exe`)

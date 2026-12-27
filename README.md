@@ -127,8 +127,8 @@ and every Windows program that they run, can then send the traffic of this machi
 can who installs a VPN client. They can't change the interfaces that Linux has itself. Name servers that a VPN
 brings along are used where systemd-resolved is in charge of them.
 
-Rules that programs add to the firewall of Windows are kept and shown, but **not enforced**. Use the
-firewall of Linux.
+Rules that programs add to the firewall of Windows, and filters that they add to the Windows Filtering Platform, are
+kept and shown, but **not enforced**. That includes the "kill switch" of VPN clients. Use the firewall of Linux.
 
 Programs that talk to USB devices themselves, such as tools that flash, configure or debug a
 device with WinUSB or libusb, need access to it. Linux gives it only to root, unless a rule says

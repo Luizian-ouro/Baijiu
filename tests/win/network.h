@@ -56,13 +56,15 @@ static UINT get_address(const char *str, UINT ms)
 	}
 }
 
-/* Sends datagrams, returns how many came back.  The address that they came from goes to own. */
+/* Sends datagrams, returns how many came back.  The address that they came from goes to own.
+ * Few may be late: Wintun 0.14.1 has no memory barrier between the end of a packet and the question
+ * whether the driver sleeps, so it can miss one, until the next one wakes it. */
 static int echo(const char *str, int count, int size, char *own)
 {
 	SOCKADDR_IN addr = { .sin_family = AF_INET, .sin_port = htons(7), .sin_addr.s_addr = inet_addr(str) }, name;
 	SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
 	char data[2000], reply[2000];
-	int i, j, good = 0, len = sizeof(name);
+	int i, j, good = 0, lost = 0, late = 0, len = sizeof(name);
 	DWORD timeout = 3000;
 
 	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char *)&timeout, sizeof(timeout));
@@ -78,11 +80,18 @@ static int echo(const char *str, int count, int size, char *own)
 			data[j] = i + j;
 		if (send(sock, data, size, 0) != size)
 			break;
-		if (recv(sock, reply, sizeof(reply), 0) != size)
-			break;
-		if (!memcmp(data, reply, size))
+		while ((len = recv(sock, reply, sizeof(reply), 0)) == size && memcmp(data, reply, size) && late)
+			late--;	/* the answer to one before */
+		if (len == size && !memcmp(data, reply, size))
 			good++;
+		else if (len != -1 || count < 100 || ++lost > 5)
+			break;
+		else
+			late++;
 	}
+	if (lost)
+		printf("     %d of %d answers came late\n", lost, count);
+	good += lost;
 	closesocket(sock);
 	return good;
 }
