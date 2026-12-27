@@ -1,0 +1,1347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 19:02:19 +0000
+Subject: [PATCH] bfe: Enforce the filters for sockets.
+
+Give the filters of the ALE layers to the wineserver, and report what they
+have blocked to programs that enumerate events or subscribe to them.  The
+engine starts with the session while there are persistent filters.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/bfe/Makefile.in    |   1 +
+ dlls/bfe/enforce.c      | 614 ++++++++++++++++++++++++++++++++++++++++
+ dlls/bfe/engine.c       | 117 ++++++--
+ dlls/bfe/engine.h       |  13 +-
+ dlls/bfe/filter.c       |  79 +++++-
+ dlls/fwpuclnt/client.c  |  37 ++-
+ dlls/fwpuclnt/client.h  |   3 +-
+ dlls/fwpuclnt/codec.c   |  19 +-
+ dlls/fwpuclnt/codec.h   |   8 +
+ dlls/fwpuclnt/objects.c |  34 ++-
+ include/fwpmtypes.h     |   4 +
+ 11 files changed, 877 insertions(+), 52 deletions(-)
+ create mode 100644 dlls/bfe/enforce.c
+
+diff --git a/dlls/bfe/Makefile.in b/dlls/bfe/Makefile.in
+index 76de27e..89739dd 100644
+--- a/dlls/bfe/Makefile.in
++++ b/dlls/bfe/Makefile.in
+@@ -5,6 +5,7 @@ PARENTSRC = ../fwpuclnt
+ SOURCES = \
+ 	bfe_rpc.idl \
+ 	codec.c \
++	enforce.c \
+ 	engine.c \
+ 	filter.c \
+ 	layers.c \
+diff --git a/dlls/bfe/enforce.c b/dlls/bfe/enforce.c
+new file mode 100644
+index 0000000..e7dfbb0
+--- /dev/null
++++ b/dlls/bfe/enforce.c
+@@ -0,0 +1,614 @@
++/*
++ * Applying the filters of the Windows Filtering Platform
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++/* The wineserver decides about what sockets do.  It gets the filters of the layers that it can decide about, in the
++ * order in which they count, and tells us what it has blocked.  Filters of other layers have no effect.
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winsock2.h"
++#include "ws2ipdef.h"
++#include "ifdef.h"
++#include "winsvc.h"
++#include "wine/server.h"
++#include "wine/debug.h"
++#include "wine/list.h"
++#include "engine.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bfe);
++
++#define MAX_EVENTS 1000  /* that programs can enumerate */
++
++static const struct
++{
++    const GUID    *key;
++    unsigned char  layer;
++}
++enforced_layers[] =
++{
++    { &FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4, NET_LAYER_BIND },
++    { &FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6, NET_LAYER_BIND + 1 },
++    { &FWPM_LAYER_ALE_AUTH_LISTEN_V4,         NET_LAYER_LISTEN },
++    { &FWPM_LAYER_ALE_AUTH_LISTEN_V6,         NET_LAYER_LISTEN + 1 },
++    { &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,    NET_LAYER_ACCEPT },
++    { &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,    NET_LAYER_ACCEPT + 1 },
++    { &FWPM_LAYER_ALE_AUTH_CONNECT_V4,        NET_LAYER_CONNECT },
++    { &FWPM_LAYER_ALE_AUTH_CONNECT_V6,        NET_LAYER_CONNECT + 1 },
++};
++
++static const struct
++{
++    const GUID    *key;
++    unsigned char  field;
++    BOOL           luid;   /* the value is a NET_LUID, and the server knows the index */
++}
++fields[] =
++{
++    { &FWPM_CONDITION_ALE_APP_ID,                 NET_FIELD_APP },
++    { &FWPM_CONDITION_ALE_ORIGINAL_APP_ID,        NET_FIELD_APP },
++    { &FWPM_CONDITION_ALE_USER_ID,                NET_FIELD_USER },
++    { &FWPM_CONDITION_IP_PROTOCOL,                NET_FIELD_PROTOCOL },
++    { &FWPM_CONDITION_IP_LOCAL_ADDRESS,           NET_FIELD_LOCAL_ADDR },
++    { &FWPM_CONDITION_IP_LOCAL_ADDRESS_TYPE,      NET_FIELD_LOCAL_ADDR_TYPE },
++    { &FWPM_CONDITION_IP_LOCAL_PORT,              NET_FIELD_LOCAL_PORT },
++    { &FWPM_CONDITION_IP_REMOTE_ADDRESS,          NET_FIELD_REMOTE_ADDR },
++    { &FWPM_CONDITION_IP_DESTINATION_ADDRESS_TYPE, NET_FIELD_REMOTE_ADDR_TYPE },
++    { &FWPM_CONDITION_IP_REMOTE_PORT,             NET_FIELD_REMOTE_PORT },
++    { &FWPM_CONDITION_IP_LOCAL_INTERFACE,         NET_FIELD_INTERFACE, TRUE },
++    { &FWPM_CONDITION_IP_ARRIVAL_INTERFACE,       NET_FIELD_INTERFACE, TRUE },
++    { &FWPM_CONDITION_IP_NEXTHOP_INTERFACE,       NET_FIELD_INTERFACE, TRUE },
++    { &FWPM_CONDITION_INTERFACE_INDEX,            NET_FIELD_INTERFACE },
++    { &FWPM_CONDITION_ARRIVAL_INTERFACE_INDEX,    NET_FIELD_INTERFACE },
++    { &FWPM_CONDITION_NEXTHOP_INTERFACE_INDEX,    NET_FIELD_INTERFACE },
++    { &FWPM_CONDITION_INTERFACE_TYPE,             NET_FIELD_INTERFACE_TYPE },
++    { &FWPM_CONDITION_ARRIVAL_INTERFACE_TYPE,     NET_FIELD_INTERFACE_TYPE },
++    { &FWPM_CONDITION_NEXTHOP_INTERFACE_TYPE,     NET_FIELD_INTERFACE_TYPE },
++    { &FWPM_CONDITION_FLAGS,                      NET_FIELD_FLAGS },
++    { &FWPM_CONDITION_COMPARTMENT_ID,             NET_FIELD_ONE },
++    { &FWPM_CONDITION_ALE_PROMISCUOUS_MODE,       NET_FIELD_ZERO },
++    { &FWPM_CONDITION_TUNNEL_TYPE,                NET_FIELD_ZERO },
++    { &FWPM_CONDITION_ARRIVAL_TUNNEL_TYPE,        NET_FIELD_ZERO },
++    { &FWPM_CONDITION_NEXTHOP_TUNNEL_TYPE,        NET_FIELD_ZERO },
++    { &FWPM_CONDITION_SUB_INTERFACE_INDEX,        NET_FIELD_ZERO },
++    { &FWPM_CONDITION_NEXTHOP_SUB_INTERFACE_INDEX, NET_FIELD_ZERO },
++    { &FWPM_CONDITION_REAUTHORIZE_REASON,         NET_FIELD_ZERO },
++    { &FWPM_CONDITION_ALE_NAP_CONTEXT,            NET_FIELD_ZERO },
++    { &FWPM_CONDITION_INTERFACE_QUARANTINE_EPOCH, NET_FIELD_ZERO },
++};
++
++static HANDLE net_event;       /* the server has blocked something */
++static BOOL have_filters;      /* does the server have any? */
++
++/***********************************************************************
++ *           filters for the server
++ */
++
++struct buffer
++{
++    BYTE        *data;
++    unsigned int size;
++    unsigned int allocated;
++    BOOL         failed;
++};
++
++/* add some data, aligned for the next one */
++static unsigned int append( struct buffer *buffer, const void *data, unsigned int size )
++{
++    unsigned int pos = buffer->size, aligned = (size + 7) & ~7;
++    BYTE *new_data;
++
++    if (buffer->failed) return 0;
++    if (pos + aligned > buffer->allocated)
++    {
++        unsigned int new_size = max( pos + aligned, max( buffer->allocated * 2, 0x10000 ));
++
++        if (!(new_data = realloc( buffer->data, new_size )))
++        {
++            buffer->failed = TRUE;
++            return 0;
++        }
++        buffer->data = new_data;
++        buffer->allocated = new_size;
++    }
++    memset( buffer->data + pos, 0, aligned );
++    memcpy( buffer->data + pos, data, size );
++    buffer->size = pos + aligned;
++    return pos;
++}
++
++static void add_condition( struct buffer *buffer, struct net_condition *condition, const void *data, unsigned int len )
++{
++    condition->len = len;
++    condition->size = (sizeof(*condition) + len + 7) & ~7;
++    append( buffer, condition, sizeof(*condition) );
++    append( buffer, data, len );
++}
++
++/* The server compares names of files.  A device can have several drive letters. */
++static unsigned int add_paths( struct buffer *buffer, struct net_condition *condition, const FWP_BYTE_BLOB *blob )
++{
++    const WCHAR *path = (const WCHAR *)blob->data, *end;
++    unsigned int len = blob->size / sizeof(WCHAR), target_len, count = 0;
++    WCHAR drive[] = L"A:", target[MAX_PATH], *name;
++
++    while (len && !path[len - 1]) len--;
++    end = path + len;
++    if (!(name = malloc( (len + 8) * sizeof(WCHAR) ))) return 0;
++    for (drive[0] = 'A'; drive[0] <= 'Z'; drive[0]++)
++    {
++        if (!QueryDosDeviceW( drive, target, ARRAY_SIZE(target) )) continue;
++        target_len = wcslen( target );
++        if (len <= target_len || wcsnicmp( path, target, target_len ) || path[target_len] != '\\') continue;
++        wcscpy( name, L"\\??\\" );
++        wcscat( name, drive );
++        memcpy( name + 6, path + target_len, (end - path - target_len) * sizeof(WCHAR) );
++        condition->alternative = count > 0 || condition->alternative;
++        add_condition( buffer, condition, name, (6 + len - target_len) * sizeof(WCHAR) );
++        count++;
++    }
++    if (!count && len > 12 && !wcsnicmp( path, L"\\device\\mup\\", 12 ))
++    {
++        wcscpy( name, L"\\??\\UNC\\" );
++        memcpy( name + 8, path + 12, (len - 12) * sizeof(WCHAR) );
++        add_condition( buffer, condition, name, (len - 4) * sizeof(WCHAR) );
++        count++;
++    }
++    if (!count)
++    {
++        add_condition( buffer, condition, path, len * sizeof(WCHAR) );
++        count++;
++    }
++    free( name );
++    return count;
++}
++
++static BOOL add_sd( struct buffer *buffer, struct net_condition *condition, const FWP_BYTE_BLOB *blob )
++{
++    BOOLEAN owner_defaulted, group_defaulted, dacl_defaulted, present = FALSE;
++    SECURITY_DESCRIPTOR_CONTROL control;
++    struct security_descriptor *sd;
++    PSID owner = NULL, group = NULL;
++    ACL *dacl = NULL;
++    ULONG revision;
++    BYTE *ptr;
++
++    if (RtlGetControlSecurityDescriptor( blob->data, &control, &revision ) ||
++        RtlGetOwnerSecurityDescriptor( blob->data, &owner, &owner_defaulted ) ||
++        RtlGetGroupSecurityDescriptor( blob->data, &group, &group_defaulted ) ||
++        RtlGetDaclSecurityDescriptor( blob->data, &present, &dacl, &dacl_defaulted )) return FALSE;
++    if (!(sd = malloc( sizeof(*sd) + blob->size ))) return FALSE;
++    sd->control   = control & ~(SE_SELF_RELATIVE | SE_SACL_PRESENT);
++    sd->owner_len = owner ? RtlLengthSid( owner ) : 0;
++    sd->group_len = group ? RtlLengthSid( group ) : 0;
++    sd->sacl_len  = 0;
++    sd->dacl_len  = present && dacl ? dacl->AclSize : 0;
++    ptr = (BYTE *)(sd + 1);
++    memcpy( ptr, owner, sd->owner_len );
++    ptr += sd->owner_len;
++    memcpy( ptr, group, sd->group_len );
++    ptr += sd->group_len;
++    memcpy( ptr, dacl, sd->dacl_len );
++    ptr += sd->dacl_len;
++    add_condition( buffer, condition, sd, ptr - (BYTE *)sd );
++    free( sd );
++    return TRUE;
++}
++
++/* returns the number of conditions, 0 if we can't tell whether it is true */
++static unsigned int translate_condition( struct buffer *buffer, const FWPM_FILTER_CONDITION0 *condition, BOOL alternative )
++{
++    const FWP_CONDITION_VALUE0 *value = &condition->conditionValue;
++    struct net_condition data = { 0 };
++    BYTE interval[32];
++    UINT32 bits;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(fields); i++) if (IsEqualGUID( &condition->fieldKey, fields[i].key )) break;
++    if (i == ARRAY_SIZE(fields)) return 0;
++    data.field = fields[i].field;
++    data.alternative = alternative;
++    data.invert = condition->matchType == FWP_MATCH_NOT_EQUAL || condition->matchType == FWP_MATCH_FLAGS_NONE_SET;
++
++    if (data.field == NET_FIELD_APP)
++    {
++        if (condition->matchType != FWP_MATCH_EQUAL || value->type != FWP_BYTE_BLOB_TYPE) return 0;
++        data.match = NET_MATCH_PATH;
++        return add_paths( buffer, &data, value->byteBlob );
++    }
++    if (data.field == NET_FIELD_USER)
++    {
++        if (condition->matchType != FWP_MATCH_EQUAL || value->type != FWP_SECURITY_DESCRIPTOR_TYPE) return 0;
++        data.match = NET_MATCH_ACCESS;
++        return add_sd( buffer, &data, value->sd );
++    }
++
++    switch (condition->matchType)
++    {
++    case FWP_MATCH_FLAGS_ALL_SET:
++    case FWP_MATCH_FLAGS_ANY_SET:
++    case FWP_MATCH_FLAGS_NONE_SET:
++        if (value->type == FWP_UINT32) bits = value->uint32;
++        else if (value->type == FWP_UINT16) bits = value->uint16;
++        else if (value->type == FWP_UINT8) bits = value->uint8;
++        else return 0;
++        data.match = condition->matchType == FWP_MATCH_FLAGS_ALL_SET ? NET_MATCH_ALL_SET : NET_MATCH_ANY_SET;
++        add_condition( buffer, &data, &bits, sizeof(bits) );
++        return 1;
++    default:
++        if (!get_interval( condition, interval, interval + 16 )) return 0;
++        break;
++    }
++    if (fields[i].luid)
++    {
++        NET_LUID luid;
++
++        if (value->type != FWP_UINT64 ||
++            (condition->matchType != FWP_MATCH_EQUAL && condition->matchType != FWP_MATCH_NOT_EQUAL)) return 0;
++        luid.Value = *value->uint64;
++        bits = RtlUlongByteSwap( luid.Info.NetLuidIndex );
++        memset( interval, 0, sizeof(interval) );
++        memcpy( interval + 12, &bits, sizeof(bits) );
++        memcpy( interval + 28, &bits, sizeof(bits) );
++    }
++    data.match = NET_MATCH_RANGE;
++    add_condition( buffer, &data, interval, sizeof(interval) );
++    return 1;
++}
++
++static int get_enforced_layer( const GUID *key )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(enforced_layers); i++)
++        if (IsEqualGUID( key, enforced_layers[i].key )) return enforced_layers[i].layer;
++    return -1;
++}
++
++static BOOL is_blocking( const struct object *object )
++{
++    const FWPM_FILTER0 *filter = object->filter;
++
++    if (filter->action.type == FWP_ACTION_BLOCK) return TRUE;
++    if (filter->action.type == FWP_ACTION_PERMIT) return FALSE;
++    /* no driver is there that would decide */
++    return !(filter->flags & FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED);
++}
++
++static BOOL is_active( const struct object *object )
++{
++    const struct object *callout = object->links[LINK_CALLOUT];
++    const FWPM_FILTER0 *filter = object->filter;
++
++    if (filter->flags & (FWPM_FILTER_FLAG_BOOTTIME | FWPM_FILTER_FLAG_DISABLED)) return FALSE;
++    switch (filter->action.type)
++    {
++    case FWP_ACTION_BLOCK:
++    case FWP_ACTION_PERMIT:
++        return TRUE;
++    case FWP_ACTION_CALLOUT_TERMINATING:
++    case FWP_ACTION_CALLOUT_UNKNOWN:
++        return callout && !callout->builtin;
++    default:
++        return FALSE;
++    }
++}
++
++static UINT16 get_sublayer_weight( const struct object *object )
++{
++    return object->links[LINK_SUBLAYER] ? object->links[LINK_SUBLAYER]->sublayer->weight : 0;
++}
++
++/* the order that the server wants: by layer, sublayer and weight */
++static int __cdecl compare_objects( const void *a, const void *b )
++{
++    const struct object *first = *(struct object * const *)a, *second = *(struct object * const *)b;
++    int ret = get_enforced_layer( &first->filter->layerKey ) - get_enforced_layer( &second->filter->layerKey );
++
++    if (ret) return ret;
++    if ((ret = get_sublayer_weight( second ) - get_sublayer_weight( first ))) return ret;
++    if ((ret = memcmp( &first->filter->subLayerKey, &second->filter->subLayerKey, sizeof(GUID) ))) return ret;
++    return compare_filters( a, b );
++}
++
++static void translate_filter( struct buffer *buffer, const struct object *object, const struct object *prev )
++{
++    const FWPM_FILTER0 *filter = object->filter;
++    struct net_filter header = { 0 };
++    unsigned int i, count, start;
++    const GUID *last = NULL;
++
++    header.id = object->id;
++    header.layer = get_enforced_layer( &filter->layerKey );
++    if (is_blocking( object )) header.flags |= NET_FILTER_BLOCK;
++    if (filter->flags & FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT) header.flags |= NET_FILTER_FINAL;
++    if (!prev || !IsEqualGUID( &prev->filter->layerKey, &filter->layerKey ) ||
++        !IsEqualGUID( &prev->filter->subLayerKey, &filter->subLayerKey )) header.flags |= NET_FILTER_SUBLAYER;
++    start = append( buffer, &header, sizeof(header) );
++
++    for (i = 0; i < filter->numFilterConditions; i++)
++    {
++        const FWPM_FILTER_CONDITION0 *condition = &filter->filterCondition[i];
++
++        /* conditions with the same field that follow each other are alternatives */
++        if (!(count = translate_condition( buffer, condition, last && IsEqualGUID( last, &condition->fieldKey ) )))
++        {
++            FIXME( "filter %s has no effect because of its condition for %s\n", debugstr_guid(&object->key),
++                   debugstr_guid(&condition->fieldKey) );
++            /* a filter that never matches still marks where its sublayer starts */
++            header.count = 0;
++            break;
++        }
++        last = &condition->fieldKey;
++        header.count += count;
++    }
++    if (buffer->failed) return;
++    if (i < filter->numFilterConditions)
++    {
++        static const BYTE never[32] = { 1 };  /* a range that starts behind its end */
++        struct net_condition condition = { 0 };
++
++        buffer->size = start + sizeof(header);
++        condition.field = NET_FIELD_ZERO;
++        condition.match = NET_MATCH_RANGE;
++        add_condition( buffer, &condition, never, sizeof(never) );
++        header.count = 1;
++    }
++    header.size = buffer->size - start;
++    memcpy( buffer->data + start, &header, sizeof(header) );
++}
++
++/* give the filters to the server */
++void enforce_filters(void)
++{
++    struct buffer buffer = { 0 };
++    struct object *object, **list;
++    unsigned int i, count = 0;
++    NTSTATUS status;
++
++    if (!(list = malloc( (list_count( &objects[BFE_FILTER] ) + 1) * sizeof(*list) ))) return;
++    LIST_FOR_EACH_ENTRY( object, &objects[BFE_FILTER], struct object, entry )
++    {
++        if (!is_active( object )) continue;
++        if (get_enforced_layer( &object->filter->layerKey ) != -1) list[count++] = object;
++        else if (object->filter->action.type != FWP_ACTION_PERMIT && !object->ignored)
++        {
++            FIXME( "filter %s has no effect, layer %s isn't supported\n", debugstr_guid(&object->key),
++                   debugstr_guid(&object->filter->layerKey) );
++            object->ignored = TRUE;
++        }
++    }
++    if (!count && !have_filters)
++    {
++        free( list );
++        return;
++    }
++    qsort( list, count, sizeof(*list), compare_objects );
++    for (i = 0; i < count; i++) translate_filter( &buffer, list[i], i ? list[i - 1] : NULL );
++    free( list );
++
++    if (buffer.failed) status = STATUS_NO_MEMORY;
++    else
++    {
++        SERVER_START_REQ( set_net_filters )
++        {
++            req->event = wine_server_obj_handle( net_event );
++            wine_server_add_data( req, buffer.data, buffer.size );
++            status = wine_server_call( req );
++        }
++        SERVER_END_REQ;
++    }
++    if (status) ERR( "can't use %u filters, status %#lx\n", count, status );
++    else have_filters = count > 0;
++    TRACE( "%u filters, %u bytes\n", count, buffer.size );
++    free( buffer.data );
++}
++
++/* Filters that outlive a restart need the engine to be there when the next program starts. */
++void update_start_type(void)
++{
++    DWORD type = SERVICE_DEMAND_START;
++    SC_HANDLE manager, service;
++    struct object *object;
++    static DWORD current;
++
++    LIST_FOR_EACH_ENTRY( object, &objects[BFE_FILTER], struct object, entry )
++    {
++        if (!object->persistent) continue;
++        type = SERVICE_AUTO_START;
++        break;
++    }
++    if (type == current) return;
++    current = type;
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return;
++    if ((service = OpenServiceW( manager, L"BFE", SERVICE_CHANGE_CONFIG )))
++    {
++        if (!ChangeServiceConfigW( service, SERVICE_NO_CHANGE, type, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL,
++                                   NULL, NULL ))
++            WARN( "can't change the start type, error %lu\n", GetLastError() );
++        CloseServiceHandle( service );
++    }
++    CloseServiceHandle( manager );
++}
++
++/***********************************************************************
++ *           events
++ */
++
++/* the name that programs know an application by, which is that of the device in lower case */
++static void set_app_id( struct memory **memory, FWP_BYTE_BLOB *blob, const WCHAR *name, unsigned int len )
++{
++    WCHAR drive[] = L"A:", target[MAX_PATH] = L"";
++    unsigned int target_len;
++    WCHAR *id;
++
++    if (len > 8 && !wcsnicmp( name, L"\\??\\UNC\\", 8 ))
++    {
++        wcscpy( target, L"\\device\\mup" );
++        name += 7;
++        len -= 7;
++    }
++    else if (len > 6 && !wcsnicmp( name, L"\\??\\", 4 ) && name[5] == ':')
++    {
++        drive[0] = name[4];
++        if (QueryDosDeviceW( drive, target, ARRAY_SIZE(target) ))
++        {
++            name += 6;
++            len -= 6;
++        }
++        else target[0] = 0;
++    }
++    target_len = wcslen( target );
++    blob->size = (target_len + len + 1) * sizeof(WCHAR);
++    if (!(id = memory_alloc( memory, blob->size )))
++    {
++        blob->size = 0;
++        return;
++    }
++    memcpy( id, target, target_len * sizeof(WCHAR) );
++    memcpy( id + target_len, name, len * sizeof(WCHAR) );
++    id[target_len + len] = 0;
++    wcslwr( id );
++    blob->data = (UINT8 *)id;
++}
++
++static void add_event( const struct net_event *info )
++{
++    unsigned int layer = info->layer & ~1, i;
++    BOOL is_v6 = info->layer & 1;
++    const BYTE *ptr = (const BYTE *)(info + 1);
++    FWPM_NET_EVENT_CLASSIFY_DROP2 *drop;
++    FWPM_NET_EVENT_HEADER3 *header;
++    struct object *object;
++    LARGE_INTEGER time;
++
++    if (!(object = alloc_object( BFE_NET_EVENT ))) return;
++    if (!(drop = memory_alloc( &object->memory, sizeof(*drop) )))
++    {
++        release_object( object );
++        return;
++    }
++    object->event->type = FWPM_NET_EVENT_TYPE_CLASSIFY_DROP;
++    object->event->classifyDrop = drop;
++    drop->filterId = info->filter;
++    for (i = 0; i < ARRAY_SIZE(enforced_layers); i++)
++        if (enforced_layers[i].layer == info->layer) drop->layerId = find_layer( enforced_layers[i].key ) - layers;
++    drop->msFwpDirection = layer == NET_LAYER_CONNECT || layer == NET_LAYER_BIND ? FWP_DIRECTION_OUT : FWP_DIRECTION_IN;
++    drop->isLoopback = !!(info->flags & FWP_CONDITION_FLAG_IS_LOOPBACK);
++    drop->reauthReason = !!(info->flags & FWP_CONDITION_FLAG_IS_REAUTHORIZE);
++
++    header = &object->event->header;
++    time.QuadPart = info->time;
++    header->timeStamp.dwLowDateTime = time.u.LowPart;
++    header->timeStamp.dwHighDateTime = time.u.HighPart;
++    header->flags = FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET | FWPM_NET_EVENT_FLAG_IP_VERSION_SET |
++                    FWPM_NET_EVENT_FLAG_LOCAL_ADDR_SET | FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET;
++    if (layer == NET_LAYER_CONNECT || layer == NET_LAYER_ACCEPT)
++        header->flags |= FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET | FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET;
++    header->ipVersion = is_v6 ? FWP_IP_VERSION_V6 : FWP_IP_VERSION_V4;
++    header->addressFamily = is_v6 ? FWP_AF_INET6 : FWP_AF_INET;
++    header->ipProtocol = info->proto;
++    header->localPort = info->local_port;
++    header->remotePort = info->remote_port;
++    if (is_v6)
++    {
++        memcpy( &header->localAddrV6, info->local, 16 );
++        memcpy( &header->remoteAddrV6, info->remote, 16 );
++        header->scopeId = info->scope;
++        header->flags |= FWPM_NET_EVENT_FLAG_SCOPE_ID_SET;
++    }
++    else
++    {
++        header->localAddrV4 = RtlUlongByteSwap( *(const UINT32 *)(info->local + 12) );
++        header->remoteAddrV4 = RtlUlongByteSwap( *(const UINT32 *)(info->remote + 12) );
++    }
++    if (info->sid_len && (header->userId = memory_alloc( &object->memory, info->sid_len )))
++    {
++        memcpy( header->userId, ptr, info->sid_len );
++        header->flags |= FWPM_NET_EVENT_FLAG_USER_ID_SET;
++    }
++    if (info->app_len)
++    {
++        set_app_id( &object->memory, &header->appId, (const WCHAR *)(ptr + info->sid_len),
++                    info->app_len / sizeof(WCHAR) );
++        if (header->appId.size) header->flags |= FWPM_NET_EVENT_FLAG_APP_ID_SET;
++    }
++    report_event( object, MAX_EVENTS );
++    release_object( object );
++}
++
++/* fetch what the server has blocked */
++static DWORD WINAPI event_thread( void *arg )
++{
++    const unsigned int size = 0x10000;
++    const struct net_event *event;
++    unsigned int lost, len, pos;
++    NTSTATUS status;
++    BYTE *buffer;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_bfe_events" );
++    if (!(buffer = malloc( size ))) return 0;
++    while (!WaitForSingleObject( net_event, INFINITE ))
++    {
++        for (;;)
++        {
++            SERVER_START_REQ( get_net_events )
++            {
++                wine_server_set_reply( req, buffer, size );
++                status = wine_server_call( req );
++                len = wine_server_reply_size( reply );
++                lost = reply->lost;
++            }
++            SERVER_END_REQ;
++            if (status) break;
++            if (lost) WARN( "%u events were lost\n", lost );
++            EnterCriticalSection( &engine_cs );
++            for (pos = 0; pos < len; pos += event->size)
++            {
++                event = (const struct net_event *)(buffer + pos);
++                add_event( event );
++            }
++            LeaveCriticalSection( &engine_cs );
++        }
++    }
++    free( buffer );
++    return 0;
++}
++
++BOOL init_enforcement(void)
++{
++    HANDLE thread;
++
++    if (!(net_event = CreateEventW( NULL, FALSE, FALSE, NULL ))) return FALSE;
++    if (!(thread = CreateThread( NULL, 0, event_thread, NULL, 0, NULL ))) return FALSE;
++    CloseHandle( thread );
++    EnterCriticalSection( &engine_cs );
++    enforce_filters();
++    LeaveCriticalSection( &engine_cs );
++    return TRUE;
++}
+diff --git a/dlls/bfe/engine.c b/dlls/bfe/engine.c
+index f16299f..ef10ada 100644
+--- a/dlls/bfe/engine.c
++++ b/dlls/bfe/engine.c
+@@ -59,8 +59,9 @@ struct subscriber
+ 
+ struct pending_change
+ {
+-    struct list   entry;
+-    struct change data;
++    struct list    entry;
++    struct change  data;
++    struct object *object;     /* that owns the data of an event */
+ };
+ 
+ struct enumeration
+@@ -99,14 +100,15 @@ struct operation
+     struct object       *object;
+ };
+ 
+-struct list objects[BFE_SESSION + 1];
++struct list objects[BFE_NET_EVENT + 1];
+ 
+ static struct list operations = LIST_INIT( operations );
+ static struct session *writer;     /* session with a write transaction */
+ static unsigned int readers;       /* number of sessions with a read transaction */
+ static unsigned int dead_sessions; /* number of closed sessions whose objects are still there */
++static BOOL filters_changed;       /* by the transaction that is in progress */
+ static CONDITION_VARIABLE txn_cv = CONDITION_VARIABLE_INIT;
+-static UINT64 last_id[BFE_SESSION + 1];
++static UINT64 last_id[BFE_NET_EVENT + 1];
+ static UINT64 last_enum;
+ static UINT32 last_subscription;
+ static UINT32 options[FWPM_ENGINE_OPTION_MAX];
+@@ -179,6 +181,19 @@ static void release_session( struct session *session )
+     free( session );
+ }
+ 
++/* an object with empty data */
++struct object *alloc_object( enum bfe_type type )
++{
++    struct object *object;
++
++    if (!(object = calloc( 1, sizeof(*object) ))) return NULL;
++    object->ref = 1;
++    object->type = type;
++    if ((object->data = memory_alloc( &object->memory, codec_types[type].size ))) return object;
++    free( object );
++    return NULL;
++}
++
+ struct object *find_object( enum bfe_type type, const GUID *key )
+ {
+     struct object *object;
+@@ -285,14 +300,23 @@ static void update_inherited_rights( enum bfe_type type )
+  *           notifications
+  */
+ 
++static void free_change( struct session *session, struct pending_change *change )
++{
++    list_remove( &change->entry );
++    if (change->object) release_object( change->object );
++    free( change );
++    session->nb_changes--;
++}
++
+ static void queue_change( struct session *session, struct subscriber *subscriber, FWPM_CHANGE_TYPE type,
+-                          const struct object *object )
++                          struct object *object )
+ {
+     struct pending_change *change;
+ 
+     if (session->nb_changes >= MAX_CHANGES)
+     {
+-        ERR( "session %s doesn't fetch its notifications\n", debugstr_guid(&session->object->key) );
++        if (object->type != BFE_NET_EVENT)
++            ERR( "session %s doesn't fetch its notifications\n", debugstr_guid(&session->object->key) );
+         return;
+     }
+     if (!(change = malloc( sizeof(*change) ))) return;
+@@ -301,6 +325,13 @@ static void queue_change( struct session *session, struct subscriber *subscriber
+     change->data.type = type;
+     change->data.key = object->key;
+     change->data.id = object->id;
++    change->object = NULL;
++    if (object->type == BFE_NET_EVENT)
++    {
++        InterlockedIncrement( &object->ref );
++        change->object = object;
++        change->data.event = object->event;
++    }
+     list_add_tail( &session->changes, &change->entry );
+     session->nb_changes++;
+     SetEvent( session->event );
+@@ -311,7 +342,7 @@ static struct session *get_object_session( const struct object *object )
+     return object->type == BFE_SESSION ? object->session : NULL;
+ }
+ 
+-static void notify_change( const struct object *object, FWPM_CHANGE_TYPE type )
++static void notify_change( struct object *object, FWPM_CHANGE_TYPE type )
+ {
+     UINT32 flag = type == FWPM_CHANGE_ADD ? FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_ADD
+                                           : FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE;
+@@ -324,7 +355,8 @@ static void notify_change( const struct object *object, FWPM_CHANGE_TYPE type )
+         session = get_object_session( other );
+         LIST_FOR_EACH_ENTRY( subscriber, &session->subscribers, struct subscriber, entry )
+         {
+-            if (subscriber->type != object->type || !(subscriber->data.flags & flag)) continue;
++            if (subscriber->type != object->type) continue;
++            if (object->type != BFE_NET_EVENT && !(subscriber->data.flags & flag)) continue;
+             if (!match_template( object, subscriber->data.template )) continue;
+             if (check_object_access( session, object, FWPM_ACTRL_READ )) continue;
+             queue_change( session, subscriber, type, object );
+@@ -332,6 +364,26 @@ static void notify_change( const struct object *object, FWPM_CHANGE_TYPE type )
+     }
+ }
+ 
++/* keep the last events for programs that enumerate them, and tell those that wait for them */
++void report_event( struct object *object, unsigned int max_events )
++{
++    static unsigned int count;
++
++    if (!options[FWPM_ENGINE_COLLECT_NET_EVENTS]) return;
++    object->id = ++last_id[BFE_NET_EVENT];
++    InterlockedIncrement( &object->ref );
++    list_add_tail( &objects[BFE_NET_EVENT], &object->entry );
++    if (count < max_events) count++;
++    else
++    {
++        struct object *oldest = LIST_ENTRY( list_head( &objects[BFE_NET_EVENT] ), struct object, entry );
++
++        list_remove( &oldest->entry );
++        release_object( oldest );
++    }
++    notify_change( object, FWPM_CHANGE_ADD );
++}
++
+ /***********************************************************************
+  *           transactions
+  */
+@@ -390,6 +442,7 @@ static void remove_dead_objects(void)
+ 
+             if (!session || !session->closed) continue;
+             object->session = NULL;
++            if (object->type == BFE_FILTER) filters_changed = TRUE;
+             notify_change( object, FWPM_CHANGE_DELETE );
+             unlink_object( object );
+             release_session( session );
+@@ -398,22 +451,36 @@ static void remove_dead_objects(void)
+     dead_sessions = 0;
+ }
+ 
++static void apply_changes(void)
++{
++    if (!filters_changed) return;
++    filters_changed = FALSE;
++    enforce_filters();
++}
++
+ static void end_transaction( struct session *session )
+ {
+     if (session->txn == TXN_WRITE) writer = NULL;
+     else if (session->txn == TXN_READ) readers--;
+     session->txn = TXN_NONE;
+     if (!writer && !readers) remove_dead_objects();
++    apply_changes();
+     WakeAllConditionVariable( &txn_cv );
+ }
+ 
+ static void commit_operations(void)
+ {
+     struct operation *op, *next;
++    BOOL persistent_changed = FALSE;
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( op, next, &operations, struct operation, entry )
+     {
+         op->object->added = FALSE;
++        if (op->object->type == BFE_FILTER)
++        {
++            filters_changed = TRUE;
++            if (op->object->persistent) persistent_changed = TRUE;
++        }
+         switch (op->type)
+         {
+         case OP_ADD:
+@@ -427,6 +494,7 @@ static void commit_operations(void)
+         }
+         free_operation( op );
+     }
++    if (persistent_changed) update_start_type();
+ }
+ 
+ static void undo_operations(void)
+@@ -735,8 +803,9 @@ static DWORD handle_create_enum( struct session *session, enum bfe_type type, st
+     if (in->error) return in->error;
+     if ((ret = check_template( type, template ))) return ret;
+     if ((ret = check_container_access( session, type, FWPM_ACTRL_ENUM ))) return ret;
++    if (type == BFE_NET_EVENT && !options[FWPM_ENGINE_COLLECT_NET_EVENTS]) return FWP_E_NET_EVENTS_DISABLED;
+ 
+-    count = type <= BFE_SESSION ? list_count( &objects[type] ) : 0;
++    count = type <= BFE_NET_EVENT ? list_count( &objects[type] ) : 0;
+     if (!(enumeration = calloc( 1, offsetof( struct enumeration, objects[count + 1] ) ))) return ERROR_NOT_ENOUGH_MEMORY;
+     enumeration->type = type;
+     enumeration->id = ++last_enum;
+@@ -914,10 +983,7 @@ static DWORD handle_unsubscribe( struct session *session, struct codec *in )
+         free_subscriber( subscriber );
+         LIST_FOR_EACH_ENTRY_SAFE( change, next, &session->changes, struct pending_change, entry )
+         {
+-            if (change->data.subscription != id) continue;
+-            list_remove( &change->entry );
+-            free( change );
+-            session->nb_changes--;
++            if (change->data.subscription == id) free_change( session, change );
+         }
+         return ERROR_SUCCESS;
+     }
+@@ -1279,17 +1345,18 @@ void close_session( struct session *session )
+     LIST_FOR_EACH_ENTRY_SAFE( subscriber, next_subscriber, &session->subscribers, struct subscriber, entry )
+         free_subscriber( subscriber );
+     LIST_FOR_EACH_ENTRY_SAFE( change, next_change, &session->changes, struct pending_change, entry )
+-    {
+-        list_remove( &change->entry );
+-        free( change );
+-    }
++        free_change( session, change );
+     unlink_object( session->object );
+     session->closed = TRUE;
+     SetEvent( session->event );
+     if (session->object->session_data->flags & FWPM_SESSION_FLAG_DYNAMIC)
+     {
+         dead_sessions++;
+-        if (!writer && !readers) remove_dead_objects();
++        if (!writer && !readers)
++        {
++            remove_dead_objects();
++            apply_changes();
++        }
+     }
+     LeaveCriticalSection( &engine_cs );
+     release_session( session );
+@@ -1341,11 +1408,9 @@ DWORD wait_session( const GUID *token, struct codec *out )
+         LIST_FOR_EACH_ENTRY_SAFE( change, next, &session->changes, struct pending_change, entry )
+         {
+             codec_change( out, &change->data );
+-            list_remove( &change->entry );
+-            free( change );
++            free_change( session, change );
+             count++;
+         }
+-        session->nb_changes = 0;
+     }
+     LeaveCriticalSection( &engine_cs );
+     release_session( session );
+@@ -1360,14 +1425,10 @@ static struct object *alloc_builtin( enum bfe_type type, const GUID *key )
+ {
+     struct object *object;
+ 
+-    if (!(object = calloc( 1, sizeof(*object) ))) return NULL;
+-    object->ref = 1;
+-    object->type = type;
++    if (!(object = alloc_object( type ))) return NULL;
+     object->builtin = TRUE;
+     object->key = *key;
+-    if ((object->data = memory_alloc( &object->memory, codec_types[type].size ))) return object;
+-    free( object );
+-    return NULL;
++    return object;
+ }
+ 
+ static void add_builtin( struct object *object )
+@@ -1529,5 +1590,5 @@ BOOL init_engine(void)
+     add_sublayers();
+     add_callouts();
+     load_store();
+-    return TRUE;
++    return init_enforcement();
+ }
+diff --git a/dlls/bfe/engine.h b/dlls/bfe/engine.h
+index 1d00aeb..d4b69ae 100644
+--- a/dlls/bfe/engine.h
++++ b/dlls/bfe/engine.h
+@@ -67,6 +67,7 @@ struct object
+     BOOL                 persistent;
+     BOOL                 builtin;
+     BOOL                 added;      /* by the transaction that is in progress */
++    BOOL                 ignored;    /* did we say that a filter has no effect? */
+     unsigned int         users;      /* number of objects that have a link to this one */
+     struct object       *links[LINK_COUNT];
+     struct memory       *memory;     /* that contains the following */
+@@ -80,13 +81,14 @@ struct object
+         FWPM_FILTER0           *filter;
+         FWPM_LAYER0            *layer;
+         FWPM_SESSION0          *session_data;
++        FWPM_NET_EVENT5        *event;
+     };
+     PSECURITY_DESCRIPTOR sd;         /* NULL if that of the container applies */
+ };
+ 
+ /* engine.c */
+ extern CRITICAL_SECTION engine_cs;
+-extern struct list objects[BFE_SESSION + 1];
++extern struct list objects[BFE_NET_EVENT + 1];
+ extern BOOL init_engine(void);
+ extern DWORD open_session( const BYTE *data, UINT32 size, HANDLE token, DWORD pid, GUID *key, struct session **ret );
+ extern void close_session( struct session *session );
+@@ -94,7 +96,9 @@ extern DWORD call_session( struct session *session, UINT32 function, const BYTE
+ extern DWORD wait_session( const GUID *token, struct codec *out );
+ extern struct object *find_object( enum bfe_type type, const GUID *key );
+ extern DWORD add_object( struct session *session, struct object *object );
++extern struct object *alloc_object( enum bfe_type type );
+ extern void release_object( struct object *object );
++extern void report_event( struct object *object, unsigned int max_events );
+ extern GUID *get_provider_key( const struct object *object );
+ 
+ /* filter.c */
+@@ -103,6 +107,8 @@ extern DWORD check_template( enum bfe_type type, const void *template );
+ extern BOOL match_template( const struct object *object, const void *template );
+ extern unsigned int sort_filters( const void *template, struct object **list, unsigned int count );
+ extern const struct layer *find_layer( const GUID *key );
++extern BOOL get_interval( const FWPM_FILTER_CONDITION0 *condition, BYTE low[16], BYTE high[16] );
++extern int __cdecl compare_filters( const void *a, const void *b );
+ 
+ /* store.c */
+ extern void load_store(void);
+@@ -113,6 +119,11 @@ extern PSECURITY_DESCRIPTOR load_security( enum bfe_type type );
+ extern UINT32 load_option( FWPM_ENGINE_OPTION option, UINT32 value );
+ extern void store_option( FWPM_ENGINE_OPTION option, UINT32 value );
+ 
++/* enforce.c */
++extern BOOL init_enforcement(void);
++extern void enforce_filters(void);
++extern void update_start_type(void);
++
+ static inline BOOL is_null_guid( const GUID *guid )
+ {
+     static const GUID null_guid;
+diff --git a/dlls/bfe/filter.c b/dlls/bfe/filter.c
+index 46e7ee4..f99c172 100644
+--- a/dlls/bfe/filter.c
++++ b/dlls/bfe/filter.c
+@@ -183,7 +183,7 @@ static DWORD check_condition( const struct layer *layer, const FWPM_FILTER_CONDI
+ }
+ 
+ /* The values from low to high for which a condition is true.  FALSE if they are not all the values between two. */
+-static BOOL get_interval( const FWPM_FILTER_CONDITION0 *condition, BYTE low[16], BYTE high[16] )
++BOOL get_interval( const FWPM_FILTER_CONDITION0 *condition, BYTE low[16], BYTE high[16] )
+ {
+     const FWP_CONDITION_VALUE0 *value = &condition->conditionValue;
+     FWP_VALUE0 copy;
+@@ -458,6 +458,79 @@ static BOOL match_filter( const struct object *object, const FWPM_FILTER_ENUM_TE
+     return TRUE;
+ }
+ 
++/* is a value one of those that a condition allows? */
++static BOOL match_value( const FWPM_FILTER_CONDITION0 *condition, FWP_DATA_TYPE type, const FWP_VALUE0 *value )
++{
++    BYTE low[16], high[16], key[16];
++    BOOL ret;
++
++    if (!get_interval( condition, low, high ) || !get_sort_key( type, value, key )) return FALSE;
++    ret = memcmp( key, low, 16 ) >= 0 && memcmp( key, high, 16 ) <= 0;
++    return condition->matchType == FWP_MATCH_NOT_EQUAL ? !ret : ret;
++}
++
++static BOOL match_event_condition( const FWPM_NET_EVENT_HEADER3 *header, const FWPM_FILTER_CONDITION0 *condition )
++{
++    const FWP_CONDITION_VALUE0 *value = &condition->conditionValue;
++    const GUID *key = &condition->fieldKey;
++    BOOL local = IsEqualGUID( key, &FWPM_CONDITION_IP_LOCAL_ADDRESS );
++    FWP_VALUE0 data = { 0 };
++
++    if (IsEqualGUID( key, &FWPM_CONDITION_IP_PROTOCOL ))
++    {
++        data.uint8 = header->ipProtocol;
++        return match_value( condition, FWP_UINT8, &data );
++    }
++    if (IsEqualGUID( key, &FWPM_CONDITION_IP_LOCAL_PORT ))
++    {
++        data.uint16 = header->localPort;
++        return match_value( condition, FWP_UINT16, &data );
++    }
++    if (IsEqualGUID( key, &FWPM_CONDITION_IP_REMOTE_PORT ))
++    {
++        data.uint16 = header->remotePort;
++        return match_value( condition, FWP_UINT16, &data );
++    }
++    if (local || IsEqualGUID( key, &FWPM_CONDITION_IP_REMOTE_ADDRESS ))
++    {
++        BOOL is_v6 = value->type == FWP_V6_ADDR_MASK || value->type == FWP_BYTE_ARRAY16_TYPE ||
++                     (value->type == FWP_RANGE_TYPE && value->rangeValue->valueLow.type == FWP_BYTE_ARRAY16_TYPE);
++
++        if (is_v6 != (header->ipVersion == FWP_IP_VERSION_V6)) return FALSE;
++        if (!is_v6)
++        {
++            data.uint32 = local ? header->localAddrV4 : header->remoteAddrV4;
++            return match_value( condition, FWP_UINT32, &data );
++        }
++        data.byteArray16 = (FWP_BYTE_ARRAY16 *)(local ? &header->localAddrV6 : &header->remoteAddrV6);
++        return match_value( condition, FWP_BYTE_ARRAY16_TYPE, &data );
++    }
++    if (IsEqualGUID( key, &FWPM_CONDITION_ALE_APP_ID ))
++        return value->type == FWP_BYTE_BLOB_TYPE &&
++               !compare_blobs( value->byteBlob, &header->appId ) == (condition->matchType == FWP_MATCH_EQUAL);
++    if (IsEqualGUID( key, &FWPM_CONDITION_ALE_USER_ID ) && header->userId)
++    {
++        if (value->type == FWP_SID) return RtlEqualSid( value->sid, header->userId );
++        if (value->type == FWP_SECURITY_DESCRIPTOR_TYPE) return sd_allows_sid( value->sd, header->userId );
++    }
++    return FALSE;
++}
++
++static BOOL match_event( const FWPM_NET_EVENT5 *event, const FWPM_NET_EVENT_ENUM_TEMPLATE0 *template )
++{
++    unsigned int i;
++
++    if (!template) return TRUE;
++    if (template->endTime.dwLowDateTime || template->endTime.dwHighDateTime)
++    {
++        if (CompareFileTime( &event->header.timeStamp, &template->startTime ) < 0) return FALSE;
++        if (CompareFileTime( &event->header.timeStamp, &template->endTime ) > 0) return FALSE;
++    }
++    for (i = 0; i < template->numFilterConditions; i++)
++        if (!match_event_condition( &event->header, &template->filterCondition[i] )) return FALSE;
++    return TRUE;
++}
++
+ BOOL match_template( const struct object *object, const void *ptr )
+ {
+     switch (object->type)
+@@ -483,12 +556,14 @@ BOOL match_template( const struct object *object, const void *ptr )
+     }
+     case BFE_FILTER:
+         return match_filter( object, ptr );
++    case BFE_NET_EVENT:
++        return match_event( object->event, ptr );
+     default:
+         return TRUE;
+     }
+ }
+ 
+-static int __cdecl compare_filters( const void *a, const void *b )
++int __cdecl compare_filters( const void *a, const void *b )
+ {
+     const struct object *first = *(struct object * const *)a, *second = *(struct object * const *)b;
+     UINT64 weight = *first->filter->effectiveWeight.uint64, other = *second->filter->effectiveWeight.uint64;
+diff --git a/dlls/fwpuclnt/client.c b/dlls/fwpuclnt/client.c
+index 1792fd2..f82bd59 100644
+--- a/dlls/fwpuclnt/client.c
++++ b/dlls/fwpuclnt/client.c
+@@ -46,6 +46,7 @@ struct callback
+     struct list    entry;
+     UINT32         id;
+     enum bfe_type  type;
++    UINT32         version;   /* of the structure that it wants */
+     void          *func;
+     void          *context;
+ };
+@@ -395,6 +396,32 @@ DWORD set_security( HANDLE handle, UINT32 type, const GUID *key, SECURITY_INFORM
+  *           notifications
+  */
+ 
++/* The versions of the structure differ in the size of the header.  What describes an event only got new fields at
++ * its end. */
++void convert_net_event( FWPM_NET_EVENT5 *event, UINT32 version )
++{
++    static const UINT32 offset = offsetof( FWPM_NET_EVENT_HEADER1, reserved1 );
++    FWPM_NET_EVENT_TYPE type = event->type;
++    void *data = event->classifyDrop;
++
++    switch (version)
++    {
++    case 0:
++        ((FWPM_NET_EVENT0 *)event)->type = type;
++        ((FWPM_NET_EVENT0 *)event)->classifyDrop = data;
++        break;
++    case 1:
++        memset( (BYTE *)event + offset, 0, sizeof(FWPM_NET_EVENT1) - offset );
++        ((FWPM_NET_EVENT1 *)event)->type = type;
++        ((FWPM_NET_EVENT1 *)event)->classifyDrop = data;
++        break;
++    case 2:
++        ((FWPM_NET_EVENT2 *)event)->type = type;
++        ((FWPM_NET_EVENT2 *)event)->classifyDrop = data;
++        break;
++    }
++}
++
+ static void call_callback( const struct callback *callback, const struct change *change )
+ {
+     union
+@@ -438,6 +465,11 @@ static void call_callback( const struct callback *callback, const struct change
+         data.filter.filterId = change->id;
+         ((FWPM_FILTER_CHANGE_CALLBACK0)callback->func)( callback->context, &data.filter );
+         break;
++    case BFE_NET_EVENT:
++        if (!change->event) break;
++        convert_net_event( change->event, callback->version );
++        ((FWPM_NET_EVENT_CALLBACK4)callback->func)( callback->context, change->event );
++        break;
+     default:
+         break;
+     }
+@@ -500,6 +532,7 @@ static DWORD WINAPI notification_thread( void *arg )
+             if (codec.error) break;
+             handle_change( engine, &change );
+         }
++        memory_free( codec.memory );
+         MIDL_user_free( data );
+     }
+     TRACE( "%p done, error %#lx\n", engine, ret );
+@@ -507,7 +540,8 @@ static DWORD WINAPI notification_thread( void *arg )
+     return 0;
+ }
+ 
+-DWORD subscribe( HANDLE handle, UINT32 type, const void *subscription, void *func, const void *context, HANDLE *ret_handle )
++DWORD subscribe( HANDLE handle, UINT32 type, UINT32 version, const void *subscription, void *func, const void *context,
++                 HANDLE *ret_handle )
+ {
+     struct engine *engine = get_engine( handle );
+     struct codec in = { 0 }, out;
+@@ -519,6 +553,7 @@ DWORD subscribe( HANDLE handle, UINT32 type, const void *subscription, void *fun
+     if (!engine) return get_result( ERROR_INVALID_HANDLE );
+     if (!(callback = calloc( 1, sizeof(*callback) ))) return get_result( ERROR_NOT_ENOUGH_MEMORY );
+     callback->type = type;
++    callback->version = version;
+     callback->func = func;
+     callback->context = (void *)context;
+     memcpy( &data, subscription, sizeof(data) );
+diff --git a/dlls/fwpuclnt/client.h b/dlls/fwpuclnt/client.h
+index 6e5a700..4089f36 100644
+--- a/dlls/fwpuclnt/client.h
++++ b/dlls/fwpuclnt/client.h
+@@ -36,8 +36,9 @@ extern DWORD get_security( HANDLE handle, UINT32 type, const GUID *key, SECURITY
+                            PSID *group, ACL **dacl, ACL **sacl, PSECURITY_DESCRIPTOR *sd );
+ extern DWORD set_security( HANDLE handle, UINT32 type, const GUID *key, SECURITY_INFORMATION info, const SID *owner,
+                            const SID *group, const ACL *dacl, const ACL *sacl );
+-extern DWORD subscribe( HANDLE handle, UINT32 type, const void *subscription, void *func, const void *context,
++extern DWORD subscribe( HANDLE handle, UINT32 type, UINT32 version, const void *subscription, void *func, const void *context,
+                         HANDLE *ret_handle );
++extern void convert_net_event( FWPM_NET_EVENT5 *event, UINT32 version );
+ extern DWORD unsubscribe( HANDLE handle, UINT32 type, HANDLE subscription );
+ extern DWORD get_subscriptions( HANDLE handle, UINT32 type, void ***entries, UINT32 *ret_count );
+ 
+diff --git a/dlls/fwpuclnt/codec.c b/dlls/fwpuclnt/codec.c
+index 3cba217..542dcea 100644
+--- a/dlls/fwpuclnt/codec.c
++++ b/dlls/fwpuclnt/codec.c
+@@ -143,14 +143,6 @@ void codec_reference( struct codec *codec, struct reference *ref )
+     codec_field( codec, ref->id );
+ }
+ 
+-void codec_change( struct codec *codec, struct change *change )
+-{
+-    codec_field( codec, change->subscription );
+-    codec_field( codec, change->type );
+-    codec_field( codec, change->key );
+-    codec_field( codec, change->id );
+-}
+-
+ /* data that a pointer points to, which can be NULL */
+ void codec_ptr( struct codec *codec, void **ptr, UINT32 size )
+ {
+@@ -691,12 +683,21 @@ const struct codec_type codec_types[BFE_CONNECTION + 1] =
+                                sizeof(FWPM_LAYER_ENUM_TEMPLATE0), codec_reserved_template },
+     [BFE_SESSION]          = { sizeof(FWPM_SESSION0), codec_session,
+                                sizeof(FWPM_SESSION_ENUM_TEMPLATE0), codec_reserved_template },
+-    [BFE_NET_EVENT]        = { sizeof(FWPM_NET_EVENT5), codec_net_event,
++    [BFE_NET_EVENT]        = { sizeof(union any_net_event), codec_net_event,
+                                sizeof(FWPM_NET_EVENT_ENUM_TEMPLATE0), codec_net_event_template },
+     [BFE_CONNECTION]       = { sizeof(FWPM_CONNECTION0), codec_no_connection,
+                                sizeof(FWPM_CONNECTION_ENUM_TEMPLATE0), codec_connection_template },
+ };
+ 
++void codec_change( struct codec *codec, struct change *change )
++{
++    codec_field( codec, change->subscription );
++    codec_field( codec, change->type );
++    codec_field( codec, change->key );
++    codec_field( codec, change->id );
++    codec_object_ptr( codec, (void **)&change->event, sizeof(union any_net_event), codec_net_event );
++}
++
+ C_ASSERT( sizeof(struct subscription) == sizeof(FWPM_FILTER_SUBSCRIPTION0) );
+ C_ASSERT( sizeof(struct subscription) == sizeof(FWPM_NET_EVENT_SUBSCRIPTION0) );
+ 
+diff --git a/dlls/fwpuclnt/codec.h b/dlls/fwpuclnt/codec.h
+index f1a32cb..663b929 100644
+--- a/dlls/fwpuclnt/codec.h
++++ b/dlls/fwpuclnt/codec.h
+@@ -97,6 +97,14 @@ struct change
+     FWPM_CHANGE_TYPE type;
+     GUID             key;
+     UINT64           id;
++    FWPM_NET_EVENT5 *event;   /* what happened, for BFE_NET_EVENT */
++};
++
++/* a program can want an older version of the structure, which isn't always a smaller one */
++union any_net_event
++{
++    FWPM_NET_EVENT1 event1;
++    FWPM_NET_EVENT5 event5;
+ };
+ 
+ extern void codec_change( struct codec *codec, struct change *change );
+diff --git a/dlls/fwpuclnt/objects.c b/dlls/fwpuclnt/objects.c
+index 1b2da35..63c6e8d 100644
+--- a/dlls/fwpuclnt/objects.c
++++ b/dlls/fwpuclnt/objects.c
+@@ -112,7 +112,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(fwpuclnt);
+                                                 HANDLE *handle ) \
+     { \
+         TRACE( "%p %p %p %p %p\n", engine, subscription, callback, context, handle ); \
+-        return subscribe( engine, type, subscription, callback, context, handle ); \
++        return subscribe( engine, type, 0, subscription, callback, context, handle ); \
+     } \
+     DWORD WINAPI Fwpm##name##UnsubscribeChanges0( HANDLE engine, HANDLE handle ) \
+     { \
+@@ -225,22 +225,36 @@ GET_BY_ID( Connection, 0, BFE_CONNECTION, UINT64, FWPM_CONNECTION )
+ CREATE_ENUM( Connection, BFE_CONNECTION, FWPM_CONNECTION )
+ ENUM( Connection, 0, BFE_CONNECTION, FWPM_CONNECTION )
+ 
+-/* FIXME: the engine has no events yet, so that the version of the structure doesn't matter */
+ CREATE_ENUM( NetEvent, BFE_NET_EVENT, FWPM_NET_EVENT )
+-ENUM( NetEvent, 0, BFE_NET_EVENT, FWPM_NET_EVENT )
+-ENUM( NetEvent, 1, BFE_NET_EVENT, FWPM_NET_EVENT )
+-ENUM( NetEvent, 2, BFE_NET_EVENT, FWPM_NET_EVENT )
+-ENUM( NetEvent, 3, BFE_NET_EVENT, FWPM_NET_EVENT )
+-ENUM( NetEvent, 4, BFE_NET_EVENT, FWPM_NET_EVENT )
+-ENUM( NetEvent, 5, BFE_NET_EVENT, FWPM_NET_EVENT )
+ 
++#define NET_EVENT_ENUM( version ) \
++    DWORD WINAPI FwpmNetEventEnum##version( HANDLE engine, HANDLE handle, UINT32 count, \
++                                            FWPM_NET_EVENT##version ***entries, UINT32 *ret_count ) \
++    { \
++        UINT32 i; \
++        DWORD ret; \
++        \
++        TRACE( "%p %p %u %p %p\n", engine, handle, count, entries, ret_count ); \
++        if ((ret = enum_objects( engine, BFE_NET_EVENT, handle, count, (void ***)entries, ret_count ))) return ret; \
++        for (i = 0; i < *ret_count; i++) convert_net_event( (FWPM_NET_EVENT5 *)(*entries)[i], version ); \
++        return ERROR_SUCCESS; \
++    }
++
++NET_EVENT_ENUM( 0 )
++NET_EVENT_ENUM( 1 )
++NET_EVENT_ENUM( 2 )
++NET_EVENT_ENUM( 3 )
++NET_EVENT_ENUM( 4 )
++NET_EVENT_ENUM( 5 )
++
++/* a callback gets the next version of the structure */
+ #define NET_EVENT_SUBSCRIBE( version ) \
+     DWORD WINAPI FwpmNetEventSubscribe##version( HANDLE engine, const FWPM_NET_EVENT_SUBSCRIPTION0 *subscription, \
+                                                  FWPM_NET_EVENT_CALLBACK##version callback, const void *context, \
+                                                  HANDLE *handle ) \
+     { \
+         TRACE( "%p %p %p %p %p\n", engine, subscription, callback, context, handle ); \
+-        return subscribe( engine, BFE_NET_EVENT, subscription, callback, context, handle ); \
++        return subscribe( engine, BFE_NET_EVENT, version + 1, subscription, callback, context, handle ); \
+     }
+ 
+ NET_EVENT_SUBSCRIBE( 0 )
+@@ -265,7 +279,7 @@ DWORD WINAPI FwpmConnectionSubscribe0( HANDLE engine, const FWPM_CONNECTION_SUBS
+                                        FWPM_CONNECTION_CALLBACK0 callback, const void *context, HANDLE *handle )
+ {
+     TRACE( "%p %p %p %p %p\n", engine, subscription, callback, context, handle );
+-    return subscribe( engine, BFE_CONNECTION, subscription, callback, context, handle );
++    return subscribe( engine, BFE_CONNECTION, 0, subscription, callback, context, handle );
+ }
+ 
+ DWORD WINAPI FwpmConnectionUnsubscribe0( HANDLE engine, HANDLE handle )
+diff --git a/include/fwpmtypes.h b/include/fwpmtypes.h
+index db617d5..d7d7c5a 100644
+--- a/include/fwpmtypes.h
++++ b/include/fwpmtypes.h
+@@ -64,6 +64,10 @@ extern "C" {
+ #define FWPM_LAYER_FLAG_CLASSIFY_MOSTLY 0x00000004
+ #define FWPM_LAYER_FLAG_BUFFERED        0x00000008
+ 
++#define FWP_DIRECTION_IN      0x00003900
++#define FWP_DIRECTION_OUT     0x00003901
++#define FWP_DIRECTION_FORWARD 0x00003902
++
+ #define FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET            0x00000001
+ #define FWPM_NET_EVENT_IKEEXT_EM_FAILURE_FLAG_MULTIPLE 0x00000001
+ #define FWPM_NET_EVENT_IKEEXT_MM_FAILURE_FLAG_BENIGN   0x00000001
+-- 
+2.43.0
+

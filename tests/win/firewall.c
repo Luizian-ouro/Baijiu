@@ -5,6 +5,7 @@
  */
 #define COBJMACROS
 #define INITGUID
+#include <winsock2.h>
 #include <windows.h>
 #include <netfw.h>
 #include <stdio.h>
@@ -337,7 +338,8 @@ static void test_profiles(void)
 	CHECK((hr = INetFwPolicy2_get_FirewallEnabled(policy, NET_FW_PROFILE2_ALL, &value)) == E_INVALIDARG, "%#lx", hr);
 
 	hr = INetFwPolicy2_get_DefaultInboundAction(policy, NET_FW_PROFILE2_PUBLIC, &action);
-	CHECK(hr == S_OK && action == NET_FW_ACTION_BLOCK, "%#lx %d", hr, action);
+	/* "block" on Windows, but not here */
+	CHECK(hr == S_OK && (action == NET_FW_ACTION_BLOCK || action == NET_FW_ACTION_ALLOW), "%#lx %d", hr, action);
 	hr = INetFwPolicy2_get_DefaultOutboundAction(policy, NET_FW_PROFILE2_PUBLIC, &action);
 	CHECK(hr == S_OK && action == NET_FW_ACTION_ALLOW, "%#lx %d", hr, action);
 	hr = INetFwPolicy2_get_BlockAllInboundTraffic(policy, NET_FW_PROFILE2_PRIVATE, &value);
@@ -545,6 +547,138 @@ static void test_netsh(void)
 	CHECK(!ret && count_rules() == count, "%d", ret);
 }
 
+/* Is a connection to the other side of the network blocked?  Nothing answers there. */
+static int blocked(int port)
+{
+	SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+	SOCKADDR_IN addr = {AF_INET};
+	u_long nonblock = 1;
+	int ret, err;
+
+	ioctlsocket(s, FIONBIO, &nonblock);
+	addr.sin_port = htons(port);
+	addr.sin_addr.s_addr = inet_addr("198.51.100.1");
+	ret = connect(s, (SOCKADDR *)&addr, sizeof(addr));
+	err = WSAGetLastError();
+	CHECK(ret == -1 && (err == WSAEWOULDBLOCK || err == WSAEACCES), "%d %d", ret, err);
+	closesocket(s);
+	return err == WSAEACCES;
+}
+
+/* the service needs a moment to see a change */
+static int becomes(int port, int expected)
+{
+	DWORD start = GetTickCount();
+
+	while (blocked(port) != expected) {
+		if (GetTickCount() - start > 20000) return 0;
+		Sleep(20);
+	}
+	return 1;
+}
+
+static void test_blocking(void)
+{
+	NET_FW_ACTION old = NET_FW_ACTION_ALLOW;
+	SERVICE_STATUS status = {0};
+	SC_HANDLE manager, service;
+	INetFwRule *rule, *allow;
+	char buf[10];
+	SOCKET a, b;
+	SOCKADDR_IN addr = {AF_INET};
+	WSADATA data;
+	HRESULT hr;
+	int len = sizeof(addr);
+
+	WSAStartup(0x202, &data);
+	CHECK(!blocked(9), "blocked by another rule");
+
+	rule = new_rule(L"lsw block");
+	PUT(rule, Direction, NET_FW_RULE_DIR_OUT, S_OK);
+	PUT(rule, Protocol, 6, S_OK);
+	PUT(rule, RemotePorts, str(L"9,100-200"), S_OK);
+	PUT(rule, Action, NET_FW_ACTION_BLOCK, S_OK);
+	PUT(rule, Enabled, VARIANT_TRUE, S_OK);
+	CHECK((hr = INetFwRules_Add(rules, rule)) == S_OK, "%#lx", hr);
+	CHECK(becomes(9, 1), "not blocked");
+	CHECK(blocked(100) && blocked(200) && !blocked(10) && !blocked(201), "wrong ports");
+	manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+	service = OpenServiceW(manager, L"MpsSvc", SERVICE_QUERY_STATUS);
+	CHECK(service && QueryServiceStatus(service, &status) && status.dwCurrentState == SERVICE_RUNNING, "%lu", status.dwCurrentState);
+	CloseServiceHandle(service);
+	CloseServiceHandle(manager);
+	INetFwRule_Release(rule);
+	if (!(rule = find(L"lsw block", S_OK))) return;
+
+	PUT(rule, Enabled, VARIANT_FALSE, S_OK);
+	CHECK(becomes(9, 0), "still blocked");
+	PUT(rule, Enabled, VARIANT_TRUE, S_OK);
+	CHECK(becomes(9, 1), "not blocked");
+
+	/* programs */
+	PUT(rule, ApplicationName, str(L"%SystemRoot%\\system32\\cmd.exe"), S_OK);
+	CHECK(becomes(9, 0), "still blocked");
+	PUT(rule, ApplicationName, str(L"C:\\not there\\lsw.exe"), S_OK);
+	PUT(rule, ApplicationName, str(program), S_OK);
+	CHECK(becomes(9, 1), "not blocked");
+
+	/* addresses */
+	PUT(rule, RemoteAddresses, str(L"198.51.100.2-198.51.100.99"), S_OK);
+	CHECK(becomes(9, 0), "still blocked");
+	PUT(rule, RemoteAddresses, str(L"203.0.113.0/24,198.51.100.0/255.255.255.128"), S_OK);
+	CHECK(becomes(9, 1), "not blocked");
+	PUT(rule, RemoteAddresses, str(L"LocalSubnet"), S_OK);
+	CHECK(becomes(9, 0), "still blocked");
+	PUT(rule, RemoteAddresses, str(L"2001:db8::/32"), S_OK);
+	PUT(rule, RemotePorts, str(L"9"), S_OK);
+	CHECK(!blocked(9), "blocked");
+	PUT(rule, RemoteAddresses, str(L"*"), S_OK);
+	CHECK(becomes(9, 1), "not blocked");
+	CHECK(!blocked(100), "blocked");
+
+	/* it is no business of the firewall what a computer sends to itself */
+	PUT(rule, RemotePorts, str(L"*"), S_OK);
+	PUT(rule, Protocol, 256, S_OK);
+	CHECK(becomes(100, 1), "not blocked");
+	a = socket(AF_INET, SOCK_DGRAM, 0);
+	b = socket(AF_INET, SOCK_DGRAM, 0);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	bind(a, (SOCKADDR *)&addr, sizeof(addr));
+	getsockname(a, (SOCKADDR *)&addr, &len);
+	CHECK(sendto(b, "x", 1, 0, (SOCKADDR *)&addr, sizeof(addr)) == 1, "%d", WSAGetLastError());
+	CHECK(recv(a, buf, sizeof(buf), 0) == 1, "%d", WSAGetLastError());
+	addr.sin_addr.s_addr = inet_addr("198.51.100.1");
+	CHECK(sendto(b, "x", 1, 0, (SOCKADDR *)&addr, sizeof(addr)) == -1 && WSAGetLastError() == WSAEACCES, "%d", WSAGetLastError());
+	closesocket(a);
+	closesocket(b);
+
+	/* a rule that blocks counts more than one that allows */
+	allow = new_rule(L"lsw allow");
+	PUT(allow, Direction, NET_FW_RULE_DIR_OUT, S_OK);
+	PUT(allow, Protocol, 6, S_OK);
+	PUT(allow, RemotePorts, str(L"9"), S_OK);
+	PUT(allow, Enabled, VARIANT_TRUE, S_OK);
+	CHECK((hr = INetFwRules_Add(rules, allow)) == S_OK, "%#lx", hr);
+	INetFwRule_Release(allow);
+	Sleep(500);
+	CHECK(blocked(9), "not blocked");
+	INetFwRule_Release(rule);
+	CHECK((hr = INetFwRules_Remove(rules, str(L"lsw block"))) == S_OK, "%#lx", hr);
+	CHECK(becomes(100, 0), "still blocked");
+	CHECK(!blocked(9), "blocked");
+
+	/* block everything else */
+	CHECK((hr = INetFwPolicy2_get_DefaultOutboundAction(policy, NET_FW_PROFILE2_PUBLIC, &old)) == S_OK, "%#lx", hr);
+	hr = INetFwPolicy2_put_DefaultOutboundAction(policy, NET_FW_PROFILE2_PUBLIC, NET_FW_ACTION_BLOCK);
+	CHECK(hr == S_OK, "%#lx", hr);
+	CHECK(becomes(100, 1), "not blocked");
+	CHECK(!blocked(9), "blocked");
+	hr = INetFwPolicy2_put_DefaultOutboundAction(policy, NET_FW_PROFILE2_PUBLIC, old);
+	CHECK(hr == S_OK, "%#lx", hr);
+	CHECK(becomes(100, 0), "still blocked");
+	CHECK((hr = INetFwRules_Remove(rules, str(L"lsw allow"))) == S_OK, "%#lx", hr);
+}
+
 int main(void)
 {
 	HRESULT hr;
@@ -563,6 +697,7 @@ int main(void)
 		RUN(test_old);
 		RUN(test_script);
 		RUN(test_netsh);
+		RUN(test_blocking);
 		INetFwRules_Release(rules);
 		INetFwPolicy2_Release(policy);
 	}

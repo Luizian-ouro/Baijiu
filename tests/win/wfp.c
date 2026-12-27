@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * The Windows Filtering Platform: sessions, transactions and objects of the filter engine.
+ * The Windows Filtering Platform: sessions, transactions and objects of the filter engine, and what
+ * filters do with the sockets of programs.
  */
 #define INITGUID
 #include <winsock2.h>
@@ -9,6 +10,9 @@
 #include <fwpmu.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <mswsock.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "wintest.h"
@@ -822,6 +826,677 @@ static void test_rest(void)
 	EXPECT(IPsecGetStatistics0(engine, &stats), 0);
 }
 
+/* what filters do with sockets */
+
+static HANDLE rules;    /* a dynamic session */
+static USHORT tcp_port, udp_port;
+static SOCKET listener = INVALID_SOCKET, udp_server = INVALID_SOCKET;
+
+static SOCKADDR_IN loopback(USHORT port)
+{
+	SOCKADDR_IN addr = {0};
+
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	return addr;
+}
+
+/* a socket for 127.0.0.1 that has a port, or the error */
+static SOCKET open_socket(int type, USHORT *port)
+{
+	SOCKET s = socket(AF_INET, type, 0);
+	SOCKADDR_IN addr = loopback(0);
+	DWORD timeout = 10000;
+	int len = sizeof(addr), err;
+
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&timeout, sizeof(timeout));
+	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char *)&timeout, sizeof(timeout));
+	if (bind(s, (SOCKADDR *)&addr, sizeof(addr))) {
+		err = WSAGetLastError();
+		closesocket(s);
+		WSASetLastError(err);
+		return INVALID_SOCKET;
+	}
+	getsockname(s, (SOCKADDR *)&addr, &len);
+	*port = ntohs(addr.sin_port);
+	return s;
+}
+
+static BOOL readable(SOCKET s, int ms)
+{
+	struct timeval tv = {ms / 1000, ms % 1000 * 1000};
+	fd_set set;
+
+	FD_ZERO(&set);
+	FD_SET(s, &set);
+	return select(0, &set, NULL, NULL, &tv) == 1;
+}
+
+static void set_block(SOCKET s, u_long nonblock)
+{
+	CHECK(!ioctlsocket(s, FIONBIO, &nonblock), "%d", WSAGetLastError());
+}
+
+/* 0 if a connection to the listener works, or the error of connect */
+static int try_tcp(void)
+{
+	SOCKET c = socket(AF_INET, SOCK_STREAM, 0), a;
+	SOCKADDR_IN addr = loopback(tcp_port);
+	char buf[4] = "";
+	int err = 0;
+
+	if (connect(c, (SOCKADDR *)&addr, sizeof(addr))) err = WSAGetLastError();
+	else {
+		CHECK(readable(listener, 5000), "no connection");
+		a = accept(listener, NULL, NULL);
+		CHECK(a != INVALID_SOCKET, "%d", WSAGetLastError());
+		CHECK(send(c, "abc", 3, 0) == 3, "%d", WSAGetLastError());
+		CHECK(recv(a, buf, 3, 0) == 3 && !memcmp(buf, "abc", 3), "%d", WSAGetLastError());
+		closesocket(a);
+	}
+	closesocket(c);
+	return err;
+}
+
+/* the same for a datagram */
+static int try_udp(void)
+{
+	SOCKET c = socket(AF_INET, SOCK_DGRAM, 0);
+	SOCKADDR_IN addr = loopback(udp_port);
+	char buf[4] = "";
+	int err = 0;
+
+	if (sendto(c, "abc", 3, 0, (SOCKADDR *)&addr, sizeof(addr)) != 3) err = WSAGetLastError();
+	else {
+		CHECK(readable(udp_server, 5000), "no datagram");
+		CHECK(recv(udp_server, buf, 3, 0) == 3, "%d", WSAGetLastError());
+	}
+	closesocket(c);
+	return err;
+}
+
+static UINT64 add_rule(const GUID *layer, const GUID *sublayer, UINT32 action, UINT32 flags, UINT8 weight,
+		       FWPM_FILTER_CONDITION0 *conditions, UINT32 count)
+{
+	FWPM_FILTER0 f;
+	UINT64 id = 0;
+
+	init_filter(&f, layer, action);
+	if (sublayer) f.subLayerKey = *sublayer;
+	f.flags = flags;
+	f.weight.type = FWP_UINT8;
+	f.weight.uint8 = weight;
+	f.filterCondition = conditions;
+	f.numFilterConditions = count;
+	if (action & FWP_ACTION_FLAG_CALLOUT) f.action.calloutKey = callout;
+	EXPECT(FwpmFilterAdd0(rules, &f, NULL, &id), 0);
+	return id;
+}
+
+static void remove_rule(UINT64 id)
+{
+	EXPECT(FwpmFilterDeleteById0(rules, id), 0);
+}
+
+/* does a block filter with this condition and one for the port apply to connections? */
+static BOOL blocks(const GUID *field, FWP_MATCH_TYPE match, FWP_DATA_TYPE type, UINT64 data)
+{
+	FWPM_FILTER_CONDITION0 cond[2] = {{{0}}};
+	UINT64 id;
+	int err;
+
+	cond[0].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+	cond[0].conditionValue.type = FWP_UINT16;
+	cond[0].conditionValue.uint16 = tcp_port;
+	cond[1].fieldKey = *field;
+	cond[1].matchType = match;
+	cond[1].conditionValue.type = type;
+	if (type == FWP_UINT64) cond[1].conditionValue.uint64 = &data;
+	else if (type == FWP_UINT8) cond[1].conditionValue.uint8 = data;
+	else if (type == FWP_UINT16) cond[1].conditionValue.uint16 = data;
+	else if (type == FWP_UINT32) cond[1].conditionValue.uint32 = data;
+	else cond[1].conditionValue.byteBlob = (void *)(ULONG_PTR)data;
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, cond, 2);
+	err = try_tcp();
+	CHECK(!err || err == WSAEACCES, "%d", err);
+	remove_rule(id);
+	return err != 0;
+}
+
+#define PTR(x) ((UINT64)(ULONG_PTR)(x))
+
+static void test_block_connect(void)
+{
+	FWP_V4_ADDR_AND_MASK net = {INADDR_LOOPBACK, 0xff000000}, other_net = {0x0a000000, 0xff000000};
+	FWP_RANGE0 range = {{FWP_UINT16}, {FWP_UINT16}};
+	FWP_BYTE_BLOB *app = NULL, *other_app = NULL, sd_blob;
+	WCHAR path[MAX_PATH];
+	PSECURITY_DESCRIPTOR sd;
+	NET_LUID luid;
+	ULONG size;
+	UINT64 id;
+	int i;
+
+	CHECK(!try_tcp(), "can't connect");
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	CHECK(try_udp() == WSAEACCES, "not blocked");
+	remove_rule(id);
+	CHECK(!try_tcp(), "still blocked");
+	CHECK(!try_udp(), "still blocked");
+
+	CHECK(blocks(&FWPM_CONDITION_IP_PROTOCOL, FWP_MATCH_EQUAL, FWP_UINT8, IPPROTO_TCP), "protocol");
+	CHECK(!blocks(&FWPM_CONDITION_IP_PROTOCOL, FWP_MATCH_EQUAL, FWP_UINT8, IPPROTO_UDP), "other protocol");
+	CHECK(blocks(&FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_UINT32, INADDR_LOOPBACK), "address");
+	CHECK(!blocks(&FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_UINT32, INADDR_LOOPBACK + 1), "address");
+	CHECK(blocks(&FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_V4_ADDR_MASK, PTR(&net)), "network");
+	CHECK(!blocks(&FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_V4_ADDR_MASK, PTR(&other_net)), "network");
+	CHECK(blocks(&FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_NOT_EQUAL, FWP_V4_ADDR_MASK, PTR(&other_net)), "inverted");
+	CHECK(blocks(&FWPM_CONDITION_IP_LOCAL_ADDRESS, FWP_MATCH_EQUAL, FWP_UINT32, INADDR_LOOPBACK), "local address");
+	CHECK(blocks(&FWPM_CONDITION_IP_LOCAL_ADDRESS_TYPE, FWP_MATCH_EQUAL, FWP_UINT8, 1), "unicast");
+	CHECK(blocks(&FWPM_CONDITION_IP_DESTINATION_ADDRESS_TYPE, FWP_MATCH_EQUAL, FWP_UINT8, 1), "unicast");
+	CHECK(!blocks(&FWPM_CONDITION_IP_DESTINATION_ADDRESS_TYPE, FWP_MATCH_EQUAL, FWP_UINT8, 3), "multicast");
+	CHECK(blocks(&FWPM_CONDITION_FLAGS, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT32, FWP_CONDITION_FLAG_IS_LOOPBACK), "loopback");
+	CHECK(!blocks(&FWPM_CONDITION_FLAGS, FWP_MATCH_FLAGS_NONE_SET, FWP_UINT32, FWP_CONDITION_FLAG_IS_LOOPBACK), "loopback");
+	range.valueLow.uint16 = tcp_port - 1;
+	range.valueHigh.uint16 = tcp_port;
+	CHECK(blocks(&FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_RANGE, FWP_RANGE_TYPE, PTR(&range)), "range");
+	/* conditions with the same field are alternatives */
+	CHECK(blocks(&FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, FWP_UINT16, 1), "alternatives");
+
+	for (i = 1; i < 100; i++) {
+		MIB_IF_ROW2 row = {{0}};
+
+		row.InterfaceIndex = i;
+		if (!GetIfEntry2(&row) && row.Type == IF_TYPE_SOFTWARE_LOOPBACK) break;
+	}
+	CHECK(!ConvertInterfaceIndexToLuid(i, &luid), "no loopback interface");
+	CHECK(blocks(&FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_MATCH_EQUAL, FWP_UINT64, luid.Value), "interface");
+	CHECK(!blocks(&FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_MATCH_NOT_EQUAL, FWP_UINT64, luid.Value), "interface");
+	CHECK(blocks(&FWPM_CONDITION_INTERFACE_TYPE, FWP_MATCH_EQUAL, FWP_UINT32, IF_TYPE_SOFTWARE_LOOPBACK), "interface type");
+	CHECK(!blocks(&FWPM_CONDITION_TUNNEL_TYPE, FWP_MATCH_EQUAL, FWP_UINT32, 1), "tunnel type");
+
+	GetModuleFileNameW(NULL, path, MAX_PATH);
+	EXPECT(FwpmGetAppIdFromFileName0(path, &app), 0);
+	EXPECT(FwpmGetAppIdFromFileName0(L"C:\\windows\\system32\\cmd.exe", &other_app), 0);
+	if (app && other_app) {
+		CHECK(blocks(&FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE, PTR(app)), "program");
+		CHECK(!blocks(&FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE, PTR(other_app)), "other program");
+	}
+	FwpmFreeMemory0((void **)&app);
+	FwpmFreeMemory0((void **)&other_app);
+
+	for (i = 0; i < 2; i++) {
+		ConvertStringSecurityDescriptorToSecurityDescriptorW(i ? L"O:SYG:SYD:(A;;CC;;;S-1-5-20)" :
+				L"O:SYG:SYD:(A;;CC;;;IU)(A;;CC;;;BA)(A;;CC;;;WD)", SDDL_REVISION_1, &sd, &size);
+		sd_blob.data = sd;
+		sd_blob.size = size;
+		CHECK(blocks(&FWPM_CONDITION_ALE_USER_ID, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE, PTR(&sd_blob)) == !i,
+		      "user %d", i);
+		LocalFree(sd);
+	}
+}
+
+static void test_arbitration(void)
+{
+	const GUID *layer = &FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+	FWPM_SUBLAYER0 low = {{0}};
+	FWPM_CALLOUT0 c = {{0}};
+	UINT64 a, b;
+
+	EXPECT(add_sublayer(rules, &sub, NULL, 0), 0);
+	low.subLayerKey = other;
+	low.displayData.name = (WCHAR *)L"low";
+	low.weight = 0x1000;
+	EXPECT(FwpmSubLayerAdd0(rules, &low, NULL), 0);
+	c.calloutKey = callout;
+	c.displayData.name = (WCHAR *)L"callout";
+	c.applicableLayer = *layer;
+	EXPECT(FwpmCalloutAdd0(rules, &c, NULL, NULL), 0);
+
+	/* in a sublayer the weight decides */
+	a = add_rule(layer, &sub, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	b = add_rule(layer, &sub, FWP_ACTION_PERMIT, 0, 2, NULL, 0);
+	CHECK(!try_tcp(), "blocked");
+	remove_rule(b);
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	b = add_rule(layer, &sub, FWP_ACTION_PERMIT, 0, 0, NULL, 0);
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	remove_rule(b);
+	/* another one can't allow what a sublayer has blocked, but block what was allowed */
+	b = add_rule(layer, &other, FWP_ACTION_PERMIT, 0, 5, NULL, 0);
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	remove_rule(a);
+	remove_rule(b);
+	a = add_rule(layer, &sub, FWP_ACTION_PERMIT, 0, 1, NULL, 0);
+	b = add_rule(layer, &other, FWP_ACTION_BLOCK, 0, 5, NULL, 0);
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	remove_rule(a);
+	/* unless it was for good */
+	a = add_rule(layer, &sub, FWP_ACTION_PERMIT, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, 1, NULL, 0);
+	CHECK(!try_tcp(), "blocked");
+	remove_rule(a);
+	remove_rule(b);
+
+	/* there is no driver for this callout */
+	a = add_rule(layer, &sub, FWP_ACTION_CALLOUT_TERMINATING, 0, 1, NULL, 0);
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	remove_rule(a);
+	a = add_rule(layer, &sub, FWP_ACTION_CALLOUT_TERMINATING, FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED, 1, NULL, 0);
+	CHECK(!try_tcp(), "blocked");
+	remove_rule(a);
+	a = add_rule(layer, &sub, FWP_ACTION_CALLOUT_INSPECTION, 0, 1, NULL, 0);
+	CHECK(!try_tcp(), "blocked");
+	remove_rule(a);
+
+	/* what an aborted transaction did has no effect, and that of others comes with the commit */
+	EXPECT(FwpmTransactionBegin0(rules, 0), 0);
+	add_rule(layer, &sub, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	CHECK(!try_tcp(), "blocked");
+	EXPECT(FwpmTransactionAbort0(rules), 0);
+	CHECK(!try_tcp(), "blocked");
+	EXPECT(FwpmTransactionBegin0(rules, 0), 0);
+	a = add_rule(layer, &sub, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	CHECK(!try_tcp(), "blocked");
+	EXPECT(FwpmTransactionCommit0(rules), 0);
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	remove_rule(a);
+}
+
+static void test_block_server(void)
+{
+	SOCKADDR_IN addr = loopback(tcp_port);
+	FWPM_FILTER_CONDITION0 cond = {{0}};
+	OVERLAPPED ov = {0};
+	LPFN_ACCEPTEX accept_ex = NULL;
+	GUID guid = WSAID_ACCEPTEX;
+	SOCKET s, c, a;
+	char buf[200] = "";
+	USHORT port;
+	DWORD size;
+	UINT64 id;
+	int ret;
+
+	/* bind */
+	id = add_rule(&FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	s = open_socket(SOCK_STREAM, &port);
+	CHECK(s == INVALID_SOCKET && WSAGetLastError() == WSAEACCES, "%d", WSAGetLastError());
+	/* a client that doesn't call bind gets a port too */
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	CHECK(try_udp() == WSAEACCES, "not blocked");
+	remove_rule(id);
+	cond.fieldKey = FWPM_CONDITION_IP_LOCAL_PORT;
+	cond.conditionValue.type = FWP_UINT16;
+	cond.conditionValue.uint16 = 7777;
+	id = add_rule(&FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, &cond, 1);
+	s = open_socket(SOCK_STREAM, &port);
+	CHECK(s != INVALID_SOCKET, "%d", WSAGetLastError());
+	closesocket(s);
+	s = socket(AF_INET, SOCK_STREAM, 0);
+	addr.sin_port = htons(7777);
+	CHECK(bind(s, (SOCKADDR *)&addr, sizeof(addr)) && WSAGetLastError() == WSAEACCES, "%d", WSAGetLastError());
+	remove_rule(id);
+	/* the socket can still be used */
+	addr.sin_port = 0;
+	CHECK(!bind(s, (SOCKADDR *)&addr, sizeof(addr)), "%d", WSAGetLastError());
+
+	/* listen */
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_LISTEN_V4, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	CHECK(listen(s, 1) && WSAGetLastError() == WSAEACCES, "%d", WSAGetLastError());
+	CHECK(!try_tcp(), "blocked");
+	remove_rule(id);
+	CHECK(!listen(s, 1), "%d", WSAGetLastError());
+	closesocket(s);
+
+	/* a connection that arrives */
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	addr = loopback(tcp_port);
+	c = socket(AF_INET, SOCK_STREAM, 0);
+	set_block(c, 1);
+	connect(c, (SOCKADDR *)&addr, sizeof(addr));
+	CHECK(!readable(listener, 300), "the connection arrived");
+	set_block(listener, 1);
+	a = accept(listener, NULL, NULL);
+	CHECK(a == INVALID_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK, "%d", WSAGetLastError());
+	set_block(listener, 0);
+	closesocket(c);
+
+	/* AcceptEx waits for one that is allowed */
+	a = socket(AF_INET, SOCK_STREAM, 0);
+	WSAIoctl(listener, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &accept_ex, sizeof(accept_ex), &size, NULL, NULL);
+	ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+	ret = accept_ex(listener, a, buf, 0, sizeof(addr) + 16, sizeof(addr) + 16, &size, &ov);
+	CHECK(!ret && WSAGetLastError() == ERROR_IO_PENDING, "%d", WSAGetLastError());
+	c = socket(AF_INET, SOCK_STREAM, 0);
+	set_block(c, 1);
+	connect(c, (SOCKADDR *)&addr, sizeof(addr));
+	CHECK(WaitForSingleObject(ov.hEvent, 300) == WAIT_TIMEOUT, "accepted");
+	closesocket(c);
+	remove_rule(id);
+	c = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(!connect(c, (SOCKADDR *)&addr, sizeof(addr)), "%d", WSAGetLastError());
+	CHECK(!WaitForSingleObject(ov.hEvent, 5000), "not accepted");
+	CHECK(GetOverlappedResult((HANDLE)listener, &ov, &size, FALSE), "%lu", GetLastError());
+	closesocket(c);
+	closesocket(a);
+	CloseHandle(ov.hEvent);
+	CHECK(!try_tcp(), "blocked");
+}
+
+static void test_block_datagrams(void)
+{
+	SOCKADDR_IN addr, from;
+	FWPM_FILTER_CONDITION0 cond = {{0}};
+	int len = sizeof(from), i;
+	char buf[16] = "";
+	USHORT port;
+	SOCKET c;
+	UINT64 id;
+
+	/* datagrams that arrive */
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	c = open_socket(SOCK_DGRAM, &port);
+	addr = loopback(udp_port);
+	for (i = 0; i < 3; i++)
+		CHECK(sendto(c, "lost", 4, 0, (SOCKADDR *)&addr, sizeof(addr)) == 4, "%d", WSAGetLastError());
+	CHECK(!readable(udp_server, 300), "a datagram arrived");
+	set_block(udp_server, 1);
+	CHECK(recv(udp_server, buf, sizeof(buf), 0) == -1 && WSAGetLastError() == WSAEWOULDBLOCK, "%d", WSAGetLastError());
+	set_block(udp_server, 0);
+
+	/* the answer to one that was sent */
+	from = loopback(port);
+	CHECK(sendto(udp_server, "hello", 5, 0, (SOCKADDR *)&from, sizeof(from)) == 5, "%d", WSAGetLastError());
+	CHECK(readable(c, 5000), "no answer");
+	CHECK(recvfrom(c, buf, sizeof(buf), 0, (SOCKADDR *)&from, &len) == 5 && !memcmp(buf, "hello", 5), "%d", WSAGetLastError());
+	CHECK(ntohs(from.sin_port) == udp_port, "%u", ntohs(from.sin_port));
+	remove_rule(id);
+	CHECK(sendto(c, "again", 5, 0, (SOCKADDR *)&addr, sizeof(addr)) == 5, "%d", WSAGetLastError());
+	CHECK(recv(udp_server, buf, sizeof(buf), 0) == 5 && !memcmp(buf, "again", 5), "%d", WSAGetLastError());
+
+	/* one destination only */
+	cond.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+	cond.conditionValue.type = FWP_UINT16;
+	cond.conditionValue.uint16 = udp_port;
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, &cond, 1);
+	CHECK(sendto(c, "x", 1, 0, (SOCKADDR *)&addr, sizeof(addr)) == -1 && WSAGetLastError() == WSAEACCES, "%d", WSAGetLastError());
+	from = loopback(port);
+	CHECK(sendto(c, "self", 4, 0, (SOCKADDR *)&from, sizeof(from)) == 4, "%d", WSAGetLastError());
+	CHECK(recv(c, buf, sizeof(buf), 0) == 4, "%d", WSAGetLastError());
+	CHECK(connect(c, (SOCKADDR *)&addr, sizeof(addr)) && WSAGetLastError() == WSAEACCES, "%d", WSAGetLastError());
+	remove_rule(id);
+	CHECK(!connect(c, (SOCKADDR *)&addr, sizeof(addr)), "%d", WSAGetLastError());
+	CHECK(send(c, "conn", 4, 0) == 4, "%d", WSAGetLastError());
+	CHECK(recv(udp_server, buf, sizeof(buf), 0) == 4, "%d", WSAGetLastError());
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, &cond, 1);
+	CHECK(send(c, "x", 1, 0) == -1 && WSAGetLastError() == WSAEACCES, "%d", WSAGetLastError());
+	remove_rule(id);
+	CHECK(send(c, "back", 4, 0) == 4, "%d", WSAGetLastError());
+	CHECK(recv(udp_server, buf, sizeof(buf), 0) == 4 && !memcmp(buf, "back", 4), "%d", WSAGetLastError());
+	closesocket(c);
+}
+
+/* a connection that isn't allowed any more stands still */
+static void test_existing(void)
+{
+	SOCKET c = socket(AF_INET, SOCK_STREAM, 0), a;
+	SOCKADDR_IN addr = loopback(tcp_port);
+	char buf[16];
+	UINT64 id;
+	int ret;
+
+	CHECK(!connect(c, (SOCKADDR *)&addr, sizeof(addr)), "%d", WSAGetLastError());
+	a = accept(listener, NULL, NULL);
+	CHECK(a != INVALID_SOCKET, "%d", WSAGetLastError());
+	CHECK(send(a, "one", 3, 0) == 3, "%d", WSAGetLastError());
+	CHECK(recv(c, buf, 3, 0) == 3, "%d", WSAGetLastError());
+
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	send(a, "two", 3, 0);
+	CHECK(!readable(c, 500), "data arrived");
+	set_block(c, 1);
+	ret = send(c, "abc", 3, 0);
+	CHECK(ret == -1 && WSAGetLastError() == WSAEWOULDBLOCK, "%d %d", ret, WSAGetLastError());
+	set_block(c, 0);
+	remove_rule(id);
+	CHECK(readable(c, 10000), "no data");
+	CHECK(recv(c, buf, 3, 0) == 3 && !memcmp(buf, "two", 3), "%d", WSAGetLastError());
+	CHECK(send(c, "abc", 3, 0) == 3, "%d", WSAGetLastError());
+	CHECK(readable(a, 5000), "no data");
+	CHECK(recv(a, buf, 3, 0) == 3, "%d", WSAGetLastError());
+	closesocket(a);
+	closesocket(c);
+}
+
+static struct {
+	HANDLE event;
+	LONG count;
+	USHORT port;     /* that we look for */
+	UINT64 filter;
+	UINT16 layer;
+	UINT32 flags, local, remote, direction;
+	UINT8 proto;
+	BOOL loopback, app, sid;
+} blocked;
+
+static void check_blocked(const FWPM_NET_EVENT_HEADER0 *h)
+{
+	WCHAR path[MAX_PATH];
+	FWP_BYTE_BLOB *app = NULL;
+
+	blocked.flags = h->flags;
+	blocked.local = h->localAddrV4;
+	blocked.remote = h->remoteAddrV4;
+	blocked.proto = h->ipProtocol;
+	blocked.sid = h->userId && IsValidSid(h->userId);
+	GetModuleFileNameW(NULL, path, MAX_PATH);
+	EXPECT(FwpmGetAppIdFromFileName0(path, &app), 0);
+	blocked.app = app && app->size == h->appId.size && !memcmp(app->data, h->appId.data, app->size);
+	if (!blocked.app) printf("application \"%ls\", not \"%ls\"\n", h->appId.data ? (WCHAR *)h->appId.data : L"", app ? (WCHAR *)app->data : L"");
+	FwpmFreeMemory0((void **)&app);
+}
+
+static void CALLBACK event_callback(void *ctx, const FWPM_NET_EVENT1 *event)
+{
+	CHECK(ctx == &blocked, "%p", ctx);
+	CHECK(event->type == FWPM_NET_EVENT_TYPE_CLASSIFY_DROP, "%u", event->type);
+	if (event->type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP || event->header.remotePort != blocked.port) return;
+	check_blocked((const FWPM_NET_EVENT_HEADER0 *)&event->header);
+	blocked.filter = event->classifyDrop->filterId;
+	blocked.layer = event->classifyDrop->layerId;
+	blocked.direction = event->classifyDrop->msFwpDirection;
+	blocked.loopback = event->classifyDrop->isLoopback;
+	InterlockedIncrement(&blocked.count);
+	SetEvent(blocked.event);
+}
+
+static void test_events(void)
+{
+	const UINT32 flags = FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET | FWPM_NET_EVENT_FLAG_LOCAL_ADDR_SET |
+			     FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET | FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET |
+			     FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET | FWPM_NET_EVENT_FLAG_APP_ID_SET |
+			     FWPM_NET_EVENT_FLAG_USER_ID_SET | FWPM_NET_EVENT_FLAG_IP_VERSION_SET;
+	FWPM_NET_EVENT_ENUM_TEMPLATE0 template = {{0}};
+	FWPM_NET_EVENT_SUBSCRIPTION0 subscription = {0};
+	HANDLE handle = NULL, enumeration = NULL;
+	FWPM_FILTER_CONDITION0 cond = {{0}};
+	FWPM_NET_EVENT0 **events0 = NULL;
+	FWPM_NET_EVENT1 **events1 = NULL;
+	FWPM_NET_EVENT2 **events = NULL;
+	FWP_VALUE0 value = {FWP_UINT32}, *old = NULL;
+	FWPM_LAYER0 *layer = NULL;
+	UINT32 count = 0, i, n;
+	UINT64 id;
+
+	blocked.event = CreateEventW(NULL, FALSE, FALSE, NULL);
+	blocked.port = tcp_port;
+	EXPECT(FwpmNetEventSubscribe0(rules, &subscription, event_callback, &blocked, &handle), 0);
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	CHECK(!WaitForSingleObject(blocked.event, 5000), "no event");
+	CHECK((blocked.flags & flags) == flags, "%#x", blocked.flags);
+	CHECK(blocked.filter == id, "%llu %llu", blocked.filter, id);
+	EXPECT(FwpmLayerGetByKey0(rules, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, &layer), 0);
+	CHECK(layer && blocked.layer == layer->layerId, "%u %u", blocked.layer, layer ? layer->layerId : 0);
+	FwpmFreeMemory0((void **)&layer);
+	CHECK(blocked.remote == INADDR_LOOPBACK, "%#x", blocked.remote);
+	CHECK(blocked.local == INADDR_LOOPBACK, "%#x", blocked.local);
+	CHECK(blocked.proto == IPPROTO_TCP, "%u", blocked.proto);
+	CHECK(blocked.direction == 0x3901, "%#x", blocked.direction);
+	CHECK(blocked.loopback, "not loopback");
+	CHECK(blocked.app, "wrong program");
+	CHECK(blocked.sid, "no user");
+	EXPECT(FwpmNetEventUnsubscribe0(rules, handle), 0);
+	i = blocked.count;
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	CHECK(WaitForSingleObject(blocked.event, 300) == WAIT_TIMEOUT, "an event");
+	CHECK(blocked.count == (LONG)i, "%ld", blocked.count);
+
+	/* they can be enumerated too */
+	GetSystemTimeAsFileTime(&template.endTime);
+	template.endTime.dwHighDateTime++;
+	cond.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+	cond.conditionValue.type = FWP_UINT16;
+	cond.conditionValue.uint16 = tcp_port;
+	template.filterCondition = &cond;
+	template.numFilterConditions = 1;
+	EXPECT(FwpmNetEventCreateEnumHandle0(rules, &template, &enumeration), 0);
+	EXPECT(FwpmNetEventEnum2(rules, enumeration, 1000, &events, &count), 0);
+	CHECK(count >= 2, "%u", count);
+	for (i = n = 0; i < count; i++) {
+		CHECK(events[i]->type == FWPM_NET_EVENT_TYPE_CLASSIFY_DROP, "%u", events[i]->type);
+		CHECK(events[i]->header.remotePort == tcp_port, "%u", events[i]->header.remotePort);
+		CHECK(events[i]->header.addressFamily == FWP_AF_INET, "%u", events[i]->header.addressFamily);
+		if (events[i]->classifyDrop->filterId == id) n++;
+	}
+	CHECK(n == 2, "%u", n);
+	FwpmFreeMemory0((void **)&events);
+	EXPECT(FwpmNetEventDestroyEnumHandle0(rules, enumeration), 0);
+	EXPECT(FwpmNetEventCreateEnumHandle0(rules, &template, &enumeration), 0);
+	EXPECT(FwpmNetEventEnum0(rules, enumeration, 1, &events0, &count), 0);
+	CHECK(count == 1 && events0[0]->type == FWPM_NET_EVENT_TYPE_CLASSIFY_DROP && events0[0]->classifyDrop->filterId, "%u", count);
+	FwpmFreeMemory0((void **)&events0);
+	EXPECT(FwpmNetEventEnum1(rules, enumeration, 1, &events1, &count), 0);
+	CHECK(count == 1 && events1[0]->type == FWPM_NET_EVENT_TYPE_CLASSIFY_DROP && events1[0]->classifyDrop->filterId, "%u", count);
+	FwpmFreeMemory0((void **)&events1);
+	EXPECT(FwpmNetEventDestroyEnumHandle0(rules, enumeration), 0);
+
+	/* unless somebody doesn't want them */
+	EXPECT(FwpmEngineGetOption0(engine, FWPM_ENGINE_COLLECT_NET_EVENTS, &old), 0);
+	EXPECT(FwpmEngineSetOption0(engine, FWPM_ENGINE_COLLECT_NET_EVENTS, &value), 0);
+	EXPECT(FwpmNetEventCreateEnumHandle0(rules, &template, &enumeration), FWP_E_NET_EVENTS_DISABLED);
+	value.uint32 = old ? old->uint32 : 1;
+	EXPECT(FwpmEngineSetOption0(engine, FWPM_ENGINE_COLLECT_NET_EVENTS, &value), 0);
+	FwpmFreeMemory0((void **)&old);
+	remove_rule(id);
+	CloseHandle(blocked.event);
+}
+
+/* the same filters for IPv6, where a socket can also be used for IPv4 */
+static void test_ipv6(void)
+{
+	SOCKADDR_IN6 addr = {AF_INET6}, addr6;
+	SOCKADDR_IN addr4;
+	SOCKET s = socket(AF_INET6, SOCK_STREAM, 0), c;
+	int len = sizeof(addr), off = 0;
+	UINT64 id;
+
+	addr.sin6_addr = in6addr_loopback;
+	if (s == INVALID_SOCKET || bind(s, (SOCKADDR *)&addr, sizeof(addr))) {
+		printf("no IPv6 here, error %d\n", WSAGetLastError());
+		if (s != INVALID_SOCKET) closesocket(s);
+		return;
+	}
+	closesocket(s);
+	s = socket(AF_INET6, SOCK_STREAM, 0);
+	setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&off, sizeof(off));
+	addr.sin6_addr = in6addr_any;
+	CHECK(!bind(s, (SOCKADDR *)&addr, sizeof(addr)), "%d", WSAGetLastError());
+	CHECK(!listen(s, 5), "%d", WSAGetLastError());
+	getsockname(s, (SOCKADDR *)&addr, &len);
+	addr4 = loopback(ntohs(addr.sin6_port));
+	addr6 = addr;
+	addr6.sin6_addr = in6addr_loopback;
+
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_CONNECT_V6, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	c = socket(AF_INET6, SOCK_STREAM, 0);
+	CHECK(connect(c, (SOCKADDR *)&addr6, sizeof(addr6)) && WSAGetLastError() == WSAEACCES, "%d", WSAGetLastError());
+	closesocket(c);
+	c = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(!connect(c, (SOCKADDR *)&addr4, sizeof(addr4)), "%d", WSAGetLastError());
+	closesocket(c);
+	remove_rule(id);
+
+	/* the filters for IPv4 count for its connections */
+	CHECK(readable(s, 5000), "no connection");
+	closesocket(accept(s, NULL, NULL));
+	id = add_rule(&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	c = socket(AF_INET, SOCK_STREAM, 0);
+	set_block(c, 1);
+	connect(c, (SOCKADDR *)&addr4, sizeof(addr4));
+	CHECK(!readable(s, 300), "a connection");
+	closesocket(c);
+	c = socket(AF_INET6, SOCK_STREAM, 0);
+	CHECK(!connect(c, (SOCKADDR *)&addr6, sizeof(addr6)), "%d", WSAGetLastError());
+	CHECK(readable(s, 5000), "no connection");
+	closesocket(c);
+	remove_rule(id);
+	closesocket(s);
+}
+
+static void test_filtering(void)
+{
+	rules = open_flags(FWPM_SESSION_FLAG_DYNAMIC);
+	listener = open_socket(SOCK_STREAM, &tcp_port);
+	udp_server = open_socket(SOCK_DGRAM, &udp_port);
+	CHECK(listener != INVALID_SOCKET && udp_server != INVALID_SOCKET, "no sockets");
+	CHECK(!listen(listener, 5), "%d", WSAGetLastError());
+
+	test_block_connect();
+	test_arbitration();
+	test_block_server();
+	test_block_datagrams();
+	test_existing();
+	test_events();
+	test_ipv6();
+
+	/* the filters end with their session */
+	add_rule(&FWPM_LAYER_ALE_AUTH_CONNECT_V4, NULL, FWP_ACTION_BLOCK, 0, 1, NULL, 0);
+	CHECK(try_tcp() == WSAEACCES, "not blocked");
+	EXPECT(FwpmEngineClose0(rules), 0);
+	CHECK(!try_tcp(), "still blocked");
+	closesocket(listener);
+	closesocket(udp_server);
+}
+
+/* allow everything for a while, but have the filters look at it */
+static int permit_all(int secs)
+{
+	const GUID *layers[] = {
+		&FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4, &FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6,
+		&FWPM_LAYER_ALE_AUTH_LISTEN_V4, &FWPM_LAYER_ALE_AUTH_LISTEN_V6,
+		&FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+		&FWPM_LAYER_ALE_AUTH_CONNECT_V4, &FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+	};
+	FWPM_FILTER_CONDITION0 cond = {{0}};
+	int i;
+
+	rules = open_flags(FWPM_SESSION_FLAG_DYNAMIC);
+	cond.fieldKey = FWPM_CONDITION_FLAGS;
+	cond.matchType = FWP_MATCH_FLAGS_ANY_SET;
+	cond.conditionValue.type = FWP_UINT32;
+	cond.conditionValue.uint32 = 0x80000000;
+	for (i = 0; i < 8; i++) {
+		add_rule(layers[i], NULL, FWP_ACTION_BLOCK, 0, 2, &cond, 1);
+		add_rule(layers[i], NULL, FWP_ACTION_PERMIT, 0, 1, NULL, 0);
+	}
+	printf("ready\n");
+	fflush(stdout);
+	Sleep(secs * 1000);
+	return failures != 0;
+}
+
 int main(int argc, char **argv)
 {
 	WSADATA wsa;
@@ -834,6 +1509,7 @@ int main(int argc, char **argv)
 		EXPECT(FwpmTransactionBegin0(h, 0), 0);
 		TerminateProcess(GetCurrentProcess(), failures ? 1 : 42);
 	}
+	if (argc > 2 && !strcmp(argv[1], "permit")) return permit_all(atoi(argv[2]));
 	WSAStartup(0x202, &wsa);
 	RUN(test_open);
 	RUN(test_layers);
@@ -846,6 +1522,7 @@ int main(int argc, char **argv)
 	RUN(test_options);
 	RUN(test_persistence);
 	RUN(test_rest);
+	RUN(test_filtering);
 	{
 		char cmd[MAX_PATH + 10];
 		STARTUPINFOA si = {sizeof(si)};

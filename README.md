@@ -127,8 +127,11 @@ and every Windows program that they run, can then send the traffic of this machi
 can who installs a VPN client. They can't change the interfaces that Linux has itself. Name servers that a VPN
 brings along are used where systemd-resolved is in charge of them.
 
-Rules that programs add to the firewall of Windows, and filters that they add to the Windows Filtering Platform, are
-kept and shown, but **not enforced**. That includes the "kill switch" of VPN clients. Use the firewall of Linux.
+Rules of the Windows Firewall that block something, and filters that programs add to the Windows Filtering Platform, such
+as the "kill switch" of a VPN client, apply to the Windows programs of the same prefix. **They don't apply to Linux programs,
+and they are no protection against a program that means harm**, because it can go around them. Name lookups are not covered
+either: Linux does them for the Windows programs. Unlike on Windows, connections from outside are allowed unless something
+blocks them. To protect the machine, use the firewall of Linux.
 
 Programs that talk to USB devices themselves, such as tools that flash, configure or debug a
 device with WinUSB or libusb, need access to it. Linux gives it only to root, unless a rule says
@@ -167,8 +170,8 @@ If the kernel is locked down, as it is with Secure Boot on many distributions, o
 processor registers and PCI configuration space remains.
 
 What does not work: drivers that need interrupts or DMA, which most drivers for PCI cards
-do, and drivers that look into undocumented structures of the Windows kernel, or patch it. Network
-filters, such as those of firewalls, and file systems that manage a disk themselves need parts of the Windows
+do, and drivers that look into undocumented structures of the Windows kernel, or patch it. Drivers
+that filter network packets, and file systems that manage a disk themselves, need parts of the Windows
 kernel that LSW does not have yet.
 
 ## Anti-cheat systems

@@ -407,16 +407,39 @@ than with a network card. It needs a few things that are useful elsewhere, too:
 instead of calling the functions. Routes that are added with `route -p` are kept in the registry, and `ndis.sys` adds them
 when the adapter starts.
 
-The firewall of Windows is only a list here. Programs can add, change and look up rules through its objects
-(`HNetCfg.FwPolicy2` and the older ones) or with `netsh advfirewall` and `netsh firewall`; installers and VPN clients do that, and
-many give up when it fails. The rules are in the registry where Windows has them. **Nothing enforces them**, and so the
-firewall says that it is off until a program turns it on. What may come in and go out is up to the firewall of Linux.
-
 The Windows Filtering Platform, which firewalls and VPN clients use directly (`fwpuclnt.dll`), has its engine in a service
 as on Windows (`dlls/bfe`, the Base Filtering Engine), which starts when the first program needs it. It keeps the
 providers, sublayers, callouts, provider contexts and filters, with sessions, transactions, notifications, access rights and
 the objects that outlive a restart, and it knows the layers of Windows with their fields, so filters are checked and
-weighted as there. **It doesn't filter anything yet.**
+weighted as there.
+
+Filters take effect in the wineserver (`server/wfp.c`), which all sockets of Windows programs go through. The engine
+translates the filters of the layers that decide what a socket may do (`FWPM_LAYER_ALE_*`: bind, listen, accept, connect, for
+IPv4 and IPv6) into a flat list, sorted in the order in which they are evaluated, and hands it over in one piece. The server
+looks at it when a program binds a socket, listens, accepts, connects or sends a datagram to a new address, and remembers
+which datagram conversations it has allowed, so that answers get through. When the list changes, connections that are no
+longer allowed stop until they are allowed again. Without filters, all of this is one comparison.
+
+This covers less than on Windows:
+
+* Only sockets of Windows programs in the same prefix are filtered. Linux programs, name lookups (the resolver of Linux does
+  them) and pings are not.
+* It is no security boundary. A Windows program is a Linux process and can make system calls of Linux.
+* Filters in other layers, such as those for single packets, are kept but have no effect; a message in the log says so.
+* A filter with a callout blocks if its driver isn't there, unless its flags say otherwise. That is the rule of Windows, and
+  drivers can't add callouts yet.
+* Linux has already accepted a connection when the filters see it. If they block it, the other side sees a connection that
+  is closed at once, and not one that nobody answers.
+
+The Windows Firewall is a user of these filters, as on Windows. Programs add, change and look up its rules through its objects
+(`HNetCfg.FwPolicy2` and the older ones) or with `netsh advfirewall` and `netsh firewall`; installers and VPN clients do that,
+and many give up when it fails. The rules are in the registry where Windows has them. The service `MpsSvc` (`dlls/mpssvc`)
+watches them and makes filters of those that block. It only runs when there is something to block.
+
+There is one difference on purpose: Windows blocks connections from outside by default and asks the user when a program
+listens for the first time. Here they are allowed by default, since nothing would ask. If a program or the user sets the default
+action to "block", it is enforced, and then the rules that allow something count, too. Rules for a service, for packages, for
+certain ICMP messages or for authenticated connections have no effect.
 
 What is missing: filter and protocol drivers, drivers for NDIS 5, callouts of drivers for the Windows Filtering Platform,
 addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of

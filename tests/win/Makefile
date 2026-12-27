@@ -75,8 +75,8 @@ files_LIBS = -municode
 tasks_LIBS = -municode -loleaut32 -ladvapi32 -ltaskschd
 tap_LIBS = -liphlpapi -lws2_32 -lole32 -ladvapi32
 wintun_LIBS = -liphlpapi -lws2_32 -lole32
-firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32
-wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32
+firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32 -lws2_32
+wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 swdevice_LIBS = -lsetupapi -lcfgmgr32 -ladvapi32 -luser32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
