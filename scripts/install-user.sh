@@ -17,6 +17,21 @@ cp "$top/VERSION" "$marker"
 # STRIP=1 leaves the debugging information out
 make -C "$OBJ/wine" install-lib DESTDIR="$DESTDIR" ${STRIP:+INSTALL_PROGRAM_FLAGS=-s} >/dev/null
 
+# Network drivers need it to make their adapters.  Users in the group NET_GROUP
+# can do so then, and with that change where the traffic of this machine goes.
+# A new version is for the same group as the old one.
+make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="$PREFIX" "$OBJ/tools/lsw-net" >/dev/null
+if [ -z "$NET_GROUP" ] && [ -n "$(getcap "$root/bin/lsw-net" 2>/dev/null)" ]; then
+	NET_GROUP=$(stat -c %G "$root/bin/lsw-net")
+fi
+rm -f "$root/bin/lsw-net"
+install -m 755 "$OBJ/tools/lsw-net" "$root/bin/lsw-net"
+if [ -n "$NET_GROUP" ]; then
+	chown "root:$NET_GROUP" "$root/bin/lsw-net"
+	chmod 750 "$root/bin/lsw-net"
+	setcap cap_net_admin+ep "$root/bin/lsw-net"
+fi
+
 # only DLLs with this mark are looked up outside the prefix
 builtin() {
 	"$OBJ/wine/tools/winebuild/winebuild" --builtin "$1"

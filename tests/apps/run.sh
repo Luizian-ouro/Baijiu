@@ -39,6 +39,7 @@ d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https:/
 9f2cb12d87761a5e0bbd69960507172223132cbbfc32737dc4ed9803ae971288 electron64.zip https://github.com/electron/electron/releases/download/v33.2.0/electron-v33.2.0-win32-x64.zip
 2ccd1d40f84937cd71aa95993878fbeea3e3f24eddc29b9ee3d075c3d6fadd17 electron32.zip https://github.com/electron/electron/releases/download/v33.2.0/electron-v33.2.0-win32-ia32.zip
 50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a git.zip https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip
+36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebca8f62a5 tap.zip https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip
 "
 
 if [ "$1" = fetch ]; then
@@ -104,7 +105,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -283,6 +284,21 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 			done
 		done
 		"$top/build/tools/lsw" kill
+		;;
+	tap)
+		# a driver for network adapters, that of OpenVPN; the test is the other end of the network
+		unpack tap
+		modprobe tun 2>/dev/null
+		cd tap/dist.win10/amd64 || exit 1
+		check "TAP driver installation" "Drivers installed successfully" ./devcon.exe install OemVista.inf 'root\tap0901'
+		for a in 64 32; do
+			check "TAP adapter $a-bit" ", 0 failures" "$top/build/win/tap$a.exe"
+		done
+		check "TAP driver restart" "1 device(s) restarted" ./devcon.exe restart 'root\tap0901'
+		check "TAP adapter, again" ", 0 failures" "$top/build/win/tap64.exe"
+		check "TAP driver removal" "1 device(s) were removed" ./devcon.exe remove 'root\tap0901'
+		check "interface is gone" "" sh -c '! ls -d /sys/class/net/lsw*'
+		cd "$work"
 		;;
 	electron)
 		desktop

@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "../include/uapi/lsw.h"
@@ -278,6 +279,14 @@ static int module_param(const char *name, char *buf, size_t size)
 	return 1;
 }
 
+/* Windows' network drivers need lsw-net to be allowed to make interfaces */
+static int net_admin(void)
+{
+	const char *path = format("%s/bin/lsw-net", root);
+
+	return !access(path, X_OK) && (!geteuid() || getxattr(path, "security.capability", NULL, 0) > 0);
+}
+
 static int status(void)
 {
 	struct lsw_version_args args = { 0 };
@@ -293,6 +302,9 @@ static int status(void)
 	       "wined3d (DXVK is not installed)" : "DXVK, vkd3d-proton");
 	printf("prefix:   %s%s\n", prefix_path(),
 	       stat(format("%s/drive_c", prefix_path()), &st) ? " (will be created)" : "");
+	/* see lsw-net.c */
+	printf("network:  drivers can%s add adapters%s\n", net_admin() ? "" : "not",
+	       net_admin() ? "" : " (see README.md)");
 	for (ac = anticheats; ac->name; ac++) {
 		dir = find_anticheat(ac);
 		printf("%-9s %s\n", ac == anticheats ? "games:" : "",

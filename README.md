@@ -112,6 +112,21 @@ Drivers can also bring file systems of their own. WinFsp and Dokan, on which SSH
 others are built, install with their own setup programs, and their drives, folders and network shares
 work in all Windows programs, `net use` included. Linux programs don't see them.
 
+Network adapters that a driver makes, such as the TAP adapter of OpenVPN, become network interfaces of Linux
+with the names `lsw0`, `lsw1` and so on. So a VPN client for Windows works for the whole machine, Linux
+programs included, like one for Linux. The administrator has to allow it, for the members of a group:
+
+```sh
+sudo groupadd -f lsw-net && sudo usermod -aG lsw-net "$USER"      # and log in again
+sudo chown root:lsw-net /opt/lsw/bin/lsw-net && sudo chmod 750 /opt/lsw/bin/lsw-net
+sudo setcap cap_net_admin+ep /opt/lsw/bin/lsw-net
+```
+
+`sudo make install NET_GROUP=lsw-net` does the last two, and later versions keep it. **Members of the group,
+and every Windows program that they run, can then send the traffic of this machine where they want**, as anybody
+can who installs a VPN client. They can't change the interfaces that Linux has itself. Name servers that a VPN
+brings along are used where systemd-resolved is in charge of them.
+
 Programs that talk to USB devices themselves, such as tools that flash, configure or debug a
 device with WinUSB or libusb, need access to it. Linux gives it only to root, unless a rule says
 otherwise. For a device with the ID 1234:5678, which `lsusb` shows:
@@ -150,7 +165,7 @@ processor registers and PCI configuration space remains.
 
 What does not work: drivers that need interrupts or DMA, which most drivers for PCI cards
 do, and drivers that look into undocumented structures of the Windows kernel, or patch it. Network
-filters, network adapters and file systems that manage a disk themselves need parts of the Windows
+filters, such as those of firewalls, and file systems that manage a disk themselves need parts of the Windows
 kernel that LSW does not have yet.
 
 ## Anti-cheat systems

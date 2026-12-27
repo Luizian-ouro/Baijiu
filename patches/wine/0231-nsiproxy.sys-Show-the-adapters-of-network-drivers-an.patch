@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 15:22:48 +0000
+Subject: [PATCH] nsiproxy.sys: Show the adapters of network drivers, and watch
+ routes and links.
+
+Interfaces that are gone are no longer in the lists.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/nsiproxy.sys/ip.c   |   4 +
+ dlls/nsiproxy.sys/ndis.c | 158 ++++++++++++++++++++++++++++++++-------
+ dlls/nsiproxy.sys/nsi.c  |  36 ++++++++-
+ 3 files changed, 169 insertions(+), 29 deletions(-)
+
+diff --git a/dlls/nsiproxy.sys/ip.c b/dlls/nsiproxy.sys/ip.c
+index 002d2b4..198e40e 100644
+--- a/dlls/nsiproxy.sys/ip.c
++++ b/dlls/nsiproxy.sys/ip.c
+@@ -1059,6 +1059,7 @@ static NTSTATUS ip_unicast_enumerate_all( int family, void *key_data, UINT key_s
+     NTSTATUS status = STATUS_SUCCESS;
+     BOOL want_data = key_size || rw_size || dynamic_size || static_size;
+     struct ifaddrs *addrs, *entry;
++    NET_LUID luid;
+ 
+     TRACE( "%p %d %p %d %p %d %p %d %p\n", key_data, key_size, rw_data, rw_size,
+            dynamic_data, dynamic_size, static_data, static_size, count );
+@@ -1069,6 +1070,9 @@ static NTSTATUS ip_unicast_enumerate_all( int family, void *key_data, UINT key_s
+     {
+         if (!entry->ifa_addr || entry->ifa_addr->sa_family != family) continue;
+ 
++        /* a driver's interface that isn't ready, or gone by now */
++        if (!convert_unix_name_to_luid( entry->ifa_name, &luid )) continue;
++
+         if (num < *count)
+         {
+             unicast_fill_entry( entry, key_data, rw_data, dynamic_data, static_data );
+diff --git a/dlls/nsiproxy.sys/ndis.c b/dlls/nsiproxy.sys/ndis.c
+index 158a39e..5495aa3 100644
+--- a/dlls/nsiproxy.sys/ndis.c
++++ b/dlls/nsiproxy.sys/ndis.c
+@@ -100,9 +100,14 @@ struct if_entry
+     IF_PHYSICAL_ADDRESS if_phys_addr;
+     UINT if_index;
+     UINT if_type;
++    UINT media_type;
++    UINT phys_medium_type;
++    WCHAR *descr;
++    BOOL present;
+ };
+ 
+ static struct list if_list = LIST_INIT( if_list );
++static struct list old_if_list = LIST_INIT( old_if_list );  /* interfaces that are gone */
+ static pthread_mutex_t if_list_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ static BOOL have_ethernet_iface;
+@@ -292,34 +297,102 @@ static int fake_ethernet_adapter(void)
+     return cached;
+ }
+ 
++/* The adapters of Windows network drivers are network interfaces that ndis.sys creates, and what
++ * there is to know about them is in the alias: LSW:{guid}:type:medium:physical medium:name:description */
++static BOOL is_driver_interface( const char *name )
++{
++    return !strncmp( name, "lsw", 3 ) && name[3] >= '0' && name[3] <= '9';
++}
++
++static BOOL get_driver_interface_info( struct if_entry *entry )
++{
++    unsigned int d[11], type, media, phys, i;
++    char path[64], buffer[300], *name, *descr;
++    int pos = 0;
++    size_t len;
++    FILE *fp;
++
++    snprintf( path, sizeof(path), "/sys/class/net/%s/ifalias", entry->if_unix_name );
++    if (!(fp = fopen( path, "r" ))) return FALSE;
++    len = fread( buffer, 1, sizeof(buffer) - 1, fp );
++    fclose( fp );
++    if (len && buffer[len - 1] == '\n') len--;
++    buffer[len] = 0;
++
++    if (sscanf( buffer, "LSW:{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}:%u:%u:%u:%n", &d[0], &d[1], &d[2], &d[3], &d[4],
++                &d[5], &d[6], &d[7], &d[8], &d[9], &d[10], &type, &media, &phys, &pos ) != 14 || !pos)
++        return FALSE;
++    name = buffer + pos;
++    if (!(descr = strchr( name, ':' ))) return FALSE;
++    *descr++ = 0;
++
++    entry->if_guid.Data1 = d[0];
++    entry->if_guid.Data2 = d[1];
++    entry->if_guid.Data3 = d[2];
++    for (i = 0; i < 8; i++) entry->if_guid.Data4[i] = d[3 + i];
++    entry->if_type = type;
++    entry->media_type = media;
++    entry->phys_medium_type = phys;
++    free( entry->if_name );
++    free( entry->descr );
++    entry->if_name = strdupAtoW( name );
++    entry->descr = strdupAtoW( descr );
++    return entry->if_name != NULL;
++}
++
++/* An entry that is gone is kept, as the name in it may still be in use. */
++static struct if_entry *alloc_entry( const char *name )
++{
++    struct if_entry *entry;
++
++    LIST_FOR_EACH_ENTRY( entry, &old_if_list, struct if_entry, entry )
++    {
++        if (strcmp( entry->if_unix_name, name )) continue;
++        list_remove( &entry->entry );
++        return entry;
++    }
++    if (!(entry = calloc( 1, sizeof(*entry) ))) return NULL;
++    strcpy( entry->if_unix_name, name );
++    return entry;
++}
++
+ static struct if_entry *add_entry( UINT index, const char *name )
+ {
+     struct if_entry *entry;
+-    int name_len = strlen( name );
+ 
+-    if (name_len >= sizeof(entry->if_unix_name)) return NULL;
+-    entry = malloc( sizeof(*entry) );
+-    if (!entry) return NULL;
++    if (strlen( name ) >= sizeof(entry->if_unix_name)) return NULL;
++    if (!(entry = alloc_entry( name ))) return NULL;
+ 
+     entry->if_index = index;
+-    memcpy( entry->if_unix_name, name, name_len + 1 );
+-    entry->if_name = strdupAtoW( name );
+-    if (!entry->if_name)
++    entry->present = TRUE;
++    if_get_physical( name, &entry->if_type, &entry->if_phys_addr );
++
++    if (is_driver_interface( name ))
+     {
+-        free( entry );
+-        return NULL;
++        /* without this, it is not ready yet */
++        if (!get_driver_interface_info( entry ))
++        {
++            list_add_tail( &old_if_list, &entry->entry );
++            return NULL;
++        }
++    }
++    else
++    {
++        memset( &entry->if_guid, 0, sizeof(entry->if_guid) );
++        entry->if_guid.Data1 = index;
++        memcpy( entry->if_guid.Data4 + 2, "NetDev", 6 );
++        entry->media_type = entry->phys_medium_type = 0;
++        if (!entry->if_name && !(entry->if_name = strdupAtoW( name )))
++        {
++            list_add_tail( &old_if_list, &entry->entry );
++            return NULL;
++        }
+     }
+-
+-    if_get_physical( name, &entry->if_type, &entry->if_phys_addr );
+ 
+     entry->if_luid.Info.Reserved = 0;
+     entry->if_luid.Info.NetLuidIndex = index;
+     entry->if_luid.Info.IfType = entry->if_type;
+ 
+-    memset( &entry->if_guid, 0, sizeof(entry->if_guid) );
+-    entry->if_guid.Data1 = index;
+-    memcpy( entry->if_guid.Data4 + 2, "NetDev", 6 );
+-
+     list_add_tail( &if_list, &entry->entry );
+ 
+     if (entry->if_luid.Info.IfType == MIB_IF_TYPE_ETHERNET)
+@@ -332,16 +405,32 @@ static unsigned int update_if_table( void )
+ {
+     struct if_nameindex *indices = if_nameindex(), *entry;
+     unsigned int append_count = 0;
+-    struct if_entry *if_entry;
++    struct if_entry *if_entry, *next;
++
++    if (!indices) return 0;
++
++    LIST_FOR_EACH_ENTRY( if_entry, &if_list, struct if_entry, entry ) if_entry->present = FALSE;
+ 
+     for (entry = indices; entry->if_index; entry++)
+     {
+-        if (!find_entry_from_index( entry->if_index ) && add_entry( entry->if_index, entry->if_name ))
+-            ++append_count;
++        if ((if_entry = find_entry_from_index( entry->if_index )) && !strcmp( if_entry->if_unix_name, entry->if_name ))
++        {
++            if_entry->present = TRUE;
++            /* the user can give it another name */
++            if (is_driver_interface( entry->if_name )) get_driver_interface_info( if_entry );
++        }
++        else if (add_entry( entry->if_index, entry->if_name )) ++append_count;
+     }
+ 
+     if_freenameindex( indices );
+ 
++    LIST_FOR_EACH_ENTRY_SAFE( if_entry, next, &if_list, struct if_entry, entry )
++    {
++        if (if_entry->present || if_entry->if_index == 0xdeadbeef) continue;
++        list_remove( &if_entry->entry );
++        list_add_tail( &old_if_list, &if_entry->entry );
++    }
++
+     if (!have_ethernet_iface && fake_ethernet_adapter() && (if_entry = add_entry( 0xdeadbeef, "eth0faked" )))
+     {
+         if_entry->if_type = if_entry->if_luid.Info.IfType = MIB_IF_TYPE_ETHERNET;
+@@ -352,6 +441,21 @@ static unsigned int update_if_table( void )
+     return append_count;
+ }
+ 
++/* The interfaces of drivers come and go, and the next one may have the same name. */
++static void lock_if_list(void)
++{
++    struct if_entry *entry;
++
++    pthread_mutex_lock( &if_list_lock );
++    LIST_FOR_EACH_ENTRY( entry, &if_list, struct if_entry, entry )
++    {
++        if (!is_driver_interface( entry->if_unix_name ) ||
++            if_nametoindex( entry->if_unix_name ) == entry->if_index) continue;
++        update_if_table();
++        break;
++    }
++}
++
+ static void if_counted_string_init( IF_COUNTED_STRING *str, const WCHAR *value )
+ {
+     str->Length = value ? min( lstrlenW( value ), ARRAY_SIZE(str->String) - 1 ) * sizeof(WCHAR) : 0;
+@@ -397,6 +501,8 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
+             else data->media_conn_state = MediaConnectStateDisconnected;
+             fclose( fp );
+         }
++        if (data->media_conn_state == MediaConnectStateDisconnected && data->oper_status == IfOperStatusUp)
++            data->oper_status = IfOperStatusDown;
+     }
+ #else
+     data->media_conn_state = MediaConnectStateConnected;
+@@ -501,7 +607,7 @@ static void ifinfo_fill_entry( struct if_entry *entry, NET_LUID *key, struct nsi
+     if (stat)
+     {
+         stat->if_index = entry->if_index;
+-        if_counted_string_init( &stat->descr, entry->if_name ); /* get a more descriptive name */
++        if_counted_string_init( &stat->descr, entry->descr ? entry->descr : entry->if_name ); /* get a more descriptive name */
+         stat->type = entry->if_type;
+         stat->access_type = (entry->if_type == MIB_IF_TYPE_LOOPBACK) ? NET_IF_ACCESS_LOOPBACK : NET_IF_ACCESS_BROADCAST;
+         stat->unk = 0;
+@@ -512,8 +618,8 @@ static void ifinfo_fill_entry( struct if_entry *entry, NET_LUID *key, struct nsi
+         stat->flags.hw = entry->if_type != MIB_IF_TYPE_LOOPBACK;
+         stat->flags.filter = 0;
+         stat->flags.unk = 0;
+-        stat->media_type = 0;
+-        stat->phys_medium_type = 0;
++        stat->media_type = entry->media_type;
++        stat->phys_medium_type = entry->phys_medium_type;
+     }
+ }
+ 
+@@ -564,7 +670,7 @@ static NTSTATUS ifinfo_get_all_parameters( const void *key, UINT key_size, void
+     TRACE( "%p %d %p %d %p %d %p %d\n", key, key_size, rw_data, rw_size,
+            dynamic_data, dynamic_size, static_data, static_size );
+ 
+-    pthread_mutex_lock( &if_list_lock );
++    lock_if_list();
+ 
+     if (!(entry = find_entry_from_luid( (const NET_LUID *)key )))
+     {
+@@ -628,7 +734,7 @@ static NTSTATUS ifinfo_get_parameter( const void *key, UINT key_size, UINT param
+ 
+     TRACE( "%p %d %d %p %d %d\n", key, key_size, param_type, data, data_size, data_offset );
+ 
+-    pthread_mutex_lock( &if_list_lock );
++    lock_if_list();
+ 
+     if (!(entry = find_entry_from_luid( (const NET_LUID *)key )))
+     {
+@@ -664,7 +770,7 @@ static NTSTATUS index_luid_get_parameter( const void *key, UINT key_size, UINT p
+     if (param_type != NSI_PARAM_TYPE_STATIC || data_size != sizeof(NET_LUID) || data_offset != 0)
+         return STATUS_INVALID_PARAMETER;
+ 
+-    pthread_mutex_lock( &if_list_lock );
++    lock_if_list();
+ 
+     if (!(entry = find_entry_from_index( *(UINT *)key )))
+     {
+@@ -686,7 +792,7 @@ BOOL convert_unix_name_to_luid( const char *unix_name, NET_LUID *luid )
+     BOOL ret = FALSE;
+     int updated = 0;
+ 
+-    pthread_mutex_lock( &if_list_lock );
++    lock_if_list();
+ 
+     do
+     {
+@@ -713,7 +819,7 @@ BOOL convert_luid_to_unix_name( const NET_LUID *luid, const char **unix_name )
+     BOOL ret = FALSE;
+     int updated = 0;
+ 
+-    pthread_mutex_lock( &if_list_lock );
++    lock_if_list();
+ 
+     do
+     {
+diff --git a/dlls/nsiproxy.sys/nsi.c b/dlls/nsiproxy.sys/nsi.c
+index 9e88a67..53ab5e7 100644
+--- a/dlls/nsiproxy.sys/nsi.c
++++ b/dlls/nsiproxy.sys/nsi.c
+@@ -189,11 +189,12 @@ static NTSTATUS add_notification( const NPI_MODULEID *module, UINT32 table )
+ #if defined(HAVE_LINUX_RTNETLINK_H)
+ static NTSTATUS poll_events(void)
+ {
++    static const NPI_MODULEID *const modules[2] = { &NPI_MS_IPV4_MODULEID, &NPI_MS_IPV6_MODULEID };
+     static int netlink_fd = -1;
+-    char buffer[PIPE_BUF];
++    static char buffer[0x8000];
+     struct nlmsghdr *nlh;
+     NTSTATUS status;
+-    int len;
++    int len, i;
+ 
+     if (netlink_fd == -1)
+     {
+@@ -207,7 +208,8 @@ static NTSTATUS poll_events(void)
+ 
+         memset( &addr, 0, sizeof(addr) );
+         addr.nl_family = AF_NETLINK;
+-        addr.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
++        addr.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE |
++                         RTMGRP_LINK;
+         if (bind( netlink_fd, (struct sockaddr *)&addr, sizeof(addr) ) == -1)
+         {
+             close( netlink_fd );
+@@ -223,6 +225,17 @@ static NTSTATUS poll_events(void)
+         if (len <= 0)
+         {
+             if (errno == EINTR) continue;
++            if (len < 0 && errno == ENOBUFS)
++            {
++                /* there was more than we could take, so anything may have changed */
++                for (i = 0; i < 2; i++)
++                {
++                    add_notification( modules[i], NSI_IP_UNICAST_TABLE );
++                    add_notification( modules[i], NSI_IP_FORWARD_TABLE );
++                    add_notification( modules[i], NSI_IP_INTERFACE_TABLE );
++                }
++                break;
++            }
+             ERR( "error receivng, len %d, errno %d.\n", len, errno );
+             return STATUS_UNSUCCESSFUL;
+         }
+@@ -243,6 +256,23 @@ static NTSTATUS poll_events(void)
+                 }
+                 if ((status = add_notification( module, NSI_IP_UNICAST_TABLE))) return status;
+             }
++            else if (nlh->nlmsg_type == RTM_NEWROUTE || nlh->nlmsg_type == RTM_DELROUTE)
++            {
++                struct rtmsg *route = (struct rtmsg *)(nlh + 1);
++
++                if (route->rtm_table == RT_TABLE_LOCAL) continue;
++                if (route->rtm_family == AF_INET) add_notification( &NPI_MS_IPV4_MODULEID, NSI_IP_FORWARD_TABLE );
++                if (route->rtm_family == AF_INET6) add_notification( &NPI_MS_IPV6_MODULEID, NSI_IP_FORWARD_TABLE );
++            }
++            else if (nlh->nlmsg_type == RTM_NEWLINK || nlh->nlmsg_type == RTM_DELLINK)
++            {
++                for (i = 0; i < 2; i++)
++                {
++                    add_notification( modules[i], NSI_IP_INTERFACE_TABLE );
++                    /* its routes are gone without another message */
++                    add_notification( modules[i], NSI_IP_FORWARD_TABLE );
++                }
++            }
+         }
+         if (queued_notification_count) break;
+     }
+-- 
+2.43.0
+

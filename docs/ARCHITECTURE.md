@@ -353,6 +353,38 @@ requests for input in the pipe, since a driver may drop what comes in when there
 When a program cancels a request with `CancelIoEx()`, the function returns after the driver's
 cancel routine has. Programs with their `OVERLAPPED` structure on the stack depend on that.
 
+### Network drivers (`ndis.sys`)
+
+`ndis.sys` is the library that drivers for network adapters (NDIS 6 miniports) are written for. For each
+adapter that a driver starts, it creates a TAP interface, or a TUN interface if the adapter
+carries IP packets without Ethernet headers. What Linux sends to the interface goes to the driver as if Windows'
+own network protocols had sent it, and what the driver receives goes to Linux. So there is one network, that of
+Linux, and all programs use it. The interface has a carrier while the driver says that the medium is
+connected, and Linux ignores its routes otherwise.
+
+Making an interface takes a right that programs shouldn't have. `lsw-net` (`tools/lsw-net.c`) can be given it, a
+small program that only knows a few commands, for interfaces that it has made itself, and only
+for the process that has the file of the interface.
+
+What Windows keeps about an adapter is in the registry, and its name, type and GUID also in the
+alias of the Linux interface (`ip link` shows it), where `nsiproxy.sys` in another prefix finds them, too.
+`iphlpapi.dll` sends changes of addresses, routes, neighbours, the MTU and name servers to `ndis.sys`, which
+applies them with `lsw-net`:
+
+* Windows adds the metric of the interface to that of a route. A route that has the best metric on Windows gets one
+  that is at least as good as those that Linux has for the same destination, and goes in front of them.
+* VPN clients add a route to their server through the adapter that is used now, before they send everything else
+  into the VPN. That is the only change to other interfaces that is possible: `lsw-net` asks the kernel how it reaches
+  the server, and adds a route that says so.
+* `ndis.sys` has a DHCP client of its own for Ethernet adapters, because adapters like that of OpenVPN bring a
+  DHCP server along that answers nobody but Windows.
+* Name servers go to systemd-resolved, for the interface. If there is a route to everything through the interface, all
+  names are asked there. Without systemd-resolved they are only shown.
+
+What is missing: filter and protocol drivers, drivers for NDIS 5, the Windows Filtering Platform, addresses that an
+adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
+network cards need interrupts and DMA, so their drivers don't work at all.
+
 ### Installing drivers (`setupapi.dll`, `newdev.dll`, `pnputil.exe`)
 
 A driver package goes into the driver store (`C:\windows\system32\driverstore`), from where
