@@ -1,0 +1,1009 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 20:17:18 +0000
+Subject: [PATCH] bfe: Support callouts of drivers.
+
+Drivers register their callouts, and get the filters for packets, sorted for
+evaluation.  Changing filters takes until all drivers use the new ones,
+because programs rely on filters working when the function returns.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/bfe/enforce.c     | 126 ++++++++++++++++++++++++-
+ dlls/bfe/engine.c      | 205 ++++++++++++++++++++++++++++++++++++++---
+ dlls/bfe/engine.h      |   4 +
+ dlls/bfe/store.c       |  10 +-
+ dlls/fwpuclnt/client.c | 179 +++++++++++++++++++++++++++++++----
+ dlls/fwpuclnt/client.h |  17 ++++
+ dlls/fwpuclnt/codec.c  |  11 +++
+ dlls/fwpuclnt/codec.h  |  25 +++++
+ include/wine/bfe.idl   |   8 +-
+ 9 files changed, 548 insertions(+), 37 deletions(-)
+
+diff --git a/dlls/bfe/enforce.c b/dlls/bfe/enforce.c
+index e7dfbb0..3668c6c 100644
+--- a/dlls/bfe/enforce.c
++++ b/dlls/bfe/enforce.c
+@@ -102,6 +102,17 @@ fields[] =
+     { &FWPM_CONDITION_INTERFACE_QUARANTINE_EPOCH, NET_FIELD_ZERO },
+ };
+ 
++/* The callouts for these see each packet, and are called by the drivers' own fwpkclnt.sys. */
++static const GUID * const packet_layers[PACKET_LAYER_COUNT] =
++{
++    &FWPM_LAYER_INBOUND_IPPACKET_V4,
++    &FWPM_LAYER_INBOUND_IPPACKET_V6,
++    &FWPM_LAYER_IPFORWARD_V4,
++    &FWPM_LAYER_IPFORWARD_V6,
++    &FWPM_LAYER_OUTBOUND_IPPACKET_V4,
++    &FWPM_LAYER_OUTBOUND_IPPACKET_V6,
++};
++
+ static HANDLE net_event;       /* the server has blocked something */
+ static BOOL have_filters;      /* does the server have any? */
+ 
+@@ -290,6 +301,22 @@ static int get_enforced_layer( const GUID *key )
+     return -1;
+ }
+ 
++static BOOL has_registered_callout( const struct object *object )
++{
++    const struct object *callout = object->links[LINK_CALLOUT];
++
++    return callout && !callout->builtin && (callout->callout->flags & FWPM_CALLOUT_FLAG_REGISTERED);
++}
++
++static int get_packet_layer( const struct object *object )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(packet_layers); i++)
++        if (IsEqualGUID( &object->filter->layerKey, packet_layers[i] )) return i;
++    return -1;
++}
++
+ static BOOL is_blocking( const struct object *object )
+ {
+     const FWPM_FILTER0 *filter = object->filter;
+@@ -313,7 +340,8 @@ static BOOL is_active( const struct object *object )
+         return TRUE;
+     case FWP_ACTION_CALLOUT_TERMINATING:
+     case FWP_ACTION_CALLOUT_UNKNOWN:
+-        return callout && !callout->builtin;
++        /* a driver that isn't asked has no opinion */
++        return callout && !callout->builtin && !has_registered_callout( object );
+     default:
+         return FALSE;
+     }
+@@ -324,16 +352,22 @@ static UINT16 get_sublayer_weight( const struct object *object )
+     return object->links[LINK_SUBLAYER] ? object->links[LINK_SUBLAYER]->sublayer->weight : 0;
+ }
+ 
++static int compare_sublayers( const struct object *first, const struct object *second )
++{
++    int ret;
++
++    if ((ret = get_sublayer_weight( second ) - get_sublayer_weight( first ))) return ret;
++    if ((ret = memcmp( &first->filter->subLayerKey, &second->filter->subLayerKey, sizeof(GUID) ))) return ret;
++    return compare_filters( &first, &second );
++}
++
+ /* the order that the server wants: by layer, sublayer and weight */
+ static int __cdecl compare_objects( const void *a, const void *b )
+ {
+     const struct object *first = *(struct object * const *)a, *second = *(struct object * const *)b;
+     int ret = get_enforced_layer( &first->filter->layerKey ) - get_enforced_layer( &second->filter->layerKey );
+ 
+-    if (ret) return ret;
+-    if ((ret = get_sublayer_weight( second ) - get_sublayer_weight( first ))) return ret;
+-    if ((ret = memcmp( &first->filter->subLayerKey, &second->filter->subLayerKey, sizeof(GUID) ))) return ret;
+-    return compare_filters( a, b );
++    return ret ? ret : compare_sublayers( first, second );
+ }
+ 
+ static void translate_filter( struct buffer *buffer, const struct object *object, const struct object *prev )
+@@ -394,6 +428,13 @@ void enforce_filters(void)
+     if (!(list = malloc( (list_count( &objects[BFE_FILTER] ) + 1) * sizeof(*list) ))) return;
+     LIST_FOR_EACH_ENTRY( object, &objects[BFE_FILTER], struct object, entry )
+     {
++        if (!list_empty( &registrations ) && get_packet_layer( object ) != -1) continue;
++        if (has_registered_callout( object ) && !object->ignored)
++        {
++            FIXME( "callout %s of a driver isn't called, layer %s isn't supported\n",
++                   debugstr_guid(&object->filter->action.calloutKey), debugstr_guid(&object->filter->layerKey) );
++            object->ignored = TRUE;
++        }
+         if (!is_active( object )) continue;
+         if (get_enforced_layer( &object->filter->layerKey ) != -1) list[count++] = object;
+         else if (object->filter->action.type != FWP_ACTION_PERMIT && !object->ignored)
+@@ -429,6 +470,81 @@ void enforce_filters(void)
+     free( buffer.data );
+ }
+ 
++/***********************************************************************
++ *           filters for drivers
++ */
++
++static struct codec packet_filters;   /* the answer to BFE_GET_PACKET_FILTERS */
++UINT64 packet_filters_version;
++
++static int __cdecl compare_packet_filters( const void *a, const void *b )
++{
++    const struct object *first = *(struct object * const *)a, *second = *(struct object * const *)b;
++    int ret = get_packet_layer( first ) - get_packet_layer( second );
++
++    return ret ? ret : compare_sublayers( first, second );
++}
++
++static void pack_packet_filters( struct codec *codec )
++{
++    struct object *object, **list;
++    UINT32 i, count = 0;
++
++    if (!(list = malloc( (list_count( &objects[BFE_FILTER] ) + 1) * sizeof(*list) ))) return;
++    LIST_FOR_EACH_ENTRY( object, &objects[BFE_FILTER], struct object, entry )
++    {
++        if (object->filter->flags & (FWPM_FILTER_FLAG_BOOTTIME | FWPM_FILTER_FLAG_DISABLED)) continue;
++        if (get_packet_layer( object ) != -1) list[count++] = object;
++    }
++    qsort( list, count, sizeof(*list), compare_packet_filters );
++    codec_field( codec, count );
++    for (i = 0; i < count; i++)
++    {
++        struct packet_filter filter = { 0 };
++
++        filter.layer = get_packet_layer( list[i] );
++        filter.new_sublayer = !i || get_packet_layer( list[i - 1] ) != filter.layer ||
++                              !IsEqualGUID( &list[i - 1]->filter->subLayerKey, &list[i]->filter->subLayerKey );
++        filter.sublayer_weight = get_sublayer_weight( list[i] );
++        filter.registered = has_registered_callout( list[i] );
++        filter.filter = list[i]->filter;
++        if (list[i]->links[LINK_CONTEXT]) filter.context = list[i]->links[LINK_CONTEXT]->context;
++        codec_packet_filter( codec, &filter );
++    }
++    free( list );
++}
++
++/* returns TRUE if there is something new for drivers */
++BOOL update_packet_filters(void)
++{
++    struct codec codec = { 0 };
++
++    if (list_empty( &registrations ) && !packet_filters.data) return FALSE;
++    if (!list_empty( &registrations )) pack_packet_filters( &codec );
++    if (codec.error) ERR( "can't pack the filters for drivers, error %#lx\n", codec.error );
++    if (codec.pos == packet_filters.pos && !memcmp( codec.data, packet_filters.data, codec.pos ))
++    {
++        HeapFree( GetProcessHeap(), 0, codec.data );
++        return FALSE;
++    }
++    HeapFree( GetProcessHeap(), 0, packet_filters.data );
++    packet_filters = codec;
++    packet_filters_version++;
++    TRACE( "version %s, %u bytes\n", wine_dbgstr_longlong(packet_filters_version), codec.pos );
++    return TRUE;
++}
++
++void get_packet_filters( UINT64 version, struct codec *out )
++{
++    UINT32 changed = version != packet_filters_version, count = 0;
++
++    codec_field( out, packet_filters_version );
++    codec_field( out, changed );
++    if (!changed) return;
++    if (packet_filters.data) codec_data( out, packet_filters.data, packet_filters.pos );
++    else codec_field( out, count );
++}
++
+ /* Filters that outlive a restart need the engine to be there when the next program starts. */
+ void update_start_type(void)
+ {
+diff --git a/dlls/bfe/engine.c b/dlls/bfe/engine.c
+index ef10ada..674f682 100644
+--- a/dlls/bfe/engine.c
++++ b/dlls/bfe/engine.c
+@@ -36,6 +36,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(bfe);
+ 
+ #define DEFAULT_TXN_TIMEOUT 15000          /* waiting for the end of other transactions */
+ #define MAX_TXN_TIME        (3600 * 1000)  /* a transaction of a program that takes longer is aborted */
++#define DRIVER_TIMEOUT      2000           /* for drivers to use changed filters */
+ #define MAX_CHANGES         4096           /* that wait for a program */
+ #define MAX_ANSWER          0x200000       /* clients ask again for the rest of an enumeration */
+ #define MAX_SUBLAYERS       0xffff
+@@ -90,6 +91,10 @@ struct session
+     struct list    changes;
+     unsigned int   nb_changes;
+     struct list    enumerations;
++    BOOL           packet_filters;   /* does it want to know about changes of them? */
++    UINT64         sent_version;     /* the one that it has been told about */
++    UINT64         used_version;     /* the one that it is known to use */
++    BOOL           slow;             /* it doesn't answer in time */
+ };
+ 
+ /* what a transaction did, in the order in which it happened */
+@@ -100,14 +105,25 @@ struct operation
+     struct object       *object;
+ };
+ 
++struct registration
++{
++    struct list     entry;
++    GUID            key;
++    UINT64          id;
++    struct session *session;
++};
++
+ struct list objects[BFE_NET_EVENT + 1];
+ 
++struct list registrations = LIST_INIT( registrations );   /* callouts that drivers have functions for */
+ static struct list operations = LIST_INIT( operations );
+ static struct session *writer;     /* session with a write transaction */
+ static unsigned int readers;       /* number of sessions with a read transaction */
+ static unsigned int dead_sessions; /* number of closed sessions whose objects are still there */
+ static BOOL filters_changed;       /* by the transaction that is in progress */
+ static CONDITION_VARIABLE txn_cv = CONDITION_VARIABLE_INIT;
++static BOOL drivers_outdated;      /* have packet filters changed since the lock was taken? */
++static CONDITION_VARIABLE drivers_cv = CONDITION_VARIABLE_INIT;
+ static UINT64 last_id[BFE_NET_EVENT + 1];
+ static UINT64 last_enum;
+ static UINT32 last_subscription;
+@@ -451,11 +467,68 @@ static void remove_dead_objects(void)
+     dead_sessions = 0;
+ }
+ 
++/* One notification is enough, however many changes there are. */
++static void notify_packet_filters(void)
++{
++    struct pending_change *change;
++    struct object *object;
++
++    LIST_FOR_EACH_ENTRY( object, &objects[BFE_SESSION], struct object, entry )
++    {
++        struct session *session = object->session;
++        BOOL found = FALSE;
++
++        if (!session->packet_filters) continue;
++        LIST_FOR_EACH_ENTRY( change, &session->changes, struct pending_change, entry )
++            if ((found = !change->data.subscription)) break;
++        if (found || !(change = calloc( 1, sizeof(*change) ))) continue;
++        list_add_tail( &session->changes, &change->entry );
++        session->nb_changes++;
++        SetEvent( session->event );
++    }
++}
++
+ static void apply_changes(void)
+ {
+     if (!filters_changed) return;
+     filters_changed = FALSE;
+     enforce_filters();
++    if (!update_packet_filters()) return;
++    notify_packet_filters();
++    drivers_outdated = TRUE;
++}
++
++/* Filters are used from the moment that the function which has changed them returns.  The process of
++ * the caller does that on its own, and must not wait for itself when it is a driver. */
++static void wait_for_drivers( DWORD caller )
++{
++    UINT64 version = packet_filters_version;
++    ULONGLONG start = GetTickCount64(), now;
++    struct object *object;
++    BOOL pending;
++
++    if (!drivers_outdated) return;
++    drivers_outdated = FALSE;
++    for (;;)
++    {
++        now = GetTickCount64();
++        pending = FALSE;
++        LIST_FOR_EACH_ENTRY( object, &objects[BFE_SESSION], struct object, entry )
++        {
++            struct session *session = object->session;
++
++            if (!session->packet_filters || session->slow || session->used_version >= version) continue;
++            if (object->session_data->processId == caller) continue;
++            if (now - start < DRIVER_TIMEOUT) pending = TRUE;
++            else
++            {
++                ERR( "process %lu doesn't use the new filters yet\n", object->session_data->processId );
++                session->slow = TRUE;
++            }
++        }
++        if (!pending) break;
++        SleepConditionVariableCS( &drivers_cv, &engine_cs, DRIVER_TIMEOUT - (now - start) );
++    }
+ }
+ 
+ static void end_transaction( struct session *session )
+@@ -551,6 +624,70 @@ static DWORD check_aborted( struct session *session )
+     return FWP_E_TXN_ABORTED;
+ }
+ 
++/***********************************************************************
++ *           callouts of drivers
++ */
++
++static struct registration *find_registration( const GUID *key )
++{
++    struct registration *reg;
++
++    LIST_FOR_EACH_ENTRY( reg, &registrations, struct registration, entry )
++        if (IsEqualGUID( &reg->key, key )) return reg;
++    return NULL;
++}
++
++static void set_registered( struct object *object, BOOL registered )
++{
++    if (registered) object->callout->flags |= FWPM_CALLOUT_FLAG_REGISTERED;
++    else object->callout->flags &= ~FWPM_CALLOUT_FLAG_REGISTERED;
++}
++
++/* What filters do depends on whether their callout is registered. */
++static void registration_changed( const GUID *key, BOOL registered )
++{
++    struct object *object = find_object( BFE_CALLOUT, key );
++
++    if (!object) return;
++    set_registered( object, registered );
++    filters_changed = TRUE;
++    if (!writer) apply_changes();
++}
++
++static void remove_registration( struct registration *reg )
++{
++    list_remove( &reg->entry );
++    registration_changed( &reg->key, FALSE );
++    free( reg );
++}
++
++static DWORD register_callout( struct session *session, const GUID *key, struct codec *out )
++{
++    struct registration *reg;
++    struct object *object;
++
++    if (session->user) return ERROR_ACCESS_DENIED;
++    if (find_registration( key )) return FWP_E_ALREADY_EXISTS;
++    if ((object = find_object( BFE_CALLOUT, key )) && object->builtin) return FWP_E_ALREADY_EXISTS;
++    if (!(reg = malloc( sizeof(*reg) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    reg->key = *key;
++    reg->id = object ? object->id : ++last_id[BFE_CALLOUT];
++    reg->session = session;
++    list_add_tail( &registrations, &reg->entry );
++    registration_changed( key, TRUE );
++    codec_field( out, reg->id );
++    return ERROR_SUCCESS;
++}
++
++static DWORD unregister_callout( struct session *session, const GUID *key )
++{
++    struct registration *reg = find_registration( key );
++
++    if (!reg || reg->session != session) return FWP_E_CALLOUT_NOT_FOUND;
++    remove_registration( reg );
++    return ERROR_SUCCESS;
++}
++
+ /***********************************************************************
+  *           objects
+  */
+@@ -679,7 +816,14 @@ DWORD add_object( struct session *session, struct object *object )
+     case BFE_CALLOUT:
+         if (!find_layer( &object->callout->applicableLayer )) ret = FWP_E_LAYER_NOT_FOUND;
+         else if (list_count( &objects[BFE_CALLOUT] ) >= MAX_CALLOUTS) ret = FWP_E_TOO_MANY_CALLOUTS;
+-        else if (!object->id) object->id = ++last_id[BFE_CALLOUT];
++        else
++        {
++            struct registration *reg = find_registration( key );
++
++            if (reg) object->id = reg->id;
++            else if (!object->id) object->id = ++last_id[BFE_CALLOUT];
++            set_registered( object, reg != NULL );
++        }
+         object->callout->calloutId = object->id;
+         break;
+     case BFE_SUBLAYER:
+@@ -1144,6 +1288,8 @@ DWORD call_session( struct session *session, UINT32 function, const BYTE *data,
+ {
+     struct codec in = { .decode = TRUE, .data = (BYTE *)data, .size = size };
+     struct enumeration *enumeration;
++    GUID key = { 0 };
++    UINT64 version = 0;
+     UINT32 type = 0;
+     DWORD ret;
+ 
+@@ -1198,10 +1344,30 @@ DWORD call_session( struct session *session, UINT32 function, const BYTE *data,
+     case BFE_ABORT:
+         ret = handle_end( session, FALSE );
+         break;
++    case BFE_REGISTER_CALLOUT:
++        codec_field( &in, key );
++        ret = in.error ? in.error : register_callout( session, &key, out );
++        break;
++    case BFE_UNREGISTER_CALLOUT:
++        codec_field( &in, key );
++        ret = in.error ? in.error : unregister_callout( session, &key );
++        break;
++    case BFE_GET_PACKET_FILTERS:
++        codec_field( &in, version );
++        if ((ret = in.error)) break;
++        if (session->user) ret = ERROR_ACCESS_DENIED;
++        else
++        {
++            session->packet_filters = TRUE;
++            if (!session->sent_version) session->sent_version = packet_filters_version;
++            get_packet_filters( version, out );
++        }
++        break;
+     default:
+         ret = ERROR_INVALID_FUNCTION;
+         break;
+     }
++    wait_for_drivers( session->object->session_data->processId );
+     LeaveCriticalSection( &engine_cs );
+ 
+     memory_free( in.memory );
+@@ -1213,16 +1379,6 @@ DWORD call_session( struct session *session, UINT32 function, const BYTE *data,
+  *           sessions
+  */
+ 
+-static BOOL is_local_system( HANDLE token )
+-{
+-    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+-    TOKEN_USER *user = (TOKEN_USER *)buffer;
+-    DWORD size;
+-
+-    return GetTokenInformation( token, TokenUser, user, sizeof(buffer), &size ) &&
+-           IsWellKnownSid( user->User.Sid, WinLocalSystemSid );
+-}
+-
+ static BOOL is_admin( HANDLE token )
+ {
+     BYTE sid[SECURITY_MAX_SID_SIZE];
+@@ -1233,6 +1389,18 @@ static BOOL is_admin( HANDLE token )
+            CheckTokenMembership( token, sid, &ret ) && ret;
+ }
+ 
++/* Drivers run with the account of services, which can be another one than LocalSystem here. */
++static BOOL is_driver_token( HANDLE token )
++{
++    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE], buffer2[sizeof(buffer)];
++    TOKEN_USER *user = (TOKEN_USER *)buffer, *own_user = (TOKEN_USER *)buffer2;
++    DWORD size;
++
++    return GetTokenInformation( token, TokenUser, user, sizeof(buffer), &size ) &&
++           GetTokenInformation( engine_token, TokenUser, own_user, sizeof(buffer2), &size ) &&
++           EqualSid( user->User.Sid, own_user->User.Sid ) && is_admin( token );
++}
++
+ /* say who opened a session */
+ static void set_session_user( struct object *object, HANDLE token )
+ {
+@@ -1288,7 +1456,7 @@ DWORD open_session( const BYTE *data, UINT32 size, HANDLE token, DWORD pid, GUID
+ 
+     object->session_data->processId = pid;
+     set_session_user( object, token );
+-    if (object->session_data->kernelMode && is_local_system( token ))
++    if (object->session_data->kernelMode && is_driver_token( token ))
+     {
+         CloseHandle( session->user );
+         session->user = NULL;
+@@ -1335,6 +1503,7 @@ void close_session( struct session *session )
+     struct pending_change *change, *next_change;
+     struct subscriber *subscriber, *next_subscriber;
+     struct enumeration *enumeration, *next_enumeration;
++    struct registration *reg, *next_reg;
+ 
+     TRACE( "%p\n", session );
+ 
+@@ -1346,9 +1515,12 @@ void close_session( struct session *session )
+         free_subscriber( subscriber );
+     LIST_FOR_EACH_ENTRY_SAFE( change, next_change, &session->changes, struct pending_change, entry )
+         free_change( session, change );
++    LIST_FOR_EACH_ENTRY_SAFE( reg, next_reg, &registrations, struct registration, entry )
++        if (reg->session == session) remove_registration( reg );
+     unlink_object( session->object );
+     session->closed = TRUE;
+     SetEvent( session->event );
++    WakeAllConditionVariable( &drivers_cv );
+     if (session->object->session_data->flags & FWPM_SESSION_FLAG_DYNAMIC)
+     {
+         dead_sessions++;
+@@ -1358,6 +1530,7 @@ void close_session( struct session *session )
+             apply_changes();
+         }
+     }
++    wait_for_drivers( session->object->session_data->processId );
+     LeaveCriticalSection( &engine_cs );
+     release_session( session );
+ }
+@@ -1389,6 +1562,13 @@ DWORD wait_session( const GUID *token, struct codec *out )
+         LeaveCriticalSection( &engine_cs );
+         return FWP_E_SESSION_ABORTED;
+     }
++    /* what it has been told is done */
++    if (session->used_version != session->sent_version)
++    {
++        session->used_version = session->sent_version;
++        session->slow = FALSE;
++        WakeAllConditionVariable( &drivers_cv );
++    }
+     handles[0] = session->event;
+     handles[1] = session->process;
+     while (!session->closed && !session->nb_changes)
+@@ -1407,6 +1587,7 @@ DWORD wait_session( const GUID *token, struct codec *out )
+         codec_field( out, session->nb_changes );
+         LIST_FOR_EACH_ENTRY_SAFE( change, next, &session->changes, struct pending_change, entry )
+         {
++            if (!change->data.subscription) session->sent_version = packet_filters_version;
+             codec_change( out, &change->data );
+             free_change( session, change );
+             count++;
+diff --git a/dlls/bfe/engine.h b/dlls/bfe/engine.h
+index d4b69ae..e579f1d 100644
+--- a/dlls/bfe/engine.h
++++ b/dlls/bfe/engine.h
+@@ -89,6 +89,7 @@ struct object
+ /* engine.c */
+ extern CRITICAL_SECTION engine_cs;
+ extern struct list objects[BFE_NET_EVENT + 1];
++extern struct list registrations;
+ extern BOOL init_engine(void);
+ extern DWORD open_session( const BYTE *data, UINT32 size, HANDLE token, DWORD pid, GUID *key, struct session **ret );
+ extern void close_session( struct session *session );
+@@ -122,6 +123,9 @@ extern void store_option( FWPM_ENGINE_OPTION option, UINT32 value );
+ /* enforce.c */
+ extern BOOL init_enforcement(void);
+ extern void enforce_filters(void);
++extern UINT64 packet_filters_version;
++extern BOOL update_packet_filters(void);
++extern void get_packet_filters( UINT64 version, struct codec *out );
+ extern void update_start_type(void);
+ 
+ static inline BOOL is_null_guid( const GUID *guid )
+diff --git a/dlls/bfe/store.c b/dlls/bfe/store.c
+index 5e5916d..d7ddaf1 100644
+--- a/dlls/bfe/store.c
++++ b/dlls/bfe/store.c
+@@ -67,7 +67,15 @@ void store_object( const struct object *object )
+ 
+     codec_field( &codec, version );
+     codec_field( &codec, id );
+-    codec_types[object->type].func( &codec, object->data );
++    if (object->type == BFE_CALLOUT)
++    {
++        /* whether a driver has registered it isn't for the store */
++        FWPM_CALLOUT0 callout = *object->callout;
++
++        callout.flags &= ~FWPM_CALLOUT_FLAG_REGISTERED;
++        codec_types[object->type].func( &codec, &callout );
++    }
++    else codec_types[object->type].func( &codec, object->data );
+     codec_sd( &codec, &sd );
+     StringFromGUID2( &object->key, name, ARRAY_SIZE(name) );
+     if (codec.error) ERR( "can't pack %s, error %#lx\n", debugstr_w(name), codec.error );
+diff --git a/dlls/fwpuclnt/client.c b/dlls/fwpuclnt/client.c
+index f82bd59..19f73a1 100644
+--- a/dlls/fwpuclnt/client.c
++++ b/dlls/fwpuclnt/client.c
+@@ -36,6 +36,9 @@
+ #include "wine/exception.h"
+ #include "wine/list.h"
+ #include "client.h"
++#ifdef FWP_KERNEL
++#include "wine/driver_service.h"
++#endif
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(fwpuclnt);
+ 
+@@ -64,6 +67,7 @@ struct engine
+     CONDITION_VARIABLE finished;
+     HANDLE             thread;       /* gets notifications */
+     DWORD              tid;
++    BOOL               packet_filters;  /* is this the session that fetches them? */
+ };
+ 
+ void __RPC_FAR * __RPC_USER MIDL_user_allocate( SIZE_T size )
+@@ -184,6 +188,14 @@ static DWORD free_answer( struct codec *out, DWORD ret )
+     return ret;
+ }
+ 
++/* When a driver has changed its filters they are used before the function returns. */
++static void filters_changed( enum bfe_type type )
++{
++#ifdef FWP_KERNEL
++    if (type == BFE_FILTER) update_filters();
++#endif
++}
++
+ void WINAPI FwpmFreeMemory0( void **ptr )
+ {
+     TRACE( "%p\n", ptr );
+@@ -199,12 +211,17 @@ DWORD add_object( HANDLE handle, UINT32 type, const void *object, void *sd, UINT
+     DWORD ret;
+ 
+     if (!object) return get_result( FWP_E_NULL_POINTER );
++#ifdef FWP_KERNEL
++    if (type == BFE_CALLOUT && (ret = check_callout( object ))) return ret;
++#endif
+     codec_field( &in, type );
+     codec_types[type].func( &in, (void *)object );
+     codec_sd( &in, &sd );
+     ret = call_engine( handle, BFE_ADD, &in, &out );
+     if (!ret && id) codec_field( &out, *id );
+-    return get_result( free_answer( &out, ret ));
++    ret = free_answer( &out, ret );
++    if (!ret) filters_changed( type );
++    return get_result( ret );
+ }
+ 
+ static void pack_reference( struct codec *codec, UINT32 type, const GUID *key, UINT64 id )
+@@ -219,9 +236,11 @@ static void pack_reference( struct codec *codec, UINT32 type, const GUID *key, U
+ DWORD delete_object( HANDLE handle, UINT32 type, const GUID *key, UINT64 id )
+ {
+     struct codec in = { 0 };
++    DWORD ret;
+ 
+     pack_reference( &in, type, key, id );
+-    return get_result( call_engine( handle, BFE_DELETE, &in, NULL ));
++    if (!(ret = call_engine( handle, BFE_DELETE, &in, NULL ))) filters_changed( type );
++    return get_result( ret );
+ }
+ 
+ DWORD get_object( HANDLE handle, UINT32 type, const GUID *key, UINT64 id, void **object )
+@@ -479,6 +498,11 @@ static void handle_change( struct engine *engine, const struct change *change )
+ {
+     struct callback *callback;
+ 
++    if (!change->subscription)
++    {
++        filters_changed( BFE_FILTER );
++        return;
++    }
+     EnterCriticalSection( &engine->cs );
+     LIST_FOR_EACH_ENTRY( callback, &engine->callbacks, struct callback, entry )
+     {
+@@ -494,6 +518,13 @@ static void handle_change( struct engine *engine, const struct change *change )
+     LeaveCriticalSection( &engine->cs );
+ }
+ 
++#ifndef FWP_KERNEL
++static HANDLE create_notification_thread( DWORD (WINAPI *func)( void *arg ), void *arg, DWORD *tid )
++{
++    return CreateThread( NULL, 0, func, arg, 0, tid );
++}
++#endif
++
+ static DWORD WINAPI notification_thread( void *arg )
+ {
+     struct engine *engine = arg;
+@@ -536,10 +567,22 @@ static DWORD WINAPI notification_thread( void *arg )
+         MIDL_user_free( data );
+     }
+     TRACE( "%p done, error %#lx\n", engine, ret );
++#ifdef FWP_KERNEL
++    if (engine->packet_filters) update_filters();
++#endif
+     release_engine( engine );
+     return 0;
+ }
+ 
++/* must be called with the lock held */
++static void start_notifications( struct engine *engine )
++{
++    if (engine->thread) return;
++    InterlockedIncrement( &engine->ref );
++    engine->thread = create_notification_thread( notification_thread, engine, &engine->tid );
++    if (!engine->thread) InterlockedDecrement( &engine->ref );
++}
++
+ DWORD subscribe( HANDLE handle, UINT32 type, UINT32 version, const void *subscription, void *func, const void *context,
+                  HANDLE *ret_handle )
+ {
+@@ -567,12 +610,7 @@ DWORD subscribe( HANDLE handle, UINT32 type, UINT32 version, const void *subscri
+     {
+         list_add_tail( &engine->callbacks, &callback->entry );
+         *ret_handle = (HANDLE)(ULONG_PTR)callback->id;
+-        if (!engine->thread)
+-        {
+-            InterlockedIncrement( &engine->ref );
+-            engine->thread = CreateThread( NULL, 0, notification_thread, engine, 0, &engine->tid );
+-            if (!engine->thread) InterlockedDecrement( &engine->ref );
+-        }
++        start_notifications( engine );
+     }
+     else free( callback );
+     LeaveCriticalSection( &engine->cs );
+@@ -642,6 +680,25 @@ DWORD get_subscriptions( HANDLE handle, UINT32 type, void ***entries, UINT32 *re
+  *           sessions
+  */
+ 
++#ifdef FWP_KERNEL
++/* StartService() can't be used: a driver may do this while it is being started itself */
++static DWORD start_service(void)
++{
++    struct driver_request request = { .type = DRIVER_REQUEST_START_SERVICE, .name = L"BFE" };
++    NTSTATUS status;
++    DWORD size;
++
++    while (!CallNamedPipeW( L"\\\\.\\pipe\\" DRIVER_SERVICE_PIPE, &request, sizeof(request), &status, sizeof(status),
++                            &size, NMPWAIT_WAIT_FOREVER ))
++    {
++        /* there is always one, except for a moment when somebody else has just got it */
++        if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PIPE_BUSY) return GetLastError();
++        Sleep( 1 );
++    }
++    return status ? RtlNtStatusToDosError( status ) : ERROR_SUCCESS;
++}
++#endif
++
+ static DWORD start_engine(void)
+ {
+     SERVICE_STATUS_PROCESS status;
+@@ -656,7 +713,11 @@ static DWORD start_engine(void)
+         CloseServiceHandle( manager );
+         return ret;
+     }
++#ifdef FWP_KERNEL
++    ret = start_service();
++#else
+     if (!StartServiceW( service, 0, NULL ) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) ret = GetLastError();
++#endif
+     while (!ret)
+     {
+         if (!QueryServiceStatusEx( service, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof(status), &size ))
+@@ -688,8 +749,10 @@ static DWORD open_engine( struct engine *engine, const struct codec *in )
+     return ret;
+ }
+ 
+-DWORD WINAPI FwpmEngineOpen0( const WCHAR *server, UINT32 service, const SEC_WINNT_AUTH_IDENTITY_W *identity,
+-                              const FWPM_SESSION0 *session, HANDLE *handle )
++#ifndef FWP_KERNEL
++static
++#endif
++DWORD open_session( const FWPM_SESSION0 *session, BOOL start, HANDLE *handle )
+ {
+     FWPM_SESSION0 copy = { { 0 } };
+     struct codec in = { 0 };
+@@ -697,12 +760,6 @@ DWORD WINAPI FwpmEngineOpen0( const WCHAR *server, UINT32 service, const SEC_WIN
+     WCHAR *string;
+     DWORD ret;
+ 
+-    TRACE( "%s %u %p %p %p\n", debugstr_w(server), service, identity, session, handle );
+-
+-    if (!handle) return get_result( FWP_E_NULL_POINTER );
+-    *handle = NULL;
+-    if (server || (service != RPC_C_AUTHN_WINNT && service != RPC_C_AUTHN_DEFAULT))
+-        return get_result( ERROR_NOT_SUPPORTED );
+     if (session)
+     {
+         copy.sessionKey = session->sessionKey;
+@@ -733,7 +790,7 @@ DWORD WINAPI FwpmEngineOpen0( const WCHAR *server, UINT32 service, const SEC_WIN
+     if (!ret && (ret = open_engine( engine, &in )) &&
+         (ret == RPC_S_SERVER_UNAVAILABLE || ret == EPT_S_NOT_REGISTERED || ret == RPC_S_UNKNOWN_IF))
+     {
+-        if (!start_engine()) ret = open_engine( engine, &in );
++        if (start && !start_engine()) ret = open_engine( engine, &in );
+         else ret = EPT_S_NOT_REGISTERED;  /* like on Windows when the service doesn't run */
+     }
+     if (!ret) *handle = engine;
+@@ -745,6 +802,18 @@ done:
+     return get_result( ret );
+ }
+ 
++DWORD WINAPI FwpmEngineOpen0( const WCHAR *server, UINT32 service, const SEC_WINNT_AUTH_IDENTITY_W *identity,
++                              const FWPM_SESSION0 *session, HANDLE *handle )
++{
++    TRACE( "%s %u %p %p %p\n", debugstr_w(server), service, identity, session, handle );
++
++    if (!handle) return get_result( FWP_E_NULL_POINTER );
++    *handle = NULL;
++    if (server || (service != RPC_C_AUTHN_WINNT && service != RPC_C_AUTHN_DEFAULT))
++        return get_result( ERROR_NOT_SUPPORTED );
++    return open_session( session, TRUE, handle );
++}
++
+ DWORD WINAPI FwpmEngineClose0( HANDLE handle )
+ {
+     struct engine *engine = get_engine( handle );
+@@ -764,6 +833,7 @@ DWORD WINAPI FwpmEngineClose0( HANDLE handle )
+     __ENDTRY
+     /* no callback is called any more after this */
+     if (engine->thread && GetCurrentThreadId() != engine->tid) WaitForSingleObject( engine->thread, INFINITE );
++    if (!engine->packet_filters) filters_changed( BFE_FILTER );  /* a dynamic session takes its filters along */
+     release_engine( engine );
+     return get_result( ERROR_SUCCESS );
+ }
+@@ -779,8 +849,11 @@ DWORD WINAPI FwpmTransactionBegin0( HANDLE handle, UINT32 flags )
+ 
+ DWORD WINAPI FwpmTransactionCommit0( HANDLE handle )
+ {
++    DWORD ret;
++
+     TRACE( "%p\n", handle );
+-    return get_result( call_engine( handle, BFE_COMMIT, NULL, NULL ));
++    if (!(ret = call_engine( handle, BFE_COMMIT, NULL, NULL ))) filters_changed( BFE_FILTER );
++    return get_result( ret );
+ }
+ 
+ DWORD WINAPI FwpmTransactionAbort0( HANDLE handle )
+@@ -829,3 +902,73 @@ DWORD WINAPI FwpmEngineSetOption0( HANDLE handle, FWPM_ENGINE_OPTION option, con
+     codec_field( &in, val );
+     return get_result( call_engine( handle, BFE_SET_OPTION, &in, NULL ));
+ }
++
++#ifdef FWP_KERNEL
++
++/***********************************************************************
++ *           callouts
++ */
++
++DWORD register_callout( HANDLE handle, const GUID *key, UINT64 *id )
++{
++    struct codec in = { 0 }, out;
++    GUID copy = *key;
++    DWORD ret;
++
++    codec_field( &in, copy );
++    if (!(ret = call_engine( handle, BFE_REGISTER_CALLOUT, &in, &out ))) codec_field( &out, *id );
++    return get_result( free_answer( &out, ret ));
++}
++
++DWORD unregister_callout( HANDLE handle, const GUID *key )
++{
++    struct codec in = { 0 };
++    GUID copy = *key;
++
++    codec_field( &in, copy );
++    return get_result( call_engine( handle, BFE_UNREGISTER_CALLOUT, &in, NULL ));
++}
++
++DWORD get_packet_filters( HANDLE handle, UINT64 *version, struct packet_filter **filters, UINT32 *count,
++                          struct memory **memory )
++{
++    struct engine *engine = get_engine( handle );
++    struct packet_filter *list = NULL;
++    struct codec in = { 0 }, out;
++    UINT64 new_version = 0;
++    UINT32 i, changed = 0;
++    DWORD ret;
++
++    *filters = NULL;
++    *memory = NULL;
++    *count = 0;
++    codec_field( &in, *version );
++    if (!(ret = call_engine( handle, BFE_GET_PACKET_FILTERS, &in, &out )))
++    {
++        codec_field( &out, new_version );
++        codec_field( &out, changed );
++        if (changed)
++        {
++            codec_field( &out, *count );
++            if (!out.error && *count > out.size) out.error = FWP_E_OUT_OF_BOUNDS;
++            if (!out.error && !(list = memory_alloc( &out.memory, max( *count, 1 ) * sizeof(*list) )))
++                out.error = ERROR_NOT_ENOUGH_MEMORY;
++            for (i = 0; i < *count && !out.error; i++) codec_packet_filter( &out, &list[i] );
++        }
++    }
++    if ((ret = free_answer( &out, ret ))) return get_result( ret );
++    *version = new_version;
++    *filters = list;
++    *memory = out.memory;
++
++    if (!engine->packet_filters)
++    {
++        engine->packet_filters = TRUE;
++        EnterCriticalSection( &engine->cs );
++        start_notifications( engine );
++        LeaveCriticalSection( &engine->cs );
++    }
++    return get_result( ERROR_SUCCESS );
++}
++
++#endif /* FWP_KERNEL */
+diff --git a/dlls/fwpuclnt/client.h b/dlls/fwpuclnt/client.h
+index 4089f36..4e8f35b 100644
+--- a/dlls/fwpuclnt/client.h
++++ b/dlls/fwpuclnt/client.h
+@@ -42,6 +42,23 @@ extern void convert_net_event( FWPM_NET_EVENT5 *event, UINT32 version );
+ extern DWORD unsubscribe( HANDLE handle, UINT32 type, HANDLE subscription );
+ extern DWORD get_subscriptions( HANDLE handle, UINT32 type, void ***entries, UINT32 *ret_count );
+ 
++#ifdef FWP_KERNEL
++
++/* The parts for drivers.  start tells whether to start the service of the engine if it doesn't run. */
++extern DWORD open_session( const FWPM_SESSION0 *session, BOOL start, HANDLE *handle );
++extern DWORD register_callout( HANDLE handle, const GUID *key, UINT64 *id );
++extern DWORD unregister_callout( HANDLE handle, const GUID *key );
++/* The filters are NULL if they are still those of *version.  Everything is freed with the memory. */
++extern DWORD get_packet_filters( HANDLE handle, UINT64 *version, struct packet_filter **filters, UINT32 *count,
++                                 struct memory **memory );
++
++/* what fwpkclnt.sys does about filters and callouts */
++extern void update_filters(void);
++extern DWORD check_callout( const FWPM_CALLOUT0 *callout );
++extern HANDLE create_notification_thread( DWORD (WINAPI *func)( void *arg ), void *arg, DWORD *tid );
++
++#endif /* FWP_KERNEL */
++
+ /* the error code or the NTSTATUS for an error code */
+ extern DWORD get_result( DWORD error );
+ 
+diff --git a/dlls/fwpuclnt/codec.c b/dlls/fwpuclnt/codec.c
+index 542dcea..b771e74 100644
+--- a/dlls/fwpuclnt/codec.c
++++ b/dlls/fwpuclnt/codec.c
+@@ -708,3 +708,14 @@ void codec_subscription( struct codec *codec, UINT32 type, struct subscription *
+     codec_field( codec, subscription->flags );
+     codec_field( codec, subscription->session_key );
+ }
++
++void codec_packet_filter( struct codec *codec, struct packet_filter *filter )
++{
++    codec_field( codec, filter->layer );
++    codec_field( codec, filter->new_sublayer );
++    codec_field( codec, filter->sublayer_weight );
++    codec_field( codec, filter->registered );
++    codec_object_ptr( codec, (void **)&filter->filter, codec_types[BFE_FILTER].size, codec_types[BFE_FILTER].func );
++    codec_object_ptr( codec, (void **)&filter->context, codec_types[BFE_PROVIDER_CONTEXT].size,
++                      codec_types[BFE_PROVIDER_CONTEXT].func );
++}
+diff --git a/dlls/fwpuclnt/codec.h b/dlls/fwpuclnt/codec.h
+index 663b929..62a3ba7 100644
+--- a/dlls/fwpuclnt/codec.h
++++ b/dlls/fwpuclnt/codec.h
+@@ -109,6 +109,31 @@ union any_net_event
+ 
+ extern void codec_change( struct codec *codec, struct change *change );
+ 
++/* the layers that see packets have these numbers */
++enum packet_layer
++{
++    PACKET_LAYER_IN_V4,
++    PACKET_LAYER_IN_V6,
++    PACKET_LAYER_FORWARD_V4,
++    PACKET_LAYER_FORWARD_V6,
++    PACKET_LAYER_OUT_V4,
++    PACKET_LAYER_OUT_V6,
++    PACKET_LAYER_COUNT
++};
++
++/* a filter of one of them for BFE_GET_PACKET_FILTERS */
++struct packet_filter
++{
++    UINT32                  layer;
++    UINT32                  new_sublayer;     /* is it the first one of its sublayer? */
++    UINT32                  sublayer_weight;
++    UINT32                  registered;       /* has a driver registered the callout? */
++    FWPM_FILTER0           *filter;
++    FWPM_PROVIDER_CONTEXT3 *context;
++};
++
++extern void codec_packet_filter( struct codec *codec, struct packet_filter *filter );
++
+ /* all subscriptions look the same */
+ struct subscription
+ {
+diff --git a/include/wine/bfe.idl b/include/wine/bfe.idl
+index 233276c..475f759 100644
+--- a/include/wine/bfe.idl
++++ b/include/wine/bfe.idl
+@@ -65,7 +65,13 @@ enum bfe_function
+     BFE_SET_OPTION,        /* option, value */
+     BFE_BEGIN,             /* flags */
+     BFE_COMMIT,
+-    BFE_ABORT
++    BFE_ABORT,
++    /* for drivers, which can do this before the callout is added */
++    BFE_REGISTER_CALLOUT,  /* key -> id */
++    BFE_UNREGISTER_CALLOUT, /* key */
++    /* The filters for the layers that see packets, in the order in which they are evaluated.  From the first time on
++     * the session is told about changes with subscription 0. */
++    BFE_GET_PACKET_FILTERS /* version -> version, whether it has changed, count, filters */
+ };
+ 
+ [
+-- 
+2.43.0
+

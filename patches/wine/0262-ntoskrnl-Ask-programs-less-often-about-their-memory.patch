@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 20:17:18 +0000
+Subject: [PATCH] ntoskrnl: Ask programs less often about their memory.
+
+Each question makes a thread of the program wake up and answer.  Locking a
+small buffer took four of them: use what has just been read for the driver,
+remember which pages can be written, and keep the handle of the process.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntoskrnl.exe/memory.c           | 23 +++++----
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |  3 ++
+ dlls/ntoskrnl.exe/user.c             | 71 ++++++++++++++++++++++++----
+ 3 files changed, 78 insertions(+), 19 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/memory.c b/dlls/ntoskrnl.exe/memory.c
+index df8a0b7..ca92e42 100644
+--- a/dlls/ntoskrnl.exe/memory.c
++++ b/dlls/ntoskrnl.exe/memory.c
+@@ -692,8 +692,7 @@ static void sync_mapping( struct locked_mapping *map, BOOL read_back )
+     HANDLE process;
+ 
+     if (!map->twin) return;
+-    if (!(process = open_kernel_object( map->process, PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION )))
+-        return;
++    if (!(process = open_user_process( map->process ))) return;
+ 
+     for (pos = 0; map->writable && pos < map->size; pos += PAGE_SIZE)
+     {
+@@ -732,7 +731,7 @@ static void sync_mapping( struct locked_mapping *map, BOOL read_back )
+         }
+         HeapFree( GetProcessHeap(), 0, page );
+     }
+-    NtClose( process );
++    close_user_process( map->process, process );
+ }
+ 
+ /* called when a driver waits: a program and a driver that share memory for good need it to be up to date */
+@@ -842,7 +841,7 @@ static void free_mapping( struct locked_mapping *map )
+         VirtualFree( map->kernel, 0, MEM_RELEASE );
+         VirtualFree( map->twin, 0, MEM_RELEASE );
+     }
+-    else if ((process = open_kernel_object( map->process, PROCESS_VM_OPERATION )))
++    else if ((process = open_user_process( map->process )))
+     {
+         flush_user_space();
+         if (map->twin)
+@@ -856,7 +855,7 @@ static void free_mapping( struct locked_mapping *map )
+             SIZE_T size = 0;
+             NtFreeVirtualMemory( process, &base, &size, MEM_RELEASE );
+         }
+-        NtClose( process );
++        close_user_process( map->process, process );
+     }
+     ObDereferenceObject( map->process );
+     HeapFree( GetProcessHeap(), 0, map->pages );
+@@ -883,12 +882,12 @@ static void *map_user_pages( MDL *mdl )
+     NTSTATUS status = STATUS_NO_MEMORY;
+     HANDLE process;
+ 
+-    if (!(process = open_kernel_object( mdl->Process, PROCESS_VM_READ | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION )))
+-        return NULL;
+-    flush_user_space();
++    if (!(process = open_user_process( mdl->Process ))) return NULL;
++    if (size >= MIN_SHARED_SIZE) flush_user_space();
+     if ((map = add_mapping( mdl, mdl->Process )) &&
+         (map->region = share_user_pages( process, mdl->Process, mdl->StartVa, size )))
+     {
++        flush_user_space();
+         map->user   = mdl->StartVa;
+         map->size   = size;
+         map->kernel = map->region->kernel + (map->user - map->region->user);
+@@ -901,7 +900,11 @@ static void *map_user_pages( MDL *mdl )
+         map->kernel   = VirtualAlloc( NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE );
+         map->twin     = VirtualAlloc( NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE );
+         if (map->kernel && map->twin)
+-            status = NtReadVirtualMemory( process, map->user, map->kernel, size, &done );
++        {
++            if (read_user_space( mdl->Process, map->user, map->kernel, size )) status = STATUS_SUCCESS;
++            flush_user_space();
++            if (status) status = NtReadVirtualMemory( process, map->user, map->kernel, size, &done );
++        }
+         if (status)
+         {
+             WARN( "failed to map %p, status %#lx\n", mdl->StartVa, status );
+@@ -911,7 +914,7 @@ static void *map_user_pages( MDL *mdl )
+         }
+         else memcpy( map->twin, map->kernel, size );
+     }
+-    NtClose( process );
++    close_user_process( mdl->Process, process );
+     return map ? map->kernel + mdl->ByteOffset : NULL;
+ }
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 0bfa97e..3487059 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -123,6 +123,9 @@ BOOL is_client_context(void);
+ struct user_context *suspend_user_space(void);
+ void resume_user_space( struct user_context *ctx );
+ void flush_user_space(void);
++BOOL read_user_space( PEPROCESS process, const char *addr, char *buffer, SIZE_T size );
++HANDLE open_user_process( PEPROCESS process );
++void close_user_process( PEPROCESS process, HANDLE handle );
+ NTSTATUS get_client_handle( HANDLE handle, ACCESS_MASK access, HANDLE *ret );
+ NTSTATUS give_client_handle( HANDLE *handle );
+ 
+diff --git a/dlls/ntoskrnl.exe/user.c b/dlls/ntoskrnl.exe/user.c
+index 2493773..6c0fb6d 100644
+--- a/dlls/ntoskrnl.exe/user.c
++++ b/dlls/ntoskrnl.exe/user.c
+@@ -49,6 +49,7 @@ struct user_block
+     char        *base;
+     unsigned int mapped;  /* pages that are there, one bit for each */
+     unsigned int dirty;   /* pages that may have been written */
++    unsigned int writable; /* pages that the program can write to */
+     char        *twin;    /* what the dirty pages looked like before that */
+ };
+ 
+@@ -160,6 +161,43 @@ void flush_user_space(void)
+         free_user_block( ctx, WINE_RB_ENTRY_VALUE( user_blocks.root, struct user_block, entry ));
+ }
+ 
++/* Get memory of the program that the driver has looked at a moment ago.  Fails if a part of it isn't there. */
++BOOL read_user_space( PEPROCESS process, const char *addr, char *buffer, SIZE_T size )
++{
++    struct user_context *ctx = get_user_context();
++    SIZE_T pos;
++
++    if (!ctx || !ctx->active || ctx->process != process) return FALSE;
++    for (pos = 0; pos < size; pos += USER_PAGE)
++    {
++        const char *page = addr + pos;
++        struct wine_rb_entry *entry = wine_rb_get( &user_blocks, (void *)((ULONG_PTR)page & ~(BLOCK_SIZE - 1)) );
++        const struct user_block *block;
++
++        if (!entry) return FALSE;
++        block = WINE_RB_ENTRY_VALUE( entry, const struct user_block, entry );
++        if (!(block->mapped & (1 << ((page - block->base) / USER_PAGE)))) return FALSE;
++    }
++    memcpy( buffer, addr, size );
++    return TRUE;
++}
++
++/* A handle of a process for a moment.  The one that the current thread works for has one already. */
++HANDLE open_user_process( PEPROCESS process )
++{
++    struct user_context *ctx = get_user_context();
++
++    if (is_foreign( ctx ) && ctx->process == process) return get_context_handle( ctx );
++    return open_kernel_object( process, PROCESS_ALL_ACCESS );
++}
++
++void close_user_process( PEPROCESS process, HANDLE handle )
++{
++    struct user_context *ctx = get_user_context();
++
++    if (!is_foreign( ctx ) || ctx->handle != handle) NtClose( handle );
++}
++
+ /* let other threads use the user space, for example while this one waits */
+ struct user_context *suspend_user_space(void)
+ {
+@@ -264,6 +302,28 @@ BOOL handle_user_fault( void *addr, BOOL write )
+     if (!ctx || !ctx->armed || !is_user_address( addr )) return FALSE;
+     if (!(process = get_context_handle( ctx ))) return FALSE;
+ 
++    if (ctx->active && write)
++    {
++        void *base = (void *)((ULONG_PTR)addr & ~(BLOCK_SIZE - 1));
++        struct wine_rb_entry *entry;
++
++        /* the first write to a page that was only read until now; asking the program takes long */
++        if ((entry = wine_rb_get( &user_blocks, base )))
++        {
++            block = WINE_RB_ENTRY_VALUE( entry, struct user_block, entry );
++            page = ((char *)addr - block->base) / USER_PAGE;
++            if (block->mapped & (1 << page))
++            {
++                if (!(block->writable & (1 << page)) || (block->dirty & (1 << page))) return FALSE;
++                start = block->base + page * USER_PAGE;
++                size = USER_PAGE;
++                if (!save_twin( block, start, size )) return FALSE;
++                block->dirty |= 1 << page;
++                return !NtProtectVirtualMemory( GetCurrentProcess(), &start, &size, PAGE_READWRITE, &old_prot );
++            }
++        }
++    }
++
+     if (NtQueryVirtualMemory( process, addr, MemoryBasicInformation, &info, sizeof(info), NULL )) return FALSE;
+     if (info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD)) return FALSE;
+     if ((info.Protect & 0xff) == PAGE_NOACCESS) return FALSE;
+@@ -279,15 +339,7 @@ BOOL handle_user_fault( void *addr, BOOL write )
+     page = ((char *)addr - block->base) / USER_PAGE;
+     start = block->base + page * USER_PAGE;
+ 
+-    if (block->mapped & (1 << page))
+-    {
+-        /* the first write to a page that was only read until now */
+-        if (!write || (block->dirty & (1 << page))) return FALSE;
+-        if (!save_twin( block, start, USER_PAGE )) return FALSE;
+-        block->dirty |= 1 << page;
+-        size = USER_PAGE;
+-        return !NtProtectVirtualMemory( GetCurrentProcess(), &start, &size, PAGE_READWRITE, &old_prot );
+-    }
++    if (block->mapped & (1 << page)) return FALSE;
+ 
+     /* get what follows too, it is likely to be used next */
+     for (count = 1; page + count < BLOCK_PAGES; count++)
+@@ -321,6 +373,7 @@ BOOL handle_user_fault( void *addr, BOOL write )
+     TRACE( "%s %p, got %p-%p of process %Ix\n", write ? "write" : "read", addr, start,
+            (char *)start + size, ctx->process->info.UniqueProcessId );
+     block->mapped |= mask;
++    if (info.Protect & write_prots) block->writable |= mask;
+     if (write && save_twin( block, start, size )) block->dirty |= mask;
+     else NtProtectVirtualMemory( GetCurrentProcess(), &start, &size, PAGE_READONLY, &old_prot );
+     return TRUE;
+-- 
+2.43.0
+

@@ -6,11 +6,11 @@
  * CAP_NET_ADMIN, which neither Wine nor the programs in it should have.  So this program can be
  * given it, for a group of users:
  *
- *	chown root:GROUP lsw-net; chmod 750 lsw-net; setcap cap_net_admin+ep lsw-net
+ *	chown root:GROUP lsw-net; chmod 750 lsw-net; setcap cap_net_admin,cap_net_raw+ep lsw-net
  *
- * Whoever may run it can then do what a VPN client can: send the traffic of this machine to an
- * interface of their own.  It only changes interfaces that it has created itself, and only for
- * those who have their file, /dev/net/tun, which is given to it as file descriptor 3.
+ * Whoever may run it can then do what a VPN client can: see and change the traffic of this machine.
+ * It only changes interfaces that it has created itself, and only for those who have their file,
+ * /dev/net/tun, which is given to it as file descriptor 3.
  *
  *	lsw-net create tap|tun
  *	lsw-net set [mtu N] [alias TEXT] [up|down]
@@ -19,9 +19,12 @@
  *	lsw-net bypass add|del ADDRESS
  *	lsw-net neigh add|del ADDRESS MAC
  *	lsw-net dns [ADDRESS...] [search DOMAIN...]
+ *	lsw-net capture VERSION
  *
  * A bypass is for the server at the other end of a VPN, which must stay reachable the way it is now,
  * when a route to everything goes into the VPN.  The name servers are given to systemd-resolved.
+ *
+ * The last one is for drivers that filter packets, see capture.c, and wants a socket instead.
  *
  * The exit status is an error number.
  */
@@ -48,6 +51,8 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+int capture(int argc, char **argv);	/* capture.c */
 
 #define TUN_FD	3
 #define RTPROT_BYPASS 76	/* nobody else's number, so that only our own routes are removed */
@@ -487,6 +492,7 @@ int main(int argc, char **argv)
 		{ "bypass", set_bypass },
 		{ "neigh", set_neighbour },
 		{ "dns", set_dns },
+		{ "capture", capture },
 	};
 	unsigned int i;
 

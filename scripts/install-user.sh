@@ -29,7 +29,7 @@ install -m 755 "$OBJ/tools/lsw-net" "$root/bin/lsw-net"
 if [ -n "$NET_GROUP" ]; then
 	chown "root:$NET_GROUP" "$root/bin/lsw-net"
 	chmod 750 "$root/bin/lsw-net"
-	setcap cap_net_admin+ep "$root/bin/lsw-net"
+	setcap cap_net_admin,cap_net_raw+ep "$root/bin/lsw-net"
 fi
 
 # only DLLs with this mark are looked up outside the prefix

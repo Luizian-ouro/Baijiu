@@ -547,7 +547,8 @@ static void test_netsh(void)
 	CHECK(!ret && count_rules() == count, "%d", ret);
 }
 
-/* Is a connection to the other side of the network blocked?  Nothing answers there. */
+/* Is a connection to the other side of the network blocked?  Nothing answers there, and a test machine may
+ * have no network at all. */
 static int blocked(int port)
 {
 	SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
@@ -560,7 +561,7 @@ static int blocked(int port)
 	addr.sin_addr.s_addr = inet_addr("198.51.100.1");
 	ret = connect(s, (SOCKADDR *)&addr, sizeof(addr));
 	err = WSAGetLastError();
-	CHECK(ret == -1 && (err == WSAEWOULDBLOCK || err == WSAEACCES), "%d %d", ret, err);
+	CHECK(ret == -1 && (err == WSAEWOULDBLOCK || err == WSAENETUNREACH || err == WSAEACCES), "%d %d", ret, err);
 	closesocket(s);
 	return err == WSAEACCES;
 }

@@ -1149,6 +1149,21 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 		status = STATUS_SUCCESS;
 		break;
 	}
+	case IOCTL_IN_DIRECT: {
+		const UCHAR *p, *first = irp->AssociatedIrp.SystemBuffer;
+
+		if (!irp->MdlAddress || !in)
+			break;
+		p = MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority);
+		status = STATUS_INSUFFICIENT_RESOURCES;
+		if (!p || MmGetMdlByteCount(irp->MdlAddress) != out)
+			break;
+		for (i = 0; i < out && p[i] == (UCHAR)(*first + i); i++)
+			;
+		size = i;
+		status = STATUS_SUCCESS;
+		break;
+	}
 	case IOCTL_NEITHER: {
 		struct pointers *p = stack->Parameters.DeviceIoControl.Type3InputBuffer;
 		ULONG *from, *to;

@@ -42,6 +42,14 @@ CONSOLE += wfp
 TARGETS += $(foreach a,32 64,$(O)/wfp$(a).exe)
 endif
 
+# drivers with callouts need headers and libraries that mingw-w64 doesn't have
+FWPSHDRS = $(addprefix $(O)/include/,ndis.h fwpsk.h fwpmk.h)
+WINELIB = $(WINEOBJ)/dlls/$(1).sys/$(2)-windows/lib$(1).a
+ifneq ($(and $(wildcard $(WINESRC)/include/ddk/fwpsk.h),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += callout
+TARGETS += $(foreach a,32 64,$(O)/callout$(a).exe $(O)/testwfp$(a).sys)
+endif
+
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
@@ -77,6 +85,7 @@ tap_LIBS = -liphlpapi -lws2_32 -lole32 -ladvapi32
 wintun_LIBS = -liphlpapi -lws2_32 -lole32
 firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32 -lws2_32
 wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
+callout_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 swdevice_LIBS = -lsetupapi -lcfgmgr32 -ladvapi32 -luser32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
@@ -139,8 +148,27 @@ $(O)/gesture32.exe $(O)/gesture64.exe: CFLAGS += -I$(O)/include
 $(FWPHDRS): $(O)/include/%.h: $(WINESRC)/include/%.h
 	mkdir -p $(@D)
 	cp $< $@
-$(O)/wfp32.exe $(O)/wfp64.exe: $(FWPHDRS)
-$(O)/wfp32.exe $(O)/wfp64.exe: CFLAGS += -I$(O)/include
+$(O)/include/fwpstypes.h $(O)/include/ntddndis.h: $(O)/include/%.h: $(WINESRC)/include/%.h
+	mkdir -p $(@D)
+	cp $< $@
+$(FWPSHDRS): $(O)/include/%.h: $(WINESRC)/include/ddk/%.h
+	mkdir -p $(@D)
+	cp $< $@
+$(foreach p,wfp callout,$(O)/$(p)32.exe $(O)/$(p)64.exe): $(FWPHDRS) $(O)/include/fwpstypes.h
+$(foreach p,wfp callout,$(O)/$(p)32.exe $(O)/$(p)64.exe): CFLAGS += -I$(O)/include
+$(O)/callout32.exe $(O)/callout64.exe: testwfp.h
+
+$(foreach l,ndis fwpkclnt,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
+	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
+WFPLIBS = $(call WINELIB,fwpkclnt,$(1)) $(call WINELIB,ndis,$(1))
+TESTWFP_DEPS = testwfp.c testwfp.h $(wildcard wfpcompat/*.h) $(FWPSHDRS) $(FWPHDRS) \
+	$(O)/include/fwpstypes.h $(O)/include/ntddndis.h
+$(O)/testwfp32.sys: $(TESTWFP_DEPS) $(call WFPLIBS,i386)
+	$(CC32) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+		$(call WFPLIBS,i386) -lntoskrnl -lhal -lgcc
+$(O)/testwfp64.sys: $(TESTWFP_DEPS) $(call WFPLIBS,x86_64)
+	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+		$(call WFPLIBS,x86_64) -lntoskrnl -lhal -lgcc
 
 # KMDF_VERSION is the minor version whose headers the driver is built with
 KMDF_VERSION ?= 15

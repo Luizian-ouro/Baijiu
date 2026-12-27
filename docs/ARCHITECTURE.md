@@ -371,7 +371,8 @@ connected, and Linux ignores its routes otherwise.
 
 Making an interface takes a right that programs shouldn't have. `lsw-net` (`tools/lsw-net.c`) can be given it, a
 small program that only knows a few commands, for interfaces that it has made itself, and only
-for the process that has the file of the interface.
+for the process that has the file of the interface. The exception is `lsw-net capture`, which is about the packets of all
+interfaces; see "Packets for drivers" below.
 
 What Windows keeps about an adapter is in the registry, and its name, type and GUID also in the
 alias of the Linux interface (`ip link` shows it), where `nsiproxy.sys` in another prefix finds them, too.
@@ -425,11 +426,45 @@ This covers less than on Windows:
 * Only sockets of Windows programs in the same prefix are filtered. Linux programs, name lookups (the resolver of Linux does
   them) and pings are not.
 * It is no security boundary. A Windows program is a Linux process and can make system calls of Linux.
-* Filters in other layers, such as those for single packets, are kept but have no effect; a message in the log says so.
-* A filter with a callout blocks if its driver isn't there, unless its flags say otherwise. That is the rule of Windows, and
-  drivers can't add callouts yet.
+* Filters for single packets only have an effect while a driver has a callout, see below. Those in the remaining layers are
+  kept but have none; a message in the log says so.
+* A filter with a callout blocks if its driver isn't there, unless its flags say otherwise. That is the rule of Windows.
+  Callouts for the layers of sockets are not called, so filters with one of those always work as if the driver wasn't there.
 * Linux has already accepted a connection when the filters see it. If they block it, the other side sees a connection that
   is closed at once, and not one that nobody answers.
+
+#### Packets for drivers (`fwpkclnt.sys`)
+
+A driver can register functions, callouts, that are asked about each packet which matches a filter. Packet filters like WinDivert
+consist of little else: they take packets out, let a program look at them, and send them again, changed or not.
+
+`fwpkclnt.sys` is the library that such drivers use, and runs in their process. It gets the filters for the layers of IP packets
+from the engine, sorted, and evaluates them for each packet with the rules of Windows: which sublayer is asked first, who may
+overrule whom, what it means to "absorb" a packet. The functions of `ndis.sys` for network buffers do the rest. A function
+that changes filters returns when the processes of drivers use the new ones, because programs rely on that.
+
+The packets come from Linux. `lsw-net capture` makes a table for nftables that sends the packets of the layers in question to a
+queue, passes them on through a socket, and returns what the driver decided. Details that matter:
+
+* The table belongs to the socket of `lsw-net`, so the kernel removes it when that ends, for whatever reason. It lets packets
+  through when nobody reads the queue, and `lsw-net` does that when a driver doesn't answer for two seconds. A driver that hangs or
+  crashes doesn't take the network away.
+* A driver that wants to change a packet blocks it and sends another one. For 100 ms, `lsw-net` keeps the packet that was
+  blocked, and if a similar one is sent, the first one continues with the new contents. So the kernel still knows which
+  socket and connection it belongs to. Otherwise the packet is sent with a raw socket. If it is one that is to be received, it is written
+  to a TUN interface, and traffic control moves it to the interface that the driver has named.
+* Packets that a driver sends are shown to the callouts again, as on Windows, with the note that they are its own.
+* It is about the network namespace that LSW runs in, and all programs there, not only those of Windows.
+
+Supported are the layers for incoming, outgoing and forwarded IP packets, version 4 and 6. **Not supported** are the layers for
+transport protocols, streams, sockets (`ALE`) and flows, which antivirus software and some VPN clients use to know the program
+that a packet belongs to. Such callouts can be registered but aren't called; a message in the log says so.
+
+What it costs: with WinDivert's example that takes out and sends again every packet, the round trip of a small
+packet between two ends in the same machine took 2.7 ms instead of 0.03 ms, and TCP reached 1 to 5 MB/s. That was in a virtual machine
+without the module, and is a rough indication.
+
+#### Windows Firewall
 
 The Windows Firewall is a user of these filters, as on Windows. Programs add, change and look up its rules through its objects
 (`HNetCfg.FwPolicy2` and the older ones) or with `netsh advfirewall` and `netsh firewall`; installers and VPN clients do that,
@@ -441,8 +476,7 @@ listens for the first time. Here they are allowed by default, since nothing woul
 action to "block", it is enforced, and then the rules that allow something count, too. Rules for a service, for packages, for
 certain ICMP messages or for authenticated connections have no effect.
 
-What is missing: filter and protocol drivers, drivers for NDIS 5, callouts of drivers for the Windows Filtering Platform,
-addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
+What is missing: filter and protocol drivers, drivers for NDIS 5, sockets for drivers (WSK, which WireGuard-NT uses), addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
 network cards need interrupts and DMA, so their drivers don't work at all.
 
 ### Installing drivers (`setupapi.dll`, `newdev.dll`, `pnputil.exe`)

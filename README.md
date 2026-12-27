@@ -119,13 +119,18 @@ programs included, like one for Linux. The administrator has to allow it, for th
 ```sh
 sudo groupadd -f lsw-net && sudo usermod -aG lsw-net "$USER"      # and log in again
 sudo chown root:lsw-net /opt/lsw/bin/lsw-net && sudo chmod 750 /opt/lsw/bin/lsw-net
-sudo setcap cap_net_admin+ep /opt/lsw/bin/lsw-net
+sudo setcap cap_net_admin,cap_net_raw+ep /opt/lsw/bin/lsw-net
 ```
 
 `sudo make install NET_GROUP=lsw-net` does the last two, and later versions keep it. **Members of the group,
-and every Windows program that they run, can then send the traffic of this machine where they want**, as anybody
-can who installs a VPN client. They can't change the interfaces that Linux has itself. Name servers that a VPN
-brings along are used where systemd-resolved is in charge of them.
+and every Windows program that they run, can then read and change the traffic of this machine and send it where they
+want**, as anybody can who installs a VPN client or a packet filter. They can't change the interfaces that Linux has
+itself. Name servers that a VPN brings along are used where systemd-resolved is in charge of them.
+
+The same right lets drivers look at packets: WinDivert, and programs that are built on it such as GoodbyeDPI, can read, block,
+change and make up the IP packets of the machine, those of Linux programs included. Each packet then takes a detour through
+the driver and often through the program too, which costs a lot of speed while such a program runs. Its rules go away with it,
+also when it crashes.
 
 Rules of the Windows Firewall that block something, and filters that programs add to the Windows Filtering Platform, such
 as the "kill switch" of a VPN client, apply to the Windows programs of the same prefix. **They don't apply to Linux programs,

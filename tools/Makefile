@@ -11,8 +11,8 @@ $(O)/lsw: lsw.c anticheat.c lsw.h ../include/uapi/lsw.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(LDFLAGS) \
 		-DLSW_ROOT='"$(LSW_ROOT)"' -DLSW_VERSION='"$(LSW_VERSION)"' -o $@ $(filter %.c,$^)
 
-$(O)/lsw-net: lsw-net.c
+$(O)/lsw-net: lsw-net.c capture.c capture.h
 	mkdir -p $(O)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(LDFLAGS) -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(LDFLAGS) -o $@ $(filter %.c,$^)
 
 .PHONY: all

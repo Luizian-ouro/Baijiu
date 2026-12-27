@@ -82,10 +82,10 @@ static void test_requests(void)
 	struct buffers buffers;
 	struct pointers ptrs;
 	ULONG number = 41, answer = 0, i;
-	UCHAR buf[10000];
+	UCHAR buf[10000], first = 5, *page;
 	OVERLAPPED ov = { 0 };
 	HANDLE save = dev;
-	DWORD n;
+	DWORD n, prot;
 
 	memset(buf, 7, sizeof(buf));
 	CHECK(ioctl(IOCTL_DIRECT, NULL, 0, buf, sizeof(buf), &n) && n == sizeof(buf));
@@ -97,6 +97,24 @@ static void test_requests(void)
 	ptrs.out = (ULONG_PTR)&answer;
 	CHECK(ioctl(IOCTL_NEITHER, &ptrs, sizeof(ptrs), NULL, 0, NULL));
 	CHECK(answer == 42, "%lu", answer);
+
+	/* memory that the driver may only read */
+	page = VirtualAlloc(NULL, 0x3000, MEM_COMMIT, PAGE_READWRITE);
+	for (i = 0; i < 0x3000; i++)
+		page[i] = (UCHAR)(first + i);
+	CHECK(ioctl(IOCTL_IN_DIRECT, &first, 1, page, 0x3000, &n) && n == 0x3000, "%lx", n);
+	CHECK(VirtualProtect(page, 0x3000, PAGE_READONLY, &prot));
+	CHECK(ioctl(IOCTL_IN_DIRECT, &first, 1, page, 0x3000, &n) && n == 0x3000, "%lx", n);
+	CHECK(page[0] == first && page[0x2fff] == (UCHAR)(first + 0x2fff));
+	first += 0x10;
+	CHECK(ioctl(IOCTL_IN_DIRECT, &first, 1, page + 0x1010, 0x1234, &n) && n == 0x1234, "%lx", n);
+	/* the driver reads this before it writes to it */
+	ptrs.in = ptrs.out = (ULONG_PTR)page;
+	number = *(ULONG *)page;
+	CHECK(VirtualProtect(page, 0x1000, PAGE_READWRITE, &prot));
+	CHECK(ioctl(IOCTL_NEITHER, &ptrs, sizeof(ptrs), NULL, 0, NULL));
+	CHECK(*(ULONG *)page == number + 1);
+	VirtualFree(page, 0, MEM_RELEASE);
 
 	answer = 0;
 	CHECK(ioctl(IOCTL_PEND, NULL, 0, &answer, sizeof(answer), &n) && n == sizeof(answer));
