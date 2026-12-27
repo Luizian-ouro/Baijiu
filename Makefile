@@ -28,6 +28,7 @@ uninstall:
 
 test-programs:
 	$(MAKE) -C tests/kernel
+	$(MAKE) -C tests/usb
 	$(MAKE) -C tests/win
 check: module tools test-programs
 	tests/launcher.sh
