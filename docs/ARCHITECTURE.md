@@ -288,6 +288,11 @@ devices that show up later get their driver; the copy of its INF file in `C:\win
 `oem<n>.inf`. Of the drivers that match a device, the one with the best match gets it, then
 the newest one. When a driver is removed, its devices get the next best one.
 
+An INF file can have different drivers for different versions of Windows
+(`%Maker%=Models,NTamd64.6.1,NTamd64.10.0...17763`). `setupapi.dll` compares all parts, the
+architecture, version, product type, suite and build, with the Windows version of the prefix. A package
+that needs a newer Windows than that finds no device; `lsw winecfg` can change the version.
+
 Devices can be given another driver, disabled, enabled, restarted, removed and looked for again while the
 system runs. Those that have no parent, like most virtual ones, belong to a service that is started
 and stopped. A device behind a bus lives in the process that has its bus driver. That

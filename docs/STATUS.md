@@ -40,7 +40,7 @@ without a graphics card and without hardware virtualization, so:
 | USB devices (WinUSB, libusb), devices with several functions | works, with access to `/dev/bus/usb`; no streams, no power management | own test with an emulated device, 32-bit and 64-bit, and the programs that come with libusb 1.0.27, on 7.0, **not with a real device** |
 | File system filters (minifilters) | work, except for mapped files | own filter, 32-bit and 64-bit, on 7.0; Microsoft's samples (passThrough, minispy, scanner, simrep and others), without the module |
 | Registry callbacks of drivers | work | own driver, 32-bit and 64-bit, on 7.0; Microsoft's sample (regfltr) except for transactions, without the module |
-| Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine** |
+| Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine**; PawnIO 2.2 with its installer and signed modules, so far without the module and so without hardware |
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
 | Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
 
@@ -51,7 +51,8 @@ With the module, on Linux 7.0: 7-Zip (32-bit and 64-bit), SQLite, ripgrep, Pytho
 PowerShell 7.4 (.NET 8), PuTTY, Notepad++, Git 2.47 for Windows with its shell (MSYS2, a relative of
 Cygwin), and Electron 33 (Chromium 130, 32-bit and 64-bit) with a page that uses WebGL. LibreHardwareMonitor starts and shows its
 window; whether it shows the right values can only be seen on a real machine, because the
-virtual one has no sensors.
+virtual one has no sensors. Version 0.9.6, which uses PawnIO, crashes on Wine's Mono unless its network sensors are
+turned off (`nicMenuItem`), because Mono lacks a function for them.
 
 Without the module, and only as far as their first windows unless something else is said, more programs have
 been run on the machine that LSW is developed on:

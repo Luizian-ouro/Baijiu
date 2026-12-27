@@ -27,8 +27,12 @@ static const char inf[] =
 	"[ClassReg]\n"
 	"HKR,,,,\"LSW test devices\"\n"
 	"[Manufacturer]\n"
-	"%%Provider%%=Models,NTamd64\n"
+	"%%Provider%%=Models,NTx86,NTamd64,NTamd64.6.1,NTamd64.6.1...99999,NTamd64.99.0\n"
 	"[Models.NTamd64]\n"
+	"%%DeviceName%% for older systems=Install,Root\\LswWdfPnp\n"
+	"[Models.NTamd64.99.0]\n"
+	"%%DeviceName%% for newer systems=Install,Root\\LswWdfPnp\n"
+	"[Models.NTamd64.6.1]\n"
 	"%%DeviceName%%=Install,Root\\LswWdfPnp\n"
 	"%%OtherName%%=Install,Root\\LswDrvInstOther,Root\\LswWdfPnp\n"
 	"[DestinationDirs]\n"
@@ -48,6 +52,7 @@ static const char inf[] =
 	"StartType=3\n"
 	"ErrorControl=1\n"
 	"ServiceBinary=%%13%%\\" SERVICE ".sys\n"
+	"Dependencies=LswNobody,+LswGroup\n"
 	"[SourceDisksNames]\n"
 	"1=%%DeviceName%%\n"
 	"[SourceDisksFiles]\n"
@@ -61,7 +66,24 @@ static const char inf[] =
 #define DNF_INSTALLEDDRIVER 0x00040000
 #endif
 
+/* missing in the headers of MinGW */
+struct platform {
+	DWORD cbSize;
+	DWORD Platform;
+	DWORD MajorVersion;
+	DWORD MinorVersion;
+	WORD ProcessorArchitecture;
+	WORD Flags;
+	DWORD FirstValidatedMajorVersion;
+	DWORD FirstValidatedMinorVersion;
+	BYTE ProductType;
+	WORD SuiteMask;
+	DWORD BuildNumber;
+};
+
 /* the import library of MinGW doesn't have these */
+static BOOL (WINAPI *pSetupDiGetActualModelsSectionA)(INFCONTEXT *, struct platform *, char *, DWORD, DWORD *, void *);
+static BOOL (WINAPI *pSetupDiGetActualModelsSectionW)(INFCONTEXT *, struct platform *, WCHAR *, DWORD, DWORD *, void *);
 static BOOL (WINAPI *pDiInstallDriverA)(HWND, const char *, DWORD, BOOL *);
 static BOOL (WINAPI *pDiInstallDevice)(HWND, HDEVINFO, SP_DEVINFO_DATA *, SP_DRVINFO_DATA_W *, DWORD, BOOL *);
 static BOOL (WINAPI *pDiUninstallDevice)(HWND, HDEVINFO, SP_DEVINFO_DATA *, DWORD, BOOL *);
@@ -97,6 +119,26 @@ static const char *service_path(void)
 		CloseServiceHandle(service);
 	CloseServiceHandle(manager);
 	return ret ? strlwr(buffer.config.lpBinaryPathName) : "";
+}
+
+/* what the service needs, separated by spaces */
+static const char *dependencies(void)
+{
+	static struct { QUERY_SERVICE_CONFIGA config; char space[2000]; } buffer;
+	SC_HANDLE manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+	SC_HANDLE service = OpenServiceA(manager, SERVICE, SERVICE_QUERY_CONFIG);
+	DWORD n;
+	char *p;
+
+	if (service && QueryServiceConfigA(service, &buffer.config, sizeof(buffer), &n)) {
+		for (p = buffer.config.lpDependencies; *p; p += strlen(p) + 1)
+			if (p > buffer.config.lpDependencies)
+				p[-1] = ' ';
+	}
+	if (service)
+		CloseServiceHandle(service);
+	CloseServiceHandle(manager);
+	return service ? buffer.config.lpDependencies : "";
 }
 
 static BOOL set_state(DWORD state)
@@ -149,6 +191,123 @@ static void test_errors(void)
 	SetLastError(0);
 	CHECK(!UpdateDriverForPlugAndPlayDevicesA(NULL, hardware_id, "c:\\no\\such.inf", INSTALLFLAG_FORCE, &reboot));
 	CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);
+}
+
+/* which models of an .inf file are for which version of Windows */
+static void test_models(void)
+{
+	static const char text[] =
+		"[Version]\n"
+		"Signature=\"$Windows NT$\"\n"
+		"[Manufacturer]\n"
+		"none=None\n"
+		"plain=Plain,NTamd64\n"
+		"build=Build,NTamd64.10.0...17763\n"
+		"many=Many,NTx86,NTamd64.6.1,NTamd64.6.3,NTamd64.10.0...17763,NTamd64.10.0...22000\n"
+		"arch=Arch,NT,NTamd64,NTarm64\n"
+		"product=Product,NTamd64...1,NTamd64...3\n"
+		"suite=Suite,NTamd64,NTamd64.6.1..0x80,NTamd64.10.0..0x80\n"
+		"hex=Hex,NTamd64.0xA.0x0...0x4000\n"
+		"missing=Missing,NTamd64.10.0\n"
+		"onlyname\n"
+		"[None]\n[Plain.NTamd64]\n"
+		"[Build.NTamd64.10.0...17763]\n"
+		"[Many.NTx86]\n[Many.NTamd64.6.1]\n[Many.NTamd64.6.3]\n"
+		"[Many.NTamd64.10.0...17763]\n[Many.NTamd64.10.0...22000]\n"
+		"[Arch.NT]\n[Arch.NTamd64]\n[Arch.NTarm64]\n"
+		"[Product.NTamd64...1]\n[Product.NTamd64...3]\n"
+		"[Suite.NTamd64]\n[Suite.NTamd64.6.1..0x80]\n[Suite.NTamd64.10.0..0x80]\n"
+		"[Hex.NTamd64.0xA.0x0...0x4000]\n"
+		"[Missing]\n[onlyname]\n";
+	static const struct {
+		const char *name;
+		WORD arch, major, minor, build, product, suite;
+		const char *section;
+	} tests[] = {
+		{ "none", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 19045, 1, 0, "None" },
+		{ "none", PROCESSOR_ARCHITECTURE_INTEL, 6, 1, 7601, 1, 0, "None" },
+		{ "plain", PROCESSOR_ARCHITECTURE_AMD64, 6, 1, 7601, 1, 0, "Plain.NTamd64" },
+		{ "plain", PROCESSOR_ARCHITECTURE_INTEL, 6, 1, 7601, 1, 0, NULL },
+		{ "build", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 17763, 1, 0, "Build.NTamd64.10.0...17763" },
+		{ "build", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 17762, 1, 0, NULL },
+		{ "build", PROCESSOR_ARCHITECTURE_AMD64, 6, 3, 17763, 1, 0, NULL },
+		{ "build", PROCESSOR_ARCHITECTURE_AMD64, 11, 0, 1, 1, 0, "Build.NTamd64.10.0...17763" },
+		{ "build", PROCESSOR_ARCHITECTURE_ARM64, 10, 0, 19045, 1, 0, NULL },
+		{ "many", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 26100, 1, 0, "Many.NTamd64.10.0...22000" },
+		{ "many", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 19045, 1, 0, "Many.NTamd64.10.0...17763" },
+		{ "many", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 10240, 1, 0, "Many.NTamd64.6.3" },
+		{ "many", PROCESSOR_ARCHITECTURE_AMD64, 6, 2, 9200, 1, 0, "Many.NTamd64.6.1" },
+		{ "many", PROCESSOR_ARCHITECTURE_AMD64, 6, 0, 6002, 1, 0, NULL },
+		{ "many", PROCESSOR_ARCHITECTURE_INTEL, 10, 0, 19045, 1, 0, "Many.NTx86" },
+		{ "arch", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 19045, 1, 0, "Arch.NTamd64" },
+		{ "arch", PROCESSOR_ARCHITECTURE_ARM64, 10, 0, 19045, 1, 0, "Arch.NTarm64" },
+		{ "arch", PROCESSOR_ARCHITECTURE_INTEL, 10, 0, 19045, 1, 0, "Arch.NT" },
+		{ "product", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 19045, 1, 0, "Product.NTamd64...1" },
+		{ "product", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 17763, 3, 0, "Product.NTamd64...3" },
+		{ "product", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 17763, 2, 0, NULL },
+		{ "suite", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 17763, 3, 0x80, "Suite.NTamd64.10.0..0x80" },
+		{ "suite", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 17763, 3, 0x40, "Suite.NTamd64" },
+		{ "hex", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 16384, 1, 0, "Hex.NTamd64.0xA.0x0...0x4000" },
+		{ "hex", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 16383, 1, 0, NULL },
+		{ "missing", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 19045, 1, 0, "Missing" },
+		{ "onlyname", PROCESSOR_ARCHITECTURE_AMD64, 10, 0, 19045, 1, 0, "onlyname" },
+	};
+	struct platform platform = { sizeof(platform), VER_PLATFORM_WIN32_NT };
+	char path[MAX_PATH], str[100];
+	WCHAR strW[100];
+	INFCONTEXT ctx;
+	unsigned int i;
+	DWORD n;
+	HINF inf;
+	FILE *f;
+
+	GetFullPathNameA("models.inf", MAX_PATH, path, NULL);
+	f = fopen(path, "w");
+	CHECK(f != NULL);
+	if (!f)
+		return;
+	fputs(text, f);
+	fclose(f);
+	inf = SetupOpenInfFileA(path, NULL, INF_STYLE_WIN4, NULL);
+	CHECK(inf != INVALID_HANDLE_VALUE, "%lu", GetLastError());
+	for (i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
+		CHECK(SetupFindFirstLineA(inf, "Manufacturer", tests[i].name, &ctx) ||
+		      (!strcmp(tests[i].name, "onlyname") && SetupGetLineByIndexA(inf, "Manufacturer", 8, &ctx)),
+		      "%s", tests[i].name);
+		platform.ProcessorArchitecture = tests[i].arch;
+		platform.MajorVersion = tests[i].major;
+		platform.MinorVersion = tests[i].minor;
+		platform.BuildNumber = tests[i].build;
+		platform.ProductType = tests[i].product;
+		platform.SuiteMask = tests[i].suite;
+		strcpy(str, "?");
+		n = 0;
+		SetLastError(0);
+		if (!tests[i].section) {
+			CHECK(!pSetupDiGetActualModelsSectionA(&ctx, &platform, str, sizeof(str), &n, NULL), "%u: %s", i, str);
+			CHECK(GetLastError() == ERROR_NO_COMPAT_DRIVERS, "%u: %#lx", i, GetLastError());
+			continue;
+		}
+		CHECK(pSetupDiGetActualModelsSectionA(&ctx, &platform, str, sizeof(str), &n, NULL), "%u: %lu", i,
+		      GetLastError());
+		CHECK(!strcmp(str, tests[i].section), "%u: %s", i, str);
+		CHECK(n == strlen(str) + 1, "%u: %lu", i, n);
+	}
+
+	/* without a platform it's the one of this system */
+	CHECK(SetupFindFirstLineA(inf, "Manufacturer", "many", &ctx));
+	CHECK(pSetupDiGetActualModelsSectionW(&ctx, NULL, strW, 100, &n, NULL), "%lu", GetLastError());
+	CHECK(!wcsncmp(strW, L"Many.NTamd64.", 13), "%ls", strW);
+	n = 0;
+	SetLastError(0);
+	CHECK(!pSetupDiGetActualModelsSectionW(&ctx, NULL, strW, 5, &n, NULL) &&
+	      GetLastError() == ERROR_INSUFFICIENT_BUFFER && n > 13, "%lu", n);
+	platform.cbSize--;
+	SetLastError(0);
+	CHECK(!pSetupDiGetActualModelsSectionW(&ctx, &platform, strW, 100, &n, NULL) &&
+	      GetLastError() == ERROR_INVALID_USER_BUFFER, "%lu", GetLastError());
+	SetupCloseInfFile(inf);
+	DeleteFileA(path);
 }
 
 static void test_store(void)
@@ -209,6 +368,8 @@ static void test_install(void)
 	CHECK((n = wait_for(&bus_interface, paths, 4, 1)) == 1, "%d", n);
 	CHECK(strstr(service_path(), "\\drvinst1.inf_") && strstr(service_path(), "\\" SERVICE ".sys"), "%s",
 	      service_path());
+
+	CHECK(!strcmp(dependencies(), "LswNobody +LswGroup"), "%s", dependencies());
 
 	/* both drivers fit, one of them better */
 	CHECK(SetupDiGetSelectedDriverA(set, &device, &selected));
@@ -535,6 +696,9 @@ int main(int argc, char **argv)
 	pDiUninstallDriverA = (void *)GetProcAddress(newdev, "DiUninstallDriverA");
 	pSetupDiGetDriverInstallParamsA = (void *)GetProcAddress(setupapi, "SetupDiGetDriverInstallParamsA");
 	pSetupDiSetDriverInstallParamsA = (void *)GetProcAddress(setupapi, "SetupDiSetDriverInstallParamsA");
+	pSetupDiGetActualModelsSectionA = (void *)GetProcAddress(setupapi, "SetupDiGetActualModelsSectionA");
+	pSetupDiGetActualModelsSectionW = (void *)GetProcAddress(setupapi, "SetupDiGetActualModelsSectionW");
+	CHECK(pSetupDiGetActualModelsSectionA && pSetupDiGetActualModelsSectionW);
 	CHECK(pDiInstallDriverA && pDiInstallDevice && pDiUninstallDevice && pDiUninstallDriverA &&
 	      pSetupDiGetDriverInstallParamsA && pSetupDiSetDriverInstallParamsA);
 
@@ -579,6 +743,7 @@ int main(int argc, char **argv)
 		pDiUninstallDriverA(NULL, infs[i], 0, NULL);
 
 	RUN(test_errors);
+	RUN(test_models);
 	RUN(test_store);
 	RUN(test_install);
 	RUN(test_state);

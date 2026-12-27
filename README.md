@@ -96,7 +96,8 @@ ones are, run on that framework itself: Microsoft has published its source, and 
 it. Drivers for plug and play devices work too, with `.inf` files, the driver store, and
 buses that have devices of their own. `lsw pnputil` lists, adds and removes drivers, and
 restarts devices. Setup programs for drivers have to be 64-bit, as on 64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games, and
-HidHide can hide controllers from them.
+HidHide can hide controllers from them. PawnIO, which programs for monitoring hardware use today, installs
+and runs its signed modules; see below for the access to the hardware.
 
 File system filters (minifilters), which security software, encryption and monitoring programs
 install, are asked about what Windows programs do with files, and can refuse, change or redirect

@@ -499,6 +499,66 @@ static void test_load(void)
 	CloseServiceHandle(manager);
 }
 
+static const char *dependencies(SC_HANDLE service)
+{
+	static struct { QUERY_SERVICE_CONFIGA config; char space[2000]; } buffer;
+	DWORD n;
+
+	return QueryServiceConfigA(service, &buffer.config, sizeof(buffer), &n) ? buffer.config.lpDependencies : "?";
+}
+
+/* services are started after the ones that they need */
+static void test_dependencies(void)
+{
+	static const char names[] = "lswneeded\0LswNobody\0+LswGroup\0";
+	SC_HANDLE manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), needed, service;
+	SERVICE_STATUS state;
+	const char *str;
+
+	needed = CreateServiceA(manager, "lswneeded", "lswneeded", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+				SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, driver_path, NULL, NULL, NULL, NULL, NULL);
+	CHECK(needed != NULL, "%lu", GetLastError());
+	service = CreateServiceA(manager, "lswneeds", "lswneeds", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+				 SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, "c:\\no\\such\\service.exe", NULL, NULL,
+				 names, NULL, NULL);
+	CHECK(service != NULL, "%lu", GetLastError());
+	str = dependencies(service);
+	CHECK(!memcmp(str, names, sizeof(names)), "%s", str);
+	str = dependencies(needed);
+	CHECK(!*str, "%s", str);
+	/* a change of something else keeps them */
+	CHECK(ChangeServiceConfigA(service, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL,
+				   NULL, NULL, NULL, "LSW needs others"));
+	str = dependencies(service);
+	CHECK(!memcmp(str, names, sizeof(names)), "%s", str);
+	CHECK(ChangeServiceConfigA(service, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL,
+				   "lswneeded\0", NULL, NULL, NULL));
+	str = dependencies(service);
+	CHECK(!memcmp(str, "lswneeded\0", 11), "%s", str);
+
+	CHECK(QueryServiceStatus(needed, &state) && state.dwCurrentState == SERVICE_STOPPED);
+	CHECK(!have_device());
+	SetLastError(0);
+	CHECK(!StartServiceA(service, 0, NULL));
+	CHECK(GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND, "%lu", GetLastError());
+	CHECK(QueryServiceStatus(needed, &state) && state.dwCurrentState == SERVICE_RUNNING, "%lu", state.dwCurrentState);
+	CHECK(have_device());
+	CHECK(ControlService(needed, SERVICE_CONTROL_STOP, &state));
+	CHECK(!have_device());
+
+	CHECK(ChangeServiceConfigA(service, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL,
+				   "", NULL, NULL, NULL));
+	str = dependencies(service);
+	CHECK(!*str, "%s", str);
+	CHECK(!StartServiceA(service, 0, NULL));
+	CHECK(!have_device());
+	CHECK(DeleteService(service));
+	CHECK(DeleteService(needed));
+	CloseServiceHandle(service);
+	CloseServiceHandle(needed);
+	CloseServiceHandle(manager);
+}
+
 static ULONG hardware(enum hardware_op op, ULONGLONG address, ULONG size, ULONGLONG *value)
 {
 	struct hardware hw = { .op = op, .size = size, .address = address, .value = value ? *value : 0 };
@@ -626,6 +686,7 @@ int main(int argc, char **argv)
 		RUN(test_protection);
 		RUN(test_unload);
 		RUN(test_load);
+		RUN(test_dependencies);
 	}
 	return finish("driver");
 }

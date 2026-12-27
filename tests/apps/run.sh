@@ -27,6 +27,8 @@ ed49ce5adb2162cc4a835d740486be729ba904627cca71fcb6c2b95be11b993d pwsh.zip https:
 bc9320fe54a376e7496c7effb4ea9b4f6f4cb8ee11fa9d2251b1f1a15cbaa1f2 WinRing0x64.gz https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.4/LibreHardwareMonitorLib/Resources/WinRing0x64.gz
 b5fb3be37f1f0e8d3e717277bf6efb3ecdc28d13fb7c6ecb248a91f417c7141d WinRing0.gz https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v0.9.4/LibreHardwareMonitorLib/Resources/WinRing0.gz
 89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a vigem.exe https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe
+1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032 pawnio.exe https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe
+d260e038a592790fca010ca7e0aacfac8ab65adca3cc5880e8e817438b4c749c pawnio-modules.zip https://github.com/namazso/PawnIO.Modules/releases/download/0.2.3/release_0_2_3.zip
 f4bbbcb82e6258641b887c74bc81c4c5f66e4aa811808dfc304347687b7605f6 hidhide.exe https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe
 cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b vcredist64.exe https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe
 0c09f2611660441084ce0df425c51c11e147e6447963c3690f97e0b25c55ed64 vcredist32.exe https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/0C09F2611660441084CE0DF425C51C11E147E6447963C3690F97E0B25C55ED64/VC_redist.x86.exe
@@ -98,7 +100,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 vigem vcredist hidhide}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -171,6 +173,24 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 					"WinRing0${a%:*}.sys" $level
 			done
 		done
+		;;
+	pawnio)
+		# the driver of newer programs, with its installer; its modules are more interesting on a
+		# machine from Intel with a bus for the memory modules, which QEMU also has:
+		#   QEMU_ARGS="-M q35 -cpu max,smap=off,avx2=off,vendor=GenuineIntel,family=6,model=94,stepping=3"
+		unpack pawnio-modules
+		cp "$apps/pawnio.exe" . && chmod +x pawnio.exe
+		check "PawnIO installer" "" ./pawnio.exe -install -silent
+		for level in off sensors ${QEMU:+full}; do
+			"$top/build/tools/lsw" kill
+			sleep 2
+			rmmod lsw && load hw=$level
+			for a in 64 32; do
+				check "PawnIO $a-bit hw=$level" ": " "$top/build/win/pawnio$a.exe" \
+					"$(win "$work/pawnio-modules")" $level
+			done
+		done
+		check "PawnIO uninstaller" "" ./pawnio.exe -uninstall -silent
 		;;
 	vigem)
 		# a bus driver for virtual game controllers, with its installer
