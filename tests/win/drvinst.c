@@ -2,8 +2,8 @@
 /*
  * What installers do with drivers: put them into the driver store, install
  * them for a device, replace them with newer ones, disable, restart and
- * remove the device.  The driver is testwdfpnp.sys, and runs from the driver
- * store.
+ * remove the device, with the functions for it and with pnputil.  The driver is
+ * testwdfpnp.sys, and runs from the driver store.
  *
  *	drvinst.exe [driver]
  */
@@ -57,10 +57,19 @@ static const char inf[] =
 	"DeviceName=\"LSW test driver %d\"\n"
 	"OtherName=\"LSW other driver %d\"\n";
 
+#ifndef DNF_INSTALLEDDRIVER
+#define DNF_INSTALLEDDRIVER 0x00040000
+#endif
+
 /* the import library of MinGW doesn't have these */
 static BOOL (WINAPI *pDiInstallDriverA)(HWND, const char *, DWORD, BOOL *);
 static BOOL (WINAPI *pDiInstallDevice)(HWND, HDEVINFO, SP_DEVINFO_DATA *, SP_DRVINFO_DATA_W *, DWORD, BOOL *);
 static BOOL (WINAPI *pDiUninstallDevice)(HWND, HDEVINFO, SP_DEVINFO_DATA *, DWORD, BOOL *);
+static BOOL (WINAPI *pDiUninstallDriverA)(HWND, const char *, DWORD, BOOL *);
+static BOOL (WINAPI *pSetupDiGetDriverInstallParamsA)(HDEVINFO, SP_DEVINFO_DATA *, SP_DRVINFO_DATA_A *,
+						      SP_DRVINSTALL_PARAMS *);
+static BOOL (WINAPI *pSetupDiSetDriverInstallParamsA)(HDEVINFO, SP_DEVINFO_DATA *, SP_DRVINFO_DATA_A *,
+						      SP_DRVINSTALL_PARAMS *);
 
 static char dir[MAX_PATH], infs[3][MAX_PATH], paths[4][200];
 static SP_DEVINFO_DATA device = { sizeof(device) };
@@ -166,20 +175,27 @@ static void test_store(void)
 	CHECK(GetLastError() == ERROR_INSUFFICIENT_BUFFER);
 }
 
-static void test_install(void)
+static void create_device(void)
 {
-	SP_DRVINFO_DATA_A driver = { sizeof(driver) }, selected = { sizeof(selected) };
-	SP_DEVINFO_DATA other = { sizeof(other) };
-	SYSTEMTIME date;
-	BOOL reboot = 2;
-	int n;
-
 	set = SetupDiCreateDeviceInfoList(&test_class, NULL);
 	CHECK(set != INVALID_HANDLE_VALUE);
 	CHECK(SetupDiCreateDeviceInfoA(set, "LswTest", &test_class, NULL, NULL, DICD_GENERATE_ID, &device));
 	CHECK(SetupDiSetDeviceRegistryPropertyA(set, &device, SPDRP_HARDWAREID, (const BYTE *)hardware_id,
 						sizeof(hardware_id)));
 	CHECK(SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &device));
+}
+
+static void test_install(void)
+{
+	SP_DRVINFO_DATA_A driver = { sizeof(driver) }, selected = { sizeof(selected) };
+	SP_DRVINSTALL_PARAMS params = { sizeof(params) };
+	SP_DEVINFO_DATA other = { sizeof(other) };
+	SYSTEMTIME date;
+	BOOL reboot = 2;
+	DWORD rank;
+	int n;
+
+	create_device();
 
 	SetLastError(0);
 	CHECK(!SetupDiGetSelectedDevice(set, &other) && GetLastError() == ERROR_NO_DEVICE_SELECTED);
@@ -209,6 +225,38 @@ static void test_install(void)
 	driver.Reserved = 0;
 	strcpy(driver.Description, "LSW no driver");
 	CHECK(!SetupDiSetSelectedDriverA(set, &device, &driver));
+
+	/* how good they are */
+	CHECK(pSetupDiGetDriverInstallParamsA(set, &device, &selected, &params));
+	CHECK(params.Flags & DNF_COMPATIBLE_DRIVER, "%#lx", params.Flags);
+	rank = params.Rank;
+	CHECK(SetupDiCallClassInstaller(DIF_SELECTBESTCOMPATDRV, set, &device));
+	CHECK(SetupDiGetSelectedDriverA(set, &device, &selected));
+	CHECK(!strcmp(selected.Description, "LSW test driver 1"), "%s", selected.Description);
+	CHECK(pSetupDiGetDriverInstallParamsA(set, &device, &selected, &params));
+	CHECK(params.Rank < rank, "%#lx %#lx", params.Rank, rank);
+	CHECK((params.Flags & (DNF_COMPATIBLE_DRIVER | DNF_INSTALLEDDRIVER)) ==
+	      (DNF_COMPATIBLE_DRIVER | DNF_INSTALLEDDRIVER), "%#lx", params.Flags);
+	/* the best one of the others */
+	params.Flags |= DNF_BAD_DRIVER;
+	params.PrivateData = 1234;
+	CHECK(pSetupDiSetDriverInstallParamsA(set, &device, &selected, &params));
+	memset(&params, 0xcc, sizeof(params));
+	params.cbSize = sizeof(params);
+	CHECK(pSetupDiGetDriverInstallParamsA(set, &device, &selected, &params));
+	CHECK((params.Flags & DNF_BAD_DRIVER) && params.PrivateData == 1234, "%#lx", params.Flags);
+	CHECK(SetupDiCallClassInstaller(DIF_SELECTBESTCOMPATDRV, set, &device));
+	CHECK(SetupDiGetSelectedDriverA(set, &device, &selected));
+	CHECK(!strcmp(selected.Description, "LSW other driver 1"), "%s", selected.Description);
+	params.cbSize--;
+	SetLastError(0);
+	CHECK(!pSetupDiGetDriverInstallParamsA(set, &device, &selected, &params) &&
+	      GetLastError() == ERROR_INVALID_USER_BUFFER);
+	params.cbSize = sizeof(params);
+	selected.Reserved = 0;
+	SetLastError(0);
+	CHECK(!pSetupDiGetDriverInstallParamsA(set, &device, &selected, &params) &&
+	      GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
 static void test_state(void)
@@ -271,18 +319,11 @@ static void test_update(void)
 	CHECK(starts() == 1);
 }
 
-static void test_remove(void)
+static void remove_service(void)
 {
 	SC_HANDLE manager, service;
 	SERVICE_STATUS status;
-	char name[MAX_PATH];
-	BOOL reboot = 2;
-	int i, n;
-
-	CHECK(pDiUninstallDevice(NULL, set, &device, 0, &reboot));
-	CHECK(!reboot);
-	CHECK((n = wait_for(&bus_interface, paths, 4, 0)) == 0, "%d", n);
-	SetupDiDestroyDeviceInfoList(set);
+	int i;
 
 	manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
 	service = OpenServiceA(manager, SERVICE, SERVICE_ALL_ACCESS);
@@ -294,7 +335,20 @@ static void test_remove(void)
 	CHECK(DeleteService(service));
 	CloseServiceHandle(service);
 	CloseServiceHandle(manager);
+}
 
+static void test_remove(void)
+{
+	char name[MAX_PATH];
+	BOOL reboot = 2;
+	int i, n;
+
+	CHECK(pDiUninstallDevice(NULL, set, &device, 0, &reboot));
+	CHECK(!reboot);
+	CHECK((n = wait_for(&bus_interface, paths, 4, 0)) == 0, "%d", n);
+	SetupDiDestroyDeviceInfoList(set);
+
+	remove_service();
 	for (i = 1; i < 3; i++) {
 		char *p;
 
@@ -305,9 +359,171 @@ static void test_remove(void)
 	}
 }
 
+static char output[65536];
+
+/* returns the exit code; what it wrote is in 'output' */
+static DWORD pnputil(const char *format, ...)
+{
+	SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+	STARTUPINFOA si = { sizeof(si) };
+	PROCESS_INFORMATION pi;
+	DWORD code = ~0u, size = 0, n;
+	char line[1000] = "pnputil.exe ";
+	HANDLE read;
+	va_list args;
+
+	va_start(args, format);
+	vsprintf(line + strlen(line), format, args);
+	va_end(args);
+
+	CHECK(CreatePipe(&read, &si.hStdOutput, &sa, 0));
+	SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+	si.hStdError = si.hStdOutput;
+	si.dwFlags = STARTF_USESTDHANDLES;
+	CHECK(CreateProcessA(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "%s", line);
+	CloseHandle(si.hStdOutput);
+	while (size < sizeof(output) - 1 && ReadFile(read, output + size, sizeof(output) - 1 - size, &n, NULL) && n)
+		size += n;
+	output[size] = 0;
+	CloseHandle(read);
+	WaitForSingleObject(pi.hProcess, INFINITE);
+	GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	if (getenv("SHOW"))
+		printf("> %s\n%s> %lu\n", line, output, code);
+	return code;
+}
+
+/* how often is that in the output? */
+static int count(const char *str)
+{
+	const char *p;
+	int ret = 0;
+
+	for (p = output; (p = strstr(p, str)); p += strlen(str))
+		ret++;
+	return ret;
+}
+
+/* the name of a driver in the directory of .inf files */
+static BOOL get_name(char *name)
+{
+	const char *p = strstr(output, "Published Name:");
+
+	*name = 0;
+	return p && sscanf(p + 15, " %99s", name) == 1 && !strncmp(name, "oem", 3);
+}
+
+static void test_pnputil(void)
+{
+	char id[200], first[100], second[100], text[300], path[MAX_PATH];
+	DWORD ret;
+	int n;
+
+	CHECK(!pnputil("/?") && count("/add-driver"));
+	CHECK(pnputil("/no-such-command") == ERROR_INVALID_PARAMETER);
+	CHECK(pnputil("/add-driver") == ERROR_INVALID_PARAMETER);
+	CHECK(!pnputil("/enum-drivers"));
+	CHECK(!count("drvinst1.inf"));
+	CHECK(pnputil("/add-driver no-such.inf") == ERROR_FILE_NOT_FOUND);
+
+	create_device();
+	CHECK(SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL));
+	CHECK(!pnputil("/enum-devices /instanceid %s /deviceids", id));
+	CHECK(count(id) == 1 && count("Root\\LswWdfPnp") == 1 && !count("Driver Name:"));
+
+	/* only into the store */
+	CHECK(!(ret = pnputil("/add-driver %s", infs[1])), "%lu", ret);
+	CHECK(count("Added driver packages:  1"));
+	CHECK(get_name(first), "%s", output);
+	CHECK((n = find(&bus_interface, paths, 4)) == 0, "%d", n);
+	CHECK(!(ret = pnputil("-a \"%s\"", infs[1])) && count("Already exists"), "%lu", ret);
+	CHECK(get_name(text) && !strcmp(first, text));
+	CHECK(!pnputil("/enum-drivers /class LswTest /files"));
+	CHECK(count("Published Name:") == 1 && count(first) == 1 && count("drvinst1.inf") == 2 &&
+	      count(SERVICE ".sys") == 1 && count("12/21/2026 1.2.3.4") == 1, "%s", output);
+	CHECK(!pnputil("/enum-drivers /class Net") && !count(first));
+
+	/* for the device */
+	ret = pnputil("/add-driver %s /install", infs[1]);
+	CHECK(!ret, "%lu", ret);
+	sprintf(text, "Driver package installed on device: %s", id);
+	CHECK(count(text) == 1, "%s", output);
+	CHECK((n = wait_for(&bus_interface, paths, 4, 1)) == 1, "%d", n);
+	CHECK(starts() == 1);
+	wake();
+	ret = pnputil("/add-driver %s /install", infs[1]);
+	CHECK(ret == ERROR_NO_MORE_ITEMS && count("up-to-date") == 1, "%lu", ret);
+	CHECK(starts() > 1);
+	CHECK(!pnputil("/enum-devices /instanceid %s /services /drivers /interfaces", id));
+	CHECK(count("Started") == 1 && count(first) == 3 && count(SERVICE) && count("Matching Drivers:") == 1 &&
+	      count("Best Ranked / Installed") == 1 && count("Outranked") == 1, "%s", output);
+	CHECK(!pnputil("/enum-devices /class LswTest /connected") && count("Instance ID:") == 1);
+	CHECK(!pnputil("/enum-devices /class LswTest /disconnected") && !count("Instance ID:"));
+	CHECK(!pnputil("/enum-devices /deviceid \"Root\\LswWdfPnp\"") && count(id) == 1);
+	CHECK(!pnputil("/enum-classes /class LswTest") && count("LSW test devices") == 1, "%s", output);
+	CHECK(!pnputil("/enum-interfaces /class {5e9f1bd2-47b6-4c71-9b0e-3f0c8d2a6e13}") && !count("Interface Path"));
+	CHECK(!pnputil("/enum-interfaces /enabled") && count(id));
+	CHECK(!pnputil("/enum-devicetree") && count(id) == 1);
+
+	CHECK(!pnputil("/disable-device %s", id));
+	CHECK((n = wait_for(&bus_interface, paths, 4, 0)) == 0, "%d", n);
+	CHECK(!pnputil("/enum-devices /instanceid %s", id) && count("Disabled") == 1, "%s", output);
+	CHECK(!pnputil("/enum-devices /problem 22") && count(id) == 1, "%s", output);
+	CHECK(!pnputil("/enable-device /deviceid Root\\LswWdfPnp"));
+	CHECK((n = wait_for(&bus_interface, paths, 4, 1)) == 1, "%d", n);
+	wake();
+	CHECK(!pnputil("/restart-device %s", id));
+	CHECK((n = wait_for(&bus_interface, paths, 4, 1)) == 1, "%d", n);
+	CHECK(starts() == 1);
+	CHECK(!pnputil("/scan-devices"));
+	CHECK(pnputil("/restart-device Root\\LswNobody\\0000") == ERROR_NO_SUCH_DEVINST);
+
+	/* a newer one */
+	ret = pnputil("/add-driver drvinst*.inf /install");
+	CHECK(ret == ERROR_NO_MORE_ITEMS && count("Added driver packages:  2"), "%lu %s", ret, output);
+	CHECK(!pnputil("/enum-devices /instanceid %s", id) && !count(first));
+	CHECK(count("Driver Name:") == 1 && sscanf(strstr(output, "Driver Name:") + 12, " %99s", second) == 1);
+	CHECK((n = wait_for(&bus_interface, paths, 4, 1)) == 1, "%d", n);
+	CHECK(!strcmp(description(), "LSW test driver 2"), "%s", description());
+
+	SetLastError(0);
+	CHECK(!SetupUninstallOEMInfA(second, 0, NULL) && GetLastError() == ERROR_INF_IN_USE_BY_DEVICES);
+	CHECK(pnputil("/delete-driver %s", second) == ERROR_INF_IN_USE_BY_DEVICES);
+	CHECK(pnputil("/delete-driver usb.inf /force") != 0);
+	sprintf(path, "%s\\export", dir);
+	CreateDirectoryA(path, NULL);
+	CHECK(!pnputil("/export-driver %s %s", second, path));
+	CHECK(DeleteFileA("export\\drvinst2.inf") && DeleteFileA("export\\" SERVICE ".sys"));
+	CHECK(RemoveDirectoryA(path));
+
+	/* the older one is still there */
+	CHECK(!(ret = pnputil("/delete-driver %s /uninstall", second)), "%lu", ret);
+	CHECK((n = wait_for(&bus_interface, paths, 4, 1)) == 1, "%d", n);
+	CHECK(!pnputil("/enum-devices /instanceid %s", id) && count(first) == 1, "%s", output);
+	CHECK(!strcmp(description(), "LSW test driver 1"), "%s", description());
+	CHECK(starts() == 1);
+	CHECK(!pnputil("-e") && !count("drvinst2.inf") && count("drvinst1.inf") == 1);
+	SetLastError(0);
+	CHECK(!pDiUninstallDriverA(NULL, infs[1], 0x100, NULL) && GetLastError() == ERROR_INVALID_FLAGS);
+	CHECK(pDiUninstallDriverA(NULL, infs[1], 0, NULL));
+	CHECK((n = wait_for(&bus_interface, paths, 4, 0)) == 0, "%d", n);
+	CHECK(!pnputil("/enum-devices /instanceid %s", id) && !count("Driver Name:") && count(id) == 1 &&
+	      count("28 (0x1C) [CM_PROB_FAILED_INSTALL]") == 1, "%s", output);
+	CHECK(!pnputil("/enum-drivers") && !count("drvinst1.inf"));
+	CHECK(pnputil("-d %s", first) != 0);
+
+	CHECK(!pnputil("/remove-device %s", id));
+	CHECK(pnputil("/remove-device %s", id) == ERROR_NO_SUCH_DEVINST);
+	SetupDiDestroyDeviceInfoList(set);
+	CHECK(!pnputil("/enum-devices /class LswTest") && !count("Instance ID:"));
+	remove_service();
+}
+
 int main(int argc, char **argv)
 {
-	HMODULE newdev = LoadLibraryA("newdev.dll");
+	HMODULE newdev = LoadLibraryA("newdev.dll"), setupapi = GetModuleHandleA("setupapi.dll");
 	char path[MAX_PATH];
 	BOOL reboot;
 	FILE *f;
@@ -316,11 +532,18 @@ int main(int argc, char **argv)
 	pDiInstallDriverA = (void *)GetProcAddress(newdev, "DiInstallDriverA");
 	pDiInstallDevice = (void *)GetProcAddress(newdev, "DiInstallDevice");
 	pDiUninstallDevice = (void *)GetProcAddress(newdev, "DiUninstallDevice");
-	CHECK(pDiInstallDriverA && pDiInstallDevice && pDiUninstallDevice);
+	pDiUninstallDriverA = (void *)GetProcAddress(newdev, "DiUninstallDriverA");
+	pSetupDiGetDriverInstallParamsA = (void *)GetProcAddress(setupapi, "SetupDiGetDriverInstallParamsA");
+	pSetupDiSetDriverInstallParamsA = (void *)GetProcAddress(setupapi, "SetupDiSetDriverInstallParamsA");
+	CHECK(pDiInstallDriverA && pDiInstallDevice && pDiUninstallDevice && pDiUninstallDriverA &&
+	      pSetupDiGetDriverInstallParamsA && pSetupDiSetDriverInstallParamsA);
 
 	if (sizeof(void *) == 4) {
 		CHECK(!pDiInstallDriverA(NULL, "c:\\windows\\inf\\wine.inf", 0, &reboot) &&
 		      GetLastError() == ERROR_IN_WOW64);
+		CHECK(!pDiUninstallDriverA(NULL, "c:\\windows\\inf\\wine.inf", 0, &reboot) &&
+		      GetLastError() == ERROR_IN_WOW64);
+		CHECK(!pnputil("/enum-classes /class System") && count("Class Name:") == 1);
 		return finish("drvinst");
 	}
 
@@ -346,11 +569,21 @@ int main(int argc, char **argv)
 		fclose(f);
 	}
 
+	/* tests that didn't end may have left a driver for the same device there */
+	SetupUninstallOEMInfA("lswwdfpnp.inf", SUOI_FORCEDELETE, NULL);
+	set = SetupDiGetClassDevsA(NULL, "ROOT\\LSWTEST", NULL, DIGCF_ALLCLASSES);
+	for (i = 0; SetupDiEnumDeviceInfo(set, i, &device); i++)
+		SetupDiCallClassInstaller(DIF_REMOVE, set, &device);
+	SetupDiDestroyDeviceInfoList(set);
+	for (i = 1; i < 3; i++)
+		pDiUninstallDriverA(NULL, infs[i], 0, NULL);
+
 	RUN(test_errors);
 	RUN(test_store);
 	RUN(test_install);
 	RUN(test_state);
 	RUN(test_update);
 	RUN(test_remove);
+	RUN(test_pnputil);
 	return finish("drvinst");
 }

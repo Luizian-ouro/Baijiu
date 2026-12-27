@@ -244,6 +244,102 @@ static void test_children(HANDLE bus, DEVINST bus_node)
 	      state.children_gone);
 }
 
+static int get_problem(DEVINST node)
+{
+	ULONG status = 0, problem = 0;
+
+	if (CM_Get_DevNode_Status(&status, &problem, node, 0))
+		return -1;
+	return status & DN_HAS_PROBLEM ? problem : status & DN_STARTED ? 0 : -2;
+}
+
+static int child_works(ULONG expected)
+{
+	char paths[1][200];
+	ULONG serial = 0;
+	HANDLE child;
+	DWORD n;
+
+	if (find(&child_interface, paths, 1) != 1)
+		return 0;
+	child = open_path(paths[0], 0);
+	CHECK(child != INVALID_HANDLE_VALUE, "%s", paths[0]);
+	CHECK(DeviceIoControl(child, IOCTL_WDF_PNP_SERIAL, NULL, 0, &serial, sizeof(serial), &n, NULL));
+	CloseHandle(child);
+	return serial == expected;
+}
+
+/* devices of the bus that stop and start while they are plugged in */
+static void test_restart(HANDLE bus, DEVINST bus_node)
+{
+	CONFIGRET (WINAPI *disable)(DEVINST, ULONG), (WINAPI *enable)(DEVINST, ULONG);
+	CONFIGRET (WINAPI *reenumerate)(DEVINST, ULONG);
+	CONFIGRET (WINAPI *remove_subtree)(DEVINST, PNP_VETO_TYPE *, WCHAR *, ULONG, ULONG);
+	HMODULE mod = LoadLibraryA("cfgmgr32.dll");
+	char paths[2][200], id[200] = "";
+	PNP_VETO_TYPE veto = 0xcc;
+	ULONG problems;
+	WCHAR name[200] = L"";
+	OVERLAPPED ov = { 0 };
+	DEVINST node;
+	HANDLE child;
+	DWORD n;
+
+	disable = (void *)GetProcAddress(mod, "CM_Disable_DevNode");
+	enable = (void *)GetProcAddress(mod, "CM_Enable_DevNode");
+	reenumerate = (void *)GetProcAddress(mod, "CM_Reenumerate_DevNode");
+	remove_subtree = (void *)GetProcAddress(mod, "CM_Query_And_Remove_SubTreeW");
+
+	CHECK(control(bus, IOCTL_WDF_PNP_PLUG, 9));
+	CHECK((n = wait_for(&child_interface, paths, 2, 1)) == 1, "%lu", n);
+	CHECK((n = count_children(bus_node, 9, id, &problems)) == 1 && id[0], "%lu", n);
+	CHECK(!CM_Locate_DevNodeA(&node, id, 0));
+	CHECK(!get_problem(node), "%d", get_problem(node));
+
+	/* a program uses it */
+	child = open_path(paths[0], FILE_FLAG_OVERLAPPED);
+	ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+	CHECK(!DeviceIoControl(child, IOCTL_WDF_PNP_WAIT, NULL, 0, NULL, 0, NULL, &ov) &&
+	      GetLastError() == ERROR_IO_PENDING);
+	CHECK((n = disable(node, 0)) == CR_REMOVE_VETOED, "%#lx", n);
+	n = remove_subtree(node, &veto, name, 200, 0);
+	CHECK(n == CR_REMOVE_VETOED && veto == PNP_VetoOutstandingOpen && name[0], "%#lx, %d", n, veto);
+	CHECK(WaitForSingleObject(ov.hEvent, 100) == WAIT_TIMEOUT);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(child_works(9));
+	CHECK(CancelIo(child));
+	CHECK(!GetOverlappedResult(child, &ov, &n, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+	CloseHandle(child);
+	CloseHandle(ov.hEvent);
+
+	CHECK(!(n = disable(node, 0)), "%#lx", n);
+	CHECK(get_problem(node) == CM_PROB_DISABLED, "%d", get_problem(node));
+	CHECK(!find(&child_interface, paths, 2));
+	CHECK(!(n = reenumerate(bus_node, 0)), "%#lx", n);
+	CHECK(get_problem(node) == CM_PROB_DISABLED, "%d", get_problem(node));
+	CHECK(!(n = enable(node, 0)), "%#lx", n);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(child_works(9));
+
+	CHECK(!(n = remove_subtree(node, &veto, name, 200, 0)), "%#lx, %d", n, veto);
+	CHECK(get_problem(node) == -1, "%d", get_problem(node));
+	CHECK(!(n = reenumerate(bus_node, 0)), "%#lx", n);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(child_works(9));
+
+	/* unplugged while it's stopped */
+	CHECK(!(n = disable(node, 0)), "%#lx", n);
+	CHECK(control(bus, IOCTL_WDF_PNP_UNPLUG, 9));
+	CHECK(get_state(bus, IOCTL_WDF_PNP_STATE));
+	CHECK(!(n = reenumerate(bus_node, 0)), "%#lx", n);
+	CHECK(get_problem(node) == -1, "%d", get_problem(node));
+	CHECK(control(bus, IOCTL_WDF_PNP_PLUG, 9));
+	CHECK((n = wait_for(&child_interface, paths, 2, 1)) == 1, "%lu", n);
+	CHECK(child_works(9));
+	CHECK(control(bus, IOCTL_WDF_PNP_UNPLUG, 9));
+	CHECK((n = wait_for(&child_interface, paths, 2, 0)) == 0, "%lu", n);
+}
+
 int main(int argc, char **argv)
 {
 	static const char hardware_id[] = "Root\\LswWdfPnp\0";
@@ -257,6 +353,7 @@ int main(int argc, char **argv)
 	HANDLE bus;
 	FILE *f;
 	int i, n;
+	char *name = "";
 
 	if (argc > 1) {
 		strcpy(path, argv[1]);
@@ -298,6 +395,7 @@ int main(int argc, char **argv)
 		CHECK((status_flags & (DN_STARTED | DN_ROOT_ENUMERATED)) == (DN_STARTED | DN_ROOT_ENUMERATED) && !problem,
 		      "%#lx %lu", status_flags, problem);
 		test_children(bus, device.DevInst);
+		test_restart(bus, device.DevInst);
 		/* some that are still there when the bus is removed */
 		CHECK(control(bus, IOCTL_WDF_PNP_PLUG, 5));
 		CHECK((n = wait_for(&child_interface, paths, 1, 1)) == 1, "%d", n);
@@ -330,5 +428,10 @@ int main(int argc, char **argv)
 	CHECK(DeleteService(service));
 	CloseServiceHandle(service);
 	CloseServiceHandle(manager);
+
+	/* others that look for a driver shouldn't find this one */
+	CHECK(!SetupCopyOEMInfA("lswwdfpnp.inf", NULL, SPOST_NONE, SP_COPY_NOOVERWRITE, path, sizeof(path), NULL, &name) &&
+	      GetLastError() == ERROR_FILE_EXISTS);
+	CHECK(SetupUninstallOEMInfA(name, SUOI_FORCEDELETE, NULL), "%s", name);
 	return finish("wdfpnp");
 }

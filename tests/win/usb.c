@@ -10,11 +10,14 @@
 #include <usbiodef.h>
 #include <usbioctl.h>	/* before winusb.h, which defines LowSpeed */
 #include <winusb.h>
+#include <newdev.h>
+#include <devpkey.h>
 #include "../usb/device.h"
 
 DEFINE_GUID(GUID_test, 0x6b1f7ac5, 0x53a8, 0x4a0f, 0x9d, 0x0e, 0x5c, 0x1e, 0x0a, 0x7d, 0x9f, 0x21);
 DEFINE_GUID(GUID_source, 0x6b1f7ac5, 0x53a8, 0x4a0f, 0x9d, 0x0e, 0x5c, 0x1e, 0x0a, 0x7d, 0x9f, 0x22);
 DEFINE_GUID(GUID_pair, 0x6b1f7ac5, 0x53a8, 0x4a0f, 0x9d, 0x0e, 0x5c, 0x1e, 0x0a, 0x7d, 0x9f, 0x23);
+DEFINE_GUID(GUID_late, 0x6b1f7ac5, 0x53a8, 0x4a0f, 0x9d, 0x0e, 0x5c, 0x1e, 0x0a, 0x7d, 0x9f, 0x24);
 DEFINE_GUID(GUID_usbdevice_class, 0x88bae032, 0x5a81, 0x49f0, 0xbc, 0x3d, 0xa4, 0xff, 0x13, 0x82, 0x16, 0xd6);
 
 static WINUSB_INTERFACE_HANDLE usb;
@@ -695,6 +698,160 @@ static void test_close_pending(void)
 	close_usb();
 }
 
+/* devices that stop and start while they are plugged in */
+
+static CONFIGRET (WINAPI *disable_devnode)(DEVINST, ULONG);
+static CONFIGRET (WINAPI *enable_devnode)(DEVINST, ULONG);
+static CONFIGRET (WINAPI *remove_subtree)(DEVINST, PNP_VETO_TYPE *, WCHAR *, ULONG, ULONG);
+static CONFIGRET (WINAPI *setup_devnode)(DEVINST, ULONG);
+static CONFIGRET (WINAPI *reenumerate)(DEVINST, ULONG);
+static CONFIGRET (WINAPI *request_eject)(DEVINST, PNP_VETO_TYPE *, WCHAR *, ULONG, ULONG);
+static CONFIGRET (WINAPI *uninstall_devnode)(DEVINST, ULONG);
+
+static void load_cfgmgr(void)
+{
+	HMODULE mod = LoadLibraryA("cfgmgr32.dll");
+
+	disable_devnode = (void *)GetProcAddress(mod, "CM_Disable_DevNode");
+	enable_devnode = (void *)GetProcAddress(mod, "CM_Enable_DevNode");
+	remove_subtree = (void *)GetProcAddress(mod, "CM_Query_And_Remove_SubTreeW");
+	setup_devnode = (void *)GetProcAddress(mod, "CM_Setup_DevNode");
+	reenumerate = (void *)GetProcAddress(mod, "CM_Reenumerate_DevNode");
+	request_eject = (void *)GetProcAddress(mod, "CM_Request_Device_EjectW");
+	uninstall_devnode = (void *)GetProcAddress(mod, "CM_Uninstall_DevNode");
+}
+
+/* the problem of a device, 0 if it works, -1 if it isn't there */
+static int get_problem(DEVINST node)
+{
+	ULONG status = 0, problem = 0;
+
+	if (CM_Get_DevNode_Status(&status, &problem, node, 0))
+		return -1;
+	return status & DN_HAS_PROBLEM ? problem : status & DN_STARTED ? 0 : -2;
+}
+
+static BOOL can_open(const GUID *guid)
+{
+	if (!open_usb(guid))
+		return FALSE;
+	close_usb();
+	return TRUE;
+}
+
+static DEVINST find_node(const GUID *guid)
+{
+	SP_DEVINFO_DATA data;
+
+	return find_device(guid, NULL, &data, NULL) ? data.DevInst : 0;
+}
+
+static const GUID *guid;	/* for the next two */
+
+static void test_disable(void)
+{
+	WCHAR name[MAX_PATH], id[MAX_PATH];
+	PNP_VETO_TYPE veto;
+	DEVINST node, parent;
+	BYTE buf[64];
+	ULONG count;
+	CONFIGRET ret;
+
+	node = find_node(guid);
+	CHECK(node);
+	CHECK(!CM_Get_Parent(&parent, node, 0));
+	CHECK(!CM_Get_Device_IDW(node, id, MAX_PATH, 0));
+	CHECK(!get_problem(node), "%d", get_problem(node));
+
+	/* not while somebody uses it, and that doesn't disturb them */
+	CHECK(open_usb(guid));
+	ret = disable_devnode(node, 0);
+	CHECK(ret == CR_REMOVE_VETOED, "%#lx", ret);
+	veto = 0xcc;
+	name[0] = 0;
+	ret = remove_subtree(node, &veto, name, MAX_PATH, 0);
+	CHECK(ret == CR_REMOVE_VETOED && veto == PNP_VetoOutstandingOpen, "%#lx, %d", ret, veto);
+	CHECK(!wcsicmp(name, id), "%ls", name);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(WinUsb_GetDescriptor(usb, USB_DEVICE_DESCRIPTOR_TYPE, 0, 0, buf, sizeof(buf), &count) && count == 18);
+	close_usb();
+	CHECK(can_open(guid));
+
+	ret = disable_devnode(node, 0);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(get_problem(node) == CM_PROB_DISABLED, "%d", get_problem(node));
+	CHECK(!find_device(guid, NULL, NULL, NULL));
+	ret = disable_devnode(node, 0);
+	CHECK(!ret, "%#lx", ret);
+	ret = reenumerate(parent, 0);	/* it isn't new */
+	CHECK(!ret, "%#lx", ret);
+	CHECK(get_problem(node) == CM_PROB_DISABLED, "%d", get_problem(node));
+	ret = enable_devnode(node, 0);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(can_open(guid));
+
+	/* out of the tree and back */
+	veto = 0xcc;
+	ret = remove_subtree(node, &veto, name, MAX_PATH, 0);
+	CHECK(!ret, "%#lx, %d", ret, veto);
+	CHECK(get_problem(node) == -1, "%d", get_problem(node));
+	CHECK(!find_device(guid, NULL, NULL, NULL));
+	ret = reenumerate(parent, CM_REENUMERATE_SYNCHRONOUS);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(can_open(guid));
+
+	ret = remove_subtree(node, NULL, NULL, 0, CM_REMOVE_NO_RESTART);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(get_problem(node) == CM_PROB_WILL_BE_REMOVED, "%d", get_problem(node));
+	CHECK(!find_device(guid, NULL, NULL, NULL));
+	CHECK(!reenumerate(parent, 0));
+	CHECK(get_problem(node) == CM_PROB_WILL_BE_REMOVED, "%d", get_problem(node));
+	ret = setup_devnode(node, CM_SETUP_DEVNODE_RESET);
+	CHECK(!ret, "%#lx", ret);
+	ret = setup_devnode(node, CM_SETUP_DEVNODE_READY);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(can_open(guid));
+}
+
+static void test_change_state(void)
+{
+	SP_PROPCHANGE_PARAMS params = { { sizeof(SP_CLASSINSTALL_HEADER), DIF_PROPERTYCHANGE } };
+	static const DWORD states[] = { DICS_PROPCHANGE, DICS_DISABLE, DICS_ENABLE, DICS_STOP, DICS_START };
+	SP_DEVINSTALL_PARAMS_W install = { sizeof(install) };
+	SP_DEVINFO_DATA data;
+	unsigned int i;
+	BOOL works;
+	HDEVINFO set;
+
+	CHECK(find_device(guid, NULL, &data, &set));
+	params.Scope = DICS_FLAG_GLOBAL;
+	for (i = 0; i < ARRAYSIZE(states); i++) {
+		params.StateChange = states[i];
+		CHECK(SetupDiSetClassInstallParamsW(set, &data, &params.ClassInstallHeader, sizeof(params)));
+		CHECK(SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, &data), "%u: error %lu", i, GetLastError());
+		CHECK(SetupDiGetDeviceInstallParamsW(set, &data, &install));
+		CHECK(!(install.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART)), "%u: %#lx", i, install.Flags);
+		works = states[i] != DICS_DISABLE && states[i] != DICS_STOP;
+		CHECK((get_problem(data.DevInst) == 0) == works, "%u: %d", i, get_problem(data.DevInst));
+		CHECK(find_device(guid, NULL, NULL, NULL) == works, "%u", i);
+	}
+	CHECK(can_open(guid));
+
+	/* a program that uses it would have to end */
+	CHECK(open_usb(guid));
+	params.StateChange = DICS_PROPCHANGE;
+	CHECK(SetupDiSetClassInstallParamsW(set, &data, &params.ClassInstallHeader, sizeof(params)));
+	CHECK(SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, &data), "error %lu", GetLastError());
+	CHECK(SetupDiGetDeviceInstallParamsW(set, &data, &install));
+	CHECK(install.Flags & DI_NEEDREBOOT, "%#lx", install.Flags);
+	CHECK(!get_problem(data.DevInst), "%d", get_problem(data.DevInst));
+	close_usb();
+	SetupDiDestroyDeviceInfoList(set);
+}
+
 static LONG arrivals, removals;
 
 static DWORD CALLBACK notify(HCMNOTIFICATION handle, void *context, CM_NOTIFY_ACTION action, CM_NOTIFY_EVENT_DATA *data, DWORD size)
@@ -735,6 +892,7 @@ static void test_single(void)
 	CM_NOTIFY_FILTER filter = { sizeof(filter) };
 	HMODULE mod = LoadLibraryA("cfgmgr32.dll");
 	HCMNOTIFICATION handle = NULL;
+	LONG counted;
 	int i;
 
 	register_notification = (void *)GetProcAddress(mod, "CM_Register_Notification");
@@ -766,6 +924,15 @@ static void test_single(void)
 		close_usb();
 	}
 	RUN(test_close_pending);
+	/* arrivals and removals are counted */
+	counted = arrivals;
+	guid = &GUID_test;
+	RUN(test_disable);
+	RUN(test_change_state);
+	for (i = 0; i < 100 && removals < arrivals - 1; i++)
+		Sleep(20);
+	CHECK(arrivals == counted + 6 && removals == 6, "%ld arrivals, %ld removals", arrivals, removals);
+	removals = 0;
 	RUN(test_unplug);
 	for (i = 0; i < 100 && !removals; i++)
 		Sleep(20);
@@ -777,33 +944,42 @@ static void test_single(void)
 
 static WCHAR inf_name[MAX_PATH];
 
-/* the INF file that a vendor would supply for the second function */
-static BOOL install_inf(void)
+/* Write the INF file that a vendor would supply for a function: device interface ...22 for the second one,
+ * ...24 for the third. */
+static void write_inf(int function, WCHAR *path)
 {
-	static const char inf[] =
+	static const char format[] =
 		"[Version]\r\nSignature=\"$Windows NT$\"\r\nClass=USBDevice\r\n"
 		"ClassGuid={88BAE032-5A81-49f0-BC3D-A4FF138216D6}\r\nProvider=\"LSW\"\r\nDriverVer=01/02/2026,1.2.3.4\r\n"
 		"[Manufacturer]\r\n\"LSW\"=Devices,NTx86,NTamd64\r\n"
-		"[Devices.NTx86]\r\n\"LSW source and sink\"=Install,USB\\VID_1209&PID_0002&MI_01\r\n"
-		"[Devices.NTamd64]\r\n\"LSW source and sink\"=Install,USB\\VID_1209&PID_0002&MI_01\r\n"
+		"[Devices.NTx86]\r\n\"LSW source and sink\"=Install,USB\\VID_1209&PID_0002&MI_%02x\r\n"
+		"[Devices.NTamd64]\r\n\"LSW source and sink\"=Install,USB\\VID_1209&PID_0002&MI_%02x\r\n"
 		"[Install]\r\nInclude=winusb.inf\r\nNeeds=WINUSB.NT\r\n"
 		"[Install.Services]\r\nInclude=winusb.inf\r\nNeeds=WINUSB.NT.Services\r\n"
 		"[Install.HW]\r\nAddReg=Registry\r\n"
-		"[Registry]\r\nHKR,,DeviceInterfaceGUIDs,0x10000,\"{6b1f7ac5-53a8-4a0f-9d0e-5c1e0a7d9f22}\"\r\n";
-	WCHAR path[MAX_PATH], *name;
-	DWORD size;
+		"[Registry]\r\nHKR,,DeviceInterfaceGUIDs,0x10000,\"{6b1f7ac5-53a8-4a0f-9d0e-5c1e0a7d9f2%x}\"\r\n";
+	char inf[2048];
 	HANDLE file;
-	BOOL ret;
+	DWORD size;
 
+	snprintf(inf, sizeof(inf), format, function, function, function * 2);
 	GetTempPathW(MAX_PATH, path);
 	wcscat(path, L"lswusb.inf");
 	file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-	WriteFile(file, inf, sizeof(inf) - 1, &size, NULL);
+	WriteFile(file, inf, strlen(inf), &size, NULL);
 	CloseHandle(file);
-	ret = SetupCopyOEMInfW(path, NULL, SPOST_NONE, 0, inf_name, MAX_PATH, NULL, &name);
+}
+
+static BOOL install_inf(int function, WCHAR *inf)
+{
+	WCHAR path[MAX_PATH], *name;
+	BOOL ret;
+
+	write_inf(function, path);
+	ret = SetupCopyOEMInfW(path, NULL, SPOST_NONE, 0, inf, MAX_PATH, NULL, &name);
 	CHECK(ret);
 	if (ret)
-		memmove(inf_name, name, (wcslen(name) + 1) * sizeof(WCHAR));
+		memmove(inf, name, (wcslen(name) + 1) * sizeof(WCHAR));
 	DeleteFileW(path);
 	return ret;
 }
@@ -1017,6 +1193,177 @@ static void test_pair(void)
 	close_usb();
 }
 
+static WCHAR *get_string(DEVINST node, const DEVPROPKEY *key, WCHAR *str)
+{
+	ULONG size = MAX_PATH * sizeof(WCHAR);
+	DEVPROPTYPE type = 0xcc;
+
+	str[0] = 0;
+	CHECK(!CM_Get_DevNode_PropertyW(node, key, &type, (BYTE *)str, &size, 0), "%lu", key->pid);
+	CHECK(type == DEVPROP_TYPE_STRING, "%lu: %#lx", key->pid, type);
+	return str;
+}
+
+/* The third function has no driver. */
+static int pnputil(const WCHAR *format, ...)
+{
+	WCHAR line[1000] = L"pnputil.exe ";
+	STARTUPINFOW si = { sizeof(si) };
+	PROCESS_INFORMATION pi;
+	DWORD code = ~0u;
+	va_list args;
+
+	va_start(args, format);
+	vswprintf(line + wcslen(line), ARRAYSIZE(line) - wcslen(line), format, args);
+	va_end(args);
+	fflush(stdout);
+	if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
+		return -1;
+	WaitForSingleObject(pi.hProcess, INFINITE);
+	GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	return code;
+}
+
+static void test_install(void)
+{
+	BOOL (WINAPI *install_driver)(HWND, const WCHAR *, DWORD, BOOL *);
+	WCHAR path[MAX_PATH], inf[MAX_PATH] = L"";
+	DEVINST parent, node = 0, child;
+	FILETIME date;
+	DWORD type, size = sizeof(date);
+	SYSTEMTIME time;
+	WCHAR id[256];
+	BOOL reboot;
+	CONFIGRET ret;
+	int n;
+
+	install_driver = (void *)GetProcAddress(LoadLibraryA("newdev.dll"), "DiInstallDriverW");
+	CHECK(!CM_Locate_DevNodeW(&parent, (WCHAR *)L"USB\\VID_1209&PID_0002\\LSW0001", 0));
+	for (ret = CM_Get_Child(&child, parent, 0); !ret; ret = CM_Get_Sibling(&child, child, 0)) {
+		CM_Get_Device_IDW(child, id, ARRAYSIZE(id), 0);
+		if (wcsstr(id, L"&MI_02"))
+			node = child;
+	}
+	CHECK(node && get_problem(node) == CM_PROB_FAILED_INSTALL, "%d", get_problem(node));
+
+	/* a driver that is there now is only found if somebody asks for it */
+	if (!install_inf(2, inf))
+		return;
+	CHECK(!reenumerate(parent, 0));
+	CHECK(get_problem(node) == CM_PROB_FAILED_INSTALL, "%d", get_problem(node));
+	ret = reenumerate(parent, CM_REENUMERATE_RETRY_INSTALLATION);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(can_open(&GUID_late));
+
+	CHECK(!wcscmp(get_string(node, &DEVPKEY_Device_DriverInfPath, path), inf), "%ls", path);
+	CHECK(!wcscmp(get_string(node, &DEVPKEY_Device_DriverVersion, path), L"1.2.3.4"), "%ls", path);
+	CHECK(!wcscmp(get_string(node, &DEVPKEY_Device_DriverProvider, path), L"LSW"), "%ls", path);
+	CHECK(!wcscmp(get_string(node, &DEVPKEY_Device_DriverDesc, path), L"LSW source and sink"), "%ls", path);
+	CHECK(!wcsicmp(get_string(node, &DEVPKEY_Device_MatchingDeviceId, path), L"USB\\VID_1209&PID_0002&MI_02"), "%ls", path);
+	CHECK(!CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_DriverDate, &type, (BYTE *)&date, &size, 0));
+	CHECK(type == DEVPROP_TYPE_FILETIME && size == sizeof(date) && FileTimeToSystemTime(&date, &time));
+	CHECK(time.wYear == 2026 && time.wMonth == 1 && time.wDay == 2, "%u-%u-%u", time.wYear, time.wMonth, time.wDay);
+
+	/* without it and its settings it's new again */
+	ret = uninstall_devnode(node, 0);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(!find_device(&GUID_late, NULL, NULL, NULL));
+	CHECK(SetupUninstallOEMInfW(inf, SUOI_FORCEDELETE, NULL));
+	CHECK(!reenumerate(parent, 0));
+	CHECK(get_problem(node) == CM_PROB_FAILED_INSTALL, "%d", get_problem(node));
+
+	if (sizeof(void *) == 4)	/* the function refuses to work in 32-bit programs */
+		return;
+	write_inf(2, path);
+	reboot = 0xcc;
+	CHECK(install_driver(NULL, path, 0, &reboot), "error %lu", GetLastError());
+	CHECK(!reboot, "%d", reboot);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(can_open(&GUID_late));
+
+	/* over itself, while it's used */
+	CHECK(open_usb(&GUID_late));
+	reboot = 0xcc;
+	CHECK(install_driver(NULL, path, DIIRFLAG_FORCE_INF, &reboot), "error %lu", GetLastError());
+	CHECK(reboot == TRUE, "%d", reboot);
+	close_usb();
+	reboot = 0xcc;
+	CHECK(install_driver(NULL, path, DIIRFLAG_FORCE_INF, &reboot), "error %lu", GetLastError());
+	CHECK(!reboot, "%d", reboot);
+	CHECK(can_open(&GUID_late));
+	DeleteFileW(path);
+
+	get_string(node, &DEVPKEY_Device_DriverInfPath, inf);
+	CHECK(SetupUninstallOEMInfW(inf, SUOI_FORCEDELETE, NULL), "%ls", inf);
+	CHECK(!uninstall_devnode(node, 0));
+	CHECK(!reenumerate(parent, 0));
+	CHECK(get_problem(node) == CM_PROB_FAILED_INSTALL, "%d", get_problem(node));
+
+	/* the same from the command line */
+	CM_Get_Device_IDW(node, id, ARRAYSIZE(id), 0);
+	write_inf(2, path);
+	CHECK((n = pnputil(L"/add-driver \"%ls\" /install", path)) == 0, "%d", n);
+	DeleteFileW(path);
+	CHECK(!get_problem(node), "%d", get_problem(node));
+	CHECK(can_open(&GUID_late));
+	CHECK((n = pnputil(L"/disable-device \"%ls\"", id)) == 0, "%d", n);
+	CHECK(get_problem(node) == CM_PROB_DISABLED, "%d", get_problem(node));
+	CHECK((n = pnputil(L"/enable-device /deviceid \"USB\\VID_1209&PID_0002&MI_02\"")) == 0, "%d", n);
+	CHECK(can_open(&GUID_late));
+	CHECK((n = pnputil(L"/restart-device \"%ls\"", id)) == 0, "%d", n);
+	CHECK(can_open(&GUID_late));
+	get_string(node, &DEVPKEY_Device_DriverInfPath, inf);
+	CHECK((n = pnputil(L"/delete-driver %ls", inf)) == (int)ERROR_INF_IN_USE_BY_DEVICES, "%#x", n);
+	CHECK((n = pnputil(L"/delete-driver %ls /uninstall", inf)) == 0, "%d", n);
+	CHECK(get_problem(node) == CM_PROB_FAILED_INSTALL, "%d", get_problem(node));
+	CHECK(!find_device(&GUID_late, NULL, NULL, NULL));
+	CHECK((n = pnputil(L"/remove-device \"%ls\"", id)) == 0, "%d", n);
+	CHECK(get_problem(node) != CM_PROB_FAILED_INSTALL, "%d", get_problem(node));
+	CHECK((n = pnputil(L"/scan-devices")) == 0, "%d", n);
+	CHECK(get_problem(node) == CM_PROB_FAILED_INSTALL, "%d", get_problem(node));
+}
+
+/* everything at once */
+static void test_subtree(void)
+{
+	WCHAR name[MAX_PATH] = L"";
+	DEVINST parent, hub, node;
+	PNP_VETO_TYPE veto = 0xcc;
+	CONFIGRET ret;
+
+	CHECK(!CM_Locate_DevNodeW(&parent, (WCHAR *)L"USB\\VID_1209&PID_0002\\LSW0001", 0));
+	CHECK(!CM_Get_Parent(&hub, parent, 0));
+	node = find_node(&GUID_source);
+
+	CHECK(open_usb(&GUID_source));
+	ret = remove_subtree(parent, &veto, name, MAX_PATH, 0);
+	CHECK(ret == CR_REMOVE_VETOED && veto == PNP_VetoOutstandingOpen, "%#lx, %d", ret, veto);
+	CHECK(name[0]);
+	close_usb();
+	CHECK(can_open(&GUID_test) && can_open(&GUID_pair));
+
+	ret = remove_subtree(parent, &veto, name, MAX_PATH, 0);
+	CHECK(!ret, "%#lx, %d, %ls", ret, veto, name);
+	CHECK(get_problem(parent) == -1 && get_problem(node) == -1, "%d, %d", get_problem(parent), get_problem(node));
+	CHECK(!find_device(&GUID_source, NULL, NULL, NULL) && !find_device(&GUID_test, NULL, NULL, NULL));
+	ret = reenumerate(hub, 0);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(!get_problem(parent), "%d", get_problem(parent));
+	CHECK(wait_device(&GUID_source, TRUE) && wait_device(&GUID_test, TRUE) && wait_device(&GUID_pair, TRUE));
+	CHECK(can_open(&GUID_source) && can_open(&GUID_test) && can_open(&GUID_pair));
+
+	/* what "Safely remove hardware" does; it stays like this until it's plugged in again */
+	ret = request_eject(parent, &veto, name, MAX_PATH, 0);
+	CHECK(!ret, "%#lx, %d, %ls", ret, veto, name);
+	CHECK(get_problem(parent) == 47, "%d", get_problem(parent));
+	CHECK(get_problem(node) == -1, "%d", get_problem(node));
+	CHECK(!reenumerate(hub, 0));
+	CHECK(!find_device(&GUID_source, NULL, NULL, NULL) && !find_device(&GUID_test, NULL, NULL, NULL));
+}
+
 static void test_composite(void)
 {
 	WINUSB_INTERFACE_HANDLE usb2;
@@ -1024,7 +1371,7 @@ static void test_composite(void)
 	BYTE buf[512];
 	ULONG count;
 
-	if (!install_inf())
+	if (!install_inf(1, inf_name))
 		return;
 	CHECK(plug("composite"));
 	CHECK(wait_device(&GUID_test, TRUE), "the device doesn't appear");
@@ -1056,6 +1403,11 @@ static void test_composite(void)
 		CHECK(!((USB_CONFIGURATION_DESCRIPTOR *)buf)->iConfiguration);
 		close_usb();
 	}
+	guid = &GUID_source;
+	RUN(test_disable);
+	RUN(test_change_state);
+	RUN(test_install);
+	RUN(test_subtree);
 	CHECK(plug("stop"));
 	CHECK(wait_device(&GUID_source, FALSE) && wait_device(&GUID_test, FALSE));
 	CHECK(SetupUninstallOEMInfW(inf_name, SUOI_FORCEDELETE, NULL));
@@ -1064,6 +1416,8 @@ static void test_composite(void)
 int main(int argc, char **argv)
 {
 	char path[MAX_PATH];
+
+	load_cfgmgr();
 
 	if (!GetEnvironmentVariableA("LSW_USB_DEVICE", path, sizeof(path))) {
 		printf("skipped: LSW_USB_DEVICE isn't set\n");

@@ -94,8 +94,8 @@ programs that call it, and is told about new processes, threads, images and hand
 Drivers that are written for Microsoft's Kernel-Mode Driver Framework (KMDF), as most newer
 ones are, run on that framework itself: Microsoft has published its source, and LSW builds
 it. Drivers for plug and play devices work too, with `.inf` files, the driver store, and
-buses that have devices of their own. Setup programs for drivers have to be 64-bit, as on
-64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games, and
+buses that have devices of their own. `lsw pnputil` lists, adds and removes drivers, and
+restarts devices. Setup programs for drivers have to be 64-bit, as on 64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games, and
 HidHide can hide controllers from them.
 
 File system filters (minifilters), which security software, encryption and monitoring programs

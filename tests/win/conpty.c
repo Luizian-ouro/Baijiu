@@ -1048,8 +1048,12 @@ static void test_input( void )
     request( REQ_INMODE, mode );
     read_output();
     CHECK( shown.modes & 32, "no mouse events requested" );
-    send_input( "x" );  /* the first key takes longer */
-    get_events( 2000 );
+    send_input( "x" );  /* the first key takes longer, because the desktop starts then */
+    for (n = 0; n < 60; n++)
+    {
+        get_events( 1000 );
+        if (shared->len) break;
+    }
     for (i = 0; i < ARRAYSIZE(keys); i++)
     {
         send_input( keys[i].str );

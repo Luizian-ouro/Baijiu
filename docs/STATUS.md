@@ -36,7 +36,7 @@ without a graphics card and without hardware virtualization, so:
 | Fonts | Arial, Times New Roman, Courier New, Consolas, Segoe UI, Lucida Console and Microsoft Sans Serif are replaced by the Liberation fonts, with the right widths for the first three; other Windows fonts by the closest one that is installed on the host | own test, 32-bit and 64-bit; Wine's tests for DirectWrite |
 | Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
 | Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, and ViGEmBus 1.22 (64-bit), on 7.0 |
-| Plug and play drivers, installing drivers | works for devices without hardware | own bus driver with devices behind it, installed from `.inf` files, and ViGEmBus with its own installer, on 7.0 |
+| Plug and play drivers, installing drivers, `pnputil` | works for virtual devices and USB devices | own bus driver with devices behind it, installed from `.inf` files, an emulated USB device, and ViGEmBus and HidHide with their own installers, on 7.0 |
 | USB devices (WinUSB, libusb), devices with several functions | works, with access to `/dev/bus/usb`; no streams, no power management | own test with an emulated device, 32-bit and 64-bit, and the programs that come with libusb 1.0.27, on 7.0, **not with a real device** |
 | File system filters (minifilters) | work, except for mapped files | own filter, 32-bit and 64-bit, on 7.0; Microsoft's samples (passThrough, minispy, scanner, simrep and others), without the module |
 | Registry callbacks of drivers | work | own driver, 32-bit and 64-bit, on 7.0; Microsoft's sample (regfltr) except for transactions, without the module |

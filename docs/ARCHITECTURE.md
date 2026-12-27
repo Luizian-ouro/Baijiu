@@ -281,13 +281,25 @@ requests for input in the pipe, since a driver may drop what comes in when there
 When a program cancels a request with `CancelIoEx()`, the function returns after the driver's
 cancel routine has. Programs with their `OVERLAPPED` structure on the stack depend on that.
 
-### Installing drivers (`setupapi.dll`, `newdev.dll`)
+### Installing drivers (`setupapi.dll`, `newdev.dll`, `pnputil.exe`)
 
 A driver package goes into the driver store (`C:\windows\system32\driverstore`), from where
-devices that show up later get their driver. A device that has no parent, like most virtual
-ones, can be given another driver, disabled, enabled and restarted while the system runs. For
-the devices behind a bus this takes effect the next time they show up, and programs are told
-that they should restart the computer.
+devices that show up later get their driver; the copy of its INF file in `C:\windows\inf` is called
+`oem<n>.inf`. Of the drivers that match a device, the one with the best match gets it, then
+the newest one. When a driver is removed, its devices get the next best one.
+
+Devices can be given another driver, disabled, enabled, restarted, removed and looked for again while the
+system runs. Those that have no parent, like most virtual ones, belong to a service that is started
+and stopped. A device behind a bus lives in the process that has its bus driver. That
+process has a control device (`\Device\WinePlugPlay` and its process ID), and the registry says for every device
+which one it is, so that `setupapi.dll` in any program can ask it. The drivers are asked first, as on
+Windows: while a program has the device open, or one behind it, nothing happens, and the
+program that wanted the change hears that the computer has to be restarted.
+
+Devices of `winebus.sys` (controllers and other HID devices from Linux) can't be restarted yet, because their
+bus driver forgets them when they are stopped. A new driver for them takes effect the next time they show up.
+
+`pnputil` has the commands of Windows 11 for drivers and devices, and the older options.
 
 ### Why not in the Linux kernel?
 
