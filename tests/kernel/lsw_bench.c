@@ -8,10 +8,12 @@
  */
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 
 #include "../../lib/lsw_client.h"
 
@@ -85,6 +87,84 @@ static void *contend(void *arg)
 	return NULL;
 }
 
+/*
+ * A request to a server process and its reply, 64 bytes each, as Wine does it
+ * with pipes, and with a channel.
+ */
+static void bench_calls(long n)
+{
+	static uint8_t buf[LSW_CALL_MAX_SIZE];
+	struct lsw_call_args call = {
+		.request = (uintptr_t)buf, .reply = (uintptr_t)buf,
+		.flags = LSW_CALL_SIGMASK, .sigmask = 1ull << (SIGUSR1 - 1),
+	};
+	struct lsw_channel_args chan = { 0 };
+	int req[2], rep[2], epoll = epoll_create1(0), srv = -1, fd = -1, channels;
+	struct epoll_event event = { .events = EPOLLIN };
+	sigset_t set, old;
+	uint64_t t0;
+	pid_t pid;
+	long i;
+
+	if (pipe(req) || pipe(rep) || epoll_ctl(epoll, EPOLL_CTL_ADD, req[0], &event))
+		return;
+	channels = dev.features & LSW_FEAT_CALLS;
+	if (channels) {
+		srv = ioctl(dev.fd, LSW_IOC_CREATE_SERVER);
+		ioctl(srv, LSW_IOC_SERVER_POLL, (unsigned long)epoll);
+		fd = ioctl(srv, LSW_IOC_SERVER_CREATE_CHANNEL, &chan);
+	}
+	pid = fork();
+	if (!pid) {
+		struct lsw_serve_args args = {
+			.request = (uintptr_t)buf, .request_max = sizeof(buf),
+			.reply = (uintptr_t)buf, .timeout = 60000000000ull,
+		};
+
+		close(req[1]);
+		for (;;) {
+			if (channels) {
+				ioctl(srv, LSW_IOC_SERVER_SERVE, &args);
+				if (args.event != LSW_SERVE_POLL)
+					continue;
+			}
+			epoll_wait(epoll, &event, 1, 60000);
+			if (read(req[0], buf, 64) != 64 || write(rep[1], buf, 64) != 64)
+				_exit(0);
+		}
+	}
+	close(srv);
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+
+	if (!channels) {
+		t0 = lsw_now();
+		for (i = 0; i < n; i++) {
+			sigprocmask(SIG_BLOCK, &set, &old);
+			if (write(req[1], buf, 64) != 64 || read(rep[0], buf, 64) != 64)
+				break;
+			sigprocmask(SIG_SETMASK, &old, NULL);
+		}
+		report("call to a server, pipes", t0, n);
+	} else {
+		t0 = lsw_now();
+		for (i = 0; i < n; i++)
+			if (ioctl(fd, LSW_IOC_CALL, &call))
+				break;
+		report("call to a server, channel", t0, n);
+	}
+	if (i < n)
+		perror("call");
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	close(fd);
+	close(epoll);
+	for (i = 0; i < 2; i++) {
+		close(req[i]);
+		close(rep[i]);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	struct lsw_handle ev[8], *pev[8], *pa = &a, *pb = &b;
@@ -101,6 +181,16 @@ int main(int argc, char **argv)
 			use_fast = 0;
 		else
 			scale = atof(argv[i]);
+	}
+
+	n = 20000 * scale;
+	bench_calls(n);
+	if (dev.features & LSW_FEAT_CALLS) {
+		uint32_t features = dev.features;
+
+		dev.features = 0;
+		bench_calls(n);
+		dev.features = features;
 	}
 
 	n = 300000 * scale;

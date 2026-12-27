@@ -6,9 +6,14 @@
 set -e
 . "$(dirname "$0")/versions.sh"
 wine=${1:-$SRC/wine}
+# only delete the old ones when there are new ones
+commits=$(git -C "$wine" rev-list --reverse "$WINE_REV..HEAD") && [ -n "$commits" ] || {
+	echo "usage: export-patches.sh [checkout]; $wine has no commits on top of $WINE_REV" >&2
+	exit 1
+}
 rm -f "$top"/patches/wine/*.patch
 n=1
-for c in $(git -C "$wine" rev-list --reverse "$WINE_REV..HEAD"); do
+for c in $commits; do
 	case $(git -C "$wine" log -1 --format=%s "$c") in
 	"generated files"*) continue ;;
 	esac

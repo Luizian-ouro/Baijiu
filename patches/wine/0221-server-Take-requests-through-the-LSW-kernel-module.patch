@@ -1,0 +1,846 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 11:16:04 +0000
+Subject: [PATCH] server: Take requests through the LSW kernel module.
+
+A request through the pipes is eight system calls and two trips through the
+scheduler. The module has a call that sends the request and returns with the
+reply, and one that sends a reply and waits for the next request or for the
+epoll fd. The pipes stay for large requests and for noticing dead threads.
+LSW_PIPES=1 turns this off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/server.c       | 140 +++++++++++++++++++---
+ dlls/ntdll/unix/sync.c         |  11 ++
+ dlls/ntdll/unix/thread.c       |   1 +
+ dlls/ntdll/unix/unix_private.h |   2 +
+ dlls/ntdll/unix/virtual.c      |   1 +
+ include/wine/lsw.h             |  73 ++++++++++++
+ server/Makefile.in             |   1 +
+ server/channel.c               | 204 +++++++++++++++++++++++++++++++++
+ server/fd.c                    |  19 +++
+ server/file.h                  |   1 +
+ server/inproc_sync.c           |  13 +++
+ server/object.h                |   1 +
+ server/protocol.def            |   7 ++
+ server/request.c               |  21 ++++
+ server/request.h               |   9 ++
+ server/thread.c                |   5 +-
+ server/thread.h                |   2 +
+ 17 files changed, 495 insertions(+), 16 deletions(-)
+ create mode 100644 server/channel.c
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index fe73864..7ebcf42 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -39,10 +39,12 @@
+ #endif
+ #include <signal.h>
+ #include <stdarg.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/types.h>
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/wait.h>
+@@ -82,6 +84,9 @@
+ #include "ddk/wdm.h"
+ 
+ #include "fsync.h"
++#ifdef __linux__
++# include "wine/lsw.h"
++#endif
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(server);
+ WINE_DECLARE_DEBUG_CHANNEL(syscall);
+@@ -298,26 +303,135 @@ static inline unsigned int wait_reply( struct __server_request_info *req )
+ }
+ 
+ 
++#ifdef __linux__
++
++C_ASSERT( sizeof(union generic_request) == LSW_CALL_HEADER );
++C_ASSERT( sizeof(union generic_reply) == LSW_CALL_HEADER );
++C_ASSERT( sizeof(struct __server_iovec) == sizeof(struct lsw_call_vec) );
++C_ASSERT( offsetof( struct __server_iovec, size ) == offsetof( struct lsw_call_vec, size ));
++C_ASSERT( __SERVER_MAX_DATA <= LSW_CALL_MAX_VECS );
++
+ /***********************************************************************
+- *           server_call_unlocked
++ *           use_channel
++ *
++ * The pipes remain for large requests, and those before there is a channel.
+  */
+-unsigned int server_call_unlocked( void *req_ptr )
++static inline BOOL use_channel( const struct __server_request_info *req )
++{
++    return ntdll_get_thread_data()->channel_fd != -1 &&
++           req->u.req.request_header.request_size <= LSW_CALL_MAX_SIZE - LSW_CALL_HEADER &&
++           req->u.req.request_header.reply_size <= LSW_CALL_MAX_SIZE - LSW_CALL_HEADER;
++}
++
++
++/***********************************************************************
++ *           channel_call
++ *
++ * Send a request and wait for the reply, with some signals blocked if there is a mask.
++ */
++static unsigned int channel_call( struct __server_request_info *req, const sigset_t *mask )
++{
++    struct lsw_call_args args;
++
++    args.request    = (uintptr_t)&req->u.req;
++    args.vecs       = (uintptr_t)req->data;
++    args.count      = req->data_count;
++    args.reply      = (uintptr_t)&req->u.reply;
++    args.reply_data = (uintptr_t)req->reply_data;
++    args.reply_max  = req->u.req.request_header.reply_size;
++    args.flags      = mask ? LSW_CALL_SIGMASK : 0;
++    args.pad        = 0;
++    args.sigmask    = 0;
++    if (mask) memcpy( &args.sigmask, mask, sizeof(args.sigmask) );
++
++    switch (ioctl( ntdll_get_thread_data()->channel_fd, LSW_IOC_CALL, &args ))
++    {
++    case 0:
++        return req->u.reply.reply_header.error;
++    case LSW_CALL_DATA_FAULT:
++        return STATUS_ACCESS_VIOLATION;
++    }
++    if (errno == EPIPE) abort_thread(0);
++    if (errno != EFAULT && errno != ENOMEM) server_protocol_perror( "LSW_IOC_CALL" );
++    memset( &req->u.reply, 0, sizeof(req->u.reply) );  /* callers look at it anyway */
++    return errno == EFAULT ? STATUS_ACCESS_VIOLATION : STATUS_NO_MEMORY;
++}
++
++
++/***********************************************************************
++ *           init_channel
++ *
++ * Get a channel for the current thread.
++ */
++static void init_channel(void)
++{
++    obj_handle_t handle;
++    sigset_t sigset;
++    int fd = -1;
++
++    if (!has_lsw_calls()) return;
++
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++    SERVER_START_REQ( get_channel_fd )
++    {
++        if (!server_call_unlocked( req ))
++        {
++            fd = wine_server_receive_fd( &handle );
++            assert( handle == reply->handle );
++        }
++    }
++    SERVER_END_REQ;
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    ntdll_get_thread_data()->channel_fd = fd;
++}
++
++#else
++
++static inline BOOL use_channel( const struct __server_request_info *req ) { return FALSE; }
++static unsigned int channel_call( struct __server_request_info *req, const sigset_t *mask ) { return 0; }
++static void init_channel(void) { }
++
++#endif
++
++
++/***********************************************************************
++ *           server_call
++ *
++ * Perform a server call, with some signals blocked if there is a mask.
++ */
++static unsigned int server_call( struct __server_request_info *req, const sigset_t *mask )
+ {
+-    struct __server_request_info * const req = req_ptr;
++    sigset_t old_set;
+     unsigned int ret;
+ 
+     FTRACE_BLOCK_START("req %s", req->name)
+-    TRACE_(client)("%s start\n", req->name); \
+-    if (!(ret = send_request( req )))
+-        ret = wait_reply( req );
+-    else  /* callers look at the reply even if there is none */
+-        memset( &req->u.reply, 0, sizeof(req->u.reply) );
++    TRACE_(client)("%s start\n", req->name);
++    if (use_channel( req ))
++        ret = channel_call( req, mask );
++    else
++    {
++        if (mask) pthread_sigmask( SIG_BLOCK, mask, &old_set );
++        if (!(ret = send_request( req )))
++            ret = wait_reply( req );
++        else  /* callers look at the reply even if there is none */
++            memset( &req->u.reply, 0, sizeof(req->u.reply) );
++        if (mask) pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++    }
+     TRACE_(client)("%s end\n", req->name);
+     FTRACE_BLOCK_END()
+     return ret;
+ }
+ 
+ 
++/***********************************************************************
++ *           server_call_unlocked
++ */
++unsigned int server_call_unlocked( void *req_ptr )
++{
++    return server_call( req_ptr, NULL );
++}
++
++
+ /***********************************************************************
+  *           wine_server_call
+  *
+@@ -325,13 +439,7 @@ unsigned int server_call_unlocked( void *req_ptr )
+  */
+ unsigned int CDECL wine_server_call( void *req_ptr )
+ {
+-    sigset_t old_set;
+-    unsigned int ret;
+-
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+-    ret = server_call_unlocked( req_ptr );
+-    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+-    return ret;
++    return server_call( req_ptr, &server_block_set );
+ }
+ 
+ 
+@@ -1753,6 +1861,7 @@ size_t server_init_process(void)
+     }
+ 
+     set_thread_id( NtCurrentTeb(), pid, tid );
++    init_channel();
+ 
+     for (i = 0; i < supported_machines_count; i++)
+         if (supported_machines[i] == current_machine) return info_size;
+@@ -1844,6 +1953,7 @@ void server_init_thread( void *entry_point, BOOL *suspend )
+     }
+     SERVER_END_REQ;
+     close( reply_pipe );
++    init_channel();
+ }
+ 
+ NTSTATUS WINAPI NtAllocateReserveObject( HANDLE *handle, const OBJECT_ATTRIBUTES *attr,
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 0e87ed3..0fc9311 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -346,6 +346,12 @@ BOOL has_lsw_syscalls(void)
+     return !!(lsw_features & LSW_FEAT_SYSCALL);
+ }
+ 
++/* can threads have a channel for their server requests? */
++BOOL has_lsw_calls(void)
++{
++    return !!(lsw_features & LSW_FEAT_CALLS);
++}
++
+ /* everything about an object that doesn't change */
+ struct lsw_object
+ {
+@@ -767,6 +773,11 @@ BOOL has_lsw_syscalls(void)
+     return FALSE;
+ }
+ 
++BOOL has_lsw_calls(void)
++{
++    return FALSE;
++}
++
+ static void get_lsw_object( int fd, struct lsw_object *obj )
+ {
+ }
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 024573c..7776a46 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1122,6 +1122,7 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+     close( ntdll_get_thread_data()->wait_fd[0] );
+     close( ntdll_get_thread_data()->wait_fd[1] );
+     close( ntdll_get_thread_data()->reply_fd );
++    close( ntdll_get_thread_data()->channel_fd );
+     close( ntdll_get_thread_data()->request_fd );
+     pthread_exit( UIntToPtr(status) );
+ }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index be893d2..1ed3455 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -107,6 +107,7 @@ struct ntdll_thread_data
+     int                       syscall_trace; /* 21c/0380 syscall trace flag */
+     int                       request_fd;    /* fd for sending server requests */
+     int                       reply_fd;      /* fd for receiving server replies */
++    int                       channel_fd;    /* fd for both, if there is an LSW module */
+     int                       wait_fd[2];    /* fd for sleeping server requests */
+     int                       alert_fd;      /* inproc sync fd for user apc alerts */
+     BOOL                      allow_writes;  /* ThreadAllowWrites flags */
+@@ -255,6 +256,7 @@ extern unsigned int server_select( const union select_op *select_op, data_size_t
+ extern unsigned int server_wait( const union select_op *select_op, data_size_t size, UINT flags,
+                                  const LARGE_INTEGER *timeout );
+ extern int get_inproc_alert_fd(void);
++extern BOOL has_lsw_calls(void);
+ extern unsigned int server_wait_for_object( HANDLE handle, BOOL alertable, const LARGE_INTEGER *timeout );
+ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_call *call,
+                                               union apc_result *result );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 88eb935..1764767 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4348,6 +4348,7 @@ static TEB *init_teb( void *ptr, BOOL is_wow )
+     thread_data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
+     thread_data->request_fd = -1;
+     thread_data->reply_fd   = -1;
++    thread_data->channel_fd = -1;
+     thread_data->wait_fd[0] = -1;
+     thread_data->wait_fd[1] = -1;
+     thread_data->alert_fd   = -1;
+diff --git a/include/wine/lsw.h b/include/wine/lsw.h
+index 4a14113..125eb3b 100644
+--- a/include/wine/lsw.h
++++ b/include/wine/lsw.h
+@@ -75,6 +75,7 @@ struct ntsync_wait_args {
+ #define LSW_FEAT_SIGNAL_WAIT	(1u << 2)	/* one-call SignalObjectAndWait */
+ #define LSW_FEAT_SYSCALL	(1u << 3)	/* signal-free raw NT syscalls */
+ #define LSW_FEAT_WAIT_PACKETS	(1u << 4)	/* waits that end in a port */
++#define LSW_FEAT_CALLS		(1u << 5)	/* calls to a server process */
+ 
+ struct lsw_version_args {
+ 	__u32 abi;
+@@ -213,12 +214,75 @@ struct lsw_syscall_desc {
+ 	__u64 dispatcher;
+ };
+ 
++/*
++ * Calls to a server process (LSW_FEAT_CALLS).
++ *
++ * LSW_IOC_CREATE_SERVER returns a file for the server, which creates another
++ * one, a channel, for each thread that is going to call it, and passes it on
++ * over a socket.  LSW_IOC_CALL on a channel sends a request, which consists of
++ * LSW_CALL_HEADER bytes and a variable amount of data, and returns when the
++ * reply, of the same form, has arrived.  Signals don't make it fail: it is
++ * restarted, with the same arguments, and continues to wait.  When the server
++ * has gone away or has destroyed the channel, it fails with -EPIPE.
++ */
++#define LSW_CALL_HEADER		64
++#define LSW_CALL_MAX_SIZE	0x10000		/* of request or reply, with the header */
++#define LSW_CALL_MAX_VECS	8
++
++struct lsw_call_vec {
++	__u64 base;
++	__u32 size;
++	__u32 pad;		/* ignored */
++};
++
++#define LSW_CALL_SIGMASK	0x1		/* block signals in the meantime */
++
++struct lsw_call_args {
++	__u64 request;		/* LSW_CALL_HEADER bytes */
++	__u64 vecs;		/* struct lsw_call_vec[count]: data of the request */
++	__u64 reply;		/* LSW_CALL_HEADER bytes; may be the same as request */
++	__u64 reply_data;
++	__u32 reply_max;	/* size of reply_data; the rest is dropped */
++	__u32 count;
++	__u32 flags;
++	__u32 pad;
++	__u64 sigmask;		/* with LSW_CALL_SIGMASK */
++};
++
++/* LSW_IOC_CALL returns this if only reply_data could not be written to */
++#define LSW_CALL_DATA_FAULT	1
++
++struct lsw_channel_args {
++	__u64 cookie;		/* comes with each request */
++	__u32 id;		/* out */
++	__u32 pad;
++};
++
++#define LSW_SERVE_NOTHING	0	/* timeout or signal */
++#define LSW_SERVE_REQUEST	1
++#define LSW_SERVE_POLL		2	/* the file of LSW_IOC_SERVER_POLL is ready */
++
++struct lsw_serve_args {
++	__u64 cookie;		/* out */
++	__u64 reply;		/* LSW_CALL_HEADER bytes */
++	__u64 reply_data;
++	__u64 request;		/* at least LSW_CALL_MAX_SIZE bytes */
++	__u64 timeout;		/* relative, in ns; ~0 infinite */
++	__u32 reply_size;	/* of reply_data */
++	__u32 request_max;
++	__u32 request_size;	/* out, with the header */
++	__u32 id;		/* the channel to reply to, or 0; out: that of the request */
++	__u32 event;		/* out: LSW_SERVE_* */
++	__u32 pad;
++};
++
+ #define LSW_IOC_MAGIC	0xF7
+ 
+ #define LSW_IOC_VERSION		_IOR (LSW_IOC_MAGIC, 0x00, struct lsw_version_args)
+ #define LSW_IOC_WAIT		_IOWR(LSW_IOC_MAGIC, 0x01, struct lsw_wait_args)
+ #define LSW_IOC_CREATE_PORT	_IO  (LSW_IOC_MAGIC, 0x02)
+ #define LSW_IOC_CREATE_WAIT_PACKET	_IO  (LSW_IOC_MAGIC, 0x03)
++#define LSW_IOC_CREATE_SERVER	_IO  (LSW_IOC_MAGIC, 0x04)
+ 
+ #define LSW_IOC_OBJ_INFO	_IOR (LSW_IOC_MAGIC, 0x20, struct lsw_obj_info)
+ #define LSW_IOC_PORT_POST	_IOW (LSW_IOC_MAGIC, 0x21, struct lsw_packet)
+@@ -228,4 +292,13 @@ struct lsw_syscall_desc {
+ #define LSW_IOC_WAIT_PACKET_ASSOCIATE	_IOWR(LSW_IOC_MAGIC, 0x25, struct lsw_associate_args)
+ #define LSW_IOC_WAIT_PACKET_CANCEL	_IOWR(LSW_IOC_MAGIC, 0x26, __u32)
+ 
++/* on a server; the two without a structure take a number in place of a pointer */
++#define LSW_IOC_SERVER_SERVE		_IOWR(LSW_IOC_MAGIC, 0x30, struct lsw_serve_args)
++#define LSW_IOC_SERVER_POLL		_IO  (LSW_IOC_MAGIC, 0x31)	/* epoll fd to wait for as well */
++#define LSW_IOC_SERVER_CREATE_CHANNEL	_IOWR(LSW_IOC_MAGIC, 0x32, struct lsw_channel_args)
++#define LSW_IOC_SERVER_DESTROY_CHANNEL	_IO  (LSW_IOC_MAGIC, 0x33)	/* id */
++
++/* on a channel */
++#define LSW_IOC_CALL			_IOW (LSW_IOC_MAGIC, 0x38, struct lsw_call_args)
++
+ #endif /* _UAPI_LSW_H */
+diff --git a/server/Makefile.in b/server/Makefile.in
+index 48693ae..5d5a4d4 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -5,6 +5,7 @@ SOURCES = \
+ 	async.c \
+ 	atom.c \
+ 	change.c \
++	channel.c \
+ 	class.c \
+ 	clipboard.c \
+ 	completion.c \
+diff --git a/server/channel.c b/server/channel.c
+new file mode 100644
+index 0000000..20115fe
+--- /dev/null
++++ b/server/channel.c
+@@ -0,0 +1,204 @@
++/*
++ * Requests that come through the LSW kernel module
++ *
++ * Copyright (C) 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "config.h"
++
++#include <assert.h>
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "winternl.h"
++
++#include "file.h"
++#include "handle.h"
++#include "process.h"
++#include "request.h"
++#include "thread.h"
++
++#ifdef __linux__
++
++#include <sys/ioctl.h>
++
++#include "wine/lsw.h"
++
++/*
++ * A thread that has a channel sends its requests in one system call, which
++ * returns with the reply.  Another one, in the main loop, sends the reply to
++ * the last request and waits for the next one, or for the epoll fd.
++ *
++ * The pipes of the thread remain. They are used until it has got its channel
++ * and for requests that are too large for one, and it is the end of the request
++ * pipe that tells us about the end of the thread.
++ */
++
++static int server_fd = -1;
++
++/* the reply to the last request, it goes out with the next wait */
++static struct
++{
++    unsigned int         id;    /* channel, 0 if there is no reply */
++    union generic_reply  reply;
++    void                *data;
++    data_size_t          size;
++} pending;
++
++C_ASSERT( sizeof(union generic_request) == LSW_CALL_HEADER );
++C_ASSERT( sizeof(union generic_reply) == LSW_CALL_HEADER );
++
++static int create_server(void)
++{
++    const char *env = getenv( "LSW_PIPES" );
++    int poll_fd = get_main_loop_fd();
++
++    if (poll_fd == -1 || (env && atoi( env ))) return -1;
++    if ((server_fd = create_lsw_server()) == -1) return -1;
++    if (!ioctl( server_fd, LSW_IOC_SERVER_POLL, (unsigned long)poll_fd )) return server_fd;
++    perror( "lsw: LSW_IOC_SERVER_POLL" );
++    close( server_fd );
++    return server_fd = -1;
++}
++
++int has_channels(void)
++{
++    return server_fd != -1;
++}
++
++static void free_pending_reply(void)
++{
++    free( pending.data );
++    pending.data = NULL;
++    pending.id = 0;
++}
++
++/* the reply for the current thread, whose request came through its channel */
++void send_channel_reply( const union generic_reply *reply )
++{
++    assert( !pending.id );
++    pending.id    = current->channel;
++    pending.reply = *reply;
++    pending.data  = current->reply_data;
++    pending.size  = current->reply_size;
++    current->reply_data = NULL;
++}
++
++void close_channel( struct thread *thread )
++{
++    if (!thread->channel) return;
++    if (pending.id == thread->channel) free_pending_reply();
++    ioctl( server_fd, LSW_IOC_SERVER_DESTROY_CHANNEL, (unsigned long)thread->channel );
++    thread->channel = 0;
++}
++
++/* wait for a request and handle it; returns whether there is something to do for the epoll fd */
++int serve_channels( const struct timespec *timeout )
++{
++    static union
++    {
++        union generic_request req;
++        char                  data[LSW_CALL_MAX_SIZE];
++    } buffer;
++    struct lsw_serve_args args;
++    struct thread *thread;
++    int ret;
++
++    memset( &args, 0, sizeof(args) );
++    args.id          = pending.id;
++    args.reply       = (uintptr_t)&pending.reply;
++    args.reply_data  = (uintptr_t)pending.data;
++    args.reply_size  = pending.size;
++    args.request     = (uintptr_t)&buffer;
++    args.request_max = sizeof(buffer);
++    args.timeout     = timeout ? timeout->tv_sec * (__u64)1000000000 + timeout->tv_nsec : ~(__u64)0;
++
++    ret = ioctl( server_fd, LSW_IOC_SERVER_SERVE, &args );
++    if (ret == -1 && errno != EINTR)
++    {
++        /* most likely there is no memory for this reply; the thread can't go on without it */
++        perror( "lsw: LSW_IOC_SERVER_SERVE" );
++        if (!pending.id) exit(1);
++        ioctl( server_fd, LSW_IOC_SERVER_DESTROY_CHANNEL, (unsigned long)pending.id );
++    }
++    free_pending_reply();
++    set_current_time();
++    if (ret == -1) return 0;
++
++    if (args.event == LSW_SERVE_POLL) return 1;
++    if (args.event != LSW_SERVE_REQUEST) return 0;
++
++    thread = (struct thread *)(uintptr_t)args.cookie;
++    assert( thread->channel == args.id );
++    grab_object( thread );
++    thread->req = buffer.req;
++    if (args.request_size != sizeof(buffer.req) + thread->req.request_header.request_size)
++        fatal_protocol_error( thread, "bad size %u of request %d\n",
++                              args.request_size, thread->req.request_header.req );
++    else
++        call_channel_request( thread, buffer.data + sizeof(buffer.req) );
++    release_object( thread );
++    return 0;
++}
++
++/* create a channel for the requests of the current thread */
++DECL_HANDLER(get_channel_fd)
++{
++    struct lsw_channel_args args = { .cookie = (uintptr_t)current };
++    int fd;
++
++    if (server_fd == -1 && create_server() == -1)
++    {
++        set_error( STATUS_NOT_SUPPORTED );
++        return;
++    }
++    if (current->channel)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    if ((fd = ioctl( server_fd, LSW_IOC_SERVER_CREATE_CHANNEL, &args )) == -1)
++    {
++        file_set_error();
++        return;
++    }
++    current->channel = args.id;
++    reply->handle = get_thread_id( current ) | 1; /* arbitrary token */
++    send_client_fd( current->process, fd, reply->handle );
++    close( fd );
++}
++
++#else  /* __linux__ */
++
++int has_channels(void) { return 0; }
++void send_channel_reply( const union generic_reply *reply ) { }
++void close_channel( struct thread *thread ) { }
++int serve_channels( const struct timespec *timeout ) { return 1; }
++
++DECL_HANDLER(get_channel_fd)
++{
++    set_error( STATUS_NOT_SUPPORTED );
++}
++
++#endif  /* __linux__ */
+diff --git a/server/fd.c b/server/fd.c
+index cde3b09..25f4d3f 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -614,6 +614,14 @@ static inline void main_loop_epoll(void)
+         if (!active_users) break;  /* last user removed by a timeout */
+         if (epoll_fd == -1) break;  /* an error occurred with epoll */
+ 
++        if (has_channels())
++        {
++            /* requests don't go through epoll, this waits for both */
++            if (!serve_channels( timeout == -1 ? NULL : &ts )) continue;
++            memset( &ts, 0, sizeof(ts) );
++            timeout = 0;
++        }
++
+ #ifdef HAVE_EPOLL_PWAIT2
+         if (!failed_epoll_pwait2)
+         {
+@@ -984,6 +992,16 @@ static int get_next_timeout( struct timespec *ts )
+     return ret;
+ }
+ 
++/* get the fd that is ready when there is something to do for the main loop, or -1 */
++int get_main_loop_fd(void)
++{
++#ifdef USE_EPOLL
++    return epoll_fd;
++#else
++    return -1;
++#endif
++}
++
+ /* server main poll() loop */
+ void main_loop(void)
+ {
+@@ -993,6 +1011,7 @@ void main_loop(void)
+     server_start_time = current_time;
+ 
+     main_loop_epoll();
++    if (active_users && has_channels()) fatal_error( "epoll failed, and channels need it\n" );
+     /* fall through to normal poll loop */
+ 
+     while (active_users)
+diff --git a/server/file.h b/server/file.h
+index d97245e..be3e392 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -134,6 +134,7 @@ extern void no_fd_queue_async( struct fd *fd, struct async *async, int type, int
+ extern void default_fd_queue_async( struct fd *fd, struct async *async, int type, int count );
+ extern void default_fd_reselect_async( struct fd *fd, struct async_queue *queue );
+ extern void main_loop(void);
++extern int get_main_loop_fd(void);
+ extern void remove_process_locks( struct process *process );
+ 
+ static inline struct fd *get_obj_fd( struct object *obj ) { return obj->ops->get_fd( obj ); }
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index ad07c69..f45d448 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -104,6 +104,14 @@ int get_inproc_device_fd(void)
+     return fd;
+ }
+ 
++int create_lsw_server(void)
++{
++    int fd = get_inproc_device_fd();
++
++    if (fd < 0 || !(lsw_features & LSW_FEAT_CALLS)) return -1;
++    return ioctl( fd, LSW_IOC_CREATE_SERVER );
++}
++
+ struct inproc_sync
+ {
+     struct object          obj;  /* object header */
+@@ -440,6 +448,11 @@ int get_inproc_device_fd(void)
+     return -1;
+ }
+ 
++int create_lsw_server(void)
++{
++    return -1;
++}
++
+ int get_inproc_sync_fd( struct inproc_sync *sync )
+ {
+     return -1;
+diff --git a/server/object.h b/server/object.h
+index 1d8c201..c95494d 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -249,6 +249,7 @@ extern void abandon_d3dkmt_mutexes( struct thread *thread );
+ 
+ struct inproc_sync;
+ extern int get_inproc_device_fd(void);
++extern int create_lsw_server(void);
+ extern int get_inproc_sync_fd( struct inproc_sync *sync );
+ extern struct inproc_sync *create_inproc_internal_sync( int manual, int signaled );
+ extern struct inproc_sync *create_inproc_event_sync( int manual, int signaled );
+diff --git a/server/protocol.def b/server/protocol.def
+index e503b5a..403f39b 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4829,3 +4829,10 @@ enum fsync_type
+     unsigned int shm_idx;
+ @REPLY
+ @END
++
++
++/* Get a channel for the requests of the current thread, in place of its pipes */
++@REQ(get_channel_fd)
++@REPLY
++    obj_handle_t handle;        /* the fd is in flight with this handle */
++@END
+diff --git a/server/request.c b/server/request.c
+index 7e22a05..cb1d4c9 100644
+--- a/server/request.c
++++ b/server/request.c
+@@ -251,6 +251,11 @@ static void send_reply( union generic_reply *reply )
+ {
+     int ret;
+ 
++    if (current->in_channel)
++    {
++        send_channel_reply( reply );
++        return;
++    }
+     if (!current->reply_size)
+     {
+         if ((ret = write( get_unix_fd( current->reply_fd ),
+@@ -324,6 +329,22 @@ static void call_req_handler( struct thread *thread )
+     current = NULL;
+ }
+ 
++/* handle a request that has come through a channel; thread->req is set already */
++void call_channel_request( struct thread *thread, void *data )
++{
++    if (thread->req_toread || thread->reply_towrite)
++    {
++        fatal_protocol_error( thread, "request %d while another one is in progress\n",
++                              thread->req.request_header.req );
++        return;
++    }
++    if (thread->req.request_header.request_size) thread->req_data = data;
++    thread->in_channel = 1;
++    call_req_handler( thread );
++    thread->in_channel = 0;
++    thread->req_data = NULL;
++}
++
+ /* read a request from a thread */
+ void read_request( struct thread *thread )
+ {
+diff --git a/server/request.h b/server/request.h
+index 13254d9..c97c1c0 100644
+--- a/server/request.h
++++ b/server/request.h
+@@ -54,6 +54,15 @@ extern int receive_fd( struct process *process );
+ extern int send_client_fd( struct process *process, int fd, obj_handle_t handle );
+ extern void read_request( struct thread *thread );
+ extern void write_reply( struct thread *thread );
++extern void call_channel_request( struct thread *thread, void *data );
++
++/* channel functions */
++
++struct timespec;
++extern int has_channels(void);
++extern int serve_channels( const struct timespec *timeout );
++extern void send_channel_reply( const union generic_reply *reply );
++extern void close_channel( struct thread *thread );
+ extern timeout_t monotonic_counter(void);
+ extern void open_master_socket(void);
+ extern void close_master_socket( timeout_t timeout );
+diff --git a/server/thread.c b/server/thread.c
+index 20de957..77a578a 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -415,6 +415,8 @@ static inline void init_thread_structure( struct thread *thread )
+     thread->req_toread      = 0;
+     thread->reply_data      = NULL;
+     thread->reply_towrite   = 0;
++    thread->channel         = 0;
++    thread->in_channel      = 0;
+     thread->request_fd      = NULL;
+     thread->reply_fd        = NULL;
+     thread->wait_fd         = NULL;
+@@ -625,8 +627,9 @@ static void cleanup_thread( struct thread *thread )
+     }
+     clear_apc_queue( &thread->system_apc );
+     clear_apc_queue( &thread->user_apc );
+-    free( thread->req_data );
++    if (!thread->in_channel) free( thread->req_data );
+     free( thread->reply_data );
++    close_channel( thread );
+     if (thread->request_fd) release_object( thread->request_fd );
+     if (thread->reply_fd) release_object( thread->reply_fd );
+     if (thread->wait_fd) release_object( thread->wait_fd );
+diff --git a/server/thread.h b/server/thread.h
+index 0a7186f..0a144fd 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -72,6 +72,8 @@ struct thread
+     void                  *reply_data;    /* variable-size data for reply */
+     unsigned int           reply_size;    /* size of reply data */
+     unsigned int           reply_towrite; /* amount of data still to write in reply */
++    unsigned int           channel;       /* id of the channel for requests, 0 for none */
++    int                    in_channel;    /* the current request has come through it */
+     struct fd             *request_fd;    /* fd for receiving client requests */
+     struct fd             *reply_fd;      /* fd to send a reply to a client */
+     struct fd             *wait_fd;       /* fd to use to wake a sleeping client */
+-- 
+2.43.0
+

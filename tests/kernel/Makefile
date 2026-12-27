@@ -3,12 +3,15 @@ CFLAGS ?= -O2 -g
 CFLAGS += -Wall -Wno-unused-function -pthread
 O ?= ../../build/tests
 
-all: $(O)/lsw_test $(O)/ntsync_test $(O)/lsw_bench $(O)/lsw_fuzz $(O)/lsw_hw_test
+all: $(O)/lsw_test $(O)/lsw_call_test $(O)/ntsync_test $(O)/lsw_bench $(O)/lsw_fuzz $(O)/lsw_hw_test
 
 $(O):
 	mkdir -p $@
 
 $(O)/lsw_test: lsw_test.c ../../lib/lsw_client.h ../../lib/lsw_fast.h ../../include/uapi/lsw.h | $(O)
+	$(CC) $(CFLAGS) -o $@ $<
+
+$(O)/lsw_call_test: lsw_call_test.c ../../lib/lsw_client.h ../../lib/lsw_fast.h ../../include/uapi/lsw.h | $(O)
 	$(CC) $(CFLAGS) -o $@ $<
 
 $(O)/lsw_bench: lsw_bench.c ../../lib/lsw_client.h ../../lib/lsw_fast.h ../../include/uapi/lsw.h | $(O)

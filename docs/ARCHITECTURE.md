@@ -9,7 +9,8 @@
    ─────┼──────── lsw.ko ───────────────────────────────────────────────
         ├─ execve("program.exe")    PE images are executable files
         ├─ /dev/lsw                 events, mutexes, semaphores, waits,
-        │                           completion ports; shared-memory fast path
+        │                           completion ports; shared-memory fast path;
+        │                           requests to wineserver
         └─ raw `syscall`            NT system calls made by the program itself
 ```
 
@@ -69,6 +70,31 @@ dropped. Without the module, a thread of the program's own thread pool does the 
 
 **Signal and wait in one call**, for `SignalObjectAndWait()`.
 
+## Requests to `wineserver` (`kernel/lsw_call.c`)
+
+What is not an operation on one of these objects (creating them, opening files and registry keys, most
+of what concerns windows) is a request to `wineserver`. In Proton a request goes through pipes. The
+thread blocks signals, writes the request into one pipe, reads the reply from another and unblocks the
+signals; the server returns from `epoll_wait()`, reads the request, writes the reply and goes back to
+`epoll_wait()`. That is seven system calls, or more, and twice the scheduler has to find out that one process
+has nothing left to do and another one has.
+
+With the module every thread has a *channel* to the server, and there are two system calls, one on each
+side. The thread's `LSW_IOC_CALL` takes the request and returns with the reply, and it blocks the
+signals meanwhile. The server's `LSW_IOC_SERVER_SERVE` sends the reply to the last request and waits for
+the next one, or for the server's epoll file descriptor, which still stands for everything else. If both
+are ready they take turns, so neither can starve the other.
+
+When a thread has made its request, there is nothing for it to do until the reply arrives. So the module
+wakes the server on the same processor, if no other thread is waiting for that one, and likewise on the
+way back: the two then run one after the other with warm caches, and no sleeping processor has to be
+woken. `SignalObjectAndWait()` does the same. Waking the other processor is most of what a
+request costs; [BENCHMARKS.md](BENCHMARKS.md) has numbers, and says what has not been measured yet.
+
+The pipes still exist. A thread uses them until it has its channel and for requests of more than 64 KB,
+and their end is how the server learns that a thread is gone. `LSW_PIPES=1` in the environment of
+`wineserver` turns the channels off, for comparison.
+
 ## Raw system calls (`kernel/lsw_syscall.c`)
 
 Some programs, copy protection above all, contain `syscall` instructions with NT
@@ -97,7 +123,8 @@ missing and Wine uses seccomp.
 The patches are small and apply to the Proton branch named in
 `scripts/versions.sh`. `wineserver` opens `/dev/lsw` and still creates all objects,
 checks access rights and handles names. `ntdll` caches the file descriptor and
-slot of each handle and works directly on them. Without the module (or with
+slot of each handle and works directly on them; its requests to the server go through a channel of the
+module. Without the module (or with
 `LSW_DISABLE=1`), everything goes back to what Proton does: ntsync, then fsync,
 then the server.
 

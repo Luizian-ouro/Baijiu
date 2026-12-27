@@ -1053,6 +1053,57 @@ static void read_key(struct key *result)
 	ZwClose(key);
 }
 
+struct load_thread {
+	UNICODE_STRING name;
+	NTSTATUS status;
+	ULONG ready;
+};
+
+static UNICODE_STRING twin_name = RTL_CONSTANT_STRING(L"\\Device\\LswTwin");
+
+static void NTAPI load_thread(void *arg)
+{
+	struct load_thread *t = arg;
+	DEVICE_OBJECT *dev;
+	FILE_OBJECT *file;
+
+	t->status = ZwLoadDriver(&t->name);
+	if (!IoGetDeviceObjectPointer(&twin_name, FILE_READ_ATTRIBUTES, &file, &dev)) {
+		ObDereferenceObject(file);
+		t->ready = 1;
+	}
+	PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* drivers for a kind of device are loaded by whoever comes across the first of them */
+static void load_twice(void *buf)
+{
+	struct load_thread t[2];
+	struct load load;
+	HANDLE threads[2];
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		RtlInitUnicodeString(&t[i].name, buf);
+		t[i].status = STATUS_PENDING;
+		t[i].ready = 0;
+		if (PsCreateSystemThread(&threads[i], THREAD_ALL_ACCESS, NULL, NULL, NULL, load_thread, &t[i]))
+			threads[i] = NULL;
+	}
+	for (i = 0; i < 2; i++) {
+		if (!threads[i])
+			continue;
+		ZwWaitForSingleObject(threads[i], FALSE, NULL);
+		ZwClose(threads[i]);
+	}
+	load.first = t[0].status;
+	load.second = t[1].status;
+	load.ready = t[0].ready + t[1].ready;
+	load.again = ZwLoadDriver(&t[0].name);
+	load.unload = ZwUnloadDriver(&t[0].name);
+	RtlCopyMemory(buf, &load, sizeof(load));
+}
+
 static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 {
 	IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
@@ -1175,6 +1226,24 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 		size = sizeof(struct hardware);
 		status = STATUS_SUCCESS;
 		break;
+	case IOCTL_LOAD_TWICE:
+		if (!in || in % sizeof(WCHAR) || ((WCHAR *)buf)[in / sizeof(WCHAR) - 1] || out < sizeof(struct load))
+			break;
+		load_twice(buf);
+		size = sizeof(struct load);
+		status = STATUS_SUCCESS;
+		break;
+	case IOCTL_LOAD: {
+		UNICODE_STRING name;
+
+		if (!in || in % sizeof(WCHAR) || ((WCHAR *)buf)[in / sizeof(WCHAR) - 1] || out < sizeof(ULONG))
+			break;
+		RtlInitUnicodeString(&name, buf);
+		*(ULONG *)buf = ZwLoadDriver(&name);
+		size = sizeof(ULONG);
+		status = STATUS_SUCCESS;
+		break;
+	}
 	case IOCTL_READ_KEY:
 		if (in < sizeof(struct key) || out < sizeof(struct key))
 			break;
@@ -1199,6 +1268,24 @@ static NTSTATUS NTAPI open_close(DEVICE_OBJECT *dev, IRP *irp)
 	return STATUS_SUCCESS;
 }
 
+/* a driver that takes its time and doesn't expect to be started twice */
+static void NTAPI twin_unload(DRIVER_OBJECT *driver)
+{
+	IoDeleteDevice(device);
+}
+
+static NTSTATUS twin_entry(DRIVER_OBJECT *driver)
+{
+	LARGE_INTEGER delay;
+
+	delay.QuadPart = -500 * 10000;
+	KeDelayExecutionThread(KernelMode, FALSE, &delay);
+	driver->DriverUnload = twin_unload;
+	driver->MajorFunction[IRP_MJ_CREATE] = open_close;
+	driver->MajorFunction[IRP_MJ_CLOSE] = open_close;
+	return IoCreateDevice(driver, 0, &twin_name, FILE_DEVICE_UNKNOWN, 0, FALSE, &device);
+}
+
 static void NTAPI unload(DRIVER_OBJECT *driver)
 {
 	protect(0);
@@ -1210,16 +1297,21 @@ static void NTAPI unload(DRIVER_OBJECT *driver)
 
 NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
 {
-	RTL_QUERY_REGISTRY_TABLE query[2] = { { 0 } };
-	ULONG fail = 0;
+	RTL_QUERY_REGISTRY_TABLE query[3] = { { 0 } };
+	ULONG fail = 0, twin = 0;
 	NTSTATUS status;
 
 	query[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
 	query[0].Name = (WCHAR *)L"Fail";
 	query[0].EntryContext = &fail;
+	query[1].Flags = RTL_QUERY_REGISTRY_DIRECT;
+	query[1].Name = (WCHAR *)L"Twin";
+	query[1].EntryContext = &twin;
 	RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, registry->Buffer, query, NULL, NULL);
 	if (fail)
 		return fail;
+	if (twin)
+		return twin_entry(driver);
 
 	RtlInitUnicodeString(&device_name, L"\\Device\\LswTest");
 	RtlInitUnicodeString(&link_name, L"\\DosDevices\\LswTest");

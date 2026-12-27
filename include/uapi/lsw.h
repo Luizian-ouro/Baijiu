@@ -75,6 +75,7 @@ struct ntsync_wait_args {
 #define LSW_FEAT_SIGNAL_WAIT	(1u << 2)	/* one-call SignalObjectAndWait */
 #define LSW_FEAT_SYSCALL	(1u << 3)	/* signal-free raw NT syscalls */
 #define LSW_FEAT_WAIT_PACKETS	(1u << 4)	/* waits that end in a port */
+#define LSW_FEAT_CALLS		(1u << 5)	/* calls to a server process */
 
 struct lsw_version_args {
 	__u32 abi;
@@ -213,12 +214,75 @@ struct lsw_syscall_desc {
 	__u64 dispatcher;
 };
 
+/*
+ * Calls to a server process (LSW_FEAT_CALLS).
+ *
+ * LSW_IOC_CREATE_SERVER returns a file for the server, which creates another
+ * one, a channel, for each thread that is going to call it, and passes it on
+ * over a socket.  LSW_IOC_CALL on a channel sends a request, which consists of
+ * LSW_CALL_HEADER bytes and a variable amount of data, and returns when the
+ * reply, of the same form, has arrived.  Signals don't make it fail: it is
+ * restarted, with the same arguments, and continues to wait.  When the server
+ * has gone away or has destroyed the channel, it fails with -EPIPE.
+ */
+#define LSW_CALL_HEADER		64
+#define LSW_CALL_MAX_SIZE	0x10000		/* of request or reply, with the header */
+#define LSW_CALL_MAX_VECS	8
+
+struct lsw_call_vec {
+	__u64 base;
+	__u32 size;
+	__u32 pad;		/* ignored */
+};
+
+#define LSW_CALL_SIGMASK	0x1		/* block signals in the meantime */
+
+struct lsw_call_args {
+	__u64 request;		/* LSW_CALL_HEADER bytes */
+	__u64 vecs;		/* struct lsw_call_vec[count]: data of the request */
+	__u64 reply;		/* LSW_CALL_HEADER bytes; may be the same as request */
+	__u64 reply_data;
+	__u32 reply_max;	/* size of reply_data; the rest is dropped */
+	__u32 count;
+	__u32 flags;
+	__u32 pad;
+	__u64 sigmask;		/* with LSW_CALL_SIGMASK */
+};
+
+/* LSW_IOC_CALL returns this if only reply_data could not be written to */
+#define LSW_CALL_DATA_FAULT	1
+
+struct lsw_channel_args {
+	__u64 cookie;		/* comes with each request */
+	__u32 id;		/* out */
+	__u32 pad;
+};
+
+#define LSW_SERVE_NOTHING	0	/* timeout or signal */
+#define LSW_SERVE_REQUEST	1
+#define LSW_SERVE_POLL		2	/* the file of LSW_IOC_SERVER_POLL is ready */
+
+struct lsw_serve_args {
+	__u64 cookie;		/* out */
+	__u64 reply;		/* LSW_CALL_HEADER bytes */
+	__u64 reply_data;
+	__u64 request;		/* at least LSW_CALL_MAX_SIZE bytes */
+	__u64 timeout;		/* relative, in ns; ~0 infinite */
+	__u32 reply_size;	/* of reply_data */
+	__u32 request_max;
+	__u32 request_size;	/* out, with the header */
+	__u32 id;		/* the channel to reply to, or 0; out: that of the request */
+	__u32 event;		/* out: LSW_SERVE_* */
+	__u32 pad;
+};
+
 #define LSW_IOC_MAGIC	0xF7
 
 #define LSW_IOC_VERSION		_IOR (LSW_IOC_MAGIC, 0x00, struct lsw_version_args)
 #define LSW_IOC_WAIT		_IOWR(LSW_IOC_MAGIC, 0x01, struct lsw_wait_args)
 #define LSW_IOC_CREATE_PORT	_IO  (LSW_IOC_MAGIC, 0x02)
 #define LSW_IOC_CREATE_WAIT_PACKET	_IO  (LSW_IOC_MAGIC, 0x03)
+#define LSW_IOC_CREATE_SERVER	_IO  (LSW_IOC_MAGIC, 0x04)
 
 #define LSW_IOC_OBJ_INFO	_IOR (LSW_IOC_MAGIC, 0x20, struct lsw_obj_info)
 #define LSW_IOC_PORT_POST	_IOW (LSW_IOC_MAGIC, 0x21, struct lsw_packet)
@@ -227,5 +291,14 @@ struct lsw_syscall_desc {
 #define LSW_IOC_PORT_SHUTDOWN	_IO  (LSW_IOC_MAGIC, 0x24)
 #define LSW_IOC_WAIT_PACKET_ASSOCIATE	_IOWR(LSW_IOC_MAGIC, 0x25, struct lsw_associate_args)
 #define LSW_IOC_WAIT_PACKET_CANCEL	_IOWR(LSW_IOC_MAGIC, 0x26, __u32)
+
+/* on a server; the two without a structure take a number in place of a pointer */
+#define LSW_IOC_SERVER_SERVE		_IOWR(LSW_IOC_MAGIC, 0x30, struct lsw_serve_args)
+#define LSW_IOC_SERVER_POLL		_IO  (LSW_IOC_MAGIC, 0x31)	/* epoll fd to wait for as well */
+#define LSW_IOC_SERVER_CREATE_CHANNEL	_IOWR(LSW_IOC_MAGIC, 0x32, struct lsw_channel_args)
+#define LSW_IOC_SERVER_DESTROY_CHANNEL	_IO  (LSW_IOC_MAGIC, 0x33)	/* id */
+
+/* on a channel */
+#define LSW_IOC_CALL			_IOW (LSW_IOC_MAGIC, 0x38, struct lsw_call_args)
 
 #endif /* _UAPI_LSW_H */

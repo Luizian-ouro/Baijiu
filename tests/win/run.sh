@@ -44,7 +44,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup files unixsock conpty driver objsec registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty driver objsec registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -105,6 +105,12 @@ for t in $tests; do
 		fi
 		for a in 64 32; do
 			LSW_USB_DEVICE=$top/build/tests/usb_device check usb$a 0 "0 failures" "$bin/usb$a.exe"
+		done
+		;;
+	tasks)
+		# waits for many programs to start and end
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-1500} check $t$a 0 "0 failures" "$bin/$t$a.exe"
 		done
 		;;
 	d2stroke)

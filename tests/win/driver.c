@@ -53,7 +53,7 @@ static int start_driver(const char *arg)
 		CloseServiceHandle(service);
 	}
 	service = CreateServiceA(manager, "lswtest", "lswtest", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
-				 SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, driver_path, NULL, NULL, NULL, NULL, NULL);
+				 SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, driver_path, "LswTest", NULL, NULL, NULL, NULL);
 	CHECK(service != NULL);
 	if (!service)
 		return 0;
@@ -508,6 +508,96 @@ static void test_load(void)
 	CloseServiceHandle(manager);
 }
 
+#define TWIN_KEY "System\\CurrentControlSet\\Services\\lswtwin"
+
+static DWORD WINAPI load_twin(void *arg)
+{
+	union {
+		WCHAR name[80];
+		ULONG status;
+	} buf = { L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\lswtwin" };
+
+	return ioctl(IOCTL_LOAD, buf.name, sizeof(buf.name), &buf, sizeof(buf), NULL) ? buf.status : ~0u;
+}
+
+static DWORD service_state(SC_HANDLE handle)
+{
+	SERVICE_STATUS status = { 0 };
+
+	QueryServiceStatus(handle, &status);
+	return status.dwCurrentState;
+}
+
+/* a driver can load another one, which the service control manager has to know about */
+static void test_loaded_by_driver(SC_HANDLE twin)
+{
+	SERVICE_STATUS status;
+	DWORD code;
+	HANDLE thread;
+	int i;
+
+	CHECK(service_state(twin) == SERVICE_STOPPED);
+	for (i = 0; i < 2; i++) {
+		CHECK((code = load_twin(NULL)) == 0, "%#lx", code);
+		CHECK(service_state(twin) == SERVICE_RUNNING);
+		CHECK(!StartServiceA(twin, 0, NULL) && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING, "%lu", GetLastError());
+		CHECK(service_state(twin) == SERVICE_RUNNING);
+		CHECK(ControlService(twin, SERVICE_CONTROL_STOP, &status), "%lu", GetLastError());
+		CHECK(service_state(twin) == SERVICE_STOPPED);
+		CHECK(service_state(service) == SERVICE_RUNNING);
+	}
+
+	/* while somebody starts it */
+	for (i = 0; i < 4; i++) {
+		thread = CreateThread(NULL, 0, load_twin, NULL, 0, NULL);
+		Sleep(i * 100);
+		if (!StartServiceA(twin, 0, NULL))
+			CHECK(GetLastError() == ERROR_SERVICE_ALREADY_RUNNING, "%d %lu", i, GetLastError());
+		WaitForSingleObject(thread, INFINITE);
+		CHECK(GetExitCodeThread(thread, &code) && (!code || code == ALREADY_LOADED), "%d %#lx", i, code);
+		CloseHandle(thread);
+		CHECK((code = service_state(twin)) == SERVICE_RUNNING, "%d %lu", i, code);
+		CHECK(ControlService(twin, SERVICE_CONTROL_STOP, &status), "%d %lu", i, GetLastError());
+		CHECK(service_state(twin) == SERVICE_STOPPED);
+	}
+}
+
+static void test_load_twice(void)
+{
+	union {
+		WCHAR name[80];
+		struct load load;
+	} buf = { L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\lswtwin" };
+	SC_HANDLE manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), twin;
+	struct load *l = &buf.load;
+	char path[MAX_PATH];
+	DWORD value = 1;
+	int first;
+
+	/* another file, or it would have the same variables */
+	GetTempPathA(sizeof(path) - 12, path);
+	strcat(path, "lswtwin.sys");
+	CHECK(CopyFileA(driver_path, path, FALSE));
+	twin = CreateServiceA(manager, "lswtwin", "lswtwin", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+			      SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, path, "LswTest", NULL, NULL, NULL, NULL);
+	CHECK(twin != NULL);
+	CHECK(!RegSetKeyValueA(HKEY_LOCAL_MACHINE, TWIN_KEY, "Twin", REG_DWORD, &value, sizeof(value)));
+
+	CHECK(ioctl(IOCTL_LOAD_TWICE, buf.name, sizeof(buf.name), &buf, sizeof(buf), NULL));
+	first = !l->first;	/* either of them can be */
+	CHECK((first ? l->first : l->second) == 0 && (first ? l->second : l->first) == ALREADY_LOADED,
+	      "%#lx %#lx", l->first, l->second);
+	CHECK(l->ready == 2, "%lu", l->ready);
+	CHECK(l->again == ALREADY_LOADED, "%#lx", l->again);
+	CHECK(l->unload == 0, "%#lx", l->unload);
+	test_loaded_by_driver(twin);
+
+	CHECK(DeleteService(twin));
+	CloseServiceHandle(twin);
+	CloseServiceHandle(manager);
+	CHECK(DeleteFileA(path));
+}
+
 static const char *dependencies(SC_HANDLE service)
 {
 	static struct { QUERY_SERVICE_CONFIGA config; char space[2000]; } buffer;
@@ -693,6 +783,7 @@ int main(int argc, char **argv)
 		RUN(test_other_process);
 		RUN(test_notifications);
 		RUN(test_protection);
+		RUN(test_load_twice);
 		RUN(test_unload);
 		RUN(test_load);
 		RUN(test_dependencies);

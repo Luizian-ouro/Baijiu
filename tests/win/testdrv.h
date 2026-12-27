@@ -19,6 +19,8 @@
 #define IOCTL_HARDWARE		TESTDRV_CTL(11, METHOD_BUFFERED) /* in, out: struct hardware */
 #define IOCTL_READ_KEY		TESTDRV_CTL(12, METHOD_BUFFERED) /* in, out: struct key */
 #define IOCTL_USER_BUFFER	TESTDRV_CTL(13, METHOD_BUFFERED) /* out: struct buffers */
+#define IOCTL_LOAD_TWICE	TESTDRV_CTL(14, METHOD_BUFFERED) /* in: WCHAR service key[], out: struct load */
+#define IOCTL_LOAD		TESTDRV_CTL(15, METHOD_BUFFERED) /* in: WCHAR service key[], out: ULONG status */
 
 struct report {
 	ULONG checks, failures;
@@ -46,6 +48,12 @@ struct memory {
 struct key {
 	ULONG attributes, access;
 	ULONG open, query, value;	/* two statuses */
+};
+
+/* statuses of two threads that load a driver at once, and what happens then */
+struct load {
+	ULONG first, second, again, unload;
+	ULONG ready;	/* how many of the two have found its device afterwards */
 };
 
 enum event_type { EV_PROCESS_START, EV_PROCESS_EXIT, EV_THREAD_START, EV_THREAD_EXIT, EV_IMAGE };

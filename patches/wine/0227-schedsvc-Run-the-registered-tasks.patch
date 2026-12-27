@@ -1,0 +1,3051 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 13:17:55 +0000
+Subject: [PATCH] schedsvc: Run the registered tasks.
+
+Until now tasks were only stored.  They run now when their time comes, when
+the user logs on, at the start, when the computer is idle, when they are
+registered and on demand, with the policies for more than one instance, the
+time limit, restarts, missed runs and the end of their life.  When a task ran
+and with which result is kept in the registry.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/schedsvc/Makefile.in    |    4 +-
+ dlls/schedsvc/definition.c   |  720 +++++++++++++++++
+ dlls/schedsvc/engine.c       | 1404 ++++++++++++++++++++++++++++++++++
+ dlls/schedsvc/engine.h       |  117 +++
+ dlls/schedsvc/schedsvc.c     |  485 ++++++------
+ dlls/schedsvc/svc_main.c     |    9 +-
+ dlls/schedsvc/tests/rpcapi.c |    3 -
+ include/wine/schrpc.idl      |    2 +-
+ 8 files changed, 2470 insertions(+), 274 deletions(-)
+ create mode 100644 dlls/schedsvc/definition.c
+ create mode 100644 dlls/schedsvc/engine.c
+ create mode 100644 dlls/schedsvc/engine.h
+
+diff --git a/dlls/schedsvc/Makefile.in b/dlls/schedsvc/Makefile.in
+index 40dee0b..c138dfa 100644
+--- a/dlls/schedsvc/Makefile.in
++++ b/dlls/schedsvc/Makefile.in
+@@ -1,9 +1,11 @@
+ MODULE    = schedsvc.dll
+-IMPORTS   = rpcrt4 advapi32 ole32 xmllite
++IMPORTS   = rpcrt4 userenv advapi32 user32 ole32 xmllite
+ 
+ SOURCES = \
+ 	atsvc.c \
+ 	atsvc.idl \
++	definition.c \
++	engine.c \
+ 	schedsvc.c \
+ 	schrpc.idl \
+ 	svc_main.c
+diff --git a/dlls/schedsvc/definition.c b/dlls/schedsvc/definition.c
+new file mode 100644
+index 0000000..0272aaa
+--- /dev/null
++++ b/dlls/schedsvc/definition.c
+@@ -0,0 +1,720 @@
++/*
++ * Definitions of tasks, and when their triggers start them
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "xmllite.h"
++#include "taskschd.h"
++#include "wine/list.h"
++#include "wine/debug.h"
++
++#include "engine.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(schedsvc);
++
++/* All times are in units of 100 ns. The schedules are in local time. */
++
++ULONGLONG get_local_time(void)
++{
++    FILETIME ft;
++
++    GetSystemTimeAsFileTime(&ft);
++    return utc_to_local(((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime);
++}
++
++static ULONGLONG convert_time(ULONGLONG time, BOOL to_local)
++{
++    FILETIME ft = { (DWORD)time, time >> 32 };
++    SYSTEMTIME from, to;
++
++    if (!FileTimeToSystemTime(&ft, &from)) return time;
++    if (!(to_local ? SystemTimeToTzSpecificLocalTime(NULL, &from, &to) :
++                     TzSpecificLocalTimeToSystemTime(NULL, &from, &to))) return time;
++    if (!SystemTimeToFileTime(&to, &ft)) return time;
++    /* a SYSTEMTIME has only milliseconds */
++    return (((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + time % 10000;
++}
++
++ULONGLONG utc_to_local(ULONGLONG time)
++{
++    return convert_time(time, TRUE);
++}
++
++ULONGLONG local_to_utc(ULONGLONG time)
++{
++    return convert_time(time, FALSE);
++}
++
++/* a small tree is easier to handle than the reader */
++struct node
++{
++    struct list entry;
++    struct list children;
++    struct node *parent;
++    WCHAR *text;
++    WCHAR name[1];
++};
++
++static void free_node(struct node *node)
++{
++    struct node *child, *next;
++
++    if (!node) return;
++    LIST_FOR_EACH_ENTRY_SAFE(child, next, &node->children, struct node, entry) free_node(child);
++    free(node->text);
++    free(node);
++}
++
++static struct node *add_node(struct node *parent, const WCHAR *name)
++{
++    struct node *node;
++
++    if (!(node = calloc(1, offsetof(struct node, name[wcslen(name) + 1])))) return NULL;
++    wcscpy(node->name, name);
++    list_init(&node->children);
++    if ((node->parent = parent)) list_add_tail(&parent->children, &node->entry);
++    return node;
++}
++
++static HRESULT add_text(struct node *node, const WCHAR *text)
++{
++    size_t len = node->text ? wcslen(node->text) : 0;
++    WCHAR *str;
++
++    if (!(str = realloc(node->text, (len + wcslen(text) + 1) * sizeof(*str)))) return E_OUTOFMEMORY;
++    wcscpy(str + len, text);
++    node->text = str;
++    return S_OK;
++}
++
++static HRESULT parse_nodes(IXmlReader *reader, struct node *root)
++{
++    struct node *node = root;
++    const WCHAR *str;
++    XmlNodeType type;
++    HRESULT hr;
++
++    while ((hr = IXmlReader_Read(reader, &type)) == S_OK)
++    {
++        switch (type)
++        {
++        case XmlNodeType_Element:
++            if (FAILED(hr = IXmlReader_GetLocalName(reader, &str, NULL))) return hr;
++            if (!(node = add_node(node, str))) return E_OUTOFMEMORY;
++            if (IXmlReader_IsEmptyElement(reader)) node = node->parent;
++            break;
++
++        case XmlNodeType_EndElement:
++            if (node == root) return SCHED_E_MALFORMEDXML;
++            node = node->parent;
++            break;
++
++        case XmlNodeType_Text:
++        case XmlNodeType_CDATA:
++            if (FAILED(hr = IXmlReader_GetValue(reader, &str, NULL))) return hr;
++            if (FAILED(hr = add_text(node, str))) return hr;
++            break;
++
++        default:
++            break;
++        }
++    }
++    if (SUCCEEDED(hr) && node != root) hr = SCHED_E_MALFORMEDXML;
++    return FAILED(hr) ? hr : S_OK;
++}
++
++static HRESULT parse_xml(const WCHAR *xml, struct node **root)
++{
++    SIZE_T size = wcslen(xml) * sizeof(WCHAR);
++    IXmlReader *reader;
++    IStream *stream;
++    HGLOBAL mem;
++    HRESULT hr;
++
++    *root = NULL;
++    if (!(mem = GlobalAlloc(0, size))) return E_OUTOFMEMORY;
++    memcpy(GlobalLock(mem), xml, size);
++    GlobalUnlock(mem);
++    if (FAILED(hr = CreateStreamOnHGlobal(mem, TRUE, &stream)))
++    {
++        GlobalFree(mem);
++        return hr;
++    }
++    if (SUCCEEDED(hr = CreateXmlReader(&IID_IXmlReader, (void **)&reader, NULL)))
++    {
++        if (!(*root = add_node(NULL, L""))) hr = E_OUTOFMEMORY;
++        if (SUCCEEDED(hr)) hr = IXmlReader_SetInput(reader, (IUnknown *)stream);
++        if (SUCCEEDED(hr)) hr = parse_nodes(reader, *root);
++        IXmlReader_Release(reader);
++    }
++    IStream_Release(stream);
++    if (FAILED(hr))
++    {
++        WARN("failed to parse the definition, hr %#lx\n", hr);
++        free_node(*root);
++        *root = NULL;
++        if (hr != E_OUTOFMEMORY) hr = SCHED_E_MALFORMEDXML;
++    }
++    return hr;
++}
++
++static const struct node *get_child(const struct node *node, const WCHAR *name)
++{
++    const struct node *child;
++
++    if (!node) return NULL;
++    LIST_FOR_EACH_ENTRY(child, &node->children, const struct node, entry)
++        if (!wcscmp(child->name, name)) return child;
++    return NULL;
++}
++
++/* without white space around it, NULL if there is none */
++static WCHAR *get_text(const struct node *node, const WCHAR *name)
++{
++    const WCHAR *start, *end;
++    WCHAR *text;
++
++    if (!(node = get_child(node, name)) || !node->text) return NULL;
++    for (start = node->text; iswspace(*start); start++);
++    for (end = start + wcslen(start); end > start && iswspace(end[-1]); end--);
++    if (start == end || !(text = malloc((end - start + 1) * sizeof(*text)))) return NULL;
++    memcpy(text, start, (end - start) * sizeof(*text));
++    text[end - start] = 0;
++    return text;
++}
++
++static BOOL get_bool(const struct node *node, const WCHAR *name, BOOL def)
++{
++    WCHAR *text = get_text(node, name);
++
++    if (!text) return def;
++    if (!wcscmp(text, L"true") || !wcscmp(text, L"1")) def = TRUE;
++    else if (!wcscmp(text, L"false") || !wcscmp(text, L"0")) def = FALSE;
++    else WARN("%s: unexpected value %s\n", debugstr_w(name), debugstr_w(text));
++    free(text);
++    return def;
++}
++
++static UINT get_number(const struct node *node, const WCHAR *name, UINT def)
++{
++    WCHAR *text = get_text(node, name);
++
++    if (!text) return def;
++    def = wcstoul(text, NULL, 10);
++    free(text);
++    return def;
++}
++
++/* P1Y2M3DT4H5M6S; a month has 30 days and a year 365 */
++static BOOL parse_duration(const WCHAR *str, ULONGLONG *duration)
++{
++    ULONGLONG unit, total = 0;
++    BOOL time = FALSE;
++    WCHAR *end;
++    double val;
++
++    if (*str++ != 'P') return FALSE;
++    while (*str)
++    {
++        if (*str == 'T' && !time)
++        {
++            time = TRUE;
++            str++;
++            continue;
++        }
++        val = wcstod(str, &end);
++        if (end == str || val < 0) return FALSE;
++        if (time) unit = *end == 'H' ? HOUR : *end == 'M' ? MINUTE : *end == 'S' ? SECOND : 0;
++        else unit = *end == 'Y' ? 365 * DAY : *end == 'M' ? 30 * DAY : *end == 'W' ? 7 * DAY : *end == 'D' ? DAY : 0;
++        if (!unit || val * unit > 1e18) return FALSE;
++        total += val * unit;
++        str = end + 1;
++    }
++    *duration = total;
++    return TRUE;
++}
++
++static ULONGLONG get_duration(const struct node *node, const WCHAR *name, ULONGLONG def)
++{
++    WCHAR *text = get_text(node, name);
++
++    if (!text) return def;
++    if (!parse_duration(text, &def)) WARN("%s: unexpected value %s\n", debugstr_w(name), debugstr_w(text));
++    free(text);
++    return def;
++}
++
++/* 2026-12-27T08:15:00, with an optional fraction and time zone; without a zone it is local time */
++static BOOL parse_time(const WCHAR *str, ULONGLONG *time)
++{
++    SYSTEMTIME st = { 0 };
++    int len = 0, hours = 0, minutes = 0;
++    FILETIME ft;
++    WCHAR *end;
++
++    if (swscanf(str, L"%4hu-%2hu-%2huT%2hu:%2hu:%2hu%n", &st.wYear, &st.wMonth, &st.wDay,
++                &st.wHour, &st.wMinute, &st.wSecond, &len) < 6)
++        return FALSE;
++    str += len;
++    if (*str == '.')
++    {
++        wcstoul(str + 1, &end, 10);
++        str = end;
++    }
++    if (!SystemTimeToFileTime(&st, &ft)) return FALSE;
++    *time = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
++    if (*str == '+' || *str == '-')
++    {
++        if (swscanf(str + 1, L"%2d:%2d", &hours, &minutes) != 2) return FALSE;
++        if (*str == '+') *time -= hours * HOUR + minutes * MINUTE;
++        else *time += hours * HOUR + minutes * MINUTE;
++    }
++    else if (*str != 'Z') return !*str;
++    *time = utc_to_local(*time);
++    return TRUE;
++}
++
++static ULONGLONG get_time(const struct node *node, const WCHAR *name)
++{
++    WCHAR *text = get_text(node, name);
++    ULONGLONG time = 0;
++
++    if (!text) return 0;
++    if (!parse_time(text, &time))
++    {
++        WARN("%s: unexpected value %s\n", debugstr_w(name), debugstr_w(text));
++        time = 0;
++    }
++    free(text);
++    return time;
++}
++
++static UINT get_names(const struct node *node, const WCHAR * const *names, UINT count)
++{
++    const struct node *child;
++    UINT i, mask = 0;
++
++    if (!node) return 0;
++    LIST_FOR_EACH_ENTRY(child, &node->children, const struct node, entry)
++        for (i = 0; i < count; i++)
++            if (!wcscmp(child->name, names[i])) mask |= 1u << i;
++    return mask;
++}
++
++static UINT get_numbers(const struct node *node, UINT count, BOOL *last)
++{
++    const struct node *child;
++    UINT i, mask = 0;
++
++    if (!node) return 0;
++    LIST_FOR_EACH_ENTRY(child, &node->children, const struct node, entry)
++    {
++        if (!child->text) continue;
++        if (wcsstr(child->text, L"Last")) *last = TRUE;
++        i = wcstoul(child->text, NULL, 10);
++        if (i >= 1 && i <= count) mask |= 1u << (i - 1);
++    }
++    return mask;
++}
++
++/* S_FALSE for something that we don't know */
++static HRESULT parse_trigger(const struct node *node, struct trigger *trigger)
++{
++    static const struct
++    {
++        const WCHAR *name;
++        TASK_TRIGGER_TYPE2 type;
++    }
++    types[] =
++    {
++        { L"EventTrigger",              TASK_TRIGGER_EVENT },
++        { L"TimeTrigger",               TASK_TRIGGER_TIME },
++        { L"CalendarTrigger",           TASK_TRIGGER_DAILY },
++        { L"IdleTrigger",               TASK_TRIGGER_IDLE },
++        { L"RegistrationTrigger",       TASK_TRIGGER_REGISTRATION },
++        { L"BootTrigger",               TASK_TRIGGER_BOOT },
++        { L"LogonTrigger",              TASK_TRIGGER_LOGON },
++        { L"SessionStateChangeTrigger", TASK_TRIGGER_SESSION_STATE_CHANGE },
++    };
++    static const WCHAR * const day_names[] =
++    {
++        L"Sunday", L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday"
++    };
++    static const WCHAR * const month_names[] =
++    {
++        L"January", L"February", L"March", L"April", L"May", L"June",
++        L"July", L"August", L"September", L"October", L"November", L"December"
++    };
++    const struct node *child;
++    UINT i;
++
++    for (i = 0; i < ARRAY_SIZE(types); i++)
++        if (!wcscmp(types[i].name, node->name)) break;
++    if (i == ARRAY_SIZE(types))
++    {
++        FIXME("unknown trigger %s\n", debugstr_w(node->name));
++        return S_FALSE;
++    }
++
++    trigger->type = types[i].type;
++    trigger->enabled = get_bool(node, L"Enabled", TRUE);
++    trigger->start = get_time(node, L"StartBoundary");
++    trigger->end = get_time(node, L"EndBoundary");
++    trigger->limit = get_duration(node, L"ExecutionTimeLimit", 0);
++    trigger->delay = get_duration(node, L"Delay", get_duration(node, L"RandomDelay", 0));
++    trigger->user = get_text(node, L"UserId");
++    if ((child = get_child(node, L"Repetition")))
++    {
++        trigger->interval = get_duration(child, L"Interval", 0);
++        trigger->duration = get_duration(child, L"Duration", 0);
++        trigger->stop_at_end = get_bool(child, L"StopAtDurationEnd", FALSE);
++    }
++
++    trigger->every = 1;
++    if (trigger->type == TASK_TRIGGER_TIME && !trigger->start) return SCHED_E_MISSINGNODE;
++    if (trigger->type != TASK_TRIGGER_DAILY) return S_OK;
++    if (!trigger->start) return SCHED_E_MISSINGNODE;
++    if ((child = get_child(node, L"ScheduleByDay")))
++    {
++        trigger->every = get_number(child, L"DaysInterval", 1);
++    }
++    else if ((child = get_child(node, L"ScheduleByWeek")))
++    {
++        trigger->type = TASK_TRIGGER_WEEKLY;
++        trigger->every = get_number(child, L"WeeksInterval", 1);
++        trigger->days_of_week = get_names(get_child(child, L"DaysOfWeek"), day_names, 7);
++        if (!trigger->days_of_week) return SCHED_E_MISSINGNODE;
++    }
++    else if ((child = get_child(node, L"ScheduleByMonth")))
++    {
++        trigger->type = TASK_TRIGGER_MONTHLY;
++        trigger->days_of_month = get_numbers(get_child(child, L"DaysOfMonth"), 31, &trigger->last);
++        trigger->months = get_names(get_child(child, L"Months"), month_names, 12);
++        if (!trigger->days_of_month && !trigger->last) return SCHED_E_MISSINGNODE;
++    }
++    else if ((child = get_child(node, L"ScheduleByMonthDayOfWeek")))
++    {
++        trigger->type = TASK_TRIGGER_MONTHLYDOW;
++        trigger->weeks_of_month = get_numbers(get_child(child, L"Weeks"), 4, &trigger->last);
++        trigger->days_of_week = get_names(get_child(child, L"DaysOfWeek"), day_names, 7);
++        trigger->months = get_names(get_child(child, L"Months"), month_names, 12);
++        if (!trigger->weeks_of_month && !trigger->last) return SCHED_E_MISSINGNODE;
++        if (!trigger->days_of_week) return SCHED_E_MISSINGNODE;
++    }
++    else return SCHED_E_MISSINGNODE;
++
++    if (!get_child(child, L"Months")) trigger->months = 0xfff;
++    else if (!trigger->months) return SCHED_E_MISSINGNODE;
++    if (!trigger->every) trigger->every = 1;
++    return S_OK;
++}
++
++static BOOL is_service_account(const WCHAR *user)
++{
++    static const WCHAR * const names[] =
++    {
++        L"S-1-5-18", L"S-1-5-19", L"S-1-5-20", L"SYSTEM", L"NT AUTHORITY\\SYSTEM", L"LOCAL SERVICE",
++        L"NT AUTHORITY\\LOCAL SERVICE", L"LOCALSERVICE", L"NT AUTHORITY\\LOCALSERVICE", L"NETWORK SERVICE",
++        L"NT AUTHORITY\\NETWORK SERVICE", L"NETWORKSERVICE", L"NT AUTHORITY\\NETWORKSERVICE",
++    };
++    UINT i;
++
++    for (i = 0; user && i < ARRAY_SIZE(names); i++)
++        if (!wcsicmp(user, names[i])) return TRUE;
++    return FALSE;
++}
++
++static void parse_principal(const struct node *task, struct definition *def)
++{
++    const struct node *node = get_child(get_child(task, L"Principals"), L"Principal");
++    WCHAR *text;
++
++    /* tasks for the user who isn't logged on and those of services have no access to the desktop */
++    def->interactive = TRUE;
++    if ((text = get_text(node, L"LogonType")))
++    {
++        if (!wcscmp(text, L"Password") || !wcscmp(text, L"S4U")) def->interactive = FALSE;
++        free(text);
++    }
++    if ((text = get_text(node, L"UserId")))
++    {
++        if (is_service_account(text)) def->interactive = def->highest = FALSE, def->service = TRUE;
++        free(text);
++    }
++    if ((text = get_text(node, L"RunLevel")))
++    {
++        def->highest = !wcscmp(text, L"HighestAvailable");
++        free(text);
++    }
++}
++
++static void parse_settings(const struct node *task, struct definition *def)
++{
++    static const WCHAR * const policies[] = { L"Parallel", L"Queue", L"IgnoreNew", L"StopExisting" };
++    const struct node *node = get_child(task, L"Settings"), *child;
++    WCHAR *text;
++    UINT i;
++
++    def->enabled = get_bool(node, L"Enabled", TRUE);
++    def->on_demand = get_bool(node, L"AllowStartOnDemand", TRUE);
++    def->start_when_available = get_bool(node, L"StartWhenAvailable", FALSE);
++    def->hard_terminate = get_bool(node, L"AllowHardTerminate", TRUE);
++    def->not_on_batteries = get_bool(node, L"DisallowStartIfOnBatteries", TRUE);
++    def->hidden = get_bool(node, L"Hidden", FALSE);
++    def->only_if_idle = get_bool(node, L"RunOnlyIfIdle", FALSE);
++    def->priority = get_number(node, L"Priority", 7);
++    def->limit = get_duration(node, L"ExecutionTimeLimit", 3 * DAY);
++    def->delete_after = get_duration(node, L"DeleteExpiredTaskAfter", ~(ULONGLONG)0);
++
++    def->policy = TASK_INSTANCES_IGNORE_NEW;
++    if ((text = get_text(node, L"MultipleInstancesPolicy")))
++    {
++        for (i = 0; i < ARRAY_SIZE(policies); i++)
++            if (!wcscmp(text, policies[i])) def->policy = i;
++        free(text);
++    }
++
++    if ((child = get_child(node, L"RestartOnFailure")))
++    {
++        def->restart_count = get_number(child, L"Count", 0);
++        def->restart_interval = get_duration(child, L"Interval", MINUTE);
++    }
++    child = get_child(node, L"IdleSettings");
++    def->idle_duration = get_duration(child, L"Duration", 10 * MINUTE);
++    def->idle_wait = get_duration(child, L"WaitTimeout", HOUR);
++}
++
++static HRESULT parse_actions(const struct node *task, struct definition *def)
++{
++    const struct node *node = get_child(task, L"Actions"), *child;
++    struct action *action;
++
++    if (!node || list_empty(&node->children)) return S_OK;
++    if (!(def->actions = calloc(list_count(&node->children), sizeof(*def->actions)))) return E_OUTOFMEMORY;
++    LIST_FOR_EACH_ENTRY(child, &node->children, const struct node, entry)
++    {
++        action = &def->actions[def->action_count++];
++        if (wcscmp(child->name, L"Exec"))
++        {
++            FIXME("actions of type %s aren't supported\n", debugstr_w(child->name));
++            continue;
++        }
++        action->command = get_text(child, L"Command");
++        action->arguments = get_text(child, L"Arguments");
++        action->directory = get_text(child, L"WorkingDirectory");
++    }
++    return S_OK;
++}
++
++HRESULT parse_definition(const WCHAR *xml, struct definition **ret)
++{
++    const struct node *task, *triggers, *child;
++    struct definition *def;
++    struct node *root;
++    HRESULT hr;
++
++    *ret = NULL;
++    if (FAILED(hr = parse_xml(xml, &root))) return hr;
++    if (!(task = get_child(root, L"Task")))
++    {
++        free_node(root);
++        return SCHED_E_MALFORMEDXML;
++    }
++    if (!(def = calloc(1, sizeof(*def))))
++    {
++        free_node(root);
++        return E_OUTOFMEMORY;
++    }
++
++    def->ref = 1;
++    parse_principal(task, def);
++    parse_settings(task, def);
++    hr = parse_actions(task, def);
++    if (SUCCEEDED(hr) && (triggers = get_child(task, L"Triggers")) && !list_empty(&triggers->children))
++    {
++        if ((def->triggers = calloc(list_count(&triggers->children), sizeof(*def->triggers))))
++        {
++            LIST_FOR_EACH_ENTRY(child, &triggers->children, const struct node, entry)
++            {
++                if (FAILED(hr = parse_trigger(child, &def->triggers[def->trigger_count++]))) break;
++                if (hr == S_FALSE) def->trigger_count--;
++            }
++        }
++        else hr = E_OUTOFMEMORY;
++    }
++    free_node(root);
++    if (FAILED(hr))
++    {
++        WARN("the definition is not valid, hr %#lx\n", hr);
++        release_definition(def);
++        return hr;
++    }
++    *ret = def;
++    return S_OK;
++}
++
++void release_definition(struct definition *def)
++{
++    UINT i;
++
++    if (InterlockedDecrement(&def->ref)) return;
++    for (i = 0; i < def->trigger_count; i++) free(def->triggers[i].user);
++    for (i = 0; i < def->action_count; i++)
++    {
++        free(def->actions[i].command);
++        free(def->actions[i].arguments);
++        free(def->actions[i].directory);
++    }
++    free(def->triggers);
++    free(def->actions);
++    free(def);
++}
++
++/* schedules */
++
++static UINT get_days_in_month(const SYSTEMTIME *st)
++{
++    static const BYTE days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
++
++    if (st->wMonth == 2 && !(st->wYear % 4) && (st->wYear % 100 || !(st->wYear % 400))) return 29;
++    return days[st->wMonth - 1];
++}
++
++/* the days are counted from 1601-01-01, a Monday */
++static BOOL runs_on_day(const struct trigger *trigger, ULONGLONG day)
++{
++    ULONGLONG start_day = trigger->start / DAY, time = day * DAY;
++    FILETIME ft = { (DWORD)time, time >> 32 };
++    SYSTEMTIME st;
++
++    FileTimeToSystemTime(&ft, &st);
++    switch (trigger->type)
++    {
++    case TASK_TRIGGER_DAILY:
++        return !((day - start_day) % trigger->every);
++
++    case TASK_TRIGGER_WEEKLY:
++        return (trigger->days_of_week & (1 << st.wDayOfWeek)) &&
++               !(((day + 1) / 7 - (start_day + 1) / 7) % trigger->every);
++
++    case TASK_TRIGGER_MONTHLY:
++        return (trigger->months & (1 << (st.wMonth - 1))) &&
++               ((trigger->days_of_month & (1u << (st.wDay - 1))) ||
++                (trigger->last && st.wDay == get_days_in_month(&st)));
++
++    case TASK_TRIGGER_MONTHLYDOW:
++        return (trigger->months & (1 << (st.wMonth - 1))) && (trigger->days_of_week & (1 << st.wDayOfWeek)) &&
++               ((trigger->weeks_of_month & (1 << ((st.wDay - 1) / 7))) ||
++                (trigger->last && st.wDay + 7 > get_days_in_month(&st)));
++
++    default:
++        return FALSE;
++    }
++}
++
++BOOL is_calendar_trigger(const struct trigger *trigger)
++{
++    return trigger->type >= TASK_TRIGGER_DAILY && trigger->type <= TASK_TRIGGER_MONTHLYDOW;
++}
++
++/* without the repetitions: the first run after this time, or the last one that isn't after it */
++static BOOL find_run(const struct trigger *trigger, ULONGLONG time, BOOL next, ULONGLONG *run)
++{
++    static const UINT max_days = 9 * 366;  /* there can be eight years between two February 29ths */
++    ULONGLONG day, first_day, time_of_day;
++    UINT i;
++
++    if (!is_calendar_trigger(trigger))
++    {
++        /* one that waits for something to happen has its time from activate_trigger() */
++        *run = trigger->type == TASK_TRIGGER_TIME ? trigger->start : trigger->activated;
++        return *run && (next ? *run > time : *run <= time);
++    }
++
++    first_day = trigger->start / DAY;
++    time_of_day = trigger->start % DAY;
++    if (next)
++    {
++        for (i = 0, day = max(time / DAY, first_day); i < max_days; i++, day++)
++        {
++            *run = day * DAY + time_of_day;
++            if (*run > time && runs_on_day(trigger, day)) return TRUE;
++        }
++    }
++    else
++    {
++        for (i = 0, day = time / DAY; i < max_days && day >= first_day; i++, day--)
++        {
++            *run = day * DAY + time_of_day;
++            if (*run <= time && runs_on_day(trigger, day)) return TRUE;
++            if (!day) break;
++        }
++    }
++    return FALSE;
++}
++
++/* the first time after this one when the trigger starts the task */
++BOOL get_next_run(const struct trigger *trigger, ULONGLONG time, ULONGLONG *run)
++{
++    BOOL found = find_run(trigger, time, TRUE, run);
++    ULONGLONG last, repeated;
++
++    if (trigger->interval && find_run(trigger, time, FALSE, &last))
++    {
++        repeated = last + ((time - last) / trigger->interval + 1) * trigger->interval;
++        if ((!trigger->duration || repeated <= last + trigger->duration) && (!found || repeated < *run))
++        {
++            *run = repeated;
++            found = TRUE;
++        }
++    }
++    return found && (!trigger->end || *run <= trigger->end);
++}
++
++/* the first time after this one when a task that still runs is to be stopped because its repetitions are over */
++BOOL get_next_stop(const struct trigger *trigger, ULONGLONG time, ULONGLONG *stop)
++{
++    ULONGLONG run;
++
++    if (!trigger->stop_at_end || !trigger->interval || !trigger->duration) return FALSE;
++    if (find_run(trigger, time, FALSE, &run) && run + trigger->duration > time)
++    {
++        *stop = run + trigger->duration;
++        return TRUE;
++    }
++    if (!get_next_run(trigger, time, &run)) return FALSE;
++    *stop = run + trigger->duration;
++    return TRUE;
++}
++
++/* something that the trigger waits for has happened */
++void activate_trigger(struct trigger *trigger, ULONGLONG now)
++{
++    if (trigger->start > now || (trigger->end && trigger->end < now)) return;
++    trigger->activated = now + trigger->delay;
++    trigger->checked = trigger->activated - 1;
++}
+diff --git a/dlls/schedsvc/engine.c b/dlls/schedsvc/engine.c
+new file mode 100644
+index 0000000..f5bb8d4
+--- /dev/null
++++ b/dlls/schedsvc/engine.c
+@@ -0,0 +1,1404 @@
++/*
++ * Running the tasks of the scheduler
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "winuser.h"
++#include "objbase.h"
++#include "sddl.h"
++#include "ntsecapi.h"
++#include "userenv.h"
++#include "taskschd.h"
++#include "wine/list.h"
++#include "wine/debug.h"
++
++#include "engine.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(schedsvc);
++
++/*
++ * One thread waits for the next time when something has to happen, and every running instance of a task has a
++ * thread that starts the actions and waits for them. All data is protected by engine_cs, which isn't held while
++ * something is started.
++ *
++ * What the service knows about a task besides its definition is in the registry, where Windows has it too:
++ *   TaskCache\Tree\<path>:  Id, SD
++ *   TaskCache\Tasks\<id>:   Path, DynamicInfo
++ */
++
++#define CACHE_KEY L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache"
++
++/* a run that is late by more than this has been missed */
++#define MISSED_TIME (5 * MINUTE)
++/* a task that missed its time starts when the service has been running that long, as documented */
++#define AVAILABLE_DELAY (10 * MINUTE)
++
++#define MAX_RUN_TIMES 1440
++
++struct dynamic_info
++{
++    DWORD    version;
++    FILETIME created;
++    FILETIME last_run;
++    DWORD    state;
++    DWORD    last_result;
++    FILETIME last_success;
++};
++C_ASSERT(sizeof(struct dynamic_info) == 36);
++
++struct task
++{
++    struct list entry;
++    struct list instances;
++    LONG ref;
++    BOOL deleted;
++    GUID id;
++    struct definition *def;
++    ULONGLONG created, last_run, last_success;  /* local time */
++    DWORD last_result;
++    DWORD missed;
++    ULONGLONG available;                        /* when a missed run has to be made up for, or 0 */
++    ULONGLONG wait_idle;                        /* until when a run waits for the computer to be idle, or 0 */
++    ULONGLONG wait_limit;                       /* time limit of that run */
++    WCHAR path[1];                              /* with a backslash at the start */
++};
++
++struct instance
++{
++    struct list entry;
++    struct task *task;
++    struct definition *def;
++    GUID id;
++    TASK_STATE state;
++    BOOL stopped;
++    HANDLE stop_event, started_event;
++    ULONGLONG limit;
++    UINT action;
++    DWORD pid;
++    DWORD arg_count;
++    WCHAR *args[1];
++};
++
++static struct list tasks = LIST_INIT(tasks);
++static HANDLE wake_event, exit_event;
++static ULONGLONG start_time;
++static DWORD start_ticks;
++
++static CRITICAL_SECTION engine_cs;
++static CRITICAL_SECTION_DEBUG engine_cs_debug =
++{
++    0, 0, &engine_cs,
++    { &engine_cs_debug.ProcessLocksList, &engine_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": engine_cs") }
++};
++static CRITICAL_SECTION engine_cs = { &engine_cs_debug, -1, 0, 0, 0, 0 };
++
++static ULONGLONG get_random(ULONGLONG max)
++{
++    ULONGLONG value;
++
++    if (!max) return 0;
++    if (!RtlGenRandom(&value, sizeof(value))) return 0;
++    return value % (max + 1);
++}
++
++static FILETIME make_filetime(ULONGLONG time)
++{
++    FILETIME ft = { (DWORD)time, time >> 32 };
++    return ft;
++}
++
++static ULONGLONG from_filetime(const FILETIME *ft)
++{
++    return ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
++}
++
++static SYSTEMTIME make_systemtime(ULONGLONG time)
++{
++    FILETIME ft = make_filetime(time);
++    SYSTEMTIME st = { 0 };
++
++    if (time) FileTimeToSystemTime(&ft, &st);
++    return st;
++}
++
++/* "a/b", "\a\b" and "\\a\\b\" are the same */
++static WCHAR *normalize_path(const WCHAR *path)
++{
++    WCHAR *ret, *p;
++
++    if (!(p = ret = malloc((wcslen(path) + 2) * sizeof(*ret)))) return NULL;
++    *p++ = '\\';
++    for (; *path; path++)
++    {
++        if (*path != '\\' && *path != '/') *p++ = *path;
++        else if (p[-1] != '\\') *p++ = '\\';
++    }
++    if (p > ret + 1 && p[-1] == '\\') p--;
++    *p = 0;
++    return ret;
++}
++
++static void release_task(struct task *task)
++{
++    if (InterlockedDecrement(&task->ref)) return;
++    if (task->def) release_definition(task->def);
++    free(task);
++}
++
++static void release_instance(struct instance *inst)
++{
++    UINT i;
++
++    for (i = 0; i < inst->arg_count; i++) free(inst->args[i]);
++    CloseHandle(inst->stop_event);
++    CloseHandle(inst->started_event);
++    release_definition(inst->def);
++    release_task(inst->task);
++    free(inst);
++}
++
++static struct task *find_task(const WCHAR *path)
++{
++    struct task *task;
++    WCHAR *name;
++
++    if (!(name = normalize_path(path))) return NULL;
++    LIST_FOR_EACH_ENTRY(task, &tasks, struct task, entry)
++    {
++        if (wcsicmp(task->path, name)) continue;
++        free(name);
++        return task;
++    }
++    free(name);
++    return NULL;
++}
++
++/* registry */
++
++static HKEY open_cache_key(const WCHAR *type, const WCHAR *name, BOOL create)
++{
++    HKEY key = NULL;
++    WCHAR *path;
++    size_t len;
++
++    len = ARRAY_SIZE(CACHE_KEY) + wcslen(type) + wcslen(name) + 2;
++    if (!(path = malloc(len * sizeof(*path)))) return NULL;
++    swprintf(path, len, L"%s\\%s\\%s", CACHE_KEY, type, name);
++    while (path[wcslen(path) - 1] == '\\') path[wcslen(path) - 1] = 0;
++    if (create)
++    {
++        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL)) key = NULL;
++    }
++    else if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_ALL_ACCESS, &key)) key = NULL;
++    free(path);
++    return key;
++}
++
++static void set_string_value(HKEY key, const WCHAR *name, const WCHAR *value)
++{
++    RegSetValueExW(key, name, 0, REG_SZ, (const BYTE *)value, (wcslen(value) + 1) * sizeof(*value));
++}
++
++static void save_task(const struct task *task)
++{
++    static const DWORD index = 3;
++    struct dynamic_info info = { 3 };
++    WCHAR id[39];
++    HKEY key;
++
++    if (task->deleted) return;
++    StringFromGUID2(&task->id, id, ARRAY_SIZE(id));
++    if ((key = open_cache_key(L"Tree", task->path + 1, TRUE)))
++    {
++        set_string_value(key, L"Id", id);
++        RegSetValueExW(key, L"Index", 0, REG_DWORD, (const BYTE *)&index, sizeof(index));
++        RegCloseKey(key);
++    }
++    if (!(key = open_cache_key(L"Tasks", id, TRUE))) return;
++    info.created = make_filetime(local_to_utc(task->created));
++    if (task->last_run) info.last_run = make_filetime(local_to_utc(task->last_run));
++    if (task->last_success) info.last_success = make_filetime(local_to_utc(task->last_success));
++    info.last_result = task->last_result;
++    set_string_value(key, L"Path", task->path);
++    RegSetValueExW(key, L"DynamicInfo", 0, REG_BINARY, (const BYTE *)&info, sizeof(info));
++    RegSetValueExW(key, L"MissedRuns", 0, REG_DWORD, (const BYTE *)&task->missed, sizeof(task->missed));
++    RegCloseKey(key);
++}
++
++static BOOL load_saved_task(struct task *task)
++{
++    struct dynamic_info info;
++    WCHAR id[39];
++    DWORD size;
++    BOOL ret;
++    HKEY key;
++
++    if (!(key = open_cache_key(L"Tree", task->path + 1, FALSE))) return FALSE;
++    size = sizeof(id);
++    ret = !RegGetValueW(key, NULL, L"Id", RRF_RT_REG_SZ, NULL, id, &size) && !CLSIDFromString(id, &task->id);
++    RegCloseKey(key);
++    if (!ret || !(key = open_cache_key(L"Tasks", id, FALSE))) return FALSE;
++
++    size = sizeof(info);
++    if ((ret = !RegGetValueW(key, NULL, L"DynamicInfo", RRF_RT_REG_BINARY, NULL, &info, &size) &&
++               size == sizeof(info)))
++    {
++        task->created = utc_to_local(from_filetime(&info.created));
++        if (from_filetime(&info.last_run)) task->last_run = utc_to_local(from_filetime(&info.last_run));
++        if (from_filetime(&info.last_success)) task->last_success = utc_to_local(from_filetime(&info.last_success));
++        task->last_result = info.last_result;
++        /* it was still running when the last session ended */
++        if (task->last_result == SCHED_S_TASK_RUNNING) task->last_result = SCHED_S_TASK_TERMINATED;
++        size = sizeof(task->missed);
++        RegGetValueW(key, NULL, L"MissedRuns", RRF_RT_REG_DWORD, NULL, &task->missed, &size);
++    }
++    RegCloseKey(key);
++    return ret;
++}
++
++static void delete_saved_task(const struct task *task)
++{
++    WCHAR id[39];
++    HKEY key;
++
++    StringFromGUID2(&task->id, id, ARRAY_SIZE(id));
++    if ((key = open_cache_key(L"Tasks", L"", FALSE)))
++    {
++        RegDeleteTreeW(key, id);
++        RegCloseKey(key);
++    }
++    if ((key = open_cache_key(L"Tree", L"", FALSE)))
++    {
++        RegDeleteTreeW(key, task->path + 1);
++        RegCloseKey(key);
++    }
++}
++
++/* when the last session was over; there may be runs that we missed since then */
++static ULONGLONG get_last_alive(void)
++{
++    ULONGLONG time = 0;
++    DWORD size = sizeof(time);
++
++    if (RegGetValueW(HKEY_LOCAL_MACHINE, CACHE_KEY, L"LastAlive", RRF_RT_REG_QWORD, NULL, &time, &size)) return 0;
++    return utc_to_local(time);
++}
++
++static void set_last_alive(ULONGLONG now)
++{
++    HKEY key;
++
++    if (!(key = open_cache_key(L"", L"", TRUE))) return;
++    now = local_to_utc(now);
++    RegSetValueExW(key, L"LastAlive", 0, REG_QWORD, (const BYTE *)&now, sizeof(now));
++    RegCloseKey(key);
++}
++
++/* the service can be stopped and started again, but the user logs on only once */
++static BOOL is_new_session(void)
++{
++    DWORD disposition = 0;
++    HKEY key;
++
++    /* this one has to stay */
++    if (!(key = open_cache_key(L"", L"", TRUE))) return FALSE;
++    RegCloseKey(key);
++    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, CACHE_KEY L"\\Session", 0, NULL, REG_OPTION_VOLATILE,
++                        KEY_ALL_ACCESS, NULL, &key, &disposition)) return FALSE;
++    RegCloseKey(key);
++    return disposition == REG_CREATED_NEW_KEY;
++}
++
++/* conditions */
++
++static BOOL is_on_batteries(void)
++{
++    SYSTEM_POWER_STATUS status;
++
++    return GetSystemPowerStatus(&status) && !status.ACLineStatus;
++}
++
++static ULONGLONG get_idle_time(void)
++{
++    LASTINPUTINFO info = { sizeof(info) };
++
++    if (!GetLastInputInfo(&info)) return 0;
++    /* there may have been none since the first program was started */
++    return (ULONGLONG)min(GetTickCount() - info.dwTime, GetTickCount() - start_ticks) * 10000;
++}
++
++/* one of them can be a name of another computer when the prefix was copied */
++static BOOL is_current_user(const WCHAR *user)
++{
++    WCHAR name[256], *sid;
++    DWORD size;
++    char buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
++    HANDLE token;
++    BOOL ret = FALSE;
++
++    if (!user) return TRUE;
++    if (!wcsnicmp(user, L"S-1-", 4))
++    {
++        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return FALSE;
++        if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size) &&
++            ConvertSidToStringSidW(((TOKEN_USER *)buffer)->User.Sid, &sid))
++        {
++            ret = !wcsicmp(user, sid);
++            LocalFree(sid);
++        }
++        CloseHandle(token);
++        return ret;
++    }
++    if (wcschr(user, '\\')) user = wcschr(user, '\\') + 1;
++    size = ARRAY_SIZE(name);
++    return GetUserNameW(name, &size) && !wcsicmp(user, name);
++}
++
++/* running */
++
++static HANDLE get_task_token(const struct definition *def)
++{
++    TOKEN_ELEVATION_TYPE type, wanted;
++    TOKEN_LINKED_TOKEN linked;
++    HANDLE token, ret;
++    DWORD size;
++
++    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &token)) return NULL;
++    wanted = def->highest || def->service ? TokenElevationTypeFull : TokenElevationTypeLimited;
++    if (!GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &size) ||
++        type == TokenElevationTypeDefault || type == wanted) return token;
++    if (!GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &size)) return token;
++    if (DuplicateTokenEx(linked.LinkedToken, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &ret))
++    {
++        CloseHandle(token);
++        token = ret;
++    }
++    CloseHandle(linked.LinkedToken);
++    return token;
++}
++
++/* $(Arg0) and so on are parameters of the run, and environment variables have the values of the task's user */
++static WCHAR *expand_string(const struct instance *inst, HANDLE token, const WCHAR *str)
++{
++    const WCHAR *p, *arg;
++    WCHAR *expanded, *ret, *end;
++    size_t len = 1, pos = 0, args_len = 0;
++    DWORD size = 32768;
++    UINT index;
++
++    if (!str) return NULL;
++    if (!(expanded = malloc(size * sizeof(*expanded)))) return NULL;
++    if (!ExpandEnvironmentStringsForUserW(token, str, expanded, size)) lstrcpynW(expanded, str, size);
++
++    for (index = 0; index < inst->arg_count; index++) args_len += wcslen(inst->args[index]);
++    for (p = expanded; *p; p++) len += *p == '$' ? args_len + 1 : 1;
++    len = min(len, 0x10000);
++    if (!(ret = malloc(len * sizeof(*ret)))) return expanded;
++    for (p = expanded; *p && pos + 1 < len; p++)
++    {
++        if (!wcsncmp(p, L"$(Arg", 5) && iswdigit(p[5]))
++        {
++            index = wcstoul(p + 5, &end, 10);
++            if (*end == ')')
++            {
++                arg = index < inst->arg_count ? inst->args[index] : L"";
++                while (*arg && pos + 1 < len) ret[pos++] = *arg++;
++                p = end;
++                continue;
++            }
++        }
++        ret[pos++] = *p;
++    }
++    ret[pos] = 0;
++    free(expanded);
++    return ret;
++}
++
++static DWORD start_process(const struct instance *inst, HANDLE token, HANDLE job, WCHAR *command,
++                           const WCHAR *directory, PROCESS_INFORMATION *info)
++{
++    static const DWORD priorities[] =
++    {
++        REALTIME_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS,
++        NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
++        BELOW_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IDLE_PRIORITY_CLASS
++    };
++    DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_DEFAULT_ERROR_MODE, error = ERROR_SUCCESS;
++    STARTUPINFOW si = { sizeof(si) };
++    void *env = NULL;
++
++    flags |= inst->def->interactive ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
++    flags |= priorities[min(inst->def->priority, ARRAY_SIZE(priorities) - 1)];
++    if (inst->def->interactive) si.lpDesktop = (WCHAR *)L"WinSta0\\Default";  /* otherwise that of the services */
++    CreateEnvironmentBlock(&env, token, FALSE);
++
++    TRACE("%s: starting %s in %s\n", debugstr_w(inst->task->path), debugstr_w(command), debugstr_w(directory));
++    if (CreateProcessAsUserW(token, NULL, command, NULL, NULL, FALSE, flags, env, directory, &si, info))
++    {
++        if (!AssignProcessToJobObject(job, info->hProcess))
++            WARN("failed to add the process to its job, error %lu\n", GetLastError());
++        ResumeThread(info->hThread);
++        CloseHandle(info->hThread);
++    }
++    else
++    {
++        error = GetLastError();
++        WARN("failed to start %s, error %lu\n", debugstr_w(command), error);
++    }
++    DestroyEnvironmentBlock(env);
++    return error;
++}
++
++static DWORD start_action(const struct instance *inst, const struct action *action, HANDLE job,
++                          PROCESS_INFORMATION *info)
++{
++    static const WCHAR quoted[] = L"\"%s\"%s%s", with_cmd[] = L"cmd.exe /c \"\"%s\"%s%s\"";
++    WCHAR *command, *arguments, *directory, *name, *line, system_dir[MAX_PATH];
++    DWORD error = ERROR_NOT_ENOUGH_MEMORY;
++    HANDLE token;
++    size_t len;
++
++    if (!action->command) return ERROR_NOT_SUPPORTED;
++    if (!(token = get_task_token(inst->def))) return GetLastError();
++    command = expand_string(inst, token, action->command);
++    arguments = expand_string(inst, token, action->arguments);
++    directory = expand_string(inst, token, action->directory);
++    GetSystemDirectoryW(system_dir, ARRAY_SIZE(system_dir));
++
++    /* the quotes are optional */
++    for (name = command; name && *name == '"'; name++);
++    if (name && (len = wcslen(name)) && name[len - 1] == '"') name[len - 1] = 0;
++    len = (name ? wcslen(name) : 0) + (arguments ? wcslen(arguments) : 0) + ARRAY_SIZE(with_cmd);
++    if (name && (line = malloc(len * sizeof(*line))))
++    {
++        swprintf(line, len, quoted, name, arguments ? L" " : L"", arguments ? arguments : L"");
++        error = start_process(inst, token, job, line, directory ? directory : system_dir, info);
++        /* a document, the program for it has to be found */
++        if (error == ERROR_BAD_EXE_FORMAT)
++        {
++            swprintf(line, len, with_cmd, name, arguments ? L" " : L"", arguments ? arguments : L"");
++            error = start_process(inst, token, job, line, directory ? directory : system_dir, info);
++        }
++        free(line);
++    }
++    free(command);
++    free(arguments);
++    free(directory);
++    CloseHandle(token);
++    return error;
++}
++
++static DWORD WINAPI instance_thread(void *arg);
++
++/* engine_cs is held */
++static BOOL start_instance(struct instance *inst)
++{
++    struct task *task = inst->task;
++    HANDLE thread;
++
++    inst->state = TASK_STATE_RUNNING;
++    task->last_run = get_local_time();
++    task->last_result = SCHED_S_TASK_RUNNING;
++    task->missed = 0;
++    if (!(thread = CreateThread(NULL, 0, instance_thread, inst, 0, NULL)))
++    {
++        ERR("failed to create a thread, error %lu\n", GetLastError());
++        task->last_result = HRESULT_FROM_WIN32(GetLastError());
++        list_remove(&inst->entry);
++        release_instance(inst);
++        return FALSE;
++    }
++    CloseHandle(thread);
++    save_task(task);
++    return TRUE;
++}
++
++static void start_queued_instance(struct task *task)
++{
++    struct instance *inst;
++
++    LIST_FOR_EACH_ENTRY(inst, &task->instances, struct instance, entry)
++        if (inst->state == TASK_STATE_RUNNING) return;
++    if (!list_empty(&task->instances)) start_instance(LIST_ENTRY(list_head(&task->instances), struct instance, entry));
++}
++
++/* its thread still has to end the processes; the results are there at once */
++static void stop_instance(struct instance *inst)
++{
++    BOOL running = inst->state == TASK_STATE_RUNNING;
++
++    TRACE("%s: stopping %s\n", debugstr_w(inst->task->path), debugstr_guid(&inst->id));
++    inst->stopped = TRUE;
++    list_remove(&inst->entry);
++    if (running)
++    {
++        inst->task->last_result = SCHED_S_TASK_TERMINATED;
++        save_task(inst->task);
++        SetEvent(inst->stop_event);
++    }
++    else release_instance(inst);
++}
++
++static BOOL stop_instances(struct task *task)
++{
++    struct instance *inst, *next;
++    BOOL ret = FALSE;
++
++    /* the queued ones are behind those that are running */
++    LIST_FOR_EACH_ENTRY_SAFE_REV(inst, next, &task->instances, struct instance, entry)
++    {
++        stop_instance(inst);
++        ret = TRUE;
++    }
++    return ret;
++}
++
++static DWORD run_actions(struct instance *inst, HANDLE job)
++{
++    const struct definition *def = inst->def;
++    DWORD result = 0, error, wait, timeout = INFINITE, tries = 0;
++    ULONGLONG start = GetTickCount64(), elapsed;
++    PROCESS_INFORMATION info;
++    HANDLE handles[2];
++    UINT i = 0;
++
++    if (!def->action_count) SetEvent(inst->started_event);
++    while (i < def->action_count)
++    {
++        inst->action = i;
++        if ((error = start_action(inst, &def->actions[i], job, &info)))
++        {
++            result = HRESULT_FROM_WIN32(error);
++            if (tries++ >= def->restart_count) break;
++            if (WaitForSingleObject(inst->stop_event, min(def->restart_interval / 10000, INFINITE - 1)) != WAIT_TIMEOUT)
++                break;
++            continue;
++        }
++        inst->pid = info.dwProcessId;
++        SetEvent(inst->started_event);
++
++        handles[0] = info.hProcess;
++        handles[1] = inst->stop_event;
++        do
++        {
++            if (inst->limit)
++            {
++                elapsed = GetTickCount64() - start;
++                timeout = elapsed < inst->limit / 10000 ? min(inst->limit / 10000 - elapsed, INFINITE - 1) : 0;
++            }
++            wait = WaitForMultipleObjects(2, handles, FALSE, timeout);
++            if (wait == WAIT_TIMEOUT && !def->hard_terminate)
++            {
++                WARN("%s has exceeded its time limit but must not be terminated\n", debugstr_w(inst->task->path));
++                inst->limit = 0;
++                timeout = INFINITE;
++            }
++        }
++        while (wait == WAIT_TIMEOUT && (!inst->limit || GetTickCount64() - start < inst->limit / 10000));
++
++        if (wait != WAIT_OBJECT_0)
++        {
++            TRACE("%s: terminating process %04lx\n", debugstr_w(inst->task->path), info.dwProcessId);
++            result = SCHED_S_TASK_TERMINATED;
++            TerminateJobObject(job, result);
++            TerminateProcess(info.hProcess, result);
++            CloseHandle(info.hProcess);
++            break;
++        }
++        GetExitCodeProcess(info.hProcess, &result);
++        CloseHandle(info.hProcess);
++        TRACE("%s: process %04lx has returned %#lx\n", debugstr_w(inst->task->path), info.dwProcessId, result);
++        i++;
++        tries = 0;
++    }
++    SetEvent(inst->started_event);
++    return result;
++}
++
++static DWORD WINAPI instance_thread(void *arg)
++{
++    struct instance *inst = arg;
++    struct task *task = inst->task;
++    HANDLE job = CreateJobObjectW(NULL, NULL);
++    DWORD result;
++
++    result = run_actions(inst, job);
++    CloseHandle(job);
++
++    EnterCriticalSection(&engine_cs);
++    if (!inst->stopped)
++    {
++        list_remove(&inst->entry);
++        task->last_result = result;
++        if (!result) task->last_success = get_local_time();
++        save_task(task);
++    }
++    if (!task->deleted) start_queued_instance(task);
++    release_instance(inst);
++    LeaveCriticalSection(&engine_cs);
++    SetEvent(wake_event);
++    return 0;
++}
++
++static struct instance *create_instance(struct task *task, ULONGLONG limit, DWORD n_args, const WCHAR **args)
++{
++    struct instance *inst;
++
++    if (!(inst = calloc(1, offsetof(struct instance, args[n_args + 1])))) return NULL;
++    inst->task = task;
++    InterlockedIncrement(&task->ref);
++    inst->def = task->def;
++    InterlockedIncrement(&task->def->ref);
++    inst->limit = limit;
++    inst->state = TASK_STATE_QUEUED;
++    inst->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
++    inst->started_event = CreateEventW(NULL, TRUE, FALSE, NULL);
++    CoCreateGuid(&inst->id);
++    for (; inst->arg_count < n_args; inst->arg_count++)
++    {
++        if ((inst->args[inst->arg_count] = wcsdup(args[inst->arg_count] ? args[inst->arg_count] : L""))) continue;
++        release_instance(inst);
++        return NULL;
++    }
++    list_add_tail(&task->instances, &inst->entry);
++    return inst;
++}
++
++/* engine_cs is held; gives the id of the new instance or of the one that is running already */
++static HRESULT run_task(struct task *task, ULONGLONG limit, DWORD n_args, const WCHAR **args, GUID *id)
++{
++    struct instance *inst;
++    HRESULT hr;
++
++    if (!list_empty(&task->instances))
++    {
++        switch (task->def->policy)
++        {
++        case TASK_INSTANCES_IGNORE_NEW:
++            TRACE("%s is already running\n", debugstr_w(task->path));
++            if (id) *id = LIST_ENTRY(list_head(&task->instances), struct instance, entry)->id;
++            return S_OK;
++
++        case TASK_INSTANCES_QUEUE:
++            if (!(inst = create_instance(task, limit, n_args, args))) return E_OUTOFMEMORY;
++            if (id) *id = inst->id;
++            return S_OK;
++
++        case TASK_INSTANCES_STOP_EXISTING:
++            stop_instances(task);
++            break;
++
++        case TASK_INSTANCES_PARALLEL:
++            break;
++        }
++    }
++    if (!(inst = create_instance(task, limit, n_args, args))) return E_OUTOFMEMORY;
++    if (id) *id = inst->id;
++    if (start_instance(inst)) return S_OK;
++    hr = task->last_result;
++    return hr;
++}
++
++/* a trigger wants to start the task */
++static void trigger_task(struct task *task, const struct trigger *trigger, ULONGLONG now)
++{
++    ULONGLONG limit = trigger && trigger->limit ? trigger->limit : task->def->limit;
++
++    if (task->def->not_on_batteries && is_on_batteries())
++    {
++        TRACE("%s doesn't start on batteries\n", debugstr_w(task->path));
++        return;
++    }
++    if (task->def->only_if_idle && get_idle_time() < task->def->idle_duration)
++    {
++        TRACE("%s waits until the computer is idle\n", debugstr_w(task->path));
++        task->wait_idle = now + task->def->idle_wait;
++        task->wait_limit = limit;
++        return;
++    }
++    TRACE("%s: starting\n", debugstr_w(task->path));
++    run_task(task, limit, 0, NULL, NULL);
++}
++
++/* schedule */
++
++/* start the task if it's time; gives the time when something has to be done for it next, or 0 */
++static void check_trigger(struct task *task, struct trigger *trigger, ULONGLONG now, ULONGLONG *next)
++{
++    ULONGLONG run, due = 0;
++    UINT count = 0;
++
++    if (!trigger->enabled) return;
++    if (trigger->stop && now >= trigger->stop)
++    {
++        TRACE("%s: the repetitions are over\n", debugstr_w(task->path));
++        trigger->stop = 0;
++        stop_instances(task);
++    }
++    while (get_next_run(trigger, trigger->checked, &run))
++    {
++        if (run + trigger->random > now)
++        {
++            if (!*next || run + trigger->random < *next) *next = run + trigger->random;
++            break;
++        }
++        due = run + trigger->random;
++        trigger->checked = run;
++        if (is_calendar_trigger(trigger) || trigger->type == TASK_TRIGGER_TIME)
++            trigger->random = get_random(trigger->delay);
++        /* we were away for a long time, the exact number isn't worth the effort */
++        if (++count == 10000)
++        {
++            trigger->checked = now;
++            break;
++        }
++    }
++    if (count)
++    {
++        if (now - due <= MISSED_TIME)
++        {
++            task->missed += count - 1;
++            task->available = 0;
++            if (!get_next_stop(trigger, trigger->checked, &trigger->stop)) trigger->stop = 0;
++            trigger_task(task, trigger, now);
++        }
++        else
++        {
++            TRACE("%s has missed %u runs\n", debugstr_w(task->path), count);
++            task->missed += count;
++            if (task->def->start_when_available) task->available = max(now, start_time + AVAILABLE_DELAY);
++            save_task(task);
++        }
++    }
++    if (trigger->stop && (!*next || trigger->stop < *next)) *next = trigger->stop;
++}
++
++/* one with an end that has been over for some time */
++static BOOL is_expired(const struct task *task, ULONGLONG now, ULONGLONG *next)
++{
++    const struct definition *def = task->def;
++    ULONGLONG end = 0;
++    UINT i;
++
++    if (def->delete_after == ~(ULONGLONG)0 || !def->trigger_count || !list_empty(&task->instances)) return FALSE;
++    for (i = 0; i < def->trigger_count; i++)
++    {
++        if (!def->triggers[i].end) return FALSE;
++        end = max(end, def->triggers[i].end);
++    }
++    end += def->delete_after;
++    if (now > end) return TRUE;
++    if (!*next || end < *next) *next = end + 1;
++    return FALSE;
++}
++
++static ULONGLONG check_tasks(ULONGLONG now)
++{
++    BOOL idle_needed = FALSE, idle;
++    struct task *task, *next_task;
++    struct trigger *trigger;
++    ULONGLONG next = 0, idle_time = get_idle_time();
++    UINT i;
++
++    LIST_FOR_EACH_ENTRY_SAFE(task, next_task, &tasks, struct task, entry)
++    {
++        if (is_expired(task, now, &next))
++        {
++            WCHAR *path = wcsdup(task->path);
++
++            TRACE("%s is not needed any more\n", debugstr_w(task->path));
++            engine_delete_task(path);
++            delete_task_file(path);
++            free(path);
++            continue;
++        }
++        if (!task->def->enabled) continue;
++
++        idle = idle_time >= task->def->idle_duration;
++        for (i = 0; i < task->def->trigger_count; i++)
++        {
++            trigger = &task->def->triggers[i];
++            if (trigger->type == TASK_TRIGGER_IDLE && trigger->enabled)
++            {
++                idle_needed = TRUE;
++                /* activated is set as long as it is idle */
++                if (!idle) trigger->activated = 0;
++                else if (!trigger->activated) activate_trigger(trigger, now);
++            }
++            check_trigger(task, trigger, now, &next);
++        }
++        if (task->available)
++        {
++            if (now >= task->available)
++            {
++                task->available = 0;
++                trigger_task(task, NULL, now);
++            }
++            else if (!next || task->available < next) next = task->available;
++        }
++        if (task->wait_idle)
++        {
++            if (idle)
++            {
++                task->wait_idle = 0;
++                run_task(task, task->wait_limit, 0, NULL, NULL);
++            }
++            else if (now >= task->wait_idle) task->wait_idle = 0;
++            else idle_needed = TRUE;
++        }
++    }
++    if (idle_needed && (!next || next > now + MINUTE)) next = now + MINUTE;
++    /* the clock can be changed */
++    if (next > now + HOUR) next = now + HOUR;
++    return next;
++}
++
++static void init_triggers(struct definition *def, ULONGLONG checked)
++{
++    UINT i;
++
++    for (i = 0; i < def->trigger_count; i++)
++    {
++        def->triggers[i].checked = checked;
++        if (is_calendar_trigger(&def->triggers[i]) || def->triggers[i].type == TASK_TRIGGER_TIME)
++            def->triggers[i].random = get_random(def->triggers[i].delay);
++    }
++}
++
++static void activate_triggers(struct definition *def, TASK_TRIGGER_TYPE2 type, ULONGLONG now)
++{
++    UINT i;
++
++    for (i = 0; i < def->trigger_count; i++)
++    {
++        if (def->triggers[i].type != type || !is_current_user(def->triggers[i].user)) continue;
++        activate_trigger(&def->triggers[i], now);
++    }
++}
++
++static struct task *create_task(const WCHAR *path, ULONGLONG now)
++{
++    struct task *task;
++
++    if (!(task = calloc(1, offsetof(struct task, path[wcslen(path) + 1])))) return NULL;
++    wcscpy(task->path, path);
++    task->ref = 1;
++    task->created = now;
++    task->last_result = SCHED_S_TASK_HAS_NOT_RUN;
++    list_init(&task->instances);
++    CoCreateGuid(&task->id);
++    list_add_tail(&tasks, &task->entry);
++    return task;
++}
++
++static void load_task(const WCHAR *file, const WCHAR *path, ULONGLONG last_alive, ULONGLONG now, BOOL new_session)
++{
++    struct definition *def;
++    struct task *task;
++    WCHAR *xml;
++    HRESULT hr;
++
++    if (FAILED(hr = read_xml(file, &xml)))
++    {
++        WARN("failed to read %s, hr %#lx\n", debugstr_w(file), hr);
++        return;
++    }
++    hr = parse_definition(xml, &def);
++    free(xml);
++    if (FAILED(hr))
++    {
++        WARN("%s has no valid definition, hr %#lx\n", debugstr_w(file), hr);
++        return;
++    }
++    if (!(task = create_task(path, now)))
++    {
++        release_definition(def);
++        return;
++    }
++    task->def = def;
++    /* nothing is known about those from before the service could run them */
++    if (!load_saved_task(task)) last_alive = 0;
++    init_triggers(def, last_alive ? max(last_alive, task->last_run) : now);
++    if (new_session)
++    {
++        activate_triggers(def, TASK_TRIGGER_BOOT, now);
++        activate_triggers(def, TASK_TRIGGER_LOGON, now);
++    }
++    save_task(task);
++    TRACE("%s: %u triggers, %u actions, enabled %d\n", debugstr_w(path), def->trigger_count, def->action_count,
++          def->enabled);
++}
++
++static void load_tasks(const WCHAR *folder, ULONGLONG last_alive, ULONGLONG now, BOOL new_session)
++{
++    WCHAR *pattern, *path, *file;
++    WIN32_FIND_DATAW data;
++    HANDLE handle;
++    size_t len;
++
++    len = wcslen(folder) + MAX_PATH + 2;
++    pattern = malloc(len * sizeof(*pattern));
++    if (!pattern) return;
++    swprintf(pattern, len, L"%s\\*", folder);
++    file = get_full_name(pattern, NULL);
++    handle = file ? FindFirstFileW(file, &data) : INVALID_HANDLE_VALUE;
++    free(file);
++    if (handle != INVALID_HANDLE_VALUE)
++    {
++        path = pattern;
++        do
++        {
++            if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..")) continue;
++            swprintf(path, len, L"%s\\%s", folder, data.cFileName);
++            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
++            {
++                load_tasks(path, last_alive, now, new_session);
++            }
++            else if ((file = get_full_name(path, NULL)))
++            {
++                load_task(file, path, last_alive, now, new_session);
++                free(file);
++            }
++        }
++        while (FindNextFileW(handle, &data));
++        FindClose(handle);
++    }
++    free(pattern);
++}
++
++static DWORD WINAPI engine_thread(void *arg)
++{
++    HANDLE handles[3];
++    ULONGLONG now, next, alive = 0;
++    LARGE_INTEGER due;
++
++    handles[0] = exit_event;
++    handles[1] = wake_event;
++    if (!(handles[2] = CreateWaitableTimerW(NULL, FALSE, NULL)))
++    {
++        ERR("failed to create a timer, error %lu\n", GetLastError());
++        return 0;
++    }
++
++    for (;;)
++    {
++        now = get_local_time();
++        EnterCriticalSection(&engine_cs);
++        next = check_tasks(now);
++        LeaveCriticalSection(&engine_cs);
++        if (now > alive + MINUTE || now < alive) set_last_alive((alive = now));
++
++        if (next)
++        {
++            due.QuadPart = local_to_utc(next);
++            SetWaitableTimer(handles[2], &due, 0, NULL, NULL, FALSE);
++        }
++        else CancelWaitableTimer(handles[2]);
++        if (!WaitForMultipleObjects(3, handles, FALSE, INFINITE)) break;
++    }
++
++    set_last_alive(get_local_time());
++    CloseHandle(handles[2]);
++    return 0;
++}
++
++/* the clients can ask for the tasks as soon as this returns */
++HANDLE start_engine(HANDLE done)
++{
++    ULONGLONG last_alive = get_last_alive();
++    BOOL new_session = is_new_session();
++
++    exit_event = done;
++    start_time = get_local_time();
++    start_ticks = GetTickCount();
++    if (!wake_event) wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
++
++    EnterCriticalSection(&engine_cs);
++    if (list_empty(&tasks)) load_tasks(L"", last_alive, start_time, new_session);
++    LeaveCriticalSection(&engine_cs);
++    return CreateThread(NULL, 0, engine_thread, NULL, 0, NULL);
++}
++
++/* for the RPC functions */
++
++static HRESULT not_found_error(const WCHAR *path)
++{
++    WCHAR *file = get_full_name(path, NULL), *p;
++    HRESULT hr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
++
++    if (!file) return E_OUTOFMEMORY;
++    if ((p = wcsrchr(file, '\\'))) *p = 0;
++    if (GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES) hr = HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
++    free(file);
++    return hr;
++}
++
++/* takes the reference to the definition */
++HRESULT engine_register_task(const WCHAR *path, struct definition *def, const WCHAR *sddl, DWORD flags)
++{
++    ULONGLONG now = get_local_time();
++    struct task *task;
++    WCHAR *name;
++
++    EnterCriticalSection(&engine_cs);
++    if ((task = find_task(path)))
++    {
++        release_definition(task->def);
++        task->available = task->wait_idle = 0;
++    }
++    else
++    {
++        task = (name = normalize_path(path)) ? create_task(name, now) : NULL;
++        free(name);
++        if (!task)
++        {
++            LeaveCriticalSection(&engine_cs);
++            release_definition(def);
++            return E_OUTOFMEMORY;
++        }
++    }
++    task->def = def;
++    init_triggers(def, now);
++    if (!(flags & TASK_IGNORE_REGISTRATION_TRIGGERS)) activate_triggers(def, TASK_TRIGGER_REGISTRATION, now);
++    save_task(task);
++    if (sddl) engine_set_security(task->path, sddl);
++    LeaveCriticalSection(&engine_cs);
++    SetEvent(wake_event);
++    return S_OK;
++}
++
++void engine_delete_task(const WCHAR *path)
++{
++    struct instance *inst, *next;
++    struct task *task;
++
++    EnterCriticalSection(&engine_cs);
++    if ((task = find_task(path)))
++    {
++        /* what runs already isn't stopped */
++        LIST_FOR_EACH_ENTRY_SAFE(inst, next, &task->instances, struct instance, entry)
++            if (inst->state != TASK_STATE_RUNNING) stop_instance(inst);
++        delete_saved_task(task);
++        task->deleted = TRUE;
++        list_remove(&task->entry);
++        /* the instances have their own list then */
++        if (list_empty(&task->instances)) release_task(task);
++        else
++        {
++            LIST_FOR_EACH_ENTRY_SAFE(inst, next, &task->instances, struct instance, entry)
++            {
++                list_remove(&inst->entry);
++                list_init(&inst->entry);
++            }
++            release_task(task);
++        }
++    }
++    LeaveCriticalSection(&engine_cs);
++}
++
++HRESULT engine_run_task(const WCHAR *path, DWORD n_args, const WCHAR **args, DWORD flags, GUID *guid)
++{
++    struct task *task;
++    HRESULT hr;
++
++    memset(guid, 0, sizeof(*guid));
++    EnterCriticalSection(&engine_cs);
++    if (!(task = find_task(path))) hr = not_found_error(path);
++    else if (!task->def->on_demand) hr = SCHED_E_START_ON_DEMAND;
++    else if (!task->def->enabled) hr = SCHED_E_TASK_DISABLED;
++    else if (!(flags & TASK_RUN_IGNORE_CONSTRAINTS) &&
++             ((task->def->not_on_batteries && is_on_batteries()) ||
++              (task->def->only_if_idle && get_idle_time() < task->def->idle_duration)))
++    {
++        TRACE("the conditions of %s aren't met\n", debugstr_w(path));
++        hr = S_OK;
++    }
++    else hr = run_task(task, task->def->limit, n_args, args, guid);
++    LeaveCriticalSection(&engine_cs);
++    return hr;
++}
++
++HRESULT engine_stop_task(const WCHAR *path)
++{
++    struct task *task;
++    HRESULT hr;
++
++    EnterCriticalSection(&engine_cs);
++    if (!(task = find_task(path))) hr = not_found_error(path);
++    else hr = stop_instances(task) ? S_OK : S_FALSE;
++    LeaveCriticalSection(&engine_cs);
++    return hr;
++}
++
++static struct instance *find_instance(const GUID *guid)
++{
++    struct instance *inst;
++    struct task *task;
++
++    LIST_FOR_EACH_ENTRY(task, &tasks, struct task, entry)
++        LIST_FOR_EACH_ENTRY(inst, &task->instances, struct instance, entry)
++            if (IsEqualGUID(&inst->id, guid)) return inst;
++    return NULL;
++}
++
++HRESULT engine_stop_instance(const GUID *guid)
++{
++    struct instance *inst;
++    struct task *task;
++
++    EnterCriticalSection(&engine_cs);
++    if ((inst = find_instance(guid)))
++    {
++        task = inst->task;
++        stop_instance(inst);
++        start_queued_instance(task);
++    }
++    LeaveCriticalSection(&engine_cs);
++    return inst ? S_OK : SCHED_E_TASK_NOT_RUNNING;
++}
++
++HRESULT engine_get_instances(const WCHAR *path, BOOL hidden, DWORD *count, GUID **guids)
++{
++    struct task *task, *wanted = NULL;
++    struct instance *inst;
++    HRESULT hr = S_OK;
++    UINT total = 0;
++
++    *count = 0;
++    *guids = NULL;
++    EnterCriticalSection(&engine_cs);
++    if (path && !(wanted = find_task(path))) hr = not_found_error(path);
++    else
++    {
++        LIST_FOR_EACH_ENTRY(task, &tasks, struct task, entry) total += list_count(&task->instances);
++        if (total && !(*guids = malloc(total * sizeof(**guids)))) hr = E_OUTOFMEMORY;
++        else
++        {
++            LIST_FOR_EACH_ENTRY(task, &tasks, struct task, entry)
++            {
++                if ((path && task != wanted) || (task->def->hidden && !hidden)) continue;
++                LIST_FOR_EACH_ENTRY(inst, &task->instances, struct instance, entry)
++                    (*guids)[(*count)++] = inst->id;
++            }
++        }
++    }
++    LeaveCriticalSection(&engine_cs);
++    return hr;
++}
++
++HRESULT engine_get_instance_info(const GUID *guid, WCHAR **path, DWORD *state, WCHAR **action, DWORD *pid)
++{
++    struct instance *inst;
++    HANDLE started = NULL;
++
++    /* it should have a process */
++    EnterCriticalSection(&engine_cs);
++    if ((inst = find_instance(guid)) && inst->state == TASK_STATE_RUNNING && !inst->pid)
++        DuplicateHandle(GetCurrentProcess(), inst->started_event, GetCurrentProcess(), &started, SYNCHRONIZE, FALSE, 0);
++    LeaveCriticalSection(&engine_cs);
++    if (started)
++    {
++        WaitForSingleObject(started, 5000);
++        CloseHandle(started);
++    }
++
++    EnterCriticalSection(&engine_cs);
++    if ((inst = find_instance(guid)))
++    {
++        *path = wcsdup(inst->task->path);
++        *state = inst->state;
++        *pid = inst->pid;
++        if (inst->state == TASK_STATE_RUNNING && inst->action < inst->def->action_count &&
++            inst->def->actions[inst->action].command)
++            *action = wcsdup(inst->def->actions[inst->action].command);
++    }
++    LeaveCriticalSection(&engine_cs);
++    return inst ? S_OK : SCHED_E_TASK_NOT_RUNNING;
++}
++
++HRESULT engine_get_task_info(const WCHAR *path, BOOL *enabled, BOOL *hidden, DWORD *state)
++{
++    struct instance *inst;
++    struct task *task;
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection(&engine_cs);
++    if ((task = find_task(path)))
++    {
++        *enabled = task->def->enabled;
++        *hidden = task->def->hidden;
++        *state = *enabled ? TASK_STATE_READY : TASK_STATE_DISABLED;
++        LIST_FOR_EACH_ENTRY(inst, &task->instances, struct instance, entry)
++        {
++            *state = inst->state;
++            if (inst->state == TASK_STATE_RUNNING) break;
++        }
++    }
++    else hr = not_found_error(path);
++    LeaveCriticalSection(&engine_cs);
++    return hr;
++}
++
++HRESULT engine_get_last_run(const WCHAR *path, SYSTEMTIME *time, DWORD *result)
++{
++    struct task *task;
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection(&engine_cs);
++    if ((task = find_task(path)))
++    {
++        *time = make_systemtime(task->last_run);
++        *result = task->last_result;
++        if (!task->last_run) hr = SCHED_S_TASK_HAS_NOT_RUN;
++    }
++    else hr = not_found_error(path);
++    LeaveCriticalSection(&engine_cs);
++    return hr;
++}
++
++HRESULT engine_get_missed_runs(const WCHAR *path, DWORD *count)
++{
++    struct task *task;
++
++    EnterCriticalSection(&engine_cs);
++    task = find_task(path);
++    *count = task ? task->missed : 0;
++    LeaveCriticalSection(&engine_cs);
++    return S_OK;
++}
++
++HRESULT engine_get_run_times(const WCHAR *path, const SYSTEMTIME *start, const SYSTEMTIME *end, DWORD requested,
++                             DWORD *count, SYSTEMTIME **times)
++{
++    ULONGLONG time = 0, last = ~(ULONGLONG)0, run, next;
++    BOOL scheduled = FALSE;
++    struct task *task;
++    HRESULT hr;
++    FILETIME ft;
++    UINT i;
++
++    *count = 0;
++    *times = NULL;
++    if (start && SystemTimeToFileTime(start, &ft) && (time = from_filetime(&ft))) time--;
++    if (end && SystemTimeToFileTime(end, &ft)) last = from_filetime(&ft);
++    requested = min(requested, MAX_RUN_TIMES);
++
++    EnterCriticalSection(&engine_cs);
++    if (!(task = find_task(path))) hr = not_found_error(path);
++    else if (requested && !(*times = malloc(requested * sizeof(**times)))) hr = E_OUTOFMEMORY;
++    else
++    {
++        for (;;)
++        {
++            next = 0;
++            for (i = 0; i < task->def->trigger_count; i++)
++            {
++                const struct trigger *trigger = &task->def->triggers[i];
++
++                if (!is_calendar_trigger(trigger) && trigger->type != TASK_TRIGGER_TIME) continue;
++                scheduled = TRUE;
++                if (!trigger->enabled || !get_next_run(trigger, time, &run)) continue;
++                if (!next || run < next) next = run;
++            }
++            if (!next || next > last)
++            {
++                hr = !scheduled ? SCHED_S_TASK_NOT_SCHEDULED : *count ? S_OK : SCHED_S_TASK_NO_MORE_RUNS;
++                break;
++            }
++            if (*count == requested)
++            {
++                hr = S_FALSE;
++                break;
++            }
++            (*times)[(*count)++] = make_systemtime(next);
++            time = next;
++        }
++        if (!*count)
++        {
++            free(*times);
++            *times = NULL;
++        }
++    }
++    LeaveCriticalSection(&engine_cs);
++    return hr;
++}
++
++/* they are only stored: everything belongs to the same user */
++HRESULT engine_set_security(const WCHAR *path, const WCHAR *sddl)
++{
++    SECURITY_DESCRIPTOR *sd;
++    WCHAR *name;
++    ULONG size;
++    HKEY key;
++    LONG err = ERROR_OUTOFMEMORY;
++
++    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, (void **)&sd, &size))
++        return HRESULT_FROM_WIN32(GetLastError());
++    if ((name = normalize_path(path)) && (key = open_cache_key(L"Tree", name + 1, TRUE)))
++    {
++        err = RegSetValueExW(key, L"SD", 0, REG_BINARY, (const BYTE *)sd, size);
++        RegCloseKey(key);
++    }
++    free(name);
++    LocalFree(sd);
++    return HRESULT_FROM_WIN32(err);
++}
++
++HRESULT engine_get_security(const WCHAR *path, DWORD info, WCHAR **sddl)
++{
++    SECURITY_DESCRIPTOR *sd = NULL, *def = NULL;
++    HRESULT hr = S_OK;
++    DWORD size = 0;
++    WCHAR *name, *str;
++    HKEY key;
++
++    *sddl = NULL;
++    if (!(name = normalize_path(path))) return E_OUTOFMEMORY;
++    if ((key = open_cache_key(L"Tree", name + 1, FALSE)))
++    {
++        if (!RegGetValueW(key, NULL, L"SD", RRF_RT_REG_BINARY, NULL, NULL, &size) && (sd = malloc(size)) &&
++            RegGetValueW(key, NULL, L"SD", RRF_RT_REG_BINARY, NULL, sd, &size))
++        {
++            free(sd);
++            sd = NULL;
++        }
++        RegCloseKey(key);
++    }
++    free(name);
++    if (!sd && !ConvertStringSecurityDescriptorToSecurityDescriptorW(
++            L"O:BAG:SYD:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;AU)", SDDL_REVISION_1, (void **)&def, NULL))
++        return HRESULT_FROM_WIN32(GetLastError());
++
++    if (ConvertSecurityDescriptorToStringSecurityDescriptorW(sd ? sd : def, SDDL_REVISION_1, info, &str, NULL))
++    {
++        if (!(*sddl = wcsdup(str))) hr = E_OUTOFMEMORY;
++        LocalFree(str);
++    }
++    else hr = HRESULT_FROM_WIN32(GetLastError());
++    free(sd);
++    LocalFree(def);
++    return hr;
++}
+diff --git a/dlls/schedsvc/engine.h b/dlls/schedsvc/engine.h
+new file mode 100644
+index 0000000..bde1c17
+--- /dev/null
++++ b/dlls/schedsvc/engine.h
+@@ -0,0 +1,117 @@
++/*
++ * Tasks that the scheduler runs
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_SCHEDSVC_ENGINE_H__
++#define __WINE_SCHEDSVC_ENGINE_H__
++
++/* definition.c */
++
++#define SECOND ((ULONGLONG)10000000)
++#define MINUTE (60 * SECOND)
++#define HOUR   (60 * MINUTE)
++#define DAY    (24 * HOUR)
++
++struct trigger
++{
++    TASK_TRIGGER_TYPE2 type;
++    BOOL enabled;
++    ULONGLONG start, end;       /* 0 when there is none */
++    ULONGLONG limit;            /* for the run time, 0 when there is none */
++    ULONGLONG delay;            /* a random one for those with a schedule */
++    ULONGLONG interval;         /* repetitions, 0 when there are none */
++    ULONGLONG duration;         /* 0 for ever */
++    BOOL stop_at_end;
++    WCHAR *user;
++    /* schedule */
++    UINT every;                 /* n days or weeks */
++    UINT days_of_week;          /* bit 0 is Sunday */
++    UINT days_of_month;         /* bit 0 is the first one, the same for the next ones */
++    UINT weeks_of_month;
++    UINT months;
++    BOOL last;                  /* the last day or week of the month */
++    /* state, see engine.c */
++    ULONGLONG activated;        /* when something happened that the trigger waits for */
++    ULONGLONG checked;          /* the runs until this time have been handled */
++    ULONGLONG random;           /* delay of the next run */
++    ULONGLONG stop;             /* when the instances have to be stopped, or 0 */
++};
++
++struct action
++{
++    WCHAR *command;             /* NULL when it's something that isn't supported */
++    WCHAR *arguments;
++    WCHAR *directory;
++};
++
++struct definition
++{
++    LONG ref;
++    struct trigger *triggers;
++    UINT trigger_count;
++    struct action *actions;
++    UINT action_count;
++    /* principal */
++    BOOL interactive, highest, service;
++    /* settings */
++    BOOL enabled, on_demand, start_when_available, hard_terminate, not_on_batteries, hidden, only_if_idle;
++    TASK_INSTANCES_POLICY policy;
++    UINT priority;
++    ULONGLONG limit;            /* 0 when there is none */
++    ULONGLONG delete_after;     /* ~0 for never */
++    UINT restart_count;
++    ULONGLONG restart_interval;
++    ULONGLONG idle_duration, idle_wait;
++};
++
++HRESULT parse_definition(const WCHAR *xml, struct definition **ret);
++void release_definition(struct definition *def);
++ULONGLONG get_local_time(void);
++ULONGLONG utc_to_local(ULONGLONG time);
++ULONGLONG local_to_utc(ULONGLONG time);
++BOOL is_calendar_trigger(const struct trigger *trigger);
++BOOL get_next_run(const struct trigger *trigger, ULONGLONG time, ULONGLONG *run);
++BOOL get_next_stop(const struct trigger *trigger, ULONGLONG time, ULONGLONG *stop);
++void activate_trigger(struct trigger *trigger, ULONGLONG now);
++
++/* engine.c */
++
++HANDLE start_engine(HANDLE done);
++HRESULT engine_register_task(const WCHAR *path, struct definition *def, const WCHAR *sddl, DWORD flags);
++void engine_delete_task(const WCHAR *path);
++HRESULT engine_run_task(const WCHAR *path, DWORD n_args, const WCHAR **args, DWORD flags, GUID *guid);
++HRESULT engine_stop_task(const WCHAR *path);
++HRESULT engine_stop_instance(const GUID *guid);
++HRESULT engine_get_instances(const WCHAR *path, BOOL hidden, DWORD *count, GUID **guids);
++HRESULT engine_get_instance_info(const GUID *guid, WCHAR **path, DWORD *state, WCHAR **action, DWORD *pid);
++HRESULT engine_get_task_info(const WCHAR *path, BOOL *enabled, BOOL *hidden, DWORD *state);
++HRESULT engine_get_last_run(const WCHAR *path, SYSTEMTIME *time, DWORD *result);
++HRESULT engine_get_missed_runs(const WCHAR *path, DWORD *count);
++HRESULT engine_get_run_times(const WCHAR *path, const SYSTEMTIME *start, const SYSTEMTIME *end, DWORD requested,
++                             DWORD *count, SYSTEMTIME **times);
++HRESULT engine_set_security(const WCHAR *path, const WCHAR *sddl);
++HRESULT engine_get_security(const WCHAR *path, DWORD info, WCHAR **sddl);
++
++/* schedsvc.c */
++
++WCHAR *get_full_name(const WCHAR *path, WCHAR **relative_path);
++HRESULT read_xml(const WCHAR *name, WCHAR **xml);
++HRESULT delete_task_file(const WCHAR *path);
++
++#endif /* __WINE_SCHEDSVC_ENGINE_H__ */
+diff --git a/dlls/schedsvc/schedsvc.c b/dlls/schedsvc/schedsvc.c
+index 784fc5d..ebb7900 100644
+--- a/dlls/schedsvc/schedsvc.c
++++ b/dlls/schedsvc/schedsvc.c
+@@ -31,16 +31,12 @@
+ #include "wine/debug.h"
+ 
+ #include "schedsvc_private.h"
++#include "engine.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(schedsvc);
+ 
+ static const char bom_utf8[] = { 0xef,0xbb,0xbf };
+ 
+-struct task_info
+-{
+-    BOOL enabled;
+-};
+-
+ HRESULT __cdecl SchRpcHighestVersion(DWORD *version)
+ {
+     TRACE("%p\n", version);
+@@ -49,7 +45,7 @@ HRESULT __cdecl SchRpcHighestVersion(DWORD *version)
+     return S_OK;
+ }
+ 
+-static WCHAR *get_full_name(const WCHAR *path, WCHAR **relative_path)
++WCHAR *get_full_name(const WCHAR *path, WCHAR **relative_path)
+ {
+     static const WCHAR tasksW[] = { '\\','t','a','s','k','s','\\',0 };
+     WCHAR *target;
+@@ -166,17 +162,72 @@ static HRESULT write_xml_utf8(const WCHAR *name, DWORD disposition, const WCHAR
+             hr = HRESULT_FROM_WIN32(GetLastError());
+     }
+ 
++    /* the old definition may have been longer */
++    SetEndOfFile(hfile);
++
+ failed:
+     free(xml);
+     CloseHandle(hfile);
+     return hr;
+ }
+ 
++/* the state is a part of the definition; the server is the only one who changes only that */
++static WCHAR *set_enabled_in_xml(const WCHAR *xml, BOOL enabled)
++{
++    const WCHAR *value = enabled ? L"true" : L"false", *start, *end, *settings_end, *prefix = L"", *suffix = L"";
++    WCHAR *ret;
++    size_t len;
++
++    /* find the text between start and end that has to be replaced */
++    if ((start = wcsstr(xml, L"<Settings")) && (end = wcschr(start, '>')))
++    {
++        if (end[-1] == '/')
++        {
++            end++;
++            prefix = L"<Settings><Enabled>";
++            suffix = L"</Enabled></Settings>";
++        }
++        else
++        {
++            start = ++end;
++            settings_end = wcsstr(start, L"</Settings");
++            prefix = L"<Enabled>";
++            suffix = L"</Enabled>";
++            for (;;)
++            {
++                if (!(end = wcsstr(end, L"<Enabled")) || (settings_end && end > settings_end))
++                {
++                    end = start;
++                    break;
++                }
++                start = end;
++                if (!(end = wcschr(start, '>'))) return NULL;
++                if (end++[-1] == '/') break;
++                if ((end = wcsstr(end, L"</Enabled")) && (end = wcschr(end, '>'))) end++;
++                else return NULL;
++                break;
++            }
++        }
++    }
++    else
++    {
++        if (!(start = end = wcsstr(xml, L"</Task>"))) return NULL;
++        prefix = L"<Settings><Enabled>";
++        suffix = L"</Enabled></Settings>";
++    }
++
++    len = wcslen(xml) + wcslen(prefix) + wcslen(value) + wcslen(suffix) + 1;
++    if (!(ret = malloc(len * sizeof(*ret)))) return NULL;
++    swprintf(ret, len, L"%.*s%s%s%s%s", (int)(start - xml), xml, prefix, value, suffix, end);
++    return ret;
++}
++
+ HRESULT __cdecl SchRpcRegisterTask(const WCHAR *path, const WCHAR *xml, DWORD flags, const WCHAR *sddl,
+                                    DWORD task_logon_type, DWORD n_creds, const TASK_USER_CRED *creds,
+                                    WCHAR **actual_path, TASK_XML_ERROR_INFO **xml_error_info)
+ {
+-    WCHAR *full_name, *relative_path;
++    WCHAR *full_name, *relative_path, *changed = NULL;
++    struct definition *def;
+     DWORD disposition;
+     HRESULT hr;
+ 
+@@ -186,13 +237,27 @@ HRESULT __cdecl SchRpcRegisterTask(const WCHAR *path, const WCHAR *xml, DWORD fl
+     *actual_path = NULL;
+     *xml_error_info = NULL;
+ 
+-    /* FIXME: assume that validation is performed on the client side */
+-    if (flags & TASK_VALIDATE_ONLY) return S_OK;
++    if (flags & TASK_DISABLE)
++    {
++        if (!(changed = set_enabled_in_xml(xml, FALSE))) return SCHED_E_MALFORMEDXML;
++        xml = changed;
++    }
++    hr = parse_definition(xml, &def);
++    if (FAILED(hr) || (flags & TASK_VALIDATE_ONLY))
++    {
++        if (SUCCEEDED(hr)) release_definition(def);
++        free(changed);
++        return hr;
++    }
+ 
+     if (path)
+     {
+         full_name = get_full_name(path, &relative_path);
+-        if (!full_name) return E_OUTOFMEMORY;
++        if (!full_name)
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
+ 
+         if (wcschr(path, '\\') || wcschr(path, '/'))
+         {
+@@ -200,11 +265,7 @@ HRESULT __cdecl SchRpcRegisterTask(const WCHAR *path, const WCHAR *xml, DWORD fl
+             if (!p) p = wcsrchr(full_name, '\\');
+             *p = 0;
+             hr = create_directory(full_name);
+-            if (hr != S_OK && hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+-            {
+-                free(full_name);
+-                return hr;
+-            }
++            if (hr != S_OK && hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) goto done;
+             *p = '\\';
+         }
+     }
+@@ -217,7 +278,11 @@ HRESULT __cdecl SchRpcRegisterTask(const WCHAR *path, const WCHAR *xml, DWORD fl
+         StringFromGUID2(&iid, uuid_str, 39);
+ 
+         full_name = get_full_name(uuid_str, &relative_path);
+-        if (!full_name) return E_OUTOFMEMORY;
++        if (!full_name)
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
+         /* skip leading '\' */
+         relative_path++;
+     }
+@@ -243,9 +308,14 @@ HRESULT __cdecl SchRpcRegisterTask(const WCHAR *path, const WCHAR *xml, DWORD fl
+     {
+         *actual_path = wcsdup(relative_path);
+         schedsvc_auto_start();
++        hr = engine_register_task(relative_path, def, sddl, flags);
++        def = NULL;
+     }
+ 
++done:
++    if (def) release_definition(def);
+     free(full_name);
++    free(changed);
+     return hr;
+ }
+ 
+@@ -267,7 +337,7 @@ static int detect_encoding(const void *buffer, DWORD size)
+     }
+ }
+ 
+-static HRESULT read_xml(const WCHAR *name, WCHAR **xml)
++HRESULT read_xml(const WCHAR *name, WCHAR **xml)
+ {
+     char *src, *buff;
+     HANDLE hfile;
+@@ -320,212 +390,6 @@ static HRESULT read_xml(const WCHAR *name, WCHAR **xml)
+     return hr;
+ }
+ 
+-static HRESULT read_text_value(IXmlReader *reader, WCHAR **value)
+-{
+-    HRESULT hr;
+-    XmlNodeType type;
+-
+-    while (IXmlReader_Read(reader, &type) == S_OK)
+-    {
+-        switch (type)
+-        {
+-            case XmlNodeType_Text:
+-                if (FAILED(hr = IXmlReader_GetValue(reader, (const WCHAR **)value, NULL)))
+-                    return hr;
+-                TRACE("%s\n", debugstr_w(*value));
+-                return S_OK;
+-
+-            case XmlNodeType_Whitespace:
+-            case XmlNodeType_Comment:
+-                break;
+-
+-            default:
+-                FIXME("unexpected node type %d\n", type);
+-                return E_FAIL;
+-        }
+-    }
+-
+-    return E_FAIL;
+-}
+-
+-static HRESULT read_variantbool_value(IXmlReader *reader, VARIANT_BOOL *vbool)
+-{
+-    WCHAR *value;
+-    HRESULT hr;
+-
+-    *vbool = VARIANT_FALSE;
+-
+-    if (FAILED(hr = read_text_value(reader, &value)))
+-        return hr;
+-
+-    if (!wcscmp(value, L"true"))
+-    {
+-        *vbool = VARIANT_TRUE;
+-    }
+-    else if (wcscmp(value, L"false"))
+-    {
+-        WARN("unexpected bool value %s\n", debugstr_w(value));
+-        return SCHED_E_INVALIDVALUE;
+-    }
+-
+-    return S_OK;
+-}
+-
+-static HRESULT read_task_settings(IXmlReader *reader, struct task_info *info)
+-{
+-    VARIANT_BOOL bool_val;
+-    const WCHAR *name;
+-    XmlNodeType type;
+-    HRESULT hr;
+-
+-    if (IXmlReader_IsEmptyElement(reader))
+-    {
+-        TRACE("Settings is empty.\n");
+-        return S_OK;
+-    }
+-
+-    while (IXmlReader_Read(reader, &type) == S_OK)
+-    {
+-        switch (type)
+-        {
+-            case XmlNodeType_EndElement:
+-                hr = IXmlReader_GetLocalName(reader, &name, NULL);
+-                if (hr != S_OK) return hr;
+-
+-                TRACE("/%s\n", debugstr_w(name));
+-
+-                if (!wcscmp(name, L"Settings"))
+-                    return S_OK;
+-
+-                break;
+-
+-            case XmlNodeType_Element:
+-                hr = IXmlReader_GetLocalName(reader, &name, NULL);
+-                if (hr != S_OK) return hr;
+-
+-                TRACE("Element: %s\n", debugstr_w(name));
+-
+-                if (!wcscmp(name, L"Enabled"))
+-                {
+-                    if (FAILED(hr = read_variantbool_value(reader, &bool_val)))
+-                        return hr;
+-                    info->enabled = !!bool_val;
+-                }
+-                break;
+-            default:
+-                break;
+-        }
+-    }
+-
+-    WARN("Settings was not terminated\n");
+-    return SCHED_E_MALFORMEDXML;
+-}
+-
+-static HRESULT read_task_info(IXmlReader *reader, struct task_info *info)
+-{
+-    const WCHAR *name;
+-    XmlNodeType type;
+-    HRESULT hr;
+-
+-    if (IXmlReader_IsEmptyElement(reader))
+-    {
+-        TRACE("Task is empty\n");
+-        return S_OK;
+-    }
+-    while (IXmlReader_Read(reader, &type) == S_OK)
+-    {
+-        switch (type)
+-        {
+-            case XmlNodeType_EndElement:
+-                if (FAILED(hr = IXmlReader_GetLocalName(reader, &name, NULL)))
+-                    return hr;
+-
+-                if (!wcscmp(name, L"Task"))
+-                    return S_OK;
+-                break;
+-
+-            case XmlNodeType_Element:
+-                if (FAILED(hr = IXmlReader_GetLocalName(reader, &name, NULL)))
+-                    return hr;
+-
+-                TRACE("Element: %s\n", debugstr_w(name));
+-
+-                if (!wcscmp(name, L"Settings"))
+-                {
+-                    if (FAILED(hr = read_task_settings(reader, info)))
+-                        return hr;
+-                }
+-                break;
+-
+-            default:
+-                break;
+-        }
+-    }
+-
+-    WARN("Task was not terminated\n");
+-    return SCHED_E_MALFORMEDXML;
+-
+-}
+-
+-static HRESULT read_task_info_from_xml(const WCHAR *xml, struct task_info *info)
+-{
+-    IXmlReader *reader;
+-    const WCHAR *name;
+-    XmlNodeType type;
+-    IStream *stream;
+-    HGLOBAL hmem;
+-    HRESULT hr;
+-    void *buf;
+-
+-    memset(info, 0, sizeof(*info));
+-
+-    if (!(hmem = GlobalAlloc(0, wcslen(xml) * sizeof(WCHAR))))
+-        return E_OUTOFMEMORY;
+-
+-    buf = GlobalLock(hmem);
+-    memcpy(buf, xml, lstrlenW(xml) * sizeof(WCHAR));
+-    GlobalUnlock(hmem);
+-
+-    if (FAILED(hr = CreateStreamOnHGlobal(hmem, TRUE, &stream)))
+-    {
+-        GlobalFree(hmem);
+-        return hr;
+-    }
+-
+-    if (FAILED(hr = CreateXmlReader(&IID_IXmlReader, (void **)&reader, NULL)))
+-    {
+-        IStream_Release(stream);
+-        return hr;
+-    }
+-
+-    if (FAILED(hr = IXmlReader_SetInput(reader, (IUnknown *)stream)))
+-        goto done;
+-
+-    while (IXmlReader_Read(reader, &type) == S_OK)
+-    {
+-        if (type != XmlNodeType_Element) continue;
+-        if (FAILED(hr = IXmlReader_GetLocalName(reader, &name, NULL)))
+-            goto done;
+-
+-        TRACE("Element: %s\n", debugstr_w(name));
+-        if (wcscmp(name, L"Task"))
+-            continue;
+-
+-        hr = read_task_info(reader, info);
+-        break;
+-    }
+-
+-done:
+-    IXmlReader_Release(reader);
+-    IStream_Release(stream);
+-    if (FAILED(hr))
+-    {
+-        WARN("Failed parsing xml, hr %#lx.\n", hr);
+-        return SCHED_E_MALFORMEDXML;
+-    }
+-    return S_OK;
+-}
+-
+ HRESULT __cdecl SchRpcRetrieveTask(const WCHAR *path, const WCHAR *languages, ULONG *n_languages, WCHAR **xml)
+ {
+     WCHAR *full_name;
+@@ -538,6 +402,22 @@ HRESULT __cdecl SchRpcRetrieveTask(const WCHAR *path, const WCHAR *languages, UL
+ 
+     hr = read_xml(full_name, xml);
+     if (hr != S_OK) *xml = NULL;
++    else if (wcsncmp(*xml, L"<?xml", 5))
++    {
++        /* the file has it in the encoding that it's written in */
++        static const WCHAR header[] = L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n";
++        const WCHAR *text = **xml == 0xfeff ? *xml + 1 : *xml;
++        size_t len = ARRAY_SIZE(header) + wcslen(text);
++        WCHAR *with_header = malloc(len * sizeof(WCHAR));
++
++        if (with_header)
++        {
++            wcscpy(with_header, header);
++            wcscat(with_header, text);
++            free(*xml);
++            *xml = with_header;
++        }
++    }
+ 
+     free(full_name);
+     return hr;
+@@ -563,14 +443,17 @@ HRESULT __cdecl SchRpcCreateFolder(const WCHAR *path, const WCHAR *sddl, DWORD f
+ 
+ HRESULT __cdecl SchRpcSetSecurity(const WCHAR *path, const WCHAR *sddl, DWORD flags)
+ {
+-    FIXME("%s,%s,%#lx: stub\n", debugstr_w(path), debugstr_w(sddl), flags);
+-    return E_NOTIMPL;
++    TRACE("%s,%s,%#lx\n", debugstr_w(path), debugstr_w(sddl), flags);
++
++    if (flags & ~TASK_DONT_ADD_PRINCIPAL_ACE) return E_INVALIDARG;
++    return engine_set_security(path, sddl);
+ }
+ 
+ HRESULT __cdecl SchRpcGetSecurity(const WCHAR *path, DWORD flags, WCHAR **sddl)
+ {
+-    FIXME("%s,%#lx,%p: stub\n", debugstr_w(path), flags, sddl);
+-    return E_NOTIMPL;
++    TRACE("%s,%#lx,%p\n", debugstr_w(path), flags, sddl);
++
++    return engine_get_security(path, flags, sddl);
+ }
+ 
+ static void free_list(TASK_NAMES list, LONG count)
+@@ -710,6 +593,20 @@ HRESULT __cdecl SchRpcEnumFolders(const WCHAR *path, DWORD flags, DWORD *start_i
+     return *start_index ? S_FALSE : S_OK;
+ }
+ 
++static BOOL is_hidden_task(const WCHAR *folder, const WCHAR *name)
++{
++    BOOL enabled, hidden = FALSE;
++    size_t len = wcslen(folder) + wcslen(name) + 2;
++    DWORD state;
++    WCHAR *path;
++
++    if (!(path = malloc(len * sizeof(*path)))) return FALSE;
++    swprintf(path, len, L"%s\\%s", folder, name);
++    if (FAILED(engine_get_task_info(path, &enabled, &hidden, &state))) hidden = FALSE;
++    free(path);
++    return hidden;
++}
++
+ HRESULT __cdecl SchRpcEnumTasks(const WCHAR *path, DWORD flags, DWORD *start_index, DWORD n_requested,
+                                 DWORD *n_names, TASK_NAMES *names)
+ {
+@@ -762,7 +659,9 @@ HRESULT __cdecl SchRpcEnumTasks(const WCHAR *path, DWORD flags, DWORD *start_ind
+ 
+     do
+     {
+-        if (is_file(&data) && index++ >= *start_index)
++        if (!is_file(&data)) continue;
++        if (!(flags & TASK_ENUM_HIDDEN) && is_hidden_task(path, data.cFileName)) continue;
++        if (index++ >= *start_index)
+         {
+             if (count >= allocated)
+             {
+@@ -820,36 +719,64 @@ HRESULT __cdecl SchRpcEnumTasks(const WCHAR *path, DWORD flags, DWORD *start_ind
+ 
+ HRESULT __cdecl SchRpcEnumInstances(const WCHAR *path, DWORD flags, DWORD *n_guids, GUID **guids)
+ {
+-    FIXME("%s,%#lx,%p,%p: stub\n", debugstr_w(path), flags, n_guids, guids);
+-    return E_NOTIMPL;
++    TRACE("%s,%#lx,%p,%p\n", debugstr_w(path), flags, n_guids, guids);
++
++    *n_guids = 0;
++    *guids = NULL;
++    if (flags & ~TASK_ENUM_HIDDEN) return E_INVALIDARG;
++    return engine_get_instances(path, flags & TASK_ENUM_HIDDEN, n_guids, guids);
+ }
+ 
+ HRESULT __cdecl SchRpcGetInstanceInfo(GUID guid, WCHAR **path, DWORD *task_state, WCHAR **action,
+                                       WCHAR **info, DWORD *n_instances, GUID **instances, DWORD *pid)
+ {
+-    FIXME("%s,%p,%p,%p,%p,%p,%p,%p: stub\n", wine_dbgstr_guid(&guid), path, task_state, action,
++    TRACE("%s,%p,%p,%p,%p,%p,%p,%p\n", wine_dbgstr_guid(&guid), path, task_state, action,
+           info, n_instances, instances, pid);
+-    return E_NOTIMPL;
++
++    *path = *action = *info = NULL;
++    *task_state = TASK_STATE_UNKNOWN;
++    *n_instances = *pid = 0;
++    *instances = NULL;
++    return engine_get_instance_info(&guid, path, task_state, action, pid);
+ }
+ 
+ HRESULT __cdecl SchRpcStopInstance(GUID guid, DWORD flags)
+ {
+-    FIXME("%s,%#lx: stub\n", wine_dbgstr_guid(&guid), flags);
+-    return E_NOTIMPL;
++    TRACE("%s,%#lx\n", wine_dbgstr_guid(&guid), flags);
++
++    if (flags) return E_INVALIDARG;
++    return engine_stop_instance(&guid);
+ }
+ 
+ HRESULT __cdecl SchRpcStop(const WCHAR *path, DWORD flags)
+ {
+-    FIXME("%s,%#lx: stub\n", debugstr_w(path), flags);
+-    return E_NOTIMPL;
++    TRACE("%s,%#lx\n", debugstr_w(path), flags);
++
++    if (flags || !path) return E_INVALIDARG;
++    return engine_stop_task(path);
+ }
+ 
+ HRESULT __cdecl SchRpcRun(const WCHAR *path, DWORD n_args, const WCHAR **args, DWORD flags,
+                           DWORD session_id, const WCHAR *user, GUID *guid)
+ {
+-    FIXME("%s,%lu,%p,%#lx,%#lx,%s,%p: stub\n", debugstr_w(path), n_args, args, flags,
++    TRACE("%s,%lu,%p,%#lx,%#lx,%s,%p\n", debugstr_w(path), n_args, args, flags,
+           session_id, debugstr_w(user), guid);
+-    return E_NOTIMPL;
++
++    /* there are only one user and one session */
++    if (flags & ~(TASK_RUN_AS_SELF | TASK_RUN_IGNORE_CONSTRAINTS | TASK_RUN_USE_SESSION_ID | TASK_RUN_USER_SID))
++        return E_INVALIDARG;
++    return engine_run_task(path, n_args, args, flags, guid);
++}
++
++HRESULT delete_task_file(const WCHAR *path)
++{
++    WCHAR *full_name = get_full_name(path, NULL);
++    HRESULT hr;
++
++    if (!full_name) return E_OUTOFMEMORY;
++    hr = DeleteFileW(full_name) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
++    free(full_name);
++    return hr;
+ }
+ 
+ HRESULT __cdecl SchRpcDelete(const WCHAR *path, DWORD flags)
+@@ -871,7 +798,14 @@ HRESULT __cdecl SchRpcDelete(const WCHAR *path, DWORD flags)
+     {
+         hr = HRESULT_FROM_WIN32(GetLastError());
+         if (hr == HRESULT_FROM_WIN32(ERROR_DIRECTORY))
+-            hr = DeleteFileW(full_name) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
++        {
++            if (DeleteFileW(full_name))
++            {
++                engine_delete_task(path);
++                hr = S_OK;
++            }
++            else hr = HRESULT_FROM_WIN32(GetLastError());
++        }
+     }
+ 
+     free(full_name);
+@@ -881,57 +815,74 @@ HRESULT __cdecl SchRpcDelete(const WCHAR *path, DWORD flags)
+ HRESULT __cdecl SchRpcRename(const WCHAR *path, const WCHAR *name, DWORD flags)
+ {
+     FIXME("%s,%s,%#lx: stub\n", debugstr_w(path), debugstr_w(name), flags);
+-    return E_NOTIMPL;
++    return E_NOTIMPL;  /* the same on Windows */
+ }
+ 
+ HRESULT __cdecl SchRpcScheduledRuntimes(const WCHAR *path, SYSTEMTIME *start, SYSTEMTIME *end, DWORD flags,
+                                         DWORD n_requested, DWORD *n_runtimes, SYSTEMTIME **runtimes)
+ {
+-    FIXME("%s,%p,%p,%#lx,%lu,%p,%p: stub\n", debugstr_w(path), start, end, flags,
++    TRACE("%s,%p,%p,%#lx,%lu,%p,%p\n", debugstr_w(path), start, end, flags,
+           n_requested, n_runtimes, runtimes);
+-    return E_NOTIMPL;
++
++    *n_runtimes = 0;
++    *runtimes = NULL;
++    if (flags) return E_INVALIDARG;
++    return engine_get_run_times(path, start, end, n_requested, n_runtimes, runtimes);
+ }
+ 
+ HRESULT __cdecl SchRpcGetLastRunInfo(const WCHAR *path, SYSTEMTIME *last_runtime, DWORD *last_return_code)
+ {
+-    FIXME("%s,%p,%p: stub\n", debugstr_w(path), last_runtime, last_return_code);
+-    return E_NOTIMPL;
++    TRACE("%s,%p,%p\n", debugstr_w(path), last_runtime, last_return_code);
++
++    memset(last_runtime, 0, sizeof(*last_runtime));
++    *last_return_code = 0;
++    return engine_get_last_run(path, last_runtime, last_return_code);
+ }
+ 
+ HRESULT __cdecl SchRpcGetTaskInfo(const WCHAR *path, DWORD flags, DWORD *enabled, DWORD *task_state)
+ {
+-    WCHAR *full_name, *xml;
+-    struct task_info info;
++    BOOL is_enabled, hidden;
++    DWORD state;
+     HRESULT hr;
+ 
+-    FIXME("%s,%#lx,%p,%p: stub\n", debugstr_w(path), flags, enabled, task_state);
+-
+-    full_name = get_full_name(path, NULL);
+-    if (!full_name) return E_OUTOFMEMORY;
+-
+-    hr = read_xml(full_name, &xml);
+-    free(full_name);
+-    if (hr != S_OK) return hr;
+-    hr = read_task_info_from_xml(xml, &info);
+-    free(xml);
+-    if (FAILED(hr)) return hr;
++    TRACE("%s,%#lx,%p,%p\n", debugstr_w(path), flags, enabled, task_state);
+ 
+-    *enabled = info.enabled;
+-    if (flags & SCH_FLAG_STATE)
+-        *task_state = *enabled ? TASK_STATE_READY : TASK_STATE_DISABLED;
+-    else
+-        *task_state = TASK_STATE_UNKNOWN;
+-    return S_OK;
++    *enabled = 0;
++    *task_state = TASK_STATE_UNKNOWN;
++    if (FAILED(hr = engine_get_task_info(path, &is_enabled, &hidden, &state))) return hr;
++    *enabled = is_enabled;
++    if (flags & SCH_FLAG_STATE) *task_state = state;
++    return hr;
+ }
+ 
+ HRESULT __cdecl SchRpcGetNumberOfMissedRuns(const WCHAR *path, DWORD *runs)
+ {
+-    FIXME("%s,%p: stub\n", debugstr_w(path), runs);
+-    return E_NOTIMPL;
++    TRACE("%s,%p\n", debugstr_w(path), runs);
++
++    return engine_get_missed_runs(path, runs);
+ }
+ 
+ HRESULT __cdecl SchRpcEnableTask(const WCHAR *path, DWORD enabled)
+ {
+-    FIXME("%s,%lu: stub\n", debugstr_w(path), enabled);
+-    return E_NOTIMPL;
++    WCHAR *full_name, *xml, *changed;
++    struct definition *def;
++    HRESULT hr;
++
++    TRACE("%s,%lu\n", debugstr_w(path), enabled);
++
++    if (!(full_name = get_full_name(path, NULL))) return E_OUTOFMEMORY;
++    if (SUCCEEDED(hr = read_xml(full_name, &xml)))
++    {
++        if (!(changed = set_enabled_in_xml(xml, enabled != 0))) hr = SCHED_E_MALFORMEDXML;
++        else if (SUCCEEDED(hr = parse_definition(changed, &def)))
++        {
++            if (SUCCEEDED(hr = write_xml_utf8(full_name, OPEN_ALWAYS, changed)))
++                hr = engine_register_task(path, def, NULL, TASK_IGNORE_REGISTRATION_TRIGGERS);
++            else release_definition(def);
++        }
++        free(changed);
++        free(xml);
++    }
++    free(full_name);
++    return hr;
+ }
+diff --git a/dlls/schedsvc/svc_main.c b/dlls/schedsvc/svc_main.c
+index 1e525c0..6400917 100644
+--- a/dlls/schedsvc/svc_main.c
++++ b/dlls/schedsvc/svc_main.c
+@@ -26,9 +26,11 @@
+ #include "rpc.h"
+ #include "atsvc.h"
+ #include "schrpc.h"
++#include "taskschd.h"
+ #include "wine/debug.h"
+ 
+ #include "schedsvc_private.h"
++#include "engine.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(schedsvc);
+ 
+@@ -385,7 +387,7 @@ static void RPC_finish(void)
+ 
+ void WINAPI ServiceMain(DWORD argc, LPWSTR *argv)
+ {
+-    HANDLE thread;
++    HANDLE thread, engine;
+     DWORD tid;
+ 
+     TRACE("starting Task Scheduler Service\n");
+@@ -401,12 +403,15 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR *argv)
+ 
+     done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+     thread = CreateThread(NULL, 0, tasks_monitor_thread, NULL, 0, &tid);
++    engine = start_engine(done_event);
+ 
+-    if (thread && RPC_init() == RPC_S_OK)
++    if (thread && engine && RPC_init() == RPC_S_OK)
+     {
+         schedsvc_update_status(SERVICE_RUNNING);
+         WaitForSingleObject(thread, INFINITE);
++        WaitForSingleObject(engine, INFINITE);
+         CloseHandle(thread);
++        CloseHandle(engine);
+         RPC_finish();
+     }
+ 
+diff --git a/dlls/schedsvc/tests/rpcapi.c b/dlls/schedsvc/tests/rpcapi.c
+index 45a42eb..d2090d9 100644
+--- a/dlls/schedsvc/tests/rpcapi.c
++++ b/dlls/schedsvc/tests/rpcapi.c
+@@ -496,15 +496,12 @@ START_TEST(rpcapi)
+     ok(state == TASK_STATE_DISABLED, "expected TASK_STATE_DISABLED, got %lu\n", state);
+ 
+     hr = SchRpcEnableTask(L"\\Wine\\Task1", 0xdeadbeef);
+-    todo_wine
+     ok(hr == S_OK, "expected S_OK, got %#lx\n", hr);
+ 
+     enabled = state = 0xdeadbeef;
+     hr = SchRpcGetTaskInfo(L"\\Wine\\Task1", SCH_FLAG_STATE, &enabled, &state);
+     ok(hr == S_OK, "expected S_OK, got %#lx\n", hr);
+-    todo_wine
+     ok(enabled == 1, "expected 1, got %lu\n", enabled);
+-    todo_wine
+     ok(state == TASK_STATE_READY, "expected TASK_STATE_READY, got %lu\n", state);
+ 
+     hr = SchRpcDelete(L"Wine\\Task1", 0);
+diff --git a/include/wine/schrpc.idl b/include/wine/schrpc.idl
+index 944f283..d418e9e 100644
+--- a/include/wine/schrpc.idl
++++ b/include/wine/schrpc.idl
+@@ -83,7 +83,7 @@ interface ITaskSchedulerService
+     HRESULT SchRpcStopInstance([in] GUID guid, [in] DWORD flags);
+     HRESULT SchRpcStop([in, string, unique] const WCHAR *path, [in] DWORD flags);
+     HRESULT SchRpcRun([in, string] const WCHAR *path,
+-                [in] DWORD n_args, [in, size_is(n_args),unique] const WCHAR **args,
++                [in] DWORD n_args, [in, string, size_is(n_args), unique] const WCHAR **args,
+                 [in] DWORD flags, [in] DWORD session_id,
+                 [in, unique, string] const WCHAR *user, [out] GUID *guid);
+     HRESULT SchRpcDelete([in, string] const WCHAR *path, [in] DWORD flags);
+-- 
+2.43.0
+

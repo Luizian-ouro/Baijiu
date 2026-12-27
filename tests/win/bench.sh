@@ -23,6 +23,7 @@ measure() {	# name environment...
 for m in ${*:-lsw ntsync fsync server}; do
 	case $m in
 	lsw)	measure lsw ;;
+	pipes)	measure pipes LSW_PIPES=1 ;;	# lsw without its channels to wineserver
 	ntsync)	measure ntsync LSW_DISABLE=1 ;;
 	fsync)	measure fsync LSW_DISABLE=1 PROTON_NO_NTSYNC=1 WINEFSYNC=1 ;;
 	server)	measure server LSW_DISABLE=1 PROTON_NO_NTSYNC=1 ;;

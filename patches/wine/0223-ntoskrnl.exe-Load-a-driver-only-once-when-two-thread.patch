@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 11:42:24 +0000
+Subject: [PATCH] ntoskrnl.exe: Load a driver only once when two threads want
+ it.
+
+The entry point ran twice, which failed the second time, and that removed the
+first one from the list of drivers: a filter like HidHide no longer got any
+devices, although it was running. The second thread also has to wait for the
+entry point, or it finds a driver without an AddDevice routine.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntoskrnl.exe/ntoskrnl.c         | 92 ++++++++++++++++++++++------
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |  1 +
+ 2 files changed, 75 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index cad1d7b..7b476d1 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -73,6 +73,7 @@ static int wine_drivers_rb_compare( const void *key, const struct wine_rb_entry
+ static struct wine_rb_tree wine_drivers = { wine_drivers_rb_compare };
+ 
+ DECLARE_CRITICAL_SECTION(drivers_cs);
++static CONDITION_VARIABLE driver_loaded_cv = CONDITION_VARIABLE_INIT;
+ 
+ struct wine_driver *get_driver( const WCHAR *name )
+ {
+@@ -85,7 +86,9 @@ struct wine_driver *get_driver( const WCHAR *name )
+         return NULL;
+     wcscpy( drv_name.Buffer, driverW );
+     wcscat( drv_name.Buffer, name );
++    EnterCriticalSection( &drivers_cs );
+     entry = wine_rb_get( &wine_drivers, &drv_name );
++    LeaveCriticalSection( &drivers_cs );
+     free( drv_name.Buffer );
+ 
+     if (entry) return WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
+@@ -2103,18 +2106,25 @@ static struct _OBJECT_TYPE driver_type =
+ 
+ POBJECT_TYPE IoDriverObjectType = &driver_type;
+ 
+-/***********************************************************************
+- *           IoCreateDriver   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
++/* the entry point of the driver has returned */
++static void driver_loaded( struct wine_driver *driver )
++{
++    EnterCriticalSection( &drivers_cs );
++    driver->loading = 0;
++    LeaveCriticalSection( &drivers_cs );
++    WakeAllConditionVariable( &driver_loaded_cv );
++}
++
++/* Create a driver and run its entry point. If there is one with this name already,
++ * the function returns STATUS_IMAGE_ALREADY_LOADED once that one has started. */
++static NTSTATUS create_driver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+ {
+     struct wine_driver *driver;
++    struct wine_rb_entry *entry;
+     DEVICE_OBJECT *device;
+     NTSTATUS status;
+     unsigned int i;
+ 
+-    TRACE("(%s, %p)\n", debugstr_us(name), init);
+-
+     if (!(driver = alloc_kernel_object( IoDriverObjectType, NULL, sizeof(*driver), 1 )))
+         return STATUS_NO_MEMORY;
+ 
+@@ -2133,15 +2143,41 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
+         driver->driver_obj.MajorFunction[i] = unhandled_irp;
+     list_init( &driver->root_pnp_devices );
++    driver->loading = GetCurrentThreadId();
+ 
+     EnterCriticalSection( &drivers_cs );
+-    if (wine_rb_put( &wine_drivers, &driver->driver_obj.DriverName, &driver->entry ))
+-        ERR( "failed to insert driver %s in tree\n", debugstr_us(name) );
++    if ((entry = wine_rb_get( &wine_drivers, name )))
++    {
++        struct wine_driver *other = WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
++        struct user_context *ctx;
++        BOOL started = TRUE;
++
++        ObReferenceObject( &other->driver_obj );
++        if (other->loading && other->loading != GetCurrentThreadId())
++        {
++            TRACE( "waiting for thread %04lx to start %s\n", other->loading, debugstr_us(name) );
++            LeaveCriticalSection( &drivers_cs );
++            ctx = suspend_user_space();
++            EnterCriticalSection( &drivers_cs );
++            /* with a limit, it might be waiting for something that this thread is to do */
++            while (other->loading && started)
++                started = SleepConditionVariableCS( &driver_loaded_cv, &drivers_cs, 10000 );
++            LeaveCriticalSection( &drivers_cs );
++            resume_user_space( ctx );
++            if (!started) ERR( "driver %s doesn't finish its initialization\n", debugstr_us(name) );
++        }
++        else LeaveCriticalSection( &drivers_cs );
++        ObDereferenceObject( &other->driver_obj );
++        ObDereferenceObject( &driver->driver_obj );
++        return STATUS_IMAGE_ALREADY_LOADED;
++    }
++    wine_rb_put( &wine_drivers, &driver->driver_obj.DriverName, &driver->entry );
+     LeaveCriticalSection( &drivers_cs );
+ 
+     status = driver->driver_obj.DriverInit( &driver->driver_obj, &driver->driver_extension.ServiceKeyName );
+     if (status)
+     {
++        driver_loaded( driver );
+         IoDeleteDriver( &driver->driver_obj );
+         return status;
+     }
+@@ -2155,10 +2191,25 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+     for (device = driver->driver_obj.DeviceObject; device; device = device->NextDevice)
+         device->Flags &= ~DO_DEVICE_INITIALIZING;
+ 
++    driver_loaded( driver );
+     return STATUS_SUCCESS;
+ }
+ 
+ 
++/***********************************************************************
++ *           IoCreateDriver   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
++{
++    NTSTATUS status;
++
++    TRACE( "(%s, %p)\n", debugstr_us(name), init );
++
++    status = create_driver( name, init );
++    return status == STATUS_IMAGE_ALREADY_LOADED ? STATUS_OBJECT_NAME_COLLISION : status;
++}
++
++
+ /***********************************************************************
+  *           IoDeleteDriver   (NTOSKRNL.EXE.@)
+  */
+@@ -4142,19 +4193,22 @@ NTSTATUS WINAPI ZwLoadDriver( const UNICODE_STRING *service_name )
+         return STATUS_NO_MEMORY;
+     }
+ 
+-    if (wine_rb_get( &wine_drivers, &drv_name ))
+-    {
+-        TRACE( "driver %s already loaded\n", debugstr_us(&drv_name) );
+-        RtlFreeUnicodeString( &drv_name );
+-        CloseServiceHandle( (void *)service_handle );
+-        return STATUS_IMAGE_ALREADY_LOADED;
+-    }
+-
+-    set_service_status( service_handle, SERVICE_START_PENDING, 0 );
++    EnterCriticalSection( &drivers_cs );
++    entry = wine_rb_get( &wine_drivers, &drv_name );
++    LeaveCriticalSection( &drivers_cs );
++    if (!entry) set_service_status( service_handle, SERVICE_START_PENDING, 0 );
+ 
+-    status = IoCreateDriver( &drv_name, init_driver );
++    status = create_driver( &drv_name, init_driver );
++    EnterCriticalSection( &drivers_cs );
+     entry = wine_rb_get( &wine_drivers, &drv_name );
++    LeaveCriticalSection( &drivers_cs );
+     RtlFreeUnicodeString( &drv_name );
++    if (status == STATUS_IMAGE_ALREADY_LOADED)
++    {
++        TRACE( "driver %s already loaded\n", debugstr_us(service_name) );
++        CloseServiceHandle( (void *)service_handle );
++        return entry ? status : STATUS_UNSUCCESSFUL;
++    }
+     if (status != STATUS_SUCCESS)
+     {
+         ERR( "failed to create driver %s: %08lx\n", debugstr_us(service_name), status );
+@@ -4202,7 +4256,9 @@ NTSTATUS WINAPI ZwUnloadDriver( const UNICODE_STRING *service_name )
+     if (!get_drv_name( &drv_name, service_name ))
+         return STATUS_NO_MEMORY;
+ 
++    EnterCriticalSection( &drivers_cs );
+     entry = wine_rb_get( &wine_drivers, &drv_name );
++    LeaveCriticalSection( &drivers_cs );
+     RtlFreeUnicodeString( &drv_name );
+     if (!entry)
+     {
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 30e141f..81c397b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -358,6 +358,7 @@ struct wine_driver
+     struct wine_rb_entry entry;
+     struct list root_pnp_devices;
+     BOOL file_system;  /* its requests may have to wait for each other */
++    DWORD loading;     /* thread that runs its DriverEntry */
+     const struct _FS_FILTER_CALLBACKS *filter_callbacks;
+ };
+ 
+-- 
+2.43.0
+

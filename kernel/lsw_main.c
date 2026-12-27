@@ -151,7 +151,7 @@ static long lsw_get_version(void __user *argp)
 	struct lsw_version_args args = {
 		.abi = LSW_ABI_VERSION,
 		.features = LSW_FEAT_ARENA | LSW_FEAT_PORTS | LSW_FEAT_SIGNAL_WAIT |
-			    LSW_FEAT_WAIT_PACKETS,
+			    LSW_FEAT_WAIT_PACKETS | LSW_FEAT_CALLS,
 		.arena_size = (u64)LSW_ARENA_PAGES * PAGE_SIZE,
 	};
 
@@ -184,6 +184,8 @@ static long lsw_ioctl(struct file *file, unsigned int cmd, unsigned long parm)
 		return lsw_create_port(inst);
 	case LSW_IOC_CREATE_WAIT_PACKET:
 		return lsw_create_wait_packet(inst);
+	case LSW_IOC_CREATE_SERVER:
+		return lsw_create_server();
 	default:
 		return -ENOIOCTLCMD;
 	}
@@ -221,6 +223,8 @@ static int __init lsw_init(void)
 	BUILD_BUG_ON(sizeof(struct lsw_packet) != 32);
 	BUILD_BUG_ON(sizeof(struct lsw_port_remove_args) != 40);
 	BUILD_BUG_ON(sizeof(struct lsw_associate_args) != 48);
+	BUILD_BUG_ON(sizeof(struct lsw_call_args) != 56);
+	BUILD_BUG_ON(sizeof(struct lsw_serve_args) != 64);
 
 	ret = lsw_sync_init();
 	if (ret)

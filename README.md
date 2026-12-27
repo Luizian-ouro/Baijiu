@@ -19,6 +19,8 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
 * events, mutexes, semaphores, waits and I/O completion ports are in the kernel,
   and mostly not even there: when nobody has to wait, they are one atomic
   instruction in shared memory
+* what is left to `wineserver`, Wine's server process, is asked in one system call that
+  returns with the answer, in place of four and two pipes
 * NT system calls that programs make themselves go straight to the implementation,
   without a signal or a seccomp filter
 * kernel drivers (`.sys`) that serve programs run in a process of their own, see below
@@ -79,6 +81,7 @@ says. These variables turn things off when looking for the cause of a problem:
 | | |
 |---|---|
 | `LSW_DISABLE=1` | do not use the module |
+| `LSW_PIPES=1` | use the module, but not for requests to `wineserver` |
 | `LSW_WINED3D=1` | Direct3D on OpenGL (Wine's) instead of Vulkan |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 

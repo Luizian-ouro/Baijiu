@@ -94,6 +94,10 @@ long lsw_create_port(struct lsw_inst *inst);
 long lsw_create_wait_packet(struct lsw_inst *inst);
 long lsw_ntsync_wait(struct lsw_inst *inst, void __user *argp, bool all);
 long lsw_wait(struct lsw_inst *inst, void __user *argp);
+void lsw_wake_task(struct task_struct *task, bool sync);
+
+/* lsw_call.c */
+long lsw_create_server(void);
 
 /* lsw_binfmt.c */
 int lsw_binfmt_init(void);

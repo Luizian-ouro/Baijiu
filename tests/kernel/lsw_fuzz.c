@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -114,7 +115,15 @@ static void create(struct rng *r)
 	struct ntsync_mutex_args mutex = { val(r), val(r) };
 	struct ntsync_event_args event = { val(r), val(r) };
 
-	switch (rnd(r) % 6) {
+	struct lsw_channel_args channel = { rnd(r) };
+
+	switch (rnd(r) % 10) {
+	case 6: replace(r, ioctl(dev.fd, LSW_IOC_CREATE_SERVER)); break;
+	case 7: case 8:
+		replace(r, ioctl(pick(r), LSW_IOC_SERVER_CREATE_CHANNEL,
+				 rnd(r) % 64 ? (void *)&channel : (void *)(uintptr_t)rnd(r)));
+		break;
+	case 9: replace(r, epoll_create1(EPOLL_CLOEXEC)); break;
 	case 5: replace(r, ioctl(dev.fd, LSW_IOC_CREATE_WAIT_PACKET)); break;
 	case 0: replace(r, ioctl(dev.fd, NTSYNC_IOC_CREATE_SEM, &sem)); break;
 	case 1: replace(r, ioctl(dev.fd, NTSYNC_IOC_CREATE_MUTEX, &mutex)); break;
@@ -187,6 +196,59 @@ static void do_wait_packet(struct rng *r)
 			      rnd(r) % 64 ? (void *)&remove : (void *)(uintptr_t)rnd(r));
 }
 
+static uint64_t bad(struct rng *r, void *ptr)
+{
+	return rnd(r) % 64 ? (uintptr_t)ptr : rnd(r);
+}
+
+static void do_call(struct rng *r)
+{
+	static __thread uint8_t buf[LSW_CALL_MAX_SIZE], out[LSW_CALL_MAX_SIZE];
+	struct lsw_call_vec vec[LSW_CALL_MAX_VECS];
+	struct lsw_call_args call = {
+		.request = bad(r, buf), .vecs = bad(r, vec), .reply = bad(r, out),
+		.reply_data = bad(r, out + 64), .reply_max = rnd(r) % 4 ? rnd(r) % 64 : val(r),
+		.count = rnd(r) % 16 ? rnd(r) % 4 : val(r), .flags = rnd(r) % 16 ? rnd(r) % 2 : val(r),
+		.sigmask = rnd(r) % 4 ? 0 : rnd(r) & ~(1ull << (SIGALRM - 1)),
+	};
+	struct lsw_serve_args serve = {
+		.reply = bad(r, buf), .reply_data = bad(r, buf), .request = bad(r, out),
+		.timeout = rnd(r) % 2000000,
+		.reply_size = rnd(r) % 16 ? rnd(r) % 2000 : val(r),
+		.request_max = rnd(r) % 64 ? sizeof(out) : val(r),
+	};
+	struct epoll_event event = { .events = EPOLLIN | EPOLLOUT };
+	int fd = pick(r), i;
+
+	switch (rnd(r) % 8) {
+	case 0:
+		ioctl(fd, LSW_IOC_SERVER_DESTROY_CHANNEL, (unsigned long)rnd(r) % 8);
+		break;
+	case 1:
+		ioctl(fd, LSW_IOC_SERVER_POLL, (unsigned long)pick(r));
+		break;
+	case 2:
+		epoll_ctl(fd, rnd(r) % 4 ? EPOLL_CTL_ADD : EPOLL_CTL_DEL,
+			  rnd(r) % 2 ? sock[rnd(r) % 2] : pick(r), &event);
+		break;
+	case 3: case 4:
+		for (i = 0; i < LSW_CALL_MAX_VECS; i++) {
+			vec[i].base = bad(r, buf);
+			vec[i].size = rnd(r) % 16 ? rnd(r) % 300 : val(r);
+		}
+		ioctl(fd, LSW_IOC_CALL, bad(r, &call));
+		break;
+	default:
+		for (i = 0; i < 64; i++) {
+			if (ioctl(fd, LSW_IOC_SERVER_SERVE, &serve) && errno != EFAULT)
+				break;
+			if (rnd(r) % 16 == 0)
+				serve.id = rnd(r) % 8;
+		}
+		break;
+	}
+}
+
 static void do_object(struct rng *r)
 {
 	static const unsigned long cmds[] = {
@@ -224,7 +286,8 @@ static void *thread(void *arg)
 	for (i = 0; ; i++) {
 		if (!(i & 63) && time(NULL) >= end)
 			return NULL;
-		switch (rnd(&r) % 16) {
+		switch (rnd(&r) % 22) {
+		case 16 ... 21: do_call(&r); break;
 		case 0: case 1: create(&r); break;
 		case 2: send_fd(pick(&r)); break;
 		case 3 ... 6: do_wait(&r); break;

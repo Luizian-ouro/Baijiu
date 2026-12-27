@@ -3,8 +3,11 @@
 #include "wintest.h"
 
 static double run_for = 0.5;
+static const char *only;	/* those with this in their names */
 
 #define BENCH(name, body) do { \
+	if (only && !strstr(name, only)) \
+		break; \
 	double start_ = seconds(), t_; \
 	unsigned long n_ = 0, i_; \
 	do { \
@@ -49,6 +52,8 @@ int main(int argc, char **argv)
 
 	if (argc > 1)
 		run_for = atof(argv[1]);
+	if (argc > 2)
+		only = argv[2];
 	printf("%d-bit\n", (int)sizeof(void *) * 8);
 	for (i = 0; i < 8; i++)
 		h[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -104,6 +109,30 @@ int main(int argc, char **argv)
 		f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
 		BENCH("SetFilePointerEx + ReadFile of 16 bytes", char buf[16];
 		      SetFilePointerEx(f, pos, NULL, FILE_BEGIN); ReadFile(f, buf, 16, &n, NULL));
+	}
+	/* what wineserver does; each of these is one request or more */
+	{
+		WCHAR path[MAX_PATH];
+		HWND win;
+		HKEY key;
+		MSG msg;
+
+		BENCH("open and close a registry key",
+		      if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft", 0, KEY_READ, &key))
+			      RegCloseKey(key));
+		RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", 0,
+			      KEY_READ, &key);
+		BENCH("read a registry value", n = sizeof(path);
+		      RegQueryValueExW(key, L"ProductName", NULL, NULL, (BYTE *)path, &n));
+		RegCloseKey(key);
+		BENCH("create and close an event", CloseHandle(CreateEventW(NULL, FALSE, FALSE, NULL)));
+		GetModuleFileNameW(NULL, path, MAX_PATH);
+		BENCH("open and close a file",
+		      CloseHandle(CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL)));
+		win = CreateWindowW(L"static", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+		BENCH("post a message and get it", PostMessageW(win, WM_USER, 0, 0);
+		      GetMessageW(&msg, win, WM_USER, WM_USER));
+		DestroyWindow(win);
 	}
 	return 0;
 }

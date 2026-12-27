@@ -14,6 +14,7 @@ for level in off sensors ${QEMU:+full}; do
 done
 insmod "$module" "$@" || exit 1
 "$bin/lsw_test" || status=1
+"$bin/lsw_call_test" || status=1
 "$bin/lsw_fuzz" "${FUZZ:-10}" || status=1
 # the stock ntsync tests, against our device
 if [ -e /dev/ntsync ]; then

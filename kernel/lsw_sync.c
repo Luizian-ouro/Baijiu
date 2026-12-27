@@ -20,6 +20,7 @@
 #include <linux/nsproxy.h>
 #include <linux/overflow.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/stat.h>
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/time_namespace.h>
@@ -93,33 +94,36 @@ struct lsw_wake {
 	struct lsw_wpkt *wpkts, *last_wpkt;
 };
 
+/*
+ * These two are private to the scheduler, but default_wake_function() is there
+ * for everybody and takes them.  They have had these values since Linux 6.6;
+ * look them up in kernel/sched/sched.h before raising the version below.
+ */
+#define WF_SYNC		0x10	/* the waker is about to sleep */
+#define WF_CURRENT_CPU	0x40	/* run the wakee on this CPU */
+
+/*
+ * Wake @task and drop the reference to it.  With @sync, the caller is about to
+ * sleep: if nothing else runs here, @task takes over this CPU.  To wake another
+ * one from its idle state takes longer than whatever it may be about to do.
+ */
+void lsw_wake_task(struct task_struct *task, bool sync)
+{
+	struct wait_queue_entry entry = { .private = task };
+	int flags = 0;
+
+	if (LINUX_VERSION_CODE < KERNEL_VERSION(7, 5, 0) && sync)
+		flags = single_task_running() ? WF_SYNC | WF_CURRENT_CPU : WF_SYNC;
+	default_wake_function(&entry, TASK_NORMAL, flags, NULL);
+	put_task_struct(task);
+}
+
 static void wake_threads(struct lsw_wake *wake, bool sync)
 {
 	unsigned int i;
 
-	for (i = 0; i < wake->nr; i++) {
-		struct task_struct *task = wake->tasks[i];
-
-		if (sync) {
-			/*
-			 * The caller is about to sleep: hint the scheduler to
-			 * run the wakee right here instead of on an idle CPU.
-			 */
-			struct wait_queue_head head;
-			struct wait_queue_entry entry = {
-				.private = task,
-				.func = default_wake_function,
-			};
-
-			init_waitqueue_head(&head);
-			INIT_LIST_HEAD(&entry.entry);
-			__add_wait_queue(&head, &entry);
-			__wake_up_sync(&head, TASK_NORMAL);
-		} else {
-			wake_up_process(task);
-		}
-		put_task_struct(task);
-	}
+	for (i = 0; i < wake->nr; i++)
+		lsw_wake_task(wake->tasks[i], sync);
 	wake->nr = 0;
 }
 
