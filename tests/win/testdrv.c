@@ -547,6 +547,91 @@ static int same_name(const char *a, const char *b)
 	return !*a && !*b;
 }
 
+static struct {
+	int count;
+	ULONG id, level;
+	char text[600];
+	USHORT len;
+} printed;
+
+static void NTAPI print_callback(STRING *output, ULONG id, ULONG level)
+{
+	USHORT i;
+
+	/* other drivers print, too */
+	if (output->Length < 8 || RtlCompareMemory(output->Buffer, "lswtest:", 8) != 8)
+		return;
+	printed.count++;
+	printed.id = id;
+	printed.level = level;
+	printed.len = output->Length;
+	for (i = 0; i < output->Length && i < sizeof(printed.text) - 1; i++)
+		printed.text[i] = output->Buffer[i];
+	printed.text[i] = 0;
+}
+
+static int was_printed(const char *text, ULONG id, ULONG level)
+{
+	int ok = printed.count == 1 && printed.id == id && printed.level == level && !strcmp(printed.text, text);
+
+	printed.count = 0;
+	return ok;
+}
+
+/* what DebugView does to get the messages of drivers */
+static void test_debug_print(void)
+{
+	FN(NTSTATUS, DbgSetDebugPrintCallback, (void *, BOOLEAN));
+	FN(NTSTATUS, DbgQueryDebugFilterState, (ULONG, ULONG));
+	FN(NTSTATUS, DbgSetDebugFilterState, (ULONG, ULONG, BOOLEAN));
+	static char text[701];
+	KSPIN_LOCK lock;
+	KIRQL irql;
+	int i, old;
+
+	CHECK(pDbgSetDebugPrintCallback && pDbgQueryDebugFilterState && pDbgSetDebugFilterState);
+	if (!pDbgSetDebugPrintCallback || !pDbgQueryDebugFilterState || !pDbgSetDebugFilterState)
+		return;
+
+	CHECK(!pDbgSetDebugPrintCallback(print_callback, TRUE));
+	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "lswtest: %d %s %ws\n", 42, "text", L"wide");
+	CHECK(was_printed("lswtest: 42 text wide\n", DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL));
+
+	/* all but errors has to be enabled; DbgPrint is for information */
+	old = pDbgQueryDebugFilterState(DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL);
+	CHECK(old == TRUE || old == FALSE);
+	CHECK(!pDbgSetDebugFilterState(DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL, FALSE));
+	CHECK(pDbgQueryDebugFilterState(DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL) == FALSE);
+	CHECK(pDbgQueryDebugFilterState(DPFLTR_DEFAULT_ID, DPFLTR_MASK | 1 << DPFLTR_INFO_LEVEL) == FALSE);
+	CHECK(pDbgQueryDebugFilterState(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL) == TRUE);
+	DbgPrint("lswtest: hidden\n");
+	CHECK(!printed.count);
+	CHECK(!pDbgSetDebugFilterState(DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL, TRUE));
+	CHECK(pDbgQueryDebugFilterState(DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL) == TRUE);
+	DbgPrint("lswtest: %s", "shown");
+	CHECK(was_printed("lswtest: shown", DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL));
+	pDbgSetDebugFilterState(DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL, old);
+
+	/* also while a lock is held */
+	KeInitializeSpinLock(&lock);
+	KeAcquireSpinLock(&lock, &irql);
+	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "lswtest: locked");
+	KeReleaseSpinLock(&lock, irql);
+	CHECK(was_printed("lswtest: locked", DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL));
+
+	/* long messages are cut */
+	for (i = 0; i < 700; i++)
+		text[i] = 'x';
+	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "lswtest: %s", text);
+	CHECK(printed.count == 1 && printed.len > 500 && printed.len <= 512);
+	printed.count = 0;
+
+	CHECK(!pDbgSetDebugPrintCallback(print_callback, FALSE));
+	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "lswtest: without a callback\n");
+	CHECK(!printed.count);
+	CHECK(pDbgSetDebugPrintCallback(print_callback, FALSE));
+}
+
 /* find a function in the way that drivers do when they don't trust MmGetSystemRoutineAddress */
 static void *find_export(char *base, const char *name)
 {
@@ -709,6 +794,7 @@ static void NTAPI self_test(void *context)
 	test_newer_timers();
 	test_modules();
 	test_newer_system();
+	test_debug_print();
 	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
 	PsTerminateSystemThread(STATUS_SUCCESS);
 }

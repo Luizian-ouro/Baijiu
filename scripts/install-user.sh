@@ -54,6 +54,9 @@ unpack() {	# file directory
 	tar -xf "$SRC/dl/$1" -C "$root/share/wine/$2" --no-same-owner
 }
 unpack "${MONO##*/}" mono
+for d in "$root"/share/wine/mono/wine-mono-*; do	# only this version is used
+	case ${MONO##*/} in "${d##*/}"-*) ;; *) [ ! -d "$d" ] || rm -r "$d" ;; esac
+done
 unpack "${GECKO32##*/}" gecko
 unpack "${GECKO64##*/}" gecko
 

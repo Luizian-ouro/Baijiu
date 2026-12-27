@@ -77,6 +77,7 @@ check() {	# name expected-text command...
 		echo "FAIL $name (status $rc, $((SECONDS - start))s)"
 		status=1
 		echo "$out" | tail -n 40 | sed 's/^/     /'
+		return 1
 	fi
 }
 
@@ -264,12 +265,19 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 			dir="$dokan$([ $a = 32 ] && echo /x86)/sample"
 			for args in "memfs/memfs /l X:" "memfs/memfs /l X: /n \\myfs\\fs1" "mirror/mirror /r C:\\mirrored /l X:"; do
 				set -- $args
-				"$dir/$1.exe" "${@:2}" > /dev/null 2>&1 < /dev/null &
+				"$dir/$1.exe" "${@:2}" > fs.log 2>&1 < /dev/null &
+				fs=$!
 				for ((i = 0; i < 120; i++)); do
 					"$top/build/tools/lsw" cmd /c 'if not exist X:\ exit 1' > /dev/null 2>&1 < /dev/null && break
 					sleep 1
 				done
-				check "Dokan $a-bit $args" ", 0 failures" "$top/build/win/fsdrive$a.exe" X:
+				check "Dokan $a-bit $args" ", 0 failures" "$top/build/win/fsdrive$a.exe" X: || {
+					kill -0 $fs 2> /dev/null && echo "     its process still runs" || {
+						wait $fs
+						echo "     its process has ended with status $?"
+					}
+					tail -n 20 fs.log | tr -d '\r' | sed 's/^/     its output: /'
+				}
 				"$dokan/dokanctl.exe" /u X: > /dev/null 2>&1 < /dev/null
 				sleep 2
 			done

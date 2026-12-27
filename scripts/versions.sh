@@ -21,8 +21,8 @@ KMDF_REV=b6191d9543441329154da32f7ab9bdd97228dd3c
 
 # .NET and HTML support, in the versions this Wine expects
 WINEHQ=https://dl.winehq.org/wine
-MONO=wine-mono/10.4.1/wine-mono-10.4.1-x86.tar.xz
-MONO_SHA=a16606ef0724202e6a6848ece6e0cbba64d11e2f11aefe744af1d93c6d9f99bb
+MONO=wine-mono/11.3.0/wine-mono-11.3.0-x86.tar.xz
+MONO_SHA=54a1b0111c3fe4b785eae688af94d27e64995707ad648b6fee8000381b80d298
 GECKO32=wine-gecko/2.47.4/wine-gecko-2.47.4-x86.tar.xz
 GECKO32_SHA=2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6
 GECKO64=wine-gecko/2.47.4/wine-gecko-2.47.4-x86_64.tar.xz

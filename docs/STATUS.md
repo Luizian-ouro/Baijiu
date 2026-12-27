@@ -103,6 +103,12 @@ Process Monitor 4 records what programs do with files, the registry, processes a
 Process Explorer 17 shows its list of processes. Both load their own driver. Process Monitor shows no
 network activity, because Wine has no event tracing. They have been run without the module so far.
 
+DebugView 5 shows the debug messages of programs and, with "Capture Kernel", those of drivers. As on Windows,
+drivers' messages below the error level have to be enabled first. WinObj 3 shows the object tree. CPU-Z 2.15
+loads its driver and starts; what it reads from the hardware depends on the module's `hw` parameter. RAMMap
+doesn't work: it shows the physical memory of a Windows kernel, which doesn't exist here. These have been run
+without the module so far.
+
 The programs that libusb 1.0.27 for Windows brings along (`listdevs`, `testlibusb`, `xusb`, `stress_mt` and others)
 find an emulated USB device, read its descriptors and talk to it.
 

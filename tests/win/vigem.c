@@ -505,7 +505,6 @@ static void hide(void)
 	end = add_devices(end, L"VID_054C&PID_05C4");
 	CHECK(DeviceIoControl(driver, SET_PROGRAMS, L"\0", 2, NULL, 0, &size, NULL));
 	CHECK(DeviceIoControl(driver, SET_HIDDEN, hidden, (end + 1 - hidden) * sizeof(WCHAR), NULL, 0, &size, NULL));
-	memset(name, 0xcc, sizeof(name));
 	CHECK(DeviceIoControl(driver, GET_HIDDEN, NULL, 0, NULL, 0, &size, NULL) && size > 100, "%lu", size);
 
 	active = FALSE;
@@ -514,8 +513,17 @@ static void hide(void)
 	active = TRUE;
 	CHECK(DeviceIoControl(driver, SET_ACTIVE, &active, 1, NULL, 0, &size, NULL));
 	CHECK((seen = look_from_new_process()) == 0, "on: %lu", seen);
-	if (!seen)
+	if (!seen) {
 		printf("     HidHide hid them\n");
+	} else {
+		active = 2;
+		DeviceIoControl(driver, GET_ACTIVE, NULL, 0, &active, 1, &size, NULL);
+		printf("     active %d, now a new process sees %lu, this one %d, hidden:\n", active, look_from_new_process(), look());
+		memset(hidden, 0, 4096 * sizeof(WCHAR));
+		DeviceIoControl(driver, GET_HIDDEN, NULL, 0, hidden, 8192, &size, NULL);
+		for (end = hidden; *end; end += wcslen(end) + 1)
+			printf("       %ls\n", end);
+	}
 
 	/* programs in the list still see everything */
 	memset(name, 0, sizeof(name));
