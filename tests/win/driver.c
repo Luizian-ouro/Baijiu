@@ -92,6 +92,9 @@ static void test_requests(void)
 	for (i = 0; i < sizeof(buf) && buf[i] == 8; i++)
 		;
 	CHECK(i == sizeof(buf), "byte %lu is %d", i, buf[i % sizeof(buf)]);
+	/* no buffer: that's no error for the system, but this driver doesn't like it */
+	SetLastError(0);
+	CHECK(!ioctl(IOCTL_DIRECT, NULL, 0, NULL, 0, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
 
 	ptrs.in = (ULONG_PTR)&number;
 	ptrs.out = (ULONG_PTR)&answer;
@@ -238,6 +241,143 @@ static int child_memory(void)
 		if (mem[i] != i + 1100)
 			bad++;
 	return bad ? 1 : 0;
+}
+
+/* Drivers may wait in the thread of the program as long as they want, only for that one. */
+
+static ULONG wake(ULONG how, ULONG event)
+{
+	struct wait wait = { how, event };
+	ULONG count = -1;
+
+	CHECK(ioctl(IOCTL_WAKE, &wait, sizeof(wait), &count, sizeof(count), NULL));
+	return count;
+}
+
+static DWORD WINAPI wait_thread(void *arg)
+{
+	ULONG_PTR what = (ULONG_PTR)arg;
+	struct wait wait = { what & 0xff, what >> 8 };
+	HANDLE file = CreateFileA("\\\\.\\LswTest", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+	ULONG status = -1;
+	DWORD n;
+
+	if (!DeviceIoControl(file, IOCTL_WAIT, &wait, sizeof(wait), &status, sizeof(status), &n, NULL))
+		status = GetLastError() | 0x10000000;
+	CloseHandle(file);
+	return status;
+}
+
+static HANDLE start_waiting(ULONG how, ULONG event)
+{
+	return CreateThread(NULL, 0, wait_thread, (void *)(ULONG_PTR)(how | event << 8), 0, NULL);
+}
+
+static void wait_for_count(ULONG count)
+{
+	double end = seconds() + 10;
+	ULONG now;
+
+	while ((now = wake(WAKE_COUNT, 0)) != count && seconds() < end)
+		Sleep(1);
+	CHECK(now == count, "%lu requests wait", now);
+}
+
+static DWORD WINAPI pong_thread(void *arg)
+{
+	struct wait wait = { WAIT_KERNEL, 0 };
+	ULONG i, status, bad = 0;
+
+	for (i = 0; i < 500; i++) {
+		wait.event = 0;
+		bad += !ioctl(IOCTL_WAIT, &wait, sizeof(wait), &status, sizeof(status), NULL);
+		wait.event = 1;
+		bad += !ioctl(IOCTL_WAKE, &wait, sizeof(wait), &status, sizeof(status), NULL);
+	}
+	return bad;
+}
+
+static void test_waiting(void)
+{
+	HANDLE threads[WAIT_EVENTS], thread, file;
+	struct wait wait = { WAIT_KERNEL, 1 };
+	UCHAR buf[100];
+	DWORD n, code, i;
+	double start;
+	ULONG status;
+
+	for (i = 0; i < WAIT_EVENTS; i++)
+		threads[i] = start_waiting(i % 2 ? WAIT_KERNEL : WAIT_ALERTABLE, i);
+	wait_for_count(WAIT_EVENTS);
+	/* others don't notice */
+	memset(buf, 7, sizeof(buf));
+	CHECK(ioctl(IOCTL_DIRECT, NULL, 0, buf, sizeof(buf), &n) && n == sizeof(buf) && buf[99] == 8);
+	file = CreateFileA("\\\\.\\LswTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	CloseHandle(file);
+	for (i = WAIT_EVENTS; i--; ) {
+		CHECK(WaitForSingleObject(threads[i], 0) == WAIT_TIMEOUT);
+		wake(WAIT_KERNEL, i);
+		CHECK(WaitForSingleObject(threads[i], 10000) == WAIT_OBJECT_0, "%lu", i);
+		CHECK(GetExitCodeThread(threads[i], &code) && !code, "%lx", code);
+		CloseHandle(threads[i]);
+	}
+	CHECK(!wake(WAKE_COUNT, 0));
+
+	/* waits that end by themselves */
+	thread = start_waiting(WAIT_DELAY, 0);
+	wait_for_count(1);
+	CHECK(WaitForSingleObject(thread, 0) == WAIT_TIMEOUT);
+	CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+	CloseHandle(thread);
+
+	wake(WAKE_LOCK, 0);
+	for (i = 0; i < 3; i++)
+		threads[i] = start_waiting(WAIT_PUSH_LOCK, 0);
+	wait_for_count(3);
+	CHECK(WaitForMultipleObjects(3, threads, FALSE, 20) == WAIT_TIMEOUT);
+	wake(WAKE_UNLOCK, 0);
+	CHECK(WaitForMultipleObjects(3, threads, TRUE, 10000) == WAIT_OBJECT_0);
+	for (i = 0; i < 3; i++)
+		CloseHandle(threads[i]);
+
+	/* a program that goes away */
+	thread = start_waiting(WAIT_ALERTABLE, 3);
+	wait_for_count(1);
+	TerminateThread(thread, 1);
+	wait_for_count(0);
+	CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+	CloseHandle(thread);
+
+	/* files that the driver doesn't close at once */
+	start = seconds();
+	for (i = 0; i < 5; i++) {
+		HANDLE save = dev;
+
+		dev = CreateFileA("\\\\.\\LswTest", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+		CHECK(dev != INVALID_HANDLE_VALUE);
+		wake(SLOW_CLOSE, 0);
+		CloseHandle(dev);
+		dev = save;
+		if (i % 2)
+			wake(WAKE_COUNT, 0);
+	}
+	CHECK(!wake(CLOSE_OVERLAPS, 0));
+	CHECK(seconds() - start >= 0.15, "%f s", seconds() - start);
+
+	/* two that wait for each other */
+	thread = CreateThread(NULL, 0, pong_thread, NULL, 0, NULL);
+	start = seconds();
+	for (i = 0; i < 500; i++) {
+		wake(WAIT_KERNEL, 0);
+		if (!ioctl(IOCTL_WAIT, &wait, sizeof(wait), &status, sizeof(status), NULL))
+			break;
+	}
+	CHECK(i == 500, "%lu", i);
+	printf("     %.0f us for two requests that wait and two that end this\n", (seconds() - start) * 2000);
+	CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+	CHECK(GetExitCodeThread(thread, &code) && !code, "%lu", code);
+	CloseHandle(thread);
 }
 
 static void test_other_process(void)
@@ -871,6 +1011,7 @@ int main(int argc, char **argv)
 	if (start_driver(argc > 1 ? argv[1] : NULL)) {
 		RUN(test_self);
 		RUN(test_requests);
+		RUN(test_waiting);
 		RUN(test_permissions);
 		RUN(test_other_process);
 		RUN(test_notifications);

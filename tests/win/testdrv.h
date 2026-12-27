@@ -22,10 +22,21 @@
 #define IOCTL_LOAD_TWICE	TESTDRV_CTL(14, METHOD_BUFFERED) /* in: WCHAR service key[], out: struct load */
 #define IOCTL_LOAD		TESTDRV_CTL(15, METHOD_BUFFERED) /* in: WCHAR service key[], out: ULONG status */
 #define IOCTL_IN_DIRECT		TESTDRV_CTL(16, METHOD_IN_DIRECT) /* in: UCHAR first value, returns how many bytes count up */
+#define IOCTL_WAIT		TESTDRV_CTL(17, METHOD_BUFFERED) /* in: struct wait, out: ULONG status; returns after that */
+#define IOCTL_WAKE		TESTDRV_CTL(18, METHOD_BUFFERED) /* in: struct wait, out: ULONG number of those that wait */
 
 struct report {
 	ULONG checks, failures;
 	char text[4000];
+};
+
+#define WAIT_EVENTS 16
+enum { WAIT_KERNEL, WAIT_ALERTABLE, WAIT_DELAY, WAIT_PUSH_LOCK, WAKE_COUNT, WAKE_LOCK, WAKE_UNLOCK,
+       SLOW_CLOSE, /* of the file used for this */ CLOSE_OVERLAPS };
+
+struct wait {
+	ULONG how;
+	ULONG event;
 };
 
 /* reads *in, writes *in + 1 to *out */

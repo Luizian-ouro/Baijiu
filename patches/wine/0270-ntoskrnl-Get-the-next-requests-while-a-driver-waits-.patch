@@ -1,0 +1,580 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 22:20:26 +0000
+Subject: [PATCH] ntoskrnl: Get the next requests while a driver waits in a
+ dispatch routine.
+
+On Windows that is the thread of the program, which a driver may let wait for as long as it wants,
+also for something that another request brings. WireGuard does so with programs that read its log.
+A thread that begins to wait now leaves the loop, another one goes on, and the first one
+reports the result of its request itself, as those for file systems do.
+
+Requests for a device wait until files that were closed before are closed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntoskrnl.exe/irql.c             |   5 +-
+ dlls/ntoskrnl.exe/ntoskrnl.c         | 319 ++++++++++++++++++++-------
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |   6 +-
+ dlls/ntoskrnl.exe/sync.c             |  19 +-
+ 4 files changed, 264 insertions(+), 85 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/irql.c b/dlls/ntoskrnl.exe/irql.c
+index 0933671..ee65f3c 100644
+--- a/dlls/ntoskrnl.exe/irql.c
++++ b/dlls/ntoskrnl.exe/irql.c
+@@ -549,8 +549,8 @@ void FASTCALL ExRundownCompleted( ULONG_PTR *ref )
+ DEFINE_FASTCALL1_WRAPPER( ExWaitForRundownProtectionRelease )
+ void FASTCALL ExWaitForRundownProtectionRelease( ULONG_PTR *ref )
+ {
+-    struct user_context *ctx = suspend_user_space();
+     ULONG_PTR old = *ref, prev;
++    struct user_context *ctx;
+ 
+     for (;;)
+     {
+@@ -558,6 +558,8 @@ void FASTCALL ExWaitForRundownProtectionRelease( ULONG_PTR *ref )
+         if (prev == old) break;
+         old = prev;
+     }
++    if (old != RUNDOWN_ACTIVE) leave_request_loop();
++    ctx = suspend_user_space();
+     while ((old = *(volatile ULONG_PTR *)ref) != RUNDOWN_ACTIVE) RtlWaitOnAddress( ref, &old, sizeof(old), NULL );
+     resume_user_space( ctx );
+ }
+@@ -571,6 +573,7 @@ static void acquire_push_lock( EX_PUSH_LOCK *lock, BOOL shared )
+ 
+     if (shared ? RtlTryAcquireSRWLockShared( (RTL_SRWLOCK *)lock ) : RtlTryAcquireSRWLockExclusive( (RTL_SRWLOCK *)lock ))
+         return;
++    leave_request_loop();
+     ctx = suspend_user_space();
+     if (shared) RtlAcquireSRWLockShared( (RTL_SRWLOCK *)lock );
+     else RtlAcquireSRWLockExclusive( (RTL_SRWLOCK *)lock );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index e3c5d45..3720b5b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -731,7 +731,7 @@ NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_context
+     KeEnterCriticalRegion();
+     status = IoCallDriver( device, irp );
+     KeLeaveCriticalRegion();
+-    if (!irp_data->worker) device->CurrentIrp = NULL;
++    if (device->CurrentIrp == irp) device->CurrentIrp = NULL;
+ 
+     if (status != STATUS_PENDING && !irp_data->complete)
+         ERR( "dispatch routine returned %#lx but didn't complete the IRP\n", status );
+@@ -1201,25 +1201,53 @@ static struct list running_closes = LIST_INIT( running_closes );
+ static CONDITION_VARIABLE closes_cv = CONDITION_VARIABLE_INIT;
+ DECLARE_CRITICAL_SECTION(running_closes_cs);
+ 
++/* running_closes_cs must be held */
++static BOOL has_running_close( const struct dispatch_context *request )
++{
++    const struct dispatch_context *context;
++
++    LIST_FOR_EACH_ENTRY( context, &running_closes, struct dispatch_context, close_entry )
++    {
++        if (context->device != request->device || context->ticket >= request->ticket) continue;
++        /* a thread closes its files one after the other */
++        if (is_close_request( request ) && context->client_tid != request->client_tid) continue;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static BOOL must_wait_for_closes( const struct dispatch_context *request )
++{
++    BOOL ret;
++
++    EnterCriticalSection( &running_closes_cs );
++    ret = has_running_close( request );
++    LeaveCriticalSection( &running_closes_cs );
++    return ret;
++}
++
++static void add_running_close( struct dispatch_context *context )
++{
++    EnterCriticalSection( &running_closes_cs );
++    list_add_tail( &running_closes, &context->close_entry );
++    LeaveCriticalSection( &running_closes_cs );
++}
++
++static void remove_running_close( struct dispatch_context *context )
++{
++    EnterCriticalSection( &running_closes_cs );
++    list_remove( &context->close_entry );
++    LeaveCriticalSection( &running_closes_cs );
++    WakeAllConditionVariable( &closes_cv );
++}
++
+ static void wait_for_closes( struct dispatch_context *request )
+ {
+-    BOOL is_close = is_close_request( request );
+     ULONGLONG now, end = GetTickCount64() + 10000;
+-    struct dispatch_context *context;
+-    BOOL found;
+ 
+     EnterCriticalSection( &running_closes_cs );
+-    for (;;)
++    while (has_running_close( request ))
+     {
+-        found = FALSE;
+-        LIST_FOR_EACH_ENTRY( context, &running_closes, struct dispatch_context, close_entry )
+-        {
+-            if (context->device != request->device || context->ticket >= request->ticket) continue;
+-            /* a thread closes its files one after the other */
+-            if (is_close && context->client_tid != request->client_tid) continue;
+-            found = TRUE;
+-        }
+-        if (!found) break;
+         if ((now = GetTickCount64()) >= end)
+         {
+             WARN( "still closing a file on %p\n", request->device );
+@@ -1285,33 +1313,13 @@ static NTSTATUS dispatch_file_system( struct dispatch_context *context )
+     return status;
+ }
+ 
+-static void CALLBACK request_worker( TP_CALLBACK_INSTANCE *instance, void *arg )
++/* The driver has returned, and it isn't the thread that gets the requests which has called it. */
++static void finish_request( struct dispatch_context *context, NTSTATUS status, void *own_thread )
+ {
+-    struct dispatch_context *context = arg;
+     struct irp_data *irp_data = context->irp_data;
+     BOOL complete, canceled;
+-    void *own_thread;
+-    NTSTATUS status;
+     IRP *irp;
+ 
+-    init_driver_thread();
+-    own_thread = NtCurrentTeb()->TEB_THREAD;
+-    irp_data->worker = GetCurrentThreadId();
+-
+-    switch (context->params.type)
+-    {
+-    case IRP_CALL_CREATE:
+-    case IRP_CALL_VOLUME:
+-    case IRP_CALL_FILE:
+-        wait_for_closes( context );
+-        break;
+-    default:
+-        if (is_close_request( context )) wait_for_closes( context );
+-        break;
+-    }
+-
+-    status = call_dispatch_func( context, dispatch_file_system );
+-
+     EnterCriticalSection( &irp_completion_cs );
+     irp = irp_data->irp;
+     canceled = irp_data->canceled;
+@@ -1353,32 +1361,54 @@ static void CALLBACK request_worker( TP_CALLBACK_INSTANCE *instance, void *arg )
+     NtCurrentTeb()->TEB_THREAD = own_thread;
+     if (complete) IoCompleteRequest( irp, IO_NO_INCREMENT );
+     if (canceled) NtTestAlert();  /* it may have come too late */
++}
++
++static void CALLBACK request_worker( TP_CALLBACK_INSTANCE *instance, void *arg )
++{
++    struct dispatch_context *context = arg;
++    struct irp_data *irp_data = context->irp_data;
++    void *own_thread;
++
++    init_driver_thread();
++    own_thread = NtCurrentTeb()->TEB_THREAD;
++    irp_data->worker = GetCurrentThreadId();
+ 
+-    if (is_close_request( context ))
++    switch (context->params.type)
+     {
+-        EnterCriticalSection( &running_closes_cs );
+-        list_remove( &context->close_entry );
+-        LeaveCriticalSection( &running_closes_cs );
+-        WakeAllConditionVariable( &closes_cv );
++    case IRP_CALL_CREATE:
++    case IRP_CALL_VOLUME:
++    case IRP_CALL_FILE:
++        wait_for_closes( context );
++        break;
++    default:
++        if (is_close_request( context )) wait_for_closes( context );
++        break;
+     }
++
++    finish_request( context, call_dispatch_func( context, dispatch_file_system ), own_thread );
++
++    if (is_close_request( context )) remove_running_close( context );
+     ExFreePool( context->in_buff );
+     free( context );
+     if (!InterlockedDecrement( &running_requests )) RtlWakeAddressAll( &running_requests );
+ }
+ 
++static DEVICE_OBJECT *get_request_device( const struct dispatch_context *context )
++{
++    FILE_OBJECT *file = get_request_file( context );
++
++    if (file) return file->DeviceObject;
++    if (context->params.type == IRP_CALL_CREATE) return wine_server_get_ptr( context->params.create.device );
++    return NULL;
++}
++
+ /* Is this a request that must not keep us from getting the next one? */
+ static BOOL queue_request( struct dispatch_context *context, ULONG64 *id )
+ {
+-    FILE_OBJECT *file = get_request_file( context );
++    DEVICE_OBJECT *device = context->device;
+     struct dispatch_context *copy;
+-    static ULONG64 ticket;
+-    DEVICE_OBJECT *device;
+-
+-    if (file) device = file->DeviceObject;
+-    else if (context->params.type == IRP_CALL_CREATE) device = wine_server_get_ptr( context->params.create.device );
+-    else return FALSE;
+ 
+-    if (is_builtin_driver( device->DriverObject )) return FALSE;
++    if (!device || is_builtin_driver( device->DriverObject )) return FALSE;
+     if (!device->Vpb && !get_wine_driver( device->DriverObject )->file_system)
+         return FALSE;
+ 
+@@ -1399,20 +1429,13 @@ static BOOL queue_request( struct dispatch_context *context, ULONG64 *id )
+     copy->user_buffers = FALSE;
+     copy->system_buffer = NULL;
+     copy->answer_size = 0;
+-    copy->device = device;
+-    copy->ticket = ticket++;
+     if (!(copy->irp_data = alloc_irp_data( context->handle )))
+     {
+         free( copy );
+         return FALSE;
+     }
+     *id = copy->irp_data->id;
+-    if (is_close_request( context ))
+-    {
+-        EnterCriticalSection( &running_closes_cs );
+-        list_add_tail( &running_closes, &copy->close_entry );
+-        LeaveCriticalSection( &running_closes_cs );
+-    }
++    if (is_close_request( context )) add_running_close( copy );
+     context->handle = 0;
+     context->in_buff = NULL;
+     InterlockedIncrement( &running_requests );
+@@ -1483,29 +1506,121 @@ PRKTHREAD WINAPI KeGetCurrentThread(void)
+     return thread;
+ }
+ 
+-/***********************************************************************
+- *           wine_ntoskrnl_main_loop   (Not a Windows API)
+- */
+-NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
++/* The thread that gets the requests calls most drivers itself.  On Windows it's the thread of the program
++ * that does so, and a driver can let it wait in the dispatch routine for whatever it wants, even for what
++ * another request brings.  When this happens here, another thread goes on with the requests. */
++static struct
++{
++    HANDLE                   manager;
++    HANDLE                   stop_event;
++    HANDLE                   ended_event;
++    DWORD                    thread;    /* that gets the requests now */
++    struct dispatch_context *context;   /* the request that it has given to a driver */
++    BOOL                     vacant;    /* another one has to do it... */
++    ULONG64                  detached;  /* ... and to tell the server that this request isn't finished yet */
++    unsigned int             spares;    /* threads that wait for that */
++    BOOL                     ended;
++    NTSTATUS                 status;
++} request_loop;
++static SRWLOCK request_loop_lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE request_loop_cv = CONDITION_VARIABLE_INIT;
++
++static BOOL wait_for_turn( ULONG64 *detached )
++{
++    BOOL ret;
++
++    AcquireSRWLockExclusive( &request_loop_lock );
++    request_loop.spares++;
++    while (!request_loop.vacant && !request_loop.ended)
++        SleepConditionVariableSRW( &request_loop_cv, &request_loop_lock, INFINITE, 0 );
++    request_loop.spares--;
++    if ((ret = !request_loop.ended))
++    {
++        request_loop.vacant = FALSE;
++        request_loop.thread = GetCurrentThreadId();
++        *detached = request_loop.detached;
++    }
++    ReleaseSRWLockExclusive( &request_loop_lock );
++    return ret;
++}
++
++static void end_request_loop( NTSTATUS status )
++{
++    AcquireSRWLockExclusive( &request_loop_lock );
++    request_loop.thread = 0;
++    request_loop.status = status;
++    request_loop.ended = TRUE;
++    ReleaseSRWLockExclusive( &request_loop_lock );
++    WakeAllConditionVariable( &request_loop_cv );
++    SetEvent( request_loop.ended_event );
++}
++
++static DWORD WINAPI request_loop_thread( void *arg );
++
++static BOOL start_request_loop_thread(void)
++{
++    HANDLE thread = CreateThread( NULL, 0, request_loop_thread, NULL, 0, NULL );
++
++    if (!thread) ERR( "cannot create a thread for requests, error %lu\n", GetLastError() );
++    else CloseHandle( thread );
++    return thread != NULL;
++}
++
++/* Is this the thread that gets the requests, and does a driver use it at present? */
++BOOL in_request_loop(void)
++{
++    const struct dispatch_context *context;
++
++    if (request_loop.thread != GetCurrentThreadId() || !(context = request_loop.context)) return FALSE;
++    return context->device && !is_builtin_driver( IoGetAttachedDevice( context->device )->DriverObject );
++}
++
++/* the driver is going to wait for something */
++void leave_request_loop(void)
++{
++    struct dispatch_context *context = request_loop.context;
++    struct irp_data *irp_data;
++
++    if (!in_request_loop()) return;
++    if (!request_loop.spares && !start_request_loop_thread()) return;
++    if (!(irp_data = context->irp_data))
++    {
++        if (!(irp_data = alloc_irp_data( context->handle ))) return;
++        context->irp_data = irp_data;
++        context->handle = 0;
++    }
++    if (is_close_request( context )) add_running_close( context );
++    TRACE( "request %s waits\n", wine_dbgstr_longlong( irp_data->id ));
++
++    EnterCriticalSection( &irp_completion_cs );
++    irp_data->worker = GetCurrentThreadId();
++    LeaveCriticalSection( &irp_completion_cs );
++    InterlockedIncrement( &running_requests );
++
++    AcquireSRWLockExclusive( &request_loop_lock );
++    request_loop.context = NULL;
++    request_loop.thread = 0;
++    request_loop.detached = irp_data->id;
++    request_loop.vacant = TRUE;
++    ReleaseSRWLockExclusive( &request_loop_lock );
++    WakeConditionVariable( &request_loop_cv );
++}
++
++static DWORD WINAPI request_loop_thread( void *arg )
+ {
+-    HANDLE manager = get_device_manager();
+     struct dispatch_context context = {.in_size = 4096};
++    static ULONG64 ticket;  /* of the next request, in the order of the server */
+     NTSTATUS status = STATUS_SUCCESS;
+-    struct wine_driver *driver;
+     ULONG64 detached = 0;
+     void *own_thread;
+     HANDLE handles[2];
+-    DWORD timeout;
+-    LONG count;
+ 
+-    PsInitialSystemProcess = IoGetCurrentProcess();
++    init_driver_thread();
+     own_thread = NtCurrentTeb()->TEB_THREAD;
+-    init_security();
++    handles[0] = request_loop.stop_event;
++    handles[1] = request_loop.manager;
+ 
+-    pnp_manager_start();
+-
+-    handles[0] = stop_event;
+-    handles[1] = manager;
++    if (!wait_for_turn( &detached )) return 0;
+ 
+     for (;;)
+     {
+@@ -1513,8 +1628,8 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+         if (!context.in_buff && !(context.in_buff = alloc_irp_buffer( context.in_size, FALSE )))
+         {
+             ERR( "failed to allocate buffer\n" );
+-            status = STATUS_NO_MEMORY;
+-            goto done;
++            end_request_loop( STATUS_NO_MEMORY );
++            return 0;
+         }
+         context.in_size = get_irp_buffer_size( context.in_buff );
+ 
+@@ -1522,7 +1637,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+ 
+         SERVER_START_REQ( get_next_device_request )
+         {
+-            req->manager  = wine_server_obj_handle( manager );
++            req->manager  = wine_server_obj_handle( request_loop.manager );
+             req->prev     = wine_server_obj_handle( context.handle );
+ 
+             if (detached)
+@@ -1603,11 +1718,37 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+             assert( context.params.type != IRP_CALL_NONE && context.params.type < ARRAY_SIZE(dispatch_funcs) );
+             context.user_buffers = FALSE;
+             context.system_buffer = NULL;
++            context.answer_size = 0;
+             if (context.params.type == IRP_CALL_SECTION) get_request_section( &context );
++            context.device = get_request_device( &context );
++            context.ticket = ticket++;
+             if (context.params.type == IRP_CALL_FREE || context.params.type == IRP_CALL_CANCEL)
+                 status = dispatch_funcs[context.params.type]( &context );
+             else if (!queue_request( &context, &detached ))
++            {
++                request_loop.context = &context;
++                if (must_wait_for_closes( &context ))
++                {
++                    leave_request_loop();
++                    wait_for_closes( &context );
++                }
+                 status = call_dispatch_func( &context, dispatch_funcs[context.params.type] );
++                if (request_loop.thread == GetCurrentThreadId()) request_loop.context = NULL;
++                else
++                {
++                    /* it has waited, see leave_request_loop() */
++                    finish_request( &context, status, own_thread );
++                    if (is_close_request( &context )) remove_running_close( &context );
++                    context.irp_data = NULL;
++                    context.handle = 0;
++                    if (!InterlockedDecrement( &running_requests )) RtlWakeAddressAll( &running_requests );
++                    if (!wait_for_turn( &detached ))
++                    {
++                        ExFreePool( context.in_buff );
++                        return 0;
++                    }
++                }
++            }
+             if (!context.in_buff) context.in_size = 4096;
+             break;
+         case STATUS_BUFFER_OVERFLOW:
+@@ -1622,16 +1763,38 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+                 if (ret == WAIT_OBJECT_0)
+                 {
+                     ExFreePool( context.in_buff );
+-                    status = STATUS_SUCCESS;
+-                    goto done;
++                    end_request_loop( STATUS_SUCCESS );
++                    return 0;
+                 }
+                 if (ret != WAIT_IO_COMPLETION) break;
+             }
+             break;
+         }
+     }
++}
++
++/***********************************************************************
++ *           wine_ntoskrnl_main_loop   (Not a Windows API)
++ */
++NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
++{
++    struct wine_driver *driver;
++    DWORD timeout;
++    LONG count;
++
++    request_loop.manager = get_device_manager();
++    request_loop.stop_event = stop_event;
++    if (!(request_loop.ended_event = CreateEventW( NULL, TRUE, FALSE, NULL ))) return STATUS_NO_MEMORY;
++
++    PsInitialSystemProcess = IoGetCurrentProcess();
++    init_security();
++
++    pnp_manager_start();
++
++    request_loop.vacant = TRUE;
++    if (!start_request_loop_thread()) return STATUS_NO_MEMORY;
++    WaitForSingleObject( request_loop.ended_event, INFINITE );
+ 
+-done:
+     /* the drivers cannot go away before they have returned */
+     for (timeout = 0; timeout < 5000 && (count = ReadNoFence( &running_requests )); timeout += 100)
+     {
+@@ -1651,7 +1814,7 @@ done:
+         pnp_manager_stop_driver( driver );
+     wine_rb_destroy( &wine_drivers, unload_driver, NULL );
+     pnp_manager_stop();
+-    return status;
++    return request_loop.status;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 3487059..ed58d57 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -250,10 +250,9 @@ struct dispatch_context
+     struct file_section *section;
+     BOOL             section_image;
+     BOOL             section_write;
+-    /* only for a worker thread */
+-    struct list      close_entry; /* in running_closes */
+     DEVICE_OBJECT   *device;
+     ULONG64          ticket;
++    struct list      close_entry; /* in running_closes, when another thread gets the next requests */
+ };
+ 
+ NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_context *context );
+@@ -373,6 +372,9 @@ static inline struct wine_driver *get_wine_driver( DRIVER_OBJECT *driver )
+ 
+ void ObReferenceObject( void *obj );
+ 
++extern BOOL in_request_loop(void);
++extern void leave_request_loop(void);
++
+ /* drivers read the current thread from the TEB, so it has to be there before we call one */
+ static inline void init_driver_thread(void)
+ {
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+index f73c75c..cd36648 100644
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -46,7 +46,7 @@ static NTSTATUS wait_for_objects( ULONG count, DISPATCHER_HEADER **objs, WAIT_TY
+ {
+     HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+     struct user_context *ctx = NULL;
+-    NTSTATUS ret;
++    NTSTATUS ret = STATUS_TIMEOUT;
+     ULONG i;
+ 
+     /* We co-opt DISPATCHER_HEADER.WaitListHead:
+@@ -97,12 +97,22 @@ static NTSTATUS wait_for_objects( ULONG count, DISPATCHER_HEADER **objs, WAIT_TY
+ 
+     if (!timeout || timeout->QuadPart)
+     {
++        if (in_request_loop())
++        {
++            LARGE_INTEGER zero = {{0}};
++
++            ret = NtWaitForMultipleObjects( count, handles, wait_type, alertable, &zero );
++            if (ret == STATUS_TIMEOUT) leave_request_loop();
++        }
+         /* somebody else may need the address space, or our changes, to wake us */
+-        ctx = suspend_user_space();
+-        sync_locked_mappings();
++        if (ret == STATUS_TIMEOUT)
++        {
++            ctx = suspend_user_space();
++            sync_locked_mappings();
++        }
+     }
+ 
+-    ret = NtWaitForMultipleObjects( count, handles, wait_type, alertable, timeout );
++    if (ret == STATUS_TIMEOUT) ret = NtWaitForMultipleObjects( count, handles, wait_type, alertable, timeout );
+     /* waits of the kernel don't run user APCs */
+     if (ret == STATUS_USER_APC && mode == KernelMode) ret = STATUS_ALERTED;
+ 
+@@ -833,6 +843,7 @@ NTSTATUS WINAPI KeDelayExecutionThread( KPROCESSOR_MODE mode, BOOLEAN alertable,
+ 
+     TRACE("mode %d, alertable %u, timeout %p.\n", mode, alertable, timeout);
+ 
++    if (timeout->QuadPart) leave_request_loop();
+     ctx = suspend_user_space();
+     sync_locked_mappings();
+     ret = NtDelayExecution( alertable, timeout );
+-- 
+2.43.0
+

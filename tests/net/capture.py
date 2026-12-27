@@ -33,14 +33,25 @@ def unshare():
         raise OSError(ctypes.get_errno(), "unshare")
 
 
-def netlink(kind, flags, body, attrs):
-    """a request to rtnetlink"""
-    def attr(t, v):
-        if isinstance(v, list):
-            v = b"".join(attr(*x) for x in v)
-        return struct.pack("=HH", len(v) + 4, t) + v + bytes(-len(v) % 4)
+def attr(t, v):
+    """a netlink attribute, with others in it if the value is a list"""
+    if isinstance(v, list):
+        v = b"".join(attr(*x) for x in v)
+    return struct.pack("=HH", len(v) + 4, t) + v + bytes(-len(v) % 4)
 
-    data = body + b"".join(attr(*a) for a in attrs)
+
+def attrs(data):
+    ret = {}
+    while len(data) >= 4:
+        size, t = struct.unpack_from("=HH", data)
+        ret[t & 0x3fff] = data[4:size]
+        data = data[(size + 3) & ~3:]
+    return ret
+
+
+def netlink(kind, flags, body, attributes):
+    """a request to rtnetlink"""
+    data = body + b"".join(attr(*a) for a in attributes)
     s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
     s.send(struct.pack("=IHHII", len(data) + 16, kind, 5 | flags, 1, 0) + data)
     reply = s.recv(8192)
@@ -96,9 +107,6 @@ def setup():
 
 
 def make_veth(there):
-    def attr(t, v):
-        return struct.pack("=HH", len(v) + 4, t) + v + bytes(-len(v) % 4)
-
     peer = bytes(16) + attr(3, b"far\0") + attr(28, struct.pack("=I", there))  # IFLA_NET_NS_FD
     info = attr(1, b"veth\0") + attr(2, attr(1, peer))
     netlink(16, 0x600, bytes(16), [(3, b"near\0"), (18, info)])

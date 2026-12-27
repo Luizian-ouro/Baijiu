@@ -41,6 +41,8 @@ d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https:/
 50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a git.zip https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip
 36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebca8f62a5 tap.zip https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip
 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+772c0b1463d8d2212716f43f06f4594d880dea4f735165bd68e388fc41b81605 wireguard.zip https://download.wireguard.com/wireguard-nt/wireguard-nt-0.10.1.zip
+6e5d4359865277430d4ae88c73fb7e648a0ed8e81aea5002478179cfcb0bb0e1 com0com.zip https://downloads.sourceforge.net/project/com0com/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip
 "
 
 if [ "$1" = fetch ]; then
@@ -106,7 +108,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun wireguard com0com}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -308,6 +310,36 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		check "Wintun 64-bit" ", 0 failures" "$top/build/win/wintun64.exe" "$(win "$work/wintun/wintun/bin/amd64/wintun.dll")"
 		check "Wintun 32-bit" ", 0 failures" "$top/build/win/wintun32.exe" "$(win "$work/wintun/wintun/bin/x86/wintun.dll")"
 		check "interface is gone" "" sh -c '! ls -d /sys/class/net/lsw*'
+		;;
+	wireguard)
+		# the driver that WireGuard for Windows uses, through its library, with an independent peer and that of Linux
+		unpack wireguard
+		modprobe tun 2>/dev/null
+		for a in "64 amd64" "32 x86"; do
+			for kernel in "" --kernel; do
+				check "WireGuard ${a% *}-bit ${kernel:+with that of Linux}" ", 0 failures" \
+					python3 "$top/tests/net/wireguard.py" $kernel "$top/build/tools/lsw" \
+					"$top/build/win/wireguard${a% *}.exe" "$(win "$work/wireguard/wireguard-nt/bin/${a#* }/wireguard.dll")"
+			done
+		done
+		;;
+	com0com)
+		# pairs of serial ports that are connected with each other
+		unpack com0com
+		check "com0com installation" "" env CNC_INSTALL_COMX_COMX_PORTS=YES CNC_INSTALL_CNCA0_CNCB0_PORTS=YES \
+			./com0com/Setup_com0com_v3.0.0.0_W7_x64_signed.exe /S
+		dir='C:\Program Files (x86)\com0com'
+		printf '@echo off\r\ncd /d "%s"\r\n"%s" %%*\r\n' "$dir" "$dir\setupc.exe" > setupc.bat
+		printf '@echo off\r\n"%s" /S _?=%s\r\n' "$dir\uninstall.exe" "$dir" > uninstall.bat
+		for a in 64 32; do
+			check "serial ports $a-bit" ", 0 failures" "$top/build/win/serial$a.exe"
+		done
+		check "com0com, another pair" "CNCB2 PortName=COM21" "$top/build/tools/lsw" cmd /c setupc.bat \
+			install 2 PortName=COM20 PortName=COM21
+		check "mode" "Baud:            19200" "$top/build/tools/lsw" mode com20 19200,e,7,2
+		check "com0com, removal of a pair" "Removed CNCB2" "$top/build/tools/lsw" cmd /c setupc.bat remove 2
+		check "com0com removal" "" "$top/build/tools/lsw" cmd /c uninstall.bat
+		check "ports are gone" "not currently available" sh -c '"$1" mode com21; true' - "$top/build/tools/lsw"
 		;;
 	electron)
 		desktop

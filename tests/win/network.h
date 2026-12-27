@@ -14,7 +14,7 @@
 
 static NET_LUID luid;	/* the adapter */
 
-static void swap_bytes(BYTE *a, BYTE *b, UINT count)
+static inline void swap_bytes(BYTE *a, BYTE *b, UINT count)
 {
 	BYTE tmp;
 

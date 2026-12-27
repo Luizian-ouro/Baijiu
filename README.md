@@ -112,6 +112,8 @@ Drivers can also bring file systems of their own. WinFsp and Dokan, on which SSH
 others are built, install with their own setup programs, and their drives, folders and network shares
 work in all Windows programs, `net use` included. Linux programs don't see them.
 
+Virtual serial ports work too: com0com makes pairs of connected ports for programs that expect a device at `COM5`.
+
 Network adapters that a driver makes, such as the TAP adapter of OpenVPN or those of Wintun, become network
 interfaces of Linux with the names `lsw0`, `lsw1` and so on. So a VPN client for Windows works for the whole machine, Linux
 programs included, like one for Linux. The administrator has to allow it, for the members of a group:
@@ -127,6 +129,9 @@ and every Windows program that they run, can then read and change the traffic of
 want**, as anybody can who installs a VPN client or a packet filter. They can't change the interfaces that Linux has
 itself. Name servers that a VPN brings along are used where systemd-resolved is in charge of them.
 
+WireGuard's own driver works, too, with its encryption and its sockets in the driver as on Windows. (On Linux, the WireGuard
+that Linux has is faster; this is for programs that bring theirs along.)
+
 The same right lets drivers look at packets: WinDivert, and programs that are built on it such as GoodbyeDPI, can read, block,
 change and make up the IP packets of the machine, those of Linux programs included. Each packet then takes a detour through
 the driver and often through the program too, which costs a lot of speed while such a program runs. Its rules go away with it,
@@ -135,7 +140,7 @@ also when it crashes.
 Rules of the Windows Firewall that block something, and filters that programs add to the Windows Filtering Platform, such
 as the "kill switch" of a VPN client, apply to the Windows programs of the same prefix. **They don't apply to Linux programs,
 and they are no protection against a program that means harm**, because it can go around them. Name lookups are not covered
-either: Linux does them for the Windows programs. Unlike on Windows, connections from outside are allowed unless something
+either, which Linux does for the Windows programs, nor what drivers send themselves. Unlike on Windows, connections from outside are allowed unless something
 blocks them. To protect the machine, use the firewall of Linux.
 
 Programs that talk to USB devices themselves, such as tools that flash, configure or debug a

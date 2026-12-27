@@ -138,6 +138,19 @@ a message always means a switch to another process, checks of who the sender is,
 views of shared memory, all of which the server knows about already. The events, semaphores
 and completion ports that announce the messages are those of the module.
 
+### Pipes of the shell
+
+In `ls | lsw program.exe | less`, the program gets a pipe of Linux as its input and one as its output. Wine reads from
+and writes to them directly, but programs do more with pipes: they look what is there without taking it, wait until something
+comes, ask how much room there is, or switch a pipe to a mode that never waits. Upstream Wine says that these are pipes, but these
+functions fail; Proton says that they are character devices, and then programs believe that they talk to a person. Python, for example,
+started its prompt instead of reading a script.
+
+In LSW they are pipes, and the functions work. Data can be looked at with `tee()`, which copies it to another pipe without taking it
+from the first. A thread that has to wait for data lets wineserver wait, so that `CancelSynchronousIo()` can end it; if
+data is there already, wineserver has nothing to do with it. Sockets, which Node.js and others use for the programs that they start,
+are treated the same way.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel
@@ -163,6 +176,12 @@ them. LSW adds:
   see [Network drivers](#network-drivers-ndissys).
 * **A list of the drivers** in `NtQuerySystemInformation(SystemModuleInformation)` and
   `EnumDeviceDrivers()`, which programs use to find out whether theirs is loaded and which version it is.
+* **Requests that wait.** On Windows, the thread of the program is in the driver, which can let it wait there for as long
+  as it wants, even for something that another request brings. Here one thread gets the requests of a driver host
+  and calls the drivers one after the other, because that is fast and spares simple drivers some trouble. When a driver
+  begins to wait, another thread goes on with the next requests, and the first one reports the result once the driver returns.
+  Only closing a file is different: a program can count on the driver having finished when `CloseHandle()` returns, so
+  later requests for the same device wait for that. File system drivers get each request in a thread of its own.
 * **Interrupt levels, DPCs, APCs** and the locks that depend on them, as far as they make
   sense for threads that the Linux scheduler can preempt at any time.
 * **Privileged instructions** are emulated if they have a meaning here, such as reading
@@ -476,8 +495,29 @@ listens for the first time. Here they are allowed by default, since nothing woul
 action to "block", it is enforced, and then the rules that allow something count, too. Rules for a service, for packages, for
 certain ICMP messages or for authenticated connections have no effect.
 
-What is missing: filter and protocol drivers, drivers for NDIS 5, sockets for drivers (WSK, which WireGuard-NT uses), addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
+#### Sockets for drivers (`netio.sys`)
+
+Drivers don't have Winsock, but Winsock Kernel (WSK). WireGuard's driver for Windows sends and receives its encrypted packets
+with it. In LSW these are sockets of Linux that belong to the process of the driver. They don't go through wineserver, so
+filters and the rules of the Windows Firewall don't apply to them.
+
+WSK never waits: each function takes a request (IRP) and finishes it later. What Linux can do at once is finished at
+once. For the rest there is one thread for all sockets of a driver host, which waits with `epoll` and also calls the functions
+that the driver has registered for data, connections and ends of connections. Datagrams are sent and received many at a time
+where Linux and the driver allow it.
+
+`netio.sys` has the functions of `iphlpapi.dll` for drivers, too: interfaces, addresses, routes, and notifications
+about them. `WskSendEx` and `WskReceiveEx`, and the registrar that connects drivers with other network modules (NMR), are missing.
+
+What is missing: filter and protocol drivers, drivers for NDIS 5, addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
 network cards need interrupts and DMA, so their drivers don't work at all.
+
+### Serial ports (`msports.dll`)
+
+A port that a driver makes, like those of com0com or of USB adapters, needs a number. `msports.dll` keeps a list of the numbers
+that belong to a device, whether it is there or not, in the registry where Windows has it. When a device of the class "Ports" is
+installed, it gets the first free number, and gives it back when it is removed. `mountmgr.sys`, which gives numbers to the ports
+of Linux (`/dev/ttyS0`, `/dev/ttyUSB0`), leaves out those that are taken.
 
 ### Installing drivers (`setupapi.dll`, `newdev.dll`, `pnputil.exe`)
 

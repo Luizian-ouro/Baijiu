@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive propsys listgroup tasks tap swdevice wintun firewall
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys)
@@ -50,6 +50,12 @@ CONSOLE += callout
 TARGETS += $(foreach a,32 64,$(O)/callout$(a).exe $(O)/testwfp$(a).sys)
 endif
 
+# the same with sockets
+ifneq ($(and $(wildcard $(WINESRC)/dlls/netio.sys/unixlib.h),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += wsk
+TARGETS += $(foreach a,32 64,$(O)/wsk$(a).exe $(O)/testwsk$(a).sys)
+endif
+
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
@@ -83,10 +89,14 @@ files_LIBS = -municode
 tasks_LIBS = -municode -loleaut32 -ladvapi32 -ltaskschd
 tap_LIBS = -liphlpapi -lws2_32 -lole32 -ladvapi32
 wintun_LIBS = -liphlpapi -lws2_32 -lole32
+wireguard_LIBS = -liphlpapi -lws2_32 -lole32
 firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32 -lws2_32
 wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
+wsk_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 callout_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 swdevice_LIBS = -lsetupapi -lcfgmgr32 -ladvapi32 -luser32
+serial_LIBS = -lsetupapi -ladvapi32
+stdio_LIBS = -lntdll
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
 all: $(TARGETS)
@@ -158,7 +168,7 @@ $(foreach p,wfp callout,$(O)/$(p)32.exe $(O)/$(p)64.exe): $(FWPHDRS) $(O)/includ
 $(foreach p,wfp callout,$(O)/$(p)32.exe $(O)/$(p)64.exe): CFLAGS += -I$(O)/include
 $(O)/callout32.exe $(O)/callout64.exe: testwfp.h
 
-$(foreach l,ndis fwpkclnt,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
+$(foreach l,ndis fwpkclnt netio,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
 	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
 WFPLIBS = $(call WINELIB,fwpkclnt,$(1)) $(call WINELIB,ndis,$(1))
 TESTWFP_DEPS = testwfp.c testwfp.h $(wildcard wfpcompat/*.h) $(FWPSHDRS) $(FWPHDRS) \
@@ -169,6 +179,19 @@ $(O)/testwfp32.sys: $(TESTWFP_DEPS) $(call WFPLIBS,i386)
 $(O)/testwfp64.sys: $(TESTWFP_DEPS) $(call WFPLIBS,x86_64)
 	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WFPLIBS,x86_64) -lntoskrnl -lhal -lgcc
+
+$(O)/include/wsk.h: $(O)/include/%.h: $(WINESRC)/include/ddk/%.h
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/wsk32.exe $(O)/wsk64.exe: testwsk.h $(O)/include/wsk.h
+$(O)/wsk32.exe $(O)/wsk64.exe: CFLAGS += -I$(O)/include
+TESTWSK_DEPS = testwsk.c testwsk.h $(wildcard wskcompat/*.h) $(O)/include/wsk.h
+$(O)/testwsk32.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,i386)
+	$(CC32) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+		$(call WINELIB,netio,i386) -lntoskrnl -lhal -lgcc
+$(O)/testwsk64.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,x86_64)
+	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+		$(call WINELIB,netio,x86_64) -lntoskrnl -lhal -lgcc
 
 # KMDF_VERSION is the minor version whose headers the driver is built with
 KMDF_VERSION ?= 15

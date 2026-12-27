@@ -1,0 +1,667 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 23:09:13 +0000
+Subject: [PATCH] server, ntdll: Make pipes of Unix behave like anonymous
+ pipes.
+
+Proton says that they are character devices, because functions for pipes failed.  That makes programs
+believe that they talk to a person: Python started its prompt for "echo ... | python.exe".
+
+Now they can be peeked at, tell their state, can be in non-blocking mode, reading nothing waits for data,
+CancelSynchronousIo() works, and errors are those of pipes.  The same goes for sockets, which node.js and
+others use for their child processes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/file.c         | 324 ++++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/server.c       |  20 ++
+ dlls/ntdll/unix/unix_private.h |   1 +
+ server/fd.c                    |  17 ++
+ server/file.c                  |   6 +
+ server/file.h                  |   1 +
+ server/named_pipe.c            |   9 +-
+ server/protocol.def            |   3 +
+ 8 files changed, 374 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 1e00063..1d67ad8 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5753,6 +5753,69 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
+ }
+ 
+ 
++/*
++ * Pipes of Unix, which Windows programs get as standard input and output.  They do what anonymous pipes
++ * of Windows do.  Sockets take their place if the parent process prefers them.
++ */
++
++#ifndef POLLRDHUP
++#define POLLRDHUP 0
++#endif
++
++/* the size of the buffer, and the bytes in it that haven't been read */
++static ULONG get_unix_pipe_size( int fd )
++{
++#ifdef F_GETPIPE_SZ
++    int size = fcntl( fd, F_GETPIPE_SZ );
++    if (size > 0) return size;
++#endif
++    return 65536;
++}
++
++static ULONG get_unix_pipe_data( int fd )
++{
++    int avail = 0;
++    if (ioctl( fd, FIONREAD, &avail ) || avail < 0) return 0;
++    return avail;
++}
++
++/* can the program read from it, or write to it? */
++static BOOL is_unix_pipe_reader( int fd )
++{
++    int flags = fcntl( fd, F_GETFL );
++    return flags != -1 && (flags & O_ACCMODE) != O_WRONLY;
++}
++
++/* FilePipeLocalInformation */
++static void get_unix_pipe_info( int fd, FILE_PIPE_LOCAL_INFORMATION *info )
++{
++    ULONG used, size = get_unix_pipe_size( fd );
++    struct pollfd pfd = { .fd = fd, .events = POLLOUT };
++    int flags = fcntl( fd, F_GETFL );
++
++    memset( info, 0, sizeof(*info) );
++    info->NamedPipeType          = FILE_PIPE_TYPE_BYTE;
++    info->NamedPipeConfiguration = (flags & O_ACCMODE) == O_RDWR ? FILE_PIPE_FULL_DUPLEX : FILE_PIPE_INBOUND;
++    info->MaximumInstances       = 1;
++    info->CurrentInstances       = 1;
++    info->InboundQuota           = size;
++    info->OutboundQuota          = size;
++    info->WriteQuotaAvailable    = size;
++    info->NamedPipeState         = FILE_PIPE_CONNECTED_STATE;
++    info->NamedPipeEnd           = (flags & O_ACCMODE) == O_WRONLY ? FILE_PIPE_CLIENT_END : FILE_PIPE_SERVER_END;
++
++    if ((flags & O_ACCMODE) != O_WRONLY) info->ReadDataAvailable = get_unix_pipe_data( fd );
++    if ((flags & O_ACCMODE) != O_RDONLY)
++    {
++        /* small writes can fill the buffer with less data */
++        used = (flags & O_ACCMODE) == O_WRONLY ? get_unix_pipe_data( fd ) : 0;
++        if (poll( &pfd, 1, 0 ) <= 0) info->WriteQuotaAvailable = 0;
++        else if (used < size) info->WriteQuotaAvailable = max( size - used, PIPE_BUF );
++        else info->WriteQuotaAvailable = PIPE_BUF;
++    }
++}
++
++
+ /******************************************************************************
+  *              query_information_file  (see NtQueryInformationFile in filter.c)
+  */
+@@ -5840,6 +5903,7 @@ NTSTATUS query_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+         0,                                             /* FileKnownFolderInformation */
+     };
+ 
++    enum server_fd_type type;
+     struct stat st;
+     int fd, needs_close = FALSE;
+     ULONG attr;
+@@ -5855,6 +5919,26 @@ NTSTATUS query_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+         return server_get_file_info( handle, io, ptr, len, class );
+     if (class <= 0 || class >= FileMaximumInformation)
+         return io->Status = STATUS_INVALID_INFO_CLASS;
++    if (class == FilePipeInformation || class == FilePipeLocalInformation)
++    {
++        if (len < info_sizes[class]) return io->Status = STATUS_INFO_LENGTH_MISMATCH;
++        if (server_get_unix_fd( handle, 0, &fd, &needs_close, &type, &options ) || type != FD_TYPE_PIPE)
++        {
++            if (needs_close) close( fd );
++            return server_get_file_info( handle, io, ptr, len, class );
++        }
++        if (class == FilePipeInformation)
++        {
++            FILE_PIPE_INFORMATION *info = ptr;
++            info->ReadMode = FILE_PIPE_BYTE_STREAM_MODE;
++            info->CompletionMode = (options & FD_OPTION_NONBLOCKING) ? FILE_PIPE_COMPLETE_OPERATION
++                                                                     : FILE_PIPE_QUEUE_OPERATION;
++        }
++        else get_unix_pipe_info( fd, ptr );
++        if (needs_close) close( fd );
++        io->Information = info_sizes[class];
++        return io->Status = STATUS_SUCCESS;
++    }
+     if (!info_sizes[class])
+     {
+         if (driver_get_file_info( handle, io, ptr, len, class, &status )) return status;
+@@ -5863,7 +5947,7 @@ NTSTATUS query_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+     if (len < info_sizes[class])
+         return io->Status = STATUS_INFO_LENGTH_MISMATCH;
+ 
+-    if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &options )))
++    if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, &type, &options )))
+     {
+         if (status != STATUS_BAD_DEVICE_TYPE) return io->Status = status;
+         if (driver_get_file_info( handle, io, ptr, len, class, &status )) return status;
+@@ -5890,6 +5974,11 @@ NTSTATUS query_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+             {
+                 fill_file_info( &st, attr, info, class );
+                 info->DeletePending = FALSE; /* FIXME */
++                if (type == FD_TYPE_PIPE)
++                {
++                    info->AllocationSize.QuadPart = 2 * get_unix_pipe_size( fd );
++                    info->EndOfFile.QuadPart = is_unix_pipe_reader( fd ) ? get_unix_pipe_data( fd ) : 0;
++                }
+             }
+         }
+         break;
+@@ -6153,6 +6242,7 @@ NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+                 status = wine_server_call( req );
+             }
+             SERVER_END_REQ;
++            if (!status) server_set_unix_fd_option( handle, FD_OPTION_NONBLOCKING, info->CompletionMode );
+         }
+         else status = STATUS_INVALID_PARAMETER_3;
+         break;
+@@ -7113,6 +7203,7 @@ static unsigned int get_io_timeouts( HANDLE handle, enum server_fd_type type, UL
+     }
+     case FD_TYPE_SOCKET:
+     case FD_TYPE_CHAR:
++    case FD_TYPE_PIPE:
+         if (is_read) timeouts->interval = 0;  /* return as soon as we got something */
+         break;
+     default:
+@@ -7163,6 +7254,7 @@ static NTSTATUS get_io_avail_mode( HANDLE handle, enum server_fd_type type, BOOL
+     }
+     case FD_TYPE_SOCKET:
+     case FD_TYPE_CHAR:
++    case FD_TYPE_PIPE:
+         *avail_mode = TRUE;
+         break;
+     default:
+@@ -7518,6 +7610,184 @@ static NTSTATUS cancel_async_file_read( HANDLE handle, IO_STATUS_BLOCK *io )
+     return count ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+ }
+ 
++/* check if there is something to read; STATUS_PIPE_EMPTY if not, and STATUS_PIPE_BROKEN if there never will be */
++static unsigned int check_unix_pipe( int fd, int timeout )
++{
++    struct pollfd pfd = { .fd = fd, .events = POLLIN | POLLRDHUP };
++    int ret;
++
++    while ((ret = poll( &pfd, 1, timeout )) == -1)
++        if (errno != EINTR) return errno_to_status( errno );
++
++    if (!ret) return STATUS_PIPE_EMPTY;
++    if (pfd.revents & POLLNVAL) return STATUS_INVALID_HANDLE;
++    if (get_unix_pipe_data( fd )) return STATUS_SUCCESS;
++    return (pfd.revents & (POLLHUP | POLLERR | POLLRDHUP)) ? STATUS_PIPE_BROKEN : STATUS_PIPE_EMPTY;
++}
++
++/* read what is there; reading nothing means waiting for data */
++static unsigned int read_unix_pipe( int fd, void *buffer, ULONG length, int timeout, ULONG_PTR *total )
++{
++    unsigned int status;
++    int ret;
++
++    *total = 0;
++    for (;;)
++    {
++        if ((status = check_unix_pipe( fd, timeout )) || !length) return status;
++        if ((ret = virtual_locked_read( fd, buffer, length )) > 0)
++        {
++            *total = ret;
++            return STATUS_SUCCESS;
++        }
++        if (!ret) return STATUS_PIPE_BROKEN;
++        if (errno == EAGAIN) return STATUS_PIPE_EMPTY;
++        if (errno != EINTR) return errno_to_status( errno );
++    }
++}
++
++struct async_pipe_read
++{
++    struct async_fileio io;
++    char               *buffer;
++    ULONG               length;
++    unsigned int       *status;
++    ULONG_PTR          *total;
++};
++
++static BOOL async_read_pipe_proc( void *user, ULONG_PTR *info, unsigned int *status )
++{
++    struct async_pipe_read *read = user;
++    int fd, needs_close;
++
++    *info = 0;
++    if (*status == STATUS_ALERTED &&
++        !(*status = server_get_unix_fd( read->io.handle, FILE_READ_DATA, &fd, &needs_close, NULL, NULL )))
++    {
++        *status = read_unix_pipe( fd, read->buffer, read->length, 0, info );
++        if (needs_close) close( fd );
++        if (*status == STATUS_PIPE_EMPTY) return FALSE;
++    }
++    /* the thread is still waiting in read_unix_pipe_sync() */
++    *read->status = *status;
++    *read->total  = *info;
++    release_fileio( &read->io );
++    return TRUE;
++}
++
++static unsigned int read_unix_pipe_sync( HANDLE handle, int fd, client_ptr_t iosb, void *buffer, ULONG length,
++                                         BOOL nonblocking, ULONG_PTR *total )
++{
++    struct async_pipe_read *read;
++    unsigned int status, result = STATUS_PIPE_BROKEN;
++    HANDLE event;
++
++    status = read_unix_pipe( fd, buffer, length, nonblocking ? 0 : 2, total );
++    if (nonblocking || status != STATUS_PIPE_EMPTY) return status;
++
++    /* the server has to know that this thread is waiting, for NtCancelSynchronousIoFile() */
++
++    if ((status = NtCreateEvent( &event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE ))) return status;
++    if (!(read = (struct async_pipe_read *)alloc_fileio( sizeof(*read), async_read_pipe_proc, handle )))
++    {
++        NtClose( event );
++        return STATUS_NO_MEMORY;
++    }
++    read->buffer = buffer;
++    read->length = length;
++    read->status = &result;
++    read->total  = total;
++
++    SERVER_START_REQ( register_async )
++    {
++        req->type   = ASYNC_TYPE_READ;
++        req->count  = length;
++        req->async  = server_async( handle, &read->io, event, NULL, NULL, iosb );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++
++    if (status == STATUS_PENDING)
++    {
++        NtWaitForSingleObject( event, FALSE, NULL );
++        status = result;
++    }
++    else free( read );
++    NtClose( event );
++    return status;
++}
++
++/* write as much as is possible without waiting */
++static unsigned int write_unix_pipe_nonblocking( int fd, const char *buffer, ULONG length, UINT *total )
++{
++    struct pollfd pfd = { .fd = fd, .events = POLLOUT };
++    int ret;
++
++    while (*total < length)
++    {
++        if ((ret = poll( &pfd, 1, 0 )) != -1)
++        {
++            if (!ret) break;
++            /* a pipe that is ready has room for that many bytes */
++            ret = write( fd, buffer + *total, min( length - *total, PIPE_BUF ));
++        }
++        if (ret >= 0) *total += ret;
++        else if (errno == EAGAIN) break;
++        else if (errno == EPIPE) return STATUS_PIPE_CLOSING;
++        else if (errno != EINTR) return errno_to_status( errno );
++    }
++    return STATUS_SUCCESS;
++}
++
++/* FSCTL_PIPE_PEEK */
++static unsigned int peek_unix_pipe( HANDLE handle, FILE_PIPE_PEEK_BUFFER *buffer, ULONG size, ULONG_PTR *ret_size )
++{
++    int fd, needs_close, count = 0;
++    unsigned int status;
++
++    if (size < offsetof( FILE_PIPE_PEEK_BUFFER, Data )) return STATUS_INFO_LENGTH_MISMATCH;
++    size -= offsetof( FILE_PIPE_PEEK_BUFFER, Data );
++
++    if ((status = server_get_unix_fd( handle, FILE_READ_DATA, &fd, &needs_close, NULL, NULL ))) return status;
++
++    status = check_unix_pipe( fd, 0 );
++    if (!status || status == STATUS_PIPE_EMPTY)
++    {
++        ULONG avail = status ? 0 : get_unix_pipe_data( fd );
++
++        status = STATUS_SUCCESS;
++        if ((size = min( size, avail )))
++        {
++            count = recv( fd, buffer->Data, size, MSG_PEEK | MSG_DONTWAIT );
++#ifdef __linux__
++            if (count == -1 && errno == ENOTSOCK)
++            {
++                int copy[2];
++
++                /* let another pipe have the same data */
++                if (!pipe2( copy, O_CLOEXEC | O_NONBLOCK ))
++                {
++                    if (size > 65536) fcntl( copy[1], F_SETPIPE_SZ, (int)min( size, 1048576 ));
++                    if ((count = tee( fd, copy[1], size, SPLICE_F_NONBLOCK )) > 0)
++                        count = read( copy[0], buffer->Data, count );
++                    close( copy[0] );
++                    close( copy[1] );
++                }
++            }
++#endif
++            if (count < 0) count = 0;
++        }
++        buffer->NamedPipeState    = FILE_PIPE_CONNECTED_STATE;
++        buffer->ReadDataAvailable = avail;
++        buffer->NumberOfMessages  = 0;
++        buffer->MessageLength     = 0;
++        *ret_size = offsetof( FILE_PIPE_PEEK_BUFFER, Data[count] );
++    }
++    if (needs_close) close( fd );
++    return status;
++}
++
++
+ /******************************************************************************
+  *              read_file  (see NtReadFile in filter.c)
+  */
+@@ -7598,6 +7868,16 @@ NTSTATUS read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_
+         if (needs_close) close( unix_handle );
+         return status;
+     }
++    else if (type == FD_TYPE_PIPE && !async_read)
++    {
++        ULONG_PTR count;
++
++        if (event) NtResetEvent( event, NULL );
++        status = read_unix_pipe_sync( handle, unix_handle, iosb_ptr, buffer, length,
++                                      !!(options & FD_OPTION_NONBLOCKING), &count );
++        total = count;
++        goto done;
++    }
+ 
+     if (type == FD_TYPE_SERIAL && async_read && length)
+     {
+@@ -7639,6 +7919,13 @@ NTSTATUS read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_
+                         goto done;
+                     }
+                     break;
++                case FD_TYPE_PIPE:
++                    if (!length)
++                    {
++                        status = STATUS_SUCCESS;
++                        goto done;
++                    }
++                    /* fall through */
+                 default:
+                     status = STATUS_PIPE_BROKEN;
+                     goto err;
+@@ -7917,6 +8204,11 @@ NTSTATUS write_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+         if (needs_close) close( unix_handle );
+         return status;
+     }
++    else if (type == FD_TYPE_PIPE && (options & FD_OPTION_NONBLOCKING))
++    {
++        status = write_unix_pipe_nonblocking( unix_handle, buffer, length, &total );
++        goto done;
++    }
+ 
+     for (;;)
+     {
+@@ -7938,6 +8230,7 @@ NTSTATUS write_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+             if (!total)
+             {
+                 if (errno == EFAULT) status = STATUS_INVALID_USER_BUFFER;
++                else if (errno == EPIPE && type == FD_TYPE_PIPE) status = STATUS_PIPE_CLOSING;
+                 else status = errno_to_status( errno );
+             }
+             goto err;
+@@ -8241,6 +8534,7 @@ NTSTATUS fs_control_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void
+ {
+     unsigned int options;
+     int fd, needs_close;
++    enum server_fd_type type = FD_TYPE_INVALID;
+     ULONG_PTR size = 0;
+     NTSTATUS status;
+     BOOL driver;
+@@ -8251,7 +8545,7 @@ NTSTATUS fs_control_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void
+ 
+     if (!io) return STATUS_INVALID_PARAMETER;
+ 
+-    status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &options );
++    status = server_get_unix_fd( handle, 0, &fd, &needs_close, &type, &options );
+     if (status && status != STATUS_BAD_DEVICE_TYPE)
+         return status;
+     driver = !!status;
+@@ -8337,6 +8631,14 @@ NTSTATUS fs_control_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void
+         TRACE("FSCTL_SET_SPARSE: Ignoring request\n");
+         status = STATUS_SUCCESS;
+         break;
++
++    case FSCTL_PIPE_PEEK:
++        if (driver || type != FD_TYPE_PIPE)
++            return server_ioctl_file( handle, event, apc, apc_context, io, code,
++                                      in_buffer, in_size, out_buffer, out_size );
++        status = peek_unix_pipe( handle, out_buffer, out_size, &size );
++        break;
++
+     default:
+         return server_ioctl_file( handle, event, apc, apc_context, io, code,
+                                   in_buffer, in_size, out_buffer, out_size );
+@@ -8378,7 +8680,13 @@ NTSTATUS flush_buffers_file( HANDLE handle, ULONG flags, void *params, ULONG siz
+     if (ret == STATUS_ACCESS_DENIED)
+         ret = server_get_unix_fd( handle, FILE_APPEND_DATA, &fd, &needs_close, &type, NULL );
+ 
+-    if (!ret && (type == FD_TYPE_FILE || type == FD_TYPE_DIR || type == FD_TYPE_CHAR))
++    if (!ret && type == FD_TYPE_PIPE)
++    {
++        /* what the other end hasn't read yet will stay in the pipe */
++        io->Status      = STATUS_SUCCESS;
++        io->Information = 0;
++    }
++    else if (!ret && (type == FD_TYPE_FILE || type == FD_TYPE_DIR || type == FD_TYPE_CHAR))
+     {
+         if (fsync(fd)) ret = errno_to_status( errno );
+         io->Status      = ret;
+@@ -8879,9 +9187,13 @@ NTSTATUS get_device_info( int fd, FILE_FS_DEVICE_INFORMATION *info )
+     {
+         info->DeviceType = FILE_DEVICE_DISK;
+     }
+-    else if (S_ISFIFO( st.st_mode ) || S_ISSOCK( st.st_mode ))
++    else if (S_ISFIFO( st.st_mode ))
+     {
+-        info->DeviceType = FILE_DEVICE_UNKNOWN;
++        info->DeviceType = FILE_DEVICE_NAMED_PIPE;
++    }
++    else if (S_ISSOCK( st.st_mode ))  /* the file of a socket; see also NtQueryVolumeInformationFile */
++    {
++        info->DeviceType = FILE_DEVICE_DISK;
+     }
+     else if (is_device_placeholder( fd ))
+     {
+@@ -9139,7 +9451,7 @@ NTSTATUS query_volume_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+         {
+             FILE_FS_DEVICE_INFORMATION *info = buffer;
+ 
+-            if (fd_type == FD_TYPE_SOCKET)
++            if (fd_type == FD_TYPE_SOCKET || fd_type == FD_TYPE_PIPE)
+             {
+                 info->Characteristics = 0;
+                 info->DeviceType = FILE_DEVICE_NAMED_PIPE;
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 7ebcf42..a6df009 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1281,6 +1281,26 @@ static int remove_fd_from_cache( HANDLE handle )
+ }
+ 
+ 
++/***********************************************************************
++ *           server_set_unix_fd_option
++ *
++ * Change an option that the server has changed, too.  Other handles in the cache don't get it.
++ */
++void server_set_unix_fd_option( HANDLE handle, unsigned int option, BOOL value )
++{
++    unsigned int entry, idx = handle_to_index( handle, &entry );
++    union fd_cache_entry old, new;
++
++    if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return;
++    do
++    {
++        old.data = new.data = InterlockedCompareExchange64( &fd_cache[entry][idx].data, 0, 0 );
++        if (!old.data || old.s.type == FD_TYPE_INVALID) return;
++        new.s.options = value ? old.s.options | option : old.s.options & ~option;
++    } while (InterlockedCompareExchange64( &fd_cache[entry][idx].data, new.data, old.data ) != old.data);
++}
++
++
+ /***********************************************************************
+  *           server_get_unix_fd
+  *
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 1ed3455..a11851a 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -262,6 +262,7 @@ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_ca
+                                               union apc_result *result );
+ extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                                int *needs_close, enum server_fd_type *type, unsigned int *options );
++extern void server_set_unix_fd_option( HANDLE handle, unsigned int option, BOOL value );
+ extern int wine_server_receive_fd( obj_handle_t *handle );
+ extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
+ extern size_t server_init_process(void);
+diff --git a/server/fd.c b/server/fd.c
+index c26bcc4..705d4c9 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3007,6 +3007,23 @@ static struct fd *get_handle_fd_obj( struct process *process, obj_handle_t handl
+     return fd;
+ }
+ 
++/* set whether requests of a Unix pipe fail instead of waiting; clients have to ask for it from then on */
++void set_unix_pipe_mode( obj_handle_t handle, int nonblocking )
++{
++    struct fd *fd;
++
++    if (!(fd = get_handle_fd_obj( current->process, handle, 0 ))) return;
++
++    if (fd->unix_fd == -1 || fd->fd_ops->get_fd_type( fd ) != FD_TYPE_PIPE)
++        set_error( STATUS_OBJECT_TYPE_MISMATCH );
++    else if (!nonblocking != !(fd->options & FD_OPTION_NONBLOCKING))
++    {
++        fd->options ^= FD_OPTION_NONBLOCKING;
++        fd->cacheable = 0;
++    }
++    release_object( fd );
++}
++
+ /* set disposition for the fd */
+ static void set_fd_disposition( struct fd *fd, unsigned int flags )
+ {
+diff --git a/server/file.c b/server/file.c
+index bf463dd..d5f8f0e 100644
+--- a/server/file.c
++++ b/server/file.c
+@@ -100,6 +100,7 @@ struct file
+     mode_t              mode;           /* file stat.st_mode */
+     uid_t               uid;            /* file stat.st_uid */
+     struct list         kernel_object;  /* list of kernel object pointers */
++    int                 is_pipe;        /* is it a Unix pipe, or a socket that is used like one? */
+ };
+ 
+ static void file_dump( struct object *obj, int verbose );
+@@ -177,6 +178,7 @@ struct file *create_file_for_fd( int fd, unsigned int access, unsigned int shari
+     }
+ 
+     file->mode = st.st_mode;
++    file->is_pipe = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
+     file->access = default_map_access( &file->obj, access );
+     list_init( &file->kernel_object );
+     if (!(file->fd = create_anonymous_fd( &file_fd_ops, fd, &file->obj,
+@@ -204,6 +206,7 @@ struct file *create_file_for_fd_obj( struct fd *fd, unsigned int access, unsigne
+     if ((file = alloc_object( &file_ops )))
+     {
+         file->mode = st.st_mode;
++        file->is_pipe = S_ISFIFO(st.st_mode);
+         file->access = default_map_access( &file->obj, access );
+         list_init( &file->kernel_object );
+         if (!(file->fd = dup_fd_object( fd, access, sharing, FILE_SYNCHRONOUS_IO_NONALERT )))
+@@ -230,6 +233,7 @@ struct file *create_section_file( struct fd *fd, unsigned int access, struct obj
+     }
+     if (!(file = alloc_object( &file_ops ))) return NULL;
+     file->mode   = st.st_mode;
++    file->is_pipe = 0;
+     file->uid    = ~(uid_t)0;
+     file->access = access;
+     list_init( &file->kernel_object );
+@@ -253,6 +257,7 @@ static struct object *create_file_obj( struct fd *fd, unsigned int access, mode_
+     if (!file) return NULL;
+     file->access  = access;
+     file->mode    = mode;
++    file->is_pipe = S_ISFIFO(mode);
+     file->uid     = ~(uid_t)0;
+     file->fd      = fd;
+     list_init( &file->kernel_object );
+@@ -426,6 +431,7 @@ static enum server_fd_type file_get_fd_type( struct fd *fd )
+ {
+     struct file *file = get_fd_user( fd );
+ 
++    if (file->is_pipe) return FD_TYPE_PIPE;
+     if (S_ISREG(file->mode) || S_ISBLK(file->mode) || S_ISSOCK(file->mode)) return FD_TYPE_FILE;
+     if (S_ISDIR(file->mode)) return FD_TYPE_DIR;
+     return FD_TYPE_CHAR;
+diff --git a/server/file.h b/server/file.h
+index 58fadb1..ee847b4 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -109,6 +109,7 @@ extern obj_handle_t lock_fd( struct fd *fd, file_pos_t offset, file_pos_t count,
+ extern void unlock_fd( struct fd *fd, file_pos_t offset, file_pos_t count );
+ extern void wait_fd_lock( struct fd *fd, struct async *async, file_pos_t start, file_pos_t count, int shared );
+ extern void allow_fd_caching( struct fd *fd );
++extern void set_unix_pipe_mode( obj_handle_t handle, int nonblocking );
+ extern void set_fd_signaled( struct fd *fd, int signaled );
+ extern char *dup_fd_name( struct fd *root, const char *name ) __WINE_DEALLOC(free) __WINE_MALLOC;
+ extern void get_nt_name( struct fd *fd, struct unicode_str *name );
+diff --git a/server/named_pipe.c b/server/named_pipe.c
+index a68fecd..7efb547 100644
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -1799,7 +1799,14 @@ DECL_HANDLER(set_named_pipe_info)
+         clear_error();
+         pipe_end = (struct pipe_end *)get_handle_obj( current->process, req->handle,
+                                                       0, &pipe_client_ops );
+-        if (!pipe_end) return;
++        if (!pipe_end)
++        {
++            if (get_error() != STATUS_OBJECT_TYPE_MISMATCH) return;
++            clear_error();
++            if (req->flags & ~NAMED_PIPE_NONBLOCKING_MODE) set_error( STATUS_INVALID_PARAMETER );
++            else set_unix_pipe_mode( req->handle, !!(req->flags & NAMED_PIPE_NONBLOCKING_MODE) );
++            return;
++        }
+     }
+ 
+     if (!pipe_end->pipe)
+diff --git a/server/protocol.def b/server/protocol.def
+index d7b01c0..6a21a49 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1748,6 +1748,7 @@ enum server_fd_type
+     FD_TYPE_SERIAL,   /* serial port */
+     FD_TYPE_CHAR,     /* unspecified char device */
+     FD_TYPE_DEVICE,   /* Windows device file */
++    FD_TYPE_PIPE,     /* Unix pipe, or a socket that is used like one */
+     FD_TYPE_NB_TYPES
+ };
+ 
+@@ -2872,6 +2873,8 @@ enum message_type
+ #define NAMED_PIPE_MESSAGE_STREAM_WRITE 0x0001
+ #define NAMED_PIPE_MESSAGE_STREAM_READ  0x0002
+ #define NAMED_PIPE_NONBLOCKING_MODE     0x0004
++#define FD_OPTION_NONBLOCKING           0x00100000  /* the same mode for FD_TYPE_PIPE; in the options of the fd,
++                                                     * where Windows has FILE_RESERVE_OPFILTER */
+ #define NAMED_PIPE_SERVER_END           0x8000
+ 
+ /* Set named pipe information by handle */
+-- 
+2.43.0
+

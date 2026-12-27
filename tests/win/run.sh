@@ -47,7 +47,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty firewall wfp callout driver swdevice objsec registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty firewall wfp callout wsk driver swdevice objsec registry wdf filter stdio hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -104,6 +104,21 @@ for t in $tests; do
 		for a in "64 64" "32 32" "32 64" "64 32"; do
 			check "callout${a% *} with a ${a#* }-bit driver" 0 " 0 failures" python3 "$top/tests/net/callout.py" \
 				"$top/build/tools/lsw" "$bin/callout${a% *}.exe" ${a#* }
+		done
+		;;
+	wsk)
+		# sockets of drivers
+		[ -f "$bin/testwsk64.sys" ] || { echo "SKIP wsk"; continue; }
+		for a in "64 64" "32 32" "32 64" "64 32"; do
+			check "wsk${a% *} with a ${a#* }-bit driver" 0 " 0 failures" "$bin/wsk${a% *}.exe" ${a#* }
+		done
+		;;
+	stdio)
+		# pipes of Linux as standard input and output
+		for kind in pipes sockets; do
+			for a in 64 32; do
+				check "stdio$a with $kind" 0 " 0 failures" python3 "$top/tests/win/stdio.py" $kind "$bin/stdio$a.exe"
+			done
 		done
 		;;
 	usb)

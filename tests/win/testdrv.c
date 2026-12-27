@@ -393,6 +393,39 @@ static void NTAPI rw_thread(void *context)
 	PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+static void test_push_locks(void)
+{
+	FN(void, ExAcquirePushLockExclusiveEx, (EX_PUSH_LOCK *, ULONG));
+	FN(void, ExAcquirePushLockSharedEx, (EX_PUSH_LOCK *, ULONG));
+	FN(void, ExReleasePushLockExclusiveEx, (EX_PUSH_LOCK *, ULONG));
+	FN(void, ExReleasePushLockSharedEx, (EX_PUSH_LOCK *, ULONG));
+	FN(void, ExReleasePushLockEx, (EX_PUSH_LOCK *, ULONG));
+	EX_PUSH_LOCK lock = 0;
+	int i;
+
+	CHECK(pExAcquirePushLockExclusiveEx && pExAcquirePushLockSharedEx && pExReleasePushLockExclusiveEx &&
+	      pExReleasePushLockSharedEx && pExReleasePushLockEx);
+	if (!pExAcquirePushLockExclusiveEx || !pExAcquirePushLockSharedEx || !pExReleasePushLockExclusiveEx ||
+	    !pExReleasePushLockSharedEx || !pExReleasePushLockEx)
+		return;
+	/* this hangs if something isn't released */
+	for (i = 0; i < 3; i++) {
+		pExAcquirePushLockExclusiveEx(&lock, 0);
+		CHECK(lock != 0);
+		pExReleasePushLockExclusiveEx(&lock, 0);
+		CHECK(!lock);
+		pExAcquirePushLockSharedEx(&lock, 0);
+		pExAcquirePushLockSharedEx(&lock, 0);
+		pExReleasePushLockSharedEx(&lock, 0);
+		CHECK(lock != 0);
+		pExReleasePushLockEx(&lock, 0);
+		CHECK(!lock);
+		pExAcquirePushLockExclusiveEx(&lock, 0);
+		pExReleasePushLockEx(&lock, 0);
+		CHECK(!lock);
+	}
+}
+
 static void test_newer_locks(void)
 {
 	FN(KIRQL, ExAcquireSpinLockShared, (EX_SPIN_LOCK *));
@@ -791,12 +824,88 @@ static void NTAPI self_test(void *context)
 	test_system();
 	test_avl();
 	test_newer_locks();
+	test_push_locks();
 	test_newer_timers();
 	test_modules();
 	test_newer_system();
 	test_debug_print();
 	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
 	PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* ---- requests that wait in the thread of the program ---- */
+
+static KEVENT wait_events[WAIT_EVENTS];
+static EX_PUSH_LOCK wait_lock;
+static LONG waiting;
+
+static NTSTATUS wait_here(const struct wait *wait, ULONG *result)
+{
+	FN(void, ExAcquirePushLockExclusiveEx, (EX_PUSH_LOCK *, ULONG));
+	FN(void, ExReleasePushLockExclusiveEx, (EX_PUSH_LOCK *, ULONG));
+	LARGE_INTEGER delay;
+
+	if (wait->event >= WAIT_EVENTS)
+		return STATUS_INVALID_PARAMETER;
+	InterlockedIncrement(&waiting);
+	switch (wait->how) {
+	case WAIT_KERNEL:
+	case WAIT_ALERTABLE:
+		*result = KeWaitForSingleObject(&wait_events[wait->event], UserRequest,
+						wait->how == WAIT_ALERTABLE ? UserMode : KernelMode,
+						wait->how == WAIT_ALERTABLE, NULL);
+		break;
+	case WAIT_DELAY:
+		delay.QuadPart = -300 * 10000;
+		*result = KeDelayExecutionThread(KernelMode, FALSE, &delay);
+		break;
+	case WAIT_PUSH_LOCK:
+		pExAcquirePushLockExclusiveEx(&wait_lock, 0);
+		pExReleasePushLockExclusiveEx(&wait_lock, 0);
+		*result = 0;
+		break;
+	}
+	InterlockedDecrement(&waiting);
+	return STATUS_SUCCESS;
+}
+
+/* A thread closes one file before it does something else, however long the driver takes. */
+static LONG closing, overlaps;
+
+static void check_overlap(void)
+{
+	if (closing)
+		InterlockedIncrement(&overlaps);
+}
+
+static void slow_close(void)
+{
+	LARGE_INTEGER delay;
+
+	delay.QuadPart = -20 * 10000;
+	check_overlap();
+	InterlockedIncrement(&closing);
+	KeDelayExecutionThread(KernelMode, FALSE, &delay);
+	InterlockedDecrement(&closing);
+}
+
+static NTSTATUS wake(const struct wait *wait, FILE_OBJECT *file, ULONG *count)
+{
+	FN(void, ExAcquirePushLockExclusiveEx, (EX_PUSH_LOCK *, ULONG));
+	FN(void, ExReleasePushLockExclusiveEx, (EX_PUSH_LOCK *, ULONG));
+
+	if (wait->event >= WAIT_EVENTS)
+		return STATUS_INVALID_PARAMETER;
+	if (wait->how == WAKE_LOCK)
+		pExAcquirePushLockExclusiveEx(&wait_lock, 0);
+	else if (wait->how == WAKE_UNLOCK)
+		pExReleasePushLockExclusiveEx(&wait_lock, 0);
+	else if (wait->how == SLOW_CLOSE)
+		file->FsContext = &closing;
+	else if (wait->how != WAKE_COUNT && wait->how != CLOSE_OVERLAPS)
+		KeSetEvent(&wait_events[wait->event], IO_NO_INCREMENT, FALSE);
+	*count = wait->how == CLOSE_OVERLAPS ? overlaps : waiting;
+	return STATUS_SUCCESS;
 }
 
 /* ---- memory of other processes ---- */
@@ -1116,6 +1225,7 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 	KIRQL irql;
 	ULONG i;
 
+	check_overlap();
 	switch (stack->Parameters.DeviceIoControl.IoControlCode) {
 	case IOCTL_SELF_TEST: {
 		KEVENT finished;
@@ -1228,6 +1338,18 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 		IoMarkIrpPending(irp);
 		IoSetCancelRoutine(irp, pend_cancel);
 		return STATUS_PENDING;
+	case IOCTL_WAIT:
+	case IOCTL_WAKE: {
+		struct wait wait;
+
+		if (in < sizeof(wait) || out < sizeof(ULONG))
+			break;
+		wait = *(struct wait *)buf;
+		status = stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_WAIT ? wait_here(&wait, buf) : 
+			 wake(&wait, stack->FileObject, buf);
+		size = status ? 0 : sizeof(ULONG);
+		break;
+	}
 	case IOCTL_PROCESS_INFO:
 		if (in < sizeof(ULONG) || out < sizeof(struct process_info))
 			break;
@@ -1277,6 +1399,12 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 
 static NTSTATUS NTAPI open_close(DEVICE_OBJECT *dev, IRP *irp)
 {
+	IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+
+	if (stack->MajorFunction != IRP_MJ_CREATE && stack->FileObject->FsContext == &closing)
+		slow_close();
+	else
+		check_overlap();
 	irp->IoStatus.Status = STATUS_SUCCESS;
 	irp->IoStatus.Information = 0;
 	IoCompleteRequest(irp, IO_NO_INCREMENT);
@@ -1313,7 +1441,7 @@ static void NTAPI unload(DRIVER_OBJECT *driver)
 NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
 {
 	RTL_QUERY_REGISTRY_TABLE query[3] = { { 0 } };
-	ULONG fail = 0, twin = 0;
+	ULONG fail = 0, twin = 0, i;
 	NTSTATUS status;
 
 	query[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
@@ -1331,6 +1459,8 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
 	RtlInitUnicodeString(&device_name, L"\\Device\\LswTest");
 	RtlInitUnicodeString(&link_name, L"\\DosDevices\\LswTest");
 	KeInitializeSpinLock(&event_lock);
+	for (i = 0; i < WAIT_EVENTS; i++)
+		KeInitializeEvent(&wait_events[i], SynchronizationEvent, FALSE);
 	events = ExAllocatePoolWithTag(NonPagedPool, event_max * sizeof(*events), TAG);
 	if (!events)
 		return STATUS_NO_MEMORY;
@@ -1344,6 +1474,7 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
 	}
 	driver->MajorFunction[IRP_MJ_CREATE] = open_close;
 	driver->MajorFunction[IRP_MJ_CLOSE] = open_close;
+	driver->MajorFunction[IRP_MJ_CLEANUP] = open_close;
 	driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = ioctl;
 	driver->DriverUnload = unload;
 	device->Flags &= ~DO_DEVICE_INITIALIZING;
