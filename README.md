@@ -112,8 +112,8 @@ Drivers can also bring file systems of their own. WinFsp and Dokan, on which SSH
 others are built, install with their own setup programs, and their drives, folders and network shares
 work in all Windows programs, `net use` included. Linux programs don't see them.
 
-Network adapters that a driver makes, such as the TAP adapter of OpenVPN, become network interfaces of Linux
-with the names `lsw0`, `lsw1` and so on. So a VPN client for Windows works for the whole machine, Linux
+Network adapters that a driver makes, such as the TAP adapter of OpenVPN or those of Wintun, become network
+interfaces of Linux with the names `lsw0`, `lsw1` and so on. So a VPN client for Windows works for the whole machine, Linux
 programs included, like one for Linux. The administrator has to allow it, for the members of a group:
 
 ```sh
@@ -126,6 +126,9 @@ sudo setcap cap_net_admin+ep /opt/lsw/bin/lsw-net
 and every Windows program that they run, can then send the traffic of this machine where they want**, as anybody
 can who installs a VPN client. They can't change the interfaces that Linux has itself. Name servers that a VPN
 brings along are used where systemd-resolved is in charge of them.
+
+Rules that programs add to the firewall of Windows are kept and shown, but **not enforced**. Use the
+firewall of Linux.
 
 Programs that talk to USB devices themselves, such as tools that flash, configure or debug a
 device with WinUSB or libusb, need access to it. Linux gives it only to root, unless a rule says

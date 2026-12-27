@@ -159,6 +159,10 @@ them. LSW adds:
 * **No access checks.** The rights of a handle and the security of an object don't matter to a
   driver, unless it asks for the check with `OBJ_FORCE_ACCESS_CHECK`. This gives a driver nothing
   that the user couldn't have: the files and processes of others are out of reach for all of Wine.
+* **Shared memory.** Large buffers that a driver locks and maps are in both processes at the same time;
+  see [Network drivers](#network-drivers-ndissys).
+* **A list of the drivers** in `NtQuerySystemInformation(SystemModuleInformation)` and
+  `EnumDeviceDrivers()`, which programs use to find out whether theirs is loaded and which version it is.
 * **Interrupt levels, DPCs, APCs** and the locks that depend on them, as far as they make
   sense for threads that the Linux scheduler can preempt at any time.
 * **Privileged instructions** are emulated if they have a meaning here, such as reading
@@ -205,6 +209,9 @@ devices, and that includes devices that need no driver besides that of their bus
 HID controllers. `ntoskrnl.exe` looks for devices before the system starts any service that is
 started automatically, as Windows does; HidHide has a service that removes the filter again when
 the driver isn't running by then.
+
+A driver is unloaded when the last of its devices is gone. The next device gets the file that is there then,
+so a program can bring its driver up to date without a restart.
 
 The parent, the status and the problem code of each device are in its registry key. From there
 the functions of `cfgmgr32.dll` and `setupapi.dll` that walk the device tree read them.
@@ -380,6 +387,30 @@ applies them with `lsw-net`:
   DHCP server along that answers nobody but Windows.
 * Name servers go to systemd-resolved, for the interface. If there is a route to everything through the interface, all
   names are asked there. Without systemd-resolved they are only shown.
+
+Wintun, the driver that WireGuard's authors wrote and that many VPN clients use, has more in common with a program
+than with a network card. It needs a few things that are useful elsewhere, too:
+
+* Software devices (`SwDeviceCreate()`). `wineswd.sys` is the bus that they are on. A device goes away when
+  the program that made it closes its handle, or crashes.
+* Queries for device objects (`DevCreateObjectQuery()`), which report interfaces as they come and go, with all
+  of the operators that filters can have.
+* Private namespaces (`CreatePrivateNamespace()`): directories of named objects that only processes with certain
+  SIDs can find. Programs in different sessions and prefixes don't share them.
+* Memory that the driver and the program have at the same time. The packets are in two rings of up to
+  64 MB, and both sides watch the indices without telling each other. A driver has its own process here, so usually
+  the memory that it locks is a copy, which is compared and updated when the driver waits. When a driver maps 64 KB or more
+  of private memory, its pages are replaced by shared ones instead, while the program runs: a thread that
+  writes to them in that moment waits until that has happened, and doesn't notice.
+
+`netsh interface`, `route`, `arp` and `ipconfig` work on the same functions as programs do, because many VPN clients run them
+instead of calling the functions. Routes that are added with `route -p` are kept in the registry, and `ndis.sys` adds them
+when the adapter starts.
+
+The firewall of Windows is only a list here. Programs can add, change and look up rules through its objects
+(`HNetCfg.FwPolicy2` and the older ones) or with `netsh advfirewall` and `netsh firewall`; installers and VPN clients do that, and
+many give up when it fails. The rules are in the registry where Windows has them. **Nothing enforces them**, and so the
+firewall says that it is off until a program turns it on. What may come in and go out is up to the firewall of Linux.
 
 What is missing: filter and protocol drivers, drivers for NDIS 5, the Windows Filtering Platform, addresses that an
 adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of

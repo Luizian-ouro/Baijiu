@@ -1,0 +1,2857 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 16:42:57 +0000
+Subject: [PATCH] wineswd.sys, cfgmgr32: Implement software devices and queries
+ for device interfaces.
+
+wineswd.sys is the bus of the devices that programs make with SwDeviceCreate(). They go away
+with the handle, thus also when the program crashes, unless they are to stay.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                                  |   1 +
+ dlls/cfgmgr32/Makefile.in                     |   3 +-
+ dlls/cfgmgr32/cfgmgr32.spec                   |   9 +
+ dlls/cfgmgr32/main.c                          | 837 ++++++++++-------
+ dlls/cfgmgr32/swdevice.c                      | 414 +++++++++
+ dlls/sechost/service.c                        |   9 +
+ .../tests/devices.c                           |   6 +-
+ dlls/wineswd.sys/Makefile.in                  |   8 +
+ dlls/wineswd.sys/wineswd.c                    | 864 ++++++++++++++++++
+ dlls/wineswd.sys/wineswd.inf                  |  22 +
+ dlls/wineswd.sys/wineswd.rc                   |  22 +
+ include/Makefile.in                           |   3 +
+ include/swdevice.h                            |  51 ++
+ include/swdevicedef.h                         |  56 ++
+ include/wine/swdevice.h                       |  73 ++
+ loader/wine.inf.in                            |   1 +
+ programs/wineboot/wineboot.c                  |  16 +-
+ 17 files changed, 2067 insertions(+), 328 deletions(-)
+ create mode 100644 dlls/cfgmgr32/swdevice.c
+ create mode 100644 dlls/wineswd.sys/Makefile.in
+ create mode 100644 dlls/wineswd.sys/wineswd.c
+ create mode 100644 dlls/wineswd.sys/wineswd.inf
+ create mode 100644 dlls/wineswd.sys/wineswd.rc
+ create mode 100644 include/swdevice.h
+ create mode 100644 include/swdevicedef.h
+ create mode 100644 include/wine/swdevice.h
+
+diff --git a/configure.ac b/configure.ac
+index 59b0ffd..fa918ba 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3464,6 +3464,7 @@ WINE_CONFIG_MAKEFILE(dlls/wineoss.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps16.drv16)
+ WINE_CONFIG_MAKEFILE(dlls/winepulse.drv)
++WINE_CONFIG_MAKEFILE(dlls/wineswd.sys)
+ WINE_CONFIG_MAKEFILE(dlls/wineusb.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winevulkan)
+ WINE_CONFIG_MAKEFILE(dlls/winewayland.drv)
+diff --git a/dlls/cfgmgr32/Makefile.in b/dlls/cfgmgr32/Makefile.in
+index fd81976..40e24ab 100644
+--- a/dlls/cfgmgr32/Makefile.in
++++ b/dlls/cfgmgr32/Makefile.in
+@@ -3,4 +3,5 @@ IMPORTLIB = cfgmgr32
+ IMPORTS   = advapi32 rpcrt4 sechost setupapi
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	swdevice.c
+diff --git a/dlls/cfgmgr32/cfgmgr32.spec b/dlls/cfgmgr32/cfgmgr32.spec
+index 431bb41..06a96d4 100644
+--- a/dlls/cfgmgr32/cfgmgr32.spec
++++ b/dlls/cfgmgr32/cfgmgr32.spec
+@@ -206,3 +206,12 @@
+ @ stdcall DevGetObjectPropertiesEx(long ptr long long ptr long ptr ptr ptr)
+ @ stdcall DevGetObjects(long long long ptr long ptr ptr ptr)
+ @ stdcall DevGetObjectsEx(long long long ptr long ptr long ptr ptr ptr)
++@ stdcall SwDeviceClose(ptr)
++@ stdcall SwDeviceCreate(wstr wstr ptr long ptr ptr ptr ptr)
++@ stdcall SwDeviceGetLifetime(ptr ptr)
++@ stdcall SwDeviceInterfacePropertySet(ptr wstr long ptr)
++@ stdcall SwDeviceInterfaceRegister(ptr ptr wstr long ptr long ptr)
++@ stdcall SwDeviceInterfaceSetState(ptr wstr long)
++@ stdcall SwDevicePropertySet(ptr long ptr)
++@ stdcall SwDeviceSetLifetime(ptr long)
++@ stdcall SwMemFree(ptr)
+diff --git a/dlls/cfgmgr32/main.c b/dlls/cfgmgr32/main.c
+index 8ae08e7..f81a6da 100644
+--- a/dlls/cfgmgr32/main.c
++++ b/dlls/cfgmgr32/main.c
+@@ -20,6 +20,7 @@
+ #include <assert.h>
+ 
+ #include "wine/debug.h"
++#include "wine/list.h"
+ #include "wine/rbtree.h"
+ #include "winreg.h"
+ #include "winternl.h"
+@@ -74,11 +75,55 @@ DWORD WINAPI CM_MapCrToWin32Err( CONFIGRET code, DWORD default_error )
+ 
+ struct cm_notify_context
+ {
++    struct list entry;
+     HDEVNOTIFY notify;
+     void *user_data;
+     PCM_NOTIFY_CALLBACK callback;
++    BOOL active;
+ };
+ 
++static struct list notify_contexts = LIST_INIT( notify_contexts );
++static CONDITION_VARIABLE notify_contexts_cv = CONDITION_VARIABLE_INIT;
++static DWORD notify_thread_id;
++static CRITICAL_SECTION notify_contexts_cs;
++static CRITICAL_SECTION_DEBUG notify_contexts_cs_debug =
++{
++    0, 0, &notify_contexts_cs,
++    { &notify_contexts_cs_debug.ProcessLocksList, &notify_contexts_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": notify_contexts_cs") }
++};
++static CRITICAL_SECTION notify_contexts_cs = { &notify_contexts_cs_debug, -1, 0, 0, 0, 0 };
++
++/* A notification may have been unregistered while it was on its way.  All of them come from one thread. */
++static BOOL enter_notify_context( struct cm_notify_context *ctx )
++{
++    struct cm_notify_context *cur;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &notify_contexts_cs );
++    LIST_FOR_EACH_ENTRY( cur, &notify_contexts, struct cm_notify_context, entry )
++    {
++        if (cur != ctx) continue;
++        ctx->active = ret = TRUE;
++        notify_thread_id = GetCurrentThreadId();
++        break;
++    }
++    LeaveCriticalSection( &notify_contexts_cs );
++    return ret;
++}
++
++/* The context doesn't exist any more if the callback has unregistered it. */
++static void leave_notify_context( struct cm_notify_context *ctx )
++{
++    struct cm_notify_context *cur;
++
++    EnterCriticalSection( &notify_contexts_cs );
++    LIST_FOR_EACH_ENTRY( cur, &notify_contexts, struct cm_notify_context, entry )
++        if (cur == ctx) ctx->active = FALSE;
++    LeaveCriticalSection( &notify_contexts_cs );
++    WakeAllConditionVariable( &notify_contexts_cv );
++}
++
+ CALLBACK DWORD devnotify_callback( HANDLE handle, DWORD flags, DEV_BROADCAST_HDR *header )
+ {
+     struct cm_notify_context *ctx = handle;
+@@ -140,7 +185,12 @@ CALLBACK DWORD devnotify_callback( HANDLE handle, DWORD flags, DEV_BROADCAST_HDR
+         return 0;
+     }
+ 
+-    ret = ctx->callback( ctx, ctx->user_data, action, event_data, size );
++    if (enter_notify_context( ctx ))
++    {
++        ret = ctx->callback( ctx, ctx->user_data, action, event_data, size );
++        leave_notify_context( ctx );
++    }
++    else ret = 0;
+     free( event_data );
+     return ret;
+ }
+@@ -209,8 +259,16 @@ static CONFIGRET create_notify_context( const CM_NOTIFY_FILTER *filter, HCMNOTIF
+ 
+     ctx->user_data = user_data;
+     ctx->callback = callback;
++    EnterCriticalSection( &notify_contexts_cs );
++    list_add_tail( &notify_contexts, &ctx->entry );
++    LeaveCriticalSection( &notify_contexts_cs );
++    *notify_handle = ctx;
+     if (!(ctx->notify = I_ScRegisterDeviceNotification( ctx, &notify_filter.header, devnotify_callback )))
+     {
++        *notify_handle = NULL;
++        EnterCriticalSection( &notify_contexts_cs );
++        list_remove( &ctx->entry );
++        LeaveCriticalSection( &notify_contexts_cs );
+         free( ctx );
+         switch (GetLastError())
+         {
+@@ -219,7 +277,6 @@ static CONFIGRET create_notify_context( const CM_NOTIFY_FILTER *filter, HCMNOTIF
+         default: return CR_FAILURE;
+         }
+     }
+-    *notify_handle = ctx;
+     return CR_SUCCESS;
+ }
+ 
+@@ -249,6 +306,11 @@ CONFIGRET WINAPI CM_Unregister_Notification( HCMNOTIFICATION notify )
+     if (!notify) return CR_INVALID_DATA;
+ 
+     I_ScUnregisterDeviceNotification( ctx->notify );
++    EnterCriticalSection( &notify_contexts_cs );
++    if (notify_thread_id != GetCurrentThreadId())
++        while (ctx->active) SleepConditionVariableCS( &notify_contexts_cv, &notify_contexts_cs, INFINITE );
++    list_remove( &ctx->entry );
++    LeaveCriticalSection( &notify_contexts_cs );
+     free( ctx );
+ 
+     return CR_SUCCESS;
+@@ -378,67 +440,155 @@ static const char *debugstr_DEVPROP_FILTER_EXPRESSION( const DEVPROP_FILTER_EXPR
+                              filter->Property.BufferSize, filter->Property.Buffer );
+ }
+ 
+-/* Evaluate a filter expression containing comparison operator. */
+-static HRESULT devprop_filter_eval_compare( const DEV_OBJECT *obj, const DEVPROP_FILTER_EXPRESSION *filter )
++static BOOL is_string_type( DEVPROPTYPE type )
+ {
+-    const DEVPROPERTY *cmp_prop = &filter->Property;
+-    DEVPROP_OPERATOR op = filter->Operator;
+-    const DEVPROPERTY *prop = NULL;
+-    BOOL ret = FALSE;
++    return type == DEVPROP_TYPE_STRING || type == DEVPROP_TYPE_SECURITY_DESCRIPTOR_STRING;
++}
++
++static SIZE_T get_string_len( const void *buffer, ULONG size )
++{
++    return buffer ? wcsnlen( buffer, size / sizeof(WCHAR) ) : 0;
++}
++
++/* Compares a string of a property with the one of a filter. */
++static BOOL match_string( const WCHAR *str, SIZE_T len, const DEVPROPERTY *value, DEVPROP_OPERATOR compare, BOOL ignore_case )
++{
++    int (__cdecl *compare_strings)( const WCHAR *, const WCHAR *, size_t ) = ignore_case ? _wcsnicmp : wcsncmp;
++    SIZE_T i, value_len = get_string_len( value->Buffer, value->BufferSize );
++    int cmp;
++
++    switch (compare)
++    {
++    case DEVPROP_OPERATOR_BEGINS_WITH:
++        return len >= value_len && !compare_strings( str, value->Buffer, value_len );
++    case DEVPROP_OPERATOR_ENDS_WITH:
++        return len >= value_len && !compare_strings( str + len - value_len, value->Buffer, value_len );
++    case DEVPROP_OPERATOR_CONTAINS:
++        for (i = 0; i + value_len <= len; i++)
++            if (!compare_strings( str + i, value->Buffer, value_len )) return TRUE;
++        return FALSE;
++    default:
++        break;
++    }
++
++    if (!(cmp = compare_strings( str, value->Buffer, min( len, value_len ))) && len != value_len)
++        cmp = len < value_len ? -1 : 1;
++    switch (compare)
++    {
++    case DEVPROP_OPERATOR_EQUALS:              return !cmp;
++    case DEVPROP_OPERATOR_LESS_THAN:           return cmp < 0;
++    case DEVPROP_OPERATOR_LESS_THAN_EQUALS:    return cmp <= 0;
++    case DEVPROP_OPERATOR_GREATER_THAN:        return cmp > 0;
++    case DEVPROP_OPERATOR_GREATER_THAN_EQUALS: return cmp >= 0;
++    default:                                   return FALSE;
++    }
++}
++
++/* Numbers are made such that they can be compared as unsigned ones. */
++static BOOL get_number( DEVPROPTYPE type, const void *buffer, ULONG size, UINT64 *value, UINT64 *sign )
++{
++    *sign = 0;
++    switch (type)
++    {
++#define CASE_NUMBER( prop_type, c_type, is_signed ) \
++    case prop_type: \
++        if (size != sizeof(c_type)) return FALSE; \
++        *sign = (UINT64)(is_signed) << 63; \
++        *value = (UINT64)*(const c_type *)buffer ^ *sign; \
++        return TRUE
++
++    CASE_NUMBER( DEVPROP_TYPE_SBYTE, signed char, 1 );
++    CASE_NUMBER( DEVPROP_TYPE_BYTE, BYTE, 0 );
++    CASE_NUMBER( DEVPROP_TYPE_INT16, INT16, 1 );
++    CASE_NUMBER( DEVPROP_TYPE_UINT16, UINT16, 0 );
++    CASE_NUMBER( DEVPROP_TYPE_INT32, INT32, 1 );
++    CASE_NUMBER( DEVPROP_TYPE_UINT32, UINT32, 0 );
++    CASE_NUMBER( DEVPROP_TYPE_INT64, INT64, 1 );
++    CASE_NUMBER( DEVPROP_TYPE_UINT64, UINT64, 0 );
++    CASE_NUMBER( DEVPROP_TYPE_FILETIME, UINT64, 0 );
++    CASE_NUMBER( DEVPROP_TYPE_ERROR, UINT32, 0 );
++    CASE_NUMBER( DEVPROP_TYPE_NTSTATUS, UINT32, 0 );
++#undef CASE_NUMBER
++    default:
++        return FALSE;
++    }
++}
++
++static BOOL match_value( DEVPROPTYPE type, const void *buffer, ULONG size, const DEVPROPERTY *value, DEVPROP_OPERATOR compare )
++{
++    UINT64 number, other, sign;
++
++    if (get_number( type, buffer, size, &number, &sign ) &&
++        get_number( type, value->Buffer, value->BufferSize, &other, &sign ))
++    {
++        switch (compare)
++        {
++        case DEVPROP_OPERATOR_EQUALS:              return number == other;
++        case DEVPROP_OPERATOR_LESS_THAN:           return number < other;
++        case DEVPROP_OPERATOR_LESS_THAN_EQUALS:    return number <= other;
++        case DEVPROP_OPERATOR_GREATER_THAN:        return number > other;
++        case DEVPROP_OPERATOR_GREATER_THAN_EQUALS: return number >= other;
++        case DEVPROP_OPERATOR_BITWISE_AND:         return !!((number ^ sign) & (other ^ sign));
++        case DEVPROP_OPERATOR_BITWISE_OR:          return !!((number ^ sign) | (other ^ sign));
++        default:                                   return FALSE;
++        }
++    }
++    /* The other types, such as GUIDs, have no order. */
++    return compare == DEVPROP_OPERATOR_EQUALS && size == value->BufferSize && !memcmp( buffer, value->Buffer, size );
++}
++
++/* Evaluate a filter expression that looks at one property. */
++static HRESULT devprop_filter_eval( const DEV_OBJECT *obj, const DEVPROP_FILTER_EXPRESSION *filter )
++{
++    DEVPROP_OPERATOR op = filter->Operator, compare = op & DEVPROP_OPERATOR_MASK_EVAL;
++    BOOL ignore_case = !!(op & DEVPROP_OPERATOR_MODIFIER_IGNORE_CASE), ret = FALSE;
++    const DEVPROPERTY *value = &filter->Property, *prop;
++    ULONG i;
+ 
+     TRACE( "(%s, %s)\n", debugstr_DEV_OBJECT( obj ), debugstr_DEVPROP_FILTER_EXPRESSION( filter ) );
+ 
+     if ((op & DEVPROP_OPERATOR_MASK_MODIFIER) & ~(DEVPROP_OPERATOR_MODIFIER_NOT | DEVPROP_OPERATOR_MODIFIER_IGNORE_CASE))
+         return E_INVALIDARG;
+ 
+-    switch (filter->Operator & DEVPROP_OPERATOR_MASK_EVAL)
+-    {
+-    case DEVPROP_OPERATOR_EXISTS:
+-        prop = bsearch( &filter->Property.CompKey, obj->pProperties, obj->cPropertyCount, sizeof( *obj->pProperties ),
+-                        devproperty_compare );
+-        ret = prop && prop->Type != DEVPROP_TYPE_EMPTY;
+-        break;
+-    case DEVPROP_OPERATOR_EQUALS:
+-    case DEVPROP_OPERATOR_LESS_THAN:
+-    case DEVPROP_OPERATOR_GREATER_THAN:
+-    case DEVPROP_OPERATOR_LESS_THAN_EQUALS:
+-    case DEVPROP_OPERATOR_GREATER_THAN_EQUALS:
++    prop = bsearch( &filter->Property.CompKey, obj->pProperties, obj->cPropertyCount, sizeof( *obj->pProperties ),
++                    devproperty_compare );
++    if (prop && prop->Type == DEVPROP_TYPE_EMPTY) prop = NULL;
++
++    if (!prop) ret = FALSE;
++    else if (op & DEVPROP_OPERATOR_MASK_LIST)
+     {
+-        int cmp = 0;
++        const WCHAR *str = prop->Buffer, *end = str + prop->BufferSize / sizeof(WCHAR);
+ 
+-        prop = bsearch( &filter->Property.CompKey, obj->pProperties, obj->cPropertyCount, sizeof( *obj->pProperties ),
+-                        devproperty_compare );
+-        if (prop && cmp_prop->Type == prop->Type && cmp_prop->BufferSize == prop->BufferSize)
++        switch (op & DEVPROP_OPERATOR_MASK_LIST)
+         {
+-            switch (prop->Type)
++        case DEVPROP_OPERATOR_LIST_ELEMENT_BEGINS_WITH: compare = DEVPROP_OPERATOR_BEGINS_WITH; break;
++        case DEVPROP_OPERATOR_LIST_ELEMENT_ENDS_WITH:   compare = DEVPROP_OPERATOR_ENDS_WITH; break;
++        case DEVPROP_OPERATOR_LIST_ELEMENT_CONTAINS:    compare = DEVPROP_OPERATOR_CONTAINS; break;
++        default:                                        compare = DEVPROP_OPERATOR_EQUALS; break;
++        }
++        if (prop->Type == DEVPROP_TYPE_STRING_LIST && value->Type == DEVPROP_TYPE_STRING && value->Buffer)
++        {
++            while (!ret && str < end && *str)
+             {
+-            case DEVPROP_TYPE_STRING:
+-                cmp = op & DEVPROP_OPERATOR_MODIFIER_IGNORE_CASE ? wcsicmp( prop->Buffer, cmp_prop->Buffer )
+-                                                                 : wcscmp( prop->Buffer, cmp_prop->Buffer );
+-                break;
+-            case DEVPROP_TYPE_GUID:
+-                /* Any other comparison operator other than DEVPROP_OPERATOR_EQUALS with GUIDs evaluates to false. */
+-                if (!(op & DEVPROP_OPERATOR_EQUALS)) break;
+-            default:
+-                cmp = memcmp( prop->Buffer, cmp_prop->Buffer, prop->BufferSize );
+-                break;
++                SIZE_T len = wcsnlen( str, end - str );
++                ret = match_string( str, len, value, compare, ignore_case );
++                str += len + 1;
+             }
+-            if (op & DEVPROP_OPERATOR_EQUALS)
+-                ret = !cmp;
+-            else
+-                ret = (op & DEVPROP_OPERATOR_LESS_THAN) ? cmp < 0 : cmp > 0;
+         }
+-        break;
+     }
+-    case DEVPROP_OPERATOR_BITWISE_AND:
+-    case DEVPROP_OPERATOR_BITWISE_OR:
+-    case DEVPROP_OPERATOR_BEGINS_WITH:
+-    case DEVPROP_OPERATOR_ENDS_WITH:
+-    case DEVPROP_OPERATOR_CONTAINS:
+-    default:
+-        FIXME( "Unsupported operator: %s", debugstr_DEVPROP_OPERATOR( filter->Operator & DEVPROP_OPERATOR_MASK_EVAL ) );
+-        return S_OK;
++    else if (op & DEVPROP_OPERATOR_MASK_ARRAY)
++    {
++        if (prop->Type == (value->Type | DEVPROP_TYPEMOD_ARRAY) && value->BufferSize)
++        {
++            for (i = 0; !ret && i + value->BufferSize <= prop->BufferSize; i += value->BufferSize)
++                ret = !memcmp( (const char *)prop->Buffer + i, value->Buffer, value->BufferSize );
++        }
+     }
++    else if (compare == DEVPROP_OPERATOR_EXISTS) ret = TRUE;
++    else if (prop->Type != value->Type) ret = FALSE;
++    else if (is_string_type( prop->Type ))
++        ret = match_string( prop->Buffer, get_string_len( prop->Buffer, prop->BufferSize ), value, compare, ignore_case );
++    else ret = match_value( prop->Type, prop->Buffer, prop->BufferSize, value, compare );
+ 
+     if (op & DEVPROP_OPERATOR_MODIFIER_NOT)
+         ret = !ret;
+@@ -475,20 +625,15 @@ static HRESULT devprop_filter_matches_object( const DEV_OBJECT *obj, DEVPROP_OPE
+         {
+             hr = S_FALSE;
+         }
+-        else if (op & (DEVPROP_OPERATOR_MASK_LIST | DEVPROP_OPERATOR_MASK_ARRAY))
+-        {
+-            FIXME( "Unsupported list/array operator: %s\n", debugstr_DEVPROP_OPERATOR( op ) );
+-            hr = S_FALSE;
+-        }
+         else if (op & DEVPROP_OPERATOR_MASK_LOGICAL)
+         {
+             const DEVPROP_FILTER_EXPRESSION *closing = find_closing_filter( filter, end );
+             hr = devprop_filter_matches_object( obj, op & DEVPROP_OPERATOR_MASK_LOGICAL, filter + 1, closing );
+             filter = closing;
+         }
+-        else if (op & DEVPROP_OPERATOR_MASK_EVAL)
++        else
+         {
+-            hr = devprop_filter_eval_compare( obj, filter );
++            hr = devprop_filter_eval( obj, filter );
+         }
+         if (FAILED( hr )) break;
+ 
+@@ -742,6 +887,7 @@ static void dev_object_remove_unwanted_props( DEV_OBJECT *obj, ULONG keys_len, c
+         DevFreeObjectProperties( obj->cPropertyCount, obj->pProperties );
+         obj->cPropertyCount = 0;
+         obj->pProperties = NULL;
++        return;
+     }
+ 
+     while (i < obj->cPropertyCount)
+@@ -962,6 +1108,15 @@ static int device_iface_path_cmp( const void *key, const struct rb_entry *entry
+     return wcsicmp( key, iface->path );
+ }
+ 
++/* an interface came or went */
++struct device_query_event
++{
++    struct list entry;
++    BOOL enabled;
++    WCHAR path[1];
++};
++
++/* All callbacks are made by one thread pool callback at a time, device_query_worker(), and in order. */
+ struct device_query_context
+ {
+     LONG ref;
+@@ -969,102 +1124,61 @@ struct device_query_context
+     ULONG flags;
+     ULONG prop_keys_len;
+     DEVPROPCOMPKEY *prop_keys;
+-    BOOL filters;
+-
+-    CRITICAL_SECTION cs;
++    ULONG filters_len;
++    DEVPROP_FILTER_EXPRESSION *filters;
+     PDEV_QUERY_RESULT_CALLBACK callback;
+     void *user_data;
+-    DEV_QUERY_STATE state;
+-    HANDLE closed;
++
++    /* only used by the worker */
+     struct rb_tree known_ifaces;
++    DEV_QUERY_STATE state;
++
++    CRITICAL_SECTION cs;
++    CONDITION_VARIABLE idle;
++    BOOL busy;        /* there is a worker */
++    BOOL closed;
++    DWORD thread_id;  /* of the worker */
++    struct list events;
+     HCMNOTIFICATION notify;
+ };
+ 
+-static HRESULT device_query_context_add_object( DEV_OBJECT obj, void *data )
++static BOOL device_query_is_closed( struct device_query_context *ctx )
+ {
+-    DEV_QUERY_RESULT_ACTION_DATA action_data = {0};
+-    struct device_query_context *ctx = data;
+-    struct device_iface_path *iface_entry = NULL;
+-    HRESULT hr = S_OK;
+-
+-    TRACE( "(%s, %p)\n", debugstr_w( obj.pszObjectId ), data );
+-
+-    action_data.Action = DevQueryResultAdd;
+-    action_data.Data.DeviceObject = obj;
+-    ctx->callback( (HDEVQUERY)ctx, ctx->user_data, &action_data );
++    BOOL ret;
+ 
+     EnterCriticalSection( &ctx->cs );
+-    if (ctx->state == DevQueryStateClosed)
+-        hr = E_CHANGED_STATE;
+-    else if (obj.ObjectType == DevObjectTypeDeviceInterface || obj.ObjectType == DevObjectTypeDeviceInterfaceDisplay)
+-    {
+-        if (!(iface_entry = calloc( 1, sizeof( *iface_entry ) )) || !(iface_entry->path = wcsdup( obj.pszObjectId )))
+-        {
+-            if (iface_entry) free( iface_entry->path );
+-            free( iface_entry );
+-            hr = E_OUTOFMEMORY;
+-        }
+-        else if (rb_put( &ctx->known_ifaces, iface_entry->path, &iface_entry->entry ))
+-        {
+-            free( iface_entry->path );
+-            free( iface_entry );
+-        }
+-    }
++    ret = ctx->closed;
+     LeaveCriticalSection( &ctx->cs );
++    return ret;
++}
+ 
+-    DevFreeObjectProperties( obj.cPropertyCount, obj.pProperties );
+-    return hr;
++static void device_query_change_state( struct device_query_context *ctx, DEV_QUERY_STATE state )
++{
++    DEV_QUERY_RESULT_ACTION_DATA action_data = {0};
++
++    ctx->state = state;
++    action_data.Action = DevQueryResultStateChange;
++    action_data.Data.State = state;
++    ctx->callback( (HDEVQUERY)ctx, ctx->user_data, &action_data );
+ }
+ 
+-static HRESULT device_query_context_create( struct device_query_context **query, DEV_OBJECT_TYPE type, ULONG flags,
+-                                            ULONG props_len, const DEVPROPCOMPKEY *props,
+-                                            PDEV_QUERY_RESULT_CALLBACK callback, void *user_data )
++static HRESULT device_query_add_known( struct device_query_context *ctx, const WCHAR *path )
+ {
+-    struct device_query_context *ctx;
+-    ULONG i;
++    struct device_iface_path *iface;
+ 
+-    if (!(ctx = calloc( 1, sizeof( *ctx ))))
+-        return E_OUTOFMEMORY;
+-    ctx->ref = 1;
+-    if (!(flags & DevQueryFlagAsyncClose))
+-    {
+-        ctx->closed = CreateEventW( NULL, FALSE, FALSE, NULL );
+-        if (ctx->closed == INVALID_HANDLE_VALUE)
+-        {
+-            free( ctx );
+-            return HRESULT_FROM_WIN32( GetLastError() );
+-        }
+-    }
+-    ctx->prop_keys_len = props_len;
+-    if (props_len && !(ctx->prop_keys = calloc( props_len, sizeof( *props ) )))
++    if (!(iface = calloc( 1, sizeof( *iface ) )) || !(iface->path = wcsdup( path )))
+     {
+-        if (ctx->closed) CloseHandle( ctx->closed );
+-        free( ctx );
++        free( iface );
+         return E_OUTOFMEMORY;
+     }
+-    for (i = 0; i < props_len; i++)
++    if (rb_put( &ctx->known_ifaces, iface->path, &iface->entry ))
+     {
+-        ctx->prop_keys[i].Key = props[i].Key;
+-        ctx->prop_keys[i].Store = props[i].Store;
++        free( iface->path );
++        free( iface );
+     }
+-    InitializeCriticalSectionEx( &ctx->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+-    ctx->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": device_query_context.cs");
+-    ctx->type = type;
+-    ctx->flags = flags;
+-    ctx->callback = callback;
+-    ctx->user_data = user_data;
+-    ctx->state = DevQueryStateInitialized;
+-    rb_init( &ctx->known_ifaces, device_iface_path_cmp );
+-
+-    *query = ctx;
+     return S_OK;
+ }
+ 
+-static void device_query_context_addref( struct device_query_context *ctx )
+-{
+-    InterlockedIncrement( &ctx->ref );
+-}
+-
+ static void device_iface_path_free( struct rb_entry *entry, void *data )
+ {
+     struct device_iface_path *path = RB_ENTRY_VALUE( entry, struct device_iface_path, entry );
+@@ -1072,62 +1186,192 @@ static void device_iface_path_free( struct rb_entry *entry, void *data )
+     free( path );
+ }
+ 
+-static void device_query_context_release( struct device_query_context *ctx )
++/* Takes the properties of the object. */
++static HRESULT device_query_add_object( DEV_OBJECT obj, void *data )
+ {
+-    if (!InterlockedDecrement( &ctx->ref ))
++    DEV_QUERY_RESULT_ACTION_DATA action_data = {0};
++    struct device_query_context *ctx = data;
++    HRESULT hr;
++
++    TRACE( "(%s, %p)\n", debugstr_w( obj.pszObjectId ), data );
++
++    if (device_query_is_closed( ctx )) hr = E_CHANGED_STATE;
++    else if (SUCCEEDED( hr = device_query_add_known( ctx, obj.pszObjectId ) ))
+     {
+-        free( ctx->prop_keys );
+-        ctx->cs.DebugInfo->Spare[0] = 0;
+-        DeleteCriticalSection( &ctx->cs );
+-        if (ctx->closed) CloseHandle( ctx->closed );
+-        rb_destroy( &ctx->known_ifaces, device_iface_path_free, NULL );
+-        free( ctx );
++        action_data.Action = DevQueryResultAdd;
++        action_data.Data.DeviceObject = obj;
++        ctx->callback( (HDEVQUERY)ctx, ctx->user_data, &action_data );
+     }
++    DevFreeObjectProperties( obj.cPropertyCount, obj.pProperties );
++    return hr;
++}
++
++/* Returns S_FALSE if the interface is gone, or if the filters don't want it. */
++static HRESULT device_query_get_object( struct device_query_context *ctx, const WCHAR *path, DEV_OBJECT *obj )
++{
++    BOOL all_props = !!(ctx->flags & DevQueryFlagAllProperties);
++    HRESULT hr;
++
++    memset( obj, 0, sizeof( *obj ) );
++    obj->ObjectType = ctx->type;
++    obj->pszObjectId = path;
++
++    if (ctx->filters)
++        hr = DevGetObjectProperties( ctx->type, path, DevQueryFlagAllProperties, 0, NULL, &obj->cPropertyCount,
++                                     &obj->pProperties );
++    else
++        hr = DevGetObjectProperties( ctx->type, path, all_props ? DevQueryFlagAllProperties : 0, ctx->prop_keys_len,
++                                     ctx->prop_keys, &obj->cPropertyCount, &obj->pProperties );
++    if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) return S_FALSE;
++    if (FAILED( hr ) || !ctx->filters) return hr;
++
++    qsort( (DEVPROPERTY *)obj->pProperties, obj->cPropertyCount, sizeof( *obj->pProperties ), devproperty_compare );
++    hr = devprop_filter_matches_object( obj, DEVPROP_OPERATOR_AND_OPEN, ctx->filters, ctx->filters + ctx->filters_len );
++    if (hr != S_OK)
++    {
++        DevFreeObjectProperties( obj->cPropertyCount, obj->pProperties );
++        obj->cPropertyCount = 0;
++        obj->pProperties = NULL;
++    }
++    else if (!all_props) dev_object_remove_unwanted_props( obj, ctx->prop_keys_len, ctx->prop_keys );
++    return hr;
+ }
+ 
+-static void device_query_context_notify_state_change( struct device_query_context *ctx, DEV_QUERY_STATE state )
++static HRESULT device_query_handle_event( struct device_query_context *ctx, const struct device_query_event *event )
+ {
++    DEVPROP_BOOLEAN enabled = event->enabled ? DEVPROP_TRUE : DEVPROP_FALSE;
++    DEVPROPERTY prop = {0};
+     DEV_QUERY_RESULT_ACTION_DATA action_data = {0};
++    struct rb_entry *known = rb_get( &ctx->known_ifaces, event->path );
++    DEV_OBJECT obj;
++    HRESULT hr;
+ 
+-    action_data.Action = DevQueryResultStateChange;
+-    action_data.Data.State = state;
+-    ctx->callback( (HDEVQUERY)ctx, ctx->user_data, &action_data );
++    TRACE( "(%p, %s, enabled %d, known %d)\n", ctx, debugstr_w( event->path ), event->enabled, !!known );
++
++    if (FAILED( hr = device_query_get_object( ctx, event->path, &obj ) )) return hr;
++    if (hr == S_OK && !known) return device_query_add_object( obj, ctx );
++    DevFreeObjectProperties( obj.cPropertyCount, obj.pProperties );
++    if (!known) return S_OK;
++
++    action_data.Data.DeviceObject.ObjectType = ctx->type;
++    action_data.Data.DeviceObject.pszObjectId = RB_ENTRY_VALUE( known, struct device_iface_path, entry )->path;
++    if (hr == S_OK)
++    {
++        prop.CompKey.Key = DEVPKEY_DeviceInterface_Enabled;
++        prop.CompKey.Store = DEVPROP_STORE_SYSTEM;
++        prop.Type = DEVPROP_TYPE_BOOLEAN;
++        prop.BufferSize = sizeof( enabled );
++        prop.Buffer = &enabled;
++        action_data.Action = DevQueryResultUpdate;
++        action_data.Data.DeviceObject.cPropertyCount = 1;
++        action_data.Data.DeviceObject.pProperties = &prop;
++        ctx->callback( (HDEVQUERY)ctx, ctx->user_data, &action_data );
++    }
++    else
++    {
++        action_data.Action = DevQueryResultRemove;
++        ctx->callback( (HDEVQUERY)ctx, ctx->user_data, &action_data );
++        rb_remove( &ctx->known_ifaces, known );
++        device_iface_path_free( known, NULL );
++    }
++    return S_OK;
+ }
+ 
+-static void CALLBACK device_query_context_notify_enum_completed_async( TP_CALLBACK_INSTANCE *instance, void *data )
++static void device_query_free_filters( DEVPROP_FILTER_EXPRESSION *filters, ULONG len )
+ {
+-    device_query_context_notify_state_change( data, DevQueryStateEnumCompleted );
+-    device_query_context_release( data );
++    ULONG i;
++
++    if (!filters) return;
++    for (i = 0; i < len; i++)
++    {
++        free( (void *)filters[i].Property.CompKey.LocaleName );
++        free( filters[i].Property.Buffer );
++    }
++    free( filters );
+ }
+ 
+-static void CALLBACK device_query_context_notify_closed_async( TP_CALLBACK_INSTANCE *instance, void *data )
++static DEVPROP_FILTER_EXPRESSION *device_query_copy_filters( const DEVPROP_FILTER_EXPRESSION *filters, ULONG len )
+ {
+-    device_query_context_notify_state_change( data, DevQueryStateClosed );
+-    device_query_context_release( data );
++    DEVPROP_FILTER_EXPRESSION *ret;
++    ULONG i;
++
++    if (!(ret = calloc( len, sizeof( *ret ) ))) return NULL;
++    for (i = 0; i < len; i++)
++    {
++        const DEVPROPERTY *prop = &filters[i].Property;
++
++        ret[i] = filters[i];
++        ret[i].Property.CompKey.LocaleName = NULL;
++        ret[i].Property.Buffer = NULL;
++        if ((prop->CompKey.LocaleName && !(ret[i].Property.CompKey.LocaleName = wcsdup( prop->CompKey.LocaleName ))) ||
++            (prop->BufferSize && !(ret[i].Property.Buffer = malloc( prop->BufferSize ))))
++        {
++            device_query_free_filters( ret, i + 1 );
++            return NULL;
++        }
++        if (prop->BufferSize) memcpy( ret[i].Property.Buffer, prop->Buffer, prop->BufferSize );
++    }
++    return ret;
+ }
+ 
+-static void CALLBACK device_query_context_notify_aborted_async( TP_CALLBACK_INSTANCE *instance, void *data )
++static void device_query_context_addref( struct device_query_context *ctx )
+ {
+-    device_query_context_notify_state_change( data, DevQueryStateAborted );
+-    device_query_context_release( data );
++    InterlockedIncrement( &ctx->ref );
+ }
+ 
+-struct devquery_notify_data
++static void device_query_context_release( struct device_query_context *ctx )
+ {
+-    DEV_QUERY_RESULT_ACTION_DATA action_data;
+-    struct device_query_context *ctx;
+-};
++    struct device_query_event *event, *next;
++
++    if (InterlockedDecrement( &ctx->ref )) return;
++
++    LIST_FOR_EACH_ENTRY_SAFE( event, next, &ctx->events, struct device_query_event, entry ) free( event );
++    rb_destroy( &ctx->known_ifaces, device_iface_path_free, NULL );
++    device_query_free_filters( ctx->filters, ctx->filters_len );
++    free( ctx->prop_keys );
++    ctx->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection( &ctx->cs );
++    free( ctx );
++}
+ 
+-static void CALLBACK device_query_notify_dev_async( TP_CALLBACK_INSTANCE *instance, void *notify_data )
++static HRESULT device_query_context_create( struct device_query_context **query, DEV_OBJECT_TYPE type, ULONG flags,
++                                            ULONG props_len, const DEVPROPCOMPKEY *props, ULONG filters_len,
++                                            const DEVPROP_FILTER_EXPRESSION *filters,
++                                            PDEV_QUERY_RESULT_CALLBACK callback, void *user_data )
+ {
+-    struct devquery_notify_data *data = notify_data;
++    struct device_query_context *ctx;
++    ULONG i;
+ 
+-    data->ctx->callback( (HDEVQUERY)data->ctx, data->ctx->user_data, &data->action_data );
+-    if (data->action_data.Action != DevQueryResultStateChange)
+-        DevFreeObjectProperties( data->action_data.Data.DeviceObject.cPropertyCount,
+-                                 data->action_data.Data.DeviceObject.pProperties );
+-    device_query_context_release( data->ctx );
+-    free( data );
++    if (!(ctx = calloc( 1, sizeof( *ctx ))))
++        return E_OUTOFMEMORY;
++    if ((props_len && !(ctx->prop_keys = calloc( props_len, sizeof( *props ) ))) ||
++        (filters_len && !(ctx->filters = device_query_copy_filters( filters, filters_len ))))
++    {
++        free( ctx->prop_keys );
++        free( ctx );
++        return E_OUTOFMEMORY;
++    }
++    ctx->ref = 1;
++    ctx->prop_keys_len = props_len;
++    for (i = 0; i < props_len; i++)
++    {
++        ctx->prop_keys[i].Key = props[i].Key;
++        ctx->prop_keys[i].Store = props[i].Store;
++    }
++    ctx->filters_len = filters_len;
++    InitializeCriticalSectionEx( &ctx->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    ctx->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": device_query_context.cs");
++    InitializeConditionVariable( &ctx->idle );
++    ctx->type = type;
++    ctx->flags = flags;
++    ctx->callback = callback;
++    ctx->user_data = user_data;
++    ctx->state = DevQueryStateInitialized;
++    list_init( &ctx->events );
++    rb_init( &ctx->known_ifaces, device_iface_path_cmp );
++
++    *query = ctx;
++    return S_OK;
+ }
+ 
+ static const char *debugstr_CM_NOTIFY_ACTION( CM_NOTIFY_ACTION action )
+@@ -1176,21 +1420,31 @@ static const char *debugstr_CM_NOTIFY_EVENT_DATA( const CM_NOTIFY_EVENT_DATA *ev
+     }
+ }
+ 
++static void CALLBACK device_query_worker( TP_CALLBACK_INSTANCE *instance, void *data );
++
++/* The caller holds the critical section. */
++static BOOL device_query_start_worker( struct device_query_context *ctx )
++{
++    if (ctx->busy) return TRUE;
++    device_query_context_addref( ctx );
++    ctx->busy = TRUE;
++    if (TrySubmitThreadpoolCallback( device_query_worker, ctx, NULL )) return TRUE;
++    ctx->busy = FALSE;
++    InterlockedDecrement( &ctx->ref );
++    return FALSE;
++}
++
+ static DWORD CALLBACK device_query_context_cm_notify_callback( HCMNOTIFICATION notify, void *data,
+                                                                CM_NOTIFY_ACTION action,
+-                                                               CM_NOTIFY_EVENT_DATA *event, DWORD event_size )
++                                                               CM_NOTIFY_EVENT_DATA *event_data, DWORD event_size )
+ {
+     struct device_query_context *ctx = data;
+-    const ULONG prop_flags = ctx->flags & (DevQueryFlagAllProperties | DevQueryFlagLocalize);
+-    DEV_QUERY_RESULT_ACTION_DATA *action_data;
+-    struct devquery_notify_data *notify_data;
+-    struct device_iface_path *iface_entry;
+-    const WCHAR *iface_path;
+-    struct rb_entry *entry;
+-    HRESULT hr = S_OK;
++    struct device_query_event *event;
++    const WCHAR *path;
++    SIZE_T len;
+ 
+     TRACE( "(%p, %p, %s, %s, %lu)\n", notify, data, debugstr_CM_NOTIFY_ACTION( action ),
+-           debugstr_CM_NOTIFY_EVENT_DATA( event ), event_size );
++           debugstr_CM_NOTIFY_EVENT_DATA( event_data ), event_size );
+ 
+     if (action != CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL && action != CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL)
+     {
+@@ -1198,147 +1452,104 @@ static DWORD CALLBACK device_query_context_cm_notify_callback( HCMNOTIFICATION n
+         return 0;
+     }
+ 
+-    iface_path = event->u.DeviceInterface.SymbolicLink;
++    path = event_data->u.DeviceInterface.SymbolicLink;
++    len = wcslen( path );
++    if (!(event = malloc( offsetof( struct device_query_event, path[len + 1] ) ))) return 0;
++    event->enabled = action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL;
++    memcpy( event->path, path, (len + 1) * sizeof(WCHAR) );
++
+     EnterCriticalSection( &ctx->cs );
+-    if (ctx->state == DevQueryStateClosed || ctx->state == DevQueryStateAborted)
+-    {
+-        LeaveCriticalSection( &ctx->cs );
+-        return 0;
+-    }
++    list_add_tail( &ctx->events, &event->entry );
++    if (!ctx->closed) device_query_start_worker( ctx );
++    LeaveCriticalSection( &ctx->cs );
++    return 0;
++}
+ 
+-    if (!(notify_data = calloc( 1, sizeof ( *notify_data ) )))
+-        goto abort;
+-    action_data = &notify_data->action_data;
+-    notify_data->ctx = ctx;
+-    action_data->Data.DeviceObject.ObjectType = ctx->type;
++/* Must be done before the objects are enumerated to not miss any. */
++static HRESULT device_query_register_updates( struct device_query_context *ctx )
++{
++    CM_NOTIFY_FILTER filter = { 0 };
++    HCMNOTIFICATION notify;
++    CONFIGRET ret;
+ 
+-    /* Interface removal and arrival for objects that have already been enumerated. */
+-    if ((entry = rb_get( &ctx->known_ifaces, iface_path )))
++    if (ctx->type != DevObjectTypeDeviceInterface && ctx->type != DevObjectTypeDeviceInterfaceDisplay)
+     {
+-        const DEVPROP_BOOLEAN enabled = action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL ? DEVPROP_TRUE : DEVPROP_FALSE;
+-        DEVPROPERTY *prop;
+-
+-        if (!(prop = calloc( 1, sizeof( *prop ))))
+-            goto abort;
+-        if (!(prop->Buffer = calloc( 1, sizeof( enabled ) )))
+-        {
+-            free( prop );
+-            goto abort;
+-        }
+-        prop->CompKey.Key = DEVPKEY_DeviceInterface_Enabled;
+-        prop->Type = DEVPROP_TYPE_BOOLEAN;
+-        prop->BufferSize = sizeof( enabled );
+-        memcpy( prop->Buffer, &enabled, sizeof( enabled ) );
+-        iface_entry =  RB_ENTRY_VALUE( entry, struct device_iface_path, entry );
+-        action_data->Action = DevQueryResultUpdate;
+-        action_data->Data.DeviceObject.cPropertyCount = 1;
+-        action_data->Data.DeviceObject.pProperties = prop;
++        FIXME( "Device updates not supported for object type %d\n", ctx->type );
++        return S_OK;
+     }
+-    else
++
++    filter.cbSize = sizeof( filter );
++    filter.Flags = CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES;
++    filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
++    if ((ret = CM_Register_Notification( &filter, ctx, device_query_context_cm_notify_callback, &notify )))
+     {
+-        if (!(iface_entry = calloc( 1, sizeof( *iface_entry ) )))
+-            goto abort;
+-        if (!(iface_entry->path = wcsdup( iface_path )))
+-        {
+-            free( iface_entry );
+-            goto abort;
+-        }
+-        rb_put( &ctx->known_ifaces, iface_path, &iface_entry->entry );
+-        hr = DevGetObjectProperties( ctx->type, iface_path, prop_flags, ctx->prop_keys_len, ctx->prop_keys,
+-                                     &action_data->Data.DeviceObject.cPropertyCount,
+-                                     &action_data->Data.DeviceObject.pProperties );
+-        if (FAILED( hr ))
+-            goto abort;
+-        action_data->Action = DevQueryResultAdd;
++        ERR( "CM_Register_Notification failed: %lu\n", ret );
++        return HRESULT_FROM_WIN32( CM_MapCrToWin32Err( ret, ERROR_GEN_FAILURE ) );
+     }
+ 
+-    action_data->Data.DeviceObject.pszObjectId = iface_entry->path;
+-    device_query_context_addref( ctx );
+-    if (!TrySubmitThreadpoolCallback( device_query_notify_dev_async, notify_data, NULL ))
+-        device_query_context_release( ctx );
+-    LeaveCriticalSection( &ctx->cs );
+-    return 0;
+-abort:
+-    free( notify_data );
+-    ctx->state = DevQueryStateAborted;
+-    device_query_context_addref( ctx );
+-    if (!TrySubmitThreadpoolCallback( device_query_context_notify_aborted_async, ctx, NULL ))
+-        device_query_context_release( ctx );
++    EnterCriticalSection( &ctx->cs );
++    if (!ctx->closed)
++    {
++        ctx->notify = notify;
++        notify = NULL;
++    }
+     LeaveCriticalSection( &ctx->cs );
+-    return 0;
++    if (notify) CM_Unregister_Notification( notify );
++    return S_OK;
+ }
+ 
+-static void CALLBACK device_query_enum_objects_async( TP_CALLBACK_INSTANCE *instance, void *data )
++static void CALLBACK device_query_worker( TP_CALLBACK_INSTANCE *instance, void *data )
+ {
+     struct device_query_context *ctx = data;
+-    BOOL success;
++    struct device_query_event *event;
++    DEV_QUERY_STATE state;
++    struct list *entry;
+     HRESULT hr = S_OK;
+-
+-    if (!ctx->filters)
+-        hr = enum_dev_objects( ctx->type, ctx->prop_keys_len, ctx->prop_keys, !!(ctx->flags & DevQueryFlagAllProperties),
+-                               0, NULL, device_query_context_add_object, ctx );
++    BOOL closed;
+ 
+     EnterCriticalSection( &ctx->cs );
+-    if (ctx->state == DevQueryStateClosed)
+-        hr = E_CHANGED_STATE;
++    ctx->thread_id = GetCurrentThreadId();
++    closed = ctx->closed;
++    LeaveCriticalSection( &ctx->cs );
+ 
+-    switch (hr)
++    if (ctx->state == DevQueryStateInitialized && !closed)
+     {
+-    case S_OK:
+-        ctx->state = DevQueryStateEnumCompleted;
+-        success = TrySubmitThreadpoolCallback( device_query_context_notify_enum_completed_async, ctx, NULL );
+-        if (ctx->filters || !(ctx->flags & DevQueryFlagUpdateResults))
+-            break;
+-        switch (ctx->type)
+-        {
+-        case DevObjectTypeDeviceInterface:
+-        case DevObjectTypeDeviceInterfaceDisplay:
++        if (ctx->flags & DevQueryFlagUpdateResults) hr = device_query_register_updates( ctx );
++        if (SUCCEEDED( hr ))
++            hr = enum_dev_objects( ctx->type, ctx->prop_keys_len, ctx->prop_keys,
++                                   !!(ctx->flags & DevQueryFlagAllProperties), ctx->filters,
++                                   ctx->filters + ctx->filters_len, device_query_add_object, ctx );
++        if (SUCCEEDED( hr )) device_query_change_state( ctx, DevQueryStateEnumCompleted );
++    }
++
++    for (;;)
++    {
++        event = NULL;
++        EnterCriticalSection( &ctx->cs );
++        if (ctx->closed)
+         {
+-            CM_NOTIFY_FILTER filter = { 0 };
+-            CONFIGRET ret;
+-
+-            filter.cbSize = sizeof( filter );
+-            filter.Flags = CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES;
+-            filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+-            device_query_context_addref( ctx );
+-            ret = CM_Register_Notification( &filter, ctx, device_query_context_cm_notify_callback, &ctx->notify );
+-            if (ret)
+-            {
+-                ERR( "CM_Register_Notification failed: %lu\n", ret );
+-                device_query_context_release( ctx );
+-                goto abort;
+-            }
+-            break;
+-        }
+-        default:
+-            FIXME( "Device updates not supported for object type %d\n", ctx->type );
+-            break;
++            if (!(ctx->flags & DevQueryFlagAsyncClose) || ctx->state == DevQueryStateClosed) break;
++            state = DevQueryStateClosed;
+         }
+-        break;
+-    case E_CHANGED_STATE:
+-        if (!(ctx->flags & DevQueryFlagAsyncClose))
++        else if (FAILED( hr ) && ctx->state != DevQueryStateAborted) state = DevQueryStateAborted;
++        else if ((entry = list_head( &ctx->events )))
+         {
+-            LeaveCriticalSection( &ctx->cs );
+-            SetEvent( ctx->closed );
+-            device_query_context_release( ctx );
+-            return;
++            list_remove( entry );
++            event = LIST_ENTRY( entry, struct device_query_event, entry );
+         }
+-        success = TrySubmitThreadpoolCallback( device_query_context_notify_closed_async, ctx, NULL );
+-        break;
+-    default:
+-        goto abort;
++        else break;
++        LeaveCriticalSection( &ctx->cs );
++
++        if (!event) device_query_change_state( ctx, state );
++        else if (ctx->state == DevQueryStateEnumCompleted) hr = device_query_handle_event( ctx, event );
++        free( event );
+     }
+ 
++    ctx->thread_id = 0;
++    ctx->busy = FALSE;
+     LeaveCriticalSection( &ctx->cs );
+-    if (!success)
+-        device_query_context_release( ctx );
+-    return;
+-abort:
+-    ctx->state = DevQueryStateAborted;
+-    success = TrySubmitThreadpoolCallback( device_query_context_notify_aborted_async, ctx, NULL );
+-    LeaveCriticalSection( &ctx->cs );
+-    if (!success)
+-        device_query_context_release( ctx );
++    WakeAllConditionVariable( &ctx->idle );
++    device_query_context_release( ctx );
+ }
+ 
+ HRESULT WINAPI DevCreateObjectQuery( DEV_OBJECT_TYPE type, ULONG flags, ULONG props_len, const DEVPROPCOMPKEY *props,
+@@ -1367,34 +1578,30 @@ HRESULT WINAPI DevCreateObjectQueryEx( DEV_OBJECT_TYPE type, ULONG flags, ULONG
+         || (props_len && (flags & DevQueryFlagAllProperties))
+         || (filters && !devprop_filters_validate( filters, filters + filters_len )))
+         return E_INVALIDARG;
+-    if (filters)
+-        FIXME( "Query filters are not supported!\n" );
+     if (params)
+         FIXME( "Query parameters are not supported!\n" );
+ 
+-    hr = device_query_context_create( &ctx, type, flags, props_len, props, callback, user_data );
++    hr = device_query_context_create( &ctx, type, flags, props_len, props, filters_len, filters, callback, user_data );
+     if (FAILED( hr ))
+         return hr;
+ 
+-    ctx->filters = !!filters;
+-    device_query_context_addref( ctx );
+-    if (!TrySubmitThreadpoolCallback( device_query_enum_objects_async, ctx, NULL ))
+-        hr = HRESULT_FROM_WIN32( GetLastError() );
++    /* the first callback can come before this function returns */
++    *devquery = (HDEVQUERY)ctx;
++    EnterCriticalSection( &ctx->cs );
++    if (!device_query_start_worker( ctx )) hr = HRESULT_FROM_WIN32( GetLastError() );
++    LeaveCriticalSection( &ctx->cs );
+     if (FAILED( hr ))
+     {
++        *devquery = NULL;
+         device_query_context_release( ctx );
+-        ctx = NULL;
+     }
+-
+-    *devquery = (HDEVQUERY)ctx;
+     return hr;
+ }
+ 
+ void WINAPI DevCloseObjectQuery( HDEVQUERY query )
+ {
+     struct device_query_context *ctx = (struct device_query_context *)query;
+-    BOOL async = ctx->flags & DevQueryFlagAsyncClose;
+-    DEV_QUERY_STATE old;
++    HCMNOTIFICATION notify;
+ 
+     TRACE( "(%p)\n", query );
+ 
+@@ -1402,33 +1609,25 @@ void WINAPI DevCloseObjectQuery( HDEVQUERY query )
+         return;
+ 
+     EnterCriticalSection( &ctx->cs );
+-    old = ctx->state;
+-    ctx->state = DevQueryStateClosed;
++    ctx->closed = TRUE;
++    notify = ctx->notify;
++    ctx->notify = NULL;
++    LeaveCriticalSection( &ctx->cs );
++    if (notify) CM_Unregister_Notification( notify );
+ 
+-    if (ctx->notify)
+-    {
+-        CM_Unregister_Notification( ctx->notify );
+-        device_query_context_release( ctx ); /* Reference held by CM_Register_Notification. */
+-    }
+-    if (async && old == DevQueryStateEnumCompleted)
++    EnterCriticalSection( &ctx->cs );
++    if (ctx->flags & DevQueryFlagAsyncClose)
+     {
+-        /* No asynchronous operation involving this query is active, so we need to notify DevQueryStateClosed. */
+-        BOOL success = TrySubmitThreadpoolCallback( device_query_context_notify_closed_async, ctx, NULL );
+-        LeaveCriticalSection( &ctx->cs );
+-        if (success)
+-            return;
++        /* it makes the last callback */
++        if (!device_query_start_worker( ctx )) ERR( "failed to start a worker, error %lu\n", GetLastError() );
+     }
+-    else if (!async && old == DevQueryStateInitialized)
++    else if (ctx->thread_id != GetCurrentThreadId())
+     {
+-        LeaveCriticalSection( &ctx->cs );
+-        /* Wait for the active async operation to end. */
+-        WaitForSingleObject( ctx->closed, INFINITE );
++        /* no callback runs after this */
++        while (ctx->busy) SleepConditionVariableCS( &ctx->idle, &ctx->cs, INFINITE );
+     }
+-    else
+-        LeaveCriticalSection( &ctx->cs );
+-
++    LeaveCriticalSection( &ctx->cs );
+     device_query_context_release( ctx );
+-    return;
+ }
+ 
+ HRESULT WINAPI DevGetObjectProperties( DEV_OBJECT_TYPE type, const WCHAR *id, ULONG flags, ULONG props_len,
+diff --git a/dlls/cfgmgr32/swdevice.c b/dlls/cfgmgr32/swdevice.c
+new file mode 100644
+index 0000000..b960908
+--- /dev/null
++++ b/dlls/cfgmgr32/swdevice.c
+@@ -0,0 +1,414 @@
++/*
++ * Software devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winreg.h"
++#include "winuser.h"
++#include "cfgmgr32.h"
++#include "setupapi.h"
++#include "swdevice.h"
++#include "wine/swdevice.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(setupapi);
++
++struct sw_device
++{
++    LONG                      ref;
++    HANDLE                    file;       /* of the bus driver */
++    struct wine_swd_create   *info;
++    SW_DEVICE_CREATE_CALLBACK callback;
++    void                     *context;
++    CRITICAL_SECTION          cs;
++    CONDITION_VARIABLE        cv;
++    DWORD                     callback_thread;
++    BOOL                      closed;
++    BOOL                      created;
++    WCHAR                     id[MAX_DEVICE_ID_LEN];
++};
++
++static void release_device( struct sw_device *device )
++{
++    if (InterlockedDecrement( &device->ref )) return;
++    CloseHandle( device->file );
++    DeleteCriticalSection( &device->cs );
++    free( device->info );
++    free( device );
++}
++
++static HRESULT device_ioctl( struct sw_device *device, ULONG code, void *in, ULONG in_size, void *out, ULONG out_size )
++{
++    DWORD size;
++
++    if (DeviceIoControl( device->file, code, in, in_size, out, out_size, &size, NULL )) return S_OK;
++    return HRESULT_FROM_WIN32( GetLastError() );
++}
++
++static void CALLBACK create_proc( TP_CALLBACK_INSTANCE *instance, void *context )
++{
++    struct sw_device *device = context;
++    BOOL closed;
++    HRESULT hr;
++
++    hr = device_ioctl( device, IOCTL_WINE_SWD_CREATE, device->info, device->info->size, device->id, sizeof(device->id) );
++    TRACE( "device %p %s, hr %#lx\n", device, debugstr_w( device->id ), hr );
++
++    EnterCriticalSection( &device->cs );
++    device->created = SUCCEEDED(hr);
++    if (!(closed = device->closed)) device->callback_thread = GetCurrentThreadId();
++    LeaveCriticalSection( &device->cs );
++    if (!closed)
++    {
++        device->callback( (HSWDEVICE)device, hr, device->context, SUCCEEDED(hr) ? device->id : NULL );
++        EnterCriticalSection( &device->cs );
++        device->callback_thread = 0;
++        LeaveCriticalSection( &device->cs );
++        WakeAllConditionVariable( &device->cv );
++    }
++    /* it has been closed before it was there */
++    else if (SUCCEEDED(hr)) device_ioctl( device, IOCTL_WINE_SWD_REMOVE, NULL, 0, NULL, 0 );
++    release_device( device );
++}
++
++static size_t string_size( const WCHAR *string )
++{
++    return string ? (wcslen( string ) + 1) * sizeof(WCHAR) : 0;
++}
++
++static size_t multi_string_size( const WCHAR *string )
++{
++    const WCHAR *p;
++
++    if (!string) return 0;
++    if (!*string) return 2 * sizeof(WCHAR);
++    for (p = string; *p; p += wcslen( p ) + 1) ;
++    return (p - string + 1) * sizeof(WCHAR);
++}
++
++static UINT append_data( struct wine_swd_create *info, UINT *pos, const void *data, size_t size )
++{
++    UINT ret = *pos;
++
++    if (!data) return 0;
++    memcpy( (char *)info + ret, data, size );
++    *pos += (size + 7) & ~7;
++    return ret;
++}
++
++static UINT append_multi_string( struct wine_swd_create *info, UINT *pos, const WCHAR *string )
++{
++    /* an empty one may have a single terminator */
++    if (string && !*string) string = L"\0";
++    return append_data( info, pos, string, multi_string_size( string ));
++}
++
++static struct wine_swd_create *build_info( const WCHAR *enumerator, const SW_DEVICE_CREATE_INFO *create,
++                                           ULONG count, const DEVPROPERTY *props )
++{
++    size_t hardware_size = multi_string_size( create->pszzHardwareIds );
++    size_t compatible_size = multi_string_size( create->pszzCompatibleIds ), size;
++    struct wine_swd_property *prop;
++    struct wine_swd_create *info;
++    UINT pos;
++    ULONG i;
++
++    size = sizeof(*info) + string_size( enumerator ) + string_size( create->pszInstanceId ) + hardware_size +
++           compatible_size + string_size( create->pszDeviceDescription ) + string_size( create->pszDeviceLocation ) +
++           sizeof(GUID) + count * sizeof(*prop) + 10 * 8;
++    for (i = 0; i < count; i++) size += props[i].BufferSize + 8;
++    if (size > 0x1000000 || !(info = calloc( 1, size ))) return NULL;
++
++    pos = (sizeof(*info) + 7) & ~7;
++    info->capabilities   = create->CapabilityFlags;
++    info->enumerator     = append_data( info, &pos, enumerator, string_size( enumerator ));
++    info->instance       = append_data( info, &pos, create->pszInstanceId, string_size( create->pszInstanceId ));
++    info->hardware_ids   = append_multi_string( info, &pos, create->pszzHardwareIds );
++    info->compatible_ids = append_multi_string( info, &pos, create->pszzCompatibleIds );
++    info->description    = append_data( info, &pos, create->pszDeviceDescription, string_size( create->pszDeviceDescription ));
++    info->location       = append_data( info, &pos, create->pszDeviceLocation, string_size( create->pszDeviceLocation ));
++    info->container      = append_data( info, &pos, create->pContainerId, sizeof(GUID) );
++    if (count)
++    {
++        info->property_count = count;
++        info->properties = pos;
++        prop = (struct wine_swd_property *)((char *)info + pos);
++        pos += (count * sizeof(*prop) + 7) & ~7;
++        for (i = 0; i < count; i++)
++        {
++            prop[i].key  = props[i].CompKey.Key;
++            prop[i].type = props[i].Type;
++            prop[i].size = props[i].BufferSize;
++            prop[i].data = props[i].BufferSize ? append_data( info, &pos, props[i].Buffer, props[i].BufferSize ) : 0;
++        }
++    }
++    info->size = pos;
++    return info;
++}
++
++static BOOL valid_properties( ULONG count, const DEVPROPERTY *props )
++{
++    ULONG i;
++
++    if (count && !props) return FALSE;
++    for (i = 0; i < count; i++)
++    {
++        if (props[i].BufferSize && !props[i].Buffer) return FALSE;
++        if (props[i].CompKey.LocaleName) FIXME( "locale %s ignored\n", debugstr_w( props[i].CompKey.LocaleName ));
++    }
++    return TRUE;
++}
++
++/***********************************************************************
++ *           SwDeviceCreate   (cfgmgr32.@)
++ */
++HRESULT WINAPI SwDeviceCreate( const WCHAR *enumerator, const WCHAR *parent, const SW_DEVICE_CREATE_INFO *info,
++                               ULONG count, const DEVPROPERTY *properties, SW_DEVICE_CREATE_CALLBACK callback,
++                               void *context, HSWDEVICE *ret )
++{
++    struct sw_device *device;
++    HRESULT hr;
++
++    TRACE( "%s, %s, %p, %lu, %p, %p, %p, %p\n", debugstr_w(enumerator), debugstr_w(parent), info, count,
++           properties, callback, context, ret );
++
++    if (!ret) return E_INVALIDARG;
++    *ret = NULL;
++    if (!enumerator || !enumerator[0] || !parent || !info || info->cbSize != sizeof(*info) || !callback) return E_INVALIDARG;
++    if (!info->pszInstanceId || !info->pszInstanceId[0] || !valid_properties( count, properties )) return E_INVALIDARG;
++    if (wcschr( enumerator, '\\' ) || wcschr( info->pszInstanceId, '\\' )) return E_INVALIDARG;
++    if ((info->CapabilityFlags & SWDeviceCapabilitiesDriverRequired) && !info->pszzHardwareIds &&
++        !info->pszzCompatibleIds) return E_INVALIDARG;
++    if (wcsicmp( parent, L"HTREE\\ROOT\\0" )) FIXME( "parent %s ignored\n", debugstr_w(parent) );
++    if (info->pSecurityDescriptor) FIXME( "security descriptor ignored\n" );
++
++    if (!(device = calloc( 1, sizeof(*device) ))) return E_OUTOFMEMORY;
++    if (!(device->info = build_info( enumerator, info, count, properties )))
++    {
++        free( device );
++        return E_OUTOFMEMORY;
++    }
++    device->file = CreateFileW( L"\\\\.\\" WINE_SWD_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
++                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++    if (device->file == INVALID_HANDLE_VALUE)
++    {
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        WARN( "failed to open the bus driver, error %#lx\n", hr );
++        free( device->info );
++        free( device );
++        return hr;
++    }
++    device->ref      = 2;  /* the handle, and the thread that makes the device */
++    device->callback = callback;
++    device->context  = context;
++    InitializeCriticalSectionEx( &device->cs, 0, 0 );
++    InitializeConditionVariable( &device->cv );
++    *ret = (HSWDEVICE)device;
++    if (TrySubmitThreadpoolCallback( create_proc, device, NULL )) return S_OK;
++
++    hr = HRESULT_FROM_WIN32( GetLastError() );
++    *ret = NULL;
++    device->ref = 1;
++    release_device( device );
++    return hr;
++}
++
++/***********************************************************************
++ *           SwDeviceClose   (cfgmgr32.@)
++ */
++void WINAPI SwDeviceClose( HSWDEVICE handle )
++{
++    struct sw_device *device = (struct sw_device *)handle;
++    BOOL created;
++
++    TRACE( "%p\n", handle );
++    if (!device) return;
++
++    EnterCriticalSection( &device->cs );
++    device->closed = TRUE;
++    while (device->callback_thread && device->callback_thread != GetCurrentThreadId())
++        SleepConditionVariableCS( &device->cv, &device->cs, INFINITE );
++    created = device->created;
++    LeaveCriticalSection( &device->cs );
++    /* a device with the same name can be created after this */
++    if (created) device_ioctl( device, IOCTL_WINE_SWD_REMOVE, NULL, 0, NULL, 0 );
++    release_device( device );
++}
++
++static BOOL is_created( struct sw_device *device )
++{
++    BOOL ret;
++
++    if (!device) return FALSE;
++    EnterCriticalSection( &device->cs );
++    ret = device->created;
++    LeaveCriticalSection( &device->cs );
++    return ret;
++}
++
++/***********************************************************************
++ *           SwDeviceSetLifetime   (cfgmgr32.@)
++ */
++HRESULT WINAPI SwDeviceSetLifetime( HSWDEVICE handle, SW_DEVICE_LIFETIME lifetime )
++{
++    struct sw_device *device = (struct sw_device *)handle;
++    UINT value = lifetime;
++
++    TRACE( "%p, %u\n", handle, lifetime );
++    if (!is_created( device ) || lifetime >= SWDeviceLifetimeMax) return E_INVALIDARG;
++    return device_ioctl( device, IOCTL_WINE_SWD_SET_LIFETIME, &value, sizeof(value), NULL, 0 );
++}
++
++/***********************************************************************
++ *           SwDeviceGetLifetime   (cfgmgr32.@)
++ */
++HRESULT WINAPI SwDeviceGetLifetime( HSWDEVICE handle, SW_DEVICE_LIFETIME *lifetime )
++{
++    struct sw_device *device = (struct sw_device *)handle;
++    UINT value;
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", handle, lifetime );
++    if (!is_created( device ) || !lifetime) return E_INVALIDARG;
++    hr = device_ioctl( device, IOCTL_WINE_SWD_GET_LIFETIME, NULL, 0, &value, sizeof(value) );
++    if (SUCCEEDED(hr)) *lifetime = value;
++    return hr;
++}
++
++/***********************************************************************
++ *           SwDevicePropertySet   (cfgmgr32.@)
++ */
++HRESULT WINAPI SwDevicePropertySet( HSWDEVICE handle, ULONG count, const DEVPROPERTY *properties )
++{
++    struct sw_device *device = (struct sw_device *)handle;
++    SP_DEVINFO_DATA data = { sizeof(data) };
++    HRESULT hr = S_OK;
++    HDEVINFO set;
++    ULONG i;
++
++    TRACE( "%p, %lu, %p\n", handle, count, properties );
++    if (!is_created( device ) || !count || !valid_properties( count, properties )) return E_INVALIDARG;
++
++    set = SetupDiCreateDeviceInfoList( NULL, NULL );
++    if (!SetupDiOpenDeviceInfoW( set, device->id, NULL, 0, &data )) hr = HRESULT_FROM_WIN32( GetLastError() );
++    for (i = 0; i < count && SUCCEEDED(hr); i++)
++        if (!SetupDiSetDevicePropertyW( set, &data, &properties[i].CompKey.Key, properties[i].Type,
++                                        properties[i].BufferSize ? properties[i].Buffer : NULL,
++                                        properties[i].BufferSize, 0 ))
++            hr = HRESULT_FROM_WIN32( GetLastError() );
++    SetupDiDestroyDeviceInfoList( set );
++    return hr;
++}
++
++/***********************************************************************
++ *           SwDeviceInterfacePropertySet   (cfgmgr32.@)
++ */
++HRESULT WINAPI SwDeviceInterfacePropertySet( HSWDEVICE handle, const WCHAR *id, ULONG count,
++                                             const DEVPROPERTY *properties )
++{
++    SP_DEVICE_INTERFACE_DATA iface = { sizeof(iface) };
++    HRESULT hr = S_OK;
++    HDEVINFO set;
++    ULONG i;
++
++    TRACE( "%p, %s, %lu, %p\n", handle, debugstr_w(id), count, properties );
++    if (!is_created( (struct sw_device *)handle ) || !id || !count || !valid_properties( count, properties ))
++        return E_INVALIDARG;
++
++    set = SetupDiCreateDeviceInfoList( NULL, NULL );
++    if (!SetupDiOpenDeviceInterfaceW( set, id, 0, &iface )) hr = HRESULT_FROM_WIN32( GetLastError() );
++    for (i = 0; i < count && SUCCEEDED(hr); i++)
++        if (!SetupDiSetDeviceInterfacePropertyW( set, &iface, &properties[i].CompKey.Key, properties[i].Type,
++                                                 properties[i].BufferSize ? properties[i].Buffer : NULL,
++                                                 properties[i].BufferSize, 0 ))
++            hr = HRESULT_FROM_WIN32( GetLastError() );
++    SetupDiDestroyDeviceInfoList( set );
++    return hr;
++}
++
++/***********************************************************************
++ *           SwDeviceInterfaceSetState   (cfgmgr32.@)
++ */
++HRESULT WINAPI SwDeviceInterfaceSetState( HSWDEVICE handle, const WCHAR *id, BOOL enabled )
++{
++    struct sw_device *device = (struct sw_device *)handle;
++    size_t size = string_size( id );
++    struct wine_swd_interface *params;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %d\n", handle, debugstr_w(id), enabled );
++    if (!is_created( device ) || !id) return E_INVALIDARG;
++    if (!(params = calloc( 1, sizeof(*params) + size ))) return E_OUTOFMEMORY;
++    params->enabled = !!enabled;
++    memcpy( params->name, id, size );
++    hr = device_ioctl( device, IOCTL_WINE_SWD_SET_INTERFACE, params, sizeof(*params) + size, NULL, 0 );
++    free( params );
++    return hr;
++}
++
++/***********************************************************************
++ *           SwDeviceInterfaceRegister   (cfgmgr32.@)
++ */
++HRESULT WINAPI SwDeviceInterfaceRegister( HSWDEVICE handle, const GUID *class, const WCHAR *reference, ULONG count,
++                                          const DEVPROPERTY *properties, BOOL enabled, WCHAR **id )
++{
++    struct sw_device *device = (struct sw_device *)handle;
++    size_t size = string_size( reference ), path_size = (MAX_DEVICE_ID_LEN + 64) * sizeof(WCHAR) + size;
++    struct wine_swd_interface *params;
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %s, %lu, %p, %d, %p\n", handle, debugstr_guid(class), debugstr_w(reference), count, properties,
++           enabled, id );
++
++    if (id) *id = NULL;
++    if (!is_created( device ) || !class || !valid_properties( count, properties )) return E_INVALIDARG;
++
++    params = calloc( 1, sizeof(*params) + size );
++    path = malloc( path_size );
++    if (!params || !path) hr = E_OUTOFMEMORY;
++    else
++    {
++        params->class = *class;
++        memcpy( params->name, reference, size );
++        hr = device_ioctl( device, IOCTL_WINE_SWD_REGISTER_INTERFACE, params, sizeof(*params) + size, path, path_size );
++    }
++    if (SUCCEEDED(hr) && count) hr = SwDeviceInterfacePropertySet( handle, path, count, properties );
++    if (SUCCEEDED(hr)) hr = SwDeviceInterfaceSetState( handle, path, enabled );
++    free( params );
++    if (SUCCEEDED(hr) && id) *id = path;
++    else free( path );
++    return hr;
++}
++
++/***********************************************************************
++ *           SwMemFree   (cfgmgr32.@)
++ */
++void WINAPI SwMemFree( void *mem )
++{
++    TRACE( "%p\n", mem );
++    free( mem );
++}
+diff --git a/dlls/sechost/service.c b/dlls/sechost/service.c
+index 20fcf46..1cd2663 100644
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -2065,6 +2065,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH StartServiceCtrlDispatcherW( const SERVICE_TABLE_E
+ }
+ 
+ static HANDLE device_notify_thread;
++static HANDLE device_notify_ready;
+ static struct list device_notify_list = LIST_INIT(device_notify_list);
+ 
+ struct device_notify
+@@ -2156,6 +2157,7 @@ static DWORD WINAPI device_notify_proc( void *arg )
+     }
+     __ENDTRY
+ 
++    SetEvent( device_notify_ready );
+     if (!handle)
+     {
+         ERR("failed to open RPC handle, error %lu\n", err);
+@@ -2258,10 +2260,17 @@ HDEVNOTIFY WINAPI I_ScRegisterDeviceNotification( HANDLE handle, DEV_BROADCAST_H
+     list_add_tail( &device_notify_list, &notify->entry );
+ 
+     if (!device_notify_thread)
++    {
++        device_notify_ready = CreateEventW( NULL, TRUE, FALSE, NULL );
+         device_notify_thread = CreateThread( NULL, 0, device_notify_proc, NULL, 0, NULL );
++    }
+ 
+     LeaveCriticalSection( &service_cs );
+ 
++    /* what happens after this is reported, but the thread can't start while we have the loader lock */
++    if (!RtlIsCriticalSectionLockedByThread( NtCurrentTeb()->Peb->LoaderLock ))
++        WaitForSingleObject( device_notify_ready, 2000 );
++
+     return notify;
+ }
+ 
+diff --git a/dlls/windows.devices.enumeration/tests/devices.c b/dlls/windows.devices.enumeration/tests/devices.c
+index ec86ad0..cb793ff 100644
+--- a/dlls/windows.devices.enumeration/tests/devices.c
++++ b/dlls/windows.devices.enumeration/tests/devices.c
+@@ -1335,16 +1335,16 @@ static void test_aqs_filters( void )
+     test_CreateWatcherAqsFilter( statics, filters_empty, FALSE, FALSE, FALSE, FALSE );
+ 
+     test_FindAllAsyncAqsFilter( statics, filters_boolean_op, FALSE, FALSE );
+-    test_CreateWatcherAqsFilter( statics, filters_boolean_op, FALSE, FALSE, FALSE, TRUE );
++    test_CreateWatcherAqsFilter( statics, filters_boolean_op, FALSE, FALSE, FALSE, FALSE );
+ 
+     test_FindAllAsyncAqsFilter( statics, filters_simple, FALSE, FALSE );
+-    test_CreateWatcherAqsFilter( statics, filters_simple, FALSE, FALSE, FALSE, TRUE );
++    test_CreateWatcherAqsFilter( statics, filters_simple, FALSE, FALSE, FALSE, FALSE );
+ 
+     test_FindAllAsyncAqsFilter( statics, filters_case_insensitive, TRUE, FALSE );
+     test_CreateWatcherAqsFilter( statics, filters_case_insensitive, TRUE, FALSE, FALSE, FALSE );
+ 
+     test_FindAllAsyncAqsFilter( statics, filters_precedence, FALSE, FALSE );
+-    test_CreateWatcherAqsFilter( statics, filters_precedence, FALSE, FALSE, FALSE, TRUE );
++    test_CreateWatcherAqsFilter( statics, filters_precedence, FALSE, FALSE, FALSE, FALSE );
+ 
+     test_FindAllAsyncAqsFilter( statics, filters_no_results, FALSE, FALSE );
+     test_CreateWatcherAqsFilter( statics, filters_no_results, FALSE, FALSE, FALSE, FALSE );
+diff --git a/dlls/wineswd.sys/Makefile.in b/dlls/wineswd.sys/Makefile.in
+new file mode 100644
+index 0000000..e7d2544
+--- /dev/null
++++ b/dlls/wineswd.sys/Makefile.in
+@@ -0,0 +1,8 @@
++MODULE    = wineswd.sys
++IMPORTS   = setupapi ntoskrnl advapi32
++
++EXTRADLLFLAGS = -Wl,--subsystem,native
++
++SOURCES = \
++	wineswd.c \
++	wineswd.rc
+diff --git a/dlls/wineswd.sys/wineswd.c b/dlls/wineswd.sys/wineswd.c
+new file mode 100644
+index 0000000..5340119
+--- /dev/null
++++ b/dlls/wineswd.sys/wineswd.c
+@@ -0,0 +1,864 @@
++/*
++ * Bus driver for software devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "winuser.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "cfgmgr32.h"
++#include "setupapi.h"
++#include "swdevicedef.h"
++#include "ddk/wdm.h"
++#include "ddk/ntifs.h"
++#include "wine/debug.h"
++#include "wine/list.h"
++#include "wine/swdevice.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(swdevice);
++
++/* An interface that a program has made for its device */
++struct sw_interface
++{
++    struct list    entry;
++    UNICODE_STRING link;
++    BOOL           enabled;
++};
++
++struct sw_device
++{
++    struct list             entry;
++    DEVICE_OBJECT          *pdo;
++    struct sw_file         *file;        /* that it belongs to, if it is open */
++    SW_DEVICE_LIFETIME      lifetime;
++    BOOL                    present;
++    struct wine_swd_create *info;
++    WCHAR                   id[MAX_DEVICE_ID_LEN];
++    struct list             interfaces;
++};
++
++/* what FsContext points to */
++struct sw_file
++{
++    struct sw_device *device;
++};
++
++/* All changes are made by one thread, in the order in which programs have asked for them. */
++struct work
++{
++    struct list     entry;
++    IRP            *irp;       /* or NULL if the file has been closed */
++    struct sw_file *file;
++};
++
++static DRIVER_OBJECT *driver_obj;
++static DEVICE_OBJECT *control_device, *bus_fdo, *bus_pdo;
++static HKEY driver_key;
++static HANDLE worker_thread;
++
++static CRITICAL_SECTION swd_cs;
++static CRITICAL_SECTION_DEBUG swd_cs_debug =
++{
++    0, 0, &swd_cs,
++    { &swd_cs_debug.ProcessLocksList, &swd_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": swd_cs") }
++};
++static CRITICAL_SECTION swd_cs = { &swd_cs_debug, -1, 0, 0, 0, 0 };
++static CONDITION_VARIABLE work_cv = CONDITION_VARIABLE_INIT;
++static struct list work_queue = LIST_INIT( work_queue );
++static struct list devices = LIST_INIT( devices );
++static BOOL stopping;
++
++static const WCHAR *get_string( const struct wine_swd_create *info, UINT offset )
++{
++    return offset ? (const WCHAR *)((const char *)info + offset) : NULL;
++}
++
++/* length of a string or of several ones, with all null characters */
++static size_t get_length( const WCHAR *string, BOOL multi )
++{
++    const WCHAR *p = string;
++
++    if (!multi) return wcslen( string ) + 1;
++    while (*p) p += wcslen( p ) + 1;
++    return p + 1 - string;
++}
++
++/***********************************************************************
++ * what programs send
++ */
++
++static BOOL is_valid_string( const struct wine_swd_create *info, UINT offset, BOOL multi )
++{
++    const WCHAR *end = (const WCHAR *)((const char *)info + (info->size & ~1)), *p;
++
++    if (!offset) return TRUE;
++    if (offset < sizeof(*info) || offset >= info->size || offset % sizeof(WCHAR)) return FALSE;
++    for (p = get_string( info, offset ); p < end; p++)
++        if (!*p && (!multi || p + 1 == end || !p[1])) return multi || p < end;
++    return FALSE;
++}
++
++static BOOL is_valid_block( const struct wine_swd_create *info, UINT offset, UINT size, UINT align )
++{
++    return offset >= sizeof(*info) && offset <= info->size && size <= info->size - offset && !(offset % align);
++}
++
++/* part of the ID of a device */
++static BOOL is_valid_name( const WCHAR *name )
++{
++    if (!name || !name[0] || wcslen( name ) >= MAX_DEVICE_ID_LEN) return FALSE;
++    for (; *name; name++) if (*name <= ' ' || *name > 0x7f || *name == ',' || *name == '\\') return FALSE;
++    return TRUE;
++}
++
++static BOOL is_valid_info( const struct wine_swd_create *info, ULONG size )
++{
++    const struct wine_swd_property *props;
++    UINT i;
++
++    if (size < sizeof(*info) || info->size != size) return FALSE;
++    if (!is_valid_string( info, info->enumerator, FALSE ) || !is_valid_string( info, info->instance, FALSE ) ||
++        !is_valid_string( info, info->hardware_ids, TRUE ) || !is_valid_string( info, info->compatible_ids, TRUE ) ||
++        !is_valid_string( info, info->description, FALSE ) || !is_valid_string( info, info->location, FALSE ))
++        return FALSE;
++    if (info->container && !is_valid_block( info, info->container, sizeof(GUID), 4 )) return FALSE;
++    if (!is_valid_name( get_string( info, info->enumerator ))) return FALSE;
++    if (!is_valid_name( get_string( info, info->instance ))) return FALSE;
++    if (wcslen( get_string( info, info->enumerator )) + wcslen( get_string( info, info->instance )) + 6 > MAX_DEVICE_ID_LEN)
++        return FALSE;
++
++    if (!info->property_count) return TRUE;
++    if (info->property_count > size / sizeof(*props) ||
++        !is_valid_block( info, info->properties, info->property_count * sizeof(*props), 4 )) return FALSE;
++    props = (const struct wine_swd_property *)((const char *)info + info->properties);
++    for (i = 0; i < info->property_count; i++)
++        if (props[i].size && !is_valid_block( info, props[i].data, props[i].size, 1 )) return FALSE;
++    return TRUE;
++}
++
++static BOOL is_admin_request( IRP *irp )
++{
++    PACCESS_TOKEN token = PsReferencePrimaryToken( IoGetRequestorProcess( irp ));
++    BOOL ret = SeTokenIsAdmin( token );
++
++    PsDereferencePrimaryToken( token );
++    return ret;
++}
++
++/***********************************************************************
++ * the devices
++ */
++
++/* Devices that outlive the program that has made them also outlive us. */
++
++static HKEY open_devices_key(void)
++{
++    HKEY key;
++
++    if (RegCreateKeyExW( driver_key, L"Devices", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL )) return NULL;
++    return key;
++}
++
++static void store_device( const struct sw_device *device )
++{
++    HKEY key = open_devices_key();
++
++    if (!key) return;
++    if (device->lifetime == SWDeviceLifetimeParentPresent)
++        RegSetValueExW( key, device->id, 0, REG_BINARY, (const BYTE *)device->info, device->info->size );
++    else
++        RegDeleteValueW( key, device->id );
++    RegCloseKey( key );
++}
++
++static struct sw_device *find_device( const WCHAR *id )
++{
++    struct sw_device *device;
++
++    LIST_FOR_EACH_ENTRY( device, &devices, struct sw_device, entry )
++        if (device->present && !wcsicmp( device->id, id )) return device;
++    return NULL;
++}
++
++static NTSTATUS create_device( const struct wine_swd_create *info, const WCHAR *id, struct sw_device **ret )
++{
++    struct sw_device *device;
++    DEVICE_OBJECT *pdo;
++    NTSTATUS status;
++
++    if ((status = IoCreateDevice( driver_obj, sizeof(*device), NULL, FILE_DEVICE_UNKNOWN,
++                                  FILE_AUTOGENERATED_DEVICE_NAME, FALSE, &pdo ))) return status;
++    device = pdo->DeviceExtension;
++    if (!(device->info = malloc( info->size )))
++    {
++        IoDeleteDevice( pdo );
++        return STATUS_NO_MEMORY;
++    }
++    memcpy( device->info, info, info->size );
++    wcscpy( device->id, id );
++    device->pdo      = pdo;
++    device->file     = NULL;
++    device->lifetime = SWDeviceLifetimeHandle;
++    device->present  = TRUE;
++    list_init( &device->interfaces );
++    pdo->Flags &= ~DO_DEVICE_INITIALIZING;
++
++    EnterCriticalSection( &swd_cs );
++    list_add_tail( &devices, &device->entry );
++    LeaveCriticalSection( &swd_cs );
++    *ret = device;
++    return STATUS_SUCCESS;
++}
++
++/* no request uses it any more */
++static void delete_device( struct sw_device *device )
++{
++    struct sw_interface *iface, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( iface, next, &device->interfaces, struct sw_interface, entry )
++    {
++        RtlFreeUnicodeString( &iface->link );
++        free( iface );
++    }
++    free( device->info );
++    IoDeleteDevice( device->pdo );
++}
++
++/* tells the PnP manager, which does its work at once */
++static void remove_device( struct sw_device *device )
++{
++    struct sw_interface *iface;
++
++    TRACE( "%s\n", debugstr_w( device->id ));
++    LIST_FOR_EACH_ENTRY( iface, &device->interfaces, struct sw_interface, entry )
++    {
++        if (iface->enabled) IoSetDeviceInterfaceState( &iface->link, FALSE );
++        iface->enabled = FALSE;
++    }
++    if (device->file) device->file->device = NULL;
++    device->file = NULL;
++    if (device->lifetime != SWDeviceLifetimeHandle)
++    {
++        device->lifetime = SWDeviceLifetimeHandle;
++        store_device( device );
++    }
++    EnterCriticalSection( &swd_cs );
++    device->present = FALSE;
++    LeaveCriticalSection( &swd_cs );
++    IoInvalidateDeviceRelations( bus_pdo, BusRelations );
++}
++
++static NTSTATUS handle_create( struct sw_file *file, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    ULONG out_size = stack->Parameters.DeviceIoControl.OutputBufferLength, size;
++    const struct wine_swd_create *info = irp->AssociatedIrp.SystemBuffer;
++    SW_DEVICE_LIFETIME lifetime = SWDeviceLifetimeHandle;
++    struct sw_device *device;
++    WCHAR id[MAX_DEVICE_ID_LEN];
++    NTSTATUS status;
++
++    if (file->device) return STATUS_INVALID_DEVICE_STATE;
++    if (!is_valid_info( info, stack->Parameters.DeviceIoControl.InputBufferLength )) return STATUS_INVALID_PARAMETER;
++    swprintf( id, ARRAY_SIZE(id), L"SWD\\%s\\%s", get_string( info, info->enumerator ), get_string( info, info->instance ));
++    size = (wcslen( id ) + 1) * sizeof(WCHAR);
++    if (out_size < size) return STATUS_BUFFER_TOO_SMALL;
++    if (!bus_pdo) return STATUS_DEVICE_NOT_READY;
++
++    if ((device = find_device( id )))
++    {
++        if (device->file) return STATUS_OBJECT_NAME_COLLISION;
++        /* one that has been made to stay */
++        lifetime = device->lifetime;
++        if (device->info->size != info->size || memcmp( device->info, info, info->size ))
++        {
++            remove_device( device );
++            device = NULL;
++        }
++    }
++    if (!device)
++    {
++        TRACE( "%s\n", debugstr_w(id) );
++        if ((status = create_device( info, id, &device ))) return status;
++        IoInvalidateDeviceRelations( bus_pdo, BusRelations );
++        if (lifetime != device->lifetime)
++        {
++            device->lifetime = lifetime;
++            store_device( device );
++        }
++    }
++    file->device = device;
++    device->file = file;
++    memcpy( irp->AssociatedIrp.SystemBuffer, id, size );
++    irp->IoStatus.Information = size;
++    return STATUS_SUCCESS;
++}
++
++static void handle_remove( struct sw_file *file )
++{
++    struct sw_device *device = file->device;
++
++    if (!device) return;
++    if (device->lifetime == SWDeviceLifetimeHandle) remove_device( device );
++    else
++    {
++        device->file = NULL;
++        file->device = NULL;
++    }
++}
++
++static struct sw_interface *find_interface( struct sw_device *device, const UNICODE_STRING *link )
++{
++    struct sw_interface *iface;
++
++    LIST_FOR_EACH_ENTRY( iface, &device->interfaces, struct sw_interface, entry )
++        if (RtlEqualUnicodeString( &iface->link, link, TRUE )) return iface;
++    return NULL;
++}
++
++static NTSTATUS handle_interface( struct sw_device *device, IRP *irp, BOOL new )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    ULONG in_size = stack->Parameters.DeviceIoControl.InputBufferLength;
++    ULONG out_size = stack->Parameters.DeviceIoControl.OutputBufferLength, size;
++    struct wine_swd_interface *params = irp->AssociatedIrp.SystemBuffer;
++    struct sw_interface *iface;
++    UNICODE_STRING name;
++    WCHAR *out = irp->AssociatedIrp.SystemBuffer;
++    NTSTATUS status;
++
++    if (in_size < sizeof(*params) || in_size % sizeof(WCHAR) || ((WCHAR *)params)[in_size / sizeof(WCHAR) - 1])
++        return STATUS_INVALID_PARAMETER;
++    RtlInitUnicodeString( &name, params->name );
++
++    if (!new)
++    {
++        if (name.Length < 4 * sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
++        memcpy( name.Buffer, L"\\??\\", 4 * sizeof(WCHAR) );
++        if (!(iface = find_interface( device, &name ))) return STATUS_OBJECT_NAME_NOT_FOUND;
++        if (iface->enabled == !!params->enabled) return STATUS_SUCCESS;
++        if (!(status = IoSetDeviceInterfaceState( &iface->link, !!params->enabled ))) iface->enabled = !!params->enabled;
++        return status;
++    }
++
++    if (device->info->capabilities & SWDeviceCapabilitiesDriverRequired) return STATUS_ACCESS_DENIED;
++    if (!(iface = calloc( 1, sizeof(*iface) ))) return STATUS_NO_MEMORY;
++    if ((status = IoRegisterDeviceInterface( device->pdo, &params->class, name.Length ? &name : NULL, &iface->link )))
++    {
++        free( iface );
++        return status;
++    }
++    size = iface->link.Length + sizeof(WCHAR);
++    if (out_size < size) status = STATUS_BUFFER_TOO_SMALL;
++    else
++    {
++        memcpy( out, iface->link.Buffer, iface->link.Length );
++        out[1] = '\\';
++        out[size / sizeof(WCHAR) - 1] = 0;
++        irp->IoStatus.Information = size;
++    }
++    if (status || find_interface( device, &iface->link ))
++    {
++        RtlFreeUnicodeString( &iface->link );
++        free( iface );
++    }
++    else list_add_tail( &device->interfaces, &iface->entry );
++    return status;
++}
++
++static NTSTATUS handle_ioctl( struct sw_file *file, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    UINT *value = irp->AssociatedIrp.SystemBuffer;
++
++    switch (stack->Parameters.DeviceIoControl.IoControlCode)
++    {
++    case IOCTL_WINE_SWD_CREATE:
++        return handle_create( file, irp );
++    case IOCTL_WINE_SWD_REMOVE:
++        handle_remove( file );
++        return STATUS_SUCCESS;
++    }
++
++    if (!file->device) return STATUS_INVALID_DEVICE_STATE;
++    switch (stack->Parameters.DeviceIoControl.IoControlCode)
++    {
++    case IOCTL_WINE_SWD_SET_LIFETIME:
++        if (stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(*value) || *value >= SWDeviceLifetimeMax)
++            return STATUS_INVALID_PARAMETER;
++        file->device->lifetime = *value;
++        store_device( file->device );
++        return STATUS_SUCCESS;
++    case IOCTL_WINE_SWD_GET_LIFETIME:
++        if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*value)) return STATUS_BUFFER_TOO_SMALL;
++        *value = file->device->lifetime;
++        irp->IoStatus.Information = sizeof(*value);
++        return STATUS_SUCCESS;
++    case IOCTL_WINE_SWD_REGISTER_INTERFACE:
++        return handle_interface( file->device, irp, TRUE );
++    case IOCTL_WINE_SWD_SET_INTERFACE:
++        return handle_interface( file->device, irp, FALSE );
++    default:
++        return STATUS_INVALID_DEVICE_REQUEST;
++    }
++}
++
++static void WINAPI worker( void *arg )
++{
++    struct work *work;
++
++    SetThreadDescription( GetCurrentThread(), L"wineswd" );
++    EnterCriticalSection( &swd_cs );
++    for (;;)
++    {
++        while (list_empty( &work_queue ) && !stopping) SleepConditionVariableCS( &work_cv, &swd_cs, INFINITE );
++        if (list_empty( &work_queue )) break;
++        work = LIST_ENTRY( list_head( &work_queue ), struct work, entry );
++        list_remove( &work->entry );
++        LeaveCriticalSection( &swd_cs );
++
++        if (work->irp)
++        {
++            work->irp->IoStatus.Information = 0;
++            work->irp->IoStatus.Status = handle_ioctl( work->file, work->irp );
++            IoCompleteRequest( work->irp, IO_NO_INCREMENT );
++        }
++        else
++        {
++            handle_remove( work->file );
++            free( work->file );
++        }
++        free( work );
++        EnterCriticalSection( &swd_cs );
++    }
++    LeaveCriticalSection( &swd_cs );
++    PsTerminateSystemThread( STATUS_SUCCESS );
++}
++
++static BOOL queue_work( IRP *irp, struct sw_file *file )
++{
++    struct work *work;
++
++    if (!(work = malloc( sizeof(*work) ))) return FALSE;
++    work->irp  = irp;
++    work->file = file;
++    if (irp) IoMarkIrpPending( irp );
++    EnterCriticalSection( &swd_cs );
++    list_add_tail( &work_queue, &work->entry );
++    LeaveCriticalSection( &swd_cs );
++    WakeConditionVariable( &work_cv );
++    return TRUE;
++}
++
++/***********************************************************************
++ * requests of the PnP manager for one of the devices
++ */
++
++static NTSTATUS return_string( IRP *irp, const WCHAR *string, size_t len )
++{
++    WCHAR *ret;
++
++    if (!(ret = ExAllocatePool( PagedPool, len * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    memcpy( ret, string, len * sizeof(WCHAR) );
++    irp->IoStatus.Information = (ULONG_PTR)ret;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS query_id( struct sw_device *device, IRP *irp, BUS_QUERY_ID_TYPE type )
++{
++    static const WCHAR genericW[] = L"SWD\\GenericRaw\0SWD\\Generic\0";
++    const struct wine_swd_create *info = device->info;
++    const WCHAR *p = wcsrchr( device->id, '\\' ), *string, *generic;
++    WCHAR buffer[MAX_DEVICE_ID_LEN];
++    const GUID *guid;
++    size_t len;
++
++    switch (type)
++    {
++    case BusQueryDeviceID:
++        lstrcpynW( buffer, device->id, p - device->id + 1 );
++        return return_string( irp, buffer, wcslen( buffer ) + 1 );
++
++    case BusQueryInstanceID:
++        return return_string( irp, p + 1, wcslen( p + 1 ) + 1 );
++
++    case BusQueryHardwareIDs:
++        if (!(string = get_string( info, info->hardware_ids ))) return return_string( irp, L"\0", 2 );
++        return return_string( irp, string, get_length( string, TRUE ));
++
++    case BusQueryCompatibleIDs:
++    {
++        WCHAR *ret;
++
++        /* the first one is only for devices that work without a driver */
++        generic = genericW;
++        if (info->capabilities & SWDeviceCapabilitiesDriverRequired) generic += wcslen( generic ) + 1;
++        string = get_string( info, info->compatible_ids );
++        len = string ? get_length( string, TRUE ) - 1 : 0;
++        if (!(ret = ExAllocatePool( PagedPool, (len + ARRAY_SIZE(genericW)) * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++        memcpy( ret, string, len * sizeof(WCHAR) );
++        memcpy( ret + len, generic, get_length( generic, TRUE ) * sizeof(WCHAR) );
++        irp->IoStatus.Information = (ULONG_PTR)ret;
++        return STATUS_SUCCESS;
++    }
++
++    case BusQueryContainerID:
++        if (!info->container) return irp->IoStatus.Status;
++        guid = (const GUID *)((const char *)info + info->container);
++        len = swprintf( buffer, ARRAY_SIZE(buffer), L"{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
++                        guid->Data1, guid->Data2, guid->Data3, guid->Data4[0], guid->Data4[1], guid->Data4[2],
++                        guid->Data4[3], guid->Data4[4], guid->Data4[5], guid->Data4[6], guid->Data4[7] );
++        return return_string( irp, buffer, len + 1 );
++
++    default:
++        return irp->IoStatus.Status;
++    }
++}
++
++/* This is asked when the device has a registry key, and before there is a driver that may want the properties. */
++static void store_properties( struct sw_device *device )
++{
++    const struct wine_swd_create *info = device->info;
++    const struct wine_swd_property *props;
++    SP_DEVINFO_DATA data = { sizeof(data) };
++    HDEVINFO set;
++    UINT i;
++
++    if (!info->property_count) return;
++    props = (const struct wine_swd_property *)((const char *)info + info->properties);
++    set = SetupDiCreateDeviceInfoList( NULL, NULL );
++    if (!SetupDiOpenDeviceInfoW( set, device->id, NULL, 0, &data ))
++        ERR( "failed to open %s, error %lu\n", debugstr_w( device->id ), GetLastError() );
++    else for (i = 0; i < info->property_count; i++)
++    {
++        if (!SetupDiSetDevicePropertyW( set, &data, &props[i].key, props[i].type,
++                                        props[i].size ? (const BYTE *)info + props[i].data : NULL, props[i].size, 0 ))
++            WARN( "failed to set {%s,%04lx} of %s, error %lu\n", debugstr_guid( &props[i].key.fmtid ),
++                  props[i].key.pid, debugstr_w( device->id ), GetLastError() );
++    }
++    SetupDiDestroyDeviceInfoList( set );
++}
++
++static NTSTATUS pdo_pnp( struct sw_device *device, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    const struct wine_swd_create *info = device->info;
++    NTSTATUS status = irp->IoStatus.Status;
++    const WCHAR *string;
++
++    TRACE( "%s, irp %p, minor function %#x.\n", debugstr_w( device->id ), irp, stack->MinorFunction );
++
++    switch (stack->MinorFunction)
++    {
++    case IRP_MN_QUERY_ID:
++        status = query_id( device, irp, stack->Parameters.QueryId.IdType );
++        break;
++
++    case IRP_MN_QUERY_DEVICE_TEXT:
++        if (stack->Parameters.QueryDeviceText.DeviceTextType == DeviceTextDescription)
++            string = get_string( info, info->description );
++        else
++            string = get_string( info, info->location );
++        if (string) status = return_string( irp, string, wcslen( string ) + 1 );
++        break;
++
++    case IRP_MN_QUERY_CAPABILITIES:
++    {
++        DEVICE_CAPABILITIES *caps = stack->Parameters.DeviceCapabilities.Capabilities;
++
++        caps->Removable         = !!(info->capabilities & SWDeviceCapabilitiesRemovable);
++        caps->SilentInstall     = !!(info->capabilities & SWDeviceCapabilitiesSilentInstall);
++        caps->NoDisplayInUI     = !!(info->capabilities & SWDeviceCapabilitiesNoDisplayInUI);
++        caps->RawDeviceOK       = !(info->capabilities & SWDeviceCapabilitiesDriverRequired);
++        caps->UniqueID          = 1;
++        caps->SurpriseRemovalOK = 1;
++        store_properties( device );
++        status = STATUS_SUCCESS;
++        break;
++    }
++
++    case IRP_MN_QUERY_DEVICE_RELATIONS:
++        if (stack->Parameters.QueryDeviceRelations.Type == TargetDeviceRelation)
++        {
++            DEVICE_RELATIONS *relations;
++
++            if (!(relations = ExAllocatePool( PagedPool, sizeof(*relations) ))) status = STATUS_NO_MEMORY;
++            else
++            {
++                relations->Count = 1;
++                relations->Objects[0] = device->pdo;
++                ObfReferenceObject( device->pdo );
++                irp->IoStatus.Information = (ULONG_PTR)relations;
++                status = STATUS_SUCCESS;
++            }
++        }
++        break;
++
++    case IRP_MN_START_DEVICE:
++    case IRP_MN_QUERY_REMOVE_DEVICE:
++    case IRP_MN_CANCEL_REMOVE_DEVICE:
++    case IRP_MN_QUERY_STOP_DEVICE:
++    case IRP_MN_CANCEL_STOP_DEVICE:
++    case IRP_MN_STOP_DEVICE:
++    case IRP_MN_SURPRISE_REMOVAL:
++        status = STATUS_SUCCESS;
++        break;
++
++    case IRP_MN_REMOVE_DEVICE:
++    {
++        BOOL present;
++
++        /* If only its driver goes away the device stays, and another driver can start it. */
++        EnterCriticalSection( &swd_cs );
++        if (!(present = device->present)) list_remove( &device->entry );
++        LeaveCriticalSection( &swd_cs );
++        if (!present) delete_device( device );
++        status = STATUS_SUCCESS;
++        break;
++    }
++    }
++
++    irp->IoStatus.Status = status;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return status;
++}
++
++/***********************************************************************
++ * the bus
++ */
++
++static NTSTATUS query_children( IRP *irp )
++{
++    DEVICE_RELATIONS *relations;
++    struct sw_device *device;
++    ULONG count = 0;
++
++    EnterCriticalSection( &swd_cs );
++    LIST_FOR_EACH_ENTRY( device, &devices, struct sw_device, entry ) count += device->present;
++    if (!(relations = ExAllocatePool( PagedPool, offsetof( DEVICE_RELATIONS, Objects[max( count, 1 )] ))))
++    {
++        LeaveCriticalSection( &swd_cs );
++        return STATUS_NO_MEMORY;
++    }
++    relations->Count = 0;
++    LIST_FOR_EACH_ENTRY( device, &devices, struct sw_device, entry )
++    {
++        if (!device->present) continue;
++        ObfReferenceObject( device->pdo );
++        relations->Objects[relations->Count++] = device->pdo;
++    }
++    LeaveCriticalSection( &swd_cs );
++    irp->IoStatus.Information = (ULONG_PTR)relations;
++    return STATUS_SUCCESS;
++}
++
++/* the devices that were to stay */
++static void load_devices(void)
++{
++    struct sw_device *device;
++    struct wine_swd_create *info;
++    WCHAR id[MAX_DEVICE_ID_LEN];
++    DWORD i, len, size, type;
++    HKEY key;
++
++    if (!(key = open_devices_key())) return;
++    for (i = 0; len = ARRAY_SIZE(id), !RegEnumValueW( key, i, id, &len, NULL, &type, NULL, &size ); i++)
++    {
++        if (type != REG_BINARY || !(info = malloc( size ))) continue;
++        if (!RegQueryValueExW( key, id, NULL, NULL, (BYTE *)info, &size ) && is_valid_info( info, size ) &&
++            !create_device( info, id, &device )) device->lifetime = SWDeviceLifetimeParentPresent;
++        free( info );
++    }
++    RegCloseKey( key );
++}
++
++static NTSTATUS start_bus(void)
++{
++    load_devices();
++    stopping = FALSE;
++    return PsCreateSystemThread( &worker_thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, worker, NULL );
++}
++
++static void stop_bus(void)
++{
++    struct sw_device *device, *next;
++
++    if (!worker_thread) return;
++    EnterCriticalSection( &swd_cs );
++    stopping = TRUE;
++    LeaveCriticalSection( &swd_cs );
++    WakeConditionVariable( &work_cv );
++    NtWaitForSingleObject( worker_thread, FALSE, NULL );
++    ZwClose( worker_thread );
++    worker_thread = NULL;
++
++    LIST_FOR_EACH_ENTRY_SAFE( device, next, &devices, struct sw_device, entry )
++    {
++        if (device->file) device->file->device = NULL;
++        list_remove( &device->entry );
++        delete_device( device );
++    }
++}
++
++static NTSTATUS fdo_pnp( IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    NTSTATUS status;
++
++    TRACE( "irp %p, minor function %#x.\n", irp, stack->MinorFunction );
++
++    switch (stack->MinorFunction)
++    {
++    case IRP_MN_QUERY_DEVICE_RELATIONS:
++        if (stack->Parameters.QueryDeviceRelations.Type == BusRelations)
++            irp->IoStatus.Status = query_children( irp );
++        break;
++
++    case IRP_MN_START_DEVICE:
++        irp->IoStatus.Status = start_bus();
++        break;
++
++    case IRP_MN_SURPRISE_REMOVAL:
++        irp->IoStatus.Status = STATUS_SUCCESS;
++        break;
++
++    case IRP_MN_REMOVE_DEVICE:
++        stop_bus();
++        irp->IoStatus.Status = STATUS_SUCCESS;
++        IoSkipCurrentIrpStackLocation( irp );
++        status = IoCallDriver( bus_pdo, irp );
++        IoDetachDevice( bus_pdo );
++        IoDeleteDevice( bus_fdo );
++        bus_pdo = NULL;
++        return status;
++    }
++
++    IoSkipCurrentIrpStackLocation( irp );
++    return IoCallDriver( bus_pdo, irp );
++}
++
++static NTSTATUS WINAPI driver_pnp( DEVICE_OBJECT *device, IRP *irp )
++{
++    if (device == bus_fdo) return fdo_pnp( irp );
++    return pdo_pnp( device->DeviceExtension, irp );
++}
++
++static NTSTATUS WINAPI driver_power( DEVICE_OBJECT *device, IRP *irp )
++{
++    PoStartNextPowerIrp( irp );
++    if (device == bus_fdo)
++    {
++        IoSkipCurrentIrpStackLocation( irp );
++        return PoCallDriver( bus_pdo, irp );
++    }
++    irp->IoStatus.Status = STATUS_SUCCESS;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS WINAPI driver_create_close( DEVICE_OBJECT *device, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if (device == control_device)
++    {
++        if (stack->MajorFunction == IRP_MJ_CLOSE) queue_work( NULL, stack->FileObject->FsContext );
++        else if (!is_admin_request( irp )) status = STATUS_ACCESS_DENIED;
++        else if (!(stack->FileObject->FsContext = calloc( 1, sizeof(struct sw_file) ))) status = STATUS_NO_MEMORY;
++    }
++    irp->IoStatus.Status = status;
++    irp->IoStatus.Information = 0;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return status;
++}
++
++static NTSTATUS WINAPI driver_ioctl( DEVICE_OBJECT *device, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
++
++    if (device == control_device)
++    {
++        if (queue_work( irp, stack->FileObject->FsContext )) return STATUS_PENDING;
++        status = STATUS_NO_MEMORY;
++    }
++    irp->IoStatus.Status = status;
++    irp->IoStatus.Information = 0;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return status;
++}
++
++static NTSTATUS WINAPI driver_add_device( DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo )
++{
++    NTSTATUS status;
++
++    if (bus_pdo) return STATUS_NOT_SUPPORTED;
++    if ((status = IoCreateDevice( driver, 0, NULL, FILE_DEVICE_BUS_EXTENDER, 0, FALSE, &bus_fdo ))) return status;
++    IoAttachDeviceToDeviceStack( bus_fdo, pdo );
++    bus_pdo = pdo;
++    bus_fdo->Flags &= ~DO_DEVICE_INITIALIZING;
++    return STATUS_SUCCESS;
++}
++
++static void WINAPI driver_unload( DRIVER_OBJECT *driver )
++{
++    UNICODE_STRING link = RTL_CONSTANT_STRING( L"\\??\\" WINE_SWD_DEVICE_NAME );
++
++    IoDeleteSymbolicLink( &link );
++    IoDeleteDevice( control_device );
++    RegCloseKey( driver_key );
++}
++
++NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
++{
++    UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\Device\\" WINE_SWD_DEVICE_NAME );
++    UNICODE_STRING link = RTL_CONSTANT_STRING( L"\\??\\" WINE_SWD_DEVICE_NAME );
++    OBJECT_ATTRIBUTES attr = { sizeof(attr), 0, path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE };
++    NTSTATUS status;
++
++    TRACE( "driver %p, path %s.\n", driver, debugstr_w( path->Buffer ));
++
++    driver_obj = driver;
++    if ((status = NtOpenKey( (HANDLE *)&driver_key, KEY_ALL_ACCESS, &attr ))) return status;
++    if ((status = IoCreateDevice( driver, 0, &name, FILE_DEVICE_BUS_EXTENDER, 0, FALSE, &control_device )))
++    {
++        RegCloseKey( driver_key );
++        return status;
++    }
++    IoCreateSymbolicLink( &link, &name );
++    control_device->Flags &= ~DO_DEVICE_INITIALIZING;
++
++    driver->DriverExtension->AddDevice = driver_add_device;
++    driver->DriverUnload = driver_unload;
++    driver->MajorFunction[IRP_MJ_PNP] = driver_pnp;
++    driver->MajorFunction[IRP_MJ_POWER] = driver_power;
++    driver->MajorFunction[IRP_MJ_CREATE] = driver_create_close;
++    driver->MajorFunction[IRP_MJ_CLOSE] = driver_create_close;
++    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = driver_ioctl;
++    return STATUS_SUCCESS;
++}
+diff --git a/dlls/wineswd.sys/wineswd.inf b/dlls/wineswd.sys/wineswd.inf
+new file mode 100644
+index 0000000..e8f24b7
+--- /dev/null
++++ b/dlls/wineswd.sys/wineswd.inf
+@@ -0,0 +1,22 @@
++[Version]
++Signature="$CHICAGO$"
++ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
++Class=System
++
++[Manufacturer]
++Wine=mfg_section
++
++[mfg_section]
++Software device enumerator=device_section,root\wineswd
++
++[device_section.Services]
++AddService = wineswd,0x2,svc_section
++
++[svc_section]
++Description="Bus driver for software devices"
++DisplayName="Software device enumerator"
++ServiceBinary="%12%\wineswd.sys"
++LoadOrderGroup="WinePlugPlay"
++ServiceType=1
++StartType=3
++ErrorControl=1
+diff --git a/dlls/wineswd.sys/wineswd.rc b/dlls/wineswd.sys/wineswd.rc
+new file mode 100644
+index 0000000..c69ba9b
+--- /dev/null
++++ b/dlls/wineswd.sys/wineswd.rc
+@@ -0,0 +1,22 @@
++/*
++ * Bus driver for software devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* @makedep: wineswd.inf */
++1 WINE_DATA_FILE wineswd.inf
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 150d93b..221e63f 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -788,6 +788,8 @@ SOURCES = \
+ 	strsafe.h \
+ 	structuredquerycondition.idl \
+ 	svrapi.h \
++	swdevice.h \
++	swdevicedef.h \
+ 	synchapi.h \
+ 	sysinfoapi.h \
+ 	systemmediatransportcontrolsinterop.idl \
+@@ -1012,6 +1014,7 @@ SOURCES = \
+ 	wine/server_protocol.h \
+ 	wine/strmbase.h \
+ 	wine/svcctl.idl \
++	wine/swdevice.h \
+ 	wine/test.h \
+ 	wine/unixlib.h \
+ 	wine/vulkan.h \
+diff --git a/include/swdevice.h b/include/swdevice.h
+new file mode 100644
+index 0000000..b6dc67b
+--- /dev/null
++++ b/include/swdevice.h
+@@ -0,0 +1,51 @@
++/*
++ * Software devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __SWDEVICE_H__
++#define __SWDEVICE_H__
++
++#include <devpropdef.h>
++#include <swdevicedef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef void (WINAPI *SW_DEVICE_CREATE_CALLBACK)( HSWDEVICE device, HRESULT result, void *context, const WCHAR *id );
++
++HRESULT WINAPI SwDeviceCreate( const WCHAR *enumerator, const WCHAR *parent, const SW_DEVICE_CREATE_INFO *info,
++                               ULONG count, const DEVPROPERTY *properties, SW_DEVICE_CREATE_CALLBACK callback,
++                               void *context, HSWDEVICE *device );
++void    WINAPI SwDeviceClose( HSWDEVICE device );
++HRESULT WINAPI SwDeviceSetLifetime( HSWDEVICE device, SW_DEVICE_LIFETIME lifetime );
++HRESULT WINAPI SwDeviceGetLifetime( HSWDEVICE device, SW_DEVICE_LIFETIME *lifetime );
++HRESULT WINAPI SwDevicePropertySet( HSWDEVICE device, ULONG count, const DEVPROPERTY *properties );
++HRESULT WINAPI SwDeviceInterfaceRegister( HSWDEVICE device, const GUID *class, const WCHAR *reference, ULONG count,
++                                          const DEVPROPERTY *properties, BOOL enabled, WCHAR **id );
++void    WINAPI SwMemFree( void *mem );
++HRESULT WINAPI SwDeviceInterfaceSetState( HSWDEVICE device, const WCHAR *id, BOOL enabled );
++HRESULT WINAPI SwDeviceInterfacePropertySet( HSWDEVICE device, const WCHAR *id, ULONG count,
++                                             const DEVPROPERTY *properties );
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __SWDEVICE_H__ */
+diff --git a/include/swdevicedef.h b/include/swdevicedef.h
+new file mode 100644
+index 0000000..1e97b7a
+--- /dev/null
++++ b/include/swdevicedef.h
+@@ -0,0 +1,56 @@
++/*
++ * Software devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __SWDEVICEDEF_H__
++#define __SWDEVICEDEF_H__
++
++DECLARE_HANDLE(HSWDEVICE);
++typedef HSWDEVICE *PHSWDEVICE;
++
++typedef enum _SW_DEVICE_CAPABILITIES
++{
++    SWDeviceCapabilitiesNone           = 0x00000000,
++    SWDeviceCapabilitiesRemovable      = 0x00000001,
++    SWDeviceCapabilitiesSilentInstall  = 0x00000002,
++    SWDeviceCapabilitiesNoDisplayInUI  = 0x00000004,
++    SWDeviceCapabilitiesDriverRequired = 0x00000008,
++} SW_DEVICE_CAPABILITIES, *PSW_DEVICE_CAPABILITIES;
++
++typedef struct _SW_DEVICE_CREATE_INFO
++{
++    ULONG                      cbSize;
++    PCWSTR                     pszInstanceId;
++    PCZZWSTR                   pszzHardwareIds;
++    PCZZWSTR                   pszzCompatibleIds;
++    const GUID                *pContainerId;
++    ULONG                      CapabilityFlags;
++    PCWSTR                     pszDeviceDescription;
++    PCWSTR                     pszDeviceLocation;
++    const SECURITY_DESCRIPTOR *pSecurityDescriptor;
++} SW_DEVICE_CREATE_INFO, *PSW_DEVICE_CREATE_INFO;
++
++typedef enum _SW_DEVICE_LIFETIME
++{
++    SWDeviceLifetimeHandle,
++    SWDeviceLifetimeParentPresent,
++    SWDeviceLifetimeMax
++} SW_DEVICE_LIFETIME, *PSW_DEVICE_LIFETIME;
++
++#endif /* __SWDEVICEDEF_H__ */
+diff --git a/include/wine/swdevice.h b/include/wine/swdevice.h
+new file mode 100644
+index 0000000..c395b34
+--- /dev/null
++++ b/include/wine/swdevice.h
+@@ -0,0 +1,73 @@
++/*
++ * Interface of the driver for software devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINE_SWDEVICE_H
++#define __WINE_WINE_SWDEVICE_H
++
++#include "winioctl.h"
++#include "devpropdef.h"
++
++/* What cfgmgr32.dll wants from wineswd.sys. A device is there as long as the file by which it was made is open. */
++
++#define WINE_SWD_DEVICE_NAME L"WineSoftwareDevices"
++
++#define IOCTL_WINE_SWD_CREATE             CTL_CODE( FILE_DEVICE_BUS_EXTENDER, 0xf00, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_WINE_SWD_REMOVE             CTL_CODE( FILE_DEVICE_BUS_EXTENDER, 0xf01, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_WINE_SWD_SET_LIFETIME       CTL_CODE( FILE_DEVICE_BUS_EXTENDER, 0xf02, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_WINE_SWD_GET_LIFETIME       CTL_CODE( FILE_DEVICE_BUS_EXTENDER, 0xf03, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_WINE_SWD_REGISTER_INTERFACE CTL_CODE( FILE_DEVICE_BUS_EXTENDER, 0xf04, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_WINE_SWD_SET_INTERFACE      CTL_CODE( FILE_DEVICE_BUS_EXTENDER, 0xf05, METHOD_BUFFERED, FILE_ANY_ACCESS )
++
++/* The strings and the data are behind the structures. Offsets are relative to the start of the first one, and 0
++ * if there is nothing. */
++
++struct wine_swd_property
++{
++    DEVPROPKEY key;
++    UINT       type;
++    UINT       size;
++    UINT       data;
++};
++
++struct wine_swd_create
++{
++    UINT size;           /* of everything */
++    UINT capabilities;
++    UINT enumerator;
++    UINT instance;
++    UINT hardware_ids;
++    UINT compatible_ids;
++    UINT description;
++    UINT location;
++    UINT container;      /* a GUID */
++    UINT property_count;
++    UINT properties;
++};
++/* returns the ID of the device, a string */
++
++struct wine_swd_interface
++{
++    GUID  class;         /* to register it */
++    UINT  enabled;       /* to change its state */
++    WCHAR name[1];       /* reference string, or the path of the interface */
++};
++/* returns the path of a new interface, which isn't enabled */
++
++#endif /* __WINE_WINE_SWDEVICE_H */
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index f530ec8..65c21ba 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -1399,6 +1399,7 @@ usbport.inf,"@%12%\wineusb.sys,-2"
+ winebth.inf,"@%12%\winebth.sys,-1"
+ winebus.inf,"@%12%\winebus.sys,-1"
+ winehid.inf,"@%12%\winehid.sys,-1"
++wineswd.inf,"@%12%\wineswd.sys,-1"
+ wineusb.inf,"@%12%\wineusb.sys,-1"
+ winusb.inf,"@%12%\winusb.sys,-1"
+ winexinput.inf,"@%12%\winexinput.sys,-1"
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index 08f4ff2..6e3dad8 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -1529,6 +1529,7 @@ static void install_root_pnp_devices(void)
+     {
+         {"root\\wine\\winebth", "root\\winebth\0", "C:\\windows\\inf\\winebth.inf"},
+         {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf"},
++        {"root\\wine\\wineswd", "root\\wineswd\0", "C:\\windows\\inf\\wineswd.inf"},
+         {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf"},
+     };
+     SP_DEVINFO_DATA device = {sizeof(device)};
+@@ -1546,18 +1547,23 @@ static void install_root_pnp_devices(void)
+         if (!SetupDiCreateDeviceInfoA( set, root_devices[i].name, &GUID_NULL, NULL, NULL, 0, &device))
+         {
+             if (GetLastError() != ERROR_DEVINST_ALREADY_EXISTS)
++            {
+                 WINE_ERR("Failed to create device %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
+-            continue;
++                continue;
++            }
++            /* the installation of its driver may have failed the last time */
++            if (!SetupDiOpenDeviceInfoA( set, root_devices[i].name, NULL, 0, &device ) ||
++                SetupDiGetDeviceRegistryPropertyA( set, &device, SPDRP_SERVICE, NULL, NULL, 0, NULL ) ||
++                GetLastError() != ERROR_INVALID_DATA)
++                continue;
+         }
+-
+-        if (!SetupDiSetDeviceRegistryPropertyA(set, &device, SPDRP_HARDWAREID,
++        else if (!SetupDiSetDeviceRegistryPropertyA(set, &device, SPDRP_HARDWAREID,
+                 (const BYTE *)root_devices[i].hardware_id, strlen(root_devices[i].hardware_id) + 2))
+         {
+             WINE_ERR("Failed to set hardware id for %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
+             continue;
+         }
+-
+-        if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &device))
++        else if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &device))
+         {
+             WINE_ERR("Failed to register device %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
+             continue;
+-- 
+2.43.0
+

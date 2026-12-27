@@ -40,6 +40,7 @@ d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https:/
 2ccd1d40f84937cd71aa95993878fbeea3e3f24eddc29b9ee3d075c3d6fadd17 electron32.zip https://github.com/electron/electron/releases/download/v33.2.0/electron-v33.2.0-win32-ia32.zip
 50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a git.zip https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip
 36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebca8f62a5 tap.zip https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip
+07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
 "
 
 if [ "$1" = fetch ]; then
@@ -105,7 +106,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -299,6 +300,14 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		check "TAP driver removal" "1 device(s) were removed" ./devcon.exe remove 'root\tap0901'
 		check "interface is gone" "" sh -c '! ls -d /sys/class/net/lsw*'
 		cd "$work"
+		;;
+	wintun)
+		# the network driver of WireGuard's authors, which many VPN clients have, through its library
+		unpack wintun
+		modprobe tun 2>/dev/null
+		check "Wintun 64-bit" ", 0 failures" "$top/build/win/wintun64.exe" "$(win "$work/wintun/wintun/bin/amd64/wintun.dll")"
+		check "Wintun 32-bit" ", 0 failures" "$top/build/win/wintun32.exe" "$(win "$work/wintun/wintun/bin/x86/wintun.dll")"
+		check "interface is gone" "" sh -c '! ls -d /sys/class/net/lsw*'
 		;;
 	electron)
 		desktop

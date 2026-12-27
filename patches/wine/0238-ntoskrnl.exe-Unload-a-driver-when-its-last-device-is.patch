@@ -1,0 +1,393 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 16:42:56 +0000
+Subject: [PATCH] ntoskrnl.exe: Unload a driver when its last device is gone.
+
+Also enable interfaces with a reference string, whose registry key was looked for in the
+wrong place, use the bus driver's description of a device that has no driver yet, and accept
+security descriptors without an owner or a group in SeAccessCheck().
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntoskrnl.exe/ntoskrnl.c         | 83 +++++++++++++++++++++++++--
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |  5 ++
+ dlls/ntoskrnl.exe/pnp.c              | 84 ++++++++++++++++++++--------
+ dlls/ntoskrnl.exe/security.c         | 24 ++++++++
+ 4 files changed, 170 insertions(+), 26 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 07a8d17..0f5a652 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -75,6 +75,7 @@ static struct wine_rb_tree wine_drivers = { wine_drivers_rb_compare };
+ 
+ DECLARE_CRITICAL_SECTION(drivers_cs);
+ static CONDITION_VARIABLE driver_loaded_cv = CONDITION_VARIABLE_INIT;
++static BOOL drivers_stopping;
+ 
+ struct wine_driver *get_driver( const WCHAR *name )
+ {
+@@ -1459,9 +1460,9 @@ static void unload_driver( struct wine_rb_entry *entry, void *context )
+     TRACE_(relay)( "\1Ret  driver unload %p (obj=%p)\n", driver->driver_obj.DriverUnload, &driver->driver_obj );
+ 
+     FreeLibrary( module );
+-    IoDeleteDriver( &driver->driver_obj );
+-
++    /* from the moment that it is gone it can be loaded again */
+     set_service_status( service_handle, SERVICE_STOPPED, 0 );
++    IoDeleteDriver( &driver->driver_obj );
+     CloseServiceHandle( (void *)service_handle );
+ }
+ 
+@@ -1643,6 +1644,9 @@ done:
+      * their unload routine is called. Moreover, we cannot unload a module
+      * until we have removed devices for all lower drivers, so we have to stop
+      * all devices first, and then unload all drivers. */
++    EnterCriticalSection( &drivers_cs );
++    drivers_stopping = TRUE;
++    LeaveCriticalSection( &drivers_cs );
+     WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
+         pnp_manager_stop_driver( driver );
+     wine_rb_destroy( &wine_drivers, unload_driver, NULL );
+@@ -2147,7 +2151,10 @@ static NTSTATUS create_driver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+     driver->loading = GetCurrentThreadId();
+ 
+     EnterCriticalSection( &drivers_cs );
+-    if ((entry = wine_rb_get( &wine_drivers, name )))
++    while ((entry = wine_rb_get( &wine_drivers, name )) &&
++           WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry )->unloading)
++        SleepConditionVariableCS( &driver_loaded_cv, &drivers_cs, INFINITE );
++    if (entry)
+     {
+         struct wine_driver *other = WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
+         struct user_context *ctx;
+@@ -2221,6 +2228,7 @@ void WINAPI IoDeleteDriver( DRIVER_OBJECT *driver_object )
+     EnterCriticalSection( &drivers_cs );
+     wine_rb_remove_key( &wine_drivers, &driver_object->DriverName );
+     LeaveCriticalSection( &drivers_cs );
++    WakeAllConditionVariable( &driver_loaded_cv );
+ 
+     ObDereferenceObject( driver_object );
+ }
+@@ -4224,7 +4232,8 @@ NTSTATUS WINAPI ZwLoadDriver( const UNICODE_STRING *service_name )
+ 
+     status = create_driver( &drv_name, init_driver );
+     EnterCriticalSection( &drivers_cs );
+-    entry = wine_rb_get( &wine_drivers, &drv_name );
++    if ((entry = wine_rb_get( &wine_drivers, &drv_name )) && !status)
++        WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry )->users++;
+     LeaveCriticalSection( &drivers_cs );
+     RtlFreeUnicodeString( &drv_name );
+     if (status == STATUS_IMAGE_ALREADY_LOADED)
+@@ -4247,6 +4256,7 @@ NTSTATUS WINAPI ZwLoadDriver( const UNICODE_STRING *service_name )
+ 
+     set_service_status( service_handle, SERVICE_RUNNING,
+                         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN );
++    release_driver( &driver->driver_obj );
+     return STATUS_SUCCESS;
+ 
+ error:
+@@ -4267,6 +4277,62 @@ static BOOL has_pnp_devices( struct wine_driver *driver )
+     return FALSE;
+ }
+ 
++/* Load a driver for a device, if it isn't there yet.  It stays until release_driver(). */
++NTSTATUS use_driver( const UNICODE_STRING *service_name, DRIVER_OBJECT **ret )
++{
++    struct wine_rb_entry *entry;
++    struct wine_driver *driver;
++    UNICODE_STRING drv_name;
++    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
++    unsigned int i;
++
++    *ret = NULL;
++    if (!get_drv_name( &drv_name, service_name )) return STATUS_NO_MEMORY;
++    for (i = 0; i < 10 && !*ret; i++)
++    {
++        status = ZwLoadDriver( service_name );
++        if (status && status != STATUS_IMAGE_ALREADY_LOADED) break;
++        /* it can have been unloaded in the meantime */
++        EnterCriticalSection( &drivers_cs );
++        if ((entry = wine_rb_get( &wine_drivers, &drv_name )))
++        {
++            driver = WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
++            if (!driver->unloading)
++            {
++                driver->users++;
++                ObReferenceObject( *ret = &driver->driver_obj );
++            }
++        }
++        LeaveCriticalSection( &drivers_cs );
++        status = *ret ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
++    }
++    RtlFreeUnicodeString( &drv_name );
++    return status;
++}
++
++void release_driver( DRIVER_OBJECT *driver_obj )
++{
++    EnterCriticalSection( &drivers_cs );
++    get_wine_driver( driver_obj )->users--;
++    LeaveCriticalSection( &drivers_cs );
++}
++
++/* A driver for plug and play goes away with its last device, so that the next one can get a new version. */
++void unload_unused_driver( DRIVER_OBJECT *driver_obj )
++{
++    struct wine_driver *driver = get_wine_driver( driver_obj );
++    BOOL unused = FALSE;
++
++    if (!driver->service_handle || !driver_obj->DriverUnload || !driver_obj->DriverExtension->AddDevice) return;
++
++    EnterCriticalSection( &drivers_cs );
++    if (!drivers_stopping && !driver->loading && !driver->unloading && !driver->users &&
++        !driver_obj->DeviceObject && list_empty( &driver->root_pnp_devices ))
++        unused = driver->unloading = TRUE;
++    LeaveCriticalSection( &drivers_cs );
++    if (unused) unload_driver( &driver->entry, NULL );
++}
++
+ /***********************************************************************
+  *           ZwUnloadDriver (NTOSKRNL.EXE.@)
+  */
+@@ -4298,6 +4364,15 @@ NTSTATUS WINAPI ZwUnloadDriver( const UNICODE_STRING *service_name )
+         return STATUS_UNSUCCESSFUL;
+     }
+ 
++    if (driver->driver_obj.DriverUnload)
++    {
++        BOOL busy;
++
++        EnterCriticalSection( &drivers_cs );
++        if (!(busy = driver->unloading || driver->users)) driver->unloading = TRUE;
++        LeaveCriticalSection( &drivers_cs );
++        if (busy) return STATUS_UNSUCCESSFUL;
++    }
+     unload_driver( entry, NULL );
+ 
+     return STATUS_SUCCESS;
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 5e3e876..0bfa97e 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -358,6 +358,8 @@ struct wine_driver
+     struct list root_pnp_devices;
+     BOOL file_system;  /* its requests may have to wait for each other */
+     DWORD loading;     /* thread that runs its DriverEntry */
++    BOOL unloading;    /* it can't have new devices any more */
++    LONG users;        /* threads that are about to give it a device */
+     const struct _FS_FILTER_CALLBACKS *filter_callbacks;
+ };
+ 
+@@ -393,6 +395,9 @@ void pnp_manager_stop(void);
+ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name );
+ 
+ struct wine_driver *get_driver( const WCHAR *name );
++NTSTATUS use_driver( const UNICODE_STRING *service_name, DRIVER_OBJECT **ret );
++void release_driver( DRIVER_OBJECT *driver_obj );
++void unload_unused_driver( DRIVER_OBJECT *driver_obj );
+ 
+ static const WCHAR servicesW[] = {'\\','R','e','g','i','s','t','r','y',
+                                   '\\','M','a','c','h','i','n','e',
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+index 67d8c2e..181987d 100644
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -152,8 +152,25 @@ static NTSTATUS get_device_text( DEVICE_OBJECT *device, DEVICE_TEXT_TYPE type, W
+ static NTSTATUS send_pnp_irp( DEVICE_OBJECT *device, UCHAR minor )
+ {
+     IO_STACK_LOCATION params = {.MinorFunction = minor};
++    DRIVER_OBJECT *drivers[32];
++    unsigned int i, count = 0;
++    DEVICE_OBJECT *attached;
++    NTSTATUS status;
+ 
+-    return call_pnp_drivers( device, &params, NULL );
++    if (minor != IRP_MN_REMOVE_DEVICE) return call_pnp_drivers( device, &params, NULL );
++
++    for (attached = device; attached && count < ARRAY_SIZE(drivers); attached = attached->AttachedDevice)
++        if (!is_builtin_driver( attached->DriverObject ))
++            ObReferenceObject( drivers[count++] = attached->DriverObject );
++
++    status = call_pnp_drivers( device, &params, NULL );
++
++    for (i = count; i--; )
++    {
++        unload_unused_driver( drivers[i] );
++        ObDereferenceObject( drivers[i] );
++    }
++    return status;
+ }
+ 
+ static NTSTATUS get_device_instance_id( DEVICE_OBJECT *device, WCHAR *buffer )
+@@ -279,7 +296,6 @@ static void filter_resource_requirements( DEVICE_OBJECT *device )
+ 
+ static BOOL add_driver_to_device( DEVICE_OBJECT *device, const WCHAR *driver )
+ {
+-    static const WCHAR driverW[] = {'\\','D','r','i','v','e','r','\\',0};
+     WCHAR buffer[MAX_SERVICE_NAME + ARRAY_SIZE(servicesW)];
+     DRIVER_OBJECT *driver_obj;
+     UNICODE_STRING string;
+@@ -289,23 +305,12 @@ static BOOL add_driver_to_device( DEVICE_OBJECT *device, const WCHAR *driver )
+     lstrcpyW( buffer, servicesW );
+     lstrcatW( buffer, driver );
+     RtlInitUnicodeString( &string, buffer );
+-    status = ZwLoadDriver( &string );
+-    if (status != STATUS_SUCCESS && status != STATUS_IMAGE_ALREADY_LOADED)
++    if ((status = use_driver( &string, &driver_obj )))
+     {
+         ERR("Failed to load driver %s, status %#lx.\n", debugstr_w(driver), status);
+         return FALSE;
+     }
+ 
+-    lstrcpyW( buffer, driverW );
+-    lstrcatW( buffer, driver );
+-    RtlInitUnicodeString( &string, buffer );
+-    if (ObReferenceObjectByName( &string, OBJ_CASE_INSENSITIVE, NULL,
+-                                 0, NULL, KernelMode, NULL, (void **)&driver_obj ) != STATUS_SUCCESS)
+-    {
+-        ERR("Failed to locate loaded driver %s.\n", debugstr_w(driver));
+-        return FALSE;
+-    }
+-
+     TRACE("Calling AddDevice routine %p.\n", driver_obj->DriverExtension->AddDevice);
+     if (driver_obj->DriverExtension->AddDevice)
+         status = driver_obj->DriverExtension->AddDevice( driver_obj, device );
+@@ -313,6 +318,7 @@ static BOOL add_driver_to_device( DEVICE_OBJECT *device, const WCHAR *driver )
+         status = STATUS_NOT_IMPLEMENTED;
+     TRACE("AddDevice routine %p returned %#lx.\n", driver_obj->DriverExtension->AddDevice, status);
+ 
++    release_driver( driver_obj );
+     ObDereferenceObject( driver_obj );
+ 
+     if (status != STATUS_SUCCESS)
+@@ -748,6 +754,10 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set, DEVICE_OB
+         if (!SetupDiSetDevicePropertyW( set, &sp_device, &DEVPKEY_Device_BusReportedDeviceDesc, DEVPROP_TYPE_STRING,
+                     (BYTE *)id, (lstrlenW( id ) + 1) * sizeof(WCHAR), 0 ))
+             WARN("Failed to set bus reported device desc property.\n");
++        /* this is the name of the device until there is a driver with a better one */
++        if (need_driver)
++            SetupDiSetDeviceRegistryPropertyW( set, &sp_device, SPDRP_DEVICEDESC, (BYTE *)id,
++                                               (lstrlenW( id ) + 1) * sizeof(WCHAR) );
+         ExFreePool( id );
+     }
+ 
+@@ -1954,6 +1964,42 @@ done:
+     }
+ }
+ 
++/* The reference string isn't part of the link: the driver gets it as the name of the file.  So all interfaces
++ * of a class that the device has share one. */
++static NTSTATUS set_interface_link( struct device_interface *iface, BOOL enable )
++{
++    UNICODE_STRING link = iface->symbolic_link, other_link;
++    struct device_interface *other;
++    NTSTATUS status = STATUS_SUCCESS;
++    BOOL shared = FALSE;
++    USHORT i;
++
++    for (i = 4; i < iface->symbolic_link.Length / sizeof(WCHAR); i++)
++    {
++        if (link.Buffer[i] != '\\') continue;
++        link.Length = i * sizeof(WCHAR);
++        break;
++    }
++
++    EnterCriticalSection( &interfaces_cs );
++    WINE_RB_FOR_EACH_ENTRY( other, &device_interfaces, struct device_interface, entry )
++    {
++        if (other == iface || !other->enabled || other->symbolic_link.Length < link.Length) continue;
++        other_link = other->symbolic_link;
++        other_link.Length = link.Length;
++        if (other->symbolic_link.Length > link.Length && other_link.Buffer[link.Length / sizeof(WCHAR)] != '\\') continue;
++        if ((shared = RtlEqualUnicodeString( &link, &other_link, FALSE ))) break;
++    }
++    if (!shared)
++    {
++        if (enable) status = create_device_symlink( iface->device, &link );
++        else status = IoDeleteSymbolicLink( &link );
++    }
++    if (!status) iface->enabled = enable;
++    LeaveCriticalSection( &interfaces_cs );
++    return status;
++}
++
+ /***********************************************************************
+  *           IoSetDeviceInterfaceState   (NTOSKRNL.EXE.@)
+  */
+@@ -2009,7 +2055,7 @@ NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable
+     lstrcatW( path, slashW );
+     lstrcatW( path, hashW );
+     if (refstr < name->Buffer + namelen)
+-        lstrcpynW( path + lstrlenW( path ), refstr, name->Buffer + namelen - refstr + 1 );
++        lstrcpynW( path + lstrlenW( path ), refstr + 1, name->Buffer + namelen - refstr );
+ 
+     attr.Length = sizeof(attr);
+     attr.ObjectName = &string;
+@@ -2034,19 +2080,13 @@ NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable
+         return ret;
+     }
+ 
+-    if (enable)
+-        ret = create_device_symlink( iface->device, name );
+-    else
+-        ret = IoDeleteSymbolicLink( name );
+-    if (ret)
++    if ((ret = set_interface_link( iface, enable )))
+     {
+         NtDeleteValueKey( control_key, &linked );
+         NtClose( control_key );
+         return ret;
+     }
+ 
+-    iface->enabled = enable;
+-
+     len = offsetof(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name[namelen + 1]);
+ 
+     if ((broadcast = malloc( len )))
+diff --git a/dlls/ntoskrnl.exe/security.c b/dlls/ntoskrnl.exe/security.c
+index c7fce47..1f88946 100644
+--- a/dlls/ntoskrnl.exe/security.c
++++ b/dlls/ntoskrnl.exe/security.c
+@@ -408,6 +408,27 @@ static NTSTATUS get_check_token( SECURITY_SUBJECT_CONTEXT *context, HANDLE *ret
+     return NtDuplicateToken( token->handle, TOKEN_QUERY, &attr, FALSE, TokenImpersonation, ret );
+ }
+ 
++/* The function for programs wants an owner and a group in the descriptor, but not the one for drivers. */
++static PSECURITY_DESCRIPTOR get_full_descriptor( PSECURITY_DESCRIPTOR sd, SECURITY_DESCRIPTOR *full )
++{
++    static SID nobody = { SID_REVISION, 1, { SECURITY_NULL_SID_AUTHORITY }, { SECURITY_NULL_RID } };
++    PSID owner = NULL, group = NULL;
++    BOOLEAN present, defaulted;
++    ACL *acl;
++
++    if (RtlGetOwnerSecurityDescriptor( sd, &owner, &defaulted ) ||
++        RtlGetGroupSecurityDescriptor( sd, &group, &defaulted ) || (owner && group)) return sd;
++
++    RtlCreateSecurityDescriptor( full, SECURITY_DESCRIPTOR_REVISION );
++    RtlSetOwnerSecurityDescriptor( full, owner ? owner : &nobody, FALSE );
++    RtlSetGroupSecurityDescriptor( full, group ? group : &nobody, FALSE );
++    if (!RtlGetDaclSecurityDescriptor( sd, &present, &acl, &defaulted ) && present)
++        RtlSetDaclSecurityDescriptor( full, TRUE, acl, defaulted );
++    if (!RtlGetSaclSecurityDescriptor( sd, &present, &acl, &defaulted ) && present)
++        RtlSetSaclSecurityDescriptor( full, TRUE, acl, defaulted );
++    return full;
++}
++
+ /***********************************************************************
+  *           SeAccessCheck   (NTOSKRNL.EXE.@)
+  */
+@@ -447,6 +468,9 @@ BOOLEAN WINAPI SeAccessCheck( PSECURITY_DESCRIPTOR sd, SECURITY_SUBJECT_CONTEXT
+     RtlMapGenericMask( &desired, mapping );
+     if (!(status = get_check_token( context, &token )))
+     {
++        SECURITY_DESCRIPTOR full;
++
++        sd = get_full_descriptor( sd, &full );
+         status = NtAccessCheck( sd, token, desired, mapping, (PRIVILEGE_SET *)buffer, &size, granted, access_status );
+         NtClose( token );
+     }
+-- 
+2.43.0
+

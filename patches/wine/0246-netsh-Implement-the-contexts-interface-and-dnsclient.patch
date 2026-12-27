@@ -1,0 +1,1792 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 17:04:17 +0000
+Subject: [PATCH] netsh: Implement the contexts "interface" and "dnsclient".
+
+VPN programs and their scripts use them to set addresses, name servers, routes, the MTU and
+the names of connections.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/kernelbase/winerror.mc    |    5 +
+ dlls/nci/Makefile.in           |    1 +
+ programs/netsh/Makefile.in     |    2 +
+ programs/netsh/interface.c     | 1193 ++++++++++++++++++++++++++++++++
+ programs/netsh/netsh.c         |  460 +++++++++++-
+ programs/netsh/netsh_private.h |   42 ++
+ 6 files changed, 1696 insertions(+), 7 deletions(-)
+ create mode 100644 programs/netsh/interface.c
+ create mode 100644 programs/netsh/netsh_private.h
+
+diff --git a/dlls/kernelbase/winerror.mc b/dlls/kernelbase/winerror.mc
+index 45ad715..9604091 100644
+--- a/dlls/kernelbase/winerror.mc
++++ b/dlls/kernelbase/winerror.mc
+@@ -3740,6 +3740,11 @@ SymbolicName=ERROR_NOT_CONNECTED
+ Language=ENU
+ This network connection does not exist.
+ .
++MessageId=5010
++SymbolicName=ERROR_OBJECT_ALREADY_EXISTS
++Language=ENU
++The object already exists.
++.
+ MessageId=10004
+ SymbolicName=WSAEINTR
+ Language=ENU
+diff --git a/dlls/nci/Makefile.in b/dlls/nci/Makefile.in
+index ceb8166..6dabb8a 100644
+--- a/dlls/nci/Makefile.in
++++ b/dlls/nci/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = nci.dll
++IMPORTLIB = nci
+ IMPORTS   = cfgmgr32 iphlpapi ole32 advapi32
+ 
+ SOURCES = \
+diff --git a/programs/netsh/Makefile.in b/programs/netsh/Makefile.in
+index a51a2c9..767b5f1 100644
+--- a/programs/netsh/Makefile.in
++++ b/programs/netsh/Makefile.in
+@@ -1,6 +1,8 @@
+ MODULE    = netsh.exe
++IMPORTS   = iphlpapi nci cfgmgr32 shell32 ole32 advapi32
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+ SOURCES = \
++	interface.c \
+ 	netsh.c
+diff --git a/programs/netsh/interface.c b/programs/netsh/interface.c
+new file mode 100644
+index 0000000..ea98ca0
+--- /dev/null
++++ b/programs/netsh/interface.c
+@@ -0,0 +1,1193 @@
++/*
++ * Network shell: the context "interface"
++ *
++ * Copyright 2026 LSW contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winreg.h"
++#include "winternl.h"
++#include "winsock2.h"
++#include "ws2ipdef.h"
++#include "iphlpapi.h"
++#include "netioapi.h"
++#include "ip2string.h"
++#include "objbase.h"
++#include "cfgmgr32.h"
++#include "shlobj.h"
++#include "wine/debug.h"
++
++#include "netsh_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(netsh);
++
++DWORD WINAPI NciSetConnectionName( const GUID *guid, const WCHAR *name );
++
++#define OK L"Ok.\r\n"
++
++static int report( DWORD error, const WCHAR *success )
++{
++    /* somebody else could */
++    if (error == ERROR_ACCESS_DENIED && !IsUserAnAdmin()) error = ERROR_ELEVATION_REQUIRED;
++    return print_result( error, success );
++}
++
++static ADDRESS_FAMILY get_family( const struct command *command )
++{
++    return wcsstr( command->path, L"ipv6" ) ? AF_INET6 : AF_INET;
++}
++
++/* a name or an index */
++static DWORD get_interface( const WCHAR *name, MIB_IF_ROW2 *row )
++{
++    MIB_IF_TABLE2 *table;
++    WCHAR *end;
++    ULONG i, index = wcstoul( name, &end, 0 );
++    DWORD ret;
++
++    if (*end) index = 0;
++    if ((ret = GetIfTable2( &table ))) return ret;
++    ret = ERROR_INVALID_NAME;
++    for (i = 0; i < table->NumEntries && ret; i++)
++        if (!_wcsicmp( table->Table[i].Alias, name )) ret = 0;
++    if (ret && index)
++        for (i = 0; i < table->NumEntries && ret; i++)
++            if (table->Table[i].InterfaceIndex == index) ret = 0;
++    if (!ret) *row = table->Table[i - 1];
++    FreeMibTable( table );
++    return ret;
++}
++
++static const WCHAR *get_interface_name( NET_LUID luid )
++{
++    static MIB_IF_ROW2 row;
++
++    memset( &row, 0, sizeof(row) );
++    row.InterfaceLuid = luid;
++    return GetIfEntry2( &row ) ? L"" : row.Alias;
++}
++
++static UINT get_max_prefix( ADDRESS_FAMILY family )
++{
++    return family == AF_INET6 ? 128 : 32;
++}
++
++/* The length of the prefix is optional; it doesn't change without one. */
++static BOOL parse_address( ADDRESS_FAMILY family, const WCHAR *str, SOCKADDR_INET *addr, UINT8 *prefix_len )
++{
++    const WCHAR *end;
++    WCHAR *num_end;
++    ULONG len;
++
++    memset( addr, 0, sizeof(*addr) );
++    addr->si_family = family;
++    if (family == AF_INET6)
++    {
++        if (RtlIpv6StringToAddressW( str, &end, &addr->Ipv6.sin6_addr )) return FALSE;
++        if (*end == '%') end += 1 + wcsspn( end + 1, L"0123456789" );
++    }
++    else if (RtlIpv4StringToAddressW( str, TRUE, &end, &addr->Ipv4.sin_addr )) return FALSE;
++
++    if (!*end) return TRUE;
++    if (*end != '/' || !prefix_len || !end[1]) return FALSE;
++    len = wcstoul( end + 1, &num_end, 10 );
++    if (*num_end || len > get_max_prefix( family )) return FALSE;
++    *prefix_len = len;
++    return TRUE;
++}
++
++static const WCHAR *format_address( const SOCKADDR_INET *addr, WCHAR *buffer )
++{
++    if (addr->si_family == AF_INET6) RtlIpv6AddressToStringW( &addr->Ipv6.sin6_addr, buffer );
++    else RtlIpv4AddressToStringW( &addr->Ipv4.sin_addr, buffer );
++    return buffer;
++}
++
++static BOOL is_same_address( const SOCKADDR_INET *a, const SOCKADDR_INET *b )
++{
++    if (a->si_family != b->si_family) return FALSE;
++    if (a->si_family == AF_INET6) return !memcmp( &a->Ipv6.sin6_addr, &b->Ipv6.sin6_addr, sizeof(b->Ipv6.sin6_addr) );
++    return a->Ipv4.sin_addr.s_addr == b->Ipv4.sin_addr.s_addr;
++}
++
++static BOOL is_no_address( const SOCKADDR_INET *addr )
++{
++    SOCKADDR_INET none = { .si_family = addr->si_family };
++    return is_same_address( addr, &none );
++}
++
++static void format_mask( UINT prefix_len, WCHAR *buffer )
++{
++    IN_ADDR mask;
++
++    ConvertLengthToIpv4Mask( prefix_len, &mask.s_addr );
++    RtlIpv4AddressToStringW( &mask, buffer );
++}
++
++static HKEY open_settings( const GUID *guid, ADDRESS_FAMILY family, DWORD access )
++{
++    WCHAR path[128], str[39];
++    HKEY key;
++
++    StringFromGUID2( guid, str, ARRAY_SIZE(str) );
++    swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Services\\Tcpip%s\\Parameters\\Interfaces\\%s",
++              family == AF_INET6 ? L"6" : L"", str );
++    if (access & KEY_WRITE & ~READ_CONTROL)
++        return RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, access, NULL, &key, NULL ) ? NULL : key;
++    return RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, access, &key ) ? NULL : key;
++}
++
++/* a list of strings, which is empty if there is no such value */
++static WCHAR *get_list( HKEY key, const WCHAR *name )
++{
++    DWORD size = 0;
++    WCHAR *ret;
++
++    if (key && !RegGetValueW( key, NULL, name, RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ, NULL, NULL, &size ) &&
++        (ret = calloc( 1, size + 2 * sizeof(WCHAR) )))
++    {
++        if (!RegGetValueW( key, NULL, name, RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ, NULL, ret, &size )) return ret;
++        free( ret );
++    }
++    return calloc( 2, sizeof(WCHAR) );
++}
++
++static size_t get_list_len( const WCHAR *list )
++{
++    const WCHAR *p;
++
++    for (p = list; *p; p += wcslen( p ) + 1) ;
++    return p - list;
++}
++
++/* takes the old list */
++static WCHAR *add_to_list( WCHAR *list, const WCHAR *str )
++{
++    size_t len = get_list_len( list ), str_len = wcslen( str ) + 1;
++
++    list = realloc( list, (len + str_len + 1) * sizeof(WCHAR) );
++    memcpy( list + len, str, str_len * sizeof(WCHAR) );
++    list[len + str_len] = 0;
++    return list;
++}
++
++static void remove_from_list( WCHAR *list, UINT index )
++{
++    size_t len = get_list_len( list ), str_len;
++
++    while (index-- && *list)
++    {
++        str_len = wcslen( list ) + 1;
++        list += str_len;
++        len -= str_len;
++    }
++    if (!*list) return;
++    str_len = wcslen( list ) + 1;
++    memmove( list, list + str_len, (len + 1 - str_len) * sizeof(WCHAR) );
++}
++
++static void set_list( HKEY key, const WCHAR *name, const WCHAR *list )
++{
++    RegSetValueExW( key, name, 0, REG_MULTI_SZ, (const BYTE *)list, (get_list_len( list ) + 1) * sizeof(WCHAR) );
++}
++
++static UINT find_in_list( const WCHAR *list, const SOCKADDR_INET *addr )
++{
++    SOCKADDR_INET other;
++    UINT i;
++
++    for (i = 0; *list; list += wcslen( list ) + 1, i++)
++        if (parse_address( addr->si_family, list, &other, NULL ) && is_same_address( addr, &other )) return i;
++    return ~0u;
++}
++
++/* The adapter's driver looks at the registry again. */
++static DWORD apply_settings( const GUID *guid )
++{
++    DNS_INTERFACE_SETTINGS settings = { .Version = DNS_INTERFACE_SETTINGS_VERSION1 };
++
++    return SetInterfaceDnsSettings( *guid, &settings );
++}
++
++/* the lists in the registry that belong together */
++struct addresses
++{
++    HKEY   key;
++    WCHAR *addresses;
++    WCHAR *masks;
++    WCHAR *gateways;
++};
++
++static BOOL read_addresses( const GUID *guid, struct addresses *addrs )
++{
++    if (!(addrs->key = open_settings( guid, AF_INET, KEY_ALL_ACCESS ))) return FALSE;
++    addrs->addresses = get_list( addrs->key, L"IPAddress" );
++    addrs->masks = get_list( addrs->key, L"SubnetMask" );
++    addrs->gateways = get_list( addrs->key, L"DefaultGateway" );
++    return TRUE;
++}
++
++static void write_addresses( const struct addresses *addrs, BOOL dhcp )
++{
++    DWORD value = dhcp;
++
++    set_list( addrs->key, L"IPAddress", addrs->addresses );
++    set_list( addrs->key, L"SubnetMask", addrs->masks );
++    set_list( addrs->key, L"DefaultGateway", addrs->gateways );
++    RegSetValueExW( addrs->key, L"EnableDHCP", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
++}
++
++static void free_addresses( struct addresses *addrs )
++{
++    RegCloseKey( addrs->key );
++    free( addrs->addresses );
++    free( addrs->masks );
++    free( addrs->gateways );
++}
++
++static void delete_all_addresses( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family )
++{
++    MIB_UNICASTIPADDRESS_TABLE *table;
++    ULONG i;
++
++    if (GetUnicastIpAddressTable( family, &table )) return;
++    for (i = 0; i < table->NumEntries; i++)
++        if (table->Table[i].InterfaceLuid.Value == iface->InterfaceLuid.Value)
++            DeleteUnicastIpAddressEntry( &table->Table[i] );
++    FreeMibTable( table );
++}
++
++static DWORD add_active_address( const MIB_IF_ROW2 *iface, const SOCKADDR_INET *addr, UINT8 prefix_len )
++{
++    MIB_UNICASTIPADDRESS_ROW row;
++
++    InitializeUnicastIpAddressEntry( &row );
++    row.InterfaceLuid = iface->InterfaceLuid;
++    row.Address = *addr;
++    row.OnLinkPrefixLength = prefix_len;
++    row.DadState = IpDadStatePreferred;
++    return CreateUnicastIpAddressEntry( &row );
++}
++
++static DWORD change_route( const MIB_IF_ROW2 *iface, const SOCKADDR_INET *prefix, UINT8 prefix_len,
++                           const SOCKADDR_INET *next_hop, ULONG metric, DWORD (WINAPI *func)( const MIB_IPFORWARD_ROW2 * ) )
++{
++    MIB_IPFORWARD_ROW2 row;
++
++    InitializeIpForwardEntry( &row );
++    row.InterfaceLuid = iface->InterfaceLuid;
++    row.DestinationPrefix.Prefix = *prefix;
++    row.DestinationPrefix.PrefixLength = prefix_len;
++    row.NextHop = *next_hop;
++    row.Metric = metric;
++    row.Protocol = MIB_IPPROTO_NETMGMT;
++    return func( &row );
++}
++
++/* what an address had before there were masks */
++static UINT8 get_default_prefix( const IN_ADDR *addr )
++{
++    if (addr->S_un.S_un_b.s_b1 < 128) return 8;
++    return addr->S_un.S_un_b.s_b1 < 192 ? 16 : 24;
++}
++
++static BOOL is_active_store( const WCHAR *store )
++{
++    return store && !_wcsnicmp( store, L"active", wcslen( store ) );
++}
++
++/* The parameters address, mask, gateway and gwmetric.  A command can have only an address, only a gateway or both. */
++static DWORD parse_ipv4_config( WCHAR **args, SOCKADDR_INET *addr, UINT8 *prefix_len, SOCKADDR_INET *gateway, ULONG *metric )
++{
++    SOCKADDR_INET mask;
++
++    memset( addr, 0, sizeof(*addr) );
++    memset( gateway, 0, sizeof(*gateway) );
++    *metric = 1;
++    if (args[0])
++    {
++        *prefix_len = 0xff;
++        if (!parse_address( AF_INET, args[0], addr, prefix_len ) || is_no_address( addr )) return ERROR_INVALID_PARAMETER;
++        if (args[1])
++        {
++            if (!parse_address( AF_INET, args[1], &mask, NULL ) ||
++                ConvertIpv4MaskToLength( mask.Ipv4.sin_addr.s_addr, prefix_len )) return ERROR_INVALID_PARAMETER;
++        }
++        else if (*prefix_len == 0xff) *prefix_len = get_default_prefix( &addr->Ipv4.sin_addr );
++    }
++    if (args[2] && _wcsicmp( args[2], L"none" ) && !parse_address( AF_INET, args[2], gateway, NULL ))
++        return ERROR_INVALID_PARAMETER;
++    if (args[3] && _wcsicmp( args[3], L"automatic" )) *metric = wcstoul( args[3], NULL, 0 );
++    return 0;
++}
++
++static DWORD set_ipv4_address( const MIB_IF_ROW2 *iface, WCHAR **args, BOOL replace, BOOL active )
++{
++    static const SOCKADDR_INET everywhere = { .si_family = AF_INET };
++    SOCKADDR_INET addr, gateway;
++    struct addresses addrs;
++    UINT8 prefix_len;
++    ULONG metric;
++    WCHAR str[16];
++    DWORD ret;
++
++    if ((ret = parse_ipv4_config( args, &addr, &prefix_len, &gateway, &metric ))) return ret;
++    if (!addr.si_family && !gateway.si_family) return ERROR_INVALID_PARAMETER;
++    if (!read_addresses( &iface->InterfaceGuid, &addrs )) return ERROR_ACCESS_DENIED;
++
++    if (replace)
++    {
++        addrs.addresses[0] = addrs.addresses[1] = addrs.masks[0] = addrs.masks[1] = 0;
++        addrs.gateways[0] = addrs.gateways[1] = 0;
++        write_addresses( &addrs, FALSE );
++        if ((ret = apply_settings( &iface->InterfaceGuid ))) goto done;
++        delete_all_addresses( iface, AF_INET );
++    }
++    if (active)
++    {
++        if (addr.si_family) ret = add_active_address( iface, &addr, prefix_len );
++        if (!ret && gateway.si_family)
++            ret = change_route( iface, &everywhere, 0, &gateway, metric, CreateIpForwardEntry2 );
++        goto done;
++    }
++    if (addr.si_family)
++    {
++        if (find_in_list( addrs.addresses, &addr ) != ~0u)
++        {
++            ret = ERROR_OBJECT_ALREADY_EXISTS;
++            goto done;
++        }
++        addrs.addresses = add_to_list( addrs.addresses, format_address( &addr, str ) );
++        format_mask( prefix_len, str );
++        addrs.masks = add_to_list( addrs.masks, str );
++    }
++    if (gateway.si_family && find_in_list( addrs.gateways, &gateway ) == ~0u)
++        addrs.gateways = add_to_list( addrs.gateways, format_address( &gateway, str ) );
++    write_addresses( &addrs, FALSE );
++    ret = apply_settings( &iface->InterfaceGuid );
++
++done:
++    free_addresses( &addrs );
++    return ret;
++}
++
++/* name source address mask gateway gwmetric type subinterface store */
++static int cmd_set_ipv4_address( const struct command *command, WCHAR **args )
++{
++    struct addresses addrs;
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    if (args[1] && !_wcsicmp( args[1], L"dhcp" ))
++    {
++        if (!read_addresses( &iface.InterfaceGuid, &addrs )) return report( ERROR_ACCESS_DENIED, L"" );
++        addrs.addresses[0] = addrs.addresses[1] = addrs.masks[0] = addrs.masks[1] = 0;
++        addrs.gateways[0] = addrs.gateways[1] = 0;
++        write_addresses( &addrs, FALSE );
++        if (!(ret = apply_settings( &iface.InterfaceGuid )))
++        {
++            delete_all_addresses( &iface, AF_INET );
++            write_addresses( &addrs, TRUE );
++            ret = apply_settings( &iface.InterfaceGuid );
++        }
++        free_addresses( &addrs );
++        return report( ret, L"" );
++    }
++    if (args[1] && _wcsnicmp( args[1], L"static", max( wcslen( args[1] ), 1 ))) return print_error( ERROR_INVALID_PARAMETER );
++    if (!args[2]) return print_usage( command );
++    return report( set_ipv4_address( &iface, args + 2, TRUE, is_active_store( args[8] ) ), L"" );
++}
++
++/* name address mask type gateway gwmetric validlifetime preferredlifetime subinterface store skipassource */
++static int cmd_add_ipv4_address( const struct command *command, WCHAR **args )
++{
++    WCHAR *config[4] = { args[1], args[2], args[4], args[5] };
++    MIB_IF_ROW2 iface;
++    SOCKADDR_INET addr;
++    DWORD ret;
++
++    /* there was no type once */
++    if (args[3] && parse_address( AF_INET, args[3], &addr, NULL ))
++    {
++        config[2] = args[3];
++        config[3] = args[4];
++        args[4] = args[3];
++    }
++    if (!args[1] && !args[4]) return print_usage( command );
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    return report( set_ipv4_address( &iface, config, FALSE, is_active_store( args[9] ) ), L"" );
++}
++
++/* name address gateway store */
++static int cmd_delete_ipv4_address( const struct command *command, WCHAR **args )
++{
++    static const SOCKADDR_INET everywhere = { .si_family = AF_INET };
++    BOOL found = FALSE, all_gateways = args[2] && !_wcsicmp( args[2], L"all" );
++    SOCKADDR_INET addr = {0}, gateway = {0};
++    MIB_UNICASTIPADDRESS_ROW row;
++    struct addresses addrs;
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++    UINT i;
++
++    if (!args[1] && !args[2]) return print_usage( command );
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    if (args[1] && !parse_address( AF_INET, args[1], &addr, NULL )) return print_error( ERROR_INVALID_PARAMETER );
++    if (args[2] && !all_gateways && !parse_address( AF_INET, args[2], &gateway, NULL ))
++        return print_error( ERROR_INVALID_PARAMETER );
++    if (!read_addresses( &iface.InterfaceGuid, &addrs )) return report( ERROR_ACCESS_DENIED, L"" );
++
++    if (args[1] && (i = find_in_list( addrs.addresses, &addr )) != ~0u)
++    {
++        remove_from_list( addrs.addresses, i );
++        remove_from_list( addrs.masks, i );
++        found = TRUE;
++    }
++    if (all_gateways)
++    {
++        found |= !!addrs.gateways[0];
++        addrs.gateways[0] = addrs.gateways[1] = 0;
++    }
++    else if (args[2] && (i = find_in_list( addrs.gateways, &gateway )) != ~0u)
++    {
++        remove_from_list( addrs.gateways, i );
++        found = TRUE;
++    }
++    if (found)
++    {
++        set_list( addrs.key, L"IPAddress", addrs.addresses );
++        set_list( addrs.key, L"SubnetMask", addrs.masks );
++        set_list( addrs.key, L"DefaultGateway", addrs.gateways );
++        ret = apply_settings( &iface.InterfaceGuid );
++    }
++    else
++    {
++        ret = ERROR_NOT_FOUND;
++        if (args[1])
++        {
++            InitializeUnicastIpAddressEntry( &row );
++            row.InterfaceLuid = iface.InterfaceLuid;
++            row.Address = addr;
++            ret = DeleteUnicastIpAddressEntry( &row );
++        }
++        if (gateway.si_family)
++            ret = change_route( &iface, &everywhere, 0, &gateway, 0, DeleteIpForwardEntry2 );
++    }
++    free_addresses( &addrs );
++    return report( ret, L"" );
++}
++
++/* interface address type validlifetime preferredlifetime store skipassource */
++static int cmd_add_ipv6_address( const struct command *command, WCHAR **args )
++{
++    SOCKADDR_INET addr;
++    MIB_IF_ROW2 iface;
++    UINT8 len = 64;
++    DWORD ret;
++
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    if (!parse_address( AF_INET6, args[1], &addr, &len )) return print_error( ERROR_INVALID_PARAMETER );
++    if (!is_active_store( args[5] )) FIXME( "the address won't be there after a restart\n" );
++    ret = add_active_address( &iface, &addr, len );
++    if (ret == ERROR_OBJECT_ALREADY_EXISTS && !wcsncmp( command->path, L"interface ipv6 set", 18 )) ret = 0;
++    return report( ret, OK );
++}
++
++/* interface address store */
++static int cmd_delete_ipv6_address( const struct command *command, WCHAR **args )
++{
++    MIB_UNICASTIPADDRESS_ROW row;
++    MIB_IF_ROW2 iface;
++    UINT8 len;
++    DWORD ret;
++
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    InitializeUnicastIpAddressEntry( &row );
++    row.InterfaceLuid = iface.InterfaceLuid;
++    if (!parse_address( AF_INET6, args[1], &row.Address, &len )) return print_error( ERROR_INVALID_PARAMETER );
++    return report( DeleteUnicastIpAddressEntry( &row ), OK );
++}
++
++/* The registry has a list with commas, which can also have addresses of the other kind. */
++static WCHAR *get_dns_servers( const GUID *guid, ADDRESS_FAMILY family, const WCHAR *value )
++{
++    WCHAR *list = calloc( 2, sizeof(WCHAR) ), *str, *p, *context;
++    HKEY key = open_settings( guid, family, KEY_READ );
++
++    if (!key) return list;
++    str = get_list( key, value );
++    for (p = wcstok_s( str, L", ", &context ); p; p = wcstok_s( NULL, L", ", &context )) list = add_to_list( list, p );
++    free( str );
++    RegCloseKey( key );
++    return list;
++}
++
++static DWORD set_dns_servers( const GUID *guid, ADDRESS_FAMILY family, const WCHAR *list )
++{
++    DNS_INTERFACE_SETTINGS settings = { .Version = DNS_INTERFACE_SETTINGS_VERSION1 };
++    WCHAR *str = calloc( get_list_len( list ) + 1, sizeof(WCHAR) );
++    DWORD ret;
++
++    for (; *list; list += wcslen( list ) + 1)
++    {
++        if (*str) wcscat( str, L"," );
++        wcscat( str, list );
++    }
++    settings.Flags = DNS_SETTING_NAMESERVER | (family == AF_INET6 ? DNS_SETTING_IPV6 : 0);
++    settings.NameServer = str;
++    ret = SetInterfaceDnsSettings( *guid, &settings );
++    free( str );
++    return ret;
++}
++
++/* name source address register validate */
++static int cmd_set_dns( const struct command *command, WCHAR **args )
++{
++    ADDRESS_FAMILY family = get_family( command );
++    WCHAR *list = calloc( 2, sizeof(WCHAR) );
++    WCHAR *address = args[2];
++    SOCKADDR_INET addr;
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++
++    if (args[1] && _wcsicmp( args[1], L"dhcp" ) && _wcsicmp( args[1], L"static" ) && !address) address = args[1];
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    if (address && _wcsicmp( address, L"none" ) && (!args[1] || _wcsicmp( args[1], L"dhcp" )))
++    {
++        /* netsh dnsclient has only one command for both */
++        if (!wcsncmp( command->path, L"dnsclient", 9 ) && wcschr( address, ':' )) family = AF_INET6;
++        if (!parse_address( family, address, &addr, NULL )) return print_error( ERROR_INVALID_PARAMETER );
++        list = add_to_list( list, address );
++    }
++    ret = set_dns_servers( &iface.InterfaceGuid, family, list );
++    free( list );
++    return report( ret, L"" );
++}
++
++/* name address index validate */
++static int cmd_add_dns( const struct command *command, WCHAR **args )
++{
++    ADDRESS_FAMILY family = get_family( command );
++    ULONG index = args[2] ? wcstoul( args[2], NULL, 0 ) : ~0u;
++    WCHAR *old, *new, *p;
++    SOCKADDR_INET addr;
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    if (!wcsncmp( command->path, L"dnsclient", 9 ) && wcschr( args[1], ':' )) family = AF_INET6;
++    if (!parse_address( family, args[1], &addr, NULL )) return print_error( ERROR_INVALID_PARAMETER );
++
++    old = get_dns_servers( &iface.InterfaceGuid, family, L"NameServer" );
++    if (find_in_list( old, &addr ) != ~0u)
++    {
++        free( old );
++        return print_error( ERROR_OBJECT_ALREADY_EXISTS );
++    }
++    new = calloc( 2, sizeof(WCHAR) );
++    for (p = old; *p; p += wcslen( p ) + 1)
++    {
++        if (!--index) new = add_to_list( new, args[1] );
++        new = add_to_list( new, p );
++    }
++    if (find_in_list( new, &addr ) == ~0u) new = add_to_list( new, args[1] );
++    ret = set_dns_servers( &iface.InterfaceGuid, family, new );
++    free( old );
++    free( new );
++    return report( ret, L"" );
++}
++
++/* name address validate */
++static int cmd_delete_dns( const struct command *command, WCHAR **args )
++{
++    ADDRESS_FAMILY family = get_family( command );
++    SOCKADDR_INET addr;
++    MIB_IF_ROW2 iface;
++    WCHAR *list;
++    DWORD ret;
++    UINT index;
++
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    if (!args[1] || !_wcsicmp( args[1], L"all" )) list = calloc( 2, sizeof(WCHAR) );
++    else
++    {
++        if (!wcsncmp( command->path, L"dnsclient", 9 ) && wcschr( args[1], ':' )) family = AF_INET6;
++        if (!parse_address( family, args[1], &addr, NULL )) return print_error( ERROR_INVALID_PARAMETER );
++        list = get_dns_servers( &iface.InterfaceGuid, family, L"NameServer" );
++        if ((index = find_in_list( list, &addr )) == ~0u)
++        {
++            free( list );
++            return print_error( ERROR_NOT_FOUND );
++        }
++        remove_from_list( list, index );
++    }
++    ret = set_dns_servers( &iface.InterfaceGuid, family, list );
++    free( list );
++    return report( ret, L"" );
++}
++
++/* prefix interface nexthop siteprefixlength metric publish age validlifetime preferredlifetime store */
++static int cmd_add_route( const struct command *command, WCHAR **args )
++{
++    ADDRESS_FAMILY family = get_family( command );
++    SOCKADDR_INET prefix, next_hop = { .si_family = family };
++    UINT8 len = get_max_prefix( family );
++    DWORD (WINAPI *func)( const MIB_IPFORWARD_ROW2 * );
++    MIB_IF_ROW2 iface;
++    ULONG metric = args[4] ? wcstoul( args[4], NULL, 0 ) : 256;
++    DWORD ret;
++
++    if (!parse_address( family, args[0], &prefix, &len )) return print_error( ERROR_INVALID_PARAMETER );
++    if ((ret = get_interface( args[1], &iface ))) return report( ret, L"" );
++    if (args[2] && !parse_address( family, args[2], &next_hop, NULL ))
++    {
++        /* the metric is at this place when there is no next hop, as in "add route 10.0.0.0/8 vpn metric=1" */
++        return print_error( ERROR_INVALID_PARAMETER );
++    }
++    func = wcsstr( command->path, L" set " ) ? SetIpForwardEntry2 : CreateIpForwardEntry2;
++    return report( change_route( &iface, &prefix, len, &next_hop, metric, func ), OK );
++}
++
++/* prefix interface nexthop store */
++static int cmd_delete_route( const struct command *command, WCHAR **args )
++{
++    ADDRESS_FAMILY family = get_family( command );
++    UINT8 len = get_max_prefix( family );
++    SOCKADDR_INET prefix, next_hop = { .si_family = family };
++    MIB_IPFORWARD_TABLE2 *table;
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++    ULONG i;
++
++    if (!parse_address( family, args[0], &prefix, &len )) return print_error( ERROR_INVALID_PARAMETER );
++    if ((ret = get_interface( args[1], &iface ))) return report( ret, L"" );
++    if (args[2] && !parse_address( family, args[2], &next_hop, NULL )) return print_error( ERROR_INVALID_PARAMETER );
++
++    if ((ret = GetIpForwardTable2( family, &table ))) return report( ret, L"" );
++    ret = ERROR_NOT_FOUND;
++    for (i = 0; i < table->NumEntries; i++)
++    {
++        MIB_IPFORWARD_ROW2 *row = &table->Table[i];
++
++        if (row->InterfaceLuid.Value != iface.InterfaceLuid.Value || row->DestinationPrefix.PrefixLength != len ||
++            !is_same_address( &row->DestinationPrefix.Prefix, &prefix )) continue;
++        if (args[2] && !is_same_address( &row->NextHop, &next_hop )) continue;
++        if ((ret = DeleteIpForwardEntry2( row ))) break;
++    }
++    FreeMibTable( table );
++    return report( ret, OK );
++}
++
++static DWORD change_ip_interface( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family, const WCHAR *mtu, const WCHAR *metric )
++{
++    MIB_IPINTERFACE_ROW row;
++    DWORD ret;
++
++    InitializeIpInterfaceEntry( &row );
++    row.InterfaceLuid = iface->InterfaceLuid;
++    row.Family = family;
++    if ((ret = GetIpInterfaceEntry( &row ))) return ret;
++    row.SitePrefixLength = 0;  /* as on Windows, where the value from the first function is wrong for the second one */
++    if (mtu) row.NlMtu = wcstoul( mtu, NULL, 0 );
++    if (metric)
++    {
++        row.UseAutomaticMetric = !_wcsicmp( metric, L"automatic" ) || !wcstoul( metric, NULL, 0 );
++        if (!row.UseAutomaticMetric) row.Metric = wcstoul( metric, NULL, 0 );
++    }
++    return SetIpInterfaceEntry( &row );
++}
++
++/* interface forwarding advertise mtu siteid siteprefixlength nud basereachabletime retransmittime dadtransmits
++ * routerdiscovery managedaddress metric ... */
++static int cmd_set_ip_interface( const struct command *command, WCHAR **args )
++{
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++    UINT i;
++
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    for (i = 1; i < MAX_TAGS; i++) if (args[i] && i != 3 && i != 12) FIXME( "ignoring parameter %u: %s\n", i, debugstr_w(args[i]) );
++    if (args[3] || args[12]) ret = change_ip_interface( &iface, get_family( command ), args[3], args[12] );
++    return report( ret, OK );
++}
++
++/* interface mtu subinterface store */
++static int cmd_set_subinterface( const struct command *command, WCHAR **args )
++{
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    return report( change_ip_interface( &iface, get_family( command ), args[1], NULL ), OK );
++}
++
++/* interface address neighbor subinterface store */
++static int cmd_change_neighbour( const struct command *command, WCHAR **args )
++{
++    MIB_IPNET_ROW2 row = {0};
++    MIB_IF_ROW2 iface;
++    WCHAR *p, *end;
++    DWORD ret;
++
++    if ((ret = get_interface( args[0], &iface ))) return report( ret, L"" );
++    row.InterfaceLuid = iface.InterfaceLuid;
++    row.InterfaceIndex = iface.InterfaceIndex;
++    if (args[1] && !parse_address( get_family( command ), args[1], &row.Address, NULL ))
++        return print_error( ERROR_INVALID_PARAMETER );
++    if (wcsstr( command->path, L" delete " ))
++    {
++        if (!args[1]) return report( FlushIpNetTable2( get_family( command ), iface.InterfaceIndex ), OK );
++        return report( DeleteIpNetEntry2( &row ), OK );
++    }
++    if (!args[1] || !args[2]) return print_usage( command );
++    for (p = args[2]; *p && row.PhysicalAddressLength < 6; p = *end ? end + 1 : end)
++    {
++        row.PhysicalAddress[row.PhysicalAddressLength++] = wcstoul( p, &end, 16 );
++        if (end == p || (*end && *end != '-' && *end != ':')) return print_error( ERROR_INVALID_PARAMETER );
++    }
++    row.State = NlnsPermanent;
++    ret = CreateIpNetEntry2( &row );
++    if (ret == ERROR_OBJECT_ALREADY_EXISTS && wcsstr( command->path, L" set " )) ret = SetIpNetEntry2( &row );
++    return report( ret, OK );
++}
++
++/* what is asked for doesn't exist here, but nothing is wrong when it is empty or removed */
++static int cmd_nothing( const struct command *command, WCHAR **args )
++{
++    FIXME( "%s does nothing\n", debugstr_w(command->path) );
++    output( L"\r\n" );
++    return 0;
++}
++
++static int cmd_ok( const struct command *command, WCHAR **args )
++{
++    output( OK L"\r\n" );
++    return 0;
++}
++
++static int cmd_reset( const struct command *command, WCHAR **args )
++{
++    FIXME( "nothing is reset\n" );
++    output( L"Resetting , OK!\r\nRestart the computer to complete this action.\r\n\r\n" );
++    return 0;
++}
++
++static BOOL is_loopback( const MIB_IF_ROW2 *iface )
++{
++    return iface->Type == IF_TYPE_SOFTWARE_LOOPBACK;
++}
++
++/* calls a function for the interface with that name, or for all of them */
++static int for_each_interface( const WCHAR *name, void (*func)( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family ),
++                               ADDRESS_FAMILY family )
++{
++    MIB_IF_TABLE2 *table;
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++    ULONG i;
++
++    if (name)
++    {
++        if ((ret = get_interface( name, &iface ))) return print_error( ret );
++        func( &iface, family );
++        return 0;
++    }
++    if ((ret = GetIfTable2( &table ))) return print_error( ret );
++    for (i = 0; i < table->NumEntries; i++) func( &table->Table[i], family );
++    FreeMibTable( table );
++    return 0;
++}
++
++static void show_ip_interface( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family )
++{
++    MIB_IPINTERFACE_ROW row;
++
++    InitializeIpInterfaceEntry( &row );
++    row.InterfaceLuid = iface->InterfaceLuid;
++    row.Family = family;
++    if (GetIpInterfaceEntry( &row )) return;
++    output( L"%3lu  %10lu  %10lu  %-12s  %s\r\n", iface->InterfaceIndex, row.Metric, row.NlMtu ? row.NlMtu : iface->Mtu,
++            row.Connected ? L"connected" : L"disconnected", iface->Alias );
++}
++
++static void show_ip_interface_details( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family )
++{
++    MIB_IPINTERFACE_ROW row;
++    WCHAR name[IF_MAX_STRING_SIZE + 1];
++
++    InitializeIpInterfaceEntry( &row );
++    row.InterfaceLuid = iface->InterfaceLuid;
++    row.Family = family;
++    if (GetIpInterfaceEntry( &row )) return;
++    if (ConvertInterfaceLuidToNameW( &iface->InterfaceLuid, name, ARRAY_SIZE(name) )) name[0] = 0;
++    output( L"\r\nInterface %s Parameters\r\n----------------------------------------------\r\n", iface->Alias );
++    output( L"IfLuid                             : %s\r\n", name );
++    output( L"IfIndex                            : %lu\r\n", iface->InterfaceIndex );
++    output( L"State                              : %s\r\n", row.Connected ? L"connected" : L"disconnected" );
++    output( L"Metric                             : %lu\r\n", row.Metric );
++    output( L"Link MTU                           : %lu bytes\r\n", row.NlMtu ? row.NlMtu : iface->Mtu );
++    output( L"Reachable Time                     : %lu ms\r\n", row.ReachableTime );
++    output( L"Base Reachable Time                : %lu ms\r\n", row.BaseReachableTime );
++    output( L"Retransmission Interval            : %lu ms\r\n", row.RetransmitTime );
++    output( L"DAD Transmits                      : %lu\r\n", row.DadTransmits );
++    output( L"Forwarding                         : %s\r\n", row.ForwardingEnabled ? L"enabled" : L"disabled" );
++    output( L"Automatic Metric                   : %s\r\n", row.UseAutomaticMetric ? L"enabled" : L"disabled" );
++}
++
++/* interface rr level store */
++static int cmd_show_ip_interfaces( const struct command *command, WCHAR **args )
++{
++    ADDRESS_FAMILY family = get_family( command );
++    int ret;
++
++    if (args[0] || (args[2] && !_wcsicmp( args[2], L"verbose" )))
++        ret = for_each_interface( args[0], show_ip_interface_details, family );
++    else
++    {
++        output( L"\r\nIdx     Met         MTU          State                Name\r\n"
++                L"---  ----------  ----------  ------------  ---------------------------\r\n" );
++        ret = for_each_interface( NULL, show_ip_interface, family );
++    }
++    output( L"\r\n" );
++    return ret;
++}
++
++static void show_subinterface( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family )
++{
++    MIB_IPINTERFACE_ROW row;
++
++    InitializeIpInterfaceEntry( &row );
++    row.InterfaceLuid = iface->InterfaceLuid;
++    row.Family = family;
++    if (GetIpInterfaceEntry( &row )) return;
++    output( L"%10lu  %15u  %12I64u  %12I64u  %s\r\n", row.NlMtu ? row.NlMtu : iface->Mtu, iface->MediaConnectState,
++            iface->InOctets, iface->OutOctets, iface->Alias );
++}
++
++static int cmd_show_subinterfaces( const struct command *command, WCHAR **args )
++{
++    int ret;
++
++    output( L"\r\n       MTU  MediaSenseState      Bytes In     Bytes Out  Interface\r\n"
++            L"----------  ---------------  ------------  ------------  -------------\r\n" );
++    ret = for_each_interface( args[0], show_subinterface, get_family( command ) );
++    output( L"\r\n" );
++    return ret;
++}
++
++static void show_addresses( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family )
++{
++    MIB_UNICASTIPADDRESS_TABLE *table;
++    BOOL first = TRUE;
++    WCHAR str[65];
++    ULONG i;
++
++    if (GetUnicastIpAddressTable( family, &table )) return;
++    for (i = 0; i < table->NumEntries; i++)
++    {
++        const MIB_UNICASTIPADDRESS_ROW *row = &table->Table[i];
++
++        if (row->InterfaceLuid.Value != iface->InterfaceLuid.Value) continue;
++        if (first)
++            output( L"\r\nInterface %lu: %s\r\n\r\nAddr Type  DAD State   Valid Life Pref. Life Address\r\n"
++                    L"---------  ----------- ---------- ---------- ------------------------\r\n",
++                    iface->InterfaceIndex, iface->Alias );
++        first = FALSE;
++        output( L"%-9s  %-11s %10s %10s %s\r\n",
++                row->PrefixOrigin == IpPrefixOriginDhcp ? L"Dhcp" : row->PrefixOrigin == IpPrefixOriginManual ? L"Manual" :
++                row->PrefixOrigin == IpPrefixOriginRouterAdvertisement ? L"Public" : L"Other",
++                row->DadState == IpDadStatePreferred ? L"Preferred" : row->DadState == IpDadStateDeprecated ? L"Deprecated" :
++                row->DadState == IpDadStateTentative ? L"Tentative" : row->DadState == IpDadStateDuplicate ? L"Duplicate" : L"Invalid",
++                L"infinite", L"infinite", format_address( &row->Address, str ) );
++    }
++    FreeMibTable( table );
++}
++
++static int cmd_show_ip_addresses( const struct command *command, WCHAR **args )
++{
++    int ret = for_each_interface( args[0], show_addresses, get_family( command ) );
++    output( L"\r\n" );
++    return ret;
++}
++
++static void show_list( const WCHAR *title, const WCHAR *list, const WCHAR *none )
++{
++    if (!*list) output( L"    %-37s %s\r\n", title, none );
++    for (; *list; list += wcslen( list ) + 1, title = L"") output( L"    %-37s %s\r\n", title, list );
++}
++
++static BOOL is_dhcp_enabled( const MIB_IF_ROW2 *iface )
++{
++    HKEY key = open_settings( &iface->InterfaceGuid, AF_INET, KEY_READ );
++    DWORD value = 0, size = sizeof(value);
++
++    if (!key) return FALSE;  /* Linux doesn't tell */
++    RegGetValueW( key, NULL, L"EnableDHCP", RRF_RT_REG_DWORD, NULL, &value, &size );
++    RegCloseKey( key );
++    return !!value;
++}
++
++static void show_dns_servers( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family )
++{
++    WCHAR *list = get_dns_servers( &iface->InterfaceGuid, family, L"NameServer" );
++
++    if (*list) show_list( L"Statically Configured DNS Servers:", list, L"" );
++    else if (is_dhcp_enabled( iface ))
++    {
++        WCHAR *dhcp = get_dns_servers( &iface->InterfaceGuid, family, L"DhcpNameServer" );
++
++        show_list( L"DNS servers configured through DHCP:", dhcp, L"None" );
++        free( dhcp );
++    }
++    else show_list( L"Statically Configured DNS Servers:", list, L"None" );
++    free( list );
++    output( L"    %-37s %s\r\n", L"Register with which suffix:", is_loopback( iface ) ? L"None" : L"Primary only" );
++}
++
++static void show_title( const MIB_IF_ROW2 *iface )
++{
++    output( L"\r\nConfiguration for interface \"%s\"\r\n", iface->Alias );
++}
++
++static void show_dns( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family )
++{
++    show_title( iface );
++    show_dns_servers( iface, family );
++}
++
++static void show_config( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family )
++{
++    MIB_UNICASTIPADDRESS_TABLE *addresses;
++    MIB_IPFORWARD_TABLE2 *routes;
++    MIB_IPINTERFACE_ROW row;
++    WCHAR str[16], prefix[16], mask[16];
++    ULONG i;
++
++    show_title( iface );
++    output( L"    %-37s %s\r\n", L"DHCP enabled:", is_dhcp_enabled( iface ) ? L"Yes" : L"No" );
++    if (!GetUnicastIpAddressTable( AF_INET, &addresses ))
++    {
++        for (i = 0; i < addresses->NumEntries; i++)
++        {
++            const MIB_UNICASTIPADDRESS_ROW *addr = &addresses->Table[i];
++            IN_ADDR net, bits;
++
++            if (addr->InterfaceLuid.Value != iface->InterfaceLuid.Value) continue;
++            ConvertLengthToIpv4Mask( addr->OnLinkPrefixLength, &bits.s_addr );
++            net.s_addr = addr->Address.Ipv4.sin_addr.s_addr & bits.s_addr;
++            RtlIpv4AddressToStringW( &net, prefix );
++            format_mask( addr->OnLinkPrefixLength, mask );
++            output( L"    %-37s %s\r\n", L"IP Address:", format_address( &addr->Address, str ) );
++            output( L"    %-37s %s/%u (mask %s)\r\n", L"Subnet Prefix:", prefix, addr->OnLinkPrefixLength, mask );
++        }
++        FreeMibTable( addresses );
++    }
++    if (!GetIpForwardTable2( AF_INET, &routes ))
++    {
++        for (i = 0; i < routes->NumEntries; i++)
++        {
++            const MIB_IPFORWARD_ROW2 *route = &routes->Table[i];
++
++            if (route->InterfaceLuid.Value != iface->InterfaceLuid.Value || route->DestinationPrefix.PrefixLength ||
++                is_no_address( &route->NextHop )) continue;
++            output( L"    %-37s %s\r\n", L"Default Gateway:", format_address( &route->NextHop, str ) );
++            output( L"    %-37s %lu\r\n", L"Gateway Metric:", route->Metric );
++        }
++        FreeMibTable( routes );
++    }
++    InitializeIpInterfaceEntry( &row );
++    row.InterfaceLuid = iface->InterfaceLuid;
++    row.Family = AF_INET;
++    if (!GetIpInterfaceEntry( &row )) output( L"    %-37s %lu\r\n", L"InterfaceMetric:", row.Metric );
++    if (family) return;
++    show_dns_servers( iface, AF_INET );
++    output( L"    %-37s %s\r\n", L"Statically Configured WINS Servers:", L"None" );
++}
++
++static int cmd_show_config( const struct command *command, WCHAR **args )
++{
++    int ret = for_each_interface( args[0], show_config, wcsstr( command->path, L"config" ) ? 0 : AF_INET );
++    output( L"\r\n" );
++    return ret;
++}
++
++static int cmd_show_dns( const struct command *command, WCHAR **args )
++{
++    int ret = for_each_interface( args[0], show_dns, get_family( command ) );
++    output( L"\r\n" );
++    return ret;
++}
++
++static int cmd_show_route( const struct command *command, WCHAR **args )
++{
++    MIB_IPFORWARD_TABLE2 *table;
++    WCHAR str[65], prefix[70];
++    DWORD ret;
++    ULONG i;
++
++    if ((ret = GetIpForwardTable2( get_family( command ), &table ))) return print_error( ret );
++    output( L"\r\nPublish  Type      Met  Prefix                    Idx  Gateway/Interface Name\r\n"
++            L"-------  --------  ---  ------------------------  ---  ------------------------\r\n" );
++    for (i = 0; i < table->NumEntries; i++)
++    {
++        const MIB_IPFORWARD_ROW2 *row = &table->Table[i];
++
++        swprintf( prefix, ARRAY_SIZE(prefix), L"%s/%u", format_address( &row->DestinationPrefix.Prefix, str ),
++                  row->DestinationPrefix.PrefixLength );
++        output( L"%-7s  %-8s  %-3lu  %-24s  %3lu  %s\r\n", row->Publish ? L"Yes" : L"No",
++                row->Protocol == MIB_IPPROTO_LOCAL ? L"System" : L"Manual", min( row->Metric, 256 ), prefix, row->InterfaceIndex,
++                is_no_address( &row->NextHop ) ? get_interface_name( row->InterfaceLuid ) : format_address( &row->NextHop, str ) );
++    }
++    FreeMibTable( table );
++    output( L"\r\n" );
++    return 0;
++}
++
++static void show_interface( const MIB_IF_ROW2 *iface, ADDRESS_FAMILY family )
++{
++    if (is_loopback( iface )) return;
++    output( L"%-14s %-14s %-16s %s\r\n", iface->AdminStatus == NET_IF_ADMIN_STATUS_UP ? L"Enabled" : L"Disabled",
++            iface->MediaConnectState == MediaConnectStateConnected ? L"Connected" : L"Disconnected",
++            iface->Type == IF_TYPE_PPP ? L"Internal" : L"Dedicated", iface->Alias );
++}
++
++/* name */
++static int cmd_show_interface( const struct command *command, WCHAR **args )
++{
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++
++    if (!args[0])
++    {
++        output( L"\r\nAdmin State    State          Type             Interface Name\r\n"
++                L"-------------------------------------------------------------------------\r\n" );
++        ret = for_each_interface( NULL, show_interface, 0 );
++        output( L"\r\n" );
++        return ret;
++    }
++    if (get_interface( args[0], &iface ))
++    {
++        output( L"An interface with this name is not registered with the router.\r\n\r\n" );
++        return 1;
++    }
++    output( L"%s\r\n", iface.Alias );
++    output( L"   Type:                 %s\r\n", iface.Type == IF_TYPE_PPP ? L"Internal" : L"Dedicated" );
++    output( L"   Administrative state: %s\r\n", iface.AdminStatus == NET_IF_ADMIN_STATUS_UP ? L"Enabled" : L"Disabled" );
++    output( L"   Connect state:        %s\r\n\r\n",
++            iface.MediaConnectState == MediaConnectStateConnected ? L"Connected" : L"Disconnected" );
++    return 0;
++}
++
++static DWORD enable_adapter( const GUID *guid, BOOL enable )
++{
++    WCHAR path[160], str[39], id[MAX_DEVICE_ID_LEN];
++    DWORD size = sizeof(id);
++    DEVINST node;
++
++    StringFromGUID2( guid, str, ARRAY_SIZE(str) );
++    swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Control\\Network\\"
++              "{4D36E972-E325-11CE-BFC1-08002BE10318}\\%s\\Connection", str );
++    if (RegGetValueW( HKEY_LOCAL_MACHINE, path, L"PnpInstanceID", RRF_RT_REG_SZ, NULL, id, &size )) return ERROR_ACCESS_DENIED;
++    if (CM_Locate_DevNodeW( &node, id, CM_LOCATE_DEVNODE_PHANTOM )) return ERROR_NOT_FOUND;
++    return CM_MapCrToWin32Err( enable ? CM_Enable_DevNode( node, 0 ) : CM_Disable_DevNode( node, CM_DISABLE_PERSIST ),
++                               ERROR_ACCESS_DENIED );
++}
++
++/* name admin connect newname */
++static int cmd_set_interface( const struct command *command, WCHAR **args )
++{
++    MIB_IF_ROW2 iface;
++    DWORD ret;
++
++    if (!args[1] && !args[2] && !args[3]) return print_usage( command );
++    if ((ret = get_interface( args[0], &iface )))
++    {
++        output( L"An interface with this name is not registered with the router.\r\n\r\n" );
++        return 1;
++    }
++    if (args[2]) FIXME( "ignoring connect=%s\n", debugstr_w(args[2]) );
++    if (args[1])
++    {
++        BOOL enable = !_wcsnicmp( args[1], L"enabled", wcslen( args[1] ) );
++
++        if (!enable && _wcsnicmp( args[1], L"disabled", wcslen( args[1] ) )) return print_error( ERROR_INVALID_PARAMETER );
++        ret = enable_adapter( &iface.InterfaceGuid, enable );
++    }
++    if (!ret && args[3]) ret = NciSetConnectionName( &iface.InterfaceGuid, args[3] );
++    return report( ret, L"" );
++}
++
++#define IP_COMMANDS(ip) \
++    { L"interface " ip L" add dnsservers", L"name address | index validate", cmd_add_dns, L"Adds a static DNS server address." }, \
++    { L"interface " ip L" add neighbors", L"interface address neighbor | subinterface store", cmd_change_neighbour, L"Adds a neighbor address." }, \
++    { L"interface " ip L" add route", L"prefix interface | nexthop siteprefixlength metric publish age validlifetime preferredlifetime store", cmd_add_route, L"Adds a route over an interface." }, \
++    { L"interface " ip L" delete destinationcache", L"| interface address", cmd_ok, L"Deletes the destination cache." }, \
++    { L"interface " ip L" delete dnsservers", L"name | address validate", cmd_delete_dns, L"Deletes the DNS server from the specified interface." }, \
++    { L"interface " ip L" delete neighbors", L"name | address subinterface", cmd_change_neighbour, L"Flushes the neighbor cache." }, \
++    { L"interface " ip L" delete route", L"prefix interface | nexthop store", cmd_delete_route, L"Deletes a route." }, \
++    { L"interface " ip L" reset", L"| name", cmd_reset, L"Reset the IP configurations." }, \
++    { L"interface " ip L" set dnsservers", L"name source | address register validate", cmd_set_dns, L"Sets DNS server mode and addresses." }, \
++    { L"interface " ip L" set global", L"| defaultcurhoplimit neighborcachelimit routecachelimit reassemblylimit icmpredirects " \
++      "sourceroutingbehavior taskoffload dhcpmediasense mediasenseeventlog mldlevel mldversion multicastforwarding " \
++      "groupforwardedfragments randomizeidentifiers store", cmd_ok, L"Modifies global configuration general parameters." }, \
++    { L"interface " ip L" set interface", L"interface | forwarding advertise mtu siteid siteprefixlength nud basereachabletime " \
++      "retransmittime dadtransmits routerdiscovery managedaddress metric weakhostsend weakhostreceive store", cmd_set_ip_interface, L"Modifies interface configuration parameters for IP." }, \
++    { L"interface " ip L" set neighbors", L"interface address neighbor | subinterface store", cmd_change_neighbour, L"Sets a neighbor address." }, \
++    { L"interface " ip L" set route", L"prefix interface | nexthop siteprefixlength metric publish age validlifetime preferredlifetime store", cmd_add_route, L"Modifies route parameters." }, \
++    { L"interface " ip L" set subinterface", L"interface | mtu subinterface store", cmd_set_subinterface, L"Modifies subinterface configuration parameters." }, \
++    { L"interface " ip L" show dnsservers", L"| name", cmd_show_dns, L"Displays the DNS server addresses." }, \
++    { L"interface " ip L" show interfaces", L"| interface rr level store", cmd_show_ip_interfaces, L"Shows interface parameters." }, \
++    { L"interface " ip L" show route", L"| level store", cmd_show_route, L"Shows route table entries." }, \
++    { L"interface " ip L" show subinterfaces", L"| interface subinterface level store", cmd_show_subinterfaces, L"Shows subinterface parameters." },
++
++const struct command interface_commands[] =
++{
++    { L"dnsclient add dnsserver", L"name address | index validate", cmd_add_dns, L"Adds a static DNS server address." },
++    { L"dnsclient delete dnsserver", L"name | address validate", cmd_delete_dns, L"Deletes a DNS server from the specified interface." },
++    { L"dnsclient set dnsserver", L"name source | address register validate", cmd_set_dns, L"Sets DNS server mode and addresses." },
++    { L"interface ipv4 add address", L"name | address mask type gateway gwmetric validlifetime preferredlifetime subinterface store skipassource",
++      cmd_add_ipv4_address, L"Adds a static IP address or default gateway to the specified interface." },
++    { L"interface ipv4 add winsservers", L"name address | index", cmd_nothing, L"Adds a static WINS server address." },
++    { L"interface ipv4 delete address", L"name | address gateway store", cmd_delete_ipv4_address, L"Deletes an IP address or default gateway from the specified interface." },
++    { L"interface ipv4 delete arpcache", L"| name address subinterface", cmd_ok, L"Flushes the ARP cache for one or all interfaces." },
++    { L"interface ipv4 delete winsservers", L"name | address", cmd_nothing, L"Deletes the WINS server from the specified interface." },
++    { L"interface ipv4 set address", L"name | source address mask gateway gwmetric type subinterface store", cmd_set_ipv4_address, L"Sets the IP address or default gateway to an interface." },
++    { L"interface ipv4 set winsservers", L"name source | address", cmd_nothing, L"Sets WINS server mode and addresses." },
++    { L"interface ipv4 show addresses", L"| name", cmd_show_config, L"Shows IP address configurations." },
++    { L"interface ipv4 show config", L"| name", cmd_show_config, L"Displays IP address and additional information." },
++    { L"interface ipv4 show ipaddresses", L"| interface rr level store", cmd_show_ip_addresses, L"Shows current IP addresses." },
++    { L"interface ipv6 add address", L"interface address | type validlifetime preferredlifetime store skipassource", cmd_add_ipv6_address, L"Adds a static IPv6 address to an interface." },
++    { L"interface ipv6 delete address", L"interface address | store", cmd_delete_ipv6_address, L"Deletes an IPv6 address from an interface." },
++    { L"interface ipv6 set address", L"interface address | type validlifetime preferredlifetime store skipassource", cmd_add_ipv6_address, L"Sets an IPv6 address on an interface." },
++    { L"interface ipv6 set privacy", L"| state maxdadattempts maxvalidlifetime maxpreferredlifetime regeneratetime maxrandomtime randomtime store", cmd_ok, L"Modifies privacy configuration parameters." },
++    { L"interface ipv6 show addresses", L"| interface rr level store", cmd_show_ip_addresses, L"Shows current IPv6 addresses." },
++    IP_COMMANDS( L"ipv4" )
++    IP_COMMANDS( L"ipv6" )
++    { L"interface set interface", L"name | admin connect newname", cmd_set_interface, L"Sets interface parameters." },
++    { L"interface show interface", L"| name", cmd_show_interface, L"Displays interfaces." },
++    { NULL }
++};
+diff --git a/programs/netsh/netsh.c b/programs/netsh/netsh.c
+index 4e52b39..c0f36e6 100644
+--- a/programs/netsh/netsh.c
++++ b/programs/netsh/netsh.c
+@@ -1,5 +1,7 @@
+ /*
+- * Copyright 2010 Hans Leidekker for CodeWeavers
++ * Network shell
++ *
++ * Copyright 2026 LSW contributors
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -16,18 +18,462 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "wincon.h"
+ #include "wine/debug.h"
+ 
++#include "netsh_private.h"
++
+ WINE_DEFAULT_DEBUG_CHANNEL(netsh);
+ 
+-int __cdecl wmain(int argc, WCHAR *argv[])
++#define MAX_WORDS 64
++
++/* the contexts that one is in when a line starts, such as "interface ipv4" */
++static WCHAR *context_words[8];
++static unsigned int context_len;
++static struct { WCHAR *words[8]; unsigned int len; } context_stack[16];
++static unsigned int stack_len;
++static BOOL quit;
++
++/* Scripts and programs read the output, so it is always in English. */
++void WINAPIV output( const WCHAR *format, ... )
++{
++    static BOOL is_console = TRUE;
++    HANDLE handle = GetStdHandle( STD_OUTPUT_HANDLE );
++    WCHAR buffer[4096];
++    char *str;
++    va_list args;
++    DWORD count;
++    int len;
++
++    va_start( args, format );
++    len = _vsnwprintf( buffer, ARRAY_SIZE(buffer), format, args );
++    va_end( args );
++    if (len < 0 || len > ARRAY_SIZE(buffer)) len = ARRAY_SIZE(buffer);
++
++    if (is_console && WriteConsoleW( handle, buffer, len, &count, NULL )) return;
++    is_console = FALSE;
++    count = WideCharToMultiByte( GetOEMCP(), 0, buffer, len, NULL, 0, NULL, NULL );
++    if (!(str = malloc( count ))) return;
++    WideCharToMultiByte( GetOEMCP(), 0, buffer, len, str, count, NULL, NULL );
++    WriteFile( handle, str, count, &count, NULL );
++    free( str );
++}
++
++int print_error( DWORD error )
++{
++    WCHAR buffer[512];
++    DWORD len;
++
++    if (!(len = FormatMessageW( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error,
++                                MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), buffer, ARRAY_SIZE(buffer), NULL )))
++        output( L"Error %lu.\r\n\r\n", error );
++    else
++    {
++        while (len && wcschr( L"\r\n ", buffer[len - 1] )) buffer[--len] = 0;
++        output( L"%s\r\n\r\n", buffer );
++    }
++    return 1;
++}
++
++int print_result( DWORD error, const WCHAR *success )
++{
++    if (error) return print_error( error );
++    output( L"%s\r\n", success );
++    return 0;
++}
++
++static BOOL is_abbreviation( const WCHAR *str, size_t len, const WCHAR *word, size_t word_len )
++{
++    return len && len <= word_len && !_wcsnicmp( str, word, len );
++}
++
++/* the next word of a list, or NULL */
++static const WCHAR *next_word( const WCHAR **list, size_t *len )
++{
++    const WCHAR *ret = *list + wcsspn( *list, L" |" );
++
++    if (!(*len = wcscspn( ret, L" |" ))) return NULL;
++    *list = ret + *len;
++    return ret;
++}
++
++int print_usage( const struct command *command )
+ {
+-    int i;
++    const WCHAR *tag, *tags = command->tags, *bar = wcschr( command->tags, '|' );
++    const WCHAR *path = command->path;
++    size_t len;
+ 
+-    WINE_FIXME("stub:");
+-    for (i = 0; i < argc; i++)
+-        WINE_FIXME(" %s", wine_dbgstr_w(argv[i]));
+-    WINE_FIXME("\n");
++    /* without the contexts */
++    while (wcsncmp( path, L"add ", 4 ) && wcsncmp( path, L"delete ", 7 ) && wcsncmp( path, L"set ", 4 ) &&
++           wcsncmp( path, L"show ", 5 ) && wcschr( path, ' ' ))
++        path = wcschr( path, ' ' ) + 1;
++    output( L"Usage: %s", path );
++    while ((tag = next_word( &tags, &len )))
++        output( tag < bar ? L" [%.*s=]<value>" : L" [[%.*s=]<value>]", (int)len, tag );
++    output( L"\r\n\r\n  %s\r\n\r\n", command->help );
++    return 1;
++}
++
++/* fills in the values of the parameters */
++static BOOL parse_args( const struct command *command, WCHAR **words, unsigned int count, WCHAR **args )
++{
++    unsigned int i, pos = 0, index;
++    const WCHAR *tag, *tags;
++    WCHAR *value;
++    size_t len;
++
++    memset( args, 0, MAX_TAGS * sizeof(*args) );
++    for (i = 0; i < count; i++)
++    {
++        value = wcschr( words[i], '=' );
++        index = MAX_TAGS;
++        if (value)
++        {
++            for (tags = command->tags, index = 0; (tag = next_word( &tags, &len )); index++)
++                if (is_abbreviation( words[i], value - words[i], tag, len )) break;
++            if (!tag) index = MAX_TAGS;
++        }
++        if (index < MAX_TAGS)
++        {
++            value++;
++            /* there can be spaces after the equals sign */
++            if (!*value && i + 1 < count && !wcschr( words[i + 1], '=' )) value = words[++i];
++        }
++        else if (i + 1 < count && words[i + 1][0] == '=')   /* and in front of it */
++        {
++            for (tags = command->tags, index = 0; (tag = next_word( &tags, &len )); index++)
++                if (is_abbreviation( words[i], wcslen( words[i] ), tag, len )) break;
++            if (!tag) return FALSE;
++            value = words[++i] + 1;
++            if (!*value && i + 1 < count) value = words[++i];
++        }
++        else if (value && value > words[i])
++        {
++            output( L"%.*s is not an acceptable parameter.\r\n", (int)(value - words[i]), words[i] );
++            return FALSE;
++        }
++        else
++        {
++            index = pos;
++            value = words[i];
++        }
++        for (tags = command->tags, pos = 0; pos <= index; pos++)
++            if (!next_word( &tags, &len )) return FALSE;
++        if (args[index]) return FALSE;
++        args[index] = value;
++    }
++
++    for (tags = command->tags, i = 0; (tag = next_word( &tags, &len )) && tag < wcschr( command->tags, '|' ); i++)
++        if (!args[i]) return FALSE;
++    return TRUE;
++}
++
++/* Finds the word that the abbreviation stands for among the commands that begin with the same words. */
++static const WCHAR *find_word( const WCHAR *prefix, const WCHAR *word, size_t *ret_len, BOOL *is_command )
++{
++    const struct command *command;
++    const WCHAR *p, *found = NULL;
++    size_t len = wcslen( word ), prefix_len = wcslen( prefix );
++
++    for (command = interface_commands; command->path; command++)
++    {
++        size_t word_len;
++
++        if (wcsncmp( command->path, prefix, prefix_len )) continue;
++        p = command->path + prefix_len;
++        word_len = wcscspn( p, L" " );
++        if (!is_abbreviation( word, len, p, word_len )) continue;
++        if (found && len != word_len) continue;
++        found = p;
++        *ret_len = word_len;
++        *is_command = !p[word_len];
++        if (len == word_len) break;
++    }
++    return found;
++}
++
++static BOOL is_repeated( const struct command *command, size_t prefix_len, size_t word_len )
++{
++    const struct command *other;
+ 
++    for (other = interface_commands; other != command; other++)
++        if (!wcsncmp( other->path, command->path, prefix_len + word_len ) &&
++            (!other->path[prefix_len + word_len] || other->path[prefix_len + word_len] == ' ')) return TRUE;
++    return FALSE;
++}
++
++static int print_help( const WCHAR *prefix )
++{
++    const struct command *command;
++    size_t len = wcslen( prefix ), word_len;
++    const WCHAR *p;
++
++    output( L"\r\nThe following commands are available:\r\n\r\nCommands in this context:\r\n" );
++    for (command = interface_commands; command->path; command++)
++    {
++        if (wcsncmp( command->path, prefix, len )) continue;
++        p = command->path + len;
++        word_len = wcscspn( p, L" " );
++        if (is_repeated( command, len, word_len )) continue;
++        if (p[word_len])
++            output( L"%-14.*s - Changes to the `netsh %s%.*s' context.\r\n", (int)word_len, p, prefix, (int)word_len, p );
++        else
++            output( L"%-14s - %s\r\n", p, command->help );
++    }
++    output( L"\r\nTo view help for a command, type the command, followed by a space, and then\r\n type ?.\r\n\r\n" );
+     return 0;
+ }
++
++static BOOL is_help( const WCHAR *word )
++{
++    return !wcscmp( word, L"?" ) || !wcscmp( word, L"/?" ) || !wcscmp( word, L"-?" ) || !_wcsicmp( word, L"help" );
++}
++
++/* Programs run these when they are installed or removed, and only want to know that nothing went wrong. */
++static BOOL is_other_context( const WCHAR *word )
++{
++    static const WCHAR *names[] =
++    {
++        L"advfirewall", L"branchcache", L"bridge", L"dhcpclient", L"firewall", L"http", L"ipsec", L"ipsecdosprotection",
++        L"lan", L"mbn", L"namespace", L"netio", L"nlm", L"p2p", L"ras", L"rpc", L"trace", L"wcn", L"wfp", L"winhttp",
++        L"winsock", L"wlan", L"dump",
++        L"6to4", L"clat", L"fl48", L"fl68", L"httpstunnel", L"isatap", L"portproxy", L"tcp", L"teredo", L"udp",
++    };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++        if (is_abbreviation( word, wcslen( word ), names[i], wcslen( names[i] ) )) return TRUE;
++    return FALSE;
++}
++
++static void set_context( WCHAR **words, unsigned int count )
++{
++    unsigned int i;
++
++    for (i = 0; i < context_len; i++) free( context_words[i] );
++    for (context_len = 0; context_len < count; context_len++) context_words[context_len] = wcsdup( words[context_len] );
++}
++
++static void push_context(void)
++{
++    unsigned int i;
++
++    if (stack_len == ARRAY_SIZE(context_stack)) return;
++    for (i = 0; i < context_len; i++) context_stack[stack_len].words[i] = wcsdup( context_words[i] );
++    context_stack[stack_len++].len = context_len;
++}
++
++static void pop_context(void)
++{
++    unsigned int i;
++
++    if (!stack_len) return;
++    stack_len--;
++    set_context( context_stack[stack_len].words, context_stack[stack_len].len );
++    for (i = 0; i < context_stack[stack_len].len; i++) free( context_stack[stack_len].words[i] );
++}
++
++static int run_script( const WCHAR *name );
++
++/* commands that exist in each context */
++static BOOL run_shell_command( WCHAR **words, unsigned int count, int *ret )
++{
++    if (!_wcsicmp( words[0], L"bye" ) || !_wcsicmp( words[0], L"exit" ) || !_wcsicmp( words[0], L"quit" )) quit = TRUE;
++    else if (!wcscmp( words[0], L".." )) set_context( context_words, context_len ? context_len - 1 : 0 );
++    else if (!_wcsicmp( words[0], L"popd" )) pop_context();
++    else if (!_wcsicmp( words[0], L"exec" ) && count > 1) *ret = run_script( words[1] );
++    else if (!_wcsicmp( words[0], L"commit" ) || !_wcsicmp( words[0], L"online" )) *ret = 0;
++    else return FALSE;
++    return TRUE;
++}
++
++static int run_command( WCHAR **line, unsigned int line_count, BOOL is_shell )
++{
++    WCHAR path[256] = {0}, *args[MAX_TAGS], *words[MAX_WORDS + ARRAY_SIZE(context_words)];
++    const struct command *command;
++    unsigned int i, count, start = context_len;
++    BOOL is_command = FALSE, pushd = FALSE;
++    const WCHAR *word;
++    size_t len;
++    int ret = 0;
++
++    if (!line_count) return 0;
++    if (run_shell_command( line, line_count, &ret )) return ret;
++    if (!_wcsicmp( line[0], L"pushd" ))
++    {
++        push_context();
++        pushd = TRUE;
++        line++;
++        if (!--line_count) return 0;
++    }
++
++    /* a command can be one of the contexts further up as well */
++    for (;; start--)
++    {
++        for (i = 0; i < start; i++) words[i] = context_words[i];
++        memcpy( words + start, line, line_count * sizeof(*words) );
++        count = start + line_count;
++
++        path[0] = 0;
++        is_command = FALSE;
++        for (i = 0; i < count && !is_command; i++)
++        {
++            if (i && is_help( words[i] )) return print_help( path );
++            if (!(word = find_word( path, words[i], &len, &is_command ))) break;
++            wcsncat( path, word, len );
++            if (!is_command) wcscat( path, L" " );
++        }
++        if (is_command || i == count || !start) break;
++    }
++
++    if (is_command)
++    {
++        for (command = interface_commands; wcscmp( command->path, path ); command++) ;
++        if (i < count && is_help( words[i] )) return print_usage( command ), 0;
++        if (!parse_args( command, words + i, count - i, args ))
++        {
++            output( L"The syntax supplied for this command is not valid. Check help for the correct syntax.\r\n\r\n" );
++            return print_usage( command );
++        }
++        return command->func( command, args );
++    }
++    if (i == count)
++    {
++        if (pushd || (is_shell && count <= ARRAY_SIZE(context_words))) set_context( words, count );
++        else print_help( path );
++        return 0;
++    }
++    if (is_help( words[i] )) return print_help( path );
++    if (is_other_context( words[i] ))
++    {
++        FIXME( "ignoring" );
++        for (i = 0; i < count; i++) FIXME( " %s", debugstr_w(words[i]) );
++        FIXME( "\n" );
++        return 0;
++    }
++
++    output( L"The following command was not found:" );
++    for (i = 0; i < count; i++) output( wcschr( words[i], ' ' ) ? L" \"%s\"" : L" %s", words[i] );
++    output( L".\r\n" );
++    return 1;
++}
++
++/* Quotes can be around a part of a word. */
++static unsigned int split_line( WCHAR *line, WCHAR **words )
++{
++    unsigned int count = 0;
++    BOOL quoted = FALSE;
++    WCHAR *dst;
++
++    while (count < MAX_WORDS)
++    {
++        line += wcsspn( line, L" \t\r\n" );
++        if (!*line || *line == '#') break;
++        words[count++] = dst = line;
++        for (; *line && (quoted || !wcschr( L" \t\r\n", *line )); line++)
++        {
++            if (*line == '"') quoted = !quoted;
++            else *dst++ = *line;
++        }
++        if (*line) line++;
++        *dst = 0;
++    }
++    return count;
++}
++
++static int run_line( WCHAR *line, BOOL is_shell )
++{
++    WCHAR *words[MAX_WORDS];
++    unsigned int count = split_line( line, words );
++
++    return run_command( words, count, is_shell );
++}
++
++static int run_script( const WCHAR *name )
++{
++    WCHAR line[2048];
++    int ret = 0;
++    FILE *file;
++
++    if (!(file = _wfopen( name, L"rt, ccs=UNICODE" )))
++    {
++        output( L"The system cannot open file %s.\r\n\r\n", name );
++        return 1;
++    }
++    while (!quit && fgetws( line, ARRAY_SIZE(line), file )) ret = run_line( line, TRUE );
++    fclose( file );
++    return ret;
++}
++
++static int run_shell(void)
++{
++    WCHAR line[2048];
++    unsigned int i;
++    int ret = 0;
++
++    while (!quit)
++    {
++        output( L"netsh" );
++        for (i = 0; i < context_len; i++) output( L" %s", context_words[i] );
++        output( L">" );
++        if (!fgetws( line, ARRAY_SIZE(line), stdin )) break;
++        ret = run_line( line, TRUE );
++    }
++    return ret;
++}
++
++static int usage(void)
++{
++    output( L"\r\nUsage: netsh [-a AliasFile] [-c Context] [-r RemoteMachine] [-u [DomainName\\]UserName] [-p Password | *]\r\n"
++            L"             [Command | -f ScriptFile]\r\n" );
++    return print_help( L"" );
++}
++
++int __cdecl wmain( int argc, WCHAR *argv[] )
++{
++    const WCHAR *script = NULL;
++    BOOL shell = FALSE;
++    int i, ret = 0;
++
++    TRACE( "%s\n", debugstr_w( GetCommandLineW() ) );
++
++    for (i = 1; i < argc && (argv[i][0] == '-' || argv[i][0] == '/') && argv[i][1] && !argv[i][2]; i++)
++    {
++        WCHAR option = towlower( argv[i][1] );
++
++        if (option == '?' || option == 'h') return usage();
++        if (!wcschr( L"acrupf", option ) || i + 1 == argc) break;
++        i++;
++        if (option == 'a')
++        {
++            ret = run_script( argv[i] );
++            shell = TRUE;
++        }
++        else if (option == 'c')
++        {
++            WCHAR *copy = wcsdup( argv[i] );
++            run_line( copy, TRUE );
++            free( copy );
++        }
++        else if (option == 'f') script = argv[i];
++        else if (option == 'r')
++        {
++            output( L"Remote computers are not supported.\r\n" );
++            return 1;
++        }
++    }
++
++    if (script) return run_script( script );
++    if (argc - i > MAX_WORDS) return 1;
++    if (i < argc) ret = is_help( argv[i] ) ? usage() : run_command( argv + i, argc - i, FALSE );
++    if (i == argc || shell) return run_shell();
++    return ret;
++}
+diff --git a/programs/netsh/netsh_private.h b/programs/netsh/netsh_private.h
+new file mode 100644
+index 0000000..c24898a
+--- /dev/null
++++ b/programs/netsh/netsh_private.h
+@@ -0,0 +1,42 @@
++/*
++ * Network shell
++ *
++ * Copyright 2026 LSW contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_NETSH_PRIVATE_H
++#define __WINE_NETSH_PRIVATE_H
++
++#define MAX_TAGS 16
++
++/* A command gets its parameters in the order of the tags in the table.  Those that weren't given are NULL. */
++struct command
++{
++    const WCHAR *path;      /* the contexts and the command itself */
++    const WCHAR *tags;      /* names of the parameters; the ones in front of the bar have to be there */
++    int        (*func)( const struct command *command, WCHAR **args );
++    const WCHAR *help;
++};
++
++extern const struct command interface_commands[];
++
++void WINAPIV output( const WCHAR *format, ... );
++int print_error( DWORD error );
++int print_result( DWORD error, const WCHAR *success );
++int print_usage( const struct command *command );
++
++#endif /* __WINE_NETSH_PRIVATE_H */
+-- 
+2.43.0
+

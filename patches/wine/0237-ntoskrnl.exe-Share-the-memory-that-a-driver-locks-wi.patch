@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Sun, 27 Dec 2026 16:42:56 +0000
+Subject: [PATCH] ntoskrnl.exe: Share the memory that a driver locks with the
+ program that it belongs to.
+
+For large buffers the pages of the program are replaced with those of a section, so that both
+sides see at once what the other one writes. Drivers with rings in shared memory need that,
+such as wintun's.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/virtual.c  |  63 +++++++++++++++++++-
+ dlls/ntoskrnl.exe/memory.c | 116 ++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 175 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 1764767..fc7a9cb 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -270,6 +270,7 @@ struct file_view
+ #define VPROT_PLACEHOLDER      0x0400
+ #define VPROT_FREE_PLACEHOLDER 0x0800
+ #define VPROT_NATIVE           0x1000
++#define VPROT_SHARED_PAGES     0x2000  /* private memory that is shared with a driver, see share_pages() */
+ 
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+@@ -5015,7 +5016,10 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+         /* ignore fault if page is writable now */
+         if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
+         {
+-            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
++            struct file_view *view;
++
++            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ) ||
++                ((view = find_view( page, 0 )) && (view->protect & VPROT_SHARED_PAGES)))
+                 ret = STATUS_SUCCESS;
+         }
+     }
+@@ -6801,6 +6805,56 @@ NTSTATUS WINAPI NtUnlockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size
+ }
+ 
+ 
++/***********************************************************************
++ *             share_pages
++ *
++ * Replace private memory with the pages of a section, which get its contents.
++ * Threads that write to it at the same time have to wait in virtual_handle_fault().
++ */
++static NTSTATUS share_pages( HANDLE section, char *base, SIZE_T size, off_t offset )
++{
++    static const BYTE mask = VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_WRITECOPY | VPROT_GUARD |
++                             VPROT_COMMITTED | VPROT_WRITEWATCH;
++    struct file_view *view;
++    unsigned int status;
++    int fd, needs_close;
++    sigset_t sigset;
++    SIZE_T pos;
++    BYTE vprot;
++
++    if (!size || (((UINT_PTR)base | size | offset) & host_page_mask)) return STATUS_INVALID_PARAMETER;
++    if ((status = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL ))) return status;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!(view = find_view( base, size )) || !is_view_valloc( view ) || is_write_watch_range( base, size ) ||
++        (view->protect & (VPROT_SYSTEM | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER | VPROT_NATIVE | VPROT_WRITEWATCH)))
++        status = STATUS_NOT_SUPPORTED;
++    else if (get_vprot_range_size( base, size, mask, &vprot ) != size ||
++             (vprot & mask) != (VPROT_READ | VPROT_WRITE | VPROT_COMMITTED))
++        status = STATUS_NOT_SUPPORTED;
++    else if (mprotect( base, size, PROT_READ ))
++        status = STATUS_NOT_SUPPORTED;
++    else
++    {
++        view->protect |= VPROT_SHARED_PAGES;
++        for (pos = 0; pos < size && !status; )
++        {
++            ssize_t ret = pwrite( fd, base + pos, size - pos, offset + pos );
++
++            if (ret > 0) pos += ret;
++            else if (ret != -1 || errno != EINTR) status = STATUS_NO_MEMORY;
++        }
++        if (!status && mmap( base, size, get_unix_prot( vprot ), MAP_FIXED | MAP_SHARED, fd, offset ) != base)
++            status = STATUS_NO_MEMORY;
++        if (status) mprotect_range( base, size, 0, 0 );
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (needs_close) close( fd );
++    TRACE( "%p-%p status %#x\n", base, base + size, status );
++    return status;
++}
++
++
+ /***********************************************************************
+  *             NtMapViewOfSection   (NTDLL.@)
+  *             ZwMapViewOfSection   (NTDLL.@)
+@@ -6818,6 +6872,12 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_p
+     TRACE("handle=%p process=%p addr=%p off=%s size=0x%lx alloc_type=0x%x access=0x%x\n",
+           handle, process, *addr_ptr, wine_dbgstr_longlong(offset.QuadPart), *size_ptr, alloc_type, protect );
+ 
++    if (alloc_type == MEM_WINE_SHARE_PAGES)
++    {
++        if (process == NtCurrentProcess()) return share_pages( handle, *addr_ptr, *size_ptr, offset.QuadPart );
++        goto other_process;
++    }
++
+     /* Check parameters */
+     if (zero_bits > 21 && zero_bits < 32)
+         return STATUS_INVALID_PARAMETER_4;
+@@ -6853,6 +6913,7 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_p
+         union apc_call call;
+         union apc_result result;
+ 
++other_process:
+         memset( &call, 0, sizeof(call) );
+ 
+         call.map_view.type         = APC_MAP_VIEW;
+diff --git a/dlls/ntoskrnl.exe/memory.c b/dlls/ntoskrnl.exe/memory.c
+index 4e130cd..df8a0b7 100644
+--- a/dlls/ntoskrnl.exe/memory.c
++++ b/dlls/ntoskrnl.exe/memory.c
+@@ -57,10 +57,27 @@ static int compare_section_alloc( const void *key, const struct wine_rb_entry *e
+ 
+ static struct wine_rb_tree section_allocs = { compare_section_alloc };
+ 
++/* Larger buffers of a program that a driver maps are really shared.  This is about all of the memory around
++ * them with the same properties, as programs like to put several buffers next to each other. */
++#define MIN_SHARED_SIZE 0x10000
++
++struct shared_region
++{
++    struct list entry;
++    LONG        ref;
++    PEPROCESS   process;
++    char       *user;      /* address in the process */
++    char       *kernel;    /* and in this one */
++    SIZE_T      size;
++};
++
++static struct list shared_regions = LIST_INIT( shared_regions );
++
+ /* pages that a driver has locked and mapped */
+ struct locked_mapping
+ {
+     struct list entry;
++    struct shared_region *region;
+     MDL        *mdl;
+     PEPROCESS   process;   /* the process that has the memory, or gets it */
+     char       *user;      /* address there */
+@@ -729,12 +746,97 @@ void sync_locked_mappings(void)
+     LeaveCriticalSection( &memory_cs );
+ }
+ 
++/* The caller holds the critical section, and the program doesn't know about any of this. */
++static struct shared_region *share_user_pages( HANDLE process, PEPROCESS object, char *user, SIZE_T size )
++{
++    MEMORY_BASIC_INFORMATION info;
++    struct shared_region *region;
++    LARGE_INTEGER section_size;
++    NTSTATUS status;
++    HANDLE section;
++    SIZE_T len;
++    void *addr;
++
++    LIST_FOR_EACH_ENTRY( region, &shared_regions, struct shared_region, entry )
++    {
++        if (region->process != object || user < region->user || user + size > region->user + region->size) continue;
++        region->ref++;
++        return region;
++    }
++
++    if (size < MIN_SHARED_SIZE) return NULL;
++    if (NtQueryVirtualMemory( process, user, MemoryBasicInformation, &info, sizeof(info), &len )) return NULL;
++    if (info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || info.Protect != PAGE_READWRITE) return NULL;
++    /* the information is about what follows the address */
++    if (user != info.AllocationBase && info.AllocationProtect == PAGE_READWRITE &&
++        NtQueryVirtualMemory( process, info.AllocationBase, MemoryBasicInformation, &info, sizeof(info), &len )) return NULL;
++    if (user < (char *)info.BaseAddress || user + size > (char *)info.BaseAddress + info.RegionSize)
++    {
++        if (NtQueryVirtualMemory( process, user, MemoryBasicInformation, &info, sizeof(info), &len )) return NULL;
++        if (size > info.RegionSize) return NULL;
++    }
++
++    /* a small part of something big */
++    if (info.RegionSize / 4 > size + 0x100000)
++    {
++        info.BaseAddress = user;
++        info.RegionSize = size;
++    }
++    /* pages can only be shared once */
++    LIST_FOR_EACH_ENTRY( region, &shared_regions, struct shared_region, entry )
++        if (region->process == object && region->user < (char *)info.BaseAddress + info.RegionSize &&
++            region->user + region->size > (char *)info.BaseAddress) return NULL;
++
++    if (!(region = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*region) ))) return NULL;
++    region->ref     = 1;
++    region->process = object;
++    region->user    = info.BaseAddress;
++    region->size    = info.RegionSize;
++    section_size.QuadPart = region->size;
++    if (!(status = NtCreateSection( &section, SECTION_ALL_ACCESS, NULL, &section_size, PAGE_READWRITE, SEC_COMMIT, 0 )))
++    {
++        len = 0;
++        status = NtMapViewOfSection( section, GetCurrentProcess(), (void **)&region->kernel, 0, 0, NULL, &len,
++                                     ViewUnmap, 0, PAGE_READWRITE );
++        if (!status)
++        {
++            addr = region->user;
++            len = region->size;
++            if ((status = NtMapViewOfSection( section, process, &addr, 0, 0, NULL, &len, ViewUnmap,
++                                              MEM_WINE_SHARE_PAGES, PAGE_READWRITE )))
++                NtUnmapViewOfSection( GetCurrentProcess(), region->kernel );
++        }
++        NtClose( section );
++    }
++    TRACE( "process %p, %p-%p at %p, status %#lx\n", object, region->user, region->user + region->size,
++           region->kernel, status );
++    if (status)
++    {
++        HeapFree( GetProcessHeap(), 0, region );
++        return NULL;
++    }
++    ObReferenceObject( object );
++    list_add_head( &shared_regions, &region->entry );
++    return region;
++}
++
++/* The program keeps the memory. */
++static void release_shared_region( struct shared_region *region )
++{
++    if (--region->ref) return;
++    list_remove( &region->entry );
++    NtUnmapViewOfSection( GetCurrentProcess(), region->kernel );
++    ObDereferenceObject( region->process );
++    HeapFree( GetProcessHeap(), 0, region );
++}
++
+ static void free_mapping( struct locked_mapping *map )
+ {
+     HANDLE process;
+ 
+     list_remove( &map->entry );
+-    if (map->kernel)
++    if (map->region) release_shared_region( map->region );
++    else if (map->kernel)
+     {
+         sync_mapping( map, FALSE );
+         VirtualFree( map->kernel, 0, MEM_RELEASE );
+@@ -781,9 +883,17 @@ static void *map_user_pages( MDL *mdl )
+     NTSTATUS status = STATUS_NO_MEMORY;
+     HANDLE process;
+ 
+-    if (!(process = open_kernel_object( mdl->Process, PROCESS_VM_READ ))) return NULL;
++    if (!(process = open_kernel_object( mdl->Process, PROCESS_VM_READ | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION )))
++        return NULL;
+     flush_user_space();
+-    if ((map = add_mapping( mdl, mdl->Process )))
++    if ((map = add_mapping( mdl, mdl->Process )) &&
++        (map->region = share_user_pages( process, mdl->Process, mdl->StartVa, size )))
++    {
++        map->user   = mdl->StartVa;
++        map->size   = size;
++        map->kernel = map->region->kernel + (map->user - map->region->user);
++    }
++    else if (map)
+     {
+         map->user     = mdl->StartVa;
+         map->size     = size;
+-- 
+2.43.0
+

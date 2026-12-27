@@ -12,6 +12,7 @@
 #include <winsvc.h>
 #include <sddl.h>
 #include <winternl.h>
+#include <psapi.h>
 #include "testdrv.h"
 
 NTSTATUS NTAPI NtLoadDriver(UNICODE_STRING *);
@@ -385,9 +386,81 @@ static void test_protection(void)
 	CloseHandle(pi.hProcess);
 }
 
+struct module {
+	HANDLE section;
+	void *mapped_base, *base;
+	ULONG size, flags;
+	WORD load_order, init_order, load_count, name_offset;
+	char name[256];
+};
+
+#define INFO_LENGTH_MISMATCH	((NTSTATUS)0xc0000004)
+
+struct modules {
+	ULONG count;
+	struct module module[1];
+};
+
+static BOOL find_module(const char *name, struct module *ret, char *first)
+{
+	struct modules *modules = NULL;
+	ULONG i, size = 0;
+	BOOL found = FALSE;
+
+	while (NtQuerySystemInformation(11 /* SystemModuleInformation */, modules, size, &size) == INFO_LENGTH_MISMATCH)
+		modules = realloc(modules, size);
+	if (!modules)
+		return FALSE;
+	strcpy(first, modules->module[0].name);
+	for (i = 0; i < modules->count && !found; i++) {
+		*ret = modules->module[i];
+		found = !_stricmp(ret->name + ret->name_offset, name);
+	}
+	free(modules);
+	return found;
+}
+
+/* what programs see of the drivers that are loaded */
+static void test_module_list(void)
+{
+	char name[MAX_PATH], first[256], path[MAX_PATH + 20];
+	struct module module;
+	void *list[512];
+	DWORD needed = 0, i;
+	HANDLE file;
+
+	strcpy(name, strrchr(driver_path, '\\') + 1);
+	CHECK(find_module(name, &module, first), "%s isn't in the list", name);
+	CHECK(!strcmp(first, "\\SystemRoot\\system32\\ntoskrnl.exe"), "%s", first);
+	CHECK(module.size > 0x1000 && module.size < 0x1000000, "%#lx", module.size);
+	sprintf(path, "\\??\\%s", driver_path);
+	CHECK(!_stricmp(module.name, path), "%s instead of %s", module.name, path);
+	CHECK(!find_module("no such.sys", &module, first));
+
+	/* as programs open the files */
+	CHECK(find_module("ntoskrnl.exe", &module, first));
+	sprintf(path, "\\\\?\\GLOBALROOT%s", module.name);
+	file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(file != INVALID_HANDLE_VALUE, "%s", path);
+	CloseHandle(file);
+
+	CHECK(EnumDeviceDrivers(list, sizeof(list), &needed) && needed > 2 * sizeof(void *), "%lu", needed);
+	if (sizeof(void *) == 4)	/* Windows doesn't tell them the addresses */
+		return;
+	for (i = 0; i < needed / sizeof(void *); i++) {
+		CHECK((LONG_PTR)list[i] < 0 || i < 2, "%lu: %p", i, list[i]);
+		CHECK(GetDeviceDriverBaseNameA(list[i], path, sizeof(path)), "%lu", i);
+		if (!_stricmp(path, name))
+			break;
+	}
+	CHECK(i < needed / sizeof(void *), "%s isn't there", name);
+}
+
 static void test_unload(void)
 {
 	SERVICE_STATUS status = { 0 };
+	struct module module;
+	char first[256];
 	int i;
 
 	CloseHandle(dev);
@@ -399,6 +472,7 @@ static void test_unload(void)
 	CHECK(DeleteService(service));
 	CloseServiceHandle(service);
 	CHECK(CreateFileA("\\\\.\\LswTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE);
+	CHECK(!find_module(strrchr(driver_path, '\\') + 1, &module, first), "still in the list");
 }
 
 #define LOAD_KEY "System\\CurrentControlSet\\Services\\lswload"
@@ -784,6 +858,7 @@ int main(int argc, char **argv)
 		RUN(test_notifications);
 		RUN(test_protection);
 		RUN(test_load_twice);
+		RUN(test_module_list);
 		RUN(test_unload);
 		RUN(test_load);
 		RUN(test_dependencies);

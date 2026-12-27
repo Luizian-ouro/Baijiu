@@ -6,14 +6,7 @@
  *
  * With "keep" as an argument, it stays there as a network that answers.
  */
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <ws2ipdef.h>
-#include <iphlpapi.h>
-#include <netioapi.h>
-#include <winioctl.h>
-#include <icmpapi.h>
-#include "wintest.h"
+#include "network.h"
 
 #define TAP_CODE(n) CTL_CODE(FILE_DEVICE_UNKNOWN, n, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define TAP_GET_MAC		TAP_CODE(1)
@@ -33,7 +26,6 @@
 static HANDLE tap;
 static GUID guid;
 static char guid_str[64];
-static NET_LUID luid;
 static NET_IFINDEX if_index;
 static LONG arp_count, echo_count, stop;
 
@@ -89,17 +81,6 @@ static BOOL tap_transfer(BOOL write, BYTE *data, DWORD *size)
 	return ret;
 }
 
-static void swap_bytes(BYTE *a, BYTE *b, UINT count)
-{
-	BYTE tmp;
-
-	while (count--) {
-		tmp = a[count];
-		a[count] = b[count];
-		b[count] = tmp;
-	}
-}
-
 /* the network: every address is there, and sends back what it gets */
 static DWORD WINAPI network_thread(void *arg)
 {
@@ -144,37 +125,6 @@ static DWORD WINAPI network_thread(void *arg)
 	return 0;
 }
 
-static void set_address(SOCKADDR_INET *addr, const char *str)
-{
-	memset(addr, 0, sizeof(*addr));
-	addr->si_family = AF_INET;
-	addr->Ipv4.sin_addr.s_addr = inet_addr(str);
-}
-
-/* the prefix length, or 0 if the adapter doesn't have it */
-static UINT get_address(const char *str, UINT ms)
-{
-	MIB_UNICASTIPADDRESS_TABLE *table;
-	double end = seconds() + ms / 1000.0;
-	SOCKADDR_INET addr;
-	UINT len = 0;
-	ULONG i;
-
-	set_address(&addr, str);
-	for (;;) {
-		if (GetUnicastIpAddressTable(AF_INET, &table))
-			return 0;
-		for (i = 0; i < table->NumEntries; i++)
-			if (table->Table[i].InterfaceLuid.Value == luid.Value &&
-			    table->Table[i].Address.Ipv4.sin_addr.s_addr == addr.Ipv4.sin_addr.s_addr)
-				len = table->Table[i].OnLinkPrefixLength;
-		FreeMibTable(table);
-		if (len || seconds() > end)
-			return len;
-		Sleep(50);
-	}
-}
-
 static BOOL find_route(const char *dest, UINT len, MIB_IPFORWARD_ROW2 *ret)
 {
 	MIB_IPFORWARD_TABLE2 *table;
@@ -194,37 +144,6 @@ static BOOL find_route(const char *dest, UINT len, MIB_IPFORWARD_ROW2 *ret)
 	}
 	FreeMibTable(table);
 	return found;
-}
-
-/* Sends datagrams, returns how many came back.  The address that they came from goes to own. */
-static int echo(const char *str, int count, int size, char *own)
-{
-	SOCKADDR_IN addr = { .sin_family = AF_INET, .sin_port = htons(7), .sin_addr.s_addr = inet_addr(str) }, name;
-	SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
-	char data[2000], reply[2000];
-	int i, j, good = 0, len = sizeof(name);
-	DWORD timeout = 3000;
-
-	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char *)&timeout, sizeof(timeout));
-	if (connect(sock, (struct sockaddr *)&addr, sizeof(addr))) {
-		closesocket(sock);
-		return -1;
-	}
-	getsockname(sock, (struct sockaddr *)&name, &len);
-	if (own)
-		strcpy(own, inet_ntoa(name.sin_addr));
-	for (i = 0; i < count; i++) {
-		for (j = 0; j < size; j++)
-			data[j] = i + j;
-		if (send(sock, data, size, 0) != size)
-			break;
-		if (recv(sock, reply, sizeof(reply), 0) != size)
-			break;
-		if (!memcmp(data, reply, size))
-			good++;
-	}
-	closesocket(sock);
-	return good;
 }
 
 static LONG changes[3][4];
@@ -533,6 +452,143 @@ static void test_release(void)
 	CHECK(echo(PEER, 1, 100, NULL) == 1);
 }
 
+/* runs a program and returns what it printed */
+static DWORD command(char *output, DWORD size, const char *format, ...)
+{
+	SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+	STARTUPINFOA si = { sizeof(si) };
+	PROCESS_INFORMATION pi;
+	HANDLE read, write;
+	DWORD ret = ~0u, len, pos = 0;
+	char line[512];
+	va_list args;
+
+	va_start(args, format);
+	vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	output[0] = 0;
+	if (!CreatePipe(&read, &write, &sa, 0))
+		return ret;
+	SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+	si.dwFlags = STARTF_USESTDHANDLES;
+	si.hStdOutput = si.hStdError = write;
+	if (!CreateProcessA(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+		CloseHandle(write);
+		CloseHandle(read);
+		return ret;
+	}
+	CloseHandle(write);
+	while (pos < size - 1 && ReadFile(read, output + pos, size - 1 - pos, &len, NULL) && len)
+		pos += len;
+	output[pos] = 0;
+	CloseHandle(read);
+	WaitForSingleObject(pi.hProcess, 60000);
+	GetExitCodeProcess(pi.hProcess, &ret);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	return ret;
+}
+
+#define RUN_OK(...) do { \
+	DWORD code = command(out, sizeof(out), __VA_ARGS__); \
+	CHECK(!code, "%lu %s", code, out); \
+} while (0)
+
+static BOOL has_dns_server(const char *addr)
+{
+	char value[128] = "", path[160];
+	DWORD size = sizeof(value);
+
+	sprintf(path, "System\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\%s", guid_str);
+	RegGetValueA(HKEY_LOCAL_MACHINE, path, "NameServer", RRF_RT_REG_SZ, NULL, value, &size);
+	return *addr ? !strcmp(value, addr) : !value[0];
+}
+
+/* the commands that VPN programs and their scripts use */
+static void test_commands(void)
+{
+	static char out[16384];
+	char name[256], own[32] = "";
+	MIB_IPFORWARD_ROW2 row;
+	MIB_IPINTERFACE_ROW iface;
+	WCHAR alias[256];
+	DWORD ret;
+
+	CHECK(!ConvertInterfaceLuidToAlias(&luid, alias, 256));
+	WideCharToMultiByte(CP_ACP, 0, alias, -1, name, sizeof(name), NULL, NULL);
+
+	RUN_OK("netsh interface ip set address name=\"%s\" static 10.213.7.5 255.255.255.0 none", name);
+	CHECK(get_address("10.213.7.5", 0) == 24 && !get_address(OWN, 0));
+	CHECK(echo("10.213.7.1", 1, 1000, own) == 1);
+	CHECK(!strcmp(own, "10.213.7.5"), "%s", own);
+	RUN_OK("netsh.exe int ipv4 add address %lu 10.213.8.5/28", if_index);
+	CHECK(get_address("10.213.8.5", 0) == 28);
+	ret = command(out, sizeof(out), "netsh interface ip add address \"%s\" 10.213.8.5 255.255.255.240", name);
+	CHECK(ret == 1, "%lu %s", ret, out);
+	RUN_OK("netsh interface ip show config name=\"%s\"", name);
+	CHECK(strstr(out, "10.213.8.5") && strstr(out, "10.213.7.0/24 (mask 255.255.255.0)"), "%s", out);
+	RUN_OK("netsh interface ip delete address \"%s\" 10.213.8.5", name);
+	CHECK(!get_address("10.213.8.5", 0) && get_address("10.213.7.5", 0));
+
+	RUN_OK("netsh interface ip set dns \"%s\" static 10.213.7.1 register=none validate=no", name);
+	RUN_OK("netsh interface ip add dnsservers name=%lu address=10.213.7.2 validate=no", if_index);
+	CHECK(has_dns_server("10.213.7.1,10.213.7.2"));
+	RUN_OK("netsh interface ip delete dns \"%s\" all", name);
+	CHECK(has_dns_server(""));
+
+	RUN_OK("netsh interface ipv4 set subinterface \"%s\" mtu=1380 store=active", name);
+	RUN_OK("netsh interface ipv4 set interface \"%s\" metric=7", name);
+	InitializeIpInterfaceEntry(&iface);
+	iface.Family = AF_INET;
+	iface.InterfaceLuid = luid;
+	CHECK(!GetIpInterfaceEntry(&iface));
+	CHECK(iface.NlMtu == 1380 && iface.Metric == 7, "%lu %lu", iface.NlMtu, iface.Metric);
+	RUN_OK("netsh interface ipv4 set interface \"%s\" metric=automatic", name);
+	RUN_OK("netsh interface ipv4 set subinterface \"%s\" mtu=1500 store=active", name);
+
+	RUN_OK("netsh interface ipv4 add route 198.51.100.0/24 \"%s\" 10.213.7.1 metric=12 store=active", name);
+	CHECK(find_route("198.51.100.0", 24, &row));
+	CHECK(row.InterfaceIndex == if_index && row.Metric == 12, "%lu %lu", row.InterfaceIndex, row.Metric);
+	CHECK(echo(BEHIND, 1, 1000, NULL) == 1);
+	RUN_OK("route print 198.51.*");
+	CHECK(strstr(out, "255.255.255.0       10.213.7.1       10.213.7.5") != NULL, "%s", out);
+	RUN_OK("netsh interface ipv4 delete route 198.51.100.0/24 \"%s\"", name);
+	CHECK(!find_route("198.51.100.0", 24, &row));
+
+	RUN_OK("route.exe -p ADD 198.51.100.0 MASK 255.255.255.0 10.213.7.1 METRIC 3 IF %lu", if_index);
+	CHECK(find_route("198.51.100.0", 24, &row));
+	CHECK(row.Metric == 3, "%lu", row.Metric);
+	/* it goes with the address and comes back with it */
+	RUN_OK("netsh interface ip set address \"%s\" static 10.213.8.5 255.255.255.0", name);
+	CHECK(!find_route("198.51.100.0", 24, &row));
+	RUN_OK("netsh interface ip set address \"%s\" static 10.213.7.5 255.255.255.0", name);
+	CHECK(find_route("198.51.100.0", 24, &row));
+	CHECK(row.Metric == 3, "%lu", row.Metric);
+	RUN_OK("route delete 198.51.100.0 mask 255.255.255.0 10.213.7.1");
+	CHECK(!find_route("198.51.100.0", 24, &row));
+	ret = command(out, sizeof(out), "route delete 198.51.100.0");
+	CHECK(ret == 1 && strstr(out, "not found"), "%lu %s", ret, out);
+
+	RUN_OK("arp -s 10.213.7.9 02-11-22-33-44-55");
+	RUN_OK("arp -a 10.213.7.9");
+	CHECK(strstr(out, "02-11-22-33-44-55     static") != NULL, "%s", out);
+	RUN_OK("arp -d 10.213.7.9");
+
+	RUN_OK("netsh interface set interface name=\"%s\" newname=\"LSW test\"", name);
+	RUN_OK("netsh interface show interface");
+	CHECK(strstr(out, "LSW test") != NULL, "%s", out);
+	RUN_OK("netsh interface set interface name=\"LSW test\" newname=\"%s\"", name);
+
+	RUN_OK("netsh interface ip set address \"%s\" dhcp", name);
+	CHECK(get_address(OWN, 20000) == 24);
+	CHECK(!get_address("10.213.7.5", 0));
+	RUN_OK("ipconfig /release \"%s\"", name);
+	CHECK(!get_address(OWN, 0));
+	RUN_OK("ipconfig /renew \"%s\"", name);
+	CHECK(get_address(OWN, 0) == 24);
+	RUN_OK("ipconfig /flushdns");
+}
+
 /* an address that is given up when there is no connection */
 static void test_disconnect(void)
 {
@@ -585,6 +641,7 @@ int main(int argc, char **argv)
 	RUN(test_interface);
 	RUN(test_neighbour);
 	RUN(test_release);
+	RUN(test_commands);
 	RUN(test_disconnect);
 	stop = 1;
 	CancelIoEx(tap, NULL);

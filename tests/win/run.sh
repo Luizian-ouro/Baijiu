@@ -44,7 +44,10 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty driver objsec registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+# A prefix of another version is updated by the first program, which takes minutes under emulation.
+timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
+
+tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty firewall driver swdevice objsec registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
