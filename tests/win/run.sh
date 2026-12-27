@@ -44,7 +44,7 @@ check() {	# name expected-status expected-output command...
 	[ "$VERBOSE" ] && echo "$out" | sed 's/^/     /'
 }
 
-tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api unixsock conpty driver registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp}
+tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api unixsock conpty driver registry wdf filter hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -94,10 +94,23 @@ for t in $tests; do
 		check "filter32 with a 64-bit driver" 0 "0 failures" "$bin/filter32.exe" 64
 		check "filter64 with a 32-bit driver" 0 "0 failures" "$bin/filter64.exe" 32
 		;;
+	usb)
+		# with devices that a program plugs in over USB/IP
+		modprobe -q vhci-hcd || { echo "SKIP usb, no vhci-hcd"; continue; }
+		# Linux tells programs about new devices through udev
+		"$top/build/tools/lsw" kill
+		if ! udevadm control --ping 2>/dev/null; then
+			mkdir -p /run/udev
+			/lib/systemd/systemd-udevd --daemon --resolve-names=never || { echo "SKIP usb, no udevd"; continue; }
+		fi
+		for a in 64 32; do
+			LSW_USB_DEVICE=$top/build/tests/usb_device check usb$a 0 "0 failures" "$bin/usb$a.exe"
+		done
+		;;
 	d2stroke)
 		# slow in an emulated machine
 		for a in 64 32; do
-			TIMEOUT=${TIMEOUT:-1500} check $t$a 0 "0 failures" "$bin/$t$a.exe"
+			FUZZ=${FUZZ:-30} TIMEOUT=${TIMEOUT:-1500} check $t$a 0 "0 failures" "$bin/$t$a.exe"
 		done
 		;;
 	*)

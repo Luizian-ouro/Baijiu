@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys)
@@ -60,6 +60,7 @@ fonts_LIBS = -ldwrite -lgdi32 -ladvapi32
 buffer_LIBS = -luxtheme -lgdi32
 dwm_LIBS = -ldwmapi -lgdi32
 wic_LIBS = -lwindowscodecs
+usb_LIBS = -lsetupapi -lcfgmgr32 -lwinusb
 
 all: $(TARGETS)
 
@@ -132,6 +133,7 @@ $(WDFDRIVERS:%=$(O)/%64.sys): $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
 
 $(foreach a,32 64,$(O)/d3d8$(a).exe $(O)/d3d9$(a).exe): d3dtest.h
 $(O)/d3d1132.exe $(O)/d3d1164.exe: linklib.h
+$(O)/usb32.exe $(O)/usb64.exe: ../usb/device.h
 $(foreach a,32 64,$(O)/wdf$(a).exe $(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): testwdf.h
 $(foreach a,32 64,$(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): wdfpnp.h
 

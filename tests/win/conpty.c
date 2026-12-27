@@ -1043,7 +1043,7 @@ static void test_input( void )
     };
     static const DWORD mode = ENABLE_PROCESSED_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS;
     INPUT_RECORD *r = shared->records;
-    int i;
+    int i, n;
 
     request( REQ_INMODE, mode );
     read_output();
@@ -1053,7 +1053,12 @@ static void test_input( void )
     for (i = 0; i < ARRAYSIZE(keys); i++)
     {
         send_input( keys[i].str );
-        get_events( 200 );
+        /* the console waits for the rest of a sequence for a while */
+        for (n = 0; n < 15; n++)
+        {
+            get_events( 200 );
+            if (shared->len) break;
+        }
         CHECK( shared->len == 2, "%d: got %d events", i, shared->len );
         if (shared->len != 2) show_events( escaped( keys[i].str, strlen( keys[i].str )));
         CHECK( r->EventType == KEY_EVENT && r->Event.KeyEvent.bKeyDown && r->Event.KeyEvent.wVirtualKeyCode == keys[i].vk &&
@@ -1219,9 +1224,16 @@ static void test_read( void )
 static void resize( int w, int h )
 {
     COORD size = { w, h };
-    HRESULT hr = pResizePseudoConsole( console, size );
+    HRESULT hr;
     int i, y;
 
+    /* what the console sends from now on is for the new size */
+    read_output();
+    shown.w = w;
+    shown.h = h;
+    shown.top = 0;
+    shown.bottom = h - 1;
+    hr = pResizePseudoConsole( console, size );
     CHECK( hr == S_OK, "got %08lx", hr );
     for (i = 0; i < 100; i++)
     {
@@ -1230,10 +1242,10 @@ static void resize( int w, int h )
         Sleep( 20 );
     }
     CHECK( shared->info.dwSize.X == w && shared->info.dwSize.Y == h, "size %dx%d", shared->info.dwSize.X, shared->info.dwSize.Y );
-    shown.w = wanted.w = w;
-    shown.h = wanted.h = h;
-    shown.top = wanted.top = 0;
-    shown.bottom = wanted.bottom = h - 1;
+    wanted.w = w;
+    wanted.h = h;
+    wanted.top = 0;
+    wanted.bottom = h - 1;
     for (y = 0; y < MAXH; y++) t_erase( &wanted, y, 0, MAXW );
 }
 

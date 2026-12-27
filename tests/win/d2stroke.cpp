@@ -470,9 +470,10 @@ static double next_random(void)
 
 static void test_random(void)
 {
+	int shapes = getenv("FUZZ") ? atoi(getenv("FUZZ")) : 150;
 	char name[100];
 
-	for (int i = 0; i < 150; i++) {
+	for (int i = 0; i < shapes; i++) {
 		struct pen pen = make_pen(0.5 + next_random() * 12);
 		std::vector<vec> v;
 		int count = 2 + (int)(next_random() * 5);

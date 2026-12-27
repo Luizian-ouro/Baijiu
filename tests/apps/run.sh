@@ -188,8 +188,10 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		;;
 	hidhide)
 		# a filter driver that hides game controllers from programs, seen with virtual ones
+		# it would download the runtime
+		cp "$apps"/{vcredist64,vigem,hidhide}.exe . && chmod +x vcredist64.exe vigem.exe hidhide.exe
+		check "Visual C++ runtime installer for HidHide" "" ./vcredist64.exe /install /quiet /norestart
 		for i in vigem hidhide; do
-			cp "$apps/$i.exe" . && chmod +x $i.exe
 			check "$i installer" "" ./$i.exe /exenoui /qn
 		done
 		# it wants a reboot

@@ -104,9 +104,19 @@ it. They don't see what Linux programs do, and don't protect files from them. `f
 lists and unloads them, as on Windows. In the same way, drivers can watch and control what
 programs do with the registry. Process Monitor, for example, uses both to show what a program does.
 
-By default drivers do not reach any hardware except USB and HID devices, which Proton
-supports. Tools for monitoring, tuning and flashing need more than that, and the
-administrator can let them have it with a parameter of the module:
+Programs that talk to USB devices themselves, such as tools that flash, configure or debug a
+device with WinUSB or libusb, need access to it. Linux gives it only to root, unless a rule says
+otherwise. For a device with the ID 1234:5678, which `lsusb` shows:
+
+```sh
+echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="1234", ATTR{idProduct}=="5678", TAG+="uaccess"' |
+	sudo tee /etc/udev/rules.d/70-my-device.rules
+sudo udevadm control --reload && sudo udevadm trigger
+```
+
+By default drivers do not reach any hardware except USB and HID devices. Tools for monitoring,
+tuning and flashing need more than that, and the administrator can let them have it with a
+parameter of the module:
 
 | `hw=` | Drivers can |
 |-------|-------------|

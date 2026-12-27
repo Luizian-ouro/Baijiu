@@ -37,6 +37,7 @@ without a graphics card and without hardware virtualization, so:
 | Kernel drivers that serve programs | works | own driver on 6.8 and 7.0; Wine's driver tests, without the module |
 | Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, and ViGEmBus 1.22 (64-bit), on 7.0 |
 | Plug and play drivers, installing drivers | works for devices without hardware | own bus driver with devices behind it, installed from `.inf` files, and ViGEmBus with its own installer, on 7.0 |
+| USB devices (WinUSB, libusb), devices with several functions | works, with access to `/dev/bus/usb`; no streams, no power management | own test with an emulated device, 32-bit and 64-bit, and the programs that come with libusb 1.0.27, on 7.0, **not with a real device** |
 | File system filters (minifilters) | work, except for mapped files | own filter, 32-bit and 64-bit, on 7.0; Microsoft's samples (passThrough, minispy, scanner, simrep and others), without the module |
 | Registry callbacks of drivers | work | own driver, 32-bit and 64-bit, on 7.0; Microsoft's sample (regfltr) except for transactions, without the module |
 | Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine** |
@@ -59,7 +60,7 @@ been run on the machine that LSW is developed on:
   WinMerge, Everything, NotepadNext, CMake 3.31, ILSpy, ShareX, ScreenToGif, Git Bash, Git GUI and gitk,
   MSYS2's terminal, WezTerm, Java 21 (`-version`), the Image Resizer of PowerToys 0.87 (.NET 9, WPF),
   System Informer 3.2, WinDirStat 2.2, Rufus 4.6 (its window only), AutoHotkey 2, ImHex 1.36, Flow Launcher 1.19,
-  dnSpyEx 6.5.
+  dnSpyEx 6.5, Obsidian 1.7, Mumble 1.5.
 * In a terminal: `cmd`, PowerShell 7.4 with its line editor, the prompts of Python 3.12 and Node.js 22, and the shell, Vim,
   less and nano of Git for Windows, including typing, new window sizes and Ctrl+C.
 * Media and graphics: VLC, OBS Studio 31, Audacity, GIMP 2.10 (installed with its setup program), Krita 5.2,
@@ -67,7 +68,8 @@ been run on the machine that LSW is developed on:
 * Games and emulators: Luanti 5.10, OpenTTD 14.1, ScummVM 2.9, OpenMW 0.48 (launcher and editor), DuckStation,
   Cemu 2.5, Dolphin 2412, PCSX2, PPSSPP (32-bit and 64-bit), RetroArch 1.19, xemu, Playnite, Heroic 2.15,
   Prism Launcher, the first page of Steam's setup program. OpenRCT2 gets as far as asking for the data of
-  the game. xemu needs a sound device.
+  the game, OpenRA to the question whether it shall download them, osu! (lazer) to the first page of its
+  setup. xemu needs a sound device.
 
 These don't work:
 
@@ -95,6 +97,9 @@ A restart of LSW (`lsw kill`) takes the place of the reboot that it asks for.
 Process Monitor 4 records what programs do with files, the registry, processes and threads, and
 Process Explorer 17 shows its list of processes. Both load their own driver. Process Monitor shows no
 network activity, because Wine has no event tracing. They have been run without the module so far.
+
+The programs that libusb 1.0.27 for Windows brings along (`listdevs`, `testlibusb`, `xusb`, `stress_mt` and others)
+find an emulated USB device, read its descriptors and talk to it.
 
 The setup programs of the Visual C++ 2015-2022 runtime, 32-bit and 64-bit, run to the end.
 

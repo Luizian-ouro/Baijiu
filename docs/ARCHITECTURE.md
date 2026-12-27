@@ -249,6 +249,28 @@ enabled first) and passes the name of the key on to `services.exe`, because that
 which process a driver runs in. The driver becomes an entry in the list of services only when somebody
 creates a service with its name.
 
+### USB devices (`wineusb.sys`, `usbccgp.sys`, `winusb.sys`)
+
+`wineusb.sys` stands for the USB host controller. It gets the devices from Linux through
+libusb, which works on `/dev/bus/usb`, and makes a device behind a root hub of each. Drivers
+send it the same requests (URBs) as on Windows: control, bulk, interrupt and isochronous
+transfers, choosing a configuration or another setting of an interface, resetting a pipe or the
+device. An interface is taken from its Linux driver when somebody sends something to it, and
+given back afterwards.
+
+`usbccgp.sys` divides a device with several functions, so that each can have its own driver. Which
+driver that is follows from the `.inf` files that have been installed, or from the device itself:
+Microsoft's descriptors (versions 1.0 and 2.0) can ask for WinUSB. `winusb.sys` and `winusb.dll`
+are for these, and for the programs that talk to a device on their own.
+
+Audio, storage, printers, network adapters and the like stay with Linux, whose sound system, file systems
+and network programs see anyway. The devices are in the list of devices, without a problem.
+HID devices and game controllers come from `winebus.sys`, not from here.
+
+A bulk or interrupt pipe of WinUSB has a queue of its own, so that a program can wait for data in
+one pipe while it writes to another. Isochronous transfers start as soon as possible, since Linux
+doesn't let programs choose the frame.
+
 ### Devices on a USB of their own (`hidusb.sys`, `xusb22.sys`)
 
 Real controllers come from Linux, by way of `winebus.sys`. A Windows driver can create devices
