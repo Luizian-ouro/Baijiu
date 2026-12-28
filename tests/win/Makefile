@@ -56,6 +56,12 @@ CONSOLE += wsk
 TARGETS += $(foreach a,32 64,$(O)/wsk$(a).exe $(O)/testwsk$(a).sys)
 endif
 
+# drivers of audio devices need a library that mingw-w64 has only the header of
+ifneq ($(and $(wildcard $(WINESRC)/dlls/portcls.sys/port.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += audio
+TARGETS += $(foreach a,32 64,$(O)/audio$(a).exe $(O)/testaudio$(a).sys)
+endif
+
 # notifications need the headers that Wine's build makes
 ifneq ($(and $(wildcard $(WINESRC)/dlls/wpnapps/toast.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += toast
@@ -109,6 +115,7 @@ swdevice_LIBS = -lsetupapi -lcfgmgr32 -ladvapi32 -luser32
 serial_LIBS = -lsetupapi -ladvapi32
 stdio_LIBS = -lntdll
 times_LIBS = -lntdll
+audio_LIBS = -lsetupapi -lnewdev -lwinmm -lksuser -lksguid -ladvapi32
 toast_LIBS = -lruntimeobject -ladvapi32
 disks_LIBS = -ladvapi32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
@@ -188,7 +195,7 @@ $(foreach p,wfp callout connections,$(O)/$(p)32.exe $(O)/$(p)64.exe): CFLAGS += 
 $(O)/callout32.exe $(O)/callout64.exe: testwfp.h
 $(O)/connections32.exe $(O)/connections64.exe: testale.h
 
-$(foreach l,ndis fwpkclnt netio,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
+$(foreach l,ndis fwpkclnt netio portcls,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
 	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
 WFPLIBS = $(call WINELIB,fwpkclnt,$(1)) $(call WINELIB,ndis,$(1))
 WFPDRV_DEPS = $(wildcard wfpcompat/*.h) $(FWPSHDRS) $(FWPHDRS) $(O)/include/fwpstypes.h $(O)/include/ntddndis.h
@@ -213,6 +220,16 @@ $(O)/testwsk32.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,i386)
 $(O)/testwsk64.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,x86_64)
 	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,netio,x86_64) -lntoskrnl -lhal -lgcc
+
+$(O)/audio32.exe $(O)/audio64.exe: testaudio.h
+# it is in C++, like most drivers of this kind
+AUDIOFLAGS = -Wno-unknown-pragmas -Wno-attributes -fno-exceptions -fno-rtti -fno-threadsafe-statics
+$(O)/testaudio32.sys: testaudio.cpp testaudio.h $(call WINELIB,portcls,i386) | $(O)
+	$(CXX32) $(CFLAGS) $(AUDIOFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+		$(call WINELIB,portcls,i386) -lksguid -lntoskrnl -lhal -lgcc
+$(O)/testaudio64.sys: testaudio.cpp testaudio.h $(call WINELIB,portcls,x86_64) | $(O)
+	$(CXX64) $(CFLAGS) $(AUDIOFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+		$(call WINELIB,portcls,x86_64) -lksguid -lntoskrnl -lhal -lgcc
 
 # mingw-w64 has no headers for notifications, and its other headers of the Windows Runtime are older
 $(O)/include/winrt/stamp: $(WINEOBJ)/include/windows.ui.notifications.h

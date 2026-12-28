@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 17:58:55 +0000
+Subject: [PATCH] ntoskrnl.exe: Write what a driver has changed with one
+ request for each page.
+
+A driver has copies of small buffers of a program. When a request is finished,
+only the bytes that the driver has changed may be written to the program, which
+could be changing the others. That took a server request for each group of such
+bytes, hundreds of them for a few milliseconds of sound.
+
+The new request gets a page and a mask, and the server writes all of them with
+one system call. The way for memory that changed in many places, to write all of
+a copy, isn't needed anymore. What the program has changed is only read when the
+driver waits, not each time that a request is finished.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntoskrnl.exe/memory.c           | 87 ++++++++++++++++------------
+ dlls/ntoskrnl.exe/ntoskrnl.c         |  2 +-
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |  3 +-
+ dlls/ntoskrnl.exe/sync.c             |  8 +--
+ dlls/ntoskrnl.exe/user.c             | 60 +++++++++----------
+ server/process.c                     | 19 ++++++
+ server/process.h                     |  2 +
+ server/protocol.def                  | 11 ++++
+ server/ptrace.c                      | 60 +++++++++++++++++++
+ 9 files changed, 181 insertions(+), 71 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/memory.c b/dlls/ntoskrnl.exe/memory.c
+index dfa214cd..fa7c6093 100644
+--- a/dlls/ntoskrnl.exe/memory.c
++++ b/dlls/ntoskrnl.exe/memory.c
+@@ -683,65 +683,80 @@ static char *get_driver_page( const struct locked_mapping *map, SIZE_T pos )
+     return map->pages ? (char *)(map->pages[pos >> PAGE_SHIFT] << PAGE_SHIFT) : map->kernel + pos;
+ }
+ 
+-/* Exchange what has changed on both sides of a copy.  Neither the driver nor the program stops
+- * for this: only bytes that the other side has changed may be written. */
+-static void sync_mapping( struct locked_mapping *map, BOOL read_back )
++/* Write what the driver has changed.  Neither the driver nor the program stops for this:
++ * only bytes that the other side has changed may be written. */
++static void sync_to_user( struct locked_mapping *map, HANDLE *process )
+ {
+-    char *kernel, *twin, *page;
+-    SIZE_T i, pos, start;
+-    HANDLE process;
++    UCHAR mask[PAGE_SIZE / 8];
++    SIZE_T i, pos;
+ 
+-    if (!map->twin) return;
+-    if (!(process = open_user_process( map->process ))) return;
+-
+-    for (pos = 0; map->writable && pos < map->size; pos += PAGE_SIZE)
++    if (!map->writable) return;
++    for (pos = 0; pos < map->size; pos += PAGE_SIZE)
+     {
+-        const ULONG_PTR *words, *twin_words;
++        const char *kernel = get_driver_page( map, pos );
++        char *twin = map->twin + pos;
+ 
+-        kernel = get_driver_page( map, pos );
+-        twin = map->twin + pos;
+-        words = (const ULONG_PTR *)kernel;
+-        twin_words = (const ULONG_PTR *)twin;
++        if (!memcmp( kernel, twin, PAGE_SIZE )) continue;
++        memset( mask, 0, sizeof(mask) );
+         for (i = 0; i < PAGE_SIZE; i++)
+         {
+-            if (!(i % sizeof(*words)) && words[i / sizeof(*words)] == twin_words[i / sizeof(*words)])
++            if (!(i % sizeof(ULONG_PTR)) && *(const ULONG_PTR *)(kernel + i) == *(ULONG_PTR *)(twin + i))
+             {
+-                i += sizeof(*words) - 1;
++                i += sizeof(ULONG_PTR) - 1;
+                 continue;
+             }
+             if (kernel[i] == twin[i]) continue;
+-            for (start = i; i < PAGE_SIZE && kernel[i] != twin[i]; i++) twin[i] = kernel[i];
+-            NtWriteVirtualMemory( process, map->user + pos + start, twin + start, i - start, NULL );
+-            i--;
++            twin[i] = kernel[i];
++            mask[i / 8] |= 1 << (i % 8);
+         }
++        if (!*process && !(*process = open_user_process( map->process ))) return;
++        write_changes( *process, map->user + pos, twin, mask, PAGE_SIZE );
+     }
+-    if (read_back && (page = HeapAlloc( GetProcessHeap(), 0, PAGE_SIZE )))
++}
++
++/* get what the program has changed */
++static void sync_from_user( struct locked_mapping *map, HANDLE *process )
++{
++    SIZE_T i, pos, valid;
++    char *copy;
++
++    if (!*process && !(*process = open_user_process( map->process ))) return;
++    if (!(copy = HeapAlloc( GetProcessHeap(), 0, map->size ))) return;
++    valid = NtReadVirtualMemory( *process, map->user, copy, map->size, NULL ) ? 0 : map->size;
++    for (pos = 0; pos < map->size; pos += PAGE_SIZE)
+     {
+-        for (pos = 0; pos < map->size; pos += PAGE_SIZE)
++        char *kernel = get_driver_page( map, pos ), *twin = map->twin + pos, *page = copy + pos;
++
++        if (!valid && NtReadVirtualMemory( *process, map->user + pos, page, PAGE_SIZE, NULL )) continue;
++        if (!memcmp( page, twin, PAGE_SIZE )) continue;
++        for (i = 0; i < PAGE_SIZE; i++)
+         {
+-            kernel = get_driver_page( map, pos );
+-            twin = map->twin + pos;
+-            if (NtReadVirtualMemory( process, map->user + pos, page, PAGE_SIZE, NULL )) continue;
+-            if (!memcmp( page, twin, PAGE_SIZE )) continue;
+-            for (i = 0; i < PAGE_SIZE; i++)
+-            {
+-                if (page[i] == twin[i]) continue;
+-                twin[i] = kernel[i] = page[i];
+-            }
++            if (page[i] == twin[i]) continue;
++            twin[i] = kernel[i] = page[i];
+         }
+-        HeapFree( GetProcessHeap(), 0, page );
+     }
+-    close_user_process( map->process, process );
++    HeapFree( GetProcessHeap(), 0, copy );
++}
++
++static void sync_mapping( struct locked_mapping *map, BOOL read_back )
++{
++    HANDLE process = 0;
++
++    if (!map->twin) return;
++    sync_to_user( map, &process );
++    if (read_back) sync_from_user( map, &process );
++    if (process) close_user_process( map->process, process );
+ }
+ 
+-/* called when a driver waits: a program and a driver that share memory for good need it to be up to date */
+-void sync_locked_mappings(void)
++/* Called when a driver waits: a program and a driver that share memory for good need it to be up to date.
++ * When a request is finished only the program has to get something. */
++void sync_locked_mappings( BOOL read_back )
+ {
+     struct locked_mapping *map;
+ 
+     if (list_empty( &locked_mappings )) return;
+     EnterCriticalSection( &memory_cs );
+-    LIST_FOR_EACH_ENTRY( map, &locked_mappings, struct locked_mapping, entry ) sync_mapping( map, TRUE );
++    LIST_FOR_EACH_ENTRY( map, &locked_mappings, struct locked_mapping, entry ) sync_mapping( map, read_back );
+     LeaveCriticalSection( &memory_cs );
+ }
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 6fa09dbd..97389a7b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -662,7 +662,7 @@ static NTSTATUS WINAPI dispatch_irp_completion( DEVICE_OBJECT *device, IRP *irp,
+ 
+     /* the program must see what the driver has written before it goes on */
+     flush_user_space();
+-    sync_locked_mappings();
++    sync_locked_mappings( FALSE );
+     if (irp_data->buffer) copy_irp_output( irp );
+     irp->Flags &= ~IRP_INPUT_OPERATION;  /* the program gets it from here on */
+     if (irp->Flags & IRP_CREATE_OPERATION)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 17ccc8ab..cc34e24d 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -133,7 +133,8 @@ NTSTATUS give_client_handle( HANDLE *handle );
+ void init_lead_bytes(void);
+ void init_memory(void);
+ void free_memory(void);
+-void sync_locked_mappings(void);
++void sync_locked_mappings( BOOL read_back );
++void write_changes( HANDLE process, void *addr, const void *data, const UCHAR *mask, SIZE_T size );
+ void *alloc_irp_buffer( SIZE_T size, BOOL zero );
+ void *realloc_irp_buffer( void *buffer, SIZE_T size );
+ SIZE_T get_irp_buffer_size( void *buffer );
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+index cea1ac2a..97e137fb 100644
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -108,7 +108,7 @@ static NTSTATUS wait_for_objects( ULONG count, DISPATCHER_HEADER **objs, WAIT_TY
+         if (ret == STATUS_TIMEOUT)
+         {
+             ctx = suspend_user_space();
+-            sync_locked_mappings();
++            sync_locked_mappings( TRUE );
+         }
+     }
+ 
+@@ -116,7 +116,7 @@ static NTSTATUS wait_for_objects( ULONG count, DISPATCHER_HEADER **objs, WAIT_TY
+     /* waits of the kernel don't run user APCs */
+     if (ret == STATUS_USER_APC && mode == KernelMode) ret = STATUS_ALERTED;
+ 
+-    if (!timeout || timeout->QuadPart) sync_locked_mappings();
++    if (!timeout || timeout->QuadPart) sync_locked_mappings( TRUE );
+ 
+     EnterCriticalSection( &sync_cs );
+     for (i = 0; i < count; i++)
+@@ -845,9 +845,9 @@ NTSTATUS WINAPI KeDelayExecutionThread( KPROCESSOR_MODE mode, BOOLEAN alertable,
+ 
+     if (timeout->QuadPart) leave_request_loop();
+     ctx = suspend_user_space();
+-    sync_locked_mappings();
++    sync_locked_mappings( TRUE );
+     ret = NtDelayExecution( alertable, timeout );
+-    sync_locked_mappings();
++    sync_locked_mappings( TRUE );
+     resume_user_space( ctx );
+     return ret;
+ }
+diff --git a/dlls/ntoskrnl.exe/user.c b/dlls/ntoskrnl.exe/user.c
+index 6c0fb6d8..efa1a8d9 100644
+--- a/dlls/ntoskrnl.exe/user.c
++++ b/dlls/ntoskrnl.exe/user.c
+@@ -35,6 +35,7 @@
+ 
+ #include "ntoskrnl_private.h"
+ #include "excpt.h"
++#include "wine/server.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+ 
+@@ -91,38 +92,40 @@ static HANDLE get_context_handle( struct user_context *ctx )
+     return ctx->handle;
+ }
+ 
+-/* write the words that the driver has changed */
+-static void write_back( HANDLE process, const ULONG_PTR *data, const ULONG_PTR *old, SIZE_T count )
++/* Write the bytes whose bits in the mask are set: the program could be changing the others just now. */
++void write_changes( HANDLE process, void *addr, const void *data, const UCHAR *mask, SIZE_T size )
+ {
+-    unsigned int runs = 0;
+-    ULONG_PTR *copy;
+     NTSTATUS status;
+-    SIZE_T i, start;
+ 
+-    for (i = 0; i < count; i++)
++    SERVER_START_REQ( write_process_memory_mask )
+     {
+-        if (data[i] == old[i]) continue;
+-        for (start = i; i < count && data[i] != old[i]; i++) /* nothing */;
++        req->handle    = wine_server_obj_handle( process );
++        req->addr      = wine_server_client_ptr( addr );
++        req->mask_size = size / 8;
++        wine_server_add_data( req, mask, size / 8 );
++        wine_server_add_data( req, data, size );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    if (status) WARN( "failed to write to %p, status %#lx\n", addr, status );
++}
+ 
+-        if (++runs < 32)
+-        {
+-            status = NtWriteVirtualMemory( process, (void *)(data + start), data + start,
+-                                           (i - start) * sizeof(*data), NULL );
+-            if (status) WARN( "failed to write %p-%p, status %#lx\n", data + start, data + i, status );
+-            continue;
+-        }
++/* write the words that the driver has changed */
++static void write_back( HANDLE process, const char *data, const char *old, SIZE_T size )
++{
++    UCHAR mask[USER_PAGE / 8];
++    SIZE_T i, pos;
+ 
+-        /* too many pieces, put the rest into a new copy of the memory */
+-        if ((copy = HeapAlloc( GetProcessHeap(), 0, (count - start) * sizeof(*copy) )))
++    for (pos = 0; pos < size; pos += USER_PAGE, data += USER_PAGE, old += USER_PAGE)
++    {
++        if (!memcmp( data, old, USER_PAGE )) continue;
++        memset( mask, 0, sizeof(mask) );
++        for (i = 0; i < USER_PAGE; i += sizeof(ULONG_PTR))
+         {
+-            if (!NtReadVirtualMemory( process, data + start, copy, (count - start) * sizeof(*copy), NULL ))
+-            {
+-                for (i = start; i < count; i++) if (data[i] != old[i]) copy[i - start] = data[i];
+-                NtWriteVirtualMemory( process, (void *)(data + start), copy, (count - start) * sizeof(*copy), NULL );
+-            }
+-            HeapFree( GetProcessHeap(), 0, copy );
++            if (*(const ULONG_PTR *)(data + i) == *(const ULONG_PTR *)(old + i)) continue;
++            mask[i / 8] |= ((1u << sizeof(ULONG_PTR)) - 1) << (i % 8);
+         }
+-        return;
++        write_changes( process, (void *)data, data, mask, USER_PAGE );
+     }
+ }
+ 
+@@ -136,9 +139,8 @@ static void free_user_block( struct user_context *ctx, struct user_block *block
+     {
+         for (end = page; end < BLOCK_PAGES && (block->dirty & (1 << end)); end++) /* nothing */;
+         if (end > page)
+-            write_back( get_context_handle( ctx ), (ULONG_PTR *)(block->base + page * USER_PAGE),
+-                        (ULONG_PTR *)(block->twin + page * USER_PAGE),
+-                        (end - page) * USER_PAGE / sizeof(ULONG_PTR) );
++            write_back( get_context_handle( ctx ), block->base + page * USER_PAGE,
++                        block->twin + page * USER_PAGE, (end - page) * USER_PAGE );
+     }
+     NtFreeVirtualMemory( GetCurrentProcess(), &base, &size, MEM_RELEASE );
+     if (block->twin)
+@@ -441,13 +443,13 @@ void CDECL __wine_call_for_thread( PETHREAD thread, void (CDECL *func)( void * )
+     init_driver_thread();
+     prev_thread = NtCurrentTeb()->TEB_THREAD;
+     NtCurrentTeb()->TEB_THREAD = thread;
+-    sync_locked_mappings();
++    sync_locked_mappings( TRUE );
+     enter_user_context( &ctx, ((KTHREAD *)thread)->process );
+     KeEnterCriticalRegion();
+     func( arg );
+     KeLeaveCriticalRegion();
+     leave_user_context( &ctx );
+-    sync_locked_mappings();
++    sync_locked_mappings( TRUE );
+     NtCurrentTeb()->TEB_THREAD = prev_thread;
+ }
+ 
+diff --git a/server/process.c b/server/process.c
+index d15bab70..75a523f1 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1923,6 +1923,25 @@ DECL_HANDLER(write_process_memory)
+     }
+ }
+ 
++/* write some of the bytes of a range of a process address space */
++DECL_HANDLER(write_process_memory_mask)
++{
++    data_size_t size = get_req_data_size();
++    struct process *process;
++
++    if (req->mask_size > size || size - req->mask_size > (unsigned __int64)req->mask_size * 8)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    if ((process = get_process_from_handle( req->handle, PROCESS_VM_WRITE )))
++    {
++        write_process_memory_mask( process, req->addr, get_req_data(), (const char *)get_req_data() + req->mask_size,
++                                   size - req->mask_size );
++        release_object( process );
++    }
++}
++
+ /* retrieve the process idle event */
+ DECL_HANDLER(get_process_idle_event)
+ {
+diff --git a/server/process.h b/server/process.h
+index 15b8e3e6..a0cf3ae5 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -159,6 +159,8 @@ extern void init_tracing_mechanism(void);
+ extern void init_process_tracing( struct process *process );
+ extern void finish_process_tracing( struct process *process );
+ extern int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, char *dest );
++extern int write_process_memory_mask( struct process *process, client_ptr_t ptr, const unsigned char *mask,
++                                      const char *src, data_size_t size );
+ extern int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
+                                  data_size_t *written );
+ 
+diff --git a/server/protocol.def b/server/protocol.def
+index 50d78d33..6cc23233 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -5097,3 +5097,14 @@ enum fsync_type
+ @REPLY
+     obj_handle_t handle;        /* the fd is in flight with this handle */
+ @END
++
++
++/* Write only some bytes of a range of a process address space */
++@REQ(write_process_memory_mask)
++    obj_handle_t handle;        /* process handle */
++    client_ptr_t addr;          /* start of the range */
++    data_size_t  mask_size;     /* size of the mask */
++    VARARG(mask,bytes,mask_size); /* one bit for each byte that is to be written */
++    VARARG(data,bytes);         /* contents of the range */
++@REPLY
++@END
+diff --git a/server/ptrace.c b/server/ptrace.c
+index 6016e212..42e0ddbd 100644
+--- a/server/ptrace.c
++++ b/server/ptrace.c
+@@ -604,6 +604,66 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
+     return write_process_memory_ptrace( thread, ptr, size, src, written );
+ }
+ 
++/* find the next bytes that are to be written */
++static data_size_t next_masked_range( const unsigned char *mask, data_size_t size, data_size_t *pos )
++{
++    data_size_t start = *pos, end;
++
++    while (start < size && !(mask[start / 8] & (1 << (start % 8)))) start += (start % 8 || mask[start / 8]) ? 1 : 8;
++    if (start >= size) return 0;
++    for (end = start; end < size && (mask[end / 8] & (1 << (end % 8))); end++) /* nothing */;
++    *pos = start;
++    return end - start;
++}
++
++/* write those bytes of a range whose bits are set, without touching the others */
++int write_process_memory_mask( struct process *process, client_ptr_t ptr, const unsigned char *mask, const char *src,
++                               data_size_t size )
++{
++    data_size_t pos = 0, len;
++#ifdef HAVE_PROCESS_VM_WRITEV
++    struct thread *thread = get_ptrace_thread( process );
++    struct iovec local[256], remote[256];
++    unsigned int count;
++    ssize_t total, ret;
++
++    if (!thread) return 0;
++    if ((unsigned long)ptr != ptr || thread->unix_pid == -1 || !is_process_init_done( process ))
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return 0;
++    }
++    for (;;)
++    {
++        data_size_t start = pos;
++
++        for (count = 0, total = 0; count < ARRAY_SIZE(local); count++, pos += len)
++        {
++            if (!(len = next_masked_range( mask, size, &pos ))) break;
++            local[count].iov_base  = (void *)(src + pos);
++            remote[count].iov_base = (void *)(unsigned long)(ptr + pos);
++            local[count].iov_len   = remote[count].iov_len = len;
++            total += len;
++        }
++        if (!count) return 1;
++        ret = process_vm_writev( thread->unix_pid, local, count, remote, count, 0 );
++        if (ret < 0 && (errno == ENOSYS || errno == EPERM))
++        {
++            pos = start;
++            break;
++        }
++        if (ret != total)
++        {
++            set_error( STATUS_PARTIAL_COPY );
++            return 0;
++        }
++    }
++#endif
++    for (; (len = next_masked_range( mask, size, &pos )); pos += len)
++        if (!write_process_memory( process, ptr + pos, len, src + pos, NULL )) return 0;
++    return 1;
++}
++
+ 
+ #if defined(linux) && (defined(HAVE_SYS_USER_H) || defined(HAVE_ASM_USER_H)) \
+     && (defined(__i386__) || defined(__x86_64__))
+-- 
+2.43.0
+

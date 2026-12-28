@@ -43,6 +43,7 @@ d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https:/
 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
 772c0b1463d8d2212716f43f06f4594d880dea4f735165bd68e388fc41b81605 wireguard.zip https://download.wireguard.com/wireguard-nt/wireguard-nt-0.10.1.zip
 6e5d4359865277430d4ae88c73fb7e648a0ed8e81aea5002478179cfcb0bb0e1 com0com.zip https://downloads.sourceforge.net/project/com0com/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip
+fa33e25f9a46c61e4e0cd83362c51c3d2a45c6fe4091aad7507e240e40f1a520 scream.zip https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip
 "
 
 if [ "$1" = fetch ]; then
@@ -115,7 +116,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun wireguard com0com}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun wireguard com0com scream}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -348,6 +349,26 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		check "com0com, removal of a pair" "Removed CNCB2" "$top/build/tools/lsw" cmd /c setupc.bat remove 2
 		check "com0com removal" "" "$top/build/tools/lsw" cmd /c uninstall.bat
 		check "ports are gone" "not currently available" sh -c '"$1" mode com21; true' - "$top/build/tools/lsw"
+		;;
+	scream)
+		# a virtual sound card that sends what it plays to the network
+		unpack scream
+		"$top/build/tools/lsw" reg add 'HKLM\System\CurrentControlSet\Services\Scream\Options' \
+			/v UnicastIPv4 /d 127.0.0.1 /f > /dev/null 2>&1
+		for a in "64 x64" "32 x86"; do
+			(
+				cd "scream/Install/driver/${a#* }" || exit 1
+				printf '@"%s" %%*\r\n' "$(win "$work/scream/Install/helpers/devcon-x64.exe")" > devcon.bat
+				check "Scream ${a% *}-bit installation" "Drivers installed successfully" \
+					"$top/build/tools/lsw" cmd /c devcon.bat install Scream.inf '*Scream'
+				for b in 64 32; do
+					check "sound of a $b-bit program" "scream: 0 failures" \
+						python3 -I "$top/tests/apps/scream.py" 440 3 "$top/build/win/audio$b.exe" play Scream 440 3
+				done
+				check "Scream ${a% *}-bit removal" "removed" "$top/build/tools/lsw" cmd /c devcon.bat remove '*Scream'
+				exit $status
+			) || status=1
+		done
 		;;
 	electron)
 		desktop

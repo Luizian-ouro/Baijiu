@@ -159,6 +159,9 @@ change and make up the IP packets of the machine, those of Linux programs includ
 the driver and often through the program too, which costs a lot of speed while such a program runs. Its rules go away with it,
 also when it crashes.
 
+Virtual sound cards work as well, for example Scream, which sends the sound over the network. Programs of the same
+prefix can choose them next to the devices of Linux. Linux programs can't use them.
+
 Drivers can also decide about the connections of the prefix's Windows programs, as application firewalls and the split tunnelling
 of VPN clients do: allow or block them, or lead them elsewhere. No access rights are needed for that.
 
