@@ -112,6 +112,9 @@ Drivers can also bring file systems of their own. WinFsp and Dokan, on which SSH
 others are built, install with their own setup programs, and their drives, folders and network shares
 work in all Windows programs, `net use` included. Linux programs don't see them.
 
+Scripts and setup programs often run the small command line programs of Windows. LSW brings along more of them than
+Wine does, such as `robocopy`, `choice`, `forfiles`, `takeown` and `powercfg`; see [docs/STATUS.md](docs/STATUS.md) for what is missing.
+
 Virtual serial ports work too: com0com makes pairs of connected ports for programs that expect a device at `COM5`.
 
 Network adapters that a driver makes, such as the TAP adapter of OpenVPN or those of Wintun, become network

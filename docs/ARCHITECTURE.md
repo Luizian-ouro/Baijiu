@@ -151,6 +151,22 @@ from the first. A thread that has to wait for data lets wineserver wait, so that
 data is there already, wineserver has nothing to do with it. Sockets, which Node.js and others use for the programs that they start,
 are treated the same way.
 
+### Links
+
+Wine follows the links of Linux. In upstream Wine, deleting is no exception: `DeleteFile()` on a link deletes the file that it
+points to and leaves the link; `rd /s` goes through links to directories and empties what is there. LSW deletes and renames the
+link, in wineserver, so that this holds for all programs.
+
+Many programs go through directories themselves when they delete them, and need to know what they must not enter. So
+a link to a directory has the attributes and the tag that a symbolic link of Windows has, and its target can be
+read (`FSCTL_GET_REPARSE_POINT`): relative as it is on Linux if it stays on the same drive, otherwise with the drive.
+A link to a file isn't shown as one, because many programs refuse links where they expect a file. When a file is deleted by the
+name of such a link, it is the link that goes, as on Linux.
+
+Two kinds of links are exceptions. The drives of a prefix are links in `dosdevices`, but programs only see the
+root of a drive. The directories of the user, such as `Documents`, may be links to those in the home directory:
+a program can't delete these links, because uninstallers do so with directories that they find empty, and the link would be gone.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel
