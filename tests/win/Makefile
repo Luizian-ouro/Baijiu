@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testdisk$(a).sys)
@@ -74,7 +74,7 @@ endif
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
-driver_LIBS = -lntdll -lpsapi
+driver_LIBS = -lntdll -lpsapi -lsetupapi
 alpc_LIBS = -ladvapi32
 winrt_LIBS = -loleaut32
 container_LIBS = -ladvapi32

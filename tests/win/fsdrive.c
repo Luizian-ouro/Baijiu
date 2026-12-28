@@ -16,6 +16,7 @@ static WCHAR base[MAX_PATH];     /* our directory there */
 static WCHAR self[MAX_PATH];
 static BOOL case_sensitive;       /* some file systems are */
 static BOOL is_fat;
+static BOOL winbtrfs;             /* these don't come from us but from that driver, see its source: */
 static BOOL dokan;                /* that driver does a few things differently */
 
 static const WCHAR *path(const WCHAR *name)
@@ -88,6 +89,8 @@ static void test_volume(void)
 	CHECK(GetVolumeInformationW(root, label, MAX_PATH, &serial, &max_len, &flags, fs, MAX_PATH));
 	CHECK(fs[0], "no file system name");
 	is_fat = !wcsncmp(fs, L"FAT", 3);
+	/* it says "NTFS" to 32-bit programs, but NTFS can't share blocks between files */
+	winbtrfs = !wcscmp(fs, L"Btrfs") || (!wcscmp(fs, L"NTFS") && (flags & 0x08000000));
 	CHECK(max_len >= 255, "%lu", max_len);
 	CHECK((flags & FILE_CASE_PRESERVED_NAMES) || dokan, "flags %#lx", flags);
 	printf("     %ls: label \"%ls\", file system %ls, serial %08lx, flags %#lx\n", root, label, fs, serial, flags);
@@ -983,8 +986,9 @@ static void test_symbolic_links(void)
 	memset(data, 0, 8);
 	junction->tag = IO_REPARSE_TAG_SYMLINK;
 	SetLastError(0);
-	CHECK(!DeviceIoControl(file, FSCTL_DELETE_REPARSE_POINT, data, 8, NULL, 0, &ret, NULL) &&
-	      GetLastError() == ERROR_REPARSE_TAG_MISMATCH);
+	if (!winbtrfs) /* takes any tag for a directory */
+		CHECK(!DeviceIoControl(file, FSCTL_DELETE_REPARSE_POINT, data, 8, NULL, 0, &ret, NULL) &&
+		      GetLastError() == ERROR_REPARSE_TAG_MISMATCH);
 	junction->tag = IO_REPARSE_TAG_MOUNT_POINT;
 	CHECK(DeviceIoControl(file, FSCTL_DELETE_REPARSE_POINT, data, 8, NULL, 0, &ret, NULL));
 	SetLastError(0);
@@ -1048,7 +1052,8 @@ static void test_sparse(void)
 	CHECK(ranges[0].FileOffset.QuadPart <= 0x1000000 &&
 	      ranges[0].FileOffset.QuadPart + ranges[0].Length.QuadPart >= 0x1000000 + (LONGLONG)sizeof(data));
 	CHECK(ranges[0].Length.QuadPart < 0x100000);
-	CHECK(!get_ranges(file, 0, 0x800000, ranges, 8));
+	/* it always looks at the whole file, and has another error if there are too many */
+	CHECK(!get_ranges(file, 0, 0x800000, ranges, 8) || winbtrfs);
 	CHECK(allocation_size(file) >= sizeof(data) && allocation_size(file) < 0x200000);
 
 	/* a hole in the middle */
@@ -1059,10 +1064,12 @@ static void test_sparse(void)
 	CHECK(SetFilePointerEx(file, pos, NULL, FILE_BEGIN) && ReadFile(file, buffer, sizeof(buffer), &ret, NULL) && ret == sizeof(buffer));
 	CHECK((i = first_difference(data, buffer, sizeof(buffer))) == sizeof(buffer), "at %#lx", i);
 	CHECK(get_ranges(file, 0, 0x2000000, ranges, 8) == 2);
-	CHECK(get_ranges(file, 0, 0x2000000, ranges, 1) == 1 && GetLastError() == ERROR_MORE_DATA);
+	CHECK((get_ranges(file, 0, 0x2000000, ranges, 1) == 1 && GetLastError() == ERROR_MORE_DATA) || winbtrfs);
 
 	/* the other attributes don't change that */
 	CHECK(SetFileAttributesW(path(L"sparse"), FILE_ATTRIBUTE_HIDDEN));
+	if (winbtrfs) /* they do there */
+		CHECK(DeviceIoControl(file, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &ret, NULL));
 	CHECK((GetFileAttributesW(path(L"sparse")) & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SPARSE_FILE)) ==
 	      (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SPARSE_FILE));
 	CloseHandle(file);

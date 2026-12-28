@@ -13,6 +13,7 @@
 #include <sddl.h>
 #include <winternl.h>
 #include <psapi.h>
+#include <setupapi.h>
 #include "testdrv.h"
 
 NTSTATUS NTAPI NtLoadDriver(UNICODE_STRING *);
@@ -77,6 +78,54 @@ static void test_self(void)
 	CHECK(report.checks > 40);
 }
 
+/* the driver finds a device, and is told when it goes away */
+static void test_detected_device(void)
+{
+	static const GUID test_interface = TESTDRV_INTERFACE;
+	static struct report report;
+	SP_DEVICE_INTERFACE_DATA iface = { sizeof(iface) };
+	SP_DEVINFO_DATA node = { sizeof(node) };
+	struct notified notified = { 0 };
+	char id[200] = "";
+	HDEVINFO set;
+	int i;
+
+	CHECK(ioctl(IOCTL_DETECT, NULL, 0, &report, sizeof(report), NULL));
+	checks += report.checks;
+	failures += report.failures;
+	if (report.failures)
+		printf("testdrv.c:\n%s", report.text);
+	CHECK(report.checks > 25, "%lu", report.checks);
+
+	set = SetupDiGetClassDevsA(&test_interface, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+	CHECK(set != INVALID_HANDLE_VALUE && SetupDiEnumDeviceInterfaces(set, NULL, &test_interface, 0, &iface));
+	CHECK(SetupDiEnumDeviceInfo(set, 0, &node) && SetupDiGetDeviceInstanceIdA(set, &node, id, sizeof(id), NULL));
+	CHECK(!_strnicmp(id, "ROOT\\", 5), "%s", id);
+	CHECK(!SetupDiEnumDeviceInterfaces(set, NULL, &test_interface, 1, &iface));
+	CHECK(SetupDiRemoveDevice(set, &node));
+	SetupDiDestroyDeviceInfoList(set);
+	for (i = 0; i < 50; i++) {
+		struct notified more;
+
+		CHECK(ioctl(IOCTL_NOTIFIED, NULL, 0, &more, sizeof(more), NULL));
+		notified.removals += more.removals;
+		notified.arrivals += more.arrivals;
+		notified.completes += more.completes;
+		notified.remove_irps += more.remove_irps;
+		notified.other += more.other;
+		if (notified.removals && notified.completes && notified.remove_irps)
+			break;
+		Sleep(100);
+	}
+	CHECK(notified.removals == 1 && !notified.arrivals, "%lu, %lu", notified.removals, notified.arrivals);
+	CHECK(notified.completes == 1, "%lu", notified.completes);
+	CHECK(notified.remove_irps == 1, "%lu", notified.remove_irps);
+	CHECK(!notified.other);
+	set = SetupDiGetClassDevsA(&test_interface, NULL, NULL, DIGCF_DEVICEINTERFACE);
+	CHECK(set != INVALID_HANDLE_VALUE && !SetupDiEnumDeviceInterfaces(set, NULL, &test_interface, 0, &iface));
+	SetupDiDestroyDeviceInfoList(set);
+}
+
 static void test_requests(void)
 {
 	struct buffers buffers;
@@ -87,6 +136,9 @@ static void test_requests(void)
 	HANDLE save = dev;
 	DWORD n, prot;
 
+	/* nothing for the driver to look at */
+	CHECK(ioctl(IOCTL_NOTHING, NULL, 0, NULL, 0, &n) && !n);
+	CHECK(ioctl(IOCTL_NOTHING_DIRECT, NULL, 0, NULL, 0, &n) && !n);
 	memset(buf, 7, sizeof(buf));
 	CHECK(ioctl(IOCTL_DIRECT, NULL, 0, buf, sizeof(buf), &n) && n == sizeof(buf));
 	for (i = 0; i < sizeof(buf) && buf[i] == 8; i++)
@@ -1023,6 +1075,7 @@ int main(int argc, char **argv)
 	}
 	if (start_driver(argc > 1 ? argv[1] : NULL)) {
 		RUN(test_self);
+		RUN(test_detected_device);
 		RUN(test_requests);
 		RUN(test_waiting);
 		RUN(test_permissions);

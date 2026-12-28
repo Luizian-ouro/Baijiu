@@ -209,6 +209,59 @@ SPEED = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
 COPY = '11111111-2222-3333-4444-555555555555'
 
 
+def test_sc(d):
+    name = 'LswCommandTest'
+    program = r'C:\windows\system32\svchost.exe'
+    run('sc', 'delete', name)
+    # exit codes are those of Windows, of which Linux passes on the lowest byte
+    missing = 1060 & 0xff
+    expect(missing, rx(r'^\[SC\] .*FAILED 1060:'), 'sc', 'query', name)
+    expect(0, rx(r'^\[SC\] CreateService SUCCESS'), 'sc', 'create', name, 'binPath=', program, 'start=', 'demand',
+           'DisplayName=', 'A test', 'depend=', 'RpcSs/PlugPlay')
+    text = expect(0, rx(r'^SERVICE_NAME: ' + name), 'sc', 'qc', name)
+    for line in (r'TYPE +: 10 +WIN32_OWN_PROCESS', r'START_TYPE +: 3 +DEMAND_START', r'BINARY_PATH_NAME +: ' + re.escape(program),
+                 r'DISPLAY_NAME +: A test', r'DEPENDENCIES +: RpcSs\n +: PlugPlay'):
+        check(re.search(line, text), 'sc qc: %r is missing in %r' % (line, text))
+    expect(1073 & 0xff, rx(r'FAILED 1073:'), 'sc', 'create', name, 'binPath=', program)
+    expect(0, rx('SUCCESS'), 'sc', 'config', name, 'start=', 'disabled', 'group=', 'My group')
+    text = expect(0, None, 'sc', 'qc', name)
+    check(re.search(r'START_TYPE +: 4 +DISABLED', text) and re.search(r'LOAD_ORDER_GROUP +: My group', text), 'sc config: %r' % text)
+    expect(1058 & 0xff, rx(r'FAILED 1058:'), 'sc', 'start', name)
+    expect(0, rx('SUCCESS'), 'sc', 'description', name, 'What it does')
+    expect(0, rx('What it does'), 'sc', 'qdescription', name)
+    expect(0, rx('A test'), 'sc', 'getdisplayname', name)
+    expect(0, rx(name), 'sc', 'getkeyname', 'A test')
+    text = expect(0, rx(r'STATE +: 1 +STOPPED'), 'sc', 'query', name)
+    check(re.search(r'WIN32_EXIT_CODE +: 1077 ', text), 'sc query: %r' % text)
+    expect(0, rx(r'^SERVICE_NAME: %s$' % name), 'sc', 'enumdepend', 'PlugPlay')
+    expect(0, rx(r'STATE +: 4 +RUNNING'), 'sc', 'query', 'PlugPlay')
+    text = expect(0, rx(r'^SERVICE_NAME: PlugPlay$'), 'sc', 'query')
+    check(name not in text, 'sc query: %r is not running' % name)
+    expect(0, rx(r'^SERVICE_NAME: %s$' % name), 'sc', 'query', 'type=', 'service', 'state=', 'all')
+
+    # what happens when it fails
+    expect(0, rx('SUCCESS'), 'sc', 'failure', name, 'reset=', '60', 'actions=', 'restart/1000/run/2000//', 'command=', 'x.exe')
+    text = expect(0, None, 'sc', 'qfailure', name)
+    for line in (r'RESET_PERIOD .*: 60$', r'COMMAND_LINE +: x\.exe$', r'RESTART -- Delay = 1000 ', r'RUN PROCESS -- Delay = 2000 '):
+        check(re.search(line, text, re.M), 'sc qfailure: %r is missing in %r' % (line, text))
+    # who may do what
+    text = expect(0, rx(r'^D:\(A;'), 'sc', 'sdshow', name)
+    sddl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)'
+    expect(0, rx('SUCCESS'), 'sc', 'sdset', name, sddl)
+    text = expect(0, None, 'sc', 'sdshow', name)
+    check(text.strip() == sddl, 'sc sdshow: %r' % text)
+    expect(0, rx(r'^D:\(A;'), 'sc', 'sdshow', 'scmanager')
+
+    # quotation marks around the path of the program, as installers do it
+    write(d + '/create.bat', '@sc create %s2 binPath= "\\"C:\\Program Files\\x.exe\\" -s" start= auto\r\n'
+                             '@sc qc %s2 | find "BINARY"\r\n@sc delete %s2\r\n' % (name, name, name))
+    expect(0, rx(r': "C:\\Program Files\\x\.exe" -s$'), 'cmd', '/c', windows(d + '/create.bat'))
+
+    expect(0, rx(r'^\[SC\] DeleteService SUCCESS'), 'sc', 'delete', name)
+    expect(missing, rx(r'FAILED 1060:'), 'sc', 'qc', name)
+    expect(1639 & 0xff, rx(r'Unrecognized'), 'sc', 'bogus', name)
+
+
 def test_powercfg():
     run('powercfg', '/restoredefaultschemes')
     run('powercfg', '/setactive', 'SCHEME_BALANCED')
@@ -565,7 +618,7 @@ def test_robocopy(d):
 
 
 def main():
-    names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'powercfg', 'robocopy',
+    names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'powercfg', 'robocopy',
                              'volumes', 'delete', 'scripts']
     for name in names:
         test = globals()['test_' + name]

@@ -372,7 +372,8 @@ file systems (`mpr.dll`) connect drives to shares, which is what `net use` does.
 All file system drivers of one kind, 64-bit or 32-bit, share a process, because they share
 `\Device\Mup`. Those for real disks need the devices of the disks instead. The service manager
 recognises them by the functions that they import (nobody else asks whether the disk in a drive has
-changed), and puts them into the process of the device drivers. Drivers that don't belong to a device
+changed), and puts them into the process of the device drivers. Some, like WinBtrfs, are installed as
+device drivers of the load order group "File System"; it looks at those as well. Drivers that don't belong to a device
 come there too as long as such a file system is installed, because some of them make disks.
 
 #### Disks (`diskfs.sys`)

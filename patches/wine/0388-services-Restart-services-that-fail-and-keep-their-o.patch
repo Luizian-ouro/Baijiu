@@ -1,0 +1,1368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 19:51:13 +0000
+Subject: [PATCH] services: Restart services that fail, and keep their other
+ settings.
+
+The failure actions of a service are now stored and carried out: when its
+process ends without having reported that it has stopped, or when it stops
+with an error and wants that, it is started again or a command is run
+after the delay that has been set.  Failures are counted, and forgotten
+after the reset period.
+
+The type of the service SID, the required privileges and the security
+descriptors of services and of the service manager are stored, but not
+enforced.  EnumDependentServices() returns the services that depend on
+another one, and that one can't be stopped while they run.
+
+A driver of the load order group "File System" that isn't registered as a
+file system driver gets into the process of the disk drivers, too, if it
+is a file system for disks.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/advapi32/service.c       |  44 ++-
+ dlls/sechost/service.c        | 256 +++++++++++++++--
+ include/wine/svcctl.idl       |  10 +
+ programs/services/Makefile.in |   1 +
+ programs/services/config.c    | 521 ++++++++++++++++++++++++++++++++++
+ programs/services/rpc.c       | 177 ++++++++++--
+ programs/services/services.c  |  26 +-
+ programs/services/services.h  |  17 ++
+ 8 files changed, 983 insertions(+), 69 deletions(-)
+ create mode 100644 programs/services/config.c
+
+diff --git a/dlls/advapi32/service.c b/dlls/advapi32/service.c
+index bcf92d7f..d414b830 100644
+--- a/dlls/advapi32/service.c
++++ b/dlls/advapi32/service.c
+@@ -484,14 +484,46 @@ BOOL WINAPI SetServiceBits( SERVICE_STATUS_HANDLE hServiceStatus,
+ /******************************************************************************
+  * EnumDependentServicesA [ADVAPI32.@]
+  */
+-BOOL WINAPI EnumDependentServicesA( SC_HANDLE hService, DWORD dwServiceState,
+-                                    LPENUM_SERVICE_STATUSA lpServices, DWORD cbBufSize,
+-        LPDWORD pcbBytesNeeded, LPDWORD lpServicesReturned )
++BOOL WINAPI EnumDependentServicesA( SC_HANDLE service, DWORD state, ENUM_SERVICE_STATUSA *status,
++                                    DWORD size, DWORD *ret_size, DWORD *ret_count )
+ {
+-    FIXME("%p 0x%08lx %p 0x%08lx %p %p - stub\n", hService, dwServiceState,
+-          lpServices, cbBufSize, pcbBytesNeeded, lpServicesReturned);
++    ENUM_SERVICE_STATUSW *statusW = NULL;
++    DWORD i, len;
++    char *dst;
+ 
+-    *lpServicesReturned = 0;
++    TRACE( "%p %#lx %p %lu %p %p\n", service, state, status, size, ret_size, ret_count );
++
++    if (size && !(statusW = malloc( size )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return FALSE;
++    }
++    if (!EnumDependentServicesW( service, state, statusW, size, ret_size, ret_count ))
++    {
++        free( statusW );
++        return FALSE;
++    }
++
++    dst = (char *)(status + *ret_count);
++    len = size - *ret_count * sizeof(*status);
++    for (i = 0; i < *ret_count; i++)
++    {
++        DWORD written = WideCharToMultiByte( CP_ACP, 0, statusW[i].lpServiceName, -1, dst, len, NULL, NULL );
++
++        status[i].lpServiceName = dst;
++        dst += written;
++        len -= written;
++        status[i].lpDisplayName = NULL;
++        if (statusW[i].lpDisplayName)
++        {
++            written = WideCharToMultiByte( CP_ACP, 0, statusW[i].lpDisplayName, -1, dst, len, NULL, NULL );
++            status[i].lpDisplayName = dst;
++            dst += written;
++            len -= written;
++        }
++        status[i].ServiceStatus = statusW[i].ServiceStatus;
++    }
++    free( statusW );
+     return TRUE;
+ }
+ 
+diff --git a/dlls/sechost/service.c b/dlls/sechost/service.c
+index 1916b3ef..b4920bba 100644
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -516,10 +516,20 @@ BOOL WINAPI DECLSPEC_HOTPATCH ChangeServiceConfig2A( SC_HANDLE service, DWORD le
+         free( faw.lpRebootMsg );
+         free( faw.lpCommand );
+     }
+-    else if (level == SERVICE_CONFIG_PRESHUTDOWN_INFO || level == SERVICE_CONFIG_DELAYED_AUTO_START_INFO)
++    else if (level == SERVICE_CONFIG_PRESHUTDOWN_INFO || level == SERVICE_CONFIG_DELAYED_AUTO_START_INFO ||
++             level == SERVICE_CONFIG_FAILURE_ACTIONS_FLAG || level == SERVICE_CONFIG_SERVICE_SID_INFO)
+     {
+         r = ChangeServiceConfig2W( service, level, info );
+     }
++    else if (level == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
++    {
++        SERVICE_REQUIRED_PRIVILEGES_INFOA *priv = info;
++        SERVICE_REQUIRED_PRIVILEGES_INFOW privW;
++
++        privW.pmszRequiredPrivileges = strdup_multi_AtoW( priv->pmszRequiredPrivileges );
++        r = ChangeServiceConfig2W( service, level, &privW );
++        free( privW.pmszRequiredPrivileges );
++    }
+     else
+         SetLastError( ERROR_INVALID_PARAMETER );
+ 
+@@ -839,8 +849,50 @@ BOOL WINAPI DECLSPEC_HOTPATCH QueryServiceConfig2A( SC_HANDLE service, DWORD lev
+                 else configA->lpDescription = NULL;
+             }
+             break;
++        case SERVICE_CONFIG_FAILURE_ACTIONS:
++            if (buffer && bufferW)
++            {
++                SERVICE_FAILURE_ACTIONSA *configA = (SERVICE_FAILURE_ACTIONSA *)buffer;
++                SERVICE_FAILURE_ACTIONSW *configW = (SERVICE_FAILURE_ACTIONSW *)bufferW;
++                char *dst = (char *)(configA + 1), *end = (char *)buffer + size;
++
++                configA->dwResetPeriod = configW->dwResetPeriod;
++                configA->cActions      = configW->cActions;
++                configA->lpsaActions   = NULL;
++                if (configW->lpsaActions)
++                {
++                    memcpy( dst, configW->lpsaActions, configW->cActions * sizeof(SC_ACTION) );
++                    configA->lpsaActions = (SC_ACTION *)dst;
++                    dst += configW->cActions * sizeof(SC_ACTION);
++                }
++                configA->lpRebootMsg = configW->lpRebootMsg ? dst : NULL;
++                if (configW->lpRebootMsg)
++                    dst += WideCharToMultiByte( CP_ACP, 0, configW->lpRebootMsg, -1, dst, end - dst, NULL, NULL );
++                configA->lpCommand = configW->lpCommand ? dst : NULL;
++                if (configW->lpCommand)
++                    WideCharToMultiByte( CP_ACP, 0, configW->lpCommand, -1, dst, end - dst, NULL, NULL );
++            }
++            break;
++        case SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO:
++            if (buffer && bufferW)
++            {
++                SERVICE_REQUIRED_PRIVILEGES_INFOA *configA = (SERVICE_REQUIRED_PRIVILEGES_INFOA *)buffer;
++                SERVICE_REQUIRED_PRIVILEGES_INFOW *configW = (SERVICE_REQUIRED_PRIVILEGES_INFOW *)bufferW;
++
++                configA->pmszRequiredPrivileges = NULL;
++                if (configW->pmszRequiredPrivileges)
++                {
++                    configA->pmszRequiredPrivileges = (char *)(configA + 1);
++                    WideCharToMultiByte( CP_ACP, 0, configW->pmszRequiredPrivileges,
++                                         multisz_size( configW->pmszRequiredPrivileges ) / sizeof(WCHAR),
++                                         configA->pmszRequiredPrivileges, size - sizeof(*configA), NULL, NULL );
++                }
++            }
++            break;
+         case SERVICE_CONFIG_PRESHUTDOWN_INFO:
+         case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
++        case SERVICE_CONFIG_FAILURE_ACTIONS_FLAG:
++        case SERVICE_CONFIG_SERVICE_SID_INFO:
+             if (buffer && bufferW && *ret_size <= size)
+                 memcpy(buffer, bufferW, *ret_size);
+             break;
+@@ -854,6 +906,72 @@ BOOL WINAPI DECLSPEC_HOTPATCH QueryServiceConfig2A( SC_HANDLE service, DWORD lev
+     return TRUE;
+ }
+ 
++/* the settings with pointers; the service manager uses offsets instead */
++static BOOL query_config_strings( SC_HANDLE service, DWORD level, BYTE *buffer, DWORD size, DWORD *ret_size )
++{
++    DWORD err, alloc = 1024, needed = 0, header, header_wire;
++    BYTE *reply, *dst;
++
++    if (!ret_size) return set_error( ERROR_INVALID_ADDRESS );
++    for (;;)
++    {
++        if (!(reply = malloc( alloc ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++        __TRY
++        {
++            err = svcctl_QueryServiceConfig2W( service, level, reply, alloc, &needed );
++        }
++        __EXCEPT(rpc_filter)
++        {
++            err = map_exception_code( GetExceptionCode() );
++        }
++        __ENDTRY
++        if (err != ERROR_INSUFFICIENT_BUFFER || needed <= alloc) break;
++        free( reply );
++        alloc = needed;
++    }
++
++    if (!err)
++    {
++        if (level == SERVICE_CONFIG_FAILURE_ACTIONS)
++        {
++            header = sizeof(SERVICE_FAILURE_ACTIONSW);
++            header_wire = sizeof(struct service_failure_actions);
++        }
++        else
++        {
++            header = sizeof(SERVICE_REQUIRED_PRIVILEGES_INFOW);
++            header_wire = sizeof(DWORD);
++        }
++        *ret_size = needed - header_wire + header;
++        if (*ret_size > size) err = ERROR_INSUFFICIENT_BUFFER;
++        else
++        {
++            dst = buffer + header - header_wire;  /* offsets are from here */
++            memcpy( buffer + header, reply + header_wire, needed - header_wire );
++            if (level == SERVICE_CONFIG_FAILURE_ACTIONS)
++            {
++                const struct service_failure_actions *src = (const struct service_failure_actions *)reply;
++                SERVICE_FAILURE_ACTIONSW *info = (SERVICE_FAILURE_ACTIONSW *)buffer;
++
++                info->dwResetPeriod = src->reset_period;
++                info->cActions      = src->count;
++                info->lpRebootMsg   = src->reboot_message ? (WCHAR *)(dst + src->reboot_message) : NULL;
++                info->lpCommand     = src->command ? (WCHAR *)(dst + src->command) : NULL;
++                info->lpsaActions   = src->actions ? (SC_ACTION *)(dst + src->actions) : NULL;
++            }
++            else
++            {
++                SERVICE_REQUIRED_PRIVILEGES_INFOW *info = (SERVICE_REQUIRED_PRIVILEGES_INFOW *)buffer;
++                DWORD offset = *(DWORD *)reply;
++
++                info->pmszRequiredPrivileges = offset ? (WCHAR *)(dst + offset) : NULL;
++            }
++        }
++    }
++    free( reply );
++    return set_error( err );
++}
++
+ /******************************************************************************
+  *     QueryServiceConfig2W   (sechost.@)
+  */
+@@ -883,9 +1001,15 @@ BOOL WINAPI DECLSPEC_HOTPATCH QueryServiceConfig2W( SC_HANDLE service, DWORD lev
+ 
+     case SERVICE_CONFIG_PRESHUTDOWN_INFO:
+     case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
++    case SERVICE_CONFIG_FAILURE_ACTIONS_FLAG:
++    case SERVICE_CONFIG_SERVICE_SID_INFO:
+         bufptr = buffer;
+         break;
+ 
++    case SERVICE_CONFIG_FAILURE_ACTIONS:
++    case SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO:
++        return query_config_strings( service, level, buffer, size, ret_size );
++
+     default:
+         FIXME("Level %ld not implemented\n", level);
+         SetLastError(ERROR_INVALID_LEVEL);
+@@ -949,6 +1073,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH QueryServiceConfig2W( SC_HANDLE service, DWORD lev
+     }
+     case SERVICE_CONFIG_PRESHUTDOWN_INFO:
+     case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
++    case SERVICE_CONFIG_FAILURE_ACTIONS_FLAG:
++    case SERVICE_CONFIG_SERVICE_SID_INFO:
+         return set_error( err );
+ 
+     default:
+@@ -1295,52 +1421,122 @@ BOOL WINAPI DECLSPEC_HOTPATCH EnumServicesStatusExW( SC_HANDLE manager, SC_ENUM_
+ /******************************************************************************
+  *     EnumDependentServicesW   (sechost.@)
+  */
+-BOOL WINAPI EnumDependentServicesW( SC_HANDLE hService, DWORD dwServiceState,
+-                                    LPENUM_SERVICE_STATUSW lpServices, DWORD cbBufSize,
+-                                    LPDWORD pcbBytesNeeded, LPDWORD lpServicesReturned )
+-{
+-    FIXME("%p 0x%08lx %p 0x%08lx %p %p - stub\n", hService, dwServiceState,
+-          lpServices, cbBufSize, pcbBytesNeeded, lpServicesReturned);
++BOOL WINAPI EnumDependentServicesW( SC_HANDLE service, DWORD state, ENUM_SERVICE_STATUSW *status,
++                                    DWORD size, DWORD *ret_size, DWORD *ret_count )
++{
++    /* the real structure is larger */
++    static const DWORD extra = sizeof(*status) - sizeof(struct enum_service_status);
++    struct enum_service_status *entries;
++    DWORD err, alloc = 4096, needed, count, i;
++    BYTE *buffer, *dst;
++    WCHAR *name;
+ 
+-    *lpServicesReturned = 0;
+-    return TRUE;
++    TRACE( "%p %#lx %p %lu %p %p\n", service, state, status, size, ret_size, ret_count );
++
++    if (!service) return set_error( ERROR_INVALID_HANDLE );
++    if (!ret_size || !ret_count || (!status && size)) return set_error( ERROR_INVALID_ADDRESS );
++
++    for (;;)
++    {
++        if (!(buffer = malloc( alloc ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++        __TRY
++        {
++            err = svcctl_EnumDependentServicesW( service, state, buffer, alloc, &needed, &count );
++        }
++        __EXCEPT(rpc_filter)
++        {
++            err = map_exception_code( GetExceptionCode() );
++        }
++        __ENDTRY
++        if (err != ERROR_MORE_DATA || needed <= alloc) break;
++        free( buffer );
++        alloc = needed + 1024;
++    }
++
++    *ret_size = *ret_count = 0;
++    if (!err)
++    {
++        *ret_size = needed + count * extra;
++        if (*ret_size > size) err = ERROR_MORE_DATA;
++        else
++        {
++            entries = (struct enum_service_status *)buffer;
++            dst = (BYTE *)(status + count);
++            for (i = 0; i < count; i++)
++            {
++                name = (WCHAR *)(buffer + entries[i].service_name);
++                status[i].lpServiceName = wcscpy( (WCHAR *)dst, name );
++                dst += (wcslen( name ) + 1) * sizeof(WCHAR);
++                status[i].lpDisplayName = NULL;
++                if (entries[i].display_name)
++                {
++                    name = (WCHAR *)(buffer + entries[i].display_name);
++                    status[i].lpDisplayName = wcscpy( (WCHAR *)dst, name );
++                    dst += (wcslen( name ) + 1) * sizeof(WCHAR);
++                }
++                status[i].ServiceStatus = entries[i].service_status;
++            }
++            *ret_count = count;
++            *ret_size = 0;
++        }
++    }
++    free( buffer );
++    return set_error( err );
+ }
+ 
+ /******************************************************************************
+  *     QueryServiceObjectSecurity   (sechost.@)
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH QueryServiceObjectSecurity( SC_HANDLE service, SECURITY_INFORMATION type,
+-                                                          PSECURITY_DESCRIPTOR ret_descriptor, DWORD size, DWORD *ret_size )
++                                                          PSECURITY_DESCRIPTOR descriptor, DWORD size, DWORD *ret_size )
+ {
+-    SECURITY_DESCRIPTOR descriptor;
+-    NTSTATUS status;
+-    ACL acl;
+-
+-    FIXME( "%p %ld %p %lu %p - semi-stub\n", service, type, ret_descriptor, size, ret_size );
+-
+-    if (type != DACL_SECURITY_INFORMATION)
+-        FIXME("information %ld not supported\n", type);
+-
+-    InitializeSecurityDescriptor( &descriptor, SECURITY_DESCRIPTOR_REVISION );
++    BYTE dummy;
++    DWORD err;
+ 
+-    InitializeAcl( &acl, sizeof(ACL), ACL_REVISION );
+-    SetSecurityDescriptorDacl( &descriptor, TRUE, &acl, TRUE );
++    TRACE( "%p %#lx %p %lu %p\n", service, type, descriptor, size, ret_size );
+ 
+-    status = RtlMakeSelfRelativeSD( &descriptor, ret_descriptor, &size );
+-    *ret_size = size;
++    if (!ret_size || (!descriptor && size)) return set_error( ERROR_INVALID_ADDRESS );
++    __TRY
++    {
++        err = svcctl_QueryServiceObjectSecurity( service, type, descriptor ? descriptor : &dummy, size, ret_size );
++    }
++    __EXCEPT(rpc_filter)
++    {
++        err = map_exception_code( GetExceptionCode() );
++    }
++    __ENDTRY
+ 
+-    return set_error( RtlNtStatusToDosError( status ) );
++    return set_error( err );
+ }
+ 
+ /******************************************************************************
+  *     SetServiceObjectSecurity   (sechost.@)
+  */
+-BOOL WINAPI SetServiceObjectSecurity(SC_HANDLE hService,
+-       SECURITY_INFORMATION dwSecurityInformation,
+-       PSECURITY_DESCRIPTOR lpSecurityDescriptor)
++BOOL WINAPI SetServiceObjectSecurity( SC_HANDLE service, SECURITY_INFORMATION type, PSECURITY_DESCRIPTOR descriptor )
+ {
+-    FIXME("%p %ld %p\n", hService, dwSecurityInformation, lpSecurityDescriptor);
+-    return TRUE;
++    PSECURITY_DESCRIPTOR relative;
++    ULONG size = 0;
++    DWORD err;
++
++    TRACE( "%p %#lx %p\n", service, type, descriptor );
++
++    if (!RtlValidSecurityDescriptor( descriptor )) return set_error( ERROR_INVALID_SECURITY_DESCR );
++    RtlMakeSelfRelativeSD( descriptor, NULL, &size );
++    if (!(relative = malloc( size ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    if (!(err = RtlNtStatusToDosError( RtlMakeSelfRelativeSD( descriptor, relative, &size ))))
++    {
++        __TRY
++        {
++            err = svcctl_SetServiceObjectSecurity( service, type, relative, size );
++        }
++        __EXCEPT(rpc_filter)
++        {
++            err = map_exception_code( GetExceptionCode() );
++        }
++        __ENDTRY
++    }
++    free( relative );
++    return set_error( err );
+ }
+ 
+ static DWORD WINAPI notify_thread(void *user)
+diff --git a/include/wine/svcctl.idl b/include/wine/svcctl.idl
+index 74b939dd..beec0c9a 100644
+--- a/include/wine/svcctl.idl
++++ b/include/wine/svcctl.idl
+@@ -229,6 +229,16 @@ struct enum_service_status_process
+     SERVICE_STATUS_PROCESS service_status_process;
+ };
+ 
++/* internal versions of other structures; offsets are from their beginning, 0 if something is missing */
++struct service_failure_actions
++{
++    DWORD reset_period;
++    DWORD reboot_message;
++    DWORD command;
++    DWORD count;
++    DWORD actions;
++};
++
+ struct service_description
+ {
+     USHORT size;
+diff --git a/programs/services/Makefile.in b/programs/services/Makefile.in
+index 27f4bdad..370b2d3f 100644
+--- a/programs/services/Makefile.in
++++ b/programs/services/Makefile.in
+@@ -4,6 +4,7 @@ IMPORTS   = rpcrt4 advapi32 userenv setupapi
+ EXTRADLLFLAGS = -mwindows
+ 
+ SOURCES = \
++	config.c \
+ 	driver.c \
+ 	rpc.c \
+ 	services.c \
+diff --git a/programs/services/config.c b/programs/services/config.c
+new file mode 100644
+index 00000000..6d09db6b
+--- /dev/null
++++ b/programs/services/config.c
+@@ -0,0 +1,521 @@
++/*
++ * Services - settings that only the registry remembers
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define WIN32_LEAN_AND_MEAN
++
++#include <stdarg.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include <windows.h>
++#include <winsvc.h>
++#include <winternl.h>
++#include <sddl.h>
++
++#include "wine/debug.h"
++#include "svcctl.h"
++
++#include "services.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(service);
++
++/* what a service has in its value "FailureActions", followed by the actions */
++struct stored_actions
++{
++    DWORD reset_period;
++    DWORD unused[2];
++    DWORD count;
++    DWORD actions;
++};
++
++static DWORD open_service_key(const struct service_entry *service, REGSAM access, HKEY *key)
++{
++    return RegOpenKeyExW(service->db->root_key, service->name, 0, access, key);
++}
++
++static void *read_value(HKEY key, const WCHAR *name, DWORD flags, DWORD *ret_size)
++{
++    DWORD size = 0;
++    void *data;
++
++    *ret_size = 0;
++    if (RegGetValueW(key, NULL, name, flags, NULL, NULL, &size) || !size) return NULL;
++    if (!(data = malloc(size))) return NULL;
++    if (RegGetValueW(key, NULL, name, flags, NULL, data, &size))
++    {
++        free(data);
++        return NULL;
++    }
++    *ret_size = size;
++    return data;
++}
++
++static DWORD delete_value(HKEY key, const WCHAR *name)
++{
++    DWORD err = RegDeleteValueW(key, name);
++    return err == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : err;
++}
++
++static DWORD set_string(HKEY key, const WCHAR *name, const WCHAR *str)
++{
++    if (!str) return ERROR_SUCCESS;     /* it stays as it is */
++    if (!*str) return delete_value(key, name);
++    return RegSetValueExW(key, name, 0, REG_SZ, (const BYTE *)str, (lstrlenW(str) + 1) * sizeof(WCHAR));
++}
++
++static struct stored_actions *read_actions(HKEY key)
++{
++    struct stored_actions *stored;
++    DWORD size;
++
++    if (!(stored = read_value(key, L"FailureActions", RRF_RT_REG_BINARY, &size))) return NULL;
++    if (size >= sizeof(*stored) && stored->actions >= sizeof(*stored) && stored->actions <= size
++            && !(stored->actions % sizeof(DWORD))
++            && stored->count <= (size - stored->actions) / sizeof(SC_ACTION)) return stored;
++    WINE_WARN("strange failure actions, %lu bytes\n", size);
++    free(stored);
++    return NULL;
++}
++
++DWORD set_failure_actions(struct service_entry *service, const SERVICE_FAILURE_ACTIONSW *info)
++{
++    struct stored_actions *stored;
++    DWORD err, size;
++    HKEY key;
++
++    if (service->config.dwServiceType & SERVICE_DRIVER) return ERROR_CANNOT_DETECT_DRIVER_FAILURE;
++    if ((err = open_service_key(service, KEY_SET_VALUE, &key))) return err;
++
++    if (!(err = set_string(key, L"RebootMessage", info->lpRebootMsg)))
++        err = set_string(key, L"FailureCommand", info->lpCommand);
++    if (!err && info->lpsaActions)
++    {
++        size = sizeof(*stored) + info->cActions * sizeof(SC_ACTION);
++        if (!info->cActions) err = delete_value(key, L"FailureActions");
++        else if (!(stored = calloc(1, size))) err = ERROR_NOT_ENOUGH_SERVER_MEMORY;
++        else
++        {
++            stored->reset_period = info->dwResetPeriod;
++            stored->count        = info->cActions;
++            stored->actions      = sizeof(*stored);
++            memcpy(stored + 1, info->lpsaActions, info->cActions * sizeof(SC_ACTION));
++            err = RegSetValueExW(key, L"FailureActions", 0, REG_BINARY, (BYTE *)stored, size);
++            free(stored);
++        }
++    }
++    RegCloseKey(key);
++    return err;
++}
++
++DWORD set_service_dword(struct service_entry *service, const WCHAR *name, DWORD value)
++{
++    DWORD err;
++    HKEY key;
++
++    if ((err = open_service_key(service, KEY_SET_VALUE, &key))) return err;
++    if (value) err = RegSetValueExW(key, name, 0, REG_DWORD, (BYTE *)&value, sizeof(value));
++    else err = delete_value(key, name);
++    RegCloseKey(key);
++    return err;
++}
++
++DWORD set_required_privileges(struct service_entry *service, const BYTE *names, DWORD size)
++{
++    DWORD err;
++    HKEY key;
++
++    if (size % sizeof(WCHAR)) return ERROR_INVALID_PARAMETER;
++    if ((err = open_service_key(service, KEY_SET_VALUE, &key))) return err;
++    if (size > sizeof(WCHAR)) err = RegSetValueExW(key, L"RequiredPrivileges", 0, REG_MULTI_SZ, names, size);
++    else err = delete_value(key, L"RequiredPrivileges");
++    RegCloseKey(key);
++    return err;
++}
++
++/* add some data to an answer, returns its offset */
++static DWORD append(BYTE *buffer, DWORD size, DWORD *pos, const void *data, DWORD len)
++{
++    DWORD offset = *pos;
++
++    if (!data) return 0;
++    if (offset <= size && len <= size - offset) memcpy(buffer + offset, data, len);
++    *pos += len;
++    return offset;
++}
++
++DWORD query_stored_config(struct service_entry *service, DWORD level, BYTE *buffer, DWORD size, DWORD *needed)
++{
++    DWORD err, len;
++    HKEY key;
++
++    if ((err = open_service_key(service, KEY_QUERY_VALUE, &key))) return err;
++    switch (level)
++    {
++    case SERVICE_CONFIG_FAILURE_ACTIONS:
++    {
++        struct service_failure_actions *info = (struct service_failure_actions *)buffer, reply = {0};
++        struct stored_actions *stored = read_actions(key);
++        DWORD pos = sizeof(*info);
++        void *str;
++
++        if (stored)
++        {
++            reply.reset_period = stored->reset_period;
++            reply.count        = stored->count;
++            reply.actions      = append(buffer, size, &pos, (BYTE *)stored + stored->actions, stored->count * sizeof(SC_ACTION));
++            free(stored);
++        }
++        str = read_value(key, L"RebootMessage", RRF_RT_REG_SZ, &len);
++        reply.reboot_message = append(buffer, size, &pos, str, len);
++        free(str);
++        str = read_value(key, L"FailureCommand", RRF_RT_REG_SZ, &len);
++        reply.command = append(buffer, size, &pos, str, len);
++        free(str);
++        if (size >= sizeof(reply)) *info = reply;
++        *needed = pos;
++        break;
++    }
++    case SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO:
++    {
++        DWORD pos = sizeof(DWORD), offset;
++        void *names = read_value(key, L"RequiredPrivileges", RRF_RT_REG_MULTI_SZ, &len);
++
++        offset = append(buffer, size, &pos, names, len);
++        free(names);
++        if (size >= sizeof(offset)) *(DWORD *)buffer = offset;
++        *needed = pos;
++        break;
++    }
++    case SERVICE_CONFIG_FAILURE_ACTIONS_FLAG:
++    case SERVICE_CONFIG_SERVICE_SID_INFO:
++    {
++        const WCHAR *name = level == SERVICE_CONFIG_SERVICE_SID_INFO ? L"ServiceSidType" : L"FailureActionsOnNonCrashFailures";
++        DWORD value = 0;
++
++        len = sizeof(value);
++        if (RegGetValueW(key, NULL, name, RRF_RT_REG_DWORD, NULL, &value, &len)) value = 0;
++        if (size >= sizeof(value)) *(DWORD *)buffer = value;
++        *needed = sizeof(value);
++        break;
++    }
++    }
++    RegCloseKey(key);
++    return size < *needed ? ERROR_INSUFFICIENT_BUFFER : ERROR_SUCCESS;
++}
++
++/*
++ * Security descriptors.  They are stored, but nobody is refused because of them.
++ */
++
++static const WCHAR service_security[] =
++    L"O:SYG:SYD:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
++static const WCHAR manager_security[] =
++    L"O:SYG:SYD:(A;;CC;;;AU)(A;;CCLCRPRC;;;IU)(A;;CCLCRPRC;;;SU)(A;;CCLCRPWPRC;;;SY)(A;;KA;;;BA)";
++
++/* without a service it is the service manager's */
++static SECURITY_DESCRIPTOR *get_security(struct service_entry *service)
++{
++    SECURITY_DESCRIPTOR *sd = NULL, *ret;
++    DWORD size = 0;
++    ULONG len;
++    HKEY key;
++
++    if (service && !open_service_key(service, KEY_QUERY_VALUE, &key))
++    {
++        HKEY subkey;
++
++        if (!RegOpenKeyExW(key, L"Security", 0, KEY_QUERY_VALUE, &subkey))
++        {
++            ret = read_value(subkey, L"Security", RRF_RT_REG_BINARY, &size);
++            RegCloseKey(subkey);
++            RegCloseKey(key);
++            if (ret && RtlValidRelativeSecurityDescriptor(ret, size, 0)) return ret;
++            free(ret);
++        }
++        else RegCloseKey(key);
++    }
++    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(service ? service_security : manager_security,
++                                                              SDDL_REVISION_1, (void **)&sd, &len)) return NULL;
++    if ((ret = malloc(len))) memcpy(ret, sd, len);
++    LocalFree(sd);
++    return ret;
++}
++
++/* copy parts of a descriptor to an absolute one */
++static void copy_security_parts(SECURITY_DESCRIPTOR *dst, SECURITY_DESCRIPTOR *src, SECURITY_INFORMATION info)
++{
++    BOOLEAN defaulted, present;
++    PSID sid;
++    ACL *acl;
++
++    if ((info & OWNER_SECURITY_INFORMATION) && !RtlGetOwnerSecurityDescriptor(src, &sid, &defaulted))
++        RtlSetOwnerSecurityDescriptor(dst, sid, defaulted);
++    if ((info & GROUP_SECURITY_INFORMATION) && !RtlGetGroupSecurityDescriptor(src, &sid, &defaulted))
++        RtlSetGroupSecurityDescriptor(dst, sid, defaulted);
++    if ((info & DACL_SECURITY_INFORMATION) && !RtlGetDaclSecurityDescriptor(src, &present, &acl, &defaulted) && present)
++        RtlSetDaclSecurityDescriptor(dst, TRUE, acl, defaulted);
++    if ((info & SACL_SECURITY_INFORMATION) && !RtlGetSaclSecurityDescriptor(src, &present, &acl, &defaulted) && present)
++        RtlSetSaclSecurityDescriptor(dst, TRUE, acl, defaulted);
++}
++
++DWORD query_service_security(struct service_entry *service, SECURITY_INFORMATION info, BYTE *buffer, DWORD size,
++                             DWORD *needed)
++{
++    SECURITY_DESCRIPTOR *sd, parts;
++    NTSTATUS status;
++    ULONG len = size;
++
++    if (!(sd = get_security(service))) return ERROR_NOT_ENOUGH_SERVER_MEMORY;
++    RtlCreateSecurityDescriptor(&parts, SECURITY_DESCRIPTOR_REVISION);
++    copy_security_parts(&parts, sd, info);
++    status = RtlMakeSelfRelativeSD(&parts, buffer, &len);
++    *needed = len;
++    free(sd);
++    if (status == STATUS_BUFFER_TOO_SMALL) return ERROR_INSUFFICIENT_BUFFER;
++    return RtlNtStatusToDosError(status);
++}
++
++DWORD set_service_security(struct service_entry *service, SECURITY_INFORMATION info, BYTE *buffer, DWORD size)
++{
++    SECURITY_DESCRIPTOR *sd, *stored, parts;
++    HKEY key, subkey;
++    ULONG len = 0;
++    DWORD err;
++
++    if (!RtlValidRelativeSecurityDescriptor(buffer, size, 0)) return ERROR_INVALID_SECURITY_DESCR;
++    if (!(sd = get_security(service))) return ERROR_NOT_ENOUGH_SERVER_MEMORY;
++    RtlCreateSecurityDescriptor(&parts, SECURITY_DESCRIPTOR_REVISION);
++    copy_security_parts(&parts, sd, ~info);
++    copy_security_parts(&parts, (SECURITY_DESCRIPTOR *)buffer, info);
++    RtlMakeSelfRelativeSD(&parts, NULL, &len);
++    if (!(stored = malloc(len))) err = ERROR_NOT_ENOUGH_SERVER_MEMORY;
++    else if (!(err = RtlNtStatusToDosError(RtlMakeSelfRelativeSD(&parts, stored, &len)))
++            && !(err = open_service_key(service, KEY_CREATE_SUB_KEY, &key)))
++    {
++        if (!(err = RegCreateKeyExW(key, L"Security", 0, NULL, 0, KEY_SET_VALUE, NULL, &subkey, NULL)))
++        {
++            err = RegSetValueExW(subkey, L"Security", 0, REG_BINARY, (BYTE *)stored, len);
++            RegCloseKey(subkey);
++        }
++        RegCloseKey(key);
++    }
++    free(stored);
++    free(sd);
++    return err;
++}
++
++/*
++ * Services that need others
++ */
++
++static BOOL depends_on(const struct service_entry *service, const WCHAR *name)
++{
++    const WCHAR *p;
++
++    for (p = service->dependOnServices; p && *p; p += lstrlenW(p) + 1) if (!wcsicmp(p, name)) return TRUE;
++    return FALSE;
++}
++
++/* The order is one in which they can be stopped: what depends on a dependent comes before it. */
++static void find_dependents(struct service_entry *service, struct service_entry **visited, unsigned int *visited_count,
++                            struct service_entry **found, unsigned int *count)
++{
++    struct service_entry *other;
++    unsigned int i;
++
++    LIST_FOR_EACH_ENTRY(other, &service->db->services, struct service_entry, entry)
++    {
++        if (!depends_on(other, service->name)) continue;
++        for (i = 0; i < *visited_count; i++) if (visited[i] == other) break;
++        if (i < *visited_count) continue;
++        visited[(*visited_count)++] = other;
++        find_dependents(other, visited, visited_count, found, count);
++        found[(*count)++] = other;
++    }
++}
++
++/* returns a list that has to be freed; the database has to be locked as long as it is used */
++struct service_entry **get_dependents(struct service_entry *service, unsigned int *count)
++{
++    struct service_entry **visited, **found = NULL;
++    unsigned int total = list_count(&service->db->services) + 1, visited_count = 0;
++
++    *count = 0;
++    visited = calloc(total, sizeof(*visited));
++    if (visited && (found = calloc(total, sizeof(*found))))
++    {
++        visited[visited_count++] = service;
++        find_dependents(service, visited, &visited_count, found, count);
++    }
++    free(visited);
++    return found;
++}
++
++BOOL has_running_dependents(struct service_entry *service)
++{
++    struct service_entry **dependents;
++    unsigned int i, count;
++    BOOL ret = FALSE;
++
++    if (!(dependents = get_dependents(service, &count))) return FALSE;
++    for (i = 0; i < count && !ret; i++) ret = dependents[i]->status.dwCurrentState != SERVICE_STOPPED;
++    free(dependents);
++    return ret;
++}
++
++/*
++ * What happens when a service fails
++ */
++
++struct failure
++{
++    struct service_entry *service;
++    SC_ACTION_TYPE        type;
++    unsigned int          count;
++    WCHAR                *command;
++};
++
++/* the place in the command line for the number of failures */
++static WCHAR *expand_command(const WCHAR *command, unsigned int count)
++{
++    WCHAR *ret, *p;
++    WCHAR number[16];
++    size_t len = lstrlenW(command) + 1;
++    const WCHAR *s;
++
++    swprintf(number, ARRAY_SIZE(number), L"%u", count);
++    for (s = command; (s = wcsstr(s, L"%1%")); s += 3) len += lstrlenW(number);
++    if (!(ret = p = malloc(len * sizeof(WCHAR)))) return NULL;
++    while ((s = wcsstr(command, L"%1%")))
++    {
++        memcpy(p, command, (s - command) * sizeof(WCHAR));
++        p += s - command;
++        lstrcpyW(p, number);
++        p += lstrlenW(number);
++        command = s + 3;
++    }
++    lstrcpyW(p, command);
++    return ret;
++}
++
++static void CALLBACK failure_callback(TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer)
++{
++    struct failure *failure = context;
++    struct service_entry *service = failure->service;
++    STARTUPINFOW startup = {sizeof(startup)};
++    PROCESS_INFORMATION process;
++    WCHAR *command;
++    DWORD err;
++
++    if (failure->type == SC_ACTION_RUN_COMMAND)
++    {
++        if (failure->command && (command = expand_command(failure->command, failure->count)))
++        {
++            if (CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT, environment, NULL,
++                               &startup, &process))
++            {
++                CloseHandle(process.hThread);
++                CloseHandle(process.hProcess);
++            }
++            else WINE_WARN("can't run %s, error %lu\n", wine_dbgstr_w(command), GetLastError());
++            free(command);
++        }
++    }
++    else
++    {
++        scmdatabase_lock_startup(service->db, INFINITE);
++        if (service->status.dwCurrentState == SERVICE_STOPPED && !is_marked_for_delete(service)
++                && service->config.dwStartType != SERVICE_DISABLED)
++        {
++            WINE_TRACE("starting %s again\n", wine_dbgstr_w(service->name));
++            if ((err = service_start(service, 0, NULL)))
++                WINE_WARN("%s did not start again, error %lu\n", wine_dbgstr_w(service->name), err);
++        }
++        scmdatabase_unlock_startup(service->db);
++    }
++    release_service(service);
++    free(failure->command);
++    free(failure);
++    CloseThreadpoolTimer(timer);
++}
++
++/* The database is locked. */
++void service_failed(struct service_entry *service, BOOL crashed)
++{
++    struct stored_actions *stored;
++    struct failure *failure;
++    const SC_ACTION *action;
++    LARGE_INTEGER due;
++    ULONGLONG now = GetTickCount64(), delay;
++    TP_TIMER *timer;
++    FILETIME time;
++    DWORD size, flag = 0;
++    HKEY key;
++
++    if (is_marked_for_delete(service) || (service->config.dwServiceType & SERVICE_DRIVER)) return;
++    if (WaitForSingleObject(exit_event, 0) != WAIT_TIMEOUT) return;
++    if (open_service_key(service, KEY_QUERY_VALUE, &key)) return;
++
++    size = sizeof(flag);
++    if ((!crashed && (RegGetValueW(key, NULL, L"FailureActionsOnNonCrashFailures", RRF_RT_REG_DWORD, NULL, &flag, &size)
++                      || !flag))
++            || !(stored = read_actions(key)))
++    {
++        RegCloseKey(key);
++        return;
++    }
++
++    if (service->failures && stored->reset_period != INFINITE
++            && now - service->last_failure >= (ULONGLONG)stored->reset_period * 1000) service->failures = 0;
++    /* a service that never comes far would keep the computer busy */
++    if (now - service->last_failure < 60000) service->quick_failures++;
++    else service->quick_failures = 0;
++    service->failures++;
++    service->last_failure = now;
++
++    if (stored->count && (failure = calloc(1, sizeof(*failure))))
++    {
++        action = (const SC_ACTION *)((BYTE *)stored + stored->actions) + min(service->failures, stored->count) - 1;
++        failure->type    = action->Type;
++        failure->count   = service->failures;
++        failure->command = read_value(key, L"FailureCommand", RRF_RT_REG_SZ, &size);
++        failure->service = service;
++        delay = max(action->Delay, min(service->quick_failures, 60) * 1000);
++        WINE_TRACE("%s has failed %u times, action %u in %I64u ms\n", wine_dbgstr_w(service->name), service->failures,
++                   failure->type, delay);
++        if (failure->type == SC_ACTION_REBOOT) WINE_FIXME("not restarting the computer for %s\n", wine_dbgstr_w(service->name));
++
++        if ((failure->type == SC_ACTION_RESTART || failure->type == SC_ACTION_RUN_COMMAND)
++                && (timer = CreateThreadpoolTimer(failure_callback, failure, NULL)))
++        {
++            InterlockedIncrement(&service->ref_count);
++            due.QuadPart = delay * -10000;
++            time.dwLowDateTime  = due.u.LowPart;
++            time.dwHighDateTime = due.u.HighPart;
++            SetThreadpoolTimer(timer, &time, 0, 0);
++        }
++        else
++        {
++            free(failure->command);
++            free(failure);
++        }
++    }
++    free(stored);
++    RegCloseKey(key);
++}
+diff --git a/programs/services/rpc.c b/programs/services/rpc.c
+index 6aa28a86..efe047c6 100644
+--- a/programs/services/rpc.c
++++ b/programs/services/rpc.c
+@@ -956,6 +956,7 @@ DWORD __cdecl svcctl_SetServiceStatus(SC_RPC_HANDLE handle, SERVICE_STATUS *stat
+ {
+     struct sc_service_handle *service;
+     struct process_entry *process;
++    BOOL failed = FALSE;
+     DWORD err;
+ 
+     WINE_TRACE("(%p, %p)\n", handle, status);
+@@ -984,9 +985,11 @@ DWORD __cdecl svcctl_SetServiceStatus(SC_RPC_HANDLE handle, SERVICE_STATUS *stat
+         if (service->service_entry->shared_process && process->use_count <= 1)
+             shutdown_shared_process(process);
+         release_process(process);
++        failed = status->dwWin32ExitCode != NO_ERROR;
+     }
+ 
+     notify_service_state(service->service_entry);
++    if (failed) service_failed(service->service_entry, FALSE);
+     service_unlock(service->service_entry);
+ 
+     return ERROR_SUCCESS;
+@@ -1024,10 +1027,17 @@ DWORD __cdecl svcctl_ChangeServiceConfig2W( SC_RPC_HANDLE hService, SC_RPC_CONFI
+         }
+         break;
+     case SERVICE_CONFIG_FAILURE_ACTIONS:
+-        WINE_FIXME( "SERVICE_CONFIG_FAILURE_ACTIONS not implemented: period %lu msg %s cmd %s\n",
+-                    config.actions->dwResetPeriod,
+-                    wine_dbgstr_w(config.actions->lpRebootMsg),
+-                    wine_dbgstr_w(config.actions->lpCommand) );
++    {
++        BOOL restart = FALSE;
++        unsigned int i;
++
++        for (i = 0; config.actions->lpsaActions && i < config.actions->cActions; i++)
++            if (config.actions->lpsaActions[i].Type == SC_ACTION_RESTART) restart = TRUE;
++        if (restart && (err = validate_service_handle( hService, SERVICE_START, &service ))) return err;
++        service_lock( service->service_entry );
++        err = set_failure_actions( service->service_entry, config.actions );
++        service_unlock( service->service_entry );
++    }
+         break;
+     case SERVICE_CONFIG_PRESHUTDOWN_INFO:
+         WINE_TRACE( "changing service %p preshutdown timeout to %ld\n",
+@@ -1050,8 +1060,24 @@ DWORD __cdecl svcctl_ChangeServiceConfig2W( SC_RPC_HANDLE hService, SC_RPC_CONFI
+         service_unlock( service->service_entry );
+         break;
+     case SERVICE_CONFIG_SERVICE_SID_INFO:
+-        WINE_FIXME( "SERVICE_CONFIG_SERVICE_SID_INFO not implemented: type %lu\n",
+-                    config.sid->dwServiceSidType );
++        if (config.sid->dwServiceSidType != SERVICE_SID_TYPE_NONE
++                && config.sid->dwServiceSidType != SERVICE_SID_TYPE_UNRESTRICTED
++                && config.sid->dwServiceSidType != SERVICE_SID_TYPE_RESTRICTED) return ERROR_INVALID_PARAMETER;
++        service_lock( service->service_entry );
++        err = set_service_dword( service->service_entry, L"ServiceSidType", config.sid->dwServiceSidType );
++        service_unlock( service->service_entry );
++        break;
++    case SERVICE_CONFIG_FAILURE_ACTIONS_FLAG:
++        service_lock( service->service_entry );
++        err = set_service_dword( service->service_entry, L"FailureActionsOnNonCrashFailures",
++                                 config.actionsflag->fFailureActionsOnNonCrashFailures != 0 );
++        service_unlock( service->service_entry );
++        break;
++    case SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO:
++        service_lock( service->service_entry );
++        err = set_required_privileges( service->service_entry, config.privinfo->pRequiredPrivileges,
++                                       config.privinfo->pRequiredPrivileges ? config.privinfo->cbRequiredPrivileges : 0 );
++        service_unlock( service->service_entry );
+         break;
+     default:
+         WINE_FIXME("level %lu not implemented\n", config.dwInfoLevel);
+@@ -1126,6 +1152,15 @@ DWORD __cdecl svcctl_QueryServiceConfig2W( SC_RPC_HANDLE hService, DWORD level,
+         service_unlock(service->service_entry);
+         break;
+ 
++    case SERVICE_CONFIG_FAILURE_ACTIONS:
++    case SERVICE_CONFIG_FAILURE_ACTIONS_FLAG:
++    case SERVICE_CONFIG_SERVICE_SID_INFO:
++    case SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO:
++        service_lock(service->service_entry);
++        err = query_stored_config(service->service_entry, level, buffer, size, needed);
++        service_unlock(service->service_entry);
++        break;
++
+     default:
+         WINE_FIXME("level %lu not implemented\n", level);
+         err = ERROR_INVALID_LEVEL;
+@@ -1394,6 +1429,9 @@ DWORD __cdecl svcctl_ControlService(
+         break;
+     }
+ 
++    if (result == ERROR_SUCCESS && dwControl == SERVICE_CONTROL_STOP && has_running_dependents(service->service_entry))
++        result = ERROR_DEPENDENT_SERVICES_RUNNING;
++
+     if (result == ERROR_SUCCESS && service->service_entry->force_shutdown)
+     {
+         result = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+@@ -1529,6 +1567,67 @@ static BOOL map_state(DWORD state, DWORD mask)
+     return FALSE;
+ }
+ 
++DWORD __cdecl svcctl_EnumDependentServicesW(
++    SC_RPC_HANDLE handle,
++    DWORD state,
++    BYTE *buffer,
++    DWORD size,
++    DWORD *needed,
++    DWORD *returned)
++{
++    struct enum_service_status *status = (struct enum_service_status *)buffer;
++    struct service_entry **dependents;
++    struct sc_service_handle *service;
++    unsigned int i, count, found = 0;
++    DWORD err, total = 0, len;
++
++    WINE_TRACE("(%p, %lx, %lu)\n", handle, state, size);
++
++    *needed = *returned = 0;
++    memset(buffer, 0, size);
++    if ((err = validate_service_handle(handle, SERVICE_ENUMERATE_DEPENDENTS, &service))) return err;
++    if (!state || (state & ~SERVICE_STATE_ALL)) return ERROR_INVALID_PARAMETER;
++
++    service_lock(service->service_entry);
++    if (!(dependents = get_dependents(service->service_entry, &count)))
++    {
++        service_unlock(service->service_entry);
++        return ERROR_NOT_ENOUGH_SERVER_MEMORY;
++    }
++    for (i = 0; i < count; i++)
++    {
++        if (!map_state(dependents[i]->status.dwCurrentState, state)) continue;
++        dependents[found++] = dependents[i];
++        total += sizeof(*status) + (lstrlenW(dependents[i]->name) + 1) * sizeof(WCHAR);
++        if (dependents[i]->config.lpDisplayName) total += (lstrlenW(dependents[i]->config.lpDisplayName) + 1) * sizeof(WCHAR);
++    }
++    *needed = total;
++    if (total > size) err = ERROR_MORE_DATA;
++    else
++    {
++        total = found * sizeof(*status);
++        for (i = 0; i < found; i++)
++        {
++            len = (lstrlenW(dependents[i]->name) + 1) * sizeof(WCHAR);
++            memcpy(buffer + total, dependents[i]->name, len);
++            status[i].service_name = total;
++            total += len;
++            if (dependents[i]->config.lpDisplayName)
++            {
++                len = (lstrlenW(dependents[i]->config.lpDisplayName) + 1) * sizeof(WCHAR);
++                memcpy(buffer + total, dependents[i]->config.lpDisplayName, len);
++                status[i].display_name = total;
++                total += len;
++            }
++            status[i].service_status = dependents[i]->status;
++        }
++        *returned = found;
++    }
++    service_unlock(service->service_entry);
++    free(dependents);
++    return err;
++}
++
+ DWORD __cdecl svcctl_EnumServicesStatusW(
+     SC_RPC_HANDLE hmngr,
+     DWORD type,
+@@ -1980,25 +2079,68 @@ DWORD __cdecl svcctl_QueryServiceConfigEx(
+     return ERROR_CALL_NOT_IMPLEMENTED;
+ }
+ 
++static DWORD get_security_access(SECURITY_INFORMATION info, BOOL set)
++{
++    DWORD access = 0;
++
++    if (info & SACL_SECURITY_INFORMATION) access |= ACCESS_SYSTEM_SECURITY;
++    if (!set && (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)))
++        access |= READ_CONTROL;
++    if (set && (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION))) access |= WRITE_OWNER;
++    if (set && (info & DACL_SECURITY_INFORMATION)) access |= WRITE_DAC;
++    return access;
++}
++
+ DWORD __cdecl svcctl_QueryServiceObjectSecurity(
+-    SC_RPC_HANDLE service,
++    SC_RPC_HANDLE handle,
+     SECURITY_INFORMATION info,
+     BYTE *descriptor,
+     DWORD buf_size,
+     DWORD *needed_size)
+ {
+-    WINE_FIXME("\n");
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    struct sc_service_handle *service;
++    struct sc_handle *hdr;
++    DWORD err;
++
++    WINE_TRACE("(%p, %lx, %lu)\n", handle, info, buf_size);
++
++    *needed_size = 0;
++    memset(descriptor, 0, buf_size);
++    if ((err = validate_context_handle(handle, SC_HTYPE_DONT_CARE, get_security_access(info, FALSE), &hdr))) return err;
++    if (hdr->type == SC_HTYPE_MANAGER) return query_service_security(NULL, info, descriptor, buf_size, needed_size);
++    if ((err = validate_service_handle(handle, 0, &service))) return err;
++
++    service_lock(service->service_entry);
++    err = query_service_security(service->service_entry, info, descriptor, buf_size, needed_size);
++    service_unlock(service->service_entry);
++    return err;
+ }
+ 
+ DWORD __cdecl svcctl_SetServiceObjectSecurity(
+-    SC_RPC_HANDLE service,
++    SC_RPC_HANDLE handle,
+     SECURITY_INFORMATION info,
+     BYTE *descriptor,
+     DWORD buf_size)
+ {
+-    WINE_FIXME("\n");
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    struct sc_service_handle *service;
++    struct sc_handle *hdr;
++    DWORD err;
++
++    WINE_TRACE("(%p, %lx, %lu)\n", handle, info, buf_size);
++
++    if ((err = validate_context_handle(handle, SC_HTYPE_DONT_CARE, get_security_access(info, TRUE), &hdr))) return err;
++    if (hdr->type == SC_HTYPE_MANAGER)
++    {
++        WINE_FIXME("not changing the security of the service manager\n");
++        return ERROR_SUCCESS;
++    }
++    if ((err = validate_service_handle(handle, 0, &service))) return err;
++
++    service_lock(service->service_entry);
++    if (is_marked_for_delete(service->service_entry)) err = ERROR_SERVICE_MARKED_FOR_DELETE;
++    else err = set_service_security(service->service_entry, info, descriptor, buf_size);
++    service_unlock(service->service_entry);
++    return err;
+ }
+ 
+ DWORD __cdecl svcctl_QueryServiceStatus(
+@@ -2023,17 +2165,6 @@ DWORD __cdecl svcctl_SCSetServiceBitsW(void)
+     return ERROR_CALL_NOT_IMPLEMENTED;
+ }
+ 
+-DWORD __cdecl svcctl_EnumDependentServicesW(
+-    SC_RPC_HANDLE service,
+-    DWORD state,
+-    BYTE *services,
+-    DWORD buf_size,
+-    DWORD *needed_size,
+-    DWORD *services_ret)
+-{
+-    WINE_FIXME("\n");
+-    return ERROR_CALL_NOT_IMPLEMENTED;
+-}
+ 
+ DWORD __cdecl svcctl_QueryServiceLockStatusW(
+     SC_RPC_HANDLE scmanager,
+diff --git a/programs/services/services.c b/programs/services/services.c
+index 7561ec10..6f0acee1 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -47,7 +47,7 @@ DWORD service_pipe_timeout = 10000;
+ DWORD service_kill_timeout = 60000;
+ static DWORD default_preshutdown_timeout = 180000;
+ static DWORD autostart_delay = 120000;
+-static void *environment = NULL;
++void *environment = NULL;
+ static HKEY service_current_key = NULL;
+ static HANDLE job_object, job_completion_port;
+ 
+@@ -368,7 +368,7 @@ static void CALLBACK delayed_autostart_callback(TP_CALLBACK_INSTANCE *instance,
+ static BOOL schedule_delayed_autostart(struct service_entry **services, unsigned int count)
+ {
+     struct delayed_autostart_params *params;
+-    TP_CALLBACK_ENVIRON environment;
++    TP_CALLBACK_ENVIRON callback_env;
+     LARGE_INTEGER timestamp;
+     TP_TIMER *timer;
+     FILETIME ft;
+@@ -383,16 +383,16 @@ static BOOL schedule_delayed_autostart(struct service_entry **services, unsigned
+     params->count = count;
+     params->services = services;
+ 
+-    memset(&environment, 0, sizeof(environment));
+-    environment.Version = 1;
+-    environment.CleanupGroup = delayed_autostart_cleanup;
+-    environment.CleanupGroupCancelCallback = delayed_autostart_cancel_callback;
++    memset(&callback_env, 0, sizeof(callback_env));
++    callback_env.Version = 1;
++    callback_env.CleanupGroup = delayed_autostart_cleanup;
++    callback_env.CleanupGroupCancelCallback = delayed_autostart_cancel_callback;
+ 
+     timestamp.QuadPart = (ULONGLONG)autostart_delay * -10000;
+     ft.dwLowDateTime   = timestamp.u.LowPart;
+     ft.dwHighDateTime  = timestamp.u.HighPart;
+ 
+-    if (!(timer = CreateThreadpoolTimer(delayed_autostart_callback, params, &environment)))
++    if (!(timer = CreateThreadpoolTimer(delayed_autostart_callback, params, &callback_env)))
+     {
+         ERR("CreateThreadpoolWait failed: %lu\n", GetLastError());
+         free(params);
+@@ -1045,7 +1045,9 @@ static BOOL is_disk_file_system(const struct service_entry *service)
+     DWORD size;
+     BOOL ret = FALSE;
+ 
+-    if (!(service->config.dwServiceType & (SERVICE_FILE_SYSTEM_DRIVER | SERVICE_RECOGNIZER_DRIVER))) return FALSE;
++    if (!(service->config.dwServiceType & (SERVICE_FILE_SYSTEM_DRIVER | SERVICE_RECOGNIZER_DRIVER))
++            && (service->config.dwServiceType != SERVICE_KERNEL_DRIVER || !service->config.lpLoadOrderGroup
++                || wcsicmp(service->config.lpLoadOrderGroup, L"File System"))) return FALSE;
+     if (service->config.dwStartType == SERVICE_DISABLED || !service->config.lpBinaryPathName) return FALSE;
+ 
+     file = open_driver_image(service->config.lpBinaryPathName);
+@@ -1647,6 +1649,7 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
+     OVERLAPPED *overlapped;
+     ULONG_PTR value;
+     DWORD key, pid;
++    BOOL crashed;
+ 
+     while (GetQueuedCompletionStatus(job_completion_port, &key, &value, &overlapped, INFINITE))
+     {
+@@ -1659,8 +1662,10 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
+         scmdatabase_lock(db);
+         LIST_FOR_EACH_ENTRY(service, &db->services, struct service_entry, entry)
+         {
+-            if (service->status.dwCurrentState != SERVICE_RUNNING || !service->process
+-                    || service->process->process_id != pid) continue;
++            /* whoever starts a service waits for the end of its process, too */
++            if (service->status.dwCurrentState == SERVICE_STOPPED || service->status.dwCurrentState == SERVICE_START_PENDING
++                    || !service->process || service->process->process_id != pid) continue;
++            crashed = service->status.dwCurrentState != SERVICE_STOP_PENDING;
+ 
+             WINE_TRACE("Stopping service %s.\n", debugstr_w(service->config.lpBinaryPathName));
+             service->status.dwCurrentState = SERVICE_STOPPED;
+@@ -1676,6 +1681,7 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
+             process->use_count--;
+             release_process(process);
+             notify_service_state(service);
++            if (crashed) service_failed(service, TRUE);
+         }
+         scmdatabase_unlock(db);
+     }
+diff --git a/programs/services/services.h b/programs/services/services.h
+index 4df73652..f4b4fc9c 100644
+--- a/programs/services/services.h
++++ b/programs/services/services.h
+@@ -72,6 +72,9 @@ struct service_entry
+     BOOL without_scm;                  /* driver of a program that called NtLoadDriver() */
+     LONG driver_status;                /* why the driver could not be loaded, if it says so itself */
+     struct list handles;
++    unsigned int failures;             /* since the reset period of the service's failure actions */
++    unsigned int quick_failures;       /* one soon after the other */
++    ULONGLONG last_failure;
+ };
+ 
+ extern struct scmdatabase *active_database;
+@@ -105,6 +108,19 @@ void service_unlock(struct service_entry *service);
+ DWORD service_start(struct service_entry *service, DWORD service_argc, LPCWSTR *service_argv);
+ void notify_service_state(struct service_entry *service);
+ 
++/* from config.c */
++
++DWORD set_failure_actions(struct service_entry *service, const SERVICE_FAILURE_ACTIONSW *info);
++DWORD set_service_dword(struct service_entry *service, const WCHAR *name, DWORD value);
++DWORD set_required_privileges(struct service_entry *service, const BYTE *names, DWORD size);
++DWORD query_stored_config(struct service_entry *service, DWORD level, BYTE *buffer, DWORD size, DWORD *needed);
++DWORD query_service_security(struct service_entry *service, SECURITY_INFORMATION info, BYTE *buffer, DWORD size,
++                             DWORD *needed);
++DWORD set_service_security(struct service_entry *service, SECURITY_INFORMATION info, BYTE *buffer, DWORD size);
++struct service_entry **get_dependents(struct service_entry *service, unsigned int *count);
++BOOL has_running_dependents(struct service_entry *service);
++void service_failed(struct service_entry *service, BOOL crashed);
++
+ /* Process functions */
+ 
+ struct process_entry *grab_process(struct process_entry *process);
+@@ -116,6 +132,7 @@ void process_terminate(struct process_entry *process);
+ extern DWORD service_pipe_timeout;
+ extern DWORD service_kill_timeout;
+ extern HANDLE exit_event;
++extern void *environment;
+ 
+ DWORD RPC_Init(void);
+ void RPC_Stop(void);
+-- 
+2.43.0
+

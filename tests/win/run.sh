@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout connections wsk audio driver swdevice objsec registry wdf filter disks stdio toast hotkey commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout connections wsk audio driver services swdevice objsec registry wdf filter disks stdio toast hotkey commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -168,7 +168,7 @@ for t in $tests; do
 		;;
 	commands)
 		# command line programs of Windows, and what deleting does with links
-		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor powercfg robocopy volumes delete scripts}; do
+		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc powercfg robocopy volumes delete scripts}; do
 			TIMEOUT=2400 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
 		;;

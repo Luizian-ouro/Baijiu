@@ -24,11 +24,26 @@
 #define IOCTL_IN_DIRECT		TESTDRV_CTL(16, METHOD_IN_DIRECT) /* in: UCHAR first value, returns how many bytes count up */
 #define IOCTL_WAIT		TESTDRV_CTL(17, METHOD_BUFFERED) /* in: struct wait, out: ULONG status; returns after that */
 #define IOCTL_WAKE		TESTDRV_CTL(18, METHOD_BUFFERED) /* in: struct wait, out: ULONG number of those that wait */
+#define IOCTL_DETECT		TESTDRV_CTL(19, METHOD_BUFFERED) /* out: struct report; there is a device after that */
+#define IOCTL_NOTIFIED		TESTDRV_CTL(20, METHOD_BUFFERED) /* out: struct notified, since the last time */
+#define IOCTL_NOTHING		TESTDRV_CTL(21, METHOD_BUFFERED) /* succeeds if the driver gets no buffer */
+#define IOCTL_NOTHING_DIRECT	TESTDRV_CTL(22, METHOD_OUT_DIRECT) /* the same */
 
 struct report {
 	ULONG checks, failures;
 	char text[4000];
 };
+
+/* what the driver has been told about devices */
+struct notified {
+	ULONG arrivals, removals;	/* interfaces */
+	ULONG queries, cancels, completes; /* its own device */
+	ULONG custom, other;
+	ULONG surprise_irps, remove_irps;
+};
+
+/* {5f8a3f0e-2f0d-4a51-9a4e-0c5f6b1d7e21}: the interface of the detected device */
+#define TESTDRV_INTERFACE { 0x5f8a3f0e, 0x2f0d, 0x4a51, { 0x9a, 0x4e, 0x0c, 0x5f, 0x6b, 0x1d, 0x7e, 0x21 } }
 
 #define WAIT_EVENTS 16
 enum { WAIT_KERNEL, WAIT_ALERTABLE, WAIT_DELAY, WAIT_PUSH_LOCK, WAKE_COUNT, WAKE_LOCK, WAKE_UNLOCK,

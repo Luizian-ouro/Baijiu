@@ -44,6 +44,7 @@ d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https:/
 772c0b1463d8d2212716f43f06f4594d880dea4f735165bd68e388fc41b81605 wireguard.zip https://download.wireguard.com/wireguard-nt/wireguard-nt-0.10.1.zip
 6e5d4359865277430d4ae88c73fb7e648a0ed8e81aea5002478179cfcb0bb0e1 com0com.zip https://downloads.sourceforge.net/project/com0com/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip
 fa33e25f9a46c61e4e0cd83362c51c3d2a45c6fe4091aad7507e240e40f1a520 scream.zip https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip
+673b0ecc23634d85213ba46e309bfb788ac83fcc14e4976773b324592401303a winbtrfs.zip https://github.com/maharmstone/btrfs/releases/download/v1.9/btrfs-1.9.zip
 "
 
 if [ "$1" = fetch ]; then
@@ -116,7 +117,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun wireguard com0com scream}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun wireguard com0com scream winbtrfs}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -369,6 +370,35 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 				exit $status
 			) || status=1
 		done
+		;;
+	winbtrfs)
+		# a file system driver for disks, on a RAM disk of our own driver
+		unpack winbtrfs
+		check "WinBtrfs installation" "" "$top/build/tools/lsw" rundll32.exe \
+			setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 132 "$(win "$work/winbtrfs/btrfs.inf")"
+		"$top/build/tools/lsw" sc start btrfs > /dev/null 2>&1
+		{
+			printf '@echo off\r\n'
+			printf '%%SystemRoot%%\\system32\\mkbtrfs.exe %%1 LSW || exit /b 1\r\nvol %%1\r\n'
+			for b in 64 32; do
+				printf '"%s" %%1\\ || exit /b 1\r\n' "$(win "$top/build/win/fsdrive$b.exe")"
+			done
+			printf 'xcopy "%s" %%1\\docs\\ /e /q || exit /b 1\r\n' "$(win "$top/docs")"
+		} > btrfs.bat
+		check "files on Btrfs" "disks (64-bit): " "$top/build/win/disks64.exe" 256 \
+			--run "cmd /c $(win "$work/btrfs.bat") %1" --save "$(win "$work/btrfs.img")"
+		# what does Linux say about it?
+		if command -v btrfs > /dev/null; then
+			check "Btrfs: check of the disk" "no error found" btrfs check btrfs.img
+		fi
+		mkdir -p btrfs.mnt
+		if mount -t btrfs -o loop,ro btrfs.img btrfs.mnt 2>/dev/null; then
+			check "Btrfs: files as Linux sees them" "" diff -r "$top/docs" btrfs.mnt/docs
+			umount btrfs.mnt
+		else
+			echo "     this kernel has no Btrfs to compare with"
+		fi
+		rm -f btrfs.img
 		;;
 	electron)
 		desktop

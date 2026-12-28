@@ -833,6 +833,204 @@ static void NTAPI self_test(void *context)
 	PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+/* ---- a device that the driver has found, and what it's told about it ---- */
+
+static const GUID test_interface = TESTDRV_INTERFACE;
+static const GUID interface_arrival = { 0xcb3a4004, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f } };
+static const GUID interface_removal = { 0xcb3a4005, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f } };
+static const GUID query_remove = { 0xcb3a4006, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f } };
+static const GUID remove_cancelled = { 0xcb3a4007, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f } };
+static const GUID remove_complete = { 0xcb3a4008, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f } };
+static const GUID custom_event = { 0x11223344, 0x5566, 0x7788, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+
+static DEVICE_OBJECT *detected, *lower;
+static UNICODE_STRING interface_link;
+static FILE_OBJECT *detected_file;
+static struct notified notified;
+static void *registration[2];
+static ULONG bad_events, custom_data;
+static KEVENT notified_event;
+
+static BOOLEAN same_guid(const GUID *a, const GUID *b)
+{
+	return RtlCompareMemory(a, b, sizeof(*a)) == sizeof(*a);
+}
+
+static NTSTATUS NTAPI interface_changed(void *data, void *context)
+{
+	DEVICE_INTERFACE_CHANGE_NOTIFICATION *change = data;
+
+	if (change->Version != 1 || change->Size != sizeof(*change) || context != &interface_link ||
+	    !same_guid(&change->InterfaceClassGuid, &test_interface) || KeGetCurrentIrql() ||
+	    !RtlEqualUnicodeString(change->SymbolicLinkName, &interface_link, TRUE))
+		bad_events++;
+	if (same_guid(&change->Event, &interface_arrival))
+		notified.arrivals++;
+	else if (same_guid(&change->Event, &interface_removal))
+		notified.removals++;
+	else
+		notified.other++;
+	KeSetEvent(&notified_event, IO_NO_INCREMENT, FALSE);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI target_changed(void *data, void *context)
+{
+	TARGET_DEVICE_CUSTOM_NOTIFICATION *change = data;
+
+	if (change->Version != 1 || context != &detected || change->FileObject != detected_file || KeGetCurrentIrql())
+		bad_events++;
+	if (same_guid(&change->Event, &query_remove)) {
+		notified.queries++;
+	} else if (same_guid(&change->Event, &remove_cancelled)) {
+		notified.cancels++;
+	} else if (same_guid(&change->Event, &remove_complete)) {
+		if (change->Size != sizeof(TARGET_DEVICE_REMOVAL_NOTIFICATION))
+			bad_events++;
+		notified.completes++;
+	} else if (same_guid(&change->Event, &custom_event)) {
+		custom_data = *(ULONG *)change->CustomDataBuffer;
+		notified.custom++;
+	} else {
+		notified.other++;
+	}
+	KeSetEvent(&notified_event, IO_NO_INCREMENT, FALSE);
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI change_reported(void *context)
+{
+	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
+}
+
+static BOOLEAN wait_event(KEVENT *event)
+{
+	LARGE_INTEGER timeout;
+
+	timeout.QuadPart = -50000000;
+	return KeWaitForSingleObject(event, Executive, KernelMode, FALSE, &timeout) == STATUS_SUCCESS;
+}
+
+static void NTAPI detect(void *context)
+{
+	union {
+		TARGET_DEVICE_CUSTOM_NOTIFICATION event;
+		UCHAR space[sizeof(TARGET_DEVICE_CUSTOM_NOTIFICATION) + 4];
+	} custom;
+	FN(NTSTATUS, IoUnregisterPlugPlayNotificationEx, (void *));
+	DEVICE_OBJECT *pdo = NULL, *found;
+	WCHAR *list = NULL;
+	KEVENT reported;
+
+	KeInitializeEvent(&notified_event, SynchronizationEvent, FALSE);
+	KeInitializeEvent(&reported, NotificationEvent, FALSE);
+	CHECK(!IoReportDetectedDevice(device->DriverObject, InterfaceTypeUndefined, -1, -1, NULL, NULL, FALSE, &pdo) && pdo);
+	if (!pdo)
+		goto done;
+	CHECK(!IoCreateDevice(device->DriverObject, 0, NULL, FILE_DEVICE_UNKNOWN, 0, FALSE, &detected));
+	lower = IoAttachDeviceToDeviceStack(detected, pdo);
+	CHECK(lower == pdo);
+	detected->Flags &= ~DO_DEVICE_INITIALIZING;
+
+	/* nothing is there yet */
+	CHECK(!IoRegisterDeviceInterface(pdo, &test_interface, NULL, &interface_link));
+	CHECK(!IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
+					      PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES, (void *)&test_interface,
+					      device->DriverObject, interface_changed, &interface_link, &registration[0]));
+	CHECK(registration[0] && !notified.arrivals && !notified.removals);
+	CHECK(!IoSetDeviceInterfaceState(&interface_link, TRUE));
+	CHECK(wait_event(&notified_event) && notified.arrivals == 1 && !notified.removals);
+	CHECK(!IoGetDeviceInterfaces(&test_interface, NULL, 0, &list) && list && list[0]);
+	if (list)
+		ExFreePool(list);
+
+	/* another one is told at once about what is there */
+	CHECK(!IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
+					      PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES, (void *)&test_interface,
+					      device->DriverObject, interface_changed, &interface_link, &registration[1]));
+	CHECK(notified.arrivals == 2);
+	KeClearEvent(&notified_event);
+	CHECK(!IoUnregisterPlugPlayNotification(registration[1]));
+	CHECK(!IoSetDeviceInterfaceState(&interface_link, FALSE));
+	CHECK(wait_event(&notified_event) && notified.arrivals == 2 && notified.removals == 1);
+	CHECK(!IoSetDeviceInterfaceState(&interface_link, TRUE));
+	CHECK(wait_event(&notified_event) && notified.arrivals == 3 && notified.removals == 1);
+
+	/* the device itself */
+	CHECK(!IoGetDeviceObjectPointer(&interface_link, FILE_READ_DATA, &detected_file, &found) && found == detected);
+	registration[1] = NULL;
+	CHECK(!IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, detected_file, device->DriverObject,
+					      target_changed, &detected, &registration[1]));
+	RtlZeroMemory(&custom, sizeof(custom));
+	custom.event.Version = 1;
+	custom.event.Size = FIELD_OFFSET(TARGET_DEVICE_CUSTOM_NOTIFICATION, CustomDataBuffer) + 4;
+	custom.event.Event = custom_event;
+	custom.event.NameBufferOffset = -1;
+	*(ULONG *)custom.event.CustomDataBuffer = 12345;
+	CHECK(!IoReportTargetDeviceChange(pdo, &custom) && notified.custom == 1 && custom_data == 12345);
+	*(ULONG *)custom.event.CustomDataBuffer = 678;
+	CHECK(NT_SUCCESS(IoReportTargetDeviceChangeAsynchronous(pdo, &custom, change_reported, &reported)));
+	CHECK(wait_event(&reported) && notified.custom == 2 && custom_data == 678);
+	custom.event.Event = query_remove;
+	CHECK(IoReportTargetDeviceChange(pdo, &custom) == STATUS_INVALID_DEVICE_REQUEST);
+	CHECK(IoReportTargetDeviceChangeAsynchronous(pdo, &custom, NULL, NULL) == STATUS_INVALID_DEVICE_REQUEST);
+	CHECK(!notified.queries && !notified.other);
+	/* it would keep the device from going away */
+	ObDereferenceObject(detected_file);
+
+	if (pIoUnregisterPlugPlayNotificationEx) {
+		CHECK(!IoRegisterPlugPlayNotification(EventCategoryHardwareProfileChange, 0, NULL, device->DriverObject,
+						      target_changed, NULL, (void **)&list));
+		CHECK(!pIoUnregisterPlugPlayNotificationEx(list));
+	}
+	CHECK(!bad_events);
+	RtlZeroMemory(&notified, sizeof(notified));
+done:
+	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
+	PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static NTSTATUS NTAPI pnp(DEVICE_OBJECT *dev, IRP *irp)
+{
+	IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+	DEVICE_OBJECT *next = lower;
+	NTSTATUS status;
+
+	if (dev != detected) {
+		status = irp->IoStatus.Status;
+		IoCompleteRequest(irp, IO_NO_INCREMENT);
+		return status;
+	}
+	switch (stack->MinorFunction) {
+	case IRP_MN_SURPRISE_REMOVAL:
+		notified.surprise_irps++;
+		irp->IoStatus.Status = STATUS_SUCCESS;
+		break;
+	case IRP_MN_REMOVE_DEVICE:
+		notified.remove_irps++;
+		irp->IoStatus.Status = STATUS_SUCCESS;
+		IoSkipCurrentIrpStackLocation(irp);
+		status = IoCallDriver(next, irp);
+		IoDetachDevice(next);
+		IoDeleteDevice(dev);
+		detected = NULL;
+		return status;
+	}
+	IoSkipCurrentIrpStackLocation(irp);
+	return IoCallDriver(next, irp);
+}
+
+static void forget_detected(void)
+{
+	ULONG i;
+
+	for (i = 0; i < 2; i++)
+		if (registration[i])
+			IoUnregisterPlugPlayNotification(registration[i]);
+	if (interface_link.Buffer)
+		RtlFreeUnicodeString(&interface_link);
+}
+
 /* ---- requests that wait in the thread of the program ---- */
 
 static KEVENT wait_events[WAIT_EVENTS];
@@ -1227,7 +1425,8 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 
 	check_overlap();
 	switch (stack->Parameters.DeviceIoControl.IoControlCode) {
-	case IOCTL_SELF_TEST: {
+	case IOCTL_SELF_TEST:
+	case IOCTL_DETECT: {
 		KEVENT finished;
 		HANDLE thread;
 
@@ -1236,7 +1435,9 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 		report = buf;
 		RtlZeroMemory(report, sizeof(*report));
 		KeInitializeEvent(&finished, NotificationEvent, FALSE);
-		status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, self_test, &finished);
+		status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+					      stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_DETECT ? detect : self_test,
+					      &finished);
 		if (status)
 			break;
 		KeWaitForSingleObject(&finished, Executive, KernelMode, FALSE, NULL);
@@ -1244,6 +1445,18 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 		size = sizeof(struct report);
 		break;
 	}
+	case IOCTL_NOTIFIED:
+		if (out < sizeof(notified))
+			break;
+		RtlCopyMemory(buf, &notified, sizeof(notified));
+		RtlZeroMemory(&notified, sizeof(notified));
+		size = sizeof(notified);
+		status = STATUS_SUCCESS;
+		break;
+	case IOCTL_NOTHING:
+	case IOCTL_NOTHING_DIRECT:
+		status = in || out || buf || irp->MdlAddress ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+		break;
 	case IOCTL_DIRECT: {
 		UCHAR *p;
 
@@ -1433,6 +1646,7 @@ static void NTAPI unload(DRIVER_OBJECT *driver)
 {
 	protect(0);
 	watch(FALSE);
+	forget_detected();
 	IoDeleteSymbolicLink(&link_name);
 	IoDeleteDevice(device);
 	ExFreePoolWithTag(events, TAG);
@@ -1476,6 +1690,7 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
 	driver->MajorFunction[IRP_MJ_CLOSE] = open_close;
 	driver->MajorFunction[IRP_MJ_CLEANUP] = open_close;
 	driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = ioctl;
+	driver->MajorFunction[IRP_MJ_PNP] = pnp;
 	driver->DriverUnload = unload;
 	device->Flags &= ~DO_DEVICE_INITIALIZING;
 	return STATUS_SUCCESS;

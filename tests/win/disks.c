@@ -4,6 +4,10 @@
  * file system, and let fsdrive.exe look at what comes out.
  *
  * usage: disks.exe [megabytes] [file system...]
+ *        disks.exe [megabytes] --run <command> [--save <file>]
+ *
+ * The second one is for file systems of other drivers: %1 in the command is
+ * the drive, and what's on the disk after that can be kept.
  */
 #include "wintest.h"
 #include <winioctl.h>
@@ -507,6 +511,48 @@ static void test_many(void)
 	CHECK(count == (FILES + 2) / 3 + FILES / 3 && !missing, "%u files, %u not removed", count, missing);
 }
 
+/* let another program use the disk */
+static int run_command(const char *command, const char *save)
+{
+	static char output[65536], line[2048];
+	const char *var = strstr(command, "%1");
+	HANDLE disk, file;
+	DWORD done, size;
+	ULONGLONG total = 0;
+	char *buffer;
+	int ret;
+
+	if (var)
+		snprintf(line, sizeof(line), "%.*s%lc:%s", (int)(var - command), command, drive[0], var + 2);
+	else
+		snprintf(line, sizeof(line), "%s", command);
+	ret = run(line, output, sizeof(output));
+	printf("%s", output);
+	CHECK(!ret, "%s ends with %d", line, ret);
+
+	disk = open_raw(GENERIC_READ | GENERIC_WRITE);
+	CHECK(disk != INVALID_HANDLE_VALUE);
+	CHECK(control(disk, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0));
+	CHECK(control(disk, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0));
+	if (save) {
+		buffer = VirtualAlloc(NULL, 0x100000, MEM_COMMIT, PAGE_READWRITE);
+		file = CreateFileA(save, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+		CHECK(file != INVALID_HANDLE_VALUE, "%s", save);
+		/* WinBtrfs doesn't move the position of the file */
+		for (; total < (ULONGLONG)megabytes << 20; total += size) {
+			OVERLAPPED ov = { .Offset = (DWORD)total, .OffsetHigh = total >> 32 };
+
+			if (!ReadFile(disk, buffer, 0x100000, &size, &ov) || !size)
+				break;
+			CHECK(WriteFile(file, buffer, size, &done, NULL) && done == size);
+		}
+		CloseHandle(file);
+		CHECK(total == (ULONGLONG)megabytes << 20, "%llu bytes", total);
+	}
+	CloseHandle(disk);
+	return ret;
+}
+
 static int wanted(const char *fs)
 {
 	int i;
@@ -520,6 +566,7 @@ static int wanted(const char *fs)
 int main(int argc, char **argv)
 {
 	HMODULE fmifs = LoadLibraryA("fmifs.dll");
+	const char *command = NULL, *save = NULL;
 	SERVICE_STATUS status;
 	int i;
 
@@ -529,6 +576,10 @@ int main(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		if (atoi(argv[i]))
 			megabytes = atoi(argv[i]);
+		else if (!strcmp(argv[i], "--run") && i + 1 < argc)
+			command = argv[++i];
+		else if (!strcmp(argv[i], "--save") && i + 1 < argc)
+			save = argv[++i];
 		else if (only_count < 8)
 			only[only_count++] = argv[i];
 	}
@@ -540,6 +591,10 @@ int main(int argc, char **argv)
 		return finish("disks") + 1;
 	CHECK(choose_letter());
 
+	if (command) {
+		run_command(command, save);
+		goto done;
+	}
 	RUN(test_raw);
 	RUN(test_refusals);
 	if (wanted("fat"))
@@ -559,7 +614,7 @@ int main(int argc, char **argv)
 		RUN(test_mount);
 		RUN(test_many);
 	}
-
+done:
 	CHECK(DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, drive, L"\\Device\\LswDisk"));
 	CHECK(ControlService(service, SERVICE_CONTROL_STOP, &status));
 	CHECK(DeleteService(service));
