@@ -45,6 +45,7 @@ d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https:/
 6e5d4359865277430d4ae88c73fb7e648a0ed8e81aea5002478179cfcb0bb0e1 com0com.zip https://downloads.sourceforge.net/project/com0com/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip
 fa33e25f9a46c61e4e0cd83362c51c3d2a45c6fe4091aad7507e240e40f1a520 scream.zip https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip
 673b0ecc23634d85213ba46e309bfb788ac83fcc14e4976773b324592401303a winbtrfs.zip https://github.com/maharmstone/btrfs/releases/download/v1.9/btrfs-1.9.zip
+3c127f8e70c6b056a0185850efb71b9c45d2ff493b7df6b7b648eb89ec84214d ext2fsd.exe https://github.com/bobranten/Ext4Fsd/releases/download/v0.71/Ext2Fsd-0.71-setup.exe
 "
 
 if [ "$1" = fetch ]; then
@@ -117,7 +118,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun wireguard com0com scream winbtrfs}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun wireguard com0com scream winbtrfs ext2fsd}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -399,6 +400,46 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 			echo "     this kernel has no Btrfs to compare with"
 		fi
 		rm -f btrfs.img
+		;;
+	ext2fsd)
+		# the same with ext4, on a disk that Linux has made
+		mkdir -p tree/links
+		cp -r "$top/docs" tree/docs
+		cp "$top/README.md" tree/links/file
+		ln tree/links/file tree/links/hard
+		ln -s ../docs/STATUS.md tree/links/soft
+		mke2fs -q -t ext4 -L LSW -d tree ext4.img 200M || { echo "SKIP ext2fsd, no mke2fs"; continue; }
+		mkdir -p tree/new && cp -r "$top/docs" tree/new/docs
+		cp -a "$apps/ext2fsd.exe" . && chmod +x ext2fsd.exe
+		# its installer asks a question if the service is there already
+		"$top/build/tools/lsw" cmd /c "sc stop Ext2Srv & sc delete Ext2Srv" > /dev/null 2>&1
+		check "Ext2Fsd installation" "" ./ext2fsd.exe /S
+		"$top/build/tools/lsw" sc start Ext2Fsd > /dev/null 2>&1
+		{
+			printf '@echo off\r\nvol %%1\r\n'
+			for b in 64 32; do
+				# without those for things that this driver does in its own way: links, and what only reads
+				printf '"%s" %%1\\ ' "$(win "$top/build/win/fsdrive$b.exe")"
+				printf 'test_%s ' volume create overlapped rename sparse locks changes mapping mapping_changes security program threads
+				printf '|| exit /b 1\r\n'
+			done
+			printf 'type %%1\\links\\soft > soft.txt || exit /b 1\r\n'
+			printf 'xcopy %%1\\docs %%1\\new\\docs\\ /e /q || exit /b 1\r\n'
+			printf 'ren %%1\\links\\hard harder || exit /b 1\r\n'
+		} > ext4.bat
+		mv tree/links/hard tree/links/harder
+		check "files on ext4" "disks (64-bit): " "$top/build/win/disks64.exe" 200 --load "$(win "$work/ext4.img")" \
+			--run "cmd /c $(win "$work/ext4.bat") %1" --save "$(win "$work/ext4.img")"
+		check "ext4: a link made by Linux" "" cmp soft.txt "$top/docs/STATUS.md"
+		check "ext4: check of the disk" "" e2fsck -fn ext4.img
+		mkdir -p ext4.mnt
+		if mount -t ext4 -o loop,ro ext4.img ext4.mnt 2>/dev/null; then
+			check "ext4: files as Linux sees them" "" diff -r -x lost+found tree ext4.mnt
+			umount ext4.mnt
+		else
+			echo "     this kernel has no ext4 to compare with"
+		fi
+		rm -f ext4.img
 		;;
 	electron)
 		desktop

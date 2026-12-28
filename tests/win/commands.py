@@ -262,6 +262,46 @@ def test_sc(d):
     expect(1639 & 0xff, rx(r'Unrecognized'), 'sc', 'bogus', name)
 
 
+def test_xcopy(d):
+    names = ('one', 'two', 'sub/three', 'sub/deep/four', 'third/five')
+    for name in names:
+        write(d + '/from/' + name, name)
+    source, target = windows(d + '/from'), windows(d + '/to')
+    new = {k: v for k, v in tree(d + '/from').items()}
+
+    def reset():
+        for name in names:
+            write(d + '/to/' + name, 'old')
+
+    def changed():
+        return [name for name in names if open(d + '/to/' + name).read() == name]
+
+    expect(0, rx('^5 .*copied'), 'xcopy', source, target + '\\', '/e', '/q')
+    check(tree(d + '/to') == new, 'xcopy made %r' % tree(d + '/to'))
+    # every question has a line of its own as its answer
+    reset()
+    text = expect(0, rx('^2 .*copied'), 'xcopy', source, target, '/e', '/q', stdin=b'y\r\nn\r\nn\r\ny\r\nn\r\n')
+    check(len(changed()) == 2 and text.count('?') == 5, 'xcopy with answers copied %r and wrote %r' % (changed(), text))
+    reset()
+    text = expect(0, rx('^4 .*copied'), 'xcopy', source, target, '/e', '/q', stdin=b'n\r\nwhat\r\na\r\n')
+    check(len(changed()) == 4 and text.count('?') == 3, 'xcopy with answers copied %r and wrote %r' % (changed(), text))
+    # it must not ask for ever
+    reset()
+    text = expect(2, None, 'xcopy', source, target, '/e', '/q')
+    check(not changed() and text.count('?') == 1, 'xcopy without answers copied %r and wrote %r' % (changed(), text[:200]))
+    text = expect(2, None, 'xcopy', source, windows(d + '/new'), '/e', '/q')
+    check(not os.path.exists(d + '/new'), 'xcopy without answers made a directory')
+    expect(0, rx('^5 .*copied'), 'xcopy', source, windows(d + '/new'), '/e', '/q', stdin=b'd\r\n')
+    # a file that can't be written ends it, wherever it is, unless /c is there
+    reset()
+    os.chmod(d + '/to/sub/three', 0o444)
+    ret, text = run('xcopy', source, target, '/e', '/q', '/y')
+    check(ret in (4, 5) and 'sub/three' not in changed(), 'xcopy to a protected file returned %d: %r' % (ret, text))
+    ret, text = run('xcopy', source, target, '/e', '/q', '/y', '/c')
+    check(ret == 0 and len(changed()) == 4, 'xcopy /c returned %d: %r' % (ret, text))
+    expect(0, rx('^5 .*copied'), 'xcopy', source, target, '/e', '/q', '/y', '/r')
+
+
 def test_powercfg():
     run('powercfg', '/restoredefaultschemes')
     run('powercfg', '/setactive', 'SCHEME_BALANCED')
@@ -618,7 +658,7 @@ def test_robocopy(d):
 
 
 def main():
-    names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'powercfg', 'robocopy',
+    names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg', 'robocopy',
                              'volumes', 'delete', 'scripts']
     for name in names:
         test = globals()['test_' + name]

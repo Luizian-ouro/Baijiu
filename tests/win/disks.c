@@ -4,10 +4,10 @@
  * file system, and let fsdrive.exe look at what comes out.
  *
  * usage: disks.exe [megabytes] [file system...]
- *        disks.exe [megabytes] --run <command> [--save <file>]
+ *        disks.exe [megabytes] [--load <file>] --run <command> [--save <file>]
  *
  * The second one is for file systems of other drivers: %1 in the command is
- * the drive, and what's on the disk after that can be kept.
+ * the drive. The disk can start with an image, and be kept after the command.
  */
 #include "wintest.h"
 #include <winioctl.h>
@@ -512,16 +512,27 @@ static void test_many(void)
 }
 
 /* let another program use the disk */
-static int run_command(const char *command, const char *save)
+static int run_command(const char *load, const char *command, const char *save)
 {
 	static char output[65536], line[2048];
 	const char *var = strstr(command, "%1");
+	char *buffer = VirtualAlloc(NULL, 0x100000, MEM_COMMIT, PAGE_READWRITE);
 	HANDLE disk, file;
 	DWORD done, size;
 	ULONGLONG total = 0;
-	char *buffer;
 	int ret;
 
+	if (load) {
+		disk = open_raw(GENERIC_READ | GENERIC_WRITE);
+		file = CreateFileA(load, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+		CHECK(disk != INVALID_HANDLE_VALUE && file != INVALID_HANDLE_VALUE, "%s", load);
+		CHECK(control(disk, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0));
+		while (ReadFile(file, buffer, 0x100000, &size, NULL) && size)
+			CHECK(WriteFile(disk, buffer, size, &done, NULL) && done == size);
+		CHECK(control(disk, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0));
+		CloseHandle(file);
+		CloseHandle(disk);
+	}
 	if (var)
 		snprintf(line, sizeof(line), "%.*s%lc:%s", (int)(var - command), command, drive[0], var + 2);
 	else
@@ -535,7 +546,6 @@ static int run_command(const char *command, const char *save)
 	CHECK(control(disk, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0));
 	CHECK(control(disk, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0));
 	if (save) {
-		buffer = VirtualAlloc(NULL, 0x100000, MEM_COMMIT, PAGE_READWRITE);
 		file = CreateFileA(save, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
 		CHECK(file != INVALID_HANDLE_VALUE, "%s", save);
 		/* WinBtrfs doesn't move the position of the file */
@@ -566,7 +576,7 @@ static int wanted(const char *fs)
 int main(int argc, char **argv)
 {
 	HMODULE fmifs = LoadLibraryA("fmifs.dll");
-	const char *command = NULL, *save = NULL;
+	const char *load = NULL, *command = NULL, *save = NULL;
 	SERVICE_STATUS status;
 	int i;
 
@@ -576,6 +586,8 @@ int main(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		if (atoi(argv[i]))
 			megabytes = atoi(argv[i]);
+		else if (!strcmp(argv[i], "--load") && i + 1 < argc)
+			load = argv[++i];
 		else if (!strcmp(argv[i], "--run") && i + 1 < argc)
 			command = argv[++i];
 		else if (!strcmp(argv[i], "--save") && i + 1 < argc)
@@ -592,7 +604,7 @@ int main(int argc, char **argv)
 	CHECK(choose_letter());
 
 	if (command) {
-		run_command(command, save);
+		run_command(load, command, save);
 		goto done;
 	}
 	RUN(test_raw);
