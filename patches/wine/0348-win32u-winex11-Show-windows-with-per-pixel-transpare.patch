@@ -1,0 +1,1262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 10:48:37 +0000
+Subject: [PATCH] win32u, winex11: Show windows with per-pixel transparency.
+
+DwmEnableBlurBehindWindow() has not blurred anything since Windows 8, but it makes the desktop use
+the alpha channel of everything that is drawn to the window. DwmExtendFrameIntoClientArea() with
+negative margins, or margins that cover all of it, does the same for windows without a frame.
+Overlays, desktop companions, the borders that PowerToys draws around windows and the transparent
+windows of GLFW, SDL, Qt, Godot and Unity depend on it. They were shown on opaque black.
+
+Such windows get a visual with an alpha channel. What GDI paints is transparent where it is black,
+as on Windows, because GDI leaves zero in the alpha channel; a child window that doesn't have alpha
+and everything outside the client area stay opaque.
+
+A Vulkan surface has a second host surface with alpha for such windows. It is used by swapchains that
+ask for VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, which is only offered while the window is
+transparent; they become out of date when that changes. OpenGL uses the counterpart of the pixel
+format for a visual with alpha.
+
+A window that has several client surfaces now keeps showing the one that was presented last when it is
+moved, instead of attaching each of them and losing the picture.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/dwmapi/dwmapi_main.c     |  12 ++--
+ dlls/win32u/dce.c             |  12 ++--
+ dlls/win32u/frame.c           |  57 +++++++++++++++--
+ dlls/win32u/opengl.c          |  23 ++++---
+ dlls/win32u/vulkan.c          |  85 ++++++++++++++++++++++---
+ dlls/win32u/window.c          |  20 +++++-
+ dlls/winemac.drv/vulkan.c     |   2 +-
+ dlls/winewayland.drv/vulkan.c |   4 +-
+ dlls/winex11.drv/bitblt.c     |  39 +++++++++++-
+ dlls/winex11.drv/init.c       |  47 ++++++++------
+ dlls/winex11.drv/opengl.c     | 114 ++++++++++++++++++++++++++++++++--
+ dlls/winex11.drv/vulkan.c     |   8 ++-
+ dlls/winex11.drv/window.c     |  26 ++++++--
+ dlls/winex11.drv/x11drv.h     |   5 +-
+ include/ddk/d3dkmthk.h        |   1 +
+ include/wine/gdi_driver.h     |   2 +
+ include/wine/opengl_driver.h  |   3 +-
+ include/wine/vulkan_driver.h  |   4 +-
+ 18 files changed, 388 insertions(+), 76 deletions(-)
+
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 007789f2..63c11efc 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -294,7 +294,7 @@ HRESULT WINAPI DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x2D *pTr
+  */
+ HRESULT WINAPI DwmEnableBlurBehindWindow(HWND hWnd, const DWM_BLURBEHIND *pBlurBuf)
+ {
+-    static BOOL once;
++    struct d3dkmt_window_frame_wine params = {WINDOW_FRAME_SET_ALPHA};
+ 
+     TRACE("(%p, %p)\n", hWnd, pBlurBuf);
+ 
+@@ -303,9 +303,13 @@ HRESULT WINAPI DwmEnableBlurBehindWindow(HWND hWnd, const DWM_BLURBEHIND *pBlurB
+     if (!is_toplevel_window(hWnd))
+         return E_HANDLE;
+ 
+-    /* There is no blur since Windows 8, but the alpha channel of what the window shows is used. */
+-    if (pBlurBuf->dwFlags & DWM_BB_ENABLE && pBlurBuf->fEnable && !once++)
+-        FIXME("transparency of window %p is not supported\n", hWnd);
++    /* There is no blur since Windows 8, but the alpha channel of what the window shows is used, whatever the
++     * region is. */
++    if (pBlurBuf->dwFlags & DWM_BB_ENABLE)
++    {
++        params.value = !!pBlurBuf->fEnable;
++        window_frame(hWnd, &params);
++    }
+     return S_OK;
+ }
+ 
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 5ddfd91a..e43ccb83 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -149,6 +149,7 @@ struct scaled_surface
+     struct window_surface *target_surface;
+     UINT dpi_from;
+     UINT dpi_to;
++    BOOL transparent;     /* the alpha channel is used */
+     struct frame_layout frame;
+     HBITMAP frame_bitmap; /* contents with the frame, if there is one */
+     void *frame_bits;
+@@ -199,7 +200,7 @@ static BOOL scaled_surface_flush( struct window_surface *window_surface, const R
+     NtGdiSelectBitmap( hdc_dst, surface->target_surface->color_bitmap );
+ 
+     /* FIXME: implement HALFTONE with alpha for layered surfaces */
+-    if (!window_surface->alpha_mask) set_stretch_blt_mode( hdc_dst, STRETCH_HALFTONE );
++    if (!window_surface->alpha_mask && !surface->transparent) set_stretch_blt_mode( hdc_dst, STRETCH_HALFTONE );
+ 
+     NtGdiStretchBlt( hdc_dst, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+                      hdc_src, src.left, src.top, src.right - src.left, src.bottom - src.top,
+@@ -342,7 +343,7 @@ static RECT get_surface_rect( RECT rect )
+ void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_rect, UINT monitor_dpi,
+                             struct window_surface **window_surface )
+ {
+-    BOOL has_frame = !create_layered && has_window_frame( hwnd );
++    BOOL has_frame = !create_layered && has_window_frame( hwnd ), transparent = is_window_transparent( hwnd );
+     struct window_surface *previous, *driver_surface;
+     UINT dpi = get_dpi_for_window( hwnd );
+     RECT monitor_rect;
+@@ -378,13 +379,15 @@ void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_
+     {
+         struct scaled_surface *surface = get_scaled_surface( previous );
+         scaled_surface_set_target( surface, driver_surface, monitor_dpi );
++        surface->transparent = transparent;
+         if (!has_frame) window_surface_set_frame( previous, NULL );
+         window_surface_release( driver_surface );
+         return;
+     }
+     if (previous) window_surface_release( previous );
+ 
+-    *window_surface = scaled_surface_create( hwnd, surface_rect, dpi, monitor_dpi, driver_surface );
++    if ((*window_surface = scaled_surface_create( hwnd, surface_rect, dpi, monitor_dpi, driver_surface )))
++        get_scaled_surface( *window_surface )->transparent = transparent;
+     window_surface_release( driver_surface );
+ }
+ 
+@@ -621,7 +624,8 @@ W32KAPI struct window_surface *window_surface_create( UINT size, const struct wi
+ 
+     pthread_mutex_init( &surface->mutex, NULL );
+ 
+-    memset( window_surface_get_color( surface, info ), 0xff, info->bmiHeader.biSizeImage );
++    /* there is nothing to be seen of a transparent window until something is painted */
++    memset( window_surface_get_color( surface, info ), is_window_transparent( hwnd ) ? 0 : 0xff, info->bmiHeader.biSizeImage );
+ 
+     TRACE( "created surface %p for hwnd %p rect %s\n", surface, hwnd, wine_dbgstr_rect( &surface->rect ) );
+     return surface;
+diff --git a/dlls/win32u/frame.c b/dlls/win32u/frame.c
+index e50ca66f..d9c4a6c1 100644
+--- a/dlls/win32u/frame.c
++++ b/dlls/win32u/frame.c
+@@ -24,7 +24,12 @@
+  * the icon, the title and maybe some controls on the frame, and leave the caption buttons to the system.
+  *
+  * Here the display drivers know nothing about it. What the program paints stays in a surface of its own, and
+- * is mixed with the frame when it is copied to that of the driver (see struct scaled_surface in dce.c). */
++ * is mixed with the frame when it is copied to that of the driver (see struct scaled_surface in dce.c).
++ *
++ * A window without borders has no frame that could show through, so that is where the windows behind it can be
++ * seen when it asks for a frame everywhere. DwmEnableBlurBehindWindow does the same for all windows. This is how
++ * overlays and desktop companions get transparent windows with contents drawn by the GPU. It is up to the
++ * display drivers then, see is_window_transparent(). */
+ 
+ #if 0
+ #pragma makedep unix
+@@ -52,6 +57,8 @@ struct window_frame
+     RECT  margins;   /* how far the frame reaches into the client area, negative for all of it */
+     DWORD color;     /* 0xffRRGGBB, or 0 for the usual one */
+     BOOL  dark;      /* usual color of dark windows */
++    BOOL  alpha;     /* use the alpha channel of the window */
++    BOOL  covered;   /* the margins reach over all of the client area */
+     UINT  hot;       /* hit test code of the button below the mouse */
+     BOOL  pressed;
+ };
+@@ -265,6 +272,41 @@ BOOL has_window_frame( HWND hwnd )
+     return ret;
+ }
+ 
++/* whether what is behind the window shows through pixels with an alpha value below 255 */
++static BOOL is_transparent( const WND *win )
++{
++    const struct window_frame *frame = win->frame;
++
++    if (!frame || (win->dwStyle & WS_CHILD) || is_frame_visible( win )) return FALSE;
++    return frame->alpha || (frame->covered && !(win->dwStyle & (WS_DLGFRAME | WS_THICKFRAME)));
++}
++
++/***********************************************************************
++ *           is_window_transparent    (win32u.so)
++ *
++ * Check whether the alpha channel of what a window shows has to be used, with premultiplied colors. This includes
++ * what is painted by GDI, which is black where nothing should be seen.
++ */
++W32KAPI BOOL is_window_transparent( HWND hwnd )
++{
++    HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
++    WND *win = get_win_ptr( toplevel );
++    BOOL ret;
++
++    if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
++    ret = is_transparent( win );
++    release_win_ptr( win );
++    return ret;
++}
++
++static BOOL is_covered( const RECT *client, const RECT *margins )
++{
++    if (margins->left < 0 || margins->top < 0 || margins->right < 0 || margins->bottom < 0) return TRUE;
++    /* the size may not be set yet, and there are the narrow margins of windows that want a shadow */
++    return margins->left + margins->right >= max( client->right - client->left, 64 ) ||
++           margins->top + margins->bottom >= max( client->bottom - client->top, 64 );
++}
++
+ static DWORD get_frame_color( const struct window_frame *frame, BOOL *dark )
+ {
+     DWORD color = frame->color;
+@@ -412,7 +454,7 @@ void set_window_frame_hot( HWND hwnd, UINT hit, BOOL pressed )
+ 
+ static NTSTATUS set_window_frame( HWND hwnd, const struct d3dkmt_window_frame_wine *params )
+ {
+-    BOOL had_frame, has_frame;
++    BOOL had_frame, has_frame, was_transparent, transparent;
+     WND *win;
+ 
+     if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP) return STATUS_INVALID_HANDLE;
+@@ -427,16 +469,22 @@ static NTSTATUS set_window_frame( HWND hwnd, const struct d3dkmt_window_frame_wi
+         return STATUS_NO_MEMORY;
+     }
+     had_frame = is_frame_visible( win );
++    was_transparent = is_transparent( win );
+     switch (params->action)
+     {
+-    case WINDOW_FRAME_SET_MARGINS: win->frame->margins = params->rect; break;
++    case WINDOW_FRAME_SET_ALPHA: win->frame->alpha = params->value; break;
++    case WINDOW_FRAME_SET_MARGINS:
++        win->frame->margins = params->rect;
++        win->frame->covered = is_covered( &win->rects.client, &params->rect );
++        break;
+     case WINDOW_FRAME_SET_COLOR: win->frame->color = params->value; break;
+     case WINDOW_FRAME_SET_DARK: win->frame->dark = params->value; break;
+     }
+     has_frame = is_frame_visible( win );
++    transparent = is_transparent( win );
+     release_win_ptr( win );
+ 
+-    if (had_frame != has_frame) recreate_window_surface( hwnd );
++    if (had_frame != has_frame || was_transparent != transparent) recreate_window_surface( hwnd );
+     else if (has_frame) update_window_frame( hwnd );
+     return STATUS_SUCCESS;
+ }
+@@ -456,6 +504,7 @@ NTSTATUS window_frame_escape( HWND hwnd, struct d3dkmt_window_frame_wine *params
+     case WINDOW_FRAME_SET_MARGINS:
+     case WINDOW_FRAME_SET_COLOR:
+     case WINDOW_FRAME_SET_DARK:
++    case WINDOW_FRAME_SET_ALPHA:
+         return set_window_frame( hwnd, params );
+ 
+     case WINDOW_FRAME_GET_BUTTONS:
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index c7aeea13..7bf54adc 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -1946,9 +1946,16 @@ static struct opengl_drawable *get_window_current_drawable( HWND hwnd )
+     return drawable;
+ }
+ 
++/* the drawable was made for a window in another state */
++static BOOL needs_drawable_update( HWND hwnd, struct opengl_drawable *drawable )
++{
++    if ((drawable->funcs == &framebuffer_surface_funcs) != needs_framebuffer_surface( hwnd )) return TRUE;
++    return drawable->transparent != is_window_transparent( hwnd );
++}
++
+ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format )
+ {
+-    BOOL raw = needs_framebuffer_surface( hwnd );
++    BOOL raw = needs_framebuffer_surface( hwnd ), transparent = is_window_transparent( hwnd );
+     struct opengl_drawable *drawable = NULL;
+     WND *win;
+ 
+@@ -1964,7 +1971,7 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
+         opengl_drawable_release( drawable );
+         drawable = NULL;
+     }
+-    if (drawable && (drawable->funcs == &framebuffer_surface_funcs) != raw)
++    if (drawable && ((drawable->funcs == &framebuffer_surface_funcs) != raw || drawable->transparent != transparent))
+     {
+         opengl_drawable_release( drawable );
+         drawable = NULL;
+@@ -1987,6 +1994,7 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
+         opengl_drawable_release( drawable );
+         drawable = surface;
+     }
++    if (drawable) drawable->transparent = transparent;
+ 
+     TRACE( "hwnd %p, drawable %s\n", hwnd, debugstr_opengl_drawable( drawable ) );
+     return drawable;
+@@ -2184,7 +2192,7 @@ static BOOL win32u_wglSetPixelFormatWINE( HDC hdc, int format )
+         opengl_drawable_release( drawable );
+         drawable = NULL;
+     }
+-    if (drawable && (drawable->funcs == &framebuffer_surface_funcs) != needs_framebuffer_surface( hwnd ))
++    if (drawable && needs_drawable_update( hwnd, drawable ))
+     {
+         opengl_drawable_release( drawable );
+         drawable = NULL;
+@@ -2242,11 +2250,6 @@ static BOOL context_unset_current( struct wgl_context *context )
+     return FALSE;
+ }
+ 
+-static BOOL needs_framebuffer_update( HWND hwnd, struct opengl_drawable *drawable )
+-{
+-    return drawable && (drawable->funcs == &framebuffer_surface_funcs) != needs_framebuffer_surface( hwnd );
+-}
+-
+ /* return an updated drawable, recreating one if the window drawables have been invalidated (mostly wineandroid) */
+ static struct opengl_drawable *get_updated_drawable( HDC hdc, int format, struct opengl_drawable *drawable,
+                                                      BOOL *updated )
+@@ -2262,7 +2265,7 @@ static struct opengl_drawable *get_updated_drawable( HDC hdc, int format, struct
+ 
+     /* if the drawable we were using is for the same window, keep using it */
+     if (drawable && is_client_surface_window( drawable->client, hwnd ) &&
+-        !(*updated = needs_framebuffer_update( hwnd, drawable )))
++        !(*updated = needs_drawable_update( hwnd, drawable )))
+     {
+         opengl_drawable_add_ref( drawable );
+         return drawable;
+@@ -2272,7 +2275,7 @@ static struct opengl_drawable *get_updated_drawable( HDC hdc, int format, struct
+     if (!hdc && drawable) hdc = drawable->owner_hdc;
+     if (hdc && (drawable = get_dc_opengl_drawable( hdc )))
+     {
+-        if ((*updated = needs_framebuffer_update( hwnd, drawable )))
++        if ((*updated = needs_drawable_update( hwnd, drawable )))
+         {
+             opengl_drawable_release( drawable );
+             drawable = get_window_unused_drawable( hwnd, format );
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index ebb1c033..11324e48 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -145,6 +145,8 @@ struct surface
+ {
+     struct vulkan_surface obj;
+     struct client_surface *client;
++    VkSurfaceKHR alpha_surface;         /* with an alpha channel, for transparent windows, created when needed */
++    struct client_surface *alpha_client;
+     HWND hwnd;
+ };
+ 
+@@ -188,6 +190,8 @@ struct swapchain
+ {
+     struct vulkan_swapchain obj;
+     struct surface *surface;
++    struct client_surface *client; /* one of those of the surface */
++    BOOL transparent;              /* whether the window was transparent when it was created */
+     VkExtent2D extents;
+ 
+     /* fs hack data below */
+@@ -2260,7 +2264,7 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
+         surface->hwnd = dummy;
+     }
+ 
+-    if ((res = driver_funcs->p_vulkan_surface_create( surface->hwnd, fshack_enabled, instance,
++    if ((res = driver_funcs->p_vulkan_surface_create( surface->hwnd, fshack_enabled, FALSE, instance,
+                                                       &host_surface, &surface->client )))
+     {
+         if (dummy) NtUserDestroyWindow( dummy );
+@@ -2293,12 +2297,42 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
+ 
+     instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->obj.host.surface, NULL /* allocator */ );
+     client_surface_release( surface->client );
++    if (surface->alpha_client)
++    {
++        instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->alpha_surface, NULL /* allocator */ );
++        client_surface_release( surface->alpha_client );
++    }
+ 
+     instance->p_remove_object( instance, &surface->obj.obj );
+ 
+     free( surface );
+ }
+ 
++/* On Windows it is a property of the window whether the desktop window manager uses the alpha channel, while drivers
++ * for X11 look at the visual of the window that the surface was made for. Swapchains that use it get a surface of
++ * their own, for a window with such a visual. */
++static BOOL create_alpha_surface( struct vulkan_instance *instance, struct surface *surface )
++{
++    VkResult res;
++
++    if (surface->alpha_client) return TRUE;
++    if ((res = driver_funcs->p_vulkan_surface_create( surface->hwnd, fshack_enabled, TRUE, instance,
++                                                      &surface->alpha_surface, &surface->alpha_client )))
++    {
++        WARN( "No surface with an alpha channel for window %p, res %d\n", surface->hwnd, res );
++        surface->alpha_client = NULL;
++        return FALSE;
++    }
++    add_window_client_surface( surface->hwnd, surface->alpha_client );
++    return TRUE;
++}
++
++static VkCompositeAlphaFlagBitsKHR get_host_composite_alpha( BOOL alpha, VkCompositeAlphaFlagsKHR supported )
++{
++    VkCompositeAlphaFlagBitsKHR ret = alpha ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++    return supported & ret ? ret : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
++}
++
+ static BOOL get_surface_rect( HWND hwnd, RECT *rect, UINT dpi )
+ {
+     if (!NtUserGetPresentRect( hwnd, rect, dpi ) && !NtUserGetClientRect( hwnd, rect, dpi )) return FALSE;
+@@ -2329,6 +2363,9 @@ static void adjust_surface_capabilities( struct vulkan_instance *instance, struc
+     capabilities->maxImageExtent.height = client_rect.bottom - client_rect.top;
+     capabilities->currentExtent.width = client_rect.right - client_rect.left;
+     capabilities->currentExtent.height = client_rect.bottom - client_rect.top;
++
++    if (is_window_transparent( surface->hwnd )) capabilities->supportedCompositeAlpha |= VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
++    else capabilities->supportedCompositeAlpha &= ~VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+ }
+ 
+ static VkResult win32u_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( VkPhysicalDevice client_physical_device, VkSurfaceKHR client_surface,
+@@ -3078,6 +3115,8 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+     struct vulkan_instance *instance = physical_device->instance;
+     VkSwapchainCreateInfoKHR create_info_host = *create_info;
+     VkSurfaceCapabilitiesKHR capabilities;
++    struct client_surface *client;
++    BOOL transparent, alpha;
+     VkSwapchainKHR host_swapchain;
+     RECT client_rect;
+     VkResult res;
+@@ -3088,13 +3127,24 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+         return VK_ERROR_INITIALIZATION_FAILED;
+     }
+ 
+-    if (surface) create_info_host.surface = surface->obj.host.surface;
+-    if (old_swapchain) create_info_host.oldSwapchain = old_swapchain->obj.host.swapchain;
++    transparent = is_window_transparent( surface->hwnd );
++    alpha = transparent && create_info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR &&
++            create_alpha_surface( instance, surface );
++
++    client = alpha ? surface->alpha_client : surface->client;
++    create_info_host.surface = alpha ? surface->alpha_surface : surface->obj.host.surface;
++    if (old_swapchain && old_swapchain->client == client) create_info_host.oldSwapchain = old_swapchain->obj.host.swapchain;
++    else create_info_host.oldSwapchain = VK_NULL_HANDLE;
+ 
+     /* Windows allows client rect to be empty, but host Vulkan often doesn't, adjust extents back to the host capabilities */
+-    res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device, surface->obj.host.surface, &capabilities );
++    res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device, create_info_host.surface, &capabilities );
+     if (res) return res;
+ 
++    if (!(capabilities.supportedCompositeAlpha & create_info_host.compositeAlpha))
++        create_info_host.compositeAlpha = get_host_composite_alpha( alpha, capabilities.supportedCompositeAlpha );
++    TRACE( "window %p, transparent %u, composite alpha %#x -> %#x\n", surface->hwnd, transparent,
++           create_info->compositeAlpha, create_info_host.compositeAlpha );
++
+     create_info_host.imageExtent.width = max( create_info_host.imageExtent.width, capabilities.minImageExtent.width );
+     create_info_host.imageExtent.height = max( create_info_host.imageExtent.height, capabilities.minImageExtent.height );
+ 
+@@ -3146,6 +3196,8 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+ 
+     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+     swapchain->surface = surface;
++    swapchain->client = client;
++    swapchain->transparent = transparent;
+     swapchain->extents = create_info->imageExtent;
+     instance->p_insert_object( instance, &swapchain->obj.obj );
+ 
+@@ -3213,6 +3265,16 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
+     free( swapchain );
+ }
+ 
++/* whether something has changed that needs another kind of swapchain */
++static BOOL is_swapchain_out_of_date( struct swapchain *swapchain )
++{
++    HWND hwnd = swapchain->surface->hwnd;
++
++    if (swapchain->transparent == is_window_transparent( hwnd ) || !NtUserIsWindow( hwnd )) return FALSE;
++    WARN( "transparency of window %p has changed, returning VK_ERROR_OUT_OF_DATE_KHR\n", hwnd );
++    return TRUE;
++}
++
+ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcquireNextImageInfoKHR *acquire_info,
+                                                uint32_t *image_index )
+ {
+@@ -3225,6 +3287,8 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
+     RECT client_rect;
+     VkResult res;
+ 
++    if (is_swapchain_out_of_date( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
++
+     acquire_info_host.swapchain = swapchain->obj.host.swapchain;
+     acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
+     acquire_info_host.fence = fence ? fence->host.fence : 0;
+@@ -3258,6 +3322,8 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+     RECT client_rect;
+     VkResult res;
+ 
++    if (is_swapchain_out_of_date( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
++
+     res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
+                                               semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
+                                               image_index );
+@@ -3511,8 +3577,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+     {
+         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+-        struct surface *surface = swapchain->surface;
+-        client_surface_update( surface->client );
++        client_surface_update( swapchain->client );
+     }
+ 
+     if (blit_count)
+@@ -3548,7 +3613,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         struct surface *surface = swapchain->surface;
+         RECT client_rect;
+ 
+-        client_surface_present( surface->client );
++        client_surface_present( swapchain->client );
+ 
+         if (swapchain_res < VK_SUCCESS) continue;
+         if (!get_surface_rect( surface->hwnd, &client_rect, NtUserGetDpiForWindow( surface->hwnd ) ))
+@@ -4721,7 +4786,7 @@ static struct vulkan_funcs vulkan_funcs =
+     .p_vkWaitSemaphoresKHR = win32u_vkWaitSemaphoresKHR,
+ };
+ 
+-static VkResult nulldrv_vulkan_surface_create( HWND hwnd, BOOL raw, const struct vulkan_instance *instance,
++static VkResult nulldrv_vulkan_surface_create( HWND hwnd, BOOL raw, BOOL alpha, const struct vulkan_instance *instance,
+                                                VkSurfaceKHR *surface, struct client_surface **client )
+ {
+     VkHeadlessSurfaceCreateInfoEXT create_info = {.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+@@ -4788,11 +4853,11 @@ static void vulkan_driver_load(void)
+     pthread_once( &init_once, vulkan_driver_init );
+ }
+ 
+-static VkResult lazydrv_vulkan_surface_create( HWND hwnd, BOOL raw, const struct vulkan_instance *instance,
++static VkResult lazydrv_vulkan_surface_create( HWND hwnd, BOOL raw, BOOL alpha, const struct vulkan_instance *instance,
+                                                VkSurfaceKHR *surface, struct client_surface **client )
+ {
+     vulkan_driver_load();
+-    return driver_funcs->p_vulkan_surface_create( hwnd, raw, instance, surface, client );
++    return driver_funcs->p_vulkan_surface_create( hwnd, raw, alpha, instance, surface, client );
+ }
+ 
+ static VkBool32 lazydrv_get_physical_device_presentation_support( struct vulkan_physical_device *physical_device, uint32_t queue )
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index cf775711..d4bcc2dc 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -850,6 +850,16 @@ void detach_client_surfaces( HWND hwnd )
+     }
+ }
+ 
++/* A window shows what was presented to it last. The others must not take its place when the window changes, because
++ * programs don't necessarily draw again. */
++static void show_client_surface( struct client_surface *surface )
++{
++    struct client_surface *other;
++
++    LIST_FOR_EACH_ENTRY( other, &client_surfaces, struct client_surface, entry )
++        if (other->hwnd == surface->hwnd && other->source == surface->source) other->hidden = other != surface;
++}
++
+ static void update_client_surfaces( HWND hwnd )
+ {
+     struct client_surface *surface, *next;
+@@ -912,6 +922,7 @@ void client_surface_release( struct client_surface *surface )
+ void client_surface_present( struct client_surface *surface )
+ {
+     pthread_mutex_lock( &surfaces_lock );
++    if (surface->hwnd) show_client_surface( surface );
+     if (surface->hwnd && surface->tracked) surface->funcs->present( surface, 0 );
+     else if (surface->hwnd)
+     {
+@@ -946,7 +957,11 @@ void client_surface_contents_changed( HWND hwnd )
+ void client_surface_update( struct client_surface *surface )
+ {
+     pthread_mutex_lock( &surfaces_lock );
+-    if (surface->hwnd) surface->funcs->update( surface );
++    if (surface->hwnd)
++    {
++        show_client_surface( surface );
++        surface->funcs->update( surface );
++    }
+     pthread_mutex_unlock( &surfaces_lock );
+ }
+ 
+@@ -961,6 +976,7 @@ void add_window_client_surface( HWND hwnd, struct client_surface *surface )
+     list_add_tail( &client_surfaces, &surface->entry );
+     if ((composition = find_composition( hwnd )) && composition->target) move_client_surface( surface, composition->target );
+     else surface->redirected = !!composition;
++    show_client_surface( surface );
+     surface->funcs->update( surface );
+     update_composed_surfaces( surface->hwnd );
+ 
+@@ -2820,7 +2836,7 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
+     if (IsRectEmpty( surface_rect )) needs_surface = FALSE;
+     else if (create_layered || is_layered) needs_surface = TRUE;
+ 
+-    if (needs_surface && !is_layered && !create_layered && window_clip_client_surfaces( hwnd )
++    if (needs_surface && !is_layered && !create_layered && window_clip_client_surfaces( hwnd ) && !is_window_transparent( hwnd )
+         && !(!create_opaque && NtUserGetLayeredWindowAttributes( hwnd, NULL, NULL, &layered_flags ) && layered_flags & LWA_COLORKEY))
+     {
+         if (new_surface) window_surface_release( new_surface );
+diff --git a/dlls/winemac.drv/vulkan.c b/dlls/winemac.drv/vulkan.c
+index a4012372..5ae769d9 100644
+--- a/dlls/winemac.drv/vulkan.c
++++ b/dlls/winemac.drv/vulkan.c
+@@ -43,7 +43,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
+ 
+ static const struct vulkan_driver_funcs macdrv_vulkan_driver_funcs;
+ 
+-static VkResult macdrv_vulkan_surface_create(HWND hwnd, BOOL raw, const struct vulkan_instance *instance,
++static VkResult macdrv_vulkan_surface_create(HWND hwnd, BOOL raw, BOOL alpha, const struct vulkan_instance *instance,
+                                              VkSurfaceKHR *handle, struct client_surface **client)
+ {
+     VkResult res;
+diff --git a/dlls/winewayland.drv/vulkan.c b/dlls/winewayland.drv/vulkan.c
+index 543d2b42..3eb661bb 100644
+--- a/dlls/winewayland.drv/vulkan.c
++++ b/dlls/winewayland.drv/vulkan.c
+@@ -39,7 +39,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
+ 
+ static const struct vulkan_driver_funcs wayland_vulkan_driver_funcs;
+ 
+-static VkResult wayland_vulkan_surface_create(HWND hwnd, BOOL raw, const struct vulkan_instance *instance,
++static VkResult wayland_vulkan_surface_create(HWND hwnd, BOOL raw, BOOL alpha, const struct vulkan_instance *instance,
+                                               VkSurfaceKHR *handle, struct client_surface **client)
+ {
+     VkResult res;
+@@ -48,6 +48,8 @@ static VkResult wayland_vulkan_surface_create(HWND hwnd, BOOL raw, const struct
+ 
+     TRACE("%p %p %p %p\n", hwnd, instance, handle, client);
+ 
++    if (alpha) return VK_ERROR_FEATURE_NOT_PRESENT; /* FIXME: what is painted below has to be transparent, too */
++
+     if (!(surface = wayland_client_surface_create(hwnd))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+     create_info_host.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
+     create_info_host.pNext = NULL;
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+index e21519d3..493f14cb 100644
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1589,6 +1589,8 @@ struct x11drv_window_surface
+     GC                    gc;
+     struct x11drv_image  *image;
+     BOOL                  byteswap;
++    BOOL                  transparent; /* uses the alpha channel of the client area */
++    RECT                  client_rect;
+     int                   x_offset;
+     int                   y_offset;
+     RECT                 *clip_rects;
+@@ -1796,6 +1798,27 @@ static void x11drv_surface_set_clip( struct window_surface *window_surface, cons
+     }
+ }
+ 
++/* the borders are always opaque, what is painted by GDI has no alpha value */
++static void set_border_alpha( struct x11drv_window_surface *surface, const RECT *dirty )
++{
++    const ULONG alpha = surface->byteswap ? 0xff : 0xff000000;
++    XImage *ximage = surface->image->ximage;
++    int x, y, stride = ximage->bytes_per_line / sizeof(ULONG);
++    const RECT *client = &surface->client_rect;
++    ULONG *ptr = (ULONG *)ximage->data + dirty->top * stride;
++
++    for (y = dirty->top; y < dirty->bottom; y++, ptr += stride)
++    {
++        BOOL inside = y >= client->top && y < client->bottom;
++
++        for (x = dirty->left; x < dirty->right; x++)
++        {
++            if (inside && x >= client->left && x < client->right) x = client->right;
++            if (x < dirty->right) ptr[x] |= alpha;
++        }
++    }
++}
++
+ /***********************************************************************
+  *           x11drv_surface_flush
+  */
+@@ -1812,7 +1835,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+ 
+     OffsetRect( &rect, surface->x_offset, surface->y_offset );
+ 
+-    if (alpha_bits == -1)
++    if (surface->transparent && !alpha_mask) alpha_bits = 0;
++    else if (alpha_bits == -1)
+     {
+         if (alpha_mask || color_info->bmiHeader.biBitCount != 32) alpha_bits = 0;
+         else if (color_info->bmiHeader.biCompression == BI_RGB) alpha_bits = 0xff000000;
+@@ -1843,6 +1867,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+                 ptr[x] |= alpha_bits;
+     }
+ 
++    if (surface->transparent && !alpha_mask) set_border_alpha( surface, dirty );
++
+     if (shape_changed)
+     {
+         /* HACK: Do not shape layered windows on gamescope */
+@@ -1975,6 +2001,7 @@ static BOOL enable_direct_drawing( struct x11drv_win_data *data, BOOL layered )
+     if (layered) return FALSE;
+     if (data->embedded) return TRUE; /* draw directly to the window */
+     if (data->whole_window == root_window) return TRUE; /* draw directly to the window */
++    if (data->transparent && data->use_alpha) return FALSE; /* the alpha channel has to be kept */
+     if (!is_window_rect_mapped( &data->rects.visible ))
+     {
+         DWORD style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
+@@ -1994,14 +2021,17 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+ {
+     struct window_surface *previous;
+     struct x11drv_win_data *data;
++    BOOL transparent;
+ 
+     TRACE( "hwnd %p, layered %u, surface_rect %s, surface %p\n", hwnd, layered, wine_dbgstr_rect( surface_rect ), surface );
+ 
+     if (!(data = get_win_data( hwnd ))) return TRUE; /* use default surface */
++    transparent = !layered && data->transparent && data->use_alpha;
+     if ((previous = *surface) && previous->funcs == &x11drv_surface_funcs)
+     {
+         Window window = get_x11_surface(previous)->window;
+-        if (data->whole_window == window && !enable_direct_drawing( data, layered )) goto done; /* use default surface */
++        if (data->whole_window == window && get_x11_surface(previous)->transparent == transparent &&
++            !enable_direct_drawing( data, layered )) goto done; /* use default surface */
+         /* re-create window surface is window has changed, which can happen when changing visual */
+         TRACE( "re-creating hwnd %p surface with new window %lx\n", data->hwnd, data->whole_window );
+     }
+@@ -2019,7 +2049,8 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+     }
+ 
+     *surface = create_surface( data->hwnd, data->whole_window, &data->vis, surface_rect,
+-                               layered ? data->use_alpha : FALSE );
++                               layered || transparent ? data->use_alpha : FALSE );
++    if (*surface) get_x11_surface( *surface )->transparent = transparent;
+     set_surface_window_rects( *surface, &data->rects );
+ 
+ done:
+@@ -2037,6 +2068,8 @@ void set_surface_window_rects( struct window_surface *window_surface, const stru
+         window_surface_lock( window_surface );
+         surface->x_offset = max( rects->window.left - rects->visible.left, 0 );
+         surface->y_offset = max( rects->window.top - rects->visible.top, 0 );
++        surface->client_rect = rects->client;
++        OffsetRect( &surface->client_rect, -rects->visible.left - surface->x_offset, -rects->visible.top - surface->y_offset );
+         window_surface_unlock( window_surface );
+ 
+         if (surface->clip_rects && (xrects = xrectangles_from_rects( surface->clip_rects, surface->clip_rect_count,
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index bae5a7a0..a4dc0719 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -278,7 +278,7 @@ BOOL needs_offscreen_rendering( HWND hwnd )
+     return FALSE;
+ }
+ 
+-void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode )
++void set_dc_drawable( HDC hdc, Drawable drawable, const XVisualInfo *visual, const RECT *rect, int mode )
+ {
+     struct x11drv_escape_set_drawable escape =
+     {
+@@ -286,6 +286,7 @@ void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode )
+         .drawable = drawable,
+         .dc_rect = *rect,
+         .mode = mode,
++        .visual = visual ? *visual : (XVisualInfo){0},
+     };
+     NtGdiExtEscape( hdc, NULL, 0, X11DRV_ESCAPE, sizeof(escape), (LPSTR)&escape, 0, NULL );
+ }
+@@ -317,7 +318,7 @@ struct x11drv_client_surface
+     Colormap colormap;
+     Window window;
+     POINT offset;  /* in the client area, for contents of a DirectComposition visual */
+-    int depth;
++    XVisualInfo visual;
+     RECT rect;
+     BOOL raw;
+ 
+@@ -508,7 +509,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
+ 
+     if (InterlockedExchange( &surface->client.offscreen, offscreen ) == offscreen)
+     {
+-        if (!offscreen && (data = get_win_data( hwnd )))
++        if (!offscreen && !surface->client.hidden && (data = get_win_data( hwnd )))
+         {
+             attach_client_window( data, surface->window, surface->offset, hwnd != surface->client.source );
+             release_win_data( data );
+@@ -523,7 +524,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
+     /* The X window loses its contents. Visuals keep theirs, they are not necessarily drawn again. */
+     if (hwnd != surface->client.source && !IsRectEmpty( &surface->rect ))
+     {
+-        contents = XCreatePixmap( gdi_display, surface->window, surface->rect.right, surface->rect.bottom, surface->depth );
++        contents = XCreatePixmap( gdi_display, surface->window, surface->rect.right, surface->rect.bottom, surface->visual.depth );
+         copy_window( surface->window, contents, &surface->rect );
+     }
+ 
+@@ -549,7 +550,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
+         UNICODE_STRING device_str = RTL_CONSTANT_STRING(displayW);
+         surface->hdc_dst = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
+         surface->hdc_src = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
+-        set_dc_drawable( surface->hdc_src, surface->window, &surface->rect, IncludeInferiors );
++        set_dc_drawable( surface->hdc_src, surface->window, &surface->visual, &surface->rect, IncludeInferiors );
+ #ifdef SONAME_LIBXCOMPOSITE
+         if (usexcomposite) pXCompositeRedirectWindow( gdi_display, surface->window, CompositeRedirectManual );
+ #endif
+@@ -558,7 +559,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
+     if ((data = get_win_data( hwnd )))
+     {
+         if (offscreen) detach_client_window( data, surface->window );
+-        else attach_client_window( data, surface->window, surface->offset, hwnd != surface->client.source );
++        else if (!surface->client.hidden) attach_client_window( data, surface->window, surface->offset, hwnd != surface->client.source );
+         release_win_data( data );
+     }
+ 
+@@ -588,7 +589,8 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+     struct window_surface *win_surface;
+     struct x11drv_win_data *data;
+     RECT rect_dst, rect, src, pos, clip;
+-    BOOL composed;
++    XVisualInfo visual = default_visual;
++    BOOL composed, opaque;
+     Drawable window;
+     HRGN region;
+ 
+@@ -611,10 +613,20 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+         }
+ 
+         TRACE( "Surface is present.\n" );
++        opaque = surface->visual.depth < 32 && is_window_transparent( hwnd );
+         region = get_dc_monitor_region( hwnd, hdc );
+         if (region) NtGdiExtSelectClipRgn( hdc, region, RGN_COPY );
+-        NtGdiStretchBlt( hdc, 0, 0, surface->rect.right - surface->rect.left, surface->rect.bottom - surface->rect.top,
+-                         surface->hdc_src, 0, 0, surface->rect.right, surface->rect.bottom, SRCCOPY, 0 );
++        if (opaque) /* the alpha channel of the window has to be set */
++        {
++            BLENDFUNCTION blend = {.BlendOp = AC_SRC_OVER, .SourceConstantAlpha = 255};
++            NtGdiAlphaBlend( hdc, 0, 0, surface->rect.right - surface->rect.left, surface->rect.bottom - surface->rect.top,
++                             surface->hdc_src, 0, 0, surface->rect.right, surface->rect.bottom, *(DWORD *)&blend, 0 );
++        }
++        else
++        {
++            NtGdiStretchBlt( hdc, 0, 0, surface->rect.right - surface->rect.left, surface->rect.bottom - surface->rect.top,
++                             surface->hdc_src, 0, 0, surface->rect.right, surface->rect.bottom, SRCCOPY, 0 );
++        }
+         if (region) NtGdiDeleteObjectApp( region );
+         window_surface_release( win_surface );
+         return;
+@@ -639,11 +651,12 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+     {
+         OffsetRect( &rect_dst, data->rects.client.left - data->rects.visible.left,
+                     data->rects.client.top - data->rects.visible.top );
++        visual = data->vis;
+         release_win_data( data );
+     }
+ 
+     if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
+-        set_dc_drawable( surface->hdc_dst, window, &rect_dst, IncludeInferiors );
++        set_dc_drawable( surface->hdc_dst, window, &visual, &rect_dst, IncludeInferiors );
+     if (region) NtGdiExtSelectClipRgn( surface->hdc_dst, region, RGN_COPY );
+ 
+     if (composed)
+@@ -685,23 +698,20 @@ static BOOL disable_opwr(void)
+     return disable;
+ }
+ 
+-Window x11drv_client_surface_create( HWND hwnd, BOOL raw, int format, struct client_surface **client )
++Window x11drv_client_surface_create( HWND hwnd, BOOL raw, const XVisualInfo *visual, struct client_surface **client )
+ {
+     UINT dpi = raw ? NtUserGetWinMonitorDpi( hwnd, MDT_WINE_RAW_DPI ) : NtUserGetDpiForWindow( hwnd );
+     struct x11drv_client_surface *surface;
+-    XVisualInfo visual = default_visual;
+     DWORD hwnd_pid, hwnd_thread_id;
+     Colormap colormap;
+ 
+-    if (format && !visual_from_pixel_format( format, &visual )) return None;
+-
+-    if (visual.visualid == default_visual.visualid) colormap = default_colormap;
+-    else colormap = XCreateColormap( gdi_display, get_dummy_parent(), visual.visual, visual_class_alloc( visual.class ) );
++    if (visual->visualid == default_visual.visualid) colormap = default_colormap;
++    else colormap = XCreateColormap( gdi_display, get_dummy_parent(), visual->visual, visual_class_alloc( visual->class ) );
+     if (!colormap) return None;
+ 
+     if (!(surface = client_surface_create( sizeof(*surface), &x11drv_client_surface_funcs, hwnd ))) goto failed;
+     surface->colormap = colormap;
+-    surface->depth = visual.depth;
++    surface->visual = *visual;
+     surface->raw = raw;
+ 
+     if (!get_surface_rect( hwnd, &surface->rect, dpi )) goto failed;
+@@ -736,7 +746,7 @@ Window x11drv_client_surface_create( HWND hwnd, BOOL raw, int format, struct cli
+         WARN( "Other process window %p / %#lx.\n", hwnd, surface->window );
+     }
+ 
+-    if (!surface->window && !(surface->window = create_client_window( hwnd, surface->rect, &visual, colormap ))) goto failed;
++    if (!surface->window && !(surface->window = create_client_window( hwnd, surface->rect, visual, colormap ))) goto failed;
+ 
+     TRACE( "Created %s for client window %lx\n", debugstr_client_surface( &surface->client ), surface->window );
+     *client = &surface->client;
+@@ -780,6 +790,7 @@ static INT X11DRV_ExtEscape( PHYSDEV dev, INT escape, INT in_count, LPCVOID in_d
+                     const struct x11drv_escape_set_drawable *data = in_data;
+                     physDev->dc_rect = data->dc_rect;
+                     physDev->drawable = data->drawable;
++                    if (data->visual.visual) physDev->depth = data->visual.depth;
+                     XFreeGC( gdi_display, physDev->gc );
+                     physDev->gc = XCreateGC( gdi_display, physDev->drawable, 0, NULL );
+                     XSetGraphicsExposures( gdi_display, physDev->gc, False );
+diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
+index d8e41698..1488026a 100644
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -526,15 +526,72 @@ static BOOL x11drv_egl_describe_pixel_format( int format, struct wgl_pixel_forma
+     return TRUE;
+ }
+ 
++/* Drivers offer their configs for visuals with and without an alpha channel, and only the latter are used as pixel
++ * formats. For a transparent window we need the counterpart with alpha, which is compatible with the contexts. */
++static BOOL is_alpha_visual( const XVisualInfo *visual )
++{
++    return visual->depth == 32 && visual->class == TrueColor && argb_visual.visualid &&
++           visual->red_mask == argb_visual.red_mask && visual->green_mask == argb_visual.green_mask &&
++           visual->blue_mask == argb_visual.blue_mask;
++}
++
++static EGLConfig egl_alpha_config( EGLConfig config, XVisualInfo *visual )
++{
++    static const EGLint attribs[] =
++    {
++        EGL_BUFFER_SIZE, EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE, EGL_DEPTH_SIZE, EGL_STENCIL_SIZE,
++        EGL_SAMPLE_BUFFERS, EGL_SAMPLES, EGL_COLOR_BUFFER_TYPE, EGL_COLOR_COMPONENT_TYPE_EXT,
++    };
++    UINT i, j, count = egl->has_EGL_EXT_pixel_format_float ? ARRAY_SIZE(attribs) : ARRAY_SIZE(attribs) - 1;
++    EGLint values[ARRAY_SIZE(attribs)];
++    EGLConfig ret = NULL;
++
++    for (i = 0; i < count; i++)
++        if (!funcs->p_eglGetConfigAttrib( egl->display, config, attribs[i], &values[i] )) values[i] = -1;
++    if (values[4] <= 0) return NULL;
++
++    for (i = 0; i < egl->config_count; i++)
++    {
++        XVisualInfo info = {0}, *found;
++        EGLint value;
++        int nb;
++
++        for (j = 0; j < count; j++)
++        {
++            if (!funcs->p_eglGetConfigAttrib( egl->display, egl->configs[i], attribs[j], &value )) value = -1;
++            if (value != values[j]) break;
++        }
++        if (j < count) continue;
++        if (!funcs->p_eglGetConfigAttrib( egl->display, egl->configs[i], EGL_SURFACE_TYPE, &value )) continue;
++        if (!(value & EGL_WINDOW_BIT)) continue;
++        if (!funcs->p_eglGetConfigAttrib( egl->display, egl->configs[i], EGL_NATIVE_VISUAL_ID, &value ) || !value) continue;
++
++        info.visualid = value;
++        if (!(found = XGetVisualInfo( gdi_display, VisualIDMask, &info, &nb ))) continue;
++        info = *found;
++        XFree( found );
++        if (!is_alpha_visual( &info ) || (ret && info.visualid != argb_visual.visualid)) continue;
++        ret = egl->configs[i];
++        *visual = info;
++        if (info.visualid == argb_visual.visualid) break;
++    }
++
++    return ret;
++}
++
+ static BOOL x11drv_egl_surface_create( HWND hwnd, BOOL raw, int format, struct opengl_drawable **drawable )
+ {
++    EGLConfig alpha, config = egl_config_for_format( format );
+     struct opengl_drawable *previous;
+     struct client_surface *client;
+     struct gl_drawable *gl;
++    XVisualInfo visual;
+     Window window;
+ 
+     if ((previous = *drawable) && previous->format == format) return TRUE;
+-    if (!(window = x11drv_client_surface_create( hwnd, raw, format, &client ))) return FALSE;
++    if (is_window_transparent( hwnd ) && (alpha = egl_alpha_config( config, &visual ))) config = alpha;
++    else if (!visual_from_pixel_format( format, &visual )) return FALSE;
++    if (!(window = x11drv_client_surface_create( hwnd, raw, &visual, &client ))) return FALSE;
+     gl = opengl_drawable_create( sizeof(*gl), &x11drv_egl_surface_funcs, format, client );
+     client_surface_release( client );
+     if (!gl) return FALSE;
+@@ -543,8 +600,7 @@ static BOOL x11drv_egl_surface_create( HWND hwnd, BOOL raw, int format, struct o
+     gl->base.buffer_map[GL_FRONT - GL_FRONT_LEFT] = GL_BACK;
+     gl->base.buffer_map[GL_FRONT_AND_BACK - GL_FRONT_LEFT] = GL_BACK;
+ 
+-    if (!(gl->base.surface = funcs->p_eglCreateWindowSurface( egl->display, egl_config_for_format( format ),
+-                                                              (void *)window, NULL )))
++    if (!(gl->base.surface = funcs->p_eglCreateWindowSurface( egl->display, config, (void *)window, NULL )))
+     {
+         opengl_drawable_release( &gl->base );
+         return FALSE;
+@@ -962,21 +1018,67 @@ static GLXContext create_glxcontext( int format, GLXContext share, const int *at
+     return ctx;
+ }
+ 
++static GLXFBConfig glx_alpha_config( GLXFBConfig config, XVisualInfo *visual )
++{
++    static const int attribs[] =
++    {
++        GLX_ALPHA_SIZE, GLX_RED_SIZE, GLX_GREEN_SIZE, GLX_BLUE_SIZE, GLX_DEPTH_SIZE, GLX_STENCIL_SIZE, GLX_DOUBLEBUFFER,
++        GLX_STEREO, GLX_AUX_BUFFERS, GLX_ACCUM_RED_SIZE, GLX_ACCUM_GREEN_SIZE, GLX_ACCUM_BLUE_SIZE, GLX_ACCUM_ALPHA_SIZE,
++        GLX_RENDER_TYPE, GLX_SAMPLE_BUFFERS_ARB, GLX_SAMPLES_ARB, GLX_FRAMEBUFFER_SRGB_CAPABLE_EXT,
++    };
++    int i, j, count, value, values[ARRAY_SIZE(attribs)];
++    GLXFBConfig *configs, ret = NULL;
++
++    for (i = 0; i < ARRAY_SIZE(attribs); i++)
++        if (pglXGetFBConfigAttrib( gdi_display, config, attribs[i], &values[i] )) values[i] = -1;
++    if (values[0] <= 0) return NULL;
++
++    if (!(configs = pglXGetFBConfigs( gdi_display, DefaultScreen(gdi_display), &count ))) return NULL;
++    for (i = 0; i < count; i++)
++    {
++        XVisualInfo info, *found;
++
++        for (j = 0; j < ARRAY_SIZE(attribs); j++)
++        {
++            if (pglXGetFBConfigAttrib( gdi_display, configs[i], attribs[j], &value )) value = -1;
++            if (value != values[j]) break;
++        }
++        if (j < ARRAY_SIZE(attribs)) continue;
++        if (pglXGetFBConfigAttrib( gdi_display, configs[i], GLX_DRAWABLE_TYPE, &value )) continue;
++        if (!(value & GLX_WINDOW_BIT)) continue;
++
++        if (!(found = pglXGetVisualFromFBConfig( gdi_display, configs[i] ))) continue;
++        info = *found;
++        XFree( found );
++        if (!is_alpha_visual( &info ) || (ret && info.visualid != argb_visual.visualid)) continue;
++        ret = configs[i];
++        *visual = info;
++        if (info.visualid == argb_visual.visualid) break;
++    }
++    XFree( configs );
++
++    return ret;
++}
++
+ static BOOL x11drv_surface_create( HWND hwnd, BOOL raw, int format, struct opengl_drawable **drawable )
+ {
+     struct glx_pixel_format *fmt = glx_pixel_format_from_format( format );
++    GLXFBConfig alpha, config = fmt->fbconfig;
+     struct opengl_drawable *previous;
+     struct client_surface *client;
+     struct gl_drawable *gl;
++    XVisualInfo visual;
+     Window window;
+ 
+     if ((previous = *drawable) && previous->format == format) return TRUE;
+-    if (!(window = x11drv_client_surface_create( hwnd, raw, format, &client ))) return FALSE;
++    if (is_window_transparent( hwnd ) && (alpha = glx_alpha_config( config, &visual ))) config = alpha;
++    else if (!visual_from_pixel_format( format, &visual )) return FALSE;
++    if (!(window = x11drv_client_surface_create( hwnd, raw, &visual, &client ))) return FALSE;
+     gl = opengl_drawable_create( sizeof(*gl), &x11drv_surface_funcs, format, client );
+     client_surface_release( client );
+     if (!gl) return FALSE;
+ 
+-    if (!(gl->drawable = pglXCreateWindow( gdi_display, fmt->fbconfig, window, NULL )))
++    if (!(gl->drawable = pglXCreateWindow( gdi_display, config, window, NULL )))
+     {
+         opengl_drawable_release( &gl->base );
+         return FALSE;
+@@ -1325,7 +1427,7 @@ static BOOL x11drv_pbuffer_create( HDC hdc, int format, BOOL largest, GLenum tex
+     pglXQueryDrawable( gdi_display, gl->drawable, GLX_WIDTH, (unsigned int *)width );
+     pglXQueryDrawable( gdi_display, gl->drawable, GLX_HEIGHT, (unsigned int *)height );
+     SetRect( &rect, 0, 0, *width, *height );
+-    set_dc_drawable( hdc, gl->drawable, &rect, IncludeInferiors );
++    set_dc_drawable( hdc, gl->drawable, NULL, &rect, IncludeInferiors );
+ 
+     *drawable = &gl->base;
+     return TRUE;
+diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
+index 05c9ca4b..30d65d76 100644
+--- a/dlls/winex11.drv/vulkan.c
++++ b/dlls/winex11.drv/vulkan.c
+@@ -47,7 +47,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
+ 
+ static const struct vulkan_driver_funcs x11drv_vulkan_driver_funcs;
+ 
+-static VkResult X11DRV_vulkan_surface_create( HWND hwnd, BOOL raw, const struct vulkan_instance *instance,
++static VkResult X11DRV_vulkan_surface_create( HWND hwnd, BOOL raw, BOOL alpha, const struct vulkan_instance *instance,
+                                               VkSurfaceKHR *handle, struct client_surface **client )
+ {
+     VkXlibSurfaceCreateInfoKHR info =
+@@ -56,9 +56,11 @@ static VkResult X11DRV_vulkan_surface_create( HWND hwnd, BOOL raw, const struct
+         .dpy = gdi_display,
+     };
+ 
+-    TRACE( "%p %p %p %p\n", hwnd, instance, handle, client );
++    TRACE( "%p %u %p %p %p\n", hwnd, alpha, instance, handle, client );
+ 
+-    if (!(info.window = x11drv_client_surface_create( hwnd, raw, 0, client ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    if (alpha && !argb_visual.visualid) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (!(info.window = x11drv_client_surface_create( hwnd, raw, alpha ? &argb_visual : &default_visual, client )))
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
+     if (instance->p_vkCreateXlibSurfaceKHR( instance->host.instance, &info, NULL /* allocator */, handle ))
+     {
+         ERR("Failed to create Xlib surface\n");
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index b5e1f0cd..6ddfc95f 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -2972,6 +2972,14 @@ void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BO
+ }
+ 
+ 
++/* set the visual of windows that aren't drawn with UpdateLayeredWindow */
++static void reset_window_visual( struct x11drv_win_data *data )
++{
++    if (data->transparent && argb_visual.visualid) set_window_visual( data, &argb_visual, TRUE );
++    else set_window_visual( data, &default_visual, FALSE );
++}
++
++
+ /*****************************************************************
+  *		SetWindowText   (X11DRV.@)
+  */
+@@ -3014,7 +3022,7 @@ void X11DRV_SetWindowStyle( HWND hwnd, INT offset, STYLESTRUCT *style )
+         if (changed & WS_EX_LAYERED) /* changing WS_EX_LAYERED resets attributes */
+         {
+             data->layered = FALSE;
+-            set_window_visual( data, &default_visual, FALSE );
++            reset_window_visual( data );
+             sync_window_opacity( data->display, data->whole_window, 0, 0 );
+         }
+         if (changed & WS_EX_TRANSPARENT) sync_window_style( data );
+@@ -3495,6 +3503,7 @@ void X11DRV_ReleaseDC( HWND hwnd, HDC hdc )
+ 
+     escape.code = X11DRV_SET_DRAWABLE;
+     escape.drawable = root_window;
++    escape.visual = default_visual;
+     escape.mode = IncludeInferiors;
+     escape.dc_rect = NtUserGetVirtualScreenRect( MDT_DEFAULT );
+     OffsetRect( &escape.dc_rect, -2 * escape.dc_rect.left, -2 * escape.dc_rect.top );
+@@ -3604,13 +3613,19 @@ done:
+  */
+ BOOL X11DRV_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects )
+ {
++    BOOL ret = FALSE, transparent = is_window_transparent( hwnd );
+     struct x11drv_win_data *data = get_win_data( hwnd );
+-    BOOL ret = FALSE;
+ 
+     TRACE( "hwnd %p, swp_flags %#x, shaped %u, rects %s\n", hwnd, swp_flags, shaped, debugstr_window_rects( rects ) );
+ 
+     if (!data && !(data = X11DRV_create_win_data( hwnd, rects ))) return FALSE; /* use default surface */
+     data->shaped = shaped;
++    if (data->transparent != transparent && data->whole_window && !data->embedded)
++    {
++        TRACE( "hwnd %p, transparent %u\n", hwnd, transparent );
++        data->transparent = transparent;
++        reset_window_visual( data );
++    }
+ 
+     ret = !!data->whole_window; /* use default surface if we don't have a window */
+     release_win_data( data );
+@@ -3731,8 +3746,9 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         new_style |= WS_VISIBLE;
+     }
+ 
+-    /* layered windows are mapped only once their attributes are set */
+-    if (data->pending_state.wm_state == WithdrawnState && (new_style & WS_VISIBLE) &&
++    /* layered windows are mapped only once their attributes are set. A window that becomes one after it was shown
++     * stays visible, but it can be mapped again here because it has got another visual. */
++    if (data->pending_state.wm_state == WithdrawnState && (new_style & WS_VISIBLE) && !data->transparent &&
+         (ex_style & WS_EX_LAYERED) && !data->layered && !IsRectEmpty( &new_rects->window ))
+     {
+         WARN( "win %p/%lx is layered, delaying mapping\n", hwnd, data->whole_window );
+@@ -3933,7 +3949,7 @@ void X11DRV_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWO
+ 
+     if (data)
+     {
+-        set_window_visual( data, &default_visual, FALSE );
++        reset_window_visual( data );
+ 
+         if (data->whole_window)
+         {
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index d1e87aed..e238b82a 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -369,10 +369,10 @@ struct x11drv_escape_get_drawable
+ };
+ 
+ extern BOOL needs_offscreen_rendering( HWND hwnd );
+-extern void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode );
++extern void set_dc_drawable( HDC hdc, Drawable drawable, const XVisualInfo *visual, const RECT *rect, int mode );
+ extern Drawable get_dc_drawable( HDC hdc, RECT *rect );
+ extern HRGN get_dc_monitor_region( HWND hwnd, HDC hdc );
+-extern Window x11drv_client_surface_create( HWND hwnd, BOOL raw, int format, struct client_surface **client );
++extern Window x11drv_client_surface_create( HWND hwnd, BOOL raw, const XVisualInfo *visual, struct client_surface **client );
+ 
+ /**************************************************************************
+  * X11 USER driver
+@@ -709,6 +709,7 @@ struct x11drv_win_data
+     UINT        shaped : 1;     /* is window using a custom region shape? */
+     UINT        layered : 1;    /* is window layered and with valid attributes? */
+     UINT        use_alpha : 1;  /* does window use an alpha channel? */
++    UINT        transparent : 1; /* is the alpha channel of everything in the window used? */
+     UINT        skip_taskbar : 1; /* does window should be deleted from taskbar */
+     UINT        add_taskbar : 1; /* does window should be added to taskbar regardless of style */
+     UINT        is_fullscreen : 1; /* is the window visible rect fullscreen */
+diff --git a/include/ddk/d3dkmthk.h b/include/ddk/d3dkmthk.h
+index f13b51b5..70ca575f 100644
+--- a/include/ddk/d3dkmthk.h
++++ b/include/ddk/d3dkmthk.h
+@@ -850,6 +850,7 @@ enum d3dkmt_window_frame_action_wine
+     WINDOW_FRAME_GET_BUTTONS, /* rect: place of the caption buttons in the window */
+     WINDOW_FRAME_HIT_TEST,    /* rect.left, rect.top: position on the screen; value: the button there, or 0 */
+     WINDOW_FRAME_MOUSE,       /* value: hit test code of what is below the mouse */
++    WINDOW_FRAME_SET_ALPHA,   /* value: TRUE to use the alpha channel of everything in the window */
+ };
+ 
+ struct d3dkmt_window_frame_wine
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index a72b6c57..a617ad68 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -267,6 +267,7 @@ struct client_surface
+     HWND                               source;         /* window the surface was created for */
+     BOOL                               redirected;     /* may not be attached to its window */
+     BOOL                               tracked;        /* the driver calls client_surface_contents_changed() */
++    BOOL                               hidden;         /* another one was presented to the window since */
+     LONG                               updated;        /* has been moved / resized / reparented */
+     LONG                               offscreen;      /* client window is offscreen */
+ };
+@@ -276,6 +277,7 @@ W32KAPI void client_surface_add_ref( struct client_surface *surface );
+ W32KAPI void client_surface_release( struct client_surface *surface );
+ W32KAPI void client_surface_present( struct client_surface *surface );
+ W32KAPI void client_surface_update( struct client_surface *surface );
++W32KAPI BOOL is_window_transparent( HWND hwnd );
+ W32KAPI BOOL client_surface_get_composition( struct client_surface *surface, RECT *src, RECT *dst, RECT *clip, UINT dpi );
+ W32KAPI void client_surface_contents_changed( HWND hwnd );
+ W32KAPI void detach_client_surfaces( HWND hwnd );
+diff --git a/include/wine/opengl_driver.h b/include/wine/opengl_driver.h
+index a5f4ad65..577eff80 100644
+--- a/include/wine/opengl_driver.h
++++ b/include/wine/opengl_driver.h
+@@ -64,7 +64,7 @@ struct wgl_pixel_format
+ #include "wine/gdi_driver.h"
+ 
+ /* Wine internal opengl driver version, needs to be bumped upon opengl_funcs changes. */
+-#define WINE_OPENGL_DRIVER_VERSION 37
++#define WINE_OPENGL_DRIVER_VERSION 38
+ 
+ struct opengl_drawable;
+ struct wgl_context;
+@@ -220,6 +220,7 @@ struct opengl_drawable
+     int                                 interval;       /* last set surface swap interval */
+     BOOL                                doublebuffer;   /* pixel format is double buffered */
+     BOOL                                stereo;         /* pixel format is stereo buffered */
++    BOOL                                transparent;    /* created while the window was transparent */
+     EGLSurface                          surface;        /* surface for EGL based drivers */
+     GLuint                              read_fbo;       /* default read FBO name when emulating framebuffer */
+     GLuint                              draw_fbo;       /* default draw FBO name when emulating framebuffer */
+diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
+index 9aa0ab7d..dbe262dc 100644
+--- a/include/wine/vulkan_driver.h
++++ b/include/wine/vulkan_driver.h
+@@ -94,7 +94,7 @@ struct VkDevice_T
+ #include "wine/list.h"
+ 
+ /* Wine internal vulkan driver version, needs to be bumped upon vulkan_funcs changes. */
+-#define WINE_VULKAN_DRIVER_VERSION 47
++#define WINE_VULKAN_DRIVER_VERSION 48
+ 
+ struct vulkan_object
+ {
+@@ -391,7 +391,7 @@ struct vulkan_funcs
+ struct client_surface;
+ struct vulkan_driver_funcs
+ {
+-    VkResult (*p_vulkan_surface_create)(HWND, BOOL, const struct vulkan_instance *, VkSurfaceKHR *, struct client_surface **);
++    VkResult (*p_vulkan_surface_create)(HWND, BOOL, BOOL, const struct vulkan_instance *, VkSurfaceKHR *, struct client_surface **);
+     VkBool32 (*p_get_physical_device_presentation_support)(struct vulkan_physical_device *, uint32_t);
+     void (*p_map_instance_extensions)( struct vulkan_instance_extensions *extensions );
+     void (*p_map_device_extensions)( struct vulkan_device_extensions *extensions );
+-- 
+2.43.0
+

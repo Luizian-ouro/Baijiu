@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty firewall wfp callout wsk driver swdevice objsec registry wdf filter stdio toast hotkey commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api propsys listgroup tasks files unixsock conpty firewall wfp callout wsk driver swdevice objsec registry wdf filter stdio toast hotkey commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -121,6 +121,16 @@ for t in $tests; do
 				check "stdio$a with $kind" 0 " 0 failures" python3 "$top/tests/win/stdio.py" $kind "$bin/stdio$a.exe"
 			done
 		done
+		;;
+	transparent)
+		# only a compositor shows what is behind a window; it ends at once if there is one already
+		command -v xcompmgr > /dev/null || { echo "SKIP transparent, no xcompmgr"; continue; }
+		xcompmgr -n > /dev/null 2>&1 &
+		compositor=$!
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-1500} check transparent$a 0 " 0 failures" "$bin/transparent$a.exe"
+		done
+		kill $compositor 2> /dev/null
 		;;
 	toast)
 		# notifications: with a program that plays the desktop's part, and in windows of their own

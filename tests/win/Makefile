@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys)
@@ -91,6 +91,7 @@ d2stroke_LIBS = -ld3d11 -ld2d1 -ldxgi
 fonts_LIBS = -ldwrite -lgdi32 -ladvapi32
 buffer_LIBS = -luxtheme -lgdi32
 dwm_LIBS = -ldwmapi -lgdi32
+transparent_LIBS = -ldwmapi -lgdi32 -ld3d9 -ld3d11 -ldxgi -lopengl32
 wic_LIBS = -lwindowscodecs
 usb_LIBS = -lsetupapi -lcfgmgr32 -lwinusb
 objsec_LIBS = -ladvapi32
