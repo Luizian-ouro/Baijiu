@@ -580,9 +580,9 @@ queue, passes them on through a socket, and returns what the driver decided. Det
 * It is about the network namespace that LSW runs in, and all programs there, not only those of Windows.
 
 Supported are the layers for incoming, outgoing and forwarded IP packets, version 4 and 6, and those for sockets and
-connections (next section). **Not supported** are the layers for transport protocols, datagrams and streams, with which antivirus
-software reads and changes what programs send and receive. Such callouts can be registered but aren't called; a message in the
-log says so.
+connections and their data (next sections). **Not supported** are the layers for transport protocols and datagrams, with which some
+antivirus software reads and changes what programs send and receive. Such callouts can be registered but aren't called; a message
+in the log says so.
 
 What it costs: with WinDivert's example that takes out and sends again every packet, the round trip of a small
 packet between two ends in the same machine took 2.7 ms instead of 0.03 ms, and TCP reached 1 to 5 MB/s. That was in a virtual machine
@@ -616,6 +616,32 @@ filters again from the start with the answers that it has so far, because the li
 What is different from Windows: datagrams to changing addresses aren't redirected, only those of connected sockets. Transport
 packets that a driver makes itself can't be sent (`FwpsInjectTransportSendAsync0`). As for all filters here, only the sockets of
 the prefix's Windows programs are seen.
+
+#### Data of connections for drivers
+
+Antivirus software and parental controls read what goes through a connection, and change it. Their callouts are in the layers
+`FWPM_LAYER_STREAM_V4` and `V6`. They see the data in order, without packets, and say for each piece: pass it on, drop it, wait
+for more, take a break, or end the connection. They can also insert data of their own (`FwpsStreamInjectAsync0`).
+
+When a TCP connection of a Windows program is established and a filter with such a callout matches it, the wineserver makes a
+pair of Unix sockets. The program gets one end instead of the connection. The process with the driver gets the other end and the
+connection, and `fwpkclnt.sys` (`stream.c`) passes the data on in both directions, through the callouts. So neither packets nor
+sequence numbers have to be changed, and a program that isn't concerned doesn't pay for it.
+
+* The wineserver keeps the real socket for what belongs to the connection: addresses, options, the state of TCP. Programs don't
+  see that they have another one.
+* Each filter has a queue of data that it still has to look at. What a callout inserts goes behind its own filter, so that those
+  with less weight see it as well. A callout that asks for more data gets up to 8 MB at once.
+* The end of the data, a reset and urgent data are passed on as such. The program can close its socket while there is
+  data on the way.
+* If filters belong to drivers in different processes, the data goes through one after the other.
+* When a driver is unloaded, its connections go on: a small process that remains copies their data until they end. It can't tell
+  the program about a reset any more; the program sees an ordinary end. If the driver's process crashes, its connections end.
+
+What is different from Windows: only connections that begin while the filter is there go through the driver. Of the metadata,
+there is only the handle of the flow. With drivers in several processes, outgoing data goes through them in the reverse
+order. Sending and receiving at the end of a program is a little different, because data that the program has sent is already
+out of its hands when it is with the driver.
 
 #### Windows Firewall
 

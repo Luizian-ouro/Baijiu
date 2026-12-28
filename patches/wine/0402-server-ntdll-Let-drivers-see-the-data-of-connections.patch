@@ -1,0 +1,1137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 23:42:12 +0000
+Subject: [PATCH] server, ntdll: Let drivers see the data of connections.
+
+If a filter in one of the stream layers has a callout whose driver is there, a new TCP
+connection goes to the process with the driver, and the program gets one end of a pair of
+Unix sockets instead. The server keeps the socket of the connection for its addresses,
+options and state.
+
+A reset is also no longer taken for an ordinary end when a thread is about to read.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/socket.c       | 119 ++++++++++++++------
+ include/wine/afd.h             |  10 ++
+ include/wine/server_protocol.h |  25 ++++-
+ server/fd.c                    |   5 +
+ server/file.h                  |   1 +
+ server/protocol.def            |  13 ++-
+ server/request_handlers.h      |   8 +-
+ server/request_trace.h         |  12 +-
+ server/sock.c                  | 196 ++++++++++++++++++++++++++++-----
+ server/wfp.c                   |  95 ++++++++++++++++
+ server/wfp.h                   |   2 +
+ 11 files changed, 420 insertions(+), 66 deletions(-)
+
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index 31a9cb50..f69f6d5f 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1795,20 +1795,82 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
+ }
+ 
+ 
++/* When a driver wants to see the data of a connection, we have a Unix socket whose other end is in the process with the
++ * driver.  The server still has the connection, and with it the options that a Unix socket doesn't know or ignores. */
++static BOOL is_connection_option( int fd, int level, int option, int ret )
++{
++#ifdef SO_DOMAIN
++    int domain;
++    socklen_t len = sizeof(domain);
++
++    if (level != SOL_SOCKET) return ret && errno == EOPNOTSUPP;
++    if (ret || (option != SO_KEEPALIVE && option != SO_LINGER)) return FALSE;
++    return !getsockopt( fd, SOL_SOCKET, SO_DOMAIN, &domain, &len ) && domain == AF_UNIX;
++#else
++    return FALSE;
++#endif
++}
++
++/* a request of our own, which finishes at once */
++static NTSTATUS connection_option_ioctl( HANDLE handle, UINT code, const void *in_buffer, UINT in_size,
++                                         void *out_buffer, UINT out_size, socklen_t *ret_size )
++{
++    IO_STATUS_BLOCK32 io32;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++
++    if (in_wow64_call()) io.Pointer = &io32;
++    status = server_ioctl_file( handle, NULL, NULL, NULL, &io, code, in_buffer, in_size, out_buffer, out_size );
++    if (!status && ret_size) *ret_size = in_wow64_call() ? io32.Information : io.Information;
++    return status;
++}
++
++static NTSTATUS get_socket_option( HANDLE handle, int fd, int level, int option, void *value, socklen_t *len )
++{
++    struct afd_connection_option params = { .level = level, .option = option };
++    int ret = getsockopt( fd, level, option, value, len );
++    NTSTATUS status = ret ? sock_errno_to_status( errno ) : STATUS_SUCCESS;
++
++    if (level != SOL_SOCKET && is_connection_option( fd, level, option, ret ) &&
++        !connection_option_ioctl( handle, IOCTL_AFD_WINE_GET_CONNECTION_OPTION, &params, sizeof(params), value, *len, len ))
++        return STATUS_SUCCESS;
++    return status;
++}
++
++static NTSTATUS set_socket_option( HANDLE handle, int fd, int level, int option, const void *value, socklen_t len )
++{
++    struct
++    {
++        struct afd_connection_option params;
++        char value[256];
++    } buffer = { .params = { .level = level, .option = option } };
++    int ret = setsockopt( fd, level, option, value, len );
++    NTSTATUS status = ret ? sock_errno_to_status( errno ) : STATUS_SUCCESS, server_status;
++
++    if (len <= sizeof(buffer.value) && is_connection_option( fd, level, option, ret ))
++    {
++        memcpy( buffer.value, value, len );
++        server_status = connection_option_ioctl( handle, IOCTL_AFD_WINE_SET_CONNECTION_OPTION, &buffer,
++                                                 sizeof(buffer.params) + len, NULL, 0, NULL );
++        /* it is a socket that the program has made as a Unix socket */
++        if (server_status != STATUS_NOT_SUPPORTED) status = server_status;
++    }
++    return status;
++}
++
+ static NTSTATUS do_getsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
+                                int option, void *out_buffer, ULONG out_size )
+ {
+     int fd, needs_close = FALSE;
+     socklen_t len = out_size;
+     NTSTATUS status;
+-    int ret;
+ 
+     if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+         return status;
+ 
+-    ret = getsockopt( fd, level, option, out_buffer, &len );
++    status = get_socket_option( handle, fd, level, option, out_buffer, &len );
+     if (needs_close) close( fd );
+-    if (ret) return sock_errno_to_status( errno );
++    if (status) return status;
+     if (io)
+     {
+         io->Status = STATUS_SUCCESS;
+@@ -1823,14 +1885,13 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
+ {
+     int fd, needs_close = FALSE;
+     NTSTATUS status;
+-    int ret;
+ 
+     if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+         return status;
+ 
+-    ret = setsockopt( fd, level, option, optval, optlen );
++    status = set_socket_option( handle, fd, level, option, optval, optlen );
+     if (needs_close) close( fd );
+-    if (ret) return sock_errno_to_status( errno );
++    if (status) return status;
+     if (io) io->Status = STATUS_SUCCESS;
+     return STATUS_SUCCESS;
+ }
+@@ -2425,7 +2486,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &options )))
+                 return status;
+ 
+-            if (setsockopt( fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(int) ) < 0)
++            if (set_socket_option( handle, fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(int) ))
+             {
+                 status = STATUS_INVALID_PARAMETER;
+                 break;
+@@ -2436,7 +2497,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ #ifdef TCP_KEEPIDLE
+                 int idle = max( 1, (k->keepalivetime + 500) / 1000 );
+ 
+-                if (setsockopt( fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(int) ) < 0)
++                if (set_socket_option( handle, fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(int) ))
+                 {
+                     status = STATUS_INVALID_PARAMETER;
+                     break;
+@@ -2451,7 +2512,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ #ifdef TCP_KEEPINTVL
+                 int interval = max( 1, (k->keepaliveinterval + 500) / 1000 );
+ 
+-                if (setsockopt( fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(int) ) < 0)
++                if (set_socket_option( handle, fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(int) ))
+                     status = STATUS_INVALID_PARAMETER;
+ #else
+                 FIXME("ignoring keepalive interval\n");
+@@ -2482,11 +2543,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+                 socklen_t info_len = sizeof(info);
+                 int timeout, syncnt = 127;
+ 
+-                if (getsockopt( fd, IPPROTO_TCP, TCP_INFO, &info, &info_len ))
+-                {
+-                    status = sock_errno_to_status( errno );
+-                    break;
+-                }
++                if ((status = get_socket_option( handle, fd, IPPROTO_TCP, TCP_INFO, &info, &info_len ))) break;
+ 
+                 if (info.tcpi_state != TCP_CLOSE && info.tcpi_state != TCP_LISTEN)
+                 {
+@@ -2586,20 +2643,19 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+         case IOCTL_AFD_WINE_GET_IP_DONTFRAGMENT:
+         {
+             socklen_t len = out_size;
+-            int ret;
+ 
+             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+                 return status;
+ 
+ #ifdef IP_DONTFRAG
+-            ret = getsockopt( fd, IPPROTO_IP, IP_DONTFRAG, out_buffer, &len );
++            status = get_socket_option( handle, fd, IPPROTO_IP, IP_DONTFRAG, out_buffer, &len );
+ #elif defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DONT)
+             {
+                 int value;
+ 
+                 len = sizeof(value);
+-                ret = getsockopt( fd, IPPROTO_IP, IP_MTU_DISCOVER, &value, &len );
+-                if (!ret) *(DWORD *)out_buffer = (value != IP_PMTUDISC_DONT);
++                status = get_socket_option( handle, fd, IPPROTO_IP, IP_MTU_DISCOVER, &value, &len );
++                if (!status) *(DWORD *)out_buffer = (value != IP_PMTUDISC_DONT);
+             }
+ #else
+             {
+@@ -2607,17 +2663,13 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ 
+                 if (!once++)
+                     FIXME( "IP_DONTFRAGMENT is not supported on this platform\n" );
+-                ret = 0; /* fake success */
++                status = STATUS_SUCCESS; /* fake success */
+             }
+ #endif
+-            if (ret)
+-            {
+-                status = sock_errno_to_status( errno );
+-            }
+-            else
++            if (!status)
+             {
+                 io->Information = len;
+-                io->Status = status = STATUS_SUCCESS;
++                io->Status = STATUS_SUCCESS;
+             }
+             break;
+         }
+@@ -2787,20 +2839,19 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+         case IOCTL_AFD_WINE_GET_IPV6_DONTFRAG:
+         {
+             socklen_t len = out_size;
+-            int ret;
+ 
+             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+                 return status;
+ 
+ #ifdef IPV6_DONTFRAG
+-            ret = getsockopt( fd, IPPROTO_IPV6, IPV6_DONTFRAG, out_buffer, &len );
++            status = get_socket_option( handle, fd, IPPROTO_IPV6, IPV6_DONTFRAG, out_buffer, &len );
+ #elif defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DONT)
+             {
+                 int value;
+ 
+                 len = sizeof(value);
+-                ret = getsockopt( fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &value, &len );
+-                if (!ret) *(DWORD *)out_buffer = (value != IPV6_PMTUDISC_DONT);
++                status = get_socket_option( handle, fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &value, &len );
++                if (!status) *(DWORD *)out_buffer = (value != IPV6_PMTUDISC_DONT);
+             }
+ #else
+             {
+@@ -2808,17 +2859,13 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ 
+                 if (!once++)
+                     FIXME( "IPV6_DONTFRAGMENT is not supported on this platform\n" );
+-                ret = 0; /* fake success */
++                status = STATUS_SUCCESS; /* fake success */
+             }
+ #endif
+-            if (ret)
+-            {
+-                status = sock_errno_to_status( errno );
+-            }
+-            else
++            if (!status)
+             {
+                 io->Information = len;
+-                io->Status = status = STATUS_SUCCESS;
++                io->Status = STATUS_SUCCESS;
+             }
+             break;
+         }
+diff --git a/include/wine/afd.h b/include/wine/afd.h
+index 7eb8d4b0..dc02a82d 100644
+--- a/include/wine/afd.h
++++ b/include/wine/afd.h
+@@ -312,6 +312,8 @@ C_ASSERT( sizeof(struct afd_get_events_params) == 56 );
+ #define IOCTL_AFD_WINE_GET_REDIRECT_RECORDS             WINE_AFD_IOC(321)
+ #define IOCTL_AFD_WINE_GET_REDIRECT_CONTEXT             WINE_AFD_IOC(322)
+ #define IOCTL_AFD_WINE_SET_REDIRECT_RECORDS             WINE_AFD_IOC(323)
++#define IOCTL_AFD_WINE_GET_CONNECTION_OPTION            WINE_AFD_IOC(324)
++#define IOCTL_AFD_WINE_SET_CONNECTION_OPTION            WINE_AFD_IOC(325)
+ 
+ struct afd_iovec
+ {
+@@ -395,4 +397,12 @@ struct afd_get_info_params
+ };
+ C_ASSERT( sizeof(struct afd_get_info_params) == 12 );
+ 
++/* an option of the system for a connection whose data goes through a driver */
++struct afd_connection_option
++{
++    int level, option;
++    /* followed by the value if it is to be set */
++};
++C_ASSERT( sizeof(struct afd_connection_option) == 8 );
++
+ #endif
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 2d6fcd8b..7bc2b99b 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -2275,7 +2275,8 @@ struct net_condition
+ #define NET_LAYER_FLOW       12
+ #define NET_LAYER_RELEASE    14
+ #define NET_LAYER_CLOSE      16
+-#define NET_LAYER_COUNT      18
++#define NET_LAYER_STREAM     18
++#define NET_LAYER_COUNT      20
+ 
+ #define NET_FILTER_BLOCK     0x01
+ #define NET_FILTER_FINAL     0x02
+@@ -2430,6 +2431,8 @@ struct net_redirect_records
+ #define NET_QUESTION_REDIRECTED  0x02
+ #define NET_QUESTION_INCOMING    0x04
+ #define NET_QUESTION_FLOW_CLOSED 0x08
++#define NET_QUESTION_STREAM      0x10
++#define NET_QUESTION_NEXT_DRIVER 0x20
+ 
+ 
+ struct get_net_question_request
+@@ -2440,6 +2443,8 @@ struct get_net_question_request
+ struct get_net_question_reply
+ {
+     struct reply_header __header;
++    obj_handle_t connection;
++    obj_handle_t program;
+     /* VARARG(question,bytes); */
+ };
+ 
+@@ -2482,6 +2487,19 @@ struct abort_net_flow_reply
+ 
+ 
+ 
++struct reset_net_stream_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 flow;
++};
++struct reset_net_stream_reply
++{
++    struct reply_header __header;
++};
++
++
++
+ struct socket_get_events_request
+ {
+     struct request_header __header;
+@@ -7367,6 +7385,7 @@ enum request
+     REQ_get_net_question,
+     REQ_answer_net_question,
+     REQ_abort_net_flow,
++    REQ_reset_net_stream,
+     REQ_socket_get_events,
+     REQ_socket_send_icmp_id,
+     REQ_socket_get_icmp_id,
+@@ -7727,6 +7746,7 @@ union generic_request
+     struct get_net_question_request get_net_question_request;
+     struct answer_net_question_request answer_net_question_request;
+     struct abort_net_flow_request abort_net_flow_request;
++    struct reset_net_stream_request reset_net_stream_request;
+     struct socket_get_events_request socket_get_events_request;
+     struct socket_send_icmp_id_request socket_send_icmp_id_request;
+     struct socket_get_icmp_id_request socket_get_icmp_id_request;
+@@ -8085,6 +8105,7 @@ union generic_reply
+     struct get_net_question_reply get_net_question_reply;
+     struct answer_net_question_reply answer_net_question_reply;
+     struct abort_net_flow_reply abort_net_flow_reply;
++    struct reset_net_stream_reply reset_net_stream_reply;
+     struct socket_get_events_reply socket_get_events_reply;
+     struct socket_send_icmp_id_reply socket_send_icmp_id_reply;
+     struct socket_get_icmp_id_reply socket_get_icmp_id_reply;
+@@ -8373,6 +8394,6 @@ union generic_reply
+     struct write_process_memory_mask_reply write_process_memory_mask_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 968
++#define SERVER_PROTOCOL_VERSION 969
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/fd.c b/server/fd.c
+index caeb3915..1980fab8 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -2431,6 +2431,11 @@ void allow_fd_caching( struct fd *fd )
+     fd->cacheable = 1;
+ }
+ 
++int is_fd_cacheable( struct fd *fd )
++{
++    return fd->cacheable;
++}
++
+ /* check if fd is on a removable device */
+ int is_fd_removable( struct fd *fd )
+ {
+diff --git a/server/file.h b/server/file.h
+index fe588678..fea108d0 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -109,6 +109,7 @@ extern obj_handle_t lock_fd( struct fd *fd, file_pos_t offset, file_pos_t count,
+ extern void unlock_fd( struct fd *fd, file_pos_t offset, file_pos_t count );
+ extern void wait_fd_lock( struct fd *fd, struct async *async, file_pos_t start, file_pos_t count, int shared );
+ extern void allow_fd_caching( struct fd *fd );
++extern int is_fd_cacheable( struct fd *fd );
+ extern void set_unix_pipe_mode( obj_handle_t handle, int nonblocking );
+ extern void set_fd_signaled( struct fd *fd, int signaled );
+ extern char *dup_fd_name( struct fd *root, const char *name ) __WINE_DEALLOC(free) __WINE_MALLOC;
+diff --git a/server/protocol.def b/server/protocol.def
+index a8c735ab..7b13b626 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1918,7 +1918,8 @@ struct net_condition
+ #define NET_LAYER_FLOW       12    /* there is a new connection; from here on nobody is asked for permission */
+ #define NET_LAYER_RELEASE    14    /* the end of a socket that was bound */
+ #define NET_LAYER_CLOSE      16    /* the end of a connection, or of a socket that has none */
+-#define NET_LAYER_COUNT      18
++#define NET_LAYER_STREAM     18    /* the data of a connection, which goes through the drivers that want to see it */
++#define NET_LAYER_COUNT      20
+ 
+ #define NET_FILTER_BLOCK     0x01  /* permits otherwise */
+ #define NET_FILTER_FINAL     0x02  /* sublayers with less weight have no say any more */
+@@ -2054,10 +2055,14 @@ struct net_redirect_records
+ #define NET_QUESTION_REDIRECTED  0x02
+ #define NET_QUESTION_INCOMING    0x04
+ #define NET_QUESTION_FLOW_CLOSED 0x08  /* only the flow matters, which has ended */
++#define NET_QUESTION_STREAM      0x10  /* the driver passes the data of the connection on from now on */
++#define NET_QUESTION_NEXT_DRIVER 0x20  /* and gives it to another driver, not to the program */
+ 
+ /* Get the oldest question */
+ @REQ(get_net_question)
+ @REPLY
++    obj_handle_t connection;    /* with NET_QUESTION_STREAM: socket of the connection */
++    obj_handle_t program;       /* and the one whose other end the program has */
+     VARARG(question,bytes);     /* net_question */
+ @END
+ 
+@@ -2085,6 +2090,12 @@ enum net_answer_type
+ @END
+ 
+ 
++/* A driver is about to close its end of a connection that has been reset, and the program has to know why */
++@REQ(reset_net_stream)
++    unsigned __int64 flow;
++@END
++
++
+ /* Get socket event flags */
+ @REQ(socket_get_events)
+     obj_handle_t handle;        /* socket handle */
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 8fd823ec..41df6fbf 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -74,6 +74,7 @@ DECL_HANDLER(set_net_callouts);
+ DECL_HANDLER(get_net_question);
+ DECL_HANDLER(answer_net_question);
+ DECL_HANDLER(abort_net_flow);
++DECL_HANDLER(reset_net_stream);
+ DECL_HANDLER(socket_get_events);
+ DECL_HANDLER(socket_send_icmp_id);
+ DECL_HANDLER(socket_get_icmp_id);
+@@ -431,6 +432,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_get_net_question,
+     (req_handler)req_answer_net_question,
+     (req_handler)req_abort_net_flow,
++    (req_handler)req_reset_net_stream,
+     (req_handler)req_socket_get_events,
+     (req_handler)req_socket_send_icmp_id,
+     (req_handler)req_socket_get_icmp_id,
+@@ -1186,13 +1188,17 @@ C_ASSERT( sizeof(struct get_net_events_reply) == 16 );
+ C_ASSERT( offsetof(struct set_net_callouts_request, event) == 12 );
+ C_ASSERT( sizeof(struct set_net_callouts_request) == 16 );
+ C_ASSERT( sizeof(struct get_net_question_request) == 16 );
+-C_ASSERT( sizeof(struct get_net_question_reply) == 8 );
++C_ASSERT( offsetof(struct get_net_question_reply, connection) == 8 );
++C_ASSERT( offsetof(struct get_net_question_reply, program) == 12 );
++C_ASSERT( sizeof(struct get_net_question_reply) == 16 );
+ C_ASSERT( offsetof(struct answer_net_question_request, id) == 16 );
+ C_ASSERT( offsetof(struct answer_net_question_request, answer) == 24 );
+ C_ASSERT( offsetof(struct answer_net_question_request, final) == 28 );
+ C_ASSERT( sizeof(struct answer_net_question_request) == 32 );
+ C_ASSERT( offsetof(struct abort_net_flow_request, flow) == 16 );
+ C_ASSERT( sizeof(struct abort_net_flow_request) == 24 );
++C_ASSERT( offsetof(struct reset_net_stream_request, flow) == 16 );
++C_ASSERT( sizeof(struct reset_net_stream_request) == 24 );
+ C_ASSERT( offsetof(struct socket_get_events_request, handle) == 12 );
+ C_ASSERT( offsetof(struct socket_get_events_request, event) == 16 );
+ C_ASSERT( sizeof(struct socket_get_events_request) == 24 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 77475b55..29f7fe5e 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -885,7 +885,9 @@ static void dump_get_net_question_request( const struct get_net_question_request
+ 
+ static void dump_get_net_question_reply( const struct get_net_question_reply *req )
+ {
+-    dump_varargs_bytes( " question=", cur_size );
++    fprintf( stderr, " connection=%04x", req->connection );
++    fprintf( stderr, ", program=%04x", req->program );
++    dump_varargs_bytes( ", question=", cur_size );
+ }
+ 
+ static void dump_answer_net_question_request( const struct answer_net_question_request *req )
+@@ -901,6 +903,11 @@ static void dump_abort_net_flow_request( const struct abort_net_flow_request *re
+     dump_uint64( " flow=", &req->flow );
+ }
+ 
++static void dump_reset_net_stream_request( const struct reset_net_stream_request *req )
++{
++    dump_uint64( " flow=", &req->flow );
++}
++
+ static void dump_socket_get_events_request( const struct socket_get_events_request *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
+@@ -4146,6 +4153,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_net_question_request,
+     (dump_func)dump_answer_net_question_request,
+     (dump_func)dump_abort_net_flow_request,
++    (dump_func)dump_reset_net_stream_request,
+     (dump_func)dump_socket_get_events_request,
+     (dump_func)dump_socket_send_icmp_id_request,
+     (dump_func)dump_socket_get_icmp_id_request,
+@@ -4503,6 +4511,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_net_question_reply,
+     NULL,
+     NULL,
++    NULL,
+     (dump_func)dump_socket_get_events_reply,
+     NULL,
+     (dump_func)dump_socket_get_icmp_id_reply,
+@@ -4860,6 +4869,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "get_net_question",
+     "answer_net_question",
+     "abort_net_flow",
++    "reset_net_stream",
+     "socket_get_events",
+     "socket_send_icmp_id",
+     "socket_get_icmp_id",
+diff --git a/server/sock.c b/server/sock.c
+index ec2a416f..f112e747 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -295,6 +295,7 @@ struct sock
+     timeout_t           connect_time;/* time the socket was connected */
+     struct sock        *deferred;    /* socket that waits for a deferred accept */
+     int                 accept_fd;   /* connection that filters let through and nobody has accepted yet */
++    int                 relay_fd;    /* connection whose data goes through a driver; fd is a Unix socket then */
+     struct async_queue  read_q;      /* queue for asynchronous reads */
+     struct async_queue  write_q;     /* queue for asynchronous writes */
+     struct async_queue  ifchange_q;  /* queue for interface change notifications */
+@@ -356,6 +357,12 @@ static int is_tcp_socket( struct sock *sock )
+     return sock->type == WS_SOCK_STREAM && (sock->family == WS_AF_INET || sock->family == WS_AF_INET6);
+ }
+ 
++/* the socket that has the options of the connection */
++static int get_net_fd( struct sock *sock )
++{
++    return sock->relay_fd != -1 ? sock->relay_fd : get_unix_fd( sock->fd );
++}
++
+ static void reset_tcp_user_timeout( int sock_fd )
+ {
+ #ifdef TCP_USER_TIMEOUT
+@@ -535,7 +542,7 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock );
+ static struct sock *accept_socket( struct sock *sock );
+ static int drop_blocked_datagrams( struct sock *sock );
+ static int fetch_connection( struct sock *sock );
+-static void report_connection( struct sock *sock );
++static void init_connection( struct sock *sock );
+ static void report_socket_end( struct sock *sock );
+ static int is_v6only( struct sock *sock );
+ static int is_send_held( struct sock *sock );
+@@ -1155,7 +1162,7 @@ static void fill_accept_output( struct accept_req *req )
+     struct WS_sockaddr *win_addr;
+     unsigned int remote_len;
+     socklen_t unix_len;
+-    int fd, size = 0;
++    int fd, net_fd, size = 0;
+     char *out_data;
+     int win_len;
+ 
+@@ -1179,6 +1186,7 @@ static void fill_accept_output( struct accept_req *req )
+     }
+ 
+     fd = get_unix_fd( req->acceptsock->fd );
++    net_fd = get_net_fd( req->acceptsock );
+ 
+     if (req->recv_len && (size = recv( fd, out_data, req->recv_len, 0 )) < 0)
+     {
+@@ -1222,7 +1230,7 @@ static void fill_accept_output( struct accept_req *req )
+ 
+         unix_len = sizeof(unix_addr);
+         win_addr = (struct WS_sockaddr *)(out_data + req->recv_len + sizeof(int));
+-        if (getsockname( fd, &unix_addr.addr, &unix_len ) < 0 ||
++        if (getsockname( net_fd, &unix_addr.addr, &unix_len ) < 0 ||
+             (win_len = sockaddr_from_unix( &unix_addr, win_addr, req->local_len - sizeof(int) )) < 0)
+         {
+             async_terminate( async, sock_get_ntstatus( errno ) );
+@@ -1235,7 +1243,7 @@ static void fill_accept_output( struct accept_req *req )
+     unix_len = sizeof(unix_addr);
+     win_addr = (struct WS_sockaddr *)(out_data + req->recv_len + req->local_len + sizeof(int));
+     remote_len = out_size - req->recv_len - req->local_len;
+-    if (getpeername( fd, &unix_addr.addr, &unix_len ) < 0 ||
++    if (getpeername( net_fd, &unix_addr.addr, &unix_len ) < 0 ||
+         (win_len = sockaddr_from_unix( &unix_addr, win_addr, remote_len - sizeof(int) )) < 0)
+     {
+         async_terminate( async, sock_get_ntstatus( errno ) );
+@@ -1650,10 +1658,22 @@ static void sock_poll_event( struct fd *fd, int event )
+ 
+     assert( sock->obj.ops == &sock_ops );
+     grab_object( sock );
++    grab_object( fd );  /* a new connection can get another one */
+ 
+     if (debug_level)
+         fprintf(stderr, "socket %p select event: %x\n", sock, event);
+ 
++    if ((event & (POLLERR | POLLHUP)) && sock->state == SOCK_CONNECTED && sock->type == WS_SOCK_STREAM &&
++        async_queued( &sock->read_q ) && !async_waiting( &sock->read_q ))
++    {
++        /* The system reports an error only once.  A thread is about to read from the socket and would take it for an
++         * ordinary end of the connection if we were faster.  We look at it again when the thread has finished. */
++        set_fd_events( fd, -1 );
++        release_object( fd );
++        release_object( sock );
++        return;
++    }
++
+     if (event & (POLLERR | POLLHUP) && !sock->ops[SOCK_OP_CONNECT])
+         error = sock_error( sock, &event );
+ 
+@@ -1675,7 +1695,7 @@ static void sock_poll_event( struct fd *fd, int event )
+             sock->connect_time = current_time;
+             sock->errors[AFD_POLL_BIT_CONNECT_ERR] = 0;
+             reset_tcp_user_timeout( get_unix_fd( fd ));
+-            report_connection( sock );
++            init_connection( sock );
+         }
+         break;
+ 
+@@ -1758,6 +1778,7 @@ static void sock_poll_event( struct fd *fd, int event )
+     complete_async_polls( sock, unread_data ? event | POLLHUP : event, error );
+ 
+     sock_reselect( sock );
++    release_object( fd );
+     release_object( sock );
+ }
+ 
+@@ -2067,6 +2088,7 @@ static void sock_destroy( struct object *obj )
+     if ( sock->deferred )
+         release_object( sock->deferred );
+     if (sock->accept_fd != -1) close( sock->accept_fd );
++    if (sock->relay_fd != -1) close( sock->relay_fd );
+ 
+     async_wake_up( &sock->ifchange_q, STATUS_CANCELLED );
+     sock_release_ifchange( sock );
+@@ -2101,6 +2123,7 @@ static struct sock *create_socket(void)
+     sock->connect_time = 0;
+     sock->deferred = NULL;
+     sock->accept_fd = -1;
++    sock->relay_fd = -1;
+     sock->ifchange_obj = NULL;
+     sock->accept_recv_req = NULL;
+     sock->connect_req = NULL;
+@@ -2283,6 +2306,70 @@ static void report_connection( struct sock *sock )
+     report_net_call( &call );
+ }
+ 
++/* A driver can want to see the data of a connection.  The program gets another socket then, whose data goes through the
++ * process with the driver.  This isn't possible any more once the program can have the socket of the connection. */
++static void start_relay( struct sock *sock )
++{
++    static const int options[] = { SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE };
++    int fd = get_unix_fd( sock->fd ), disable = 0, relay_fd, program_fd, i;
++    union unix_sockaddr local, peer;
++    socklen_t len = sizeof(local);
++    struct net_call call;
++    struct fd *new_fd;
++
++    if (!sock->process || !is_tcp_socket( sock ) || !is_layer_asking( NET_LAYER_STREAM ) || sock->relay_fd != -1) return;
++    if (is_fd_cacheable( sock->fd ))
++    {
++        if (debug_level) fprintf( stderr, "socket %p: drivers don't see the data of an older connection\n", sock );
++        return;
++    }
++    if (getsockname( fd, &local.addr, &len ) == -1) return;
++    len = sizeof(peer);
++    if (getpeername( fd, &peer.addr, &len ) == -1) return;
++    if (!sock->flow) sock->flow = get_net_id();
++    init_net_call( sock, NET_LAYER_STREAM, fd, &call );
++    call.local    = &local.addr;
++    call.remote   = &peer.addr;
++    call.incoming = sock->accepted;
++
++    if ((relay_fd = dup( fd )) == -1) return;
++    if ((program_fd = relay_net_stream( &call )) == -1)
++    {
++        close( relay_fd );
++        return;
++    }
++    for (i = 0; i < ARRAY_SIZE(options); i++)
++    {
++        struct linger value;  /* the largest one */
++
++        len = sizeof(value);
++        if (!getsockopt( fd, SOL_SOCKET, options[i], &value, &len ))
++            setsockopt( program_fd, SOL_SOCKET, options[i], &value, len );
++    }
++    /* the driver sees the difference */
++    setsockopt( relay_fd, SOL_SOCKET, SO_OOBINLINE, &disable, sizeof(disable) );
++    if (!(new_fd = create_anonymous_fd( &sock_fd_ops, program_fd, &sock->obj, get_fd_options( sock->fd ) )))
++    {
++        /* the driver has it already */
++        shutdown( relay_fd, SHUT_RDWR );
++        close( relay_fd );
++        return;
++    }
++    sock->relay_fd = relay_fd;
++    fd_copy_completion( sock->fd, new_fd );
++    release_object( sock->fd );
++    sock->fd = new_fd;
++    if (debug_level) fprintf( stderr, "socket %p: the data goes through a driver\n", sock );
++}
++
++/* there is a new connection */
++static void init_connection( struct sock *sock )
++{
++    report_connection( sock );
++    start_relay( sock );
++    allow_fd_caching( sock->fd );
++}
++
+ /* a socket that listens for both versions of IP is bound for both */
+ static int get_v4_name( const union unix_sockaddr *addr, union unix_sockaddr *ret )
+ {
+@@ -2304,7 +2391,7 @@ static void report_socket_end( struct sock *sock )
+         sockaddr_to_unix( &sock->addr.addr, sock->addr_len, &local ))
+     {
+         has_peer = get_real_peer( sock, &peer );
+-        init_net_call( sock, NET_LAYER_CLOSE, get_unix_fd( sock->fd ), &call );
++        init_net_call( sock, NET_LAYER_CLOSE, get_net_fd( sock ), &call );
+         call.local = &local.addr;
+         if (has_peer || sock->type != WS_SOCK_STREAM || sock->state == SOCK_LISTENING)
+         {
+@@ -2362,7 +2449,7 @@ static int is_v6only( struct sock *sock )
+     socklen_t len = sizeof(v6only);
+ 
+     if (sock->family == WS_AF_INET6)
+-        getsockopt( get_unix_fd( sock->fd ), IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &len );
++        getsockopt( get_net_fd( sock ), IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &len );
+ #endif
+     return v6only;
+ }
+@@ -2401,7 +2488,7 @@ static void set_sock_blocked( struct sock *sock, int blocked )
+ #ifdef SO_ATTACH_FILTER
+     struct sock_filter code[] = { BPF_STMT( BPF_RET | BPF_K, 0 ) };
+     struct sock_fprog drop_all = { .len = ARRAY_SIZE(code), .filter = code };
+-    int fd = get_unix_fd( sock->fd ), dummy = 0;
++    int fd = get_net_fd( sock ), dummy = 0;
+ 
+     if (sock->blocked == blocked) return;
+     if (blocked) setsockopt( fd, SOL_SOCKET, SO_ATTACH_FILTER, &drop_all, sizeof(drop_all) );
+@@ -2425,7 +2512,7 @@ static void check_connection( struct sock *sock )
+         free_sock_operation( sock, SOCK_OP_CHECK );
+         return;
+     }
+-    verdict = check_sock_filters( sock, sock->accepted ? NET_LAYER_ACCEPT : NET_LAYER_CONNECT, get_unix_fd( sock->fd ),
++    verdict = check_sock_filters( sock, sock->accepted ? NET_LAYER_ACCEPT : NET_LAYER_CONNECT, get_net_fd( sock ),
+                                   NULL, &peer, NET_CALL_REAUTHORIZE, &sock->ops[SOCK_OP_CHECK] );
+     if (verdict == NET_ASKED)
+     {
+@@ -2458,8 +2545,24 @@ int abort_sock_flow( unsigned __int64 flow )
+         if (find_net_flow( sock->flows, flow )) return 1;
+         if (sock->flow != flow) continue;
+         /* this resets it */
+-        if (connect( get_unix_fd( sock->fd ), &addr, sizeof(addr) ) == -1) return 0;
+-        sock_poll_event( sock->fd, POLLERR | POLLHUP );
++        if (connect( get_net_fd( sock ), &addr, sizeof(addr) ) == -1) return 0;
++        /* the driver passes this on as well */
++        if (sock->relay_fd == -1) sock_poll_event( sock->fd, POLLERR | POLLHUP );
++        return 1;
++    }
++    return 0;
++}
++
++/* The other side has reset a connection whose data goes through a driver.  A Unix socket gets this error when its other
++ * end is closed while there is something to read. */
++int reset_sock_stream( unsigned __int64 flow )
++{
++    struct sock *sock;
++
++    LIST_FOR_EACH_ENTRY( sock, &inet_sockets, struct sock, inet_entry )
++    {
++        if (sock->flow != flow || sock->relay_fd == -1) continue;
++        send( get_unix_fd( sock->fd ), "", 1, MSG_DONTWAIT | MSG_NOSIGNAL );
+         return 1;
+     }
+     return 0;
+@@ -2781,7 +2884,20 @@ static void init_accepted_socket( struct sock *listener, struct sock *sock )
+     sock->endpoint = op ? op->endpoint : 0;
+     sock->flow     = op ? op->flow : 0;
+     free_sock_operation( listener, SOCK_OP_ACCEPT );
+-    report_connection( sock );
++    init_connection( sock );
++}
++
++/* a connection that a program has not accepted at first gets another socket */
++static void move_connection( struct sock *from, struct sock *sock )
++{
++    sock->parent   = from->parent;
++    sock->endpoint = from->endpoint;
++    sock->flow     = from->flow;
++    sock->relay_fd = from->relay_fd;
++    from->flow     = 0;
++    from->relay_fd = -1;
++    from->bound    = 0;  /* drivers don't hear about its end */
++    allow_fd_caching( sock->fd );
+ }
+ 
+ /* the system doesn't tell us about a connection that we have already fetched */
+@@ -2842,7 +2958,6 @@ static struct sock *accept_socket( struct sock *sock )
+             release_object( acceptsock );
+             return NULL;
+         }
+-        allow_fd_caching( acceptsock->fd );
+         set_accepted_addresses( sock, acceptsock );
+         init_accepted_socket( sock, acceptsock );
+     }
+@@ -2856,6 +2971,7 @@ static struct sock *accept_socket( struct sock *sock )
+ 
+ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
+ {
++    struct sock *deferred = NULL;
+     int acceptfd;
+     struct fd *newfd;
+ 
+@@ -2869,8 +2985,7 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
+             return FALSE;
+ 
+         set_fd_user( newfd, &sock_fd_ops, &acceptsock->obj );
+-
+-        release_object( sock->deferred );
++        deferred = sock->deferred;
+         sock->deferred = NULL;
+     }
+     else
+@@ -2882,7 +2997,6 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
+                                             get_fd_options( acceptsock->fd ) )))
+             return FALSE;
+     }
+-    allow_fd_caching( newfd );
+ 
+     acceptsock->state = SOCK_CONNECTED;
+     acceptsock->bound = 1;
+@@ -2901,7 +3015,12 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
+     acceptsock->fd = newfd;
+ 
+     set_accepted_addresses( sock, acceptsock );
+-    init_accepted_socket( sock, acceptsock );
++    if (deferred)
++    {
++        move_connection( deferred, acceptsock );
++        release_object( deferred );
++    }
++    else init_accepted_socket( sock, acceptsock );
+ 
+     clear_error();
+     sock->pending_events &= ~AFD_POLL_ACCEPT;
+@@ -3407,8 +3526,9 @@ static int connect_socket( struct sock *sock, const union unix_sockaddr *addr, s
+     if (ret < 0 && errno != EINPROGRESS) return errno;
+     ret = ret < 0 ? EINPROGRESS : 0;
+ 
+-    /* a connected or connecting socket can no longer be accepted into */
+-    allow_fd_caching( sock->fd );
++    /* a connected or connecting socket can no longer be accepted into, but it can still get another one if a driver
++     * wants to see its data */
++    if (!is_tcp_socket( sock ) || !is_layer_asking( NET_LAYER_STREAM )) allow_fd_caching( sock->fd );
+ 
+     unix_len = sizeof(unix_addr);
+     getsockname( unix_fd, &unix_addr.addr, &unix_len );
+@@ -3978,7 +4098,7 @@ connected:
+                 sock->state = SOCK_CONNECTED;
+                 sock->connect_time = current_time;
+                 reset_tcp_user_timeout( unix_fd );
+-                report_connection( sock );
++                init_connection( sock );
+             }
+ 
+             if (!send_len) return;
+@@ -4515,7 +4635,7 @@ connected:
+         rcvbuf = *(DWORD *)get_req_data();
+         set_rcvbuf = max( rcvbuf, MIN_RCVBUF );
+ 
+-        if (!setsockopt( unix_fd, SOL_SOCKET, SO_RCVBUF, (char *)&set_rcvbuf, sizeof(set_rcvbuf) ))
++        if (!setsockopt( get_net_fd( sock ), SOL_SOCKET, SO_RCVBUF, (char *)&set_rcvbuf, sizeof(set_rcvbuf) ))
+             sock->rcvbuf = rcvbuf;
+         else
+             set_error( sock_get_ntstatus( errno ) );
+@@ -4638,7 +4758,7 @@ connected:
+         }
+ #endif
+ 
+-        if (!setsockopt( unix_fd, SOL_SOCKET, SO_SNDBUF, (char *)&sndbuf, sizeof(sndbuf) ))
++        if (!setsockopt( get_net_fd( sock ), SOL_SOCKET, SO_SNDBUF, (char *)&sndbuf, sizeof(sndbuf) ))
+             sock->sndbuf = sndbuf;
+         else
+             set_error( sock_get_ntstatus( errno ) );
+@@ -4771,6 +4891,32 @@ connected:
+     }
+ 
+ #ifdef IP_RECVTOS
++    case IOCTL_AFD_WINE_GET_CONNECTION_OPTION:
++    {
++        const struct afd_connection_option *option = get_req_data();
++        char value[256];
++        socklen_t len = min( get_reply_max_size(), sizeof(value) );
++
++        if (get_req_data_size() < sizeof(*option)) set_error( STATUS_BUFFER_TOO_SMALL );
++        else if (sock->relay_fd == -1) set_error( STATUS_NOT_SUPPORTED );
++        else if (getsockopt( sock->relay_fd, option->level, option->option, value, &len ))
++            set_error( sock_get_ntstatus( errno ) );
++        else set_reply_data( value, len );
++        return;
++    }
++
++    case IOCTL_AFD_WINE_SET_CONNECTION_OPTION:
++    {
++        const struct afd_connection_option *option = get_req_data();
++
++        if (get_req_data_size() < sizeof(*option)) set_error( STATUS_BUFFER_TOO_SMALL );
++        else if (sock->relay_fd == -1) set_error( STATUS_NOT_SUPPORTED );
++        else if (setsockopt( sock->relay_fd, option->level, option->option, option + 1,
++                             get_req_data_size() - sizeof(*option) ))
++            set_error( sock_get_ntstatus( errno ) );
++        return;
++    }
++
+     case IOCTL_AFD_WINE_GET_IP_RECVECN:
+     case IOCTL_AFD_WINE_GET_IP_RECVTOS:
+     {
+@@ -4810,7 +4956,7 @@ connected:
+             return;
+         }
+         value = *(int *)get_req_data();
+-        if (setsockopt( unix_fd, IPPROTO_IP, IP_RECVTOS, &value, sizeof(value) )) set_error( sock_get_ntstatus( errno ));
++        if (setsockopt( get_net_fd( sock ), IPPROTO_IP, IP_RECVTOS, &value, sizeof(value) )) set_error( sock_get_ntstatus( errno ));
+         else
+         {
+             if (value) sock->ctrlrecv_options |= flag;
+@@ -4860,7 +5006,7 @@ connected:
+             return;
+         }
+         value = *(int *)get_req_data();
+-        if (setsockopt( unix_fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &value, sizeof(value) )) set_error( sock_get_ntstatus( errno ));
++        if (setsockopt( get_net_fd( sock ), IPPROTO_IPV6, IPV6_RECVTCLASS, &value, sizeof(value) )) set_error( sock_get_ntstatus( errno ));
+         else
+         {
+             if (value) sock->ctrlrecv_options |= flag;
+@@ -5667,7 +5813,7 @@ static int enum_tcp_connections( struct process *process, struct object *obj, vo
+     if (sock->type != WS_SOCK_STREAM || !(sock->family == WS_AF_INET || sock->family == WS_AF_INET6))
+         return 0;
+ 
+-    socket_state = get_tcp_socket_state( get_unix_fd(sock->fd) );
++    socket_state = get_tcp_socket_state( get_net_fd( sock ) );
+     if (info->state_filter && socket_state != info->state_filter)
+         return 0;
+ 
+diff --git a/server/wfp.c b/server/wfp.c
+index 20e8cd95..19be2d85 100644
+--- a/server/wfp.c
++++ b/server/wfp.c
+@@ -27,6 +27,10 @@
+  * question for each time that one of them has to be called.  The operation of the socket waits for the answer, and is
+  * checked again from the start when it is there, together with the answers that there are already.
+  *
++ * A driver can also want to see the data of a connection.  The program gets one end of a pair of Unix sockets instead of
++ * the connection then.  The process with the driver has the other end and the connection, and passes the data on, or
++ * what the driver makes of it.
++ *
+  * This is for programs that expect their filters to work, and no protection from programs that want to avoid them:
+  * nothing keeps a Windows program from using system calls of Unix.
+  */
+@@ -64,6 +68,7 @@
+ #include "winternl.h"
+ 
+ #include "file.h"
++#include "handle.h"
+ #include "object.h"
+ #include "process.h"
+ #include "request.h"
+@@ -115,6 +120,8 @@ static struct event *events_event;
+ struct pending_question
+ {
+     struct list         entry;
++    struct file        *connection; /* with NET_QUESTION_STREAM: what it uses to pass the data on */
++    struct file        *program;
+     struct net_question data;
+ };
+ 
+@@ -588,6 +595,7 @@ static struct pending_question *add_question( struct net_driver *driver, data_si
+ 
+     if (!needs_answer && driver->size + size > MAX_QUESTIONS_SIZE) return NULL;
+     if (!(question = malloc( offsetof( struct pending_question, data ) + size ))) return NULL;
++    question->connection = question->program = NULL;
+     memset( &question->data, 0, size );
+     question->data.size = size;
+     list_add_tail( &driver->questions, &question->entry );
+@@ -600,6 +608,8 @@ static void remove_question( struct net_driver *driver, struct pending_question
+ {
+     list_remove( &question->entry );
+     driver->size -= question->data.size;
++    if (question->connection) release_object( question->connection );
++    if (question->program) release_object( question->program );
+     free( question );
+ }
+ 
+@@ -825,6 +835,74 @@ void report_net_call( const struct net_call *call )
+     if (is_layer_filtered( call->layer ) && init_request( &request, call )) check_request( &request, NULL );
+ }
+ 
++/* takes both sockets, even if this isn't possible */
++static int ask_for_stream( struct net_driver *driver, struct net_request *request, const struct net_filter *filter,
++                           int connection, int program, int is_last )
++{
++    struct file *files[2];
++    struct pending_question *question;
++
++    files[0] = create_file_for_fd( connection, FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE );
++    files[1] = create_file_for_fd( program, FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE );
++    if (files[0] && files[1] && ask_driver( driver, request, filter, 0, NULL ))
++    {
++        question = LIST_ENTRY( list_tail( &driver->questions ), struct pending_question, entry );
++        question->connection = files[0];
++        question->program    = files[1];
++        question->data.what |= NET_QUESTION_STREAM;
++        if (!is_last) question->data.what |= NET_QUESTION_NEXT_DRIVER;
++        return 1;
++    }
++    if (files[0]) release_object( files[0] );
++    if (files[1]) release_object( files[1] );
++    return 0;
++}
++
++/* Does a driver want to see the data of a connection?  Then it gets the socket, and this returns the one that the program
++ * has to use.  Drivers of different processes pass the data on to each other.  Returns -1 if there are none. */
++int relay_net_stream( const struct net_call *call )
++{
++    const struct net_filter *filter, *end, *used[8];
++    struct net_driver *driver, *drivers[ARRAY_SIZE(used)];
++    unsigned int error = get_error();
++    struct net_request request;
++    int i, layer, fd, ret, count = 0, ends[2];
++
++    if (!is_layer_asking( call->layer ) || !init_request( &request, call )) return -1;
++    layer = call->layer + request.is_v6;
++    end = layer_filters[layer + 1];
++    for (filter = layer_filters[layer]; filter < end && count < ARRAY_SIZE(used);
++         filter = (const struct net_filter *)((const char *)filter + filter->size))
++    {
++        if (!(filter->flags & NET_FILTER_CALLOUT) || !(driver = find_net_driver( filter->callout ))) continue;
++        for (i = 0; i < count; i++) if (drivers[i] == driver) break;
++        if (i < count || !match_filter( &request, filter )) continue;
++        drivers[count] = driver;
++        used[count++] = filter;
++    }
++    if (!count || (ret = dup( call->fd )) == -1) return -1;
++
++    for (i = 0; i < count; i++)
++    {
++        if (socketpair( AF_UNIX, SOCK_STREAM, 0, ends )) break;
++        fcntl( ends[0], F_SETFL, O_NONBLOCK );
++        fcntl( ends[1], F_SETFL, O_NONBLOCK );
++        if ((fd = dup( ret )) == -1 || !ask_for_stream( drivers[i], &request, used[i], fd, ends[0], i == count - 1 ))
++        {
++            if (fd == -1) close( ends[0] );
++            close( ends[1] );
++            break;
++        }
++        close( ret );
++        ret = ends[1];
++    }
++    if (i < count) fprintf( stderr, "wineserver: driver %04x doesn't see the data of a connection\n", drivers[i]->process->id );
++    set_error( error );
++    if (i) return ret;
++    close( ret );
++    return -1;
++}
++
+ /* the drivers that have seen it may want to clean up */
+ void end_net_flow( unsigned __int64 flow )
+ {
+@@ -1290,6 +1368,17 @@ DECL_HANDLER(get_net_question)
+         set_error( STATUS_BUFFER_TOO_SMALL );
+         return;
+     }
++    if (question->connection)
++    {
++        unsigned int access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
++
++        if (!(reply->connection = alloc_handle( current->process, question->connection, access, 0 ))) return;
++        if (!(reply->program = alloc_handle( current->process, question->program, access, 0 )))
++        {
++            close_handle( current->process, reply->connection );
++            return;
++        }
++    }
+     set_reply_data( &question->data, question->data.size );
+     remove_question( driver, question );
+ }
+@@ -1348,3 +1437,9 @@ DECL_HANDLER(abort_net_flow)
+     if (!get_net_driver( current->process )) set_error( STATUS_ACCESS_DENIED );
+     else if (!abort_sock_flow( req->flow )) set_error( STATUS_NOT_FOUND );
+ }
++
++DECL_HANDLER(reset_net_stream)
++{
++    if (!get_net_driver( current->process )) set_error( STATUS_ACCESS_DENIED );
++    else if (!reset_sock_stream( req->flow )) set_error( STATUS_NOT_FOUND );
++}
+diff --git a/server/wfp.h b/server/wfp.h
+index 66a4a124..e0a8dde8 100644
+--- a/server/wfp.h
++++ b/server/wfp.h
+@@ -106,6 +106,7 @@ static inline int is_layer_asking( int layer )
+ extern enum net_verdict check_net_filters( const struct net_call *call, struct net_operation **op );
+ extern enum net_verdict check_net_flow( struct net_flows **flows, const struct net_call *call, struct net_operation **op );
+ extern void report_net_call( const struct net_call *call );
++extern int relay_net_stream( const struct net_call *call );
+ extern void end_net_flow( unsigned __int64 flow );
+ extern unsigned __int64 get_net_id(void);
+ extern const struct net_redirect_records *get_net_redirect( const struct net_operation *op, int layer );
+@@ -118,5 +119,6 @@ extern void remove_net_filters( struct process *process );
+ extern void check_connected_sockets(void);
+ extern void continue_net_operation( struct net_operation *op );
+ extern int abort_sock_flow( unsigned __int64 flow );
++extern int reset_sock_stream( unsigned __int64 flow );
+ 
+ #endif  /* __WINE_SERVER_WFP_H */
+-- 
+2.43.0
+

@@ -8,6 +8,7 @@
 #include <inaddr.h>
 #include <ws2def.h>
 
+#define AF_UNSPEC 0
 #define AF_INET  2
 #define AF_INET6 23
 

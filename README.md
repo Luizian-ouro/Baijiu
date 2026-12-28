@@ -163,7 +163,8 @@ Virtual sound cards work as well, for example Scream, which sends the sound over
 prefix can choose them next to the devices of Linux. Linux programs can't use them.
 
 Drivers can also decide about the connections of the prefix's Windows programs, as application firewalls and the split tunnelling
-of VPN clients do: allow or block them, or lead them elsewhere. No access rights are needed for that.
+of VPN clients do: allow or block them, or lead them elsewhere. They can read and change the data of new TCP connections, too, as
+the web protection of antivirus software does. No access rights are needed for that.
 
 Rules of the Windows Firewall that block something, and filters that programs add to the Windows Filtering Platform, such
 as the "kill switch" of a VPN client, apply to the Windows programs of the same prefix. **They don't apply to Linux programs,
@@ -209,7 +210,7 @@ processor registers and PCI configuration space remains.
 
 What does not work: drivers that need interrupts or DMA, which most drivers for PCI cards
 do, and drivers that look into undocumented structures of the Windows kernel, or patch it. Drivers
-that read or change the data of connections, or that filter network adapters, and file systems for disks that
+that read or change datagrams or the segments of connections, or that filter network adapters, and file systems for disks that
 bring their own metadata cache, need parts of the Windows kernel that LSW does not have yet.
 
 ## Anti-cheat systems
