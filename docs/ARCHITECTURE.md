@@ -370,12 +370,33 @@ file systems (`mpr.dll`) connect drives to shares, which is what `net use` does.
 All file system drivers of one kind, 64-bit or 32-bit, share a process, because they share
 `\Device\Mup`.
 
-What differs from Windows:
+#### Disks (`diskfs.sys`)
+
+Drivers that show an image file as a drive, like ImDisk's, only provide sectors. On Windows, the file
+systems of the system read them. `diskfs.sys` has those for LSW. It's a file system driver like those
+above, it uses the same functions of `ntoskrnl.exe` as foreign ones, and it runs in the same process
+as the driver of the disk. It is loaded when a disk is opened that no other file system wants.
+
+`main.c` has everything that doesn't depend on the format: the tree of open files, opening and
+sharing, the cache and sections, renaming and deleting, listing directories, notifications, locking
+and dismounting the volume. A file system (`fat.c`, `exfat.c`, `iso.c`, `udf.c`) has functions that
+find and list entries, and read, write, make and remove them. Below them, `disk.c` keeps the blocks
+with metadata in memory. The order of the changes is chosen so that a disk that disappears in the
+middle loses clusters rather than files: the volume is marked as in use before the first change
+(exFAT), and the entry of a file is written when it is closed or flushed.
+
+Disks without a known file system can be opened as a whole, which is how `fmifs.dll` formats them. It
+locks the volume, writes the new file system, the first sector last, and dismounts the old one. Before
+that it makes sure that a driver of the prefix is behind the drive. The other drives are directories
+of Linux, and nothing that a Windows program does may format the disk below them.
+
+What differs from Windows, for all file systems:
 
 * All of a file is read when it is mapped for the first time, not page by page.
 * Programs notice changes to a mapped file that another computer makes only when the driver purges the
   cache.
-* Pinning data in the cache, which file systems for disks do with their metadata, is missing.
+* Pinning data in the cache, which file systems for disks do with their metadata, is missing. Other
+  drivers for file systems on disks need it; `diskfs.sys` doesn't use it.
 * Shares can only come from the 64-bit or the 32-bit drivers, not from both at the same time.
 
 ### Registry callbacks (`CmRegisterCallbackEx()`)

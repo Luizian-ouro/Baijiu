@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 12:15:02 +0000
+Subject: [PATCH] ntoskrnl.exe: Hand resources over to the threads that wait
+ for them.
+
+Whoever released an ERESOURCE woke a waiter, which became the owner only when it ran
+again. A release in between could wake another one, and then both had the resource,
+or a waiter was forgotten. Now the one who releases the resource makes the next
+waiters its owners.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntoskrnl.exe/sync.c | 240 +++++++++++++++++----------------------
+ 1 file changed, 103 insertions(+), 137 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+index cd366488..cea1ac2a 100644
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -1575,8 +1575,18 @@ BOOLEAN FASTCALL KeTryToAcquireGuardedMutex( KGUARDED_MUTEX *mutex )
+  * OwnerEntry.TableSize - the number of entries in OwnerTable, including threads
+  *                        which do not currently own the resource
+  * ActiveEntries - total number of acquisitions (incl. recursive ones)
++ * SystemResourcesList - the threads that wait for the resource; whoever releases it
++ *                       makes the next ones its owners, before they run again
+  */
+ 
++struct resource_waiter
++{
++    LIST_ENTRY       entry;
++    ERESOURCE_THREAD thread;
++    BOOL             exclusive;
++    LONG             granted;
++};
++
+ /***********************************************************************
+  *           ExInitializeResourceLite   (NTOSKRNL.EXE.@)
+  */
+@@ -1584,6 +1594,7 @@ NTSTATUS WINAPI ExInitializeResourceLite( ERESOURCE *resource )
+ {
+     TRACE("resource %p.\n", resource);
+     memset(resource, 0, sizeof(*resource));
++    InitializeListHead( &resource->SystemResourcesList );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1632,6 +1643,83 @@ static OWNER_ENTRY *resource_get_shared_entry( ERESOURCE *resource, ERESOURCE_TH
+     return &resource->OwnerTable[count - 1];
+ }
+ 
++/* SpinLock must be held */
++static void grant_exclusive( ERESOURCE *resource, ERESOURCE_THREAD thread )
++{
++    resource->Flag |= ResourceOwnedExclusive;
++    resource->OwnerEntry.OwnerThread = thread;
++    resource->ActiveEntries++;
++}
++
++/* SpinLock must be held */
++static void grant_shared( ERESOURCE *resource, ERESOURCE_THREAD thread )
++{
++    resource_get_shared_entry( resource, thread )->OwnerCount++;
++    resource->ActiveEntries++;
++}
++
++/* SpinLock must be held; it gives the resource to the first exclusive waiter, or to all shared ones */
++static void wake_resource_waiters( ERESOURCE *resource, BOOL exclusive )
++{
++    struct resource_waiter *waiter;
++    LIST_ENTRY *entry, *next;
++
++    if (!(exclusive ? resource->NumberOfExclusiveWaiters : resource->NumberOfSharedWaiters)) return;
++    for (entry = resource->SystemResourcesList.Flink; entry != &resource->SystemResourcesList; entry = next)
++    {
++        next = entry->Flink;
++        waiter = CONTAINING_RECORD( entry, struct resource_waiter, entry );
++        if (waiter->exclusive != exclusive) continue;
++
++        RemoveEntryList( entry );
++        if (exclusive)
++        {
++            resource->NumberOfExclusiveWaiters--;
++            grant_exclusive( resource, waiter->thread );
++        }
++        else
++        {
++            resource->NumberOfSharedWaiters--;
++            grant_shared( resource, waiter->thread );
++        }
++        WriteRelease( &waiter->granted, TRUE );
++        RtlWakeAddressSingle( &waiter->granted );  /* it may be gone already, which does no harm */
++        if (exclusive) break;
++    }
++}
++
++/* SpinLock must be held, and is released */
++static BOOLEAN wait_for_resource( ERESOURCE *resource, BOOL exclusive, BOOLEAN wait, KIRQL irql )
++{
++    static const LONG not_granted = FALSE;
++    struct resource_waiter waiter;
++    struct user_context *ctx;
++
++    if (!wait)
++    {
++        KeReleaseSpinLock( &resource->SpinLock, irql );
++        return FALSE;
++    }
++
++    waiter.thread    = (ERESOURCE_THREAD)KeGetCurrentThread();
++    waiter.exclusive = exclusive;
++    waiter.granted   = FALSE;
++    /* some drivers clear the structure after they have initialized it */
++    if (!resource->SystemResourcesList.Flink) InitializeListHead( &resource->SystemResourcesList );
++    InsertTailList( &resource->SystemResourcesList, &waiter.entry );
++    if (exclusive) resource->NumberOfExclusiveWaiters++;
++    else resource->NumberOfSharedWaiters++;
++    resource->ContentionCount++;
++    KeReleaseSpinLock( &resource->SpinLock, irql );
++
++    leave_request_loop();
++    ctx = suspend_user_space();
++    while (!ReadAcquire( &waiter.granted ))
++        RtlWaitOnAddress( &waiter.granted, &not_granted, sizeof(not_granted), NULL );
++    resume_user_space( ctx );
++    return TRUE;
++}
++
+ /***********************************************************************
+  *           ExConvertExclusiveToSharedLite   (NTOSKRNL.EXE.@)
+  */
+@@ -1647,8 +1735,7 @@ void WINAPI ExConvertExclusiveToSharedLite( ERESOURCE *resource )
+         resource_get_shared_entry( resource, resource->OwnerEntry.OwnerThread )->OwnerCount = resource->ActiveEntries;
+         resource->OwnerEntry.OwnerThread = 0;
+         resource->Flag &= ~ResourceOwnedExclusive;
+-        if (resource->NumberOfSharedWaiters)
+-            KeReleaseSemaphore( resource->SharedWaiters, IO_NO_INCREMENT, resource->NumberOfSharedWaiters, FALSE );
++        wake_resource_waiters( resource, FALSE );
+     }
+     KeReleaseSpinLock( &resource->SpinLock, irql );
+ }
+@@ -1668,8 +1755,6 @@ NTSTATUS WINAPI ExDeleteResourceLite( ERESOURCE *resource )
+ {
+     TRACE("resource %p.\n", resource);
+     HeapFree(GetProcessHeap(), 0, resource->OwnerTable);
+-    HeapFree(GetProcessHeap(), 0, resource->ExclusiveWaiters);
+-    HeapFree(GetProcessHeap(), 0, resource->SharedWaiters);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1690,44 +1775,13 @@ BOOLEAN WINAPI ExAcquireResourceExclusiveLite( ERESOURCE *resource, BOOLEAN wait
+         KeReleaseSpinLock( &resource->SpinLock, irql );
+         return TRUE;
+     }
+-    /* In order to avoid a race between waiting for the ExclusiveWaiters event
+-     * and grabbing the lock, do not grab the resource if it is unclaimed but
+-     * has waiters; instead queue ourselves. */
+-    else if (!resource->ActiveEntries && !resource->NumberOfExclusiveWaiters && !resource->NumberOfSharedWaiters)
++    if (!resource->ActiveEntries)
+     {
+-        resource->Flag |= ResourceOwnedExclusive;
+-        resource->OwnerEntry.OwnerThread = (ERESOURCE_THREAD)KeGetCurrentThread();
+-        resource->ActiveEntries++;
++        grant_exclusive( resource, (ERESOURCE_THREAD)KeGetCurrentThread() );
+         KeReleaseSpinLock( &resource->SpinLock, irql );
+         return TRUE;
+     }
+-    else if (!wait)
+-    {
+-        KeReleaseSpinLock( &resource->SpinLock, irql );
+-        return FALSE;
+-    }
+-
+-    if (!resource->ExclusiveWaiters)
+-    {
+-        resource->ExclusiveWaiters = HeapAlloc( GetProcessHeap(), 0, sizeof(*resource->ExclusiveWaiters) );
+-        KeInitializeEvent( resource->ExclusiveWaiters, SynchronizationEvent, FALSE );
+-    }
+-    resource->NumberOfExclusiveWaiters++;
+-
+-    KeReleaseSpinLock( &resource->SpinLock, irql );
+-
+-    KeWaitForSingleObject( resource->ExclusiveWaiters, Executive, KernelMode, FALSE, NULL );
+-
+-    KeAcquireSpinLock( &resource->SpinLock, &irql );
+-
+-    resource->Flag |= ResourceOwnedExclusive;
+-    resource->OwnerEntry.OwnerThread = (ERESOURCE_THREAD)KeGetCurrentThread();
+-    resource->ActiveEntries++;
+-    resource->NumberOfExclusiveWaiters--;
+-
+-    KeReleaseSpinLock( &resource->SpinLock, irql );
+-
+-    return TRUE;
++    return wait_for_resource( resource, TRUE, wait, irql );
+ }
+ 
+ /***********************************************************************
+@@ -1764,34 +1818,7 @@ BOOLEAN WINAPI ExAcquireResourceSharedLite( ERESOURCE *resource, BOOLEAN wait )
+         return TRUE;
+     }
+ 
+-    if (!wait)
+-    {
+-        KeReleaseSpinLock( &resource->SpinLock, irql );
+-        return FALSE;
+-    }
+-
+-    if (!resource->SharedWaiters)
+-    {
+-        resource->SharedWaiters = HeapAlloc( GetProcessHeap(), 0, sizeof(*resource->SharedWaiters) );
+-        KeInitializeSemaphore( resource->SharedWaiters, 0, INT_MAX );
+-    }
+-    resource->NumberOfSharedWaiters++;
+-
+-    KeReleaseSpinLock( &resource->SpinLock, irql );
+-
+-    KeWaitForSingleObject( resource->SharedWaiters, Executive, KernelMode, FALSE, NULL );
+-
+-    KeAcquireSpinLock( &resource->SpinLock, &irql );
+-
+-    /* the table may have been reallocated */
+-    entry = resource_get_shared_entry( resource, (ERESOURCE_THREAD)KeGetCurrentThread() );
+-    entry->OwnerCount++;
+-    resource->ActiveEntries++;
+-    resource->NumberOfSharedWaiters--;
+-
+-    KeReleaseSpinLock( &resource->SpinLock, irql );
+-
+-    return TRUE;
++    return wait_for_resource( resource, FALSE, wait, irql );
+ }
+ 
+ /***********************************************************************
+@@ -1817,12 +1844,7 @@ BOOLEAN WINAPI ExAcquireSharedStarveExclusive( ERESOURCE *resource, BOOLEAN wait
+             return TRUE;
+         }
+     }
+-    /* We are starving exclusive waiters, but we cannot steal the resource out
+-     * from under an exclusive waiter who is about to acquire it. (Because of
+-     * locking, and because exclusive waiters are always waked first, this is
+-     * guaranteed to be the case if the resource is unowned and there are
+-     * exclusive waiters.) */
+-    else if (!(!resource->ActiveEntries && resource->NumberOfExclusiveWaiters))
++    else
+     {
+         entry->OwnerCount++;
+         resource->ActiveEntries++;
+@@ -1830,34 +1852,7 @@ BOOLEAN WINAPI ExAcquireSharedStarveExclusive( ERESOURCE *resource, BOOLEAN wait
+         return TRUE;
+     }
+ 
+-    if (!wait)
+-    {
+-        KeReleaseSpinLock( &resource->SpinLock, irql );
+-        return FALSE;
+-    }
+-
+-    if (!resource->SharedWaiters)
+-    {
+-        resource->SharedWaiters = HeapAlloc( GetProcessHeap(), 0, sizeof(*resource->SharedWaiters) );
+-        KeInitializeSemaphore( resource->SharedWaiters, 0, INT_MAX );
+-    }
+-    resource->NumberOfSharedWaiters++;
+-
+-    KeReleaseSpinLock( &resource->SpinLock, irql );
+-
+-    KeWaitForSingleObject( resource->SharedWaiters, Executive, KernelMode, FALSE, NULL );
+-
+-    KeAcquireSpinLock( &resource->SpinLock, &irql );
+-
+-    /* the table may have been reallocated */
+-    entry = resource_get_shared_entry( resource, (ERESOURCE_THREAD)KeGetCurrentThread() );
+-    entry->OwnerCount++;
+-    resource->ActiveEntries++;
+-    resource->NumberOfSharedWaiters--;
+-
+-    KeReleaseSpinLock( &resource->SpinLock, irql );
+-
+-    return TRUE;
++    return wait_for_resource( resource, FALSE, wait, irql );
+ }
+ 
+ /***********************************************************************
+@@ -1894,34 +1889,7 @@ BOOLEAN WINAPI ExAcquireSharedWaitForExclusive( ERESOURCE *resource, BOOLEAN wai
+         return TRUE;
+     }
+ 
+-    if (!wait)
+-    {
+-        KeReleaseSpinLock( &resource->SpinLock, irql );
+-        return FALSE;
+-    }
+-
+-    if (!resource->SharedWaiters)
+-    {
+-        resource->SharedWaiters = HeapAlloc( GetProcessHeap(), 0, sizeof(*resource->SharedWaiters) );
+-        KeInitializeSemaphore( resource->SharedWaiters, 0, INT_MAX );
+-    }
+-    resource->NumberOfSharedWaiters++;
+-
+-    KeReleaseSpinLock( &resource->SpinLock, irql );
+-
+-    KeWaitForSingleObject( resource->SharedWaiters, Executive, KernelMode, FALSE, NULL );
+-
+-    KeAcquireSpinLock( &resource->SpinLock, &irql );
+-
+-    /* the table may have been reallocated */
+-    entry = resource_get_shared_entry( resource, (ERESOURCE_THREAD)KeGetCurrentThread() );
+-    entry->OwnerCount++;
+-    resource->ActiveEntries++;
+-    resource->NumberOfSharedWaiters--;
+-
+-    KeReleaseSpinLock( &resource->SpinLock, irql );
+-
+-    return TRUE;
++    return wait_for_resource( resource, FALSE, wait, irql );
+ }
+ 
+ /***********************************************************************
+@@ -1989,6 +1957,7 @@ void FASTCALL ExReleaseFastMutexUnsafeAndLeaveCriticalRegion( FAST_MUTEX *mutex
+  */
+ void WINAPI ExReleaseResourceForThreadLite( ERESOURCE *resource, ERESOURCE_THREAD thread )
+ {
++    BOOL exclusive = FALSE;
+     OWNER_ENTRY *entry;
+     KIRQL irql;
+ 
+@@ -2000,6 +1969,7 @@ void WINAPI ExReleaseResourceForThreadLite( ERESOURCE *resource, ERESOURCE_THREA
+     {
+         if (resource->OwnerEntry.OwnerThread == thread)
+         {
++            exclusive = TRUE;
+             if (!--resource->ActiveEntries)
+             {
+                 resource->OwnerEntry.OwnerThread = 0;
+@@ -2032,15 +2002,11 @@ void WINAPI ExReleaseResourceForThreadLite( ERESOURCE *resource, ERESOURCE_THREA
+ 
+     if (!resource->ActiveEntries)
+     {
+-        if (resource->NumberOfExclusiveWaiters)
+-        {
+-            KeSetEvent( resource->ExclusiveWaiters, IO_NO_INCREMENT, FALSE );
+-        }
+-        else if (resource->NumberOfSharedWaiters)
+-        {
+-            KeReleaseSemaphore( resource->SharedWaiters, IO_NO_INCREMENT,
+-                    resource->NumberOfSharedWaiters, FALSE );
+-        }
++        /* with a lot of traffic nobody should have to wait forever */
++        if (resource->NumberOfExclusiveWaiters && (!exclusive || !resource->NumberOfSharedWaiters))
++            wake_resource_waiters( resource, TRUE );
++        else
++            wake_resource_waiters( resource, FALSE );
+     }
+ 
+     KeReleaseSpinLock( &resource->SpinLock, irql );
+-- 
+2.43.0
+
