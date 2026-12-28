@@ -5,6 +5,7 @@
 
 #include "types.h"
 #include <in6addr.h>
+#include <inaddr.h>
 #include <ws2def.h>
 
 #define AF_INET  2
@@ -24,6 +25,21 @@ typedef struct sockaddr_storage {
 	LONGLONG __ss_align;
 	CHAR __ss_pad2[112];
 } SOCKADDR_STORAGE;
+
+typedef struct sockaddr_in {
+	ADDRESS_FAMILY sin_family;
+	USHORT sin_port;
+	IN_ADDR sin_addr;
+	CHAR sin_zero[8];
+} SOCKADDR_IN;
+
+typedef struct sockaddr_in6 {
+	ADDRESS_FAMILY sin6_family;
+	USHORT sin6_port;
+	ULONG sin6_flowinfo;
+	IN6_ADDR sin6_addr;
+	ULONG sin6_scope_id;
+} SOCKADDR_IN6;
 
 typedef struct _WSACMSGHDR {
 	SIZE_T cmsg_len;

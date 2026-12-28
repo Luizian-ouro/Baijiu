@@ -540,7 +540,7 @@ This covers less than on Windows:
 * Filters for single packets only have an effect while a driver has a callout, see below. Those in the remaining layers are
   kept but have none; a message in the log says so.
 * A filter with a callout blocks if its driver isn't there, unless its flags say otherwise. That is the rule of Windows.
-  Callouts for the layers of sockets are not called, so filters with one of those always work as if the driver wasn't there.
+  If it is there, it is asked; see "Connections for drivers" below.
 * Linux has already accepted a connection when the filters see it. If they block it, the other side sees a connection that
   is closed at once, and not one that nobody answers.
 
@@ -567,13 +567,43 @@ queue, passes them on through a socket, and returns what the driver decided. Det
 * Packets that a driver sends are shown to the callouts again, as on Windows, with the note that they are its own.
 * It is about the network namespace that LSW runs in, and all programs there, not only those of Windows.
 
-Supported are the layers for incoming, outgoing and forwarded IP packets, version 4 and 6. **Not supported** are the layers for
-transport protocols, streams, sockets (`ALE`) and flows, which antivirus software and some VPN clients use to know the program
-that a packet belongs to. Such callouts can be registered but aren't called; a message in the log says so.
+Supported are the layers for incoming, outgoing and forwarded IP packets, version 4 and 6, and those for sockets and
+connections (next section). **Not supported** are the layers for transport protocols, datagrams and streams, with which antivirus
+software reads and changes what programs send and receive. Such callouts can be registered but aren't called; a message in the
+log says so.
 
 What it costs: with WinDivert's example that takes out and sends again every packet, the round trip of a small
 packet between two ends in the same machine took 2.7 ms instead of 0.03 ms, and TCP reached 1 to 5 MB/s. That was in a virtual machine
 without the module, and is a rough indication.
+
+#### Connections for drivers
+
+Application firewalls and the split tunnelling of VPN clients want to know which program makes a connection, and decide about it
+or lead it elsewhere. Their callouts are in the layers that belong to sockets (`FWPM_LAYER_ALE_*`): bind, listen, accept, connect,
+redirection of bind and connect, established flow, release of a port and end of a socket.
+
+These filters are evaluated by the wineserver, together with those of programs. When it comes to one with a callout, it leaves a
+question for the process that has the driver, and the operation of the socket waits. `fwpkclnt.sys` (`socket.c`) fetches the
+question, calls the driver with the values and metadata of Windows, and sends the answer back. The server then evaluates all
+filters again from the start with the answers that it has so far, because the list can have changed meanwhile.
+
+* The wineserver never waits itself. A program that connects without blocking gets `WSAEWOULDBLOCK` as usual, and datagrams are
+  held back in their order.
+* A driver can take its time (`FwpsPendOperation0`, `FwpsPendClassify0`). When its process ends, the filters work as if it had
+  never been there.
+* Things that can't be prevented, such as the end of a connection, are only reported, and nobody waits for the driver.
+* Drivers want to see the first packet of a connection that comes from outside, and give it back when they have decided. There is
+  none to be had for a socket of Linux, so `fwpkclnt.sys` makes one up from the addresses. If a driver keeps it, it gets two more,
+  like on Windows, where the other side would send them, and then the connection is refused.
+* A connection that a driver redirects goes to the new address, and the program is told the old one. The program that gets the
+  connection can ask where it was meant to go (`SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT`), and make its own one without being
+  redirected again (`SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS`).
+* A socket that connects without a port of its own gets one before the drivers are asked, if there are any, because they recognize
+  the connection's packets by it later.
+
+What is different from Windows: datagrams to changing addresses aren't redirected, only those of connected sockets. Transport
+packets that a driver makes itself can't be sent (`FwpsInjectTransportSendAsync0`). As for all filters here, only the sockets of
+the prefix's Windows programs are seen.
 
 #### Windows Firewall
 

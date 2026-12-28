@@ -46,8 +46,8 @@ endif
 FWPSHDRS = $(addprefix $(O)/include/,ndis.h fwpsk.h fwpmk.h)
 WINELIB = $(WINEOBJ)/dlls/$(1).sys/$(2)-windows/lib$(1).a
 ifneq ($(and $(wildcard $(WINESRC)/include/ddk/fwpsk.h),$(wildcard $(WINEOBJ)/Makefile)),)
-CONSOLE += callout
-TARGETS += $(foreach a,32 64,$(O)/callout$(a).exe $(O)/testwfp$(a).sys)
+CONSOLE += callout connections
+TARGETS += $(foreach a,32 64,$(O)/callout$(a).exe $(O)/testwfp$(a).sys $(O)/connections$(a).exe $(O)/testale$(a).sys)
 endif
 
 # the same with sockets
@@ -104,6 +104,7 @@ firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32 -lws2_32
 wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 wsk_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 callout_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
+connections_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -luser32
 swdevice_LIBS = -lsetupapi -lcfgmgr32 -ladvapi32 -luser32
 serial_LIBS = -lsetupapi -ladvapi32
 stdio_LIBS = -lntdll
@@ -181,19 +182,21 @@ $(O)/include/fwpstypes.h $(O)/include/ntddndis.h: $(O)/include/%.h: $(WINESRC)/i
 $(FWPSHDRS): $(O)/include/%.h: $(WINESRC)/include/ddk/%.h
 	mkdir -p $(@D)
 	cp $< $@
-$(foreach p,wfp callout,$(O)/$(p)32.exe $(O)/$(p)64.exe): $(FWPHDRS) $(O)/include/fwpstypes.h
-$(foreach p,wfp callout,$(O)/$(p)32.exe $(O)/$(p)64.exe): CFLAGS += -I$(O)/include
+$(foreach p,wfp callout connections,$(O)/$(p)32.exe $(O)/$(p)64.exe): $(FWPHDRS) $(O)/include/fwpstypes.h
+$(foreach p,wfp callout connections,$(O)/$(p)32.exe $(O)/$(p)64.exe): CFLAGS += -I$(O)/include
 $(O)/callout32.exe $(O)/callout64.exe: testwfp.h
+$(O)/connections32.exe $(O)/connections64.exe: testale.h
 
 $(foreach l,ndis fwpkclnt netio,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
 	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
 WFPLIBS = $(call WINELIB,fwpkclnt,$(1)) $(call WINELIB,ndis,$(1))
-TESTWFP_DEPS = testwfp.c testwfp.h $(wildcard wfpcompat/*.h) $(FWPSHDRS) $(FWPHDRS) \
-	$(O)/include/fwpstypes.h $(O)/include/ntddndis.h
-$(O)/testwfp32.sys: $(TESTWFP_DEPS) $(call WFPLIBS,i386)
+WFPDRV_DEPS = $(wildcard wfpcompat/*.h) $(FWPSHDRS) $(FWPHDRS) $(O)/include/fwpstypes.h $(O)/include/ntddndis.h
+$(O)/testwfp32.sys $(O)/testwfp64.sys: testwfp.h
+$(O)/testale32.sys $(O)/testale64.sys: testale.h
+$(O)/testwfp32.sys $(O)/testale32.sys: $(O)/%32.sys: %.c $(WFPDRV_DEPS) $(call WFPLIBS,i386)
 	$(CC32) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WFPLIBS,i386) -lntoskrnl -lhal -lgcc
-$(O)/testwfp64.sys: $(TESTWFP_DEPS) $(call WFPLIBS,x86_64)
+$(O)/testwfp64.sys $(O)/testale64.sys: $(O)/%64.sys: %.c $(WFPDRV_DEPS) $(call WFPLIBS,x86_64)
 	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WFPLIBS,x86_64) -lntoskrnl -lhal -lgcc
 

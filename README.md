@@ -140,6 +140,9 @@ change and make up the IP packets of the machine, those of Linux programs includ
 the driver and often through the program too, which costs a lot of speed while such a program runs. Its rules go away with it,
 also when it crashes.
 
+Drivers can also decide about the connections of the prefix's Windows programs, as application firewalls and the split tunnelling
+of VPN clients do: allow or block them, or lead them elsewhere. No access rights are needed for that.
+
 Rules of the Windows Firewall that block something, and filters that programs add to the Windows Filtering Platform, such
 as the "kill switch" of a VPN client, apply to the Windows programs of the same prefix. **They don't apply to Linux programs,
 and they are no protection against a program that means harm**, because it can go around them. Name lookups are not covered
@@ -184,7 +187,7 @@ processor registers and PCI configuration space remains.
 
 What does not work: drivers that need interrupts or DMA, which most drivers for PCI cards
 do, and drivers that look into undocumented structures of the Windows kernel, or patch it. Drivers
-that filter connections (rather than packets) or network adapters, and file systems for disks that
+that read or change the data of connections, or that filter network adapters, and file systems for disks that
 bring their own metadata cache, need parts of the Windows kernel that LSW does not have yet.
 
 ## Anti-cheat systems

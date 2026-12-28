@@ -589,7 +589,7 @@ static void test_blocking(void)
 	SOCKADDR_IN addr = {AF_INET};
 	WSADATA data;
 	HRESULT hr;
-	int len = sizeof(addr);
+	int len = sizeof(addr), i;
 
 	WSAStartup(0x202, &data);
 	CHECK(!blocked(9), "blocked by another rule");
@@ -649,9 +649,11 @@ static void test_blocking(void)
 	CHECK(sendto(b, "x", 1, 0, (SOCKADDR *)&addr, sizeof(addr)) == 1, "%d", WSAGetLastError());
 	CHECK(recv(a, buf, sizeof(buf), 0) == 1, "%d", WSAGetLastError());
 	addr.sin_addr.s_addr = inet_addr("198.51.100.1");
+	/* the service can still be at the change before the last one */
+	for (i = 0; i < 100 && sendto(b, "x", 1, 0, (SOCKADDR *)&addr, sizeof(addr)) != -1; i++)
+		Sleep(20);
 	/* a computer without a network finds no route before it comes to the firewall */
-	CHECK(sendto(b, "x", 1, 0, (SOCKADDR *)&addr, sizeof(addr)) == -1 &&
-	      (WSAGetLastError() == WSAEACCES || WSAGetLastError() == WSAENETUNREACH), "%d", WSAGetLastError());
+	CHECK(i < 100 && (WSAGetLastError() == WSAEACCES || WSAGetLastError() == WSAENETUNREACH), "%d", WSAGetLastError());
 	closesocket(a);
 	closesocket(b);
 

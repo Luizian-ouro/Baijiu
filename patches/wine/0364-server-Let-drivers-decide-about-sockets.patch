@@ -1,0 +1,2627 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 14:54:18 +0000
+Subject: [PATCH] server: Let drivers decide about sockets.
+
+A filter can have a callout. If the driver behind it is there, the server leaves a
+question for its process and the operation waits. After each answer all filters are
+evaluated again, with the answers so far, because the list can have changed.
+New are layers for redirection, established flows, and the ends of ports and sockets.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ws2_32/socket.c |   32 +-
+ include/mstcpip.h    |    4 +
+ include/wine/afd.h   |    3 +
+ server/protocol.def  |  106 +++-
+ server/sock.c        | 1147 +++++++++++++++++++++++++++++++++---------
+ server/wfp.c         |  585 +++++++++++++++++++--
+ server/wfp.h         |   73 ++-
+ 7 files changed, 1655 insertions(+), 295 deletions(-)
+
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index d9d46c8e..50fb8086 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -2985,6 +2985,28 @@ INT WINAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in_buff, DWORD in_size, LPVOID
+         return ret ? -1 : 0;
+     }
+ 
++    case SIO_QUERY_WFP_CONNECTION_REDIRECT_RECORDS:
++    case SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT:
++    {
++        DWORD ret;
++
++        ret = server_ioctl_sock( s, code == SIO_QUERY_WFP_CONNECTION_REDIRECT_RECORDS ?
++                                 IOCTL_AFD_WINE_GET_REDIRECT_RECORDS : IOCTL_AFD_WINE_GET_REDIRECT_CONTEXT,
++                                 NULL, 0, out_buff, out_size, ret_size, overlapped, completion );
++        SetLastError( ret );
++        return ret ? -1 : 0;
++    }
++
++    case SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS:
++    {
++        DWORD ret;
++
++        ret = server_ioctl_sock( s, IOCTL_AFD_WINE_SET_REDIRECT_RECORDS, in_buff, in_size,
++                                 NULL, 0, ret_size, overlapped, completion );
++        SetLastError( ret );
++        return ret ? -1 : 0;
++    }
++
+     case SIO_BASE_HANDLE:
+     {
+         NTSTATUS status;
+@@ -3049,12 +3071,20 @@ int WINAPI listen( SOCKET s, int backlog )
+ {
+     struct afd_listen_params params = {.backlog = backlog};
+     IO_STATUS_BLOCK io;
++    HANDLE sync_event;
+     NTSTATUS status;
+ 
+     TRACE( "socket %#Ix, backlog %d\n", s, backlog );
+ 
+-    status = NtDeviceIoControlFile( SOCKET2HANDLE(s), NULL, NULL, NULL, &io,
++    if (!(sync_event = get_sync_event())) return -1;
++
++    status = NtDeviceIoControlFile( SOCKET2HANDLE(s), sync_event, NULL, NULL, &io,
+             IOCTL_AFD_LISTEN, &params, sizeof(params), NULL, 0 );
++    if (status == STATUS_PENDING)
++    {
++        if (WaitForSingleObject( sync_event, INFINITE ) == WAIT_FAILED) return -1;
++        status = io.Status;
++    }
+     SetLastError( NtStatusToWSAError( status ) );
+     TRACE( "status %#lx.\n", status );
+     return status ? -1 : 0;
+diff --git a/include/mstcpip.h b/include/mstcpip.h
+index d0547ff2..8c8ad0a3 100644
+--- a/include/mstcpip.h
++++ b/include/mstcpip.h
+@@ -70,6 +70,10 @@ typedef struct _SOCKET_SECURITY_SETTINGS
+ #define SIO_INDEX_DEL_MCAST   _WSAIOW(IOC_VENDOR, 11)
+ #define SIO_TCP_INITIAL_RTO   _WSAIOW(IOC_VENDOR, 17)
+ 
++#define SIO_QUERY_WFP_CONNECTION_REDIRECT_RECORDS  _WSAIOW(IOC_VENDOR, 220)
++#define SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT  _WSAIOW(IOC_VENDOR, 221)
++#define SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS    _WSAIOW(IOC_VENDOR, 222)
++
+ #define RCVALL_OFF             0
+ #define RCVALL_ON              1
+ #define RCVALL_SOCKETLEVELONLY 2
+diff --git a/include/wine/afd.h b/include/wine/afd.h
+index 64665183..7eb8d4b0 100644
+--- a/include/wine/afd.h
++++ b/include/wine/afd.h
+@@ -309,6 +309,9 @@ C_ASSERT( sizeof(struct afd_get_events_params) == 56 );
+ #define IOCTL_AFD_WINE_SET_IPV6_RECVECN                 WINE_AFD_IOC(310)
+ #define IOCTL_AFD_WINE_TCP_INITIAL_RTO                  WINE_AFD_IOC(311)
+ #define IOCTL_AFD_WINE_GET_UNIX_PEER_PID                WINE_AFD_IOC(320)
++#define IOCTL_AFD_WINE_GET_REDIRECT_RECORDS             WINE_AFD_IOC(321)
++#define IOCTL_AFD_WINE_GET_REDIRECT_CONTEXT             WINE_AFD_IOC(322)
++#define IOCTL_AFD_WINE_SET_REDIRECT_RECORDS             WINE_AFD_IOC(323)
+ 
+ struct afd_iovec
+ {
+diff --git a/server/protocol.def b/server/protocol.def
+index a2fbd3ba..27d09d4a 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1875,6 +1875,7 @@ struct net_filter
+     unsigned char    layer;     /* NET_LAYER_* + 1 for IPv6 */
+     unsigned char    flags;     /* NET_FILTER_* flags */
+     unsigned short   count;     /* number of conditions */
++    unsigned char    callout[16]; /* GUID of the function of a driver that decides */
+     /* followed by the conditions */
+ };
+ 
+@@ -1895,11 +1896,18 @@ struct net_condition
+ #define NET_LAYER_LISTEN     2
+ #define NET_LAYER_ACCEPT     4
+ #define NET_LAYER_CONNECT    6
+-#define NET_LAYER_COUNT      8
++#define NET_LAYER_BIND_REDIRECT    8
++#define NET_LAYER_CONNECT_REDIRECT 10
++#define NET_LAYER_FLOW       12    /* there is a new connection; from here on nobody is asked for permission */
++#define NET_LAYER_RELEASE    14    /* the end of a socket that was bound */
++#define NET_LAYER_CLOSE      16    /* the end of a connection, or of a socket that has none */
++#define NET_LAYER_COUNT      18
+ 
+ #define NET_FILTER_BLOCK     0x01  /* permits otherwise */
+ #define NET_FILTER_FINAL     0x02  /* sublayers with less weight have no say any more */
+ #define NET_FILTER_SUBLAYER  0x04  /* the first one of a sublayer */
++#define NET_FILTER_CALLOUT   0x08  /* a driver decides, and NET_FILTER_BLOCK is for when it isn't there */
++#define NET_FILTER_INSPECT   0x10  /* what the driver answers doesn't matter */
+ 
+ enum net_field
+ {
+@@ -1917,6 +1925,7 @@ enum net_field
+     NET_FIELD_INTERFACE,        /* index */
+     NET_FIELD_INTERFACE_TYPE,
+     NET_FIELD_FLAGS,
++    NET_FIELD_DIRECTION,        /* 0 if we have connected, 1 if the other side has */
+     NET_FIELD_COUNT
+ };
+ 
+@@ -1964,6 +1973,101 @@ struct net_event
+ @END
+ 
+ 
++/* Tell the server which callouts a driver has */
++@REQ(set_net_callouts)
++    obj_handle_t event;         /* event to set when there is something for the driver */
++    VARARG(callouts,bytes);     /* array of GUIDs */
++@END
++
++
++/* where a connection goes, or comes from; the last 4 bytes of the addresses for IPv4 */
++struct net_path
++{
++    unsigned char    local[16];
++    unsigned char    remote[16];
++    unsigned short   local_port;
++    unsigned short   remote_port;
++    unsigned int     scope;     /* index of the interface for link-local addresses */
++};
++
++/* What a socket does or has done, for the callout of a filter */
++struct net_question
++{
++    unsigned __int64 id;        /* for the answer, 0 if there can't be one */
++    unsigned __int64 filter;    /* run-time identifier of the filter */
++    unsigned __int64 flow;      /* the connection, or the conversation with datagrams */
++    unsigned __int64 endpoint;  /* the socket */
++    unsigned __int64 parent;    /* the listening socket that has accepted the connection */
++    unsigned __int64 modifier;  /* filter whose callout has redirected the connection already */
++    unsigned __int64 redirect_handle; /* and the handle that it has given */
++    struct net_path  path;
++    struct net_path  other_path; /* with NET_QUESTION_REDIRECTED: where it is to go now in the layers that can change
++                                    this, where the program wants it to go in others */
++    process_id_t     pid;
++    process_id_t     target_pid; /* process that the connection has been redirected to */
++    unsigned int     flags;     /* FWP_CONDITION_FLAG_* */
++    unsigned int     if_index;  /* interface */
++    unsigned int     if_type;
++    unsigned int     size;      /* size with what follows, a multiple of 8 */
++    data_size_t      app_len;
++    data_size_t      records_len;
++    unsigned char    layer;     /* NET_LAYER_* + 1 for IPv6 */
++    unsigned char    proto;
++    unsigned char    local_type; /* NL_ADDRESS_TYPE */
++    unsigned char    remote_type;
++    unsigned char    what;      /* NET_QUESTION_* flags */
++    unsigned char    __pad[3];
++    /* followed by the NT name of the program and the redirect records of the socket */
++};
++
++/* What a process that gets redirected connections can ask for, and sets on the ones that it makes itself.  This is
++ * opaque for programs. */
++struct net_redirect_records
++{
++    unsigned __int64 filter;    /* whose callout has redirected the connection */
++    unsigned __int64 handle;    /* that the driver uses for it */
++    struct net_path  path;      /* where it goes */
++    struct net_path  orig_path; /* where it was to go */
++    process_id_t     target_pid;
++    data_size_t      context_len;
++    /* followed by the context, which is some data of the driver */
++};
++
++#define NET_QUESTION_FINAL       0x01  /* somebody with more weight has permitted it; the callout can still block */
++#define NET_QUESTION_REDIRECTED  0x02
++#define NET_QUESTION_INCOMING    0x04
++#define NET_QUESTION_FLOW_CLOSED 0x08  /* only the flow matters, which has ended */
++
++/* Get the oldest question */
++@REQ(get_net_question)
++@REPLY
++    VARARG(question,bytes);     /* net_question */
++@END
++
++
++/* Answer one of them */
++@REQ(answer_net_question)
++    unsigned __int64 id;
++    int              answer;    /* enum net_answer_type */
++    int              final;     /* sublayers with less weight have no say any more */
++    VARARG(records,bytes);      /* net_redirect_records if the callout has changed the path */
++@END
++
++enum net_answer_type
++{
++    NET_ANSWER_CONTINUE,        /* the callout has no opinion */
++    NET_ANSWER_PERMIT,
++    NET_ANSWER_BLOCK,
++    NET_ANSWER_AGAIN,           /* it knows now, and wants to be asked again */
++};
++
++
++/* End a connection that a driver doesn't want any more */
++@REQ(abort_net_flow)
++    unsigned __int64 flow;
++@END
++
++
+ /* Get socket event flags */
+ @REQ(socket_get_events)
+     obj_handle_t handle;        /* socket handle */
+diff --git a/server/sock.c b/server/sock.c
+index b03cd393..ec2a416f 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -227,6 +227,7 @@ struct send_req
+ {
+     struct iosb *iosb;
+     struct sock *sock;
++    struct net_operation *op;   /* a driver is asked whether it can be sent */
+ };
+ 
+ enum connection_state
+@@ -246,6 +247,19 @@ struct bound_addr
+     int reuse_count;
+ };
+ 
++/* what filters are asked about, which can take a while when drivers have to decide */
++enum sock_op
++{
++    SOCK_OP_BIND,
++    SOCK_OP_LISTEN,
++    SOCK_OP_CONNECT,
++    SOCK_OP_ACCEPT,
++    SOCK_OP_RECV,
++    SOCK_OP_CHECK,   /* a connection that is there already, with new filters */
++    SOCK_OP_COUNT,
++    SOCK_OP_SEND = SOCK_OP_COUNT  /* there can be several of them */
++};
++
+ #define MAX_ICMP_HISTORY_LENGTH 8
+ 
+ #define MIN_RCVBUF 65536
+@@ -312,6 +326,13 @@ struct sock
+     struct process     *process;     /* process that opened an internet socket */
+     struct list         inet_entry;  /* entry in the list of internet sockets */
+     struct net_flows   *flows;       /* where datagrams may be sent to or received from */
++    unsigned __int64    endpoint;    /* identifiers for drivers that filter connections */
++    unsigned __int64    parent;      /* that of the listening socket */
++    unsigned __int64    flow;        /* that of a connection */
++    struct net_operation *ops[SOCK_OP_COUNT]; /* what drivers are asked about */
++    struct list         send_ops;    /* and the datagrams that wait for them */
++    struct net_redirect_records *redirect; /* what a driver has made of our connection */
++    struct net_redirect_records *records;  /* set by a program that makes a connection for another one */
+     process_id_t        peer_pid;    /* process on the other side of a Unix socket */
+     unsigned int        ctrlrecv_options; /* control message receive SERVER_SOCKET_RECV_* options */
+     unsigned int        icmp_fixup_data_len;  /* Sent ICMP packets history length. */
+@@ -514,6 +535,10 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock );
+ static struct sock *accept_socket( struct sock *sock );
+ static int drop_blocked_datagrams( struct sock *sock );
+ static int fetch_connection( struct sock *sock );
++static void report_connection( struct sock *sock );
++static void report_socket_end( struct sock *sock );
++static int is_v6only( struct sock *sock );
++static int is_send_held( struct sock *sock );
+ static int sock_get_ntstatus( int err );
+ static unsigned int sock_get_error( int err );
+ static void poll_socket( struct sock *poll_sock, struct async *async, int exclusive, timeout_t timeout,
+@@ -1629,7 +1654,7 @@ static void sock_poll_event( struct fd *fd, int event )
+     if (debug_level)
+         fprintf(stderr, "socket %p select event: %x\n", sock, event);
+ 
+-    if (event & (POLLERR | POLLHUP))
++    if (event & (POLLERR | POLLHUP) && !sock->ops[SOCK_OP_CONNECT])
+         error = sock_error( sock, &event );
+ 
+     switch (sock->state)
+@@ -1638,6 +1663,7 @@ static void sock_poll_event( struct fd *fd, int event )
+         break;
+ 
+     case SOCK_CONNECTING:
++        if (is_operation_waiting( sock->ops[SOCK_OP_CONNECT] )) event = 0;  /* that's not about the connection */
+         if (event & (POLLERR|POLLHUP))
+         {
+             sock->state = SOCK_UNCONNECTED;
+@@ -1649,12 +1675,13 @@ static void sock_poll_event( struct fd *fd, int event )
+             sock->connect_time = current_time;
+             sock->errors[AFD_POLL_BIT_CONNECT_ERR] = 0;
+             reset_tcp_user_timeout( get_unix_fd( fd ));
++            report_connection( sock );
+         }
+         break;
+ 
+     case SOCK_LISTENING:
+         if (sock->accept_fd != -1) event |= POLLIN;
+-        else if ((event & POLLIN) && !fetch_connection( sock )) event &= ~POLLIN;
++        if ((event & POLLIN) && !fetch_connection( sock )) event &= ~POLLIN;
+         break;
+ 
+     case SOCK_CONNECTED:
+@@ -1801,11 +1828,13 @@ static int sock_get_poll_events( struct fd *fd )
+         return -1;
+ 
+     case SOCK_CONNECTING:
+-        return POLLOUT;
++        /* the system only knows about it when drivers have permitted it */
++        return is_operation_waiting( sock->ops[SOCK_OP_CONNECT] ) ? -1 : POLLOUT;
+ 
+     case SOCK_LISTENING:
+         if (!list_empty( &sock->accept_list ) || (mask & AFD_POLL_ACCEPT))
+             ev |= POLLIN;
++        if (is_operation_waiting( sock->ops[SOCK_OP_ACCEPT] )) ev &= ~POLLIN;
+         break;
+ 
+     case SOCK_CONNECTED:
+@@ -1888,7 +1917,8 @@ static int sock_get_poll_events( struct fd *fd )
+             ev |= POLLOUT;
+         }
+ 
+-        if (sock->blocked) ev &= ~POLLOUT;
++        if (sock->blocked || is_send_held( sock )) ev &= ~POLLOUT;
++        if (is_operation_waiting( sock->ops[SOCK_OP_RECV] )) ev &= ~POLLIN;
+         break;
+     }
+ 
+@@ -1960,6 +1990,7 @@ static int sock_close_handle( struct object *obj, struct process *process, obj_h
+     {
+         struct accept_req *accept_req, *accept_next;
+         struct poll_req *poll_req, *poll_next;
++        unsigned int op;
+ 
+         if (sock->accept_recv_req)
+             async_terminate( sock->accept_recv_req->async, STATUS_CANCELLED );
+@@ -1970,6 +2001,9 @@ static int sock_close_handle( struct object *obj, struct process *process, obj_h
+         if (sock->connect_req)
+             async_terminate( sock->connect_req->async, STATUS_CANCELLED );
+ 
++        for (op = SOCK_OP_BIND; op <= SOCK_OP_LISTEN; op++)
++            if (sock->ops[op]) async_terminate( sock->ops[op]->async, STATUS_CANCELLED );
++
+         LIST_FOR_EACH_ENTRY_SAFE( poll_req, poll_next, &poll_list, struct poll_req, entry )
+         {
+             struct iosb *iosb = poll_req->iosb;
+@@ -2013,6 +2047,16 @@ static void sock_destroy( struct object *obj )
+     }
+ 
+     if (sock->unix_info) free_unix_socket_info( sock->unix_info );
++    report_socket_end( sock );
++    for (i = 0; i < SOCK_OP_COUNT; i++) free_net_operation( sock->ops[i] );
++    while (!list_empty( &sock->send_ops ))
++    {
++        struct net_operation *op = LIST_ENTRY( list_head( &sock->send_ops ), struct net_operation, entry );
++        list_remove( &op->entry );
++        free_net_operation( op );
++    }
++    free( sock->redirect );
++    free( sock->records );
+     if (sock->process)
+     {
+         list_remove( &sock->inet_entry );
+@@ -2087,6 +2131,13 @@ static struct sock *create_socket(void)
+     sock->flows = NULL;
+     sock->accepted = 0;
+     sock->blocked = 0;
++    sock->endpoint = 0;
++    sock->parent = 0;
++    sock->flow = 0;
++    memset( sock->ops, 0, sizeof(sock->ops) );
++    list_init( &sock->send_ops );
++    sock->redirect = NULL;
++    sock->records = NULL;
+     sock->peer_pid = 0;
+     sock->peer_closed = 0;
+     init_async_queue( &sock->read_q );
+@@ -2107,57 +2158,201 @@ static void set_sock_process( struct sock *sock, struct process *process )
+     list_add_tail( &inet_sockets, &sock->inet_entry );
+ }
+ 
++static void path_to_unix( const unsigned char *ip, unsigned short port, unsigned int scope, int family,
++                          union unix_sockaddr *addr )
++{
++    memset( addr, 0, sizeof(*addr) );
++    if (family == AF_INET6)
++    {
++        addr->in6.sin6_family = AF_INET6;
++        addr->in6.sin6_port = htons( port );
++        memcpy( &addr->in6.sin6_addr, ip, 16 );
++#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
++        if (IN6_IS_ADDR_LINKLOCAL( &addr->in6.sin6_addr )) addr->in6.sin6_scope_id = scope;
++#endif
++        return;
++    }
++    addr->in.sin_family = AF_INET;
++    addr->in.sin_port = htons( port );
++    memcpy( &addr->in.sin_addr, ip + 12, 4 );
++}
++
++/* where a connection really goes */
++static int get_real_peer( struct sock *sock, union unix_sockaddr *peer )
++{
++    if (!sock->peer_addr_len || !sockaddr_to_unix( &sock->peer_addr.addr, sock->peer_addr_len, peer )) return 0;
++    if (sock->redirect) path_to_unix( sock->redirect->path.remote, sock->redirect->path.remote_port,
++                                      sock->redirect->path.scope, peer->addr.sa_family, peer );
++    return 1;
++}
++
++static void init_net_call( struct sock *sock, int layer, int fd, struct net_call *call )
++{
++    memset( call, 0, sizeof(*call) );
++    if (!sock->endpoint) sock->endpoint = get_net_id();
++    call->layer   = layer;
++    call->process = sock->process;
++    call->fd      = fd;
++    call->proto   = sock->proto ? sock->proto : sock->type == WS_SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
++    if (sock->type == WS_SOCK_RAW) call->flags |= NET_CALL_RAW;
++    if (sock->state == SOCK_LISTENING && layer == NET_LAYER_ACCEPT) call->parent = sock->endpoint;
++    else
++    {
++        call->endpoint = sock->endpoint;
++        call->parent   = sock->parent;
++        call->flow     = sock->flow;
++    }
++    if (sock->records)
++    {
++        call->records     = sock->records;
++        call->records_len = sizeof(*sock->records) + sock->records->context_len;
++    }
++}
++
+ /* Is a socket allowed to do something?  It always is when there are no filters. */
+-static int check_sock_filters( struct sock *sock, int layer, int fd, const union unix_sockaddr *local,
+-                               const union unix_sockaddr *remote, unsigned int flags )
++static enum net_verdict check_sock_filters( struct sock *sock, int layer, int fd, const union unix_sockaddr *local,
++                                            const union unix_sockaddr *remote, unsigned int flags,
++                                            struct net_operation **op )
+ {
+-    struct net_call call;
+-    int is_datagram = sock->type != WS_SOCK_STREAM && remote;
++    int is_datagram = sock->type != WS_SOCK_STREAM && remote && layer != NET_LAYER_CONNECT_REDIRECT;
+     union unix_sockaddr name;
+     socklen_t len = sizeof(name);
++    enum net_verdict verdict;
++    struct net_call call;
+ 
+-    if (!sock->process) return 1;
++    if (!sock->process) return NET_ALLOWED;
+     if (is_datagram)
+     {
+         /* what is sent matters for what may arrive, and the other way round */
+-        if (!is_layer_filtered( NET_LAYER_ACCEPT ) && !is_layer_filtered( NET_LAYER_CONNECT )) return 1;
++        if (!is_layer_filtered( NET_LAYER_ACCEPT ) && !is_layer_filtered( NET_LAYER_CONNECT ) &&
++            !is_layer_filtered( NET_LAYER_FLOW )) return NET_ALLOWED;
+         /* a connected socket only receives answers */
+         if (sock->peer_addr_len) layer = NET_LAYER_CONNECT;
+     }
+-    else if (!is_layer_filtered( layer )) return 1;
++    else if (!is_layer_filtered( layer )) return NET_ALLOWED;
+ 
+     if (!local)
+     {
+         /* our name has the address of the interface that a socket is bound to */
+         if ((!sock->bound || !sockaddr_to_unix( &sock->addr.addr, sock->addr_len, &name )) &&
+             getsockname( fd, &name.addr, &len ) == -1)
+-            return 1;
++            return NET_ALLOWED;
+         local = &name;
+     }
+-    call.layer   = layer;
+-    call.process = sock->process;
+-    call.fd      = fd;
+-    call.proto   = sock->proto ? sock->proto : sock->type == WS_SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
+-    call.flags   = flags | (sock->type == WS_SOCK_RAW ? NET_CALL_RAW : 0);
+-    call.local   = &local->addr;
+-    call.remote  = remote ? &remote->addr : NULL;
+-    if (is_datagram) return check_net_flow( &sock->flows, &call );
+-    return check_net_filters( &call );
++    init_net_call( sock, layer, fd, &call );
++    call.flags   |= flags;
++    call.local    = &local->addr;
++    call.remote   = remote ? &remote->addr : NULL;
++    call.incoming = layer == NET_LAYER_ACCEPT;
++    if (layer == NET_LAYER_BIND_REDIRECT || layer == NET_LAYER_CONNECT_REDIRECT)
++        call.redirect = get_net_redirect( *op, layer );
++    else if (remote && layer == NET_LAYER_CONNECT)
++        call.redirect = sock->redirect;
++    if (call.redirect) call.flags |= NET_CALL_REDIRECTED;
++
++    if (is_datagram) verdict = check_net_flow( &sock->flows, &call, op );
++    else verdict = check_net_filters( &call, op );
++    if (verdict == NET_ASKED) (*op)->sock = sock;
++    return verdict;
++}
++
++static void free_sock_operation( struct sock *sock, enum sock_op type )
++{
++    free_net_operation( sock->ops[type] );
++    sock->ops[type] = NULL;
++}
++
++/* tell drivers about a new connection */
++static void report_connection( struct sock *sock )
++{
++    int fd = get_unix_fd( sock->fd );
++    union unix_sockaddr local, peer;
++    socklen_t len = sizeof(local);
++    struct net_call call;
++
++    if (!sock->process || !is_layer_filtered( NET_LAYER_FLOW )) return;
++    if (getsockname( fd, &local.addr, &len ) == -1) return;
++    len = sizeof(peer);
++    if (getpeername( fd, &peer.addr, &len ) == -1) return;
++    if (!sock->flow) sock->flow = get_net_id();
++    init_net_call( sock, NET_LAYER_FLOW, fd, &call );
++    call.local    = &local.addr;
++    call.remote   = &peer.addr;
++    call.incoming = sock->accepted;
++    call.redirect = sock->redirect;
++    report_net_call( &call );
++}
++
++/* a socket that listens for both versions of IP is bound for both */
++static int get_v4_name( const union unix_sockaddr *addr, union unix_sockaddr *ret )
++{
++    if (addr->addr.sa_family != AF_INET6 || !IN6_IS_ADDR_UNSPECIFIED( &addr->in6.sin6_addr )) return 0;
++    memset( ret, 0, sizeof(*ret) );
++    ret->in.sin_family = AF_INET;
++    ret->in.sin_port = addr->in6.sin6_port;
++    return 1;
++}
++
++/* and about the end of a socket */
++static void report_socket_end( struct sock *sock )
++{
++    union unix_sockaddr local, peer, any;
++    struct net_call call;
++    int has_peer;
++
++    if (sock->process && sock->bound && (is_layer_filtered( NET_LAYER_CLOSE ) || is_layer_filtered( NET_LAYER_RELEASE )) &&
++        sockaddr_to_unix( &sock->addr.addr, sock->addr_len, &local ))
++    {
++        has_peer = get_real_peer( sock, &peer );
++        init_net_call( sock, NET_LAYER_CLOSE, get_unix_fd( sock->fd ), &call );
++        call.local = &local.addr;
++        if (has_peer || sock->type != WS_SOCK_STREAM || sock->state == SOCK_LISTENING)
++        {
++            if (has_peer) call.remote = &peer.addr;
++            report_net_call( &call );
++        }
++        /* an accepted connection uses what belongs to the listening socket */
++        if (!sock->accepted)
++        {
++            call.layer = NET_LAYER_RELEASE;
++            call.remote = NULL;
++            call.flow = 0;
++            report_net_call( &call );
++            if (!is_v6only( sock ) && get_v4_name( &local, &any ))
++            {
++                call.local = &any.addr;
++                report_net_call( &call );
++            }
++        }
++    }
++    end_net_flow( sock->flow );
+ }
+ 
+ /* a socket that listens for both versions of IP needs the permission for both */
+-static int check_bind_filters( struct sock *sock, int layer, const union unix_sockaddr *addr, int v6only,
+-                               unsigned int flags )
++static enum net_verdict check_bind_filters( struct sock *sock, int layer, const union unix_sockaddr *addr, int v6only,
++                                            unsigned int flags, struct net_operation **op )
+ {
+     int fd = get_unix_fd( sock->fd );
++    enum net_verdict verdict;
+     union unix_sockaddr any;
+ 
+-    if (!check_sock_filters( sock, layer, fd, addr, NULL, flags )) return 0;
+-    if (v6only || addr->addr.sa_family != AF_INET6 || !IN6_IS_ADDR_UNSPECIFIED( &addr->in6.sin6_addr )) return 1;
+-    memset( &any, 0, sizeof(any) );
+-    any.in.sin_family = AF_INET;
+-    any.in.sin_port = addr->in6.sin6_port;
+-    return check_sock_filters( sock, layer, fd, &any, NULL, flags );
++    if ((verdict = check_sock_filters( sock, layer, fd, addr, NULL, flags, op )) != NET_ALLOWED) return verdict;
++    if (v6only || !get_v4_name( addr, &any )) return NET_ALLOWED;
++    return check_sock_filters( sock, layer, fd, &any, NULL, flags, op );
++}
++
++/* a driver can change the address first */
++static enum net_verdict check_bind( struct sock *sock, union unix_sockaddr *addr, int v6only, unsigned int flags,
++                                    struct net_operation **op )
++{
++    const struct net_redirect_records *redirect;
++    enum net_verdict verdict;
++
++    verdict = check_sock_filters( sock, NET_LAYER_BIND_REDIRECT, get_unix_fd( sock->fd ), addr, NULL, flags, op );
++    if (verdict != NET_ALLOWED) return verdict;
++    if ((redirect = get_net_redirect( *op, NET_LAYER_BIND_REDIRECT )))
++        path_to_unix( redirect->path.local, redirect->path.local_port, redirect->path.scope, addr->addr.sa_family, addr );
++    return check_bind_filters( sock, NET_LAYER_BIND, addr, v6only, flags, op );
+ }
+ 
+ static int is_v6only( struct sock *sock )
+@@ -2176,6 +2371,7 @@ static int is_v6only( struct sock *sock )
+ static int drop_blocked_datagrams( struct sock *sock )
+ {
+     int fd = get_unix_fd( sock->fd ), count;
++    enum net_verdict verdict;
+     union unix_sockaddr addr;
+     socklen_t len;
+     char dummy;
+@@ -2186,7 +2382,14 @@ static int drop_blocked_datagrams( struct sock *sock )
+     {
+         len = sizeof(addr);
+         if (recvfrom( fd, &dummy, 1, MSG_PEEK | MSG_DONTWAIT, &addr.addr, &len ) == -1) return errno != EAGAIN;
+-        if (check_sock_filters( sock, NET_LAYER_ACCEPT, fd, NULL, &addr, 0 )) return 1;
++        verdict = check_sock_filters( sock, NET_LAYER_ACCEPT, fd, NULL, &addr, 0, &sock->ops[SOCK_OP_RECV] );
++        if (verdict == NET_ASKED)
++        {
++            sock->ops[SOCK_OP_RECV]->type = SOCK_OP_RECV;
++            return 0;
++        }
++        free_sock_operation( sock, SOCK_OP_RECV );
++        if (verdict == NET_ALLOWED) return 1;
+         recv( fd, &dummy, 1, MSG_DONTWAIT );
+     }
+     return 0;
+@@ -2208,25 +2411,58 @@ static void set_sock_blocked( struct sock *sock, int blocked )
+ #endif
+ }
+ 
++static int any_blocked;  /* is there a connection that stands still? */
++
++/* apply new filters to a connection */
++static void check_connection( struct sock *sock )
++{
++    enum net_verdict verdict;
++    union unix_sockaddr peer;
++
++    if (sock->type != WS_SOCK_STREAM || (sock->state != SOCK_CONNECTED && sock->state != SOCK_CONNECTING) ||
++        sock->ops[SOCK_OP_CONNECT] || !get_real_peer( sock, &peer ))
++    {
++        free_sock_operation( sock, SOCK_OP_CHECK );
++        return;
++    }
++    verdict = check_sock_filters( sock, sock->accepted ? NET_LAYER_ACCEPT : NET_LAYER_CONNECT, get_unix_fd( sock->fd ),
++                                  NULL, &peer, NET_CALL_REAUTHORIZE, &sock->ops[SOCK_OP_CHECK] );
++    if (verdict == NET_ASKED)
++    {
++        sock->ops[SOCK_OP_CHECK]->type = SOCK_OP_CHECK;
++        return;
++    }
++    free_sock_operation( sock, SOCK_OP_CHECK );
++    set_sock_blocked( sock, verdict == NET_BLOCKED );
++    if (sock->blocked) any_blocked = 1;
++}
++
+ /* apply new filters to what is already there */
+ void check_connected_sockets(void)
+ {
+-    static int any_blocked;
+-    union unix_sockaddr peer;
+     struct sock *sock;
+-    int allowed;
+ 
+     if (!any_blocked && !is_layer_filtered( NET_LAYER_ACCEPT ) && !is_layer_filtered( NET_LAYER_CONNECT )) return;
+     any_blocked = 0;
++    LIST_FOR_EACH_ENTRY( sock, &inet_sockets, struct sock, inet_entry ) check_connection( sock );
++}
++
++/* a driver doesn't want a connection any more */
++int abort_sock_flow( unsigned __int64 flow )
++{
++    struct sockaddr addr = { .sa_family = AF_UNSPEC };
++    struct sock *sock;
++
+     LIST_FOR_EACH_ENTRY( sock, &inet_sockets, struct sock, inet_entry )
+     {
+-        if (sock->type != WS_SOCK_STREAM || (sock->state != SOCK_CONNECTED && sock->state != SOCK_CONNECTING)) continue;
+-        if (!sockaddr_to_unix( &sock->peer_addr.addr, sock->peer_addr_len, &peer )) continue;
+-        allowed = check_sock_filters( sock, sock->accepted ? NET_LAYER_ACCEPT : NET_LAYER_CONNECT,
+-                                      get_unix_fd( sock->fd ), NULL, &peer, NET_CALL_REAUTHORIZE );
+-        set_sock_blocked( sock, !allowed );
+-        if (sock->blocked) any_blocked = 1;
++        if (find_net_flow( sock->flows, flow )) return 1;
++        if (sock->flow != flow) continue;
++        /* this resets it */
++        if (connect( get_unix_fd( sock->fd ), &addr, sizeof(addr) ) == -1) return 0;
++        sock_poll_event( sock->fd, POLLERR | POLLHUP );
++        return 1;
+     }
++    return 0;
+ }
+ 
+ static int get_unix_family( int family )
+@@ -2486,6 +2722,7 @@ static int accept_new_fd( struct sock *sock )
+      */
+     union unix_sockaddr saddr, local;
+     struct linger linger = { 1, 0 };
++    enum net_verdict verdict;
+     socklen_t slen;
+     int acceptfd;
+ 
+@@ -2501,7 +2738,16 @@ static int accept_new_fd( struct sock *sock )
+         if (!is_layer_filtered( NET_LAYER_ACCEPT ) || !sock->process) break;
+         slen = sizeof(local);
+         if (getsockname( acceptfd, &local.addr, &slen ) == -1) break;
+-        if (check_sock_filters( sock, NET_LAYER_ACCEPT, acceptfd, &local, &saddr, 0 )) break;
++        verdict = check_sock_filters( sock, NET_LAYER_ACCEPT, acceptfd, &local, &saddr, 0, &sock->ops[SOCK_OP_ACCEPT] );
++        if (verdict == NET_ALLOWED) break;
++        if (verdict == NET_ASKED)
++        {
++            sock->ops[SOCK_OP_ACCEPT]->type = SOCK_OP_ACCEPT;
++            sock->accept_fd = acceptfd;
++            set_error( STATUS_DEVICE_NOT_READY );
++            return -1;
++        }
++        free_sock_operation( sock, SOCK_OP_ACCEPT );
+         setsockopt( acceptfd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger) );
+         close( acceptfd );
+     }
+@@ -2513,16 +2759,29 @@ static int accept_new_fd( struct sock *sock )
+ }
+ 
+ /* Filters can only tell whether they let a connection through once it is there.  Find out if there is one that the
+- * program may see, which stays in accept_fd until the program asks for it. */
++ * program may see, which stays in accept_fd until the program asks for it, or until drivers have decided. */
+ static int fetch_connection( struct sock *sock )
+ {
+     unsigned int error = get_error();
++    int fd;
+ 
+-    if (sock->accept_fd != -1) return 1;
+-    if (!is_layer_filtered( NET_LAYER_ACCEPT ) || !sock->process || sock->deferred) return 1;
+-    sock->accept_fd = accept_new_fd( sock );
++    if (sock->accept_fd == -1 && (!is_layer_filtered( NET_LAYER_ACCEPT ) || !sock->process || sock->deferred)) return 1;
++    if ((fd = accept_new_fd( sock )) != -1) sock->accept_fd = fd;
+     set_error( error );
+-    return sock->accept_fd != -1;
++    return fd != -1;
++}
++
++/* what drivers have seen of a connection before it had a socket */
++static void init_accepted_socket( struct sock *listener, struct sock *sock )
++{
++    const struct net_operation *op = listener->ops[SOCK_OP_ACCEPT];
++
++    if (!listener->endpoint && filtered_layers) listener->endpoint = get_net_id();
++    sock->parent   = listener->endpoint;
++    sock->endpoint = op ? op->endpoint : 0;
++    sock->flow     = op ? op->flow : 0;
++    free_sock_operation( listener, SOCK_OP_ACCEPT );
++    report_connection( sock );
+ }
+ 
+ /* the system doesn't tell us about a connection that we have already fetched */
+@@ -2585,6 +2844,7 @@ static struct sock *accept_socket( struct sock *sock )
+         }
+         allow_fd_caching( acceptsock->fd );
+         set_accepted_addresses( sock, acceptsock );
++        init_accepted_socket( sock, acceptsock );
+     }
+ 
+     clear_error();
+@@ -2641,6 +2901,7 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
+     acceptsock->fd = newfd;
+ 
+     set_accepted_addresses( sock, acceptsock );
++    init_accepted_socket( sock, acceptsock );
+ 
+     clear_error();
+     sock->pending_events &= ~AFD_POLL_ACCEPT;
+@@ -2938,6 +3199,467 @@ static int sock_get_ntstatus( int err )
+     }
+ }
+ 
++/* bind a socket to an address that filters allow */
++static unsigned int bind_socket( struct sock *sock, const union unix_sockaddr *addr, socklen_t unix_len )
++{
++    int unix_fd = get_unix_fd( sock->fd ), v6only = is_v6only( sock );
++    union unix_sockaddr bind_addr = *addr;
++
++    if (addr->addr.sa_family == AF_INET)
++    {
++        if (!memcmp( &addr->in.sin_addr, magic_loopback_addr, 4 )
++                || bind_to_interface( sock, &addr->in ))
++            bind_addr.in.sin_addr.s_addr = htonl( INADDR_ANY );
++    }
++    else if (addr->addr.sa_family == AF_INET6)
++    {
++#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
++        /* Windows allows specifying zero to use the default scope. Linux
++         * interprets it as an interface index and requires that it be
++         * nonzero. */
++        if (!addr->in6.sin6_scope_id)
++            bind_addr.in6.sin6_scope_id = get_ipv6_interface_index( &addr->in6.sin6_addr );
++#endif
++    }
++
++    if (check_addr_usage( sock, &bind_addr, v6only )) return get_error();
++
++#ifdef HAS_BLUETOOTH
++    if (addr->rfcomm.rc_family == AF_BLUETOOTH
++        && !(addr->rfcomm.rc_channel >= 1 && addr->rfcomm.rc_channel <= 30))
++    {
++        int i;
++        if (addr->rfcomm.rc_channel != UINT8_MAX)
++        {
++            return sock_get_ntstatus( EADDRNOTAVAIL );
++        }
++        /* If the RFCOMM channel was set to BT_PORT_ANY, we need to find an available RFCOMM
++         *  channel. The Linux kernel has a similar mechanism, but the channel is only assigned
++         *  on listen(), which we cannot call yet. The other, albeit hacky/race-y way to find an available
++         *  channel is to loop through all valid channel values (1 to 30) until bind() succeeds.
++         */
++        for (i = 1; i <= 30; i++)
++        {
++            bind_addr.rfcomm.rc_channel = i;
++            if (!bind( unix_fd, &bind_addr.addr, unix_len ))
++                break;
++            if (errno != EADDRINUSE)
++            {
++                return sock_get_ntstatus( errno );
++            }
++        }
++        if (i > 30)
++        {
++            return sock_get_ntstatus( EADDRINUSE );
++        }
++    }
++    else
++#endif
++    /* Quake (and similar family) fails if we can't bind to an IPX address. This often
++     * doesn't work on Linux, so just fake success. */
++    if (addr->addr.sa_family == AF_IPX)
++        fprintf( stderr, "wine: HACK: Faking AF_IPX bind success.\n" );
++    else if (bind( unix_fd, &bind_addr.addr, unix_len ) < 0)
++    {
++        if (errno == EADDRINUSE && sock->reuseaddr)
++            errno = EACCES;
++
++        return sock_get_ntstatus( errno );
++    }
++
++    sock->bound = 1;
++
++    unix_len = sizeof(bind_addr);
++    if (!getsockname( unix_fd, &bind_addr.addr, &unix_len ))
++    {
++        /* store the interface or magic loopback address instead of the
++         * actual unix address */
++        if (bind_addr.addr.sa_family == AF_INET)
++            bind_addr.in.sin_addr = addr->in.sin_addr;
++        sock->addr_len = sockaddr_from_unix( &bind_addr, &sock->addr.addr, sizeof(sock->addr) );
++    }
++
++    update_addr_usage( sock, &bind_addr, v6only );
++    return STATUS_SUCCESS;
++}
++
++/* let a socket listen if filters allow it; returns STATUS_PENDING if drivers are asked */
++static unsigned int listen_socket( struct sock *sock, int backlog, struct net_operation **op )
++{
++    union unix_sockaddr name;
++
++    if (is_layer_filtered( NET_LAYER_LISTEN ) && sock->process &&
++        sockaddr_to_unix( &sock->addr.addr, sock->addr_len, &name ))
++    {
++        switch (check_bind_filters( sock, NET_LAYER_LISTEN, &name, is_v6only( sock ), 0, op ))
++        {
++        case NET_ASKED:   return STATUS_PENDING;
++        case NET_BLOCKED: return STATUS_ACCESS_DENIED;
++        case NET_ALLOWED: break;
++        }
++    }
++
++    if (listen( get_unix_fd( sock->fd ), backlog ) < 0) return sock_get_ntstatus( errno );
++
++    sock->state = SOCK_LISTENING;
++
++    /* a listening socket can no longer be accepted into */
++    allow_fd_caching( sock->fd );
++
++    /* we may already be selecting for AFD_POLL_ACCEPT */
++    reselect_listener( sock );
++    return STATUS_SUCCESS;
++}
++
++/* ask filters about a connection, which can change where it goes */
++static enum net_verdict check_connect( struct sock *sock, union unix_sockaddr *addr, struct net_operation **op )
++{
++    const struct net_redirect_records *redirect = NULL;
++    int fd = get_unix_fd( sock->fd ), was_bound = sock->bound, has_address = 0;
++    enum net_verdict verdict;
++    union unix_sockaddr any;
++    socklen_t any_len;
++
++    free( sock->redirect );
++    sock->redirect = NULL;
++    if (!sock->process || !filtered_layers) return NET_ALLOWED;
++    if (!sock->flow && sock->type == WS_SOCK_STREAM) sock->flow = get_net_id();
++
++    any_len = get_unix_sockaddr_any( &any, sock->family );
++    if (!was_bound)
++    {
++        verdict = check_bind( sock, &any, 1, NET_CALL_IMPLICIT_BIND, op );
++        if (verdict != NET_ALLOWED) return verdict;
++        if (get_net_redirect( *op, NET_LAYER_BIND_REDIRECT )) has_address = 1;
++    }
++
++    verdict = check_sock_filters( sock, NET_LAYER_CONNECT_REDIRECT, fd, was_bound ? NULL : &any, addr, 0, op );
++    if (verdict != NET_ALLOWED) return verdict;
++    if ((redirect = get_net_redirect( *op, NET_LAYER_CONNECT_REDIRECT )))
++    {
++        const struct net_path *path = &redirect->path, *orig = &redirect->orig_path;
++
++        if (!(sock->redirect = memdup( redirect, sizeof(*redirect) + redirect->context_len ))) return NET_BLOCKED;
++        path_to_unix( path->remote, path->remote_port, path->scope, addr->addr.sa_family, addr );
++        if (!was_bound && (path->local_port != orig->local_port ||
++                           memcmp( path->local, orig->local, sizeof(path->local) )))
++        {
++            path_to_unix( path->local, path->local_port, path->scope, any.addr.sa_family, &any );
++            has_address = 1;
++        }
++    }
++
++    /* drivers use the port to recognize the connection later */
++    if (!was_bound && (has_address || is_layer_asking( NET_LAYER_CONNECT ) || is_layer_asking( NET_LAYER_FLOW )))
++    {
++        if (!bind_socket( sock, &any, any_len )) was_bound = 1;
++        else if (debug_level) fprintf( stderr, "can't bind a socket before it connects\n" );
++        clear_error();
++    }
++    return check_sock_filters( sock, NET_LAYER_CONNECT, fd, was_bound ? NULL : &any, addr, 0, op );
++}
++
++/* Connect if filters allow it.  Returns an error of the system, which is EINPROGRESS if there is no connection yet, or
++ * -1 if drivers are asked. */
++static int connect_socket( struct sock *sock, const union unix_sockaddr *addr, socklen_t len, struct net_operation **op )
++{
++    union unix_sockaddr unix_addr = *addr;
++    int ret, unix_fd = get_unix_fd( sock->fd );
++    socklen_t unix_len = len;
++
++    switch (check_connect( sock, &unix_addr, op ))
++    {
++    case NET_ASKED:   return -1;
++    case NET_BLOCKED: return EACCES;
++    case NET_ALLOWED: break;
++    }
++
++    ret = connect( unix_fd, &unix_addr.addr, unix_len );
++    if (ret < 0 && errno == ECONNABORTED)
++    {
++        /* On Linux with nonblocking socket if the previous connect() failed for any reason (including
++         * timeout), next connect will fail. If the error code was queried by getsockopt( SO_ERROR )
++         * the error code returned now is ECONNABORTED (otherwise that is the actual connect() failure
++         * error code). If we got here after previous connect attempt on the socket that means
++         * we already queried SO_ERROR in sock_error(), so retrying on ECONNABORTED only is
++         * sufficient. */
++        ret = connect( unix_fd, &unix_addr.addr, unix_len );
++    }
++
++    if (ret < 0 && errno == EACCES && sock->state == SOCK_CONNECTIONLESS && unix_addr.addr.sa_family == AF_INET)
++    {
++        int broadcast, saved_errno;
++        socklen_t opt_len = sizeof(broadcast);
++
++        broadcast = 1;
++        getsockopt( unix_fd, SOL_SOCKET, SO_BROADCAST, &broadcast, &opt_len );
++        if (!broadcast)
++        {
++            broadcast = 1;
++            setsockopt( unix_fd, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast) );
++            ret = connect( unix_fd, &unix_addr.addr, unix_len );
++            saved_errno = errno;
++            broadcast = 0;
++            setsockopt( unix_fd, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast) );
++            errno = saved_errno;
++        }
++    }
++    if (ret < 0 && errno != EINPROGRESS) return errno;
++    ret = ret < 0 ? EINPROGRESS : 0;
++
++    /* a connected or connecting socket can no longer be accepted into */
++    allow_fd_caching( sock->fd );
++
++    unix_len = sizeof(unix_addr);
++    getsockname( unix_fd, &unix_addr.addr, &unix_len );
++    sock->addr_len = sockaddr_from_unix( &unix_addr, &sock->addr.addr, sizeof(sock->addr) );
++    sock->peer_addr_len = sockaddr_from_unix( addr, &sock->peer_addr.addr, sizeof(sock->peer_addr));
++    sock->bound = 1;
++    return ret;
++}
++
++/* May a datagram be sent?  The socket is bound if it isn't yet.  Returns STATUS_PENDING if drivers are asked. */
++static unsigned int prepare_send( struct sock *sock, const union unix_sockaddr *remote, struct net_operation **op )
++{
++    int unix_fd = get_unix_fd( sock->fd );
++    unsigned int status = STATUS_SUCCESS;
++    union unix_sockaddr unix_addr;
++    socklen_t unix_len;
++
++    if (sock->type == WS_SOCK_DGRAM && !sock->bound)
++    {
++        unix_len = get_unix_sockaddr_any( &unix_addr, sock->family );
++        switch (check_bind( sock, &unix_addr, 1, NET_CALL_IMPLICIT_BIND, op ))
++        {
++        case NET_ASKED:   return STATUS_PENDING;
++        case NET_BLOCKED: return STATUS_ACCESS_DENIED;
++        case NET_ALLOWED: break;
++        }
++        if (get_net_redirect( *op, NET_LAYER_BIND_REDIRECT )) status = bind_socket( sock, &unix_addr, unix_len );
++        else
++        {
++            if (bind( unix_fd, &unix_addr.addr, unix_len ) < 0) status = sock_get_ntstatus( errno );
++            if (getsockname( unix_fd, &unix_addr.addr, &unix_len ) >= 0)
++            {
++                sock->addr_len = sockaddr_from_unix( &unix_addr, &sock->addr.addr, sizeof(sock->addr) );
++                sock->bound = 1;
++            }
++            else if (!status) status = sock_get_ntstatus( errno );
++        }
++        if (status) return status;
++    }
++
++    if (remote) switch (check_sock_filters( sock, NET_LAYER_CONNECT, unix_fd, NULL, remote, 0, op ))
++    {
++    case NET_ASKED:   return STATUS_PENDING;
++    case NET_BLOCKED: return STATUS_ACCESS_DENIED;
++    case NET_ALLOWED: break;
++    }
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           what goes on when drivers have decided
++ */
++
++static void free_waiting_operation( void *private )
++{
++    struct net_operation *op = private;
++    struct async *async = op->async;
++    struct sock *sock = op->sock;
++
++    free_sock_operation( sock, op->type );
++    release_object( async );
++    release_object( sock );
++}
++
++/* used for what has no other request */
++static void wait_for_drivers( struct sock *sock, enum sock_op type, struct async *async )
++{
++    struct net_operation *op = sock->ops[type];
++
++    op->type  = type;
++    op->sock  = (struct sock *)grab_object( sock );
++    op->async = (struct async *)grab_object( async );
++    async_set_completion_callback( async, free_waiting_operation, op );
++    queue_async( &sock->connect_q, async );
++    set_error( STATUS_PENDING );
++}
++
++/* it can have been cancelled */
++static int is_async_pending( struct async *async )
++{
++    struct iosb *iosb = async_get_iosb( async );
++    int ret = iosb->status == STATUS_PENDING;
++
++    release_object( iosb );
++    return ret;
++}
++
++static data_size_t get_output_size( struct async *async )
++{
++    struct iosb *iosb = async_get_iosb( async );
++    data_size_t size = iosb->out_size;
++
++    release_object( iosb );
++    return size;
++}
++
++static void continue_bind( struct sock *sock, struct net_operation *op )
++{
++    union unix_sockaddr addr;
++    unsigned int status = STATUS_ACCESS_DENIED;
++    socklen_t len;
++
++    if (!(len = sockaddr_to_unix( (struct WS_sockaddr *)&op->addr, op->addr_len, &addr ))) return;
++    switch (check_bind( sock, &addr, is_v6only( sock ), 0, &op ))
++    {
++    case NET_ASKED:   return;
++    case NET_BLOCKED: break;
++    case NET_ALLOWED: status = bind_socket( sock, &addr, len ); break;
++    }
++    if (!status && get_output_size( op->async ) >= sock->addr_len)
++        async_request_complete_alloc( op->async, status, 0, sock->addr_len, &sock->addr );
++    else
++        async_terminate( op->async, status );
++}
++
++static void continue_connect( struct sock *sock, struct net_operation *op )
++{
++    union unix_sockaddr addr;
++    int ret, event;
++
++    memcpy( &addr, &op->addr, sizeof(addr) );
++    if ((ret = connect_socket( sock, &addr, op->addr_len, &sock->ops[SOCK_OP_CONNECT] )) == -1) return;
++    free_sock_operation( sock, SOCK_OP_CONNECT );
++
++    if (sock->type == WS_SOCK_DGRAM)
++    {
++        if (!sock->connect_req || sock->connect_req->iosb->status != STATUS_PENDING) return;
++        if (ret) async_terminate( sock->connect_req->async, sock_get_ntstatus( ret ) );
++        else complete_async_connect( sock );
++        return;
++    }
++    if (ret && ret != EINPROGRESS)
++    {
++        /* like an error that the system reports later */
++        sock->state = SOCK_UNCONNECTED;
++        sock->peer_addr_len = 0;
++        sock->errors[AFD_POLL_BIT_CONNECT_ERR] = ret;
++        event = sock_dispatch_asyncs( sock, POLLERR | POLLHUP, ret );
++        sock_dispatch_events( sock, SOCK_CONNECTING, event );
++        complete_async_polls( sock, event, ret );
++    }
++    sock_reselect( sock );
++}
++
++/* datagrams wait together with the others that are to be sent, but those behind them have to wait as well */
++static int is_send_held( struct sock *sock )
++{
++    struct net_operation *op;
++    struct async *async;
++    int ret = 0;
++
++    if (list_empty( &sock->send_ops ) || !(async = find_pending_async( &sock->write_q ))) return 0;
++    LIST_FOR_EACH_ENTRY( op, &sock->send_ops, struct net_operation, entry ) if (op->async == async) ret = 1;
++    release_object( async );
++    return ret;
++}
++
++static void free_send_operation( struct net_operation *op )
++{
++    if (op->request) ((struct send_req *)op->request)->op = NULL;
++    list_remove( &op->entry );
++    free_net_operation( op );
++}
++
++static void continue_send( struct sock *sock, struct net_operation *op )
++{
++    const union unix_sockaddr *remote = op->addr_len ? (union unix_sockaddr *)&op->addr : NULL;
++    unsigned int status = prepare_send( sock, remote, &op );
++    struct async *async = op->async;
++
++    if (status == STATUS_PENDING) return;
++    free_send_operation( op );
++    if (status && async) async_terminate( async, status );
++    sock_reselect( sock );
++}
++
++/* programs that never come back with their datagrams don't need the answers */
++static void drop_send_operations( struct sock *sock )
++{
++    struct net_operation *op, *next;
++    unsigned int count = 0;
++
++    LIST_FOR_EACH_ENTRY_SAFE_REV( op, next, &sock->send_ops, struct net_operation, entry )
++        if (!op->async && ++count > 16) free_send_operation( op );
++}
++
++/* A program that doesn't want to wait can have given up on a datagram, and comes back with it later. */
++static struct net_operation *find_send_operation( struct sock *sock, const union unix_sockaddr *remote )
++{
++    struct net_operation *op;
++
++    LIST_FOR_EACH_ENTRY( op, &sock->send_ops, struct net_operation, entry )
++        if (!op->async && !memcmp( &op->addr, remote, sizeof(*remote) )) return op;
++    return NULL;
++}
++
++/* there is an answer of a driver, or nobody left who would give one */
++void continue_net_operation( struct net_operation *op )
++{
++    struct sock *sock = (struct sock *)grab_object( op->sock );
++    unsigned int status;
++
++    if (debug_level) fprintf( stderr, "socket %p: go on with operation %d\n", sock, op->type );
++    clear_error();
++    switch (op->type)
++    {
++    case SOCK_OP_BIND:
++        if (is_async_pending( op->async )) continue_bind( sock, op );
++        break;
++    case SOCK_OP_LISTEN:
++        if (!is_async_pending( op->async )) break;
++        status = listen_socket( sock, op->param, &op );
++        if (status != STATUS_PENDING) async_terminate( op->async, status );
++        break;
++    case SOCK_OP_CONNECT:
++        continue_connect( sock, op );
++        break;
++    case SOCK_OP_ACCEPT:
++        sock_poll_event( sock->fd, POLLIN );
++        break;
++    case SOCK_OP_RECV:
++        sock_reselect( sock );
++        break;
++    case SOCK_OP_CHECK:
++        check_connection( sock );
++        break;
++    case SOCK_OP_SEND:
++        continue_send( sock, op );
++        break;
++    }
++    release_object( sock );
++}
++
++/* the connection of another socket that a driver has redirected to this one */
++static const struct net_redirect_records *get_redirect_records( struct sock *sock )
++{
++    union unix_sockaddr local, peer, other, target;
++    struct sock *client;
++
++    if (!sock->accepted || !sockaddr_to_unix( &sock->addr.addr, sock->addr_len, &local ) ||
++        !sockaddr_to_unix( &sock->peer_addr.addr, sock->peer_addr_len, &peer )) return NULL;
++    LIST_FOR_EACH_ENTRY( client, &inet_sockets, struct sock, inet_entry )
++    {
++        if (!client->redirect || client->type != sock->type || client->state == SOCK_UNCONNECTED) continue;
++        if (!sockaddr_to_unix( &client->addr.addr, client->addr_len, &other ) || !get_real_peer( client, &target )) continue;
++        /* the port has the same place for both versions of IP */
++        if (other.in.sin_port == peer.in.sin_port && target.in.sin_port == local.in.sin_port) return client->redirect;
++    }
++    return NULL;
++}
++
+ static struct accept_req *alloc_accept_req( struct sock *sock, struct sock *acceptsock, struct async *async,
+                                             const struct afd_accept_into_params *params )
+ {
+@@ -3076,6 +3798,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+     case IOCTL_AFD_LISTEN:
+     {
+         const struct afd_listen_params *params = get_req_data();
++        unsigned int status;
+ 
+         if (get_req_data_size() < sizeof(*params))
+         {
+@@ -3095,31 +3818,21 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+             return;
+         }
+ 
+-        if (is_layer_filtered( NET_LAYER_LISTEN ) && sock->process)
++        if (sock->ops[SOCK_OP_LISTEN])
+         {
+-            union unix_sockaddr name;
+-
+-            if (sockaddr_to_unix( &sock->addr.addr, sock->addr_len, &name ) &&
+-                !check_bind_filters( sock, NET_LAYER_LISTEN, &name, is_v6only( sock ), 0 ))
+-            {
+-                set_error( STATUS_ACCESS_DENIED );
+-                return;
+-            }
++            set_error( STATUS_INVALID_PARAMETER );
++            return;
+         }
+ 
+-        if (listen( unix_fd, params->backlog ) < 0)
++        status = listen_socket( sock, params->backlog, &sock->ops[SOCK_OP_LISTEN] );
++        if (status == STATUS_PENDING)
+         {
+-            set_error( sock_get_ntstatus( errno ) );
++            sock->ops[SOCK_OP_LISTEN]->param = params->backlog;
++            wait_for_drivers( sock, SOCK_OP_LISTEN, async );
+             return;
+         }
+-
+-        sock->state = SOCK_LISTENING;
+-
+-        /* a listening socket can no longer be accepted into */
+-        allow_fd_caching( sock->fd );
+-
+-        /* we may already be selecting for AFD_POLL_ACCEPT */
+-        reselect_listener( sock );
++        free_sock_operation( sock, SOCK_OP_LISTEN );
++        if (status) set_error( status );
+         return;
+     }
+ 
+@@ -3127,7 +3840,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+     {
+         const struct afd_connect_params *params = get_req_data();
+         const struct WS_sockaddr *addr;
+-        union unix_sockaddr unix_addr, peer_addr;
++        union unix_sockaddr unix_addr;
+         struct connect_req *req;
+         socklen_t unix_len;
+         int send_len, ret;
+@@ -3233,71 +3946,29 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+         if (unix_addr.addr.sa_family == AF_INET && !memcmp( &unix_addr.in.sin_addr, magic_loopback_addr, 4 ))
+             unix_addr.in.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+ 
+-        if (sock->process && !sock->bound && is_layer_filtered( NET_LAYER_BIND ))
+-        {
+-            union unix_sockaddr any;
+-
+-            get_unix_sockaddr_any( &any, sock->family );
+-            if (!check_sock_filters( sock, NET_LAYER_BIND, unix_fd, &any, NULL, NET_CALL_IMPLICIT_BIND ))
+-            {
+-                set_error( STATUS_ACCESS_DENIED );
+-                return;
+-            }
+-        }
+-        if (!check_sock_filters( sock, NET_LAYER_CONNECT, unix_fd, NULL, &unix_addr, 0 ))
++        ret = connect_socket( sock, &unix_addr, unix_len, &sock->ops[SOCK_OP_CONNECT] );
++        if (ret == -1)
+         {
+-            set_error( STATUS_ACCESS_DENIED );
+-            return;
+-        }
++            struct net_operation *op = sock->ops[SOCK_OP_CONNECT];
+ 
+-        memcpy( &peer_addr, &unix_addr, sizeof(unix_addr) );
+-        ret = connect( unix_fd, &unix_addr.addr, unix_len );
+-        if (ret < 0 && errno == ECONNABORTED)
+-        {
+-            /* On Linux with nonblocking socket if the previous connect() failed for any reason (including
+-             * timeout), next connect will fail. If the error code was queried by getsockopt( SO_ERROR )
+-             * the error code returned now is ECONNABORTED (otherwise that is the actual connect() failure
+-             * error code). If we got here after previous connect attempt on the socket that means
+-             * we already queried SO_ERROR in sock_error(), so retrying on ECONNABORTED only is
+-             * sufficient. */
+-            ret = connect( unix_fd, &unix_addr.addr, unix_len );
++            op->type = SOCK_OP_CONNECT;
++            op->addr_len = unix_len;
++            memcpy( &op->addr, &unix_addr, sizeof(unix_addr) );
++            if (sock->type != WS_SOCK_DGRAM)
++                sock->peer_addr_len = sockaddr_from_unix( &unix_addr, &sock->peer_addr.addr, sizeof(sock->peer_addr) );
+         }
+-
+-        if (ret < 0 && errno == EACCES && sock->state == SOCK_CONNECTIONLESS && unix_addr.addr.sa_family == AF_INET)
++        else
+         {
+-            int broadcast, saved_errno;
+-            socklen_t len = sizeof(broadcast);
+-
+-            broadcast = 1;
+-            getsockopt( unix_fd, SOL_SOCKET, SO_BROADCAST, &broadcast, &len );
+-            if (!broadcast)
++            free_sock_operation( sock, SOCK_OP_CONNECT );
++            if (ret && ret != EINPROGRESS)
+             {
+-                broadcast = 1;
+-                setsockopt( unix_fd, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast) );
+-                ret = connect( unix_fd, &unix_addr.addr, unix_len );
+-                saved_errno = errno;
+-                broadcast = 0;
+-                setsockopt( unix_fd, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast) );
+-                errno = saved_errno;
++                set_error( sock_get_ntstatus( ret ) );
++                return;
+             }
+         }
+ 
+-        if (ret < 0 && errno != EINPROGRESS)
+-        {
+-            set_error( sock_get_ntstatus( errno ) );
+-            return;
+-        }
+-
+-        /* a connected or connecting socket can no longer be accepted into */
+-        allow_fd_caching( sock->fd );
+-
+-        unix_len = sizeof(unix_addr);
+-        getsockname( unix_fd, &unix_addr.addr, &unix_len );
+-        sock->addr_len = sockaddr_from_unix( &unix_addr, &sock->addr.addr, sizeof(sock->addr) );
+-        sock->peer_addr_len = sockaddr_from_unix( &peer_addr, &sock->peer_addr.addr, sizeof(sock->peer_addr));
+-
+ connected:
+-        sock->bound = 1;
++        if (ret != -1) sock->bound = 1;
+ 
+         /* if the application waits for events, report the connection like all others */
+         if (!ret && !(sock->family == WS_AF_UNIX && sock->mask))
+@@ -3307,6 +3978,7 @@ connected:
+                 sock->state = SOCK_CONNECTED;
+                 sock->connect_time = current_time;
+                 reset_tcp_user_timeout( unix_fd );
++                report_connection( sock );
+             }
+ 
+             if (!send_len) return;
+@@ -3315,7 +3987,7 @@ connected:
+         if (sock->type != WS_SOCK_DGRAM)
+             sock->state = SOCK_CONNECTING;
+ 
+-        if (params->synchronous && sock->nonblocking)
++        if (params->synchronous && sock->nonblocking && sock->type != WS_SOCK_DGRAM)
+         {
+             sock_reselect( sock );
+             set_error( STATUS_DEVICE_NOT_READY );
+@@ -3536,10 +4208,10 @@ connected:
+     case IOCTL_AFD_BIND:
+     {
+         const struct afd_bind_params *params = get_req_data();
+-        union unix_sockaddr unix_addr, bind_addr;
++        union unix_sockaddr unix_addr;
++        unsigned int status;
+         data_size_t in_size;
+         socklen_t unix_len;
+-        int v6only = 1;
+ 
+         /* the ioctl is METHOD_NEITHER, so ntdll gives us the output buffer as
+          * input */
+@@ -3601,25 +4273,6 @@ connected:
+             set_error( STATUS_INVALID_ADDRESS );
+             return;
+         }
+-        bind_addr = unix_addr;
+-
+-        if (unix_addr.addr.sa_family == AF_INET)
+-        {
+-            if (!memcmp( &unix_addr.in.sin_addr, magic_loopback_addr, 4 )
+-                    || bind_to_interface( sock, &unix_addr.in ))
+-                bind_addr.in.sin_addr.s_addr = htonl( INADDR_ANY );
+-        }
+-        else if (unix_addr.addr.sa_family == AF_INET6)
+-        {
+-#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+-            /* Windows allows specifying zero to use the default scope. Linux
+-             * interprets it as an interface index and requires that it be
+-             * nonzero. */
+-            if (!unix_addr.in6.sin6_scope_id)
+-                bind_addr.in6.sin6_scope_id = get_ipv6_interface_index( &unix_addr.in6.sin6_addr );
+-#endif
+-        }
+-
+         set_async_pending( async );
+ 
+         if (sock->family == WS_AF_UNIX)
+@@ -3627,81 +4280,28 @@ connected:
+             set_error( STATUS_INVALID_ADDRESS );
+             return;
+         }
+-
+-        v6only = is_v6only( sock );
+-
+-        if (!check_bind_filters( sock, NET_LAYER_BIND, &unix_addr, v6only, 0 ))
++        if (sock->ops[SOCK_OP_BIND])
+         {
+-            set_error( STATUS_ACCESS_DENIED );
++            set_error( STATUS_ADDRESS_ALREADY_ASSOCIATED );
+             return;
+         }
+ 
+-        if (check_addr_usage( sock, &bind_addr, v6only ))
+-            return;
+-
+-#ifdef HAS_BLUETOOTH
+-        if (unix_addr.rfcomm.rc_family == AF_BLUETOOTH
+-            && !(unix_addr.rfcomm.rc_channel >= 1 && unix_addr.rfcomm.rc_channel <= 30))
++        switch (check_bind( sock, &unix_addr, is_v6only( sock ), 0, &sock->ops[SOCK_OP_BIND] ))
+         {
+-            int i;
+-            if (unix_addr.rfcomm.rc_channel != UINT8_MAX)
+-            {
+-                set_error( sock_get_ntstatus( EADDRNOTAVAIL ) );
+-                return;
+-            }
+-            /* If the RFCOMM channel was set to BT_PORT_ANY, we need to find an available RFCOMM
+-             *  channel. The Linux kernel has a similar mechanism, but the channel is only assigned
+-             *  on listen(), which we cannot call yet. The other, albeit hacky/race-y way to find an available
+-             *  channel is to loop through all valid channel values (1 to 30) until bind() succeeds.
+-             */
+-            for (i = 1; i <= 30; i++)
+-            {
+-                bind_addr.rfcomm.rc_channel = i;
+-                if (!bind( unix_fd, &bind_addr.addr, unix_len ))
+-                    break;
+-                if (errno != EADDRINUSE)
+-                {
+-                    set_error( sock_get_ntstatus( errno ) );
+-                    return;
+-                }
+-            }
+-            if (i > 30)
+-            {
+-                set_error( sock_get_ntstatus( EADDRINUSE ) );
+-                return;
+-            }
+-        }
+-        else
+-#endif
+-        /* Quake (and similar family) fails if we can't bind to an IPX address. This often
+-         * doesn't work on Linux, so just fake success. */
+-        if (unix_addr.addr.sa_family == AF_IPX)
+-            fprintf( stderr, "wine: HACK: Faking AF_IPX bind success.\n" );
+-        else if (bind( unix_fd, &bind_addr.addr, unix_len ) < 0)
+-        {
+-            if (errno == EADDRINUSE && sock->reuseaddr)
+-                errno = EACCES;
+-
+-            set_error( sock_get_ntstatus( errno ) );
++        case NET_ASKED:
++            memcpy( &sock->ops[SOCK_OP_BIND]->addr, &params->addr, min( in_size - sizeof(int), sizeof(sock->ops[0]->addr) ));
++            sock->ops[SOCK_OP_BIND]->addr_len = in_size - sizeof(int);
++            wait_for_drivers( sock, SOCK_OP_BIND, async );
+             return;
++        case NET_BLOCKED:
++            set_error( STATUS_ACCESS_DENIED );
++            break;
++        case NET_ALLOWED:
++            if ((status = bind_socket( sock, &unix_addr, unix_len ))) set_error( status );
++            else if (get_reply_max_size() >= sock->addr_len) set_reply_data( &sock->addr, sock->addr_len );
++            break;
+         }
+-
+-        sock->bound = 1;
+-
+-        unix_len = sizeof(bind_addr);
+-        if (!getsockname( unix_fd, &bind_addr.addr, &unix_len ))
+-        {
+-            /* store the interface or magic loopback address instead of the
+-             * actual unix address */
+-            if (bind_addr.addr.sa_family == AF_INET)
+-                bind_addr.in.sin_addr = unix_addr.in.sin_addr;
+-            sock->addr_len = sockaddr_from_unix( &bind_addr, &sock->addr.addr, sizeof(sock->addr) );
+-        }
+-
+-        update_addr_usage( sock, &bind_addr, v6only );
+-
+-        if (get_reply_max_size() >= sock->addr_len)
+-            set_reply_data( &sock->addr, sock->addr_len );
++        free_sock_operation( sock, SOCK_OP_BIND );
+         return;
+     }
+ 
+@@ -3756,6 +4356,49 @@ connected:
+         set_reply_data( &sock->peer_addr, sock->peer_addr_len );
+         return;
+ 
++    case IOCTL_AFD_WINE_GET_REDIRECT_RECORDS:
++    case IOCTL_AFD_WINE_GET_REDIRECT_CONTEXT:
++    {
++        const struct net_redirect_records *records = get_redirect_records( sock );
++        const void *data = records;
++        data_size_t size;
++
++        if (!records)
++        {
++            set_error( STATUS_NOT_FOUND );
++            return;
++        }
++        size = sizeof(*records) + records->context_len;
++        if (code == IOCTL_AFD_WINE_GET_REDIRECT_CONTEXT)
++        {
++            data = records + 1;
++            size = records->context_len;
++        }
++        if (get_reply_max_size() < size)
++        {
++            set_error( STATUS_BUFFER_TOO_SMALL );
++            return;
++        }
++        set_reply_data( data, size );
++        return;
++    }
++
++    case IOCTL_AFD_WINE_SET_REDIRECT_RECORDS:
++    {
++        const struct net_redirect_records *records = get_req_data();
++
++        if (get_req_data_size() < sizeof(*records) ||
++            get_req_data_size() - sizeof(*records) != records->context_len || sock->state == SOCK_CONNECTED)
++        {
++            set_error( STATUS_INVALID_PARAMETER );
++            return;
++        }
++        if (!(records = memdup( records, get_req_data_size() ))) return;
++        free( sock->records );
++        sock->records = (struct net_redirect_records *)records;
++        return;
++    }
++
+     case IOCTL_AFD_WINE_GET_UNIX_PEER_PID:
+     {
+         unsigned int pid = sock->peer_pid;
+@@ -4717,6 +5360,13 @@ static void send_socket_completion_callback( void *private )
+     struct iosb *iosb = send_req->iosb;
+     struct sock *sock = send_req->sock;
+ 
++    if (send_req->op)
++    {
++        send_req->op->async = NULL;
++        send_req->op->request = NULL;
++        drop_send_operations( sock );
++    }
++
+     if (iosb->status != STATUS_SUCCESS)
+     {
+         /* send() calls only clear and reselect events if unsuccessful. */
+@@ -4735,47 +5385,26 @@ DECL_HANDLER(send_socket)
+     struct sock *sock = (struct sock *)get_handle_obj( current->process, req->async.handle, 0, &sock_ops );
+     unsigned int status = STATUS_PENDING;
+     timeout_t timeout = 0;
++    unsigned int filter_status = STATUS_SUCCESS, timeout_status = STATUS_IO_TIMEOUT;
++    struct net_operation *op = NULL;
+     struct async *async;
+     struct fd *fd;
+-    int bind_errno = 0;
+     BOOL force_async = req->flags & SERVER_SOCKET_IO_FORCE_ASYNC;
+ 
+     if (!sock) return;
+     fd = sock->fd;
+ 
+-    if (sock->type == WS_SOCK_DGRAM && !sock->bound)
+-    {
+-        union unix_sockaddr unix_addr;
+-        socklen_t unix_len;
+-        int unix_fd = get_unix_fd( fd );
+-
+-        unix_len = get_unix_sockaddr_any( &unix_addr, sock->family );
+-        if (!check_sock_filters( sock, NET_LAYER_BIND, unix_fd, &unix_addr, NULL, NET_CALL_IMPLICIT_BIND ))
+-        {
+-            set_error( STATUS_ACCESS_DENIED );
+-            release_object( sock );
+-            return;
+-        }
+-        if (bind( unix_fd, &unix_addr.addr, unix_len ) < 0)
+-            bind_errno = errno;
+-
+-        if (getsockname( unix_fd, &unix_addr.addr, &unix_len ) >= 0)
+-        {
+-            sock->addr_len = sockaddr_from_unix( &unix_addr, &sock->addr.addr, sizeof(sock->addr) );
+-            sock->bound = 1;
+-        }
+-        else if (!bind_errno) bind_errno = errno;
+-    }
+-
+-    if (filtered_layers && sock->process && sock->type != WS_SOCK_STREAM)
++    if (sock->type != WS_SOCK_STREAM && ((filtered_layers && sock->process) || !sock->bound))
+     {
+         const struct WS_sockaddr *addr = get_req_data();
+         data_size_t addr_len = get_req_data_size();
++        int is_filtered = filtered_layers && sock->process;
+         union unix_sockaddr remote;
+ 
++        memset( &remote, 0, sizeof(remote) );
+         if (!addr_len)
+         {
+-            if (req->flags & SERVER_SOCKET_IO_ADDRESS)
++            if (is_filtered && (req->flags & SERVER_SOCKET_IO_ADDRESS))
+             {
+                 set_error( STATUS_RETRY );
+                 release_object( sock );
+@@ -4784,15 +5413,39 @@ DECL_HANDLER(send_socket)
+             addr = &sock->peer_addr.addr;
+             addr_len = sock->peer_addr_len;
+         }
+-        if (addr_len && sockaddr_to_unix( addr, addr_len, &remote ) &&
+-            !check_sock_filters( sock, NET_LAYER_CONNECT, get_unix_fd( fd ), NULL, &remote, 0 ))
+-            bind_errno = EACCES;
++        if (is_filtered && addr_len) addr_len = sockaddr_to_unix( addr, addr_len, &remote );
++        else addr_len = 0;
++
++        op = find_send_operation( sock, &remote );
++        filter_status = prepare_send( sock, addr_len ? &remote : NULL, &op );
++        if (filter_status == STATUS_PENDING && !op->type)
++        {
++            op->type = SOCK_OP_SEND;
++            op->addr_len = addr_len;
++            memcpy( &op->addr, &remote, sizeof(remote) );
++            list_add_tail( &sock->send_ops, &op->entry );
++        }
++        else if (filter_status != STATUS_PENDING && op)
++        {
++            if (op->type) free_send_operation( op );
++            else free_net_operation( op );
++            op = NULL;
++        }
+     }
+ 
+     if (!force_async && !sock->nonblocking && is_fd_overlapped( fd ))
+         timeout = (timeout_t)sock->sndtimeo * -10000;
+ 
+-    if (bind_errno) status = sock_get_ntstatus( bind_errno );
++    if (op)
++    {
++        /* a program that doesn't want to wait gets a little time nevertheless, as this is news for it */
++        if (!force_async && sock->nonblocking)
++        {
++            timeout = -TICKS_PER_SEC / 5;
++            timeout_status = STATUS_DEVICE_NOT_READY;
++        }
++    }
++    else if (filter_status) status = filter_status;
+     else if (sock->wr_shutdown) status = STATUS_PIPE_DISCONNECTED;
+     else if (!async_queue_has_waiting_asyncs( &sock->write_q ) && !sock->blocked)
+     {
+@@ -4825,7 +5478,7 @@ DECL_HANDLER(send_socket)
+         }
+     }
+ 
+-    if (status == STATUS_PENDING && !force_async && sock->nonblocking)
++    if (status == STATUS_PENDING && !op && !force_async && sock->nonblocking)
+         status = STATUS_DEVICE_NOT_READY;
+ 
+     if ((async = create_request_async( fd, get_fd_comp_flags( fd ), &req->async,
+@@ -4838,6 +5491,12 @@ DECL_HANDLER(send_socket)
+         {
+             send_req->iosb = (struct iosb *)grab_object( iosb );
+             send_req->sock = (struct sock *)grab_object( sock );
++            send_req->op   = op;
++            if (op)
++            {
++                op->async   = async;
++                op->request = send_req;
++            }
+             async_set_completion_callback( async, send_socket_completion_callback, send_req );
+         }
+         else if (status == STATUS_PENDING || status == STATUS_DEVICE_NOT_READY)
+@@ -4848,7 +5507,7 @@ DECL_HANDLER(send_socket)
+         set_error( status );
+ 
+         if (timeout)
+-            async_set_timeout( async, timeout, STATUS_IO_TIMEOUT );
++            async_set_timeout( async, timeout, timeout_status );
+ 
+         if (status == STATUS_PENDING || status == STATUS_ALERTED)
+         {
+diff --git a/server/wfp.c b/server/wfp.c
+index 00ee12ad..20e8cd95 100644
+--- a/server/wfp.c
++++ b/server/wfp.c
+@@ -23,6 +23,10 @@
+  * Windows program does one of these.  Datagrams count as connections: the first one to or from an address is
+  * asked about, and what belongs together is remembered for a minute.
+  *
++ * A filter can leave the decision to a driver.  Its process says which functions (callouts) it has, and gets a
++ * question for each time that one of them has to be called.  The operation of the socket waits for the answer, and is
++ * checked again from the start when it is there, together with the answers that there are already.
++ *
+  * This is for programs that expect their filters to work, and no protection from programs that want to avoid them:
+  * nothing keeps a Windows program from using system calls of Unix.
+  */
+@@ -86,13 +90,15 @@ enum address_type  /* NL_ADDRESS_TYPE */
+ };
+ 
+ unsigned int filtered_layers = 0;
++unsigned int asking_layers = 0;
+ 
+ static struct net_filter *filters;
+ static const struct net_filter *layer_filters[NET_LAYER_COUNT + 1];  /* where those of a layer start */
+ static unsigned int filters_version;   /* changes with them */
+ static struct process *filter_process; /* that gave them to us */
+ 
+-#define MAX_EVENT_SIZE (256 * 1024)
++#define MAX_EVENT_SIZE     (256 * 1024)
++#define MAX_QUESTIONS_SIZE (4 * 1024 * 1024)  /* of those that need no answer */
+ 
+ struct pending_event
+ {
+@@ -105,6 +111,41 @@ static data_size_t events_size;
+ static unsigned int events_lost;
+ static struct event *events_event;
+ 
++/* what a driver is asked */
++struct pending_question
++{
++    struct list         entry;
++    struct net_question data;
++};
++
++/* what it has answered */
++struct net_answer
++{
++    struct list                  entry;
++    unsigned __int64             filter;
++    int                          layer;
++    int                          type;      /* enum net_answer_type */
++    int                          final;
++    struct net_redirect_records *records;
++};
++
++typedef unsigned char callout_key[16];
++
++/* a process with drivers */
++struct net_driver
++{
++    struct list     entry;
++    struct process *process;
++    struct event   *event;
++    callout_key    *callouts;
++    unsigned int    count;
++    struct list     questions;  /* that it hasn't fetched yet */
++    data_size_t     size;       /* of them */
++};
++
++static struct list net_drivers = LIST_INIT( net_drivers );
++static struct list asked_operations = LIST_INIT( asked_operations );
++
+ struct address
+ {
+     unsigned char  ip[16];     /* the last 4 bytes for IPv4 */
+@@ -418,6 +459,9 @@ static void get_field( struct net_request *request, unsigned char field, unsigne
+     case NET_FIELD_FLAGS:
+         number = get_flags( request );
+         break;
++    case NET_FIELD_DIRECTION:
++        number = request->call->incoming;
++        break;
+     }
+     memset( value, 0, 12 );
+     value[12] = number >> 24;
+@@ -514,33 +558,240 @@ static void report_event( struct net_request *request, const struct net_filter *
+     set_event( events_event );
+ }
+ 
++/***********************************************************************
++ *           questions for drivers
++ */
++
++unsigned __int64 get_net_id(void)
++{
++    static unsigned __int64 last_id;
++
++    return ++last_id;
++}
++
++static struct net_driver *find_net_driver( const unsigned char *callout )
++{
++    struct net_driver *driver;
++    unsigned int i;
++
++    LIST_FOR_EACH_ENTRY( driver, &net_drivers, struct net_driver, entry )
++        for (i = 0; i < driver->count; i++)
++            if (!memcmp( driver->callouts[i], callout, sizeof(callout_key) )) return driver;
++    return NULL;
++}
++
++/* returns NULL if there are too many already */
++static struct pending_question *add_question( struct net_driver *driver, data_size_t extra, int needs_answer )
++{
++    data_size_t size = (sizeof(struct net_question) + extra + 7) & ~7;
++    struct pending_question *question;
++
++    if (!needs_answer && driver->size + size > MAX_QUESTIONS_SIZE) return NULL;
++    if (!(question = malloc( offsetof( struct pending_question, data ) + size ))) return NULL;
++    memset( &question->data, 0, size );
++    question->data.size = size;
++    list_add_tail( &driver->questions, &question->entry );
++    driver->size += size;
++    set_event( driver->event );
++    return question;
++}
++
++static void remove_question( struct net_driver *driver, struct pending_question *question )
++{
++    list_remove( &question->entry );
++    driver->size -= question->data.size;
++    free( question );
++}
++
++static void set_path( struct net_path *path, const struct net_request *request )
++{
++    memcpy( path->local, request->local.ip, sizeof(path->local) );
++    memcpy( path->remote, request->remote.ip, sizeof(path->remote) );
++    path->local_port  = request->local.port;
++    path->remote_port = request->remote.port;
++    path->scope       = request->remote.scope ? request->remote.scope : request->local.scope;
++}
++
++/* returns its number, or 0 if that isn't possible */
++static unsigned __int64 ask_driver( struct net_driver *driver, struct net_request *request,
++                                    const struct net_filter *filter, int final, const struct net_operation *op )
++{
++    const struct net_call *call = request->call;
++    const struct process *process = call->process;
++    data_size_t app_len = process->image ? process->imagelen : 0;
++    const struct net_redirect_records *redirect = call->redirect;
++    struct pending_question *question;
++    struct net_question *data;
++    char *ptr;
++
++    if (!(question = add_question( driver, app_len + call->records_len, op != NULL ))) return 0;
++    data = &question->data;
++    get_route( request );
++    if (op) data->id = get_net_id();
++    data->filter      = filter->id;
++    data->flow        = call->flow || !op ? call->flow : op->flow;
++    data->endpoint    = call->endpoint || !op ? call->endpoint : op->endpoint;
++    data->parent      = call->parent;
++    data->pid         = process->id;
++    data->flags       = get_flags( request );
++    data->if_index    = request->interface;
++    if (request->interface) data->if_type = get_interface_type( request->interface );
++    data->layer       = filter->layer;
++    data->proto       = call->proto;
++    data->local_type  = get_address_type( request, &request->local );
++    data->remote_type = request->remote_type;
++    if (final) data->what |= NET_QUESTION_FINAL;
++    if (call->incoming) data->what |= NET_QUESTION_INCOMING;
++    set_path( &data->path, request );
++    if (redirect)
++    {
++        int is_changing = call->layer == NET_LAYER_BIND_REDIRECT || call->layer == NET_LAYER_CONNECT_REDIRECT;
++
++        data->what |= NET_QUESTION_REDIRECTED;
++        data->other_path = is_changing ? redirect->path : redirect->orig_path;
++        data->modifier = redirect->filter;
++        data->redirect_handle = redirect->handle;
++        data->target_pid = redirect->target_pid;
++    }
++    data->app_len     = app_len;
++    data->records_len = call->records_len;
++    ptr = (char *)(data + 1);
++    if (app_len) memcpy( ptr, process->image, app_len );
++    if (call->records_len) memcpy( ptr + app_len, call->records, call->records_len );
++    if (debug_level)
++        fprintf( stderr, "layer %d: driver %04x is asked about filter %x%08x\n", filter->layer, driver->process->id,
++                 (unsigned int)(filter->id >> 32), (unsigned int)filter->id );
++    return op ? data->id : 1;
++}
++
++static struct net_answer *find_answer( const struct net_operation *op, unsigned __int64 filter )
++{
++    struct net_answer *answer;
++
++    if (op) LIST_FOR_EACH_ENTRY( answer, &op->answers, struct net_answer, entry )
++        if (answer->filter == filter) return answer;
++    return NULL;
++}
++
++static void free_answers( struct net_operation *op, int layer, const struct net_answer *keep )
++{
++    struct net_answer *answer, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( answer, next, &op->answers, struct net_answer, entry )
++    {
++        if (answer == keep || (layer != -1 && answer->layer != layer)) continue;
++        /* a callout that has already changed the path isn't asked again, or this could go on forever */
++        if (keep && answer->records) continue;
++        list_remove( &answer->entry );
++        free( answer->records );
++        free( answer );
++    }
++}
++
++/* what drivers have made of the path in one of the layers for that */
++const struct net_redirect_records *get_net_redirect( const struct net_operation *op, int layer )
++{
++    const struct net_answer *answer;
++
++    if (op) LIST_FOR_EACH_ENTRY_REV( answer, &op->answers, struct net_answer, entry )
++        if (answer->layer == layer && answer->records) return answer->records;
++    return NULL;
++}
++
++static struct net_operation *alloc_operation(void)
++{
++    struct net_operation *op = calloc( 1, sizeof(*op) );
++
++    if (!op) return NULL;
++    list_init( &op->answers );
++    op->again    = -1;
++    op->flow     = get_net_id();
++    op->endpoint = get_net_id();
++    return op;
++}
++
++/* the driver need not answer any more */
++static void stop_waiting( struct net_operation *op )
++{
++    struct pending_question *question;
++
++    if (!op->driver) return;
++    LIST_FOR_EACH_ENTRY( question, &op->driver->questions, struct pending_question, entry )
++    {
++        if (question->data.id != op->question) continue;
++        remove_question( op->driver, question );
++        break;
++    }
++    op->driver = NULL;
++    list_remove( &op->asked_entry );
++}
++
++void free_net_operation( struct net_operation *op )
++{
++    if (!op) return;
++    stop_waiting( op );
++    free_answers( op, -1, NULL );
++    free( op );
++}
++
+ /* Decide about something.  In every sublayer the first filter that matches counts, and all of them have to agree
+- * unless one with more weight has the last word. */
+-static int check_request( struct net_request *request )
++ * unless one with more weight has the last word.  Drivers are asked even then. */
++static enum net_verdict check_request( struct net_request *request, struct net_operation **op )
+ {
+     const struct net_filter *filter, *end;
+-    int layer = request->call->layer + request->is_v6, decided = 0;
++    int layer = request->call->layer + request->is_v6, decided = 0, final = 0;
++    struct net_answer *answer;
++    struct net_driver *driver;
+ 
+-    if (!(filtered_layers & (1 << layer))) return 1;
++    if (!(filtered_layers & (1 << layer))) return NET_ALLOWED;
+ 
+     end = layer_filters[layer + 1];
+     for (filter = layer_filters[layer]; filter < end;
+          filter = (const struct net_filter *)((const char *)filter + filter->size))
+     {
++        int block = filter->flags & NET_FILTER_BLOCK, clear = filter->flags & NET_FILTER_FINAL;
++
+         if (filter->flags & NET_FILTER_SUBLAYER) decided = 0;
+-        if (decided || !match_filter( request, filter )) continue;
+-        if (filter->flags & NET_FILTER_BLOCK)
++        if (decided || (final && !(filter->flags & NET_FILTER_CALLOUT)) || !match_filter( request, filter )) continue;
++        if (filter->flags & NET_FILTER_CALLOUT)
++        {
++            driver = find_net_driver( filter->callout );
++            if (!(answer = find_answer( op ? *op : NULL, filter->id )))
++            {
++                if (driver && !op) ask_driver( driver, request, filter, final, NULL );
++                else if (driver)
++                {
++                    if (!*op && !(*op = alloc_operation())) return NET_BLOCKED;
++                    if (!((*op)->question = ask_driver( driver, request, filter, final, *op ))) return NET_BLOCKED;
++                    (*op)->filter = filter->id;
++                    (*op)->layer  = request->call->layer;
++                    (*op)->driver = driver;
++                    list_add_tail( &asked_operations, &(*op)->asked_entry );
++                    return NET_ASKED;
++                }
++                if (driver || final || (filter->flags & NET_FILTER_INSPECT)) continue;
++                clear = 0;
++            }
++            else
++            {
++                if (answer->type == NET_ANSWER_CONTINUE || (filter->flags & NET_FILTER_INSPECT)) continue;
++                block = answer->type == NET_ANSWER_BLOCK;
++                clear = answer->final;
++            }
++        }
++        if (block)
+         {
++            if (!op) continue;   /* it has already happened */
+             if (debug_level)
+                 fprintf( stderr, "layer %d: blocked by filter %x%08x\n", layer,
+                          (unsigned int)(filter->id >> 32), (unsigned int)filter->id );
+             report_event( request, filter );
+-            return 0;
++            return NET_BLOCKED;
+         }
+-        if (filter->flags & NET_FILTER_FINAL) break;
++        if (clear) final = 1;
+         decided = 1;
+     }
+-    return 1;
++    return NET_ALLOWED;
+ }
+ 
+ static int init_request( struct net_request *request, const struct net_call *call )
+@@ -554,12 +805,38 @@ static int init_request( struct net_request *request, const struct net_call *cal
+     return (request->is_v6 = get_address( call->remote, &request->remote )) != -1;
+ }
+ 
+-/* may a socket do something? */
+-int check_net_filters( const struct net_call *call )
++/* May a socket do something?  The operation is made if a driver has to be asked. */
++enum net_verdict check_net_filters( const struct net_call *call, struct net_operation **op )
+ {
++    struct net_call again = *call;
+     struct net_request request;
+ 
+-    return !init_request( &request, call ) || check_request( &request );
++    if (is_operation_waiting( *op )) return NET_ASKED;
++    if (*op && (*op)->again == call->layer) again.flags |= NET_CALL_REAUTHORIZE;
++    if (!init_request( &request, &again )) return NET_ALLOWED;
++    return check_request( &request, op );
++}
++
++/* tell drivers about something that nobody can prevent */
++void report_net_call( const struct net_call *call )
++{
++    struct net_request request;
++
++    if (is_layer_filtered( call->layer ) && init_request( &request, call )) check_request( &request, NULL );
++}
++
++/* the drivers that have seen it may want to clean up */
++void end_net_flow( unsigned __int64 flow )
++{
++    struct pending_question *question;
++    struct net_driver *driver;
++
++    if (flow) LIST_FOR_EACH_ENTRY( driver, &net_drivers, struct net_driver, entry )
++    {
++        if (!(question = add_question( driver, 0, 1 ))) continue;
++        question->data.flow = flow;
++        question->data.what = NET_QUESTION_FLOW_CLOSED;
++    }
+ }
+ 
+ /***********************************************************************
+@@ -576,6 +853,7 @@ struct net_flow
+     unsigned char  is_v6;
+     unsigned char  layer;      /* that permitted it */
+     unsigned int   version;    /* of the filters that did, 0 if it is free */
++    unsigned __int64 id;       /* for drivers */
+     timeout_t      last_use;
+ };
+ 
+@@ -634,16 +912,30 @@ static struct net_flow *add_flow( struct net_flows **flows, const struct address
+         set = oldest = get_flow_set( *flows, remote );
+         for (i = 0; i < FLOW_WAYS; i++)
+         {
+-            if (is_flow_free( &set[i] )) return &set[i];
++            if (is_flow_free( &set[i] ))
++            {
++                end_net_flow( set[i].id );
++                set[i].id = 0;
++                return &set[i];
++            }
+             if (set[i].last_use < oldest->last_use) oldest = &set[i];
+         }
+-        if ((*flows)->sets == MAX_FLOW_SETS || !(bigger = alloc_flows( (*flows)->sets * 4 ))) return oldest;
++        if ((*flows)->sets == MAX_FLOW_SETS || !(bigger = alloc_flows( (*flows)->sets * 4 )))
++        {
++            end_net_flow( oldest->id );
++            oldest->id = 0;
++            return oldest;
++        }
+         for (i = 0; i < (*flows)->sets * FLOW_WAYS; i++)
+         {
+             const struct net_flow *flow = &(*flows)->flows[i];
+ 
+             /* every set has enough places for those that come from a smaller one */
+-            if (is_flow_free( flow )) continue;
++            if (is_flow_free( flow ))
++            {
++                end_net_flow( flow->id );
++                continue;
++            }
+             for (set = get_flow_set( bigger, &flow->remote ); !is_flow_free( set ); set++) /* nothing */;
+             *set = *flow;
+         }
+@@ -653,49 +945,72 @@ static struct net_flow *add_flow( struct net_flows **flows, const struct address
+ }
+ 
+ /* May a datagram be sent or received?  Who started it matters, answers are always welcome. */
+-int check_net_flow( struct net_flows **flows, const struct net_call *call )
++enum net_verdict check_net_flow( struct net_flows **flows, const struct net_call *call, struct net_operation **op )
+ {
+-    struct net_call orig;
++    struct net_call orig = *call;
+     struct net_request request;
++    enum net_verdict verdict;
+     struct net_flow *flow;
+ 
+-    if (!init_request( &request, call )) return 1;
++    if (is_operation_waiting( *op )) return NET_ASKED;
++    if (!init_request( &request, &orig )) return NET_ALLOWED;
+     if ((flow = find_flow( *flows, &request )))
+     {
+-        if (flow->version == filters_version)
+-        {
+-            flow->last_use = monotonic_time;
+-            return 1;
+-        }
+-        /* the filters have changed */
+-        orig = *call;
+-        orig.layer = flow->layer;
+-        orig.flags |= NET_CALL_REAUTHORIZE;
+-        request.call = &orig;
+-        if (!check_request( &request ))
++        if (flow->version != filters_version)
+         {
+-            flow->version = 0;
+-            return 0;
++            /* the filters have changed */
++            orig.layer = flow->layer;
++            orig.flags |= NET_CALL_REAUTHORIZE;
++            orig.flow = flow->id;
++            orig.incoming = flow->layer == NET_LAYER_ACCEPT;
++            if ((verdict = check_request( &request, op )) != NET_ALLOWED)
++            {
++                if (verdict == NET_BLOCKED)
++                {
++                    end_net_flow( flow->id );
++                    flow->id = 0;
++                    flow->version = 0;
++                }
++                return verdict;
++            }
++            flow->version = filters_version;
+         }
++        flow->last_use = monotonic_time;
++        return NET_ALLOWED;
+     }
+-    else
+-    {
+-        if (!check_request( &request )) return 0;
+-        if (!(flow = add_flow( flows, &request.remote ))) return 1;
+-        flow->remote = request.remote;
+-        flow->is_v6 = request.is_v6;
+-        flow->layer = call->layer;
+-    }
+-    flow->version = filters_version;
++
++    if (*op && (*op)->again == call->layer) orig.flags |= NET_CALL_REAUTHORIZE;
++    if ((verdict = check_request( &request, op )) != NET_ALLOWED) return verdict;
++    if (!(flow = add_flow( flows, &request.remote ))) return NET_ALLOWED;
++    flow->remote   = request.remote;
++    flow->is_v6    = request.is_v6;
++    flow->layer    = call->layer;
++    flow->version  = filters_version;
+     flow->last_use = monotonic_time;
+-    return 1;
++    if (!list_empty( &net_drivers )) flow->id = *op ? (*op)->flow : get_net_id();
++    orig.layer = NET_LAYER_FLOW;
++    orig.flags = call->flags;
++    orig.flow  = flow->id;
++    report_net_call( &orig );
++    return NET_ALLOWED;
+ }
+ 
+ void free_net_flows( struct net_flows *flows )
+ {
++    unsigned int i;
++
++    if (flows) for (i = 0; i < flows->sets * FLOW_WAYS; i++) end_net_flow( flows->flows[i].id );
+     free( flows );
+ }
+ 
++int find_net_flow( const struct net_flows *flows, unsigned __int64 id )
++{
++    unsigned int i;
++
++    if (flows) for (i = 0; i < flows->sets * FLOW_WAYS; i++) if (flows->flows[i].id == id) return 1;
++    return 0;
++}
++
+ /***********************************************************************
+  *           requests
+  */
+@@ -752,15 +1067,78 @@ static void free_events(void)
+     events_event = NULL;
+ }
+ 
++/* is there still somebody who can answer the question? */
++static int is_answer_possible( const struct net_operation *op )
++{
++    const struct net_filter *filter = layer_filters[0], *end = layer_filters[NET_LAYER_COUNT];
++
++    if (!filters) return 0;
++    for (; filter < end; filter = (const struct net_filter *)((const char *)filter + filter->size))
++        if (filter->id == op->filter) return find_net_driver( filter->callout ) == op->driver;
++    return 0;
++}
++
++/* go on with everything that nobody will give an answer for */
++static void check_asked_operations(void)
++{
++    unsigned int error = get_error();
++    struct net_operation *op;
++
++restart:
++    LIST_FOR_EACH_ENTRY( op, &asked_operations, struct net_operation, asked_entry )
++    {
++        if (is_answer_possible( op )) continue;
++        stop_waiting( op );
++        continue_net_operation( op );
++        goto restart;
++    }
++    set_error( error );
++}
++
++static void free_net_driver( struct net_driver *driver )
++{
++    struct pending_question *question, *next;
++    struct net_operation *op;
++
++    list_remove( &driver->entry );
++restart:
++    LIST_FOR_EACH_ENTRY( op, &asked_operations, struct net_operation, asked_entry )
++    {
++        if (op->driver != driver) continue;
++        stop_waiting( op );
++        continue_net_operation( op );
++        goto restart;
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( question, next, &driver->questions, struct pending_question, entry )
++        remove_question( driver, question );
++    release_object( driver->event );
++    release_object( driver->process );
++    free( driver->callouts );
++    free( driver );
++}
++
++static struct net_driver *get_net_driver( struct process *process )
++{
++    struct net_driver *driver;
++
++    LIST_FOR_EACH_ENTRY( driver, &net_drivers, struct net_driver, entry )
++        if (driver->process == process) return driver;
++    return NULL;
++}
++
+ /* the filters are only there as long as the process that they come from */
+ void remove_net_filters( struct process *process )
+ {
++    struct net_driver *driver = get_net_driver( process );
++
++    if (driver) free_net_driver( driver );
+     if (process != filter_process) return;
+     filter_process = NULL;
+-    filtered_layers = 0;
++    filtered_layers = asking_layers = 0;
+     free( filters );
+     filters = NULL;
+     free_events();
++    check_asked_operations();
+     check_connected_sockets();
+ }
+ 
+@@ -769,7 +1147,7 @@ DECL_HANDLER(set_net_filters)
+     const struct net_filter *filter = get_req_data();
+     data_size_t size = get_req_data_size(), pos;
+     struct net_filter *new_filters = NULL;
+-    unsigned int layers = 0;
++    unsigned int layers = 0, asking = 0;
+     int layer = 0;
+ 
+     if (!thread_single_check_privilege( current, SeLoadDriverPrivilege )) return;
+@@ -788,6 +1166,7 @@ DECL_HANDLER(set_net_filters)
+         }
+         layer = filter->layer;
+         layers |= 1 << layer;
++        if (filter->flags & NET_FILTER_CALLOUT) asking |= 1 << layer;
+     }
+     if (size && !(new_filters = memdup( get_req_data(), size ))) return;
+     if (req->event && !events_event &&
+@@ -800,6 +1179,7 @@ DECL_HANDLER(set_net_filters)
+     free( filters );
+     filters = new_filters;
+     filtered_layers = layers;
++    asking_layers = asking;
+     filter_process = current->process;
+     if (!++filters_version) filters_version++;
+ 
+@@ -813,6 +1193,7 @@ DECL_HANDLER(set_net_filters)
+             pos += filter->size;
+         }
+     }
++    check_asked_operations();
+     check_connected_sockets();
+ }
+ 
+@@ -851,3 +1232,119 @@ DECL_HANDLER(get_net_events)
+     reply->lost = events_lost;
+     events_lost = 0;
+ }
++
++DECL_HANDLER(set_net_callouts)
++{
++    unsigned int count = get_req_data_size() / sizeof(callout_key);
++    struct net_driver *driver = get_net_driver( current->process );
++    callout_key *callouts = NULL;
++    struct event *event;
++
++    if (!thread_single_check_privilege( current, SeLoadDriverPrivilege )) return;
++    if (!count)
++    {
++        if (driver) free_net_driver( driver );
++        return;
++    }
++    if (!(callouts = memdup( get_req_data(), count * sizeof(*callouts) ))) return;
++    if (!driver)
++    {
++        if (!(event = get_event_obj( current->process, req->event, EVENT_MODIFY_STATE )) ||
++            !(driver = mem_alloc( sizeof(*driver) )))
++        {
++            if (event) release_object( event );
++            free( callouts );
++            return;
++        }
++        driver->process  = (struct process *)grab_object( current->process );
++        driver->event    = event;
++        driver->callouts = NULL;
++        driver->size     = 0;
++        list_init( &driver->questions );
++        list_add_tail( &net_drivers, &driver->entry );
++    }
++    free( driver->callouts );
++    driver->callouts = callouts;
++    driver->count = count;
++    check_asked_operations();
++}
++
++DECL_HANDLER(get_net_question)
++{
++    struct net_driver *driver = get_net_driver( current->process );
++    struct pending_question *question;
++
++    if (!driver)
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return;
++    }
++    if (list_empty( &driver->questions ))
++    {
++        set_error( STATUS_NO_MORE_ENTRIES );
++        return;
++    }
++    question = LIST_ENTRY( list_head( &driver->questions ), struct pending_question, entry );
++    if (question->data.size > get_reply_max_size())
++    {
++        set_error( STATUS_BUFFER_TOO_SMALL );
++        return;
++    }
++    set_reply_data( &question->data, question->data.size );
++    remove_question( driver, question );
++}
++
++DECL_HANDLER(answer_net_question)
++{
++    const struct net_redirect_records *records = get_req_data();
++    data_size_t size = get_req_data_size();
++    struct net_answer *answer;
++    struct net_operation *op;
++
++    LIST_FOR_EACH_ENTRY( op, &asked_operations, struct net_operation, asked_entry )
++        if (op->question == req->id && op->driver->process == current->process) break;
++    if (&op->asked_entry == &asked_operations)
++    {
++        /* nobody wants to know it any more */
++        set_error( STATUS_NOT_FOUND );
++        return;
++    }
++    if (size && (size < sizeof(*records) || size - sizeof(*records) != records->context_len))
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++
++    if (req->answer == NET_ANSWER_AGAIN)
++    {
++        free_answers( op, op->layer, NULL );
++        /* the first packet of a connection comes again, and is as good as a new one */
++        op->again = op->layer == NET_LAYER_ACCEPT ? -1 : op->layer;
++    }
++    else
++    {
++        if (!(answer = mem_alloc( sizeof(*answer) ))) return;
++        answer->filter  = op->filter;
++        answer->layer   = op->layer;
++        answer->type    = req->answer;
++        answer->final   = req->final;
++        answer->records = NULL;
++        if (size && !(answer->records = memdup( records, size )))
++        {
++            free( answer );
++            return;
++        }
++        list_add_tail( &op->answers, &answer->entry );
++        /* the others may think differently about the new path */
++        if (size) free_answers( op, op->layer, answer );
++    }
++    stop_waiting( op );
++    continue_net_operation( op );
++    clear_error();
++}
++
++DECL_HANDLER(abort_net_flow)
++{
++    if (!get_net_driver( current->process )) set_error( STATUS_ACCESS_DENIED );
++    else if (!abort_sock_flow( req->flow )) set_error( STATUS_NOT_FOUND );
++}
+diff --git a/server/wfp.h b/server/wfp.h
+index d37033fb..66a4a124 100644
+--- a/server/wfp.h
++++ b/server/wfp.h
+@@ -21,8 +21,17 @@
+ #ifndef __WINE_SERVER_WFP_H
+ #define __WINE_SERVER_WFP_H
+ 
+-struct sockaddr;
++struct async;
+ struct net_flows;
++struct sock;
++
++/* what filters say; drivers may have to be asked first */
++enum net_verdict
++{
++    NET_BLOCKED,
++    NET_ALLOWED,
++    NET_ASKED,
++};
+ 
+ /* what a socket is about to do */
+ struct net_call
+@@ -33,27 +42,81 @@ struct net_call
+     unsigned char          proto;
+     unsigned int           flags;      /* FWP_CONDITION_FLAG_* */
+     const struct sockaddr *local;
+-    const struct sockaddr *remote;     /* NULL for NET_LAYER_BIND and NET_LAYER_LISTEN */
++    const struct sockaddr *remote;     /* NULL if there is none yet */
++    unsigned __int64       flow;       /* identifiers for drivers */
++    unsigned __int64       endpoint;
++    unsigned __int64       parent;
++    int                    incoming;   /* the other side has started it */
++    const struct net_redirect_records *records;  /* that the program has set on the socket */
++    data_size_t            records_len;
++    const struct net_redirect_records *redirect; /* what a driver has made of it */
+ };
+ 
+ #define NET_CALL_RAW            0x00000010  /* FWP_CONDITION_FLAG_IS_RAW_ENDPOINT */
+ #define NET_CALL_REAUTHORIZE    0x00000004  /* FWP_CONDITION_FLAG_IS_REAUTHORIZE */
+ #define NET_CALL_IMPLICIT_BIND  0x00000200  /* FWP_CONDITION_FLAG_IS_IMPLICIT_BIND */
++#define NET_CALL_REDIRECTED     0x00100000  /* FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED */
++
++/* Something that a socket does while drivers are asked about it.  The checks are made again from the start when there
++ * is an answer, and it has all of those that there are so far.  It is made when a driver is asked, and sock.c fills
++ * in what it needs to go on. */
++struct net_operation
++{
++    /* for sock.c */
++    struct list             entry;     /* in the list of sends */
++    struct sock            *sock;
++    int                     type;
++    struct async           *async;     /* that waits for the end, if any */
++    void                   *request;   /* what belongs to it */
++    int                     param;
++    struct sockaddr_storage addr;
++    socklen_t               addr_len;
++
++    /* for wfp.c */
++    unsigned __int64        flow;      /* identifiers for what doesn't have them yet */
++    unsigned __int64        endpoint;
++    struct list             asked_entry;
++    struct net_driver      *driver;    /* that has been asked, NULL if there is an answer */
++    unsigned __int64        question;
++    unsigned __int64        filter;    /* and layer that it was asked for */
++    int                     layer;
++    int                     again;     /* layer that is evaluated for the second time, or -1 */
++    struct list             answers;
++};
+ 
+-/* bits for the layers that have any filters */
++/* bits for the layers that have any filters, and those that drivers are asked about */
+ extern unsigned int filtered_layers;
++extern unsigned int asking_layers;
++
++static inline int is_operation_waiting( const struct net_operation *op )
++{
++    return op && op->driver;
++}
+ 
+ static inline int is_layer_filtered( int layer )
+ {
+     return (filtered_layers >> layer) & 3;
+ }
+ 
+-extern int check_net_filters( const struct net_call *call );
+-extern int check_net_flow( struct net_flows **flows, const struct net_call *call );
++static inline int is_layer_asking( int layer )
++{
++    return (asking_layers >> layer) & 3;
++}
++
++extern enum net_verdict check_net_filters( const struct net_call *call, struct net_operation **op );
++extern enum net_verdict check_net_flow( struct net_flows **flows, const struct net_call *call, struct net_operation **op );
++extern void report_net_call( const struct net_call *call );
++extern void end_net_flow( unsigned __int64 flow );
++extern unsigned __int64 get_net_id(void);
++extern const struct net_redirect_records *get_net_redirect( const struct net_operation *op, int layer );
++extern void free_net_operation( struct net_operation *op );
+ extern void free_net_flows( struct net_flows *flows );
++extern int find_net_flow( const struct net_flows *flows, unsigned __int64 id );
+ extern void remove_net_filters( struct process *process );
+ 
+ /* sock.c */
+ extern void check_connected_sockets(void);
++extern void continue_net_operation( struct net_operation *op );
++extern int abort_sock_flow( unsigned __int64 flow );
+ 
+ #endif  /* __WINE_SERVER_WFP_H */
+-- 
+2.43.0
+

@@ -886,6 +886,9 @@ static void test_symbolic_links(void)
 
 	if (!(volume_flags() & FILE_SUPPORTS_REPARSE_POINTS))
 		return;
+	/* junctions can't lead to a share */
+	if (root[0] == '\\')
+		return;
 	CHECK(CreateDirectoryW(path(L"real"), NULL) && CreateDirectoryW(path(L"real\\sub"), NULL));
 	CHECK(write_file(L"real\\sub\\file", "contents", 8));
 
@@ -915,7 +918,9 @@ static void test_symbolic_links(void)
 	CHECK(junction->print_len == lstrlenW(target) * sizeof(WCHAR) &&
 	      !memcmp((char *)junction->names + junction->print_offset, target, junction->print_len));
 	SetLastError(0);
-	CHECK(!DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, data, 16, &ret, NULL) && GetLastError() == ERROR_MORE_DATA);
+	/* WinFsp has its own opinion */
+	CHECK(!DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, data, 16, &ret, NULL) &&
+	      (GetLastError() == ERROR_MORE_DATA || GetLastError() == ERROR_INSUFFICIENT_BUFFER));
 	CloseHandle(file);
 
 	/* links to files and directories */
