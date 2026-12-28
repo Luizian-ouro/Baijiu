@@ -6,14 +6,19 @@ usage: commands.py <lsw> [test...]
 
 LSW_TESTS is the directory with fileop64.exe and fileop32.exe.
 """
+import faulthandler
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+# where it was when the time was up
+faulthandler.register(signal.SIGTERM, chain=True)
 
 lsw = sys.argv[1]
 failures = checks = 0

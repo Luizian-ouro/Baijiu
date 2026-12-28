@@ -1,0 +1,4852 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 07:29:59 +0000
+Subject: [PATCH] cmd: Take the fixes of Wine 12.0-rc3
+
+CALL, IF, FOR, SET and DIR behave more like the original, and files are read more quickly. BREAK is
+known and does nothing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ programs/cmd/Makefile.in                 |    2 +-
+ programs/cmd/batch.c                     |  238 +++-
+ programs/cmd/builtins.c                  | 1430 ++++++++++++----------
+ programs/cmd/cmd.rc                      |    7 +-
+ programs/cmd/directory.c                 |  361 +++---
+ programs/cmd/tests/test_builtins.bat     |   20 +-
+ programs/cmd/tests/test_builtins.bat.exp |   21 +-
+ programs/cmd/tests/test_builtins.cmd     |   92 +-
+ programs/cmd/tests/test_builtins.cmd.exp |   51 +-
+ programs/cmd/tests/test_cmdline.cmd      |   10 +-
+ programs/cmd/tests/test_cmdline.cmd.exp  |    4 +-
+ programs/cmd/wcmd.h                      |  224 ++--
+ programs/cmd/wcmdmain.c                  |  697 ++++++-----
+ 13 files changed, 1867 insertions(+), 1290 deletions(-)
+
+diff --git a/programs/cmd/Makefile.in b/programs/cmd/Makefile.in
+index cc913733..343fe595 100644
+--- a/programs/cmd/Makefile.in
++++ b/programs/cmd/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = cmd.exe
+-IMPORTS   = shell32 user32 advapi32 kernelbase
++IMPORTS   = shell32 user32 advapi32 kernel32 kernelbase
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+diff --git a/programs/cmd/batch.c b/programs/cmd/batch.c
+index e0151792..d65d4486 100644
+--- a/programs/cmd/batch.c
++++ b/programs/cmd/batch.c
+@@ -93,7 +93,7 @@ static struct batch_context *push_batch_context(WCHAR *command, struct batch_fil
+ 
+     context = xalloc(sizeof(struct batch_context));
+     context->file_position.QuadPart = pos;
+-    context->command = command;
++    WCMD_split_command_build(command, &context->split_command);
+     memset(context->shift_count, 0x00, sizeof(context->shift_count));
+     context->prev_context = prev;
+     context->batch_file = batch_file;
+@@ -116,6 +116,7 @@ static struct batch_context *pop_batch_context(struct batch_context *ctx)
+         free(batchfile);
+         ctx->batch_file = NULL;
+     }
++    WCMD_split_command_dispose(&ctx->split_command);
+     free(ctx);
+     return prev;
+ }
+@@ -143,6 +144,165 @@ RETURN_CODE WCMD_call_batch(const WCHAR *file, WCHAR *command)
+     return return_code;
+ }
+ 
++BOOL WCMD_next_word(const WCHAR *s, const WCHAR *delims, WCHAR **start, size_t *length, BOOL empty_last)
++{
++    const WCHAR *ptr;
++    if (!s || !*s) return FALSE;
++    for (ptr = s; *ptr && wcschr(delims, *ptr); ptr++) {}
++    if (!*ptr && !empty_last) return FALSE;
++    *start = (WCHAR*)ptr;
++    while (*ptr && !wcschr(delims, *ptr))
++    {
++        /* If we find a quote, advance until we get the end quote */
++        if (*ptr++ == '"') while (*ptr && *ptr++ != '"') {}
++    }
++    *length = ptr - *start;
++    return TRUE;
++}
++
++WCHAR *WCMD_dup(const WCHAR *s, size_t length)
++{
++    WCHAR *ret;
++
++    if (!s) length = 0;
++    ret = xalloc((length + 1) * sizeof(WCHAR));
++    memcpy(ret, s, length * sizeof(WCHAR));
++    ret[length] = L'\0';
++    return ret;
++}
++
++WCHAR *WCMD_dup_unquoted(const WCHAR *s, size_t length)
++{
++    size_t i, j;
++    WCHAR *ret;
++
++    if (!s) length = 0;
++    ret = xalloc((length + 1) * sizeof(WCHAR));
++    for (i = j = 0; j < length; j++)
++        if (s[j] != L'"') ret[i++] = s[j];
++    ret[i] = L'\0';
++    return ret;
++}
++
++struct word_iterator *WCMD_word_iterator_init(struct word_iterator *iterator, const WCHAR *string, const WCHAR *delims, unsigned int flags)
++{
++    iterator->from = string;
++    iterator->position = 0;
++    iterator->length = 0;
++    iterator->delimiters = delims;
++    iterator->flags = flags;
++    iterator->raw_argument = NULL;
++    iterator->unquoted_argument = NULL;
++    iterator->is_an_option = FALSE;
++
++    return iterator;
++}
++
++/* we need to handle two levels:
++ * - first level: the words separated by 'delims'
++ * - second level: options can be packed as '/Q/S' in a single word.
++ */
++BOOL WCMD_word_iterator_advance(struct word_iterator *iterator)
++{
++    WCHAR *start;
++    size_t length;
++    size_t delta_in_option = 0;
++
++    iterator->position += iterator->length;
++    if (!WCMD_next_word(&iterator->from[iterator->position], iterator->delimiters,
++                        &start, &length, (iterator->flags & WORD_WITH_EMPTY_LAST_ARG) != 0)) return FALSE;
++    /* we need a bit of tweaking for / delimiter as start of option
++     * + it can introduce an option as first character
++     * + it can introduce an option when in quotes (for certain commands only, eg CHOICE)
++     * + if in an option, / becomes a delimiter (eg /P/Q is handled as two options)
++     * + if not an option, / is not a delimiter and is part of arg
++     */
++    if (iterator->flags & WORD_WITH_QUOTED_OPT)
++    {
++        const WCHAR *p;
++        for (p = start; *p == L'"' && p < start + length; p++) {}
++        if (p < start + length && *p == L'/') delta_in_option = p - start + 1;
++    }
++    else if (iterator->flags & WORD_WITH_OPT)
++    {
++        if (start[0] == L'/') delta_in_option = 1;
++    }
++    if (delta_in_option)
++    {
++        WCHAR *p = wmemchr(start + delta_in_option, L'/', length - delta_in_option);
++        if (p)
++            length = p - start;
++    }
++
++    iterator->position = start - iterator->from;
++    iterator->length = length;
++    free(iterator->raw_argument);
++    free(iterator->unquoted_argument);
++    iterator->raw_argument = WCMD_dup(start, length);
++    iterator->unquoted_argument = WCMD_dup_unquoted(start, length);
++    iterator->is_an_option = delta_in_option != 0;
++    return iterator->length != 0;
++}
++
++BOOL WCMD_word_iterator_can_advance(struct word_iterator *iterator)
++{
++    WCHAR *start;
++    size_t length;
++
++    return WCMD_next_word(&iterator->from[iterator->position + iterator->length], iterator->delimiters,
++                          &start, &length, (iterator->flags & WORD_WITH_EMPTY_LAST_ARG) != 0);
++}
++
++void WCMD_word_iterator_extend_rest_of_line(struct word_iterator *iterator)
++{
++    size_t length = wcslen(&iterator->from[iterator->position]);
++    if (!length) return;
++    /* Remove trailing white-spaces (if any)
++     * strangely enough, separators are not used here
++     */
++    while (length && iswspace(iterator->from[iterator->position + length - 1]))
++        length--;
++    free(iterator->raw_argument);
++    free(iterator->unquoted_argument);
++    iterator->raw_argument = WCMD_dup(&iterator->from[iterator->position], length);
++    iterator->unquoted_argument = WCMD_dup_unquoted(&iterator->from[iterator->position], length);
++}
++
++BOOL WCMD_word_iterator_advance_if_option_arg(struct word_iterator *iterator, const WCHAR *option, BOOL optsep, WCHAR **arg)
++{
++    size_t option_len;
++    BOOL ret;
++
++    if (!iterator->is_an_option) return FALSE;
++    option_len = wcslen(option);
++    /* case /OPT ARG */
++    if (!wcsicmp(iterator->unquoted_argument, option))
++    {
++        if (!optsep)
++        {
++            ret = WCMD_word_iterator_advance(iterator);
++            if (ret) *arg = iterator->unquoted_argument;
++        }
++        else
++        {
++            /* case /OPT with no ARG */
++            *arg = &iterator->unquoted_argument[option_len];
++            ret = TRUE;
++        }
++    }
++    /* case /OPT:ARG */
++    else if (!wcsnicmp(iterator->unquoted_argument, option, option_len) &&
++             (optsep || iterator->unquoted_argument[option_len] == L':'))
++    {
++        *arg = &iterator->unquoted_argument[option_len];
++        if (**arg == L':') (*arg)++;
++        ret = TRUE;
++    }
++    else
++        ret = FALSE;
++    return ret;
++}
++
+ /*******************************************************************
+  * WCMD_parameter_with_delims
+  *
+@@ -172,8 +332,7 @@ RETURN_CODE WCMD_call_batch(const WCHAR *file, WCHAR *command)
+  *  other API calls, e.g. c:\"a b"\c is returned as c:\a b\c. However, some commands
+  *  need to preserve the exact syntax (echo, for, etc) hence the raw option.
+  */
+-WCHAR *WCMD_parameter_with_delims (WCHAR *s, int n, WCHAR **start,
+-                                   BOOL raw, BOOL wholecmdline, const WCHAR *delims)
++WCHAR *WCMD_parameter_with_delims(WCHAR *s, int n, WCHAR **start, BOOL raw, const WCHAR *delims)
+ {
+     int curParamNb = 0;
+     static WCHAR param[MAXSTRING];
+@@ -201,12 +360,6 @@ WCHAR *WCMD_parameter_with_delims (WCHAR *s, int n, WCHAR **start,
+             /* Once we have found a delimiter, break */
+             if (wcschr(delims, *p) != NULL) break;
+ 
+-            /* Very odd special case - Seems as if a ( acts as a delimiter which is
+-               not swallowed but is effective only when it comes between the program
+-               name and the parameters. Need to avoid this triggering when used
+-               to walk parameters generally.                                         */
+-            if (wholecmdline && curParamNb == 0 && *p=='(') break;
+-
+             /* If we find a quote, copy until we get the end quote */
+             if (*p == '"') {
+                 p++;
+@@ -244,10 +397,9 @@ WCHAR *WCMD_parameter_with_delims (WCHAR *s, int n, WCHAR **start,
+  * default set of delimiter characters. For parameters, see the main
+  * function above.
+  */
+-WCHAR *WCMD_parameter (WCHAR *s, int n, WCHAR **start, BOOL raw,
+-                       BOOL wholecmdline)
++WCHAR *WCMD_parameter (WCHAR *s, int n, WCHAR **start, BOOL raw)
+ {
+-  return WCMD_parameter_with_delims (s, n, start, raw, wholecmdline, L" \t,=;");
++    return WCMD_parameter_with_delims(s, n, start, raw, STANDARD_DELIMS);
+ }
+ 
+ /****************************************************************************
+@@ -423,11 +575,14 @@ void WCMD_HandleTildeModifiers(WCHAR **start, BOOL atExecute)
+      the batch label is in                                                     */
+   if (*lastModifier == '0' && modifierLen > 1 && context->batch_file) {
+     lstrcpyW(outputparam, context->batch_file->path_name);
+-  } else if ((*lastModifier >= '0' && *lastModifier <= '9')) {
+-    lstrcpyW(outputparam,
+-            WCMD_parameter (context -> command,
+-                            *lastModifier-'0' + context -> shift_count[*lastModifier-'0'],
+-                            NULL, FALSE, TRUE));
++  } else if (*lastModifier >= '0' && *lastModifier <= '9') {
++      const WCHAR *start;
++      if (WCMD_split_command_get_positional_argument(&context->split_command, *lastModifier, &start))
++      {
++          wcscpy(outputparam, start);
++      }
++      else
++          *outputparam = L'\0';
+   } else {
+     if (for_var_is_valid(*lastModifier))
+         lstrcpyW(outputparam, forloopcontext->variable[*lastModifier]);
+@@ -674,21 +829,14 @@ RETURN_CODE WCMD_call(WCHAR *command)
+     }
+     else if (WCMD_is_in_context(NULL))
+     {
+-        WCHAR gotoLabel[MAX_PATH];
+-
+-        lstrcpyW(gotoLabel, param1);
+-
+         /* Save the for variable context, then start with an empty context
+            as for loop variables do not survive a call                    */
+         WCMD_save_for_loop_context(TRUE);
+ 
+         context = push_batch_context(buffer, context->batch_file, context->file_position.QuadPart);
+ 
+-        /* FIXME as commands here can temper with param1 global variable (ugly) */
+-        lstrcpyW(param1, gotoLabel);
+-        WCMD_goto();
+-
+-        WCMD_batch_main_loop();
++        if (WCMD_jump_to_label(param1) == RETURN_CODE_GOTO)
++            WCMD_batch_main_loop();
+ 
+         context = pop_batch_context(context);
+         return_code = errorlevel;
+@@ -704,7 +852,7 @@ RETURN_CODE WCMD_call(WCHAR *command)
+     return return_code;
+ }
+ 
+-void WCMD_set_label_end(WCHAR *string)
++static void WCMD_set_label_end(WCHAR *string)
+ {
+     static const WCHAR labelEndsW[] = L"><|& :\t";
+     WCHAR *p;
+@@ -825,7 +973,7 @@ static void check_if_valid_label_cache(HANDLE h)
+     }
+ }
+ 
+-BOOL WCMD_find_label(HANDLE h, const WCHAR *label, LARGE_INTEGER *pos)
++static BOOL WCMD_find_label(HANDLE h, const WCHAR *label, LARGE_INTEGER *pos)
+ {
+     LARGE_INTEGER where = *pos, zeroli = {.QuadPart = 0};
+     WCHAR candidate[MAXSTRING];
+@@ -879,3 +1027,37 @@ BOOL WCMD_find_label(HANDLE h, const WCHAR *label, LARGE_INTEGER *pos)
+     TRACE("Reached wrap point, label not found\n");
+     return FALSE;
+ }
++
++RETURN_CODE WCMD_jump_to_label(WCHAR *label)
++{
++    HANDLE h;
++    BOOL ret;
++
++    if (!context->batch_file) return ERROR_INVALID_FUNCTION;
++    /* Handle special :EOF label */
++    if (wcsicmp(L":eof", label) == 0)
++    {
++        context->file_position.QuadPart = WCMD_FILE_POSITION_EOF;
++        return RETURN_CODE_GOTO;
++    }
++    h = CreateFileW(context->batch_file->path_name, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
++                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (h == INVALID_HANDLE_VALUE)
++    {
++        SetLastError(ERROR_FILE_NOT_FOUND);
++        WCMD_print_error();
++        return ERROR_INVALID_FUNCTION;
++    }
++
++    /* Support goto :label as well as goto label plus remove trailing chars */
++    if (*label == L':') label++;
++    WCMD_set_label_end(label);
++    TRACE("goto label: '%s'\n", wine_dbgstr_w(label));
++
++    ret = WCMD_find_label(h, label, &context->file_position);
++    CloseHandle(h);
++    if (ret) return RETURN_CODE_GOTO;
++    WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOTARGET));
++    context->file_position.QuadPart = WCMD_FILE_POSITION_EOF;
++    return ERROR_INVALID_FUNCTION;
++}
+diff --git a/programs/cmd/builtins.c b/programs/cmd/builtins.c
+index 3ec85bbe..de9a4430 100644
+--- a/programs/cmd/builtins.c
++++ b/programs/cmd/builtins.c
+@@ -30,7 +30,8 @@
+ 
+ #include "wcmd.h"
+ #include <shellapi.h>
+-#define WIN32_NO_STATUS
++#include <shlwapi.h>
++#include <strsafe.h>
+ #include "winternl.h"
+ #include "winioctl.h"
+ #include "ddk/ntifs.h"
+@@ -47,7 +48,7 @@ const WCHAR inbuilt[][10] = {
+         L"CHDIR",
+         L"CLS",
+         L"COPY",
+-        L"",
++        L"BREAK",
+         L"DATE",
+         L"DEL",
+         L"DIR",
+@@ -93,6 +94,7 @@ const WCHAR inbuilt[][10] = {
+ };
+ static const WCHAR externals[][10] = {
+         L"ATTRIB",
++        L"CMD",
+         L"XCOPY"
+ };
+ 
+@@ -251,29 +253,36 @@ static BOOL WCMD_ask_confirm(const WCHAR *message, BOOL showSureText, BOOL *opti
+  * Clear the terminal screen.
+  */
+ 
+-RETURN_CODE WCMD_clear_screen(void)
++RETURN_CODE WCMD_clear_screen(struct word_iterator *iterator)
+ {
+-  /* Emulate by filling the screen from the top left to bottom right with
+-        spaces, then moving the cursor to the top left afterwards */
+-  CONSOLE_SCREEN_BUFFER_INFO consoleInfo;
+-  HANDLE hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
++    /* Emulate by filling the screen from the top left to bottom right with
++       spaces, then moving the cursor to the top left afterwards */
++    CONSOLE_SCREEN_BUFFER_INFO consoleInfo;
++    HANDLE hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
+ 
+-  if (*quals)
+-      return errorlevel = ERROR_INVALID_FUNCTION;
+-  if (GetConsoleScreenBufferInfo(hStdOut, &consoleInfo))
+-  {
+-      COORD topLeft;
+-      DWORD screenSize, written;
++    /* native fails on any option, but accepts any parameter */
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option)
++        {
++            WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++            return errorlevel = ERROR_INVALID_FUNCTION;
++        }
++    }
++    if (GetConsoleScreenBufferInfo(hStdOut, &consoleInfo))
++    {
++        COORD topLeft;
++        DWORD screenSize, written;
+ 
+-      screenSize = consoleInfo.dwSize.X * (consoleInfo.dwSize.Y + 1);
++        screenSize = consoleInfo.dwSize.X * (consoleInfo.dwSize.Y + 1);
+ 
+-      topLeft.X = 0;
+-      topLeft.Y = 0;
+-      FillConsoleOutputCharacterW(hStdOut, ' ', screenSize, topLeft, &written);
+-      FillConsoleOutputAttribute(hStdOut, consoleInfo.wAttributes, screenSize, topLeft, &written);
+-      SetConsoleCursorPosition(hStdOut, topLeft);
+-  }
+-  return NO_ERROR;
++        topLeft.X = 0;
++        topLeft.Y = 0;
++        FillConsoleOutputCharacterW(hStdOut, ' ', screenSize, topLeft, &written);
++        FillConsoleOutputAttribute(hStdOut, consoleInfo.wAttributes, screenSize, topLeft, &written);
++        SetConsoleCursorPosition(hStdOut, topLeft);
++    }
++    return NO_ERROR;
+ }
+ 
+ #define CHOICE_TIMEOUT 0
+@@ -311,7 +320,7 @@ static int choice_read_key(HANDLE input, BOOL console, BOOL has_timeout, DWORD e
+  *
+  */
+ 
+-RETURN_CODE WCMD_choice(WCHAR *args)
++RETURN_CODE WCMD_choice(struct word_iterator *iterator)
+ {
+     RETURN_CODE return_code = NO_ERROR;
+     WCHAR answer[16];
+@@ -321,56 +330,42 @@ RETURN_CODE WCMD_choice(WCHAR *args)
+     WCHAR *opt_m = NULL;
+     WCHAR opt_default = 0;
+     DWORD opt_timeout = -1;
+-    WCHAR *end;
++    WCHAR *arg, *end;
+     DWORD oldmode, end_time;
+     BOOL have_console;
+     BOOL opt_n = FALSE;
+     BOOL opt_cs = FALSE;
+-    int argno;
+ 
+-    for (argno = 0; ; argno++)
++    /* CHOICE accepts "/M:msg" (with the quote as a valid option) */
++    iterator->flags = WORD_WITH_QUOTED_OPT;
++    while (WCMD_word_iterator_advance(iterator))
+     {
+-        WCHAR *arg = WCMD_parameter(args, argno, NULL, FALSE, FALSE);
+-        if (!*arg) break;
+-
+-        if (!wcsicmp(arg, L"/N")) opt_n = TRUE;
+-        else if (!wcsicmp(arg, L"/CS")) opt_cs = TRUE;
+-        else if (arg[0] == L'/' && wcschr(L"CDTM", towupper(arg[1])))
++        if (!iterator->is_an_option) continue;
++        if (!wcsicmp(iterator->unquoted_argument, L"/N")) opt_n = TRUE;
++        else if (!wcsicmp(iterator->unquoted_argument, L"/CS")) opt_cs = TRUE;
++        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/C", FALSE, &arg))
+         {
+-            WCHAR opt = towupper(arg[1]);
+-            if (arg[2] == L'\0')
+-            {
+-                arg = WCMD_parameter(args, ++argno, NULL, FALSE, FALSE);
+-                if (!*arg)
+-                {
+-                    return_code = ERROR_INVALID_FUNCTION;
+-                    break;
+-                }
+-            }
+-            else if (arg[2] == L':')
+-                arg += 3;
++            if (opt_c)
++                return_code = ERROR_INVALID_FUNCTION;
+             else
+-            {
++                opt_c = xstrdupW(arg);
++        }
++        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/D", FALSE, &arg))
++        {
++            opt_default = *arg;
++        }
++        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/T", FALSE, &arg))
++        {
++            opt_timeout = wcstol(arg, &end, 10);
++            if (end == arg || *end)
++                opt_timeout = 10000;
++        }
++        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/M", FALSE, &arg))
++        {
++            if (opt_m)
+                 return_code = ERROR_INVALID_FUNCTION;
+-                break;
+-            }
+-            switch (opt)
+-            {
+-            case L'C':
+-                opt_c = wcsdup(arg);
+-                break;
+-            case L'M':
+-                opt_m = wcsdup(arg);
+-                break;
+-            case L'D':
+-                opt_default = *arg;
+-                break;
+-            case L'T':
+-                opt_timeout = wcstol(arg, &end, 10);
+-                if (end == arg || (*end && !iswspace(*end)))
+-                    opt_timeout = 10000;
+-                break;
+-            }
++            else
++                opt_m = xstrdupW(arg);
+         }
+         else
+             return_code = ERROR_INVALID_FUNCTION;
+@@ -653,12 +648,9 @@ static BOOL WCMD_ManualCopy(WCHAR *srcname, WCHAR *dstname, BOOL ascii, BOOL app
+  *
+  */
+ 
+-RETURN_CODE WCMD_copy(WCHAR * args)
++RETURN_CODE WCMD_copy(struct word_iterator *iterator)
+ {
+-  BOOL    opt_d, opt_v, opt_n, opt_z, opt_y, opt_noty;
+-  WCHAR  *thisparam;
+-  int     argno = 0;
+-  WCHAR  *rawarg;
++  BOOL    opt_d, opt_v, opt_n, opt_z;
+   WIN32_FIND_DATAW fd;
+   HANDLE  hff = INVALID_HANDLE_VALUE;
+   int     binarymode = -1;            /* -1 means use the default, 1 is binary, 0 ascii */
+@@ -670,7 +662,6 @@ RETURN_CODE WCMD_copy(WCHAR * args)
+   WCHAR   destname[MAX_PATH];         /* Used in calculating the destination name       */
+   BOOL    destisdirectory = FALSE;    /* Is the destination a directory?                */
+   BOOL    status;
+-  WCHAR   copycmd[4];
+   DWORD   len;
+   BOOL    dstisdevice = FALSE;
+   unsigned numcopied = 0;
+@@ -690,187 +681,186 @@ RETURN_CODE WCMD_copy(WCHAR * args)
+   COPY_FILES *prevcopy      = NULL;
+   RETURN_CODE return_code;
+ 
+-  /* Assume we were successful! */
+-  return_code = NO_ERROR;
++    /* Assume we were successful! */
++    return_code = NO_ERROR;
+ 
+-  /* If no args supplied at all, report an error */
+-  if (param1[0] == 0x00) {
+-    WCMD_output_stderr (WCMD_LoadMessage(WCMD_NOARG));
+-    return errorlevel = ERROR_INVALID_FUNCTION;
+-  }
++    opt_d = opt_v = opt_n = opt_z = FALSE;
++    /* By default, we will force the overwrite in batch mode and ask for
++     * confirmation in interactive mode.
++     */
++    prompt = !context;
+ 
+-  opt_d = opt_v = opt_n = opt_z = opt_y = opt_noty = FALSE;
+-
+-  /* Walk through all args, building up a list of files to process */
+-  thisparam = WCMD_parameter(args, argno++, &rawarg, TRUE, FALSE);
+-  while (*(thisparam)) {
+-    WCHAR *pos1, *pos2;
+-    BOOL inquotes;
+-
+-    WINE_TRACE("Working on parameter '%s'\n", wine_dbgstr_w(thisparam));
+-
+-    /* Handle switches */
+-    if (*thisparam == '/') {
+-        while (*thisparam == '/') {
+-        thisparam++;
+-        if (towupper(*thisparam) == 'D') {
+-          opt_d = TRUE;
+-          if (opt_d) WINE_FIXME("copy /D support not implemented yet\n");
+-        } else if (towupper(*thisparam) == 'Y') {
+-          opt_y = TRUE;
+-        } else if (towupper(*thisparam) == '-' && towupper(*(thisparam+1)) == 'Y') {
+-          opt_noty = TRUE;
+-        } else if (towupper(*thisparam) == 'V') {
+-          opt_v = TRUE;
+-          if (opt_v) WINE_FIXME("copy /V support not implemented yet\n");
+-        } else if (towupper(*thisparam) == 'N') {
+-          opt_n = TRUE;
+-          if (opt_n) WINE_FIXME("copy /N support not implemented yet\n");
+-        } else if (towupper(*thisparam) == 'Z') {
+-          opt_z = TRUE;
+-          if (opt_z) WINE_FIXME("copy /Z support not implemented yet\n");
+-        } else if (towupper(*thisparam) == 'A') {
+-          if (binarymode != 0) {
+-            binarymode = 0;
+-            WINE_TRACE("Subsequent files will be handled as ASCII\n");
+-            if (destination != NULL) {
+-              WINE_TRACE("file %s will be written as ASCII\n", wine_dbgstr_w(destination->name));
+-              destination->binarycopy = binarymode;
+-            } else if (lastcopyentry != NULL) {
+-              WINE_TRACE("file %s will be read as ASCII\n", wine_dbgstr_w(lastcopyentry->name));
+-              lastcopyentry->binarycopy = binarymode;
+-            }
+-          }
+-        } else if (towupper(*thisparam) == 'B') {
+-          if (binarymode != 1) {
+-            binarymode = 1;
+-            WINE_TRACE("Subsequent files will be handled as binary\n");
+-            if (destination != NULL) {
+-              WINE_TRACE("file %s will be written as binary\n", wine_dbgstr_w(destination->name));
+-              destination->binarycopy = binarymode;
+-            } else if (lastcopyentry != NULL) {
+-              WINE_TRACE("file %s will be read as binary\n", wine_dbgstr_w(lastcopyentry->name));
+-              lastcopyentry->binarycopy = binarymode;
++    len = GetEnvironmentVariableW(L"COPYCMD", NULL, 0);
++    if (len)
++    {
++        WCHAR *copycmd = xalloc(len * sizeof(WCHAR));
++        struct word_iterator env_iterator;
++
++        GetEnvironmentVariableW(L"COPYCMD", copycmd, len);
++        WCMD_word_iterator_init(&env_iterator, copycmd, STANDARD_DELIMS, WORD_WITH_OPT);
++        while (WCMD_word_iterator_advance(&env_iterator))
++        {
++            if (env_iterator.is_an_option)
++            {
++                if (!wcsicmp(iterator->raw_argument, L"/Y"))  prompt = FALSE;
++                else if (!wcsicmp(iterator->raw_argument, L"/-Y")) prompt = TRUE;
+             }
+-          }
+-        } else {
+-          WINE_FIXME("Unexpected copy switch %s\n", wine_dbgstr_w(thisparam));
+         }
+-        thisparam++;
+-      }
+-
+-      /* This parameter was purely switches, get the next one */
+-      thisparam = WCMD_parameter(args, argno++, &rawarg, TRUE, FALSE);
+-      continue;
++        WCMD_word_iterator_dispose(&env_iterator);
++        free(copycmd);
+     }
+ 
+-    /* We have found something which is not a switch. If could be anything of the form
+-         sourcefilename (which could be destination too)
+-         + (when filename + filename syntex used)
+-         sourcefilename+sourcefilename
+-         +sourcefilename
+-         +/b[tests show windows then ignores to end of parameter]
+-     */
++    /* Walk through all args, building up a list of files to process */
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option)
++        {
++            if (!wcsicmp(iterator->raw_argument, L"/D"))
++            {
++                opt_d = TRUE;
++                if (opt_d) WINE_FIXME("copy /D support not implemented yet\n");
++            }
++            else if (!wcsicmp(iterator->raw_argument, L"/Y")) prompt = FALSE;
++            else if (!wcsicmp(iterator->raw_argument, L"/-Y")) prompt = TRUE;
++            else if (!wcsicmp(iterator->raw_argument, L"/V"))
++            {
++                opt_v = TRUE;
++                WINE_FIXME("copy /V support not implemented yet\n");
++            }
++            else if (!wcsicmp(iterator->raw_argument, L"/N"))
++            {
++                opt_n = TRUE;
++                WINE_FIXME("copy /N support not implemented yet\n");
++            }
++            else if (!wcsicmp(iterator->raw_argument, L"Z"))
++            {
++                opt_z = TRUE;
++                WINE_FIXME("copy /Z support not implemented yet\n");
++            }
++            else if (!wcsicmp(iterator->raw_argument, L"/A"))
++            {
++                if (binarymode != 0)
++                {
++                    binarymode = 0;
++                    WINE_TRACE("Subsequent files will be handled as ASCII\n");
++                    if (destination != NULL)
++                    {
++                        WINE_TRACE("file %s will be written as ASCII\n", wine_dbgstr_w(destination->name));
++                        destination->binarycopy = binarymode;
++                    }
++                    else if (lastcopyentry != NULL)
++                    {
++                        WINE_TRACE("file %s will be read as ASCII\n", wine_dbgstr_w(lastcopyentry->name));
++                        lastcopyentry->binarycopy = binarymode;
++                    }
++                }
++            }
++            else if (!wcsicmp(iterator->raw_argument, L"/B"))
++            {
++                if (binarymode != 1)
++                {
++                    binarymode = 1;
++                    WINE_TRACE("Subsequent files will be handled as binary\n");
++                    if (destination != NULL)
++                    {
++                        WINE_TRACE("file %s will be written as binary\n", wine_dbgstr_w(destination->name));
++                        destination->binarycopy = binarymode;
++                    }
++                    else if (lastcopyentry != NULL)
++                    {
++                        WINE_TRACE("file %s will be read as binary\n", wine_dbgstr_w(lastcopyentry->name));
++                        lastcopyentry->binarycopy = binarymode;
++                    }
++                }
++            }
++            else
++                WINE_FIXME("Unexpected copy switch %s\n", wine_dbgstr_w(iterator->raw_argument));
++        }
++        else
++        {
++            WCHAR *toadd = iterator->raw_argument;
++            struct word_iterator src_iterator;
++            /* We have found something which is not a switch. If could be anything of the form
++             * sourcefilename (which could be destination too)
++             * + (when filename + filename syntex used)
++             * sourcefilename+sourcefilename
++             * +sourcefilename
++             * /b[tests show windows then ignores to end of parameter]
++             */
++            if (toadd[0] == L'+')
++            {
++                if (lastcopyentry == NULL)
++                {
++                    WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++                    return_code = ERROR_INVALID_FUNCTION;
++                    goto exitreturn;
++                }
++                concatnextfilename = TRUE;
++                anyconcats = TRUE;
++                /* Move to next thing to process */
++                if (!*++toadd) continue;
++            }
++            WCMD_word_iterator_init(&src_iterator, toadd, L"+", WORD_WITH_EMPTY_LAST_ARG);
++            while (WCMD_word_iterator_advance(&src_iterator))
++            {
++                len = wcslen(src_iterator.unquoted_argument);
++                if (len)
++                {
++                    /* We have found something to process - build a COPY_FILE block to store it */
++                    thiscopy = xalloc(sizeof(COPY_FILES));
++
++                    WINE_TRACE("Not a switch, but probably a filename/list %s\n", wine_dbgstr_w(src_iterator.unquoted_argument));
++
++                    thiscopy->concatenate = concatnextfilename;
++                    thiscopy->binarycopy  = binarymode;
++                    thiscopy->next        = NULL;
++                    /* Time to work out the name. Allocate at least enough space (deliberately too much to
++                     * leave space to append \*.* to the end).
++                     */
++                    len += 5;  /* 5 spare characters, null + \*.*      */
++                    thiscopy->name = xalloc(len * sizeof(WCHAR));
++                    wcscpy(thiscopy->name, src_iterator.unquoted_argument);
++
++                    /* This is either the first source, concatenated subsequent source or destination */
++                    if (sourcelist == NULL)
++                    {
++                        WINE_TRACE("Adding as first source part\n");
++                        sourcelist = thiscopy;
++                        lastcopyentry = thiscopy;
++                    }
++                    else if (concatnextfilename)
++                    {
++                        WINE_TRACE("Adding to source file list to be concatenated\n");
++                        lastcopyentry->next = thiscopy;
++                        lastcopyentry = thiscopy;
++                    }
++                    else if (destination == NULL)
++                    {
++                        destination = thiscopy;
++                    }
++                    else
++                    {
++                        /* We have processed sources and destinations and still found more to do - invalid */
++                        WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++                        return_code = ERROR_INVALID_FUNCTION;
++                        goto exitreturn;
++                    }
++                }
++                if ((concatnextfilename = WCMD_word_iterator_can_advance(&src_iterator)))
++                    anyconcats = TRUE;
++            }
++            WCMD_word_iterator_dispose(&src_iterator);
++        }
++    }
+ 
+-    if (*thisparam=='+') {
+-      if (lastcopyentry == NULL) {
++    /* Ensure we have at least one source file */
++    if (!sourcelist)
++    {
+         WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
+         return_code = ERROR_INVALID_FUNCTION;
+         goto exitreturn;
+-      } else {
+-        concatnextfilename = TRUE;
+-        anyconcats         = TRUE;
+-      }
+-
+-      /* Move to next thing to process */
+-      thisparam++;
+-      if (*thisparam == 0x00)
+-        thisparam = WCMD_parameter(args, argno++, &rawarg, TRUE, FALSE);
+-      continue;
+     }
+ 
+-    /* We have found something to process - build a COPY_FILE block to store it */
+-    thiscopy = xalloc(sizeof(COPY_FILES));
+-
+-    WINE_TRACE("Not a switch, but probably a filename/list %s\n", wine_dbgstr_w(thisparam));
+-    thiscopy->concatenate = concatnextfilename;
+-    thiscopy->binarycopy  = binarymode;
+-    thiscopy->next        = NULL;
+-
+-    /* Time to work out the name. Allocate at least enough space (deliberately too much to
+-       leave space to append \* to the end) , then copy in character by character. Strip off
+-       quotes if we find them.                                                               */
+-    len = lstrlenW(thisparam) + (sizeof(WCHAR) * 5);  /* 5 spare characters, null + \*.*      */
+-    thiscopy->name = xalloc(len * sizeof(WCHAR));
+-    memset(thiscopy->name, 0x00, len);
+-
+-    pos1 = thisparam;
+-    pos2 = thiscopy->name;
+-    inquotes = FALSE;
+-    while (*pos1 && (inquotes || (*pos1 != '+' && *pos1 != '/'))) {
+-      if (*pos1 == '"') {
+-        inquotes = !inquotes;
+-        pos1++;
+-      } else *pos2++ = *pos1++;
+-    }
+-    *pos2 = 0;
+-    WINE_TRACE("Calculated file name %s\n", wine_dbgstr_w(thiscopy->name));
+-
+-    /* This is either the first source, concatenated subsequent source or destination */
+-    if (sourcelist == NULL) {
+-      WINE_TRACE("Adding as first source part\n");
+-      sourcelist = thiscopy;
+-      lastcopyentry = thiscopy;
+-    } else if (concatnextfilename) {
+-      WINE_TRACE("Adding to source file list to be concatenated\n");
+-      lastcopyentry->next = thiscopy;
+-      lastcopyentry = thiscopy;
+-    } else if (destination == NULL) {
+-      destination = thiscopy;
+-    } else {
+-      /* We have processed sources and destinations and still found more to do - invalid */
+-      WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
+-      return_code = ERROR_INVALID_FUNCTION;
+-      goto exitreturn;
+-    }
+-    concatnextfilename    = FALSE;
+-
+-    /* We either need to process the rest of the parameter or move to the next */
+-    if (*pos1 == '/' || *pos1 == '+') {
+-      thisparam = pos1;
+-      continue;
+-    } else {
+-      thisparam = WCMD_parameter(args, argno++, &rawarg, TRUE, FALSE);
+-    }
+-  }
+-
+-  /* Ensure we have at least one source file */
+-  if (!sourcelist) {
+-    WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
+-    return_code = ERROR_INVALID_FUNCTION;
+-    goto exitreturn;
+-  }
+-
+-  /* Default whether automatic overwriting is on. If we are interactive then
+-     we prompt by default, otherwise we overwrite by default
+-     /-Y has the highest priority, then /Y and finally the COPYCMD env. variable */
+-  if (opt_noty) prompt = TRUE;
+-  else if (opt_y) prompt = FALSE;
+-  else {
+-    /* By default, we will force the overwrite in batch mode and ask for
+-     * confirmation in interactive mode. */
+-    prompt = !context;
+-    /* If COPYCMD is set, then we force the overwrite with /Y and ask for
+-     * confirmation with /-Y. If COPYCMD is neither of those, then we use the
+-     * default behavior. */
+-    len = GetEnvironmentVariableW(L"COPYCMD", copycmd, ARRAY_SIZE(copycmd));
+-    if (len && len < ARRAY_SIZE(copycmd)) {
+-      if (!lstrcmpiW(copycmd, L"/Y"))
+-        prompt = FALSE;
+-      else if (!lstrcmpiW(copycmd, L"/-Y"))
+-        prompt = TRUE;
+-    }
+-  }
+ 
+   /* Calculate the destination now - if none supplied, it's current dir +
+      filename of first file in list*/
+@@ -897,7 +887,10 @@ RETURN_CODE WCMD_copy(WCHAR * args)
+ 
+     /* Convert to fully qualified path/filename */
+     if (!WCMD_get_fullpath(destination->name, ARRAY_SIZE(destname), destname, &filenamepart))
+-        return errorlevel = ERROR_INVALID_FUNCTION;
++    {
++        return_code = ERROR_INVALID_FUNCTION;
++        goto exitreturn;
++    }
+     WINE_TRACE("Full dest name is '%s'\n", wine_dbgstr_w(destname));
+ 
+     /* If parameter is a directory, ensure it ends in \ */
+@@ -919,7 +912,8 @@ RETURN_CODE WCMD_copy(WCHAR * args)
+      the copy defaults to an ascii copy (stop at EOF). We do not know the
+      first source part yet (until we search) so flag as needing filling in. */
+ 
+-  if (anyconcats) {
++  if (anyconcats)
++  {
+     /* We have found an a+b type syntax, so destination has to be a filename
+        and we need to default to ascii copying. If we have been supplied a
+        directory as the destination, we need to defer calculating the name   */
+@@ -1252,24 +1246,29 @@ static BOOL create_full_path(WCHAR* path)
+     return FALSE;
+ }
+ 
+-RETURN_CODE WCMD_create_dir(WCHAR *args)
++RETURN_CODE WCMD_create_dir(struct word_iterator *iterator)
+ {
+-    int   argno = 0;
+-    WCHAR *argN = args;
+-    RETURN_CODE return_code;
++    RETURN_CODE return_code = NO_ERROR;
++    unsigned int count = 0;
+ 
+-    if (param1[0] == L'\0')
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option)
++        {
++            WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++            return errorlevel = ERROR_INVALID_FUNCTION;
++        }
++        count++;
++    }
++    if (!count)
+     {
+         WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOARG));
+         return errorlevel = ERROR_INVALID_FUNCTION;
+     }
+-    return_code = NO_ERROR;
+-    /* Loop through all args */
+-    for (;;)
++    WCMD_word_iterator_reset(iterator);
++    while (WCMD_word_iterator_advance(iterator))
+     {
+-        WCHAR *thisArg = WCMD_parameter(args, argno++, &argN, FALSE, FALSE);
+-        if (!argN) break;
+-        if (!create_full_path(thisArg))
++        if (!create_full_path(iterator->unquoted_argument))
+         {
+             WCMD_print_error();
+             return_code = ERROR_INVALID_FUNCTION;
+@@ -1549,30 +1548,19 @@ static BOOL WCMD_delete_one (const WCHAR *thisArg) {
+  *         non-hidden files
+  */
+ 
+-RETURN_CODE WCMD_delete(WCHAR *args)
++RETURN_CODE WCMD_delete(struct word_iterator *iterator)
+ {
+-    int   argno;
+-    WCHAR *argN;
+-    BOOL  argsProcessed = FALSE;
++    BOOL argsProcessed = FALSE;
+ 
+     errorlevel = NO_ERROR;
+ 
+-    for (argno = 0; ; argno++)
++    while (WCMD_word_iterator_advance(iterator))
+     {
+-        WCHAR *thisArg;
+-
+-        argN = NULL;
+-        thisArg = WCMD_parameter(args, argno, &argN, FALSE, FALSE);
+-        if (!argN)
+-            break;       /* no more parameters */
+-        if (argN[0] == '/')
+-            continue;    /* skip options */
++        if (iterator->is_an_option) continue; /* skip options */
+ 
+         argsProcessed = TRUE;
+-        if (!WCMD_delete_one(thisArg))
+-        {
++        if (!WCMD_delete_one(iterator->unquoted_argument))
+             errorlevel = ERROR_INVALID_FUNCTION;
+-        }
+     }
+ 
+     /* Handle no valid args */
+@@ -1602,10 +1590,10 @@ RETURN_CODE WCMD_echo(const WCHAR *args)
+     trimmed = WCMD_skip_leading_spaces((WCHAR *)args);
+ 
+     if (CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE | SORT_STRINGSORT, trimmed, 2, L"ON", 2) == CSTR_EQUAL &&
+-        *WCMD_skip_leading_spaces(trimmed + 2) == L'\0')
++        *WCMD_skip_leading_spaces(trimmed + 2) == L'\0' && !skipped)
+         echo_mode = TRUE;
+     else if (CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE | SORT_STRINGSORT, trimmed, 3, L"OFF", 3) == CSTR_EQUAL &&
+-             *WCMD_skip_leading_spaces(trimmed + 3) == L'\0')
++             *WCMD_skip_leading_spaces(trimmed + 3) == L'\0' && !skipped)
+         echo_mode = FALSE;
+     else if (!trimmed[0] && !skipped)
+         WCMD_output(WCMD_LoadMessage(WCMD_ECHOPROMPT), echo_mode ? L"ON" : L"OFF");
+@@ -1687,33 +1675,45 @@ static int find_in_array(const WCHAR array[][10], size_t sz, const WCHAR *what)
+  *	Simple on-line help. Help text is stored in the resource file.
+  */
+ 
+-RETURN_CODE WCMD_give_help(WCHAR *args)
++RETURN_CODE WCMD_give_help(struct word_iterator *iterator)
+ {
+-    WCHAR *help_on = WCMD_parameter(args, 0, NULL, FALSE, FALSE);
++    const WCHAR *help_on = NULL;
++    RETURN_CODE return_code = ERROR_INVALID_FUNCTION;
++    int i;
+ 
+     /* yes, return code / errorlevel look inverted, but native does it this way */
+-    if (!*help_on)
+-        WCMD_output_asis(WCMD_LoadMessage(WCMD_ALLHELP));
+-    else
++    while (WCMD_word_iterator_can_advance(iterator) && WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option || help_on)
++        {
++            help_on = L"help";
++            break;
++        }
++        help_on = iterator->unquoted_argument;
++    }
++    if (help_on)
+     {
+-        int i;
+-        /* Display help message for builtin commands */
+         if ((i = find_in_array(inbuilt, ARRAY_SIZE(inbuilt), help_on)) >= 0)
+             WCMD_output_asis(WCMD_LoadMessage(i));
+         else if ((i = find_in_array(externals, ARRAY_SIZE(externals), help_on)) >= 0)
+         {
+-            WCHAR cmd[128];
+-            lstrcpyW(cmd, help_on);
+-            lstrcatW(cmd, L" /?");
+-            WCMD_run_builtin_command(WCMD_HELP, cmd);
++            WCHAR cmd[MAX_PATH];
++            if (wcslen(help_on) + 3 + 1 <= ARRAY_SIZE(cmd))
++            {
++                wcscpy(cmd, help_on);
++                wcscat(cmd, L" /?");
++                WCMD_run_external_full_path(help_on, cmd);
++            }
+         }
+         else
+         {
+             WCMD_output(WCMD_LoadMessage(WCMD_NOCMDHELP), help_on);
+-            return errorlevel = NO_ERROR;
++            return_code = NO_ERROR;
+         }
+     }
+-    return errorlevel = ERROR_INVALID_FUNCTION;
++    else
++        WCMD_output_asis(WCMD_LoadMessage(WCMD_ALLHELP));
++    return errorlevel = return_code;
+ }
+ 
+ /****************************************************************************
+@@ -1725,48 +1725,86 @@ RETURN_CODE WCMD_give_help(WCHAR *args)
+  * FIXME: DOS is supposed to allow labels with spaces - we don't.
+  */
+ 
+-RETURN_CODE WCMD_goto(void)
++RETURN_CODE WCMD_goto(struct word_iterator *iterator)
+ {
+     if (context != NULL)
+     {
+-        WCHAR *paramStart = param1;
+-        HANDLE h;
+-        BOOL ret;
+-
+-        if (!param1[0])
++        while (WCMD_word_iterator_advance(iterator))
+         {
+-            WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOARG));
+-            return ERROR_INVALID_FUNCTION;
++            /* native doesn't care about options, nor extra args, just use first arg */
++            if (iterator->is_an_option) continue;
++            return WCMD_jump_to_label(iterator->raw_argument);
+         }
++        WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOARG));
++    }
++    return ERROR_INVALID_FUNCTION;
++}
+ 
+-        if (!context->batch_file) return ERROR_INVALID_FUNCTION;
+-        /* Handle special :EOF label */
+-        if (lstrcmpiW(L":eof", param1) == 0)
+-        {
+-            context->file_position.QuadPart = WCMD_FILE_POSITION_EOF;
+-            return RETURN_CODE_GOTO;
+-        }
+-        h = CreateFileW(context->batch_file->path_name, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+-                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+-        if (h == INVALID_HANDLE_VALUE)
+-        {
+-            SetLastError(ERROR_FILE_NOT_FOUND);
+-            WCMD_print_error();
++static RETURN_CODE resolve_wildcards(const WCHAR *path, WCHAR *dst, size_t dst_len)
++{
++    RETURN_CODE return_code = NO_ERROR;
++
++    if (wcspbrk(path, L"*?"))
++    {
++        WIN32_FIND_DATAW fd;
++        WCHAR full_path[MAX_PATH];
++        HANDLE hff;
++
++        if (!GetFullPathNameW(path, ARRAY_SIZE(full_path), full_path, NULL))
+             return ERROR_INVALID_FUNCTION;
++
++        hff = FindFirstFileW(full_path, &fd);
++
++        /* resolution on native picks up first entry */
++        if (hff != INVALID_HANDLE_VALUE)
++        {
++            const WCHAR *pos = wcsrchr(full_path, L'\\');
++
++            pos = pos ? pos + 1 : full_path;
++            if (pos - full_path + wcslen(fd.cFileName) < dst_len)
++            {
++                memcpy(dst, full_path, (pos - full_path) * sizeof(WCHAR));
++                wcscpy(dst + (pos - full_path), fd.cFileName);
++            }
++            else
++                return_code = ERROR_INVALID_FUNCTION;
++            FindClose(hff);
+         }
++        else
++            return_code = ERROR_INVALID_FUNCTION;
++    }
++    else if (!GetFullPathNameW(path, dst_len, dst, NULL))
++        return ERROR_INVALID_FUNCTION;
++
++    return return_code;
++}
+ 
+-        /* Support goto :label as well as goto label plus remove trailing chars */
+-        if (*paramStart == ':') paramStart++;
+-        WCMD_set_label_end(paramStart);
+-        TRACE("goto label: '%s'\n", wine_dbgstr_w(paramStart));
++static RETURN_CODE set_current_directory(const WCHAR *path, BOOL change_drive)
++{
++    int dst_drive, curr_drive;
++    WCHAR dst[MAX_PATH];
+ 
+-        ret = WCMD_find_label(h, paramStart, &context->file_position);
+-        CloseHandle(h);
+-        if (ret) return RETURN_CODE_GOTO;
+-        WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOTARGET));
+-        context->file_position.QuadPart = WCMD_FILE_POSITION_EOF;
++    /* Change to that directory */
++    WINE_TRACE("Really changing to directory '%s'\n", wine_dbgstr_w(path));
++
++    if (!GetCurrentDirectoryW(ARRAY_SIZE(dst), dst))
++        return ERROR_INVALID_FUNCTION;
++    curr_drive = (iswalpha(dst[0]) && dst[1] == L':') ? towupper(dst[0]) : -1;
++
++    if (resolve_wildcards(path, dst, ARRAY_SIZE(dst)) != NO_ERROR)
++        return ERROR_INVALID_FUNCTION;
++    dst_drive = (iswalpha(dst[0]) && dst[1] == L':') ? towupper(dst[0]) : curr_drive;
++    if (dst_drive != -1)
++    {
++        /* Set special =C: type environment variable */
++        WCHAR env[4] = {L'=', (WCHAR)dst_drive, L':', L'\0'};
++
++        WINE_TRACE("Setting '%s' to '%s'\n", wine_dbgstr_w(env), wine_dbgstr_w(dst));
++        SetEnvironmentVariableW(env, dst);
+     }
+-    return ERROR_INVALID_FUNCTION;
++    if ((change_drive || curr_drive == dst_drive) && !SetCurrentDirectoryW(dst))
++        return ERROR_INVALID_FUNCTION;
++    return NO_ERROR;
+ }
+ 
+ /*****************************************************************************
+@@ -1775,45 +1813,39 @@ RETURN_CODE WCMD_goto(void)
+  *	Push a directory onto the stack
+  */
+ 
+-RETURN_CODE WCMD_pushd(const WCHAR *args)
++RETURN_CODE WCMD_pushd(struct word_iterator *iterator)
+ {
+     struct env_stack *curdir;
+-    WCHAR *thisdir;
+-    RETURN_CODE return_code;
++    WCHAR *thisdir = NULL;
+ 
+-    if (!*args)
+-        return errorlevel = NO_ERROR;
+-
+-    if (wcschr(args, '/') != NULL) {
+-      SetLastError(ERROR_INVALID_PARAMETER);
+-      WCMD_print_error();
+-      return errorlevel = ERROR_INVALID_FUNCTION;
+-    }
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option)
++        {
++            SetLastError(ERROR_INVALID_PARAMETER);
++            WCMD_print_error();
++            return errorlevel = ERROR_INVALID_FUNCTION;
++        }
+ 
+-    curdir  = xalloc(sizeof(struct env_stack));
+-    thisdir = xalloc(1024 * sizeof(WCHAR));
++        WCMD_word_iterator_extend_rest_of_line(iterator);
++        curdir  = xalloc(sizeof(struct env_stack));
++        thisdir = xalloc(1024 * sizeof(WCHAR));
+ 
+-    /* Change directory using CD code with /D parameter */
+-    lstrcpyW(quals, L"/D");
+-    GetCurrentDirectoryW (1024, thisdir);
++        GetCurrentDirectoryW(1024, thisdir);
+ 
+-    return_code = WCMD_setshow_default(args);
+-    if (return_code != NO_ERROR)
+-    {
+-      free(curdir);
+-      free(thisdir);
+-      return errorlevel = ERROR_INVALID_FUNCTION;
+-    } else {
+-      curdir -> next    = pushd_directories;
+-      curdir -> strings = thisdir;
+-      if (pushd_directories == NULL) {
+-        curdir -> u.stackdepth = 1;
+-      } else {
+-        curdir -> u.stackdepth = pushd_directories -> u.stackdepth + 1;
+-      }
+-      pushd_directories = curdir;
++        if (set_current_directory(iterator->unquoted_argument, TRUE) != NO_ERROR)
++        {
++            free(curdir);
++            free(thisdir);
++            WCMD_output_stderr(WCMD_LoadMessage(WCMD_INVALID_DIRECTORY), iterator->unquoted_argument);
++            return errorlevel = ERROR_INVALID_FUNCTION;
++        }
++        curdir->next = pushd_directories;
++        curdir->strings = thisdir;
++        pushd_directories = curdir;
+     }
+-    return errorlevel = return_code;
++
++    return errorlevel = NO_ERROR;
+ }
+ 
+ 
+@@ -1823,16 +1855,25 @@ RETURN_CODE WCMD_pushd(const WCHAR *args)
+  *	Pop a directory from the stack
+  */
+ 
+-RETURN_CODE WCMD_popd(void)
++RETURN_CODE WCMD_popd(struct word_iterator *iterator)
+ {
+     struct env_stack *temp = pushd_directories;
+ 
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option)
++        {
++            WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++            return errorlevel = ERROR_INVALID_FUNCTION;
++        }
++    }
++
+     if (!pushd_directories)
+         return ERROR_INVALID_FUNCTION;
+ 
+     /* pop the old environment from the stack, and make it the current dir */
+     pushd_directories = temp->next;
+-    SetCurrentDirectoryW(temp->strings);
++    set_current_directory(temp->strings, TRUE); /* FIXME what happens if directory has been deleted after PUSHD? */
+     free(temp->strings);
+     free(temp);
+     return NO_ERROR;
+@@ -2099,60 +2140,76 @@ static RETURN_CODE remove_directory_tree(const WCHAR *name)
+  * Delete a directory.
+  */
+ 
+-RETURN_CODE WCMD_remove_dir(WCHAR *args)
++RETURN_CODE WCMD_remove_dir(struct word_iterator *iterator)
+ {
+-  int   argno         = 0;
+-  int   argsProcessed = 0;
+-  WCHAR *argN         = args;
+-
+-  /* Loop through all args */
+-  while (argN) {
+-    WCHAR *thisArg = WCMD_parameter (args, argno++, &argN, FALSE, FALSE);
+-    if (argN && argN[0] != '/') {
+-      WINE_TRACE("rd: Processing arg %s (quals:%s)\n", wine_dbgstr_w(thisArg),
+-                 wine_dbgstr_w(quals));
+-      argsProcessed++;
+-
+-      /* If subdirectory search not supplied, just try to remove
+-         and report error if it fails (eg if it contains a file) */
+-      if (wcsstr(quals, L"/S") == NULL) {
+-        if (!RemoveDirectoryW(thisArg))
++    int count = 0;
++    BOOL is_quiet = FALSE, is_recursive = FALSE;
++
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option)
+         {
+-            RETURN_CODE return_code = GetLastError();
+-            WCMD_print_error();
+-            return return_code;
++            if (!wcsicmp(iterator->raw_argument, L"/Q")) is_quiet = TRUE;
++            else if (!wcsicmp(iterator->raw_argument, L"/S")) is_recursive = TRUE;
++            else
++            {
++                WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++                return ERROR_INVALID_FUNCTION;
++            }
+         }
++        else count++;
++    }
++    /* Handle no valid args */
++    if (!count)
++    {
++        WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOARG));
++        return ERROR_INVALID_FUNCTION;
++    }
+ 
+-      /* Otherwise recursively remove a directory */
+-      } else {
+-        RETURN_CODE return_code;
+-
+-        /* Ask first */
+-        if (wcsstr(quals, L"/Q") == NULL) {
+-          BOOL  ok;
+-          WCHAR  question[MAXSTRING];
++    WCMD_word_iterator_reset(iterator);
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option) continue;
+ 
+-          /* Ask for confirmation */
+-          wsprintfW(question, L"%s ", thisArg);
+-          ok = WCMD_ask_confirm(question, TRUE, NULL);
++        WINE_TRACE("rd: Processing arg %s (quiet=%u recursive=%u)\n",
++                   wine_dbgstr_w(iterator->unquoted_argument), is_quiet, is_recursive);
+ 
+-          /* Abort if answer is 'N' */
+-          if (!ok) return ERROR_INVALID_FUNCTION;
++        /* If subdirectory search not supplied, just try to remove
++           and report error if it fails (eg if it contains a file) */
++        if (!is_recursive)
++        {
++            if (!RemoveDirectoryW(iterator->unquoted_argument))
++            {
++                RETURN_CODE return_code = GetLastError();
++                WCMD_print_error();
++                return return_code;
++            }
+         }
++        else /* Otherwise recursively remove a directory */
++        {
++            RETURN_CODE return_code;
+ 
+-        /* Do the delete */
+-        return_code = remove_directory_tree(thisArg);
+-        if (return_code) return return_code;
+-      }
++            /* Ask first */
++            if (!is_quiet)
++            {
++                BOOL  ok;
++                WCHAR  question[MAXSTRING];
++
++                /* Ask for confirmation */
++                wsprintfW(question, L"%s ", iterator->unquoted_argument);
++                ok = WCMD_ask_confirm(question, TRUE, NULL);
++
++                /* Abort if answer is 'N' */
++                if (!ok) return ERROR_INVALID_FUNCTION;
++            }
++
++            /* Do the delete */
++            return_code = remove_directory_tree(iterator->unquoted_argument);
++            if (return_code) return return_code;
++        }
+     }
+-  }
+ 
+-  /* Handle no valid args */
+-  if (argsProcessed == 0) {
+-    WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOARG));
+-    return ERROR_INVALID_FUNCTION;
+-  }
+-  return NO_ERROR;
++    return NO_ERROR;
+ }
+ 
+ /****************************************************************************
+@@ -2283,56 +2340,59 @@ static WCHAR *WCMD_dupenv( const WCHAR *env )
+  *  setlocal pushes the environment onto a stack
+  *  Save the environment as unicode so we don't screw anything up.
+  */
+-RETURN_CODE WCMD_setlocal(WCHAR *args)
++RETURN_CODE WCMD_setlocal(struct word_iterator *iterator)
+ {
+-  WCHAR *env;
+-  struct env_stack *env_copy;
+-  WCHAR cwd[MAX_PATH];
+-  BOOL newdelay;
+-  int argno = 0;
+-  WCHAR *argN = args;
++    RETURN_CODE return_code = NOERROR;
++    WCHAR *env;
++    struct env_stack *env_copy;
++    WCHAR cwd[MAX_PATH];
++    BOOL newdelay = delayedsubst;
+ 
+-  /* setlocal does nothing outside of batch programs */
+-  if (!WCMD_is_in_context(NULL))
+-      return NO_ERROR;
+-  newdelay = delayedsubst;
+-  while (argN)
+-  {
+-      WCHAR *thisArg = WCMD_parameter (args, argno++, &argN, FALSE, FALSE);
+-      if (!thisArg || !*thisArg) break;
+-      if (!wcsicmp(thisArg, L"ENABLEDELAYEDEXPANSION"))
+-          newdelay = TRUE;
+-      else if (!wcsicmp(thisArg, L"DISABLEDELAYEDEXPANSION"))
+-          newdelay = FALSE;
+-      /* ENABLE/DISABLE EXTENSIONS ignored for now */
+-      else if (!wcsicmp(thisArg, L"ENABLEEXTENSIONS") || !wcsicmp(thisArg, L"DISABLEEXTENSIONS"))
+-      {}
+-      else
+-          return errorlevel = ERROR_INVALID_FUNCTION;
+-      TRACE("Setting delayed expansion to %d\n", newdelay);
+-  }
++    /* setlocal does nothing outside of batch programs */
++    if (!WCMD_is_in_context(NULL))
++        return NO_ERROR;
++
++    while (return_code == NOERROR && WCMD_word_iterator_advance(iterator))
++    {
++        if (!iterator->is_an_option)
++        {
++            if (!wcsicmp(iterator->raw_argument, L"ENABLEDELAYEDEXPANSION")) newdelay = TRUE;
++            else if (!wcsicmp(iterator->raw_argument, L"DISABLEDELAYEDEXPANSION")) newdelay = FALSE;
++            /* ENABLE/DISABLE EXTENSIONS ignored for now */
++            else if (!wcsicmp(iterator->raw_argument, L"ENABLEEXTENSIONS") ||
++                     !wcsicmp(iterator->raw_argument, L"DISABLEEXTENSIONS"))
++            {}
++            else return_code = ERROR_INVALID_FUNCTION;
++        }
++        else return_code = ERROR_INVALID_FUNCTION;
++    }
+ 
+-  env_copy = xalloc( sizeof(struct env_stack));
++    if (return_code != NOERROR)
++        return errorlevel = return_code;
+ 
+-  env = GetEnvironmentStringsW ();
+-  env_copy->strings = WCMD_dupenv (env);
+-  if (env_copy->strings)
+-  {
+-    env_copy->context = context;
+-    env_copy->next = saved_environment;
+-    env_copy->delayedsubst = delayedsubst;
+-    delayedsubst = newdelay;
+-    saved_environment = env_copy;
+-
+-    /* Save the current drive letter */
+-    GetCurrentDirectoryW(MAX_PATH, cwd);
+-    env_copy->u.cwd = cwd[0];
+-  }
+-  else
+-    free(env_copy);
++    TRACE("Setting delayed expansion to %d\n", newdelay);
+ 
+-  FreeEnvironmentStringsW (env);
+-  return errorlevel = NO_ERROR;
++    env_copy = xalloc( sizeof(struct env_stack));
++
++    env = GetEnvironmentStringsW();
++    env_copy->strings = WCMD_dupenv(env);
++    if (env_copy->strings)
++    {
++        env_copy->context = context;
++        env_copy->next = saved_environment;
++        env_copy->delayedsubst = delayedsubst;
++        delayedsubst = !!newdelay;
++        saved_environment = env_copy;
++
++        /* Save the current drive letter */
++        GetCurrentDirectoryW(MAX_PATH, cwd);
++        env_copy->cwd = cwd[0];
++    }
++    else
++        free(env_copy);
++
++    FreeEnvironmentStringsW(env);
++    return errorlevel = NO_ERROR;
+ }
+ 
+ /*****************************************************************************
+@@ -2394,11 +2454,11 @@ RETURN_CODE WCMD_endlocal(void)
+   }
+ 
+   /* Restore current drive letter */
+-  if (IsCharAlphaW(temp->u.cwd)) {
++  if (IsCharAlphaW(temp->cwd)) {
+     WCHAR envvar[4];
+     WCHAR cwd[MAX_PATH];
+ 
+-    wsprintfW(envvar, L"=%c:", temp->u.cwd);
++    wsprintfW(envvar, L"=%c:", temp->cwd);
+     if (GetEnvironmentVariableW(envvar, cwd, MAX_PATH)) {
+       WINE_TRACE("Resetting cwd to %s\n", wine_dbgstr_w(cwd));
+       SetCurrentDirectoryW(cwd);
+@@ -2411,113 +2471,90 @@ RETURN_CODE WCMD_endlocal(void)
+ }
+ 
+ /*****************************************************************************
+- * WCMD_setshow_default
++ * WCMD_setshow_directory
+  *
+  *	Set/Show the current default directory
+  */
+ 
+-RETURN_CODE WCMD_setshow_default(const WCHAR *args)
++RETURN_CODE WCMD_setshow_directory(struct word_iterator *iterator)
+ {
+-  RETURN_CODE return_code;
+-  BOOL status;
+-  WCHAR string[1024];
+-  WCHAR cwd[1024];
+-  WCHAR *pos;
+-  WIN32_FIND_DATAW fd;
+-  HANDLE hff;
+-
+-  WINE_TRACE("Request change to directory '%s'\n", wine_dbgstr_w(args));
+-
+-  /* Skip /D and trailing whitespace if on the front of the command line */
+-  if (lstrlenW(args) >= 2 &&
+-      CompareStringW(LOCALE_USER_DEFAULT,
+-                     NORM_IGNORECASE | SORT_STRINGSORT,
+-                     args, 2, L"/D", -1) == CSTR_EQUAL) {
+-    args += 2;
+-    while (*args && (*args==' ' || *args=='\t'))
+-      args++;
+-  }
+-
+-  GetCurrentDirectoryW(ARRAY_SIZE(cwd), cwd);
+-  return_code = NO_ERROR;
++    RETURN_CODE return_code = NOERROR;
++    BOOL change_drive = FALSE;
++    WCHAR path[MAX_PATH];
+ 
+-  if (!*args) {
+-    lstrcatW(cwd, L"\r\n");
+-    WCMD_output_asis (cwd);
+-  }
+-  else {
+-    /* Remove any double quotes, which may be in the
+-       middle, eg. cd "C:\Program Files"\Microsoft is ok */
+-    pos = string;
+-    while (*args) {
+-      if (*args != '"') *pos++ = *args;
+-      args++;
+-    }
+-    while (pos > string && (*(pos-1) == ' ' || *(pos-1) == '\t'))
+-      pos--;
+-    *pos = 0x00;
+-
+-    /* Search for appropriate directory */
+-    WINE_TRACE("Looking for directory '%s'\n", wine_dbgstr_w(string));
+-    hff = FindFirstFileW(string, &fd);
+-    if (hff != INVALID_HANDLE_VALUE) {
+-      do {
+-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+-          WCHAR fpath[MAX_PATH];
+-          WCHAR drive[10];
+-          WCHAR dir[MAX_PATH];
+-          WCHAR fname[MAX_PATH];
+-          WCHAR ext[MAX_PATH];
+-
+-          /* Convert path into actual directory spec */
+-          if (!WCMD_get_fullpath(string, ARRAY_SIZE(fpath), fpath, NULL))
+-              return errorlevel = ERROR_INVALID_FUNCTION;
++    WINE_TRACE("Request change to directory '%s'\n", wine_dbgstr_w(&iterator->from[iterator->position]));
+ 
+-          _wsplitpath(fpath, drive, dir, fname, ext);
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option)
++        {
++            if (!wcsicmp(iterator->raw_argument, L"/D")) change_drive = TRUE;
++            else
++            {
++                WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++                return errorlevel = ERROR_INVALID_FUNCTION;
++            }
++            continue;
++        }
++        WCMD_word_iterator_extend_rest_of_line(iterator);
+ 
+-          /* Rebuild path */
+-          wsprintfW(string, L"%s%s%s", drive, dir, fd.cFileName);
+-          break;
++        /* CD <drv>: show current directory of given drive */
++        if (!change_drive &&
++            iswalpha(iterator->unquoted_argument[0]) &&
++            iterator->unquoted_argument[1] == L':' &&
++            iterator->unquoted_argument[2] == L'\0')
++        {
++            WCHAR env[4] = {L'=', towupper(iterator->unquoted_argument[0]), L':', L'\0'};
++            DWORD len = GetEnvironmentVariableW(env, path, ARRAY_SIZE(path));
++            /* in case env var hasn't been set yet */
++            if (!len && (GetLogicalDrives() & (1ul << (env[1] - L'A'))))
++            {
++                path[0] = env[1];
++                path[1] = L':';
++                path[2] = L'\\';
++                path[3] = L'\0';
++                len = 4;
++            }
++            if (len && len < ARRAY_SIZE(path))
++            {
++                WCMD_output_asis(path);
++                WCMD_output_asis(L"\r\n");
++            }
++            else
++            {
++                WCMD_format_string(WCMD_LoadMessage(WCMD_NO_DRIVE));
++                return_code = ERROR_INVALID_FUNCTION;
++            }
+         }
+-      } while (FindNextFileW(hff, &fd) != 0);
+-      FindClose(hff);
++        else
++        {
++            return_code = set_current_directory(iterator->unquoted_argument, change_drive);
++            if (return_code != NO_ERROR)
++                WCMD_format_string(WCMD_LoadMessage(WCMD_INVALID_DIRECTORY), iterator->unquoted_argument);
++        }
++        return errorlevel = return_code;
+     }
+ 
+-    /* Change to that directory */
+-    WINE_TRACE("Really changing to directory '%s'\n", wine_dbgstr_w(string));
+-
+-    status = SetCurrentDirectoryW(string);
+-    if (!status) {
+-      WCMD_print_error ();
+-      return_code = ERROR_INVALID_FUNCTION;
+-    } else {
+-
+-      /* Save away the actual new directory, to store as current location */
+-      GetCurrentDirectoryW(ARRAY_SIZE(string), string);
+-
+-      /* Restore old directory if drive letter would change, and
+-           CD x:\directory /D (or pushd c:\directory) not supplied */
+-      if ((wcsstr(quals, L"/D") == NULL) &&
+-          (param1[1] == ':') && (towupper(param1[0]) != towupper(cwd[0]))) {
+-        SetCurrentDirectoryW(cwd);
+-      }
++    /* no args passed, CD without args */
++    if (change_drive)
++    {
++        WCMD_format_string(WCMD_LoadMessage(WCMD_SYNTAXERR));
++        return_code = ERROR_INVALID_FUNCTION;
+     }
+-
+-    /* Set special =C: type environment variable, for drive letter of
+-       change of directory, even if path was restored due to missing
+-       /D (allows changing drive letter when not resident on that
+-       drive                                                          */
+-    if (IsCharAlphaW(string[0]) && string[1] == L':') {
+-      WCHAR env[4];
+-      lstrcpyW(env, L"=");
+-      memcpy(env+1, string, 2 * sizeof(WCHAR));
+-      env[3] = 0x00;
+-      WINE_TRACE("Setting '%s' to '%s'\n", wine_dbgstr_w(env), wine_dbgstr_w(string));
+-      SetEnvironmentVariableW(env, string);
++    else
++    {
++        if (GetCurrentDirectoryW(ARRAY_SIZE(path), path))
++        {
++            WCMD_output_asis(path);
++            WCMD_output_asis(L"\r\n");
++        }
++        else
++        {
++            WCMD_format_string(WCMD_LoadMessage(WCMD_NO_CURRENT_DIRECTORY));
++            return_code = ERROR_INVALID_FUNCTION;
++        }
+     }
+-
+-  }
+-  return errorlevel = return_code;
++    return errorlevel = return_code;
+ }
+ 
+ /****************************************************************************
+@@ -2931,9 +2968,6 @@ static int WCMD_handleExpression(WCHAR **expr, int *ret, int depth)
+ 
+     /* If we have found anything other than an operator then it's a number/variable */
+     if (wcschr(mathDelims, *pos) == NULL) {
+-      WCHAR *parmstart, *parm, *dupparm;
+-      WCHAR *nextpos;
+-
+       /* Cannot have an expression with var/number twice, without an operator
+          in-between, nor or number following a half constructed << or >> operator */
+       if (lastwasnumber || foundhalf) {
+@@ -2943,6 +2977,7 @@ static int WCMD_handleExpression(WCHAR **expr, int *ret, int depth)
+       lastwasnumber = TRUE;
+ 
+       if (iswdigit(*pos)) {
++        WCHAR *nextpos;
+         /* For a number - just push it onto the stack */
+         int num = wcstoul(pos, &nextpos, 0);
+         WCMD_pushnumber(NULL, num, &varstackhead);
+@@ -2954,12 +2989,15 @@ static int WCMD_handleExpression(WCHAR **expr, int *ret, int depth)
+           goto exprerrorreturn;
+         }
+       } else {
++        WCHAR *start;
++        size_t length;
+ 
+         /* For a variable - just push it onto the stack */
+-        parm = WCMD_parameter_with_delims(pos, 0, &parmstart, FALSE, FALSE, mathDelims);
+-        dupparm = xstrdupW(parm);
+-        WCMD_pushnumber(dupparm, 0, &varstackhead);
+-        pos = parmstart + lstrlenW(dupparm);
++        if (WCMD_next_word(pos, mathDelims, &start, &length, FALSE))
++        {
++            WCMD_pushnumber(WCMD_dup_unquoted(start, length), 0, &varstackhead);
++            pos = start + length;
++        }
+       }
+       continue;
+     }
+@@ -3421,7 +3459,7 @@ RETURN_CODE WCMD_start(WCHAR *args)
+     sei.fMask = SEE_MASK_FLAG_DDEWAIT | SEE_MASK_FLAG_NO_UI;
+     creation_flags = CREATE_NEW_CONSOLE;
+ 
+-    while (!!(thisparam = WCMD_parameter(args, argn, &rawarg, FALSE, FALSE)) && !!rawarg)
++    while (!!(thisparam = WCMD_parameter(args, argn, &rawarg, FALSE)) && !!rawarg)
+     {
+         if (!title && rawarg[0] == '"')
+         {
+@@ -3440,7 +3478,7 @@ RETURN_CODE WCMD_start(WCHAR *args)
+             {
+                 WCHAR *dir = ++qual;
+ 
+-                if (!*dir && !*(dir = WCMD_parameter(args, ++argn, &rawarg, FALSE, FALSE)))
++                if (!*dir && !*(dir = WCMD_parameter(args, ++argn, &rawarg, FALSE)))
+                     WINE_ERR("you must specify a directory path for the /d option\n");
+ 
+                 if (!WCMD_get_fullpath(dir, ARRAY_SIZE(lpDirectory), lpDirectory, NULL))
+@@ -3481,7 +3519,7 @@ RETURN_CODE WCMD_start(WCHAR *args)
+                 FIXME("start /node is ignored\n"); /* FIXME */
+             else if (!_wcsicmp(qual, L"AFFINITY"))
+             {
+-                if (!*(thisparam = WCMD_parameter(args, ++argn, &rawarg, FALSE, FALSE)))
++                if (!*(thisparam = WCMD_parameter(args, ++argn, &rawarg, FALSE)))
+                 {
+                     SetLastError(return_code = ERROR_INVALID_PARAMETER);
+                     WCMD_print_error();
+@@ -3492,7 +3530,7 @@ RETURN_CODE WCMD_start(WCHAR *args)
+             }
+             else if (!_wcsicmp(qual, L"MACHINE"))
+             {
+-                if (!*(thisparam = WCMD_parameter(args, ++argn, &rawarg, FALSE, FALSE)))
++                if (!*(thisparam = WCMD_parameter(args, ++argn, &rawarg, FALSE)))
+                 {
+                     SetLastError(return_code = ERROR_INVALID_PARAMETER);
+                     WCMD_print_error();
+@@ -3525,11 +3563,11 @@ RETURN_CODE WCMD_start(WCHAR *args)
+         argn++;
+     }
+ 
+-    thisparam = WCMD_parameter(args, argn, &rawarg, FALSE, FALSE);
++    thisparam = WCMD_parameter(args, argn, &rawarg, FALSE);
+     if (*(thisparam))
+         wcscpy(path_argument, thisparam);
+ 
+-    if (*(thisparam = WCMD_parameter(args, ++argn, &rawarg, FALSE, FALSE)))
++    if (*(thisparam = WCMD_parameter(args, ++argn, &rawarg, FALSE)))
+         sei.lpParameters = rawarg;
+     else
+         sei.lpParameters = L"";
+@@ -3665,50 +3703,149 @@ RETURN_CODE WCMD_title(const WCHAR *args)
+  * Copy a file to standard output.
+  */
+ 
+-RETURN_CODE WCMD_type(WCHAR *args)
++RETURN_CODE WCMD_type(struct word_iterator *iterator)
+ {
+-  RETURN_CODE return_code;
+-  int   argno         = 0;
+-  WCHAR *argN          = args;
+-  BOOL  writeHeaders  = FALSE;
++    RETURN_CODE return_code;
++    BOOL write_headers;
++    HANDLE hIn, hOut;
++    BOOL is_ascii_out;
++    DWORD console_mode;
++    DWORD file_share_access_flags;
++    unsigned count = 0;
+ 
+-  if (param1[0] == 0x00) {
+-    WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOARG));
+-    return errorlevel = ERROR_INVALID_FUNCTION;
+-  }
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (iterator->is_an_option)
++        {
++            WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++            return errorlevel = ERROR_INVALID_FUNCTION;
++        }
++        count++;
++    }
++    if (!count)
++    {
++        WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOARG));
++        return errorlevel = ERROR_INVALID_FUNCTION;
++    }
++    write_headers = count > 1;
+ 
+-  if (param2[0] != 0x00) writeHeaders = TRUE;
++    return_code = NO_ERROR;
++    hOut = GetStdHandle(STD_OUTPUT_HANDLE);
++    is_ascii_out = GetConsoleMode(hOut, &console_mode);
++    file_share_access_flags = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+ 
+-  /* Loop through all args */
+-  return_code = NO_ERROR;
+-  while (argN) {
+-    WCHAR *thisArg = WCMD_parameter (args, argno++, &argN, FALSE, FALSE);
++    WCMD_word_iterator_reset(iterator);
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        WINE_TRACE("type: Processing arg '%s'\n", wine_dbgstr_w(iterator->unquoted_argument));
+ 
+-    HANDLE hIn, hOut;
+-    DWORD console_mode;
++        if (wcspbrk(iterator->unquoted_argument, L"*?"))
++        {
++            BOOL foundOnlyDirectories = TRUE;
++            WIN32_FIND_DATAW fd;
++            HANDLE hff = INVALID_HANDLE_VALUE;
++            WCHAR *fileNamePart;
++            DWORD till_file_name_part_len;
++            DWORD full_path_len;
++            WCHAR srcpath[MAX_PATH];
+ 
+-    if (!argN) break;
++            hff = FindFirstFileW(iterator->unquoted_argument, &fd);
+ 
+-    WINE_TRACE("type: Processing arg '%s'\n", wine_dbgstr_w(thisArg));
+-    hIn = CreateFileW(thisArg, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+-            FILE_ATTRIBUTE_NORMAL, NULL);
+-    if (hIn == INVALID_HANDLE_VALUE) {
+-      WCMD_print_error ();
+-      WCMD_output_stderr(WCMD_LoadMessage(WCMD_READFAIL), thisArg);
+-      return errorlevel = ERROR_INVALID_FUNCTION;
+-    }
+-    hOut = GetStdHandle(STD_OUTPUT_HANDLE);
++            if (hff == INVALID_HANDLE_VALUE)
++            {
++                DWORD last_error = GetLastError();
++                WCMD_print_error();
++                WCMD_output_stderr(WCMD_LoadMessage(WCMD_READFAIL), iterator->unquoted_argument);
+ 
+-    if (writeHeaders) {
+-      WCMD_output_stderr(L"\n%1\n\n\n", thisArg);
+-    }
++                /* Invalid directory path; Return immediately */
++                if (last_error == ERROR_PATH_NOT_FOUND) break;
++                continue;
++            }
+ 
+-    WCMD_copy_loop(hIn, hOut, GetConsoleMode(hIn, &console_mode) || GetConsoleMode(hOut, &console_mode));
++            write_headers = TRUE;
++            fileNamePart = NULL;
++            srcpath[0] = L'\0';
+ 
+-    CloseHandle (hIn);
+-  }
++            do
++            {
++                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
++                {
++                    WINE_TRACE("Skipping directories\n");
++                    continue;
++                }
+ 
+-  return errorlevel = return_code;
++                foundOnlyDirectories = FALSE;
++
++                /* Compute fileNamePart and till_file_name_part_len only for the first time */
++                if (fileNamePart == NULL)
++                {
++                    fileNamePart = PathFindFileNameW(iterator->unquoted_argument);
++                    till_file_name_part_len = iterator->unquoted_argument - fileNamePart;
++                }
++
++                /* Calculate length till fileNamePart */
++                full_path_len = till_file_name_part_len + wcslen(fd.cFileName);
++
++                if (full_path_len >= MAX_PATH)
++                {
++                    return_code = ERROR_INVALID_FUNCTION;
++                    WCMD_output_stderr(WCMD_LoadMessage(WCMD_FILENAMETOOLONG), iterator->unquoted_argument);
++                    continue;
++                }
++
++                /* Copy to srcpath only if it is empty */
++                if (!srcpath[0])
++                    StringCbCopyNW(srcpath, MAX_PATH, iterator->unquoted_argument, till_file_name_part_len);
++
++                lstrcpyW(srcpath + till_file_name_part_len, fd.cFileName);
++                srcpath[full_path_len] = L'\0';
++
++                WINE_TRACE("type: Expanded arg to'%s'\n", wine_dbgstr_w(srcpath));
++
++                hIn = CreateFileW(srcpath, GENERIC_READ, file_share_access_flags, NULL, OPEN_EXISTING,
++                                  FILE_ATTRIBUTE_NORMAL, NULL);
++
++                if (write_headers) WCMD_output_stderr(L"\n%1\n\n\n", srcpath);
++
++                WCMD_copy_loop(hIn, hOut, is_ascii_out || GetConsoleMode(hIn, &console_mode));
++
++                CloseHandle(hIn);
++
++            } while (FindNextFileW(hff, &fd) != 0);
++
++            FindClose (hff);
++
++            if (foundOnlyDirectories)
++            {
++                return_code = ERROR_INVALID_FUNCTION;
++                WCMD_output_stderr(WCMD_LoadMessage(WCMD_FILENOTFOUND), iterator->unquoted_argument);
++            }
++        }
++        else
++        {
++            hIn = CreateFileW(iterator->unquoted_argument, GENERIC_READ, file_share_access_flags,
++                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++
++            if (hIn == INVALID_HANDLE_VALUE)
++            {
++                DWORD last_error = GetLastError();
++
++                return_code = ERROR_INVALID_FUNCTION;
++                WCMD_print_error();
++                WCMD_output_stderr(WCMD_LoadMessage(WCMD_READFAIL), iterator->unquoted_argument);
++
++                /* Invalid directory path; Return immediately */
++                if (last_error == ERROR_PATH_NOT_FOUND) break;
++                continue;
++            }
++
++            if (write_headers) WCMD_output_stderr(L"\n%1\n\n\n", iterator->unquoted_argument);
++            WCMD_copy_loop(hIn, hOut, is_ascii_out || GetConsoleMode(hIn, &console_mode));
++
++            CloseHandle(hIn);
++        }
++    }
++    return errorlevel = return_code;
+ }
+ 
+ static RETURN_CODE page_file(HANDLE h, ULONG64 file_length, BOOL close_previous)
+@@ -3761,51 +3898,48 @@ static RETURN_CODE page_file(HANDLE h, ULONG64 file_length, BOOL close_previous)
+  *
+  * Output either a file or stdin to screen in pages
+  */
+-RETURN_CODE WCMD_more(WCHAR *args)
++RETURN_CODE WCMD_more(struct word_iterator *iterator)
+ {
+-    int argno = 0;
+-    WCHAR *argN;
++    RETURN_CODE return_code = NO_ERROR;
++    LARGE_INTEGER lizero = {.QuadPart = 0}, lifilelen;
++    HANDLE h;
++    unsigned int count = 0;
+ 
+-    if (param1[0] == 0x00)
+-    {
+-        WINE_TRACE("No parms - working probably in pipe mode\n");
+-        page_file(GetStdHandle(STD_INPUT_HANDLE), 0, FALSE);
+-        WCMD_output_asis(L"\r\n");
+-    }
+-    else
++    /* Loop through all args */
++    WINE_TRACE("Parms supplied - working through each file\n");
++
++    while (WCMD_word_iterator_advance(iterator))
+     {
+-        RETURN_CODE return_code = NO_ERROR;
++        /* FIXME there are actually some options to handle here */
++        if (iterator->is_an_option) continue;
+ 
+-        /* Loop through all args */
+-        WINE_TRACE("Parms supplied - working through each file\n");
++        WINE_TRACE("more: Processing arg '%s'\n", wine_dbgstr_w(iterator->unquoted_argument));
+ 
+-        for (argno = 0; return_code == NO_ERROR; argno++)
++        count++;
++        h = CreateFileW(iterator->unquoted_argument, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
++                        FILE_ATTRIBUTE_NORMAL, NULL);
++        if (h == INVALID_HANDLE_VALUE)
+         {
+-            LARGE_INTEGER lizero = {.QuadPart = 0}, lifilelen;
+-            WCHAR *thisArg = WCMD_parameter(args, argno, &argN, FALSE, FALSE);
+-            HANDLE h;
+-
+-            if (!argN) break;
+-
+-            WINE_TRACE("more: Processing arg '%s'\n", wine_dbgstr_w(thisArg));
+-            h = CreateFileW(thisArg, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+-                            FILE_ATTRIBUTE_NORMAL, NULL);
+-            if (h == INVALID_HANDLE_VALUE)
+-            {
+-                WCMD_print_error();
+-                WCMD_output_stderr(WCMD_LoadMessage(WCMD_READFAIL), thisArg);
+-                break;
+-            }
++            WCMD_print_error();
++            WCMD_output_stderr(WCMD_LoadMessage(WCMD_READFAIL), iterator->unquoted_argument);
++            break;
++        }
++        SetFilePointerEx(h, lizero, &lifilelen, FILE_END);
++        SetFilePointerEx(h, lizero, NULL, FILE_BEGIN);
+ 
+-            SetFilePointerEx(h, lizero, &lifilelen, FILE_END);
+-            SetFilePointerEx(h, lizero, NULL, FILE_BEGIN);
++        return_code = page_file(h, lifilelen.QuadPart, count > 1);
+ 
+-            return_code = page_file(h, lifilelen.QuadPart, argno != 0);
++        CloseHandle(h);
++    }
+ 
+-            CloseHandle(h);
+-        }
++    if (!count)
++    {
++        WINE_TRACE("No parms - working probably in pipe mode\n");
++        return_code = page_file(GetStdHandle(STD_INPUT_HANDLE), 0, FALSE);
++        WCMD_output_asis(L"\r\n");
+     }
+-    return errorlevel = NO_ERROR;
++
++    return errorlevel = return_code;
+ }
+ 
+ /****************************************************************************
+@@ -4198,10 +4332,10 @@ RETURN_CODE WCMD_color(void)
+ 
+ /* We cannot use SetVolumeMountPoint(), because that function forbids setting
+  * arbitrary directories as mount points, whereas mklink /j allows it. */
+-BOOL create_mount_point(const WCHAR *link, const WCHAR *target) {
++BOOL create_mount_point(const WCHAR *full_link, const WCHAR *target) {
+     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+     REPARSE_DATA_BUFFER *data = (void *)buffer;
+-    WCHAR full_link[MAX_PATH], *full_target;
++    WCHAR *full_target;
+     UNICODE_STRING nt_link, nt_target;
+     OBJECT_ATTRIBUTES attr;
+     IO_STATUS_BLOCK io;
+@@ -4210,10 +4344,7 @@ BOOL create_mount_point(const WCHAR *link, const WCHAR *target) {
+     DWORD size;
+     BOOL ret;
+ 
+-    TRACE( "link %s, target %s\n", debugstr_w(link), debugstr_w(target) );
+-
+-    if (!WCMD_get_fullpath(link, ARRAY_SIZE(full_link), full_link, NULL))
+-        return FALSE;
++    TRACE( "link %s, target %s\n", debugstr_w(full_link), debugstr_w(target) );
+ 
+     if (!(size = GetFullPathNameW(target, 0, NULL, NULL)))
+         return FALSE;
+@@ -4275,59 +4406,58 @@ BOOL create_mount_point(const WCHAR *link, const WCHAR *target) {
+  * WCMD_mklink
+  */
+ 
+-RETURN_CODE WCMD_mklink(WCHAR *args)
++RETURN_CODE WCMD_mklink(struct word_iterator *iterator)
+ {
+-    int   argno = 0;
+-    WCHAR *argN = args;
++    RETURN_CODE return_code = NOERROR;
+     BOOL isdir = FALSE;
+     BOOL junction = FALSE;
+     BOOL hard = FALSE;
+-    BOOL ret = FALSE;
+-    WCHAR file1[MAX_PATH];
+-    WCHAR file2[MAX_PATH];
+-
+-    file1[0] = file2[0] = L'\0';
+-
+-    while (argN) {
+-        WCHAR *thisArg = WCMD_parameter (args, argno++, &argN, FALSE, FALSE);
+-
+-        if (!argN) break;
++    BOOL ret = TRUE;
++    WCHAR *file1 = NULL, *file2 = NULL;
+ 
+-        WINE_TRACE("mklink: Processing arg '%s'\n", wine_dbgstr_w(thisArg));
++    while (ret && WCMD_word_iterator_advance(iterator))
++    {
++        WINE_TRACE("mklink: Processing arg '%s'\n", wine_dbgstr_w(iterator->raw_argument));
+ 
+-        if (lstrcmpiW(thisArg, L"/D") == 0)
+-            isdir = TRUE;
+-        else if (lstrcmpiW(thisArg, L"/H") == 0)
+-            hard = TRUE;
+-        else if (lstrcmpiW(thisArg, L"/J") == 0)
+-            junction = TRUE;
+-        else if (*thisArg == L'/')
++        if (!iterator->is_an_option)
+         {
+-            return errorlevel = ERROR_INVALID_FUNCTION;
++            if (!file1) file1 = xstrdupW(iterator->unquoted_argument);
++            else if (!file2) file2 = xstrdupW(iterator->unquoted_argument);
++            else ret = FALSE;
+         }
+         else
+         {
+-            if(!file1[0])
+-                lstrcpyW(file1, thisArg);
+-            else
+-                lstrcpyW(file2, thisArg);
++            if (!wcsicmp(iterator->raw_argument, L"/D")) isdir = TRUE;
++            else if (!wcsicmp(iterator->raw_argument,  L"/H")) hard = TRUE;
++            else if (!wcsicmp(iterator->raw_argument, L"/J")) junction = TRUE;
++            else ret = FALSE;
+         }
+     }
+ 
+-    if (*file1 && *file2)
++    if (file2 && ret)
+     {
+         if (hard)
+             ret = CreateHardLinkW(file1, file2, NULL);
+-        else if(!junction)
++        else if (!junction)
+             ret = CreateSymbolicLinkW(file1, file2, isdir);
+         else
+             ret = create_mount_point(file1, file2);
++        if (!ret)
++        {
++            WCMD_output_stderr(WCMD_LoadMessage(WCMD_READFAIL), file1);
++            return_code = ERROR_INVALID_FUNCTION;
++        }
++    }
++    else
++    {
++        WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++        return_code = ERROR_INVALID_FUNCTION;
+     }
+ 
+-    if (ret) return errorlevel = NO_ERROR;
++    free(file1);
++    free(file2);
+ 
+-    WCMD_output_stderr(WCMD_LoadMessage(WCMD_READFAIL), file1);
+-    return errorlevel = ERROR_INVALID_FUNCTION;
++    return errorlevel = return_code;
+ }
+ 
+ RETURN_CODE WCMD_change_drive(WCHAR drive)
+diff --git a/programs/cmd/cmd.rc b/programs/cmd/cmd.rc
+index ead40fc8..068210fe 100644
+--- a/programs/cmd/cmd.rc
++++ b/programs/cmd/cmd.rc
+@@ -29,6 +29,9 @@ LANGUAGE LANG_ENGLISH, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+ {
++  WCMD_BREAK,
++"BREAK is accepted for compatibility with DOS. It does nothing.\n"
++
+   WCMD_CALL,
+ "CALL <batchfilename> is used within a batch file to execute commands from\n\
+ another batch file. When the batch file exits, control returns to the file\n\
+@@ -408,5 +411,7 @@ Enter HELP <command> for further information on any of the above commands.\n"
+   WCMD_ENDOFFILE, "End of file"
+   WCMD_NUMCOPIED, "%t%1!u! file(s) copied\n"
+   WCMD_NOCOPYTOSELF, "File cannot be copied onto itself.\n"
+-  WCMD_STRING_UNIXFAIL, "Could not translate the specified Unix filename to a DOS filename.\n"
++  WCMD_INVALID_DIRECTORY, "Path %1 isn't a valid directory.\n"
++  WCMD_NO_CURRENT_DIRECTORY, "Can't resolve current directory.\n"
++  WCMD_NO_DRIVE, "The specified drive doesn't exist.\n"
+ }
+diff --git a/programs/cmd/directory.c b/programs/cmd/directory.c
+index 51ffea5b..ab3f6cf7 100644
+--- a/programs/cmd/directory.c
++++ b/programs/cmd/directory.c
+@@ -22,7 +22,6 @@
+ #define WIN32_LEAN_AND_MEAN
+ 
+ #include "wcmd.h"
+-#define WIN32_NO_STATUS
+ #include <pathcch.h>
+ #include <winioctl.h>
+ #include <ddk/ntifs.h>
+@@ -723,205 +722,182 @@ static void init_time_format(void)
+     TRACE("time format: %s\n", wine_dbgstr_w(time_format));
+ }
+ 
+-/*****************************************************************************
+- * WCMD_directory
+- *
+- * List a file directory.
+- *
+- */
+-
+-RETURN_CODE WCMD_directory(WCHAR *args)
++static BOOL parse_dir_options(struct word_iterator *iterator)
+ {
+-  WCHAR path[MAX_PATH], cwd[MAX_PATH];
+-  DWORD status;
+-  CONSOLE_SCREEN_BUFFER_INFO consoleInfo;
+-  WCHAR *p;
+-  WCHAR string[MAXSTRING];
+-  int   argno         = 0;
+-  WCHAR *argN          = args;
+-  WCHAR  lastDrive;
+-  BOOL  trailerReqd = FALSE;
+-  DIRECTORY_STACK *fullParms = NULL;
+-  DIRECTORY_STACK *prevEntry = NULL;
+-  DIRECTORY_STACK *thisEntry = NULL;
+-  WCHAR drive[10];
+-  WCHAR dir[MAX_PATH];
+-  WCHAR fname[MAX_PATH];
+-  WCHAR ext[MAX_PATH];
+-  unsigned num_empty = 0, num_with_data = 0;
+-  RETURN_CODE return_code = NO_ERROR;
+-
+-  /* Prefill quals with (uppercased) DIRCMD env var */
+-  if (GetEnvironmentVariableW(L"DIRCMD", string, ARRAY_SIZE(string))) {
+-    wcsupr( string );
+-    lstrcatW(string,quals);
+-    lstrcpyW(quals, string);
+-  }
++    WCHAR *p;
+ 
+-  byte_total = 0;
+-  file_total = dir_total = 0;
+-
+-  /* Initialize all flags to their defaults as if no DIRCMD or quals */
+-  paged_mode = FALSE;
+-  recurse    = FALSE;
+-  wide       = FALSE;
+-  bare       = FALSE;
+-  lower      = FALSE;
+-  shortname  = FALSE;
+-  usernames  = FALSE;
+-  orderByCol = FALSE;
+-  separator  = TRUE;
+-  dirTime = Written;
+-  dirOrder = Unspecified;
+-  orderReverse = FALSE;
+-  orderGroupDirs = FALSE;
+-  orderGroupDirsReverse = FALSE;
+-  showattrs  = 0;
+-  attrsbits  = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+-
+-  /* Handle args - Loop through so right most is the effective one */
+-  /* Note: /- appears to be a negate rather than an off, eg. dir
+-           /-W is wide, or dir /w /-w /-w is also wide             */
+-  p = quals;
+-  while (*p && (*p=='/' || *p==' ')) {
+-    BOOL negate = FALSE;
+-    if (*p++==' ') continue;  /* Skip / and blanks introduced through DIRCMD */
+-
+-    if (*p=='-') {
+-      negate = TRUE;
+-      p++;
+-    }
+-
+-    WINE_TRACE("Processing arg '%c' (in %s)\n", *p, wine_dbgstr_w(quals));
+-    switch (*p) {
+-    case 'P': if (negate) paged_mode = !paged_mode;
+-              else paged_mode = TRUE;
+-              break;
+-    case 'S': if (negate) recurse = !recurse;
+-              else recurse = TRUE;
+-              break;
+-    case 'W': if (negate) wide = !wide;
+-              else wide = TRUE;
+-              break;
+-    case 'B': if (negate) bare = !bare;
+-              else bare = TRUE;
+-              break;
+-    case 'L': if (negate) lower = !lower;
+-              else lower = TRUE;
+-              break;
+-    case 'X': if (negate) shortname = !shortname;
+-              else shortname = TRUE;
+-              break;
+-    case 'Q': if (negate) usernames = !usernames;
+-              else usernames = TRUE;
+-              break;
+-    case 'D': if (negate) orderByCol = !orderByCol;
+-              else orderByCol = TRUE;
+-              break;
+-    case 'C': if (negate) separator = !separator;
+-              else separator = TRUE;
+-              break;
+-    case 'T': p = p + 1;
+-              if (*p==':') p++;  /* Skip optional : */
+-
+-              if (*p == 'A') dirTime = Access;
+-              else if (*p == 'C') dirTime = Creation;
+-              else if (*p == 'W') dirTime = Written;
+-
+-              /* Support /T and /T: with no parms, default to written */
+-              else if (*p == 0x00 || *p == '/') {
+-                dirTime = Written;
+-                p = p - 1; /* So when step on, move to '/' */
+-              } else {
+-                SetLastError(return_code = ERROR_INVALID_PARAMETER);
+-                WCMD_print_error();
+-                goto exit;
+-              }
+-              break;
+-    case 'O': /* Reset order state for each occurrence of /O, i.e. if DIRCMD contains /O and user
+-                 also specified /O on the command line. */
+-              dirOrder = Unspecified;
+-              orderGroupDirs = FALSE;
+-              orderReverse = FALSE;
+-              orderGroupDirsReverse = FALSE;
+-              p = p + 1;
+-              if (*p==':') p++;  /* Skip optional : */
+-              while (*p && *p != '/') {
+-                WINE_TRACE("Processing subparm '%c' (in %s)\n", *p, wine_dbgstr_w(quals));
++    /* Handle args - Loop through so right most is the effective one
++     * Note: /- appears to be a negate rather than an off, eg. dir
++     * /-W is wide, or dir /w /-w /-w is also wide
++     */
++    while (WCMD_word_iterator_advance(iterator))
++    {
++        if (!iterator->is_an_option) continue;
++
++        WINE_TRACE("Processing option '%s'\n", wine_dbgstr_w(iterator->raw_argument));
++        if (!wcsicmp(iterator->raw_argument, L"/P"))       paged_mode = TRUE;
++        else if (!wcsicmp(iterator->raw_argument, L"/-P")) paged_mode = !paged_mode;
++        else if (!wcsicmp(iterator->raw_argument, L"/S"))  recurse = TRUE;
++        else if (!wcsicmp(iterator->raw_argument, L"/-S")) recurse = !recurse;
++        else if (!wcsicmp(iterator->raw_argument, L"/W"))  wide = TRUE;
++        else if (!wcsicmp(iterator->raw_argument, L"/-W")) wide = !wide;
++        else if (!wcsicmp(iterator->raw_argument, L"/B"))  bare = TRUE;
++        else if (!wcsicmp(iterator->raw_argument, L"/-B")) bare = !bare;
++        else if (!wcsicmp(iterator->raw_argument, L"/L"))  lower = TRUE;
++        else if (!wcsicmp(iterator->raw_argument, L"/-L")) lower = !lower;
++        else if (!wcsicmp(iterator->raw_argument, L"/X"))  shortname = TRUE;
++        else if (!wcsicmp(iterator->raw_argument, L"/-X")) shortname = !shortname;
++        else if (!wcsicmp(iterator->raw_argument, L"/Q"))  usernames = TRUE;
++        else if (!wcsicmp(iterator->raw_argument, L"/-Q")) usernames = !usernames;
++        else if (!wcsicmp(iterator->raw_argument, L"/D"))  orderByCol = TRUE;
++        else if (!wcsicmp(iterator->raw_argument, L"/-D")) orderByCol = !orderByCol;
++        else if (!wcsicmp(iterator->raw_argument, L"/C"))  separator = TRUE;
++        else if (!wcsicmp(iterator->raw_argument, L"/-C")) separator = !separator;
++        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/T", TRUE, &p))
++        {
++            if (towupper(*p) == L'A') dirTime = Access;
++            else if (towupper(*p) == L'C') dirTime = Creation;
++            else if (towupper(*p) == L'W' || !*p) dirTime = Written;
++            else return FALSE;
++        }
++        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/O", TRUE, &p))
++        {
++            /* Reset order state for each occurrence of /O, i.e. if DIRCMD contains /O and user
++               also specified /O on the command line. */
++            dirOrder = Unspecified;
++            orderGroupDirs = FALSE;
++            orderReverse = FALSE;
++            orderGroupDirsReverse = FALSE;
++            for (; *p; p++)
++            {
++                WINE_TRACE("Processing subparm '%lc' (in /O)\n", *p);
+                 /* Options N,E,S,D are mutually-exclusive, first encountered takes precedence. */
+-                switch (*p) {
++                switch (towupper(*p))
++                {
+                 case 'N': if (dirOrder == Unspecified) dirOrder = Name;       break;
+                 case 'E': if (dirOrder == Unspecified) dirOrder = Extension;  break;
+                 case 'S': if (dirOrder == Unspecified) dirOrder = Size;       break;
+                 case 'D': if (dirOrder == Unspecified) dirOrder = Date;       break;
+-                case '-': if (dirOrder == Unspecified) {
+-                            if (*(p+1)=='G') orderGroupDirsReverse=TRUE;
+-                            else if (*(p+1)=='N'||*(p+1)=='E'||*(p+1)=='S'||*(p+1)=='D') orderReverse = TRUE;
+-                          }
+-                          break;
++                case '-': if (dirOrder == Unspecified)
++                    {
++                        if (towupper(p[1]) == L'G') orderGroupDirsReverse = TRUE;
++                        else if (wcschr(L"NEDS", towupper(p[1]))) orderReverse = TRUE;
++                    }
++                    break;
+                 case 'G': orderGroupDirs = TRUE; break;
+-                default:
+-                    SetLastError(return_code = ERROR_INVALID_PARAMETER);
+-                    WCMD_print_error();
+-                    goto exit;
++                default: return FALSE;
+                 }
+-                p++;
+-              }
+-              /* Handle default case of /O specified by itself, with no specific options.
+-                 This is equivalent to /O:GN. */
+-              if (dirOrder == Unspecified && !orderGroupDirs) {
++            }
++            /* Handle default case of /O specified by itself, with no specific options.
++               This is equivalent to /O:GN. */
++            if (dirOrder == Unspecified && !orderGroupDirs)
++            {
+                 orderGroupDirs = TRUE;
+                 orderGroupDirsReverse = FALSE;
+                 dirOrder = Name;
+-              }
+-              p = p - 1; /* So when step on, move to '/' */
+-              break;
+-    case 'A': p = p + 1;
+-              showattrs = 0;
+-              attrsbits = 0;
+-              if (*p==':') p++;  /* Skip optional : */
+-              while (*p && *p != '/') {
+-                BOOL anegate = FALSE;
++            }
++        }
++        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/A", TRUE, &p))
++        {
++            showattrs = 0;
++            attrsbits = 0;
++            for (; *p; p++)
++            {
++                BOOL anegate;
+                 ULONG mask;
+ 
+                 /* Note /A: - options are 'offs' not toggles */
+-                if (*p=='-') {
+-                  anegate = TRUE;
+-                  p++;
+-                }
++                if ((anegate = *p == L'-')) p++;
+ 
+-                WINE_TRACE("Processing subparm '%c' (in %s)\n", *p, wine_dbgstr_w(quals));
+-                switch (*p) {
++                WINE_TRACE("Processing subparm '%c' (in /A)\n", *p);
++                switch (towupper(*p))
++                {
+                 case 'D': mask = FILE_ATTRIBUTE_DIRECTORY; break;
+                 case 'H': mask = FILE_ATTRIBUTE_HIDDEN;    break;
+                 case 'S': mask = FILE_ATTRIBUTE_SYSTEM;    break;
+                 case 'R': mask = FILE_ATTRIBUTE_READONLY;  break;
+                 case 'A': mask = FILE_ATTRIBUTE_ARCHIVE;   break;
+-                default:
+-                    SetLastError(return_code = ERROR_INVALID_PARAMETER);
+-                    WCMD_print_error();
+-                    goto exit;
++                default: return FALSE;
+                 }
+-
+                 /* Keep running list of bits we care about */
+                 attrsbits |= mask;
+ 
+                 /* Mask shows what MUST be in the bits we care about */
+                 if (anegate) showattrs = showattrs & ~mask;
+                 else showattrs |= mask;
++            }
++            WINE_TRACE("Result: showattrs %lx, bits %lx\n", showattrs, attrsbits);
++        }
++        else
++            return FALSE;
++    }
++    return TRUE;
++}
++
++/*****************************************************************************
++ * WCMD_directory
++ *
++ * List a file directory.
++ *
++ */
++
++RETURN_CODE WCMD_directory(struct word_iterator *iterator)
++{
++    WCHAR path[MAX_PATH];
++    DWORD status;
++    CONSOLE_SCREEN_BUFFER_INFO consoleInfo;
++    WCHAR string[MAXSTRING];
++    WCHAR  lastDrive;
++    BOOL  trailerReqd = FALSE;
++    DIRECTORY_STACK *fullParms = NULL;
++    DIRECTORY_STACK *prevEntry = NULL;
++    DIRECTORY_STACK *thisEntry = NULL;
++    WCHAR drive[10];
++    WCHAR dir[MAX_PATH];
++    WCHAR fname[MAX_PATH];
++    WCHAR ext[MAX_PATH];
++    unsigned num_empty = 0, num_with_data = 0;
++    RETURN_CODE return_code = NO_ERROR;
++
++    byte_total = 0;
++    file_total = dir_total = 0;
++
++    /* Initialize all flags to their defaults as if no DIRCMD or quals */
++    paged_mode = FALSE;
++    recurse    = FALSE;
++    wide       = FALSE;
++    bare       = FALSE;
++    lower      = FALSE;
++    shortname  = FALSE;
++    usernames  = FALSE;
++    orderByCol = FALSE;
++    separator  = TRUE;
++    dirTime = Written;
++    dirOrder = Unspecified;
++    orderReverse = FALSE;
++    orderGroupDirs = FALSE;
++    orderGroupDirsReverse = FALSE;
++    showattrs  = 0;
++    attrsbits  = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
++
++    /* gather options from env (if any) */
++    if (GetEnvironmentVariableW(L"DIRCMD", string, ARRAY_SIZE(string)))
++    {
++        struct word_iterator env_iterator;
+ 
+-                p++;
+-              }
+-              p = p - 1; /* So when step on, move to '/' */
+-              WINE_TRACE("Result: showattrs %lx, bits %lx\n", showattrs, attrsbits);
+-              break;
+-    default:
+-              SetLastError(return_code = ERROR_INVALID_PARAMETER);
+-              WCMD_print_error();
+-              goto exit;
++        WCMD_word_iterator_init(&env_iterator, string, STANDARD_DELIMS, WORD_WITH_OPT);
++        if (!parse_dir_options(&env_iterator))
++            return_code = ERROR_INVALID_FUNCTION;
++        WCMD_word_iterator_dispose(&env_iterator);
++    }
++    if (return_code == NO_ERROR && !parse_dir_options(iterator))
++        return_code = ERROR_INVALID_FUNCTION;
++    if (return_code != NO_ERROR)
++    {
++        /* native displays more detailed information here... */
++        WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
++        goto exit;
+     }
+-    p = p + 1;
+-  }
+ 
+   /* Handle conflicting args and initialization */
+   if (bare || shortname) wide = FALSE;
+@@ -942,40 +918,17 @@ RETURN_CODE WCMD_directory(WCHAR *args)
+   init_date_format();
+   init_time_format();
+ 
+-  argno         = 0;
+-  argN          = args;
+-  GetCurrentDirectoryW(MAX_PATH, cwd);
+-  lstrcatW(cwd, L"\\");
+-
+   /* Loop through all args, calculating full effective directory */
+   fullParms = NULL;
+   prevEntry = NULL;
+-  while (argN) {
+-    WCHAR fullname[MAXSTRING];
+-    WCHAR *thisArg = WCMD_parameter(args, argno++, &argN, FALSE, FALSE);
+-    if (argN && argN[0] != '/') {
+-
+-      WINE_TRACE("Found parm '%s'\n", wine_dbgstr_w(thisArg));
+-      if (thisArg[1] == ':' && thisArg[2] == '\\') {
+-        lstrcpyW(fullname, thisArg);
+-      } else if (thisArg[1] == ':' && thisArg[2] != '\\') {
+-        WCHAR envvar[4];
+-        wsprintfW(envvar, L"=%c:", thisArg[0]);
+-        if (!GetEnvironmentVariableW(envvar, fullname, MAX_PATH)) {
+-          wsprintfW(fullname, L"%c:", thisArg[0]);
+-        }
+-        lstrcatW(fullname, L"\\");
+-        lstrcatW(fullname, &thisArg[2]);
+-      } else if (thisArg[0] == '\\') {
+-        memcpy(fullname, cwd, 2 * sizeof(WCHAR));
+-        lstrcpyW(fullname+2, thisArg);
+-      } else {
+-        lstrcpyW(fullname, cwd);
+-        lstrcatW(fullname, thisArg);
+-      }
+-      WINE_TRACE("Using location '%s'\n", wine_dbgstr_w(fullname));
+ 
+-      if (!WCMD_get_fullpath(fullname, ARRAY_SIZE(path), path, NULL)) continue;
++  WCMD_word_iterator_reset(iterator);
++  while (WCMD_word_iterator_advance(iterator))
++  {
++      if (iterator->is_an_option) continue;
++      WINE_TRACE("Found parm '%s'\n", wine_dbgstr_w(iterator->unquoted_argument));
++
++      if (!WCMD_get_fullpath(iterator->unquoted_argument, ARRAY_SIZE(path), path, NULL)) continue;
+ 
+       /*
+        *  If the path supplied does not include a wildcard, and the endpoint of the
+@@ -991,7 +944,8 @@ RETURN_CODE WCMD_directory(WCHAR *args)
+       } else {
+         /* Special case wildcard search with no extension (ie parameters ending in '.') as
+            GetFullPathName strips off the additional '.'                                  */
+-        if (fullname[0] && fullname[lstrlenW(fullname)-1] == '.') lstrcatW(path, L".");
++        if (iterator->unquoted_argument[0] && iterator->unquoted_argument[wcslen(iterator->unquoted_argument) - 1] == L'.')
++            lstrcatW(path, L".");
+       }
+ 
+       WINE_TRACE("Using path '%s'\n", wine_dbgstr_w(path));
+@@ -1015,11 +969,14 @@ RETURN_CODE WCMD_directory(WCHAR *args)
+       lstrcpyW(thisEntry->fileName, fname);
+       lstrcatW(thisEntry->fileName, ext);
+ 
+-    }
+   }
+ 
+   /* If just 'dir' entered, a '*' parameter is assumed */
+   if (fullParms == NULL) {
++    WCHAR cwd[MAX_PATH];
++    GetCurrentDirectoryW(MAX_PATH, cwd);
++    lstrcatW(cwd, L"\\");
++
+     WINE_TRACE("Inserting default '*'\n");
+     fullParms = xalloc(sizeof(DIRECTORY_STACK));
+     fullParms->next = NULL;
+diff --git a/programs/cmd/tests/test_builtins.bat b/programs/cmd/tests/test_builtins.bat
+index 1bd3de55..7711aa91 100644
+--- a/programs/cmd/tests/test_builtins.bat
++++ b/programs/cmd/tests/test_builtins.bat
+@@ -92,18 +92,29 @@ rem call :setError 666 & (start /B I\dont\exist.exe &&echo SUCCESS !errorlevel!|
+ rem can't run this test, generates a nice popup under windows
+ call :setError 666 & (start "" /B /WAIT cmd.exe /c "echo foo & exit /b 1024" &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (start "" /B cmd.exe /c "(choice /C:YN /T:3 /D:Y > NUL) & exit /b 1024" &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++mkdir foo & cd foo
++set "FOO_PATH=%cd%" > NUL
++cd ..
++call :setError 666 & (start /B /WAIT /d "%FOO_PATH%" cmd /s /c "if /I \"%%cd%%\"==\"%FOO_PATH%\" (exit 0) else (exit 1)" >nul &&echo !errorlevel!)
++rd /q /s foo
+ echo --- success/failure for TYPE command
+ mkdir foo & cd foo
++mkdir bar
++mkdir spam
+ echo a > fileA
+ echo b > fileB
+ call :setError 666 & (type &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (type NUL &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (type i\dont\exist\at\all.txt &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+-call :setError 666 & (type file* i\dont\exist\at\all.txt &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ echo ---
+-call :setError 666 & (type i\dont\exist\at\all.txt file* &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+-cd .. && rd /q /s foo
+-
++call :setError 666 & (type file* i\dont\exist\at\all.txt &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++call :setError 666 & (type file* idontexistatall.txt &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++call :setError 666 & (type idontexistatall.txt file* &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++call :setError 666 & (type i\dont\exist\at\all.txt file*&&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++cd ..
++del foo\file*
++call :setError 666 & (type foo\* &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++rd /q /s foo
+ echo --- success/failure for COPY command
+ mkdir foo & cd foo
+ echo a > fileA
+@@ -190,6 +201,7 @@ call :setError 666 & (pushd abc &&echo SUCCESS !errorlevel!||echo FAILURE !error
+ call :setError 666 & (pushd abc &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (popd abc &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (popd &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++call :setError 666 & (pushd "abc/"&&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & popd & echo ERRORLEVEL !errorlevel!
+ cd .. && rd /q /s foo
+ 
+diff --git a/programs/cmd/tests/test_builtins.bat.exp b/programs/cmd/tests/test_builtins.bat.exp
+index 728d9700..14242609 100644
+--- a/programs/cmd/tests/test_builtins.bat.exp
++++ b/programs/cmd/tests/test_builtins.bat.exp
+@@ -62,14 +62,22 @@ FAILURE 1
+ foo@space@
+ SUCCESS 1024
+ SUCCESS 666
++0
+ --- success/failure for TYPE command
+ FAILURE 1
+ SUCCESS 0
+ FAILURE 1
+-@todo_wine@a@space@
+-@todo_wine@b@space@
+-@todo_wine@FAILURE 1
+-@todo_wine@---
++---
++a@space@
++b@space@
++FAILURE 1
++a@space@
++b@space@
++FAILURE 1
++a@space@
++b@space@
++FAILURE 1
++FAILURE 1
+ FAILURE 1
+ --- success/failure for COPY command
+ FAILURE 1
+@@ -123,6 +131,7 @@ SUCCESS 0
+ FAILURE 1
+ SUCCESS 666
+ FAILURE 1
++SUCCESS 0
+ ERRORLEVEL 666
+ --- success/failure for DIR command
+ FAILURE 1
+@@ -167,8 +176,8 @@ FAILURE 1
+ SUCCESS 0
+ FAILURE 1
+ --- success/failure for BREAK command
+-@todo_wine@SUCCESS 666
+-@todo_wine@SUCCESS 666
++SUCCESS 666
++SUCCESS 666
+ --- success/failure for VER command
+ SUCCESS 0
+ SUCCESS 0
+diff --git a/programs/cmd/tests/test_builtins.cmd b/programs/cmd/tests/test_builtins.cmd
+index 36b36699..fea0ff64 100644
+--- a/programs/cmd/tests/test_builtins.cmd
++++ b/programs/cmd/tests/test_builtins.cmd
+@@ -476,6 +476,10 @@ rem result: h3:[h2:[h1,h2],h3]@or_broken@h3:[h2:,h3]
+ rem test  : echo i1|tmp.cmd i2|tmp.cmd i3|tmp.cmd i4
+ rem result: i4:[i3:[i2:[i1,i2],i3],i4]@or_broken@i4:[i3:[i2:,i3],i4]@or_broken@i4:[i3:,i4]
+ del tmp.cmd
++echo --- pipe quoted redirection
++echo| echo 1 > "sp ace"
++if not exist "sp ace" echo failure
++del sp "sp ace"
+ echo --- chain else
+ rem Command arguments are greedy and eat up the 'else' unless terminated by
+ rem brackets, which means the 'else' can only be recognized when the
+@@ -675,18 +679,29 @@ rem call :setError 666 & (start /B I\dont\exist.exe &&echo SUCCESS !errorlevel!|
+ rem can't run this test, generates a nice popup under windows
+ call :setError 666 & (start "" /B /WAIT cmd.exe /c "echo foo & exit /b 1024" &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (start "" /B cmd.exe /c "(choice /C:YN /T:3 /D:Y > NUL) & exit /b 1024" &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++mkdir foo & cd foo
++set "FOO_PATH=%cd%" > NUL
++cd ..
++call :setError 666 & (start /B /WAIT /d "%FOO_PATH%" cmd /s /c "if /I \"%%cd%%\"==\"%FOO_PATH%\" (exit 0) else (exit 1)" >nul &&echo !errorlevel!)
++rd /q /s foo
+ echo --- success/failure for TYPE command
+ mkdir foo & cd foo
++mkdir bar
++mkdir spam
+ echo a > fileA
+ echo b > fileB
+ call :setError 666 & (type &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (type NUL &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (type i\dont\exist\at\all.txt &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+-call :setError 666 & (type file* i\dont\exist\at\all.txt &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ echo ---
+-call :setError 666 & (type i\dont\exist\at\all.txt file* &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+-cd .. && rd /q /s foo
+-
++call :setError 666 & (type file* i\dont\exist\at\all.txt &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++call :setError 666 & (type file* idontexistatall.txt &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++call :setError 666 & (type idontexistatall.txt file* &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++call :setError 666 & (type i\dont\exist\at\all.txt file*&&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++cd ..
++del foo\file*
++call :setError 666 & (type foo\* &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++rd /q /s foo
+ echo --- success/failure for COPY command
+ mkdir foo & cd foo
+ echo a > fileA
+@@ -773,6 +788,7 @@ call :setError 666 & (pushd abc &&echo SUCCESS !errorlevel!||echo FAILURE !error
+ call :setError 666 & (pushd abc &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (popd abc &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & (popd &&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
++call :setError 666 & (pushd "abc/"&&echo SUCCESS !errorlevel!||echo FAILURE !errorlevel!)
+ call :setError 666 & popd & echo ERRORLEVEL !errorlevel!
+ cd .. && rd /q /s foo
+ 
+@@ -2044,8 +2060,10 @@ mkdir bar
+ mkdir baz
+ mkdir pop
+ echo > bazbaz
++echo > notbaz
+ echo --- basic wildcards
+ for %%i in (ba*) do echo %%i
++for %%i in ("ba*" "ba?baz" "notbaz") do echo %%i
+ echo --- wildcards in subdirs
+ echo something>pop\bar1
+ echo something>pop\bar2.txt
+@@ -2129,23 +2147,23 @@ for /R %%i in (.) do call temp.bat "%%i"
+ call :ValidateExpected
+ 
+ echo Plain directory enumeration from provided root
++if "%CD%"=="" goto :SkipBrokenNT4
+ set WINE_expectedresults=4
+ set WINE_expectedresults.1=%WINE_CURDIR%\.
+ set WINE_expectedresults.2=%WINE_CURDIR%\bar\.
+ set WINE_expectedresults.3=%WINE_CURDIR%\baz\.
+ set WINE_expectedresults.4=%WINE_CURDIR%\foo\.
+-if "%CD%"=="" goto :SkipBrokenNT4
+ call :SetExpected
+-for /R "%WINE_CURDIR%" %%i in (.) do call temp.bat "%%i"
++for /R "%WINE_CURDIR%"\. %%i in (.) do call temp.bat "%%i"
+ call :ValidateExpected
+ :SkipBrokenNT4
+ 
+-echo File enumeration
++echo --- File enumeration
+ set WINE_expectedresults=2
+ set WINE_expectedresults.1=%WINE_CURDIR%\baz\bazbaz
+ set WINE_expectedresults.2=%WINE_CURDIR%\bazbaz
+ call :SetExpected
+-for /R %%i in (baz*) do call temp.bat "%%i"
++for /R %%i in (b"a"z*) do call temp.bat "%%i"
+ call :ValidateExpected
+ 
+ echo File enumeration from provided root
+@@ -2153,31 +2171,31 @@ set WINE_expectedresults=2
+ set WINE_expectedresults.1=%WINE_CURDIR%\baz\bazbaz
+ set WINE_expectedresults.2=%WINE_CURDIR%\bazbaz
+ call :SetExpected
+-for /R %%i in (baz*) do call temp.bat "%%i"
++for /R "%WINE_CURDIR%"\. %%i in (baz*) do call temp.bat "%%i"
+ call :ValidateExpected
+ 
+ echo Mixed enumeration
+ set WINE_expectedresults=6
+-set WINE_expectedresults.1=%WINE_CURDIR%\.
+-set WINE_expectedresults.2=%WINE_CURDIR%\bar\.
+-set WINE_expectedresults.3=%WINE_CURDIR%\baz\.
++set WINE_expectedresults.1=%WINE_CURDIR%\"".
++set WINE_expectedresults.2=%WINE_CURDIR%\bar\"".
++set WINE_expectedresults.3=%WINE_CURDIR%\baz\"".
+ set WINE_expectedresults.4=%WINE_CURDIR%\baz\bazbaz
+ set WINE_expectedresults.5=%WINE_CURDIR%\bazbaz
+-set WINE_expectedresults.6=%WINE_CURDIR%\foo\.
++set WINE_expectedresults.6=%WINE_CURDIR%\foo\"".
+ call :SetExpected
+-for /R %%i in (. baz*) do call temp.bat "%%i"
++for /R %%i in ("". b"a"z*) do call temp.bat "%%i"
+ call :ValidateExpected
+ 
+ echo Mixed enumeration from provided root
+ set WINE_expectedresults=6
+-set WINE_expectedresults.1=%WINE_CURDIR%\.
+-set WINE_expectedresults.2=%WINE_CURDIR%\bar\.
+-set WINE_expectedresults.3=%WINE_CURDIR%\baz\.
++set WINE_expectedresults.1=%WINE_CURDIR%\"".
++set WINE_expectedresults.2=%WINE_CURDIR%\bar\"".
++set WINE_expectedresults.3=%WINE_CURDIR%\baz\"".
+ set WINE_expectedresults.4=%WINE_CURDIR%\baz\bazbaz
+ set WINE_expectedresults.5=%WINE_CURDIR%\bazbaz
+-set WINE_expectedresults.6=%WINE_CURDIR%\foo\.
++set WINE_expectedresults.6=%WINE_CURDIR%\foo\"".
+ call :SetExpected
+-for /R %%i in (. baz*) do call temp.bat "%%i"
++for /R "%WINE_CURDIR%"\. %%i in ("". b"a"z*) do call temp.bat "%%i"
+ call :ValidateExpected
+ 
+ echo With duplicates enumeration
+@@ -2258,6 +2276,10 @@ for /L %%i in (2,2,1) do (
+   echo %%i
+   echo FAILED
+ )
++rem test exotic bits (quotes, errors...)
++for /L %%i in ("1",2,1) do echo %%i
++for /L %%i in (-,2,1) do echo %%i
++for /L %%i in (--1,2,1) do echo %%i
+ echo --- rems inside for loops
+ for /f %%i IN ("hello") DO (
+    REM foo|echo ERROR unexpected execution 1
+@@ -3158,6 +3180,9 @@ dir /B /O:G-NE
+ echo ---
+ dir /B /O:G-E-N
+ echo ---
++set DIRCMD=/O:G-E-N
++dir /B
++echo ---
+ set DIRCMD=/O:GN
+ dir /B /O:G-N
+ set DIRCMD=
+@@ -3495,21 +3520,21 @@ erase /q test.bat 2> NUL
+ 
+ echo ------------ Testing SHIFT ------------
+ 
+-call :shiftFun p1 p2 p3 p4 p5
++call :shiftFun "p1" "p2" p3 /p4a/p4b p5
+ goto :endShiftFun
+ 
+ :shiftFun
+-echo '%1' '%2' '%3' '%4' '%5'
++echo '%0'/'%~0' '%1'/'%~1' '%2' '%3' '%4' '%5' '%*'
+ shift
+-echo '%1' '%2' '%3' '%4' '%5'
++echo '%0'/'%~0' '%1'/'%~1' '%2' '%3' '%4' '%5' '%*'
+ shift@tab@ /1
+-echo '%1' '%2' '%3' '%4' '%5'
++echo '%0'/'%~0' '%1'/'%~1' '%2' '%3' '%4' '%5' '%*'
+ shift /2
+-echo '%1' '%2' '%3' '%4' '%5'
++echo '%0'/'%~0' '%1'/'%~1' '%2' '%3' '%4' '%5' '%*'
+ shift /-1
+-echo '%1' '%2' '%3' '%4' '%5'
++echo '%0'/'%~0' '%1'/'%~1' '%2' '%3' '%4' '%5' '%*'
+ shift /0
+-echo '%1' '%2' '%3' '%4' '%5'
++echo '%0'/'%~0' '%1'/'%~1' '%2' '%3' '%4' '%5' '%*'
+ goto :eof
+ :endShiftFun
+ 
+@@ -4323,6 +4348,21 @@ if errorlevel 1 echo Normal+tab+garbage drive change failed
+ 
+ popd
+ 
++echo ------------ Testing drive env variables ----------
++echo if /I not "%%=c:%%"=="%%1" @echo failure %%2 > tev.bat
++set WINE_pwd=%CD%
++pushd c:\
++call %WINE_pwd%\tev.bat c:\ 1
++cd windows
++call %WINE_pwd%\tev.bat c:\windows 2
++pushd c:\windows\system32
++call %WINE_pwd%\tev.bat c:\windows\system32 3
++popd
++call %WINE_pwd%\tev.bat c:\windows 4
++popd
++rm /q tev.bat
++set WINE_pwd=
++
+ echo ------------ Testing length wrt. MAX_PATH ------------
+ rem native cmd limits all path lengths to MAX_PATH=260
+ pushd c:\
+diff --git a/programs/cmd/tests/test_builtins.cmd.exp b/programs/cmd/tests/test_builtins.cmd.exp
+index d2058e70..1c6a4742 100644
+--- a/programs/cmd/tests/test_builtins.cmd.exp
++++ b/programs/cmd/tests/test_builtins.cmd.exp
+@@ -429,6 +429,7 @@ c4:[c3:[c2:[c1,c2],c3],c4]@or_broken@c4:[c3:[c2:,c3],c4]@or_broken@c4:[c3:,c4]
+ d2:[d1,d2]
+ e3:[e2:[e1,e2],e3]@or_broken@e3:[e2:,e3]
+ f4:[f3:[f2:[f1,f2],f3],f4]@or_broken@f4:[f3:[f2:,f3],f4]@or_broken@f4:[f3:,f4]
++--- pipe quoted redirection
+ --- chain else
+ a1
+ b2
+@@ -581,14 +582,22 @@ FAILURE 1
+ foo@space@
+ SUCCESS 1024
+ SUCCESS 666
++0
+ --- success/failure for TYPE command
+ FAILURE 1
+ SUCCESS 0
+ FAILURE 1
+-@todo_wine@a@space@
+-@todo_wine@b@space@
+-@todo_wine@FAILURE 1
+-@todo_wine@---
++---
++a@space@
++b@space@
++FAILURE 1
++a@space@
++b@space@
++FAILURE 1
++a@space@
++b@space@
++FAILURE 1
++FAILURE 1
+ FAILURE 1
+ --- success/failure for COPY command
+ FAILURE 1
+@@ -642,6 +651,7 @@ SUCCESS 0
+ FAILURE 1
+ SUCCESS 666
+ FAILURE 1
++SUCCESS 0
+ ERRORLEVEL 666
+ --- success/failure for DIR command
+ FAILURE 1
+@@ -686,8 +696,8 @@ FAILURE 1
+ SUCCESS 0
+ FAILURE 1
+ --- success/failure for BREAK command
+-@todo_wine@SUCCESS 666
+-@todo_wine@SUCCESS 666
++SUCCESS 666
++SUCCESS 666
+ --- success/failure for VER command
+ SUCCESS 0
+ SUCCESS 0
+@@ -1406,6 +1416,9 @@ b 1 3
+ "h"
+ --- basic wildcards
+ bazbaz
++bazbaz
++bazbaz
++"notbaz"
+ --- wildcards in subdirs
+ pop\bar1@space@
+ pop\bar2.txt@space@
+@@ -1420,7 +1433,7 @@ Expected second line
+ --- for /R
+ Plain directory enumeration
+ Plain directory enumeration from provided root
+-File enumeration
++@todo_wine@--- File enumeration
+ File enumeration from provided root
+ Mixed enumeration
+ Mixed enumeration from provided root
+@@ -1471,6 +1484,9 @@ ErrorLevel 0
+ -1
+ 1
+ 3
++0
++0
++0
+ --- rems inside for loops
+ --- ifs inside for loops
+ a1
+@@ -1926,6 +1942,12 @@ a1.aa
+ ---
+ a2.ac
+ a1.ab
++a1.ac
++a2.aa
++a1.aa
++---
++a2.ac
++a1.ab
+ a2.aa
+ a1.ac
+ a1.aa
+@@ -1973,7 +1995,7 @@ footype=foo_opencmd
+ footype=cmd.exe /c "echo '%1'"
+ '@drive@@path@foobar\test.foo'@or_broken@Skipped as not enough permissions
+ footype=cmd.exe /c "echo '%*'"
+-@todo_wine@' one two three'@or_broken@Skipped as not enough permissions
++' one two three'@or_broken@Skipped as not enough permissions
+ foobar@or_broken@Skipped as not enough permissions
+ --- resetting association
+ original value@or_broken@buggyXP@or_broken@!WINE_FOO!
+@@ -2040,12 +2062,12 @@ bat bar@space@
+ bar@space@
+ bat bar@space@
+ ------------ Testing SHIFT ------------
+-'p1' 'p2' 'p3' 'p4' 'p5'
+-'p2' 'p3' 'p4' 'p5' ''
+-'p3' 'p4' 'p5' '' ''
+-'p3' 'p5' '' '' ''
+-'p3' 'p5' '' '' ''
+-'p5' '' '' '' ''
++':shiftFun'/':shiftFun' '"p1"'/'p1' '"p2"' 'p3' '/p4a/p4b' 'p5' '"p1" "p2" p3 /p4a/p4b p5'
++'"p1"'/'p1' '"p2"'/'p2' 'p3' '/p4a/p4b' 'p5' '' '"p1" "p2" p3 /p4a/p4b p5'
++'"p1"'/'p1' 'p3'/'p3' '/p4a/p4b' 'p5' '' '' '"p1" "p2" p3 /p4a/p4b p5'
++'"p1"'/'p1' 'p3'/'p3' 'p5' '' '' '' '"p1" "p2" p3 /p4a/p4b p5'
++'"p1"'/'p1' 'p3'/'p3' 'p5' '' '' '' '"p1" "p2" p3 /p4a/p4b p5'
++'p3'/'p3' 'p5'/'p5' '' '' '' '' '"p1" "p2" p3 /p4a/p4b p5'
+ ------------ Testing cmd invocation ------------
+ --- a batch file can delete itself
+ file correctly deleted
+@@ -2280,6 +2302,7 @@ Normal+space+garbage
+ Quoted should fail
+ Normal+tab
+ Normal+tab+garbage
++------------ Testing drive env variables ----------
+ ------------ Testing length wrt. MAX_PATH ------------
+ @todo_wine@21
+ Success
+diff --git a/programs/cmd/tests/test_cmdline.cmd b/programs/cmd/tests/test_cmdline.cmd
+index 8f3143d0..46431f3a 100644
+--- a/programs/cmd/tests/test_cmdline.cmd
++++ b/programs/cmd/tests/test_cmdline.cmd
+@@ -101,6 +101,8 @@ echo @echo 2 > "saytwo.bat"
+ echo @echo 3 > "say (3).bat"
+ echo @echo 4 > "say .bat"
+ echo @echo 5 > "bazbaz(5).bat"
++mkdir "foo (1)"
++echo @echo 6 > "foo (1)\saysix.bat"
+ 
+ echo ------ Testing invocation of batch files ----------
+ call say one
+@@ -145,6 +147,9 @@ cmd /c s"aytwo
+ if errorlevel 2 echo error %ErrorLevel%
+ cmd /c say (3)
+ call :setError 0
++cmd /c "say (3)"
++if errorlevel 2 echo error %ErrorLevel%
++call :setError 0
+ cmd /c say" (3)"
+ if errorlevel 2 echo error %ErrorLevel%
+ call :setError 0
+@@ -155,6 +160,7 @@ rem Deliberately invoking a fully qualified batch name containing a bracket
+ rem should fail, as a bracket is a command delimiter.
+ cmd /c "bazbaz(5).bat"
+ if errorlevel 1 echo Passed
++cmd /c "foo (1)\saysix.bat"
+ 
+ echo ---------- Testing CMD /C quoting -----------------
+ cmd /c @echo "hi"
+@@ -172,7 +178,7 @@ cmd /c "say one
+ call :setError 0
+ cmd /c "say"" one"
+ if errorlevel 2 echo error %ErrorLevel%
+-rem cond 3 - special char - first test fails on Vista, W2K8!
++rem cond 3 - special char
+ cmd /c "say (3)"
+ cmd /c ""say (3)""
+ rem cond 4 - no spaces (quotes make no difference here)
+@@ -284,6 +290,8 @@ call tell(12(34)
+ call tell(12;34)
+ echo --------- Finished  --------------
+ del tell.bat say*.* bazbaz*.bat
++del "foo (1)\saysix.bat"
++rmdir "foo (1)"
+ exit
+ :setError
+ exit /B %1
+diff --git a/programs/cmd/tests/test_cmdline.cmd.exp b/programs/cmd/tests/test_cmdline.cmd.exp
+index cb9d306b..e8b25046 100644
+--- a/programs/cmd/tests/test_cmdline.cmd.exp
++++ b/programs/cmd/tests/test_cmdline.cmd.exp
+@@ -71,8 +71,10 @@ var=33@space@
+ 2@space@
+ 0@space@
+ 3@space@
++3@space@
+ 4@space@
+ Passed
++6@space@
+ ---------- Testing CMD /C quoting -----------------
+ "hi"
+ 1@space@
+@@ -82,7 +84,7 @@ Passed
+ 1@space@
+ 0@space@
+ 0@space@
+-0@space@@or_broken@3@space@
++3@space@
+ 3@space@
+ 2@space@
+ 2@space@
+diff --git a/programs/cmd/wcmd.h b/programs/cmd/wcmd.h
+index dc461ccc..50539e4a 100644
+--- a/programs/cmd/wcmd.h
++++ b/programs/cmd/wcmd.h
+@@ -162,27 +162,42 @@ static inline BOOL WCMD_is_break(RETURN_CODE return_code)
+     return return_code == RETURN_CODE_ABORTED || return_code == RETURN_CODE_GOTO;
+ }
+ 
++struct split_command
++{
++    const WCHAR          *command;	    /* The whole command line invoked the batch file */
++    unsigned              num_arguments;
++    struct
++    {
++        /* Note: command is at max MAXSTRING = 8192 = 2^13 bytes long */
++        unsigned start_pos : 13, length : 13;
++        const WCHAR *raw_string;
++        const WCHAR *unquoted_string;
++    } *arguments; /* num_arguments */
++};
++
+ BOOL WCMD_print_volume_information(const WCHAR *);
+ 
++struct word_iterator;
++
+ RETURN_CODE WCMD_assoc(const WCHAR *, BOOL);
+ RETURN_CODE WCMD_call(WCHAR *command);
+-RETURN_CODE WCMD_choice(WCHAR *);
+-RETURN_CODE WCMD_clear_screen(void);
++RETURN_CODE WCMD_choice(struct word_iterator *);
++RETURN_CODE WCMD_clear_screen(struct word_iterator *);
+ RETURN_CODE WCMD_color(void);
+-RETURN_CODE WCMD_copy(WCHAR *);
+-RETURN_CODE WCMD_create_dir(WCHAR *);
+-RETURN_CODE WCMD_delete(WCHAR *);
+-RETURN_CODE WCMD_directory(WCHAR *);
++RETURN_CODE WCMD_copy(struct word_iterator *);
++RETURN_CODE WCMD_create_dir(struct word_iterator *);
++RETURN_CODE WCMD_delete(struct word_iterator *);
++RETURN_CODE WCMD_directory(struct word_iterator *);
+ RETURN_CODE WCMD_echo(const WCHAR *);
+ RETURN_CODE WCMD_endlocal(void);
+ void WCMD_enter_paged_mode(const WCHAR *);
+ RETURN_CODE WCMD_exit(void);
+ BOOL WCMD_get_fullpath(const WCHAR *, SIZE_T, WCHAR *, WCHAR **);
+-RETURN_CODE WCMD_give_help(WCHAR *args);
+-RETURN_CODE WCMD_goto(void);
++RETURN_CODE WCMD_give_help(struct word_iterator *);
++RETURN_CODE WCMD_goto(struct word_iterator *);
+ RETURN_CODE WCMD_label(void);
+ void WCMD_leave_paged_mode(void);
+-RETURN_CODE WCMD_more(WCHAR *);
++RETURN_CODE WCMD_more(struct word_iterator *);
+ RETURN_CODE WCMD_move (void);
+ WCHAR* WINAPIV WCMD_format_string(const WCHAR *format, ...);
+ void WINAPIV WCMD_output(const WCHAR *format, ...);
+@@ -191,14 +206,14 @@ RETURN_CODE WCMD_output_asis(const WCHAR *message);
+ RETURN_CODE WCMD_output_flush(void);
+ RETURN_CODE WCMD_output_asis_stderr(const WCHAR *message);
+ RETURN_CODE WCMD_pause(void);
+-RETURN_CODE WCMD_popd(void);
++RETURN_CODE WCMD_popd(struct word_iterator *);
+ void WCMD_print_error (void);
+-RETURN_CODE WCMD_pushd(const WCHAR *args);
+-RETURN_CODE WCMD_remove_dir(WCHAR *command);
++RETURN_CODE WCMD_pushd(struct word_iterator *);
++RETURN_CODE WCMD_remove_dir(struct word_iterator *);
+ RETURN_CODE WCMD_rename(void);
+-RETURN_CODE WCMD_setlocal(WCHAR *args);
++RETURN_CODE WCMD_setlocal(struct word_iterator *);
+ RETURN_CODE WCMD_setshow_date(void);
+-RETURN_CODE WCMD_setshow_default(const WCHAR *args);
++RETURN_CODE WCMD_setshow_directory(struct word_iterator *);
+ RETURN_CODE WCMD_setshow_env(WCHAR *command);
+ RETURN_CODE WCMD_setshow_path(const WCHAR *args);
+ RETURN_CODE WCMD_setshow_prompt(void);
+@@ -206,21 +221,65 @@ RETURN_CODE WCMD_setshow_time(void);
+ RETURN_CODE WCMD_shift(const WCHAR *args);
+ RETURN_CODE WCMD_start(WCHAR *args);
+ RETURN_CODE WCMD_title(const WCHAR *);
+-RETURN_CODE WCMD_type(WCHAR *);
++RETURN_CODE WCMD_type(struct word_iterator *);
+ RETURN_CODE WCMD_verify(void);
+ RETURN_CODE WCMD_version(void);
+ RETURN_CODE WCMD_volume(void);
+-RETURN_CODE WCMD_mklink(WCHAR *args);
++RETURN_CODE WCMD_mklink(struct word_iterator *);
+ RETURN_CODE WCMD_change_drive(WCHAR drive);
+ 
+-WCHAR *WCMD_fgets (WCHAR *buf, DWORD n, HANDLE stream);
+-WCHAR *WCMD_parameter (WCHAR *s, int n, WCHAR **start, BOOL raw, BOOL wholecmdline);
+-WCHAR *WCMD_parameter_with_delims (WCHAR *s, int n, WCHAR **start, BOOL raw,
+-                                   BOOL wholecmdline, const WCHAR *delims);
++WCHAR *WCMD_fgets(WCHAR *buf, DWORD n, HANDLE stream);
++BOOL WCMD_next_word(const WCHAR *s, const WCHAR *delims, WCHAR **start, size_t *length, BOOL with_empty);
++WCHAR *WCMD_dup(const WCHAR *s, size_t length);
++WCHAR *WCMD_dup_unquoted(const WCHAR *s, size_t length);
++struct word_iterator
++{
++    /* internal fields, do not not use them */
++    const WCHAR *from;
++    size_t position, length;
++    /* flags at creation time */
++    const WCHAR *delimiters;
++    unsigned int flags;
++    /* getters */
++    WCHAR *raw_argument;
++    WCHAR *unquoted_argument;
++    BOOL is_an_option;
++};
++#define WORD_WITH_OPT 0x01
++#define WORD_WITH_QUOTED_OPT 0x02
++#define WORD_WITH_EMPTY_LAST_ARG 0x04
++
++struct word_iterator *WCMD_word_iterator_init(struct word_iterator *iterator, const WCHAR *string, const WCHAR *delims, unsigned int flags);
++BOOL WCMD_word_iterator_advance(struct word_iterator *iterator);
++BOOL WCMD_word_iterator_can_advance(struct word_iterator *iterator);
++BOOL WCMD_word_iterator_advance_if_option_arg(struct word_iterator *iterator, const WCHAR *opt, BOOL optsep, WCHAR **arg);
++static inline void WCMD_word_iterator_dispose(struct word_iterator *iterator)
++{
++    free(iterator->raw_argument);
++    free(iterator->unquoted_argument);
++}
++static inline void WCMD_word_iterator_reset(struct word_iterator *iterator)
++{
++    iterator->position = 0;
++    iterator->length = 0;
++    free(iterator->raw_argument);
++    free(iterator->unquoted_argument);
++    iterator->raw_argument = NULL;
++    iterator->unquoted_argument = NULL;
++}
++void WCMD_word_iterator_extend_rest_of_line(struct word_iterator *iterator);
++
++WCHAR *WCMD_parameter(WCHAR *s, int n, WCHAR **start, BOOL raw);
++WCHAR *WCMD_parameter_with_delims(WCHAR *s, int n, WCHAR **start, BOOL raw, const WCHAR *delims);
++#define SPACE_DELIMS      L" \t"
++#define STANDARD_DELIMS   SPACE_DELIMS L",=;"
++#define EXECUTABLE_DELIMS STANDARD_DELIMS L"("
+ WCHAR *WCMD_skip_leading_spaces (WCHAR *string);
+ BOOL WCMD_keyword_ws_found(const WCHAR *keyword, const WCHAR *ptr);
+ void WCMD_HandleTildeModifiers(WCHAR **start, BOOL atExecute);
+-
++BOOL WCMD_split_command_build(const WCHAR *from, struct split_command *split_command);
++void WCMD_split_command_dispose(struct split_command *split_command);
++BOOL WCMD_split_command_get_positional_argument(struct split_command *split_command, WCHAR arg_char, const WCHAR **start);
+ WCHAR *WCMD_strip_quotes(WCHAR *cmd);
+ WCHAR *WCMD_LoadMessage(UINT id);
+ WCHAR *WCMD_strsubstW(WCHAR *start, const WCHAR* next, const WCHAR* insert, int len);
+@@ -240,16 +299,17 @@ struct search_command
+     BOOL has_extension; /* if extension was given to input */
+     BOOL is_command_file; /* when has_path is set, tells whether its a command file, or an external executable */
+     int cmd_index; /* potential index to builtin command */
++    size_t end_command; /* offset in passed command string where command ends (followed by optional separator and then arguments) */
+ };
+ 
+-RETURN_CODE WCMD_search_command(WCHAR *command, struct search_command *sc, BOOL fast);
++RETURN_CODE WCMD_search_command(const WCHAR *command, struct search_command *sc, BOOL fast);
+ 
+ RETURN_CODE WCMD_call_batch(const WCHAR *, WCHAR *);
+ RETURN_CODE WCMD_call_command(WCHAR *command);
+ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd);
++RETURN_CODE WCMD_run_external_full_path(const WCHAR *file, WCHAR *full_cmdline);
+ 
+-BOOL WCMD_find_label(HANDLE h, const WCHAR*, LARGE_INTEGER *pos);
+-void WCMD_set_label_end(WCHAR *string);
++RETURN_CODE WCMD_jump_to_label(WCHAR *label);
+ 
+ RETURN_CODE WCMD_ctrlc_status(void);
+ 
+@@ -300,7 +360,7 @@ struct batch_file
+ 
+ struct batch_context
+ {
+-    WCHAR                *command;	    /* The command which invoked the batch file */
++    struct split_command  split_command;
+     LARGE_INTEGER         file_position;
+     int                   shift_count[10];  /* Offset in terms of shifts for %0 - %9 */
+     struct batch_context *prev_context;     /* Pointer to the previous context block */
+@@ -315,11 +375,7 @@ struct env_stack
+ {
+     struct batch_context *context;
+     struct env_stack *next;
+-    union
+-    {
+-        int     stackdepth;   /* Only used for pushd and popd */
+-        WCHAR   cwd;          /* Only used for set/endlocal   */
+-    } u;
++    WCHAR cwd;                /* Only used for set/endlocal   */
+     WCHAR *strings;
+     BOOL delayedsubst;        /* Is delayed substitution in effect */
+ };
+@@ -392,7 +448,7 @@ static inline BOOL WCMD_is_in_context(const WCHAR *ext)
+ #define WCMD_CHDIR     2
+ #define WCMD_CLS       3
+ #define WCMD_COPY      4
+-/* no longer used slot */
++#define WCMD_BREAK     5
+ #define WCMD_DATE      6
+ #define WCMD_DEL       7
+ #define WCMD_DIR       8
+@@ -444,55 +500,57 @@ extern WCHAR anykey[];
+ extern WCHAR version_string[];
+ 
+ /* Translated messages */
+-#define WCMD_ALLHELP          1000
+-#define WCMD_CONFIRM          1001
+-#define WCMD_YES              1002
+-#define WCMD_NO               1003
+-#define WCMD_NOASSOC          1004
+-#define WCMD_NOFTYPE          1005
+-#define WCMD_OVERWRITE        1006
+-#define WCMD_MORESTR          1007
+-#define WCMD_TRUNCATEDLINE    1008
+-#define WCMD_NYI              1009
+-#define WCMD_NOARG            1010
+-#define WCMD_SYNTAXERR        1011
+-#define WCMD_FILENOTFOUND     1012
+-#define WCMD_NOCMDHELP        1013
+-#define WCMD_NOTARGET         1014
+-#define WCMD_CURRENTDATE      1015
+-#define WCMD_CURRENTTIME      1016
+-#define WCMD_NEWDATE          1017
+-#define WCMD_NEWTIME          1018
+-#define WCMD_MISSINGENV       1019
+-#define WCMD_READFAIL         1020
+-#define WCMD_CALLINSCRIPT     1021
+-#define WCMD_ALL              1022
+-#define WCMD_DELPROMPT        1023
+-#define WCMD_ECHOPROMPT       1024
+-#define WCMD_VERIFYPROMPT     1025
+-#define WCMD_VERIFYERR        1026
+-#define WCMD_ARGERR           1027
+-#define WCMD_VOLUMESERIALNO   1028
+-#define WCMD_VOLUMEPROMPT     1029
+-#define WCMD_ANYKEY           1031
+-#define WCMD_CONSTITLE        1032
+-#define WCMD_VERSION          1033
+-#define WCMD_MOREPROMPT       1034
+-#define WCMD_LINETOOLONG      1035
+-#define WCMD_VOLUMELABEL      1036
+-#define WCMD_VOLUMENOLABEL    1037
+-#define WCMD_YESNO            1038
+-#define WCMD_YESNOALL         1039
+-#define WCMD_NO_COMMAND_FOUND 1040
+-#define WCMD_DIVIDEBYZERO     1041
+-#define WCMD_NOOPERAND        1042
+-#define WCMD_NOOPERATOR       1043
+-#define WCMD_BADPAREN         1044
+-#define WCMD_BADHEXOCT        1045
+-#define WCMD_FILENAMETOOLONG  1046
+-#define WCMD_BADTOKEN         1047
+-#define WCMD_ENDOFLINE        1048
+-#define WCMD_ENDOFFILE        1049
+-#define WCMD_NUMCOPIED        1050
+-#define WCMD_NOCOPYTOSELF     1051
+-#define WCMD_STRING_UNIXFAIL  1052
++#define WCMD_ALLHELP                    1000
++#define WCMD_CONFIRM                    1001
++#define WCMD_YES                        1002
++#define WCMD_NO                         1003
++#define WCMD_NOASSOC                    1004
++#define WCMD_NOFTYPE                    1005
++#define WCMD_OVERWRITE                  1006
++#define WCMD_MORESTR                    1007
++#define WCMD_TRUNCATEDLINE              1008
++#define WCMD_NYI                        1009
++#define WCMD_NOARG                      1010
++#define WCMD_SYNTAXERR                  1011
++#define WCMD_FILENOTFOUND               1012
++#define WCMD_NOCMDHELP                  1013
++#define WCMD_NOTARGET                   1014
++#define WCMD_CURRENTDATE                1015
++#define WCMD_CURRENTTIME                1016
++#define WCMD_NEWDATE                    1017
++#define WCMD_NEWTIME                    1018
++#define WCMD_MISSINGENV                 1019
++#define WCMD_READFAIL                   1020
++#define WCMD_CALLINSCRIPT               1021
++#define WCMD_ALL                        1022
++#define WCMD_DELPROMPT                  1023
++#define WCMD_ECHOPROMPT                 1024
++#define WCMD_VERIFYPROMPT               1025
++#define WCMD_VERIFYERR                  1026
++#define WCMD_ARGERR                     1027
++#define WCMD_VOLUMESERIALNO             1028
++#define WCMD_VOLUMEPROMPT               1029
++#define WCMD_ANYKEY                     1031
++#define WCMD_CONSTITLE                  1032
++#define WCMD_VERSION                    1033
++#define WCMD_MOREPROMPT                 1034
++#define WCMD_LINETOOLONG                1035
++#define WCMD_VOLUMELABEL                1036
++#define WCMD_VOLUMENOLABEL              1037
++#define WCMD_YESNO                      1038
++#define WCMD_YESNOALL                   1039
++#define WCMD_NO_COMMAND_FOUND           1040
++#define WCMD_DIVIDEBYZERO               1041
++#define WCMD_NOOPERAND                  1042
++#define WCMD_NOOPERATOR                 1043
++#define WCMD_BADPAREN                   1044
++#define WCMD_BADHEXOCT                  1045
++#define WCMD_FILENAMETOOLONG            1046
++#define WCMD_BADTOKEN                   1047
++#define WCMD_ENDOFLINE                  1048
++#define WCMD_ENDOFFILE                  1049
++#define WCMD_NUMCOPIED                  1050
++#define WCMD_NOCOPYTOSELF               1051
++#define WCMD_INVALID_DIRECTORY          1052
++#define WCMD_NO_CURRENT_DIRECTORY       1053
++#define WCMD_NO_DRIVE                   1054
+diff --git a/programs/cmd/wcmdmain.c b/programs/cmd/wcmdmain.c
+index bfd1f6be..96a955d0 100644
+--- a/programs/cmd/wcmdmain.c
++++ b/programs/cmd/wcmdmain.c
+@@ -34,9 +34,9 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(cmd);
+ 
+ /* Delimiters for tab-completion support */
+-#define BASE_DELIMS             L",=;~!^&()+{}[]"
+-#define PATH_SEPARATION_DELIMS  L" " BASE_DELIMS
+-#define INTRA_PATH_DELIMS       L"\\:" BASE_DELIMS
++#define COMPLETION_BASE_DELIMS             L",=;~!^&()+{}[]"
++#define COMPLETION_PATH_SEPARATION_DELIMS  L" " COMPLETION_BASE_DELIMS
++#define COMPLETION_INTRA_PATH_DELIMS       L"\\:" COMPLETION_BASE_DELIMS
+ 
+ typedef struct _SEARCH_CONTEXT
+ {
+@@ -88,7 +88,7 @@ static BOOL is_directory_operation(WCHAR *inputBuffer)
+     WCHAR *param = NULL, *first_param;
+     BOOL ret = FALSE;
+ 
+-    first_param = WCMD_parameter(inputBuffer, 0, &param, TRUE, FALSE);
++    first_param = WCMD_parameter(inputBuffer, 0, &param, TRUE);
+ 
+     if (!wcsicmp(first_param, L"cd") ||
+         !wcsicmp(first_param, L"rd") ||
+@@ -146,7 +146,7 @@ static void build_search_string(WCHAR *inputBuffer, int len, SEARCH_CONTEXT *sc)
+         if (stripped_copy) {
+             wcsncpy_s(last_stripped_copy, ARRAY_SIZE(last_stripped_copy), stripped_copy, _TRUNCATE);
+         }
+-        stripped_copy = WCMD_parameter_with_delims(inputBuffer, nn++, &param, FALSE, FALSE, PATH_SEPARATION_DELIMS);
++        stripped_copy = WCMD_parameter_with_delims(inputBuffer, nn++, &param, FALSE, COMPLETION_PATH_SEPARATION_DELIMS);
+     } while (param);
+ 
+     if (last_param) {
+@@ -177,7 +177,7 @@ static void build_search_string(WCHAR *inputBuffer, int len, SEARCH_CONTEXT *sc)
+      * We do this after the parsing because the parsing is needed to determine if the user specified
+      * quotes on the current path that is subject to tab completion.
+      */
+-    if (!sc->user_specified_quotes && len && wcschr(PATH_SEPARATION_DELIMS, inputBuffer[len-1])) {
++    if (!sc->user_specified_quotes && len && wcschr(COMPLETION_PATH_SEPARATION_DELIMS, inputBuffer[len-1])) {
+         cc = len;
+         sc->searchstr[0] = L'\0';
+         need_wildcard = TRUE;
+@@ -208,11 +208,11 @@ static void find_insert_pos(const WCHAR *inputBuffer, int len, SEARCH_CONTEXT *s
+             cc++;
+         }
+     } else {
+-        while (cc > sc->search_pos && !wcschr(INTRA_PATH_DELIMS, inputBuffer[cc])) {
++        while (cc > sc->search_pos && !wcschr(COMPLETION_INTRA_PATH_DELIMS, inputBuffer[cc])) {
+             cc--;
+         }
+ 
+-        if (inputBuffer[cc] == L'\"' || wcschr(INTRA_PATH_DELIMS, inputBuffer[cc])) {
++        if (inputBuffer[cc] == L'\"' || wcschr(COMPLETION_INTRA_PATH_DELIMS, inputBuffer[cc])) {
+             cc++;
+         }
+     }
+@@ -285,7 +285,7 @@ static void update_input_buffer(WCHAR *inputBuffer, const DWORD inputBufferLengt
+     /* If there are no spaces or delimiters in the path then we can remove quotes when appending
+      * the search result, unless the search result itself requires them.
+      */
+-    if (sc->have_quotes && !sc->user_specified_quotes && !wcspbrk(&inputBuffer[sc->search_pos], PATH_SEPARATION_DELIMS)) {
++    if (sc->have_quotes && !sc->user_specified_quotes && !wcspbrk(&inputBuffer[sc->search_pos], COMPLETION_PATH_SEPARATION_DELIMS)) {
+         TRACE("removeQuotes = TRUE\n");
+         removeQuotes = TRUE;
+     }
+@@ -294,7 +294,7 @@ static void update_input_buffer(WCHAR *inputBuffer, const DWORD inputBufferLengt
+      * file names or contain spaces.  In practice, modern Windows seems to quote paths/files
+      * only if they contain spaces or delimiters.
+      */
+-    needQuotes = !!wcspbrk(sc->fd[sc->current_entry].cFileName, PATH_SEPARATION_DELIMS);
++    needQuotes = !!wcspbrk(sc->fd[sc->current_entry].cFileName, COMPLETION_PATH_SEPARATION_DELIMS);
+     len = lstrlenW(inputBuffer);
+     /* Remove starting quotes, if able. */
+     if (removeQuotes && !needQuotes) {
+@@ -688,10 +688,20 @@ RETURN_CODE WCMD_output_asis(const WCHAR *message)
+         WCHAR *next = wcschr(ptr, L'\n');
+         if (next)
+         {
++            size_t fblen = wcslen(out_buffer);
++
+             next++;
+-            WCMD_output_unbuffered(out_buffer, -1, handle);
++            if (fblen + (next - ptr) <= ARRAY_SIZE(out_buffer))
++            {
++                memcpy(out_buffer + fblen, ptr, (next - ptr) * sizeof(WCHAR));
++                WCMD_output_unbuffered(out_buffer, fblen + (next - ptr), handle);
++            }
++            else
++            {
++                WCMD_output_unbuffered(out_buffer, -1, handle);
++                WCMD_output_unbuffered(ptr, next - ptr, handle);
++            }
+             out_buffer[0] = L'\0';
+-            WCMD_output_unbuffered(ptr, next - ptr, handle);
+             if (paged_mode && ++line_count >= max_height - 1)
+             {
+                 line_count = 0;
+@@ -874,9 +884,10 @@ static void WCMD_show_prompt(void)
+ 	  *q++ = '\n';
+ 	  break;
+ 	case '+':
+-	  if (pushd_directories) {
+-	    memset(q, '+', pushd_directories->u.stackdepth);
+-	    q = q + pushd_directories->u.stackdepth;
++	  {
++              struct env_stack *s;
++              for (s = pushd_directories; s; s = s->next)
++                  *q++ = '+';
+ 	  }
+ 	  break;
+       }
+@@ -958,7 +969,7 @@ BOOL WCMD_keyword_ws_found(const WCHAR *keyword, const WCHAR *ptr) {
+ /*************************************************************************
+  * WCMD_strip_quotes
+  *
+- *  Remove first and last quote WCHARacters, preserving all other text
++ *  Remove first and last quote characters, preserving all other text
+  *  Returns the location of the final quote
+  */
+ WCHAR *WCMD_strip_quotes(WCHAR *cmd) {
+@@ -1007,6 +1018,7 @@ static WCHAR *WCMD_expand_envvar(WCHAR *start)
+     memcpy(thisVar, start + 1, (endOfVar - start - 1) * sizeof(WCHAR));
+     thisVar[endOfVar - start - 1] = L'\0';
+     colonpos = wcschr(thisVar, L':');
++    if (colonpos && !colonpos[1]) colonpos = NULL;
+ 
+     /* If there's complex substitution, just need %var% for now
+      * to get the expanded data to play with
+@@ -1155,109 +1167,109 @@ static WCHAR *WCMD_expand_envvar(WCHAR *start)
+  * rather than at parse time, i.e. delayed expansion and for loops need to be
+  * processed
+  */
+-static void handleExpansion(WCHAR *cmd, BOOL atExecute) {
+-
+-  /* For commands in a context (batch program):                  */
+-  /*   Expand environment variables in a batch file %{0-9} first */
+-  /*     including support for any ~ modifiers                   */
+-  /* Additionally:                                               */
+-  /*   Expand the DATE, TIME, CD, RANDOM and ERRORLEVEL special  */
+-  /*     names allowing environment variable overrides           */
+-  /* NOTE: To support the %PATH:xxx% syntax, also perform        */
+-  /*   manual expansion of environment variables here            */
+-
+-  WCHAR *p = cmd;
+-  WCHAR *t;
+-  int   i;
+-  BOOL delayed = atExecute ? delayedsubst : FALSE;
+-  WCHAR *delayedp = NULL;
+-  WCHAR  startchar = '%';
+-  WCHAR *normalp;
+-
+-  /* Display the FOR variables in effect */
+-  for (i=0;i<ARRAY_SIZE(forloopcontext->variable);i++) {
+-    if (forloopcontext->variable[i]) {
+-      TRACE("FOR variable context: %s = '%s'\n",
+-            debugstr_for_var((WCHAR)i), wine_dbgstr_w(forloopcontext->variable[i]));
++void handleExpansion(WCHAR *cmd, BOOL atExecute)
++{
++    /* For commands in a context (batch program):
++     *   Expand environment variables in a batch file %{0-9} first
++     *   including support for any ~ modifiers
++     * Additionally:
++     *   Expand the DATE, TIME, CD, RANDOM and ERRORLEVEL special
++     *   names allowing environment variable overrides
++     * NOTE: To support the %PATH:xxx% syntax, also perform
++     *   manual expansion of environment variables here
++     */
++
++    WCHAR *p = cmd;
++    int   i;
++    BOOL delayed = atExecute ? delayedsubst : FALSE;
++    WCHAR *delayedp = NULL;
++    WCHAR  startchar = '%';
++    WCHAR *normalp;
++
++    /* Display the FOR variables in effect */
++    for (i = 0; i < ARRAY_SIZE(forloopcontext->variable); i++)
++    {
++        if (forloopcontext->variable[i])
++        {
++            TRACE("FOR variable context: %s = '%s'\n",
++                  debugstr_for_var((WCHAR)i), wine_dbgstr_w(forloopcontext->variable[i]));
++        }
+     }
+-  }
+ 
+-  for (;;)
+-  {
+-    /* Find the next environment variable delimiter */
+-    normalp = wcschr(p, '%');
+-    if (delayed) delayedp = wcschr(p, '!');
+-    if (!normalp) p = delayedp;
+-    else if (!delayedp) p = normalp;
+-    else p = min(p,delayedp);
+-    if (!p) break;
+-    startchar = *p;
+-
+-    WINE_TRACE("Translate command:%s %d (at: %s)\n",
++    for (;;)
++    {
++        /* Find the next environment variable delimiter */
++        normalp = wcschr(p, '%');
++        if (delayed) delayedp = wcschr(p, '!');
++        if (!normalp) p = delayedp;
++        else if (!delayedp) p = normalp;
++        else p = min(p,delayedp);
++        if (!p) break;
++        startchar = *p;
++
++        WINE_TRACE("Translate command:%s %d (at: %s)\n",
+                    wine_dbgstr_w(cmd), atExecute, wine_dbgstr_w(p));
+-    i = *(p+1) - '0';
+-
+-    /* handle consecutive % or ! */
+-    if ((!atExecute || startchar == L'!') && p[1] == startchar) {
+-        if (WCMD_is_in_context(NULL)) WCMD_strsubstW(p, p + 1, NULL, 0);
+-        if (!WCMD_is_in_context(NULL) || startchar == L'%') p++;
+-    /* Replace %~ modifications if in batch program */
+-    } else if (p[1] == L'~' && p[2] && !iswspace(p[2])) {
+-      WCMD_HandleTildeModifiers(&p, atExecute);
+-      p++;
+ 
+-    /* Replace use of %0...%9 if in batch program*/
+-    } else if (!atExecute && WCMD_is_in_context(NULL) && (i >= 0) && (i <= 9) && startchar == L'%') {
+-      t = WCMD_parameter(context->command, i + context->shift_count[i],
+-                         NULL, TRUE, TRUE);
+-      p = WCMD_strsubstW(p, p+2, t, -1);
+-
+-    /* Replace use of %* if in batch program*/
+-    } else if (!atExecute && WCMD_is_in_context(NULL) && p[1] == L'*' && startchar == L'%') {
+-      WCHAR *startOfParms = NULL;
+-      WCHAR *thisParm = WCMD_parameter(context->command, 0, &startOfParms, TRUE, TRUE);
+-      if (startOfParms != NULL) {
+-        startOfParms += lstrlenW(thisParm);
+-        while (*startOfParms==' ' || *startOfParms == '\t') startOfParms++;
+-        p = WCMD_strsubstW(p, p+2, startOfParms, -1);
+-      } else
+-        p = WCMD_strsubstW(p, p+2, NULL, 0);
++        /* handle consecutive % or ! */
++        if ((!atExecute || startchar == L'!') && p[1] == startchar)
++        {
++            if (WCMD_is_in_context(NULL)) WCMD_strsubstW(p, p + 1, NULL, 0);
++            if (!WCMD_is_in_context(NULL) || startchar == L'%') p++;
++            /* Replace %~ modifications if in batch program */
++        }
++        else if (p[1] == L'~' && p[2] && !iswspace(p[2]))
++        {
++            WCMD_HandleTildeModifiers(&p, atExecute);
++            p++;
+ 
+-    } else {
+-      if (startchar == L'%' && for_var_is_valid(p[1]) && forloopcontext->variable[p[1]]) {
+-        /* Replace the 2 characters, % and for variable character */
+-        p = WCMD_strsubstW(p, p + 2, forloopcontext->variable[p[1]], -1);
+-      } else if (!atExecute || startchar == L'!') {
+-        BOOL first = p == cmd;
+-        /* env var delimited by % have been expanded at parse time, but there could still be
+-         * loop variables nested inside env var delimited by !
+-         */
+-        if (startchar == L'!')
++        }
++        /* Handle ref to current context command */
++        else if (!atExecute && WCMD_is_in_context(NULL) && startchar == L'%' && ((p[1] >= L'0' && p[1] <= L'9') || p[1] == L'*'))
+         {
+-            WCHAR *ptr;
+-            for (ptr = p + 1; *ptr && *ptr != startchar; ptr++)
+-                if (*ptr == L'%' && for_var_is_valid(ptr[1]) && forloopcontext->variable[ptr[1]]) {
+-                    /* Replace the 2 characters, % and for variable character */
+-                    ptr = WCMD_strsubstW(ptr, ptr + 2, forloopcontext->variable[ptr[1]], -1);
+-                }
++            const WCHAR *start;
++            if (!WCMD_split_command_get_positional_argument(&context->split_command, p[1], &start)) start = NULL;
++            p = WCMD_strsubstW(p, p + 2, start, -1);
+         }
+-        p = WCMD_expand_envvar(p);
+-        /* FIXME: maybe this more likely calls for a specific handling of first arg? */
+-        if (WCMD_is_in_context(NULL) && startchar == L'!' && first)
++        else
+         {
+-            WCHAR *last;
+-            for (last = p; *last == startchar; last++) {}
+-            p = WCMD_strsubstW(p, last, NULL, 0);
++            if (startchar == L'%' && for_var_is_valid(p[1]) && forloopcontext->variable[p[1]])
++            {
++                /* Replace the 2 characters, % and for variable character */
++                p = WCMD_strsubstW(p, p + 2, forloopcontext->variable[p[1]], -1);
++            }
++            else if (!atExecute || startchar == L'!')
++            {
++                BOOL first = p == cmd;
++                /* env var delimited by % have been expanded at parse time, but there could still be
++                 * loop variables nested inside env var delimited by !
++                 */
++                if (startchar == L'!')
++                {
++                    WCHAR *ptr;
++                    for (ptr = p + 1; *ptr && *ptr != startchar; ptr++)
++                        if (*ptr == L'%' && for_var_is_valid(ptr[1]) && forloopcontext->variable[ptr[1]]) {
++                            /* Replace the 2 characters, % and for variable character */
++                            ptr = WCMD_strsubstW(ptr, ptr + 2, forloopcontext->variable[ptr[1]], -1);
++                        }
++                }
++                p = WCMD_expand_envvar(p);
++                /* FIXME: maybe this more likely calls for a specific handling of first arg? */
++                if (WCMD_is_in_context(NULL) && startchar == L'!' && first)
++                {
++                    WCHAR *last;
++                    for (last = p; *last == startchar; last++) {}
++                    p = WCMD_strsubstW(p, last, NULL, 0);
++                }
++                /* In a FOR loop, see if this is the variable to replace */
++            }
++            else
++            { /* Ignore %'s on second pass of batch program */
++                p++;
++            }
+         }
+-      /* In a FOR loop, see if this is the variable to replace */
+-      } else { /* Ignore %'s on second pass of batch program */
+-        p++;
+-      }
+     }
+-  }
+ }
+ 
+-
+ /*******************************************************************
+  * WCMD_parse - parse a command into parameters and qualifiers.
+  *
+@@ -1338,12 +1350,15 @@ static void redirection_dispose_list(CMD_REDIRECTION *redir)
+ 
+ static CMD_REDIRECTION *redirection_create_file(enum CMD_REDIRECTION_KIND kind, unsigned fd, const WCHAR *file)
+ {
+-    size_t len = wcslen(file) + 1;
++    size_t len = (file ? wcslen(file) : 0) + 1;
+     CMD_REDIRECTION *redir = xalloc(offsetof(CMD_REDIRECTION, file[len]));
+ 
+     redir->kind = kind;
+     redir->fd = fd;
+-    memcpy(redir->file, file, len * sizeof(WCHAR));
++    if (file)
++        memcpy(redir->file, file, len * sizeof(WCHAR));
++    else
++        redir->file[0] = L'\0';
+     redir->next = NULL;
+ 
+     return redir;
+@@ -1453,7 +1468,7 @@ static void for_control_create(enum for_control_operator for_op, unsigned flags,
+     switch (for_ctrl->operator)
+     {
+     case CMD_FOR_FILETREE:
+-        for_ctrl->root_dir = options && *options ? xstrdupW(options) : NULL;
++        for_ctrl->root_dir = options && *options ? WCMD_dup_unquoted(options, wcslen(options)) : NULL;
+         break;
+     default:
+         break;
+@@ -1513,53 +1528,50 @@ void if_condition_dispose(CMD_IF_CONDITION *cond)
+ 
+ static BOOL if_condition_parse(WCHAR *start, WCHAR **end, CMD_IF_CONDITION *cond)
+ {
+-    WCHAR *param_start;
+-    const WCHAR *param_copy;
+-    int narg = 0;
++    struct word_iterator iterator;
+ 
+     if (cond) memset(cond, 0, sizeof(*cond));
+-    param_copy = WCMD_parameter(start, narg++, &param_start, TRUE, FALSE);
++    if (!WCMD_word_iterator_advance(WCMD_word_iterator_init(&iterator, start, STANDARD_DELIMS, WORD_WITH_OPT)))
++        return FALSE;
+     /* /I is the only option supported */
+-    if (!wcsicmp(param_copy, L"/I"))
++    if (!wcsicmp(iterator.raw_argument, L"/I"))
+     {
+-        param_copy = WCMD_parameter(start, narg++, &param_start, TRUE, FALSE);
+         if (cond) cond->case_insensitive = 1;
++        if (!WCMD_word_iterator_advance(&iterator)) goto failure;
+     }
+-    if (!wcsicmp(param_copy, L"NOT"))
++    if (!wcsicmp(iterator.raw_argument, L"NOT"))
+     {
+-        param_copy = WCMD_parameter(start, narg++, &param_start, TRUE, FALSE);
+         if (cond) cond->negated = 1;
++        if (!WCMD_word_iterator_advance(&iterator)) goto failure;
+     }
+-    if (!wcsicmp(param_copy, L"errorlevel"))
++    if (!wcsicmp(iterator.raw_argument, L"errorlevel"))
+     {
+-        param_copy = WCMD_parameter(start, narg++, &param_start, TRUE, FALSE);
++        if (!WCMD_word_iterator_advance(&iterator)) goto failure;
+         if (cond) cond->op = CMD_IF_ERRORLEVEL;
+-        if (cond) cond->operand = wcsdup(param_copy);
++        if (cond) cond->operand = xstrdupW(iterator.raw_argument);
+     }
+-    else if (!wcsicmp(param_copy, L"exist"))
++    else if (!wcsicmp(iterator.raw_argument, L"exist"))
+     {
+-        param_copy = WCMD_parameter(start, narg++, &param_start, FALSE, FALSE);
++        if (!WCMD_word_iterator_advance(&iterator)) goto failure;
+         if (cond) cond->op = CMD_IF_EXIST;
+-        if (cond) cond->operand = wcsdup(param_copy);
++        if (cond) cond->operand = xstrdupW(iterator.unquoted_argument);
+     }
+-    else if (!wcsicmp(param_copy, L"defined"))
++    else if (!wcsicmp(iterator.raw_argument, L"defined"))
+     {
+-        param_copy = WCMD_parameter(start, narg++, &param_start, TRUE, FALSE);
++        if (!WCMD_word_iterator_advance(&iterator)) goto failure;
+         if (cond) cond->op = CMD_IF_DEFINED;
+-        if (cond) cond->operand = wcsdup(param_copy);
++        if (cond) cond->operand = xstrdupW(iterator.raw_argument);
+     }
+     else /* comparison operation */
+     {
+-        if (*param_copy == L'\0') return FALSE;
+-        param_copy = WCMD_parameter(start, narg - 1, &param_start, TRUE, FALSE);
+-        if (cond) cond->left = wcsdup(param_copy);
++        if (cond) cond->left = xstrdupW(iterator.raw_argument);
+ 
+-        start = WCMD_skip_leading_spaces(param_start + wcslen(param_copy));
+-
+-        /* Note: '==' can't be returned by WCMD_parameter since '=' is a separator */
++        /* Note: '==' can't be returned by WCMD_word_iterator since '=' is a separator, so do it by hand */
++        start = WCMD_skip_leading_spaces((WCHAR*)&iterator.from[iterator.position + iterator.length]);
+         if (start[0] == L'=' && start[1] == L'=')
+         {
+-            start += 2; /* == */
++            iterator.position = start - iterator.from;
++            iterator.length = 2; /* == */
+             if (cond) cond->op = CMD_IF_BINOP_EQUAL;
+         }
+         else
+@@ -1578,32 +1590,38 @@ static BOOL if_condition_parse(WCHAR *start, WCHAR **end, CMD_IF_CONDITION *cond
+             };
+             int i;
+ 
+-            param_copy = WCMD_parameter(start, 0, &param_start, FALSE, FALSE);
+-            for (i = 0; i < ARRAY_SIZE(allowed_operators); i++)
+-                if (!wcsicmp(param_copy, allowed_operators[i].name)) break;
++            if (WCMD_word_iterator_advance(&iterator))
++            {
++                for (i = 0; i < ARRAY_SIZE(allowed_operators); i++)
++                    if (!wcsicmp(iterator.raw_argument, allowed_operators[i].name)) break;
++            }
++            else
++                i = ARRAY_SIZE(allowed_operators);
+             if (i == ARRAY_SIZE(allowed_operators))
+             {
+                 if (cond) free((void*)cond->left);
+-                return FALSE;
++                goto failure;
+             }
+             if (cond) cond->op = allowed_operators[i].binop;
+-            start += wcslen(param_copy);
+         }
+ 
+-        param_copy = WCMD_parameter(start, 0, &param_start, TRUE, FALSE);
+-        if (*param_copy == L'\0')
++        if (!WCMD_word_iterator_advance(&iterator))
+         {
+             if (cond) free((void*)cond->left);
+-            return FALSE;
++            goto failure;
+         }
+-        if (cond) cond->right = wcsdup(param_copy);
+-
+-        start = param_start + wcslen(param_copy);
+-        narg = 0;
++        if (cond) cond->right = xstrdupW(iterator.raw_argument);
+     }
+     /* check all remaning args are present, and compute pointer to end of condition */
+-    param_copy = WCMD_parameter(start, narg, end, TRUE, FALSE);
+-    return cond || *param_copy != L'\0';
++    if (end)
++    {
++        if (!WCMD_word_iterator_advance(&iterator)) goto failure;
++        *end = (WCHAR*)&iterator.from[iterator.position];
++    }
++    return TRUE;
++failure:
++    WCMD_word_iterator_dispose(&iterator);
++    return FALSE;
+ }
+ 
+ static const char *debugstr_if_condition(const CMD_IF_CONDITION *cond)
+@@ -1816,9 +1834,16 @@ static RETURN_CODE spawn_external_full_path(const WCHAR *file, WCHAR *full_cmdli
+     else
+     {
+         SHELLEXECUTEINFOW sei = {.cbSize = sizeof(sei)};
+-        WCHAR *args;
++        WCHAR *start;
++        size_t length;
++
++        /* file contains full path to file to execute, while full_cmdline can contain a relative path
++         * extract all arguments after filename in full_cmdline
++         */
++        if (!WCMD_next_word(full_cmdline, EXECUTABLE_DELIMS, &start, &length, FALSE) ||
++            !WCMD_next_word(start, STANDARD_DELIMS, &start, &length, FALSE))
++            return ERROR_INVALID_FUNCTION;
+ 
+-        WCMD_parameter(full_cmdline, 1, &args, FALSE, TRUE);
+         /* FIXME: when the file extension is not registered,
+          * native cmd does popup a dialog box to register an app for this extension.
+          * Also, ShellExecuteW returns before the dialog box is closed.
+@@ -1828,10 +1853,12 @@ static RETURN_CODE spawn_external_full_path(const WCHAR *file, WCHAR *full_cmdli
+          */
+         sei.fMask = SEE_MASK_NO_CONSOLE | SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+         sei.lpFile = file;
+-        sei.lpParameters = args;
++        sei.lpParameters = start + length;
+         sei.nShow = SW_SHOWNORMAL;
+ 
+-        if (ShellExecuteExW(&sei) && (INT_PTR)sei.hInstApp >= 32)
++        ret = ShellExecuteExW(&sei);
++
++        if (ret && (INT_PTR)sei.hInstApp >= 32)
+         {
+             *handle = sei.hProcess;
+         }
+@@ -1846,7 +1873,7 @@ static RETURN_CODE spawn_external_full_path(const WCHAR *file, WCHAR *full_cmdli
+     return NO_ERROR;
+ }
+ 
+-static RETURN_CODE run_external_full_path(const WCHAR *file, WCHAR *full_cmdline)
++RETURN_CODE WCMD_run_external_full_path(const WCHAR *file, WCHAR *full_cmdline)
+ {
+     HANDLE handle;
+     BOOL waitable;
+@@ -1945,7 +1972,7 @@ static BOOL search_in_pathext(WCHAR *path)
+                     !last[cached_pathext[i].length])
+                     efound = i;
+         } while (FindNextFileW(h, &find));
+-        CloseHandle(h);
++        FindClose(h);
+     }
+     if (efound == cached_count) return FALSE;
+ 
+@@ -1954,7 +1981,7 @@ static BOOL search_in_pathext(WCHAR *path)
+     return TRUE;
+ }
+ 
+-RETURN_CODE WCMD_search_command(WCHAR *command, struct search_command *sc, BOOL fast)
++RETURN_CODE WCMD_search_command(const WCHAR *command, struct search_command *sc, BOOL fast)
+ {
+     WCHAR  temp[MAX_PATH];
+     WCHAR  pathtosearch[MAXSTRING];
+@@ -1963,40 +1990,44 @@ RETURN_CODE WCMD_search_command(WCHAR *command, struct search_command *sc, BOOL
+                                          MAX_PATH, including null character */
+     WCHAR *lastSlash;
+     WCHAR *firstParam;
++    WCHAR *end_command;
++    size_t length;
+     DWORD  len;
+-    WCHAR *p;
+-
+-    /* Quick way to get the filename is to extract the first argument. */
+-    firstParam = WCMD_parameter(command, 0, NULL, FALSE, TRUE);
++    const WCHAR *p;
+ 
+     sc->has_path = sc->has_extension = sc->is_command_file = FALSE;
+     sc->cmd_index = WCMD_EXIT + 1;
++    sc->end_command = 0;
+ 
+-    if (!firstParam[0])
++    if (!command[0])
+     {
+         sc->path[0] = L'\0';
+         return NO_ERROR;
+     }
+-    for (p = firstParam; *p && IsCharAlphaW(*p); p++) {}
+-    if (p > firstParam && (!*p || wcschr(L" \t+./(;=:", *p)))
++    for (p = command; *p && IsCharAlphaW(*p); p++) {}
++    if (p > command && (!*p || wcschr(L" \t+./(;=:", *p)))
+     {
+         for (sc->cmd_index = 0; sc->cmd_index <= WCMD_EXIT; sc->cmd_index++)
+             if (CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE | SORT_STRINGSORT,
+-                               firstParam, p - firstParam, inbuilt[sc->cmd_index], -1) == CSTR_EQUAL)
++                               command, p - command, inbuilt[sc->cmd_index], -1) == CSTR_EQUAL)
+                 break;
+     }
+-    if (firstParam[1] == L':' && (!firstParam[2] || iswspace(firstParam[2])))
++    if (command[1] == L':' && (!command[2] || iswspace(command[2])))
+     {
+         sc->cmd_index = WCMD_CHGDRIVE;
+         fast = TRUE;
+     }
+ 
+-    if (fast && sc->cmd_index <= WCMD_EXIT && firstParam[wcslen(inbuilt[sc->cmd_index])] != L'.')
++    if (fast && sc->cmd_index <= WCMD_EXIT && command[wcslen(inbuilt[sc->cmd_index])] != L'.')
+     {
+         sc->path[0] = L'\0';
+-        sc->has_path = sc->has_extension = FALSE;
++        sc->end_command = p - command;
+         return RETURN_CODE_CANT_LAUNCH;
+     }
++    if (!WCMD_next_word(command, EXECUTABLE_DELIMS, &end_command, &length, FALSE))
++        return ERROR_INVALID_FUNCTION;
++    firstParam = WCMD_dup_unquoted(end_command, length);
++    end_command += length;
+ 
+     /* Calculate the search path and stem to search for */
+     if (wcspbrk(firstParam, L"/\\:") == NULL)
+@@ -2020,17 +2051,26 @@ RETURN_CODE WCMD_search_command(WCHAR *command, struct search_command *sc, BOOL
+     {
+         /* Convert eg. ..\fred to include a directory by removing file part */
+         if (!WCMD_get_fullpath(firstParam, ARRAY_SIZE(pathtosearch), pathtosearch, NULL))
++        {
++            free(firstParam);
+             return ERROR_INVALID_FUNCTION;
++        }
+         lastSlash = wcsrchr(pathtosearch, L'\\');
+         sc->has_extension = wcschr(lastSlash ? lastSlash + 1 : firstParam, L'.') != NULL;
++        /* A quoted command line can be longer than any path */
++        if (wcslen(lastSlash ? lastSlash + 1 : firstParam) >= ARRAY_SIZE(stemofsearch))
++            return ERROR_FILENAME_EXCED_RANGE;
+         wcscpy(stemofsearch, lastSlash ? lastSlash + 1 : firstParam);
+ 
+         /* Reduce pathtosearch to a path with trailing '\' to support c:\a.bat and
+            c:\windows\a.bat syntax                                                 */
+         if (lastSlash) *(lastSlash + 1) = L'\0';
++        if (wcslen(pathtosearch) >= ARRAY_SIZE(sc->path))
++            return ERROR_FILENAME_EXCED_RANGE;
+         sc->has_path = TRUE;
+     }
+ 
++    free(firstParam);
+     /* Loop through the search path, dir by dir */
+     pathposn = pathtosearch;
+     WINE_TRACE("Searching in '%s' for '%s'\n", wine_dbgstr_w(pathtosearch),
+@@ -2062,12 +2102,19 @@ RETURN_CODE WCMD_search_command(WCHAR *command, struct search_command *sc, BOOL
+ 
+             if (*pos)  /* Reached semicolon */
+             {
++                if (pos - pathposn >= ARRAY_SIZE(sc->path))
++                {
++                    /* An element of PATH longer than a path can be: skip it */
++                    pathposn = pos+1;
++                    continue;
++                }
+                 memcpy(sc->path, pathposn, (pos-pathposn) * sizeof(WCHAR));
+                 sc->path[(pos-pathposn)] = 0x00;
+                 pathposn = pos+1;
+             }
+             else       /* Reached string end */
+             {
++                if (wcslen(pathposn) >= ARRAY_SIZE(sc->path)) break;
+                 wcscpy(sc->path, pathposn);
+                 pathposn = NULL;
+             }
+@@ -2112,12 +2159,90 @@ RETURN_CODE WCMD_search_command(WCHAR *command, struct search_command *sc, BOOL
+         {
+             const WCHAR *ext = wcsrchr(sc->path, '.');
+             sc->is_command_file = ext && (!wcsicmp(ext, L".bat") || !wcsicmp(ext, L".cmd"));
++            sc->end_command = end_command - command;
+             return NO_ERROR;
+         }
+     }
+     return RETURN_CODE_CANT_LAUNCH;
+ }
+ 
++BOOL WCMD_split_command_build(const WCHAR *from, struct split_command *split_command)
++{
++    struct search_command sc;
++    WCHAR *st;
++    size_t command_len, length;
++    int i;
++
++    split_command->num_arguments = 1;
++    split_command->command = from;
++    split_command->arguments = xalloc(sizeof(split_command->arguments[0]));
++    for (; *from && wcschr(STANDARD_DELIMS, *from) != NULL; from++) {}
++    split_command->arguments[0].start_pos = from - split_command->command;
++
++    if (*from == L':')
++    {
++        command_len = 0;
++        while (from[command_len] && !wcschr(STANDARD_DELIMS, from[command_len])) command_len++;
++        /* FIXME: not sure we shall report the label name for %0 in that case */
++    }
++    else if (WCMD_search_command(from, &sc, TRUE) == RETURN_CODE_CANT_LAUNCH && sc.cmd_index > WCMD_EXIT)
++    {
++        if (!WCMD_next_word(from, STANDARD_DELIMS, &st, &length, FALSE) || st != from)
++            return FALSE;
++        command_len = st + length - from;
++    }
++    else
++        command_len = sc.end_command;
++
++    split_command->arguments[0].length = command_len;
++    for (from += command_len; WCMD_next_word(from, STANDARD_DELIMS, &st, &length, FALSE); from = st + length)
++    {
++        split_command->arguments = xrealloc(split_command->arguments, (split_command->num_arguments + 1) * sizeof(split_command->arguments[0]));
++        split_command->arguments[split_command->num_arguments].start_pos = st - split_command->command;
++        split_command->arguments[split_command->num_arguments].length = length;
++        split_command->num_arguments++;
++    }
++    for (i = 0; i < split_command->num_arguments; i++)
++    {
++        split_command->arguments[i].raw_string = WCMD_dup(split_command->command + split_command->arguments[i].start_pos,
++                                                           split_command->arguments[i].length);
++        split_command->arguments[i].unquoted_string = WCMD_dup_unquoted(split_command->command + split_command->arguments[i].start_pos,
++                                                                         split_command->arguments[i].length);
++    }
++    return TRUE;
++}
++
++void WCMD_split_command_dispose(struct split_command *split_command)
++{
++    int i;
++    for (i = 0; i < split_command->num_arguments; i++)
++    {
++        free((WCHAR*)split_command->arguments[i].raw_string);
++        free((WCHAR*)split_command->arguments[i].unquoted_string);
++    }
++    free(split_command->arguments);
++}
++
++BOOL WCMD_split_command_get_positional_argument(struct split_command *split_command, WCHAR arg_char, const WCHAR **start)
++{
++    if (arg_char == L'*')
++    {
++        *start = split_command->command + split_command->arguments[0].start_pos + split_command->arguments[0].length;
++        /* only trailing white spaces are removed, other delims are kept
++         * FIXME maybe the trailing white-spaces are better stored in arguments[0] ?
++         */
++        while (iswspace(**start)) (*start)++;
++    }
++    else
++    {
++        unsigned idx = arg_char - L'0';
++        idx += context->shift_count[idx];
++        if (idx >= split_command->num_arguments) return FALSE;
++        *start = split_command->arguments[idx].raw_string;
++    }
++    return TRUE;
++}
++
+ static DWORD std_index[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+ 
+ static void pop_std_redirections(HANDLE saved[3])
+@@ -2163,10 +2288,10 @@ static BOOL push_std_redirections(CMD_REDIRECTION *redir, HANDLE saved[3])
+                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+             if (h == INVALID_HANDLE_VALUE)
+             {
+-                WARN("Failed to open (%ls)\n", expanded_filename);
++                WARN("Failed to open (%s)\n", wine_dbgstr_w(expanded_filename));
+                 return FALSE;
+             }
+-            TRACE("Open (%ls) => %p\n", expanded_filename, h);
++            TRACE("Open (%s) => %p\n", wine_dbgstr_w(expanded_filename), h);
+             break;
+         case REDIR_WRITE_TO:
+         case REDIR_WRITE_APPEND:
+@@ -2178,10 +2303,10 @@ static BOOL push_std_redirections(CMD_REDIRECTION *redir, HANDLE saved[3])
+                                 &sa, disposition, FILE_ATTRIBUTE_NORMAL, NULL);
+                 if (h == INVALID_HANDLE_VALUE)
+                 {
+-                    WARN("Failed to open (%ls)\n", expanded_filename);
++                    WARN("Failed to open (%s)\n", wine_dbgstr_w(expanded_filename));
+                     return FALSE;
+                 }
+-                TRACE("Open %u (%ls) => %p\n", redir->fd, expanded_filename, h);
++                TRACE("Open %u (%s) => %p\n", redir->fd, wine_dbgstr_w(expanded_filename), h);
+                 if (SetFilePointer(h, 0, NULL, FILE_END) == INVALID_SET_FILE_POINTER)
+                     WCMD_print_error();
+             }
+@@ -2218,17 +2343,25 @@ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd)
+ {
+     size_t count = wcslen(inbuilt[cmd_index]);
+     WCHAR *parms_start = WCMD_skip_leading_spaces(&cmd[count]);
++    struct word_iterator iterator;
+     RETURN_CODE return_code;
+ 
+     WCMD_parse(parms_start, quals, param1, param2);
+     TRACE("param1: %s, param2: %s\n", wine_dbgstr_w(param1), wine_dbgstr_w(param2));
+ 
+-    if (cmd_index <= WCMD_EXIT && (parms_start[0] == '/') && (parms_start[1] == '?'))
++    WCMD_word_iterator_init(&iterator, parms_start, STANDARD_DELIMS, WORD_WITH_OPT);
++    while (WCMD_word_iterator_advance(&iterator))
+     {
+-        /* this is a help request for a builtin program */
+-        cmd_index = WCMD_HELP;
+-        wcscpy(parms_start, inbuilt[cmd_index]);
++        if (iterator.is_an_option && !wcscmp(iterator.raw_argument, L"/?"))
++        {
++            /* this is a help request for a builtin (or external) program */
++            WCMD_word_iterator_dispose(&iterator);
++            WCMD_word_iterator_init(&iterator, inbuilt[cmd_index], STANDARD_DELIMS, WORD_WITH_OPT);
++            cmd_index = WCMD_HELP;
++            break;
++        }
+     }
++    WCMD_word_iterator_reset(&iterator);
+ 
+     switch (cmd_index)
+     {
+@@ -2237,39 +2370,42 @@ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd)
+         break;
+     case WCMD_CD:
+     case WCMD_CHDIR:
+-        return_code = WCMD_setshow_default(parms_start);
++        return_code = WCMD_setshow_directory(&iterator);
++        break;
++    case WCMD_BREAK: /* did something in DOS only */
++        return_code = NO_ERROR;
+         break;
+     case WCMD_CLS:
+-        return_code = WCMD_clear_screen();
++        return_code = WCMD_clear_screen(&iterator);
+         break;
+     case WCMD_COPY:
+-        return_code = WCMD_copy(parms_start);
++        return_code = WCMD_copy(&iterator);
+         break;
+     case WCMD_DATE:
+         return_code = WCMD_setshow_date();
+ 	break;
+     case WCMD_DEL:
+     case WCMD_ERASE:
+-        return_code = WCMD_delete(parms_start);
++        return_code = WCMD_delete(&iterator);
+         break;
+     case WCMD_DIR:
+-        return_code = WCMD_directory(parms_start);
++        return_code = WCMD_directory(&iterator);
+         break;
+     case WCMD_ECHO:
+         return_code = WCMD_echo(&cmd[count]);
+         break;
+     case WCMD_GOTO:
+-        return_code = WCMD_goto();
++        return_code = WCMD_goto(&iterator);
+         break;
+     case WCMD_HELP:
+-        return_code = WCMD_give_help(parms_start);
++        return_code = WCMD_give_help(&iterator);
+         break;
+     case WCMD_LABEL:
+         return_code = WCMD_label();
+         break;
+     case WCMD_MD:
+     case WCMD_MKDIR:
+-        return_code = WCMD_create_dir(parms_start);
++        return_code = WCMD_create_dir(&iterator);
+         break;
+     case WCMD_MOVE:
+         return_code = WCMD_move();
+@@ -2292,10 +2428,10 @@ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd)
+ 	break;
+     case WCMD_RD:
+     case WCMD_RMDIR:
+-        return_code = WCMD_remove_dir(parms_start);
++        return_code = WCMD_remove_dir(&iterator);
+         break;
+     case WCMD_SETLOCAL:
+-        return_code = WCMD_setlocal(parms_start);
++        return_code = WCMD_setlocal(&iterator);
+         break;
+     case WCMD_ENDLOCAL:
+         return_code = WCMD_endlocal();
+@@ -2316,7 +2452,7 @@ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd)
+         return_code = WCMD_title(parms_start);
+         break;
+     case WCMD_TYPE:
+-        return_code = WCMD_type(parms_start);
++        return_code = WCMD_type(&iterator);
+         break;
+     case WCMD_VER:
+         return_code = WCMD_version();
+@@ -2328,10 +2464,10 @@ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd)
+         return_code = WCMD_volume();
+         break;
+     case WCMD_PUSHD:
+-        return_code = WCMD_pushd(parms_start);
++        return_code = WCMD_pushd(&iterator);
+         break;
+     case WCMD_POPD:
+-        return_code = WCMD_popd();
++        return_code = WCMD_popd(&iterator);
+         break;
+     case WCMD_ASSOC:
+         return_code = WCMD_assoc(parms_start, TRUE);
+@@ -2343,13 +2479,13 @@ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd)
+         return_code = WCMD_assoc(parms_start, FALSE);
+         break;
+     case WCMD_MORE:
+-        return_code = WCMD_more(parms_start);
++        return_code = WCMD_more(&iterator);
+         break;
+     case WCMD_CHOICE:
+-        return_code = WCMD_choice(parms_start);
++        return_code = WCMD_choice(&iterator);
+         break;
+     case WCMD_MKLINK:
+-        return_code = WCMD_mklink(parms_start);
++        return_code = WCMD_mklink(&iterator);
+         break;
+     case WCMD_CHGDRIVE:
+         return_code = WCMD_change_drive(cmd[0]);
+@@ -2364,6 +2500,7 @@ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd)
+         return_code = RETURN_CODE_CANT_LAUNCH;
+         break;
+     }
++    WCMD_word_iterator_dispose(&iterator);
+     return return_code;
+ }
+ 
+@@ -2428,7 +2565,7 @@ static RETURN_CODE execute_single_command(const WCHAR *command)
+                 }
+             }
+             else
+-                return_code = run_external_full_path(sc.path, cmd);
++                return_code = WCMD_run_external_full_path(sc.path, cmd);
+         }
+ 
+     }
+@@ -2454,7 +2591,7 @@ RETURN_CODE WCMD_call_command(WCHAR *command)
+               errorlevel = return_code;
+       }
+       else
+-          return_code = run_external_full_path(sc.path, command);
++          return_code = WCMD_run_external_full_path(sc.path, command);
+       return return_code;
+   }
+ 
+@@ -2810,7 +2947,7 @@ static BOOL node_builder_parse(struct node_builder *builder, unsigned precedence
+     CMD_FOR_CONTROL *for_ctrl = NULL;
+     union token_parameter pmt;
+     enum builder_token tkn;
+-    BOOL done, do_echo = TRUE;
++    BOOL done = FALSE, do_echo = TRUE;
+ 
+ #define ERROR_IF(x) if (x) {bogus_line = __LINE__; goto error_handling;}
+     do
+@@ -2925,7 +3062,6 @@ static BOOL node_builder_parse(struct node_builder *builder, unsigned precedence
+             ERROR_IF(left);
+             ERROR_IF(redir);
+             {
+-                WCHAR *end;
+                 CMD_IF_CONDITION cond;
+                 CMD_NODE *then_block;
+                 CMD_NODE *else_block;
+@@ -2940,7 +3076,7 @@ static BOOL node_builder_parse(struct node_builder *builder, unsigned precedence
+                     left = node_create_single(command_create(L"help if", 7), do_echo);
+                     break;
+                 }
+-                ERROR_IF(!if_condition_parse(pmt.command, &end, &cond));
++                ERROR_IF(!if_condition_parse(pmt.command, NULL, &cond));
+                 free(pmt.command);
+                 node_builder_consume(builder);
+                 if (!node_builder_parse(builder, 0, &then_block))
+@@ -3005,6 +3141,7 @@ static BOOL node_builder_parse(struct node_builder *builder, unsigned precedence
+                 } while (tkn != TKN_CLOSEPAR);
+                 ERROR_IF(!node_builder_expect_token(builder, TKN_DO));
+                 ERROR_IF(!node_builder_parse(builder, 0, &do_block));
++                if (!for_ctrl->set) for_control_append_set(for_ctrl, L"");
+                 left = node_create_for(for_ctrl, do_block, do_echo);
+                 for_ctrl = NULL;
+             }
+@@ -3125,6 +3262,7 @@ static void lexer_push_command(struct node_builder *builder,
+         for (pos = redirs; pos; )
+         {
+             WCHAR *p = find_chr(pos, last, L"<>");
++            size_t filename_length;
+             WCHAR *filename;
+ 
+             if (!p) break;
+@@ -3142,8 +3280,10 @@ static void lexer_push_command(struct node_builder *builder,
+                 }
+                 else
+                 {
+-                    filename = WCMD_parameter(p, 0, NULL, FALSE, FALSE);
++                    filename = WCMD_next_word(p, STANDARD_DELIMS, &filename, &filename_length, FALSE) ?
++                        WCMD_dup_unquoted(filename, filename_length) : NULL;
+                     tkn_pmt.redirection = redirection_create_file(REDIR_READ_FROM, 0, filename);
++                    free(filename);
+                 }
+             }
+             else
+@@ -3160,8 +3300,10 @@ static void lexer_push_command(struct node_builder *builder,
+                 }
+                 else
+                 {
+-                    filename = WCMD_parameter(p, 0, NULL, FALSE, FALSE);
++                    filename = WCMD_next_word(p, STANDARD_DELIMS, &filename, &filename_length, FALSE) ?
++                        WCMD_dup_unquoted(filename, filename_length) : NULL;
+                     tkn_pmt.redirection = redirection_create_file(op, fd, filename);
++                    free(filename);
+                 }
+             }
+             pos = p + 1;
+@@ -3216,8 +3358,8 @@ static WCHAR *fetch_next_line(BOOL first_line, WCHAR* buffer)
+     {
+         if ((ret = (context->file_position.QuadPart == 0)))
+         {
+-            wcscpy(buffer, context->command);
+-            context->file_position.QuadPart += wcslen(context->command) + 1;
++            wcscpy(buffer, context->split_command.command);
++            context->file_position.QuadPart += wcslen(context->split_command.command) + 1;
+         }
+     }
+ 
+@@ -3263,15 +3405,20 @@ static BOOL rebuild_append(struct command_rebuild *rb, const WCHAR *toappend)
+     return TRUE;
+ }
+ 
+-static BOOL rebuild_expand_and_append(struct command_rebuild *rb, const WCHAR *toappend, BOOL expand)
++static BOOL rebuild_expand_and_append(struct command_rebuild *rb, const WCHAR *toappend, BOOL expand, BOOL quotes)
+ {
+     WCHAR output[MAXSTRING];
+-
+-    if (!expand) return rebuild_append(rb, toappend);
+-    /* it would be better to expand in place in rb, but handleExpansion doesn't take a string size */
+-    wcscpy(output, toappend);
+-    handleExpansion(output, TRUE);
+-    return rebuild_append(rb, output);
++    if (expand)
++    {
++        if (wcslen(toappend) >= ARRAY_SIZE(output)) return FALSE;
++        /* it would be better to expand in place in rb, but handleExpansion doesn't take a string size */
++        wcscpy(output, toappend);
++        handleExpansion(output, TRUE);
++        toappend = output;
++    }
++    return (quotes ? rebuild_append(rb, L"\"") : TRUE) &&
++        rebuild_append(rb, toappend) &&
++        (quotes ? rebuild_append(rb, L"\"") : TRUE);
+ }
+ 
+ static BOOL rebuild_sprintf(struct command_rebuild *rb, const WCHAR *format, ...)
+@@ -3325,7 +3472,7 @@ static BOOL rebuild_append_redirection(struct command_rebuild *rb, const CMD_RED
+     }
+     return rebuild_append(rb, number) &&
+         rebuild_append(rb, op) &&
+-        rebuild_expand_and_append(rb, dst, expand);
++        rebuild_expand_and_append(rb, dst, expand, dst == redir->file);
+ }
+ 
+ static BOOL rebuild_append_all_redirections(struct command_rebuild *rb, const CMD_NODE *node, BOOL expand)
+@@ -3414,13 +3561,13 @@ static BOOL rebuild_command_if(struct command_rebuild *rb, const CMD_NODE *node,
+     if (unop)
+     {
+         ret = ret && rebuild_append(rb, unop);
+-        ret = ret && rebuild_expand_and_append(rb, node->condition.operand, rbflags.depth == 0);
++        ret = ret && rebuild_expand_and_append(rb, node->condition.operand, rbflags.depth == 0, node->condition.op == CMD_IF_EXIST);
+     }
+     else if (binop)
+     {
+-        ret = ret && rebuild_expand_and_append(rb, node->condition.left, rbflags.depth == 0);
++        ret = ret && rebuild_expand_and_append(rb, node->condition.left, rbflags.depth == 0, FALSE);
+         ret = ret && rebuild_append(rb, binop);
+-        ret = ret && rebuild_expand_and_append(rb, node->condition.right, rbflags.depth == 0);
++        ret = ret && rebuild_expand_and_append(rb, node->condition.right, rbflags.depth == 0, FALSE);
+     }
+     else
+         return FALSE;
+@@ -3478,7 +3625,7 @@ static BOOL rebuild_command_for(struct command_rebuild *rb, const CMD_NODE *node
+     {
+     case CMD_FOR_FILETREE:
+         if ((for_ctrl->flags & CMD_FOR_FLAG_TREE_RECURSE) && for_ctrl->root_dir)
+-            ret = ret && rebuild_expand_and_append(rb, for_ctrl->root_dir, rbflags.depth == 0) &&
++            ret = ret && rebuild_expand_and_append(rb, for_ctrl->root_dir, rbflags.depth == 0, TRUE) &&
+                 rebuild_append(rb, L" ");
+         break;
+     case CMD_FOR_FILE_SET:
+@@ -3510,7 +3657,7 @@ static BOOL rebuild_command_for(struct command_rebuild *rb, const CMD_NODE *node
+ 
+     /* append variable and the rest */
+     ret = ret && rebuild_sprintf(rb, L"%%%c in (", for_ctrl->variable_index) &&
+-        rebuild_expand_and_append(rb, for_ctrl->set, rbflags.depth == 0) &&
++        rebuild_expand_and_append(rb, for_ctrl->set, rbflags.depth == 0, FALSE) &&
+         rebuild_append(rb, L") do ") &&
+         rebuild_append_command(rb, node->do_block, new_rflags);
+     if (ret && node->do_block->op == CMD_SINGLE)
+@@ -3530,7 +3677,7 @@ static BOOL rebuild_append_command(struct command_rebuild *rb, const CMD_NODE *n
+     switch (node->op)
+     {
+     case CMD_SINGLE:
+-        ret = rebuild_expand_and_append(rb, node->command, rbflags.depth == 0);
++        ret = rebuild_expand_and_append(rb, node->command, rbflags.depth == 0, FALSE);
+         /* I don't know why Windows puts a space here but it does */
+         /* Except for lines starting with 'echo.', 'echo:' or 'echo/'. Ask MS why */
+         if (rbflags.in_echo &&
+@@ -3656,7 +3803,7 @@ enum read_parse_line WCMD_ReadAndParseLine(CMD_NODE **output)
+     if (!(curPos = fetch_next_line(TRUE, extraSpace)))
+         return RPL_EOF;
+ 
+-    TRACE("About to parse line (%ls)\n", extraSpace);
++    TRACE("About to parse line (%s)\n", wine_dbgstr_w(extraSpace));
+ 
+     node_builder_init(&builder);
+ 
+@@ -4118,9 +4265,9 @@ static RETURN_CODE for_loop_fileset_parse_line(CMD_NODE *node, unsigned varidx,
+                                                WCHAR forf_eol, const WCHAR *forf_delims, const WCHAR *forf_tokens)
+ {
+     RETURN_CODE return_code = NO_ERROR;
++    struct word_iterator iterator;
+     struct for_loop_variables flv;
+-    WCHAR *parm;
+-    unsigned i;
++    unsigned flv_idx, word_idx, i;
+ 
+     for_loop_variables_init(&flv);
+     if (!for_loop_fill_variables(forf_tokens, &flv))
+@@ -4134,24 +4281,26 @@ static RETURN_CODE for_loop_fileset_parse_line(CMD_NODE *node, unsigned varidx,
+     for (i = 0; i < flv.last + flv.num_duplicates; i++)
+         WCMD_set_for_loop_variable(varidx + i, L"");
+ 
+-    for (i = 0; i < flv.last; i++)
++    WCMD_word_iterator_init(&iterator, buffer, forf_delims, 0);
++    for (flv_idx = word_idx = 0; flv_idx < flv.last && WCMD_word_iterator_advance(&iterator); word_idx++)
+     {
++        for (i = 0; i < flv.last; i++)
++            if (flv.table[i] == word_idx) break;
++        if (i == flv.last) continue;
+         if (flv.has_star && i + 1 == flv.last)
+         {
+-            WCMD_parameter_with_delims(buffer, flv.table[i], &parm, FALSE, FALSE, forf_delims);
+             TRACE("Parsed all remaining tokens %d(%s) as parameter %s\n",
+-                  flv.table[i], debugstr_for_var(varidx + i), wine_dbgstr_w(parm));
+-            if (parm)
+-                WCMD_set_for_loop_variable(varidx + i, parm);
++                  flv.table[i], debugstr_for_var(varidx + i), wine_dbgstr_w(&iterator.from[iterator.position]));
++            WCMD_set_for_loop_variable(varidx + i, &iterator.from[iterator.position]);
+             break;
+         }
+         /* Extract the token number requested and set into the next variable context */
+-        parm = WCMD_parameter_with_delims(buffer, flv.table[i], NULL, TRUE, FALSE, forf_delims);
+         TRACE("Parsed token %d(%s) as parameter %s\n",
+-              flv.table[i], debugstr_for_var(varidx + i), wine_dbgstr_w(parm));
+-        if (parm)
+-            WCMD_set_for_loop_variable(varidx + i, parm);
++              flv.table[i], debugstr_for_var(varidx + i), wine_dbgstr_w(iterator.raw_argument));
++        WCMD_set_for_loop_variable(varidx + i, iterator.raw_argument);
++        flv_idx++;
+     }
++    WCMD_word_iterator_dispose(&iterator);
+ 
+     /* Execute the body of the for loop with these values */
+     if (forloopcontext->variable[varidx] && forloopcontext->variable[varidx][0] != forf_eol)
+@@ -4257,7 +4406,6 @@ static RETURN_CODE for_control_execute_fileset(CMD_FOR_CONTROL *for_ctrl, CMD_NO
+     WCHAR *args;
+     size_t len;
+     FILE *input;
+-    int i;
+ 
+     wcscpy(set, for_ctrl->set);
+     handleExpansion(set, TRUE);
+@@ -4293,71 +4441,74 @@ static RETURN_CODE for_control_execute_fileset(CMD_FOR_CONTROL *for_ctrl, CMD_NO
+     }
+     else
+     {
+-        for (i = 0; !WCMD_is_break(return_code); i++)
++        struct word_iterator iterator;
++        WCMD_word_iterator_init(&iterator, args, STANDARD_DELIMS, 0);
++        while (!WCMD_is_break(return_code) && WCMD_word_iterator_advance(&iterator))
+         {
+-            WCHAR *element = WCMD_parameter(args, i, NULL, TRUE, FALSE);
+-            if (!element || !*element) break;
+-            if (element[0] == L'"' && match_ending_delim(element)) element++;
+             /* Open the file, read line by line and process */
+-            TRACE("Reading input to parse from '%s'\n", wine_dbgstr_w(element));
+-            input = _wfopen(element, L"rt,ccs=unicode");
+-            if (!input)
++            TRACE("Reading input to parse from '%s'\n", wine_dbgstr_w(iterator.unquoted_argument));
++            if ((input = _wfopen(iterator.unquoted_argument, L"rt,ccs=unicode")))
++            {
++                return_code = for_control_execute_from_FILE(for_ctrl, input, node);
++                fclose(input);
++            }
++            else
+             {
+                 WCMD_print_error();
+-                WCMD_output_stderr(WCMD_LoadMessage(WCMD_READFAIL), element);
+-                return errorlevel = ERROR_INVALID_FUNCTION; /* FOR loop aborts at first failure here */
++                WCMD_output_stderr(WCMD_LoadMessage(WCMD_READFAIL), iterator.unquoted_argument);
++                return_code = errorlevel = ERROR_INVALID_FUNCTION; /* FOR loop aborts at first failure here */
+             }
+-            return_code = for_control_execute_from_FILE(for_ctrl, input, node);
+-            fclose(input);
+         }
++        WCMD_word_iterator_dispose(&iterator);
+     }
+ 
+     return return_code;
+ }
+ 
+-static RETURN_CODE for_control_execute_set(CMD_FOR_CONTROL *for_ctrl, const WCHAR *from_dir, size_t ref_len, CMD_NODE *node)
++static RETURN_CODE for_control_execute_set(const CMD_FOR_CONTROL *for_ctrl, const WCHAR *from_dir, size_t ref_len, CMD_NODE *node)
+ {
+     RETURN_CODE return_code = NO_ERROR;
++    struct word_iterator iterator;
+     size_t len;
+     WCHAR set[MAXSTRING];
+     WCHAR buffer[MAX_PATH];
+-    int i;
+ 
+     if (from_dir)
+     {
+-        len = wcslen(from_dir) + 1;
+-        wcscpy(buffer, from_dir);
+-        wcscat(buffer, L"\\");
++        len = GetFullPathNameW(from_dir, ARRAY_SIZE(buffer) - 1, buffer, NULL);
++        if (!len || len > ARRAY_SIZE(buffer) - 1) return ERROR_INVALID_FUNCTION;
++        wcscpy(&buffer[len], L"\\");
++        len++;
+     }
+     else
+         len = 0;
+ 
+     wcscpy(set, for_ctrl->set);
+     handleExpansion(set, TRUE);
+-    for (i = 0; !WCMD_is_break(return_code); i++)
++    WCMD_word_iterator_init(&iterator, set, STANDARD_DELIMS, 0);
++    while (!WCMD_is_break(return_code) && WCMD_word_iterator_advance(&iterator))
+     {
+-        WCHAR *element = WCMD_parameter(set, i, NULL, TRUE, FALSE);
+-        if (!element || !*element) break;
+-        if (len + wcslen(element) + 1 >= ARRAY_SIZE(buffer)) continue;
+-
+-        wcscpy(&buffer[len], element);
+-
+-        TRACE("Doing set element %ls\n", buffer);
++        TRACE("Doing set element %s + %s\n", wine_dbgstr_wn(buffer, len), wine_dbgstr_w(iterator.raw_argument));
+ 
+-        if (wcspbrk(element, L"?*"))
++        if (wcspbrk(iterator.raw_argument, L"?*"))
+         {
+             WIN32_FIND_DATAW fd;
+-            HANDLE hff = FindFirstFileW(buffer, &fd);
+-            size_t insert_pos = (wcsrchr(buffer, L'\\') ? wcsrchr(buffer, L'\\') + 1 - buffer : 0);
++            HANDLE hff;
++            size_t insert_pos;
+ 
++            /* wildcarded elements are always unquoted */
++            if (len + wcslen(iterator.unquoted_argument) + 1 >= ARRAY_SIZE(buffer)) continue;
++            wcscpy(&buffer[len], iterator.unquoted_argument);
++            hff = FindFirstFileW(buffer, &fd);
++            insert_pos = wcsrchr(buffer, L'\\') ? wcsrchr(buffer, L'\\') + 1 - buffer : 0;
+             if (hff == INVALID_HANDLE_VALUE)
+             {
+-                TRACE("Couldn't FindFirstFile on %ls\n", buffer);
++                TRACE("Couldn't FindFirstFile on %s\n", wine_dbgstr_w(buffer));
+                 continue;
+             }
+             do
+             {
+-                TRACE("Considering %ls\n", fd.cFileName);
++                TRACE("Considering %s\n", wine_dbgstr_w(fd.cFileName));
+                 if (!lstrcmpW(fd.cFileName, L"..") || !lstrcmpW(fd.cFileName, L".")) continue;
+                 if (!(for_ctrl->flags & CMD_FOR_FLAG_TREE_INCLUDE_FILES) &&
+                     !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+@@ -4375,14 +4526,18 @@ static RETURN_CODE for_control_execute_set(CMD_FOR_CONTROL *for_ctrl, const WCHA
+         }
+         else
+         {
++            /* non wildcarded elements keep their quotes if any */
++            if (len + wcslen(iterator.raw_argument) + 1 >= ARRAY_SIZE(buffer)) continue;
++            wcscpy(&buffer[len], iterator.raw_argument);
+             WCMD_set_for_loop_variable(for_ctrl->variable_index, buffer);
+             return_code = node_execute_with_echo(node, echo_mode);
+         }
+     }
++    WCMD_word_iterator_dispose(&iterator);
+     return return_code;
+ }
+ 
+-static RETURN_CODE for_control_execute_walk_files(CMD_FOR_CONTROL *for_ctrl, CMD_NODE *node)
++static RETURN_CODE for_control_execute_walk_files(const CMD_FOR_CONTROL *for_ctrl, CMD_NODE *node)
+ {
+     DIRECTORY_STACK *dirs_to_walk;
+     size_t ref_len;
+@@ -4401,7 +4556,7 @@ static RETURN_CODE for_control_execute_walk_files(CMD_FOR_CONTROL *for_ctrl, CMD
+ 
+     while (!WCMD_is_break(return_code) && dirs_to_walk)
+     {
+-        TRACE("About to walk %p %ls for %s\n", dirs_to_walk, dirs_to_walk->dirName, debugstr_for_control(for_ctrl));
++        TRACE("About to walk %p %s for %s\n", dirs_to_walk, wine_dbgstr_w(dirs_to_walk->dirName), debugstr_for_control(for_ctrl));
+         if (for_ctrl->flags & CMD_FOR_FLAG_TREE_RECURSE)
+             WCMD_add_dirstowalk(dirs_to_walk);
+ 
+@@ -4414,32 +4569,27 @@ static RETURN_CODE for_control_execute_walk_files(CMD_FOR_CONTROL *for_ctrl, CMD
+     return return_code;
+ }
+ 
+-static RETURN_CODE for_control_execute_numbers(CMD_FOR_CONTROL *for_ctrl, CMD_NODE *node)
++static RETURN_CODE for_control_execute_numbers(const CMD_FOR_CONTROL *for_ctrl, CMD_NODE *node)
+ {
+     RETURN_CODE return_code = NO_ERROR;
+     WCHAR set[MAXSTRING];
+     int numbers[3] = {0, 0, 0}, var;
++    struct word_iterator iterator;
+     int i;
+ 
+-    if (for_ctrl->set)
+-    {
+-        wcscpy(set, for_ctrl->set);
+-        handleExpansion(set, TRUE);
+-    }
+-    else
+-        set[0] = L'\0';
++    wcscpy(set, for_ctrl->set);
++    handleExpansion(set, TRUE);
+ 
+     /* Note: native doesn't check the actual number of parameters, and set
+      * them by default to 0.
+      * so (-10 1) is interpreted as (-10 1 0)
+      * and (10) loops for ever !!!
+      */
+-    for (i = 0; i < ARRAY_SIZE(numbers); i++)
++    WCMD_word_iterator_init(&iterator, set, STANDARD_DELIMS, 0);
++    for (i = 0; i < ARRAY_SIZE(numbers) && WCMD_word_iterator_advance(&iterator); i++)
+     {
+-        WCHAR *element = WCMD_parameter(set, i, NULL, FALSE, FALSE);
+-        if (!element || !*element) break;
+-        /* native doesn't no error handling */
+-        numbers[i] = wcstol(element, NULL, 0);
++        /* native doesn't do any error handling */
++        numbers[i] = wcstol(iterator.raw_argument, NULL, 0);
+     }
+ 
+     for (var = numbers[0];
+@@ -4453,6 +4603,7 @@ static RETURN_CODE for_control_execute_numbers(CMD_FOR_CONTROL *for_ctrl, CMD_NO
+         TRACE("Processing FOR number %s\n", wine_dbgstr_w(tmp));
+         return_code = node_execute_with_echo(node, echo_mode);
+     }
++    WCMD_word_iterator_dispose(&iterator);
+     return return_code;
+ }
+ 
+@@ -4460,7 +4611,7 @@ static RETURN_CODE for_control_execute(CMD_FOR_CONTROL *for_ctrl, CMD_NODE *node
+ {
+     RETURN_CODE return_code;
+ 
+-    if (!for_ctrl->set && for_ctrl->operator != CMD_FOR_NUMBERS) return NO_ERROR;
++    if (!for_ctrl->set[0] && for_ctrl->operator != CMD_FOR_NUMBERS) return NO_ERROR;
+ 
+     WCMD_save_for_loop_context(FALSE);
+ 
+@@ -4848,7 +4999,7 @@ static void parse_command_line_parameters(struct cmd_parameters *parameters)
+         /* opt_s left unflagged if the command starts with and contains exactly
+          * one quoted string (exactly two quote characters). The quoted string
+          * must be an executable name that has whitespace and must not have the
+-         * following characters: &<>()@^|
++         * following characters: &<>@^|
+          */
+ 
+         /* 1. Confirm there is at least one quote */
+@@ -4866,7 +5017,7 @@ static void parse_command_line_parameters(struct cmd_parameters *parameters)
+             opt_s = TRUE;
+             for (p = q1; p != q2; p++)
+             {
+-                if (wcschr(L"&<>()@^'", *p))
++                if (wcschr(L"&<>@^'", *p))
+                 {
+                     opt_s = TRUE;
+                     break;
+-- 
+2.43.0
+

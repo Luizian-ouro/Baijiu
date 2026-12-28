@@ -123,6 +123,54 @@ Sub TestShortcuts()
   Same wsh_.CreateShortcut(base & "\x.url").TargetPath, "http://localhost/", "internet shortcut"
 End Sub
 
+' compressed folders, with the usual way to create one
+Sub TestArchives()
+  Dim zip, file, item, names, folder
+  zip = base & "\files.zip"
+  Set file = fso.CreateTextFile(zip, True)
+  file.Write "PK" & Chr(5) & Chr(6) & String(18, vbNullChar)
+  file.Close
+  fso.CreateFolder base & "\tozip"
+  fso.CreateFolder base & "\tozip\sub"
+  WriteFile base & "\tozip\first.txt", "the first file"
+  WriteFile base & "\tozip\sub\second.txt", String(100000, "x")
+  WriteFile base & "\third.txt", "third"
+
+  Set folder = sh.NameSpace(zip)
+  Check Not folder Is Nothing, "an archive is a folder"
+  If folder Is Nothing Then Exit Sub
+  Same folder.Items.Count, 0, "empty archive"
+  folder.CopyHere base & "\tozip"
+  folder.CopyHere base & "\third.txt"
+  Same folder.Items.Count, 2, "items of the archive"
+  Check fso.GetFile(zip).Size < 5000, "files are compressed"
+
+  names = ""
+  For Each item In sh.NameSpace(zip).Items
+    names = names & item.Name & IIf_(item.IsFolder, "/", "") & " "
+  Next
+  Same names, "tozip/ third.txt ", "names in the archive"
+  Set item = sh.NameSpace(zip).ParseName("tozip\sub\second.txt")
+  Check Not item Is Nothing, "path in the archive"
+  If Not item Is Nothing Then Same item.Size, 100000, "size of a file in the archive"
+  Check sh.NameSpace(zip).ParseName("nosuchfile") Is Nothing, "missing file in the archive"
+
+  ' the same name again replaces the file
+  WriteFile base & "\third.txt", "changed"
+  sh.NameSpace(zip).CopyHere base & "\third.txt", 16
+  Same sh.NameSpace(zip).Items.Count, 2, "items after replacing one"
+
+  fso.CreateFolder base & "\unzipped"
+  sh.NameSpace(base & "\unzipped").CopyHere sh.NameSpace(zip).Items, 4 + 16
+  Same ReadFile(base & "\unzipped\tozip\first.txt"), "the first file", "first file"
+  Same ReadFile(base & "\unzipped\tozip\sub\second.txt"), String(100000, "x"), "second file"
+  Same ReadFile(base & "\unzipped\third.txt"), "changed", "replaced file"
+End Sub
+
+Function IIf_(condition, yes, no)
+  If condition Then IIf_ = yes Else IIf_ = no
+End Function
+
 Sub TestPrograms()
   Dim e, text
   Same wsh_.Run("cmd /c exit 9", 0, True), 9, "exit code of Run"
@@ -178,6 +226,7 @@ Set wsh_ = CreateObject("WScript.Shell")
 TestArguments
 TestFiles
 TestShell
+TestArchives
 TestShortcuts
 TestPrograms
 TestRegistry

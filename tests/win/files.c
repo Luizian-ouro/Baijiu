@@ -323,6 +323,95 @@ static void test_attributes(void)
 	CHECK(DeleteFileW(path(L"attr2")));
 }
 
+/* files with holes */
+static void test_sparse(void)
+{
+	FILE_ALLOCATED_RANGE_BUFFER query, ranges[4];
+	FILE_ZERO_DATA_INFORMATION zero;
+	static char buffer[0x10000];
+	LARGE_INTEGER size, pos;
+	DWORD flags = 0, count, i, sum = 0;
+	WCHAR root[4] = { dir[0], ':', '\\', 0 };
+	HANDLE file;
+	BOOL ret;
+
+	CHECK(GetVolumeInformationW(root, NULL, 0, NULL, NULL, &flags, NULL, 0), "error %lu", GetLastError());
+	CHECK(flags & FILE_SUPPORTS_SPARSE_FILES, "no sparse files: %#lx", flags);
+	CHECK(flags & FILE_SUPPORTS_REPARSE_POINTS, "no links: %#lx", flags);
+	CHECK(flags & FILE_UNICODE_ON_DISK, "no Unicode: %#lx", flags);
+
+	file = create(L"sparse.bin", FILE_FLAG_DELETE_ON_CLOSE);
+	CHECK(file != INVALID_HANDLE_VALUE, "error %lu", GetLastError());
+	CHECK(DeviceIoControl(file, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &count, NULL), "error %lu", GetLastError());
+
+	/* an empty file has no ranges */
+	query.FileOffset.QuadPart = 0;
+	query.Length.QuadPart = 0x1000000;
+	count = 0xdead;
+	ret = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof(query), ranges, sizeof(ranges), &count, NULL);
+	CHECK(ret && !count, "ret %d error %lu, %lu bytes", ret, GetLastError(), count);
+
+	/* two parts with data: 0-64K and 1M-1M+64K, the file ends at 4 MB */
+	memset(buffer, 0x55, sizeof(buffer));
+	WriteFile(file, buffer, sizeof(buffer), &count, NULL);
+	pos.QuadPart = 0x100000;
+	SetFilePointerEx(file, pos, NULL, FILE_BEGIN);
+	WriteFile(file, buffer, sizeof(buffer), &count, NULL);
+	size.QuadPart = 0x400000;
+	SetFilePointerEx(file, size, NULL, FILE_BEGIN);
+	CHECK(SetEndOfFile(file), "error %lu", GetLastError());
+
+	pos.QuadPart = 0x1234;
+	SetFilePointerEx(file, pos, NULL, FILE_BEGIN);
+	ret = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof(query), ranges, sizeof(ranges), &count, NULL);
+	CHECK(ret, "error %lu", GetLastError());
+	CHECK(count == 2 * sizeof(*ranges), "%lu bytes", count);
+	CHECK(!ranges[0].FileOffset.QuadPart && ranges[0].Length.QuadPart == 0x10000, "range %#llx + %#llx",
+	      ranges[0].FileOffset.QuadPart, ranges[0].Length.QuadPart);
+	CHECK(ranges[1].FileOffset.QuadPart == 0x100000 && ranges[1].Length.QuadPart == 0x10000, "range %#llx + %#llx",
+	      ranges[1].FileOffset.QuadPart, ranges[1].Length.QuadPart);
+	pos.QuadPart = 0;
+	SetFilePointerEx(file, pos, &pos, FILE_CURRENT);
+	CHECK(pos.QuadPart == 0x1234, "the file position moved to %#llx", pos.QuadPart);
+
+	/* not enough room, and only a part of the file */
+	SetLastError(0);
+	ret = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof(query), ranges, sizeof(*ranges), &count, NULL);
+	CHECK(!ret && GetLastError() == ERROR_MORE_DATA && count == sizeof(*ranges), "ret %d error %lu, %lu bytes",
+	      ret, GetLastError(), count);
+	query.FileOffset.QuadPart = 0x8000;
+	query.Length.QuadPart = 0x10000;
+	ret = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof(query), ranges, sizeof(ranges), &count, NULL);
+	CHECK(ret && count == sizeof(*ranges) && ranges[0].FileOffset.QuadPart == 0x8000 &&
+	      ranges[0].Length.QuadPart == 0x8000, "ret %d error %lu, %lu bytes, range %#llx + %#llx", ret, GetLastError(),
+	      count, ranges[0].FileOffset.QuadPart, ranges[0].Length.QuadPart);
+	query.FileOffset.QuadPart = -1;
+	SetLastError(0);
+	ret = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof(query), ranges, sizeof(ranges), &count, NULL);
+	CHECK(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "ret %d error %lu", ret, GetLastError());
+
+	/* zeros in the middle of the data, and beyond the end of the file */
+	zero.FileOffset.QuadPart = 0x101000;
+	zero.BeyondFinalZero.QuadPart = 0x10f000;
+	CHECK(DeviceIoControl(file, FSCTL_SET_ZERO_DATA, &zero, sizeof(zero), NULL, 0, &count, NULL), "error %lu", GetLastError());
+	pos.QuadPart = 0x100000;
+	SetFilePointerEx(file, pos, NULL, FILE_BEGIN);
+	CHECK(ReadFile(file, buffer, sizeof(buffer), &count, NULL) && count == sizeof(buffer), "error %lu", GetLastError());
+	for (i = 0; i < sizeof(buffer); i++)
+		sum += buffer[i];
+	CHECK(sum == 0x2000 * 0x55 && !buffer[0x1000] && !buffer[0xefff] && buffer[0xfff] == 0x55 && buffer[0xf000] == 0x55,
+	      "sum %#lx", sum);
+	zero.FileOffset.QuadPart = 0x3f0000;
+	zero.BeyondFinalZero.QuadPart = 0x500000;
+	CHECK(DeviceIoControl(file, FSCTL_SET_ZERO_DATA, &zero, sizeof(zero), NULL, 0, &count, NULL), "error %lu", GetLastError());
+	CHECK(GetFileSizeEx(file, &size) && size.QuadPart == 0x400000, "the size changed to %#llx", size.QuadPart);
+	zero.BeyondFinalZero.QuadPart = 0;
+	SetLastError(0);
+	ret = DeviceIoControl(file, FSCTL_SET_ZERO_DATA, &zero, sizeof(zero), NULL, 0, &count, NULL);
+	CHECK(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "ret %d error %lu", ret, GetLastError());
+	CloseHandle(file);
+}
+
 int wmain(int argc, WCHAR **argv)
 {
 	WCHAR temp[MAX_PATH];
@@ -338,6 +427,7 @@ int wmain(int argc, WCHAR **argv)
 	RUN(test_volume_names);
 	RUN(test_find);
 	RUN(test_attributes);
+	RUN(test_sparse);
 	CHECK(RemoveDirectoryW(dir));
 	return finish("files");
 }

@@ -138,6 +138,32 @@ a message always means a switch to another process, checks of who the sender is,
 views of shared memory, all of which the server knows about already. The events, semaphores
 and completion ports that announce the messages are those of the module.
 
+### Fixes from later versions of Wine
+
+Proton's Wine is version 11 with some changes from later on. LSW adds the fixes that Wine has made up to
+12.0-rc3 for most of its libraries and programs, the C runtime and the parts of `ntdll` that run as Windows
+code. Where Proton had changed the same place, the behaviour of Proton stays unless Wine has the same fix.
+Not taken over, because Proton or LSW has code of its own there: `user32`, `win32u`, Direct3D, the media
+libraries, the game controllers, `setupapi`, and the server, of which only parts are.
+
+Some modules belong together and must come from the same version: the sound drivers have no Windows part
+of their own in Wine 12 and don't work with the `mmdevapi` of Proton 11, so they stay as they are. Two
+errors that Wine 12.0-rc3 has as well are fixed: the first call of a function in a delay-loaded library
+lost its floating-point arguments, and the name of a sound device that isn't there any more grew with
+each start of a program.
+
+### Libraries that programs bring with them
+
+A program finds a library in its own directory before those of Windows. Proton nevertheless uses its own
+one if it has one of that name, unless it is told otherwise with `WINEDLLOVERRIDES`. Mods for games and
+some plugins replace `version.dll`, `dinput8.dll` or `winhttp.dll` that way and do nothing then.
+
+As in Wine 12, the version resource decides: a library of Microsoft is replaced by ours, any other one,
+or one without that resource, is used. `ntdll` gets the resource from the server together with the
+description of the image. Exceptions are the libraries that talk to a driver of Windows and have a
+counterpart here: AMD AGS, ADL, CUDA, OpenCL, the Vulkan loader and `wpcap.dll`. What
+`WINEDLLOVERRIDES` or `winecfg` say goes first, as before.
+
 ### Pipes of the shell
 
 In `ls | lsw program.exe | less`, the program gets a pipe of Linux as its input and one as its output. Wine reads from

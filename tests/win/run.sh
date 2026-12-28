@@ -6,6 +6,7 @@
 #
 # LSW_PREFIX may point to a ready-made prefix, which saves minutes under
 # emulation.  With STOCK=1 the module is loaded but Wine is told not to use it.
+# COMMANDS='delete tree' runs only these parts of the test "commands".
 top=$(cd "$(dirname "$0")/../.." && pwd)
 bin=$top/build/win
 export HOME=${HOME:-/root}
@@ -28,15 +29,15 @@ reload() {
 load
 
 check() {	# name expected-status expected-output command...
-	local name=$1 want=$2 text=$3 out rc
+	local name=$1 want=$2 text=$3 out rc start=$SECONDS
 	shift 3
 	out=$(timeout "${TIMEOUT:-300}" "$@" 2>&1 < <(echo hello))
 	rc=$?
 	out=${out//$'\r'/}
 	if [ $rc = "$want" ] && [[ $out == *"$text"* ]]; then
-		echo "PASS $name"
+		echo "PASS $name ($((SECONDS - start)) s)"
 	else
-		echo "FAIL $name (status $rc, expected $want)"
+		echo "FAIL $name (status $rc, expected $want, $((SECONDS - start)) s)"
 		status=1
 		echo "$out" | tail -n 60 | sed 's/^/     /'
 		return
@@ -47,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty firewall wfp callout wsk driver swdevice objsec registry wdf filter stdio commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty firewall wfp callout wsk driver swdevice objsec registry wdf filter stdio commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -123,8 +124,8 @@ for t in $tests; do
 		;;
 	commands)
 		# command line programs of Windows, and what deleting does with links
-		for t in choice more tree clip forfiles tzutil lists takeown waitfor powercfg robocopy volumes delete scripts; do
-			TIMEOUT=1200 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
+		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor powercfg robocopy volumes delete scripts}; do
+			TIMEOUT=2400 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
 		;;
 	usb)
