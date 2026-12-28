@@ -123,8 +123,8 @@ for t in $tests; do
 		;;
 	commands)
 		# command line programs of Windows, and what deleting does with links
-		for t in choice more tree clip forfiles tzutil lists takeown waitfor powercfg robocopy delete; do
-			check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
+		for t in choice more tree clip forfiles tzutil lists takeown waitfor powercfg robocopy volumes delete scripts; do
+			TIMEOUT=1200 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
 		;;
 	usb)

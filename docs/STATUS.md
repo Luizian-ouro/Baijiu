@@ -20,7 +20,8 @@ without a graphics card and without hardware virtualization, so:
 | Consoles | the console window, consoles on a Unix terminal and pseudo consoles (`CreatePseudoConsole()`, and the `conpty.dll` that terminal programs bring along), with the usual terminal sequences: colours, styles, wide characters, the alternate screen, mouse, pasting, new sizes. No sixel graphics, no handing over to another terminal | own test that compares the screen of a pseudo console with what programs have written, 32-bit and 64-bit, without the module; Wine's console tests |
 | Pipes of the Linux shell as standard input and output | do what anonymous pipes of Windows do | own test, 32-bit and 64-bit, with pipes and sockets; 27 MB through Python 3.12, Node.js 22 and `cat` of MSYS2; Git, PowerShell 7.4, ripgrep, `cmd`, without the module; the own test also with it, on 7.0 |
 | Links of Linux to directories | are symbolic links for Windows programs too, with their targets. Deleting, moving and renaming them does so to the link, not to what it points to; links to files look like the files, but deleting one deletes the link. Links that point nowhere can't be seen, so a directory with one of them isn't empty and stays | own test, 32-bit and 64-bit; `rm -rf` and `ls` of MSYS2, `git clean`, Python 3.12, Node.js 22, PowerShell 7.4, `cmd`, VBScript; Wine's tests; without the module |
-| Command line programs of Windows | many are there. New in LSW: `choice`, `clip`, `driverquery`, `forfiles`, `getmac`, `more`, `powercfg`, `robocopy`, `takeown`, `tree`, `tzutil`, `waitfor`, besides those for networks, drivers and tasks. `robocopy` copies one file at a time (`/MT` is accepted) and has no backup mode. Missing, among others: `bitsadmin`, `cmdkey`, `comp`, `compact`, `curl`, `mountvol`, `nslookup`, `replace`, `tracert`, `w32tm`; `wevtutil` does nothing | own test of about 180 checks, without the module |
+| Command line programs of Windows | many are there. New in LSW: `choice`, `clip`, `driverquery`, `forfiles`, `getmac`, `more`, `powercfg`, `robocopy`, `takeown`, `tree`, `tzutil`, `waitfor`, besides those for networks, drivers and tasks. `robocopy` copies one file at a time (`/MT` is accepted) and has no backup mode. Missing, among others: `bitsadmin`, `cmdkey`, `comp`, `compact`, `curl`, `mountvol`, `nslookup`, `replace`, `tracert`, `w32tm`; `wevtutil` does nothing | own test of about 260 checks, without the module; most of them also with it, on 7.0 |
+| Scripts (`cscript`, `wscript`) | VBScript and JScript in `.vbs` and `.js` files, with arguments, the standard streams, time limits, events of objects and messages for errors; `Scripting.FileSystemObject`, `WScript.Shell`, `WScript.Network` and `Shell.Application` with the windows of the Explorer. Missing: `.wsf` files, encoded scripts, debuggers, folders in `.zip` files | own test of about 90 checks; Wine's tests, those of 12.0-rc3 for VBScript included; without the module. What Windows does was taken from its documentation, not compared |
 | Power plans | the three of Windows and their settings can be read, changed, copied and chosen, through `powrprof.dll` and `powercfg`. **They have no effect**: the power management is the business of Linux | own test, without the module |
 | Unix sockets (`AF_UNIX`) | stream sockets, also between Windows and Linux programs, for paths below the drives of the prefix. Binding relative to a directory handle is missing | own test, 32-bit and 64-bit, without the module |
 | App containers | programs start in them, with the tokens, capabilities, names and directories that they expect. **They don't protect anything**: access rights ignore the container, so the sandbox of a browser is weaker than on Windows | own test, 32-bit and 64-bit, and Firefox 153, without the module |
@@ -75,7 +76,7 @@ Without the module, and only as far as their first windows unless something else
 been run on the machine that LSW is developed on:
 
 * Office and tools: Firefox 128 and 153 ESR (including an update of itself), Visual Studio Code 1.96, KeePassXC,
-  KeePass 2, FileZilla 3.68, Transmission 4.0 (installed with its MSI), Ditto, DB Browser for SQLite, WinSCP, CrystalDiskInfo (finds no disks in a container), Telegram, x64dbg, Greenshot,
+  KeePass 2, FileZilla 3.68, Transmission 4.0 (installed with its MSI), Ditto, DB Browser for SQLite, WinSCP, HeidiSQL 12.8, PeaZip 10.1, Geany 2.0, SciTE 5.5, SumatraPDF 3.5, qBittorrent 5.0, CrystalDiskInfo (finds no disks in a container), Telegram, x64dbg, Greenshot,
   WinMerge, Everything, NotepadNext, CMake 3.31, ILSpy, ShareX, ScreenToGif, Git Bash, Git GUI and gitk,
   MSYS2's terminal, WezTerm, Java 21 (`-version`), the Image Resizer of PowerToys 0.87 (.NET 9, WPF),
   System Informer 3.2, WinDirStat 2.2, Rufus 4.6 (its window only), AutoHotkey 2, ImHex 1.36, Flow Launcher 1.19,
@@ -83,7 +84,7 @@ been run on the machine that LSW is developed on:
 * In a terminal: `cmd`, PowerShell 7.4 with its line editor, the prompts of Python 3.12 and Node.js 22, and the shell, Vim,
   less and nano of Git for Windows, including typing, new window sizes and Ctrl+C.
 * Media and graphics: VLC, mpv, MPC-HC, HandBrakeCLI 1.8 (encodes H.264, HEVC and AV1), OBS Studio 31, Audacity, GIMP 2.10 (installed with its setup program), Krita 5.2,
-  Inkscape 1.4, Blender 4.2, paint.net 5.1 (.NET 9; painting, filling and its windows work).
+  Inkscape 1.4, Blender 4.2, ImageGlass 9.1 (.NET 8), paint.net 5.1 (.NET 9; painting, filling and its windows work).
 * Games and emulators: Luanti 5.10, OpenTTD 14.1, ScummVM 2.9, OpenMW 0.48 (launcher and editor), DuckStation,
   Cemu 2.5, Dolphin 2412, PCSX2, PPSSPP (32-bit and 64-bit), RetroArch 1.19, xemu, Playnite, Heroic 2.15,
   Prism Launcher, the first page of Steam's setup program. OpenRCT2 gets as far as asking for the data of
@@ -97,6 +98,7 @@ These don't work:
 * Programs with WinUI 3, which bring their own XAML and compositor along, are only half there. The hosts
   file editor of PowerToys 0.87 looks right, with its title bar, dialogs, buttons and menus with their shadows,
   except that icons are empty boxes. The keyboard and the mouse work.
+* SyncTrayzor 1.1: Wine's Mono fails to read its settings.
 * PowerToys as a whole: its main program ends right after it has started, FancyZones crashes.
 
 3D programs, without the module and with the software renderer: the examples of Dear ImGui for Direct3D 9
@@ -128,6 +130,9 @@ with its own setup program; its command line tool works. Its graphical one hasn'
 
 The programs that libusb 1.0.27 for Windows brings along (`listdevs`, `testlibusb`, `xusb`, `stress_mt` and others)
 find an emulated USB device, read its descriptors and talk to it.
+
+TightVNC 2.8 installs with its MSI and runs as a service: a client sees the screen and can use the keyboard and
+the mouse. Its removal works too.
 
 The setup programs of the Visual C++ 2015-2022 runtime, 32-bit and 64-bit, run to the end.
 

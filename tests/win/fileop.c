@@ -101,6 +101,17 @@ int main(void)
 		CloseHandle(file);
 		return ret;
 	}
+	/* what programs do to learn about the file system that a file is on */
+	if (!wcscmp(op, L"volume")) {
+		WCHAR root[MAX_PATH], label[MAX_PATH], fs[32];
+		DWORD serial = 0, name_len, flags;
+
+		if (!GetVolumePathNameW(path, root, MAX_PATH) ||
+		    !GetVolumeInformationW(root, label, MAX_PATH, &serial, &name_len, &flags, fs, 32))
+			return GetLastError();
+		printf("%ls %ls %s\n", root, fs, serial ? "serial" : "no serial");
+		return 0;
+	}
 	if (!wcscmp(op, L"attributes")) {
 		file = FindFirstFileW(path, &data);
 		if (file == INVALID_HANDLE_VALUE)

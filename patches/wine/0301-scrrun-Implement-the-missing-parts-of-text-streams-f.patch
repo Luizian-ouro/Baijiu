@@ -1,0 +1,2757 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 01:38:21 +0000
+Subject: [PATCH] scrrun: Implement the missing parts of text streams, files,
+ folders and drives
+
+Streams of pipes and of the console now use the same code as those of files,
+so that scripts can read the output of programs line by line. Files, folders
+and drives can be renamed, moved, copied and deleted through their objects,
+and UNC paths are accepted.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/scrrun/Makefile.in        |    1 +
+ dlls/scrrun/filesystem.c       | 1687 ++++++++++++++++++++++----------
+ dlls/scrrun/tests/filesystem.c |  357 ++++++-
+ 3 files changed, 1541 insertions(+), 504 deletions(-)
+
+diff --git a/dlls/scrrun/Makefile.in b/dlls/scrrun/Makefile.in
+index 39147d8..81d9622 100644
+--- a/dlls/scrrun/Makefile.in
++++ b/dlls/scrrun/Makefile.in
+@@ -1,6 +1,7 @@
+ MODULE    = scrrun.dll
+ IMPORTLIB = scrrun
+ IMPORTS   = uuid oleaut32 version advapi32 kernelbase
++DELAYIMPORTS = shell32 mpr
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/scrrun/filesystem.c b/dlls/scrrun/filesystem.c
+index bc58ab4..c11b4fe 100644
+--- a/dlls/scrrun/filesystem.c
++++ b/dlls/scrrun/filesystem.c
+@@ -28,6 +28,8 @@
+ #include "pathcch.h"
+ #include "ole2.h"
+ #include "olectl.h"
++#include "shellapi.h"
++#include "winnetwk.h"
+ #include "dispex.h"
+ #include "ntsecapi.h"
+ #include "scrrun.h"
+@@ -96,7 +98,7 @@ struct drive {
+     struct provideclassinfo classinfo;
+     IDrive IDrive_iface;
+     LONG ref;
+-    WCHAR root[4];
++    WCHAR *root;
+ };
+ 
+ struct folder {
+@@ -121,12 +123,22 @@ struct textstream {
+ 
+     IOMode mode;
+     BOOL unicode;
+-    LARGE_INTEGER size;
++    BOOL pipe;
++    BOOL console;
++    UINT codepage;
+     HANDLE file;
+ 
+     BOOL eof;
+-    WCHAR *read_buf;
+-    size_t read_buf_size;
++    WCHAR *read_buf;    /* text that was read from the file, but not by the program */
++    size_t read_pos;
++    size_t read_len;
++    size_t read_size;
++    BYTE partial[4];    /* start of a character which the next block continues */
++    unsigned int partial_len;
++
++    LONG line;
++    LONG column;
++    LONGLONG existing_size; /* size of the text in front of line and column */
+ };
+ 
+ enum iotype {
+@@ -184,7 +196,19 @@ static inline HRESULT create_error(DWORD err)
+     switch(err) {
+     case ERROR_FILE_NOT_FOUND: return CTL_E_FILENOTFOUND;
+     case ERROR_PATH_NOT_FOUND: return CTL_E_PATHNOTFOUND;
+-    case ERROR_ACCESS_DENIED: return CTL_E_PERMISSIONDENIED;
++    case ERROR_BAD_NETPATH:
++    case ERROR_BAD_NET_NAME: return CTL_E_PATHNOTFOUND;
++    case ERROR_ACCESS_DENIED:
++    case ERROR_SHARING_VIOLATION:
++    case ERROR_LOCK_VIOLATION:
++    case ERROR_WRITE_PROTECT: return CTL_E_PERMISSIONDENIED;
++    case ERROR_NOT_READY: return CTL_E_DISKNOTREADY;
++    case ERROR_DISK_FULL:
++    case ERROR_HANDLE_DISK_FULL: return CTL_E_DISKFULL;
++    case ERROR_INVALID_NAME: return CTL_E_BADFILENAMEORNUMBER;
++    case ERROR_INVALID_HANDLE:
++    case ERROR_BROKEN_PIPE:
++    case ERROR_NO_DATA: return HRESULT_FROM_WIN32(err);
+     case ERROR_FILE_EXISTS: return CTL_E_FILEALREADYEXISTS;
+     case ERROR_ALREADY_EXISTS: return CTL_E_FILEALREADYEXISTS;
+     default:
+@@ -194,7 +218,15 @@ static inline HRESULT create_error(DWORD err)
+ }
+ 
+ static HRESULT create_folder(const WCHAR*, IFolder**);
+-static HRESULT create_file(BSTR, IFile**);
++static HRESULT create_file(const WCHAR*, IFile**);
++static HRESULT create_drive(const WCHAR*, IDrive**);
++static HRESULT delete_file(const WCHAR*, DWORD, VARIANT_BOOL);
++static HRESULT delete_folder(const WCHAR*, DWORD, VARIANT_BOOL);
++static HRESULT copy_file(const WCHAR*, DWORD, const WCHAR*, DWORD, VARIANT_BOOL);
++static HRESULT copy_folder(const WCHAR*, DWORD, const WCHAR*, DWORD, VARIANT_BOOL);
++static HRESULT move_file(const WCHAR*, const WCHAR*);
++static HRESULT move_folder(const WCHAR*, const WCHAR*);
++static HRESULT WINAPI filesys_GetDrive(IFileSystem3*, BSTR, IDrive**);
+ static HRESULT create_foldercoll_enum(struct foldercollection*, IUnknown**);
+ static HRESULT create_filecoll_enum(struct filecollection*, IUnknown**);
+ static HRESULT create_drivecoll_enum(struct drivecollection*, IUnknown**);
+@@ -213,14 +245,264 @@ static inline BOOL is_file_data(const WIN32_FIND_DATAW *data)
+ 
+ static BSTR get_full_path(BSTR path, const WIN32_FIND_DATAW *data)
+ {
+-    int len = SysStringLen(path);
+-    WCHAR buffW[MAX_PATH];
++    int len = SysStringLen(path), name_len = wcslen(data->cFileName);
++    BSTR ret;
++
++    if (len && path[len - 1] == '\\') len--;
++    if (!(ret = SysAllocStringLen(NULL, len + 1 + name_len))) return NULL;
++    memcpy(ret, path, len * sizeof(WCHAR));
++    ret[len] = '\\';
++    memcpy(ret + len + 1, data->cFileName, name_len * sizeof(WCHAR));
++    return ret;
++}
++
++static WCHAR *combine_path(const WCHAR *dir, const WCHAR *name)
++{
++    size_t len = wcslen(dir), name_len = wcslen(name);
++    WCHAR *ret;
++
++    if (!(ret = malloc((len + name_len + 2) * sizeof(WCHAR)))) return NULL;
++    memcpy(ret, dir, len * sizeof(WCHAR));
++    if (len && ret[len - 1] != '\\' && ret[len - 1] != '/') ret[len++] = '\\';
++    memcpy(ret + len, name, (name_len + 1) * sizeof(WCHAR));
++    return ret;
++}
++
++static WCHAR *get_absolute_path(const WCHAR *path)
++{
++    DWORD len = GetFullPathNameW(path, 0, NULL, NULL);
++    WCHAR *ret;
++
++    if (!len || !(ret = malloc(len * sizeof(WCHAR)))) return NULL;
++    if (GetFullPathNameW(path, len, ret, NULL) < len) return ret;
++    free(ret);
++    return NULL;
++}
++
++/* Changes the name of a file or folder, and returns its new path. */
++static HRESULT rename_item(const WCHAR *path, const WCHAR *name, WCHAR **new_path)
++{
++    const WCHAR *end = wcsrchr(path, '\\');
++    WCHAR *dir, *ret;
++
++    if (!name || !*name || !end || !end[1] || wcspbrk(name, L"\\/:*?\"<>|"))
++        return CTL_E_ILLEGALFUNCTIONCALL;
++
++    if (!(dir = malloc((end - path + 2) * sizeof(WCHAR)))) return E_OUTOFMEMORY;
++    memcpy(dir, path, (end - path + 1) * sizeof(WCHAR));
++    dir[end - path + 1] = 0;
++    ret = combine_path(dir, name);
++    free(dir);
++    if (!ret) return E_OUTOFMEMORY;
++
++    if (!MoveFileW(path, ret))
++    {
++        HRESULT hr = create_error(GetLastError());
++        free(ret);
++        return hr;
++    }
++    *new_path = ret;
++    return S_OK;
++}
++
++/* Path of a file or folder after it was moved. */
++static WCHAR *get_moved_path(const WCHAR *path, const WCHAR *destination)
++{
++    size_t len = wcslen(destination);
++    const WCHAR *name;
++    WCHAR *tmp, *ret;
++
++    if (!len || (destination[len - 1] != '\\' && destination[len - 1] != '/'))
++        return get_absolute_path(destination);
++
++    name = wcsrchr(path, '\\');
++    if (!(tmp = combine_path(destination, name ? name + 1 : path))) return NULL;
++    ret = get_absolute_path(tmp);
++    free(tmp);
++    return ret;
++}
++
++static HRESULT get_short_path(const WCHAR *path, BOOL name_only, BSTR *ret)
++{
++    const WCHAR *name;
++    WCHAR *buffer;
++    DWORD len;
++
++    if (!ret)
++        return E_POINTER;
++    *ret = NULL;
++
++    if (!(len = GetShortPathNameW(path, NULL, 0)))
++        return create_error(GetLastError());
++    if (!(buffer = malloc(len * sizeof(WCHAR))))
++        return E_OUTOFMEMORY;
++    GetShortPathNameW(path, buffer, len);
++
++    name = name_only ? wcsrchr(buffer, '\\') : NULL;
++    *ret = SysAllocString(name ? name + 1 : buffer);
++    free(buffer);
++    return *ret ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT get_parent_folder(const WCHAR *path, IFolder **folder)
++{
++    WCHAR *parent;
++    HRESULT hr;
++
++    if (!folder)
++        return E_POINTER;
++    *folder = NULL;
++
++    if (PathCchIsRoot(path))
++        return S_OK;
++
++    if (!(parent = wcsdup(path)))
++        return E_OUTOFMEMORY;
++    if (SUCCEEDED(hr = PathCchRemoveFileSpec(parent, wcslen(parent) + 1)))
++        hr = create_folder(parent, folder);
++    free(parent);
++    return hr;
++}
++
++static HRESULT get_type_name(const WCHAR *path, BSTR *type)
++{
++    SHFILEINFOW info;
++
++    if (!type)
++        return E_POINTER;
++
++    *type = NULL;
++    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
++        return create_error(GetLastError());
++    if (!SHGetFileInfoW(path, 0, &info, sizeof(info), SHGFI_TYPENAME))
++        return E_FAIL;
++    *type = SysAllocString(info.szTypeName);
++    return *type ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT get_attributes(const WCHAR *path, FileAttribute *attributes)
++{
++    DWORD fa;
++
++    if (!attributes)
++        return E_POINTER;
++
++    fa = GetFileAttributesW(path);
++    if (fa == INVALID_FILE_ATTRIBUTES)
++        return create_error(GetLastError());
++
++    *attributes = fa & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
++            FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ARCHIVE |
++            FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_COMPRESSED);
++    return S_OK;
++}
++
++enum item_date
++{
++    DATE_CREATED,
++    DATE_MODIFIED,
++    DATE_ACCESSED,
++};
++
++static HRESULT get_item_date(const WCHAR *path, enum item_date which, DATE *date)
++{
++    WIN32_FILE_ATTRIBUTE_DATA attrs;
++    FILETIME *time;
++    FILETIME local;
++    SYSTEMTIME st;
++
++    if (!date)
++        return E_POINTER;
++
++    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &attrs))
++        return create_error(GetLastError());
++
++    if (which == DATE_CREATED) time = &attrs.ftCreationTime;
++    else if (which == DATE_MODIFIED) time = &attrs.ftLastWriteTime;
++    else time = &attrs.ftLastAccessTime;
++
++    FileTimeToLocalFileTime(time, &local);
++    FileTimeToSystemTime(&local, &st);
++    SystemTimeToVariantTime(&st, date);
++    return S_OK;
++}
++
++/* Size of all files in a folder and in the folders below it. */
++static HRESULT get_folder_size(const WCHAR *path, ULONGLONG *size)
++{
++    WIN32_FIND_DATAW data;
++    HRESULT hr = S_OK;
++    WCHAR *mask;
++    HANDLE find;
++
++    if (!(mask = combine_path(path, L"*"))) return E_OUTOFMEMORY;
++    find = FindFirstFileW(mask, &data);
++    free(mask);
++    if (find == INVALID_HANDLE_VALUE)
++        return GetLastError() == ERROR_FILE_NOT_FOUND ? S_OK : create_error(GetLastError());
++
++    do
++    {
++        if (is_file_data(&data))
++        {
++            *size += ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
++        }
++        else if (is_dir_data(&data) && !((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
++                && IsReparseTagNameSurrogate(data.dwReserved0)))
++        {
++            WCHAR *dir = combine_path(path, data.cFileName);
++
++            hr = dir ? get_folder_size(dir, size) : E_OUTOFMEMORY;
++            free(dir);
++        }
++    } while (SUCCEEDED(hr) && FindNextFileW(find, &data));
++
++    FindClose(find);
++    return hr;
++}
++
++/* Returns the root of a drive or of a network share, with a backslash at its end. */
++static WCHAR *get_root_path(const WCHAR *path)
++{
++    const WCHAR *end;
++    WCHAR *ret;
++    size_t len;
++
++    if (FAILED(PathCchSkipRoot(path, &end))) return NULL;
++    len = end - path;
++    if (!(ret = malloc((len + 2) * sizeof(WCHAR)))) return NULL;
++    memcpy(ret, path, len * sizeof(WCHAR));
++    if (len && ret[len - 1] != '\\') ret[len++] = '\\';
++    ret[len] = 0;
++    return ret;
++}
++
++static HRESULT get_item_drive(const WCHAR *path, IDrive **drive)
++{
++    WCHAR *root;
++    HRESULT hr;
++
++    if (!drive)
++        return E_POINTER;
++
++    *drive = NULL;
++    if (!(root = get_root_path(path)))
++        return E_FAIL;
++    hr = create_drive(root, drive);
++    free(root);
++    return hr;
++}
++
++/* Collections are indexed by name. */
++static HRESULT get_item_path(const WCHAR *dir, const VARIANT *key, WCHAR **path)
++{
++    while (V_VT(key) == (VT_BYREF | VT_VARIANT)) key = V_VARIANTREF(key);
+ 
+-    lstrcpyW(buffW, path);
+-    if (path[len-1] != '\\') wcscat(buffW, L"\\");
+-    lstrcatW(buffW, data->cFileName);
++    if (V_VT(key) == VT_BSTR) *path = V_BSTR(key) && *V_BSTR(key) ? combine_path(dir, V_BSTR(key)) : NULL;
++    else if (V_VT(key) == (VT_BYREF | VT_BSTR)) *path = combine_path(dir, *V_BSTRREF(key));
++    else return CTL_E_ILLEGALFUNCTIONCALL;
+ 
+-    return SysAllocString(buffW);
++    return *path ? S_OK : CTL_E_ILLEGALFUNCTIONCALL;
+ }
+ 
+ static HRESULT build_path( BSTR Path, BSTR Name, BSTR *Result)
+@@ -326,8 +608,8 @@ static ULONG WINAPI textstream_Release(ITextStream *iface)
+ 
+     if (!ref)
+     {
+-        if (stream->read_buf_size) free(stream->read_buf);
+-        CloseHandle(stream->file);
++        free(stream->read_buf);
++        if (stream->file) CloseHandle(stream->file);
+         free(stream);
+     }
+ 
+@@ -391,128 +673,344 @@ static HRESULT WINAPI textstream_Invoke(ITextStream *iface, DISPID dispIdMember,
+     return hr;
+ }
+ 
+-static HRESULT WINAPI textstream_get_Line(ITextStream *iface, LONG *line)
++/* The position is that of the next character, both numbers start at 1. */
++static void update_position(struct textstream *stream, const WCHAR *text, size_t len)
+ {
+-    struct textstream *This = impl_from_ITextStream(iface);
+-    FIXME("(%p)->(%p): stub\n", This, line);
+-    return E_NOTIMPL;
++    for (; len; len--, text++)
++    {
++        if (*text == '\n')
++        {
++            stream->line++;
++            stream->column = 1;
++        }
++        else stream->column++;
++    }
+ }
+ 
+-static HRESULT WINAPI textstream_get_Column(ITextStream *iface, LONG *column)
++/* A program that appends text wants to know on which line it is; the lines in front
++ * of its text are only counted when it asks. */
++static HRESULT count_existing_lines(struct textstream *stream)
+ {
+-    struct textstream *This = impl_from_ITextStream(iface);
+-    FIXME("(%p)->(%p): stub\n", This, column);
+-    return E_NOTIMPL;
++    LARGE_INTEGER pos, start = {{0}};
++    LONGLONG remaining = stream->existing_size;
++    LONG lines = 0, column = 1;
++    BYTE buf[4096];
++    HRESULT hr = S_OK;
++    DWORD i, read;
++
++    if (!remaining) return S_OK;
++
++    if (!SetFilePointerEx(stream->file, start, &pos, FILE_CURRENT)
++            || !SetFilePointerEx(stream->file, start, NULL, FILE_BEGIN))
++        return create_error(GetLastError());
++
++    while (remaining)
++    {
++        if (!ReadFile(stream->file, buf, min(remaining, sizeof(buf)), &read, NULL))
++        {
++            hr = create_error(GetLastError());
++            break;
++        }
++        if (!read) break;
++        remaining -= read;
++
++        if (stream->unicode)
++        {
++            const WCHAR *text = (const WCHAR *)buf;
++
++            for (i = 0; i < read / sizeof(WCHAR); i++)
++            {
++                if (text[i] == 0xfeff) continue;
++                if (text[i] == '\n') { lines++; column = 1; }
++                else column++;
++            }
++        }
++        else
++        {
++            for (i = 0; i < read; i++)
++            {
++                if (buf[i] == '\n') { lines++; column = 1; }
++                else column++;
++            }
++        }
++    }
++
++    SetFilePointerEx(stream->file, pos, NULL, FILE_BEGIN);
++    if (FAILED(hr)) return hr;
++
++    if (stream->line == 1) stream->column += column - 1;
++    stream->line += lines;
++    stream->existing_size = 0;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI textstream_get_AtEndOfStream(ITextStream *iface, VARIANT_BOOL *eos)
++static HRESULT WINAPI textstream_get_Line(ITextStream *iface, LONG *line)
+ {
+-    struct textstream *This = impl_from_ITextStream(iface);
++    struct textstream *stream = impl_from_ITextStream(iface);
++    HRESULT hr;
+ 
+-    TRACE("(%p)->(%p)\n", This, eos);
++    TRACE("%p, %p.\n", iface, line);
+ 
+-    if (!eos)
++    if (!line)
+         return E_POINTER;
+ 
+-    if (textstream_check_iomode(This, IORead)) {
+-        *eos = VARIANT_TRUE;
+-        return CTL_E_BADFILEMODE;
+-    }
+-
+-    *eos = (This->eof && !This->read_buf_size) ? VARIANT_TRUE : VARIANT_FALSE;
++    if (FAILED(hr = count_existing_lines(stream)))
++        return hr;
++    *line = stream->line;
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI textstream_get_AtEndOfLine(ITextStream *iface, VARIANT_BOOL *eol)
++static HRESULT WINAPI textstream_get_Column(ITextStream *iface, LONG *column)
+ {
+-    struct textstream *This = impl_from_ITextStream(iface);
+-    FIXME("(%p)->(%p): stub\n", This, eol);
+-    return E_NOTIMPL;
++    struct textstream *stream = impl_from_ITextStream(iface);
++    HRESULT hr;
++
++    TRACE("%p, %p.\n", iface, column);
++
++    if (!column)
++        return E_POINTER;
++
++    if (FAILED(hr = count_existing_lines(stream)))
++        return hr;
++    *column = stream->column;
++    return S_OK;
+ }
+ 
+-static HRESULT append_read_data(struct textstream *stream, const char *buf, size_t buf_size)
++/* Number of bytes at the end of a block which are only a part of a character. */
++static unsigned int get_incomplete_size(const struct textstream *stream, const BYTE *buf, size_t size)
+ {
+-    LARGE_INTEGER revert;
+-    size_t len;
+-    WCHAR *new_buf;
++    unsigned int i, len;
++    size_t pos;
+ 
+-    revert.QuadPart = 0;
+     if (stream->unicode)
++        return size % sizeof(WCHAR);
++
++    if (stream->codepage == CP_UTF8)
+     {
+-        len = buf_size / sizeof(WCHAR);
+-        if (buf_size & 1) revert.QuadPart = -1;
+-    }
+-    else
+-    {
+-        for (len = 0; len < buf_size; len++)
++        for (i = 1; i <= 3 && i <= size; i++)
+         {
+-            if (!IsDBCSLeadByte(buf[len])) continue;
+-            if (len + 1 == buf_size)
+-            {
+-                revert.QuadPart = -1;
+-                buf_size--;
+-                break;
+-            }
+-            len++;
++            BYTE c = buf[size - i];
++
++            if (c < 0x80) return 0;
++            if (c < 0xc0) continue;
++            len = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2;
++            return len > i ? i : 0;
+         }
+-        len = MultiByteToWideChar(CP_ACP, 0, buf, buf_size, NULL, 0);
++        return 0;
+     }
+-    if (!len)
+-        return S_OK;
+-    if (revert.QuadPart)
+-        SetFilePointerEx(stream->file, revert, NULL, FILE_CURRENT);
+ 
+-    if (!stream->read_buf_size)
+-        new_buf = malloc(len * sizeof(WCHAR));
++    for (pos = 0; pos < size; pos++)
++    {
++        if (!IsDBCSLeadByteEx(stream->codepage, buf[pos])) continue;
++        if (++pos == size) return 1;
++    }
++    return 0;
++}
++
++static HRESULT reserve_read_buffer(struct textstream *stream, size_t len)
++{
++    size_t new_size;
++    WCHAR *new_buf;
++
++    if (stream->read_pos + stream->read_len + len <= stream->read_size) return S_OK;
++
++    if (stream->read_pos)
++    {
++        memmove(stream->read_buf, stream->read_buf + stream->read_pos, stream->read_len * sizeof(WCHAR));
++        stream->read_pos = 0;
++        if (stream->read_len + len <= stream->read_size) return S_OK;
++    }
++
++    new_size = max(stream->read_len + len, stream->read_size * 2);
++    if (!(new_buf = realloc(stream->read_buf, new_size * sizeof(WCHAR)))) return E_OUTOFMEMORY;
++    stream->read_buf = new_buf;
++    stream->read_size = new_size;
++    return S_OK;
++}
++
++static HRESULT append_read_data(struct textstream *stream, const BYTE *buf, size_t size)
++{
++    size_t len;
++    HRESULT hr;
++
++    stream->partial_len = get_incomplete_size(stream, buf, size);
++    size -= stream->partial_len;
++    memcpy(stream->partial, buf + size, stream->partial_len);
++    if (!size) return S_OK;
++
++    if (stream->unicode)
++        len = size / sizeof(WCHAR);
+     else
+-        new_buf = realloc(stream->read_buf, (len + stream->read_buf_size) * sizeof(WCHAR));
+-    if (!new_buf) return E_OUTOFMEMORY;
++        len = MultiByteToWideChar(stream->codepage, 0, (const char *)buf, size, NULL, 0);
++
++    if (FAILED(hr = reserve_read_buffer(stream, len))) return hr;
+ 
+     if (stream->unicode)
+-        memcpy(new_buf + stream->read_buf_size, buf, len * sizeof(WCHAR));
++        memcpy(stream->read_buf + stream->read_pos + stream->read_len, buf, size);
+     else
+-        MultiByteToWideChar(CP_ACP, 0, buf, buf_size, new_buf + stream->read_buf_size, len);
+-    stream->read_buf = new_buf;
+-    stream->read_buf_size += len;
++        MultiByteToWideChar(stream->codepage, 0, (const char *)buf, size,
++                stream->read_buf + stream->read_pos + stream->read_len, len);
++    stream->read_len += len;
+     return S_OK;
+ }
+ 
++/* Reads one block; for a pipe and for the keyboard that's whatever arrives next. */
+ static HRESULT read_more_data(struct textstream *stream)
+ {
+-    char buf[256];
++    BYTE buf[4096 + sizeof(stream->partial)];
+     DWORD read;
+ 
+     if (stream->eof) return S_OK;
+ 
+-    if (!ReadFile(stream->file, buf, sizeof(buf), &read, NULL))
++    if (stream->console)
+     {
+-        ITextStream_Release(&stream->ITextStream_iface);
+-        return create_error(GetLastError());
++        WCHAR text[1024];
++        HRESULT hr;
++
++        if (!ReadConsoleW(stream->file, text, ARRAY_SIZE(text), &read, NULL))
++            return create_error(GetLastError());
++        if (!read || text[0] == 0x1a)
++        {
++            stream->eof = TRUE;
++            return S_OK;
++        }
++        if (FAILED(hr = reserve_read_buffer(stream, read))) return hr;
++        memcpy(stream->read_buf + stream->read_pos + stream->read_len, text, read * sizeof(WCHAR));
++        stream->read_len += read;
++        return S_OK;
++    }
++
++    memcpy(buf, stream->partial, stream->partial_len);
++    if (!ReadFile(stream->file, buf + stream->partial_len, sizeof(buf) - stream->partial_len, &read, NULL))
++    {
++        DWORD err = GetLastError();
++
++        if (err != ERROR_BROKEN_PIPE && err != ERROR_HANDLE_EOF) return create_error(err);
++        read = 0;
+     }
+ 
+-    stream->eof = read != sizeof(buf);
+-    return append_read_data(stream, buf, read);
++    if (!read)
++    {
++        stream->eof = TRUE;
++        return S_OK;
++    }
++    return append_read_data(stream, buf, stream->partial_len + read);
+ }
+ 
+-static BOOL read_from_buffer(struct textstream *stream, size_t len, BSTR *ret, size_t skip)
++/* Makes sure that there's something in the buffer, unless the end was reached. */
++static HRESULT fill_read_buffer(struct textstream *stream, size_t len)
+ {
+-    assert(len + skip <= stream->read_buf_size);
++    HRESULT hr;
+ 
+-    if (!(*ret = SysAllocStringLen(stream->read_buf, len))) return FALSE;
++    while (!stream->eof && stream->read_len < len)
++    {
++        if (FAILED(hr = read_more_data(stream)))
++            return hr;
++    }
++    return S_OK;
++}
+ 
+-    len += skip;
+-    stream->read_buf_size -= len;
+-    if (stream->read_buf_size)
+-        memmove(stream->read_buf, stream->read_buf + len, stream->read_buf_size * sizeof(WCHAR));
+-    else
+-        free(stream->read_buf);
+-    return TRUE;
++static void remove_read_data(struct textstream *stream, size_t len)
++{
++    assert(len <= stream->read_len);
++
++    update_position(stream, stream->read_buf + stream->read_pos, len);
++    stream->read_len -= len;
++    stream->read_pos = stream->read_len ? stream->read_pos + len : 0;
++}
++
++static HRESULT read_from_buffer(struct textstream *stream, size_t len, size_t skip, BSTR *ret)
++{
++    if (!(*ret = SysAllocStringLen(NULL, len))) return E_OUTOFMEMORY;
++
++    if (len) memcpy(*ret, stream->read_buf + stream->read_pos, len * sizeof(WCHAR));
++    remove_read_data(stream, len + skip);
++    return S_OK;
++}
++
++/* Returns S_FALSE when the last line isn't terminated. */
++static HRESULT find_line_end(struct textstream *stream, size_t *len, size_t *skip)
++{
++    size_t scanned = 0;
++    HRESULT hr;
++
++    for (;;)
++    {
++        const WCHAR *line = stream->read_buf + stream->read_pos, *nl;
++
++        if (stream->read_len > scanned && (nl = wmemchr(line + scanned, '\n', stream->read_len - scanned)))
++        {
++            *len = nl - line;
++            *skip = 1;
++            if (*len && nl[-1] == '\r')
++            {
++                --*len;
++                ++*skip;
++            }
++            return S_OK;
++        }
++        scanned = stream->read_len;
++        if (stream->eof) break;
++        if (FAILED(hr = read_more_data(stream))) return hr;
++    }
++
++    if (!stream->read_len) return CTL_E_ENDOFFILE;
++    *len = stream->read_len;
++    *skip = 0;
++    return S_FALSE;
++}
++
++static HRESULT WINAPI textstream_get_AtEndOfStream(ITextStream *iface, VARIANT_BOOL *eos)
++{
++    struct textstream *This = impl_from_ITextStream(iface);
++    HRESULT hr;
++
++    TRACE("(%p)->(%p)\n", This, eos);
++
++    if (!eos)
++        return E_POINTER;
++
++    *eos = VARIANT_TRUE;
++    if (textstream_check_iomode(This, IORead))
++        return CTL_E_BADFILEMODE;
++
++    if (FAILED(hr = fill_read_buffer(This, 1)))
++        return hr;
++
++    *eos = This->read_len ? VARIANT_FALSE : VARIANT_TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI textstream_get_AtEndOfLine(ITextStream *iface, VARIANT_BOOL *eol)
++{
++    struct textstream *stream = impl_from_ITextStream(iface);
++    const WCHAR *text;
++    HRESULT hr;
++
++    TRACE("%p, %p.\n", iface, eol);
++
++    if (!eol)
++        return E_POINTER;
++
++    *eol = VARIANT_FALSE;
++    if (textstream_check_iomode(stream, IORead))
++        return CTL_E_BADFILEMODE;
++
++    if (FAILED(hr = fill_read_buffer(stream, 1)))
++        return hr;
++    if (stream->read_len && stream->read_buf[stream->read_pos] == '\r' && FAILED(hr = fill_read_buffer(stream, 2)))
++        return hr;
++
++    text = stream->read_buf + stream->read_pos;
++    if (!stream->read_len || text[0] == '\n' || (stream->read_len > 1 && text[0] == '\r' && text[1] == '\n'))
++        *eol = VARIANT_TRUE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI textstream_Read(ITextStream *iface, LONG len, BSTR *text)
+ {
+     struct textstream *This = impl_from_ITextStream(iface);
+-    HRESULT hr = S_OK;
++    HRESULT hr;
+ 
+     TRACE("%p, %ld, %p.\n", iface, len, text);
+ 
+@@ -526,30 +1024,26 @@ static HRESULT WINAPI textstream_Read(ITextStream *iface, LONG len, BSTR *text)
+     if (textstream_check_iomode(This, IORead))
+         return CTL_E_BADFILEMODE;
+ 
+-    while (!This->eof && len > This->read_buf_size)
+-    {
+-        if (FAILED(hr = read_more_data(This)))
+-            return hr;
+-    }
++    if (FAILED(hr = fill_read_buffer(This, len)))
++        return hr;
+ 
+-    if (This->eof && !This->read_buf_size)
++    if (!This->read_len)
+         return CTL_E_ENDOFFILE;
+ 
+-    if (len > This->read_buf_size)
++    if (len > This->read_len)
+     {
+-        len = This->read_buf_size;
++        len = This->read_len;
+         hr = S_FALSE;
+     }
+ 
+-    return read_from_buffer(This, len, text, 0) ? hr : E_OUTOFMEMORY;
++    return SUCCEEDED(read_from_buffer(This, len, 0, text)) ? hr : E_OUTOFMEMORY;
+ }
+ 
+ static HRESULT WINAPI textstream_ReadLine(ITextStream *iface, BSTR *text)
+ {
+     struct textstream *This = impl_from_ITextStream(iface);
+-    unsigned int skip = 0;
+-    const WCHAR *nl;
+-    HRESULT hr = S_OK;
++    size_t len, skip;
++    HRESULT hr;
+ 
+     TRACE("(%p)->(%p)\n", This, text);
+ 
+@@ -560,28 +1054,10 @@ static HRESULT WINAPI textstream_ReadLine(ITextStream *iface, BSTR *text)
+     if (textstream_check_iomode(This, IORead))
+         return CTL_E_BADFILEMODE;
+ 
+-    while (!(nl = wmemchr(This->read_buf, '\n', This->read_buf_size)) && !This->eof)
+-    {
+-        if (FAILED(hr = read_more_data(This)))
+-            return hr;
+-    }
+-
+-    if (This->eof && !This->read_buf_size)
+-        return CTL_E_ENDOFFILE;
+-
+-    if (!nl)
+-    {
+-        nl = This->read_buf + This->read_buf_size;
+-        hr = S_FALSE;
+-    }
+-    else if (nl > This->read_buf && nl[-1] == '\r')
+-    {
+-        nl--;
+-        skip = 2;
+-    }
+-    else skip = 1;
++    if (FAILED(hr = find_line_end(This, &len, &skip)))
++        return hr;
+ 
+-    return read_from_buffer(This, nl - This->read_buf, text, skip) ? hr : E_OUTOFMEMORY;
++    return SUCCEEDED(read_from_buffer(This, len, skip, text)) ? hr : E_OUTOFMEMORY;
+ }
+ 
+ static HRESULT WINAPI textstream_ReadAll(ITextStream *iface, BSTR *text)
+@@ -598,44 +1074,72 @@ static HRESULT WINAPI textstream_ReadAll(ITextStream *iface, BSTR *text)
+     if (textstream_check_iomode(This, IORead))
+         return CTL_E_BADFILEMODE;
+ 
+-    while (!This->eof)
+-    {
+-        if (FAILED(hr = read_more_data(This)))
+-            return hr;
+-    }
++    if (FAILED(hr = fill_read_buffer(This, ~(size_t)0)))
++        return hr;
+ 
+-    if (This->eof && !This->read_buf_size)
++    /* a program without any output isn't an error */
++    if (!This->read_len && !This->pipe)
+         return CTL_E_ENDOFFILE;
+ 
+-    return read_from_buffer(This, This->read_buf_size, text, 0) ? S_FALSE : E_OUTOFMEMORY;
++    return SUCCEEDED(read_from_buffer(This, This->read_len, 0, text)) ? S_FALSE : E_OUTOFMEMORY;
+ }
+ 
+-static HRESULT textstream_write(struct textstream *stream, BSTR text)
++static HRESULT write_data(struct textstream *stream, const void *data, DWORD size)
+ {
+-    DWORD written = 0;
+-    BOOL ret;
++    const char *ptr = data;
++    DWORD written;
++
++    while (size)
++    {
++        if (!WriteFile(stream->file, ptr, size, &written, NULL))
++            return create_error(GetLastError());
++        if (!written) return CTL_E_DISKFULL;
++        ptr += written;
++        size -= written;
++    }
++    return S_OK;
++}
++
++static HRESULT textstream_write(struct textstream *stream, const WCHAR *text, UINT len)
++{
++    HRESULT hr;
+ 
+     if (textstream_check_iomode(stream, IOWrite))
+         return CTL_E_BADFILEMODE;
+ 
+-    if (stream->unicode) {
+-        ret = WriteFile(stream->file, text, SysStringByteLen(text), &written, NULL);
+-        return (ret && written == SysStringByteLen(text)) ? S_OK : create_error(GetLastError());
+-    } else {
+-        DWORD len = WideCharToMultiByte(CP_ACP, 0, text, SysStringLen(text), NULL, 0, NULL, NULL);
++    if (stream->console)
++    {
++        UINT pos = 0;
++        DWORD written;
++
++        while (pos < len)
++        {
++            if (!WriteConsoleW(stream->file, text + pos, min(len - pos, 8192), &written, NULL) || !written)
++                return create_error(GetLastError());
++            pos += written;
++        }
++        hr = S_OK;
++    }
++    else if (stream->unicode)
++    {
++        hr = write_data(stream, text, len * sizeof(WCHAR));
++    }
++    else
++    {
++        DWORD size = WideCharToMultiByte(stream->codepage, 0, text, len, NULL, 0, NULL, NULL);
+         char *buffA;
+-        HRESULT hr;
+ 
+-        buffA = malloc(len);
+-        if (!buffA)
++        if (!size) return S_OK;
++        if (!(buffA = malloc(size)))
+             return E_OUTOFMEMORY;
+ 
+-        WideCharToMultiByte(CP_ACP, 0, text, SysStringLen(text), buffA, len, NULL, NULL);
+-        ret = WriteFile(stream->file, buffA, len, &written, NULL);
+-        hr = (ret && written == len) ? S_OK : create_error(GetLastError());
++        WideCharToMultiByte(stream->codepage, 0, text, len, buffA, size, NULL, NULL);
++        hr = write_data(stream, buffA, size);
+         free(buffA);
+-        return hr;
+     }
++
++    if (SUCCEEDED(hr)) update_position(stream, text, len);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI textstream_Write(ITextStream *iface, BSTR text)
+@@ -644,28 +1148,7 @@ static HRESULT WINAPI textstream_Write(ITextStream *iface, BSTR text)
+ 
+     TRACE("%p, %s.\n", iface, debugstr_w(text));
+ 
+-    return textstream_write(stream, text);
+-}
+-
+-static HRESULT textstream_writecrlf(struct textstream *stream)
+-{
+-    static const WCHAR crlfW[] = {'\r','\n'};
+-    static const char crlfA[] = {'\r','\n'};
+-    DWORD written = 0, len;
+-    const void *ptr;
+-    BOOL ret;
+-
+-    if (stream->unicode) {
+-        ptr = crlfW;
+-        len = sizeof(crlfW);
+-    }
+-    else {
+-        ptr = crlfA;
+-        len = sizeof(crlfA);
+-    }
+-
+-    ret = WriteFile(stream->file, ptr, len, &written, NULL);
+-    return (ret && written == len) ? S_OK : create_error(GetLastError());
++    return textstream_write(stream, text, SysStringLen(text));
+ }
+ 
+ static HRESULT WINAPI textstream_WriteLine(ITextStream *iface, BSTR text)
+@@ -675,9 +1158,9 @@ static HRESULT WINAPI textstream_WriteLine(ITextStream *iface, BSTR text)
+ 
+     TRACE("%p, %s.\n", iface, debugstr_w(text));
+ 
+-    hr = textstream_write(stream, text);
++    hr = textstream_write(stream, text, SysStringLen(text));
+     if (SUCCEEDED(hr))
+-        hr = textstream_writecrlf(stream);
++        hr = textstream_write(stream, L"\r\n", 2);
+     return hr;
+ }
+ 
+@@ -691,23 +1174,53 @@ static HRESULT WINAPI textstream_WriteBlankLines(ITextStream *iface, LONG lines)
+     if (lines < 0)
+         return E_INVALIDARG;
+     for (; lines > 0 && SUCCEEDED(hr); lines--) {
+-        hr = textstream_writecrlf(stream);
++        hr = textstream_write(stream, L"\r\n", 2);
+     }
+     return hr;
+ }
+ 
+ static HRESULT WINAPI textstream_Skip(ITextStream *iface, LONG count)
+ {
+-    FIXME("%p, %ld stub\n", iface, count);
++    struct textstream *stream = impl_from_ITextStream(iface);
++    size_t len;
++    HRESULT hr;
++
++    TRACE("%p, %ld.\n", iface, count);
++
++    if (count < 0)
++        return E_INVALIDARG;
++    if (textstream_check_iomode(stream, IORead))
++        return CTL_E_BADFILEMODE;
+ 
+-    return E_NOTIMPL;
++    while (count)
++    {
++        if (FAILED(hr = fill_read_buffer(stream, 1)))
++            return hr;
++        if (!stream->read_len)
++            return CTL_E_ENDOFFILE;
++        len = min(count, stream->read_len);
++        remove_read_data(stream, len);
++        count -= len;
++    }
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI textstream_SkipLine(ITextStream *iface)
+ {
+-    struct textstream *This = impl_from_ITextStream(iface);
+-    FIXME("(%p): stub\n", This);
+-    return E_NOTIMPL;
++    struct textstream *stream = impl_from_ITextStream(iface);
++    size_t len, skip;
++    HRESULT hr;
++
++    TRACE("%p.\n", iface);
++
++    if (textstream_check_iomode(stream, IORead))
++        return CTL_E_BADFILEMODE;
++
++    if (FAILED(hr = find_line_end(stream, &len, &skip)))
++        return hr;
++
++    remove_read_data(stream, len + skip);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI textstream_Close(ITextStream *iface)
+@@ -721,6 +1234,8 @@ static HRESULT WINAPI textstream_Close(ITextStream *iface)
+         hr = S_FALSE;
+ 
+     stream->file = NULL;
++    stream->read_len = 0;
++    stream->existing_size = 0;
+ 
+     return hr;
+ }
+@@ -749,128 +1264,40 @@ static const ITextStreamVtbl textstreamvtbl =
+     textstream_Close
+ };
+ 
+-static HRESULT WINAPI pipestream_get_Line(ITextStream *iface, LONG *line)
+-{
+-    FIXME("%p, %p.\n", iface, line);
+-
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI pipestream_get_Column(ITextStream *iface, LONG *column)
+-{
+-    FIXME("%p, %p.\n", iface, column);
+-
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI pipestream_get_AtEndOfStream(ITextStream *iface, VARIANT_BOOL *eos)
+-{
+-    FIXME("%p, %p.\n", iface, eos);
+-
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI pipestream_get_AtEndOfLine(ITextStream *iface, VARIANT_BOOL *eol)
+-{
+-    FIXME("%p, %p.\n", iface, eol);
+-
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI pipestream_Read(ITextStream *iface, LONG len, BSTR *text)
+-{
+-    FIXME("%p, %ld, %p.\n", iface, len, text);
+-
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI pipestream_ReadLine(ITextStream *iface, BSTR *text)
+-{
+-    FIXME("%p, %p.\n", iface, text);
+-
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI pipestream_ReadAll(ITextStream *iface, BSTR *text)
+-{
+-    FIXME("%p, %p.\n", iface, text);
+-
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI pipestream_Write(ITextStream *iface, BSTR text)
+-{
+-    struct textstream *stream = impl_from_ITextStream(iface);
+-
+-    TRACE("%p, %s.\n", iface, debugstr_w(text));
+-
+-    return textstream_write(stream, text);
+-}
+-
+-static HRESULT WINAPI pipestream_WriteLine(ITextStream *iface, BSTR text)
++static struct textstream *alloc_textstream(HANDLE file, IOMode mode)
+ {
+-    FIXME("%p, %s.\n", iface, debugstr_w(text));
+-
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI pipestream_WriteBlankLines(ITextStream *iface, LONG lines)
+-{
+-    FIXME("%p, %ld.\n", iface, lines);
+-
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI pipestream_Skip(ITextStream *iface, LONG count)
+-{
+-    FIXME("%p, %ld.\n", iface, count);
+-
+-    return E_NOTIMPL;
+-}
++    struct textstream *stream;
+ 
+-static HRESULT WINAPI pipestream_SkipLine(ITextStream *iface)
+-{
+-    FIXME("%p.\n", iface);
++    if (!(stream = calloc(1, sizeof(*stream))))
++        return NULL;
+ 
+-    return E_NOTIMPL;
++    stream->ITextStream_iface.lpVtbl = &textstreamvtbl;
++    stream->ref = 1;
++    stream->mode = mode;
++    stream->file = file;
++    stream->codepage = GetACP();
++    stream->line = stream->column = 1;
++    init_classinfo(&CLSID_TextStream, (IUnknown *)&stream->ITextStream_iface, &stream->classinfo);
++    return stream;
+ }
+ 
+-static const ITextStreamVtbl pipestreamvtbl =
+-{
+-    textstream_QueryInterface,
+-    textstream_AddRef,
+-    textstream_Release,
+-    textstream_GetTypeInfoCount,
+-    textstream_GetTypeInfo,
+-    textstream_GetIDsOfNames,
+-    textstream_Invoke,
+-    pipestream_get_Line,
+-    pipestream_get_Column,
+-    pipestream_get_AtEndOfStream,
+-    pipestream_get_AtEndOfLine,
+-    pipestream_Read,
+-    pipestream_ReadLine,
+-    pipestream_ReadAll,
+-    pipestream_Write,
+-    pipestream_WriteLine,
+-    pipestream_WriteBlankLines,
+-    pipestream_Skip,
+-    pipestream_SkipLine,
+-    textstream_Close
+-};
+-
+ static HRESULT create_textstream(const WCHAR *filename, DWORD disposition, IOMode mode, Tristate format, ITextStream **ret)
+ {
+     static const unsigned short utf16bom = 0xfeff;
++    /* other programs can look at a file while it's being written */
++    DWORD access = 0, share = FILE_SHARE_READ, read = 0, offset = 0;
+     struct textstream *stream;
+-    DWORD access = 0;
+-    HRESULT hr;
++    LARGE_INTEGER pos = {{0}};
++    HANDLE file;
++    BYTE buf[64];
++    HRESULT hr = S_OK;
+ 
+     /* map access mode */
+     switch (mode)
+     {
+     case ForReading:
+         access = GENERIC_READ;
++        share |= FILE_SHARE_WRITE;
+         break;
+     case ForWriting:
+         access = GENERIC_WRITE;
+@@ -882,89 +1309,58 @@ static HRESULT create_textstream(const WCHAR *filename, DWORD disposition, IOMod
+         return E_INVALIDARG;
+     }
+ 
+-    if (!(stream = calloc(1, sizeof(*stream))))
+-        return E_OUTOFMEMORY;
+-
+-    stream->ITextStream_iface.lpVtbl = &textstreamvtbl;
+-    stream->ref = 1;
+-    stream->mode = mode;
++    file = CreateFileW(filename, access, share, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (file == INVALID_HANDLE_VALUE)
++        return create_error(GetLastError());
+ 
+-    stream->file = CreateFileW(filename, access, 0, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL);
+-    if (stream->file == INVALID_HANDLE_VALUE)
++    if (!(stream = alloc_textstream(file, mode)))
+     {
+-        HRESULT hr = create_error(GetLastError());
+-        free(stream);
+-        return hr;
++        CloseHandle(file);
++        return E_OUTOFMEMORY;
+     }
+ 
+-    if (mode == ForReading)
+-        GetFileSizeEx(stream->file, &stream->size);
+-    else
+-        stream->size.QuadPart = 0;
+-
+-    if (mode == ForWriting)
++    if (mode != ForWriting && (format == TristateUseDefault || mode == ForReading)
++            && !ReadFile(file, buf, sizeof(buf), &read, NULL) && GetLastError() != ERROR_BROKEN_PIPE)
+     {
+-        stream->unicode = format == TristateTrue;
+-        /* Write Unicode BOM */
+-        if (stream->unicode && (disposition == CREATE_ALWAYS || disposition == CREATE_NEW || disposition == TRUNCATE_EXISTING)) {
+-            DWORD written = 0;
+-            BOOL ret = WriteFile(stream->file, &utf16bom, sizeof(utf16bom), &written, NULL);
+-            if (!ret || written != sizeof(utf16bom)) {
+-                ITextStream_Release(&stream->ITextStream_iface);
+-                return create_error(GetLastError());
+-            }
+-        }
++        hr = create_error(GetLastError());
++        goto done;
+     }
+-    else
+-    {
+-        DWORD read, buf_offset = 0;
+-        BYTE buf[64];
+-
+-        if (format == TristateUseDefault || mode == ForReading)
+-        {
+-            if (!ReadFile(stream->file, buf, sizeof(buf), &read, NULL))
+-            {
+-                ITextStream_Release(&stream->ITextStream_iface);
+-                return create_error(GetLastError());
+-            }
+-        }
+ 
+-        if (format == TristateUseDefault)
+-            stream->unicode = IsTextUnicode(buf, read, NULL);
+-        else
+-            stream->unicode = format != TristateFalse;
++    if (format == TristateUseDefault)
++        stream->unicode = mode != ForWriting && IsTextUnicode(buf, read, NULL);
++    else
++        stream->unicode = format != TristateFalse;
+ 
+-        if (mode == ForReading)
+-        {
+-            if (stream->unicode && read >= 2 && buf[0] == 0xff && buf[1] == 0xfe)
+-                buf_offset += 2; /* skip utf16 BOM */
++    switch (mode)
++    {
++    case ForReading:
++        if (stream->unicode && read >= 2 && buf[0] == 0xff && buf[1] == 0xfe)
++            offset = 2; /* skip utf16 BOM */
++        hr = append_read_data(stream, buf + offset, read - offset);
++        break;
+ 
+-            hr = append_read_data(stream, (const char *)buf + buf_offset, read - buf_offset);
+-            if (FAILED(hr))
+-            {
+-                ITextStream_Release(&stream->ITextStream_iface);
+-                return hr;
+-            }
++    case ForWriting:
++        /* Write Unicode BOM */
++        if (stream->unicode && (disposition == CREATE_ALWAYS || disposition == CREATE_NEW
++                || disposition == TRUNCATE_EXISTING))
++            hr = write_data(stream, &utf16bom, sizeof(utf16bom));
++        break;
+ 
+-            stream->eof = read != sizeof(buf);
+-        }
+-        else
+-        {
+-            LONG filePosHigh = 0;
+-            DWORD filePosLow = SetFilePointer(stream->file, 0, &filePosHigh, FILE_END);
+-            if(stream->unicode && filePosHigh == 0 && filePosLow == 0) {
+-                /* unicode ForAppending to an empty file, write BOM */
+-                DWORD written = 0;
+-                BOOL ret = WriteFile(stream->file, &utf16bom, sizeof(utf16bom), &written, NULL);
+-                if (!ret || written != sizeof(utf16bom)) {
+-                    ITextStream_Release(&stream->ITextStream_iface);
+-                    return create_error(GetLastError());
+-                }
+-            }
+-        }
++    case ForAppending:
++        if (GetFileType(file) == FILE_TYPE_DISK && SetFilePointerEx(file, pos, &pos, FILE_END))
++            stream->existing_size = pos.QuadPart;
++        /* unicode ForAppending to an empty file, write BOM */
++        if (stream->unicode && !stream->existing_size)
++            hr = write_data(stream, &utf16bom, sizeof(utf16bom));
++        break;
+     }
+ 
+-    init_classinfo(&CLSID_TextStream, (IUnknown *)&stream->ITextStream_iface, &stream->classinfo);
++done:
++    if (FAILED(hr))
++    {
++        ITextStream_Release(&stream->ITextStream_iface);
++        return hr;
++    }
+     *ret = &stream->ITextStream_iface;
+     return S_OK;
+ }
+@@ -975,15 +1371,10 @@ HRESULT WINAPI DoOpenPipeStream(HANDLE pipe, IOMode mode, ITextStream **ret)
+ 
+     TRACE("%p, %d, %p.\n", pipe, mode, ret);
+ 
+-    if (!(stream = calloc(1, sizeof(*stream))))
++    if (!(stream = alloc_textstream(pipe, mode)))
+         return E_OUTOFMEMORY;
+ 
+-    stream->ITextStream_iface.lpVtbl = &pipestreamvtbl;
+-    stream->ref = 1;
+-    stream->mode = mode;
+-    stream->file = pipe;
+-
+-    init_classinfo(&CLSID_TextStream, (IUnknown *)&stream->ITextStream_iface, &stream->classinfo);
++    stream->pipe = TRUE;
+     *ret = &stream->ITextStream_iface;
+ 
+     return S_OK;
+@@ -1032,7 +1423,10 @@ static ULONG WINAPI drive_Release(IDrive *iface)
+     TRACE("%p, refcount %ld.\n", iface, ref);
+ 
+     if (!ref)
++    {
++        free(drive->root);
+         free(drive);
++    }
+ 
+     return ref;
+ }
+@@ -1097,8 +1491,15 @@ static HRESULT WINAPI drive_Invoke(IDrive *iface, DISPID dispIdMember,
+ static HRESULT WINAPI drive_get_Path(IDrive *iface, BSTR *path)
+ {
+     struct drive *This = impl_from_IDrive(iface);
+-    FIXME("(%p)->(%p): stub\n", This, path);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, path);
++
++    if (!path)
++        return E_POINTER;
++
++    /* without the backslash */
++    *path = SysAllocStringLen(This->root, wcslen(This->root) - 1);
++    return *path ? S_OK : E_OUTOFMEMORY;
+ }
+ 
+ static HRESULT WINAPI drive_get_DriveLetter(IDrive *iface, BSTR *letter)
+@@ -1110,7 +1511,7 @@ static HRESULT WINAPI drive_get_DriveLetter(IDrive *iface, BSTR *letter)
+     if (!letter)
+         return E_POINTER;
+ 
+-    *letter = SysAllocStringLen(This->root, 1);
++    *letter = SysAllocStringLen(This->root, This->root[0] == '\\' ? 0 : 1);
+     if (!*letter)
+         return E_OUTOFMEMORY;
+ 
+@@ -1120,8 +1521,25 @@ static HRESULT WINAPI drive_get_DriveLetter(IDrive *iface, BSTR *letter)
+ static HRESULT WINAPI drive_get_ShareName(IDrive *iface, BSTR *share_name)
+ {
+     struct drive *This = impl_from_IDrive(iface);
+-    FIXME("(%p)->(%p): stub\n", This, share_name);
+-    return E_NOTIMPL;
++    WCHAR name[MAX_PATH] = L"";
++    DWORD len = ARRAY_SIZE(name);
++
++    TRACE("(%p)->(%p)\n", This, share_name);
++
++    if (!share_name)
++        return E_POINTER;
++
++    if (This->root[0] == '\\')
++        return drive_get_Path(iface, share_name);
++
++    if (GetDriveTypeW(This->root) == DRIVE_REMOTE)
++    {
++        const WCHAR device[] = {This->root[0], ':', 0};
++
++        if (WNetGetConnectionW(device, name, &len)) name[0] = 0;
++    }
++    *share_name = SysAllocString(name);
++    return *share_name ? S_OK : E_OUTOFMEMORY;
+ }
+ 
+ static HRESULT WINAPI drive_get_DriveType(IDrive *iface, DriveTypeConst *type)
+@@ -1158,8 +1576,16 @@ static HRESULT WINAPI drive_get_DriveType(IDrive *iface, DriveTypeConst *type)
+ static HRESULT WINAPI drive_get_RootFolder(IDrive *iface, IFolder **folder)
+ {
+     struct drive *This = impl_from_IDrive(iface);
+-    FIXME("(%p)->(%p): stub\n", This, folder);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, folder);
++
++    if (!folder)
++        return E_POINTER;
++
++    *folder = NULL;
++    if (GetFileAttributesW(This->root) == INVALID_FILE_ATTRIBUTES)
++        return CTL_E_DISKNOTREADY;
++    return create_folder(This->root, folder);
+ }
+ 
+ static HRESULT variant_from_largeint(const ULARGE_INTEGER *src, VARIANT *v)
+@@ -1249,8 +1675,10 @@ static HRESULT WINAPI drive_get_VolumeName(IDrive *iface, BSTR *name)
+ static HRESULT WINAPI drive_put_VolumeName(IDrive *iface, BSTR name)
+ {
+     struct drive *This = impl_from_IDrive(iface);
+-    FIXME("(%p)->(%s): stub\n", This, debugstr_w(name));
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(name));
++
++    return SetVolumeLabelW(This->root, name) ? S_OK : create_error(GetLastError());
+ }
+ 
+ static HRESULT WINAPI drive_get_FileSystem(IDrive *iface, BSTR *fs)
+@@ -1324,7 +1752,7 @@ static const IDriveVtbl drivevtbl = {
+     drive_get_IsReady
+ };
+ 
+-static HRESULT create_drive(WCHAR letter, IDrive **drive)
++static HRESULT create_drive(const WCHAR *root, IDrive **drive)
+ {
+     struct drive *object;
+ 
+@@ -1335,8 +1763,12 @@ static HRESULT create_drive(WCHAR letter, IDrive **drive)
+ 
+     object->IDrive_iface.lpVtbl = &drivevtbl;
+     object->ref = 1;
+-    wcscpy(object->root, L"A:\\");
+-    *object->root = letter;
++    if (!(object->root = wcsdup(root)))
++    {
++        free(object);
++        return E_OUTOFMEMORY;
++    }
++    if (root[0] != '\\') object->root[0] = towupper(root[0]);
+ 
+     init_classinfo(&CLSID_Drive, (IUnknown *)&object->IDrive_iface, &object->classinfo);
+     *drive = &object->IDrive_iface;
+@@ -1729,6 +2161,7 @@ static HRESULT find_next_drive(struct enumvariant *penum)
+ static HRESULT WINAPI drivecoll_enumvariant_Next(IEnumVARIANT *iface, ULONG celt, VARIANT *var, ULONG *fetched)
+ {
+     struct enumvariant *This = impl_from_IEnumVARIANT(iface);
++    WCHAR root[] = L"A:\\";
+     ULONG count = 0;
+ 
+     TRACE("%p, %lu, %p, %p.\n", iface, celt, var, fetched);
+@@ -1743,7 +2176,8 @@ static HRESULT WINAPI drivecoll_enumvariant_Next(IEnumVARIANT *iface, ULONG celt
+         IDrive *drive;
+         HRESULT hr;
+ 
+-        hr = create_drive('A' + This->data.u.drivecoll.cur, &drive);
++        root[0] = 'A' + This->data.u.drivecoll.cur;
++        hr = create_drive(root, &drive);
+         if (FAILED(hr)) return hr;
+ 
+         V_VT(&var[count]) = VT_DISPATCH;
+@@ -1930,15 +2364,50 @@ static HRESULT WINAPI foldercoll_Invoke(IFolderCollection *iface, DISPID dispIdM
+ static HRESULT WINAPI foldercoll_Add(IFolderCollection *iface, BSTR name, IFolder **folder)
+ {
+     struct foldercollection *This = impl_from_IFolderCollection(iface);
+-    FIXME("(%p)->(%s %p): stub\n", This, debugstr_w(name), folder);
+-    return E_NOTIMPL;
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_w(name), folder);
++
++    if (!folder)
++        return E_POINTER;
++
++    *folder = NULL;
++    if (!name || !*name)
++        return CTL_E_ILLEGALFUNCTIONCALL;
++
++    if (!(path = combine_path(This->path, name)))
++        return E_OUTOFMEMORY;
++    if (CreateDirectoryW(path, NULL))
++        hr = create_folder(path, folder);
++    else
++        hr = create_error(GetLastError());
++    free(path);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI foldercoll_get_Item(IFolderCollection *iface, VARIANT key, IFolder **folder)
+ {
+     struct foldercollection *This = impl_from_IFolderCollection(iface);
+-    FIXME("(%p)->(%p): stub\n", This, folder);
+-    return E_NOTIMPL;
++    DWORD attrs;
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_variant(&key), folder);
++
++    if (!folder)
++        return E_POINTER;
++
++    *folder = NULL;
++    if (FAILED(hr = get_item_path(This->path, &key, &path)))
++        return hr;
++    attrs = GetFileAttributesW(path);
++    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
++        hr = CTL_E_PATHNOTFOUND;
++    else
++        hr = create_folder(path, folder);
++    free(path);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI foldercoll_get__NewEnum(IFolderCollection *iface, IUnknown **newenum)
+@@ -2132,8 +2601,20 @@ static HRESULT WINAPI filecoll_Invoke(IFileCollection *iface, DISPID dispIdMembe
+ static HRESULT WINAPI filecoll_get_Item(IFileCollection *iface, VARIANT Key, IFile **file)
+ {
+     struct filecollection *This = impl_from_IFileCollection(iface);
+-    FIXME("(%p)->(%p)\n", This, file);
+-    return E_NOTIMPL;
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_variant(&Key), file);
++
++    if (!file)
++        return E_POINTER;
++
++    *file = NULL;
++    if (FAILED(hr = get_item_path(This->path, &Key, &path)))
++        return hr;
++    hr = create_file(path, file);
++    free(path);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI filecoll_get__NewEnum(IFileCollection *iface, IUnknown **ppenum)
+@@ -2322,8 +2803,24 @@ static HRESULT WINAPI drivecoll_Invoke(IDriveCollection *iface, DISPID dispIdMem
+ static HRESULT WINAPI drivecoll_get_Item(IDriveCollection *iface, VARIANT key, IDrive **drive)
+ {
+     struct drivecollection *This = impl_from_IDriveCollection(iface);
+-    FIXME("(%p)->(%p): stub\n", This, drive);
+-    return E_NOTIMPL;
++    HRESULT hr;
++    VARIANT v;
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_variant(&key), drive);
++
++    if (!drive)
++        return E_POINTER;
++
++    *drive = NULL;
++    VariantInit(&v);
++    if (FAILED(hr = VariantCopyInd(&v, &key)))
++        return hr;
++    if (V_VT(&v) == VT_BSTR)
++        hr = filesys_GetDrive(NULL, V_BSTR(&v), drive);
++    else
++        hr = CTL_E_ILLEGALFUNCTIONCALL;
++    VariantClear(&v);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI drivecoll_get__NewEnum(IDriveCollection *iface, IUnknown **ppenum)
+@@ -2493,6 +2990,18 @@ static HRESULT WINAPI folder_Invoke(IFolder *iface, DISPID dispIdMember,
+     return hr;
+ }
+ 
++/* takes ownership of the new path */
++static HRESULT set_folder_path(struct folder *folder, WCHAR *path)
++{
++    BSTR str = path ? SysAllocString(path) : NULL;
++
++    free(path);
++    if (!str) return E_OUTOFMEMORY;
++    SysFreeString(folder->path);
++    folder->path = str;
++    return S_OK;
++}
++
+ static HRESULT WINAPI folder_get_Path(IFolder *iface, BSTR *path)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+@@ -2534,113 +3043,169 @@ static HRESULT WINAPI folder_get_Name(IFolder *iface, BSTR *name)
+ static HRESULT WINAPI folder_put_Name(IFolder *iface, BSTR name)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%s): stub\n", This, debugstr_w(name));
+-    return E_NOTIMPL;
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(name));
++
++    if (FAILED(hr = rename_item(This->path, name, &path)))
++        return hr;
++    return set_folder_path(This, path);
+ }
+ 
+ static HRESULT WINAPI folder_get_ShortPath(IFolder *iface, BSTR *path)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, path);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, path);
++
++    return get_short_path(This->path, FALSE, path);
+ }
+ 
+ static HRESULT WINAPI folder_get_ShortName(IFolder *iface, BSTR *name)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, name);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, name);
++
++    return get_short_path(This->path, TRUE, name);
+ }
+ 
+ static HRESULT WINAPI folder_get_Drive(IFolder *iface, IDrive **drive)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, drive);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, drive);
++
++    return get_item_drive(This->path, drive);
+ }
+ 
+ static HRESULT WINAPI folder_get_ParentFolder(IFolder *iface, IFolder **parent)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, parent);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, parent);
++
++    return get_parent_folder(This->path, parent);
+ }
+ 
+ static HRESULT WINAPI folder_get_Attributes(IFolder *iface, FileAttribute *attr)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, attr);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, attr);
++
++    return get_attributes(This->path, attr);
+ }
+ 
+ static HRESULT WINAPI folder_put_Attributes(IFolder *iface, FileAttribute attr)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(0x%x): stub\n", This, attr);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(0x%x)\n", This, attr);
++
++    return SetFileAttributesW(This->path, attr & ~FILE_ATTRIBUTE_DIRECTORY) ? S_OK : create_error(GetLastError());
+ }
+ 
+ static HRESULT WINAPI folder_get_DateCreated(IFolder *iface, DATE *date)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, date);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, date);
++
++    return get_item_date(This->path, DATE_CREATED, date);
+ }
+ 
+ static HRESULT WINAPI folder_get_DateLastModified(IFolder *iface, DATE *date)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, date);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, date);
++
++    return get_item_date(This->path, DATE_MODIFIED, date);
+ }
+ 
+ static HRESULT WINAPI folder_get_DateLastAccessed(IFolder *iface, DATE *date)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, date);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, date);
++
++    return get_item_date(This->path, DATE_ACCESSED, date);
+ }
+ 
+ static HRESULT WINAPI folder_get_Type(IFolder *iface, BSTR *type)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, type);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, type);
++
++    return get_type_name(This->path, type);
+ }
+ 
+ static HRESULT WINAPI folder_Delete(IFolder *iface, VARIANT_BOOL force)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%x): stub\n", This, force);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%x)\n", This, force);
++
++    return delete_folder(This->path, wcslen(This->path), force);
+ }
+ 
+ static HRESULT WINAPI folder_Copy(IFolder *iface, BSTR dest, VARIANT_BOOL overwrite)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%s %x): stub\n", This, debugstr_w(dest), overwrite);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s %x)\n", This, debugstr_w(dest), overwrite);
++
++    if (!dest)
++        return E_INVALIDARG;
++
++    return copy_folder(This->path, wcslen(This->path), dest, SysStringLen(dest), overwrite);
+ }
+ 
+ static HRESULT WINAPI folder_Move(IFolder *iface, BSTR dest)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%s): stub\n", This, debugstr_w(dest));
+-    return E_NOTIMPL;
++    HRESULT hr;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(dest));
++
++    if (!dest || !*dest)
++        return E_INVALIDARG;
++
++    if (FAILED(hr = move_folder(This->path, dest)))
++        return hr;
++    return set_folder_path(This, get_moved_path(This->path, dest));
+ }
+ 
+ static HRESULT WINAPI folder_get_IsRootFolder(IFolder *iface, VARIANT_BOOL *isroot)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, isroot);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, isroot);
++
++    if (!isroot)
++        return E_POINTER;
++
++    *isroot = PathCchIsRoot(This->path) ? VARIANT_TRUE : VARIANT_FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI folder_get_Size(IFolder *iface, VARIANT *size)
+ {
+     struct folder *This = impl_from_IFolder(iface);
+-    FIXME("(%p)->(%p): stub\n", This, size);
+-    return E_NOTIMPL;
++    ULARGE_INTEGER total = {{0}};
++    HRESULT hr;
++
++    TRACE("(%p)->(%p)\n", This, size);
++
++    if (!size)
++        return E_POINTER;
++
++    if (FAILED(hr = get_folder_size(This->path, &total.QuadPart)))
++        return hr;
++    return variant_from_largeint(&total, size);
+ }
+ 
+ static HRESULT WINAPI folder_get_SubFolders(IFolder *iface, IFolderCollection **folders)
+@@ -2865,6 +3430,15 @@ static HRESULT WINAPI file_Invoke(IFile *iface, DISPID dispIdMember, REFIID riid
+     return hr;
+ }
+ 
++/* takes ownership of the new path */
++static HRESULT set_file_path(struct file *file, WCHAR *path)
++{
++    if (!path) return E_OUTOFMEMORY;
++    free(file->path);
++    file->path = path;
++    return S_OK;
++}
++
+ static HRESULT WINAPI file_get_Path(IFile *iface, BSTR *path)
+ {
+     struct file *This = impl_from_IFile(iface);
+@@ -2906,59 +3480,62 @@ static HRESULT WINAPI file_get_Name(IFile *iface, BSTR *name)
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI file_put_Name(IFile *iface, BSTR pbstrName)
++static HRESULT WINAPI file_put_Name(IFile *iface, BSTR name)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%s)\n", This, debugstr_w(pbstrName));
+-    return E_NOTIMPL;
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(name));
++
++    if (FAILED(hr = rename_item(This->path, name, &path)))
++        return hr;
++    return set_file_path(This, path);
+ }
+ 
+-static HRESULT WINAPI file_get_ShortPath(IFile *iface, BSTR *pbstrPath)
++static HRESULT WINAPI file_get_ShortPath(IFile *iface, BSTR *path)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%p)\n", This, pbstrPath);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, path);
++
++    return get_short_path(This->path, FALSE, path);
+ }
+ 
+-static HRESULT WINAPI file_get_ShortName(IFile *iface, BSTR *pbstrName)
++static HRESULT WINAPI file_get_ShortName(IFile *iface, BSTR *name)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%p)\n", This, pbstrName);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, name);
++
++    return get_short_path(This->path, TRUE, name);
+ }
+ 
+-static HRESULT WINAPI file_get_Drive(IFile *iface, IDrive **ppdrive)
++static HRESULT WINAPI file_get_Drive(IFile *iface, IDrive **drive)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%p)\n", This, ppdrive);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, drive);
++
++    return get_item_drive(This->path, drive);
+ }
+ 
+-static HRESULT WINAPI file_get_ParentFolder(IFile *iface, IFolder **ppfolder)
++static HRESULT WINAPI file_get_ParentFolder(IFile *iface, IFolder **parent)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%p)\n", This, ppfolder);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, parent);
++
++    return get_parent_folder(This->path, parent);
+ }
+ 
+-static HRESULT WINAPI file_get_Attributes(IFile *iface, FileAttribute *pfa)
++static HRESULT WINAPI file_get_Attributes(IFile *iface, FileAttribute *attr)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    DWORD fa;
+-
+-    TRACE("(%p)->(%p)\n", This, pfa);
+-
+-    if(!pfa)
+-        return E_POINTER;
+ 
+-    fa = GetFileAttributesW(This->path);
+-    if(fa == INVALID_FILE_ATTRIBUTES)
+-        return create_error(GetLastError());
++    TRACE("(%p)->(%p)\n", This, attr);
+ 
+-    *pfa = fa & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+-            FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ARCHIVE |
+-            FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_COMPRESSED);
+-    return S_OK;
++    return get_attributes(This->path, attr);
+ }
+ 
+ static HRESULT WINAPI file_put_Attributes(IFile *iface, FileAttribute pfa)
+@@ -2970,52 +3547,31 @@ static HRESULT WINAPI file_put_Attributes(IFile *iface, FileAttribute pfa)
+     return SetFileAttributesW(This->path, pfa) ? S_OK : create_error(GetLastError());
+ }
+ 
+-static HRESULT get_date_from_filetime(const FILETIME *ft, DATE *date)
+-{
+-    FILETIME ftlocal;
+-    SYSTEMTIME st;
+-
+-    if (!date)
+-        return E_POINTER;
+-
+-    FileTimeToLocalFileTime(ft, &ftlocal);
+-    FileTimeToSystemTime(&ftlocal, &st);
+-    SystemTimeToVariantTime(&st, date);
+-
+-    return S_OK;
+-}
+-
+ static HRESULT WINAPI file_get_DateCreated(IFile *iface, DATE *date)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    WIN32_FILE_ATTRIBUTE_DATA attrs;
+ 
+     TRACE("(%p)->(%p)\n", This, date);
+ 
+-    if (GetFileAttributesExW(This->path, GetFileExInfoStandard, &attrs))
+-        return get_date_from_filetime(&attrs.ftCreationTime, date);
+-
+-    return E_FAIL;
++    return get_item_date(This->path, DATE_CREATED, date);
+ }
+ 
+ static HRESULT WINAPI file_get_DateLastModified(IFile *iface, DATE *date)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    WIN32_FILE_ATTRIBUTE_DATA attrs;
+ 
+     TRACE("(%p)->(%p)\n", This, date);
+ 
+-    if (GetFileAttributesExW(This->path, GetFileExInfoStandard, &attrs))
+-        return get_date_from_filetime(&attrs.ftLastWriteTime, date);
+-
+-    return E_FAIL;
++    return get_item_date(This->path, DATE_MODIFIED, date);
+ }
+ 
+-static HRESULT WINAPI file_get_DateLastAccessed(IFile *iface, DATE *pdate)
++static HRESULT WINAPI file_get_DateLastAccessed(IFile *iface, DATE *date)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%p)\n", This, pdate);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, date);
++
++    return get_item_date(This->path, DATE_ACCESSED, date);
+ }
+ 
+ static HRESULT WINAPI file_get_Size(IFile *iface, VARIANT *pvarSize)
+@@ -3041,32 +3597,49 @@ static HRESULT WINAPI file_get_Size(IFile *iface, VARIANT *pvarSize)
+     return variant_from_largeint(&size, pvarSize);
+ }
+ 
+-static HRESULT WINAPI file_get_Type(IFile *iface, BSTR *pbstrType)
++static HRESULT WINAPI file_get_Type(IFile *iface, BSTR *type)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%p)\n", This, pbstrType);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, type);
++
++    return get_type_name(This->path, type);
+ }
+ 
+-static HRESULT WINAPI file_Delete(IFile *iface, VARIANT_BOOL Force)
++static HRESULT WINAPI file_Delete(IFile *iface, VARIANT_BOOL force)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%x)\n", This, Force);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%x)\n", This, force);
++
++    return delete_file(This->path, wcslen(This->path), force);
+ }
+ 
+-static HRESULT WINAPI file_Copy(IFile *iface, BSTR Destination, VARIANT_BOOL OverWriteFiles)
++static HRESULT WINAPI file_Copy(IFile *iface, BSTR dest, VARIANT_BOOL overwrite)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%s %x)\n", This, debugstr_w(Destination), OverWriteFiles);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s %x)\n", This, debugstr_w(dest), overwrite);
++
++    if (!dest)
++        return E_INVALIDARG;
++
++    return copy_file(This->path, wcslen(This->path), dest, SysStringLen(dest), overwrite);
+ }
+ 
+-static HRESULT WINAPI file_Move(IFile *iface, BSTR Destination)
++static HRESULT WINAPI file_Move(IFile *iface, BSTR dest)
+ {
+     struct file *This = impl_from_IFile(iface);
+-    FIXME("(%p)->(%s)\n", This, debugstr_w(Destination));
+-    return E_NOTIMPL;
++    HRESULT hr;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(dest));
++
++    if (!dest || !*dest)
++        return E_INVALIDARG;
++
++    if (FAILED(hr = move_file(This->path, dest)))
++        return hr;
++    return set_file_path(This, get_moved_path(This->path, dest));
+ }
+ 
+ static HRESULT WINAPI file_OpenAsTextStream(IFile *iface, IOMode mode, Tristate format, ITextStream **stream)
+@@ -3106,7 +3679,7 @@ static const IFileVtbl file_vtbl = {
+     file_OpenAsTextStream
+ };
+ 
+-static HRESULT create_file(BSTR path, IFile **file)
++static HRESULT create_file(const WCHAR *path, IFile **file)
+ {
+     struct file *f;
+     DWORD len, attrs;
+@@ -3292,6 +3865,13 @@ static HRESULT WINAPI filesys_GetDriveName(IFileSystem3 *iface, BSTR path, BSTR
+ 
+     if (path && lstrlenW(path) > 1 && path[1] == ':')
+         *drive = SysAllocStringLen(path, 2);
++    else if (path && path[0] == '\\' && path[1] == '\\')
++    {
++        WCHAR *root = get_root_path(path);
++
++        if (root && wcslen(root) > 3) *drive = SysAllocStringLen(root, wcslen(root) - 1);
++        free(root);
++    }
+ 
+     return S_OK;
+ }
+@@ -3527,6 +4107,12 @@ static HRESULT WINAPI filesys_DriveExists(IFileSystem3 *iface, BSTR DriveSpec,
+             UINT drivetype = GetDriveTypeW(root);
+             *pfExists = drivetype != DRIVE_NO_ROOT_DIR && drivetype != DRIVE_UNKNOWN ? VARIANT_TRUE : VARIANT_FALSE;
+         }
++        else if (len > 2 && DriveSpec[0] == '\\' && DriveSpec[1] == '\\') {
++            WCHAR *root = get_root_path(DriveSpec);
++
++            if (root && GetFileAttributesW(root) != INVALID_FILE_ATTRIBUTES) *pfExists = VARIANT_TRUE;
++            free(root);
++        }
+     }
+ 
+     return S_OK;
+@@ -3560,6 +4146,7 @@ static HRESULT WINAPI filesys_FolderExists(IFileSystem3 *iface, BSTR path, VARIA
+ static HRESULT WINAPI filesys_GetDrive(IFileSystem3 *iface, BSTR DriveSpec,
+                                             IDrive **ppdrive)
+ {
++    WCHAR root[] = L"A:\\";
+     UINT len;
+     HRESULT hr;
+     WCHAR driveletter;
+@@ -3582,17 +4169,26 @@ static HRESULT WINAPI filesys_GetDrive(IFileSystem3 *iface, BSTR DriveSpec,
+                 || (len >= 2 && DriveSpec[1] != ':')
+                 || (len == 3 && DriveSpec[2] != '\\'))
+             return E_INVALIDARG;
+-        hr = IFileSystem3_DriveExists(iface, DriveSpec, &drive_exists);
++        hr = filesys_DriveExists(iface, DriveSpec, &drive_exists);
+         if (FAILED(hr))
+             return hr;
+         if (drive_exists == VARIANT_FALSE)
+             return CTL_E_DEVICEUNAVAILABLE;
+-        return create_drive(driveletter, ppdrive);
++        root[0] = driveletter;
++        return create_drive(root, ppdrive);
+     } else {
++        WCHAR *share;
++
+         if (DriveSpec[0] != '\\' || DriveSpec[1] != '\\')
+             return E_INVALIDARG;
+-        FIXME("%s not implemented yet\n", debugstr_w(DriveSpec));
+-        return E_NOTIMPL;
++        if (!(share = get_root_path(DriveSpec)))
++            return E_INVALIDARG;
++        if (GetFileAttributesW(share) == INVALID_FILE_ATTRIBUTES)
++            hr = CTL_E_PATHNOTFOUND;
++        else
++            hr = create_drive(share, ppdrive);
++        free(share);
++        return hr;
+     }
+ }
+ 
+@@ -3669,7 +4265,7 @@ static HRESULT WINAPI filesys_GetSpecialFolder(IFileSystem3 *iface,
+     return create_folder(pathW, folder);
+ }
+ 
+-static inline HRESULT delete_file(const WCHAR *file, DWORD file_len, VARIANT_BOOL force)
++static HRESULT delete_file(const WCHAR *file, DWORD file_len, VARIANT_BOOL force)
+ {
+     WCHAR path[MAX_PATH];
+     DWORD len, name_len;
+@@ -3805,6 +4401,60 @@ static HRESULT WINAPI filesys_DeleteFolder(IFileSystem3 *iface, BSTR FolderSpec,
+     return delete_folder(FolderSpec, SysStringLen(FolderSpec), Force);
+ }
+ 
++/* All files that match a pattern can be moved into another folder. */
++static HRESULT move_file(const WCHAR *source, const WCHAR *destination)
++{
++    size_t len = wcslen(destination);
++    WIN32_FIND_DATAW data;
++    BOOL moved = FALSE;
++    const WCHAR *name;
++    WCHAR *dir, *src, *dst;
++    HRESULT hr = S_OK;
++    DWORD attrs;
++    HANDLE find;
++
++    if (!wcspbrk(source, L"*?") && (!len || (destination[len - 1] != '\\' && destination[len - 1] != '/')))
++    {
++        attrs = GetFileAttributesW(source);
++        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
++            return CTL_E_FILENOTFOUND;
++        return MoveFileW(source, destination) ? S_OK : create_error(GetLastError());
++    }
++
++    attrs = GetFileAttributesW(destination);
++    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
++        return CTL_E_PATHNOTFOUND;
++
++    if ((find = FindFirstFileW(source, &data)) == INVALID_HANDLE_VALUE)
++        return create_error(GetLastError());
++
++    if (!(dir = wcsdup(source)))
++    {
++        FindClose(find);
++        return E_OUTOFMEMORY;
++    }
++    name = dir + wcslen(dir);
++    while (name > dir && name[-1] != '\\' && name[-1] != '/' && name[-1] != ':') name--;
++    dir[name - dir] = 0;
++
++    do
++    {
++        if (!is_file_data(&data)) continue;
++
++        src = combine_path(dir, data.cFileName);
++        dst = combine_path(destination, data.cFileName);
++        if (!src || !dst) hr = E_OUTOFMEMORY;
++        else if (!MoveFileW(src, dst)) hr = create_error(GetLastError());
++        free(src);
++        free(dst);
++        moved = TRUE;
++    } while (SUCCEEDED(hr) && FindNextFileW(find, &data));
++
++    FindClose(find);
++    free(dir);
++    return moved ? hr : CTL_E_FILENOTFOUND;
++}
++
+ static HRESULT WINAPI filesys_MoveFile(IFileSystem3 *iface, BSTR source, BSTR destination)
+ {
+     TRACE("%p %s %s\n", iface, debugstr_w(source), debugstr_w(destination));
+@@ -3812,10 +4462,10 @@ static HRESULT WINAPI filesys_MoveFile(IFileSystem3 *iface, BSTR source, BSTR de
+     if(!source || !destination)
+         return E_INVALIDARG;
+ 
+-    return MoveFileW(source, destination) ? S_OK : create_error(GetLastError());
++    return move_file(source, destination);
+ }
+ 
+-static HRESULT WINAPI filesys_MoveFolder(IFileSystem3 *iface, BSTR src, BSTR dst)
++static HRESULT move_folder(const WCHAR *src, const WCHAR *dst)
+ {
+     BOOL wildcard = FALSE, separator = FALSE, success = FALSE;
+     int src_len, dst_len, name_len;
+@@ -3823,19 +4473,14 @@ static HRESULT WINAPI filesys_MoveFolder(IFileSystem3 *iface, BSTR src, BSTR dst
+     HANDLE find;
+     BOOL ret;
+ 
+-    TRACE("%p %s %s\n", iface, debugstr_w(src), debugstr_w(dst));
+-
+-    if (!src || !src[0] || !dst || !dst[0])
+-        return E_INVALIDARG;
+-
+-    src_len = SysStringLen(src);
++    src_len = wcslen(src);
+     if (src[src_len - 1] == '\\' || src[src_len - 1] == '/')
+         return CTL_E_ILLEGALFUNCTIONCALL;
+ 
+     if (wcspbrk(src, L"*?><"))
+         wildcard = TRUE;
+ 
+-    dst_len = SysStringLen(dst);
++    dst_len = wcslen(dst);
+     if (dst[dst_len - 1] == '\\' || dst[dst_len - 1] == '/')
+         separator = TRUE;
+ 
+@@ -3897,7 +4542,17 @@ static HRESULT WINAPI filesys_MoveFolder(IFileSystem3 *iface, BSTR src, BSTR dst
+     return success ? S_OK : CTL_E_PATHNOTFOUND;
+ }
+ 
+-static inline HRESULT copy_file(const WCHAR *source, DWORD source_len,
++static HRESULT WINAPI filesys_MoveFolder(IFileSystem3 *iface, BSTR src, BSTR dst)
++{
++    TRACE("%p %s %s\n", iface, debugstr_w(src), debugstr_w(dst));
++
++    if (!src || !src[0] || !dst || !dst[0])
++        return E_INVALIDARG;
++
++    return move_folder(src, dst);
++}
++
++static HRESULT copy_file(const WCHAR *source, DWORD source_len,
+         const WCHAR *destination, DWORD destination_len, VARIANT_BOOL overwrite)
+ {
+     DWORD attrs;
+@@ -4121,8 +4776,7 @@ static HRESULT WINAPI filesys_CreateFolder(IFileSystem3 *iface, BSTR path,
+     if (!ret)
+     {
+         *folder = NULL;
+-        if (GetLastError() == ERROR_ALREADY_EXISTS) return CTL_E_FILEALREADYEXISTS;
+-        return HRESULT_FROM_WIN32(GetLastError());
++        return create_error(GetLastError());
+     }
+ 
+     return create_folder(path, folder);
+@@ -4161,9 +4815,48 @@ static HRESULT WINAPI filesys_GetStandardStream(IFileSystem3 *iface,
+                                             VARIANT_BOOL Unicode,
+                                             ITextStream **ppts)
+ {
+-    FIXME("%p %d %d %p\n", iface, StandardStreamType, Unicode, ppts);
++    struct textstream *stream;
++    HANDLE handle, file = NULL;
++    DWORD mode;
+ 
+-    return E_NOTIMPL;
++    TRACE("%p %d %d %p\n", iface, StandardStreamType, Unicode, ppts);
++
++    if (!ppts)
++        return E_POINTER;
++    *ppts = NULL;
++
++    switch (StandardStreamType)
++    {
++    case StdIn:
++        handle = GetStdHandle(STD_INPUT_HANDLE);
++        break;
++    case StdOut:
++        handle = GetStdHandle(STD_OUTPUT_HANDLE);
++        break;
++    case StdErr:
++        handle = GetStdHandle(STD_ERROR_HANDLE);
++        break;
++    default:
++        return E_INVALIDARG;
++    }
++
++    /* A program without standard handles gets a stream which can't be used. */
++    if (handle && handle != INVALID_HANDLE_VALUE
++            && !DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &file, 0, FALSE, DUPLICATE_SAME_ACCESS))
++        file = NULL;
++
++    if (!(stream = alloc_textstream(file, StandardStreamType == StdIn ? ForReading : ForWriting)))
++    {
++        if (file) CloseHandle(file);
++        return E_OUTOFMEMORY;
++    }
++    stream->pipe = TRUE;
++    stream->unicode = !!Unicode;
++    stream->console = file && GetConsoleMode(file, &mode);
++    stream->codepage = StandardStreamType == StdIn ? GetConsoleCP() : GetConsoleOutputCP();
++    if (!stream->codepage) stream->codepage = GetOEMCP();
++    *ppts = &stream->ITextStream_iface;
++    return S_OK;
+ }
+ 
+ static void get_versionstring(VS_FIXEDFILEINFO *info, WCHAR *ver)
+diff --git a/dlls/scrrun/tests/filesystem.c b/dlls/scrrun/tests/filesystem.c
+index 5edf118..cce494a 100644
+--- a/dlls/scrrun/tests/filesystem.c
++++ b/dlls/scrrun/tests/filesystem.c
+@@ -333,10 +333,9 @@ static void test_textstream(void)
+ 
+     b = 10;
+     hr = ITextStream_get_AtEndOfLine(stream, &b);
+-todo_wine {
+     ok(hr == CTL_E_BADFILEMODE, "Unexpected hr %#lx.\n", hr);
+     ok(b == VARIANT_FALSE || broken(b == 10), "got 0x%x\n", b);
+-}
++
+     hr = ITextStream_Read(stream, 1, &data);
+     ok(hr == CTL_E_BADFILEMODE, "Unexpected hr %#lx.\n", hr);
+ 
+@@ -358,10 +357,9 @@ todo_wine {
+ 
+     b = 10;
+     hr = ITextStream_get_AtEndOfLine(stream, &b);
+-todo_wine {
+     ok(hr == CTL_E_BADFILEMODE, "Unexpected hr %#lx.\n", hr);
+     ok(b == VARIANT_FALSE || broken(b == 10), "got 0x%x\n", b);
+-}
++
+     hr = ITextStream_Read(stream, 1, &data);
+     ok(hr == CTL_E_BADFILEMODE, "Unexpected hr %#lx.\n", hr);
+ 
+@@ -2868,7 +2866,6 @@ static void test_DoOpenPipeStream(void)
+         ok(written == sizeof(testdata), "Write to anonymous pipe wrote %ld bytes.\n", written);
+ 
+         hr = ITextStream_Read(stream_read, 4, &str);
+-        todo_wine
+         ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+         if (SUCCEEDED(hr))
+         {
+@@ -2909,11 +2906,9 @@ static void test_DoOpenPipeStream(void)
+         SysFreeString(str);
+ 
+         hr = ITextStream_Read(stream_write, 1, &str);
+-        todo_wine
+         ok(hr == CTL_E_BADFILEMODE, "Unexpected hr %#lx.\n", hr);
+ 
+         hr = ITextStream_Read(stream_read, 4, &str);
+-        todo_wine
+         ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+         if (SUCCEEDED(hr))
+         {
+@@ -2928,6 +2923,350 @@ static void test_DoOpenPipeStream(void)
+         ITextStream_Release(stream_write);
+ }
+ 
++#define check_position(a, b, c) check_position_(__LINE__, a, b, c)
++static void check_position_(unsigned int line, ITextStream *stream, LONG exp_line, LONG exp_column)
++{
++    LONG value;
++    HRESULT hr;
++
++    value = -1;
++    hr = ITextStream_get_Line(stream, &value);
++    ok_(__FILE__, line)(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok_(__FILE__, line)(value == exp_line, "Unexpected line %ld, expected %ld.\n", value, exp_line);
++    value = -1;
++    hr = ITextStream_get_Column(stream, &value);
++    ok_(__FILE__, line)(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok_(__FILE__, line)(value == exp_column, "Unexpected column %ld, expected %ld.\n", value, exp_column);
++}
++
++#define check_end(a, b, c) check_end_(__LINE__, a, b, c)
++static void check_end_(unsigned int line, ITextStream *stream, VARIANT_BOOL end_of_line, VARIANT_BOOL end_of_stream)
++{
++    VARIANT_BOOL value;
++    HRESULT hr;
++
++    value = 10;
++    hr = ITextStream_get_AtEndOfLine(stream, &value);
++    ok_(__FILE__, line)(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok_(__FILE__, line)(value == end_of_line, "Unexpected end of line %d.\n", value);
++    value = 10;
++    hr = ITextStream_get_AtEndOfStream(stream, &value);
++    ok_(__FILE__, line)(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok_(__FILE__, line)(value == end_of_stream, "Unexpected end of stream %d.\n", value);
++}
++
++#define check_read(a, b, c) check_read_(__LINE__, a, b, c)
++static void check_read_(unsigned int line, HRESULT hr, BSTR *str, const WCHAR *expected)
++{
++    ok_(__FILE__, line)(hr == S_OK || hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
++    ok_(__FILE__, line)(*str && !wcscmp(*str, expected), "Unexpected text %s.\n", debugstr_w(*str));
++    SysFreeString(*str);
++    *str = NULL;
++}
++
++static void test_stream_position(void)
++{
++    WCHAR path[MAX_PATH];
++    ITextStream *stream;
++    BSTR name, str = NULL;
++    HRESULT hr;
++
++    GetTempPathW(ARRAY_SIZE(path), path);
++    wcscat(path, L"winetest_position.txt");
++    name = SysAllocString(path);
++
++    hr = IFileSystem3_CreateTextFile(fs3, name, VARIANT_TRUE, VARIANT_FALSE, &stream);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_position(stream, 1, 1);
++    str = SysAllocString(L"one");
++    hr = ITextStream_Write(stream, str);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_position(stream, 1, 4);
++    hr = ITextStream_WriteLine(stream, str);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(str);
++    check_position(stream, 2, 1);
++    hr = ITextStream_WriteBlankLines(stream, 1);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_position(stream, 3, 1);
++    str = SysAllocString(L"third line\r\nlast");
++    hr = ITextStream_Write(stream, str);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(str);
++    check_position(stream, 4, 5);
++    hr = ITextStream_Close(stream);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ITextStream_Release(stream);
++
++    hr = IFileSystem3_OpenTextFile(fs3, name, ForReading, VARIANT_FALSE, TristateFalse, &stream);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_position(stream, 1, 1);
++    check_end(stream, VARIANT_FALSE, VARIANT_FALSE);
++    hr = ITextStream_Read(stream, 2, &str);
++    check_read(hr, &str, L"on");
++    check_position(stream, 1, 3);
++    hr = ITextStream_Skip(stream, 2);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_position(stream, 1, 5);
++    hr = ITextStream_ReadLine(stream, &str);
++    check_read(hr, &str, L"ne");
++    check_position(stream, 2, 1);
++    check_end(stream, VARIANT_TRUE, VARIANT_FALSE);
++    hr = ITextStream_SkipLine(stream);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_position(stream, 3, 1);
++    hr = ITextStream_Read(stream, 10, &str);
++    check_read(hr, &str, L"third line");
++    check_end(stream, VARIANT_TRUE, VARIANT_FALSE);
++    hr = ITextStream_ReadLine(stream, &str);
++    check_read(hr, &str, L"");
++    check_position(stream, 4, 1);
++    hr = ITextStream_ReadAll(stream, &str);
++    check_read(hr, &str, L"last");
++    check_end(stream, VARIANT_TRUE, VARIANT_TRUE);
++    hr = ITextStream_SkipLine(stream);
++    ok(hr == CTL_E_ENDOFFILE, "Unexpected hr %#lx.\n", hr);
++    ITextStream_Release(stream);
++
++    DeleteFileW(path);
++    SysFreeString(name);
++}
++
++static void write_test_file(const WCHAR *path, const char *data)
++{
++    DWORD written;
++    HANDLE file;
++
++    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
++    ok(file != INVALID_HANDLE_VALUE, "Failed to create %s, error %lu.\n", debugstr_w(path), GetLastError());
++    WriteFile(file, data, strlen(data), &written, NULL);
++    CloseHandle(file);
++}
++
++static BOOL exists(const WCHAR *dir, const WCHAR *name)
++{
++    WCHAR path[MAX_PATH];
++
++    swprintf(path, ARRAY_SIZE(path), L"%s\\%s", dir, name);
++    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
++}
++
++static void test_file_objects(void)
++{
++    WCHAR dir[MAX_PATH], path[MAX_PATH];
++    IFolderCollection *folders;
++    IFileCollection *files;
++    IFolder *folder, *sub;
++    FileAttribute attr;
++    IDrive *drive;
++    VARIANT v, size;
++    IFile *file;
++    BSTR str = NULL, dst;
++    LONG count;
++    HRESULT hr;
++    VARIANT_BOOL b;
++
++    GetTempPathW(ARRAY_SIZE(path), path);
++    GetLongPathNameW(path, dir, ARRAY_SIZE(dir));
++    wcscat(dir, L"winetest_objects");
++    CreateDirectoryW(dir, NULL);
++    swprintf(path, ARRAY_SIZE(path), L"%s\\a.txt", dir);
++    write_test_file(path, "12345");
++    swprintf(path, ARRAY_SIZE(path), L"%s\\b.txt", dir);
++    write_test_file(path, "123");
++
++    /* a folder and its collections */
++    str = SysAllocString(dir);
++    hr = IFileSystem3_GetFolder(fs3, str, &folder);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(str);
++    hr = IFolder_get_Name(folder, &str);
++    check_read(hr, &str, L"winetest_objects");
++    hr = IFolder_get_IsRootFolder(folder, &b);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(b == VARIANT_FALSE, "Unexpected value %d.\n", b);
++    hr = IFolder_get_Attributes(folder, &attr);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(attr & Directory, "Unexpected attributes %#x.\n", attr);
++    VariantInit(&size);
++    hr = IFolder_get_Size(folder, &size);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = VariantChangeType(&size, &size, 0, VT_I4);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(V_I4(&size) == 8, "Unexpected size %ld.\n", V_I4(&size));
++
++    hr = IFolder_get_SubFolders(folder, &folders);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    str = SysAllocString(L"sub");
++    hr = IFolderCollection_Add(folders, str, &sub);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(exists(dir, L"sub"), "The folder doesn't exist.\n");
++    IFolder_Release(sub);
++    hr = IFolderCollection_Add(folders, str, &sub);
++    ok(hr == CTL_E_FILEALREADYEXISTS, "Unexpected hr %#lx.\n", hr);
++    V_VT(&v) = VT_BSTR;
++    V_BSTR(&v) = str;
++    hr = IFolderCollection_get_Item(folders, v, &sub);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(str);
++    count = 0;
++    hr = IFolderCollection_get_Count(folders, &count);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(count == 1, "Unexpected count %ld.\n", count);
++    IFolderCollection_Release(folders);
++
++    str = SysAllocString(L"renamed");
++    hr = IFolder_put_Name(sub, str);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(str);
++    ok(!exists(dir, L"sub") && exists(dir, L"renamed"), "The folder wasn't renamed.\n");
++    hr = IFolder_get_Name(sub, &str);
++    check_read(hr, &str, L"renamed");
++    hr = IFolder_get_ParentFolder(sub, NULL);
++    ok(hr == E_POINTER, "Unexpected hr %#lx.\n", hr);
++
++    /* a file */
++    hr = IFolder_get_Files(folder, &files);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    V_VT(&v) = VT_BSTR;
++    V_BSTR(&v) = SysAllocString(L"none.txt");
++    hr = IFileCollection_get_Item(files, v, &file);
++    ok(hr == CTL_E_FILENOTFOUND, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(V_BSTR(&v));
++    V_BSTR(&v) = SysAllocString(L"a.txt");
++    hr = IFileCollection_get_Item(files, v, &file);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(V_BSTR(&v));
++    IFileCollection_Release(files);
++
++    hr = IFile_get_Name(file, &str);
++    check_read(hr, &str, L"a.txt");
++    hr = IFile_get_Drive(file, &drive);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IDrive_get_DriveLetter(drive, &str);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(towupper(str[0]) == towupper(dir[0]), "Unexpected letter %s.\n", debugstr_w(str));
++    SysFreeString(str);
++    IDrive_Release(drive);
++
++    hr = IFile_put_Attributes(file, ReadOnly);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    swprintf(path, ARRAY_SIZE(path), L"%s\\a.txt", dir);
++    ok(GetFileAttributesW(path) & FILE_ATTRIBUTE_READONLY, "The file isn't read-only.\n");
++    hr = IFile_Delete(file, VARIANT_FALSE);
++    ok(hr == CTL_E_PERMISSIONDENIED, "Unexpected hr %#lx.\n", hr);
++    hr = IFile_put_Attributes(file, Normal);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    /* the target is a folder when the name ends with a backslash */
++    swprintf(path, ARRAY_SIZE(path), L"%s\\renamed\\", dir);
++    dst = SysAllocString(path);
++    hr = IFile_Copy(file, dst, VARIANT_TRUE);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(exists(dir, L"renamed\\a.txt"), "The copy doesn't exist.\n");
++    hr = IFile_Copy(file, dst, VARIANT_FALSE);
++    ok(hr == CTL_E_FILEALREADYEXISTS, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(dst);
++
++    swprintf(path, ARRAY_SIZE(path), L"%s\\moved.txt", dir);
++    dst = SysAllocString(path);
++    hr = IFile_Move(file, dst);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(dst);
++    ok(!exists(dir, L"a.txt") && exists(dir, L"moved.txt"), "The file wasn't moved.\n");
++    hr = IFile_get_Name(file, &str);
++    check_read(hr, &str, L"moved.txt");
++    hr = IFile_Delete(file, VARIANT_FALSE);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(!exists(dir, L"moved.txt"), "The file wasn't deleted.\n");
++    IFile_Release(file);
++
++    hr = IFolder_Delete(sub, VARIANT_FALSE);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(!exists(dir, L"renamed"), "The folder wasn't deleted.\n");
++    IFolder_Release(sub);
++    hr = IFolder_Delete(folder, VARIANT_TRUE);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES, "The folder wasn't deleted.\n");
++    IFolder_Release(folder);
++}
++
++static void test_pipe_lines(void)
++{
++    static const char testdata[] = "first\r\nsecond\nthird";
++    ITextStream *stream;
++    HANDLE piperead, pipewrite;
++    BSTR str = NULL;
++    DWORD written;
++    HRESULT hr;
++    BOOL ret;
++
++    ret = CreatePipe(&piperead, &pipewrite, NULL, 0);
++    ok(ret, "Failed to create pipes.\n");
++    WriteFile(pipewrite, testdata, strlen(testdata), &written, NULL);
++    CloseHandle(pipewrite);
++
++    hr = pDoOpenPipeStream(piperead, ForReading, &stream);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_end(stream, VARIANT_FALSE, VARIANT_FALSE);
++    hr = ITextStream_ReadLine(stream, &str);
++    check_read(hr, &str, L"first");
++    check_position(stream, 2, 1);
++    hr = ITextStream_ReadLine(stream, &str);
++    check_read(hr, &str, L"second");
++    hr = ITextStream_ReadAll(stream, &str);
++    check_read(hr, &str, L"third");
++    check_end(stream, VARIANT_TRUE, VARIANT_TRUE);
++    hr = ITextStream_ReadLine(stream, &str);
++    ok(hr == CTL_E_ENDOFFILE, "Unexpected hr %#lx.\n", hr);
++    ITextStream_Release(stream);
++
++    /* a program that didn't write anything */
++    ret = CreatePipe(&piperead, &pipewrite, NULL, 0);
++    ok(ret, "Failed to create pipes.\n");
++    CloseHandle(pipewrite);
++    hr = pDoOpenPipeStream(piperead, ForReading, &stream);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_end(stream, VARIANT_TRUE, VARIANT_TRUE);
++    hr = ITextStream_ReadAll(stream, &str);
++    check_read(hr, &str, L"");
++    ITextStream_Release(stream);
++}
++
++static void test_GetStandardStream(void)
++{
++    HANDLE piperead, pipewrite, saved;
++    char buffer[16] = {0};
++    ITextStream *stream;
++    DWORD size;
++    HRESULT hr;
++    BSTR str;
++    BOOL ret;
++
++    ret = CreatePipe(&piperead, &pipewrite, NULL, 0);
++    ok(ret, "Failed to create pipes.\n");
++    saved = GetStdHandle(STD_ERROR_HANDLE);
++    SetStdHandle(STD_ERROR_HANDLE, pipewrite);
++    hr = IFileSystem3_GetStandardStream(fs3, StdErr, VARIANT_FALSE, &stream);
++    SetStdHandle(STD_ERROR_HANDLE, saved);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    str = SysAllocString(L"text");
++    hr = ITextStream_Write(stream, str);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    SysFreeString(str);
++    ITextStream_Release(stream);
++
++    /* the handle still belongs to the program */
++    ret = WriteFile(pipewrite, "!", 1, &size, NULL);
++    ok(ret, "Unexpected error %lu.\n", GetLastError());
++    ret = ReadFile(piperead, buffer, sizeof(buffer) - 1, &size, NULL);
++    ok(ret, "Unexpected error %lu.\n", GetLastError());
++    if (size == 4) ReadFile(piperead, buffer + 4, 1, &size, NULL);
++    ok(!strcmp(buffer, "text!"), "Unexpected text %s.\n", debugstr_a(buffer));
++    CloseHandle(piperead);
++    CloseHandle(pipewrite);
++}
++
+ START_TEST(filesystem)
+ {
+     HRESULT hr;
+@@ -2974,6 +3313,10 @@ START_TEST(filesystem)
+     test_MoveFile();
+     test_MoveFolder();
+     test_DoOpenPipeStream();
++    test_pipe_lines();
++    test_stream_position();
++    test_file_objects();
++    test_GetStandardStream();
+ 
+     IFileSystem3_Release(fs3);
+ 
+-- 
+2.43.0
+

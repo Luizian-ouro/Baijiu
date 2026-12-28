@@ -30,7 +30,8 @@ def check(condition, text):
 def run(*args, stdin=b'', cwd=None):
     """Returns the exit code and the output with the line ends of Linux."""
     child = subprocess.run([lsw, *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, timeout=200)
-    text = (child.stdout + child.stderr.replace(b'wineserver: using server-side synchronization.\n', b''))
+    # what the server says about synchronization isn't from the program
+    text = child.stdout + re.sub(rb'^(lsw|wineserver|fsync|ntsync): .*\n', b'', child.stderr, flags=re.M)
     return child.returncode, text.decode('cp437').replace('\r\n', '\n')
 
 
@@ -245,6 +246,19 @@ def fill_links(d):
     return {k: v for k, v in tree(d).items() if k != 'tree' and not k.startswith('tree/')}
 
 
+def test_volumes():
+    """Each file system of Linux is a volume, also those without a drive letter."""
+    exe = os.environ.get('LSW_TESTS', os.path.dirname(os.path.abspath(__file__)) + '/../../build/win')
+    for path in '/', '/usr/bin', '/proc/self', '/dev/shm', '/tmp':
+        mount = os.path.realpath(path)
+        while not os.path.ismount(mount):
+            mount = os.path.dirname(mount)
+        if mount != '/':
+            mount += '/'
+        for bits in '64', '32':
+            expect(0, windows(mount) + ' NTFS serial\n', exe + '/fileop%s.exe' % bits, 'volume', windows(path))
+
+
 def test_delete(d):
     """Nothing but what was meant may go: not what links point to, and nothing in the current directory."""
     d += '/work'
@@ -350,6 +364,23 @@ def test_delete(d):
         check(ret and os.path.islink(profile + '/Documents') and os.path.exists(d + '/outside/keep'), 'the documents are gone')
         os.unlink(profile + '/Documents')
         os.rmdir(profile)
+
+
+def test_scripts(d):
+    script = windows(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts.vbs'))
+    expect(0, rx(r'^\d+ checks, 0 failures\n\Z'), 'cscript.exe', '//nologo', script, windows(d), '/name:value', 'two words', '/on+', '/off-',
+           stdin=b'input\r\n')
+
+    # errors go to stderr; those at run time don't change the exit code
+    write(d + '/error.vbs', b'WScript.Echo "one"\r\nCInt "x"\r\nWScript.Echo "two"\r\n')
+    expect(0, rx(r'\Aone\n.*error\.vbs\(2, 1\) Microsoft VBScript runtime error: Type mismatch.*\n\Z'), 'cscript.exe', '//nologo', windows(d + '/error.vbs'))
+    write(d + '/syntax.vbs', b'WScript.Echo "one"\r\nIf x Then Then\r\n')
+    expect(1, rx(r'\A.*syntax\.vbs\(2, \d+\) Microsoft VBScript compilation error: .*\n\Z'), 'cscript.exe', '//nologo', windows(d + '/syntax.vbs'))
+    write(d + '/a.js', b'for (var e = new Enumerator(WScript.Arguments); !e.atEnd(); e.moveNext()) WScript.Echo(e.item());\nWScript.Quit(3);\n')
+    expect(3, 'a\nb c\n', 'cscript.exe', '//nologo', windows(d + '/a.js'), 'a', 'b c')
+    write(d + '/loop.vbs', b'WScript.Timeout = 2\r\nDo\r\nLoop\r\n')
+    expect(1, rx('^Script execution time was exceeded'), 'cscript.exe', '//nologo', windows(d + '/loop.vbs'))
+    expect(1, rx('^Input Error: '), 'cscript.exe', '//nologo', windows(d + '/none.vbs'))
 
 
 def robocopy(code, d, *args, stdin=b''):
@@ -530,7 +561,7 @@ def test_robocopy(d):
 
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'powercfg', 'robocopy',
-                             'delete']
+                             'volumes', 'delete', 'scripts']
     for name in names:
         test = globals()['test_' + name]
         before = failures
