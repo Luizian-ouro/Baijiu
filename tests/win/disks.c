@@ -198,7 +198,7 @@ static void test_raw(void)
 
 static void test_refusals(void)
 {
-	static const WCHAR *names[] = { L"FAT", L"FAT32", L"EXFAT" };
+	static const WCHAR *names[] = { L"FAT", L"FAT32", L"EXFAT", L"NTFS" };
 	unsigned int i, j, found = 0;
 	WCHAR name[64], label[32];
 	UCHAR major, minor;
@@ -206,11 +206,11 @@ static void test_refusals(void)
 	ULONG ret;
 
 	for (i = 0; pQueryAvailableFileSystemFormat(i, name, &major, &minor, &latest); i++) {
-		for (j = 0; j < 3; j++)
+		for (j = 0; j < 4; j++)
 			if (!wcsicmp(name, names[j]))
 				found |= 1u << j;
 	}
-	CHECK(found == 7, "%#x", found);
+	CHECK(found == 15, "%#x", found);
 
 	ret = format_packets(L"nosuchfs", L"", TRUE, 0);
 	CHECK(ret == 1u << BAD_FS && !success, "%#lx %lu", ret, success);
@@ -258,7 +258,8 @@ static void test_format(const char *fs, const char *args, const char *cluster)
 	CHECK(GetDiskFreeSpaceExW(root, &available, &total, NULL));
 	CHECK(total.QuadPart <= (ULONGLONG)megabytes << 20 && total.QuadPart > (ULONGLONG)(megabytes - megabytes / 16 - 1) << 20,
 	      "%llu", total.QuadPart);
-	CHECK(available.QuadPart <= total.QuadPart && available.QuadPart > total.QuadPart - 1000000, "%llu", available.QuadPart);
+	CHECK(available.QuadPart <= total.QuadPart && available.QuadPart > total.QuadPart - (stricmp(fs, "ntfs") ? 1000000 : 5000000),
+	      "%llu", available.QuadPart);
 
 	sprintf(command, "\"%sfsdrive%d.exe\" %lc:\\", directory, (int)sizeof(void *) * 8, drive[0]);
 	ret = run(command, output, sizeof(output));
@@ -414,6 +415,98 @@ static void test_mount(void)
 	CHECK(DeleteFileW(name));
 }
 
+static void remount(void)
+{
+	HANDLE raw = open_raw(GENERIC_READ | GENERIC_WRITE);
+
+	CHECK(control(raw, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0));
+	CHECK(control(raw, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0));
+	CloseHandle(raw);
+}
+
+#define FILES 2000
+
+static void many_name(WCHAR *name, unsigned int i)
+{
+	swprintf(name, MAX_PATH, L"%ls\\d%u\\%.*ls %u.txt", drive, i % 7, 1 + i * 13 % 150,
+	         L"a long name that is used to make the directories larger than they would be otherwise, so there are some levels of them, "
+	         L"and what is in them has to be moved from here to there", i);
+}
+
+/* directories with a lot of files, which are still right when the disk has been read again */
+static void test_many(void)
+{
+	static char data[5000], copy[5000];
+	unsigned int i, j, count, missing = 0, wrong = 0;
+	WCHAR name[MAX_PATH], other[MAX_PATH];
+	WIN32_FIND_DATAW find;
+	DWORD done, size;
+	HANDLE file;
+
+	for (i = 0; i < 7; i++) {
+		swprintf(name, MAX_PATH, L"%ls\\d%u", drive, i);
+		CHECK(CreateDirectoryW(name, NULL));
+	}
+	for (i = 0; i < FILES; i++) {
+		many_name(name, i);
+		for (j = 0; j < sizeof(data); j++)
+			data[j] = i + j / 3;
+		file = CreateFileW(name, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+		size = i * 37 % sizeof(data);
+		if (file == INVALID_HANDLE_VALUE || !WriteFile(file, data, size, &done, NULL) || done != size)
+			wrong++;
+		CloseHandle(file);
+	}
+	CHECK(!wrong, "%u", wrong);
+	/* some are removed, and some get other names */
+	for (i = 0; i < FILES; i++) {
+		many_name(name, i);
+		if (i % 3 == 1)
+			missing += !DeleteFileW(name);
+		if (i % 3 == 2) {
+			many_name(other, i + FILES);
+			missing += !MoveFileW(name, other);
+		}
+	}
+	CHECK(!missing, "%u", missing);
+
+	remount();
+	for (i = wrong = missing = 0; i < FILES; i++) {
+		many_name(name, i);
+		if (i % 3 && GetFileAttributesW(name) != INVALID_FILE_ATTRIBUTES)
+			wrong++;
+		if (i % 3 == 1)
+			continue;
+		if (i % 3 == 2)
+			many_name(name, i + FILES);
+		for (j = 0; j < sizeof(data); j++)
+			data[j] = i + j / 3;
+		file = CreateFileW(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+		if (file == INVALID_HANDLE_VALUE)
+			missing++;
+		else if (!ReadFile(file, copy, sizeof(copy), &done, NULL) || done != i * 37 % sizeof(data) || memcmp(copy, data, done))
+			wrong++;
+		CloseHandle(file);
+	}
+	CHECK(!missing && !wrong, "%u missing, %u wrong", missing, wrong);
+	for (i = count = 0; i < 7; i++) {
+		swprintf(name, MAX_PATH, L"%ls\\d%u\\*", drive, i);
+		file = FindFirstFileW(name, &find);
+		CHECK(file != INVALID_HANDLE_VALUE);
+		do {
+			if (find.cFileName[0] == '.')
+				continue;
+			count++;
+			swprintf(other, MAX_PATH, L"%ls\\d%u\\%ls", drive, i, find.cFileName);
+			missing += !DeleteFileW(other);
+		} while (FindNextFileW(file, &find));
+		FindClose(file);
+		name[lstrlenW(name) - 2] = 0;
+		CHECK(RemoveDirectoryW(name), "%ls", name);
+	}
+	CHECK(count == (FILES + 2) / 3 + FILES / 3 && !missing, "%u files, %u not removed", count, missing);
+}
+
 static int wanted(const char *fs)
 {
 	int i;
@@ -455,10 +548,16 @@ int main(int argc, char **argv)
 		test_format("FAT32", "/q", "/a:512");
 	if (wanted("exfat"))
 		test_format("exFAT", "/q", "");
+	if (wanted("ntfs"))
+		test_format("NTFS", "/q", "/a:1024");
 	if (!only_count) {
 		RUN(test_contents);
 		RUN(test_busy);
 		RUN(test_mount);
+		RUN(test_many);
+		CHECK(!format_packets(L"NTFS", L"Test", TRUE, 0) && success == 1);
+		RUN(test_mount);
+		RUN(test_many);
 	}
 
 	CHECK(DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, drive, L"\\Device\\LswDisk"));

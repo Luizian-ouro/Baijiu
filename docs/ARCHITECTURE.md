@@ -379,11 +379,22 @@ as the driver of the disk. It is loaded when a disk is opened that no other file
 
 `main.c` has everything that doesn't depend on the format: the tree of open files, opening and
 sharing, the cache and sections, renaming and deleting, listing directories, notifications, locking
-and dismounting the volume. A file system (`fat.c`, `exfat.c`, `iso.c`, `udf.c`) has functions that
+and dismounting the volume. A file system (`fat.c`, `exfat.c`, `ntfs.c`, `iso.c`, `udf.c`) has functions that
 find and list entries, and read, write, make and remove them. Below them, `disk.c` keeps the blocks
 with metadata in memory. The order of the changes is chosen so that a disk that disappears in the
 middle loses clusters rather than files: the volume is marked as in use before the first change
-(exFAT), and the entry of a file is written when it is closed or flushed.
+(exFAT, NTFS), and the entry of a file is written when it is closed or flushed.
+
+NTFS (`ntfs.c`) needs more than the others. A file that is used has all its attributes in memory, and
+its records are made anew when something has changed, with a list of them if there are several. The
+indexes (directories, and the lists of reparse points and object ids that the volume has) are B-trees,
+and a change to one of them first gets all the blocks that it might need, so it can't fail in the
+middle if the disk is full. The journal isn't written: it is emptied, and the volume has the mark that
+makes Windows check it if it isn't dismounted. If a journal still has something that must be done, or
+if Windows is hibernated on the volume, it can only be read. Compressed files are read, and the parts
+of them that a program changes aren't compressed any more. A file with several names (hard links) is
+one `node` in `main.c`, with a `link` for each other name that somebody uses, because deleting and
+renaming is about a name, and everything else about the file.
 
 Disks without a known file system can be opened as a whole, which is how `fmifs.dll` formats them. It
 locks the volume, writes the new file system, the first sector last, and dismounts the old one. Before

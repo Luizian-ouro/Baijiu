@@ -722,6 +722,352 @@ static void test_rename(void)
 	CHECK(RemoveDirectoryW(path(L"sub2")));
 }
 
+static DWORD volume_flags(void)
+{
+	DWORD flags = 0;
+
+	GetVolumeInformationW(root, NULL, 0, NULL, NULL, &flags, NULL, 0);
+	return flags;
+}
+
+static DWORD link_count(HANDLE file, ULONGLONG *index)
+{
+	BY_HANDLE_FILE_INFORMATION info = { 0 };
+
+	CHECK(GetFileInformationByHandle(file, &info));
+	if (index)
+		*index = ((ULONGLONG)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+	return info.nNumberOfLinks;
+}
+
+static BOOL has_final_name(HANDLE file, const WCHAR *name)
+{
+	WCHAR buffer[MAX_PATH] = L"";
+	DWORD len = GetFinalPathNameByHandleW(file, buffer, MAX_PATH, 0), name_len = lstrlenW(name);
+
+	return len > name_len && len < MAX_PATH && !lstrcmpW(buffer + len - name_len, name) && buffer[len - name_len - 1] == '\\';
+}
+
+/* several names of a file */
+static void test_links(void)
+{
+	WCHAR first[MAX_PATH], name[MAX_PATH];
+	WIN32_FIND_DATAW data;
+	ULONGLONG index, other;
+	HANDLE file, file2;
+	char buffer[16];
+	int i;
+
+	if (!(volume_flags() & FILE_SUPPORTS_HARD_LINKS)) {
+		CHECK(write_file(L"one", "1", 1));
+		lstrcpyW(first, path(L"one"));
+		CHECK(!CreateHardLinkW(path(L"two"), first, NULL));
+		CHECK(DeleteFileW(first));
+		return;
+	}
+	CHECK(CreateDirectoryW(path(L"links"), NULL));
+	CHECK(write_file(L"one", "first", 5));
+	lstrcpyW(first, path(L"one"));
+	CHECK(CreateHardLinkW(path(L"links\\two"), first, NULL));
+	SetLastError(0);
+	CHECK(!CreateHardLinkW(path(L"links\\two"), first, NULL) && GetLastError() == ERROR_ALREADY_EXISTS);
+	CHECK(!CreateHardLinkW(path(L"dirlink"), path(L"links"), NULL));
+	CHECK(read_file(L"links\\two", buffer, 16) == 5 && !memcmp(buffer, "first", 5));
+	CHECK(write_file(L"links\\two", "something", 9));
+	CHECK(read_file(L"one", buffer, 16) == 9 && !memcmp(buffer, "something", 9));
+	CHECK(count_files(L"links\\*", &data) && data.nFileSizeLow == 9);
+	CHECK(count_files(L"one", &data) == 1 && data.nFileSizeLow == 9);
+
+	/* a handle knows how it was opened */
+	file = open_file(L"one", GENERIC_READ, OPEN_EXISTING, 0);
+	file2 = open_file(L"links\\two", GENERIC_READ, OPEN_EXISTING, 0);
+	CHECK(file != INVALID_HANDLE_VALUE && file2 != INVALID_HANDLE_VALUE);
+	CHECK(link_count(file, &index) == 2 && link_count(file2, &other) == 2 && index == other);
+	CHECK(has_final_name(file, L"one") && has_final_name(file2, L"two"));
+	CHECK(MoveFileW(path(L"links\\two"), path(L"links\\second")));
+	CHECK(has_final_name(file, L"one") && has_final_name(file2, L"second"));
+	CloseHandle(file2);
+
+	/* removing one doesn't touch the others */
+	CHECK(DeleteFileW(path(L"links\\second")));
+	CHECK(GetFileAttributesW(path(L"links\\second")) == INVALID_FILE_ATTRIBUTES);
+	CHECK(GetFileAttributesW(path(L"one")) != INVALID_FILE_ATTRIBUTES);
+	CHECK(link_count(file, NULL) == 1);
+	CHECK(CreateHardLinkW(path(L"third"), first, NULL) && link_count(file, NULL) == 2);
+	{
+		FILE_DISPOSITION_INFO info = { TRUE };
+
+		file2 = open_file(L"one", DELETE, OPEN_EXISTING, 0);
+		CHECK(SetFileInformationByHandle(file2, FileDispositionInfo, &info, sizeof(info)));
+		CloseHandle(file2);
+	}
+	CHECK(GetFileAttributesW(path(L"third")) != INVALID_FILE_ATTRIBUTES);
+	CHECK(open_file(L"one", GENERIC_READ, OPEN_EXISTING, 0) == INVALID_HANDLE_VALUE);
+	CHECK(ReadFile(file, buffer, 9, &(DWORD){ 0 }, NULL) && !memcmp(buffer, "something", 9));
+	CloseHandle(file);
+	CHECK(GetFileAttributesW(first) == INVALID_FILE_ATTRIBUTES);
+	CHECK(read_file(L"third", buffer, 16) == 9);
+
+	file = open_file(L"third", GENERIC_READ, OPEN_EXISTING, 0);
+	lstrcpyW(first, path(L"third"));
+	for (i = 0; i < 20; i++) {
+		swprintf(name, MAX_PATH, L"links\\a rather long name for a file %d", i);
+		CHECK(CreateHardLinkW(path(name), first, NULL));
+	}
+	CHECK(link_count(file, NULL) == 21);
+	file2 = open_file(L"links\\a rather long name for a file 7", DELETE, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE);
+	CHECK(file2 != INVALID_HANDLE_VALUE);
+	CloseHandle(file2);
+	CHECK(GetFileAttributesW(path(L"links\\a rather long name for a file 7")) == INVALID_FILE_ATTRIBUTES);
+	CHECK(link_count(file, NULL) == 20);
+	CloseHandle(file);
+
+	/* a name takes the place of another one */
+	CHECK(write_file(L"other", "other", 5));
+	CHECK(MoveFileExW(path(L"other"), path(L"links\\a rather long name for a file 3"), MOVEFILE_REPLACE_EXISTING));
+	CHECK(read_file(L"links\\a rather long name for a file 3", buffer, 16) == 5);
+	CHECK(read_file(L"third", buffer, 16) == 9);
+	CHECK(MoveFileExW(path(L"links\\a rather long name for a file 4"), path(L"links\\a rather long name for a file 5"),
+	                  MOVEFILE_REPLACE_EXISTING));
+	CHECK(read_file(L"links\\a rather long name for a file 5", buffer, 16) == 9);
+	file = open_file(L"third", GENERIC_READ, OPEN_EXISTING, 0);
+	CHECK(link_count(file, NULL) == 18);
+	CloseHandle(file);
+	CHECK(DeleteFileW(first));
+	for (i = 0; i < 20; i++) {
+		if (i == 4 || i == 7)
+			continue;
+		swprintf(name, MAX_PATH, L"links\\a rather long name for a file %d", i);
+		CHECK(read_file(name, buffer, 16) == (i == 3 ? 5 : 9));
+		CHECK(DeleteFileW(path(name)));
+	}
+	CHECK(RemoveDirectoryW(path(L"links")));
+}
+
+struct junction {
+	DWORD tag;
+	WORD size, reserved;
+	WORD name_offset, name_len, print_offset, print_len;
+	WCHAR names[2 * MAX_PATH];
+};
+
+static BOOL make_junction(const WCHAR *name, const WCHAR *target)
+{
+	struct junction data = { IO_REPARSE_TAG_MOUNT_POINT };
+	DWORD ret, error;
+	HANDLE dir;
+	BOOL ok;
+
+	data.name_len = swprintf(data.names, MAX_PATH, L"\\??\\%ls", target) * sizeof(WCHAR);
+	data.print_offset = data.name_len + sizeof(WCHAR);
+	lstrcpyW(data.names + data.print_offset / sizeof(WCHAR), target);
+	data.print_len = lstrlenW(target) * sizeof(WCHAR);
+	data.size = 8 + data.print_offset + data.print_len + sizeof(WCHAR);
+	dir = open_file(name, GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+	if (dir == INVALID_HANDLE_VALUE)
+		return FALSE;
+	ok = DeviceIoControl(dir, FSCTL_SET_REPARSE_POINT, &data, data.size + 8, NULL, 0, &ret, NULL);
+	error = GetLastError();
+	CloseHandle(dir);
+	SetLastError(error);
+	return ok;
+}
+
+/* names that lead to something else */
+static void test_symbolic_links(void)
+{
+	BYTE data[0x4000];
+	struct junction *junction = (struct junction *)data;
+	WCHAR target[MAX_PATH], temp[MAX_PATH];
+	WIN32_FIND_DATAW find;
+	char buffer[16];
+	HANDLE file;
+	DWORD ret;
+
+	if (!(volume_flags() & FILE_SUPPORTS_REPARSE_POINTS))
+		return;
+	CHECK(CreateDirectoryW(path(L"real"), NULL) && CreateDirectoryW(path(L"real\\sub"), NULL));
+	CHECK(write_file(L"real\\sub\\file", "contents", 8));
+
+	/* a junction */
+	CHECK(CreateDirectoryW(path(L"junction"), NULL));
+	lstrcpyW(target, path(L"real"));
+	CHECK(make_junction(L"junction", target));
+	CHECK(GetFileAttributesW(path(L"junction")) == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+	CHECK(count_files(L"junction", &find) == 1 && (find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+	      find.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT, "%#lx %#lx", find.dwFileAttributes, find.dwReserved0);
+	CHECK(count_files(L"junction\\s*", &find) == 1 && !lstrcmpW(find.cFileName, L"sub"));
+	CHECK(read_file(L"junction\\sub\\file", buffer, 16) == 8 && !memcmp(buffer, "contents", 8));
+	CHECK(write_file(L"junction\\new", "new", 3) && read_file(L"real\\new", buffer, 16) == 3);
+	CHECK(MoveFileW(path(L"junction\\new"), path(L"junction\\sub\\moved")) && DeleteFileW(path(L"real\\sub\\moved")));
+	file = open_file(L"junction\\sub\\file", GENERIC_READ, OPEN_EXISTING, 0);
+	CHECK(file != INVALID_HANDLE_VALUE && has_final_name(file, L"real\\sub\\file"));
+	CloseHandle(file);
+	SetLastError(0);
+	CHECK(!make_junction(L"real", target) && GetLastError() == ERROR_DIR_NOT_EMPTY);
+
+	/* what is stored */
+	file = open_file(L"junction", 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	ret = 0;
+	CHECK(DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, data, sizeof(data), &ret, NULL));
+	CHECK(junction->tag == IO_REPARSE_TAG_MOUNT_POINT && ret == junction->size + 8u);
+	CHECK(junction->print_len == lstrlenW(target) * sizeof(WCHAR) &&
+	      !memcmp((char *)junction->names + junction->print_offset, target, junction->print_len));
+	SetLastError(0);
+	CHECK(!DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, data, 16, &ret, NULL) && GetLastError() == ERROR_MORE_DATA);
+	CloseHandle(file);
+
+	/* links to files and directories */
+	if (!CreateSymbolicLinkW(path(L"link"), L"real\\sub\\file", 0)) {
+		CHECK(GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+	} else {
+		CHECK(GetFileAttributesW(path(L"link")) & FILE_ATTRIBUTE_REPARSE_POINT);
+		CHECK(read_file(L"link", buffer, 16) == 8);
+		CHECK(write_file(L"link", "other", 5) && read_file(L"real\\sub\\file", buffer, 16) == 5);
+		CHECK(CreateSymbolicLinkW(path(L"real\\up"), L"..\\real\\sub", SYMBOLIC_LINK_FLAG_DIRECTORY));
+		CHECK(read_file(L"real\\up\\file", buffer, 16) == 5);
+		CHECK(read_file(L"junction\\up\\file", buffer, 16) == 5);
+		lstrcpyW(target, path(L"real\\sub\\file"));
+		CHECK(CreateSymbolicLinkW(path(L"absolute"), target, 0));
+		CHECK(read_file(L"absolute", buffer, 16) == 5);
+		CHECK(CreateSymbolicLinkW(path(L"rooted"), target + 2, 0));
+		CHECK(read_file(L"rooted", buffer, 16) == 5);
+
+		/* to another drive */
+		GetTempPathW(MAX_PATH, temp);
+		swprintf(target, MAX_PATH, L"%lslinked%lu", temp, GetCurrentProcessId());
+		CHECK(CreateSymbolicLinkW(path(L"away"), target, 0));
+		SetLastError(0);
+		CHECK(GetFileAttributesW(path(L"away")) != INVALID_FILE_ATTRIBUTES);
+		CHECK(open_file(L"away", GENERIC_READ, OPEN_EXISTING, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+		CHECK(write_file(L"away", "elsewhere", 9) && read_file(L"away", buffer, 16) == 9);
+		CHECK(GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES);
+		CHECK(DeleteFileW(path(L"away")));
+		CHECK(GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES && DeleteFileW(target));
+
+		/* one that leads to itself */
+		CHECK(CreateSymbolicLinkW(path(L"loop"), L"loop", 0));
+		SetLastError(0);
+		CHECK(open_file(L"loop", GENERIC_READ, OPEN_EXISTING, 0) == INVALID_HANDLE_VALUE &&
+		      GetLastError() == ERROR_CANT_RESOLVE_FILENAME);
+
+		/* it is only a name for these */
+		CHECK(MoveFileW(path(L"link"), path(L"link2")) && read_file(L"link2", buffer, 16) == 5);
+		CHECK(DeleteFileW(path(L"loop")) && DeleteFileW(path(L"link2")) && DeleteFileW(path(L"absolute")) &&
+		      DeleteFileW(path(L"rooted")) && RemoveDirectoryW(path(L"real\\up")));
+	}
+	CHECK(GetFileAttributesW(path(L"real\\sub\\file")) != INVALID_FILE_ATTRIBUTES);
+
+	/* back to a normal directory */
+	file = open_file(L"junction", GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	memset(data, 0, 8);
+	junction->tag = IO_REPARSE_TAG_SYMLINK;
+	SetLastError(0);
+	CHECK(!DeviceIoControl(file, FSCTL_DELETE_REPARSE_POINT, data, 8, NULL, 0, &ret, NULL) &&
+	      GetLastError() == ERROR_REPARSE_TAG_MISMATCH);
+	junction->tag = IO_REPARSE_TAG_MOUNT_POINT;
+	CHECK(DeviceIoControl(file, FSCTL_DELETE_REPARSE_POINT, data, 8, NULL, 0, &ret, NULL));
+	SetLastError(0);
+	CHECK(!DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, data, sizeof(data), &ret, NULL) &&
+	      GetLastError() == ERROR_NOT_A_REPARSE_POINT);
+	CloseHandle(file);
+	CHECK(GetFileAttributesW(path(L"junction")) == FILE_ATTRIBUTE_DIRECTORY);
+	lstrcpyW(target, path(L"real\\sub"));
+	CHECK(make_junction(L"junction", target) && read_file(L"junction\\file", buffer, 16) > 0);
+	CHECK(RemoveDirectoryW(path(L"junction")));
+	CHECK(DeleteFileW(path(L"real\\sub\\file")) && RemoveDirectoryW(path(L"real\\sub")) && RemoveDirectoryW(path(L"real")));
+}
+
+static DWORD get_ranges(HANDLE file, ULONGLONG pos, ULONGLONG size, FILE_ALLOCATED_RANGE_BUFFER *ranges, DWORD max)
+{
+	FILE_ALLOCATED_RANGE_BUFFER in;
+	DWORD ret = 0;
+
+	in.FileOffset.QuadPart = pos;
+	in.Length.QuadPart = size;
+	SetLastError(0);
+	if (!DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &in, sizeof(in), ranges, max * sizeof(*ranges), &ret, NULL)
+	    && GetLastError() != ERROR_MORE_DATA)
+		return ~0u;
+	return ret / sizeof(*ranges);
+}
+
+static ULONGLONG allocation_size(HANDLE file)
+{
+	FILE_STANDARD_INFO info = { 0 };
+
+	CHECK(GetFileInformationByHandleEx(file, FileStandardInfo, &info, sizeof(info)));
+	return info.AllocationSize.QuadPart;
+}
+
+static void test_sparse(void)
+{
+	static BYTE data[0x40000], buffer[0x40000];
+	FILE_ALLOCATED_RANGE_BUFFER ranges[8];
+	FILE_ZERO_DATA_INFORMATION zero;
+	LARGE_INTEGER pos;
+	HANDLE file;
+	DWORD ret, i;
+
+	if (!(volume_flags() & FILE_SUPPORTS_SPARSE_FILES))
+		return;
+	fill(data, sizeof(data), 77);
+	file = open_file(L"sparse", GENERIC_READ | GENERIC_WRITE, CREATE_NEW, 0);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	CHECK(DeviceIoControl(file, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &ret, NULL));
+	CHECK(GetFileAttributesW(path(L"sparse")) & FILE_ATTRIBUTE_SPARSE_FILE);
+	pos.QuadPart = 0x2000000;
+	CHECK(SetFilePointerEx(file, pos, NULL, FILE_BEGIN) && SetEndOfFile(file));
+	CHECK(allocation_size(file) < 0x100000);
+	CHECK(!get_ranges(file, 0, pos.QuadPart, ranges, 8));
+
+	pos.QuadPart = 0x1000000;
+	CHECK(SetFilePointerEx(file, pos, NULL, FILE_BEGIN) && WriteFile(file, data, sizeof(data), &ret, NULL));
+	CHECK(FlushFileBuffers(file));
+	CHECK(get_ranges(file, 0, 0x2000000, ranges, 8) == 1);
+	CHECK(ranges[0].FileOffset.QuadPart <= 0x1000000 &&
+	      ranges[0].FileOffset.QuadPart + ranges[0].Length.QuadPart >= 0x1000000 + (LONGLONG)sizeof(data));
+	CHECK(ranges[0].Length.QuadPart < 0x100000);
+	CHECK(!get_ranges(file, 0, 0x800000, ranges, 8));
+	CHECK(allocation_size(file) >= sizeof(data) && allocation_size(file) < 0x200000);
+
+	/* a hole in the middle */
+	zero.FileOffset.QuadPart = 0x1010100;
+	zero.BeyondFinalZero.QuadPart = 0x1030100;
+	CHECK(DeviceIoControl(file, FSCTL_SET_ZERO_DATA, &zero, sizeof(zero), NULL, 0, &ret, NULL));
+	memset(data + 0x10100, 0, 0x20000);
+	CHECK(SetFilePointerEx(file, pos, NULL, FILE_BEGIN) && ReadFile(file, buffer, sizeof(buffer), &ret, NULL) && ret == sizeof(buffer));
+	CHECK((i = first_difference(data, buffer, sizeof(buffer))) == sizeof(buffer), "at %#lx", i);
+	CHECK(get_ranges(file, 0, 0x2000000, ranges, 8) == 2);
+	CHECK(get_ranges(file, 0, 0x2000000, ranges, 1) == 1 && GetLastError() == ERROR_MORE_DATA);
+
+	/* the other attributes don't change that */
+	CHECK(SetFileAttributesW(path(L"sparse"), FILE_ATTRIBUTE_HIDDEN));
+	CHECK((GetFileAttributesW(path(L"sparse")) & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SPARSE_FILE)) ==
+	      (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SPARSE_FILE));
+	CloseHandle(file);
+
+	file = open_file(L"sparse", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	CHECK(get_ranges(file, 0, 0x2000000, ranges, 8) == 2);
+	pos.QuadPart = 0x800000;
+	CHECK(SetFilePointerEx(file, pos, NULL, FILE_BEGIN) && SetEndOfFile(file));
+	CHECK(SetFilePointerEx(file, (LARGE_INTEGER){ .QuadPart = 0 }, NULL, FILE_BEGIN));
+	CHECK(ReadFile(file, buffer, sizeof(buffer), &ret, NULL) && ret == sizeof(buffer));
+	for (i = 0; i < sizeof(buffer) && !buffer[i]; i++)
+		;
+	CHECK(i == sizeof(buffer));
+	/* there is space for everything again */
+	CHECK(DeviceIoControl(file, FSCTL_SET_SPARSE, &(BOOLEAN){ FALSE }, sizeof(BOOLEAN), NULL, 0, &ret, NULL));
+	CHECK(!(GetFileAttributesW(path(L"sparse")) & FILE_ATTRIBUTE_SPARSE_FILE));
+	CHECK(allocation_size(file) >= 0x800000);
+	CHECK(get_ranges(file, 0, 0x800000, ranges, 8) == 1);
+	CloseHandle(file);
+	CHECK(DeleteFileW(path(L"sparse")));
+}
+
 static void test_locks(void)
 {
 	OVERLAPPED ov = { .Offset = 10 }, ov2 = { .Offset = 10 };
@@ -1216,6 +1562,9 @@ int wmain(int argc, WCHAR **argv)
 	RUN_IF(test_mount_points);
 	RUN_IF(test_directories);
 	RUN_IF(test_rename);
+	RUN_IF(test_links);
+	RUN_IF(test_symbolic_links);
+	RUN_IF(test_sparse);
 	RUN_IF(test_locks);
 	RUN_IF(test_changes);
 	RUN_IF(test_mapping);
