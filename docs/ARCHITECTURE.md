@@ -307,8 +307,7 @@ which is always so without filters, that is all it costs.
 `fltmgr.sys` does what it does on Windows: it calls the filters in the order of their altitudes,
 gives each of them the parameters the way the ones above have left them, calls them again in the
 opposite order afterwards, and keeps the contexts that they attach to volumes, instances, files,
-streams and open files. When a filter reads a file or opens one itself, only the filters below see
-it. The operations are creating and opening, reading and writing, listing directories, querying and
+streams, sections and open files. The operations are creating and opening, reading and writing, listing directories, querying and
 setting information, including renaming and deleting, control codes, locks, creating a
 section, flushing, and closing.
 
@@ -328,8 +327,13 @@ What differs from Windows:
   because they can't reach their memory.
 * The services that are part of Wine are not filtered. A filter that waited for one of them, while
   that waited for the filter, would never end.
-* File locks, oplocks and notifications about directories that filters handle themselves
-  (`FltProcessFileLock()`, `FltOplockFsctrl()` and their relatives) are missing.
+* When a filter or another driver reads a file or opens one itself, no filter sees that. On Windows,
+  the filters below that one do, and all of them see what other drivers do.
+* Filters can keep the locks of files themselves (`FltProcessFileLock()`). But a program that asks for
+  a lock and doesn't want to wait for it (an overlapped `LockFileEx()`) waits nevertheless.
+* A filter that manages oplocks itself (`FltOplockFsctrl()` and its relatives) never grants one.
+  Filters don't see requests for notifications about directories.
+* There are no transactions.
 * A program that closes a file doesn't wait for the filters. They hear about it a little later, still
   in the context of the thread that had opened the file.
 

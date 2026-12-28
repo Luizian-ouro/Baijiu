@@ -29,12 +29,19 @@ enum behaviour {
 	B_NOTARGET,	/* nothing can be renamed to this */
 	B_FAIL,		/* closed again after it has been opened */
 	B_SHORT,	/* reads get half of what they ask for */
+	B_LOCKS,	/* the filter keeps the locks itself */
+	B_WAIT,		/* reads wait until somebody cancels them */
+	B_QUEUE,	/* reads are queued until the program says CMD_RELEASE */
+	B_ECP,		/* one instance tells the next one something about the new file */
 	B_COUNT
 };
 
 #define BEHAVIOURS \
 	L"", L"deny", L"noexec", L"redirect", L"xor", L"virtual", L"keep", L"scan", L"pend", L"worker", \
-	L"sync", L"nomap", L"size", L"hidden", L"notarget", L"fail", L"short"
+	L"sync", L"nomap", L"size", L"hidden", L"notarget", L"fail", L"short", \
+	L"locks", L"wait", L"queue", L"ecp"
+
+#define ECP_VALUE	0x12345678
 
 #define XOR_KEY		0x5a
 #define VIRTUAL_SIZE	3000
@@ -49,11 +56,13 @@ enum command_code {
 	CMD_LOG,	/* struct entry[]; they are deleted */
 	CMD_KERNEL_IO,	/* work with a file in the driver; path is its directory */
 	CMD_COUNTS,	/* struct counts */
+	CMD_RELEASE,	/* complete the reads in the queue */
 	CMD_REFUSE	/* fails with STATUS_ACCESS_DENIED */
 };
 
 struct command {
 	ULONG code;
+	ULONG watched;		/* another process to look at */
 	WCHAR path[260];
 };
 
@@ -79,6 +88,9 @@ struct counts {
 	ULONG contexts[3], cleanups[3];	/* instances, streams, handles */
 	ULONG disconnects;
 	ULONG synchronized;
+	ULONG locks, unlocks;		/* that have been completed, or gone at the end */
+	ULONG canceled, queued;
+	ULONG ecps, ecp_cleanups, acknowledged;
 };
 
 /* the filter asks whether this is good */

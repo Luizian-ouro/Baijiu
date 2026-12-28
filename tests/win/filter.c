@@ -65,9 +65,11 @@ static DWORD read_file(const char *name, void *data, DWORD size)
 	return n;
 }
 
+static DWORD watched;
+
 static HRESULT command(ULONG code, void *out, DWORD out_size, DWORD *size)
 {
-	struct command cmd = { code };
+	struct command cmd = { code, watched };
 	DWORD n;
 
 	wcscpy(cmd.path, L"\\??\\");
@@ -816,6 +818,197 @@ static void test_scan(void)
 	CHECK(GetFileAttributesA(file("scan good.txt")) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
 }
 
+static void get_counts(struct counts *counts)
+{
+	DWORD size = 0;
+
+	memset(counts, 0, sizeof(*counts));
+	CHECK(command(CMD_COUNTS, counts, sizeof(*counts), &size) == S_OK && size == sizeof(*counts), "%lu", size);
+}
+
+/* The filter keeps track of the locks, the file system never hears about them. */
+struct waiter {
+	HANDLE file, thread;
+	DWORD id, error;
+	int read;
+};
+
+static DWORD WINAPI wait_thread(void *arg)
+{
+	struct waiter *waiter = arg;
+	OVERLAPPED ov = { 0 };
+	char buffer[10];
+	DWORD n;
+
+	waiter->error = 0;
+	if (waiter->read ? !ReadFile(waiter->file, buffer, sizeof(buffer), &n, NULL)
+			 : !LockFileEx(waiter->file, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov))
+		waiter->error = GetLastError();
+	return 0;
+}
+
+static void start_waiter(struct waiter *waiter, HANDLE file, int read)
+{
+	waiter->file = file;
+	waiter->read = read;
+	waiter->thread = CreateThread(NULL, 0, wait_thread, waiter, 0, &waiter->id);
+	CHECK(WaitForSingleObject(waiter->thread, 700) == WAIT_TIMEOUT);
+}
+
+static void end_waiter(struct waiter *waiter, DWORD error)
+{
+	CHECK(WaitForSingleObject(waiter->thread, 30000) == WAIT_OBJECT_0);
+	CloseHandle(waiter->thread);
+	CHECK(waiter->error == error, "%lu", waiter->error);
+}
+
+static void cancel_waiter(struct waiter *waiter)
+{
+	CHECK(CancelSynchronousIo(waiter->thread), "%lu", GetLastError());
+	end_waiter(waiter, ERROR_OPERATION_ABORTED);
+}
+
+/* another process waits and is killed */
+static void kill_waiter(const char *name)
+{
+	STARTUPINFOA si = { sizeof(si) };
+	PROCESS_INFORMATION pi;
+	char cmd[2 * MAX_PATH + 30];
+
+	sprintf(cmd, "\"%s\" wait \"%s\"", self, file(name));
+	CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+	watched = pi.dwProcessId;
+	clear_log();
+	ResumeThread(pi.hThread);
+	CHECK(WaitForSingleObject(pi.hProcess, 3000) == WAIT_TIMEOUT);
+	CHECK(TerminateProcess(pi.hProcess, 5));
+	CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
+	CloseHandle(pi.hProcess);
+	CloseHandle(pi.hThread);
+}
+
+static int wait_for_file(const char *name)
+{
+	struct waiter waiter;
+
+	waiter.file = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+				  OPEN_EXISTING, 0, NULL);
+	waiter.read = !strstr(name, "locks");
+	wait_thread(&waiter);
+	return 1;
+}
+
+static int wait_count(const ULONG *count, struct counts *counts, ULONG expected)
+{
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		get_counts(counts);
+		if (*count >= expected)
+			break;
+		Sleep(100);
+	}
+	return *count == expected;
+}
+
+static void test_locks(void)
+{
+	OVERLAPPED ov = { 0 };
+	struct counts before, now;
+	struct waiter waiter;
+	char buffer[40];
+	HANDLE a, b;
+	DWORD n;
+
+	get_counts(&before);
+	write_file("locks.txt", "0123456789abcdefghij", 20);
+	a = open_file("locks.txt", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0);
+	b = open_file("locks.txt", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0);
+	CHECK(a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE);
+
+	CHECK(LockFile(a, 0, 0, 10, 0));
+	CHECK(!LockFile(b, 5, 0, 10, 0) && GetLastError() == ERROR_LOCK_VIOLATION);
+	CHECK(!ReadFile(b, buffer, 20, &n, NULL) && GetLastError() == ERROR_LOCK_VIOLATION);
+	CHECK(!WriteFile(b, "x", 1, &n, NULL) && GetLastError() == ERROR_LOCK_VIOLATION);
+	CHECK(ReadFile(a, buffer, 20, &n, NULL) && n == 20);
+	SetFilePointer(b, 10, NULL, FILE_BEGIN);
+	CHECK(ReadFile(b, buffer, 10, &n, NULL) && n == 10 && buffer[0] == 'a');
+	CHECK(!UnlockFile(b, 0, 0, 10, 0) && GetLastError() == ERROR_NOT_LOCKED);
+	CHECK(!UnlockFile(a, 0, 0, 5, 0) && GetLastError() == ERROR_NOT_LOCKED);
+
+	/* somebody gets the lock when it is free */
+	start_waiter(&waiter, b, 0);
+	CHECK(UnlockFile(a, 0, 0, 10, 0));
+	end_waiter(&waiter, 0);
+	CHECK(!LockFile(a, 0, 0, 10, 0) && GetLastError() == ERROR_LOCK_VIOLATION);
+	get_counts(&now);
+	CHECK(now.locks - before.locks == 3, "%lu", now.locks - before.locks);	/* two locks, and one that is gone */
+	CHECK(now.unlocks - before.unlocks == 1, "%lu", now.unlocks - before.unlocks);
+
+	/* or doesn't want it any more */
+	start_waiter(&waiter, a, 0);
+	cancel_waiter(&waiter);
+	CHECK(wait_count(&now.canceled, &now, before.canceled + 1), "%lu", now.canceled - before.canceled);
+	kill_waiter("locks.txt");
+	CHECK(wait_count(&now.canceled, &now, before.canceled + 2), "%lu", now.canceled - before.canceled);
+
+	/* the locks of a file are gone when it is closed */
+	start_waiter(&waiter, a, 0);
+	CloseHandle(b);
+	end_waiter(&waiter, 0);
+	get_counts(&now);
+	CHECK(now.unlocks - before.unlocks == 2, "%lu", now.unlocks - before.unlocks);
+
+	/* two that can share it */
+	CHECK(UnlockFileEx(a, 0, 10, 0, &ov));
+	b = open_file("locks.txt", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0);
+	CHECK(LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &ov));
+	CHECK(LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &ov));
+	CHECK(!LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov));
+	CHECK(ReadFile(b, buffer, 5, &n, NULL) && n == 5);
+	SetFilePointer(b, 0, NULL, FILE_BEGIN);
+	CHECK(!WriteFile(b, "x", 1, &n, NULL) && GetLastError() == ERROR_LOCK_VIOLATION);
+	CloseHandle(b);
+	CloseHandle(a);
+	get_counts(&now);
+	CHECK(now.unlocks - before.unlocks == 5, "%lu", now.unlocks - before.unlocks);
+	CHECK(DeleteFileA(file("locks.txt")));
+}
+
+/* reads that never end by themselves */
+static void test_cancel(void)
+{
+	struct counts before, now;
+	struct waiter waiter, others[3];
+	HANDLE handle;
+	int i;
+
+	get_counts(&before);
+	write_file("wait.txt", "0123456789", 10);
+	handle = open_file("wait.txt", GENERIC_READ, OPEN_EXISTING, 0);
+	start_waiter(&waiter, handle, 1);
+	cancel_waiter(&waiter);
+	CloseHandle(handle);
+	kill_waiter("wait.txt");
+	CHECK(wait_count(&now.canceled, &now, before.canceled + 2), "%lu", now.canceled - before.canceled);
+	CHECK(DeleteFileA(file("wait.txt")));
+
+	/* the filter has them in a queue */
+	write_file("queue.txt", "0123456789", 10);
+	for (i = 0; i < 3; i++)
+		start_waiter(&others[i], open_file("queue.txt", GENERIC_READ, OPEN_EXISTING, 0), 1);
+	cancel_waiter(&others[1]);
+	kill_waiter("queue.txt");
+	CHECK(wait_count(&now.canceled, &now, before.canceled + 4), "%lu", now.canceled - before.canceled);
+	CHECK(now.queued - before.queued == 4, "%lu", now.queued - before.queued);
+	CHECK(command(CMD_RELEASE, NULL, 0, NULL) == S_OK);
+	end_waiter(&others[0], 0);
+	end_waiter(&others[2], 0);
+	for (i = 0; i < 3; i++)
+		CloseHandle(others[i].file);
+	CHECK(DeleteFileA(file("queue.txt")));
+}
+
 static DWORD WINAPI busy_thread(void *arg)
 {
 	char name[30], buffer[200], data[200];
@@ -853,8 +1046,9 @@ static void test_threads(void)
 static void test_instances(void)
 {
 	WCHAR name[100] = L"";
-	struct counts before, after;
+	struct counts before, after, ecp;
 	DWORD i, order[4], n = 0;
+	char buffer[20];
 	HRESULT hr;
 
 	command(CMD_COUNTS, &before, sizeof(before), NULL);
@@ -872,6 +1066,16 @@ static void test_instances(void)
 			order[n++] = entries[i].instance * 10 + entries[i].post;
 	CHECK(n == 4 && order[0] == 0 && order[1] == 10 && order[2] == 11 && order[3] == 1, "%lu: %lu %lu %lu %lu",
 	      n, order[0], order[1], order[2], order[3]);
+
+	/* one of them tells the other something about a new file */
+	get_counts(&ecp);
+	write_file("ecp.txt", "12345", 5);
+	CHECK(read_file("ecp.txt", buffer, sizeof(buffer)) == 5);
+	get_counts(&after);
+	CHECK(after.ecps == ecp.ecps + 2, "%lu", after.ecps - ecp.ecps);
+	CHECK(after.acknowledged == ecp.acknowledged + 2, "%lu", after.acknowledged - ecp.acknowledged);
+	CHECK(after.ecp_cleanups == ecp.ecp_cleanups + 2, "%lu", after.ecp_cleanups - ecp.ecp_cleanups);
+	CHECK(DeleteFileA(file("ecp.txt")));
 
 	hr = FilterDetach(FILTER, drive, L"second");
 	CHECK(hr == S_OK, "%lx", hr);
@@ -988,6 +1192,9 @@ int main(int argc, char **argv)
 	TOKEN_PRIVILEGES privilege = { 1 };
 	int bits = sizeof(void *) * 8, driver_bits = argc > 1 ? atoi(argv[1]) : bits;
 
+	if (argc > 2 && !strcmp(argv[1], "wait"))
+		return wait_for_file(argv[2]);
+
 	see_everything = driver_bits >= bits;
 
 	/* needed to load filters */
@@ -1022,6 +1229,10 @@ int main(int argc, char **argv)
 			RUN(test_rename);
 			RUN(test_hidden_files);
 			RUN(test_scan);
+			if (see_everything) {
+				RUN(test_locks);
+				RUN(test_cancel);
+			}
 			RUN(test_threads);
 			RUN(test_instances);
 			RUN(test_detach);
