@@ -22,7 +22,8 @@ mv "$lib/include/private/vkd3d_utf8.h" "$lib/include/private/vkd3d_string.h"
 sed -i 's|vkd3d-common/utf8.c|vkd3d-common/string.c|' "$lib/Makefile.in"
 
 # The same changes that Wine makes: its own headers instead of the copies in
-# vkd3d, and no exports, because this becomes a static library.
+# vkd3d, and no exports, because this becomes a static library. The headers have
+# the identifiers of the older reflection interfaces.
 cd "$lib"
 find . -name '*.[chly]' | while read -r f; do
 	[ -f "$new/$f" ] || continue
@@ -34,6 +35,7 @@ find . -name '*.[chly]' | while read -r f; do
 		-e '/^#\s*include/s/([<"])d3d10shader\.h/\1d3d10.h/' \
 		-e 's/^(#\s*include <d3d12)\.h>/&\n#include "vkd3d_compat.h"/' \
 		-e '/^#\s*define INITGUID/d' \
+		-e '/^static const GUID IID_ID3D11ShaderReflection_v4/d' \
 		-e 's/^(#\s*define VKD3D_(IMPORT|EXPORT)) __declspec.*/\1/' \
 		"$new/$f" > "$f"
 done

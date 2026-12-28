@@ -1,6 +1,7 @@
 #!/bin/sh
 # For developers: turn the commits on branch "lsw" of a Wine checkout into
-# patches/wine.  Commits that only hold generated files are left out.
+# patches/wine.  Commits that only hold generated files are left out, and so is
+# libs/vkd3d, which update-vkd3d.sh makes.
 #
 #   export-patches.sh [checkout]
 set -e
@@ -18,7 +19,7 @@ for c in $commits; do
 	"generated files"*) continue ;;
 	esac
 	git -C "$wine" format-patch -q --zero-commit -N -1 --start-number "$n" \
-		-o "$top/patches/wine" "$c"
+		-o "$top/patches/wine" "$c" -- . ':(exclude)libs/vkd3d'
 	n=$((n + 1))
 done
 cmp "$wine/include/wine/lsw.h" "$top/include/uapi/lsw.h"
