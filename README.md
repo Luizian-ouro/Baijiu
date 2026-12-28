@@ -85,6 +85,25 @@ says. These variables turn things off when looking for the cause of a problem:
 | `LSW_WINED3D=1` | Direct3D on OpenGL (Wine's) instead of Vulkan |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 
+### Parts of Windows that are not included
+
+Windows PowerShell has no free implementation, so `powershell` does nothing on its own. PowerShell 7 has the same
+language and most of the commands. Once it is installed in the prefix, `powershell` runs it, also for the scripts and setup
+programs that call it:
+
+```
+lsw msiexec /i PowerShell-7.4.6-win-x64.msi /qn      # from https://github.com/PowerShell/PowerShell/releases
+```
+
+Some programs need libraries that Windows has always had but that only Microsoft may give away: the runtime of Visual
+Basic 6 (`msvbvm60.dll`) and the first MFC (`mfc42.dll`). [Winetricks](https://github.com/Winetricks/winetricks) gets them from
+Microsoft, if you agree to their licences, and it works with LSW:
+
+```sh
+lsw kill
+WINE=/opt/lsw/bin/wine WINESERVER=/opt/lsw/bin/wineserver WINEPREFIX=~/.local/share/lsw/prefix winetricks vb6run mfc42
+```
+
 ## Kernel drivers
 
 Programs can install and start drivers for Windows, 32-bit and 64-bit. Each runs in a

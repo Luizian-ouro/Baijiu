@@ -93,6 +93,13 @@ unpack() {
 # Files are on the work disk, which programs see as drive Z:.
 win() { echo "Z:${1//\//\\}"; }
 
+# install the runtime of Visual C++; the installer only says why it fails in its log
+runtime() {
+	check "Visual C++ runtime installer $1" "" "$2" /install /quiet /norestart ||
+		grep -ah " e[0-9]*:\|Exit code\|rror 0x" "${LSW_PREFIX:-$HOME/.local/share/lsw/prefix}"/drive_c/users/*/AppData/Local/Temp/dd_vcredist*.log |
+			tail -20 | cut -c1-200 | sed 's/^/     /'
+}
+
 screenshot() {	# name window-title seconds
 	local i
 	for ((i = 0; i < $3; i++)); do
@@ -211,14 +218,14 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 	vcredist)
 		for a in 64 32; do
 			cp "$apps/vcredist$a.exe" . && chmod +x "vcredist$a.exe"
-			check "Visual C++ runtime installer $a-bit" "" "./vcredist$a.exe" /install /quiet /norestart
+			runtime "$a-bit" "./vcredist$a.exe"
 		done
 		;;
 	hidhide)
 		# a filter driver that hides game controllers from programs, seen with virtual ones
 		# it would download the runtime
 		cp "$apps"/{vcredist64,vigem,hidhide}.exe . && chmod +x vcredist64.exe vigem.exe hidhide.exe
-		check "Visual C++ runtime installer for HidHide" "" ./vcredist64.exe /install /quiet /norestart
+		runtime "for HidHide" ./vcredist64.exe
 		for i in vigem hidhide; do
 			check "$i installer" "" ./$i.exe /exenoui /qn
 		done
@@ -254,7 +261,8 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		check "WinFsp network drive disconnected" "deleted" "$top/build/tools/lsw" net use Y: /delete
 		"$top/build/tools/lsw" cmd /c copy "$bin\winfsp-x*.dll" winfsp-tests > /dev/null 2>&1 < /dev/null
 		for a in 64 32; do
-			check "WinFsp's own tests $a-bit" "COMPLETE" "./winfsp-tests/winfsp-tests-x${a/32/86}.exe"
+			# some of them expect a program to start within three seconds, which an emulated machine doesn't manage
+			check "WinFsp's own tests $a-bit" "COMPLETE" "./winfsp-tests/winfsp-tests-x${a/32/86}.exe" ${QEMU:+'-exec_*'}
 		done
 		"$top/build/tools/lsw" kill
 		;;

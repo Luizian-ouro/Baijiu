@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api propsys listgroup tasks files unixsock conpty firewall wfp callout connections wsk driver swdevice objsec registry wdf filter disks stdio toast hotkey commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout connections wsk driver swdevice objsec registry wdf filter disks stdio toast hotkey commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -182,6 +182,12 @@ for t in $tests; do
 		# waits for many programs to start and end
 		for a in 64 32; do
 			TIMEOUT=${TIMEOUT:-1500} check $t$a 0 "0 failures" "$bin/$t$a.exe"
+		done
+		;;
+	disks)
+		# thousands of files on every file system
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-3000} check $t$a 0 " 0 failures" "$bin/$t$a.exe"
 		done
 		;;
 	d2stroke)
