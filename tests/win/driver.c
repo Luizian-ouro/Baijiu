@@ -126,6 +126,49 @@ static void test_detected_device(void)
 	SetupDiDestroyDeviceInfoList(set);
 }
 
+static void test_read_write(void)
+{
+	static const DWORD sizes[] = { 8, 100, 0x1000, 0x12345, 412236 };
+	OVERLAPPED ov = { 0 };
+	ULONGLONG *buf;
+	DWORD i, j, n;
+	HANDLE event;
+	UCHAR *data;
+
+	event = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\" TESTDRV_EVENT);
+	CHECK(event != NULL, "%lu", GetLastError());
+	CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+	buf = VirtualAlloc(NULL, 0x100000, MEM_COMMIT, PAGE_READWRITE);
+	for (i = 0; i < ARRAYSIZE(sizes); i++) {
+		data = (UCHAR *)buf + i * 0x2108;
+		*(ULONGLONG *)data = (ULONG_PTR)data;
+		n = 0xdeadbeef;
+		CHECK(WriteFile(dev, data, sizes[i], &n, NULL), "%lu: %lu", sizes[i], GetLastError());
+		CHECK(n == sizes[i] - 8, "%lu: %lu", sizes[i], n);
+		CHECK(!WaitForSingleObject(event, 0));
+
+		memset(data, 0xaa, sizes[i] + 1);
+		ov.Offset = 5 * i;
+		n = 0xdeadbeef;
+		CHECK(ReadFile(dev, data, sizes[i], &n, &ov), "%lu: %lu", sizes[i], GetLastError());
+		CHECK(n == sizes[i] / 2, "%lu: %lu", sizes[i], n);
+		for (j = 0; j < sizes[i] / 2 && data[j] == (UCHAR)(5 * i + j); j++)
+			;
+		CHECK(j == sizes[i] / 2, "%lu: byte %lu is %#x", sizes[i], j, data[j]);
+		for (; j <= sizes[i] && data[j] == 0xaa; j++)
+			;
+		CHECK(j == sizes[i] + 1, "%lu: byte %lu is %#x", sizes[i], j, data[j]);
+		CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+	}
+	/* the driver says no */
+	n = 0xdeadbeef;
+	SetLastError(0);
+	CHECK(!WriteFile(dev, buf, 4, &n, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "%lu", GetLastError());
+	CHECK(!n, "%lu", n);
+	VirtualFree(buf, 0, MEM_RELEASE);
+	CloseHandle(event);
+}
+
 static void test_requests(void)
 {
 	struct buffers buffers;
@@ -1077,6 +1120,7 @@ int main(int argc, char **argv)
 		RUN(test_self);
 		RUN(test_detected_device);
 		RUN(test_requests);
+		RUN(test_read_write);
 		RUN(test_waiting);
 		RUN(test_permissions);
 		RUN(test_other_process);

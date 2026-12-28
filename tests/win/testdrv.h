@@ -29,6 +29,11 @@
 #define IOCTL_NOTHING		TESTDRV_CTL(21, METHOD_BUFFERED) /* succeeds if the driver gets no buffer */
 #define IOCTL_NOTHING_DIRECT	TESTDRV_CTL(22, METHOD_OUT_DIRECT) /* the same */
 
+/* The driver has asked for neither buffers nor MDLs, so it gets the addresses of the program.  What is
+ * written to it starts with the address, and all but these 8 bytes are said to be written.  Of what is
+ * read, the first half counts up from the position.  A write also sets this event, a read resets it. */
+#define TESTDRV_EVENT L"LswTestEvent"
+
 struct report {
 	ULONG checks, failures;
 	char text[4000];

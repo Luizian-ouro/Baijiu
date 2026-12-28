@@ -484,6 +484,10 @@ own network protocols had sent it, and what the driver receives goes to Linux. S
 Linux, and all programs use it. The interface has a carrier while the driver says that the medium is
 connected, and Linux ignores its routes otherwise.
 
+Some drivers want to know which multicast groups the computer has joined, because the program behind them asks (ZeroTier's
+does, to join them in its own network). Linux doesn't report changes of that list, but it announces them on the interface
+itself, with IGMP or MLD. So `ndis.sys` reads the list again whenever such a packet comes along.
+
 Making an interface takes a right that programs shouldn't have. `lsw-net` (`tools/lsw-net.c`) can be given it, a
 small program that only knows a few commands, for interfaces that it has made itself, and only
 for the process that has the file of the interface. The exception is `lsw-net capture`, which is about the packets of all

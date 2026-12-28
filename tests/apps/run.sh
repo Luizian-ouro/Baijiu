@@ -46,6 +46,12 @@ d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https:/
 fa33e25f9a46c61e4e0cd83362c51c3d2a45c6fe4091aad7507e240e40f1a520 scream.zip https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip
 673b0ecc23634d85213ba46e309bfb788ac83fcc14e4976773b324592401303a winbtrfs.zip https://github.com/maharmstone/btrfs/releases/download/v1.9/btrfs-1.9.zip
 3c127f8e70c6b056a0185850efb71b9c45d2ff493b7df6b7b648eb89ec84214d ext2fsd.exe https://github.com/bobranten/Ext4Fsd/releases/download/v0.71/Ext2Fsd-0.71-setup.exe
+4221486a0d36ef96ab1ed2a537747388655c4c2e470911646f4102d0b88fbdc6 zttap300.sys https://raw.githubusercontent.com/zerotier/ZeroTierOne/1.14.2/ext/bin/tap-windows-ndis6/x64/zttap300.sys
+c5f851ec236f8a304535c7b4dd063e841af6ce4d0bc17a73ef163e11ab04c442 zttap300.inf https://raw.githubusercontent.com/zerotier/ZeroTierOne/1.14.2/ext/bin/tap-windows-ndis6/x64/zttap300.inf
+38c0bbbca2e32509a32150990dbebf98be4ffe2c141a23e878cbeb6c7d483365 zttap300.cat https://raw.githubusercontent.com/zerotier/ZeroTierOne/1.14.2/ext/bin/tap-windows-ndis6/x64/zttap300.cat
+54e74a7906af47c2b07f0ea171973d6abb123549a1c66cf0cc6f24ec5e55a237 Neo6_x64_VPN.sys https://raw.githubusercontent.com/SoftEtherVPN/SoftEtherVPN/5.02.5187/src/bin/hamcore/DriverPackages/Neo6_Win10/x64/Neo6_x64_VPN.sys
+8f049a53bab3f1a16f118c91c15569cceef4b2955905c8f7c70f7952f9c175b8 Neo6_x64_VPN.inf https://raw.githubusercontent.com/SoftEtherVPN/SoftEtherVPN/5.02.5187/src/bin/hamcore/DriverPackages/Neo6_Win10/x64/Neo6_x64_VPN.inf
+162c56608532ef7c699520194fd2231550bab6d0a32c1bbb6866f22da8c45aed Neo6_x64_VPN.cat https://raw.githubusercontent.com/SoftEtherVPN/SoftEtherVPN/5.02.5187/src/bin/hamcore/DriverPackages/Neo6_Win10/x64/Neo6_x64_VPN.cat
 "
 
 if [ "$1" = fetch ]; then
@@ -118,7 +124,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap wintun wireguard com0com scream winbtrfs ext2fsd}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap vlan wintun wireguard com0com scream winbtrfs ext2fsd}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -312,6 +318,24 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		check "TAP adapter, again" ", 0 failures" "$top/build/win/tap64.exe"
 		check "TAP driver removal" "1 device(s) were removed" ./devcon.exe remove 'root\tap0901'
 		check "interface is gone" "" sh -c '! ls -d /sys/class/net/lsw*'
+		cd "$work"
+		;;
+	vlan)
+		# the drivers of ZeroTier and SoftEther VPN, for networks over the internet that behave like a local one
+		unpack tap
+		modprobe tun 2>/dev/null
+		cp -a "$apps"/zttap300.* "$apps"/Neo6_x64_VPN.* tap/dist.win10/amd64
+		cd tap/dist.win10/amd64 || exit 1
+		for d in 'ZeroTier zttap300.inf root\zttap300 zttap300' \
+			 'SoftEther Neo6_x64_VPN.inf NeoAdapter_VPN NeoAdapter_VPN'; do
+			set -- $d
+			check "$1 driver installation" "Drivers installed successfully" ./devcon.exe install "$2" "$3"
+			for a in 64 32; do
+				check "$1 adapter $a-bit" ", 0 failures" "$top/build/win/tap$a.exe" "$4"
+			done
+			check "$1 driver removal" "1 device(s) were removed" ./devcon.exe remove "$3"
+			check "interface is gone" "" sh -c '! ls -d /sys/class/net/lsw*'
+		done
 		cd "$work"
 		;;
 	wintun)

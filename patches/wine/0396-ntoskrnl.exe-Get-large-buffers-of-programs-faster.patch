@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 21:20:24 +0000
+Subject: [PATCH] ntoskrnl.exe: Get large buffers of programs faster.
+
+Ask only once for the properties of the memory, get several blocks at a time when
+a driver goes through a buffer, and let it write to the rest of a block after the
+first two pages.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntoskrnl.exe/user.c | 138 ++++++++++++++++++++++++---------------
+ 1 file changed, 87 insertions(+), 51 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/user.c b/dlls/ntoskrnl.exe/user.c
+index efa1a8d9..d974ac33 100644
+--- a/dlls/ntoskrnl.exe/user.c
++++ b/dlls/ntoskrnl.exe/user.c
+@@ -64,6 +64,7 @@ static int compare_user_block( const void *key, const struct wine_rb_entry *entr
+ 
+ static SRWLOCK user_space_lock = SRWLOCK_INIT;
+ static struct wine_rb_tree user_blocks = { compare_user_block };
++static MEMORY_BASIC_INFORMATION user_region;  /* the last one that was asked for, as this takes long */
+ 
+ static inline struct user_context *get_user_context(void)
+ {
+@@ -159,6 +160,7 @@ void flush_user_space(void)
+     struct user_context *ctx = get_user_context();
+ 
+     if (!ctx || !ctx->active) return;
++    user_region.RegionSize = 0;
+     while (user_blocks.root)
+         free_user_block( ctx, WINE_RB_ENTRY_VALUE( user_blocks.root, struct user_block, entry ));
+ }
+@@ -283,6 +285,58 @@ static BOOL save_twin( struct user_block *block, void *start, SIZE_T size )
+     return TRUE;
+ }
+ 
++static BOOL is_page_mapped( const char *addr )
++{
++    struct wine_rb_entry *entry = wine_rb_get( &user_blocks, (void *)((ULONG_PTR)addr & ~(BLOCK_SIZE - 1)) );
++    unsigned int page = ((ULONG_PTR)addr % BLOCK_SIZE) / USER_PAGE;
++
++    return entry && (WINE_RB_ENTRY_VALUE( entry, struct user_block, entry )->mapped & (1 << page));
++}
++
++/* get pages that aren't there yet: all or none */
++static BOOL get_user_pages( HANDLE process, char *start, SIZE_T size, BOOL writable, BOOL write )
++{
++    char *pos, *end = start + size, *next;
++    struct user_block *block;
++    unsigned int mask;
++    ULONG old_prot;
++    void *ptr;
++
++    for (pos = start; pos < end; pos = next)
++    {
++        if (!(block = get_user_block( pos ))) goto failed;
++        next = min( block->base + BLOCK_SIZE, end );
++        ptr = pos;
++        size = next - pos;
++        if (NtAllocateVirtualMemory( GetCurrentProcess(), &ptr, 0, &size, MEM_COMMIT, PAGE_READWRITE )) goto failed;
++    }
++    if (NtReadVirtualMemory( process, start, start, end - start, &size ) || size != end - start) goto failed;
++
++    for (pos = start; pos < end; pos = next)
++    {
++        block = get_user_block( pos );
++        next = min( block->base + BLOCK_SIZE, end );
++        ptr = pos;
++        size = next - pos;
++        mask = ((1 << (size / USER_PAGE)) - 1) << ((pos - block->base) / USER_PAGE);
++        block->mapped |= mask;
++        if (writable) block->writable |= mask;
++        if (write && save_twin( block, pos, size )) block->dirty |= mask;
++        else NtProtectVirtualMemory( GetCurrentProcess(), &ptr, &size, PAGE_READONLY, &old_prot );
++    }
++    return TRUE;
++
++failed:
++    for (end = pos, pos = start; pos < end; pos = next)
++    {
++        next = min( (char *)((ULONG_PTR)pos & ~(BLOCK_SIZE - 1)) + BLOCK_SIZE, end );
++        ptr = pos;
++        size = next - pos;
++        NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_DECOMMIT );
++    }
++    return FALSE;
++}
++
+ /***********************************************************************
+  *           handle_user_fault
+  *
+@@ -294,12 +348,12 @@ BOOL handle_user_fault( void *addr, BOOL write )
+     struct user_context *ctx = get_user_context();
+     MEMORY_BASIC_INFORMATION info;
+     struct user_block *block;
+-    unsigned int page, count, mask;
+-    void *start, *ptr;
+-    SIZE_T size, done = 0;
++    unsigned int page, count, clean;
++    char *start, *end;
++    BOOL writable;
+     HANDLE process;
+     ULONG old_prot;
+-    NTSTATUS status;
++    SIZE_T size;
+ 
+     if (!ctx || !ctx->armed || !is_user_address( addr )) return FALSE;
+     if (!(process = get_context_handle( ctx ))) return FALSE;
+@@ -316,17 +370,23 @@ BOOL handle_user_fault( void *addr, BOOL write )
+             page = ((char *)addr - block->base) / USER_PAGE;
+             if (block->mapped & (1 << page))
+             {
+-                if (!(block->writable & (1 << page)) || (block->dirty & (1 << page))) return FALSE;
+-                start = block->base + page * USER_PAGE;
+-                size = USER_PAGE;
+-                if (!save_twin( block, start, size )) return FALSE;
+-                block->dirty |= 1 << page;
+-                return !NtProtectVirtualMemory( GetCurrentProcess(), &start, &size, PAGE_READWRITE, &old_prot );
++                clean = block->mapped & block->writable & ~block->dirty;
++                if (!(clean & (1 << page))) return FALSE;
++                /* and the others behind it if the driver seems to write to all of them */
++                count = 1;
++                if (page && (block->dirty & (1 << (page - 1))))
++                    while (page + count < BLOCK_PAGES && (clean & (1 << (page + count)))) count++;
++                base = block->base + page * USER_PAGE;
++                size = count * USER_PAGE;
++                if (!save_twin( block, base, size )) return FALSE;
++                block->dirty |= ((1 << count) - 1) << page;
++                return !NtProtectVirtualMemory( GetCurrentProcess(), &base, &size, PAGE_READWRITE, &old_prot );
+             }
+         }
+     }
+ 
+-    if (NtQueryVirtualMemory( process, addr, MemoryBasicInformation, &info, sizeof(info), NULL )) return FALSE;
++    if (ctx->active && (char *)addr - (char *)user_region.BaseAddress < user_region.RegionSize) info = user_region;
++    else if (NtQueryVirtualMemory( process, addr, MemoryBasicInformation, &info, sizeof(info), NULL )) return FALSE;
+     if (info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD)) return FALSE;
+     if ((info.Protect & 0xff) == PAGE_NOACCESS) return FALSE;
+     if (write && !(info.Protect & write_prots)) return FALSE;
+@@ -337,51 +397,27 @@ BOOL handle_user_fault( void *addr, BOOL write )
+         AcquireSRWLockExclusive( &user_space_lock );
+         ctx->active = TRUE;
+     }
+-    if (!(block = get_user_block( addr ))) return FALSE;
+-    page = ((char *)addr - block->base) / USER_PAGE;
+-    start = block->base + page * USER_PAGE;
+-
+-    if (block->mapped & (1 << page)) return FALSE;
+-
+-    /* get what follows too, it is likely to be used next */
+-    for (count = 1; page + count < BLOCK_PAGES; count++)
+-    {
+-        if (block->mapped & (1 << (page + count))) break;
+-        if ((char *)start + count * USER_PAGE >= (char *)info.BaseAddress + info.RegionSize) break;
+-    }
+-    ptr = start;
+-    size = count * USER_PAGE;
+-    if (NtAllocateVirtualMemory( GetCurrentProcess(), &ptr, 0, &size, MEM_COMMIT, PAGE_READWRITE )) return FALSE;
+-    status = NtReadVirtualMemory( process, start, start, size, &done );
+-    if (status && count > 1)
++    user_region = info;
++    if (is_page_mapped( addr )) return FALSE;
++
++    /* get what follows too, it is likely to be used next, and more of it if that was right before */
++    start = (char *)((ULONG_PTR)addr & ~(USER_PAGE - 1));
++    end = (char *)((ULONG_PTR)addr & ~(BLOCK_SIZE - 1)) + BLOCK_SIZE;
++    if ((ULONG_PTR)start % BLOCK_SIZE == 0 && is_page_mapped( start - 1 )) end += 3 * BLOCK_SIZE;
++    if (end > (char *)info.BaseAddress + info.RegionSize) end = (char *)info.BaseAddress + info.RegionSize;
++    for (size = USER_PAGE; start + size < end && !is_page_mapped( start + size ); size += USER_PAGE) /* nothing */;
++
++    writable = !!(info.Protect & write_prots);
++    if (!get_user_pages( process, start, size, writable, write ))
+     {
+-        done = 0;
+-        status = NtReadVirtualMemory( process, start, start, USER_PAGE, &done );
+-    }
+-    if (status || done < USER_PAGE)
+-    {
+-        NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_DECOMMIT );
+-        return FALSE;
++        if (size == USER_PAGE || !get_user_pages( process, start, USER_PAGE, writable, write )) return FALSE;
++        size = USER_PAGE;
+     }
+-    if (done < size)
+-    {
+-        ptr = (char *)start + USER_PAGE;
+-        size -= USER_PAGE;
+-        NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_DECOMMIT );
+-        count = 1;
+-    }
+-    size = count * USER_PAGE;
+-    mask = ((1 << count) - 1) << page;
+-    TRACE( "%s %p, got %p-%p of process %Ix\n", write ? "write" : "read", addr, start,
+-           (char *)start + size, ctx->process->info.UniqueProcessId );
+-    block->mapped |= mask;
+-    if (info.Protect & write_prots) block->writable |= mask;
+-    if (write && save_twin( block, start, size )) block->dirty |= mask;
+-    else NtProtectVirtualMemory( GetCurrentProcess(), &start, &size, PAGE_READONLY, &old_prot );
++    TRACE( "%s %p, got %p-%p of process %Ix\n", write ? "write" : "read", addr, start, start + size,
++           ctx->process->info.UniqueProcessId );
+     return TRUE;
+ }
+ 
+-
+ /***********************************************************************
+  *           KeStackAttachProcess   (NTOSKRNL.EXE.@)
+  */
+-- 
+2.43.0
+

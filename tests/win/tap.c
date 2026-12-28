@@ -4,7 +4,9 @@
  * installed.  This program is what is at the other end of the adapter, as OpenVPN would be, and a
  * normal program that uses the network, too.
  *
- * With "keep" as an argument, it stays there as a network that answers.
+ * With "zttap300" as an argument, it's the adapter of ZeroTier, which has no DHCP server but tells
+ * which groups the computer has joined, and with "NeoAdapter_VPN" that of SoftEther VPN.  With "keep",
+ * it stays there as a network that answers.
  */
 #include "network.h"
 
@@ -15,6 +17,7 @@
 #define TAP_SET_MEDIA_STATUS	TAP_CODE(6)
 #define TAP_CONFIG_DHCP_MASQ	TAP_CODE(7)
 #define TAP_CONFIG_DHCP_OPTIONS	TAP_CODE(9)
+#define TAP_GET_MULTICAST	TAP_CODE(11)
 
 #define CLASS_KEY "System\\CurrentControlSet\\Control\\Class\\{4D36E972-E325-11CE-BFC1-08002BE10318}"
 
@@ -26,6 +29,20 @@
 static HANDLE tap;
 static GUID guid;
 static char guid_str[64];
+static const char *component = "tap0901";
+static BOOL has_dhcp = TRUE;
+
+/* SoftEther's driver reads and writes many packets at once, always in a buffer of this size */
+#define NEO_PACKETS 256
+struct neo_buffer {
+	UINT count;
+	struct {
+		UINT size;	/* behind the last one: whether there are more */
+		BYTE data[1600];
+	} packets[NEO_PACKETS + 1];
+	UINT unused;
+};
+static HANDLE neo_event;
 static NET_IFINDEX if_index;
 static LONG arp_count, echo_count, stop;
 
@@ -44,7 +61,7 @@ static BOOL find_adapter(void)
 		if (RegEnumKeyExA(class, i, name, &size, NULL, NULL, NULL, NULL))
 			break;
 		size = sizeof(id);
-		if (RegGetValueA(class, name, "ComponentId", RRF_RT_REG_SZ, NULL, id, &size) || !strstr(id, "tap0901"))
+		if (RegGetValueA(class, name, "ComponentId", RRF_RT_REG_SZ, NULL, id, &size) || !strstr(id, component))
 			continue;
 		size = sizeof(guid_str);
 		if (RegOpenKeyExA(class, name, 0, KEY_READ, &key))
@@ -70,11 +87,43 @@ static BOOL tap_ioctl(DWORD code, void *data, DWORD size)
 	return ret;
 }
 
+static BOOL neo_transfer(BOOL write, BYTE *data, DWORD *size)
+{
+	static struct neo_buffer *in, *out;
+	static UINT pos;
+	DWORD done;
+
+	if (!in) {
+		in = calloc(1, sizeof(*in));
+		out = calloc(1, sizeof(*out));
+	}
+	if (write) {
+		out->count = 1;
+		out->packets[0].size = *size;
+		memcpy(out->packets[0].data, data, *size);
+		return WriteFile(tap, out, sizeof(*out), &done, NULL);
+	}
+	if (pos >= in->count) {
+		if (!in->packets[NEO_PACKETS].size && WaitForSingleObject(neo_event, 100))
+			return FALSE;
+		pos = in->count = 0;
+		if (!ReadFile(tap, in, sizeof(*in), &done, NULL) || !in->count)
+			return FALSE;
+	}
+	*size = in->packets[pos].size;
+	memcpy(data, in->packets[pos++].data, *size);
+	return TRUE;
+}
+
 static BOOL tap_transfer(BOOL write, BYTE *data, DWORD *size)
 {
-	OVERLAPPED ovr = { .hEvent = CreateEventA(NULL, TRUE, FALSE, NULL) };
-	BOOL ret = write ? WriteFile(tap, data, *size, size, &ovr) : ReadFile(tap, data, *size, size, &ovr);
+	OVERLAPPED ovr = { 0 };
+	BOOL ret;
 
+	if (neo_event)
+		return neo_transfer(write, data, size);
+	ovr.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+	ret = write ? WriteFile(tap, data, *size, size, &ovr) : ReadFile(tap, data, *size, size, &ovr);
 	if (!ret && GetLastError() == ERROR_IO_PENDING)
 		ret = GetOverlappedResult(tap, &ovr, size, TRUE);
 	CloseHandle(ovr.hEvent);
@@ -217,6 +266,68 @@ static void test_dhcp(void)
 		      ((SOCKADDR_IN *)ptr->Dhcpv4Server.lpSockaddr)->sin_addr.s_addr == masq[2]);
 	}
 	free(list);
+}
+
+/* without DHCP, programs set the address */
+static void test_static_address(void)
+{
+	MIB_UNICASTIPADDRESS_ROW row;
+	ULONG on = 1, i;
+	BYTE mac[6];
+	DWORD ret;
+
+	if (!neo_event) {
+		CHECK(tap_ioctl(TAP_GET_MAC, mac, sizeof(mac)));
+		for (i = 0; i < 6 && !mac[i]; i++)
+			;
+		CHECK(i < 6 && !(mac[0] & 1));
+		CHECK(tap_ioctl(TAP_SET_MEDIA_STATUS, &on, sizeof(on)));
+	}
+	InitializeUnicastIpAddressEntry(&row);
+	row.InterfaceLuid = luid;
+	set_address(&row.Address, OWN);
+	row.OnLinkPrefixLength = 24;
+	row.DadState = IpDadStatePreferred;
+	ret = CreateUnicastIpAddressEntry(&row);
+	CHECK(!ret || ret == ERROR_OBJECT_ALREADY_EXISTS, "%lu", ret);
+	CHECK(get_address(OWN, 20000) == 24, "len %u", get_address(OWN, 0));
+}
+
+static BOOL has_group(const BYTE *group)
+{
+	BYTE list[128 * 6];
+	int i;
+
+	memset(list, 0xcc, sizeof(list));
+	CHECK(tap_ioctl(TAP_GET_MULTICAST, list, sizeof(list)));
+	for (i = 0; i < sizeof(list); i += 6)
+		if (!memcmp(list + i, group, 6))
+			return TRUE;
+	return FALSE;
+}
+
+static BOOL wait_group(const BYTE *group, BOOL there)
+{
+	double end = seconds() + 10;
+
+	while (has_group(group) != there && seconds() < end)
+		Sleep(20);
+	return has_group(group) == there;
+}
+
+static void test_groups(void)
+{
+	static const BYTE all[6] = { 1, 0, 0x5e, 0, 0, 1 }, group[6] = { 1, 0, 0x5e, 0x57, 8, 9 };
+	struct ip_mreq req = { .imr_multiaddr.s_addr = inet_addr("239.215.8.9"), .imr_interface.s_addr = inet_addr(OWN) };
+	SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+
+	CHECK(!has_group(group));
+	CHECK(!setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, (char *)&req, sizeof(req)), "%d", WSAGetLastError());
+	CHECK(wait_group(group, TRUE));
+	CHECK(has_group(all));
+	CHECK(!setsockopt(s, IPPROTO_IP, IP_DROP_MEMBERSHIP, (char *)&req, sizeof(req)));
+	CHECK(wait_group(group, FALSE));
+	closesocket(s);
 }
 
 static void test_traffic(void)
@@ -579,6 +690,10 @@ static void test_commands(void)
 	CHECK(strstr(out, "LSW test") != NULL, "%s", out);
 	RUN_OK("netsh interface set interface name=\"LSW test\" newname=\"%s\"", name);
 
+	if (!has_dhcp) {
+		RUN_OK("netsh interface ip delete address \"%s\" 10.213.7.5", name);
+		return;
+	}
 	RUN_OK("netsh interface ip set address \"%s\" dhcp", name);
 	CHECK(get_address(OWN, 20000) == 24);
 	CHECK(!get_address("10.213.7.5", 0));
@@ -614,25 +729,50 @@ int main(int argc, char **argv)
 	HANDLE thread;
 	ULONG version[3];
 
+	if (argc > 1 && strcmp(argv[1], "keep")) {
+		component = argv[1];
+		has_dhcp = FALSE;
+		argc--;
+		argv++;
+	}
 	WSAStartup(0x202, &data);
 	changed = CreateEventA(NULL, FALSE, FALSE, NULL);
 	if (!find_adapter()) {
 		printf("no TAP adapter\n");
 		return 77;
 	}
-	sprintf(path, "\\\\.\\Global\\%s.tap", guid_str);
-	tap = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-			  FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, NULL);
+	if (strstr(component, "NeoAdapter")) {
+		strcpy(path, "\\\\.\\NEO_NEOADAPTER_VPN_DEVICE");
+		tap = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+				  OPEN_EXISTING, 0, NULL);
+		neo_event = OpenEventA(SYNCHRONIZE, FALSE, "Global\\NEO_EVENT_NEOADAPTER_VPN");
+		CHECK(neo_event != NULL);
+	} else {
+		sprintf(path, "\\\\.\\Global\\%s.tap", guid_str);
+		tap = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+				  FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, NULL);
+	}
 	CHECK(tap != INVALID_HANDLE_VALUE, "%s", path);
 	if (tap == INVALID_HANDLE_VALUE)
 		return finish("tap");
-	CHECK(tap_ioctl(TAP_GET_VERSION, version, sizeof(version)));
-	printf("driver %lu.%lu, %s\n", version[0], version[1], guid_str);
+	if (neo_event) {
+		printf("driver for SoftEther, %s\n", guid_str);
+	} else {
+		CHECK(tap_ioctl(TAP_GET_VERSION, version, sizeof(version)));
+		printf("driver %lu.%lu, %s\n", version[0], version[1], guid_str);
+	}
 	CHECK(!ConvertInterfaceGuidToLuid(&guid, &luid));
 	CHECK(!ConvertInterfaceLuidToIndex(&luid, &if_index));
 
 	thread = CreateThread(NULL, 0, network_thread, NULL, 0, NULL);
-	RUN(test_dhcp);
+	if (has_dhcp) {
+		RUN(test_dhcp);
+	} else {
+		RUN(test_static_address);
+		if (!neo_event) {
+			RUN(test_groups);
+		}
+	}
 	RUN(test_traffic);
 	if (argc > 1 && !strcmp(argv[1], "keep"))
 		WaitForSingleObject(thread, INFINITE);
@@ -640,9 +780,11 @@ int main(int argc, char **argv)
 	RUN(test_route);
 	RUN(test_interface);
 	RUN(test_neighbour);
-	RUN(test_release);
+	if (has_dhcp)
+		RUN(test_release);
 	RUN(test_commands);
-	RUN(test_disconnect);
+	if (has_dhcp)
+		RUN(test_disconnect);
 	stop = 1;
 	CancelIoEx(tap, NULL);
 	CloseHandle(tap);

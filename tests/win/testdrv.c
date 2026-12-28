@@ -1624,6 +1624,56 @@ static NTSTATUS NTAPI open_close(DEVICE_OBJECT *dev, IRP *irp)
 	return STATUS_SUCCESS;
 }
 
+static HANDLE named_handle;
+static KEVENT *named_event;
+
+static NTSTATUS NTAPI read_write(DEVICE_OBJECT *dev, IRP *irp)
+{
+	IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+	ULONG i, size = stack->Parameters.Read.Length;
+	NTSTATUS status = STATUS_INVALID_PARAMETER;
+	UCHAR *buf = irp->UserBuffer;
+	MDL *mdl;
+
+	irp->IoStatus.Information = 0;
+	if (irp->AssociatedIrp.SystemBuffer || irp->MdlAddress || size < sizeof(ULONGLONG))
+		goto done;
+	if (stack->MajorFunction == IRP_MJ_WRITE) {
+		KeSetEvent(named_event, IO_NO_INCREMENT, FALSE);
+		if (*(ULONGLONG *)buf != (ULONG_PTR)buf)
+			goto done;
+		size -= sizeof(ULONGLONG);
+	} else {
+		KeClearEvent(named_event);
+		mdl = IoAllocateMdl(buf, size, FALSE, FALSE, NULL);
+		MmProbeAndLockPages(mdl, UserMode, IoWriteAccess);
+		size /= 2;
+		for (i = 0; i < size; i++)
+			buf[i] = (UCHAR)(stack->Parameters.Read.ByteOffset.LowPart + i);
+		MmUnlockPages(mdl);
+		IoFreeMdl(mdl);
+	}
+	irp->IoStatus.Information = size;
+	status = STATUS_SUCCESS;
+done:
+	irp->IoStatus.Status = status;
+	IoCompleteRequest(irp, IO_NO_INCREMENT);
+	return status;
+}
+
+static BOOLEAN create_named_event(void)
+{
+	UNICODE_STRING name;
+
+	RtlInitUnicodeString(&name, L"\\BaseNamedObjects\\" TESTDRV_EVENT);
+	named_event = IoCreateNotificationEvent(&name, &named_handle);
+	if (!named_event)
+		return FALSE;
+	/* it stays the event with that name */
+	KeInitializeEvent(named_event, NotificationEvent, FALSE);
+	return TRUE;
+}
+
 /* a driver that takes its time and doesn't expect to be started twice */
 static void NTAPI twin_unload(DRIVER_OBJECT *driver)
 {
@@ -1649,6 +1699,7 @@ static void NTAPI unload(DRIVER_OBJECT *driver)
 	forget_detected();
 	IoDeleteSymbolicLink(&link_name);
 	IoDeleteDevice(device);
+	ZwClose(named_handle);
 	ExFreePoolWithTag(events, TAG);
 }
 
@@ -1682,10 +1733,16 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
 	if (status)
 		return status;
 	status = IoCreateSymbolicLink(&link_name, &device_name);
+	if (!status && !create_named_event()) {
+		IoDeleteSymbolicLink(&link_name);
+		status = STATUS_UNSUCCESSFUL;
+	}
 	if (status) {
 		IoDeleteDevice(device);
 		return status;
 	}
+	driver->MajorFunction[IRP_MJ_READ] = read_write;
+	driver->MajorFunction[IRP_MJ_WRITE] = read_write;
 	driver->MajorFunction[IRP_MJ_CREATE] = open_close;
 	driver->MajorFunction[IRP_MJ_CLOSE] = open_close;
 	driver->MajorFunction[IRP_MJ_CLEANUP] = open_close;
