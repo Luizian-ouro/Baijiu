@@ -353,9 +353,11 @@ is no Unix file behind such a handle, and nothing in `ntdll` tries to find one.
   driver's data; what programs change there is written to the driver when they flush or unmap it. The
   cache manager's copy functions (`CcCopyRead()` and so on) use the same memory, so that mapped and
   read data agree. All sections of a file share it, and the driver's locks and callbacks are used in
-  the order that Windows defines.
+  the order that Windows defines. Drivers can also map and pin parts of a file, which those for disks
+  do with their metadata: they get views of 256 KB of the same memory, and a thread writes what they
+  have changed a second later, or when they flush it.
 * **The run-time library for file systems** (`FsRtl...`): locks, oplocks, notifications, names with
-  wildcards, and the rest that isn't meant for disks.
+  wildcards, lists of the parts of a file on the disk, the names of files that were just replaced.
 * **Shares.** `\Device\Mup` asks the registered network redirectors which of them knows a server and
   a share, and remembers the answer with the file. A share in the directory `dosdevices/unc` of the
   prefix comes first.
@@ -368,7 +370,10 @@ keeps a list of the directories on which volumes are mounted. The network provid
 file systems (`mpr.dll`) connect drives to shares, which is what `net use` does.
 
 All file system drivers of one kind, 64-bit or 32-bit, share a process, because they share
-`\Device\Mup`.
+`\Device\Mup`. Those for real disks need the devices of the disks instead. The service manager
+recognises them by the functions that they import (nobody else asks whether the disk in a drive has
+changed), and puts them into the process of the device drivers. Drivers that don't belong to a device
+come there too as long as such a file system is installed, because some of them make disks.
 
 #### Disks (`diskfs.sys`)
 
@@ -406,8 +411,6 @@ What differs from Windows, for all file systems:
 * All of a file is read when it is mapped for the first time, not page by page.
 * Programs notice changes to a mapped file that another computer makes only when the driver purges the
   cache.
-* Pinning data in the cache, which file systems for disks do with their metadata, is missing. Other
-  drivers for file systems on disks need it; `diskfs.sys` doesn't use it.
 * Shares can only come from the 64-bit or the 32-bit drivers, not from both at the same time.
 
 ### Registry callbacks (`CmRegisterCallbackEx()`)

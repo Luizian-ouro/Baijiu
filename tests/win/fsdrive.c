@@ -15,6 +15,7 @@ static WCHAR root[MAX_PATH];     /* with a backslash at the end */
 static WCHAR base[MAX_PATH];     /* our directory there */
 static WCHAR self[MAX_PATH];
 static BOOL case_sensitive;       /* some file systems are */
+static BOOL is_fat;
 static BOOL dokan;                /* that driver does a few things differently */
 
 static const WCHAR *path(const WCHAR *name)
@@ -86,6 +87,7 @@ static void test_volume(void)
 	label[0] = fs[0] = 0;
 	CHECK(GetVolumeInformationW(root, label, MAX_PATH, &serial, &max_len, &flags, fs, MAX_PATH));
 	CHECK(fs[0], "no file system name");
+	is_fat = !wcsncmp(fs, L"FAT", 3);
 	CHECK(max_len >= 255, "%lu", max_len);
 	CHECK((flags & FILE_CASE_PRESERVED_NAMES) || dokan, "flags %#lx", flags);
 	printf("     %ls: label \"%ls\", file system %ls, serial %08lx, flags %#lx\n", root, label, fs, serial, flags);
@@ -415,6 +417,17 @@ static BOOL get_share_path(const WCHAR *name, WCHAR *share)
 	return TRUE;
 }
 
+/* FAT rounds times: two seconds for the last change, a day for the last access */
+static BOOL same_time(const FILETIME *time, const FILETIME *expected, ULONGLONG granularity)
+{
+	LONGLONG diff = ((LONGLONG)time->dwHighDateTime << 32 | time->dwLowDateTime) -
+			((LONGLONG)expected->dwHighDateTime << 32 | expected->dwLowDateTime);
+
+	if (diff && is_fat)
+		return diff > -(LONGLONG)(granularity * 10000000) && diff < (LONGLONG)(granularity * 10000000);
+	return !diff;
+}
+
 static void test_attributes(void)
 {
 	WCHAR mount[MAX_PATH];
@@ -455,10 +468,10 @@ static void test_attributes(void)
 	SystemTimeToFileTime(&st, &accessed);
 	CHECK(SetFileTime(file, &created, &accessed, &written));
 	CHECK(GetFileTime(file, &back[0], &back[1], &back[2]));
-	CHECK(!CompareFileTime(&back[1], &accessed) && !CompareFileTime(&back[2], &written));
+	CHECK(same_time(&back[1], &accessed, 24 * 60 * 60) && same_time(&back[2], &written, 2));
 	CHECK(GetFileInformationByHandle(file, &by_handle));
 	CHECK(by_handle.nFileSizeLow == 5 && by_handle.nNumberOfLinks == 1);
-	CHECK(!CompareFileTime(&by_handle.ftLastWriteTime, &written));
+	CHECK(same_time(&by_handle.ftLastWriteTime, &written, 2));
 	CHECK(GetFileType(file) == FILE_TYPE_DISK, "%lu", GetFileType(file));
 
 	second = open_file(L"attributes.txt", 0, OPEN_EXISTING, 0);

@@ -1,0 +1,3867 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 19:01:50 +0000
+Subject: [PATCH] ntoskrnl.exe: Add what file systems for disks need.
+
+Lists of the runs of a file (FsRtl...Mcb), the tunnel cache for names of files
+that are replaced, and names in the OEM code page.
+
+The cache manager can map and pin data. A file system uses that for its
+metadata, through stream file objects, which can be made now. Changes are
+written by a thread that starts a second later, or when somebody asks for it.
+
+Volumes: every open file has a reference to the parameter block, which goes
+before the driver gets the close request, and a block that was replaced stays
+until the driver frees it. Drivers can ask for a volume to be verified, send
+the events for programs that watch volumes, split a request with associated
+ones, and are told when the system goes down.
+
+Devices have a security descriptor, and a file object for a volume has the
+access that was granted, both of which drivers check before they lock a volume.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntoskrnl.exe/Makefile.in        |    2 +
+ dlls/ntoskrnl.exe/cache.c            | 1004 ++++++++++++++++++++++++--
+ dlls/ntoskrnl.exe/file.c             |  170 ++++-
+ dlls/ntoskrnl.exe/fsrtl.c            |    5 +-
+ dlls/ntoskrnl.exe/io.c               |  254 +++++++
+ dlls/ntoskrnl.exe/mcb.c              |  589 +++++++++++++++
+ dlls/ntoskrnl.exe/misc.c             |    8 -
+ dlls/ntoskrnl.exe/ntoskrnl.c         |   50 +-
+ dlls/ntoskrnl.exe/ntoskrnl.exe.spec  |  142 ++--
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |   16 +
+ dlls/ntoskrnl.exe/section.c          |    4 +-
+ dlls/ntoskrnl.exe/security.c         |   30 +
+ dlls/ntoskrnl.exe/tunnel.c           |  219 ++++++
+ dlls/ntoskrnl.exe/volume.c           |  300 +++++++-
+ include/ddk/ntifs.h                  |  125 +++-
+ 15 files changed, 2730 insertions(+), 188 deletions(-)
+ create mode 100644 dlls/ntoskrnl.exe/mcb.c
+ create mode 100644 dlls/ntoskrnl.exe/tunnel.c
+
+diff --git a/dlls/ntoskrnl.exe/Makefile.in b/dlls/ntoskrnl.exe/Makefile.in
+index e2a2c49d..b87d8ac2 100644
+--- a/dlls/ntoskrnl.exe/Makefile.in
++++ b/dlls/ntoskrnl.exe/Makefile.in
+@@ -15,6 +15,7 @@ SOURCES = \
+ 	instr.c \
+ 	io.c \
+ 	irql.c \
++	mcb.c \
+ 	memory.c \
+ 	misc.c \
+ 	mup.c \
+@@ -29,5 +30,6 @@ SOURCES = \
+ 	section.c \
+ 	security.c \
+ 	sync.c \
++	tunnel.c \
+ 	user.c \
+ 	volume.c
+diff --git a/dlls/ntoskrnl.exe/cache.c b/dlls/ntoskrnl.exe/cache.c
+index d85d0e0c..c5810a07 100644
+--- a/dlls/ntoskrnl.exe/cache.c
++++ b/dlls/ntoskrnl.exe/cache.c
+@@ -22,15 +22,19 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(cache);
+ 
+ /*
+- * This keeps what has been read from the files of a file system driver.  Everything that is written
+- * goes to the driver at once.  So there is never something that has to be written later, and all of
+- * this can be thrown away at any time.  While a program has a view of a file, see section.c.
++ * This keeps what has been read from the files of a file system driver.  Everything that is written with
++ * CcCopyWrite and the like goes to the driver at once.  While a program has a view of a file, see section.c.
++ *
++ * Drivers may also get the address of a part of the cache and change it there, which file systems do with
++ * the data that describes the volume.  These changes are written a moment later by a thread of ours.  All
++ * the rest can be thrown away at any time.
+  */
+ 
+ #define CHUNK_SHIFT  16
+-#define CHUNK_SIZE   (1 << CHUNK_SHIFT)
+-#define CHUNK_PAGES  (CHUNK_SIZE / PAGE_SIZE)
++#define VIEW_SHIFT   18     /* for files that drivers map: VACB_MAPPING_GRANULARITY, they know this size */
++#define BLOCK_SIZE   0x10000  /* drivers never get larger requests from us */
+ #define MAX_CHUNKS   1024   /* for all files together */
++#define MAX_PAGES    16384
+ 
+ /* what SharedCacheMap points to; drivers know where the file size is */
+ struct shared_map
+@@ -41,6 +45,18 @@ struct shared_map
+     LARGE_INTEGER             file_size;
+     LONG                      refs;
+     BOOL                      closed;
++    BOOL                      unused;     /* closed by everybody, but there is something to write */
++    LARGE_INTEGER             valid_size;
++    unsigned int              shift;      /* size of the chunks */
++    unsigned int              pins;       /* parts that drivers have the address of */
++    unsigned int              dirty;      /* pages that must be written */
++    unsigned int              failures;
++    unsigned int              pass;       /* of the lazy writer */
++    struct list               entry;      /* in map_list */
++    CACHE_MANAGER_CALLBACKS   callbacks;
++    void                     *context;    /* for them */
++    PFLUSH_TO_LSN             flush_to_lsn;
++    void                     *log_handle;
+     FILE_OBJECT              *file;       /* for our requests */
+     SECTION_OBJECT_POINTERS  *pointers;
+     struct wine_rb_tree       chunks;
+@@ -68,12 +84,62 @@ struct chunk
+     ULONGLONG            index;
+     LONG                 refs;
+     BOOL                 busy;    /* somebody reads or writes a part of the file */
+-    ULONG                valid;   /* mask of the pages that are there */
++    ULONG64              valid;   /* mask of the pages that are there */
++    ULONG64              dirty;   /* and of those that must be written */
++    LARGE_INTEGER        oldest_lsn, newest_lsn;  /* of the changes in them */
++    struct list          bcbs;    /* parts that drivers may change */
+     char                *data;
+ };
+ 
++/* A driver may change a part of a file.  Mapped parts have no such object: the lowest bit of
++ * the pointer that the driver gets shows that it belongs to a chunk. */
++struct bcb
++{
++    PUBLIC_BCB    header;
++    struct list   entry;
++    struct chunk *chunk;
++    LONG          refs;
++    ERESOURCE     resource;
++};
++
+ static struct list lru_list = LIST_INIT( lru_list );
+-static unsigned int chunk_count;
++static struct list map_list = LIST_INIT( map_list );
++static unsigned int chunk_count, page_count;
++
++static CONDITION_VARIABLE writer_cv = CONDITION_VARIABLE_INIT;
++static BOOL writer_running;
++
++static inline ULONG get_chunk_size( const struct shared_map *map )
++{
++    return 1u << map->shift;
++}
++
++/* the part of a request that belongs to one chunk */
++static inline ULONG get_block_size( LONGLONG offset, ULONG length )
++{
++    return min( length, BLOCK_SIZE - (offset & (BLOCK_SIZE - 1)) );
++}
++
++static unsigned int count_pages( ULONG64 mask )
++{
++    unsigned int count = 0;
++
++    for (; mask; mask &= mask - 1) count++;
++    return count;
++}
++
++static void set_valid_pages( struct chunk *chunk, ULONG64 mask )
++{
++    page_count += count_pages( mask ) - count_pages( chunk->valid );
++    chunk->valid = mask;
++}
++
++static void set_dirty_pages( struct chunk *chunk, ULONG64 mask )
++{
++    if (chunk->map) chunk->map->dirty += count_pages( mask ) - count_pages( chunk->dirty );
++    chunk->dirty = mask;
++    if (!mask) chunk->oldest_lsn.QuadPart = chunk->newest_lsn.QuadPart = 0;
++}
+ 
+ static int compare_chunk( const void *key, const struct wine_rb_entry *entry )
+ {
+@@ -85,6 +151,7 @@ static int compare_chunk( const void *key, const struct wine_rb_entry *entry )
+ 
+ static void free_chunk( struct chunk *chunk )
+ {
++    set_valid_pages( chunk, 0 );
+     free_request_buffer( chunk->data );
+     HeapFree( GetProcessHeap(), 0, chunk );
+     chunk_count--;
+@@ -93,6 +160,7 @@ static void free_chunk( struct chunk *chunk )
+ /* make sure that nobody finds it any more */
+ static void detach_chunk( struct chunk *chunk )
+ {
++    set_dirty_pages( chunk, 0 );
+     wine_rb_remove( &chunk->map->chunks, &chunk->entry );
+     list_remove( &chunk->lru );
+     chunk->map = NULL;
+@@ -116,12 +184,12 @@ static struct chunk *grab_chunk( struct shared_map *map, ULONGLONG index, BOOL c
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( chunk, next, &lru_list, struct chunk, lru )
+     {
+-        if (chunk_count < MAX_CHUNKS) break;
+-        if (!chunk->refs) detach_chunk( chunk );
++        if (chunk_count < MAX_CHUNKS && page_count < MAX_PAGES) break;
++        if (!chunk->refs && !chunk->dirty) detach_chunk( chunk );
+     }
+ 
+     if (!(chunk = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*chunk) ))) return NULL;
+-    if (!(chunk->data = alloc_request_buffer( CHUNK_SIZE )))
++    if (!(chunk->data = alloc_request_buffer( get_chunk_size( map ) )))
+     {
+         HeapFree( GetProcessHeap(), 0, chunk );
+         return NULL;
+@@ -129,6 +197,7 @@ static struct chunk *grab_chunk( struct shared_map *map, ULONGLONG index, BOOL c
+     chunk->map   = map;
+     chunk->index = index;
+     chunk->refs  = 1;
++    list_init( &chunk->bcbs );
+     wine_rb_put( &map->chunks, &index, &chunk->entry );
+     list_add_tail( &lru_list, &chunk->lru );
+     chunk_count++;
+@@ -157,9 +226,12 @@ static void end_busy( struct chunk *chunk )
+     WakeAllConditionVariable( &cache_cv );
+ }
+ 
+-static ULONG get_page_mask( ULONG start, ULONG end )
++static ULONG64 get_page_mask( ULONG start, ULONG end )
+ {
+-    return ((1u << ((end + PAGE_SIZE - 1) >> PAGE_SHIFT)) - 1) & ~((1u << (start >> PAGE_SHIFT)) - 1);
++    ULONG first = start >> PAGE_SHIFT, last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
++
++    if (first >= last) return 0;
++    return (~(ULONG64)0 >> (64 - (last - first))) << first;
+ }
+ 
+ /* the driver gets requests like those that Windows makes for memory that is mapped to files */
+@@ -214,23 +286,23 @@ NTSTATUS paging_request( FILE_OBJECT *file, UCHAR major, char *data, LONGLONG of
+ }
+ 
+ /* Get all these pages from the file. The chunk is busy, and the lock is not held while we wait. */
+-static NTSTATUS load_pages( struct shared_map *map, struct chunk *chunk, ULONG mask )
++static NTSTATUS load_pages( struct shared_map *map, struct chunk *chunk, ULONG64 mask )
+ {
+-    LONGLONG base = chunk->index << CHUNK_SHIFT;
+-    ULONG start, end, done;
++    ULONG start, end, done, count = get_chunk_size( map ) >> PAGE_SHIFT;
++    LONGLONG base = chunk->index << map->shift;
+     NTSTATUS status;
+ 
+-    for (start = 0; start < CHUNK_PAGES; start = end)
++    for (start = 0; start < count; start = end)
+     {
+         end = start + 1;
+-        if (!(mask & ~chunk->valid & (1u << start))) continue;
++        if (!(mask & ~chunk->valid & ((ULONG64)1 << start))) continue;
+         if (base + start * PAGE_SIZE >= map->file_size.QuadPart)
+         {
+             memset( chunk->data + start * PAGE_SIZE, 0, PAGE_SIZE );
+-            chunk->valid |= 1u << start;
++            set_valid_pages( chunk, chunk->valid | (ULONG64)1 << start );
+             continue;
+         }
+-        while (end < CHUNK_PAGES && (mask & ~chunk->valid & (1u << end)) &&
++        while (end < count && end - start < BLOCK_SIZE / PAGE_SIZE && (mask & ~chunk->valid & ((ULONG64)1 << end)) &&
+                base + end * PAGE_SIZE < map->file_size.QuadPart) end++;
+ 
+         LeaveCriticalSection( &cache_cs );
+@@ -246,7 +318,7 @@ static NTSTATUS load_pages( struct shared_map *map, struct chunk *chunk, ULONG m
+         EnterCriticalSection( &cache_cs );
+ 
+         if (NT_ERROR( status )) return status;
+-        chunk->valid |= get_page_mask( start * PAGE_SIZE, end * PAGE_SIZE );
++        set_valid_pages( chunk, chunk->valid | get_page_mask( start * PAGE_SIZE, end * PAGE_SIZE ));
+     }
+     return STATUS_SUCCESS;
+ }
+@@ -278,12 +350,27 @@ static struct shared_map *grab_map( const SECTION_OBJECT_POINTERS *pointers )
+     return map;
+ }
+ 
++/* no file uses it any more; the lock is held, and the caller has to release the map */
++static void close_map( struct shared_map *map )
++{
++    map->closed = TRUE;
++    map->unused = FALSE;
++    list_remove( &map->entry );
++    map->pointers->SharedCacheMap = NULL;
++    update_section_pointers( map->pointers );
++}
++
+ static void release_map( struct shared_map *map )
+ {
+     CACHE_UNINITIALIZE_EVENT *event, *next;
+     BOOL last;
+ 
+     EnterCriticalSection( &cache_cs );
++    if (map->unused && !map->dirty && !map->pins)  /* nobody has to wait for anything any more */
++    {
++        close_map( map );
++        map->refs--;
++    }
+     if ((last = !--map->refs))
+         while (map->chunks.root) detach_chunk( WINE_RB_ENTRY_VALUE( map->chunks.root, struct chunk, entry ));
+     LeaveCriticalSection( &cache_cs );
+@@ -299,14 +386,6 @@ static void release_map( struct shared_map *map )
+     HeapFree( GetProcessHeap(), 0, map );
+ }
+ 
+-/* no file uses it any more; the lock is held, and the caller has to release the map */
+-static void close_map( struct shared_map *map )
+-{
+-    map->closed = TRUE;
+-    map->pointers->SharedCacheMap = NULL;
+-    update_section_pointers( map->pointers );
+-}
+-
+ static void close_private_map( struct shared_map *map, struct private_map *private )
+ {
+     private->file->PrivateCacheMap = NULL;
+@@ -315,20 +394,46 @@ static void close_private_map( struct shared_map *map, struct private_map *priva
+     map->open_count--;
+ }
+ 
++/* the pages that a driver may be changing at the moment */
++static ULONG64 get_pinned_pages( const struct shared_map *map, const struct chunk *chunk, const struct bcb *except )
++{
++    const struct bcb *bcb;
++    ULONG64 mask = 0;
++    ULONG pos;
++
++    LIST_FOR_EACH_ENTRY( bcb, &chunk->bcbs, const struct bcb, entry )
++    {
++        if (bcb == except && bcb->refs == 1) continue;
++        pos = bcb->header.MappedFileOffset.QuadPart & (get_chunk_size( map ) - 1);
++        mask |= get_page_mask( pos, pos + bcb->header.MappedLength );
++    }
++    return mask;
++}
++
++/* get the pages of a chunk that are in a part of the file */
++static ULONG64 get_range_mask( const struct shared_map *map, const struct chunk *chunk, LONGLONG start, LONGLONG end )
++{
++    LONGLONG pos = chunk->index << map->shift;
++    ULONG size = get_chunk_size( map ), from, to;
++
++    if (pos >= end || pos + size <= start) return 0;
++    from = max( start - pos, 0 );
++    to = min( end - pos, size );
++    return get_page_mask( from & ~(PAGE_SIZE - 1), to );
++}
++
+ /* forget a part of a file */
+ static void purge_range( struct shared_map *map, LONGLONG start, LONGLONG end )
+ {
+     struct chunk *chunk;
++    ULONG64 mask;
+ 
+     WINE_RB_FOR_EACH_ENTRY( chunk, &map->chunks, struct chunk, entry )
+     {
+-        LONGLONG pos = chunk->index << CHUNK_SHIFT;
+-        ULONG from, to;
+-
+-        if (pos >= end || pos + CHUNK_SIZE <= start) continue;
+-        from = max( start - pos, 0 );
+-        to = min( end - pos, CHUNK_SIZE );
+-        chunk->valid &= ~get_page_mask( from & ~(PAGE_SIZE - 1), to );
++        if (!(mask = get_range_mask( map, chunk, start, end ))) continue;
++        mask &= ~get_pinned_pages( map, chunk, NULL );
++        set_dirty_pages( chunk, chunk->dirty & ~mask );
++        set_valid_pages( chunk, chunk->valid & ~mask );
+     }
+ }
+ 
+@@ -341,6 +446,204 @@ void purge_cache_range( const SECTION_OBJECT_POINTERS *pointers, LONGLONG start,
+     LeaveCriticalSection( &cache_cs );
+ }
+ 
++/* Write the pages of a chunk that a driver has changed.  The lazy writer leaves out those that may be
++ * changed right now.  The lock is held, but not all the time. */
++static NTSTATUS write_dirty_chunk( struct shared_map *map, struct chunk *chunk, LONGLONG from, LONGLONG to,
++                                   const struct bcb *except, BOOL lazy )
++{
++    ULONG start, end, count = get_chunk_size( map ) >> PAGE_SHIFT, done;
++    LONGLONG base = chunk->index << map->shift, rest;
++    ULONG64 mask, pinned, part;
++    NTSTATUS status, ret = STATUS_SUCCESS;
++    LARGE_INTEGER lsn;
++
++    begin_busy( chunk );
++    mask = chunk->dirty & get_range_mask( map, chunk, from, to );
++    pinned = get_pinned_pages( map, chunk, except );
++    if (lazy) mask &= ~pinned;
++    lsn = chunk->newest_lsn;
++    set_dirty_pages( chunk, chunk->dirty & ~(mask & ~pinned) );
++
++    if (mask && lsn.QuadPart && map->flush_to_lsn)
++    {
++        LeaveCriticalSection( &cache_cs );
++        map->flush_to_lsn( map->log_handle, lsn );
++        EnterCriticalSection( &cache_cs );
++    }
++
++    for (start = 0; start < count; start = end)
++    {
++        end = start + 1;
++        if (!(mask & ((ULONG64)1 << start))) continue;
++        rest = map->file_size.QuadPart - base - start * PAGE_SIZE;
++        if (rest <= 0) break;
++        while (end < count && end - start < BLOCK_SIZE / PAGE_SIZE && (mask & ((ULONG64)1 << end)) &&
++               (end - start) * PAGE_SIZE < rest) end++;
++
++        LeaveCriticalSection( &cache_cs );
++        status = paging_request( map->file, IRP_MJ_WRITE, chunk->data + start * PAGE_SIZE, base + start * PAGE_SIZE,
++                                 (end - start) * PAGE_SIZE, &done );
++        EnterCriticalSection( &cache_cs );
++        if (!NT_ERROR( status )) continue;
++
++        ret = status;
++        part = get_page_mask( start * PAGE_SIZE, end * PAGE_SIZE );
++        if (!chunk->map) break;
++        if (lazy && ++map->failures > 10)
++        {
++            ERR( "changes of file %p at %s are lost, status %#lx\n", map->file,
++                 wine_dbgstr_longlong( base + start * PAGE_SIZE ), status );
++            continue;
++        }
++        set_dirty_pages( chunk, chunk->dirty | part );
++        if (chunk->newest_lsn.QuadPart < lsn.QuadPart) chunk->newest_lsn = lsn;
++        if (!chunk->oldest_lsn.QuadPart) chunk->oldest_lsn = lsn;
++    }
++    if (mask && !ret) map->failures = 0;
++    end_busy( chunk );
++    return ret;
++}
++
++static NTSTATUS write_dirty_chunks( struct shared_map *map, LONGLONG start, LONGLONG end, const struct bcb *except, BOOL lazy )
++{
++    NTSTATUS status, ret = STATUS_SUCCESS;
++    ULONGLONG next = 0;
++    struct chunk *chunk;
++    BOOL found = TRUE;
++
++    EnterCriticalSection( &cache_cs );
++    while (found && map->dirty)
++    {
++        found = FALSE;
++        WINE_RB_FOR_EACH_ENTRY( chunk, &map->chunks, struct chunk, entry )
++        {
++            if (chunk->index < next || !(chunk->dirty & get_range_mask( map, chunk, start, end ))) continue;
++            next = chunk->index + 1;
++            chunk->refs++;
++            status = write_dirty_chunk( map, chunk, start, end, except, lazy );
++            release_chunk( chunk );
++            if (status && !ret) ret = status;
++            found = TRUE;  /* the tree may have changed */
++            break;
++        }
++    }
++    LeaveCriticalSection( &cache_cs );
++    return ret;
++}
++
++/* write what a driver has changed in the cache itself */
++static NTSTATUS flush_map( struct shared_map *map, LONGLONG start, LONGLONG end, const struct bcb *except )
++{
++    NTSTATUS status;
++
++    if (!ReadNoFence( (LONG *)&map->dirty )) return STATUS_SUCCESS;
++    if (NT_ERROR( (status = acquire_for_flush( map->file )) ))
++    {
++        WARN( "failed to lock file %p, status %#lx\n", map->file, status );
++        return status;
++    }
++    status = write_dirty_chunks( map, start, end, except, FALSE );
++    release_for_flush( map->file );
++    return status;
++}
++
++static BOOL has_free_dirty_pages( const struct shared_map *map )
++{
++    const struct chunk *chunk;
++
++    if (!map->dirty) return FALSE;
++    WINE_RB_FOR_EACH_ENTRY( chunk, &map->chunks, struct chunk, entry )
++        if (chunk->dirty & ~get_pinned_pages( map, chunk, NULL )) return TRUE;
++    return FALSE;
++}
++
++static DWORD CALLBACK lazy_writer( void *arg )
++{
++    static unsigned int pass;
++    struct shared_map *map;
++    unsigned int idle = 0;
++    BOOL found;
++
++    init_driver_thread();
++    EnterCriticalSection( &cache_cs );
++    while (idle < 10)
++    {
++        SleepConditionVariableCS( &writer_cv, &cache_cs, 1000 );
++        idle++;
++        pass++;
++        do
++        {
++            found = FALSE;
++            LIST_FOR_EACH_ENTRY( map, &map_list, struct shared_map, entry )
++            {
++                if (map->dirty) idle = 0;
++                if (map->pass == pass || !has_free_dirty_pages( map )) continue;
++                map->pass = pass;
++                map->refs++;
++                LeaveCriticalSection( &cache_cs );
++
++                TRACE( "file %p, %u pages\n", map->file, map->dirty );
++                if (!map->callbacks.AcquireForLazyWrite || map->callbacks.AcquireForLazyWrite( map->context, TRUE ))
++                {
++                    write_dirty_chunks( map, 0, MAXLONGLONG, NULL, TRUE );
++                    if (map->callbacks.ReleaseFromLazyWrite) map->callbacks.ReleaseFromLazyWrite( map->context );
++                }
++                release_map( map );
++
++                EnterCriticalSection( &cache_cs );
++                found = TRUE;
++                break;
++            }
++        }
++        while (found);
++    }
++    writer_running = FALSE;
++    LeaveCriticalSection( &cache_cs );
++    return 0;
++}
++
++static void mark_dirty( struct chunk *chunk, ULONG64 mask, const LARGE_INTEGER *lsn )
++{
++    HANDLE thread;
++
++    if (!chunk->map) return;
++    set_dirty_pages( chunk, chunk->dirty | mask );
++    if (lsn && lsn->QuadPart)
++    {
++        if (!chunk->oldest_lsn.QuadPart || lsn->QuadPart < chunk->oldest_lsn.QuadPart) chunk->oldest_lsn = *lsn;
++        if (lsn->QuadPart > chunk->newest_lsn.QuadPart) chunk->newest_lsn = *lsn;
++    }
++    if (writer_running) return;
++    if (!(thread = CreateThread( NULL, 0, lazy_writer, NULL, 0, NULL ))) return;
++    CloseHandle( thread );
++    writer_running = TRUE;
++}
++
++/* nothing may be lost when this process ends */
++void flush_caches(void)
++{
++    struct shared_map *map;
++    BOOL found = TRUE;
++
++    while (found)
++    {
++        found = FALSE;
++        EnterCriticalSection( &cache_cs );
++        LIST_FOR_EACH_ENTRY( map, &map_list, struct shared_map, entry )
++        {
++            if (!map->dirty || map->pass == ~0u) continue;
++            map->pass = ~0u;
++            map->refs++;
++            found = TRUE;
++            break;
++        }
++        LeaveCriticalSection( &cache_cs );
++        if (!found) break;
++        flush_map( map, 0, MAXLONGLONG, NULL );
++        release_map( map );
++    }
++}
++
+ /***********************************************************************
+  *           CcInitializeCacheMap   (NTOSKRNL.EXE.@)
+  */
+@@ -364,12 +667,17 @@ void WINAPI CcInitializeCacheMap( FILE_OBJECT *file, CC_FILE_SIZES *sizes, BOOLE
+     {
+         map->type      = 0x2ff;
+         map->size      = sizeof(*map);
+-        map->file_size = sizes->FileSize;
++        map->file_size  = sizes->FileSize;
++        map->valid_size = sizes->ValidDataLength;
++        map->shift      = CHUNK_SHIFT;
+         map->refs      = 1;
+         map->file      = file;
+         map->pointers  = file->SectionObjectPointer;
+         list_init( &map->opens );
+         wine_rb_init( &map->chunks, compare_chunk );
++        if (callbacks) map->callbacks = *callbacks;
++        map->context   = context;
++        list_add_tail( &map_list, &map->entry );
+         ObReferenceObject( file );
+         file->SectionObjectPointer->SharedCacheMap = map;
+         update_section_pointers( file->SectionObjectPointer );
+@@ -381,6 +689,14 @@ void WINAPI CcInitializeCacheMap( FILE_OBJECT *file, CC_FILE_SIZES *sizes, BOOLE
+         private->file = file;
+         list_add_tail( &map->opens, &private->entry );
+         map->open_count++;
++        if (map->unused)
++        {
++            map->unused     = FALSE;
++            map->file_size  = sizes->FileSize;
++            map->valid_size = sizes->ValidDataLength;
++            if (callbacks) map->callbacks = *callbacks;
++            map->context    = context;
++        }
+         file->PrivateCacheMap = private;
+         private = NULL;
+         LeaveCriticalSection( &cache_cs );
+@@ -406,12 +722,23 @@ BOOLEAN WINAPI CcUninitializeCacheMap( FILE_OBJECT *file, LARGE_INTEGER *truncat
+     if (map && file->PrivateCacheMap)
+     {
+         close_private_map( map, file->PrivateCacheMap );
+-        if ((last = !map->open_count)) close_map( map );
++        if (!map->open_count)
++        {
++            if (truncate_size)
++                purge_range( map, (truncate_size->QuadPart + PAGE_SIZE - 1) & ~(LONGLONG)(PAGE_SIZE - 1), MAXLONGLONG );
++            if (map->dirty || map->pins) map->unused = TRUE;
++            else
++            {
++                close_map( map );
++                last = TRUE;
++            }
++        }
+     }
+     if (map && event)
+     {
+         event->Next = map->events;
+         map->events = event;
++        WakeAllConditionVariable( &writer_cv );
+     }
+     LeaveCriticalSection( &cache_cs );
+ 
+@@ -438,14 +765,15 @@ void WINAPI CcSetFileSizes( FILE_OBJECT *file, CC_FILE_SIZES *sizes )
+         {
+             /* it may grow again, with zeros at the end */
+             purge_range( map, (size + PAGE_SIZE - 1) & ~(LONGLONG)(PAGE_SIZE - 1), map->file_size.QuadPart );
+-            if ((size & (PAGE_SIZE - 1)) && (chunk = grab_chunk( map, size >> CHUNK_SHIFT, FALSE )))
++            if ((size & (PAGE_SIZE - 1)) && (chunk = grab_chunk( map, size >> map->shift, FALSE )))
+             {
+-                ULONG pos = size & (CHUNK_SIZE - 1);
++                ULONG pos = size & (get_chunk_size( map ) - 1);
+                 memset( chunk->data + pos, 0, PAGE_SIZE - (pos & (PAGE_SIZE - 1)) );
+                 release_chunk( chunk );
+             }
+         }
+         map->file_size.QuadPart = size;
++        map->valid_size = sizes->ValidDataLength;
+     }
+     LeaveCriticalSection( &cache_cs );
+     if (file->SectionObjectPointer) set_section_size( file->SectionObjectPointer, size );
+@@ -479,8 +807,9 @@ static NTSTATUS cache_read( FILE_OBJECT *file, LONGLONG offset, ULONG length, BO
+ 
+     while (length && !status)
+     {
+-        ULONG pos = offset & (CHUNK_SIZE - 1), size = min( length, CHUNK_SIZE - pos ), needed;
++        ULONG size = get_block_size( offset, length ), pos;
+         struct chunk *chunk;
++        ULONG64 needed;
+ 
+         if (section)
+         {
+@@ -491,9 +820,10 @@ static NTSTATUS cache_read( FILE_OBJECT *file, LONGLONG offset, ULONG length, BO
+             continue;
+         }
+ 
+-        needed = get_page_mask( pos, pos + size );
+         EnterCriticalSection( &cache_cs );
+-        chunk = grab_chunk( map, offset >> CHUNK_SHIFT, wait );
++        pos = offset & (get_chunk_size( map ) - 1);
++        needed = get_page_mask( pos, pos + size );
++        chunk = grab_chunk( map, offset >> map->shift, wait );
+         if (chunk)
+         {
+             if ((chunk->valid & needed) != needed)
+@@ -502,7 +832,10 @@ static NTSTATUS cache_read( FILE_OBJECT *file, LONGLONG offset, ULONG length, BO
+                 {
+                     begin_busy( chunk );
+                     if ((chunk->valid & needed) != needed)
+-                        status = load_pages( map, chunk, sequential ? get_page_mask( pos, CHUNK_SIZE ) : needed );
++                    {
++                        if (sequential) needed = get_page_mask( pos, (pos + BLOCK_SIZE) & ~(BLOCK_SIZE - 1) );
++                        status = load_pages( map, chunk, needed );
++                    }
+                     end_busy( chunk );
+                 }
+                 else status = STATUS_CANT_WAIT;
+@@ -524,17 +857,25 @@ static NTSTATUS cache_read( FILE_OBJECT *file, LONGLONG offset, ULONG length, BO
+     return status;
+ }
+ 
++/* these pages have something else as well */
++static ULONG64 get_partial_pages( ULONG pos, ULONG size )
++{
++    ULONG64 mask = 0;
++
++    if (pos & (PAGE_SIZE - 1)) mask |= (ULONG64)1 << (pos >> PAGE_SHIFT);
++    if ((pos + size) & (PAGE_SIZE - 1)) mask |= (ULONG64)1 << ((pos + size) >> PAGE_SHIFT);
++    return mask;
++}
++
+ /* write something to a chunk and the file; NULL stands for zeros */
+ static NTSTATUS write_chunk( FILE_OBJECT *file, struct shared_map *map, struct chunk *chunk, ULONG pos, ULONG size, const char *buffer )
+ {
+-    LONGLONG base = chunk->index << CHUNK_SHIFT, rest;
+-    ULONG mask = get_page_mask( pos, pos + size ), partial = 0, start, end, done;
++    LONGLONG base = chunk->index << map->shift, rest;
++    ULONG64 mask = get_page_mask( pos, pos + size );
++    ULONG start, end, done;
+     NTSTATUS status;
+ 
+-    /* these pages have something else as well */
+-    if (pos & (PAGE_SIZE - 1)) partial |= 1u << (pos >> PAGE_SHIFT);
+-    if ((pos + size) & (PAGE_SIZE - 1)) partial |= 1u << ((pos + size) >> PAGE_SHIFT);
+-    if ((status = load_pages( map, chunk, partial ))) return status;
++    if ((status = load_pages( map, chunk, get_partial_pages( pos, size )))) return status;
+ 
+     start = pos & ~(PAGE_SIZE - 1);
+     end = (pos + size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+@@ -542,14 +883,14 @@ static NTSTATUS write_chunk( FILE_OBJECT *file, struct shared_map *map, struct c
+     if (end > rest) end = max( pos + size, (rest + PAGE_SIZE - 1) & ~(LONGLONG)(PAGE_SIZE - 1) );
+ 
+     /* in case that it goes wrong */
+-    chunk->valid &= ~mask;
++    set_valid_pages( chunk, chunk->valid & ~(mask & ~chunk->dirty) );
+     LeaveCriticalSection( &cache_cs );
+     if (buffer) status = copy_data( chunk->data + pos, buffer, size );
+     else memset( chunk->data + pos, 0, size );
+     if (!status) status = paging_request( file, IRP_MJ_WRITE, chunk->data + start, base + start, end - start, &done );
+     EnterCriticalSection( &cache_cs );
+     if (NT_ERROR( status )) return status;
+-    chunk->valid |= mask;
++    set_valid_pages( chunk, chunk->valid | mask );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -563,7 +904,7 @@ static NTSTATUS cache_write( FILE_OBJECT *file, LONGLONG offset, ULONG length, c
+     section = grab_section( file->SectionObjectPointer );
+     while (length && !status)
+     {
+-        ULONG pos = offset & (CHUNK_SIZE - 1), size = min( length, CHUNK_SIZE - pos );
++        ULONG size = get_block_size( offset, length );
+         struct chunk *chunk;
+ 
+         if (section)
+@@ -577,10 +918,10 @@ static NTSTATUS cache_write( FILE_OBJECT *file, LONGLONG offset, ULONG length, c
+         }
+ 
+         EnterCriticalSection( &cache_cs );
+-        if ((chunk = grab_chunk( map, offset >> CHUNK_SHIFT, TRUE )))
++        if ((chunk = grab_chunk( map, offset >> map->shift, TRUE )))
+         {
+             begin_busy( chunk );
+-            status = write_chunk( file, map, chunk, pos, size, buffer );
++            status = write_chunk( file, map, chunk, offset & (get_chunk_size( map ) - 1), size, buffer );
+             end_busy( chunk );
+             release_chunk( chunk );
+         }
+@@ -690,11 +1031,11 @@ BOOLEAN WINAPI CcZeroData( FILE_OBJECT *file, LARGE_INTEGER *start, LARGE_INTEGE
+             status = cache_write( file, pos, size, NULL );
+         }
+     }
+-    else if ((zero = alloc_request_buffer( CHUNK_SIZE )))  /* the range is made of whole sectors then */
++    else if ((zero = alloc_request_buffer( BLOCK_SIZE )))  /* the range is made of whole sectors then */
+     {
+         for (; !status && pos < end->QuadPart; pos += size)
+         {
+-            size = min( end->QuadPart - pos, CHUNK_SIZE );
++            size = min( end->QuadPart - pos, BLOCK_SIZE );
+             status = paging_request( file, IRP_MJ_WRITE, zero, pos, size, &done );
+         }
+         free_request_buffer( zero );
+@@ -710,14 +1051,21 @@ BOOLEAN WINAPI CcZeroData( FILE_OBJECT *file, LARGE_INTEGER *start, LARGE_INTEGE
+  */
+ void WINAPI CcFlushCache( SECTION_OBJECT_POINTERS *pointers, LARGE_INTEGER *offset, ULONG length, IO_STATUS_BLOCK *io )
+ {
+-    struct file_section *section;
+-    NTSTATUS status = STATUS_SUCCESS;
++    NTSTATUS status = STATUS_SUCCESS, section_status;
+     LONGLONG start = offset ? offset->QuadPart : 0;
++    struct file_section *section;
++    struct shared_map *map;
+ 
+     TRACE( "%p %s %#lx\n", pointers, offset ? wine_dbgstr_longlong( offset->QuadPart ) : "-", length );
++    if ((map = grab_map( pointers )))
++    {
++        status = flush_map( map, start, length ? start + length : MAXLONGLONG, NULL );
++        release_map( map );
++    }
+     if ((section = grab_section( pointers )))
+     {
+-        status = flush_section( section, start, length ? start + length : MAXLONGLONG );
++        section_status = flush_section( section, start, length ? start + length : MAXLONGLONG );
++        if (!status) status = section_status;
+         release_section( section );
+     }
+     if (!io) return;
+@@ -731,6 +1079,7 @@ void WINAPI CcFlushCache( SECTION_OBJECT_POINTERS *pointers, LARGE_INTEGER *offs
+ BOOLEAN WINAPI CcPurgeCacheSection( SECTION_OBJECT_POINTERS *pointers, LARGE_INTEGER *offset, ULONG length, ULONG flags )
+ {
+     struct shared_map *map;
++    struct chunk *chunk;
+     BOOL last = FALSE;
+ 
+     TRACE( "%p %s %#lx %#lx\n", pointers, offset ? wine_dbgstr_longlong( offset->QuadPart ) : "-", length, flags );
+@@ -747,6 +1096,7 @@ BOOLEAN WINAPI CcPurgeCacheSection( SECTION_OBJECT_POINTERS *pointers, LARGE_INT
+ 
+             LIST_FOR_EACH_ENTRY_SAFE( private, next, &map->opens, struct private_map, entry )
+                 close_private_map( map, private );
++            WINE_RB_FOR_EACH_ENTRY( chunk, &map->chunks, struct chunk, entry ) set_dirty_pages( chunk, 0 );
+             close_map( map );
+             last = TRUE;
+         }
+@@ -887,41 +1237,492 @@ void WINAPI CcMdlWriteAbort( FILE_OBJECT *file, MDL *mdl )
+ }
+ 
+ /*
+- * There are never too many changes that have to be written.
++ * Other drivers want to have the memory itself for the data that describes a volume.
++ */
++
++/* On Windows everything that is within 256 KB of a file is together in memory. */
++static void use_views( struct shared_map *map )
++{
++    struct chunk *chunk;
++
++    while (map->shift != VIEW_SHIFT)
++    {
++        WINE_RB_FOR_EACH_ENTRY( chunk, &map->chunks, struct chunk, entry ) if (chunk->busy) break;
++        if (chunk)
++        {
++            chunk->refs++;
++            begin_busy( chunk );
++            end_busy( chunk );
++            release_chunk( chunk );
++            continue;
++        }
++        while (map->chunks.root) detach_chunk( WINE_RB_ENTRY_VALUE( map->chunks.root, struct chunk, entry ));
++        map->shift = VIEW_SHIFT;
++    }
++}
++
++static void unpin_chunk( struct chunk *chunk )
++{
++    struct shared_map *map = chunk->map;
++
++    if (map)
++    {
++        map->pins--;
++        map->refs++;
++    }
++    release_chunk( chunk );
++    if (!map) return;
++    LeaveCriticalSection( &cache_cs );
++    release_map( map );  /* it may have waited for this */
++    EnterCriticalSection( &cache_cs );
++}
++
++/* Get the memory for a part of a file.  "overwrite" means that everything there will be replaced. */
++static NTSTATUS pin_chunk( FILE_OBJECT *file, LONGLONG offset, ULONG length, BOOL wait, BOOL resident, BOOL overwrite,
++                           struct chunk **ret )
++{
++    ULONG pos = offset & ((1 << VIEW_SHIFT) - 1), page;
++    ULONG64 mask, needed;
++    NTSTATUS status = STATUS_SUCCESS;
++    struct shared_map *map;
++    struct chunk *chunk;
++
++    if (length > (1 << VIEW_SHIFT) - pos)
++    {
++        ERR( "%#lx bytes at %s are not in one view\n", length, wine_dbgstr_longlong( offset ));
++        return STATUS_INVALID_PARAMETER;
++    }
++    if (!(map = grab_map( file->SectionObjectPointer ))) return STATUS_INVALID_PARAMETER;
++
++    mask = get_page_mask( pos, pos + max( length, 1 ));
++    EnterCriticalSection( &cache_cs );
++    use_views( map );
++    if ((chunk = grab_chunk( map, offset >> VIEW_SHIFT, !resident )))
++    {
++        needed = overwrite ? get_partial_pages( pos, length ) : mask;
++        if ((chunk->valid & needed) != needed)
++        {
++            if (wait && !resident)
++            {
++                begin_busy( chunk );
++                status = load_pages( map, chunk, needed );
++                end_busy( chunk );
++            }
++            else status = STATUS_CANT_WAIT;
++        }
++        if (!status && !chunk->map) status = STATUS_FILE_CLOSED;
++        if (!status)
++        {
++            if (overwrite && (mask & ~chunk->valid))
++            {
++                begin_busy( chunk );
++                for (page = 0; page < 1 << (VIEW_SHIFT - PAGE_SHIFT); page++)
++                    if (mask & ~chunk->valid & ((ULONG64)1 << page)) memset( chunk->data + page * PAGE_SIZE, 0, PAGE_SIZE );
++                end_busy( chunk );
++            }
++            set_valid_pages( chunk, chunk->valid | mask );
++            map->pins++;
++            *ret = chunk;
++        }
++        else release_chunk( chunk );
++    }
++    else status = resident ? STATUS_CANT_WAIT : STATUS_INSUFFICIENT_RESOURCES;
++    LeaveCriticalSection( &cache_cs );
++    release_map( map );
++    return status;
++}
++
++/* Get the object for a part that a driver wants to change.  Takes over the reference to the chunk if it returns something. */
++static struct bcb *grab_bcb( struct chunk *chunk, LONGLONG offset, ULONG length, BOOL create )
++{
++    LONGLONG start = offset & ~(LONGLONG)(PAGE_SIZE - 1);
++    LONGLONG end = (offset + max( length, 1 ) + PAGE_SIZE - 1) & ~(LONGLONG)(PAGE_SIZE - 1);
++    struct bcb *bcb, *ret = NULL;
++
++    EnterCriticalSection( &cache_cs );
++    LIST_FOR_EACH_ENTRY( bcb, &chunk->bcbs, struct bcb, entry )
++    {
++        if (bcb->header.MappedFileOffset.QuadPart > start) continue;
++        if (bcb->header.MappedFileOffset.QuadPart + bcb->header.MappedLength < end) continue;
++        bcb->refs++;
++        unpin_chunk( chunk );
++        ret = bcb;
++        break;
++    }
++    if (!ret && create && (ret = ExAllocatePoolWithTag( NonPagedPool, sizeof(*ret), 0x62436343 /* CcBb */ )))
++    {
++        ret->header.NodeTypeCode     = 0x2fd;
++        ret->header.NodeByteSize     = sizeof(*ret);
++        ret->header.MappedLength     = end - start;
++        ret->header.MappedFileOffset.QuadPart = start;
++        ret->chunk = chunk;
++        ret->refs  = 1;
++        ExInitializeResourceLite( &ret->resource );
++        list_add_tail( &chunk->bcbs, &ret->entry );
++    }
++    LeaveCriticalSection( &cache_cs );
++    return ret;
++}
++
++static void release_bcb( struct bcb *bcb )
++{
++    BOOL last;
++
++    EnterCriticalSection( &cache_cs );
++    if ((last = !--bcb->refs))
++    {
++        list_remove( &bcb->entry );
++        unpin_chunk( bcb->chunk );
++    }
++    LeaveCriticalSection( &cache_cs );
++    if (!last) return;
++    ExDeleteResourceLite( &bcb->resource );
++    ExFreePoolWithTag( bcb, 0 );
++}
++
++static BOOL lock_bcb( struct bcb *bcb, ULONG flags )
++{
++    if (flags & PIN_EXCLUSIVE) return ExAcquireResourceExclusiveLite( &bcb->resource, !!(flags & PIN_WAIT) );
++    return ExAcquireResourceSharedLite( &bcb->resource, !!(flags & PIN_WAIT) );
++}
++
++static ULONG64 get_bcb_mask( const struct bcb *bcb )
++{
++    ULONG pos = bcb->header.MappedFileOffset.QuadPart & ((1 << VIEW_SHIFT) - 1);
++
++    return get_page_mask( pos, pos + bcb->header.MappedLength );
++}
++
++/* what drivers get for parts that they only read */
++static inline BOOL is_mapped( const void *bcb )
++{
++    return (ULONG_PTR)bcb & 1;
++}
++
++static inline struct chunk *get_mapped_chunk( const void *bcb )
++{
++    return (struct chunk *)((ULONG_PTR)bcb & ~(ULONG_PTR)1);
++}
++
++static void *get_chunk_address( const struct chunk *chunk, LONGLONG offset )
++{
++    return chunk->data + (offset & ((1 << VIEW_SHIFT) - 1));
++}
++
++static BOOLEAN pin_data( FILE_OBJECT *file, LONGLONG offset, ULONG length, ULONG flags, BOOL overwrite, void **ret, void **buffer )
++{
++    struct chunk *chunk;
++    struct bcb *bcb;
++    NTSTATUS status;
++
++    status = pin_chunk( file, offset, length, flags & PIN_WAIT, flags & PIN_NO_READ, overwrite, &chunk );
++    if (status == STATUS_CANT_WAIT) return FALSE;
++    if (status) ExRaiseStatus( FsRtlNormalizeNtstatus( status, STATUS_UNEXPECTED_IO_ERROR ));
++    if (!(bcb = grab_bcb( chunk, offset, length, !(flags & PIN_IF_BCB) )))
++    {
++        EnterCriticalSection( &cache_cs );
++        unpin_chunk( chunk );
++        LeaveCriticalSection( &cache_cs );
++        if (!(flags & PIN_IF_BCB)) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++        *ret = NULL;
++        return FALSE;
++    }
++    if (!lock_bcb( bcb, flags ))
++    {
++        release_bcb( bcb );
++        return FALSE;
++    }
++    *ret = bcb;
++    *buffer = get_chunk_address( bcb->chunk, offset );
++    return TRUE;
++}
++
++/***********************************************************************
++ *           CcMapData   (NTOSKRNL.EXE.@)
+  */
++BOOLEAN WINAPI CcMapData( FILE_OBJECT *file, LARGE_INTEGER *offset, ULONG length, ULONG flags, void **bcb, void **buffer )
++{
++    struct chunk *chunk;
++    NTSTATUS status;
++
++    status = pin_chunk( file, offset->QuadPart, length, flags & MAP_WAIT, flags & MAP_NO_READ, FALSE, &chunk );
++    TRACE( "%p %s %#lx %#lx -> %#lx\n", file, wine_dbgstr_longlong( offset->QuadPart ), length, flags, status );
++    if (status == STATUS_CANT_WAIT) return FALSE;
++    if (status) ExRaiseStatus( FsRtlNormalizeNtstatus( status, STATUS_UNEXPECTED_IO_ERROR ));
++    *bcb = (void *)((ULONG_PTR)chunk | 1);
++    *buffer = get_chunk_address( chunk, offset->QuadPart );
++    return TRUE;
++}
+ 
+ /***********************************************************************
+- *           CcCanIWrite   (NTOSKRNL.EXE.@)
++ *           CcPinRead   (NTOSKRNL.EXE.@)
+  */
+-BOOLEAN WINAPI CcCanIWrite( FILE_OBJECT *file, ULONG size, BOOLEAN wait, UCHAR retrying )
++BOOLEAN WINAPI CcPinRead( FILE_OBJECT *file, LARGE_INTEGER *offset, ULONG length, ULONG flags, void **bcb, void **buffer )
++{
++    TRACE( "%p %s %#lx %#lx\n", file, wine_dbgstr_longlong( offset->QuadPart ), length, flags );
++    return pin_data( file, offset->QuadPart, length, flags, FALSE, bcb, buffer );
++}
++
++/***********************************************************************
++ *           CcPinMappedData   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI CcPinMappedData( FILE_OBJECT *file, LARGE_INTEGER *offset, ULONG length, ULONG flags, void **ret )
+ {
++    void *mapped = *ret, *bcb, *buffer;
++
++    TRACE( "%p %s %#lx %#lx %p\n", file, wine_dbgstr_longlong( offset->QuadPart ), length, flags, mapped );
++
++    if (!is_mapped( mapped )) return TRUE;
++    if (!pin_data( file, offset->QuadPart, length, flags & ~PIN_NO_READ, FALSE, &bcb, &buffer )) return FALSE;
++    *ret = bcb;
++    CcUnpinData( mapped );
+     return TRUE;
+ }
+ 
+ /***********************************************************************
+- *           CcCopyWriteWontFlush   (NTOSKRNL.EXE.@)
++ *           CcPreparePinWrite   (NTOSKRNL.EXE.@)
+  */
+-BOOLEAN WINAPI CcCopyWriteWontFlush( FILE_OBJECT *file, LARGE_INTEGER *offset, ULONG length )
++BOOLEAN WINAPI CcPreparePinWrite( FILE_OBJECT *file, LARGE_INTEGER *offset, ULONG length, BOOLEAN zero, ULONG flags,
++                                  void **bcb, void **buffer )
+ {
+-    return length <= CHUNK_SIZE;
++    TRACE( "%p %s %#lx %u %#lx\n", file, wine_dbgstr_longlong( offset->QuadPart ), length, zero, flags );
++
++    if (flags & PIN_CALLER_TRACKS_DIRTY_DATA)
++        return pin_data( file, offset->QuadPart, length, PIN_WAIT, TRUE, bcb, buffer );
++    if (!pin_data( file, offset->QuadPart, length, flags, TRUE, bcb, buffer )) return FALSE;
++    if (zero) memset( *buffer, 0, length );
++    CcSetDirtyPinnedData( *bcb, NULL );
++    return TRUE;
+ }
+ 
+ /***********************************************************************
+- *           CcDeferWrite   (NTOSKRNL.EXE.@)
++ *           CcSetDirtyPinnedData   (NTOSKRNL.EXE.@)
+  */
+-void WINAPI CcDeferWrite( FILE_OBJECT *file, PCC_POST_DEFERRED_WRITE post, void *context1, void *context2, ULONG size,
+-                          BOOLEAN retrying )
++void WINAPI CcSetDirtyPinnedData( void *ptr, LARGE_INTEGER *lsn )
+ {
+-    TRACE( "%p %p %p %p %#lx %u\n", file, post, context1, context2, size, retrying );
+-    post( context1, context2 );
++    struct bcb *bcb = ptr;
++
++    TRACE( "%p %s\n", ptr, lsn ? wine_dbgstr_longlong( lsn->QuadPart ) : "-" );
++    if (is_mapped( ptr ))
++    {
++        ERR( "%p is not pinned\n", ptr );
++        return;
++    }
++    EnterCriticalSection( &cache_cs );
++    mark_dirty( bcb->chunk, get_bcb_mask( bcb ), lsn );
++    LeaveCriticalSection( &cache_cs );
++}
++
++/***********************************************************************
++ *           CcUnpinDataForThread   (NTOSKRNL.EXE.@)
++ */
++void WINAPI CcUnpinDataForThread( void *ptr, ERESOURCE_THREAD thread )
++{
++    struct bcb *bcb = ptr;
++
++    TRACE( "%p %#Ix\n", ptr, thread );
++    if (is_mapped( ptr ))
++    {
++        EnterCriticalSection( &cache_cs );
++        unpin_chunk( get_mapped_chunk( ptr ));
++        LeaveCriticalSection( &cache_cs );
++        return;
++    }
++    ExReleaseResourceForThreadLite( &bcb->resource, thread );
++    release_bcb( bcb );
++}
++
++/***********************************************************************
++ *           CcUnpinData   (NTOSKRNL.EXE.@)
++ */
++void WINAPI CcUnpinData( void *bcb )
++{
++    CcUnpinDataForThread( bcb, (ERESOURCE_THREAD)KeGetCurrentThread() );
++}
++
++/***********************************************************************
++ *           CcSetBcbOwnerPointer   (NTOSKRNL.EXE.@)
++ */
++void WINAPI CcSetBcbOwnerPointer( void *ptr, void *owner )
++{
++    struct bcb *bcb = ptr;
++
++    TRACE( "%p %p\n", ptr, owner );
++    if (!is_mapped( ptr )) ExSetResourceOwnerPointer( &bcb->resource, owner );
++}
++
++/***********************************************************************
++ *           CcRepinBcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI CcRepinBcb( void *ptr )
++{
++    struct bcb *bcb = ptr;
++
++    TRACE( "%p\n", ptr );
++    EnterCriticalSection( &cache_cs );
++    bcb->refs++;
++    LeaveCriticalSection( &cache_cs );
++}
++
++/***********************************************************************
++ *           CcUnpinRepinnedBcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI CcUnpinRepinnedBcb( void *ptr, BOOLEAN write_through, IO_STATUS_BLOCK *io )
++{
++    struct shared_map *map = NULL;
++    struct bcb *bcb = ptr;
++
++    TRACE( "%p %u\n", ptr, write_through );
++
++    io->Status = STATUS_SUCCESS;
++    io->Information = 0;
++    EnterCriticalSection( &cache_cs );
++    if (write_through && (bcb->chunk->dirty & get_bcb_mask( bcb )) && (map = bcb->chunk->map)) map->refs++;
++    LeaveCriticalSection( &cache_cs );
++    if (map)
++    {
++        LONGLONG start = bcb->header.MappedFileOffset.QuadPart;
++
++        io->Status = write_dirty_chunks( map, start, start + bcb->header.MappedLength, bcb, FALSE );
++        if (!io->Status) io->Information = bcb->header.MappedLength;
++        release_map( map );
++    }
++    release_bcb( bcb );
++}
++
++/***********************************************************************
++ *           CcRemapBcb   (NTOSKRNL.EXE.@)
++ */
++void * WINAPI CcRemapBcb( void *ptr )
++{
++    struct chunk *chunk = is_mapped( ptr ) ? get_mapped_chunk( ptr ) : ((struct bcb *)ptr)->chunk;
++
++    TRACE( "%p\n", ptr );
++    EnterCriticalSection( &cache_cs );
++    chunk->refs++;
++    if (chunk->map) chunk->map->pins++;
++    LeaveCriticalSection( &cache_cs );
++    return (void *)((ULONG_PTR)chunk | 1);
++}
++
++/***********************************************************************
++ *           CcGetFileObjectFromBcb   (NTOSKRNL.EXE.@)
++ */
++FILE_OBJECT * WINAPI CcGetFileObjectFromBcb( void *ptr )
++{
++    struct chunk *chunk = is_mapped( ptr ) ? get_mapped_chunk( ptr ) : ((struct bcb *)ptr)->chunk;
++    FILE_OBJECT *file = NULL;
++
++    EnterCriticalSection( &cache_cs );
++    if (chunk->map) file = chunk->map->file;
++    LeaveCriticalSection( &cache_cs );
++    return file;
++}
++
++/***********************************************************************
++ *           CcSetLogHandleForFile   (NTOSKRNL.EXE.@)
++ */
++void WINAPI CcSetLogHandleForFile( FILE_OBJECT *file, void *handle, PFLUSH_TO_LSN routine )
++{
++    struct shared_map *map;
++
++    TRACE( "%p %p %p\n", file, handle, routine );
++    EnterCriticalSection( &cache_cs );
++    if ((map = file->SectionObjectPointer->SharedCacheMap))
++    {
++        map->log_handle = handle;
++        map->flush_to_lsn = routine;
++    }
++    LeaveCriticalSection( &cache_cs );
+ }
+ 
+ /***********************************************************************
+  *           CcGetDirtyPages   (NTOSKRNL.EXE.@)
+  */
+-LARGE_INTEGER WINAPI CcGetDirtyPages( void *log, void *routine, void *context1, void *context2 )
++LARGE_INTEGER WINAPI CcGetDirtyPages( void *handle, PDIRTY_PAGE_ROUTINE routine, void *context1, void *context2 )
+ {
+     LARGE_INTEGER ret = {{0}};
++    struct shared_map *map;
++    struct chunk *chunk;
++
++    TRACE( "%p %p %p %p\n", handle, routine, context1, context2 );
++
++    /* the routine only puts it into a table, and it must not call us */
++    EnterCriticalSection( &cache_cs );
++    LIST_FOR_EACH_ENTRY( map, &map_list, struct shared_map, entry )
++    {
++        if (map->log_handle != handle || !map->dirty) continue;
++        WINE_RB_FOR_EACH_ENTRY( chunk, &map->chunks, struct chunk, entry )
++        {
++            ULONG start, end, count = get_chunk_size( map ) >> PAGE_SHIFT;
++
++            if (!chunk->dirty) continue;
++            if (chunk->oldest_lsn.QuadPart && (!ret.QuadPart || chunk->oldest_lsn.QuadPart < ret.QuadPart))
++                ret = chunk->oldest_lsn;
++            for (start = 0; start < count; start = end)
++            {
++                LARGE_INTEGER offset = {.QuadPart = (chunk->index << map->shift) + start * PAGE_SIZE};
++
++                end = start + 1;
++                if (!(chunk->dirty & ((ULONG64)1 << start))) continue;
++                while (end < count && (chunk->dirty & ((ULONG64)1 << end))) end++;
++                routine( map->file, &offset, (end - start) * PAGE_SIZE, &chunk->oldest_lsn, &chunk->newest_lsn,
++                         context1, context2 );
++            }
++        }
++    }
++    LeaveCriticalSection( &cache_cs );
++    return ret;
++}
++
++/***********************************************************************
++ *           CcGetLsnForFileObject   (NTOSKRNL.EXE.@)
++ */
++LARGE_INTEGER WINAPI CcGetLsnForFileObject( FILE_OBJECT *file, LARGE_INTEGER *oldest )
++{
++    LARGE_INTEGER ret = {{0}}, first = {{0}};
++    struct shared_map *map;
++    struct chunk *chunk;
++
++    EnterCriticalSection( &cache_cs );
++    if ((map = file->SectionObjectPointer->SharedCacheMap) && map->dirty)
++    {
++        WINE_RB_FOR_EACH_ENTRY( chunk, &map->chunks, struct chunk, entry )
++        {
++            if (chunk->newest_lsn.QuadPart > ret.QuadPart) ret = chunk->newest_lsn;
++            if (chunk->oldest_lsn.QuadPart && (!first.QuadPart || chunk->oldest_lsn.QuadPart < first.QuadPart))
++                first = chunk->oldest_lsn;
++        }
++    }
++    LeaveCriticalSection( &cache_cs );
++    if (oldest) *oldest = first;
++    return ret;
++}
++
++/***********************************************************************
++ *           CcGetFlushedValidData   (NTOSKRNL.EXE.@)
++ */
++LARGE_INTEGER WINAPI CcGetFlushedValidData( SECTION_OBJECT_POINTERS *pointers, BOOLEAN locked )
++{
++    LARGE_INTEGER ret = {.QuadPart = MAXLONGLONG};
++    struct shared_map *map;
++    struct chunk *chunk;
++
++    EnterCriticalSection( &cache_cs );
++    if ((map = pointers->SharedCacheMap))
++    {
++        ret = map->valid_size;
++        if (map->dirty) WINE_RB_FOR_EACH_ENTRY( chunk, &map->chunks, struct chunk, entry )
++        {
++            ULONG page = 0;
++
++            if (!chunk->dirty) continue;
++            while (!(chunk->dirty & ((ULONG64)1 << page))) page++;
++            ret.QuadPart = (chunk->index << map->shift) + page * PAGE_SIZE;
++            break;
++        }
++    }
++    LeaveCriticalSection( &cache_cs );
+     return ret;
+ }
+ 
+@@ -930,7 +1731,14 @@ LARGE_INTEGER WINAPI CcGetDirtyPages( void *log, void *routine, void *context1,
+  */
+ BOOLEAN WINAPI CcIsThereDirtyData( VPB *vpb )
+ {
+-    return FALSE;
++    struct shared_map *map;
++    BOOLEAN ret = FALSE;
++
++    EnterCriticalSection( &cache_cs );
++    LIST_FOR_EACH_ENTRY( map, &map_list, struct shared_map, entry )
++        if (map->dirty && map->file->Vpb == vpb && !(map->file->Flags & FO_TEMPORARY_FILE)) ret = TRUE;
++    LeaveCriticalSection( &cache_cs );
++    return ret;
+ }
+ 
+ /***********************************************************************
+@@ -938,7 +1746,57 @@ BOOLEAN WINAPI CcIsThereDirtyData( VPB *vpb )
+  */
+ NTSTATUS WINAPI CcWaitForCurrentLazyWriterActivity(void)
+ {
+-    return STATUS_SUCCESS;
++    struct shared_map *map;
++    ULONGLONG last = 0;
++
++    /* everything that is old enough to be written gets written */
++    for (;;)
++    {
++        EnterCriticalSection( &cache_cs );
++        LIST_FOR_EACH_ENTRY( map, &map_list, struct shared_map, entry )
++            if ((ULONG_PTR)map > last && has_free_dirty_pages( map )) break;
++        if (&map->entry == &map_list) map = NULL;
++        else map->refs++;
++        LeaveCriticalSection( &cache_cs );
++        if (!map) return STATUS_SUCCESS;
++        last = (ULONG_PTR)map;
++        if (!map->callbacks.AcquireForLazyWrite || map->callbacks.AcquireForLazyWrite( map->context, TRUE ))
++        {
++            write_dirty_chunks( map, 0, MAXLONGLONG, NULL, TRUE );
++            if (map->callbacks.ReleaseFromLazyWrite) map->callbacks.ReleaseFromLazyWrite( map->context );
++        }
++        release_map( map );
++    }
++}
++
++/*
++ * There are never too many changes that have to be written.
++ */
++
++/***********************************************************************
++ *           CcCanIWrite   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI CcCanIWrite( FILE_OBJECT *file, ULONG size, BOOLEAN wait, UCHAR retrying )
++{
++    return TRUE;
++}
++
++/***********************************************************************
++ *           CcCopyWriteWontFlush   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI CcCopyWriteWontFlush( FILE_OBJECT *file, LARGE_INTEGER *offset, ULONG length )
++{
++    return length <= BLOCK_SIZE;
++}
++
++/***********************************************************************
++ *           CcDeferWrite   (NTOSKRNL.EXE.@)
++ */
++void WINAPI CcDeferWrite( FILE_OBJECT *file, PCC_POST_DEFERRED_WRITE post, void *context1, void *context2, ULONG size,
++                          BOOLEAN retrying )
++{
++    TRACE( "%p %p %p %p %#lx %u\n", file, post, context1, context2, size, retrying );
++    post( context1, context2 );
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/ntoskrnl.exe/file.c b/dlls/ntoskrnl.exe/file.c
+index aea10659..27d757b4 100644
+--- a/dlls/ntoskrnl.exe/file.c
++++ b/dlls/ntoskrnl.exe/file.c
+@@ -31,6 +31,7 @@ struct file_private
+     LONG                        needs_close;   /* tell the driver when nobody uses it any more */
+     BOOL                        deleted;       /* the device is gone */
+     DEVICE_OBJECT              *device;        /* the device whose references include this file */
++    VPB                        *vpb;           /* the volume whose references include this file */
+     struct list                 entry;         /* in closing_files */
+     DEVICE_OBJECT              *forwarder;     /* device object for a file of another process */
+     /* what a driver may look at until it has completed the create request */
+@@ -196,6 +197,83 @@ void close_unused_file( FILE_OBJECT *file, BOOL can_wait )
+     if (!TrySubmitThreadpoolCallback( close_worker, file, NULL )) close_worker( NULL, file );
+ }
+ 
++static NTSTATUS reference_file_device( FILE_OBJECT *file );
++
++/* A file system makes such objects for its own data.  It gets the only reference that counts. */
++static FILE_OBJECT *create_stream_file( FILE_OBJECT *related, DEVICE_OBJECT *device )
++{
++    struct file_private *private;
++    FILE_OBJECT *file;
++
++    TRACE( "%p %p\n", related, device );
++
++    if (related) device = related->DeviceObject;
++    if (!(file = alloc_file_object( NULL, NULL, 0 ))) return NULL;
++    make_local_object( file, TRUE );
++    private = get_file_private( file );
++    file->Flags = FO_STREAM_FILE;
++    file->DeviceObject = device;
++    ObReferenceObject( file );  /* this one is for the I/O manager */
++    if (reference_file_device( file ))
++    {
++        ObDereferenceObject( file );
++        return NULL;
++    }
++    if (related) file->Vpb = related->Vpb;
++    if ((private->vpb = related ? related->Vpb : device->Vpb)) reference_vpb( private->vpb );
++    ObReferenceObject( file );
++    EnterCriticalSection( &closing_cs );
++    list_add_tail( &closing_files, &private->entry );
++    LeaveCriticalSection( &closing_cs );
++    InterlockedExchange( &private->needs_close, TRUE );
++    return file;
++}
++
++/***********************************************************************
++ *           IoCreateStreamFileObjectLite   (NTOSKRNL.EXE.@)
++ */
++FILE_OBJECT * WINAPI IoCreateStreamFileObjectLite( FILE_OBJECT *related, DEVICE_OBJECT *device )
++{
++    FILE_OBJECT *file = create_stream_file( related, device );
++
++    if (!file) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++    file->Flags |= FO_CLEANUP_COMPLETE;
++    return file;
++}
++
++/***********************************************************************
++ *           IoCreateStreamFileObjectEx   (NTOSKRNL.EXE.@)
++ */
++FILE_OBJECT * WINAPI IoCreateStreamFileObjectEx( FILE_OBJECT *related, DEVICE_OBJECT *device, HANDLE *handle )
++{
++    FILE_OBJECT *file = create_stream_file( related, device );
++    IRP *irp;
++
++    if (!file) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++    if (handle)
++    {
++        FIXME( "no handle for file %p\n", file );
++        *handle = NULL;
++    }
++    file->Flags |= FO_HANDLE_CREATED;
++    /* on Windows there was a handle, which has been closed */
++    if ((irp = build_close_irp( file, IRP_MJ_CLEANUP, &device )))
++    {
++        call_driver_sync( device, irp );
++        IoFreeIrp( irp );
++    }
++    file->Flags |= FO_CLEANUP_COMPLETE;
++    return file;
++}
++
++/***********************************************************************
++ *           IoCreateStreamFileObject   (NTOSKRNL.EXE.@)
++ */
++FILE_OBJECT * WINAPI IoCreateStreamFileObject( FILE_OBJECT *related, DEVICE_OBJECT *device )
++{
++    return IoCreateStreamFileObjectEx( related, device, NULL );
++}
++
+ /* before a driver is unloaded */
+ void wait_file_closes(void)
+ {
+@@ -252,9 +330,10 @@ static NTSTATUS reference_file_device( FILE_OBJECT *file )
+ void dereference_file_device( FILE_OBJECT *file )
+ {
+     DEVICE_OBJECT *device = InterlockedExchangePointer( (void **)&get_file_private( file )->device, NULL );
++    VPB *vpb;
+ 
+     if (!device) return;
+-    if (file->Vpb) release_vpb( file->Vpb );
++    if ((vpb = InterlockedExchangePointer( (void **)&get_file_private( file )->vpb, NULL ))) release_vpb( vpb );
+     file->Vpb = NULL;
+     release_file_device( device );
+     ObDereferenceObject( device );
+@@ -344,6 +423,7 @@ NTSTATUS build_create_irp( const union irp_params *params, const struct create_n
+         dereference_file_device( file );
+         return status;
+     }
++    get_file_private( file )->vpb = file->Vpb;
+ 
+     device = IoGetRelatedDeviceObject( file );
+     if (!(irp = IoAllocateIrp( device->StackSize, FALSE )))
+@@ -364,7 +444,8 @@ NTSTATUS build_create_irp( const union irp_params *params, const struct create_n
+     }
+     irp->Overlay.AllocationSize.QuadPart = name->alloc_size;
+ 
+-    if (is_file_system_file( file )) private->access_state.RemainingDesiredAccess = access;  /* that is for the file system */
++    if (is_file_system_file( file ) && file->FileName.Length)
++        private->access_state.RemainingDesiredAccess = access;  /* that is for the file system */
+     else private->access_state.PreviouslyGrantedAccess = access;
+     if (!is_builtin_driver( device->DriverObject ))
+     {
+@@ -559,10 +640,16 @@ IRP *build_close_irp( FILE_OBJECT *file, UCHAR major, DEVICE_OBJECT **ret_device
+ {
+     DEVICE_OBJECT *device = IoGetRelatedDeviceObject( file );
+     IO_STACK_LOCATION *irpsp;
++    VPB *vpb;
+     IRP *irp;
+ 
+     if (!(irp = IoAllocateIrp( device->StackSize, FALSE ))) return NULL;
+ 
++    /* File systems expect that a file doesn't count any more when they are told about its end.  They look at the number
++     * of references and free the volume after the last one.  They may have put another volume into the file. */
++    if (major == IRP_MJ_CLOSE && (vpb = InterlockedExchangePointer( (void **)&get_file_private( file )->vpb, NULL )))
++        dereference_vpb( file->Vpb ? file->Vpb : vpb );
++
+     irpsp = IoGetNextIrpStackLocation( irp );
+     irpsp->MajorFunction = major;
+     irpsp->FileObject = file;
+@@ -1146,6 +1233,74 @@ done:
+     return device;
+ }
+ 
++/* the name of a disk, or an empty string */
++static BOOL get_volume_name( DEVICE_OBJECT *device, WCHAR *name, ULONG len )
++{
++    char buffer[sizeof(OBJECT_NAME_INFORMATION) + 512];
++    OBJECT_NAME_INFORMATION *info = (OBJECT_NAME_INFORMATION *)buffer;
++    ULONG size;
++
++    name[0] = 0;
++    if (device->DriverObject->MajorFunction[IRP_MJ_CREATE] == forward_irp)
++        lstrcpynW( name, ((struct forwarder_extension *)device->DeviceExtension)->volume, len );
++    else if (device->DriverObject->MajorFunction[IRP_MJ_CREATE] == dummy_disk_irp)
++        lstrcpynW( name, ((struct disk_extension *)device->DeviceExtension)->name, len );
++    else if (!ObQueryNameString( device, info, sizeof(buffer), &size ))
++        lstrcpynW( name, info->Name.Buffer, min( len, info->Name.Length / sizeof(WCHAR) + 1 ));
++    return name[0] != 0;
++}
++
++/***********************************************************************
++ *           IoVolumeDeviceToGuid   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoVolumeDeviceToGuid( void *object, GUID *guid )
++{
++    WCHAR volume[256], target[256], *names, *ptr;
++    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
++    ULONG size = 0x10000;
++    UNICODE_STRING str;
++
++    TRACE( "%p %p\n", object, guid );
++
++    if (!get_volume_name( object, volume, ARRAY_SIZE(volume) )) return STATUS_INVALID_DEVICE_REQUEST;
++    if (volume[1] == ':' && !QueryDosDeviceW( volume, volume, ARRAY_SIZE(volume) )) return status;
++    for (;; size *= 2)
++    {
++        if (!(names = HeapAlloc( GetProcessHeap(), 0, size * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++        if (QueryDosDeviceW( NULL, names, size )) break;
++        HeapFree( GetProcessHeap(), 0, names );
++        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return status;
++    }
++    for (ptr = names; *ptr; ptr += wcslen( ptr ) + 1)
++    {
++        if (wcsnicmp( ptr, L"Volume{", 7 )) continue;
++        if (!QueryDosDeviceW( ptr, target, ARRAY_SIZE(target) ) || wcsicmp( target, volume )) continue;
++        RtlInitUnicodeString( &str, ptr + 6 );
++        if (!(status = RtlGUIDFromString( &str, guid ))) break;
++    }
++    HeapFree( GetProcessHeap(), 0, names );
++    return status;
++}
++
++/***********************************************************************
++ *           IoVolumeDeviceToGuidPath   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoVolumeDeviceToGuidPath( void *object, UNICODE_STRING *path )
++{
++    UNICODE_STRING str;
++    WCHAR buffer[64];
++    NTSTATUS status;
++    GUID guid;
++
++    memset( path, 0, sizeof(*path) );
++    if ((status = IoVolumeDeviceToGuid( object, &guid ))) return status;
++    if ((status = RtlStringFromGUID( &guid, &str ))) return status;
++    swprintf( buffer, ARRAY_SIZE(buffer), L"\\??\\Volume%s", str.Buffer );
++    _wcslwr( buffer + 10 );
++    RtlFreeUnicodeString( &str );
++    return RtlCreateUnicodeString( path, buffer ) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
++}
++
+ /***********************************************************************
+  *           IoVolumeDeviceToDosName   (NTOSKRNL.EXE.@)
+  *           RtlVolumeDeviceToDosName  (NTOSKRNL.EXE.@)
+@@ -1153,19 +1308,12 @@ done:
+ NTSTATUS WINAPI IoVolumeDeviceToDosName( void *object, UNICODE_STRING *name )
+ {
+     DEVICE_OBJECT *device = object;
+-    WCHAR drive[] = L"A:", target[MAX_PATH];
+-    const WCHAR *volume;
++    WCHAR drive[] = L"A:", target[MAX_PATH], volume[256];
+ 
+     TRACE( "%p %p\n", device, name );
+ 
+     memset( name, 0, sizeof(*name) );
+-    if (device->DriverObject->MajorFunction[IRP_MJ_CREATE] == forward_irp)
+-        volume = ((struct forwarder_extension *)device->DeviceExtension)->volume;
+-    else if (device->DriverObject->MajorFunction[IRP_MJ_CREATE] == dummy_disk_irp)
+-        volume = ((struct disk_extension *)device->DeviceExtension)->name;
+-    else return STATUS_INVALID_DEVICE_REQUEST;
+-
+-    if (!volume[0]) return STATUS_INVALID_DEVICE_REQUEST;
++    if (!get_volume_name( device, volume, ARRAY_SIZE(volume) )) return STATUS_INVALID_DEVICE_REQUEST;
+     if (volume[1] == ':') drive[0] = volume[0];
+     else
+     {
+diff --git a/dlls/ntoskrnl.exe/fsrtl.c b/dlls/ntoskrnl.exe/fsrtl.c
+index f37ff921..27db415c 100644
+--- a/dlls/ntoskrnl.exe/fsrtl.c
++++ b/dlls/ntoskrnl.exe/fsrtl.c
+@@ -1791,8 +1791,10 @@ void WINAPI FsRtlReleaseFile( FILE_OBJECT *file )
+ #define ALL  (FAT | HPFS | NTFS | OLE)
+ #define MOST (HPFS | NTFS | OLE)
+ #define ALL4 ALL, ALL, ALL, ALL
++#define ALL32 ALL4, ALL4, ALL4, ALL4, ALL4, ALL4, ALL4, ALL4
+ 
+-static const UCHAR legal_characters[128] =
++/* Windows only has the first half; the macros of the DDK don't look at the rest, but those of other headers do */
++static const UCHAR legal_characters[256] =
+ {
+     0,          OLE,        OLE,        OLE,        OLE,        OLE,        OLE,        OLE,
+     OLE,        OLE,        OLE,        OLE,        OLE,        OLE,        OLE,        OLE,
+@@ -1807,6 +1809,7 @@ static const UCHAR legal_characters[128] =
+     ALL,        ALL,        ALL,        MOST, 0, MOST, ALL, ALL,           /* XYZ[\]^_ */
+     ALL4, ALL4, ALL4, ALL4, ALL4, ALL4,                                                              /* `a-w */
+     ALL,        ALL,        ALL,        ALL,        OLE,        ALL,        ALL,        ALL,         /* xyz{|}~ */
++    ALL32, ALL32, ALL32, ALL32
+ };
+ 
+ const UCHAR *FsRtlLegalAnsiCharacterArray = legal_characters;
+diff --git a/dlls/ntoskrnl.exe/io.c b/dlls/ntoskrnl.exe/io.c
+index 2a906323..c2ed9177 100644
+--- a/dlls/ntoskrnl.exe/io.c
++++ b/dlls/ntoskrnl.exe/io.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "ntoskrnl_private.h"
++#include "winnls.h"
+ #include "ddk/ntddk.h"
+ #include "ddk/csq.h"
+ 
+@@ -1190,6 +1191,243 @@ void WINAPI FsRtlDissectName( UNICODE_STRING path, UNICODE_STRING *first, UNICOD
+     rest->Length = rest->MaximumLength = (len - i) * sizeof(WCHAR);
+ }
+ 
++/*
++ * The same for names in the OEM code page, where a character may have two bytes
++ */
++
++static BOOL is_lead_byte( UCHAR ch )
++{
++    return IsDBCSLeadByteEx( CP_OEMCP, ch );
++}
++
++/***********************************************************************
++ *           FsRtlDoesDbcsContainWildCards   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlDoesDbcsContainWildCards( ANSI_STRING *name )
++{
++    ULONG i;
++
++    for (i = 0; i < name->Length; i++)
++    {
++        if (is_lead_byte( name->Buffer[i] )) i++;
++        else if (name->Buffer[i] && strchr( "*?<>\"", name->Buffer[i] )) return TRUE;
++    }
++    return FALSE;
++}
++
++/***********************************************************************
++ *           FsRtlDissectDbcs   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlDissectDbcs( ANSI_STRING path, ANSI_STRING *first, ANSI_STRING *rest )
++{
++    ULONG i = 0, start;
++
++    memset( first, 0, sizeof(*first) );
++    memset( rest, 0, sizeof(*rest) );
++    if (!path.Length) return;
++    if (path.Buffer[0] == '\\') i++;
++    for (start = i; i < path.Length && path.Buffer[i] != '\\'; i++) if (is_lead_byte( path.Buffer[i] )) i++;
++    i = min( i, path.Length );
++    first->Buffer = path.Buffer + start;
++    first->Length = first->MaximumLength = i - start;
++    if (++i >= path.Length) return;
++    rest->Buffer = path.Buffer + i;
++    rest->Length = rest->MaximumLength = path.Length - i;
++}
++
++/***********************************************************************
++ *           FsRtlIsDbcsInExpression   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlIsDbcsInExpression( ANSI_STRING *expression, ANSI_STRING *name )
++{
++    UNICODE_STRING expressionW, nameW;
++    BOOLEAN ret;
++
++    if (RtlOemStringToUnicodeString( &expressionW, expression, TRUE )) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++    if (RtlOemStringToUnicodeString( &nameW, name, TRUE ))
++    {
++        RtlFreeUnicodeString( &expressionW );
++        ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++    }
++    ret = FsRtlIsNameInExpression( &expressionW, &nameW, FALSE, NULL );
++    RtlFreeUnicodeString( &expressionW );
++    RtlFreeUnicodeString( &nameW );
++    return ret;
++}
++
++static BOOL are_legal_characters( const ANSI_STRING *name, UCHAR flags )
++{
++    ULONG i;
++
++    for (i = 0; i < name->Length; i++)
++    {
++        UCHAR ch = name->Buffer[i];
++
++        if (is_lead_byte( ch ))
++        {
++            if (++i == name->Length) return FALSE;
++        }
++        else if (ch < 128 && !(FsRtlLegalAnsiCharacterArray[ch] & flags)) return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL is_fat_name( const ANSI_STRING *name )
++{
++    ULONG i, len = name->Length, dot = len;
++
++    if (len == 1 && name->Buffer[0] == '.') return TRUE;
++    if (len == 2 && name->Buffer[0] == '.' && name->Buffer[1] == '.') return TRUE;
++    if (!len || len > 12 || !are_legal_characters( name, FSRTL_FAT_LEGAL )) return FALSE;
++    for (i = 0; i < len; i++)
++    {
++        if (is_lead_byte( name->Buffer[i] )) i++;
++        else if (name->Buffer[i] == '.')
++        {
++            if (dot != len) return FALSE;
++            dot = i;
++        }
++    }
++    if (!dot || dot > 8 || name->Buffer[dot - 1] == ' ') return FALSE;
++    return dot == len || (dot + 1 < len && len - dot - 1 <= 3 && name->Buffer[len - 1] != ' ');
++}
++
++static BOOL is_hpfs_name( const ANSI_STRING *name )
++{
++    ULONG len = name->Length;
++
++    if (len == 1 && name->Buffer[0] == '.') return TRUE;
++    if (len == 2 && name->Buffer[0] == '.' && name->Buffer[1] == '.') return TRUE;
++    if (!len || len > 255 || !are_legal_characters( name, FSRTL_HPFS_LEGAL )) return FALSE;
++    return name->Buffer[len - 1] != ' ' && name->Buffer[len - 1] != '.';
++}
++
++static BOOL is_legal_dbcs( ANSI_STRING name, BOOL wildcards, BOOL path, BOOL backslash, UCHAR flags,
++                           BOOL (*check)( const ANSI_STRING *name ) )
++{
++    ANSI_STRING first, rest;
++
++    if (!name.Length) return FALSE;
++    if (name.Buffer[0] == '\\')
++    {
++        if (!backslash) return FALSE;
++        if (name.Length == 1) return TRUE;
++        name.Buffer++;
++        name.Length--;
++    }
++    if (!path) return wildcards && FsRtlDoesDbcsContainWildCards( &name ) ?
++                      are_legal_characters( &name, flags | FSRTL_WILD_CHARACTER ) : check( &name );
++    while (name.Length)
++    {
++        if (name.Buffer[0] == '\\') return FALSE;
++        FsRtlDissectDbcs( name, &first, &rest );
++        if (!is_legal_dbcs( first, wildcards, FALSE, FALSE, flags, check )) return FALSE;
++        if (!rest.Length && first.Length != name.Length) return FALSE;  /* a backslash at the end */
++        name = rest;
++    }
++    return TRUE;
++}
++
++/***********************************************************************
++ *           FsRtlIsFatDbcsLegal   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlIsFatDbcsLegal( ANSI_STRING name, BOOLEAN wildcards, BOOLEAN path, BOOLEAN backslash )
++{
++    return is_legal_dbcs( name, wildcards, path, backslash, FSRTL_FAT_LEGAL, is_fat_name );
++}
++
++/***********************************************************************
++ *           FsRtlIsHpfsDbcsLegal   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlIsHpfsDbcsLegal( ANSI_STRING name, BOOLEAN wildcards, BOOLEAN path, BOOLEAN backslash )
++{
++    return is_legal_dbcs( name, wildcards, path, backslash, FSRTL_HPFS_LEGAL, is_hpfs_name );
++}
++
++/***********************************************************************
++ *           RtlOemStringToCountedUnicodeString   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI RtlOemStringToCountedUnicodeString( UNICODE_STRING *dst, const STRING *src, BOOLEAN alloc )
++{
++    ULONG size = (RtlOemStringToUnicodeSize( src ) / sizeof(WCHAR) - 1) * sizeof(WCHAR), done;
++
++    if (!size)
++    {
++        memset( dst, 0, sizeof(*dst) );
++        return STATUS_SUCCESS;
++    }
++    if (size > 0xffff) return STATUS_INVALID_PARAMETER_2;
++    if (alloc)
++    {
++        if (!(dst->Buffer = RtlAllocateHeap( GetProcessHeap(), 0, size ))) return STATUS_NO_MEMORY;
++        dst->MaximumLength = size;
++    }
++    else if (size > dst->MaximumLength) return STATUS_BUFFER_OVERFLOW;
++    dst->Length = size;
++    return RtlOemToUnicodeN( dst->Buffer, size, &done, src->Buffer, src->Length );
++}
++
++/***********************************************************************
++ *           FsRtlIsTotalDeviceFailure   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlIsTotalDeviceFailure( NTSTATUS status )
++{
++    /* these are about a sector */
++    return !NT_SUCCESS( status ) && status != STATUS_CRC_ERROR && status != STATUS_DEVICE_DATA_ERROR;
++}
++
++struct overflow_call
++{
++    void (WINAPI *routine)( void *context, KEVENT *event );
++    void   *context;
++    KEVENT *event;
++};
++
++static DWORD CALLBACK overflow_thread( void *arg )
++{
++    struct overflow_call call = *(struct overflow_call *)arg;
++
++    HeapFree( GetProcessHeap(), 0, arg );
++    init_driver_thread();
++    call.routine( call.context, call.event );
++    return 0;
++}
++
++/***********************************************************************
++ *           FsRtlPostStackOverflow   (NTOSKRNL.EXE.@)
++ *
++ * The routine gets a new stack and sets the event, for which the caller waits.
++ */
++void WINAPI FsRtlPostStackOverflow( void *context, KEVENT *event, void (WINAPI *routine)( void *, KEVENT * ) )
++{
++    struct overflow_call *call = HeapAlloc( GetProcessHeap(), 0, sizeof(*call) );
++    HANDLE thread = NULL;
++
++    TRACE( "%p %p %p\n", context, event, routine );
++    if (call)
++    {
++        call->routine = routine;
++        call->context = context;
++        call->event   = event;
++        thread = CreateThread( NULL, 0, overflow_thread, call, 0, NULL );
++    }
++    if (thread)
++    {
++        CloseHandle( thread );
++        return;
++    }
++    HeapFree( GetProcessHeap(), 0, call );
++    ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++}
++
++/***********************************************************************
++ *           FsRtlPostPagingFileStackOverflow   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlPostPagingFileStackOverflow( void *context, KEVENT *event, void (WINAPI *routine)( void *, KEVENT * ) )
++{
++    FsRtlPostStackOverflow( context, event, routine );
++}
++
+ /***********************************************************************
+  *           FsRtlIsNtstatusExpected   (NTOSKRNL.EXE.@)
+  */
+@@ -1228,6 +1466,22 @@ void * WINAPI FsRtlAllocatePoolWithTag( POOL_TYPE type, SIZE_T size, ULONG tag )
+ }
+ 
+ 
++/***********************************************************************
++ *           FsRtlAllocatePoolWithQuota   (NTOSKRNL.EXE.@)
++ */
++void * WINAPI FsRtlAllocatePoolWithQuota( POOL_TYPE type, SIZE_T size )
++{
++    return FsRtlAllocatePool( type & ~POOL_QUOTA_FAIL_INSTEAD_OF_RAISE, size );
++}
++
++/***********************************************************************
++ *           FsRtlAllocatePoolWithQuotaTag   (NTOSKRNL.EXE.@)
++ */
++void * WINAPI FsRtlAllocatePoolWithQuotaTag( POOL_TYPE type, SIZE_T size, ULONG tag )
++{
++    return FsRtlAllocatePoolWithTag( type & ~POOL_QUOTA_FAIL_INSTEAD_OF_RAISE, size, tag );
++}
++
+ /***********************************************************************
+  *           RtlTestBit   (NTOSKRNL.EXE.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/mcb.c b/dlls/ntoskrnl.exe/mcb.c
+new file mode 100644
+index 00000000..6745dbdd
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/mcb.c
+@@ -0,0 +1,589 @@
++/*
++ * Lists of runs: where the parts of a file are on the disk
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "ntoskrnl_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(fsrtl);
++
++/* Run i goes from the end of run i - 1 to next_vbn.  Neighbours never belong together, and the last run
++ * is no hole. */
++struct run
++{
++    LONGLONG next_vbn;
++    LONGLONG lbn;        /* -1 for a hole */
++};
++
++#define FIRST_RUNS 15
++
++static struct run *get_runs( const BASE_MCB *mcb )
++{
++    return mcb->Mapping;
++}
++
++static LONGLONG get_run_start( const BASE_MCB *mcb, ULONG index )
++{
++    return index ? get_runs( mcb )[index - 1].next_vbn : 0;
++}
++
++/* returns PairCount if it's behind the last run */
++static ULONG find_run( const BASE_MCB *mcb, LONGLONG vbn )
++{
++    ULONG low = 0, high = mcb->PairCount;
++
++    while (low < high)
++    {
++        ULONG mid = (low + high) / 2;
++        if (vbn < get_runs( mcb )[mid].next_vbn) high = mid;
++        else low = mid + 1;
++    }
++    return low;
++}
++
++static BOOL reserve_runs( BASE_MCB *mcb, ULONG count )
++{
++    ULONG size = mcb->MaximumPairCount;
++    struct run *runs;
++
++    if (count <= size) return TRUE;
++    while (size < count) size *= 2;
++    if (!(runs = ExAllocatePoolWithTag( mcb->PoolType, size * sizeof(*runs), 0x4d435346 /* FSCM */ ))) return FALSE;
++    memcpy( runs, mcb->Mapping, mcb->PairCount * sizeof(*runs) );
++    ExFreePoolWithTag( mcb->Mapping, 0 );
++    mcb->Mapping = runs;
++    mcb->MaximumPairCount = size;
++    return TRUE;
++}
++
++static BOOL runs_belong_together( const BASE_MCB *mcb, ULONG index )
++{
++    const struct run *run = get_runs( mcb ) + index;
++
++    if (run[0].lbn == -1 || run[1].lbn == -1) return run[0].lbn == run[1].lbn;
++    return run[0].lbn + run[0].next_vbn - get_run_start( mcb, index ) == run[1].lbn;
++}
++
++static void insert_run( BASE_MCB *mcb, ULONG index, LONGLONG next_vbn, LONGLONG lbn )
++{
++    struct run *run = get_runs( mcb ) + index;
++
++    memmove( run + 1, run, (mcb->PairCount - index) * sizeof(*run) );
++    run->next_vbn = next_vbn;
++    run->lbn = lbn;
++    mcb->PairCount++;
++}
++
++static void delete_runs( BASE_MCB *mcb, ULONG index, ULONG count )
++{
++    struct run *run = get_runs( mcb ) + index;
++
++    memmove( run, run + count, (mcb->PairCount - index - count) * sizeof(*run) );
++    mcb->PairCount -= count;
++}
++
++/* make a run begin here; returns its index */
++static ULONG split_runs( BASE_MCB *mcb, LONGLONG vbn )
++{
++    ULONG index = find_run( mcb, vbn );
++    LONGLONG start = get_run_start( mcb, index ), lbn;
++
++    if (vbn == start) return index;
++    if (index == mcb->PairCount) insert_run( mcb, index, vbn, -1 );
++    else
++    {
++        lbn = get_runs( mcb )[index].lbn;
++        insert_run( mcb, index, vbn, lbn );
++        if (lbn != -1) get_runs( mcb )[index + 1].lbn = lbn + vbn - start;
++    }
++    return index + 1;
++}
++
++/* a run was changed */
++static void merge_runs( BASE_MCB *mcb, ULONG index )
++{
++    if (index + 1 < mcb->PairCount && runs_belong_together( mcb, index ))
++    {
++        get_runs( mcb )[index].next_vbn = get_runs( mcb )[index + 1].next_vbn;
++        delete_runs( mcb, index + 1, 1 );
++    }
++    if (index && index < mcb->PairCount && runs_belong_together( mcb, index - 1 ))
++    {
++        get_runs( mcb )[index - 1].next_vbn = get_runs( mcb )[index].next_vbn;
++        delete_runs( mcb, index, 1 );
++    }
++    while (mcb->PairCount && get_runs( mcb )[mcb->PairCount - 1].lbn == -1) mcb->PairCount--;
++}
++
++static BOOL set_run( BASE_MCB *mcb, LONGLONG vbn, LONGLONG end, LONGLONG lbn )
++{
++    ULONG first, last;
++
++    if (!reserve_runs( mcb, mcb->PairCount + 3 )) return FALSE;
++    first = split_runs( mcb, vbn );
++    last = split_runs( mcb, end );
++    if (first == last)  /* behind the last one */
++    {
++        insert_run( mcb, first, end, lbn );
++        last++;
++    }
++    get_runs( mcb )[last - 1].lbn = lbn;
++    delete_runs( mcb, first, last - first - 1 );
++    merge_runs( mcb, first );
++    return TRUE;
++}
++
++/***********************************************************************
++ *           FsRtlInitializeBaseMcbEx   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlInitializeBaseMcbEx( BASE_MCB *mcb, POOL_TYPE type, USHORT flags )
++{
++    mcb->PairCount        = 0;
++    mcb->MaximumPairCount = 0;
++    mcb->PoolType         = type;
++    mcb->Flags            = flags;
++    if (!(mcb->Mapping = ExAllocatePoolWithTag( type, FIRST_RUNS * sizeof(struct run), 0x4d435346 )))
++    {
++        if (flags & MCB_FLAG_RAISE_ON_ALLOCATION_FAILURE) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++        return FALSE;
++    }
++    mcb->MaximumPairCount = FIRST_RUNS;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           FsRtlInitializeBaseMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlInitializeBaseMcb( BASE_MCB *mcb, POOL_TYPE type )
++{
++    FsRtlInitializeBaseMcbEx( mcb, type, MCB_FLAG_RAISE_ON_ALLOCATION_FAILURE );
++}
++
++/***********************************************************************
++ *           FsRtlUninitializeBaseMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlUninitializeBaseMcb( BASE_MCB *mcb )
++{
++    ExFreePoolWithTag( mcb->Mapping, 0 );
++    mcb->Mapping = NULL;
++    mcb->PairCount = mcb->MaximumPairCount = 0;
++}
++
++/***********************************************************************
++ *           FsRtlResetBaseMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlResetBaseMcb( BASE_MCB *mcb )
++{
++    mcb->PairCount = 0;
++}
++
++/***********************************************************************
++ *           FsRtlAddBaseMcbEntryEx   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI FsRtlAddBaseMcbEntryEx( BASE_MCB *mcb, LONGLONG vbn, LONGLONG lbn, LONGLONG count )
++{
++    LONGLONG end = vbn + count;
++    ULONG i;
++
++    TRACE( "%p %s %s %s\n", mcb, wine_dbgstr_longlong( vbn ), wine_dbgstr_longlong( lbn ), wine_dbgstr_longlong( count ));
++
++    if (count <= 0) return count ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
++
++    /* what is there already must not become something else */
++    for (i = find_run( mcb, vbn ); i < mcb->PairCount; i++)
++    {
++        LONGLONG start = get_run_start( mcb, i );
++
++        if (start >= end) break;
++        if (get_runs( mcb )[i].lbn != -1 && get_runs( mcb )[i].lbn - start != lbn - vbn) return STATUS_UNSUCCESSFUL;
++    }
++    if (set_run( mcb, vbn, end, lbn )) return STATUS_SUCCESS;
++    if (mcb->Flags & MCB_FLAG_RAISE_ON_ALLOCATION_FAILURE) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++    return STATUS_INSUFFICIENT_RESOURCES;
++}
++
++/***********************************************************************
++ *           FsRtlAddBaseMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlAddBaseMcbEntry( BASE_MCB *mcb, LONGLONG vbn, LONGLONG lbn, LONGLONG count )
++{
++    return !FsRtlAddBaseMcbEntryEx( mcb, vbn, lbn, count );
++}
++
++/***********************************************************************
++ *           FsRtlRemoveBaseMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlRemoveBaseMcbEntry( BASE_MCB *mcb, LONGLONG vbn, LONGLONG count )
++{
++    LONGLONG last = get_run_start( mcb, mcb->PairCount ), end = count < MAXLONGLONG - vbn ? vbn + count : MAXLONGLONG;
++
++    TRACE( "%p %s %s\n", mcb, wine_dbgstr_longlong( vbn ), wine_dbgstr_longlong( count ));
++
++    if (count <= 0 || vbn >= last) return TRUE;
++    if (set_run( mcb, vbn, min( end, last ), -1 )) return TRUE;
++    if (mcb->Flags & MCB_FLAG_RAISE_ON_ALLOCATION_FAILURE) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++    return FALSE;
++}
++
++/***********************************************************************
++ *           FsRtlTruncateBaseMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlTruncateBaseMcb( BASE_MCB *mcb, LONGLONG vbn )
++{
++    ULONG index = find_run( mcb, vbn );
++
++    TRACE( "%p %s\n", mcb, wine_dbgstr_longlong( vbn ));
++
++    if (index == mcb->PairCount) return;
++    if (get_run_start( mcb, index ) < vbn) get_runs( mcb )[index++].next_vbn = vbn;
++    mcb->PairCount = index;
++    if (index) merge_runs( mcb, index - 1 );
++}
++
++/***********************************************************************
++ *           FsRtlLookupBaseMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlLookupBaseMcbEntry( BASE_MCB *mcb, LONGLONG vbn, LONGLONG *lbn, LONGLONG *count_from_lbn,
++                                        LONGLONG *start_lbn, LONGLONG *count_from_start, ULONG *index )
++{
++    ULONG i = find_run( mcb, vbn );
++    LONGLONG start;
++    struct run run;
++
++    if (i == mcb->PairCount || vbn < 0) return FALSE;
++    start = get_run_start( mcb, i );
++    run = get_runs( mcb )[i];
++    if (lbn) *lbn = run.lbn == -1 ? -1 : run.lbn + vbn - start;
++    if (count_from_lbn) *count_from_lbn = run.next_vbn - vbn;
++    if (start_lbn) *start_lbn = run.lbn;
++    if (count_from_start) *count_from_start = run.next_vbn - start;
++    if (index) *index = i;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           FsRtlLookupLastBaseMcbEntryAndIndex   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlLookupLastBaseMcbEntryAndIndex( BASE_MCB *mcb, LONGLONG *vbn, LONGLONG *lbn, ULONG *index )
++{
++    struct run run;
++
++    if (!mcb->PairCount) return FALSE;
++    run = get_runs( mcb )[mcb->PairCount - 1];
++    *vbn = run.next_vbn - 1;
++    *lbn = run.lbn + *vbn - get_run_start( mcb, mcb->PairCount - 1 );
++    *index = mcb->PairCount - 1;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           FsRtlLookupLastBaseMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlLookupLastBaseMcbEntry( BASE_MCB *mcb, LONGLONG *vbn, LONGLONG *lbn )
++{
++    ULONG index;
++
++    return FsRtlLookupLastBaseMcbEntryAndIndex( mcb, vbn, lbn, &index );
++}
++
++/***********************************************************************
++ *           FsRtlNumberOfRunsInBaseMcb   (NTOSKRNL.EXE.@)
++ */
++ULONG WINAPI FsRtlNumberOfRunsInBaseMcb( BASE_MCB *mcb )
++{
++    return mcb->PairCount;
++}
++
++/***********************************************************************
++ *           FsRtlGetNextBaseMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlGetNextBaseMcbEntry( BASE_MCB *mcb, ULONG index, LONGLONG *vbn, LONGLONG *lbn, LONGLONG *count )
++{
++    if (index >= mcb->PairCount) return FALSE;
++    *vbn = get_run_start( mcb, index );
++    *lbn = get_runs( mcb )[index].lbn;
++    *count = get_runs( mcb )[index].next_vbn - *vbn;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           FsRtlSplitBaseMcb   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlSplitBaseMcb( BASE_MCB *mcb, LONGLONG vbn, LONGLONG amount )
++{
++    ULONG index = find_run( mcb, vbn ), i;
++
++    TRACE( "%p %s %s\n", mcb, wine_dbgstr_longlong( vbn ), wine_dbgstr_longlong( amount ));
++
++    if (index == mcb->PairCount || amount <= 0) return TRUE;
++    if (!reserve_runs( mcb, mcb->PairCount + 2 ))
++    {
++        if (mcb->Flags & MCB_FLAG_RAISE_ON_ALLOCATION_FAILURE) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++        return FALSE;
++    }
++    index = split_runs( mcb, vbn );
++    insert_run( mcb, index, vbn, -1 );
++    for (i = index; i < mcb->PairCount; i++) get_runs( mcb )[i].next_vbn += amount;
++    merge_runs( mcb, index );
++    return TRUE;
++}
++
++/*
++ * The same with a lock
++ */
++
++/***********************************************************************
++ *           FsRtlInitializeLargeMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlInitializeLargeMcb( LARGE_MCB *mcb, POOL_TYPE type )
++{
++    if (!(mcb->GuardedMutex = ExAllocatePoolWithTag( NonPagedPool, sizeof(*mcb->GuardedMutex), 0x4d435346 )))
++        ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++    KeInitializeGuardedMutex( mcb->GuardedMutex );
++    if (FsRtlInitializeBaseMcbEx( &mcb->BaseMcb, type, 0 )) return;
++    ExFreePoolWithTag( mcb->GuardedMutex, 0 );
++    mcb->GuardedMutex = NULL;
++    ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++}
++
++/***********************************************************************
++ *           FsRtlUninitializeLargeMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlUninitializeLargeMcb( LARGE_MCB *mcb )
++{
++    if (!mcb->GuardedMutex) return;
++    ExFreePoolWithTag( mcb->GuardedMutex, 0 );
++    mcb->GuardedMutex = NULL;
++    FsRtlUninitializeBaseMcb( &mcb->BaseMcb );
++}
++
++/***********************************************************************
++ *           FsRtlResetLargeMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlResetLargeMcb( LARGE_MCB *mcb, BOOLEAN synchronized )
++{
++    if (!synchronized) KeAcquireGuardedMutex( mcb->GuardedMutex );
++    FsRtlResetBaseMcb( &mcb->BaseMcb );
++    if (!synchronized) KeReleaseGuardedMutex( mcb->GuardedMutex );
++}
++
++/***********************************************************************
++ *           FsRtlTruncateLargeMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlTruncateLargeMcb( LARGE_MCB *mcb, LONGLONG vbn )
++{
++    KeAcquireGuardedMutex( mcb->GuardedMutex );
++    FsRtlTruncateBaseMcb( &mcb->BaseMcb, vbn );
++    KeReleaseGuardedMutex( mcb->GuardedMutex );
++}
++
++/***********************************************************************
++ *           FsRtlAddLargeMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlAddLargeMcbEntry( LARGE_MCB *mcb, LONGLONG vbn, LONGLONG lbn, LONGLONG count )
++{
++    NTSTATUS status;
++
++    KeAcquireGuardedMutex( mcb->GuardedMutex );
++    status = FsRtlAddBaseMcbEntryEx( &mcb->BaseMcb, vbn, lbn, count );
++    KeReleaseGuardedMutex( mcb->GuardedMutex );
++    if (status == STATUS_INSUFFICIENT_RESOURCES) ExRaiseStatus( status );
++    return !status;
++}
++
++/***********************************************************************
++ *           FsRtlRemoveLargeMcbEntry   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlRemoveLargeMcbEntry( LARGE_MCB *mcb, LONGLONG vbn, LONGLONG count )
++{
++    BOOLEAN ret;
++
++    KeAcquireGuardedMutex( mcb->GuardedMutex );
++    ret = FsRtlRemoveBaseMcbEntry( &mcb->BaseMcb, vbn, count );
++    KeReleaseGuardedMutex( mcb->GuardedMutex );
++    if (!ret) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++}
++
++/***********************************************************************
++ *           FsRtlLookupLargeMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlLookupLargeMcbEntry( LARGE_MCB *mcb, LONGLONG vbn, LONGLONG *lbn, LONGLONG *count_from_lbn,
++                                         LONGLONG *start_lbn, LONGLONG *count_from_start, ULONG *index )
++{
++    BOOLEAN ret;
++
++    KeAcquireGuardedMutex( mcb->GuardedMutex );
++    ret = FsRtlLookupBaseMcbEntry( &mcb->BaseMcb, vbn, lbn, count_from_lbn, start_lbn, count_from_start, index );
++    KeReleaseGuardedMutex( mcb->GuardedMutex );
++    return ret;
++}
++
++/***********************************************************************
++ *           FsRtlLookupLastLargeMcbEntryAndIndex   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlLookupLastLargeMcbEntryAndIndex( LARGE_MCB *mcb, LONGLONG *vbn, LONGLONG *lbn, ULONG *index )
++{
++    BOOLEAN ret;
++
++    KeAcquireGuardedMutex( mcb->GuardedMutex );
++    ret = FsRtlLookupLastBaseMcbEntryAndIndex( &mcb->BaseMcb, vbn, lbn, index );
++    KeReleaseGuardedMutex( mcb->GuardedMutex );
++    return ret;
++}
++
++/***********************************************************************
++ *           FsRtlLookupLastLargeMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlLookupLastLargeMcbEntry( LARGE_MCB *mcb, LONGLONG *vbn, LONGLONG *lbn )
++{
++    ULONG index;
++
++    return FsRtlLookupLastLargeMcbEntryAndIndex( mcb, vbn, lbn, &index );
++}
++
++/***********************************************************************
++ *           FsRtlNumberOfRunsInLargeMcb   (NTOSKRNL.EXE.@)
++ */
++ULONG WINAPI FsRtlNumberOfRunsInLargeMcb( LARGE_MCB *mcb )
++{
++    ULONG ret;
++
++    KeAcquireGuardedMutex( mcb->GuardedMutex );
++    ret = mcb->BaseMcb.PairCount;
++    KeReleaseGuardedMutex( mcb->GuardedMutex );
++    return ret;
++}
++
++/***********************************************************************
++ *           FsRtlGetNextLargeMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlGetNextLargeMcbEntry( LARGE_MCB *mcb, ULONG index, LONGLONG *vbn, LONGLONG *lbn, LONGLONG *count )
++{
++    BOOLEAN ret;
++
++    KeAcquireGuardedMutex( mcb->GuardedMutex );
++    ret = FsRtlGetNextBaseMcbEntry( &mcb->BaseMcb, index, vbn, lbn, count );
++    KeReleaseGuardedMutex( mcb->GuardedMutex );
++    return ret;
++}
++
++/***********************************************************************
++ *           FsRtlSplitLargeMcb   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlSplitLargeMcb( LARGE_MCB *mcb, LONGLONG vbn, LONGLONG amount )
++{
++    BOOLEAN ret;
++
++    KeAcquireGuardedMutex( mcb->GuardedMutex );
++    ret = FsRtlSplitBaseMcb( &mcb->BaseMcb, vbn, amount );
++    KeReleaseGuardedMutex( mcb->GuardedMutex );
++    if (!ret) ExRaiseStatus( STATUS_INSUFFICIENT_RESOURCES );
++    return ret;
++}
++
++/*
++ * The oldest functions have 32-bit numbers
++ */
++
++/***********************************************************************
++ *           FsRtlInitializeMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlInitializeMcb( MCB *mcb, POOL_TYPE type )
++{
++    FsRtlInitializeLargeMcb( (LARGE_MCB *)mcb, type );
++}
++
++/***********************************************************************
++ *           FsRtlUninitializeMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlUninitializeMcb( MCB *mcb )
++{
++    FsRtlUninitializeLargeMcb( (LARGE_MCB *)mcb );
++}
++
++/***********************************************************************
++ *           FsRtlTruncateMcb   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlTruncateMcb( MCB *mcb, ULONG vbn )
++{
++    FsRtlTruncateLargeMcb( (LARGE_MCB *)mcb, vbn );
++}
++
++/***********************************************************************
++ *           FsRtlAddMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlAddMcbEntry( MCB *mcb, ULONG vbn, ULONG lbn, ULONG count )
++{
++    return FsRtlAddLargeMcbEntry( (LARGE_MCB *)mcb, vbn, lbn, count );
++}
++
++/***********************************************************************
++ *           FsRtlRemoveMcbEntry   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlRemoveMcbEntry( MCB *mcb, ULONG vbn, ULONG count )
++{
++    FsRtlRemoveLargeMcbEntry( (LARGE_MCB *)mcb, vbn, count );
++}
++
++/***********************************************************************
++ *           FsRtlLookupMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlLookupMcbEntry( MCB *mcb, ULONG vbn, ULONG *lbn, ULONG *count, ULONG *index )
++{
++    LONGLONG large_lbn, large_count;
++
++    if (!FsRtlLookupLargeMcbEntry( (LARGE_MCB *)mcb, vbn, &large_lbn, &large_count, NULL, NULL, index )) return FALSE;
++    *lbn = large_lbn;
++    if (count) *count = large_count;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           FsRtlLookupLastMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlLookupLastMcbEntry( MCB *mcb, ULONG *vbn, ULONG *lbn )
++{
++    LONGLONG large_vbn, large_lbn;
++
++    if (!FsRtlLookupLastLargeMcbEntry( (LARGE_MCB *)mcb, &large_vbn, &large_lbn )) return FALSE;
++    *vbn = large_vbn;
++    *lbn = large_lbn;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           FsRtlNumberOfRunsInMcb   (NTOSKRNL.EXE.@)
++ */
++ULONG WINAPI FsRtlNumberOfRunsInMcb( MCB *mcb )
++{
++    return FsRtlNumberOfRunsInLargeMcb( (LARGE_MCB *)mcb );
++}
++
++/***********************************************************************
++ *           FsRtlGetNextMcbEntry   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlGetNextMcbEntry( MCB *mcb, ULONG index, ULONG *vbn, ULONG *lbn, ULONG *count )
++{
++    LONGLONG large_vbn, large_lbn, large_count;
++
++    if (!FsRtlGetNextLargeMcbEntry( (LARGE_MCB *)mcb, index, &large_vbn, &large_lbn, &large_count )) return FALSE;
++    *vbn = large_vbn;
++    *lbn = large_lbn;
++    *count = large_count;
++    return TRUE;
++}
+diff --git a/dlls/ntoskrnl.exe/misc.c b/dlls/ntoskrnl.exe/misc.c
+index 4af5d4b3..50112425 100644
+--- a/dlls/ntoskrnl.exe/misc.c
++++ b/dlls/ntoskrnl.exe/misc.c
+@@ -556,14 +556,6 @@ void * WINAPI IoGetTransactionParameterBlock( FILE_OBJECT *file )
+     return NULL;
+ }
+ 
+-/***********************************************************************
+- *           IoRegisterLastChanceShutdownNotification   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoRegisterLastChanceShutdownNotification( DEVICE_OBJECT *device )
+-{
+-    return IoRegisterShutdownNotification( device );
+-}
+-
+ /***********************************************************************
+  *           IoRegisterContainerNotification   (NTOSKRNL.EXE.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 58c41b5a..e12bf216 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1883,6 +1883,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+         RtlWaitOnAddress( &running_requests, &count, sizeof(count), &delay );
+     }
+     if (count) WARN( "%ld requests are still running\n", count );
++    shutdown_file_systems();
+ 
+     /* Native PnP drivers expect that all of their devices will be removed when
+      * their unload routine is called. Moreover, we cannot unload a module
+@@ -2539,6 +2540,7 @@ DEVICE_OBJECT *alloc_device_object( DRIVER_OBJECT *driver, DEVICE_TYPE type, ULO
+     device->StackSize             = 1;
+     device->SectorSize            = 512;
+     device->DeviceObjectExtension = (struct _DEVOBJ_EXTENSION *)wine_device;
++    device->SecurityDescriptor    = get_device_security();
+     if (ext_size) device->DeviceExtension = device + 1;
+     KeInitializeEvent( &device->DeviceLock, SynchronizationEvent, TRUE );
+     KeInitializeDeviceQueue( &device->DeviceQueue );
+@@ -2969,25 +2971,6 @@ void WINAPI IoRegisterBootDriverReinitialization(DRIVER_OBJECT *driver, PDRIVER_
+     FIXME("driver %p, proc %p, ctx %p, stub!\n", driver, proc, ctx);
+ }
+ 
+-/***********************************************************************
+- *           IoRegisterShutdownNotification    (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoRegisterShutdownNotification( PDEVICE_OBJECT obj )
+-{
+-    FIXME( "stub: %p\n", obj );
+-    return STATUS_SUCCESS;
+-}
+-
+-
+-/***********************************************************************
+- *           IoUnregisterShutdownNotification    (NTOSKRNL.EXE.@)
+- */
+-VOID WINAPI IoUnregisterShutdownNotification( PDEVICE_OBJECT obj )
+-{
+-    FIXME( "stub: %p\n", obj );
+-}
+-
+-
+ /***********************************************************************
+  *           IoReportResourceForDetection   (NTOSKRNL.EXE.@)
+  */
+@@ -3064,6 +3047,16 @@ VOID WINAPI IoCompleteRequest( IRP *irp, UCHAR priority_boost )
+             IoMarkIrpPending( irp );  /* that is what a completion routine has to do */
+     }
+ 
++    if (irp->Flags & IRP_ASSOCIATED_IRP)
++    {
++        IRP *master = irp->AssociatedIrp.MasterIrp;
++
++        free_irp_mdls( irp );
++        IoFreeIrp( irp );
++        if (!InterlockedDecrement( &master->AssociatedIrp.IrpCount )) IoCompleteRequest( master, priority_boost );
++        return;
++    }
++
+     copy_irp_output( irp );
+     if (irp->Flags & IRP_DEALLOCATE_BUFFER) ExFreePool( irp->AssociatedIrp.SystemBuffer );
+     free_irp_mdls( irp );
+@@ -3074,6 +3067,25 @@ VOID WINAPI IoCompleteRequest( IRP *irp, UCHAR priority_boost )
+ }
+ 
+ 
++/***********************************************************************
++ *           IoMakeAssociatedIrp   (NTOSKRNL.EXE.@)
++ *
++ * A driver splits a request.  It sets the number of parts in the request itself, which ends with the last of them.
++ */
++IRP * WINAPI IoMakeAssociatedIrp( IRP *master, CCHAR stack_size )
++{
++    IRP *irp = IoAllocateIrp( stack_size, FALSE );
++
++    TRACE( "%p %d -> %p\n", master, stack_size, irp );
++
++    if (!irp) return NULL;
++    irp->Flags |= IRP_ASSOCIATED_IRP;
++    irp->AssociatedIrp.MasterIrp = master;
++    irp->Tail.Overlay.Thread = master->Tail.Overlay.Thread;
++    return irp;
++}
++
++
+ /***********************************************************************
+  *           IofCompleteRequest   (NTOSKRNL.EXE.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index e733e9c1..abf2a752 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -99,37 +99,37 @@
+ @ stub CcFastReadWait
+ @ stdcall CcFlushCache(ptr ptr long ptr)
+ @ stdcall CcGetDirtyPages(ptr ptr ptr ptr)
+-@ stub CcGetFileObjectFromBcb
++@ stdcall CcGetFileObjectFromBcb(ptr)
+ @ stdcall CcGetFileObjectFromSectionPtrs(ptr)
+ @ stdcall CcGetFileObjectFromSectionPtrsRef(ptr)
+-@ stub CcGetFlushedValidData
+-@ stub CcGetLsnForFileObject
++@ stdcall CcGetFlushedValidData(ptr long)
++@ stdcall CcGetLsnForFileObject(ptr ptr)
+ @ stdcall CcInitializeCacheMap(ptr ptr long ptr ptr)
+ @ stdcall CcIsThereDirtyData(ptr)
+-@ stub CcMapData
++@ stdcall CcMapData(ptr ptr long long ptr ptr)
+ @ stdcall CcMdlRead(ptr ptr long ptr ptr)
+ @ stdcall CcMdlReadComplete(ptr ptr)
+ @ stdcall CcMdlWriteAbort(ptr ptr)
+ @ stdcall CcMdlWriteComplete(ptr ptr ptr)
+-@ stub CcPinMappedData
+-@ stub CcPinRead
++@ stdcall CcPinMappedData(ptr ptr long long ptr)
++@ stdcall CcPinRead(ptr ptr long long ptr ptr)
+ @ stdcall CcPrepareMdlWrite(ptr ptr long ptr ptr)
+-@ stub CcPreparePinWrite
++@ stdcall CcPreparePinWrite(ptr ptr long long long ptr ptr)
+ @ stdcall CcPurgeCacheSection(ptr ptr long long)
+-@ stub CcRemapBcb
+-@ stub CcRepinBcb
++@ stdcall CcRemapBcb(ptr)
++@ stdcall CcRepinBcb(ptr)
+ @ stdcall CcScheduleReadAhead(ptr ptr long)
+ @ stdcall CcSetAdditionalCacheAttributes(ptr long long)
+-@ stub CcSetBcbOwnerPointer
++@ stdcall CcSetBcbOwnerPointer(ptr ptr)
+ @ stdcall CcSetDirtyPageThreshold(ptr long)
+-@ stub CcSetDirtyPinnedData
++@ stdcall CcSetDirtyPinnedData(ptr ptr)
+ @ stdcall CcSetFileSizes(ptr ptr)
+-@ stub CcSetLogHandleForFile
++@ stdcall CcSetLogHandleForFile(ptr ptr ptr)
+ @ stdcall CcSetReadAheadGranularity(ptr long)
+ @ stdcall CcUninitializeCacheMap(ptr ptr ptr)
+-@ stub CcUnpinData
+-@ stub CcUnpinDataForThread
+-@ stub CcUnpinRepinnedBcb
++@ stdcall CcUnpinData(ptr)
++@ stdcall CcUnpinDataForThread(ptr long)
++@ stdcall CcUnpinRepinnedBcb(ptr long ptr)
+ @ stdcall CcWaitForCurrentLazyWriterActivity()
+ @ stdcall CcZeroData(ptr ptr ptr long)
+ @ stdcall CmCallbackGetKeyObjectID(ptr ptr ptr ptr)
+@@ -269,21 +269,24 @@
+ @ stub Exi386InterlockedIncrementLong
+ @ stdcall FsRtlAcknowledgeEcp(ptr)
+ @ stdcall FsRtlAcquireFileExclusive(ptr)
+-@ stub FsRtlAddLargeMcbEntry
+-@ stub FsRtlAddMcbEntry
+-@ stub FsRtlAddToTunnelCache
++@ stdcall FsRtlAddBaseMcbEntry(ptr int64 int64 int64)
++@ stdcall FsRtlAddBaseMcbEntryEx(ptr int64 int64 int64)
++@ stdcall FsRtlAddLargeMcbEntry(ptr int64 int64 int64)
++@ stdcall FsRtlAddMcbEntry(ptr long long long)
++@ stdcall FsRtlAddToTunnelCache(ptr int64 ptr ptr long long ptr)
+ @ stdcall FsRtlAllocateExtraCreateParameter(ptr long long ptr long ptr)
+ @ stdcall FsRtlAllocateExtraCreateParameterList(long ptr)
+ @ stdcall FsRtlAllocateFileLock(ptr ptr)
+ @ stdcall FsRtlAllocatePool(ptr long)
+-@ stub FsRtlAllocatePoolWithQuota
+-@ stub FsRtlAllocatePoolWithQuotaTag
++@ stdcall FsRtlAllocatePoolWithQuota(ptr long)
++@ stdcall FsRtlAllocatePoolWithQuotaTag(ptr long long)
+ @ stdcall FsRtlAllocatePoolWithTag(ptr long long)
+ @ stub FsRtlAllocateResource
+ @ stdcall FsRtlAreNamesEqual(ptr ptr long ptr)
+ @ stdcall FsRtlAreThereCurrentOrInProgressFileLocks(ptr)
+ @ stdcall FsRtlAreThereWaitingFileLocks(ptr)
+-@ stub FsRtlBalanceReads
++@ stdcall FsRtlAreVolumeStartupApplicationsComplete()
++@ stdcall FsRtlBalanceReads(ptr)
+ @ stdcall FsRtlCheckLockForReadAccess(ptr ptr)
+ @ stdcall FsRtlCheckLockForWriteAccess(ptr ptr)
+ @ stdcall FsRtlCheckOplock(ptr ptr ptr ptr ptr)
+@@ -293,12 +296,12 @@
+ @ stdcall FsRtlCurrentBatchOplock(ptr)
+ @ stdcall FsRtlCurrentOplock(ptr)
+ @ stdcall FsRtlCurrentOplockH(ptr)
+-@ stub FsRtlDeleteKeyFromTunnelCache
+-@ stub FsRtlDeleteTunnelCache
++@ stdcall FsRtlDeleteKeyFromTunnelCache(ptr int64)
++@ stdcall FsRtlDeleteTunnelCache(ptr)
+ @ stdcall FsRtlDeregisterUncProvider(long)
+-@ stub FsRtlDissectDbcs
++@ stdcall FsRtlDissectDbcs(int64 ptr ptr)
+ @ stdcall FsRtlDissectName(int64 ptr ptr)
+-@ stub FsRtlDoesDbcsContainWildCards
++@ stdcall FsRtlDoesDbcsContainWildCards(ptr)
+ @ stdcall FsRtlDoesNameContainWildCards(ptr)
+ @ stdcall FsRtlFastCheckLockForRead(ptr ptr ptr long ptr ptr)
+ @ stdcall FsRtlFastCheckLockForWrite(ptr ptr ptr long ptr ptr)
+@@ -306,43 +309,49 @@
+ @ stdcall FsRtlFastUnlockAllByKey(ptr ptr ptr long ptr)
+ @ stdcall FsRtlFastUnlockSingle(ptr ptr ptr ptr ptr long ptr long)
+ @ stdcall FsRtlFindExtraCreateParameter(ptr ptr ptr ptr)
+-@ stub FsRtlFindInTunnelCache
++@ stdcall FsRtlFindInTunnelCache(ptr int64 ptr ptr ptr ptr ptr)
+ @ stdcall FsRtlFreeExtraCreateParameter(ptr)
+ @ stdcall FsRtlFreeExtraCreateParameterList(ptr)
+ @ stdcall FsRtlFreeFileLock(ptr)
+ @ stdcall FsRtlGetEcpListFromIrp(ptr ptr)
+ @ stdcall FsRtlGetFileSize(ptr ptr)
++@ stdcall FsRtlGetNextBaseMcbEntry(ptr long ptr ptr ptr)
+ @ stdcall FsRtlGetNextExtraCreateParameter(ptr ptr ptr ptr ptr)
+ @ stdcall FsRtlGetNextFileLock(ptr long)
+-@ stub FsRtlGetNextLargeMcbEntry
+-@ stub FsRtlGetNextMcbEntry
++@ stdcall FsRtlGetNextLargeMcbEntry(ptr long ptr ptr ptr)
++@ stdcall FsRtlGetNextMcbEntry(ptr long ptr ptr ptr)
+ @ stub FsRtlIncrementCcFastReadNoWait
+ @ stub FsRtlIncrementCcFastReadNotPossible
+ @ stub FsRtlIncrementCcFastReadResourceMiss
+ @ stub FsRtlIncrementCcFastReadWait
++@ stdcall FsRtlInitializeBaseMcb(ptr long)
++@ stdcall FsRtlInitializeBaseMcbEx(ptr long long)
+ @ stdcall FsRtlInitializeFileLock(ptr ptr ptr)
+-@ stub FsRtlInitializeLargeMcb
+-@ stub FsRtlInitializeMcb
++@ stdcall FsRtlInitializeLargeMcb(ptr long)
++@ stdcall FsRtlInitializeMcb(ptr long)
+ @ stdcall FsRtlInitializeOplock(ptr)
+-@ stub FsRtlInitializeTunnelCache
++@ stdcall FsRtlInitializeTunnelCache(ptr)
+ @ stdcall FsRtlInsertExtraCreateParameter(ptr ptr)
+ @ stub FsRtlInsertPerFileObjectContext
+ @ stdcall FsRtlInsertPerStreamContext(ptr ptr)
+-@ stub FsRtlIsDbcsInExpression
++@ stdcall FsRtlIsDbcsInExpression(ptr ptr)
+ @ stdcall FsRtlIsEcpAcknowledged(ptr)
+ @ stdcall FsRtlIsEcpFromUserMode(ptr)
+-@ stub FsRtlIsFatDbcsLegal
+-@ stub FsRtlIsHpfsDbcsLegal
++@ stdcall FsRtlIsFatDbcsLegal(int64 long long long)
++@ stdcall FsRtlIsHpfsDbcsLegal(int64 long long long)
+ @ stdcall FsRtlIsNameInExpression(ptr ptr long ptr)
+ @ stdcall FsRtlIsNtstatusExpected(long)
+ @ stdcall FsRtlIsPagingFile(ptr)
+-@ stub FsRtlIsTotalDeviceFailure
++@ stdcall FsRtlIsTotalDeviceFailure(long)
+ @ extern FsRtlLegalAnsiCharacterArray
+-@ stub FsRtlLookupLargeMcbEntry
+-@ stub FsRtlLookupLastLargeMcbEntry
+-@ stub FsRtlLookupLastLargeMcbEntryAndIndex
+-@ stub FsRtlLookupLastMcbEntry
+-@ stub FsRtlLookupMcbEntry
++@ stdcall FsRtlLookupBaseMcbEntry(ptr int64 ptr ptr ptr ptr ptr)
++@ stdcall FsRtlLookupLargeMcbEntry(ptr int64 ptr ptr ptr ptr ptr)
++@ stdcall FsRtlLookupLastBaseMcbEntry(ptr ptr ptr)
++@ stdcall FsRtlLookupLastBaseMcbEntryAndIndex(ptr ptr ptr ptr)
++@ stdcall FsRtlLookupLastLargeMcbEntry(ptr ptr ptr)
++@ stdcall FsRtlLookupLastLargeMcbEntryAndIndex(ptr ptr ptr ptr)
++@ stdcall FsRtlLookupLastMcbEntry(ptr ptr ptr)
++@ stdcall FsRtlLookupMcbEntry(ptr long ptr ptr ptr)
+ @ stub FsRtlLookupPerFileObjectContext
+ @ stdcall FsRtlLookupPerStreamContextInternal(ptr ptr ptr)
+ @ stub FsRtlMdlRead
+@@ -364,9 +373,11 @@
+ @ stdcall FsRtlNotifyInitializeSync(ptr)
+ @ stub FsRtlNotifyReportChange
+ @ stdcall FsRtlNotifyUninitializeSync(ptr)
+-@ stub FsRtlNotifyVolumeEvent
+-@ stub FsRtlNumberOfRunsInLargeMcb
+-@ stub FsRtlNumberOfRunsInMcb
++@ stdcall FsRtlNotifyVolumeEvent(ptr long)
++@ stdcall FsRtlNotifyVolumeEventEx(ptr long ptr)
++@ stdcall FsRtlNumberOfRunsInBaseMcb(ptr)
++@ stdcall FsRtlNumberOfRunsInLargeMcb(ptr)
++@ stdcall FsRtlNumberOfRunsInMcb(ptr)
+ @ stdcall FsRtlOplockBreakH(ptr ptr long ptr ptr ptr)
+ @ stdcall FsRtlOplockBreakToNone(ptr ptr ptr ptr ptr ptr)
+ @ stdcall FsRtlOplockBreakToNoneEx(ptr ptr long ptr ptr ptr)
+@@ -374,8 +385,8 @@
+ @ stdcall FsRtlOplockFsctrlEx(ptr ptr long long)
+ @ stdcall FsRtlOplockIsFastIoPossible(ptr)
+ @ stdcall FsRtlOplockIsSharedRequest(ptr)
+-@ stub FsRtlPostPagingFileStackOverflow
+-@ stub FsRtlPostStackOverflow
++@ stdcall FsRtlPostPagingFileStackOverflow(ptr ptr ptr)
++@ stdcall FsRtlPostStackOverflow(ptr ptr ptr)
+ @ stub FsRtlPrepareMdlWrite
+ @ stdcall FsRtlPrepareMdlWriteDev(ptr ptr long long ptr ptr ptr)
+ @ stdcall FsRtlPrivateLock(ptr ptr ptr ptr ptr long long long ptr ptr ptr long)
+@@ -384,21 +395,26 @@
+ @ stdcall FsRtlRegisterUncProvider(ptr ptr long)
+ @ stdcall FsRtlRegisterUncProviderEx(ptr ptr ptr long)
+ @ stdcall FsRtlReleaseFile(ptr)
++@ stdcall FsRtlRemoveBaseMcbEntry(ptr int64 int64)
+ @ stdcall FsRtlRemoveExtraCreateParameter(ptr ptr ptr ptr)
+-@ stub FsRtlRemoveLargeMcbEntry
+-@ stub FsRtlRemoveMcbEntry
++@ stdcall FsRtlRemoveLargeMcbEntry(ptr int64 int64)
++@ stdcall FsRtlRemoveMcbEntry(ptr long long)
+ @ stub FsRtlRemovePerFileObjectContext
+ @ stdcall FsRtlRemovePerStreamContext(ptr ptr ptr)
+-@ stub FsRtlResetLargeMcb
++@ stdcall FsRtlResetBaseMcb(ptr)
++@ stdcall FsRtlResetLargeMcb(ptr long)
+ @ stdcall FsRtlSetEcpListIntoIrp(ptr ptr)
+-@ stub FsRtlSplitLargeMcb
++@ stdcall FsRtlSplitBaseMcb(ptr int64 int64)
++@ stdcall FsRtlSplitLargeMcb(ptr int64 int64)
+ @ stub FsRtlSyncVolumes
+ @ stdcall FsRtlTeardownPerStreamContexts(ptr)
+-@ stub FsRtlTruncateLargeMcb
+-@ stub FsRtlTruncateMcb
++@ stdcall FsRtlTruncateBaseMcb(ptr int64)
++@ stdcall FsRtlTruncateLargeMcb(ptr int64)
++@ stdcall FsRtlTruncateMcb(ptr long)
++@ stdcall FsRtlUninitializeBaseMcb(ptr)
+ @ stdcall FsRtlUninitializeFileLock(ptr)
+-@ stub FsRtlUninitializeLargeMcb
+-@ stub FsRtlUninitializeMcb
++@ stdcall FsRtlUninitializeLargeMcb(ptr)
++@ stdcall FsRtlUninitializeMcb(ptr)
+ @ stdcall FsRtlUninitializeOplock(ptr)
+ @ stdcall FsRtlValidateReparsePointBuffer(long ptr)
+ @ stub HalDispatchTable
+@@ -459,9 +475,9 @@
+ @ stdcall IoCreateFile(ptr long ptr ptr ptr long long long long ptr long long ptr long)
+ @ stdcall IoCreateFileSpecifyDeviceObjectHint(ptr long ptr ptr ptr long long long long ptr long long ptr long ptr)
+ @ stdcall IoCreateNotificationEvent(ptr ptr)
+-@ stub IoCreateStreamFileObject
+-@ stub IoCreateStreamFileObjectEx
+-@ stub IoCreateStreamFileObjectLite
++@ stdcall IoCreateStreamFileObject(ptr ptr)
++@ stdcall IoCreateStreamFileObjectEx(ptr ptr ptr)
++@ stdcall IoCreateStreamFileObjectLite(ptr ptr)
+ @ stdcall IoCreateSymbolicLink(ptr ptr)
+ @ stdcall IoCreateSynchronizationEvent(ptr ptr)
+ @ stdcall IoCreateUnprotectedSymbolicLink(ptr ptr)
+@@ -508,7 +524,7 @@
+ @ stdcall IoGetDeviceObjectPointer(ptr long ptr ptr)
+ @ stdcall IoGetDeviceProperty(ptr long long ptr ptr)
+ @ stdcall IoGetDevicePropertyData(ptr ptr long long long ptr ptr ptr)
+-@ stub IoGetDeviceToVerify
++@ stdcall IoGetDeviceToVerify(ptr)
+ @ stub IoGetDiskDeviceObject
+ @ stdcall IoGetDmaAdapter(ptr ptr ptr)
+ @ stdcall IoGetDriverObjectExtension(ptr ptr)
+@@ -536,7 +552,7 @@
+ @ stdcall IoIsSystemThread(ptr)
+ @ stub IoIsValidNameGraftingBuffer
+ @ stdcall IoIsWdmVersionAvailable(long long)
+-@ stub IoMakeAssociatedIrp
++@ stdcall IoMakeAssociatedIrp(ptr long)
+ @ stdcall IoOpenDeviceInterfaceRegistryKey(ptr long ptr)
+ @ stdcall IoOpenDeviceRegistryKey(ptr long long ptr)
+ @ stdcall IoOpenDriverRegistryKey(ptr long long long ptr)
+@@ -585,9 +601,9 @@
+ @ stdcall IoSetDeviceInterfacePropertyData(ptr ptr long long long long ptr)
+ @ stdcall IoSetDeviceInterfaceState(ptr long)
+ @ stdcall IoSetDevicePropertyData(ptr ptr long long long long ptr)
+-@ stub IoSetDeviceToVerify
++@ stdcall IoSetDeviceToVerify(ptr ptr)
+ @ stub IoSetFileOrigin
+-@ stub IoSetHardErrorOrVerifyDevice
++@ stdcall IoSetHardErrorOrVerifyDevice(ptr ptr)
+ @ stub IoSetInformation
+ @ stub IoSetIoCompletion
+ @ stub IoSetPartitionInformationEx
+@@ -618,6 +634,8 @@
+ @ stub IoVerifyPartitionTable
+ @ stdcall IoVerifyVolume(ptr long)
+ @ stdcall IoVolumeDeviceToDosName(ptr ptr)
++@ stdcall IoVolumeDeviceToGuid(ptr ptr)
++@ stdcall IoVolumeDeviceToGuidPath(ptr ptr)
+ @ stdcall IoWMIAllocateInstanceIds(ptr long ptr)
+ @ stub IoWMIDeviceObjectToInstanceName
+ @ stub IoWMIExecuteMethod
+@@ -1422,7 +1440,7 @@
+ @ stdcall RtlNumberGenericTableElementsAvl(ptr)
+ @ stdcall RtlNumberOfClearBits(ptr)
+ @ stdcall RtlNumberOfSetBits(ptr)
+-@ stub RtlOemStringToCountedUnicodeString
++@ stdcall RtlOemStringToCountedUnicodeString(ptr ptr long)
+ @ stdcall RtlOemStringToUnicodeSize(ptr)
+ @ stdcall RtlOemStringToUnicodeString(ptr ptr long)
+ @ stdcall RtlOemToUnicodeN(ptr long ptr ptr long)
+@@ -1495,7 +1513,7 @@
+ @ stdcall RtlUTF8ToUnicodeN(ptr long ptr ptr long)
+ @ stdcall RtlUnicodeStringToAnsiSize(ptr)
+ @ stdcall RtlUnicodeStringToAnsiString(ptr ptr long)
+-@ stub RtlUnicodeStringToCountedOemString
++@ stdcall RtlUnicodeStringToCountedOemString(ptr ptr long)
+ @ stdcall RtlUnicodeStringToInteger(ptr long ptr)
+ @ stdcall RtlUnicodeStringToOemSize(ptr)
+ @ stdcall RtlUnicodeStringToOemString(ptr ptr long)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index cc34e24d..e13e96aa 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -68,6 +68,7 @@ struct _KTHREAD
+     unsigned int critical_region;
+     unsigned int guarded_region;
+     KAFFINITY user_affinity;
++    DEVICE_OBJECT *verify_device;
+ };
+ 
+ struct _ETHREAD
+@@ -154,6 +155,7 @@ NTSTATUS close_driver_handle( HANDLE handle );
+ 
+ /* security.c */
+ void init_security(void);
++PSECURITY_DESCRIPTOR get_device_security(void);
+ HANDLE open_token_object( void *obj, ACCESS_MASK access );
+ 
+ /* io.c */
+@@ -262,12 +264,23 @@ extern BOOL answer_volume_request( FILE_OBJECT *file, ULONG info_class, struct d
+                                    ULONG out_size, NTSTATUS *status );
+ void copy_irp_output( IRP *irp );
+ 
++void WINAPI ExSetResourceOwnerPointer( ERESOURCE *resource, void *owner );
++void FASTCALL KeAcquireGuardedMutex( KGUARDED_MUTEX *mutex );
++void WINAPI KeInitializeGuardedMutex( KGUARDED_MUTEX *mutex );
++void FASTCALL KeReleaseGuardedMutex( KGUARDED_MUTEX *mutex );
++
++/* fsrtl.c */
++extern const UCHAR *FsRtlLegalAnsiCharacterArray;
++
+ /* cache.c */
+ NTSTATUS paging_request( FILE_OBJECT *file, UCHAR major, char *data, LONGLONG offset, ULONG size, ULONG *done );
+ NTSTATUS copy_data( void *dst, const void *src, ULONG size );
++void flush_caches(void);
+ void purge_cache_range( const SECTION_OBJECT_POINTERS *pointers, LONGLONG start, LONGLONG end );
+ 
+ /* section.c */
++NTSTATUS acquire_for_flush( FILE_OBJECT *file );
++void release_for_flush( FILE_OBJECT *file );
+ extern CRITICAL_SECTION cache_cs;
+ extern CONDITION_VARIABLE cache_cv;
+ void update_section_pointers( SECTION_OBJECT_POINTERS *pointers );
+@@ -290,7 +303,10 @@ void forget_device_sections( DEVICE_OBJECT *device );
+ /* volume.c */
+ void create_device_vpb( DEVICE_OBJECT *device );
+ void free_device_vpb( DEVICE_OBJECT *device );
++void reference_vpb( VPB *vpb );
++void dereference_vpb( VPB *vpb );
+ void release_vpb( VPB *vpb );
++void shutdown_file_systems(void);
+ NTSTATUS open_file_volume( FILE_OBJECT *file, ACCESS_MASK access );
+ NTSTATUS load_disk_file_systems(void);
+ 
+diff --git a/dlls/ntoskrnl.exe/section.c b/dlls/ntoskrnl.exe/section.c
+index c5cf8913..bf286152 100644
+--- a/dlls/ntoskrnl.exe/section.c
++++ b/dlls/ntoskrnl.exe/section.c
+@@ -185,7 +185,7 @@ void release_file_section( FILE_OBJECT *file )
+ }
+ 
+ /* get the locks that the driver needs for our writes */
+-static NTSTATUS acquire_for_flush( FILE_OBJECT *file )
++NTSTATUS acquire_for_flush( FILE_OBJECT *file )
+ {
+     DEVICE_OBJECT *device = get_file_system_device( file );
+     const FS_FILTER_CALLBACKS *filter = get_wine_driver( device->DriverObject )->filter_callbacks;
+@@ -204,7 +204,7 @@ static NTSTATUS acquire_for_flush( FILE_OBJECT *file )
+     return STATUS_SUCCESS;
+ }
+ 
+-static void release_for_flush( FILE_OBJECT *file )
++void release_for_flush( FILE_OBJECT *file )
+ {
+     DEVICE_OBJECT *device = get_file_system_device( file );
+     const FS_FILTER_CALLBACKS *filter = get_wine_driver( device->DriverObject )->filter_callbacks;
+diff --git a/dlls/ntoskrnl.exe/security.c b/dlls/ntoskrnl.exe/security.c
+index 1f889461..a41c0918 100644
+--- a/dlls/ntoskrnl.exe/security.c
++++ b/dlls/ntoskrnl.exe/security.c
+@@ -492,6 +492,36 @@ void WINAPI SeFreePrivileges( PRIVILEGE_SET *privileges )
+     if (privileges) ExFreePool( privileges );
+ }
+ 
++/* File systems look at the security of the disk.  Without a wish of its driver everybody may use a device. */
++PSECURITY_DESCRIPTOR get_device_security(void)
++{
++    static const SID system = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { SECURITY_LOCAL_SYSTEM_RID } };
++    static const SID world = { SID_REVISION, 1, { SECURITY_WORLD_SID_AUTHORITY }, { SECURITY_WORLD_RID } };
++    static const struct { SID sid; DWORD rid; } admins =
++        { { SID_REVISION, 2, { SECURITY_NT_AUTHORITY }, { SECURITY_BUILTIN_DOMAIN_RID } }, DOMAIN_ALIAS_RID_ADMINS };
++    static SECURITY_DESCRIPTOR *security;
++    SECURITY_DESCRIPTOR sd, *ret;
++    char buffer[256];
++    ACL *acl = (ACL *)buffer;
++    ULONG size = 0;
++
++    if (security) return security;
++    RtlCreateAcl( acl, sizeof(buffer), ACL_REVISION );
++    RtlAddAccessAllowedAce( acl, ACL_REVISION, FILE_ALL_ACCESS, (SID *)&system );
++    RtlAddAccessAllowedAce( acl, ACL_REVISION, FILE_ALL_ACCESS, (SID *)&admins );
++    RtlAddAccessAllowedAce( acl, ACL_REVISION, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
++                            (SID *)&world );
++    RtlCreateSecurityDescriptor( &sd, SECURITY_DESCRIPTOR_REVISION );
++    RtlSetOwnerSecurityDescriptor( &sd, (SID *)&admins, FALSE );
++    RtlSetGroupSecurityDescriptor( &sd, (SID *)&system, FALSE );
++    RtlSetDaclSecurityDescriptor( &sd, TRUE, acl, FALSE );
++    RtlAbsoluteToSelfRelativeSD( &sd, NULL, &size );
++    if (!(ret = HeapAlloc( GetProcessHeap(), 0, size ))) return NULL;
++    if (RtlAbsoluteToSelfRelativeSD( &sd, ret, &size ) || InterlockedCompareExchangePointer( (void **)&security, ret, NULL ))
++        HeapFree( GetProcessHeap(), 0, ret );
++    return security;
++}
++
+ /***********************************************************************
+  *           SePrivilegeCheck    (NTOSKRNL.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/tunnel.c b/dlls/ntoskrnl.exe/tunnel.c
+new file mode 100644
+index 00000000..f5c59293
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/tunnel.c
+@@ -0,0 +1,219 @@
++/*
++ * The names and other properties of files that were deleted or renamed a moment ago
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "ntoskrnl_private.h"
++#include "winreg.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(fsrtl);
++
++/*
++ * Many programs save a file by writing a new one, deleting the old one and renaming the new one.  File
++ * systems keep the short name and the creation time in this case.  They tell us about each name that goes
++ * away and ask when a name comes into a directory.
++ */
++
++struct entry
++{
++    struct list    entry;
++    ULONGLONG      dir;
++    UNICODE_STRING short_name;
++    UNICODE_STRING long_name;
++    BOOL           by_short_name;
++    LONGLONG       time;
++    ULONG          size;
++    char           data[1];    /* followed by the names */
++};
++
++static ULONG max_entries = 1024, max_age = 15;
++
++static BOOL CALLBACK read_settings( INIT_ONCE *once, void *param, void **context )
++{
++    static const WCHAR path[] = L"System\\CurrentControlSet\\Control\\FileSystem";
++    DWORD value, size = sizeof(value);
++
++    if (!RegGetValueW( HKEY_LOCAL_MACHINE, path, L"MaximumTunnelEntries", RRF_RT_REG_DWORD, NULL, &value, &size ))
++        max_entries = min( value, 0xffff );
++    size = sizeof(value);
++    if (!RegGetValueW( HKEY_LOCAL_MACHINE, path, L"MaximumTunnelEntryAgeInSeconds", RRF_RT_REG_DWORD, NULL, &value, &size ))
++        max_age = value;
++    return TRUE;
++}
++
++static const UNICODE_STRING *get_key( const struct entry *entry )
++{
++    return entry->by_short_name ? &entry->short_name : &entry->long_name;
++}
++
++static struct entry *find_entry( TUNNEL *cache, ULONGLONG dir, const UNICODE_STRING *name )
++{
++    struct entry *entry;
++
++    LIST_FOR_EACH_ENTRY( entry, (struct list *)&cache->TimerQueue, struct entry, entry )
++        if (entry->dir == dir && get_key( entry )->Length == name->Length &&
++            RtlEqualUnicodeString( get_key( entry ), name, TRUE )) return entry;
++    return NULL;
++}
++
++static void free_entry( TUNNEL *cache, struct entry *entry )
++{
++    list_remove( &entry->entry );
++    ExFreePoolWithTag( entry, 0 );
++    cache->NumEntries--;
++}
++
++/* the oldest ones come first */
++static void free_old_entries( TUNNEL *cache )
++{
++    LARGE_INTEGER now;
++    struct list *ptr;
++
++    KeQueryTickCount( &now );
++    while ((ptr = list_head( (struct list *)&cache->TimerQueue )))
++    {
++        struct entry *entry = LIST_ENTRY( ptr, struct entry, entry );
++        if (cache->NumEntries <= max_entries &&
++            (now.QuadPart - entry->time) * KeQueryTimeIncrement() <= (ULONGLONG)max_age * 10000000) break;
++        free_entry( cache, entry );
++    }
++}
++
++static WCHAR *copy_name( UNICODE_STRING *dst, WCHAR *buffer, const UNICODE_STRING *src )
++{
++    dst->Buffer = buffer;
++    dst->Length = dst->MaximumLength = src ? src->Length : 0;
++    if (dst->Length) memcpy( buffer, src->Buffer, dst->Length );
++    return buffer + dst->Length / sizeof(WCHAR);
++}
++
++/***********************************************************************
++ *           FsRtlInitializeTunnelCache   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlInitializeTunnelCache( TUNNEL *cache )
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++
++    TRACE( "%p\n", cache );
++
++    InitOnceExecuteOnce( &once, read_settings, NULL, NULL );
++    ExInitializeFastMutex( &cache->Mutex );
++    cache->Cache = NULL;
++    list_init( (struct list *)&cache->TimerQueue );
++    cache->NumEntries = 0;
++}
++
++/***********************************************************************
++ *           FsRtlAddToTunnelCache   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlAddToTunnelCache( TUNNEL *cache, ULONGLONG dir, UNICODE_STRING *short_name, UNICODE_STRING *long_name,
++                                   BOOLEAN by_short_name, ULONG size, void *data )
++{
++    ULONG names = FIELD_OFFSET( struct entry, data[size + 1] ) & ~1;
++    struct entry *entry, *old;
++    LARGE_INTEGER now;
++
++    TRACE( "%p %s %s %s %u %#lx\n", cache, wine_dbgstr_longlong( dir ),
++           short_name ? debugstr_wn( short_name->Buffer, short_name->Length / sizeof(WCHAR) ) : "-",
++           long_name ? debugstr_wn( long_name->Buffer, long_name->Length / sizeof(WCHAR) ) : "-", by_short_name, size );
++
++    if (!max_entries) return;
++    if (!(entry = ExAllocatePoolWithTag( PagedPool, names + (short_name ? short_name->Length : 0) +
++                                         (long_name ? long_name->Length : 0), 0x506e7554 /* TunP */ ))) return;
++    entry->dir = dir;
++    entry->by_short_name = by_short_name;
++    entry->size = size;
++    memcpy( entry->data, data, size );
++    copy_name( &entry->long_name, copy_name( &entry->short_name, (WCHAR *)((char *)entry + names), short_name ), long_name );
++    KeQueryTickCount( &now );
++    entry->time = now.QuadPart;
++
++    ExAcquireFastMutex( &cache->Mutex );
++    if ((old = find_entry( cache, dir, get_key( entry ) ))) free_entry( cache, old );
++    list_add_tail( (struct list *)&cache->TimerQueue, &entry->entry );
++    cache->NumEntries++;
++    free_old_entries( cache );
++    ExReleaseFastMutex( &cache->Mutex );
++}
++
++/***********************************************************************
++ *           FsRtlFindInTunnelCache   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlFindInTunnelCache( TUNNEL *cache, ULONGLONG dir, UNICODE_STRING *name, UNICODE_STRING *short_name,
++                                       UNICODE_STRING *long_name, ULONG *size, void *data )
++{
++    BOOLEAN ret = FALSE;
++    struct entry *entry;
++    WCHAR *buffer;
++
++    ExAcquireFastMutex( &cache->Mutex );
++    free_old_entries( cache );
++    if ((entry = find_entry( cache, dir, name )))
++    {
++        ret = TRUE;
++        if (long_name->MaximumLength < entry->long_name.Length)
++        {
++            /* the caller sees from the address that this one is new */
++            if ((buffer = ExAllocatePoolWithTag( PagedPool, entry->long_name.Length, 0x506e7554 )))
++            {
++                long_name->Buffer = buffer;
++                long_name->MaximumLength = entry->long_name.Length;
++            }
++            else ret = FALSE;
++        }
++        if (ret)
++        {
++            RtlCopyUnicodeString( short_name, &entry->short_name );
++            RtlCopyUnicodeString( long_name, &entry->long_name );
++            memcpy( data, entry->data, entry->size );
++            *size = entry->size;
++        }
++    }
++    ExReleaseFastMutex( &cache->Mutex );
++
++    TRACE( "%p %s %s -> %u\n", cache, wine_dbgstr_longlong( dir ), debugstr_wn( name->Buffer, name->Length / sizeof(WCHAR) ), ret );
++    return ret;
++}
++
++/***********************************************************************
++ *           FsRtlDeleteKeyFromTunnelCache   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlDeleteKeyFromTunnelCache( TUNNEL *cache, ULONGLONG dir )
++{
++    struct entry *entry, *next;
++
++    TRACE( "%p %s\n", cache, wine_dbgstr_longlong( dir ));
++
++    ExAcquireFastMutex( &cache->Mutex );
++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, (struct list *)&cache->TimerQueue, struct entry, entry )
++        if (entry->dir == dir) free_entry( cache, entry );
++    ExReleaseFastMutex( &cache->Mutex );
++}
++
++/***********************************************************************
++ *           FsRtlDeleteTunnelCache   (NTOSKRNL.EXE.@)
++ */
++void WINAPI FsRtlDeleteTunnelCache( TUNNEL *cache )
++{
++    struct entry *entry, *next;
++
++    TRACE( "%p\n", cache );
++
++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, (struct list *)&cache->TimerQueue, struct entry, entry )
++        free_entry( cache, entry );
++}
+diff --git a/dlls/ntoskrnl.exe/volume.c b/dlls/ntoskrnl.exe/volume.c
+index b397096b..82aa6bcc 100644
+--- a/dlls/ntoskrnl.exe/volume.c
++++ b/dlls/ntoskrnl.exe/volume.c
+@@ -27,6 +27,8 @@
+  */
+ 
+ #include "ntoskrnl_private.h"
++#include "initguid.h"
++#include "ioevent.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+ 
+@@ -64,19 +66,41 @@ static BOOL can_have_volume( DEVICE_TYPE type )
+            type == FILE_DEVICE_TAPE;
+ }
+ 
+-/* called for each new device */
+-void create_device_vpb( DEVICE_OBJECT *device )
++/* drivers of file systems replace and free them */
++static VPB *alloc_vpb( DEVICE_OBJECT *device )
+ {
+     VPB *vpb;
+ 
+-    if (!can_have_volume( device->DeviceType ) || is_builtin_driver( device->DriverObject )) return;
+-    /* drivers of file systems replace and free them */
+-    if (!(vpb = ExAllocatePoolWithTag( NonPagedPool, sizeof(*vpb), 0 ))) return;
++    if (!(vpb = ExAllocatePoolWithTag( NonPagedPool, sizeof(*vpb), 0 ))) return NULL;
+     memset( vpb, 0, sizeof(*vpb) );
+     vpb->Type       = IO_TYPE_VPB;
+     vpb->Size       = sizeof(*vpb);
+     vpb->RealDevice = device;
+-    device->Vpb = vpb;
++    return vpb;
++}
++
++/* called for each new device */
++void create_device_vpb( DEVICE_OBJECT *device )
++{
++    if (!can_have_volume( device->DeviceType ) || is_builtin_driver( device->DriverObject )) return;
++    device->Vpb = alloc_vpb( device );
++}
++
++/* There is another disk in the drive.  The old volume stays with its file system if that has not replaced it. */
++static void replace_vpb( DEVICE_OBJECT *device, VPB *old )
++{
++    VPB *vpb = alloc_vpb( device );
++    KIRQL irql;
++
++    if (!vpb) return;
++    IoAcquireVpbSpinLock( &irql );
++    if (device->Vpb == old && (old->Flags & VPB_MOUNTED))
++    {
++        device->Vpb = vpb;
++        vpb = NULL;
++    }
++    IoReleaseVpbSpinLock( irql );
++    if (vpb) ExFreePoolWithTag( vpb, 0 );
+ }
+ 
+ /* the memory of the device is going to be freed */
+@@ -89,19 +113,39 @@ void free_device_vpb( DEVICE_OBJECT *device )
+     if (!vpb->ReferenceCount) ExFreePool( vpb );
+ }
+ 
+-static VPB *grab_vpb( DEVICE_OBJECT *device )
++static VPB *grab_vpb( DEVICE_OBJECT *device, BOOL *locked )
+ {
+     VPB *vpb;
+     KIRQL irql;
+ 
+     IoAcquireVpbSpinLock( &irql );
+-    if ((vpb = device->Vpb) && (vpb->Flags & VPB_MOUNTED)) vpb->ReferenceCount++;
++    vpb = device->Vpb;
++    if (locked) *locked = vpb && (vpb->Flags & VPB_LOCKED);
++    if (vpb && (vpb->Flags & VPB_MOUNTED) && !(locked && *locked)) vpb->ReferenceCount++;
+     else vpb = NULL;
+     IoReleaseVpbSpinLock( irql );
+     return vpb;
+ }
+ 
+-/* a file on the volume is closed */
++void reference_vpb( VPB *vpb )
++{
++    KIRQL irql;
++
++    IoAcquireVpbSpinLock( &irql );
++    vpb->ReferenceCount++;
++    IoReleaseVpbSpinLock( irql );
++}
++
++void dereference_vpb( VPB *vpb )
++{
++    KIRQL irql;
++
++    IoAcquireVpbSpinLock( &irql );
++    vpb->ReferenceCount--;
++    IoReleaseVpbSpinLock( irql );
++}
++
++/* a file has not been opened after all */
+ void release_vpb( VPB *vpb )
+ {
+     BOOL last;
+@@ -224,6 +268,7 @@ NTSTATUS open_file_volume( FILE_OBJECT *file, ACCESS_MASK access )
+     FILE_OBJECT *related = file->RelatedFileObject;
+     DEVICE_OBJECT *device = file->DeviceObject;
+     NTSTATUS status;
++    BOOL locked;
+     KIRQL irql;
+ 
+     if (related)
+@@ -251,8 +296,9 @@ NTSTATUS open_file_volume( FILE_OBJECT *file, ACCESS_MASK access )
+         return STATUS_SUCCESS;
+     }
+ 
+-    while (!(file->Vpb = grab_vpb( device )))
++    while (!(file->Vpb = grab_vpb( device, &locked )))
+     {
++        if (locked) return STATUS_ACCESS_DENIED;
+         if (!(status = mount_volume( device ))) continue;
+         /* the disk is open to everybody without a file system */
+         if (status != STATUS_NOT_IMPLEMENTED && (status != STATUS_UNRECOGNIZED_VOLUME || file->FileName.Length))
+@@ -346,7 +392,7 @@ NTSTATUS WINAPI IoVerifyVolume( DEVICE_OBJECT *device, BOOLEAN allow_raw )
+ 
+     TRACE( "%p %u\n", device, allow_raw );
+ 
+-    if (!(vpb = grab_vpb( device )))
++    if (!(vpb = grab_vpb( device, NULL )))
+     {
+         status = mount_volume( device );
+         return status == STATUS_NOT_IMPLEMENTED ? STATUS_UNRECOGNIZED_VOLUME : status;
+@@ -369,7 +415,239 @@ NTSTATUS WINAPI IoVerifyVolume( DEVICE_OBJECT *device, BOOLEAN allow_raw )
+     call_driver_sync( volume, irp );
+     status = irp->IoStatus.Status;
+     IoFreeIrp( irp );
++    if (status == STATUS_WRONG_VOLUME) replace_vpb( device, vpb );
+     release_vpb( vpb );
+     device->Flags &= ~DO_VERIFY_VOLUME;
++    if (status == STATUS_WRONG_VOLUME) mount_volume( device );
+     return status;
+ }
++
++/***********************************************************************
++ *           IoSetDeviceToVerify   (NTOSKRNL.EXE.@)
++ */
++void WINAPI IoSetDeviceToVerify( PETHREAD thread, DEVICE_OBJECT *device )
++{
++    TRACE( "%p %p\n", thread, device );
++    thread->kthread.verify_device = device;
++}
++
++/***********************************************************************
++ *           IoGetDeviceToVerify   (NTOSKRNL.EXE.@)
++ */
++DEVICE_OBJECT * WINAPI IoGetDeviceToVerify( PETHREAD thread )
++{
++    return thread->kthread.verify_device;
++}
++
++/***********************************************************************
++ *           IoSetHardErrorOrVerifyDevice   (NTOSKRNL.EXE.@)
++ */
++void WINAPI IoSetHardErrorOrVerifyDevice( IRP *irp, DEVICE_OBJECT *device )
++{
++    TRACE( "%p %p\n", irp, device );
++    if (irp->Tail.Overlay.Thread) irp->Tail.Overlay.Thread->kthread.verify_device = device;
++}
++
++/***********************************************************************
++ *           FsRtlBalanceReads   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI FsRtlBalanceReads( DEVICE_OBJECT *device )
++{
++    TRACE( "%p\n", device );
++    return STATUS_INVALID_DEVICE_REQUEST;  /* it is no mirror */
++}
++
++/***********************************************************************
++ *           FsRtlAreVolumeStartupApplicationsComplete   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI FsRtlAreVolumeStartupApplicationsComplete(void)
++{
++    return TRUE;
++}
++
++/***********************************************************************
++ *           FsRtlNotifyVolumeEventEx   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI FsRtlNotifyVolumeEventEx( FILE_OBJECT *file, ULONG code, TARGET_DEVICE_CUSTOM_NOTIFICATION *event )
++{
++    static const GUID * const guids[] =
++    {
++        NULL,
++        &GUID_IO_VOLUME_DISMOUNT,
++        &GUID_IO_VOLUME_DISMOUNT_FAILED,
++        &GUID_IO_VOLUME_LOCK,
++        &GUID_IO_VOLUME_LOCK_FAILED,
++        &GUID_IO_VOLUME_UNLOCK,
++        &GUID_IO_VOLUME_MOUNT,
++        &GUID_IO_VOLUME_NEED_CHKDSK,
++        NULL,  /* FSRTL_VOLUME_WORM_NEAR_FULL */
++        &GUID_IO_VOLUME_WEARING_OUT,
++        NULL,  /* FSRTL_VOLUME_FORCED_CLOSED */
++        NULL,  /* FSRTL_VOLUME_INFO_MAKE_COMPAT */
++        &GUID_IO_VOLUME_PREPARING_EJECT,
++        &GUID_IO_VOLUME_CHANGE_SIZE,
++        NULL,  /* FSRTL_VOLUME_BACKGROUND_FORMAT */
++    };
++
++    TRACE( "%p %lu %p\n", file, code, event );
++
++    if (!code || code >= ARRAY_SIZE(guids) || !file->DeviceObject) return STATUS_INVALID_PARAMETER;
++    if (!guids[code])
++    {
++        FIXME( "no event for code %lu\n", code );
++        return STATUS_SUCCESS;
++    }
++    event->Version          = 1;
++    event->Event            = *guids[code];
++    event->FileObject       = NULL;
++    event->NameBufferOffset = -1;
++    IoReportTargetDeviceChange( file->DeviceObject, event );
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           FsRtlNotifyVolumeEvent   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI FsRtlNotifyVolumeEvent( FILE_OBJECT *file, ULONG code )
++{
++    TARGET_DEVICE_CUSTOM_NOTIFICATION event = {.Size = offsetof( TARGET_DEVICE_CUSTOM_NOTIFICATION, CustomDataBuffer )};
++
++    return FsRtlNotifyVolumeEventEx( file, code, &event );
++}
++
++/*
++ * What has to happen before the system ends
++ */
++
++struct shutdown_device
++{
++    struct list    entry;
++    DEVICE_OBJECT *device;
++    BOOL           last_chance;
++};
++
++static struct list shutdown_devices = LIST_INIT( shutdown_devices );
++DECLARE_CRITICAL_SECTION( shutdown_cs );
++
++static NTSTATUS register_shutdown( DEVICE_OBJECT *device, BOOL last_chance )
++{
++    struct shutdown_device *entry;
++
++    TRACE( "%p %u\n", device, last_chance );
++
++    if (!(entry = HeapAlloc( GetProcessHeap(), 0, sizeof(*entry) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    entry->device = device;
++    entry->last_chance = last_chance;
++    ObReferenceObject( device );
++    EnterCriticalSection( &shutdown_cs );
++    list_add_head( &shutdown_devices, &entry->entry );  /* the last one comes first */
++    LeaveCriticalSection( &shutdown_cs );
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           IoRegisterShutdownNotification   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoRegisterShutdownNotification( DEVICE_OBJECT *device )
++{
++    NTSTATUS status = register_shutdown( device, FALSE );
++
++    if (!status) device->Flags |= DO_SHUTDOWN_REGISTERED;
++    return status;
++}
++
++/***********************************************************************
++ *           IoRegisterLastChanceShutdownNotification   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoRegisterLastChanceShutdownNotification( DEVICE_OBJECT *device )
++{
++    NTSTATUS status = register_shutdown( device, TRUE );
++
++    if (!status) device->Flags |= DO_SHUTDOWN_REGISTERED;
++    return status;
++}
++
++/***********************************************************************
++ *           IoUnregisterShutdownNotification   (NTOSKRNL.EXE.@)
++ */
++void WINAPI IoUnregisterShutdownNotification( DEVICE_OBJECT *device )
++{
++    struct shutdown_device *entry, *next;
++
++    TRACE( "%p\n", device );
++
++    EnterCriticalSection( &shutdown_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &shutdown_devices, struct shutdown_device, entry )
++    {
++        if (entry->device != device) continue;
++        list_remove( &entry->entry );
++        ObDereferenceObject( device );
++        HeapFree( GetProcessHeap(), 0, entry );
++    }
++    LeaveCriticalSection( &shutdown_cs );
++    device->Flags &= ~DO_SHUTDOWN_REGISTERED;
++}
++
++static void send_shutdown( DEVICE_OBJECT *device )
++{
++    IRP *irp;
++
++    TRACE( "device %p\n", device );
++    device = IoGetAttachedDevice( device );
++    if (!(irp = IoAllocateIrp( device->StackSize, FALSE ))) return;
++    IoGetNextIrpStackLocation( irp )->MajorFunction = IRP_MJ_SHUTDOWN;
++    irp->RequestorMode = KernelMode;
++    irp->Tail.Overlay.Thread = (PETHREAD)KeGetCurrentThread();
++    call_driver_sync( device, irp );
++    IoFreeIrp( irp );
++}
++
++static void send_shutdowns( BOOL last_chance )
++{
++    struct shutdown_device *entry, *found;
++
++    do
++    {
++        found = NULL;
++        EnterCriticalSection( &shutdown_cs );
++        LIST_FOR_EACH_ENTRY( entry, &shutdown_devices, struct shutdown_device, entry )
++        {
++            if (entry->last_chance != last_chance) continue;
++            list_remove( &entry->entry );
++            found = entry;
++            break;
++        }
++        LeaveCriticalSection( &shutdown_cs );
++        if (!found) break;
++        send_shutdown( found->device );
++        ObDereferenceObject( found->device );
++        HeapFree( GetProcessHeap(), 0, found );
++    }
++    while (found);
++}
++
++/* the driver host is going to end */
++void shutdown_file_systems(void)
++{
++    DEVICE_OBJECT *devices[64];
++    unsigned int i, count = 0;
++    struct file_system *fs;
++
++    send_shutdowns( FALSE );
++    EnterCriticalSection( &file_systems_cs );
++    LIST_FOR_EACH_ENTRY( fs, &file_systems, struct file_system, entry )
++    {
++        if (is_builtin_driver( fs->device->DriverObject )) continue;
++        if (count == ARRAY_SIZE(devices)) break;
++        devices[count] = fs->device;
++        ObReferenceObject( devices[count++] );
++    }
++    LeaveCriticalSection( &file_systems_cs );
++    for (i = 0; i < count; i++)
++    {
++        send_shutdown( devices[i] );
++        ObDereferenceObject( devices[i] );
++    }
++    flush_caches();
++    send_shutdowns( TRUE );
++}
+diff --git a/include/ddk/ntifs.h b/include/ddk/ntifs.h
+index 976cbaf4..1ba8e24e 100644
+--- a/include/ddk/ntifs.h
++++ b/include/ddk/ntifs.h
+@@ -187,6 +187,75 @@ typedef struct _FILE_LOCK
+     LONG                       LockRequestsInProgress;
+ } FILE_LOCK, *PFILE_LOCK;
+ 
++typedef struct _TUNNEL
++{
++    FAST_MUTEX        Mutex;
++    PRTL_SPLAY_LINKS  Cache;
++    LIST_ENTRY        TimerQueue;
++    USHORT            NumEntries;
++} TUNNEL, *PTUNNEL;
++
++#define MCB_FLAG_RAISE_ON_ALLOCATION_FAILURE 1
++
++typedef struct _BASE_MCB
++{
++    ULONG  MaximumPairCount;
++    ULONG  PairCount;
++    USHORT PoolType;
++    USHORT Flags;
++    void  *Mapping;
++} BASE_MCB, *PBASE_MCB;
++
++typedef struct _LARGE_MCB
++{
++    PKGUARDED_MUTEX GuardedMutex;
++    BASE_MCB        BaseMcb;
++} LARGE_MCB, *PLARGE_MCB;
++
++typedef struct _MCB
++{
++    LARGE_MCB DummyFieldThatSizesThisStructureCorrectly;
++} MCB, *PMCB;
++
++typedef struct _PUBLIC_BCB
++{
++    CSHORT        NodeTypeCode;
++    CSHORT        NodeByteSize;
++    ULONG         MappedLength;
++    LARGE_INTEGER MappedFileOffset;
++} PUBLIC_BCB, *PPUBLIC_BCB;
++
++typedef void (WINAPI *PFLUSH_TO_LSN)(void *, LARGE_INTEGER);
++typedef void (WINAPI *PDIRTY_PAGE_ROUTINE)(FILE_OBJECT *, LARGE_INTEGER *, ULONG, LARGE_INTEGER *, LARGE_INTEGER *, void *, void *);
++
++#define VACB_MAPPING_GRANULARITY  0x40000
++
++#define MAP_WAIT                  0x01
++#define MAP_NO_READ               0x10
++#define MAP_HIGH_PRIORITY         0x40
++
++#define PIN_WAIT                      0x01
++#define PIN_EXCLUSIVE                 0x02
++#define PIN_NO_READ                   0x04
++#define PIN_IF_BCB                    0x08
++#define PIN_CALLER_TRACKS_DIRTY_DATA  0x20
++#define PIN_HIGH_PRIORITY             0x40
++
++#define FSRTL_VOLUME_DISMOUNT           1
++#define FSRTL_VOLUME_DISMOUNT_FAILED    2
++#define FSRTL_VOLUME_LOCK               3
++#define FSRTL_VOLUME_LOCK_FAILED        4
++#define FSRTL_VOLUME_UNLOCK             5
++#define FSRTL_VOLUME_MOUNT              6
++#define FSRTL_VOLUME_NEEDS_CHKDSK       7
++#define FSRTL_VOLUME_WORM_NEAR_FULL     8
++#define FSRTL_VOLUME_WEARING_OUT        9
++#define FSRTL_VOLUME_FORCED_CLOSED      10
++#define FSRTL_VOLUME_INFO_MAKE_COMPAT   11
++#define FSRTL_VOLUME_PREPARING_EJECT    12
++#define FSRTL_VOLUME_CHANGE_SIZE        13
++#define FSRTL_VOLUME_BACKGROUND_FORMAT  14
++
+ typedef void *OPLOCK, **POPLOCK;
+ typedef void (WINAPI *POPLOCK_WAIT_COMPLETE_ROUTINE)(void *, struct _IRP *);
+ typedef void (WINAPI *POPLOCK_FS_PREPOST_IRP)(void *, struct _IRP *);
+@@ -451,27 +520,46 @@ void WINAPI CcDeferWrite(FILE_OBJECT*,PCC_POST_DEFERRED_WRITE,void*,void*,ULONG,
+ void WINAPI CcFastCopyRead(FILE_OBJECT*,ULONG,ULONG,ULONG,void*,IO_STATUS_BLOCK*);
+ void WINAPI CcFastCopyWrite(FILE_OBJECT*,ULONG,ULONG,void*);
+ void WINAPI CcFlushCache(SECTION_OBJECT_POINTERS*,LARGE_INTEGER*,ULONG,IO_STATUS_BLOCK*);
+-LARGE_INTEGER WINAPI CcGetDirtyPages(void*,void*,void*,void*);
++LARGE_INTEGER WINAPI CcGetDirtyPages(void*,PDIRTY_PAGE_ROUTINE,void*,void*);
++FILE_OBJECT * WINAPI CcGetFileObjectFromBcb(void*);
+ FILE_OBJECT * WINAPI CcGetFileObjectFromSectionPtrs(SECTION_OBJECT_POINTERS*);
+ FILE_OBJECT * WINAPI CcGetFileObjectFromSectionPtrsRef(SECTION_OBJECT_POINTERS*);
++LARGE_INTEGER WINAPI CcGetFlushedValidData(SECTION_OBJECT_POINTERS*,BOOLEAN);
++LARGE_INTEGER WINAPI CcGetLsnForFileObject(FILE_OBJECT*,LARGE_INTEGER*);
+ void WINAPI CcInitializeCacheMap(FILE_OBJECT*,CC_FILE_SIZES*,BOOLEAN,CACHE_MANAGER_CALLBACKS*,void*);
+ BOOLEAN WINAPI CcIsThereDirtyData(VPB*);
++BOOLEAN WINAPI CcMapData(FILE_OBJECT*,LARGE_INTEGER*,ULONG,ULONG,void**,void**);
+ void WINAPI CcMdlRead(FILE_OBJECT*,LARGE_INTEGER*,ULONG,MDL**,IO_STATUS_BLOCK*);
+ void WINAPI CcMdlReadComplete(FILE_OBJECT*,MDL*);
+ void WINAPI CcMdlWriteAbort(FILE_OBJECT*,MDL*);
+ void WINAPI CcMdlWriteComplete(FILE_OBJECT*,LARGE_INTEGER*,MDL*);
++BOOLEAN WINAPI CcPinMappedData(FILE_OBJECT*,LARGE_INTEGER*,ULONG,ULONG,void**);
++BOOLEAN WINAPI CcPinRead(FILE_OBJECT*,LARGE_INTEGER*,ULONG,ULONG,void**,void**);
+ void WINAPI CcPrepareMdlWrite(FILE_OBJECT*,LARGE_INTEGER*,ULONG,MDL**,IO_STATUS_BLOCK*);
++BOOLEAN WINAPI CcPreparePinWrite(FILE_OBJECT*,LARGE_INTEGER*,ULONG,BOOLEAN,ULONG,void**,void**);
+ BOOLEAN WINAPI CcPurgeCacheSection(SECTION_OBJECT_POINTERS*,LARGE_INTEGER*,ULONG,ULONG);
++void * WINAPI CcRemapBcb(void*);
++void WINAPI CcRepinBcb(void*);
+ void WINAPI CcScheduleReadAhead(FILE_OBJECT*,LARGE_INTEGER*,ULONG);
+ void WINAPI CcSetAdditionalCacheAttributes(FILE_OBJECT*,BOOLEAN,BOOLEAN);
++void WINAPI CcSetBcbOwnerPointer(void*,void*);
+ void WINAPI CcSetDirtyPageThreshold(FILE_OBJECT*,ULONG);
++void WINAPI CcSetDirtyPinnedData(void*,LARGE_INTEGER*);
+ void WINAPI CcSetFileSizes(FILE_OBJECT*,CC_FILE_SIZES*);
++void WINAPI CcSetLogHandleForFile(FILE_OBJECT*,void*,PFLUSH_TO_LSN);
+ void WINAPI CcSetReadAheadGranularity(FILE_OBJECT*,ULONG);
+ BOOLEAN WINAPI CcUninitializeCacheMap(FILE_OBJECT*,LARGE_INTEGER*,CACHE_UNINITIALIZE_EVENT*);
++void WINAPI CcUnpinData(void*);
++void WINAPI CcUnpinDataForThread(void*,ERESOURCE_THREAD);
++void WINAPI CcUnpinRepinnedBcb(void*,BOOLEAN,IO_STATUS_BLOCK*);
+ NTSTATUS WINAPI CcWaitForCurrentLazyWriterActivity(void);
+ BOOLEAN WINAPI CcZeroData(FILE_OBJECT*,LARGE_INTEGER*,LARGE_INTEGER*,BOOLEAN);
+ void WINAPI FsRtlAcknowledgeEcp(void*);
+ void WINAPI FsRtlAcquireFileExclusive(FILE_OBJECT*);
++BOOLEAN WINAPI FsRtlAddBaseMcbEntry(BASE_MCB*,LONGLONG,LONGLONG,LONGLONG);
++NTSTATUS WINAPI FsRtlAddBaseMcbEntryEx(BASE_MCB*,LONGLONG,LONGLONG,LONGLONG);
++BOOLEAN WINAPI FsRtlAddLargeMcbEntry(LARGE_MCB*,LONGLONG,LONGLONG,LONGLONG);
++void WINAPI FsRtlAddToTunnelCache(TUNNEL*,ULONGLONG,UNICODE_STRING*,UNICODE_STRING*,BOOLEAN,ULONG,void*);
+ NTSTATUS WINAPI FsRtlAllocateExtraCreateParameter(const GUID*,ULONG,ULONG,PFSRTL_EXTRA_CREATE_PARAMETER_CLEANUP_CALLBACK,ULONG,void**);
+ NTSTATUS WINAPI FsRtlAllocateExtraCreateParameterList(ULONG,ECP_LIST**);
+ FILE_LOCK * WINAPI FsRtlAllocateFileLock(PCOMPLETE_LOCK_IRP_ROUTINE,PUNLOCK_ROUTINE);
+@@ -486,28 +574,49 @@ BOOLEAN WINAPI FsRtlCopyWrite(FILE_OBJECT*,LARGE_INTEGER*,ULONG,BOOLEAN,ULONG,vo
+ BOOLEAN WINAPI FsRtlCurrentBatchOplock(OPLOCK*);
+ BOOLEAN WINAPI FsRtlCurrentOplock(OPLOCK*);
+ BOOLEAN WINAPI FsRtlCurrentOplockH(OPLOCK*);
++void WINAPI FsRtlDeleteKeyFromTunnelCache(TUNNEL*,ULONGLONG);
++void WINAPI FsRtlDeleteTunnelCache(TUNNEL*);
+ void WINAPI FsRtlDeregisterUncProvider(HANDLE);
++void WINAPI FsRtlDissectDbcs(ANSI_STRING,ANSI_STRING*,ANSI_STRING*);
++BOOLEAN WINAPI FsRtlDoesDbcsContainWildCards(ANSI_STRING*);
+ BOOLEAN WINAPI FsRtlFastCheckLockForRead(FILE_LOCK*,LARGE_INTEGER*,LARGE_INTEGER*,ULONG,FILE_OBJECT*,void*);
+ BOOLEAN WINAPI FsRtlFastCheckLockForWrite(FILE_LOCK*,LARGE_INTEGER*,LARGE_INTEGER*,ULONG,FILE_OBJECT*,void*);
+ NTSTATUS WINAPI FsRtlFastUnlockAll(FILE_LOCK*,FILE_OBJECT*,PEPROCESS,void*);
+ NTSTATUS WINAPI FsRtlFastUnlockAllByKey(FILE_LOCK*,FILE_OBJECT*,PEPROCESS,ULONG,void*);
+ NTSTATUS WINAPI FsRtlFastUnlockSingle(FILE_LOCK*,FILE_OBJECT*,LARGE_INTEGER*,LARGE_INTEGER*,PEPROCESS,ULONG,void*,BOOLEAN);
+ NTSTATUS WINAPI FsRtlFindExtraCreateParameter(ECP_LIST*,const GUID*,void**,ULONG*);
++BOOLEAN WINAPI FsRtlFindInTunnelCache(TUNNEL*,ULONGLONG,UNICODE_STRING*,UNICODE_STRING*,UNICODE_STRING*,ULONG*,void*);
+ void WINAPI FsRtlFreeExtraCreateParameter(void*);
+ void WINAPI FsRtlFreeExtraCreateParameterList(ECP_LIST*);
+ void WINAPI FsRtlFreeFileLock(FILE_LOCK*);
+ NTSTATUS WINAPI FsRtlGetEcpListFromIrp(IRP*,ECP_LIST**);
++BOOLEAN WINAPI FsRtlGetNextBaseMcbEntry(BASE_MCB*,ULONG,LONGLONG*,LONGLONG*,LONGLONG*);
++BOOLEAN WINAPI FsRtlGetNextLargeMcbEntry(LARGE_MCB*,ULONG,LONGLONG*,LONGLONG*,LONGLONG*);
+ NTSTATUS WINAPI FsRtlGetNextExtraCreateParameter(ECP_LIST*,void*,GUID*,void**,ULONG*);
+ NTSTATUS WINAPI FsRtlGetFileSize(FILE_OBJECT*,LARGE_INTEGER*);
+ FILE_LOCK_INFO * WINAPI FsRtlGetNextFileLock(FILE_LOCK*,BOOLEAN);
++void WINAPI FsRtlInitializeBaseMcb(BASE_MCB*,POOL_TYPE);
++BOOLEAN WINAPI FsRtlInitializeBaseMcbEx(BASE_MCB*,POOL_TYPE,USHORT);
+ void WINAPI FsRtlInitializeFileLock(FILE_LOCK*,PCOMPLETE_LOCK_IRP_ROUTINE,PUNLOCK_ROUTINE);
++void WINAPI FsRtlInitializeLargeMcb(LARGE_MCB*,POOL_TYPE);
+ void WINAPI FsRtlInitializeOplock(OPLOCK*);
++void WINAPI FsRtlInitializeTunnelCache(TUNNEL*);
+ NTSTATUS WINAPI FsRtlInsertExtraCreateParameter(ECP_LIST*,void*);
+ NTSTATUS WINAPI FsRtlInsertPerStreamContext(FSRTL_ADVANCED_FCB_HEADER*,FSRTL_PER_STREAM_CONTEXT*);
++BOOLEAN WINAPI FsRtlIsDbcsInExpression(ANSI_STRING*,ANSI_STRING*);
+ BOOLEAN WINAPI FsRtlIsEcpAcknowledged(void*);
+ BOOLEAN WINAPI FsRtlIsEcpFromUserMode(void*);
++BOOLEAN WINAPI FsRtlIsFatDbcsLegal(ANSI_STRING,BOOLEAN,BOOLEAN,BOOLEAN);
++BOOLEAN WINAPI FsRtlIsHpfsDbcsLegal(ANSI_STRING,BOOLEAN,BOOLEAN,BOOLEAN);
+ BOOLEAN WINAPI FsRtlIsNameInExpression(PUNICODE_STRING, PUNICODE_STRING, BOOLEAN, PWCH);
+ BOOLEAN WINAPI FsRtlIsNtstatusExpected(NTSTATUS);
++BOOLEAN WINAPI FsRtlIsTotalDeviceFailure(NTSTATUS);
++BOOLEAN WINAPI FsRtlLookupBaseMcbEntry(BASE_MCB*,LONGLONG,LONGLONG*,LONGLONG*,LONGLONG*,LONGLONG*,ULONG*);
++BOOLEAN WINAPI FsRtlLookupLargeMcbEntry(LARGE_MCB*,LONGLONG,LONGLONG*,LONGLONG*,LONGLONG*,LONGLONG*,ULONG*);
++BOOLEAN WINAPI FsRtlLookupLastBaseMcbEntry(BASE_MCB*,LONGLONG*,LONGLONG*);
++BOOLEAN WINAPI FsRtlLookupLastBaseMcbEntryAndIndex(BASE_MCB*,LONGLONG*,LONGLONG*,ULONG*);
++BOOLEAN WINAPI FsRtlLookupLastLargeMcbEntry(LARGE_MCB*,LONGLONG*,LONGLONG*);
++BOOLEAN WINAPI FsRtlLookupLastLargeMcbEntryAndIndex(LARGE_MCB*,LONGLONG*,LONGLONG*,ULONG*);
+ FSRTL_PER_STREAM_CONTEXT * WINAPI FsRtlLookupPerStreamContextInternal(FSRTL_ADVANCED_FCB_HEADER*,void*,void*);
+ BOOLEAN WINAPI FsRtlMdlReadCompleteDev(FILE_OBJECT*,MDL*,DEVICE_OBJECT*);
+ BOOLEAN WINAPI FsRtlMdlReadDev(FILE_OBJECT*,LARGE_INTEGER*,ULONG,ULONG,MDL**,IO_STATUS_BLOCK*,DEVICE_OBJECT*);
+@@ -522,6 +631,10 @@ void WINAPI FsRtlNotifyFullChangeDirectory(PNOTIFY_SYNC,LIST_ENTRY*,void*,STRING
+ void WINAPI FsRtlNotifyFullReportChange(PNOTIFY_SYNC,LIST_ENTRY*,STRING*,USHORT,STRING*,STRING*,ULONG,ULONG,void*);
+ void WINAPI FsRtlNotifyInitializeSync(PNOTIFY_SYNC*);
+ void WINAPI FsRtlNotifyUninitializeSync(PNOTIFY_SYNC*);
++NTSTATUS WINAPI FsRtlNotifyVolumeEvent(FILE_OBJECT*,ULONG);
++NTSTATUS WINAPI FsRtlNotifyVolumeEventEx(FILE_OBJECT*,ULONG,TARGET_DEVICE_CUSTOM_NOTIFICATION*);
++ULONG WINAPI FsRtlNumberOfRunsInBaseMcb(BASE_MCB*);
++ULONG WINAPI FsRtlNumberOfRunsInLargeMcb(LARGE_MCB*);
+ NTSTATUS WINAPI FsRtlOplockBreakH(OPLOCK*,IRP*,ULONG,void*,POPLOCK_WAIT_COMPLETE_ROUTINE,POPLOCK_FS_PREPOST_IRP);
+ NTSTATUS WINAPI FsRtlOplockBreakToNone(OPLOCK*,IO_STACK_LOCATION*,IRP*,void*,POPLOCK_WAIT_COMPLETE_ROUTINE,POPLOCK_FS_PREPOST_IRP);
+ NTSTATUS WINAPI FsRtlOplockBreakToNoneEx(OPLOCK*,IRP*,ULONG,void*,POPLOCK_WAIT_COMPLETE_ROUTINE,POPLOCK_FS_PREPOST_IRP);
+@@ -535,11 +648,21 @@ NTSTATUS WINAPI FsRtlProcessFileLock(FILE_LOCK*,IRP*,void*);
+ NTSTATUS WINAPI FsRtlRegisterUncProvider(HANDLE*,const UNICODE_STRING*,BOOLEAN);
+ NTSTATUS WINAPI FsRtlRegisterUncProviderEx(HANDLE*,const UNICODE_STRING*,DEVICE_OBJECT*,ULONG);
+ void WINAPI FsRtlReleaseFile(FILE_OBJECT*);
++BOOLEAN WINAPI FsRtlRemoveBaseMcbEntry(BASE_MCB*,LONGLONG,LONGLONG);
+ NTSTATUS WINAPI FsRtlRemoveExtraCreateParameter(ECP_LIST*,const GUID*,void**,ULONG*);
++void WINAPI FsRtlRemoveLargeMcbEntry(LARGE_MCB*,LONGLONG,LONGLONG);
+ FSRTL_PER_STREAM_CONTEXT * WINAPI FsRtlRemovePerStreamContext(FSRTL_ADVANCED_FCB_HEADER*,void*,void*);
++void WINAPI FsRtlResetBaseMcb(BASE_MCB*);
++void WINAPI FsRtlResetLargeMcb(LARGE_MCB*,BOOLEAN);
+ NTSTATUS WINAPI FsRtlSetEcpListIntoIrp(IRP*,ECP_LIST*);
++BOOLEAN WINAPI FsRtlSplitBaseMcb(BASE_MCB*,LONGLONG,LONGLONG);
++BOOLEAN WINAPI FsRtlSplitLargeMcb(LARGE_MCB*,LONGLONG,LONGLONG);
+ void WINAPI FsRtlTeardownPerStreamContexts(FSRTL_ADVANCED_FCB_HEADER*);
++void WINAPI FsRtlTruncateBaseMcb(BASE_MCB*,LONGLONG);
++void WINAPI FsRtlTruncateLargeMcb(LARGE_MCB*,LONGLONG);
++void WINAPI FsRtlUninitializeBaseMcb(BASE_MCB*);
+ void WINAPI FsRtlUninitializeFileLock(FILE_LOCK*);
++void WINAPI FsRtlUninitializeLargeMcb(LARGE_MCB*);
+ void WINAPI FsRtlUninitializeOplock(OPLOCK*);
+ NTSTATUS WINAPI FsRtlValidateReparsePointBuffer(ULONG,REPARSE_DATA_BUFFER*);
+ void WINAPI IoAcquireVpbSpinLock(KIRQL*);
+-- 
+2.43.0
+
