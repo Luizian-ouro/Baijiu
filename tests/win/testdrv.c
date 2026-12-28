@@ -22,6 +22,7 @@ typedef void (NTAPI *stack_attach_fn)(PEPROCESS, void *);
  */
 #define process_type ((POBJECT_TYPE)PsProcessType)
 #define thread_type  ((POBJECT_TYPE)PsThreadType)
+#define file_type    ((POBJECT_TYPE)IoFileObjectType)
 
 static DEVICE_OBJECT *device;
 static UNICODE_STRING device_name, link_name;
@@ -815,6 +816,443 @@ static void test_newer_system(void)
 	}
 }
 
+/* ---- functions that file systems, filters and security programs use ---- */
+
+static NTSTATUS remove_dots(const WCHAR *path, WCHAR *out, ULONG size)
+{
+	FN(NTSTATUS, FsRtlRemoveDotsFromPath, (WCHAR *, USHORT, USHORT *));
+	USHORT len = 0, new_len = 0xfff;
+	NTSTATUS status;
+
+	while (path[len])
+		len++;
+	RtlZeroMemory(out, size);
+	RtlCopyMemory(out, path, len * sizeof(WCHAR));
+	status = pFsRtlRemoveDotsFromPath(out, len * sizeof(WCHAR), &new_len);
+	if (!status)
+		out[new_len / sizeof(WCHAR)] = 0;
+	return status;
+}
+
+static BOOLEAN same_text(const WCHAR *a, const WCHAR *b)
+{
+	while (*a && *a == *b)
+		a++, b++;
+	return *a == *b;
+}
+
+struct file_context {
+	LIST_ENTRY links;
+	void *owner, *instance;
+	void (NTAPI *free)(void *);
+};
+
+static LONG freed_contexts;
+
+static void NTAPI free_file_context(void *context)
+{
+	InterlockedIncrement(&freed_contexts);
+}
+
+static void test_files(void)
+{
+	FN(void *, FsRtlRemoveDotsFromPath, (void));
+	FN(NTSTATUS, FsRtlInsertPerFileContext, (void **, struct file_context *));
+	FN(void *, FsRtlLookupPerFileContext, (void **, void *, void *));
+	FN(void *, FsRtlRemovePerFileContext, (void **, void *, void *));
+	FN(void, FsRtlTeardownPerFileContexts, (void **));
+	FN(NTSTATUS, FsRtlInsertPerFileObjectContext, (FILE_OBJECT *, struct file_context *));
+	FN(void *, FsRtlLookupPerFileObjectContext, (FILE_OBJECT *, void *, void *));
+	FN(void *, FsRtlRemovePerFileObjectContext, (FILE_OBJECT *, void *, void *));
+	FN(NTSTATUS, FsRtlCancellableWaitForSingleObject, (void *, LARGE_INTEGER *, IRP *));
+	FN(NTSTATUS, FsRtlCreateSectionForDataScan, (HANDLE *, void **, LARGE_INTEGER *, FILE_OBJECT *, ACCESS_MASK,
+						     OBJECT_ATTRIBUTES *, LARGE_INTEGER *, ULONG, ULONG, ULONG));
+	FN(NTSTATUS, FsRtlQueryInformationFile, (FILE_OBJECT *, void *, ULONG, FILE_INFORMATION_CLASS, ULONG *));
+	FN(BOOLEAN, IoFastQueryNetworkAttributes, (OBJECT_ATTRIBUTES *, ACCESS_MASK, ULONG, IO_STATUS_BLOCK *, void *));
+	FN(NTSTATUS, IoSetFileObjectIgnoreSharing, (FILE_OBJECT *));
+	FN(BOOLEAN, IoIsFileObjectIgnoringSharing, (FILE_OBJECT *));
+	FN(NTSTATUS, IoSetFileOrigin, (FILE_OBJECT *, BOOLEAN));
+	FN(BOOLEAN, IoIsFileOriginRemote, (FILE_OBJECT *));
+	FN(NTSTATUS, IoSetInformation, (FILE_OBJECT *, FILE_INFORMATION_CLASS, ULONG, void *));
+	FN(NTSTATUS, IoCheckQuerySetFileInformation, (ULONG, ULONG, BOOLEAN));
+	FN(NTSTATUS, IoCheckFunctionAccess, (ACCESS_MASK, UCHAR, UCHAR, ULONG, void *, void *));
+	FN(NTSTATUS, IoCheckDesiredAccess, (ACCESS_MASK *, ACCESS_MASK));
+	FN(NTSTATUS, MmMapViewInSystemSpaceEx, (void *, void **, SIZE_T *, LARGE_INTEGER *, ULONG_PTR));
+	static const struct { const WCHAR *path, *result; } paths[] = {
+		{ L"\\a\\b\\c.txt", L"\\a\\b\\c.txt" },
+		{ L"\\a\\.\\b", L"\\a\\b" },
+		{ L"\\a\\..\\b", L"\\b" },
+		{ L"\\a\\b\\..\\..\\c", L"\\c" },
+		{ L"\\a..b\\.c\\d.", L"\\a..b\\.c\\d." },
+		{ L"\\..\\b", NULL },
+		{ L"\\a\\..\\..\\b", NULL },
+	};
+	struct file_context a = { .owner = &a, .free = free_file_context }, b = { .owner = &a, .instance = &b, .free = free_file_context };
+	FILE_STANDARD_INFORMATION standard;
+	FILE_NETWORK_OPEN_INFORMATION network;
+	FILE_DISPOSITION_INFORMATION disposition = { TRUE };
+	LARGE_INTEGER timeout, size, offset;
+	static char data[8192];
+	OBJECT_ATTRIBUTES attr;
+	UNICODE_STRING name;
+	IO_STATUS_BLOCK io;
+	FILE_OBJECT *file = NULL;
+	HANDLE handle = NULL, section = NULL;
+	void *list = NULL, *object = NULL, *view = NULL;
+	ACCESS_MASK access;
+	WCHAR buffer[64];
+	ULONG i, ret;
+	SIZE_T view_size;
+	KEVENT event;
+	NTSTATUS status;
+	IRP *irp;
+
+	CHECK(pFsRtlRemoveDotsFromPath);
+	for (i = 0; i < RTL_NUMBER_OF(paths) && pFsRtlRemoveDotsFromPath; i++) {
+		status = remove_dots(paths[i].path, buffer, sizeof(buffer));
+		if (paths[i].result)
+			CHECK(!status && same_text(buffer, paths[i].result));
+		else
+			CHECK(status == STATUS_IO_REPARSE_DATA_INVALID);
+	}
+
+	CHECK(pFsRtlInsertPerFileContext && pFsRtlLookupPerFileContext && pFsRtlRemovePerFileContext &&
+	      pFsRtlTeardownPerFileContexts);
+	if (pFsRtlTeardownPerFileContexts) {
+		CHECK(!pFsRtlLookupPerFileContext(&list, &a, NULL));
+		CHECK(!pFsRtlInsertPerFileContext(&list, &a) && list);
+		CHECK(!pFsRtlInsertPerFileContext(&list, &b));
+		CHECK(pFsRtlLookupPerFileContext(&list, &a, &b) == &b);
+		CHECK(pFsRtlLookupPerFileContext(&list, &a, NULL) == &b);
+		CHECK(!pFsRtlLookupPerFileContext(&list, &b, NULL));
+		CHECK(pFsRtlRemovePerFileContext(&list, &a, &b) == &b);
+		CHECK(pFsRtlLookupPerFileContext(&list, &a, NULL) == &a);
+		CHECK(!pFsRtlInsertPerFileContext(&list, &b));
+		pFsRtlTeardownPerFileContexts(&list);
+		CHECK(freed_contexts == 2 && !list);
+	}
+
+	/* waiting for something until a request is cancelled */
+	KeInitializeEvent(&event, NotificationEvent, FALSE);
+	irp = IoAllocateIrp(1, FALSE);
+	CHECK(irp && pFsRtlCancellableWaitForSingleObject);
+	if (irp && pFsRtlCancellableWaitForSingleObject) {
+		timeout.QuadPart = -30 * 10000;
+		CHECK(pFsRtlCancellableWaitForSingleObject(&event, &timeout, irp) == STATUS_TIMEOUT);
+		irp->Cancel = TRUE;
+		CHECK(pFsRtlCancellableWaitForSingleObject(&event, NULL, irp) == STATUS_CANCELLED);
+		irp->Cancel = FALSE;
+		KeSetEvent(&event, 0, FALSE);
+		CHECK(!pFsRtlCancellableWaitForSingleObject(&event, NULL, irp));
+		CHECK(!pFsRtlCancellableWaitForSingleObject(&event, NULL, NULL));
+	}
+	if (irp)
+		IoFreeIrp(irp);
+
+	RtlInitUnicodeString(&name, L"\\??\\C:\\windows\\temp\\testdrv.tmp");
+	InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	CHECK(!ZwCreateFile(&handle, GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE, &attr, &io, NULL, 0,
+			    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OVERWRITE_IF,
+			    FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0));
+	if (!handle)
+		return;
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = i * 7 + i / 256;
+	CHECK(!ZwWriteFile(handle, NULL, NULL, NULL, &io, data, sizeof(data), NULL, NULL));
+	CHECK(!ObReferenceObjectByHandle(handle, 0, file_type, KernelMode, (void **)&file, NULL));
+
+	CHECK(pFsRtlInsertPerFileObjectContext && pFsRtlLookupPerFileObjectContext && pFsRtlRemovePerFileObjectContext);
+	if (file && pFsRtlRemovePerFileObjectContext) {
+		CHECK(!pFsRtlLookupPerFileObjectContext(file, &a, NULL));
+		CHECK(!pFsRtlInsertPerFileObjectContext(file, &a));
+		CHECK(pFsRtlLookupPerFileObjectContext(file, &a, NULL) == &a);
+		CHECK(pFsRtlRemovePerFileObjectContext(file, &a, NULL) == &a);
+		CHECK(!pFsRtlLookupPerFileObjectContext(file, &a, NULL));
+	}
+
+	CHECK(pFsRtlQueryInformationFile && !pFsRtlQueryInformationFile(file, &standard, sizeof(standard),
+									FileStandardInformation, &ret));
+	CHECK(standard.EndOfFile.QuadPart == sizeof(data) && ret == sizeof(standard));
+	CHECK(pIoFastQueryNetworkAttributes && pIoFastQueryNetworkAttributes(&attr, FILE_READ_ATTRIBUTES, 0, &io, &network));
+	CHECK(!io.Status && network.EndOfFile.QuadPart == sizeof(data));
+
+	CHECK(pFsRtlCreateSectionForDataScan);
+	if (pFsRtlCreateSectionForDataScan) {
+		InitializeObjectAttributes(&attr, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+		status = pFsRtlCreateSectionForDataScan(&section, &object, &size, file, SECTION_MAP_READ | SECTION_QUERY,
+							&attr, NULL, PAGE_READONLY, SEC_COMMIT, 0);
+		CHECK(!status && size.QuadPart == sizeof(data));
+		if (!status) {
+			view_size = 0;
+			offset.QuadPart = 0;
+			CHECK(pMmMapViewInSystemSpaceEx);
+			if (pMmMapViewInSystemSpaceEx && !pMmMapViewInSystemSpaceEx(object, &view, &view_size, &offset, 0)) {
+				CHECK(view_size >= sizeof(data));
+				CHECK(RtlCompareMemory(view, data, sizeof(data)) == sizeof(data));
+				CHECK(!MmUnmapViewInSystemSpace(view));
+			} else
+				CHECK(!"MmMapViewInSystemSpaceEx");
+			ObDereferenceObject(object);
+			ZwClose(section);
+		}
+	}
+
+	CHECK(pIoIsFileObjectIgnoringSharing && !pIoIsFileObjectIgnoringSharing(file));
+	CHECK(pIoSetFileObjectIgnoreSharing && !pIoSetFileObjectIgnoreSharing(file));
+	CHECK(pIoIsFileObjectIgnoringSharing && pIoIsFileObjectIgnoringSharing(file));
+	CHECK(pIoIsFileOriginRemote && !pIoIsFileOriginRemote(file));
+	CHECK(pIoSetFileOrigin && !pIoSetFileOrigin(file, TRUE) && pIoIsFileOriginRemote(file));
+	CHECK(pIoSetFileOrigin && !pIoSetFileOrigin(file, FALSE) && !pIoIsFileOriginRemote(file));
+
+	CHECK(pIoSetInformation && !pIoSetInformation(file, FileDispositionInformation, sizeof(disposition), &disposition));
+	ObDereferenceObject(file);
+	ZwClose(handle);
+	InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+	CHECK(ZwOpenFile(&handle, SYNCHRONIZE, &attr, &io, FILE_SHARE_READ, 0) == STATUS_OBJECT_NAME_NOT_FOUND);
+
+	/* what a program may ask for */
+	CHECK(pIoCheckQuerySetFileInformation);
+	if (pIoCheckQuerySetFileInformation) {
+		CHECK(!pIoCheckQuerySetFileInformation(FileBasicInformation, sizeof(FILE_BASIC_INFORMATION), TRUE));
+		CHECK(pIoCheckQuerySetFileInformation(FileBasicInformation, 8, FALSE) == STATUS_INFO_LENGTH_MISMATCH);
+		CHECK(pIoCheckQuerySetFileInformation(FileStandardInformation, 64, TRUE) == STATUS_INVALID_INFO_CLASS);
+		CHECK(pIoCheckQuerySetFileInformation(9999, 64, FALSE) == STATUS_INVALID_INFO_CLASS);
+	}
+	CHECK(pIoCheckFunctionAccess && !pIoCheckFunctionAccess(FILE_READ_DATA, IRP_MJ_READ, 0, 0, NULL, NULL));
+	CHECK(pIoCheckFunctionAccess && pIoCheckFunctionAccess(FILE_READ_DATA, IRP_MJ_WRITE, 0, 0, NULL, NULL) == STATUS_ACCESS_DENIED);
+	access = GENERIC_READ;
+	CHECK(pIoCheckDesiredAccess && !pIoCheckDesiredAccess(&access, FILE_GENERIC_READ) && access == FILE_GENERIC_READ);
+	access = GENERIC_WRITE;
+	CHECK(pIoCheckDesiredAccess && pIoCheckDesiredAccess(&access, FILE_GENERIC_READ) == STATUS_ACCESS_DENIED);
+}
+
+static LONG silo_cleanups;
+
+static void NTAPI silo_cleanup(void *context)
+{
+	InterlockedIncrement(&silo_cleanups);
+}
+
+static void NTAPI owned_thread(void *context)
+{
+	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
+	/* returning ends the thread */
+}
+
+static void test_newest_system(void)
+{
+	FN(NTSTATUS, MmAdvanceMdl, (MDL *, ULONG));
+	FN(void *, MmAllocateMappingAddress, (SIZE_T, ULONG));
+	FN(void, MmFreeMappingAddress, (void *, ULONG));
+	FN(char *, MmMapLockedPagesWithReservedMapping, (void *, ULONG, MDL *, MEMORY_CACHING_TYPE));
+	FN(void, MmUnmapReservedMapping, (void *, ULONG, MDL *));
+	FN(NTSTATUS, KeQueryLogicalProcessorRelationship, (PROCESSOR_NUMBER *, ULONG, void *, ULONG *));
+	FN(USHORT, KeQueryHighestNodeNumber, (void));
+	FN(void, KeQueryNodeActiveAffinity, (USHORT, GROUP_AFFINITY *, USHORT *));
+	FN(NTSTATUS, KeQueryDpcWatchdogInformation, (void *));
+	FN(BOOLEAN, KeRemoveQueueDpcEx, (KDPC *, BOOLEAN));
+	FN(ULONG64, KeQueryTotalCycleTimeThread, (void *, ULONG64 *));
+	FN(LONGLONG, PsGetThreadCreateTime, (void *));
+	FN(ULONGLONG, PsGetProcessStartKey, (void *));
+	FN(UCHAR, PsGetProcessProtection, (void *));
+	FN(void *, PsGetCurrentServerSilo, (void));
+	FN(BOOLEAN, PsIsHostSilo, (void *));
+	FN(NTSTATUS, PsAllocSiloContextSlot, (ULONG_PTR, ULONG *));
+	FN(NTSTATUS, PsFreeSiloContextSlot, (ULONG));
+	FN(NTSTATUS, PsCreateSiloContext, (void *, SIZE_T, POOL_TYPE, void *, void **));
+	FN(NTSTATUS, PsInsertSiloContext, (void *, ULONG, void *));
+	FN(NTSTATUS, PsGetSiloContext, (void *, ULONG, void **));
+	FN(void, PsDereferenceSiloContext, (void *));
+	FN(NTSTATUS, IoCreateSystemThread, (void *, HANDLE *, ULONG, OBJECT_ATTRIBUTES *, HANDLE, CLIENT_ID *,
+					    PKSTART_ROUTINE, void *));
+	FN(NTSTATUS, ObDuplicateObject, (void *, HANDLE, void *, HANDLE *, ACCESS_MASK, ULONG, ULONG, KPROCESSOR_MODE));
+	FN(NTSTATUS, RtlCmEncodeMemIoResource, (CM_PARTIAL_RESOURCE_DESCRIPTOR *, UCHAR, ULONGLONG, ULONGLONG));
+	FN(ULONGLONG, RtlCmDecodeMemIoResource, (CM_PARTIAL_RESOURCE_DESCRIPTOR *, ULONGLONG *));
+	FN(ULONG, RtlNumberOfSetBitsUlongPtr, (ULONG_PTR));
+	FN(BOOLEAN, RtlIsZeroMemory, (void *, SIZE_T));
+	FN(void *, IoSetActivityIdThread, (void *));
+	FN(void *, IoGetActivityIdThread, (void));
+	FN(NTSTATUS, IoSetIoPriorityHint, (IRP *, ULONG));
+	FN(ULONG, IoGetIoPriorityHint, (IRP *));
+	FN(NTSTATUS, PcwRegister, (void **, void *));
+	FN(NTSTATUS, PcwCreateInstance, (void **, void *, UNICODE_STRING *, ULONG, void *));
+	FN(void, PcwUnregister, (void *));
+	struct { ULONG version; UNICODE_STRING *name; ULONG count; void *counters, *callback, *context; } counters = { 0x100 };
+	static union { char bytes[3 * PAGE_SIZE]; ULONGLONG align; } pages;
+	CM_PARTIAL_RESOURCE_DESCRIPTOR desc;
+	GUID id = { 1 };
+	ULONGLONG start, cycles, stamp;
+	LARGE_INTEGER timeout;
+	GROUP_AFFINITY affinity;
+	UNICODE_STRING name;
+	OBJECT_ATTRIBUTES attr;
+	ULONG slot, size, info[8];
+	void *context = NULL, *other = NULL, *reserved, *object, *set, *instance;
+	USHORT count = 0;
+	HANDLE handle, copy;
+	KEVENT event;
+	NTSTATUS status;
+	char *mapped;
+	MDL *mdl;
+	IRP *irp;
+	int i;
+
+	/* the front part of a buffer has been dealt with */
+	mdl = IoAllocateMdl(pages.bytes + 100, 2 * PAGE_SIZE, FALSE, FALSE, NULL);
+	CHECK(mdl && pMmAdvanceMdl);
+	if (mdl && pMmAdvanceMdl) {
+		MmBuildMdlForNonPagedPool(mdl);
+		CHECK(!pMmAdvanceMdl(mdl, 50));
+		CHECK((char *)MmGetMdlVirtualAddress(mdl) == pages.bytes + 150 && MmGetMdlByteCount(mdl) == 2 * PAGE_SIZE - 50);
+		CHECK(!pMmAdvanceMdl(mdl, PAGE_SIZE));
+		CHECK((char *)MmGetMdlVirtualAddress(mdl) == pages.bytes + 150 + PAGE_SIZE && MmGetMdlByteCount(mdl) == PAGE_SIZE - 50);
+		CHECK((char *)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority) == pages.bytes + 150 + PAGE_SIZE);
+		CHECK(pMmAdvanceMdl(mdl, 2 * PAGE_SIZE) == STATUS_INVALID_PARAMETER_2);
+	}
+	if (mdl)
+		IoFreeMdl(mdl);
+
+	CHECK(pMmAllocateMappingAddress && pMmFreeMappingAddress && pMmMapLockedPagesWithReservedMapping && pMmUnmapReservedMapping);
+	mdl = IoAllocateMdl(pages.bytes, PAGE_SIZE, FALSE, FALSE, NULL);
+	if (mdl && pMmMapLockedPagesWithReservedMapping && (reserved = pMmAllocateMappingAddress(2 * PAGE_SIZE, TAG))) {
+		MmProbeAndLockPages(mdl, KernelMode, IoModifyAccess);
+		pages.bytes[17] = 5;
+		mapped = pMmMapLockedPagesWithReservedMapping(reserved, TAG, mdl, MmCached);
+		CHECK(mapped && mapped[17] == 5);
+		if (mapped) {
+			mapped[18] = 6;
+			CHECK(pages.bytes[18] == 6);
+			pMmUnmapReservedMapping(reserved, TAG, mdl);
+		}
+		MmUnlockPages(mdl);
+		pMmFreeMappingAddress(reserved, TAG);
+	}
+	if (mdl)
+		IoFreeMdl(mdl);
+
+	size = 0;
+	CHECK(pKeQueryLogicalProcessorRelationship);
+	if (pKeQueryLogicalProcessorRelationship) {
+		CHECK(pKeQueryLogicalProcessorRelationship(NULL, 0 /* cores */, NULL, &size) == STATUS_INFO_LENGTH_MISMATCH && size);
+		object = ExAllocatePoolWithTag(PagedPool, size, TAG);
+		if (object) {
+			CHECK(!pKeQueryLogicalProcessorRelationship(NULL, 0, object, &size) && size);
+			ExFreePoolWithTag(object, TAG);
+		}
+	}
+	CHECK(pKeQueryHighestNodeNumber && !pKeQueryHighestNodeNumber());
+	if (pKeQueryNodeActiveAffinity)
+		pKeQueryNodeActiveAffinity(0, &affinity, &count);
+	CHECK(pKeQueryNodeActiveAffinity && affinity.Mask == KeQueryActiveProcessors() && count == KeQueryActiveProcessorCount(NULL));
+	CHECK(pKeQueryDpcWatchdogInformation && pKeQueryDpcWatchdogInformation(info) == STATUS_UNSUCCESSFUL);
+
+	KeInitializeEvent(&event, NotificationEvent, FALSE);
+	KeInitializeDpc(&dpc, dpc_routine, &event);
+	CHECK(pKeRemoveQueueDpcEx && !pKeRemoveQueueDpcEx(&dpc, TRUE));
+	if (pKeRemoveQueueDpcEx) {
+		KeInsertQueueDpc(&dpc, NULL, NULL);
+		if (!pKeRemoveQueueDpcEx(&dpc, TRUE))
+			CHECK(KeReadStateEvent(&event));	/* it has run to its end */
+	}
+
+	/* threads and processes */
+	CHECK(pKeQueryTotalCycleTimeThread);
+	if (pKeQueryTotalCycleTimeThread) {
+		cycles = pKeQueryTotalCycleTimeThread(KeGetCurrentThread(), &stamp);
+		for (i = 0; i < 1000000; i++)
+			__asm__ __volatile__("");
+		CHECK(cycles && pKeQueryTotalCycleTimeThread(KeGetCurrentThread(), &start) > cycles && start > stamp);
+	}
+	KeQuerySystemTime(&timeout);
+	CHECK(pPsGetThreadCreateTime);
+	if (pPsGetThreadCreateTime) {
+		start = pPsGetThreadCreateTime(KeGetCurrentThread());
+		CHECK(start && start <= timeout.QuadPart && start > timeout.QuadPart - 600 * 10000000ll);
+	}
+	CHECK(pPsGetProcessStartKey && pPsGetProcessStartKey(PsGetCurrentProcess()) &&
+	      pPsGetProcessStartKey(PsGetCurrentProcess()) == pPsGetProcessStartKey(PsGetCurrentProcess()));
+	CHECK(pPsGetProcessProtection && !pPsGetProcessProtection(PsGetCurrentProcess()));
+
+	KeInitializeEvent(&event, NotificationEvent, FALSE);
+	CHECK(pIoCreateSystemThread);
+	if (pIoCreateSystemThread) {
+		InitializeObjectAttributes(&attr, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+		CHECK(!pIoCreateSystemThread(device, &handle, THREAD_ALL_ACCESS, &attr, NULL, NULL, owned_thread, &event));
+		timeout.QuadPart = -10 * 10000000ll;
+		CHECK(!ZwWaitForSingleObject(handle, FALSE, &timeout));
+		CHECK(KeReadStateEvent(&event));
+		CHECK(pObDuplicateObject && !pObDuplicateObject(PsGetCurrentProcess(), handle, PsGetCurrentProcess(), &copy, 0,
+								OBJ_KERNEL_HANDLE, DUPLICATE_SAME_ACCESS, KernelMode));
+		CHECK(!ZwClose(copy));
+		CHECK(!ZwClose(handle));
+	}
+
+	/* there are no containers */
+	CHECK(pPsGetCurrentServerSilo && !pPsGetCurrentServerSilo());
+	CHECK(pPsIsHostSilo && pPsIsHostSilo(NULL));
+	CHECK(pPsAllocSiloContextSlot && pPsFreeSiloContextSlot && pPsCreateSiloContext && pPsInsertSiloContext &&
+	      pPsGetSiloContext && pPsDereferenceSiloContext);
+	if (pPsAllocSiloContextSlot && pPsGetSiloContext) {
+		CHECK(!pPsAllocSiloContextSlot(0, &slot));
+		CHECK(pPsGetSiloContext(NULL, slot, &other) == STATUS_NOT_FOUND);
+		CHECK(!pPsCreateSiloContext(NULL, 32, NonPagedPool, silo_cleanup, &context) && context);
+		CHECK(!pPsInsertSiloContext(NULL, slot, context));
+		CHECK(pPsInsertSiloContext(NULL, slot, context));
+		pPsDereferenceSiloContext(context);
+		CHECK(!pPsGetSiloContext(NULL, slot, &other) && other == context);
+		pPsDereferenceSiloContext(other);
+		CHECK(!silo_cleanups);
+		CHECK(!pPsFreeSiloContextSlot(slot));
+		CHECK(silo_cleanups == 1);
+	}
+
+	/* resources above 4 GB */
+	RtlZeroMemory(&desc, sizeof(desc));
+	CHECK(pRtlCmEncodeMemIoResource && pRtlCmDecodeMemIoResource);
+	if (pRtlCmEncodeMemIoResource && pRtlCmDecodeMemIoResource) {
+		CHECK(!pRtlCmEncodeMemIoResource(&desc, CmResourceTypeMemory, 0x10000, 0xfe000000));
+		CHECK(desc.Type == CmResourceTypeMemory && desc.u.Memory.Length == 0x10000);
+		CHECK(pRtlCmDecodeMemIoResource(&desc, &start) == 0x10000 && start == 0xfe000000);
+		CHECK(!pRtlCmEncodeMemIoResource(&desc, CmResourceTypeMemory, 0x400000000ull, 0x800000000ull));
+		CHECK(desc.Type == 7 /* CmResourceTypeMemoryLarge */ && desc.u.Memory.Length == 0x4000000 && (desc.Flags & 0xe00) == 0x200);
+		CHECK(pRtlCmDecodeMemIoResource(&desc, &start) == 0x400000000ull && start == 0x800000000ull);
+		CHECK(pRtlCmEncodeMemIoResource(&desc, CmResourceTypeMemory, 0x400000001ull, 0) == STATUS_UNSUCCESSFUL);
+	}
+
+	CHECK(pRtlNumberOfSetBitsUlongPtr && pRtlNumberOfSetBitsUlongPtr(0x80f0) == 5);
+	CHECK(pRtlIsZeroMemory && pRtlIsZeroMemory(pages.bytes + PAGE_SIZE, 100) && !pRtlIsZeroMemory(pages.bytes, 100));
+
+	CHECK(pIoGetActivityIdThread && !pIoGetActivityIdThread());
+	CHECK(pIoSetActivityIdThread && !pIoSetActivityIdThread(&id) && pIoGetActivityIdThread() == &id);
+	CHECK(pIoSetActivityIdThread && pIoSetActivityIdThread(NULL) == &id);
+
+	irp = IoAllocateIrp(1, FALSE);
+	CHECK(irp && pIoSetIoPriorityHint && pIoGetIoPriorityHint);
+	if (irp && pIoSetIoPriorityHint && pIoGetIoPriorityHint) {
+		CHECK(pIoGetIoPriorityHint(irp) == 2);
+		CHECK(!pIoSetIoPriorityHint(irp, 0) && !pIoGetIoPriorityHint(irp));
+		CHECK(!pIoSetIoPriorityHint(irp, 3) && pIoGetIoPriorityHint(irp) == 3);
+		CHECK(pIoSetIoPriorityHint(irp, 5) == STATUS_INVALID_PARAMETER);
+	}
+	if (irp)
+		IoFreeIrp(irp);
+
+	RtlInitUnicodeString(&name, L"lsw test counters");
+	CHECK(pPcwRegister && pPcwCreateInstance && pPcwUnregister);
+	if (pPcwRegister && pPcwCreateInstance && pPcwUnregister) {
+		CHECK(pPcwRegister(&set, &counters) == STATUS_INVALID_PARAMETER_2);
+		counters.name = &name;
+		status = pPcwRegister(&set, &counters);
+		CHECK(!status);
+		if (!status) {
+			struct { void *data; ULONG size; } block = { &count, sizeof(count) };
+
+			CHECK(!pPcwCreateInstance(&instance, set, &name, 1, &block) && instance);
+			pPcwUnregister(set);
+		}
+	}
+}
+
 static void NTAPI self_test(void *context)
 {
 	test_memory();
@@ -828,6 +1266,8 @@ static void NTAPI self_test(void *context)
 	test_newer_timers();
 	test_modules();
 	test_newer_system();
+	test_files();
+	test_newest_system();
 	test_debug_print();
 	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
 	PsTerminateSystemThread(STATUS_SUCCESS);
