@@ -119,6 +119,19 @@ static void test_requests(void)
 	CHECK(*(ULONG *)page == number + 1);
 	VirtualFree(page, 0, MEM_RELEASE);
 
+	/* memory at a very low address, where Wine normally has something of its own */
+	for (page = (UCHAR *)0x20000; page < (UCHAR *)0x110000; page += 0x10000)
+		if (VirtualAlloc(page, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+			break;
+	if (page < (UCHAR *)0x110000) {
+		ptrs.in = (ULONG_PTR)page;
+		ptrs.out = (ULONG_PTR)(page + 0x800);
+		*(ULONG *)page = 77;
+		CHECK(ioctl(IOCTL_NEITHER, &ptrs, sizeof(ptrs), NULL, 0, NULL));
+		CHECK(*(ULONG *)(page + 0x800) == 78, "%p: %lu", page, *(ULONG *)(page + 0x800));
+		VirtualFree(page, 0, MEM_RELEASE);
+	}
+
 	answer = 0;
 	CHECK(ioctl(IOCTL_PEND, NULL, 0, &answer, sizeof(answer), &n) && n == sizeof(answer));
 	CHECK(answer == 0x600d);

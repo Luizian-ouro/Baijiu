@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys)
@@ -56,6 +56,15 @@ CONSOLE += wsk
 TARGETS += $(foreach a,32 64,$(O)/wsk$(a).exe $(O)/testwsk$(a).sys)
 endif
 
+# notifications need the headers that Wine's build makes
+ifneq ($(and $(wildcard $(WINESRC)/dlls/wpnapps/toast.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += toast
+TARGETS += $(foreach a,32 64,$(O)/toast$(a).exe)
+ifeq ($(shell pkg-config --exists dbus-1 && echo yes),yes)
+TARGETS += $(O)/notifyd
+endif
+endif
+
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
@@ -97,6 +106,7 @@ callout_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 swdevice_LIBS = -lsetupapi -lcfgmgr32 -ladvapi32 -luser32
 serial_LIBS = -lsetupapi -ladvapi32
 stdio_LIBS = -lntdll
+toast_LIBS = -lruntimeobject -ladvapi32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
 all: $(TARGETS)
@@ -192,6 +202,18 @@ $(O)/testwsk32.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,i386)
 $(O)/testwsk64.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,x86_64)
 	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,netio,x86_64) -lntoskrnl -lhal -lgcc
+
+# mingw-w64 has no headers for notifications, and its other headers of the Windows Runtime are older
+$(O)/include/winrt/stamp: $(WINEOBJ)/include/windows.ui.notifications.h
+	mkdir -p $(@D)
+	cp $(WINEOBJ)/include/windows.*.h $(WINEOBJ)/include/notificationactivationcallback.h $(@D)
+	touch $@
+$(O)/toast32.exe $(O)/toast64.exe: $(O)/include/winrt/stamp
+$(O)/toast32.exe $(O)/toast64.exe: CFLAGS += -I$(O)/include/winrt
+
+# the notification service for this test, a program for Linux
+$(O)/notifyd: notifyd.c | $(O)
+	$(CC) -O2 -Wall -o $@ $< $(shell pkg-config --cflags --libs dbus-1)
 
 # KMDF_VERSION is the minor version whose headers the driver is built with
 KMDF_VERSION ?= 15

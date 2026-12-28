@@ -649,7 +649,9 @@ static void test_blocking(void)
 	CHECK(sendto(b, "x", 1, 0, (SOCKADDR *)&addr, sizeof(addr)) == 1, "%d", WSAGetLastError());
 	CHECK(recv(a, buf, sizeof(buf), 0) == 1, "%d", WSAGetLastError());
 	addr.sin_addr.s_addr = inet_addr("198.51.100.1");
-	CHECK(sendto(b, "x", 1, 0, (SOCKADDR *)&addr, sizeof(addr)) == -1 && WSAGetLastError() == WSAEACCES, "%d", WSAGetLastError());
+	/* a computer without a network finds no route before it comes to the firewall */
+	CHECK(sendto(b, "x", 1, 0, (SOCKADDR *)&addr, sizeof(addr)) == -1 &&
+	      (WSAGetLastError() == WSAEACCES || WSAGetLastError() == WSAENETUNREACH), "%d", WSAGetLastError());
 	closesocket(a);
 	closesocket(b);
 

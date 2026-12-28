@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty firewall wfp callout wsk driver swdevice objsec registry wdf filter stdio commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm wic api propsys listgroup tasks files unixsock conpty firewall wfp callout wsk driver swdevice objsec registry wdf filter stdio toast hotkey commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -120,6 +120,26 @@ for t in $tests; do
 			for a in 64 32; do
 				check "stdio$a with $kind" 0 " 0 failures" python3 "$top/tests/win/stdio.py" $kind "$bin/stdio$a.exe"
 			done
+		done
+		;;
+	toast)
+		# notifications: with a program that plays the desktop's part, and in windows of their own
+		[ -f "$bin/toast64.exe" ] || { echo "SKIP toast"; continue; }
+		for a in 64 32; do
+			check "toast$a with a notification service" 0 " 0 failures" dbus-run-session -- \
+				sh -c '"$1/notifyd" & sleep 2; "$1/$2.exe" service; rc=$?; kill $!; exit $rc' sh "$bin" toast$a
+			check "toast$a without one" 0 " 0 failures" env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
+				"$bin/toast$a.exe" popup
+		done
+		;;
+	hotkey)
+		# keys that are pressed while a program of Linux has the focus
+		for tool in xdotool xev; do
+			command -v $tool > /dev/null || { echo "SKIP hotkey, no $tool"; continue 2; }
+		done
+		for a in 64 32; do
+			SLOW=${SLOW:-3} TIMEOUT=${TIMEOUT:-1500} check hotkey$a 0 " 0 failures" \
+				python3 "$top/tests/win/hotkey.py" "$top/build/tools/lsw" "$bin/hotkey$a.exe"
 		done
 		;;
 	commands)

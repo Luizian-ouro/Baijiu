@@ -1,0 +1,635 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Mon, 28 Dec 2026 09:58:23 +0000
+Subject: [PATCH] winex11: Support global hotkeys.
+
+Keys of RegisterHotKey() are grabbed, so that they work while a program of
+Linux has the focus. GlobalHotkeys=N in HKCU\Software\Wine\X11 Driver turns it off.
+
+The window that a program shows then gets the time of the key, so that the
+window manager gives it the focus. For the same reason a window that is hidden
+is no longer regarded as the active one: Openbox leaves _NET_ACTIVE_WINDOW as it
+is, and the window was never activated again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/win32u/input.c            |   9 +-
+ dlls/winex11.drv/init.c        |   2 +
+ dlls/winex11.drv/keyboard.c    | 380 +++++++++++++++++++++++++++++++++
+ dlls/winex11.drv/window.c      |  12 ++
+ dlls/winex11.drv/x11drv.h      |  12 ++
+ dlls/winex11.drv/x11drv_main.c |   6 +
+ 6 files changed, 417 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index b361ba34..520c020b 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -1500,14 +1500,13 @@ BOOL WINAPI NtUserGetKeyboardLayoutName( WCHAR *name )
+  */
+ BOOL WINAPI NtUserRegisterHotKey( HWND hwnd, INT id, UINT modifiers, UINT vk )
+ {
+-    BOOL ret;
++    BOOL ret, valid = !hwnd || is_current_thread_window( hwnd );
++    UINT new_modifiers = modifiers, new_vk = vk;
+     int replaced = 0;
+ 
+     TRACE_(keyboard)( "(%p,%d,0x%08x,%X)\n", hwnd, id, modifiers, vk );
+ 
+-    if ((!hwnd || is_current_thread_window( hwnd )) &&
+-        !user_driver->pRegisterHotKey( hwnd, modifiers, vk ))
+-        return FALSE;
++    if (valid && !user_driver->pRegisterHotKey( hwnd, modifiers, vk )) return FALSE;
+ 
+     SERVER_START_REQ( register_hotkey )
+     {
+@@ -1526,6 +1525,8 @@ BOOL WINAPI NtUserRegisterHotKey( HWND hwnd, INT id, UINT modifiers, UINT vk )
+ 
+     if (ret && replaced)
+         user_driver->pUnregisterHotKey(hwnd, modifiers, vk);
++    else if (!ret && valid)
++        user_driver->pUnregisterHotKey( hwnd, new_modifiers, new_vk );
+ 
+     return ret;
+ }
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index 295dc5e4..bae5a7a0 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -910,7 +910,9 @@ static const struct user_driver_funcs x11drv_funcs =
+     .pBeep = X11DRV_Beep,
+     .pGetKeyNameText = X11DRV_GetKeyNameText,
+     .pMapVirtualKeyEx = X11DRV_MapVirtualKeyEx,
++    .pRegisterHotKey = X11DRV_RegisterHotKey,
+     .pToUnicodeEx = X11DRV_ToUnicodeEx,
++    .pUnregisterHotKey = X11DRV_UnregisterHotKey,
+     .pVkKeyScanEx = X11DRV_VkKeyScanEx,
+     .pNotifyIMEStatus = X11DRV_NotifyIMEStatus,
+     .pSetIMECompositionRect = X11DRV_SetIMECompositionRect,
+diff --git a/dlls/winex11.drv/keyboard.c b/dlls/winex11.drv/keyboard.c
+index 39078282..5650f5b3 100644
+--- a/dlls/winex11.drv/keyboard.c
++++ b/dlls/winex11.drv/keyboard.c
+@@ -65,6 +65,7 @@ static int min_keycode, max_keycode, keysyms_per_keycode;
+ static WORD keyc2vkey[256], keyc2scan[256];
+ 
+ static int NumLockMask, ScrollLockMask, AltGrMask; /* mask in the XKeyEvent state */
++static int AltMask = Mod1Mask, SuperMask = Mod4Mask;
+ 
+ static pthread_mutex_t kbd_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+@@ -1329,6 +1330,376 @@ static void update_lock_state( HWND hwnd, WORD vkey, UINT state, UINT time )
+     }
+ }
+ 
++/* Hotkeys are keys that the X server sends to us no matter which window has the focus.  When it isn't
++ * one of ours, we haven't seen the modifiers either; the state must be right for the key to be found. */
++
++struct hotkey
++{
++    struct list  entry;
++    HWND         hwnd;
++    UINT         modifiers;
++    UINT         vkey;
++    unsigned int refs;
++    unsigned int state;          /* state of the modifiers for X */
++    unsigned int lock_masks[3];  /* the state of these doesn't matter */
++    unsigned int count;
++    struct
++    {
++        KeyCode code;
++        BOOL    num_lock;        /* on the keypad, the key is another one with NumLock */
++        BOOL    keypad;
++        BOOL    grabbed;
++    } keys[8];
++};
++
++static const struct hotkey_modifier
++{
++    UINT modifier;
++    WORD vkey[2];
++    WORD scan[2];
++} hotkey_modifiers[] =
++{
++    { MOD_WIN,     { VK_LWIN, VK_RWIN },         { 0x15b, 0x15c } },
++    { MOD_CONTROL, { VK_LCONTROL, VK_RCONTROL }, { 0x01d, 0x11d } },
++    { MOD_ALT,     { VK_LMENU, VK_RMENU },       { 0x038, 0x138 } },
++    { MOD_SHIFT,   { VK_LSHIFT, VK_RSHIFT },     { 0x02a, 0x136 } },
++};
++
++static unsigned int get_modifier_mask( UINT modifier )
++{
++    switch (modifier)
++    {
++    case MOD_WIN:     return SuperMask;
++    case MOD_CONTROL: return ControlMask;
++    case MOD_ALT:     return AltMask;
++    case MOD_SHIFT:   return ShiftMask;
++    }
++    return 0;
++}
++
++static BOOL is_hotkey_event( const XKeyEvent *event )
++{
++    return !is_virtual_desktop() && event->window == root_window;
++}
++
++static void send_modifier( const struct hotkey_modifier *mod, unsigned int right, BOOL down, UINT time )
++{
++    UINT flags = down ? 0 : KEYEVENTF_KEYUP;
++
++    if (mod->scan[right] & 0x100) flags |= KEYEVENTF_EXTENDEDKEY;
++    X11DRV_send_keyboard_input( 0, mod->vkey[right], mod->scan[right] & 0xff, flags, time );
++}
++
++/* release the modifiers that we have pressed */
++static void release_hotkey_modifiers( struct x11drv_thread_data *data, UINT modifiers, UINT time )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(hotkey_modifiers); i++)
++    {
++        if (!(data->hotkey_modifiers & modifiers & hotkey_modifiers[i].modifier)) continue;
++        data->hotkey_modifiers &= ~hotkey_modifiers[i].modifier;
++        send_modifier( &hotkey_modifiers[i], 0, FALSE, time );
++    }
++}
++
++static BOOL is_key_pressed( Display *display, KeyCode keycode )
++{
++    char keys[32];
++
++    XQueryKeymap( display, keys );
++    return (keys[keycode / 8] >> (keycode % 8)) & 1;
++}
++
++/* returns FALSE if there is nothing else to do for this key */
++static BOOL begin_hotkey_event( struct x11drv_thread_data *data, const XKeyEvent *event, WORD vkey, UINT time )
++{
++    BYTE keystate[256];
++    unsigned int i, j;
++
++    if (event->type == KeyRelease)
++    {
++        for (i = 0; i < ARRAY_SIZE(hotkey_modifiers); i++)
++        {
++            const struct hotkey_modifier *mod = &hotkey_modifiers[i];
++
++            if (!(data->hotkey_modifiers & mod->modifier)) continue;
++            if (mod->vkey[0] != vkey && mod->vkey[1] != vkey) continue;
++            release_hotkey_modifiers( data, mod->modifier, time );
++            return FALSE;
++        }
++        return TRUE;
++    }
++
++    data->hotkey_time  = event->time;
++    data->hotkey_ticks = NtGetTickCount();
++    if (data->hotkey_code && data->hotkey_code != event->keycode && !is_key_pressed( event->display, data->hotkey_code ))
++        data->hotkey_code = 0;
++    if (!data->hotkey_code) data->hotkey_code = event->keycode;
++
++    if (!NtUserGetAsyncKeyboardState( keystate )) return TRUE;
++    for (i = 0; i < ARRAY_SIZE(hotkey_modifiers); i++)
++    {
++        const struct hotkey_modifier *mod = &hotkey_modifiers[i];
++        BOOL is_down = (keystate[mod->vkey[0]] | keystate[mod->vkey[1]]) & 0x80;
++
++        if (mod->vkey[0] == vkey || mod->vkey[1] == vkey) continue;
++        if (event->state & get_modifier_mask( mod->modifier ))
++        {
++            if (is_down) continue;
++            data->hotkey_modifiers |= mod->modifier;
++            send_modifier( mod, 0, TRUE, time );
++        }
++        else if (is_down)
++        {
++            data->hotkey_modifiers &= ~mod->modifier;
++            for (j = 0; j < 2; j++) if (keystate[mod->vkey[j]] & 0x80) send_modifier( mod, j, FALSE, time );
++        }
++    }
++    return TRUE;
++}
++
++/* the time of a hotkey that was pressed a moment ago, or 0 */
++Time get_hotkey_time( const struct x11drv_thread_data *data )
++{
++    if (!data->hotkey_time || NtGetTickCount() - data->hotkey_ticks > 5000) return 0;
++    return data->hotkey_time;
++}
++
++static void end_hotkey_event( struct x11drv_thread_data *data, const XKeyEvent *event, UINT time )
++{
++    if (event->type != KeyRelease || event->keycode != data->hotkey_code) return;
++    /* now the keyboard belongs to the window with the focus again */
++    data->hotkey_code = 0;
++    release_hotkey_modifiers( data, ~0u, time );
++}
++
++/* find the keys that give a virtual key */
++static void find_hotkey_keys( struct hotkey *hotkey )
++{
++    unsigned int keycode, min_code, max_code;
++    KeySym keysym;
++
++    pthread_mutex_lock( &kbd_mutex );
++
++    hotkey->state = 0;
++    if (hotkey->modifiers & MOD_WIN) hotkey->state |= SuperMask;
++    if (hotkey->modifiers & MOD_CONTROL) hotkey->state |= ControlMask;
++    if (hotkey->modifiers & MOD_ALT) hotkey->state |= AltMask;
++    if (hotkey->modifiers & MOD_SHIFT) hotkey->state |= ShiftMask;
++    hotkey->lock_masks[0] = LockMask;
++    hotkey->lock_masks[1] = ScrollLockMask;
++    hotkey->lock_masks[2] = NumLockMask;
++
++    hotkey->count = 0;
++    min_code = min_keycode;
++    max_code = max_keycode;
++    for (keycode = min_code; keycode <= max_code && hotkey->count < ARRAY_SIZE(hotkey->keys); keycode++)
++    {
++        UINT vkey = keyc2vkey[keycode] & 0xff;
++        BOOL keypad = FALSE, num_lock = FALSE;
++
++        if (!vkey) continue;
++        /* the same as EVENT_event_to_vkey() does */
++        keysym = XkbKeycodeToKeysym( gdi_display, keycode, 0, 1 );
++        if (keysym == XK_KP_Separator || keysym == XK_KP_Decimal || (keysym >= XK_KP_0 && keysym <= XK_KP_9))
++        {
++            keypad = TRUE;
++            if (nonchar_key_vkey[keysym & 0xff] == hotkey->vkey) num_lock = TRUE;
++            else if (vkey != hotkey->vkey) continue;
++        }
++        else if (vkey == VK_PAUSE && (hotkey->modifiers & MOD_CONTROL))
++        {
++            if (hotkey->vkey != VK_CANCEL) continue;
++        }
++        else if (vkey != hotkey->vkey) continue;
++
++        hotkey->keys[hotkey->count].code     = keycode;
++        hotkey->keys[hotkey->count].keypad   = keypad;
++        hotkey->keys[hotkey->count].num_lock = num_lock;
++        hotkey->keys[hotkey->count].grabbed  = FALSE;
++        hotkey->count++;
++    }
++
++    pthread_mutex_unlock( &kbd_mutex );
++}
++
++/* get the state for one of the combinations of locks, the first one is the one that matters */
++static BOOL get_hotkey_state( const struct hotkey *hotkey, unsigned int key, unsigned int locks, unsigned int *state )
++{
++    unsigned int i;
++
++    if (hotkey->keys[key].keypad)
++    {
++        if (locks & 4) return FALSE;
++        if (hotkey->keys[key].num_lock) locks |= 4;
++    }
++    *state = hotkey->state;
++    for (i = 0; i < ARRAY_SIZE(hotkey->lock_masks); i++)
++    {
++        if (!(locks & (1 << i))) continue;
++        if (!hotkey->lock_masks[i]) return FALSE;
++        *state |= hotkey->lock_masks[i];
++    }
++    return TRUE;
++}
++
++static int grab_key_error( Display *display, XErrorEvent *event, void *arg )
++{
++    return event->request_code == X_GrabKey && event->error_code == BadAccess;
++}
++
++static BOOL grab_hotkey( Display *display, struct hotkey *hotkey )
++{
++    unsigned int key, locks, state, grabbed = 0;
++
++    for (key = 0; key < hotkey->count; key++)
++    {
++        for (locks = 0; locks < 8; locks++)
++        {
++            if (!get_hotkey_state( hotkey, key, locks, &state )) continue;
++            TRACE( "keycode %u state %#x for vkey %#x modifiers %#x\n", hotkey->keys[key].code, state,
++                   hotkey->vkey, hotkey->modifiers );
++            X11DRV_expect_error( display, grab_key_error, NULL );
++            XGrabKey( display, hotkey->keys[key].code, state, root_window, True, GrabModeAsync, GrabModeAsync );
++            XSync( display, False );
++            if (X11DRV_check_error())
++            {
++                WARN( "keycode %u state %#x is used by another program\n", hotkey->keys[key].code, state );
++                if (!locks) break;
++            }
++            else if (!locks)
++            {
++                hotkey->keys[key].grabbed = TRUE;
++                grabbed++;
++            }
++        }
++    }
++    return !hotkey->count || grabbed;
++}
++
++static void ungrab_hotkey( Display *display, struct hotkey *hotkey )
++{
++    unsigned int key, locks, state;
++
++    for (key = 0; key < hotkey->count; key++)
++    {
++        if (!hotkey->keys[key].grabbed) continue;
++        for (locks = 0; locks < 8; locks++)
++            if (get_hotkey_state( hotkey, key, locks, &state ))
++                XUngrabKey( display, hotkey->keys[key].code, state, root_window );
++        hotkey->keys[key].grabbed = FALSE;
++    }
++}
++
++static void free_hotkey( struct x11drv_thread_data *data, struct hotkey *hotkey )
++{
++    ungrab_hotkey( data->display, hotkey );
++    list_remove( &hotkey->entry );
++    free( hotkey );
++}
++
++/***********************************************************************
++ *           RegisterHotKey   (X11DRV.@)
++ */
++BOOL X11DRV_RegisterHotKey( HWND hwnd, UINT modifiers, UINT vkey )
++{
++    struct x11drv_thread_data *data;
++    struct hotkey *hotkey;
++
++    TRACE( "hwnd %p modifiers %#x vkey %#x\n", hwnd, modifiers, vkey );
++
++    /* the keys outside of the desktop's window belong to others */
++    if (!global_hotkeys || is_virtual_desktop()) return TRUE;
++
++    data = x11drv_init_thread_data();
++    modifiers &= MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
++
++    LIST_FOR_EACH_ENTRY( hotkey, &data->hotkeys, struct hotkey, entry )
++    {
++        if (hotkey->modifiers != modifiers || hotkey->vkey != vkey || hotkey->hwnd != hwnd) continue;
++        hotkey->refs++;
++        return TRUE;
++    }
++
++    if (!(hotkey = calloc( 1, sizeof(*hotkey) ))) return FALSE;
++    hotkey->hwnd      = hwnd;
++    hotkey->modifiers = modifiers;
++    hotkey->vkey      = vkey;
++    hotkey->refs      = 1;
++    list_add_tail( &data->hotkeys, &hotkey->entry );
++
++    find_hotkey_keys( hotkey );
++    if (!hotkey->count) WARN( "there is no key for vkey %#x\n", vkey );
++    if (!grab_hotkey( data->display, hotkey ))
++    {
++        free_hotkey( data, hotkey );
++        RtlSetLastWin32Error( ERROR_HOTKEY_ALREADY_REGISTERED );
++        return FALSE;
++    }
++    return TRUE;
++}
++
++/***********************************************************************
++ *           UnregisterHotKey   (X11DRV.@)
++ */
++void X11DRV_UnregisterHotKey( HWND hwnd, UINT modifiers, UINT vkey )
++{
++    struct x11drv_thread_data *data = x11drv_thread_data();
++    struct hotkey *hotkey;
++
++    TRACE( "hwnd %p modifiers %#x vkey %#x\n", hwnd, modifiers, vkey );
++
++    if (!data) return;
++    modifiers &= MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
++
++    LIST_FOR_EACH_ENTRY( hotkey, &data->hotkeys, struct hotkey, entry )
++    {
++        if (hotkey->modifiers != modifiers || hotkey->vkey != vkey || hotkey->hwnd != hwnd) continue;
++        if (!--hotkey->refs)
++        {
++            free_hotkey( data, hotkey );
++            XFlush( data->display );
++        }
++        return;
++    }
++}
++
++/* the server forgets the hotkeys of a window when it is destroyed */
++void destroy_window_hotkeys( struct x11drv_thread_data *data, HWND hwnd )
++{
++    struct hotkey *hotkey, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( hotkey, next, &data->hotkeys, struct hotkey, entry )
++        if (hotkey->hwnd == hwnd) free_hotkey( data, hotkey );
++}
++
++void destroy_thread_hotkeys( struct x11drv_thread_data *data )
++{
++    struct hotkey *hotkey, *next;
++
++    release_hotkey_modifiers( data, ~0u, NtGetTickCount() );
++    LIST_FOR_EACH_ENTRY_SAFE( hotkey, next, &data->hotkeys, struct hotkey, entry )
++    {
++        /* closing the display takes care of the rest */
++        list_remove( &hotkey->entry );
++        free( hotkey );
++    }
++}
++
++/* other keys may have the same virtual keys now */
++static void update_hotkeys( struct x11drv_thread_data *data )
++{
++    struct hotkey *hotkey;
++
++    LIST_FOR_EACH_ENTRY( hotkey, &data->hotkeys, struct hotkey, entry ) ungrab_hotkey( data->display, hotkey );
++    LIST_FOR_EACH_ENTRY( hotkey, &data->hotkeys, struct hotkey, entry )
++    {
++        find_hotkey_keys( hotkey );
++        grab_hotkey( data->display, hotkey );
++    }
++}
++
+ /***********************************************************************
+  *           X11DRV_KeyEvent
+  *
+@@ -1336,6 +1707,7 @@ static void update_lock_state( HWND hwnd, WORD vkey, UINT state, UINT time )
+  */
+ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
+ {
++    struct x11drv_thread_data *thread_data = x11drv_thread_data();
+     XKeyEvent *event = &xev->xkey;
+     char buf[24];
+     char *Str = buf;
+@@ -1347,10 +1719,13 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
+     DWORD event_time = EVENT_x11_time_to_win32_time(event->time);
+     struct x11drv_win_data *data;
+     Status status = 0;
++    BOOL is_hotkey = is_hotkey_event( event );
+ 
+     TRACE_(key)("type %d, window %lx, state 0x%04x, keycode %u\n",
+ 		event->type, event->window, event->state, event->keycode);
+ 
++    if (is_hotkey) hwnd = 0;
++
+     if (event->type == KeyPress && (data = get_win_data( hwnd )))
+     {
+         window_set_user_time( data, event->time, FALSE );
+@@ -1431,7 +1806,9 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
+ 
+     update_lock_state( hwnd, vkey, event->state, event_time );
+ 
++    if (is_hotkey && !begin_hotkey_event( thread_data, event, vkey & 0xff, event_time )) return TRUE;
+     X11DRV_send_keyboard_input( hwnd, vkey & 0xff, bScan, dwFlags, event_time );
++    if (is_hotkey) end_hotkey_event( thread_data, event, event_time );
+     return TRUE;
+ }
+ 
+@@ -1634,6 +2011,8 @@ void X11DRV_InitKeyboard( Display *display )
+                         ScrollLockMask = 1 << i;
+                         TRACE_(key)("ScrollLockMask is %x\n", ScrollLockMask);
+ 		    }
++                    else if (XkbKeycodeToKeysym( display, *kcp, 0, k ) == XK_Alt_L) AltMask = 1 << i;
++                    else if (XkbKeycodeToKeysym( display, *kcp, 0, k ) == XK_Super_L) SuperMask = 1 << i;
+             }
+     }
+     XFreeModifiermap(mmp);
+@@ -1856,6 +2235,7 @@ static BOOL X11DRV_KeyboardMappingNotify( HWND dummy, XEvent *event )
+ 
+     XRefreshKeyboardMapping(&event->xmapping);
+     X11DRV_InitKeyboard( event->xmapping.display );
++    update_hotkeys( x11drv_thread_data() );
+ 
+     hwnd = get_focus();
+     if (!hwnd) hwnd = get_active_window();
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 95dac0a3..b5e1f0cd 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1796,6 +1796,8 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
+ {
+     UINT old_state = data->pending_state.wm_state;
+     HWND foreground = NtUserGetForegroundWindow();
++    struct x11drv_thread_data *thread_data = x11drv_thread_data();
++    Time time;
+ 
+     data->desired_state.wm_state = new_state;
+     data->desired_state.activate = activate;
+@@ -1851,6 +1853,13 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
+         update_net_wm_states( data );
+         sync_window_style( data );
+         update_fullscreen_monitors( data, FALSE );
++        /* some window managers, such as Openbox, leave the property as it was when the active window goes */
++        if (thread_data->pending_state.net_active_window == data->whole_window)
++        {
++            thread_data->desired_state.net_active_window = None;
++            thread_data->pending_state.net_active_window = None;
++            thread_data->current_state.net_active_window = None;
++        }
+         break;
+     case MAKELONG(IconicState, NormalState):
+     case MAKELONG(NormalState, IconicState):
+@@ -1870,6 +1879,8 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
+          */
+         if (activate && X11DRV_HasWindowManager( "Mutter" )) XSetInputFocus( data->display, None, RevertToNone, CurrentTime );
+         window_set_user_time( data, activate ? -1 : 0, TRUE );
++        /* a window that is shown because of a hotkey: the user has worked with another one until then */
++        if (activate && (time = get_hotkey_time( thread_data ))) window_set_user_time( data, time, FALSE );
+     }
+ 
+     data->pending_state.wm_state = new_state;
+@@ -3024,6 +3035,7 @@ void X11DRV_DestroyWindow( HWND hwnd )
+     struct x11drv_thread_data *thread_data = x11drv_thread_data();
+     struct x11drv_win_data *data;
+ 
++    if (thread_data) destroy_window_hotkeys( thread_data, hwnd );
+     if (!(data = get_win_data( hwnd ))) return;
+ 
+     destroy_whole_window( data, FALSE );
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index e97e1cd8..d1e87aed 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -208,8 +208,10 @@ extern BOOL X11DRV_ActivateKeyboardLayout( HKL hkl, UINT flags );
+ extern void X11DRV_Beep(void);
+ extern INT X11DRV_GetKeyNameText( LONG lparam, LPWSTR buffer, INT size );
+ extern UINT X11DRV_MapVirtualKeyEx( UINT code, UINT map_type, HKL hkl );
++extern BOOL X11DRV_RegisterHotKey( HWND hwnd, UINT modifiers, UINT vkey );
+ extern INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
+                                LPWSTR bufW, int bufW_size, UINT flags, HKL hkl );
++extern void X11DRV_UnregisterHotKey( HWND hwnd, UINT modifiers, UINT vkey );
+ extern SHORT X11DRV_VkKeyScanEx( WCHAR wChar, HKL hkl );
+ extern void X11DRV_NotifyIMEStatus( HWND hwnd, UINT status );
+ extern BOOL X11DRV_SetIMECompositionRect( HWND hwnd, RECT rect );
+@@ -430,10 +432,19 @@ struct x11drv_thread_data
+     struct display_state current_state;       /* display state tracking the current X11 state */
+     unsigned long net_active_window_serial;   /* serial of last pending _NET_ACTIVE_WINDOW request */
+ 
++    struct list hotkeys;          /* hotkeys that the thread has registered */
++    KeyCode  hotkey_code;         /* key of a hotkey that is pressed at the moment */
++    UINT     hotkey_modifiers;    /* modifiers that we have pressed for it */
++    Time     hotkey_time;         /* time of the last hotkey for the X server */
++    DWORD    hotkey_ticks;        /* and for us */
++
+     UINT ignore_focus_hack : 1;
+ };
+ 
+ extern struct x11drv_thread_data *x11drv_init_thread_data(void);
++extern void destroy_window_hotkeys( struct x11drv_thread_data *data, HWND hwnd );
++extern void destroy_thread_hotkeys( struct x11drv_thread_data *data );
++extern Time get_hotkey_time( const struct x11drv_thread_data *data );
+ 
+ static inline struct x11drv_thread_data *x11drv_thread_data(void)
+ {
+@@ -467,6 +478,7 @@ extern Colormap default_colormap;
+ extern XPixmapFormatValues **pixmap_formats;
+ extern Window root_window;
+ extern BOOL clipping_cursor;
++extern BOOL global_hotkeys;
+ extern BOOL keyboard_grabbed;
+ extern unsigned int screen_bpp;
+ extern BOOL usexrandr;
+diff --git a/dlls/winex11.drv/x11drv_main.c b/dlls/winex11.drv/x11drv_main.c
+index 4854beeb..1465daa7 100644
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -100,6 +100,7 @@ static int err_callback_result;              /* error callback result */
+ static unsigned long err_serial;             /* serial number of first request */
+ static int (*old_error_handler)( Display *, XErrorEvent * );
+ static BOOL use_xim = TRUE;
++BOOL global_hotkeys = TRUE;
+ static WCHAR input_style[20];
+ 
+ static pthread_mutex_t error_mutex = PTHREAD_MUTEX_INITIALIZER;
+@@ -522,6 +523,9 @@ static void setup_options(void)
+     if (!get_config_key( hkey, appkey, "ClientSideWithRender", buffer, sizeof(buffer) ))
+         client_side_with_render = IS_OPTION_TRUE( buffer[0] );
+ 
++    if (!get_config_key( hkey, appkey, "GlobalHotkeys", buffer, sizeof(buffer) ))
++        global_hotkeys = IS_OPTION_TRUE( buffer[0] );
++
+     if (!get_config_key( hkey, appkey, "UseXIM", buffer, sizeof(buffer) ))
+         use_xim = IS_OPTION_TRUE( buffer[0] );
+ 
+@@ -872,6 +876,7 @@ void X11DRV_ThreadDetach(void)
+ 
+     if (data)
+     {
++        destroy_thread_hotkeys( data );
+         if (data->xim) XCloseIM( data->xim );
+         if (data->font_set) XFreeFontSet( data->display, data->font_set );
+         if (data->net_supported) XFree( data->net_supported );
+@@ -925,6 +930,7 @@ struct x11drv_thread_data *x11drv_init_thread_data(void)
+         ERR( "could not create data\n" );
+         NtTerminateProcess( 0, 1 );
+     }
++    list_init( &data->hotkeys );
+     if (!(data->display = XOpenDisplay(NULL)))
+     {
+         ERR_(winediag)( "x11drv: Can't open display: %s. Please ensure that your X server is running and that $DISPLAY is set correctly.\n", XDisplayName(NULL));
+-- 
+2.43.0
+

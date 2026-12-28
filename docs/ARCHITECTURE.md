@@ -177,6 +177,24 @@ from the first. A thread that has to wait for data lets wineserver wait, so that
 data is there already, wineserver has nothing to do with it. Sockets, which Node.js and others use for the programs that they start,
 are treated the same way.
 
+### Notifications
+
+`Windows.UI.Notifications` (`wpnapps.dll`) makes a notification out of XML, for which `windows.data.xml.dom.dll` is a small document
+object model on top of `msxml3`. A notification goes to the service that shows those of Linux programs
+(`org.freedesktop.Notifications` on D-Bus), with its text, picture and buttons. Such services differ in what they can do, and they
+say so: a field for a reply, for example, is only sent to those that have one, and elsewhere the program gets the text that it
+gave the field itself. If no service answers, a window of our own in the corner of the screen shows the notification with all its
+parts. Clicks come back as events, or go to the COM class that the program has registered for them, if nothing waits for the event.
+
+### Hotkeys
+
+With X11, a program gets the keys that are typed into its windows. Hotkeys of Windows programs therefore only worked there, which is
+of little use for launchers, screenshot tools and recorders. `winex11.drv` now asks the X server for each hotkey
+(`XGrabKey()`), once for each state of Caps Lock, Num Lock and Scroll Lock. When the key arrives while a program of Linux has the focus, Wine
+doesn't know of the modifiers that are pressed: they are sent before the key, and released after it, so that wineserver finds the hotkey and
+keyboard hooks see the same as on Windows. The time of the key goes to the window manager together with a window that the
+program shows then; else it would think that the window takes the focus from the user.
+
 ### Links
 
 Wine follows the links of Linux. In upstream Wine, deleting is no exception: `DeleteFile()` on a link deletes the file that it
