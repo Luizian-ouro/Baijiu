@@ -968,6 +968,99 @@ static void test_input_desktop(const char *self)
 	CloseDesktop(desktop);
 }
 
+/* Exceptions of timer procedures disappear, unless the program doesn't want that. */
+static void CALLBACK failing_timer(HWND win, UINT msg, UINT_PTR id, DWORD time)
+{
+	KillTimer(win, id);
+	RaiseException(0xe0001234, 0, 0, NULL);
+}
+
+static LONG WINAPI last_filter(EXCEPTION_POINTERS *ptrs)
+{
+	ExitProcess(ptrs->ExceptionRecord->ExceptionCode == 0xe0001234 ? 44 : 1);
+}
+
+static int run_failing_timer(BOOL suppress)
+{
+	MSG msg;
+
+	SetUnhandledExceptionFilter(last_filter);
+	if (!suppress && !SetUserObjectInformationW(GetCurrentProcess(), 7 /* UOI_TIMERPROC_EXCEPTION_SUPPRESSION */,
+						    &suppress, sizeof(suppress)))
+		return 2;
+	SetTimer(NULL, 0, 10, failing_timer);
+	if (!GetMessageW(&msg, NULL, WM_TIMER, WM_TIMER))
+		return 3;
+	DispatchMessageW(&msg);
+	return 45;
+}
+
+static void test_object_information(const char *self)
+{
+	HDESK desktop = GetThreadDesktop(GetCurrentThreadId()), other;
+	STARTUPINFOA si = { sizeof(si) };
+	PROCESS_INFORMATION pi;
+	char cmd[MAX_PATH + 50];
+	DWORD value, size, i;
+	BOOL suppress = TRUE;
+
+	value = size = 0;
+	ok(GetUserObjectInformationW(desktop, 6 /* UOI_IO */, &value, sizeof(value), &size), "error %lu", GetLastError());
+	ok(value == 1 && size == sizeof(value), "got %lu, size %lu", value, size);
+	other = CreateDesktopA("LswOther", NULL, NULL, 0, GENERIC_ALL, NULL);
+	value = 2;
+	ok(GetUserObjectInformationW(other, 6, &value, sizeof(value), &size) && !value, "got %lu", value);
+	value = 0;
+	ok(GetUserObjectInformationW(other, 5 /* UOI_HEAPSIZE */, &value, sizeof(value), &size) && value, "got %lu", value);
+	ok(!GetUserObjectInformationW(GetProcessWindowStation(), 5, &value, sizeof(value), &size), "it has a heap");
+	ok(!GetUserObjectInformationW(other, 6, &value, 2, &size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+	   size == sizeof(value), "error %lu, size %lu", GetLastError(), size);
+	CloseDesktop(other);
+	ok(SetUserObjectInformationA(GetCurrentProcess(), 7, &suppress, sizeof(suppress)), "error %lu", GetLastError());
+	ok(!SetUserObjectInformationW(NULL, 7, &suppress, sizeof(suppress)) && GetLastError() == ERROR_INVALID_HANDLE,
+	   "error %lu", GetLastError());
+
+	for (i = 0; i < 2; i++) {
+		sprintf(cmd, "\"%s\" a timer that %s and more", self, i ? "suppresses" : "fails");
+		ok(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "error %lu", GetLastError());
+		WaitForSingleObject(pi.hProcess, 60000);
+		GetExitCodeProcess(pi.hProcess, &value);
+		ok(value == 44 + i, "%lu: the program returned %lu", i, value);
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+	}
+}
+
+/* What shows a desktop is for all programs. If it is started by a program in a job, the job must not wait for it. */
+static void test_desktop_job(char *self)
+{
+	JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = { 0 };
+	STARTUPINFOA si = { .cb = sizeof(si), .lpDesktop = (char *)"job test" };
+	HDESK desktop = CreateDesktopA("job test", NULL, NULL, 0, GENERIC_ALL, NULL);
+	HANDLE job = CreateJobObjectA(NULL, NULL);
+	PROCESS_INFORMATION pi;
+	char cmd[MAX_PATH + 30];
+	DWORD code = 0;
+
+	ok(desktop && job, "error %lu", GetLastError());
+	snprintf(cmd, sizeof(cmd), "\"%s\" desktop job test", self);
+	ok(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi),
+	   "error %lu", GetLastError());
+	ok(AssignProcessToJobObject(job, pi.hProcess), "error %lu", GetLastError());
+	ResumeThread(pi.hThread);
+	ok(!WaitForSingleObject(pi.hProcess, 60000), "the program still runs");
+	GetExitCodeProcess(pi.hProcess, &code);
+	ok(code == 43, "exit code %lu", code);
+	ok(QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL),
+	   "error %lu", GetLastError());
+	ok(info.TotalProcesses == 1 && !info.ActiveProcesses, "%lu processes in the job, %lu run",
+	   info.TotalProcesses, info.ActiveProcesses);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	CloseHandle(job);
+	CloseDesktop(desktop);
+}
+
 static int show_window(void)
 {
 	HWND win = CreateWindowA("Static", "", WS_VISIBLE | WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
@@ -980,7 +1073,7 @@ static int show_window(void)
 			DispatchMessageA(&msg);
 		Sleep(50);
 	}
-	return win && DestroyWindow(win) ? 43 : 1;
+	return win && GetAncestor(win, GA_PARENT) == GetDesktopWindow() && DestroyWindow(win) ? 43 : 1;
 }
 
 /* COM forgets the classes of a program that was killed. */
@@ -1075,6 +1168,8 @@ int main(int argc, char **argv)
 		return show_window();
 	if (argc == 6)
 		return com_server();
+	if (argc == 7)
+		return run_failing_timer(!strcmp(argv[4], "suppresses"));
 	if (argc == 3) {
 		void (__cdecl *watson)(const WCHAR *, const WCHAR *, const WCHAR *, unsigned int, uintptr_t) =
 			(void *)GetProcAddress(LoadLibraryA(argv[2]), "_invoke_watson");
@@ -1098,7 +1193,9 @@ int main(int argc, char **argv)
 	test_touch();
 	test_event_hook();
 	test_input_desktop(argv[0]);
+	test_desktop_job(argv[0]);
 	test_com_server(argv[0]);
+	test_object_information(argv[0]);
 	printf("%d-bit: %d checks, %d failures\n", (int)sizeof(void *) * 8, checks, failures);
 	return !!failures;
 }

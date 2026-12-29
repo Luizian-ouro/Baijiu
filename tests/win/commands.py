@@ -3334,7 +3334,7 @@ def test_wmievents(d):
 
 
 def test_diskpart(d):
-    """The disks are shown, and everything that would change one is refused"""
+    """The disks are shown, and everything that would change one is refused, unless it's the disk of an image file"""
     def script(code, want, *lines):
         write(f'{d}/dp.txt', '\r\n'.join(lines) + '\r\n')
         return expect(code, rx(want, re.S), 'diskpart', '/s', windows(d) + '\\dp.txt')
@@ -3347,7 +3347,7 @@ def test_diskpart(d):
            'select volume=C', 'detail volume', 'filesystems')
     for command in ('clean', 'clean all', 'create partition primary', 'delete partition override', 'convert gpt', 'active',
                     'format fs=ntfs quick', 'offline disk', 'uniqueid disk id=12345678', 'attributes disk clear readonly',
-                    'create vdisk file=c:\\x.vhd maximum=10', 'remove letter=C', 'remove letter=Z', 'assign letter=Q'):
+                    'attributes disk set readonly', 'inactive', 'remove letter=C', 'remove letter=Z', 'assign letter=Q'):
         text = script(4, r'(belong to Linux|programs run from it|does not have this drive letter)',
                       'select volume c', command, 'list disk')
         check('Disk ###' not in text, '%s: the script went on' % command)
@@ -3357,6 +3357,34 @@ def test_diskpart(d):
     script(5, r'LIST +- ', 'nonsense', 'list disk')
     script(5, r'not valid', 'list nonsense')
     script(0, r'^((?!Disk ###).)*$', 'exit', 'list disk')
+
+    # virtual disks
+    image = windows(d) + '\\a disk.vhdx'
+    text = script(0, r'none.*\* VDisk 0 +Added +VHDX .*was attached\..*State +: Attached\n.*Virtual size +: +96 MB.*Associated disk: Disk \d+\n'
+                     r'.*Partition 1    System +40 MB +1024 KB\n  Partition 2    Reserved +8 MB +41 MB\n\* Partition 3    Primary +46 MB +49 MB\n'
+                     r'.*  Volume \d+ +SYSTEM +FAT32 .*\n\* Volume \d+ +Q   My files     NTFS .*was detached',
+                  f'create vdisk file="{image}" maximum=96 type=expandable', 'detail vdisk', 'list vdisk', 'attach vdisk', 'detail vdisk',
+                  'convert gpt', 'create partition efi size=40', 'format fs=fat32 quick label=SYSTEM', 'create partition msr size=8',
+                  'create partition primary', 'format fs=ntfs quick label="My files"', 'assign letter=Q', 'list partition', 'list volume',
+                  'detach vdisk')
+    script(0, r'My files.*was deleted.*Partition 1    System[^\n]*\n  Partition 2    Reserved[^\n]*\n\n.*was cleaned.*was converted.*'
+              r'\* Partition 1    Primary +20 MB.*Active: Yes.*  D   +RAW +Partition +20 MB  Healthy .*Active: No.*Offset in Bytes: 52428800\n.*exFAT .*was detached',
+           f'select vdisk file="{image}"', 'attach vdisk', 'list volume', 'select partition 3', 'delete partition', 'list partition',
+           'select partition 1', 'delete partition noerr', 'clean', 'convert mbr', 'create partition primary size=20', 'list partition',
+           'active', 'detail partition', 'inactive', 'detail partition', 'create partition primary offset=51200', 'format fs=exfat quick',
+           'detail partition', 'offline disk', 'online disk', 'attributes disk set readonly', 'attributes disk clear readonly',
+           'detach vdisk')
+    child = windows(d) + '\\child.vhdx'
+    script(0, r'differencing.*Is Child +: Yes\nParent Filename: .*a disk\.vhdx\n.*was merged.*made smaller.*Virtual size +: +200 MB',
+           f'create vdisk file="{child}" parent="{image}"', 'detail vdisk', 'merge vdisk depth=1', f'select vdisk file="{image}"',
+           'compact vdisk', 'expand vdisk maximum=200', 'detail vdisk')
+    script(4, r'protected', f'select vdisk file="{image}"', 'attach vdisk', 'clean', 'convert gpt', 'create partition efi',
+           'delete partition', 'list disk')
+    script(0, r'was detached', f'select vdisk file="{image}"', 'detach vdisk')
+    script(4, r'No virtual disk is selected', 'attach vdisk')
+    script(5, r'not valid', f'create vdisk file="{image}"')
+    script(4, r'^((?!was created).)*$', f'create vdisk file="{image}" maximum=10')
+
     expect(3, rx('cannot be opened'), 'diskpart', '/s', 'missing.txt')
     expect(2, rx('DISKPART'), 'diskpart', '/nonsense')
     expect(0, rx(r'DISKPART> .*Disk ###.*DISKPART> .*Leaving DiskPart', re.S), 'diskpart', stdin=b'list disk\r\nexit\r\n')
@@ -3409,6 +3437,55 @@ $here
 "child $LASTEXITCODE in $(Split-Path -Leaf $PSCommandPath)"
 exit 3
 '''
+
+
+def test_diskimage(d):
+    """Images of disks in WMI and PowerShell; only files of this test"""
+    image = windows(d) + "\\it's an image.vhdx"
+    write(d + '/dp.txt', f'create vdisk file="{image}" maximum=20 type=expandable\r\n')
+    expect(0, rx('was created'), 'diskpart', '/s', windows(d) + '\\dp.txt')
+    write(d + '/no image.vhd', b'text')
+
+    # nothing is attached
+    quoted = image.replace('\\', '\\\\')
+    write(d + '/images.vbs', '''
+        Set wmi = GetObject("winmgmts:\\\\.\\root\\Microsoft\\Windows\\Storage")
+        Function Find(path)
+            Dim i
+            Set Find = Nothing
+            For Each i In wmi.ExecQuery("SELECT * FROM MSFT_DiskImage WHERE ImagePath=""" & path & """")
+                Set Find = i
+            Next
+        End Function
+        Function Attached()
+            Dim i
+            Attached = 0
+            For Each i In wmi.InstancesOf("MSFT_DiskImage")
+                If LCase(i.ImagePath) = LCase("%s") Then Attached = Attached + 1
+            Next
+        End Function
+        path = "%s"
+        Set i = Find(path)
+        WScript.Echo i.StorageType, i.Attached, i.Size, i.LogicalSectorSize, i.BlockSize > 0, i.FileSize > 0, Attached()
+        WScript.Echo Find("%s") Is Nothing, Find("C:\\\\none.iso") Is Nothing
+        WScript.Echo i.Mount(1, False), i.Mount(3, True), i.Mount(3, True) <> 0
+        Set i = Find(path)
+        WScript.Echo i.Attached, i.DevicePath = "\\\\.\\PhysicalDrive" & i.Number, Attached()
+        For Each disk In wmi.ExecQuery("SELECT * FROM MSFT_Disk WHERE Number=" & i.Number)
+            WScript.Echo disk.BusType, disk.Size
+        Next
+        WScript.Echo i.Dismount(), i.Dismount() <> 0, Find(path).Attached, Attached()
+    ''' % (image, quoted, (windows(d) + '\\no image.vhd').replace('\\', '\\\\')))
+    expect(0, '3 0 20971520 512 -1 -1 0\n-1 -1\n-2147024809 0 -1\n-1 -1 1\n15 20971520\n0 -1 0 0\n',
+           'cscript', '//nologo', windows(d) + '\\images.vbs')
+
+    if '5' not in run('powershell', '-Command', '$PSVersionTable.PSVersion.Major')[1]:
+        return      # another one is installed, which doesn't have these
+    path = "'" + image.replace("'", "''") + "'"
+    expect(0, 'True\n20971520\n3\nFalse\n', 'powershell', '-Command',
+           f'$i = Mount-DiskImage -ImagePath {path} -Access ReadOnly -NoDriveLetter -PassThru; $i.Attached; $i.Size; $i.StorageType; '
+           f'$i | Dismount-DiskImage; (Get-DiskImage {path}).Attached')
+    expect(0, rx('is not the image of a disk'), 'powershell', '-Command', "Mount-DiskImage 'no image.vhd'; 'x'", cwd=d)
 
 
 def test_powershell(d):
@@ -3520,7 +3597,7 @@ def main():
                              'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'mode', 'powershell']
+                             'diskimage', 'mode', 'powershell']
     for name in names:
         test = globals()['test_' + name]
         before = failures

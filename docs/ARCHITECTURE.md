@@ -185,6 +185,7 @@ Most of the time that a small program needs is spent on starting it, and most of
 * **New processes** share the memory of the one that starts them until they run the loader, as with `vfork()`. Everything that needs memory
   (arguments, environment, paths) is prepared before, because the child must not change any. `fork()` copies the page tables: 60 milliseconds for a
   program that uses 500 MB.
+* **The first child of each window** is in the shared memory of the session. `winex11` needs it for every frame that a game shows.
 * **Things that few programs need** are done when they are needed: loading fonts, the names of the time zone.
 
 File system filters still see everything: if there are any, information by name opens the file.
@@ -705,6 +706,24 @@ CD-ROM drives, which have no partitions.
 When a disk goes away, the PnP manager sends the requests about it to the mounted file system first. It writes what it
 still has in memory when the removal is an orderly one, and gives up the volume. For removable media, the file system asks
 the drive at every open whether it still has the same medium.
+
+#### Virtual disks (`vhdmp.sys`, `virtdisk.dll`)
+
+`vhdmp.sys` is a virtual miniport for our `storport.sys`, like those of other vendors. `virtdisk.dll` opens its control
+device and passes the image's path; the driver opens the file with the rights of the program, and all further work is done with
+requests to that handle. An attached image is a unit of the adapter: `disk.sys` or `cdrom.sys` find it, look at its
+partitions, and the volumes get letters and file systems as those of any other driver's disk. The driver keeps the formats
+itself: block allocation tables, sector bitmaps for differencing disks, and for VHDX the log, which makes changes to these
+tables survive a crash. Reads and writes are done by a thread of each image, never in the dispatch routine.
+
+When the last handle is closed, an image is detached, unless the program wanted a permanent attachment. The file system
+above has to write everything before, and programs expect to be able to delete or open the file as soon as `CloseHandle()`
+returns. That's why there is `FILE_DEVICE_WAIT_CLOSE`: `NtClose()` of the last handle of a file on such a device waits for
+the driver's `IRP_MJ_CLOSE`. The server gives the program a handle to wait for in the reply to `close_handle`. Other
+devices don't have the flag, as programs could hang there when a driver does.
+
+`diskpart` checks that a disk belongs to `vhdmp.sys` before it changes anything. Nothing else can be written to: the disks
+of Linux have the same kind of names but no driver behind them that writes.
 
 #### Disks of Linux (`mountmgr.sys`)
 
