@@ -6,7 +6,7 @@ LSW_VERSION ?= $(shell git describe --always --dirty --tags 2>/dev/null || echo 
 
 all: $(O)/lsw $(O)/lsw-net
 
-$(O)/lsw: lsw.c anticheat.c lsw.h ../include/uapi/lsw.h
+$(O)/lsw: lsw.c anticheat.c steam.c lsw.h steam-games.h ../include/uapi/lsw.h
 	mkdir -p $(O)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(LDFLAGS) \
 		-DLSW_ROOT='"$(LSW_ROOT)"' -DLSW_VERSION='"$(LSW_VERSION)"' -o $@ $(filter %.c,$^)

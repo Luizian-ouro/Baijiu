@@ -12,6 +12,7 @@ else
 	depmod -a
 fi
 rm -f /usr/bin/lsw /usr/lib/modules-load.d/lsw.conf /usr/share/applications/lsw.desktop
+rm -rf /usr/share/steam/compatibilitytools.d/lsw
 if [ -d "/usr/src/lsw-$version" ]; then
 	rm -r "/usr/src/lsw-$version"
 fi

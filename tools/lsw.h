@@ -13,6 +13,18 @@ struct anticheat {
 extern struct anticheat anticheats[];
 
 char *find_anticheat(const struct anticheat *ac);
+
+/* call @visit for each directory of a game or tool, until it does not return 0 */
+typedef int (*steam_visitor)(const char *dir, const char *name, void *arg);
+int visit_steam_apps(steam_visitor visit, void *arg);
+
+int steam_proton(char **args);
+int steam_command(char **args);
+char *find_proton(void);
+
 char *format(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void make_dirs(const char *path);
+void exec_wine(char **args) __attribute__((noreturn));
+void exec_wineserver(const char *option) __attribute__((noreturn));
 
 #endif

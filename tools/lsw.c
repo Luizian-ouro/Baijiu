@@ -68,7 +68,7 @@ char *format(const char *fmt, ...)
 	return s;
 }
 
-static void make_dirs(const char *path)
+void make_dirs(const char *path)
 {
 	char *copy = format("%s", path), *p;
 
@@ -174,7 +174,7 @@ static void setup_environment(void)
 	set_overrides();
 }
 
-static void __attribute__((noreturn)) exec_wine(char **args)
+void exec_wine(char **args)
 {
 	char *wine = format("%s/bin/wine", root);
 	char **argv;
@@ -190,6 +190,13 @@ static void __attribute__((noreturn)) exec_wine(char **args)
 	setup_environment();
 	execv(wine, argv);
 	die("cannot run %s: %s", wine, strerror(errno));
+}
+
+void exec_wineserver(const char *option)
+{
+	setup_environment();
+	execl(format("%s/bin/wineserver", root), "wineserver", option, (char *)NULL);
+	die("cannot run wineserver: %s", strerror(errno));
 }
 
 struct pe {
@@ -312,6 +319,9 @@ static int status(void)
 		       dir ? format("%s runtime in %s", ac->name, dir) :
 		       format("no %s runtime (steam://install/%u)", ac->name, ac->steam_app));
 	}
+	dir = find_proton();
+	printf("%-9s %s\n", "", dir ? format("bridge to Steam of %s", dir) :
+	       "no Proton, whose bridge to Steam is needed (steam://install/1493710)");
 	fd = open("/dev/lsw", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		printf("module:   no /dev/lsw: %s\n", strerror(errno));
@@ -353,6 +363,7 @@ static void usage(FILE *out)
 		"       lsw status              what is installed and in use\n"
 		"       lsw wine arguments...   run Wine tools in the prefix, e.g. lsw wine winecfg\n"
 		"       lsw kill                end everything running in the prefix\n"
+		"       lsw steam install       let Steam run games with LSW\n"
 		"\n"
 		"environment:\n"
 		"  LSW_PREFIX       directory with the Windows environment\n"
@@ -410,11 +421,12 @@ int main(int argc, char **argv)
 			die("what should wine run?");
 		exec_wine(argv + 2);
 	}
-	if (!strcmp(cmd, "kill")) {
-		setup_environment();
-		execl(format("%s/bin/wineserver", root), "wineserver", "-k", (char *)NULL);
-		die("cannot run wineserver: %s", strerror(errno));
-	}
+	if (!strcmp(cmd, "kill"))
+		exec_wineserver("-k");
+	if (!strcmp(cmd, "proton"))
+		return steam_proton(argv + 2);
+	if (!strcmp(cmd, "steam"))
+		return steam_command(argv + 2);
 	if (cmd[0] == '-') {
 		usage(stderr);
 		return 2;

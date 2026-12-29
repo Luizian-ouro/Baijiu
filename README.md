@@ -232,12 +232,34 @@ do, and drivers that look into undocumented structures of the Windows kernel, or
 that sit between a network adapter and Windows and change its traffic, and file systems for disks that bring their
 own metadata cache, need parts of the Windows kernel that LSW does not have yet.
 
+## Games of Steam
+
+`make install` registers LSW as a compatibility tool of Steam. Restart Steam, then choose
+LSW in the properties of a game, under Compatibility. If LSW was installed in another way,
+`lsw steam install` does this for one user. Lutris and Heroic can run the tool, too: it is
+`/usr/share/steam/compatibilitytools.d/lsw/proton` and takes the same arguments and
+variables as Proton's (`PROTON_LOG=1`, `PROTON_USE_WINED3D=1`, ...).
+
+Games talk to the Steam client through a library of Proton that LSW cannot contain, as it
+is under the license of the Steamworks SDK. So LSW takes it from an installed Proton 10 or
+later; install "Proton Experimental" in Steam if there is none. `lsw steam` tells which one
+it uses, and `LSW_PROTON=<directory>` chooses another. Without one, games run without Steam.
+
+A game's prefix is in Steam's `compatdata`, where Proton has it. To switch between the two,
+it is safest to delete that prefix first, after saving games that aren't in the cloud.
+
+The Steam of Flatpak and Snap cannot use LSW, as it does not see `/opt/lsw`.
+
+The Steam client itself and real games have not been tested yet, only the way from a Windows
+program through Proton's library to a stand-in for the client.
+
 ## Anti-cheat systems
 
 EasyAntiCheat and BattlEye have clients for Linux. Steam distributes them as "Proton
 EasyAntiCheat Runtime" and "Proton BattlEye Runtime"; LSW finds them in the libraries of
 Steam, Lutris and Heroic, and `lsw status` shows whether it did. They work in the games
-whose developers have enabled them, and in no others.
+whose developers have enabled them, and in no others. Most of these games have to be
+started by Steam, see above.
 
 Systems that check that they run on a genuine Windows kernel, such as Vanguard or
 Ricochet, do not work. LSW does not pretend to be one: that would be circumventing them,
@@ -266,4 +288,5 @@ The kernel module is GPL-2.0. The launcher, scripts, tests and Wine patches are
 LGPL-2.1-or-later, like Wine. DXVK is under the zlib license, vkd3d-proton under
 LGPL-2.1, Microsoft's driver framework under the MIT license (`kmdf/LICENSE.MIT`), and the fonts, which are the
 Liberation fonts under the names that Windows uses, under the SIL Open Font License, and the icons of the
-Uno Platform under the Apache License 2.0.
+Uno Platform under the Apache License 2.0. The list of games in `tools/steam-games.h` comes from Proton, under a BSD
+license.

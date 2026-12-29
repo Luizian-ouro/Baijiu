@@ -44,7 +44,7 @@ sleep 2
 
 check "uninstall.sh" "$top/scripts/uninstall.sh"
 check "module unloaded" sh -c '! grep -q "^lsw " /proc/modules'
-check "nothing left behind" sh -c '! ls -d /usr/bin/lsw /opt/lsw /usr/src/lsw-* /usr/lib/modules-load.d/lsw.conf /usr/share/applications/lsw.desktop 2>/dev/null &&
+check "nothing left behind" sh -c '! ls -d /usr/bin/lsw /opt/lsw /usr/src/lsw-* /usr/lib/modules-load.d/lsw.conf /usr/share/applications/lsw.desktop /usr/share/steam/compatibilitytools.d/lsw 2>/dev/null &&
 	! find /lib/modules -name "lsw.ko*" | grep .'
 check "user data is kept" test -d /home/winuser/.local/share/lsw/prefix/drive_c
 check "programs do not run any more" as_user '! ./args64.exe 2>/dev/null'

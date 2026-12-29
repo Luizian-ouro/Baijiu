@@ -98,6 +98,7 @@ without a graphics card and without hardware virtualization, so:
 | Registry callbacks of drivers | work | own driver, 32-bit and 64-bit, on 7.0; Microsoft's sample (regfltr) except for transactions, without the module |
 | Ports, MSRs, PCI configuration, device memory for drivers | works if allowed, no interrupts, no DMA | own driver on 6.8 and 7.0, WinRing0 1.2 (32-bit and 64-bit) on 7.0, with devices that QEMU emulates, **not on a real machine**; PawnIO 2.2 with its installer and signed modules, so far without the module and so without hardware |
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
+| Compatibility tool of Steam | runs games with the bridge of an installed Proton | 64-bit and 32-bit programs with a stand-in for the client, **not with Steam or a game** |
 | Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
 
 ## Programs that have been run
