@@ -60,6 +60,11 @@ ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/protocol.c),$(wildcard $(WINEOB
 CONSOLE += protocol
 TARGETS += $(foreach a,32 64,$(O)/protocol$(a).exe $(O)/testprot$(a).sys)
 endif
+# drivers between them and the adapters
+ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/filter.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += netfilter
+TARGETS += $(foreach a,32 64,$(O)/netfilter$(a).exe $(O)/testlwf$(a).sys)
+endif
 
 # the same with sockets
 ifneq ($(and $(wildcard $(WINESRC)/dlls/netio.sys/unixlib.h),$(wildcard $(WINEOBJ)/Makefile)),)
@@ -120,6 +125,7 @@ wireguard_LIBS = -liphlpapi -lws2_32 -lole32
 firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32 -lws2_32
 wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 protocol_LIBS = -lws2_32 -ladvapi32 -liphlpapi
+netfilter_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 wsk_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 callout_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 connections_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -luser32
@@ -223,12 +229,15 @@ $(O)/testwfp64.sys $(O)/testale64.sys $(O)/teststm64.sys: $(O)/%64.sys: %.c $(WF
 	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WFPLIBS,x86_64) -lntoskrnl -lhal -lgcc
 
-$(O)/protocol32.exe $(O)/protocol64.exe: testprot.h
-TESTPROT_DEPS = testprot.c testprot.h wfpcompat/types.h $(O)/include/ndis.h $(O)/include/ntddndis.h
-$(O)/testprot32.sys: $(TESTPROT_DEPS) $(call WINELIB,ndis,i386)
+$(O)/protocol32.exe $(O)/protocol64.exe: testprot.h farend.h
+$(O)/netfilter32.exe $(O)/netfilter64.exe: testlwf.h testprot.h farend.h
+$(O)/testprot32.sys $(O)/testprot64.sys: testprot.h
+$(O)/testlwf32.sys $(O)/testlwf64.sys: testlwf.h
+NDISDRV_DEPS = wfpcompat/types.h $(O)/include/ndis.h $(O)/include/ntddndis.h
+$(O)/testprot32.sys $(O)/testlwf32.sys: $(O)/%32.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,i386)
 	$(CC32) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WINELIB,ndis,i386) -lntoskrnl -lhal -lgcc
-$(O)/testprot64.sys: $(TESTPROT_DEPS) $(call WINELIB,ndis,x86_64)
+$(O)/testprot64.sys $(O)/testlwf64.sys: $(O)/%64.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,x86_64)
 	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,ndis,x86_64) -lntoskrnl -lhal -lgcc
 

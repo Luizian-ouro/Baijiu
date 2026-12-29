@@ -14,6 +14,7 @@
 #include <ntddndis.h>
 #include "wintest.h"
 #include "testprot.h"
+#include "farend.h"
 
 #define S_NOT_SUPPORTED ((LONG)0xc00000bb)
 #define S_INVALID_LENGTH ((LONG)0xc0010014)
@@ -26,78 +27,11 @@ static const char *const names[PROTOCOLS] = { "NDIS 6", "NDIS 5", "NDIS 4" };
 static HANDLE device;
 static SC_HANDLE service;
 static int driver_bits;
-static const char *near_address, *far_address;
-static SOCKET control = INVALID_SOCKET;
-static UCHAR near_mac[6], far_mac[6];
 static ULONG near_index;
 static struct binding_info bindings[MAX_BINDINGS];
 static struct driver_state state;
 static struct frame_info frame;
 static ULONG opens[PROTOCOLS];	/* numbers of the adapters */
-
-/* --- the other end --- */
-
-static char answer[600000];
-
-static char *tell(const char *format, ...)
-{
-	char line[200];
-	int size = 0, ret;
-	va_list args;
-
-	va_start(args, format);
-	vsprintf(line, format, args);
-	va_end(args);
-	strcat(line, "\n");
-	if (send(control, line, strlen(line), 0) != (int)strlen(line)) {
-		CHECK(0, "no connection to protocol.py");
-		exit(finish("protocol"));
-	}
-	do {
-		ret = recv(control, answer + size, sizeof(answer) - 1 - size, 0);
-		if (ret <= 0) {
-			CHECK(0, "no answer from protocol.py");
-			exit(finish("protocol"));
-		}
-		size += ret;
-	} while (answer[size - 1] != '\n');
-	answer[size - 1] = 0;
-	CHECK(strncmp(answer, "error", 5), "%s", line);
-	return answer;
-}
-
-static void parse_bytes(const char *hex, UCHAR *data, int count)
-{
-	unsigned int value;
-
-	while (count--) {
-		sscanf(hex, "%2x", &value);
-		*data++ = value;
-		hex += 2;
-	}
-}
-
-static const char *format_mac(const UCHAR *mac)
-{
-	static char buffer[4][20];
-	static int next;
-	char *ret = buffer[next++ & 3];
-
-	sprintf(ret, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-	return ret;
-}
-
-static void connect_control(void)
-{
-	struct sockaddr_in addr = { AF_INET, htons(99) };
-
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	control = socket(AF_INET, SOCK_STREAM, 0);
-	CHECK(!connect(control, (struct sockaddr *)&addr, sizeof(addr)), "protocol.py isn't there: %d", WSAGetLastError());
-	tell("addresses");
-	parse_bytes(answer, near_mac, 6);
-	parse_bytes(answer + 13, far_mac, 6);
-}
 
 /* --- the driver --- */
 
@@ -265,17 +199,6 @@ static void drain(ULONG adapter)
 	Sleep(100);
 	while (read_frame(adapter))
 		;
-}
-
-/* what protocol.py sends */
-static BOOL check_pattern(const UCHAR *data, ULONG size)
-{
-	ULONG i;
-
-	for (i = 1; i < size; i++)
-		if (data[i] != (UCHAR)(i * 3 + data[0]))
-			return FALSE;
-	return TRUE;
 }
 
 /* --- tests --- */
@@ -740,19 +663,6 @@ static void test_loopback(void)
 		CHECK(wait_frame(opens[q], 3000), "%s", names[q]);
 }
 
-static USHORT checksum(const UCHAR *data, ULONG size, ULONG sum)
-{
-	ULONG i;
-
-	for (i = 0; i + 1 < size; i += 2)
-		sum += data[i] << 8 | data[i + 1];
-	if (size & 1)
-		sum += data[size - 1] << 8;
-	while (sum >> 16)
-		sum = (sum & 0xffff) + (sum >> 16);
-	return ~sum;
-}
-
 /* Linux joins the segments of connections and leaves the checksums to the hardware.  Drivers must not see that. */
 static void test_connection(void)
 {
@@ -995,6 +905,7 @@ int main(int argc, char **argv)
 		printf("run tests/net/protocol.py\n");
 		return 77;
 	}
+	test_name = "protocol";
 	driver_bits = atoi(argv[1]);
 	near_address = argv[2];
 	far_address = argv[3];
