@@ -98,6 +98,18 @@ CONSOLE += audio
 TARGETS += $(foreach a,32 64,$(O)/audio$(a).exe $(O)/testaudio$(a).sys)
 endif
 
+# packages of programs are described by the same kind of headers; the test makes its own packages
+ifneq ($(and $(wildcard $(WINESRC)/dlls/appxpackaging/manifest.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += msix
+TARGETS += $(foreach a,32 64,$(O)/msix$(a).exe) $(O)/msix/stamp
+endif
+
+# and those of cameras too
+ifneq ($(and $(wildcard $(WINESRC)/dlls/ks.sys/pin.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += ks
+TARGETS += $(foreach a,32 64,$(O)/ks$(a).exe $(O)/testks$(a).sys)
+endif
+
 # notifications need the headers that Wine's build makes
 ifneq ($(and $(wildcard $(WINESRC)/dlls/wpnapps/toast.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += toast
@@ -110,6 +122,8 @@ endif
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 umdf_LIBS = -lsetupapi -lnewdev -lcfgmgr32 -ladvapi32
 wdfhid_LIBS = -lsetupapi -lnewdev -lhid -ladvapi32
+msix_LIBS = -loleaut32 -lshlwapi -lcrypt32 -ladvapi32 -lruntimeobject
+ks_LIBS = -lsetupapi -lnewdev -lksuser -lksguid -ladvapi32 -lstrmiids -lole32 -loleaut32 -luuid
 idd_LIBS = -lsetupapi -lnewdev -ladvapi32 -lgdi32 -ldxguid
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
@@ -267,7 +281,7 @@ $(O)/callout32.exe $(O)/callout64.exe: testwfp.h
 $(O)/connections32.exe $(O)/connections64.exe: testale.h
 $(O)/streams32.exe $(O)/streams64.exe: teststm.h
 
-$(foreach l,ndis fwpkclnt netio portcls,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
+$(foreach l,ndis fwpkclnt netio portcls ks,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
 	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
 WFPLIBS = $(call WINELIB,fwpkclnt,$(1)) $(call WINELIB,ndis,$(1))
 WFPDRV_DEPS = $(wildcard wfpcompat/*.h) $(FWPSHDRS) $(FWPHDRS) $(O)/include/fwpstypes.h $(O)/include/ntddndis.h
@@ -321,6 +335,15 @@ $(O)/testaudio64.sys: testaudio.cpp testaudio.h $(call WINELIB,portcls,x86_64) |
 	$(CXX64) $(CFLAGS) $(AUDIOFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,portcls,x86_64) -lksguid -lntoskrnl -lhal -lgcc
 
+$(O)/ks32.exe $(O)/ks64.exe: testks.h
+KSFLAGS = -Wno-unknown-pragmas -Wno-attributes -Wno-missing-braces -DNOBITMAP
+$(O)/testks32.sys: testks.c testks.h $(call WINELIB,ks,i386) | $(O)
+	$(CC32) $(CFLAGS) $(KSFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+		$(call WINELIB,ks,i386) -lksguid -lntoskrnl -lhal -lgcc
+$(O)/testks64.sys: testks.c testks.h $(call WINELIB,ks,x86_64) | $(O)
+	$(CC64) $(CFLAGS) $(KSFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+		$(call WINELIB,ks,x86_64) -lksguid -lntoskrnl -lhal -lgcc
+
 # mingw-w64 has no headers for notifications, and its other headers of the Windows Runtime are older
 $(O)/include/winrt/stamp: $(WINEOBJ)/include/windows.ui.notifications.h
 	mkdir -p $(@D)
@@ -329,7 +352,23 @@ $(O)/include/winrt/stamp: $(WINEOBJ)/include/windows.ui.notifications.h
 $(O)/toast32.exe $(O)/toast64.exe: $(O)/include/winrt/stamp
 $(O)/toast32.exe $(O)/toast64.exe: CFLAGS += -I$(O)/include/winrt
 
-# the notification service for this test, a program for Linux
+$(O)/msix32.exe $(O)/msix64.exe: $(O)/include/winrt/stamp $(O)/include/msix/appxpackaging.h
+$(O)/msix32.exe $(O)/msix64.exe: CFLAGS += -I$(O)/include/winrt -I$(O)/include/msix -Wno-misleading-indentation
+$(O)/include/msix/appxpackaging.h: $(WINEOBJ)/include/appxpackaging.h | $(O)
+	mkdir -p $(@D)
+	cp $< $@
+
+# what is in the packages, and the packages themselves with certificates of their own
+$(O)/msixapp%.exe: msixapp.c $(O)/include/winrt/stamp | $(O)
+	$(CC$*) $(CFLAGS) -I$(O)/include/winrt -s -o $@ $< -lole32 -lshell32 -ladvapi32 -lruntimeobject
+$(O)/msixdll%.dll: msixdll.c | $(O)
+	$(CC$*) $(CFLAGS) -shared -s -o $@ $< -Wl,--kill-at
+$(O)/msix/stamp: msix.py $(foreach a,32 64,$(O)/msixapp$(a).exe $(O)/msixdll$(a).dll)
+	rm -rf $(@D)
+	python3 msix.py $(O) $(@D)
+	touch $@
+
+# the notification service for the test "toast", a program for Linux
 $(O)/notifyd: notifyd.c | $(O)
 	$(CC) -O2 -Wall -o $@ $< $(shell pkg-config --cflags --libs dbus-1)
 

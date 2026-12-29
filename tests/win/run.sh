@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netmux connections streams wsk audio driver services swdevice objsec registry regstore hkcr wdf umdf wdfhid idd filter disks diskinfo stdio toast hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf wdfhid idd filter disks diskinfo stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -205,6 +205,13 @@ for t in $tests; do
 			check "wsk${a% *} with a ${a#* }-bit driver" 0 " 0 failures" "$bin/wsk${a% *}.exe" ${a#* }
 		done
 		;;
+	ks)
+		# a camera without hardware; the test runs the 32-bit program, too
+		[ -f "$bin/testks64.sys" ] || { echo "SKIP ks"; continue; }
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-600} check "ks with a $a-bit driver" 0 "ks (64-bit): " "$bin/ks64.exe" $a
+		done
+		;;
 	audio)
 		# virtual cables of a driver; the test runs the 32-bit program, too
 		[ -f "$bin/testaudio64.sys" ] || { echo "SKIP audio"; continue; }
@@ -238,6 +245,12 @@ for t in $tests; do
 				sh -c '"$1/notifyd" & sleep 2; "$1/$2.exe" service; rc=$?; kill $!; exit $rc' sh "$bin" toast$a
 			check "toast$a without one" 0 " 0 failures" env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
 				"$bin/toast$a.exe" popup
+		done
+		;;
+	msix)
+		[ -f "$bin/msix64.exe" ] || { echo "SKIP msix"; continue; }
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-900} check msix$a 0 " 0 failures" "$bin/msix$a.exe"
 		done
 		;;
 	hotkey)

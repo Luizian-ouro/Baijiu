@@ -1,0 +1,526 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 16:51:00 +0000
+Subject: [PATCH] shell32: Implement ApplicationActivationManager and
+ shell:AppsFolder.
+
+Desktop applications in packages are started with the identity of the
+application and with the parameters in its manifest. Others need parts of
+Windows that aren't there: starting them fails with ERROR_NOT_SUPPORTED
+and a message.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/shell32/Makefile.in         |   1 +
+ dlls/shell32/activation.c        | 327 +++++++++++++++++++++++++++++++
+ dlls/shell32/shell32.rc          |   2 +
+ dlls/shell32/shell32_classes.idl |   6 +
+ dlls/shell32/shell32_main.h      |   3 +
+ dlls/shell32/shellole.c          |   1 +
+ dlls/shell32/shlexec.c           |  60 ++++++
+ dlls/shell32/shresdef.h          |   1 +
+ 8 files changed, 401 insertions(+)
+ create mode 100644 dlls/shell32/activation.c
+
+diff --git a/dlls/shell32/Makefile.in b/dlls/shell32/Makefile.in
+index 5f947669..a5193e34 100644
+--- a/dlls/shell32/Makefile.in
++++ b/dlls/shell32/Makefile.in
+@@ -5,6 +5,7 @@ IMPORTS   = uuid shlwapi user32 gdi32 advapi32
+ DELAYIMPORTS = ole32 oleaut32 shdocvw version comctl32 comdlg32 gdiplus propsys windowscodecs
+ 
+ SOURCES = \
++	activation.c \
+ 	appbar.c \
+ 	assoc.c \
+ 	autocomplete.c \
+diff --git a/dlls/shell32/activation.c b/dlls/shell32/activation.c
+new file mode 100644
+index 00000000..4113abb1
+--- /dev/null
++++ b/dlls/shell32/activation.c
+@@ -0,0 +1,327 @@
++/*
++ * Starting the applications of packages
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winreg.h"
++#include "appmodel.h"
++#include "shlobj.h"
++#include "shlwapi.h"
++#include "shell32_main.h"
++
++#include "wine/appmodel.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(shell);
++
++static NTSTATUS (WINAPI *p__wine_create_package_token)( const WCHAR *full_name, const WCHAR *application, HANDLE *token );
++
++static WCHAR *get_app_value( HKEY key, const WCHAR *name )
++{
++    WCHAR *value;
++    DWORD size;
++
++    if (RegGetValueW( key, NULL, name, RRF_RT_REG_SZ, NULL, NULL, &size )) return NULL;
++    if (!(value = malloc( size ))) return NULL;
++    if (!RegGetValueW( key, NULL, name, RRF_RT_REG_SZ, NULL, value, &size )) return value;
++    free( value );
++    return NULL;
++}
++
++/* The full name of the package that the user has, and the ID of the application. */
++static LONG get_application( const WCHAR *user_model_id, WCHAR *full_name, WCHAR *id )
++{
++    UINT32 family_len = PACKAGE_FAMILY_NAME_MAX_LENGTH + 1, id_len = PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH;
++    UINT32 count = 0, len = 0, *properties, i;
++    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], **names, *buffer;
++    LONG err;
++
++    if ((err = ParseApplicationUserModelId( user_model_id, &family_len, family, &id_len, id ))) return err;
++    err = FindPackagesByPackageFamily( family, PACKAGE_FILTER_HEAD, &count, NULL, &len, NULL, NULL );
++    if (err != ERROR_INSUFFICIENT_BUFFER) return err ? err : ERROR_NOT_FOUND;
++
++    names = malloc( count * sizeof(*names) );
++    properties = malloc( count * sizeof(*properties) );
++    buffer = malloc( len * sizeof(*buffer) );
++    if (!names || !properties || !buffer) err = ERROR_OUTOFMEMORY;
++    else if (!(err = FindPackagesByPackageFamily( family, PACKAGE_FILTER_HEAD, &count, names, &len, buffer, properties )))
++    {
++        err = ERROR_NOT_FOUND;
++        for (i = 0; i < count && err; i++)
++        {
++            if (wcslen( names[i] ) > PACKAGE_FULL_NAME_MAX_LENGTH) continue;
++            wcscpy( full_name, names[i] );
++            err = ERROR_SUCCESS;
++        }
++    }
++    free( names );
++    free( properties );
++    free( buffer );
++    return err;
++}
++
++/* An application with full trust is a program like any other one. The others need the parts of Windows that show their
++ * windows and keep them in their containers. */
++static BOOL is_full_trust( HKEY key )
++{
++    WCHAR *entry = get_app_value( key, L"EntryPoint" ), *trust = get_app_value( key, L"TrustLevel" );
++    BOOL ret;
++
++    if (trust) ret = !wcsicmp( trust, L"mediumIL" );
++    else ret = entry && !wcsicmp( entry, L"Windows.FullTrustApplication" );
++    free( entry );
++    free( trust );
++    return ret;
++}
++
++/***********************************************************************
++ *           shell_activate_application
++ */
++HRESULT shell_activate_application( const WCHAR *user_model_id, const WCHAR *arguments, const WCHAR *directory, int show,
++                                    PROCESS_INFORMATION *process )
++{
++    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], id[PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH], work_dir[MAX_PATH];
++    WCHAR *path = NULL, *exe = NULL, *parameters = NULL, *command = NULL, *location = NULL, *key_name = NULL, *p;
++    STARTUPINFOW startup = { sizeof(startup) };
++    HANDLE token = 0;
++    NTSTATUS status;
++    HKEY key = 0;
++    size_t len;
++    HRESULT hr;
++    LONG err;
++
++    TRACE( "%s, %s, %s, %d\n", debugstr_w(user_model_id), debugstr_w(arguments), debugstr_w(directory), show );
++
++    if ((err = get_application( user_model_id, full_name, id )))
++    {
++        WARN( "no application %s, error %ld.\n", debugstr_w(user_model_id), err );
++        return E_APPLICATION_NOT_REGISTERED;
++    }
++
++    hr = E_OUTOFMEMORY;
++    len = ARRAY_SIZE(WINE_PACKAGES_KEY) + wcslen( full_name ) + wcslen( id ) + ARRAY_SIZE(L"\\\\Applications\\");
++    if (!(key_name = malloc( len * sizeof(WCHAR) ))) goto done;
++    swprintf( key_name, len, L"%s\\%s", WINE_PACKAGES_KEY, full_name );
++    if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, KEY_READ | KEY_WOW64_64KEY, &key ))
++    {
++        location = get_app_value( key, L"ExternalLocation" );
++        if (!location) location = get_app_value( key, L"Path" );
++        RegCloseKey( key );
++        key = 0;
++    }
++    wcscat( key_name, L"\\Applications\\" );
++    wcscat( key_name, id );
++    hr = E_APPLICATION_NOT_REGISTERED;
++    if (!location || RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, KEY_READ | KEY_WOW64_64KEY, &key )) goto done;
++
++    hr = HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++    if (!is_full_trust( key ) || !(exe = get_app_value( key, L"Executable" )))
++    {
++        ERR( "%s isn't a desktop application, only those can be started.\n", debugstr_w(user_model_id) );
++        goto done;
++    }
++    if (!arguments || !*arguments) arguments = parameters = get_app_value( key, L"Parameters" );
++
++    hr = E_OUTOFMEMORY;
++    len = wcslen( location ) + wcslen( exe ) + 2;
++    if (!(path = malloc( len * sizeof(WCHAR) ))) goto done;
++    swprintf( path, len, L"%s\\%s", location, exe );
++    for (p = path; *p; p++) if (*p == '/') *p = '\\';
++    len = wcslen( path ) + (arguments ? wcslen( arguments ) : 0) + 4;
++    if (!(command = malloc( len * sizeof(WCHAR) ))) goto done;
++    swprintf( command, len, L"\"%s\"%s%s", path, arguments ? L" " : L"", arguments ? arguments : L"" );
++
++    p__wine_create_package_token = (void *)GetProcAddress( GetModuleHandleW( L"kernelbase.dll" ), "__wine_create_package_token" );
++    if ((status = p__wine_create_package_token( full_name, id, &token )))
++    {
++        hr = HRESULT_FROM_NT( status );
++        goto done;
++    }
++    /* as on Windows, not the directory of the program */
++    if (!directory || !*directory)
++    {
++        GetSystemDirectoryW( work_dir, ARRAY_SIZE(work_dir) );
++        directory = work_dir;
++    }
++    startup.dwFlags = STARTF_USESHOWWINDOW;
++    startup.wShowWindow = show;
++    if (CreateProcessAsUserW( token, path, command, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT, NULL, directory,
++                              &startup, process ))
++        hr = S_OK;
++    else
++    {
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        WARN( "starting %s failed, hr %#lx.\n", debugstr_w(command), hr );
++    }
++
++done:
++    if (token) NtClose( token );
++    if (key) RegCloseKey( key );
++    free( key_name );
++    free( location );
++    free( path );
++    free( exe );
++    free( parameters );
++    free( command );
++    return hr;
++}
++
++struct activation_manager
++{
++    IApplicationActivationManager IApplicationActivationManager_iface;
++    LONG ref;
++};
++
++static inline struct activation_manager *impl_from_IApplicationActivationManager( IApplicationActivationManager *iface )
++{
++    return CONTAINING_RECORD( iface, struct activation_manager, IApplicationActivationManager_iface );
++}
++
++static HRESULT WINAPI manager_QueryInterface( IApplicationActivationManager *iface, REFIID iid, void **out )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid(iid), out );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IApplicationActivationManager ))
++    {
++        IApplicationActivationManager_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    WARN( "%s not implemented\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI manager_AddRef( IApplicationActivationManager *iface )
++{
++    return InterlockedIncrement( &impl_from_IApplicationActivationManager( iface )->ref );
++}
++
++static ULONG WINAPI manager_Release( IApplicationActivationManager *iface )
++{
++    struct activation_manager *impl = impl_from_IApplicationActivationManager( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT activate( const WCHAR *user_model_id, const WCHAR *arguments, DWORD *pid )
++{
++    PROCESS_INFORMATION process;
++    HRESULT hr;
++
++    if (pid) *pid = 0;
++    if (!user_model_id) return E_INVALIDARG;
++    if (FAILED(hr = shell_activate_application( user_model_id, arguments, NULL, SW_SHOWNORMAL, &process ))) return hr;
++    AllowSetForegroundWindow( process.dwProcessId );
++    if (pid) *pid = process.dwProcessId;
++    CloseHandle( process.hThread );
++    CloseHandle( process.hProcess );
++    return S_OK;
++}
++
++/* A program with full trust gets the names of what's opened as its arguments. */
++static HRESULT activate_items( const WCHAR *user_model_id, IShellItemArray *items, SIGDN type, DWORD *pid )
++{
++    WCHAR *arguments = NULL, *new_arguments, *name;
++    size_t len = 0, name_len;
++    IShellItem *item;
++    DWORD count, i;
++    HRESULT hr;
++
++    if (pid) *pid = 0;
++    if (!items) return E_INVALIDARG;
++    if (FAILED(hr = IShellItemArray_GetCount( items, &count ))) return hr;
++    if (!count) return E_INVALIDARG;
++    for (i = 0; i < count && SUCCEEDED(hr); i++)
++    {
++        if (FAILED(hr = IShellItemArray_GetItemAt( items, i, &item ))) break;
++        if (SUCCEEDED(hr = IShellItem_GetDisplayName( item, type, &name )))
++        {
++            name_len = wcslen( name );
++            if ((new_arguments = realloc( arguments, (len + name_len + 4) * sizeof(WCHAR) )))
++            {
++                arguments = new_arguments;
++                len += swprintf( arguments + len, name_len + 4, L"%s\"%s\"", len ? L" " : L"", name );
++            }
++            else hr = E_OUTOFMEMORY;
++            CoTaskMemFree( name );
++        }
++        IShellItem_Release( item );
++    }
++    if (SUCCEEDED(hr)) hr = activate( user_model_id, arguments, pid );
++    free( arguments );
++    return hr;
++}
++
++static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager *iface, LPCWSTR user_model_id, LPCWSTR arguments,
++                                                   ACTIVATEOPTIONS options, DWORD *pid )
++{
++    TRACE( "%p, %s, %s, %#x, %p\n", iface, debugstr_w(user_model_id), debugstr_w(arguments), options, pid );
++    return activate( user_model_id, arguments, pid );
++}
++
++static HRESULT WINAPI manager_ActivateForFile( IApplicationActivationManager *iface, LPCWSTR user_model_id, IShellItemArray *items,
++                                               LPCWSTR verb, DWORD *pid )
++{
++    TRACE( "%p, %s, %p, %s, %p\n", iface, debugstr_w(user_model_id), items, debugstr_w(verb), pid );
++    return activate_items( user_model_id, items, SIGDN_FILESYSPATH, pid );
++}
++
++static HRESULT WINAPI manager_ActivateForProtocol( IApplicationActivationManager *iface, LPCWSTR user_model_id,
++                                                   IShellItemArray *items, DWORD *pid )
++{
++    TRACE( "%p, %s, %p, %p\n", iface, debugstr_w(user_model_id), items, pid );
++    return activate_items( user_model_id, items, SIGDN_URL, pid );
++}
++
++static const IApplicationActivationManagerVtbl manager_vtbl =
++{
++    manager_QueryInterface,
++    manager_AddRef,
++    manager_Release,
++    manager_ActivateApplication,
++    manager_ActivateForFile,
++    manager_ActivateForProtocol,
++};
++
++HRESULT WINAPI ApplicationActivationManager_Constructor( IUnknown *outer, REFIID iid, void **out )
++{
++    struct activation_manager *impl;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", outer, debugstr_guid(iid), out );
++
++    *out = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IApplicationActivationManager_iface.lpVtbl = &manager_vtbl;
++    impl->ref = 1;
++    hr = manager_QueryInterface( &impl->IApplicationActivationManager_iface, iid, out );
++    manager_Release( &impl->IApplicationActivationManager_iface );
++    return hr;
++}
+diff --git a/dlls/shell32/shell32.rc b/dlls/shell32/shell32.rc
+index e017b19a..07daac5b 100644
+--- a/dlls/shell32/shell32.rc
++++ b/dlls/shell32/shell32.rc
+@@ -246,6 +246,8 @@ the folder?"
+ 
+         IDS_SHLEXEC_NOASSOC         "There is no Windows program configured to open this type of file."
+ 
++        IDS_ACTIVATION_NOT_DESKTOP  "'%1' is an app for the Universal Windows Platform or runs in an app container. Only desktop applications in packages can be started."
++
+         IDS_RECYCLEBIN_ERASEITEM       "Are you sure you wish to permanently delete '%1'?"
+         IDS_RECYCLEBIN_ERASEMULTIPLE   "Are you sure you wish to permanently delete these %1 items?"
+         IDS_RECYCLEBIN_ERASE_CAPTION   "Confirm deletion"
+diff --git a/dlls/shell32/shell32_classes.idl b/dlls/shell32/shell32_classes.idl
+index 4f33025a..8d3bd84f 100644
+--- a/dlls/shell32/shell32_classes.idl
++++ b/dlls/shell32/shell32_classes.idl
+@@ -191,6 +191,12 @@ coclass KnownFolderManager { interface IKnownFolderManager; }
+     uuid(3ad05575-8857-4850-9277-11b85bdb8e09)
+ ] coclass FileOperation { interface IFileOperation; }
+ 
++[
++    helpstring("Application Activation Manager"),
++    threading(both),
++    uuid(45ba127d-10a8-46ea-8ab7-56ea9078943c)
++] coclass ApplicationActivationManager { interface IApplicationActivationManager; }
++
+ [
+     threading(apartment),
+     uuid(75048700-ef1f-11d0-9888-006097deacf9)
+diff --git a/dlls/shell32/shell32_main.h b/dlls/shell32/shell32_main.h
+index 25b928be..70a7b239 100644
+--- a/dlls/shell32/shell32_main.h
++++ b/dlls/shell32/shell32_main.h
+@@ -103,6 +103,9 @@ HRESULT WINAPI ExplorerBrowser_Constructor(IUnknown *pUnkOuter, REFIID riid, LPV
+ HRESULT WINAPI KnownFolderManager_Constructor(IUnknown *pUnkOuter, REFIID riid, LPVOID *ppv);
+ HRESULT WINAPI IFileOperation_Constructor(IUnknown *outer, REFIID riid, void **out);
+ HRESULT WINAPI ActiveDesktop_Constructor(IUnknown *outer, REFIID riid, void **out);
++HRESULT WINAPI ApplicationActivationManager_Constructor(IUnknown *outer, REFIID riid, void **out);
++HRESULT shell_activate_application(const WCHAR *user_model_id, const WCHAR *arguments, const WCHAR *directory, int show,
++                                   PROCESS_INFORMATION *process);
+ HRESULT WINAPI EnumerableObjectCollection_Constructor(IUnknown *outer, REFIID riid, void **obj);
+ 
+ extern HRESULT CPanel_GetIconLocationW(LPCITEMIDLIST, LPWSTR, UINT, int*);
+diff --git a/dlls/shell32/shellole.c b/dlls/shell32/shellole.c
+index 19c6c71e..f5c8ea87 100644
+--- a/dlls/shell32/shellole.c
++++ b/dlls/shell32/shellole.c
+@@ -61,6 +61,7 @@ static const struct {
+ 	LPFNCREATEINSTANCE	lpfnCI;
+ } InterfaceTable[] = {
+ 
++	{&CLSID_ApplicationActivationManager, ApplicationActivationManager_Constructor},
+ 	{&CLSID_ApplicationAssociationRegistration, ApplicationAssociationRegistration_Constructor},
+ 	{&CLSID_ApplicationDestinations, ApplicationDestinations_Constructor},
+ 	{&CLSID_ApplicationDocumentLists, ApplicationDocumentLists_Constructor},
+diff --git a/dlls/shell32/shlexec.c b/dlls/shell32/shlexec.c
+index 8db22404..00c1f663 100644
+--- a/dlls/shell32/shlexec.c
++++ b/dlls/shell32/shlexec.c
+@@ -1615,6 +1615,62 @@ static void do_error_dialog( UINT_PTR retval, HWND hwnd )
+     MessageBoxW(hwnd, msg, NULL, MB_ICONERROR);
+ }
+ 
++/* shell:AppsFolder\<application user model ID>; returns NULL if it's something else */
++static const WCHAR *get_apps_folder_item( const WCHAR *file )
++{
++    static const WCHAR *const names[] = { L"shell:AppsFolder\\", L"shell:::{4234d49b-0245-4df3-b780-3893943456e1}\\",
++                                          L"::{4234d49b-0245-4df3-b780-3893943456e1}\\" };
++    unsigned int i;
++
++    while (*file == ' ' || *file == '\"') file++;
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++        if (!wcsnicmp( file, names[i], wcslen( names[i] ) )) return file + wcslen( names[i] );
++    return NULL;
++}
++
++static BOOL execute_application( SHELLEXECUTEINFOW *sei, const WCHAR *name )
++{
++    WCHAR format[256], *user_model_id = wcsdup( name ), *msg;
++    PROCESS_INFORMATION process;
++    DWORD_PTR args[1];
++    HRESULT hr;
++    size_t len;
++
++    if (!user_model_id) return FALSE;
++    len = wcslen( user_model_id );
++    while (len && (user_model_id[len - 1] == ' ' || user_model_id[len - 1] == '\"')) user_model_id[--len] = 0;
++    if (SUCCEEDED(hr = shell_activate_application( user_model_id, sei->lpParameters, sei->lpDirectory, sei->nShow, &process )))
++    {
++        CloseHandle( process.hThread );
++        if (sei->fMask & SEE_MASK_NOCLOSEPROCESS) sei->hProcess = process.hProcess;
++        else CloseHandle( process.hProcess );
++        sei->hInstApp = (HINSTANCE)33;
++    }
++    else
++    {
++        if (hr == E_APPLICATION_NOT_REGISTERED) hr = HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++        sei->hInstApp = (HINSTANCE)(INT_PTR)(hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) ? SE_ERR_FNF : SE_ERR_ACCESSDENIED);
++        if (!(sei->fMask & SEE_MASK_FLAG_NO_UI))
++        {
++            args[0] = (DWORD_PTR)user_model_id;
++            if (hr == HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED ) &&
++                LoadStringW( shell32_hInstance, IDS_ACTIVATION_NOT_DESKTOP, format, ARRAY_SIZE(format) ))
++                len = FormatMessageW( FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY,
++                                      format, 0, 0, (WCHAR *)&msg, 0, (va_list *)args );
++            else len = FormatMessageW( FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
++                                       NULL, hr, 0, (WCHAR *)&msg, 0, NULL );
++            if (len)
++            {
++                MessageBoxW( sei->hwnd, msg, NULL, MB_ICONERROR );
++                LocalFree( msg );
++            }
++        }
++        SetLastError( HRESULT_FACILITY( hr ) == FACILITY_WIN32 ? HRESULT_CODE( hr ) : hr );
++    }
++    free( user_model_id );
++    return SUCCEEDED(hr);
++}
++
+ static WCHAR *expand_environment( const WCHAR *str )
+ {
+     WCHAR *buf;
+@@ -1778,6 +1834,7 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
+     WCHAR wszKeyname[256];
+     LPCWSTR lpFile;
+     UINT_PTR retval = SE_ERR_NOASSOC;
++    const WCHAR *app;
+     HRESULT hr;
+ 
+     /* make a local copy of the LPSHELLEXECUTEINFO structure and work with this from now on */
+@@ -1792,6 +1849,9 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
+ 
+     sei->hProcess = NULL;
+ 
++    if (!(sei->fMask & (SEE_MASK_IDLIST | SEE_MASK_CLASSALL)) && sei->lpFile && (app = get_apps_folder_item( sei->lpFile )))
++        return execute_application( sei, app );
++
+     /* make copies of all path/command strings */
+     if (!sei_tmp.lpFile)
+     {
+diff --git a/dlls/shell32/shresdef.h b/dlls/shell32/shresdef.h
+index 83f9da5e..02411089 100644
+--- a/dlls/shell32/shresdef.h
++++ b/dlls/shell32/shresdef.h
+@@ -159,6 +159,7 @@
+ 
+ /* Note: this string is referenced from the registry*/
+ #define IDS_RECYCLEBIN_FOLDER_NAME   8964
++#define IDS_ACTIVATION_NOT_DESKTOP   8965
+ 
+ /* Properties dialog */
+ #define IDD_FILE_PROPERTIES        8
+-- 
+2.43.0
+

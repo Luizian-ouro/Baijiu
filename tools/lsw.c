@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -360,6 +361,19 @@ static void usage(FILE *out)
 		"  LSW_WINED3D=1    Direct3D through OpenGL (wined3d) instead of Vulkan\n");
 }
 
+/* packages of applications, which are opened with their installer */
+static int is_package(const char *name)
+{
+	static const char *const extensions[] = {".msix", ".msixbundle", ".appx", ".appxbundle", ".appinstaller"};
+	const char *extension = strrchr(name, '.');
+	size_t i;
+
+	for (i = 0; extension && i < sizeof(extensions) / sizeof(extensions[0]); i++)
+		if (!strcasecmp(extension, extensions[i]))
+			return 1;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct pe pe;
@@ -409,8 +423,14 @@ int main(int argc, char **argv)
 	/* not here, but it may be one of the programs in the prefix, e.g. cmd */
 	if (access(cmd, F_OK) && !strchr(cmd, '/'))
 		exec_wine(argv + 1);
-	if (!read_pe(cmd, &pe))
+	if (!read_pe(cmd, &pe)) {
+		if (is_package(cmd)) {
+			char *start[] = {"start", "/wait", "/unix", argv[1], NULL};
+
+			exec_wine(start);
+		}
 		die("%s is not a Windows program", cmd);
+	}
 	if (pe.characteristics & DLL_CHARACTERISTIC)
 		run_dll(cmd, argv + 2);
 	exec_wine(argv + 1);
