@@ -11,6 +11,15 @@ for k; do
 	*)  kdir=/lib/modules/$k/build ;;
 	esac
 	out=$top/build/module/$k
+	# The failure of "sudo make module" is a build/ that root owns, and the
+	# error that make then gives says nothing about the cause.
+	dir=$out
+	while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done
+	if [ ! -w "$dir" ]; then
+		echo "$dir is not writable by $(id -un), who owns $(ls -ld "$dir" | awk '{print $3}')" >&2
+		echo "build with your own user, or: sudo chown -R $(id -un) $top/build" >&2
+		exit 1
+	fi
 	mkdir -p "$out"
 	cp -ru "$top/kernel" "$top/include" "$out/"
 	make -C "$kdir" M="$out/kernel" ${LLVM:+LLVM=$LLVM} ${CC:+CC=$CC} ${LD:+LD=$LD} \
