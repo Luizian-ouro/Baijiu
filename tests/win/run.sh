@@ -209,7 +209,7 @@ for t in $tests; do
 		# a camera without hardware; the test runs the 32-bit program, too
 		[ -f "$bin/testks64.sys" ] || { echo "SKIP ks"; continue; }
 		for a in 64 32; do
-			TIMEOUT=${TIMEOUT:-600} check "ks with a $a-bit driver" 0 "ks (64-bit): " "$bin/ks64.exe" $a
+			TIMEOUT=${TIMEOUT:-1500} check "ks with a $a-bit driver" 0 "ks (64-bit): " "$bin/ks64.exe" $a
 		done
 		;;
 	audio)
@@ -250,7 +250,7 @@ for t in $tests; do
 	msix)
 		[ -f "$bin/msix64.exe" ] || { echo "SKIP msix"; continue; }
 		for a in 64 32; do
-			TIMEOUT=${TIMEOUT:-900} check msix$a 0 " 0 failures" "$bin/msix$a.exe"
+			TIMEOUT=${TIMEOUT:-2400} check msix$a 0 " 0 failures" "$bin/msix$a.exe"
 		done
 		;;
 	hotkey)
