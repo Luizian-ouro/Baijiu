@@ -265,7 +265,9 @@ Another parameter, `max_user_mb=`, limits how much memory of the kernel one user
 `/dev/lsw`, for example with messages that no program collects. The default is an eighth of
 the RAM. Programs get the error "not enough memory" then. The limit covers the pages of the shared
 areas, the ports, the channels and the buffers of requests and replies. It does not count objects, wait
-packets, timers, servers, or the one instance that each open of the device has.
+packets, timers, servers, or the one instance that each open of the device has. A buffer of a request or
+a reply is freed as soon as the call that needed it returns, so what counts is what a user holds at one
+time: many calls at once reach the limit, a hundred one after the other do not.
 
 **Treat `full` like root access.** Whoever may open `/dev/lsw-hw` then, and any Windows
 program they run, can break the machine for good, for example by overwriting its firmware,
