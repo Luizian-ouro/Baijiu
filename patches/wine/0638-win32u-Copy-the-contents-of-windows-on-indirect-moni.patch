@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 11:28:15 +0000
+Subject: [PATCH] win32u: Copy the contents of windows on indirect monitors.
+
+No display driver shows these windows, so their contents go to a section for
+the compositor.  Client surfaces are presented to the window surface there, as
+is done for windows that are off the screen, and the frame is always drawn by
+the window itself.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/win32u/Makefile.in      |   1 +
+ dlls/win32u/dce.c            |   3 +
+ dlls/win32u/indirect.c       | 234 +++++++++++++++++++++++++++++++++++
+ dlls/win32u/win32u_private.h |   7 ++
+ dlls/win32u/window.c         |  12 +-
+ 5 files changed, 256 insertions(+), 1 deletion(-)
+ create mode 100644 dlls/win32u/indirect.c
+
+diff --git a/dlls/win32u/Makefile.in b/dlls/win32u/Makefile.in
+index 62acf4e6..182bfe78 100644
+--- a/dlls/win32u/Makefile.in
++++ b/dlls/win32u/Makefile.in
+@@ -34,6 +34,7 @@ SOURCES = \
+ 	gdiobj.c \
+ 	hook.c \
+ 	imm.c \
++	indirect.c \
+ 	input.c \
+ 	main.c \
+ 	mapping.c \
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 5e5a7983..e0e10494 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -726,6 +726,7 @@ W32KAPI void window_surface_flush( struct window_surface *surface )
+         TRACE( "Flushing hwnd %p, surface %p %s, bounds %s, dirty %s\n", surface->hwnd, surface,
+                wine_dbgstr_rect( &surface->rect ), wine_dbgstr_rect( &surface->bounds ), wine_dbgstr_rect( &dirty ) );
+ 
++        flush_indirect_window( surface, &dirty, color_info, color_bits, shape_changed, shape_info, shape_bits );
+         if (surface->funcs->flush( surface, &surface->rect, &dirty, color_info, color_bits,
+                                    shape_changed, shape_info, shape_bits ))
+             reset_bounds( &surface->bounds );
+@@ -908,6 +909,8 @@ int force_present_to_surface( const RECT *win_rect )
+                     !strcmp(sgi, "803600")
+                  );
+     }
++    /* the display driver doesn't show these windows */
++    if (is_indirect_monitor_rect( win_rect, get_thread_dpi() )) return 1;
+     if (!cached) return 0;
+ 
+     return win_rect->right < 0 && win_rect->bottom < 0;
+diff --git a/dlls/win32u/indirect.c b/dlls/win32u/indirect.c
+new file mode 100644
+index 00000000..7b613462
+--- /dev/null
++++ b/dlls/win32u/indirect.c
+@@ -0,0 +1,234 @@
++/*
++ * Windows on monitors of indirect display drivers
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <pthread.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "ntgdi_private.h"
++#include "ntuser_private.h"
++#include "wine/indirect_display.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(win);
++
++/* The display driver doesn't show windows on these monitors.  Their contents are copied to a section from which
++ * the desktop process makes the picture of the monitor. */
++struct indirect_window_copy
++{
++    struct list             entry;
++    HWND                    hwnd;
++    struct window_surface  *surface;  /* no reference, only to recognize it */
++    BOOL                    complete; /* everything of the surface has been copied */
++    RECT                    rect;
++    HANDLE                  section;
++    struct indirect_window *data;
++    SIZE_T                  data_size;
++};
++
++static struct list copies = LIST_INIT( copies );
++static LONG copy_count;
++static pthread_mutex_t copies_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static struct indirect_window_copy *find_copy( HWND hwnd )
++{
++    struct indirect_window_copy *copy;
++
++    LIST_FOR_EACH_ENTRY( copy, &copies, struct indirect_window_copy, entry ) if (copy->hwnd == hwnd) return copy;
++    return NULL;
++}
++
++static void close_section( struct indirect_window_copy *copy )
++{
++    if (copy->data)
++    {
++        copy->data->closed = TRUE;
++        InterlockedExchangeAdd( &copy->data->serial, 2 );
++        NtUnmapViewOfSection( GetCurrentProcess(), copy->data );
++    }
++    if (copy->section) NtClose( copy->section );
++    copy->data = NULL;
++    copy->section = 0;
++    copy->data_size = 0;
++}
++
++static BOOL create_section( struct indirect_window_copy *copy, UINT width, UINT height )
++{
++    SIZE_T view_size = 0, size = INDIRECT_DISPLAY_DATA + (SIZE_T)width * height * 4;
++    UNICODE_STRING name;
++    OBJECT_ATTRIBUTES attr;
++    LARGE_INTEGER section_size;
++    WCHAR nameW[MAX_PATH];
++    char buffer[MAX_PATH];
++    NTSTATUS status;
++
++    if (copy->data && copy->data_size >= size) return TRUE;
++    close_section( copy );
++
++    snprintf( buffer, sizeof(buffer), "\\Sessions\\%u\\BaseNamedObjects\\%s%08X", NtCurrentTeb()->Peb->SessionId,
++              INDIRECT_WINDOW_SECTION, HandleToUlong( copy->hwnd ));
++    name.MaximumLength = asciiz_to_unicode( nameW, buffer );
++    name.Length = name.MaximumLength - sizeof(WCHAR);
++    name.Buffer = nameW;
++    InitializeObjectAttributes( &attr, &name, 0, 0, NULL );
++
++    size = (size + 0xfffff) & ~(SIZE_T)0xfffff;  /* not a new one for every step while the window is resized */
++    section_size.QuadPart = size;
++    if ((status = NtCreateSection( &copy->section, SECTION_ALL_ACCESS, &attr, &section_size, PAGE_READWRITE,
++                                   SEC_COMMIT, 0 )) ||
++        (status = NtMapViewOfSection( copy->section, GetCurrentProcess(), (void **)&copy->data, 0, 0, NULL, &view_size,
++                                      ViewUnmap, 0, PAGE_READWRITE )))
++    {
++        WARN( "failed to create %s, status %#x\n", debugstr_a(buffer), status );
++        copy->data = NULL;
++        close_section( copy );
++        return FALSE;
++    }
++    copy->data_size = size;
++    return TRUE;
++}
++
++/* Called after the window has been moved, was given another surface or was hidden, with its driver surface.
++ * The rectangle is in the DPI of the monitor. */
++void move_indirect_window( HWND hwnd, struct window_surface *surface, BOOL is_new_surface, const RECT *rect )
++{
++    BOOL visible = surface && surface != &dummy_surface && is_indirect_monitor_rect( rect, 0 );
++    BOOL flush = FALSE;
++    struct indirect_window_copy *copy;
++
++    if (!visible)
++    {
++        delete_indirect_window( hwnd );
++        return;
++    }
++
++    pthread_mutex_lock( &copies_lock );
++    if (!(copy = find_copy( hwnd )))
++    {
++        if (!(copy = calloc( 1, sizeof(*copy) )))
++        {
++            pthread_mutex_unlock( &copies_lock );
++            return;
++        }
++        copy->hwnd = hwnd;
++        list_add_tail( &copies, &copy->entry );
++        InterlockedIncrement( &copy_count );
++        flush = !is_new_surface;
++    }
++    if (is_new_surface || copy->surface != surface) copy->complete = FALSE;
++    copy->surface = surface;
++    copy->rect = *rect;
++    if (copy->data)
++    {
++        InterlockedIncrement( &copy->data->serial );
++        copy->data->rect = copy->rect;
++        InterlockedIncrement( &copy->data->serial );
++    }
++    pthread_mutex_unlock( &copies_lock );
++
++    if (flush)
++    {
++        /* what has been painted elsewhere */
++        window_surface_lock( surface );
++        add_bounds_rect( &surface->bounds, &surface->rect );
++        window_surface_unlock( surface );
++        window_surface_flush( surface );
++    }
++}
++
++void delete_indirect_window( HWND hwnd )
++{
++    struct indirect_window_copy *copy;
++
++    if (!ReadNoFence( &copy_count )) return;
++    pthread_mutex_lock( &copies_lock );
++    if ((copy = find_copy( hwnd )))
++    {
++        list_remove( &copy->entry );
++        InterlockedDecrement( &copy_count );
++        close_section( copy );
++        free( copy );
++    }
++    pthread_mutex_unlock( &copies_lock );
++}
++
++/* called with the locked surface before its driver shows what is new */
++void flush_indirect_window( struct window_surface *surface, const RECT *dirty, const BITMAPINFO *info, const void *bits,
++                            BOOL shape_changed, const BITMAPINFO *shape_info, const void *shape_bits )
++{
++    UINT width = info->bmiHeader.biWidth, height = abs( info->bmiHeader.biHeight ), stride, shape_stride = 0;
++    struct indirect_window_copy *copy;
++    const BYTE *shape = NULL;
++    struct indirect_window *data;
++    RECT rect = {0, 0, width, height};
++    const DWORD *src;
++    DWORD *dst;
++    int x, y;
++
++    if (!ReadNoFence( &copy_count )) return;
++
++    pthread_mutex_lock( &copies_lock );
++    if (!(copy = find_copy( surface->hwnd )) || copy->surface != surface) goto done;
++    if (info->bmiHeader.biBitCount != 32)
++    {
++        FIXME( "no support for %u bits per pixel\n", info->bmiHeader.biBitCount );
++        goto done;
++    }
++    if (!copy->data || copy->data_size < INDIRECT_DISPLAY_DATA + (SIZE_T)width * height * 4 ||
++        copy->data->width != width || copy->data->height != height || shape_changed)
++        copy->complete = FALSE;
++    if (!create_section( copy, width, height )) goto done;
++
++    data = copy->data;
++    if (copy->complete && !intersect_rect( &rect, &rect, dirty )) goto done;
++    stride = info->bmiHeader.biSizeImage / height;
++    if (shape_bits && !surface->alpha_mask)
++        shape_stride = shape_info->bmiHeader.biSizeImage / abs( shape_info->bmiHeader.biHeight );
++
++    InterlockedIncrement( &data->serial );
++    data->width     = width;
++    data->height    = height;
++    data->rect      = copy->rect;
++    data->alpha     = surface->alpha_bits == -1 ? 0xff : surface->alpha_bits >> 24;
++    data->has_alpha = shape_stride || surface->alpha_mask;
++    for (y = rect.top; y < rect.bottom; y++)
++    {
++        src = (const DWORD *)((const BYTE *)bits + (info->bmiHeader.biHeight < 0 ? y : height - 1 - y) * stride);
++        dst = (DWORD *)((BYTE *)data + INDIRECT_DISPLAY_DATA) + y * width;
++        if (!shape_stride)
++        {
++            memcpy( dst + rect.left, src + rect.left, (rect.right - rect.left) * sizeof(*dst) );
++            continue;
++        }
++        shape = (const BYTE *)shape_bits + (shape_info->bmiHeader.biHeight < 0 ? y : height - 1 - y) * shape_stride;
++        for (x = rect.left; x < rect.right; x++)
++            dst[x] = shape[x / 8] & (0x80 >> (x % 8)) ? src[x] | 0xff000000 : 0;
++    }
++    InterlockedIncrement( &data->serial );
++    copy->complete = TRUE;
++
++done:
++    pthread_mutex_unlock( &copies_lock );
++}
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 4b9926b7..7cfe4130 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -95,6 +95,13 @@ extern void *window_surface_get_color( struct window_surface *surface, BITMAPINF
+ extern int force_present_to_surface( const RECT *win_rect );
+ extern void window_surface_set_frame( struct window_surface *window_surface, const struct frame_layout *layout );
+ 
++/* indirect.c */
++extern void move_indirect_window( HWND hwnd, struct window_surface *surface, BOOL is_new_surface, const RECT *rect );
++extern void delete_indirect_window( HWND hwnd );
++extern void flush_indirect_window( struct window_surface *surface, const RECT *dirty, const BITMAPINFO *info,
++                                   const void *bits, BOOL shape_changed, const BITMAPINFO *shape_info,
++                                   const void *shape_bits );
++
+ /* defwnd.c */
+ extern BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UINT dpi );
+ extern LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index d3707e55..640dc822 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2632,6 +2632,7 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
+ 
+     if (get_present_rect( hwnd, &rect, get_thread_dpi() )) return rect;
+     if (IsRectEmpty( &rects->window ) || EqualRect( &rects->window, &rects->client ) || shaped || !decorated_mode) return rects->window;
++    if (is_window_on_indirect_monitor( &rects->window, get_thread_dpi() )) return rects->window;  /* no one else draws the frame */
+     if (!user_driver->pGetWindowStyleMasks( hwnd, style, ex_style, &style_mask, &ex_style_mask )) return rects->window;
+     if (!NtUserAdjustWindowRect( &rect, style & style_mask, FALSE, ex_style & ex_style_mask, dpi )) return rects->window;
+ 
+@@ -2904,7 +2905,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+     UINT raw_dpi, monitor_dpi, dpi = get_thread_dpi();
+     BOOL ret, is_layered, is_child, need_icons = FALSE;
+     struct window_rects old_rects;
+-    RECT extra_rects[3];
++    RECT extra_rects[3], screen_rect = new_rects->visible;
+     struct window_surface *old_surface;
+     HICON icon, icon_small;
+     ICONINFO ii, ii_small;
+@@ -2999,6 +3000,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+         {
+             MONITORINFO monitor_info = monitor_info_from_rect( new_rects->window, dpi );
+             struct window_rects rects = { monitor_info.rcMonitor, monitor_info.rcMonitor, monitor_info.rcMonitor };
++            screen_rect = monitor_info.rcMonitor;
+             swp_flags |= WINE_SWP_FULLSCREEN;
+             swp_flags &= ~WINE_SWP_RESIZABLE;
+             monitor_rects = map_window_rects_virt_to_raw( rects, dpi );
+@@ -3083,6 +3085,12 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+ 
+         user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,
+                                         get_driver_window_surface( new_surface, raw_dpi ) );
++        if (!is_child)
++        {
++            if (dpi) screen_rect = map_dpi_rect( screen_rect, dpi, monitor_dpi );
++            move_indirect_window( hwnd, get_driver_window_surface( new_surface, raw_dpi ), old_surface != new_surface,
++                                  &screen_rect );
++        }
+         update_client_surfaces( toplevel );
+         if (has_compositions())
+         {
+@@ -6257,6 +6265,7 @@ LRESULT destroy_window( HWND hwnd )
+     }
+ 
+     detach_client_surfaces( hwnd );
++    delete_indirect_window( hwnd );
+     if (win->current_drawable) opengl_drawable_release( win->current_drawable );
+     if (win->unused_drawable) opengl_drawable_release( win->unused_drawable );
+     user_driver->pDestroyWindow( hwnd );
+@@ -6420,6 +6429,7 @@ void destroy_thread_windows(void)
+         TRACE( "destroying %p\n", entry );
+ 
+         detach_client_surfaces( entry->handle );
++        delete_indirect_window( entry->handle );
+         user_driver->pDestroyWindow( entry->handle );
+         if (entry->current_drawable) opengl_drawable_release( entry->current_drawable );
+         if (entry->unused_drawable) opengl_drawable_release( entry->unused_drawable );
+-- 
+2.43.0
+

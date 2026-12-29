@@ -1,0 +1,1700 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 10:23:40 +0000
+Subject: [PATCH] diskfs.sys: Keep NTFS volumes consistent when the disk has
+ errors.
+
+What a change needs is read before anything is stored. Clusters and records
+that couldn't be freed are kept in lists until that works, an index that can't
+be read isn't taken for a missing one any more, and the flag in $Volume is set
+as long as something isn't on the disk.
+---
+ dlls/diskfs.sys/ntfs.c | 673 ++++++++++++++++++++++++-----------------
+ 1 file changed, 389 insertions(+), 284 deletions(-)
+
+diff --git a/dlls/diskfs.sys/ntfs.c b/dlls/diskfs.sys/ntfs.c
+index f5407d13..fd762771 100644
+--- a/dlls/diskfs.sys/ntfs.c
++++ b/dlls/diskfs.sys/ntfs.c
+@@ -182,8 +182,6 @@ struct ntfs_volume
+     ULONGLONG         reserve;      /* clusters for what is necessary to keep everything consistent */
+     BOOL              keep_reserve; /* something new isn't */
+     USHORT            usn;
+-    BOOL              marked;       /* as dirty */
+-    BOOL              was_dirty;
+     BOOL              log_empty;
+     struct ntfs_file *reparse_file; /* all reparse points of the volume */
+     struct ntfs_file *object_file;  /* all object ids */
+@@ -191,6 +189,9 @@ struct ntfs_volume
+     BOOL              no_secure;    /* each file has its own */
+     ULONG             next_security_id;
+     ULONGLONG         next_security_pos;
++    struct run_list   lost_clusters;  /* those that couldn't be freed yet */
++    struct run_list   lost_records;
++    NTSTATUS          lost_status;
+     struct ntfs_file *volume_file;
+     struct attr      *volume_info;
+     WCHAR            *upcase;
+@@ -227,10 +228,9 @@ static const struct index_type hash_index    = { L"$SDH", FALSE, 0x12 };
+ static const struct index_type id_index      = { L"$SII", FALSE, 0x10 };
+ 
+ static NTSTATUS store_file( struct volume *volume, struct ntfs_file *file );
+-static NTSTATUS free_record( struct volume *volume, ULONGLONG number );
++static void free_record( struct volume *volume, ULONGLONG ref );
+ static NTSTATUS ntfs_update( struct node *node );
+ static NTSTATUS make_nonresident( struct volume *volume, struct attr *attr );
+-static NTSTATUS set_volume_mark( struct volume *volume );
+ static NTSTATUS unpack_file( struct node *node, BOOL keep );
+ 
+ static inline ULONGLONG get_ref( const struct ntfs_file *file )
+@@ -286,7 +286,7 @@ static NTSTATUS read_record( struct volume *volume, ULONGLONG number, BYTE *data
+     NTSTATUS status;
+ 
+     if (pos + ntfs->record_size > ntfs->mft_data->size) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = access_runs( volume, &ntfs->mft_data->runs, 0, pos, data, ntfs->record_size, FALSE ))) return status;
++    if ((status = access_runs( volume, &ntfs->mft_data->runs, 0, pos, data, ntfs->record_size, DISK_READ ))) return status;
+     if (memcmp( data, "FILE", 4 )) return STATUS_FILE_CORRUPT_ERROR;
+     return undo_fixup( data, ntfs->record_size );
+ }
+@@ -297,8 +297,8 @@ static NTSTATUS write_record( struct volume *volume, ULONGLONG number, BYTE *dat
+     NTSTATUS status;
+ 
+     do_fixup( ntfs, data, ntfs->record_size );
+-    status = access_runs( volume, &ntfs->mft_data->runs, 0, number * ntfs->record_size, data, ntfs->record_size, TRUE );
+-    if (!status && number < ntfs->mirror_count) status = disk_write( volume, ntfs->mirror + number * ntfs->record_size, data, ntfs->record_size );
++    status = access_runs( volume, &ntfs->mft_data->runs, 0, number * ntfs->record_size, data, ntfs->record_size, DISK_STORE );
++    if (!status && number < ntfs->mirror_count) status = disk_store( volume, ntfs->mirror + number * ntfs->record_size, data, ntfs->record_size );
+     return status;
+ }
+ 
+@@ -564,12 +564,13 @@ static NTSTATUS parse_record( const struct volume *volume, struct ntfs_file *fil
+ }
+ 
+ /* read or write the contents of an attribute that isn't compressed */
+-static NTSTATUS access_attr( struct volume *volume, struct attr *attr, ULONGLONG pos, void *buffer, ULONG size, BOOL write )
++static NTSTATUS access_attr( struct volume *volume, struct attr *attr, ULONGLONG pos, void *buffer, ULONG size,
++                             enum disk_access access )
+ {
+     if (pos > attr->size || size > attr->size - pos) return STATUS_FILE_CORRUPT_ERROR;
+-    if (!attr->resident) return access_runs( volume, &attr->runs, 0, pos, buffer, size, write );
+-    if (write) memcpy( attr->data + pos, buffer, size );
+-    else memcpy( buffer, attr->data + pos, size );
++    if (!attr->resident) return access_runs( volume, &attr->runs, 0, pos, buffer, size, access );
++    if (access == DISK_READ) memcpy( buffer, attr->data + pos, size );
++    else memcpy( attr->data + pos, buffer, size );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -601,7 +602,7 @@ static NTSTATUS load_exts( struct volume *volume, struct ntfs_file *file, BYTE *
+     if (file->list->size > 0x100000) return STATUS_FILE_CORRUPT_ERROR;
+     size = file->list->size;
+     if (!(list = mem_alloc( size + 1 ))) return STATUS_INSUFFICIENT_RESOURCES;
+-    if ((status = access_attr( volume, file->list, 0, list, size, FALSE ))) goto done;
++    if ((status = access_attr( volume, file->list, 0, list, size, DISK_READ ))) goto done;
+     status = STATUS_FILE_CORRUPT_ERROR;
+     for (pos = 0; pos + 0x1a <= size; pos += len)
+     {
+@@ -709,15 +710,25 @@ done:
+  *           clusters
+  */
+ 
++/* whole sectors, also at the end, so they can be written without reading them again */
++static NTSTATUS access_window( struct volume *volume, enum disk_access access )
++{
++    struct ntfs_volume *ntfs = volume->priv;
++    struct attr *attr = ntfs->bitmap_data;
++    ULONGLONG end = attr->resident ? attr->size : count_clusters( &attr->runs ) * volume->cluster_size;
++    ULONG size = min( WINDOW_SIZE, end - ntfs->window_pos );
++
++    if (attr->resident) return access_attr( volume, attr, ntfs->window_pos, ntfs->window, size, access );
++    return access_runs( volume, &attr->runs, 0, ntfs->window_pos, ntfs->window, size, access );
++}
++
+ static NTSTATUS flush_window( struct volume *volume )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+-    ULONG size = min( WINDOW_SIZE, ntfs->bitmap_data->size - ntfs->window_pos );
+     NTSTATUS status;
+ 
+     if (!ntfs->window_dirty) return STATUS_SUCCESS;
+-    status = access_attr( volume, ntfs->bitmap_data, ntfs->window_pos, ntfs->window, size, TRUE );
+-    if (!status) ntfs->window_dirty = FALSE;
++    if (!(status = access_window( volume, DISK_STORE ))) ntfs->window_dirty = FALSE;
+     return status;
+ }
+ 
+@@ -733,32 +744,31 @@ static NTSTATUS load_window( struct volume *volume, ULONGLONG cluster, BYTE **re
+         if ((status = flush_window( volume ))) return status;
+         ntfs->window_valid = FALSE;
+         ntfs->window_pos = pos / WINDOW_SIZE * WINDOW_SIZE;
+-        if ((status = access_attr( volume, ntfs->bitmap_data, ntfs->window_pos, ntfs->window,
+-                                   min( WINDOW_SIZE, ntfs->bitmap_data->size - ntfs->window_pos ), FALSE ))) return status;
++        if ((status = access_window( volume, DISK_READ ))) return status;
+         ntfs->window_valid = TRUE;
+     }
+     *ret = &ntfs->window[pos - ntfs->window_pos];
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS set_clusters( struct volume *volume, ULONGLONG cluster, ULONGLONG count, BOOL used )
++/* done is how many have changed, also if there is an error */
++static NTSTATUS set_clusters( struct volume *volume, ULONGLONG cluster, ULONGLONG count, BOOL used, ULONGLONG *done )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+     NTSTATUS status;
+     BYTE *ptr, mask;
+     ULONG bits;
+ 
++    *done = 0;
+     if (cluster >= volume->total_clusters || count > volume->total_clusters - cluster) return STATUS_FILE_CORRUPT_ERROR;
+-    while (count)
++    for ( ; *done < count; cluster += bits, *done += bits)
+     {
+         if ((status = load_window( volume, cluster, &ptr ))) return status;
+-        bits = min( count, 8 - cluster % 8 );
++        bits = min( count - *done, 8 - cluster % 8 );
+         mask = ((1u << bits) - 1) << (cluster % 8);
+         if (used) *ptr |= mask;
+         else *ptr &= ~mask;
+         ntfs->window_dirty = TRUE;
+-        cluster += bits;
+-        count -= bits;
+     }
+     return STATUS_SUCCESS;
+ }
+@@ -795,20 +805,24 @@ static void set_free_clusters( struct volume *volume, ULONGLONG count )
+     volume->free_clusters = count > ntfs->reserve ? count - ntfs->reserve : 0;
+ }
+ 
+-static NTSTATUS free_clusters( struct volume *volume, ULONGLONG cluster, ULONGLONG count )
++/* if the bitmap can't be read now they are freed later */
++static void free_clusters( struct volume *volume, ULONGLONG cluster, ULONGLONG count )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+     NTSTATUS status;
++    ULONGLONG done;
+ 
+-    if (cluster == NO_CLUSTER) return STATUS_SUCCESS;
+-    if (!(status = set_clusters( volume, cluster, count, FALSE ))) set_free_clusters( volume, ntfs->free_clusters + count );
+-    return status;
++    status = set_clusters( volume, cluster, count, FALSE, &done );
++    set_free_clusters( volume, ntfs->free_clusters + done );
++    if (!status) return;
++    ntfs->lost_status = status;
++    if (status == STATUS_FILE_CORRUPT_ERROR || add_run( &ntfs->lost_clusters, cluster + done, count - done ))
++        volume->inconsistent = TRUE;
+ }
+ 
+ /* free those behind this place, too */
+-static NTSTATUS free_run_list( struct volume *volume, struct run_list *list, ULONGLONG start )
++static void free_run_list( struct volume *volume, struct run_list *list, ULONGLONG start )
+ {
+-    NTSTATUS status = STATUS_SUCCESS, err;
+     ULONGLONG skip;
+     ULONG i;
+ 
+@@ -818,17 +832,16 @@ static NTSTATUS free_run_list( struct volume *volume, struct run_list *list, ULO
+ 
+         if (run->file_cluster + run->count <= start || run->cluster == NO_CLUSTER) continue;
+         skip = start > run->file_cluster ? start - run->file_cluster : 0;
+-        if ((err = free_clusters( volume, run->cluster + skip, run->count - skip ))) status = err;
++        free_clusters( volume, run->cluster + skip, run->count - skip );
+     }
+     cut_runs( list, start );
+-    return status;
+ }
+ 
+ /* hint is where they would be best, or NO_CLUSTER */
+ static NTSTATUS alloc_clusters( struct volume *volume, ULONGLONG hint, ULONGLONG count, struct run_list *list )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+-    ULONGLONG old = count_clusters( list ), pos, len, scanned, wanted, left = count;
++    ULONGLONG old = count_clusters( list ), pos, len, done, scanned, wanted, left = count;
+     NTSTATUS status;
+     ULONG pass;
+     BOOL used;
+@@ -841,8 +854,9 @@ static NTSTATUS alloc_clusters( struct volume *volume, ULONGLONG hint, ULONGLONG
+         if (!used)
+         {
+             if ((status = add_run( list, hint, len ))) return status;
+-            if ((status = set_clusters( volume, hint, len, TRUE ))) goto failed;
+-            left -= len;
++            status = set_clusters( volume, hint, len, TRUE, &done );
++            left -= done;
++            if (status) goto failed;
+         }
+     }
+ 
+@@ -858,12 +872,9 @@ static NTSTATUS alloc_clusters( struct volume *volume, ULONGLONG hint, ULONGLONG
+             {
+                 len = min( len, left );
+                 if ((status = add_run( list, pos, len ))) goto failed;
+-                if ((status = set_clusters( volume, pos, len, TRUE )))
+-                {
+-                    cut_runs( list, count_clusters( list ) - len );
+-                    goto failed;
+-                }
+-                left -= len;
++                status = set_clusters( volume, pos, len, TRUE, &done );
++                left -= done;
++                if (status) goto failed;
+                 ntfs->next_cluster = pos + len;
+             }
+             if ((pos += len) >= volume->total_clusters) pos = 0;
+@@ -876,6 +887,7 @@ static NTSTATUS alloc_clusters( struct volume *volume, ULONGLONG hint, ULONGLONG
+     return STATUS_DISK_FULL;
+ 
+ failed:
++    cut_runs( list, old + count - left );
+     set_free_clusters( volume, ntfs->free_clusters - (count - left) );
+     free_run_list( volume, list, old );
+     return status;
+@@ -899,7 +911,7 @@ static NTSTATUS clear_clusters( struct volume *volume, const struct run_list *li
+     if (!count) return STATUS_SUCCESS;
+     if (!(zero = mem_alloc( buffer_size ))) return STATUS_INSUFFICIENT_RESOURCES;
+     for ( ; pos < end && !status; pos += buffer_size)
+-        status = access_runs( volume, list, 0, pos, zero, min( buffer_size, end - pos ), TRUE );
++        status = access_runs( volume, list, 0, pos, zero, min( buffer_size, end - pos ), DISK_STORE );
+     mem_free( zero );
+     return status;
+ }
+@@ -991,21 +1003,29 @@ static NTSTATUS grow_mft( struct volume *volume )
+         if (clusters > have)
+         {
+             if ((status = alloc_clusters( volume, get_hint( &bitmap->runs ), clusters - have, &bitmap->runs ))) return status;
+-            if ((status = clear_clusters( volume, &bitmap->runs, have, clusters - have ))) return status;
++            if ((status = clear_clusters( volume, &bitmap->runs, have, clusters - have )))
++            {
++                free_run_list( volume, &bitmap->runs, have );
++                return status;
++            }
+         }
+         bitmap->size = bitmap->valid = needed;
+     }
+ 
++    if (!(record = mem_alloc( ntfs->record_size ))) return STATUS_INSUFFICIENT_RESOURCES;
+     old_size = data->size;
+     old_valid = data->valid;
+     have = count_clusters( &data->runs );
+     clusters = ((old + count) * ntfs->record_size + volume->cluster_size - 1) / volume->cluster_size;
+-    if (clusters > have && (status = alloc_clusters( volume, get_hint( &data->runs ), clusters - have, &data->runs ))) return status;
++    if (clusters > have && (status = alloc_clusters( volume, get_hint( &data->runs ), clusters - have, &data->runs )))
++    {
++        mem_free( record );
++        return status;
++    }
+     data->size = data->valid = clusters * volume->cluster_size / ntfs->record_size * ntfs->record_size;
+     if (data->size / ntfs->record_size > bitmap->size * 8)
+         data->size = data->valid = bitmap->size * 8 * ntfs->record_size;
+ 
+-    if (!(record = mem_alloc( ntfs->record_size ))) return STATUS_INSUFFICIENT_RESOURCES;
+     for (number = old, status = STATUS_SUCCESS; number < data->size / ntfs->record_size && !status; number++)
+     {
+         ULONG pos = init_record( ntfs, record, number, 1, 0, 0 );
+@@ -1032,10 +1052,10 @@ static NTSTATUS mark_record( struct volume *volume, ULONGLONG number, BOOL used
+     NTSTATUS status;
+     BYTE byte;
+ 
+-    if ((status = access_attr( volume, ntfs->mft_bitmap, number / 8, &byte, 1, FALSE ))) return status;
++    if ((status = access_attr( volume, ntfs->mft_bitmap, number / 8, &byte, 1, DISK_READ ))) return status;
+     if (used) byte |= 1 << (number % 8);
+     else byte &= ~(1 << (number % 8));
+-    if ((status = access_attr( volume, ntfs->mft_bitmap, number / 8, &byte, 1, TRUE ))) return status;
++    if ((status = access_attr( volume, ntfs->mft_bitmap, number / 8, &byte, 1, DISK_STORE ))) return status;
+     if (!used && number >= FIRST_USER && number < ntfs->next_record) ntfs->next_record = number;
+     return ntfs->mft_bitmap->resident ? store_file( volume, ntfs->mft ) : STATUS_SUCCESS;
+ }
+@@ -1063,7 +1083,7 @@ static NTSTATUS alloc_mft_record( struct volume *volume, ULONGLONG *ref )
+     BYTE map;
+ 
+     if (ntfs->mft_bitmap->resident) return STATUS_DISK_FULL;
+-    if ((status = access_attr( volume, ntfs->mft_bitmap, FIRST_RESERVED / 8, &map, 1, FALSE ))) return status;
++    if ((status = access_attr( volume, ntfs->mft_bitmap, FIRST_RESERVED / 8, &map, 1, DISK_READ ))) return status;
+     for (number = FIRST_RESERVED; number < FIRST_USER; number++) if (!(map & (1 << (number % 8)))) break;
+     if (number == FIRST_USER) return STATUS_DISK_FULL;
+     if ((status = get_new_ref( volume, number, ref ))) return status;
+@@ -1085,7 +1105,7 @@ static NTSTATUS alloc_record( struct volume *volume, ULONGLONG *ref )
+         for (number = max( ntfs->next_record, FIRST_USER ) & ~7; number < max; number += count * 8)
+         {
+             count = min( sizeof(map), (max - number + 7) / 8 );
+-            if ((status = access_attr( volume, ntfs->mft_bitmap, number / 8, map, count, FALSE ))) return status;
++            if ((status = access_attr( volume, ntfs->mft_bitmap, number / 8, map, count, DISK_READ ))) return status;
+             for (i = 0; i < count * 8 && number + i < max; i++)
+                 if (number + i >= FIRST_USER && !(map[i / 8] & (1 << (i % 8)))) goto found;
+         }
+@@ -1101,24 +1121,54 @@ found:
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS free_record( struct volume *volume, ULONGLONG number )
++static void free_record( struct volume *volume, ULONGLONG ref )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
++    ULONGLONG number = ref_number( ref );
++    USHORT seq = ref >> 48;
+     NTSTATUS status;
+     BYTE *record;
+-    USHORT seq;
++    ULONG pos;
+ 
+-    if (!(record = mem_alloc( ntfs->record_size ))) return STATUS_INSUFFICIENT_RESOURCES;
+-    if (!(status = read_record( volume, number, record )))
++    if (!(record = mem_alloc( ntfs->record_size ))) status = STATUS_INSUFFICIENT_RESOURCES;
++    else
+     {
+-        if (!(seq = get_u16( record + 0x10 ) + 1)) seq = 1;
+-        put_u16( record + 0x10, seq );
++        if (!read_record( volume, number, record )) seq = get_u16( record + 0x10 );
++        else
++        {
++            /* nobody needs what was there */
++            pos = init_record( ntfs, record, number, seq, 0, 0 );
++            put_u32( record + pos, ATTR_END );
++            put_u32( record + 0x18, pos + 8 );
++        }
++        put_u16( record + 0x10, max( (USHORT)(seq + 1), 1 ));
+         put_u16( record + 0x16, get_u16( record + 0x16 ) & ~RECORD_IN_USE );
+         status = write_record( volume, number, record );
++        mem_free( record );
+     }
+-    mem_free( record );
+     if (!status) status = mark_record( volume, number, FALSE );
+-    return status;
++    if (!status) return;
++    WARN( "record %s: %#lx\n", wine_dbgstr_longlong( number ), status );
++    if (!add_run( &ntfs->lost_records, ref, 1 )) ntfs->lost_status = status;
++    else volume->inconsistent = TRUE;
++}
++
++static NTSTATUS free_lost_parts( struct volume *volume )
++{
++    struct ntfs_volume *ntfs = volume->priv;
++    struct run_list clusters = ntfs->lost_clusters, records = ntfs->lost_records;
++    ULONGLONG j;
++    ULONG i;
++
++    memset( &ntfs->lost_clusters, 0, sizeof(ntfs->lost_clusters) );
++    memset( &ntfs->lost_records, 0, sizeof(ntfs->lost_records) );
++    ntfs->lost_status = STATUS_SUCCESS;
++    for (i = 0; i < clusters.count; i++) free_clusters( volume, clusters.runs[i].cluster, clusters.runs[i].count );
++    for (i = 0; i < records.count; i++)
++        for (j = 0; j < records.runs[i].count; j++) free_record( volume, records.runs[i].cluster + j );
++    free_runs( &clusters );
++    free_runs( &records );
++    return ntfs->lost_status;
+ }
+ 
+ /***********************************************************************
+@@ -1270,7 +1320,7 @@ static NTSTATUS new_out_record( struct volume *volume, struct ntfs_file *file, s
+         if ((status = file->number == NUMBER_MFT ? alloc_mft_record( volume, &ref ) : alloc_record( volume, &ref ))) return status;
+         if ((status = add_ext( file, ref )))
+         {
+-            free_record( volume, ref_number( ref ));
++            free_record( volume, ref );
+             return status;
+         }
+     }
+@@ -1357,7 +1407,7 @@ static NTSTATUS place_list( struct volume *volume, struct ntfs_file *file, struc
+     struct ntfs_volume *ntfs = volume->priv;
+     struct out_record *record = &b->records[0];
+     ULONGLONG clusters, have;
+-    ULONG pos, size, index = 0;
++    ULONG pos, size, index = 0, padding = volume->sector_size - 1;
+     struct attr *attr = file->list;
+     NTSTATUS status;
+     BYTE *temp;
+@@ -1391,7 +1441,8 @@ static NTSTATUS place_list( struct volume *volume, struct ntfs_file *file, struc
+         attr->resident = FALSE;
+         size = get_attr_size( attr );
+         if (size > ntfs->record_size - 8 - record->used) status = STATUS_DISK_FULL;
+-        else status = access_runs( volume, &attr->runs, 0, 0, b->list, b->list_len, TRUE );
++        else status = access_runs( volume, &attr->runs, 0, 0, b->list,  /* there are zeros behind it */
++                                   min( (b->list_len + padding) & ~padding, clusters * volume->cluster_size ), DISK_STORE );
+         if (status)
+         {
+             attr->resident = resident;
+@@ -1433,7 +1484,7 @@ static NTSTATUS make_nonresident( struct volume *volume, struct attr *attr )
+     {
+         if ((status = alloc_clusters( volume, NO_CLUSTER, clusters, &attr->runs ))) return status;
+         if (!(status = clear_clusters( volume, &attr->runs, 0, clusters )))
+-            status = access_runs( volume, &attr->runs, 0, 0, attr->data, attr->size, TRUE );
++            status = access_runs( volume, &attr->runs, 0, 0, attr->data, attr->size, DISK_STORE );
+         if (status)
+         {
+             free_run_list( volume, &attr->runs, 0 );
+@@ -1484,7 +1535,7 @@ static NTSTATUS store_file( struct volume *volume, struct ntfs_file *file )
+     if (!(status = place_attrs( volume, file, &b, need_list )) && need_list) status = place_list( volume, file, &b );
+     if (status)
+     {
+-        while (file->ext_count > old_exts) free_record( volume, ref_number( file->exts[--file->ext_count] ));
++        while (file->ext_count > old_exts) free_record( volume, file->exts[--file->ext_count] );
+         goto done;
+     }
+ 
+@@ -1509,7 +1560,7 @@ static NTSTATUS store_file( struct volume *volume, struct ntfs_file *file )
+     }
+     file->changed = FALSE;
+     keep = b.count - 1;
+-    while (file->ext_count > keep) free_record( volume, ref_number( file->exts[--file->ext_count] ));
++    while (file->ext_count > keep) free_record( volume, file->exts[--file->ext_count] );
+ 
+ done:
+     if (status) WARN( "file %s: %#lx\n", wine_dbgstr_longlong( file->number ), status );
+@@ -1543,8 +1594,9 @@ static NTSTATUS set_attr_size( struct volume *volume, struct ntfs_file *file, st
+         clusters = (clusters + unit - 1) / unit * unit;
+     }
+     have = count_clusters( &attr->runs );
+-    if (clusters < have) status = free_run_list( volume, &attr->runs, clusters );
+-    else if (clusters == have) status = STATUS_SUCCESS;
++    status = STATUS_SUCCESS;
++    if (clusters < have) free_run_list( volume, &attr->runs, clusters );
++    else if (clusters == have) ;
+     else if (has_holes( attr )) status = add_run( &attr->runs, NO_CLUSTER, clusters - have );
+     else status = alloc_clusters( volume, get_hint( &attr->runs ), clusters - have, &attr->runs );
+     if (status) return status;
+@@ -1598,9 +1650,9 @@ static NTSTATUS read_unit( struct volume *volume, struct attr *attr, ULONGLONG s
+         return STATUS_SUCCESS;
+     }
+     size = count * volume->cluster_size;
+-    if (size == unit_size) return access_runs( volume, &attr->runs, 0, start * volume->cluster_size, buffer, size, FALSE );
++    if (size == unit_size) return access_runs( volume, &attr->runs, 0, start * volume->cluster_size, buffer, size, DISK_READ );
+     if (!(temp = mem_alloc( size ))) return STATUS_INSUFFICIENT_RESOURCES;
+-    if (!(status = access_runs( volume, &attr->runs, 0, start * volume->cluster_size, temp, size, FALSE )))
++    if (!(status = access_runs( volume, &attr->runs, 0, start * volume->cluster_size, temp, size, DISK_READ )))
+     {
+         status = RtlDecompressBuffer( COMPRESSION_FORMAT_LZNT1, buffer, unit_size, temp, size, &done );
+         if (status) WARN( "failed to decompress: %#lx\n", status );
+@@ -1686,7 +1738,7 @@ static NTSTATUS expand_units( struct volume *volume, struct ntfs_file *file, str
+         if ((status = read_unit( volume, attr, start, temp ))) break;
+ 
+         if ((status = alloc_clusters( volume, NO_CLUSTER, unit, &new ))) break;
+-        if (!(status = access_runs( volume, &new, 0, 0, temp, unit_size, TRUE )))
++        if (!(status = access_runs( volume, &new, 0, 0, temp, unit_size, DISK_WRITE )))
+             status = exchange_runs( volume, file, attr, start, unit, &new );
+         else
+         {
+@@ -1885,7 +1937,7 @@ static NTSTATUS load_block( struct volume *volume, const struct ntfs_file *file,
+ 
+     if (!attr || attr->resident || block >= attr->size / ntfs->index_unit) return STATUS_FILE_CORRUPT_ERROR;
+     if (!(data = mem_alloc( ntfs->index_size ))) return STATUS_INSUFFICIENT_RESOURCES;
+-    if ((status = access_attr( volume, attr, block * ntfs->index_unit, data, ntfs->index_size, FALSE ))) goto done;
++    if ((status = access_attr( volume, attr, block * ntfs->index_unit, data, ntfs->index_size, DISK_READ ))) goto done;
+     status = STATUS_FILE_CORRUPT_ERROR;
+     if (memcmp( data, "INDX", 4 ) || undo_fixup( data, ntfs->index_size ) || get_u64( data + 0x10 ) != block) goto done;
+     pos = get_u32( data + 0x18 );
+@@ -1946,7 +1998,7 @@ static NTSTATUS write_node( struct volume *volume, struct ntfs_file *file, struc
+     put_u32( data + 0x24, node->children );
+     memcpy( data + header, node->data, node->size );
+     do_fixup( ntfs, data, ntfs->index_size );
+-    status = access_attr( volume, attr, node->block * ntfs->index_unit, data, ntfs->index_size, TRUE );
++    status = access_attr( volume, attr, node->block * ntfs->index_unit, data, ntfs->index_size, DISK_STORE );
+     if (!status) node->dirty = FALSE;
+     mem_free( data );
+     return status;
+@@ -1961,10 +2013,10 @@ static NTSTATUS mark_block( struct volume *volume, struct ntfs_file *file, ULONG
+     BYTE byte;
+ 
+     if (!bitmap) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = access_attr( volume, bitmap, index / 8, &byte, 1, FALSE ))) return status;
++    if ((status = access_attr( volume, bitmap, index / 8, &byte, 1, DISK_READ ))) return status;
+     if (used) byte |= 1 << (index % 8);
+     else byte &= ~(1 << (index % 8));
+-    return access_attr( volume, bitmap, index / 8, &byte, 1, TRUE );
++    return access_attr( volume, bitmap, index / 8, &byte, 1, DISK_STORE );
+ }
+ 
+ static NTSTATUS alloc_block( struct volume *volume, struct ntfs_file *file, ULONGLONG *block )
+@@ -1987,7 +2039,7 @@ static NTSTATUS alloc_block( struct volume *volume, struct ntfs_file *file, ULON
+     count = attr->size / ntfs->index_size;
+     for (index = 0; index < count && index / 8 < bitmap->size; index++)
+     {
+-        if (!(index % 8) && (status = access_attr( volume, bitmap, index / 8, &byte, 1, FALSE ))) return status;
++        if (!(index % 8) && (status = access_attr( volume, bitmap, index / 8, &byte, 1, DISK_READ ))) return status;
+         if (!(byte & (1 << (index % 8)))) break;
+     }
+     if (index >= bitmap->size * 8)
+@@ -1995,7 +2047,11 @@ static NTSTATUS alloc_block( struct volume *volume, struct ntfs_file *file, ULON
+         ULONGLONG old = bitmap->size;
+ 
+         if ((status = set_attr_size( volume, file, bitmap, old + sizeof(zero) ))) return status;
+-        if ((status = access_attr( volume, bitmap, old, (void *)zero, sizeof(zero), TRUE ))) return status;
++        if ((status = access_attr( volume, bitmap, old, (void *)zero, sizeof(zero), DISK_STORE )))
++        {
++            set_attr_size( volume, file, bitmap, old );
++            return status;
++        }
+         bitmap->valid = bitmap->size;
+     }
+     if (index >= count)
+@@ -2007,12 +2063,11 @@ static NTSTATUS alloc_block( struct volume *volume, struct ntfs_file *file, ULON
+     return mark_block( volume, file, *block, TRUE );
+ }
+ 
+-/* The blocks are written already.  If there is no space for more records, it is tried again later. */
+-static NTSTATUS store_directory( struct volume *volume, struct ntfs_file *file )
++/* The blocks are written already, so the change can't be taken back.  If the file can't be stored because there is
++ * no space for more records or something can't be read, it is tried again before the volume is marked as clean. */
++static void store_directory( struct volume *volume, struct ntfs_file *file )
+ {
+-    NTSTATUS status = store_file( volume, file );
+-
+-    return status == STATUS_DISK_FULL ? STATUS_SUCCESS : status;
++    store_file( volume, file );
+ }
+ 
+ /* Make sure that there are some free blocks, so what follows can't fail in the middle.  This doesn't change the tree. */
+@@ -2037,14 +2092,18 @@ static NTSTATUS reserve_blocks( struct volume *volume, struct ntfs_file *file, U
+     count = attr->size / ntfs->index_size;
+     for (index = 0; index < count && index / 8 < bitmap->size; index++)
+     {
+-        if (!(index % 8) && (status = access_attr( volume, bitmap, index / 8, &byte, 1, FALSE ))) return status;
++        if (!(index % 8) && (status = access_attr( volume, bitmap, index / 8, &byte, 1, DISK_READ ))) return status;
+         if (!(byte & (1 << (index % 8))) && !--needed) return STATUS_SUCCESS;
+     }
+     while (count + needed > bitmap->size * 8)
+     {
+         old = bitmap->size;
+         if ((status = set_attr_size( volume, file, bitmap, old + sizeof(zero) ))) return status;
+-        if ((status = access_attr( volume, bitmap, old, (void *)zero, sizeof(zero), TRUE ))) return status;
++        if ((status = access_attr( volume, bitmap, old, (void *)zero, sizeof(zero), DISK_STORE )))
++        {
++            set_attr_size( volume, file, bitmap, old );
++            return status;
++        }
+         bitmap->valid = bitmap->size;
+     }
+     if ((status = set_attr_size( volume, file, attr, (count + needed) * ntfs->index_size ))) return status;
+@@ -2318,8 +2377,8 @@ static NTSTATUS balance_path( struct volume *volume, struct ntfs_file *file, str
+ 
+     for (i = 0; i < count && !status; i++) status = write_node( volume, file, added[i] );
+     for (i = path->depth; i-- && !status; ) if (path->nodes[i]->dirty) status = write_node( volume, file, path->nodes[i] );
+-    if (status) while (block_count) mark_block( volume, file, blocks[--block_count], FALSE );
+-    if (!status) status = store_directory( volume, file );
++    if (!status) store_directory( volume, file );
++    else while (block_count) if (mark_block( volume, file, blocks[--block_count], FALSE )) volume->inconsistent = TRUE;
+     for (i = 0; i < count; i++) mem_free( added[i] );
+     mem_free( middle );
+     return status;
+@@ -2392,7 +2451,7 @@ static NTSTATUS access_view_data( struct volume *volume, struct ntfs_file *file,
+         {
+             memcpy( entry + get_u16( entry ), data, size );
+             if (!(status = write_node( volume, file, path.nodes[path.depth - 1] )) && path.depth == 1)
+-                status = store_directory( volume, file );
++                store_directory( volume, file );
+         }
+     }
+     free_path( &path );
+@@ -2440,8 +2499,8 @@ static NTSTATUS remove_leaf( struct volume *volume, struct ntfs_file *file, stru
+         node->children = FALSE;
+         put_last_entry( node, 0, 0 );
+         drop_blocks( volume, file );
+-        if ((status = write_node( volume, file, node ))) return status;
+-        return store_directory( volume, file );
++        if (!(status = write_node( volume, file, node ))) store_directory( volume, file );
++        return status;
+     }
+ 
+     if (!(moved = mem_alloc( MAX_ENTRY_SIZE + 8 ))) return STATUS_INSUFFICIENT_RESOURCES;
+@@ -2470,9 +2529,9 @@ static NTSTATUS remove_leaf( struct volume *volume, struct ntfs_file *file, stru
+     if (!status)
+     {
+         put_entry( node, path->pos[path->depth - 1], moved );
+-        if ((status = balance_path( volume, file, path, path->depth - 1 )))
+-            for (pos = 0; pos < count; pos++) mark_block( volume, file, blocks[pos], TRUE );
++        status = balance_path( volume, file, path, path->depth - 1 );
+     }
++    if (status) while (pos) if (mark_block( volume, file, blocks[--pos], TRUE )) volume->inconsistent = TRUE;
+     mem_free( moved );
+     return status;
+ }
+@@ -2499,7 +2558,7 @@ static NTSTATUS remove_key( struct volume *volume, struct ntfs_file *file, const
+         {
+             cut_entry( node, path.pos[level] );
+             if (!has_keys( node ) && node->block != ROOT_BLOCK) status = remove_leaf( volume, file, &path );
+-            else if (!(status = write_node( volume, file, node ))) status = store_directory( volume, file );
++            else if (!(status = write_node( volume, file, node ))) store_directory( volume, file );
+             break;
+         }
+ 
+@@ -2528,16 +2587,14 @@ static NTSTATUS remove_key( struct volume *volume, struct ntfs_file *file, const
+         status = balance_path( volume, file, &path, level );
+         if (!status && empty)
+         {
+-            /* go to the empty leaf again */
++            /* go to the empty leaf again; the key is gone, and if anything fails now the leaf can stay */
+             free_path( &path );
+             key = get_key( file->index, replacement, &len );
+-            if (!(status = find_path( volume, file, key, len, TRUE, &path )))
++            if (!find_path( volume, file, key, len, TRUE, &path ))
+             {
+                 path.pos[path.depth - 1] += entry_size( path_entry( &path ));
+-                if (!(status = descend_path( volume, file, &path ))) status = remove_leaf( volume, file, &path );
+-                if (status == STATUS_DISK_FULL) status = STATUS_SUCCESS;  /* it can stay */
++                if (!descend_path( volume, file, &path )) remove_leaf( volume, file, &path );
+             }
+-            else path.depth = 0;
+         }
+         break;
+     }
+@@ -2828,23 +2885,26 @@ static BOOL is_packed_data( const struct node *node, const struct attr *attr )
+     return !node->is_stream && node->info.packed && attr == get_packed_data( node->priv );
+ }
+ 
+-static void open_packed_file( struct volume *volume, struct ntfs_file *file, struct file_info *info )
++static NTSTATUS open_packed_file( struct volume *volume, struct ntfs_file *file, struct file_info *info )
+ {
+     struct attr *attr = find_attr( file, ATTR_REPARSE, NULL ), *packed = get_packed_data( file );
+     BYTE data[0x18];
++    NTSTATUS status;
+ 
+-    if (attr->size < sizeof(data) || access_attr( volume, attr, 0, data, sizeof(data), FALSE )) return;
++    if (attr->size < sizeof(data)) return STATUS_SUCCESS;
++    if ((status = access_attr( volume, attr, 0, data, sizeof(data), DISK_READ ))) return status;
+     if (get_u32( data + 0x08 ) != WOF_CURRENT_VERSION || get_u32( data + 0x0c ) != WOF_PROVIDER_FILE ||
+         get_u32( data + 0x10 ) != FILE_PROVIDER_CURRENT_VERSION || get_u32( data + 0x14 ) > FILE_PROVIDER_COMPRESSION_XPRESS16K ||
+         !packed || (packed->flags & (FLAG_COMPRESSED | FLAG_ENCRYPTED)) || info->alloc_size)
+     {
+         WARN( "file %s has unknown contents\n", wine_dbgstr_longlong( file->number ));
+-        return;
++        return STATUS_SUCCESS;
+     }
+     file->packed_algorithm = get_u32( data + 0x14 );
+     info->valid_size = info->size;
+     info->alloc_size = get_alloc_size( volume, packed );
+     hide_packing( info );
++    return STATUS_SUCCESS;
+ }
+ 
+ static ULONG get_chunk_size( const struct ntfs_file *file )
+@@ -2875,13 +2935,13 @@ static NTSTATUS read_chunk( struct volume *volume, struct ntfs_file *file, ULONG
+         ULONG len = 2 * entry_size - skip;
+ 
+         if (number == count - 1) len -= entry_size;
+-        if ((status = access_attr( volume, attr, number ? (number - 1) * entry_size : 0, entries + skip, len, FALSE ))) return status;
++        if ((status = access_attr( volume, attr, number ? (number - 1) * entry_size : 0, entries + skip, len, DISK_READ ))) return status;
+         if (number) start = entry_size == 8 ? get_u64( entries ) : get_u32( entries );
+         if (number < count - 1) end = entry_size == 8 ? get_u64( entries + 8 ) : get_u32( entries + 4 );
+     }
+     if (start >= end || end > attr->size - table || end - start > size) return STATUS_FILE_CORRUPT_ERROR;
+-    if (end - start == size) return access_attr( volume, attr, table + start, buffer, size, FALSE );
+-    if ((status = access_attr( volume, attr, table + start, temp, end - start, FALSE ))) return status;
++    if (end - start == size) return access_attr( volume, attr, table + start, buffer, size, DISK_READ );
++    if ((status = access_attr( volume, attr, table + start, temp, end - start, DISK_READ ))) return status;
+     return wof_decompress( workspace, file->packed_algorithm, temp, end - start, buffer, size );
+ }
+ 
+@@ -2965,7 +3025,12 @@ static NTSTATUS ntfs_open( struct node *node )
+     {
+         BYTE tag[4];
+ 
+-        if (!access_attr( volume, attr, 0, tag, sizeof(tag), FALSE )) info->reparse_tag = get_u32( tag );
++        if ((status = access_attr( volume, attr, 0, tag, sizeof(tag), DISK_READ )))
++        {
++            free_file( file );
++            return status;
++        }
++        info->reparse_tag = get_u32( tag );
+         info->attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+     }
+     if ((attr = find_attr( file, ATTR_EA_INFO, NULL )) && attr->resident && attr->size >= 8) info->ea_size = get_u16( attr->data );
+@@ -2983,7 +3048,11 @@ static NTSTATUS ntfs_open( struct node *node )
+         info->size       = attr->size;
+         info->valid_size = attr->valid;
+         info->alloc_size = get_alloc_size( volume, attr );
+-        if (info->reparse_tag == IO_REPARSE_TAG_WOF) open_packed_file( volume, file, info );
++        if (info->reparse_tag == IO_REPARSE_TAG_WOF && (status = open_packed_file( volume, file, info )))
++        {
++            free_file( file );
++            return status;
++        }
+     }
+     node->priv = file;
+     return STATUS_SUCCESS;
+@@ -2996,7 +3065,8 @@ static void ntfs_close( struct node *node )
+ 
+     if (!file) return;
+     /* that only happens if something has failed */
+-    if ((file->changed || file->moved) && !node->deleted && volume->mounted && !volume->read_only) ntfs_update( node );
++    if ((file->changed || file->moved) && !node->deleted && volume->mounted && !volume->read_only && ntfs_update( node ))
++        volume->inconsistent = TRUE;
+     free_file( file );
+     node->priv = NULL;
+ }
+@@ -3011,7 +3081,7 @@ static NTSTATUS ntfs_read( struct node *node, ULONGLONG pos, void *buffer, ULONG
+     if (node->info.packed) return read_packed( node, pos, buffer, size );
+     if (!attr->resident && (attr->flags & FLAG_COMPRESSED) && attr->unit)
+         return read_compressed( node->volume, attr, pos, buffer, size );
+-    return access_attr( node->volume, attr, pos, buffer, size, FALSE );
++    return access_attr( node->volume, attr, pos, buffer, size, DISK_READ );
+ }
+ 
+ static NTSTATUS write_data( struct node *node, ULONGLONG pos, const void *buffer, ULONG size )
+@@ -3023,7 +3093,7 @@ static NTSTATUS write_data( struct node *node, ULONGLONG pos, const void *buffer
+     if (!attr) return STATUS_FILE_CORRUPT_ERROR;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+     if (pos > attr->size || size > attr->size - pos) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     if ((status = unpack_file( node, TRUE ))) return status;
+     if (has_holes( attr ))
+     {
+@@ -3032,7 +3102,7 @@ static NTSTATUS write_data( struct node *node, ULONGLONG pos, const void *buffer
+         node->info.alloc_size = get_alloc_size( volume, attr );
+         if (status) return status;
+     }
+-    return access_attr( volume, attr, pos, (void *)buffer, size, TRUE );
++    return access_attr( volume, attr, pos, (void *)buffer, size, DISK_WRITE );
+ }
+ 
+ static NTSTATUS ntfs_write( struct node *node, ULONGLONG pos, const void *buffer, ULONG size )
+@@ -3070,7 +3140,7 @@ static NTSTATUS clear_range( struct volume *volume, struct attr *attr, ULONGLONG
+         if (run->cluster != NO_CLUSTER)
+         {
+             count = min( count, buffer_size );
+-            status = access_runs( volume, &attr->runs, 0, start, zero, count, TRUE );
++            status = access_runs( volume, &attr->runs, 0, start, zero, count, DISK_WRITE );
+         }
+         start += count;
+     }
+@@ -3085,7 +3155,7 @@ static NTSTATUS set_data_size( struct node *node, ULONGLONG size )
+     ULONGLONG old, valid = node->info.valid_size;
+     NTSTATUS status;
+ 
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     if (!attr && (status = new_resident_attr( volume->priv, node->priv, ATTR_DATA, NULL, NULL, 0, &attr ))) return status;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+     if ((status = unpack_file( node, size > 0 ))) return status;
+@@ -3097,6 +3167,7 @@ static NTSTATUS set_data_size( struct node *node, ULONGLONG size )
+         ULONGLONG end = (old + volume->cluster_size - 1) / volume->cluster_size * volume->cluster_size;
+ 
+         if (!(status = clear_range( volume, attr, valid, end ))) node->info.valid_size = size;
++        else set_attr_size( volume, node->priv, attr, old );
+     }
+     node->info.alloc_size = get_alloc_size( volume, attr );
+     return status;
+@@ -3124,7 +3195,7 @@ static NTSTATUS set_sparse( struct node *node, BOOL sparse )
+     if ((status = unpack_file( node, TRUE ))) return status;
+     if (!!(attr->flags & FLAG_SPARSE) == sparse) return STATUS_SUCCESS;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     if (sparse)
+     {
+         if (attr->resident && (status = make_nonresident( volume, attr ))) return status;
+@@ -3168,7 +3239,7 @@ static NTSTATUS clear_data( struct node *node, ULONGLONG start, ULONGLONG end )
+ 
+     if (!attr || end > attr->size) return STATUS_FILE_CORRUPT_ERROR;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     if ((status = unpack_file( node, TRUE ))) return status;
+     if (!has_holes( attr )) return clear_range( volume, attr, start, end );
+     if (attr->flags & FLAG_COMPRESSED)
+@@ -3268,7 +3339,7 @@ static NTSTATUS update_entry( struct volume *volume, struct attr *attr, ULONGLON
+         {
+             memcpy( entry + 0x18, attr->data + 0x08, 0x38 );
+             status = write_node( volume, dir, path.nodes[path.depth - 1] );
+-            if (!status && path.depth == 1) status = store_directory( volume, dir );
++            if (!status && path.depth == 1) store_directory( volume, dir );
+         }
+     }
+     free_path( &path );
+@@ -3289,6 +3360,7 @@ static void set_standard_info( struct ntfs_file *file, const struct file_info *i
+     put_u32( attr->data + 0x20, (get_u32( attr->data + 0x20 ) & ~mask) | (get_disk_attributes( info ) & mask) );
+ }
+ 
++/* Whoever has made a change that can't fail any more ignores the result, what is missing is stored later. */
+ static NTSTATUS ntfs_update( struct node *node )
+ {
+     struct volume *volume = node->volume;
+@@ -3298,7 +3370,7 @@ static NTSTATUS ntfs_update( struct node *node )
+     NTSTATUS status, err;
+ 
+     if (node->is_stream) node = node->parent;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     LIST_FOR_EACH_ENTRY( stream, &node->streams, struct node, entry )
+         if (!stream->deleted && (attr = get_data( stream )))
+             attr->valid = attr->resident ? attr->size : min( stream->info.valid_size, attr->size );
+@@ -3320,6 +3392,7 @@ static NTSTATUS ntfs_update( struct node *node )
+ 
+     LIST_FOR_EACH_ENTRY( attr, &file->attrs, struct attr, entry )
+         if (is_name_attr( attr ) && (err = update_entry( volume, attr, get_ref( file )))) status = err;
++    if (status) file->moved = TRUE;  /* it is tried again later */
+     return status;
+ }
+ 
+@@ -3378,26 +3451,48 @@ static BOOL is_view( struct volume *volume, struct ntfs_file *file, const struct
+            get_u32( attr->data + 8 ) == ntfs->index_size;
+ }
+ 
+-/* One of the files that have an index of something on the volume.  They don't have to exist. */
+-static struct ntfs_file *get_view( struct volume *volume, const WCHAR *name, const struct index_type *type, struct ntfs_file **cache )
++/* One of the files that have an index of something on the volume.  STATUS_VOLUME_NOT_UPGRADED if there is none. */
++static NTSTATUS get_view( struct volume *volume, const WCHAR *name, const struct index_type *type, struct ntfs_file **cache )
+ {
+     struct ntfs_file *dir, *file;
+     struct path path;
+     NTSTATUS status;
+-    ULONGLONG ref = 0;
++    ULONGLONG ref;
+ 
+-    if (*cache) return *cache;
+-    if (load_file( volume, NUMBER_EXTEND, &dir )) return NULL;
+-    if ((dir->flags & RECORD_DIRECTORY) && !find_path( volume, dir, name, wcslen( name ), FALSE, &path ))
+-        ref = get_u64( path_entry( &path ));
+-    free_path( &path );
++    if (*cache) return STATUS_SUCCESS;
++    if ((status = load_file( volume, NUMBER_EXTEND, &dir ))) return status;
++    if (!(dir->flags & RECORD_DIRECTORY)) status = STATUS_OBJECT_NAME_NOT_FOUND;
++    else
++    {
++        if (!(status = find_path( volume, dir, name, wcslen( name ), FALSE, &path ))) ref = get_u64( path_entry( &path ));
++        free_path( &path );
++    }
+     free_file( dir );
+-    if (!ref || (status = load_file( volume, ref, &file ))) return NULL;
++    if (status) return status == STATUS_OBJECT_NAME_NOT_FOUND ? STATUS_VOLUME_NOT_UPGRADED : status;
++    if ((status = load_file( volume, ref, &file ))) return status;
+     file->index = type;
+-    if (is_view( volume, file, type )) return *cache = file;
++    if (is_view( volume, file, type ))
++    {
++        *cache = file;
++        return STATUS_SUCCESS;
++    }
+     WARN( "unexpected index in %s\n", debugstr_w( name ));
+     free_file( file );
+-    return NULL;
++    return STATUS_VOLUME_NOT_UPGRADED;
++}
++
++static NTSTATUS get_reparse_points( struct volume *volume )
++{
++    struct ntfs_volume *ntfs = volume->priv;
++
++    return get_view( volume, L"$Reparse", &reparse_index, &ntfs->reparse_file );
++}
++
++static NTSTATUS get_objects( struct volume *volume )
++{
++    struct ntfs_volume *ntfs = volume->priv;
++
++    return get_view( volume, L"$ObjId", &object_index, &ntfs->object_file );
+ }
+ 
+ static ULONG make_reparse_key( BYTE *key, ULONG tag, const struct ntfs_file *file )
+@@ -3407,33 +3502,43 @@ static ULONG make_reparse_key( BYTE *key, ULONG tag, const struct ntfs_file *fil
+     return 12;
+ }
+ 
+-/* forget what other files know about one that is removed */
+-static void remove_view_keys( struct volume *volume, struct ntfs_file *file )
++/* Forget what other files know about one that is removed.  Before that, look for it, so there are no errors then. */
++static NTSTATUS access_view_keys( struct volume *volume, struct ntfs_file *file, BOOL remove )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
++    static const ULONG types[] = { ATTR_REPARSE, ATTR_OBJECT_ID };
++    NTSTATUS status, ret = STATUS_SUCCESS;
+     struct ntfs_file *view;
++    struct path path;
+     struct attr *attr;
+-    NTSTATUS status = STATUS_SUCCESS;
+     BYTE key[16];
++    ULONG i, len;
+ 
+-    if ((attr = find_attr( file, ATTR_REPARSE, NULL )) && attr->size >= 8 && !access_attr( volume, attr, 0, key, 4, FALSE ) &&
+-        (view = get_view( volume, L"$Reparse", &reparse_index, &ntfs->reparse_file )))
+-        status = remove_key( volume, view, key, make_reparse_key( key, get_u32( key ), file ));
+-    if (status) WARN( "failed to remove a reparse point: %#lx\n", status );
+-    status = STATUS_SUCCESS;
+-    if ((attr = find_attr( file, ATTR_OBJECT_ID, NULL )) && attr->size >= 16 && !access_attr( volume, attr, 0, key, 16, FALSE ) &&
+-        (view = get_view( volume, L"$ObjId", &object_index, &ntfs->object_file )))
+-        status = remove_key( volume, view, key, 16 );
+-    if (status) WARN( "failed to remove an object id: %#lx\n", status );
++    for (i = 0; i < ARRAY_SIZE(types); i++)
++    {
++        len = types[i] == ATTR_REPARSE ? 4 : 16;
++        if (!(attr = find_attr( file, types[i], NULL )) || attr->size < len) continue;
++        if (!(status = access_attr( volume, attr, 0, key, len, DISK_READ )) &&
++            !(status = types[i] == ATTR_REPARSE ? get_reparse_points( volume ) : get_objects( volume )))
++        {
++            view = types[i] == ATTR_REPARSE ? ntfs->reparse_file : ntfs->object_file;
++            if (types[i] == ATTR_REPARSE) len = make_reparse_key( key, get_u32( key ), file );
++            if (remove) status = remove_key( volume, view, key, len );
++            else
++            {
++                status = find_path( volume, view, key, len, TRUE, &path );
++                free_path( &path );
++            }
++        }
++        if (status && status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_VOLUME_NOT_UPGRADED) ret = status;
++    }
++    return ret;
+ }
+ 
+-static NTSTATUS free_exts( struct volume *volume, struct ntfs_file *file )
++static void free_records( struct volume *volume, struct ntfs_file *file )
+ {
+-    NTSTATUS status = STATUS_SUCCESS, err;
+-
+-    while (file->ext_count)
+-        if ((err = free_record( volume, ref_number( file->exts[--file->ext_count] )))) status = err;
+-    return status;
++    while (file->ext_count) free_record( volume, file->exts[--file->ext_count] );
++    free_record( volume, get_ref( file ));
+ }
+ 
+ static NTSTATUS create_file( struct node *dir, const UNICODE_STRING *name, ULONG attributes, struct file_info *info )
+@@ -3450,7 +3555,7 @@ static NTSTATUS create_file( struct node *dir, const UNICODE_STRING *name, ULONG
+     ULONG len;
+ 
+     if ((status = check_new_name( dir, name, 0 ))) return status;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+ 
+     KeQuerySystemTime( &now );
+     memset( info, 0, sizeof(*info) );
+@@ -3500,11 +3605,7 @@ static NTSTATUS create_file( struct node *dir, const UNICODE_STRING *name, ULONG
+     status = insert_key( volume, dir->priv, ref, key, len );
+ 
+ failed:
+-    if (status)
+-    {
+-        free_exts( volume, file );
+-        free_record( volume, file->number );
+-    }
++    if (status) free_records( volume, file );
+ done:
+     mem_free( key );
+     free_file( file );
+@@ -3531,16 +3632,19 @@ static NTSTATUS remove_link( struct volume *volume, struct ntfs_file *file, stru
+     if (!attr) return STATUS_FILE_CORRUPT_ERROR;
+     touch_directory( dir );
+     if (attr->data[0x41] == NAME_WIN32) other = find_other_name( file, dir->info.id, NAME_DOS );
++    if (other)
++    {
++        /* this comes first, as the other one can do without it */
++        status = remove_key( volume, dir->priv, key_name( other->data ), key_name_len( other->data ));
++        if (status && status != STATUS_OBJECT_NAME_NOT_FOUND) return status;
++        list_remove( &other->entry );
++        free_attr( other );
++        file->changed = TRUE;
++    }
+     if ((status = remove_key( volume, dir->priv, name, len ))) return status;
+     list_remove( &attr->entry );
+     free_attr( attr );
+     file->changed = TRUE;
+-    if (!other) return STATUS_SUCCESS;
+-    status = remove_key( volume, dir->priv, key_name( other->data ), key_name_len( other->data ));
+-    if (status == STATUS_OBJECT_NAME_NOT_FOUND) status = STATUS_SUCCESS;
+-    if (status) return status;
+-    list_remove( &other->entry );
+-    free_attr( other );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -3548,10 +3652,11 @@ static NTSTATUS ntfs_remove( struct node *node )
+ {
+     struct volume *volume = node->volume;
+     struct ntfs_file *file = node->priv;
+-    NTSTATUS status, err;
+     struct attr *attr;
++    NTSTATUS status;
+ 
+-    if ((status = set_volume_mark( volume ))) return status;
++    if (count_links( file ) == 1 && (status = access_view_keys( volume, file, FALSE ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     status = remove_link( volume, file, node->parent, node->info.name, node->info.name_len );
+     if (status == STATUS_DISK_FULL && count_links( file ) == 1 && (attr = get_data( node )) && !attr->resident)
+     {
+@@ -3561,19 +3666,22 @@ static NTSTATUS ntfs_remove( struct node *node )
+         status = remove_link( volume, file, node->parent, node->info.name, node->info.name_len );
+     }
+     if (status) return status;
+-    if ((node->info.links = count_links( file ))) return ntfs_update( node );
++    /* the name is gone, whatever happens now */
++    if ((node->info.links = count_links( file )))
++    {
++        ntfs_update( node );
++        return STATUS_SUCCESS;
++    }
+ 
+-    remove_view_keys( volume, file );
++    if (access_view_keys( volume, file, TRUE )) volume->inconsistent = TRUE;
+     LIST_FOR_EACH_ENTRY( attr, &file->attrs, struct attr, entry )
+     {
+-        if (!attr->resident && (err = free_run_list( volume, &attr->runs, 0 ))) status = err;
++        if (!attr->resident) free_run_list( volume, &attr->runs, 0 );
+         attr->size = attr->valid = 0;
+     }
+-    if (file->list && !file->list->resident && (err = free_run_list( volume, &file->list->runs, 0 ))) status = err;
+-    if ((err = free_exts( volume, file ))) status = err;
+-    if ((err = free_record( volume, file->number ))) status = err;
++    if (file->list && !file->list->resident) free_run_list( volume, &file->list->runs, 0 );
++    free_records( volume, file );
+     node->info.size = node->info.valid_size = node->info.alloc_size = 0;
+-    if (status) WARN( "failed to free everything: %#lx\n", status );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -3584,12 +3692,12 @@ static NTSTATUS ntfs_link( struct node *node, struct node *dir, const UNICODE_ST
+     struct ntfs_file *file = node->priv;
+     ULONG len = name->Length / sizeof(WCHAR), size;
+     struct attr *attr;
+-    NTSTATUS status, err;
++    NTSTATUS status;
+     BYTE *key;
+ 
+     if (count_links( file ) >= MAX_LINKS) return STATUS_TOO_MANY_LINKS;
+     if ((status = check_new_name( dir, name, 0 ))) return status;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     if (!(key = mem_alloc( MAX_ENTRY_SIZE ))) return STATUS_INSUFFICIENT_RESOURCES;
+     size = make_key( key, dir->info.id, &node->info, name->Buffer, len );
+     if (!(status = new_resident_attr( ntfs, file, ATTR_FILE_NAME, NULL, key, size, &attr )))
+@@ -3608,7 +3716,7 @@ static NTSTATUS ntfs_link( struct node *node, struct node *dir, const UNICODE_ST
+             free_attr( attr );
+         }
+         node->info.links = count_links( file );
+-        if ((err = ntfs_update( node )) && !status) status = err;
++        ntfs_update( node );
+     }
+     mem_free( key );
+     return status;
+@@ -3621,13 +3729,13 @@ static NTSTATUS ntfs_rename( struct node *node, struct node *dir, const UNICODE_
+     struct ntfs_volume *ntfs = volume->priv;
+     ULONG len = name->Length / sizeof(WCHAR), size;
+     struct attr *attr;
+-    NTSTATUS status, err;
++    NTSTATUS status;
+     BYTE *key;
+ 
+     if (dir == node->parent && len == node->info.name_len && !memcmp( name->Buffer, node->info.name, name->Length ))
+         return STATUS_SUCCESS;
+     if ((status = check_new_name( dir, name, node->info.id ))) return status;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     if (!(key = mem_alloc( MAX_ENTRY_SIZE ))) return STATUS_INSUFFICIENT_RESOURCES;
+     size = make_key( key, dir->info.id, &node->info, name->Buffer, len );
+     /* the new name may be the old short one */
+@@ -3646,20 +3754,15 @@ static NTSTATUS ntfs_rename( struct node *node, struct node *dir, const UNICODE_
+         if (!status)
+         {
+             status = remove_link( volume, file, node->parent, node->info.name, node->info.name_len );
+-            if (status && find_name_attr( file, node->parent->info.id, node->info.name, node->info.name_len ))
+-                remove_key( volume, dir->priv, name->Buffer, len );
+-            else
+-            {
+-                attr = NULL;
+-                node->info.short_len = 0;
+-            }
++            if (!status) node->info.short_len = 0;
++            else if (remove_key( volume, dir->priv, name->Buffer, len )) volume->inconsistent = TRUE;
+         }
+-        if (status && attr)
++        if (status)
+         {
+             list_remove( &attr->entry );
+             free_attr( attr );
+         }
+-        if ((err = ntfs_update( node )) && !status) status = err;
++        ntfs_update( node );
+     }
+     mem_free( key );
+     return status;
+@@ -3676,7 +3779,7 @@ static NTSTATUS ntfs_get_reparse( struct node *node, void *data, ULONG *size )
+     if (!attr || node->info.packed) return STATUS_NOT_A_REPARSE_POINT;
+     if (attr->size < 8 || attr->size > *size) return STATUS_IO_REPARSE_DATA_INVALID;
+     *size = attr->size;
+-    return access_attr( node->volume, attr, 0, data, attr->size, FALSE );
++    return access_attr( node->volume, attr, 0, data, attr->size, DISK_READ );
+ }
+ 
+ /* give a file other attributes without a name; the old ones stay if that fails */
+@@ -3693,7 +3796,7 @@ static NTSTATUS replace_attrs( struct volume *volume, struct ntfs_file *file, co
+         if (!contents[i].size) continue;
+         if ((status = new_resident_attr( ntfs, file, contents[i].type, NULL, NULL, 0, &attrs[i] ))) break;
+         if (!(status = set_attr_size( volume, file, attrs[i], contents[i].size )) &&
+-            !(status = access_attr( volume, attrs[i], 0, (void *)contents[i].data, contents[i].size, TRUE )))
++            !(status = access_attr( volume, attrs[i], 0, (void *)contents[i].data, contents[i].size, DISK_STORE )))
+             attrs[i]->valid = contents[i].size;
+     }
+     if (!status) status = store_file( volume, file );
+@@ -3729,8 +3832,9 @@ static NTSTATUS set_reparse( struct node *node, const void *data, ULONG size )
+     BYTE key[12];
+ 
+     if (!size && !old) return STATUS_NOT_A_REPARSE_POINT;
+-    if ((status = set_volume_mark( volume ))) return status;
+-    view = get_view( volume, L"$Reparse", &reparse_index, &ntfs->reparse_file );
++    if ((status = mark_volume( volume ))) return status;
++    if ((status = get_reparse_points( volume )) && status != STATUS_VOLUME_NOT_UPGRADED) return status;
++    view = ntfs->reparse_file;
+     if (view && size && !old)
+     {
+         status = insert_view_key( volume, view, key, make_reparse_key( key, get_u32( data ), file ), NULL, 0 );
+@@ -3744,8 +3848,8 @@ static NTSTATUS set_reparse( struct node *node, const void *data, ULONG size )
+     if ((status = replace_attrs( volume, file, &contents, 1 )))
+     {
+         ntfs->keep_reserve = FALSE;
+-        if (view && size && !old) remove_key( volume, view, key, sizeof(key) );
+-        else if (view && !size) insert_view_key( volume, view, key, sizeof(key), NULL, 0 );
++        if ((view && size && !old && remove_key( volume, view, key, sizeof(key) )) ||
++            (view && !size && insert_view_key( volume, view, key, sizeof(key), NULL, 0 ))) volume->inconsistent = TRUE;
+         return status;
+     }
+     if (size)
+@@ -3759,7 +3863,8 @@ static NTSTATUS set_reparse( struct node *node, const void *data, ULONG size )
+         node->info.attributes &= ~FILE_ATTRIBUTE_REPARSE_POINT;
+     }
+     ntfs->keep_reserve = FALSE;
+-    return ntfs_update( node );
++    ntfs_update( node );
++    return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS ntfs_set_reparse( struct node *node, const void *data, ULONG size )
+@@ -3787,7 +3892,7 @@ static NTSTATUS get_external_backing( struct node *node, void *out, ULONG *size
+     if (max < len) return STATUS_BUFFER_TOO_SMALL;
+     if (attr->size < 8 + len) len = sizeof(WOF_EXTERNAL_INFO) + sizeof(FILE_PROVIDER_EXTERNAL_INFO_V0);
+     *size = len;
+-    return access_attr( node->volume, attr, 8, out, len, FALSE );
++    return access_attr( node->volume, attr, 8, out, len, DISK_READ );
+ }
+ 
+ /* Make a normal file of a packed one, with or without its contents.  It stays as it is if that isn't possible. */
+@@ -3808,7 +3913,7 @@ static NTSTATUS unpack_file( struct node *node, BOOL keep )
+     attr = get_data( node );
+     packed = get_packed_data( file );
+     TRACE( "file %s, %s bytes\n", wine_dbgstr_longlong( file->number ), wine_dbgstr_longlong( attr->size ));
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     old = attr->size;
+     valid = attr->valid;
+     unit = attr->unit;
+@@ -3825,7 +3930,7 @@ static NTSTATUS unpack_file( struct node *node, BOOL keep )
+             {
+                 len = min( buffer_size, size - pos );
+                 if (!(status = read_packed( node, pos, buffer, len )))
+-                    status = access_runs( volume, &new, 0, pos, buffer, len, TRUE );
++                    status = access_runs( volume, &new, 0, pos, buffer, len, DISK_WRITE );
+             }
+             if (!status) status = exchange_runs( volume, file, attr, 0, count, &new );
+             else
+@@ -3938,7 +4043,7 @@ static NTSTATUS ntfs_create_stream( struct node *node, const UNICODE_STRING *nam
+     struct attr *attr;
+     NTSTATUS status;
+ 
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     if ((status = new_named_attr( ntfs, file, ATTR_DATA, name->Buffer, name->Length / sizeof(WCHAR), NULL, 0, &attr )))
+         return status;
+     ntfs->keep_reserve = TRUE;
+@@ -3963,7 +4068,7 @@ static NTSTATUS ntfs_remove_stream( struct node *stream )
+     NTSTATUS status;
+ 
+     if (!attr) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     list_remove( &attr->entry );
+     if ((status = store_file( volume, file )))
+     {
+@@ -3986,7 +4091,7 @@ static NTSTATUS ntfs_rename_stream( struct node *stream, const UNICODE_STRING *n
+     NTSTATUS status;
+ 
+     if (!attr) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     if (!(other = alloc_attr( ATTR_DATA, name->Buffer, name->Length / sizeof(WCHAR) ))) return STATUS_INSUFFICIENT_RESOURCES;
+     other->flags    = attr->flags;
+     other->unit     = attr->unit;
+@@ -4065,36 +4170,33 @@ static NTSTATUS ntfs_next_link( struct volume *volume, ULONGLONG id, ULONG *pos,
+ /* what the index of object ids knows about one: the number of the file, and the ids that it had when it was new */
+ #define OBJECT_DATA_SIZE 0x38
+ 
+-static struct ntfs_file *get_objects( struct volume *volume )
+-{
+-    struct ntfs_volume *ntfs = volume->priv;
+-
+-    return get_view( volume, L"$ObjId", &object_index, &ntfs->object_file );
+-}
+-
+ static NTSTATUS ntfs_find_object( struct volume *volume, const BYTE *object_id, ULONGLONG *id )
+ {
+-    struct ntfs_file *view = get_objects( volume );
++    struct ntfs_volume *ntfs = volume->priv;
+     BYTE data[OBJECT_DATA_SIZE];
+     NTSTATUS status;
+ 
+-    if (!view) return STATUS_INVALID_PARAMETER;
+-    if (!(status = access_view_data( volume, view, object_id, 16, data, sizeof(data), FALSE ))) *id = get_u64( data );
++    if ((status = get_objects( volume ))) return status == STATUS_VOLUME_NOT_UPGRADED ? STATUS_INVALID_PARAMETER : status;
++    if (!(status = access_view_data( volume, ntfs->object_file, object_id, 16, data, sizeof(data), FALSE )))
++        *id = get_u64( data );
+     return status;
+ }
+ 
+ static NTSTATUS get_object_id( struct volume *volume, struct ntfs_file *file, FILE_OBJECTID_BUFFER *id )
+ {
+     struct attr *attr = find_attr( file, ATTR_OBJECT_ID, NULL );
+-    struct ntfs_file *view = get_objects( volume );
++    struct ntfs_volume *ntfs = volume->priv;
+     BYTE data[OBJECT_DATA_SIZE];
++    NTSTATUS status;
+ 
+     memset( id, 0, sizeof(*id) );
+     if (!attr || !attr->resident || attr->size < sizeof(id->ObjectId)) return STATUS_OBJECTID_NOT_FOUND;
+     memcpy( id, attr->data, min( attr->size, sizeof(*id) ));
+-    if (view && !access_view_data( volume, view, id->ObjectId, sizeof(id->ObjectId), data, sizeof(data), FALSE ))
+-        memcpy( id->ExtendedInfo, data + 8, sizeof(id->ExtendedInfo) );
+-    return STATUS_SUCCESS;
++    if (!(status = get_objects( volume )))
++        status = access_view_data( volume, ntfs->object_file, id->ObjectId, sizeof(id->ObjectId),
++                                   data, sizeof(data), FALSE );
++    if (!status) memcpy( id->ExtendedInfo, data + 8, sizeof(id->ExtendedInfo) );
++    return status == STATUS_VOLUME_NOT_UPGRADED || status == STATUS_OBJECT_NAME_NOT_FOUND ? STATUS_SUCCESS : status;
+ }
+ 
+ static NTSTATUS ntfs_get_volume_id( struct volume *volume, FILE_OBJECTID_BUFFER *id )
+@@ -4110,16 +4212,17 @@ static NTSTATUS set_object_id( struct node *node, const FILE_OBJECTID_BUFFER *id
+ {
+     struct contents contents = { ATTR_OBJECT_ID, id ? id->ObjectId : NULL, id ? sizeof(id->ObjectId) : 0 };
+     struct volume *volume = node->volume;
+-    struct ntfs_file *file = node->priv, *view = get_objects( volume );
+     struct ntfs_volume *ntfs = volume->priv;
++    struct ntfs_file *file = node->priv, *view;
+     BYTE data[OBJECT_DATA_SIZE];
+     FILE_OBJECTID_BUFFER old;
+     LARGE_INTEGER now;
+     NTSTATUS status;
+ 
+-    if (!view) return STATUS_VOLUME_NOT_UPGRADED;
++    if ((status = get_objects( volume ))) return status;
++    view = ntfs->object_file;
+     if (!id && (status = get_object_id( volume, file, &old ))) return status;
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     put_u64( data, get_ref( file ));
+     if (id)
+     {
+@@ -4137,14 +4240,16 @@ static NTSTATUS set_object_id( struct node *node, const FILE_OBJECTID_BUFFER *id
+     if (!status && (status = replace_attrs( volume, file, &contents, 1 )))
+     {
+         ntfs->keep_reserve = FALSE;
+-        if (id) remove_key( volume, view, id->ObjectId, sizeof(id->ObjectId) );
+-        else insert_view_key( volume, view, old.ObjectId, sizeof(old.ObjectId), data, sizeof(data) );
++        if (id ? remove_key( volume, view, id->ObjectId, sizeof(id->ObjectId) )
++               : insert_view_key( volume, view, old.ObjectId, sizeof(old.ObjectId), data, sizeof(data) ))
++            volume->inconsistent = TRUE;
+     }
+     ntfs->keep_reserve = FALSE;
+     if (status) return status;
+     KeQuerySystemTime( &now );
+     node->info.change_time = now.QuadPart;
+-    return ntfs_update( node );
++    ntfs_update( node );
++    return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS create_object_id( struct node *node, FILE_OBJECTID_BUFFER *id )
+@@ -4201,6 +4306,7 @@ static NTSTATUS get_volume_data( struct volume *volume, void *buffer, ULONG *siz
+ static NTSTATUS ntfs_control( struct node *node, ULONG code, const void *in, ULONG in_size, void *out, ULONG *out_size )
+ {
+     struct volume *volume = node->volume;
++    struct ntfs_volume *ntfs = volume->priv;
+     BYTE data[OBJECT_DATA_SIZE];
+     ULONG size = *out_size;
+     FILE_OBJECTID_BUFFER id;
+@@ -4217,7 +4323,7 @@ static NTSTATUS ntfs_control( struct node *node, ULONG code, const void *in, ULO
+         return STATUS_MEDIA_WRITE_PROTECTED;
+     if (code == FSCTL_DELETE_EXTERNAL_BACKING)
+         return node->info.packed ? unpack_file( node, TRUE ) : STATUS_OBJECT_NOT_EXTERNALLY_BACKED;
+-    if (!get_objects( volume )) return STATUS_VOLUME_NOT_UPGRADED;
++    if ((status = get_objects( volume ))) return status;
+ 
+     switch (code)
+     {
+@@ -4236,14 +4342,15 @@ static NTSTATUS ntfs_control( struct node *node, ULONG code, const void *in, ULO
+ 
+     case FSCTL_SET_OBJECT_ID_EXTENDED:
+         if ((status = get_object_id( volume, node->priv, &id ))) return status;
+-        if ((status = set_volume_mark( volume ))) return status;
++        if ((status = mark_volume( volume ))) return status;
+         put_u64( data, get_ref( node->priv ));
+         memcpy( data + 8, in, sizeof(id.ExtendedInfo) );
+-        if ((status = access_view_data( volume, get_objects( volume ), id.ObjectId, sizeof(id.ObjectId),
++        if ((status = access_view_data( volume, ntfs->object_file, id.ObjectId, sizeof(id.ObjectId),
+                                         data, sizeof(data), TRUE ))) return status;
+         KeQuerySystemTime( &now );
+         node->info.change_time = now.QuadPart;
+-        return ntfs_update( node );
++        ntfs_update( node );
++        return STATUS_SUCCESS;
+ 
+     case FSCTL_DELETE_OBJECT_ID:
+         status = set_object_id( node, NULL );
+@@ -4266,24 +4373,30 @@ static NTSTATUS ntfs_control( struct node *node, ULONG code, const void *in, ULO
+ #define MAX_SECURITY_SIZE    0x10000
+ #define FIRST_SECURITY_ID    0x100
+ 
+-static struct ntfs_file *get_secure( struct volume *volume )
++static NTSTATUS get_secure( struct volume *volume )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+     struct ntfs_file *file;
+     struct attr *attr;
++    NTSTATUS status;
+ 
+-    if (ntfs->secure_file || ntfs->no_secure) return ntfs->secure_file;
+-    if (!load_file( volume, NUMBER_SECURE, &file ))
++    if (ntfs->secure_file) return STATUS_SUCCESS;
++    if (ntfs->no_secure) return STATUS_VOLUME_NOT_UPGRADED;
++    if (!(status = load_file( volume, NUMBER_SECURE, &file )))
+     {
+         attr = find_attr( file, ATTR_DATA, L"$SDS" );
+         if (is_view( volume, file, &hash_index ) && is_view( volume, file, &id_index ) && attr && !attr->resident &&
+             attr->size > SECURITY_BLOCK && !(attr->flags & (FLAG_COMPRESSED | FLAG_ENCRYPTED)))
+-            return ntfs->secure_file = file;
++        {
++            ntfs->secure_file = file;
++            return STATUS_SUCCESS;
++        }
+         free_file( file );
+     }
++    else if (status != STATUS_FILE_CORRUPT_ERROR) return status;
+     WARN( "$Secure can't be used\n" );
+     ntfs->no_secure = TRUE;
+-    return NULL;
++    return STATUS_VOLUME_NOT_UPGRADED;
+ }
+ 
+ /* read the descriptor that an entry of an index leads to */
+@@ -4292,6 +4405,7 @@ static NTSTATUS read_security( struct volume *volume, struct ntfs_file *view, co
+     struct attr *attr = find_attr( view, ATTR_DATA, L"$SDS" );
+     ULONGLONG pos = get_u64( entry + 0x08 );
+     ULONG len = get_u32( entry + 0x10 ), i;
++    NTSTATUS status = STATUS_FILE_CORRUPT_ERROR, err;
+     BYTE *buffer;
+ 
+     if (len <= SECURITY_ENTRY_SIZE || len > SECURITY_ENTRY_SIZE + MAX_SECURITY_SIZE) return STATUS_FILE_CORRUPT_ERROR;
+@@ -4299,15 +4413,15 @@ static NTSTATUS read_security( struct volume *volume, struct ntfs_file *view, co
+     for (i = 0; i < 2; i++, pos += SECURITY_BLOCK)
+     {
+         if (pos > attr->size || len > attr->size - pos) break;
+-        if (access_attr( volume, attr, pos, buffer, len, FALSE )) continue;
+-        if (memcmp( buffer, entry, SECURITY_ENTRY_SIZE )) continue;
++        if ((err = access_attr( volume, attr, pos, buffer, len, DISK_READ ))) status = err;
++        if (err || memcmp( buffer, entry, SECURITY_ENTRY_SIZE )) continue;
+         *size = len - SECURITY_ENTRY_SIZE;
+         memmove( buffer, buffer + SECURITY_ENTRY_SIZE, *size );
+         *data = buffer;
+         return STATUS_SUCCESS;
+     }
+     mem_free( buffer );
+-    return STATUS_FILE_CORRUPT_ERROR;
++    return status;
+ }
+ 
+ static ULONG get_security_hash( const BYTE *data, ULONG size )
+@@ -4394,7 +4508,7 @@ static NTSTATUS find_security_end( struct volume *volume, struct ntfs_file *view
+ static NTSTATUS add_security( struct volume *volume, const void *data, ULONG size, ULONG *id )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+-    struct ntfs_file *view = get_secure( volume );
++    struct ntfs_file *view = ntfs->secure_file;
+     struct attr *attr = find_attr( view, ATTR_DATA, L"$SDS" );
+     ULONG hash = get_security_hash( data, size ), len = SECURITY_ENTRY_SIZE + size, i;
+     ULONGLONG pos, end;
+@@ -4424,7 +4538,7 @@ static NTSTATUS add_security( struct volume *volume, const void *data, ULONG siz
+     put_u64( buffer + 0x08, pos );
+     put_u32( buffer + 0x10, len );
+     memcpy( buffer + SECURITY_ENTRY_SIZE, data, size );
+-    for (i = 0; i < 2 && !status; i++) status = access_attr( volume, attr, pos + i * SECURITY_BLOCK, buffer, len, TRUE );
++    for (i = 0; i < 2 && !status; i++) status = access_attr( volume, attr, pos + i * SECURITY_BLOCK, buffer, len, DISK_STORE );
+     if (!status) status = store_file( volume, view );
+     if (!status)
+     {
+@@ -4437,7 +4551,7 @@ static NTSTATUS add_security( struct volume *volume, const void *data, ULONG siz
+         if ((status = insert_view_key( volume, view, buffer + 4, 4, buffer, SECURITY_ENTRY_SIZE )))
+         {
+             view->index = &hash_index;
+-            remove_key( volume, view, buffer, 8 );
++            if (remove_key( volume, view, buffer, 8 )) volume->inconsistent = TRUE;
+         }
+     }
+     mem_free( buffer );
+@@ -4458,6 +4572,7 @@ static NTSTATUS ntfs_get_security( struct node *node, void **data, ULONG *size )
+ {
+     struct attr *attr = find_attr( node->priv, ATTR_SECURITY, NULL );
+     struct volume *volume = node->volume;
++    struct ntfs_volume *ntfs = volume->priv;
+     BYTE key[4], entry[SECURITY_ENTRY_SIZE];
+     struct ntfs_file *view;
+     NTSTATUS status;
+@@ -4465,7 +4580,9 @@ static NTSTATUS ntfs_get_security( struct node *node, void **data, ULONG *size )
+     put_u32( key, ntfs_get_security_id( node ));
+     if (get_u32( key ))
+     {
+-        if (!(view = get_secure( volume ))) return STATUS_NO_SECURITY_ON_OBJECT;
++        if ((status = get_secure( volume )))
++            return status == STATUS_VOLUME_NOT_UPGRADED ? STATUS_NO_SECURITY_ON_OBJECT : status;
++        view = ntfs->secure_file;
+         view->index = &id_index;
+         if ((status = access_view_data( volume, view, key, sizeof(key), entry, sizeof(entry), FALSE ))) return status;
+         return read_security( volume, view, entry, data, size );
+@@ -4475,7 +4592,7 @@ static NTSTATUS ntfs_get_security( struct node *node, void **data, ULONG *size )
+     if (!attr || !attr->size || attr->size > MAX_SECURITY_SIZE) return STATUS_NO_SECURITY_ON_OBJECT;
+     if (!(*data = mem_alloc( attr->size ))) return STATUS_INSUFFICIENT_RESOURCES;
+     *size = attr->size;
+-    if ((status = access_attr( volume, attr, 0, *data, *size, FALSE ))) mem_free( *data );
++    if ((status = access_attr( volume, attr, 0, *data, *size, DISK_READ ))) mem_free( *data );
+     return status;
+ }
+ 
+@@ -4490,12 +4607,13 @@ static NTSTATUS set_security( struct node *node, const void *data, ULONG size )
+ 
+     if (size > MAX_SECURITY_SIZE) return STATUS_INVALID_SECURITY_DESCR;
+     if (!standard || !standard->resident || standard->size < 0x30) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = set_volume_mark( volume ))) return status;
+-    if (get_secure( volume ))
++    if ((status = mark_volume( volume ))) return status;
++    if (!(status = get_secure( volume )))
+     {
+         if ((status = add_security( volume, data, size, &id ))) return status;
+         contents.size = 0;
+     }
++    else if (status != STATUS_VOLUME_NOT_UPGRADED) return status;
+     old_id = ntfs_get_security_id( node );
+     old_size = standard->size;
+     if (id && old_size < 0x48 && (status = set_resident_size( standard, 0x48 ))) return status;
+@@ -4557,7 +4675,7 @@ static NTSTATUS ntfs_get_eas( struct node *node, void **data, ULONG *size )
+     if (attr->size > 0x40000) return STATUS_EA_CORRUPT_ERROR;
+     if (!(*data = mem_alloc( attr->size ))) return STATUS_INSUFFICIENT_RESOURCES;
+     *size = attr->size;
+-    if ((status = access_attr( node->volume, attr, 0, *data, attr->size, FALSE )) ||
++    if ((status = access_attr( node->volume, attr, 0, *data, attr->size, DISK_READ )) ||
+         (status = check_eas( *data, attr->size )))
+     {
+         mem_free( *data );
+@@ -4591,7 +4709,7 @@ static NTSTATUS ntfs_set_eas( struct node *node, const void *data, ULONG size )
+         contents[0].data = info;
+         contents[0].size = sizeof(info);
+     }
+-    if ((status = set_volume_mark( node->volume ))) return status;
++    if ((status = mark_volume( node->volume ))) return status;
+     ntfs->keep_reserve = TRUE;
+     status = replace_attrs( node->volume, node->priv, contents, ARRAY_SIZE(contents) );
+     ntfs->keep_reserve = FALSE;
+@@ -4623,7 +4741,7 @@ static NTSTATUS check_log( struct volume *volume, BOOL *clean )
+         return STATUS_INSUFFICIENT_RESOURCES;
+     }
+     if (!(attr = find_attr( file, ATTR_DATA, NULL )) || attr->resident || attr->size < 0x4000) goto done;
+-    if ((status = access_attr( volume, attr, 0, page, page_size, FALSE ))) goto done;
++    if ((status = access_attr( volume, attr, 0, page, page_size, DISK_READ ))) goto done;
+     if (get_u32( page ) == 0xffffffff)
+     {
+         *clean = ntfs->log_empty = TRUE;
+@@ -4631,14 +4749,14 @@ static NTSTATUS check_log( struct volume *volume, BOOL *clean )
+     }
+     for (i = 0; i < 2; i++)
+     {
+-        if (i && access_attr( volume, attr, page_size, page, page_size, FALSE )) break;
++        if (i && access_attr( volume, attr, page_size, page, page_size, DISK_READ )) break;
+         if (memcmp( page, "RSTR", 4 ) && memcmp( page, "CHKD", 4 )) continue;
+         size = get_u32( page + 0x10 );
+         if (size < 0x200 || size > 0x10000 || (size & (size - 1))) continue;
+         if (!i && size > page_size)
+         {
+             page_size = size;
+-            if (access_attr( volume, attr, 0, page, page_size, FALSE )) break;
++            if (access_attr( volume, attr, 0, page, page_size, DISK_READ )) break;
+         }
+         if (undo_fixup( page, size )) continue;
+         pos = get_u16( page + 0x18 );
+@@ -4677,7 +4795,7 @@ static NTSTATUS reset_log( struct volume *volume )
+     {
+         memset( buffer, 0xff, buffer_size );
+         for (pos = 0; pos < attr->size && !status; pos += buffer_size)
+-            status = access_attr( volume, attr, pos, buffer, min( buffer_size, attr->size - pos ), TRUE );
++            status = access_attr( volume, attr, pos, buffer, min( buffer_size, attr->size - pos ), DISK_WRITE );
+     }
+     if (!status) ntfs->log_empty = TRUE;
+     mem_free( buffer );
+@@ -4685,79 +4803,63 @@ static NTSTATUS reset_log( struct volume *volume )
+     return status;
+ }
+ 
+-/* a system that sleeps relies on its volumes */
++/* a system that sleeps relies on its volumes; also TRUE if that isn't known */
+ static BOOL is_hibernated( struct volume *volume )
+ {
+     static const WCHAR name[] = L"hiberfil.sys";
+-    struct ntfs_file *root, *file;
++    struct ntfs_file *root, *file = NULL;
++    BYTE magic[4] = {0};
+     struct attr *attr;
+     struct path path;
+-    BOOL ret = FALSE;
+-    ULONGLONG ref;
+-    BYTE magic[4];
++    NTSTATUS status;
+ 
+-    if (load_file( volume, NUMBER_ROOT, &root )) return FALSE;
+-    if (!find_path( volume, root, name, wcslen( name ), FALSE, &path ))
+-    {
+-        ref = get_u64( path_entry( &path ));
+-        if (!load_file( volume, ref, &file ))
+-        {
+-            if ((attr = find_attr( file, ATTR_DATA, NULL )) && attr->size >= 0x1000 &&
+-                !access_attr( volume, attr, 0, magic, sizeof(magic), FALSE ))
+-                ret = !memcmp( magic, "hibr", 4 ) || !memcmp( magic, "HIBR", 4 );
+-            free_file( file );
+-        }
+-    }
++    if (load_file( volume, NUMBER_ROOT, &root )) return TRUE;
++    if (!(status = find_path( volume, root, name, wcslen( name ), FALSE, &path )))
++        status = load_file( volume, get_u64( path_entry( &path )), &file );
++    if (!status && (attr = find_attr( file, ATTR_DATA, NULL )) && attr->size >= 0x1000)
++        status = access_attr( volume, attr, 0, magic, sizeof(magic), DISK_READ );
+     free_path( &path );
++    if (file) free_file( file );
+     free_file( root );
+-    return ret;
++    if (status) return status != STATUS_OBJECT_NAME_NOT_FOUND;
++    return !memcmp( magic, "hibr", 4 ) || !memcmp( magic, "HIBR", 4 );
+ }
+ 
+-static NTSTATUS set_volume_flag( struct volume *volume, BOOL dirty )
+-{
+-    struct ntfs_volume *ntfs = volume->priv;
+-    USHORT flags = get_u16( ntfs->volume_info->data + 0x0a );
+-
+-    put_u16( ntfs->volume_info->data + 0x0a, dirty ? flags | VOLUME_DIRTY : flags & ~VOLUME_DIRTY );
+-    return store_file( volume, ntfs->volume_file );
+-}
+-
+-/* something is about to change */
+-static NTSTATUS set_volume_mark( struct volume *volume )
++static NTSTATUS ntfs_mark( struct volume *volume, BOOL dirty )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
++    BYTE *data = ntfs->volume_info->data + 0x0a;
++    USHORT flags = get_u16( data );
+     NTSTATUS status;
+ 
+-    if (ntfs->marked) return STATUS_SUCCESS;
+-    if ((status = reset_log( volume ))) return status;
+-    if (!ntfs->was_dirty && (status = set_volume_flag( volume, TRUE ))) return status;
+-    ntfs->marked = TRUE;
+-    return STATUS_SUCCESS;
++    if (dirty && (status = reset_log( volume ))) return status;
++    if (volume->was_marked) return STATUS_SUCCESS;
++    put_u16( data, dirty ? flags | VOLUME_DIRTY : flags & ~VOLUME_DIRTY );
++    if ((status = store_file( volume, ntfs->volume_file ))) put_u16( data, flags );
++    return status;
+ }
+ 
+-/* everything is consistent now */
+ static NTSTATUS ntfs_sync( struct volume *volume )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
++    struct ntfs_file *files[] = { ntfs->reparse_file, ntfs->object_file, ntfs->secure_file, ntfs->volume_file, ntfs->mft };
++    NTSTATUS status = STATUS_SUCCESS, err;
+     struct node *node;
+-    NTSTATUS status;
++    ULONG i;
+ 
+-    if (!ntfs->marked) return STATUS_SUCCESS;
++    if (!volume->marked) return STATUS_SUCCESS;
+     /* these weren't possible before */
+     LIST_FOR_EACH_ENTRY( node, &volume->nodes, struct node, entry )
+     {
+         struct ntfs_file *file = node->priv;
+ 
+-        if (file && !node->deleted && (file->changed || file->moved)) ntfs_update( node );
++        if (file && !node->deleted && (file->changed || file->moved) && (err = ntfs_update( node ))) status = err;
+     }
+-    if (ntfs->reparse_file && ntfs->reparse_file->changed) store_file( volume, ntfs->reparse_file );
+-    if (ntfs->object_file && ntfs->object_file->changed) store_file( volume, ntfs->object_file );
+-    if (ntfs->secure_file && ntfs->secure_file->changed) store_file( volume, ntfs->secure_file );
+-    if (ntfs->mft->changed) store_file( volume, ntfs->mft );
+-    if ((status = flush_window( volume ))) return status;
+-    if (!ntfs->was_dirty && (status = set_volume_flag( volume, FALSE ))) return status;
+-    ntfs->marked = FALSE;
+-    return STATUS_SUCCESS;
++    for (i = 0; i < ARRAY_SIZE(files); i++)
++        if (files[i] && files[i]->changed && (err = store_file( volume, files[i] ))) status = err;
++    if ((err = free_lost_parts( volume ))) status = err;
++    if ((err = flush_window( volume ))) status = err;
++    return status;
+ }
+ 
+ static NTSTATUS ntfs_set_label( struct volume *volume, const WCHAR *label, ULONG len )
+@@ -4766,7 +4868,7 @@ static NTSTATUS ntfs_set_label( struct volume *volume, const WCHAR *label, ULONG
+     struct attr *attr = find_attr( ntfs->volume_file, ATTR_VOLUME_NAME, NULL );
+     NTSTATUS status;
+ 
+-    if ((status = set_volume_mark( volume ))) return status;
++    if ((status = mark_volume( volume ))) return status;
+     if (attr)
+     {
+         if ((status = set_resident_size( attr, len * sizeof(WCHAR) ))) return status;
+@@ -4777,7 +4879,7 @@ static NTSTATUS ntfs_set_label( struct volume *volume, const WCHAR *label, ULONG
+     if ((status = store_file( volume, ntfs->volume_file ))) return status;
+     memcpy( volume->label, label, len * sizeof(WCHAR) );
+     volume->label[len] = 0;
+-    return ntfs_sync( volume );
++    return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS count_free_clusters( struct volume *volume )
+@@ -4795,7 +4897,7 @@ static NTSTATUS count_free_clusters( struct volume *volume )
+     for (pos = 0; pos < size; pos += count)
+     {
+         count = min( buffer_size, size - pos );
+-        if ((status = access_attr( volume, ntfs->bitmap_data, pos, buffer, count, FALSE ))) break;
++        if ((status = access_attr( volume, ntfs->bitmap_data, pos, buffer, count, DISK_READ ))) break;
+         if (pos + count == size && volume->total_clusters % 8)
+             buffer[count - 1] |= 0xff << (volume->total_clusters % 8);  /* these don't exist */
+         for (i = 0; i < count; i++)
+@@ -4822,7 +4924,7 @@ static NTSTATUS load_upcase( struct volume *volume )
+     if ((status = load_file( volume, NUMBER_UPCASE, &file ))) return status;
+     if (!(table = mem_alloc( size ))) status = STATUS_INSUFFICIENT_RESOURCES;
+     else if (!(attr = find_attr( file, ATTR_DATA, NULL )) || attr->size < size) status = STATUS_FILE_CORRUPT_ERROR;
+-    else status = access_attr( volume, attr, 0, table, size, FALSE );
++    else status = access_attr( volume, attr, 0, table, size, DISK_READ );
+     if (status) mem_free( table );
+     else ntfs->upcase = table;
+     free_file( file );
+@@ -4860,8 +4962,8 @@ static NTSTATUS load_volume_info( struct volume *volume )
+     attr = find_attr( ntfs->volume_file, ATTR_VOLUME_INFO, NULL );
+     if (!attr || !attr->resident || attr->size < 0x0c) return STATUS_FILE_CORRUPT_ERROR;
+     ntfs->volume_info = attr;
+-    ntfs->was_dirty = !!(get_u16( attr->data + 0x0a ) & VOLUME_DIRTY);
+-    if (ntfs->was_dirty) WARN( "the volume may be damaged\n" );
++    volume->was_marked = !!(get_u16( attr->data + 0x0a ) & VOLUME_DIRTY);
++    if (volume->was_marked) WARN( "the volume may be damaged\n" );
+     if (attr->data[0x08] != 3)
+     {
+         WARN( "version %u.%u, nothing will be written\n", attr->data[0x08], attr->data[0x09] );
+@@ -4888,6 +4990,8 @@ static void ntfs_unmount( struct volume *volume )
+     free_file( ntfs->bitmap );
+     free_file( ntfs->mft );
+     free_runs( &ntfs->boot_data.runs );
++    free_runs( &ntfs->lost_clusters );
++    free_runs( &ntfs->lost_records );
+     mem_free( ntfs->chunk );
+     mem_free( ntfs->upcase );
+     mem_free( ntfs );
+@@ -5003,6 +5107,7 @@ const struct fs_ops ntfs_ops =
+     .update        = ntfs_update,
+     .set_label     = ntfs_set_label,
+     .sync          = ntfs_sync,
++    .mark          = ntfs_mark,
+     .set_sparse    = ntfs_set_sparse,
+     .clear         = ntfs_clear,
+     .next_range    = ntfs_next_range,
+-- 
+2.43.0
+

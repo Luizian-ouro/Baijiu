@@ -1,0 +1,540 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 10:23:40 +0000
+Subject: [PATCH] diskfs.sys: Keep exFAT volumes consistent when the disk has
+ errors.
+
+The new part of a cluster chain is written before it is linked, and the
+VolumeDirty flag is set as long as something isn't on the disk.
+---
+ dlls/diskfs.sys/exfat.c | 274 +++++++++++++++++++++++++---------------
+ 1 file changed, 171 insertions(+), 103 deletions(-)
+
+diff --git a/dlls/diskfs.sys/exfat.c b/dlls/diskfs.sys/exfat.c
+index 79b2d97c..f043e182 100644
+--- a/dlls/diskfs.sys/exfat.c
++++ b/dlls/diskfs.sys/exfat.c
+@@ -85,31 +85,11 @@ static BOOL is_used( const struct exfat_volume *exfat, ULONG cluster )
+     return (exfat->bitmap[(cluster - 2) / 8] >> ((cluster - 2) & 7)) & 1;
+ }
+ 
+-/* before the first change the volume is marked, so that others can see if we didn't come to the end */
+-static NTSTATUS set_volume_mark( struct volume *volume, BOOL dirty )
++static void mark_clusters( struct volume *volume, ULONG cluster, ULONG count, BOOL used )
+ {
+     struct exfat_volume *exfat = volume->priv;
+-    BYTE data[2];
+-    NTSTATUS status;
+-
+-    if (exfat->marked == dirty) return STATUS_SUCCESS;
+-    if (!dirty)
+-    {
+-        data[0] = volume->total_clusters ? (volume->total_clusters - volume->free_clusters) * 100 / volume->total_clusters : 0;
+-        if ((status = disk_write( volume, 112, data, 1 ))) return status;
+-    }
+-    put_u16( data, dirty ? exfat->flags | VOLUME_DIRTY : exfat->flags );
+-    if (!(status = disk_write( volume, 106, data, 2 ))) exfat->marked = dirty;
+-    return status;
+-}
++    ULONG i, first = (cluster - 2) / 8, end = (cluster - 2 + count - 1) / 8 + 1, mask = volume->sector_size - 1;
+ 
+-static NTSTATUS mark_clusters( struct volume *volume, ULONG cluster, ULONG count, BOOL used )
+-{
+-    struct exfat_volume *exfat = volume->priv;
+-    ULONG i, first = (cluster - 2) / 8, last = (cluster - 2 + count - 1) / 8;
+-    NTSTATUS status;
+-
+-    if ((status = set_volume_mark( volume, TRUE ))) return status;
+     for (i = cluster - 2; i < cluster - 2 + count; i++)
+     {
+         if (used) exfat->bitmap[i / 8] |= 1 << (i & 7);
+@@ -121,8 +101,23 @@ static NTSTATUS mark_clusters( struct volume *volume, ULONG cluster, ULONG count
+         volume->free_clusters += count;
+         exfat->next_free = min( exfat->next_free, cluster );
+     }
+-    return access_runs( volume, &exfat->bitmap_runs, exfat->data_start, first, exfat->bitmap + first,
+-                        last - first + 1, TRUE );
++    /* whole sectors don't have to be read first */
++    first &= ~mask;
++    end = (end + mask) & ~mask;
++    if (access_runs( volume, &exfat->bitmap_runs, exfat->data_start, first, exfat->bitmap + first, end - first, DISK_STORE ))
++        volume->inconsistent = TRUE;
++}
++
++static void free_clusters( struct volume *volume, const struct run_list *runs, ULONGLONG first )
++{
++    const struct run *run = find_run( runs, first ), *end = runs->runs + runs->count;
++    ULONGLONG skip;
++
++    for ( ; run && run < end; run++)
++    {
++        skip = first > run->file_cluster ? first - run->file_cluster : 0;
++        mark_clusters( volume, run->cluster + skip, run->count - skip, FALSE );
++    }
+ }
+ 
+ static NTSTATUS load_chain( struct volume *volume, ULONG cluster, struct run_list *runs )
+@@ -165,7 +160,7 @@ static NTSTATUS write_chain( struct volume *volume, const struct run_list *runs,
+                 else next = run + 1 < end ? run[1].cluster : 0xffffffff;
+                 put_u32( data + i * 4, next );
+             }
+-            if ((status = disk_write( volume, exfat->fat_start + (run->cluster + pos) * 4, data, count * 4 ))) return status;
++            if ((status = disk_store( volume, exfat->fat_start + (run->cluster + pos) * 4, data, count * 4 ))) return status;
+             pos += count;
+         }
+     }
+@@ -207,28 +202,34 @@ static ULONG find_free_clusters( struct exfat_volume *exfat, ULONG count, ULONG
+     return best;
+ }
+ 
+-/* make a file longer or shorter; nothing is changed if that fails because the disk is full */
++/* make a file longer or shorter; nothing is changed if that fails */
+ static NTSTATUS set_cluster_count( struct volume *volume, struct exfat_file *file, ULONGLONG count )
+ {
+     struct exfat_volume *exfat = volume->priv;
+     struct run_list *runs = &file->runs;
+-    ULONGLONG old = count_clusters( runs ), needed, i;
+-    const struct run *run;
++    ULONGLONG old = count_clusters( runs ), needed;
++    BOOL had_chain = file->has_chain;
+     ULONG cluster, found, start;
++    const struct run *run;
+     NTSTATUS status;
++    BYTE data[4];
+ 
++    if (count == old) return STATUS_SUCCESS;
+     if (count < old)
+     {
+-        for (run = find_run( runs, count ); run && run < runs->runs + runs->count; run++)
++        if (count && file->has_chain)
+         {
+-            i = count > run->file_cluster ? count - run->file_cluster : 0;
+-            if ((status = mark_clusters( volume, run->cluster + i, run->count - i, FALSE ))) return status;
++            struct run last = *find_run( runs, count - 1 );
++            struct run_list list = { 1, 1, &last };
++
++            last.count = count - last.file_cluster;
++            if ((status = write_chain( volume, &list, count - 1 ))) return status;
+         }
++        free_clusters( volume, runs, count );
+         cut_runs( runs, count );
+         if (!count) file->has_chain = FALSE;
+-        return file->has_chain ? write_chain( volume, runs, count - 1 ) : STATUS_SUCCESS;
++        return STATUS_SUCCESS;
+     }
+-    if (count == old) return STATUS_SUCCESS;
+     needed = count - old;
+     if (needed > volume->free_clusters) return STATUS_DISK_FULL;
+ 
+@@ -243,34 +244,51 @@ static NTSTATUS set_cluster_count( struct volume *volume, struct exfat_file *fil
+             if (cluster < exfat->end) found = count_free( exfat, cluster, needed );
+         }
+         if (!found) found = find_free_clusters( exfat, needed, &cluster );
+-        if (!found) return STATUS_DISK_FULL;
+-        if ((status = mark_clusters( volume, cluster, found, TRUE ))) return status;
+-        if ((status = add_run( runs, cluster, found )))
+-        {
+-            mark_clusters( volume, cluster, found, FALSE );
+-            return status;
+-        }
++        status = found ? add_run( runs, cluster, found ) : STATUS_DISK_FULL;
++        if (status) goto failed;
++        mark_clusters( volume, cluster, found, TRUE );
+         needed -= found;
+         if (cluster <= start && cluster + found > start) start = cluster + found;
+     }
+     exfat->next_free = start < exfat->end ? start : 2;
+ 
+-    if (file->has_chain) return write_chain( volume, runs, old - 1 );
+-    if (runs->count == 1) return STATUS_SUCCESS;
+-    file->has_chain = TRUE;
+-    return write_chain( volume, runs, 0 );
++    if (file->has_chain)
++    {
++        /* the last step is one that can't be done in part */
++        if (!(status = write_chain( volume, runs, old )))
++        {
++            run = find_run( runs, old );
++            put_u32( data, run->cluster + old - run->file_cluster );
++            run = find_run( runs, old - 1 );
++            status = disk_store( volume, exfat->fat_start + (run->cluster + old - 1 - run->file_cluster) * 4,
++                                 data, sizeof(data) );
++        }
++    }
++    else if (runs->count == 1) status = STATUS_SUCCESS;
++    else
++    {
++        file->has_chain = TRUE;
++        status = write_chain( volume, runs, 0 );
++    }
++    if (!status) return STATUS_SUCCESS;
++
++failed:
++    free_clusters( volume, runs, old );
++    cut_runs( runs, old );
++    file->has_chain = had_chain;
++    return status;
+ }
+ 
+ /***********************************************************************
+  *           directories
+  */
+ 
+-static NTSTATUS access_file( struct node *node, ULONGLONG pos, void *buffer, ULONG size, BOOL write )
++static NTSTATUS access_file( struct node *node, ULONGLONG pos, void *buffer, ULONG size, enum disk_access access )
+ {
+     struct exfat_volume *exfat = node->volume->priv;
+     struct exfat_file *file = node->priv;
+ 
+-    return access_runs( node->volume, &file->runs, exfat->data_start, pos, buffer, size, write );
++    return access_runs( node->volume, &file->runs, exfat->data_start, pos, buffer, size, access );
+ }
+ 
+ static ULONG get_dir_size( const struct node *dir )
+@@ -348,10 +366,10 @@ static NTSTATUS read_entries( struct node *dir, ULONGLONG pos, BYTE *entries, UL
+     NTSTATUS status;
+ 
+     *count = 0;
+-    if ((status = access_file( dir, pos, entries, ENTRY_SIZE, FALSE ))) return status;
++    if ((status = access_file( dir, pos, entries, ENTRY_SIZE, DISK_READ ))) return status;
+     if (entries[0] != ENTRY_FILE || entries[1] < 2 || entries[1] >= MAX_ENTRIES) return STATUS_SUCCESS;
+     if (pos + (entries[1] + 1) * ENTRY_SIZE > get_dir_size( dir )) return STATUS_SUCCESS;
+-    if ((status = access_file( dir, pos + ENTRY_SIZE, entries + ENTRY_SIZE, entries[1] * ENTRY_SIZE, FALSE ))) return status;
++    if ((status = access_file( dir, pos + ENTRY_SIZE, entries + ENTRY_SIZE, entries[1] * ENTRY_SIZE, DISK_READ ))) return status;
+     if (entries[ENTRY_SIZE] != ENTRY_STREAM || get_set_checksum( entries, entries[1] + 1 ) != get_u16( entries + 2 ))
+     {
+         WARN( "damaged entries at %s\n", wine_dbgstr_longlong( pos ));
+@@ -463,12 +481,12 @@ static void exfat_close( struct node *node )
+ 
+ static NTSTATUS exfat_read( struct node *node, ULONGLONG pos, void *buffer, ULONG size )
+ {
+-    return access_file( node, pos, buffer, size, FALSE );
++    return access_file( node, pos, buffer, size, DISK_READ );
+ }
+ 
+ static NTSTATUS exfat_write( struct node *node, ULONGLONG pos, const void *buffer, ULONG size )
+ {
+-    return access_file( node, pos, (void *)buffer, size, TRUE );
++    return access_file( node, pos, (void *)buffer, size, DISK_WRITE );
+ }
+ 
+ /* store what is known about a file in its entries */
+@@ -507,33 +525,69 @@ static NTSTATUS exfat_update( struct node *node )
+     NTSTATUS status;
+ 
+     if (!node->parent) return STATUS_SUCCESS;
++    if ((status = mark_volume( node->volume ))) return status;
+     if ((status = read_entries( node->parent, node->info.loc[LOC_ENTRY], entries, &count ))) return status;
+     if (count != node->info.loc[LOC_COUNT]) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = set_volume_mark( node->volume, TRUE ))) return status;
+     fill_entries( &node->info, entries, count );
+-    return access_file( node->parent, node->info.loc[LOC_ENTRY], entries, count * ENTRY_SIZE, TRUE );
++    return access_file( node->parent, node->info.loc[LOC_ENTRY], entries, count * ENTRY_SIZE, DISK_STORE );
++}
++
++/* store the location together with another size */
++static NTSTATUS update_size( struct node *node, ULONGLONG size )
++{
++    ULONGLONG old_size = node->info.size, old_valid = node->info.valid_size;
++    NTSTATUS status;
++
++    node->info.size = size;
++    node->info.valid_size = min( size, old_valid );
++    status = exfat_update( node );
++    node->info.size = old_size;
++    node->info.valid_size = old_valid;
++    return status;
++}
++
++/* something behind this has failed */
++static void undo_growth( struct node *node, ULONGLONG count, BOOL has_chain )
++{
++    struct exfat_file *file = node->priv;
++
++    if (set_cluster_count( node->volume, file, count )) node->volume->inconsistent = TRUE;
++    else file->has_chain = has_chain;
++    update_location( node );
+ }
+ 
+ static NTSTATUS exfat_set_size( struct node *node, ULONGLONG size )
+ {
+     struct volume *volume = node->volume;
+     struct exfat_file *file = node->priv;
+-    ULONGLONG old = count_clusters( &file->runs ), old_size = node->info.size, old_valid = node->info.valid_size;
++    ULONGLONG old = count_clusters( &file->runs );
+     ULONGLONG count = size / volume->cluster_size + !!(size % volume->cluster_size);
++    BOOL has_chain = file->has_chain;
+     NTSTATUS status;
+ 
+-    status = set_cluster_count( volume, file, count );
+-    if (status && count > old) set_cluster_count( volume, file, old );
+-    update_location( node );
+-    if (!status && count != old)
++    /* without a chain the size is what tells which clusters belong to it */
++    if (count == old) return STATUS_SUCCESS;
++    if ((status = mark_volume( volume ))) return status;
++    if (count > old)
++    {
++        if ((status = set_cluster_count( volume, file, count ))) return status;
++        update_location( node );
++        if ((status = update_size( node, size ))) undo_growth( node, old, has_chain );
++        return status;
++    }
++
++    /* nothing may be free that the entries still have */
++    if (!count)
+     {
+-        /* without a chain the size is what tells which clusters belong to it */
+-        node->info.size = size;
+-        node->info.valid_size = min( size, old_valid );
+-        status = exfat_update( node );
+-        node->info.size = old_size;
+-        node->info.valid_size = old_valid;
++        node->info.loc[LOC_CLUSTER] = 0;
++        node->info.loc[LOC_FLAGS] = STREAM_CAN_GROW;
+     }
++    if (!(status = update_size( node, size )) && (status = set_cluster_count( volume, file, count )))
++    {
++        update_location( node );
++        if (exfat_update( node )) volume->inconsistent = TRUE;
++    }
++    update_location( node );
+     return status;
+ }
+ 
+@@ -546,7 +600,7 @@ static NTSTATUS clear_clusters( struct volume *volume, const struct run_list *ru
+     void *buffer;
+ 
+     if (!(buffer = mem_alloc( size ))) return STATUS_INSUFFICIENT_RESOURCES;
+-    for ( ; !status && pos < end; pos += size) status = access_runs( volume, runs, exfat->data_start, pos, buffer, size, TRUE );
++    for ( ; !status && pos < end; pos += size) status = access_runs( volume, runs, exfat->data_start, pos, buffer, size, DISK_STORE );
+     mem_free( buffer );
+     return status;
+ }
+@@ -557,13 +611,14 @@ static NTSTATUS find_free_entries( struct node *dir, ULONG count, ULONG *ret )
+     struct volume *volume = dir->volume;
+     struct exfat_file *file = dir->priv;
+     ULONG pos, size = get_dir_size( dir ), found = 0;
++    BOOL has_chain = file->has_chain;
+     ULONGLONG clusters, needed;
+     NTSTATUS status;
+     BYTE type;
+ 
+     for (pos = 0; pos + ENTRY_SIZE <= size; pos += ENTRY_SIZE)
+     {
+-        if ((status = access_file( dir, pos, &type, 1, FALSE ))) return status;
++        if ((status = access_file( dir, pos, &type, 1, DISK_READ ))) return status;
+         if (type & ENTRY_IN_USE)
+         {
+             found = 0;
+@@ -589,21 +644,18 @@ static NTSTATUS find_free_entries( struct node *dir, ULONG count, ULONG *ret )
+     if (size + needed * volume->cluster_size > MAX_DIR_SIZE) return STATUS_CANNOT_MAKE;
+     *ret = size - found * ENTRY_SIZE;
+     clusters = count_clusters( &file->runs );
+-    if ((status = set_cluster_count( volume, file, clusters + needed )) ||
+-        (status = clear_clusters( volume, &file->runs, clusters, needed )))
+-    {
+-        set_cluster_count( volume, file, clusters );
+-        return status;
+-    }
++    if ((status = set_cluster_count( volume, file, clusters + needed ))) return status;
+     update_location( dir );
+-    return exfat_update( dir );
++    if ((status = clear_clusters( volume, &file->runs, clusters, needed )) || (status = exfat_update( dir )))
++        undo_growth( dir, clusters, has_chain );
++    return status;
+ }
+ 
+ /* make the entries for a file with a new name; info has everything but the place */
+ static NTSTATUS add_entries( struct node *dir, const UNICODE_STRING *name, struct file_info *info )
+ {
+     struct exfat_volume *exfat = dir->volume->priv;
+-    BYTE entries[MAX_ENTRIES * ENTRY_SIZE] = {0}, *stream = entries + ENTRY_SIZE;
++    BYTE entries[MAX_ENTRIES * ENTRY_SIZE] = {0}, old[MAX_ENTRIES * ENTRY_SIZE], *stream = entries + ENTRY_SIZE;
+     ULONG i, pos, len = name->Length / sizeof(WCHAR), count = 2 + (len + CHARS_PER_ENTRY - 1) / CHARS_PER_ENTRY;
+     USHORT hash = 0;
+     NTSTATUS status;
+@@ -625,9 +677,11 @@ static NTSTATUS add_entries( struct node *dir, const UNICODE_STRING *name, struc
+     put_u16( stream + 4, hash );
+     fill_entries( info, entries, count );
+ 
+-    if ((status = set_volume_mark( dir->volume, TRUE ))) return status;
++    if ((status = mark_volume( dir->volume ))) return status;
+     if ((status = find_free_entries( dir, count, &pos ))) return status;
+-    if ((status = access_file( dir, pos, entries, count * ENTRY_SIZE, TRUE ))) return status;
++    /* if everything can be read it can also be changed, so only a part of them is never there */
++    if ((status = access_file( dir, pos, old, count * ENTRY_SIZE, DISK_READ ))) return status;
++    if ((status = access_file( dir, pos, entries, count * ENTRY_SIZE, DISK_STORE ))) return status;
+     memcpy( info->name, name->Buffer, name->Length );
+     info->name_len = len;
+     info->loc[LOC_ENTRY] = pos;
+@@ -637,20 +691,23 @@ static NTSTATUS add_entries( struct node *dir, const UNICODE_STRING *name, struc
+ }
+ 
+ /* free the entries of a file, or take that back */
+-static NTSTATUS mark_entries( struct node *dir, const struct file_info *info, BOOL used )
++static NTSTATUS switch_entries( struct node *dir, const struct file_info *info )
+ {
+-    ULONG i, pos = info->loc[LOC_ENTRY];
++    ULONG i, pos = info->loc[LOC_ENTRY], count = info->loc[LOC_COUNT];
++    BYTE types[MAX_ENTRIES];
+     NTSTATUS status;
+-    BYTE type;
+ 
+-    if ((status = set_volume_mark( dir->volume, TRUE ))) return status;
+-    for (i = 0; i < info->loc[LOC_COUNT]; i++, pos += ENTRY_SIZE)
++    if ((status = mark_volume( dir->volume ))) return status;
++    if (count > MAX_ENTRIES) return STATUS_FILE_CORRUPT_ERROR;
++    for (i = 0; i < count; i++)
++        if ((status = access_file( dir, pos + i * ENTRY_SIZE, &types[i], 1, DISK_READ ))) return status;
++    for (i = 0; i < count && !status; i++)
+     {
+-        if ((status = access_file( dir, pos, &type, 1, FALSE ))) return status;
+-        type = used ? type | ENTRY_IN_USE : type & ~ENTRY_IN_USE;
+-        if ((status = access_file( dir, pos, &type, 1, TRUE ))) return status;
++        types[i] ^= ENTRY_IN_USE;
++        status = access_file( dir, pos + i * ENTRY_SIZE, &types[i], 1, DISK_STORE );
+     }
+-    return STATUS_SUCCESS;
++    if (status) dir->volume->inconsistent = TRUE;
++    return status;
+ }
+ 
+ static NTSTATUS exfat_create( struct node *dir, const UNICODE_STRING *name, ULONG attributes, struct file_info *info )
+@@ -667,6 +724,7 @@ static NTSTATUS exfat_create( struct node *dir, const UNICODE_STRING *name, ULON
+     info->creation_time = info->access_time = info->write_time = now.QuadPart;
+     info->loc[LOC_FLAGS] = STREAM_CAN_GROW;
+ 
++    if ((status = mark_volume( volume ))) return status;
+     if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+     {
+         if ((status = set_cluster_count( volume, &file, 1 ))) goto done;
+@@ -687,11 +745,11 @@ static NTSTATUS exfat_remove( struct node *node )
+ {
+     NTSTATUS status;
+ 
+-    if ((status = mark_entries( node->parent, &node->info, FALSE ))) return status;
+-    status = set_cluster_count( node->volume, node->priv, 0 );
++    if ((status = switch_entries( node->parent, &node->info ))) return status;
++    set_cluster_count( node->volume, node->priv, 0 );
+     update_location( node );
+     node->info.size = node->info.valid_size = 0;
+-    return status;
++    return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS exfat_rename( struct node *node, struct node *dir, const UNICODE_STRING *name )
+@@ -701,9 +759,9 @@ static NTSTATUS exfat_rename( struct node *node, struct node *dir, const UNICODE
+ 
+     if (!(info = mem_alloc( sizeof(*info) ))) return STATUS_INSUFFICIENT_RESOURCES;
+     *info = node->info;
+-    if (!(status = mark_entries( node->parent, &node->info, FALSE )))
++    if (!(status = switch_entries( node->parent, &node->info )))
+     {
+-        if ((status = add_entries( dir, name, info ))) mark_entries( node->parent, &node->info, TRUE );
++        if ((status = add_entries( dir, name, info ))) switch_entries( node->parent, &node->info );
+         else node->info = *info;
+     }
+     mem_free( info );
+@@ -721,9 +779,10 @@ static NTSTATUS exfat_set_label( struct volume *volume, const WCHAR *label, ULON
+     NTSTATUS status;
+ 
+     if (len > 11) return STATUS_INVALID_VOLUME_LABEL;
++    if ((status = mark_volume( volume ))) return status;
+     for (pos = 0; pos + ENTRY_SIZE <= size; pos += ENTRY_SIZE)
+     {
+-        if ((status = access_file( volume->root, pos, entry, sizeof(entry), FALSE ))) return status;
++        if ((status = access_file( volume->root, pos, entry, sizeof(entry), DISK_READ ))) return status;
+         if (!entry[0] || (entry[0] | ENTRY_IN_USE) == ENTRY_LABEL) break;
+     }
+     if (pos + ENTRY_SIZE > size || !entry[0])
+@@ -735,29 +794,39 @@ static NTSTATUS exfat_set_label( struct volume *volume, const WCHAR *label, ULON
+     entry[0] = len ? ENTRY_LABEL : ENTRY_LABEL & ~ENTRY_IN_USE;
+     entry[1] = len;
+     for (i = 0; i < len; i++) put_u16( entry + 2 + i * 2, label[i] );
+-    if ((status = set_volume_mark( volume, TRUE ))) return status;
+-    if ((status = access_file( volume->root, pos, entry, sizeof(entry), TRUE ))) return status;
++    if ((status = access_file( volume->root, pos, entry, sizeof(entry), DISK_STORE ))) return status;
+     memcpy( volume->label, label, len * sizeof(WCHAR) );
+     volume->label[len] = 0;
+     return STATUS_SUCCESS;
+ }
+ 
+-/* everything is consistent now */
+-static NTSTATUS exfat_sync( struct volume *volume )
++static NTSTATUS exfat_mark( struct volume *volume, BOOL dirty )
+ {
+-    return set_volume_mark( volume, FALSE );
++    struct exfat_volume *exfat = volume->priv;
++    BYTE percent, flags[2];
++    NTSTATUS status;
++
++    if (volume->was_marked) return STATUS_SUCCESS;
++    if (!dirty)
++    {
++        percent = (volume->total_clusters - volume->free_clusters) * 100 / volume->total_clusters;
++        if ((status = disk_store( volume, 112, &percent, 1 ))) return status;
++    }
++    put_u16( flags, dirty ? exfat->flags | VOLUME_DIRTY : exfat->flags );
++    return disk_store( volume, 106, flags, sizeof(flags) );
+ }
+ 
+ static NTSTATUS load_bitmap( struct volume *volume, const BYTE *entry )
+ {
+     struct exfat_volume *exfat = volume->priv;
+-    ULONG i, cluster, size = (volume->total_clusters + 7) / 8;
++    ULONG i, cluster, size = (volume->total_clusters + 7) / 8, mask = volume->sector_size - 1;
+     NTSTATUS status;
+ 
+     if (get_u64( entry + 24 ) < size) return STATUS_FILE_CORRUPT_ERROR;
++    size = (size + mask) & ~mask;
+     if ((status = load_chain( volume, get_u32( entry + 20 ), &exfat->bitmap_runs ))) return status;
+     if (!(exfat->bitmap = mem_alloc( size ))) return STATUS_INSUFFICIENT_RESOURCES;
+-    if ((status = access_runs( volume, &exfat->bitmap_runs, exfat->data_start, 0, exfat->bitmap, size, FALSE ))) return status;
++    if ((status = access_runs( volume, &exfat->bitmap_runs, exfat->data_start, 0, exfat->bitmap, size, DISK_READ ))) return status;
+ 
+     exfat->next_free = 2;
+     for (i = 0, cluster = 2; cluster < exfat->end; cluster++)
+@@ -780,7 +849,7 @@ static NTSTATUS load_upcase_table( struct volume *volume, const BYTE *entry )
+ 
+     if (!(data = mem_alloc( size ))) return STATUS_INSUFFICIENT_RESOURCES;
+     if (!(status = load_chain( volume, get_u32( entry + 20 ), &runs )) &&
+-        !(status = access_runs( volume, &runs, exfat->data_start, 0, data, size, FALSE )))
++        !(status = access_runs( volume, &runs, exfat->data_start, 0, data, size, DISK_READ )))
+     {
+         for (i = pos = 0; i + 1 < size && pos < 0x10000; i += 2)
+         {
+@@ -826,12 +895,11 @@ static NTSTATUS exfat_mount( struct volume *volume )
+     volume->serial = get_u32( boot + 100 );
+     exfat->end = volume->total_clusters + 2;
+     exfat->flags = get_u16( boot + 106 );
+-    exfat->marked = !!(exfat->flags & VOLUME_DIRTY);
++    volume->was_marked = !!(exfat->flags & VOLUME_DIRTY);
+     exfat->fat_start = (ULONGLONG)get_u32( boot + 80 ) << boot[108];
+     if (exfat->flags & VOLUME_SECOND_FAT) exfat->fat_start += (ULONGLONG)get_u32( boot + 84 ) << boot[108];
+     exfat->data_start = ((ULONGLONG)get_u32( boot + 88 ) << boot[108]) - 2 * (ULONGLONG)volume->cluster_size;
+-    /* somebody else hasn't come to the end; what is checked now doesn't tell whether everything is all right */
+-    if (exfat->marked) WARN( "the volume may be damaged\n" );
++    if (volume->was_marked) WARN( "the volume may be damaged\n" );
+ 
+     status = STATUS_FILE_CORRUPT_ERROR;
+     if (!volume->total_clusters || volume->total_clusters > 0xfffffff5 ||
+@@ -848,7 +916,7 @@ static NTSTATUS exfat_mount( struct volume *volume )
+     size = get_dir_size( volume->root );
+     for (pos = 0; pos + ENTRY_SIZE <= size; pos += ENTRY_SIZE)
+     {
+-        if ((status = access_file( volume->root, pos, entry, sizeof(entry), FALSE ))) break;
++        if ((status = access_file( volume->root, pos, entry, sizeof(entry), DISK_READ ))) break;
+         if (!entry[0]) break;
+         switch (entry[0])
+         {
+@@ -898,5 +966,5 @@ const struct fs_ops exfat_ops =
+     .rename      = exfat_rename,
+     .update      = exfat_update,
+     .set_label   = exfat_set_label,
+-    .sync        = exfat_sync,
++    .mark        = exfat_mark,
+ };
+-- 
+2.43.0
+

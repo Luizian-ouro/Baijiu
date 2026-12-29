@@ -78,6 +78,7 @@ struct ntsync_wait_args {
 #define LSW_FEAT_CALLS		(1u << 5)	/* calls to a server process */
 #define LSW_FEAT_TIMERS		(1u << 6)	/* waitable timers */
 #define LSW_FEAT_ABANDON	(1u << 7)	/* LSW_IOC_ABANDON */
+#define LSW_FEAT_BIND		(1u << 8)	/* LSW_IOC_BIND */
 
 struct lsw_version_args {
 	__u32 abi;
@@ -253,6 +254,11 @@ struct lsw_syscall_desc {
  * reply, of the same form, has arrived.  Signals don't make it fail: it is
  * restarted, with the same arguments, and continues to wait.  When the server
  * has gone away or has destroyed the channel, it fails with -EPIPE.
+ *
+ * Threads that wait for something else don't notice that the server has gone
+ * away.  A process that can't do anything without it uses LSW_IOC_BIND
+ * (LSW_FEAT_BIND) on one of its channels: it gets a SIGKILL then, unless the
+ * server has destroyed this channel before.
  */
 #define LSW_CALL_HEADER		64
 #define LSW_CALL_MAX_SIZE	0x10000		/* of request or reply, with the header */
@@ -335,5 +341,6 @@ struct lsw_serve_args {
 
 /* on a channel */
 #define LSW_IOC_CALL			_IOW (LSW_IOC_MAGIC, 0x38, struct lsw_call_args)
+#define LSW_IOC_BIND			_IO  (LSW_IOC_MAGIC, 0x39)
 
 #endif /* _UAPI_LSW_H */

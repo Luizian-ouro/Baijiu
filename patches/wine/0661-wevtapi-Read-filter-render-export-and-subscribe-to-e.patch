@@ -1,0 +1,3039 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 11:57:25 +0000
+Subject: [PATCH] wevtapi: Read, filter, render, export and subscribe to
+ events.
+
+The events are the ones that ReportEvent stores; channels of publishers
+exist, but have no events. Queries can be XPath expressions or structured
+XML with the functions that the documentation lists.
+---
+ dlls/wevtapi/Makefile.in       |    3 +
+ dlls/wevtapi/event.c           | 2182 ++++++++++++++++++++++++++++++++
+ dlls/wevtapi/main.c            |   82 --
+ dlls/wevtapi/tests/wevtapi.c   |  460 +++++++
+ dlls/wevtapi/wevtapi.spec      |   18 +-
+ dlls/wevtapi/wevtapi_private.h |   42 +
+ include/winevt.h               |  116 ++
+ 7 files changed, 2812 insertions(+), 91 deletions(-)
+ create mode 100644 dlls/wevtapi/event.c
+ create mode 100644 dlls/wevtapi/wevtapi_private.h
+
+diff --git a/dlls/wevtapi/Makefile.in b/dlls/wevtapi/Makefile.in
+index 7214a203..e016e91e 100644
+--- a/dlls/wevtapi/Makefile.in
++++ b/dlls/wevtapi/Makefile.in
+@@ -1,5 +1,8 @@
+ MODULE    = wevtapi.dll
+ IMPORTLIB = wevtapi
++IMPORTS   = advapi32
++DELAYIMPORTS = shlwapi xmllite
+ 
+ SOURCES = \
++	event.c \
+ 	main.c
+diff --git a/dlls/wevtapi/event.c b/dlls/wevtapi/event.c
+new file mode 100644
+index 00000000..1197f0d2
+--- /dev/null
++++ b/dlls/wevtapi/event.c
+@@ -0,0 +1,2182 @@
++/*
++ * Reading, filtering and rendering of events
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The events are the ones that ReportEvent stores. Other channels exist, but have no events. */
++
++#define COBJMACROS
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winreg.h"
++#include "sddl.h"
++#include "initguid.h"
++#include "ole2.h"
++#include "shlwapi.h"
++#include "xmllite.h"
++#include "winevt.h"
++#include "wine/debug.h"
++
++#include "wevtapi_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wevtapi);
++
++static const WCHAR eventlog_path[] = L"System\\CurrentControlSet\\Services\\EventLog";
++static const WCHAR channels_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels";
++static const WCHAR publishers_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers";
++
++#define EPOCH_DIFFERENCE 11644473600ull /* seconds from 1601 to 1970 */
++
++struct node
++{
++    struct node *next;
++    struct node *children;
++    struct node *attributes;
++    const WCHAR *name;
++    WCHAR       *text;
++    int          id;     /* EVT_SYSTEM_PROPERTY_ID or -1 */
++};
++
++struct event
++{
++    struct object   obj;
++    EVENTLOGRECORD *record;
++    const WCHAR    *source;
++    const WCHAR    *computer;
++    WCHAR          *channel;
++    struct node    *tree;
++};
++
++struct step
++{
++    struct step *next;
++    WCHAR       *name;       /* NULL for all */
++    BOOL         attribute;
++    struct expr *predicates;
++};
++
++enum operator { OP_EXISTS, OP_EQUAL, OP_NOT_EQUAL, OP_LESS, OP_LESS_EQUAL, OP_GREATER, OP_GREATER_EQUAL };
++
++struct expr
++{
++    enum { EXPR_OR, EXPR_AND, EXPR_PATH, EXPR_POSITION, EXPR_TIMEDIFF, EXPR_BAND } type;
++    struct expr  *next;      /* next predicate of a step */
++    struct expr  *left;
++    struct expr  *right;
++    struct step  *path;
++    struct step  *path2;     /* second argument of timediff */
++    ULONGLONG     mask;
++    enum operator op;
++    WCHAR        *literal;
++};
++
++struct filter
++{
++    struct filter *next;
++    struct expr   *expr;     /* NULL for all events */
++    BOOL           suppress;
++};
++
++struct source
++{
++    struct source *next;
++    WCHAR         *channel;
++    WCHAR         *file;
++    HANDLE         log;      /* NULL for channels without storage */
++    struct filter *filters;
++    struct event  *event;    /* the next one, for results with several sources */
++    DWORD          skip;     /* number of a record that was only read to get the position */
++    BYTE          *buffer;
++    DWORD          size;
++    DWORD          pos;
++    DWORD          used;
++};
++
++struct query
++{
++    struct object  obj;
++    struct source *sources;
++    BOOL           reverse;
++    LONGLONG       index;    /* number of events that were returned */
++    /* only for subscriptions */
++    EVT_SUBSCRIBE_CALLBACK callback;
++    void          *context;
++    HANDLE         changed;
++    HANDLE         stop;
++    HANDLE         thread;
++    DWORD          thread_id;
++};
++
++struct context
++{
++    struct object obj;
++    DWORD         flags;
++    DWORD         count;
++    struct step **paths;
++};
++
++struct bookmark
++{
++    struct object obj;
++    WCHAR        *channel;
++    ULONGLONG     id;
++};
++
++struct log
++{
++    struct object obj;
++    HANDLE        handle;
++    WCHAR        *path;
++};
++
++struct publisher
++{
++    struct object obj;
++    WCHAR         name[1];
++};
++
++struct channel_enum
++{
++    struct object obj;
++    DWORD         index;
++    DWORD         part;
++};
++
++void *alloc_object( enum object_type type, size_t size )
++{
++    struct object *obj = calloc( 1, size );
++
++    if (obj)
++    {
++        obj->magic = OBJECT_MAGIC;
++        obj->type = type;
++    }
++    else SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++    return obj;
++}
++
++void *get_object( EVT_HANDLE handle, enum object_type type )
++{
++    struct object *obj = handle;
++
++    if (obj && !((ULONG_PTR)obj & 7) && obj->magic == OBJECT_MAGIC && obj->type == type) return obj;
++    SetLastError( ERROR_INVALID_HANDLE );
++    return NULL;
++}
++
++struct text
++{
++    WCHAR *str;
++    size_t len;
++    size_t size;
++};
++
++static void append( struct text *text, const WCHAR *str )
++{
++    size_t len = wcslen( str );
++    WCHAR *new_str;
++
++    if (text->len + len >= text->size)
++    {
++        size_t size = max( text->size * 2, text->len + len + 256 );
++
++        if (!(new_str = realloc( text->str, size * sizeof(WCHAR) ))) return;
++        text->str = new_str;
++        text->size = size;
++    }
++    wcscpy( text->str + text->len, str );
++    text->len += len;
++}
++
++static void append_escaped( struct text *text, const WCHAR *str )
++{
++    WCHAR buffer[16];
++
++    for (; *str; str++)
++    {
++        switch (*str)
++        {
++        case '&': append( text, L"&amp;" ); break;
++        case '<': append( text, L"&lt;" ); break;
++        case '>': append( text, L"&gt;" ); break;
++        case '\'': append( text, L"&apos;" ); break;
++        case '"': append( text, L"&quot;" ); break;
++        default:
++            if (*str < 0x20 && *str != '\t' && *str != '\n' && *str != '\r') continue;
++            swprintf( buffer, ARRAY_SIZE(buffer), L"%c", *str );
++            append( text, buffer );
++            break;
++        }
++    }
++}
++
++static void free_nodes( struct node *node )
++{
++    struct node *next;
++
++    for (; node; node = next)
++    {
++        next = node->next;
++        free_nodes( node->children );
++        free_nodes( node->attributes );
++        free( node->text );
++        free( node );
++    }
++}
++
++static struct node *add_node( struct node **list, const WCHAR *name, const WCHAR *text, int id )
++{
++    struct node *node = calloc( 1, sizeof(*node) );
++
++    if (!node) return NULL;
++    node->name = name;
++    node->text = text ? wcsdup( text ) : NULL;
++    node->id = id;
++    while (*list) list = &(*list)->next;
++    *list = node;
++    return node;
++}
++
++static WCHAR *format_number( WCHAR *buffer, ULONGLONG value )
++{
++    swprintf( buffer, 24, L"%I64u", value );
++    return buffer;
++}
++
++static BYTE get_level( const EVENTLOGRECORD *record )
++{
++    switch (record->EventType)
++    {
++    case EVENTLOG_ERROR_TYPE:       return 2;
++    case EVENTLOG_WARNING_TYPE:     return 3;
++    case EVENTLOG_INFORMATION_TYPE: return 4;
++    default:                        return 0;
++    }
++}
++
++static ULONGLONG get_keywords( const EVENTLOGRECORD *record )
++{
++    switch (record->EventType)
++    {
++    case EVENTLOG_AUDIT_SUCCESS: return 0x80a0000000000000;
++    case EVENTLOG_AUDIT_FAILURE: return 0x8090000000000000;
++    default:                     return 0x0080000000000000;  /* classic */
++    }
++}
++
++static ULONGLONG get_time( const EVENTLOGRECORD *record )
++{
++    return (record->TimeGenerated + EPOCH_DIFFERENCE) * 10000000;
++}
++
++static const WCHAR *get_event_string( const struct event *event, unsigned int index )
++{
++    const WCHAR *str = (const WCHAR *)((const BYTE *)event->record + event->record->StringOffset);
++
++    while (index--) str += wcslen( str ) + 1;
++    return str;
++}
++
++static struct node *get_tree( struct event *event )
++{
++    const EVENTLOGRECORD *record = event->record;
++    struct node *root, *system, *node, *data;
++    WCHAR buffer[64], *hex;
++    unsigned int i;
++    FILETIME time;
++    SYSTEMTIME st;
++
++    if (event->tree) return event->tree;
++    if (!(root = add_node( &event->tree, L"Event", NULL, -1 ))) return NULL;
++    system = add_node( &root->children, L"System", NULL, -1 );
++    node = add_node( &system->children, L"Provider", NULL, EvtSystemProviderName );
++    add_node( &node->attributes, L"Name", event->source, EvtSystemProviderName );
++    node = add_node( &system->children, L"EventID", format_number( buffer, LOWORD(record->EventID) ), EvtSystemEventID );
++    add_node( &node->attributes, L"Qualifiers", format_number( buffer, HIWORD(record->EventID) ), EvtSystemQualifiers );
++    add_node( &system->children, L"Version", L"0", EvtSystemVersion );
++    add_node( &system->children, L"Level", format_number( buffer, get_level( record ) ), EvtSystemLevel );
++    add_node( &system->children, L"Task", format_number( buffer, record->EventCategory ), EvtSystemTask );
++    add_node( &system->children, L"Opcode", L"0", EvtSystemOpcode );
++    swprintf( buffer, ARRAY_SIZE(buffer), L"0x%I64x", get_keywords( record ) );
++    add_node( &system->children, L"Keywords", buffer, EvtSystemKeywords );
++    time.dwLowDateTime = get_time( record );
++    time.dwHighDateTime = get_time( record ) >> 32;
++    FileTimeToSystemTime( &time, &st );
++    swprintf( buffer, ARRAY_SIZE(buffer), L"%04u-%02u-%02uT%02u:%02u:%02u.0000000Z", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond );
++    node = add_node( &system->children, L"TimeCreated", NULL, EvtSystemTimeCreated );
++    add_node( &node->attributes, L"SystemTime", buffer, EvtSystemTimeCreated );
++    add_node( &system->children, L"EventRecordID", format_number( buffer, record->RecordNumber ), EvtSystemEventRecordId );
++    add_node( &system->children, L"Correlation", NULL, -1 );
++    node = add_node( &system->children, L"Execution", NULL, -1 );
++    add_node( &node->attributes, L"ProcessID", L"0", EvtSystemProcessID );
++    add_node( &node->attributes, L"ThreadID", L"0", EvtSystemThreadID );
++    add_node( &system->children, L"Channel", event->channel, EvtSystemChannel );
++    add_node( &system->children, L"Computer", event->computer, EvtSystemComputer );
++    node = add_node( &system->children, L"Security", NULL, -1 );
++    if (record->UserSidLength)
++    {
++        WCHAR *sid;
++
++        if (ConvertSidToStringSidW( (BYTE *)record + record->UserSidOffset, &sid ))
++        {
++            add_node( &node->attributes, L"UserID", sid, EvtSystemUserID );
++            LocalFree( sid );
++        }
++    }
++    data = add_node( &root->children, L"EventData", NULL, -1 );
++    for (i = 0; i < record->NumStrings; i++) add_node( &data->children, L"Data", get_event_string( event, i ), -1 );
++    if (record->DataLength && (hex = malloc( (record->DataLength * 2 + 1) * sizeof(WCHAR) )))
++    {
++        for (i = 0; i < record->DataLength; i++)
++            swprintf( hex + i * 2, 3, L"%02X", *((const BYTE *)record + record->DataOffset + i) );
++        add_node( &data->children, L"Binary", hex, -1 );
++        free( hex );
++    }
++    return event->tree;
++}
++
++static void append_node( struct text *text, const struct node *node )
++{
++    const struct node *item;
++
++    append( text, L"<" );
++    append( text, node->name );
++    if (!wcscmp( node->name, L"Event" )) append( text, L" xmlns='http://schemas.microsoft.com/win/2004/08/events/event'" );
++    for (item = node->attributes; item; item = item->next)
++    {
++        append( text, L" " );
++        append( text, item->name );
++        append( text, L"='" );
++        if (item->text) append_escaped( text, item->text );
++        append( text, L"'" );
++    }
++    if (!node->children && !node->text)
++    {
++        append( text, L"/>" );
++        return;
++    }
++    append( text, L">" );
++    if (node->text) append_escaped( text, node->text );
++    for (item = node->children; item; item = item->next) append_node( text, item );
++    append( text, L"</" );
++    append( text, node->name );
++    append( text, L">" );
++}
++
++/* XPath */
++
++static void free_expr( struct expr *expr );
++
++static void free_path( struct step *step )
++{
++    struct step *next;
++
++    for (; step; step = next)
++    {
++        next = step->next;
++        free_expr( step->predicates );
++        free( step->name );
++        free( step );
++    }
++}
++
++static void free_expr( struct expr *expr )
++{
++    struct expr *next;
++
++    for (; expr; expr = next)
++    {
++        next = expr->next;
++        free_expr( expr->left );
++        free_expr( expr->right );
++        free_path( expr->path );
++        free_path( expr->path2 );
++        free( expr->literal );
++        free( expr );
++    }
++}
++
++struct parser
++{
++    const WCHAR *pos;
++    unsigned int depth;
++    BOOL         failed;
++};
++
++static void skip_space( struct parser *parser )
++{
++    while (iswspace( *parser->pos )) parser->pos++;
++}
++
++static BOOL accept( struct parser *parser, const WCHAR *token )
++{
++    size_t len = wcslen( token );
++
++    skip_space( parser );
++    if (wcsncmp( parser->pos, token, len )) return FALSE;
++    /* words end where names end */
++    if (iswalpha( token[0] ) && (iswalnum( parser->pos[len] ) || (parser->pos[len] && wcschr( L"_-.:", parser->pos[len] )))) return FALSE;
++    parser->pos += len;
++    return TRUE;
++}
++
++static void *parse_failure( struct parser *parser )
++{
++    parser->failed = TRUE;
++    return NULL;
++}
++
++static void expect_token( struct parser *parser, const WCHAR *token )
++{
++    if (!parser->failed && !accept( parser, token )) parser->failed = TRUE;
++}
++
++static WCHAR *copy_text( const WCHAR *start, size_t len )
++{
++    WCHAR *ret = malloc( (len + 1) * sizeof(WCHAR) );
++
++    if (ret)
++    {
++        memcpy( ret, start, len * sizeof(WCHAR) );
++        ret[len] = 0;
++    }
++    return ret;
++}
++
++/* a number or a string in quotes */
++static WCHAR *parse_literal( struct parser *parser )
++{
++    const WCHAR *start, *end;
++    WCHAR *ret;
++
++    skip_space( parser );
++    start = parser->pos;
++    if (*start == '\'' || *start == '"')
++    {
++        if (!(end = wcschr( start + 1, *start ))) return parse_failure( parser );
++        ret = copy_text( start + 1, end - start - 1 );
++        parser->pos = end + 1;
++        return ret;
++    }
++    if (*parser->pos == '-') parser->pos++;
++    if (!iswdigit( *parser->pos ))
++    {
++        parser->pos = start;
++        return NULL;
++    }
++    while (iswalnum( *parser->pos ) || *parser->pos == '.') parser->pos++;
++    return copy_text( start, parser->pos - start );
++}
++
++static struct expr *parse_or( struct parser *parser );
++
++static struct step *parse_path( struct parser *parser )
++{
++    struct step *first = NULL, **next = &first, *step;
++    struct expr **predicate;
++    const WCHAR *start;
++
++    do
++    {
++        if (!(step = calloc( 1, sizeof(*step) ))) return first;
++        *next = step;
++        next = &step->next;
++        if (accept( parser, L"attribute::" ) || accept( parser, L"@" )) step->attribute = TRUE;
++        else accept( parser, L"child::" );
++        if (!accept( parser, L"*" ))
++        {
++            start = parser->pos;
++            while (iswalnum( *parser->pos ) || (*parser->pos && wcschr( L"_-.:", *parser->pos ))) parser->pos++;
++            if (parser->pos == start || iswdigit( *start ))
++            {
++                parser->failed = TRUE;
++                return first;
++            }
++            step->name = copy_text( start, parser->pos - start );
++        }
++        predicate = &step->predicates;
++        while (!parser->failed && accept( parser, L"[" ))
++        {
++            *predicate = parse_or( parser );
++            expect_token( parser, L"]" );
++            if (*predicate) predicate = &(*predicate)->next;
++        }
++    } while (!parser->failed && accept( parser, L"/" ));
++    return first;
++}
++
++static enum operator parse_operator( struct parser *parser )
++{
++    if (accept( parser, L"<=" )) return OP_LESS_EQUAL;
++    if (accept( parser, L">=" )) return OP_GREATER_EQUAL;
++    if (accept( parser, L"!=" )) return OP_NOT_EQUAL;
++    if (accept( parser, L"=" )) return OP_EQUAL;
++    if (accept( parser, L"<" )) return OP_LESS;
++    if (accept( parser, L">" )) return OP_GREATER;
++    return OP_EXISTS;
++}
++
++static struct expr *parse_comparison( struct parser *parser )
++{
++    static const enum operator swapped[] = { OP_EXISTS, OP_EQUAL, OP_NOT_EQUAL, OP_GREATER, OP_GREATER_EQUAL, OP_LESS, OP_LESS_EQUAL };
++    enum operator op = OP_EXISTS;
++    WCHAR *literal, *mask;
++    struct expr *expr;
++
++    if (accept( parser, L"(" ))
++    {
++        expr = parse_or( parser );
++        expect_token( parser, L")" );
++        return expr;
++    }
++    if (!(expr = calloc( 1, sizeof(*expr) ))) return parse_failure( parser );
++    if ((literal = parse_literal( parser )))
++    {
++        /* a number alone is a position */
++        if ((op = parse_operator( parser )) == OP_EXISTS)
++        {
++            expr->type = EXPR_POSITION;
++            expr->op = OP_EQUAL;
++            expr->literal = literal;
++            return expr;
++        }
++    }
++    if (accept( parser, L"position" ))
++    {
++        expr->type = EXPR_POSITION;
++        expect_token( parser, L"(" );
++        expect_token( parser, L")" );
++    }
++    else if (accept( parser, L"timediff" ))
++    {
++        expr->type = EXPR_TIMEDIFF;
++        expect_token( parser, L"(" );
++        expr->path = parse_path( parser );
++        if (accept( parser, L"," )) expr->path2 = parse_path( parser );
++        expect_token( parser, L")" );
++    }
++    else if (accept( parser, L"band" ) || accept( parser, L"Band" ))
++    {
++        expr->type = EXPR_BAND;
++        expect_token( parser, L"(" );
++        expr->path = parse_path( parser );
++        expect_token( parser, L"," );
++        if (!(mask = parse_literal( parser ))) parser->failed = TRUE;
++        else expr->mask = _wcstoui64( mask, NULL, mask[0] == '0' && towlower( mask[1] ) == 'x' ? 16 : 10 );
++        free( mask );
++        expect_token( parser, L")" );
++    }
++    else
++    {
++        expr->type = EXPR_PATH;
++        expr->path = parse_path( parser );
++    }
++    if (literal)
++    {
++        expr->op = swapped[op];
++        expr->literal = literal;
++    }
++    else if (!parser->failed && (expr->op = parse_operator( parser )) != OP_EXISTS && !(expr->literal = parse_literal( parser )))
++        parser->failed = TRUE;
++    if (expr->op == OP_EXISTS && (expr->type == EXPR_POSITION || expr->type == EXPR_TIMEDIFF)) parser->failed = TRUE;
++    return expr;
++}
++
++static struct expr *parse_list( struct parser *parser, const WCHAR *word, int type, struct expr *(*parse)( struct parser *parser ) )
++{
++    struct expr *left = parse( parser ), *expr;
++
++    while (!parser->failed && accept( parser, word ))
++    {
++        if (!(expr = calloc( 1, sizeof(*expr) ))) break;
++        expr->type = type;
++        expr->left = left;
++        expr->right = parse( parser );
++        left = expr;
++    }
++    return left;
++}
++
++static struct expr *parse_and( struct parser *parser )
++{
++    return parse_list( parser, L"and", EXPR_AND, parse_comparison );
++}
++
++static struct expr *parse_or( struct parser *parser )
++{
++    struct expr *ret;
++
++    if (++parser->depth > 64) return parse_failure( parser );
++    ret = parse_list( parser, L"or", EXPR_OR, parse_and );
++    parser->depth--;
++    return ret;
++}
++
++static BOOL parse_xpath( const WCHAR *text, struct expr **ret )
++{
++    struct parser parser = { text };
++
++    *ret = NULL;
++    skip_space( &parser );
++    if (!*parser.pos) return TRUE;
++    /* the usual case of all events */
++    if (accept( &parser, L"*" ))
++    {
++        skip_space( &parser );
++        if (!*parser.pos) return TRUE;
++    }
++    parser.pos = text;
++    *ret = parse_or( &parser );
++    skip_space( &parser );
++    if (!parser.failed && !*parser.pos) return TRUE;
++    WARN( "can't parse %s at %s\n", debugstr_w(text), debugstr_w(parser.pos) );
++    free_expr( *ret );
++    *ret = NULL;
++    SetLastError( ERROR_EVT_INVALID_QUERY );
++    return FALSE;
++}
++
++static BOOL parse_number( const WCHAR *str, LONGLONG *value )
++{
++    WCHAR *end;
++
++    if (str[0] == '0' && towlower( str[1] ) == 'x') *value = _wcstoui64( str + 2, &end, 16 );
++    else *value = _wcstoi64( str, &end, 10 );
++    return end != str && !*end;
++}
++
++static BOOL parse_time( const WCHAR *str, LONGLONG *value )
++{
++    SYSTEMTIME st = {0};
++    FILETIME ft;
++    LONGLONG fraction = 0, unit = 1000000;
++    int len = 0;
++
++    if (swscanf( str, L"%4hu-%2hu-%2huT%2hu:%2hu:%2hu%n", &st.wYear, &st.wMonth, &st.wDay, &st.wHour, &st.wMinute, &st.wSecond, &len ) < 6)
++        return FALSE;
++    str += len;
++    if (*str == '.') for (str++; iswdigit( *str ); str++, unit /= 10) fraction += (*str - '0') * unit;
++    if ((*str && wcscmp( str, L"Z" )) || !SystemTimeToFileTime( &st, &ft )) return FALSE;
++    *value = (((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + fraction;
++    return TRUE;
++}
++
++static BOOL compare_result( enum operator op, int result )
++{
++    switch (op)
++    {
++    case OP_EQUAL:         return !result;
++    case OP_NOT_EQUAL:     return !!result;
++    case OP_LESS:          return result < 0;
++    case OP_LESS_EQUAL:    return result <= 0;
++    case OP_GREATER:       return result > 0;
++    case OP_GREATER_EQUAL: return result >= 0;
++    default:               return TRUE;
++    }
++}
++
++static BOOL compare_number( LONGLONG value, enum operator op, const WCHAR *literal )
++{
++    LONGLONG number;
++
++    return parse_number( literal, &number ) && compare_result( op, value < number ? -1 : value > number );
++}
++
++static BOOL compare_text( const WCHAR *text, enum operator op, const WCHAR *literal )
++{
++    LONGLONG value, number;
++
++    if (parse_number( text, &value ) && parse_number( literal, &number ))
++        return compare_result( op, value < number ? -1 : value > number );
++    if (parse_time( text, &value ) && parse_time( literal, &number ))
++        return compare_result( op, value < number ? -1 : value > number );
++    return compare_result( op, wcsicmp( text, literal ) );
++}
++
++typedef BOOL (*node_test)( const struct node *node, const void *arg );
++
++static BOOL eval_expr( const struct expr *expr, const struct node *node, unsigned int position );
++
++/* looks for a node on the path that passes the test */
++static const struct node *find_node( const struct step *step, const struct node *parent, node_test test, const void *arg )
++{
++    const struct node *node, *ret;
++    const struct expr *predicate;
++    unsigned int position = 0;
++
++    for (node = step->attribute ? parent->attributes : parent->children; node; node = node->next)
++    {
++        if (step->name && wcscmp( node->name, step->name )) continue;
++        position++;
++        for (predicate = step->predicates; predicate; predicate = predicate->next)
++            if (!eval_expr( predicate, node, position )) break;
++        if (predicate) continue;
++        if (step->next)
++        {
++            if ((ret = find_node( step->next, node, test, arg ))) return ret;
++        }
++        else if (!test || test( node, arg )) return node;
++    }
++    return NULL;
++}
++
++static BOOL test_node( const struct node *node, const void *arg )
++{
++    const struct expr *expr = arg;
++    LONGLONG value;
++
++    if (expr->type == EXPR_BAND)
++    {
++        if (!node->text || !parse_number( node->text, &value )) return FALSE;
++        value &= expr->mask;
++        return expr->op == OP_EXISTS ? !!value : compare_number( value, expr->op, expr->literal );
++    }
++    return expr->op == OP_EXISTS || compare_text( node->text ? node->text : L"", expr->op, expr->literal );
++}
++
++static BOOL eval_expr( const struct expr *expr, const struct node *node, unsigned int position )
++{
++    const struct node *time;
++    LONGLONG start, end;
++    FILETIME now;
++
++    if (!expr) return TRUE;
++    switch (expr->type)
++    {
++    case EXPR_OR: return eval_expr( expr->left, node, position ) || eval_expr( expr->right, node, position );
++    case EXPR_AND: return eval_expr( expr->left, node, position ) && eval_expr( expr->right, node, position );
++    case EXPR_POSITION: return compare_number( position, expr->op, expr->literal );
++    case EXPR_TIMEDIFF:
++        /* milliseconds between the time and the second one or now */
++        if (!(time = find_node( expr->path, node, NULL, NULL )) || !time->text || !parse_time( time->text, &start )) return FALSE;
++        if (expr->path2)
++        {
++            if (!(time = find_node( expr->path2, node, NULL, NULL )) || !time->text || !parse_time( time->text, &end )) return FALSE;
++        }
++        else
++        {
++            GetSystemTimeAsFileTime( &now );
++            end = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
++        }
++        return compare_number( (end - start) / 10000, expr->op, expr->literal );
++    default: return !!find_node( expr->path, node, test_node, expr );
++    }
++}
++
++static BOOL filter_event( const struct filter *filter, struct event *event )
++{
++    struct node document = {0};
++    BOOL ret = FALSE;
++
++    for (; filter; filter = filter->next)
++    {
++        if (ret && !filter->suppress) continue;
++        if (filter->expr && !(document.children = get_tree( event ))) return FALSE;
++        if (!eval_expr( filter->expr, &document, 1 )) continue;
++        if (filter->suppress) return FALSE;
++        ret = TRUE;
++    }
++    return ret;
++}
++
++/* logs */
++
++static BOOL key_exists( const WCHAR *path, const WCHAR *name )
++{
++    WCHAR *key_name = malloc( (wcslen( path ) + wcslen( name ) + 2) * sizeof(WCHAR) );
++    LSTATUS ret;
++    HKEY key;
++
++    if (!key_name) return FALSE;
++    swprintf( key_name, wcslen( path ) + wcslen( name ) + 2, L"%s\\%s", path, name );
++    if (!(ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, KEY_READ, &key ))) RegCloseKey( key );
++    free( key_name );
++    return !ret;
++}
++
++static BOOL is_classic_log( const WCHAR *name )
++{
++    if (!wcsicmp( name, L"Application" ) || !wcsicmp( name, L"System" ) || !wcsicmp( name, L"Security" )) return TRUE;
++    return !wcschr( name, '\\' ) && wcsicmp( name, L"Parameters" ) && key_exists( eventlog_path, name );
++}
++
++static BOOL open_channel( const WCHAR *name, HANDLE *log )
++{
++    *log = NULL;
++    if (is_classic_log( name )) return !!(*log = OpenEventLogW( NULL, name ));
++    if (!wcsicmp( name, L"Setup" ) || (name[0] && key_exists( channels_path, name ))) return TRUE;
++    SetLastError( ERROR_EVT_CHANNEL_NOT_FOUND );
++    return FALSE;
++}
++
++/* backups don't tell which log they were */
++static WCHAR *find_channel( const WCHAR *source )
++{
++    WCHAR name[256], path[512];
++    WCHAR *ret = NULL;
++    DWORD i, size;
++    HKEY key;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, eventlog_path, 0, KEY_READ, &key )) return wcsdup( L"Application" );
++    for (i = 0; !ret && (size = ARRAY_SIZE(name), !RegEnumKeyExW( key, i, name, &size, NULL, NULL, NULL, NULL )); i++)
++    {
++        swprintf( path, ARRAY_SIZE(path), L"%s\\%s", eventlog_path, name );
++        if (!wcsicmp( name, source ) || key_exists( path, source )) ret = wcsdup( name );
++    }
++    RegCloseKey( key );
++    return ret ? ret : wcsdup( L"Application" );
++}
++
++static void free_event( struct event *event )
++{
++    if (!event) return;
++    free_nodes( event->tree );
++    free( event->record );
++    free( event->channel );
++    event->obj.magic = 0;
++    free( event );
++}
++
++static struct event *read_event( struct source *source, BOOL reverse )
++{
++    const DWORD flags = EVENTLOG_SEQUENTIAL_READ | (reverse ? EVENTLOG_BACKWARDS_READ : EVENTLOG_FORWARDS_READ);
++    const EVENTLOGRECORD *record;
++    struct event *event;
++    DWORD needed;
++
++    if (!source->log)
++    {
++        SetLastError( ERROR_NO_MORE_ITEMS );
++        return NULL;
++    }
++    do
++    {
++        while (source->pos >= source->used)
++        {
++            source->pos = source->used = 0;
++            if (ReadEventLogW( source->log, flags, 0, source->buffer, source->size, &source->used, &needed )) break;
++            if (GetLastError() == ERROR_HANDLE_EOF) SetLastError( ERROR_NO_MORE_ITEMS );
++            else if (GetLastError() == ERROR_EVENTLOG_FILE_CHANGED) SetLastError( ERROR_EVT_QUERY_RESULT_STALE );
++            else if (GetLastError() == ERROR_INSUFFICIENT_BUFFER || !source->buffer)
++            {
++                source->size = source->buffer ? needed : 0x10000;
++                free( source->buffer );
++                if ((source->buffer = malloc( source->size ))) continue;
++            }
++            return NULL;
++        }
++        record = (const EVENTLOGRECORD *)(source->buffer + source->pos);
++        source->pos += record->Length;
++    } while (record->RecordNumber == source->skip);
++
++    if (!(event = alloc_object( OBJECT_EVENT, sizeof(*event) ))) return NULL;
++    if ((event->record = malloc( record->Length )))
++    {
++        memcpy( event->record, record, record->Length );
++        event->source = (const WCHAR *)(event->record + 1);
++        event->computer = event->source + wcslen( event->source ) + 1;
++        event->channel = source->file ? find_channel( event->source ) : wcsdup( source->channel );
++    }
++    if (event->record && event->channel) return event;
++    free_event( event );
++    return NULL;
++}
++
++static struct event *next_match( struct source *source, BOOL reverse )
++{
++    struct event *event;
++
++    while ((event = read_event( source, reverse )))
++    {
++        if (filter_event( source->filters, event )) break;
++        free_event( event );
++    }
++    return event;
++}
++
++/* the events of several logs are sorted by their time */
++static struct event *next_event( struct query *query )
++{
++    struct source *source, *best = NULL;
++    struct event *event;
++
++    if (!query->sources->next) event = next_match( query->sources, query->reverse );
++    else
++    {
++        for (source = query->sources; source; source = source->next)
++        {
++            if (!source->event && !(source->event = next_match( source, query->reverse )))
++            {
++                if (GetLastError() != ERROR_NO_MORE_ITEMS) return NULL;
++                continue;
++            }
++            if (!best || (query->reverse ? source->event->record->TimeGenerated > best->event->record->TimeGenerated
++                                         : source->event->record->TimeGenerated < best->event->record->TimeGenerated)) best = source;
++        }
++        if (!best)
++        {
++            SetLastError( ERROR_NO_MORE_ITEMS );
++            return NULL;
++        }
++        event = best->event;
++        best->event = NULL;
++    }
++    if (event) query->index++;
++    return event;
++}
++
++static BOOL open_source( struct source *source )
++{
++    if (source->file) return !!(source->log = OpenBackupEventLogW( NULL, source->file ));
++    return open_channel( source->channel, &source->log );
++}
++
++static void close_source( struct source *source )
++{
++    if (source->log) CloseEventLog( source->log );
++    source->log = NULL;
++    free_event( source->event );
++    source->event = NULL;
++    source->pos = source->used = source->skip = 0;
++}
++
++static BOOL reset_query( struct query *query )
++{
++    struct source *source;
++
++    query->index = 0;
++    for (source = query->sources; source; source = source->next)
++    {
++        close_source( source );
++        if (!open_source( source )) return FALSE;
++    }
++    return TRUE;
++}
++
++static void free_query( struct query *query )
++{
++    struct source *source;
++    struct filter *filter;
++
++    if (query->thread)
++    {
++        SetEvent( query->stop );
++        if (GetCurrentThreadId() == query->thread_id)
++        {
++            /* a callback ends its subscription, the thread does the rest */
++            CloseHandle( query->thread );
++            query->thread = NULL;
++            return;
++        }
++        WaitForSingleObject( query->thread, INFINITE );
++        CloseHandle( query->thread );
++    }
++    while ((source = query->sources))
++    {
++        query->sources = source->next;
++        close_source( source );
++        while ((filter = source->filters))
++        {
++            source->filters = filter->next;
++            free_expr( filter->expr );
++            free( filter );
++        }
++        free( source->channel );
++        free( source->file );
++        free( source->buffer );
++        free( source );
++    }
++    if (query->changed) CloseHandle( query->changed );
++    if (query->stop) CloseHandle( query->stop );
++    query->obj.magic = 0;
++    free( query );
++}
++
++static BOOL add_filter( struct query *query, const WCHAR *path, BOOL is_file, const WCHAR *xpath, BOOL suppress )
++{
++    struct source **next, *source;
++    struct filter *filter, **last;
++    struct expr *expr;
++    WCHAR full[MAX_PATH];
++
++    if (!path)
++    {
++        SetLastError( ERROR_EVT_INVALID_CHANNEL_PATH );
++        return FALSE;
++    }
++    if (!wcsnicmp( path, L"file://", 7 ))
++    {
++        path += 7;
++        is_file = TRUE;
++    }
++    if (is_file)
++    {
++        if (!GetFullPathNameW( path, ARRAY_SIZE(full), full, NULL )) return FALSE;
++        path = full;
++    }
++    if (!parse_xpath( xpath ? xpath : L"*", &expr )) return FALSE;
++
++    for (next = &query->sources; (source = *next); next = &source->next)
++        if (!wcsicmp( is_file ? path : L"", source->file ? source->file : L"" ) && !wcsicmp( is_file ? L"" : path, source->channel )) break;
++    if (!source)
++    {
++        if (!(source = calloc( 1, sizeof(*source) ))) return FALSE;
++        source->channel = wcsdup( is_file ? L"" : path );
++        if (is_file) source->file = wcsdup( path );
++        *next = source;
++        if (!open_source( source ))
++        {
++            free_expr( expr );
++            return FALSE;
++        }
++    }
++    if (!(filter = calloc( 1, sizeof(*filter) ))) return FALSE;
++    filter->expr = expr;
++    filter->suppress = suppress;
++    for (last = &source->filters; *last; last = &(*last)->next) ;
++    *last = filter;
++    return TRUE;
++}
++
++static WCHAR *get_attribute( IXmlReader *reader, const WCHAR *name )
++{
++    const WCHAR *value;
++    WCHAR *ret = NULL;
++
++    if (IXmlReader_MoveToAttributeByName( reader, name, NULL ) == S_OK && IXmlReader_GetValue( reader, &value, NULL ) == S_OK)
++        ret = wcsdup( value );
++    IXmlReader_MoveToElement( reader );
++    return ret;
++}
++
++static IXmlReader *open_xml( const WCHAR *text )
++{
++    IXmlReader *reader = NULL;
++    IStream *stream;
++    const WCHAR *p;
++    char *utf8;
++    int len;
++
++    while (iswspace( *text ) || *text == 0xfeff) text++;
++    /* the encoding in a declaration isn't the one of a string */
++    if (!wcsncmp( text, L"<?xml", 5 ) && (p = wcsstr( text, L"?>" ))) text = p + 2;
++    len = WideCharToMultiByte( CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL );
++    if (!(utf8 = malloc( len ))) return NULL;
++    WideCharToMultiByte( CP_UTF8, 0, text, -1, utf8, len, NULL, NULL );
++    stream = SHCreateMemStream( (const BYTE *)utf8, len - 1 );
++    free( utf8 );
++    if (stream && SUCCEEDED(CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL )) &&
++        FAILED(IXmlReader_SetInput( reader, (IUnknown *)stream )))
++    {
++        IXmlReader_Release( reader );
++        reader = NULL;
++    }
++    if (stream) IStream_Release( stream );
++    return reader;
++}
++
++static BOOL add_structured_query( struct query *query, const WCHAR *path, BOOL is_file, const WCHAR *xml )
++{
++    WCHAR *query_path = NULL, *select_path = NULL;
++    struct text text = {0};
++    BOOL in_select = FALSE, suppress = FALSE, ret = TRUE;
++    IXmlReader *reader;
++    const WCHAR *value;
++    XmlNodeType type;
++    HRESULT hr;
++
++    if (!(reader = open_xml( xml ))) return FALSE;
++    while (ret && (hr = IXmlReader_Read( reader, &type )) == S_OK)
++    {
++        switch (type)
++        {
++        case XmlNodeType_Element:
++            IXmlReader_GetLocalName( reader, &value, NULL );
++            if (!wcscmp( value, L"Query" ))
++            {
++                free( query_path );
++                query_path = get_attribute( reader, L"Path" );
++            }
++            else if (!wcscmp( value, L"Select" ) || !wcscmp( value, L"Suppress" ))
++            {
++                suppress = value[1] == 'u';
++                select_path = get_attribute( reader, L"Path" );
++                in_select = !IXmlReader_IsEmptyElement( reader );
++                text.len = 0;
++                append( &text, L"" );
++            }
++            else if (wcscmp( value, L"QueryList" )) ret = FALSE;
++            break;
++        case XmlNodeType_Text:
++        case XmlNodeType_CDATA:
++        case XmlNodeType_Whitespace:
++            if (in_select && IXmlReader_GetValue( reader, &value, NULL ) == S_OK) append( &text, value );
++            break;
++        case XmlNodeType_EndElement:
++            if (!in_select) break;
++            in_select = FALSE;
++            value = select_path ? select_path : query_path ? query_path : path;
++            ret = add_filter( query, value, is_file && value == path, text.str, suppress );
++            free( select_path );
++            select_path = NULL;
++            break;
++        default:
++            break;
++        }
++        if (!ret) break;
++    }
++    if (FAILED(hr) || (ret && !query->sources))
++    {
++        SetLastError( ERROR_EVT_INVALID_QUERY );
++        ret = FALSE;
++    }
++    free( query_path );
++    free( select_path );
++    free( text.str );
++    IXmlReader_Release( reader );
++    return ret;
++}
++
++static struct query *open_query( const WCHAR *path, const WCHAR *text, BOOL is_file, BOOL reverse )
++{
++    struct query *query;
++    const WCHAR *p = text;
++    DWORD error;
++    BOOL ret;
++
++    if (!(query = alloc_object( OBJECT_QUERY, sizeof(*query) ))) return NULL;
++    query->reverse = reverse;
++    while (p && (iswspace( *p ) || *p == 0xfeff)) p++;
++    SetLastError( ERROR_EVT_INVALID_QUERY );
++    if (p && *p == '<') ret = add_structured_query( query, path, is_file, p );
++    else ret = add_filter( query, path, is_file, text, FALSE );
++    if (ret) return query;
++    error = GetLastError();
++    free_query( query );
++    SetLastError( error );
++    return NULL;
++}
++
++/* values */
++
++struct writer
++{
++    BYTE  *base;
++    DWORD  pos;
++};
++
++static void *put_data( struct writer *writer, const void *data, DWORD size, DWORD align )
++{
++    BYTE *ret;
++
++    writer->pos = (writer->pos + align - 1) & ~(align - 1);
++    ret = writer->base ? writer->base + writer->pos : NULL;
++    if (ret) memcpy( ret, data, size );
++    writer->pos += size;
++    return ret;
++}
++
++static void put_string( struct writer *writer, EVT_VARIANT *var, const WCHAR *str )
++{
++    void *data = put_data( writer, str, (wcslen( str ) + 1) * sizeof(WCHAR), sizeof(WCHAR) );
++
++    var->Type = EvtVarTypeString;
++    var->StringVal = data;
++}
++
++static void put_system_value( struct writer *writer, EVT_VARIANT *var, const struct event *event, int id )
++{
++    const EVENTLOGRECORD *record = event->record;
++
++    memset( var, 0, sizeof(*var) );
++    switch (id)
++    {
++    case EvtSystemProviderName:
++        put_string( writer, var, event->source );
++        break;
++    case EvtSystemEventID:
++        var->Type = EvtVarTypeUInt16;
++        var->UInt16Val = LOWORD(record->EventID);
++        break;
++    case EvtSystemQualifiers:
++        var->Type = EvtVarTypeUInt16;
++        var->UInt16Val = HIWORD(record->EventID);
++        break;
++    case EvtSystemLevel:
++        var->Type = EvtVarTypeByte;
++        var->ByteVal = get_level( record );
++        break;
++    case EvtSystemTask:
++        var->Type = EvtVarTypeUInt16;
++        var->UInt16Val = record->EventCategory;
++        break;
++    case EvtSystemOpcode:
++    case EvtSystemVersion:
++        var->Type = EvtVarTypeByte;
++        break;
++    case EvtSystemKeywords:
++        var->Type = EvtVarTypeHexInt64;
++        var->UInt64Val = get_keywords( record );
++        break;
++    case EvtSystemTimeCreated:
++        var->Type = EvtVarTypeFileTime;
++        var->FileTimeVal = get_time( record );
++        break;
++    case EvtSystemEventRecordId:
++        var->Type = EvtVarTypeUInt64;
++        var->UInt64Val = record->RecordNumber;
++        break;
++    case EvtSystemProcessID:
++    case EvtSystemThreadID:
++        var->Type = EvtVarTypeUInt32;
++        break;
++    case EvtSystemChannel:
++        put_string( writer, var, event->channel );
++        break;
++    case EvtSystemComputer:
++        put_string( writer, var, event->computer );
++        break;
++    case EvtSystemUserID:
++        if (!record->UserSidLength) break;
++        var->Type = EvtVarTypeSid;
++        var->SidVal = put_data( writer, (const BYTE *)record + record->UserSidOffset, record->UserSidLength, sizeof(DWORD) );
++        break;
++    }
++}
++
++static DWORD render_values( const struct context *context, struct event *event, BYTE *buffer, DWORD *count )
++{
++    const EVENTLOGRECORD *record = event->record;
++    EVT_VARIANT dummy, *vars = (EVT_VARIANT *)buffer;
++    struct writer writer = { buffer };
++    struct node document = {0};
++    const struct node *node;
++    DWORD i;
++
++    document.children = get_tree( event );
++    switch (context->flags)
++    {
++    case EvtRenderContextSystem: *count = EvtSystemPropertyIdEND; break;
++    case EvtRenderContextUser: *count = record->NumStrings + !!record->DataLength; break;
++    default: *count = context->count; break;
++    }
++    writer.pos = *count * sizeof(EVT_VARIANT);
++    for (i = 0; i < *count; i++)
++    {
++        EVT_VARIANT *var = vars ? vars + i : &dummy;
++
++        if (context->flags == EvtRenderContextSystem) put_system_value( &writer, var, event, i );
++        else if (context->flags == EvtRenderContextUser)
++        {
++            memset( var, 0, sizeof(*var) );
++            if (i < record->NumStrings) put_string( &writer, var, get_event_string( event, i ) );
++            else
++            {
++                var->Type = EvtVarTypeBinary;
++                var->Count = record->DataLength;
++                var->BinaryVal = put_data( &writer, (const BYTE *)record + record->DataOffset, record->DataLength, 1 );
++            }
++        }
++        else
++        {
++            node = find_node( context->paths[i], &document, NULL, NULL );
++            memset( var, 0, sizeof(*var) );
++            if (node && node->id >= 0) put_system_value( &writer, var, event, node->id );
++            else if (node && node->text) put_string( &writer, var, node->text );
++        }
++    }
++    return writer.pos;
++}
++
++/* messages */
++
++static const WCHAR *get_level_name( BYTE level )
++{
++    static const WCHAR *const names[] = { L"Information", L"Critical", L"Error", L"Warning", L"Information", L"Verbose" };
++
++    return level < ARRAY_SIZE(names) ? names[level] : L"";
++}
++
++static const WCHAR *get_keyword_name( const EVENTLOGRECORD *record )
++{
++    switch (record->EventType)
++    {
++    case EVENTLOG_AUDIT_SUCCESS: return L"Audit Success";
++    case EVENTLOG_AUDIT_FAILURE: return L"Audit Failure";
++    default:                     return L"Classic";
++    }
++}
++
++/* The message files of a source are in its registry key. */
++static WCHAR *load_message( const struct event *event, const WCHAR *value, DWORD id, const WCHAR *const *args )
++{
++    WCHAR key[1024], files[1024], *file, *next, *message = NULL;
++    DWORD size = sizeof(files), flags = FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_ARGUMENT_ARRAY;
++    HMODULE module;
++    void *redirection;
++    BOOL redirected;
++
++    swprintf( key, ARRAY_SIZE(key), L"%s\\%s\\%s", eventlog_path, event->channel, event->source );
++    if (RegGetValueW( HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_SZ, NULL, files, &size )) return NULL;
++    for (file = files; file && !message; file = next)
++    {
++        if ((next = wcschr( file, ';' ))) *next++ = 0;
++        redirected = Wow64DisableWow64FsRedirection( &redirection );
++        module = LoadLibraryExW( file, NULL, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE );
++        if (redirected) Wow64RevertWow64FsRedirection( redirection );
++        if (!module) continue;
++        if (!FormatMessageW( flags, module, id, 0, (WCHAR *)&message, 0, (va_list *)args )) message = NULL;
++        FreeLibrary( module );
++    }
++    return message;
++}
++
++static WCHAR *get_message( struct event *event, DWORD count, const EVT_VARIANT *values )
++{
++    const WCHAR *args[100];
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(args); i++)
++    {
++        args[i] = L"";
++        if (values)
++        {
++            if (i < count && values[i].Type == EvtVarTypeString && values[i].StringVal) args[i] = values[i].StringVal;
++        }
++        else if (i < event->record->NumStrings) args[i] = get_event_string( event, i );
++    }
++    return load_message( event, L"EventMessageFile", event->record->EventID, args );
++}
++
++static WCHAR *get_task_name( struct event *event )
++{
++    WCHAR *ret, *end;
++
++    if (!event->record->EventCategory) return NULL;
++    if (!(ret = load_message( event, L"CategoryMessageFile", event->record->EventCategory, NULL ))) return NULL;
++    for (end = ret + wcslen( ret ); end > ret && iswspace( end[-1] ); end--) end[-1] = 0;
++    return ret;
++}
++
++static void trim_end( WCHAR *str )
++{
++    WCHAR *end;
++
++    if (str) for (end = str + wcslen( str ); end > str && (end[-1] == '\n' || end[-1] == '\r'); end--) end[-1] = 0;
++}
++
++static void append_element( struct text *text, const WCHAR *name, const WCHAR *value )
++{
++    append( text, L"<" );
++    append( text, name );
++    append( text, L">" );
++    if (value) append_escaped( text, value );
++    append( text, L"</" );
++    append( text, name );
++    append( text, L">" );
++}
++
++static WCHAR *render_xml( struct event *event, BOOL messages, DWORD count, const EVT_VARIANT *values )
++{
++    struct text text = {0};
++    WCHAR *message;
++
++    append_node( &text, get_tree( event ) );
++    if (!messages) return text.str;
++
++    text.len -= wcslen( L"</Event>" );
++    append( &text, L"<RenderingInfo Culture='en-US'>" );
++    message = get_message( event, count, values );
++    trim_end( message );
++    append_element( &text, L"Message", message );
++    LocalFree( message );
++    append_element( &text, L"Level", get_level_name( get_level( event->record ) ) );
++    message = get_task_name( event );
++    append_element( &text, L"Task", message );
++    LocalFree( message );
++    append( &text, L"<Opcode></Opcode><Channel></Channel><Provider></Provider><Keywords>" );
++    append_element( &text, L"Keyword", get_keyword_name( event->record ) );
++    append( &text, L"</Keywords></RenderingInfo></Event>" );
++    return text.str;
++}
++
++static BOOL return_data( const void *data, DWORD size, DWORD buffer_size, void *buffer, DWORD *used, DWORD unit )
++{
++    if (used) *used = size / unit;
++    if (!buffer || buffer_size < size / unit)
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    memcpy( buffer, data, size );
++    return TRUE;
++}
++
++EVT_HANDLE WINAPI EvtOpenSession( EVT_LOGIN_CLASS login_class, void *login, DWORD timeout, DWORD flags )
++{
++    FIXME( "(%u %p %lu %lu): other computers aren't supported\n", login_class, login, timeout, flags );
++    SetLastError( RPC_S_SERVER_UNAVAILABLE );
++    return NULL;
++}
++
++EVT_HANDLE WINAPI EvtQuery( EVT_HANDLE session, const WCHAR *path, const WCHAR *query, DWORD flags )
++{
++    TRACE( "(%p %s %s %#lx)\n", session, debugstr_w(path), debugstr_w(query), flags );
++
++    if (!path && !query)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return NULL;
++    }
++    return open_query( path, query, !!(flags & EvtQueryFilePath), !!(flags & EvtQueryReverseDirection) );
++}
++
++BOOL WINAPI EvtNext( EVT_HANDLE handle, DWORD size, EVT_HANDLE *array, DWORD timeout, DWORD flags, DWORD *ret_count )
++{
++    struct query *query = get_object( handle, OBJECT_QUERY );
++    struct event *event;
++    DWORD count = 0;
++
++    TRACE( "(%p %lu %p %lu %#lx %p)\n", handle, size, array, timeout, flags, ret_count );
++
++    if (!query) return FALSE;
++    if (!array || !size || !ret_count)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    while (count < size && (event = next_event( query ))) array[count++] = event;
++    *ret_count = count;
++    return !!count;
++}
++
++BOOL WINAPI EvtSeek( EVT_HANDLE handle, LONGLONG position, EVT_HANDLE bookmark_handle, DWORD timeout, DWORD flags )
++{
++    struct query *query = get_object( handle, OBJECT_QUERY );
++    LONGLONG index, count = 0, base = 0;
++    struct bookmark *bookmark = NULL;
++    BOOL exact = FALSE, past;
++    struct event *event;
++
++    TRACE( "(%p %s %p %lu %#lx)\n", handle, wine_dbgstr_longlong(position), bookmark_handle, timeout, flags );
++
++    if (!query) return FALSE;
++    switch (flags & EvtSeekOriginMask)
++    {
++    case EvtSeekRelativeToFirst:
++    case EvtSeekRelativeToLast:
++        break;
++    case EvtSeekRelativeToCurrent:
++        base = query->index;
++        break;
++    case EvtSeekRelativeToBookmark:
++        if (!(bookmark = get_object( bookmark_handle, OBJECT_BOOKMARK ))) return FALSE;
++        break;
++    default:
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    /* the number of matching events is only known after looking at all of them */
++    if (!reset_query( query )) return FALSE;
++    while ((event = next_event( query )))
++    {
++        if (bookmark)
++        {
++            past = query->reverse ? event->record->RecordNumber > bookmark->id : event->record->RecordNumber < bookmark->id;
++            if (past || wcsicmp( event->channel, bookmark->channel )) base = count + 1;
++            else if (event->record->RecordNumber == bookmark->id) exact = TRUE;
++        }
++        count++;
++        free_event( event );
++    }
++    if (GetLastError() != ERROR_NO_MORE_ITEMS || !reset_query( query )) return FALSE;
++    if ((flags & EvtSeekOriginMask) == EvtSeekRelativeToLast) base = count - 1;
++    if (bookmark && flags & EvtSeekStrict && !exact)
++    {
++        SetLastError( ERROR_NOT_FOUND );
++        return FALSE;
++    }
++    index = base + position;
++    if (bookmark && !exact && position > 0) index--;
++    if (index < 0 || index > count)
++    {
++        if (flags & EvtSeekStrict)
++        {
++            SetLastError( ERROR_NOT_FOUND );
++            return FALSE;
++        }
++        index = index < 0 ? 0 : max( count - 1, 0 );
++    }
++    while (index-- > 0 && (event = next_event( query ))) free_event( event );
++    return TRUE;
++}
++
++EVT_HANDLE WINAPI EvtCreateRenderContext( DWORD count, const WCHAR **paths, DWORD flags )
++{
++    struct context *context;
++    struct parser parser;
++    DWORD i;
++
++    TRACE( "(%lu %p %#lx)\n", count, paths, flags );
++
++    if (flags > EvtRenderContextUser || (flags == EvtRenderContextValues) != (count && paths))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return NULL;
++    }
++    if (!(context = alloc_object( OBJECT_CONTEXT, sizeof(*context) ))) return NULL;
++    context->flags = flags;
++    if (count && !(context->paths = calloc( count, sizeof(*context->paths) )))
++    {
++        free( context );
++        return NULL;
++    }
++    for (i = 0; i < count; i++)
++    {
++        memset( &parser, 0, sizeof(parser) );
++        parser.pos = paths[i];
++        context->count = i + 1;
++        context->paths[i] = parse_path( &parser );
++        skip_space( &parser );
++        if (!parser.failed && !*parser.pos) continue;
++        EvtClose( context );
++        SetLastError( ERROR_EVT_INVALID_QUERY );
++        return NULL;
++    }
++    return context;
++}
++
++BOOL WINAPI EvtRender( EVT_HANDLE context_handle, EVT_HANDLE fragment, DWORD flags, DWORD size, void *buffer, DWORD *used, DWORD *count )
++{
++    struct bookmark *bookmark;
++    struct context *context;
++    struct event *event;
++    WCHAR *xml = NULL;
++    DWORD needed, value_count = 0;
++    BOOL ret;
++
++    TRACE( "(%p %p %#lx %lu %p %p %p)\n", context_handle, fragment, flags, size, buffer, used, count );
++
++    if (!used)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (count) *count = 0;
++    switch (flags)
++    {
++    case EvtRenderEventValues:
++        if (!(context = get_object( context_handle, OBJECT_CONTEXT )) || !(event = get_object( fragment, OBJECT_EVENT ))) return FALSE;
++        needed = render_values( context, event, NULL, &value_count );
++        *used = needed;
++        if (count) *count = value_count;
++        if (!buffer || size < needed)
++        {
++            SetLastError( ERROR_INSUFFICIENT_BUFFER );
++            return FALSE;
++        }
++        render_values( context, event, buffer, &value_count );
++        return TRUE;
++
++    case EvtRenderEventXml:
++        if (!(event = get_object( fragment, OBJECT_EVENT ))) return FALSE;
++        xml = render_xml( event, FALSE, 0, NULL );
++        break;
++
++    case EvtRenderBookmark:
++        if (!(bookmark = get_object( fragment, OBJECT_BOOKMARK ))) return FALSE;
++        if (bookmark->channel)
++        {
++            size_t len = wcslen( bookmark->channel ) + 128;
++
++            if ((xml = malloc( len * sizeof(WCHAR) )))
++                swprintf( xml, len, L"<BookmarkList>\r\n  <Bookmark Channel='%s' RecordId='%I64u' IsCurrent='true'/>\r\n</BookmarkList>",
++                          bookmark->channel, bookmark->id );
++        }
++        else xml = wcsdup( L"<BookmarkList>\r\n</BookmarkList>" );
++        break;
++
++    default:
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!xml) return FALSE;
++    ret = return_data( xml, (wcslen( xml ) + 1) * sizeof(WCHAR), size, buffer, used, 1 );
++    free( xml );
++    return ret;
++}
++
++EVT_HANDLE WINAPI EvtCreateBookmark( const WCHAR *xml )
++{
++    struct bookmark *bookmark;
++    IXmlReader *reader;
++    const WCHAR *name;
++    XmlNodeType type;
++    WCHAR *value;
++    BOOL valid = FALSE;
++
++    TRACE( "(%s)\n", debugstr_w(xml) );
++
++    if (!(bookmark = alloc_object( OBJECT_BOOKMARK, sizeof(*bookmark) )) || !xml) return bookmark;
++    if ((reader = open_xml( xml )))
++    {
++        while (IXmlReader_Read( reader, &type ) == S_OK)
++        {
++            if (type != XmlNodeType_Element || IXmlReader_GetLocalName( reader, &name, NULL ) != S_OK) continue;
++            if (!wcscmp( name, L"BookmarkList" )) valid = TRUE;
++            if (wcscmp( name, L"Bookmark" )) continue;
++            free( bookmark->channel );
++            bookmark->channel = get_attribute( reader, L"Channel" );
++            if ((value = get_attribute( reader, L"RecordId" ))) bookmark->id = _wcstoui64( value, NULL, 10 );
++            free( value );
++        }
++        IXmlReader_Release( reader );
++    }
++    if (valid) return bookmark;
++    EvtClose( bookmark );
++    SetLastError( ERROR_EVT_MALFORMED_XML_TEXT );
++    return NULL;
++}
++
++BOOL WINAPI EvtUpdateBookmark( EVT_HANDLE bookmark_handle, EVT_HANDLE event_handle )
++{
++    struct bookmark *bookmark = get_object( bookmark_handle, OBJECT_BOOKMARK );
++    struct event *event = get_object( event_handle, OBJECT_EVENT );
++
++    TRACE( "(%p %p)\n", bookmark_handle, event_handle );
++
++    if (!bookmark || !event) return FALSE;
++    free( bookmark->channel );
++    bookmark->channel = wcsdup( event->channel );
++    bookmark->id = event->record->RecordNumber;
++    return TRUE;
++}
++
++BOOL WINAPI EvtGetEventInfo( EVT_HANDLE handle, EVT_EVENT_PROPERTY_ID id, DWORD size, EVT_VARIANT *buffer, DWORD *used )
++{
++    struct event *event = get_object( handle, OBJECT_EVENT );
++    EVT_VARIANT var = {{0}};
++    struct writer writer = { NULL, sizeof(var) };
++    BOOL ret;
++
++    TRACE( "(%p %u %lu %p %p)\n", handle, id, size, buffer, used );
++
++    if (!event) return FALSE;
++    switch (id)
++    {
++    case EvtEventQueryIDs:
++        var.Type = EvtVarTypeUInt32 | EVT_VARIANT_TYPE_ARRAY;
++        break;
++    case EvtEventPath:
++        put_string( &writer, &var, event->channel );
++        break;
++    default:
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    ret = buffer && size >= writer.pos;
++    if (used) *used = writer.pos;
++    if (!ret)
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    if (id == EvtEventPath)
++    {
++        writer.base = (BYTE *)buffer;
++        writer.pos = sizeof(var);
++        put_string( &writer, &var, event->channel );
++    }
++    *buffer = var;
++    return TRUE;
++}
++
++EVT_HANDLE WINAPI EvtOpenPublisherMetadata( EVT_HANDLE session, const WCHAR *name, const WCHAR *file, LCID locale, DWORD flags )
++{
++    struct publisher *publisher;
++    WCHAR *channel, path[512];
++    BOOL found = FALSE;
++    WCHAR id[256];
++    DWORD i, size;
++    HKEY key;
++
++    TRACE( "(%p %s %s %#lx %#lx)\n", session, debugstr_w(name), debugstr_w(file), locale, flags );
++
++    if (!name)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return NULL;
++    }
++    channel = find_channel( name );
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%s", eventlog_path, channel );
++    free( channel );
++    if (key_exists( path, name )) found = TRUE;
++    else if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, publishers_path, 0, KEY_READ, &key ))
++    {
++        for (i = 0; !found && (size = ARRAY_SIZE(id), !RegEnumKeyExW( key, i, id, &size, NULL, NULL, NULL, NULL )); i++)
++        {
++            size = sizeof(path);
++            found = !wcsicmp( id, name ) || (!RegGetValueW( key, id, NULL, RRF_RT_REG_SZ, NULL, path, &size ) && !wcsicmp( path, name ));
++        }
++        RegCloseKey( key );
++    }
++    if (!found)
++    {
++        SetLastError( ERROR_EVT_PUBLISHER_METADATA_NOT_FOUND );
++        return NULL;
++    }
++    if ((publisher = alloc_object( OBJECT_PUBLISHER, sizeof(*publisher) + wcslen( name ) * sizeof(WCHAR) ))) wcscpy( publisher->name, name );
++    return publisher;
++}
++
++BOOL WINAPI EvtFormatMessage( EVT_HANDLE publisher, EVT_HANDLE handle, DWORD id, DWORD count, EVT_VARIANT *values, DWORD flags,
++                              DWORD size, WCHAR *buffer, DWORD *used )
++{
++    WCHAR *message = NULL, *xml = NULL;
++    const WCHAR *text = NULL;
++    struct event *event;
++    BOOL ret;
++
++    TRACE( "(%p %p %#lx %lu %p %#lx %lu %p %p)\n", publisher, handle, id, count, values, flags, size, buffer, used );
++
++    if (!used)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    *used = 0;
++    if (flags == EvtFormatMessageId)
++    {
++        SetLastError( ERROR_EVT_MESSAGE_ID_NOT_FOUND );
++        return FALSE;
++    }
++    if (!(event = get_object( handle, OBJECT_EVENT ))) return FALSE;
++    switch (flags)
++    {
++    case EvtFormatMessageEvent:
++        text = message = get_message( event, count, values );
++        trim_end( message );
++        break;
++    case EvtFormatMessageLevel:
++        text = get_level_name( get_level( event->record ) );
++        break;
++    case EvtFormatMessageTask:
++        text = message = get_task_name( event );
++        break;
++    case EvtFormatMessageKeyword:
++        text = get_keyword_name( event->record );
++        break;
++    case EvtFormatMessageXml:
++        text = xml = render_xml( event, TRUE, count, values );
++        break;
++    case EvtFormatMessageOpcode:
++    case EvtFormatMessageChannel:
++    case EvtFormatMessageProvider:
++        break;
++    default:
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!text)
++    {
++        SetLastError( ERROR_EVT_MESSAGE_NOT_FOUND );
++        return FALSE;
++    }
++    ret = return_data( text, (wcslen( text ) + 1) * sizeof(WCHAR), size, buffer, used, sizeof(WCHAR) );
++    /* a list of strings */
++    if (flags == EvtFormatMessageKeyword)
++    {
++        if (ret && size <= *used)
++        {
++            SetLastError( ERROR_INSUFFICIENT_BUFFER );
++            ret = FALSE;
++        }
++        else if (ret) buffer[*used] = 0;
++        ++*used;
++    }
++    LocalFree( message );
++    free( xml );
++    return ret;
++}
++
++EVT_HANDLE WINAPI EvtOpenLog( EVT_HANDLE session, const WCHAR *path, DWORD flags )
++{
++    struct log *log;
++    HANDLE handle;
++
++    TRACE( "(%p %s %#lx)\n", session, debugstr_w(path), flags );
++
++    if (!path || (flags != EvtOpenChannelPath && flags != EvtOpenFilePath))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return NULL;
++    }
++    if (flags == EvtOpenFilePath)
++    {
++        if (!(handle = OpenBackupEventLogW( NULL, path ))) return NULL;
++    }
++    else if (!open_channel( path, &handle )) return NULL;
++    if (!(log = alloc_object( OBJECT_LOG, sizeof(*log) ))) return NULL;
++    log->handle = handle;
++    if (flags == EvtOpenFilePath) log->path = wcsdup( path );
++    else
++    {
++        log->path = malloc( (wcslen( path ) + MAX_PATH) * sizeof(WCHAR) );
++        GetSystemDirectoryW( log->path, MAX_PATH );
++        wcscat( log->path, L"\\winevt\\Logs\\" );
++        wcscat( log->path, path );
++        wcscat( log->path, L".evtx" );
++    }
++    return log;
++}
++
++BOOL WINAPI EvtGetLogInfo( EVT_HANDLE handle, EVT_LOG_PROPERTY_ID id, DWORD size, EVT_VARIANT *buffer, DWORD *used )
++{
++    struct log *log = get_object( handle, OBJECT_LOG );
++    WIN32_FILE_ATTRIBUTE_DATA data = {0};
++    EVENTLOG_FULL_INFORMATION full = {0};
++    EVT_VARIANT var = {{0}};
++    void *redirection;
++    DWORD value = 0;
++
++    TRACE( "(%p %u %lu %p %p)\n", handle, id, size, buffer, used );
++
++    if (!log) return FALSE;
++    if (used) *used = sizeof(var);
++    if (!buffer || size < sizeof(var))
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    if (Wow64DisableWow64FsRedirection( &redirection ))
++    {
++        GetFileAttributesExW( log->path, GetFileExInfoStandard, &data );
++        Wow64RevertWow64FsRedirection( redirection );
++    }
++    else GetFileAttributesExW( log->path, GetFileExInfoStandard, &data );
++    switch (id)
++    {
++    case EvtLogCreationTime:
++    case EvtLogLastAccessTime:
++    case EvtLogLastWriteTime:
++    {
++        const FILETIME *time = id == EvtLogCreationTime ? &data.ftCreationTime :
++                               id == EvtLogLastAccessTime ? &data.ftLastAccessTime : &data.ftLastWriteTime;
++
++        var.Type = EvtVarTypeFileTime;
++        var.FileTimeVal = ((ULONGLONG)time->dwHighDateTime << 32) | time->dwLowDateTime;
++        break;
++    }
++    case EvtLogFileSize:
++        var.Type = EvtVarTypeUInt64;
++        var.UInt64Val = ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
++        break;
++    case EvtLogAttributes:
++        var.Type = EvtVarTypeUInt32;
++        var.UInt32Val = data.dwFileAttributes;
++        break;
++    case EvtLogNumberOfLogRecords:
++        if (log->handle && !GetNumberOfEventLogRecords( log->handle, &value )) return FALSE;
++        var.Type = EvtVarTypeUInt64;
++        var.UInt64Val = value;
++        break;
++    case EvtLogOldestRecordNumber:
++        if (log->handle && !GetOldestEventLogRecord( log->handle, &value )) return FALSE;
++        var.Type = EvtVarTypeUInt64;
++        var.UInt64Val = value;
++        break;
++    case EvtLogFull:
++        if (log->handle) GetEventLogInformation( log->handle, EVENTLOG_FULL_INFO, &full, sizeof(full), &value );
++        var.Type = EvtVarTypeBoolean;
++        var.BooleanVal = full.dwFull;
++        break;
++    default:
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    *buffer = var;
++    return TRUE;
++}
++
++BOOL WINAPI EvtClearLog( EVT_HANDLE session, const WCHAR *channel, const WCHAR *file, DWORD flags )
++{
++    HANDLE log;
++    DWORD error;
++    BOOL ret;
++
++    TRACE( "(%p %s %s %#lx)\n", session, debugstr_w(channel), debugstr_w(file), flags );
++
++    if (!channel)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!open_channel( channel, &log )) return FALSE;
++    if (!log) return TRUE;
++    ret = ClearEventLogW( log, file );
++    error = GetLastError();
++    CloseEventLog( log );
++    SetLastError( error );
++    return ret;
++}
++
++BOOL WINAPI EvtExportLog( EVT_HANDLE session, const WCHAR *path, const WCHAR *text, const WCHAR *file, DWORD flags )
++{
++    /* the header and the end record of the documented format, see eventlog.c in advapi32 */
++    DWORD header[12] = { 0x30, 0x654c664c, 1, 1, 0x30, 0x30, 1, 0, 0, 0, 0, 0x30 };
++    DWORD end[10] = { 0x28, 0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x30, 0, 0, 0, 0x28 };
++    struct query *query;
++    struct event *event;
++    DWORD count, error;
++    HANDLE handle;
++    BOOL ret;
++
++    TRACE( "(%p %s %s %s %#lx)\n", session, debugstr_w(path), debugstr_w(text), debugstr_w(file), flags );
++
++    if (!file || (!path && !text))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!(query = open_query( path, text, !!(flags & EvtExportLogFilePath), FALSE ))) return FALSE;
++    handle = CreateFileW( file, GENERIC_WRITE, 0, NULL, flags & EvtExportLogOverwrite ? CREATE_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0 );
++    if (handle == INVALID_HANDLE_VALUE)
++    {
++        error = GetLastError();
++        free_query( query );
++        SetLastError( error );
++        return FALSE;
++    }
++    ret = WriteFile( handle, header, sizeof(header), &count, NULL );
++    while (ret && (event = next_event( query )))
++    {
++        /* the numbers of the records in a file have no gaps */
++        event->record->RecordNumber = header[6]++;
++        header[7] = 1;
++        header[5] += event->record->Length;
++        ret = WriteFile( handle, event->record, event->record->Length, &count, NULL );
++        free_event( event );
++    }
++    if (ret && GetLastError() != ERROR_NO_MORE_ITEMS) ret = FALSE;
++    end[6] = header[5];
++    end[7] = header[6];
++    end[8] = header[7];
++    ret = ret && WriteFile( handle, end, sizeof(end), &count, NULL ) && !SetFilePointer( handle, 0, NULL, FILE_BEGIN ) &&
++          WriteFile( handle, header, sizeof(header), &count, NULL );
++    error = GetLastError();
++    CloseHandle( handle );
++    free_query( query );
++    if (!ret) DeleteFileW( file );
++    SetLastError( error );
++    return ret;
++}
++
++static DWORD WINAPI subscription_thread( void *arg )
++{
++    struct query *query = arg;
++    HANDLE handles[2] = { query->stop, query->changed };
++    struct event *event;
++
++    do
++    {
++        while (query->thread && (event = next_event( query )))
++        {
++            query->callback( EvtSubscribeActionDeliver, query->context, event );
++            free_event( event );
++        }
++    } while (query->thread && WaitForMultipleObjects( 2, handles, FALSE, INFINITE ) == 1);
++    /* the callback closed the subscription */
++    if (!query->thread) free_query( query );
++    return 0;
++}
++
++EVT_HANDLE WINAPI EvtSubscribe( EVT_HANDLE session, HANDLE signal, const WCHAR *path, const WCHAR *text, EVT_HANDLE bookmark_handle,
++                                void *context, EVT_SUBSCRIBE_CALLBACK callback, DWORD flags )
++{
++    struct bookmark *bookmark = NULL;
++    struct source *source;
++    struct query *query;
++    DWORD oldest, count, needed, error;
++    HANDLE event;
++
++    TRACE( "(%p %p %s %s %p %p %p %#lx)\n", session, signal, debugstr_w(path), debugstr_w(text), bookmark_handle, context, callback, flags );
++
++    if (!(flags & EvtSubscribeOriginMask) || !signal == !callback ||
++        ((flags & EvtSubscribeOriginMask) == EvtSubscribeStartAfterBookmark) != !!bookmark_handle)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return NULL;
++    }
++    if (bookmark_handle && !(bookmark = get_object( bookmark_handle, OBJECT_BOOKMARK ))) return NULL;
++    if (!(query = open_query( path, text, FALSE, FALSE ))) return NULL;
++    if (bookmark && !EvtSeek( query, 1, bookmark, 0, EvtSeekRelativeToBookmark | (flags & EvtSubscribeStrict) )) goto failed;
++    query->callback = callback;
++    query->context = context;
++    if (callback)
++    {
++        query->changed = CreateEventW( NULL, FALSE, FALSE, NULL );
++        query->stop = CreateEventW( NULL, TRUE, FALSE, NULL );
++    }
++    event = callback ? query->changed : signal;
++
++    for (source = query->sources; source; source = source->next)
++    {
++        if (!source->log) continue;
++        if (!NotifyChangeEventLog( source->log, event )) goto failed;
++        if ((flags & EvtSubscribeOriginMask) != EvtSubscribeToFutureEvents) continue;
++        /* reading goes on behind the newest record */
++        if (!GetOldestEventLogRecord( source->log, &oldest ) || !GetNumberOfEventLogRecords( source->log, &count )) goto failed;
++        if (!count) continue;
++        source->skip = oldest + count - 1;
++        source->size = 0x10000;
++        if (!(source->buffer = malloc( source->size ))) goto failed;
++        while (!ReadEventLogW( source->log, EVENTLOG_SEEK_READ | EVENTLOG_FORWARDS_READ, source->skip, source->buffer, source->size,
++                               &source->used, &needed ))
++        {
++            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) goto failed;
++            free( source->buffer );
++            source->size = needed;
++            if (!(source->buffer = malloc( needed ))) goto failed;
++        }
++    }
++    if (!callback)
++    {
++        if ((flags & EvtSubscribeOriginMask) != EvtSubscribeToFutureEvents) SetEvent( signal );
++        return query;
++    }
++    query->thread = CreateThread( NULL, 0, subscription_thread, query, CREATE_SUSPENDED, &query->thread_id );
++    if (!query->thread) goto failed;
++    ResumeThread( query->thread );
++    return query;
++
++failed:
++    error = GetLastError();
++    free_query( query );
++    SetLastError( error );
++    return NULL;
++}
++
++EVT_HANDLE WINAPI EvtOpenChannelEnum( EVT_HANDLE session, DWORD flags )
++{
++    TRACE( "(%p %#lx)\n", session, flags );
++
++    return alloc_object( OBJECT_CHANNEL_ENUM, sizeof(struct channel_enum) );
++}
++
++BOOL WINAPI EvtNextChannelPath( EVT_HANDLE handle, DWORD size, WCHAR *buffer, DWORD *used )
++{
++    struct channel_enum *channels = get_object( handle, OBJECT_CHANNEL_ENUM );
++    WCHAR name[256];
++    LSTATUS ret;
++    DWORD len;
++    HKEY key;
++
++    TRACE( "(%p %lu %p %p)\n", handle, size, buffer, used );
++
++    if (!channels) return FALSE;
++    if (!used)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    for (; channels->part < 2; channels->part++, channels->index = 0)
++    {
++        if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, channels->part ? channels_path : eventlog_path, 0, KEY_READ, &key )) continue;
++        do
++        {
++            len = ARRAY_SIZE(name);
++            ret = RegEnumKeyExW( key, channels->index, name, &len, NULL, NULL, NULL, NULL );
++            if (ret || channels->part || wcsicmp( name, L"Parameters" )) break;
++            channels->index++;
++        } while (1);
++        RegCloseKey( key );
++        if (ret) continue;
++        if (!return_data( name, (len + 1) * sizeof(WCHAR), size, buffer, used, sizeof(WCHAR) )) return FALSE;
++        channels->index++;
++        return TRUE;
++    }
++    if (channels->part == 2)
++    {
++        if (!return_data( L"Setup", sizeof(L"Setup"), size, buffer, used, sizeof(WCHAR) )) return FALSE;
++        channels->part++;
++        return TRUE;
++    }
++    SetLastError( ERROR_NO_MORE_ITEMS );
++    return FALSE;
++}
++
++DWORD WINAPI EvtGetExtendedStatus( DWORD size, WCHAR *buffer, DWORD *used )
++{
++    TRACE( "(%lu %p %p)\n", size, buffer, used );
++
++    if (used) *used = 0;
++    return ERROR_NOT_FOUND;
++}
++
++BOOL WINAPI EvtCancel( EVT_HANDLE handle )
++{
++    TRACE( "(%p)\n", handle );
++    return TRUE;
++}
++
++BOOL WINAPI EvtClose( EVT_HANDLE handle )
++{
++    struct object *obj = handle;
++    DWORD i;
++
++    TRACE( "(%p)\n", handle );
++
++    if (!obj || (ULONG_PTR)obj & 7 || obj->magic != OBJECT_MAGIC)
++    {
++        SetLastError( ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++    switch (obj->type)
++    {
++    case OBJECT_EVENT:
++        free_event( (struct event *)obj );
++        return TRUE;
++    case OBJECT_QUERY:
++        free_query( (struct query *)obj );
++        return TRUE;
++    case OBJECT_CONTEXT:
++        for (i = 0; i < ((struct context *)obj)->count; i++) free_path( ((struct context *)obj)->paths[i] );
++        free( ((struct context *)obj)->paths );
++        break;
++    case OBJECT_BOOKMARK:
++        free( ((struct bookmark *)obj)->channel );
++        break;
++    case OBJECT_LOG:
++        if (((struct log *)obj)->handle) CloseEventLog( ((struct log *)obj)->handle );
++        free( ((struct log *)obj)->path );
++        break;
++    default:
++        break;
++    }
++    obj->magic = 0;
++    free( obj );
++    return TRUE;
++}
+diff --git a/dlls/wevtapi/main.c b/dlls/wevtapi/main.c
+index c69bb33a..1f41c884 100644
+--- a/dlls/wevtapi/main.c
++++ b/dlls/wevtapi/main.c
+@@ -28,18 +28,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(wevtapi);
+ 
+ static const WCHAR log_pathW[] = L"C:\\windows\\temp\\evt.log";
+ 
+-EVT_HANDLE WINAPI EvtOpenSession(EVT_LOGIN_CLASS login_class, void *login, DWORD timeout, DWORD flags)
+-{
+-    FIXME("(%u %p %lu %lu) stub\n", login_class, login, timeout, flags);
+-    return NULL;
+-}
+-
+-EVT_HANDLE WINAPI EvtOpenLog(EVT_HANDLE session, const WCHAR *path, DWORD flags)
+-{
+-    FIXME("(%p %s %lu) stub\n", session, debugstr_w(path), flags);
+-    return NULL;
+-}
+-
+ BOOL WINAPI EvtGetChannelConfigProperty(EVT_HANDLE ChannelConfig,
+                                         EVT_CHANNEL_CONFIG_PROPERTY_ID PropertyId,
+                                         DWORD Flags,
+@@ -83,85 +71,15 @@ BOOL WINAPI EvtSetChannelConfigProperty(EVT_HANDLE ChannelConfig,
+     return TRUE;
+ }
+ 
+-EVT_HANDLE WINAPI EvtSubscribe(EVT_HANDLE Session, HANDLE SignalEvent, LPCWSTR ChannelPath,
+-                               LPCWSTR Query, EVT_HANDLE Bookmark, PVOID context,
+-                               EVT_SUBSCRIBE_CALLBACK Callback, DWORD Flags)
+-{
+-    FIXME("(%p %p %s %s %p %p %p %lu) stub\n", Session, SignalEvent, debugstr_w(ChannelPath),
+-          debugstr_w(Query), Bookmark, context, Callback, Flags);
+-    return NULL;
+-}
+-
+-EVT_HANDLE WINAPI EvtOpenChannelEnum(EVT_HANDLE session, DWORD flags)
+-{
+-    FIXME("(%p %lu) stub\n", session, flags);
+-    return NULL;
+-}
+-
+-BOOL WINAPI EvtNextChannelPath(EVT_HANDLE channel_enum, DWORD buffer_len, WCHAR *buffer, DWORD *used)
+-{
+-    FIXME("(%p %lu %p %p) stub\n", channel_enum, buffer_len, buffer, used);
+-    return FALSE;
+-}
+-
+ EVT_HANDLE WINAPI EvtOpenChannelConfig(EVT_HANDLE Session, LPCWSTR ChannelPath, DWORD Flags)
+ {
+     FIXME("(%p %s %lu) stub\n", Session, debugstr_w(ChannelPath), Flags);
+     return (EVT_HANDLE)0xdeadbeef;
+ }
+ 
+-EVT_HANDLE WINAPI EvtQuery(EVT_HANDLE session, const WCHAR *path, const WCHAR *query, DWORD flags)
+-{
+-    FIXME("(%p %s %s %lu) stub\n", session, debugstr_w(path), debugstr_w(query), flags);
+-    return NULL;
+-}
+-
+ BOOL WINAPI EvtSaveChannelConfig(EVT_HANDLE channel, DWORD flags)
+ {
+     FIXME("(%p,%08lx) stub\n", channel, flags);
+     return TRUE;
+ }
+ 
+-BOOL WINAPI EvtClose(EVT_HANDLE handle)
+-{
+-    FIXME("(%p) stub\n", handle);
+-    return TRUE;
+-}
+-
+-BOOL WINAPI EvtNext(EVT_HANDLE result_set, DWORD size, EVT_HANDLE *array, DWORD timeout, DWORD flags, DWORD *ret_count)
+-{
+-    FIXME("(%p %lu %p %lu %#lx %p) stub!\n", result_set, size, array, timeout, flags, ret_count);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
+-}
+-
+-BOOL WINAPI EvtExportLog(EVT_HANDLE session, const WCHAR *path, const WCHAR *query, const WCHAR *file, DWORD flags)
+-{
+-    FIXME("(%p %s %s %s %#lx) stub!\n", session, debugstr_w(path), debugstr_w(query), debugstr_w(file), flags);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
+-}
+-
+-EVT_HANDLE WINAPI EvtCreateBookmark(const WCHAR *bookmark_xml)
+-{
+-    FIXME("(%s) stub!\n", debugstr_w(bookmark_xml));
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return NULL;
+-}
+-
+-EVT_HANDLE WINAPI EvtCreateRenderContext(DWORD pathcount, const WCHAR **paths, DWORD flags)
+-{
+-    FIXME("(%lu %p %#lx) stub!\n", pathcount, paths, flags);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return NULL;
+-}
+-
+-BOOL WINAPI EvtRender(EVT_HANDLE context, EVT_HANDLE fragment, DWORD flags, DWORD size, void *buffer,
+-        DWORD *used, DWORD *count)
+-{
+-    FIXME("(%p %p %lu %lu %p %p %p) stub!\n", context, fragment, flags, size, buffer, used, count);
+-    if (used) *used = 0;
+-    if (count) *count = 0;
+-    SetLastError(ERROR_INVALID_HANDLE);
+-    return FALSE;
+-}
+diff --git a/dlls/wevtapi/tests/wevtapi.c b/dlls/wevtapi/tests/wevtapi.c
+index f304ce98..4c0b2ed9 100644
+--- a/dlls/wevtapi/tests/wevtapi.c
++++ b/dlls/wevtapi/tests/wevtapi.c
+@@ -20,6 +20,7 @@
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "winerror.h"
+ #include "winevt.h"
+ #include "wine/test.h"
+ 
+@@ -66,7 +67,466 @@ static void test_EvtGetChannelConfigProperty(void)
+     RegCloseKey(key);
+ }
+ 
++static const WCHAR channel[] = L"Winetest";
++static const WCHAR log_key[] = L"System\\CurrentControlSet\\Services\\EventLog\\Winetest";
++
++static void report(HANDLE source, WORD type, DWORD id, const WCHAR *first, const WCHAR *second, void *data, DWORD size)
++{
++    const WCHAR *strings[] = {first, second};
++    BOOL ret;
++
++    ret = ReportEventW(source, type, 0, id, NULL, second ? 2 : 1, size, strings, data);
++    ok(ret, "ReportEvent error %lu\n", GetLastError());
++}
++
++static DWORD get_id(EVT_HANDLE event)
++{
++    static BYTE buffer[4096];
++    const EVT_VARIANT *values = (const EVT_VARIANT *)buffer;
++    const WCHAR *path = L"Event/System/EventID";
++    EVT_HANDLE context;
++    DWORD used, count;
++    BOOL ret;
++
++    context = EvtCreateRenderContext(1, &path, EvtRenderContextValues);
++    ok(!!context, "got error %lu\n", GetLastError());
++    ret = EvtRender(context, event, EvtRenderEventValues, sizeof(buffer), buffer, &used, &count);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(count == 1, "got %lu\n", count);
++    ok(values[0].Type == EvtVarTypeUInt16, "got type %lu\n", values[0].Type);
++    EvtClose(context);
++    return values[0].UInt16Val;
++}
++
++/* the ids of all events that are left */
++#define check_ids(query, ...) do { const DWORD ids[] = {__VA_ARGS__}; check_ids_(__LINE__, query, ids, ARRAY_SIZE(ids)); } while (0)
++static void check_ids_(int line, EVT_HANDLE query, const DWORD *ids, unsigned int count)
++{
++    EVT_HANDLE events[10];
++    DWORD i, returned;
++    BOOL ret;
++
++    ok_(__FILE__, line)(!!query, "no query, error %lu\n", GetLastError());
++    if (!query) return;
++    returned = 0;
++    ret = EvtNext(query, ARRAY_SIZE(events), events, 1000, 0, &returned);
++    if (count) ok_(__FILE__, line)(ret, "got error %lu\n", GetLastError());
++    ok_(__FILE__, line)(returned == count, "got %lu events\n", returned);
++    for (i = 0; i < returned; i++)
++    {
++        if (i < count) ok_(__FILE__, line)(get_id(events[i]) == ids[i], "%lu: got id %lu\n", i, get_id(events[i]));
++        EvtClose(events[i]);
++    }
++    SetLastError(0xdeadbeef);
++    ret = EvtNext(query, ARRAY_SIZE(events), events, 100, 0, &returned);
++    ok_(__FILE__, line)(!ret, "got more events\n");
++    ok_(__FILE__, line)(GetLastError() == ERROR_NO_MORE_ITEMS, "got error %lu\n", GetLastError());
++}
++
++static void test_queries(void)
++{
++    static const struct
++    {
++        const WCHAR *query;
++        DWORD count;
++        DWORD ids[4];
++    }
++    tests[] =
++    {
++        {NULL, 4, {1, 2, 3, 4}},
++        {L"*", 4, {1, 2, 3, 4}},
++        {L"*[System[(EventID=2)]]", 1, {2}},
++        {L"*[System[(EventID=2 or EventID=4)]]", 2, {2, 4}},
++        {L"*[System[(EventID>=2) and (EventID<4)]]", 2, {2, 3}},
++        {L"*[System/EventID != 2]", 3, {1, 3, 4}},
++        {L"Event/System[EventID=3]", 1, {3}},
++        {L"Event[System[EventID=3]]", 1, {3}},
++        {L"*[System[Level=2 or Level=3]]", 2, {1, 2}},
++        {L"*[System[Provider[@Name='Winetest'] and Level=3]]", 1, {2}},
++        {L"*[System[Provider[@Name='other']]]", 0},
++        {L"*[System[TimeCreated[timediff(@SystemTime) <= 3600000]]]", 4, {1, 2, 3, 4}},
++        {L"*[System[TimeCreated[timediff(@SystemTime) > 3600000]]]", 0},
++        {L"*[System[TimeCreated[@SystemTime > '2001-02-03T04:05:06.789Z']]]", 4, {1, 2, 3, 4}},
++        {L"*[System[TimeCreated[@SystemTime<='2001-02-03T04:05:06.789Z']]]", 0},
++        {L"*[System[band(Keywords,0x10000000000000)]]", 1, {4}},
++        {L"*[EventData[Data='text']]", 2, {1, 3}},
++        {L"*[EventData/Data='second']", 1, {3}},
++        {L"*[System[Security[@UserID]]]", 0},
++    };
++    static const WCHAR *const invalid[] = {L"*[System[EventID=]", L"*[System[(EventID=2]]", L"nothing here", L"*[System[EventID=2]"};
++    WCHAR xml[1024];
++    EVT_HANDLE query;
++    unsigned int i, j;
++    DWORD count;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context("%s", debugstr_w(tests[i].query));
++        query = EvtQuery(NULL, channel, tests[i].query, EvtQueryChannelPath);
++        check_ids_(__LINE__, query, tests[i].ids, tests[i].count);
++        EvtClose(query);
++        winetest_pop_context();
++    }
++
++    query = EvtQuery(NULL, channel, NULL, EvtQueryChannelPath | EvtQueryReverseDirection);
++    check_ids(query, 4, 3, 2, 1);
++    EvtClose(query);
++
++    for (i = 0; i < ARRAY_SIZE(invalid); i++)
++    {
++        SetLastError(0xdeadbeef);
++        query = EvtQuery(NULL, channel, invalid[i], EvtQueryChannelPath);
++        ok(!query, "%s: got a query\n", debugstr_w(invalid[i]));
++        ok(GetLastError() == ERROR_EVT_INVALID_QUERY, "%s: got error %lu\n", debugstr_w(invalid[i]), GetLastError());
++    }
++    SetLastError(0xdeadbeef);
++    query = EvtQuery(NULL, L"Winetest no such channel", NULL, EvtQueryChannelPath);
++    ok(!query, "got a query\n");
++    ok(GetLastError() == ERROR_EVT_CHANNEL_NOT_FOUND, "got error %lu\n", GetLastError());
++
++    /* structured queries */
++    query = EvtQuery(NULL, NULL, L"<QueryList>\r\n <Query Id='0' Path='Winetest'>\r\n  <Select Path='Winetest'>*[System[(EventID &lt;= 3)]]</Select>\r\n"
++                     "  <Suppress>*[System[EventID=2]]</Suppress>\r\n </Query>\r\n</QueryList>", 0);
++    check_ids(query, 1, 3);
++    EvtClose(query);
++    query = EvtQuery(NULL, channel, L"<QueryList><Query><Select>*[System[EventID=2]]</Select><Select>*[System[EventID=4]]</Select></Query></QueryList>",
++                     EvtQueryChannelPath);
++    check_ids(query, 2, 4);
++    EvtClose(query);
++    SetLastError(0xdeadbeef);
++    query = EvtQuery(NULL, channel, L"<QueryList><Query><Select>*</Query></QueryList>", EvtQueryChannelPath);
++    ok(!query, "got a query\n");
++    ok(GetLastError() == ERROR_EVT_INVALID_QUERY, "got error %lu\n", GetLastError());
++
++    /* positions */
++    query = EvtQuery(NULL, channel, NULL, EvtQueryChannelPath);
++    ok(EvtSeek(query, 1, NULL, 0, EvtSeekRelativeToFirst), "got error %lu\n", GetLastError());
++    check_ids(query, 2, 3, 4);
++    ok(EvtSeek(query, -1, NULL, 0, EvtSeekRelativeToLast), "got error %lu\n", GetLastError());
++    check_ids(query, 3, 4);
++    ok(EvtSeek(query, 0, NULL, 0, EvtSeekRelativeToFirst), "got error %lu\n", GetLastError());
++    check_ids(query, 1, 2, 3, 4);
++    ok(EvtSeek(query, 10, NULL, 0, EvtSeekRelativeToFirst), "got error %lu\n", GetLastError());
++    check_ids(query, 4);
++    ok(!EvtSeek(query, 10, NULL, 0, EvtSeekRelativeToFirst | EvtSeekStrict), "succeeded\n");
++    ok(!EvtSeek(query, 0, NULL, 0, 0), "succeeded\n");
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu\n", GetLastError());
++
++    /* bookmarks */
++    ok(EvtSeek(query, 1, NULL, 0, EvtSeekRelativeToFirst), "got error %lu\n", GetLastError());
++    {
++        EVT_HANDLE event, bookmark = EvtCreateBookmark(NULL), copy;
++
++        ok(!!bookmark, "got error %lu\n", GetLastError());
++        ok(EvtNext(query, 1, &event, 1000, 0, &count), "got error %lu\n", GetLastError());
++        ok(EvtUpdateBookmark(bookmark, event), "got error %lu\n", GetLastError());
++        EvtClose(event);
++        ok(!EvtRender(NULL, bookmark, EvtRenderBookmark, 0, NULL, &count, NULL), "succeeded\n");
++        ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got error %lu\n", GetLastError());
++        ok(EvtRender(NULL, bookmark, EvtRenderBookmark, sizeof(xml), xml, &count, NULL), "got error %lu\n", GetLastError());
++        ok(count == (wcslen(xml) + 1) * sizeof(WCHAR), "got %lu\n", count);
++        ok(!!wcsstr(xml, L"Channel='Winetest'"), "got %s\n", debugstr_w(xml));
++        copy = EvtCreateBookmark(xml);
++        ok(!!copy, "got error %lu\n", GetLastError());
++        ok(EvtSeek(query, 0, copy, 0, EvtSeekRelativeToBookmark), "got error %lu\n", GetLastError());
++        check_ids(query, 2, 3, 4);
++        ok(EvtSeek(query, 1, copy, 0, EvtSeekRelativeToBookmark), "got error %lu\n", GetLastError());
++        check_ids(query, 3, 4);
++        EvtClose(query);
++        /* the event of the bookmark isn't in these results */
++        query = EvtQuery(NULL, channel, L"*[System[EventID != 2]]", EvtQueryChannelPath);
++        ok(EvtSeek(query, 1, copy, 0, EvtSeekRelativeToBookmark), "got error %lu\n", GetLastError());
++        check_ids(query, 3, 4);
++        ok(EvtSeek(query, -1, copy, 0, EvtSeekRelativeToBookmark), "got error %lu\n", GetLastError());
++        check_ids(query, 1, 3, 4);
++        ok(!EvtSeek(query, 1, copy, 0, EvtSeekRelativeToBookmark | EvtSeekStrict), "succeeded\n");
++        EvtClose(copy);
++        EvtClose(bookmark);
++    }
++    EvtClose(query);
++    SetLastError(0xdeadbeef);
++    ok(!EvtCreateBookmark(L"nothing"), "got a bookmark\n");
++
++    for (j = 0; j < 2; j++)
++    {
++        SetLastError(0xdeadbeef);
++        ok(!EvtClose(j ? (EVT_HANDLE)xml : NULL), "succeeded\n");
++        ok(GetLastError() == ERROR_INVALID_HANDLE, "got error %lu\n", GetLastError());
++    }
++}
++
++static void test_render(void)
++{
++    static const WCHAR *const paths[] = {L"Event/EventData/Data[2]", L"Event/System/Provider/@Name", L"Event/System/Nothing"};
++    BYTE buffer[4096];
++    EVT_VARIANT *values = (EVT_VARIANT *)buffer;
++    WCHAR *xml = (WCHAR *)buffer, computer[MAX_COMPUTERNAME_LENGTH + 1], message[256];
++    DWORD used, count, needed, size = ARRAY_SIZE(computer);
++    EVT_HANDLE query, event, context;
++    BOOL ret;
++
++    query = EvtQuery(NULL, channel, L"*[System[EventID=3]]", EvtQueryChannelPath);
++    ret = EvtNext(query, 1, &event, 1000, 0, &count);
++    ok(ret, "got error %lu\n", GetLastError());
++    if (!ret) return;
++    EvtClose(query);
++
++    context = EvtCreateRenderContext(0, NULL, EvtRenderContextSystem);
++    ok(!!context, "got error %lu\n", GetLastError());
++    count = 0xdeadbeef;
++    ret = EvtRender(context, event, EvtRenderEventValues, 0, NULL, &needed, &count);
++    ok(!ret, "succeeded\n");
++    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got error %lu\n", GetLastError());
++    ok(needed > EvtSystemPropertyIdEND * sizeof(EVT_VARIANT), "got %lu\n", needed);
++    ret = EvtRender(context, event, EvtRenderEventValues, needed, buffer, &used, &count);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(used == needed, "got %lu\n", used);
++    ok(count == EvtSystemPropertyIdEND, "got %lu\n", count);
++    ok(values[EvtSystemProviderName].Type == EvtVarTypeString, "got type %lu\n", values[EvtSystemProviderName].Type);
++    ok(!wcscmp(values[EvtSystemProviderName].StringVal, L"Winetest"), "got %s\n", debugstr_w(values[EvtSystemProviderName].StringVal));
++    ok(values[EvtSystemProviderGuid].Type == EvtVarTypeNull, "got type %lu\n", values[EvtSystemProviderGuid].Type);
++    ok(values[EvtSystemEventID].Type == EvtVarTypeUInt16, "got type %lu\n", values[EvtSystemEventID].Type);
++    ok(values[EvtSystemEventID].UInt16Val == 3, "got %u\n", values[EvtSystemEventID].UInt16Val);
++    ok(values[EvtSystemQualifiers].UInt16Val == 0x4000, "got %#x\n", values[EvtSystemQualifiers].UInt16Val);
++    ok(values[EvtSystemLevel].Type == EvtVarTypeByte, "got type %lu\n", values[EvtSystemLevel].Type);
++    ok(values[EvtSystemLevel].ByteVal == 4, "got %u\n", values[EvtSystemLevel].ByteVal);
++    ok(values[EvtSystemKeywords].Type == EvtVarTypeHexInt64, "got type %lu\n", values[EvtSystemKeywords].Type);
++    ok(values[EvtSystemKeywords].UInt64Val == 0x80000000000000, "got %#I64x\n", values[EvtSystemKeywords].UInt64Val);
++    ok(values[EvtSystemTimeCreated].Type == EvtVarTypeFileTime, "got type %lu\n", values[EvtSystemTimeCreated].Type);
++    ok(values[EvtSystemEventRecordId].Type == EvtVarTypeUInt64, "got type %lu\n", values[EvtSystemEventRecordId].Type);
++    ok(!wcscmp(values[EvtSystemChannel].StringVal, L"Winetest"), "got %s\n", debugstr_w(values[EvtSystemChannel].StringVal));
++    GetComputerNameW(computer, &size);
++    ok(!wcsnicmp(values[EvtSystemComputer].StringVal, computer, wcslen(computer)), "got %s\n", debugstr_w(values[EvtSystemComputer].StringVal));
++    ok(values[EvtSystemUserID].Type == EvtVarTypeNull, "got type %lu\n", values[EvtSystemUserID].Type);
++    EvtClose(context);
++
++    context = EvtCreateRenderContext(0, NULL, EvtRenderContextUser);
++    ret = EvtRender(context, event, EvtRenderEventValues, sizeof(buffer), buffer, &used, &count);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(count == 3, "got %lu\n", count);
++    ok(!wcscmp(values[0].StringVal, L"text"), "got %s\n", debugstr_w(values[0].StringVal));
++    ok(!wcscmp(values[1].StringVal, L"second"), "got %s\n", debugstr_w(values[1].StringVal));
++    ok(values[2].Type == EvtVarTypeBinary, "got type %lu\n", values[2].Type);
++    ok(values[2].Count == 3, "got %lu\n", values[2].Count);
++    ok(!memcmp(values[2].BinaryVal, "\x01\xab\xff", 3), "wrong data\n");
++    EvtClose(context);
++
++    context = EvtCreateRenderContext(ARRAY_SIZE(paths), (const WCHAR **)paths, EvtRenderContextValues);
++    ok(!!context, "got error %lu\n", GetLastError());
++    ret = EvtRender(context, event, EvtRenderEventValues, sizeof(buffer), buffer, &used, &count);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(count == 3, "got %lu\n", count);
++    ok(values[0].Type == EvtVarTypeString, "got type %lu\n", values[0].Type);
++    ok(!wcscmp(values[0].StringVal, L"second"), "got %s\n", debugstr_w(values[0].StringVal));
++    ok(!wcscmp(values[1].StringVal, L"Winetest"), "got %s\n", debugstr_w(values[1].StringVal));
++    ok(values[2].Type == EvtVarTypeNull, "got type %lu\n", values[2].Type);
++    EvtClose(context);
++    ok(!EvtCreateRenderContext(0, NULL, EvtRenderContextValues), "got a context\n");
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu\n", GetLastError());
++
++    ret = EvtRender(NULL, event, EvtRenderEventXml, sizeof(buffer), buffer, &used, &count);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(!count, "got %lu\n", count);
++    ok(used == (wcslen(xml) + 1) * sizeof(WCHAR), "got %lu\n", used);
++    ok(!wcsncmp(xml, L"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Winetest'/>"
++               "<EventID Qualifiers='16384'>3</EventID>", 143), "got %s\n", debugstr_w(xml));
++    ok(!!wcsstr(xml, L"<EventData><Data>text</Data><Data>second</Data><Binary>01ABFF</Binary></EventData></Event>"), "got %s\n",
++       wine_dbgstr_wn(xml, -1));
++
++    ret = EvtFormatMessage(NULL, event, 0, 0, NULL, EvtFormatMessageLevel, 0, NULL, &used);
++    ok(!ret, "succeeded\n");
++    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got error %lu\n", GetLastError());
++    ret = EvtFormatMessage(NULL, event, 0, 0, NULL, EvtFormatMessageLevel, ARRAY_SIZE(message), message, &used);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(used == wcslen(message) + 1, "got %lu\n", used);
++    ok(!wcscmp(message, L"Information") || broken(GetUserDefaultLangID() != MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US)),
++       "got %s\n", debugstr_w(message));
++    /* there's no message file */
++    SetLastError(0xdeadbeef);
++    ret = EvtFormatMessage(NULL, event, 0, 0, NULL, EvtFormatMessageEvent, ARRAY_SIZE(message), message, &used);
++    ok(!ret, "succeeded\n");
++    ok(GetLastError() == ERROR_EVT_MESSAGE_NOT_FOUND, "got error %lu\n", GetLastError());
++
++    ret = EvtGetEventInfo(event, EvtEventPath, sizeof(buffer), values, &used);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(values->Type == EvtVarTypeString, "got type %lu\n", values->Type);
++    ok(!wcscmp(values->StringVal, L"Winetest"), "got %s\n", debugstr_w(values->StringVal));
++    EvtClose(event);
++}
++
++static ULONGLONG get_log_value(EVT_HANDLE log, EVT_LOG_PROPERTY_ID id, DWORD type)
++{
++    EVT_VARIANT value;
++    DWORD used;
++    BOOL ret;
++
++    ret = EvtGetLogInfo(log, id, sizeof(value), &value, &used);
++    ok(ret, "%u: got error %lu\n", id, GetLastError());
++    ok(value.Type == type, "%u: got type %lu\n", id, value.Type);
++    ok(used == sizeof(value), "%u: got %lu\n", id, used);
++    return value.UInt64Val;
++}
++
++static void test_log(void)
++{
++    WCHAR path[MAX_PATH], file[MAX_PATH], name[256];
++    EVT_HANDLE log, query, channels;
++    BOOL ret, found = FALSE;
++    DWORD used;
++
++    log = EvtOpenLog(NULL, channel, EvtOpenChannelPath);
++    ok(!!log, "got error %lu\n", GetLastError());
++    ok(get_log_value(log, EvtLogNumberOfLogRecords, EvtVarTypeUInt64) == 4, "wrong number\n");
++    ok(get_log_value(log, EvtLogOldestRecordNumber, EvtVarTypeUInt64) > 0, "wrong number\n");
++    ok(get_log_value(log, EvtLogFileSize, EvtVarTypeUInt64) > 0, "no size\n");
++    ok(get_log_value(log, EvtLogLastWriteTime, EvtVarTypeFileTime) > 0, "no time\n");
++    EvtClose(log);
++    ok(!EvtOpenLog(NULL, L"Winetest no such channel", EvtOpenChannelPath), "got a log\n");
++    ok(GetLastError() == ERROR_EVT_CHANNEL_NOT_FOUND, "got error %lu\n", GetLastError());
++
++    GetTempPathW(ARRAY_SIZE(path), path);
++    swprintf(file, ARRAY_SIZE(file), L"%swinetest.evtx", path);
++    DeleteFileW(file);
++    ret = EvtExportLog(NULL, channel, L"*[System[EventID>2]]", file, EvtExportLogChannelPath);
++    ok(ret, "got error %lu\n", GetLastError());
++    ret = EvtExportLog(NULL, channel, NULL, file, EvtExportLogChannelPath);
++    ok(!ret, "succeeded\n");
++    ok(GetLastError() == ERROR_FILE_EXISTS, "got error %lu\n", GetLastError());
++    query = EvtQuery(NULL, file, NULL, EvtQueryFilePath);
++    check_ids(query, 3, 4);
++    EvtClose(query);
++    ret = EvtExportLog(NULL, channel, NULL, file, EvtExportLogChannelPath | EvtExportLogOverwrite);
++    ok(ret, "got error %lu\n", GetLastError());
++    query = EvtQuery(NULL, file, NULL, EvtQueryFilePath | EvtQueryReverseDirection);
++    check_ids(query, 4, 3, 2, 1);
++    EvtClose(query);
++    DeleteFileW(file);
++
++    ret = EvtClearLog(NULL, channel, file, 0);
++    ok(ret, "got error %lu\n", GetLastError());
++    query = EvtQuery(NULL, channel, NULL, EvtQueryChannelPath);
++    check_ids_(__LINE__, query, NULL, 0);
++    EvtClose(query);
++    query = EvtQuery(NULL, file, NULL, EvtQueryFilePath);
++    check_ids(query, 1, 2, 3, 4);
++    EvtClose(query);
++    DeleteFileW(file);
++
++    channels = EvtOpenChannelEnum(NULL, 0);
++    ok(!!channels, "got error %lu\n", GetLastError());
++    ok(!EvtNextChannelPath(channels, 0, NULL, &used), "succeeded\n");
++    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got error %lu\n", GetLastError());
++    while (EvtNextChannelPath(channels, ARRAY_SIZE(name), name, &used)) if (!wcsicmp(name, L"Application")) found = TRUE;
++    ok(GetLastError() == ERROR_NO_MORE_ITEMS, "got error %lu\n", GetLastError());
++    ok(found, "Application is missing\n");
++    EvtClose(channels);
++}
++
++static HANDLE delivered;
++static LONG delivered_id;
++
++static DWORD WINAPI subscription(EVT_SUBSCRIBE_NOTIFY_ACTION action, void *context, EVT_HANDLE event)
++{
++    ok(action == EvtSubscribeActionDeliver, "got action %u\n", action);
++    ok(context == (void *)0x1234, "got context %p\n", context);
++    delivered_id = get_id(event);
++    SetEvent(delivered);
++    return 0;
++}
++
++static void test_subscription(HANDLE source)
++{
++    EVT_HANDLE query, event;
++    HANDLE signal;
++    DWORD count;
++    BOOL ret;
++
++    report(source, EVENTLOG_INFORMATION_TYPE, 10, L"old", NULL, NULL, 0);
++
++    SetLastError(0xdeadbeef);
++    query = EvtSubscribe(NULL, NULL, channel, NULL, NULL, NULL, NULL, EvtSubscribeToFutureEvents);
++    ok(!query, "got a subscription\n");
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu\n", GetLastError());
++
++    /* the program asks for events */
++    signal = CreateEventW(NULL, FALSE, FALSE, NULL);
++    query = EvtSubscribe(NULL, signal, channel, L"*[System[EventID != 12]]", NULL, NULL, NULL, EvtSubscribeToFutureEvents);
++    ok(!!query, "got error %lu\n", GetLastError());
++    report(source, EVENTLOG_INFORMATION_TYPE, 11, L"new", NULL, NULL, 0);
++    ok(!WaitForSingleObject(signal, 10000), "no signal\n");
++    ret = EvtNext(query, 1, &event, 5000, 0, &count);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(get_id(event) == 11, "got id %lu\n", get_id(event));
++    EvtClose(event);
++    ok(!EvtNext(query, 1, &event, 0, 0, &count), "got an event\n");
++    report(source, EVENTLOG_INFORMATION_TYPE, 12, L"new", NULL, NULL, 0);
++    report(source, EVENTLOG_INFORMATION_TYPE, 13, L"new", NULL, NULL, 0);
++    ok(!WaitForSingleObject(signal, 10000), "no signal\n");
++    Sleep(100);
++    ret = EvtNext(query, 1, &event, 5000, 0, &count);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(get_id(event) == 13, "got id %lu\n", get_id(event));
++    EvtClose(event);
++    EvtClose(query);
++
++    query = EvtSubscribe(NULL, signal, channel, NULL, NULL, NULL, NULL, EvtSubscribeStartAtOldestRecord);
++    ok(!!query, "got error %lu\n", GetLastError());
++    ok(!WaitForSingleObject(signal, 10000), "no signal\n");
++    ret = EvtNext(query, 1, &event, 5000, 0, &count);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(get_id(event) == 10, "got id %lu\n", get_id(event));
++    EvtClose(event);
++    EvtClose(query);
++    CloseHandle(signal);
++
++    /* a function gets the events */
++    delivered = CreateEventW(NULL, FALSE, FALSE, NULL);
++    query = EvtSubscribe(NULL, NULL, channel, NULL, NULL, (void *)0x1234, subscription, EvtSubscribeToFutureEvents);
++    ok(!!query, "got error %lu\n", GetLastError());
++    ok(WaitForSingleObject(delivered, 200) == WAIT_TIMEOUT, "got id %ld\n", delivered_id);
++    report(source, EVENTLOG_INFORMATION_TYPE, 14, L"new", NULL, NULL, 0);
++    ok(!WaitForSingleObject(delivered, 10000), "no event\n");
++    ok(delivered_id == 14, "got id %ld\n", delivered_id);
++    EvtClose(query);
++    report(source, EVENTLOG_INFORMATION_TYPE, 15, L"new", NULL, NULL, 0);
++    ok(WaitForSingleObject(delivered, 200) == WAIT_TIMEOUT, "got id %ld\n", delivered_id);
++    CloseHandle(delivered);
++}
++
++static void test_events(void)
++{
++    HANDLE source;
++    HKEY key, sub;
++
++    if (RegCreateKeyW(HKEY_LOCAL_MACHINE, log_key, &key))
++    {
++        skip("Not enough privileges to modify HKLM\n");
++        return;
++    }
++    RegCreateKeyW(key, L"Winetest", &sub);
++    RegCloseKey(sub);
++
++    source = RegisterEventSourceW(NULL, L"Winetest");
++    ok(!!source, "RegisterEventSource error %lu\n", GetLastError());
++    EvtClearLog(NULL, channel, NULL, 0);
++    report(source, EVENTLOG_ERROR_TYPE, 1, L"text", NULL, NULL, 0);
++    report(source, EVENTLOG_WARNING_TYPE, 2, L"a < b & c", NULL, NULL, 0);
++    report(source, EVENTLOG_INFORMATION_TYPE, 0x40000003, L"text", L"second", (void *)"\x01\xab\xff", 3);
++    report(source, EVENTLOG_AUDIT_FAILURE, 4, L"", NULL, NULL, 0);
++
++    test_queries();
++    test_render();
++    test_log();
++    test_subscription(source);
++
++    DeregisterEventSource(source);
++    RegDeleteKeyW(key, L"Winetest");
++    RegCloseKey(key);
++    RegDeleteKeyW(HKEY_LOCAL_MACHINE, log_key);
++}
++
+ START_TEST(wevtapi)
+ {
+     test_EvtGetChannelConfigProperty();
++    test_events();
+ }
+diff --git a/dlls/wevtapi/wevtapi.spec b/dlls/wevtapi/wevtapi.spec
+index e25f9c50..937832ef 100644
+--- a/dlls/wevtapi/wevtapi.spec
++++ b/dlls/wevtapi/wevtapi.spec
+@@ -1,16 +1,16 @@
+ @ stub EvtArchiveExportedLog
+-@ stub EvtCancel
+-@ stub EvtClearLog
++@ stdcall EvtCancel(ptr)
++@ stdcall EvtClearLog(ptr wstr wstr long)
+ @ stdcall EvtClose(ptr)
+ @ stdcall EvtCreateBookmark(wstr)
+ @ stdcall EvtCreateRenderContext(long ptr long)
+ @ stdcall EvtExportLog(ptr wstr wstr wstr long)
+-@ stub EvtFormatMessage
++@ stdcall EvtFormatMessage(ptr ptr long long ptr long long ptr ptr)
+ @ stdcall EvtGetChannelConfigProperty(ptr long long long ptr ptr)
+-@ stub EvtGetEventInfo
++@ stdcall EvtGetEventInfo(ptr long long ptr ptr)
+ @ stub EvtGetEventMetadataProperty
+-@ stub EvtGetExtendedStatus
+-@ stub EvtGetLogInfo
++@ stdcall EvtGetExtendedStatus(long ptr ptr)
++@ stdcall EvtGetLogInfo(ptr long long ptr ptr)
+ @ stub EvtGetObjectArrayProperty
+ @ stub EvtGetObjectArraySize
+ @ stub EvtGetPublisherMetadataProperty
+@@ -34,13 +34,13 @@
+ @ stub EvtOpenEventMetadataEnum
+ @ stdcall EvtOpenLog(ptr wstr long)
+ @ stub EvtOpenPublisherEnum
+-@ stub EvtOpenPublisherMetadata
++@ stdcall EvtOpenPublisherMetadata(ptr wstr wstr long long)
+ @ stdcall EvtOpenSession(long ptr long long)
+ @ stdcall EvtQuery(ptr wstr wstr long)
+ @ stdcall EvtRender(ptr ptr long long ptr ptr ptr)
+ @ stdcall EvtSaveChannelConfig(ptr long)
+-@ stub EvtSeek
++@ stdcall EvtSeek(ptr int64 ptr long long)
+ @ stdcall EvtSetChannelConfigProperty(ptr long long ptr)
+ @ stub EvtSetObjectArrayProperty
+ @ stdcall EvtSubscribe(ptr ptr wstr wstr ptr ptr ptr long)
+-@ stub EvtUpdateBookmark
++@ stdcall EvtUpdateBookmark(ptr ptr)
+diff --git a/dlls/wevtapi/wevtapi_private.h b/dlls/wevtapi/wevtapi_private.h
+new file mode 100644
+index 00000000..c71edcf5
+--- /dev/null
++++ b/dlls/wevtapi/wevtapi_private.h
+@@ -0,0 +1,42 @@
++/*
++ * Objects of wevtapi
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define OBJECT_MAGIC 0x45767448
++
++enum object_type
++{
++    OBJECT_QUERY,
++    OBJECT_EVENT,
++    OBJECT_CONTEXT,
++    OBJECT_BOOKMARK,
++    OBJECT_LOG,
++    OBJECT_PUBLISHER,
++    OBJECT_CHANNEL_ENUM,
++    OBJECT_CHANNEL_CONFIG,
++};
++
++struct object
++{
++    DWORD            magic;
++    enum object_type type;
++};
++
++extern void *alloc_object( enum object_type type, size_t size );
++extern void *get_object( EVT_HANDLE handle, enum object_type type );
+diff --git a/include/winevt.h b/include/winevt.h
+index 92f9e409..e315a0f5 100644
+--- a/include/winevt.h
++++ b/include/winevt.h
+@@ -57,6 +57,107 @@ typedef enum _EVT_LOGIN_CLASS {
+     EvtRpcLogin = 1
+ } EVT_LOGIN_CLASS;
+ 
++typedef enum _EVT_SYSTEM_PROPERTY_ID {
++    EvtSystemProviderName = 0,
++    EvtSystemProviderGuid,
++    EvtSystemEventID,
++    EvtSystemQualifiers,
++    EvtSystemLevel,
++    EvtSystemTask,
++    EvtSystemOpcode,
++    EvtSystemKeywords,
++    EvtSystemTimeCreated,
++    EvtSystemEventRecordId,
++    EvtSystemActivityID,
++    EvtSystemRelatedActivityID,
++    EvtSystemProcessID,
++    EvtSystemThreadID,
++    EvtSystemChannel,
++    EvtSystemComputer,
++    EvtSystemUserID,
++    EvtSystemVersion,
++    EvtSystemPropertyIdEND
++} EVT_SYSTEM_PROPERTY_ID;
++
++typedef enum _EVT_RENDER_CONTEXT_FLAGS {
++    EvtRenderContextValues = 0,
++    EvtRenderContextSystem,
++    EvtRenderContextUser
++} EVT_RENDER_CONTEXT_FLAGS;
++
++typedef enum _EVT_RENDER_FLAGS {
++    EvtRenderEventValues = 0,
++    EvtRenderEventXml,
++    EvtRenderBookmark
++} EVT_RENDER_FLAGS;
++
++typedef enum _EVT_FORMAT_MESSAGE_FLAGS {
++    EvtFormatMessageEvent = 1,
++    EvtFormatMessageLevel,
++    EvtFormatMessageTask,
++    EvtFormatMessageOpcode,
++    EvtFormatMessageKeyword,
++    EvtFormatMessageChannel,
++    EvtFormatMessageProvider,
++    EvtFormatMessageId,
++    EvtFormatMessageXml
++} EVT_FORMAT_MESSAGE_FLAGS;
++
++typedef enum _EVT_OPEN_LOG_FLAGS {
++    EvtOpenChannelPath = 0x1,
++    EvtOpenFilePath    = 0x2
++} EVT_OPEN_LOG_FLAGS;
++
++typedef enum _EVT_LOG_PROPERTY_ID {
++    EvtLogCreationTime = 0,
++    EvtLogLastAccessTime,
++    EvtLogLastWriteTime,
++    EvtLogFileSize,
++    EvtLogAttributes,
++    EvtLogNumberOfLogRecords,
++    EvtLogOldestRecordNumber,
++    EvtLogFull
++} EVT_LOG_PROPERTY_ID;
++
++typedef enum _EVT_EXPORTLOG_FLAGS {
++    EvtExportLogChannelPath         = 0x1,
++    EvtExportLogFilePath            = 0x2,
++    EvtExportLogTolerateQueryErrors = 0x1000,
++    EvtExportLogOverwrite           = 0x2000
++} EVT_EXPORTLOG_FLAGS;
++
++typedef enum _EVT_QUERY_FLAGS {
++    EvtQueryChannelPath         = 0x1,
++    EvtQueryFilePath            = 0x2,
++    EvtQueryForwardDirection    = 0x100,
++    EvtQueryReverseDirection    = 0x200,
++    EvtQueryTolerateQueryErrors = 0x1000
++} EVT_QUERY_FLAGS;
++
++typedef enum _EVT_SEEK_FLAGS {
++    EvtSeekRelativeToFirst    = 1,
++    EvtSeekRelativeToLast     = 2,
++    EvtSeekRelativeToCurrent  = 3,
++    EvtSeekRelativeToBookmark = 4,
++    EvtSeekOriginMask         = 7,
++    EvtSeekStrict             = 0x10000
++} EVT_SEEK_FLAGS;
++
++typedef enum _EVT_SUBSCRIBE_FLAGS {
++    EvtSubscribeToFutureEvents      = 1,
++    EvtSubscribeStartAtOldestRecord = 2,
++    EvtSubscribeStartAfterBookmark  = 3,
++    EvtSubscribeOriginMask          = 3,
++    EvtSubscribeTolerateQueryErrors = 0x1000,
++    EvtSubscribeStrict              = 0x10000
++} EVT_SUBSCRIBE_FLAGS;
++
++typedef enum _EVT_EVENT_PROPERTY_ID {
++    EvtEventQueryIDs = 0,
++    EvtEventPath,
++    EvtEventPropertyIdEND
++} EVT_EVENT_PROPERTY_ID;
++
+ typedef enum _EVT_SUBSCRIBE_NOTIFY_ACTION {
+     EvtSubscribeActionError = 0,
+     EvtSubscribeActionDeliver
+@@ -163,6 +264,21 @@ EVT_HANDLE WINAPI EvtSubscribe(EVT_HANDLE Session, HANDLE SignalEvent, LPCWSTR C
+ EVT_HANDLE WINAPI EvtOpenChannelConfig(EVT_HANDLE Session, LPCWSTR ChannelPath, DWORD Flags);
+ BOOL WINAPI EvtSaveChannelConfig(EVT_HANDLE,DWORD);
+ BOOL WINAPI EvtRender(EVT_HANDLE, EVT_HANDLE, DWORD, DWORD, void *, DWORD *, DWORD *);
++BOOL WINAPI EvtCancel(EVT_HANDLE);
++BOOL WINAPI EvtClearLog(EVT_HANDLE,const WCHAR *,const WCHAR *,DWORD);
++BOOL WINAPI EvtFormatMessage(EVT_HANDLE,EVT_HANDLE,DWORD,DWORD,EVT_VARIANT *,DWORD,DWORD,WCHAR *,DWORD *);
++BOOL WINAPI EvtGetEventInfo(EVT_HANDLE,EVT_EVENT_PROPERTY_ID,DWORD,EVT_VARIANT *,DWORD *);
++DWORD WINAPI EvtGetExtendedStatus(DWORD,WCHAR *,DWORD *);
++BOOL WINAPI EvtGetLogInfo(EVT_HANDLE,EVT_LOG_PROPERTY_ID,DWORD,EVT_VARIANT *,DWORD *);
++BOOL WINAPI EvtNext(EVT_HANDLE,DWORD,EVT_HANDLE *,DWORD,DWORD,DWORD *);
++BOOL WINAPI EvtNextChannelPath(EVT_HANDLE,DWORD,WCHAR *,DWORD *);
++EVT_HANDLE WINAPI EvtOpenChannelEnum(EVT_HANDLE,DWORD);
++EVT_HANDLE WINAPI EvtOpenLog(EVT_HANDLE,const WCHAR *,DWORD);
++EVT_HANDLE WINAPI EvtOpenPublisherMetadata(EVT_HANDLE,const WCHAR *,const WCHAR *,LCID,DWORD);
++EVT_HANDLE WINAPI EvtOpenSession(EVT_LOGIN_CLASS,void *,DWORD,DWORD);
++EVT_HANDLE WINAPI EvtQuery(EVT_HANDLE,const WCHAR *,const WCHAR *,DWORD);
++BOOL WINAPI EvtSeek(EVT_HANDLE,LONGLONG,EVT_HANDLE,DWORD,DWORD);
++BOOL WINAPI EvtUpdateBookmark(EVT_HANDLE,EVT_HANDLE);
+ 
+ #ifdef __cplusplus
+ } /* extern "C" */
+-- 
+2.43.0
+

@@ -1,0 +1,1288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 10:23:39 +0000
+Subject: [PATCH] diskfs.sys: Keep what the disk doesn't take, and report
+ errors.
+
+A block that couldn't be written was forgotten, although the file system went
+on as if it was on the disk. Now its sectors stay in memory and are written
+the next time, and the program that wants to be sure (FlushFileBuffers(), a
+file with FILE_FLAG_WRITE_THROUGH, locking the volume) gets the error.
+Sectors that change as a whole don't have to be read any more, and a sector
+that can't be read doesn't affect its neighbours.
+
+File systems can now mark a volume as changed before the first change; the
+mark goes away when everything is on the disk, about a second after the last
+change. FSCTL_IS_VOLUME_DIRTY tells about it.
+---
+ dlls/diskfs.sys/disk.c   | 297 ++++++++++++++++++++++++++++++---------
+ dlls/diskfs.sys/diskfs.h |  27 +++-
+ dlls/diskfs.sys/exfat.c  |  14 +-
+ dlls/diskfs.sys/main.c   | 251 +++++++++++++++++++++++----------
+ dlls/diskfs.sys/ntfs.c   |  42 +++---
+ 5 files changed, 464 insertions(+), 167 deletions(-)
+
+diff --git a/dlls/diskfs.sys/disk.c b/dlls/diskfs.sys/disk.c
+index d5d6ef39..c92c02d9 100644
+--- a/dlls/diskfs.sys/disk.c
++++ b/dlls/diskfs.sys/disk.c
+@@ -51,31 +51,38 @@ NTSTATUS disk_control( DEVICE_OBJECT *target, ULONG code, const void *in, ULONG
+     return status;
+ }
+ 
+-/* position and size are multiples of the sector size */
+-static NTSTATUS transfer( struct volume *volume, UCHAR major, ULONGLONG pos, void *buffer, ULONG size )
++static NTSTATUS call_disk( struct volume *volume, UCHAR major, ULONGLONG pos, void *buffer, ULONG size )
+ {
+     LARGE_INTEGER offset;
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+     KEVENT event;
+-    ULONG count;
+     IRP *irp;
+ 
++    offset.QuadPart = pos;
++    KeInitializeEvent( &event, NotificationEvent, FALSE );
++    if (!(irp = IoBuildSynchronousFsdRequest( major, volume->target, buffer, size, &offset, &event, &io )))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    IoGetNextIrpStackLocation( irp )->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
++    if ((status = IoCallDriver( volume->target, irp )) == STATUS_PENDING)
++    {
++        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
++        status = io.Status;
++    }
++    if (NT_SUCCESS( status )) status = io.Information == size ? STATUS_SUCCESS : STATUS_END_OF_FILE;
++    return status;
++}
++
++/* position and size are multiples of the sector size */
++static NTSTATUS transfer( struct volume *volume, UCHAR major, ULONGLONG pos, void *buffer, ULONG size )
++{
++    NTSTATUS status;
++    ULONG count;
++
+     while (size)
+     {
+         count = min( size, MAX_TRANSFER );
+-        offset.QuadPart = pos;
+-        KeInitializeEvent( &event, NotificationEvent, FALSE );
+-        if (!(irp = IoBuildSynchronousFsdRequest( major, volume->target, buffer, count, &offset, &event, &io )))
+-            return STATUS_INSUFFICIENT_RESOURCES;
+-        IoGetNextIrpStackLocation( irp )->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+-        if ((status = IoCallDriver( volume->target, irp )) == STATUS_PENDING)
+-        {
+-            KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
+-            status = io.Status;
+-        }
+-        if (NT_SUCCESS( status ) && io.Information != count) status = STATUS_END_OF_FILE;
+-        if (!NT_SUCCESS( status ))
++        if ((status = call_disk( volume, major, pos, buffer, count )))
+         {
+             WARN( "%s of %#lx bytes at %s failed: %#lx\n", major == IRP_MJ_READ ? "read" : "write", count,
+                   wine_dbgstr_longlong( pos ), status );
+@@ -88,6 +95,36 @@ static NTSTATUS transfer( struct volume *volume, UCHAR major, ULONGLONG pos, voi
+     return STATUS_SUCCESS;
+ }
+ 
++/* could it be that only some of the sectors are damaged? */
++static BOOL is_sector_error( NTSTATUS status )
++{
++    return status == STATUS_IO_DEVICE_ERROR || status == STATUS_DEVICE_DATA_ERROR || status == STATUS_CRC_ERROR ||
++           status == STATUS_NONEXISTENT_SECTOR || status == STATUS_DATA_ERROR || status == STATUS_UNSUCCESSFUL;
++}
++
++/* the sectors of a block that have something of a part, as bits */
++static ULONGLONG get_sectors( const struct volume *volume, ULONG offset, ULONG size )
++{
++    ULONG first = offset / volume->sector_size, end = (offset + size + volume->sector_size - 1) / volume->sector_size;
++
++    return (end < 64 ? (ULONGLONG)1 << end : 0) - ((ULONGLONG)1 << first);
++}
++
++/* find the next ones of some sectors that are side by side; offset and size are those of the last ones, 0 at first */
++static BOOL next_sectors( const struct volume *volume, const struct cache_block *block, ULONGLONG sectors, ULONG max,
++                          ULONG *offset, ULONG *size )
++{
++    ULONG start = *offset + *size, end;
++
++    while (start < block->size && !(sectors & get_sectors( volume, start, 1 ))) start += volume->sector_size;
++    if (start >= block->size) return FALSE;
++    end = start + volume->sector_size;
++    while (end < block->size && end - start < max && (sectors & get_sectors( volume, end, 1 ))) end += volume->sector_size;
++    *offset = start;
++    *size = end - start;
++    return TRUE;
++}
++
+ static struct cache_block *find_block( struct volume *volume, ULONGLONG index )
+ {
+     struct cache_block *block;
+@@ -97,79 +134,169 @@ static struct cache_block *find_block( struct volume *volume, ULONGLONG index )
+     return NULL;
+ }
+ 
++/* Sectors that can't be written stay changed.  The file systems count on that: once something of theirs
++ * is in the cache it isn't lost, so they don't stop in the middle of a change. */
+ static NTSTATUS write_block( struct volume *volume, struct cache_block *block )
+ {
+-    NTSTATUS status;
++    ULONG offset, size, start = 0, end = 0, max;
++    NTSTATUS status = STATUS_SUCCESS, err;
++    ULONGLONG sectors;
+ 
+     if (!block->dirty) return STATUS_SUCCESS;
+-    status = transfer( volume, IRP_MJ_WRITE, block->index * CACHE_BLOCK_SIZE, block->data, block->size );
+-    if (NT_SUCCESS( status )) block->dirty = FALSE;
++
++    if (!block->failed)
++    {
++        /* what is between those that have changed can be written as well, one large request is faster */
++        offset = size = 0;
++        while (next_sectors( volume, block, block->dirty, CACHE_BLOCK_SIZE, &offset, &size ))
++        {
++            if (!end) start = offset;
++            end = offset + size;
++        }
++        sectors = get_sectors( volume, start, end - start ) & ~block->missing;
++        offset = size = 0;
++        while (next_sectors( volume, block, sectors, CACHE_BLOCK_SIZE, &offset, &size ))
++        {
++            if (!(block->dirty & get_sectors( volume, offset, size ))) continue;
++            if ((status = transfer( volume, IRP_MJ_WRITE, block->index * CACHE_BLOCK_SIZE + offset,
++                                    block->data + offset, size ))) break;
++            block->dirty &= ~get_sectors( volume, offset, size );
++        }
++        if (!status) return STATUS_SUCCESS;
++        block->failed = TRUE;
++        if (!is_sector_error( status )) goto done;
++    }
++
++    /* find out which of them it is */
++    status = STATUS_SUCCESS;
++    max = max( volume->sector_size, 0x1000 );
++    offset = size = 0;
++    while (next_sectors( volume, block, block->dirty, max, &offset, &size ))
++    {
++        if ((err = transfer( volume, IRP_MJ_WRITE, block->index * CACHE_BLOCK_SIZE + offset, block->data + offset, size )))
++        {
++            status = err;
++            if (!is_sector_error( err )) break;
++        }
++        else block->dirty &= ~get_sectors( volume, offset, size );
++    }
++    if (!block->dirty) block->failed = FALSE;
++
++done:
++    if (status) volume->write_error = status;
+     return status;
+ }
+ 
+-static void free_block( struct volume *volume, struct cache_block *block )
++/* get sectors that aren't there yet */
++static NTSTATUS read_block( struct volume *volume, struct cache_block *block, ULONG start, ULONG count )
++{
++    ULONGLONG needed = get_sectors( volume, start, count );
++    NTSTATUS status = STATUS_SUCCESS;
++    ULONG offset = 0, size = 0;
++
++    if (!(block->missing & needed)) return STATUS_SUCCESS;
++    if (!block->damaged)
++    {
++        /* the others will probably be needed, too */
++        while (next_sectors( volume, block, block->missing, CACHE_BLOCK_SIZE, &offset, &size ))
++        {
++            if ((status = transfer( volume, IRP_MJ_READ, block->index * CACHE_BLOCK_SIZE + offset, block->data + offset, size )))
++                break;
++            block->missing &= ~get_sectors( volume, offset, size );
++        }
++        if (!(block->missing & needed)) return STATUS_SUCCESS;
++        if (!is_sector_error( status )) return status;
++        block->damaged = TRUE;
++    }
++    offset = size = 0;
++    while (next_sectors( volume, block, block->missing & needed, CACHE_BLOCK_SIZE, &offset, &size ))
++    {
++        if ((status = transfer( volume, IRP_MJ_READ, block->index * CACHE_BLOCK_SIZE + offset, block->data + offset, size )))
++            return status;
++        block->missing &= ~get_sectors( volume, offset, size );
++    }
++    return STATUS_SUCCESS;
++}
++
++static void remove_block( struct volume *volume, struct cache_block *block )
+ {
+     list_remove( &block->entry );
+     list_remove( &block->hash_entry );
+     volume->cache_count--;
++}
++
++static void free_block( struct volume *volume, struct cache_block *block )
++{
++    remove_block( volume, block );
+     mem_free( block->data );
+     mem_free( block );
+ }
+ 
+-static NTSTATUS load_block( struct volume *volume, ULONGLONG index, struct cache_block **ret )
++/* get memory for a block; nothing of it is there yet */
++static struct cache_block *add_block( struct volume *volume, ULONGLONG index )
+ {
+-    ULONGLONG start = index * CACHE_BLOCK_SIZE;
+-    struct cache_block *block;
+-    struct list *tail;
+-    NTSTATUS status;
+-
+-    if (start >= volume->size) return STATUS_END_OF_FILE;
++    struct cache_block *block, *other;
++    BOOL failed = volume->read_only;
+ 
+     /* use the memory of the one that wasn't needed for the longest time */
+-    if (volume->cache_count >= CACHE_BLOCKS && (tail = list_tail( &volume->cache_lru )))
++    block = NULL;
++    if (volume->cache_count >= CACHE_BLOCKS)
+     {
+-        block = LIST_ENTRY( tail, struct cache_block, entry );
+-        if ((status = write_block( volume, block ))) return status;
+-        list_remove( &block->entry );
+-        list_remove( &block->hash_entry );
+-        volume->cache_count--;
++        LIST_FOR_EACH_ENTRY_REV( other, &volume->cache_lru, struct cache_block, entry )
++        {
++            if (other->dirty && (failed || other->failed || (failed = !!write_block( volume, other )))) continue;
++            remove_block( volume, other );
++            block = other;
++            break;
++        }
+     }
+-    else
++    if (!block)
+     {
+-        if (!(block = mem_alloc( sizeof(*block) ))) return STATUS_INSUFFICIENT_RESOURCES;
++        if (!(block = mem_alloc( sizeof(*block) ))) return NULL;
+         if (!(block->data = ExAllocatePoolWithTag( NonPagedPool, CACHE_BLOCK_SIZE, POOL_TAG )))
+         {
+             mem_free( block );
+-            return STATUS_INSUFFICIENT_RESOURCES;
++            return NULL;
+         }
+     }
+-    block->index = index;
+-    block->dirty = FALSE;
+-    block->size = min( CACHE_BLOCK_SIZE, volume->size - start );
+-    if ((status = transfer( volume, IRP_MJ_READ, start, block->data, block->size )))
+-    {
+-        mem_free( block->data );
+-        mem_free( block );
+-        return status;
+-    }
++    block->index   = index;
++    block->size    = min( CACHE_BLOCK_SIZE, volume->size - index * CACHE_BLOCK_SIZE );
++    block->dirty   = 0;
++    block->missing = get_sectors( volume, 0, block->size );
++    block->failed  = block->damaged = FALSE;
+     list_add_head( &volume->cache_lru, &block->entry );
+     list_add_head( &volume->cache_hash[index % CACHE_HASH_SIZE], &block->hash_entry );
+     volume->cache_count++;
+-    *ret = block;
++    return block;
++}
++
++static NTSTATUS write_cached( struct volume *volume, struct cache_block *block, ULONG offset, const char *buffer, ULONG count )
++{
++    ULONG mask = volume->sector_size - 1, end = offset + count;
++    NTSTATUS status;
++
++    /* only sectors that change partly have to be known */
++    if ((offset & mask) && (status = read_block( volume, block, offset, 1 ))) return status;
++    if ((end & mask) && (status = read_block( volume, block, end - 1, 1 ))) return status;
++    memcpy( block->data + offset, buffer, count );
++    block->missing &= ~get_sectors( volume, offset, count );
++    block->dirty |= get_sectors( volume, offset, count );
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS access_disk( struct volume *volume, ULONGLONG pos, char *buffer, ULONG size, BOOL write )
++static NTSTATUS access_disk( struct volume *volume, ULONGLONG pos, char *buffer, ULONG size, enum disk_access access )
+ {
+     NTSTATUS status = STATUS_SUCCESS;
+     struct cache_block *block;
+     ULONG offset, count;
+     ULONGLONG index;
++    BOOL direct = TRUE;
+ 
+     if (pos > volume->size || size > volume->size - pos) return STATUS_FILE_CORRUPT_ERROR;
+ 
+     FsRtlEnterFileSystem();
+     ExAcquireResourceExclusiveLite( &volume->cache_lock, TRUE );
++    if (access != DISK_READ) volume->changes++;
+     while (size && !status)
+     {
+         index  = pos / CACHE_BLOCK_SIZE;
+@@ -178,27 +305,34 @@ static NTSTATUS access_disk( struct volume *volume, ULONGLONG pos, char *buffer,
+ 
+         if (!(block = find_block( volume, index )))
+         {
+-            if (!offset && count == CACHE_BLOCK_SIZE)
++            if (direct && !offset && count == CACHE_BLOCK_SIZE)
+             {
+                 /* whole blocks don't have to stay here */
+                 while (size - count >= CACHE_BLOCK_SIZE && !find_block( volume, index + count / CACHE_BLOCK_SIZE ))
+                     count += CACHE_BLOCK_SIZE;
+-                status = transfer( volume, write ? IRP_MJ_WRITE : IRP_MJ_READ, pos, buffer, count );
++                status = transfer( volume, access == DISK_READ ? IRP_MJ_READ : IRP_MJ_WRITE, pos, buffer, count );
++                if (status && access == DISK_STORE)
++                {
++                    volume->write_error = status;
++                    direct = FALSE;
++                    status = STATUS_SUCCESS;
++                    continue;
++                }
+                 goto next;
+             }
+-            if ((status = load_block( volume, index, &block ))) break;
++            if (!(block = add_block( volume, index )))
++            {
++                status = STATUS_INSUFFICIENT_RESOURCES;
++                break;
++            }
+         }
+         else if (list_head( &volume->cache_lru ) != &block->entry)
+         {
+             list_remove( &block->entry );
+             list_add_head( &volume->cache_lru, &block->entry );
+         }
+-        if (write)
+-        {
+-            memcpy( block->data + offset, buffer, count );
+-            block->dirty = TRUE;
+-        }
+-        else memcpy( buffer, block->data + offset, count );
++        if (access != DISK_READ) status = write_cached( volume, block, offset, buffer, count );
++        else if (!(status = read_block( volume, block, offset, count ))) memcpy( buffer, block->data + offset, count );
+ next:
+         pos += count;
+         buffer += count;
+@@ -211,36 +345,57 @@ next:
+ 
+ NTSTATUS disk_read( struct volume *volume, ULONGLONG pos, void *buffer, ULONG size )
+ {
+-    return access_disk( volume, pos, buffer, size, FALSE );
++    return access_disk( volume, pos, buffer, size, DISK_READ );
+ }
+ 
++/* for the contents of files: fails if the disk doesn't take it, as far as that is known already */
+ NTSTATUS disk_write( struct volume *volume, ULONGLONG pos, const void *buffer, ULONG size )
+ {
+     if (volume->read_only) return STATUS_MEDIA_WRITE_PROTECTED;
+-    return access_disk( volume, pos, (char *)buffer, size, TRUE );
++    return access_disk( volume, pos, (char *)buffer, size, DISK_WRITE );
++}
++
++/* For what the file system needs: it stays in memory until the disk takes it.  This can only fail if
++ * a sector that changes partly can't be read, or if there is no memory. */
++NTSTATUS disk_store( struct volume *volume, ULONGLONG pos, const void *buffer, ULONG size )
++{
++    if (volume->read_only) return STATUS_MEDIA_WRITE_PROTECTED;
++    return access_disk( volume, pos, (char *)buffer, size, DISK_STORE );
+ }
+ 
+-/* write what is only in memory, in the order of the positions */
++/* write what is only in memory, in the order of the positions; what fails is tried again the next time */
+ NTSTATUS disk_flush( struct volume *volume )
+ {
+     struct cache_block *block, *first;
+     NTSTATUS status = STATUS_SUCCESS, err;
++    ULONGLONG index = 0;
+     LARGE_INTEGER now;
+ 
++    if (volume->read_only) return STATUS_SUCCESS;
++
+     FsRtlEnterFileSystem();
+     ExAcquireResourceExclusiveLite( &volume->cache_lock, TRUE );
++    volume->write_error = STATUS_SUCCESS;
+     for (;;)
+     {
+         first = NULL;
+         LIST_FOR_EACH_ENTRY( block, &volume->cache_lru, struct cache_block, entry )
+-            if (block->dirty && (!first || block->index < first->index)) first = block;
++            if (block->dirty && block->index >= index && (!first || block->index < first->index)) first = block;
+         if (!first) break;
++        index = first->index + 1;
+         if ((err = write_block( volume, first )))
+         {
+-            first->dirty = FALSE;
+             if (!status) status = err;
++            if (!is_sector_error( err )) break;  /* the disk doesn't work at all */
+         }
+     }
++
++    /* there are more than usual if some of them had to stay */
++    LIST_FOR_EACH_ENTRY_SAFE_REV( block, first, &volume->cache_lru, struct cache_block, entry )
++    {
++        if (volume->cache_count <= CACHE_BLOCKS) break;
++        if (!block->dirty) free_block( volume, block );
++    }
+     KeQuerySystemTime( &now );
+     volume->last_sync = now.QuadPart;
+     ExReleaseResourceLite( &volume->cache_lock );
+@@ -248,6 +403,18 @@ NTSTATUS disk_flush( struct volume *volume )
+     return status;
+ }
+ 
++/* the disk may have a cache of its own */
++NTSTATUS disk_flush_drive( struct volume *volume )
++{
++    NTSTATUS status;
++
++    if (volume->read_only) return STATUS_SUCCESS;
++    status = call_disk( volume, IRP_MJ_FLUSH_BUFFERS, 0, NULL, 0 );
++    if (status == STATUS_INVALID_DEVICE_REQUEST || status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED ||
++        status == STATUS_INVALID_PARAMETER || status == STATUS_END_OF_FILE) return STATUS_SUCCESS;
++    return status;
++}
++
+ /* somebody else may have changed the disk */
+ void disk_drop( struct volume *volume )
+ {
+@@ -398,7 +565,7 @@ const struct run *find_run( const struct run_list *list, ULONGLONG file_cluster
+ 
+ /* data_start is the position of cluster 0 on the disk */
+ NTSTATUS access_runs( struct volume *volume, const struct run_list *list, ULONGLONG data_start, ULONGLONG pos,
+-                      void *buffer, ULONG size, BOOL write )
++                      void *buffer, ULONG size, enum disk_access access )
+ {
+     const struct run *run = find_run( list, pos / volume->cluster_size ), *end = list->runs + list->count;
+     ULONGLONG start, count;
+@@ -411,14 +578,16 @@ NTSTATUS access_runs( struct volume *volume, const struct run_list *list, ULONGL
+         count = min( size, start + run->count * volume->cluster_size - pos );
+         if (run->cluster == NO_CLUSTER)
+         {
+-            if (write) return STATUS_FILE_CORRUPT_ERROR;
++            if (access != DISK_READ) return STATUS_FILE_CORRUPT_ERROR;
+             memset( buffer, 0, count );
+         }
+         else
+         {
+             start = data_start + run->cluster * volume->cluster_size + pos - start;
+-            if ((status = write ? disk_write( volume, start, buffer, count )
+-                                : disk_read( volume, start, buffer, count ))) return status;
++            if (access == DISK_READ) status = disk_read( volume, start, buffer, count );
++            else if (access == DISK_WRITE) status = disk_write( volume, start, buffer, count );
++            else status = disk_store( volume, start, buffer, count );
++            if (status) return status;
+         }
+         buffer = (char *)buffer + count;
+         pos += count;
+diff --git a/dlls/diskfs.sys/diskfs.h b/dlls/diskfs.sys/diskfs.h
+index 82ea3a65..98d9d2fd 100644
+--- a/dlls/diskfs.sys/diskfs.h
++++ b/dlls/diskfs.sys/diskfs.h
+@@ -155,7 +155,10 @@ struct fs_ops
+     NTSTATUS   (*rename)( struct node *node, struct node *dir, const UNICODE_STRING *name );
+     NTSTATUS   (*update)( struct node *node );
+     NTSTATUS   (*set_label)( struct volume *volume, const WCHAR *label, ULONG len );
++    /* store what only the file system knows */
+     NTSTATUS   (*sync)( struct volume *volume );
++    /* tell others whether the volume may be damaged; FALSE changes nothing if was_marked is set */
++    NTSTATUS   (*mark)( struct volume *volume, BOOL dirty );
+     /* only for file systems with FILE_SUPPORTS_HARD_LINKS: a file gets another name */
+     NTSTATUS   (*link)( struct node *node, struct node *dir, const UNICODE_STRING *name );
+     /* only for file systems with FILE_SUPPORTS_SPARSE_FILES */
+@@ -194,7 +197,10 @@ struct cache_block
+     struct list hash_entry;
+     ULONGLONG   index;
+     ULONG       size;                    /* less at the end of the disk */
+-    BOOL        dirty;
++    ULONGLONG   dirty;                   /* sectors that have to be written, as bits */
++    ULONGLONG   missing;                 /* those that haven't been read yet */
++    BOOL        failed;                  /* some couldn't be written */
++    BOOL        damaged;                 /* some couldn't be read */
+     char       *data;
+ };
+ 
+@@ -215,6 +221,9 @@ struct volume
+     ERESOURCE            lock;
+     BOOL                 mounted;
+     BOOL                 read_only;
++    BOOL                 was_marked;     /* somebody hasn't finished, so it has to be checked */
++    BOOL                 marked;         /* it says that it is being changed */
++    BOOL                 inconsistent;   /* a change couldn't be finished, so the mark has to stay */
+     FILE_OBJECT         *locked;
+     LONG                 file_count;     /* files that aren't closed yet */
+     LONG                 handle_count;
+@@ -238,7 +247,11 @@ struct volume
+     struct list          cache_lru;
+     struct list          cache_hash[CACHE_HASH_SIZE];
+     ULONG                cache_count;
++    NTSTATUS             write_error;    /* why there is something that couldn't be written */
+     LONGLONG             last_sync;
++    ULONG                changes;        /* number of the last one */
++    ULONG                seen_changes;
++    ULONG                synced_changes;
+ };
+ 
+ extern const struct fs_ops iso_ops;
+@@ -324,6 +337,13 @@ struct run_list
+     struct run *runs;
+ };
+ 
++enum disk_access
++{
++    DISK_READ,
++    DISK_WRITE,                          /* contents of files */
++    DISK_STORE,                          /* what the file system needs */
++};
++
+ /* disk.c */
+ NTSTATUS disk_control( DEVICE_OBJECT *target, ULONG code, const void *in, ULONG in_size, void *out, ULONG out_size,
+                        ULONG *ret_size );
+@@ -331,7 +351,9 @@ NTSTATUS disk_init( struct volume *volume );
+ void disk_done( struct volume *volume );
+ NTSTATUS disk_read( struct volume *volume, ULONGLONG pos, void *buffer, ULONG size );
+ NTSTATUS disk_write( struct volume *volume, ULONGLONG pos, const void *buffer, ULONG size );
++NTSTATUS disk_store( struct volume *volume, ULONGLONG pos, const void *buffer, ULONG size );
+ NTSTATUS disk_flush( struct volume *volume );
++NTSTATUS disk_flush_drive( struct volume *volume );
+ void disk_drop( struct volume *volume );
+ NTSTATUS add_run( struct run_list *list, ULONGLONG cluster, ULONGLONG count );
+ void cut_runs( struct run_list *list, ULONGLONG count );
+@@ -339,13 +361,14 @@ void free_runs( struct run_list *list );
+ ULONGLONG count_clusters( const struct run_list *list );
+ const struct run *find_run( const struct run_list *list, ULONGLONG file_cluster );
+ NTSTATUS access_runs( struct volume *volume, const struct run_list *list, ULONGLONG data_start, ULONGLONG pos,
+-                      void *buffer, ULONG size, BOOL write );
++                      void *buffer, ULONG size, enum disk_access access );
+ 
+ /* wof.c */
+ extern const ULONG wof_workspace_size;
+ NTSTATUS wof_decompress( void *workspace, ULONG algorithm, const void *src, ULONG src_size, void *dst, ULONG size );
+ 
+ /* main.c */
++NTSTATUS mark_volume( struct volume *volume );
+ void set_header_sizes( struct node *node );
+ LONGLONG make_time( int year, int month, int day, int hour, int minute, int second, int ms );
+ BOOL names_equal( const WCHAR *name1, ULONG len1, const WCHAR *name2, ULONG len2 );
+diff --git a/dlls/diskfs.sys/exfat.c b/dlls/diskfs.sys/exfat.c
+index 73d0c997..79b2d97c 100644
+--- a/dlls/diskfs.sys/exfat.c
++++ b/dlls/diskfs.sys/exfat.c
+@@ -86,7 +86,7 @@ static BOOL is_used( const struct exfat_volume *exfat, ULONG cluster )
+ }
+ 
+ /* before the first change the volume is marked, so that others can see if we didn't come to the end */
+-static NTSTATUS mark_volume( struct volume *volume, BOOL dirty )
++static NTSTATUS set_volume_mark( struct volume *volume, BOOL dirty )
+ {
+     struct exfat_volume *exfat = volume->priv;
+     BYTE data[2];
+@@ -109,7 +109,7 @@ static NTSTATUS mark_clusters( struct volume *volume, ULONG cluster, ULONG count
+     ULONG i, first = (cluster - 2) / 8, last = (cluster - 2 + count - 1) / 8;
+     NTSTATUS status;
+ 
+-    if ((status = mark_volume( volume, TRUE ))) return status;
++    if ((status = set_volume_mark( volume, TRUE ))) return status;
+     for (i = cluster - 2; i < cluster - 2 + count; i++)
+     {
+         if (used) exfat->bitmap[i / 8] |= 1 << (i & 7);
+@@ -509,7 +509,7 @@ static NTSTATUS exfat_update( struct node *node )
+     if (!node->parent) return STATUS_SUCCESS;
+     if ((status = read_entries( node->parent, node->info.loc[LOC_ENTRY], entries, &count ))) return status;
+     if (count != node->info.loc[LOC_COUNT]) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = mark_volume( node->volume, TRUE ))) return status;
++    if ((status = set_volume_mark( node->volume, TRUE ))) return status;
+     fill_entries( &node->info, entries, count );
+     return access_file( node->parent, node->info.loc[LOC_ENTRY], entries, count * ENTRY_SIZE, TRUE );
+ }
+@@ -625,7 +625,7 @@ static NTSTATUS add_entries( struct node *dir, const UNICODE_STRING *name, struc
+     put_u16( stream + 4, hash );
+     fill_entries( info, entries, count );
+ 
+-    if ((status = mark_volume( dir->volume, TRUE ))) return status;
++    if ((status = set_volume_mark( dir->volume, TRUE ))) return status;
+     if ((status = find_free_entries( dir, count, &pos ))) return status;
+     if ((status = access_file( dir, pos, entries, count * ENTRY_SIZE, TRUE ))) return status;
+     memcpy( info->name, name->Buffer, name->Length );
+@@ -643,7 +643,7 @@ static NTSTATUS mark_entries( struct node *dir, const struct file_info *info, BO
+     NTSTATUS status;
+     BYTE type;
+ 
+-    if ((status = mark_volume( dir->volume, TRUE ))) return status;
++    if ((status = set_volume_mark( dir->volume, TRUE ))) return status;
+     for (i = 0; i < info->loc[LOC_COUNT]; i++, pos += ENTRY_SIZE)
+     {
+         if ((status = access_file( dir, pos, &type, 1, FALSE ))) return status;
+@@ -735,7 +735,7 @@ static NTSTATUS exfat_set_label( struct volume *volume, const WCHAR *label, ULON
+     entry[0] = len ? ENTRY_LABEL : ENTRY_LABEL & ~ENTRY_IN_USE;
+     entry[1] = len;
+     for (i = 0; i < len; i++) put_u16( entry + 2 + i * 2, label[i] );
+-    if ((status = mark_volume( volume, TRUE ))) return status;
++    if ((status = set_volume_mark( volume, TRUE ))) return status;
+     if ((status = access_file( volume->root, pos, entry, sizeof(entry), TRUE ))) return status;
+     memcpy( volume->label, label, len * sizeof(WCHAR) );
+     volume->label[len] = 0;
+@@ -745,7 +745,7 @@ static NTSTATUS exfat_set_label( struct volume *volume, const WCHAR *label, ULON
+ /* everything is consistent now */
+ static NTSTATUS exfat_sync( struct volume *volume )
+ {
+-    return mark_volume( volume, FALSE );
++    return set_volume_mark( volume, FALSE );
+ }
+ 
+ static NTSTATUS load_bitmap( struct volume *volume, const BYTE *entry )
+diff --git a/dlls/diskfs.sys/main.c b/dlls/diskfs.sys/main.c
+index 80016e62..6c94987a 100644
+--- a/dlls/diskfs.sys/main.c
++++ b/dlls/diskfs.sys/main.c
+@@ -34,6 +34,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(diskfs);
+ static DRIVER_OBJECT *diskfs_driver;
+ static ERESOURCE volumes_lock;
+ static struct list volumes = LIST_INIT( volumes );
++static KEVENT mark_event;                /* a volume has been marked */
+ 
+ /* time since 1601 */
+ LONGLONG make_time( int year, int month, int day, int hour, int minute, int second, int ms )
+@@ -120,6 +121,11 @@ static void release_security( struct security *security )
+ 
+ static void free_node( struct node *node )
+ {
++    struct volume *volume = node->volume;
++
++    /* that wasn't possible before */
++    if (node->dirty && !node->deleted && !node->is_stream && !node->is_volume && volume->mounted && !volume->read_only &&
++        volume->ops->update( node )) volume->inconsistent = TRUE;
+     release_security( node->security );
+     if (node->volume->ops && !node->is_volume && !node->is_stream) node->volume->ops->close( node );
+     FsRtlTeardownPerStreamContexts( &node->header );
+@@ -409,6 +415,135 @@ static void notify( struct node *node, ULONG filter, ULONG action )
+     mem_free( name.Buffer );
+ }
+ 
++/***********************************************************************
++ *           writing what is only in memory
++ */
++
++static NTSTATUS write_protected( const struct volume *volume )
++{
++    return volume->target->DeviceType == FILE_DEVICE_CD_ROM ? STATUS_ACCESS_DENIED : STATUS_MEDIA_WRITE_PROTECTED;
++}
++
++/* While a volume is changed its parts don't fit together, and other systems and programs have to know that if
++ * it isn't finished.  This comes before the first change; if it fails nothing may be changed. */
++NTSTATUS mark_volume( struct volume *volume )
++{
++    NTSTATUS status;
++
++    if (volume->marked) return STATUS_SUCCESS;
++    if ((status = volume->ops->mark( volume, TRUE ))) return status;
++    if ((status = disk_flush( volume )))
++    {
++        volume->ops->mark( volume, FALSE );
++        return status;
++    }
++    volume->marked = TRUE;
++    KeSetEvent( &mark_event, 0, FALSE );
++    return STATUS_SUCCESS;
++}
++
++/* Nothing new is begun as long as something older can't be written.  Programs that have closed their files
++ * get no error, so the next one that changes something does. */
++static NTSTATUS check_writable( struct volume *volume )
++{
++    if (volume->read_only) return write_protected( volume );
++    return volume->write_error ? disk_flush( volume ) : STATUS_SUCCESS;
++}
++
++/* give the file system what is known about a file */
++static NTSTATUS store_node( struct node *node )
++{
++    struct volume *volume = node->volume;
++    struct node *stream;
++    NTSTATUS status;
++
++    LIST_FOR_EACH_ENTRY( stream, &node->streams, struct node, entry )
++    {
++        node->modified |= stream->modified;
++        node->dirty |= stream->dirty;
++        stream->modified = stream->dirty = FALSE;
++    }
++    if (node->deleted) return STATUS_SUCCESS;
++    if (node->modified)
++    {
++        if (!node->times_set)
++        {
++            node->info.write_time = node->info.change_time = get_time();
++            if (!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) node->info.attributes |= FILE_ATTRIBUTE_ARCHIVE;
++        }
++        node->modified = FALSE;
++        node->dirty = TRUE;
++    }
++    if (!node->dirty) return STATUS_SUCCESS;
++    if (!(status = volume->ops->update( node ))) node->dirty = FALSE;
++    return status;
++}
++
++static NTSTATUS sync_node( struct node *node )
++{
++    struct volume *volume = node->volume;
++    NTSTATUS status, err;
++
++    if (volume->read_only || !volume->mounted || node->is_volume) return STATUS_SUCCESS;
++    status = store_node( get_file( node ));
++    if (volume->ops->sync && (err = volume->ops->sync( volume )) && !status) status = err;
++    if ((err = disk_flush( volume )) && !status) status = err;
++    return status;
++}
++
++/* write everything; if that is possible the volume is in order again */
++static NTSTATUS sync_volume( struct volume *volume )
++{
++    NTSTATUS status = STATUS_SUCCESS, err;
++    struct node *node;
++
++    if (volume->read_only) return STATUS_SUCCESS;
++    if (volume->ops->update)
++        LIST_FOR_EACH_ENTRY( node, &volume->nodes, struct node, entry )
++            if ((err = store_node( node )) && !status) status = err;
++    if (volume->ops->sync && (err = volume->ops->sync( volume )) && !status) status = err;
++    if ((err = disk_flush( volume )) && !status) status = err;
++    if (status || !volume->marked || volume->inconsistent) return status;
++
++    if ((status = volume->ops->mark( volume, FALSE ))) return status;
++    volume->marked = FALSE;
++    return disk_flush( volume );
++}
++
++/* That isn't done after each change, as others usually follow at once. */
++static void WINAPI sync_thread( void *arg )
++{
++    LARGE_INTEGER second = { .QuadPart = -10000000 };
++    struct volume *volume;
++    BOOL pending = FALSE;
++
++    for (;;)
++    {
++        if (!pending) KeWaitForSingleObject( &mark_event, Executive, KernelMode, FALSE, NULL );
++        KeDelayExecutionThread( KernelMode, FALSE, &second );
++        pending = FALSE;
++        FsRtlEnterFileSystem();
++        ExAcquireResourceSharedLite( &volumes_lock, TRUE );
++        LIST_FOR_EACH_ENTRY( volume, &volumes, struct volume, entry )
++        {
++            if (!volume->marked || volume->read_only || volume->changes == volume->synced_changes) continue;
++            pending = TRUE;
++            if (volume->changes != volume->seen_changes)
++            {
++                volume->seen_changes = volume->changes;
++                continue;
++            }
++            /* somebody may have put in another disk */
++            if (volume->target->Flags & DO_VERIFY_VOLUME) continue;
++            if (!ExAcquireResourceExclusiveLite( &volume->lock, FALSE )) continue;
++            if (volume->mounted && !sync_volume( volume )) volume->synced_changes = volume->changes;
++            ExReleaseResourceLite( &volume->lock );
++        }
++        ExReleaseResourceLite( &volumes_lock );
++        FsRtlExitFileSystem();
++    }
++}
++
+ /***********************************************************************
+  *           volumes
+  */
+@@ -454,16 +589,14 @@ static void dismount_volume( struct volume *volume )
+ {
+     DEVICE_OBJECT *disk = volume->vpb->RealDevice;
+     VPB *vpb;
++    NTSTATUS status;
+     KIRQL irql;
+ 
+     if (!volume->mounted) return;
+     TRACE( "%p\n", volume );
++    if (!(status = sync_volume( volume ))) status = disk_flush_drive( volume );
++    if (status) ERR( "some changes couldn't be written and are lost: %#lx\n", status );
+     volume->mounted = FALSE;
+-    if (!volume->read_only)
+-    {
+-        if (volume->ops->sync) volume->ops->sync( volume );
+-        disk_flush( volume );
+-    }
+ 
+     if (!(vpb = ExAllocatePoolWithTag( NonPagedPool, sizeof(*vpb), 0 ))) return;
+     memset( vpb, 0, sizeof(*vpb) );
+@@ -1111,11 +1244,6 @@ static void grant_access( ACCESS_STATE *state, ACCESS_MASK access )
+     state->RemainingDesiredAccess &= ~(access | MAXIMUM_ALLOWED);
+ }
+ 
+-static NTSTATUS write_protected( const struct volume *volume )
+-{
+-    return volume->target->DeviceType == FILE_DEVICE_CD_ROM ? STATUS_ACCESS_DENIED : STATUS_MEDIA_WRITE_PROTECTED;
+-}
+-
+ /* get a directory by its number, and those that lead to it */
+ static NTSTATUS get_directory( struct volume *volume, ULONGLONG id, struct node **ret )
+ {
+@@ -1523,7 +1651,7 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+         attributes &= ~(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_DIRECTORY);
+         attributes |= directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+         memset( info, 0, sizeof(*info) );
+-        if ((status = volume->ops->create( dir, &name, attributes, info ))) goto done;
++        if ((status = check_writable( volume )) || (status = volume->ops->create( dir, &name, attributes, info ))) goto done;
+         if ((status = get_node( dir, info, &node ))) goto done;
+         action = FILE_CREATED;
+         new_file = TRUE;
+@@ -1539,7 +1667,7 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+     if (new_stream)
+     {
+         action = FILE_CREATED;
+-        if ((status = create_stream( &node, &stream.name, new_file, info ))) goto done;
++        if ((status = check_writable( volume )) || (status = create_stream( &node, &stream.name, new_file, info ))) goto done;
+     }
+ 
+     if ((status = check_share_access( node, access, share, file ))) goto done;
+@@ -1558,6 +1686,7 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+         {
+             struct file_info *file_info = &get_file( node )->info;
+ 
++            if ((status = check_writable( volume ))) goto done;
+             if (node->info.size)
+             {
+                 unlock_volume( volume );
+@@ -1577,7 +1706,7 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+             }
+             if (!(file_info->attributes & FILE_ATTRIBUTE_DIRECTORY)) file_info->attributes |= FILE_ATTRIBUTE_ARCHIVE;
+             file_info->write_time = file_info->change_time = get_time();
+-            volume->ops->update( node );
++            node->dirty = !!volume->ops->update( node );
+             set_header_sizes( node );
+             action = disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
+         }
+@@ -1645,39 +1774,6 @@ static NTSTATUS write_zeros( struct node *node, ULONGLONG start, ULONGLONG end )
+     return status;
+ }
+ 
+-static NTSTATUS sync_node( struct node *node )
+-{
+-    struct volume *volume = node->volume;
+-    NTSTATUS status = STATUS_SUCCESS;
+-
+-    if (volume->read_only || !volume->mounted || node->is_volume) return STATUS_SUCCESS;
+-    if (node->is_stream)
+-    {
+-        node->parent->modified |= node->modified;
+-        node->parent->dirty |= node->dirty;
+-        node->modified = node->dirty = FALSE;
+-        node = node->parent;
+-    }
+-    if (node->modified && !node->deleted)
+-    {
+-        if (!node->times_set)
+-        {
+-            node->info.write_time = node->info.change_time = get_time();
+-            if (!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) node->info.attributes |= FILE_ATTRIBUTE_ARCHIVE;
+-        }
+-        node->modified = FALSE;
+-        node->dirty = TRUE;
+-    }
+-    if (node->dirty && !node->deleted)
+-    {
+-        node->dirty = FALSE;
+-        status = volume->ops->update( node );
+-    }
+-    if (volume->ops->sync) volume->ops->sync( volume );
+-    disk_flush( volume );
+-    return status;
+-}
+-
+ static BOOL is_empty( struct node *dir )
+ {
+     struct file_info *info;
+@@ -1879,7 +1975,7 @@ static NTSTATUS write_file( struct volume *volume, IRP *irp )
+     LARGE_INTEGER offset = stack->Parameters.Write.ByteOffset;
+     ULONG size = stack->Parameters.Write.Length;
+     BOOL paging = !!(irp->Flags & IRP_PAGING_IO), grown = FALSE;
+-    ULONGLONG end;
++    ULONGLONG end, old_size;
+     NTSTATUS status;
+     char *buffer;
+ 
+@@ -1897,7 +1993,8 @@ static NTSTATUS write_file( struct volume *volume, IRP *irp )
+         if (offset.QuadPart >= volume->size) return STATUS_END_OF_FILE;
+         size = min( size, volume->size - offset.QuadPart );
+         lock_volume( volume, TRUE );
+-        if (!(status = disk_write( volume, offset.QuadPart, buffer, size ))) status = disk_flush( volume );
++        if (!(status = check_writable( volume )) && !(status = disk_write( volume, offset.QuadPart, buffer, size )))
++            status = disk_flush( volume );
+         unlock_volume( volume );
+         if (status) return status;
+         irp->IoStatus.Information = size;
+@@ -1917,9 +2014,9 @@ static NTSTATUS write_file( struct volume *volume, IRP *irp )
+ 
+     lock_volume( volume, TRUE );
+     if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
+-    else
++    else if (!(status = check_writable( volume )))
+     {
+-        status = STATUS_SUCCESS;
++        old_size = node->info.size;
+         if (paging)
+         {
+             /* the file may be shorter by now */
+@@ -1945,7 +2042,13 @@ static NTSTATUS write_file( struct volume *volume, IRP *irp )
+         {
+             node->modified = TRUE;
+             if (end > node->info.valid_size) node->info.valid_size = end;
+-            if ((stack->Flags & SL_WRITE_THROUGH) || get_time() - volume->last_sync > 20000000) sync_node( node );
++            if (stack->Flags & SL_WRITE_THROUGH) status = sync_node( node );
++            else if (get_time() - volume->last_sync > 20000000) sync_node( node );
++        }
++        else if (grown && !volume->ops->set_size( node, old_size ))
++        {
++            node->info.size = old_size;
++            node->info.valid_size = min( node->info.valid_size, old_size );
+         }
+         set_header_sizes( node );
+     }
+@@ -2469,7 +2572,7 @@ static NTSTATUS rename_file( struct volume *volume, struct node *node, IRP *irp,
+     memcpy( node->info.name, name.Buffer, name.Length );
+     node->info.name_len = name.Length / sizeof(WCHAR);
+     notify( node, filter, FILE_ACTION_RENAMED_NEW_NAME );
+-    disk_flush( volume );
++    disk_flush( volume );  /* it has the new name, whether that is on the disk already or not */
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -2504,7 +2607,8 @@ static NTSTATUS link_file( struct volume *volume, struct node *node, IRP *irp, B
+         swap_name( node, link );
+         mem_free( link );
+     }
+-    return sync_node( node );
++    sync_node( node );
++    return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS set_information( struct volume *volume, IRP *irp )
+@@ -2556,6 +2660,7 @@ static NTSTATUS set_information( struct volume *volume, IRP *irp )
+     lock_volume( volume, TRUE );
+     if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
+     else if (node->deleted) status = STATUS_FILE_DELETED;
++    else if ((status = check_writable( volume ))) ;
+     else switch (class)
+     {
+     case FileBasicInformation:
+@@ -3007,9 +3112,10 @@ static NTSTATUS set_volume( struct volume *volume, IRP *irp )
+ 
+     lock_volume( volume, TRUE );
+     if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
+-    else if (!(status = volume->ops->set_label( volume, info->VolumeLabel, len )))
++    else if (!(status = check_writable( volume )) &&
++             !(status = volume->ops->set_label( volume, info->VolumeLabel, len )))
+     {
+-        disk_flush( volume );
++        status = sync_volume( volume );
+         volume->vpb->VolumeLabelLength = wcslen( volume->label ) * sizeof(WCHAR);
+         memcpy( volume->vpb->VolumeLabel, volume->label, volume->vpb->VolumeLabelLength );
+     }
+@@ -3107,7 +3213,7 @@ static NTSTATUS set_eas( struct volume *volume, IRP *irp )
+     if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
+     else if (node->deleted) status = STATUS_FILE_DELETED;
+     else if (node->info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) status = STATUS_EAS_NOT_SUPPORTED;
+-    else if (!(status = change_eas( node, eas, size, TRUE )))
++    else if (!(status = check_writable( volume )) && !(status = change_eas( node, eas, size, TRUE )))
+     {
+         swap_name( node, open->link );
+         notify( node, FILE_NOTIFY_CHANGE_EA | FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_ACTION_MODIFIED );
+@@ -3170,7 +3276,7 @@ static NTSTATUS change_security( struct volume *volume, IRP *irp )
+     lock_volume( volume, TRUE );
+     if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
+     else if (node->deleted) status = STATUS_FILE_DELETED;
+-    else if (volume->read_only) status = write_protected( volume );
++    else if ((status = check_writable( volume ))) ;
+     else if (!(security = get_security( node ))) status = STATUS_INSUFFICIENT_RESOURCES;
+     else
+     {
+@@ -3210,16 +3316,7 @@ static NTSTATUS lock_for_program( struct volume *volume, FILE_OBJECT *file )
+     lock_volume( volume, TRUE );
+     if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
+     else if (volume->locked || volume->handle_count > 1) status = STATUS_ACCESS_DENIED;
+-    else
+-    {
+-        volume->locked = file;
+-        status = STATUS_SUCCESS;
+-        if (!volume->read_only)
+-        {
+-            if (volume->ops->sync) volume->ops->sync( volume );
+-            disk_flush( volume );
+-        }
+-    }
++    else if (!(status = sync_volume( volume ))) volume->locked = file;
+     unlock_volume( volume );
+     return status;
+ }
+@@ -3232,7 +3329,7 @@ static NTSTATUS set_sparse( struct volume *volume, struct node *node, BOOL spars
+     if (volume->read_only) return write_protected( volume );
+     lock_volume( volume, TRUE );
+     if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
+-    else if (!(status = volume->ops->set_sparse( node, sparse )))
++    else if (!(status = check_writable( volume )) && !(status = volume->ops->set_sparse( node, sparse )))
+     {
+         node->dirty = TRUE;
+         set_header_sizes( node );
+@@ -3263,7 +3360,8 @@ static NTSTATUS clear_data( struct volume *volume, FILE_OBJECT *file, const FILE
+     end.QuadPart = min( end.QuadPart, node->info.valid_size );  /* there are zeros behind it */
+     if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
+     else if (start.QuadPart >= end.QuadPart) status = STATUS_SUCCESS;
+-    else if (!(status = volume->ops->clear( node, start.QuadPart, end.QuadPart )))
++    else if (!(status = check_writable( volume )) &&
++             !(status = volume->ops->clear( node, start.QuadPart, end.QuadPart )))
+     {
+         node->modified = TRUE;
+         set_header_sizes( node );
+@@ -3347,7 +3445,7 @@ static NTSTATUS set_reparse_point( struct volume *volume, struct open_file *open
+ 
+     lock_volume( volume, TRUE );
+     if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
+-    else if (volume->read_only) status = write_protected( volume );
++    else if ((status = check_writable( volume ))) ;
+     else if (node->info.attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+         status = data->ReparseTag == node->info.reparse_tag ? STATUS_SUCCESS : STATUS_IO_REPARSE_TAG_MISMATCH;
+     else if (remove) status = STATUS_NOT_A_REPARSE_POINT;
+@@ -3441,7 +3539,7 @@ static NTSTATUS user_control( struct volume *volume, IRP *irp )
+     case FSCTL_IS_VOLUME_DIRTY:
+         if (!node->is_volume) return STATUS_INVALID_PARAMETER;
+         if (out_size < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
+-        *(ULONG *)irp->AssociatedIrp.SystemBuffer = 0;
++        *(ULONG *)irp->AssociatedIrp.SystemBuffer = volume->was_marked || volume->inconsistent ? VOLUME_IS_DIRTY : 0;
+         irp->IoStatus.Information = sizeof(ULONG);
+         return STATUS_SUCCESS;
+ 
+@@ -3533,6 +3631,7 @@ static NTSTATUS verify_volume( struct volume *volume )
+     TRACE( "%p: %#lx\n", volume, status );
+     if (NT_SUCCESS( status ) && volume->mounted) return STATUS_SUCCESS;
+     lock_volume( volume, TRUE );
++    volume->read_only = TRUE;  /* the disk isn't there any more, or it is another one */
+     dismount_volume( volume );
+     unlock_volume( volume );
+     return STATUS_WRONG_VOLUME;
+@@ -3668,8 +3767,10 @@ static NTSTATUS WINAPI diskfs_dispatch( DEVICE_OBJECT *device, IRP *irp )
+ 
+         if (node && node->pointers.DataSectionObject) CcFlushCache( &node->pointers, NULL, 0, NULL );
+         lock_volume( volume, TRUE );
+-        status = node ? sync_node( node ) : STATUS_SUCCESS;
+-        if (!volume->read_only) disk_flush( volume );
++        if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
++        else if (!node || node->is_volume) status = sync_volume( volume );
++        else status = sync_node( node );
++        if (!status) status = disk_flush_drive( volume );
+         unlock_volume( volume );
+         break;
+     }
+@@ -3712,9 +3813,13 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+     DEVICE_OBJECT *device;
+     unsigned int i;
+     NTSTATUS status;
++    HANDLE thread;
+ 
+     diskfs_driver = driver;
+     ExInitializeResourceLite( &volumes_lock );
++    KeInitializeEvent( &mark_event, SynchronizationEvent, FALSE );
++    if ((status = PsCreateSystemThread( &thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, sync_thread, NULL ))) return status;
++    ZwClose( thread );
+     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) driver->MajorFunction[i] = diskfs_dispatch;
+ 
+     for (i = 0; i < ARRAY_SIZE(types); i++)
+diff --git a/dlls/diskfs.sys/ntfs.c b/dlls/diskfs.sys/ntfs.c
+index b0810b19..f5407d13 100644
+--- a/dlls/diskfs.sys/ntfs.c
++++ b/dlls/diskfs.sys/ntfs.c
+@@ -230,7 +230,7 @@ static NTSTATUS store_file( struct volume *volume, struct ntfs_file *file );
+ static NTSTATUS free_record( struct volume *volume, ULONGLONG number );
+ static NTSTATUS ntfs_update( struct node *node );
+ static NTSTATUS make_nonresident( struct volume *volume, struct attr *attr );
+-static NTSTATUS mark_volume( struct volume *volume );
++static NTSTATUS set_volume_mark( struct volume *volume );
+ static NTSTATUS unpack_file( struct node *node, BOOL keep );
+ 
+ static inline ULONGLONG get_ref( const struct ntfs_file *file )
+@@ -3023,7 +3023,7 @@ static NTSTATUS write_data( struct node *node, ULONGLONG pos, const void *buffer
+     if (!attr) return STATUS_FILE_CORRUPT_ERROR;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+     if (pos > attr->size || size > attr->size - pos) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if ((status = unpack_file( node, TRUE ))) return status;
+     if (has_holes( attr ))
+     {
+@@ -3085,7 +3085,7 @@ static NTSTATUS set_data_size( struct node *node, ULONGLONG size )
+     ULONGLONG old, valid = node->info.valid_size;
+     NTSTATUS status;
+ 
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if (!attr && (status = new_resident_attr( volume->priv, node->priv, ATTR_DATA, NULL, NULL, 0, &attr ))) return status;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+     if ((status = unpack_file( node, size > 0 ))) return status;
+@@ -3124,7 +3124,7 @@ static NTSTATUS set_sparse( struct node *node, BOOL sparse )
+     if ((status = unpack_file( node, TRUE ))) return status;
+     if (!!(attr->flags & FLAG_SPARSE) == sparse) return STATUS_SUCCESS;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if (sparse)
+     {
+         if (attr->resident && (status = make_nonresident( volume, attr ))) return status;
+@@ -3168,7 +3168,7 @@ static NTSTATUS clear_data( struct node *node, ULONGLONG start, ULONGLONG end )
+ 
+     if (!attr || end > attr->size) return STATUS_FILE_CORRUPT_ERROR;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if ((status = unpack_file( node, TRUE ))) return status;
+     if (!has_holes( attr )) return clear_range( volume, attr, start, end );
+     if (attr->flags & FLAG_COMPRESSED)
+@@ -3298,7 +3298,7 @@ static NTSTATUS ntfs_update( struct node *node )
+     NTSTATUS status, err;
+ 
+     if (node->is_stream) node = node->parent;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     LIST_FOR_EACH_ENTRY( stream, &node->streams, struct node, entry )
+         if (!stream->deleted && (attr = get_data( stream )))
+             attr->valid = attr->resident ? attr->size : min( stream->info.valid_size, attr->size );
+@@ -3450,7 +3450,7 @@ static NTSTATUS create_file( struct node *dir, const UNICODE_STRING *name, ULONG
+     ULONG len;
+ 
+     if ((status = check_new_name( dir, name, 0 ))) return status;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+ 
+     KeQuerySystemTime( &now );
+     memset( info, 0, sizeof(*info) );
+@@ -3551,7 +3551,7 @@ static NTSTATUS ntfs_remove( struct node *node )
+     NTSTATUS status, err;
+     struct attr *attr;
+ 
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     status = remove_link( volume, file, node->parent, node->info.name, node->info.name_len );
+     if (status == STATUS_DISK_FULL && count_links( file ) == 1 && (attr = get_data( node )) && !attr->resident)
+     {
+@@ -3589,7 +3589,7 @@ static NTSTATUS ntfs_link( struct node *node, struct node *dir, const UNICODE_ST
+ 
+     if (count_links( file ) >= MAX_LINKS) return STATUS_TOO_MANY_LINKS;
+     if ((status = check_new_name( dir, name, 0 ))) return status;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if (!(key = mem_alloc( MAX_ENTRY_SIZE ))) return STATUS_INSUFFICIENT_RESOURCES;
+     size = make_key( key, dir->info.id, &node->info, name->Buffer, len );
+     if (!(status = new_resident_attr( ntfs, file, ATTR_FILE_NAME, NULL, key, size, &attr )))
+@@ -3627,7 +3627,7 @@ static NTSTATUS ntfs_rename( struct node *node, struct node *dir, const UNICODE_
+     if (dir == node->parent && len == node->info.name_len && !memcmp( name->Buffer, node->info.name, name->Length ))
+         return STATUS_SUCCESS;
+     if ((status = check_new_name( dir, name, node->info.id ))) return status;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if (!(key = mem_alloc( MAX_ENTRY_SIZE ))) return STATUS_INSUFFICIENT_RESOURCES;
+     size = make_key( key, dir->info.id, &node->info, name->Buffer, len );
+     /* the new name may be the old short one */
+@@ -3729,7 +3729,7 @@ static NTSTATUS set_reparse( struct node *node, const void *data, ULONG size )
+     BYTE key[12];
+ 
+     if (!size && !old) return STATUS_NOT_A_REPARSE_POINT;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     view = get_view( volume, L"$Reparse", &reparse_index, &ntfs->reparse_file );
+     if (view && size && !old)
+     {
+@@ -3808,7 +3808,7 @@ static NTSTATUS unpack_file( struct node *node, BOOL keep )
+     attr = get_data( node );
+     packed = get_packed_data( file );
+     TRACE( "file %s, %s bytes\n", wine_dbgstr_longlong( file->number ), wine_dbgstr_longlong( attr->size ));
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     old = attr->size;
+     valid = attr->valid;
+     unit = attr->unit;
+@@ -3938,7 +3938,7 @@ static NTSTATUS ntfs_create_stream( struct node *node, const UNICODE_STRING *nam
+     struct attr *attr;
+     NTSTATUS status;
+ 
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if ((status = new_named_attr( ntfs, file, ATTR_DATA, name->Buffer, name->Length / sizeof(WCHAR), NULL, 0, &attr )))
+         return status;
+     ntfs->keep_reserve = TRUE;
+@@ -3963,7 +3963,7 @@ static NTSTATUS ntfs_remove_stream( struct node *stream )
+     NTSTATUS status;
+ 
+     if (!attr) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     list_remove( &attr->entry );
+     if ((status = store_file( volume, file )))
+     {
+@@ -3986,7 +3986,7 @@ static NTSTATUS ntfs_rename_stream( struct node *stream, const UNICODE_STRING *n
+     NTSTATUS status;
+ 
+     if (!attr) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if (!(other = alloc_attr( ATTR_DATA, name->Buffer, name->Length / sizeof(WCHAR) ))) return STATUS_INSUFFICIENT_RESOURCES;
+     other->flags    = attr->flags;
+     other->unit     = attr->unit;
+@@ -4119,7 +4119,7 @@ static NTSTATUS set_object_id( struct node *node, const FILE_OBJECTID_BUFFER *id
+ 
+     if (!view) return STATUS_VOLUME_NOT_UPGRADED;
+     if (!id && (status = get_object_id( volume, file, &old ))) return status;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     put_u64( data, get_ref( file ));
+     if (id)
+     {
+@@ -4236,7 +4236,7 @@ static NTSTATUS ntfs_control( struct node *node, ULONG code, const void *in, ULO
+ 
+     case FSCTL_SET_OBJECT_ID_EXTENDED:
+         if ((status = get_object_id( volume, node->priv, &id ))) return status;
+-        if ((status = mark_volume( volume ))) return status;
++        if ((status = set_volume_mark( volume ))) return status;
+         put_u64( data, get_ref( node->priv ));
+         memcpy( data + 8, in, sizeof(id.ExtendedInfo) );
+         if ((status = access_view_data( volume, get_objects( volume ), id.ObjectId, sizeof(id.ObjectId),
+@@ -4490,7 +4490,7 @@ static NTSTATUS set_security( struct node *node, const void *data, ULONG size )
+ 
+     if (size > MAX_SECURITY_SIZE) return STATUS_INVALID_SECURITY_DESCR;
+     if (!standard || !standard->resident || standard->size < 0x30) return STATUS_FILE_CORRUPT_ERROR;
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if (get_secure( volume ))
+     {
+         if ((status = add_security( volume, data, size, &id ))) return status;
+@@ -4591,7 +4591,7 @@ static NTSTATUS ntfs_set_eas( struct node *node, const void *data, ULONG size )
+         contents[0].data = info;
+         contents[0].size = sizeof(info);
+     }
+-    if ((status = mark_volume( node->volume ))) return status;
++    if ((status = set_volume_mark( node->volume ))) return status;
+     ntfs->keep_reserve = TRUE;
+     status = replace_attrs( node->volume, node->priv, contents, ARRAY_SIZE(contents) );
+     ntfs->keep_reserve = FALSE;
+@@ -4723,7 +4723,7 @@ static NTSTATUS set_volume_flag( struct volume *volume, BOOL dirty )
+ }
+ 
+ /* something is about to change */
+-static NTSTATUS mark_volume( struct volume *volume )
++static NTSTATUS set_volume_mark( struct volume *volume )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+     NTSTATUS status;
+@@ -4766,7 +4766,7 @@ static NTSTATUS ntfs_set_label( struct volume *volume, const WCHAR *label, ULONG
+     struct attr *attr = find_attr( ntfs->volume_file, ATTR_VOLUME_NAME, NULL );
+     NTSTATUS status;
+ 
+-    if ((status = mark_volume( volume ))) return status;
++    if ((status = set_volume_mark( volume ))) return status;
+     if (attr)
+     {
+         if ((status = set_resident_size( attr, len * sizeof(WCHAR) ))) return status;
+-- 
+2.43.0
+

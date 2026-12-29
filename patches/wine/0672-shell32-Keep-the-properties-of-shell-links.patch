@@ -1,0 +1,545 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 11:37:39 +0000
+Subject: [PATCH] shell32: Keep the properties of shell links.
+
+Installers put the AppUserModelID of a program into its shortcut, which
+notifications and the taskbar need. SetValue() reported success and lost it.
+The properties are saved in the block of the file that [MS-SHLLINK] describes.
+
+The blocks at the end of the file can be in any order. Loading a file with an
+advertised product or component failed if another block came first.
+---
+ dlls/shell32/shelllink.c       | 236 +++++++++++++++++++++++----------
+ dlls/shell32/tests/shelllink.c | 161 ++++++++++++++++++++++
+ 2 files changed, 330 insertions(+), 67 deletions(-)
+
+diff --git a/dlls/shell32/shelllink.c b/dlls/shell32/shelllink.c
+index 4314737f..cad7bed7 100644
+--- a/dlls/shell32/shelllink.c
++++ b/dlls/shell32/shelllink.c
+@@ -48,6 +48,7 @@
+ #include "shell32_main.h"
+ #include "shlguid.h"
+ #include "shlwapi.h"
++#include "propsys.h"
+ #include "msi.h"
+ #include "appmgmt.h"
+ 
+@@ -151,6 +152,7 @@ typedef struct
+ 	BOOL          bDirty;
+         INT           iIdOpen;  /* id of the "Open" entry in the context menu */
+ 	IUnknown      *site;
++	IPropertyStore *properties;
+ 
+ 	LPOLESTR      filepath; /* file path returned by IPersistFile::GetCurFile */
+ } IShellLinkImpl;
+@@ -655,6 +657,38 @@ static HRESULT Stream_LoadLocation( IStream *stm,
+     return S_OK;
+ }
+ 
++/************************************************************************
++ * get_properties
++ *
++ * Returns the store for the properties of the link, which is made when it's needed.
++ */
++static HRESULT get_properties( IShellLinkImpl *This, REFIID riid, void **obj )
++{
++    IPropertyStore *store;
++    HRESULT hr;
++
++    if (!This->properties)
++    {
++        if (FAILED(hr = PSCreateMemoryPropertyStore( &IID_IPropertyStore, (void **)&store ))) return hr;
++        if (InterlockedCompareExchangePointer( (void **)&This->properties, store, NULL ))
++            IPropertyStore_Release( store );
++    }
++    return IPropertyStore_QueryInterface( This->properties, riid, obj );
++}
++
++static void load_properties( IShellLinkImpl *This, const EXP_PROPERTYSTORAGE *block )
++{
++    DWORD size = block->cbSize - offsetof( EXP_PROPERTYSTORAGE, abPropertyStorage );
++    IPersistSerializedPropStorage *persist;
++    HRESULT hr;
++
++    if (FAILED(get_properties( This, &IID_IPersistSerializedPropStorage, (void **)&persist ))) return;
++    hr = IPersistSerializedPropStorage_SetPropertyStorage( persist,
++                                                           (const SERIALIZEDPROPSTORAGE *)block->abPropertyStorage, size );
++    if (FAILED(hr)) WARN( "invalid properties, hr %#lx\n", hr );
++    IPersistSerializedPropStorage_Release( persist );
++}
++
+ /*
+  *  The format of the advertised shortcut info seems to be:
+  *
+@@ -669,45 +703,68 @@ static HRESULT Stream_LoadLocation( IStream *stm,
+  * In the original Win32 implementation the buffers are not initialized
+  *  to zero, so data trailing the string is random garbage.
+  */
+-static HRESULT Stream_LoadAdvertiseInfo( IStream* stm, LPWSTR *str )
++
++/************************************************************************
++ * Stream_LoadDataBlocks
++ *
++ * Loads the blocks at the end of the file. They can be in any order, those
++ * that we don't know are ignored.
++ */
++static HRESULT Stream_LoadDataBlocks( IShellLinkImpl *This, IStream *stm, DWORD flags )
+ {
+-    DWORD size;
++    static const DWORD max_size = 0x100000;
++    DATABLOCK_HEADER *block;
+     ULONG count;
+-    HRESULT r;
+-    EXP_DARWIN_LINK buffer;
+-    
+-    TRACE("%p\n",stm);
+-
+-    r = IStream_Read( stm, &buffer.dbh.cbSize, sizeof (DWORD), &count );
+-    if( FAILED( r ) )
+-        return r;
++    HRESULT hr;
++    DWORD size;
+ 
+-    /* make sure that we read the size of the structure even on error */
+-    size = sizeof buffer - sizeof (DWORD);
+-    if( buffer.dbh.cbSize != sizeof buffer )
++    for (;;)
+     {
+-        ERR("Ooops.  This structure is not as expected...\n");
+-        return E_FAIL;
+-    }
+-
+-    r = IStream_Read( stm, &buffer.dbh.dwSignature, size, &count );
+-    if( FAILED( r ) )
+-        return r;
+-
+-    if( count != size )
+-        return E_FAIL;
++        hr = IStream_Read( stm, &size, sizeof(size), &count );
++        if (FAILED(hr) || count != sizeof(size))
++        {
++            WARN( "the block that marks the end is missing\n" );
++            return S_OK;
++        }
++        if (size < sizeof(DWORD)) return S_OK;
++        if (size < sizeof(*block) || size > max_size)
++        {
++            WARN( "invalid size %#lx\n", size );
++            return S_OK;
++        }
+ 
+-    TRACE("magic %08lx  string = %s\n", buffer.dbh.dwSignature, debugstr_w(buffer.szwDarwinID));
++        if (!(block = malloc( size ))) return E_OUTOFMEMORY;
++        block->cbSize = size;
++        hr = IStream_Read( stm, &block->dwSignature, size - sizeof(DWORD), &count );
++        if (FAILED(hr) || count != size - sizeof(DWORD))
++        {
++            free( block );
++            return FAILED(hr) ? hr : E_FAIL;
++        }
+ 
+-    if( (buffer.dbh.dwSignature&0xffff0000) != 0xa0000000 )
+-    {
+-        ERR("Unknown magic number %08lx in advertised shortcut\n", buffer.dbh.dwSignature);
+-        return E_FAIL;
++        TRACE( "signature %#lx, size %#lx\n", block->dwSignature, size );
++        switch (block->dwSignature)
++        {
++        case EXP_LOGO3_ID_SIG:
++        case EXP_DARWIN_ID_SIG:
++        {
++            EXP_DARWIN_LINK *info = (EXP_DARWIN_LINK *)block;
++            BOOL product = block->dwSignature == EXP_LOGO3_ID_SIG;
++            WCHAR **str = product ? &This->sProduct : &This->sComponent;
++
++            if (!(flags & (product ? SLDF_HAS_LOGO3ID : SLDF_HAS_DARWINID)) || size != sizeof(*info)) break;
++            info->szwDarwinID[ARRAY_SIZE(info->szwDarwinID) - 1] = 0;
++            free( *str );
++            *str = wcsdup( info->szwDarwinID );
++            TRACE( "%s -> %s\n", product ? "Product" : "Component", debugstr_w(*str) );
++            break;
++        }
++        case EXP_PROPERTYSTORAGE_SIG:
++            load_properties( This, (EXP_PROPERTYSTORAGE *)block );
++            break;
++        }
++        free( block );
+     }
+-
+-    *str = wcsdup( buffer.szwDarwinID );
+-
+-    return S_OK;
+ }
+ 
+ /************************************************************************
+@@ -721,7 +778,6 @@ static HRESULT WINAPI IPersistStream_fnLoad(
+     ULONG    dwBytesRead;
+     BOOL     unicode;
+     HRESULT  r;
+-    DWORD    zero;
+ 
+     IShellLinkImpl *This = impl_from_IPersistStream(iface);
+ 
+@@ -762,7 +818,10 @@ static HRESULT WINAPI IPersistStream_fnLoad(
+     This->sProduct = NULL;
+     free(This->sComponent);
+     This->sComponent = NULL;
+-        
++    if (This->properties)
++        IPropertyStore_Release(This->properties);
++    This->properties = NULL;
++
+     This->wHotKey = hdr.wHotKey;
+     This->iShowCmd = hdr.fStartup == SW_SHOWMAXIMIZED || hdr.fStartup == SW_SHOWMINNOACTIVE
+             ? hdr.fStartup : SW_SHOWNORMAL;
+@@ -837,33 +896,10 @@ static HRESULT WINAPI IPersistStream_fnLoad(
+     if( FAILED( r ) )
+         goto end;
+ 
+-    if( hdr.dwFlags & SLDF_HAS_LOGO3ID )
+-    {
+-        r = Stream_LoadAdvertiseInfo( stm, &This->sProduct );
+-        TRACE("Product      -> %s\n",debugstr_w(This->sProduct));
+-    }
++    r = Stream_LoadDataBlocks( This, stm, hdr.dwFlags );
+     if( FAILED( r ) )
+         goto end;
+ 
+-    if( hdr.dwFlags & SLDF_HAS_DARWINID )
+-    {
+-        r = Stream_LoadAdvertiseInfo( stm, &This->sComponent );
+-        TRACE("Component    -> %s\n",debugstr_w(This->sComponent));
+-    }
+-    if( FAILED( r ) )
+-        goto end;
+-
+-    r = IStream_Read(stm, &zero, sizeof zero, &dwBytesRead);
+-    if( FAILED( r ) || zero || dwBytesRead != sizeof zero )
+-    {
+-        /* Some lnk files have extra data blocks starting with a
+-         * DATABLOCK_HEADER. For instance EXP_SPECIAL_FOLDER and an unknown
+-         * one with a 0xa0000003 signature. However these don't seem to matter
+-         * too much.
+-         */
+-        WARN("Last word was not zero\n");
+-    }
+-
+     TRACE("OK\n");
+ 
+     pdump (This->pPidl);
+@@ -988,6 +1024,31 @@ static HRESULT Stream_WriteAdvertiseInfo( IStream* stm, LPCWSTR string, DWORD ma
+     return IStream_Write( stm, buffer, buffer->dbh.cbSize, &count );
+ }
+ 
++static HRESULT Stream_WriteProperties( IStream *stm, IPropertyStore *store )
++{
++    IPersistSerializedPropStorage *persist;
++    SERIALIZEDPROPSTORAGE *storage;
++    DATABLOCK_HEADER header;
++    HRESULT hr;
++    DWORD size;
++
++    if (FAILED(hr = IPropertyStore_QueryInterface( store, &IID_IPersistSerializedPropStorage, (void **)&persist )))
++        return hr;
++    hr = IPersistSerializedPropStorage_GetPropertyStorage( persist, &storage, &size );
++    IPersistSerializedPropStorage_Release( persist );
++    if (FAILED(hr)) return hr;
++
++    if (size)
++    {
++        header.cbSize = sizeof(header) + size;
++        header.dwSignature = EXP_PROPERTYSTORAGE_SIG;
++        hr = IStream_Write( stm, &header, sizeof(header), NULL );
++        if (SUCCEEDED(hr)) hr = IStream_Write( stm, storage, size, NULL );
++    }
++    CoTaskMemFree( storage );
++    return hr;
++}
++
+ /************************************************************************
+  * IPersistStream_Save (IPersistStream)
+  *
+@@ -1081,6 +1142,13 @@ static HRESULT WINAPI IPersistStream_fnSave(
+     if( This->sComponent )
+         r = Stream_WriteAdvertiseInfo( stm, This->sComponent, EXP_DARWIN_ID_SIG );
+ 
++    if( This->properties )
++    {
++        r = Stream_WriteProperties( stm, This->properties );
++        if( FAILED( r ) )
++            WARN("Failed to write the properties, hr %#lx\n", r);
++    }
++
+     /* the last field is a single zero dword */
+     zero = 0;
+     r = IStream_Write( stm, &zero, sizeof zero, &count );
+@@ -1649,6 +1717,8 @@ static ULONG WINAPI IShellLinkW_fnRelease(IShellLinkW * iface)
+ 
+     if (This->site)
+         IUnknown_Release( This->site );
++    if (This->properties)
++        IPropertyStore_Release( This->properties );
+ 
+     if (This->pPidl)
+         ILFree(This->pPidl);
+@@ -2628,35 +2698,67 @@ static ULONG WINAPI propertystore_Release(IPropertyStore *iface)
+ static HRESULT WINAPI propertystore_GetCount(IPropertyStore *iface, DWORD *props)
+ {
+     IShellLinkImpl *This = impl_from_IPropertyStore(iface);
+-    FIXME("(%p)->(%p): stub\n", This, props);
+-    return E_NOTIMPL;
++    IPropertyStore *store;
++    HRESULT hr;
++
++    TRACE("(%p)->(%p)\n", This, props);
++
++    if (FAILED(hr = get_properties(This, &IID_IPropertyStore, (void **)&store))) return hr;
++    hr = IPropertyStore_GetCount(store, props);
++    IPropertyStore_Release(store);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI propertystore_GetAt(IPropertyStore *iface, DWORD propid, PROPERTYKEY *key)
+ {
+     IShellLinkImpl *This = impl_from_IPropertyStore(iface);
+-    FIXME("(%p)->(%ld %p): stub\n", This, propid, key);
+-    return E_NOTIMPL;
++    IPropertyStore *store;
++    HRESULT hr;
++
++    TRACE("(%p)->(%ld %p)\n", This, propid, key);
++
++    if (FAILED(hr = get_properties(This, &IID_IPropertyStore, (void **)&store))) return hr;
++    hr = IPropertyStore_GetAt(store, propid, key);
++    IPropertyStore_Release(store);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI propertystore_GetValue(IPropertyStore *iface, REFPROPERTYKEY key, PROPVARIANT *value)
+ {
+     IShellLinkImpl *This = impl_from_IPropertyStore(iface);
+-    FIXME("(%p)->(%p %p): stub\n", This, key, value);
+-    return E_NOTIMPL;
++    IPropertyStore *store;
++    HRESULT hr;
++
++    TRACE("(%p)->(%s %lu %p)\n", This, debugstr_guid(&key->fmtid), key->pid, value);
++
++    /* FIXME: the properties that describe the target aren't there */
++    if (FAILED(hr = get_properties(This, &IID_IPropertyStore, (void **)&store))) return hr;
++    hr = IPropertyStore_GetValue(store, key, value);
++    IPropertyStore_Release(store);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI propertystore_SetValue(IPropertyStore *iface, REFPROPERTYKEY key, REFPROPVARIANT value)
+ {
+     IShellLinkImpl *This = impl_from_IPropertyStore(iface);
+-    FIXME("(%p)->(%p %p): stub\n", This, key, value);
+-    return S_OK;
++    IPropertyStore *store;
++    HRESULT hr;
++
++    TRACE("(%p)->(%s %lu %p)\n", This, debugstr_guid(&key->fmtid), key->pid, value);
++
++    if (FAILED(hr = get_properties(This, &IID_IPropertyStore, (void **)&store))) return hr;
++    hr = IPropertyStore_SetValue(store, key, value);
++    IPropertyStore_Release(store);
++    if (SUCCEEDED(hr)) This->bDirty = TRUE;
++    return hr;
+ }
+ 
+ static HRESULT WINAPI propertystore_Commit(IPropertyStore *iface)
+ {
+     IShellLinkImpl *This = impl_from_IPropertyStore(iface);
+-    FIXME("(%p): stub\n", This);
++
++    /* the properties are written together with the link */
++    TRACE("(%p)\n", This);
+     return S_OK;
+ }
+ 
+diff --git a/dlls/shell32/tests/shelllink.c b/dlls/shell32/tests/shelllink.c
+index 5250d609..87c1216e 100644
+--- a/dlls/shell32/tests/shelllink.c
++++ b/dlls/shell32/tests/shelllink.c
+@@ -1209,6 +1209,166 @@ static void test_propertystore(void)
+     IShellLinkW_Release(linkW);
+ }
+ 
++static const PROPERTYKEY pkey_app_id = /* System.AppUserModel.ID */
++    {{0x9f4c2855, 0x9f79, 0x4b39, {0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3}}, 5};
++static const PROPERTYKEY pkey_prevent_pinning = /* System.AppUserModel.PreventPinning */
++    {{0x9f4c2855, 0x9f79, 0x4b39, {0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3}}, 9};
++
++#define check_link_properties(a, b, c) check_link_properties_(__LINE__, a, b, c)
++static void check_link_properties_(unsigned int line, IShellLinkW *link, const WCHAR *id, VARTYPE pinning)
++{
++    IPropertyStore *store;
++    PROPVARIANT value;
++    HRESULT hr;
++
++    hr = IShellLinkW_QueryInterface(link, &IID_IPropertyStore, (void **)&store);
++    ok_(__FILE__, line)(hr == S_OK, "got %#lx\n", hr);
++
++    PropVariantInit(&value);
++    hr = IPropertyStore_GetValue(store, &pkey_app_id, &value);
++    ok_(__FILE__, line)(hr == S_OK, "got %#lx\n", hr);
++    ok_(__FILE__, line)(value.vt == (id ? VT_LPWSTR : VT_EMPTY), "got type %u\n", value.vt);
++    if (id && value.vt == VT_LPWSTR)
++        ok_(__FILE__, line)(!wcscmp(value.pwszVal, id), "got %s\n", wine_dbgstr_w(value.pwszVal));
++    PropVariantClear(&value);
++
++    hr = IPropertyStore_GetValue(store, &pkey_prevent_pinning, &value);
++    ok_(__FILE__, line)(hr == S_OK, "got %#lx\n", hr);
++    ok_(__FILE__, line)(value.vt == pinning, "got type %u\n", value.vt);
++    if (value.vt == VT_BOOL)
++        ok_(__FILE__, line)(value.boolVal == VARIANT_TRUE, "got %d\n", value.boolVal);
++    PropVariantClear(&value);
++    IPropertyStore_Release(store);
++}
++
++static BYTE *append(BYTE *p, const void *data, SIZE_T size)
++{
++    memcpy(p, data, size);
++    return p + size;
++}
++
++static BYTE *append_dword(BYTE *p, DWORD value)
++{
++    return append(p, &value, sizeof(value));
++}
++
++static void test_property_values(void)
++{
++    static const WCHAR id[] = L"Wine.Test";
++    LARGE_INTEGER zero = {{0}};
++    IPersistStream *persist_stream;
++    IPersistFile *persist_file;
++    BYTE buffer[512], *p, *block;
++    IPropertyStore *store;
++    WCHAR path[MAX_PATH];
++    PROPVARIANT value;
++    IShellLinkW *link;
++    IStream *stream;
++    HRESULT hr;
++
++    hr = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&persist_file);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IShellLinkW_QueryInterface(link, &IID_IPropertyStore, (void **)&store);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_link_properties(link, NULL, VT_EMPTY);
++    hr = IPersistFile_IsDirty(persist_file);
++    ok(hr == S_FALSE, "got %#lx\n", hr);
++
++    /* the properties can be read back, and are saved with the link */
++    value.vt = VT_LPWSTR;
++    value.pwszVal = (WCHAR *)id;
++    hr = IPropertyStore_SetValue(store, &pkey_app_id, &value);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    value.vt = VT_BOOL;
++    value.boolVal = VARIANT_TRUE;
++    hr = IPropertyStore_SetValue(store, &pkey_prevent_pinning, &value);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IPropertyStore_Commit(store);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    IPropertyStore_Release(store);
++    check_link_properties(link, id, VT_BOOL);
++    hr = IPersistFile_IsDirty(persist_file);
++    ok(hr == S_OK, "got %#lx\n", hr);
++
++    GetTempPathW(ARRAY_SIZE(path), path);
++    wcscat(path, L"winetest_props.lnk");
++    hr = IPersistFile_Save(persist_file, path, TRUE);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    IPersistFile_Release(persist_file);
++    IShellLinkW_Release(link);
++
++    hr = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&persist_file);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IPersistFile_Load(persist_file, path, STGM_READ);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    IPersistFile_Release(persist_file);
++    check_link_properties(link, id, VT_BOOL);
++    DeleteFileW(path);
++
++    /* a file made by hand after [MS-SHLLINK] and [MS-PROPSTORE], with another block before the properties */
++    memset(buffer, 0, sizeof(buffer));
++    p = append_dword(buffer, 0x4c);
++    p = append(p, &CLSID_ShellLink, sizeof(CLSID_ShellLink));
++    p = append_dword(p, SLDF_UNICODE);
++    p = buffer + 0x3c;
++    p = append_dword(p, SW_SHOWNORMAL);
++    p = buffer + 0x4c;
++
++    p = append_dword(p, 16);
++    p = append_dword(p, EXP_SPECIAL_FOLDER_SIG);
++    p = append_dword(p, CSIDL_WINDOWS);
++    p = append_dword(p, 0);
++
++    block = p;
++    p = append_dword(p, 0);
++    p = append_dword(p, EXP_PROPERTYSTORAGE_SIG);
++    p = append_dword(p, 24 + 9 + 4 + 4 + 12 + 4); /* one storage */
++    p = append_dword(p, 0x53505331);
++    p = append(p, &pkey_app_id.fmtid, sizeof(GUID));
++    p = append_dword(p, 9 + 4 + 4 + 12);          /* with one value */
++    p = append_dword(p, pkey_app_id.pid);
++    *p++ = 0;
++    p = append_dword(p, VT_LPWSTR);
++    p = append_dword(p, 6);
++    p = append(p, L"Other", sizeof(L"Other"));
++    p = append_dword(p, 0);
++    p = append_dword(p, 0);
++    append_dword(block, p - block);
++    p = append_dword(p, 0);
++
++    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStream_Write(stream, buffer, p - buffer, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IShellLinkW_QueryInterface(link, &IID_IPersistStream, (void **)&persist_stream);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IPersistStream_Load(persist_stream, stream);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_link_properties(link, L"Other", VT_EMPTY);
++
++    /* without the block they are gone again */
++    append_dword(block, 0);
++    hr = IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStream_Write(stream, buffer, p - buffer, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IPersistStream_Load(persist_stream, stream);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_link_properties(link, NULL, VT_EMPTY);
++
++    IPersistStream_Release(persist_stream);
++    IStream_Release(stream);
++    IShellLinkW_Release(link);
++}
++
+ static void test_ExtractIcon(void)
+ {
+     WCHAR pathW[MAX_PATH];
+@@ -1485,6 +1645,7 @@ START_TEST(shelllink)
+     test_SHGetStockIconInfo();
+     test_SHExtractIcons();
+     test_propertystore();
++    test_property_values();
+     test_ExtractIcon();
+     test_ExtractAssociatedIcon();
+     test_SHGetImageList();
+-- 
+2.43.0
+

@@ -1,0 +1,693 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 11:28:15 +0000
+Subject: [PATCH] explorer: Compose the frames of indirect monitors.
+
+There is one thread for each monitor, which draws the windows on it at the
+refresh rate, but only when something has changed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ programs/explorer/Makefile.in        |   1 +
+ programs/explorer/desktop.c          |   2 +
+ programs/explorer/explorer_private.h |   1 +
+ programs/explorer/indirect.c         | 630 +++++++++++++++++++++++++++
+ 4 files changed, 634 insertions(+)
+ create mode 100644 programs/explorer/indirect.c
+
+diff --git a/programs/explorer/Makefile.in b/programs/explorer/Makefile.in
+index e6668da7..23993ba9 100644
+--- a/programs/explorer/Makefile.in
++++ b/programs/explorer/Makefile.in
+@@ -9,5 +9,6 @@ SOURCES = \
+ 	desktop.c \
+ 	explorer.c \
+ 	explorer.rc \
++	indirect.c \
+ 	startmenu.c \
+ 	systray.c
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index e9fb0042..f33f1781 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -1375,6 +1375,8 @@ void manage_desktop( WCHAR *arg )
+         ClipCursor( NULL );
+         initialize_display_settings( width, height );
+         initialize_appbar();
++        /* a virtual desktop has a monitor of its own */
++        if (using_root) initialize_indirect_displays();
+ 
+         initialize_systray( using_root, enable_shell, show_systray, no_tray_items );
+         if (!using_root && enable_launchers) initialize_launchers( hwnd );
+diff --git a/programs/explorer/explorer_private.h b/programs/explorer/explorer_private.h
+index 1df96f25..e43b2ca7 100644
+--- a/programs/explorer/explorer_private.h
++++ b/programs/explorer/explorer_private.h
+@@ -27,6 +27,7 @@ struct IExplorerBrowser;
+ extern void manage_desktop( WCHAR *arg );
+ extern void initialize_systray( BOOL using_root, BOOL enable_shell, BOOL show_systray, BOOL no_tray_items );
+ extern void initialize_appbar(void);
++extern void initialize_indirect_displays(void);
+ extern struct IDispatch *create_browser_window_object( HWND hwnd, struct IExplorerBrowser *browser );
+ extern void close_browser_window_object( struct IDispatch *disp );
+ extern void handle_parent_notify( HWND hwnd, WPARAM wp );
+diff --git a/programs/explorer/indirect.c b/programs/explorer/indirect.c
+new file mode 100644
+index 00000000..d19d9c75
+--- /dev/null
++++ b/programs/explorer/indirect.c
+@@ -0,0 +1,630 @@
++/*
++ * Monitors of indirect display drivers
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdlib.h>
++
++#include "windows.h"
++#include "ntuser.h"
++#include "wine/debug.h"
++#include "wine/indirect_display.h"
++#include "wine/list.h"
++#include "explorer_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(explorer);
++
++#define IDLE_FRAMES 30   /* frames without a change, before windows are looked for less often */
++#define IDLE_PERIOD 100  /* ms */
++
++struct window
++{
++    HWND                    hwnd;
++    struct indirect_window *data;   /* NULL if it isn't on such a monitor */
++    LONG                    serial; /* what has been drawn */
++};
++
++struct monitor
++{
++    struct list              entry;
++    UINT                     id;
++    BOOL                     present;
++    HANDLE                   thread;
++    HANDLE                   stop_event;
++
++    struct indirect_display *data;
++    HANDLE                   mutex;
++    HANDLE                   mode_event;
++    HANDLE                   frame_event;
++
++    WCHAR                    device[CCHDEVICENAME];
++    DWORD                    device_time;  /* when the name was looked up */
++    RECT                     rect;
++    struct indirect_display_mode mode;
++    BOOL                     active;
++    DWORD                   *pixels;       /* where the picture is composed */
++    UINT                     repeat_count;
++    UINT                     frame;
++
++    struct window           *windows;      /* from top to bottom */
++    UINT                     window_count;
++    UINT                     idle_count;
++    DWORD                    windows_time;
++    COLORREF                 background;
++};
++
++static struct list monitors = LIST_INIT( monitors );
++static HRGN removed_region;  /* where monitors were that are gone */
++
++static BOOL open_key( UINT id, HKEY *key )
++{
++    WCHAR name[64];
++
++    swprintf( name, ARRAY_SIZE(name), L"" INDIRECT_DISPLAY_KEY "\\%04X", id );
++    return !RegOpenKeyExW( HKEY_LOCAL_MACHINE, name, 0, KEY_READ, key );
++}
++
++static HANDLE open_section( UINT id )
++{
++    WCHAR name[64];
++
++    swprintf( name, ARRAY_SIZE(name), L"Global\\" INDIRECT_DISPLAY_SECTION "%04X", id );
++    return OpenFileMappingW( FILE_MAP_ALL_ACCESS, FALSE, name );
++}
++
++/***********************************************************************
++ *           the picture
++ */
++
++static void close_window( struct window *window )
++{
++    if (window->data) UnmapViewOfFile( window->data );
++    window->data = NULL;
++}
++
++/* The owner of the window makes the section when there is something to show on such a monitor. */
++static BOOL open_window( struct window *window )
++{
++    HANDLE section;
++    WCHAR name[64];
++
++    if (window->data && !window->data->closed) return FALSE;
++    close_window( window );
++    swprintf( name, ARRAY_SIZE(name), L"Local\\" INDIRECT_WINDOW_SECTION "%08X", HandleToUlong( window->hwnd ));
++    if (!(section = OpenFileMappingW( FILE_MAP_READ, FALSE, name ))) return FALSE;
++    window->data = MapViewOfFile( section, FILE_MAP_READ, 0, 0, 0 );
++    CloseHandle( section );
++    window->serial = -1;
++    return !!window->data;
++}
++
++struct enum_params
++{
++    struct window *windows;
++    UINT           count;
++    UINT           size;
++};
++
++static BOOL CALLBACK enum_windows_proc( HWND hwnd, LPARAM lparam )
++{
++    struct enum_params *params = (struct enum_params *)lparam;
++
++    if (params->count == params->size)
++    {
++        UINT size = max( 64, params->size * 2 );
++        struct window *windows = realloc( params->windows, size * sizeof(*windows) );
++
++        if (!windows) return FALSE;
++        params->windows = windows;
++        params->size = size;
++    }
++    memset( &params->windows[params->count], 0, sizeof(*params->windows) );
++    params->windows[params->count++].hwnd = hwnd;
++    return TRUE;
++}
++
++/* returns TRUE if something that can be seen may have changed */
++static BOOL update_windows( struct monitor *monitor )
++{
++    struct enum_params params = {0};
++    BOOL changed = FALSE;
++    UINT i, j;
++
++    EnumWindows( enum_windows_proc, (LPARAM)&params );
++
++    for (i = 0; i < params.count; i++)
++    {
++        struct window *window = &params.windows[i];
++
++        /* most often it is where it was before */
++        if (i < monitor->window_count && monitor->windows[i].hwnd == window->hwnd) j = i;
++        else for (j = 0; j < monitor->window_count; j++) if (monitor->windows[j].hwnd == window->hwnd) break;
++        if (j < monitor->window_count)
++        {
++            *window = monitor->windows[j];
++            monitor->windows[j].data = NULL;
++            if (j != i && window->data) changed = TRUE;
++        }
++        if (window->data && window->data->closed) changed = TRUE;
++        if (open_window( window )) changed = TRUE;
++    }
++    for (j = 0; j < monitor->window_count; j++)
++    {
++        if (!monitor->windows[j].data) continue;
++        close_window( &monitor->windows[j] );
++        changed = TRUE;
++    }
++
++    free( monitor->windows );
++    monitor->windows = params.windows;
++    monitor->window_count = params.count;
++    return changed;
++}
++
++static BOOL windows_changed( const struct monitor *monitor )
++{
++    UINT i;
++
++    for (i = 0; i < monitor->window_count; i++)
++        if (monitor->windows[i].data && monitor->windows[i].data->serial != monitor->windows[i].serial) return TRUE;
++    return FALSE;
++}
++
++static DWORD blend( DWORD dst, DWORD src, UINT alpha )
++{
++    UINT i, inv, ret = 0;
++
++    if (alpha != 0xff)
++    {
++        for (i = 0; i < 32; i += 8) ret |= (((src >> i) & 0xff) * alpha + 127) / 255 << i;
++        src = ret;
++        ret = 0;
++    }
++    if (!(inv = 0xff - (src >> 24))) return src;
++    for (i = 0; i < 24; i += 8) ret |= min( 0xff, ((src >> i) & 0xff) + (((dst >> i) & 0xff) * inv + 127) / 255 ) << i;
++    return ret | 0xff000000;
++}
++
++/* returns FALSE if the owner is writing to it, it has to be drawn again then */
++static BOOL draw_window( struct monitor *monitor, struct window *window )
++{
++    const struct indirect_window *data = window->data;
++    const DWORD *src_bits = (const DWORD *)((const char *)data + INDIRECT_DISPLAY_DATA), *src;
++    UINT width, height, alpha, has_alpha;
++    LONG serial = ReadAcquire( &data->serial );
++    RECT rect, dst_rect;
++    DWORD *dst;
++    int x, y;
++
++    if (data->closed) return FALSE;
++    rect = data->rect;
++    width = data->width;
++    height = data->height;
++    alpha = data->alpha;
++    has_alpha = data->has_alpha;
++
++    rect.right = min( rect.right, rect.left + (int)width );
++    rect.bottom = min( rect.bottom, rect.top + (int)height );
++    if (!IntersectRect( &dst_rect, &rect, &monitor->rect )) goto done;
++
++    for (y = dst_rect.top; y < dst_rect.bottom; y++)
++    {
++        src = src_bits + (y - rect.top) * width + dst_rect.left - rect.left;
++        dst = monitor->pixels + (y - monitor->rect.top) * monitor->mode.width + dst_rect.left - monitor->rect.left;
++        if (has_alpha) for (x = 0; x < dst_rect.right - dst_rect.left; x++) dst[x] = blend( dst[x], src[x], alpha );
++        else if (alpha != 0xff)
++            for (x = 0; x < dst_rect.right - dst_rect.left; x++) dst[x] = blend( dst[x], src[x] | 0xff000000, alpha );
++        else for (x = 0; x < dst_rect.right - dst_rect.left; x++) dst[x] = src[x] | 0xff000000;
++    }
++
++done:
++    MemoryBarrier();
++    window->serial = serial;
++    return !(serial & 1) && ReadNoFence( &data->serial ) == serial;
++}
++
++static BOOL draw_monitor( struct monitor *monitor )
++{
++    COLORREF color = GetSysColor( COLOR_BACKGROUND );
++    DWORD pixel = 0xff000000 | GetRValue( color ) << 16 | GetGValue( color ) << 8 | GetBValue( color );
++    UINT i, count = monitor->mode.width * monitor->mode.height;
++    BOOL ret = TRUE;
++
++    for (i = 0; i < count; i++) monitor->pixels[i] = pixel;
++    for (i = monitor->window_count; i--;)
++        if (monitor->windows[i].data && !draw_window( monitor, &monitor->windows[i] )) ret = FALSE;
++    return ret;
++}
++
++/* what is different from the frame before */
++static BOOL get_dirty_rect( const struct monitor *monitor, const DWORD *old, RECT *rect )
++{
++    int x, y, width = monitor->mode.width, height = monitor->mode.height;
++    const DWORD *new = monitor->pixels;
++
++    SetRect( rect, width, height, 0, 0 );
++    for (y = 0; y < height; y++, old += width, new += width)
++    {
++        if (!memcmp( old, new, width * sizeof(*new) )) continue;
++        rect->top = min( rect->top, y );
++        rect->bottom = y + 1;
++        for (x = 0; x < rect->left && old[x] == new[x]; x++) /* nothing */;
++        rect->left = min( rect->left, x );
++        for (x = width; x > rect->right && old[x - 1] == new[x - 1]; x--) /* nothing */;
++        rect->right = max( rect->right, x );
++    }
++    return !IsRectEmpty( rect );
++}
++
++/***********************************************************************
++ *           monitors
++ */
++
++static BOOL lock_monitor( struct monitor *monitor )
++{
++    DWORD ret = WaitForSingleObject( monitor->mutex, 1000 );
++    return ret == WAIT_OBJECT_0 || ret == WAIT_ABANDONED;
++}
++
++/* The frequency of a display setting is a whole number, that of the monitor may be something like 60000/1001. */
++static void get_exact_frequency( UINT id, struct indirect_display_mode *mode, UINT frequency )
++{
++    struct indirect_display_mode *modes;
++    DWORD i, size = 0;
++    HKEY key;
++
++    mode->freq_num = frequency;
++    mode->freq_den = 1;
++    if (!open_key( id, &key )) return;
++    if (!RegQueryValueExW( key, L"Modes", NULL, NULL, NULL, &size ) && (modes = malloc( size )))
++    {
++        if (!RegQueryValueExW( key, L"Modes", NULL, NULL, (BYTE *)modes, &size ))
++        {
++            for (i = 0; i < size / sizeof(*modes); i++)
++            {
++                if (modes[i].width != mode->width || modes[i].height != mode->height || !modes[i].freq_den) continue;
++                if ((modes[i].freq_num + modes[i].freq_den / 2) / modes[i].freq_den != frequency) continue;
++                *mode = modes[i];
++                break;
++            }
++        }
++        free( modes );
++    }
++    RegCloseKey( key );
++}
++
++/* The number of the display may change when others come and go. */
++static BOOL find_device( struct monitor *monitor )
++{
++    DWORD source, size = sizeof(source);
++    HKEY key;
++    BOOL ret;
++
++    monitor->device_time = GetTickCount();
++    monitor->device[0] = 0;
++    if (!open_key( monitor->id, &key )) return FALSE;
++    if ((ret = !RegQueryValueExW( key, L"Source", NULL, NULL, (BYTE *)&source, &size )))
++        swprintf( monitor->device, ARRAY_SIZE(monitor->device), L"\\\\.\\DISPLAY%u", source + 1 );
++    RegCloseKey( key );
++    return ret;
++}
++
++/* find out where the monitor is on the desktop and which mode it has, and tell its driver */
++static void update_mode( struct monitor *monitor )
++{
++    struct indirect_display_mode mode = {0};
++    DEVMODEW devmode = {.dmSize = sizeof(devmode)};
++    BOOL active = FALSE;
++    DWORD *pixels;
++
++    if (!monitor->device[0] || GetTickCount() - monitor->device_time > 250) find_device( monitor );
++    if (monitor->device[0] && EnumDisplaySettingsW( monitor->device, ENUM_CURRENT_SETTINGS, &devmode ))
++        active = devmode.dmPelsWidth && devmode.dmPelsHeight;
++    if (active)
++    {
++        mode.width = devmode.dmPelsWidth;
++        mode.height = devmode.dmPelsHeight;
++        if ((UINT64)mode.width * mode.height * 4 > monitor->data->data_size) active = FALSE;
++    }
++    if (active)
++    {
++        POINT pos = { devmode.dmPosition.x, devmode.dmPosition.y };
++
++        if (pos.x != monitor->rect.left || pos.y != monitor->rect.top) monitor->idle_count = 0;
++        SetRect( &monitor->rect, pos.x, pos.y, pos.x + mode.width, pos.y + mode.height );
++        if (monitor->active && mode.width == monitor->mode.width && mode.height == monitor->mode.height &&
++            devmode.dmDisplayFrequency == (monitor->mode.freq_num + monitor->mode.freq_den / 2) / monitor->mode.freq_den)
++            return;
++        get_exact_frequency( monitor->id, &mode, devmode.dmDisplayFrequency );
++        if (!(pixels = realloc( monitor->pixels, mode.width * mode.height * sizeof(*pixels) ))) return;
++        monitor->pixels = pixels;
++    }
++    else if (!monitor->active) return;
++
++    TRACE( "monitor %04X, %s, active %u, %ux%u %u/%u Hz\n", monitor->id, debugstr_w(monitor->device), active,
++           mode.width, mode.height, mode.freq_num, mode.freq_den );
++    if (!lock_monitor( monitor )) return;
++    monitor->active = active;
++    monitor->mode = mode;
++    monitor->frame = 0;
++    monitor->data->active = active;
++    monitor->data->mode = mode;
++    monitor->data->mode_serial++;
++    monitor->data->frame = 0;
++    ReleaseMutex( monitor->mutex );
++    SetEvent( monitor->mode_event );
++}
++
++static void present_frame( struct monitor *monitor, const RECT *dirty )
++{
++    struct indirect_display *data = monitor->data;
++    LARGE_INTEGER time;
++    int y;
++
++    if (!lock_monitor( monitor )) return;
++    if (dirty)
++    {
++        DWORD *dst = (DWORD *)((char *)data + INDIRECT_DISPLAY_DATA) + dirty->top * monitor->mode.width + dirty->left;
++        const DWORD *src = monitor->pixels + dirty->top * monitor->mode.width + dirty->left;
++
++        for (y = dirty->top; y < dirty->bottom; y++, dst += monitor->mode.width, src += monitor->mode.width)
++            memcpy( dst, src, (dirty->right - dirty->left) * sizeof(*dst) );
++
++        if (data->frame && data->consumed != data->frame) UnionRect( &data->dirty[0], &data->dirty[0], dirty );
++        else data->dirty[0] = *dirty;
++        data->dirty_count = 1;
++        if (!++monitor->frame) monitor->frame++;
++        data->frame = monitor->frame;
++        monitor->repeat_count = data->repeat_count;
++    }
++    QueryPerformanceCounter( &time );
++    data->present_time = time.QuadPart;
++    data->present++;
++    ReleaseMutex( monitor->mutex );
++    SetEvent( monitor->frame_event );
++}
++
++static void update_monitor( struct monitor *monitor )
++{
++    DWORD now = GetTickCount();
++    COLORREF color;
++    RECT dirty;
++
++    update_mode( monitor );
++    if (!monitor->active) return;
++
++    if (monitor->idle_count < IDLE_FRAMES || now - monitor->windows_time >= IDLE_PERIOD)
++    {
++        monitor->windows_time = now;
++        if (update_windows( monitor )) monitor->idle_count = 0;
++        if ((color = GetSysColor( COLOR_BACKGROUND )) != monitor->background) monitor->idle_count = 0;
++        monitor->background = color;
++    }
++    if (monitor->frame && monitor->idle_count && !windows_changed( monitor ))
++    {
++        monitor->idle_count = min( monitor->idle_count + 1, IDLE_FRAMES );
++        if (!monitor->repeat_count) return;
++        monitor->repeat_count--;
++        present_frame( monitor, NULL );
++        return;
++    }
++
++    /* what is only half there comes with the next frame, but the driver doesn't wait forever */
++    monitor->idle_count = draw_monitor( monitor );
++    if (!monitor->frame) SetRect( &dirty, 0, 0, monitor->mode.width, monitor->mode.height );
++    else if (!get_dirty_rect( monitor, (DWORD *)((char *)monitor->data + INDIRECT_DISPLAY_DATA), &dirty )) return;
++    present_frame( monitor, &dirty );
++}
++
++static DWORD CALLBACK monitor_thread( void *arg )
++{
++    struct monitor *monitor = arg;
++    LARGE_INTEGER frequency, next, now;
++    UINT64 period;
++    UINT i;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_explorer_indirect_monitor" );
++    SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
++    SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL );
++    QueryPerformanceFrequency( &frequency );
++    QueryPerformanceCounter( &next );
++
++    for (;;)
++    {
++        period = frequency.QuadPart / 10;
++        if (monitor->active && monitor->mode.freq_num)
++            period = frequency.QuadPart * monitor->mode.freq_den / monitor->mode.freq_num;
++        next.QuadPart += period;
++        QueryPerformanceCounter( &now );
++        if (now.QuadPart > next.QuadPart) next = now;
++        if (WaitForSingleObject( monitor->stop_event,
++                                 (next.QuadPart - now.QuadPart) * 1000 / frequency.QuadPart ) != WAIT_TIMEOUT) break;
++        update_monitor( monitor );
++    }
++
++    for (i = 0; i < monitor->window_count; i++) close_window( &monitor->windows[i] );
++    free( monitor->windows );
++    free( monitor->pixels );
++    monitor->windows = NULL;
++    monitor->pixels = NULL;
++    return 0;
++}
++
++static void remove_monitor( struct monitor *monitor )
++{
++    TRACE( "monitor %04X\n", monitor->id );
++    if (monitor->thread)
++    {
++        SetEvent( monitor->stop_event );
++        WaitForSingleObject( monitor->thread, INFINITE );
++        CloseHandle( monitor->thread );
++    }
++    if (monitor->data) UnmapViewOfFile( monitor->data );
++    if (monitor->mutex) CloseHandle( monitor->mutex );
++    if (monitor->mode_event) CloseHandle( monitor->mode_event );
++    if (monitor->frame_event) CloseHandle( monitor->frame_event );
++    if (monitor->stop_event) CloseHandle( monitor->stop_event );
++    list_remove( &monitor->entry );
++    free( monitor );
++}
++
++/* The section isn't kept open, it goes away with the driver. */
++static void add_monitor( UINT id, HANDLE section )
++{
++    struct monitor *monitor;
++    WCHAR name[64];
++
++    if (!(monitor = calloc( 1, sizeof(*monitor) ))) return;
++    monitor->id = id;
++    monitor->present = TRUE;
++    list_add_tail( &monitors, &monitor->entry );
++
++    monitor->data = MapViewOfFile( section, FILE_MAP_ALL_ACCESS, 0, 0, 0 );
++    swprintf( name, ARRAY_SIZE(name), L"Global\\" INDIRECT_DISPLAY_MUTEX "%04X", id );
++    monitor->mutex = OpenMutexW( SYNCHRONIZE, FALSE, name );
++    swprintf( name, ARRAY_SIZE(name), L"Global\\" INDIRECT_DISPLAY_MODE "%04X", id );
++    monitor->mode_event = OpenEventW( EVENT_MODIFY_STATE, FALSE, name );
++    swprintf( name, ARRAY_SIZE(name), L"Global\\" INDIRECT_DISPLAY_FRAME "%04X", id );
++    monitor->frame_event = OpenEventW( EVENT_MODIFY_STATE, FALSE, name );
++    monitor->stop_event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    if (monitor->data && monitor->mutex && monitor->mode_event && monitor->frame_event && monitor->stop_event)
++        monitor->thread = CreateThread( NULL, 0, monitor_thread, monitor, 0, NULL );
++    if (!monitor->thread)
++    {
++        ERR( "failed to open monitor %04X\n", id );
++        remove_monitor( monitor );
++        return;
++    }
++    TRACE( "monitor %04X\n", id );
++}
++
++/* returns TRUE if there are others than before */
++static BOOL find_monitors(void)
++{
++    struct monitor *monitor, *next;
++    BOOL changed = FALSE;
++    HANDLE section;
++    HRGN region;
++    HKEY key;
++    UINT i;
++
++    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry ) monitor->present = FALSE;
++
++    for (i = INDIRECT_DISPLAY_FIRST_ID; i < INDIRECT_DISPLAY_FIRST_ID + INDIRECT_DISPLAY_MAX; i++)
++    {
++        BOOL found = FALSE;
++
++        if (!open_key( i, &key )) continue;
++        RegCloseKey( key );
++        if (!(section = open_section( i ))) continue;
++        LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
++        {
++            if (monitor->id != i) continue;
++            found = monitor->present = TRUE;
++            break;
++        }
++        if (!found)
++        {
++            add_monitor( i, section );
++            changed = TRUE;
++        }
++        CloseHandle( section );
++    }
++
++    LIST_FOR_EACH_ENTRY_SAFE( monitor, next, &monitors, struct monitor, entry )
++    {
++        if (monitor->present) continue;
++        if ((region = CreateRectRgnIndirect( &monitor->rect )))
++        {
++            CombineRgn( removed_region, removed_region, region, RGN_OR );
++            DeleteObject( region );
++        }
++        remove_monitor( monitor );
++        changed = TRUE;
++    }
++    return changed;
++}
++
++static BOOL CALLBACK move_window_proc( HWND hwnd, LPARAM lparam )
++{
++    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS | SWP_NOSIZE;
++    MONITORINFO info = {.cbSize = sizeof(info)};
++    POINT pos = {0};
++    RECT rect;
++
++    if (!IsWindowVisible( hwnd ) || IsIconic( hwnd ) || !GetWindowRect( hwnd, &rect ) || IsRectEmpty( &rect ))
++        return TRUE;
++
++    if (MonitorFromRect( &rect, MONITOR_DEFAULTTONULL ))
++    {
++        flags |= SWP_NOMOVE;  /* its contents may have to be copied from now on */
++    }
++    else
++    {
++        if (!RectInRegion( removed_region, &rect )) return TRUE;  /* programs hide windows on purpose, too */
++        GetMonitorInfoW( MonitorFromPoint( pos, MONITOR_DEFAULTTOPRIMARY ), &info );
++        pos.x = info.rcWork.left;
++        pos.y = max( rect.top, info.rcWork.top );
++        if (pos.y + rect.bottom - rect.top > info.rcWork.bottom) pos.y = info.rcWork.top;
++        TRACE( "window %p goes from %s to %s\n", hwnd, wine_dbgstr_rect( &rect ), wine_dbgstr_point( &pos ));
++    }
++    SetWindowPos( hwnd, 0, pos.x, pos.y, 0, 0, flags );
++    return TRUE;
++}
++
++static void update_displays(void)
++{
++    DEVMODEW mode = {.dmSize = sizeof(mode)};
++
++    NtUserCallNoParam( NtUserCallNoParam_DisplayModeChanged );
++    EnumWindows( move_window_proc, 0 );
++    SetRectRgn( removed_region, 0, 0, 0, 0 );
++    if (EnumDisplaySettingsW( NULL, ENUM_CURRENT_SETTINGS, &mode ))
++        SendNotifyMessageW( HWND_BROADCAST, WM_DISPLAYCHANGE, mode.dmBitsPerPel,
++                            MAKELPARAM( mode.dmPelsWidth, mode.dmPelsHeight ));
++}
++
++static DWORD CALLBACK displays_thread( void *arg )
++{
++    HANDLE event;
++    DWORD ret;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_explorer_indirect_displays" );
++    SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
++    if (!(event = CreateEventW( NULL, FALSE, FALSE, L"Global\\" INDIRECT_DISPLAY_CHANGED ))) return 1;
++    removed_region = CreateRectRgn( 0, 0, 0, 0 );
++
++    if (find_monitors()) update_displays();
++    for (;;)
++    {
++        /* nobody says so when a driver has crashed */
++        ret = WaitForSingleObject( event, list_empty( &monitors ) ? INFINITE : 1000 );
++        if (ret != WAIT_TIMEOUT && ret != WAIT_OBJECT_0) return 1;
++        /* the event can also mean that a monitor has other modes */
++        if (find_monitors() || ret == WAIT_OBJECT_0) update_displays();
++    }
++}
++
++/***********************************************************************
++ *           initialize_indirect_displays
++ */
++void initialize_indirect_displays(void)
++{
++    HANDLE thread = CreateThread( NULL, 0, displays_thread, NULL, 0, NULL );
++    if (thread) CloseHandle( thread );
++}
+-- 
+2.43.0
+

@@ -321,11 +321,13 @@ static int status(void)
 		printf("module:   /dev/lsw does not answer: %s\n", strerror(errno));
 		return 1;
 	}
-	printf("module:   abi %u%s%s%s%s\n", args.abi,
+	printf("module:   abi %u%s%s%s%s%s%s\n", args.abi,
 	       args.features & LSW_FEAT_ARENA ? ", shared state" : "",
 	       args.features & LSW_FEAT_PORTS ? ", completion ports" : "",
 	       args.features & LSW_FEAT_SIGNAL_WAIT ? ", signal-and-wait" : "",
-	       args.features & LSW_FEAT_SYSCALL ? ", raw syscalls" : "");
+	       args.features & LSW_FEAT_SYSCALL ? ", raw syscalls" : "",
+	       args.features & LSW_FEAT_CALLS ? ", server calls" : "",
+	       args.features & LSW_FEAT_BIND ? ", bound processes" : "");
 	if (args.abi != LSW_ABI_VERSION) {
 		printf("          this program expects abi %u\n", LSW_ABI_VERSION);
 		ok = 0;

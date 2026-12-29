@@ -564,6 +564,94 @@ static void *echo_fn(void *arg)
 	return NULL;
 }
 
+enum bind { BOUND, MAIN_THREAD_EXITS, NOT_BOUND, DESTROYED, CLOSED, UNBOUND_THREAD, BIND_MODES };
+
+static void *pause_fn(void *arg)
+{
+	char c = 0;
+
+	if (write(*(int *)arg, &c, 1) != 1)
+		_exit(3);
+	for (;;)
+		pause();
+}
+
+static void bound_process(int srv, int ch, int ready, enum bind mode)
+{
+	pthread_t thread;
+
+	close(srv);
+	if (mode != NOT_BOUND && ioctl(ch, LSW_IOC_BIND))
+		_exit(1);
+	if (mode == CLOSED)
+		close(ch);
+	if (pthread_create(&thread, NULL, pause_fn, &ready))
+		_exit(2);
+	if (mode == MAIN_THREAD_EXITS)
+		pthread_exit(NULL);
+	for (;;)
+		pause();
+}
+
+/* a process ends with its server if it wants to */
+TEST_F(call, bind)
+{
+	int mode;
+
+	ASSERT_TRUE(dev.features & LSW_FEAT_BIND);
+	for (mode = 0; mode < BIND_MODES; mode++) {
+		struct lsw_channel_args args = { .cookie = 1 }, other = { .cookie = 2 };
+		int srv = ioctl(dev.fd, LSW_IOC_CREATE_SERVER), ch, ch2, ready[2], status = 0, i;
+		bool dies = mode == BOUND || mode == MAIN_THREAD_EXITS || mode == UNBOUND_THREAD;
+		pid_t pid, ret = 0;
+		char c;
+
+		ASSERT_LE(0, srv);
+		ch = ioctl(srv, LSW_IOC_SERVER_CREATE_CHANNEL, &args);
+		ASSERT_LE(0, ch);
+		ch2 = ioctl(srv, LSW_IOC_SERVER_CREATE_CHANNEL, &other);
+		ASSERT_LE(0, ch2);
+		ASSERT_EQ(0, pipe(ready));
+		pid = fork();
+		ASSERT_LE(0, pid);
+		if (!pid)
+			bound_process(srv, ch, ready[1], mode);
+		close(ready[1]);
+		if (mode == CLOSED)	/* the last reference has to be that of the child */
+			close(ch);
+		ASSERT_EQ(1, read(ready[0], &c, 1));
+		if (mode == DESTROYED) {
+			ASSERT_EQ(0, ioctl(srv, LSW_IOC_SERVER_DESTROY_CHANNEL, (unsigned long)args.id));
+		}
+		if (mode == UNBOUND_THREAD) {
+			ASSERT_EQ(0, ioctl(srv, LSW_IOC_SERVER_DESTROY_CHANNEL, (unsigned long)other.id));
+		}
+		sleep_ms(20);
+		EXPECT_EQ(0, waitpid(pid, &status, WNOHANG));
+
+		close(srv);
+		for (i = 0; i < (dies ? 5000 : 200) && !ret; i++) {
+			ret = waitpid(pid, &status, WNOHANG);
+			sleep_ms(1);
+		}
+		EXPECT_EQ(dies ? pid : 0, ret) TH_LOG("mode %d", mode);
+		if (ret) {
+			EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+		} else {
+			kill(pid, SIGKILL);
+			waitpid(pid, &status, 0);
+		}
+
+		/* too late */
+		EXPECT_EQ(-1, ioctl(ch2, LSW_IOC_BIND));
+		EXPECT_EQ(EPIPE, errno);
+		if (mode != CLOSED)
+			close(ch);
+		close(ch2);
+		close(ready[0]);
+	}
+}
+
 /* A file that is always ready and threads that always call: both get their turns. */
 TEST_F(call, epoll_turns)
 {

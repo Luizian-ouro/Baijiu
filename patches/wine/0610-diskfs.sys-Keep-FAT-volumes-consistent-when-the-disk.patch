@@ -1,0 +1,742 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 10:23:39 +0000
+Subject: [PATCH] diskfs.sys: Keep FAT volumes consistent when the disk has
+ errors.
+
+The mark in the second entry of the FAT says whether a volume is being changed,
+as on Windows. Clusters that couldn't be freed and copies of the FAT that
+differ are repaired later, and looking for an unused short name ends when the
+directory can't be read; it went on forever.
+---
+ dlls/diskfs.sys/fat.c | 368 ++++++++++++++++++++++++++++++------------
+ 1 file changed, 268 insertions(+), 100 deletions(-)
+
+diff --git a/dlls/diskfs.sys/fat.c b/dlls/diskfs.sys/fat.c
+index e35323e8..df1a14ee 100644
+--- a/dlls/diskfs.sys/fat.c
++++ b/dlls/diskfs.sys/fat.c
+@@ -38,9 +38,14 @@ struct fat_volume
+     ULONGLONG data_start;        /* position of cluster 0, if it existed */
+     ULONG     end;               /* the cluster behind the last one */
+     ULONG     next_free;         /* where the search begins */
++    BOOL      copies_differ;     /* the other tables couldn't be changed */
++    struct run_list lost_clusters;  /* those that couldn't be freed yet */
++    NTSTATUS  lost_status;
+     ULONGLONG backup_boot;       /* copy of the boot sector */
+     ULONGLONG info_pos;          /* sector with the number of free clusters */
+     BOOL      info_changed;
++    ULONG     state_pos;         /* byte of the boot sector that has STATE_DIRTY, or 0 */
++    ULONG     clean_bit;         /* of the entry of cluster 1 */
+     ULONG     window_pos;        /* part of the table that is in memory */
+     BOOL      window_valid;
+     BYTE      window[4096 + 4];
+@@ -59,6 +64,7 @@ struct fat_file
+ #define FAT_LOWER_BASE    0x08
+ #define FAT_LOWER_EXT     0x10
+ #define LAST_CLUSTER      0x0fffffff
++#define STATE_DIRTY       0x01
+ 
+ /* where a file is in file_info.loc */
+ enum
+@@ -81,13 +87,12 @@ static ULONGLONG get_table_offset( const struct fat_volume *fat, ULONG cluster )
+ }
+ 
+ /* the volume must be locked exclusively */
+-static NTSTATUS get_next_cluster( struct volume *volume, ULONG cluster, ULONG *next )
++static NTSTATUS get_table_entry( struct volume *volume, ULONG cluster, ULONG *next )
+ {
+     struct fat_volume *fat = volume->priv;
+     ULONG offset = get_table_offset( fat, cluster ), size = 4096, val;
+     NTSTATUS status;
+ 
+-    if (cluster < 2 || cluster >= fat->end) return STATUS_FILE_CORRUPT_ERROR;
+     if (!fat->window_valid || offset < fat->window_pos || offset >= fat->window_pos + 4096)
+     {
+         fat->window_valid = FALSE;
+@@ -116,20 +121,35 @@ static NTSTATUS get_next_cluster( struct volume *volume, ULONG cluster, ULONG *n
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS set_next_cluster( struct volume *volume, ULONG cluster, ULONG next )
++static NTSTATUS get_next_cluster( struct volume *volume, ULONG cluster, ULONG *next )
++{
++    struct fat_volume *fat = volume->priv;
++
++    if (cluster < 2 || cluster >= fat->end) return STATUS_FILE_CORRUPT_ERROR;
++    return get_table_entry( volume, cluster, next );
++}
++
++/* nothing is changed if this fails */
++static NTSTATUS set_table_entry( struct volume *volume, ULONG cluster, ULONG next )
+ {
+     struct fat_volume *fat = volume->priv;
+     ULONG offset = get_table_offset( fat, cluster ), size = fat->bits == 32 ? 4 : 2, i;
++    BOOL stored = FALSE;
+     BYTE data[4];
+     NTSTATUS status;
+ 
+-    if (cluster < 2 || cluster >= fat->end) return STATUS_FILE_CORRUPT_ERROR;
+     for (i = 0; i < fat->fat_count; i++)
+     {
+         ULONGLONG pos = fat->fat_start + (ULONGLONG)i * fat->fat_size + offset;
+ 
+         if (fat->active_fat != ~0u && fat->active_fat != i) continue;
+-        if (fat->bits != 16 && (status = disk_read( volume, pos, data, size ))) return status;
++        /* if it can be read it can be changed */
++        if ((status = disk_read( volume, pos, data, size )))
++        {
++            if (!stored) return status;
++            fat->copies_differ = TRUE;  /* the first table is what counts */
++            continue;
++        }
+         switch (fat->bits)
+         {
+         case 12:
+@@ -143,7 +163,9 @@ static NTSTATUS set_next_cluster( struct volume *volume, ULONG cluster, ULONG ne
+             put_u32( data, (get_u32( data ) & 0xf0000000) | (next & 0x0fffffff) );
+             break;
+         }
+-        if ((status = disk_write( volume, pos, data, size ))) return status;
++        if (!(status = disk_store( volume, pos, data, size ))) stored = TRUE;
++        else if (!stored) return status;
++        else fat->copies_differ = TRUE;
+     }
+     if (fat->window_valid && offset + size > fat->window_pos && offset < fat->window_pos + sizeof(fat->window))
+     {
+@@ -154,6 +176,14 @@ static NTSTATUS set_next_cluster( struct volume *volume, ULONG cluster, ULONG ne
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS set_next_cluster( struct volume *volume, ULONG cluster, ULONG next )
++{
++    struct fat_volume *fat = volume->priv;
++
++    if (cluster < 2 || cluster >= fat->end) return STATUS_FILE_CORRUPT_ERROR;
++    return set_table_entry( volume, cluster, next );
++}
++
+ static NTSTATUS load_chain( struct volume *volume, ULONG cluster, struct run_list *runs )
+ {
+     struct fat_volume *fat = volume->priv;
+@@ -189,77 +219,151 @@ static NTSTATUS count_free_clusters( struct volume *volume )
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS release_clusters( struct volume *volume, const struct run_list *runs, ULONGLONG first )
++static void free_cluster( struct volume *volume, ULONG cluster )
++{
++    struct fat_volume *fat = volume->priv;
++    NTSTATUS status = set_next_cluster( volume, cluster, 0 );
++
++    if (!status)
++    {
++        volume->free_clusters++;
++        fat->next_free = min( fat->next_free, cluster );
++        return;
++    }
++    fat->lost_status = status;
++    if (add_run( &fat->lost_clusters, cluster, 1 )) volume->inconsistent = TRUE;
++}
++
++/* if that isn't possible now they are freed later */
++static void release_clusters( struct volume *volume, const struct run_list *runs, ULONGLONG first )
+ {
+     struct fat_volume *fat = volume->priv;
+     const struct run *run = find_run( runs, first ), *end = runs->runs + runs->count;
+     ULONG i, start;
+-    NTSTATUS status;
+ 
+     for ( ; run && run < end; run++)
+     {
+         start = first > run->file_cluster ? first - run->file_cluster : 0;
+-        for (i = start; i < run->count; i++)
++        for (i = start; i < run->count; i++) free_cluster( volume, run->cluster + i );
++    }
++    fat->info_changed = TRUE;
++}
++
++static NTSTATUS free_lost_clusters( struct volume *volume )
++{
++    struct fat_volume *fat = volume->priv;
++    struct run_list lost = fat->lost_clusters;
++
++    memset( &fat->lost_clusters, 0, sizeof(fat->lost_clusters) );
++    fat->lost_status = STATUS_SUCCESS;
++    release_clusters( volume, &lost, 0 );
++    free_runs( &lost );
++    return fat->lost_status;
++}
++
++/* make the other tables equal to the first one again */
++static NTSTATUS repair_copies( struct volume *volume )
++{
++    struct fat_volume *fat = volume->priv;
++    BYTE data[4096], copy[4096];
++    ULONG i, pos, size;
++    NTSTATUS status;
++
++    for (pos = 0; pos < fat->fat_size; pos += size)
++    {
++        size = min( sizeof(data), fat->fat_size - pos );
++        if ((status = disk_read( volume, fat->fat_start + pos, data, size ))) return status;
++        for (i = 1; i < fat->fat_count; i++)
+         {
+-            if ((status = set_next_cluster( volume, run->cluster + i, 0 ))) return status;
+-            volume->free_clusters++;
++            ULONGLONG start = fat->fat_start + (ULONGLONG)i * fat->fat_size + pos;
++
++            if (!disk_read( volume, start, copy, size ) && !memcmp( data, copy, size )) continue;
++            if ((status = disk_store( volume, start, data, size ))) return status;
+         }
+-        if (run->cluster + start < fat->next_free) fat->next_free = run->cluster + start;
+     }
+-    fat->info_changed = TRUE;
++    fat->copies_differ = FALSE;
+     return STATUS_SUCCESS;
+ }
+ 
+-/* make the chain longer or shorter; nothing is changed if that fails because the disk is full */
++static ULONG get_last_cluster( const struct run_list *runs )
++{
++    const struct run *run = &runs->runs[runs->count - 1];
++
++    return run->cluster + run->count - 1;
++}
++
++/* make the chain longer or shorter; nothing is changed if that fails */
+ static NTSTATUS set_chain_length( struct volume *volume, struct run_list *runs, ULONGLONG count )
+ {
+     struct fat_volume *fat = volume->priv;
+-    ULONGLONG old = count_clusters( runs );
+-    ULONG cluster, last = 0, next, tested;
+-    NTSTATUS status;
++    ULONGLONG old = count_clusters( runs ), have;
++    const struct run *run;
++    ULONG cluster, last, next, tested;
++    NTSTATUS status = STATUS_SUCCESS;
++    BOOL linked = FALSE;
+ 
+-    if (old) last = runs->runs[runs->count - 1].cluster + runs->runs[runs->count - 1].count - 1;
++    if (count == old) return STATUS_SUCCESS;
+     if (count < old)
+     {
+-        if ((status = release_clusters( volume, runs, count ))) return status;
++        if (count)
++        {
++            run = find_run( runs, count - 1 );
++            if ((status = set_next_cluster( volume, run->cluster + count - 1 - run->file_cluster, LAST_CLUSTER ))) return status;
++        }
++        release_clusters( volume, runs, count );
+         cut_runs( runs, count );
+-        if (!count) return STATUS_SUCCESS;
+-        last = runs->runs[runs->count - 1].cluster + runs->runs[runs->count - 1].count - 1;
+-        return set_next_cluster( volume, last, LAST_CLUSTER );
++        return STATUS_SUCCESS;
+     }
+     if (count - old > volume->free_clusters) return STATUS_DISK_FULL;
+ 
+     /* files should be contiguous */
++    last = old ? get_last_cluster( runs ) : 0;
+     cluster = last ? last + 1 : fat->next_free;
+-    for (tested = 0; old < count; tested++, cluster++)
++    fat->info_changed = TRUE;
++    for (tested = 0, have = old; have < count; tested++, cluster++)
+     {
+         if (cluster < 2 || cluster >= fat->end) cluster = 2;
+         if (tested > fat->end)
+         {
+             volume->free_clusters = 0;
+             status = STATUS_DISK_FULL;
++            break;
++        }
++        if ((status = get_next_cluster( volume, cluster, &next ))) break;
++        if (next) continue;
++        if ((status = add_run( runs, cluster, 1 ))) break;
++        if ((status = set_next_cluster( volume, cluster, LAST_CLUSTER )))
++        {
++            cut_runs( runs, have );
++            break;
+         }
+-        else status = get_next_cluster( volume, cluster, &next );
+-        if (!status && next) continue;
+-        if (!status) status = set_next_cluster( volume, cluster, LAST_CLUSTER );
+-        if (!status) status = add_run( runs, cluster, 1 );
+-        if (!status && last) status = set_next_cluster( volume, last, cluster );
+-        if (status) return status;
+         volume->free_clusters--;
++        have++;
++        if (last)
++        {
++            if ((status = set_next_cluster( volume, last, cluster ))) break;
++            linked = TRUE;
++        }
+         last = cluster;
+-        old++;
+         tested = 0;
+     }
+-    fat->next_free = cluster;
+-    fat->info_changed = TRUE;
+-    return STATUS_SUCCESS;
++    if (!status)
++    {
++        fat->next_free = cluster;
++        return STATUS_SUCCESS;
++    }
++
++    release_clusters( volume, runs, old );
++    cut_runs( runs, old );
++    if (old && linked && set_next_cluster( volume, get_last_cluster( runs ), LAST_CLUSTER )) volume->inconsistent = TRUE;
++    return status;
+ }
+ 
+ /***********************************************************************
+  *           directories
+  */
+ 
+-static NTSTATUS access_file( struct node *node, ULONGLONG pos, void *buffer, ULONG size, BOOL write )
++static NTSTATUS access_file( struct node *node, ULONGLONG pos, void *buffer, ULONG size, enum disk_access access )
+ {
+     struct fat_volume *fat = node->volume->priv;
+     struct fat_file *file = node->priv;
+@@ -267,10 +371,10 @@ static NTSTATUS access_file( struct node *node, ULONGLONG pos, void *buffer, ULO
+     if (!node->parent && fat->root_size)
+     {
+         if (pos + size > fat->root_size) return STATUS_FILE_CORRUPT_ERROR;
+-        if (write) return disk_write( node->volume, fat->root_start + pos, buffer, size );
+-        return disk_read( node->volume, fat->root_start + pos, buffer, size );
++        if (access == DISK_READ) return disk_read( node->volume, fat->root_start + pos, buffer, size );
++        return disk_store( node->volume, fat->root_start + pos, buffer, size );
+     }
+-    return access_runs( node->volume, &file->runs, fat->data_start, pos, buffer, size, write );
++    return access_runs( node->volume, &file->runs, fat->data_start, pos, buffer, size, access );
+ }
+ 
+ static ULONG get_dir_size( const struct node *dir )
+@@ -374,7 +478,7 @@ static NTSTATUS fat_next( struct node *dir, ULONGLONG *pos, struct file_info *in
+     for (;; *pos += DIR_ENTRY_SIZE)
+     {
+         if (*pos + DIR_ENTRY_SIZE > size) return STATUS_NO_MORE_FILES;
+-        if ((status = access_file( dir, *pos, entry, sizeof(entry), FALSE ))) return status;
++        if ((status = access_file( dir, *pos, entry, sizeof(entry), DISK_READ ))) return status;
+         if (!entry[0])
+         {
+             *pos = size;
+@@ -495,12 +599,12 @@ static void fat_close( struct node *node )
+ 
+ static NTSTATUS fat_read( struct node *node, ULONGLONG pos, void *buffer, ULONG size )
+ {
+-    return access_file( node, pos, buffer, size, FALSE );
++    return access_file( node, pos, buffer, size, DISK_READ );
+ }
+ 
+ static NTSTATUS fat_write( struct node *node, ULONGLONG pos, const void *buffer, ULONG size )
+ {
+-    return access_file( node, pos, (void *)buffer, size, TRUE );
++    return access_file( node, pos, (void *)buffer, size, DISK_WRITE );
+ }
+ 
+ /* store what is known about a file in its entry */
+@@ -521,9 +625,23 @@ static NTSTATUS fat_update( struct node *node )
+     NTSTATUS status;
+ 
+     if (!node->parent) return STATUS_SUCCESS;
+-    if ((status = access_file( node->parent, node->info.loc[LOC_ENTRY], entry, sizeof(entry), FALSE ))) return status;
++    if ((status = mark_volume( node->volume ))) return status;
++    if ((status = access_file( node->parent, node->info.loc[LOC_ENTRY], entry, sizeof(entry), DISK_READ ))) return status;
+     fill_entry( node->volume->priv, &node->info, entry );
+-    return access_file( node->parent, node->info.loc[LOC_ENTRY], entry, sizeof(entry), TRUE );
++    return access_file( node->parent, node->info.loc[LOC_ENTRY], entry, sizeof(entry), DISK_STORE );
++}
++
++/* let the entry know where the file begins, together with another size */
++static NTSTATUS update_location( struct node *node, ULONG cluster, ULONGLONG size )
++{
++    ULONGLONG old_size = node->info.size, old_cluster = node->info.loc[LOC_CLUSTER];
++    NTSTATUS status;
++
++    node->info.loc[LOC_CLUSTER] = cluster;
++    node->info.size = size;
++    if ((status = fat_update( node ))) node->info.loc[LOC_CLUSTER] = old_cluster;
++    node->info.size = old_size;
++    return status;
+ }
+ 
+ static NTSTATUS fat_set_size( struct node *node, ULONGLONG size )
+@@ -534,21 +652,18 @@ static NTSTATUS fat_set_size( struct node *node, ULONGLONG size )
+     NTSTATUS status;
+ 
+     if (size > 0xffffffff) return STATUS_DISK_FULL;
+-    status = set_chain_length( volume, &file->runs, count );
+-    if (status && count > old) set_chain_length( volume, &file->runs, old );
+-    count = count_clusters( &file->runs );
+-    node->info.loc[LOC_CLUSTER] = count ? file->runs.runs[0].cluster : 0;
+-    node->info.alloc_size = count * volume->cluster_size;
+-    if (!status && (!count || !old))
++    if (count == old) return STATUS_SUCCESS;
++    if ((status = mark_volume( volume ))) return status;
++    /* nothing may be free that the entry still has */
++    if (!count && (status = update_location( node, 0, 0 ))) return status;
++    if ((status = set_chain_length( volume, &file->runs, count ))) return status;
++    if (!old && (status = update_location( node, file->runs.runs[0].cluster, size )))
+     {
+-        /* the entry has to know where the file begins */
+-        ULONGLONG old_size = node->info.size;
+-
+-        node->info.size = size;
+-        status = fat_update( node );
+-        node->info.size = old_size;
++        set_chain_length( volume, &file->runs, 0 );
++        return status;
+     }
+-    return status;
++    node->info.alloc_size = count * volume->cluster_size;
++    return STATUS_SUCCESS;
+ }
+ 
+ static BOOL is_short_char( WCHAR ch )
+@@ -590,19 +705,20 @@ static BOOL make_simple_name( const UNICODE_STRING *name, BYTE *entry )
+     return TRUE;
+ }
+ 
+-static BOOL short_name_exists( struct node *dir, const BYTE *name )
++static NTSTATUS check_short_name( struct node *dir, const BYTE *name )
+ {
+     ULONG pos, size = get_dir_size( dir );
+     BYTE entry[DIR_ENTRY_SIZE];
++    NTSTATUS status;
+ 
+     for (pos = 0; pos + DIR_ENTRY_SIZE <= size; pos += DIR_ENTRY_SIZE)
+     {
+-        if (access_file( dir, pos, entry, sizeof(entry), FALSE )) return TRUE;
+-        if (!entry[0]) return FALSE;
++        if ((status = access_file( dir, pos, entry, sizeof(entry), DISK_READ ))) return status;
++        if (!entry[0]) break;
+         if (entry[0] == 0xe5 || (entry[11] & FAT_ATTR_LABEL)) continue;
+-        if (!memcmp( entry, name, 11 )) return TRUE;
++        if (!memcmp( entry, name, 11 )) return STATUS_OBJECT_NAME_COLLISION;
+     }
+-    return FALSE;
++    return STATUS_SUCCESS;
+ }
+ 
+ /* find a short name for a long one, which isn't used yet */
+@@ -630,8 +746,8 @@ static NTSTATUS make_short_name( struct node *dir, const UNICODE_STRING *name, B
+             else if (pos < max) entry[pos++] = oem[i];
+         }
+         if (entry[0] == 0xe5) entry[0] = 0x05;
+-    } while (short_name_exists( dir, entry ));
+-    return STATUS_SUCCESS;
++    } while ((status = check_short_name( dir, entry )) == STATUS_OBJECT_NAME_COLLISION);
++    return status;
+ }
+ 
+ static NTSTATUS clear_cluster( struct volume *volume, ULONG cluster )
+@@ -641,7 +757,7 @@ static NTSTATUS clear_cluster( struct volume *volume, ULONG cluster )
+     void *buffer;
+ 
+     if (!(buffer = mem_alloc( volume->cluster_size ))) return STATUS_INSUFFICIENT_RESOURCES;
+-    status = disk_write( volume, fat->data_start + (ULONGLONG)cluster * volume->cluster_size, buffer, volume->cluster_size );
++    status = disk_store( volume, fat->data_start + (ULONGLONG)cluster * volume->cluster_size, buffer, volume->cluster_size );
+     mem_free( buffer );
+     return status;
+ }
+@@ -659,7 +775,7 @@ static NTSTATUS find_free_entries( struct node *dir, ULONG count, ULONG *ret )
+ 
+     for (pos = 0; pos + DIR_ENTRY_SIZE <= size; pos += DIR_ENTRY_SIZE)
+     {
+-        if ((status = access_file( dir, pos, &first, 1, FALSE ))) return status;
++        if ((status = access_file( dir, pos, &first, 1, DISK_READ ))) return status;
+         if (!first)
+         {
+             found += (size - pos) / DIR_ENTRY_SIZE;  /* there is nothing behind it */
+@@ -684,8 +800,11 @@ static NTSTATUS find_free_entries( struct node *dir, ULONG count, ULONG *ret )
+     *ret = size - found * DIR_ENTRY_SIZE;
+     clusters = count_clusters( &file->runs );
+     if ((status = set_chain_length( volume, &file->runs, clusters + 1 ))) return status;
+-    if ((status = clear_cluster( volume, file->runs.runs[file->runs.count - 1].cluster +
+-                                 file->runs.runs[file->runs.count - 1].count - 1 ))) return status;
++    if ((status = clear_cluster( volume, get_last_cluster( &file->runs ) )))
++    {
++        set_chain_length( volume, &file->runs, clusters );
++        return status;
++    }
+     dir->info.alloc_size = (clusters + 1) * volume->cluster_size;
+     if (volume->cluster_size / DIR_ENTRY_SIZE + found < count) return find_free_entries( dir, count, ret );
+     return STATUS_SUCCESS;
+@@ -695,12 +814,14 @@ static NTSTATUS find_free_entries( struct node *dir, ULONG count, ULONG *ret )
+ static NTSTATUS add_entries( struct node *dir, const UNICODE_STRING *name, struct file_info *info )
+ {
+     ULONG i, j, len = name->Length / sizeof(WCHAR), count = 0, pos;
+-    BYTE entries[MAX_NAME_ENTRIES][DIR_ENTRY_SIZE], *entry, checksum;
++    BYTE entries[MAX_NAME_ENTRIES][DIR_ENTRY_SIZE], old[MAX_NAME_ENTRIES * DIR_ENTRY_SIZE], *entry, checksum;
+     NTSTATUS status;
+ 
+     memset( entries, 0, sizeof(entries) );
+     entry = entries[MAX_NAME_ENTRIES - 1];
+-    if (!make_simple_name( name, entry ) || short_name_exists( dir, entry ))
++    status = make_simple_name( name, entry ) ? check_short_name( dir, entry ) : STATUS_OBJECT_NAME_COLLISION;
++    if (status && status != STATUS_OBJECT_NAME_COLLISION) return status;
++    if (status)
+     {
+         entry[12] = 0;
+         if ((status = make_short_name( dir, name, entry ))) return status;
+@@ -725,7 +846,9 @@ static NTSTATUS add_entries( struct node *dir, const UNICODE_STRING *name, struc
+     fill_entry( dir->volume->priv, info, entry );
+ 
+     if ((status = find_free_entries( dir, count + 1, &pos ))) return status;
+-    if ((status = access_file( dir, pos, entries[MAX_NAME_ENTRIES - 1 - count], (count + 1) * DIR_ENTRY_SIZE, TRUE )))
++    /* if everything can be read it can also be changed, so only a part of them is never there */
++    if ((status = access_file( dir, pos, old, (count + 1) * DIR_ENTRY_SIZE, DISK_READ ))) return status;
++    if ((status = access_file( dir, pos, entries[MAX_NAME_ENTRIES - 1 - count], (count + 1) * DIR_ENTRY_SIZE, DISK_STORE )))
+         return status;
+     memcpy( info->name, name->Buffer, name->Length );
+     info->name_len = len;
+@@ -735,28 +858,31 @@ static NTSTATUS add_entries( struct node *dir, const UNICODE_STRING *name, struc
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS remove_entries( struct node *dir, const struct file_info *info, BYTE saved[MAX_NAME_ENTRIES] )
++static void restore_entries( struct node *dir, const struct file_info *info, BYTE saved[MAX_NAME_ENTRIES] )
+ {
+-    static const BYTE deleted = 0xe5;
+     ULONGLONG pos;
+-    NTSTATUS status;
+     unsigned int i;
+ 
+     for (i = 0, pos = info->loc[LOC_FIRST]; pos <= info->loc[LOC_ENTRY] && i < MAX_NAME_ENTRIES; pos += DIR_ENTRY_SIZE, i++)
+-    {
+-        if (saved && (status = access_file( dir, pos, &saved[i], 1, FALSE ))) return status;
+-        if ((status = access_file( dir, pos, (void *)&deleted, 1, TRUE ))) return status;
+-    }
+-    return STATUS_SUCCESS;
++        if (access_file( dir, pos, &saved[i], 1, DISK_STORE )) dir->volume->inconsistent = TRUE;
+ }
+ 
+-static void restore_entries( struct node *dir, const struct file_info *info, BYTE saved[MAX_NAME_ENTRIES] )
++static NTSTATUS remove_entries( struct node *dir, const struct file_info *info, BYTE saved[MAX_NAME_ENTRIES] )
+ {
++    static const BYTE deleted = 0xe5;
+     ULONGLONG pos;
++    NTSTATUS status;
+     unsigned int i;
+ 
+     for (i = 0, pos = info->loc[LOC_FIRST]; pos <= info->loc[LOC_ENTRY] && i < MAX_NAME_ENTRIES; pos += DIR_ENTRY_SIZE, i++)
+-        access_file( dir, pos, &saved[i], 1, TRUE );
++        if ((status = access_file( dir, pos, &saved[i], 1, DISK_READ ))) return status;
++    for (i = 0, pos = info->loc[LOC_FIRST]; pos <= info->loc[LOC_ENTRY] && i < MAX_NAME_ENTRIES; pos += DIR_ENTRY_SIZE, i++)
++    {
++        if (!(status = access_file( dir, pos, (void *)&deleted, 1, DISK_STORE ))) continue;
++        restore_entries( dir, info, saved );
++        return status;
++    }
++    return STATUS_SUCCESS;
+ }
+ 
+ /* the first cluster of a directory, as .. has it */
+@@ -780,6 +906,7 @@ static NTSTATUS fat_create( struct node *dir, const UNICODE_STRING *name, ULONG
+     info->attributes = attributes;
+     info->creation_time = info->access_time = info->write_time = now.QuadPart;
+ 
++    if ((status = mark_volume( volume ))) return status;
+     if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+     {
+         if ((status = set_chain_length( volume, &runs, 1 ))) goto done;
+@@ -795,7 +922,7 @@ static NTSTATUS fat_create( struct node *dir, const UNICODE_STRING *name, ULONG
+         fill_entry( fat, info, entries[1] );
+         put_u16( entries[1] + 26, get_dir_cluster( dir ));
+         put_u16( entries[1] + 20, get_dir_cluster( dir ) >> 16 );
+-        if ((status = access_runs( volume, &runs, fat->data_start, 0, entries, sizeof(entries), TRUE ))) goto done;
++        if ((status = access_runs( volume, &runs, fat->data_start, 0, entries, sizeof(entries), DISK_STORE ))) goto done;
+     }
+     status = add_entries( dir, name, info );
+ 
+@@ -808,34 +935,39 @@ done:
+ static NTSTATUS fat_remove( struct node *node )
+ {
+     struct fat_file *file = node->priv;
++    BYTE saved[MAX_NAME_ENTRIES];
+     NTSTATUS status;
+ 
+-    if ((status = remove_entries( node->parent, &node->info, NULL ))) return status;
+-    status = set_chain_length( node->volume, &file->runs, 0 );
++    if ((status = mark_volume( node->volume ))) return status;
++    if ((status = remove_entries( node->parent, &node->info, saved ))) return status;
++    set_chain_length( node->volume, &file->runs, 0 );
+     node->info.loc[LOC_CLUSTER] = 0;
+     node->info.size = node->info.valid_size = node->info.alloc_size = 0;
+-    return status;
++    return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS fat_rename( struct node *node, struct node *dir, const UNICODE_STRING *name )
+ {
+     struct fat_volume *fat = node->volume->priv;
+     BYTE saved[MAX_NAME_ENTRIES], entry[DIR_ENTRY_SIZE];
++    BOOL moves = dir != node->parent && (node->info.attributes & FILE_ATTRIBUTE_DIRECTORY);
+     struct file_info *info;
+     NTSTATUS status;
+ 
++    if ((status = mark_volume( node->volume ))) return status;
++    /* a part of .. changes, too */
++    if (moves && (status = access_file( node, DIR_ENTRY_SIZE, entry, sizeof(entry), DISK_READ ))) return status;
+     if (!(info = mem_alloc( sizeof(*info) ))) return STATUS_INSUFFICIENT_RESOURCES;
+     *info = node->info;
+     if (!(status = remove_entries( node->parent, &node->info, saved )))
+     {
+         if ((status = add_entries( dir, name, info ))) restore_entries( node->parent, &node->info, saved );
+     }
+-    if (!status && dir != node->parent && (info->attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+-        !access_file( node, DIR_ENTRY_SIZE, entry, sizeof(entry), FALSE ) && entry[0] == '.' && entry[1] == '.')
++    if (!status && moves && entry[0] == '.' && entry[1] == '.')
+     {
+         put_u16( entry + 26, get_dir_cluster( dir ));
+         put_u16( entry + 20, fat->bits == 32 ? get_dir_cluster( dir ) >> 16 : 0 );
+-        access_file( node, DIR_ENTRY_SIZE, entry, sizeof(entry), TRUE );
++        if (access_file( node, DIR_ENTRY_SIZE, entry, sizeof(entry), DISK_STORE )) node->volume->inconsistent = TRUE;
+     }
+     if (!status) node->info = *info;
+     mem_free( info );
+@@ -854,7 +986,7 @@ static NTSTATUS find_label( struct volume *volume, ULONG *pos, BYTE entry[DIR_EN
+ 
+     for (*pos = 0; *pos + DIR_ENTRY_SIZE <= size; *pos += DIR_ENTRY_SIZE)
+     {
+-        if ((status = access_file( volume->root, *pos, entry, DIR_ENTRY_SIZE, FALSE ))) return status;
++        if ((status = access_file( volume->root, *pos, entry, DIR_ENTRY_SIZE, DISK_READ ))) return status;
+         if (!entry[0]) break;
+         if (entry[0] != 0xe5 && (entry[11] & 0x3f) != FAT_ATTR_LONG && (entry[11] & FAT_ATTR_LABEL)) return STATUS_SUCCESS;
+     }
+@@ -879,11 +1011,13 @@ static NTSTATUS fat_set_label( struct volume *volume, const WCHAR *label, ULONG
+     }
+     if (RtlUnicodeToOemN( oem, sizeof(oem), &size, upper, len * sizeof(WCHAR) )) return STATUS_INVALID_VOLUME_LABEL;
+ 
+-    exists = !find_label( volume, &pos, entry );
++    if ((status = mark_volume( volume ))) return status;
++    if ((status = find_label( volume, &pos, entry )) && status != STATUS_NOT_FOUND) return status;
++    exists = !status;
+     if (!len)
+     {
+         entry[0] = 0xe5;
+-        status = exists ? access_file( volume->root, pos, entry, 1, TRUE ) : STATUS_SUCCESS;
++        status = exists ? access_file( volume->root, pos, entry, 1, DISK_STORE ) : STATUS_SUCCESS;
+     }
+     else
+     {
+@@ -897,7 +1031,7 @@ static NTSTATUS fat_set_label( struct volume *volume, const WCHAR *label, ULONG
+         entry[11] = FAT_ATTR_LABEL;
+         KeQuerySystemTime( &now );
+         put_fat_time( now.QuadPart, entry + 24, entry + 22, NULL );
+-        status = access_file( volume->root, pos, entry, sizeof(entry), TRUE );
++        status = access_file( volume->root, pos, entry, sizeof(entry), DISK_STORE );
+     }
+     if (status) return status;
+ 
+@@ -911,9 +1045,9 @@ static NTSTATUS fat_set_label( struct volume *volume, const WCHAR *label, ULONG
+             memset( entry, ' ', 11 );
+             memcpy( entry, oem, size );
+         }
+-        disk_write( volume, pos + 5, entry, 11 );
++        disk_store( volume, pos + 5, entry, 11 );
+         if (((struct fat_volume *)volume->priv)->backup_boot)
+-            disk_write( volume, ((struct fat_volume *)volume->priv)->backup_boot + pos + 5, entry, 11 );
++            disk_store( volume, ((struct fat_volume *)volume->priv)->backup_boot + pos + 5, entry, 11 );
+     }
+     memcpy( volume->label, upper, len * sizeof(WCHAR) );
+     volume->label[len] = 0;
+@@ -923,14 +1057,38 @@ static NTSTATUS fat_set_label( struct volume *volume, const WCHAR *label, ULONG
+ static NTSTATUS fat_sync( struct volume *volume )
+ {
+     struct fat_volume *fat = volume->priv;
++    NTSTATUS status;
+     BYTE data[8];
+ 
+-    if (!fat->info_changed) return STATUS_SUCCESS;
+-    fat->info_changed = FALSE;
+-    if (!fat->info_pos) return STATUS_SUCCESS;
++    if (fat->lost_clusters.count && (status = free_lost_clusters( volume ))) return status;
++    if (fat->copies_differ && (status = repair_copies( volume ))) return status;
++    if (!fat->info_changed || !fat->info_pos) return STATUS_SUCCESS;
+     put_u32( data, volume->free_clusters );
+     put_u32( data + 4, fat->next_free );
+-    return disk_write( volume, fat->info_pos + 488, data, sizeof(data) );
++    if (!(status = disk_store( volume, fat->info_pos + 488, data, sizeof(data) ))) fat->info_changed = FALSE;
++    return status;
++}
++
++/* There are two marks: Windows and Linux have a bit in the boot sector, and the second entry of the table has
++ * one that is set if everything is all right. */
++static NTSTATUS fat_mark( struct volume *volume, BOOL dirty )
++{
++    struct fat_volume *fat = volume->priv;
++    BYTE state;
++    NTSTATUS status;
++    ULONG val;
++
++    if (volume->was_marked) return STATUS_SUCCESS;
++    if (fat->bits != 12)
++    {
++        if ((status = get_table_entry( volume, 1, &val ))) return status;
++        val = dirty ? val & ~fat->clean_bit : val | fat->clean_bit;
++        if ((status = set_table_entry( volume, 1, val ))) return status;
++    }
++    if (!fat->state_pos) return STATUS_SUCCESS;
++    if ((status = disk_read( volume, fat->state_pos, &state, 1 ))) return status;
++    state = dirty ? state | STATE_DIRTY : state & ~STATE_DIRTY;
++    return disk_store( volume, fat->state_pos, &state, 1 );
+ }
+ 
+ static NTSTATUS fat_mount( struct volume *volume )
+@@ -980,6 +1138,10 @@ static NTSTATUS fat_mount( struct volume *volume )
+     volume->priv = fat;
+     volume->cluster_size = cluster;
+     volume->total_clusters = clusters;
++    pos = fat->bits == 32 ? 0x42 : 0x26;
++    if (boot[pos] == 0x28 || boot[pos] == 0x29) fat->state_pos = pos - 1;
++    if (fat->state_pos && (boot[fat->state_pos] & STATE_DIRTY)) volume->was_marked = TRUE;
++    fat->clean_bit = fat->bits == 32 ? 0x08000000 : 0x8000;
+ 
+     if (fat->bits == 32)
+     {
+@@ -999,8 +1161,7 @@ static NTSTATUS fat_mount( struct volume *volume )
+             {
+                 volume->free_clusters = get_u32( info + 488 );
+                 if (get_u32( info + 492 ) >= 2 && get_u32( info + 492 ) < fat->end) fat->next_free = get_u32( info + 492 );
+-                /* it is right if the volume was in order when it was used the last time */
+-                if (!disk_read( volume, fat->fat_start + 4, &first, 4 )) trusted = !!(get_u32( &first ) & 0x08000000);
++                trusted = TRUE;
+             }
+         }
+     }
+@@ -1010,7 +1171,10 @@ static NTSTATUS fat_mount( struct volume *volume )
+         if (boot[38] == 0x28 || boot[38] == 0x29) volume->serial = get_u32( boot + 39 );
+         fat->root_size = root_entries * DIR_ENTRY_SIZE;
+     }
+-    if (!trusted && (status = count_free_clusters( volume )))
++    if (fat->bits != 12 && (get_table_entry( volume, 1, &first ) || !(first & fat->clean_bit))) volume->was_marked = TRUE;
++    if (volume->was_marked) WARN( "the volume may be damaged\n" );
++    /* the number is right if the volume was in order when it was used the last time */
++    if ((!trusted || volume->was_marked) && (status = count_free_clusters( volume )))
+     {
+         mem_free( fat );
+         return status;
+@@ -1034,7 +1198,10 @@ static NTSTATUS fat_mount( struct volume *volume )
+ 
+ static void fat_unmount( struct volume *volume )
+ {
+-    mem_free( volume->priv );
++    struct fat_volume *fat = volume->priv;
++
++    free_runs( &fat->lost_clusters );
++    mem_free( fat );
+ }
+ 
+ const struct fs_ops fat_ops =
+@@ -1056,4 +1223,5 @@ const struct fs_ops fat_ops =
+     .update      = fat_update,
+     .set_label   = fat_set_label,
+     .sync        = fat_sync,
++    .mark        = fat_mark,
+ };
+-- 
+2.43.0
+

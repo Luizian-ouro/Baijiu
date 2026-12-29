@@ -76,6 +76,7 @@ struct lsw_channel {
 	u32 id;
 	u64 cookie;
 	struct task_struct *task;	/* whose call it is, unless IDLE */
+	struct pid *process;		/* that ends with the server, or NULL */
 	sigset_t sigmask;
 	u32 size;			/* of the request or reply */
 	u32 max_size;			/* that buffer has space for */
@@ -130,6 +131,7 @@ static void channel_free(struct kref *ref)
 	shrink_buffer(ch);
 	if (ch->task)
 		put_task_struct(ch->task);
+	put_pid(ch->process);
 	lsw_uncharge(ch->srv->user, sizeof(*ch));
 	kref_put(&ch->srv->ref, server_free);
 	kfree(ch);
@@ -312,11 +314,32 @@ done:
 	return ret;
 }
 
+static long channel_bind(struct lsw_channel *ch)
+{
+	struct pid *old, *process = get_pid(task_tgid(current));
+	bool dead;
+
+	spin_lock(&ch->srv->lock);
+	dead = ch->dead;
+	old = ch->process;
+	if (!dead)
+		ch->process = process;
+	spin_unlock(&ch->srv->lock);
+
+	put_pid(dead ? process : old);
+	return dead ? -EPIPE : 0;
+}
+
 static long channel_ioctl(struct file *file, unsigned int cmd, unsigned long parm)
 {
-	if (cmd != LSW_IOC_CALL)
+	switch (cmd) {
+	case LSW_IOC_CALL:
+		return lsw_call(file->private_data, (void __user *)parm);
+	case LSW_IOC_BIND:
+		return channel_bind(file->private_data);
+	default:
 		return -ENOIOCTLCMD;
-	return lsw_call(file->private_data, (void __user *)parm);
+	}
 }
 
 static int channel_release(struct inode *inode, struct file *file)
@@ -661,7 +684,12 @@ static int server_release(struct inode *inode, struct file *file)
 	server_unpoll(srv);
 	xa_for_each(&srv->channels, id, ch) {
 		xa_erase(&srv->channels, id);
+		kref_get(&ch->ref);
 		channel_detach(ch);
+		/* it is dead now, so ->process doesn't change any more */
+		if (ch->process && !READ_ONCE(ch->closed))
+			kill_pid(ch->process, SIGKILL, 1);
+		kref_put(&ch->ref, channel_free);
 		cond_resched();
 	}
 	kref_put(&srv->ref, server_free);

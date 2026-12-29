@@ -1,0 +1,615 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 10:20:38 +0000
+Subject: [PATCH] ws2_32: Implement TransmitPackets().
+
+Servers ask for it with WSAIoctl() and fail when it is missing. An
+element is data or a part of a file; on datagram sockets
+TP_ELEMENT_EOP ends a message.
+
+TF_DISCONNECT now ends the connection after the data, for
+TransmitFile() too. The buffer of TransmitFile() was never freed.
+---
+ dlls/ntdll/unix/socket.c | 231 +++++++++++++++++++++++++++++++++++++--
+ dlls/ws2_32/socket.c     |  85 +++++++++++++-
+ dlls/ws2_32/tests/sock.c | 158 ++++++++++++++++++++++++++
+ include/wine/afd.h       |  18 +++
+ 4 files changed, 484 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index f69f6d5f..9436e7e1 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1595,6 +1595,23 @@ NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
+ }
+ 
+ 
++struct async_transmit_packets
++{
++    struct async_fileio io;
++    HANDLE handle;              /* socket handle */
++    BOOL message;               /* does the socket send messages? */
++    BOOL ready;                 /* is the message in the buffer complete? */
++    char *buffer;
++    unsigned int buffer_size;
++    unsigned int read_len;      /* amount of valid data currently in the buffer */
++    unsigned int buffer_cursor; /* amount of data currently in the buffer already sent */
++    unsigned int count;         /* number of elements */
++    unsigned int index;         /* current element */
++    unsigned int cursor;        /* amount of its data already read */
++    ULONG_PTR total;            /* amount of data already sent */
++    struct afd_transmit_element elements[1];
++};
++
+ static ssize_t do_send( int fd, const void *buffer, size_t len, int flags )
+ {
+     ssize_t ret;
+@@ -1701,11 +1718,196 @@ static BOOL async_transmit_proc( void *user, ULONG_PTR *info, unsigned int *stat
+     return TRUE;
+ }
+ 
++/* read from the current element; stops at the end of a message */
++static NTSTATUS read_transmit_element( struct async_transmit_packets *async )
++{
++    const struct afd_transmit_element *element = &async->elements[async->index];
++    unsigned int size = async->buffer_size - async->read_len;
++    char *dest = async->buffer + async->read_len;
++    BOOL done;
++
++    if (element->flags & TP_ELEMENT_FILE)
++    {
++        int fd, needs_close;
++        unsigned int status;
++        ssize_t ret;
++
++        if (element->len) size = min( size, element->len - async->cursor );
++        if ((status = server_get_unix_fd( wine_server_ptr_handle( element->ptr ), FILE_READ_DATA, &fd, &needs_close, NULL, NULL )))
++            return status;
++        do
++        {
++            if (element->offset.QuadPart == -1) ret = read( fd, dest, size );
++            else ret = pread( fd, dest, size, element->offset.QuadPart + async->cursor );
++        } while (ret < 0 && errno == EINTR);
++        status = ret < 0 ? errno_to_status( errno ) : STATUS_SUCCESS;
++        if (needs_close) close( fd );
++        if (status) return status;
++        done = !ret || (element->len && async->cursor + ret == element->len);
++        size = ret;
++    }
++    else
++    {
++        size = min( size, element->len - async->cursor );
++        if (virtual_uninterrupted_read_memory( (const char *)u64_to_user_ptr( element->ptr ) + async->cursor, dest, size ) != size)
++            return STATUS_ACCESS_VIOLATION;
++        done = async->cursor + size == element->len;
++    }
++
++    async->cursor += size;
++    async->read_len += size;
++    if (async->read_len == async->buffer_size) async->ready = TRUE;
++    if (done)
++    {
++        if (async->message && (element->flags & TP_ELEMENT_EOP)) async->ready = TRUE;
++        async->index++;
++        async->cursor = 0;
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS try_transmit_packets( int fd, struct async_transmit_packets *async )
++{
++    NTSTATUS status;
++    ssize_t ret;
++
++    for (;;)
++    {
++        while (!async->ready && async->index < async->count)
++            if ((status = read_transmit_element( async ))) return status;
++
++        if (!async->ready && !async->read_len) return STATUS_SUCCESS;
++        async->ready = TRUE;
++
++        do
++        {
++            ret = do_send( fd, async->buffer + async->buffer_cursor, async->read_len - async->buffer_cursor, 0 );
++            if (ret < 0) return sock_errno_to_status( errno );
++            async->buffer_cursor += ret;
++            async->total += ret;
++        } while (async->buffer_cursor < async->read_len);
++
++        async->read_len = async->buffer_cursor = 0;
++        async->ready = FALSE;
++    }
++}
++
++static BOOL async_transmit_packets_proc( void *user, ULONG_PTR *info, unsigned int *status )
++{
++    struct async_transmit_packets *async = user;
++    int fd, needs_close;
++
++    TRACE( "%#x\n", *status );
++
++    if (*status == STATUS_ALERTED)
++    {
++        if (!(*status = server_get_unix_fd( async->handle, 0, &fd, &needs_close, NULL, NULL )))
++        {
++            *status = try_transmit_packets( fd, async );
++            if (needs_close) close( fd );
++        }
++        if (*status == STATUS_DEVICE_NOT_READY) return FALSE;
++    }
++    *info = async->total;
++    release_fileio( &async->io );
++    return TRUE;
++}
++
++static NTSTATUS sock_transmit_packets( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                       IO_STATUS_BLOCK *io, int fd, const struct afd_transmit_packets_params *params )
++{
++    unsigned int status, i, size, buffer_size = params->send_size;
++    struct async_transmit_packets *async;
++    union unix_sockaddr addr;
++    HANDLE wait_handle;
++    socklen_t len;
++    ULONG options;
++    int type;
++
++    len = sizeof(addr);
++    if (getpeername( fd, &addr.addr, &len )) return STATUS_INVALID_CONNECTION;
++    len = sizeof(type);
++    if (getsockopt( fd, SOL_SOCKET, SO_TYPE, &type, &len )) return sock_errno_to_status( errno );
++
++    for (i = 0; i < params->count; i++)
++    {
++        const struct afd_transmit_element *element = &params->elements[i];
++        enum server_fd_type file_type;
++        int file_fd, needs_close;
++
++        switch (element->flags & (TP_ELEMENT_MEMORY | TP_ELEMENT_FILE))
++        {
++        case TP_ELEMENT_MEMORY:
++            break;
++        case TP_ELEMENT_FILE:
++            if ((status = server_get_unix_fd( wine_server_ptr_handle( element->ptr ), FILE_READ_DATA, &file_fd,
++                                              &needs_close, &file_type, NULL )))
++                return status;
++            if (needs_close) close( file_fd );
++            if (file_type != FD_TYPE_FILE)
++            {
++                FIXME( "unsupported file type %#x\n", file_type );
++                return STATUS_NOT_IMPLEMENTED;
++            }
++            break;
++        default:
++            return STATUS_INVALID_PARAMETER;
++        }
++    }
++
++    if (!buffer_size || buffer_size > 65536) buffer_size = 65536;
++    size = offsetof( struct async_transmit_packets, elements[params->count] );
++    if (!(async = (struct async_transmit_packets *)alloc_fileio( size + buffer_size, async_transmit_packets_proc, handle )))
++        return STATUS_NO_MEMORY;
++
++    async->handle = handle;
++    async->message = (type != SOCK_STREAM);
++    async->ready = FALSE;
++    async->buffer = (char *)async + size;
++    async->buffer_size = buffer_size;
++    async->read_len = 0;
++    async->buffer_cursor = 0;
++    async->count = params->count;
++    async->index = 0;
++    async->cursor = 0;
++    async->total = 0;
++    memcpy( async->elements, params->elements, params->count * sizeof(params->elements[0]) );
++
++    SERVER_START_REQ( send_socket )
++    {
++        req->flags = SERVER_SOCKET_IO_FORCE_ASYNC;
++        req->async = server_async( handle, &async->io, event, apc, apc_user, iosb_client_ptr(io) );
++        status = wine_server_call( req );
++        wait_handle = wine_server_ptr_handle( reply->wait );
++        options     = reply->options;
++    }
++    SERVER_END_REQ;
++
++    /* the server currently will never succeed immediately */
++    assert(status == STATUS_ALERTED || status == STATUS_PENDING || NT_ERROR(status));
++
++    if (status == STATUS_ALERTED)
++    {
++        status = try_transmit_packets( fd, async );
++        if (status == STATUS_DEVICE_NOT_READY) status = STATUS_PENDING;
++        set_async_direct_result( &wait_handle, options, io, status, async->total, TRUE );
++    }
++
++    if (status != STATUS_PENDING) release_fileio( &async->io );
++
++    /* like sock_transmit() */
++    if (!status && !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))) status = STATUS_PENDING;
++
++    if (wait_handle) status = wait_async( wait_handle, options & FILE_SYNCHRONOUS_IO_ALERT );
++    return status;
++}
++
+ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                IO_STATUS_BLOCK *io, int fd, const struct afd_transmit_params *params )
+ {
+     int file_fd, file_needs_close = FALSE;
+     struct async_transmit_ioctl *async;
++    unsigned int buffer_size;
+     enum server_fd_type file_type;
+     union unix_sockaddr addr;
+     socklen_t addr_len;
+@@ -1730,17 +1932,14 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
+         }
+     }
+ 
+-    if (!(async = (struct async_transmit_ioctl *)alloc_fileio( sizeof(*async), async_transmit_proc, handle )))
++    buffer_size = params->buffer_size ? params->buffer_size : 65536;
++    if (!(async = (struct async_transmit_ioctl *)alloc_fileio( sizeof(*async) + buffer_size, async_transmit_proc, handle )))
+         return STATUS_NO_MEMORY;
+ 
+     async->handle = handle;
+     async->file = ULongToHandle( params->file );
+-    async->buffer_size = params->buffer_size ? params->buffer_size : 65536;
+-    if (!(async->buffer = malloc( async->buffer_size )))
+-    {
+-        release_fileio( &async->io );
+-        return STATUS_NO_MEMORY;
+-    }
++    async->buffer_size = buffer_size;
++    async->buffer = (char *)(async + 1);
+     async->read_len = 0;
+     async->head_cursor = 0;
+     async->file_cursor = 0;
+@@ -2292,6 +2491,24 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+             return status;
+         }
+ 
++        case IOCTL_AFD_WINE_TRANSMIT_PACKETS:
++        {
++            const struct afd_transmit_packets_params *params = in_buffer;
++
++            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
++                return status;
++
++            if (in_size < offsetof( struct afd_transmit_packets_params, elements[0] ) ||
++                (in_size - offsetof( struct afd_transmit_packets_params, elements[0] )) / sizeof(params->elements[0]) < params->count)
++            {
++                status = STATUS_BUFFER_TOO_SMALL;
++                break;
++            }
++            status = sock_transmit_packets( handle, event, apc, apc_user, io, fd, params );
++            if (needs_close) close( fd );
++            return status;
++        }
++
+         case IOCTL_AFD_WINE_COMPLETE_ASYNC:
+         {
+             enum server_fd_type type;
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index 50fb8086..ca6a44d4 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -1015,6 +1015,18 @@ static BOOL WINAPI WS2_AcceptEx( SOCKET listener, SOCKET acceptor, void *dest, D
+ }
+ 
+ 
++/* The connection ends when all data has been sent: the server waits for the requests before it. */
++static void disconnect_after_transmit( SOCKET s, DWORD flags )
++{
++    IO_STATUS_BLOCK io;
++    int how = SD_SEND;
++
++    if (flags & TF_REUSE_SOCKET) FIXME( "Reusing socket not supported yet\n" );
++    if (flags & TF_DISCONNECT)
++        NtDeviceIoControlFile( (HANDLE)s, NULL, NULL, NULL, &io, IOCTL_AFD_WINE_SHUTDOWN, &how, sizeof(how), NULL, 0 );
++}
++
++
+ static BOOL WINAPI WS2_TransmitFile( SOCKET s, HANDLE file, DWORD file_len, DWORD buffer_size,
+                                      OVERLAPPED *overlapped, TRANSMIT_FILE_BUFFERS *buffers, DWORD flags )
+ {
+@@ -1057,6 +1069,77 @@ static BOOL WINAPI WS2_TransmitFile( SOCKET s, HANDLE file, DWORD file_len, DWOR
+ 
+     status = NtDeviceIoControlFile( (HANDLE)s, event, NULL, cvalue, piosb,
+                                     IOCTL_AFD_WINE_TRANSMIT, &params, sizeof(params), NULL, 0 );
++    if (!NT_ERROR(status)) disconnect_after_transmit( s, flags );
++    if (status == STATUS_PENDING && !overlapped)
++    {
++        if (WaitForSingleObject( event, INFINITE ) == WAIT_FAILED)
++            return FALSE;
++        status = piosb->Status;
++    }
++    SetLastError( NtStatusToWSAError( status ) );
++    TRACE( "status %#lx.\n", status );
++    return !status;
++}
++
++
++static BOOL WINAPI WS2_TransmitPackets( SOCKET s, TRANSMIT_PACKETS_ELEMENT *elements, DWORD count, DWORD send_size,
++                                        OVERLAPPED *overlapped, DWORD flags )
++{
++    struct afd_transmit_packets_params *params;
++    IO_STATUS_BLOCK iosb, *piosb = &iosb;
++    HANDLE event = NULL;
++    void *cvalue = NULL;
++    NTSTATUS status;
++    DWORD i, size;
++
++    TRACE( "socket %#Ix, elements %p, count %lu, send_size %lu, overlapped %p, flags %#lx\n",
++           s, elements, count, send_size, overlapped, flags );
++
++    if ((count && !elements) || count > (MAXLONG - sizeof(*params)) / sizeof(params->elements[0]))
++    {
++        SetLastError( WSAEINVAL );
++        return FALSE;
++    }
++
++    size = offsetof( struct afd_transmit_packets_params, elements[count] );
++    if (!(params = malloc( size )))
++    {
++        SetLastError( WSAENOBUFS );
++        return FALSE;
++    }
++    params->count = count;
++    params->send_size = send_size;
++    for (i = 0; i < count; i++)
++    {
++        params->elements[i].flags = elements[i].dwElFlags;
++        params->elements[i].len = elements[i].cLength;
++        params->elements[i].offset.QuadPart = 0;
++        if (elements[i].dwElFlags & TP_ELEMENT_FILE)
++        {
++            params->elements[i].ptr = HandleToULong( elements[i].hFile );
++            params->elements[i].offset = elements[i].nFileOffset;
++        }
++        else params->elements[i].ptr = u64_from_user_ptr( elements[i].pBuffer );
++    }
++
++    if (overlapped)
++    {
++        piosb = (IO_STATUS_BLOCK *)overlapped;
++        if (!((ULONG_PTR)overlapped->hEvent & 1)) cvalue = overlapped;
++        event = overlapped->hEvent;
++        overlapped->Internal = STATUS_PENDING;
++        overlapped->InternalHigh = 0;
++    }
++    else if (!(event = get_sync_event()))
++    {
++        free( params );
++        return FALSE;
++    }
++
++    status = NtDeviceIoControlFile( (HANDLE)s, event, NULL, cvalue, piosb,
++                                    IOCTL_AFD_WINE_TRANSMIT_PACKETS, params, size, NULL, 0 );
++    free( params );
++    if (!NT_ERROR(status)) disconnect_after_transmit( s, flags );
+     if (status == STATUS_PENDING && !overlapped)
+     {
+         if (WaitForSingleObject( event, INFINITE ) == WAIT_FAILED)
+@@ -2822,7 +2905,7 @@ INT WINAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in_buff, DWORD in_size, LPVOID
+             EXTENSION_FUNCTION(WSAID_ACCEPTEX, WS2_AcceptEx)
+             EXTENSION_FUNCTION(WSAID_GETACCEPTEXSOCKADDRS, WS2_GetAcceptExSockaddrs)
+             EXTENSION_FUNCTION(WSAID_TRANSMITFILE, WS2_TransmitFile)
+-            /* EXTENSION_FUNCTION(WSAID_TRANSMITPACKETS, WS2_TransmitPackets) */
++            EXTENSION_FUNCTION(WSAID_TRANSMITPACKETS, WS2_TransmitPackets)
+             EXTENSION_FUNCTION(WSAID_WSARECVMSG, WS2_WSARecvMsg)
+             EXTENSION_FUNCTION(WSAID_WSASENDMSG, WSASendMsg)
+         };
+diff --git a/dlls/ws2_32/tests/sock.c b/dlls/ws2_32/tests/sock.c
+index f6a840ea..3f3f4634 100644
+--- a/dlls/ws2_32/tests/sock.c
++++ b/dlls/ws2_32/tests/sock.c
+@@ -11051,6 +11051,163 @@ static void test_TransmitFile(void)
+     closesocket(server);
+ }
+ 
++static void test_TransmitPackets(void)
++{
++    static const char text[] = "0123456789abcdefghijklmnopqrstuvwxyz";
++    GUID guid = WSAID_TRANSMITPACKETS;
++    LPFN_TRANSMITPACKETS pTransmitPackets = NULL;
++    LPFN_TRANSMITFILE pTransmitFile = NULL;
++    GUID file_guid = WSAID_TRANSMITFILE;
++    TRANSMIT_PACKETS_ELEMENT elements[6];
++    char path[MAX_PATH], name[MAX_PATH], *big, buf[256];
++    DWORD size, flags, total, i;
++    struct sockaddr_in addr;
++    OVERLAPPED ov = {0};
++    SOCKET client, server;
++    HANDLE file;
++    int ret, len;
++
++    client = socket( AF_INET, SOCK_STREAM, 0 );
++    ret = WSAIoctl( client, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid),
++                    &pTransmitPackets, sizeof(pTransmitPackets), &size, NULL, NULL );
++    ok( !ret, "got error %u\n", WSAGetLastError() );
++    ok( !!pTransmitPackets, "got no function\n" );
++    ret = WSAIoctl( client, SIO_GET_EXTENSION_FUNCTION_POINTER, &file_guid, sizeof(file_guid),
++                    &pTransmitFile, sizeof(pTransmitFile), &size, NULL, NULL );
++    ok( !ret, "got error %u\n", WSAGetLastError() );
++
++    GetTempPathA( sizeof(path), path );
++    GetTempFileNameA( path, "tpk", 0, name );
++    file = CreateFileA( name, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, 0 );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ret = WriteFile( file, text, 36, &size, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++
++    memset( elements, 0, sizeof(elements) );
++    elements[0].dwElFlags = TP_ELEMENT_MEMORY;
++    elements[0].pBuffer = (void *)text;
++    elements[0].cLength = 3;
++
++    WSASetLastError( 0xdeadbeef );
++    ret = pTransmitPackets( INVALID_SOCKET, elements, 1, 0, NULL, 0 );
++    ok( !ret, "expected failure\n" );
++    ok( WSAGetLastError() == WSAENOTSOCK, "got error %u\n", WSAGetLastError() );
++    ret = pTransmitPackets( client, elements, 1, 0, NULL, 0 );
++    ok( !ret, "expected failure\n" );
++    ok( WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError() );
++    closesocket( client );
++
++    tcp_socketpair( &client, &server );
++
++    /* data, all of a file, data, a part of a file */
++    elements[1].dwElFlags = TP_ELEMENT_FILE;
++    elements[1].hFile = file;
++    elements[2].dwElFlags = TP_ELEMENT_MEMORY | TP_ELEMENT_EOP;
++    elements[2].pBuffer = (void *)"xyz";
++    elements[2].cLength = 3;
++    elements[3].dwElFlags = TP_ELEMENT_FILE;
++    elements[3].hFile = file;
++    elements[3].nFileOffset.QuadPart = 10;
++    elements[3].cLength = 5;
++    ret = pTransmitPackets( client, elements, 4, 0, NULL, 0 );
++    ok( ret, "got error %u\n", WSAGetLastError() );
++    memset( buf, 0, sizeof(buf) );
++    ret = recv( server, buf, 47, MSG_WAITALL );
++    ok( ret == 47, "got %d\n", ret );
++    ok( !strcmp( buf, "0120123456789abcdefghijklmnopqrstuvwxyzxyzabcde" ), "got %s\n", buf );
++
++    /* the position of the file */
++    SetFilePointer( file, 30, NULL, FILE_BEGIN );
++    elements[1].nFileOffset.QuadPart = -1;
++    ov.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL );
++    ret = pTransmitPackets( client, elements, 3, 0, &ov, 0 );
++    ok( !ret, "expected failure\n" );
++    ok( WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError() );
++    ret = WSAGetOverlappedResult( client, &ov, &size, TRUE, &flags );
++    ok( ret, "got error %u\n", WSAGetLastError() );
++    ok( size == 12, "got %lu\n", size );
++    memset( buf, 0, sizeof(buf) );
++    ret = recv( server, buf, 12, MSG_WAITALL );
++    ok( ret == 12, "got %d\n", ret );
++    ok( !strcmp( buf, "012uvwxyzxyz" ), "got %s\n", buf );
++
++    /* more than the buffers hold, and the end of the connection after it */
++    size = 16 * 1024 * 1024;
++    big = malloc( size );
++    for (i = 0; i < size; i++) big[i] = i * 7 + (i >> 11);
++    elements[1].dwElFlags = TP_ELEMENT_MEMORY;
++    elements[1].pBuffer = big;
++    elements[1].cLength = size;
++    ResetEvent( ov.hEvent );
++    ret = pTransmitPackets( client, elements, 3, 0, &ov, TP_DISCONNECT );
++    ok( !ret, "expected failure\n" );
++    ok( WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError() );
++    ret = WaitForSingleObject( ov.hEvent, 0 );
++    ok( ret == WAIT_TIMEOUT, "got %d\n", ret );
++    ret = recv( server, buf, 3, MSG_WAITALL );
++    ok( ret == 3, "got %d\n", ret );
++    for (total = 0; total < size; total += ret)
++    {
++        char data[4096];
++
++        ret = recv( server, data, min( sizeof(data), size - total ), 0 );
++        if (ret <= 0 || memcmp( data, big + total, ret )) break;
++    }
++    ok( total == size, "wrong data at %lu, ret %d, error %u\n", total, ret, WSAGetLastError() );
++    ret = recv( server, buf, sizeof(buf), MSG_WAITALL );
++    ok( ret == 3, "got %d, error %u\n", ret, WSAGetLastError() );
++    ret = recv( server, buf, sizeof(buf), 0 );
++    ok( !ret, "got %d, error %u\n", ret, WSAGetLastError() );
++    ret = WSAGetOverlappedResult( client, &ov, &size, TRUE, &flags );
++    ok( ret, "got error %u\n", WSAGetLastError() );
++    ok( size == 16 * 1024 * 1024 + 6, "got %lu\n", size );
++    free( big );
++
++    /* the other direction is still open */
++    ret = pTransmitFile( server, file, 0, 0, NULL, NULL, TF_DISCONNECT );
++    ok( ret, "got error %u\n", WSAGetLastError() );
++    closesocket( client );
++    closesocket( server );
++
++    /* each message is a datagram */
++    server = socket( AF_INET, SOCK_DGRAM, 0 );
++    memset( &addr, 0, sizeof(addr) );
++    addr.sin_family = AF_INET;
++    addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
++    ret = bind( server, (struct sockaddr *)&addr, sizeof(addr) );
++    ok( !ret, "got error %u\n", WSAGetLastError() );
++    len = sizeof(addr);
++    getsockname( server, (struct sockaddr *)&addr, &len );
++    client = socket( AF_INET, SOCK_DGRAM, 0 );
++    ret = connect( client, (struct sockaddr *)&addr, sizeof(addr) );
++    ok( !ret, "got error %u\n", WSAGetLastError() );
++    set_blocking( server, FALSE );
++
++    for (i = 0; i < 6; i++)
++    {
++        elements[i].dwElFlags = TP_ELEMENT_MEMORY | (i & 1 ? TP_ELEMENT_EOP : 0);
++        elements[i].pBuffer = (void *)(text + 3 * i);
++        elements[i].cLength = i + 1;
++    }
++    ret = pTransmitPackets( client, elements, 6, 0, NULL, 0 );
++    ok( ret, "got error %u\n", WSAGetLastError() );
++    for (i = 0; i < 3; i++)
++    {
++        memset( buf, 0, sizeof(buf) );
++        ret = recv( server, buf, sizeof(buf), 0 );
++        ok( ret == 4 * i + 3, "%lu: got %d, error %u\n", i, ret, WSAGetLastError() );
++        ok( !memcmp( buf, text + 6 * i, 2 * i + 1 ), "%lu: got %s\n", i, buf );
++        ok( !memcmp( buf + 2 * i + 1, text + 6 * i + 3, 2 * i + 2 ), "%lu: got %s\n", i, buf );
++    }
++    ret = recv( server, buf, sizeof(buf), 0 );
++    ok( ret == -1 && WSAGetLastError() == WSAEWOULDBLOCK, "got %d, error %u\n", ret, WSAGetLastError() );
++
++    CloseHandle( ov.hEvent );
++    CloseHandle( file );
++    closesocket( client );
++    closesocket( server );
++}
++
+ static void test_getpeername(void)
+ {
+     SOCKET sock;
+@@ -15870,6 +16027,7 @@ START_TEST( sock )
+ 
+     test_ipv6only();
+     test_TransmitFile();
++    test_TransmitPackets();
+     test_AcceptEx();
+     test_connect();
+     test_shutdown();
+diff --git a/include/wine/afd.h b/include/wine/afd.h
+index dc02a82d..12288d67 100644
+--- a/include/wine/afd.h
++++ b/include/wine/afd.h
+@@ -314,6 +314,7 @@ C_ASSERT( sizeof(struct afd_get_events_params) == 56 );
+ #define IOCTL_AFD_WINE_SET_REDIRECT_RECORDS             WINE_AFD_IOC(323)
+ #define IOCTL_AFD_WINE_GET_CONNECTION_OPTION            WINE_AFD_IOC(324)
+ #define IOCTL_AFD_WINE_SET_CONNECTION_OPTION            WINE_AFD_IOC(325)
++#define IOCTL_AFD_WINE_TRANSMIT_PACKETS                 WINE_AFD_IOC(326)
+ 
+ struct afd_iovec
+ {
+@@ -382,6 +383,23 @@ struct afd_transmit_params
+ };
+ C_ASSERT( sizeof(struct afd_transmit_params) == 48 );
+ 
++struct afd_transmit_element
++{
++    ULONGLONG ptr;      /* of data, or handle of a file */
++    LARGE_INTEGER offset;
++    ULONG len;
++    ULONG flags;
++};
++C_ASSERT( sizeof(struct afd_transmit_element) == 24 );
++
++struct afd_transmit_packets_params
++{
++    ULONG count;
++    ULONG send_size;
++    struct afd_transmit_element elements[1];
++};
++C_ASSERT( offsetof( struct afd_transmit_packets_params, elements[0] ) == 8 );
++
+ struct afd_message_select_params
+ {
+     ULONG handle;
+-- 
+2.43.0
+
