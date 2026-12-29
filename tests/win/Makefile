@@ -34,6 +34,12 @@ CONSOLE += filter
 TARGETS += $(O)/testflt32.sys $(O)/testflt64.sys
 endif
 
+# Wine has the headers of Vulkan, mingw-w64 does not
+ifneq ($(wildcard $(WINESRC)/include/wine/vulkan.h),)
+CONSOLE += vulkan
+TARGETS += $(foreach a,32 64,$(O)/vulkan$(a).exe)
+endif
+
 # mingw-w64 has no header for interaction contexts
 ifneq ($(wildcard $(WINESRC)/include/interactioncontext.h),)
 CONSOLE += gesture
@@ -270,6 +276,12 @@ $(O)/filter32.exe: $(call FLTLIB,i386)
 $(O)/filter32.exe: filter_LIBS = $(call FLTLIB,i386) -lntdll
 $(O)/filter64.exe: $(call FLTLIB,x86_64)
 $(O)/filter64.exe: filter_LIBS = $(call FLTLIB,x86_64) -lntdll
+
+$(O)/include/wine/vulkan.h: $(WINESRC)/include/wine/vulkan.h
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/vulkan32.exe $(O)/vulkan64.exe: $(O)/include/wine/vulkan.h
+$(O)/vulkan32.exe $(O)/vulkan64.exe: CFLAGS += -I$(O)/include
 
 $(O)/include/interactioncontext.h: $(WINESRC)/include/interactioncontext.h
 	mkdir -p $(@D)
