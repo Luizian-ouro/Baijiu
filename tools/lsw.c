@@ -1483,6 +1483,181 @@ static int import_command(const char *file, const char *name, const char *winver
 	return OK;
 }
 
+/* ---- the drives of a prefix ----------------------------------------- */
+
+/* The target of dosdevices/@letter, resolved, or NULL. */
+static char *drive_target(const char *prefix, char letter)
+{
+	char *link = format("%s/dosdevices/%c:", prefix, tolower(letter));
+	char real[PATH_MAX];
+
+	if (!realpath(link, real)) {
+		free(link);
+		return NULL;
+	}
+	free(link);
+	return format("%s", real);
+}
+
+/* Which drive a Linux path is on: the longest target that it is under, or NULL. */
+static char *windows_path(const char *prefix, const char *path, char *letter)
+{
+	DIR *d = opendir(format("%s/dosdevices", prefix));
+	struct dirent *entry;
+	char real[PATH_MAX], *best = NULL;
+	size_t best_len = 0;
+
+	if (!realpath(path, real))
+		return NULL;
+	if (d) {
+		while ((entry = readdir(d))) {
+			char *target;
+			size_t len;
+
+			if (!isalpha((unsigned char)entry->d_name[0]) || entry->d_name[1] != ':' ||
+			    entry->d_name[2] || tolower(entry->d_name[0]) == 'z')
+				continue;
+			target = drive_target(prefix, entry->d_name[0]);
+			if (!target)
+				continue;
+			len = strlen(target);
+			if (!strncmp(real, target, len) && (real[len] == '/' || !real[len]) &&
+			    len > best_len) {
+				free(best);
+				best = target;
+				best_len = len;
+				*letter = entry->d_name[0];
+			} else {
+				free(target);
+			}
+		}
+		closedir(d);
+	}
+	if (best) {
+		char *ret = format("%c:", toupper((unsigned char)*letter)), *p;
+
+		if (real[best_len])
+			ret = format("%s%s", ret, real + best_len);
+		free(best);
+		for (p = ret; *p; p++)
+			if (*p == '/')
+				*p = '\\';
+		return ret;
+	}
+	return try_dos_path(path);
+}
+
+/* The Linux path of a Windows path: a drive of dosdevices, or Z:. */
+static char *linux_path(const char *prefix, const char *path)
+{
+	char real[PATH_MAX], *target, *ret;
+	const char *rest;
+	size_t i;
+
+	if (!isalpha((unsigned char)path[0]) || path[1] != ':')
+		return NULL;
+	rest = path + 2;
+	while (*rest == '\\')
+		rest++;
+	target = drive_target(prefix, path[0]);
+	if (!target)
+		return NULL;
+	ret = format("%s%s%s", target, strcmp(target, "/") ? "/" : "", rest);
+	free(target);
+	for (i = 0; ret[i]; i++)
+		if (ret[i] == '\\')
+			ret[i] = '/';
+	if (!realpath(ret, real))
+		return NULL;
+	return format("%s", real);
+}
+
+static int mounts_command(void)
+{
+	const char *prefix = prefix_path();
+	char *devices = format("%s/dosdevices", prefix), *drive_c = format("%s/drive_c", prefix);
+	char **names = NULL;
+	size_t count = 0, i, j;
+	DIR *d = opendir(devices);
+	struct dirent *entry;
+
+	if (d) {
+		while ((entry = readdir(d)))
+			if (isalpha((unsigned char)entry->d_name[0]) && entry->d_name[1] == ':' &&
+			    !entry->d_name[2]) {
+				names = realloc(names, (count + 1) * sizeof(*names));
+				if (!names)
+					die("out of memory");
+				names[count++] = format("%s", entry->d_name);
+			}
+		closedir(d);
+	}
+	for (i = 0; i < count; i++)
+		for (j = i + 1; j < count; j++)
+			if (strcasecmp(names[i], names[j]) > 0) {
+				char *swap = names[i];
+
+				names[i] = names[j];
+				names[j] = swap;
+			}
+	printf("%-6s %-7s %-9s %-48s %s\n", "drive", "kind", "windows", "linux", "writable");
+	for (i = 0; i < count; i++) {
+		char *target = drive_target(prefix, names[i][0]);
+
+		if (!target)
+			continue;
+		printf("%-6s %-7s %-9s %-48s %s\n", names[i], "link",
+		       format("%c:\\", toupper((unsigned char)names[i][0])), target,
+		       !access(target, W_OK) ? "yes" : "no");
+		free(target);
+	}
+	printf("%-6s %-7s %-9s %-48s %s\n", "c:", "prefix", "C:\\", drive_c,
+	       !access(drive_c, W_OK) ? "yes" : "no");
+	free(names);
+	return OK;
+}
+
+static int path_command(int argc, char **argv)
+{
+	const char *prefix = prefix_path(), *path;
+	int to_linux = -1;
+	char *ret;
+
+	if (argc == 2 && !strcmp(argv[0], "--windows"))
+		to_linux = 0;
+	else if (argc == 2 && !strcmp(argv[0], "--linux"))
+		to_linux = 1;
+	if (to_linux < 0) {
+		if (argc != 1) {
+			fprintf(stderr, "lsw: usage: lsw path [--windows|--linux] path\n");
+			return USAGE_ERROR;
+		}
+		/* what it looks like decides */
+		to_linux = isalpha((unsigned char)argv[0][0]) && argv[0][1] == ':';
+		path = argv[0];
+	} else {
+		path = argv[1];
+	}
+	if (to_linux) {
+		ret = linux_path(prefix, path);
+		if (!ret) {
+			fprintf(stderr, "lsw: %s is not a Windows path on a drive of %s, or not there\n",
+				path, prefix);
+			return NOT_FOUND;
+		}
+	} else {
+		char letter = 0;
+
+		ret = windows_path(prefix, path, &letter);
+		if (!ret) {
+			fprintf(stderr, "lsw: %s is not there\n", path);
+			return NOT_FOUND;
+		}
+	}
+	printf("%s\n", ret);
+	return OK;
+}
+
 static int session_command(int argc, char **argv)
 {
 	const char *what = argc ? argv[0] : NULL;
@@ -2005,6 +2180,9 @@ static void usage(FILE *out)
 		"  lsw import FILE NAME [--winver 7|8|10|11]\n"
 		"  lsw session start|stop|status|enable|disable [NAME]\n"
 		"                                   services and scheduled tasks stay up\n"
+		"  lsw mounts                       the drives of the prefix, here and in Windows\n"
+		"  lsw path [--windows|--linux] PATH\n"
+		"                                   the same file, named for the other side\n"
 		"\n"
 		"the installation:\n"
 		"  lsw config get section.name      also: set [--prefix] section.name value\n"
@@ -2143,6 +2321,10 @@ int main(int argc, char **argv)
 		}
 		return import_command(file, name, winver);
 	}
+	if (!strcmp(cmd, "mounts"))
+		return argc > 2 ? USAGE_ERROR : mounts_command();
+	if (!strcmp(cmd, "path"))
+		return path_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "config"))
 		return config_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "session"))

@@ -93,6 +93,8 @@ lsw import work.tar.zst here            and back again
 lsw remove work                         when it is not needed any more
 lsw session start                       services and scheduled tasks stay up
 lsw config list                         get and set: lsw config set net.allow_l2 false
+lsw mounts                              the drives, from both sides
+lsw path --linux 'C:\windows'           the same file, named for the other side
 lsw doctor                              what works and what does not
 ```
 
