@@ -812,6 +812,66 @@ static void test_information_by_name(void)
 	CHECK(RemoveDirectoryW(path(L"by name")));
 }
 
+/* every name of a file (hard link) can be deleted and renamed on its own, whatever is open by another one */
+static void test_links(void)
+{
+	FILE_DISPOSITION_INFO info = { TRUE };
+	BY_HANDLE_FILE_INFORMATION data;
+	HANDLE file, link, other;
+	WCHAR name[MAX_PATH];
+
+	CHECK(CreateDirectoryW(path(L"links"), NULL));
+	file = create(L"links\\one", 0);
+	CHECK(CreateHardLinkW(path(L"links\\two"), path(L"links\\one"), NULL));
+	CHECK(CreateHardLinkW(path(L"links\\three"), path(L"links\\one"), NULL));
+
+	/* the last handle for this name, but not for the file */
+	link = create(L"links\\two", 0);
+	CHECK(SetFileInformationByHandle(link, FileDispositionInfo, &info, sizeof(info)));
+	CloseHandle(link);
+	CHECK(GetFileAttributesW(path(L"links\\two")) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
+	link = create(L"links\\three", FILE_FLAG_DELETE_ON_CLOSE);
+	other = create(L"links\\three", 0);
+	CHECK(other != INVALID_HANDLE_VALUE);  /* deleted when it's closed, and not before */
+	CloseHandle(link);
+	SetLastError(0);
+	CHECK(create(L"links\\three", 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+	CloseHandle(other);
+	CHECK(GetFileAttributesW(path(L"links\\three")) == INVALID_FILE_ATTRIBUTES);
+	CHECK(GetFileInformationByHandle(file, &data) && data.nNumberOfLinks == 1);
+
+	/* nobody can open a file whose deletion has been requested, until that is taken back */
+	CHECK(SetFileInformationByHandle(file, FileDispositionInfo, &info, sizeof(info)));
+	SetLastError(0);
+	CHECK(create(L"links\\one", 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+	info.DeleteFile = FALSE;
+	CHECK(SetFileInformationByHandle(file, FileDispositionInfo, &info, sizeof(info)));
+	CloseHandle(file);
+
+	/* one name takes the place of another one */
+	CHECK(CreateHardLinkW(path(L"links\\two"), path(L"links\\one"), NULL));
+	SetLastError(0);
+	CHECK(!MoveFileExW(path(L"links\\one"), path(L"links\\two"), 0) && GetLastError() == ERROR_ALREADY_EXISTS);
+	file = create(L"links\\two", 0);
+	SetLastError(0);
+	CHECK(!MoveFileExW(path(L"links\\one"), path(L"links\\two"), MOVEFILE_REPLACE_EXISTING) &&
+	      GetLastError() == ERROR_ACCESS_DENIED);
+	CloseHandle(file);
+	file = create(L"links\\one", 0);
+	CHECK(MoveFileExW(path(L"links\\one"), path(L"links\\two"), MOVEFILE_REPLACE_EXISTING));
+	CHECK(GetFinalPathNameByHandleW(file, name, MAX_PATH, 0) && !lstrcmpW(wcsrchr(name, '\\'), L"\\two"));
+	CHECK(GetFileInformationByHandle(file, &data) && data.nNumberOfLinks == 1);
+	CloseHandle(file);
+	CHECK(GetFileAttributesW(path(L"links\\one")) == INVALID_FILE_ATTRIBUTES);
+
+	/* only the case changes */
+	CHECK(CreateHardLinkW(path(L"other name"), path(L"links\\two"), NULL));
+	CHECK(MoveFileExW(path(L"links\\two"), path(L"links\\TWO"), 0));
+	CHECK(GetFileAttributesW(path(L"links\\two")) != INVALID_FILE_ATTRIBUTES);
+	CHECK(DeleteFileW(path(L"other name")) && DeleteFileW(path(L"links\\two")));
+	CHECK(RemoveDirectoryW(path(L"links")));
+}
+
 /* Names are found whatever their case is.  That must stay right however often somebody looked for a name before,
  * when another process creates, renames or deletes files. */
 static void test_names_in_directory(void)
@@ -891,6 +951,7 @@ int wmain(int argc, WCHAR **argv)
 	RUN(test_sparse);
 	RUN(test_volume_changes);
 	RUN(test_information_by_name);
+	RUN(test_links);
 	RUN(test_names_in_directory);
 	CHECK(RemoveDirectoryW(dir));
 	return finish("files");
