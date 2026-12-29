@@ -1,0 +1,833 @@
+Implement desktop duplication
+
+Programs for remote control and for recording the screen use it
+(IDXGIOutput1::DuplicateOutput() and IDXGIOutput5::DuplicateOutput1()), and
+some of them show a black picture if it fails.
+
+Read the screen with GDI, compare it with the last image to find the parts that
+have changed, and hand out a texture with the contents.  The shape of the
+pointer comes from GetIconInfo(); Wine can't read the cursors of other
+processes, so there is an arrow for those.
+
+GDI returns black images on desktops that aren't on the screen, as services
+have them.  Return E_ACCESSDENIED there, like Windows does.
+
+diff --git a/src/dxgi/dxgi_duplication.cpp b/src/dxgi/dxgi_duplication.cpp
+new file mode 100644
+index 0000000..a2171a1
+--- /dev/null
++++ b/src/dxgi/dxgi_duplication.cpp
+@@ -0,0 +1,616 @@
++#include <algorithm>
++#include <array>
++#include <cstring>
++#include <cwchar>
++
++#include "dxgi_duplication.h"
++
++#include "../util/util_time.h"
++#include "../wsi/wsi_monitor.h"
++
++namespace dxvk {
++
++  static constexpr uint32_t TileSize = 32u;
++
++
++  /**
++   * \brief Uses pixels as units on the current thread
++   */
++  class DpiAwarenessScope {
++    using PFN_SetThreadDpiAwarenessContext = HANDLE (WINAPI *)(HANDLE);
++  public:
++
++    DpiAwarenessScope() {
++      m_setContext = reinterpret_cast<PFN_SetThreadDpiAwarenessContext>(reinterpret_cast<void*>(
++        ::GetProcAddress(::GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext")));
++
++      // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE
++      if (m_setContext)
++        m_context = m_setContext(reinterpret_cast<HANDLE>(intptr_t(-3)));
++    }
++
++    ~DpiAwarenessScope() {
++      if (m_context)
++        m_setContext(m_context);
++    }
++
++    DpiAwarenessScope             (const DpiAwarenessScope&) = delete;
++    DpiAwarenessScope& operator = (const DpiAwarenessScope&) = delete;
++
++  private:
++
++    PFN_SetThreadDpiAwarenessContext m_setContext = nullptr;
++    HANDLE                           m_context    = nullptr;
++
++  };
++
++
++  static bool GetDesktopName(HDESK Desktop, std::array<WCHAR, 256>& Name) {
++    return ::GetUserObjectInformationW(Desktop, UOI_NAME, Name.data(), sizeof(Name), nullptr);
++  }
++
++
++  // GDI returns a black image, but no error, for desktops that aren't on
++  // the screen. Services usually run on such a desktop.
++  static bool IsInputDesktop() {
++    std::array<WCHAR, 256> inputName  = { };
++    std::array<WCHAR, 256> threadName = { };
++
++    HDESK inputDesktop = ::OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
++
++    if (!inputDesktop)
++      return false;
++
++    bool result = GetDesktopName(inputDesktop, inputName)
++               && GetDesktopName(::GetThreadDesktop(::GetCurrentThreadId()), threadName)
++               && !std::wcscmp(inputName.data(), threadName.data());
++
++    ::CloseDesktop(inputDesktop);
++    return result;
++  }
++
++
++  DxgiOutputDuplication::DxgiOutputDuplication(
++          IDXGIOutput*                    pOutput,
++          ID3D11Device*                   pDevice,
++          HMONITOR                        hMonitor)
++  : m_output(pOutput), m_device(pDevice), m_monitor(hMonitor) {
++
++  }
++
++
++  DxgiOutputDuplication::~DxgiOutputDuplication() {
++    if (m_oldBitmap)
++      ::SelectObject(m_dc, m_oldBitmap);
++
++    if (m_bitmap)
++      ::DeleteObject(m_bitmap);
++
++    if (m_dc)
++      ::DeleteDC(m_dc);
++  }
++
++
++  HRESULT DxgiOutputDuplication::Initialize() {
++    DpiAwarenessScope dpiAwareness;
++
++    if (!IsInputDesktop()) {
++      Logger::err("DxgiOutputDuplication: Thread is not on the input desktop");
++      return E_ACCESSDENIED;
++    }
++
++    wsi::WsiMode mode = { };
++
++    if (!wsi::getDesktopCoordinates(m_monitor, &m_rect)
++     || !wsi::getCurrentDisplayMode(m_monitor, &mode))
++      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
++
++    // GDI has 0 and 1 for a refresh rate that it doesn't know
++    if (mode.refreshRate.numerator <= mode.refreshRate.denominator)
++      mode.refreshRate = { 60u, 1u };
++
++    m_desc.ModeDesc.Width             = m_rect.right - m_rect.left;
++    m_desc.ModeDesc.Height            = m_rect.bottom - m_rect.top;
++    m_desc.ModeDesc.RefreshRate       = { mode.refreshRate.numerator, mode.refreshRate.denominator };
++    m_desc.ModeDesc.Format            = DXGI_FORMAT_B8G8R8A8_UNORM;
++    m_desc.ModeDesc.ScanlineOrdering  = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
++    m_desc.ModeDesc.Scaling           = DXGI_MODE_SCALING_UNSPECIFIED;
++    m_desc.Rotation                   = DXGI_MODE_ROTATION_IDENTITY;
++    m_desc.DesktopImageInSystemMemory = FALSE;
++
++    m_interval = high_resolution_clock::get_frequency()
++      * mode.refreshRate.denominator / mode.refreshRate.numerator;
++
++    BITMAPINFO info = { };
++    info.bmiHeader.biSize        = sizeof(info.bmiHeader);
++    info.bmiHeader.biWidth       = m_desc.ModeDesc.Width;
++    info.bmiHeader.biHeight      = -LONG(m_desc.ModeDesc.Height);
++    info.bmiHeader.biPlanes      = 1;
++    info.bmiHeader.biBitCount    = 32;
++    info.bmiHeader.biCompression = BI_RGB;
++
++    void* bits = nullptr;
++    m_dc = ::CreateCompatibleDC(nullptr);
++    m_bitmap = ::CreateDIBSection(m_dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
++
++    if (!m_dc || !m_bitmap)
++      return E_OUTOFMEMORY;
++
++    m_oldBitmap = ::SelectObject(m_dc, m_bitmap);
++    m_bits = reinterpret_cast<const uint32_t*>(bits);
++
++    // Wine scales the image if it emulates a display mode. By
++    // default, GDI mixes the bits of the pixels that it leaves out.
++    ::SetStretchBltMode(m_dc, COLORONCOLOR);
++
++    // Pixels of the screen are opaque, so all
++    // of them are different the first time
++    m_image.resize(size_t(m_desc.ModeDesc.Width) * m_desc.ModeDesc.Height);
++    return S_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE DxgiOutputDuplication::QueryInterface(
++          REFIID                          riid,
++          void**                          ppvObject) {
++    if (!ppvObject)
++      return E_POINTER;
++
++    *ppvObject = nullptr;
++
++    if (riid == __uuidof(IUnknown)
++     || riid == __uuidof(IDXGIObject)
++     || riid == __uuidof(IDXGIOutputDuplication)) {
++      *ppvObject = ref(this);
++      return S_OK;
++    }
++
++    if (logQueryInterfaceError(__uuidof(IDXGIOutputDuplication), riid)) {
++      Logger::warn("DxgiOutputDuplication::QueryInterface: Unknown interface query");
++      Logger::warn(str::format(riid));
++    }
++
++    return E_NOINTERFACE;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE DxgiOutputDuplication::GetParent(
++          REFIID                          riid,
++          void**                          ppParent) {
++    return m_output->QueryInterface(riid, ppParent);
++  }
++
++
++  void STDMETHODCALLTYPE DxgiOutputDuplication::GetDesc(
++          DXGI_OUTDUPL_DESC*              pDesc) {
++    if (pDesc)
++      *pDesc = m_desc;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE DxgiOutputDuplication::AcquireNextFrame(
++          UINT                            TimeoutInMilliseconds,
++          DXGI_OUTDUPL_FRAME_INFO*        pFrameInfo,
++          IDXGIResource**                 ppDesktopResource) {
++    InitReturnPtr(ppDesktopResource);
++
++    if (!pFrameInfo || !ppDesktopResource)
++      return E_INVALIDARG;
++
++    *pFrameInfo = DXGI_OUTDUPL_FRAME_INFO();
++
++    std::lock_guard lock(m_mutex);
++
++    if (m_acquired)
++      return DXGI_ERROR_INVALID_CALL;
++
++    DpiAwarenessScope dpiAwareness;
++
++    int64_t frequency = high_resolution_clock::get_frequency();
++    int64_t now = high_resolution_clock::get_counter();
++    int64_t end = now + int64_t(TimeoutInMilliseconds) * frequency / 1000;
++
++    while (!m_accessLost) {
++      if (now >= m_nextUpdate) {
++        HRESULT hr = Update(now, pFrameInfo);
++
++        if (hr != S_FALSE)
++          m_lastChange = now;
++
++        // Reading the screen again and again should not take more
++        // than half of the time, and less while nothing happens
++        bool    idle = now - m_lastChange > frequency;
++        int64_t done = high_resolution_clock::get_counter();
++        m_nextUpdate = std::max(now + (idle ? 3 : 1) * m_interval, 2 * done - now);
++        now = done;
++
++        if (hr == S_OK) {
++          hr = m_texture->QueryInterface(IID_PPV_ARGS(ppDesktopResource));
++          m_acquired = SUCCEEDED(hr);
++        }
++
++        if (hr != S_FALSE)
++          return hr;
++      }
++
++      if (now >= end && TimeoutInMilliseconds != INFINITE)
++        return DXGI_ERROR_WAIT_TIMEOUT;
++
++      int64_t next = TimeoutInMilliseconds != INFINITE ? std::min(m_nextUpdate, end) : m_nextUpdate;
++      ::Sleep(DWORD((std::max<int64_t>(next - now, 0) * 1000 + frequency - 1) / frequency));
++
++      now = high_resolution_clock::get_counter();
++    }
++
++    return DXGI_ERROR_ACCESS_LOST;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE DxgiOutputDuplication::GetFrameDirtyRects(
++          UINT                            DirtyRectsBufferSize,
++          RECT*                           pDirtyRectsBuffer,
++          UINT*                           pDirtyRectsBufferSizeRequired) {
++    if (!pDirtyRectsBufferSizeRequired)
++      return E_INVALIDARG;
++
++    std::lock_guard lock(m_mutex);
++    *pDirtyRectsBufferSizeRequired = 0u;
++
++    if (!m_acquired)
++      return DXGI_ERROR_INVALID_CALL;
++
++    UINT size = m_dirtyRects.size() * sizeof(RECT);
++    *pDirtyRectsBufferSizeRequired = size;
++
++    if (DirtyRectsBufferSize < size)
++      return DXGI_ERROR_MORE_DATA;
++
++    if (size && !pDirtyRectsBuffer)
++      return E_INVALIDARG;
++
++    std::copy(m_dirtyRects.begin(), m_dirtyRects.end(), pDirtyRectsBuffer);
++    return S_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE DxgiOutputDuplication::GetFrameMoveRects(
++          UINT                            MoveRectsBufferSize,
++          DXGI_OUTDUPL_MOVE_RECT*         pMoveRectBuffer,
++          UINT*                           pMoveRectsBufferSizeRequired) {
++    if (!pMoveRectsBufferSizeRequired)
++      return E_INVALIDARG;
++
++    // Everything that has moved is part of the dirty rects
++    std::lock_guard lock(m_mutex);
++    *pMoveRectsBufferSizeRequired = 0u;
++
++    return m_acquired ? S_OK : DXGI_ERROR_INVALID_CALL;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE DxgiOutputDuplication::GetFramePointerShape(
++          UINT                            PointerShapeBufferSize,
++          void*                           pPointerShapeBuffer,
++          UINT*                           pPointerShapeBufferSizeRequired,
++          DXGI_OUTDUPL_POINTER_SHAPE_INFO* pPointerShapeInfo) {
++    if (!pPointerShapeBufferSizeRequired || !pPointerShapeInfo)
++      return E_INVALIDARG;
++
++    std::lock_guard lock(m_mutex);
++    *pPointerShapeBufferSizeRequired = 0u;
++    *pPointerShapeInfo = DXGI_OUTDUPL_POINTER_SHAPE_INFO();
++
++    if (!m_acquired)
++      return DXGI_ERROR_INVALID_CALL;
++
++    if (!m_shapeChanged)
++      return S_OK;
++
++    *pPointerShapeBufferSizeRequired = m_shape.size();
++
++    if (PointerShapeBufferSize < m_shape.size())
++      return DXGI_ERROR_MORE_DATA;
++
++    if (!pPointerShapeBuffer)
++      return E_INVALIDARG;
++
++    std::memcpy(pPointerShapeBuffer, m_shape.data(), m_shape.size());
++    *pPointerShapeInfo = m_shapeInfo;
++    return S_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE DxgiOutputDuplication::MapDesktopSurface(
++          DXGI_MAPPED_RECT*               pLockedRect) {
++    if (!pLockedRect)
++      return E_INVALIDARG;
++
++    *pLockedRect = DXGI_MAPPED_RECT();
++    return DXGI_ERROR_UNSUPPORTED;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE DxgiOutputDuplication::UnMapDesktopSurface() {
++    return DXGI_ERROR_INVALID_CALL;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE DxgiOutputDuplication::ReleaseFrame() {
++    std::lock_guard lock(m_mutex);
++
++    return std::exchange(m_acquired, false) ? S_OK : DXGI_ERROR_INVALID_CALL;
++  }
++
++
++  HRESULT DxgiOutputDuplication::Update(
++          int64_t                         Time,
++          DXGI_OUTDUPL_FRAME_INFO*        pFrameInfo) {
++    MONITORINFO info = { };
++    info.cbSize = sizeof(info);
++
++    if (!IsInputDesktop() || !::GetMonitorInfoW(m_monitor, &info)
++     || info.rcMonitor.right - info.rcMonitor.left != LONG(m_desc.ModeDesc.Width)
++     || info.rcMonitor.bottom - info.rcMonitor.top != LONG(m_desc.ModeDesc.Height)) {
++      m_accessLost = true;
++      return DXGI_ERROR_ACCESS_LOST;
++    }
++
++    m_rect = info.rcMonitor;
++
++    if (!ReadScreen()) {
++      Logger::err("DxgiOutputDuplication: Failed to read the screen");
++      m_accessLost = true;
++      return DXGI_ERROR_ACCESS_LOST;
++    }
++
++    bool pointerChanged = UpdatePointer();
++    UpdateImage();
++
++    if (!m_dirtyRects.empty()) {
++      D3D11_TEXTURE2D_DESC desc = { };
++      desc.Width      = m_desc.ModeDesc.Width;
++      desc.Height     = m_desc.ModeDesc.Height;
++      desc.MipLevels  = 1;
++      desc.ArraySize  = 1;
++      desc.Format     = m_desc.ModeDesc.Format;
++      desc.SampleDesc = { 1, 0 };
++      desc.Usage      = D3D11_USAGE_DEFAULT;
++      desc.BindFlags  = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++
++      D3D11_SUBRESOURCE_DATA data = { };
++      data.pSysMem     = m_image.data();
++      data.SysMemPitch = m_desc.ModeDesc.Width * sizeof(uint32_t);
++
++      // The application may use the context on another thread
++      // at the same time, which rules out to update a texture
++      Com<ID3D11Texture2D> texture;
++      HRESULT hr = m_device->CreateTexture2D(&desc, &data, &texture);
++
++      if (FAILED(hr)) {
++        // Everything has to be reported once it works again
++        std::fill(m_image.begin(), m_image.end(), 0u);
++        return hr;
++      }
++
++      bool isFirst = m_texture == nullptr;
++      m_texture = std::move(texture);
++
++      pFrameInfo->LastPresentTime.QuadPart = Time;
++      pFrameInfo->AccumulatedFrames        = 1u;
++      pFrameInfo->RectsCoalesced           = TRUE;
++      pFrameInfo->TotalMetadataBufferSize  = m_dirtyRects.size() * sizeof(RECT);
++
++      pointerChanged |= isFirst;
++    } else if (!pointerChanged) {
++      return S_FALSE;
++    }
++
++    if (pointerChanged)
++      pFrameInfo->LastMouseUpdateTime.QuadPart = Time;
++
++    if (m_shapeChanged)
++      pFrameInfo->PointerShapeBufferSize = m_shape.size();
++
++    pFrameInfo->PointerPosition = m_pointer;
++    return S_OK;
++  }
++
++
++  bool DxgiOutputDuplication::ReadScreen() {
++    HDC screen = ::GetDC(nullptr);
++
++    if (!screen)
++      return false;
++
++    bool result = ::BitBlt(m_dc, 0, 0, m_desc.ModeDesc.Width, m_desc.ModeDesc.Height,
++      screen, m_rect.left, m_rect.top, SRCCOPY | CAPTUREBLT);
++
++    ::ReleaseDC(nullptr, screen);
++    ::GdiFlush();
++    return result;
++  }
++
++
++  void DxgiOutputDuplication::UpdateImage() {
++    const uint32_t width  = m_desc.ModeDesc.Width;
++    const uint32_t height = m_desc.ModeDesc.Height;
++
++    m_dirtyRects.clear();
++
++    for (uint32_t y = 0; y < height; y += TileSize) {
++      for (uint32_t x = 0; x < width; x += TileSize) {
++        uint32_t w = std::min(TileSize, width - x);
++        uint32_t h = std::min(TileSize, height - y);
++        uint32_t diff = 0u;
++
++        // The alpha channel of the screen is undefined
++        for (uint32_t i = 0; i < h && !diff; i++) {
++          const uint32_t* src = &m_bits[size_t(y + i) * width + x];
++          const uint32_t* dst = &m_image[size_t(y + i) * width + x];
++
++          for (uint32_t j = 0; j < w; j++)
++            diff |= (src[j] | 0xff000000u) ^ dst[j];
++        }
++
++        if (!diff)
++          continue;
++
++        for (uint32_t i = 0; i < h; i++) {
++          const uint32_t* src = &m_bits[size_t(y + i) * width + x];
++          uint32_t* dst = &m_image[size_t(y + i) * width + x];
++
++          for (uint32_t j = 0; j < w; j++)
++            dst[j] = src[j] | 0xff000000u;
++        }
++
++        AddDirtyTile({ LONG(x), LONG(y), LONG(x + w), LONG(y + h) });
++      }
++    }
++
++    // Join rects of the same width
++    for (size_t i = 0; i < m_dirtyRects.size(); i++) {
++      for (size_t j = i + 1; j < m_dirtyRects.size(); ) {
++        RECT& a = m_dirtyRects[i];
++        RECT& b = m_dirtyRects[j];
++
++        if (b.top > a.bottom)
++          break;
++
++        if (b.top == a.bottom && b.left == a.left && b.right == a.right) {
++          a.bottom = b.bottom;
++          m_dirtyRects.erase(m_dirtyRects.begin() + j);
++        } else {
++          j += 1;
++        }
++      }
++    }
++  }
++
++
++  void DxgiOutputDuplication::AddDirtyTile(
++    const RECT&                           Tile) {
++    if (!m_dirtyRects.empty()) {
++      RECT& last = m_dirtyRects.back();
++
++      if (last.top == Tile.top && last.right == Tile.left) {
++        last.right = Tile.right;
++        return;
++      }
++    }
++
++    m_dirtyRects.push_back(Tile);
++  }
++
++
++  bool DxgiOutputDuplication::UpdatePointer() {
++    m_shapeChanged = false;
++
++    CURSORINFO info = { };
++    info.cbSize = sizeof(info);
++
++    if (!::GetCursorInfo(&info))
++      return false;
++
++    DXGI_OUTDUPL_POINTER_POSITION pointer = m_pointer;
++    pointer.Visible = (info.flags & CURSOR_SHOWING) && info.hCursor
++      && ::PtInRect(&m_rect, info.ptScreenPos);
++
++    if (pointer.Visible) {
++      if (info.hCursor != m_cursor && ReadPointerShape(info.hCursor)) {
++        m_cursor = info.hCursor;
++        m_shapeChanged = true;
++      }
++
++      pointer.Position.x = info.ptScreenPos.x - m_rect.left - m_shapeInfo.HotSpot.x;
++      pointer.Position.y = info.ptScreenPos.y - m_rect.top - m_shapeInfo.HotSpot.y;
++    }
++
++    bool changed = m_shapeChanged
++      || pointer.Visible    != m_pointer.Visible
++      || pointer.Position.x != m_pointer.Position.x
++      || pointer.Position.y != m_pointer.Position.y;
++
++    m_pointer = pointer;
++    return changed;
++  }
++
++
++  bool DxgiOutputDuplication::ReadPointerShape(
++          HCURSOR                         Cursor) {
++    ICONINFO icon = { };
++
++    // Wine can't read the cursors of other processes
++    if (!::GetIconInfo(Cursor, &icon)
++     && !::GetIconInfo(::LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW)), &icon))
++      return false;
++
++    BITMAP bitmap = { };
++    ::GetObjectW(icon.hbmColor ? icon.hbmColor : icon.hbmMask, sizeof(bitmap), &bitmap);
++
++    struct {
++      BITMAPINFOHEADER  header;
++      RGBQUAD           colors[2];
++    } info = { };
++
++    info.header.biSize        = sizeof(info.header);
++    info.header.biWidth       = bitmap.bmWidth;
++    info.header.biHeight      = -bitmap.bmHeight;
++    info.header.biPlanes      = 1;
++    info.header.biBitCount    = icon.hbmColor ? 32 : 1;
++    info.header.biCompression = BI_RGB;
++
++    m_shapeInfo.Width   = bitmap.bmWidth;
++    m_shapeInfo.Height  = bitmap.bmHeight;
++    m_shapeInfo.HotSpot = { LONG(icon.xHotspot), LONG(icon.yHotspot) };
++
++    auto bitmapInfo = reinterpret_cast<BITMAPINFO*>(&info);
++
++    if (icon.hbmColor) {
++      size_t count = size_t(bitmap.bmWidth) * bitmap.bmHeight;
++
++      std::vector<uint32_t> color(count);
++      std::vector<uint32_t> mask(count);
++
++      ::GetDIBits(m_dc, icon.hbmColor, 0, bitmap.bmHeight, color.data(), bitmapInfo, DIB_RGB_COLORS);
++      ::GetDIBits(m_dc, icon.hbmMask,  0, bitmap.bmHeight, mask.data(),  bitmapInfo, DIB_RGB_COLORS);
++
++      bool hasAlpha = false;
++      bool hasXor   = false;
++
++      for (size_t i = 0; i < count; i++) {
++        hasAlpha |= (color[i] >> 24) != 0u;
++        hasXor   |= (mask[i] & 0xffffffu) && (color[i] & 0xffffffu);
++      }
++
++      m_shapeInfo.Type  = !hasAlpha && hasXor
++        ? DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR
++        : DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR;
++      m_shapeInfo.Pitch = bitmap.bmWidth * sizeof(uint32_t);
++
++      if (!hasAlpha) {
++        // Alpha selects between copy and XOR for masked cursors
++        for (size_t i = 0; i < count; i++) {
++          if (bool(mask[i] & 0xffffffu) == hasXor)
++            color[i] |= 0xff000000u;
++        }
++      }
++
++      m_shape.resize(count * sizeof(uint32_t));
++      std::memcpy(m_shape.data(), color.data(), m_shape.size());
++    } else {
++      // The bitmap has the AND mask at the top and the XOR mask below
++      m_shapeInfo.Type  = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME;
++      m_shapeInfo.Pitch = ((bitmap.bmWidth + 31) / 32) * 4;
++
++      m_shape.resize(size_t(m_shapeInfo.Pitch) * bitmap.bmHeight);
++      ::GetDIBits(m_dc, icon.hbmMask, 0, bitmap.bmHeight, m_shape.data(), bitmapInfo, DIB_RGB_COLORS);
++    }
++
++    if (icon.hbmColor)
++      ::DeleteObject(icon.hbmColor);
++
++    ::DeleteObject(icon.hbmMask);
++    return true;
++  }
++
++}
+diff --git a/src/dxgi/dxgi_duplication.h b/src/dxgi/dxgi_duplication.h
+new file mode 100644
+index 0000000..84335fb
+--- /dev/null
++++ b/src/dxgi/dxgi_duplication.h
+@@ -0,0 +1,122 @@
++#pragma once
++
++#include <vector>
++
++#include <d3d11_1.h>
++
++#include "dxgi_object.h"
++
++#include "../util/thread.h"
++
++namespace dxvk {
++
++  /**
++   * \brief Desktop duplication
++   *
++   * There is no way to learn about changes of the screen, so this reads
++   * the image of the output with GDI and compares it with the last one.
++   */
++  class DxgiOutputDuplication : public DxgiObject<IDXGIOutputDuplication> {
++
++  public:
++
++    DxgiOutputDuplication(
++            IDXGIOutput*                    pOutput,
++            ID3D11Device*                   pDevice,
++            HMONITOR                        hMonitor);
++
++    ~DxgiOutputDuplication();
++
++    HRESULT Initialize();
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(
++            REFIID                          riid,
++            void**                          ppvObject) final;
++
++    HRESULT STDMETHODCALLTYPE GetParent(
++            REFIID                          riid,
++            void**                          ppParent) final;
++
++    void STDMETHODCALLTYPE GetDesc(
++            DXGI_OUTDUPL_DESC*              pDesc) final;
++
++    HRESULT STDMETHODCALLTYPE AcquireNextFrame(
++            UINT                            TimeoutInMilliseconds,
++            DXGI_OUTDUPL_FRAME_INFO*        pFrameInfo,
++            IDXGIResource**                 ppDesktopResource) final;
++
++    HRESULT STDMETHODCALLTYPE GetFrameDirtyRects(
++            UINT                            DirtyRectsBufferSize,
++            RECT*                           pDirtyRectsBuffer,
++            UINT*                           pDirtyRectsBufferSizeRequired) final;
++
++    HRESULT STDMETHODCALLTYPE GetFrameMoveRects(
++            UINT                            MoveRectsBufferSize,
++            DXGI_OUTDUPL_MOVE_RECT*         pMoveRectBuffer,
++            UINT*                           pMoveRectsBufferSizeRequired) final;
++
++    HRESULT STDMETHODCALLTYPE GetFramePointerShape(
++            UINT                            PointerShapeBufferSize,
++            void*                           pPointerShapeBuffer,
++            UINT*                           pPointerShapeBufferSizeRequired,
++            DXGI_OUTDUPL_POINTER_SHAPE_INFO* pPointerShapeInfo) final;
++
++    HRESULT STDMETHODCALLTYPE MapDesktopSurface(
++            DXGI_MAPPED_RECT*               pLockedRect) final;
++
++    HRESULT STDMETHODCALLTYPE UnMapDesktopSurface() final;
++
++    HRESULT STDMETHODCALLTYPE ReleaseFrame() final;
++
++  private:
++
++    Com<IDXGIOutput>                m_output;
++    Com<ID3D11Device>               m_device;
++    HMONITOR                        m_monitor;
++
++    DXGI_OUTDUPL_DESC               m_desc        = { };
++    RECT                            m_rect        = { };
++
++    dxvk::mutex                     m_mutex;
++    bool                            m_acquired    = false;
++    bool                            m_accessLost  = false;
++
++    // Times are values of the performance counter
++    int64_t                         m_interval    = 0;
++    int64_t                         m_nextUpdate  = 0;
++    int64_t                         m_lastChange  = 0;
++
++    HDC                             m_dc          = nullptr;
++    HBITMAP                         m_bitmap      = nullptr;
++    HGDIOBJ                         m_oldBitmap   = nullptr;
++    const uint32_t*                 m_bits        = nullptr;
++
++    std::vector<uint32_t>           m_image;
++    std::vector<RECT>               m_dirtyRects;
++    Com<ID3D11Texture2D>            m_texture;
++
++    HCURSOR                         m_cursor      = nullptr;
++    DXGI_OUTDUPL_POINTER_POSITION   m_pointer     = { };
++    DXGI_OUTDUPL_POINTER_SHAPE_INFO m_shapeInfo   = { };
++    std::vector<uint8_t>            m_shape;
++    bool                            m_shapeChanged = false;
++
++    HRESULT Update(
++            int64_t                         Time,
++            DXGI_OUTDUPL_FRAME_INFO*        pFrameInfo);
++
++    bool ReadScreen();
++
++    void UpdateImage();
++
++    bool UpdatePointer();
++
++    bool ReadPointerShape(
++            HCURSOR                         Cursor);
++
++    void AddDirtyTile(
++      const RECT&                           Tile);
++
++  };
++
++}
+diff --git a/src/dxgi/dxgi_output.cpp b/src/dxgi/dxgi_output.cpp
+index 8814f5c..ee3b660 100644
+--- a/src/dxgi/dxgi_output.cpp
++++ b/src/dxgi/dxgi_output.cpp
+@@ -8,6 +8,9 @@
+ #include <string>
+ 
+ #include "dxgi_adapter.h"
++#ifdef _WIN32
++#include "dxgi_duplication.h"
++#endif
+ #include "dxgi_factory.h"
+ #include "dxgi_output.h"
+ #include "dxgi_swapchain.h"
+@@ -508,9 +511,32 @@ namespace dxvk {
+           IDXGIOutputDuplication**  ppOutputDuplication) {
+     InitReturnPtr(ppOutputDuplication);
+ 
+-    if (!pDevice)
++    if (!pDevice || !ppOutputDuplication || (SupportedFormatsCount && !pSupportedFormats))
+       return E_INVALIDARG;
+-    
++
++#ifdef _WIN32
++    Com<ID3D11Device> device;
++
++    if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&device)))) {
++      Logger::err("DxgiOutput::DuplicateOutput1: Not a D3D11 device");
++      return DXGI_ERROR_UNSUPPORTED;
++    }
++
++    const DXGI_FORMAT* formatsEnd = pSupportedFormats + SupportedFormatsCount;
++
++    if (SupportedFormatsCount && std::find(pSupportedFormats, formatsEnd, DXGI_FORMAT_B8G8R8A8_UNORM) == formatsEnd) {
++      Logger::err("DxgiOutput::DuplicateOutput1: No supported format");
++      return DXGI_ERROR_UNSUPPORTED;
++    }
++
++    Com<DxgiOutputDuplication> duplication = new DxgiOutputDuplication(this, device.ptr(), m_monitor);
++    HRESULT hr = duplication->Initialize();
++
++    if (SUCCEEDED(hr))
++      *ppOutputDuplication = duplication.ref();
++
++    return hr;
++#else
+     static bool s_errorShown = false;
+ 
+     if (!std::exchange(s_errorShown, true))
+@@ -518,6 +544,7 @@ namespace dxvk {
+     
+     // At least return a valid error code
+     return DXGI_ERROR_UNSUPPORTED;
++#endif
+   }
+ 
+ 
+diff --git a/src/dxgi/meson.build b/src/dxgi/meson.build
+index ed235ed..8b4124a 100644
+--- a/src/dxgi/meson.build
++++ b/src/dxgi/meson.build
+@@ -21,6 +21,7 @@ dxgi_link_depends = []
+ dxgi_extra_dep    = []
+ 
+ if platform == 'windows'
++  dxgi_src          += [ 'dxgi_duplication.cpp' ]
+   dxgi_extra_dep    += [ cpp.find_library('version') ]
+ else
+   dxgi_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'dxgi.sym') ]
