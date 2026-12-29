@@ -7,6 +7,17 @@ PREFIX=${LSW_ROOT:-/opt/lsw}		# where the result is installed
 JOBS=${JOBS:-$(nproc)}
 version=$(cat "$top/VERSION")
 
+# The compiler a kernel was built with, as make arguments: LLVM=1 for a kernel
+# built with clang, which refuses the flags of gcc and the other way round.
+# Whatever the caller set (LLVM, CC) wins.
+kernel_cc_args() {	# kernel-release
+	kdir=/lib/modules/$1/build
+	[ -n "$LLVM$CC" ] && return 0
+	[ -f "$kdir/.config" ] || return 0
+	grep -qs '^CONFIG_CC_IS_CLANG=y' "$kdir/.config" && echo LLVM=1
+	return 0
+}
+
 # Everything of one version is in $PREFIX/$version, and $PREFIX/current says
 # which one is in use.  Pointing it is the last step of an install, so that a
 # failure leaves the previous version live.

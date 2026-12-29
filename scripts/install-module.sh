@@ -34,7 +34,8 @@ if command -v dkms >/dev/null; then
 	dkms install "lsw/$version" -k "$kernel"
 else
 	echo "DKMS is not installed: lsw.ko will have to be rebuilt after kernel updates" >&2
-	make -C "$src/kernel" KVER="$kernel" modules_install
+	# the kernel may have been built with clang, which dkms would have noticed
+	make -C "$src/kernel" KVER="$kernel" $(kernel_cc_args "$kernel") modules_install
 	make -C "$src/kernel" KVER="$kernel" clean
 fi
 

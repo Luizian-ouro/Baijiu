@@ -80,9 +80,12 @@ char *format(const char *fmt, ...)
 	return s;
 }
 
-static void make_dirs(const char *path)
+/* mkdir -p, and -1 when the last part cannot be made: a report about the
+ * prefix has to work even where there is no room for it. */
+static int make_dirs(const char *path)
 {
 	char *copy = format("%s", path), *p;
+	int ret = 0;
 
 	for (p = copy + 1; *p; p++) {
 		if (*p != '/')
@@ -91,9 +94,12 @@ static void make_dirs(const char *path)
 		mkdir(copy, 0777);
 		*p = '/';
 	}
-	if (mkdir(copy, 0700) && errno != EEXIST)
-		die("cannot create %s: %s", copy, strerror(errno));
+	if (mkdir(copy, 0700) && errno != EEXIST) {
+		free(copy);
+		return -1;
+	}
 	free(copy);
+	return ret;
 }
 
 /*
@@ -143,7 +149,8 @@ static void ensure_layout(void)
 	char *data = data_home(), *prefixes = format("%s/prefixes", data), *legacy = format("%s/prefix", data);
 	struct stat st;
 
-	make_dirs(data);
+	if (make_dirs(data) && stat(data, &st))
+		return;		/* nothing can be made here; callers cope with that */
 	if (!lstat(prefixes, &st))
 		return;
 	if (stat(prefixes, &st))
@@ -450,7 +457,7 @@ static void make_parent(const char *path)
 		return;
 	}
 	*slash = 0;
-	make_dirs(copy);
+	make_dirs(copy);	/* the file that is opened next says if it did not work */
 	free(copy);
 }
 
@@ -705,7 +712,8 @@ static void setup_environment(void)
 	struct anticheat *ac;
 	char *dir;
 
-	make_dirs(prefix);
+	if (make_dirs(prefix))
+		die("cannot create %s: %s", prefix, strerror(errno));
 	set_wine_env(prefix);
 
 	for (ac = anticheats; ac->name; ac++)
@@ -1379,7 +1387,10 @@ static int create_command(const char *name, const char *winver)
 	}
 	ensure_layout();
 	dir = prefix_dir(name);
-	make_dirs(dir);
+	if (make_dirs(dir)) {
+		fprintf(stderr, "lsw: cannot create %s: %s\n", dir, strerror(errno));
+		return ENVIRONMENT;
+	}
 	set_wine_env(dir);
 	if (run_wineboot()) {
 		fprintf(stderr, "lsw: wineboot -u failed in %s\n", dir);
@@ -1468,7 +1479,10 @@ static int import_command(const char *file, const char *name, const char *winver
 	}
 	ensure_layout();
 	dir = prefix_dir(name);
-	make_dirs(dir);
+	if (make_dirs(dir)) {
+		fprintf(stderr, "lsw: cannot create %s: %s\n", dir, strerror(errno));
+		return ENVIRONMENT;
+	}
 	argv[5] = dir;
 	if (run_tool(argv)) {
 		fprintf(stderr, "lsw: cannot unpack %s\n", file);
