@@ -335,17 +335,36 @@ TEST_F(call, arguments)
 }
 
 /*
- * A reply is the user's memory as well, so max_user_mb limits it too: once the
- * replies that a server has made fill the limit, no bigger buffer is made.  A
- * reply holds at most DATA_MAX bytes, so that many fill the megabyte quickly.
+ * What a user holds in the kernel at one time is what max_user_mb limits.  A
+ * buffer lives from the request that needed it until the call that used it
+ * returns, because lsw_call() shrinks the channel on the way out; so the limit
+ * is filled by calls that are in flight together, not by many calls one after
+ * the other.  The one that does not fit is refused with -ENOMEM.
  */
+struct charged {
+	int fd, client, ret;
+	const uint8_t *data;
+	uint32_t size;
+};
+
+static void *charge_fn(void *arg)
+{
+	struct charged *c = arg;
+	struct message msg = { .op = OP_WAIT, .client = c->client };
+
+	c->ret = call(c->fd, &msg, (void *)c->data, c->size, NULL, 0);
+	return NULL;
+}
+
 TEST_F(call, charge)
 {
 	static const char path[] = "/sys/module/lsw/parameters/max_user_mb";
-	uint8_t *data = malloc(65536), *reply = malloc(65536);
-	int param, fds[24], n = 0, i, ret = 0;
+	uint8_t *data = malloc(DATA_MAX);
+	struct charged c[24];
+	pthread_t threads[24];
 	char old[32] = "", now[32];
 	ssize_t got;
+	int param, i, ok = 0, nomem = 0;
 
 	param = open(path, O_RDWR);
 	ASSERT_LE(0, param);
@@ -357,64 +376,49 @@ TEST_F(call, charge)
 	ASSERT_LT(0, got);
 	ASSERT_EQ(0, strcmp(now, "1\n")) TH_LOG("the limit is %s", now);
 
-	for (i = 0; i < (int)(sizeof(fds) / sizeof(*fds)); i++) {
-		fds[i] = new_channel(self->fd, i + 2);
-		if (fds[i] < 0) {
-			EXPECT_LE(0, fds[i]);
-			break;
-		}
-		n = i + 1;
+	memset(data, 0x5a, DATA_MAX);
+	for (i = 0; i < (int)(sizeof(c) / sizeof(*c)); i++) {
+		c[i].fd = new_channel(self->fd, i + 2);
+		ASSERT_LE(0, c[i].fd);
+		c[i].client = i + 2;
+		c[i].data = data;
+		c[i].size = DATA_MAX;
+		c[i].ret = 0;
 	}
-	/* each reply needs a buffer of its own, and there are more of them than fit */
-	for (i = 0; i < n; i++) {
-		struct message msg = { .op = OP_SUM, .want = DATA_MAX, .client = i + 2 };
 
-		memset(reply, 0xee, DATA_MAX);
-		ret = call(fds[i], &msg, data, 8, reply, DATA_MAX);
-		EXPECT_EQ(0, ret);
-		if (self->srv.denied)
-			break;
-	}
-	/* it is refused when the replies have filled the limit, and not before */
-	EXPECT_EQ(1, self->srv.denied);
-	EXPECT_LE(14, i);
-	EXPECT_LT(i, (int)(sizeof(fds) / sizeof(*fds)));
-	EXPECT_LE((uint64_t)(i + 1) * 65536, (1u << 20) + 65536);
-	/* the header arrives all the same, and the channel that asked for it goes on */
-	EXPECT_EQ(0xee, reply[0]);
-	if (i < n) {
-		struct message msg = { .op = OP_ECHO, .client = i + 2 };
-		uint8_t echo[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, back[8];
+	/* the server takes the first of these and waits there, so the rest are
+	 * queued with their buffers charged: that is what fills the limit */
+	for (i = 0; i < (int)(sizeof(c) / sizeof(*c)); i++)
+		pthread_create(&threads[i], NULL, charge_fn, &c[i]);
+	sleep_ms(500);
+	self->srv.release = 1;
+	for (i = 0; i < (int)(sizeof(c) / sizeof(*c)); i++)
+		pthread_join(threads[i], NULL);
 
-		EXPECT_EQ(0, call(fds[i], &msg, echo, 8, back, 8));
-		EXPECT_EQ(0, memcmp(back, echo, sizeof(echo)));
+	for (i = 0; i < (int)(sizeof(c) / sizeof(*c)); i++) {
+		if (!c[i].ret)
+			ok++;
+		else if (c[i].ret == -ENOMEM)
+			nomem++;
+		else
+			EXPECT_EQ(0, c[i].ret) TH_LOG("call %d returned %d", i, c[i].ret);
 	}
-	/* a whole one is refused as well, and the channel of the request is not broken */
-	{
-		struct message msg = { .op = OP_SUM, .want = DATA_MAX, .client = 1 };
+	/* a megabyte is about fifteen of them, and the rest are refused */
+	EXPECT_LE(10, ok);
+	EXPECT_LT(ok, (int)(sizeof(c) / sizeof(*c)));
+	EXPECT_LE(1, nomem);
+	EXPECT_EQ((int)(sizeof(c) / sizeof(*c)), ok + nomem);
+	/* nothing was accepted that would take the user past the limit, give or
+	 * take the one charge that can slip in while another is being counted */
+	EXPECT_LE((uint64_t)ok * (LSW_CALL_HEADER + DATA_MAX), (1u << 20) + LSW_CALL_HEADER + DATA_MAX);
+	/* the refusals were on the way in, so no reply ever lacked room */
+	EXPECT_EQ(0, self->srv.denied);
 
-		EXPECT_EQ(0, call(self->fd, &msg, data, 8, reply, DATA_MAX));
-		EXPECT_EQ(2, self->srv.denied);
-	}
-	/* with the limit back, the same reply goes through */
-	EXPECT_LT(0, pwrite(param, old, strlen(old), 0));
-	memset(reply, 0xee, DATA_MAX);
-	{
-		struct message msg = { .op = OP_SUM, .want = DATA_MAX, .client = 1 };
-		uint32_t k;
-
-		EXPECT_EQ(0, call(self->fd, &msg, data, 8, reply, DATA_MAX));
-		for (k = 0; k < DATA_MAX; k++)
-			if (reply[k] != pattern(msg.value, k))
-				break;
-		EXPECT_EQ(DATA_MAX, k);
-	}
-	EXPECT_EQ(2, self->srv.denied);
-	for (i = 0; i < n; i++)
-		close(fds[i]);
+	ASSERT_LT(0, pwrite(param, old, strlen(old), 0));
 	close(param);
+	for (i = 0; i < (int)(sizeof(c) / sizeof(*c)); i++)
+		close(c[i].fd);
 	free(data);
-	free(reply);
 }
 
 TEST_F(call, timeout)
