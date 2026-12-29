@@ -1,0 +1,2610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 07:32:16 +0000
+Subject: [PATCH] diskfs.sys: Support streams, links, ids and extended
+ attributes on NTFS.
+
+Files and directories can have named streams, which are opened as file:name,
+listed, renamed and deleted. Files are opened by their number or object id, all
+links of a file can be listed, and programs get and set object ids and extended
+attributes. FSCTL_GET_NTFS_VOLUME_DATA tells where things are on the volume.
+---
+ dlls/diskfs.sys/diskfs.h |   26 +-
+ dlls/diskfs.sys/main.c   | 1011 +++++++++++++++++++++++++++++++++-----
+ dlls/diskfs.sys/ntfs.c   |  745 +++++++++++++++++++++++++---
+ 3 files changed, 1580 insertions(+), 202 deletions(-)
+
+diff --git a/dlls/diskfs.sys/diskfs.h b/dlls/diskfs.sys/diskfs.h
+index 451619ef..dd7be0d1 100644
+--- a/dlls/diskfs.sys/diskfs.h
++++ b/dlls/diskfs.sys/diskfs.h
+@@ -45,6 +45,7 @@ struct file_info
+     ULONG     attributes;
+     ULONG     reparse_tag;
+     ULONG     links;
++    ULONG     ea_size;
+     LONGLONG  creation_time;
+     LONGLONG  access_time;
+     LONGLONG  write_time;
+@@ -59,7 +60,7 @@ struct file_info
+     WCHAR     short_name[12];
+ };
+ 
+-/* a file or directory that somebody uses */
++/* a file or directory that somebody uses, or data of one that has a name (a stream) */
+ struct node
+ {
+     FSRTL_ADVANCED_FCB_HEADER header;    /* must be first */
+@@ -69,7 +70,7 @@ struct node
+     struct volume            *volume;
+     struct node              *parent;
+     LONG                      refs;      /* files, nodes inside and temporary ones */
+-    LONG                      handles;
++    LONG                      handles;   /* also those of streams */
+     LONG                      name_handles; /* those that use this name */
+     SHARE_ACCESS              share;
+     FILE_LOCK                 locks;
+@@ -77,6 +78,8 @@ struct node
+     ERESOURCE                 paging_resource;
+     struct file_info          info;
+     BOOL                      is_volume; /* stands for the volume itself */
++    BOOL                      is_stream; /* the parent is the file, and info has only the name and the sizes */
++    struct list               streams;   /* those of the file that are used */
+     BOOL                      delete_pending;  /* the name */
+     BOOL                      name_removed;
+     struct list               links;     /* other names that are used */
+@@ -112,6 +115,7 @@ struct open_file
+     BOOL           append_only;
+     BOOL           scanned;              /* a search in the directory has begun */
+     ULONGLONG      dir_pos;
++    ULONG          ea_index;             /* of the next extended attribute */
+     UNICODE_STRING pattern;
+     BOOL           match_all;
+ };
+@@ -149,6 +153,22 @@ struct fs_ops
+     /* only for file systems with FILE_SUPPORTS_REPARSE_POINTS; the size is 0 to remove it */
+     NTSTATUS   (*get_reparse)( struct node *node, void *data, ULONG *size );
+     NTSTATUS   (*set_reparse)( struct node *node, const void *data, ULONG size );
++    /* only for file systems with FILE_NAMED_STREAMS; the one without a name belongs to them, too */
++    NTSTATUS   (*find_stream)( struct node *node, const UNICODE_STRING *name, struct file_info *info );
++    NTSTATUS   (*next_stream)( struct node *node, ULONG *pos, struct file_info *info );
++    NTSTATUS   (*create_stream)( struct node *node, const UNICODE_STRING *name, struct file_info *info );
++    NTSTATUS   (*remove_stream)( struct node *stream );
++    NTSTATUS   (*rename_stream)( struct node *stream, const UNICODE_STRING *name );
++    /* only for file systems with FILE_SUPPORTS_OPEN_BY_FILE_ID: the names of a file, STATUS_NO_MORE_FILES at the end */
++    NTSTATUS   (*next_link)( struct volume *volume, ULONGLONG id, ULONG *pos, ULONGLONG *parent, struct file_info *info );
++    /* only for file systems with FILE_SUPPORTS_OBJECT_IDS */
++    NTSTATUS   (*find_object)( struct volume *volume, const BYTE *object_id, ULONGLONG *id );
++    NTSTATUS   (*get_volume_id)( struct volume *volume, FILE_OBJECTID_BUFFER *id );
++    /* only for file systems with FILE_SUPPORTS_EXTENDED_ATTRIBUTES: all of them as a list */
++    NTSTATUS   (*get_eas)( struct node *node, void **data, ULONG *size );
++    NTSTATUS   (*set_eas)( struct node *node, const void *data, ULONG size );
++    /* other requests; the volume is locked exclusively */
++    NTSTATUS   (*control)( struct node *node, ULONG code, const void *in, ULONG in_size, void *out, ULONG *out_size );
+ };
+ 
+ struct cache_block
+@@ -186,7 +206,7 @@ struct volume
+     ULONG                cluster_size;
+     ULONGLONG            total_clusters;
+     ULONGLONG            free_clusters;
+-    ULONG                serial;
++    ULONGLONG            serial;    /* programs often see only 32 bits of it */
+     LONGLONG             creation_time;
+     WCHAR                label[33];
+     struct list          nodes;
+diff --git a/dlls/diskfs.sys/main.c b/dlls/diskfs.sys/main.c
+index 9c6a64a3..a68b3e09 100644
+--- a/dlls/diskfs.sys/main.c
++++ b/dlls/diskfs.sys/main.c
+@@ -107,6 +107,7 @@ static struct node *alloc_node( struct volume *volume )
+     node->header.FastMutex      = &node->header_mutex;
+     InitializeListHead( &node->header.FilterContexts );
+     list_init( &node->links );
++    list_init( &node->streams );
+     node->volume = volume;
+     node->refs = 1;
+     return node;
+@@ -114,7 +115,7 @@ static struct node *alloc_node( struct volume *volume )
+ 
+ static void free_node( struct node *node )
+ {
+-    if (node->volume->ops && !node->is_volume) node->volume->ops->close( node );
++    if (node->volume->ops && !node->is_volume && !node->is_stream) node->volume->ops->close( node );
+     FsRtlTeardownPerStreamContexts( &node->header );
+     FsRtlUninitializeFileLock( &node->locks );
+     ExDeleteResourceLite( &node->paging_resource );
+@@ -142,6 +143,11 @@ static void release_node( struct node *node )
+     }
+ }
+ 
++static inline struct node *get_file( struct node *node )
++{
++    return node->is_stream ? node->parent : node;
++}
++
+ static struct node *find_node( struct volume *volume, ULONGLONG id )
+ {
+     struct node *node;
+@@ -177,6 +183,29 @@ static NTSTATUS get_node( struct node *parent, const struct file_info *info, str
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS get_stream( struct node *file, const struct file_info *info, struct node **ret )
++{
++    struct node *node;
++
++    LIST_FOR_EACH_ENTRY( node, &file->streams, struct node, entry )
++    {
++        if (node->deleted || node->info.name_len != info->name_len ||
++            memcmp( node->info.name, info->name, info->name_len * sizeof(WCHAR) )) continue;
++        *ret = grab_node( node );
++        return STATUS_SUCCESS;
++    }
++    if (!(node = alloc_node( file->volume ))) return STATUS_INSUFFICIENT_RESOURCES;
++    node->info = *info;
++    node->info.id = file->info.id;
++    node->is_stream = TRUE;
++    node->parent = grab_node( file );
++    node->priv = file->priv;
++    set_header_sizes( node );
++    list_add_head( &file->streams, &node->entry );
++    *ret = node;
++    return STATUS_SUCCESS;
++}
++
+ /* All that belongs to a name is exchanged with that of the node, so everything else can use that one.
+  * This must be done again before the volume is unlocked. */
+ static void swap_name( struct node *node, struct link *link )
+@@ -249,6 +278,11 @@ static void release_link( struct link *link )
+ 
+ static BOOL is_delete_pending( const struct node *node, const struct link *link )
+ {
++    if (node->is_stream)
++    {
++        if (node->delete_pending) return TRUE;
++        node = node->parent;
++    }
+     return link ? link->delete_pending : node->delete_pending;
+ }
+ 
+@@ -256,10 +290,15 @@ static BOOL is_delete_pending( const struct node *node, const struct link *link
+ static NTSTATUS delete_name( struct node *node )
+ {
+     NTSTATUS status = node->volume->ops->remove( node );
++    struct node *stream;
+ 
+     if (status) return status;
+     node->name_removed = TRUE;
+-    if (!(node->volume->ops->attributes & FILE_SUPPORTS_HARD_LINKS) || !node->info.links) node->deleted = TRUE;
++    if (!(node->volume->ops->attributes & FILE_SUPPORTS_HARD_LINKS) || !node->info.links)
++    {
++        node->deleted = TRUE;
++        LIST_FOR_EACH_ENTRY( stream, &node->streams, struct node, entry ) stream->deleted = TRUE;
++    }
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -276,6 +315,7 @@ static void refresh_info( struct volume *volume, struct file_info *info )
+     info->access_time   = node->info.access_time;
+     info->write_time    = node->info.write_time;
+     info->change_time   = node->info.change_time;
++    info->ea_size       = node->info.ea_size;
+ }
+ 
+ static NTSTATUS find_entry( struct node *dir, const UNICODE_STRING *name, struct file_info *info )
+@@ -302,6 +342,15 @@ static ULONG get_node_path( const struct node *node, const struct link *link, WC
+     ULONG len, pos, count, name_len = link ? link->name_len : node->info.name_len;
+ 
+     if (node->is_volume) return 0;
++    if (node->is_stream)
++    {
++        pos = get_node_path( node->parent, link, buffer, size );
++        if (pos + sizeof(WCHAR) <= size) buffer[pos / sizeof(WCHAR)] = ':';
++        pos += sizeof(WCHAR);
++        count = node->info.name_len * sizeof(WCHAR);
++        if (pos < size) memcpy( (char *)buffer + pos, node->info.name, min( count, size - pos ));
++        return pos + count;
++    }
+     if (!parent)
+     {
+         if (size >= sizeof(WCHAR)) buffer[0] = '\\';
+@@ -327,11 +376,21 @@ static ULONG get_node_path( const struct node *node, const struct link *link, WC
+ static void notify( struct node *node, ULONG filter, ULONG action )
+ {
+     struct volume *volume = node->volume;
++    UNICODE_STRING name, stream = {0};
+     struct link *link = NULL;
+-    UNICODE_STRING name;
+     ULONG len;
+ 
+     if (IsListEmpty( &volume->notify_list )) return;
++    if (node->is_stream)
++    {
++        stream.Buffer = node->info.name;
++        stream.Length = stream.MaximumLength = node->info.name_len * sizeof(WCHAR);
++        if (action == FILE_ACTION_MODIFIED) action = FILE_ACTION_MODIFIED_STREAM;
++        if (filter & FILE_NOTIFY_CHANGE_SIZE) filter |= FILE_NOTIFY_CHANGE_STREAM_SIZE;
++        if (filter & FILE_NOTIFY_CHANGE_LAST_WRITE) filter |= FILE_NOTIFY_CHANGE_STREAM_WRITE;
++        filter &= FILE_NOTIFY_CHANGE_STREAM_NAME | FILE_NOTIFY_CHANGE_STREAM_SIZE | FILE_NOTIFY_CHANGE_STREAM_WRITE;
++        node = node->parent;
++    }
+     if (action == FILE_ACTION_MODIFIED && node->name_removed && !list_empty( &node->links ))
+         link = LIST_ENTRY( list_head( &node->links ), struct link, entry );
+     len = get_node_path( node, link, NULL, 0 );
+@@ -339,7 +398,8 @@ static void notify( struct node *node, ULONG filter, ULONG action )
+     get_node_path( node, link, name.Buffer, len );
+     name.Length = name.MaximumLength = len;
+     FsRtlNotifyFullReportChange( volume->notify_sync, &volume->notify_list, (STRING *)&name,
+-                                 len - (link ? link->name_len : node->info.name_len) * sizeof(WCHAR), NULL, NULL, filter, action, NULL );
++                                 len - (link ? link->name_len : node->info.name_len) * sizeof(WCHAR), (STRING *)&stream, NULL,
++                                 filter, action, NULL );
+     mem_free( name.Buffer );
+ }
+ 
+@@ -510,8 +570,8 @@ static NTSTATUS mount_volume( DEVICE_OBJECT *fs_device, IRP *irp )
+     ExReleaseResourceLite( &volumes_lock );
+     FsRtlExitFileSystem();
+ 
+-    TRACE( "%s on %p: volume %p label %s serial %08lx\n", debugstr_w( volume->name ), target, volume,
+-           debugstr_w( volume->label ), volume->serial );
++    TRACE( "%s on %p: volume %p label %s serial %s\n", debugstr_w( volume->name ), target, volume,
++           debugstr_w( volume->label ), wine_dbgstr_longlong( volume->serial ));
+     return STATUS_SUCCESS;
+ 
+ failed:
+@@ -524,6 +584,123 @@ failed:
+     return status;
+ }
+ 
++/***********************************************************************
++ *           extended attributes
++ */
++
++struct ea_list
++{
++    char                     *data;
++    ULONG                     size;
++    ULONG                     max;
++    FILE_FULL_EA_INFORMATION *last;
++};
++
++static inline const FILE_FULL_EA_INFORMATION *next_ea( const FILE_FULL_EA_INFORMATION *ea )
++{
++    return ea->NextEntryOffset ? (const FILE_FULL_EA_INFORMATION *)((const char *)ea + ea->NextEntryOffset) : NULL;
++}
++
++static BOOL is_ea_name_valid( const char *name, ULONG len )
++{
++    ULONG i;
++
++    if (!len || len > 254) return FALSE;
++    for (i = 0; i < len; i++) if ((BYTE)name[i] < 0x20 || strchr( "\\/:*?\"<>|,+=[];", name[i] )) return FALSE;
++    return TRUE;
++}
++
++/* without the value if there is no ea */
++static BOOL append_ea( struct ea_list *list, const char *name, ULONG name_len, const FILE_FULL_EA_INFORMATION *ea )
++{
++    ULONG i, pos = (list->size + 3) & ~3, value_len = ea ? ea->EaValueLength : 0;
++    ULONG size = offsetof( FILE_FULL_EA_INFORMATION, EaName ) + name_len + 1 + value_len;
++    FILE_FULL_EA_INFORMATION *out = (FILE_FULL_EA_INFORMATION *)(list->data + pos);
++
++    if (pos > list->max || size > list->max - pos) return FALSE;
++    memset( list->data + list->size, 0, pos - list->size );
++    out->NextEntryOffset = 0;
++    out->Flags = ea ? ea->Flags : 0;
++    out->EaNameLength = name_len;
++    out->EaValueLength = value_len;
++    for (i = 0; i < name_len; i++) out->EaName[i] = name[i] >= 'a' && name[i] <= 'z' ? name[i] - 'a' + 'A' : name[i];
++    out->EaName[name_len] = 0;
++    if (value_len) memcpy( out->EaName + name_len + 1, ea->EaName + ea->EaNameLength + 1, value_len );
++    if (list->last) list->last->NextEntryOffset = (char *)out - (char *)list->last;
++    list->last = out;
++    list->size = pos + size;
++    return TRUE;
++}
++
++static const FILE_FULL_EA_INFORMATION *find_ea( const FILE_FULL_EA_INFORMATION *ea, const char *name, ULONG len )
++{
++    for ( ; ea; ea = next_ea( ea ))
++        if (ea->EaNameLength == len && !_strnicmp( ea->EaName, name, len )) return ea;
++    return NULL;
++}
++
++static NTSTATUS check_eas( const FILE_FULL_EA_INFORMATION *ea )
++{
++    for ( ; ea; ea = next_ea( ea ))
++        if ((ea->Flags & ~FILE_NEED_EA) || !is_ea_name_valid( ea->EaName, ea->EaNameLength )) return STATUS_INVALID_EA_NAME;
++    return STATUS_SUCCESS;
++}
++
++/* the old ones stay, unless there is a new one or an empty one with the same name */
++static NTSTATUS change_eas( struct node *node, const FILE_FULL_EA_INFORMATION *eas, ULONG size, BOOL keep )
++{
++    struct volume *volume = node->volume;
++    const FILE_FULL_EA_INFORMATION *ea;
++    struct ea_list list = {0};
++    ULONG old_size = 0;
++    void *old = NULL;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if (keep && (status = volume->ops->get_eas( node, &old, &old_size ))) return status;
++    list.max = ((old_size + 3) & ~3) + ((size + 3) & ~3);
++    if (!(list.data = mem_alloc( list.max )))
++    {
++        mem_free( old );
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    for (ea = old; ea; ea = next_ea( ea ))
++        if (!find_ea( eas, ea->EaName, ea->EaNameLength )) append_ea( &list, ea->EaName, ea->EaNameLength, ea );
++    for (ea = eas; ea; ea = next_ea( ea ))
++    {
++        const FILE_FULL_EA_INFORMATION *next = next_ea( ea );
++
++        /* the last one with a name counts */
++        if (!ea->EaValueLength || (next && find_ea( next, ea->EaName, ea->EaNameLength ))) continue;
++        append_ea( &list, ea->EaName, ea->EaNameLength, ea );
++    }
++    if (list.last)
++    {
++        list.size = (list.size + 3) & ~3;
++        list.last->NextEntryOffset = list.data + list.size - (char *)list.last;
++    }
++    if ((list.size || node->info.ea_size) && !(status = volume->ops->set_eas( node, list.data, list.size )))
++    {
++        node->info.change_time = get_time();
++        if (!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) node->info.attributes |= FILE_ATTRIBUTE_ARCHIVE;
++        node->dirty = TRUE;
++    }
++    mem_free( list.data );
++    mem_free( old );
++    return status;
++}
++
++static BOOL needs_eas( struct node *node )
++{
++    const FILE_FULL_EA_INFORMATION *ea = NULL;
++    void *data;
++    ULONG size;
++
++    if (!node->info.ea_size || node->volume->ops->get_eas( node, &data, &size )) return FALSE;
++    for (ea = data; ea; ea = next_ea( ea )) if (ea->Flags & FILE_NEED_EA) break;
++    mem_free( data );
++    return ea != NULL;
++}
++
+ /***********************************************************************
+  *           IRP_MJ_CREATE
+  */
+@@ -538,7 +715,47 @@ static NTSTATUS check_name( const UNICODE_STRING *name )
+     return STATUS_SUCCESS;
+ }
+ 
+-/* Find the directory that a path leads to, and what its last part is.  Returns with a reference to the directory. */
++/* what a name means in detail; it can be file:stream:type */
++struct stream_name
++{
++    UNICODE_STRING name;                 /* empty if it is the contents of the file */
++    BOOL           is_data;
++    BOOL           is_index;             /* what makes up a directory */
++};
++
++/* only the name of the file is left */
++static NTSTATUS split_name( const struct volume *volume, UNICODE_STRING *name, struct stream_name *stream )
++{
++    static const WCHAR data[] = L"$DATA", index[] = L"$INDEX_ALLOCATION", index_name[] = L"$I30";
++    ULONG i, len = name->Length / sizeof(WCHAR), type_len;
++    const WCHAR *ptr;
++
++    memset( stream, 0, sizeof(*stream) );
++    if (!(volume->ops->attributes & FILE_NAMED_STREAMS)) return STATUS_SUCCESS;
++    for (i = 0; i < len && name->Buffer[i] != ':'; i++) ;
++    if (i == len) return STATUS_SUCCESS;
++    if (name->Buffer[len - 1] == ':') return STATUS_OBJECT_NAME_INVALID;
++    name->Length = name->MaximumLength = i * sizeof(WCHAR);
++
++    ptr = name->Buffer + i + 1;
++    len -= i + 1;
++    for (i = 0; i < len && ptr[i] != ':'; i++) if (!ptr[i] || ptr[i] == '/') return STATUS_OBJECT_NAME_INVALID;
++    if (i > 255) return STATUS_OBJECT_NAME_INVALID;
++    stream->name.Buffer = (WCHAR *)ptr;
++    stream->name.Length = stream->name.MaximumLength = i * sizeof(WCHAR);
++    stream->is_data = TRUE;
++    if (i == len) return STATUS_SUCCESS;
++
++    type_len = len - i - 1;
++    if (names_equal( ptr + i + 1, type_len, data, ARRAY_SIZE(data) - 1 )) return STATUS_SUCCESS;
++    if (!names_equal( ptr + i + 1, type_len, index, ARRAY_SIZE(index) - 1 )) return STATUS_OBJECT_NAME_INVALID;
++    if (i && !names_equal( ptr, i, index_name, ARRAY_SIZE(index_name) - 1 )) return STATUS_INVALID_PARAMETER;
++    stream->name.Length = 0;
++    stream->is_data = FALSE;
++    stream->is_index = TRUE;
++    return STATUS_SUCCESS;
++}
++
+ /* Somebody else has to find out what is meant: the system for links and mount points, or a filter.
+  * rest is what comes behind it. */
+ static NTSTATUS return_reparse_point( IRP *irp, struct node *node, ULONG rest )
+@@ -562,11 +779,13 @@ static NTSTATUS return_reparse_point( IRP *irp, struct node *node, ULONG rest )
+     return STATUS_REPARSE;
+ }
+ 
++/* Find the directory that a path leads to, and what its last part is.  Returns with a reference to the directory. */
+ static NTSTATUS walk_path( IRP *irp, struct node *start, const UNICODE_STRING *path, struct node **ret, UNICODE_STRING *last,
+                            BOOL *is_dir )
+ {
+     const WCHAR *ptr = path->Buffer, *end = path->Buffer + path->Length / sizeof(WCHAR), *next;
+     struct node *dir = grab_node( start ), *node;
++    struct stream_name stream;
+     struct file_info *info;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+@@ -588,7 +807,12 @@ static NTSTATUS walk_path( IRP *irp, struct node *start, const UNICODE_STRING *p
+         last->Buffer = (WCHAR *)ptr;
+         last->Length = last->MaximumLength = (next - ptr) * sizeof(WCHAR);
+         if (next == end) break;
+-        if ((status = check_name( last ))) break;
++        if ((status = split_name( start->volume, last, &stream )) || (status = check_name( last ))) break;
++        if (stream.is_data)
++        {
++            status = STATUS_OBJECT_NAME_INVALID;
++            break;
++        }
+         if ((status = find_entry( dir, last, info )))
+         {
+             if (status == STATUS_OBJECT_NAME_NOT_FOUND) status = STATUS_OBJECT_PATH_NOT_FOUND;
+@@ -646,6 +870,171 @@ static NTSTATUS write_protected( const struct volume *volume )
+     return volume->target->DeviceType == FILE_DEVICE_CD_ROM ? STATUS_ACCESS_DENIED : STATUS_MEDIA_WRITE_PROTECTED;
+ }
+ 
++/* get a directory by its number, and those that lead to it */
++static NTSTATUS get_directory( struct volume *volume, ULONGLONG id, struct node **ret )
++{
++    static const ULONG max_depth = 0x1000;
++    struct node *node, *dir = NULL;
++    ULONGLONG *ids, parent;
++    struct file_info *info;
++    NTSTATUS status = STATUS_SUCCESS;
++    ULONG pos, count = 0;
++
++    if (!(ids = mem_alloc( sizeof(*info) + max_depth * sizeof(*ids) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    info = (struct file_info *)(ids + max_depth);
++    while (!(node = find_node( volume, id )))
++    {
++        if (count == max_depth) status = STATUS_NAME_TOO_LONG;
++        else status = volume->ops->next_link( volume, id, (pos = 0, &pos), &parent, info );
++        if (status) goto done;
++        ids[count++] = id;
++        id = parent;
++    }
++    dir = grab_node( node );
++    while (count && !status)
++    {
++        if ((status = volume->ops->next_link( volume, ids[--count], (pos = 0, &pos), &parent, info ))) break;
++        if ((status = get_node( dir, info, &node ))) break;
++        release_node( dir );
++        dir = node;
++        if (!(dir->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) status = STATUS_FILE_CORRUPT_ERROR;
++    }
++
++done:
++    if (!status) *ret = dir;
++    else if (dir) release_node( dir );
++    mem_free( ids );
++    return status;
++}
++
++/* find a file by its number, or by the id that it has got from a program */
++static NTSTATUS find_by_id( struct volume *volume, const UNICODE_STRING *name, struct file_info *info, struct node **node,
++                            struct link **link )
++{
++    ULONGLONG id[2] = {0}, parent;
++    struct node *dir;
++    NTSTATUS status;
++    ULONG pos = 0;
++
++    if (!volume->ops->next_link) return STATUS_NOT_IMPLEMENTED;
++    if (name->Length != sizeof(id[0]) && name->Length != sizeof(id)) return STATUS_INVALID_PARAMETER;
++    memcpy( id, name->Buffer, name->Length );
++    if (id[1])
++    {
++        if (!volume->ops->find_object) return STATUS_INVALID_PARAMETER;
++        if ((status = volume->ops->find_object( volume, (const BYTE *)id, &id[0] ))) return status;
++    }
++    if (!(*node = find_node( volume, id[0] )) || (*node)->name_removed)
++    {
++        if ((status = volume->ops->next_link( volume, id[0], &pos, &parent, info )))
++            return status == STATUS_NO_MORE_FILES ? STATUS_FILE_CORRUPT_ERROR : status;
++        /* the number may come without the one that says how often it was used */
++        if ((*node = find_node( volume, info->id )) && !(*node)->name_removed)
++        {
++            grab_node( *node );
++            return STATUS_SUCCESS;
++        }
++        *node = NULL;
++        if ((status = get_directory( volume, parent, &dir ))) return status;
++        if (!(status = get_node( dir, info, node )) && (status = get_link( *node, dir, info, link )))
++        {
++            release_node( *node );
++            *node = NULL;
++        }
++        release_node( dir );
++        return status;
++    }
++    grab_node( *node );
++    return STATUS_SUCCESS;
++}
++
++/* the volume itself, as programs use it that check or format it */
++static NTSTATUS open_volume( struct volume *volume, FILE_OBJECT *file, ACCESS_STATE *state, ACCESS_MASK access, ULONG options,
++                             ULONG disposition, USHORT share )
++{
++    struct node *node = volume->self;
++    struct open_file *open;
++    NTSTATUS status;
++
++    if (options & FILE_DIRECTORY_FILE) return STATUS_NOT_A_DIRECTORY;
++    if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) return STATUS_ACCESS_DENIED;
++    if (node->handles && (status = IoCheckShareAccess( access, share, file, &node->share, FALSE ))) return status;
++    if (!(open = alloc_open_file( node, NULL, file ))) return STATUS_INSUFFICIENT_RESOURCES;
++    open->access = access;
++    node->name_handles++;
++    if (node->handles++) IoUpdateShareAccess( file, &node->share );
++    else IoSetShareAccess( access, share, file, &node->share );
++    volume->file_count++;
++    volume->handle_count++;
++    file->Flags |= FO_NO_INTERMEDIATE_BUFFERING;
++    grant_access( state, access );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS check_share_access( struct node *node, ACCESS_MASK access, USHORT share, FILE_OBJECT *file )
++{
++    static const ACCESS_MASK data_access = FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE | DELETE;
++    struct node *stream;
++    NTSTATUS status;
++
++    if ((status = IoCheckShareAccess( access, share, file, &node->share, FALSE ))) return status;
++
++    /* who deletes a file deletes its streams, too */
++    if (node->is_stream)
++    {
++        if ((access & data_access) && !(share & FILE_SHARE_DELETE) && node->parent->share.Deleters) return STATUS_SHARING_VIOLATION;
++    }
++    else if (access & DELETE)
++    {
++        LIST_FOR_EACH_ENTRY( stream, &node->streams, struct node, entry )
++            if (stream->share.SharedDelete < stream->share.OpenCount) return STATUS_SHARING_VIOLATION;
++    }
++    return STATUS_SUCCESS;
++}
++
++/* The program gets a new stream instead of the file, which may be new, too. */
++static NTSTATUS create_stream( struct node **node, const UNICODE_STRING *name, BOOL new_file, struct file_info *info )
++{
++    struct node *file = *node;
++    NTSTATUS status;
++
++    if (!(status = file->volume->ops->create_stream( file, name, info )) && !(status = get_stream( file, info, node )))
++    {
++        file->info.change_time = get_time();
++        if (!(file->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) file->info.attributes |= FILE_ATTRIBUTE_ARCHIVE;
++        file->dirty = TRUE;
++        release_node( file );
++        return STATUS_SUCCESS;
++    }
++    if (new_file) delete_name( file );
++    return status;
++}
++
++/* a file with new contents doesn't keep the old streams */
++static NTSTATUS remove_streams( struct node *file, struct file_info *info )
++{
++    const struct fs_ops *ops = file->volume->ops;
++    NTSTATUS status = STATUS_SUCCESS;
++    struct node *stream;
++    ULONG pos = 0;
++
++    if (!ops->next_stream) return STATUS_SUCCESS;
++    while (!status && !(status = ops->next_stream( file, &pos, info )))
++    {
++        if (!info->name_len) continue;
++        if ((status = get_stream( file, info, &stream ))) break;
++        if (stream->handles) stream->delete_pending = TRUE;
++        else if (!(status = ops->remove_stream( stream )))
++        {
++            stream->deleted = TRUE;
++            pos--;
++            notify( stream, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM );
++        }
++        release_node( stream );
++    }
++    return status == STATUS_NO_MORE_FILES ? STATUS_SUCCESS : status;
++}
++
+ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+ {
+     static const ACCESS_MASK write_access = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD |
+@@ -657,13 +1046,17 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+     ULONG options = stack->Parameters.Create.Options & 0xffffff, disposition = stack->Parameters.Create.Options >> 24;
+     ULONG attributes = stack->Parameters.Create.FileAttributes & 0x31a7;  /* what can be stored */
+     USHORT share = stack->Parameters.Create.ShareAccess;
++    BOOL overwrite = disposition != FILE_OPEN && disposition != FILE_OPEN_IF && disposition != FILE_CREATE;
++    BOOL is_dir = FALSE, exists = FALSE, target_dir = !!(stack->Flags & SL_OPEN_TARGET_DIRECTORY), new_stream = FALSE;
++    BOOL writable = volume->ops->write && !volume->read_only, new_file = FALSE;
+     struct open_file *related_open = related ? related->FsContext2 : NULL, *open;
+     struct node *node = NULL, *dir = NULL, *start = volume->root;
+-    struct link *link = NULL;
+-    BOOL is_dir = FALSE, exists = FALSE, writable = volume->ops->write && !volume->read_only;
+-    UNICODE_STRING path = file->FileName, name;
++    UNICODE_STRING path = file->FileName, name = {0};
++    struct link *link = NULL, *start_link = NULL;
++    struct stream_name stream = {{0}};
++    const FILE_FULL_EA_INFORMATION *eas = NULL;
+     struct file_info *info = NULL;
+-    ULONG action = FILE_OPENED;
++    ULONG action = FILE_OPENED, ea_error;
+     LARGE_INTEGER zero = {{0}};
+     NTSTATUS status;
+ 
+@@ -681,49 +1074,50 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+         if (!writable) access &= ~write_access;
+     }
+ 
+-    /* the volume itself, as programs use it that check or format it */
+     if (!path.Length && (!related || !related_open || related_open->node->is_volume))
+     {
+-        if (options & FILE_DIRECTORY_FILE) return STATUS_NOT_A_DIRECTORY;
+-        if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) return STATUS_ACCESS_DENIED;
+-        node = volume->self;
+-        if (node->handles && (status = IoCheckShareAccess( access, share, file, &node->share, FALSE ))) return status;
+-        if (!(open = alloc_open_file( node, NULL, file ))) return STATUS_INSUFFICIENT_RESOURCES;
+-        open->access = access;
+-        node->name_handles++;
+-        if (node->handles++) IoUpdateShareAccess( file, &node->share );
+-        else IoSetShareAccess( access, share, file, &node->share );
+-        volume->file_count++;
+-        volume->handle_count++;
+-        file->Flags |= FO_NO_INTERMEDIATE_BUFFERING;
+-        grant_access( state, access );
++        if ((status = open_volume( volume, file, state, access, options, disposition, share ))) return status;
+         irp->IoStatus.Information = FILE_OPENED;
+         return STATUS_SUCCESS;
+     }
+ 
+     if (volume->ops == &raw_ops) return STATUS_UNRECOGNIZED_VOLUME;
+-    if (options & FILE_OPEN_BY_FILE_ID) return STATUS_NOT_IMPLEMENTED;
+-    if (related && path.Length && path.Buffer[0] != '\\')
++    if (related && !(options & FILE_OPEN_BY_FILE_ID) && (!path.Length || path.Buffer[0] != '\\'))
+     {
+-        if (!related_open || !(related_open->node->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) return STATUS_OBJECT_PATH_NOT_FOUND;
+-        start = related_open->node;
++        if (!related_open) return STATUS_OBJECT_PATH_NOT_FOUND;
++        if (!path.Length) start = related_open->node;
++        else if (path.Buffer[0] == ':') start = get_file( related_open->node );
++        else if (related_open->node->info.attributes & FILE_ATTRIBUTE_DIRECTORY) start = related_open->node;
++        else return STATUS_OBJECT_PATH_NOT_FOUND;
++        start_link = related_open->link;
+     }
+-    else if (related && !path.Length) start = related_open->node;
+ 
++    if (volume->ops->set_eas && stack->Parameters.Create.EaLength && disposition != FILE_OPEN &&
++        (eas = irp->AssociatedIrp.SystemBuffer) &&
++        ((status = IoCheckEaBufferValidity( irp->AssociatedIrp.SystemBuffer, stack->Parameters.Create.EaLength, &ea_error )) ||
++         (status = check_eas( eas )))) return status;
+     if (!(info = mem_alloc( sizeof(*info) ))) return STATUS_INSUFFICIENT_RESOURCES;
+ 
+-    if (is_delete_pending( start, start != volume->root ? related_open->link : NULL )) status = STATUS_DELETE_PENDING;
+-    else if (path.Length) status = walk_path( irp, start, &path, &dir, &name, &is_dir );
+-    else  /* open the same file again */
++    if (options & FILE_OPEN_BY_FILE_ID)
++    {
++        if (target_dir || (disposition != FILE_OPEN && !overwrite)) status = STATUS_INVALID_PARAMETER;
++        else status = find_by_id( volume, &path, info, &node, &link );
++        exists = TRUE;
++    }
++    else if (is_delete_pending( start, start_link )) status = STATUS_DELETE_PENDING;
++    else if (path.Length && (start == volume->root || path.Buffer[0] != ':'))
++        status = walk_path( irp, start, &path, &dir, &name, &is_dir );
++    else  /* open the same file again, or a stream of it */
+     {
+         node = grab_node( start );
+-        if ((link = related_open->link)) link->refs++;
++        if ((link = start_link)) link->refs++;
+         exists = TRUE;
+-        status = STATUS_SUCCESS;
++        name = path;
++        status = split_name( volume, &name, &stream );
+     }
+     if (status) goto done;
+ 
+-    if (stack->Flags & SL_OPEN_TARGET_DIRECTORY)
++    if (target_dir)
+     {
+         if (!dir || !name.Length)
+         {
+@@ -739,8 +1133,14 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+     }
+     else if (dir)
+     {
++        if ((status = split_name( volume, &name, &stream ))) goto done;
+         if (!name.Length)
+         {
++            if (stream.is_data && dir != volume->root)
++            {
++                status = STATUS_OBJECT_NAME_INVALID;
++                goto done;
++            }
+             node = grab_node( dir );
+             exists = TRUE;
+         }
+@@ -754,85 +1154,131 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+         else if (status != STATUS_OBJECT_NAME_NOT_FOUND) goto done;
+     }
+ 
+-    if (exists && dir && name.Length && !(stack->Flags & SL_OPEN_TARGET_DIRECTORY) && !(options & FILE_OPEN_REPARSE_POINT) &&
++    if (exists && !target_dir && ((dir && name.Length) || (options & FILE_OPEN_BY_FILE_ID)) && !(options & FILE_OPEN_REPARSE_POINT) &&
+         (node->info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) && volume->ops->get_reparse && !is_delete_pending( node, link ))
+     {
+-        status = return_reparse_point( irp, node, path.Buffer + path.Length / sizeof(WCHAR) != name.Buffer + name.Length / sizeof(WCHAR)
+-                                                  ? sizeof(WCHAR) : 0 );
++        const WCHAR *end = path.Buffer + path.Length / sizeof(WCHAR);
++
++        status = return_reparse_point( irp, node, dir ? (end - name.Buffer) * sizeof(WCHAR) - name.Length : 0 );
+         goto done;
+     }
+ 
+-    if (is_dir && (options & FILE_NON_DIRECTORY_FILE))
++    if (is_dir && ((options & FILE_NON_DIRECTORY_FILE) || stream.is_data))
+     {
+-        status = exists ? STATUS_FILE_IS_A_DIRECTORY : STATUS_OBJECT_NAME_INVALID;
++        status = exists && !stream.is_data ? STATUS_FILE_IS_A_DIRECTORY : STATUS_OBJECT_NAME_INVALID;
++        goto done;
++    }
++    if (stream.is_data && (options & FILE_DIRECTORY_FILE))
++    {
++        status = STATUS_NOT_A_DIRECTORY;
+         goto done;
+     }
+ 
+-    if (exists && action != FILE_DOES_NOT_EXIST && action != FILE_EXISTS)
++    if (exists && !target_dir)
+     {
+         BOOL directory = !!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY);
++        BOOL read_only = !!(get_file( node )->info.attributes & FILE_ATTRIBUTE_READONLY);
+ 
+         if (is_delete_pending( node, link )) status = STATUS_DELETE_PENDING;
++        else if (stream.name.Length)
++        {
++            status = volume->ops->find_stream( node, &stream.name, info );
++            if (!status)
++            {
++                struct node *found;
++
++                if (disposition == FILE_CREATE) status = STATUS_OBJECT_NAME_COLLISION;
++                else if (!(status = get_stream( node, info, &found )))
++                {
++                    release_node( node );
++                    node = found;
++                    if (is_delete_pending( node, link )) status = STATUS_DELETE_PENDING;
++                }
++            }
++            else if (status == STATUS_OBJECT_NAME_NOT_FOUND && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
++            {
++                new_stream = TRUE;
++                status = STATUS_SUCCESS;
++            }
++        }
+         else if (disposition == FILE_CREATE) status = STATUS_OBJECT_NAME_COLLISION;
+-        else if (directory && (options & FILE_NON_DIRECTORY_FILE)) status = STATUS_FILE_IS_A_DIRECTORY;
+-        else if (!directory && ((options & FILE_DIRECTORY_FILE) || is_dir)) status = STATUS_NOT_A_DIRECTORY;
+-        else if (directory && disposition != FILE_OPEN && disposition != FILE_OPEN_IF) status = STATUS_OBJECT_NAME_COLLISION;
++        else if (directory && ((options & FILE_NON_DIRECTORY_FILE) || stream.is_data)) status = STATUS_FILE_IS_A_DIRECTORY;
++        else if (!directory && ((options & FILE_DIRECTORY_FILE) || is_dir || stream.is_index)) status = STATUS_NOT_A_DIRECTORY;
++        else if (directory && overwrite) status = STATUS_OBJECT_NAME_COLLISION;
+         else status = STATUS_SUCCESS;
+         if (status) goto done;
+ 
+-        if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF)
++        if (overwrite || new_stream)
+         {
+             if (!writable) status = write_protected( volume );
+-            else if ((node->info.attributes & FILE_ATTRIBUTE_READONLY) ||
++            else if (!directory && read_only) status = STATUS_ACCESS_DENIED;
++            else if (!stream.name.Length && !node->is_stream &&
+                      (node->info.attributes & ~attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
+                 status = STATUS_ACCESS_DENIED;
+             if (status) goto done;
+         }
+         if (!writable && (access & write_access & ~(DELETE | WRITE_DAC | WRITE_OWNER))) status = write_protected( volume );
+         else if (!writable && (options & FILE_DELETE_ON_CLOSE)) status = write_protected( volume );
+-        else if (!directory && (node->info.attributes & FILE_ATTRIBUTE_READONLY) &&
+-                 (access & (FILE_WRITE_DATA | FILE_APPEND_DATA))) status = STATUS_ACCESS_DENIED;
+-        else if ((options & FILE_DELETE_ON_CLOSE) && ((node->info.attributes & FILE_ATTRIBUTE_READONLY) || !node->parent))
++        else if (!directory && read_only && (access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) &&
++                 !(get_file( node )->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) status = STATUS_ACCESS_DENIED;
++        else if ((options & FILE_DELETE_ON_CLOSE) && (read_only || (!node->parent && !new_stream)))
+             status = STATUS_CANNOT_DELETE;
++        else if ((options & FILE_NO_EA_KNOWLEDGE) && !overwrite && needs_eas( get_file( node ) )) status = STATUS_ACCESS_DENIED;
+         if (status) goto done;
+     }
+     else if (!exists)
+     {
++        BOOL directory = (options & FILE_DIRECTORY_FILE) || stream.is_index;
++
+         if (disposition == FILE_OPEN || disposition == FILE_OVERWRITE)
+         {
+             status = STATUS_OBJECT_NAME_NOT_FOUND;
+             goto done;
+         }
+         if (!writable) status = write_protected( volume );
+-        else if (is_dir && !(options & FILE_DIRECTORY_FILE)) status = STATUS_OBJECT_NAME_INVALID;
++        else if (is_dir && !directory) status = STATUS_OBJECT_NAME_INVALID;
+         else if ((options & FILE_DELETE_ON_CLOSE) && (attributes & FILE_ATTRIBUTE_READONLY)) status = STATUS_CANNOT_DELETE;
+         else if (dir->delete_pending) status = STATUS_DELETE_PENDING;
+         else status = STATUS_SUCCESS;
+         if (status) goto done;
+ 
+         attributes &= ~(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_DIRECTORY);
+-        if (options & FILE_DIRECTORY_FILE) attributes |= FILE_ATTRIBUTE_DIRECTORY;
+-        else attributes |= FILE_ATTRIBUTE_ARCHIVE;
++        attributes |= directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+         memset( info, 0, sizeof(*info) );
+         if ((status = volume->ops->create( dir, &name, attributes, info ))) goto done;
+         if ((status = get_node( dir, info, &node ))) goto done;
+         action = FILE_CREATED;
++        new_file = TRUE;
++        new_stream = stream.name.Length > 0;
++        if (eas && (status = change_eas( node, eas, stack->Parameters.Create.EaLength, FALSE )))
++        {
++            delete_name( node );
++            goto done;
++        }
++    }
++
++    if (new_stream)
++    {
++        action = FILE_CREATED;
++        if ((status = create_stream( &node, &stream.name, new_file, info ))) goto done;
+     }
+ 
+-    if (node->handles && (status = IoCheckShareAccess( access, share, file, &node->share, FALSE ))) goto done;
++    if ((status = check_share_access( node, access, share, file ))) goto done;
+ 
+-    if (action == FILE_OPENED && ((access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) || disposition != FILE_OPEN))
++    if (action == FILE_OPENED && ((access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) || overwrite))
+     {
+         /* a program that runs can't be changed */
+-        if (node->pointers.ImageSectionObject && ((access & FILE_WRITE_DATA) || (disposition != FILE_OPEN && disposition != FILE_OPEN_IF)))
++        if (node->pointers.ImageSectionObject && ((access & FILE_WRITE_DATA) || overwrite))
+         {
+             unlock_volume( volume );
+             if (!MmFlushImageSection( &node->pointers, MmFlushForWrite )) status = STATUS_SHARING_VIOLATION;
+             lock_volume( volume, TRUE );
+             if (status) goto done;
+         }
+-        if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF)
++        if (overwrite)
+         {
++            struct file_info *file_info = &get_file( node )->info;
++
+             if (node->info.size)
+             {
+                 unlock_volume( volume );
+@@ -841,10 +1287,17 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+                 if (status || (status = volume->ops->set_size( node, 0 ))) goto done;
+                 node->info.size = node->info.valid_size = 0;
+             }
+-            if (disposition != FILE_SUPERSEDE) attributes |= node->info.attributes;
+-            attributes |= node->info.attributes & fs_attributes;
+-            node->info.attributes = (attributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_ARCHIVE;
+-            node->info.write_time = node->info.change_time = get_time();
++            if (!node->is_stream && volume->ops->set_eas &&
++                (status = change_eas( node, eas, eas ? stack->Parameters.Create.EaLength : 0, FALSE ))) goto done;
++            if (!node->is_stream && (status = remove_streams( node, info ))) goto done;
++            if (!node->is_stream)
++            {
++                if (disposition != FILE_SUPERSEDE) attributes |= node->info.attributes;
++                attributes |= node->info.attributes & fs_attributes;
++                node->info.attributes = attributes & ~FILE_ATTRIBUTE_NORMAL;
++            }
++            if (!(file_info->attributes & FILE_ATTRIBUTE_DIRECTORY)) file_info->attributes |= FILE_ATTRIBUTE_ARCHIVE;
++            file_info->write_time = file_info->change_time = get_time();
+             volume->ops->update( node );
+             set_header_sizes( node );
+             action = disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
+@@ -861,7 +1314,8 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+     open->delete_on_close = !!(options & FILE_DELETE_ON_CLOSE);
+     if (open->delete_on_close) file->Flags |= FO_DELETE_ON_CLOSE;
+     if (link) link->handles++;
+-    else node->name_handles++;
++    else get_file( node )->name_handles++;
++    if (node->is_stream) node->parent->handles++;
+     if (node->handles++) IoUpdateShareAccess( file, &node->share );
+     else IoSetShareAccess( access, share, file, &node->share );
+     volume->file_count++;
+@@ -869,10 +1323,12 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+     grant_access( state, access );
+     irp->IoStatus.Information = action;
+ 
+-    if (action == FILE_CREATED)
+-        notify( node, (node->info.attributes & FILE_ATTRIBUTE_DIRECTORY) ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
++    if (new_file)
++        notify( get_file( node ), (get_file( node )->info.attributes & FILE_ATTRIBUTE_DIRECTORY) ? FILE_NOTIFY_CHANGE_DIR_NAME
++                                                                                                : FILE_NOTIFY_CHANGE_FILE_NAME,
+                 FILE_ACTION_ADDED );
+-    else if (action == FILE_OVERWRITTEN || action == FILE_SUPERSEDED)
++    if (new_stream) notify( node, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_ADDED_STREAM );
++    if (action == FILE_OVERWRITTEN || action == FILE_SUPERSEDED)
+         notify( node, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_ACTION_MODIFIED );
+ 
+ done:
+@@ -915,12 +1371,19 @@ static NTSTATUS sync_node( struct node *node )
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+     if (volume->read_only || !volume->mounted || node->is_volume) return STATUS_SUCCESS;
++    if (node->is_stream)
++    {
++        node->parent->modified |= node->modified;
++        node->parent->dirty |= node->dirty;
++        node->modified = node->dirty = FALSE;
++        node = node->parent;
++    }
+     if (node->modified && !node->deleted)
+     {
+         if (!node->times_set)
+         {
+             node->info.write_time = node->info.change_time = get_time();
+-            node->info.attributes |= FILE_ATTRIBUTE_ARCHIVE;
++            if (!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) node->info.attributes |= FILE_ATTRIBUTE_ARCHIVE;
+         }
+         node->modified = FALSE;
+         node->dirty = TRUE;
+@@ -952,12 +1415,13 @@ static NTSTATUS cleanup_file( struct volume *volume, IRP *irp )
+     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
+     FILE_OBJECT *file = stack->FileObject;
+     struct open_file *open = file->FsContext2;
+-    struct node *node;
++    struct node *node, *main_node;
+     BOOL directory;
+     NTSTATUS status;
+ 
+     if (!open) return STATUS_SUCCESS;
+     node = open->node;
++    main_node = get_file( node );
+     TRACE( "%p node %p\n", file, node );
+ 
+     FsRtlNotifyCleanup( volume->notify_sync, &volume->notify_list, open );
+@@ -967,27 +1431,43 @@ static NTSTATUS cleanup_file( struct volume *volume, IRP *irp )
+     if (volume->locked == file) volume->locked = NULL;
+     IoRemoveShareAccess( file, &node->share );
+     volume->handle_count--;
+-    directory = !!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY);
+-    swap_name( node, open->link );
++    directory = !!(main_node->info.attributes & FILE_ATTRIBUTE_DIRECTORY);
++    swap_name( main_node, open->link );
+ 
+     if (open->delete_on_close && !node->is_volume && volume->mounted)
+     {
+-        if (!directory || is_empty( node )) node->delete_pending = TRUE;
++        if (!directory || node->is_stream || is_empty( node )) node->delete_pending = TRUE;
+     }
+     node->handles--;
+-    if (!--node->name_handles && node->delete_pending && !node->name_removed && volume->mounted && !node->is_volume)
++    if (node->is_stream)
+     {
+-        notify( node, directory ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED );
+-        if ((status = delete_name( node )))
++        main_node->handles--;
++        if (!node->handles && node->delete_pending && !node->deleted && volume->mounted)
+         {
+-            WARN( "failed to delete %s: %#lx\n", debugstr_wn( node->info.name, node->info.name_len ), status );
++            if (!(status = volume->ops->remove_stream( node )))
++            {
++                node->deleted = TRUE;
++                main_node->info.change_time = get_time();
++                main_node->dirty = TRUE;
++                notify( node, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM );
++            }
++            else WARN( "failed to delete %s: %#lx\n", debugstr_wn( node->info.name, node->info.name_len ), status );
+             node->delete_pending = FALSE;
+         }
+-        sync_node( node );
++    }
++    if (!--main_node->name_handles && main_node->delete_pending && !main_node->name_removed && volume->mounted && !node->is_volume)
++    {
++        notify( main_node, directory ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED );
++        if ((status = delete_name( main_node )))
++        {
++            WARN( "failed to delete %s: %#lx\n", debugstr_wn( main_node->info.name, main_node->info.name_len ), status );
++            main_node->delete_pending = FALSE;
++        }
++        sync_node( main_node );
+     }
+     else if (!node->handles && volume->mounted && !node->is_volume)
+     {
+-        if (node->modified || node->dirty)
++        if (node->modified || main_node->dirty)
+         {
+             if (!node->deleted && node->info.valid_size < node->info.size &&
+                 !(volume->ops->attributes & FILE_SUPPORTS_SPARSE_FILES))
+@@ -999,7 +1479,7 @@ static NTSTATUS cleanup_file( struct volume *volume, IRP *irp )
+         }
+     }
+     else if (node->modified) sync_node( node );
+-    swap_name( node, open->link );
++    swap_name( main_node, open->link );
+     unlock_volume( volume );
+ 
+     file->Flags |= FO_CLEANUP_COMPLETE;
+@@ -1221,17 +1701,34 @@ static NTSTATUS write_file( struct volume *volume, IRP *irp )
+  *           information about files
+  */
+ 
+-static void get_basic_info( const struct file_info *file, FILE_BASIC_INFORMATION *info )
++static ULONG get_attributes( struct node *node )
++{
++    ULONG attributes = get_file( node )->info.attributes;
++
++    if (node->is_stream) attributes &= ~FILE_ATTRIBUTE_DIRECTORY;
++    return attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
++}
++
++static ULONG get_ea_size( struct node *node )
+ {
++    ULONG size = get_file( node )->info.ea_size;
++
++    return size ? size + 4 : 0;
++}
++
++static void get_basic_info( struct node *node, FILE_BASIC_INFORMATION *info )
++{
++    const struct file_info *file = &get_file( node )->info;
++
+     memset( info, 0, sizeof(*info) );
+     info->CreationTime.QuadPart   = file->creation_time;
+     info->LastAccessTime.QuadPart = file->access_time;
+     info->LastWriteTime.QuadPart  = file->write_time;
+     info->ChangeTime.QuadPart     = file->change_time;
+-    info->FileAttributes          = file->attributes ? file->attributes : FILE_ATTRIBUTE_NORMAL;
++    info->FileAttributes          = get_attributes( node );
+ }
+ 
+-static void get_standard_info( const struct node *node, const struct link *link, FILE_STANDARD_INFORMATION *info )
++static void get_standard_info( struct node *node, const struct link *link, FILE_STANDARD_INFORMATION *info )
+ {
+     memset( info, 0, sizeof(*info) );
+     info->Directory = !!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY);
+@@ -1240,7 +1737,7 @@ static void get_standard_info( const struct node *node, const struct link *link,
+         info->AllocationSize.QuadPart = node->info.alloc_size;
+         info->EndOfFile.QuadPart      = node->info.size;
+     }
+-    info->NumberOfLinks  = max( node->info.links, 1 );
++    info->NumberOfLinks  = max( get_file( node )->info.links, 1 );
+     info->DeletePending  = is_delete_pending( node, link );
+ }
+ 
+@@ -1255,6 +1752,79 @@ static NTSTATUS get_name_info( const struct node *node, const struct link *link,
+     return len > size - header ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS get_streams( struct node *node, FILE_STREAM_INFORMATION *info, ULONG size, ULONG *used )
++{
++    static const WCHAR type[] = L":$DATA";
++    const struct fs_ops *ops = node->volume->ops;
++    FILE_STREAM_INFORMATION *last = NULL;
++    ULONG pos = 0, offset = 0, len;
++    struct file_info *stream;
++    NTSTATUS status;
++
++    if (!(ops->attributes & FILE_NAMED_STREAMS)) return STATUS_INVALID_PARAMETER;
++    if (!(stream = mem_alloc( sizeof(*stream) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    while (!(status = ops->next_stream( node, &pos, stream )))
++    {
++        len = (stream->name_len + 1) * sizeof(WCHAR) + sizeof(type) - sizeof(WCHAR);
++        if (offset > size || size - offset < offsetof( FILE_STREAM_INFORMATION, StreamName ) + len)
++        {
++            status = STATUS_BUFFER_OVERFLOW;
++            break;
++        }
++        if (last) last->NextEntryOffset = (char *)info + offset - (char *)last;
++        last = (FILE_STREAM_INFORMATION *)((char *)info + offset);
++        last->NextEntryOffset = 0;
++        last->StreamNameLength = len;
++        last->StreamSize.QuadPart = stream->size;
++        last->StreamAllocationSize.QuadPart = stream->alloc_size;
++        last->StreamName[0] = ':';
++        memcpy( last->StreamName + 1, stream->name, stream->name_len * sizeof(WCHAR) );
++        memcpy( last->StreamName + 1 + stream->name_len, type, sizeof(type) - sizeof(WCHAR) );
++        *used = offset + offsetof( FILE_STREAM_INFORMATION, StreamName ) + len;
++        offset = (*used + 7) & ~7;
++    }
++    mem_free( stream );
++    return status == STATUS_NO_MORE_FILES ? STATUS_SUCCESS : status;
++}
++
++static NTSTATUS get_links( struct node *node, FILE_LINKS_INFORMATION *info, ULONG size, ULONG *used )
++{
++    ULONG header = offsetof( FILE_LINK_ENTRY_INFORMATION, FileName ), pos = 0, len, offset;
++    struct volume *volume = node->volume;
++    FILE_LINK_ENTRY_INFORMATION *last = NULL;
++    struct file_info *link;
++    ULONGLONG parent;
++    NTSTATUS status;
++
++    if (!volume->ops->next_link) return STATUS_INVALID_PARAMETER;
++    if (size < offsetof( FILE_LINKS_INFORMATION, Entry )) return STATUS_INFO_LENGTH_MISMATCH;
++    if (!(link = mem_alloc( sizeof(*link) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    info->EntriesReturned = 0;
++    offset = *used = offsetof( FILE_LINKS_INFORMATION, Entry );
++    while (!(status = volume->ops->next_link( volume, get_file( node )->info.id, &pos, &parent, link )))
++    {
++        len = header + link->name_len * sizeof(WCHAR);
++        offset = (offset + 7) & ~7;
++        if (offset <= size && len <= size - offset)
++        {
++            if (last) last->NextEntryOffset = (char *)info + offset - (char *)last;
++            last = (FILE_LINK_ENTRY_INFORMATION *)((char *)info + offset);
++            last->NextEntryOffset = 0;
++            last->ParentFileId = parent;
++            last->FileNameLength = link->name_len;
++            memcpy( last->FileName, link->name, link->name_len * sizeof(WCHAR) );
++            info->EntriesReturned++;
++            *used = offset + len;
++        }
++        else size = 0;  /* the others don't fit, either */
++        offset += len;
++    }
++    info->BytesNeeded = offset;
++    mem_free( link );
++    if (status != STATUS_NO_MORE_FILES) return status;
++    return size ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
++}
++
+ static NTSTATUS query_information( struct volume *volume, IRP *irp )
+ {
+     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
+@@ -1276,7 +1846,7 @@ static NTSTATUS query_information( struct volume *volume, IRP *irp )
+     {
+     case FileBasicInformation:
+         CHECK_SIZE( FILE_BASIC_INFORMATION );
+-        get_basic_info( &node->info, buffer );
++        get_basic_info( node, buffer );
+         break;
+     case FileStandardInformation:
+         CHECK_SIZE( FILE_STANDARD_INFORMATION );
+@@ -1294,7 +1864,7 @@ static NTSTATUS query_information( struct volume *volume, IRP *irp )
+     }
+     case FileEaInformation:
+         CHECK_SIZE( FILE_EA_INFORMATION );
+-        ((FILE_EA_INFORMATION *)buffer)->EaSize = 0;
++        ((FILE_EA_INFORMATION *)buffer)->EaSize = get_ea_size( node );
+         break;
+     case FilePositionInformation:
+         CHECK_SIZE( FILE_POSITION_INFORMATION );
+@@ -1312,9 +1882,9 @@ static NTSTATUS query_information( struct volume *volume, IRP *irp )
+         ULONG header = offsetof( FILE_ALL_INFORMATION, NameInformation );
+ 
+         CHECK_SIZE( FILE_ALL_INFORMATION );
+-        get_basic_info( &node->info, &info->BasicInformation );
++        get_basic_info( node, &info->BasicInformation );
+         info->InternalInformation.IndexNumber.QuadPart = node->info.id;
+-        info->EaInformation.EaSize = 0;
++        info->EaInformation.EaSize = get_ea_size( node );
+         info->AccessInformation.AccessFlags = open ? open->access : 0;
+         info->PositionInformation.CurrentByteOffset = file->CurrentByteOffset;
+         info->ModeInformation.Mode = 0;
+@@ -1333,7 +1903,7 @@ static NTSTATUS query_information( struct volume *volume, IRP *irp )
+         FILE_BASIC_INFORMATION basic;
+ 
+         CHECK_SIZE( FILE_NETWORK_OPEN_INFORMATION );
+-        get_basic_info( &node->info, &basic );
++        get_basic_info( node, &basic );
+         get_standard_info( node, link, &standard );
+         info->CreationTime   = basic.CreationTime;
+         info->LastAccessTime = basic.LastAccessTime;
+@@ -1349,8 +1919,8 @@ static NTSTATUS query_information( struct volume *volume, IRP *irp )
+         FILE_ATTRIBUTE_TAG_INFORMATION *info = buffer;
+ 
+         CHECK_SIZE( FILE_ATTRIBUTE_TAG_INFORMATION );
+-        info->FileAttributes = node->info.attributes ? node->info.attributes : FILE_ATTRIBUTE_NORMAL;
+-        info->ReparseTag     = node->info.reparse_tag;
++        info->FileAttributes = get_attributes( node );
++        info->ReparseTag     = get_file( node )->info.reparse_tag;
+         break;
+     }
+     case FileIdInformation:
+@@ -1364,22 +1934,15 @@ static NTSTATUS query_information( struct volume *volume, IRP *irp )
+         break;
+     }
+     case FileStreamInformation:
+-    {
+-        static const WCHAR data[] = L"::$DATA";
+-        FILE_STREAM_INFORMATION *info = buffer;
+-        ULONG needed = offsetof( FILE_STREAM_INFORMATION, StreamName ) + sizeof(data) - sizeof(WCHAR);
+-
+-        if (!(volume->ops->attributes & FILE_NAMED_STREAMS)) return STATUS_INVALID_PARAMETER;
+-        if (node->info.attributes & FILE_ATTRIBUTE_DIRECTORY) break;
+-        if (size < needed) return STATUS_BUFFER_OVERFLOW;
+-        info->NextEntryOffset = 0;
+-        info->StreamNameLength = sizeof(data) - sizeof(WCHAR);
+-        info->StreamSize.QuadPart = node->info.size;
+-        info->StreamAllocationSize.QuadPart = node->info.alloc_size;
+-        memcpy( info->StreamName, data, info->StreamNameLength );
+-        used = needed;
++        lock_volume( volume, FALSE );
++        status = volume->mounted ? get_streams( get_file( node ), buffer, size, &used ) : STATUS_VOLUME_DISMOUNTED;
++        unlock_volume( volume );
++        break;
++    case FileHardLinkInformation:
++        lock_volume( volume, FALSE );
++        status = volume->mounted ? get_links( node, buffer, size, &used ) : STATUS_VOLUME_DISMOUNTED;
++        unlock_volume( volume );
+         break;
+-    }
+     default:
+         TRACE( "unsupported class %u\n", stack->Parameters.QueryFile.FileInformationClass );
+         return STATUS_INVALID_INFO_CLASS;
+@@ -1439,7 +2002,7 @@ static NTSTATUS set_disposition( struct volume *volume, FILE_OBJECT *file, struc
+         return STATUS_SUCCESS;
+     }
+     if (!node->parent) return STATUS_CANNOT_DELETE;
+-    if (node->info.attributes & FILE_ATTRIBUTE_READONLY) return STATUS_CANNOT_DELETE;
++    if (get_file( node )->info.attributes & FILE_ATTRIBUTE_READONLY) return STATUS_CANNOT_DELETE;
+     if ((node->info.attributes & FILE_ATTRIBUTE_DIRECTORY) && !is_empty( node )) return STATUS_DIRECTORY_NOT_EMPTY;
+     node->delete_pending = TRUE;
+     file->DeletePending = TRUE;
+@@ -1517,6 +2080,62 @@ done:
+     return status;
+ }
+ 
++/* only the last part of file:stream:type changes */
++static NTSTATUS rename_stream( struct volume *volume, struct node *node, const FILE_RENAME_INFORMATION *info, BOOL replace )
++{
++    UNICODE_STRING path = { info->FileNameLength, info->FileNameLength, (WCHAR *)info->FileName };
++    struct node *file = get_file( node ), *other = NULL;
++    struct file_info *existing;
++    struct stream_name stream;
++    NTSTATUS status;
++
++    if (node == file && (node->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) return STATUS_INVALID_PARAMETER;
++    if ((status = split_name( volume, &path, &stream ))) return status;
++    if (stream.is_index) return STATUS_OBJECT_TYPE_MISMATCH;
++    if (is_delete_pending( node, NULL )) return STATUS_DELETE_PENDING;
++    if (!stream.name.Length && (file->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) return STATUS_INVALID_PARAMETER;
++    /* the node of a file has its contents, so nothing else can take their place */
++    if (node == file || !stream.name.Length)
++    {
++        FIXME( "contents of files don't become streams\n" );
++        return STATUS_NOT_SUPPORTED;
++    }
++
++    if (!(existing = mem_alloc( sizeof(*existing) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    if (!(status = volume->ops->find_stream( file, &stream.name, existing )))
++    {
++        if (existing->name_len != node->info.name_len ||
++            memcmp( existing->name, node->info.name, existing->name_len * sizeof(WCHAR) ))
++        {
++            if (!replace) status = STATUS_OBJECT_NAME_COLLISION;
++            else if (existing->size) status = STATUS_INVALID_PARAMETER;
++            else if (!(status = get_stream( file, existing, &other )))
++            {
++                if (other->handles) status = STATUS_INVALID_PARAMETER;
++                else if (!(status = volume->ops->remove_stream( other ))) other->deleted = TRUE;
++            }
++        }
++    }
++    else if (status == STATUS_OBJECT_NAME_NOT_FOUND) status = STATUS_SUCCESS;
++
++    if (!status)
++    {
++        notify( node, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM );
++        if (!(status = volume->ops->rename_stream( node, &stream.name )))
++        {
++            memcpy( node->info.name, stream.name.Buffer, stream.name.Length );
++            node->info.name_len = stream.name.Length / sizeof(WCHAR);
++            file->info.change_time = get_time();
++            file->dirty = TRUE;
++        }
++        notify( node, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_ADDED_STREAM );
++        sync_node( file );
++    }
++    if (other) release_node( other );
++    mem_free( existing );
++    return status;
++}
++
+ static NTSTATUS rename_file( struct volume *volume, struct node *node, IRP *irp, BOOL replace )
+ {
+     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
+@@ -1528,6 +2147,9 @@ static NTSTATUS rename_file( struct volume *volume, struct node *node, IRP *irp,
+     UNICODE_STRING name;
+     NTSTATUS status;
+ 
++    if ((volume->ops->attributes & FILE_NAMED_STREAMS) && info->FileNameLength >= sizeof(WCHAR) && info->FileName[0] == ':')
++        return rename_stream( volume, node, info, replace );
++    if (node->is_stream) return STATUS_INVALID_PARAMETER;
+     if ((status = get_new_name( info->FileName, info->FileNameLength, &name ))) return status;
+     if (!node->parent || !dir || dir->volume != volume) return STATUS_INVALID_PARAMETER;
+     if (node->delete_pending) return STATUS_DELETE_PENDING;
+@@ -1563,6 +2185,7 @@ static NTSTATUS link_file( struct volume *volume, struct node *node, IRP *irp, B
+     BOOL same;
+ 
+     if (!volume->ops->link) return STATUS_NOT_SUPPORTED;
++    if (node->is_stream) return STATUS_INVALID_PARAMETER;
+     if ((status = get_new_name( info->FileName, info->FileNameLength, &name ))) return status;
+     if (!node->parent || !dir || dir->volume != volume) return STATUS_INVALID_PARAMETER;
+     if (node->info.attributes & FILE_ATTRIBUTE_DIRECTORY) return STATUS_FILE_IS_A_DIRECTORY;
+@@ -1590,7 +2213,7 @@ static NTSTATUS set_information( struct volume *volume, IRP *irp )
+     FILE_INFORMATION_CLASS class = stack->Parameters.SetFile.FileInformationClass;
+     FILE_OBJECT *file = stack->FileObject;
+     struct open_file *open = file->FsContext2;
+-    struct node *node = file->FsContext;
++    struct node *node = file->FsContext, *main_node;
+     ULONG size = stack->Parameters.SetFile.Length;
+     void *buffer = irp->AssociatedIrp.SystemBuffer;
+     BOOL set_sizes = FALSE;
+@@ -1607,6 +2230,7 @@ static NTSTATUS set_information( struct volume *volume, IRP *irp )
+         return STATUS_SUCCESS;
+     }
+     if (volume->read_only || !volume->ops->write) return write_protected( volume );
++    main_node = get_file( node );
+ 
+     /* these must not wait for paging requests while they have the lock */
+     switch (class)
+@@ -1636,7 +2260,7 @@ static NTSTATUS set_information( struct volume *volume, IRP *irp )
+     {
+     case FileBasicInformation:
+         if (size < sizeof(FILE_BASIC_INFORMATION)) status = STATUS_INFO_LENGTH_MISMATCH;
+-        else if (!(status = set_basic_info( node, buffer ))) status = sync_node( node );
++        else if (!(status = set_basic_info( main_node, buffer ))) status = sync_node( main_node );
+         break;
+ 
+     case FileEndOfFileInformation:
+@@ -1669,21 +2293,21 @@ static NTSTATUS set_information( struct volume *volume, IRP *irp )
+         break;
+ 
+     case FileDispositionInformation:
+-        swap_name( node, open->link );
++        swap_name( main_node, open->link );
+         status = set_disposition( volume, file, node, ((FILE_DISPOSITION_INFORMATION *)buffer)->DoDeleteFile );
+-        swap_name( node, open->link );
++        swap_name( main_node, open->link );
+         break;
+ 
+     case FileRenameInformation:
+-        swap_name( node, open->link );
++        swap_name( main_node, open->link );
+         status = rename_file( volume, node, irp, stack->Parameters.SetFile.ReplaceIfExists );
+-        swap_name( node, open->link );
++        swap_name( main_node, open->link );
+         break;
+ 
+     case FileLinkInformation:
+-        swap_name( node, open->link );
++        swap_name( main_node, open->link );
+         status = link_file( volume, node, irp, stack->Parameters.SetFile.ReplaceIfExists );
+-        swap_name( node, open->link );
++        swap_name( main_node, open->link );
+         break;
+ 
+     default:
+@@ -1718,7 +2342,7 @@ static ULONG store_entry( const struct file_info *info, FILE_INFORMATION_CLASS c
+     FILE_DIRECTORY_INFORMATION *dir = buffer;
+ 
+     id.QuadPart = info->id;
+-    ea_size = (info->attributes & FILE_ATTRIBUTE_REPARSE_POINT) ? info->reparse_tag : 0;
++    ea_size = (info->attributes & FILE_ATTRIBUTE_REPARSE_POINT) ? info->reparse_tag : info->ea_size ? info->ea_size + 4 : 0;
+     attributes = info->attributes ? info->attributes : FILE_ATTRIBUTE_NORMAL;
+ 
+     switch (class)
+@@ -1993,7 +2617,7 @@ static NTSTATUS query_volume( struct volume *volume, IRP *irp )
+         info->VolumeCreationTime.QuadPart = volume->creation_time;
+         info->VolumeSerialNumber = volume->serial;
+         info->VolumeLabelLength  = len;
+-        info->SupportsObjects    = FALSE;
++        info->SupportsObjects    = !!(volume->ops->attributes & FILE_SUPPORTS_OBJECT_IDS);
+         used = min( len, size - header );
+         memcpy( info->VolumeLabel, volume->label, used );
+         if (used < len) status = STATUS_BUFFER_OVERFLOW;
+@@ -2039,6 +2663,14 @@ static NTSTATUS query_volume( struct volume *volume, IRP *irp )
+         used += header;
+         break;
+     }
++    case FileFsObjectIdInformation:
++        if (!volume->ops->get_volume_id) return STATUS_INVALID_PARAMETER;
++        CHECK_SIZE( FILE_FS_OBJECTID_INFORMATION );
++        lock_volume( volume, FALSE );
++        status = volume->mounted ? volume->ops->get_volume_id( volume, buffer ) : STATUS_VOLUME_DISMOUNTED;
++        unlock_volume( volume );
++        if (status) return status;
++        break;
+     case FileFsSectorSizeInformation:
+     {
+         FILE_FS_SECTOR_SIZE_INFORMATION *info = buffer;
+@@ -2085,6 +2717,107 @@ static NTSTATUS set_volume( struct volume *volume, IRP *irp )
+     return status;
+ }
+ 
++/***********************************************************************
++ *           IRP_MJ_QUERY_EA and IRP_MJ_SET_EA
++ */
++
++static NTSTATUS query_eas( struct volume *volume, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    const FILE_GET_EA_INFORMATION *names = stack->Parameters.QueryEa.EaList;
++    ULONG names_size = names ? stack->Parameters.QueryEa.EaListLength : 0, index, pos, size;
++    struct open_file *open = stack->FileObject->FsContext2;
++    struct ea_list list = { get_buffer( irp ), 0, stack->Parameters.QueryEa.Length };
++    const FILE_FULL_EA_INFORMATION *ea;
++    NTSTATUS status;
++    void *data;
++
++    if (!volume->ops->get_eas) return STATUS_EAS_NOT_SUPPORTED;
++    if (!open || open->node->is_volume) return STATUS_INVALID_PARAMETER;
++    if (!list.data) list.max = 0;
++
++    lock_volume( volume, FALSE );
++    status = volume->mounted ? volume->ops->get_eas( get_file( open->node ), &data, &size ) : STATUS_VOLUME_DISMOUNTED;
++    unlock_volume( volume );
++    if (status) return status;
++
++    if (names)
++    {
++        for (pos = 0; ; pos += names->NextEntryOffset)
++        {
++            names = (const FILE_GET_EA_INFORMATION *)((const char *)stack->Parameters.QueryEa.EaList + pos);
++            status = STATUS_EA_LIST_INCONSISTENT;
++            if (pos > names_size || names_size - pos < offsetof( FILE_GET_EA_INFORMATION, EaName ) ||
++                names_size - pos - offsetof( FILE_GET_EA_INFORMATION, EaName ) < names->EaNameLength) break;
++            status = STATUS_INVALID_EA_NAME;
++            if (!is_ea_name_valid( names->EaName, names->EaNameLength )) break;
++            status = list.size ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
++            ea = data ? find_ea( data, names->EaName, names->EaNameLength ) : NULL;
++            if (!append_ea( &list, names->EaName, names->EaNameLength, ea )) break;
++            status = STATUS_SUCCESS;
++            if (!names->NextEntryOffset || (stack->Flags & SL_RETURN_SINGLE_ENTRY)) break;
++        }
++    }
++    else if (!data) status = STATUS_NO_EAS_ON_FILE;
++    else
++    {
++        index = open->ea_index;
++        if (stack->Flags & SL_INDEX_SPECIFIED) index = stack->Parameters.QueryEa.EaIndex - 1;  /* the first one is 1 */
++        else if (stack->Flags & SL_RESTART_SCAN) index = 0;
++        for (ea = data, pos = 0; ea && pos < index; pos++) ea = next_ea( ea );
++        if (!ea) status = (stack->Flags & SL_INDEX_SPECIFIED) ? STATUS_NONEXISTENT_EA_ENTRY : STATUS_NO_MORE_EAS;
++        for ( ; ea; ea = next_ea( ea ))
++        {
++            if (!append_ea( &list, ea->EaName, ea->EaNameLength, ea ))
++            {
++                status = list.size ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
++                break;
++            }
++            index++;
++            if (stack->Flags & SL_RETURN_SINGLE_ENTRY) break;
++        }
++        if (!NT_ERROR( status )) open->ea_index = index;
++    }
++    mem_free( data );
++    if (!NT_ERROR( status )) irp->IoStatus.Information = list.size;
++    return status;
++}
++
++static NTSTATUS set_eas( struct volume *volume, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    struct open_file *open = stack->FileObject->FsContext2;
++    ULONG size = stack->Parameters.SetEa.Length, error;
++    FILE_FULL_EA_INFORMATION *eas = get_buffer( irp );
++    struct node *node;
++    NTSTATUS status;
++
++    if (!volume->ops->set_eas) return STATUS_EAS_NOT_SUPPORTED;
++    if (!open || open->node->is_volume || !eas || !size) return STATUS_INVALID_PARAMETER;
++    if (volume->read_only) return write_protected( volume );
++    if ((status = IoCheckEaBufferValidity( eas, size, &error )))
++    {
++        irp->IoStatus.Information = error;
++        return status;
++    }
++    if ((status = check_eas( eas ))) return status;
++
++    node = get_file( open->node );
++    lock_volume( volume, TRUE );
++    if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
++    else if (node->deleted) status = STATUS_FILE_DELETED;
++    else if (node->info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) status = STATUS_EAS_NOT_SUPPORTED;
++    else if (!(status = change_eas( node, eas, size, TRUE )))
++    {
++        swap_name( node, open->link );
++        notify( node, FILE_NOTIFY_CHANGE_EA | FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_ACTION_MODIFIED );
++        swap_name( node, open->link );
++        status = sync_node( node );
++    }
++    unlock_volume( volume );
++    return status;
++}
++
+ /***********************************************************************
+  *           control codes
+  */
+@@ -2221,7 +2954,7 @@ static NTSTATUS set_reparse_point( struct volume *volume, struct open_file *open
+                                    BOOL remove )
+ {
+     ULONG header = offsetof( REPARSE_DATA_BUFFER, GenericReparseBuffer );
+-    struct node *node = open->node;
++    struct node *node = get_file( open->node );
+     BOOL directory = !!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY);
+     NTSTATUS status;
+ 
+@@ -2239,6 +2972,7 @@ static NTSTATUS set_reparse_point( struct volume *volume, struct open_file *open
+     else if (node->info.attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+         status = data->ReparseTag == node->info.reparse_tag ? STATUS_SUCCESS : STATUS_IO_REPARSE_TAG_MISMATCH;
+     else if (remove) status = STATUS_NOT_A_REPARSE_POINT;
++    else if (node->info.ea_size) status = STATUS_EAS_NOT_SUPPORTED;
+     else if (!directory)
+     {
+         if (data->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) status = STATUS_NOT_A_DIRECTORY;
+@@ -2261,13 +2995,34 @@ static NTSTATUS set_reparse_point( struct volume *volume, struct open_file *open
+     return status;
+ }
+ 
++/* what only the file system knows about */
++static NTSTATUS other_control( struct volume *volume, struct node *node, IRP *irp, ULONG code, ULONG in_size, ULONG out_size )
++{
++    void *buffer = irp->AssociatedIrp.SystemBuffer;
++    NTSTATUS status;
++
++    if (!volume->ops->control) return STATUS_INVALID_DEVICE_REQUEST;
++    lock_volume( volume, TRUE );
++    if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
++    else if (!node->is_volume && get_file( node )->deleted) status = STATUS_FILE_DELETED;
++    else if (!(status = volume->ops->control( get_file( node ), code, buffer, in_size, buffer, &out_size )))
++    {
++        irp->IoStatus.Information = out_size;
++        if (!volume->read_only) disk_flush( volume );
++    }
++    unlock_volume( volume );
++    return status;
++}
++
+ static NTSTATUS user_control( struct volume *volume, IRP *irp )
+ {
+     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
+     ULONG code = stack->Parameters.FileSystemControl.FsControlCode;
+     ULONG in_size = stack->Parameters.FileSystemControl.InputBufferLength;
+     ULONG out_size = stack->Parameters.FileSystemControl.OutputBufferLength;
++    static const LUID restore_privilege = { SE_RESTORE_PRIVILEGE };
+     FILE_OBJECT *file = stack->FileObject;
++    struct open_file *open = file->FsContext2;
+     struct node *node = file->FsContext;
+     NTSTATUS status;
+ 
+@@ -2314,14 +3069,14 @@ static NTSTATUS user_control( struct volume *volume, IRP *irp )
+     case FSCTL_GET_COMPRESSION:
+         if (!(volume->ops->attributes & FILE_FILE_COMPRESSION)) return STATUS_INVALID_DEVICE_REQUEST;
+         if (out_size < sizeof(USHORT)) return STATUS_BUFFER_TOO_SMALL;
+-        *(USHORT *)irp->AssociatedIrp.SystemBuffer = (node->info.attributes & FILE_ATTRIBUTE_COMPRESSED)
++        *(USHORT *)irp->AssociatedIrp.SystemBuffer = (get_file( node )->info.attributes & FILE_ATTRIBUTE_COMPRESSED)
+                                                      ? COMPRESSION_FORMAT_LZNT1 : COMPRESSION_FORMAT_NONE;
+         irp->IoStatus.Information = sizeof(USHORT);
+         return STATUS_SUCCESS;
+ 
+     case FSCTL_GET_REPARSE_POINT:
+         if (node->is_volume || !volume->ops->get_reparse) return STATUS_INVALID_DEVICE_REQUEST;
+-        return get_reparse_point( volume, node, irp, out_size );
++        return get_reparse_point( volume, get_file( node ), irp, out_size );
+ 
+     case FSCTL_SET_REPARSE_POINT:
+     case FSCTL_DELETE_REPARSE_POINT:
+@@ -2357,6 +3112,20 @@ static NTSTATUS user_control( struct volume *volume, IRP *irp )
+         return query_ranges( volume, node, info, irp->UserBuffer, irp->UserBuffer ? out_size : 0, &irp->IoStatus.Information );
+     }
+ 
++    case FSCTL_SET_OBJECT_ID:
++    case FSCTL_SET_OBJECT_ID_EXTENDED:
++        if (code == FSCTL_SET_OBJECT_ID ? !SeSinglePrivilegeCheck( restore_privilege, irp->RequestorMode )
++                                        : !open || !(open->access & (FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)))
++            return STATUS_ACCESS_DENIED;
++        /* fall through */
++    case FSCTL_DELETE_OBJECT_ID:
++    case FSCTL_CREATE_OR_GET_OBJECT_ID:
++    case FSCTL_GET_OBJECT_ID:
++        if (node->is_volume) return STATUS_INVALID_PARAMETER;
++        /* fall through */
++    case FSCTL_GET_NTFS_VOLUME_DATA:
++        return other_control( volume, node, irp, code, in_size, out_size );
++
+     case FSCTL_REQUEST_OPLOCK_LEVEL_1:
+     case FSCTL_REQUEST_OPLOCK_LEVEL_2:
+     case FSCTL_REQUEST_BATCH_OPLOCK:
+@@ -2464,6 +3233,12 @@ static NTSTATUS WINAPI diskfs_dispatch( DEVICE_OBJECT *device, IRP *irp )
+     case IRP_MJ_SET_VOLUME_INFORMATION:
+         status = set_volume( volume, irp );
+         break;
++    case IRP_MJ_QUERY_EA:
++        status = query_eas( volume, irp );
++        break;
++    case IRP_MJ_SET_EA:
++        status = set_eas( volume, irp );
++        break;
+     case IRP_MJ_DIRECTORY_CONTROL:
+         if (!stack->FileObject->FsContext2) status = STATUS_INVALID_PARAMETER;
+         else if (stack->MinorFunction == IRP_MN_QUERY_DIRECTORY) status = query_directory( volume, irp );
+diff --git a/dlls/diskfs.sys/ntfs.c b/dlls/diskfs.sys/ntfs.c
+index 64a2542e..9d2092ab 100644
+--- a/dlls/diskfs.sys/ntfs.c
++++ b/dlls/diskfs.sys/ntfs.c
+@@ -56,6 +56,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(diskfs);
+ #define ATTR_INDEX       0xa0
+ #define ATTR_BITMAP      0xb0
+ #define ATTR_REPARSE     0xc0
++#define ATTR_EA_INFO     0xd0
++#define ATTR_EA          0xe0
+ #define ATTR_END         0xffffffff
+ 
+ #define FLAG_COMPRESSED  0x0001
+@@ -142,10 +144,19 @@ struct ntfs_file
+     ULONG          ext_max;
+     ULONGLONG     *exts;
+     BOOL           changed;         /* the records don't know everything yet */
++    BOOL           moved;           /* the contents left the record, the directories don't know the new size */
+     const struct index_type *index;
+     struct cursor *cursors;
+ };
+ 
++/* what an attribute is going to contain */
++struct contents
++{
++    ULONG       type;
++    const void *data;
++    ULONG       size;               /* 0 if the attribute isn't necessary */
++};
++
+ struct ntfs_volume
+ {
+     ULONG             record_size;
+@@ -382,9 +393,8 @@ static void add_attr( const struct ntfs_volume *ntfs, struct ntfs_file *file, st
+     list_add_before( &ptr->entry, &attr->entry );
+ }
+ 
+-static struct attr *find_attr( const struct ntfs_file *file, ULONG type, const WCHAR *name )
++static struct attr *find_named_attr( const struct ntfs_file *file, ULONG type, const WCHAR *name, ULONG len )
+ {
+-    ULONG len = name ? wcslen( name ) : 0;
+     struct attr *attr;
+ 
+     LIST_FOR_EACH_ENTRY( attr, &file->attrs, struct attr, entry )
+@@ -392,12 +402,17 @@ static struct attr *find_attr( const struct ntfs_file *file, ULONG type, const W
+     return NULL;
+ }
+ 
+-static NTSTATUS new_resident_attr( const struct ntfs_volume *ntfs, struct ntfs_file *file, ULONG type, const WCHAR *name,
+-                                   const void *data, ULONG size, struct attr **ret )
++static struct attr *find_attr( const struct ntfs_file *file, ULONG type, const WCHAR *name )
++{
++    return find_named_attr( file, type, name, name ? wcslen( name ) : 0 );
++}
++
++static NTSTATUS new_named_attr( const struct ntfs_volume *ntfs, struct ntfs_file *file, ULONG type, const WCHAR *name,
++                                ULONG name_len, const void *data, ULONG size, struct attr **ret )
+ {
+     struct attr *attr;
+ 
+-    if (!(attr = alloc_attr( type, name, name ? wcslen( name ) : 0 ))) return STATUS_INSUFFICIENT_RESOURCES;
++    if (!(attr = alloc_attr( type, name, name_len ))) return STATUS_INSUFFICIENT_RESOURCES;
+     attr->resident = TRUE;
+     attr->size = attr->valid = size;
+     attr->data_max = max( align8( size ), 8 );
+@@ -412,6 +427,12 @@ static NTSTATUS new_resident_attr( const struct ntfs_volume *ntfs, struct ntfs_f
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS new_resident_attr( const struct ntfs_volume *ntfs, struct ntfs_file *file, ULONG type, const WCHAR *name,
++                                   const void *data, ULONG size, struct attr **ret )
++{
++    return new_named_attr( ntfs, file, type, name, name ? wcslen( name ) : 0, data, size, ret );
++}
++
+ /* change the size of a resident one, without looking at the space in the record */
+ static NTSTATUS set_resident_size( struct attr *attr, ULONG size )
+ {
+@@ -1413,6 +1434,19 @@ static NTSTATUS make_nonresident( struct volume *volume, struct attr *attr )
+     return STATUS_SUCCESS;
+ }
+ 
++/* the largest attribute in the records whose contents can be elsewhere */
++static struct attr *find_movable_attr( const struct ntfs_file *file )
++{
++    struct attr *attr, *ret = NULL;
++
++    LIST_FOR_EACH_ENTRY( attr, &file->attrs, struct attr, entry )
++    {
++        if (attr->type != ATTR_DATA && attr->type != ATTR_SECURITY && attr->type != ATTR_EA) continue;
++        if (attr->resident && attr->size > (ret ? ret->size : 0)) ret = attr;
++    }
++    return ret;
++}
++
+ /* make the records of a file from its attributes */
+ static NTSTATUS store_file( struct volume *volume, struct ntfs_file *file )
+ {
+@@ -1427,9 +1461,10 @@ static NTSTATUS store_file( struct volume *volume, struct ntfs_file *file )
+ 
+     need_list = get_file_size( file ) > space;
+     file->changed = TRUE;
+-    if (need_list && (attr = find_attr( file, ATTR_DATA, NULL )) && attr->resident && attr->size)
++    while (need_list && (attr = find_movable_attr( file )))
+     {
+         if ((status = make_nonresident( volume, attr ))) return status;
++        if (attr->type == ATTR_DATA && !attr->name_len) file->moved = TRUE;
+         need_list = get_file_size( file ) > space;
+     }
+ 
+@@ -1482,8 +1517,9 @@ static NTSTATUS set_attr_size( struct volume *volume, struct ntfs_file *file, st
+     file->changed = TRUE;
+     if (attr->resident)
+     {
+-        if (size <= attr->size || (size < get_record_space( ntfs ) &&
+-            get_file_size( file ) - align8( attr->size ) + align8( size ) <= get_record_space( ntfs )))
++        if (size <= attr->size || attr->type == ATTR_OBJECT_ID || attr->type == ATTR_EA_INFO ||
++            (size < get_record_space( ntfs ) &&
++             get_file_size( file ) - align8( attr->size ) + align8( size ) <= get_record_space( ntfs )))
+             return set_resident_size( attr, size );
+         if ((status = make_nonresident( volume, attr ))) return status;
+     }
+@@ -2311,18 +2347,45 @@ static NTSTATUS insert_key( struct volume *volume, struct ntfs_file *file, ULONG
+ }
+ 
+ /* add something to an index that isn't a directory */
+-static NTSTATUS insert_view_key( struct volume *volume, struct ntfs_file *file, const void *key, ULONG len )
++static NTSTATUS insert_view_key( struct volume *volume, struct ntfs_file *file, const void *key, ULONG len,
++                                 const void *data, ULONG size )
+ {
+-    BYTE entry[0x40] = {0};
++    BYTE entry[0x68] = {0};
+ 
+-    C_ASSERT( 0x10 + 0x20 <= sizeof(entry) );
+-    put_u16( entry, 0x10 + len );  /* there is no data */
+-    put_u16( entry + 0x08, 0x10 + align8( len ) );
++    if (0x10 + len + size > sizeof(entry)) return STATUS_INTERNAL_ERROR;
++    put_u16( entry, 0x10 + len );
++    put_u16( entry + 2, size );
++    put_u16( entry + 0x08, 0x10 + align8( len + size ) );
+     put_u16( entry + 0x0a, len );
+     memcpy( entry + 0x10, key, len );
++    memcpy( entry + 0x10 + len, data, size );
+     return insert_entry( volume, file, entry );
+ }
+ 
++/* get what belongs to a key, or change that */
++static NTSTATUS access_view_data( struct volume *volume, struct ntfs_file *file, const void *key, ULONG len,
++                                  void *data, ULONG size, BOOL write )
++{
++    struct path path;
++    NTSTATUS status;
++    BYTE *entry;
++
++    if (!(status = find_path( volume, file, key, len, TRUE, &path )))
++    {
++        entry = path_entry( &path );
++        if (get_u16( entry + 2 ) != size) status = STATUS_FILE_CORRUPT_ERROR;
++        else if (!write) memcpy( data, entry + get_u16( entry ), size );
++        else
++        {
++            memcpy( entry + get_u16( entry ), data, size );
++            if (!(status = write_node( volume, file, path.nodes[path.depth - 1] )) && path.depth == 1)
++                status = store_directory( volume, file );
++        }
++    }
++    free_path( &path );
++    return status;
++}
++
+ /* the directory doesn't need any blocks any more */
+ static void drop_blocks( struct volume *volume, struct ntfs_file *file )
+ {
+@@ -2486,7 +2549,7 @@ static void set_key_info( BYTE *key, const struct file_info *info )
+     put_u64( key + 0x28, directory ? 0 : info->alloc_size );
+     put_u64( key + 0x30, directory ? 0 : info->size );
+     put_u32( key + 0x38, flags | (directory ? KEY_DIRECTORY : 0) );
+-    put_u32( key + 0x3c, (flags & FILE_ATTRIBUTE_REPARSE_POINT) ? info->reparse_tag : 0 );
++    put_u32( key + 0x3c, (flags & FILE_ATTRIBUTE_REPARSE_POINT) ? info->reparse_tag : info->ea_size );
+ }
+ 
+ /* key must have space for the longest name; returns the size */
+@@ -2566,6 +2629,7 @@ static void set_entry_info( struct volume *volume, struct node *dir, const BYTE
+         info->size       = info->valid_size = get_u64( key + 0x30 );
+     }
+     if (flags & FILE_ATTRIBUTE_REPARSE_POINT) info->reparse_tag = get_u32( key + 0x3c );
++    else info->ea_size = get_u16( key + 0x3c );
+     info->name_len = key_name_len( key );
+     memcpy( info->name, key_name( key ), info->name_len * sizeof(WCHAR) );
+ 
+@@ -2697,7 +2761,24 @@ static NTSTATUS ntfs_next( struct node *dir, ULONGLONG *pos, struct file_info *i
+ 
+ static struct attr *get_data( const struct node *node )
+ {
+-    return find_attr( node->priv, ATTR_DATA, NULL );
++    return find_named_attr( node->priv, ATTR_DATA, node->info.name, node->is_stream ? node->info.name_len : 0 );
++}
++
++/* those of the file that a stream belongs to */
++static ULONG *get_attributes( struct node *node )
++{
++    return node->is_stream ? &node->parent->info.attributes : &node->info.attributes;
++}
++
++/* that depends on all streams */
++static void clear_sparse_attribute( struct node *node )
++{
++    const struct ntfs_file *file = node->priv;
++    struct attr *attr;
++
++    LIST_FOR_EACH_ENTRY( attr, &file->attrs, struct attr, entry )
++        if (attr->type == ATTR_DATA && (attr->flags & FLAG_SPARSE)) return;
++    *get_attributes( node ) &= ~FILE_ATTRIBUTE_SPARSE_FILE;
+ }
+ 
+ static NTSTATUS ntfs_open( struct node *node )
+@@ -2713,7 +2794,7 @@ static NTSTATUS ntfs_open( struct node *node )
+     directory = !!(file->flags & RECORD_DIRECTORY);
+     info->id    = get_ref( file );
+     info->links = max( count_links( file ), 1 );
+-    info->reparse_tag = 0;
++    info->reparse_tag = info->ea_size = 0;
+     if ((attr = find_attr( file, ATTR_STANDARD, NULL )) && attr->resident && attr->size >= 0x30)
+     {
+         info->creation_time = get_u64( attr->data );
+@@ -2730,6 +2811,7 @@ static NTSTATUS ntfs_open( struct node *node )
+         if (!access_attr( volume, attr, 0, tag, sizeof(tag), FALSE )) info->reparse_tag = get_u32( tag );
+         info->attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+     }
++    if ((attr = find_attr( file, ATTR_EA_INFO, NULL )) && attr->resident && attr->size >= 8) info->ea_size = get_u16( attr->data );
+     info->size = info->valid_size = info->alloc_size = 0;
+     if (directory)
+     {
+@@ -2754,8 +2836,9 @@ static void ntfs_close( struct node *node )
+     struct volume *volume = node->volume;
+     struct ntfs_file *file = node->priv;
+ 
++    if (!file) return;
+     /* that only happens if something has failed */
+-    if (file->changed && !node->deleted && volume->mounted && !volume->read_only) ntfs_update( node );
++    if ((file->changed || file->moved) && !node->deleted && volume->mounted && !volume->read_only) ntfs_update( node );
+     free_file( file );
+     node->priv = NULL;
+ }
+@@ -2883,7 +2966,7 @@ static NTSTATUS set_sparse( struct node *node, BOOL sparse )
+     {
+         if (attr->resident && (status = make_nonresident( volume, attr ))) return status;
+         attr->flags |= FLAG_SPARSE;
+-        node->info.attributes |= FILE_ATTRIBUTE_SPARSE_FILE;
++        *get_attributes( node ) |= FILE_ATTRIBUTE_SPARSE_FILE;
+     }
+     else
+     {
+@@ -2894,7 +2977,7 @@ static NTSTATUS set_sparse( struct node *node, BOOL sparse )
+             attr->unit = 0;
+         }
+         attr->flags &= ~FLAG_SPARSE;
+-        node->info.attributes &= ~FILE_ATTRIBUTE_SPARSE_FILE;
++        clear_sparse_attribute( node );
+     }
+     node->info.alloc_size = get_alloc_size( volume, attr );
+     return STATUS_SUCCESS;
+@@ -2980,8 +3063,8 @@ static NTSTATUS ntfs_next_range( struct node *node, ULONGLONG pos, ULONGLONG *st
+     return STATUS_SUCCESS;
+ }
+ 
+-/* get what is known about a directory; if nobody uses it, the caller has to free that */
+-static NTSTATUS get_directory( struct volume *volume, ULONGLONG ref, struct ntfs_file **ret, BOOL *temporary )
++/* get what is known about a file; if nobody uses it, the caller has to free that */
++static NTSTATUS get_used_file( struct volume *volume, ULONGLONG ref, struct ntfs_file **ret, BOOL *temporary )
+ {
+     struct node *node;
+ 
+@@ -3011,7 +3094,7 @@ static NTSTATUS update_entry( struct volume *volume, struct attr *attr, ULONGLON
+     BOOL temporary;
+     BYTE *entry;
+ 
+-    if ((status = get_directory( volume, parent, &dir, &temporary ))) return status;
++    if ((status = get_used_file( volume, parent, &dir, &temporary ))) return status;
+     status = find_path( volume, dir, key_name( attr->data ), key_name_len( attr->data ), TRUE, &path );
+     if (!status)
+     {
+@@ -3047,9 +3130,14 @@ static NTSTATUS ntfs_update( struct node *node )
+     struct volume *volume = node->volume;
+     struct ntfs_file *file = node->priv;
+     struct attr *attr, *data;
++    struct node *stream;
+     NTSTATUS status, err;
+ 
++    if (node->is_stream) node = node->parent;
+     if ((status = mark_volume( volume ))) return status;
++    LIST_FOR_EACH_ENTRY( stream, &node->streams, struct node, entry )
++        if (!stream->deleted && (attr = get_data( stream )))
++            attr->valid = attr->resident ? attr->size : min( stream->info.valid_size, attr->size );
+     set_standard_info( file, &node->info );
+     if (file->flags & RECORD_DIRECTORY) data = NULL;
+     else if ((data = find_attr( file, ATTR_DATA, NULL )))
+@@ -3062,6 +3150,9 @@ static NTSTATUS ntfs_update( struct node *node )
+         if ((status = store_file( volume, file ))) return status;
+     }
+     while (data && node->info.alloc_size != get_alloc_size( volume, data ));  /* there wasn't enough space in the record */
++    file->moved = FALSE;
++    LIST_FOR_EACH_ENTRY( stream, &node->streams, struct node, entry )
++        if (!stream->deleted && (attr = get_data( stream ))) stream->info.alloc_size = get_alloc_size( volume, attr );
+ 
+     LIST_FOR_EACH_ENTRY( attr, &file->attrs, struct attr, entry )
+         if (is_name_attr( attr ) && (err = update_entry( volume, attr, get_ref( file )))) status = err;
+@@ -3421,58 +3512,85 @@ static NTSTATUS ntfs_get_reparse( struct node *node, void *data, ULONG *size )
+     return access_attr( node->volume, attr, 0, data, attr->size, FALSE );
+ }
+ 
++/* give a file other attributes without a name; the old ones stay if that fails */
++static NTSTATUS replace_attrs( struct volume *volume, struct ntfs_file *file, const struct contents *contents, ULONG count )
++{
++    struct ntfs_volume *ntfs = volume->priv;
++    struct attr *attrs[2] = {0}, *old[2] = {0};
++    NTSTATUS status = STATUS_SUCCESS;
++    ULONG i;
++
++    for (i = 0; i < count; i++) if ((old[i] = find_attr( file, contents[i].type, NULL ))) list_remove( &old[i]->entry );
++    for (i = 0; i < count && !status; i++)
++    {
++        if (!contents[i].size) continue;
++        if ((status = new_resident_attr( ntfs, file, contents[i].type, NULL, NULL, 0, &attrs[i] ))) break;
++        if (!(status = set_attr_size( volume, file, attrs[i], contents[i].size )) &&
++            !(status = access_attr( volume, attrs[i], 0, (void *)contents[i].data, contents[i].size, TRUE )))
++            attrs[i]->valid = contents[i].size;
++    }
++    if (!status) status = store_file( volume, file );
++    for (i = 0; i < count; i++)
++    {
++        struct attr *drop = status ? attrs[i] : old[i];
++
++        if (drop)
++        {
++            if (!drop->resident) free_run_list( volume, &drop->runs, 0 );
++            if (status) list_remove( &drop->entry );
++            free_attr( drop );
++        }
++        if (status && old[i]) add_attr( ntfs, file, old[i] );
++    }
++    if (status)
++    {
++        ntfs->keep_reserve = FALSE;
++        store_file( volume, file );
++    }
++    return status;
++}
++
+ /* the size is 0 if it is no reparse point any more */
+ static NTSTATUS set_reparse( struct node *node, const void *data, ULONG size )
+ {
+-    struct attr *attr, *old = find_attr( node->priv, ATTR_REPARSE, NULL );
+     struct volume *volume = node->volume;
+     struct ntfs_volume *ntfs = volume->priv;
+     struct ntfs_file *file = node->priv, *view;
+-    NTSTATUS status = STATUS_SUCCESS;
++    struct contents contents = { ATTR_REPARSE, data, size };
++    BOOL old = !!find_attr( file, ATTR_REPARSE, NULL );
++    NTSTATUS status;
+     BYTE key[12];
+ 
+     if (!size && !old) return STATUS_NOT_A_REPARSE_POINT;
+     if ((status = mark_volume( volume ))) return status;
+     view = get_view( volume, L"$Reparse", &reparse_index, &ntfs->reparse_file );
++    if (view && size && !old)
++    {
++        status = insert_view_key( volume, view, key, make_reparse_key( key, get_u32( data ), file ), NULL, 0 );
++        if (status && status != STATUS_OBJECT_NAME_COLLISION) return status;
++    }
++    else if (view && !size)
++    {
++        status = remove_key( volume, view, key, make_reparse_key( key, node->info.reparse_tag, file ));
++        if (status && status != STATUS_OBJECT_NAME_NOT_FOUND) return status;
++    }
++    if ((status = replace_attrs( volume, file, &contents, 1 )))
++    {
++        ntfs->keep_reserve = FALSE;
++        if (view && size && !old) remove_key( volume, view, key, sizeof(key) );
++        else if (view && !size) insert_view_key( volume, view, key, sizeof(key), NULL, 0 );
++        return status;
++    }
+     if (size)
+     {
+-        /* the old one stays until the new one is on the disk */
+-        if ((status = new_resident_attr( ntfs, file, ATTR_REPARSE, NULL, NULL, 0, &attr ))) return status;
+-        if (old) list_remove( &old->entry );
+-        if (!(status = set_attr_size( volume, file, attr, size )) &&
+-            !(status = access_attr( volume, attr, 0, (void *)data, size, TRUE ))) attr->valid = size;
+-        if (!status && !old && view)
+-            status = insert_view_key( volume, view, key, make_reparse_key( key, get_u32( data ), file ));
+-        if (status == STATUS_OBJECT_NAME_COLLISION) status = STATUS_SUCCESS;
+-        if (!status && (status = store_file( volume, file )) && !old && view)
+-            remove_key( volume, view, key, sizeof(key) );
+-        if (status)
+-        {
+-            if (!attr->resident) free_run_list( volume, &attr->runs, 0 );
+-            list_remove( &attr->entry );
+-            free_attr( attr );
+-            if (old) add_attr( ntfs, file, old );
+-            ntfs->keep_reserve = FALSE;
+-            store_file( volume, file );
+-            return status;
+-        }
+         node->info.reparse_tag = get_u32( data );
+         node->info.attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+     }
+     else
+     {
+-        make_reparse_key( key, node->info.reparse_tag, file );
+-        if (view && (status = remove_key( volume, view, key, sizeof(key) )) && status != STATUS_OBJECT_NAME_NOT_FOUND)
+-            return status;
+-        list_remove( &old->entry );
+         node->info.reparse_tag = 0;
+         node->info.attributes &= ~FILE_ATTRIBUTE_REPARSE_POINT;
+     }
+-    if (old)
+-    {
+-        if (!old->resident) free_run_list( volume, &old->runs, 0 );
+-        free_attr( old );
+-    }
+     ntfs->keep_reserve = FALSE;
+     return ntfs_update( node );
+ }
+@@ -3488,6 +3606,455 @@ static NTSTATUS ntfs_set_reparse( struct node *node, const void *data, ULONG siz
+     return status;
+ }
+ 
++/***********************************************************************
++ *           streams
++ */
++
++static void set_stream_info( const struct volume *volume, const struct attr *attr, struct file_info *info )
++{
++    memset( info, 0, sizeof(*info) );
++    info->size       = attr->size;
++    info->valid_size = attr->valid;
++    info->alloc_size = get_alloc_size( volume, attr );
++    info->name_len   = attr->name_len;
++    memcpy( info->name, attr->name, attr->name_len * sizeof(WCHAR) );
++}
++
++static NTSTATUS ntfs_find_stream( struct node *node, const UNICODE_STRING *name, struct file_info *info )
++{
++    const struct ntfs_file *file = node->priv;
++    ULONG len = name->Length / sizeof(WCHAR);
++    struct attr *attr, *found = find_named_attr( file, ATTR_DATA, name->Buffer, len );
++
++    if (!found)
++    {
++        LIST_FOR_EACH_ENTRY( attr, &file->attrs, struct attr, entry )
++        {
++            if (attr->type != ATTR_DATA || attr->name_len != len) continue;
++            if (compare_names( node->volume->priv, attr->name, len, name->Buffer, len, FALSE )) continue;
++            found = attr;
++            break;
++        }
++    }
++    if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
++    set_stream_info( node->volume, found, info );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS ntfs_next_stream( struct node *node, ULONG *pos, struct file_info *info )
++{
++    const struct ntfs_file *file = node->priv;
++    struct attr *attr;
++    ULONG skip = *pos;
++
++    LIST_FOR_EACH_ENTRY( attr, &file->attrs, struct attr, entry )
++    {
++        if (attr->type != ATTR_DATA || skip--) continue;
++        ++*pos;
++        set_stream_info( node->volume, attr, info );
++        return STATUS_SUCCESS;
++    }
++    return STATUS_NO_MORE_FILES;
++}
++
++static NTSTATUS ntfs_create_stream( struct node *node, const UNICODE_STRING *name, struct file_info *info )
++{
++    struct volume *volume = node->volume;
++    struct ntfs_volume *ntfs = volume->priv;
++    struct ntfs_file *file = node->priv;
++    struct attr *attr;
++    NTSTATUS status;
++
++    if ((status = mark_volume( volume ))) return status;
++    if ((status = new_named_attr( ntfs, file, ATTR_DATA, name->Buffer, name->Length / sizeof(WCHAR), NULL, 0, &attr )))
++        return status;
++    ntfs->keep_reserve = TRUE;
++    status = store_file( volume, file );
++    ntfs->keep_reserve = FALSE;
++    if (!status)
++    {
++        set_stream_info( volume, attr, info );
++        return STATUS_SUCCESS;
++    }
++    list_remove( &attr->entry );
++    free_attr( attr );
++    store_file( volume, file );
++    return status;
++}
++
++static NTSTATUS ntfs_remove_stream( struct node *stream )
++{
++    struct volume *volume = stream->volume;
++    struct attr *attr = get_data( stream );
++    struct ntfs_file *file = stream->priv;
++    NTSTATUS status;
++
++    if (!attr) return STATUS_FILE_CORRUPT_ERROR;
++    if ((status = mark_volume( volume ))) return status;
++    list_remove( &attr->entry );
++    if ((status = store_file( volume, file )))
++    {
++        add_attr( volume->priv, file, attr );
++        return status;
++    }
++    if (!attr->resident) free_run_list( volume, &attr->runs, 0 );
++    if (attr->flags & FLAG_SPARSE) clear_sparse_attribute( stream );
++    free_attr( attr );
++    stream->info.size = stream->info.valid_size = stream->info.alloc_size = 0;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS ntfs_rename_stream( struct node *stream, const UNICODE_STRING *name )
++{
++    struct volume *volume = stream->volume;
++    struct attr *attr = get_data( stream ), *other;
++    struct ntfs_volume *ntfs = volume->priv;
++    struct ntfs_file *file = stream->priv;
++    NTSTATUS status;
++
++    if (!attr) return STATUS_FILE_CORRUPT_ERROR;
++    if ((status = mark_volume( volume ))) return status;
++    if (!(other = alloc_attr( ATTR_DATA, name->Buffer, name->Length / sizeof(WCHAR) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    other->flags    = attr->flags;
++    other->unit     = attr->unit;
++    other->resident = attr->resident;
++    other->data     = attr->data;
++    other->data_max = attr->data_max;
++    other->runs     = attr->runs;
++    other->size     = attr->size;
++    other->valid    = attr->valid;
++    list_remove( &attr->entry );
++    add_attr( ntfs, file, other );
++    ntfs->keep_reserve = TRUE;
++    status = store_file( volume, file );
++    ntfs->keep_reserve = FALSE;
++    if (!status)
++    {
++        mem_free( attr );  /* everything else belongs to the other one */
++        return STATUS_SUCCESS;
++    }
++    /* the contents may have moved */
++    attr->resident = other->resident;
++    attr->data     = other->data;
++    attr->data_max = other->data_max;
++    attr->runs     = other->runs;
++    list_remove( &other->entry );
++    mem_free( other );
++    add_attr( ntfs, file, attr );
++    store_file( volume, file );
++    return status;
++}
++
++/***********************************************************************
++ *           numbers and ids
++ */
++
++/* all names of a file, without the short ones */
++static NTSTATUS ntfs_next_link( struct volume *volume, ULONGLONG id, ULONG *pos, ULONGLONG *parent, struct file_info *info )
++{
++    ULONG skip = *pos;
++    struct ntfs_file *file;
++    struct attr *attr, *other;
++    NTSTATUS status;
++    BOOL temporary;
++
++    if (ref_number( id ) < 16 && ref_number( id ) != NUMBER_ROOT) return STATUS_ACCESS_DENIED;
++    if ((status = get_used_file( volume, id, &file, &temporary )))
++        return status == STATUS_FILE_CORRUPT_ERROR || status == STATUS_END_OF_FILE ? STATUS_INVALID_PARAMETER : status;
++    if (id >> 48 && id >> 48 != file->seq) status = STATUS_INVALID_PARAMETER;
++    else
++    {
++        status = STATUS_NO_MORE_FILES;
++        LIST_FOR_EACH_ENTRY( attr, &file->attrs, struct attr, entry )
++        {
++            if (!is_name_attr( attr ) || attr->data[0x41] == NAME_DOS || skip--) continue;
++            ++*pos;
++            memset( info, 0, sizeof(*info) );
++            info->id = get_ref( file );
++            info->links = count_links( file );
++            info->name_len = key_name_len( attr->data );
++            memcpy( info->name, key_name( attr->data ), info->name_len * sizeof(WCHAR) );
++            *parent = get_u64( attr->data );
++            if (attr->data[0x41] == NAME_WIN32 && (other = find_other_name( file, *parent, NAME_DOS )) &&
++                key_name_len( other->data ) <= ARRAY_SIZE(info->short_name))
++            {
++                info->short_len = key_name_len( other->data );
++                memcpy( info->short_name, key_name( other->data ), info->short_len * sizeof(WCHAR) );
++            }
++            status = STATUS_SUCCESS;
++            break;
++        }
++    }
++    if (temporary) free_file( file );
++    return status;
++}
++
++/* what the index of object ids knows about one: the number of the file, and the ids that it had when it was new */
++#define OBJECT_DATA_SIZE 0x38
++
++static struct ntfs_file *get_objects( struct volume *volume )
++{
++    struct ntfs_volume *ntfs = volume->priv;
++
++    return get_view( volume, L"$ObjId", &object_index, &ntfs->object_file );
++}
++
++static NTSTATUS ntfs_find_object( struct volume *volume, const BYTE *object_id, ULONGLONG *id )
++{
++    struct ntfs_file *view = get_objects( volume );
++    BYTE data[OBJECT_DATA_SIZE];
++    NTSTATUS status;
++
++    if (!view) return STATUS_INVALID_PARAMETER;
++    if (!(status = access_view_data( volume, view, object_id, 16, data, sizeof(data), FALSE ))) *id = get_u64( data );
++    return status;
++}
++
++static NTSTATUS get_object_id( struct volume *volume, struct ntfs_file *file, FILE_OBJECTID_BUFFER *id )
++{
++    struct attr *attr = find_attr( file, ATTR_OBJECT_ID, NULL );
++    struct ntfs_file *view = get_objects( volume );
++    BYTE data[OBJECT_DATA_SIZE];
++
++    memset( id, 0, sizeof(*id) );
++    if (!attr || !attr->resident || attr->size < sizeof(id->ObjectId)) return STATUS_OBJECTID_NOT_FOUND;
++    memcpy( id, attr->data, min( attr->size, sizeof(*id) ));
++    if (view && !access_view_data( volume, view, id->ObjectId, sizeof(id->ObjectId), data, sizeof(data), FALSE ))
++        memcpy( id->ExtendedInfo, data + 8, sizeof(id->ExtendedInfo) );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS ntfs_get_volume_id( struct volume *volume, FILE_OBJECTID_BUFFER *id )
++{
++    struct ntfs_volume *ntfs = volume->priv;
++    NTSTATUS status = get_object_id( volume, ntfs->volume_file, id );
++
++    return status == STATUS_OBJECTID_NOT_FOUND ? STATUS_OBJECT_NAME_NOT_FOUND : status;
++}
++
++/* an id for a file that has none, or NULL to remove it */
++static NTSTATUS set_object_id( struct node *node, const FILE_OBJECTID_BUFFER *id )
++{
++    struct contents contents = { ATTR_OBJECT_ID, id ? id->ObjectId : NULL, id ? sizeof(id->ObjectId) : 0 };
++    struct volume *volume = node->volume;
++    struct ntfs_file *file = node->priv, *view = get_objects( volume );
++    struct ntfs_volume *ntfs = volume->priv;
++    BYTE data[OBJECT_DATA_SIZE];
++    FILE_OBJECTID_BUFFER old;
++    LARGE_INTEGER now;
++    NTSTATUS status;
++
++    if (!view) return STATUS_VOLUME_NOT_UPGRADED;
++    if (!id && (status = get_object_id( volume, file, &old ))) return status;
++    if ((status = mark_volume( volume ))) return status;
++    put_u64( data, get_ref( file ));
++    if (id)
++    {
++        memcpy( data + 8, id->ExtendedInfo, sizeof(id->ExtendedInfo) );
++        ntfs->keep_reserve = TRUE;
++        status = insert_view_key( volume, view, id->ObjectId, sizeof(id->ObjectId), data, sizeof(data) );
++        if (status == STATUS_OBJECT_NAME_COLLISION) status = STATUS_DUPLICATE_NAME;
++    }
++    else
++    {
++        memcpy( data + 8, old.ExtendedInfo, sizeof(old.ExtendedInfo) );
++        status = remove_key( volume, view, old.ObjectId, sizeof(old.ObjectId) );
++        if (status == STATUS_OBJECT_NAME_NOT_FOUND) status = STATUS_SUCCESS;
++    }
++    if (!status && (status = replace_attrs( volume, file, &contents, 1 )))
++    {
++        ntfs->keep_reserve = FALSE;
++        if (id) remove_key( volume, view, id->ObjectId, sizeof(id->ObjectId) );
++        else insert_view_key( volume, view, old.ObjectId, sizeof(old.ObjectId), data, sizeof(data) );
++    }
++    ntfs->keep_reserve = FALSE;
++    if (status) return status;
++    KeQuerySystemTime( &now );
++    node->info.change_time = now.QuadPart;
++    return ntfs_update( node );
++}
++
++static NTSTATUS create_object_id( struct node *node, FILE_OBJECTID_BUFFER *id )
++{
++    NTSTATUS status = get_object_id( node->volume, node->priv, id );
++    FILE_OBJECTID_BUFFER volume_id;
++    UUID uuid;
++
++    if (status != STATUS_OBJECTID_NOT_FOUND) return status;
++    if (node->volume->read_only) return STATUS_MEDIA_WRITE_PROTECTED;
++    if (!NT_SUCCESS( status = ExUuidCreate( &uuid ))) return status;
++    memcpy( id->ObjectId, &uuid, sizeof(uuid) );
++    if (!ntfs_get_volume_id( node->volume, &volume_id )) memcpy( id->BirthVolumeId, volume_id.ObjectId, sizeof(id->BirthVolumeId) );
++    memcpy( id->BirthObjectId, id->ObjectId, sizeof(id->BirthObjectId) );
++    return set_object_id( node, id );
++}
++
++static NTSTATUS get_volume_data( struct volume *volume, void *buffer, ULONG *size )
++{
++    const struct ntfs_volume *ntfs = volume->priv;
++    const struct run_list *runs = &ntfs->mft_data->runs;
++    NTFS_VOLUME_DATA_BUFFER *info = buffer;
++    NTFS_EXTENDED_VOLUME_DATA *extended = (NTFS_EXTENDED_VOLUME_DATA *)(info + 1);
++    ULONG out_size = *size;
++
++    if (out_size < sizeof(*info)) return STATUS_BUFFER_TOO_SMALL;
++    memset( info, 0, sizeof(*info) );
++    info->VolumeSerialNumber.QuadPart  = volume->serial;
++    info->NumberSectors.QuadPart       = volume->size / volume->sector_size;
++    info->TotalClusters.QuadPart       = volume->total_clusters;
++    info->FreeClusters.QuadPart        = volume->free_clusters;
++    info->BytesPerSector               = volume->sector_size;
++    info->BytesPerCluster              = volume->cluster_size;
++    info->BytesPerFileRecordSegment    = ntfs->record_size;
++    info->ClustersPerFileRecordSegment = ntfs->record_size / volume->cluster_size;
++    info->MftValidDataLength.QuadPart  = ntfs->mft_data->valid;
++    info->MftStartLcn.QuadPart         = runs->runs[0].cluster;
++    info->Mft2StartLcn.QuadPart        = ntfs->mirror / volume->cluster_size;
++    /* no part of the volume is kept for it */
++    info->MftZoneStart.QuadPart        = runs->runs[runs->count - 1].cluster + runs->runs[runs->count - 1].count;
++    info->MftZoneEnd.QuadPart          = info->MftZoneStart.QuadPart;
++    *size = sizeof(*info);
++    if (out_size >= sizeof(*info) + sizeof(*extended))
++    {
++        extended->ByteCount    = sizeof(*extended);
++        extended->MajorVersion = ntfs->volume_info->data[8];
++        extended->MinorVersion = ntfs->volume_info->data[9];
++        *size += sizeof(*extended);
++    }
++    return STATUS_SUCCESS;
++}
++
++/* in and out are the same memory */
++static NTSTATUS ntfs_control( struct node *node, ULONG code, const void *in, ULONG in_size, void *out, ULONG *out_size )
++{
++    struct volume *volume = node->volume;
++    BYTE data[OBJECT_DATA_SIZE];
++    ULONG size = *out_size;
++    FILE_OBJECTID_BUFFER id;
++    LARGE_INTEGER now;
++    NTSTATUS status;
++
++    if (code == FSCTL_GET_NTFS_VOLUME_DATA) return get_volume_data( volume, out, out_size );
++
++    *out_size = 0;
++    if (code == FSCTL_SET_OBJECT_ID && in_size != sizeof(id)) return STATUS_INVALID_PARAMETER;
++    if (code == FSCTL_SET_OBJECT_ID_EXTENDED && in_size != sizeof(id.ExtendedInfo)) return STATUS_INVALID_PARAMETER;
++    if (volume->read_only && code != FSCTL_GET_OBJECT_ID && code != FSCTL_CREATE_OR_GET_OBJECT_ID)
++        return STATUS_MEDIA_WRITE_PROTECTED;
++    if (!get_objects( volume )) return STATUS_VOLUME_NOT_UPGRADED;
++
++    switch (code)
++    {
++    case FSCTL_GET_OBJECT_ID:
++    case FSCTL_CREATE_OR_GET_OBJECT_ID:
++        if (size < sizeof(id)) return STATUS_INVALID_PARAMETER;
++        status = code == FSCTL_GET_OBJECT_ID ? get_object_id( volume, node->priv, &id ) : create_object_id( node, &id );
++        if (status) return status;
++        memcpy( out, &id, sizeof(id) );
++        *out_size = sizeof(id);
++        return STATUS_SUCCESS;
++
++    case FSCTL_SET_OBJECT_ID:
++        if (find_attr( node->priv, ATTR_OBJECT_ID, NULL )) return STATUS_OBJECT_NAME_COLLISION;
++        return set_object_id( node, in );
++
++    case FSCTL_SET_OBJECT_ID_EXTENDED:
++        if ((status = get_object_id( volume, node->priv, &id ))) return status;
++        if ((status = mark_volume( volume ))) return status;
++        put_u64( data, get_ref( node->priv ));
++        memcpy( data + 8, in, sizeof(id.ExtendedInfo) );
++        if ((status = access_view_data( volume, get_objects( volume ), id.ObjectId, sizeof(id.ObjectId),
++                                        data, sizeof(data), TRUE ))) return status;
++        KeQuerySystemTime( &now );
++        node->info.change_time = now.QuadPart;
++        return ntfs_update( node );
++
++    case FSCTL_DELETE_OBJECT_ID:
++        status = set_object_id( node, NULL );
++        return status == STATUS_OBJECTID_NOT_FOUND ? STATUS_SUCCESS : status;
++
++    default:
++        return STATUS_INVALID_DEVICE_REQUEST;
++    }
++}
++
++/***********************************************************************
++ *           extended attributes
++ */
++
++/* here, there is always a distance to the next one, and none for programs */
++static NTSTATUS check_eas( BYTE *data, ULONG size )
++{
++    ULONG header = offsetof( FILE_FULL_EA_INFORMATION, EaName ), pos = 0, len;
++    FILE_FULL_EA_INFORMATION *ea;
++
++    for (;;)
++    {
++        ea = (FILE_FULL_EA_INFORMATION *)(data + pos);
++        if (size - pos < header) return STATUS_EA_CORRUPT_ERROR;
++        len = header + ea->EaNameLength + 1 + ea->EaValueLength;
++        if (size - pos < len || (ea->NextEntryOffset && ea->NextEntryOffset < len) || (ea->NextEntryOffset & 3))
++            return STATUS_EA_CORRUPT_ERROR;
++        if (!ea->NextEntryOffset || ea->NextEntryOffset >= size - pos) break;
++        pos += ea->NextEntryOffset;
++    }
++    ea->NextEntryOffset = 0;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS ntfs_get_eas( struct node *node, void **data, ULONG *size )
++{
++    struct attr *attr = find_attr( node->priv, ATTR_EA, NULL );
++    NTSTATUS status;
++
++    *data = NULL;
++    *size = 0;
++    if (!attr || !attr->size) return STATUS_SUCCESS;
++    if (attr->size > 0x40000) return STATUS_EA_CORRUPT_ERROR;
++    if (!(*data = mem_alloc( attr->size ))) return STATUS_INSUFFICIENT_RESOURCES;
++    *size = attr->size;
++    if ((status = access_attr( node->volume, attr, 0, *data, attr->size, FALSE )) ||
++        (status = check_eas( *data, attr->size )))
++    {
++        mem_free( *data );
++        *data = NULL;
++    }
++    return status;
++}
++
++/* data is a list in which each entry has its size, also the last one */
++static NTSTATUS ntfs_set_eas( struct node *node, const void *data, ULONG size )
++{
++    struct ntfs_volume *ntfs = node->volume->priv;
++    struct contents contents[2] = { { ATTR_EA_INFO }, { ATTR_EA, data, size } };
++    const FILE_FULL_EA_INFORMATION *ea;
++    ULONG pos, packed = 0, needed = 0;
++    BYTE info[8];
++    NTSTATUS status;
++
++    for (pos = 0; pos < size; pos += ea->NextEntryOffset)
++    {
++        ea = (const FILE_FULL_EA_INFORMATION *)((const BYTE *)data + pos);
++        packed += 5 + ea->EaNameLength + ea->EaValueLength;
++        if (ea->Flags & FILE_NEED_EA) needed++;
++    }
++    if (packed > 0x10000 - 5) return STATUS_EA_TOO_LARGE;
++    put_u16( info, packed );
++    put_u16( info + 2, needed );
++    put_u32( info + 4, size );
++    if (size)
++    {
++        contents[0].data = info;
++        contents[0].size = sizeof(info);
++    }
++    if ((status = mark_volume( node->volume ))) return status;
++    ntfs->keep_reserve = TRUE;
++    status = replace_attrs( node->volume, node->priv, contents, ARRAY_SIZE(contents) );
++    ntfs->keep_reserve = FALSE;
++    if (!status) node->info.ea_size = packed;
++    return status;
++}
++
+ static NTSTATUS check_log( struct volume *volume, BOOL *clean )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+@@ -3629,7 +4196,11 @@ static NTSTATUS ntfs_sync( struct volume *volume )
+     if (!ntfs->marked) return STATUS_SUCCESS;
+     /* these weren't possible before */
+     LIST_FOR_EACH_ENTRY( node, &volume->nodes, struct node, entry )
+-        if (node->priv && !node->deleted && ((struct ntfs_file *)node->priv)->changed) ntfs_update( node );
++    {
++        struct ntfs_file *file = node->priv;
++
++        if (file && !node->deleted && (file->changed || file->moved)) ntfs_update( node );
++    }
+     if (ntfs->reparse_file && ntfs->reparse_file->changed) store_file( volume, ntfs->reparse_file );
+     if (ntfs->object_file && ntfs->object_file->changed) store_file( volume, ntfs->object_file );
+     if (ntfs->mft->changed) store_file( volume, ntfs->mft );
+@@ -3800,7 +4371,7 @@ static NTSTATUS ntfs_mount( struct volume *volume )
+     volume->cluster_size   = sector_size * sectors;
+     total                  = get_u64( boot + 0x28 );
+     volume->total_clusters = total / sectors;
+-    volume->serial         = get_u32( boot + 0x48 );
++    volume->serial         = get_u64( boot + 0x48 );
+     mft                    = get_u64( boot + 0x30 );
+     ntfs->record_size      = get_boot_size( volume, boot[0x40] );
+     ntfs->index_size       = get_boot_size( volume, boot[0x44] );
+@@ -3857,30 +4428,42 @@ failed:
+ 
+ const struct fs_ops ntfs_ops =
+ {
+-    .name        = L"NTFS",
+-    .attributes  = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK |
+-                   FILE_FILE_COMPRESSION | FILE_SUPPORTS_SPARSE_FILES | FILE_SUPPORTS_HARD_LINKS |
+-                   FILE_SUPPORTS_REPARSE_POINTS,
+-    .dot_entries = TRUE,
+-    .mount       = ntfs_mount,
+-    .unmount     = ntfs_unmount,
+-    .find        = ntfs_find,
+-    .next        = ntfs_next,
+-    .open        = ntfs_open,
+-    .close       = ntfs_close,
+-    .read        = ntfs_read,
+-    .write       = ntfs_write,
+-    .set_size    = ntfs_set_size,
+-    .create      = ntfs_create,
+-    .remove      = ntfs_remove,
+-    .rename      = ntfs_rename,
+-    .link        = ntfs_link,
+-    .update      = ntfs_update,
+-    .set_label   = ntfs_set_label,
+-    .sync        = ntfs_sync,
+-    .set_sparse  = ntfs_set_sparse,
+-    .clear       = ntfs_clear,
+-    .next_range  = ntfs_next_range,
+-    .get_reparse = ntfs_get_reparse,
+-    .set_reparse = ntfs_set_reparse,
++    .name          = L"NTFS",
++    .attributes    = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK |
++                     FILE_FILE_COMPRESSION | FILE_SUPPORTS_SPARSE_FILES | FILE_SUPPORTS_HARD_LINKS |
++                     FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_OBJECT_IDS | FILE_NAMED_STREAMS |
++                     FILE_SUPPORTS_EXTENDED_ATTRIBUTES | FILE_SUPPORTS_OPEN_BY_FILE_ID,
++    .dot_entries   = TRUE,
++    .mount         = ntfs_mount,
++    .unmount       = ntfs_unmount,
++    .find          = ntfs_find,
++    .next          = ntfs_next,
++    .open          = ntfs_open,
++    .close         = ntfs_close,
++    .read          = ntfs_read,
++    .write         = ntfs_write,
++    .set_size      = ntfs_set_size,
++    .create        = ntfs_create,
++    .remove        = ntfs_remove,
++    .rename        = ntfs_rename,
++    .link          = ntfs_link,
++    .update        = ntfs_update,
++    .set_label     = ntfs_set_label,
++    .sync          = ntfs_sync,
++    .set_sparse    = ntfs_set_sparse,
++    .clear         = ntfs_clear,
++    .next_range    = ntfs_next_range,
++    .get_reparse   = ntfs_get_reparse,
++    .set_reparse   = ntfs_set_reparse,
++    .find_stream   = ntfs_find_stream,
++    .next_stream   = ntfs_next_stream,
++    .create_stream = ntfs_create_stream,
++    .remove_stream = ntfs_remove_stream,
++    .rename_stream = ntfs_rename_stream,
++    .next_link     = ntfs_next_link,
++    .find_object   = ntfs_find_object,
++    .get_volume_id = ntfs_get_volume_id,
++    .get_eas       = ntfs_get_eas,
++    .set_eas       = ntfs_set_eas,
++    .control       = ntfs_control,
+ };
+-- 
+2.43.0
+

@@ -1,0 +1,1543 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 08:24:54 +0000
+Subject: [PATCH] ndis.sys: Support filter drivers for NDIS 5.
+
+Before there were light-weight filters, an intermediate driver could be a
+filter: a protocol that opens an adapter, and has another adapter that
+everything else uses in place of the first one.  Here the network above is
+the one of Linux, so that the second adapter can't have an interface.  The
+driver gets its frames, requests and link changes as one of the filters of
+the adapter below.
+---
+ dlls/ndis.sys/Makefile.in    |   1 +
+ dlls/ndis.sys/filter5.c      | 766 +++++++++++++++++++++++++++++++++++
+ dlls/ndis.sys/intermediate.c |   4 +
+ dlls/ndis.sys/miniport.c     | 185 ++++++---
+ dlls/ndis.sys/ndis_private.h |  28 ++
+ dlls/ndis.sys/port.c         |   5 +-
+ dlls/ndis.sys/protocol.c     |  89 +++-
+ dlls/ndis.sys/protocol5.c    |  27 +-
+ dlls/ndis.sys/unixlib.c      |   7 +-
+ include/ddk/ndis.h           |   4 +
+ 10 files changed, 1030 insertions(+), 86 deletions(-)
+ create mode 100644 dlls/ndis.sys/filter5.c
+
+diff --git a/dlls/ndis.sys/Makefile.in b/dlls/ndis.sys/Makefile.in
+index d9811d02..16a05429 100644
+--- a/dlls/ndis.sys/Makefile.in
++++ b/dlls/ndis.sys/Makefile.in
+@@ -10,6 +10,7 @@ SOURCES = \
+ 	config.c \
+ 	dhcp.c \
+ 	filter.c \
++	filter5.c \
+ 	intermediate.c \
+ 	lib.c \
+ 	main.c \
+diff --git a/dlls/ndis.sys/filter5.c b/dlls/ndis.sys/filter5.c
+new file mode 100644
+index 00000000..d3670ea7
+--- /dev/null
++++ b/dlls/ndis.sys/filter5.c
+@@ -0,0 +1,766 @@
++/*
++ * Filter drivers of NDIS 5
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/wdm.h"
++#include "ddk/ntifs.h"
++#include "ndis_private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ndis);
++
++/* Before there were drivers that are nothing but a filter, an intermediate driver could be one: it is a protocol for
++ * an adapter, and makes one adapter that everything else uses instead.  What is above here is Linux, so that this
++ * adapter has no interface.  It is one of the filters of the adapter below, with the functions in this file. */
++
++#define SERVICES_CLASS_KEY L"System\\CurrentControlSet\\Control\\Network\\{4D36E974-E325-11CE-BFC1-08002BE10318}"
++
++/* characteristics of a component, as in netcfgx.h */
++#define NCF_FILTER    0x00400
++#define NCF_LW_FILTER 0x40000
++
++#define MAX_AT_ONCE  64
++#define MAX_PENDING  2048   /* frames of the driver that others may keep */
++
++struct filter5
++{
++    struct list          entry;
++    NDIS_HANDLE          handle;     /* of the filter */
++    struct protocol     *protocol;
++    const struct port   *port;
++    struct binding      *binding;
++    struct port_open    *open;       /* the adapter below, for the driver */
++    struct ndis_adapter *adapter;    /* what the driver has made for those above */
++    WCHAR                guid[39];   /* of that */
++    WCHAR               *section;    /* key with the settings of the driver for the adapter below */
++    NDIS_HANDLE          pool;
++    BOOL                 running;
++    LONG                 active;     /* threads that have to do with frames */
++    LONG                 pending;    /* frames of the driver that others have */
++};
++
++/* a packet of the driver, in ProtocolReserved of the list that is sent for it */
++struct sent_packet
++{
++    NDIS_PACKET      *packet;
++    struct port_open *open;
++};
++C_ASSERT( sizeof(struct sent_packet) <= sizeof(((NET_BUFFER_LIST *)0)->ProtocolReserved) );
++
++/* a request for the adapter below, and who it is from */
++struct own_request
++{
++    NDIS_OID_REQUEST  request;
++    NDIS_OID_REQUEST *from_above;
++    NDIS_REQUEST     *from_driver;
++    struct port_open *open;
++};
++
++static struct list filters = LIST_INIT( filters );
++static CRITICAL_SECTION filters_cs;
++static CRITICAL_SECTION_DEBUG filters_cs_debug =
++{
++    0, 0, &filters_cs,
++    { &filters_cs_debug.ProcessLocksList, &filters_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": filters_cs") }
++};
++static CRITICAL_SECTION filters_cs = { &filters_cs_debug, -1, 0, 0, 0, 0 };
++
++static struct port_open *grab_filter_open( struct filter5 *filter )
++{
++    struct port_open *open;
++
++    EnterCriticalSection( &filters_cs );
++    if ((open = filter->open)) grab_open( open );
++    LeaveCriticalSection( &filters_cs );
++    return open;
++}
++
++/* The driver has to do with frames only while NDIS lets it, and it has both adapters. */
++static BOOL enter_filter( struct filter5 *filter )
++{
++    InterlockedIncrement( &filter->active );
++    if (filter->running && filter->adapter && filter->adapter->state == ADAPTER_RUNNING) return TRUE;
++    InterlockedDecrement( &filter->active );
++    return FALSE;
++}
++
++static void leave_filter( struct filter5 *filter )
++{
++    InterlockedDecrement( &filter->active );
++}
++
++static void wait_for_zero( const struct filter5 *filter, const LONG *count, unsigned int ms, const char *what )
++{
++    LARGE_INTEGER time = { .QuadPart = -10000 };
++
++    /* others look at the state after they have changed the number */
++    MemoryBarrier();
++    while (*(const volatile LONG *)count && ms--) KeDelayExecutionThread( KernelMode, FALSE, &time );
++    if (*count) WARN( "%p: %ld %s are left\n", filter, *count, what );
++}
++
++/* ---- from the adapter below ---- */
++
++static void deliver( struct port_open *open, const struct frame *frames, unsigned int count )
++{
++    if (count) open->ops->receive( open, frames, count );
++}
++
++static void WINAPI filter_receive( NDIS_HANDLE context, NET_BUFFER_LIST *lists, NDIS_PORT_NUMBER port,
++                                   ULONG count, ULONG flags )
++{
++    struct filter5 *filter = context;
++    struct port_open *open = NULL;
++    struct frame frames[MAX_AT_ONCE];
++    unsigned int frame_count = 0;
++    NET_BUFFER_LIST *list;
++    NET_BUFFER *buffer;
++    void *copy;
++
++    if (!enter_filter( filter ) || !(open = grab_filter_open( filter )))
++    {
++        if (filter->running) TRACE( "%p: the driver isn't ready\n", filter );
++        NdisFIndicateReceiveNetBufferLists( filter->handle, lists, port, count, flags );
++        return;
++    }
++    memset( frames, 0, sizeof(frames) );
++    for (list = lists; list; list = list->Next)
++    {
++        for (buffer = list->FirstNetBuffer; buffer; buffer = buffer->Next)
++        {
++            if (buffer->DataLength < ETHERNET_HEADER) continue;
++            copy = NULL;
++            frames[frame_count].size = buffer->DataLength;
++            /* the drivers want the frame in one piece, as it usually is */
++            if (!(frames[frame_count].data = NdisGetDataBuffer( buffer, buffer->DataLength, NULL, 1, 0 )) &&
++                (!(copy = malloc( buffer->DataLength )) ||
++                 !(frames[frame_count].data = NdisGetDataBuffer( buffer, buffer->DataLength, copy, 1, 0 ))))
++            {
++                free( copy );
++                continue;
++            }
++            if (++frame_count < MAX_AT_ONCE && !copy) continue;
++            deliver( open, frames, frame_count );
++            frame_count = 0;
++            free( copy );
++        }
++    }
++    deliver( open, frames, frame_count );
++    release_open( open );
++    leave_filter( filter );
++    if (!(flags & NDIS_RECEIVE_FLAGS_RESOURCES))
++        NdisFReturnNetBufferLists( filter->handle, lists, flags & NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL ?
++                                                          NDIS_RETURN_FLAGS_DISPATCH_LEVEL : 0 );
++}
++
++static void WINAPI filter_status( NDIS_HANDLE context, NDIS_STATUS_INDICATION *indication )
++{
++    struct filter5 *filter = context;
++    const NDIS_LINK_STATE *state = indication->StatusBuffer;
++    struct port_open *open;
++
++    /* the driver decides what those above hear about this, and doesn't know the rest */
++    if (indication->StatusCode == NDIS_STATUS_LINK_STATE && filter->adapter &&
++        filter->adapter->state == ADAPTER_RUNNING && (open = grab_filter_open( filter )))
++    {
++        indicate_status5( open, state->MediaConnectState == MediaConnectStateDisconnected ? NDIS_STATUS_MEDIA_DISCONNECT
++                                                                                          : NDIS_STATUS_MEDIA_CONNECT );
++        release_open( open );
++        return;
++    }
++    NdisFIndicateStatus( filter->handle, indication );
++}
++
++/* What the driver sends is sent without a copy, so it gets the packets back when this is done. */
++void send_filter_packets( struct port_open *open, NDIS_PACKET **packets, UINT count )
++{
++    struct filter5 *filter = open->filter5;
++    struct frame_writer limit;
++    NET_BUFFER_LIST *first = NULL, **link = &first, *list;
++    struct sent_packet *sent;
++    NDIS_STATUS status;
++    ULONG size;
++    KIRQL irql;
++    MDL *mdl;
++    UINT i;
++
++    limit.max_size = open->port->mtu + ETHERNET_HEADER;
++    InterlockedIncrement( &filter->active );
++    for (i = 0; i < count; i++)
++    {
++        for (size = 0, mdl = packets[i]->Private.Head; mdl; mdl = mdl->Next) size += mdl->ByteCount;
++        if (!filter->running) status = NDIS_STATUS_ADAPTER_NOT_READY;
++        else if (!(status = check_frame( &limit, packets[i]->Private.Head, 0, size )))
++        {
++            if ((list = NdisAllocateNetBufferAndNetBufferList( filter->pool, 0, 0, packets[i]->Private.Head, 0, size )))
++            {
++                sent = (struct sent_packet *)list->ProtocolReserved;
++                sent->packet = packets[i];
++                grab_open( sent->open = open );
++                InterlockedIncrement( &filter->pending );
++                list->SourceHandle = filter->handle;
++                *link = list;
++                link = &list->Next;
++                continue;
++            }
++            status = NDIS_STATUS_RESOURCES;
++        }
++        open->protocol->chars5.SendCompleteHandler( open->context, packets[i], status );
++    }
++    if (first)
++    {
++        *link = NULL;
++        irql = KeRaiseIrqlToDpcLevel();
++        NdisFSendNetBufferLists( filter->handle, first, NDIS_DEFAULT_PORT_NUMBER, NDIS_SEND_FLAGS_DISPATCH_LEVEL );
++        KeLowerIrql( irql );
++    }
++    leave_filter( filter );
++}
++
++static void WINAPI filter_send_complete( NDIS_HANDLE context, NET_BUFFER_LIST *lists, ULONG flags )
++{
++    struct filter5 *filter = context;
++    NET_BUFFER_LIST *next, *others = NULL, **link = &others;
++    struct sent_packet sent;
++    NDIS_STATUS status;
++
++    for ( ; lists; lists = next)
++    {
++        next = lists->Next;
++        if (lists->NdisPoolHandle != filter->pool)
++        {
++            *link = lists;
++            link = &lists->Next;
++            continue;
++        }
++        sent = *(struct sent_packet *)lists->ProtocolReserved;
++        status = lists->Status;
++        NdisFreeNetBufferList( lists );
++        sent.open->protocol->chars5.SendCompleteHandler( sent.open->context, sent.packet, status );
++        release_open( sent.open );
++        InterlockedDecrement( &filter->pending );
++    }
++    *link = NULL;
++    if (others) NdisFSendNetBufferListsComplete( filter->handle, others, flags );
++}
++
++static void copy_results( struct own_request *own )
++{
++    if (own->from_above) own->from_above->DATA = own->request.DATA;
++    else if (own->request.RequestType == NdisRequestSetInformation)
++    {
++        own->from_driver->DATA.SET_INFORMATION.BytesRead = own->request.DATA.SET_INFORMATION.BytesRead;
++        own->from_driver->DATA.SET_INFORMATION.BytesNeeded = own->request.DATA.SET_INFORMATION.BytesNeeded;
++    }
++    else
++    {
++        own->from_driver->DATA.QUERY_INFORMATION.BytesWritten = own->request.DATA.QUERY_INFORMATION.BytesWritten;
++        own->from_driver->DATA.QUERY_INFORMATION.BytesNeeded = own->request.DATA.QUERY_INFORMATION.BytesNeeded;
++    }
++}
++
++static void WINAPI filter_request_complete( NDIS_HANDLE context, NDIS_OID_REQUEST *request, NDIS_STATUS status )
++{
++    struct own_request *own = CONTAINING_RECORD( request, struct own_request, request );
++    struct filter5 *filter = context;
++    struct port_open *open = own->open;
++
++    copy_results( own );
++    if (own->from_above) NdisFOidRequestComplete( filter->handle, own->from_above, status );
++    else if (open->protocol->chars5.RequestCompleteHandler)
++        open->protocol->chars5.RequestCompleteHandler( open->context, own->from_driver, status );
++    if (open) release_open( open );
++    free( own );
++}
++
++static NDIS_STATUS request_below( struct filter5 *filter, struct own_request *own )
++{
++    NDIS_STATUS status;
++
++    own->request.Header.Type = NDIS_OBJECT_TYPE_OID_REQUEST;
++    own->request.Header.Revision = 1;
++    own->request.Header.Size = sizeof(own->request);
++    if (own->open) grab_open( own->open );
++    if ((status = NdisFOidRequest( filter->handle, &own->request )) == NDIS_STATUS_PENDING) return status;
++    copy_results( own );
++    if (own->open) release_open( own->open );
++    free( own );
++    return status;
++}
++
++/* a request of the driver for the adapter below */
++NDIS_STATUS send_filter_request( struct port_open *open, NDIS_REQUEST *request )
++{
++    struct own_request *own;
++
++    if (!(own = calloc( 1, sizeof(*own) ))) return NDIS_STATUS_RESOURCES;
++    own->from_driver = request;
++    own->open = open;
++    switch ((own->request.RequestType = request->RequestType))
++    {
++    case NdisRequestQueryInformation:
++    case NdisRequestQueryStatistics:
++        own->request.DATA.QUERY_INFORMATION.Oid = request->DATA.QUERY_INFORMATION.Oid;
++        own->request.DATA.QUERY_INFORMATION.InformationBuffer = request->DATA.QUERY_INFORMATION.InformationBuffer;
++        own->request.DATA.QUERY_INFORMATION.InformationBufferLength =
++            request->DATA.QUERY_INFORMATION.InformationBufferLength;
++        break;
++    case NdisRequestSetInformation:
++        own->request.DATA.SET_INFORMATION.Oid = request->DATA.SET_INFORMATION.Oid;
++        own->request.DATA.SET_INFORMATION.InformationBuffer = request->DATA.SET_INFORMATION.InformationBuffer;
++        own->request.DATA.SET_INFORMATION.InformationBufferLength =
++            request->DATA.SET_INFORMATION.InformationBufferLength;
++        break;
++    default:
++        free( own );
++        return NDIS_STATUS_NOT_SUPPORTED;
++    }
++    return request_below( open->filter5, own );
++}
++
++/* ---- from those above ---- */
++
++/* a list that can be a packet */
++static BOOL is_one_piece( const NET_BUFFER_LIST *list )
++{
++    const NET_BUFFER *buffer = list->FirstNetBuffer;
++
++    return !buffer->Next && !buffer->CurrentMdlOffset && buffer->CurrentMdl == buffer->MdlChain &&
++           !buffer->MdlChain->Next && buffer->MdlChain->ByteCount == buffer->DataLength;
++}
++
++static NET_BUFFER_LIST *copy_buffer( struct filter5 *filter, NET_BUFFER *buffer )
++{
++    struct frame_batch *batch;
++    NET_BUFFER_LIST *list = NULL;
++    void *data;
++
++    if (!buffer->DataLength || !(batch = alloc_batch( NULL, buffer->DataLength ))) return NULL;
++    if ((data = NdisGetDataBuffer( buffer, buffer->DataLength, batch->data, 1, 0 )))
++    {
++        if (data != batch->data) memcpy( batch->data, data, buffer->DataLength );
++        list = alloc_frame_list( filter->pool, batch, 0, buffer->DataLength );
++    }
++    release_batch( batch );
++    return list;
++}
++
++static void WINAPI filter_send( NDIS_HANDLE context, NET_BUFFER_LIST *lists, NDIS_PORT_NUMBER port, ULONG flags )
++{
++    struct filter5 *filter = context;
++    NET_BUFFER_LIST *first = NULL, **link = &first, *copied = NULL, **copied_link = &copied, *list, *next;
++    struct ndis_adapter *adapter;
++    NET_BUFFER *buffer;
++    LONG count = 0;
++
++    if (!enter_filter( filter ))
++    {
++        NdisFSendNetBufferLists( filter->handle, lists, port, flags );
++        return;
++    }
++    adapter = filter->adapter;
++    for ( ; lists; lists = next)
++    {
++        next = lists->Next;
++        if (is_one_piece( lists ))
++        {
++            *link = lists;
++            link = &lists->Next;
++            count++;
++            continue;
++        }
++        lists->Status = NDIS_STATUS_SUCCESS;
++        for (buffer = lists->FirstNetBuffer; buffer; buffer = buffer->Next)
++        {
++            if (!(list = copy_buffer( filter, buffer )))
++            {
++                lists->Status = NDIS_STATUS_RESOURCES;
++                continue;
++            }
++            *link = list;
++            link = &list->Next;
++            count++;
++        }
++        *copied_link = lists;
++        copied_link = &lists->Next;
++    }
++    *link = *copied_link = NULL;
++    if (copied)
++        NdisFSendNetBufferListsComplete( filter->handle, copied, flags & NDIS_SEND_FLAGS_DISPATCH_LEVEL ?
++                                                                 NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0 );
++    if (first)
++    {
++        InterlockedExchangeAdd( &adapter->sending, count );
++        adapter->driver->chars.SendNetBufferListsHandler( adapter->context, first, port, flags );
++    }
++    leave_filter( filter );
++}
++
++/* the driver is done with a frame from above */
++void complete_filter_send( struct filter5 *filter, NET_BUFFER_LIST *list )
++{
++    list->Next = NULL;
++    if (list->NdisPoolHandle == filter->pool) free_frame_list( list );
++    else NdisFSendNetBufferListsComplete( filter->handle, list, 0 );
++}
++
++/* what the driver's adapter has received */
++void receive_filter_frames( struct filter5 *filter, const struct net_piece *pieces, unsigned int count )
++{
++    NET_BUFFER_LIST *first = NULL, **link = &first, *list;
++    struct frame_batch *batch;
++    ULONG size = 0, pos = 0, start = 0;
++    unsigned int i, lists = 0;
++    KIRQL irql;
++
++    if (!enter_filter( filter )) return;
++    for (i = 0; i < count; i++) size += pieces[i].size + (pieces[i].last ? 15 : 0);
++    if (filter->pending > MAX_PENDING || !(batch = alloc_batch( NULL, size )))
++    {
++        WARN( "%p: losing frames, %ld are pending\n", filter, filter->pending );
++        leave_filter( filter );
++        return;
++    }
++    for (i = 0; i < count; i++)
++    {
++        memcpy( batch->data + pos, (void *)(ULONG_PTR)pieces[i].data, pieces[i].size );
++        pos += pieces[i].size;
++        if (!pieces[i].last) continue;
++        if (pos - start >= ETHERNET_HEADER && (list = alloc_frame_list( filter->pool, batch, start, pos - start )))
++        {
++            list->SourceHandle = filter->handle;
++            list->NetBufferListInfo[NetBufferListFrameType] = ULongToPtr( *(const USHORT *)(batch->data + start + 12) );
++            *link = list;
++            link = &list->Next;
++            lists++;
++        }
++        start = pos = (pos + 15) & ~15;
++    }
++    if (lists)
++    {
++        *link = NULL;
++        InterlockedExchangeAdd( &filter->pending, lists );
++        irql = KeRaiseIrqlToDpcLevel();
++        NdisFIndicateReceiveNetBufferLists( filter->handle, first, NDIS_DEFAULT_PORT_NUMBER, lists,
++                                            NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL );
++        KeLowerIrql( irql );
++    }
++    release_batch( batch );
++    leave_filter( filter );
++}
++
++static void WINAPI filter_return( NDIS_HANDLE context, NET_BUFFER_LIST *lists, ULONG flags )
++{
++    struct filter5 *filter = context;
++    NET_BUFFER_LIST *next, *others = NULL, **link = &others;
++
++    for ( ; lists; lists = next)
++    {
++        next = lists->Next;
++        if (lists->NdisPoolHandle == filter->pool)
++        {
++            free_frame_list( lists );
++            InterlockedDecrement( &filter->pending );
++            continue;
++        }
++        *link = lists;
++        link = &lists->Next;
++    }
++    *link = NULL;
++    if (others) NdisFReturnNetBufferLists( filter->handle, others, flags );
++}
++
++static NDIS_STATUS WINAPI filter_request( NDIS_HANDLE context, NDIS_OID_REQUEST *request )
++{
++    struct filter5 *filter = context;
++    struct own_request *own;
++
++    if (filter->adapter && filter->adapter->state == ADAPTER_RUNNING) return pass_request( filter->adapter, request );
++    if (!(own = calloc( 1, sizeof(*own) ))) return NDIS_STATUS_RESOURCES;
++    own->from_above = request;
++    own->request.RequestType = request->RequestType;
++    own->request.DATA = request->DATA;
++    return request_below( filter, own );
++}
++
++/* what the driver says about its adapter, as those above know it */
++void indicate_filter_link( struct filter5 *filter, BOOL up )
++{
++    NDIS_STATUS_INDICATION indication;
++    NDIS_LINK_STATE state;
++
++    get_link_indication( filter->port, &indication, &state );
++    state.MediaConnectState = up ? MediaConnectStateConnected : MediaConnectStateDisconnected;
++    indication.SourceHandle = filter->handle;
++    NdisFIndicateStatus( filter->handle, &indication );
++}
++
++/* ---- the driver's adapters ---- */
++
++/* The driver opens the adapter that its filter is for.  The caller has the lock for bindings. */
++struct filter5 *find_filter_for_open( const struct protocol *protocol, const struct port *port )
++{
++    struct filter5 *filter, *ret = NULL;
++
++    EnterCriticalSection( &filters_cs );
++    LIST_FOR_EACH_ENTRY( filter, &filters, struct filter5, entry )
++        if (filter->protocol == protocol && filter->port == port && !filter->open) ret = filter;
++    LeaveCriticalSection( &filters_cs );
++    return ret;
++}
++
++void set_filter_open( struct filter5 *filter, struct port_open *open )
++{
++    EnterCriticalSection( &filters_cs );
++    filter->open = open;
++    LeaveCriticalSection( &filters_cs );
++}
++
++/* The adapter that the driver wants to have is not one that somebody has installed. */
++void add_filter_adapter( struct ndis_driver *driver, const WCHAR *guid, ULONG len )
++{
++    struct filter5 *filter, *found = NULL;
++
++    EnterCriticalSection( &filters_cs );
++    LIST_FOR_EACH_ENTRY( filter, &filters, struct filter5, entry )
++        if (filter->protocol->driver == driver->driver && !filter->adapter && wcslen( filter->guid ) == len &&
++            !_wcsnicmp( filter->guid, guid, len )) found = filter;
++    LeaveCriticalSection( &filters_cs );
++    if (found) found->adapter = create_filter_adapter( driver, found, found->guid );
++}
++
++NDIS_STATUS open_filter_adapter_key( const struct filter5 *filter, HKEY *key )
++{
++    LSTATUS ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, filter->section, 0, NULL, 0, KEY_ALL_ACCESS, NULL, key, NULL );
++
++    /* there may be others by now that don't stay */
++    if (ret == ERROR_CHILD_MUST_BE_VOLATILE)
++        ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, filter->section, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL,
++                               key, NULL );
++    return ret ? NDIS_STATUS_FAILURE : NDIS_STATUS_SUCCESS;
++}
++
++NDIS_STATUS get_filter_description( const struct filter5 *filter, UNICODE_STRING *name )
++{
++    return get_adapter_description( filter->port, name );
++}
++
++NDIS_HANDLE get_filter_handle( const struct filter5 *filter )
++{
++    return filter->handle;
++}
++
++/* No other thread may be in the driver because of a frame when it ends its adapter. */
++void stop_filter_adapter( const struct filter5 *filter )
++{
++    wait_for_zero( filter, &filter->active, 1000, "threads" );
++}
++
++/* ---- the filter ---- */
++
++/* The driver reads there which adapter it has to make, as if the configuration of the network had written it. */
++static NDIS_STATUS write_upper_binding( struct filter5 *filter )
++{
++    static const WCHAR deviceW[] = L"\\Device\\";
++    WCHAR name[ARRAY_SIZE(deviceW) + ARRAY_SIZE(filter->guid)];
++    DWORD size = sizeof(name);
++    UNICODE_STRING str;
++    NDIS_STATUS status;
++    HKEY key;
++    GUID id;
++
++    if ((status = open_filter_adapter_key( filter, &key ))) return status;
++    if (!RegGetValueW( key, NULL, L"UpperBindings", RRF_RT_REG_SZ, NULL, name, &size ) &&
++        wcslen( name ) == ARRAY_SIZE(deviceW) - 1 + 38 && !_wcsnicmp( name, deviceW, ARRAY_SIZE(deviceW) - 1 ))
++        wcscpy( filter->guid, name + ARRAY_SIZE(deviceW) - 1 );
++    else
++    {
++        ExUuidCreate( &id );
++        RtlStringFromGUID( &id, &str );
++        wcscpy( filter->guid, str.Buffer );
++        RtlFreeUnicodeString( &str );
++        swprintf( name, ARRAY_SIZE(name), L"%s%s", deviceW, filter->guid );
++        RegSetValueExW( key, L"UpperBindings", 0, REG_SZ, (BYTE *)name, (wcslen( name ) + 1) * sizeof(WCHAR) );
++    }
++    RegCloseKey( key );
++    return NDIS_STATUS_SUCCESS;
++}
++
++static void free_filter( struct filter5 *filter )
++{
++    if (filter->pool) NdisFreeNetBufferListPool( filter->pool );
++    free( filter->section );
++    free( filter );
++}
++
++static void remove_filter( struct filter5 *filter )
++{
++    struct ndis_adapter *adapter = filter->adapter;
++
++    EnterCriticalSection( &filters_cs );
++    list_remove( &filter->entry );
++    LeaveCriticalSection( &filters_cs );
++    if (adapter)
++    {
++        /* the driver should have done this when it closed the one below */
++        KeWaitForSingleObject( &adapter->change, Executive, KernelMode, FALSE, NULL );
++        halt_adapter( adapter, NdisHaltDeviceDisabled );
++        KeSetEvent( &adapter->change, IO_NO_INCREMENT, FALSE );
++        filter->adapter = NULL;
++        delete_adapter( adapter );
++    }
++    if (!filter->open) free_filter( filter );
++    else ERR( "the driver still has %s open\n", debugstr_w(filter->port->name) );
++}
++
++static NDIS_STATUS WINAPI filter_attach( NDIS_HANDLE handle, NDIS_HANDLE context, NDIS_FILTER_ATTACH_PARAMETERS *params )
++{
++    static const WCHAR machineW[] = L"\\Registry\\Machine\\";
++    NDIS_FILTER_ATTRIBUTES attributes = {{0}};
++    NDIS_STATUS status = NDIS_STATUS_RESOURCES;
++    struct protocol *protocol = context;
++    struct filter5 *filter;
++
++    if (!(filter = calloc( 1, sizeof(*filter) ))) return status;
++    filter->handle = handle;
++    filter->protocol = protocol;
++    if (!(filter->pool = create_frame_pool()) ||
++        !(filter->binding = create_filter_binding( protocol, params->BaseMiniportName )) ||
++        !(filter->section = wcsdup( filter->binding->section.Buffer + ARRAY_SIZE(machineW) - 1 )))
++    {
++        if (filter->binding) unbind_filter( filter->binding );
++        free_filter( filter );
++        return status;
++    }
++    filter->port = filter->binding->port;
++
++    attributes.Header.Type = NDIS_OBJECT_TYPE_FILTER_ATTRIBUTES;
++    attributes.Header.Revision = NDIS_FILTER_ATTRIBUTES_REVISION_1;
++    attributes.Header.Size = NDIS_SIZEOF_FILTER_ATTRIBUTES_REVISION_1;
++    NdisFSetAttributes( handle, filter, &attributes );
++
++    status = write_upper_binding( filter );
++    EnterCriticalSection( &filters_cs );
++    list_add_tail( &filters, &filter->entry );
++    LeaveCriticalSection( &filters_cs );
++    if (!status) status = bind_filter( filter->binding );
++    TRACE( "%p: %s below %s, status %#x\n", filter, debugstr_w(filter->port->name), debugstr_w(filter->guid), status );
++    if (!status) return NDIS_STATUS_SUCCESS;
++    unbind_filter( filter->binding );
++    remove_filter( filter );
++    return status;
++}
++
++static void WINAPI filter_detach( NDIS_HANDLE context )
++{
++    struct filter5 *filter = context;
++
++    TRACE( "%p\n", filter );
++    unbind_filter( filter->binding );
++    remove_filter( filter );
++}
++
++static NDIS_STATUS WINAPI filter_restart( NDIS_HANDLE context, NDIS_FILTER_RESTART_PARAMETERS *params )
++{
++    struct filter5 *filter = context;
++
++    filter->running = TRUE;
++    return NDIS_STATUS_SUCCESS;
++}
++
++/* drivers for NDIS 5 don't know about this */
++static NDIS_STATUS WINAPI filter_pause( NDIS_HANDLE context, NDIS_FILTER_PAUSE_PARAMETERS *params )
++{
++    struct filter5 *filter = context;
++
++    /* nothing new comes, but what the driver has got it may still pass on */
++    if (filter->adapter) wait_for_zero( filter, &filter->adapter->sending, 1000, "frames from above" );
++    filter->running = FALSE;
++    wait_for_zero( filter, &filter->active, 5000, "threads" );
++    wait_for_zero( filter, &filter->pending, 5000, "frames of the driver" );
++    return NDIS_STATUS_SUCCESS;
++}
++
++/* Only the installation says what kind of driver it is. */
++static BOOL find_component( const WCHAR *service, WCHAR *guid, DWORD len )
++{
++    DWORD i, size, characteristics;
++    WCHAR name[128], path[64];
++    BOOL ret = FALSE;
++    HKEY key;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, SERVICES_CLASS_KEY, 0, KEY_READ, &key )) return FALSE;
++    for (i = 0; !ret; i++)
++    {
++        size = len;
++        if (RegEnumKeyExW( key, i, guid, &size, NULL, NULL, NULL, NULL )) break;
++        size = sizeof(characteristics);
++        if (RegGetValueW( key, guid, L"Characteristics", RRF_RT_REG_DWORD, NULL, &characteristics, &size ) ||
++            !(characteristics & NCF_FILTER) || (characteristics & NCF_LW_FILTER)) continue;
++        swprintf( path, ARRAY_SIZE(path), L"%s\\Ndi", guid );
++        size = sizeof(name);
++        ret = !RegGetValueW( key, path, L"Service", RRF_RT_REG_SZ, NULL, name, &size ) && !_wcsicmp( name, service );
++    }
++    RegCloseKey( key );
++    return ret;
++}
++
++/* If the driver of the protocol is a filter, it isn't bound like others. */
++void register_filter5( struct protocol *protocol )
++{
++    static const NDIS_FILTER_DRIVER_CHARACTERISTICS filter_chars =
++    {
++        .Header                               = { NDIS_OBJECT_TYPE_FILTER_DRIVER_CHARACTERISTICS,
++                                                  NDIS_FILTER_CHARACTERISTICS_REVISION_1,
++                                                  NDIS_SIZEOF_FILTER_DRIVER_CHARACTERISTICS_REVISION_1 },
++        .MajorNdisVersion                     = NDIS_FILTER_MAJOR_VERSION,
++        .AttachHandler                        = filter_attach,
++        .DetachHandler                        = filter_detach,
++        .RestartHandler                       = filter_restart,
++        .PauseHandler                         = filter_pause,
++        .SendNetBufferListsHandler            = filter_send,
++        .SendNetBufferListsCompleteHandler    = filter_send_complete,
++        .ReceiveNetBufferListsHandler         = filter_receive,
++        .ReturnNetBufferListsHandler          = filter_return,
++        .OidRequestHandler                    = filter_request,
++        .OidRequestCompleteHandler            = filter_request_complete,
++        .StatusHandler                        = filter_status,
++    };
++    NDIS_FILTER_DRIVER_CHARACTERISTICS chars = filter_chars;
++    WCHAR guid[39];
++
++    if (!protocol->driver || !find_component( wcsrchr( protocol->service, '\\' ) + 1, guid, ARRAY_SIZE(guid) )) return;
++    TRACE( "%p: %s is a filter\n", protocol, debugstr_w(protocol->service) );
++    chars.FriendlyName = protocol->name;
++    RtlInitUnicodeString( &chars.UniqueName, guid );
++    RtlInitUnicodeString( &chars.ServiceName, wcsrchr( protocol->service, '\\' ) + 1 );
++    if (NdisFRegisterFilterDriver( protocol->driver, protocol, &chars, &protocol->filter ))
++        WARN( "%p: cannot be a filter\n", protocol );
++}
+diff --git a/dlls/ndis.sys/intermediate.c b/dlls/ndis.sys/intermediate.c
+index 4a62f90e..d912099e 100644
+--- a/dlls/ndis.sys/intermediate.c
++++ b/dlls/ndis.sys/intermediate.c
+@@ -173,10 +173,14 @@ NDIS_STATUS WINAPI NdisIMInitializeDeviceInstanceEx( NDIS_HANDLE handle, NDIS_ST
+ {
+     struct ndis_driver *driver = handle;
+     struct ndis_adapter *adapter;
++    const WCHAR *guid;
+     NDIS_STATUS status;
++    ULONG len;
+ 
+     TRACE( "%p, %s, %p\n", handle, debugstr_wn( name->Buffer, name->Length / sizeof(WCHAR) ), context );
+ 
++    guid = skip_device( name, &len );
++    add_filter_adapter( driver, guid, len );
+     if (!(adapter = find_adapter( driver, NULL, name, 0 ))) return add_instance( &driver->instances, name, context );
+ 
+     KeWaitForSingleObject( &adapter->change, Executive, KernelMode, FALSE, NULL );
+diff --git a/dlls/ndis.sys/miniport.c b/dlls/ndis.sys/miniport.c
+index 0a603484..019e33c3 100644
+--- a/dlls/ndis.sys/miniport.c
++++ b/dlls/ndis.sys/miniport.c
+@@ -150,6 +150,7 @@ NDIS_STATUS open_adapter_key( struct ndis_adapter *adapter, HKEY *key )
+     HANDLE handle;
+     NTSTATUS status;
+ 
++    if (adapter->filter) return open_filter_adapter_key( adapter->filter, key );
+     status = IoOpenDeviceRegistryKey( adapter->physical, PLUGPLAY_REGKEY_DRIVER, KEY_ALL_ACCESS, &handle );
+     *key = handle;
+     return status;
+@@ -245,27 +246,17 @@ static NTSTATUS create_interface( struct ndis_adapter *adapter )
+     return STATUS_SUCCESS;
+ }
+ 
+-NDIS_STATUS send_request( struct ndis_adapter *adapter, NDIS_REQUEST_TYPE type, NDIS_OID oid,
+-                          void *buffer, ULONG size, ULONG *result )
++/* The driver gets one request after the other. */
++NDIS_STATUS pass_request( struct ndis_adapter *adapter, NDIS_OID_REQUEST *request )
+ {
+-    NDIS_OID_REQUEST request = {{0}};
+     NDIS_STATUS status;
+ 
+-    request.Header.Type = NDIS_OBJECT_TYPE_OID_REQUEST;
+-    request.Header.Revision = 1;
+-    request.Header.Size = FIELD_OFFSET( NDIS_OID_REQUEST, Reserved1 );
+-    request.RequestType = type;
+-    request.RequestHandle = adapter;
+-    request.DATA.QUERY_INFORMATION.Oid = oid;
+-    request.DATA.QUERY_INFORMATION.InformationBuffer = buffer;
+-    request.DATA.QUERY_INFORMATION.InformationBufferLength = size;
+-
+     EnterCriticalSection( &adapter->request_cs );
+     if (adapter->state == ADAPTER_HALTED) status = NDIS_STATUS_ADAPTER_NOT_FOUND;
+     else
+     {
+         KeResetEvent( &adapter->request_event );
+-        status = adapter->driver->chars.OidRequestHandler( adapter->context, &request );
++        status = adapter->driver->chars.OidRequestHandler( adapter->context, request );
+         if (status == NDIS_STATUS_PENDING)
+         {
+             KeWaitForSingleObject( &adapter->request_event, Executive, KernelMode, FALSE, NULL );
+@@ -273,7 +264,25 @@ NDIS_STATUS send_request( struct ndis_adapter *adapter, NDIS_REQUEST_TYPE type,
+         }
+     }
+     LeaveCriticalSection( &adapter->request_cs );
++    return status;
++}
++
++NDIS_STATUS send_request( struct ndis_adapter *adapter, NDIS_REQUEST_TYPE type, NDIS_OID oid,
++                          void *buffer, ULONG size, ULONG *result )
++{
++    NDIS_OID_REQUEST request = {{0}};
++    NDIS_STATUS status;
++
++    request.Header.Type = NDIS_OBJECT_TYPE_OID_REQUEST;
++    request.Header.Revision = 1;
++    request.Header.Size = FIELD_OFFSET( NDIS_OID_REQUEST, Reserved1 );
++    request.RequestType = type;
++    request.RequestHandle = adapter;
++    request.DATA.QUERY_INFORMATION.Oid = oid;
++    request.DATA.QUERY_INFORMATION.InformationBuffer = buffer;
++    request.DATA.QUERY_INFORMATION.InformationBufferLength = size;
+ 
++    status = pass_request( adapter, &request );
+     TRACE( "type %d, oid %#lx, size %lu: status %#x, %u bytes\n", type, oid, size, status,
+            request.DATA.QUERY_INFORMATION.BytesWritten );
+     if (result) *result = request.DATA.QUERY_INFORMATION.BytesWritten;
+@@ -502,7 +511,7 @@ NTSTATUS start_adapter( struct ndis_adapter *adapter )
+     HKEY key;
+ 
+     adapter->if_type = IF_TYPE_ETHERNET_CSMACD;
+-    if (!open_adapter_key( adapter, &key ))
++    if (!adapter->filter && !open_adapter_key( adapter, &key ))
+     {
+         DWORD value;
+ 
+@@ -511,9 +520,11 @@ NTSTATUS start_adapter( struct ndis_adapter *adapter )
+         RegCloseKey( key );
+     }
+     adapter->ethernet = media != NdisMediumIP;
+-    if ((status = create_interface( adapter ))) return status;
+-
+-    if (!adapter->pool) adapter->pool = create_frame_pool();
++    if (!adapter->filter)
++    {
++        if ((status = create_interface( adapter ))) return status;
++        if (!adapter->pool) adapter->pool = create_frame_pool();
++    }
+ 
+     params.Header.Type = NDIS_OBJECT_TYPE_MINIPORT_INIT_PARAMETERS;
+     params.Header.Revision = 1;
+@@ -530,6 +541,12 @@ NTSTATUS start_adapter( struct ndis_adapter *adapter )
+         destroy_interface( adapter );
+         return status;
+     }
++    if (adapter->filter)
++    {
++        /* those above say what they want when it is part of the stack */
++        adapter->state = ADAPTER_RUNNING;
++        return STATUS_SUCCESS;
++    }
+     adapter->state = ADAPTER_PAUSED;
+     if (adapter->ethernet != (adapter->general.MediaType != NdisMediumIP))
+     {
+@@ -550,13 +567,22 @@ void halt_adapter( struct ndis_adapter *adapter, NDIS_HALT_ACTION action )
+     UINT if_index = adapter->if_index;
+ 
+     if (adapter->state == ADAPTER_HALTED) return;
+-    IoSetDeviceInterfaceState( &adapter->link, FALSE );
+-    unbind_adapter( if_index );
+-    pause_adapter( adapter );
++    if (adapter->filter)
++    {
++        adapter->state = ADAPTER_PAUSED;
++        stop_filter_adapter( adapter->filter );
++    }
++    else
++    {
++        IoSetDeviceInterfaceState( &adapter->link, FALSE );
++        unbind_adapter( if_index );
++        pause_adapter( adapter );
++    }
+     EnterCriticalSection( &adapter->request_cs );
+     adapter->state = ADAPTER_HALTED;
+     LeaveCriticalSection( &adapter->request_cs );
+     adapter->driver->chars.HaltHandlerEx( adapter->context, action );
++    if (adapter->filter) return;
+     destroy_interface( adapter );
+     forget_adapter( if_index );
+ }
+@@ -677,10 +703,28 @@ static void stop_device( struct ndis_adapter *adapter, NDIS_HALT_ACTION action )
+     KeSetEvent( &adapter->change, IO_NO_INCREMENT, FALSE );
+ }
+ 
++static void free_adapter( struct ndis_adapter *adapter )
++{
++    if (adapter->pool) NdisFreeNetBufferListPool( adapter->pool );
++    RtlFreeUnicodeString( &adapter->link );
++    free( adapter->multicast );
++    DeleteCriticalSection( &adapter->request_cs );
++    DeleteCriticalSection( &adapter->tcpip.cs );
++    IoDeleteDevice( adapter->device );
++}
++
++/* one that is only there for a filter */
++void delete_adapter( struct ndis_adapter *adapter )
++{
++    EnterCriticalSection( &drivers_cs );
++    list_remove( &adapter->entry );
++    LeaveCriticalSection( &drivers_cs );
++    free_adapter( adapter );
++}
++
+ static NTSTATUS adapter_pnp( struct ndis_adapter *adapter, IRP *irp )
+ {
+     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
+-    DEVICE_OBJECT *device = adapter->device;
+     NTSTATUS status;
+     KEVENT event;
+ 
+@@ -722,12 +766,7 @@ static NTSTATUS adapter_pnp( struct ndis_adapter *adapter, IRP *irp )
+         IoSkipCurrentIrpStackLocation( irp );
+         status = IoCallDriver( adapter->lower, irp );
+         IoDetachDevice( adapter->lower );
+-        if (adapter->pool) NdisFreeNetBufferListPool( adapter->pool );
+-        RtlFreeUnicodeString( &adapter->link );
+-        free( adapter->multicast );
+-        DeleteCriticalSection( &adapter->request_cs );
+-        DeleteCriticalSection( &adapter->tcpip.cs );
+-        IoDeleteDevice( device );
++        free_adapter( adapter );
+         return status;
+ 
+     default:
+@@ -836,7 +875,8 @@ static NTSTATUS WINAPI ndis_dispatch( DEVICE_OBJECT *device, IRP *irp )
+         struct ndis_adapter *adapter = device->DeviceExtension;
+ 
+         irp->IoStatus.Information = 0;
+-        switch (stack->MajorFunction)
++        if (adapter->filter) status = STATUS_INVALID_DEVICE_REQUEST;
++        else switch (stack->MajorFunction)
+         {
+         case IRP_MJ_PNP:
+             return adapter_pnp( adapter, irp );
+@@ -887,22 +927,18 @@ static void get_adapter_guid( DEVICE_OBJECT *physical, WCHAR *guid )
+     if (key) ZwClose( key );
+ }
+ 
+-static NTSTATUS WINAPI ndis_add_device( DRIVER_OBJECT *object, DEVICE_OBJECT *physical )
++static NTSTATUS create_adapter( struct ndis_driver *driver, DEVICE_OBJECT *physical, const WCHAR *guid,
++                                struct ndis_adapter **ret )
+ {
+-    struct ndis_driver *driver = find_driver( object );
+-    UNICODE_STRING name, link, ref;
+     struct ndis_adapter *adapter;
+-    WCHAR guid[39], buffer[64];
+     DEVICE_OBJECT *device;
++    UNICODE_STRING name;
++    WCHAR buffer[64];
+     NTSTATUS status;
+ 
+-    if (!driver) return STATUS_NO_SUCH_DEVICE;
+-    get_adapter_guid( physical, guid );
+-    TRACE( "driver %p, device %p, %s\n", driver, physical, debugstr_w(guid) );
+-
+     swprintf( buffer, ARRAY_SIZE(buffer), L"\\Device\\%s", guid );
+     RtlInitUnicodeString( &name, buffer );
+-    if ((status = IoCreateDevice( object, sizeof(*adapter), &name, FILE_DEVICE_PHYSICAL_NETCARD,
++    if ((status = IoCreateDevice( driver->driver, sizeof(*adapter), &name, FILE_DEVICE_PHYSICAL_NETCARD,
+                                   FILE_DEVICE_SECURE_OPEN, FALSE, &device )))
+     {
+         ERR( "failed to create %s, status %#lx\n", debugstr_w(buffer), status );
+@@ -923,30 +959,60 @@ static NTSTATUS WINAPI ndis_add_device( DRIVER_OBJECT *object, DEVICE_OBJECT *ph
+     InitializeCriticalSectionEx( &adapter->request_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+     adapter->request_cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": ndis_adapter.request_cs");
+     init_tcpip( adapter );
+-    RtlInitUnicodeString( &ref, adapter->guid );
+-    IoRegisterDeviceInterface( physical, &GUID_DEVINTERFACE_NET, &ref, &adapter->link );
++    *ret = adapter;
++    return STATUS_SUCCESS;
++}
++
++static void add_adapter( struct ndis_adapter *adapter )
++{
++    adapter->device->Flags |= DO_DIRECT_IO | DO_POWER_PAGABLE;
++    adapter->device->Flags &= ~DO_DEVICE_INITIALIZING;
++    EnterCriticalSection( &drivers_cs );
++    list_add_tail( &adapters, &adapter->entry );
++    LeaveCriticalSection( &drivers_cs );
++}
++
++static NTSTATUS WINAPI ndis_add_device( DRIVER_OBJECT *object, DEVICE_OBJECT *physical )
++{
++    struct ndis_driver *driver = find_driver( object );
++    WCHAR guid[39], buffer[64], target[64];
++    struct ndis_adapter *adapter;
++    UNICODE_STRING name, link;
++    NTSTATUS status;
++
++    if (!driver) return STATUS_NO_SUCH_DEVICE;
++    get_adapter_guid( physical, guid );
++    TRACE( "driver %p, device %p, %s\n", driver, physical, debugstr_w(guid) );
++    if ((status = create_adapter( driver, physical, guid, &adapter ))) return status;
++
++    RtlInitUnicodeString( &name, adapter->guid );
++    IoRegisterDeviceInterface( physical, &GUID_DEVINTERFACE_NET, &name, &adapter->link );
+ 
+     swprintf( buffer, ARRAY_SIZE(buffer), L"\\DosDevices\\%s", guid );
+     RtlInitUnicodeString( &link, buffer );
+-    swprintf( guid, ARRAY_SIZE(guid), L"%s", adapter->guid );
++    swprintf( target, ARRAY_SIZE(target), L"\\Device\\%s", guid );
++    RtlInitUnicodeString( &name, target );
+     IoDeleteSymbolicLink( &link );
+-    {
+-        WCHAR target[64];
+-
+-        swprintf( target, ARRAY_SIZE(target), L"\\Device\\%s", guid );
+-        RtlInitUnicodeString( &name, target );
+-        IoCreateSymbolicLink( &link, &name );
+-    }
++    IoCreateSymbolicLink( &link, &name );
+ 
+-    adapter->lower = IoAttachDeviceToDeviceStack( device, physical );
+-    device->Flags |= DO_DIRECT_IO | DO_POWER_PAGABLE;
+-    device->Flags &= ~DO_DEVICE_INITIALIZING;
+-    EnterCriticalSection( &drivers_cs );
+-    list_add_tail( &adapters, &adapter->entry );
+-    LeaveCriticalSection( &drivers_cs );
++    adapter->lower = IoAttachDeviceToDeviceStack( adapter->device, physical );
++    add_adapter( adapter );
+     return STATUS_SUCCESS;
+ }
+ 
++/* There is nothing below its device that Windows would know, but drivers may ask. */
++struct ndis_adapter *create_filter_adapter( struct ndis_driver *driver, struct filter5 *filter, const WCHAR *guid )
++{
++    struct ndis_adapter *adapter;
++
++    if (create_adapter( driver, NULL, guid, &adapter )) return NULL;
++    adapter->physical = adapter->device;
++    adapter->filter = filter;
++    adapter->started = TRUE;
++    add_adapter( adapter );
++    return adapter;
++}
++
+ struct ndis_driver *create_driver( DRIVER_OBJECT *object, const UNICODE_STRING *path )
+ {
+     struct ndis_driver *driver;
+@@ -1105,6 +1171,7 @@ NDIS_STATUS WINAPI NdisMQueryAdapterInstanceName( UNICODE_STRING *name, NDIS_HAN
+     ULONG size = 256 * sizeof(WCHAR);
+     NTSTATUS status;
+ 
++    if (adapter->filter) return get_filter_description( adapter->filter, name );
+     if (!(name->Buffer = ExAllocatePoolWithTag( NonPagedPool, size, NDIS_TAG ))) return NDIS_STATUS_RESOURCES;
+     if ((status = IoGetDeviceProperty( adapter->physical, DevicePropertyDeviceDescription, size, name->Buffer, &size )))
+     {
+@@ -1181,10 +1248,16 @@ void WINAPI NdisMIndicateStatusEx( NDIS_HANDLE handle, NDIS_STATUS_INDICATION *i
+         adapter->link_state.MediaConnectState = up ? MediaConnectStateConnected : MediaConnectStateDisconnected;
+         break;
+     default:
++        if (adapter->filter) NdisFIndicateStatus( get_filter_handle( adapter->filter ), indication );
+         return;
+     }
+     /* the first time it is done when everything else is ready */
+     if (adapter->state != ADAPTER_RUNNING) return;
++    if (adapter->filter)
++    {
++        indicate_filter_link( adapter->filter, up );
++        return;
++    }
+     set_link( adapter, up );
+     restart_dhcp( adapter );
+ }
+@@ -1202,7 +1275,8 @@ void WINAPI NdisMSendNetBufferListsComplete( NDIS_HANDLE handle, NET_BUFFER_LIST
+     {
+         next = list->Next;
+         if (list->Status) TRACE( "%p, status %#x\n", list, list->Status );
+-        free_frame_list( list );
++        if (adapter->filter) complete_filter_send( adapter->filter, list );
++        else free_frame_list( list );
+         count++;
+     }
+     InterlockedExchangeAdd( &adapter->sending, -count );
+@@ -1223,7 +1297,8 @@ void write_received( struct frame_writer *writer, unsigned int count )
+     struct ndis_adapter *adapter = writer->context;
+     struct net_write_params params = { .device = adapter->net, .pieces = (ULONG_PTR)writer->pieces, .count = count };
+ 
+-    if (adapter->net) WINE_UNIX_CALL( unix_net_write, &params );
++    if (adapter->filter) receive_filter_frames( adapter->filter, writer->pieces, count );
++    else if (adapter->net) WINE_UNIX_CALL( unix_net_write, &params );
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/ndis.sys/ndis_private.h b/dlls/ndis.sys/ndis_private.h
+index 441eebcb..e049e274 100644
+--- a/dlls/ndis.sys/ndis_private.h
++++ b/dlls/ndis.sys/ndis_private.h
+@@ -142,6 +142,7 @@ struct ndis_adapter
+     CRITICAL_SECTION    request_cs;
+     struct tcpip        tcpip;
+     struct adapter5    *old;        /* if the driver is one for NDIS 5 */
++    struct filter5     *filter;     /* if this is the upper end of a filter driver, and not an interface */
+ };
+ 
+ extern struct ndis_driver *create_driver( DRIVER_OBJECT *object, const UNICODE_STRING *path );
+@@ -149,6 +150,7 @@ extern void add_driver( struct ndis_driver *driver );
+ extern struct ndis_driver *find_driver( DRIVER_OBJECT *object );
+ extern NDIS_STATUS send_request( struct ndis_adapter *adapter, NDIS_REQUEST_TYPE type, NDIS_OID oid,
+                                  void *buffer, ULONG size, ULONG *result );
++extern NDIS_STATUS pass_request( struct ndis_adapter *adapter, NDIS_OID_REQUEST *request );
+ extern void restore_settings( struct ndis_adapter *adapter );
+ extern void write_received( struct frame_writer *writer, unsigned int count );
+ extern struct ndis_adapter *find_adapter( const struct ndis_driver *driver, const struct ndis_adapter *adapter,
+@@ -156,6 +158,8 @@ extern struct ndis_adapter *find_adapter( const struct ndis_driver *driver, cons
+ extern void release_adapter( struct ndis_adapter *adapter );
+ extern NTSTATUS start_adapter( struct ndis_adapter *adapter );
+ extern void halt_adapter( struct ndis_adapter *adapter, NDIS_HALT_ACTION action );
++extern struct ndis_adapter *create_filter_adapter( struct ndis_driver *driver, struct filter5 *filter, const WCHAR *guid );
++extern void delete_adapter( struct ndis_adapter *adapter );
+ 
+ /* intermediate.c */
+ 
+@@ -303,6 +307,7 @@ struct port_open
+     BOOL                   unbind;       /* the driver wants to be asked to close it */
+     BOOL                   unbound;      /* and was asked */
+     BOOL                   no_frames;    /* gets them in another way */
++    struct filter5        *filter5;      /* which is this one */
+     ULONG                  filter;
+     ULONG                  lookahead;
+     ULONG                  group_count;
+@@ -355,6 +360,7 @@ struct protocol
+     BOOL                       complete;  /* it knows that it is bound to all adapters */
+     struct list                bindings;
+     LONG                       open_count;
++    NDIS_HANDLE                filter;    /* if it isn't bound to adapters, but filters what they do */
+     union
+     {
+         NDIS_PROTOCOL_DRIVER_CHARACTERISTICS chars;
+@@ -382,6 +388,7 @@ struct protocol_ops
+     NDIS_STATUS (*bind)( struct binding *binding );
+     NDIS_STATUS (*unbind)( struct binding *binding, struct port_open *open );
+     NDIS_STATUS (*event)( struct protocol *protocol, struct port_open *open, NET_PNP_EVENT *event );
++    void (*filter)( struct protocol *protocol );   /* looks whether it is one */
+ };
+ 
+ /* in NdisReserved of an event */
+@@ -407,12 +414,17 @@ extern void update_bindings(void);
+ extern NDIS_STATUS add_protocol( struct protocol *protocol, const void *caller );
+ extern void remove_protocol( struct protocol *protocol );
+ extern NDIS_STATUS open_adapter( struct port_open *open, const UNICODE_STRING *name );
++extern NDIS_STATUS get_adapter_description( const struct port *port, UNICODE_STRING *name );
++extern struct binding *create_filter_binding( struct protocol *protocol, const UNICODE_STRING *name );
++extern NDIS_STATUS bind_filter( struct binding *binding );
++extern void unbind_filter( struct binding *binding );
+ extern void queue_binding_update(void);
+ extern struct port_open *get_open_from_handle( NDIS_HANDLE handle );
+ 
+ /* protocol5.c */
+ 
+ extern struct port_open *get_open5( NDIS_HANDLE handle );
++extern void indicate_status5( struct port_open *open, NDIS_STATUS status );
+ 
+ /* filter.c */
+ 
+@@ -421,4 +433,20 @@ extern DRIVER_OBJECT *get_filter_driver( NDIS_HANDLE handle );
+ extern NDIS_STATUS set_filter_handlers( NDIS_HANDLE handle, const NDIS_FILTER_PARTIAL_CHARACTERISTICS *handlers );
+ extern NDIS_STATUS open_filter_key( NDIS_HANDLE handle, ULONG flags, HKEY *key );
+ 
++/* filter5.c */
++
++extern void register_filter5( struct protocol *protocol );
++extern struct filter5 *find_filter_for_open( const struct protocol *protocol, const struct port *port );
++extern void set_filter_open( struct filter5 *filter, struct port_open *open );
++extern void send_filter_packets( struct port_open *open, NDIS_PACKET **packets, UINT count );
++extern NDIS_STATUS send_filter_request( struct port_open *open, NDIS_REQUEST *request );
++extern void add_filter_adapter( struct ndis_driver *driver, const WCHAR *guid, ULONG len );
++extern void stop_filter_adapter( const struct filter5 *filter );
++extern void complete_filter_send( struct filter5 *filter, NET_BUFFER_LIST *list );
++extern void receive_filter_frames( struct filter5 *filter, const struct net_piece *pieces, unsigned int count );
++extern void indicate_filter_link( struct filter5 *filter, BOOL up );
++extern NDIS_STATUS open_filter_adapter_key( const struct filter5 *filter, HKEY *key );
++extern NDIS_STATUS get_filter_description( const struct filter5 *filter, UNICODE_STRING *name );
++extern NDIS_HANDLE get_filter_handle( const struct filter5 *filter );
++
+ #endif /* __WINE_NDIS_PRIVATE_H */
+diff --git a/dlls/ndis.sys/port.c b/dlls/ndis.sys/port.c
+index d9335ca0..c64b3f8f 100644
+--- a/dlls/ndis.sys/port.c
++++ b/dlls/ndis.sys/port.c
+@@ -251,6 +251,8 @@ BOOL wants_frame( const struct port_open *open, const struct frame *frame )
+     static const BYTE broadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+     ULONG i, filter = open->filter;
+ 
++    /* what comes to a filter is what those above it want */
++    if (open->filter5) return TRUE;
+     if (!filter) return FALSE;
+     if (open->type_count)
+     {
+@@ -565,7 +567,8 @@ static void indicate_link( struct port *port )
+     opens = grab_opens( port, NULL, buffer, &count );
+     for (i = 0; i < count; i++)
+     {
+-        if (!opens[i]->closing) opens[i]->ops->link_changed( opens[i] );
++        /* a filter hears it from what is below it */
++        if (!opens[i]->closing && !opens[i]->filter5) opens[i]->ops->link_changed( opens[i] );
+         release_open( opens[i] );
+     }
+     if (opens != buffer) free( opens );
+diff --git a/dlls/ndis.sys/protocol.c b/dlls/ndis.sys/protocol.c
+index 65377d83..c72efa7a 100644
+--- a/dlls/ndis.sys/protocol.c
++++ b/dlls/ndis.sys/protocol.c
+@@ -597,36 +597,42 @@ static void bind_protocol( struct protocol *protocol, struct port *port )
+     }
+ }
+ 
+-void update_bindings(void)
++static void update_protocol( struct protocol *protocol )
+ {
+-    struct protocol *protocol;
+     struct binding *binding, *next;
+     struct port *port;
+ 
++    LIST_FOR_EACH_ENTRY_SAFE( binding, next, &protocol->bindings, struct binding, entry )
++    {
++        unbind_opens( binding, binding->port->present );
++        if (!binding->port->present) free_binding( binding );
++    }
++    LIST_FOR_EACH_ENTRY( port, &ports, struct port, entry )
++    {
++        if (!port->present) continue;
++        if (is_binding_disabled( protocol->service, port ))
++        {
++            if (!(binding = find_binding( protocol, port ))) continue;
++            unbind_opens( binding, FALSE );
++            free_binding( binding );
++            continue;
++        }
++        bind_protocol( protocol, port );
++        restart_opens( protocol, port );
++    }
++}
++
++void update_bindings(void)
++{
++    struct protocol *protocol;
++
+     lock_bindings();
+     update_ports();
+     update_filters();
+     LIST_FOR_EACH_ENTRY( protocol, &protocols, struct protocol, entry )
+     {
+         if (!protocol->ready) continue;
+-        LIST_FOR_EACH_ENTRY_SAFE( binding, next, &protocol->bindings, struct binding, entry )
+-        {
+-            unbind_opens( binding, binding->port->present );
+-            if (!binding->port->present) free_binding( binding );
+-        }
+-        LIST_FOR_EACH_ENTRY( port, &ports, struct port, entry )
+-        {
+-            if (!port->present) continue;
+-            if (is_binding_disabled( protocol->service, port ))
+-            {
+-                if (!(binding = find_binding( protocol, port ))) continue;
+-                unbind_opens( binding, FALSE );
+-                free_binding( binding );
+-                continue;
+-            }
+-            bind_protocol( protocol, port );
+-            restart_opens( protocol, port );
+-        }
++        if (!protocol->filter) update_protocol( protocol );
+         if (protocol->complete) continue;
+         protocol->complete = TRUE;
+         send_event( protocol, NULL, NetEventBindsComplete, NULL, 0 );
+@@ -717,6 +723,7 @@ NDIS_STATUS add_protocol( struct protocol *protocol, const void *caller )
+     list_add_tail( &protocols, &protocol->entry );
+     unlock_bindings();
+ 
++    if (protocol->ops->filter) protocol->ops->filter( protocol );
+     /* after its DriverEntry, because it doesn't have to be prepared for this earlier */
+     if (protocol->driver) __wine_call_after_driver_entry( protocol->driver, bind_new_protocols, NULL );
+     else queue_binding_update();
+@@ -729,6 +736,7 @@ void remove_protocol( struct protocol *protocol )
+     struct binding *binding, *next;
+     unsigned int i;
+ 
++    if (protocol->filter) NdisFDeregisterFilterDriver( protocol->filter );
+     lock_bindings();
+     LIST_FOR_EACH_ENTRY( binding, &protocol->bindings, struct binding, entry ) unbind_opens( binding, FALSE );
+     /* it can still be closing them */
+@@ -764,7 +772,13 @@ NDIS_STATUS open_adapter( struct port_open *open, const UNICODE_STRING *name )
+     {
+         /* there is one for each adapter that is in use */
+         if (!find_binding( open->protocol, port )) create_binding( open->protocol, port );
+-        if (!(status = open_port( open, port ))) InterlockedIncrement( &open->protocol->open_count );
++        if (open->protocol->filter) open->filter5 = find_filter_for_open( open->protocol, port );
++        open->no_frames = !!open->filter5;
++        if (!(status = open_port( open, port )))
++        {
++            InterlockedIncrement( &open->protocol->open_count );
++            if (open->filter5) set_filter_open( open->filter5, open );
++        }
+         else
+         {
+             WARN( "cannot open %s, status %#x\n", debugstr_w(port->name), status );
+@@ -777,7 +791,37 @@ NDIS_STATUS open_adapter( struct port_open *open, const UNICODE_STRING *name )
+     return status;
+ }
+ 
+-static NDIS_STATUS get_adapter_description( const struct port *port, UNICODE_STRING *name )
++/* The three functions for a filter are called while the bindings are lent to its driver. */
++struct binding *create_filter_binding( struct protocol *protocol, const UNICODE_STRING *name )
++{
++    struct binding *binding = NULL;
++    struct port *port;
++
++    lock_bindings();
++    if ((port = find_port( name )) && !(binding = find_binding( protocol, port )))
++        binding = create_binding( protocol, port );
++    unlock_bindings();
++    return binding;
++}
++
++NDIS_STATUS bind_filter( struct binding *binding )
++{
++    NDIS_STATUS status = binding->protocol->ops->bind( binding );
++
++    if (status == NDIS_STATUS_PENDING) status = wait_for_driver( &binding->event, &binding->status, "bind" );
++    if (!status) binding->bound = TRUE;
++    return status;
++}
++
++void unbind_filter( struct binding *binding )
++{
++    lock_bindings();
++    unbind_opens( binding, FALSE );
++    free_binding( binding );
++    unlock_bindings();
++}
++
++NDIS_STATUS get_adapter_description( const struct port *port, UNICODE_STRING *name )
+ {
+     ULONG size = (wcslen( port->description ) + 1) * sizeof(WCHAR);
+ 
+@@ -798,6 +842,7 @@ void WINAPI NdisReEnumerateProtocolBindings( NDIS_HANDLE handle )
+ 
+     TRACE( "%p\n", handle );
+ 
++    if (protocol->filter) return;
+     lock_bindings();
+     LIST_FOR_EACH_ENTRY_SAFE( binding, next, &protocol->bindings, struct binding, entry )
+         if (!binding->bound) free_binding( binding );
+diff --git a/dlls/ndis.sys/protocol5.c b/dlls/ndis.sys/protocol5.c
+index 1f08372c..4ad07d4d 100644
+--- a/dlls/ndis.sys/protocol5.c
++++ b/dlls/ndis.sys/protocol5.c
+@@ -584,16 +584,19 @@ static void receive5( struct port_open *open, const struct frame *frames, unsign
+     if (received && chars->ReceiveCompleteHandler) chars->ReceiveCompleteHandler( open->context );
+ }
+ 
+-static void link_changed5( struct port_open *open )
++void indicate_status5( struct port_open *open, NDIS_STATUS status )
+ {
+     const NDIS_PROTOCOL_CHARACTERISTICS *chars = &open->protocol->chars5;
+ 
+-    if (chars->StatusHandler)
+-        chars->StatusHandler( open->context, open->port->connected ? NDIS_STATUS_MEDIA_CONNECT
+-                                                                   : NDIS_STATUS_MEDIA_DISCONNECT, NULL, 0 );
++    if (chars->StatusHandler) chars->StatusHandler( open->context, status, NULL, 0 );
+     if (chars->StatusCompleteHandler) chars->StatusCompleteHandler( open->context );
+ }
+ 
++static void link_changed5( struct port_open *open )
++{
++    indicate_status5( open, open->port->connected ? NDIS_STATUS_MEDIA_CONNECT : NDIS_STATUS_MEDIA_DISCONNECT );
++}
++
+ static void closed5( struct port_open *open )
+ {
+     TRACE( "%p\n", impl_from_open( open ) );
+@@ -636,7 +639,7 @@ static NDIS_STATUS event5( struct protocol *protocol, struct port_open *open, NE
+     return protocol->chars5.PnPEventHandler( open ? open->context : NULL, event );
+ }
+ 
+-static const struct protocol_ops protocol_ops5 = { bind5, unbind5, event5 };
++static const struct protocol_ops protocol_ops5 = { bind5, unbind5, event5, register_filter5 };
+ 
+ /***********************************************************************
+  *           NdisRegisterProtocol   (NDIS.SYS.@)
+@@ -715,6 +718,11 @@ static NDIS_STATUS WINAPI send5( NDIS_HANDLE handle, NDIS_PACKET *packet )
+ 
+     TRACE( "%p, %p\n", handle, packet );
+ 
++    if (open->open.filter5)
++    {
++        send_filter_packets( &open->open, &packet, 1 );
++        return NDIS_STATUS_PENDING;
++    }
+     writer.write = write_sent;
+     writer.context = &open->open;
+     writer.count = 0;
+@@ -737,6 +745,11 @@ static void WINAPI send_packets5( NDIS_HANDLE handle, NDIS_PACKET **packets, UIN
+ 
+     TRACE( "%p, %u packets\n", handle, count );
+ 
++    if (open->open.filter5)
++    {
++        send_filter_packets( &open->open, packets, count );
++        return;
++    }
+     writer.write = write_sent;
+     writer.context = &open->open;
+     writer.count = 0;
+@@ -790,7 +803,8 @@ static NDIS_STATUS WINAPI request5( NDIS_HANDLE handle, NDIS_REQUEST *request )
+     struct open5 *open = handle;
+     NDIS_STATUS status;
+ 
+-    switch (request->RequestType)
++    if (open->open.filter5) status = send_filter_request( &open->open, request );
++    else switch (request->RequestType)
+     {
+     case NdisRequestQueryInformation:
+     case NdisRequestQueryStatistics:
+@@ -876,6 +890,7 @@ void WINAPI NdisCloseAdapter( NDIS_STATUS *status, NDIS_HANDLE handle )
+ 
+     TRACE( "%p\n", handle );
+ 
++    if (open->open.filter5) set_filter_open( open->open.filter5, NULL );
+     *status = close_port( &open->open );
+ }
+ 
+diff --git a/dlls/ndis.sys/unixlib.c b/dlls/ndis.sys/unixlib.c
+index 5f664142..ba12824a 100644
+--- a/dlls/ndis.sys/unixlib.c
++++ b/dlls/ndis.sys/unixlib.c
+@@ -421,12 +421,15 @@ static NTSTATUS divert_open( void *args )
+     const struct divert_open_params *params = args;
+     struct net_device *in = calloc( 1, sizeof(*in) ), *out = calloc( 1, sizeof(*out) );
+     int fds[6];
++    char name[IF_NAMESIZE];
+     NTSTATUS status = STATUS_NO_MEMORY;
+ 
+     if (!in || !out || (status = get_interface_files( "divert", params->if_index, fds, ARRAY_SIZE(fds) )))
+     {
+-        ERR( "filter drivers can only see the frames of network adapters with the rights of the administrator and "
+-             "Linux 6.6, see the documentation of LSW about network drivers (status %#x)\n", status );
++        /* it can be gone by now */
++        if (if_indextoname( params->if_index, name ))
++            ERR( "filter drivers can only see the frames of network adapters with the rights of the administrator and "
++                 "Linux 6.6, see the documentation of LSW about network drivers (status %#x)\n", status );
+         free( in );
+         free( out );
+         return status;
+diff --git a/include/ddk/ndis.h b/include/ddk/ndis.h
+index f6ca2411..3cd796ec 100644
+--- a/include/ddk/ndis.h
++++ b/include/ddk/ndis.h
+@@ -155,6 +155,10 @@ typedef struct _NDIS_PACKET_EXTENSION
+ #define NDIS_FLAGS_IS_LOOPBACK_PACKET          0x00000100
+ #define NDIS_FLAGS_SKIP_LOOPBACK_W2K           0x00000400
+ 
++#define NdisGetPacketFlags(p)             ((p)->Private.Flags)
++#define NdisSetPacketFlags(p,f)           ((p)->Private.Flags |= (f))
++#define NdisClearPacketFlags(p,f)         ((p)->Private.Flags &= ~(f))
++
+ #define NDIS_OOB_DATA_FROM_PACKET(p)      ((PNDIS_PACKET_OOB_DATA)((PUCHAR)(p) + (p)->Private.NdisPacketOobOffset))
+ #define NDIS_GET_PACKET_STATUS(p)         (NDIS_OOB_DATA_FROM_PACKET(p)->Status)
+ #define NDIS_SET_PACKET_STATUS(p,s)       (NDIS_OOB_DATA_FROM_PACKET(p)->Status = (s))
+-- 
+2.43.0
+

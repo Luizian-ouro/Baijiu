@@ -1,0 +1,769 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 09:47:41 +0000
+Subject: [PATCH] makecab: Implement makecab.
+
+It compresses single files and works through directives files with variables,
+names for cabinets and disks, folders and included files. LZX cabinets are
+written with MSZIP, which the same programs can read.
+---
+ programs/makecab/Makefile.in |   1 +
+ programs/makecab/makecab.c   | 727 ++++++++++++++++++++++++++++++++++-
+ 2 files changed, 721 insertions(+), 7 deletions(-)
+
+diff --git a/programs/makecab/Makefile.in b/programs/makecab/Makefile.in
+index f6edb6ee..b9907f63 100644
+--- a/programs/makecab/Makefile.in
++++ b/programs/makecab/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE = makecab.exe
++IMPORTS = cabinet
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+diff --git a/programs/makecab/makecab.c b/programs/makecab/makecab.c
+index 596f7a85..86a83fa0 100644
+--- a/programs/makecab/makecab.c
++++ b/programs/makecab/makecab.c
+@@ -16,18 +16,731 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include "wine/debug.h"
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <fcntl.h>
++#include <io.h>
+ 
+-WINE_DEFAULT_DEBUG_CHANNEL(makecab);
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "wincon.h"
++#include "fci.h"
++
++#include "wine/cmdtool.h"
++
++#define MAX_LINE 4096
++
++static struct variable
++{
++    struct variable *next;
++    WCHAR *value;
++    BOOL   fixed; /* given on the command line, directives don't change it */
++    WCHAR  name[1];
++} *variables;
++
++static struct
++{
++    HFCI          hfci;
++    CCAB          cab;
++    ERF           erf;
++    unsigned int  cabinet;       /* number of the current one */
++    unsigned int  disk;
++    unsigned int  files;
++    ULONGLONG     before;        /* bytes */
++    ULONGLONG     after;
++    BOOL          pending;       /* the cabinet has files that aren't written yet */
++    BOOL          directives;    /* a directives file is used */
++    const WCHAR  *location;      /* directory of /l */
++    WCHAR        *cabinet_list;  /* sections of the INF file */
++    WCHAR        *disk_list;
++    WCHAR        *file_list;
++} state;
++
++static int verbosity = 1;
++
++static WCHAR *format_text( const WCHAR *format, ... )
++{
++    va_list args;
++    WCHAR *ret;
++    int len;
++
++    va_start( args, format );
++    len = _vscwprintf( format, args ) + 1;
++    va_end( args );
++    if (!(ret = malloc( len * sizeof(WCHAR) ))) exit( 1 );
++    va_start( args, format );
++    vswprintf( ret, len, format, args );
++    va_end( args );
++    return ret;
++}
++
++static void append_text( WCHAR **text, WCHAR *line )
++{
++    WCHAR *ret = format_text( L"%s%s", *text ? *text : L"", line );
++
++    free( *text );
++    free( line );
++    *text = ret;
++}
++
++static BOOL WINAPIV report_error( const WCHAR *format, ... )
++{
++    va_list args;
++
++    error( L"ERROR: " );
++    va_start( args, format );
++    write_format( STD_ERROR_HANDLE, format, args );
++    va_end( args );
++    error( L"\r\n" );
++    return FALSE;
++}
++
++/* Variables */
++
++static const WCHAR *get_variable( const WCHAR *name )
++{
++    static const struct { const WCHAR *name, *value; } defaults[] =
++    {
++        { L"Cabinet", L"ON" },
++        { L"CabinetNameTemplate", L"*.cab" },
++        { L"Compress", L"ON" },
++        { L"CompressionType", L"MSZIP" },
++        { L"DiskDirectoryTemplate", L"disk*" },
++        { L"DiskLabelTemplate", L"Disk *" },
++        { L"GenerateInf", L"ON" },
++        { L"InfFileName", L"setup.inf" },
++        { L"MaxDiskSize", L"1.44M" },
++        { L"RptFileName", L"setup.rpt" },
++    };
++    struct variable *var;
++    unsigned int i;
++
++    for (var = variables; var; var = var->next) if (!wcsicmp( var->name, name )) return var->value;
++    for (i = 0; i < ARRAY_SIZE(defaults); i++) if (!wcsicmp( defaults[i].name, name )) return defaults[i].value;
++    return NULL;
++}
++
++static void set_variable( const WCHAR *name, const WCHAR *value, BOOL fixed )
++{
++    struct variable *var;
++
++    for (var = variables; var; var = var->next) if (!wcsicmp( var->name, name )) break;
++    if (!var)
++    {
++        if (!(var = calloc( 1, offsetof( struct variable, name[wcslen( name ) + 1] )))) exit( 1 );
++        wcscpy( var->name, name );
++        var->next = variables;
++        variables = var;
++    }
++    else if (var->fixed && !fixed) return;
++    free( var->value );
++    var->value = wcsdup( value );
++    var->fixed = fixed;
++}
++
++static BOOL is_on( const WCHAR *name )
++{
++    const WCHAR *value = get_variable( name );
++    return value && (!wcsicmp( value, L"ON" ) || !wcsicmp( value, L"YES" ) || !wcsicmp( value, L"TRUE" ) || !wcscmp( value, L"1" ));
++}
++
++/* sizes like 1.44M; 0 is without a limit */
++static ULONG get_size( const WCHAR *name )
++{
++    const WCHAR *value = get_variable( name );
++    static const struct { const WCHAR *name; ULONG size; } sizes[] =
++    {
++        { L"1.44M", 1457664 }, { L"1.2M", 1213952 }, { L"720K", 730112 }, { L"360K", 362496 }, { L"1.68M", 1716224 },
++        { L"DMF168", 1716224 }, { L"CDROM", 0 },
++    };
++    unsigned int i;
++    ULONG size;
++    WCHAR *end;
++
++    if (!value) return 0;
++    for (i = 0; i < ARRAY_SIZE(sizes); i++) if (!wcsicmp( value, sizes[i].name )) return sizes[i].size;
++    size = wcstoul( value, &end, 10 );
++    if (towupper( *end ) == 'K') size *= 1024;
++    else if (towupper( *end ) == 'M') size *= 1024 * 1024;
++    return size;
++}
++
++/* CabinetName1, or the template with a number in place of the asterisk */
++static WCHAR *get_numbered_name( const WCHAR *name, const WCHAR *template_name, unsigned int number )
++{
++    WCHAR variable[64];
++    const WCHAR *value, *star;
++
++    swprintf( variable, ARRAY_SIZE(variable), L"%s%u", name, number );
++    if ((value = get_variable( variable ))) return wcsdup( value );
++    value = get_variable( template_name );
++    if (!(star = wcschr( value, '*' ))) return wcsdup( value );
++    return format_text( L"%.*s%u%s", (int)(star - value), value, number, star + 1 );
++}
++
++static WCHAR *join_path( const WCHAR *dir, const WCHAR *name )
++{
++    size_t len = dir ? wcslen( dir ) : 0;
++
++    if (!len || name[0] == '\\' || (name[0] && name[1] == ':')) return wcsdup( name );
++    return format_text( dir[len - 1] == '\\' || dir[len - 1] == ':' ? L"%s%s" : L"%s\\%s", dir, name );
++}
++
++static void create_directories( const WCHAR *path )
++{
++    WCHAR *copy = wcsdup( path ), *p;
++
++    for (p = copy; (p = wcspbrk( p, L"\\/" )); p++)
++    {
++        *p = 0;
++        if (copy[0]) CreateDirectoryW( copy, NULL );
++        *p = '\\';
++    }
++    free( copy );
++}
++
++/* Callbacks of the compression, which get UTF-8 names */
++
++static void * CDECL cab_alloc( ULONG size )
++{
++    return malloc( size );
++}
++
++static void CDECL cab_free( void *ptr )
++{
++    free( ptr );
++}
++
++static int CDECL cab_file_placed( CCAB *cab, char *file, LONG size, BOOL continuation, void *ptr )
++{
++    return 0;
++}
++
++static INT_PTR CDECL cab_open( char *name, int oflag, int pmode, int *err, void *ptr )
++{
++    DWORD access = GENERIC_READ, creation = OPEN_EXISTING;
++    WCHAR path[MAX_PATH * 2];
++    HANDLE handle;
++
++    if ((oflag & (_O_RDONLY | _O_WRONLY | _O_RDWR)) != _O_RDONLY) access |= GENERIC_WRITE;
++    if (oflag & _O_CREAT) creation = oflag & _O_EXCL ? CREATE_NEW : oflag & _O_TRUNC ? CREATE_ALWAYS : OPEN_ALWAYS;
++    MultiByteToWideChar( CP_UTF8, 0, name, -1, path, ARRAY_SIZE(path) );
++    handle = CreateFileW( path, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, creation, FILE_ATTRIBUTE_NORMAL, NULL );
++    if (handle == INVALID_HANDLE_VALUE) *err = GetLastError();
++    return (INT_PTR)handle;
++}
++
++static UINT CDECL cab_read( INT_PTR handle, void *data, UINT size, int *err, void *ptr )
++{
++    DWORD count;
++
++    if (ReadFile( (HANDLE)handle, data, size, &count, NULL )) return count;
++    *err = GetLastError();
++    return -1;
++}
++
++static UINT CDECL cab_write( INT_PTR handle, void *data, UINT size, int *err, void *ptr )
++{
++    DWORD count;
++
++    if (WriteFile( (HANDLE)handle, data, size, &count, NULL )) return count;
++    *err = GetLastError();
++    return -1;
++}
++
++static int CDECL cab_close( INT_PTR handle, int *err, void *ptr )
++{
++    return CloseHandle( (HANDLE)handle ) ? 0 : -1;
++}
++
++static LONG CDECL cab_seek( INT_PTR handle, LONG distance, int whence, int *err, void *ptr )
++{
++    return SetFilePointer( (HANDLE)handle, distance, NULL, whence );
++}
++
++static int CDECL cab_delete( char *name, int *err, void *ptr )
++{
++    WCHAR path[MAX_PATH * 2];
++
++    MultiByteToWideChar( CP_UTF8, 0, name, -1, path, ARRAY_SIZE(path) );
++    return DeleteFileW( path ) ? 0 : -1;
++}
++
++static BOOL CDECL cab_temp_file( char *name, int size, void *ptr )
++{
++    WCHAR dir[MAX_PATH], path[MAX_PATH];
++
++    if (!GetTempPathW( ARRAY_SIZE(dir), dir ) || !GetTempFileNameW( dir, L"cab", 0, path )) return FALSE;
++    DeleteFileW( path );
++    return WideCharToMultiByte( CP_UTF8, 0, path, -1, name, size, NULL, NULL );
++}
++
++static LONG CDECL cab_status( UINT type, ULONG cb1, ULONG cb2, void *ptr )
++{
++    if (type == statusCabinet) state.after += cb2;
++    return type == statusCabinet ? cb2 : 0;
++}
++
++/* the place and name of the current cabinet */
++static BOOL set_cabinet_name( CCAB *cab )
++{
++    WCHAR *name = get_numbered_name( L"CabinetName", L"CabinetNameTemplate", state.cabinet );
++    WCHAR *dir = get_numbered_name( L"DiskDirectory", L"DiskDirectoryTemplate", state.disk );
++    WCHAR *label = get_numbered_name( L"DiskLabel", L"DiskLabelTemplate", state.disk );
++    WCHAR *path = join_path( state.location, dir ), *slash;
++    BOOL ret;
++
++    if (path[0] && path[wcslen( path ) - 1] != '\\')
++    {
++        slash = format_text( L"%s\\", path );
++        free( path );
++        path = slash;
++    }
++    create_directories( path );
++    cab->iCab  = state.cabinet;
++    cab->iDisk = state.disk;
++    ret = WideCharToMultiByte( CP_UTF8, 0, name, -1, cab->szCab, sizeof(cab->szCab), NULL, NULL ) &&
++          WideCharToMultiByte( CP_UTF8, 0, path, -1, cab->szCabPath, sizeof(cab->szCabPath), NULL, NULL ) &&
++          WideCharToMultiByte( CP_ACP, 0, label, -1, cab->szDisk, sizeof(cab->szDisk), NULL, NULL );
++
++    append_text( &state.cabinet_list, format_text( L"%u,%u,%s\r\n", state.cabinet, state.disk, name ) );
++    append_text( &state.disk_list, format_text( L"%u,%s\r\n", state.disk, label ) );
++    free( name );
++    free( dir );
++    free( label );
++    free( path );
++    return ret;
++}
++
++static BOOL CDECL cab_next_cabinet( CCAB *cab, ULONG prev_size, void *ptr )
++{
++    state.cabinet++;
++    state.disk++;
++    return set_cabinet_name( cab );
++}
++
++static INT_PTR CDECL cab_open_info( char *name, USHORT *date, USHORT *time, USHORT *attribs, int *err, void *ptr )
++{
++    INT_PTR handle = cab_open( name, _O_RDONLY, 0, err, ptr );
++    BY_HANDLE_FILE_INFORMATION info;
++    FILETIME local;
++    char *p;
++
++    if (handle == -1) return -1;
++    GetFileInformationByHandle( (HANDLE)handle, &info );
++    FileTimeToLocalFileTime( &info.ftLastWriteTime, &local );
++    FileTimeToDosDateTime( &local, date, time );
++    *attribs = info.dwFileAttributes & (_A_RDONLY | _A_HIDDEN | _A_SYSTEM | _A_ARCH);
++    /* the name in the cabinet is what counts */
++    for (p = ptr; *p; p++) if (*p & 0x80) *attribs |= _A_NAME_IS_UTF;
++    return handle;
++}
++
++static BOOL flush_cabinet(void)
++{
++    BOOL ret = TRUE;
++
++    if (state.hfci)
++    {
++        if (state.pending && !FCIFlushCabinet( state.hfci, FALSE, cab_next_cabinet, cab_status ))
++            ret = report_error( L"Could not write the cabinet: error %d.", state.erf.erfOper );
++        FCIDestroy( state.hfci );
++        state.hfci = NULL;
++    }
++    state.pending = FALSE;
++    return ret;
++}
++
++static char name_in_cabinet[MAX_PATH * 3];
++
++static BOOL open_cabinet(void)
++{
++    ULONG disk_size = state.directives ? get_size( L"MaxDiskSize" ) : 0, cabinet_size = get_size( L"MaxCabinetSize" );
++    ULONG folder_size = get_size( L"FolderSizeThreshold" );
++
++    memset( &state.cab, 0, sizeof(state.cab) );
++    state.cab.cb = CB_MAX_DISK;
++    if (disk_size && disk_size < state.cab.cb) state.cab.cb = disk_size;
++    if (cabinet_size && cabinet_size < state.cab.cb) state.cab.cb = cabinet_size;
++    state.cab.cbFolderThresh = folder_size ? folder_size : CB_MAX_DISK;
++    state.cab.cbReserveCFHeader = get_size( L"ReservePerCabinetSize" );
++    state.cab.cbReserveCFFolder = get_size( L"ReservePerFolderSize" );
++    state.cab.cbReserveCFData = get_size( L"ReservePerDataBlockSize" );
++    if (state.directives)
++    {
++        state.cabinet++;
++        state.disk++;
++        if (!set_cabinet_name( &state.cab )) return report_error( L"The name of the cabinet is too long." );
++    }
++    return TRUE;
++}
++
++static BOOL create_context(void)
++{
++    if (state.hfci) return TRUE;
++    state.hfci = FCICreate( &state.erf, cab_file_placed, cab_alloc, cab_free, cab_open, cab_read, cab_write, cab_close,
++                            cab_seek, cab_delete, cab_temp_file, &state.cab, name_in_cabinet );
++    return state.hfci || report_error( L"Could not create the cabinet: error %d.", state.erf.erfOper );
++}
++
++static BOOL add_file( const WCHAR *source, const WCHAR *dest )
++{
++    char source_name[MAX_PATH * 3];
++    WIN32_FILE_ATTRIBUTE_DATA data;
++    BOOL compress = is_on( L"Compress" );
++    ULONGLONG size;
++
++    if (!GetFileAttributesExW( source, GetFileExInfoStandard, &data ) || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
++        return report_error( L"Could not find file: %s", source );
++    size = ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
++
++    if (state.directives && !is_on( L"Cabinet" ))
++    {
++        /* the file itself comes to the disk */
++        WCHAR *dir = get_numbered_name( L"DiskDirectory", L"DiskDirectoryTemplate", max( state.disk, 1 ) );
++        WCHAR *full_dir = join_path( state.location, dir ), *path = join_path( full_dir, dest );
++        BOOL ret;
++
++        create_directories( path );
++        ret = CopyFileW( source, path, FALSE ) || report_error( L"Could not write %s: %s", path, get_error_text( GetLastError() ) );
++        append_text( &state.file_list, format_text( L"%u,0,%s,%I64u\r\n", max( state.disk, 1 ), dest, size ) );
++        state.after += size;
++        free( dir );
++        free( full_dir );
++        free( path );
++        if (!ret) return FALSE;
++    }
++    else
++    {
++        if (!state.hfci && (!open_cabinet() || !create_context())) return FALSE;
++        if (!WideCharToMultiByte( CP_UTF8, 0, source, -1, source_name, sizeof(source_name), NULL, NULL ) ||
++            !WideCharToMultiByte( CP_UTF8, 0, dest, -1, name_in_cabinet, sizeof(name_in_cabinet), NULL, NULL ))
++            return report_error( L"The name is too long: %s", source );
++        /* LZX is only a better compression, the cabinets are for the same programs */
++        if (!FCIAddFile( state.hfci, source_name, name_in_cabinet, FALSE, cab_next_cabinet, cab_status, cab_open_info,
++                         compress ? tcompTYPE_MSZIP : tcompTYPE_NONE ))
++            return report_error( L"Could not add %s: error %d.", source, state.erf.erfOper );
++        state.pending = TRUE;
++        append_text( &state.file_list, format_text( L"%u,%u,%s,%I64u\r\n", state.disk, state.cabinet, dest, size ) );
++    }
++    state.files++;
++    state.before += size;
++    if (verbosity) output( L"100.00%% - %s\r\n", source );
++    return TRUE;
++}
++
++/* Directives */
++
++static WCHAR *skip_spaces( WCHAR *p )
++{
++    while (*p == ' ' || *p == '\t') p++;
++    return p;
++}
++
++/* the next word, with the quotes removed */
++static WCHAR *get_word( WCHAR **line )
++{
++    WCHAR *p = skip_spaces( *line ), *start = p, quote = 0;
++
++    if (!*p) return NULL;
++    if (*p == '"' || *p == '\'')
++    {
++        quote = *p++;
++        start = p;
++        while (*p && *p != quote) p++;
++    }
++    else while (*p && *p != ' ' && *p != '\t') p++;
++    if (*p) *p++ = 0;
++    *line = p;
++    return start;
++}
++
++/* replaces %name%, and removes comments */
++static BOOL expand_line( const WCHAR *line, WCHAR *buffer, size_t size )
++{
++    const WCHAR *p, *end, *value;
++    size_t len = 0;
++    WCHAR quote = 0, name[128];
++
++    for (p = line; *p; p++)
++    {
++        if (*p == ';' && !quote) break;
++        if (*p == '"' || *p == '\'')
++        {
++            if (!quote) quote = *p;
++            else if (quote == *p) quote = 0;
++        }
++        if (*p == '%' && p[1] == '%') p++;
++        else if (*p == '%' && (end = wcschr( p + 1, '%' )) && end - p <= ARRAY_SIZE(name))
++        {
++            lstrcpynW( name, p + 1, end - p );
++            if (!(value = get_variable( name ))) return report_error( L"Undefined variable: %s", name );
++            if (len + wcslen( value ) >= size) return report_error( L"The line is too long." );
++            wcscpy( buffer + len, value );
++            len += wcslen( value );
++            p = end;
++            continue;
++        }
++        if (len + 1 >= size) return report_error( L"The line is too long." );
++        buffer[len++] = *p;
++    }
++    while (len && wcschr( L" \t\r\n", buffer[len - 1] )) len--;
++    buffer[len] = 0;
++    return TRUE;
++}
++
++static BOOL parse_assignment( WCHAR *text, BOOL fixed )
++{
++    WCHAR *value = wcschr( text, '=' ), *end, *p;
++
++    if (!value) return FALSE;
++    for (end = value; end > text && (end[-1] == ' ' || end[-1] == '\t'); end--) /* nothing */;
++    *end = 0;
++    if (end == text) return FALSE;
++    value = skip_spaces( value + 1 );
++    if ((*value == '"' || *value == '\'') && (p = wcschr( value + 1, *value )))
++    {
++        *p = 0;
++        value++;
++    }
++    set_variable( text, value, fixed );
++    return TRUE;
++}
++
++static BOOL run_directives( const WCHAR *name );
++
++static BOOL run_line( const WCHAR *text )
++{
++    WCHAR line[MAX_LINE], *p, *word, *dest, *source_path, *dest_path;
++    BOOL ret;
++
++    if (!expand_line( text, line, ARRAY_SIZE(line) )) return FALSE;
++    p = skip_spaces( line );
++    if (!*p) return TRUE;
++
++    if (*p == '.')
++    {
++        word = get_word( &p );
++        p = skip_spaces( p );
++        if (!wcsicmp( word, L".Set" ) || !wcsicmp( word, L".Define" ))
++            return parse_assignment( p, FALSE ) || report_error( L"Invalid assignment: %s", text );
++        if (!wcsicmp( word, L".Option" )) return TRUE;
++        if (!wcsicmp( word, L".New" ))
++        {
++            if (!wcsicmp( p, L"Folder" ))
++                return !state.pending || FCIFlushFolder( state.hfci, cab_next_cabinet, cab_status ) ||
++                       report_error( L"Could not write the cabinet: error %d.", state.erf.erfOper );
++            if (!wcsicmp( p, L"Cabinet" ) || !wcsicmp( p, L"Disk" )) return flush_cabinet();
++        }
++        if (!wcsicmp( word, L".Include" ) && (word = get_word( &p ))) return run_directives( word );
++        if (!wcsicmp( word, L".Delete" ))
++        {
++            struct variable *var;
++
++            for (var = variables; var; var = var->next)
++                if (!wcsicmp( var->name, p ) && !var->fixed) var->name[0] = 0;
++            return TRUE;
++        }
++        if (!wcsicmp( word, L".Dump" ) || !wcsicmp( word, L".InfBegin" ) || !wcsicmp( word, L".InfEnd" ) ||
++            !wcsicmp( word, L".InfWrite" ) || !wcsicmp( word, L".InfWriteCabinet" ) || !wcsicmp( word, L".InfWriteDisk" ))
++            return TRUE; /* they only change the INF file */
++        return report_error( L"Unknown directive: %s", text );
++    }
++
++    word = get_word( &p );
++    dest = get_word( &p );
++    if (dest && dest[0] == '/') dest = NULL; /* parameters for the INF file */
++    if (!dest) dest = wcsrchr( word, '\\' ) ? wcsrchr( word, '\\' ) + 1 : word;
++    source_path = join_path( get_variable( L"SourceDir" ), word );
++    dest_path = join_path( get_variable( L"DestinationDir" ), dest );
++    ret = add_file( source_path, dest_path );
++    free( source_path );
++    free( dest_path );
++    return ret;
++}
++
++static BOOL run_directives( const WCHAR *name )
++{
++    HANDLE handle = CreateFileW( name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
++    struct text_reader reader;
++    unsigned int number = 0, len;
++    WCHAR line[MAX_LINE];
++    BOOL ret = TRUE;
++    int ch;
++
++    if (handle == INVALID_HANDLE_VALUE) return report_error( L"Could not find file: %s", name );
++    init_text_reader( &reader, handle );
++    do
++    {
++        for (len = 0; (ch = read_text_char( &reader )) != -1 && ch != '\n';)
++            if (ch != '\r' && len < ARRAY_SIZE(line) - 1) line[len++] = ch;
++        line[len] = 0;
++        number++;
++        if (!(ret = run_line( line ))) error( L"%s(%u)\r\n", name, number );
++    } while (ret && ch != -1);
++    CloseHandle( handle );
++    return ret;
++}
++
++static BOOL write_file( const WCHAR *name, const WCHAR *text )
++{
++    WCHAR *path = join_path( state.location, name );
++    HANDLE handle;
++    char *data;
++    DWORD len, count;
++    BOOL ret = FALSE;
++
++    handle = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
++    if (handle == INVALID_HANDLE_VALUE) report_error( L"Could not write %s: %s", path, get_error_text( GetLastError() ) );
++    else
++    {
++        len = WideCharToMultiByte( CP_ACP, 0, text, -1, NULL, 0, NULL, NULL );
++        if ((data = malloc( len )))
++        {
++            WideCharToMultiByte( CP_ACP, 0, text, -1, data, len, NULL, NULL );
++            ret = WriteFile( handle, data, len - 1, &count, NULL );
++            free( data );
++        }
++        CloseHandle( handle );
++    }
++    free( path );
++    return ret;
++}
++
++static WCHAR *get_summary(void)
++{
++    ULONG ratio = state.before ? state.after * 10000 / state.before : 0;
++
++    return format_text( L"Total files:   %14u\r\nBytes before:  %14I64u\r\nBytes after:   %14I64u\r\n"
++                        L"After/Before:  %11lu.%02lu%% compression\r\n",
++                        state.files, state.before, state.after, ratio / 100, ratio % 100 );
++}
++
++static BOOL write_reports(void)
++{
++    WCHAR *text, *summary;
++    BOOL ret = TRUE;
++
++    if (is_on( L"GenerateInf" ) && get_variable( L"InfFileName" )[0])
++    {
++        text = format_text( L"[disk list]\r\n%s\r\n[cabinet list]\r\n%s\r\n[file list]\r\n%s",
++                            state.disk_list ? state.disk_list : L"", state.cabinet_list ? state.cabinet_list : L"",
++                            state.file_list ? state.file_list : L"" );
++        ret = write_file( get_variable( L"InfFileName" ), text );
++        free( text );
++    }
++    if (ret && get_variable( L"RptFileName" )[0])
++    {
++        summary = get_summary();
++        text = format_text( L"MakeCAB Report\r\n\r\n%s", summary );
++        ret = write_file( get_variable( L"RptFileName" ), text );
++        free( summary );
++        free( text );
++    }
++    return ret;
++}
++
++/* one file, whose cabinet has the name of the file with an underscore at the end */
++static BOOL compress_file( const WCHAR *source, const WCHAR *dest )
++{
++    const WCHAR *base = wcsrchr( source, '\\' ) ? wcsrchr( source, '\\' ) + 1 : source, *name;
++    WCHAR *path, *default_name = wcsdup( base );
++    BOOL ret;
++
++    if (default_name[0]) default_name[wcslen( default_name ) - 1] = '_';
++    path = join_path( state.location, dest ? dest : default_name );
++    if (dest && (GetFileAttributesW( path ) & (FILE_ATTRIBUTE_DIRECTORY | 0x80000000)) == FILE_ATTRIBUTE_DIRECTORY)
++    {
++        WCHAR *full = join_path( path, default_name );
++        free( path );
++        path = full;
++    }
++    if (!open_cabinet()) return FALSE;
++    name = wcsrchr( path, '\\' ) ? wcsrchr( path, '\\' ) + 1 : path;
++    ret = WideCharToMultiByte( CP_UTF8, 0, name, -1, state.cab.szCab, sizeof(state.cab.szCab), NULL, NULL ) &&
++          (name == path || WideCharToMultiByte( CP_UTF8, 0, path, name - path, state.cab.szCabPath,
++                                                sizeof(state.cab.szCabPath) - 1, NULL, NULL ));
++    if (!ret) report_error( L"The name is too long: %s", path );
++    else ret = create_context() && add_file( source, base ) && flush_cabinet();
++    free( path );
++    free( default_name );
++    return ret;
++}
++
++static int print_usage(void)
++{
++    output( L"MAKECAB [/V[n]] [/D var=value ...] [/L dir] source [destination]\r\n"
++            L"MAKECAB [/V[n]] [/D var=value ...] /F directive_file [...]\r\n\r\n"
++            L"  source         File to compress.\r\n"
++            L"  destination    File name to give compressed file.  If omitted, the\r\n"
++            L"                 last character of the source file name is replaced\r\n"
++            L"                 with an underscore (_) and used as the destination.\r\n"
++            L"  /F directives  A file with MakeCAB directives (may be repeated).\r\n"
++            L"  /D var=value   Defines variable with specified value.\r\n"
++            L"  /L dir         Location to place destination (default is current directory).\r\n"
++            L"  /V[n]          Verbosity level (0..3).\r\n" );
++    return 0;
++}
+ 
+ int __cdecl wmain( int argc, WCHAR *argv[] )
+ {
++    const WCHAR *source = NULL, *dest = NULL;
++    BOOL ret = TRUE;
++    WCHAR *summary;
+     int i;
+ 
+-    WINE_FIXME( "stub:" );
+-    for (i = 0; i < argc; i++)
+-        WINE_FIXME( " %s", wine_dbgstr_w( argv[i] ) );
+-    WINE_FIXME( "\n" );
++    if (argc < 2) return print_usage();
++    output( L"Cabinet Maker\r\n\r\n" );
++    for (i = 1; i < argc; i++)
++    {
++        const WCHAR *arg = argv[i];
++        BOOL is_switch = arg[0] == '/' || arg[0] == '-';
+ 
+-    return 0;
++        if (is_option( arg, L"?" )) return print_usage();
++        if (is_switch && towupper( arg[1] ) == 'V' && (!arg[2] || (iswdigit( arg[2] ) && !arg[3])))
++            verbosity = arg[2] ? arg[2] - '0' : 1;
++        else if (is_option( arg, L"F" ) && i + 1 < argc)
++        {
++            state.directives = TRUE;
++            i++;
++        }
++        else if (is_option( arg, L"L" ) && i + 1 < argc) state.location = argv[++i];
++        else if (is_option( arg, L"D" ) && i + 1 < argc)
++        {
++            /* the quotes may be around all of it or around the value */
++            if (!parse_assignment( argv[++i], TRUE ))
++            {
++                report_error( L"Invalid assignment: %s", argv[i] );
++                return 1;
++            }
++        }
++        else if (is_switch)
++        {
++            report_error( L"Unknown option: %s", arg );
++            return 1;
++        }
++        else if (!source) source = arg;
++        else if (!dest) dest = arg;
++    }
++    if (state.directives)
++    {
++        for (i = 1; ret && i < argc - 1; i++)
++        {
++            if (is_option( argv[i], L"F" )) ret = run_directives( argv[++i] );
++            else if (is_option( argv[i], L"D" ) || is_option( argv[i], L"L" )) i++;
++        }
++        ret = ret && flush_cabinet() && write_reports();
++    }
++    else if (source) ret = compress_file( source, dest );
++    else return print_usage();
++
++    if (ret && verbosity)
++    {
++        summary = get_summary();
++        output( L"%s", summary );
++        free( summary );
++    }
++    return ret ? 0 : 1;
+ }
+-- 
+2.43.0
+

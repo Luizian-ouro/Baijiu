@@ -1,0 +1,921 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 09:43:14 +0000
+Subject: [PATCH] wevtutil: Implement manifests and the configuration of logs.
+
+Installers register their publishers and channels with "wevtutil im", and look
+for them with "ep" and "gl" afterwards. Events aren't stored, so that queries
+find nothing and exporting logs fails.
+---
+ programs/wevtutil/Makefile.in |   1 +
+ programs/wevtutil/main.c      | 878 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 873 insertions(+), 6 deletions(-)
+
+diff --git a/programs/wevtutil/Makefile.in b/programs/wevtutil/Makefile.in
+index c31b7b69..16452652 100644
+--- a/programs/wevtutil/Makefile.in
++++ b/programs/wevtutil/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = wevtutil.exe
++IMPORTS   = xmllite shlwapi ole32 advapi32
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+diff --git a/programs/wevtutil/main.c b/programs/wevtutil/main.c
+index f108df0d..dfb8efc1 100644
+--- a/programs/wevtutil/main.c
++++ b/programs/wevtutil/main.c
+@@ -16,18 +16,884 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include "wine/debug.h"
++#define COBJMACROS
+ 
+-WINE_DEFAULT_DEBUG_CHANNEL(wevtutil);
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+-int __cdecl wmain(int argc, WCHAR *argv[])
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winreg.h"
++#include "initguid.h"
++#include "ole2.h"
++#include "shlwapi.h"
++#include "xmllite.h"
++
++#include "wine/cmdtool.h"
++
++/* There is no storage for events: programs that report them get no error, but the logs stay empty. Their
++ * configuration and the manifests of publishers are kept in the registry, where programs look them up. */
++
++static const WCHAR publishers_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers";
++static const WCHAR channels_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels";
++static const WCHAR eventlog_path[] = L"System\\CurrentControlSet\\Services\\EventLog";
++
++static const WCHAR *const classic_logs[] = { L"Application", L"Security", L"Setup", L"System" };
++static const WCHAR *const types[] = { L"Admin", L"Operational", L"Analytic", L"Debug" };
++static const WCHAR *const isolations[] = { L"Application", L"System", L"Custom" };
++
++#define MIN_LOG_SIZE 1048576
++
++struct channel
++{
++    WCHAR *name;
++    WCHAR *file;
++    WCHAR *access;
++    WCHAR *publisher;
++    DWORD  enabled;
++    DWORD  type;
++    DWORD  isolation;
++    DWORD  retention;
++    DWORD  backup;
++    DWORD  max_size;
++};
++
++struct provider
++{
++    WCHAR *name;
++    WCHAR *guid;
++    WCHAR *resource;
++    WCHAR *message;
++    WCHAR *parameter;
++    WCHAR *help;
++    DWORD  references;
++};
++
++static WCHAR *resource_file, *message_file, *parameter_file; /* given instead of those of the manifest */
++
++static WCHAR *format_text( const WCHAR *format, ... )
++{
++    va_list args;
++    WCHAR *ret;
++    int len;
++
++    va_start( args, format );
++    len = _vscwprintf( format, args ) + 1;
++    va_end( args );
++    if (!(ret = malloc( len * sizeof(WCHAR) ))) exit( ERROR_OUTOFMEMORY );
++    va_start( args, format );
++    vswprintf( ret, len, format, args );
++    va_end( args );
++    return ret;
++}
++
++static int print_failure( const WCHAR *what, const WCHAR *name, DWORD code )
++{
++    const WCHAR *text;
++
++    switch (code)
++    {
++    case ERROR_EVT_CHANNEL_NOT_FOUND:
++        text = L"The specified channel could not be found.";
++        break;
++    case ERROR_EVT_PUBLISHER_METADATA_NOT_FOUND:
++        text = L"The publisher metadata cannot be found in the resource.";
++        break;
++    default:
++        text = get_error_text( code );
++        break;
++    }
++    error( L"Failed to %s %s.\r\n%s\r\n", what, name, text );
++    return code;
++}
++
++static int usage_error( const WCHAR *what, const WCHAR *arg )
++{
++    error( L"%s %s.\r\nThe parameter is incorrect.\r\n", what, arg );
++    return ERROR_INVALID_PARAMETER;
++}
++
++static BOOL parse_bool( const WCHAR *text, DWORD *value )
++{
++    if (!wcsicmp( text, L"true" ) || !wcscmp( text, L"1" )) *value = 1;
++    else if (!wcsicmp( text, L"false" ) || !wcscmp( text, L"0" )) *value = 0;
++    else return FALSE;
++    return TRUE;
++}
++
++static DWORD parse_name( const WCHAR *text, const WCHAR *const *names, unsigned int count, DWORD def )
++{
++    unsigned int i;
++
++    for (i = 0; i < count; i++) if (!wcsicmp( text, names[i] )) return i;
++    return def;
++}
++
++/* the value of an option with a long and a short name, /f:text or /format:text */
++static const WCHAR *get_option( const WCHAR *arg, const WCHAR *short_name, const WCHAR *long_name )
++{
++    const WCHAR *names[2] = { short_name, long_name };
++    unsigned int i;
++
++    if (arg[0] != '/' && arg[0] != '-') return NULL;
++    for (i = 0; i < 2; i++)
++    {
++        size_t len = wcslen( names[i] );
++        if (!wcsnicmp( arg + 1, names[i], len ) && arg[len + 1] == ':') return arg + len + 2;
++    }
++    return NULL;
++}
++
++/* The registry */
++
++static DWORD get_dword( HKEY key, const WCHAR *name, DWORD def )
++{
++    DWORD value, size = sizeof(value);
++
++    if (RegGetValueW( key, NULL, name, RRF_RT_REG_DWORD, NULL, &value, &size )) return def;
++    return value;
++}
++
++static WCHAR *get_string( HKEY key, const WCHAR *name )
++{
++    WCHAR *ret;
++    DWORD size;
++
++    if (RegGetValueW( key, NULL, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, NULL, NULL, &size )) return NULL;
++    if (!(ret = malloc( size ))) return NULL;
++    if (RegGetValueW( key, NULL, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, NULL, ret, &size ))
++    {
++        free( ret );
++        return NULL;
++    }
++    return ret;
++}
++
++static void set_dword( HKEY key, const WCHAR *name, DWORD value )
++{
++    RegSetValueExW( key, name, 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
++}
++
++static void set_string( HKEY key, const WCHAR *name, DWORD type, const WCHAR *value )
++{
++    if (value) RegSetValueExW( key, name, 0, type, (const BYTE *)value, (wcslen( value ) + 1) * sizeof(WCHAR) );
++}
++
++static BOOL is_classic( const WCHAR *name )
++{
++    return parse_name( name, classic_logs, ARRAY_SIZE(classic_logs), ARRAY_SIZE(classic_logs) ) != ARRAY_SIZE(classic_logs);
++}
++
++static LSTATUS open_channel( const WCHAR *name, BOOL create, HKEY *key )
++{
++    WCHAR *path;
++    LSTATUS ret;
++
++    path = format_text( L"%s\\%s", is_classic( name ) ? eventlog_path : channels_path, name );
++    if (create || is_classic( name ))
++        ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, key, NULL );
++    else
++        ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_ALL_ACCESS, key );
++    free( path );
++    return ret == ERROR_FILE_NOT_FOUND ? ERROR_EVT_CHANNEL_NOT_FOUND : ret;
++}
++
++static LSTATUS load_channel( const WCHAR *name, struct channel *channel )
++{
++    BOOL classic = is_classic( name );
++    LSTATUS ret;
++    WCHAR *p;
++    HKEY key;
++
++    memset( channel, 0, sizeof(*channel) );
++    if ((ret = open_channel( name, FALSE, &key ))) return ret;
++    channel->name      = wcsdup( classic ? classic_logs[parse_name( name, classic_logs, ARRAY_SIZE(classic_logs), 0 )] : name );
++    channel->file      = get_string( key, L"File" );
++    channel->access    = get_string( key, classic ? L"CustomSD" : L"ChannelAccess" );
++    channel->publisher = get_string( key, L"OwningPublisher" );
++    channel->enabled   = get_dword( key, L"Enabled", classic );
++    channel->type      = get_dword( key, L"Type", 0 );
++    channel->isolation = get_dword( key, L"Isolation", !wcsicmp( name, L"System" ) );
++    channel->retention = !!get_dword( key, L"Retention", 0 );
++    channel->backup    = !!get_dword( key, L"AutoBackupLogFiles", 0 );
++    channel->max_size  = get_dword( key, L"MaxSize", classic ? 20971520 : 1052672 );
++    RegCloseKey( key );
++    if (!channel->file)
++    {
++        channel->file = format_text( L"%%SystemRoot%%\\System32\\Winevt\\Logs\\%s.%s", channel->name,
++                                     channel->type >= 2 ? L"etl" : L"evtx" );
++        /* names of files have no slashes */
++        while ((p = wcschr( channel->file, '/' )))
++        {
++            WCHAR *next = format_text( L"%.*s%%4%s", (int)(p - channel->file), channel->file, p + 1 );
++            free( channel->file );
++            channel->file = next;
++        }
++    }
++    return ERROR_SUCCESS;
++}
++
++static LSTATUS save_channel( const struct channel *channel )
++{
++    BOOL classic = is_classic( channel->name );
++    LSTATUS ret;
++    HKEY key;
++
++    if ((ret = open_channel( channel->name, TRUE, &key ))) return ret;
++    if (!classic)
++    {
++        set_string( key, L"OwningPublisher", REG_SZ, channel->publisher );
++        set_dword( key, L"Enabled", channel->enabled );
++        set_dword( key, L"Type", channel->type );
++    }
++    set_dword( key, L"Isolation", channel->isolation );
++    set_dword( key, L"Retention", channel->retention ? ~0u : 0 );
++    set_dword( key, L"AutoBackupLogFiles", channel->backup );
++    set_dword( key, L"MaxSize", channel->max_size );
++    set_string( key, L"File", REG_EXPAND_SZ, channel->file );
++    set_string( key, classic ? L"CustomSD" : L"ChannelAccess", REG_SZ, channel->access );
++    RegCloseKey( key );
++    return ERROR_SUCCESS;
++}
++
++static void free_channel( struct channel *channel )
++{
++    free( channel->name );
++    free( channel->file );
++    free( channel->access );
++    free( channel->publisher );
++    memset( channel, 0, sizeof(*channel) );
++}
++
++static void free_provider( struct provider *provider )
++{
++    free( provider->name );
++    free( provider->guid );
++    free( provider->resource );
++    free( provider->message );
++    free( provider->parameter );
++    free( provider->help );
++    memset( provider, 0, sizeof(*provider) );
++}
++
++/* Manifests */
++
++static WCHAR *get_attribute( IXmlReader *reader, const WCHAR *name )
++{
++    const WCHAR *value;
++    WCHAR *ret = NULL;
++
++    if (IXmlReader_MoveToAttributeByName( reader, name, NULL ) == S_OK)
++    {
++        if (SUCCEEDED(IXmlReader_GetValue( reader, &value, NULL ))) ret = wcsdup( value );
++        IXmlReader_MoveToElement( reader );
++    }
++    return ret;
++}
++
++static WCHAR *choose_file( const WCHAR *option, WCHAR *value )
++{
++    if (!option) return value;
++    free( value );
++    return wcsdup( option );
++}
++
++static LSTATUS install_provider( struct provider *provider )
++{
++    WCHAR *path = format_text( L"%s\\%s", publishers_path, provider->guid ), *expanded;
++    LSTATUS ret;
++    HKEY key;
++
++    RegDeleteTreeW( HKEY_LOCAL_MACHINE, path );
++    if (!(ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL )))
++    {
++        set_string( key, NULL, REG_SZ, provider->name );
++        set_string( key, L"ResourceFileName", REG_EXPAND_SZ, provider->resource );
++        set_string( key, L"MessageFileName", REG_EXPAND_SZ, provider->message );
++        set_string( key, L"ParameterFileName", REG_EXPAND_SZ, provider->parameter );
++        set_string( key, L"HelpLink", REG_SZ, provider->help );
++        set_dword( key, L"Enabled", 1 );
++        RegCloseKey( key );
++    }
++    free( path );
++
++    if (!ret && provider->resource && (expanded = malloc( 32768 * sizeof(WCHAR) )))
++    {
++        if (ExpandEnvironmentStringsW( provider->resource, expanded, 32768 ) &&
++            GetFileAttributesW( expanded ) == INVALID_FILE_ATTRIBUTES)
++            output( L"**** Warning: Publisher %s resources could not be found or could not be opened\r\n"
++                    L"by the EventLog service.\r\n", provider->name );
++        free( expanded );
++    }
++    return ret;
++}
++
++static void uninstall_provider( const struct provider *provider )
++{
++    WCHAR *path = format_text( L"%s\\%s", publishers_path, provider->guid );
++
++    RegDeleteTreeW( HKEY_LOCAL_MACHINE, path );
++    free( path );
++}
++
++/* a channel of the publisher itself or one that it writes to */
++static void add_reference( struct provider *provider, const WCHAR *channel, DWORD id, BOOL imported )
++{
++    WCHAR *path = format_text( L"%s\\%s\\ChannelReferences", publishers_path, provider->guid ), index[16];
++    HKEY key, subkey;
++
++    if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL ))
++    {
++        swprintf( index, ARRAY_SIZE(index), L"%lu", provider->references++ );
++        set_dword( key, L"Count", provider->references );
++        if (!RegCreateKeyExW( key, index, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &subkey, NULL ))
++        {
++            set_string( subkey, NULL, REG_SZ, channel );
++            set_dword( subkey, L"Id", id );
++            set_dword( subkey, L"Flags", imported );
++            RegCloseKey( subkey );
++        }
++        RegCloseKey( key );
++    }
++    free( path );
++}
++
++/* publishers of the old logs are event sources too */
++static void change_source( const struct provider *provider, const WCHAR *log, BOOL install )
+ {
++    WCHAR *path = format_text( L"%s\\%s\\%s", eventlog_path, log, provider->name );
++    HKEY key;
++
++    if (!install) RegDeleteTreeW( HKEY_LOCAL_MACHINE, path );
++    else if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL ))
++    {
++        set_string( key, L"ProviderGuid", REG_EXPAND_SZ, provider->guid );
++        set_string( key, L"EventMessageFile", REG_EXPAND_SZ, provider->message );
++        RegCloseKey( key );
++    }
++    free( path );
++}
++
++static void delete_channel( const WCHAR *name )
++{
++    WCHAR *path;
++
++    if (is_classic( name )) return;
++    path = format_text( L"%s\\%s", channels_path, name );
++    RegDeleteTreeW( HKEY_LOCAL_MACHINE, path );
++    free( path );
++}
++
++static BOOL read_channel_element( IXmlReader *reader, struct channel *channel )
++{
++    WCHAR *value;
++
++    if (!(channel->name = get_attribute( reader, L"name" ))) return FALSE;
++    if ((value = get_attribute( reader, L"type" ))) channel->type = parse_name( value, types, ARRAY_SIZE(types), 0 );
++    free( value );
++    if ((value = get_attribute( reader, L"isolation" )))
++        channel->isolation = parse_name( value, isolations, ARRAY_SIZE(isolations), 0 );
++    free( value );
++    if ((value = get_attribute( reader, L"enabled" ))) parse_bool( value, &channel->enabled );
++    free( value );
++    channel->access = get_attribute( reader, L"access" );
++    return TRUE;
++}
++
++static void set_channel_property( struct channel *channel, const WCHAR *name, const WCHAR *value )
++{
++    if (!wcscmp( name, L"maxSize" )) channel->max_size = max( wcstoul( value, NULL, 10 ), MIN_LOG_SIZE );
++    else if (!wcscmp( name, L"retention" )) parse_bool( value, &channel->retention );
++    else if (!wcscmp( name, L"autoBackup" )) parse_bool( value, &channel->backup );
++    else if (!wcscmp( name, L"logFileName" ))
++    {
++        free( channel->file );
++        channel->file = wcsdup( value );
++    }
++}
++
++static HRESULT open_xml( const WCHAR *name, IXmlReader **reader )
++{
++    IStream *stream;
++    HRESULT hr;
++
++    if (FAILED(hr = SHCreateStreamOnFileW( name, STGM_READ | STGM_SHARE_DENY_WRITE, &stream ))) return hr;
++    if (SUCCEEDED(hr = CreateXmlReader( &IID_IXmlReader, (void **)reader, NULL )))
++    {
++        IXmlReader_SetProperty( *reader, XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit );
++        hr = IXmlReader_SetInput( *reader, (IUnknown *)stream );
++        if (FAILED(hr)) IXmlReader_Release( *reader );
++    }
++    IStream_Release( stream );
++    return hr;
++}
++
++static int change_manifest( const WCHAR *name, BOOL install )
++{
++    struct provider provider = { 0 };
++    struct channel channel = { 0 };
++    BOOL found = FALSE, in_provider = FALSE;
++    WCHAR element[64] = L"";
++    IXmlReader *reader;
++    XmlNodeType type;
++    LSTATUS ret = 0;
++    HRESULT hr;
++
++    if (FAILED(hr = open_xml( name, &reader )))
++        return print_failure( L"open", L"the manifest file", HRESULT_FACILITY( hr ) == FACILITY_WIN32 ? HRESULT_CODE( hr ) : hr );
++
++    while (!ret && (hr = IXmlReader_Read( reader, &type )) == S_OK)
++    {
++        const WCHAR *local;
++        BOOL is_empty;
++        WCHAR *value;
++
++        if (type == XmlNodeType_Text && channel.name && element[0])
++        {
++            IXmlReader_GetValue( reader, &local, NULL );
++            set_channel_property( &channel, element, local );
++            continue;
++        }
++        if (type != XmlNodeType_Element && type != XmlNodeType_EndElement) continue;
++        IXmlReader_GetLocalName( reader, &local, NULL );
++        is_empty = type == XmlNodeType_EndElement || IXmlReader_IsEmptyElement( reader );
++
++        if (type == XmlNodeType_Element)
++        {
++            lstrcpynW( element, local, ARRAY_SIZE(element) );
++            if (!wcscmp( local, L"provider" ))
++            {
++                free_provider( &provider );
++                provider.name = get_attribute( reader, L"name" );
++                provider.guid = get_attribute( reader, L"guid" );
++                if (!provider.name || !provider.guid)
++                {
++                    ret = ERROR_INVALID_DATA;
++                    break;
++                }
++                provider.resource = choose_file( resource_file, get_attribute( reader, L"resourceFileName" ) );
++                provider.message = choose_file( message_file, get_attribute( reader, L"messageFileName" ) );
++                provider.parameter = choose_file( parameter_file, get_attribute( reader, L"parameterFileName" ) );
++                provider.help = get_attribute( reader, L"helpLink" );
++                found = in_provider = TRUE;
++                if (install) ret = install_provider( &provider );
++                else uninstall_provider( &provider );
++            }
++            else if (in_provider && !channel.name && !wcscmp( local, L"channel" ))
++            {
++                channel.max_size = 1052672;
++                if (!read_channel_element( reader, &channel )) ret = ERROR_INVALID_DATA;
++                else if (install)
++                {
++                    value = get_attribute( reader, L"value" );
++                    add_reference( &provider, channel.name, value ? wcstoul( value, NULL, 10 ) : 16 + provider.references, FALSE );
++                    free( value );
++                }
++            }
++            else if (in_provider && !wcscmp( local, L"importChannel" ) && (value = get_attribute( reader, L"name" )))
++            {
++                if (install) add_reference( &provider, value, 8 + parse_name( value, classic_logs, ARRAY_SIZE(classic_logs), 8 ), TRUE );
++                if (is_classic( value )) change_source( &provider, value, install );
++                free( value );
++            }
++        }
++        else element[0] = 0;
++
++        if (is_empty && !wcscmp( local, L"channel" ) && channel.name)
++        {
++            channel.publisher = wcsdup( provider.guid );
++            if (install) ret = save_channel( &channel );
++            else delete_channel( channel.name );
++            free_channel( &channel );
++        }
++        if (is_empty && !wcscmp( local, L"provider" )) in_provider = FALSE;
++    }
++    IXmlReader_Release( reader );
++    free_provider( &provider );
++    free_channel( &channel );
++    if (!ret && FAILED(hr)) ret = ERROR_XML_PARSE_ERROR;
++    if (!ret && !found) ret = ERROR_INVALID_DATA;
++    if (ret) error( L"The manifest %s couldn't be used.\r\n%s\r\n", name, get_error_text( ret ) );
++    return ret;
++}
++
++/* Lists */
++
++static int __cdecl compare_names( const void *a, const void *b )
++{
++    return wcsicmp( *(WCHAR *const *)a, *(WCHAR *const *)b );
++}
++
++struct names
++{
++    WCHAR **list;
++    unsigned int count, size;
++};
++
++static void add_name( struct names *names, WCHAR *name )
++{
++    if (!name) return;
++    if (names->count == names->size)
++    {
++        names->size = max( 64, names->size * 2 );
++        if (!(names->list = realloc( names->list, names->size * sizeof(*names->list) ))) exit( ERROR_OUTOFMEMORY );
++    }
++    names->list[names->count++] = name;
++}
++
++/* subkeys or, for publishers, their default values */
++static void add_subkeys( struct names *names, const WCHAR *path, BOOL values )
++{
++    WCHAR name[256];
++    DWORD i, len;
++    HKEY key, subkey;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key )) return;
++    for (i = 0; len = ARRAY_SIZE(name), !RegEnumKeyExW( key, i, name, &len, NULL, NULL, NULL, NULL ); i++)
++    {
++        if (!values) add_name( names, wcsdup( name ) );
++        else if (!RegOpenKeyExW( key, name, 0, KEY_READ, &subkey ))
++        {
++            add_name( names, get_string( subkey, NULL ) );
++            RegCloseKey( subkey );
++        }
++    }
++    RegCloseKey( key );
++}
++
++static int print_names( struct names *names )
++{
++    unsigned int i;
++
++    qsort( names->list, names->count, sizeof(*names->list), compare_names );
++    for (i = 0; i < names->count; i++)
++        if (!i || wcsicmp( names->list[i], names->list[i - 1] )) output( L"%s\r\n", names->list[i] );
++    return 0;
++}
++
++static int enum_logs(void)
++{
++    struct names names = { 0 };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(classic_logs); i++) add_name( &names, wcsdup( classic_logs[i] ) );
++    add_subkeys( &names, eventlog_path, FALSE );
++    add_subkeys( &names, channels_path, FALSE );
++    return print_names( &names );
++}
++
++static int enum_publishers(void)
++{
++    struct names names = { 0 };
++    unsigned int i;
++
++    add_subkeys( &names, publishers_path, TRUE );
++    for (i = 0; i < ARRAY_SIZE(classic_logs); i++)
++    {
++        WCHAR *path = format_text( L"%s\\%s", eventlog_path, classic_logs[i] );
++        add_subkeys( &names, path, FALSE );
++        free( path );
++    }
++    return print_names( &names );
++}
++
++static const WCHAR *bool_name( DWORD value )
++{
++    return value ? L"true" : L"false";
++}
++
++static int get_log( const WCHAR *name, BOOL xml )
++{
++    struct channel channel;
++    LSTATUS ret;
++
++    if ((ret = load_channel( name, &channel ))) return print_failure( L"read configuration for log", name, ret );
++    if (xml)
++    {
++        output( L"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<channel name=\"%s\" isolation=\"%s\" type=\"%s\" enabled=\"%s\"",
++                channel.name, isolations[min( channel.isolation, 2 )], types[channel.type & 3], bool_name( channel.enabled ) );
++        if (channel.publisher) output( L" owningPublisher=\"%s\"", channel.publisher );
++        if (channel.access) output( L" access=\"%s\"", channel.access );
++        output( L" xmlns=\"http://schemas.microsoft.com/win/2004/08/events\">\r\n  <logging>\r\n"
++                L"    <logFileName>%s</logFileName>\r\n    <retention>%s</retention>\r\n    <autoBackup>%s</autoBackup>\r\n"
++                L"    <maxSize>%lu</maxSize>\r\n  </logging>\r\n  <publishing>\r\n  </publishing>\r\n</channel>\r\n",
++                channel.file, bool_name( channel.retention ), bool_name( channel.backup ), channel.max_size );
++    }
++    else
++    {
++        output( L"name: %s\r\nenabled: %s\r\ntype: %s\r\nowningPublisher: %s\r\nisolation: %s\r\nchannelAccess: %s\r\n",
++                channel.name, bool_name( channel.enabled ), types[channel.type & 3], channel.publisher ? channel.publisher : L"",
++                isolations[min( channel.isolation, 2 )], channel.access ? channel.access : L"" );
++        output( L"logging:\r\n  logFileName: %s\r\n  retention: %s\r\n  autoBackup: %s\r\n  maxSize: %lu\r\n"
++                L"publishing:\r\n  fileMax: 1\r\n",
++                channel.file, bool_name( channel.retention ), bool_name( channel.backup ), channel.max_size );
++    }
++    free_channel( &channel );
++    return 0;
++}
++
++static int read_config( const WCHAR *file, struct channel *channel )
++{
++    WCHAR element[64] = L"";
++    IXmlReader *reader;
++    XmlNodeType type;
++    const WCHAR *text;
++    HRESULT hr;
++
++    if (FAILED(hr = open_xml( file, &reader ))) return HRESULT_FACILITY( hr ) == FACILITY_WIN32 ? HRESULT_CODE( hr ) : hr;
++    while ((hr = IXmlReader_Read( reader, &type )) == S_OK)
++    {
++        if (type == XmlNodeType_Element)
++        {
++            IXmlReader_GetLocalName( reader, &text, NULL );
++            lstrcpynW( element, text, ARRAY_SIZE(element) );
++            if (!wcscmp( element, L"channel" ) && !channel->name)
++            {
++                WCHAR *name = get_attribute( reader, L"name" );
++                LSTATUS ret = name ? load_channel( name, channel ) : ERROR_INVALID_DATA;
++
++                free( name );
++                if (!ret)
++                {
++                    free( channel->name );
++                    free( channel->access );
++                    if (!read_channel_element( reader, channel )) ret = ERROR_INVALID_DATA;
++                }
++                if (ret)
++                {
++                    IXmlReader_Release( reader );
++                    return ret;
++                }
++            }
++        }
++        else if (type == XmlNodeType_EndElement) element[0] = 0;
++        else if (type == XmlNodeType_Text && channel->name)
++        {
++            IXmlReader_GetValue( reader, &text, NULL );
++            set_channel_property( channel, element, text );
++        }
++    }
++    IXmlReader_Release( reader );
++    if (FAILED(hr)) return ERROR_XML_PARSE_ERROR;
++    return channel->name ? 0 : ERROR_INVALID_DATA;
++}
++
++static int set_log( int argc, WCHAR *argv[] )
++{
++    struct channel channel = { 0 };
++    const WCHAR *name = NULL, *config = NULL, *value;
++    LSTATUS ret;
+     int i;
+ 
+-    WINE_FIXME("stub:");
+     for (i = 0; i < argc; i++)
+-        WINE_FIXME(" %s", wine_dbgstr_w(argv[i]));
+-    WINE_FIXME("\n");
++    {
++        if ((value = get_option( argv[i], L"c", L"config" ))) config = value;
++        else if (argv[i][0] != '/' && argv[i][0] != '-') name = argv[i];
++    }
++    if (!name == !config) return usage_error( L"A log name or a configuration file is needed for", L"set-log" );
++    if (config) ret = read_config( config, &channel );
++    else ret = load_channel( name, &channel );
++    if (ret) return print_failure( L"read configuration for log", config ? config : name, ret );
++
++    for (i = 0; i < argc; i++)
++    {
++        BOOL valid = TRUE;
++
++        if (argv[i][0] != '/' && argv[i][0] != '-') continue;
++        if ((value = get_option( argv[i], L"e", L"enabled" ))) valid = parse_bool( value, &channel.enabled );
++        else if ((value = get_option( argv[i], L"q", L"quiet" ))) /* no questions here */;
++        else if ((value = get_option( argv[i], L"rt", L"retention" ))) valid = parse_bool( value, &channel.retention );
++        else if ((value = get_option( argv[i], L"ab", L"autobackup" ))) valid = parse_bool( value, &channel.backup );
++        else if ((value = get_option( argv[i], L"ms", L"maxsize" )))
++        {
++            channel.max_size = max( wcstoul( value, NULL, 10 ), MIN_LOG_SIZE );
++            channel.max_size = (channel.max_size + 0xffff) & ~0xffff;
++        }
++        else if ((value = get_option( argv[i], L"i", L"isolation" )))
++        {
++            channel.isolation = parse_name( value, isolations, ARRAY_SIZE(isolations), ~0u );
++            valid = channel.isolation != ~0u;
++        }
++        else if ((value = get_option( argv[i], L"lfn", L"logfilename" )))
++        {
++            free( channel.file );
++            channel.file = wcsdup( value );
++        }
++        else if ((value = get_option( argv[i], L"ca", L"channelaccess" )))
++        {
++            free( channel.access );
++            channel.access = wcsdup( value );
++        }
++        else if (!get_option( argv[i], L"l", L"level" ) && !get_option( argv[i], L"k", L"keywords" ) &&
++                 !get_option( argv[i], L"c", L"config" ) && !get_option( argv[i], L"fm", L"filemax" ))
++            valid = FALSE;
++        if (!valid) return usage_error( L"Invalid option", argv[i] );
++    }
++    if ((ret = save_channel( &channel ))) return print_failure( L"save configuration for log", channel.name, ret );
++    free_channel( &channel );
++    return 0;
++}
++
++static int get_publisher( const WCHAR *name )
++{
++    WCHAR subkey_name[64], index[32], *value;
++    DWORD i, j, len;
++    HKEY key, subkey, reference;
++    BOOL found = FALSE;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, publishers_path, 0, KEY_READ, &key ))
++        return print_failure( L"open publisher", name, ERROR_EVT_PUBLISHER_METADATA_NOT_FOUND );
++    for (i = 0; !found && (len = ARRAY_SIZE(subkey_name), !RegEnumKeyExW( key, i, subkey_name, &len, NULL, NULL, NULL, NULL )); i++)
++    {
++        static const struct { const WCHAR *label, *value; } files[] =
++        {
++            { L"helpLink", L"HelpLink" }, { L"resourceFileName", L"ResourceFileName" },
++            { L"parameterFileName", L"ParameterFileName" }, { L"messageFileName", L"MessageFileName" },
++        };
++
++        if (RegOpenKeyExW( key, subkey_name, 0, KEY_READ, &subkey )) continue;
++        if ((value = get_string( subkey, NULL )) && (!wcsicmp( value, name ) || !wcsicmp( subkey_name, name )))
++        {
++            found = TRUE;
++            if (len > 2 && subkey_name[len - 1] == '}') subkey_name[len - 1] = 0;
++            output( L"name: %s\r\nguid: %s\r\n", value, subkey_name + (subkey_name[0] == '{') );
++            for (j = 0; j < ARRAY_SIZE(files); j++)
++            {
++                WCHAR *file = get_string( subkey, files[j].value );
++                output( L"%s: %s\r\n", files[j].label, file ? file : L"" );
++                free( file );
++            }
++            output( L"message: \r\nchannels:\r\n" );
++            for (j = 0;; j++)
++            {
++                WCHAR *channel;
++
++                swprintf( index, ARRAY_SIZE(index), L"ChannelReferences\\%lu", j );
++                if (RegOpenKeyExW( subkey, index, 0, KEY_READ, &reference )) break;
++                channel = get_string( reference, NULL );
++                output( L"  channel:\r\n    name: %s\r\n    id: %lu\r\n    flags: %lu\r\n    message: \r\n",
++                        channel ? channel : L"", get_dword( reference, L"Id", 0 ), get_dword( reference, L"Flags", 0 ) );
++                free( channel );
++                RegCloseKey( reference );
++            }
++        }
++        free( value );
++        RegCloseKey( subkey );
++    }
++    RegCloseKey( key );
++    return found ? 0 : print_failure( L"open publisher", name, ERROR_EVT_PUBLISHER_METADATA_NOT_FOUND );
++}
++
++/* checks that the log exists for commands about its events */
++static int check_log( const WCHAR *what, const WCHAR *name )
++{
++    struct channel channel;
++    LSTATUS ret;
++
++    if ((ret = load_channel( name, &channel ))) return print_failure( what, name, ret );
++    free_channel( &channel );
++    return 0;
++}
+ 
++static int print_usage(void)
++{
++    output( L"Windows Events Command Line Utility.\r\n\r\n"
++            L"Enables you to retrieve information about event logs and publishers, install\r\n"
++            L"and uninstall event manifests and change the configuration of logs.\r\n\r\n"
++            L"Usage:\r\n\r\nYou can use either the short (for example, ep /uni) or long (for example,\r\n"
++            L"enum-publishers /unicode) version of the command and option names.\r\n\r\n"
++            L"wevtutil COMMAND [ARGUMENT [ARGUMENT] ...] [/OPTION:VALUE [/OPTION:VALUE] ...]\r\n\r\n"
++            L"Commands:\r\n\r\n"
++            L"el | enum-logs            List log names.\r\n"
++            L"gl | get-log              Get log configuration information.\r\n"
++            L"sl | set-log              Modify configuration of a log.\r\n"
++            L"ep | enum-publishers      List event publishers.\r\n"
++            L"gp | get-publisher        Get publisher configuration information.\r\n"
++            L"im | install-manifest     Install event publishers and logs from manifest.\r\n"
++            L"um | uninstall-manifest   Uninstall event publishers and logs from manifest.\r\n"
++            L"qe | query-events         Query events from a log or log file.\r\n"
++            L"gli | get-log-info        Get log status information.\r\n"
++            L"cl | clear-log            Clear a log.\r\n\r\n"
++            L"Events aren't stored, all logs are empty.\r\n" );
+     return 0;
+ }
++
++int __cdecl wmain( int argc, WCHAR *argv[] )
++{
++    enum { NONE, EL, GL, SL, EP, GP, IM, UM, QE, GLI, EPL, AL, CL } command = NONE;
++    static const struct { const WCHAR *short_name, *long_name; BOOL needs_name; } commands[] =
++    {
++        [EL]  = { L"el", L"enum-logs" },
++        [GL]  = { L"gl", L"get-log", TRUE },
++        [SL]  = { L"sl", L"set-log" },
++        [EP]  = { L"ep", L"enum-publishers" },
++        [GP]  = { L"gp", L"get-publisher", TRUE },
++        [IM]  = { L"im", L"install-manifest", TRUE },
++        [UM]  = { L"um", L"uninstall-manifest", TRUE },
++        [QE]  = { L"qe", L"query-events", TRUE },
++        [GLI] = { L"gli", L"get-log-info", TRUE },
++        [EPL] = { L"epl", L"export-log", TRUE },
++        [AL]  = { L"al", L"archive-log", TRUE },
++        [CL]  = { L"cl", L"clear-log", TRUE },
++    };
++    const WCHAR *name = NULL, *value;
++    BOOL xml = FALSE;
++    DWORD flag;
++    int i, ret;
++
++    if (argc < 2 || !wcscmp( argv[1], L"/?" ) || !wcscmp( argv[1], L"-?" )) return print_usage();
++    for (i = 1; i < ARRAY_SIZE(commands); i++)
++        if (!wcsicmp( argv[1], commands[i].short_name ) || !wcsicmp( argv[1], commands[i].long_name )) command = i;
++    if (!wcsicmp( argv[1], L"get-loginfo" )) command = GLI;
++    if (command == NONE) return usage_error( L"Invalid command", argv[1] );
++
++    for (i = 2; i < argc; i++)
++    {
++        if (!wcscmp( argv[i], L"/?" ) || !wcscmp( argv[i], L"-?" )) return print_usage();
++        if (argv[i][0] != '/' && argv[i][0] != '-')
++        {
++            if (!name) name = argv[i];
++        }
++        else if ((value = get_option( argv[i], L"r", L"remote" )) && value[0])
++        {
++            error( L"Failed to connect to %s.\r\n%s\r\n", value, get_error_text( RPC_S_SERVER_UNAVAILABLE ) );
++            return RPC_S_SERVER_UNAVAILABLE;
++        }
++        else if ((value = get_option( argv[i], L"f", L"format" ))) xml = !wcsicmp( value, L"xml" );
++        else if ((value = get_option( argv[i], L"rf", L"resourceFilePath" ))) resource_file = wcsdup( value );
++        else if ((value = get_option( argv[i], L"mf", L"messageFilePath" ))) message_file = wcsdup( value );
++        else if ((value = get_option( argv[i], L"pf", L"parameterFilePath" ))) parameter_file = wcsdup( value );
++        else if ((value = get_option( argv[i], L"lf", L"logfile" )) && parse_bool( value, &flag ) && flag)
++        {
++            error( L"Files with events can't be read.\r\n%s\r\n", get_error_text( ERROR_NOT_SUPPORTED ) );
++            return ERROR_NOT_SUPPORTED;
++        }
++    }
++    if (commands[command].needs_name && !name) return usage_error( L"A name is needed for", argv[1] );
++
++    CoInitialize( NULL );
++    switch (command)
++    {
++    case EL:  ret = enum_logs(); break;
++    case GL:  ret = get_log( name, xml ); break;
++    case SL:  ret = set_log( argc - 2, argv + 2 ); break;
++    case EP:  ret = enum_publishers(); break;
++    case GP:  ret = get_publisher( name ); break;
++    case IM:  ret = change_manifest( name, TRUE ); break;
++    case UM:  ret = change_manifest( name, FALSE ); break;
++    case QE:  ret = wcschr( name, '.' ) ? 0 : check_log( L"read events from", name ); break; /* files with queries */
++    case CL:  ret = check_log( L"clear log", name ); break;
++    case GLI:
++        if (!(ret = check_log( L"get status information for log", name )))
++            output( L"fileSize: 0\r\nattributes: 0\r\nnumberOfLogRecords: 0\r\noldestRecordNumber: 0\r\n" );
++        break;
++    default:
++        error( L"%s isn't supported, as events aren't stored.\r\n%s\r\n", argv[1], get_error_text( ERROR_NOT_SUPPORTED ) );
++        ret = ERROR_NOT_SUPPORTED;
++        break;
++    }
++    CoUninitialize();
++    return ret;
++}
+-- 
+2.43.0
+

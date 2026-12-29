@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 07:46:14 +0000
+Subject: [PATCH] netcfgx, ndis.sys: Offer adapters again when a configuration
+ is complete.
+
+A multiplexer doesn't want an adapter as long as it has no virtual adapter based on it.  That is the case when its
+own device is installed, and its notify object only writes the settings later.
+---
+ dlls/ndis.sys/ndis_private.h |  1 +
+ dlls/ndis.sys/protocol.c     | 35 +++++++++++++++++++++++++++++----
+ dlls/netcfgx/netcfg.c        | 38 ++++++++++++++++++++++++------------
+ include/wine/ndis_config.h   |  2 +-
+ 4 files changed, 59 insertions(+), 17 deletions(-)
+
+diff --git a/dlls/ndis.sys/ndis_private.h b/dlls/ndis.sys/ndis_private.h
+index 1ac874e7..441eebcb 100644
+--- a/dlls/ndis.sys/ndis_private.h
++++ b/dlls/ndis.sys/ndis_private.h
+@@ -369,6 +369,7 @@ struct binding
+     struct protocol *protocol;
+     struct port     *port;
+     BOOL             bound;
++    BOOL             refused;    /* the driver didn't want to */
+     UNICODE_STRING   name;       /* of the adapter */
+     UNICODE_STRING   section;    /* key with the settings of the driver for it */
+     KEVENT           event;      /* when the driver doesn't return the result at once */
+diff --git a/dlls/ndis.sys/protocol.c b/dlls/ndis.sys/protocol.c
+index 83737399..b2c8fcf4 100644
+--- a/dlls/ndis.sys/protocol.c
++++ b/dlls/ndis.sys/protocol.c
+@@ -358,6 +358,20 @@ static struct port_open *find_open_by_name( const struct protocol *protocol, con
+     return open;
+ }
+ 
++/* A driver may have looked at its settings for an adapter before somebody had written them. */
++static void retry_refused_bindings(void)
++{
++    struct binding *binding, *next;
++    struct protocol *protocol;
++
++    lock_bindings();
++    LIST_FOR_EACH_ENTRY( protocol, &protocols, struct protocol, entry )
++        LIST_FOR_EACH_ENTRY_SAFE( binding, next, &protocol->bindings, struct binding, entry )
++            if (binding->refused) free_binding( binding );
++    unlock_bindings();
++    update_bindings();
++}
++
+ static NTSTATUS reconfigure_protocol( const struct wine_ndis_reconfig *config )
+ {
+     const WCHAR *name = (const WCHAR *)(config + 1), *adapter = name + config->protocol_len;
+@@ -369,6 +383,11 @@ static NTSTATUS reconfigure_protocol( const struct wine_ndis_reconfig *config )
+ 
+     TRACE( "%s, %s, %u bytes\n", debugstr_wn(name, len), debugstr_wn(adapter, adapter_len), config->data_size );
+ 
++    if (!len)
++    {
++        retry_refused_bindings();
++        return STATUS_SUCCESS;
++    }
+     name = get_last_part( name, &len );
+     adapter = get_last_part( adapter, &adapter_len );
+     lock_bindings();
+@@ -392,12 +411,16 @@ static struct wine_ndis_reconfig *read_reconfig( HANDLE pipe )
+     struct wine_ndis_reconfig header, *config;
+     DWORD size, left;
+ 
+-    if (ReadFile( pipe, &header, sizeof(header), &size, NULL ) || GetLastError() != ERROR_MORE_DATA) return NULL;
+-    if (!PeekNamedPipe( pipe, NULL, 0, NULL, NULL, &left )) return NULL;
++    if (ReadFile( pipe, &header, sizeof(header), &size, NULL ))
++    {
++        if (size != sizeof(header)) return NULL;
++        left = 0;
++    }
++    else if (GetLastError() != ERROR_MORE_DATA || !PeekNamedPipe( pipe, NULL, 0, NULL, NULL, &left )) return NULL;
+     if (((ULONGLONG)header.protocol_len + header.adapter_len) * sizeof(WCHAR) + header.data_size != left) return NULL;
+     if (!(config = malloc( sizeof(header) + left ))) return NULL;
+     *config = header;
+-    if (ReadFile( pipe, config + 1, left, &size, NULL ) && size == left) return config;
++    if (!left || (ReadFile( pipe, config + 1, left, &size, NULL ) && size == left)) return config;
+     free( config );
+     return NULL;
+ }
+@@ -567,7 +590,11 @@ static void bind_protocol( struct protocol *protocol, struct port *port )
+     if (status == NDIS_STATUS_PENDING) status = wait_for_driver( &binding->event, &binding->status, "bind" );
+     take_bindings_back( prev );
+     if (!status) binding->bound = TRUE;
+-    else TRACE( "%p: driver doesn't bind to %s, status %#x\n", protocol, debugstr_w(port->name), status );
++    else
++    {
++        TRACE( "%p: driver doesn't bind to %s, status %#x\n", protocol, debugstr_w(port->name), status );
++        binding->refused = TRUE;
++    }
+ }
+ 
+ void update_bindings(void)
+diff --git a/dlls/netcfgx/netcfg.c b/dlls/netcfgx/netcfg.c
+index 2b84e832..e7ee03f7 100644
+--- a/dlls/netcfgx/netcfg.c
++++ b/dlls/netcfgx/netcfg.c
+@@ -382,9 +382,30 @@ static struct component *find_removed_component( struct config *config )
+     return NULL;
+ }
+ 
++/* Nobody knows which process a driver is in. */
++static NTSTATUS tell_drivers( struct wine_ndis_reconfig *config, DWORD size )
++{
++    NTSTATUS answer;
++    WCHAR name[32];
++    DWORD i, read;
++
++    for (i = 0; i < WINE_NDIS_PIPE_COUNT; i++)
++    {
++        swprintf( name, ARRAY_SIZE(name), WINE_NDIS_PIPE, i );
++        if (CallNamedPipeW( name, config, size, &answer, sizeof(answer), &read, 10000 ) && read == sizeof(answer))
++        {
++            if (config->protocol_len && answer != STATUS_NOT_FOUND) return answer;
++        }
++        else if (GetLastError() != ERROR_FILE_NOT_FOUND)
++            WARN( "%s: error %lu\n", debugstr_w(name), GetLastError() );
++    }
++    return STATUS_NOT_FOUND;
++}
++
+ static HRESULT WINAPI netcfg_Apply( INetCfg *iface )
+ {
+     struct config *config = impl_from_INetCfg( iface );
++    struct wine_ndis_reconfig complete = {0};
+     struct component *component;
+     BOOL reboot = FALSE;
+     HRESULT hr;
+@@ -410,6 +431,7 @@ static HRESULT WINAPI netcfg_Apply( INetCfg *iface )
+         start_component( component );
+         component->installed = FALSE;
+     }
++    tell_drivers( &complete, sizeof(complete) );
+     LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
+     {
+         if (!component->control) continue;
+@@ -641,10 +663,10 @@ static HRESULT WINAPI reconfig_SendPnpReconfig( INetCfgPnpReconfigCallback *ifac
+                                                 const WCHAR *upper, const WCHAR *lower, void *data, DWORD size )
+ {
+     UINT upper_len = upper ? wcslen( upper ) : 0, lower_len = lower ? wcslen( lower ) : 0;
+-    NTSTATUS status = STATUS_NOT_FOUND, answer;
+     struct wine_ndis_reconfig *config;
+-    DWORD config_size, read, i;
+-    WCHAR name[32], *names;
++    DWORD config_size;
++    NTSTATUS status;
++    WCHAR *names;
+ 
+     TRACE( "%p, %u, %s, %s, %p, %lu\n", iface, layer, debugstr_w(upper), debugstr_w(lower), data, size );
+ 
+@@ -665,15 +687,7 @@ static HRESULT WINAPI reconfig_SendPnpReconfig( INetCfgPnpReconfigCallback *ifac
+     if (lower_len) memcpy( names + upper_len, lower, lower_len * sizeof(WCHAR) );
+     if (size) memcpy( names + upper_len + lower_len, data, size );
+ 
+-    /* nobody knows which process the driver is in */
+-    for (i = 0; i < WINE_NDIS_PIPE_COUNT && status == STATUS_NOT_FOUND; i++)
+-    {
+-        swprintf( name, ARRAY_SIZE(name), WINE_NDIS_PIPE, i );
+-        if (CallNamedPipeW( name, config, config_size, &answer, sizeof(answer), &read, 10000 ) &&
+-            read == sizeof(answer)) status = answer;
+-        else if (GetLastError() != ERROR_FILE_NOT_FOUND)
+-            WARN( "%s: error %lu\n", debugstr_w(name), GetLastError() );
+-    }
++    status = tell_drivers( config, config_size );
+     free( config );
+     return status ? HRESULT_FROM_WIN32( RtlNtStatusToDosError( status ) ) : S_OK;
+ }
+diff --git a/include/wine/ndis_config.h b/include/wine/ndis_config.h
+index 34a9523a..16d7e763 100644
+--- a/include/wine/ndis_config.h
++++ b/include/wine/ndis_config.h
+@@ -64,7 +64,7 @@ struct wine_ndis_config
+ 
+ struct wine_ndis_reconfig
+ {
+-    UINT          protocol_len; /* characters of the name of the protocol */
++    UINT          protocol_len; /* characters of the name of the protocol, 0 if a new configuration is complete */
+     UINT          adapter_len;  /* 0 for all adapters */
+     UINT          data_size;
+     /* followed by the names without a terminating null character, and the data */
+-- 
+2.43.0
+

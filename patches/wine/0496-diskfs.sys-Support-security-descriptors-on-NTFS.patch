@@ -1,0 +1,1062 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 07:50:54 +0000
+Subject: [PATCH] diskfs.sys: Support security descriptors on NTFS.
+
+They are in $Secure, which contains each of them once.  New files inherit
+from their directory, and opening a file checks what the program may do.
+As most of that needs several requests to the server, it is only done when
+the descriptor doesn't allow everybody what the program wants.
+---
+ dlls/diskfs.sys/diskfs.h |  18 ++
+ dlls/diskfs.sys/main.c   | 402 ++++++++++++++++++++++++++++++++++++++-
+ dlls/diskfs.sys/ntfs.c   | 312 ++++++++++++++++++++++++++++--
+ 3 files changed, 710 insertions(+), 22 deletions(-)
+
+diff --git a/dlls/diskfs.sys/diskfs.h b/dlls/diskfs.sys/diskfs.h
+index dd7be0d1..85496560 100644
+--- a/dlls/diskfs.sys/diskfs.h
++++ b/dlls/diskfs.sys/diskfs.h
+@@ -60,6 +60,16 @@ struct file_info
+     WCHAR     short_name[12];
+ };
+ 
++/* a security descriptor, which many files may have */
++struct security
++{
++    struct list entry;
++    ULONG       id;            /* 0 if only one file has it */
++    LONG        refs;
++    ACCESS_MASK everyone;      /* what nobody is refused */
++    BYTE        data[1];
++};
++
+ /* a file or directory that somebody uses, or data of one that has a name (a stream) */
+ struct node
+ {
+@@ -87,6 +97,7 @@ struct node
+     BOOL                      modified;  /* contents */
+     BOOL                      dirty;     /* the entry in the directory has to be written */
+     BOOL                      times_set; /* by the program */
++    struct security          *security;  /* once somebody has asked for it */
+     void                     *priv;      /* for the file system */
+ };
+ 
+@@ -111,6 +122,7 @@ struct open_file
+     struct node   *node;
+     struct link   *link;                 /* NULL if it is the name of the node */
+     ACCESS_MASK    access;
++    BOOL           limited;              /* the handle may promise more */
+     BOOL           delete_on_close;
+     BOOL           append_only;
+     BOOL           scanned;              /* a search in the directory has begun */
+@@ -167,6 +179,10 @@ struct fs_ops
+     /* only for file systems with FILE_SUPPORTS_EXTENDED_ATTRIBUTES: all of them as a list */
+     NTSTATUS   (*get_eas)( struct node *node, void **data, ULONG *size );
+     NTSTATUS   (*set_eas)( struct node *node, const void *data, ULONG size );
++    /* only for file systems with FILE_PERSISTENT_ACLS; files with the same id, unless that is 0, have the same descriptor */
++    ULONG      (*get_security_id)( struct node *node );
++    NTSTATUS   (*get_security)( struct node *node, void **data, ULONG *size );
++    NTSTATUS   (*set_security)( struct node *node, const void *data, ULONG size );
+     /* other requests; the volume is locked exclusively */
+     NTSTATUS   (*control)( struct node *node, ULONG code, const void *in, ULONG in_size, void *out, ULONG *out_size );
+ };
+@@ -210,6 +226,8 @@ struct volume
+     LONGLONG             creation_time;
+     WCHAR                label[33];
+     struct list          nodes;
++    struct list          securities;     /* the last ones that were used */
++    ULONG                security_count;
+     struct node         *root;
+     struct node         *self;           /* files that are the volume itself */
+     PNOTIFY_SYNC         notify_sync;
+diff --git a/dlls/diskfs.sys/main.c b/dlls/diskfs.sys/main.c
+index a68b3e09..40ec3467 100644
+--- a/dlls/diskfs.sys/main.c
++++ b/dlls/diskfs.sys/main.c
+@@ -113,8 +113,14 @@ static struct node *alloc_node( struct volume *volume )
+     return node;
+ }
+ 
++static void release_security( struct security *security )
++{
++    if (security && !--security->refs) mem_free( security );
++}
++
+ static void free_node( struct node *node )
+ {
++    release_security( node->security );
+     if (node->volume->ops && !node->is_volume && !node->is_stream) node->volume->ops->close( node );
+     FsRtlTeardownPerStreamContexts( &node->header );
+     FsRtlUninitializeFileLock( &node->locks );
+@@ -409,6 +415,7 @@ static void notify( struct node *node, ULONG filter, ULONG action )
+ 
+ static void delete_volume( struct volume *volume )
+ {
++    struct security *security, *next;
+     VPB *vpb = volume->vpb;
+     KIRQL irql;
+     BOOL last;
+@@ -421,6 +428,11 @@ static void delete_volume( struct volume *volume )
+ 
+     if (volume->root) release_node( volume->root );
+     if (volume->self) release_node( volume->self );
++    LIST_FOR_EACH_ENTRY_SAFE( security, next, &volume->securities, struct security, entry )
++    {
++        list_remove( &security->entry );
++        release_security( security );
++    }
+     volume->ops->unmount( volume );
+     disk_done( volume );
+     FsRtlNotifyUninitializeSync( &volume->notify_sync );
+@@ -526,6 +538,7 @@ static NTSTATUS mount_volume( DEVICE_OBJECT *fs_device, IRP *irp )
+     }
+     ExInitializeResourceLite( &volume->lock );
+     list_init( &volume->nodes );
++    list_init( &volume->securities );
+     InitializeListHead( &volume->notify_list );
+     FsRtlNotifyInitializeSync( &volume->notify_sync );
+ 
+@@ -701,6 +714,239 @@ static BOOL needs_eas( struct node *node )
+     return ea != NULL;
+ }
+ 
++/***********************************************************************
++ *           security descriptors
++ */
++
++#define MAX_SECURITIES 64  /* that aren't used, but may be soon */
++
++/* Get what nobody is refused.  That saves asking who the program is, which takes much longer than opening a file. */
++static ACCESS_MASK get_everyone_access( PSECURITY_DESCRIPTOR sd )
++{
++    static SID everyone = { SID_REVISION, 1, { SECURITY_WORLD_SID_AUTHORITY }, { SECURITY_WORLD_RID } };
++    ACCESS_MASK allowed = 0, refused = 0, mask;
++    BOOLEAN present, defaulted;
++    ACCESS_ALLOWED_ACE *ace;
++    ULONG i;
++    ACL *acl;
++
++    if (RtlGetDaclSecurityDescriptor( sd, &present, &acl, &defaulted )) return 0;
++    if (!present || !acl) return FILE_ALL_ACCESS;
++    for (i = 0; i < acl->AceCount; i++)
++    {
++        if (RtlGetAce( acl, i, (void **)&ace ) || ace->Header.AceSize < offsetof( ACCESS_ALLOWED_ACE, SidStart ) + sizeof(everyone))
++            return 0;
++        if (ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
++        mask = ace->Mask;
++        RtlMapGenericMask( &mask, IoGetFileObjectGenericMapping() );
++        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) refused |= mask;
++        else if (RtlEqualSid( (SID *)&ace->SidStart, &everyone )) allowed |= mask & ~refused;
++    }
++    return allowed;
++}
++
++/* the descriptor of a file; it stays valid as long as the node and the lock of the volume */
++static struct security *get_security( struct node *node )
++{
++    /* for files without a valid one: the administrators, who own it, and the system can do everything */
++    static const BYTE admins_only[] =
++    {
++        1, 0, 0x04, 0x80, 0x48, 0, 0, 0, 0x58, 0, 0, 0, 0, 0, 0, 0, 0x14, 0, 0, 0,
++        2, 0, 0x34, 0, 2, 0, 0, 0,
++        0, 3, 0x18, 0, 0xff, 0x01, 0x1f, 0, 1, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x20, 0x02, 0, 0,
++        0, 3, 0x14, 0, 0xff, 0x01, 0x1f, 0, 1, 1, 0, 0, 0, 0, 0, 5, 0x12, 0, 0, 0,
++        1, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x20, 0x02, 0, 0,
++        1, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x20, 0x02, 0, 0,
++    };
++    static const SECURITY_INFORMATION needed = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
++    struct volume *volume = node->volume;
++    ULONG id = volume->ops->get_security_id( node ), size;
++    struct security *security;
++    void *data = NULL;
++    NTSTATUS status;
++
++    if (node->security) return node->security;
++    if (id)
++    {
++        LIST_FOR_EACH_ENTRY( security, &volume->securities, struct security, entry )
++        {
++            if (security->id != id) continue;
++            list_remove( &security->entry );
++            goto found;
++        }
++    }
++    status = volume->ops->get_security( node, &data, &size );
++    if (status == STATUS_INSUFFICIENT_RESOURCES) return NULL;
++    if (status || !RtlValidRelativeSecurityDescriptor( data, size, needed ))
++    {
++        WARN( "no valid descriptor of file %s: %#lx\n", wine_dbgstr_longlong( node->info.id ), status );
++        if (!status) mem_free( data );
++        data = NULL;
++        size = sizeof(admins_only);
++        id = 0;
++    }
++    if ((security = mem_alloc( offsetof( struct security, data[size] ))))
++    {
++        memcpy( security->data, data ? data : admins_only, size );
++        security->id = id;
++        security->everyone = get_everyone_access( security->data );
++    }
++    mem_free( data );
++    if (!security) return NULL;
++    if (!id)
++    {
++        security->refs = 1;
++        return node->security = security;
++    }
++    security->refs = 1;  /* for the list */
++    if (++volume->security_count > MAX_SECURITIES)
++    {
++        struct security *last = LIST_ENTRY( list_tail( &volume->securities ), struct security, entry );
++
++        list_remove( &last->entry );
++        release_security( last );
++        volume->security_count--;
++    }
++
++found:
++    list_add_head( &volume->securities, &security->entry );
++    security->refs++;
++    return node->security = security;
++}
++
++static NTSTATUS set_security( struct node *node, PSECURITY_DESCRIPTOR sd )
++{
++    NTSTATUS status = node->volume->ops->set_security( node, sd, RtlLengthSecurityDescriptor( sd ));
++
++    if (status) return status;
++    release_security( node->security );
++    node->security = NULL;
++    return STATUS_SUCCESS;
++}
++
++/* who opens a file */
++struct subject
++{
++    SECURITY_SUBJECT_CONTEXT *context;
++    KPROCESSOR_MODE           mode;
++    BOOL                      backup;   /* it may use its privileges for backups */
++};
++
++static KPROCESSOR_MODE get_mode( IRP *irp )
++{
++    return IoGetCurrentIrpStackLocation( irp )->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : irp->RequestorMode;
++}
++
++/* that takes some time, and often nobody needs it */
++static SECURITY_SUBJECT_CONTEXT *get_context( const struct subject *subject )
++{
++    if (!subject->context->PrimaryToken) SeCaptureSubjectContext( subject->context );
++    return subject->context;
++}
++
++static BOOL has_privilege( const struct subject *subject, ULONG privilege )
++{
++    PRIVILEGE_SET set = { 1, PRIVILEGE_SET_ALL_NECESSARY, {{{ privilege }, SE_PRIVILEGE_ENABLED }} };
++
++    return SePrivilegeCheck( &set, get_context( subject ), subject->mode );
++}
++
++/* get what a descriptor allows of the access rights; ACCESS_SYSTEM_SECURITY depends only on a privilege */
++static NTSTATUS check_descriptor( struct node *node, const struct subject *subject, ACCESS_MASK access, ACCESS_MASK *granted )
++{
++    struct security *security = get_security( node );
++    PRIVILEGE_SET *privileges;
++    NTSTATUS status;
++
++    *granted = 0;
++    if (!security) return STATUS_INSUFFICIENT_RESOURCES;
++    *granted = access & security->everyone;
++    if (*granted == access) return STATUS_SUCCESS;
++    if (access & ACCESS_SYSTEM_SECURITY)
++    {
++        if (!has_privilege( subject, SE_SECURITY_PRIVILEGE )) return STATUS_PRIVILEGE_NOT_HELD;
++        access &= ~ACCESS_SYSTEM_SECURITY;
++        *granted |= ACCESS_SYSTEM_SECURITY;
++    }
++    if (SeAccessCheck( security->data, get_context( subject ), FALSE, MAXIMUM_ALLOWED, 0, &privileges,
++                       IoGetFileObjectGenericMapping(), subject->mode, &access, &status )) *granted |= access;
++    if (privileges) SeFreePrivileges( privileges );
++    return STATUS_SUCCESS;
++}
++
++/* Check if somebody may open a file; dir is NULL if it is the root.  Everybody may go through directories without having
++ * access to them, as the privilege for that is one that everybody has.  With MAXIMUM_ALLOWED access gets what is possible. */
++static NTSTATUS check_access( struct node *node, struct node *dir, const struct subject *subject, ACCESS_MASK *access )
++{
++    static const ACCESS_MASK backup_access = FILE_GENERIC_READ | FILE_TRAVERSE | READ_CONTROL | ACCESS_SYSTEM_SECURITY;
++    static const ACCESS_MASK restore_access = FILE_GENERIC_WRITE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | DELETE |
++                                              WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY;
++    BOOL maximum = !!(*access & MAXIMUM_ALLOWED);
++    ACCESS_MASK wanted = *access & ~MAXIMUM_ALLOWED, missing, granted;
++    NTSTATUS status;
++
++    if (!node->volume->ops->get_security || subject->mode == KernelMode)
++    {
++        if (maximum) *access = wanted | FILE_ALL_ACCESS;
++        return STATUS_SUCCESS;
++    }
++    if ((status = check_descriptor( node, subject, maximum ? wanted | FILE_ALL_ACCESS : wanted, &granted ))) return status;
++    missing = (maximum ? wanted | FILE_ALL_ACCESS : wanted) & ~granted;
++    if (dir && (missing & (DELETE | FILE_READ_ATTRIBUTES)))
++    {
++        ACCESS_MASK parent = 0;
++
++        if (missing & DELETE) parent |= FILE_DELETE_CHILD;
++        if (missing & FILE_READ_ATTRIBUTES) parent |= FILE_LIST_DIRECTORY;
++        if ((status = check_descriptor( dir, subject, parent, &parent ))) return status;
++        if (parent & FILE_DELETE_CHILD) granted |= DELETE;
++        if (parent & FILE_LIST_DIRECTORY) granted |= FILE_READ_ATTRIBUTES;
++        missing &= ~granted;
++    }
++    if ((missing & WRITE_OWNER) && has_privilege( subject, SE_TAKE_OWNERSHIP_PRIVILEGE )) granted |= WRITE_OWNER;
++    if (subject->backup)
++    {
++        if ((missing & backup_access) && has_privilege( subject, SE_BACKUP_PRIVILEGE )) granted |= backup_access;
++        if ((missing & restore_access) && has_privilege( subject, SE_RESTORE_PRIVILEGE )) granted |= restore_access;
++    }
++    if (wanted & ~granted)
++    {
++        TRACE( "file %s: %#lx of %#lx refused\n", wine_dbgstr_longlong( node->info.id ), wanted & ~granted, wanted );
++        return STATUS_ACCESS_DENIED;
++    }
++    if (maximum) *access = granted & (wanted | FILE_ALL_ACCESS);
++    return STATUS_SUCCESS;
++}
++
++/* somebody replaces a file by renaming another one */
++static NTSTATUS check_delete_access( struct node *node, struct node *dir, IRP *irp )
++{
++    SECURITY_SUBJECT_CONTEXT context = {0};
++    struct subject subject = { &context, irp->RequestorMode };
++    ACCESS_MASK access = DELETE;
++    NTSTATUS status;
++
++    status = check_access( node, dir, &subject, &access );
++    SeReleaseSubjectContext( &context );
++    return status;
++}
++
++/* a new file inherits from its directory what the program doesn't say */
++static NTSTATUS assign_security( struct node *node, struct node *dir, PSECURITY_DESCRIPTOR sd, const struct subject *subject )
++{
++    BOOLEAN directory = !!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY);
++    struct security *parent = get_security( dir );
++    PSECURITY_DESCRIPTOR new;
++    NTSTATUS status;
++
++    if (!parent) return STATUS_INSUFFICIENT_RESOURCES;
++    if ((status = SeAssignSecurityEx( parent->data, sd, &new, NULL, directory, SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT,
++                                      get_context( subject ), IoGetFileObjectGenericMapping(), PagedPool ))) return status;
++    status = set_security( node, new );
++    SeDeassignSecurity( &new );
++    return status;
++}
++
+ /***********************************************************************
+  *           IRP_MJ_CREATE
+  */
+@@ -1048,7 +1294,7 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+     USHORT share = stack->Parameters.Create.ShareAccess;
+     BOOL overwrite = disposition != FILE_OPEN && disposition != FILE_OPEN_IF && disposition != FILE_CREATE;
+     BOOL is_dir = FALSE, exists = FALSE, target_dir = !!(stack->Flags & SL_OPEN_TARGET_DIRECTORY), new_stream = FALSE;
+-    BOOL writable = volume->ops->write && !volume->read_only, new_file = FALSE;
++    BOOL writable = volume->ops->write && !volume->read_only, new_file = FALSE, maximum = FALSE;
+     struct open_file *related_open = related ? related->FsContext2 : NULL, *open;
+     struct node *node = NULL, *dir = NULL, *start = volume->root;
+     UNICODE_STRING path = file->FileName, name = {0};
+@@ -1058,6 +1304,8 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+     struct file_info *info = NULL;
+     ULONG action = FILE_OPENED, ea_error;
+     LARGE_INTEGER zero = {{0}};
++    ACCESS_MASK wanted;
++    struct subject subject;
+     NTSTATUS status;
+ 
+     TRACE( "%p %s related %p access %#lx options %#lx disposition %lu share %#x attributes %#lx flags %#x\n", file,
+@@ -1067,12 +1315,18 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+     if (!volume->mounted) return STATUS_VOLUME_DISMOUNTED;
+     if (volume->locked) return STATUS_ACCESS_DENIED;
+ 
++    subject.context = &state->SubjectSecurityContext;
++    subject.mode = get_mode( irp );
++    subject.backup = !!(options & FILE_OPEN_FOR_BACKUP_INTENT);
+     if (access & MAXIMUM_ALLOWED)
+     {
++        maximum = TRUE;
+         access &= ~MAXIMUM_ALLOWED;
++        wanted = access;
+         access |= FILE_ALL_ACCESS;
+         if (!writable) access &= ~write_access;
+     }
++    else wanted = access;
+ 
+     if (!path.Length && (!related || !related_open || related_open->node->is_volume))
+     {
+@@ -1174,7 +1428,11 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+         goto done;
+     }
+ 
+-    if (exists && !target_dir)
++    if (target_dir)
++    {
++        if ((status = check_access( node, node->parent, &subject, &wanted ))) goto done;
++    }
++    else if (exists)
+     {
+         BOOL directory = !!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY);
+         BOOL read_only = !!(get_file( node )->info.attributes & FILE_ATTRIBUTE_READONLY);
+@@ -1217,14 +1475,28 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+                 status = STATUS_ACCESS_DENIED;
+             if (status) goto done;
+         }
+-        if (!writable && (access & write_access & ~(DELETE | WRITE_DAC | WRITE_OWNER))) status = write_protected( volume );
++        if (!writable && (wanted & write_access & ~(DELETE | WRITE_DAC | WRITE_OWNER))) status = write_protected( volume );
+         else if (!writable && (options & FILE_DELETE_ON_CLOSE)) status = write_protected( volume );
+-        else if (!directory && read_only && (access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) &&
++        else if (!directory && read_only && (wanted & (FILE_WRITE_DATA | FILE_APPEND_DATA)) &&
+                  !(get_file( node )->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) status = STATUS_ACCESS_DENIED;
+         else if ((options & FILE_DELETE_ON_CLOSE) && (read_only || (!node->parent && !new_stream)))
+             status = STATUS_CANNOT_DELETE;
+         else if ((options & FILE_NO_EA_KNOWLEDGE) && !overwrite && needs_eas( get_file( node ) )) status = STATUS_ACCESS_DENIED;
+         if (status) goto done;
++
++        if (new_stream) wanted |= FILE_WRITE_DATA;
++        if (overwrite)
++        {
++            wanted |= disposition == FILE_SUPERSEDE ? DELETE : FILE_WRITE_DATA;
++            if (!stream.name.Length) wanted |= FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
++        }
++        if (maximum) wanted |= MAXIMUM_ALLOWED;
++        if ((status = check_access( get_file( node ), link ? link->parent : get_file( node )->parent, &subject, &wanted ))) goto done;
++        if (maximum)
++        {
++            access &= wanted | ~FILE_ALL_ACCESS;
++            if (read_only) access &= ~(FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD);
++        }
+     }
+     else if (!exists)
+     {
+@@ -1239,7 +1511,13 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+         else if (is_dir && !directory) status = STATUS_OBJECT_NAME_INVALID;
+         else if ((options & FILE_DELETE_ON_CLOSE) && (attributes & FILE_ATTRIBUTE_READONLY)) status = STATUS_CANNOT_DELETE;
+         else if (dir->delete_pending) status = STATUS_DELETE_PENDING;
+-        else status = STATUS_SUCCESS;
++        else if ((wanted & ACCESS_SYSTEM_SECURITY) && subject.mode != KernelMode &&
++                 !has_privilege( &subject, SE_SECURITY_PRIVILEGE )) status = STATUS_PRIVILEGE_NOT_HELD;
++        else
++        {
++            wanted = directory ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE;
++            status = check_access( dir, dir->parent, &subject, &wanted );
++        }
+         if (status) goto done;
+ 
+         attributes &= ~(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_DIRECTORY);
+@@ -1250,7 +1528,8 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+         action = FILE_CREATED;
+         new_file = TRUE;
+         new_stream = stream.name.Length > 0;
+-        if (eas && (status = change_eas( node, eas, stack->Parameters.Create.EaLength, FALSE )))
++        if ((eas && (status = change_eas( node, eas, stack->Parameters.Create.EaLength, FALSE ))) ||
++            (volume->ops->set_security && (status = assign_security( node, dir, state->SecurityDescriptor, &subject ))))
+         {
+             delete_name( node );
+             goto done;
+@@ -1310,6 +1589,7 @@ static NTSTATUS create_file( struct volume *volume, IRP *irp )
+         goto done;
+     }
+     open->access = access;
++    open->limited = maximum && (~access & FILE_ALL_ACCESS);
+     open->append_only = (access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) == FILE_APPEND_DATA;
+     open->delete_on_close = !!(options & FILE_DELETE_ON_CLOSE);
+     if (open->delete_on_close) file->Flags |= FO_DELETE_ON_CLOSE;
+@@ -2041,7 +2321,7 @@ static NTSTATUS get_new_name( const WCHAR *path, ULONG size, UNICODE_STRING *nam
+ }
+ 
+ /* Remove what has a name that a file is going to get.  same is set if it is the name that it has already. */
+-static NTSTATUS replace_name( struct node *node, struct node *dir, const UNICODE_STRING *name, BOOL replace, BOOL *same )
++static NTSTATUS replace_name( struct node *node, struct node *dir, const UNICODE_STRING *name, BOOL replace, IRP *irp, BOOL *same )
+ {
+     struct file_info *existing;
+     struct node *other = NULL;
+@@ -2070,7 +2350,8 @@ static NTSTATUS replace_name( struct node *node, struct node *dir, const UNICODE
+     if ((status = get_link( other, dir, existing, &link ))) goto done;
+     swap_name( other, link );
+     if (other->name_handles) status = STATUS_ACCESS_DENIED;
+-    else if (!(status = delete_name( other ))) notify( other, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED );
++    else if (!(status = check_delete_access( other, dir, irp )) && !(status = delete_name( other )))
++        notify( other, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED );
+     swap_name( other, link );
+ 
+ done:
+@@ -2155,7 +2436,7 @@ static NTSTATUS rename_file( struct volume *volume, struct node *node, IRP *irp,
+     if (node->delete_pending) return STATUS_DELETE_PENDING;
+     if (is_inside( dir, node )) return STATUS_INVALID_PARAMETER;
+     if (is_dir && has_open_children( volume, node )) return STATUS_ACCESS_DENIED;
+-    if ((status = replace_name( node, dir, &name, replace, &same ))) return status;
++    if ((status = replace_name( node, dir, &name, replace, irp, &same ))) return status;
+ 
+     /* the new entry is made from what the node knows */
+     notify( node, filter, FILE_ACTION_RENAMED_OLD_NAME );
+@@ -2190,7 +2471,7 @@ static NTSTATUS link_file( struct volume *volume, struct node *node, IRP *irp, B
+     if (!node->parent || !dir || dir->volume != volume) return STATUS_INVALID_PARAMETER;
+     if (node->info.attributes & FILE_ATTRIBUTE_DIRECTORY) return STATUS_FILE_IS_A_DIRECTORY;
+     if (node->delete_pending || dir->delete_pending) return STATUS_DELETE_PENDING;
+-    if ((status = replace_name( node, dir, &name, replace, &same ))) return status;
++    if ((status = replace_name( node, dir, &name, replace, irp, &same ))) return status;
+     if (same) return replace ? STATUS_SUCCESS : STATUS_OBJECT_NAME_COLLISION;
+     if ((status = volume->ops->link( node, dir, &name ))) return status;
+ 
+@@ -2818,6 +3099,85 @@ static NTSTATUS set_eas( struct volume *volume, IRP *irp )
+     return status;
+ }
+ 
++/***********************************************************************
++ *           IRP_MJ_QUERY_SECURITY and IRP_MJ_SET_SECURITY
++ */
++
++static NTSTATUS query_security( struct volume *volume, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    SECURITY_INFORMATION info = stack->Parameters.QuerySecurity.SecurityInformation;
++    ULONG size = stack->Parameters.QuerySecurity.Length;
++    struct node *node = stack->FileObject->FsContext;
++    struct security *security;
++    PSECURITY_DESCRIPTOR sd;
++    NTSTATUS status;
++
++    if (!node) return STATUS_INVALID_PARAMETER;
++    if (node->is_volume || !volume->ops->get_security) return STATUS_INVALID_DEVICE_REQUEST;
++    node = get_file( node );
++    TRACE( "node %p info %#lx size %lu\n", node, info, size );
++
++    lock_volume( volume, TRUE );
++    if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
++    else if (node->deleted) status = STATUS_FILE_DELETED;
++    else if (!(security = get_security( node ))) status = STATUS_INSUFFICIENT_RESOURCES;
++    else
++    {
++        sd = security->data;
++        status = SeQuerySecurityDescriptorInfo( &info, irp->UserBuffer, &size, &sd );
++        if (status == STATUS_BUFFER_TOO_SMALL) status = STATUS_BUFFER_OVERFLOW;
++        irp->IoStatus.Information = size;
++    }
++    unlock_volume( volume );
++    return status;
++}
++
++static NTSTATUS change_security( struct volume *volume, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    SECURITY_INFORMATION info = stack->Parameters.SetSecurity.SecurityInformation;
++    struct open_file *open = stack->FileObject->FsContext2;
++    struct security *security;
++    PSECURITY_DESCRIPTOR sd;
++    struct node *node;
++    NTSTATUS status;
++
++    if (!open) return STATUS_INVALID_PARAMETER;
++    if (open->node->is_volume || !volume->ops->set_security) return STATUS_INVALID_DEVICE_REQUEST;
++    node = get_file( open->node );
++    TRACE( "node %p info %#lx\n", node, info );
++
++    lock_volume( volume, TRUE );
++    if (!volume->mounted) status = STATUS_VOLUME_DISMOUNTED;
++    else if (node->deleted) status = STATUS_FILE_DELETED;
++    else if (volume->read_only) status = write_protected( volume );
++    else if (!(security = get_security( node ))) status = STATUS_INSUFFICIENT_RESOURCES;
++    else
++    {
++        sd = security->data;
++        status = SeSetSecurityDescriptorInfo( node, &info, stack->Parameters.SetSecurity.SecurityDescriptor, &sd, PagedPool,
++                                              IoGetFileObjectGenericMapping() );
++        if (!status)
++        {
++            status = set_security( node, sd );
++            SeDeassignSecurity( &sd );
++        }
++        if (!status)
++        {
++            if (!(node->info.attributes & FILE_ATTRIBUTE_DIRECTORY)) node->info.attributes |= FILE_ATTRIBUTE_ARCHIVE;
++            node->info.change_time = get_time();
++            node->dirty = TRUE;
++            status = sync_node( node );
++            swap_name( node, open->link );
++            notify( node, FILE_NOTIFY_CHANGE_SECURITY, FILE_ACTION_MODIFIED );
++            swap_name( node, open->link );
++        }
++    }
++    unlock_volume( volume );
++    return status;
++}
++
+ /***********************************************************************
+  *           control codes
+  */
+@@ -3178,6 +3538,21 @@ static BOOL is_volume_device( const DEVICE_OBJECT *device )
+     return device->DeviceExtension != NULL;
+ }
+ 
++/* The handle of a program that has asked for MAXIMUM_ALLOWED looks as if everything was allowed. */
++static BOOL is_refused( IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    struct open_file *open = stack->FileObject ? stack->FileObject->FsContext2 : NULL;
++    void *info = &stack->Parameters.QueryFile.FileInformationClass;
++
++    if (stack->MajorFunction == IRP_MJ_CREATE || !open || !open->limited) return FALSE;
++    if (irp->RequestorMode == KernelMode || (irp->Flags & IRP_PAGING_IO)) return FALSE;
++    if (stack->MajorFunction == IRP_MJ_QUERY_SECURITY) info = &stack->Parameters.QuerySecurity.SecurityInformation;
++    if (stack->MajorFunction == IRP_MJ_SET_SECURITY) info = &stack->Parameters.SetSecurity.SecurityInformation;
++    return IoCheckFunctionAccess( open->access, stack->MajorFunction, stack->MinorFunction,
++                                  stack->Parameters.FileSystemControl.FsControlCode, info, info ) == STATUS_ACCESS_DENIED;
++}
++
+ static NTSTATUS WINAPI diskfs_dispatch( DEVICE_OBJECT *device, IRP *irp )
+ {
+     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
+@@ -3201,6 +3576,7 @@ static NTSTATUS WINAPI diskfs_dispatch( DEVICE_OBJECT *device, IRP *irp )
+         }
+         return complete_irp( irp, STATUS_INVALID_DEVICE_REQUEST );
+     }
++    if (is_refused( irp )) return complete_irp( irp, STATUS_ACCESS_DENIED );
+ 
+     switch (stack->MajorFunction)
+     {
+@@ -3239,6 +3615,12 @@ static NTSTATUS WINAPI diskfs_dispatch( DEVICE_OBJECT *device, IRP *irp )
+     case IRP_MJ_SET_EA:
+         status = set_eas( volume, irp );
+         break;
++    case IRP_MJ_QUERY_SECURITY:
++        status = query_security( volume, irp );
++        break;
++    case IRP_MJ_SET_SECURITY:
++        status = change_security( volume, irp );
++        break;
+     case IRP_MJ_DIRECTORY_CONTROL:
+         if (!stack->FileObject->FsContext2) status = STATUS_INVALID_PARAMETER;
+         else if (stack->MinorFunction == IRP_MN_QUERY_DIRECTORY) status = query_directory( volume, irp );
+diff --git a/dlls/diskfs.sys/ntfs.c b/dlls/diskfs.sys/ntfs.c
+index 9d2092ab..da660887 100644
+--- a/dlls/diskfs.sys/ntfs.c
++++ b/dlls/diskfs.sys/ntfs.c
+@@ -39,6 +39,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(diskfs);
+ #define NUMBER_VOLUME   3
+ #define NUMBER_ROOT     5
+ #define NUMBER_BITMAP   6
++#define NUMBER_SECURE   9
+ #define NUMBER_UPCASE   10
+ #define NUMBER_EXTEND   11  /* a directory with more of such files */
+ #define FIRST_RESERVED  16  /* for more records of the MFT */
+@@ -185,6 +186,10 @@ struct ntfs_volume
+     BOOL              log_empty;
+     struct ntfs_file *reparse_file; /* all reparse points of the volume */
+     struct ntfs_file *object_file;  /* all object ids */
++    struct ntfs_file *secure_file;  /* all security descriptors */
++    BOOL              no_secure;    /* each file has its own */
++    ULONG             next_security_id;
++    ULONGLONG         next_security_pos;
+     struct ntfs_file *volume_file;
+     struct attr      *volume_info;
+     WCHAR            *upcase;
+@@ -213,6 +218,8 @@ struct path
+ static const struct index_type name_index    = { L"$I30", TRUE, 1 };
+ static const struct index_type reparse_index = { L"$R", FALSE, 0x13 };
+ static const struct index_type object_index  = { L"$O", FALSE, 0x13 };
++static const struct index_type hash_index    = { L"$SDH", FALSE, 0x12 };
++static const struct index_type id_index      = { L"$SII", FALSE, 0x10 };
+ 
+ static NTSTATUS store_file( struct volume *volume, struct ntfs_file *file );
+ static NTSTATUS free_record( struct volume *volume, ULONGLONG number );
+@@ -3183,8 +3190,8 @@ static NTSTATUS check_new_name( struct node *dir, const UNICODE_STRING *name, UL
+     return status;
+ }
+ 
+-/* the rules of the directory are used for what is in it */
+-static NTSTATUS add_security( struct volume *volume, struct ntfs_file *file, struct ntfs_file *dir )
++/* a new file has the same descriptor as its directory, until it gets a better one */
++static NTSTATUS copy_security( struct volume *volume, struct ntfs_file *file, struct ntfs_file *dir )
+ {
+     /* owned by the administrators, and everybody can do everything */
+     static const BYTE everyone[] =
+@@ -3205,13 +3212,20 @@ static NTSTATUS add_security( struct volume *volume, struct ntfs_file *file, str
+     return STATUS_SUCCESS;
+ }
+ 
++static BOOL is_view( struct volume *volume, struct ntfs_file *file, const struct index_type *type )
++{
++    struct attr *attr = find_attr( file, ATTR_INDEX_ROOT, type->name );
++    struct ntfs_volume *ntfs = volume->priv;
++
++    return attr && attr->resident && attr->size >= 0x20 && get_u32( attr->data + 4 ) == type->collation &&
++           get_u32( attr->data + 8 ) == ntfs->index_size;
++}
++
+ /* One of the files that have an index of something on the volume.  They don't have to exist. */
+ static struct ntfs_file *get_view( struct volume *volume, const WCHAR *name, const struct index_type *type, struct ntfs_file **cache )
+ {
+-    struct ntfs_volume *ntfs = volume->priv;
+     struct ntfs_file *dir, *file;
+     struct path path;
+-    struct attr *attr;
+     NTSTATUS status;
+     ULONGLONG ref = 0;
+ 
+@@ -3223,10 +3237,7 @@ static struct ntfs_file *get_view( struct volume *volume, const WCHAR *name, con
+     free_file( dir );
+     if (!ref || (status = load_file( volume, ref, &file ))) return NULL;
+     file->index = type;
+-    attr = find_attr( file, ATTR_INDEX_ROOT, type->name );
+-    if (attr && attr->resident && attr->size >= 0x20 && get_u32( attr->data + 4 ) == type->collation &&
+-        get_u32( attr->data + 8 ) == ntfs->index_size)
+-        return *cache = file;
++    if (is_view( volume, file, type )) return *cache = file;
+     WARN( "unexpected index in %s\n", debugstr_w( name ));
+     free_file( file );
+     return NULL;
+@@ -3311,7 +3322,7 @@ static NTSTATUS create_file( struct node *dir, const UNICODE_STRING *name, ULONG
+     len = make_key( key, dir->info.id, info, info->name, info->name_len );
+     if ((status = new_resident_attr( ntfs, file, ATTR_FILE_NAME, NULL, key, len, &attr ))) goto failed;
+     attr->indexed = 1;
+-    if ((status = add_security( volume, file, dir->priv ))) goto failed;
++    if ((status = copy_security( volume, file, dir->priv ))) goto failed;
+     if (directory)
+     {
+         put_u32( root, ATTR_FILE_NAME );
+@@ -3498,10 +3509,9 @@ static NTSTATUS ntfs_rename( struct node *node, struct node *dir, const UNICODE_
+ }
+ 
+ /***********************************************************************
+- *           the volume
++ *           reparse points
+  */
+ 
+-/* Windows writes to the journal first.  If there is something that hasn't been done yet, nothing here is reliable. */
+ static NTSTATUS ntfs_get_reparse( struct node *node, void *data, ULONG *size )
+ {
+     struct attr *attr = find_attr( node->priv, ATTR_REPARSE, NULL );
+@@ -3978,6 +3988,274 @@ static NTSTATUS ntfs_control( struct node *node, ULONG code, const void *in, ULO
+     }
+ }
+ 
++/***********************************************************************
++ *           security descriptors
++ *
++ * Files have only the number of theirs.  $Secure contains each descriptor once, in the stream $SDS, and has two
++ * indexes that lead there: one is sorted by hash, the other one by number.  Behind each block of $SDS is a copy of it.
++ */
++
++#define SECURITY_BLOCK       0x40000
++#define SECURITY_ENTRY_SIZE  0x14     /* hash, number, position and size */
++#define MAX_SECURITY_SIZE    0x10000
++#define FIRST_SECURITY_ID    0x100
++
++static struct ntfs_file *get_secure( struct volume *volume )
++{
++    struct ntfs_volume *ntfs = volume->priv;
++    struct ntfs_file *file;
++    struct attr *attr;
++
++    if (ntfs->secure_file || ntfs->no_secure) return ntfs->secure_file;
++    if (!load_file( volume, NUMBER_SECURE, &file ))
++    {
++        attr = find_attr( file, ATTR_DATA, L"$SDS" );
++        if (is_view( volume, file, &hash_index ) && is_view( volume, file, &id_index ) && attr && !attr->resident &&
++            attr->size > SECURITY_BLOCK && !(attr->flags & (FLAG_COMPRESSED | FLAG_ENCRYPTED)))
++            return ntfs->secure_file = file;
++        free_file( file );
++    }
++    WARN( "$Secure can't be used\n" );
++    ntfs->no_secure = TRUE;
++    return NULL;
++}
++
++/* read the descriptor that an entry of an index leads to */
++static NTSTATUS read_security( struct volume *volume, struct ntfs_file *view, const BYTE *entry, void **data, ULONG *size )
++{
++    struct attr *attr = find_attr( view, ATTR_DATA, L"$SDS" );
++    ULONGLONG pos = get_u64( entry + 0x08 );
++    ULONG len = get_u32( entry + 0x10 ), i;
++    BYTE *buffer;
++
++    if (len <= SECURITY_ENTRY_SIZE || len > SECURITY_ENTRY_SIZE + MAX_SECURITY_SIZE) return STATUS_FILE_CORRUPT_ERROR;
++    if (!(buffer = mem_alloc( len ))) return STATUS_INSUFFICIENT_RESOURCES;
++    for (i = 0; i < 2; i++, pos += SECURITY_BLOCK)
++    {
++        if (pos > attr->size || len > attr->size - pos) break;
++        if (access_attr( volume, attr, pos, buffer, len, FALSE )) continue;
++        if (memcmp( buffer, entry, SECURITY_ENTRY_SIZE )) continue;
++        *size = len - SECURITY_ENTRY_SIZE;
++        memmove( buffer, buffer + SECURITY_ENTRY_SIZE, *size );
++        *data = buffer;
++        return STATUS_SUCCESS;
++    }
++    mem_free( buffer );
++    return STATUS_FILE_CORRUPT_ERROR;
++}
++
++static ULONG get_security_hash( const BYTE *data, ULONG size )
++{
++    ULONG i, hash = 0;
++
++    for (i = 0; i + 4 <= size; i += 4) hash = get_u32( data + i ) + ((hash << 3) | (hash >> 29));
++    return hash;
++}
++
++/* STATUS_OBJECT_NAME_NOT_FOUND if there is no such descriptor yet */
++static NTSTATUS find_security( struct volume *volume, struct ntfs_file *view, const void *data, ULONG size, ULONG hash, ULONG *id )
++{
++    struct path path;
++    const BYTE *entry;
++    BYTE key[8] = {0};
++    NTSTATUS status;
++    void *other;
++    ULONG len;
++
++    view->index = &hash_index;
++    put_u32( key, hash );
++    status = find_path( volume, view, key, sizeof(key), TRUE, &path );
++    if (status == STATUS_OBJECT_NAME_NOT_FOUND) status = settle_path( &path );
++    while (!status)
++    {
++        entry = path_entry( &path );
++        if (get_u32( entry_key( entry )) != hash) status = STATUS_NO_MORE_FILES;
++        else if (get_u16( entry + 2 ) != SECURITY_ENTRY_SIZE) status = STATUS_FILE_CORRUPT_ERROR;
++        else
++        {
++            entry += get_u16( entry );
++            if (get_u32( entry + 0x10 ) == size + SECURITY_ENTRY_SIZE && !read_security( volume, view, entry, &other, &len ))
++            {
++                BOOL equal = len == size && !memcmp( data, other, size );
++
++                mem_free( other );
++                if (equal)
++                {
++                    *id = get_u32( entry + 0x04 );
++                    break;
++                }
++            }
++            status = next_path( volume, view, &path );
++        }
++    }
++    free_path( &path );
++    return status == STATUS_NO_MORE_FILES ? STATUS_OBJECT_NAME_NOT_FOUND : status;
++}
++
++/* where the next descriptor goes, and its number */
++static NTSTATUS find_security_end( struct volume *volume, struct ntfs_file *view )
++{
++    struct attr *attr = find_attr( view, ATTR_DATA, L"$SDS" );
++    struct ntfs_volume *ntfs = volume->priv;
++    ULONGLONG pos = attr->size - SECURITY_BLOCK;
++    ULONG id = FIRST_SECURITY_ID;
++    const BYTE *entry;
++    struct path path;
++    NTSTATUS status;
++
++    if (ntfs->next_security_id) return STATUS_SUCCESS;
++    view->index = &id_index;
++    status = first_path( volume, view, &path );
++    while (!status)
++    {
++        entry = path_entry( &path );
++        if (get_u16( entry + 2 ) != SECURITY_ENTRY_SIZE) status = STATUS_FILE_CORRUPT_ERROR;
++        else
++        {
++            entry += get_u16( entry );
++            id = max( id, get_u32( entry + 0x04 ) + 1 );
++            if (get_u64( entry + 0x08 ) < attr->size) pos = max( pos, get_u64( entry + 0x08 ) + get_u32( entry + 0x10 ));
++            status = next_path( volume, view, &path );
++        }
++    }
++    free_path( &path );
++    if (status != STATUS_NO_MORE_FILES) return status;
++    ntfs->next_security_id = id;
++    ntfs->next_security_pos = (pos + 15) & ~(ULONGLONG)15;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS add_security( struct volume *volume, const void *data, ULONG size, ULONG *id )
++{
++    struct ntfs_volume *ntfs = volume->priv;
++    struct ntfs_file *view = get_secure( volume );
++    struct attr *attr = find_attr( view, ATTR_DATA, L"$SDS" );
++    ULONG hash = get_security_hash( data, size ), len = SECURITY_ENTRY_SIZE + size, i;
++    ULONGLONG pos, end;
++    BYTE *buffer = NULL;
++    NTSTATUS status;
++
++    status = find_security( volume, view, data, size, hash, id );
++    if (status != STATUS_OBJECT_NAME_NOT_FOUND) return status;
++    if ((status = find_security_end( volume, view ))) return status;
++    if (!ntfs->next_security_id) return STATUS_DISK_FULL;
++
++    /* it has to fit into one block */
++    pos = ntfs->next_security_pos;
++    if (pos % (2 * SECURITY_BLOCK) + len > SECURITY_BLOCK) pos = (pos / (2 * SECURITY_BLOCK) + 1) * 2 * SECURITY_BLOCK;
++    end = pos + SECURITY_BLOCK + len;
++    if (end > attr->size && (status = set_attr_size( volume, view, attr, end ))) return status;
++    if (has_holes( attr ) && ((status = fill_holes( volume, view, attr, pos, len, TRUE )) ||
++                              (status = fill_holes( volume, view, attr, pos + SECURITY_BLOCK, len, TRUE )))) return status;
++    if (attr->valid < end)
++    {
++        if ((status = clear_range( volume, attr, attr->valid, end ))) return status;
++        attr->valid = end;
++    }
++    if (!(buffer = mem_alloc( len ))) return STATUS_INSUFFICIENT_RESOURCES;
++    put_u32( buffer, hash );
++    put_u32( buffer + 0x04, ntfs->next_security_id );
++    put_u64( buffer + 0x08, pos );
++    put_u32( buffer + 0x10, len );
++    memcpy( buffer + SECURITY_ENTRY_SIZE, data, size );
++    for (i = 0; i < 2 && !status; i++) status = access_attr( volume, attr, pos + i * SECURITY_BLOCK, buffer, len, TRUE );
++    if (!status) status = store_file( volume, view );
++    if (!status)
++    {
++        view->index = &hash_index;
++        status = insert_view_key( volume, view, buffer, 8, buffer, SECURITY_ENTRY_SIZE );
++    }
++    if (!status)
++    {
++        view->index = &id_index;
++        if ((status = insert_view_key( volume, view, buffer + 4, 4, buffer, SECURITY_ENTRY_SIZE )))
++        {
++            view->index = &hash_index;
++            remove_key( volume, view, buffer, 8 );
++        }
++    }
++    mem_free( buffer );
++    if (status) return status;
++    *id = ntfs->next_security_id++;
++    ntfs->next_security_pos = (pos + len + 15) & ~(ULONGLONG)15;
++    return STATUS_SUCCESS;
++}
++
++static ULONG ntfs_get_security_id( struct node *node )
++{
++    struct attr *attr = find_attr( node->priv, ATTR_STANDARD, NULL );
++
++    return attr && attr->resident && attr->size >= 0x48 ? get_u32( attr->data + 0x34 ) : 0;
++}
++
++static NTSTATUS ntfs_get_security( struct node *node, void **data, ULONG *size )
++{
++    struct attr *attr = find_attr( node->priv, ATTR_SECURITY, NULL );
++    struct volume *volume = node->volume;
++    BYTE key[4], entry[SECURITY_ENTRY_SIZE];
++    struct ntfs_file *view;
++    NTSTATUS status;
++
++    put_u32( key, ntfs_get_security_id( node ));
++    if (get_u32( key ))
++    {
++        if (!(view = get_secure( volume ))) return STATUS_NO_SECURITY_ON_OBJECT;
++        view->index = &id_index;
++        if ((status = access_view_data( volume, view, key, sizeof(key), entry, sizeof(entry), FALSE ))) return status;
++        return read_security( volume, view, entry, data, size );
++    }
++
++    /* files of old volumes have their own */
++    if (!attr || !attr->size || attr->size > MAX_SECURITY_SIZE) return STATUS_NO_SECURITY_ON_OBJECT;
++    if (!(*data = mem_alloc( attr->size ))) return STATUS_INSUFFICIENT_RESOURCES;
++    *size = attr->size;
++    if ((status = access_attr( volume, attr, 0, *data, *size, FALSE ))) mem_free( *data );
++    return status;
++}
++
++static NTSTATUS set_security( struct node *node, const void *data, ULONG size )
++{
++    struct ntfs_file *file = node->priv;
++    struct attr *standard = find_attr( file, ATTR_STANDARD, NULL );
++    struct contents contents = { ATTR_SECURITY, data, size };
++    struct volume *volume = node->volume;
++    ULONG id = 0, old_id, old_size;
++    NTSTATUS status;
++
++    if (size > MAX_SECURITY_SIZE) return STATUS_INVALID_SECURITY_DESCR;
++    if (!standard || !standard->resident || standard->size < 0x30) return STATUS_FILE_CORRUPT_ERROR;
++    if ((status = mark_volume( volume ))) return status;
++    if (get_secure( volume ))
++    {
++        if ((status = add_security( volume, data, size, &id ))) return status;
++        contents.size = 0;
++    }
++    old_id = ntfs_get_security_id( node );
++    old_size = standard->size;
++    if (id && old_size < 0x48 && (status = set_resident_size( standard, 0x48 ))) return status;
++    if (standard->size >= 0x48) put_u32( standard->data + 0x34, id );
++    if (contents.size || find_attr( file, ATTR_SECURITY, NULL )) status = replace_attrs( volume, file, &contents, 1 );
++    else status = store_file( volume, file );
++    if (status)
++    {
++        if (old_size >= 0x48) put_u32( standard->data + 0x34, old_id );
++        else set_resident_size( standard, old_size );
++        store_file( volume, file );
++    }
++    return status;
++}
++
++static NTSTATUS ntfs_set_security( struct node *node, const void *data, ULONG size )
++{
++    struct ntfs_volume *ntfs = node->volume->priv;
++    NTSTATUS status;
++
++    ntfs->keep_reserve = TRUE;
++    status = set_security( node, data, size );
++    ntfs->keep_reserve = FALSE;
++    return status;
++}
++
+ /***********************************************************************
+  *           extended attributes
+  */
+@@ -4055,6 +4333,11 @@ static NTSTATUS ntfs_set_eas( struct node *node, const void *data, ULONG size )
+     return status;
+ }
+ 
++/***********************************************************************
++ *           the volume
++ */
++
++/* Windows writes to the journal first.  If there is something that hasn't been done yet, nothing here is reliable. */
+ static NTSTATUS check_log( struct volume *volume, BOOL *clean )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+@@ -4203,6 +4486,7 @@ static NTSTATUS ntfs_sync( struct volume *volume )
+     }
+     if (ntfs->reparse_file && ntfs->reparse_file->changed) store_file( volume, ntfs->reparse_file );
+     if (ntfs->object_file && ntfs->object_file->changed) store_file( volume, ntfs->object_file );
++    if (ntfs->secure_file && ntfs->secure_file->changed) store_file( volume, ntfs->secure_file );
+     if (ntfs->mft->changed) store_file( volume, ntfs->mft );
+     if ((status = flush_window( volume ))) return status;
+     if (!ntfs->was_dirty && (status = set_volume_flag( volume, FALSE ))) return status;
+@@ -4331,6 +4615,7 @@ static void ntfs_unmount( struct volume *volume )
+ {
+     struct ntfs_volume *ntfs = volume->priv;
+ 
++    free_file( ntfs->secure_file );
+     free_file( ntfs->object_file );
+     free_file( ntfs->reparse_file );
+     free_file( ntfs->volume_file );
+@@ -4432,7 +4717,7 @@ const struct fs_ops ntfs_ops =
+     .attributes    = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK |
+                      FILE_FILE_COMPRESSION | FILE_SUPPORTS_SPARSE_FILES | FILE_SUPPORTS_HARD_LINKS |
+                      FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_OBJECT_IDS | FILE_NAMED_STREAMS |
+-                     FILE_SUPPORTS_EXTENDED_ATTRIBUTES | FILE_SUPPORTS_OPEN_BY_FILE_ID,
++                     FILE_SUPPORTS_EXTENDED_ATTRIBUTES | FILE_SUPPORTS_OPEN_BY_FILE_ID | FILE_PERSISTENT_ACLS,
+     .dot_entries   = TRUE,
+     .mount         = ntfs_mount,
+     .unmount       = ntfs_unmount,
+@@ -4465,5 +4750,8 @@ const struct fs_ops ntfs_ops =
+     .get_volume_id = ntfs_get_volume_id,
+     .get_eas       = ntfs_get_eas,
+     .set_eas       = ntfs_set_eas,
++    .get_security_id = ntfs_get_security_id,
++    .get_security  = ntfs_get_security,
++    .set_security  = ntfs_set_security,
+     .control       = ntfs_control,
+ };
+-- 
+2.43.0
+

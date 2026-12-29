@@ -1,0 +1,1733 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 09:31:21 +0000
+Subject: [PATCH] server: Add transactions for the registry.
+
+A handle to a key that is opened in a transaction refers to a view of
+the key that belongs to the transaction. As long as it has changed
+nothing the view shows the key itself; then it gets its own copy of the
+values and of the list of subkeys. A commit does the changes to the real
+keys, as one unit for the file of each hive. As documented, the
+transaction gets rolled back if somebody else changes what it has
+changed, or when its last handle is closed.
+---
+ include/winnt.h      |  56 ++++
+ server/Makefile.in   |   1 +
+ server/directory.c   |   1 +
+ server/hive.c        |  48 ++-
+ server/object.h      |   1 +
+ server/protocol.def  |  44 +++
+ server/registry.c    | 695 ++++++++++++++++++++++++++++++++++++++++---
+ server/registry.h    |  57 +++-
+ server/transaction.c | 245 +++++++++++++++
+ 9 files changed, 1097 insertions(+), 51 deletions(-)
+ create mode 100644 server/transaction.c
+
+diff --git a/include/winnt.h b/include/winnt.h
+index 00ef2a3c..65077d3c 100644
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -6138,6 +6138,62 @@ typedef enum tagSID_NAME_USE {
+ #define MUTANT_QUERY_STATE         0x0001
+ #define MUTANT_ALL_ACCESS          (STANDARD_RIGHTS_REQUIRED|SYNCHRONIZE|MUTANT_QUERY_STATE)
+ 
++#define TRANSACTION_QUERY_INFORMATION   0x0001
++#define TRANSACTION_SET_INFORMATION     0x0002
++#define TRANSACTION_ENLIST              0x0004
++#define TRANSACTION_COMMIT              0x0008
++#define TRANSACTION_ROLLBACK            0x0010
++#define TRANSACTION_PROPAGATE           0x0020
++#define TRANSACTION_RIGHT_RESERVED1     0x0040
++#define TRANSACTION_GENERIC_READ        (STANDARD_RIGHTS_READ | TRANSACTION_QUERY_INFORMATION | SYNCHRONIZE)
++#define TRANSACTION_GENERIC_WRITE       (STANDARD_RIGHTS_WRITE | TRANSACTION_SET_INFORMATION | TRANSACTION_COMMIT | \
++                                         TRANSACTION_ENLIST | TRANSACTION_ROLLBACK | TRANSACTION_PROPAGATE | SYNCHRONIZE)
++#define TRANSACTION_GENERIC_EXECUTE     (STANDARD_RIGHTS_EXECUTE | TRANSACTION_COMMIT | TRANSACTION_ROLLBACK | SYNCHRONIZE)
++#define TRANSACTION_ALL_ACCESS          (STANDARD_RIGHTS_REQUIRED | TRANSACTION_GENERIC_READ | \
++                                         TRANSACTION_GENERIC_WRITE | TRANSACTION_GENERIC_EXECUTE)
++
++#define TRANSACTION_DO_NOT_PROMOTE          0x00000001
++#define MAX_TRANSACTION_DESCRIPTION_LENGTH  64
++
++typedef enum _TRANSACTION_OUTCOME
++{
++    TransactionOutcomeUndetermined = 1,
++    TransactionOutcomeCommitted,
++    TransactionOutcomeAborted
++} TRANSACTION_OUTCOME;
++
++typedef enum _TRANSACTION_STATE
++{
++    TransactionStateNormal = 1,
++    TransactionStateIndoubt,
++    TransactionStateCommittedNotify
++} TRANSACTION_STATE;
++
++typedef enum _TRANSACTION_INFORMATION_CLASS
++{
++    TransactionBasicInformation,
++    TransactionPropertiesInformation,
++    TransactionEnlistmentInformation,
++    TransactionSuperiorEnlistmentInformation
++} TRANSACTION_INFORMATION_CLASS;
++
++typedef struct _TRANSACTION_BASIC_INFORMATION
++{
++    GUID  TransactionId;
++    DWORD State;
++    DWORD Outcome;
++} TRANSACTION_BASIC_INFORMATION, *PTRANSACTION_BASIC_INFORMATION;
++
++typedef struct _TRANSACTION_PROPERTIES_INFORMATION
++{
++    DWORD         IsolationLevel;
++    DWORD         IsolationFlags;
++    LARGE_INTEGER Timeout;
++    DWORD         Outcome;
++    DWORD         DescriptionLength;
++    WCHAR         Description[1];
++} TRANSACTION_PROPERTIES_INFORMATION, *PTRANSACTION_PROPERTIES_INFORMATION;
++
+ #define JOB_OBJECT_ASSIGN_PROCESS           0x0001
+ #define JOB_OBJECT_SET_ATTRIBUTES           0x0002
+ #define JOB_OBJECT_QUERY                    0x0004
+diff --git a/server/Makefile.in b/server/Makefile.in
+index 2fa1ac75..06cda777 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -46,6 +46,7 @@ SOURCES = \
+ 	timer.c \
+ 	token.c \
+ 	trace.c \
++	transaction.c \
+ 	unicode.c \
+ 	user.c \
+ 	wfp.c \
+diff --git a/server/directory.c b/server/directory.c
+index 166027ac..67e6c093 100644
+--- a/server/directory.c
++++ b/server/directory.c
+@@ -167,6 +167,7 @@ static struct type_descr *types[] =
+     &completion_reserve_type,
+     &wait_packet_type,
+     &alpc_port_type,
++    &transaction_type,
+ };
+ 
+ static void object_type_dump( struct object *obj, int verbose )
+diff --git a/server/hive.c b/server/hive.c
+index fda2dacc..265c45e5 100644
+--- a/server/hive.c
++++ b/server/hive.c
+@@ -595,7 +595,7 @@ void record_change( struct key *key, enum registry_change change, const struct u
+     struct hive *hive;
+     char *ptr;
+ 
+-    if (recording_disabled || (key->shm->flags & KEY_VOLATILE)) return;
++    if (recording_disabled || (key->shm->flags & KEY_VOLATILE) || is_private_key( key )) return;
+ 
+     while (hive_key && !hive_key->hive)
+     {
+@@ -655,6 +655,26 @@ void record_change( struct key *key, enum registry_change change, const struct u
+     unwritten_changes = 1;
+ }
+ 
++/* after a crash, either all or none of the following changes to a file are there */
++void begin_hive_changes( struct hive *hive )
++{
++    if (!hive || hive->grouped) return;
++    hive->grouped = 1;
++    record_change( hive->key, CHANGE_BEGIN, NULL, 0, NULL, 0 );
++}
++
++void end_hive_changes(void)
++{
++    struct hive *hive;
++
++    LIST_FOR_EACH_ENTRY( hive, &hives, struct hive, entry )
++    {
++        if (!hive->grouped) continue;
++        record_change( hive->key, CHANGE_END, NULL, 0, NULL, 0 );
++        hive->grouped = 0;
++    }
++}
++
+ /* get the next valid record */
+ static const struct journal_record *get_record( const char *data, size_t size, size_t pos )
+ {
+@@ -1113,7 +1133,9 @@ static void start_hive_save( struct hive *hive )
+ static unsigned int count_handles( struct key *key, unsigned int limit )
+ {
+     unsigned int i, count = key->obj.handle_count;
++    const struct key_view *view;
+ 
++    for (view = key->view; view; view = view->next) count += view->key->obj.handle_count;
+     for (i = 0; count < limit && i < key->shm->subkey_count; i++)
+     {
+         if (key->subkeys[i]->hive) return limit;
+@@ -1318,6 +1340,20 @@ static struct hive *get_nth_hive( struct key *key, unsigned int index )
+     return get_key_hive( key );
+ }
+ 
++/* files are only for keys outside of a transaction */
++static struct key *get_file_hkey_obj( obj_handle_t hkey )
++{
++    struct key *key = get_hkey_obj( hkey, 0 );
++
++    if (key && is_private_key( key ))
++    {
++        set_error( STATUS_OPERATION_NOT_SUPPORTED_IN_TRANSACTION );
++        release_object( key );
++        key = NULL;
++    }
++    return key;
++}
++
+ /* write changes; the client gets the files that it has to wait for */
+ DECL_HANDLER(flush_key)
+ {
+@@ -1404,7 +1440,7 @@ DECL_HANDLER(load_registry)
+     if (!key)
+     {
+         if (req->flags & REG_APP_HIVE) allow_app_hives( 1 );
+-        if (!objattr->rootdir || (parent = get_hkey_obj( objattr->rootdir, 0 )))
++        if (!objattr->rootdir || (parent = get_file_hkey_obj( objattr->rootdir )))
+         {
+             recording_disabled++;
+             key = create_key( parent, &name, 0, KEY_WOW64_64KEY, OBJ_CASE_INSENSITIVE, sd );
+@@ -1457,7 +1493,7 @@ DECL_HANDLER(unload_registry)
+         return;
+     }
+ 
+-    if (req->parent && !(parent = get_hkey_obj( req->parent, 0 ))) return;
++    if (req->parent && !(parent = get_file_hkey_obj( req->parent ))) return;
+     if (req->event && !(event = get_event_obj( current->process, req->event, EVENT_MODIFY_STATE ))) goto done;
+ 
+     if ((key = open_key( parent, &name, KEY_WOW64_64KEY, req->attributes )))
+@@ -1499,7 +1535,7 @@ DECL_HANDLER(save_registry)
+         set_error( STATUS_PRIVILEGE_NOT_HELD );
+         return;
+     }
+-    if (!(key = get_hkey_obj( req->hkey, 0 ))) return;
++    if (!(key = get_file_hkey_obj( req->hkey ))) return;
+ 
+     name = get_key_name( key );
+     if ((data = get_hive_image( key, req->format == REG_STANDARD_FORMAT ? 3 : 5, 1, &name, &size )))
+@@ -1531,7 +1567,7 @@ DECL_HANDLER(restore_registry)
+         set_error( STATUS_PRIVILEGE_NOT_HELD );
+         return;
+     }
+-    if (!(key = get_hkey_obj( req->hkey, 0 ))) return;
++    if (!(key = get_file_hkey_obj( req->hkey ))) return;
+ 
+     if (req->flags & REG_REFRESH_HIVE)  /* go back to what's in the file */
+     {
+@@ -1611,7 +1647,7 @@ DECL_HANDLER(replace_registry)
+         set_error( STATUS_PRIVILEGE_NOT_HELD );
+         return;
+     }
+-    if (!(key = get_hkey_obj( req->hkey, 0 ))) return;
++    if (!(key = get_file_hkey_obj( req->hkey ))) return;
+     /* what programs regard as hives of the system are parts of larger files here */
+     if (!(hive = get_key_hive( key )) || !hive->path)
+     {
+diff --git a/server/object.h b/server/object.h
+index 9ce10f9a..0d1ebae7 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -387,6 +387,7 @@ extern struct type_descr completion_type;
+ extern struct type_descr file_type;
+ extern struct type_descr mapping_type;
+ extern struct type_descr key_type;
++extern struct type_descr transaction_type;
+ extern struct type_descr apc_reserve_type;
+ extern struct type_descr completion_reserve_type;
+ extern struct type_descr wait_packet_type;
+diff --git a/server/protocol.def b/server/protocol.def
+index 0fbd83bc..4e4f65db 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -2457,6 +2457,7 @@ struct process_info
+ @REQ(create_key)
+     unsigned int access;       /* desired access rights */
+     unsigned int options;      /* creation options */
++    obj_handle_t transaction;  /* handle to a transaction, or to a key that belongs to one */
+     VARARG(objattr,object_attributes); /* object attributes */
+     VARARG(class,unicode_str);         /* class name */
+ @REPLY
+@@ -2470,6 +2471,7 @@ struct process_info
+     obj_handle_t parent;       /* handle to the parent key */
+     unsigned int access;       /* desired access rights */
+     unsigned int attributes;   /* object attributes */
++    obj_handle_t transaction;  /* handle to a transaction, or to a key that belongs to one */
+     VARARG(name,unicode_str);  /* key name */
+ @REPLY
+     obj_handle_t hkey;         /* handle to the open key */
+@@ -2478,6 +2480,48 @@ struct process_info
+ @END
+ 
+ 
++/* Create a transaction */
++@REQ(create_transaction)
++    unsigned int access;       /* desired access rights */
++    timeout_t    timeout;      /* time until it's rolled back (negative), or 0 */
++    VARARG(objattr,object_attributes); /* object attributes */
++    VARARG(description,unicode_str);   /* description */
++@REPLY
++    obj_handle_t handle;       /* handle to the transaction */
++@END
++
++
++/* Open a transaction */
++@REQ(open_transaction)
++    unsigned int access;       /* desired access rights */
++    unsigned int attributes;   /* object attributes */
++    obj_handle_t rootdir;      /* root directory */
++    VARARG(name,unicode_str);  /* object name */
++@REPLY
++    obj_handle_t handle;       /* handle to the transaction */
++@END
++
++
++/* Commit a transaction or roll it back */
++@REQ(end_transaction)
++    obj_handle_t handle;       /* handle to the transaction */
++    int          commit;       /* commit it? */
++@END
++
++
++/* Get information about a transaction */
++@REQ(get_transaction_info)
++    obj_handle_t handle;       /* handle to the transaction */
++@REPLY
++    timeout_t    timeout;      /* time until it's rolled back, as it was given */
++    unsigned __int64 id_low;   /* its GUID */
++    unsigned __int64 id_high;
++    unsigned int outcome;      /* TransactionOutcome* */
++    data_size_t  total;        /* length of the description */
++    VARARG(description,unicode_str); /* description */
++@END
++
++
+ /* Get the memory that contains the registry */
+ @REQ(get_registry_shm)
+ @REPLY
+diff --git a/server/registry.c b/server/registry.c
+index 5b87ad76..f6a22e2e 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -126,6 +126,12 @@ static struct
+     timeout_t    modif;
+ } new_key;
+ 
++/* the transaction that a key is being opened or created for */
++static struct transaction *current_transaction;
++/* the transaction whose changes are being made */
++static struct transaction *committing;
++static unsigned int commit_error;
++
+ static const timeout_t ticks_1601_to_1970 = (timeout_t)86400 * (369 * 365 + 89) * TICKS_PER_SEC;
+ static enum prefix_type prefix_type;
+ 
+@@ -134,6 +140,7 @@ static const WCHAR symlink_value[] = {'S','y','m','b','o','l','i','c','L','i','n
+ static const struct unicode_str symlink_str = { symlink_value, sizeof(symlink_value) };
+ 
+ static struct registry_value_shm *find_value( const struct key *key, const struct unicode_str *name, unsigned int *index );
++static void remove_value( struct key *key, unsigned int index );
+ 
+ unsigned int supported_machines_count = 0;
+ unsigned short supported_machines[8];
+@@ -370,7 +377,7 @@ static void dump_path( const struct key *key, const struct key *base, FILE *f )
+         dump_path( get_parent( key ), base, f );
+         fprintf( f, "\\\\" );
+     }
+-    dump_strW( key->obj.name->name, key->obj.name->len, f, "[]" );
++    dump_strW( shm_ptr( key->shm->name ), key->shm->name_len, f, "[]" );
+ }
+ 
+ /* dump a value to a text file */
+@@ -727,6 +734,8 @@ static struct security_descriptor *key_get_sd( struct object *obj )
+ {
+     static struct security_descriptor *key_default_sd;
+ 
++    if (obj && is_private_key( (struct key *)obj ) && !((struct key *)obj)->view->changed)
++        obj = &((struct key *)obj)->view->real->obj;
+     if (obj && obj->sd) return obj->sd;
+ 
+     if (!key_default_sd)
+@@ -776,9 +785,89 @@ static WCHAR *key_get_full_name( struct object *obj, data_size_t max, data_size_
+         set_error( STATUS_KEY_DELETED );
+         return NULL;
+     }
++    if (is_private_key( key ))
++    {
++        struct unicode_str name = get_key_name( key );
++        WCHAR *path, *ret;
++        data_size_t len;
++
++        if (key->view->real) return key_get_full_name( &key->view->real->obj, max, ret_len );
++        /* the transaction has created it, so it has a parent */
++        if (!(path = key_get_full_name( &get_parent( key )->obj, ~0u, &len ))) return NULL;
++        *ret_len = len + sizeof(WCHAR) + name.len;
++        if (!(ret = realloc( path, *ret_len )))
++        {
++            set_error( STATUS_NO_MEMORY );
++            free( path );
++            return NULL;
++        }
++        ret[len / sizeof(WCHAR)] = '\\';
++        memcpy( ret + len / sizeof(WCHAR) + 1, name.str, name.len );
++        if (*ret_len > max) set_error( STATUS_INFO_LENGTH_MISMATCH );
++        return ret;
++    }
+     return default_get_full_name( obj, max, ret_len );
+ }
+ 
++/* find the view of a transaction on a key; this can be the key itself */
++static struct key *find_view( struct key *key, const struct transaction *transaction )
++{
++    struct key_view *view;
++
++    if (!transaction || is_private_key( key )) return key;
++    for (view = key->view; view; view = view->next) if (view->transaction == transaction) return view->key;
++    return key;
++}
++
++static inline struct key *current_view( struct key *key )
++{
++    return find_view( key, current_transaction );
++}
++
++/* get the key that has the contents of a view, or the key itself */
++static inline struct key *get_contents( struct key *key )
++{
++    return is_private_key( key ) && !key->view->changed ? key->view->real : key;
++}
++
++static int is_active_view( const struct key_view *view )
++{
++    return view->transaction != committing && is_transaction_active( view->transaction );
++}
++
++static struct key_view *add_view( struct key *key, struct key *real, struct transaction *transaction )
++{
++    struct key_view *view;
++
++    if (!(view = mem_alloc( sizeof(*view) ))) return NULL;
++    memset( view, 0, sizeof(*view) );
++    view->key         = key;
++    view->transaction = (struct transaction *)grab_object( transaction );
++    if (real)
++    {
++        view->real = (struct key *)grab_object( real );
++        view->next = real->view;
++        real->view = view;
++    }
++    else view->changed = 1;
++    key->view = view;
++    return view;
++}
++
++static void remove_view( struct key *key )
++{
++    struct key_view **ptr, *view = key->view;
++
++    if (view->real)
++    {
++        for (ptr = &view->real->view; *ptr != view; ptr = &(*ptr)->next) assert( *ptr );
++        *ptr = view->next;
++        release_object( view->real );
++    }
++    release_object( view->transaction );
++    free( view );
++}
++
+ static struct object *key_lookup_name( struct object *obj, struct unicode_str *name,
+                                        unsigned int attr, struct object *root )
+ {
+@@ -791,6 +880,8 @@ static struct object *key_lookup_name( struct object *obj, struct unicode_str *n
+ 
+     if (!name) return NULL;  /* open the key itself */
+ 
++    key = get_contents( current_view( key ));
++
+     if (key->shm->flags & KEY_DELETED)
+     {
+         set_error( STATUS_KEY_DELETED );
+@@ -860,8 +951,8 @@ static struct object *key_lookup_name( struct object *obj, struct unicode_str *n
+         if ((key->shm->flags & KEY_WOWREFLECT) && (attr & OBJ_KEY_WOW64))
+         {
+             /* try in the 64-bit parent */
+-            key = get_parent( key );
+-            if (!(found = find_subkey( key, &tmp, &index ))) return grab_object( key );
++            key = current_view( get_parent( key ));
++            if (!(found = find_subkey( get_contents( key ), &tmp, &index ))) return grab_object( key );
+         }
+     }
+ 
+@@ -878,21 +969,201 @@ static struct object *key_lookup_name( struct object *obj, struct unicode_str *n
+     {
+         name->str += next / sizeof(WCHAR);
+         name->len -= next;
+-        if ((attr & OBJ_KEY_WOW64) && found->wow6432node && !is_wow6432node( name->str, name->len ))
+-            found = found->wow6432node;
++        key = get_contents( current_view( found ));
++        if ((attr & OBJ_KEY_WOW64) && key->wow6432node && !is_wow6432node( name->str, name->len ))
++            found = key->wow6432node;
+     }
+     else
+     {
+         name->str = NULL;
+         name->len = 0;
+     }
+-    return grab_object( found );
++    return grab_object( current_view( found ));
++}
++
++/* get the view of a transaction on a key and create it if necessary */
++static struct key *get_view( struct key *key, struct transaction *transaction )
++{
++    struct key *ret = find_view( key, transaction );
++    struct unicode_str name = get_key_name( key );
++
++    if (ret != key || is_private_key( key )) return (struct key *)grab_object( ret );
++
++    if (!(ret = alloc_object( &key_ops ))) return NULL;
++    if (!init_key_shm( ret, name.str, name.len ) || !add_view( ret, key, transaction ))
++    {
++        release_object( ret );
++        return NULL;
++    }
++    ret->shm->flags = key->shm->flags;
++    ret->shm->modif = key->shm->modif;
++    return ret;
++}
++
++/* add a view on a subkey to that on its parent */
++static int link_view( struct key *parent, struct key *key )
++{
++    struct unicode_str str = get_key_name( key );
++    struct object_name *name;
++    unsigned int index;
++
++    if (!(name = mem_alloc( offsetof( struct object_name, name[str.len / sizeof(WCHAR)] )))) return 0;
++    find_subkey( parent, &str, &index );
++    if (!insert_subkey( parent, key, index ))
++    {
++        free( name );
++        return 0;
++    }
++    name->obj    = &key->obj;
++    name->len    = str.len;
++    name->parent = &parent->obj;
++    memcpy( name->name, str.str, str.len );
++    key->obj.name    = name;
++    key->shm->parent = shm_offset( parent->shm );
++    if (key->view->real == parent->view->real->wow6432node) set_wow6432node( parent, key );
++    grab_object( key );
++    return 1;
++}
++
++static struct security_descriptor *copy_key_sd( const struct key *key )
++{
++    return key->obj.sd ? memdup( key->obj.sd, get_sd_len( key->obj.sd )) : NULL;
++}
++
++/* give a transaction its own copy of what's in a key */
++static int change_view( struct key *key )
++{
++    struct key *subkey, *real = key->view->real;
++    struct key_view *view = key->view, *other;
++    unsigned int i;
++
++    if (view->changed) return 1;
++
++    for (other = real->view; other; other = other->next)
++    {
++        if (!is_active_view( other ) || !(other->key->shm->flags & KEY_DELETED)) continue;
++        set_error( STATUS_TRANSACTIONAL_CONFLICT );
++        return 0;
++    }
++
++    for (i = 0; i < real->shm->value_count; i++)
++    {
++        const struct registry_value_shm *value = get_key_value( real, i );
++        struct unicode_str name = get_value_name( value );
++
++        if (!load_hive_value( key, &name, value->type, shm_ptr( value->data ), value->len )) goto failed;
++    }
++    for (i = 0; i < real->shm->subkey_count; i++)
++    {
++        if (!(subkey = get_view( real->subkeys[i], view->transaction ))) goto failed;
++        if (!link_view( key, subkey ))
++        {
++            release_object( subkey );
++            goto failed;
++        }
++        release_object( subkey );
++    }
++    if (real->obj.sd && !(key->obj.sd = copy_key_sd( real ))) goto failed;
++    if (real->shm->class_len) set_key_class( key, shm_ptr( real->shm->class ), real->shm->class_len );
++    key->shm->user_flags = real->shm->user_flags;
++    key->shm->modif      = real->shm->modif;
++
++    view->changed = 1;
++    list_add_tail( &view->transaction->views, &view->entry );
++    grab_object( key );  /* until the end of the transaction */
++    return 1;
++
++failed:
++    while (key->shm->subkey_count) unlink_named_object( &key->subkeys[key->shm->subkey_count - 1]->obj );
++    while (key->shm->value_count) remove_value( key, key->shm->value_count - 1 );
++    return 0;
++}
++
++/* a transaction is going to change more than the list of subkeys */
++static int modify_view( struct key *key )
++{
++    struct key_view *other, *view = key->view;
++
++    if (view->real)
++    {
++        for (other = view->real->view; other; other = other->next)
++        {
++            if (other == view || !other->modified || !is_active_view( other )) continue;
++            set_error( STATUS_TRANSACTIONAL_CONFLICT );
++            return 0;
++        }
++    }
++    if (!change_view( key )) return 0;
++    view->modified = 1;
++    return 1;
++}
++
++/* get a key as a transaction sees it, in order to change its list of subkeys */
++static struct key *get_changed_view( struct key *key, struct transaction *transaction )
++{
++    if (!(key = get_view( key, transaction ))) return NULL;
++    if (change_view( key )) return key;
++    release_object( key );
++    return NULL;
++}
++
++/* is the transaction that a handle belongs to still there? */
++static int check_view( struct key *key )
++{
++    if (!is_private_key( key )) return 1;
++    if (!is_transaction_active( key->view->transaction ))
++    {
++        set_error( STATUS_TRANSACTION_NOT_ACTIVE );
++        return 0;
++    }
++    if (get_contents( key )->shm->flags & KEY_DELETED)
++    {
++        set_error( STATUS_KEY_DELETED );
++        return 0;
++    }
++    return 1;
++}
++
++/* prepare a key for changes of anything but its subkeys */
++static int can_change_key( struct key *key )
++{
++    return !is_private_key( key ) || (check_view( key ) && modify_view( key ));
++}
++
++/* delete a key in a transaction */
++static int delete_view( struct key *key )
++{
++    struct key_view *other, *view = key->view;
++    struct key *parent;
++
++    if (view->real)
++    {
++        if (view->real->hive)
++        {
++            set_error( STATUS_CANNOT_DELETE );
++            return 0;
++        }
++        for (other = view->real->view; other; other = other->next)
++        {
++            if (other == view || !other->changed || !is_active_view( other )) continue;
++            set_error( STATUS_TRANSACTIONAL_CONFLICT );
++            return 0;
++        }
++    }
++    if (!modify_view( key )) return 0;
++    if (!key->obj.name && (parent = get_parent( key )))
++    {
++        if (!(parent = get_changed_view( parent, view->transaction ))) return 0;
++        release_object( parent );
++    }
++    return delete_key( key, 0 );
+ }
+ 
+ static int key_link_name( struct object *obj, struct object_name *name, struct object *parent )
+ {
+     struct key *key = (struct key *)obj;
+     struct key *parent_key = (struct key *)parent;
++    struct key_view *view;
+     struct unicode_str tmp;
+     unsigned int index;
+ 
+@@ -910,15 +1181,33 @@ static int key_link_name( struct object *obj, struct object_name *name, struct o
+         return 0;
+     }
+ 
+-    if (!init_key_shm( key, name->name, name->len )) return 0;
+-    key->shm->parent = shm_offset( parent_key->shm );
+     tmp.str = name->name;
+     tmp.len = name->len;
++
++    if (current_transaction)
++    {
++        if (!(parent_key = get_changed_view( parent_key, current_transaction ))) return 0;
++        release_object( parent_key );  /* the transaction has another reference */
++        for (view = parent_key->view->real ? parent_key->view->real->view : NULL; view; view = view->next)
++        {
++            struct key *other;
++
++            if (view->key == parent_key || !view->changed || !is_active_view( view )) continue;
++            if (!(other = find_subkey( view->key, &tmp, &index )) || other->view->real) continue;
++            set_error( STATUS_TRANSACTIONAL_CONFLICT );
++            return 0;
++        }
++        if (!add_view( key, NULL, current_transaction )) return 0;
++        parent = &parent_key->obj;
++    }
++
++    if (!init_key_shm( key, name->name, name->len )) return 0;
++    key->shm->parent = shm_offset( parent_key->shm );
+     find_subkey( parent_key, &tmp, &index );
+     if (!insert_subkey( parent_key, key, index )) return 0;
+     grab_object( key );
+     if (!(parent_key->shm->flags & KEY_WOWSHARE) && is_wow6432node( name->name, name->len ) &&
+-        !is_wow6432node( parent_key->obj.name->name, parent_key->obj.name->len ))
++        !is_wow6432node( shm_ptr( parent_key->shm->name ), parent_key->shm->name_len ))
+         set_wow6432node( parent_key, key );
+     name->parent = parent;
+     return 1;
+@@ -960,9 +1249,10 @@ static void key_unlink_name( struct object *obj, struct object_name *name )
+ static int key_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
+ {
+     struct key * key = (struct key *) obj;
+-    struct notify *notify = find_notify( key, process, handle );
++    struct key *real = get_real_key( key );
++    struct notify *notify = real ? find_notify( real, process, handle ) : NULL;
+     if (notify) do_notification( notify, 1 );
+-    check_hive_handles( key );
++    if (real) check_hive_handles( real );
+     return 1;  /* ok to close */
+ }
+ 
+@@ -973,6 +1263,7 @@ static void key_destroy( struct object *obj )
+     struct key *key = (struct key *)obj;
+     assert( obj->ops == &key_ops );
+ 
++    if (is_private_key( key )) remove_view( key );
+     if (!key->shm) return;  /* it could not be created */
+ 
+     registry_write_begin();
+@@ -1044,12 +1335,104 @@ static void set_key_user_flags( struct key *key, unsigned int flags )
+ static void touch_key( struct key *key, unsigned int change )
+ {
+     set_key_time( key, current_time );
++    if (is_private_key( key )) return;
+ 
+     /* do notifications */
+     check_notify( key, change, 1 );
+     for (key = get_parent( key ); key; key = get_parent( key )) check_notify( key, change, 0 );
+ }
+ 
++/*
++ * Changes outside of a transaction, or by the commit of another one: what a transaction sees but hasn't changed
++ * follows the real key; if both have changed the same, the transaction is rolled back.
++ */
++
++/* a key is going to be changed in a way that transactions can't follow */
++static void end_views( struct key *key )
++{
++    struct key_view *view = key->view;
++
++    while (view)
++    {
++        if (view->changed && is_active_view( view ))
++        {
++            end_transaction( view->transaction, TransactionOutcomeAborted );
++            view = key->view;  /* the list may have changed */
++        }
++        else view = view->next;
++    }
++}
++
++/* do the same with the views on a key as with the key itself */
++static void update_views( struct key *key, enum registry_change change, const struct unicode_str *name,
++                          unsigned int type, const void *data, data_size_t len )
++{
++    struct key_view *view;
++    struct key *subkey, *real;
++    unsigned int index, error = get_error();
++    int ok;
++
++    if (is_private_key( key )) return;
++again:
++    for (view = key->view; view; view = view->next)
++    {
++        if (!view->changed || !is_active_view( view )) continue;
++        ok = !view->modified;
++        switch (change)
++        {
++        case CHANGE_SET_VALUE:
++            ok = ok && load_hive_value( view->key, name, type, data, len );
++            break;
++        case CHANGE_DELETE_VALUE:
++            if (ok && find_value( view->key, name, &index )) remove_value( view->key, index );
++            break;
++        case CHANGE_SET_SECURITY:
++            if (!ok) break;
++            free( view->key->obj.sd );
++            view->key->obj.sd = NULL;
++            ok = !key->obj.sd || (view->key->obj.sd = copy_key_sd( key ));
++            break;
++        case CHANGE_SET_FLAGS:
++            if (ok) set_key_user_flags( view->key, type );
++            break;
++        case CHANGE_CREATE_KEY:
++            real = find_subkey( key, name, &index );
++            ok = !(view->key->shm->flags & KEY_DELETED) && !find_subkey( view->key, name, &index ) &&
++                 (subkey = get_view( real, view->transaction ));
++            if (!ok) break;
++            ok = link_view( view->key, subkey );
++            release_object( subkey );
++            break;
++        case CHANGE_DELETE_KEY:  /* before the key is deleted, and end_views() has been called for it */
++            real = find_subkey( key, name, &index );
++            subkey = find_view( real, view->transaction );
++            ok = 1;
++            if (subkey == real || !subkey->obj.name) break;
++            set_key_flags( subkey, KEY_DELETED );
++            unlink_named_object( &subkey->obj );
++            break;
++        default:
++            break;
++        }
++        if (ok) continue;
++        end_transaction( view->transaction, TransactionOutcomeAborted );
++        set_error( error );
++        goto again;
++    }
++}
++
++/* the transaction is over, its handles are of no use any more */
++void end_key_views( struct transaction *transaction )
++{
++    struct list *ptr;
++
++    while ((ptr = list_head( &transaction->views )))
++    {
++        list_remove( ptr );
++        release_object( LIST_ENTRY( ptr, struct key_view, entry )->key );
++    }
++}
++
+ static int key_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info )
+ {
+     struct key *key = (struct key *)obj;
+@@ -1059,19 +1442,31 @@ static int key_set_sd( struct object *obj, const struct security_descriptor *sd,
+         set_error( STATUS_KEY_DELETED );
+         return 0;
+     }
++    if (!can_change_key( key )) return 0;
+     if (!default_set_sd( obj, sd, set_info )) return 0;
++    update_views( key, CHANGE_SET_SECURITY, NULL, 0, NULL, 0 );
+     touch_key( key, REG_NOTIFY_CHANGE_SECURITY );
+     record_change( key, CHANGE_SET_SECURITY, NULL, 0, obj->sd, get_sd_len( obj->sd ));
+     return 1;
+ }
+ 
++/* change the flags that programs have set for a key */
++static void change_user_flags( struct key *key, unsigned int flags )
++{
++    set_key_user_flags( key, flags );
++    update_views( key, CHANGE_SET_FLAGS, NULL, flags, NULL, 0 );
++    touch_key( key, REG_NOTIFY_CHANGE_ATTRIBUTES );
++    record_change( key, CHANGE_SET_FLAGS, NULL, flags, NULL, 0 );
++}
++
+ /* get the wow6432node key if any, grabbing it and releasing the original key */
+ static struct key *grab_wow6432node( struct key *key )
+ {
+-    struct key *ret = key->wow6432node;
++    struct key *ret = get_contents( key )->wow6432node;
+ 
+     if (!ret) return key;
+     if (ret->shm->flags & KEY_WOWREFLECT) return key;
++    ret = current_view( ret );
+     grab_object( ret );
+     release_object( key );
+     return ret;
+@@ -1087,6 +1482,9 @@ static struct key *get_wow6432node( struct key *key )
+     if (!key)
+         return NULL;
+ 
++    if (key->wow6432node)
++        return key->wow6432node;
++    if (!key->obj.name) key = key->view->real;  /* a view whose parent is the same as for others */
+     if (key->wow6432node)
+         return key->wow6432node;
+ 
+@@ -1097,9 +1495,8 @@ static struct key *get_wow6432node( struct key *key )
+     if (!(ret = get_wow6432node( parent )))
+         return key;
+ 
+-    name.str = key->obj.name->name;
+-    name.len = key->obj.name->len;
+-    return find_subkey( ret, &name, &index );
++    name = get_key_name( key );
++    return find_subkey( get_contents( ret ), &name, &index );
+ }
+ 
+ /* open a subkey */
+@@ -1207,13 +1604,14 @@ struct key *create_key( struct key *parent, const struct unicode_str *name,
+     }
+     else
+     {
+-        int failed = current && !inherit_key_security( key, sd );
++        int failed = current && !committing && !inherit_key_security( key, sd );
+         unsigned int error = get_error();
+ 
+         if ((parent = get_parent( key )))
+         {
+             struct unicode_str str = get_key_name( key );
+ 
++            update_views( parent, CHANGE_CREATE_KEY, &str, 0, NULL, 0 );
+             touch_key( parent, REG_NOTIFY_CHANGE_NAME );
+             if (!(key->shm->flags & KEY_VOLATILE))
+                 record_change( parent, CHANGE_CREATE_KEY, &str, key->shm->flags & KEY_SYMLINK,
+@@ -1292,6 +1690,7 @@ static void update_lengths( struct key *key )
+ /* query information about a key or a subkey */
+ static void enum_key( struct key *key, int index, int info_class, struct enum_key_reply *reply )
+ {
++    struct transaction *transaction = is_private_key( key ) ? key->view->transaction : NULL;
+     data_size_t len, namelen, classlen;
+     const struct registry_key_shm *shm;
+     struct unicode_str name;
+@@ -1306,17 +1705,18 @@ static void enum_key( struct key *key, int index, int info_class, struct enum_ke
+ 
+     if (index != -1)  /* -1 means use the specified key directly */
+     {
++        key = get_contents( key );
+         if (index < 0 || index >= key->shm->subkey_count)
+         {
+             set_error( STATUS_NO_MORE_ENTRIES );
+             return;
+         }
+-        key = key->subkeys[index];
++        key = find_view( key->subkeys[index], transaction );
+     }
+ 
+     name = get_key_name( key );
+     namelen = name.len;
+-    shm = key->shm;
++    shm = get_contents( key )->shm;
+     classlen = shm->class_len;
+ 
+     switch(info_class)
+@@ -1338,7 +1738,7 @@ static void enum_key( struct key *key, int index, int info_class, struct enum_ke
+         break;
+     case KeyFullInformation:
+     case KeyCachedInformation:
+-        update_lengths( key );
++        update_lengths( get_contents( key ));
+         reply->max_subkey = shm->max_subkey;
+         reply->max_class  = shm->max_class;
+         reply->max_value  = shm->max_value;
+@@ -1409,6 +1809,8 @@ static void rename_key( struct key *key, const struct unicode_str *new_name )
+         return;
+     }
+ 
++    end_views( parent );
++    end_views( key );
+     if (!(new_name_ptr = mem_alloc( offsetof( struct object_name, name[new_name->len / sizeof(WCHAR)] ))))
+         return;
+     if (!(ptr = shm_memdup( new_name->str, new_name->len )))
+@@ -1481,6 +1883,12 @@ int delete_key( struct key *key, int recurse )
+     }
+ 
+     if (debug_level > 1) dump_operation( key, NULL, "Delete" );
++    if (!is_private_key( key ))
++    {
++        struct unicode_str name = get_key_name( key );
++        end_views( key );
++        update_views( parent, CHANGE_DELETE_KEY, &name, 0, NULL, 0 );
++    }
+     set_key_flags( key, KEY_DELETED );
+     grab_object( key );  /* the parent may have the last reference */
+     unlink_named_object( &key->obj );
+@@ -1663,6 +2071,7 @@ static void set_value( struct key *key, const struct unicode_str *name,
+     registry_write_end();
+     if (!value) return;
+ 
++    update_views( key, CHANGE_SET_VALUE, name, type, data, len );
+     touch_key( key, REG_NOTIFY_CHANGE_LAST_SET );
+     record_change( key, CHANGE_SET_VALUE, name, type, data, len );
+     if (debug_level > 1) dump_operation( key, value, "Set" );
+@@ -1766,10 +2175,146 @@ static void delete_value( struct key *key, const struct unicode_str *name )
+     }
+     if (debug_level > 1) dump_operation( key, value, "Delete" );
+     remove_value( key, index );
++    update_views( key, CHANGE_DELETE_VALUE, name, 0, NULL, 0 );
+     touch_key( key, REG_NOTIFY_CHANGE_LAST_SET );
+     record_change( key, CHANGE_DELETE_VALUE, name, 0, NULL, 0 );
+ }
+ 
++/* keep the first error of a commit, whose operations would hide it */
++static void check_commit_error(void)
++{
++    if (!commit_error) commit_error = get_error();
++    clear_error();
++}
++
++/* give a key the values, flags and security that it has in a transaction */
++static void commit_key_contents( struct key *real, struct key *key )
++{
++    const struct registry_value_shm *value, *old;
++    struct unicode_str name, old_name;
++    unsigned int i, index;
++    WCHAR *buffer;
++
++    /* New values go to the end, so what comes before one that is already at its place has to go. */
++    for (i = 0; i < real->shm->value_count; )
++    {
++        name = get_value_name( get_key_value( real, i ));
++        if (i < key->shm->value_count)
++        {
++            old_name = get_value_name( get_key_value( key, i ));
++            if (name.len == old_name.len && !memcmp( name.str, old_name.str, name.len ))
++            {
++                i++;
++                continue;
++            }
++        }
++        if (!(buffer = memdup( name.str, name.len ))) break;
++        name.str = buffer;
++        delete_value( real, &name );
++        check_commit_error();
++        free( buffer );
++    }
++    for (i = 0; i < key->shm->value_count; i++)
++    {
++        value = get_key_value( key, i );
++        name = get_value_name( value );
++        if ((old = find_value( real, &name, &index )) && old->type == value->type && old->len == value->len &&
++            !memcmp( shm_ptr( old->data ), shm_ptr( value->data ), value->len )) continue;
++        set_value( real, &name, value->type, shm_ptr( value->data ), value->len );
++        check_commit_error();
++    }
++    if (get_sd_len( key->obj.sd ) != get_sd_len( real->obj.sd ) ||
++        memcmp( key->obj.sd, real->obj.sd, get_sd_len( key->obj.sd )))
++    {
++        free( real->obj.sd );
++        real->obj.sd = copy_key_sd( key );
++        update_views( real, CHANGE_SET_SECURITY, NULL, 0, NULL, 0 );
++        touch_key( real, REG_NOTIFY_CHANGE_SECURITY );
++        record_change( real, CHANGE_SET_SECURITY, NULL, 0, real->obj.sd, get_sd_len( real->obj.sd ));
++    }
++    if (key->shm->user_flags != real->shm->user_flags) change_user_flags( real, key->shm->user_flags );
++    if (key->view->time_set)
++    {
++        set_key_time( real, key->shm->modif );
++        record_change( real, CHANGE_SET_TIME, NULL, 0, NULL, 0 );
++    }
++}
++
++/* create a key that a transaction has created, with everything in it */
++static void commit_new_key( struct key *parent, struct key *key )
++{
++    struct unicode_str name = get_key_name( key );
++    unsigned int i, options = 0;
++    struct key *real;
++
++    if (key->shm->flags & KEY_SYMLINK) options |= REG_OPTION_CREATE_LINK;
++    if (key->shm->flags & KEY_VOLATILE) options |= REG_OPTION_VOLATILE;
++    real = create_key( parent, &name, options, KEY_WOW64_64KEY, OBJ_CASE_INSENSITIVE, key->obj.sd );
++    check_commit_error();
++    if (!real) return;
++    if (key->shm->class_len)
++    {
++        set_key_class( real, shm_ptr( key->shm->class ), key->shm->class_len );
++        record_change( real, CHANGE_SET_CLASS, NULL, 0, shm_ptr( key->shm->class ), key->shm->class_len );
++    }
++    commit_key_contents( real, key );
++    for (i = 0; i < key->shm->subkey_count; i++) commit_new_key( real, key->subkeys[i] );
++    release_object( real );
++}
++
++/* do what a transaction has done with a key */
++static void commit_view( struct key_view *view )
++{
++    struct key *key = view->key, *real = view->real, *subkey;
++    unsigned int i;
++
++    if (key->shm->flags & KEY_DELETED) return;  /* that's done with its parent */
++
++    for (i = real->shm->subkey_count; i > 0; i--)
++    {
++        subkey = find_view( real->subkeys[i - 1], view->transaction );
++        if (is_private_key( subkey ) && (subkey->shm->flags & KEY_DELETED)) delete_key( real->subkeys[i - 1], 1 );
++        check_commit_error();
++    }
++    for (i = 0; i < key->shm->subkey_count; i++)
++        if (!key->subkeys[i]->view->real) commit_new_key( real, key->subkeys[i] );
++    if (view->modified) commit_key_contents( real, key );
++}
++
++/* make the changes of a transaction visible to everybody; sets the error if something could not be done */
++void commit_key_views( struct transaction *transaction )
++{
++    struct key_view *view;
++
++    commit_error = 0;
++    committing = transaction;
++    registry_write_begin();
++    LIST_FOR_EACH_ENTRY( view, &transaction->views, struct key_view, entry )
++        begin_hive_changes( get_key_hive( view->real ));
++    LIST_FOR_EACH_ENTRY( view, &transaction->views, struct key_view, entry ) commit_view( view );
++    end_hive_changes();
++    registry_write_end();
++    committing = NULL;
++    set_error( commit_error );
++}
++
++/* get the transaction for a handle to it, or for one to a key that was opened in it */
++struct transaction *get_key_transaction( struct process *process, obj_handle_t handle )
++{
++    struct transaction *transaction = NULL;
++    struct object *obj;
++
++    if (!(obj = get_handle_obj( process, handle, 0, NULL ))) return NULL;
++    if (obj->ops == &key_ops && is_private_key( (struct key *)obj ))
++        transaction = (struct transaction *)grab_object( ((struct key *)obj)->view->transaction );
++    release_object( obj );
++    if (!transaction && !(transaction = get_transaction_obj( process, handle, 0 ))) return NULL;
++    if (is_transaction_active( transaction )) return transaction;
++    set_error( STATUS_TRANSACTION_NOT_ACTIVE );
++    release_object( transaction );
++    return NULL;
++}
++
+ /* get the registry key corresponding to an hkey handle */
+ struct key *get_hkey_obj( obj_handle_t hkey, unsigned int access )
+ {
+@@ -1781,6 +2326,11 @@ struct key *get_hkey_obj( obj_handle_t hkey, unsigned int access )
+         release_object( key );
+         key = NULL;
+     }
++    if (key && !check_view( key ))
++    {
++        release_object( key );
++        key = NULL;
++    }
+     return key;
+ }
+ 
+@@ -2342,6 +2892,7 @@ int load_hive_value( struct key *key, const struct unicode_str *name, unsigned i
+ /* delete everything in a key */
+ void clear_key( struct key *key )
+ {
++    end_views( key );
+     while (key->shm->subkey_count)
+         if (!delete_key( key->subkeys[key->shm->subkey_count - 1], 1 )) break;
+ 
+@@ -2619,6 +3170,12 @@ void save_registry_text( struct key *key, FILE *f, unsigned __int64 journal )
+ }
+ 
+ /* the access rights that a client may rely on */
++/* where a client can read a key; it has to ask for what only a transaction sees */
++static unsigned int get_client_offset( struct key *key )
++{
++    return is_private_key( key ) ? REGISTRY_SHM_NO_KEY : shm_offset( key->shm );
++}
++
+ static unsigned int get_key_handle_access( obj_handle_t handle )
+ {
+     if (!handle) return 0;
+@@ -2640,7 +3197,7 @@ DECL_HANDLER(get_registry_key)
+     struct key *key = (struct key *)get_handle_obj( current->process, req->handle, 0, &key_ops );
+ 
+     if (!key) return;
+-    reply->key = shm_offset( key->shm );
++    reply->key = get_client_offset( key );
+     reply->access = get_key_handle_access( req->handle );
+     release_object( key );
+ }
+@@ -2656,9 +3213,35 @@ static void inherit_key_flags( struct key *key )
+     record_change( key, CHANGE_SET_FLAGS, NULL, key->shm->user_flags, NULL, 0 );
+ }
+ 
++/* get the key that a name is relative to; a handle from a transaction isn't enough for this to belong to it */
++static struct key *get_parent_obj( obj_handle_t handle, struct transaction *transaction )
++{
++    struct key *real, *key = get_hkey_obj( handle, 0 );
++
++    if (!key || !is_private_key( key ) || key->view->transaction == transaction) return key;
++    if ((real = key->view->real)) grab_object( real );
++    else set_error( STATUS_OBJECT_NAME_NOT_FOUND );
++    release_object( key );
++    return real;
++}
++
++/* replace a key that has just been opened with the view of the transaction on it */
++static struct key *get_opened_view( struct key *key, struct transaction *transaction )
++{
++    unsigned int error = get_error();
++    struct key *ret;
++
++    if (!transaction || (key->shm->flags & KEY_PREDEF)) return key;
++    if ((ret = get_view( key, transaction ))) set_error( error );
++    release_object( key );
++    return ret;
++}
++
++
+ /* create a registry key */
+ DECL_HANDLER(create_key)
+ {
++    struct transaction *transaction = NULL;
+     struct key *key, *parent = NULL;
+     unsigned int access = req->access;
+     const WCHAR *class;
+@@ -2671,12 +3254,14 @@ DECL_HANDLER(create_key)
+ 
+     if (!is_wow64_process( current->process )) access = (access & ~KEY_WOW64_32KEY) | KEY_WOW64_64KEY;
+ 
+-    if (objattr->rootdir)
+-    {
+-        if (!(parent = get_hkey_obj( objattr->rootdir, 0 ))) return;
+-    }
++    if (req->transaction && !(transaction = get_key_transaction( current->process, req->transaction ))) return;
++    if (objattr->rootdir && !(parent = get_parent_obj( objattr->rootdir, transaction ))) goto done;
+ 
+-    if ((key = create_key( parent, &name, req->options, access, objattr->attributes, sd )))
++    current_transaction = transaction;
++    key = create_key( parent, &name, req->options, access, objattr->attributes, sd );
++    if (key) key = get_opened_view( key, transaction );
++    current_transaction = NULL;
++    if (key)
+     {
+         int exists = get_error() == STATUS_OBJECT_NAME_EXISTS;
+ 
+@@ -2692,32 +3277,43 @@ DECL_HANDLER(create_key)
+         else
+             reply->hkey = alloc_handle_no_access_check( current->process, key,
+                                                         access, objattr->attributes );
+-        reply->key = shm_offset( key->shm );
++        reply->key = get_client_offset( key );
+         reply->granted = get_key_handle_access( reply->hkey );
+         release_object( key );
+     }
++
++done:
+     if (parent) release_object( parent );
++    if (transaction) release_object( transaction );
+ }
+ 
+ /* open a registry key */
+ DECL_HANDLER(open_key)
+ {
++    struct transaction *transaction = NULL;
+     struct key *key, *parent = NULL;
+     unsigned int access = req->access;
+     struct unicode_str name = get_req_unicode_str();
+ 
+     if (!is_wow64_process( current->process )) access = (access & ~KEY_WOW64_32KEY) | KEY_WOW64_64KEY;
+ 
+-    if (req->parent && !(parent = get_hkey_obj( req->parent, 0 ))) return;
++    if (req->transaction && !(transaction = get_key_transaction( current->process, req->transaction ))) return;
++    if (req->parent && !(parent = get_parent_obj( req->parent, transaction ))) goto done;
+ 
+-    if ((key = open_key( parent, &name, access, req->attributes )))
++    current_transaction = transaction;
++    if ((key = open_key( parent, &name, access, req->attributes ))) key = get_opened_view( key, transaction );
++    current_transaction = NULL;
++    if (key)
+     {
+         reply->hkey = alloc_handle( current->process, key, access, req->attributes );
+-        reply->key = shm_offset( key->shm );
++        reply->key = get_client_offset( key );
+         reply->granted = get_key_handle_access( reply->hkey );
+         release_object( key );
+     }
++
++done:
+     if (parent) release_object( parent );
++    if (transaction) release_object( transaction );
+ }
+ 
+ /* delete a registry key */
+@@ -2727,7 +3323,8 @@ DECL_HANDLER(delete_key)
+ 
+     if (key)
+     {
+-        delete_key( key, 0 );
++        if (!is_private_key( key )) delete_key( key, 0 );
++        else if (!(key->shm->flags & KEY_DELETED) && check_view( key )) delete_view( key );
+         release_object( key );
+     }
+ }
+@@ -2752,21 +3349,17 @@ DECL_HANDLER(set_key_info)
+ 
+     if (!(key = get_hkey_obj( req->hkey, KEY_SET_VALUE ))) return;
+     if (key->shm->flags & KEY_PREDEF) set_error( STATUS_INVALID_HANDLE );
+-    else
++    else if (can_change_key( key ))
+     {
+         flags = key->shm->user_flags;
+         if (req->mask & SET_KEY_INFO_CONTROL_FLAGS)
+             flags = KEY_USER_FLAGS( req->flags & 0xf, KEY_WOW64_FLAGS( flags ));
+         if (req->mask & SET_KEY_INFO_WOW64_FLAGS)
+             flags = KEY_USER_FLAGS( KEY_CONTROL_FLAGS( flags ), req->flags & 0xf );
+-        if (flags != key->shm->user_flags)
+-        {
+-            set_key_user_flags( key, flags );
+-            touch_key( key, REG_NOTIFY_CHANGE_ATTRIBUTES );
+-            record_change( key, CHANGE_SET_FLAGS, NULL, flags, NULL, 0 );
+-        }
++        if (flags != key->shm->user_flags) change_user_flags( key, flags );
+         if (req->mask & SET_KEY_INFO_TIME)
+         {
++            if (is_private_key( key )) key->view->time_set = 1;
+             set_key_time( key, req->modif );
+             record_change( key, CHANGE_SET_TIME, NULL, 0, NULL, 0 );
+         }
+@@ -2793,7 +3386,7 @@ DECL_HANDLER(set_key_value)
+         data_size_t datalen = get_req_data_size() - req->namelen;
+         const char *data = (const char *)get_req_data() + req->namelen;
+ 
+-        set_value( key, &name, req->type, data, datalen );
++        if (can_change_key( key )) set_value( key, &name, req->type, data, datalen );
+         release_object( key );
+     }
+ }
+@@ -2807,7 +3400,7 @@ DECL_HANDLER(get_key_value)
+     reply->total = 0;
+     if ((key = get_hkey_obj( req->hkey, KEY_QUERY_VALUE )))
+     {
+-        get_value( key, &name, &reply->type, &reply->total );
++        get_value( get_contents( key ), &name, &reply->type, &reply->total );
+         release_object( key );
+     }
+ }
+@@ -2819,7 +3412,7 @@ DECL_HANDLER(enum_key_value)
+ 
+     if ((key = get_hkey_obj( req->hkey, KEY_QUERY_VALUE )))
+     {
+-        enum_value( key, req->index, req->info_class, reply );
++        enum_value( get_contents( key ), req->index, req->info_class, reply );
+         release_object( key );
+     }
+ }
+@@ -2832,11 +3425,24 @@ DECL_HANDLER(delete_key_value)
+ 
+     if ((key = get_hkey_obj( req->hkey, KEY_SET_VALUE )))
+     {
+-        delete_value( key, &name );
++        if (can_change_key( key )) delete_value( key, &name );
+         release_object( key );
+     }
+ }
+ 
++/* there are no notifications of changes inside of a transaction, only of its commit */
++static struct key *get_notify_key( obj_handle_t handle )
++{
++    struct key *real, *key = get_hkey_obj( handle, KEY_NOTIFY );
++
++    if (!key || !is_private_key( key )) return key;
++    if ((real = key->view->real)) grab_object( real );
++    else set_error( STATUS_OPERATION_NOT_SUPPORTED_IN_TRANSACTION );
++    release_object( key );
++    return real;
++}
++
++
+ /* add a registry key change notification */
+ DECL_HANDLER(set_registry_notification)
+ {
+@@ -2844,8 +3450,8 @@ DECL_HANDLER(set_registry_notification)
+     struct notify *notify;
+     struct notify_wait *wait;
+ 
+-    if (!(key = get_hkey_obj( req->async.handle, KEY_NOTIFY ))) return;
+-    if (req->second && !(second = get_hkey_obj( req->second, KEY_NOTIFY ))) goto done;
++    if (!(key = get_notify_key( req->async.handle ))) return;
++    if (req->second && !(second = get_notify_key( req->second ))) goto done;
+     if (!(wait = mem_alloc( sizeof(*wait) ))) goto done;
+ 
+     wait->event = NULL;
+@@ -2898,7 +3504,8 @@ DECL_HANDLER(rename_key)
+     key = get_hkey_obj( req->hkey, KEY_WRITE );
+     if (key)
+     {
+-        rename_key( key, &name );
++        if (is_private_key( key )) set_error( STATUS_OPERATION_NOT_SUPPORTED_IN_TRANSACTION );
++        else rename_key( key, &name );
+         release_object( key );
+     }
+ }
+diff --git a/server/registry.h b/server/registry.h
+index 964358d2..36ee5b54 100644
+--- a/server/registry.h
++++ b/server/registry.h
+@@ -29,6 +29,7 @@ struct event;
+ struct fd;
+ struct file;
+ struct hive;
++struct timeout_user;
+ struct transaction;
+ 
+ /* a registry key; what programs can read of it is in shared memory */
+@@ -41,9 +42,24 @@ struct key
+     unsigned int             nb_values;   /* count of allocated values */
+     struct key              *wow6432node; /* Wow6432Node subkey */
+     struct hive             *hive;        /* the hive that this is the root of */
++    struct key_view         *view;        /* first view of a transaction on this key, or what this one shows */
+     struct list              notify_list; /* list of notifications */
+ };
+ 
++/* A key as a transaction sees it. There's a private key that the handles refer to, which nobody else can find.
++ * It gets a copy of the contents as soon as the transaction changes something, until then the real key has them. */
++struct key_view
++{
++    struct key              *key;          /* the private key, which this structure belongs to */
++    struct key              *real;         /* the key that it stands for, NULL if the transaction has created it */
++    struct transaction      *transaction;
++    struct key_view         *next;         /* next view of the same key */
++    struct list              entry;        /* entry in the list of changed keys of the transaction */
++    unsigned int             changed  : 1; /* the private key has the contents */
++    unsigned int             modified : 1; /* more than its list of subkeys was changed */
++    unsigned int             time_set : 1; /* it has got a certain write time */
++};
++
+ struct job;
+ 
+ /* a file with a part of the registry */
+@@ -70,6 +86,7 @@ struct hive
+     unsigned int             unsynced   : 1;  /* has the journal been changed since it was synced? */
+     unsigned int             broken     : 1;  /* the journal can't be used until the file has been written */
+     unsigned int             no_journal : 1;  /* there can't be a journal */
++    unsigned int             grouped    : 1;  /* the changes that are being recorded belong together */
+ 
+     /* only for files that programs have loaded */
+     struct file             *file;            /* the file as the program has opened it */
+@@ -113,10 +130,24 @@ static inline unsigned int shm_offset( const void *ptr )
+     return (const char *)ptr - registry_mem;
+ }
+ 
++static inline int is_private_key( const struct key *key )
++{
++    return key->view && key->view->key == key;
++}
++
++/* the key as it is for everybody else, or NULL */
++static inline struct key *get_real_key( struct key *key )
++{
++    return is_private_key( key ) ? key->view->real : key;
++}
++
+ static inline struct key *get_parent( const struct key *key )
+ {
+-    struct object *parent = key->obj.name->parent;
++    struct object *parent;
+ 
++    if (!key->obj.name && is_private_key( key )) key = key->view->real;  /* its parent has no copy yet */
++    if (!key || !key->obj.name) return NULL;
++    parent = key->obj.name->parent;
+     if (!parent || parent->ops != key->obj.ops) return NULL;
+     return (struct key *)parent;
+ }
+@@ -171,8 +202,32 @@ extern void apply_change( struct key *key, struct unicode_str *path, enum regist
+                           const struct unicode_str *name, unsigned int type, const void *data,
+                           data_size_t len, timeout_t modif );
+ 
++extern struct transaction *get_key_transaction( struct process *process, obj_handle_t handle );
++extern void commit_key_views( struct transaction *transaction );
++extern void end_key_views( struct transaction *transaction );
++
++/* transaction.c */
++
++struct transaction
++{
++    struct object            obj;         /* object header */
++    unsigned int             outcome;     /* TransactionOutcome* */
++    struct list              views;       /* changed keys */
++    struct timeout_user     *timeout;     /* when it is rolled back */
++    timeout_t                time;        /* the time that it was given */
++    unsigned int             id[4];       /* its GUID */
++    data_size_t              desc_len;
++    WCHAR                   *desc;        /* description */
++};
++
++extern struct transaction *get_transaction_obj( struct process *process, obj_handle_t handle, unsigned int access );
++extern int is_transaction_active( const struct transaction *transaction );
++extern void end_transaction( struct transaction *transaction, unsigned int outcome );
++
+ /* hive.c */
+ 
++extern void begin_hive_changes( struct hive *hive );
++extern void end_hive_changes(void);
+ extern int load_prefix_hive( const char *filename, struct key *key );
+ extern void init_app_hives( struct key *key );
+ extern void check_hive_handles( struct key *key );
+diff --git a/server/transaction.c b/server/transaction.c
+new file mode 100644
+index 00000000..b039f0a4
+--- /dev/null
++++ b/server/transaction.c
+@@ -0,0 +1,245 @@
++/*
++ * Transactions
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "config.h"
++
++#include <assert.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++
++#include "object.h"
++#include "file.h"
++#include "handle.h"
++#include "process.h"
++#include "thread.h"
++#include "request.h"
++#include "security.h"
++#include "registry.h"
++
++static const WCHAR transaction_name[] = {'T','m','T','x'};
++
++struct type_descr transaction_type =
++{
++    { transaction_name, sizeof(transaction_name) },   /* name */
++    TRANSACTION_ALL_ACCESS,                           /* valid_access */
++    {                                                 /* mapping */
++        TRANSACTION_GENERIC_READ,
++        TRANSACTION_GENERIC_WRITE,
++        TRANSACTION_GENERIC_EXECUTE,
++        TRANSACTION_ALL_ACCESS
++    },
++};
++
++static void transaction_dump( struct object *obj, int verbose );
++static int transaction_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
++static void transaction_destroy( struct object *obj );
++
++static const struct object_ops transaction_ops =
++{
++    sizeof(struct transaction),  /* size */
++    &transaction_type,           /* type */
++    transaction_dump,            /* dump */
++    no_add_queue,                /* add_queue */
++    NULL,                        /* remove_queue */
++    NULL,                        /* signaled */
++    NULL,                        /* satisfied */
++    no_signal,                   /* signal */
++    no_get_fd,                   /* get_fd */
++    default_get_sync,            /* get_sync */
++    default_map_access,          /* map_access */
++    default_get_sd,              /* get_sd */
++    default_set_sd,              /* set_sd */
++    default_get_full_name,       /* get_full_name */
++    no_lookup_name,              /* lookup_name */
++    directory_link_name,         /* link_name */
++    default_unlink_name,         /* unlink_name */
++    no_open_file,                /* open_file */
++    no_kernel_obj_list,          /* get_kernel_obj_list */
++    transaction_close_handle,    /* close_handle */
++    transaction_destroy          /* destroy */
++};
++
++static void transaction_dump( struct object *obj, int verbose )
++{
++    struct transaction *transaction = (struct transaction *)obj;
++    assert( obj->ops == &transaction_ops );
++    fprintf( stderr, "Transaction outcome=%u\n", transaction->outcome );
++}
++
++static int transaction_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
++{
++    struct transaction *transaction = (struct transaction *)obj;
++
++    if (obj->handle_count == 1 && is_transaction_active( transaction ))
++        end_transaction( transaction, TransactionOutcomeAborted );
++    return 1;  /* ok to close */
++}
++
++static void transaction_destroy( struct object *obj )
++{
++    struct transaction *transaction = (struct transaction *)obj;
++    assert( obj->ops == &transaction_ops );
++
++    if (transaction->timeout) remove_timeout_user( transaction->timeout );
++    free( transaction->desc );
++}
++
++int is_transaction_active( const struct transaction *transaction )
++{
++    return transaction->outcome == TransactionOutcomeUndetermined;
++}
++
++/* the changes of a transaction are done or not wanted any more */
++void end_transaction( struct transaction *transaction, unsigned int outcome )
++{
++    assert( is_transaction_active( transaction ));
++
++    grab_object( transaction );
++    transaction->outcome = outcome;
++    if (transaction->timeout) remove_timeout_user( transaction->timeout );
++    transaction->timeout = NULL;
++    end_key_views( transaction );
++    release_object( transaction );
++}
++
++static void transaction_timeout( void *private )
++{
++    struct transaction *transaction = private;
++
++    transaction->timeout = NULL;
++    end_transaction( transaction, TransactionOutcomeAborted );
++}
++
++struct transaction *get_transaction_obj( struct process *process, obj_handle_t handle, unsigned int access )
++{
++    return (struct transaction *)get_handle_obj( process, handle, access, &transaction_ops );
++}
++
++/* make a GUID with random contents */
++static void init_transaction_id( struct transaction *transaction )
++{
++    int fd = open( "/dev/urandom", O_RDONLY | O_CLOEXEC );
++
++    if (fd == -1 || read( fd, &transaction->id, sizeof(transaction->id) ) != sizeof(transaction->id))
++    {
++        transaction->id[0] = (unsigned int)current_time;
++        transaction->id[1] = (unsigned int)(current_time >> 32);
++        transaction->id[2] = get_thread_id( current );
++        transaction->id[3] = (unsigned int)monotonic_time;
++    }
++    if (fd != -1) close( fd );
++    ((unsigned short *)transaction->id)[3] = (((unsigned short *)transaction->id)[3] & 0xfff) | 0x4000;
++    ((unsigned char *)transaction->id)[8] = (((unsigned char *)transaction->id)[8] & 0x3f) | 0x80;
++}
++
++/* create a transaction */
++DECL_HANDLER(create_transaction)
++{
++    struct transaction *transaction;
++    struct unicode_str name;
++    struct object *root;
++    const struct security_descriptor *sd;
++    const struct object_attributes *objattr = get_req_object_attributes( &sd, &name, &root );
++    const WCHAR *desc;
++    data_size_t len;
++
++    if (!objattr) return;
++
++    if ((transaction = create_named_object( root, &transaction_ops, &name, objattr->attributes, sd )))
++    {
++        if (get_error() == STATUS_OBJECT_NAME_EXISTS)
++            reply->handle = alloc_handle( current->process, transaction, req->access, objattr->attributes );
++        else
++        {
++            transaction->outcome  = TransactionOutcomeUndetermined;
++            transaction->timeout  = NULL;
++            transaction->time     = req->timeout;
++            transaction->desc     = NULL;
++            transaction->desc_len = 0;
++            list_init( &transaction->views );
++            init_transaction_id( transaction );
++            if ((desc = get_req_data_after_objattr( objattr, &len )) && (transaction->desc = memdup( desc, len )))
++                transaction->desc_len = len;
++            if (req->timeout < 0)
++                transaction->timeout = add_timeout_user( req->timeout, transaction_timeout, transaction );
++            reply->handle = alloc_handle_no_access_check( current->process, transaction,
++                                                          req->access, objattr->attributes );
++        }
++        release_object( transaction );
++    }
++    if (root) release_object( root );
++}
++
++/* open a transaction by its name */
++DECL_HANDLER(open_transaction)
++{
++    struct unicode_str name = get_req_unicode_str();
++
++    reply->handle = open_object( current->process, req->rootdir, req->access,
++                                 &transaction_ops, &name, req->attributes );
++}
++
++/* commit a transaction or roll it back */
++DECL_HANDLER(end_transaction)
++{
++    struct transaction *transaction;
++
++    if (!(transaction = get_transaction_obj( current->process, req->handle,
++                                             req->commit ? TRANSACTION_COMMIT : TRANSACTION_ROLLBACK ))) return;
++
++    switch (transaction->outcome)
++    {
++    case TransactionOutcomeUndetermined:
++        if (req->commit) commit_key_views( transaction );
++        end_transaction( transaction, req->commit ? TransactionOutcomeCommitted : TransactionOutcomeAborted );
++        break;
++    case TransactionOutcomeCommitted:
++        set_error( STATUS_TRANSACTION_ALREADY_COMMITTED );
++        break;
++    default:
++        set_error( STATUS_TRANSACTION_ALREADY_ABORTED );
++        break;
++    }
++    release_object( transaction );
++}
++
++/* get information about a transaction */
++DECL_HANDLER(get_transaction_info)
++{
++    struct transaction *transaction;
++
++    if (!(transaction = get_transaction_obj( current->process, req->handle, TRANSACTION_QUERY_INFORMATION ))) return;
++    reply->outcome = transaction->outcome;
++    reply->timeout = transaction->time;
++    memcpy( &reply->id_low, transaction->id, sizeof(reply->id_low) );
++    memcpy( &reply->id_high, transaction->id + 2, sizeof(reply->id_high) );
++    reply->total = transaction->desc_len;
++    if (transaction->desc_len)
++        set_reply_data( transaction->desc, min( transaction->desc_len, get_reply_max_size() ));
++    release_object( transaction );
++}
+-- 
+2.43.0
+

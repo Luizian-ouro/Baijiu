@@ -1,0 +1,1213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 07:18:35 +0000
+Subject: [PATCH] ntdll: Read the registry without requests.
+
+Queries of keys and values, enumerations, looking for keys that don't exist, and setting values to what
+they already are now only read the memory that the server shares: around 0.1 us instead of 3 to 20.
+Handles are remembered with the place of their keys and their access rights, and forgotten before they
+are closed, like it's done for file descriptors.
+
+LSW_NO_REGISTRY_CACHE=1 brings the requests back, to compare them.
+---
+ dlls/ntdll/Makefile.in         |   1 +
+ dlls/ntdll/unix/registry.c     | 243 ++++++-----
+ dlls/ntdll/unix/registry_shm.c | 777 +++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/server.c       |   3 +
+ dlls/ntdll/unix/unix_private.h |  16 +
+ 5 files changed, 931 insertions(+), 109 deletions(-)
+ create mode 100644 dlls/ntdll/unix/registry_shm.c
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index c1cb29be..acca63e1 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -60,6 +60,7 @@ SOURCES = \
+ 	unix/process.c \
+ 	unix/registry.c \
+ 	unix/registry_filter.c \
++	unix/registry_shm.c \
+ 	unix/security.c \
+ 	unix/serial.c \
+ 	unix/server.c \
+diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
+index b61181dd..2457c594 100644
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -36,6 +36,7 @@
+ #define WIN32_NO_STATUS
+ #include "winternl.h"
+ #include "unix_private.h"
++#include "wine/server.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(reg);
+@@ -341,6 +342,7 @@ NTSTATUS create_key( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *a
+         if (class) wine_server_add_data( req, class->Buffer, class->Length );
+         ret = wine_server_call( req );
+         *key = wine_server_ptr_handle( reply->hkey );
++        add_registry_handle( *key, reply->key, reply->granted );
+     }
+     SERVER_END_REQ;
+ 
+@@ -387,6 +389,8 @@ NTSTATUS open_key( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *att
+ 
+     if (options & ~REG_OPTION_OPEN_LINK) FIXME( "options %x not implemented\n", options );
+ 
++    if (shm_is_key_missing( attr, access )) return STATUS_OBJECT_NAME_NOT_FOUND;
++
+     attributes = attr->Attributes | OBJ_CASE_INSENSITIVE;
+ 
+     SERVER_START_REQ( open_key )
+@@ -397,6 +401,7 @@ NTSTATUS open_key( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *att
+         wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
+         ret = wine_server_call( req );
+         *key = wine_server_ptr_handle( reply->hkey );
++        add_registry_handle( *key, reply->key, reply->granted );
+     }
+     SERVER_END_REQ;
+     TRACE("<- %p\n", *key);
+@@ -472,7 +477,8 @@ NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_cla
+                                void *info, DWORD length, DWORD *result_len )
+ 
+ {
+-    unsigned int ret;
++    struct enum_key_reply result;
++    unsigned int ret, size;
+     void *data_ptr;
+     size_t fixed_size;
+ 
+@@ -489,96 +495,101 @@ NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_cla
+     }
+     fixed_size = (char *)data_ptr - (char *)info;
+ 
+-    SERVER_START_REQ( enum_key )
++    size = length > fixed_size ? length - fixed_size : 0;
++    if (!shm_enum_key( handle, index, info_class, data_ptr, size, &result, &ret ))
+     {
+-        req->hkey       = wine_server_obj_handle( handle );
+-        req->index      = index;
+-        req->info_class = info_class;
+-        if (length > fixed_size) wine_server_set_reply( req, data_ptr, length - fixed_size );
+-        if (!(ret = wine_server_call( req )))
++        SERVER_START_REQ( enum_key )
+         {
+-            switch (info_class)
+-            {
+-            case KeyBasicInformation:
+-            {
+-                KEY_BASIC_INFORMATION keyinfo;
+-                keyinfo.LastWriteTime.QuadPart = reply->modif;
+-                keyinfo.TitleIndex = 0;
+-                keyinfo.NameLength = reply->namelen;
+-                memcpy( info, &keyinfo, min( length, fixed_size ) );
+-            break;
+-            }
++            req->hkey       = wine_server_obj_handle( handle );
++            req->index      = index;
++            req->info_class = info_class;
++            if (size) wine_server_set_reply( req, data_ptr, size );
++            ret = wine_server_call( req );
++            result = *reply;
++        }
++        SERVER_END_REQ;
++    }
++    if (ret) return ret;
+ 
+-            case KeyFullInformation:
+-            {
+-                KEY_FULL_INFORMATION keyinfo;
+-                keyinfo.LastWriteTime.QuadPart = reply->modif;
+-                keyinfo.TitleIndex = 0;
+-                keyinfo.ClassLength = wine_server_reply_size(reply);
+-                keyinfo.ClassOffset = keyinfo.ClassLength ? fixed_size : -1;
+-                keyinfo.SubKeys = reply->subkeys;
+-                keyinfo.MaxNameLen = reply->max_subkey;
+-                keyinfo.MaxClassLen = reply->max_class;
+-                keyinfo.Values = reply->values;
+-                keyinfo.MaxValueNameLen = reply->max_value;
+-                keyinfo.MaxValueDataLen = reply->max_data;
+-                memcpy( info, &keyinfo, min( length, fixed_size ) );
+-                break;
+-            }
++    switch (info_class)
++    {
++    case KeyBasicInformation:
++    {
++        KEY_BASIC_INFORMATION keyinfo;
++        keyinfo.LastWriteTime.QuadPart = result.modif;
++        keyinfo.TitleIndex = 0;
++        keyinfo.NameLength = result.namelen;
++        memcpy( info, &keyinfo, min( length, fixed_size ) );
++    break;
++    }
+ 
+-            case KeyNodeInformation:
+-            {
+-                KEY_NODE_INFORMATION keyinfo;
+-                keyinfo.LastWriteTime.QuadPart = reply->modif;
+-                keyinfo.TitleIndex = 0;
+-                if (reply->namelen < wine_server_reply_size(reply))
+-                {
+-                    keyinfo.ClassLength = wine_server_reply_size(reply) - reply->namelen;
+-                    keyinfo.ClassOffset = fixed_size + reply->namelen;
+-                }
+-                else
+-                {
+-                    keyinfo.ClassLength = 0;
+-                    keyinfo.ClassOffset = -1;
+-                }
+-                keyinfo.NameLength = reply->namelen;
+-                memcpy( info, &keyinfo, min( length, fixed_size ) );
+-                break;
+-            }
++    case KeyFullInformation:
++    {
++        KEY_FULL_INFORMATION keyinfo;
++        keyinfo.LastWriteTime.QuadPart = result.modif;
++        keyinfo.TitleIndex = 0;
++        keyinfo.ClassLength = result.__header.reply_size;
++        keyinfo.ClassOffset = keyinfo.ClassLength ? fixed_size : -1;
++        keyinfo.SubKeys = result.subkeys;
++        keyinfo.MaxNameLen = result.max_subkey;
++        keyinfo.MaxClassLen = result.max_class;
++        keyinfo.Values = result.values;
++        keyinfo.MaxValueNameLen = result.max_value;
++        keyinfo.MaxValueDataLen = result.max_data;
++        memcpy( info, &keyinfo, min( length, fixed_size ) );
++        break;
++    }
+ 
+-            case KeyNameInformation:
+-            {
+-                KEY_NAME_INFORMATION keyinfo;
+-                keyinfo.NameLength = reply->namelen;
+-                memcpy( info, &keyinfo, min( length, fixed_size ) );
+-                break;
+-            }
++    case KeyNodeInformation:
++    {
++        KEY_NODE_INFORMATION keyinfo;
++        keyinfo.LastWriteTime.QuadPart = result.modif;
++        keyinfo.TitleIndex = 0;
++        if (result.namelen < result.__header.reply_size)
++        {
++            keyinfo.ClassLength = result.__header.reply_size - result.namelen;
++            keyinfo.ClassOffset = fixed_size + result.namelen;
++        }
++        else
++        {
++            keyinfo.ClassLength = 0;
++            keyinfo.ClassOffset = -1;
++        }
++        keyinfo.NameLength = result.namelen;
++        memcpy( info, &keyinfo, min( length, fixed_size ) );
++        break;
++    }
+ 
+-            case KeyCachedInformation:
+-            {
+-                KEY_CACHED_INFORMATION keyinfo;
+-                keyinfo.LastWriteTime.QuadPart = reply->modif;
+-                keyinfo.TitleIndex = 0;
+-                keyinfo.SubKeys = reply->subkeys;
+-                keyinfo.MaxNameLen = reply->max_subkey;
+-                keyinfo.Values = reply->values;
+-                keyinfo.MaxValueNameLen = reply->max_value;
+-                keyinfo.MaxValueDataLen = reply->max_data;
+-                keyinfo.NameLength = reply->namelen;
+-                memcpy( info, &keyinfo, min( length, fixed_size ) );
+-                break;
+-            }
++    case KeyNameInformation:
++    {
++        KEY_NAME_INFORMATION keyinfo;
++        keyinfo.NameLength = result.namelen;
++        memcpy( info, &keyinfo, min( length, fixed_size ) );
++        break;
++    }
+ 
+-            default:
+-                break;
+-            }
+-            *result_len = fixed_size + reply->total;
+-            if (length < fixed_size) ret = STATUS_BUFFER_TOO_SMALL;
+-            else if (length < *result_len) ret = STATUS_BUFFER_OVERFLOW;
+-        }
++    case KeyCachedInformation:
++    {
++        KEY_CACHED_INFORMATION keyinfo;
++        keyinfo.LastWriteTime.QuadPart = result.modif;
++        keyinfo.TitleIndex = 0;
++        keyinfo.SubKeys = result.subkeys;
++        keyinfo.MaxNameLen = result.max_subkey;
++        keyinfo.Values = result.values;
++        keyinfo.MaxValueNameLen = result.max_value;
++        keyinfo.MaxValueDataLen = result.max_data;
++        keyinfo.NameLength = result.namelen;
++        memcpy( info, &keyinfo, min( length, fixed_size ) );
++        break;
+     }
+-    SERVER_END_REQ;
+-    return ret;
++
++    default:
++        break;
++    }
++    *result_len = fixed_size + result.total;
++    if (length < fixed_size) return STATUS_BUFFER_TOO_SMALL;
++    if (length < *result_len) return STATUS_BUFFER_OVERFLOW;
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+@@ -643,7 +654,8 @@ static void copy_key_value_info( KEY_VALUE_INFORMATION_CLASS info_class, void *i
+ NTSTATUS enumerate_value_key( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_CLASS info_class,
+                               void *info, DWORD length, DWORD *result_len )
+ {
+-    unsigned int ret;
++    unsigned int ret, size, total, namelen, datalen;
++    int type;
+     void *ptr;
+     size_t fixed_size;
+ 
+@@ -661,22 +673,28 @@ NTSTATUS enumerate_value_key( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_
+     }
+     fixed_size = (char *)ptr - (char *)info;
+ 
+-    SERVER_START_REQ( enum_key_value )
++    size = length > fixed_size ? length - fixed_size : 0;
++    if (!shm_enum_key_value( handle, index, info_class, ptr, size, &type, &total, &namelen, &datalen, &ret ))
+     {
+-        req->hkey       = wine_server_obj_handle( handle );
+-        req->index      = index;
+-        req->info_class = info_class;
+-        if (length > fixed_size) wine_server_set_reply( req, ptr, length - fixed_size );
+-        if (!(ret = wine_server_call( req )))
++        SERVER_START_REQ( enum_key_value )
+         {
+-            copy_key_value_info( info_class, info, length, reply->type, reply->namelen,
+-                                 wine_server_reply_size(reply) - reply->namelen );
+-            *result_len = fixed_size + reply->total;
+-            if (length < *result_len) ret = STATUS_BUFFER_OVERFLOW;
++            req->hkey       = wine_server_obj_handle( handle );
++            req->index      = index;
++            req->info_class = info_class;
++            if (size) wine_server_set_reply( req, ptr, size );
++            ret     = wine_server_call( req );
++            type    = reply->type;
++            total   = reply->total;
++            namelen = reply->namelen;
++            datalen = wine_server_reply_size( reply ) - reply->namelen;
+         }
++        SERVER_END_REQ;
+     }
+-    SERVER_END_REQ;
+-    return ret;
++    if (ret) return ret;
++
++    copy_key_value_info( info_class, info, length, type, namelen, datalen );
++    *result_len = fixed_size + total;
++    return length < *result_len ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+ }
+ 
+ 
+@@ -685,7 +703,8 @@ NTSTATUS query_value_key( HANDLE handle, const UNICODE_STRING *name,
+                           KEY_VALUE_INFORMATION_CLASS info_class,
+                           void *info, DWORD length, DWORD *result_len )
+ {
+-    unsigned int ret;
++    unsigned int ret, size, total;
++    int type;
+     UCHAR *data_ptr;
+     unsigned int fixed_size, min_size;
+ 
+@@ -733,22 +752,27 @@ NTSTATUS query_value_key( HANDLE handle, const UNICODE_STRING *name,
+         return STATUS_INVALID_PARAMETER;
+     }
+ 
+-    SERVER_START_REQ( get_key_value )
++    size = length > fixed_size && data_ptr ? length - fixed_size : 0;
++    if (!shm_get_key_value( handle, name, data_ptr, size, &type, &total, &ret ))
+     {
+-        req->hkey = wine_server_obj_handle( handle );
+-        wine_server_add_data( req, name->Buffer, name->Length );
+-        if (length > fixed_size && data_ptr) wine_server_set_reply( req, data_ptr, length - fixed_size );
+-        if (!(ret = wine_server_call( req )))
++        SERVER_START_REQ( get_key_value )
+         {
+-            copy_key_value_info( info_class, info, length, reply->type,
+-                                 name->Length, reply->total );
+-            *result_len = fixed_size + (info_class == KeyValueBasicInformation ? 0 : reply->total);
+-            if (length < min_size) ret = STATUS_BUFFER_TOO_SMALL;
+-            else if (length < *result_len) ret = STATUS_BUFFER_OVERFLOW;
++            req->hkey = wine_server_obj_handle( handle );
++            wine_server_add_data( req, name->Buffer, name->Length );
++            if (size) wine_server_set_reply( req, data_ptr, size );
++            ret   = wine_server_call( req );
++            type  = reply->type;
++            total = reply->total;
+         }
++        SERVER_END_REQ;
+     }
+-    SERVER_END_REQ;
+-    return ret;
++    if (ret) return ret;
++
++    copy_key_value_info( info_class, info, length, type, name->Length, total );
++    *result_len = fixed_size + (info_class == KeyValueBasicInformation ? 0 : total);
++    if (length < min_size) return STATUS_BUFFER_TOO_SMALL;
++    if (length < *result_len) return STATUS_BUFFER_OVERFLOW;
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+@@ -772,6 +796,7 @@ NTSTATUS set_value_key( HANDLE key, const UNICODE_STRING *name, ULONG index,
+     TRACE( "(%p,%s,%d,%p,%d)\n", key, debugstr_us(name), type, data, count );
+ 
+     if (name->Length > MAX_VALUE_LENGTH) return STATUS_INVALID_PARAMETER;
++    if (shm_is_value_set( key, name, type, data, count )) return STATUS_SUCCESS;
+ 
+     SERVER_START_REQ( set_key_value )
+     {
+diff --git a/dlls/ntdll/unix/registry_shm.c b/dlls/ntdll/unix/registry_shm.c
+new file mode 100644
+index 00000000..94dc70f0
+--- /dev/null
++++ b/dlls/ntdll/unix/registry_shm.c
+@@ -0,0 +1,777 @@
++/*
++ * Registry functions that read the shared memory of the server
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include <assert.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "winternl.h"
++#include "unix_private.h"
++#include "fsync.h"
++#include "wine/server.h"
++#include "wine/registry_shm.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(reg);
++
++/* All functions here either do what a request would have done and return TRUE, or they return FALSE and the
++ * request has to be made.  They only have to handle what is common. */
++
++#define MAX_NAME_LEN  256
++#define MAX_TRIES     16
++
++static const char *shm;       /* the file of the server, see wine/registry_shm.h */
++static BOOL shm_disabled;
++
++static inline const struct registry_shm *header(void)
++{
++    return (const struct registry_shm *)shm;
++}
++
++
++/***********************************************************************
++ * Handles.  Like the cache of file descriptors, this contains an entry for each handle, which is removed
++ * before the handle is closed.
++ */
++
++#define HANDLE_CACHE_BLOCK_SIZE  (65536 / sizeof(LONG64))
++#define HANDLE_CACHE_ENTRIES     128
++#define ENTRY_KERNEL_HANDLE      2   /* handles of drivers have an additional bit */
++
++static LONG64 *handle_cache[HANDLE_CACHE_ENTRIES];
++static LONG64 handle_cache_initial_block[HANDLE_CACHE_BLOCK_SIZE];
++
++static inline LONG64 make_entry( HANDLE handle, unsigned int key, unsigned int access )
++{
++    if (wine_server_obj_handle( handle ) & 0x80000000) key |= ENTRY_KERNEL_HANDLE;
++    return key | (ULONG64)access << 32;
++}
++
++static LONG64 *get_entry_ptr( HANDLE handle, BOOL create )
++{
++    unsigned int idx = ((wine_server_obj_handle( handle ) & ~0x80000000) >> 2) - 1;
++    unsigned int block = idx / HANDLE_CACHE_BLOCK_SIZE;
++
++    if (block >= HANDLE_CACHE_ENTRIES) return NULL;
++    if (!handle_cache[block])
++    {
++        if (!create) return NULL;
++        if (!block) handle_cache[0] = handle_cache_initial_block;
++        else
++        {
++            void *ptr = anon_mmap_alloc( HANDLE_CACHE_BLOCK_SIZE * sizeof(LONG64), PROT_READ | PROT_WRITE );
++
++            if (ptr == MAP_FAILED) return NULL;
++            if (InterlockedCompareExchangePointer( (void **)&handle_cache[block], ptr, NULL ))
++                munmap( ptr, HANDLE_CACHE_BLOCK_SIZE * sizeof(LONG64) );
++        }
++    }
++    return &handle_cache[block][idx % HANDLE_CACHE_BLOCK_SIZE];
++}
++
++/* remember which key a new handle belongs to */
++void add_registry_handle( HANDLE handle, unsigned int key, unsigned int access )
++{
++    LONG64 *ptr;
++
++    if (handle && key && (ptr = get_entry_ptr( handle, TRUE )))
++        __atomic_store_n( ptr, make_entry( handle, key, access ), __ATOMIC_RELEASE );
++}
++
++/* forget a handle before it's closed; the caller must hold fd_cache_mutex */
++void remove_registry_handle( HANDLE handle )
++{
++    LONG64 *ptr;
++
++    if (handle && (ptr = get_entry_ptr( handle, FALSE ))) __atomic_store_n( ptr, 0, __ATOMIC_RELEASE );
++}
++
++/* the caller must hold fd_cache_mutex */
++static void map_registry(void)
++{
++    obj_handle_t token;
++    unsigned int size = 0;
++    int fd = -1;
++    void *ptr;
++
++    if (sizeof(void *) > sizeof(int) && !getenv( "LSW_NO_REGISTRY_CACHE" ))
++    {
++        SERVER_START_REQ( get_registry_shm )
++        {
++            if (!wine_server_call( req ))
++            {
++                size = reply->size;
++                fd = wine_server_receive_fd( &token );
++                assert( token == reply->token );
++            }
++        }
++        SERVER_END_REQ;
++    }
++    if (fd == -1)
++    {
++        shm_disabled = TRUE;
++        return;
++    }
++    ptr = mmap( NULL, size, PROT_READ, MAP_SHARED | MAP_NORESERVE, fd, 0 );
++    close( fd );
++    if (ptr == MAP_FAILED)
++    {
++        WARN( "could not map the registry\n" );
++        shm_disabled = TRUE;
++        return;
++    }
++    __atomic_store_n( &shm, ptr, __ATOMIC_RELEASE );
++}
++
++/* find out what a handle stands for; it's only cached if it's one of a key */
++static BOOL get_handle_entry( HANDLE handle, LONG64 *entry )
++{
++    LONG64 *ptr;
++    sigset_t sigset;
++
++    if (shm_disabled || !handle || !(ptr = get_entry_ptr( handle, TRUE ))) return FALSE;
++
++    *entry = __atomic_load_n( ptr, __ATOMIC_ACQUIRE );
++    if (!shm || (unsigned int)*entry <= ENTRY_KERNEL_HANDLE ||
++        ((unsigned int)*entry & ENTRY_KERNEL_HANDLE) != ((unsigned int)make_entry( handle, 0, 0 )))
++    {
++        server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++        if (!shm && !shm_disabled) map_registry();
++        *entry = 0;
++        if (shm)
++        {
++            SERVER_START_REQ( get_registry_key )
++            {
++                req->handle = wine_server_obj_handle( handle );
++                if (!wine_server_call( req )) *entry = make_entry( handle, reply->key, reply->access );
++            }
++            SERVER_END_REQ;
++            __atomic_store_n( ptr, *entry, __ATOMIC_RELEASE );
++        }
++        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    }
++    return ((unsigned int)*entry & ~ENTRY_KERNEL_HANDLE) > REGISTRY_SHM_NO_KEY;
++}
++
++static inline unsigned int entry_key( LONG64 entry )
++{
++    return (unsigned int)entry & ~ENTRY_KERNEL_HANDLE;
++}
++
++static inline unsigned int entry_access( LONG64 entry )
++{
++    return (ULONG64)entry >> 32;
++}
++
++
++/***********************************************************************
++ * Access to the shared memory.  Nothing in there can be relied on before end_read() has succeeded, so all
++ * offsets and sizes have to be checked, after they have been copied.
++ */
++
++static inline void barrier(void)
++{
++    __asm__ __volatile__( "" : : : "memory" );
++}
++
++static BOOL begin_read( unsigned int *seq )
++{
++    int i;
++
++    for (i = 0; i < 2000; i++)
++    {
++        *seq = __atomic_load_n( &header()->seq, __ATOMIC_ACQUIRE );
++        if (!(*seq & 1)) return TRUE;
++        YieldProcessor();
++    }
++    return FALSE;
++}
++
++static inline BOOL end_read( unsigned int seq )
++{
++    __atomic_thread_fence( __ATOMIC_ACQUIRE );
++    return __atomic_load_n( &header()->seq, __ATOMIC_RELAXED ) == seq;
++}
++
++/* the handle was still open while the key has been read */
++static inline BOOL check_entry( HANDLE handle, LONG64 entry )
++{
++    return __atomic_load_n( get_entry_ptr( handle, FALSE ), __ATOMIC_ACQUIRE ) == entry;
++}
++
++static inline const void *get_ptr( unsigned int offset, unsigned int len )
++{
++    unsigned int size = __atomic_load_n( &header()->size, __ATOMIC_ACQUIRE );
++
++    if (!offset || offset > size || len > size - offset) return NULL;
++    return shm + offset;
++}
++
++static BOOL get_key( unsigned int offset, struct registry_key_shm *key )
++{
++    const struct registry_key_shm *ptr = get_ptr( offset, sizeof(*key) );
++
++    if (!ptr) return FALSE;
++    *key = *ptr;
++    barrier();
++    return TRUE;
++}
++
++static const WCHAR *get_value( unsigned int offset, struct registry_value_shm *value )
++{
++    const struct registry_value_shm *ptr = get_ptr( offset, sizeof(*value) );
++
++    if (!ptr) return NULL;
++    *value = *ptr;
++    barrier();
++    return get_ptr( offset + offsetof( struct registry_value_shm, name ), value->name_len );
++}
++
++/* get an offset out of one of the arrays */
++static unsigned int get_array_entry( unsigned int array, unsigned int index )
++{
++    const unsigned int *ptr;
++
++    if (index >= REGISTRY_SHM_MAX_SIZE / sizeof(*ptr)) return 0;
++    if (!(ptr = get_ptr( array + index * sizeof(*ptr), sizeof(*ptr) ))) return 0;
++    return __atomic_load_n( ptr, __ATOMIC_RELAXED );
++}
++
++static inline WCHAR to_lower( const unsigned short *casemap, WCHAR ch )
++{
++    return ch + casemap[casemap[casemap[ch >> 8] + ((ch >> 4) & 0x0f)] + (ch & 0x0f)];
++}
++
++/* the order is the one of the server; the table never changes */
++static int compare_names( const WCHAR *name1, unsigned int len1, const WCHAR *name2, unsigned int len2 )
++{
++    const unsigned short *casemap = (const unsigned short *)(shm + header()->casemap);
++    unsigned int i, len = min( len1, len2 ) / sizeof(WCHAR);
++    int ret;
++
++    for (i = 0; i < len; i++)
++    {
++        WCHAR ch1 = __atomic_load_n( name1 + i, __ATOMIC_RELAXED ), ch2 = name2[i];
++        if (ch1 != ch2 && (ret = to_lower( casemap, ch1 ) - to_lower( casemap, ch2 ))) return ret;
++    }
++    return len1 - len2;
++}
++
++/* return the offset of a subkey, or 0 */
++static unsigned int find_subkey( const struct registry_key_shm *key, const WCHAR *name, unsigned int len )
++{
++    unsigned int offset, pos, min = 0, max = key->subkey_count;
++    struct registry_key_shm subkey;
++    const WCHAR *ptr;
++    int res;
++
++    while (min < max)
++    {
++        pos = min + (max - min) / 2;
++        offset = get_array_entry( key->subkeys, pos );
++        if (!get_key( offset, &subkey )) return 0;
++        if (!(ptr = get_ptr( subkey.name, subkey.name_len ))) return 0;
++        if (!(res = compare_names( ptr, subkey.name_len, name, len ))) return offset;
++        if (res > 0) max = pos;
++        else min = pos + 1;
++    }
++    return 0;
++}
++
++static BOOL find_value( const struct registry_key_shm *key, const WCHAR *name, unsigned int len,
++                        struct registry_value_shm *value )
++{
++    unsigned int pos, min = 0, max = key->value_count;
++    const WCHAR *ptr;
++    int res;
++
++    while (min < max)
++    {
++        pos = min + (max - min) / 2;
++        if (!(ptr = get_value( get_array_entry( key->values, pos ), value ))) return FALSE;
++        if (!(res = compare_names( ptr, value->name_len, name, len ))) return TRUE;
++        if (res > 0) max = pos;
++        else min = pos + 1;
++    }
++    return FALSE;
++}
++
++
++static BOOL get_key_value( HANDLE handle, LONG64 entry, const UNICODE_STRING *name, void *data, unsigned int size,
++                           int *type, unsigned int *total, unsigned int *status )
++{
++    struct registry_value_shm value;
++    struct registry_key_shm key;
++    unsigned int seq;
++    const void *ptr;
++    int i;
++
++    for (i = 0; i < MAX_TRIES; i++)
++    {
++        if (!begin_read( &seq )) return FALSE;
++        if (!get_key( entry_key( entry ), &key )) return FALSE;
++        if (key.flags & (KEY_DELETED | KEY_PREDEF)) return FALSE;
++        if (find_value( &key, name->Buffer, name->Length, &value ))
++        {
++            unsigned int len = min( size, value.len );
++
++            if (len && (ptr = get_ptr( value.data, len ))) memcpy( data, ptr, len );
++            *type = value.type;
++            *total = value.len;
++            *status = STATUS_SUCCESS;
++        }
++        else *status = STATUS_OBJECT_NAME_NOT_FOUND;
++        if (end_read( seq )) return check_entry( handle, entry );
++    }
++    return FALSE;
++}
++
++
++/***********************************************************************
++ *           shm_get_key_value
++ */
++BOOL shm_get_key_value( HANDLE handle, const UNICODE_STRING *name, void *data, unsigned int size,
++                        int *type, unsigned int *total, unsigned int *status )
++{
++    LONG64 entry;
++    BOOL ret;
++
++    if (!get_handle_entry( handle, &entry ) || !(entry_access( entry ) & KEY_QUERY_VALUE)) return FALSE;
++
++    __TRY
++    {
++        ret = get_key_value( handle, entry, name, data, size, type, total, status );
++    }
++    __EXCEPT
++    {
++        *status = STATUS_ACCESS_VIOLATION;
++        ret = TRUE;
++    }
++    __ENDTRY
++    return ret;
++}
++
++
++static BOOL enum_key_value( HANDLE handle, LONG64 entry, unsigned int index, KEY_VALUE_INFORMATION_CLASS info_class, void *data,
++                            unsigned int size, int *type, unsigned int *total, unsigned int *namelen,
++                            unsigned int *datalen, unsigned int *status )
++{
++    struct registry_value_shm value;
++    struct registry_key_shm key;
++    const WCHAR *name;
++    const void *ptr;
++    unsigned int seq;
++    int i;
++
++    for (i = 0; i < MAX_TRIES; i++)
++    {
++        if (!begin_read( &seq )) return FALSE;
++        if (!get_key( entry_key( entry ), &key )) return FALSE;
++        if (key.flags & (KEY_DELETED | KEY_PREDEF)) return FALSE;
++        *status = STATUS_NO_MORE_ENTRIES;
++        if (index < key.value_count && (name = get_value( get_array_entry( key.values, index ), &value )))
++        {
++            *namelen = info_class == KeyValuePartialInformation ? 0 : min( value.name_len, size );
++            if (*namelen) memcpy( data, name, *namelen );
++            *datalen = info_class == KeyValueBasicInformation ? 0 : min( value.len, size - *namelen );
++            if (*datalen && (ptr = get_ptr( value.data, *datalen ))) memcpy( (char *)data + *namelen, ptr, *datalen );
++            *type = value.type;
++            *total = 0;
++            if (info_class != KeyValuePartialInformation) *total += value.name_len;
++            if (info_class != KeyValueBasicInformation) *total += value.len;
++            *status = STATUS_SUCCESS;
++        }
++        if (end_read( seq )) return check_entry( handle, entry );
++    }
++    return FALSE;
++}
++
++
++/***********************************************************************
++ *           shm_enum_key_value
++ */
++BOOL shm_enum_key_value( HANDLE handle, unsigned int index, KEY_VALUE_INFORMATION_CLASS info_class, void *data,
++                         unsigned int size, int *type, unsigned int *total, unsigned int *namelen,
++                         unsigned int *datalen, unsigned int *status )
++{
++    LONG64 entry;
++    BOOL ret;
++
++    if (!get_handle_entry( handle, &entry ) || !(entry_access( entry ) & KEY_QUERY_VALUE)) return FALSE;
++
++    __TRY
++    {
++        ret = enum_key_value( handle, entry, index, info_class, data, size, type, total, namelen, datalen, status );
++    }
++    __EXCEPT
++    {
++        *status = STATUS_ACCESS_VIOLATION;
++        ret = TRUE;
++    }
++    __ENDTRY
++    return ret;
++}
++
++
++/* copy the path of a key to the end of a buffer */
++static WCHAR *get_full_name( const struct registry_key_shm *key, WCHAR *buffer, WCHAR *end )
++{
++    struct registry_key_shm parent = *key;
++    unsigned int offset = 0, len;
++    const WCHAR *name;
++
++    for (;;)
++    {
++        len = parent.name_len / sizeof(WCHAR);
++        if (len >= end - buffer) return NULL;
++        if (!(name = get_ptr( parent.name, len * sizeof(WCHAR) ))) return NULL;
++        end -= len;
++        memcpy( end, name, len * sizeof(WCHAR) );
++        *--end = '\\';
++        if (!parent.parent) break;
++        offset = parent.parent;
++        if (!get_key( offset, &parent )) return NULL;
++    }
++    return offset == header()->root ? end : NULL;
++}
++
++
++static BOOL enum_key( HANDLE handle, LONG64 entry, int index, KEY_INFORMATION_CLASS info_class, void *data,
++                      unsigned int size, struct enum_key_reply *reply, unsigned int *status )
++{
++    WCHAR path[1024], *full_name = NULL;
++    struct registry_key_shm key;
++    unsigned int seq, name_len, class_len, len;
++    const void *name;
++    int i;
++
++    for (i = 0; i < MAX_TRIES; i++)
++    {
++        if (!begin_read( &seq )) return FALSE;
++        if (!get_key( entry_key( entry ), &key )) return FALSE;
++        if (key.flags & (KEY_DELETED | KEY_PREDEF)) return FALSE;
++        *status = STATUS_NO_MORE_ENTRIES;
++        if (index == -1 || ((unsigned int)index < key.subkey_count &&
++                            get_key( get_array_entry( key.subkeys, index ), &key )))
++        {
++            name = get_ptr( key.name, key.name_len );
++            name_len = key.name_len;
++            class_len = key.class_len;
++
++            switch (info_class)
++            {
++            case KeyNameInformation:
++                if (!(full_name = get_full_name( &key, path, path + ARRAY_SIZE(path) ))) return FALSE;
++                name = full_name;
++                name_len = (path + ARRAY_SIZE(path) - full_name) * sizeof(WCHAR);
++                /* fall through */
++            case KeyBasicInformation:
++            case KeyCachedInformation:
++                class_len = 0;
++                break;
++            case KeyNodeInformation:
++                break;
++            case KeyFullInformation:
++                name_len = 0;
++                break;
++            default:
++                return FALSE;
++            }
++
++            /* the server has to find the longest names again */
++            if ((info_class == KeyFullInformation || info_class == KeyCachedInformation) &&
++                (key.max_subkey == ~0u || key.max_class == ~0u || key.max_value == ~0u || key.max_data == ~0u))
++                return FALSE;
++
++            memset( reply, 0, sizeof(*reply) );
++            reply->subkeys    = key.subkey_count;
++            reply->max_subkey = key.max_subkey;
++            reply->max_class  = key.max_class;
++            reply->values     = key.value_count;
++            reply->max_value  = key.max_value;
++            reply->max_data   = key.max_data;
++            reply->modif      = key.modif;
++
++            if (info_class == KeyCachedInformation)
++            {
++                reply->namelen = name_len;
++                name_len = 0;
++            }
++            reply->total = name_len + class_len;
++            len = min( name_len, size );
++            if (info_class == KeyNameInformation) reply->namelen = name_len;
++            else if (info_class != KeyCachedInformation) reply->namelen = len;
++            if (len && name) memcpy( data, name, len );
++            reply->__header.reply_size = len;
++            len = min( class_len, size - len );
++            if (len && (name = get_ptr( key.class, len )))
++            {
++                memcpy( (char *)data + reply->__header.reply_size, name, len );
++                reply->__header.reply_size += len;
++            }
++            *status = STATUS_SUCCESS;
++        }
++        if (end_read( seq )) return check_entry( handle, entry );
++    }
++    return FALSE;
++}
++
++
++/***********************************************************************
++ *           shm_enum_key
++ */
++BOOL shm_enum_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_class, void *data, unsigned int size,
++                   struct enum_key_reply *reply, unsigned int *status )
++{
++    LONG64 entry;
++    BOOL ret;
++
++    if (!get_handle_entry( handle, &entry )) return FALSE;
++    if (index != -1 && !(entry_access( entry ) & KEY_ENUMERATE_SUB_KEYS)) return FALSE;
++
++    __TRY
++    {
++        ret = enum_key( handle, entry, index, info_class, data, size, reply, status );
++    }
++    __EXCEPT
++    {
++        *status = STATUS_ACCESS_VIOLATION;
++        ret = TRUE;
++    }
++    __ENDTRY
++    return ret;
++}
++
++
++/***********************************************************************
++ * Lookup of keys, with the same rules as in the server.  Keys can only be opened with a request, but many
++ * programs look for keys that don't exist.
++ */
++
++enum lookup_result { LOOKUP_UNKNOWN, LOOKUP_FOUND, LOOKUP_MISSING };
++
++static unsigned int get_path_element( const WCHAR *path, unsigned int len )
++{
++    unsigned int i;
++
++    for (i = 0; i < len / sizeof(WCHAR); i++) if (path[i] == '\\') break;
++    return i * sizeof(WCHAR);
++}
++
++static BOOL is_wow6432node( const WCHAR *name, unsigned int len )
++{
++    static const WCHAR wow6432nodeW[] = {'W','o','w','6','4','3','2','N','o','d','e'};
++
++    len = get_path_element( name, len );
++    return len == sizeof(wow6432nodeW) && !compare_names( name, len, wow6432nodeW, len );
++}
++
++/* find the 32-bit counterpart of a key */
++static unsigned int get_wow6432node( unsigned int offset, int depth )
++{
++    struct registry_key_shm key, parent;
++    unsigned int ret;
++    const WCHAR *name;
++
++    if (!offset || depth > 512 || !get_key( offset, &key )) return 0;
++    if (key.wow6432node) return key.wow6432node;
++    if (key.parent)
++    {
++        if (!get_key( key.parent, &parent )) return 0;
++        if (parent.wow6432node == offset) return offset;
++    }
++    if (!(ret = get_wow6432node( key.parent, depth + 1 ))) return offset;
++    if (!get_key( ret, &parent ) || !(name = get_ptr( key.name, key.name_len ))) return 0;
++    return find_subkey( &parent, name, key.name_len );
++}
++
++static enum lookup_result lookup_key( unsigned int *offset, const WCHAR *name, unsigned int len, BOOL wow64, int depth )
++{
++    static const WCHAR registryW[] = {'\\','R','e','g','i','s','t','r','y'};
++    static const WCHAR symlinkW[] = {'S','y','m','b','o','l','i','c','L','i','n','k','V','a','l','u','e'};
++    struct registry_key_shm key;
++    unsigned int elem, next, found;
++
++    if (depth > 4) return LOOKUP_UNKNOWN;
++
++    if (!*offset)
++    {
++        if (len <= sizeof(registryW) || compare_names( name, sizeof(registryW), registryW, sizeof(registryW) ))
++            return LOOKUP_UNKNOWN;
++        name += ARRAY_SIZE(registryW);
++        len -= sizeof(registryW);
++        if (*name != '\\') return LOOKUP_UNKNOWN;
++        while (len && *name == '\\')
++        {
++            name++;
++            len -= sizeof(WCHAR);
++        }
++        *offset = header()->root;
++    }
++
++    for (;;)
++    {
++        if (!len || !get_key( *offset, &key ) || (key.flags & (KEY_DELETED | KEY_APPROOT))) return LOOKUP_UNKNOWN;
++
++        if (key.flags & KEY_SYMLINK)
++        {
++            struct registry_value_shm value;
++            WCHAR target[MAX_NAME_LEN];
++            const void *ptr;
++
++            if (!find_value( &key, symlinkW, sizeof(symlinkW), &value ) || value.len > sizeof(target) ||
++                !(ptr = get_ptr( value.data, value.len )))
++                return LOOKUP_UNKNOWN;
++            memcpy( target, ptr, value.len );
++            *offset = 0;
++            if (lookup_key( offset, target, value.len & ~1, FALSE, depth + 1 ) != LOOKUP_FOUND) return LOOKUP_UNKNOWN;
++            if (!get_key( *offset, &key ) || (key.flags & (KEY_DELETED | KEY_SYMLINK | KEY_APPROOT)))
++                return LOOKUP_UNKNOWN;
++        }
++
++        elem = get_path_element( name, len );
++        if (!elem || elem > MAX_NAME_LEN * sizeof(WCHAR)) return LOOKUP_UNKNOWN;
++        for (next = elem; next < len; next += sizeof(WCHAR)) if (name[next / sizeof(WCHAR)] != '\\') break;
++
++        found = find_subkey( &key, name, elem );
++        if (!found && (key.flags & KEY_WOWREFLECT) && wow64)
++        {
++            /* try in the 64-bit parent */
++            if (!get_key( key.parent, &key )) return LOOKUP_UNKNOWN;
++            found = find_subkey( &key, name, elem );
++        }
++        if (!found) return LOOKUP_MISSING;
++
++        name += next / sizeof(WCHAR);
++        len -= next;
++        *offset = found;
++        if (!len) return LOOKUP_FOUND;
++
++        if (wow64 && !is_wow6432node( name, len ))
++        {
++            if (!get_key( found, &key )) return LOOKUP_UNKNOWN;
++            if (key.wow6432node) *offset = key.wow6432node;
++        }
++    }
++}
++
++
++static BOOL is_key_missing( const OBJECT_ATTRIBUTES *attr, LONG64 entry, ACCESS_MASK access )
++{
++    const WCHAR *name = attr->ObjectName->Buffer;
++    unsigned int len = attr->ObjectName->Length, seq, offset, root = entry_key( entry );
++    enum lookup_result ret;
++    int i;
++
++    if (!is_wow64()) access = (access & ~KEY_WOW64_32KEY) | KEY_WOW64_64KEY;
++
++    for (i = 0; i < MAX_TRIES; i++)
++    {
++        struct registry_key_shm key;
++
++        if (!begin_read( &seq )) return FALSE;
++        offset = root;
++        if (root && (!get_key( root, &key ) || (key.flags & KEY_DELETED))) return FALSE;
++        if (root && !(access & KEY_WOW64_64KEY) && !is_wow6432node( name, len ))
++        {
++            unsigned int node = get_wow6432node( root, 0 );
++
++            if (node && ((access & KEY_WOW64_32KEY) || (get_key( node, &key ) && (key.flags & KEY_WOWREFLECT))))
++                offset = node;
++        }
++        ret = lookup_key( &offset, name, len, !(access & KEY_WOW64_64KEY), 0 );
++        if (ret != LOOKUP_MISSING) return FALSE;
++        if (end_read( seq )) return !root || check_entry( attr->RootDirectory, entry );
++    }
++    return FALSE;
++}
++
++
++/***********************************************************************
++ *           shm_is_key_missing
++ */
++BOOL shm_is_key_missing( const OBJECT_ATTRIBUTES *attr, ACCESS_MASK access )
++{
++    LONG64 entry = 0;
++    BOOL ret;
++
++    if (!attr->ObjectName->Length || attr->ObjectName->Length >= 65534) return FALSE;
++    if (attr->RootDirectory)
++    {
++        if (!get_handle_entry( attr->RootDirectory, &entry )) return FALSE;
++    }
++    else if (!shm) return FALSE;
++
++    __TRY
++    {
++        ret = is_key_missing( attr, entry, access );
++    }
++    __EXCEPT
++    {
++        ret = FALSE;
++    }
++    __ENDTRY
++    return ret;
++}
++
++
++/***********************************************************************
++ *           shm_is_value_set
++ *
++ * Check whether a value is already what a program sets it to, which changes nothing then.
++ */
++BOOL shm_is_value_set( HANDLE handle, const UNICODE_STRING *name, unsigned int type,
++                       const void *data, unsigned int size )
++{
++    struct registry_value_shm value;
++    struct registry_key_shm key;
++    unsigned int seq;
++    const void *ptr;
++    LONG64 entry;
++    BOOL ret = FALSE;
++
++    if (!get_handle_entry( handle, &entry ) || !(entry_access( entry ) & KEY_SET_VALUE)) return FALSE;
++
++    __TRY
++    {
++        if (begin_read( &seq ) && get_key( entry_key( entry ), &key ) &&
++            !(key.flags & (KEY_DELETED | KEY_PREDEF | KEY_SYMLINK)) &&
++            find_value( &key, name->Buffer, name->Length, &value ) && value.type == type && value.len == size &&
++            (!size || ((ptr = get_ptr( value.data, size )) && !memcmp( ptr, data, size ))))
++            ret = end_read( seq ) && check_entry( handle, entry );
++    }
++    __EXCEPT
++    {
++        ret = FALSE;
++    }
++    __ENDTRY
++    return ret;
++}
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index e063c4b5..c31f4416 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1074,6 +1074,7 @@ unsigned int server_queue_process_apc( HANDLE process, const union apc_call *cal
+ 
+             /* remove the handle from the cache, get_apc_result will close it for us */
+             close_inproc_sync( handle );
++            remove_registry_handle( handle );
+ 
+             SERVER_START_REQ( get_apc_result )
+             {
+@@ -2073,6 +2074,7 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+     {
+         fd = remove_fd_from_cache( source );
+         close_inproc_sync( source );
++        remove_registry_handle( source );
+     }
+ 
+     SERVER_START_REQ( dup_handle )
+@@ -2145,6 +2147,7 @@ NTSTATUS close_object( HANDLE handle )
+      * retrieve it again */
+     fd = remove_fd_from_cache( handle );
+     close_inproc_sync( handle );
++    remove_registry_handle( handle );
+ 
+     SERVER_START_REQ( close_handle )
+     {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 82fd5aae..7eda90ba 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -496,6 +496,22 @@ extern NTSTATUS set_value_key( HANDLE key, const UNICODE_STRING *name, ULONG ind
+                                const void *data, ULONG count );
+ extern NTSTATUS delete_value_key( HANDLE key, const UNICODE_STRING *name );
+ extern NTSTATUS flush_key( HANDLE key );
++
++/* registry functions that read the shared memory of the server */
++struct enum_key_reply;
++extern void add_registry_handle( HANDLE handle, unsigned int key, unsigned int access );
++extern void remove_registry_handle( HANDLE handle );
++extern BOOL shm_is_key_missing( const OBJECT_ATTRIBUTES *attr, ACCESS_MASK access );
++extern BOOL shm_get_key_value( HANDLE handle, const UNICODE_STRING *name, void *data, unsigned int size,
++                               int *type, unsigned int *total, unsigned int *status );
++extern BOOL shm_enum_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_class, void *data, unsigned int size,
++                          struct enum_key_reply *reply, unsigned int *status );
++extern BOOL shm_enum_key_value( HANDLE handle, unsigned int index, KEY_VALUE_INFORMATION_CLASS info_class, void *data,
++                                unsigned int size, int *type, unsigned int *total, unsigned int *namelen,
++                                unsigned int *datalen, unsigned int *status );
++extern BOOL shm_is_value_set( HANDLE handle, const UNICODE_STRING *name, unsigned int type,
++                              const void *data, unsigned int size );
++
+ extern NTSTATUS load_key( const OBJECT_ATTRIBUTES *attr, OBJECT_ATTRIBUTES *file, ULONG flags, HANDLE trustkey,
+                           HANDLE event, ACCESS_MASK access, HANDLE *roothandle, IO_STATUS_BLOCK *iostatus );
+ extern NTSTATUS unload_key( OBJECT_ATTRIBUTES *attr );
+-- 
+2.43.0
+

@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 08:44:12 +0000
+Subject: [PATCH] wineusb.sys: Finish requests to abort a pipe after its
+ transfers.
+
+They were finished at once.  Libraries such as that of libusb-win32 free the
+buffers of the transfers when the driver says that it has aborted them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/wineusb.sys/urb.c     | 101 +++++++++++++++++++++++++++++++++----
+ dlls/wineusb.sys/wineusb.c |   1 +
+ dlls/wineusb.sys/wineusb.h |   2 +
+ 3 files changed, 95 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/wineusb.sys/urb.c b/dlls/wineusb.sys/urb.c
+index 86e9feac..c82dff2f 100644
+--- a/dlls/wineusb.sys/urb.c
++++ b/dlls/wineusb.sys/urb.c
+@@ -45,12 +45,23 @@ struct usb_request
+     BOOL short_ok;
+     BOOL cancel_called;         /* the cancel routine has seen the request */
+     BOOL completed;             /* the cancel routine has to complete the IRP */
++    BOOL finished;              /* only in the list for those who wait for the driver */
++    ULONG sequence;
+     void *data;                 /* where to copy what a control transfer has read */
+     struct usb_iso_packet *packets;
+     struct usb_transfer transfer;
+     BYTE buffer[1];
+ };
+ 
++/* a request to abort a pipe, which ends after the transfers */
++struct abort_request
++{
++    LIST_ENTRY entry;
++    IRP *irp;
++    ULONG pipe;
++    ULONG sequence;             /* later transfers don't matter */
++};
++
+ /* Everything that is needed for a transfer is in the handle of a pipe. */
+ 
+ #define PIPE_MARK 0x01000000
+@@ -162,18 +173,62 @@ static void cancel_transfer( struct usb_request *request )
+     WINE_UNIX_CALL( unix_usb_cancel_transfer, &params );
+ }
+ 
+-static void complete_irp( struct usb_request *request )
++/* must be called with the lock held */
++static BOOL has_older_request( struct usb_device *device, ULONG pipe, ULONG sequence )
++{
++    LIST_ENTRY *entry;
++
++    for (entry = device->requests.Flink; entry != &device->requests; entry = entry->Flink)
++    {
++        struct usb_request *request = CONTAINING_RECORD( entry, struct usb_request, entry );
++        if (request->pipe == pipe && (LONG)(request->sequence - sequence) < 0) return TRUE;
++    }
++    return FALSE;
++}
++
++/* the driver has the request back */
++static void remove_request( struct usb_request *request )
+ {
+     struct usb_device *device = request->device;
++    LIST_ENTRY *entry, *next, done;
++
++    InitializeListHead( &done );
++    EnterCriticalSection( &wineusb_cs );
++    RemoveEntryList( &request->entry );
++    for (entry = device->aborts.Flink; entry != &device->aborts; entry = next)
++    {
++        struct abort_request *abort = CONTAINING_RECORD( entry, struct abort_request, entry );
++
++        next = entry->Flink;
++        if (has_older_request( device, abort->pipe, abort->sequence )) continue;
++        RemoveEntryList( entry );
++        InsertTailList( &done, entry );
++    }
++    LeaveCriticalSection( &wineusb_cs );
++    release_request( request );
++
++    while (!IsListEmpty( &done ))
++    {
++        struct abort_request *abort = CONTAINING_RECORD( RemoveHeadList( &done ), struct abort_request, entry );
++
++        abort->irp->IoStatus.Status = STATUS_SUCCESS;
++        IoCompleteRequest( abort->irp, IO_NO_INCREMENT );
++        free( abort );
++        release_requests( device );
++    }
++    release_requests( device );
++}
++
++static void complete_irp( struct usb_request *request )
++{
+     IRP *irp = request->irp;
+ 
+     TRACE( "irp %p, status %#lx.\n", irp, request->status );
+ 
+     irp->IoStatus.Status = request->status;
+     irp->IoStatus.Information = 0;
+-    release_request( request );
+     IoCompleteRequest( irp, IO_NO_INCREMENT );
+-    release_requests( device );
++    remove_request( request );
+ }
+ 
+ static void WINAPI cancel_irp( DEVICE_OBJECT *device_obj, IRP *irp )
+@@ -238,8 +293,9 @@ static void finish_request( struct usb_request *request )
+     BOOL complete = TRUE;
+ 
+     EnterCriticalSection( &wineusb_cs );
+-    RemoveEntryList( &request->entry );
+-    if (request->irp && !IoSetCancelRoutine( request->irp, NULL ) && !request->cancel_called)
++    request->finished = TRUE;
++    if (!request->irp) RemoveEntryList( &request->entry );
++    else if (!IoSetCancelRoutine( request->irp, NULL ) && !request->cancel_called)
+     {
+         /* the cancel routine is about to run */
+         request->completed = TRUE;
+@@ -278,6 +334,7 @@ static NTSTATUS submit_request( struct usb_request *request )
+     EnterCriticalSection( &wineusb_cs );
+     request->device->request_count++;
+     KeClearEvent( &request->device->idle );
++    request->sequence = request->device->sequence++;
+     InsertTailList( &request->device->requests, &request->entry );
+     if (irp)
+     {
+@@ -313,11 +370,40 @@ void cancel_requests( struct usb_device *device, HANDLE pipe )
+     for (entry = device->requests.Flink; entry != &device->requests; entry = entry->Flink)
+     {
+         struct usb_request *request = CONTAINING_RECORD( entry, struct usb_request, entry );
++        if (request->finished) continue;
+         if (!pipe || request->pipe == HandleToULong( pipe )) cancel_transfer( request );
+     }
+     LeaveCriticalSection( &wineusb_cs );
+ }
+ 
++/* It ends after the transfers that it is for, as on Windows: there are libraries that free their buffers then. */
++static NTSTATUS abort_pipe( struct usb_device *device, IRP *irp, URB *urb )
++{
++    struct abort_request *abort;
++    BOOL wait;
++
++    if (!urb->UrbPipeRequest.PipeHandle) return fail_urb( urb, USBD_STATUS_INVALID_PIPE_HANDLE );
++    if (!(abort = malloc( sizeof(*abort) ))) return finish_urb( urb, STATUS_NO_MEMORY );
++    abort->irp = irp;
++    abort->pipe = HandleToULong( urb->UrbPipeRequest.PipeHandle );
++
++    urb->UrbHeader.Status = USBD_STATUS_SUCCESS;
++    EnterCriticalSection( &wineusb_cs );
++    abort->sequence = device->sequence;
++    if ((wait = has_older_request( device, abort->pipe, abort->sequence )))
++    {
++        IoMarkIrpPending( irp );
++        device->request_count++;
++        InsertTailList( &device->aborts, &abort->entry );
++        cancel_requests( device, urb->UrbPipeRequest.PipeHandle );
++    }
++    LeaveCriticalSection( &wineusb_cs );
++
++    if (wait) return STATUS_PENDING;
++    free( abort );
++    return STATUS_SUCCESS;
++}
++
+ /***********************************************************************
+  * control requests
+  */
+@@ -790,10 +876,7 @@ NTSTATUS submit_urb( struct usb_device *device, IRP *irp, URB *urb )
+         return select_interface( device, urb );
+ 
+     case URB_FUNCTION_ABORT_PIPE:
+-        /* the driver gets this back before the transfers end, which is allowed */
+-        if (!urb->UrbPipeRequest.PipeHandle) return fail_urb( urb, USBD_STATUS_INVALID_PIPE_HANDLE );
+-        cancel_requests( device, urb->UrbPipeRequest.PipeHandle );
+-        return finish_urb( urb, STATUS_SUCCESS );
++        return abort_pipe( device, irp, urb );
+ 
+     case URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL:
+     case URB_FUNCTION_SYNC_CLEAR_STALL:
+diff --git a/dlls/wineusb.sys/wineusb.c b/dlls/wineusb.sys/wineusb.c
+index d00a47f9..bd00c1ac 100644
+--- a/dlls/wineusb.sys/wineusb.c
++++ b/dlls/wineusb.sys/wineusb.c
+@@ -192,6 +192,7 @@ static struct usb_device *create_device( struct usb_device *parent, enum device_
+     device->parent = parent;
+     list_init( &device->children );
+     InitializeListHead( &device->requests );
++    InitializeListHead( &device->aborts );
+     KeInitializeEvent( &device->idle, NotificationEvent, TRUE );
+     if (type == USB_ROOT_HUB || type == USB_HUB) device->hub_number = ++hub_index;
+     return device;
+diff --git a/dlls/wineusb.sys/wineusb.h b/dlls/wineusb.sys/wineusb.h
+index 3761ba9d..61773059 100644
+--- a/dlls/wineusb.sys/wineusb.h
++++ b/dlls/wineusb.sys/wineusb.h
+@@ -65,6 +65,8 @@ struct usb_device
+     UNICODE_STRING interface_name;  /* symbolic link */
+ 
+     LIST_ENTRY requests;
++    LIST_ENTRY aborts;              /* requests to abort a pipe */
++    ULONG sequence;                 /* number of the next request */
+     ULONG request_count;            /* can be more than there are in the list */
+     KEVENT idle;                    /* no requests */
+ };
+-- 
+2.43.0
+

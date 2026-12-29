@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build Microsoft's Kernel-Mode Driver Framework, Wdf01000.sys, for both
-# architectures.  Needs a finished Wine build for its tools.
+# architectures.  It also serves drivers for UMDF 2, see wudfx02000.dll of
+# LSW's Wine.  Needs a finished Wine build for its tools.
 set -e
 . "$(dirname "$0")/versions.sh"
 [ -x "$OBJ/wine/tools/winebuild/winebuild" ] || { echo "build Wine first (scripts/build-wine.sh)" >&2; exit 1; }
@@ -15,8 +16,8 @@ src=$OBJ/kmdf/src-$id
 if [ ! -d "$src" ]; then
 	mkdir -p "$OBJ/kmdf"
 	new=$(mktemp -d "$OBJ/kmdf/new.XXXXXX")
-	git -C "$SRC/kmdf" archive "$KMDF_REV:src" framework/kmdf framework/shared publicinc/wdf/kmdf |
-		tar -x -C "$new"
+	git -C "$SRC/kmdf" archive "$KMDF_REV:src" framework/kmdf framework/shared publicinc/wdf/kmdf \
+		publicinc/wdf/umdf/2.33 | tar -x -C "$new"
 	find "$new" -depth -mindepth 1 -name '*[A-Z]*' | while read -r f; do
 		mv "$f" "${f%/*}/$(echo "${f##*/}" | tr '[:upper:]' '[:lower:]')"
 	done

@@ -1,0 +1,915 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 08:16:09 +0000
+Subject: [PATCH] diskfs.sys: Support files that Windows has compressed.
+
+Windows 10 compresses its own programs, and what "compact /exe" is used for,
+with XPRESS or LZX.  The data is in a stream then, and the file is a reparse
+point without contents.  Programs see a normal file, and changing it makes it
+one, like on Windows.
+---
+ dlls/diskfs.sys/Makefile.in |   3 +-
+ dlls/diskfs.sys/diskfs.h    |   5 +
+ dlls/diskfs.sys/main.c      |  24 +++
+ dlls/diskfs.sys/ntfs.c      | 286 ++++++++++++++++++++++++++++++-
+ dlls/diskfs.sys/wof.c       | 333 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 641 insertions(+), 10 deletions(-)
+ create mode 100644 dlls/diskfs.sys/wof.c
+
+diff --git a/dlls/diskfs.sys/Makefile.in b/dlls/diskfs.sys/Makefile.in
+index b5eb3775..84111a7c 100644
+--- a/dlls/diskfs.sys/Makefile.in
++++ b/dlls/diskfs.sys/Makefile.in
+@@ -11,4 +11,5 @@ SOURCES = \
+ 	iso.c \
+ 	main.c \
+ 	ntfs.c \
+-	udf.c
++	udf.c \
++	wof.c
+diff --git a/dlls/diskfs.sys/diskfs.h b/dlls/diskfs.sys/diskfs.h
+index 85496560..82ea3a65 100644
+--- a/dlls/diskfs.sys/diskfs.h
++++ b/dlls/diskfs.sys/diskfs.h
+@@ -46,6 +46,7 @@ struct file_info
+     ULONG     reparse_tag;
+     ULONG     links;
+     ULONG     ea_size;
++    BOOL      packed;          /* like those of other programs, but Windows has compressed it in its own way */
+     LONGLONG  creation_time;
+     LONGLONG  access_time;
+     LONGLONG  write_time;
+@@ -340,6 +341,10 @@ const struct run *find_run( const struct run_list *list, ULONGLONG file_cluster
+ NTSTATUS access_runs( struct volume *volume, const struct run_list *list, ULONGLONG data_start, ULONGLONG pos,
+                       void *buffer, ULONG size, BOOL write );
+ 
++/* wof.c */
++extern const ULONG wof_workspace_size;
++NTSTATUS wof_decompress( void *workspace, ULONG algorithm, const void *src, ULONG src_size, void *dst, ULONG size );
++
+ /* main.c */
+ void set_header_sizes( struct node *node );
+ LONGLONG make_time( int year, int month, int day, int hour, int minute, int second, int ms );
+diff --git a/dlls/diskfs.sys/main.c b/dlls/diskfs.sys/main.c
+index 40ec3467..80016e62 100644
+--- a/dlls/diskfs.sys/main.c
++++ b/dlls/diskfs.sys/main.c
+@@ -2176,6 +2176,25 @@ static NTSTATUS query_information( struct volume *volume, IRP *irp )
+         used += header;
+         break;
+     }
++    case FileCompressionInformation:
++    {
++        FILE_COMPRESSION_INFORMATION *info = buffer;
++
++        CHECK_SIZE( FILE_COMPRESSION_INFORMATION );
++        memset( info, 0, sizeof(*info) );
++        if ((node->info.attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) || node->info.packed)
++            info->CompressedFileSize.QuadPart = node->info.alloc_size;
++        else
++            info->CompressedFileSize.QuadPart = node->info.size;
++        if (node->info.attributes & FILE_ATTRIBUTE_COMPRESSED)
++        {
++            info->CompressionFormat    = COMPRESSION_FORMAT_LZNT1;
++            info->ChunkShift           = 12;
++            info->CompressionUnitShift = 16;
++            while ((1u << info->ClusterShift) < volume->cluster_size) info->ClusterShift++;
++        }
++        break;
++    }
+     case FileNetworkOpenInformation:
+     {
+         FILE_NETWORK_OPEN_INFORMATION *info = buffer;
+@@ -3486,6 +3505,11 @@ static NTSTATUS user_control( struct volume *volume, IRP *irp )
+     case FSCTL_GET_NTFS_VOLUME_DATA:
+         return other_control( volume, node, irp, code, in_size, out_size );
+ 
++    case FSCTL_GET_EXTERNAL_BACKING:
++    case FSCTL_DELETE_EXTERNAL_BACKING:
++        if (node->is_volume || node->is_stream) return STATUS_INVALID_PARAMETER;
++        return other_control( volume, node, irp, code, in_size, out_size );
++
+     case FSCTL_REQUEST_OPLOCK_LEVEL_1:
+     case FSCTL_REQUEST_OPLOCK_LEVEL_2:
+     case FSCTL_REQUEST_BATCH_OPLOCK:
+diff --git a/dlls/diskfs.sys/ntfs.c b/dlls/diskfs.sys/ntfs.c
+index da660887..b0810b19 100644
+--- a/dlls/diskfs.sys/ntfs.c
++++ b/dlls/diskfs.sys/ntfs.c
+@@ -148,6 +148,7 @@ struct ntfs_file
+     BOOL           moved;           /* the contents left the record, the directories don't know the new size */
+     const struct index_type *index;
+     struct cursor *cursors;
++    ULONG          packed_algorithm; /* if the contents are in a stream */
+ };
+ 
+ /* what an attribute is going to contain */
+@@ -196,6 +197,10 @@ struct ntfs_volume
+     FAST_MUTEX        cursor_mutex;
+     ULONG             cursor_id;
+     ULONG             cursor_use;
++    FAST_MUTEX        chunk_mutex;  /* for the last part of a packed file that was read */
++    BYTE             *chunk;
++    ULONGLONG         chunk_file;
++    ULONGLONG         chunk_number;
+ };
+ 
+ struct index_node
+@@ -226,6 +231,7 @@ static NTSTATUS free_record( struct volume *volume, ULONGLONG number );
+ static NTSTATUS ntfs_update( struct node *node );
+ static NTSTATUS make_nonresident( struct volume *volume, struct attr *attr );
+ static NTSTATUS mark_volume( struct volume *volume );
++static NTSTATUS unpack_file( struct node *node, BOOL keep );
+ 
+ static inline ULONGLONG get_ref( const struct ntfs_file *file )
+ {
+@@ -2544,19 +2550,25 @@ static NTSTATUS remove_key( struct volume *volume, struct ntfs_file *file, const
+  *           names
+  */
+ 
++/* programs don't see everything */
++static ULONG get_disk_attributes( const struct file_info *info )
++{
++    return info->attributes | (info->packed ? FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE : 0);
++}
++
+ static void set_key_info( BYTE *key, const struct file_info *info )
+ {
+-    ULONG flags = info->attributes & (STORED_ATTRIBUTES | OTHER_ATTRIBUTES);
++    ULONG flags = get_disk_attributes( info ) & (STORED_ATTRIBUTES | OTHER_ATTRIBUTES);
+     BOOL directory = !!(info->attributes & FILE_ATTRIBUTE_DIRECTORY);
+ 
+     put_u64( key + 0x08, info->creation_time );
+     put_u64( key + 0x10, info->write_time );
+     put_u64( key + 0x18, info->change_time );
+     put_u64( key + 0x20, info->access_time );
+-    put_u64( key + 0x28, directory ? 0 : info->alloc_size );
++    put_u64( key + 0x28, directory || info->packed ? 0 : info->alloc_size );
+     put_u64( key + 0x30, directory ? 0 : info->size );
+     put_u32( key + 0x38, flags | (directory ? KEY_DIRECTORY : 0) );
+-    put_u32( key + 0x3c, (flags & FILE_ATTRIBUTE_REPARSE_POINT) ? info->reparse_tag : info->ea_size );
++    put_u32( key + 0x3c, info->packed ? IO_REPARSE_TAG_WOF : (flags & FILE_ATTRIBUTE_REPARSE_POINT) ? info->reparse_tag : info->ea_size );
+ }
+ 
+ /* key must have space for the longest name; returns the size */
+@@ -2614,6 +2626,13 @@ static BOOL is_system_entry( const BYTE *entry )
+     return ref_number( get_u64( entry )) < 16;
+ }
+ 
++static void hide_packing( struct file_info *info )
++{
++    info->packed = TRUE;
++    info->attributes &= ~(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE);
++    info->reparse_tag = 0;
++}
++
+ static void set_entry_info( struct volume *volume, struct node *dir, const BYTE *entry, struct file_info *info )
+ {
+     const BYTE *key = entry_key( entry );
+@@ -2636,7 +2655,8 @@ static void set_entry_info( struct volume *volume, struct node *dir, const BYTE
+         info->size       = info->valid_size = get_u64( key + 0x30 );
+     }
+     if (flags & FILE_ATTRIBUTE_REPARSE_POINT) info->reparse_tag = get_u32( key + 0x3c );
+-    else info->ea_size = get_u16( key + 0x3c );
++    if (info->reparse_tag == IO_REPARSE_TAG_WOF) hide_packing( info );
++    if (!(flags & FILE_ATTRIBUTE_REPARSE_POINT)) info->ea_size = get_u16( key + 0x3c );
+     info->name_len = key_name_len( key );
+     memcpy( info->name, key_name( key ), info->name_len * sizeof(WCHAR) );
+ 
+@@ -2788,6 +2808,135 @@ static void clear_sparse_attribute( struct node *node )
+     *get_attributes( node ) &= ~FILE_ATTRIBUTE_SPARSE_FILE;
+ }
+ 
++/***********************************************************************
++ *           packed files
++ *
++ * Windows can compress the files of programs better than NTFS does it.  The data is in a stream then, in parts that are
++ * compressed separately, behind a table with their positions.  The file itself is a reparse point and has only its size.
++ * Nobody sees that, and whoever changes the contents gets a normal file.
++ */
++
++static const WCHAR packed_name[] = L"WofCompressedData";
++
++static struct attr *get_packed_data( const struct ntfs_file *file )
++{
++    return find_attr( file, ATTR_DATA, packed_name );
++}
++
++static BOOL is_packed_data( const struct node *node, const struct attr *attr )
++{
++    return !node->is_stream && node->info.packed && attr == get_packed_data( node->priv );
++}
++
++static void open_packed_file( struct volume *volume, struct ntfs_file *file, struct file_info *info )
++{
++    struct attr *attr = find_attr( file, ATTR_REPARSE, NULL ), *packed = get_packed_data( file );
++    BYTE data[0x18];
++
++    if (attr->size < sizeof(data) || access_attr( volume, attr, 0, data, sizeof(data), FALSE )) return;
++    if (get_u32( data + 0x08 ) != WOF_CURRENT_VERSION || get_u32( data + 0x0c ) != WOF_PROVIDER_FILE ||
++        get_u32( data + 0x10 ) != FILE_PROVIDER_CURRENT_VERSION || get_u32( data + 0x14 ) > FILE_PROVIDER_COMPRESSION_XPRESS16K ||
++        !packed || (packed->flags & (FLAG_COMPRESSED | FLAG_ENCRYPTED)) || info->alloc_size)
++    {
++        WARN( "file %s has unknown contents\n", wine_dbgstr_longlong( file->number ));
++        return;
++    }
++    file->packed_algorithm = get_u32( data + 0x14 );
++    info->valid_size = info->size;
++    info->alloc_size = get_alloc_size( volume, packed );
++    hide_packing( info );
++}
++
++static ULONG get_chunk_size( const struct ntfs_file *file )
++{
++    static const USHORT sizes[] = { 0x1000, 0x8000, 0x2000, 0x4000 };
++
++    return sizes[file->packed_algorithm];
++}
++
++/* read a whole part */
++static NTSTATUS read_chunk( struct volume *volume, struct ntfs_file *file, ULONGLONG total, ULONGLONG number, BYTE *buffer,
++                            BYTE *temp, void *workspace )
++{
++    ULONG chunk_size = get_chunk_size( file ), entry_size = total >> 32 ? 8 : 4, size, skip = number ? 0 : entry_size;
++    struct attr *attr = get_packed_data( file );
++    ULONGLONG count = (total + chunk_size - 1) / chunk_size, table = (count - 1) * entry_size, start = 0, end;
++    BYTE entries[16];
++    NTSTATUS status;
++
++    if (table > attr->size) return STATUS_FILE_CORRUPT_ERROR;
++    end = attr->size - table;
++    if (number == count - 1) size = total - number * chunk_size;
++    else size = chunk_size;
++
++    /* the first part has no entry; this reads the end of the one before and the end of this one */
++    if (count > 1)
++    {
++        ULONG len = 2 * entry_size - skip;
++
++        if (number == count - 1) len -= entry_size;
++        if ((status = access_attr( volume, attr, number ? (number - 1) * entry_size : 0, entries + skip, len, FALSE ))) return status;
++        if (number) start = entry_size == 8 ? get_u64( entries ) : get_u32( entries );
++        if (number < count - 1) end = entry_size == 8 ? get_u64( entries + 8 ) : get_u32( entries + 4 );
++    }
++    if (start >= end || end > attr->size - table || end - start > size) return STATUS_FILE_CORRUPT_ERROR;
++    if (end - start == size) return access_attr( volume, attr, table + start, buffer, size, FALSE );
++    if ((status = access_attr( volume, attr, table + start, temp, end - start, FALSE ))) return status;
++    return wof_decompress( workspace, file->packed_algorithm, temp, end - start, buffer, size );
++}
++
++static NTSTATUS read_packed( struct node *node, ULONGLONG pos, BYTE *buffer, ULONG size )
++{
++    ULONGLONG total = get_data( node )->size, number;
++    struct ntfs_volume *ntfs = node->volume->priv;
++    struct ntfs_file *file = node->priv;
++    ULONG chunk_size = get_chunk_size( file ), offset, count;
++    NTSTATUS status = STATUS_SUCCESS;
++    BYTE *temp, *chunk;
++    BOOL found;
++
++    if (!(temp = mem_alloc( chunk_size + wof_workspace_size ))) return STATUS_INSUFFICIENT_RESOURCES;
++    for ( ; size && !status; pos += count, buffer += count, size -= count)
++    {
++        number = pos / chunk_size;
++        offset = pos % chunk_size;
++        count = min( size, chunk_size - offset );
++        if (!offset && count == min( chunk_size, total - pos ))
++        {
++            status = read_chunk( node->volume, file, total, number, buffer, temp, temp + chunk_size );
++            continue;
++        }
++
++        /* the rest is probably read soon */
++        ExAcquireFastMutex( &ntfs->chunk_mutex );
++        if ((found = ntfs->chunk && ntfs->chunk_file == get_ref( file ) && ntfs->chunk_number == number))
++            memcpy( buffer, ntfs->chunk + offset, count );
++        ExReleaseFastMutex( &ntfs->chunk_mutex );
++        if (found) continue;
++        if (!(chunk = mem_alloc( chunk_size )))
++        {
++            status = STATUS_INSUFFICIENT_RESOURCES;
++            break;
++        }
++        if (!(status = read_chunk( node->volume, file, total, number, chunk, temp, temp + chunk_size )))
++        {
++            BYTE *old;
++
++            memcpy( buffer, chunk + offset, count );
++            ExAcquireFastMutex( &ntfs->chunk_mutex );
++            old = ntfs->chunk;
++            ntfs->chunk = chunk;
++            ntfs->chunk_file = get_ref( file );
++            ntfs->chunk_number = number;
++            ExReleaseFastMutex( &ntfs->chunk_mutex );
++            chunk = old;
++        }
++        mem_free( chunk );
++    }
++    mem_free( temp );
++    return status;
++}
++
+ static NTSTATUS ntfs_open( struct node *node )
+ {
+     struct volume *volume = node->volume;
+@@ -2802,6 +2951,7 @@ static NTSTATUS ntfs_open( struct node *node )
+     info->id    = get_ref( file );
+     info->links = max( count_links( file ), 1 );
+     info->reparse_tag = info->ea_size = 0;
++    info->packed = FALSE;
+     if ((attr = find_attr( file, ATTR_STANDARD, NULL )) && attr->resident && attr->size >= 0x30)
+     {
+         info->creation_time = get_u64( attr->data );
+@@ -2833,6 +2983,7 @@ static NTSTATUS ntfs_open( struct node *node )
+         info->size       = attr->size;
+         info->valid_size = attr->valid;
+         info->alloc_size = get_alloc_size( volume, attr );
++        if (info->reparse_tag == IO_REPARSE_TAG_WOF) open_packed_file( volume, file, info );
+     }
+     node->priv = file;
+     return STATUS_SUCCESS;
+@@ -2857,6 +3008,7 @@ static NTSTATUS ntfs_read( struct node *node, ULONGLONG pos, void *buffer, ULONG
+     if (!attr) return STATUS_FILE_CORRUPT_ERROR;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+     if (pos > attr->size || size > attr->size - pos) return STATUS_FILE_CORRUPT_ERROR;
++    if (node->info.packed) return read_packed( node, pos, buffer, size );
+     if (!attr->resident && (attr->flags & FLAG_COMPRESSED) && attr->unit)
+         return read_compressed( node->volume, attr, pos, buffer, size );
+     return access_attr( node->volume, attr, pos, buffer, size, FALSE );
+@@ -2872,6 +3024,7 @@ static NTSTATUS write_data( struct node *node, ULONGLONG pos, const void *buffer
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+     if (pos > attr->size || size > attr->size - pos) return STATUS_FILE_CORRUPT_ERROR;
+     if ((status = mark_volume( volume ))) return status;
++    if ((status = unpack_file( node, TRUE ))) return status;
+     if (has_holes( attr ))
+     {
+         if ((attr->flags & FLAG_COMPRESSED) && attr->unit) status = expand_units( volume, node->priv, attr, pos, size );
+@@ -2935,6 +3088,7 @@ static NTSTATUS set_data_size( struct node *node, ULONGLONG size )
+     if ((status = mark_volume( volume ))) return status;
+     if (!attr && (status = new_resident_attr( volume->priv, node->priv, ATTR_DATA, NULL, NULL, 0, &attr ))) return status;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
++    if ((status = unpack_file( node, size > 0 ))) return status;
+     old = attr->size;
+     status = set_attr_size( volume, node->priv, attr, size );
+     if (!status && size > old && !attr->resident && (attr->flags & FLAG_SPARSE) && !(attr->flags & FLAG_COMPRESSED))
+@@ -2966,6 +3120,8 @@ static NTSTATUS set_sparse( struct node *node, BOOL sparse )
+     NTSTATUS status;
+ 
+     if (!attr) return STATUS_FILE_CORRUPT_ERROR;
++    if (node->info.packed && !sparse) return STATUS_SUCCESS;
++    if ((status = unpack_file( node, TRUE ))) return status;
+     if (!!(attr->flags & FLAG_SPARSE) == sparse) return STATUS_SUCCESS;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+     if ((status = mark_volume( volume ))) return status;
+@@ -3013,6 +3169,7 @@ static NTSTATUS clear_data( struct node *node, ULONGLONG start, ULONGLONG end )
+     if (!attr || end > attr->size) return STATUS_FILE_CORRUPT_ERROR;
+     if (attr->flags & FLAG_ENCRYPTED) return STATUS_ACCESS_DENIED;
+     if ((status = mark_volume( volume ))) return status;
++    if ((status = unpack_file( node, TRUE ))) return status;
+     if (!has_holes( attr )) return clear_range( volume, attr, start, end );
+     if (attr->flags & FLAG_COMPRESSED)
+     {
+@@ -3053,7 +3210,7 @@ static NTSTATUS ntfs_next_range( struct node *node, ULONGLONG pos, ULONGLONG *st
+     if (!attr || pos >= attr->size) return STATUS_NO_MORE_ENTRIES;
+     *start = pos;
+     *end = attr->size;
+-    if (!has_holes( attr )) return STATUS_SUCCESS;
++    if (node->info.packed || !has_holes( attr )) return STATUS_SUCCESS;
+     while ((run = find_run( &attr->runs, pos / volume->cluster_size )) && run->cluster == NO_CLUSTER)
+     {
+         pos = (run->file_cluster + run->count) * volume->cluster_size;
+@@ -3129,7 +3286,7 @@ static void set_standard_info( struct ntfs_file *file, const struct file_info *i
+     put_u64( attr->data + 0x08, info->write_time );
+     put_u64( attr->data + 0x10, info->change_time );
+     put_u64( attr->data + 0x18, info->access_time );
+-    put_u32( attr->data + 0x20, (get_u32( attr->data + 0x20 ) & ~mask) | (info->attributes & mask) );
++    put_u32( attr->data + 0x20, (get_u32( attr->data + 0x20 ) & ~mask) | (get_disk_attributes( info ) & mask) );
+ }
+ 
+ static NTSTATUS ntfs_update( struct node *node )
+@@ -3146,7 +3303,7 @@ static NTSTATUS ntfs_update( struct node *node )
+         if (!stream->deleted && (attr = get_data( stream )))
+             attr->valid = attr->resident ? attr->size : min( stream->info.valid_size, attr->size );
+     set_standard_info( file, &node->info );
+-    if (file->flags & RECORD_DIRECTORY) data = NULL;
++    if ((file->flags & RECORD_DIRECTORY) || node->info.packed) data = NULL;
+     else if ((data = find_attr( file, ATTR_DATA, NULL )))
+         data->valid = data->resident ? data->size : min( node->info.valid_size, data->size );
+     do
+@@ -3516,7 +3673,7 @@ static NTSTATUS ntfs_get_reparse( struct node *node, void *data, ULONG *size )
+ {
+     struct attr *attr = find_attr( node->priv, ATTR_REPARSE, NULL );
+ 
+-    if (!attr) return STATUS_NOT_A_REPARSE_POINT;
++    if (!attr || node->info.packed) return STATUS_NOT_A_REPARSE_POINT;
+     if (attr->size < 8 || attr->size > *size) return STATUS_IO_REPARSE_DATA_INVALID;
+     *size = attr->size;
+     return access_attr( node->volume, attr, 0, data, attr->size, FALSE );
+@@ -3610,12 +3767,112 @@ static NTSTATUS ntfs_set_reparse( struct node *node, const void *data, ULONG siz
+     struct ntfs_volume *ntfs = node->volume->priv;
+     NTSTATUS status;
+ 
++    /* that wouldn't make the contents fit */
++    if (size && get_u32( data ) == IO_REPARSE_TAG_WOF) return STATUS_ACCESS_DENIED;
++
+     ntfs->keep_reserve = size > 0;
+-    status = set_reparse( node, data, size );
++    if (!(status = unpack_file( node, TRUE ))) status = set_reparse( node, data, size );
+     ntfs->keep_reserve = FALSE;
+     return status;
+ }
+ 
++/* how a file is packed */
++static NTSTATUS get_external_backing( struct node *node, void *out, ULONG *size )
++{
++    struct attr *attr = find_attr( node->priv, ATTR_REPARSE, NULL );
++    ULONG len = sizeof(WOF_EXTERNAL_INFO) + sizeof(FILE_PROVIDER_EXTERNAL_INFO_V1), max = *size;
++
++    *size = 0;
++    if (!node->info.packed) return STATUS_OBJECT_NOT_EXTERNALLY_BACKED;
++    if (max < len) return STATUS_BUFFER_TOO_SMALL;
++    if (attr->size < 8 + len) len = sizeof(WOF_EXTERNAL_INFO) + sizeof(FILE_PROVIDER_EXTERNAL_INFO_V0);
++    *size = len;
++    return access_attr( node->volume, attr, 8, out, len, FALSE );
++}
++
++/* Make a normal file of a packed one, with or without its contents.  It stays as it is if that isn't possible. */
++static NTSTATUS unpack_file( struct node *node, BOOL keep )
++{
++    struct volume *volume = node->volume;
++    struct ntfs_volume *ntfs = volume->priv;
++    struct ntfs_file *file = node->priv;
++    struct attr *attr, *packed;
++    ULONGLONG size, count, pos, old, valid;
++    BOOL keep_reserve = ntfs->keep_reserve;
++    struct run_list new = {0};
++    NTSTATUS status;
++    BYTE *buffer, unit;
++    ULONG len;
++
++    if (!node->info.packed || node->is_stream) return STATUS_SUCCESS;
++    attr = get_data( node );
++    packed = get_packed_data( file );
++    TRACE( "file %s, %s bytes\n", wine_dbgstr_longlong( file->number ), wine_dbgstr_longlong( attr->size ));
++    if ((status = mark_volume( volume ))) return status;
++    old = attr->size;
++    valid = attr->valid;
++    unit = attr->unit;
++    size = keep ? old : 0;
++    count = (size + volume->cluster_size - 1) / volume->cluster_size;
++    if (count)
++    {
++        static const ULONG buffer_size = 0x10000;
++
++        if (!(buffer = mem_alloc( buffer_size ))) return STATUS_INSUFFICIENT_RESOURCES;
++        if (!(status = alloc_clusters( volume, NO_CLUSTER, count, &new )))
++        {
++            for (pos = 0; pos < size && !status; pos += len)
++            {
++                len = min( buffer_size, size - pos );
++                if (!(status = read_packed( node, pos, buffer, len )))
++                    status = access_runs( volume, &new, 0, pos, buffer, len, TRUE );
++            }
++            if (!status) status = exchange_runs( volume, file, attr, 0, count, &new );
++            else
++            {
++                free_run_list( volume, &new, 0 );
++                free_runs( &new );
++            }
++        }
++        mem_free( buffer );
++    }
++    else status = set_attr_size( volume, file, attr, 0 );
++    if (status) return status;
++
++    attr->valid = size;
++    attr->flags &= ~FLAG_SPARSE;
++    attr->unit = 0;
++    node->info.packed = FALSE;
++    node->info.reparse_tag = IO_REPARSE_TAG_WOF;
++    node->info.attributes |= FILE_ATTRIBUTE_SPARSE_FILE;
++    clear_sparse_attribute( node );
++    status = set_reparse( node, NULL, 0 );
++    if (status && find_attr( file, ATTR_REPARSE, NULL ))
++    {
++        attr->flags |= FLAG_SPARSE;
++        attr->unit = unit;
++        if (!count) set_attr_size( volume, file, attr, old );
++        else if (!add_run( &new, NO_CLUSTER, count )) exchange_runs( volume, file, attr, 0, count, &new );
++        attr->valid = valid;
++        hide_packing( &node->info );
++        ntfs->keep_reserve = FALSE;
++        ntfs_update( node );
++        return status;
++    }
++
++    /* what is left is only a stream that nobody needs */
++    list_remove( &packed->entry );
++    if (store_file( volume, file )) add_attr( ntfs, file, packed );
++    else
++    {
++        if (!packed->resident) free_run_list( volume, &packed->runs, 0 );
++        free_attr( packed );
++    }
++    node->info.alloc_size = get_alloc_size( volume, attr );
++    ntfs->keep_reserve = keep_reserve;
++    return status;
++}
++
+ /***********************************************************************
+  *           streams
+  */
+@@ -3647,6 +3904,7 @@ static NTSTATUS ntfs_find_stream( struct node *node, const UNICODE_STRING *name,
+         }
+     }
+     if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
++    if (is_packed_data( node, found )) return STATUS_ACCESS_DENIED;
+     set_stream_info( node->volume, found, info );
+     return STATUS_SUCCESS;
+ }
+@@ -3661,6 +3919,11 @@ static NTSTATUS ntfs_next_stream( struct node *node, ULONG *pos, struct file_inf
+     {
+         if (attr->type != ATTR_DATA || skip--) continue;
+         ++*pos;
++        if (is_packed_data( node, attr ))
++        {
++            skip = 0;
++            continue;
++        }
+         set_stream_info( node->volume, attr, info );
+         return STATUS_SUCCESS;
+     }
+@@ -3945,12 +4208,15 @@ static NTSTATUS ntfs_control( struct node *node, ULONG code, const void *in, ULO
+     NTSTATUS status;
+ 
+     if (code == FSCTL_GET_NTFS_VOLUME_DATA) return get_volume_data( volume, out, out_size );
++    if (code == FSCTL_GET_EXTERNAL_BACKING) return get_external_backing( node, out, out_size );
+ 
+     *out_size = 0;
+     if (code == FSCTL_SET_OBJECT_ID && in_size != sizeof(id)) return STATUS_INVALID_PARAMETER;
+     if (code == FSCTL_SET_OBJECT_ID_EXTENDED && in_size != sizeof(id.ExtendedInfo)) return STATUS_INVALID_PARAMETER;
+     if (volume->read_only && code != FSCTL_GET_OBJECT_ID && code != FSCTL_CREATE_OR_GET_OBJECT_ID)
+         return STATUS_MEDIA_WRITE_PROTECTED;
++    if (code == FSCTL_DELETE_EXTERNAL_BACKING)
++        return node->info.packed ? unpack_file( node, TRUE ) : STATUS_OBJECT_NOT_EXTERNALLY_BACKED;
+     if (!get_objects( volume )) return STATUS_VOLUME_NOT_UPGRADED;
+ 
+     switch (code)
+@@ -4622,6 +4888,7 @@ static void ntfs_unmount( struct volume *volume )
+     free_file( ntfs->bitmap );
+     free_file( ntfs->mft );
+     free_runs( &ntfs->boot_data.runs );
++    mem_free( ntfs->chunk );
+     mem_free( ntfs->upcase );
+     mem_free( ntfs );
+ }
+@@ -4653,6 +4920,7 @@ static NTSTATUS ntfs_mount( struct volume *volume )
+     if (!(ntfs = mem_alloc( sizeof(*ntfs) ))) return STATUS_INSUFFICIENT_RESOURCES;
+     volume->priv = ntfs;
+     ExInitializeFastMutex( &ntfs->cursor_mutex );
++    ExInitializeFastMutex( &ntfs->chunk_mutex );
+     volume->cluster_size   = sector_size * sectors;
+     total                  = get_u64( boot + 0x28 );
+     volume->total_clusters = total / sectors;
+diff --git a/dlls/diskfs.sys/wof.c b/dlls/diskfs.sys/wof.c
+new file mode 100644
+index 00000000..ce3d2721
+--- /dev/null
++++ b/dlls/diskfs.sys/wof.c
+@@ -0,0 +1,333 @@
++/*
++ * Files that Windows compresses for its programs
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "diskfs.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(diskfs);
++
++/* Both formats are streams of 16-bit words whose highest bits come first, with canonical Huffman codes. */
++
++#define MAX_CODE_SIZE  16
++#define FAST_SIZE      10      /* codes up to this size are in a table */
++#define MAX_SYMBOLS    512
++
++struct decoder
++{
++    USHORT fast[1 << FAST_SIZE];        /* symbol and size of the code */
++    ULONG  end[MAX_CODE_SIZE + 1];      /* the first 16-bit value behind all codes with a size */
++    int    offset[MAX_CODE_SIZE + 1];   /* from the codes of a size to their symbols */
++    USHORT symbols[MAX_SYMBOLS];
++};
++
++struct reader
++{
++    const BYTE *pos;
++    const BYTE *end;
++    ULONG       bits;                   /* the next ones, from the top */
++    int         extra;                  /* how many there are, besides the first 16 */
++    BOOL        overrun;
++};
++
++#define LZX_CHUNK          0x8000
++#define LZX_SLOTS          30           /* for distances within a chunk */
++#define LZX_MAIN_SYMBOLS   (256 + LZX_SLOTS * 8)
++#define LZX_LENGTH_SYMBOLS 249
++#define LZX_CALL_RANGE     12000000
++
++struct workspace
++{
++    struct decoder main;
++    struct decoder length;
++    struct decoder aligned;
++    struct decoder pre;
++    BYTE           main_sizes[LZX_MAIN_SYMBOLS];
++    BYTE           length_sizes[LZX_LENGTH_SYMBOLS];
++};
++
++const ULONG wof_workspace_size = sizeof(struct workspace);
++
++static ULONG next_word( struct reader *reader )
++{
++    ULONG ret = 0;
++
++    if (reader->end - reader->pos >= 2) ret = reader->pos[0] | (reader->pos[1] << 8);
++    /* what is read in advance may be behind the end, but not more than that */
++    else if (reader->pos >= reader->end + 4) reader->overrun = TRUE;
++    reader->pos += 2;
++    return ret;
++}
++
++static void start_reader( struct reader *reader )
++{
++    reader->bits = next_word( reader ) << 16;
++    reader->bits |= next_word( reader );
++    reader->extra = 16;
++}
++
++static void skip_bits( struct reader *reader, ULONG count )
++{
++    reader->bits <<= count;
++    if ((reader->extra -= count) >= 0) return;
++    reader->bits |= next_word( reader ) << -reader->extra;
++    reader->extra += 16;
++}
++
++static ULONG get_bits( struct reader *reader, ULONG count )
++{
++    ULONG ret = count ? reader->bits >> (32 - count) : 0;
++
++    skip_bits( reader, count );
++    return ret;
++}
++
++static BOOL make_decoder( struct decoder *decoder, const BYTE *sizes, ULONG count )
++{
++    ULONG i, size, code = 0, pos = 0, counts[MAX_CODE_SIZE + 1] = {0}, next[MAX_CODE_SIZE + 1];
++
++    for (i = 0; i < count; i++) counts[sizes[i]]++;
++    for (size = 1; size <= MAX_CODE_SIZE; size++)
++    {
++        next[size] = pos;
++        decoder->offset[size] = (int)pos - (int)code;
++        code += counts[size];
++        pos += counts[size];
++        if (code > 1u << size) return FALSE;
++        decoder->end[size] = code << (MAX_CODE_SIZE - size);
++        code <<= 1;
++    }
++    memset( decoder->fast, 0, sizeof(decoder->fast) );
++    for (i = 0; i < count; i++)
++    {
++        if (!(size = sizes[i])) continue;
++        pos = next[size]++;
++        decoder->symbols[pos] = i;
++        if (size > FAST_SIZE) continue;
++        code = (pos - decoder->offset[size]) << (FAST_SIZE - size);
++        for (pos = 0; pos < 1u << (FAST_SIZE - size); pos++) decoder->fast[code + pos] = (i << 4) | size;
++    }
++    return TRUE;
++}
++
++static ULONG get_symbol( struct reader *reader, const struct decoder *decoder )
++{
++    ULONG value = reader->bits >> 16, entry = decoder->fast[value >> (16 - FAST_SIZE)], size;
++
++    if (entry)
++    {
++        skip_bits( reader, entry & 15 );
++        return entry >> 4;
++    }
++    for (size = FAST_SIZE + 1; size <= MAX_CODE_SIZE; size++)
++    {
++        if (value >= decoder->end[size]) continue;
++        skip_bits( reader, size );
++        return decoder->symbols[(int)(value >> (MAX_CODE_SIZE - size)) + decoder->offset[size]];
++    }
++    reader->overrun = TRUE;  /* there is no such code */
++    return 0;
++}
++
++static BOOL copy_match( BYTE *data, ULONG *pos, ULONG size, ULONG distance, ULONG len )
++{
++    BYTE *dst = data + *pos;
++
++    if (!distance || distance > *pos || len > size - *pos) return FALSE;
++    *pos += len;
++    if (distance >= len) memcpy( dst, dst - distance, len );
++    else while (len--)
++    {
++        *dst = *(dst - distance);
++        dst++;
++    }
++    return TRUE;
++}
++
++/* [MS-XCA], LZ77 with Huffman codes; chunks are smaller than its blocks */
++static BOOL decompress_xpress( struct workspace *work, const BYTE *src, ULONG src_size, BYTE *dst, ULONG size )
++{
++    struct reader reader = { src + 256, src + src_size };
++    ULONG i, pos = 0, symbol, len, distance;
++    BYTE sizes[512];
++
++    if (src_size < 256) return FALSE;
++    for (i = 0; i < 256; i++)
++    {
++        sizes[i * 2] = src[i] & 15;
++        sizes[i * 2 + 1] = src[i] >> 4;
++    }
++    if (!make_decoder( &work->main, sizes, ARRAY_SIZE(sizes) )) return FALSE;
++    start_reader( &reader );
++    while (pos < size)
++    {
++        symbol = get_symbol( &reader, &work->main );
++        if (reader.overrun) return FALSE;
++        if (symbol < 256)
++        {
++            dst[pos++] = symbol;
++            continue;
++        }
++        /* the length is between the words */
++        if ((len = symbol & 15) == 15)
++        {
++            if (reader.pos >= reader.end) return FALSE;
++            if ((len = *reader.pos++) == 255)
++            {
++                if (reader.end - reader.pos < 2) return FALSE;
++                len = reader.pos[0] | (reader.pos[1] << 8);
++                reader.pos += 2;
++                if (len < 15) return FALSE;
++            }
++            else len += 15;
++        }
++        symbol = (symbol - 256) >> 4;
++        distance = (1u << symbol) + get_bits( &reader, symbol );
++        if (!copy_match( dst, &pos, size, distance, len + 3 )) return FALSE;
++    }
++    return !reader.overrun;
++}
++
++/* The sizes of codes are differences to those of the last block, and have a code themselves. */
++static BOOL read_code_sizes( struct workspace *work, struct reader *reader, BYTE *sizes, ULONG count )
++{
++    BYTE pre_sizes[20];
++    ULONG i, symbol, run, value;
++
++    for (i = 0; i < ARRAY_SIZE(pre_sizes); i++) pre_sizes[i] = get_bits( reader, 4 );
++    if (!make_decoder( &work->pre, pre_sizes, ARRAY_SIZE(pre_sizes) )) return FALSE;
++    for (i = 0; i < count; )
++    {
++        run = 1;
++        symbol = get_symbol( reader, &work->pre );
++        if (symbol == 17) run = 4 + get_bits( reader, 4 );
++        else if (symbol == 18) run = 20 + get_bits( reader, 5 );
++        else if (symbol == 19)
++        {
++            run = 4 + get_bits( reader, 1 );
++            if ((symbol = get_symbol( reader, &work->pre )) > 16) return FALSE;
++        }
++        if (reader->overrun) return FALSE;
++        value = symbol > 16 ? 0 : (sizes[i] + 17 - symbol) % 17;
++        while (run-- && i < count) sizes[i++] = value;
++    }
++    return TRUE;
++}
++
++/* The LZX of cabinets, as WIM files use it: each chunk stands for itself. */
++static BOOL decompress_lzx( struct workspace *work, const BYTE *src, ULONG src_size, BYTE *dst, ULONG size )
++{
++    enum { VERBATIM = 1, ALIGNED = 2, UNCOMPRESSED = 3 };
++    ULONG i, pos = 0, last[3] = { 1, 1, 1 }, type, end, symbol, len, slot, bits, distance;
++    struct reader reader = { src, src + src_size };
++    BYTE sizes[8];
++
++    memset( work->main_sizes, 0, sizeof(work->main_sizes) );
++    memset( work->length_sizes, 0, sizeof(work->length_sizes) );
++    start_reader( &reader );
++    while (pos < size)
++    {
++        type = get_bits( &reader, 3 );
++        end = get_bits( &reader, 1 ) ? LZX_CHUNK : get_bits( &reader, 16 );
++        if (reader.overrun || !end || end > size - pos) return FALSE;
++        end += pos;
++
++        if (type == UNCOMPRESSED)
++        {
++            /* it begins with the next word, and there is at least one bit before that */
++            reader.pos -= reader.extra ? 2 : 0;
++            if (reader.pos > reader.end || reader.end - reader.pos < sizeof(last) + (end - pos)) return FALSE;
++            for (i = 0; i < ARRAY_SIZE(last); i++, reader.pos += 4)
++                last[i] = reader.pos[0] | (reader.pos[1] << 8) | (reader.pos[2] << 16) | ((ULONG)reader.pos[3] << 24);
++            memcpy( dst + pos, reader.pos, end - pos );
++            reader.pos += (end - pos + 1) & ~1;
++            pos = end;
++            start_reader( &reader );
++            continue;
++        }
++        if (type != VERBATIM && type != ALIGNED) return FALSE;
++        if (type == ALIGNED)
++        {
++            for (i = 0; i < ARRAY_SIZE(sizes); i++) sizes[i] = get_bits( &reader, 3 );
++            if (!make_decoder( &work->aligned, sizes, ARRAY_SIZE(sizes) )) return FALSE;
++        }
++        if (!read_code_sizes( work, &reader, work->main_sizes, 256 ) ||
++            !read_code_sizes( work, &reader, work->main_sizes + 256, LZX_MAIN_SYMBOLS - 256 ) ||
++            !make_decoder( &work->main, work->main_sizes, LZX_MAIN_SYMBOLS ) ||
++            !read_code_sizes( work, &reader, work->length_sizes, LZX_LENGTH_SYMBOLS ) ||
++            !make_decoder( &work->length, work->length_sizes, LZX_LENGTH_SYMBOLS )) return FALSE;
++
++        while (pos < end)
++        {
++            symbol = get_symbol( &reader, &work->main );
++            if (reader.overrun) return FALSE;
++            if (symbol < 256)
++            {
++                dst[pos++] = symbol;
++                continue;
++            }
++            slot = (symbol - 256) >> 3;
++            if ((len = symbol & 7) == 7) len += get_symbol( &reader, &work->length );
++            if (slot < 3)
++            {
++                distance = last[slot];
++                last[slot] = last[0];
++            }
++            else
++            {
++                bits = slot < 4 ? 0 : slot / 2 - 1;
++                distance = (slot < 4 ? slot : (2 + (slot & 1)) << bits) - 2;
++                if (type == ALIGNED && bits >= 3)
++                {
++                    distance += get_bits( &reader, bits - 3 ) << 3;
++                    distance += get_symbol( &reader, &work->aligned );
++                }
++                else distance += get_bits( &reader, bits );
++                last[2] = last[1];
++                last[1] = last[0];
++            }
++            last[0] = distance;
++            if (reader.overrun || !copy_match( dst, &pos, end, distance, len + 2 )) return FALSE;
++        }
++    }
++
++    /* the targets of calls in x86 code are absolute */
++    for (pos = 0; size > 10 && pos < size - 10; pos++)
++    {
++        int target;
++
++        if (dst[pos] != 0xe8) continue;
++        memcpy( &target, dst + pos + 1, sizeof(target) );
++        if (target >= 0 && target < LZX_CALL_RANGE) target -= pos;
++        else if (target < 0 && target >= -(int)pos) target += LZX_CALL_RANGE;
++        memcpy( dst + pos + 1, &target, sizeof(target) );
++        pos += 4;
++    }
++    return TRUE;
++}
++
++NTSTATUS wof_decompress( void *workspace, ULONG algorithm, const void *src, ULONG src_size, void *dst, ULONG size )
++{
++    BOOL ret;
++
++    if (algorithm == FILE_PROVIDER_COMPRESSION_LZX) ret = decompress_lzx( workspace, src, src_size, dst, size );
++    else ret = decompress_xpress( workspace, src, src_size, dst, size );
++    if (ret) return STATUS_SUCCESS;
++    WARN( "wrong data with algorithm %lu, %lu bytes\n", algorithm, src_size );
++    return STATUS_FILE_CORRUPT_ERROR;
++}
+-- 
+2.43.0
+

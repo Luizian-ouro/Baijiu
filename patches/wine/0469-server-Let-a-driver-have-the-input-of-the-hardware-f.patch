@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 07:54:46 +0000
+Subject: [PATCH] server: Let a driver have the input of the hardware first.
+
+While an input port is enabled, what the host sends goes to its owner instead
+of the programs, and comes back with SEND_HWMSG_FILTERED.  If the owner doesn't
+take it for two seconds, it goes to the programs as before.
+
+Needs tools/make_requests.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/win32u/message.c |   3 +
+ include/ntuser.h      |   3 +
+ server/protocol.def   |  27 ++++++
+ server/queue.c        | 215 +++++++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 246 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index c32d213d..36201b99 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2235,6 +2235,9 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+     case WM_WINE_SETCURSOR:
+         FIXME( "Unexpected non-hardware WM_WINE_SETCURSOR message\n" );
+         return FALSE;
++    case WM_WINE_WARPCURSOR:
++        /* posted to the desktop window when a driver has moved the pointer */
++        return user_driver->pSetCursorPos( (int)wparam, (int)lparam );
+     case WM_WINE_IME_NOTIFY:
+     {
+         HWND ime_hwnd = get_default_ime_window( hwnd );
+diff --git a/include/ntuser.h b/include/ntuser.h
+index 5885b373..fe0fa420 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -654,6 +654,7 @@ enum wine_internal_message
+     WM_WINE_GETSCROLLBARINFO,
+     WM_WINE_GETSCROLLINFO,
+     WM_WINE_SETSCROLLINFO,
++    WM_WINE_WARPCURSOR,
+     WM_WINE_FIRST_DRIVER_MSG = 0x80001000,  /* range of messages reserved for the USER driver */
+     WM_WINE_CLIPCURSOR = 0x80001ff0, /* internal driver notification messages */
+     WM_WINE_SETCURSOR,
+@@ -1621,6 +1622,8 @@ C_ASSERT(sizeof(struct hid_packet) == offsetof(struct hid_packet, data[0]));
+ #define SEND_HWMSG_INJECTED 1
+ #define SEND_HWMSG_NO_RAW   2
+ #define SEND_HWMSG_NO_MSG   4
++#define SEND_HWMSG_FILTERED 8  /* the drivers of the device have seen it */
++#define SEND_HWMSG_WARP     16 /* the pointer of the host has to follow */
+ 
+ struct send_hardware_input_params
+ {
+diff --git a/server/protocol.def b/server/protocol.def
+index 78a4d542..45845bc6 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -2836,6 +2836,33 @@ enum message_type
+ @END
+ 
+ 
++/* Let a driver have the input of the hardware before programs get it.  It sends what is left of it with
++ * send_hardware_message and SEND_HWMSG_FILTERED. */
++@REQ(create_input_port)
++    int             type;      /* INPUT_MOUSE or INPUT_KEYBOARD */
++    obj_handle_t    event;     /* event that is set when there is input */
++@REPLY
++    obj_handle_t    handle;    /* handle to the port */
++@END
++
++
++/* Input goes through an enabled port only */
++@REQ(enable_input_port)
++    obj_handle_t    handle;    /* handle to the port */
++    int             enable;
++@END
++
++
++/* Get the next input from a port */
++@REQ(get_port_input)
++    obj_handle_t    handle;    /* handle to the port */
++@REPLY
++    union hw_input  input;     /* input data */
++    user_handle_t   win;       /* window handle that it was sent with */
++    unsigned int    flags;     /* and flags (see ntuser.h) */
++@END
++
++
+ /* Control generating of mouse events from pointer events. */
+ @REQ(track_mouse_from_pointer)
+     user_handle_t   win;        /* window handle */
+diff --git a/server/queue.c b/server/queue.c
+index 60ff0e06..11c56aad 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -56,6 +56,58 @@
+ enum message_kind { SEND_MESSAGE, POST_MESSAGE };
+ #define NB_MSG_KINDS (POST_MESSAGE+1)
+ 
++/* The drivers of a keyboard or a mouse can have its input before programs get it.  Nobody waits for them for ever. */
++struct input_port
++{
++    struct object          obj;             /* object header */
++    int                    type;            /* INPUT_MOUSE or INPUT_KEYBOARD */
++    int                    enabled;         /* does input go through this port? */
++    int                    stalled;         /* the driver doesn't take it any more */
++    struct event          *event;           /* set when there is input */
++    struct list            inputs;          /* input that the driver hasn't got yet */
++};
++
++struct port_input
++{
++    struct list            entry;           /* entry in the list of the port */
++    union hw_input         input;           /* input data */
++    user_handle_t          win;             /* window handle that it was sent with */
++    unsigned int           flags;           /* and flags */
++    timeout_t              time;            /* when it was sent */
++};
++
++#define INPUT_PORT_TIMEOUT (2 * TICKS_PER_SEC)
++
++static struct input_port *input_ports[INPUT_KEYBOARD + 1];
++
++static void input_port_dump( struct object *obj, int verbose );
++static void input_port_destroy( struct object *obj );
++
++static const struct object_ops input_port_ops =
++{
++    sizeof(struct input_port),    /* size */
++    &no_type,                     /* type */
++    input_port_dump,              /* dump */
++    no_add_queue,                 /* add_queue */
++    NULL,                         /* remove_queue */
++    NULL,                         /* signaled */
++    NULL,                         /* satisfied */
++    no_signal,                    /* signal */
++    no_get_fd,                    /* get_fd */
++    default_get_sync,             /* get_sync */
++    default_map_access,           /* map_access */
++    default_get_sd,               /* get_sd */
++    default_set_sd,               /* set_sd */
++    no_get_full_name,             /* get_full_name */
++    no_lookup_name,               /* lookup_name */
++    no_link_name,                 /* link_name */
++    NULL,                         /* unlink_name */
++    no_open_file,                 /* open_file */
++    no_kernel_obj_list,           /* get_kernel_obj_list */
++    no_close_handle,              /* close_handle */
++    input_port_destroy            /* destroy */
++};
++
+ /* list of processes registered for rawinput in the input desktop */
+ static struct list rawinput_processes = LIST_INIT(rawinput_processes);
+ 
+@@ -3017,6 +3069,19 @@ void post_message( user_handle_t win, unsigned int message, lparam_t wparam, lpa
+ 
+     if (!thread) return;
+ 
++    if (message == WM_WINE_WARPCURSOR && thread->queue)
++    {
++        /* only the last position matters */
++        LIST_FOR_EACH_ENTRY( msg, &thread->queue->msg_list[POST_MESSAGE], struct message, entry )
++        {
++            if (msg->msg != message) continue;
++            msg->wparam = wparam;
++            msg->lparam = lparam;
++            release_object( thread );
++            return;
++        }
++    }
++
+     if (thread->queue && (msg = mem_alloc( sizeof(*msg) )))
+     {
+         msg->type      = MSG_POSTED;
+@@ -3364,6 +3429,143 @@ DECL_HANDLER(send_message)
+     release_object( thread );
+ }
+ 
++static void dispatch_port_inputs( struct input_port *port )
++{
++    struct port_input *input, *next;
++    struct desktop *desktop;
++
++    LIST_FOR_EACH_ENTRY_SAFE( input, next, &port->inputs, struct port_input, entry )
++    {
++        list_remove( &input->entry );
++        if ((desktop = get_hardware_input_desktop( input->win )))
++        {
++            if (input->input.type == INPUT_MOUSE)
++                queue_mouse_message( desktop, input->win, &input->input, IMO_HARDWARE, NULL, input->flags );
++            else
++                queue_keyboard_message( desktop, input->win, &input->input, IMO_HARDWARE, NULL, input->flags, 0 );
++            release_object( desktop );
++        }
++        free( input );
++    }
++    clear_error();
++}
++
++static void input_port_dump( struct object *obj, int verbose )
++{
++    struct input_port *port = (struct input_port *)obj;
++    assert( obj->ops == &input_port_ops );
++    fprintf( stderr, "Input port type=%d enabled=%d\n", port->type, port->enabled );
++}
++
++static void input_port_destroy( struct object *obj )
++{
++    struct input_port *port = (struct input_port *)obj;
++    assert( obj->ops == &input_port_ops );
++
++    if (input_ports[port->type] == port) input_ports[port->type] = NULL;
++    dispatch_port_inputs( port );
++    if (port->event) release_object( port->event );
++}
++
++/* give input to the drivers of the device; returns 0 if there are none */
++static int queue_port_input( const union hw_input *data, user_handle_t win, unsigned int flags )
++{
++    struct input_port *port;
++    struct port_input *input, *first;
++
++    if (data->type != INPUT_MOUSE && data->type != INPUT_KEYBOARD) return 0;
++    if (!(port = input_ports[data->type]) || port->stalled) return 0;
++
++    if (list_empty( &port->inputs ))
++    {
++        if (!port->enabled) return 0;
++    }
++    else
++    {
++        first = LIST_ENTRY( list_head( &port->inputs ), struct port_input, entry );
++        if (current_time - first->time > INPUT_PORT_TIMEOUT)
++        {
++            /* the user has to be able to do something about it */
++            port->stalled = 1;
++            dispatch_port_inputs( port );
++            return 0;
++        }
++    }
++
++    if (!(input = mem_alloc( sizeof(*input) ))) return 0;
++    input->input = *data;
++    input->win   = win;
++    input->flags = flags;
++    input->time  = current_time;
++    list_add_tail( &port->inputs, &input->entry );
++    set_event( port->event );
++    return 1;
++}
++
++/* let a driver have the input of the hardware before programs get it */
++DECL_HANDLER(create_input_port)
++{
++    struct input_port *port;
++    struct event *event;
++
++    if (req->type != INPUT_MOUSE && req->type != INPUT_KEYBOARD)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    if (input_ports[req->type])
++    {
++        set_error( STATUS_SHARING_VIOLATION );
++        return;
++    }
++    if (!(event = get_event_obj( current->process, req->event, EVENT_MODIFY_STATE ))) return;
++    if (!(port = alloc_object( &input_port_ops )))
++    {
++        release_object( event );
++        return;
++    }
++    port->type    = req->type;
++    port->enabled = 0;
++    port->stalled = 0;
++    port->event   = event;
++    list_init( &port->inputs );
++    input_ports[port->type] = port;
++    reply->handle = alloc_handle( current->process, port, STANDARD_RIGHTS_ALL, 0 );
++    release_object( port );
++}
++
++/* choose whether input goes through a port */
++DECL_HANDLER(enable_input_port)
++{
++    struct input_port *port;
++
++    if (!(port = (struct input_port *)get_handle_obj( current->process, req->handle, 0, &input_port_ops ))) return;
++    port->enabled = !!req->enable;
++    port->stalled = 0;
++    release_object( port );
++}
++
++/* get the next input from a port */
++DECL_HANDLER(get_port_input)
++{
++    struct input_port *port;
++    struct port_input *input;
++
++    if (!(port = (struct input_port *)get_handle_obj( current->process, req->handle, 0, &input_port_ops ))) return;
++    port->stalled = 0;
++    if (list_empty( &port->inputs )) set_error( STATUS_NO_MORE_ENTRIES );
++    else
++    {
++        input = LIST_ENTRY( list_head( &port->inputs ), struct port_input, entry );
++        list_remove( &input->entry );
++        reply->input = input->input;
++        reply->win   = input->win;
++        reply->flags = input->flags;
++        free( input );
++    }
++    release_object( port );
++}
++
+ /* send a hardware message to a thread queue */
+ DECL_HANDLER(send_hardware_message)
+ {
+@@ -3383,13 +3585,22 @@ DECL_HANDLER(send_hardware_message)
+     }
+     desktop_shm = desktop->shared;
+ 
+-    reply->prev_x = desktop_shm->cursor.x;
+-    reply->prev_y = desktop_shm->cursor.y;
++    reply->prev_x = reply->new_x = desktop_shm->cursor.x;
++    reply->prev_y = reply->new_y = desktop_shm->cursor.y;
++
++    if (origin == IMO_HARDWARE && !(req->flags & SEND_HWMSG_FILTERED) &&
++        queue_port_input( &req->input, req->win, req->flags ))
++    {
++        release_object( desktop );
++        return;
++    }
+ 
+     switch (req->input.type)
+     {
+     case INPUT_MOUSE:
+         wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender, req->flags );
++        if (req->flags & SEND_HWMSG_WARP)
++            post_desktop_message( desktop, WM_WINE_WARPCURSOR, desktop_shm->cursor.x, desktop_shm->cursor.y );
+         break;
+     case INPUT_KEYBOARD:
+         wait = queue_keyboard_message( desktop, req->win, &req->input, origin, sender, req->flags, 0 );
+-- 
+2.43.0
+

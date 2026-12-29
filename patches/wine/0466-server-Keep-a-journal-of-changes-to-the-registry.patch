@@ -1,0 +1,2140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 07:47:45 +0000
+Subject: [PATCH] server: Keep a journal of changes to the registry.
+
+The files of the registry were only written when the server exited, or when a
+program flushed a key.  All changes were lost if the server got killed, and
+flushing wrote megabytes without waiting for the disk.
+
+Changes are now appended to a journal next to the file, at the end of each
+iteration of the main loop.  The file is written again when the journal has
+become large, in another thread, and when the server exits; then there's no
+journal, so that other versions of Wine find everything where they expect it.
+NtFlushKey() waits until the journal is on the disk.
+
+Security descriptors of keys are kept as well, in lines that other versions
+ignore.  Loading a file takes about 40% less time.
+---
+ dlls/ntdll/unix/registry.c | 162 +------
+ server/Makefile.in         |   3 +-
+ server/fd.c                |   2 +
+ server/hive.c              | 924 +++++++++++++++++++++++++++++++++++++
+ server/object.h            |   1 +
+ server/protocol.def        |  13 +-
+ server/registry.c          | 527 +++++++++------------
+ server/registry.h          |  56 ++-
+ 8 files changed, 1230 insertions(+), 458 deletions(-)
+ create mode 100644 server/hive.c
+
+diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
+index 2457c594..1bdca3dd 100644
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -25,6 +25,7 @@
+ #pragma makedep unix
+ #endif
+ 
++#include <assert.h>
+ #include <stdarg.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -887,158 +888,39 @@ NTSTATUS WINAPI NtNotifyChangeKey( HANDLE key, HANDLE event, PIO_APC_ROUTINE apc
+                                        io, filter, subtree, buffer, length, async );
+ }
+ 
+-/* acquire mutex for registry flush operation */
+-static HANDLE get_key_flush_mutex(void)
+-{
+-    static const WCHAR nameW[] = {'\\','B','a','s','e','N','a','m','e','d','O','b','j','e','c','t','s',
+-                                  '\\','_','_','w','i','n','e','_','r','e','g','k','e','y','_','f','l','u','s','h',0};
+-    UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
+-    OBJECT_ATTRIBUTES attr;
+-    HANDLE mutex;
+-
+-    /* one for all sessions, they have the same files */
+-    InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, NULL, NULL );
+-    if (NtCreateMutant( &mutex, MUTEX_ALL_ACCESS, &attr, FALSE ) < 0) return NULL;
+-    NtWaitForSingleObject( mutex, FALSE, NULL );
+-    return mutex;
+-}
+-
+-/* release registry flush mutex */
+-static void release_key_flush_mutex( HANDLE mutex )
+-{
+-    NtReleaseMutant( mutex, NULL );
+-    NtClose( mutex );
+-}
+-
+-/* save registry branch to Wine regsitry storage file */
+-static NTSTATUS save_registry_branch( char **data )
+-{
+-    char *file_name, *path = NULL, *tmp = NULL;
+-    int file_name_len, path_len, fd;
+-    struct stat st;
+-    NTSTATUS ret;
+-    FILE *f;
+-
+-    file_name_len = *(int *)*data;
+-    *data += sizeof(int);
+-    file_name = *data;
+-    *data += file_name_len;
+-
+-    path_len = strlen( config_dir ) + 1 + file_name_len + 1;
+-    if (!(path = malloc( path_len ))) return STATUS_NO_MEMORY;
+-    sprintf( path, "%s/%s", config_dir, file_name );
+-
+-    if ((fd = open( path, O_WRONLY )) != -1)
+-    {
+-        /* if file is not a regular file or has multiple links or is accessed
+-         * via symbolic links, write directly into it; otherwise use a temp file */
+-        if (!lstat( path, &st ) && (!S_ISREG(st.st_mode) || st.st_nlink > 1))
+-        {
+-            ftruncate( fd, 0 );
+-            goto save;
+-        }
+-        close( fd );
+-    }
+-
+-    /* create a temp file in the same directory; if there is one with our name then it is
+-     * from a process that had our id and died, and one of another process isn't in the way */
+-    if (asprintf( &tmp, "%s/savereg%x.tmp", config_dir, (int)getpid() ) == -1)
+-    {
+-        tmp = NULL;
+-        ret = STATUS_NO_MEMORY;
+-        goto done;
+-    }
+-    unlink( tmp );
+-
+-    if ((fd = open( tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) == -1)
+-    {
+-        ret = errno_to_status( errno );
+-        goto done;
+-    }
+-
+-save:
+-    if (!(f = fdopen( fd, "w" )))
+-    {
+-        ret = errno_to_status( errno );
+-        if (tmp) unlink( tmp );
+-        close( fd );
+-        goto done;
+-    }
+-
+-    *data = save_all_subkeys( *data, f );
+-
+-    ret = fclose( f ) ? errno_to_status( errno ) : STATUS_SUCCESS;
+-    if (tmp)
+-    {
+-        if (!ret && rename( tmp, path )) ret = errno_to_status( errno );
+-        if (ret) unlink( tmp );
+-    }
+-
+-done:
+-    free( tmp );
+-    free( path );
+-    return ret;
+-}
+-
+-/* NtFlushKey */
+ NTSTATUS flush_key( HANDLE key )
+ {
+-    abstime_t timestamp_counter;
+-    data_size_t size = 0;
+-    unsigned int ret;
+-    char *data = NULL, *curr_data;
+-    HANDLE mutex;
+-    int i, branch_count, branch;
++    obj_handle_t token;
++    unsigned int i, ret;
++    sigset_t sigset;
++    int fd;
+ 
+     TRACE( "key=%p\n", key );
+ 
+-    mutex = get_key_flush_mutex();
+-
+-    while (1)
++    /* the server writes the changes, but waiting for the disk is up to us */
++    for (i = 0;; i++)
+     {
++        fd = -1;
++        server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+         SERVER_START_REQ( flush_key )
+         {
+-            req->hkey = wine_server_obj_handle( key );
+-            if (size) wine_server_set_reply( req, data, size );
+-            ret = wine_server_call( req );
+-            size = reply->total;
+-            branch_count = reply->branch_count;
+-            timestamp_counter = reply->timestamp_counter;
+-        }
+-        SERVER_END_REQ;
+-
+-        if (ret != STATUS_BUFFER_TOO_SMALL) break;
+-        free( data );
+-        if (!(data = malloc( size )))
+-        {
+-            ERR( "No memory.\n" );
+-            ret = STATUS_NO_MEMORY;
+-            goto done;
+-        }
+-    }
+-    if (ret) goto done;
+-
+-    curr_data = data;
+-    for (i = 0; i < branch_count; ++i)
+-    {
+-        branch = *(int *)curr_data;
+-        curr_data += sizeof(int);
+-        if ((ret = save_registry_branch( &curr_data ))) goto done;
+-
+-        SERVER_START_REQ( flush_key_done )
+-        {
+-            req->branch = branch;
+-            req->timestamp_counter = timestamp_counter;
+-            ret = wine_server_call( req );
++            req->hkey  = wine_server_obj_handle( key );
++            req->index = i;
++            if (!(ret = wine_server_call( req )) && reply->token)
++            {
++                fd = wine_server_receive_fd( &token );
++                assert( token == reply->token );
++            }
+         }
+         SERVER_END_REQ;
++        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++        if (ret) break;
++        if (fd == -1) continue;
++        if (fdatasync( fd ) == -1) ret = errno_to_status( errno );
++        close( fd );
+         if (ret) break;
+     }
+-
+-done:
+-    release_key_flush_mutex( mutex );
+-    free( data );
+-    return ret;
++    return ret == STATUS_NO_MORE_ENTRIES ? STATUS_SUCCESS : ret;
+ }
+ 
+ 
+diff --git a/server/Makefile.in b/server/Makefile.in
+index b1e02e52..2fa1ac75 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -19,6 +19,7 @@ SOURCES = \
+ 	file.c \
+ 	fsync.c \
+ 	handle.c \
++	hive.c \
+ 	hook.c \
+ 	inproc_sync.c \
+ 	mach.c \
+@@ -55,6 +56,6 @@ SOURCES = \
+ 	winstation.c
+ 
+ UNIX_CFLAGS = $(INOTIFY_CFLAGS)
+-UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
++UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(PTHREAD_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
+ 
+ unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""
+diff --git a/server/fd.c b/server/fd.c
+index 7c180c06..be15e6da 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -921,6 +921,8 @@ static int get_next_timeout( struct timespec *ts )
+ {
+     timeout_t ret = user_shared_data ? user_shared_data_timeout : -1;
+ 
++    write_registry_changes();
++
+     if (!list_empty( &abs_timeout_list ) || !list_empty( &rel_timeout_list ))
+     {
+         struct list expired_list, *ptr;
+diff --git a/server/hive.c b/server/hive.c
+new file mode 100644
+index 00000000..28b941c6
+--- /dev/null
++++ b/server/hive.c
+@@ -0,0 +1,924 @@
++/*
++ * Files of the registry
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++/* The registry is in memory, and in text files in the prefix that every version of Wine can read.  Those are
++ * large, so they aren't written for each change.  Instead changes are appended to a journal next to the file,
++ * once per iteration of the main loop, so that they aren't lost if the server gets killed.  The file is only
++ * written again when the journal has become large, and when the server exits.
++ *
++ * A file contains the number of the journal with the changes that have been made since it was written.  When
++ * it's to be written again, a journal with the next number is started first, then the file is replaced, and then
++ * older journals are deleted.  Therefore all changes are there no matter when it's interrupted: journals are
++ * applied from the number in the file on.  Files that others have written don't have a number, then journals
++ * don't belong to them and are ignored. */
++
++#include "config.h"
++
++#include <assert.h>
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++
++#include "file.h"
++#include "handle.h"
++#include "process.h"
++#include "registry.h"
++#include "request.h"
++#include "security.h"
++#include "thread.h"
++
++#define JOURNAL_MAX_SIZE    0x400000        /* more than the size of the file before it's written again */
++#define JOURNAL_MAX_BUFFER  0x1000000       /* if writing isn't possible */
++#define SYNC_INTERVAL       (-5 * TICKS_PER_SEC)
++
++struct journal_header
++{
++    char               magic[8];
++    unsigned __int64   id;
++};
++
++static const char journal_magic[8] = "LSWREG1";
++
++struct journal_record
++{
++    unsigned int   size;        /* including everything that follows, a multiple of 8 */
++    unsigned int   checksum;    /* of everything behind this */
++    unsigned int   change;      /* enum registry_change */
++    unsigned int   type;
++    timeout_t      time;        /* last write time of the key */
++    unsigned int   path_len;
++    unsigned int   name_len;
++    unsigned int   data_len;
++    unsigned int   pad;
++    /* path from the root of the hive, name, data */
++};
++
++/* something to be done by the thread that waits for disks */
++struct job
++{
++    struct list        entry;
++    int                fd;          /* file to sync, or -1 if one is to be replaced */
++    const char        *name;        /* file to replace in the prefix */
++    char              *data;
++    size_t             size;
++    unsigned __int64   id;          /* number of the journal that belongs to the new file */
++    unsigned __int64   first_id;    /* the first older one */
++    abstime_t          counter;     /* the last change that the file contains */
++    int                done;
++    int                ret;
++};
++
++static struct list hives = LIST_INIT( hives );
++static int unwritten_changes;           /* is there something in the buffer of a hive? */
++static int recording_disabled;          /* the registry is being loaded */
++static struct timeout_user *sync_timer;
++
++static struct list jobs = LIST_INIT( jobs );
++static pthread_mutex_t job_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t job_added = PTHREAD_COND_INITIALIZER;
++static pthread_cond_t job_done = PTHREAD_COND_INITIALIZER;
++static int job_thread_running;
++
++static void start_sync_timer(void);
++
++static inline int is_hive_dirty( const struct hive *hive )
++{
++    return hive->change_counter > hive->saved_counter;
++}
++
++static unsigned int get_checksum( const void *data, size_t size )
++{
++    static unsigned int table[4][256];
++    const unsigned char *ptr = data;
++    unsigned int i, j, sum = ~0u;
++
++    if (!table[0][1])
++    {
++        for (i = 0; i < 256; i++)
++        {
++            unsigned int val = i;
++
++            for (j = 0; j < 8; j++) val = (val >> 1) ^ (val & 1 ? 0xedb88320 : 0);
++            table[0][i] = val;
++        }
++        for (i = 0; i < 256; i++)
++            for (j = 1; j < 4; j++) table[j][i] = (table[j - 1][i] >> 8) ^ table[0][table[j - 1][i] & 0xff];
++    }
++    for ( ; size >= 4; size -= 4, ptr += 4)
++    {
++        sum ^= ptr[0] | ptr[1] << 8 | ptr[2] << 16 | (unsigned int)ptr[3] << 24;
++        sum = table[3][sum & 0xff] ^ table[2][(sum >> 8) & 0xff] ^ table[1][(sum >> 16) & 0xff] ^ table[0][sum >> 24];
++    }
++    while (size--) sum = (sum >> 8) ^ table[0][(sum ^ *ptr++) & 0xff];
++    return ~sum;
++}
++
++static int write_all( int fd, const char *data, size_t size )
++{
++    while (size)
++    {
++        ssize_t ret = write( fd, data, size );
++
++        if (ret == -1 && errno == EINTR) continue;
++        if (ret <= 0)
++        {
++            if (!ret) errno = ENOSPC;
++            return 0;
++        }
++        data += ret;
++        size -= ret;
++    }
++    return 1;
++}
++
++/* read a whole file and append a null byte; relative names are in the prefix directory */
++static char *read_file( const char *name, int fd, size_t *size )
++{
++    size_t pos = 0, allocated;
++    struct stat st;
++    char *data = NULL, *ptr;
++    ssize_t ret;
++
++    if (name && (fd = openat( config_dir_fd, name, O_RDONLY | O_CLOEXEC )) == -1) return NULL;
++    if (fstat( fd, &st ) == -1) goto failed;
++    allocated = (S_ISREG( st.st_mode ) ? st.st_size : 0) + 4096;
++    if (!(data = malloc( allocated ))) goto failed;
++    for (;;)
++    {
++        if (name) ret = read( fd, data + pos, allocated - pos - 1 );
++        else ret = pread( fd, data + pos, allocated - pos - 1, pos );
++        if (ret == -1 && errno == EINTR) continue;
++        if (ret == -1) goto failed;
++        if (!ret) break;
++        pos += ret;
++        if (allocated - pos > 1) continue;
++        if (!(ptr = realloc( data, allocated * 2 ))) goto failed;
++        data = ptr;
++        allocated *= 2;
++    }
++    data[pos] = 0;
++    *size = pos;
++    if (name) close( fd );
++    return data;
++
++failed:
++    if (name)
++    {
++        int err = errno;
++        close( fd );
++        errno = err;
++    }
++    free( data );
++    return NULL;
++}
++
++/* replace a file in such a way that there's always either the old or the new one; called by any thread */
++static int replace_file( const char *name, const char *data, size_t size )
++{
++    char *path = NULL, *tmp = NULL, *dir, buffer[64];
++    int fd, ret = 0, dir_fd;
++    struct stat st;
++
++    if (!fstatat( config_dir_fd, name, &st, AT_SYMLINK_NOFOLLOW ))
++    {
++        if (S_ISLNK( st.st_mode ))  /* replace the file that it points to */
++        {
++            snprintf( buffer, sizeof(buffer), "/proc/self/fd/%d/", config_dir_fd );
++            if (!(tmp = malloc( strlen(buffer) + strlen(name) + 1 ))) return 0;
++            strcpy( tmp, name[0] == '/' ? "" : buffer );
++            strcat( tmp, name );
++            path = realpath( tmp, NULL );
++            free( tmp );
++            tmp = NULL;
++            if (path) name = path;
++            if (fstatat( config_dir_fd, name, &st, 0 )) st.st_mode = 0, st.st_nlink = 1;
++        }
++        if (!S_ISREG( st.st_mode ) || st.st_nlink > 1)
++        {
++            if ((fd = openat( config_dir_fd, name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666 )) != -1)
++            {
++                ret = write_all( fd, data, size );
++                fdatasync( fd );
++                if (close( fd )) ret = 0;
++            }
++            free( path );
++            return ret;
++        }
++    }
++    if (!(tmp = malloc( strlen(name) + 5 ))) goto done;
++    strcpy( tmp, name );
++    strcat( tmp, ".tmp" );
++    if ((fd = openat( config_dir_fd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666 )) == -1) goto done;
++    ret = write_all( fd, data, size ) && !fsync( fd );
++    if (close( fd )) ret = 0;
++    if (ret) ret = !renameat( config_dir_fd, tmp, config_dir_fd, name );
++    if (!ret)
++    {
++        int err = errno;
++        unlinkat( config_dir_fd, tmp, 0 );
++        errno = err;
++        goto done;
++    }
++    if ((dir = strrchr( tmp, '/' ))) dir[1] = 0;
++    if ((dir_fd = openat( config_dir_fd, dir ? tmp : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) != -1)
++    {
++        fsync( dir_fd );
++        close( dir_fd );
++    }
++
++done:
++    free( tmp );
++    free( path );
++    return ret;
++}
++
++
++/***********************************************************************
++ * The thread that waits for disks
++ */
++
++static void get_journal_name( char *buffer, size_t size, const char *name, unsigned __int64 id )
++{
++    snprintf( buffer, size, "%s.%08x.log", name, (unsigned int)id );
++}
++
++static void delete_journals( const char *name, unsigned __int64 first, unsigned __int64 end )
++{
++    char buffer[64];
++
++    for ( ; first < end; first++)
++    {
++        get_journal_name( buffer, sizeof(buffer), name, first );
++        unlinkat( config_dir_fd, buffer, 0 );
++    }
++}
++
++static void *job_thread( void *arg )
++{
++    struct job *job;
++    int ret;
++
++    pthread_mutex_lock( &job_mutex );
++    for (;;)
++    {
++        while (list_empty( &jobs )) pthread_cond_wait( &job_added, &job_mutex );
++        job = LIST_ENTRY( list_head( &jobs ), struct job, entry );
++        list_remove( &job->entry );
++        pthread_mutex_unlock( &job_mutex );
++
++        if (job->fd != -1)
++        {
++            fdatasync( job->fd );
++            close( job->fd );
++            free( job );
++            pthread_mutex_lock( &job_mutex );
++            continue;
++        }
++        if ((ret = replace_file( job->name, job->data, job->size )))
++            delete_journals( job->name, job->first_id, job->id );
++        free( job->data );
++        job->data = NULL;
++
++        pthread_mutex_lock( &job_mutex );
++        job->ret = ret;
++        job->done = 1;
++        pthread_cond_broadcast( &job_done );
++    }
++    return NULL;
++}
++
++static int queue_job( struct job *job )
++{
++    if (!job_thread_running)
++    {
++        sigset_t set, old_set;
++        pthread_attr_t attr;
++        pthread_t thread;
++        int err;
++
++        sigfillset( &set );
++        pthread_sigmask( SIG_BLOCK, &set, &old_set );
++        pthread_attr_init( &attr );
++        pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
++        pthread_attr_setstacksize( &attr, 0x20000 );
++        err = pthread_create( &thread, &attr, job_thread, NULL );
++        pthread_attr_destroy( &attr );
++        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++        if (err) return 0;
++        job_thread_running = 1;
++    }
++    pthread_mutex_lock( &job_mutex );
++    list_add_tail( &jobs, &job->entry );
++    pthread_cond_signal( &job_added );
++    pthread_mutex_unlock( &job_mutex );
++    return 1;
++}
++
++
++/***********************************************************************
++ * Journals
++ */
++
++/* stop using the journal until the file has been written again */
++static void disable_journal( struct hive *hive )
++{
++    if (hive->journal_fd != -1) close( hive->journal_fd );
++    hive->journal_fd = -1;
++    free( hive->buffer );
++    hive->buffer = NULL;
++    hive->buffer_pos = hive->buffer_size = 0;
++    hive->broken = 1;
++    start_sync_timer();
++}
++
++/* see if the file has been written by the other thread */
++static void finish_job( struct hive *hive, int wait )
++{
++    struct job *job = hive->job;
++    int done;
++
++    if (!job) return;
++    pthread_mutex_lock( &job_mutex );
++    while (wait && !job->done) pthread_cond_wait( &job_done, &job_mutex );
++    done = job->done;
++    pthread_mutex_unlock( &job_mutex );
++    if (!done) return;
++
++    if (job->ret)
++    {
++        hive->file_id = job->id;
++        hive->file_size = job->size;
++        hive->saved_counter = job->counter;
++    }
++    else
++    {
++        fprintf( stderr, "wineserver: could not write the registry to %s\n", job->name );
++        /* older journals are still there, but not without a file that they belong to */
++        if (!hive->file_id)
++        {
++            delete_journals( hive->filename, job->id, hive->id + 1 );
++            disable_journal( hive );
++        }
++    }
++    hive->job = NULL;
++    free( job->data );
++    free( job );
++}
++
++static int create_journal( struct hive *hive, unsigned __int64 id )
++{
++    struct journal_header header;
++    char name[64];
++    int fd;
++
++    get_journal_name( name, sizeof(name), hive->filename, id );
++    if ((fd = openat( config_dir_fd, name, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0666 )) == -1) return 0;
++    memcpy( header.magic, journal_magic, sizeof(header.magic) );
++    header.id = id;
++    if (!write_all( fd, (const char *)&header, sizeof(header) ))
++    {
++        close( fd );
++        unlinkat( config_dir_fd, name, 0 );
++        return 0;
++    }
++    if (hive->journal_fd != -1) close( hive->journal_fd );
++    hive->journal_fd = fd;
++    hive->journal_pos = sizeof(header);
++    hive->id = id;
++    return 1;
++}
++
++static unsigned __int64 get_next_journal( const struct hive *hive )
++{
++    struct timespec ts;
++
++    if (hive->id) return hive->id + 1;
++    /* it mustn't be the same as that of a copy of the file, and the numbers in names start with 1 */
++    clock_gettime( CLOCK_REALTIME, &ts );
++    return ((unsigned __int64)((unsigned int)ts.tv_sec * 1000003u ^ ts.tv_nsec ^ getpid() << 16) << 32) | 1;
++}
++
++static char *get_text( struct hive *hive, unsigned __int64 id, size_t *size )
++{
++    char *data = NULL;
++    FILE *f = open_memstream( &data, size );
++
++    if (!f) return NULL;
++    save_registry_text( hive->key, f, id );
++    if (!fclose( f )) return data;
++    free( data );
++    return NULL;
++}
++
++/* write the file again without waiting for it */
++static void start_checkpoint( struct hive *hive )
++{
++    unsigned __int64 id;
++    struct job *job;
++
++    finish_job( hive, 0 );
++    if (hive->job || hive->broken) return;
++
++    id = get_next_journal( hive );
++    hive->checkpoint_size = hive->changes_size + JOURNAL_MAX_SIZE;  /* don't try again at once if it fails */
++    if (!(job = mem_alloc( sizeof(*job) ))) return;
++    memset( job, 0, sizeof(*job) );
++    if (!(job->data = get_text( hive, id, &job->size ))) goto failed;
++    if (!create_journal( hive, id ))
++    {
++        if (hive->file_id) goto failed;
++        free( job->data );
++        free( job );
++        disable_journal( hive );
++        return;
++    }
++    job->fd       = -1;
++    job->name     = hive->filename;
++    job->id       = id;
++    job->first_id = hive->file_id ? hive->file_id : id;
++    job->counter  = hive->change_counter;
++    hive->job     = job;
++    if (!queue_job( job ))
++    {
++        job->ret = replace_file( job->name, job->data, job->size );
++        if (job->ret) delete_journals( job->name, job->first_id, job->id );
++        job->done = 1;
++        finish_job( hive, 0 );
++    }
++    hive->changes_size = 0;
++    hive->checkpoint_size = JOURNAL_MAX_SIZE + (hive->job ? job->size : hive->file_size);
++    return;
++
++failed:
++    free( job->data );
++    free( job );
++}
++
++/* write the file and wait for it; there is no journal afterwards */
++static int save_prefix_hive( struct hive *hive )
++{
++    unsigned __int64 id;
++    size_t size;
++    char *data;
++    int ret;
++
++    finish_job( hive, 1 );
++    id = get_next_journal( hive );
++    if (!(data = get_text( hive, id, &size ))) return 0;
++    if ((ret = replace_file( hive->filename, data, size )))
++    {
++        if (hive->file_id) delete_journals( hive->filename, hive->file_id, id );
++        if (hive->journal_fd != -1) close( hive->journal_fd );
++        hive->journal_fd      = -1;
++        hive->buffer_pos      = 0;
++        hive->id              = id;
++        hive->file_id         = id;
++        hive->file_size       = size;
++        hive->saved_counter   = hive->change_counter;
++        hive->changes_size    = 0;
++        hive->checkpoint_size = JOURNAL_MAX_SIZE + size;
++        hive->broken          = hive->no_journal;
++    }
++    free( data );
++    return ret;
++}
++
++/* write the changes from the buffer of a hive */
++static int write_journal( struct hive *hive )
++{
++    if (!hive->buffer_pos) return 1;
++
++    if (!hive->file_id && !hive->job)  /* the file has to be written before there can be changes to it */
++    {
++        hive->buffer_pos = 0;
++        start_checkpoint( hive );
++        return hive->journal_fd != -1;
++    }
++    if (hive->journal_fd == -1 && !create_journal( hive, hive->id )) goto failed;
++    if (!write_all( hive->journal_fd, hive->buffer, hive->buffer_pos ))
++    {
++        /* don't leave a part of a record in the file */
++        if (ftruncate( hive->journal_fd, hive->journal_pos )) disable_journal( hive );
++        goto failed;
++    }
++    hive->journal_pos  += hive->buffer_pos;
++    hive->changes_size += hive->buffer_pos;
++    hive->buffer_pos = 0;
++    if (hive->buffer_size > 0x100000)
++    {
++        free( hive->buffer );
++        hive->buffer = NULL;
++        hive->buffer_size = 0;
++    }
++    if (!hive->unsynced)
++    {
++        hive->unsynced = 1;
++        start_sync_timer();
++    }
++    if (hive->changes_size > hive->checkpoint_size) start_checkpoint( hive );
++    return 1;
++
++failed:
++    if (hive->buffer_pos > JOURNAL_MAX_BUFFER) disable_journal( hive );
++    start_sync_timer();
++    return 0;
++}
++
++/* called whenever the server has nothing else to do */
++void write_registry_changes(void)
++{
++    struct hive *hive;
++
++    if (!unwritten_changes) return;
++    unwritten_changes = 0;
++    LIST_FOR_EACH_ENTRY( hive, &hives, struct hive, entry ) write_journal( hive );
++}
++
++/* remember a change of a key, or of its subkey or value with that name */
++void record_change( struct key *key, enum registry_change change, const struct unicode_str *name,
++                    unsigned int type, const void *data, data_size_t len )
++{
++    struct key *hive_key = key;
++    struct journal_record *record;
++    data_size_t path_len = 0, size;
++    struct hive *hive;
++    char *ptr;
++
++    if (recording_disabled || (key->shm->flags & KEY_VOLATILE)) return;
++
++    while (hive_key && !hive_key->hive)
++    {
++        path_len += hive_key->shm->name_len + sizeof(WCHAR);
++        hive_key = get_parent( hive_key );
++    }
++    if (!hive_key) return;
++    if (path_len) path_len -= sizeof(WCHAR);
++
++    hive = hive_key->hive;
++    hive->change_counter++;
++    if (!hive->filename)
++    {
++        start_sync_timer();
++        return;
++    }
++    if (hive->broken) return;
++
++    size = (sizeof(*record) + path_len + (name ? name->len : 0) + len + 7) & ~7;
++    if (size > hive->buffer_size - hive->buffer_pos)
++    {
++        data_size_t new_size = max( hive->buffer_pos + size, max( hive->buffer_size * 2, 0x4000 ));
++
++        if (!(ptr = realloc( hive->buffer, new_size )))
++        {
++            disable_journal( hive );
++            return;
++        }
++        hive->buffer = ptr;
++        hive->buffer_size = new_size;
++    }
++    record = (struct journal_record *)(hive->buffer + hive->buffer_pos);
++    memset( (char *)record + size - 8, 0, 8 );
++    record->size     = size;
++    record->change   = change;
++    record->type     = type;
++    record->time     = key->shm->modif;
++    record->path_len = path_len;
++    record->name_len = name ? name->len : 0;
++    record->data_len = len;
++    record->pad      = 0;
++    ptr = (char *)(record + 1) + path_len;
++    if (name) memcpy( ptr, name->str, name->len );
++    if (len) memcpy( ptr + record->name_len, data, len );
++    for ( ; key != hive_key; key = get_parent( key ))
++    {
++        if (ptr != (char *)(record + 1) + path_len)
++        {
++            ptr -= sizeof(WCHAR);
++            *(WCHAR *)ptr = '\\';
++        }
++        ptr -= key->shm->name_len;
++        memcpy( ptr, shm_ptr( key->shm->name ), key->shm->name_len );
++    }
++    record->checksum = get_checksum( &record->change, size - offsetof( struct journal_record, change ));
++    hive->buffer_pos += size;
++    unwritten_changes = 1;
++}
++
++/* get the next valid record */
++static const struct journal_record *get_record( const char *data, size_t size, size_t pos )
++{
++    const struct journal_record *record = (const struct journal_record *)(data + pos);
++
++    if (size - pos < sizeof(*record)) return NULL;
++    if (record->size < sizeof(*record) || record->size > size - pos || (record->size & 7)) return NULL;
++    if (record->path_len > record->size || record->name_len > record->size || record->data_len > record->size ||
++        (unsigned __int64)record->path_len + record->name_len + record->data_len > record->size - sizeof(*record))
++        return NULL;
++    if (record->checksum != get_checksum( &record->change, record->size - offsetof( struct journal_record, change )))
++        return NULL;
++    return record;
++}
++
++/* apply the changes from a journal; return the size of its valid part, or 0 if it isn't the right one */
++static size_t apply_journal( struct hive *hive, unsigned __int64 id, int *complete )
++{
++    const struct journal_record *record;
++    const struct journal_header *header;
++    size_t size, pos, end;
++    char name[64], *data;
++
++    get_journal_name( name, sizeof(name), hive->filename, id );
++    if (!(data = read_file( name, -1, &size ))) return 0;
++    header = (const struct journal_header *)data;
++    if (size < sizeof(*header) || memcmp( header->magic, journal_magic, sizeof(journal_magic) ) || header->id != id)
++    {
++        free( data );
++        return 0;
++    }
++    for (pos = sizeof(*header); (record = get_record( data, size, pos )); pos += record->size)
++    {
++        struct unicode_str path, value_name;
++
++        if (record->change == CHANGE_BEGIN)  /* all or nothing */
++        {
++            for (end = pos; (record = get_record( data, size, end )); end += record->size)
++                if (record->change == CHANGE_END) break;
++            if (!record) break;
++            record = (const struct journal_record *)(data + pos);
++        }
++        if (record->change == CHANGE_BEGIN || record->change == CHANGE_END) continue;
++        path.str = (const WCHAR *)(record + 1);
++        path.len = record->path_len;
++        value_name.str = path.str + path.len / sizeof(WCHAR);
++        value_name.len = record->name_len;
++        apply_change( hive->key, &path, record->change, &value_name, record->type,
++                      value_name.str + value_name.len / sizeof(WCHAR), record->data_len, record->time );
++        clear_error();
++    }
++    *complete = (pos == size);
++    if (!*complete) fprintf( stderr, "wineserver: %s is incomplete, using the first %u of %u bytes\n",
++                             name, (unsigned int)pos, (unsigned int)size );
++    free( data );
++    return pos;
++}
++
++/* delete journals that don't belong to the file */
++static void delete_stale_journals( const struct hive *hive )
++{
++    size_t len = strlen( hive->filename );
++    int fd = openat( config_dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC );
++    struct dirent *entry;
++    unsigned int id;
++    DIR *dir;
++    char end;
++
++    if (fd == -1) return;
++    if (!(dir = fdopendir( fd )))
++    {
++        close( fd );
++        return;
++    }
++    while ((entry = readdir( dir )))
++    {
++        if (strncmp( entry->d_name, hive->filename, len ) || strlen( entry->d_name ) != len + 13) continue;
++        if (sscanf( entry->d_name + len, ".%08x.lo%c", &id, &end ) != 2 || end != 'g') continue;
++        if (hive->file_id && id >= (unsigned int)hive->file_id && id <= (unsigned int)hive->id) continue;
++        unlinkat( config_dir_fd, entry->d_name, 0 );
++    }
++    closedir( dir );
++}
++
++static struct hive *create_hive( struct key *key )
++{
++    struct hive *hive;
++
++    if (!(hive = mem_alloc( sizeof(*hive) ))) return NULL;
++    memset( hive, 0, sizeof(*hive) );
++    hive->key = (struct key *)grab_object( key );
++    hive->journal_fd = -1;
++    list_add_tail( &hives, &hive->entry );
++    key->hive = hive;
++    return hive;
++}
++
++/* load one of the files of the prefix; return 0 if there is none */
++int load_prefix_hive( const char *filename, struct key *key )
++{
++    struct hive *hive;
++    unsigned __int64 id;
++    struct stat st;
++    char *data, name[64];
++    size_t size, pos;
++    int complete = 1;
++
++    if (!(hive = create_hive( key ))) fatal_error( "out of memory\n" );
++    hive->filename = filename;
++    make_object_permanent( &key->obj );
++
++    recording_disabled++;
++    if ((data = read_file( filename, -1, &size )))
++    {
++        load_registry_text( key, filename, data, size, 0, &hive->file_id );
++        free( data );
++        if (get_error() == STATUS_NOT_REGISTRY_FILE)
++        {
++            /* don't overwrite it */
++            fprintf( stderr, "%s is not a valid registry file\n", filename );
++            clear_error();
++            key->hive = NULL;
++            list_remove( &hive->entry );
++            release_object( hive->key );
++            free( hive );
++            recording_disabled--;
++            return 1;
++        }
++    }
++    else if (errno != ENOENT)
++        fatal_error( "could not read %s: %s\n", filename, strerror( errno ));
++
++    if (!fstatat( config_dir_fd, filename, &st, 0 ) && !S_ISREG( st.st_mode )) hive->broken = hive->no_journal = 1;
++
++    hive->file_size = data ? size : 0;
++    hive->id = hive->file_id;
++    for (id = hive->file_id; id && complete && (pos = apply_journal( hive, id, &complete )); id++)
++    {
++        if (hive->journal_fd != -1) close( hive->journal_fd );
++        get_journal_name( name, sizeof(name), filename, id );
++        hive->journal_fd = openat( config_dir_fd, name, O_WRONLY | O_APPEND | O_CLOEXEC );
++        hive->id = id;
++        hive->journal_pos = pos;
++        hive->changes_size += pos;
++        hive->change_counter++;  /* so that the file will be written at the end */
++        if (hive->journal_fd == -1 || (!complete && ftruncate( hive->journal_fd, pos )))
++        {
++            disable_journal( hive );
++            break;
++        }
++    }
++    hive->checkpoint_size = JOURNAL_MAX_SIZE + hive->file_size;
++    delete_stale_journals( hive );
++    recording_disabled--;
++    return data != NULL;
++}
++
++/* load a part of the registry from a file */
++void load_hive_file( struct key *key, obj_handle_t handle )
++{
++    struct file *file;
++    size_t size;
++    char *data;
++
++    if (!(file = get_file_obj( current->process, handle, FILE_READ_DATA ))) return;
++    recording_disabled++;
++    if ((data = read_file( NULL, get_file_unix_fd( file ), &size ))) load_registry_text( key, NULL, data, size, -1, NULL );
++    else file_set_error();
++    recording_disabled--;
++    free( data );
++    release_object( file );
++}
++
++/* write everything into the files when the server exits */
++void flush_registry(void)
++{
++    struct hive *hive;
++
++    LIST_FOR_EACH_ENTRY( hive, &hives, struct hive, entry )
++    {
++        if (!hive->filename) continue;
++        write_journal( hive );
++        finish_job( hive, 1 );
++        if (!is_hive_dirty( hive ))
++        {
++            if (!hive->file_id) continue;
++            if (hive->journal_fd != -1) close( hive->journal_fd );
++            hive->journal_fd = -1;
++            delete_journals( hive->filename, hive->file_id, hive->id + 1 );
++        }
++        else if (!save_prefix_hive( hive ))
++            fprintf( stderr, "wineserver: could not save registry branch to %s : %s\n",
++                     hive->filename, strerror( errno ));
++    }
++}
++
++/* make sure that changes survive also a crash of the whole machine */
++static void sync_timeout( void *arg )
++{
++    struct hive *hive;
++
++    sync_timer = NULL;
++    LIST_FOR_EACH_ENTRY( hive, &hives, struct hive, entry )
++    {
++        if (!hive->filename) continue;
++        if (hive->broken && !hive->no_journal && !save_prefix_hive( hive )) start_sync_timer();
++        write_journal( hive );
++        finish_job( hive, 0 );
++        if (hive->unsynced && hive->journal_fd != -1)
++        {
++            struct job *job = mem_alloc( sizeof(*job) );
++
++            if (!job) continue;
++            memset( job, 0, sizeof(*job) );
++            job->fd = dup( hive->journal_fd );
++            if (job->fd == -1 || !queue_job( job ))
++            {
++                if (job->fd != -1) close( job->fd );
++                free( job );
++                continue;
++            }
++        }
++        hive->unsynced = 0;
++    }
++}
++
++static void start_sync_timer(void)
++{
++    if (!sync_timer) sync_timer = add_timeout_user( SYNC_INTERVAL, sync_timeout, NULL );
++}
++
++/* find the hives below a key, or the one that it's in; return the one with that index */
++static struct hive *get_nth_hive( struct key *key, unsigned int index )
++{
++    struct hive *hive;
++    struct key *parent;
++    int found = 0;
++
++    LIST_FOR_EACH_ENTRY( hive, &hives, struct hive, entry )
++    {
++        for (parent = hive->key; parent; parent = get_parent( parent )) if (parent == key) break;
++        if (!parent) continue;
++        if (!index--) return hive;
++        found = 1;
++    }
++    if (found || index) return NULL;
++    return get_key_hive( key );
++}
++
++/* write changes; the client gets the files that it has to wait for */
++DECL_HANDLER(flush_key)
++{
++    struct key *key = get_hkey_obj( req->hkey, 0 );
++    struct hive *hive;
++    char name[64];
++    int fd;
++
++    if (!key) return;
++    if ((key->shm->flags & KEY_VOLATILE) || !(hive = get_nth_hive( key, req->index )))
++    {
++        set_error( STATUS_NO_MORE_ENTRIES );
++        release_object( key );
++        return;
++    }
++    release_object( key );
++
++    write_journal( hive );
++    finish_job( hive, 1 );
++    if (hive->broken)
++    {
++        if (is_hive_dirty( hive ) && !save_prefix_hive( hive )) file_set_error();
++        return;
++    }
++    if (hive->journal_fd == -1) return;
++
++    get_journal_name( name, sizeof(name), hive->filename, hive->id );
++    if ((fd = openat( config_dir_fd, name, O_RDONLY | O_CLOEXEC )) == -1)
++    {
++        file_set_error();
++        return;
++    }
++    reply->token = get_thread_id( current ) | 1;  /* arbitrary token */
++    send_client_fd( current->process, fd, reply->token );
++    close( fd );
++}
+diff --git a/server/object.h b/server/object.h
+index 93f5e893..e67e42e3 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -289,6 +289,7 @@ extern unsigned int supported_machines_count;
+ extern unsigned short supported_machines[8];
+ extern unsigned short native_machine;
+ extern void init_registry(void);
++extern void write_registry_changes(void);
+ extern void flush_registry(void);
+ 
+ static inline int is_machine_32bit( unsigned short machine )
+diff --git a/server/protocol.def b/server/protocol.def
+index d0362775..78a4d542 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -2504,18 +2504,9 @@ struct process_info
+ /* Flush a registry key */
+ @REQ(flush_key)
+     obj_handle_t hkey;         /* handle to the key */
++    unsigned int index;        /* index of the file, several may belong to a key */
+ @REPLY
+-    abstime_t   timestamp_counter; /* branch last change timestamp counter */
+-    data_size_t total;             /* total length needed for data */
+-    int         branch_count;      /* number of registry branches to flush */
+-    VARARG(data,bytes);            /* registry data */
+-@END
+-
+-
+-/* Clear KEY_DIRTY after key flush */
+-@REQ(flush_key_done)
+-    abstime_t    timestamp_counter; /* timestamp counter returned from flush_key */
+-    int          branch;            /* saved registry branch id */
++    obj_handle_t token;        /* token of the file to be synced, that's sent if it isn't 0 */
+ @END
+ 
+ 
+diff --git a/server/registry.c b/server/registry.c
+index 251d2039..3586ddad 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -88,8 +88,6 @@ struct type_descr key_type =
+ #define MAX_NAME_LEN  256    /* max. length of a key name */
+ #define MAX_VALUE_LEN 16383  /* max. length of a value name */
+ 
+-static abstime_t change_timestamp_counter;
+-
+ /* the root of the registry tree */
+ struct key *root_key;
+ 
+@@ -122,10 +120,6 @@ static const struct unicode_str symlink_str = { symlink_value, sizeof(symlink_va
+ 
+ static struct registry_value_shm *find_value( const struct key *key, const struct unicode_str *name, unsigned int *index );
+ 
+-#define MAX_SAVE_BRANCH_INFO 3
+-static int save_branch_count;
+-static struct hive save_branch_info[MAX_SAVE_BRANCH_INFO];
+-
+ unsigned int supported_machines_count = 0;
+ unsigned short supported_machines[8];
+ unsigned short native_machine = 0;
+@@ -134,18 +128,23 @@ unsigned short native_machine = 0;
+ struct file_load_info
+ {
+     const char *filename; /* input file name */
+-    FILE       *file;     /* input file */
+-    char       *buffer;   /* line buffer */
+-    int         len;      /* buffer length */
+-    int         line;     /* current input line */
++    char       *pos;      /* next line of the file */
++    char       *end;      /* end of the file */
++    char       *buffer;   /* current line */
++    int         line;     /* number of the current line */
+     WCHAR      *tmp;      /* temp buffer to use while parsing input */
+     size_t      tmplen;   /* length of temp buffer */
++    struct key *last_key; /* the last key, and its name */
++    data_size_t last_len;
++    WCHAR       last_name[1024];
++    unsigned __int64 journal; /* number of the first journal with changes to the file */
+ };
+ 
+ 
+ static void key_dump( struct object *obj, int verbose );
+ static unsigned int key_map_access( struct object *obj, unsigned int access );
+ static struct security_descriptor *key_get_sd( struct object *obj );
++static int key_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
+ static WCHAR *key_get_full_name( struct object *obj, data_size_t max, data_size_t *len );
+ static struct object *key_lookup_name( struct object *obj, struct unicode_str *name,
+                                        unsigned int attr, struct object *root );
+@@ -168,7 +167,7 @@ static const struct object_ops key_ops =
+     default_get_sync,        /* get_sync */
+     key_map_access,          /* map_access */
+     key_get_sd,              /* get_sd */
+-    default_set_sd,          /* set_sd */
++    key_set_sd,          /* set_sd */
+     key_get_full_name,       /* get_full_name */
+     key_lookup_name,         /* lookup_name */
+     key_link_name,           /* link_name */
+@@ -339,14 +338,6 @@ static void free_value( struct registry_value_shm *value )
+     shm_free( shm_offset( value ), offsetof( struct registry_value_shm, name[value->name_len / sizeof(WCHAR)] ));
+ }
+ 
+-static inline struct key *get_parent( const struct key *key )
+-{
+-    struct object *parent = key->obj.name->parent;
+-
+-    if (!parent || parent->ops != &key_ops) return NULL;
+-    return (struct key *)parent;
+-}
+-
+ /*
+  * The registry text file format v2 used by this code is similar to the one
+  * used by REGEDIT import/export functionality, with the following differences:
+@@ -561,15 +552,37 @@ static void set_key_class( struct key *key, const WCHAR *class, data_size_t len
+     registry_write_end();
+ }
+ 
++static inline unsigned char hex_digit( char ch )
++{
++    if (ch <= '9') return ch - '0';
++    return (ch | 0x20) - 'a' + 10;
++}
++
++static data_size_t get_sd_len( const struct security_descriptor *sd )
++{
++    return sd ? sizeof(*sd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len : 0;
++}
++
++static void dump_security( const struct security_descriptor *sd, FILE *f )
++{
++    data_size_t i, len = get_sd_len( sd );
++
++    fputs( "#sd=", f );
++    for (i = 0; i < len; i++) fprintf( f, "%02x", ((const unsigned char *)sd)[i] );
++    fputc( '\n', f );
++}
++
+ /* save a registry and all its subkeys to a text file */
+ static void save_subkeys( const struct key *key, const struct key *base, FILE *f )
+ {
+     unsigned int i;
+ 
+     if (key->shm->flags & KEY_VOLATILE) return;
++    if (key->hive && key != base) return;  /* it has its own file */
+     /* save key if it has either some values or no subkeys, or needs special options */
+     /* keys with no values but subkeys are saved implicitly by saving the subkeys */
+-    if (key->shm->value_count || !key->shm->subkey_count || key->shm->class_len || (key->shm->flags & KEY_SYMLINK))
++    if (key->shm->value_count || !key->shm->subkey_count || key->shm->class_len || key->obj.sd ||
++        (key->shm->flags & KEY_SYMLINK))
+     {
+         timeout_t modif = key->shm->modif;
+ 
+@@ -584,6 +597,7 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
+             fprintf( f, "\"\n" );
+         }
+         if (key->shm->flags & KEY_SYMLINK) fputs( "#link\n", f );
++        if (key->obj.sd) dump_security( key->obj.sd, f );
+         for (i = 0; i < key->shm->value_count; i++) dump_value( get_key_value( key, i ), f );
+     }
+     for (i = 0; i < key->shm->subkey_count; i++) save_subkeys( key->subkeys[i], base, f );
+@@ -928,26 +942,12 @@ static struct key *create_key_object( struct object *parent, const struct unicod
+ }
+ 
+ /* find the hive that a key belongs to */
+-static struct hive *get_key_hive( struct key *key )
++struct hive *get_key_hive( struct key *key )
+ {
+     while (key && !key->hive) key = get_parent( key );
+     return key ? key->hive : NULL;
+ }
+ 
+-static inline int is_hive_dirty( const struct hive *hive )
+-{
+-    return hive->change_counter > hive->saved_counter;
+-}
+-
+-/* remember that the hive with this key has to be saved */
+-static void make_dirty( struct key *key )
+-{
+-    struct hive *hive;
+-
+-    if (key->shm->flags & KEY_VOLATILE) return;
+-    if ((hive = get_key_hive( key ))) hive->change_counter = ++change_timestamp_counter;
+-}
+-
+ /* go through all the notifications and send them if necessary */
+ static void check_notify( struct key *key, unsigned int change, int not_subtree )
+ {
+@@ -961,17 +961,31 @@ static void check_notify( struct key *key, unsigned int change, int not_subtree
+     }
+ }
+ 
+-/* update key modification time */
++/* update key modification time; the caller has to record the change afterwards */
+ static void touch_key( struct key *key, unsigned int change )
+ {
+     set_key_time( key, current_time );
+-    make_dirty( key );
+ 
+     /* do notifications */
+     check_notify( key, change, 1 );
+     for (key = get_parent( key ); key; key = get_parent( key )) check_notify( key, change, 0 );
+ }
+ 
++static int key_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info )
++{
++    struct key *key = (struct key *)obj;
++
++    if (key->shm->flags & KEY_DELETED)
++    {
++        set_error( STATUS_KEY_DELETED );
++        return 0;
++    }
++    if (!default_set_sd( obj, sd, set_info )) return 0;
++    touch_key( key, REG_NOTIFY_CHANGE_SECURITY );
++    record_change( key, CHANGE_SET_SECURITY, NULL, 0, obj->sd, get_sd_len( obj->sd ));
++    return 1;
++}
++
+ /* get the wow6432node key if any, grabbing it and releasing the original key */
+ static struct key *grab_wow6432node( struct key *key )
+ {
+@@ -1066,7 +1080,15 @@ static struct key *create_key( struct key *parent, const struct unicode_str *nam
+     }
+     else
+     {
+-        if (parent) touch_key( get_parent( key ), REG_NOTIFY_CHANGE_NAME );
++        if ((parent = get_parent( key )))
++        {
++            struct unicode_str str = get_key_name( key );
++
++            touch_key( parent, REG_NOTIFY_CHANGE_NAME );
++            if (!(key->shm->flags & KEY_VOLATILE))
++                record_change( parent, CHANGE_CREATE_KEY, &str, key->shm->flags & KEY_SYMLINK,
++                               key->obj.sd, get_sd_len( key->obj.sd ));
++        }
+         if (debug_level > 1) dump_operation( key, NULL, "Create" );
+     }
+     return key;
+@@ -1222,7 +1244,7 @@ static void enum_key( struct key *key, int index, int info_class, struct enum_ke
+ /* rename a key and its values */
+ static void rename_key( struct key *key, const struct unicode_str *new_name )
+ {
+-    struct object_name *new_name_ptr;
++    struct object_name *new_name_ptr, *old_name_ptr;
+     struct key *parent = get_parent( key );
+     struct unicode_str old_name;
+     unsigned int index, cur_index;
+@@ -1276,11 +1298,15 @@ static void rename_key( struct key *key, const struct unicode_str *new_name )
+     insert_subkey( parent, key, index );  /* there is place for it */
+     registry_write_end();
+ 
+-    free( key->obj.name );
++    old_name_ptr = key->obj.name;
++    old_name.str = old_name_ptr->name;
+     key->obj.name = new_name_ptr;
+ 
+     if (debug_level > 1) dump_operation( key, NULL, "Rename" );
+     touch_key( key, REG_NOTIFY_CHANGE_NAME );
++    if (!(key->shm->flags & KEY_VOLATILE))
++        record_change( parent, CHANGE_RENAME_KEY, &old_name, 0, new_name->str, new_name->len );
++    free( old_name_ptr );
+ }
+ 
+ /* delete a key and its values */
+@@ -1316,6 +1342,11 @@ static int delete_key( struct key *key, int recurse )
+     set_key_flags( key, KEY_DELETED );
+     unlink_named_object( &key->obj );
+     touch_key( parent, REG_NOTIFY_CHANGE_NAME );
++    if (!(key->shm->flags & KEY_VOLATILE))
++    {
++        struct unicode_str name = get_key_name( key );
++        record_change( parent, CHANGE_DELETE_KEY, &name, 0, NULL, 0 );
++    }
+     return 1;
+ }
+ 
+@@ -1489,6 +1520,7 @@ static void set_value( struct key *key, const struct unicode_str *name,
+     if (!value) return;
+ 
+     touch_key( key, REG_NOTIFY_CHANGE_LAST_SET );
++    record_change( key, CHANGE_SET_VALUE, name, type, data, len );
+     if (debug_level > 1) dump_operation( key, value, "Set" );
+ }
+ 
+@@ -1595,10 +1627,11 @@ static void delete_value( struct key *key, const struct unicode_str *name )
+     if (debug_level > 1) dump_operation( key, value, "Delete" );
+     remove_value( key, index );
+     touch_key( key, REG_NOTIFY_CHANGE_LAST_SET );
++    record_change( key, CHANGE_DELETE_VALUE, name, 0, NULL, 0 );
+ }
+ 
+ /* get the registry key corresponding to an hkey handle */
+-static struct key *get_hkey_obj( obj_handle_t hkey, unsigned int access )
++struct key *get_hkey_obj( obj_handle_t hkey, unsigned int access )
+ {
+     struct key *key = (struct key *)get_handle_obj( current->process, hkey, access, &key_ops );
+ 
+@@ -1614,34 +1647,16 @@ static struct key *get_hkey_obj( obj_handle_t hkey, unsigned int access )
+ /* read a line from the input file */
+ static int read_next_line( struct file_load_info *info )
+ {
+-    char *newbuf;
+-    int newlen, pos = 0;
++    char *end;
+ 
++    if (info->pos == info->end) return 0;
+     info->line++;
+-    for (;;)
+-    {
+-        if (!fgets( info->buffer + pos, info->len - pos, info->file ))
+-            return (pos != 0);  /* EOF */
+-        pos = strlen(info->buffer);
+-        if (info->buffer[pos-1] == '\n')
+-        {
+-            /* got a full line */
+-            info->buffer[--pos] = 0;
+-            if (pos > 0 && info->buffer[pos-1] == '\r') info->buffer[pos-1] = 0;
+-            return 1;
+-        }
+-        if (pos < info->len - 1) return 1;  /* EOF but something was read */
+-
+-        /* need to enlarge the buffer */
+-        newlen = info->len + info->len / 2;
+-        if (!(newbuf = realloc( info->buffer, newlen )))
+-        {
+-            set_error( STATUS_NO_MEMORY );
+-            return -1;
+-        }
+-        info->buffer = newbuf;
+-        info->len = newlen;
+-    }
++    info->buffer = info->pos;
++    if ((end = memchr( info->pos, '\n', info->end - info->pos ))) info->pos = end + 1;
++    else end = info->pos = info->end;  /* there's a null character behind it */
++    *end = 0;
++    if (end > info->buffer && end[-1] == '\r') end[-1] = 0;
++    return 1;
+ }
+ 
+ /* make sure the temp buffer holds enough space */
+@@ -1701,6 +1716,43 @@ static int get_data_type( const char *buffer, int *type, int *parse_type )
+     return 0;
+ }
+ 
++/* create a key while loading a file; most of the keys are close to the last one */
++static struct key *load_key_name( struct key *base, struct file_load_info *info, const struct unicode_str *name )
++{
++    struct key *ret, *key = info->last_key;
++    data_size_t len = info->last_len;
++    struct unicode_str left = *name;
++
++    /* find the last common parent */
++    while (key && key != base)
++    {
++        if (len <= name->len && !memcmp( info->last_name, name->str, len ) &&
++            (len == name->len || name->str[len / sizeof(WCHAR)] == '\\')) break;
++        len -= key->shm->name_len;
++        if (len) len -= sizeof(WCHAR);
++        key = get_parent( key );
++    }
++    if (!key) key = base;
++    else if (key != base)
++    {
++        if (len < name->len) len += sizeof(WCHAR);
++        left.str += len / sizeof(WCHAR);
++        left.len -= len;
++    }
++    if (!(ret = create_key_recursive( key, &left, 0 ))) return NULL;
++
++    /* the names must match, there may have been symbolic links */
++    if (info->last_key) release_object( info->last_key );
++    info->last_key = NULL;
++    if (name->len > sizeof(info->last_name)) return ret;
++    for (key = ret, len = 0; key && key != base; key = get_parent( key )) len += key->shm->name_len + sizeof(WCHAR);
++    if (!key || len != name->len + sizeof(WCHAR)) return ret;
++    memcpy( info->last_name, name->str, name->len );
++    info->last_len = name->len;
++    info->last_key = (struct key *)grab_object( ret );
++    return ret;
++}
++
+ /* load and create a key from the input file */
+ static struct key *load_key( struct key *base, const char *buffer, int prefix_len,
+                              struct file_load_info *info, timeout_t *modif )
+@@ -1708,7 +1760,6 @@ static struct key *load_key( struct key *base, const char *buffer, int prefix_le
+     WCHAR *p;
+     struct unicode_str name;
+     int res;
+-    unsigned int mod;
+     data_size_t len;
+ 
+     if (!get_file_tmp_space( info, strlen(buffer) * sizeof(WCHAR) )) return NULL;
+@@ -1719,8 +1770,9 @@ static struct key *load_key( struct key *base, const char *buffer, int prefix_le
+         file_read_error( "Malformed key", info );
+         return NULL;
+     }
+-    if (sscanf( buffer + res, " %u", &mod ) == 1)
+-        *modif = (timeout_t)mod * TICKS_PER_SEC + ticks_1601_to_1970;
++    while (isspace( buffer[res] )) res++;
++    if (isdigit( buffer[res] ))
++        *modif = (timeout_t)(unsigned int)strtoul( buffer + res, NULL, 10 ) * TICKS_PER_SEC + ticks_1601_to_1970;
+     else
+         *modif = current_time;
+ 
+@@ -1739,7 +1791,19 @@ static struct key *load_key( struct key *base, const char *buffer, int prefix_le
+     }
+     name.str = p;
+     name.len = len - (p - info->tmp + 1) * sizeof(WCHAR);
+-    return create_key_recursive( base, &name, 0 );
++    return load_key_name( base, info, &name );
++}
++
++/* set the security descriptor of a key while loading it; there's no token that defaults come from */
++static int load_key_security( struct key *key, const void *data, data_size_t len )
++{
++    struct security_descriptor *sd;
++
++    if (!len || !sd_is_valid( data, len )) return 0;
++    if (!(sd = memdup( data, len ))) return 0;
++    free( key->obj.sd );
++    key->obj.sd = sd;
++    return 1;
+ }
+ 
+ /* update the modification time of a key (and its parents) after it has been loaded from a file */
+@@ -1777,6 +1841,7 @@ static int load_global_option( const char *buffer, struct file_load_info *info )
+             return 0;
+         }
+     }
++    if (!strncmp( buffer, "#lsw-journal=", 13 )) info->journal = strtoull( buffer + 13, NULL, 16 );
+     /* ignore unknown options */
+     return 1;
+ }
+@@ -1809,6 +1874,16 @@ static int load_key_option( struct key *key, const char *buffer, struct file_loa
+         set_key_class( key, info->tmp, len );
+     }
+     if (!strncmp( buffer, "#link", 5 )) set_key_flags( key, KEY_SYMLINK );
++    if (!strncmp( buffer, "#sd=", 4 ))
++    {
++        unsigned char *ptr;
++
++        len = strlen( buffer + 4 ) / 2;
++        if (!get_file_tmp_space( info, len )) return 0;
++        for (p = buffer + 4, ptr = (unsigned char *)info->tmp; isxdigit( p[0] ) && isxdigit( p[1] ); p += 2)
++            *ptr++ = hex_digit( p[0] ) << 4 | hex_digit( p[1] );
++        load_key_security( key, info->tmp, ptr - (unsigned char *)info->tmp );
++    }
+     /* ignore unknown options */
+     return 1;
+ }
+@@ -1955,9 +2030,10 @@ static int get_prefix_len( struct key *key, const char *name, struct file_load_i
+     return res;
+ }
+ 
+-/* load all the keys from the input file */
++/* load all the keys from the contents of a text file, which will be modified and end with a null character */
+ /* prefix_len is the number of key name prefixes to skip, or -1 for autodetection */
+-static void load_keys( struct key *key, const char *filename, FILE *f, int prefix_len )
++void load_registry_text( struct key *key, const char *filename, char *data, size_t size,
++                         int prefix_len, unsigned __int64 *journal )
+ {
+     struct key *subkey = NULL;
+     struct file_load_info info;
+@@ -1965,16 +2041,14 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
+     char *p;
+ 
+     info.filename = filename;
+-    info.file   = f;
+-    info.len    = 4;
+-    info.tmplen = 4;
+-    info.line   = 0;
+-    if (!(info.buffer = mem_alloc( info.len ))) return;
+-    if (!(info.tmp = mem_alloc( info.tmplen )))
+-    {
+-        free( info.buffer );
+-        return;
+-    }
++    info.pos      = data;
++    info.end      = data + size;
++    info.buffer   = data + size;
++    info.tmplen   = 1024;
++    info.line     = 0;
++    info.last_key = NULL;
++    info.journal  = 0;
++    if (!(info.tmp = mem_alloc( info.tmplen ))) return;
+ 
+     if ((read_next_line( &info ) != 1) ||
+         strcmp( info.buffer, "WINE REGISTRY Version 2" ))
+@@ -2016,6 +2090,7 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
+             break;
+         }
+     }
++    if (journal) *journal = info.journal;
+ 
+  done:
+     if (subkey)
+@@ -2023,54 +2098,73 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
+         update_key_time( subkey, modif );
+         release_object( subkey );
+     }
+-    free( info.buffer );
++    if (info.last_key) release_object( info.last_key );
+     free( info.tmp );
+ }
+ 
+-/* load a part of the registry from a file */
+-static void load_registry( struct key *key, obj_handle_t handle )
++/* apply a change from a journal */
++void apply_change( struct key *key, struct unicode_str *path, enum registry_change change,
++                   const struct unicode_str *name, unsigned int type, const void *data,
++                   data_size_t len, timeout_t modif )
+ {
+-    struct file *file;
+-    int fd;
++    struct registry_value_shm *value;
++    struct unicode_str tmp;
++    struct key *subkey;
++    unsigned int index;
+ 
+-    if (!(file = get_file_obj( current->process, handle, FILE_READ_DATA ))) return;
+-    fd = dup( get_file_unix_fd( file ) );
+-    release_object( file );
+-    if (fd != -1)
++    while (path->len)
+     {
+-        FILE *f = fdopen( fd, "r" );
+-        if (f)
+-        {
+-            load_keys( key, NULL, f, -1 );
+-            fclose( f );
+-        }
+-        else file_set_error();
++        tmp.str = path->str;
++        tmp.len = get_path_element( path->str, path->len );
++        if (!(key = find_subkey( key, &tmp, &index ))) return;
++        if (tmp.len < path->len) tmp.len += sizeof(WCHAR);
++        path->str += tmp.len / sizeof(WCHAR);
++        path->len -= tmp.len;
+     }
+-}
+-
+-/* load one of the initial registry files */
+-static int load_init_registry_from_file( const char *filename, struct key *key )
+-{
+-    FILE *f;
+ 
+-    if ((f = fopen( filename, "r" )))
++    switch (change)
+     {
+-        load_keys( key, filename, f, 0 );
+-        fclose( f );
+-        if (get_error() == STATUS_NOT_REGISTRY_FILE)
+-        {
+-            fprintf( stderr, "%s is not a valid registry file\n", filename );
+-            return 1;
+-        }
++    case CHANGE_CREATE_KEY:
++        if ((subkey = find_subkey( key, name, &index ))) grab_object( subkey );
++        else if (!(subkey = create_key_object( &key->obj, name, 0, 0, modif, NULL ))) return;
++        set_key_flags( subkey, type & KEY_SYMLINK );
++        load_key_security( subkey, data, len );
++        release_object( subkey );
++        break;
++    case CHANGE_DELETE_KEY:
++        if ((subkey = find_subkey( key, name, &index ))) delete_key( subkey, 1 );
++        break;
++    case CHANGE_RENAME_KEY:
++        if (!(subkey = find_subkey( key, name, &index ))) return;
++        tmp.str = data;
++        tmp.len = len;
++        rename_key( subkey, &tmp );
++        key = subkey;
++        break;
++    case CHANGE_SET_CLASS:
++        set_key_class( key, data, len );
++        break;
++    case CHANGE_SET_SECURITY:
++        load_key_security( key, data, len );
++        break;
++    case CHANGE_SET_FLAGS:
++        registry_write_begin();
++        key->shm->user_flags = type;
++        registry_write_end();
++        break;
++    case CHANGE_SET_TIME:
++        break;
++    case CHANGE_SET_VALUE:
++        if (!(value = find_value( key, name, &index )) && !(value = insert_value( key, name, index ))) return;
++        set_value_data( key, value, type, data, len );
++        break;
++    case CHANGE_DELETE_VALUE:
++        if (find_value( key, name, &index )) remove_value( key, index );
++        break;
++    default:
++        return;
+     }
+-
+-    assert( save_branch_count < MAX_SAVE_BRANCH_INFO );
+-
+-    save_branch_info[save_branch_count].filename = filename;
+-    save_branch_info[save_branch_count].key = (struct key *)grab_object( key );
+-    key->hive = &save_branch_info[save_branch_count++];
+-    make_object_permanent( &key->obj );
+-    return (f != NULL);
++    set_key_time( key, modif );
+ }
+ 
+ static WCHAR *format_user_registry_path( const struct sid *sid, struct unicode_str *path )
+@@ -2179,7 +2273,7 @@ void init_registry(void)
+     if (!(hklm = create_key_recursive( root_key, &HKLM_name, current_time )))
+         fatal_error( "could not create Machine registry key\n" );
+ 
+-    if (!load_init_registry_from_file( "system.reg", hklm ))
++    if (!load_prefix_hive( "system.reg", hklm ))
+     {
+         if ((p = getenv( "WINEARCH" )) && !strcmp( p, "win32" ))
+             prefix_type = PREFIX_32BIT;
+@@ -2203,7 +2297,7 @@ void init_registry(void)
+     if (!(key = create_key_recursive( root_key, &HKU_name, current_time )))
+         fatal_error( "could not create User\\.Default registry key\n" );
+ 
+-    load_init_registry_from_file( "userdef.reg", key );
++    load_prefix_hive( "userdef.reg", key );
+     release_object( key );
+ 
+     /* load user.reg into HKEY_CURRENT_USER */
+@@ -2214,7 +2308,7 @@ void init_registry(void)
+         !(hkcu = create_key_recursive( root_key, &current_user_str, current_time )))
+         fatal_error( "could not create HKEY_CURRENT_USER registry key\n" );
+     free( current_user_path );
+-    load_init_registry_from_file( "user.reg", hkcu );
++    load_prefix_hive( "user.reg", hkcu );
+ 
+     /* set the shared flag on Software\Classes\Wow6432Node for all platforms */
+     for (i = 1; i < supported_machines_count; i++)
+@@ -2270,9 +2364,8 @@ void init_registry(void)
+ }
+ 
+ /* save a registry branch to a file */
+-static void save_all_subkeys( struct key *key, FILE *f )
++void save_registry_text( struct key *key, FILE *f, unsigned __int64 journal )
+ {
+-    /* Registry format in ntdll/registry.c:save_all_subkeys() should match. */
+     fprintf( f, "WINE REGISTRY Version 2\n" );
+     fprintf( f, ";; All keys relative to " );
+     dump_path( key, NULL, f );
+@@ -2288,6 +2381,7 @@ static void save_all_subkeys( struct key *key, FILE *f )
+     default:
+         break;
+     }
++    if (journal) fprintf( f, "#lsw-journal=%08x%08x\n", (unsigned int)(journal >> 32), (unsigned int)journal );
+     save_subkeys( key, key, f );
+ }
+ 
+@@ -2389,127 +2483,6 @@ static data_size_t save_registry( const struct key *key, char *buf )
+     return size;
+ }
+ 
+-/* save a registry branch to a file */
+-static int save_branch( struct hive *hive )
+-{
+-    struct key *key = hive->key;
+-    const char *filename = hive->filename;
+-    struct stat st;
+-    char tmp[32];
+-    int fd, count = 0, ret = 0;
+-    FILE *f;
+-
+-    if (!is_hive_dirty( hive ))
+-    {
+-        if (debug_level > 1) dump_operation( key, NULL, "Not saving clean" );
+-        return 1;
+-    }
+-    tmp[0] = 0;
+-
+-    /* test the file type */
+-
+-    if ((fd = open( filename, O_WRONLY )) != -1)
+-    {
+-        /* if file is not a regular file or has multiple links or is accessed
+-         * via symbolic links, write directly into it; otherwise use a temp file */
+-        if (!lstat( filename, &st ) && (!S_ISREG(st.st_mode) || st.st_nlink > 1))
+-        {
+-            ftruncate( fd, 0 );
+-            goto save;
+-        }
+-        close( fd );
+-    }
+-
+-    /* create a temp file */
+-
+-    for (;;)
+-    {
+-        snprintf( tmp, sizeof(tmp), "reg%lx%04x.tmp", (long) getpid(), count++ );
+-        if ((fd = open( tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) != -1) break;
+-        if (errno != EEXIST) goto done;
+-        close( fd );
+-    }
+-
+-    /* now save to it */
+-
+- save:
+-    if (!(f = fdopen( fd, "w" )))
+-    {
+-        if (tmp[0]) unlink( tmp );
+-        close( fd );
+-        goto done;
+-    }
+-
+-    if (debug_level > 1)
+-    {
+-        fprintf( stderr, "%s: ", filename );
+-        dump_operation( key, NULL, "saving" );
+-    }
+-
+-    save_all_subkeys( key, f );
+-    ret = !fclose(f);
+-
+-    if (tmp[0])
+-    {
+-        /* if successfully written, rename to final name */
+-        if (ret) ret = !rename( tmp, filename );
+-        if (!ret) unlink( tmp );
+-    }
+-
+-done:
+-    if (ret) hive->saved_counter = hive->change_counter;
+-    return ret;
+-}
+-
+-/* save the modified registry branches to disk */
+-void flush_registry(void)
+-{
+-    int i;
+-
+-    if (fchdir( config_dir_fd ) == -1) return;
+-    for (i = 0; i < save_branch_count; i++)
+-    {
+-        if (!save_branch( &save_branch_info[i] ))
+-        {
+-            fprintf( stderr, "wineserver: could not save registry branch to %s",
+-                     save_branch_info[i].filename );
+-            perror( " " );
+-        }
+-    }
+-    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+-}
+-
+-/* find all the branches inside the specified key or the branch containing the key */
+-static void find_branches_for_key( struct key *key, int *branches, int *branch_count )
+-{
+-    struct key *k;
+-    int i;
+-
+-    *branch_count = 0;
+-    for (i = 0; i < save_branch_count; i++)
+-    {
+-        k = save_branch_info[i].key;
+-        while ((k = get_parent(k)))
+-        {
+-            if (k != key) continue;
+-            branches[(*branch_count)++] = i;
+-            break;
+-        }
+-    }
+-
+-    if (*branch_count) return;
+-
+-    do
+-    {
+-        for (i = 0; i < save_branch_count; i++)
+-        {
+-            if(key != save_branch_info[i].key) continue;
+-            branches[(*branch_count)++] = i;
+-            return;
+-        }
+-    } while ((key = get_parent( key )));
+-}
+-
+ /* the access rights that a client may rely on */
+ static unsigned int get_key_handle_access( obj_handle_t handle )
+ {
+@@ -2562,7 +2535,11 @@ DECL_HANDLER(create_key)
+         int exists = get_error() == STATUS_OBJECT_NAME_EXISTS;
+ 
+         class = get_req_data_after_objattr( objattr, &len );
+-        if (!exists && class) set_key_class( key, class, len );
++        if (!exists && class)
++        {
++            set_key_class( key, class, len );
++            record_change( key, CHANGE_SET_CLASS, NULL, 0, class, len );
++        }
+         if (exists)
+             reply->hkey = alloc_handle( current->process, key, access, objattr->attributes );
+         else
+@@ -2608,58 +2585,6 @@ DECL_HANDLER(delete_key)
+     }
+ }
+ 
+-/* return registry branches snaphot data for flushing key */
+-DECL_HANDLER(flush_key)
+-{
+-    struct key *key = get_hkey_obj( req->hkey, 0 );
+-    int branches[3], branch_count = 0, i, path_len;
+-    char *data;
+-
+-    if (!key) return;
+-
+-    reply->total = 0;
+-    reply->branch_count = 0;
+-    if (!(key->shm->flags & KEY_VOLATILE))
+-        find_branches_for_key( key, branches, &branch_count );
+-    release_object( key );
+-
+-    reply->timestamp_counter = change_timestamp_counter;
+-    for (i = 0; i < branch_count; ++i)
+-    {
+-        if (!is_hive_dirty( &save_branch_info[branches[i]] )) continue;
+-        ++reply->branch_count;
+-        path_len = strlen( save_branch_info[branches[i]].filename ) + 1;
+-        reply->total += sizeof(int) + sizeof(int) + path_len + save_registry( save_branch_info[branches[i]].key, NULL );
+-    }
+-    if (reply->total > get_reply_max_size())
+-    {
+-        set_error( STATUS_BUFFER_TOO_SMALL );
+-        return;
+-    }
+-
+-    if (!(data = set_reply_data_size( reply->total ))) return;
+-
+-    for (i = 0; i < branch_count; ++i)
+-    {
+-        if (!is_hive_dirty( &save_branch_info[branches[i]] )) continue;
+-        *(int *)data = branches[i];
+-        data += sizeof(int);
+-        path_len = strlen( save_branch_info[branches[i]].filename ) + 1;
+-        *(int *)data = path_len;
+-        data += sizeof(int);
+-        memcpy( data, save_branch_info[branches[i]].filename, path_len );
+-        data += path_len;
+-        data += save_registry( save_branch_info[branches[i]].key, data );
+-    }
+-}
+-
+-/* clear dirty state after successful registry branch flush */
+-DECL_HANDLER(flush_key_done)
+-{
+-    if (req->branch < save_branch_count) save_branch_info[req->branch].saved_counter = req->timestamp_counter;
+-    else set_error( STATUS_INVALID_PARAMETER );
+-}
+-
+ /* enumerate registry subkeys */
+ DECL_HANDLER(enum_key)
+ {
+@@ -2759,7 +2684,7 @@ DECL_HANDLER(load_registry)
+     {
+         unsigned int error;
+ 
+-        load_registry( key, req->file );
++        load_hive_file( key, req->file );
+         if ((error = get_error()))
+         {
+             delete_key( key, 1 );
+diff --git a/server/registry.h b/server/registry.h
+index 24fb6a53..e0b0219d 100644
+--- a/server/registry.h
++++ b/server/registry.h
+@@ -41,14 +41,32 @@ struct key
+     struct list              notify_list; /* list of notifications */
+ };
+ 
++struct job;
++
+ /* a file with a part of the registry */
+ struct hive
+ {
+-    struct list              entry;       /* entry in the list of hives */
+-    struct key              *key;         /* root of the hive */
+-    const char              *filename;    /* name in the prefix directory, if it's one of the prefix */
+-    abstime_t                change_counter; /* when something has changed the last time */
+-    abstime_t                saved_counter;  /* until when changes have been saved */
++    struct list              entry;           /* entry in the list of hives */
++    struct key              *key;             /* root of the hive */
++    abstime_t                change_counter;  /* number of changes */
++    abstime_t                saved_counter;   /* number of those that the file contains */
++
++    /* only for the files of the prefix */
++    const char              *filename;        /* name in the prefix directory */
++    size_t                   file_size;
++    unsigned __int64         file_id;         /* first journal with changes to the file, 0 if it has no number */
++    unsigned __int64         id;              /* the current journal */
++    int                      journal_fd;      /* -1 if it doesn't exist yet */
++    size_t                   journal_pos;     /* size of the current journal */
++    size_t                   changes_size;    /* size of all journals */
++    size_t                   checkpoint_size; /* when to write the file again */
++    char                    *buffer;          /* changes to be written to the journal */
++    size_t                   buffer_pos;
++    size_t                   buffer_size;
++    struct job              *job;             /* the file is being written */
++    unsigned int             unsynced   : 1;  /* has the journal been changed since it was synced? */
++    unsigned int             broken     : 1;  /* the journal can't be used until the file has been written */
++    unsigned int             no_journal : 1;  /* there can't be a journal */
+ };
+ 
+ /* changes that have to be recorded */
+@@ -63,6 +81,8 @@ enum registry_change
+     CHANGE_SET_TIME,        /* only the time */
+     CHANGE_SET_VALUE,       /* name, type and data of the value */
+     CHANGE_DELETE_VALUE,    /* name of the value */
++    CHANGE_BEGIN,           /* the following changes belong together */
++    CHANGE_END,
+ };
+ 
+ extern struct key *root_key;
+@@ -78,6 +98,14 @@ static inline unsigned int shm_offset( const void *ptr )
+     return (const char *)ptr - registry_mem;
+ }
+ 
++static inline struct key *get_parent( const struct key *key )
++{
++    struct object *parent = key->obj.name->parent;
++
++    if (!parent || parent->ops != key->obj.ops) return NULL;
++    return (struct key *)parent;
++}
++
+ static inline struct registry_value_shm *get_key_value( const struct key *key, unsigned int index )
+ {
+     return shm_ptr( ((const unsigned int *)shm_ptr( key->shm->values ))[index] );
+@@ -101,4 +129,22 @@ static inline struct unicode_str get_key_class( const struct key *key )
+     return str;
+ }
+ 
++/* registry.c */
++
++extern struct key *get_hkey_obj( obj_handle_t hkey, unsigned int access );
++extern struct hive *get_key_hive( struct key *key );
++extern void load_registry_text( struct key *key, const char *filename, char *data, size_t size,
++                                int prefix_len, unsigned __int64 *journal );
++extern void save_registry_text( struct key *key, FILE *f, unsigned __int64 journal );
++extern void apply_change( struct key *key, struct unicode_str *path, enum registry_change change,
++                          const struct unicode_str *name, unsigned int type, const void *data,
++                          data_size_t len, timeout_t modif );
++
++/* hive.c */
++
++extern int load_prefix_hive( const char *filename, struct key *key );
++extern void load_hive_file( struct key *key, obj_handle_t handle );
++extern void record_change( struct key *key, enum registry_change change, const struct unicode_str *name,
++                           unsigned int type, const void *data, data_size_t len );
++
+ #endif  /* __WINE_SERVER_REGISTRY_H */
+-- 
+2.43.0
+

@@ -1,0 +1,1013 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 08:34:57 +0000
+Subject: [PATCH] ntdll: Implement NtSetInformationKey() and the remaining
+ information classes.
+
+The flags of keys are kept in the files of the registry and in saved hives.
+KeyFlagsInformation, KeyVirtualizationInformation, KeyHandleTagsInformation and
+the value classes for aligned data are supported, NtQueryMultipleValueKey()
+isn't a stub any longer. Lengths in the headers of enumerated keys and values
+don't depend on the size of the buffer.
+---
+ dlls/ntdll/unix/registry.c        | 189 ++++++++++++++++++++++++++----
+ dlls/ntdll/unix/registry_filter.c |   5 +-
+ dlls/ntdll/unix/registry_shm.c    |  44 ++++---
+ dlls/ntdll/unix/unix_private.h    |   4 +-
+ dlls/offreg/offreg.c              |   3 +
+ dlls/wow64/registry.c             |  38 +++++-
+ include/offreg.h                  |   2 +
+ include/wine/regf.h               |   8 +-
+ include/wine/registry_shm.h       |   5 +
+ include/winternl.h                |  33 +++++-
+ server/hive.c                     |   3 +
+ server/protocol.def               |  14 +++
+ server/registry.c                 |  89 ++++++++++----
+ server/registry.h                 |   2 +-
+ 14 files changed, 363 insertions(+), 76 deletions(-)
+
+diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
+index 4ef7c921..7d9cbde8 100644
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -36,8 +36,11 @@
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+ #include "winternl.h"
++#include "winioctl.h"
++#include "ddk/wdm.h"
+ #include "unix_private.h"
+ #include "wine/server.h"
++#include "wine/registry_shm.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(reg);
+@@ -290,6 +293,15 @@ NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_cla
+     case KeyNodeInformation:   data_ptr = ((KEY_NODE_INFORMATION *)info)->Name;  break;
+     case KeyNameInformation:   data_ptr = ((KEY_NAME_INFORMATION *)info)->Name;  break;
+     case KeyCachedInformation: data_ptr = ((KEY_CACHED_INFORMATION *)info)+1;    break;
++    case KeyFlagsInformation:  data_ptr = ((KEY_FLAGS_INFORMATION *)info)+1;     break;
++    case KeyVirtualizationInformation:  /* nothing is redirected to a virtual store */
++    case KeyHandleTagsInformation:
++        *result_len = sizeof(ULONG);
++        if (length < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
++        if ((ret = enumerate_key( handle, index, KeyBasicInformation, NULL, 0, &size )) != STATUS_BUFFER_TOO_SMALL)
++            return ret;
++        *(ULONG *)info = 0;
++        return STATUS_SUCCESS;
+     default:
+         FIXME( "Information class %d not implemented\n", info_class );
+         return STATUS_INVALID_PARAMETER;
+@@ -329,7 +341,7 @@ NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_cla
+         KEY_FULL_INFORMATION keyinfo;
+         keyinfo.LastWriteTime.QuadPart = result.modif;
+         keyinfo.TitleIndex = 0;
+-        keyinfo.ClassLength = result.__header.reply_size;
++        keyinfo.ClassLength = result.total;
+         keyinfo.ClassOffset = keyinfo.ClassLength ? fixed_size : -1;
+         keyinfo.SubKeys = result.subkeys;
+         keyinfo.MaxNameLen = result.max_subkey;
+@@ -346,9 +358,9 @@ NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_cla
+         KEY_NODE_INFORMATION keyinfo;
+         keyinfo.LastWriteTime.QuadPart = result.modif;
+         keyinfo.TitleIndex = 0;
+-        if (result.namelen < result.__header.reply_size)
++        if (result.namelen < result.total)
+         {
+-            keyinfo.ClassLength = result.__header.reply_size - result.namelen;
++            keyinfo.ClassLength = result.total - result.namelen;
+             keyinfo.ClassOffset = fixed_size + result.namelen;
+         }
+         else
+@@ -384,6 +396,17 @@ NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_cla
+         break;
+     }
+ 
++    case KeyFlagsInformation:
++    {
++        KEY_FLAGS_INFORMATION keyinfo;
++        keyinfo.Wow64Flags   = KEY_WOW64_FLAGS( result.user_flags );
++        keyinfo.KeyFlags     = (result.flags & KEY_VOLATILE ? REG_FLAG_VOLATILE : 0) |
++                               (result.flags & KEY_SYMLINK ? REG_FLAG_LINK : 0);
++        keyinfo.ControlFlags = KEY_CONTROL_FLAGS( result.user_flags );
++        memcpy( info, &keyinfo, min( length, fixed_size ) );
++        break;
++    }
++
+     default:
+         break;
+     }
+@@ -395,6 +418,13 @@ NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_cla
+ 
+ 
+ /* fill the key value info structure for a specific info class */
++static unsigned int get_value_data_offset( KEY_VALUE_INFORMATION_CLASS info_class, unsigned int name_len )
++{
++    unsigned int offset = offsetof( KEY_VALUE_FULL_INFORMATION, Name ) + name_len;
++
++    return info_class == KeyValueFullInformationAlign64 ? (offset + 7) & ~7 : offset;
++}
++
+ static void copy_key_value_info( KEY_VALUE_INFORMATION_CLASS info_class, void *info,
+                                  DWORD length, int type, int name_len, int data_len )
+ {
+@@ -412,11 +442,12 @@ static void copy_key_value_info( KEY_VALUE_INFORMATION_CLASS info_class, void *i
+     }
+ 
+     case KeyValueFullInformation:
++    case KeyValueFullInformationAlign64:
+     {
+         KEY_VALUE_FULL_INFORMATION keyinfo;
+         keyinfo.TitleIndex = 0;
+         keyinfo.Type       = type;
+-        keyinfo.DataOffset = (char *)keyinfo.Name - (char *)&keyinfo + name_len;
++        keyinfo.DataOffset = get_value_data_offset( info_class, name_len );
+         keyinfo.DataLength = data_len;
+         keyinfo.NameLength = name_len;
+         length = min( length, (char *)keyinfo.Name - (char *)&keyinfo );
+@@ -460,6 +491,8 @@ NTSTATUS enumerate_value_key( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_
+     void *ptr;
+     size_t fixed_size;
+ 
++    KEY_VALUE_INFORMATION_CLASS raw_class = info_class;
++
+     TRACE( "(%p,%u,%d,%p,%d)\n", handle, index, info_class, info, length );
+ 
+     /* compute the length we want to retrieve */
+@@ -468,6 +501,14 @@ NTSTATUS enumerate_value_key( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_
+     case KeyValueBasicInformation:   ptr = ((KEY_VALUE_BASIC_INFORMATION *)info)->Name; break;
+     case KeyValueFullInformation:    ptr = ((KEY_VALUE_FULL_INFORMATION *)info)->Name; break;
+     case KeyValuePartialInformation: ptr = ((KEY_VALUE_PARTIAL_INFORMATION *)info)->Data; break;
++    case KeyValueFullInformationAlign64:
++        ptr = ((KEY_VALUE_FULL_INFORMATION *)info)->Name;
++        raw_class = KeyValueFullInformation;
++        break;
++    case KeyValuePartialInformationAlign64:
++        ptr = ((KEY_VALUE_PARTIAL_INFORMATION_ALIGN64 *)info)->Data;
++        raw_class = KeyValuePartialInformation;
++        break;
+     default:
+         FIXME( "Information class %d not implemented\n", info_class );
+         return STATUS_INVALID_PARAMETER;
+@@ -475,24 +516,33 @@ NTSTATUS enumerate_value_key( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_
+     fixed_size = (char *)ptr - (char *)info;
+ 
+     size = length > fixed_size ? length - fixed_size : 0;
+-    if (!shm_enum_key_value( handle, index, info_class, ptr, size, &type, &total, &namelen, &datalen, &ret ))
++    if (!shm_enum_key_value( handle, index, raw_class, ptr, size, &type, &total, &namelen, &ret ))
+     {
+         SERVER_START_REQ( enum_key_value )
+         {
+             req->hkey       = wine_server_obj_handle( handle );
+             req->index      = index;
+-            req->info_class = info_class;
++            req->info_class = raw_class;
+             if (size) wine_server_set_reply( req, ptr, size );
+             ret     = wine_server_call( req );
+             type    = reply->type;
+             total   = reply->total;
+             namelen = reply->namelen;
+-            datalen = wine_server_reply_size( reply ) - reply->namelen;
+         }
+         SERVER_END_REQ;
+     }
+     if (ret) return ret;
+ 
++    datalen = total - namelen;
++    if (info_class == KeyValueFullInformationAlign64)
++    {
++        unsigned int offset = get_value_data_offset( info_class, namelen );
++        unsigned int pad = offset - fixed_size - namelen;
++
++        if (length > offset) memmove( (char *)info + offset, (char *)ptr + namelen, min( datalen, length - offset ));
++        if (length > fixed_size + namelen) memset( (char *)ptr + namelen, 0, min( pad, size - namelen ));
++        total += pad;
++    }
+     copy_key_value_info( info_class, info, length, type, namelen, datalen );
+     *result_len = fixed_size + total;
+     return length < *result_len ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+@@ -528,13 +578,14 @@ NTSTATUS query_value_key( HANDLE handle, const UNICODE_STRING *name,
+     }
+ 
+     case KeyValueFullInformation:
++    case KeyValueFullInformationAlign64:
+     {
+         KEY_VALUE_FULL_INFORMATION *full_info = info;
+         min_size = FIELD_OFFSET(KEY_VALUE_FULL_INFORMATION, Name);
+-        fixed_size = min_size + name->Length;
++        fixed_size = get_value_data_offset( info_class, name->Length );
+         if (min_size < length)
+             memcpy(full_info->Name, name->Buffer, min(length - min_size, name->Length));
+-        data_ptr = (UCHAR *)full_info->Name + name->Length;
++        data_ptr = (UCHAR *)info + fixed_size;
+         break;
+     }
+ 
+@@ -577,14 +628,108 @@ NTSTATUS query_value_key( HANDLE handle, const UNICODE_STRING *name,
+ }
+ 
+ 
++static NTSTATUS query_values( HANDLE key, KEY_MULTIPLE_VALUE_INFORMATION *info, ULONG count,
++                              char *buffer, ULONG length, ULONG *used, ULONG *total )
++{
++    char DECLSPEC_ALIGN(8) tmp[offsetof( KEY_VALUE_PARTIAL_INFORMATION_ALIGN64, Data[256] )];
++    KEY_VALUE_PARTIAL_INFORMATION_ALIGN64 *value = (void *)tmp;
++    unsigned int i, status = STATUS_SUCCESS;
++    ULONG size, value_size = sizeof(tmp);
++
++    for (i = *used = *total = 0; i < count; i++)
++    {
++        /* callbacks of drivers get to see each of the values */
++        while ((status = NtQueryValueKey( key, info[i].ValueName, KeyValuePartialInformationAlign64,
++                                          value, value_size, &size )) == STATUS_BUFFER_OVERFLOW)
++        {
++            if (value != (void *)tmp) free( value );
++            value_size = size;
++            if (!(value = malloc( size ))) return STATUS_NO_MEMORY;
++        }
++        if (status) break;
++
++        *total = (*total + 3) & ~3;
++        info[i].Type       = value->Type;
++        info[i].DataLength = value->DataLength;
++        info[i].DataOffset = *total;
++        if (*total <= length && value->DataLength <= length - *total)
++        {
++            memcpy( buffer + *total, value->Data, value->DataLength );
++            *used = *total + value->DataLength;
++        }
++        *total += value->DataLength;
++    }
++    if (value != (void *)tmp) free( value );
++    if (!status && *total > length) status = STATUS_BUFFER_OVERFLOW;
++    return status;
++}
++
+ /******************************************************************************
+  *              NtQueryMultipleValueKey  (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtQueryMultipleValueKey( HANDLE key, KEY_MULTIPLE_VALUE_INFORMATION *info,
+-                                         ULONG count, void *buffer, ULONG length, ULONG *retlen )
++NTSTATUS WINAPI NtQueryMultipleValueKey( HANDLE key, KEY_MULTIPLE_VALUE_INFORMATION *info, ULONG count,
++                                         void *buffer, ULONG *length, ULONG *retlen )
+ {
+-    FIXME( "(%p,%p,0x%08x,%p,0x%08x,%p) stub!\n", key, info, count, buffer, length, retlen );
+-    return STATUS_SUCCESS;
++    unsigned int seq, status, tries = 0;
++    ULONG used, total, size = *length;
++
++    TRACE( "(%p,%p,%u,%p,%u,%p)\n", key, info, count, buffer, size, retlen );
++
++    /* the values have to belong together */
++    do
++    {
++        seq = shm_get_sequence();
++        status = query_values( key, info, count, buffer, size, &used, &total );
++    } while (seq != shm_get_sequence() && ++tries < 100);
++
++    if (status && status != STATUS_BUFFER_OVERFLOW) return status;
++    *length = used;
++    if (retlen) *retlen = total;
++    return status;
++}
++
++
++/* NtSetInformationKey */
++NTSTATUS set_key_info( HANDLE key, int class, const void *info, ULONG length )
++{
++    unsigned int ret, mask = 0, flags = 0;
++    LONGLONG modif = 0;
++
++    TRACE( "(%p,%d,%p,%u)\n", key, class, info, length );
++
++    switch (class)
++    {
++    case KeyWriteTimeInformation:
++        if (length != sizeof(modif)) return STATUS_INFO_LENGTH_MISMATCH;
++        memcpy( &modif, info, sizeof(modif) );
++        mask = SET_KEY_INFO_TIME;
++        break;
++    case KeyWow64FlagsInformation:
++    case KeyControlFlagsInformation:
++        if (length != sizeof(flags)) return STATUS_INFO_LENGTH_MISMATCH;
++        memcpy( &flags, info, sizeof(flags) );
++        if (flags & ~0xf) return STATUS_INVALID_PARAMETER;
++        mask = class == KeyControlFlagsInformation ? SET_KEY_INFO_CONTROL_FLAGS : SET_KEY_INFO_WOW64_FLAGS;
++        break;
++    case KeySetVirtualizationInformation:
++    case KeySetDebugInformation:
++    case KeySetHandleTagsInformation:
++        FIXME( "class %d ignored\n", class );
++        return STATUS_SUCCESS;
++    default:
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    SERVER_START_REQ( set_key_info )
++    {
++        req->hkey  = wine_server_obj_handle( key );
++        req->mask  = mask;
++        req->modif = modif;
++        req->flags = flags;
++        ret = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return ret;
+ }
+ 
+ 
+@@ -633,6 +778,13 @@ NTSTATUS delete_value_key( HANDLE key, const UNICODE_STRING *name )
+ }
+ 
+ 
++static BOOL notify_key_callback( void *user, ULONG_PTR *info, unsigned int *status )
++{
++    release_fileio( user );
++    return TRUE;
++}
++
++
+ /******************************************************************************
+  *              NtNotifyChangeMultipleKeys  (NTDLL.@)
+  */
+@@ -641,6 +793,8 @@ NTSTATUS WINAPI NtNotifyChangeMultipleKeys( HANDLE key, ULONG count, OBJECT_ATTR
+                                             IO_STATUS_BLOCK *io, ULONG filter, BOOLEAN subtree,
+                                             void *buffer, ULONG length, BOOLEAN async )
+ {
++    struct async_fileio *fileio = NULL;
++    HANDLE second = 0;
+     unsigned int ret;
+ 
+     TRACE( "(%p,%u,%p,%p,%p,%p,%p,0x%08x, 0x%08x,%p,0x%08x,0x%08x)\n",
+@@ -747,13 +901,6 @@ NTSTATUS WINAPI NtLoadKey( const OBJECT_ATTRIBUTES *attr, OBJECT_ATTRIBUTES *fil
+     return NtLoadKeyEx( attr, file, 0, 0, 0, 0, NULL, NULL );
+ }
+ 
+-static BOOL notify_key_callback( void *user, ULONG_PTR *info, unsigned int *status )
+-{
+-    release_fileio( user );
+-    return TRUE;
+-}
+-
+-
+ /******************************************************************************
+  *              NtLoadKey2  (NTDLL.@)
+  */
+@@ -821,8 +968,6 @@ NTSTATUS load_key( const OBJECT_ATTRIBUTES *attr, OBJECT_ATTRIBUTES *file, ULONG
+ /* NtUnloadKey */
+ NTSTATUS unload_key( OBJECT_ATTRIBUTES *attr, ULONG flags, HANDLE event )
+ {
+-    struct async_fileio *fileio = NULL;
+-    HANDLE second = 0;
+     unsigned int ret;
+ 
+     TRACE( "(%p,%x,%p)\n", attr, flags, event );
+diff --git a/dlls/ntdll/unix/registry_filter.c b/dlls/ntdll/unix/registry_filter.c
+index 3cec584a..0dface12 100644
+--- a/dlls/ntdll/unix/registry_filter.c
++++ b/dlls/ntdll/unix/registry_filter.c
+@@ -374,14 +374,13 @@ NTSTATUS WINAPI NtSetInformationKey( HANDLE key, int class, void *info, ULONG le
+     struct registry_op op;
+     NTSTATUS status;
+ 
+-    FIXME( "(%p,0x%08x,%p,0x%08x) stub\n", key, class, info, length );
+-    if (!has_callbacks()) return STATUS_SUCCESS;
++    if (!has_callbacks()) return set_key_info( key, class, info, length );
+     init_op( &op, RegNtPreSetInformationKey, key );
+     op.params.info_class = class;
+     op.params.data_len   = info ? length : 0;
+     op.data = info;
+     if (ask_callbacks( &op, &status, NULL, NULL )) return status;
+-    return op_done( &op, STATUS_SUCCESS, NULL, NULL );
++    return op_done( &op, set_key_info( key, class, info, length ), NULL, NULL );
+ }
+ 
+ 
+diff --git a/dlls/ntdll/unix/registry_shm.c b/dlls/ntdll/unix/registry_shm.c
+index c5348aba..7164d754 100644
+--- a/dlls/ntdll/unix/registry_shm.c
++++ b/dlls/ntdll/unix/registry_shm.c
+@@ -382,13 +382,13 @@ BOOL shm_get_key_value( HANDLE handle, const UNICODE_STRING *name, void *data, u
+ 
+ static BOOL enum_key_value( HANDLE handle, LONG64 entry, unsigned int index, KEY_VALUE_INFORMATION_CLASS info_class, void *data,
+                             unsigned int size, int *type, unsigned int *total, unsigned int *namelen,
+-                            unsigned int *datalen, unsigned int *status )
++                            unsigned int *status )
+ {
+     struct registry_value_shm value;
+     struct registry_key_shm key;
+     const WCHAR *name;
+     const void *ptr;
+-    unsigned int seq;
++    unsigned int seq, len;
+     int i;
+ 
+     for (i = 0; i < MAX_TRIES; i++)
+@@ -399,14 +399,12 @@ static BOOL enum_key_value( HANDLE handle, LONG64 entry, unsigned int index, KEY
+         *status = STATUS_NO_MORE_ENTRIES;
+         if (index < key.value_count && (name = get_value( get_array_entry( key.values, index ), &value )))
+         {
+-            *namelen = info_class == KeyValuePartialInformation ? 0 : min( value.name_len, size );
+-            if (*namelen) memcpy( data, name, *namelen );
+-            *datalen = info_class == KeyValueBasicInformation ? 0 : min( value.len, size - *namelen );
+-            if (*datalen && (ptr = get_ptr( value.data, *datalen ))) memcpy( (char *)data + *namelen, ptr, *datalen );
+-            *type = value.type;
+-            *total = 0;
+-            if (info_class != KeyValuePartialInformation) *total += value.name_len;
+-            if (info_class != KeyValueBasicInformation) *total += value.len;
++            *type    = value.type;
++            *namelen = info_class == KeyValuePartialInformation ? 0 : value.name_len;
++            *total   = *namelen + (info_class == KeyValueBasicInformation ? 0 : value.len);
++            if ((len = min( *namelen, size ))) memcpy( data, name, len );
++            if (*namelen < size && (len = min( *total, size ) - *namelen) && (ptr = get_ptr( value.data, len )))
++                memcpy( (char *)data + *namelen, ptr, len );
+             *status = STATUS_SUCCESS;
+         }
+         if (end_read( seq )) return check_entry( handle, entry );
+@@ -420,7 +418,7 @@ static BOOL enum_key_value( HANDLE handle, LONG64 entry, unsigned int index, KEY
+  */
+ BOOL shm_enum_key_value( HANDLE handle, unsigned int index, KEY_VALUE_INFORMATION_CLASS info_class, void *data,
+                          unsigned int size, int *type, unsigned int *total, unsigned int *namelen,
+-                         unsigned int *datalen, unsigned int *status )
++                         unsigned int *status )
+ {
+     LONG64 entry;
+     BOOL ret;
+@@ -429,7 +427,7 @@ BOOL shm_enum_key_value( HANDLE handle, unsigned int index, KEY_VALUE_INFORMATIO
+ 
+     __TRY
+     {
+-        ret = enum_key_value( handle, entry, index, info_class, data, size, type, total, namelen, datalen, status );
++        ret = enum_key_value( handle, entry, index, info_class, data, size, type, total, namelen, status );
+     }
+     __EXCEPT
+     {
+@@ -502,6 +500,9 @@ static BOOL enum_key( HANDLE handle, LONG64 entry, int index, KEY_INFORMATION_CL
+             case KeyFullInformation:
+                 name_len = 0;
+                 break;
++            case KeyFlagsInformation:
++                name_len = class_len = 0;
++                break;
+             default:
+                 return FALSE;
+             }
+@@ -519,16 +520,13 @@ static BOOL enum_key( HANDLE handle, LONG64 entry, int index, KEY_INFORMATION_CL
+             reply->max_value  = key.max_value;
+             reply->max_data   = key.max_data;
+             reply->modif      = key.modif;
++            reply->flags      = key.flags;
++            reply->user_flags = key.user_flags;
+ 
+-            if (info_class == KeyCachedInformation)
+-            {
+-                reply->namelen = name_len;
+-                name_len = 0;
+-            }
++            reply->namelen = name_len;
++            if (info_class == KeyCachedInformation) name_len = 0;
+             reply->total = name_len + class_len;
+             len = min( name_len, size );
+-            if (info_class == KeyNameInformation) reply->namelen = name_len;
+-            else if (info_class != KeyCachedInformation) reply->namelen = len;
+             if (len && name) memcpy( data, name, len );
+             reply->__header.reply_size = len;
+             len = min( class_len, size - len );
+@@ -545,6 +543,14 @@ static BOOL enum_key( HANDLE handle, LONG64 entry, int index, KEY_INFORMATION_CL
+ }
+ 
+ 
++/* it changes with every change of a key */
++unsigned int shm_get_sequence(void)
++{
++    unsigned int seq;
++
++    return header() && begin_read( &seq ) ? seq : 0;
++}
++
+ /***********************************************************************
+  *           shm_enum_key
+  */
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 3040b2ce..2eebae44 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -490,6 +490,7 @@ extern NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS i
+                                void *info, DWORD length, DWORD *result_len );
+ extern NTSTATUS enumerate_value_key( HANDLE handle, ULONG index, KEY_VALUE_INFORMATION_CLASS info_class,
+                                      void *info, DWORD length, DWORD *result_len );
++extern NTSTATUS set_key_info( HANDLE key, int class, const void *info, ULONG length );
+ extern NTSTATUS query_value_key( HANDLE handle, const UNICODE_STRING *name, KEY_VALUE_INFORMATION_CLASS info_class,
+                                  void *info, DWORD length, DWORD *result_len );
+ extern NTSTATUS set_value_key( HANDLE key, const UNICODE_STRING *name, ULONG index, ULONG type,
+@@ -504,11 +505,12 @@ extern void remove_registry_handle( HANDLE handle );
+ extern BOOL shm_is_key_missing( const OBJECT_ATTRIBUTES *attr, ACCESS_MASK access );
+ extern BOOL shm_get_key_value( HANDLE handle, const UNICODE_STRING *name, void *data, unsigned int size,
+                                int *type, unsigned int *total, unsigned int *status );
++extern unsigned int shm_get_sequence(void);
+ extern BOOL shm_enum_key( HANDLE handle, int index, KEY_INFORMATION_CLASS info_class, void *data, unsigned int size,
+                           struct enum_key_reply *reply, unsigned int *status );
+ extern BOOL shm_enum_key_value( HANDLE handle, unsigned int index, KEY_VALUE_INFORMATION_CLASS info_class, void *data,
+                                 unsigned int size, int *type, unsigned int *total, unsigned int *namelen,
+-                                unsigned int *datalen, unsigned int *status );
++                                unsigned int *status );
+ extern BOOL shm_is_value_set( HANDLE handle, const UNICODE_STRING *name, unsigned int type,
+                               const void *data, unsigned int size );
+ 
+diff --git a/dlls/offreg/offreg.c b/dlls/offreg/offreg.c
+index 0ed40456..9e6e40e7 100644
+--- a/dlls/offreg/offreg.c
++++ b/dlls/offreg/offreg.c
+@@ -75,6 +75,7 @@ struct key
+     ULONGLONG        time;
+     BOOL             deleted;
+     unsigned int     flags;
++    unsigned int     wow64_flags;
+     unsigned int     control_flags;
+     struct security *security;
+     struct key     **subkeys;   /* sorted by name */
+@@ -448,6 +449,7 @@ static void *reader_add_key( void *context, void *parent, const struct regf_key
+     if (!(key = create_key( hive, info->name, name_len, info->class, info->class_len / sizeof(WCHAR) ))) return NULL;
+     key->time          = info->time;
+     key->flags         = info->flags & REGF_KEY_SYMLINK;
++    key->wow64_flags   = info->wow64_flags;
+     key->control_flags = info->control_flags;
+ 
+     if (!hive->last_security || info->sd != hive->last_sd)
+@@ -494,6 +496,7 @@ static void writer_get_key( void *context, void *ptr, struct regf_key *info )
+     info->class         = key->class;
+     info->class_len     = key->class_len * sizeof(WCHAR);
+     info->flags         = key->flags;
++    info->wow64_flags   = key->wow64_flags;
+     info->control_flags = key->control_flags;
+     info->time          = key->time;
+     info->sd            = key->security->sd;
+diff --git a/dlls/wow64/registry.c b/dlls/wow64/registry.c
+index debd8f12..d3da431e 100644
+--- a/dlls/wow64/registry.c
++++ b/dlls/wow64/registry.c
+@@ -393,14 +393,44 @@ NTSTATUS WINAPI wow64_NtQueryKey( UINT *args )
+ NTSTATUS WINAPI wow64_NtQueryMultipleValueKey( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+-    KEY_MULTIPLE_VALUE_INFORMATION *info = get_ptr( &args );
++    struct
++    {
++        ULONG ValueName;
++        ULONG DataLength;
++        ULONG DataOffset;
++        ULONG Type;
++    } *info32 = get_ptr( &args );
+     ULONG count = get_ulong( &args );
+     void *ptr = get_ptr( &args );
+-    ULONG len = get_ulong( &args );
++    ULONG *len = get_ptr( &args );
+     ULONG *retlen = get_ptr( &args );
+ 
+-    FIXME( "%p %p %lu %p %lu %p: stub\n", handle, info, count, ptr, len, retlen );
+-    return STATUS_SUCCESS;
++    KEY_MULTIPLE_VALUE_INFORMATION *info;
++    UNICODE_STRING *names;
++    NTSTATUS status;
++    ULONG i;
++
++    if (count > 0x10000) return STATUS_INSUFFICIENT_RESOURCES;
++    info = Wow64AllocateTemp( count * (sizeof(*info) + sizeof(*names)) );
++    names = (UNICODE_STRING *)(info + count);
++    for (i = 0; i < count; i++)
++    {
++        info[i].ValueName  = unicode_str_32to64( &names[i], ULongToPtr( info32[i].ValueName ));
++        info[i].DataLength = info32[i].DataLength;
++        info[i].DataOffset = info32[i].DataOffset;
++        info[i].Type       = info32[i].Type;
++    }
++    status = NtQueryMultipleValueKey( handle, info, count, ptr, len, retlen );
++    if (!status || status == STATUS_BUFFER_OVERFLOW)
++    {
++        for (i = 0; i < count; i++)
++        {
++            info32[i].DataLength = info[i].DataLength;
++            info32[i].DataOffset = info[i].DataOffset;
++            info32[i].Type       = info[i].Type;
++        }
++    }
++    return status;
+ }
+ 
+ 
+diff --git a/include/offreg.h b/include/offreg.h
+index 6906061b..03942715 100644
+--- a/include/offreg.h
++++ b/include/offreg.h
+@@ -28,9 +28,11 @@ extern "C" {
+ typedef PVOID ORHKEY;
+ typedef ORHKEY *PORHKEY;
+ 
++#ifndef REG_KEY_DONT_VIRTUALIZE
+ #define REG_KEY_DONT_VIRTUALIZE   0x00000002
+ #define REG_KEY_DONT_SILENT_FAIL  0x00000004
+ #define REG_KEY_RECURSE_FLAG      0x00000008
++#endif
+ 
+ DWORD WINAPI ORCloseHive(ORHKEY);
+ DWORD WINAPI ORCloseKey(ORHKEY);
+diff --git a/include/wine/regf.h b/include/wine/regf.h
+index 68f10e8b..676f44e1 100644
+--- a/include/wine/regf.h
++++ b/include/wine/regf.h
+@@ -43,7 +43,8 @@
+ #define REGF_KEY_SYMLINK    0x0010
+ #define REGF_KEY_COMP_NAME  0x0020  /* the name consists of bytes */
+ 
+-#define REGF_CONTROL_SHIFT  20      /* of the control flags in max_subkey */
++#define REGF_WOW64_SHIFT   16  /* place of two groups of flags in regf_nk.max_subkey */
++#define REGF_CONTROL_SHIFT 20
+ 
+ struct regf_header
+ {
+@@ -124,6 +125,7 @@ struct regf_key
+     const WCHAR   *class;
+     unsigned int   class_len;
+     unsigned int   flags;           /* only REGF_KEY_SYMLINK and REGF_KEY_NO_DELETE */
++    unsigned int   wow64_flags;     /* KEY_WOW64_FLAGS_INFORMATION */
+     unsigned int   control_flags;   /* REG_KEY_DONT_VIRTUALIZE etc. */
+     ULONGLONG      time;
+     const void    *sd;              /* self-relative security descriptor */
+@@ -308,6 +310,7 @@ static inline enum regf_status regf_read_key( struct regf_reader *reader, void *
+ 
+     memset( &info, 0, sizeof(info) );
+     info.flags         = nk->flags & (REGF_KEY_SYMLINK | REGF_KEY_NO_DELETE);
++    info.wow64_flags   = (nk->max_subkey >> REGF_WOW64_SHIFT) & 0xf;
+     info.control_flags = (nk->max_subkey >> REGF_CONTROL_SHIFT) & 0xf;
+     info.time          = nk->time[0] | (ULONGLONG)nk->time[1] << 32;
+     info.subkey_count  = nk->subkey_count;
+@@ -697,7 +700,8 @@ static inline unsigned int regf_write_key( struct regf_writer *writer, void *key
+     }
+     if (writer->failed) return REGF_NO_CELL;
+     nk = regf_cell( writer, offset );
+-    nk->max_subkey = (max_subkey & 0xffff) | info.control_flags << REGF_CONTROL_SHIFT;
++    nk->max_subkey = (max_subkey & 0xffff) | info.wow64_flags << REGF_WOW64_SHIFT |
++                     info.control_flags << REGF_CONTROL_SHIFT;
+     nk->max_class  = max_class;
+     nk->max_value  = max_value;
+     nk->max_data   = max_data;
+diff --git a/include/wine/registry_shm.h b/include/wine/registry_shm.h
+index 6f22d853..8baac4f7 100644
+--- a/include/wine/registry_shm.h
++++ b/include/wine/registry_shm.h
+@@ -73,6 +73,11 @@ struct registry_value_shm
+     WCHAR          name[1];
+ };
+ 
++/* place of the two groups of flags in user_flags */
++#define KEY_CONTROL_FLAGS( flags )  ((flags) & 0xf)
++#define KEY_WOW64_FLAGS( flags )    (((flags) >> 4) & 0xf)
++#define KEY_USER_FLAGS( control, wow64 ) ((control) | (wow64) << 4)
++
+ /* flags of keys */
+ #define KEY_VOLATILE   0x0001  /* key is volatile (not saved to disk) */
+ #define KEY_DELETED    0x0002  /* key has been deleted */
+diff --git a/include/winternl.h b/include/winternl.h
+index 1a2979b2..2106e0a8 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -3952,6 +3952,37 @@ typedef struct _RTL_QUERY_REGISTRY_TABLE
+   ULONG  DefaultLength;
+ } RTL_QUERY_REGISTRY_TABLE, *PRTL_QUERY_REGISTRY_TABLE;
+ 
++typedef struct _KEY_FLAGS_INFORMATION
++{
++    ULONG Wow64Flags;
++    ULONG KeyFlags;
++    ULONG ControlFlags;
++} KEY_FLAGS_INFORMATION, *PKEY_FLAGS_INFORMATION;
++
++#define REG_FLAG_VOLATILE 0x0001
++#define REG_FLAG_LINK     0x0002
++
++#ifndef REG_KEY_DONT_VIRTUALIZE
++#define REG_KEY_DONT_VIRTUALIZE  0x0002
++#define REG_KEY_DONT_SILENT_FAIL 0x0004
++#define REG_KEY_RECURSE_FLAG     0x0008
++#endif
++
++typedef struct _KEY_WOW64_FLAGS_INFORMATION
++{
++    ULONG UserFlags;
++} KEY_WOW64_FLAGS_INFORMATION, *PKEY_WOW64_FLAGS_INFORMATION;
++
++typedef struct _KEY_CONTROL_FLAGS_INFORMATION
++{
++    ULONG ControlFlags;
++} KEY_CONTROL_FLAGS_INFORMATION, *PKEY_CONTROL_FLAGS_INFORMATION;
++
++typedef struct _KEY_HANDLE_TAGS_INFORMATION
++{
++    ULONG HandleTags;
++} KEY_HANDLE_TAGS_INFORMATION, *PKEY_HANDLE_TAGS_INFORMATION;
++
+ typedef struct _KEY_MULTIPLE_VALUE_INFORMATION
+ {
+   PUNICODE_STRING ValueName;
+@@ -5162,7 +5193,7 @@ NTSYSAPI NTSTATUS  WINAPI NtQueryInstallUILanguage(LANGID*);
+ NTSYSAPI NTSTATUS  WINAPI NtQueryIntervalProfile(KPROFILE_SOURCE,PULONG);
+ NTSYSAPI NTSTATUS  WINAPI NtQueryIoCompletion(HANDLE,IO_COMPLETION_INFORMATION_CLASS,PVOID,ULONG,PULONG);
+ NTSYSAPI NTSTATUS  WINAPI NtQueryKey(HANDLE,KEY_INFORMATION_CLASS,void *,DWORD,DWORD *);
+-NTSYSAPI NTSTATUS  WINAPI NtQueryMultipleValueKey(HANDLE,PKEY_MULTIPLE_VALUE_INFORMATION,ULONG,PVOID,ULONG,PULONG);
++NTSYSAPI NTSTATUS  WINAPI NtQueryMultipleValueKey(HANDLE,PKEY_MULTIPLE_VALUE_INFORMATION,ULONG,PVOID,PULONG,PULONG);
+ NTSYSAPI NTSTATUS  WINAPI NtQueryMutant(HANDLE,MUTANT_INFORMATION_CLASS,PVOID,ULONG,PULONG);
+ NTSYSAPI NTSTATUS  WINAPI NtQueryObject(HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+ NTSYSAPI NTSTATUS  WINAPI NtQueryOpenSubKeys(POBJECT_ATTRIBUTES,PULONG);
+diff --git a/server/hive.c b/server/hive.c
+index 4835d285..fda2dacc 100644
+--- a/server/hive.c
++++ b/server/hive.c
+@@ -914,6 +914,7 @@ static void *reader_add_key( void *context, void *parent, const struct regf_key
+     }
+     return load_hive_key( parent ? parent : ctx->root, parent ? &name : NULL,
+                           ctx->flags | (info->flags & REGF_KEY_SYMLINK ? KEY_SYMLINK : 0),
++                          KEY_USER_FLAGS( info->control_flags, info->wow64_flags ),
+                           info->time, &class, ctx->sd, ctx->sd ? ctx->sd_len : 0 );
+ }
+ 
+@@ -985,6 +986,8 @@ static void writer_get_key( void *context, void *ptr, struct regf_key *info )
+     info->class_len    = key->shm->class_len;
+     info->flags        = key->shm->flags & KEY_SYMLINK ? REGF_KEY_SYMLINK : 0;
+     info->time         = key->shm->modif;
++    info->wow64_flags  = KEY_WOW64_FLAGS( key->shm->user_flags );
++    info->control_flags = KEY_CONTROL_FLAGS( key->shm->user_flags );
+     info->subkey_count = key->shm->subkey_count;
+     info->value_count  = key->shm->value_count;
+ }
+diff --git a/server/protocol.def b/server/protocol.def
+index 861197be..0fbd83bc 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -2525,11 +2525,25 @@ struct process_info
+     timeout_t    modif;        /* last modification time */
+     data_size_t  total;        /* total length needed for full name and class */
+     data_size_t  namelen;      /* length of key name in bytes */
++    unsigned int flags;        /* KEY_* flags */
++    unsigned int user_flags;   /* flags from set_key_info */
+     VARARG(name,unicode_str,namelen);  /* key name */
+     VARARG(class,unicode_str);         /* class name */
+ @END
+ 
+ 
++/* Set the last write time or the flags of a registry key */
++@REQ(set_key_info)
++    obj_handle_t hkey;         /* handle to registry key */
++    unsigned int mask;         /* what to set (see below) */
++    timeout_t    modif;        /* last write time */
++    unsigned int flags;        /* flags */
++@END
++#define SET_KEY_INFO_TIME          0x01
++#define SET_KEY_INFO_CONTROL_FLAGS 0x02
++#define SET_KEY_INFO_WOW64_FLAGS   0x04
++
++
+ /* Set a value of a registry key */
+ @REQ(set_key_value)
+     obj_handle_t hkey;         /* handle to registry key */
+diff --git a/server/registry.c b/server/registry.c
+index a555413d..89459b9f 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -51,6 +51,7 @@
+ #include "process.h"
+ #include "unicode.h"
+ #include "security.h"
++#include "thread.h"
+ #include "registry.h"
+ 
+ #include "winternl.h"
+@@ -596,7 +597,7 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
+     /* save key if it has either some values or no subkeys, or needs special options */
+     /* keys with no values but subkeys are saved implicitly by saving the subkeys */
+     if (key->shm->value_count || !key->shm->subkey_count || key->shm->class_len || key->obj.sd ||
+-        (key->shm->flags & KEY_SYMLINK))
++        key->shm->user_flags || (key->shm->flags & KEY_SYMLINK))
+     {
+         timeout_t modif = key->shm->modif;
+ 
+@@ -611,6 +612,7 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
+             fprintf( f, "\"\n" );
+         }
+         if (key->shm->flags & KEY_SYMLINK) fputs( "#link\n", f );
++        if (key->shm->user_flags) fprintf( f, "#flags=%x\n", key->shm->user_flags );
+         if (key->obj.sd) dump_security( key->obj.sd, f );
+         for (i = 0; i < key->shm->value_count; i++) dump_value( get_key_value( key, i ), f );
+     }
+@@ -1032,6 +1034,13 @@ static void check_notify( struct key *key, unsigned int change, int not_subtree
+ }
+ 
+ /* update key modification time; the caller has to record the change afterwards */
++static void set_key_user_flags( struct key *key, unsigned int flags )
++{
++    registry_write_begin();
++    key->shm->user_flags = flags & KEY_USER_FLAGS( 0xf, 0xf );
++    registry_write_end();
++}
++
+ static void touch_key( struct key *key, unsigned int change )
+ {
+     set_key_time( key, current_time );
+@@ -1266,6 +1275,9 @@ static void enum_key( struct key *key, int index, int info_class, struct enum_ke
+         reply->max_value  = 0;
+         reply->max_data   = 0;
+         break;
++    case KeyFlagsInformation:
++        namelen = classlen = 0;
++        break;
+     case KeyFullInformation:
+     case KeyCachedInformation:
+         update_lengths( key );
+@@ -1273,7 +1285,6 @@ static void enum_key( struct key *key, int index, int info_class, struct enum_ke
+         reply->max_class  = shm->max_class;
+         reply->max_value  = shm->max_value;
+         reply->max_data   = shm->max_data;
+-        reply->namelen    = namelen;
+         if (info_class == KeyCachedInformation)
+             classlen = 0; /* don't return any data, only its size */
+         namelen = 0;  /* don't return name */
+@@ -1282,30 +1293,23 @@ static void enum_key( struct key *key, int index, int info_class, struct enum_ke
+         set_error( STATUS_INVALID_PARAMETER );
+         return;
+     }
++    reply->namelen = info_class == KeyCachedInformation ? name.len : namelen;
+     reply->subkeys = shm->subkey_count;
+     reply->values  = shm->value_count;
+     reply->modif   = shm->modif;
+     reply->total   = namelen + classlen;
++    reply->flags      = shm->flags;
++    reply->user_flags = shm->user_flags;
+ 
+     len = min( reply->total, get_reply_max_size() );
+     if (len && (data = set_reply_data_size( len )))
+     {
+         if (len > namelen)
+         {
+-            reply->namelen = namelen;
+             data = mem_append( data, name.str, namelen );
+             memcpy( data, shm_ptr( shm->class ), len - namelen );
+         }
+-        else if (info_class == KeyNameInformation)
+-        {
+-            reply->namelen = namelen;
+-            memcpy( data, fullname, len );
+-        }
+-        else
+-        {
+-            reply->namelen = len;
+-            memcpy( data, name.str, len );
+-        }
++        else memcpy( data, fullname ? fullname : name.str, len );
+     }
+     free( fullname );
+     if (debug_level > 1) dump_operation( key, NULL, "Enum" );
+@@ -1668,20 +1672,16 @@ static void enum_value( struct key *key, int i, int info_class, struct enum_key_
+             return;
+         }
+ 
++        reply->namelen = namelen;
+         maxlen = min( reply->total, get_reply_max_size() );
+         if (maxlen && ((data = set_reply_data_size( maxlen ))))
+         {
+             if (maxlen > namelen)
+             {
+-                reply->namelen = namelen;
+                 data = mem_append( data, value->name, namelen );
+                 memcpy( data, shm_ptr( value->data ), maxlen - namelen );
+             }
+-            else
+-            {
+-                reply->namelen = maxlen;
+-                memcpy( data, value->name, maxlen );
+-            }
++            else memcpy( data, value->name, maxlen );
+         }
+         if (debug_level > 1) dump_operation( key, value, "Enum" );
+     }
+@@ -1954,6 +1954,7 @@ static int load_key_option( struct key *key, const char *buffer, struct file_loa
+         set_key_class( key, info->tmp, len );
+     }
+     if (!strncmp( buffer, "#link", 5 )) set_key_flags( key, KEY_SYMLINK );
++    if (!strncmp( buffer, "#flags=", 7 )) set_key_user_flags( key, strtoul( buffer + 7, NULL, 16 ));
+     if (!strncmp( buffer, "#sd=", 4 ))
+     {
+         unsigned char *ptr;
+@@ -2228,9 +2229,7 @@ void apply_change( struct key *key, struct unicode_str *path, enum registry_chan
+         load_key_security( key, data, len );
+         break;
+     case CHANGE_SET_FLAGS:
+-        registry_write_begin();
+-        key->shm->user_flags = type;
+-        registry_write_end();
++        set_key_user_flags( key, type );
+         break;
+     case CHANGE_SET_TIME:
+         break;
+@@ -2249,7 +2248,7 @@ void apply_change( struct key *key, struct unicode_str *path, enum registry_chan
+ 
+ /* create a key, or set the properties of the key itself if there's no name, while loading a file */
+ struct key *load_hive_key( struct key *parent, const struct unicode_str *name, unsigned int flags,
+-                           timeout_t modif, const struct unicode_str *class,
++                           unsigned int user_flags, timeout_t modif, const struct unicode_str *class,
+                            const struct security_descriptor *sd, data_size_t sd_len )
+ {
+     struct key *key = parent;
+@@ -2263,6 +2262,7 @@ struct key *load_hive_key( struct key *parent, const struct unicode_str *name, u
+         release_object( key );  /* it's kept by its parent */
+     }
+     if (flags & KEY_SYMLINK) set_key_flags( key, KEY_SYMLINK );
++    if (user_flags) set_key_user_flags( key, user_flags );
+     if (class->len) set_key_class( key, class->str, class->len );
+     if (sd_len) load_key_security( key, sd, sd_len );
+     set_key_time( key, modif );
+@@ -2304,6 +2304,7 @@ void record_key( struct key *key )
+     if (key->shm->class_len)
+         record_change( key, CHANGE_SET_CLASS, NULL, 0, shm_ptr( key->shm->class ), key->shm->class_len );
+     if (key->obj.sd) record_change( key, CHANGE_SET_SECURITY, NULL, 0, key->obj.sd, get_sd_len( key->obj.sd ));
++    if (key->shm->user_flags) record_change( key, CHANGE_SET_FLAGS, NULL, key->shm->user_flags, NULL, 0 );
+     for (i = 0; i < key->shm->value_count; i++)
+     {
+         const struct registry_value_shm *value = get_key_value( key, i );
+@@ -2584,6 +2585,17 @@ DECL_HANDLER(get_registry_key)
+     release_object( key );
+ }
+ 
++/* a new key can get the flags of its parent */
++static void inherit_key_flags( struct key *key )
++{
++    struct key *parent = get_parent( key );
++    unsigned int flags = parent ? KEY_CONTROL_FLAGS( parent->shm->user_flags ) : 0;
++
++    if (!(flags & REG_KEY_RECURSE_FLAG)) return;
++    set_key_user_flags( key, KEY_USER_FLAGS( flags, 0 ));
++    record_change( key, CHANGE_SET_FLAGS, NULL, key->shm->user_flags, NULL, 0 );
++}
++
+ /* create a registry key */
+ DECL_HANDLER(create_key)
+ {
+@@ -2614,6 +2626,7 @@ DECL_HANDLER(create_key)
+             set_key_class( key, class, len );
+             record_change( key, CHANGE_SET_CLASS, NULL, 0, class, len );
+         }
++        if (!exists) inherit_key_flags( key );
+         if (exists)
+             reply->hkey = alloc_handle( current->process, key, access, objattr->attributes );
+         else
+@@ -2671,6 +2684,36 @@ DECL_HANDLER(enum_key)
+     }
+ }
+ 
++/* set the last write time or the flags of a registry key */
++DECL_HANDLER(set_key_info)
++{
++    struct key *key;
++    unsigned int flags;
++
++    if (!(key = get_hkey_obj( req->hkey, KEY_SET_VALUE ))) return;
++    if (key->shm->flags & KEY_PREDEF) set_error( STATUS_INVALID_HANDLE );
++    else
++    {
++        flags = key->shm->user_flags;
++        if (req->mask & SET_KEY_INFO_CONTROL_FLAGS)
++            flags = KEY_USER_FLAGS( req->flags & 0xf, KEY_WOW64_FLAGS( flags ));
++        if (req->mask & SET_KEY_INFO_WOW64_FLAGS)
++            flags = KEY_USER_FLAGS( KEY_CONTROL_FLAGS( flags ), req->flags & 0xf );
++        if (flags != key->shm->user_flags)
++        {
++            set_key_user_flags( key, flags );
++            touch_key( key, REG_NOTIFY_CHANGE_ATTRIBUTES );
++            record_change( key, CHANGE_SET_FLAGS, NULL, flags, NULL, 0 );
++        }
++        if (req->mask & SET_KEY_INFO_TIME)
++        {
++            set_key_time( key, req->modif );
++            record_change( key, CHANGE_SET_TIME, NULL, 0, NULL, 0 );
++        }
++    }
++    release_object( key );
++}
++
+ /* set a value of a registry key */
+ DECL_HANDLER(set_key_value)
+ {
+diff --git a/server/registry.h b/server/registry.h
+index 15d8e060..964358d2 100644
+--- a/server/registry.h
++++ b/server/registry.h
+@@ -159,7 +159,7 @@ extern void clear_key( struct key *key );
+ extern void record_key( struct key *key );
+ extern void notify_key_change( struct key *key, unsigned int change );
+ extern struct key *load_hive_key( struct key *parent, const struct unicode_str *name, unsigned int flags,
+-                                  timeout_t modif, const struct unicode_str *class,
++                                  unsigned int user_flags, timeout_t modif, const struct unicode_str *class,
+                                   const struct security_descriptor *sd, data_size_t sd_len );
+ extern int load_hive_value( struct key *key, const struct unicode_str *name, unsigned int type,
+                             const void *data, data_size_t len );
+-- 
+2.43.0
+
