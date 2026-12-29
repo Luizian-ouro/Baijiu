@@ -35,7 +35,7 @@ without a graphics card and without hardware virtualization, so:
 | Languages of the user interface | the lists of preferred languages of the system, the user, the process and the thread | Wine's tests; without the module |
 | Volume labels | can be read and set; the label is kept in the file `.windows-label` at the root of the drive | Wine's tests; without the module |
 | Sparse files | regions without data can be made and listed. Missing: `FSCTL_SET_SPARSE` doesn't change the attributes of the file | own test, 32-bit and 64-bit; without the module |
-| Package names | the functions that make, check and split full names, family names and application ids of packages; `PackageManager` and `PackageCatalog` say that there are none. No packages can be installed, so programs never have an identity | Wine's tests; without the module |
+| Packages (MSIX, APPX, their bundles, `.appinstaller` files) | a double click on the file, or `lsw <file>`, shows the publisher, the version and what the application may do, and installs it; `appinstaller /quiet` asks nothing. The signature is checked: it has to lead to a trusted root certificate, or the certificate has to be in the store `TrustedPeople` of the machine. Applications are in the start menu and in the list of programs that can be uninstalled; commands, protocols, file types, startup tasks, services and COM classes are registered. Desktop applications run with the identity of their package (`GetCurrentPackageFullName()`, `Package.Current`, `ApplicationData`, `StartupTask`); `IApplicationActivationManager` and `shell:AppsFolder\<application>` start them. Missing: applications for UWP or an app container are installed but don't start; names in resources (`ms-resource:`), `VFS` directories, `registry.dat`, a container for `AppData` and the registry, updates, `Add-AppxPackage` in PowerShell | own test with own packages, 32-bit and 64-bit, about 1700 checks; Wine's tests; Python's install manager 26.2 from python.org (installing, its commands, `py install 3.13`, removing); without the module |
 | Notifications (toasts) | from the classic XML or templates, with text, pictures, buttons, a field for a reply, choices, progress bars and updates of them; groups, tags, the history of the program, the events for clicks, and starting a program through its COM class. They go to the notification service of the desktop, or are windows of our own if there is none. Most services have no fields and lists; the program then gets the values that it set itself. Missing: pictures from the web, scheduled ones after the end of the program, a list of old ones, badges and tiles | own test of about 270 checks, 32-bit and 64-bit, on 7.0; Electron 33 without the module |
 | Global hotkeys (`RegisterHotKey()`) | work while a program of Linux has the focus, if the window manager or another program hasn't taken the keys; then the function fails, as on Windows. Only on X11: under Wayland, XWayland gets the keys only for windows of its own. `GlobalHotkeys`=`N` in `HKCU\Software\Wine\X11 Driver` turns it off | own test of about 50 checks, 32-bit and 64-bit, on 7.0; PowerToys Run opens and gets the focus, without the module |
 | Virtual desktops | `IVirtualDesktopManager` knows one desktop with all windows. The workspaces of the Linux desktop aren't shown to programs | Wine's test; PowerToys' FancyZones starts |
@@ -86,6 +86,7 @@ without a graphics card and without hardware virtualization, so:
 | WireGuard's driver (WireGuard-NT 0.10.1) | works through its library `wireguard.dll`; not tried: the program WireGuard for Windows | own test, 32-bit and 64-bit, against a peer written in Python (on Linux 7.0 with and 6.18 without the module) and against the WireGuard of Linux 7.0 |
 | Serial ports that a driver makes | pairs of connected ports (com0com 3.0) work: numbers for new ports, settings, timeouts, control lines, events; also `mode`. No dialogs for the settings of ports, no detection of devices behind a port | com0com with its setup program, its own tools and its uninstaller, an own test of about 280 checks at both ends, 32-bit and 64-bit, and pyserial 3.5; the installation, the own test and the command line tool also with the module, on 7.0 |
 | Audio drivers | virtual sound cards work: programs find their devices next to those of Linux and can play and record there, in shared and exclusive mode, with loopback, volume and conversion of formats; devices can come and go. The driver's own volume control isn't connected to the one that programs see. **Linux programs don't see these devices**, there is no MIDI, and cards that are real hardware can't work, see interrupts and DMA below | own driver with two virtual cables, 32-bit and 64-bit, and a test that gets back what it has played bit for bit; Scream 4.0, 32-bit and 64-bit, whose packets have the right sound; Virtual Audio Driver 25.7 (with a changed `.inf` file, since its own asks for Windows 11). All of these on 6.18 without the module so far; in the emulator with the module, the test of the own driver fails because sound comes too late. With such a device as the only one, Wine's tests for `mmdevapi`, `dsound` and `winmm` pass |
+| Cameras and other AVStream drivers | drivers for virtual cameras work: DirectShow programs find the camera as a video capture device and get its pictures, can change the format, pause, and go on when the camera is removed; 64-bit and 32-bit drivers with 64-bit and 32-bit programs. **Programs that use Media Foundation or Video for Windows don't see these cameras, and Linux programs don't either.** No property pages, and no control of brightness or exposure in dialogs. Drivers for real hardware can't work, see interrupts and DMA below | own driver of a camera with RGB24, YUY2 and NV12 and a test of about 1900 checks, plus 1600 in a program of the other kind; Microsoft's samples avshws and avssamp, 64-bit and 32-bit; FFmpeg 7.0 and VLC 3.0.21 show the pictures. On 6.18 without the module |
 | Windows Firewall | rules, groups and profiles can be added, changed and looked up, through COM, scripts and `netsh`. Rules that block apply to the Windows programs of the prefix. **Connections from outside are allowed by default**, and rules for services, packages and ICMP messages have no effect | own test of 290 checks, 32-bit and 64-bit, on Linux 7.0 and 6.8 with and 6.18 without the module; Wine's tests for `hnetcfg` |
 | Windows Filtering Platform | the functions for programs: providers, sublayers, filters, callouts, sessions, transactions, notifications, security, objects that stay, events. Filters for what sockets may do (bind, listen, accept, connect) are enforced for the Windows programs of the prefix, **not for name lookups, pings and Linux programs**. Filters for packets only have an effect while a driver has a callout (next row), those of other layers have none | own test of 929 checks, 32-bit and 64-bit, IPv4 and IPv6, on Linux 7.0 and 6.8 with and 6.18 without the module. Wine's tests for `ws2_32` have the same results with and without filters |
 | Drivers that look at packets (callouts) | they can read, block, change and send the IP packets that come in, go out or are forwarded, and the segments, datagrams and ICMP messages in them, those of Linux programs included. For the sockets of the prefix's Windows programs they learn which conversation a packet belongs to. No callouts for ICMP errors, for packets that Windows throws away, and for frames of the network adapter | the test program of WinDivert 2.2.2, all 241 tests, 32-bit and 64-bit; its examples `passthru`, `netdump`, `netfilter`, `webfilter` and `streamdump`; GoodbyeDPI 0.2.2, whose changes to HTTP and DNS arrived; these without the module and only IPv4. Two of Microsoft's samples, unmodified (64-bit, without the module, only IPv4): `inspect`, which allows or blocks the connections, segments and datagrams to an address, and `ddproxy`, which sends datagrams to another address and brings the answers back. An own driver with a test of about 2,600 checks for IPv4 alone, 32-bit and 64-bit, also mixed, on Linux 7.0 with the module and IPv6, and on 6.18 without both |
@@ -157,11 +158,18 @@ been run on the machine that LSW is developed on:
   the game, OpenRA to the question whether it shall download them, osu! (lazer) to the first page of its
   setup. xemu needs a sound device. Cave Story (DirectDraw, 32-bit), Ren'Py 8.3 with its game "The Question",
   Unciv 4.14 (Java) and mGBA 0.10 show their first windows; none of them was played.
+* Direct3D, with a look at which version is really used, on Mesa's software renderer: the test programs of SDL 3.2 with 9, 11 and 12
+  (one step of its automatic tests fails, which samples exactly between two texels), seven samples of Urho3D 1.7 (9, 32-bit and 64-bit), 17 of Irrlicht 1.8 (9, 32-bit),
+  mpv 0.39 (9 and 11), RetroArch 1.19 with the game Mr.Boom (9, 10, 11 and 12) and Ruffle, a player for Flash films (12, 64-bit). With changes to full screen
+  and back, resizing, minimizing and Alt+Tab. The 32-bit version of Ruffle stops with Direct3D 12, because of a mistake in its library wgpu; it works with Vulkan.
+  The picture of RetroArch is stretched with Direct3D 9 when it changes to full screen while it runs.
 
 These don't work:
 
 * Windows Terminal, and everything else that is built on the XAML of Windows itself (`Windows.UI.Xaml`:
   UWP and WinUI 2). Wine doesn't have it, and it can't be installed.
+* Packages that need others which only Microsoft distributes (Windows App Runtime, VCLibs, UI.Xaml): LSW neither brings nor
+  downloads them. The installation fails with error 0x80073CF3 and the name of what is missing.
 * Programs with WinUI 3, which bring their own XAML and compositor along, are only half there. The hosts
   file editor of PowerToys 0.87 looks right, with its title bar, dialogs, buttons and menus with their shadows,
   except that icons are empty boxes. The keyboard and the mouse work.
@@ -233,12 +241,23 @@ failures and `gdiplus:font` 4. `mfplat:mfplat` crashes with this version of Wine
 
 The tests for the device tree in `cfgmgr32:cfgmgr32` are new and have not been run on Windows.
 
+## What is different
+
+* Windows with `SetWindowDisplayAffinity()` are left black or left out in pictures that Windows programs take of the screen. Programs of
+  Linux can still take pictures of them: X11 has no such protection.
+* Programs whose manifest names Windows 8 or later don't get display modes with 8 or 16 bits per pixel in lists, as on Windows. Setting such a
+  mode still works for them, which Windows refuses.
+* `kbdus.dll` has the tables of the US keyboard layout, for programs that read a layout themselves (GTK 4). There are no such files for other
+  layouts, so these programs get typed text but may not know some shortcuts.
+* Printers are those of CUPS. Programs can also add a printer with a PostScript driver and print into a file. There is no counterpart of
+  "Microsoft Print to PDF".
+
 ## What cannot work
 
 Drivers and anti-cheat systems that need the real Windows kernel, and drivers that need
 interrupts or DMA; see the README.
 
-These kinds of drivers don't work yet: drivers for Kernel Streaming (AVStream), and for version 1 of the User-Mode Driver Framework.
+Drivers for version 1 of the User-Mode Driver Framework don't work yet.
 
 Tasks of the task scheduler run only while a program runs in the prefix, because nothing of
 Windows is there otherwise; those that ask for it are caught up on at the next start. Tasks that

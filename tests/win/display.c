@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-/* Display modes: which ones a program sees */
+/* Display modes: which ones a program sees; unloading Direct3D, which this program therefore doesn't link */
+#define COBJMACROS
 #include "wintest.h"
+#include <d3d9.h>
 
 #define SUPPORTED(guid) "<supportedOS Id=\"{" guid "}\"/>"
 #define WINDOWS_7 SUPPORTED("35138b9a-5d96-4fbd-8e2d-a2440225f93a")
@@ -106,11 +108,70 @@ static void low_color_modes(void)
 	}
 }
 
+/* a started copy: unloads d3d9.dll, first as it should be, then without releasing the device, whose threads go on */
+static DWORD unload_library(void)
+{
+	D3DPRESENT_PARAMETERS params = { .Windowed = TRUE, .SwapEffect = D3DSWAPEFFECT_DISCARD };
+	IDirect3D9 *(WINAPI *create)(UINT);
+	IDirect3DDevice9 *device;
+	IDirect3D9 *d3d;
+	HMODULE module;
+	HWND window;
+	MSG msg;
+	int i, j;
+
+	window = CreateWindowW(L"static", L"unload", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 300, 200, NULL, NULL, NULL, NULL);
+	for (i = 0; i < 4; i++) {
+		if (!(module = LoadLibraryW(L"d3d9.dll")) || !(create = (void *)GetProcAddress(module, "Direct3DCreate9")) ||
+		    !(d3d = create(D3D_SDK_VERSION)))
+			return 2;
+		if (FAILED(IDirect3D9_CreateDevice(d3d, 0, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &params, &device)))
+			return 2;
+		for (j = 0; j < 10; j++) {
+			IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, j * 20, 1.0f, 0);
+			IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+			while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+				DispatchMessageW(&msg);
+		}
+		IDirect3D9_Release(d3d);
+		if (!i)
+			IDirect3DDevice9_Release(device);
+		FreeLibrary(module);
+		if (!i && GetModuleHandleW(L"d3d9.dll"))
+			return 3;
+		Sleep(200);
+	}
+	return 1;
+}
+
+static void d3d9_unload(void)
+{
+	STARTUPINFOW si = { .cb = sizeof(si) };
+	PROCESS_INFORMATION pi;
+	WCHAR command[MAX_PATH + 16];
+	DWORD code = 0;
+
+	GetModuleFileNameW(NULL, command + 1, MAX_PATH);
+	command[0] = '"';
+	wcscat(command, L"\" unload");
+	CHECK(CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+	CHECK(!WaitForSingleObject(pi.hProcess, 60000));
+	GetExitCodeProcess(pi.hProcess, &code);
+	CHECK(code == 1 || code == 2 /* no Direct3D */);
+	if (code != 1)
+		printf("d3d9_unload: exit code %#lx\n", code);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "unload"))
+		return unload_library();
 	if (argc > 1 && !strcmp(argv[1], "modes"))
 		return count_modes();
 
 	RUN(low_color_modes);
+	RUN(d3d9_unload);
 	return finish("display");
 }

@@ -3,6 +3,7 @@
 """hotkey.py <lsw> <hotkey.exe>: hotkeys of Windows programs while a Linux program has the focus.
 
 Needs an X server, xdotool and xev."""
+import ctypes
 import os
 import queue
 import re
@@ -108,6 +109,44 @@ class Xev(Program):
         return keys
 
 
+class Switcher(threading.Thread):
+    """takes a key like the window managers do for Alt+Tab: it has the keyboard until Alt is released"""
+    PRESS, RELEASE, MOD1 = 2, 3, 8
+
+    class KeyEvent(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                    ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("root", ctypes.c_ulong),
+                    ("subwindow", ctypes.c_ulong), ("time", ctypes.c_ulong), ("pos", ctypes.c_int * 4),
+                    ("state", ctypes.c_uint), ("keycode", ctypes.c_uint), ("same_screen", ctypes.c_int),
+                    ("pad", ctypes.c_long * 24)]
+
+    def __init__(self, key):
+        super().__init__(daemon=True)
+        self.x11 = x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.restype = x11.XStringToKeysym.restype = ctypes.c_ulong
+        self.display = ctypes.c_void_p(x11.XOpenDisplay(None))
+        self.root = ctypes.c_ulong(x11.XDefaultRootWindow(self.display))
+        self.alt = self.keycode(b"Alt_L")
+        self.used = 0
+        x11.XGrabKey(self.display, self.keycode(key), self.MOD1, self.root, 0, 1, 1)
+        x11.XSync(self.display, 0)
+
+    def keycode(self, name):
+        return self.x11.XKeysymToKeycode(self.display, ctypes.c_ulong(self.x11.XStringToKeysym(name)))
+
+    def run(self):
+        event = self.KeyEvent()
+        while True:
+            self.x11.XNextEvent(self.display, ctypes.byref(event))
+            if event.type == self.PRESS and not self.used:
+                self.x11.XGrabKeyboard(self.display, self.root, 0, 1, 1, ctypes.c_ulong(0))
+                self.used = 1
+            elif event.type == self.RELEASE and event.keycode == self.alt:
+                self.x11.XUngrabKeyboard(self.display, ctypes.c_ulong(0))
+                self.x11.XSync(self.display, 0)
+
+
 def xdotool(*args):
     subprocess.run(["xdotool", *args], check=True)
 
@@ -201,6 +240,16 @@ def main():
     check("own state", program.command("state"), "state")
     lines = keys("x", kinds="key")
     check("own other key", lines, ["key down 58", "key up 58"])
+
+    # Alt opens the menu when it is pressed alone, but not when the window manager took the other key
+    switcher = Switcher(b"F9")
+    switcher.start()
+    check("Alt alone", keys("alt", kinds="syscommand"), ["syscommand f100"])
+    lines = keys("alt+F9", kinds=("key", "syscommand"))
+    check("the key was taken", switcher.used, 1)
+    check("Alt+key of the window manager", [line for line in lines if line in ("key down 78", "syscommand f100")], [])
+    check("Alt is released", ("key up 12" in lines, program.command("state")), (True, "state"))
+    check("Alt alone again", keys("alt", kinds="syscommand"), ["syscommand f100"])
 
     # changing and giving back hotkeys
     check("another key for 1", reg(1, CONTROL | ALT, ord("M")), "reg 1 0")

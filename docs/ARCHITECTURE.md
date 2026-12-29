@@ -202,6 +202,53 @@ say so: a field for a reply, for example, is only sent to those that have one, a
 gave the field itself. If no service answers, a window of our own in the corner of the screen shows the notification with all its
 parts. Clicks come back as events, or go to the COM class that the program has registered for them, if nothing waits for the event.
 
+### Packages (`appxpackaging.dll`, `appxdeploymentclient.dll`, `appinstaller.exe`)
+
+A package is a ZIP archive with a manifest (`AppxManifest.xml`), a list with the SHA-256 hashes of all blocks of 64 KB of its files
+(`AppxBlockMap.xml`) and a signature (`AppxSignature.p7x`: four bytes, then PKCS #7) over the hashes of these parts and of the
+archive's directory. A bundle is such an archive with packages in it. `appxpackaging.dll` reads both for programs
+(`IAppxFactory`, `IAppxBundleFactory`); `appxdeploymentclient.dll` uses the same sources and implements `PackageManager`. There is no
+service: the program that asks for an installation does it itself.
+
+Installing goes in steps, and each can be undone:
+
+1. The signature is checked, then the manifest, the version of Windows, the architecture and the dependencies. Of a bundle, the
+   package for this machine and those for the languages of the user are taken.
+2. The files are unpacked below `C:\Program Files\WindowsApps\Staging`, and each block is compared with its hash. Names that lead out of the
+   directory or that the block map doesn't have are refused. Then the directory is renamed to
+   `C:\Program Files\WindowsApps\<full name>`.
+3. The package is registered: `HKLM\...\AppModel\PackageRepository\Packages\<full name>` has what others need to know of the manifest
+   (`include/wine/appmodel.h` lists the keys), so nobody else has to read XML. `extension.c` creates what the manifest declares. Each key,
+   value, file and service is first written down in a list in the registry of the user (`Undo`). Removing the package goes through this list
+   backwards, and an installation that fails half-way does the same.
+
+An update ends the programs of the old version if it is told to, otherwise it fails while they run. The data of an application
+(`%LOCALAPPDATA%\Packages\<family>`) stays with an update and goes with the package.
+
+### Identity of processes (`ntdll/package.c`, `server/token.c`, `kernelbase/package.c`)
+
+The package of a process is in its token, as on Windows: the attribute `WIN://SYSAPPID` has the full name and the application. So
+children inherit it, and others can ask for it with `GetPackageFullName()`. When a process starts, `ntdll` decides whether that stays so:
+
+* A program in the directory of a package gets the identity of the application with this executable, however it was started.
+* A program outside with the element `msix` in its own manifest gets the identity of that package, if the package was registered with this
+  directory as its external location.
+* A child of a process with an identity keeps it only if it belongs to the package, unless
+  `PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY` says something else. The private attribute `WINE://PKGPOLICY` carries this policy.
+
+`kernelbase` has the functions for packages, including the dynamic dependencies (`TryCreatePackageDependency()`). The directories of the
+packages that a package depends on are searched for DLLs, and `combase` looks for classes of the Windows Runtime in their manifests.
+
+`shell32` starts applications (`activation.c`): it creates a token for the application with the private function
+`__wine_create_package_token()` of `kernelbase`, and a process with it. That is how one executable can be several applications. Applications
+without full trust are refused there. `shell:AppsFolder\<application>` takes the same way; the folder itself can't be listed.
+
+An execution alias is an empty file with a reparse point (`IO_REPARSE_TAG_APPEXECLINK`) in `%LOCALAPPDATA%\Microsoft\WindowsApps`, which is in the
+search path. `CreateProcess()` reads it and starts what it points to.
+
+The settings of `ApplicationData` are in the registry
+(`HKCU\...\AppModel\SystemAppData\<family>\ApplicationData`), not in a file `settings.dat` as on Windows. A value's type is 0x5f5e100 plus that of the Windows Runtime.
+
 ### Hotkeys
 
 With X11, a program gets the keys that are typed into its windows. Hotkeys of Windows programs therefore only worked there, which is
@@ -408,6 +455,31 @@ Limits of UMDF:
 - There are no companions (UMDF 2.23 and later), and IddCx is the only class extension; a driver that needs another one is refused, and its device
   has problem code 31.
 - Indirect displays have no cursor and no wallpaper, and aren't used on a virtual desktop.
+
+### Kernel streaming (`ks.sys`, `ksproxy.ax`)
+
+Drivers for cameras are written with AVStream, the part of `ks.sys` that has the device, its filters and their pins, and calls the driver only for what is
+special about it. The driver describes these with descriptors, and programs reach them as files: `\\?\...\global` is a filter, and a file that is opened
+below it with a `KSPIN_CONNECT` structure as its name is a pin.
+
+- The rest of `ks.sys` is for drivers that do this themselves: tables of properties, methods and events, object bags, queues that can be cancelled, clocks and
+  allocators. `portcls.sys` has its own code for what it needs of that and wasn't changed.
+- The frames of a pin are the buffers of its `IOCTL_KS_READ_STREAM` and `IOCTL_KS_WRITE_STREAM` requests. The driver has *stream pointers* to them, and
+  can clone these to keep a frame while the others go on. A request is completed when no pointer is left at any of its frames. A request that is cancelled
+  waits until the driver has unlocked its frames, and a clone that isn't locked is taken away with its cancel callback.
+- The structures of 32-bit programs have other sizes. `ks.sys` converts the connection, stream headers and events; what follows a header is copied as it is.
+- `ksproxy.ax` makes a DirectShow filter of such a device: `devenum.dll` lists the interfaces of the capture category whose `.inf` file names a filter
+  (`CLSID` in `AddInterface`), as on Windows, and the filter has an output pin for each pin that gives data.
+- A pin that streams keeps as many requests in the driver as there are buffers, starting with the first `Run()`, not in the paused state. When it stops
+  it sets the pin's state before it waits for the requests, because drivers may keep their clones until then.
+- A program that connects a camera to the preview and the capture pin gets a Smart Tee between them. That one has buffers of its own for each output now, and
+  can change the format while it is connected.
+
+Limits:
+- No DMA: `KSPIN_FLAG_GENERATE_MAPPINGS` has no effect, and there are no adapter objects.
+- The proxy only has output pins. Filters with inputs (transforms, renderers) can be used through `ks.sys`, but not in DirectShow.
+- A time stamp is the time at which a frame arrives; the driver isn't told about the clock of the graph.
+- `KsPinSubmitFrame()`, the default allocator, nodes that are opened, and bus enumerators (`KsCreateBusEnumObject()`) are missing.
 
 ### The stack of a device
 
@@ -1015,7 +1087,7 @@ with `D3DCompile()` go through vkd3d's HLSL compiler, which LSW updates to a
 newer version than Proton has. `patches/vkd3d` adds arrays of resources in shader model 5.1 with indices that are
 only known at run time; programs that use wgpu with Direct3D 12 don't start without them.
 
-`patches/dxvk` has four changes:
+`patches/dxvk` has these changes:
 
 * DXVK gives up on a graphics card that takes longer than five seconds, and most programs crash
   then. A software renderer can need that time on a busy machine, while it compiles the first
@@ -1031,6 +1103,8 @@ only known at run time; programs that use wgpu with Direct3D 12 don't start with
   the hidden windows, so `dcomp.dll` looks up which colour is behind the contents and tells DXVK. The
   values are mixed as they are stored (gamma-encoded), as Windows does. When the colour changes, the
   last image is shown again.
+* A minimized full screen window of Direct3D 9 has no client area. Games look at that to see that they are minimized.
+* DXVK's threads keep their DLL loaded. Programs unload `d3d9.dll` while a device is still there, and then the threads ran into code that was gone.
 
 That compositor also puts its shaders together at run time, from functions of a compiled library.
 `d3dcompiler_47.dll` does this now: every call of a function in the graph gets registers of its own,

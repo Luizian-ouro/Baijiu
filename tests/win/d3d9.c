@@ -267,6 +267,71 @@ static void read_target10(ID3D10Device *dev, ID3D10Texture2D *target)
 	ID3D10Texture2D_Release(staging);
 }
 
+static void dispatch(int ms)
+{
+	DWORD end = GetTickCount() + ms;
+	MSG msg;
+
+	while ((int)(end - GetTickCount()) > 0) {
+		while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+			DispatchMessageW(&msg);
+		Sleep(10);
+	}
+}
+
+/* what a game sees of its window when the user leaves the full screen and comes back */
+static void d3d9_fullscreen(void)
+{
+	D3DPRESENT_PARAMETERS params = {
+		.BackBufferWidth = 640, .BackBufferHeight = 480, .BackBufferFormat = D3DFMT_X8R8G8B8,
+		.BackBufferCount = 1, .SwapEffect = D3DSWAPEFFECT_DISCARD,
+		.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE,
+	};
+	IDirect3DDevice9 *dev;
+	IDirect3D9 *d3d;
+	HRESULT hr;
+	HWND win;
+	RECT r;
+
+	win = CreateWindowExW(0, L"static", L"lsw d3d full screen", WS_POPUP | WS_VISIBLE,
+			      0, 0, 640, 480, NULL, NULL, NULL, NULL);
+	CHECK(win != NULL);
+	SetForegroundWindow(win);
+	d3d = Direct3DCreate9(D3D_SDK_VERSION);
+	params.hDeviceWindow = win;
+	hr = IDirect3D9_CreateDevice(d3d, 0, D3DDEVTYPE_HAL, win, D3DCREATE_HARDWARE_VERTEXPROCESSING,
+				     &params, &dev);
+	CHECK(!hr, "%#lx", hr);
+	if (hr)
+		goto done;
+	dispatch(500);
+	CHECK(!IsIconic(win));
+	GetClientRect(win, &r);
+	CHECK(r.right == 640 && r.bottom == 480, "%ld x %ld", r.right, r.bottom);
+
+	SetForegroundWindow(GetDesktopWindow());
+	dispatch(500);
+	CHECK(IsIconic(win));
+	GetClientRect(win, &r);
+	CHECK(!r.right && !r.bottom, "%ld x %ld", r.right, r.bottom);
+
+	ShowWindow(win, SW_RESTORE);
+	SetForegroundWindow(win);
+	dispatch(500);
+	CHECK(!IsIconic(win));
+	GetClientRect(win, &r);
+	CHECK(r.right == 640 && r.bottom == 480, "%ld x %ld", r.right, r.bottom);
+	hr = IDirect3DDevice9_Reset(dev, &params);
+	CHECK(!hr, "%#lx", hr);
+	IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0xff400000, 1, 0);
+	hr = IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL);
+	CHECK(!hr, "%#lx", hr);
+	IDirect3DDevice9_Release(dev);
+done:
+	IDirect3D9_Release(d3d);
+	DestroyWindow(win);
+}
+
 static void d3d10(void)
 {
 	static const float clear[4] = { 0.25f, 0, 0, 1 }, tint[4] = { 1, 0.5f, 1, 1 };
@@ -369,6 +434,7 @@ int main(void)
 		RUN(d3d9_fixed_function);
 		RUN(d3d9_shaders);
 	}
+	RUN(d3d9_fullscreen);
 	RUN(d3d10);
 	DestroyWindow(window);
 	return finish("d3d9");
