@@ -171,8 +171,8 @@ These don't work:
 * Packages that need others which only Microsoft distributes (Windows App Runtime, VCLibs, UI.Xaml): LSW neither brings nor
   downloads them. The installation fails with error 0x80073CF3 and the name of what is missing.
 * Programs with WinUI 3, which bring their own XAML and compositor along, are only half there. The hosts
-  file editor of PowerToys 0.87 looks right, with its title bar, dialogs, buttons and menus with their shadows,
-  except that icons are empty boxes. The keyboard and the mouse work.
+  file editor of PowerToys 0.87 looks right, with its title bar, dialogs, buttons, icons and menus with their shadows.
+  The keyboard and the mouse work.
 * SyncTrayzor 1.1: Wine's Mono fails to read its settings.
 * PowerToys as a whole: its main program ends right after it has started, FancyZones crashes.
 
