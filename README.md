@@ -36,7 +36,9 @@ tested and what has not, before relying on it. It is built on Proton and runs wh
 Proton runs; not every Windows program is among that.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how it works,
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) what it gains.
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) what it gains, and
+[docs/PARITY.md](docs/PARITY.md) lines its capabilities up with those of WSL, the
+program it mirrors, and says which test pins each of them.
 
 ## Requirements
 
