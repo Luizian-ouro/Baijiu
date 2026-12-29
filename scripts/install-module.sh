@@ -1,10 +1,9 @@
 #!/bin/sh
 # Install lsw.ko for the running kernel (and, with DKMS, for later ones), have
-# it loaded at boot, and install the lsw command.  As root.
+# it loaded at boot, and install the lsw command into its version.  As root.
 set -e
 . "$(dirname "$0")/versions.sh"
-version=$(cat "$top/VERSION")
-bindir=$DESTDIR/usr/bin
+bindir=$DESTDIR$PREFIX/$version/bin
 
 src=$DESTDIR/usr/src/lsw-$version
 mkdir -p "$src/kernel" "$src/include/uapi"
@@ -12,7 +11,10 @@ cp "$top"/kernel/*.[ch] "$top/kernel/Kbuild" "$top/kernel/Makefile" "$src/kernel
 cp "$top"/include/uapi/*.h "$src/include/uapi/"
 sed "s/@VERSION@/$version/" "$top/packaging/dkms.conf.in" > "$src/dkms.conf"
 
-make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="$PREFIX" LSW_VERSION="$version"
+# The commands follow LSW_TARGET/current -- $PREFIX/current unless an update is
+# building into a staging directory -- so that they are the ones of the version
+# that is in use, whichever that is.
+make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="${LSW_TARGET:-$PREFIX}/current" LSW_VERSION="$version"
 install -D -m 755 "$OBJ/tools/lsw" "$bindir/lsw"
 install -D -m 755 "$OBJ/tools/lsw-session" "$bindir/lsw-session"
 install -D -m 644 "$top/packaging/lsw-session@.service" "$DESTDIR/usr/lib/systemd/user/lsw-session@.service"
@@ -20,7 +22,10 @@ install -D -m 644 "$top/packaging/modules-load.conf" "$DESTDIR/usr/lib/modules-l
 install -D -m 644 "$top/packaging/lsw.desktop" "$DESTDIR/usr/share/applications/lsw.desktop"
 
 # when building a package, that is all; its scripts do the rest
-[ -z "$DESTDIR" ] || exit 0
+if [ -n "$DESTDIR" ]; then
+	point_current
+	exit 0
+fi
 
 kernel=${KVER:-$(uname -r)}
 if command -v dkms >/dev/null; then
@@ -32,6 +37,9 @@ else
 	make -C "$src/kernel" KVER="$kernel" modules_install
 	make -C "$src/kernel" KVER="$kernel" clean
 fi
+
+# last, so that a failure above leaves the version that was in use
+point_current
 if [ "$kernel" = "$(uname -r)" ]; then
 	modprobe -r lsw 2>/dev/null || true
 	modprobe lsw

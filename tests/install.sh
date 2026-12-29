@@ -25,7 +25,24 @@ command -v dkms >/dev/null && check "built by DKMS" sh -c 'dkms status lsw | gre
 check "loaded" grep -q '^lsw ' /proc/modules
 check "loads at boot" grep -qx lsw /usr/lib/modules-load.d/lsw.conf
 check "session unit" test -f /usr/lib/systemd/user/lsw-session@.service
-check "session command" test -x /usr/bin/lsw-session
+check "session command" sh -c '[ "$(readlink /usr/bin/lsw-session)" = /opt/lsw/current/bin/lsw-session ]'
+check "the command is a link" sh -c '[ "$(readlink /usr/bin/lsw)" = /opt/lsw/current/bin/lsw ]'
+check "the command is in its version" sh -c 'v=$(cat "$1/VERSION"); test -x "/opt/lsw/$v/bin/lsw"' sh "$top"
+check "current says which one" sh -c '[ "$(readlink /opt/lsw/current)" = "$(cat "$1/VERSION")" ]' sh "$top"
+
+# a second version, to switch to and back, and update --check on the drift
+version=$(cat "$top/VERSION")
+cp -a "/opt/lsw/$version" "/opt/lsw/0.0.2"
+export LSW_SOURCE=$top
+check "switch to 0.0.2" lsw update --version 0.0.2
+check "current moved" test "$(readlink /opt/lsw/current)" = 0.0.2
+check "update --check sees the drift" sh -c 'lsw update --check >/dev/null; test $? = 1'
+check "and says what it is" sh -c 'lsw update --check | grep -q "^installed: 0.0.2"'
+check "back to $version" lsw update --version "$version"
+check "current is back" test "$(readlink /opt/lsw/current)" = "$version"
+check "no drift any more" sh -c 'lsw update --check >/dev/null'
+rm -rf /opt/lsw/0.0.2
+unset LSW_SOURCE
 # devtmpfs applies the mode that the module asks for
 check "device for everybody" sh -c '[ "$(stat -c %a /dev/lsw)" = 666 ]'
 lsw status
@@ -46,8 +63,9 @@ sleep 2
 
 check "uninstall.sh" "$top/scripts/uninstall.sh"
 check "module unloaded" sh -c '! grep -q "^lsw " /proc/modules'
-check "nothing left behind" sh -c '! ls -d /usr/bin/lsw /opt/lsw /usr/src/lsw-* /usr/lib/modules-load.d/lsw.conf /usr/share/applications/lsw.desktop 2>/dev/null &&
+check "nothing left behind" sh -c '! ls -d /usr/bin/lsw /usr/bin/lsw-session /opt/lsw /usr/src/lsw-* /usr/lib/modules-load.d/lsw.conf /usr/share/applications/lsw.desktop /usr/lib/systemd/user/lsw-session@.service 2>/dev/null &&
 	! find /lib/modules -name "lsw.ko*" | grep .'
+check "/opt/lsw is empty or gone" sh -c '[ ! -d /opt/lsw ] || ! find /opt/lsw -mindepth 1 | grep .'
 check "user data is kept" test -d /home/winuser/.local/share/lsw/prefix/drive_c
 check "programs do not run any more" as_user '! ./args64.exe 2>/dev/null'
 exit $status

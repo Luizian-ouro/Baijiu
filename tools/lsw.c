@@ -1820,6 +1820,361 @@ static int net_command(int argc, char **argv)
 	return OK;
 }
 
+/* ---- updating ------------------------------------------------------- */
+
+/* Where the versions are: what the commands are in is the current one. */
+static char *install_prefix(void)
+{
+	char *prefix = format("%s", root), *slash = strrchr(prefix, '/');
+
+	if (slash && !strcmp(slash, "/current"))
+		*slash = 0;
+	return prefix;
+}
+
+/* The version that $PREFIX/current says is in use, or NULL. */
+static char *installed_version(void)
+{
+	char *prefix = install_prefix(), *link = format("%s/current", prefix);
+	char target[PATH_MAX], *name;
+	ssize_t size = readlink(link, target, sizeof(target) - 1);
+
+	free(prefix);
+	free(link);
+	if (size <= 0)
+		return NULL;
+	target[size] = 0;
+	name = strrchr(target, '/');
+	return format("%s", name ? name + 1 : target);
+}
+
+/* Where LSW is built from: $LSW_SOURCE, or the directory of the build tree. */
+static char *source_tree(void)
+{
+	const char *env = getenv("LSW_SOURCE");
+	char *dir = getcwd(NULL, 0), *found = NULL;
+
+	if (env && *env) {
+		free(dir);
+		return access(format("%s/Makefile", env), R_OK) ? NULL : format("%s", env);
+	}
+	if (!dir)
+		return NULL;
+	for (;;) {
+		char *makefile = format("%s/Makefile", dir), *versions = format("%s/scripts/versions.sh", dir);
+		struct stat st;
+
+		if (!stat(makefile, &st) && !stat(versions, &st))
+			found = format("%s", dir);
+		free(makefile);
+		free(versions);
+		if (found)
+			break;
+		{
+			char *slash = strrchr(dir, '/');
+
+			if (!slash || slash == dir)
+				break;
+			*slash = 0;
+		}
+	}
+	free(dir);
+	return found;
+}
+
+/* The VERSION of a tree. */
+static char *tree_version(const char *dir)
+{
+	char *path = format("%s/VERSION", dir), line[64];
+	char *ret = NULL;
+	FILE *f = fopen(path, "re");
+
+	free(path);
+	if (!f)
+		return NULL;
+	if (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		if (*line)
+			ret = format("%s", line);
+	}
+	fclose(f);
+	return ret;
+}
+
+static int symlink_to(const char *what, const char *where)
+{
+	if (!symlink(what, where))
+		return 0;
+	if (errno != EEXIST)
+		return -1;
+	unlink(where);
+	return symlink(what, where);
+}
+
+/* Everything of that version is in place: say that it is the one in use. */
+static int point_current(const char *prefix, const char *version)
+{
+	char *current = format("%s/current", prefix), *bin = format("%s/current/bin", prefix);
+	char *default_prefix = format("%s", LSW_ROOT);
+	char *slash = strrchr(default_prefix, '/');
+	int ret = 0;
+
+	ret |= symlink_to(version, current);
+	/* the commands are in /usr/bin only where the installation is the one of
+	 * the running launcher; another prefix is a test or a copy */
+	if (slash && !strcmp(slash, "/current"))
+		*slash = 0;
+	if (!strcmp(prefix, default_prefix)) {
+		ret |= symlink_to(format("%s/lsw", bin), "/usr/bin/lsw");
+		ret |= symlink_to(format("%s/lsw-session", bin), "/usr/bin/lsw-session");
+	}
+	free(default_prefix);
+	free(current);
+	free(bin);
+	return ret;
+}
+
+/* Does anything still run from or point into @dir? */
+static int version_in_use(const char *prefix, const char *dir)
+{
+	DIR *d;
+	struct dirent *entry;
+	int used = 0;
+	char *devices = format("%s/dosdevices", prefix);
+
+	d = opendir(devices);
+	free(devices);
+	if (d) {
+		while ((entry = readdir(d)) && !used) {
+			char *path = format("%s/dosdevices/%s", prefix, entry->d_name), target[PATH_MAX];
+			ssize_t size = readlink(path, target, sizeof(target) - 1);
+
+			free(path);
+			if (size <= 0)
+				continue;
+			target[size] = 0;
+			if (!strncmp(target, dir, strlen(dir)))
+				used = 1;
+		}
+		closedir(d);
+	}
+	d = opendir("/proc");
+	if (d) {
+		while ((entry = readdir(d)) && !used) {
+			char *path, cmdline[4096];
+			ssize_t size;
+			int fd;
+
+			if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+				continue;
+			path = format("/proc/%s/cmdline", entry->d_name);
+			fd = open(path, O_RDONLY | O_CLOEXEC);
+			free(path);
+			if (fd < 0)
+				continue;
+			size = read(fd, cmdline, sizeof(cmdline) - 1);
+			close(fd);
+			if (size <= 0)
+				continue;
+			cmdline[size] = 0;
+			if (strstr(cmdline, dir))
+				used = 1;
+		}
+		closedir(d);
+	}
+	return used;
+}
+
+/* wineboot -u in every prefix whose session is not running. */
+static void refresh_prefixes(void)
+{
+	DIR *d = opendir(prefixes_home());
+	struct dirent *entry;
+
+	if (d) {
+		while ((entry = readdir(d))) {
+			char *dir;
+			pid_t pid;
+			int status;
+
+			if (entry->d_name[0] == '.')
+				continue;
+			dir = prefix_dir(entry->d_name);
+			if (session_ping(dir, NULL)) {
+				printf("  %s: a session is running, left alone\n", entry->d_name);
+				free(dir);
+				continue;
+			}
+			if (access(format("%s/drive_c", dir), F_OK)) {
+				free(dir);
+				continue;
+			}
+			printf("  %s: wineboot -u\n", entry->d_name);
+			set_wine_env(dir);
+			pid = fork();
+			if (pid == 0) {
+				char *argv[] = { format("%s/bin/wineboot", root), "-u", NULL };
+
+				execv(argv[0], argv);
+				_exit(127);
+			}
+			if (pid > 0)
+				while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+					;
+			free(dir);
+		}
+		closedir(d);
+	}
+}
+
+static int update_build(const char *source, const char *version, const char *wanted)
+{
+	char *prefix = install_prefix(), *staging = format("%s/.staging-%u", prefix, (unsigned)getpid());
+	char *built = format("%s/%s", staging, version), *target = format("%s/%s", prefix, version);
+	char *old = installed_version(), *scripts;
+	char jobs[16];
+	int ret = ENVIRONMENT;
+
+	if (geteuid()) {
+		fprintf(stderr, "lsw: updating %s needs root\n", prefix);
+		free(prefix);
+		return ENVIRONMENT;
+	}
+	printf("building %s in %s\n", version, staging);
+	mkdir(staging, 0755);
+	setenv("LSW_ROOT", staging, 1);
+	setenv("LSW_TARGET", prefix, 1);
+	setenv("LSW_STAGED", "1", 1);
+	snprintf(jobs, sizeof(jobs), "-j%d", (int)sysconf(_SC_NPROCESSORS_ONLN));
+	scripts = format("%s/scripts", source);
+	if (run_tool((char *[]){ "make", "-C", (char *)source, jobs, "all", NULL })) {
+		fprintf(stderr, "lsw: the build failed; %s is still the one in use\n",
+			old ? old : "nothing");
+		goto out;
+	}
+	if (run_tool((char *[]){ format("%s/install-user.sh", scripts), NULL }) ||
+	    run_tool((char *[]){ format("%s/install-module.sh", scripts), NULL })) {
+		fprintf(stderr, "lsw: the install failed; %s is still the one in use\n",
+			old ? old : "nothing");
+		goto out;
+	}
+	if (access(built, F_OK)) {
+		fprintf(stderr, "lsw: %s was not made\n", built);
+		goto out;
+	}
+	/* from here on it is in place, and last comes what says so */
+	remove_tree(target);
+	if (rename(built, target)) {
+		fprintf(stderr, "lsw: cannot move %s into place: %s\n", built, strerror(errno));
+		goto out;
+	}
+	if (point_current(prefix, version)) {
+		fprintf(stderr, "lsw: cannot point %s/current at %s: %s\n", prefix, version,
+			strerror(errno));
+		goto out;
+	}
+	printf("%s is in use now\n", version);
+	printf("wineboot in the prefixes:\n");
+	refresh_prefixes();
+	if (old && strcmp(old, version)) {
+		char *dir = format("%s/%s", prefix, old);
+
+		if (version_in_use(prefix, dir)) {
+			printf("%s stays: something still uses it\n", dir);
+		} else {
+			remove_tree(dir);
+			printf("%s is gone\n", dir);
+		}
+		free(dir);
+	}
+	ret = OK;
+out:
+	remove_tree(staging);
+	unsetenv("LSW_ROOT");
+	unsetenv("LSW_TARGET");
+	unsetenv("LSW_STAGED");
+	free(prefix);
+	free(staging);
+	free(built);
+	free(target);
+	free(scripts);
+	(void)wanted;
+	return ret;
+}
+
+static int update_command(int check, const char *wanted)
+{
+	char *source = source_tree(), *pinned = source ? tree_version(source) : NULL;
+	char *installed = installed_version(), *prefix = install_prefix();
+
+	if (check) {
+		printf("installed: %s\n", installed ? installed : "none");
+		printf("pinned:    %s\n", pinned ? pinned : "unknown, there is no source tree");
+		free(source);
+		free(prefix);
+		if (!pinned)
+			return ENVIRONMENT;
+		return installed && !strcmp(installed, pinned) ? OK : USAGE_ERROR;
+	}
+	if (wanted) {
+		char *dir = format("%s/%s", prefix, wanted), *command = format("%s/bin/lsw", dir);
+		int have = !access(command, X_OK);
+
+		free(command);
+		char *version = have ? format("%s", wanted) : (pinned ? format("%s", pinned) : NULL);
+
+		free(dir);
+		if (!have && (!version || strcmp(version, wanted))) {
+			fprintf(stderr, "lsw: %s is not installed and the source tree is %s\n",
+				wanted, version ? version : "not there");
+			free(version);
+			free(installed);
+			free(pinned);
+			free(source);
+			free(prefix);
+			return NOT_FOUND;
+		}
+		if (have) {
+			/* switching to one that is there: a rollback, or back again */
+			if (point_current(prefix, version)) {
+				fprintf(stderr, "lsw: cannot point %s/current at %s\n", prefix, version);
+				free(version);
+				free(installed);
+				free(pinned);
+				free(source);
+				free(prefix);
+				return ENVIRONMENT;
+			}
+			printf("%s is in use now\n", version);
+			printf("wineboot in the prefixes:\n");
+			refresh_prefixes();
+			free(version);
+			free(installed);
+			free(pinned);
+			free(source);
+			free(prefix);
+			return OK;
+		}
+		free(version);
+	}
+	if (!source || !pinned) {
+		fprintf(stderr, "lsw: no source tree to build from; set LSW_SOURCE\n");
+		free(installed);
+		free(source);
+		free(prefix);
+		return ENVIRONMENT;
+	}
+	{
+		int ret = update_build(source, pinned, wanted);
+
+		free(installed);
+		free(pinned);
+		free(source);
+		free(prefix);
+		return ret;
+	}
+}
+
 static int session_command(int argc, char **argv)
 {
 	const char *what = argc ? argv[0] : NULL;
@@ -2350,6 +2705,8 @@ static void usage(FILE *out)
 		"the installation:\n"
 		"  lsw config get section.name      also: set [--prefix] section.name value\n"
 		"  lsw doctor [--json]              what works and what does not\n"
+		"  lsw update [--check|--version V] build and use the pinned version, or\n"
+		"                                   another one that is installed\n"
 		"  lsw version                      what is installed and in use\n"
 		"\n"
 		"environment:\n"
@@ -2488,6 +2845,15 @@ int main(int argc, char **argv)
 		return argc > 2 ? USAGE_ERROR : mounts_command();
 	if (!strcmp(cmd, "path"))
 		return path_command(argc - 2, argv + 2);
+	if (!strcmp(cmd, "update")) {
+		if (argc == 3 && !strcmp(argv[2], "--check"))
+			return update_command(1, NULL);
+		if (argc == 4 && !strcmp(argv[2], "--version"))
+			return update_command(0, argv[3]);
+		if (argc != 2)
+			return USAGE_ERROR;
+		return update_command(0, NULL);
+	}
 	if (!strcmp(cmd, "net"))
 		return net_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "config"))

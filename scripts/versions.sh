@@ -5,10 +5,42 @@ SRC=${LSW_SRC:-$top/src}		# checkouts
 OBJ=${LSW_OBJ:-$top/build}		# everything generated
 PREFIX=${LSW_ROOT:-/opt/lsw}		# where the result is installed
 JOBS=${JOBS:-$(nproc)}
+version=$(cat "$top/VERSION")
+
+# Everything of one version is in $PREFIX/$version, and $PREFIX/current says
+# which one is in use.  Pointing it is the last step of an install, so that a
+# failure leaves the previous version live.
+point_current() {
+	[ "$LSW_STAGED" = 1 ] && return 0	# lsw update points it after the move
+	[ -d "$DESTDIR$PREFIX/$version/bin" ] || return 0
+	mkdir -p "$DESTDIR/usr/bin"
+	ln -sfn "$version" "$DESTDIR$PREFIX/current"
+	ln -sfn "$PREFIX/current/bin/lsw" "$DESTDIR/usr/bin/lsw"
+	ln -sfn "$PREFIX/current/bin/lsw-session" "$DESTDIR/usr/bin/lsw-session"
+}
+
+# Install what a program configured with --prefix=$PREFIX/current makes (Wine
+# is, so that it follows the link) into the directory of this version.
+install_versioned() {	# command...
+	dir=$DESTDIR$PREFIX/$version
+	mkdir -p "$dir"
+	"$@" DESTDIR="$dir"
+	if [ -d "$dir$PREFIX/current" ]; then
+		for f in "$dir$PREFIX/current"/*; do
+			[ -e "$f" ] && mv "$f" "$dir/"
+		done
+		rm -rf "$dir$PREFIX"
+	fi
+}
 
 WINE_URL=https://github.com/ValveSoftware/wine.git
 WINE_REV=957ac7cfa4f533fe995b3cccdddf9646b25f16f0		# proton_11.0
+# The tarball of that commit, which is what fetch-sources.sh downloads now:
+# a git archive of the tree, so that what is unpacked is what was tested.
+SHA256_WINE=38514bea5beac26a50f9892f12ec15198cb395fb276ba90f596ffdf978b61773
 
+# These two have submodules, so a tarball of the commit is not enough to build
+# them: they stay a clone, and what is verified is the commit it is at.
 DXVK_URL=https://github.com/doitsujin/dxvk.git
 DXVK_REV=83247ae03db742faee609d31619a86dcdbfe0a3e		# v3.2.1
 
@@ -18,6 +50,7 @@ VKD3D_REV=16ff748bd71a8662ac993fdf66f79370357608c4		# v3.2
 # the Kernel-Mode Driver Framework, 1.33
 KMDF_URL=https://github.com/microsoft/Windows-Driver-Frameworks.git
 KMDF_REV=b6191d9543441329154da32f7ab9bdd97228dd3c
+SHA256_KMDF=9d8e450f55520309507351840830ff53ab125ca9f5461895a51430a23ce7304f
 
 # .NET and HTML support, in the versions this Wine expects
 WINEHQ=https://dl.winehq.org/wine

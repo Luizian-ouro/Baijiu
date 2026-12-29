@@ -60,13 +60,19 @@ sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoc
 ## Installing
 
 ```
-make fetch           # Wine, DXVK, vkd3d-proton and Microsoft's driver framework, at fixed versions
+make fetch           # Wine, DXVK, vkd3d-proton and Microsoft's driver framework, at fixed versions,
+                     # unpacked from tarballs whose SHA-256 is in scripts/versions.sh
 make                 # takes about an hour
-sudo make install    # to /opt/lsw, /usr/bin/lsw and DKMS
+sudo make install    # to /opt/lsw/<version>, /usr/bin/lsw and DKMS
 lsw status
 ```
 
-`sudo make uninstall` removes it.
+Each version has a directory of its own, `/opt/lsw/<version>`, and `/opt/lsw/current` is a link to the
+one in use; `/usr/bin/lsw` follows that link. An install that fails leaves the previous version live.
+`lsw update` builds the pinned version into a staging directory, moves it into place, runs `wineboot -u`
+in the prefixes that no session is using, and removes the version that nothing uses any more;
+`lsw update --check` says whether what is installed is what the sources pin, `lsw update --version <v>`
+switches to another version that is installed. `sudo make uninstall` removes all of them.
 
 ## Using it
 

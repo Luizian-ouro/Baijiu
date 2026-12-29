@@ -1,11 +1,108 @@
 #!/bin/sh
-# Check out Proton's Wine, DXVK, vkd3d-proton and the driver framework at the
-# versions LSW is tested with, and apply our patches.
+# Get the sources that LSW is built from: the tarballs of the commits that
+# versions.sh pins, unpacked, with our patches applied.
+#
+#   fetch-sources.sh [-f]
+#
+# A tarball whose SHA-256 is not the one in versions.sh is not used: the
+# digests are what was tested, and -f does not change that.  DXVK and
+# vkd3d-proton have submodules, so theirs is a clone, and what is checked is
+# the commit it is at.
 set -e
 force=$1
 . "$(dirname "$0")/versions.sh"
+me=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$SRC/dl"
 
-checkout() {	# name url rev
+# A download that is not what was pinned stops everything, with both digests.
+verify() {	# file sha256
+	got=$(sha256sum "$1" | cut -d' ' -f1)
+	if [ "$got" != "$2" ]; then
+		rm -f "$1"
+		echo "$1 is not what was pinned:" >&2
+		echo "  expected $2" >&2
+		echo "  got      $got" >&2
+		exit 3
+	fi
+}
+
+# .NET (wine-mono), HTML (wine-gecko) and Unicode (ICU) support, and fonts
+addon() {	# url sha256 [file]
+	file=$SRC/dl/${3:-${1##*/}}
+	[ -f "$file" ] || curl -fsSL -o "$file" "$1"
+	verify "$file" "$2"
+}
+
+# The tarball of a commit, which is a git archive of its tree.
+tarball() {	# name url rev sha256
+	file=$SRC/dl/$1-$3.tar.gz
+	[ -f "$file" ] || curl -fsSL -o "$file" "${2%.git}/archive/$3.tar.gz"
+	verify "$file" "$4"
+	echo "$file"
+}
+
+if [ -z "$LSW_NO_ADDONS" ]; then
+	addon "$WINEHQ/$MONO" "$MONO_SHA"
+	addon "$WINEHQ/$GECKO32" "$GECKO32_SHA"
+	addon "$WINEHQ/$GECKO64" "$GECKO64_SHA"
+	addon "$PROTON_RAW/$ICU32" "$ICU32_SHA"
+	addon "$PROTON_RAW/$ICU64" "$ICU64_SHA"
+	addon "$LIBERATION" "$LIBERATION_SHA"
+	addon "$ICONS_RAW/$ICONS" "$ICONS_SHA"
+	addon "$ICONS_RAW/LICENSE.md" "$ICONS_LICENSE_SHA" LICENSE.uno-fonts
+fi
+
+# What a tree of ours is: the pins and the patches, and nothing else.
+series() {	# tarball patches
+	{ echo "$1"; cat "$2"/*.patch 2>/dev/null; } | sha256sum | cut -d' ' -f1
+}
+
+patched() {	# name rev tarball patches
+	[ -f "$SRC/$1/.lsw-patched" ] && [ "$(cat "$SRC/$1/.lsw-patched")" = "$(series "$3" "$4")" ]
+}
+
+# Is a clone one that this script left behind?  Then the difference from HEAD is
+# what it wrote into .git/lsw.diff, or there is none.
+ours_clone() {	# name
+	dir=$SRC/$1
+	[ -d "$dir/.git" ] || return 0
+	if git -C "$dir" diff HEAD 2>/dev/null | cmp -s - "$dir/.git/lsw.diff" ||
+	   git -C "$dir" diff --quiet HEAD 2>/dev/null ||
+	   ! git -C "$dir" rev-parse -q --verify HEAD >/dev/null || [ "$force" = -f ]; then
+		return 0
+	fi
+	echo "$dir has local changes; use -f to discard them" >&2
+	return 1
+}
+
+# And is an unpacked tarball one that this script left?  It says so in a ref.
+ours_tree() {	# name
+	dir=$SRC/$1
+	[ -d "$dir/.git" ] || return 0
+	[ -z "$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null)" ] &&
+		[ "$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null)" = \
+		  "$(git -C "$dir" rev-parse -q --verify refs/lsw/fetched 2>/dev/null)" ] &&
+		[ -n "$(git -C "$dir" rev-parse -q --verify refs/lsw/fetched 2>/dev/null)" ] && return 0
+	[ "$force" = -f ] && return 0
+	echo "$dir has changes that this script did not make; use -f to discard them" >&2
+	return 1
+}
+
+unpack() {	# name rev tarball
+	rm -rf "$SRC/$1"
+	mkdir -p "$SRC/$1"
+	tar -xzf "$3" -C "$SRC/$1" --strip-components=1 --no-same-owner
+	git -C "$SRC/$1" init -q
+	git -C "$SRC/$1" add -A
+	git -C "$SRC/$1" -c user.name=lsw -c user.email=lsw@localhost \
+		commit -q -m "$1 at $2"
+	git -C "$SRC/$1" update-ref refs/lsw/fetched HEAD
+}
+
+# DXVK and vkd3d-proton: a clone, because of their submodules.
+for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
+	# shellcheck disable=SC2086
+	set -- $p
 	dir=$SRC/$1
 	if [ ! -d "$dir/.git" ]; then
 		git init -q "$dir"
@@ -13,68 +110,44 @@ checkout() {	# name url rev
 	fi
 	git -C "$dir" cat-file -e "$3^{commit}" 2>/dev/null ||
 		git -C "$dir" fetch -q --depth 1 origin "$3"
-}
-
-# .NET (wine-mono), HTML (wine-gecko) and Unicode (ICU) support, and fonts
-fetch() {	# url sha256 [file]
-	file=$SRC/dl/${3:-${1##*/}}
-	[ -f "$file" ] || curl -fsSL -o "$file" "$1"
-	echo "$2  $file" | sha256sum -c --quiet - || { rm -f "$file"; exit 1; }
-}
-
-mkdir -p "$SRC/dl"
-if [ -z "$LSW_NO_ADDONS" ]; then
-	fetch "$WINEHQ/$MONO" "$MONO_SHA"
-	fetch "$WINEHQ/$GECKO32" "$GECKO32_SHA"
-	fetch "$WINEHQ/$GECKO64" "$GECKO64_SHA"
-	fetch "$PROTON_RAW/$ICU32" "$ICU32_SHA"
-	fetch "$PROTON_RAW/$ICU64" "$ICU64_SHA"
-	fetch "$LIBERATION" "$LIBERATION_SHA"
-	fetch "$ICONS_RAW/$ICONS" "$ICONS_SHA"
-	fetch "$ICONS_RAW/LICENSE.md" "$ICONS_LICENSE_SHA" LICENSE.uno-fonts
-fi
-for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
-	# shellcheck disable=SC2086
-	set -- $p
-	checkout "$@"
-	dir=$SRC/$1 ours=$SRC/$1/.git/lsw.diff	# the patches that this script has applied
-	if git -C "$dir" diff HEAD 2>/dev/null | cmp -s - "$ours" || git -C "$dir" diff --quiet HEAD 2>/dev/null ||
-	   ! git -C "$dir" rev-parse -q --verify HEAD >/dev/null || [ "$force" = -f ]; then
-		git -C "$dir" reset -q --hard	# also deletes the files that patches have added
-		git -C "$dir" checkout -q -f "$3"
-	else
-		echo "$dir has local changes; use -f to discard them" >&2
-		exit 1
-	fi
+	ours_clone "$1" || exit 1
+	git -C "$dir" reset -q --hard
+	git -C "$dir" checkout -q -f "$3"
 	git -C "$dir" submodule update --init --recursive --depth 1
-	for p in "$top/patches/$1"/*.patch; do
+	[ "$(git -C "$dir" rev-parse HEAD)" = "$3" ] || {
+		echo "$dir is not at $3" >&2
+		exit 3
+	}
+	for p in "$me/../patches/$1"/*.patch; do
 		[ -f "$p" ] || continue
 		echo "applying ${p##*/}"
 		git -C "$dir" apply --index "$p"
 	done
-	git -C "$dir" diff HEAD > "$ours"
+	git -C "$dir" diff HEAD > "$dir/.git/lsw.diff"
 done
 
-checkout kmdf "$KMDF_URL" "$KMDF_REV"	# scripts/build-kmdf.sh makes a copy
-
-checkout wine "$WINE_URL" "$WINE_REV"
-cd "$SRC/wine"
-# refs/lsw/fetched is what this script left behind the last time
-if [ -n "$(git status --porcelain --untracked-files=no)" ] ||
-   { git rev-parse -q --verify refs/heads/lsw >/dev/null &&
-     [ "$(git rev-parse lsw)" != "$(git rev-parse -q --verify refs/lsw/fetched)" ]; }; then
-	if [ "$force" != -f ]; then
-		echo "$SRC/wine has local changes or commits; use -f to discard them" >&2
-		exit 1
-	fi
+# The driver framework: a tarball too.  Its patches are for the copy that
+# scripts/build-kmdf.sh makes of it, not for the sources themselves.
+kmdf=$(tarball kmdf "$KMDF_URL" "$KMDF_REV" "$SHA256_KMDF")
+if [ ! -f "$SRC/kmdf/src/publicinc/wdf/kmdf/1.33/wdfdevice.h" ]; then
+	ours_tree kmdf || exit 1
+	unpack kmdf "$KMDF_REV" "$kmdf"
 fi
-git checkout -q -f -B lsw "$WINE_REV"
-git -c user.name=lsw -c user.email=lsw@localhost am -q "$top"/patches/wine/*.patch
-cmp include/wine/lsw.h "$top/include/uapi/lsw.h"
-cmp include/wine/lsw_hw.h "$top/include/uapi/lsw_hw.h"
-cmp include/wine/lsw_fast.h "$top/lib/lsw_fast.h"
-"$top/scripts/update-vkd3d.sh" "$SRC/wine"
-./autogen.sh	# files that Wine generates and Proton does not commit
-git add -A
-git -c user.name=lsw -c user.email=lsw@localhost commit -q -m "generated files"
-git update-ref refs/lsw/fetched HEAD
+
+# Wine: a tarball of the commit, then the patches, then what Wine generates.
+wine=$(tarball wine "$WINE_URL" "$WINE_REV" "$SHA256_WINE")
+if ! patched wine "$WINE_REV" "$wine" "$me/../patches/wine"; then
+	ours_tree wine || exit 1
+	unpack wine "$WINE_REV" "$wine"
+	git -C "$SRC/wine" am -q "$me"/../patches/wine/*.patch
+	cd "$SRC/wine"
+	cmp include/wine/lsw.h "$me/../include/uapi/lsw.h"
+	cmp include/wine/lsw_hw.h "$me/../include/uapi/lsw_hw.h"
+	cmp include/wine/lsw_fast.h "$me/../lib/lsw_fast.h"
+	"$me/update-vkd3d.sh" "$SRC/wine"
+	./autogen.sh	# files that Wine generates and Proton does not commit
+	git add -A
+	git -c user.name=lsw -c user.email=lsw@localhost commit -q -m "generated files"
+	git update-ref refs/lsw/fetched HEAD
+	series "$wine" "$me/../patches/wine" > "$SRC/wine/.lsw-patched"
+fi

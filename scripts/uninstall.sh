@@ -1,23 +1,52 @@
 #!/bin/sh
 # Undo install-module.sh and install-user.sh.  Prefixes, with the programs
 # installed in them, stay.
+#
+#   uninstall.sh [--force]
+#
+# While a session of a prefix runs, it refuses to do anything: programs would
+# be left without the Wine that they were started from.  --force ends them.
 set -e
 . "$(dirname "$0")/versions.sh"
-version=$(cat "$top/VERSION")
-modprobe -r lsw 2>/dev/null || echo "lsw.ko is in use or not loaded" >&2
+force=
+case $1 in
+--force) force=1 ;;
+"") ;;
+*) echo "usage: uninstall.sh [--force]" >&2; exit 1 ;;
+esac
+
+if [ -z "$force" ] && pgrep -x lsw-session >/dev/null 2>&1; then
+	echo "a session of a prefix is running; use --force to end it" >&2
+	exit 2
+fi
+if [ -n "$force" ]; then
+	pkill -x lsw-session 2>/dev/null || true
+fi
+
 if command -v dkms >/dev/null; then
-	dkms remove "lsw/$version" --all || true
-else
-	find /lib/modules -name 'lsw.ko*' -delete
-	depmod -a
+	dkms remove "lsw/$version" --all >/dev/null 2>&1 || dkms remove "lsw/$version" --all || true
 fi
-rm -f /usr/bin/lsw /usr/bin/lsw-session /usr/lib/modules-load.d/lsw.conf \
-	/usr/share/applications/lsw.desktop /usr/lib/systemd/user/lsw-session@.service
-if [ -d "/usr/src/lsw-$version" ]; then
-	rm -r "/usr/src/lsw-$version"
+modprobe -r lsw 2>/dev/null || echo "lsw.ko is in use or not loaded" >&2
+
+# every version, and the link that says which one was in use
+for d in "$DESTDIR$PREFIX"/*; do
+	[ -e "$d" ] || [ -L "$d" ] || continue
+	rm -rf "$d"
+done
+rmdir "$DESTDIR$PREFIX" 2>/dev/null || true
+
+rm -f "$DESTDIR/usr/bin/lsw" "$DESTDIR/usr/bin/lsw-session" \
+	"$DESTDIR/usr/lib/modules-load.d/lsw.conf" \
+	"$DESTDIR/usr/share/applications/lsw.desktop" \
+	"$DESTDIR/usr/lib/systemd/user/lsw-session@.service" \
+	"$DESTDIR/etc/modprobe.d/lsw.conf" \
+	"$DESTDIR/etc/udev/rules.d/70-lsw.rules"
+rm -rf "$DESTDIR/usr/src"/lsw-*
+if [ -z "$DESTDIR" ]; then
+	find /lib/modules -name 'lsw.ko*' -delete 2>/dev/null || true
+	depmod -a 2>/dev/null || true
 fi
-# only what install-user.sh made, which is never a directory shared with others
-if [ -f "$PREFIX/.lsw-install" ]; then
-	rm -r "$PREFIX/bin" "$PREFIX/lib" "$PREFIX/share" "$PREFIX/.lsw-install"
-	rmdir "$PREFIX" 2>/dev/null || echo "$PREFIX has other files, keeping those" >&2
+if [ -d "$DESTDIR$PREFIX" ] && [ -n "$(ls -A "$DESTDIR$PREFIX" 2>/dev/null)" ]; then
+	echo "$DESTDIR$PREFIX has files that this script does not remove:" >&2
+	ls -A "$DESTDIR$PREFIX" >&2
 fi

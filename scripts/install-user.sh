@@ -3,12 +3,12 @@
 # packages and fonts to $LSW_ROOT (/opt/lsw).
 set -e
 . "$(dirname "$0")/versions.sh"
-root=$DESTDIR$PREFIX
+root=$DESTDIR$PREFIX/$version
 
 # The directory has to be ours alone, because uninstall.sh removes it.
-marker=$root/.lsw-install
-if [ ! -f "$marker" ] && [ -d "$root" ] && [ -n "$(ls -A "$root")" ]; then
-	echo "$root exists and was not made by this script; set LSW_ROOT to another directory" >&2
+marker=$DESTDIR$PREFIX/.lsw-install
+if [ ! -f "$marker" ] && [ -d "$DESTDIR$PREFIX" ] && [ -n "$(ls -A "$DESTDIR$PREFIX")" ]; then
+	echo "$DESTDIR$PREFIX exists and was not made by this script; set LSW_ROOT to another directory" >&2
 	exit 1
 fi
 mkdir -p "$root"
@@ -17,7 +17,7 @@ cp "$top/VERSION" "$marker"
 install -D -m 644 "$top/scripts/versions.sh" "$root/share/lsw/versions.sh"
 
 # STRIP=1 leaves the debugging information out
-make -C "$OBJ/wine" install-lib DESTDIR="$DESTDIR" ${STRIP:+INSTALL_PROGRAM_FLAGS=-s} >/dev/null
+install_versioned make -C "$OBJ/wine" install-lib ${STRIP:+INSTALL_PROGRAM_FLAGS=-s} >/dev/null
 
 # Network drivers need it to make their adapters.  Users in the group NET_GROUP
 # can do so then, and with that change where the traffic of this machine goes.
@@ -113,3 +113,5 @@ if [ -f "$SRC/dl/${ICONS##*/}" ]; then
 	icons "Segoe MDL2 Assets" segmdl2
 	cp "$SRC/dl/LICENSE.uno-fonts" "$root/share/wine/fonts/LICENSE.uno-fonts"
 fi
+
+point_current

@@ -16,7 +16,7 @@ else
 fi
 
 [ -f Makefile ] ||
-	"$SRC/wine/configure" --prefix="$PREFIX" --enable-archs=i386,x86_64 --disable-tests --without-ffmpeg \
+	"$SRC/wine/configure" --prefix="$PREFIX/current" --enable-archs=i386,x86_64 --disable-tests --without-ffmpeg \
 		CFLAGS="${CFLAGS:--O2 -g}" CROSSCFLAGS="${CROSSCFLAGS:--O2 -g}" "$@"
 make -j "$JOBS"
 
