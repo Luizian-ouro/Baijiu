@@ -194,7 +194,12 @@ static unsigned int microcode_revision(void)
 
 static void test_msr(int full)
 {
-	unsigned int revision;
+	/* wall clock of KVM, FRED, LBR, PEBS, hardware feedback, hypervisors */
+	static const unsigned int kernel_msrs[] = {
+		0x11, 0x12, 0x40, 0x1cc, 0x1d4, 0x3f4, 0x1600, 0x17d0, 0x17d1,
+		0x40000000, 0x4b564d00, 0xc000010e, 0xc0010300, 0xc001013f,
+	};
+	unsigned int revision, i;
 	__u64 v;
 	int ret;
 
@@ -211,6 +216,10 @@ static void test_msr(int full)
 	CHECK(hw_write(LSW_HW_MSR, 0xc0000082, 8, 0) == EPERM);
 	CHECK(hw_write(LSW_HW_MSR, 0xc0000080, 8, 0) == EPERM);		/* EFER */
 	CHECK(hw_write(LSW_HW_MSR, 0x176, 8, 0) == EPERM);		/* SYSENTER_EIP */
+	for (i = 0; i < sizeof(kernel_msrs) / sizeof(kernel_msrs[0]); i++) {
+		CHECK(hw_read(LSW_HW_MSR, kernel_msrs[i], 8, NULL) == EPERM);
+		CHECK(hw_write(LSW_HW_MSR, kernel_msrs[i], 8, 0) == EPERM);
+	}
 	/* there is no such register, which QEMU does not mind */
 	ret = hw_read(LSW_HW_MSR, 0x12345, 8, NULL);
 	CHECK(full ? !ret || ret == EIO : ret == EPERM);
@@ -256,6 +265,10 @@ static void test_ports(int full)
 	CHECK(hw_write(LSW_HW_PORT, 0xa1, 1, 0xff) == EPERM);
 	CHECK(hw_write(LSW_HW_PORT, 0x43, 1, 0) == EPERM);
 	CHECK(hw_write(LSW_HW_PORT, 0x1f, 2, 0) == EPERM);
+	CHECK(hw_write(LSW_HW_PORT, 0x2c, 4, 0) == EPERM);	/* 0x2e is allowed */
+	CHECK(hw_write(LSW_HW_PORT, 0x2d, 2, 0) == EPERM);
+	CHECK(hw_write(LSW_HW_PORT, 0x2f, 2, 0) == EPERM);
+	CHECK(!hw_write(LSW_HW_PORT, 0x2e, 1, 0xff));
 	CHECK(hw_write(LSW_HW_PORT, 0x0b, 1, 0) == EPERM);
 	CHECK(hw_write(LSW_HW_PORT, 0xd4, 1, 0) == EPERM);
 }
@@ -275,6 +288,31 @@ static __u64 acpi_address(const char *table, unsigned int offset)
 		address = 0;
 	close(fd);
 	return address;
+}
+
+/* Tables that the kernel interprets.  QEMU's firmware reports none by itself. */
+static void test_firmware_tables(void)
+{
+	unsigned long long start, end;
+	char line[256];
+	FILE *f = fopen("/proc/iomem", "r");
+	void *p;
+
+	while (f && fgets(line, sizeof(line), f)) {
+		if (!strstr(line, " : ACPI ") || sscanf(line, "%llx-%llx", &start, &end) != 2)
+			continue;
+		printf("     %s", line);
+		CHECK(map_error(start, 4096, PROT_READ | PROT_WRITE, MAP_SHARED) == EPERM);
+		p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, start);
+		CHECK(p != MAP_FAILED);
+		if (p == MAP_FAILED)
+			continue;
+		(void)*(volatile char *)p;
+		CHECK(mprotect(p, 4096, PROT_READ | PROT_WRITE) && errno == EACCES);
+		munmap(p, 4096);
+	}
+	if (f)
+		fclose(f);
 }
 
 static void test_dangerous_memory(void)
@@ -314,6 +352,7 @@ static void test_memory(int full)
 		return;
 	}
 	test_dangerous_memory();
+	test_firmware_tables();
 	CHECK(!map_error(0xf0000, 0x10000, PROT_READ, MAP_SHARED));
 	CHECK(map_error(0xf0000, 0x10000, PROT_READ, MAP_PRIVATE) == EINVAL);
 	CHECK(map_error(0xf0000, 0x10000, PROT_READ | PROT_EXEC, MAP_SHARED) == 0 ||

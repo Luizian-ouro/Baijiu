@@ -412,6 +412,13 @@ static void wpkt_free(struct kref *ref)
 	kfree(p);
 }
 
+static void msg_free(struct lsw_inst *inst, struct lsw_msg *msg)
+{
+	if (msg->charged)
+		lsw_uncharge(inst->user, sizeof(*msg));
+	kmem_cache_free(lsw_msg_cache, msg);
+}
+
 /* Queue the message of a claimed packet to its port. */
 static void wpkt_post(struct lsw_wpkt *p, struct lsw_wake *wake)
 {
@@ -442,6 +449,7 @@ static void wake_flush(struct lsw_wake *wake, bool sync)
 		wake->wpkts = p->next;
 		wpkt_post(p, wake);
 		kref_put(&p->ref, wpkt_free);
+		cond_resched();	/* any number of them can wait for one object */
 	}
 	wake_threads(wake, sync);
 }
@@ -566,11 +574,16 @@ static long port_post(struct lsw_obj *obj, void __user *argp)
 	if (obj->type != LSW_OBJ_PORT)
 		return -EINVAL;
 
-	msg = kmem_cache_alloc(lsw_msg_cache, GFP_KERNEL_ACCOUNT);
-	if (!msg)
+	if (!lsw_charge(obj->inst->user, sizeof(*msg), false))
 		return -ENOMEM;
+	msg = kmem_cache_alloc(lsw_msg_cache, GFP_KERNEL_ACCOUNT);
+	if (!msg) {
+		lsw_uncharge(obj->inst->user, sizeof(*msg));
+		return -ENOMEM;
+	}
+	msg->charged = true;
 	if (copy_from_user(&msg->pkt, argp, sizeof(msg->pkt))) {
-		kmem_cache_free(lsw_msg_cache, msg);
+		msg_free(obj->inst, msg);
 		return -EFAULT;
 	}
 	msg->pkt.pad = 0;
@@ -980,6 +993,10 @@ static long port_remove(struct lsw_obj *port, void __user *argp)
 		alert = get_obj(port->inst, args.alert);
 		if (!alert)
 			return -EINVAL;
+		if (alert->type != LSW_OBJ_EVENT) {
+			put_obj(alert);
+			return -EINVAL;
+		}
 		entries[total++].obj = alert;
 	}
 
@@ -1017,9 +1034,9 @@ static long port_remove(struct lsw_obj *port, void __user *argp)
 	list_for_each_entry_safe(msg, next, &msgs, node) {
 		if (!ret && copy_to_user(&out[count], &msg->pkt, sizeof(msg->pkt)))
 			ret = -EFAULT;
-		else
+		if (!ret)
 			count++;
-		kmem_cache_free(lsw_msg_cache, msg);
+		msg_free(port->inst, msg);
 	}
 	if (put_user(count, &uargs->count) || put_user(index == 1, &uargs->alerted))
 		ret = -EFAULT;
@@ -1062,6 +1079,7 @@ static long wpkt_associate(struct lsw_obj *obj, void __user *argp)
 	msg->pkt = args.packet;
 	msg->pkt.pad = 0;
 	msg->wpkt = NULL;
+	msg->charged = false;	/* there is only one for each packet */
 
 	mutex_lock(&p->mutex);
 	ret = -EBUSY;
@@ -1292,7 +1310,7 @@ static void free_obj(struct lsw_obj *obj)
 	}
 	/* those of wait packets are gone, they hold a reference to the port */
 	list_for_each_entry_safe(msg, next, &obj->msgs, node) {
-		kmem_cache_free(lsw_msg_cache, msg);
+		msg_free(obj->inst, msg);
 		cond_resched();
 	}
 	lsw_slot_free(obj->inst, obj);

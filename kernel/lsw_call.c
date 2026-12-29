@@ -44,6 +44,7 @@ enum channel_state {
 
 struct lsw_server {
 	struct kref ref;
+	struct lsw_user *user;
 	spinlock_t lock;
 	struct list_head pending;	/* channels with a request */
 	struct wait_queue_head wq;	/* the server, when it has nothing to do */
@@ -70,6 +71,7 @@ struct lsw_channel {
 	struct list_head node;		/* on srv->pending */
 	enum channel_state state;
 	bool dead;			/* the server doesn't want it any more */
+	bool closed;			/* and here it is the client */
 	bool masked;			/* sigmask has to be restored */
 	u32 id;
 	u64 cookie;
@@ -86,6 +88,7 @@ static void server_free(struct kref *ref)
 	struct lsw_server *srv = container_of(ref, struct lsw_server, ref);
 
 	xa_destroy(&srv->channels);
+	lsw_user_put(srv->user);
 	kfree(srv);
 }
 
@@ -93,21 +96,27 @@ static void server_free(struct kref *ref)
 
 static void shrink_buffer(struct lsw_channel *ch)
 {
-	if (ch->buffer != ch->data)
+	if (ch->buffer != ch->data) {
 		kvfree(ch->buffer);
+		lsw_uncharge(ch->srv->user, ch->max_size);
+	}
 	ch->buffer = ch->data;
 	ch->max_size = sizeof(ch->data);
 }
 
-static int reserve_buffer(struct lsw_channel *ch, u32 size)
+static int reserve_buffer(struct lsw_channel *ch, u32 size, bool force)
 {
 	void *buffer;
 
 	if (size <= ch->max_size)
 		return 0;
-	buffer = kvmalloc(size, GFP_KERNEL_ACCOUNT);
-	if (!buffer)
+	if (!lsw_charge(ch->srv->user, size, force))
 		return -ENOMEM;
+	buffer = kvmalloc(size, GFP_KERNEL_ACCOUNT);
+	if (!buffer) {
+		lsw_uncharge(ch->srv->user, size);
+		return -ENOMEM;
+	}
 	shrink_buffer(ch);
 	ch->buffer = buffer;
 	ch->max_size = size;
@@ -121,6 +130,7 @@ static void channel_free(struct kref *ref)
 	shrink_buffer(ch);
 	if (ch->task)
 		put_task_struct(ch->task);
+	lsw_uncharge(ch->srv->user, sizeof(*ch));
 	kref_put(&ch->srv->ref, server_free);
 	kfree(ch);
 }
@@ -159,7 +169,7 @@ static int copy_request(struct lsw_channel *ch, const struct lsw_call_args *args
 			return -EMSGSIZE;
 		size += vec[i].size;
 	}
-	ret = reserve_buffer(ch, size);
+	ret = reserve_buffer(ch, size, false);
 	if (ret)
 		return ret;
 
@@ -314,6 +324,7 @@ static int channel_release(struct inode *inode, struct file *file)
 	struct lsw_channel *ch = file->private_data;
 
 	/* A request that was made is served, as if it were in a pipe. */
+	WRITE_ONCE(ch->closed, true);
 	kref_put(&ch->ref, channel_free);
 	return 0;
 }
@@ -337,9 +348,13 @@ static long create_channel(struct lsw_server *srv, void __user *argp)
 	if (srv->nr_channels >= CALL_MAX_CHANNELS)
 		return -ENOSPC;
 
-	ch = kzalloc(sizeof(*ch), GFP_KERNEL_ACCOUNT);
-	if (!ch)
+	if (!lsw_charge(srv->user, sizeof(*ch), false))
 		return -ENOMEM;
+	ch = kzalloc(sizeof(*ch), GFP_KERNEL_ACCOUNT);
+	if (!ch) {
+		lsw_uncharge(srv->user, sizeof(*ch));
+		return -ENOMEM;
+	}
 	kref_init(&ch->ref);
 	kref_get(&srv->ref);
 	ch->srv = srv;
@@ -401,11 +416,12 @@ static int server_reply(struct lsw_server *srv, const struct lsw_serve_args *arg
 	int ret;
 
 	/* the server may have got rid of the thread in the meantime */
-	if (!ch || READ_ONCE(ch->state) != CH_SERVED)
+	if (!ch || READ_ONCE(ch->state) != CH_SERVED || READ_ONCE(ch->closed))
 		return 0;
 	if (args->reply_size > LSW_CALL_MAX_SIZE - LSW_CALL_HEADER)
 		return -EMSGSIZE;
-	ret = reserve_buffer(ch, LSW_CALL_HEADER + args->reply_size);
+	/* not the server's fault if the user has too much */
+	ret = reserve_buffer(ch, LSW_CALL_HEADER + args->reply_size, true);
 	if (ret)
 		return ret;
 	if (copy_from_user(ch->buffer, u64_to_user_ptr(args->reply), LSW_CALL_HEADER) ||
@@ -667,6 +683,11 @@ long lsw_create_server(void)
 	srv = kzalloc(sizeof(*srv), GFP_KERNEL_ACCOUNT);
 	if (!srv)
 		return -ENOMEM;
+	srv->user = lsw_user_get();
+	if (!srv->user) {
+		kfree(srv);
+		return -ENOMEM;
+	}
 	kref_init(&srv->ref);
 	spin_lock_init(&srv->lock);
 	INIT_LIST_HEAD(&srv->pending);

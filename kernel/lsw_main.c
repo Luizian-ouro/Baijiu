@@ -16,7 +16,137 @@ module_param(ntsync_node, bool, 0444);
 MODULE_PARM_DESC(ntsync_node,
 		 "also provide /dev/ntsync, for kernels without the ntsync driver");
 
+static unsigned int max_user_mb;
+module_param(max_user_mb, uint, 0644);
+MODULE_PARM_DESC(max_user_mb,
+		 "memory for queues and shared pages per user in MB (default: 1/8 of all)");
+
+/* ---- accounting --------------------------------------------------- */
+
+/*
+ * A file descriptor is enough to queue any number of packets, and the OOM
+ * killer wouldn't know whose they are.  So there is a limit for each user, as
+ * there is for what epoll watches.
+ */
+static LIST_HEAD(users);
+static DEFINE_MUTEX(users_lock);
+
+#define CHARGE_BATCH	(256 << 10)
+
+struct lsw_user *lsw_user_get(void)
+{
+	struct lsw_user *user;
+
+	mutex_lock(&users_lock);
+	list_for_each_entry(user, &users, node)
+		if (uid_eq(user->uid, current_uid())) {
+			refcount_inc(&user->ref);
+			goto out;
+		}
+	user = kzalloc(sizeof(*user), GFP_KERNEL_ACCOUNT);
+	if (!user)
+		goto out;
+	if (percpu_counter_init(&user->bytes, 0, GFP_KERNEL_ACCOUNT)) {
+		kfree(user);
+		user = NULL;
+		goto out;
+	}
+	refcount_set(&user->ref, 1);
+	user->uid = current_uid();
+	list_add(&user->node, &users);
+out:
+	mutex_unlock(&users_lock);
+	return user;
+}
+
+void lsw_user_put(struct lsw_user *user)
+{
+	if (!refcount_dec_and_mutex_lock(&user->ref, &users_lock))
+		return;
+	list_del(&user->node);
+	mutex_unlock(&users_lock);
+	WARN_ON_ONCE(percpu_counter_sum(&user->bytes));
+	percpu_counter_destroy(&user->bytes);
+	kfree(user);
+}
+
+/* With @force, this only counts. */
+bool lsw_charge(struct lsw_user *user, size_t size, bool force)
+{
+	unsigned int mb = READ_ONCE(max_user_mb);
+	s64 limit = mb ? (s64)mb << 20 : (s64)(totalram_pages() / 8) << PAGE_SHIFT;
+
+	if (!force && __percpu_counter_compare(&user->bytes, limit, CHARGE_BATCH) >= 0)
+		return false;
+	percpu_counter_add_batch(&user->bytes, size, CHARGE_BATCH);
+	return true;
+}
+
+void lsw_uncharge(struct lsw_user *user, size_t size)
+{
+	percpu_counter_add_batch(&user->bytes, -(s64)size, CHARGE_BATCH);
+}
+
 /* ---- arena -------------------------------------------------------- */
+
+static struct page *arena_page(struct lsw_inst *inst, unsigned int index)
+{
+	/* these pair with the releases in arena_add_page() */
+	struct page **chunk = smp_load_acquire(&inst->arena[index / LSW_CHUNK_PAGES]);
+
+	return chunk ? smp_load_acquire(&chunk[index % LSW_CHUNK_PAGES]) : NULL;
+}
+
+static struct page *arena_add_page(struct lsw_inst *inst, unsigned int index)
+{
+	struct page **chunk, *page;
+
+	mutex_lock(&inst->arena_lock);
+	page = arena_page(inst, index);
+	if (page)
+		goto out;
+	chunk = inst->arena[index / LSW_CHUNK_PAGES];
+	if (!chunk) {
+		if (!lsw_charge(inst->user, PAGE_SIZE, false))
+			goto out;
+		chunk = (struct page **)get_zeroed_page(GFP_KERNEL_ACCOUNT);
+		if (!chunk) {
+			lsw_uncharge(inst->user, PAGE_SIZE);
+			goto out;
+		}
+		smp_store_release(&inst->arena[index / LSW_CHUNK_PAGES], chunk);
+	}
+	if (!lsw_charge(inst->user, PAGE_SIZE, false))
+		goto out;
+	page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	if (page)
+		smp_store_release(&chunk[index % LSW_CHUNK_PAGES], page);
+	else
+		lsw_uncharge(inst->user, PAGE_SIZE);
+out:
+	mutex_unlock(&inst->arena_lock);
+	return page;
+}
+
+static void arena_free(struct lsw_inst *inst)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < LSW_ARENA_CHUNKS; i++) {
+		struct page **chunk = inst->arena[i];
+
+		if (!chunk)
+			continue;
+		for (j = 0; j < LSW_CHUNK_PAGES; j++) {
+			if (!chunk[j])
+				continue;
+			put_page(chunk[j]);
+			lsw_uncharge(inst->user, PAGE_SIZE);
+		}
+		free_page((unsigned long)chunk);
+		lsw_uncharge(inst->user, PAGE_SIZE);
+	}
+}
 
 /* Give @obj a word in the shared arena.  Failure is not fatal for callers. */
 int lsw_slot_alloc(struct lsw_inst *inst, struct lsw_obj *obj)
@@ -29,20 +159,12 @@ int lsw_slot_alloc(struct lsw_inst *inst, struct lsw_obj *obj)
 	if (id < 0)
 		return id;
 
-	page = smp_load_acquire(&inst->arena[id / LSW_SLOTS_PER_PAGE]);
+	page = arena_page(inst, id / LSW_SLOTS_PER_PAGE);
+	if (!page)
+		page = arena_add_page(inst, id / LSW_SLOTS_PER_PAGE);
 	if (!page) {
-		mutex_lock(&inst->arena_lock);
-		page = inst->arena[id / LSW_SLOTS_PER_PAGE];
-		if (!page) {
-			page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
-			/* pairs with the acquire above and in the fault handler */
-			smp_store_release(&inst->arena[id / LSW_SLOTS_PER_PAGE], page);
-		}
-		mutex_unlock(&inst->arena_lock);
-		if (!page) {
-			ida_free(&inst->slots, id);
-			return -ENOMEM;
-		}
+		ida_free(&inst->slots, id);
+		return -ENOMEM;
 	}
 
 	slot = (struct lsw_slot *)page_address(page) + id % LSW_SLOTS_PER_PAGE;
@@ -67,7 +189,7 @@ static vm_fault_t lsw_arena_fault(struct vm_fault *vmf)
 
 	if (vmf->pgoff >= LSW_ARENA_PAGES)
 		return VM_FAULT_SIGBUS;
-	page = smp_load_acquire(&inst->arena[vmf->pgoff]);
+	page = arena_page(inst, vmf->pgoff);
 	if (!page)
 		return VM_FAULT_SIGBUS;
 	get_page(page);
@@ -98,13 +220,10 @@ static int lsw_mmap(struct file *file, struct vm_area_struct *vma)
 static void lsw_inst_free(struct kref *ref)
 {
 	struct lsw_inst *inst = container_of(ref, struct lsw_inst, ref);
-	unsigned int i;
 
-	for (i = 0; i < LSW_ARENA_PAGES; i++)
-		if (inst->arena[i])
-			put_page(inst->arena[i]);
-	kvfree(inst->arena);
+	arena_free(inst);
 	ida_destroy(&inst->slots);
+	lsw_user_put(inst->user);
 	kfree(inst);
 }
 
@@ -125,9 +244,8 @@ static int lsw_open(struct inode *inode, struct file *file)
 	inst = kzalloc(sizeof(*inst), GFP_KERNEL_ACCOUNT);
 	if (!inst)
 		return -ENOMEM;
-	inst->arena = kvcalloc(LSW_ARENA_PAGES, sizeof(*inst->arena),
-			       GFP_KERNEL_ACCOUNT);
-	if (!inst->arena) {
+	inst->user = lsw_user_get();
+	if (!inst->user) {
 		kfree(inst);
 		return -ENOMEM;
 	}
@@ -226,6 +344,9 @@ static int __init lsw_init(void)
 	BUILD_BUG_ON(sizeof(struct lsw_call_args) != 56);
 	BUILD_BUG_ON(sizeof(struct lsw_serve_args) != 64);
 
+	ret = lsw_hw_parse();
+	if (ret)
+		return ret;
 	ret = lsw_sync_init();
 	if (ret)
 		return ret;
@@ -235,38 +356,29 @@ static int __init lsw_init(void)
 	if (ret)
 		pr_info("raw NT syscall redirection unavailable (%d)\n", ret);
 
+	/*
+	 * Nothing may fail from here on: the module would go away, whoever has
+	 * opened the device in the meantime.
+	 */
 	ret = misc_register(&lsw_misc);
-	if (ret)
-		goto err_syscall;
+	if (ret) {
+		lsw_syscall_exit();
+		lsw_sync_exit();
+		return ret;
+	}
 	if (ntsync_node) {
 		ret = misc_register(&lsw_ntsync_misc);
 		if (ret) {
 			pr_err("cannot register /dev/ntsync (%d); is the ntsync driver loaded?\n",
 			       ret);
-			goto err_misc;
+			ntsync_node = false;
 		}
 	}
-	ret = lsw_hw_init();
-	if (ret)
-		goto err_ntsync;
-	ret = lsw_binfmt_init();
-	if (ret)
-		goto err_hw;
+	lsw_hw_init();
+	lsw_binfmt_init();
 
 	pr_info("Linux Subsystem for Windows, ABI %d\n", LSW_ABI_VERSION);
 	return 0;
-
-err_hw:
-	lsw_hw_exit();
-err_ntsync:
-	if (ntsync_node)
-		misc_deregister(&lsw_ntsync_misc);
-err_misc:
-	misc_deregister(&lsw_misc);
-err_syscall:
-	lsw_syscall_exit();
-	lsw_sync_exit();
-	return ret;
 }
 
 static void __exit lsw_exit(void)

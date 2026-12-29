@@ -20,9 +20,9 @@
  * the physical addresses of their memory here, and would have the device write
  * to that of somebody else.
  */
-#include <linux/capability.h>
-#include <linux/fs.h>
 #include <linux/acpi.h>
+#include <linux/efi.h>
+#include <linux/fs.h>
 #include <linux/ioport.h>
 #include <linux/mc146818rtc.h>
 #include <linux/miscdevice.h>
@@ -34,6 +34,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 
+#include <asm/e820/api.h>
 #include <asm/msr.h>
 #include <asm/processor.h>
 
@@ -110,18 +111,22 @@ static const struct msr_range sensor_msrs[] = {
  * learn where the kernel is.
  */
 static const struct msr_range kernel_msrs[] = {
+	{ 0x00000011, 0x00000012 },	/* KVM: writes to any address of a guest */
 	{ 0x0000001b, 0x0000001b },	/* APIC_BASE */
 	{ 0x0000003a, 0x0000003b },	/* FEATURE_CONTROL, TSC_ADJUST */
-	{ 0x00000048, 0x00000049 },	/* SPEC_CTRL, PRED_CMD */
+	{ 0x00000040, 0x00000049 },	/* last branches, SPEC_CTRL, PRED_CMD */
+	{ 0x00000060, 0x0000006f },	/* last branches */
 	{ 0x00000079, 0x00000079 },	/* microcode update */
 	{ 0x0000009b, 0x0000009e },	/* SMM */
 	{ 0x0000010b, 0x0000010b },	/* FLUSH_CMD */
 	{ 0x00000122, 0x00000123 },	/* TSX_CTRL, MCU_OPT_CTRL */
 	{ 0x00000174, 0x00000176 },	/* SYSENTER */
+	{ 0x000001cc, 0x000001d4 },	/* FRED: where the kernel handles events */
 	{ 0x000001d9, 0x000001de },	/* DEBUGCTL, last branches */
 	{ 0x000001f2, 0x000001f3 },	/* SMRR */
 	{ 0x00000200, 0x0000027f },	/* MTRRs, PAT */
 	{ 0x000002ff, 0x000002ff },	/* MTRR_DEF_TYPE */
+	{ 0x000003f1, 0x000003f5 },	/* PEBS: writes to RAM */
 	{ 0x00000400, 0x0000047f },	/* machine check */
 	{ 0x00000480, 0x00000493 },	/* VMX */
 	{ 0x00000560, 0x0000058b },	/* processor trace: writes to RAM */
@@ -130,12 +135,14 @@ static const struct msr_range kernel_msrs[] = {
 	{ 0x00000691, 0x000006af },	/* CET */
 	{ 0x000006b2, 0x000006ff },	/* last branches */
 	{ 0x00000800, 0x000008ff },	/* x2APIC */
+	{ 0x00000985, 0x0000098a },	/* user interrupts: likewise */
 	{ 0x00000d90, 0x00000dff },	/* BNDCFGS, XSS, last branches */
-	{ 0x00001200, 0x000015ff },	/* last branches */
-	{ 0x40000000, 0x400001ff },	/* hypervisor: some take addresses in RAM */
-	{ 0x4b564d00, 0x4b564dff },	/* KVM: likewise */
+	{ 0x00001200, 0x000016ff },	/* last branches */
+	{ 0x000017d0, 0x000017d4 },	/* hardware feedback: writes to RAM */
+	{ 0x40000000, 0x4fffffff },	/* hypervisors: some take addresses in RAM */
 	{ 0xc0000080, 0xc0000084 },	/* EFER, STAR, LSTAR, CSTAR, FMASK */
 	{ 0xc0000100, 0xc0000103 },	/* FS_BASE, GS_BASE, KERNEL_GS_BASE, TSC_AUX */
+	{ 0xc000010e, 0xc000010f },	/* last branches */
 	{ 0xc0000400, 0xc000040f },	/* machine check */
 	{ 0xc0002000, 0xc0002fff },	/* machine check */
 	{ 0xc0010010, 0xc0010010 },	/* SYSCFG */
@@ -143,7 +150,8 @@ static const struct msr_range kernel_msrs[] = {
 	{ 0xc0010020, 0xc0010020 },	/* microcode update */
 	{ 0xc0010058, 0xc0010058 },	/* MMIO_CONF_BASE */
 	{ 0xc0010111, 0xc001011b },	/* SMM, SVM */
-	{ 0xc0010130, 0xc0010138 },	/* SEV */
+	{ 0xc0010130, 0xc001013f },	/* SEV */
+	{ 0xc0010300, 0xc001031f },	/* last branches */
 	{ 0xc0011030, 0xc001103d },	/* IBS: gives kernel addresses */
 };
 
@@ -350,7 +358,8 @@ static long access_port(struct lsw_hw_file *file, struct lsw_hw_access *a)
 
 	if (a->write) {
 		/* interrupt controllers, timer, and DMA, which writes to RAM */
-		if (overlaps(a, 0x00, 0x43) && !overlaps(a, 0x2e, 0x2f))
+		if (overlaps(a, 0x00, 0x43) &&
+		    (a->address < 0x2e || a->address + a->size > 0x30))
 			return -EPERM;
 		if (overlaps(a, 0x81, 0x8f) || overlaps(a, 0xa0, 0xa1) ||
 		    overlaps(a, 0xc0, 0xdf) || overlaps(a, 0x4d0, 0x4d1))
@@ -491,6 +500,29 @@ static bool mmio_forbidden(u64 start, u64 end)
 	       dma_registers(start, end, IORESOURCE_MEM);
 }
 
+/*
+ * Tables and code of the firmware, which the kernel interprets or calls.  It
+ * isn't RAM for Linux, and drivers look for tables there, so only writing is out
+ * of the question.
+ */
+static bool mmio_read_only(u64 start, u64 end)
+{
+	efi_memory_desc_t *md;
+
+	if (e820__mapped_any(start, end, E820_TYPE_ACPI) ||
+	    e820__mapped_any(start, end, E820_TYPE_NVS))
+		return true;
+	if (!efi_enabled(EFI_MEMMAP))
+		return false;
+	for_each_efi_memory_desc(md)
+		if ((md->type == EFI_RUNTIME_SERVICES_CODE ||
+		     md->type == EFI_RUNTIME_SERVICES_DATA) &&
+		    start < md->phys_addr + (md->num_pages << EFI_PAGE_SHIFT) &&
+		    end > md->phys_addr)
+			return true;
+	return false;
+}
+
 static int lsw_hw_mmap(struct file *filp, struct vm_area_struct *vma)
 {
 	u64 start = (u64)vma->vm_pgoff << PAGE_SHIFT;
@@ -509,6 +541,11 @@ static int lsw_hw_mmap(struct file *filp, struct vm_area_struct *vma)
 		return ret;
 	if (mmio_forbidden(start, end))
 		return -EPERM;
+	if (mmio_read_only(start, end)) {
+		if (vma->vm_flags & VM_WRITE)
+			return -EPERM;
+		vm_flags_clear(vma, VM_MAYWRITE);
+	}
 
 	vm_flags_mod(vma, VM_DONTCOPY, VM_MAYEXEC);
 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
@@ -516,6 +553,10 @@ static int lsw_hw_mmap(struct file *filp, struct vm_area_struct *vma)
 				  vma->vm_end - vma->vm_start, vma->vm_page_prot);
 }
 
+/*
+ * Whoever has the permission to open the file may use it: driver hosts don't
+ * run as root.  Until the administrator changes that, only root can.
+ */
 static int lsw_hw_open(struct inode *inode, struct file *filp)
 {
 	struct lsw_hw_file *file = kzalloc(sizeof(*file), GFP_KERNEL_ACCOUNT);
@@ -552,10 +593,8 @@ static struct miscdevice lsw_hw_misc = {
 	.mode	= 0600,
 };
 
-int __init lsw_hw_init(void)
+int __init lsw_hw_parse(void)
 {
-	int ret;
-
 	if (!strcmp(hw, "sensors"))
 		hw_level = LSW_HW_SENSORS;
 	else if (!strcmp(hw, "full"))
@@ -564,16 +603,24 @@ int __init lsw_hw_init(void)
 		pr_err("hw=%s: must be off, sensors or full\n", hw);
 		return -EINVAL;
 	}
+	return 0;
+}
+
+void __init lsw_hw_init(void)
+{
+	int ret;
+
 	if (!hw_level)
-		return 0;
+		return;
 
 	BUILD_BUG_ON(sizeof(struct lsw_hw_access) != 24);
 	ret = misc_register(&lsw_hw_misc);
-	if (ret)
+	if (ret) {
+		pr_err("cannot register /dev/lsw-hw (%d)\n", ret);
 		hw_level = 0;
-	else
-		pr_info("hardware access for Windows drivers: %s\n", hw);
-	return ret;
+		return;
+	}
+	pr_info("hardware access for Windows drivers: %s\n", hw);
 }
 
 void lsw_hw_exit(void)

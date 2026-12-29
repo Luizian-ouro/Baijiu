@@ -209,6 +209,10 @@ echo 'KERNEL=="lsw-hw", GROUP="lsw-hw", MODE="0660"' | sudo tee /etc/udev/rules.
 
 It takes effect when you start the machine again; `lsw status` shows whether it did.
 
+Another parameter, `max_user_mb=`, limits how much memory of the kernel one user can occupy through
+`/dev/lsw`, for example with messages that no program collects. The default is an eighth of
+the RAM. Programs get the error "not enough memory" then.
+
 **Treat `full` like root access.** Whoever may open `/dev/lsw-hw` then, and any Windows
 program they run, can break the machine for good, for example by overwriting its firmware,
 and could take it over. The module refuses access to RAM, to registers that the kernel

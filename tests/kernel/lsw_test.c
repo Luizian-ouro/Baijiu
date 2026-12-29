@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/ucontext.h>
 #include <sys/wait.h>
@@ -697,6 +698,157 @@ TEST_F(dev, port_alert)
 	EXPECT_EQ(0, lsw_remove(&port, pkts, 2, 0, &alert));
 	close(port.fd);
 	close(alert.fd);
+}
+
+TEST_F(dev, port_alert_type)
+{
+	struct lsw_handle port, mutex, other;
+	struct lsw_packet pkt = { .key = 1 };
+	uint32_t prev;
+
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	ASSERT_EQ(0, lsw_port(&dev, &other));
+	ASSERT_EQ(0, lsw_mutex(&dev, &mutex, 0, 0));
+	ASSERT_EQ(0, ioctl(other.fd, LSW_IOC_PORT_POST, &pkt));
+
+	EXPECT_EQ(-EINVAL, lsw_remove(&port, &pkt, 1, in_ms(10), &mutex));
+	EXPECT_EQ(-EINVAL, lsw_remove(&port, &pkt, 1, in_ms(10), &other));
+	/* neither has lost anything */
+	EXPECT_EQ(0, ioctl(other.fd, LSW_IOC_PORT_QUERY, &prev));
+	EXPECT_EQ(1, prev);
+	EXPECT_EQ(0, lsw_load(mutex.slot) & ~LSW_STATE_KERNEL);
+	close(other.fd);
+	close(mutex.fd);
+	close(port.fd);
+}
+
+static int write_param(const char *name, const char *value)
+{
+	char path[100];
+	int fd, ret;
+
+	snprintf(path, sizeof(path), "/sys/module/lsw/parameters/%s", name);
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return -1;
+	ret = write(fd, value, strlen(value)) == strlen(value) ? 0 : -1;
+	close(fd);
+	return ret;
+}
+
+/* How much can be queued: as much as one user may have, not more. */
+TEST_F_TIMEOUT(dev, user_limit, 300)
+{
+	struct lsw_handle port, port2;
+	struct lsw_packet pkts[64] = { };
+	struct lsw_dev dev2;
+	uint32_t depth;
+	int n, status;
+	pid_t pid;
+
+	if (write_param("max_user_mb", "1"))
+		SKIP(return, "not root");
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	for (n = 0; n < 100000; n++)
+		if (ioctl(port.fd, LSW_IOC_PORT_POST, &pkts[0]))
+			break;
+	EXPECT_EQ(ENOMEM, errno);
+	EXPECT_GT(n, 4000);
+	EXPECT_LT(n, 40000);
+
+	/* also with another file */
+	ASSERT_EQ(0, lsw_open_dev(&dev2, "/dev/lsw"));
+	ASSERT_EQ(0, lsw_port(&dev2, &port2));
+	EXPECT_EQ(-1, ioctl(port2.fd, LSW_IOC_PORT_POST, &pkts[0]));
+	close(port2.fd);
+	lsw_close_dev(&dev2);
+
+	/* somebody else's packets don't count */
+	pid = fork();
+	if (!pid) {
+		if (setgid(65534) || setuid(65534) || lsw_open_dev(&dev2, "/dev/lsw") ||
+		    lsw_port(&dev2, &port2))
+			_exit(1);
+		_exit(ioctl(port2.fd, LSW_IOC_PORT_POST, &pkts[0]) ? 2 : 0);
+	}
+	ASSERT_EQ(pid, waitpid(pid, &status, 0));
+	EXPECT_EQ(0, status);
+
+	/* and there is space again for each that is taken out, or dropped */
+	EXPECT_EQ(64, lsw_remove(&port, pkts, 64, 0, NULL));
+	for (depth = 0; depth < 100; depth++)
+		if (ioctl(port.fd, LSW_IOC_PORT_POST, &pkts[0]))
+			break;
+	EXPECT_EQ(64, depth);
+	close(port.fd);
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	EXPECT_EQ(0, ioctl(port.fd, LSW_IOC_PORT_POST, &pkts[0]));
+	EXPECT_EQ(0, write_param("max_user_mb", "0"));
+	close(port.fd);
+}
+
+/*
+ * execve() can fail after the module has seen that this is a program for the
+ * loader: when there is no space left for the arguments that it adds.
+ */
+TEST_F_TIMEOUT(dev, exec_without_space, 300)
+{
+	static const char loader[] = "/tmp/lsw-test-loader", exe[] = "/tmp/lsw-test.exe";
+	static const char code[] = "#!/bin/true\n";
+	struct rlimit limit = { 512 << 10, 512 << 10 };
+	unsigned char pe[0x200] = "MZ";
+	static char arg[131072];
+	int fd, i, status, ran = 0, failed = 0;
+	char old[256] = "";
+	pid_t pid;
+
+	fd = open("/sys/module/lsw/parameters/loader", O_RDONLY);
+	if (fd < 0 || read(fd, old, sizeof(old) - 1) <= 0 || write_param("loader", loader))
+		SKIP(return, "not root");
+	close(fd);
+
+	pe[0x3c] = 0x40;
+	memcpy(pe + 0x40, "PE\0\0\x64\x86", 6);
+	pe[0x40 + 20] = 0xf0;		/* size of the optional header */
+	pe[0x40 + 22] = 2;		/* executable */
+	pe[0x40 + 24] = 0x0b;		/* 64-bit */
+	pe[0x40 + 25] = 0x02;
+	pe[0x40 + 24 + 68] = 3;		/* console */
+	fd = open(exe, O_CREAT | O_TRUNC | O_WRONLY, 0755);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(sizeof(pe), write(fd, pe, sizeof(pe)));
+	close(fd);
+	fd = open(loader, O_CREAT | O_TRUNC | O_WRONLY, 0755);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(sizeof(code) - 1, write(fd, code, sizeof(code) - 1));
+	close(fd);
+
+	for (i = 1; i < 400; i += 3) {
+		pid = fork();
+		if (!pid) {
+			char *args[] = { "", arg, NULL }, *env[] = { NULL };
+
+			memset(arg, 'x', sizeof(arg) - i);
+			setrlimit(RLIMIT_STACK, &limit);
+			execve(exe, args, env);
+			_exit(errno == E2BIG ? 100 : 101);
+		}
+		ASSERT_EQ(pid, waitpid(pid, &status, 0));
+		if (WEXITSTATUS(status) == 100)
+			failed++;
+		else if (!status)
+			ran++;
+	}
+	EXPECT_GT(failed, 0);
+	EXPECT_GT(ran, 0);
+
+	/* nobody uses the loader now */
+	fd = open(loader, O_WRONLY);
+	EXPECT_GE(fd, 0) TH_LOG("%s", strerror(errno));
+	close(fd);
+	EXPECT_EQ(0, write_param("loader", old));
+	unlink(loader);
+	unlink(exe);
 }
 
 TEST_F(dev, port_shutdown)

@@ -8,6 +8,8 @@
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/percpu_counter.h>
+#include <linux/refcount.h>
 #include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -21,6 +23,16 @@
 #define LSW_SLOTS_PER_PAGE	(PAGE_SIZE / sizeof(struct lsw_slot))
 #define LSW_ARENA_PAGES		(1u << 14)	/* 64 MiB, 1M objects */
 #define LSW_MAX_SLOTS		(LSW_ARENA_PAGES * LSW_SLOTS_PER_PAGE)
+#define LSW_CHUNK_PAGES		(PAGE_SIZE / sizeof(struct page *))
+#define LSW_ARENA_CHUNKS	(LSW_ARENA_PAGES / LSW_CHUNK_PAGES)
+
+/* What a user has in memory here that no file descriptor or process shows. */
+struct lsw_user {
+	struct list_head node;
+	refcount_t ref;
+	kuid_t uid;
+	struct percpu_counter bytes;
+};
 
 /* One open of /dev/lsw: a private namespace of objects, like an ntsync fd. */
 struct lsw_inst {
@@ -34,10 +46,11 @@ struct lsw_inst {
 	 */
 	spinlock_t all_lock;
 
+	struct lsw_user *user;
 	struct mutex arena_lock;	/* allocation of arena pages */
 	struct ida slots;
 	atomic64_t last_id;		/* of an object with a slot */
-	struct page **arena;		/* LSW_ARENA_PAGES entries */
+	struct page **arena[LSW_ARENA_CHUNKS];	/* LSW_CHUNK_PAGES each */
 };
 
 struct lsw_wpkt;
@@ -46,6 +59,7 @@ struct lsw_msg {
 	struct list_head node;
 	struct lsw_wpkt *wpkt;		/* the wait packet it belongs to, if any */
 	struct lsw_packet pkt;
+	bool charged;			/* to the user */
 };
 
 struct lsw_obj {
@@ -79,6 +93,10 @@ struct lsw_obj {
 };
 
 /* lsw_main.c */
+struct lsw_user *lsw_user_get(void);
+void lsw_user_put(struct lsw_user *user);
+bool lsw_charge(struct lsw_user *user, size_t size, bool force);
+void lsw_uncharge(struct lsw_user *user, size_t size);
 void lsw_inst_get(struct lsw_inst *inst);
 void lsw_inst_put(struct lsw_inst *inst);
 int lsw_slot_alloc(struct lsw_inst *inst, struct lsw_obj *obj);
@@ -100,7 +118,7 @@ void lsw_wake_task(struct task_struct *task, bool sync);
 long lsw_create_server(void);
 
 /* lsw_binfmt.c */
-int lsw_binfmt_init(void);
+void lsw_binfmt_init(void);
 void lsw_binfmt_exit(void);
 
 /* lsw_syscall.c */
@@ -109,7 +127,8 @@ void lsw_syscall_exit(void);
 bool lsw_syscall_available(void);
 
 /* lsw_hw.c */
-int lsw_hw_init(void);
+int lsw_hw_parse(void);
+void lsw_hw_init(void);
 void lsw_hw_exit(void);
 
 #endif

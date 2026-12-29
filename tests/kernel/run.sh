@@ -2,9 +2,9 @@
 # Run the module's tests; as root, on a machine whose kernel may crash.
 # tests/qemu/run.sh -k <release> -- tests/kernel/run.sh
 top=$(cd "$(dirname "$0")/../.." && pwd)
-bin=$top/build/tests
+bin=${BIN:-$top/build/tests}
 status=0
-module=$top/build/module/$(uname -r)/kernel/lsw.ko
+module=${MODULE:-$top/build/module/$(uname -r)/kernel/lsw.ko}
 insmod "$module" hw=everything 2>/dev/null && { echo "FAIL hw=everything is accepted"; status=1; }
 # hardware access; "full" would do as it says anywhere but in a virtual machine
 for level in off sensors ${QEMU:+full}; do
@@ -12,6 +12,11 @@ for level in off sensors ${QEMU:+full}; do
 	"$bin/lsw_hw_test" $level || status=1
 	rmmod lsw || exit 1
 done
+# it is no reason not to load that the kernel has the other driver
+if modprobe ntsync 2>/dev/null; then
+	insmod "$module" ntsync_node=1 && [ -e /dev/lsw ] && rmmod lsw || {
+		echo "FAIL ntsync_node=1 with the ntsync driver"; status=1; }
+fi
 insmod "$module" "$@" || exit 1
 "$bin/lsw_test" || status=1
 "$bin/lsw_call_test" || status=1

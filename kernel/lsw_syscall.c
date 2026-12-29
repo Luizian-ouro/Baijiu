@@ -42,41 +42,26 @@ static bool desc_valid(const struct lsw_syscall_desc *desc)
 }
 
 /* Runs instead of force_sig_info(), in the context of the system call. */
-static int lsw_redirect(struct kernel_siginfo *info)
+static int lsw_no_signal(struct kernel_siginfo *info)
 {
-	struct pt_regs *regs = current_pt_regs();
-	struct lsw_syscall_desc desc;
-	unsigned long sp = regs->sp - sizeof(u64);
-
-	/*
-	 * Read the descriptor again now that faults are fine; it was valid a
-	 * moment ago.  syscall_rollback() has restored the call number in %rax.
-	 */
-	if (copy_from_user(&desc, (void __user *)current->syscall_dispatch.selector,
-			   sizeof(desc)) ||
-	    !desc_valid(&desc) ||
-	    put_user((u64)regs->ip, (u64 __user *)sp)) {
-		force_sig(SIGSEGV);
-	} else {
-		regs->sp = sp;
-		regs->ip = desc.dispatcher;
-		regs->cx = desc.dispatcher;	/* lets the exit path use SYSRET */
-	}
 	this_cpu_dec(inflight);
 	return 0;
 }
 
 /*
- * Divert only what lsw_redirect() is certain to handle, because it has no way
- * to call the original.  If the descriptor happens to be paged out the thread
- * sees an ordinary SIGSYS, which user space has to handle anyway.
+ * Continue in the dispatcher, with the address of the call on the stack.
+ * If the descriptor or the stack happen to be paged out, the thread sees an
+ * ordinary SIGSYS, which user space has to handle anyway.
  */
 static void notrace hook(unsigned long ip, unsigned long parent_ip,
 			 struct ftrace_ops *op, struct ftrace_regs *fregs)
 {
 	struct kernel_siginfo *info = (void *)ftrace_regs_get_argument(fregs, 0);
 	const void __user *udesc = (void __user *)current->syscall_dispatch.selector;
+	struct pt_regs *regs = current_pt_regs();
 	struct lsw_syscall_desc desc;
+	unsigned long sp;
+	u64 ret;
 
 	if (info->si_signo != SIGSYS || info->si_code != SYS_USER_DISPATCH)
 		return;
@@ -84,15 +69,23 @@ static void notrace hook(unsigned long ip, unsigned long parent_ip,
 	 * Leave int 0x80 and 32-bit code, which mean nothing to NT, and
 	 * single-stepping, which would trap in the dispatcher, to user space.
 	 */
-	if (info->si_arch != AUDIT_ARCH_X86_64 || !user_64bit_mode(current_pt_regs()) ||
-	    (current_pt_regs()->flags & X86_EFLAGS_TF))
+	if (info->si_arch != AUDIT_ARCH_X86_64 || !user_64bit_mode(regs) ||
+	    (regs->flags & X86_EFLAGS_TF))
 		return;
 	if (!udesc ||
 	    copy_from_user_nofault(&desc, udesc, sizeof(desc)) || !desc_valid(&desc))
 		return;
+	sp = regs->sp - sizeof(ret);
+	ret = regs->ip;
+	if (copy_to_user_nofault((void __user *)sp, &ret, sizeof(ret)))
+		return;
 
+	/* syscall_rollback() has restored the call number in %rax */
+	regs->sp = sp;
+	regs->ip = desc.dispatcher;
+	regs->cx = desc.dispatcher;	/* lets the exit path use SYSRET */
 	this_cpu_inc(inflight);
-	ftrace_regs_set_instruction_pointer(fregs, (unsigned long)lsw_redirect);
+	ftrace_regs_set_instruction_pointer(fregs, (unsigned long)lsw_no_signal);
 }
 
 static struct ftrace_ops lsw_ops = {
@@ -129,8 +122,8 @@ void lsw_syscall_exit(void)
 	ftrace_free_filter(&lsw_ops);
 	/*
 	 * No new calls are diverted from here on.  Wait for the ones under way,
-	 * which may be asleep in a page fault, and then for the last of them to
-	 * get past the instructions that follow the decrement.
+	 * and then for the last of them to get past the instructions that follow
+	 * the decrement.
 	 */
 	for (;;) {
 		long sum = 0;

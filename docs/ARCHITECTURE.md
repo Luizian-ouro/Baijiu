@@ -785,11 +785,15 @@ The interface (`include/uapi/lsw_hw.h`) has one operation for ports, PCI configu
 and MSRs, and `mmap()` for device memory. What the module refuses at every level:
 
 * RAM, persistent memory, and the registers of interrupt controllers, IOMMUs and the HPET,
-* writes to MSRs that decide where the kernel is entered and what it may execute, to the
-  interrupt controllers, the timer, the DMA controllers and the reset port,
+* writes to MSRs that decide where the kernel is entered, what it may execute and where the processor or
+  a hypervisor writes to memory, to the interrupt controllers, the timer, the DMA controllers and the reset port,
+* writing to tables of the firmware (ACPI) and to its code, which the kernel runs. They can be read.
 * **devices that do DMA** (bus masters), and turning that on. Drivers are given made-up
   physical addresses for their memory. A device that was told to write there would write to
   the memory of somebody else.
+
+Whether a device does DMA is checked when its memory is mapped. Who can open `/dev/lsw-hw` is up to
+the permissions of the file: only root, unless the administrator changes them.
 
 The index registers of the PCI and CMOS ports (`0xcf8`, `0x70`) exist once per open file, so
 that a driver and the kernel, or two drivers, do not disturb each other between selecting a

@@ -11,6 +11,8 @@
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/module.h>
+#include <linux/namei.h>
+#include <linux/path.h>
 #include <linux/string.h>
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -112,6 +114,7 @@ static int lsw_load_binary(struct linux_binprm *bprm)
 {
 	enum pe_kind kind = pe_identify(bprm);
 	char path[sizeof(loader)];
+	struct path where;
 	struct file *file;
 	int ret;
 
@@ -129,11 +132,14 @@ static int lsw_load_binary(struct linux_binprm *bprm)
 
 	/*
 	 * Look for the loader before touching bprm: if it does not exist in
-	 * this mount namespace, another handler may still know what to do.
+	 * this mount namespace, another handler may still know what to do.  To
+	 * open it is the last step, because that can't be undone in the same way
+	 * on all versions of Linux: some deny writing to it from then on.
 	 */
-	file = open_exec(path);
-	if (IS_ERR(file))
-		return PTR_ERR(file) == -ENOENT ? -ENOEXEC : PTR_ERR(file);
+	ret = kern_path(path, LOOKUP_FOLLOW, &where);
+	if (ret)
+		return ret == -ENOENT ? -ENOEXEC : ret;
+	path_put(&where);
 
 	ret = remove_arg_zero(bprm);
 	if (!ret)
@@ -144,10 +150,11 @@ static int lsw_load_binary(struct linux_binprm *bprm)
 		ret = push_arg(bprm, path);
 	if (!ret)
 		ret = bprm_change_interp(path, bprm);
-	if (ret) {
-		fput(file);
+	if (ret)
 		return ret;
-	}
+	file = open_exec(path);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
 	bprm->interpreter = file;
 	return 0;
 }
@@ -157,11 +164,10 @@ static struct linux_binfmt lsw_format = {
 	.load_binary	= lsw_load_binary,
 };
 
-int __init lsw_binfmt_init(void)
+void __init lsw_binfmt_init(void)
 {
 	/* In front of binfmt_misc, where a generic "MZ" rule may live. */
 	insert_binfmt(&lsw_format);
-	return 0;
 }
 
 void lsw_binfmt_exit(void)
