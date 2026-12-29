@@ -7,7 +7,8 @@
  *
  * The device is at a port of Linux's virtual host controller (the module vhci-hcd), which is meant for
  * devices of other computers and speaks the USB/IP protocol.  This program is the other computer.  See
- * Documentation/usb/usbip_protocol.rst.
+ * Documentation/usb/usbip_protocol.rst.  If LSW_USBIP is set, the device goes to libusb.c instead, over the
+ * socket of that name.
  *
  * "single" has one interface, which says with version 1.0 of Microsoft's descriptors that it wants WinUSB.
  * "composite" has four functions:  the same interface, which says it with version 2.0; an interface with
@@ -24,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -724,11 +726,28 @@ static int write_file(const char *path, const char *text)
 	return ret < 0 ? -1 : 0;
 }
 
+/* the other end is libusb.c */
+static int connect_to(const char *path, char command)
+{
+	struct sockaddr_un addr = { AF_UNIX };
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) || write(fd, &command, 1) != 1)
+		die(path);
+	return fd;
+}
+
 static void plug_in(void)
 {
+	const char *path = getenv("LSW_USBIP");
 	int fds[2], size = 1 << 20;
 	char buf[64];
 
+	if (path) {
+		sock = connect_to(path, 'a');
+		return;
+	}
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds))
 		die("socketpair");
 	setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
@@ -749,6 +768,8 @@ int main(int argc, char **argv)
 	unsigned int i;
 	int timeout;
 
+	if (argc == 2 && !strcmp(argv[1], "stop") && getenv("LSW_USBIP"))
+		return close(connect_to(getenv("LSW_USBIP"), 'd'));
 	if (argc == 2 && !strcmp(argv[1], "stop"))
 		return write_file(VHCI "detach", "0") ? 1 : 0;
 	if (argc != 2 || (strcmp(argv[1], "single") && strcmp(argv[1], "composite"))) {

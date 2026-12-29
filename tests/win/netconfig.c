@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 /*
  * The network configuration: protocols, services and filter drivers that .inf
- * files describe, and what is bound to what.  testlwf.sys and testprot.sys are
- * the drivers, and tests/net/protocol.py is the other end of the network.
+ * files describe, and what is bound to what.  testlwf.sys, testpass.sys and
+ * testprot.sys are the drivers, and tests/net/protocol.py is the other end of
+ * the network.
  *
  *     netconfig64.exe bits near far [test]	bits of the drivers, addresses of both ends
+ *
+ * The exit code RUN_AGAIN asks for another run with "again" as the test, after all processes have ended.
  */
 #define COBJMACROS
 #include <winsock2.h>
@@ -20,6 +23,7 @@
 #include <netcfgn.h>
 #include "wintest.h"
 #include "testlwf.h"
+#include "testpass.h"
 #include "testprot.h"
 #include "testnotify.h"
 #include "farend.h"
@@ -29,6 +33,8 @@ DEFINE_GUID(class_client, 0x4d36e973, 0xe325, 0x11ce, 0xbf, 0xc1, 0x08, 0x00, 0x
 DEFINE_GUID(class_service, 0x4d36e974, 0xe325, 0x11ce, 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18);
 DEFINE_GUID(class_protocol, 0x4d36e975, 0xe325, 0x11ce, 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18);
 
+#define RUN_AGAIN 126	/* more than the number of failures can be */
+
 #define NETWORK "System\\CurrentControlSet\\Control\\Network\\"
 #define SERVICES "System\\CurrentControlSet\\Services\\"
 #define FILTER_GUID "{6fd3ba4e-93c2-4f83-8d6f-5a9a1c2b0a01}"	/* its driver has the same */
@@ -37,7 +43,7 @@ static int driver_bits;
 static ULONG near_index;
 static WCHAR near_guid[50];
 static INetCfg *cfg;
-static WCHAR filter_inf[MAX_PATH], protocol_inf[MAX_PATH], upper_inf[MAX_PATH];	/* in the INF directory */
+static WCHAR filter_inf[MAX_PATH], protocol_inf[MAX_PATH], upper_inf[MAX_PATH], pass_inf[MAX_PATH];	/* in the INF directory */
 
 /* --- what testnotify.dll has to say --- */
 
@@ -53,6 +59,24 @@ __declspec(dllexport) HRESULT notify_call(const char *text)
 	if (refuse && !strncmp(text, "Query", 5) && strlen(text) > 38 && !_stricmp(text + strlen(text) - 38, refuse))
 		return NETCFG_S_DISABLE_QUERY;
 	return S_OK;
+}
+
+/* what the driver is told through the callback for ApplyPnpChanges */
+static struct reconfig {
+	const WCHAR *protocol, *adapter;
+	const char *data;
+	DWORD size;
+	NCPNP_RECONFIG_LAYER layer;
+	HRESULT hr;
+} *reconfigs;
+
+__declspec(dllexport) void notify_reconfigure(INetCfgPnpReconfigCallback *callback)
+{
+	struct reconfig *r;
+
+	for (r = reconfigs; r && r->protocol; r++)
+		r->hr = INetCfgPnpReconfigCallback_SendPnpReconfig(callback, r->layer, r->protocol, r->adapter,
+								   (void *)r->data, r->size);
 }
 
 /* where a call with this start is, or NULL; GUIDs can have letters of both kinds */
@@ -173,10 +197,27 @@ static const char protocol_text[] =
 	"HKR,Ndi\\Interfaces,UpperRange,,\"lsw_test\"\n"
 	"HKR,Ndi\\Interfaces,LowerRange,,\"ndis4,ndis5\"\n";
 
+/* A filter as they were before NDIS 6.  On Windows it needs another .inf file for the adapters that it makes. */
+static const char pass_text[] =
+	"[Install]\n"
+	"AddReg=Ndi\n"
+	"Characteristics=0x410\n"
+	"CopyFiles=Driver\n"
+	"\n"
+	"[Ndi]\n"
+	"HKR,Ndi,Service,,\"testpass\"\n"
+	"HKR,Ndi,HelpText,,%Help%\n"
+	"HKR,Ndi,FilterClass,,failover\n"
+	"HKR,Ndi,FilterDeviceInfId,,\"LSW_TESTPASSM\"\n"
+	"HKR,Ndi\\Interfaces,UpperRange,,\"noupper\"\n"
+	"HKR,Ndi\\Interfaces,LowerRange,,\"nolower\"\n"
+	"HKR,Ndi\\Interfaces,FilterMediaTypes,,\"ethernet, tokenring, fddi, wan\"\n";
+
 /* has no driver, and needs the protocol */
 static const char upper_text[] =
 	"[Install]\n"
 	"AddReg=Ndi\n"
+	"CopyFiles=\n"
 	"Characteristics=0x18\n"
 	"\n"
 	"[Ndi]\n"
@@ -918,6 +959,476 @@ static void test_protocol(void)
 	close_config();
 }
 
+static struct driver_state *get_prot_state(void)
+{
+	static struct driver_state state;
+	HANDLE device = open_driver("testprot");
+	DWORD size;
+
+	memset(&state, 0, sizeof(state));
+	CHECK(DeviceIoControl(device, IOCTL_PROT_STATE, NULL, 0, &state, sizeof(state), &size, NULL));
+	CloseHandle(device);
+	return &state;
+}
+
+static HRESULT send_reconfig(const WCHAR *protocol, const WCHAR *adapter, const char *data, DWORD size)
+{
+	struct reconfig list[] = { { protocol, adapter, data, size, NCRL_NDIS, 0xdeadbeef }, { NULL } };
+
+	reconfigs = list;
+	apply();
+	reconfigs = NULL;
+	return list[0].hr;
+}
+
+/* the notify object has news for the driver */
+static void test_reconfigure(void)
+{
+	static char big[20000];
+	INetCfgComponent *component;
+	struct driver_state *state;
+	WCHAR device[100];
+	ULONG count;
+	HRESULT hr;
+
+	open_config();
+	/* like somebody who changes something in its dialog: until then its notify object isn't needed */
+	CHECK(INetCfg_FindComponent(cfg, L"LSW_TESTPROT", &component) == S_OK);
+	hr = INetCfgComponent_RaisePropertyUi(component, NULL, NCRP_QUERY_PROPERTY_UI, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	INetCfgComponent_Release(component);
+	count = get_prot_state()->reconfigured;
+	hr = send_reconfig(L"testprot", near_guid, "settings", 9);
+	CHECK(hr == S_OK, "%lx", hr);
+	state = get_prot_state();
+	/* only for the protocol that has the adapter, but there are three in the driver */
+	CHECK(state->reconfigured > count && state->reconfig_index == near_index, "%lu, %lu", state->reconfigured - count,
+	      state->reconfig_index);
+	CHECK(state->reconfig_size == 9 && !memcmp(state->reconfig_data, "settings", 9), "%lu", state->reconfig_size);
+
+	/* for all adapters, and without data */
+	count = state->reconfigured;
+	hr = send_reconfig(L"TestProt", NULL, NULL, 0);
+	CHECK(hr == S_OK, "%lx", hr);
+	state = get_prot_state();
+	CHECK(state->reconfigured > count && !state->reconfig_index && !state->reconfig_size, "%lu, %lu",
+	      state->reconfig_index, state->reconfig_size);
+
+	/* other ways to write the names, and more data than fits into the buffer of a pipe */
+	swprintf(device, 100, L"\\Device\\%ls", near_guid);
+	memset(big, 'b', sizeof(big));
+	hr = send_reconfig(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\testprot", device, big, sizeof(big));
+	CHECK(hr == S_OK, "%lx", hr);
+	state = get_prot_state();
+	CHECK(state->reconfig_index == near_index && state->reconfig_size == sizeof(big) && state->reconfig_data[15] == 'b',
+	      "%lu, %lu", state->reconfig_index, state->reconfig_size);
+
+	/* the driver doesn't like it */
+	hr = send_reconfig(L"testprot", near_guid, "\xff", 1);
+	CHECK(FAILED(hr), "%lx", hr);
+
+	/* nobody to tell */
+	count = get_prot_state()->reconfigured;
+	hr = send_reconfig(L"testnothing", NULL, NULL, 0);
+	CHECK(FAILED(hr), "%lx", hr);
+	hr = send_reconfig(L"testprot", L"{0c8bf6a1-1111-4222-8333-444455556666}", NULL, 0);
+	CHECK(FAILED(hr), "%lx", hr);
+	CHECK(get_prot_state()->reconfigured == count);
+	close_config();
+}
+
+static void tell_prot(DWORD code, ULONG value)
+{
+	HANDLE device = open_driver("testprot");
+	DWORD size;
+
+	CHECK(DeviceIoControl(device, code, &value, sizeof(value), NULL, 0, &size, NULL), "%lx", code);
+	CloseHandle(device);
+}
+
+static void unbind_prot(ULONG index)
+{
+	static struct binding_info bindings[MAX_BINDINGS];
+	HANDLE device = open_driver("testprot");
+	DWORD size;
+	ULONG i;
+
+	CHECK(DeviceIoControl(device, IOCTL_PROT_BINDINGS, NULL, 0, bindings, sizeof(bindings), &size, NULL));
+	CloseHandle(device);
+	for (i = 0; i < MAX_BINDINGS; i++)
+		if (bindings[i].used && bindings[i].open && bindings[i].protocol == PROT_NDIS6 && bindings[i].index == index)
+			tell_prot(IOCTL_PROT_UNBIND, i);
+	CHECK(wait_bound(index, FALSE));
+}
+
+/* a driver that needs settings for an adapter is asked again when they can be there */
+static void test_refused(void)
+{
+	ULONG count;
+	int i;
+
+	unbind_prot(near_index);
+	tell_prot(IOCTL_PROT_REFUSE, TRUE);
+	count = get_prot_state()->refused;
+	tell_prot(IOCTL_PROT_REBIND, 0);
+	for (i = 0; i < 100 && get_prot_state()->refused == count; i++)
+		Sleep(50);
+	CHECK(get_prot_state()->refused == count + 1, "%lu", get_prot_state()->refused - count);
+	open_config();
+	apply();
+	close_config();
+	CHECK(get_prot_state()->refused == count + 2, "%lu", get_prot_state()->refused - count);
+	CHECK(!is_bound(near_index));
+	tell_prot(IOCTL_PROT_REFUSE, FALSE);
+	Sleep(300);
+	CHECK(!is_bound(near_index));
+	open_config();
+	apply();
+	/* not only later */
+	CHECK(is_bound(near_index));
+	close_config();
+
+	/* but not if the driver itself has got rid of it */
+	unbind_prot(near_index);
+	open_config();
+	apply();
+	close_config();
+	Sleep(300);
+	CHECK(!is_bound(near_index));
+	tell_prot(IOCTL_PROT_REBIND, 0);
+	CHECK(wait_bound(near_index, TRUE));
+}
+
+/* --- a filter driver for NDIS 5 --- */
+
+static struct pass_state *get_pass_state(void)
+{
+	static struct pass_state state;
+	HANDLE device = open_driver("testpass");
+	DWORD size;
+
+	memset(&state, 0, sizeof(state));
+	CHECK(DeviceIoControl(device, IOCTL_PASS_STATE, NULL, 0, &state, sizeof(state), &size, NULL));
+	CloseHandle(device);
+	return &state;
+}
+
+/* what the driver has for the adapter of this end, or another one */
+static struct pass_info *find_pass(const WCHAR *guid, int *number)
+{
+	struct pass_state *state = get_pass_state();
+	int i;
+
+	for (i = 0; i < MAX_PASS; i++) {
+		struct pass_info *info = &state->adapters[i];
+
+		if (!info->used || wcslen(info->lower) < 38 || _wcsicmp(info->lower + wcslen(info->lower) - 38, guid))
+			continue;
+		if (number)
+			*number = i;
+		return info;
+	}
+	return NULL;
+}
+
+static BOOL wait_pass(const WCHAR *guid, BOOL there)
+{
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		struct pass_info *info = find_pass(guid, NULL);
+
+		if (there ? info && info->started : !info)
+			return TRUE;
+		Sleep(50);
+	}
+	return FALSE;
+}
+
+static void set_pass_rule(ULONG outgoing, ULONG action, USHORT port, UCHAR value)
+{
+	struct pass_rule rule = { outgoing, action, port, value };
+	HANDLE device = open_driver("testpass");
+	DWORD size;
+
+	CHECK(DeviceIoControl(device, IOCTL_PASS_RULE, &rule, sizeof(rule), NULL, 0, &size, NULL));
+	CloseHandle(device);
+}
+
+static LONG ask_pass(int number, ULONG oid, void *data, ULONG length, ULONG *done)
+{
+	struct pass_oid req = { number, oid, length };
+	HANDLE device = open_driver("testpass");
+	DWORD size;
+
+	CHECK(DeviceIoControl(device, IOCTL_PASS_OID, &req, sizeof(req), &req, sizeof(req), &size, NULL));
+	CloseHandle(device);
+	memcpy(data, req.data, length);
+	*done = req.done;
+	return req.status;
+}
+
+/* a frame of the driver itself */
+static void send_pass(int number, BOOL up, const UCHAR *to, const UCHAR *from, ULONG length, UCHAR tag)
+{
+	struct pass_send req = { number, up, length };
+	HANDLE device = open_driver("testpass");
+	DWORD size;
+	ULONG i;
+
+	memcpy(req.data, to, 6);
+	memcpy(req.data + 6, from, 6);
+	req.data[12] = 0x88;
+	req.data[13] = 0xb5;
+	req.data[14] = tag;
+	for (i = 1; i < length - 14; i++)
+		req.data[14 + i] = (UCHAR)(i * 3 + tag);
+	CHECK(DeviceIoControl(device, IOCTL_PASS_SEND, &req, sizeof(req), &req, sizeof(req), &size, NULL));
+	CHECK(!req.status, "%lx", req.status);
+	CloseHandle(device);
+}
+
+/* What the protocol wants to have.  Its driver is in another process, so that this doesn't go through filters. */
+static void set_filter_above(ULONG filter)
+{
+	static struct binding_info bindings[MAX_BINDINGS];
+	static struct oid_request req;
+	HANDLE device = open_driver("testprot");
+	DWORD size;
+	int i;
+
+	memset(&req, 0, sizeof(req));
+	CHECK(DeviceIoControl(device, IOCTL_PROT_BINDINGS, NULL, 0, bindings, sizeof(bindings), &size, NULL));
+	for (i = 0; i < MAX_BINDINGS; i++)
+		if (bindings[i].used && bindings[i].open && bindings[i].protocol == PROT_NDIS6 && bindings[i].index == near_index)
+			break;
+	CHECK(i < MAX_BINDINGS);
+	req.adapter = i;
+	req.set = TRUE;
+	req.oid = OID_GEN_CURRENT_PACKET_FILTER;
+	req.length = sizeof(filter);
+	memcpy(req.data, &filter, sizeof(filter));
+	CHECK(DeviceIoControl(device, IOCTL_PROT_OID, &req, sizeof(req), &req, sizeof(req), &size, NULL));
+	CHECK(!req.status, "%lx", req.status);
+	CloseHandle(device);
+}
+
+/* the frames that the protocol has got */
+static ULONG count_above(void)
+{
+	return get_prot_state()->received[PROT_NDIS6];
+}
+
+static void check_pass_frames(void)
+{
+	static const UCHAR other[6] = { 2, 0x4c, 0x53, 0x57, 0x99, 1 };
+	struct pass_info *info, before;
+	ULONG count, i;
+	int number = 0, frames;
+	char text[20], *hex;
+	UCHAR data[100];
+
+	info = find_pass(near_guid, &number);
+	CHECK(info != NULL);
+	if (!info)
+		return;
+	before = *info;
+
+	/* everything goes through it */
+	CHECK(!strcmp(ask("filtered"), "FILTERED"));
+	info = find_pass(near_guid, NULL);
+	CHECK(info->frames[0] > before.frames[0] && info->frames[1] > before.frames[1], "%lu, %lu",
+	      info->frames[0] - before.frames[0], info->frames[1] - before.frames[1]);
+	set_pass_rule(1, PASS_CHANGE, 7, 'q');
+	CHECK(!strcmp(ask("filtered"), "FILTEREQ"));
+	set_pass_rule(1, PASS_DROP, 7, 0);
+	CHECK(!strcmp(ask("filtered"), "nothing"));
+	set_pass_rule(1, PASS_ALL, 7, 0);
+	set_pass_rule(0, PASS_CHANGE, 7, 'x');
+	CHECK(!strcmp(ask("filtered"), "FILTEREx"));
+	set_pass_rule(0, PASS_DROP, 7, 0);
+	CHECK(!strcmp(ask("filtered"), "nothing"));
+	set_pass_rule(0, PASS_ALL, 7, 0);
+	CHECK(!strcmp(ask("filtered"), "FILTERED"));
+
+	/* and to protocols */
+	set_filter_above(NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_BROADCAST);
+	count = count_above();
+	for (i = 0; i < 20; i++)
+		tell("send 88b5 %s %lu %lu", format_mac(near_mac), 60 + i * 70, i);
+	for (i = 0; i < 100 && count_above() < count + 20; i++)
+		Sleep(20);
+	CHECK(count_above() == count + 20, "%lu", count_above() - count);
+	set_pass_rule(0, PASS_DROP, 7, 0);
+	before = *find_pass(near_guid, NULL);
+	tell("send 88b5 %s 100 1", format_mac(near_mac));
+	for (i = 0; i < 100 && find_pass(near_guid, NULL)->tests[0] == before.tests[0]; i++)
+		Sleep(20);
+	Sleep(100);
+	CHECK(find_pass(near_guid, NULL)->tests[0] == before.tests[0] + 1);
+	CHECK(count_above() == count + 20, "%lu", count_above() - count);
+
+	/* packets that it keeps for a while */
+	set_pass_rule(0, PASS_KEEP, 7, 0);
+	for (i = 0; i < 5; i++)
+		tell("send 88b5 %s 200 %lu", format_mac(near_mac), i);
+	for (i = 0; i < 100 && find_pass(near_guid, NULL)->kept < before.kept + 5; i++)
+		Sleep(20);
+	CHECK(find_pass(near_guid, NULL)->kept == before.kept + 5, "%lu", find_pass(near_guid, NULL)->kept - before.kept);
+	set_pass_rule(0, PASS_ALL, 7, 0);
+	CHECK(count_above() == count + 20, "%lu", count_above() - count);
+
+	/* frames of its own, in both directions */
+	for (i = 0; i < 10; i++)
+		send_pass(number, TRUE, near_mac, other, 60 + i * 150, i);
+	for (i = 0; i < 100 && count_above() < count + 30; i++)
+		Sleep(20);
+	CHECK(count_above() == count + 30, "%lu", count_above() - count);
+	tell("received 88b5");
+	for (i = 0; i < 10; i++)
+		send_pass(number, FALSE, far_mac, other, 60 + i * 150, i);
+	tell("received 88b5");
+	frames = atoi(answer);
+	CHECK(frames == 10, "%d", frames);
+	for (i = 0, hex = strchr(answer, ' '); i < (ULONG)frames && hex; i++, hex = strchr(hex + 1, ' ')) {
+		parse_bytes(hex + 1, data, 60);
+		CHECK(!memcmp(data, far_mac, 6) && !memcmp(data + 6, other, 6) && data[14] == i &&
+		      check_pattern(data + 14, 46), "%lu", i);
+		CHECK(strcspn(hex + 1, " ") == (60 + i * 150) * 2, "%lu", i);
+	}
+	sprintf(text, "%lu", GetTickCount());
+	CHECK(!strcmp(ask(text), text));
+}
+
+static void check_pass_requests(void)
+{
+	ULONG value = 0, done;
+	struct pass_info before;
+	int number = 0;
+	UCHAR mac[6];
+
+	before = *find_pass(near_guid, &number);
+	/* what is above has said what it wants when all of this was started */
+	CHECK(before.requests > 0);
+	CHECK(!ask_pass(number, OID_802_3_CURRENT_ADDRESS, mac, 6, &done) && done == 6 && !memcmp(mac, near_mac, 6),
+	      "%lu, %s", done, format_mac(mac));
+	CHECK(!ask_pass(number, OID_GEN_MAXIMUM_FRAME_SIZE, &value, 4, &done) && done == 4 && value == 1500, "%lu", value);
+	CHECK(ask_pass(number, 0xff123456, &value, 4, &done) != 0);
+	CHECK(find_pass(near_guid, NULL)->requests == before.requests);
+}
+
+static void check_pass_link(void)
+{
+	struct pass_info before = *find_pass(near_guid, NULL);
+	ULONG lost = get_prot_state()->disconnects[PROT_NDIS6], back = get_prot_state()->connects[PROT_NDIS6];
+	int i;
+
+	tell("link down");
+	for (i = 0; i < 100 && find_pass(near_guid, NULL)->disconnects == before.disconnects; i++)
+		Sleep(50);
+	CHECK(find_pass(near_guid, NULL)->disconnects > before.disconnects);
+	for (i = 0; i < 100 && get_prot_state()->disconnects[PROT_NDIS6] == lost; i++)
+		Sleep(50);
+	CHECK(get_prot_state()->disconnects[PROT_NDIS6] > lost);
+	tell("link up");
+	for (i = 0; i < 100 && find_pass(near_guid, NULL)->connects == before.connects; i++)
+		Sleep(50);
+	CHECK(find_pass(near_guid, NULL)->connects > before.connects);
+	for (i = 0; i < 100 && get_prot_state()->connects[PROT_NDIS6] == back; i++)
+		Sleep(50);
+	CHECK(get_prot_state()->connects[PROT_NDIS6] > back);
+	for (i = 0; i < 10 && strcmp(ask("connected"), "CONNECTED"); i++) {}
+	CHECK(i < 10);
+}
+
+/* a protocol that makes an adapter above each one, and the system thinks that it's a filter */
+static void test_old_filter(void)
+{
+	INetCfgComponentBindings *bindings;
+	INetCfgComponent *component, *adapter;
+	struct pass_state *state;
+	struct pass_info *info;
+	WCHAR upper[80], guid[50];
+	NET_LUID luid;
+	char name[20];
+	ULONG index;
+	DWORD flags;
+	HRESULT hr;
+	GUID id;
+
+	open_config();
+	hr = install(&class_service, L"LSW_TESTPASS", NULL, &component);
+	CHECK(hr == S_OK && component, "%lx", hr);
+	if (!component) {
+		close_config();
+		return;
+	}
+	CHECK(INetCfgComponent_GetCharacteristics(component, &flags) == S_OK && flags == (NCF_FILTER | NCF_NO_SERVICE), "%lx", flags);
+	CHECK(INetCfgComponent_QueryInterface(component, &IID_INetCfgComponentBindings, (void **)&bindings) == S_OK);
+	adapter = find_adapter(near_guid);
+	CHECK(INetCfgComponentBindings_IsBindableTo(bindings, adapter) == S_OK);
+	CHECK(INetCfgComponentBindings_IsBoundTo(bindings, adapter) == S_OK);
+	apply();
+	CHECK(get_state("testpass") == SERVICE_RUNNING, "%lu", get_state("testpass"));
+	CHECK(wait_pass(near_guid, TRUE));
+	if (!(info = find_pass(near_guid, NULL))) {
+		close_config();
+		return;
+	}
+	CHECK(info->started == 1 && !info->halted, "%lu, %lu", info->started, info->halted);
+	CHECK(*info->description);
+	CHECK(!wcsncmp(info->upper, L"\\Device\\{", 9) && wcslen(info->upper) == 46 && _wcsicmp(info->upper, info->lower), "%ls",
+	      info->upper);
+	wcscpy(upper, info->upper);
+	/* this one is only for those above */
+	wcscpy(guid, upper + 8);
+	CHECK(!find_adapter(guid));
+	CHECK(IIDFromString(guid, &id) == S_OK && ConvertInterfaceGuidToLuid(&id, &luid));
+	CHECK(wait_bound(near_index, TRUE));
+	check_pass_frames();
+	check_pass_requests();
+	check_pass_link();
+
+	/* not for this adapter */
+	CHECK(INetCfgComponentBindings_UnbindFrom(bindings, adapter) == S_OK);
+	apply();
+	CHECK(wait_pass(near_guid, FALSE));
+	CHECK(!strcmp(ask("without"), "WITHOUT"));
+	CHECK(INetCfgComponentBindings_BindTo(bindings, adapter) == S_OK);
+	apply();
+	CHECK(wait_pass(near_guid, TRUE));
+	info = find_pass(near_guid, NULL);
+	/* it has the same name as before */
+	CHECK(info && !wcscmp(info->upper, upper), "%ls", info ? info->upper : NULL);
+	CHECK(!strcmp(ask("again"), "AGAIN"));
+	INetCfgComponentBindings_Release(bindings);
+	INetCfgComponent_Release(adapter);
+	INetCfgComponent_Release(component);
+	close_config();
+
+	/* one that comes and goes */
+	sprintf(name, "cfg%lu", GetTickCount() % 1000);
+	index = atoi(tell("add %s", name));
+	CHECK(!ConvertInterfaceIndexToLuid(index, &luid) && !ConvertInterfaceLuidToGuid(&luid, &id));
+	StringFromGUID2(&id, guid, 50);
+	CHECK(wait_pass(guid, TRUE));
+	tell("remove %s", name);
+	CHECK(wait_pass(guid, FALSE));
+
+	/* a driver that is stopped lets go of everything */
+	state = get_pass_state();
+	CHECK(!state->bad, "%lu, %s", state->bad, state->bad_text);
+	CHECK(state->binds >= state->unbinds + 1, "%lu, %lu", state->binds, state->unbinds);
+	open_config();
+	hr = deinstall(&class_service, L"LSW_TESTPASS", NULL, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	apply();
+	close_config();
+	CHECK(!get_state("testpass") && !key_exists(SERVICES "testpass"), "%lu", get_state("testpass"));
+	CHECK(!strcmp(ask("gone"), "GONE"));
+	CHECK(is_bound(near_index));
+}
+
 /* a component above that protocol */
 static void test_upper(void)
 {
@@ -1229,17 +1740,49 @@ static void test_removal(void)
 	close_config();
 }
 
+/* what is there when the system starts the next time */
+static void test_before_restart(void)
+{
+	HRESULT hr;
+
+	open_config();
+	hr = install(&class_service, L"LSW_TESTPASS", NULL, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	apply();
+	close_config();
+	CHECK(wait_pass(near_guid, TRUE));
+}
+
+/* The driver has been started before the one that knows the network interfaces. */
+static void test_after_restart(void)
+{
+	HRESULT hr;
+
+	CHECK(get_state("testpass") == SERVICE_RUNNING, "%lu", get_state("testpass"));
+	CHECK(wait_pass(near_guid, TRUE));
+	CHECK(!strcmp(ask("restarted"), "RESTARTED"));
+	set_pass_rule(1, PASS_CHANGE, 7, 'q');
+	CHECK(!strcmp(ask("filtered"), "FILTEREQ"));
+	set_pass_rule(1, PASS_ALL, 7, 0);
+	open_config();
+	hr = deinstall(&class_service, L"LSW_TESTPASS", NULL, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	apply();
+	close_config();
+	CHECK(!get_state("testpass"));
+}
+
 /* what a run that crashed has left behind */
 static void clean_up(void)
 {
-	static const WCHAR *const ids[] = { L"LSW_TESTUPPER", L"LSW_TESTPROT", L"LSW_TESTLWF" };
+	static const WCHAR *const ids[] = { L"LSW_TESTUPPER", L"LSW_TESTPROT", L"LSW_TESTLWF", L"LSW_TESTPASS" };
 	INetCfgComponent *component;
 	WCHAR *left;
 	HRESULT hr;
 	int i;
 
 	open_config();
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 4; i++) {
 		if (!(component = find(ids[i])))
 			continue;
 		INetCfgComponent_Release(component);
@@ -1259,10 +1802,12 @@ int main(int argc, char **argv)
 		const char *name;
 		void (*func)(void);
 	} tests[] = {
-		TEST(test_objects), TEST(test_adapters), TEST(test_missing), TEST(test_filter), TEST(test_protocol),
+		TEST(test_objects), TEST(test_adapters), TEST(test_missing), TEST(test_filter), TEST(test_protocol), TEST(test_reconfigure),
+		TEST(test_refused), TEST(test_old_filter),
 		TEST(test_upper), TEST(test_refusal), TEST(test_order), TEST(test_references), TEST(test_update),
-		TEST(test_command), TEST(test_removal),
+		TEST(test_command), TEST(test_removal), TEST(test_before_restart),
 	};
+	BOOL again;
 	MIB_IF_ROW2 row;
 	NET_IFINDEX index;
 	WSADATA data;
@@ -1286,22 +1831,34 @@ int main(int argc, char **argv)
 	StringFromGUID2(&row.InterfaceGuid, near_guid, 50);
 	_wcslwr(near_guid);
 
-	clean_up();
+	again = argc > 4 && !strcmp(argv[4], "again");
+	if (!again)
+		clean_up();
 	add_package("NetService", '4', "LSW_TESTLWF", "filter", "testlwf", filter_text, filter_inf);
 	add_package("NetTrans", '5', "LSW_TESTPROT", "protocol", "testprot", protocol_text, protocol_inf);
+	add_package("NetService", '4', "LSW_TESTPASS", "old filter", "testpass", pass_text, pass_inf);
 	add_package("NetService", '4', "LSW_TESTUPPER", "upper", NULL, upper_text, upper_inf);
 	for (i = 0; i < (int)(sizeof(tests) / sizeof(tests[0])); i++) {
 		LONG before = failures;
 
-		if (argc > 4 && !strstr(tests[i].name, argv[4]))
+		/* the last one only if there is a next time */
+		if (argc > 4 ? !strstr(tests[i].name, argv[4]) || tests[i].func == test_before_restart :
+			       tests[i].func == test_before_restart && failures)
 			continue;
 		tests[i].func();
 		printf("%-4s %s\n", failures == before ? "ok" : "FAIL", tests[i].name);
 		fflush(stdout);
 	}
+	if (again)
+		RUN(test_after_restart);
+	if (argc == 4 && !failures) {
+		finish("netconfig");
+		return RUN_AGAIN;
+	}
 	remove_package(filter_inf);
 	remove_package(protocol_inf);
 	remove_package(upper_inf);
+	remove_package(pass_inf);
 	CoUninitialize();
 	return finish("netconfig");
 }

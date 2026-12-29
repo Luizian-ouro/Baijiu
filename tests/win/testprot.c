@@ -516,6 +516,8 @@ static BOOLEAN do_later(struct adapter *a, BOOLEAN *pend, NDIS_IO_WORKITEM_ROUTI
 	return TRUE;
 }
 
+static ULONG refuse;
+
 static NDIS_STATUS NTAPI bind6(NDIS_HANDLE protocol_context, NDIS_HANDLE bind_context, NDIS_BIND_PARAMETERS *params)
 {
 	struct adapter *a;
@@ -527,6 +529,17 @@ static NDIS_STATUS NTAPI bind6(NDIS_HANDLE protocol_context, NDIS_HANDLE bind_co
 		bad("wrong context for binding", 0);
 	if (params->Header.Type != NDIS_OBJECT_TYPE_BIND_PARAMETERS)
 		bad("wrong type of parameters for binding", params->Header.Type);
+	if (!params->PowerManagementCapabilities ||
+	    params->PowerManagementCapabilities->WakeUpCapabilities.MinPatternWakeUp != NdisDeviceStateUnspecified)
+		bad("the adapter can wake up the computer", !!params->PowerManagementCapabilities);
+	if (params->Header.Revision > 1 &&
+	    (!params->PowerManagementCapabilitiesEx ||
+	     params->PowerManagementCapabilitiesEx->Header.Size < NDIS_SIZEOF_NDIS_PM_CAPABILITIES_REVISION_1))
+		bad("no power management capabilities", params->Header.Revision);
+	if (refuse) {
+		InterlockedIncrement((LONG *)&state.refused);
+		return NDIS_STATUS_FAILURE;
+	}
 	if (!(a = add_adapter(PROT_NDIS6, params->AdapterName)))
 		return NDIS_STATUS_RESOURCES;
 	a->bind_context = bind_context;
@@ -601,8 +614,10 @@ static void NTAPI unbind5(NDIS_STATUS *status, NDIS_HANDLE context, NDIS_HANDLE 
 
 /* --- news --- */
 
-static void count_event(struct adapter *a, NET_PNP_EVENT *event)
+static NDIS_STATUS count_event(struct adapter *a, NET_PNP_EVENT *event)
 {
+	UCHAR *data = event->Buffer;
+
 	switch (event->NetEvent) {
 	case NetEventPause:
 		InterlockedIncrement((LONG *)&state.pauses);
@@ -619,10 +634,22 @@ static void count_event(struct adapter *a, NET_PNP_EVENT *event)
 	case NetEventQueryPower:
 		InterlockedIncrement((LONG *)&state.power_events);
 		break;
+	case NetEventReconfigure:
+		if (!a || a->info.index)	/* only NDIS 6 has told it */
+			state.reconfig_index = a ? a->info.index : 0;
+		state.reconfig_size = event->BufferLength;
+		RtlZeroMemory(state.reconfig_data, sizeof(state.reconfig_data));
+		if (data)
+			RtlCopyMemory(state.reconfig_data, data, min(event->BufferLength, sizeof(state.reconfig_data)));
+		InterlockedIncrement((LONG *)&state.reconfigured);
+		if (data && event->BufferLength && data[0] == 0xff)
+			return NDIS_STATUS_INVALID_DATA;
+		break;
 	default:
 		InterlockedIncrement((LONG *)&state.other_events);
 		break;
 	}
+	return NDIS_STATUS_SUCCESS;
 }
 
 static NDIS_STATUS NTAPI event6(NDIS_HANDLE context, NET_PNP_EVENT_NOTIFICATION *notification)
@@ -640,14 +667,12 @@ static NDIS_STATUS NTAPI event6(NDIS_HANDLE context, NET_PNP_EVENT_NOTIFICATION 
 		if (params->BoundIfIndex != a->info.index)
 			bad("wrong interface is restarted", params->BoundIfIndex);
 	}
-	count_event(context, event);
-	return NDIS_STATUS_SUCCESS;
+	return count_event(context, event);
 }
 
 static NDIS_STATUS NTAPI event5(NDIS_HANDLE context, NET_PNP_EVENT *event)
 {
-	count_event(context, event);
-	return NDIS_STATUS_SUCCESS;
+	return count_event(context, event);
 }
 
 static void NTAPI status6(NDIS_HANDLE context, NDIS_STATUS_INDICATION *indication)
@@ -1242,6 +1267,9 @@ static NTSTATUS NTAPI dispatch_ioctl(DEVICE_OBJECT *dev, IRP *irp)
 		break;
 	case IOCTL_PROT_UNBIND:
 		status = NdisUnbindAdapter(a->handle);
+		break;
+	case IOCTL_PROT_REFUSE:
+		refuse = *(ULONG *)buffer;
 		break;
 	case IOCTL_PROT_REBIND:
 		NdisReEnumerateProtocolBindings(handle6);

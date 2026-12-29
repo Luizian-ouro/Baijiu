@@ -14,6 +14,7 @@
 static LONG objects;
 static INetCfgComponent *own;
 static HRESULT (*report)(const char *text);	/* in the program */
+static void (*reconfigure)(INetCfgPnpReconfigCallback *callback);
 
 static HRESULT tell(const char *format, ...)
 {
@@ -99,7 +100,11 @@ static HRESULT WINAPI control_ApplyRegistryChanges(INetCfgComponentControl *ifac
 
 static HRESULT WINAPI control_ApplyPnpChanges(INetCfgComponentControl *iface, INetCfgPnpReconfigCallback *callback)
 {
-	return tell("ApplyPnpChanges %s", callback ? "callback" : "nothing");
+	HRESULT hr = tell("ApplyPnpChanges %s", callback ? "callback" : "nothing");
+
+	if (callback && reconfigure)
+		reconfigure(callback);
+	return hr;
 }
 
 static HRESULT WINAPI control_CancelChanges(INetCfgComponentControl *iface)
@@ -270,6 +275,7 @@ static ULONG WINAPI factory_Release(IClassFactory *iface)
 static HRESULT WINAPI factory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID iid, void **ret)
 {
 	report = (void *)GetProcAddress(GetModuleHandleA(NULL), "notify_call");
+	reconfigure = (void *)GetProcAddress(GetModuleHandleA(NULL), "notify_reconfigure");
 	tell("created");
 	return query(iid, ret);
 }

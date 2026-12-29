@@ -28,6 +28,7 @@
 #define IOCTL_NOTIFIED		TESTDRV_CTL(20, METHOD_BUFFERED) /* out: struct notified, since the last time */
 #define IOCTL_NOTHING		TESTDRV_CTL(21, METHOD_BUFFERED) /* succeeds if the driver gets no buffer */
 #define IOCTL_NOTHING_DIRECT	TESTDRV_CTL(22, METHOD_OUT_DIRECT) /* the same */
+#define IOCTL_SECURE		TESTDRV_CTL(23, METHOD_BUFFERED) /* in, out: struct secure */
 
 /* The driver has asked for neither buffers nor MDLs, so it gets the addresses of the program.  What is
  * written to it starts with the address, and all but these 8 bytes are said to be written.  Of what is
@@ -80,6 +81,20 @@ struct memory {
 struct key {
 	ULONG attributes, access;
 	ULONG open, query, value;	/* two statuses */
+};
+
+/* a second device, with security */
+enum { SECURE_NONE, SECURE_CREATE, /* IoCreateDeviceSecure */ SECURE_LATER, /* what it consists of on Windows */ SECURE_UNNAMED };
+
+struct secure {
+	ULONG how, characteristics;
+	WCHAR sddl[200];
+	ULONG use_class;
+	GUID class;
+	/* statuses, the last two of ZwOpenFile in the driver */
+	ULONG create, open, forced_open;
+	ULONG type, exclusive;
+	WCHAR name[40];
 };
 
 /* statuses of two threads that load a driver at once, and what happens then */

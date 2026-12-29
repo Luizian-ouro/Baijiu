@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Test drivers that bind to network adapters, with tests/win/protocol.c, or filter their frames, with netfilter.c,
-and the configuration that says which ones there are, with netconfig.c.
+and the configuration that says which ones there are, with netconfig.c.  Drivers of adapters are tested with
+miniport.c, and those that are both with netmux.c.
 
     tests/net/protocol.py lsw protocol64.exe|netfilter64.exe|netconfig64.exe [driver bits [test]]
 
 This makes a network with two ends that is separate from the one of the system, and runs the program
-at one end.  The program says what should happen at the other one through a connection to port 99:
+at one end, and once more after a restart of Windows if it wants that.  The program says what should happen at the
+other one through a connection to port 99:
 
     addresses                       the hardware addresses of both ends
     send TYPE TO SIZE TAG [VLAN]    send a frame
     received TYPE                   the frames that have arrived since the last time
     link up|down                    what happens when a cable is pulled
     add|remove NAME                 another adapter
+    echo ADDRESS INTERFACE          an address that answers on UDP port 7
 """
 import fcntl
 import os
@@ -26,9 +29,12 @@ import time
 import callout
 import capture
 
+RUN_AGAIN = 126  # an exit code
+
 FAR_SOCKET = None
 frames = []
 arrived = threading.Condition()
+echoes = set()
 
 
 def hardware_address(name):
@@ -91,6 +97,12 @@ def handle(run, there, line):
         run(lambda: capture.link_up(args[0] + "x"))
         capture.link_up(args[0])
         return "%d" % socket.if_nametoindex(args[0])
+    if command == "echo":
+        run(lambda: capture.add_address(args[1], args[0], 24))
+        if args[0] not in echoes:  # the sockets survive the interface
+            callout.echo(run, args[0])
+            echoes.add(args[0])
+        return "ok"
     if command == "remove":
         capture.netlink(17, 0, struct.pack("=BxHiII", 0, 0, socket.if_nametoindex(args[0]), 0, 0), [])
         return "ok"
@@ -131,8 +143,12 @@ def main():
     serve(run, there)
     # Wine's server and services have to be in this network too
     subprocess.run([lsw, "kill"], stderr=subprocess.DEVNULL)
-    status = subprocess.run([lsw, program] + bits + list(capture.PAIRS[0]) + sys.argv[4:5]).returncode
+    command = [lsw, program] + bits + list(capture.PAIRS[0])
+    status = subprocess.run(command + sys.argv[4:5]).returncode
     subprocess.run([lsw, "kill"], stderr=subprocess.DEVNULL)
+    if status == RUN_AGAIN:
+        status = subprocess.run(command + ["again"]).returncode
+        subprocess.run([lsw, "kill"], stderr=subprocess.DEVNULL)
     sys.exit(status)
 
 

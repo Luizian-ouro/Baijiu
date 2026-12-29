@@ -15,6 +15,7 @@
 #define IOCTL_PROT_STATE PROT_IOCTL(8)		/* struct driver_state */
 #define IOCTL_PROT_UNBIND PROT_IOCTL(9)		/* ULONG: ask NDIS to unbind it */
 #define IOCTL_PROT_REBIND PROT_IOCTL(10)	/* ask NDIS to bind to all again */
+#define IOCTL_PROT_REFUSE PROT_IOCTL(11)	/* ULONG: whether PROT_NDIS6 wants no more adapters */
 
 /* the protocols that the driver has */
 #define PROT_NDIS6 0
@@ -78,9 +79,12 @@ struct mode_request {
 };
 
 struct driver_state {
+	ULONG refused;			/* adapters that the driver didn't want */
 	ULONG binds[PROTOCOLS], unbinds[PROTOCOLS], opens[PROTOCOLS];
 	ULONG reinit, reinit_count, reinit_early;	/* the routine that is called after DriverEntry */
 	ULONG pauses, restarts, binds_complete, power_events, other_events;
+	ULONG reconfigured, reconfig_index, reconfig_size;	/* index 0: for all adapters */
+	UCHAR reconfig_data[16];				/* if it starts with 0xff the answer is an error */
 	ULONG connects[PROTOCOLS], disconnects[PROTOCOLS], status_complete;
 	ULONG last_connect_state;
 	ULONGLONG last_speed;

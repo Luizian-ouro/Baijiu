@@ -1851,6 +1851,85 @@ static void load_twice(void *buf)
 	RtlCopyMemory(buf, &load, sizeof(load));
 }
 
+static DEVICE_OBJECT *secure_device;
+static UNICODE_STRING secure_name = RTL_CONSTANT_STRING(L"\\Device\\LswSecure");
+static UNICODE_STRING secure_link = RTL_CONSTANT_STRING(L"\\DosDevices\\LswSecure");
+
+static void forget_secure_device(void)
+{
+	if (!secure_device)
+		return;
+	IoDeleteSymbolicLink(&secure_link);
+	IoDeleteDevice(secure_device);
+	secure_device = NULL;
+}
+
+/* drivers for Windows have IoCreateDeviceSecure in them, and that does this */
+static NTSTATUS secure_later(const struct secure *secure)
+{
+	NTSTATUS status;
+	HANDLE handle;
+	char buffer[200];
+	SECURITY_DESCRIPTOR sd;
+	ACL *acl = (ACL *)buffer;
+
+	RtlCreateSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+	RtlCreateAcl(acl, sizeof(buffer), ACL_REVISION);
+	RtlAddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, SeExports->SeLocalSystemSid);
+	RtlSetDaclSecurityDescriptor(&sd, TRUE, acl, FALSE);
+	status = ObOpenObjectByPointer(secure_device, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC, NULL, KernelMode, &handle);
+	if (status)
+		return status;
+	status = ZwSetSecurityObject(handle, DACL_SECURITY_INFORMATION, &sd);
+	ZwClose(handle);
+	return status;
+}
+
+static NTSTATUS open_secure(ULONG attributes)
+{
+	OBJECT_ATTRIBUTES attr;
+	IO_STATUS_BLOCK io;
+	NTSTATUS status;
+	HANDLE handle;
+
+	InitializeObjectAttributes(&attr, &secure_name, OBJ_KERNEL_HANDLE | attributes, NULL, NULL);
+	status = ZwOpenFile(&handle, GENERIC_READ | SYNCHRONIZE, &attr, &io, 0, FILE_SYNCHRONOUS_IO_NONALERT);
+	if (!status)
+		ZwClose(handle);
+	return status;
+}
+
+static void make_secure_device(DRIVER_OBJECT *driver, struct secure *secure)
+{
+	FN(NTSTATUS, IoCreateDeviceSecure, (DRIVER_OBJECT *, ULONG, UNICODE_STRING *, DEVICE_TYPE, ULONG, BOOLEAN,
+					    UNICODE_STRING *, const GUID *, DEVICE_OBJECT **));
+	UNICODE_STRING sddl;
+
+	forget_secure_device();
+	if (secure->how == SECURE_NONE)
+		return;
+	RtlInitUnicodeString(&sddl, secure->sddl);
+	if (secure->how == SECURE_LATER)
+		secure->create = IoCreateDevice(driver, 0, &secure_name, FILE_DEVICE_UNKNOWN, secure->characteristics,
+						FALSE, &secure_device);
+	else if (pIoCreateDeviceSecure)
+		secure->create = pIoCreateDeviceSecure(driver, 0, secure->how == SECURE_UNNAMED ? NULL : &secure_name,
+						       FILE_DEVICE_UNKNOWN, secure->characteristics, FALSE, &sddl,
+						       secure->use_class ? &secure->class : NULL, &secure_device);
+	else
+		secure->create = STATUS_NOT_IMPLEMENTED;
+	if (secure->create)
+		return;
+	secure->type = secure_device->DeviceType;
+	secure->exclusive = !!(secure_device->Flags & DO_EXCLUSIVE);
+	if (secure->how == SECURE_LATER)
+		secure->create = secure_later(secure);
+	IoCreateSymbolicLink(&secure_link, &secure_name);
+	secure_device->Flags &= ~DO_DEVICE_INITIALIZING;
+	secure->open = open_secure(0);
+	secure->forced_open = open_secure(OBJ_FORCE_ACCESS_CHECK);
+}
+
 static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 {
 	IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
@@ -2034,6 +2113,13 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 		status = STATUS_SUCCESS;
 		break;
 	}
+	case IOCTL_SECURE:
+		if (in < sizeof(struct secure) || out < sizeof(struct secure))
+			break;
+		make_secure_device(dev->DriverObject, buf);
+		size = sizeof(struct secure);
+		status = STATUS_SUCCESS;
+		break;
 	case IOCTL_READ_KEY:
 		if (in < sizeof(struct key) || out < sizeof(struct key))
 			break;
@@ -2137,6 +2223,7 @@ static void NTAPI unload(DRIVER_OBJECT *driver)
 	protect(0);
 	watch(FALSE);
 	forget_detected();
+	forget_secure_device();
 	IoDeleteSymbolicLink(&link_name);
 	IoDeleteDevice(device);
 	ZwClose(named_handle);

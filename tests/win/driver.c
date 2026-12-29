@@ -313,6 +313,194 @@ static void test_permissions(void)
 	LocalFree(all);
 }
 
+/* open the second device, or something in it; returns the error */
+static DWORD open_secure(const char *name, DWORD access)
+{
+	HANDLE file = CreateFileA(name, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+
+	if (file == INVALID_HANDLE_VALUE)
+		return GetLastError();
+	CloseHandle(file);
+	return 0;
+}
+
+static const char secure_name[] = "\\\\.\\LswSecure", secure_below[] = "\\\\.\\LswSecure\\some\\name";
+
+static struct secure *make_secure(ULONG how, const WCHAR *sddl, ULONG characteristics, const GUID *class)
+{
+	static struct secure secure;
+
+	memset(&secure, 0, sizeof(secure));
+	secure.how = how;
+	secure.characteristics = characteristics;
+	wcscpy(secure.sddl, sddl);
+	if (class) {
+		secure.use_class = TRUE;
+		secure.class = *class;
+	}
+	CHECK(ioctl(IOCTL_SECURE, &secure, sizeof(secure), &secure, sizeof(secure), NULL));
+	return &secure;
+}
+
+static SERVICE_STATUS service_status = { SERVICE_WIN32_OWN_PROCESS };
+static SERVICE_STATUS_HANDLE service_handle;
+
+static DWORD WINAPI service_control(DWORD control, DWORD type, void *data, void *context)
+{
+	return NO_ERROR;
+}
+
+static void WINAPI service_main(DWORD argc, char **argv)
+{
+	service_handle = RegisterServiceCtrlHandlerExA("lswtest2", service_control, NULL);
+	service_status.dwCurrentState = SERVICE_STOPPED;
+	service_status.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR;
+	/* 1 more than the error */
+	service_status.dwServiceSpecificExitCode = open_secure(secure_name, GENERIC_READ | GENERIC_WRITE) + 1;
+	SetServiceStatus(service_handle, &service_status);
+}
+
+/* what a service gets when it opens the device */
+static DWORD open_in_service(void)
+{
+	SC_HANDLE manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), service;
+	SERVICE_STATUS status = { 0 };
+	char cmd[MAX_PATH + 20];
+	int i;
+
+	snprintf(cmd, sizeof(cmd), "\"%s\" --service", self);
+	service = CreateServiceA(manager, "lswtest2", "lswtest2", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+				 SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+	CHECK(service != NULL);
+	CHECK(StartServiceA(service, 0, NULL));
+	for (i = 0; i < 100; i++) {
+		if (!QueryServiceStatus(service, &status) || status.dwCurrentState == SERVICE_STOPPED)
+			break;
+		Sleep(100);
+	}
+	CHECK(status.dwCurrentState == SERVICE_STOPPED && status.dwWin32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR);
+	DeleteService(service);
+	CloseServiceHandle(service);
+	CloseServiceHandle(manager);
+	return status.dwServiceSpecificExitCode - 1;
+}
+
+static void check_dacl(const char *expected)
+{
+	PSECURITY_DESCRIPTOR sd = NULL;
+	char buffer[500], *str = NULL;
+	DWORD size;
+
+	if (GetFileSecurityA(secure_name, DACL_SECURITY_INFORMATION, buffer, sizeof(buffer), &size))
+		sd = buffer;
+	CHECK(sd != NULL);
+	if (!sd)
+		return;
+	CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &str, NULL));
+	CHECK(str && !strcmp(str, expected), "%s, expected %s", str, expected);
+	LocalFree(str);
+}
+
+/* {1c0f3c7a-3d0e-4d5c-8f0b-6a5e2d1b9c44}, no other class has it */
+static const GUID test_class = { 0x1c0f3c7a, 0x3d0e, 0x4d5c, { 0x8f, 0x0b, 0x6a, 0x5e, 0x2d, 0x1b, 0x9c, 0x44 } };
+#define TEST_CLASS "System\\CurrentControlSet\\Control\\Class\\{1c0f3c7a-3d0e-4d5c-8f0b-6a5e2d1b9c44}"
+
+static void test_device_security(void)
+{
+	static const DWORD both = GENERIC_READ | GENERIC_WRITE;
+	const ULONG access_denied = 0xc0000022;
+	SECURITY_DESCRIPTOR *sd = NULL;
+	struct secure *secure;
+	DWORD value, size;
+	LSTATUS ret;
+	HKEY key;
+
+	secure = make_secure(SECURE_CREATE, L"D:P(A;;GA;;;WD)", 0, NULL);
+	CHECK(!secure->create && !secure->open && !secure->forced_open, "%#lx %#lx %#lx", secure->create, secure->open,
+	      secure->forced_open);
+	CHECK(secure->type == FILE_DEVICE_UNKNOWN && !secure->exclusive, "%#lx %lu", secure->type, secure->exclusive);
+	CHECK(!open_secure(secure_name, both));
+	CHECK(!open_secure(secure_below, both));
+
+	/* SDDL_DEVOBJ_KERNEL_ONLY: no program can open it, but drivers can */
+	secure = make_secure(SECURE_CREATE, L"D:P", 0, NULL);
+	CHECK(!secure->create && !secure->open, "%#lx %#lx", secure->create, secure->open);
+	CHECK(secure->forced_open == access_denied, "%#lx", secure->forced_open);
+	CHECK(open_secure(secure_name, both) == ERROR_ACCESS_DENIED);
+	CHECK(open_secure(secure_name, 0) == ERROR_ACCESS_DENIED);
+	CHECK(open_in_service() == ERROR_ACCESS_DENIED);
+	/* what is in the device is up to the driver, except if it doesn't want to be asked */
+	CHECK(!open_secure(secure_below, both));
+	secure = make_secure(SECURE_CREATE, L"D:P", 0x100 /* FILE_DEVICE_SECURE_OPEN */, NULL);
+	CHECK(!secure->create, "%#lx", secure->create);
+	CHECK(open_secure(secure_name, both) == ERROR_ACCESS_DENIED);
+	CHECK(open_secure(secure_below, both) == ERROR_ACCESS_DENIED);
+
+	/* SDDL_DEVOBJ_SYS_ALL: only services */
+	secure = make_secure(SECURE_CREATE, L"D:P(A;;GA;;;SY)", 0x100, NULL);
+	CHECK(!secure->create && !secure->open, "%#lx %#lx", secure->create, secure->open);
+	CHECK(open_secure(secure_name, both) == ERROR_ACCESS_DENIED);
+	CHECK(!open_in_service());
+	/* the same as the library of the WDK does it */
+	secure = make_secure(SECURE_LATER, L"", 0x100, NULL);
+	CHECK(!secure->create && !secure->open, "%#lx %#lx", secure->create, secure->open);
+	CHECK(open_secure(secure_name, both) == ERROR_ACCESS_DENIED);
+	CHECK(open_secure(secure_below, both) == ERROR_ACCESS_DENIED);
+	CHECK(!open_in_service());
+
+	/* SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_R_RES_R */
+	secure = make_secure(SECURE_CREATE, L"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GR;;;WD)(A;;GR;;;RC)", 0x100, NULL);
+	CHECK(!secure->create, "%#lx", secure->create);
+	CHECK(!open_secure(secure_name, both));
+	check_dacl("D:P(A;;FA;;;SY)(A;;0x1201bf;;;BA)(A;;FR;;;WD)(A;;FR;;;RC)");
+	secure = make_secure(SECURE_CREATE, L"D:P(A;;GR;;;WD)(A;;WD;;;BA)", 0x100, NULL);
+	CHECK(!secure->create, "%#lx", secure->create);
+	CHECK(!open_secure(secure_name, GENERIC_READ));
+	CHECK(!open_secure(secure_name, MAXIMUM_ALLOWED));
+	CHECK(open_secure(secure_name, GENERIC_WRITE) == ERROR_ACCESS_DENIED);
+	CHECK(open_secure(secure_below, both) == ERROR_ACCESS_DENIED);
+
+	/* a program changes it, for example a service that lets others in */
+	CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(A;;GRGW;;;WD)", SDDL_REVISION_1, (void **)&sd, NULL));
+	CHECK(SetFileSecurityA(secure_name, DACL_SECURITY_INFORMATION, sd));
+	LocalFree(sd);
+	CHECK(!open_secure(secure_name, both));
+	CHECK(!open_secure(secure_below, both));
+	check_dacl("D:P(A;;0x12019f;;;WD)");
+
+	/* mistakes */
+	secure = make_secure(SECURE_CREATE, L"nonsense", 0, NULL);
+	CHECK(secure->create >= 0xc0000000, "%#lx", secure->create);
+	CHECK(open_secure(secure_name, 0) == ERROR_FILE_NOT_FOUND);
+	secure = make_secure(SECURE_UNNAMED, L"D:P", 0, NULL);
+	CHECK(secure->create == 0xc000000d, "%#lx", secure->create);
+
+	/* the administrator has the last word */
+	secure = make_secure(SECURE_CREATE, L"D:P", 0, &test_class);
+	CHECK(!secure->create, "%#lx", secure->create);
+	CHECK(open_secure(secure_name, both) == ERROR_ACCESS_DENIED);
+	ret = RegCreateKeyExA(HKEY_LOCAL_MACHINE, TEST_CLASS "\\Properties", 0, NULL, 0, KEY_WRITE | KEY_WOW64_64KEY, NULL,
+			      &key, NULL);
+	CHECK(!ret, "%ld", ret);
+	CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(A;;GA;;;WD)", SDDL_REVISION_1, (void **)&sd, &size));
+	CHECK(!RegSetValueExA(key, "Security", 0, REG_BINARY, (BYTE *)sd, size));
+	LocalFree(sd);
+	value = FILE_DEVICE_SMARTCARD;
+	CHECK(!RegSetValueExA(key, "DeviceType", 0, REG_DWORD, (BYTE *)&value, sizeof(value)));
+	value = TRUE;
+	CHECK(!RegSetValueExA(key, "Exclusive", 0, REG_DWORD, (BYTE *)&value, sizeof(value)));
+	RegCloseKey(key);
+	secure = make_secure(SECURE_CREATE, L"D:P", 0, &test_class);
+	CHECK(!secure->create && secure->type == FILE_DEVICE_SMARTCARD && secure->exclusive, "%#lx %#lx %lu",
+	      secure->create, secure->type, secure->exclusive);
+	CHECK(!open_secure(secure_name, both));
+	RegDeleteKeyExA(HKEY_LOCAL_MACHINE, TEST_CLASS "\\Properties", KEY_WOW64_64KEY, 0);
+	RegDeleteKeyExA(HKEY_LOCAL_MACHINE, TEST_CLASS, KEY_WOW64_64KEY, 0);
+
+	make_secure(SECURE_NONE, L"", 0, NULL);
+	CHECK(open_secure(secure_name, 0) == ERROR_FILE_NOT_FOUND);
+}
+
 static HANDLE spawn(const char *args, HANDLE out, PROCESS_INFORMATION *pi)
 {
 	STARTUPINFOA si = { sizeof(si) };
@@ -1104,6 +1292,12 @@ int main(int argc, char **argv)
 		return child_memory();
 	if (argc > 2 && !strcmp(argv[1], "--exit"))
 		return atoi(argv[2]);
+	if (argc > 1 && !strcmp(argv[1], "--service")) {
+		static char name[] = "lswtest2";
+		SERVICE_TABLE_ENTRYA table[] = { { name, service_main }, { NULL, NULL } };
+
+		return !StartServiceCtrlDispatcherA(table);
+	}
 	if (argc > 1 && !strcmp(argv[1], "--sleep")) {
 		Sleep(60000);
 		return 0;
@@ -1123,6 +1317,7 @@ int main(int argc, char **argv)
 		RUN(test_read_write);
 		RUN(test_waiting);
 		RUN(test_permissions);
+		RUN(test_device_security);
 		RUN(test_other_process);
 		RUN(test_notifications);
 		RUN(test_protection);
