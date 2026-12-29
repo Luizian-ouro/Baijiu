@@ -66,7 +66,9 @@ packets can be removed at once, and a port can be waited on like any object.
 place of a thread and queue a packet to a port when it is signaled. Programs written in Go use them for
 their timers, WinUI 3 for its event loop. In `lsw.ko` such a packet stands in the queue of the object
 like a thread would, and whoever signals the object passes it on to the port once all locks are
-dropped. Without the module, a thread of the program's own thread pool does the waiting.
+dropped. Such a packet never gets a slot in the shared area, and neither do the ports and the periodic
+timers: they stay in the kernel's own memory, where programs can only reach them through the device.
+Without the module, a thread of the program's own thread pool does the waiting.
 
 **Waitable timers** (`CreateWaitableTimer()`) are events with a timer of the kernel attached to them. Frame
 limiters, audio engines and event loops set, cancel and query them all the time, which takes a system call
@@ -98,12 +100,15 @@ are ready they take turns, so neither can starve the other.
 When a thread has made its request, there is nothing for it to do until the reply arrives. So the module
 wakes the server on the same processor, if no other thread is waiting for that one, and likewise on the
 way back: the two then run one after the other with warm caches, and no sleeping processor has to be
-woken. `SignalObjectAndWait()` does the same. Waking the other processor is most of what a
+woken. `SignalObjectAndWait()` does the same. From Linux 7.5 the handoff to the same processor is
+compiled out (`kernel/lsw_sync.c:132-136`): the module wakes the thread with no flag, and the
+scheduler decides where it runs. Waking the other processor is most of what a
 request costs; [BENCHMARKS.md](BENCHMARKS.md) has numbers, and says what has not been measured yet.
 
-The pipes still exist. A thread uses them until it has its channel and for requests of more than 64 KB,
-and their end is how the server learns that a thread is gone. `LSW_PIPES=1` in the environment of
-`wineserver` turns the channels off, for comparison.
+The pipes still exist. A thread uses them until it has its channel and for requests of more than 65472
+bytes of data, which is all that a request or a reply can hold: `LSW_CALL_MAX_SIZE` is 64 KiB and its
+64-byte header is part of that. Their end is how the server learns that a thread is gone.
+`LSW_PIPES=1` in the environment of `wineserver` turns the channels off, for comparison.
 
 If the server itself is gone, because it crashed or was killed, no program can go on without it. A thread
 notices that with its next request, but those that wait for an object don't make any. So each thread that
@@ -136,13 +141,15 @@ missing and Wine uses seccomp.
 
 ## Wine (`patches/wine`)
 
-The patches are small and apply to the Proton branch named in
-`scripts/versions.sh`. `wineserver` opens `/dev/lsw` and still creates all objects,
+The 772 patch files apply to the Proton branch named in `scripts/versions.sh` and are 36 MB in all.
+Most of them are small; 12 MB is the twenty patches that take the fixes of Wine 12.0-rc3, and two carry
+the design: 0001, with which `ntdll` keeps synchronization objects in `/dev/lsw`, and 0221, through
+which the server takes its requests. `wineserver` opens `/dev/lsw` and still creates all objects,
 checks access rights and handles names. `ntdll` caches the file descriptor and
-slot of each handle and works directly on them; its requests to the server go through a channel of the
-module. Without the module (or with
-`LSW_DISABLE=1`), everything goes back to what Proton does: ntsync, then fsync,
-then the server.
+slot of each handle and works directly on them. `LSW_DISABLE` turns off only the in-process
+initialization of that synchronization and `LSW_PIPES` only the channel to the server; every other
+patch applies unconditionally. Without the module, `ntdll` goes back to what Proton does: ntsync, then
+fsync, then the server.
 
 `include/uapi/lsw.h` is the interface, and `lib/lsw_fast.h` holds the lock-free
 operations. Wine has a copy of both; `scripts/export-patches.sh` checks that
@@ -354,8 +361,10 @@ them. LSW adds:
   asks the drivers that want to know and holds up the thread in question, so that they
   can refuse a process, or take rights away from a handle, before anybody uses it.
 * **No access checks.** The rights of a handle and the security of an object don't matter to a
-  driver, unless it asks for the check with `OBJ_FORCE_ACCESS_CHECK`. This gives a driver nothing
-  that the user couldn't have: the files and processes of others are out of reach for all of Wine.
+  driver, unless it asks for the check with `OBJ_FORCE_ACCESS_CHECK`. A driver host runs with the
+  SYSTEM token and bypasses the security descriptors of devices, so what it has is containment by
+  fault isolation, not a trust boundary: a driver can do what the user can do, and a bug in one ends
+  only the host process that it was loaded into.
 * **Shared memory.** Large buffers that a driver locks and maps are in both processes at the same time;
   see [Network drivers](#network-drivers-ndissys).
 * **A list of the drivers** in `NtQuerySystemInformation(SystemModuleInformation)` and

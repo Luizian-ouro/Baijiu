@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #include "capture.h"
+#include "lsw.h"
 
 #define HOST_FD		3
 #define FIRST_QUEUE	0x4c00
@@ -745,11 +746,29 @@ static int redirect(unsigned int index, unsigned int target)
 	return ret;
 }
 
+/* A driver names interfaces by number; only the ones that we made are its business. */
+static int is_lsw(unsigned int index)
+{
+	char name[IF_NAMESIZE] = "";
+
+	if (!index)		/* which means the first one, that we make */
+		return 1;
+	if (if_indextoname(index, name) && !strncmp(name, PREFIX, strlen(PREFIX)))
+		return 1;
+	if (!name[0])
+		snprintf(name, sizeof(name), "%u", index);
+	fprintf(stderr, "lsw-net: refusing to inject into %s\n", name);
+	return 0;
+}
+
 static struct tun *open_tun(unsigned int target)
 {
 	struct ifreq ifr = { .ifr_name = "lswcap%d" };
 	struct tun *tun = &tuns[nb_tuns];
 	int fd, sock;
+
+	if (!is_lsw(target))
+		return NULL;
 
 	fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (fd == -1)
@@ -851,7 +870,12 @@ static int is_fragment(const uint8_t *data)
 
 static void receive_packet(int hook, unsigned int index, const uint8_t *data, unsigned int size)
 {
-	struct tun *tun = get_tun(hook == CAPTURE_IN && !is_fragment(data) ? index : 0);
+	unsigned int target = hook == CAPTURE_IN && !is_fragment(data) ? index : 0;
+	struct tun *tun;
+
+	if (!is_lsw(target))
+		return;
+	tun = get_tun(target);
 
 	if (!tun)
 		return;
@@ -866,7 +890,8 @@ static void inject(int hook, unsigned int in_index, unsigned int out_index, cons
 	struct packet_key key;
 	struct entry *entry;
 
-	if (hook >= CAPTURE_HOOKS || !get_key(&key, data, size))
+	if (hook >= CAPTURE_HOOKS || !is_lsw(in_index) || !is_lsw(out_index) ||
+	    !get_key(&key, data, size))
 		return;
 	entry = find_held(hook, &key);
 	if (entry && size <= 0xffff - NLA_HDRLEN) {
@@ -874,10 +899,6 @@ static void inject(int hook, unsigned int in_index, unsigned int out_index, cons
 		send_verdict(entry->id, NF_ACCEPT, data, size);
 	} else if (hook == CAPTURE_OUT) {
 		send_raw(data, size, out_index);
-	} else if (hook == CAPTURE_IN && in_index == LOOPBACK && raw_fd != -1) {
-		/* the only way to get there */
-		expect(data, size);
-		send_raw(data, size, LOOPBACK);
 	} else {
 		receive_packet(hook, in_index, data, size);
 	}

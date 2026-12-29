@@ -207,6 +207,10 @@ parameter of the module:
 | `sensors` | read the processor's clock and temperature registers and identify PCI devices |
 | `full` | use I/O ports, processor registers, PCI configuration space and device memory |
 
+These are mostly permissions to read: writing the configuration space of a PCI device other than the
+host bridge, or a port or memory that a device which may write to RAM owns, is refused with "operation
+not permitted" (`kernel/lsw_hw.c:194-199`).
+
 ```sh
 echo 'options lsw hw=sensors' | sudo tee /etc/modprobe.d/lsw.conf
 # only root can open the device, unless you say otherwise; this is for a group "lsw-hw"
@@ -218,7 +222,9 @@ It takes effect when you start the machine again; `lsw status` shows whether it 
 
 Another parameter, `max_user_mb=`, limits how much memory of the kernel one user can occupy through
 `/dev/lsw`, for example with messages that no program collects. The default is an eighth of
-the RAM. Programs get the error "not enough memory" then.
+the RAM. Programs get the error "not enough memory" then. The limit covers the pages of the shared
+areas, the ports, the channels and the buffers of requests and replies. It does not count objects, wait
+packets, timers, servers, or the one instance that each open of the device has.
 
 **Treat `full` like root access.** Whoever may open `/dev/lsw-hw` then, and any Windows
 program they run, can break the machine for good, for example by overwriting its firmware,

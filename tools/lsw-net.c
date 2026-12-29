@@ -65,10 +65,10 @@
 #include <unistd.h>
 
 #include "lsw-net.h"
+#include "lsw.h"
 
 #define TUN_FD	3
 #define RTPROT_BYPASS 76	/* nobody else's number, so that only our own routes are removed */
-#define PREFIX	"lsw"
 #define ALIAS_SIZE 256	/* IFALIASZ, which is not where <net/if.h> is used */
 
 struct request {

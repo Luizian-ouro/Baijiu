@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build lsw.ko for one or more installed kernels without touching the source
-# tree.  Usage: build-module.sh [kernel-release | /path/to/kernel/build]...
+# tree.  Usage: [CC=clang] build-module.sh [kernel-release | /path/to/kernel/build]...
+# LLVM=1 (or CC, LD, AR) has to be what the kernel itself was built with.
 set -e
 top=$(cd "$(dirname "$0")/.." && pwd)
 [ $# -gt 0 ] || set -- "$(uname -r)"
@@ -12,6 +13,7 @@ for k; do
 	out=$top/build/module/$k
 	mkdir -p "$out"
 	cp -ru "$top/kernel" "$top/include" "$out/"
-	make -C "$kdir" M="$out/kernel" ${W:+W=$W} ${C:+C=$C} modules
+	make -C "$kdir" M="$out/kernel" ${LLVM:+LLVM=$LLVM} ${CC:+CC=$CC} ${LD:+LD=$LD} \
+		${AR:+AR=$AR} ${W:+W=$W} ${C:+C=$C} modules
 	echo "$out/kernel/lsw.ko"
 done

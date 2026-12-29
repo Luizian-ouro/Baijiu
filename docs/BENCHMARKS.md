@@ -8,7 +8,9 @@ cost what they cost on hardware, relative to each other. Read them as "this path
 shorter", not as a factor to expect. Nobody has measured a game, or anything on real
 hardware, yet.
 
-Microseconds per operation, the mean of two runs; the two values were up to 60% apart.
+Microseconds per operation, the mean of two runs; the two values were up to 60% apart. The
+`wineserver` column comes from a separate run on Linux 7.4, where the module still wakes the other
+thread on its own processor; from 7.5 that handoff is compiled out, so expect the numbers to move.
 
 | | LSW | ntsync | fsync | wineserver |
 |---|---:|---:|---:|---:|

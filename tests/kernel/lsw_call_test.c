@@ -3,6 +3,7 @@
  * Tests for calls to a server process (LSW_IOC_CALL and LSW_IOC_SERVER_*).
  */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -63,6 +64,7 @@ struct server {
 	int epoll;
 	pthread_t thread;
 	volatile long requests, polls, nothing, errors;
+	volatile long denied;	/* replies that the user's limit of memory refused */
 	volatile int release;	/* ends OP_WAIT */
 };
 
@@ -89,6 +91,12 @@ static void *serve(void *arg)
 		struct epoll_event event;
 
 		if (ioctl(srv->fd, LSW_IOC_SERVER_SERVE, &args)) {
+			if (errno == ENOMEM) {
+				/* too big for the user's share of memory: send it without the data */
+				srv->denied++;
+				args.reply_size = 0;
+				continue;
+			}
 			srv->errors++;
 			break;
 		}
@@ -324,6 +332,83 @@ TEST_F(call, arguments)
 	close(fds[0]);
 	close(fds[1]);
 	close(other.fd);
+}
+
+/*
+ * A reply is the user's memory as well, so max_user_mb limits it too: once the
+ * replies that a server has made fill the limit, no bigger buffer is made.  A
+ * reply holds at most DATA_MAX bytes, so that many fill the megabyte quickly.
+ */
+TEST_F(call, charge)
+{
+	static const char path[] = "/sys/module/lsw/parameters/max_user_mb";
+	uint8_t *data = malloc(65536), *reply = malloc(65536);
+	int param, fds[24], n = 0, i, ret = 0;
+	char old[32] = "";
+
+	param = open(path, O_RDWR);
+	ASSERT_LE(0, param);
+	ASSERT_LT(0, pread(param, old, sizeof(old) - 1, 0));
+	ASSERT_LT(0, pwrite(param, "1", 1, 0));
+
+	for (i = 0; i < (int)(sizeof(fds) / sizeof(*fds)); i++) {
+		fds[i] = new_channel(self->fd, i + 2);
+		if (fds[i] < 0) {
+			EXPECT_LE(0, fds[i]);
+			break;
+		}
+		n = i + 1;
+	}
+	/* each reply needs a buffer of its own, and there are more of them than fit */
+	for (i = 0; i < n; i++) {
+		struct message msg = { .op = OP_SUM, .want = DATA_MAX, .client = i + 2 };
+
+		memset(reply, 0xee, DATA_MAX);
+		ret = call(fds[i], &msg, data, 8, reply, DATA_MAX);
+		EXPECT_EQ(0, ret);
+		if (self->srv.denied)
+			break;
+	}
+	/* it is refused when the replies have filled the limit, and not before */
+	EXPECT_EQ(1, self->srv.denied);
+	EXPECT_LE(14, i);
+	EXPECT_LT(i, (int)(sizeof(fds) / sizeof(*fds)));
+	EXPECT_LE((uint64_t)(i + 1) * 65536, (1u << 20) + 65536);
+	/* the header arrives all the same, and the channel that asked for it goes on */
+	EXPECT_EQ(0xee, reply[0]);
+	if (i < n) {
+		struct message msg = { .op = OP_ECHO, .client = i + 2 };
+		uint8_t echo[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, back[8];
+
+		EXPECT_EQ(0, call(fds[i], &msg, echo, 8, back, 8));
+		EXPECT_EQ(0, memcmp(back, echo, sizeof(echo)));
+	}
+	/* a whole one is refused as well, and the channel of the request is not broken */
+	{
+		struct message msg = { .op = OP_SUM, .want = DATA_MAX, .client = 1 };
+
+		EXPECT_EQ(0, call(self->fd, &msg, data, 8, reply, DATA_MAX));
+		EXPECT_EQ(2, self->srv.denied);
+	}
+	/* with the limit back, the same reply goes through */
+	EXPECT_LT(0, pwrite(param, old, strlen(old), 0));
+	memset(reply, 0xee, DATA_MAX);
+	{
+		struct message msg = { .op = OP_SUM, .want = DATA_MAX, .client = 1 };
+		uint32_t k;
+
+		EXPECT_EQ(0, call(self->fd, &msg, data, 8, reply, DATA_MAX));
+		for (k = 0; k < DATA_MAX; k++)
+			if (reply[k] != pattern(msg.value, k))
+				break;
+		EXPECT_EQ(DATA_MAX, k);
+	}
+	EXPECT_EQ(2, self->srv.denied);
+	for (i = 0; i < n; i++)
+		close(fds[i]);
+	close(param);
+	free(data);
+	free(reply);
 }
 
 TEST_F(call, timeout)
@@ -691,6 +776,58 @@ TEST_F(call, epoll_turns)
 	sleep_ms(100);
 	EXPECT_EQ(polls, self->srv.polls);
 	close(efd);
+}
+
+/*
+ * What the server waits on is the epoll file's own queue, not those of the
+ * files that it watches: those can go away long before the server does, and
+ * closing the server then must not touch freed memory.  The runner fails on
+ * BUG, WARNING and Oops lines in dmesg; this makes sure there is nothing to
+ * report in the first place.
+ */
+TEST(poll_lifetime)
+{
+	struct lsw_dev dev;
+	struct lsw_serve_args args = {
+		.request_max = LSW_CALL_MAX_SIZE, .timeout = 0,
+	};
+	int pipes[2][2], epoll, srv, other, i;
+	char c;
+
+	ASSERT_EQ(0, lsw_open_dev(&dev, "/dev/lsw"));
+	epoll = epoll_create1(EPOLL_CLOEXEC);
+	ASSERT_LE(0, epoll);
+	for (i = 0; i < 2; i++) {
+		struct epoll_event event = { .events = EPOLLIN, .data.u32 = i };
+
+		ASSERT_EQ(0, pipe(pipes[i]));
+		ASSERT_EQ(0, epoll_ctl(epoll, EPOLL_CTL_ADD, pipes[i][0], &event));
+	}
+	srv = ioctl(dev.fd, LSW_IOC_CREATE_SERVER);
+	ASSERT_LE(0, srv);
+	ASSERT_EQ(0, ioctl(srv, LSW_IOC_SERVER_POLL, (unsigned long)epoll));
+	/* a file that is ready is noticed, so the entry is where it should be */
+	ASSERT_EQ(1, write(pipes[0][1], "x", 1));
+	ASSERT_EQ(0, ioctl(srv, LSW_IOC_SERVER_SERVE, &args));
+	EXPECT_EQ(LSW_SERVE_POLL, args.event);
+	ASSERT_EQ(1, read(pipes[0][0], &c, 1));
+
+	/* the watched files go away first, and the server keeps its reference to the epoll only */
+	for (i = 0; i < 2; i++) {
+		ASSERT_EQ(0, epoll_ctl(epoll, EPOLL_CTL_DEL, pipes[i][0], NULL));
+		close(pipes[i][0]);
+		close(pipes[i][1]);
+	}
+	close(srv);
+	/* and the epoll file and the device are still usable afterwards */
+	other = ioctl(dev.fd, LSW_IOC_CREATE_SERVER);
+	ASSERT_LE(0, other);
+	ASSERT_EQ(0, ioctl(other, LSW_IOC_SERVER_POLL, (unsigned long)epoll));
+	ASSERT_EQ(0, ioctl(other, LSW_IOC_SERVER_SERVE, &args));
+	EXPECT_EQ(LSW_SERVE_NOTHING, args.event);
+	close(other);
+	close(epoll);
+	lsw_close_dev(&dev);
 }
 
 TEST_F_TIMEOUT(call, stress, 300)

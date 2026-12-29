@@ -2,6 +2,9 @@
 #ifndef LSW_TOOL_H
 #define LSW_TOOL_H
 
+/* the network interfaces that belong to LSW are named so */
+#define PREFIX	"lsw"
+
 struct anticheat {
 	const char *name;
 	const char *variable;	/* tells Wine where the runtime is */

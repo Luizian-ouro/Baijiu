@@ -443,8 +443,8 @@ static int server_reply(struct lsw_server *srv, const struct lsw_serve_args *arg
 		return 0;
 	if (args->reply_size > LSW_CALL_MAX_SIZE - LSW_CALL_HEADER)
 		return -EMSGSIZE;
-	/* not the server's fault if the user has too much */
-	ret = reserve_buffer(ch, LSW_CALL_HEADER + args->reply_size, true);
+	/* the reply is the user's memory too, so max_user_mb covers it */
+	ret = reserve_buffer(ch, LSW_CALL_HEADER + args->reply_size, false);
 	if (ret)
 		return ret;
 	if (copy_from_user(ch->buffer, u64_to_user_ptr(args->reply), LSW_CALL_HEADER) ||

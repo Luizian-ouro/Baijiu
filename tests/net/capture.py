@@ -16,6 +16,7 @@ ACCEPT, DROP, HOLD = range(3)
 HEADER = struct.Struct("=6I")
 libc = ctypes.CDLL(None, use_errno=True)
 PAIRS = [("10.213.0.1", "10.213.0.2")]
+NEAR = "lsw1"  # what a driver sees: an interface of ours, which is the only kind it may inject into
 if os.path.exists("/proc/sys/net/ipv6"):
     PAIRS.append(("fd00:213::1", "fd00:213::2"))
 failures = checks = 0
@@ -101,13 +102,13 @@ def setup():
 
     run(far)
     link_up("lo")
-    link_up("near")
+    link_up(NEAR)
     for address, _ in PAIRS:
-        add_address("near", address, 64 if ":" in address else 24)
+        add_address(NEAR, address, 64 if ":" in address else 24)
     return run
 
 
-def make_veth(there, near="near", far="far"):
+def make_veth(there, near=NEAR, far="far"):
     peer = bytes(16) + attr(3, far.encode() + b"\0") + attr(28, struct.pack("=I", there))  # IFLA_NET_NS_FD
     info = attr(1, b"veth\0") + attr(2, attr(1, peer))
     netlink(16, 0x600, bytes(16), [(3, near.encode() + b"\0"), (18, info)])
@@ -231,7 +232,7 @@ def receive(s, timeout=0.5):
 
 def test_accept(helper, run):
     """everything is seen once in each direction, and goes on"""
-    near = socket.if_nametoindex("near")
+    near = socket.if_nametoindex(NEAR)
     capture = Capture(helper, 0x3f, lambda c, p: ACCEPT)
     for here, there in PAIRS:
         capture.packets.clear()
@@ -285,26 +286,13 @@ def test_loopback(helper, run):
             a.sendto(b"dropped", b.getsockname()[:2])
             check(receive(b)[0] is None, "dropped at %d" % hook)
 
-        # one that comes from the driver isn't seen again
+        # the loopback interface isn't one of ours, so a driver can't put a packet there
         capture.func = lambda c, p: ACCEPT
         capture.packets.clear()
         port, to = a.getsockname()[1], b.getsockname()[1]
         capture.inject(IN, udp(address, address, port, to, b"injected"), 1)
-        check(receive(b)[0] == b"injected", "injected")
-        check(receive(b, 0.2)[0] is None, "injected twice")
+        check(receive(b, 0.5)[0] is None, "injected into \"lo\"")
         check(not capture.find(proto=17), "seen %d times" % len(capture.find(proto=17)))
-
-        # in place of another one
-        def change(c, p):
-            if p.hook != IN or p.proto != 17:
-                return ACCEPT
-            c.inject(IN, udp(address, address, p.sport, p.dport, p.payload.upper()), 1)
-            return DROP
-
-        capture.func = change
-        a.sendto(b"changed", b.getsockname()[:2])
-        check(receive(b)[0] == b"CHANGED", "changed")
-        check(receive(b, 0.2)[0] is None, "changed twice")
     capture.close()
 
 
@@ -436,8 +424,8 @@ def test_inject(helper, run):
             capture.inject(OUT, udp(here, there, 1234, bp, b"y" * 5000))
             check(receive(b)[0] == b"y" * 5000, "fragments")
         # one for the interface that a socket is bound to
-        near = socket.if_nametoindex("near")
-        a.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"near\0")
+        near = socket.if_nametoindex(NEAR)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, NEAR.encode() + b"\0")
         for i in range(20):
             capture.inject(IN, udp(there, here, 1234, ap, b"interface %d" % i), near)
             data, peer = receive(a, 0.5 if i else 10)  # the kernel may have to load modules
