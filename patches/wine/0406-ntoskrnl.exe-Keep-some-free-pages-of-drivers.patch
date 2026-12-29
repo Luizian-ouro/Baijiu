@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Tue, 29 Dec 2026 00:25:49 +0000
+Subject: [PATCH] ntoskrnl.exe: Keep some free pages of drivers.
+
+Memory of a page or more comes from a section, and each one needs several server
+calls. Drivers often want a buffer for a short time only.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntoskrnl.exe/memory.c   | 59 ++++++++++++++++++++++++++++++++----
+ dlls/ntoskrnl.exe/ntoskrnl.c |  2 +-
+ 2 files changed, 54 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/memory.c b/dlls/ntoskrnl.exe/memory.c
+index af053da6..f0a7e2eb 100644
+--- a/dlls/ntoskrnl.exe/memory.c
++++ b/dlls/ntoskrnl.exe/memory.c
+@@ -45,8 +45,13 @@ struct section_alloc
+     SIZE_T size;
+     HANDLE section;
+     BOOL   request;  /* stands for a buffer of the program that has made a request */
++    BOOL   special;  /* somebody else can have it, too, or it has another protection */
+ };
+ 
++/* Some that are free, because drivers often need a buffer for a short time only, and a section is expensive. */
++static struct section_alloc *cached_allocs[16];
++#define MAX_CACHED_SIZE 0x40000
++
+ static int compare_section_alloc( const void *key, const struct wine_rb_entry *entry )
+ {
+     const struct section_alloc *alloc = WINE_RB_ENTRY_VALUE( entry, const struct section_alloc, entry );
+@@ -148,6 +153,24 @@ void free_memory(void)
+     HeapDestroy( ntoskrnl_heap );
+ }
+ 
++static struct section_alloc *get_cached_alloc( SIZE_T size )
++{
++    struct section_alloc *alloc = NULL;
++    unsigned int i;
++
++    EnterCriticalSection( &memory_cs );
++    for (i = 0; i < ARRAY_SIZE(cached_allocs); i++)
++    {
++        if (!cached_allocs[i] || cached_allocs[i]->size != size) continue;
++        alloc = cached_allocs[i];
++        cached_allocs[i] = NULL;
++        wine_rb_put( &section_allocs, alloc->base, &alloc->entry );
++        break;
++    }
++    LeaveCriticalSection( &memory_cs );
++    return alloc;
++}
++
+ static void *alloc_section_memory( SIZE_T size )
+ {
+     struct section_alloc *alloc;
+@@ -156,8 +179,14 @@ static void *alloc_section_memory( SIZE_T size )
+     void *base = NULL;
+     NTSTATUS status;
+ 
++    size = (size + PAGE_SIZE - 1) & ~(SIZE_T)(PAGE_SIZE - 1);
++    if (size <= MAX_CACHED_SIZE && (alloc = get_cached_alloc( size )))
++    {
++        memset( alloc->base, 0, size );
++        return alloc->base;
++    }
+     if (!(alloc = HeapAlloc( ntoskrnl_heap, 0, sizeof(*alloc) ))) return NULL;
+-    max_size.QuadPart = size = (size + PAGE_SIZE - 1) & ~(SIZE_T)(PAGE_SIZE - 1);
++    max_size.QuadPart = size;
+     if (!(status = NtCreateSection( &alloc->section, SECTION_ALL_ACCESS, NULL, &max_size,
+                                     PAGE_EXECUTE_READWRITE, SEC_COMMIT, 0 )))
+     {
+@@ -174,6 +203,7 @@ static void *alloc_section_memory( SIZE_T size )
+     alloc->base = base;
+     alloc->size = size;
+     alloc->request = FALSE;
++    alloc->special = FALSE;
+     EnterCriticalSection( &memory_cs );
+     wine_rb_put( &section_allocs, alloc->base, &alloc->entry );
+     LeaveCriticalSection( &memory_cs );
+@@ -189,17 +219,29 @@ static struct section_alloc *find_section_alloc( const void *addr )
+ 
+ static BOOL free_section_memory( void *ptr )
+ {
+-    struct section_alloc *alloc;
++    static unsigned int next;
++    struct section_alloc *alloc, *old;
++    unsigned int i;
+ 
+     EnterCriticalSection( &memory_cs );
+-    if ((alloc = find_section_alloc( ptr )))
++    if (!(alloc = find_section_alloc( ptr )) || alloc->base != ptr)
++    {
++        LeaveCriticalSection( &memory_cs );
++        return FALSE;
++    }
++    wine_rb_remove( &section_allocs, &alloc->entry );
++    if (alloc->size <= MAX_CACHED_SIZE && !alloc->special)
+     {
+-        if (alloc->base == ptr) wine_rb_remove( &section_allocs, &alloc->entry );
+-        else alloc = NULL;
++        alloc->request = FALSE;
++        for (i = 0; i < ARRAY_SIZE(cached_allocs); i++) if (!cached_allocs[i]) break;
++        if (i == ARRAY_SIZE(cached_allocs)) i = next++ % ARRAY_SIZE(cached_allocs);
++        old = cached_allocs[i];
++        cached_allocs[i] = alloc;
++        alloc = old;
+     }
+     LeaveCriticalSection( &memory_cs );
+ 
+-    if (!alloc) return FALSE;
++    if (!alloc) return TRUE;
+     NtUnmapViewOfSection( GetCurrentProcess(), alloc->base );
+     NtClose( alloc->section );
+     HeapFree( ntoskrnl_heap, 0, alloc );
+@@ -1077,6 +1119,7 @@ static void *map_kernel_pages( MDL *mdl, void *base )
+         offset.QuadPart = (va - alloc->base) & ~0xffff;
+         delta = (va - alloc->base) - offset.QuadPart;
+         size = delta + mdl->ByteCount;
++        alloc->special = TRUE;
+         status = NtMapViewOfSection( alloc->section, handle, &base, 0, 0, &offset, &size, ViewUnmap, 0,
+                                      PAGE_READWRITE );
+         if (!status && (map = add_mapping( mdl, process ))) map->user = (char *)base + delta;
+@@ -1171,10 +1214,14 @@ NTSTATUS WINAPI MmProtectMdlSystemAddress( MDL *mdl, ULONG protect )
+ {
+     SIZE_T size = mdl->ByteCount;
+     void *base = mdl->MappedSystemVa;
++    struct section_alloc *alloc;
+     ULONG old;
+ 
+     TRACE( "(%p, %#lx)\n", mdl, protect );
+     if (!(mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL))) return STATUS_NOT_MAPPED_VIEW;
++    EnterCriticalSection( &memory_cs );
++    if ((alloc = find_section_alloc( base ))) alloc->special = TRUE;
++    LeaveCriticalSection( &memory_cs );
+     return NtProtectVirtualMemory( GetCurrentProcess(), &base, &size, protect, &old );
+ }
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 28c1bca3..7425b4c0 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -3915,7 +3915,7 @@ ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
+ {
+     ULONG cur_number = NtGetCurrentProcessorNumber();
+ 
+-    FIXME("%p semi-stub\n", process_number);
++    TRACE("%p\n", process_number);
+ 
+     if (process_number)
+     {
+-- 
+2.43.0
+

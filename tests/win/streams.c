@@ -649,6 +649,69 @@ static void test_bulk(void)
 	delete_filter(id2);
 }
 
+/* A callout that has decided about a part sees exactly the rest next, even if there is more by then. */
+static void test_rest(void)
+{
+	static const char text[] = "012345678901234567890123456789";
+	const struct record *record;
+	char expected[20 * 30 + 1] = "";
+	SOCKET client, server;
+	ULONG size, seen = 0;
+	UINT64 id, id2;
+	int i, merged = 0;
+
+	/* the first callout collects something, and the second one gets it bit by bit while it is busy */
+	set((struct settings){ .count = 3, .delay = 60, .gap = 5 });
+	id = add_filter_to(0, L_OTHER, 5, FWP_ACTION_CALLOUT_TERMINATING, A_LATER, server_port, -1);
+	id2 = add_filter_to(1, L_STREAM, 5, FWP_ACTION_CALLOUT_TERMINATING, A_SLOW_PIECES, server_port, -1);
+	forget_records();
+	if (!make_connection(&client, &server))
+		return;
+	for (i = 0; i < 20; i++) {
+		send_text(client, text);
+		strcat(expected, text);
+		Sleep(2);
+	}
+	shutdown(client, SD_SEND);
+	EXPECT_ALL(server, expected);
+	wait_record(L_STREAM, SEND_DISCONNECT, 0);
+	for (i = 0, size = 0; (record = find_record(L_STREAM, SEND, i))->filter; i++) {
+		if (size > 3) {
+			CHECK(record->size == size - 3, "%d: %lu after %lu", i, record->size, size);
+		} else if (record->size > 30) {
+			merged++;
+		}
+		size = record->size;
+		seen += min(size, 3);
+	}
+	CHECK(seen == strlen(expected), "%lu", seen);
+	/* otherwise there never was more, and this says nothing */
+	CHECK(merged, "%d", i);
+	closesocket(client);
+	closesocket(server);
+	check_injections();
+	delete_filter(id2);
+
+	/* but it can ask for more */
+	set((struct settings){ .count = 5 });
+	id2 = add_filter_to(1, L_STREAM, 5, FWP_ACTION_CALLOUT_TERMINATING, A_NEED, server_port, -1);
+	forget_records();
+	if (!make_connection(&client, &server))
+		return;
+	send_text(client, "abc");
+	CHECK(is_quiet(server, 50));
+	send_text(client, "defg");
+	EXPECT(server, "abcdefg");
+	get_more_records();
+	CHECK(count_records(L_STREAM, SEND) == 2, "%d", count_records(L_STREAM, SEND));
+	CHECK(find_record(L_STREAM, SEND, 1)->size == 7, "%lu", find_record(L_STREAM, SEND, 1)->size);
+	closesocket(client);
+	closesocket(server);
+	check_injections();
+	delete_filter(id2);
+	delete_filter(id);
+}
+
 static void test_changes(void)
 {
 	const struct record *record;
@@ -823,6 +886,7 @@ static void test_changes(void)
 	closesocket(client);
 	closesocket(server);
 	delete_filter(id);
+	test_rest();
 }
 
 static void test_decisions(void)
@@ -887,6 +951,30 @@ static void test_decisions(void)
 	delete_filter(id);
 	delete_filter(id2);
 	delete_filter(id3);
+
+	/* that is also true for the end, which must not overtake what a driver still has */
+	set((struct settings){ .delay = 100 });
+	id = add_filter_to(0, L_OTHER, 5, FWP_ACTION_CALLOUT_TERMINATING, A_PERMIT, server_port, -1);
+	id2 = add_filter_to(1, L_STREAM, 5, FWP_ACTION_CALLOUT_TERMINATING, A_LATER, server_port, -1);
+	forget_records();
+	if (!make_connection(&client, &server))
+		return;
+	send_text(client, "one");
+	shutdown(client, SD_SEND);
+	EXPECT_ALL(server, "one");
+	get_more_records();
+	CHECK(count_records(L_STREAM, SEND_DISCONNECT) == 1, "%d", count_records(L_STREAM, SEND_DISCONNECT));
+	send_text(server, "two");
+	shutdown(server, SD_SEND);
+	EXPECT_ALL(client, "two");
+	get_more_records();
+	CHECK(count_records(L_STREAM, RECEIVE_DISCONNECT) == 1, "%d", count_records(L_STREAM, RECEIVE_DISCONNECT));
+	closesocket(client);
+	closesocket(server);
+	check_injections();
+	delete_filter(id);
+	delete_filter(id2);
+	set((struct settings){ 0 });
 
 	/* the first one in a sublayer that has an opinion decides */
 	id = add_filter(A_PERMIT, server_port);

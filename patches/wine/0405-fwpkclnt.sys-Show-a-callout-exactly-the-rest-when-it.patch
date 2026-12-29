@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Tue, 29 Dec 2026 00:25:49 +0000
+Subject: [PATCH] fwpkclnt.sys: Show a callout exactly the rest when it has
+ decided about a part.
+
+Drivers that edit data while they are called remember what they have seen, and
+don't expect anything new before they have decided about all of it. Data that
+had arrived in the meantime was added, unless another filter had already
+permitted it; then it was not even added when the driver asked for more.
+
+Keep the copy of the data for the next call, too, instead of making a new one
+for each part.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/fwpkclnt.sys/packet.c  |  8 +++++
+ dlls/fwpkclnt.sys/private.h |  1 +
+ dlls/fwpkclnt.sys/stream.c  | 72 +++++++++++++++++++++++--------------
+ 3 files changed, 55 insertions(+), 26 deletions(-)
+
+diff --git a/dlls/fwpkclnt.sys/packet.c b/dlls/fwpkclnt.sys/packet.c
+index a22740c0..6ad54038 100644
+--- a/dlls/fwpkclnt.sys/packet.c
++++ b/dlls/fwpkclnt.sys/packet.c
+@@ -676,6 +676,14 @@ static NET_BUFFER_LIST *create_list( const BYTE *data, unsigned int size, unsign
+ }
+ 
+ /* A list with data of a connection.  A clone belongs to the driver, which can inject it and has to free it. */
++/* leave out some data in front; this is impossible if a driver still uses the list */
++BOOL advance_data_list( NET_BUFFER_LIST *list, unsigned int size )
++{
++    if (get_info( list )->ref != 1) return FALSE;
++    NdisAdvanceNetBufferDataStart( NET_BUFFER_LIST_FIRST_NB( list ), size, FALSE, NULL );
++    return TRUE;
++}
++
+ NET_BUFFER_LIST *create_data_list( const BYTE *data, unsigned int size, BOOL is_clone )
+ {
+     NET_BUFFER_LIST *list;
+diff --git a/dlls/fwpkclnt.sys/private.h b/dlls/fwpkclnt.sys/private.h
+index 19f9e5d2..cf39b5db 100644
+--- a/dlls/fwpkclnt.sys/private.h
++++ b/dlls/fwpkclnt.sys/private.h
+@@ -145,6 +145,7 @@ extern NET_BUFFER_LIST *create_data_list( const BYTE *data, unsigned int size, B
+ extern NTSTATUS complete_injection( HANDLE injection, HANDLE injection_context, UINT32 type, NET_BUFFER_LIST *lists,
+                                     FWPS_INJECT_COMPLETE0 complete, void *context );
+ extern void add_injection( NET_BUFFER_LIST *list, HANDLE handle, HANDLE context );
++extern BOOL advance_data_list( NET_BUFFER_LIST *list, unsigned int size );
+ extern void release_list( NET_BUFFER_LIST *list );
+ 
+ /* socket.c */
+diff --git a/dlls/fwpkclnt.sys/stream.c b/dlls/fwpkclnt.sys/stream.c
+index 5328c42a..257a3506 100644
+--- a/dlls/fwpkclnt.sys/stream.c
++++ b/dlls/fwpkclnt.sys/stream.c
+@@ -65,7 +65,9 @@ struct chunk
+     enum chunk_type type;
+     BOOL            decided;    /* a filter of the sublayer that it comes from has done this */
+     BOOL            final;      /* a filter has taken away the right to block */
++    BOOL            rest;       /* a callout has decided about the data in front of it */
+     unsigned int    size;
++    NET_BUFFER_LIST *list;      /* a copy for callouts, if one has seen it */
+     BYTE           *data;       /* somewhere in the buffer */
+     BYTE            buffer[1];
+ };
+@@ -144,12 +146,19 @@ static struct chunk *create_chunk( enum chunk_type type, unsigned int size )
+ 
+     if (!(chunk = malloc( sizeof(*chunk) + size ))) return NULL;
+     chunk->type = type;
+-    chunk->decided = chunk->final = FALSE;
++    chunk->decided = chunk->final = chunk->rest = FALSE;
++    chunk->list = NULL;
+     chunk->size = size;
+     chunk->data = chunk->buffer;
+     return chunk;
+ }
+ 
++static void free_chunk( struct chunk *chunk )
++{
++    if (chunk && chunk->list) release_list( chunk->list );
++    free( chunk );
++}
++
+ static void free_chunks( struct list *queue )
+ {
+     struct chunk *chunk, *next;
+@@ -157,14 +166,15 @@ static void free_chunks( struct list *queue )
+     LIST_FOR_EACH_ENTRY_SAFE( chunk, next, queue, struct chunk, entry )
+     {
+         list_remove( &chunk->entry );
+-        free( chunk );
++        free_chunk( chunk );
+     }
+ }
+ 
+ /* add it to the queue of a filter, or to the output if there are no more; the caller has the lock */
+ static void add_chunk( struct direction *dir, unsigned int stage, struct chunk *chunk )
+ {
+-    if (dir->finished) free( chunk );
++    chunk->rest = FALSE;
++    if (dir->finished) free_chunk( chunk );
+     else if (stage < dir->nb_stages)
+     {
+         list_add_tail( &dir->stages[stage].queue, &chunk->entry );
+@@ -172,6 +182,8 @@ static void add_chunk( struct direction *dir, unsigned int stage, struct chunk *
+     }
+     else
+     {
++        if (chunk->list) release_list( chunk->list );
++        chunk->list = NULL;
+         list_add_tail( &dir->output, &chunk->entry );
+         dir->output_size += chunk->size;
+     }
+@@ -237,8 +249,8 @@ static BOOL update_stages( struct stream *stream, struct direction *dir, UINT64
+ }
+ 
+ /* Get what the filter has to look at next.  Returns FALSE if there is not enough memory. */
+-static BOOL get_input( struct stream *stream, struct direction *dir, struct stage *stage, struct chunk **ret, BOOL *is_end,
+-                       BOOL *can_wait )
++static BOOL get_input( struct stream *stream, struct direction *dir, struct stage *stage, const struct filter *filter,
++                       struct chunk **ret, BOOL *is_end, BOOL *can_wait )
+ {
+     unsigned int size = 0, count = 0, limit;
+     struct chunk *chunk, *first, *merged;
+@@ -258,15 +270,17 @@ static BOOL get_input( struct stream *stream, struct direction *dir, struct stag
+             first = LIST_ENTRY( list_head( &stage->queue ), struct chunk, entry );
+             list_remove( &first->entry );
+             dir->queued -= first->size;
+-            free( first );
++            free_chunk( first );
+         }
+         stage->deferred = FALSE;
+     }
+     if (list_empty( &stage->queue )) goto done;
+     first = LIST_ENTRY( list_head( &stage->queue ), struct chunk, entry );
++    /* what the last sublayer has decided doesn't matter in this one */
++    if (filter->new_sublayer) LIST_FOR_EACH_ENTRY( chunk, &stage->queue, struct chunk, entry ) chunk->decided = FALSE;
+     if (first->type == CHUNK_DATA)
+     {
+-        limit = stage->required ? MAX_REQUIRED : MERGE_SIZE;
++        limit = max( stage->required, MERGE_SIZE );
+         LIST_FOR_EACH_ENTRY( chunk, &stage->queue, struct chunk, entry )
+         {
+             if (chunk->type != CHUNK_DATA || chunk->decided != first->decided || chunk->final != first->final)
+@@ -276,7 +290,8 @@ static BOOL get_input( struct stream *stream, struct direction *dir, struct stag
+                 *is_end = chunk->type == CHUNK_DISCONNECT || chunk->type == CHUNK_ABORT;
+                 break;
+             }
+-            if (size >= limit)
++            /* callouts rely on seeing exactly the rest, and nothing new, unless they ask for it */
++            if (size >= limit || (count && first->rest && !stage->required))
+             {
+                 more = FALSE;
+                 break;
+@@ -307,7 +322,7 @@ static BOOL get_input( struct stream *stream, struct direction *dir, struct stag
+                 memcpy( pos, chunk->data, chunk->size );
+                 pos += chunk->size;
+                 list_remove( &chunk->entry );
+-                free( chunk );
++                free_chunk( chunk );
+             }
+             list_add_head( &stage->queue, &merged->entry );
+             first = merged;
+@@ -378,7 +393,7 @@ static enum action ask_callout( struct stream *stream, struct direction *dir, st
+ 
+     flow_context = get_flow_context( stream->flow, dir->values.layerId, filter->callout->id );
+     if (!flow_context && (filter->callout->flags & FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW)) return ACTION_PASS;
+-    if (!(list = create_data_list( chunk->data, chunk->size, FALSE )))
++    if (!(list = chunk->list) && !(list = chunk->list = create_data_list( chunk->data, chunk->size, FALSE )))
+     {
+         ERR( "not enough memory for %u bytes\n", chunk->size );
+         return ACTION_DROP;
+@@ -400,7 +415,6 @@ static enum action ask_callout( struct stream *stream, struct direction *dir, st
+     irql = KeRaiseIrqlToDpcLevel();
+     call_callout( filter, &dir->values, stream->meta, &packet, NULL, flow_context, &out );
+     KeLowerIrql( irql );
+-    release_list( list );
+     TRACE( "flow %s filter %s: %u bytes, flags %#x: action %#x, rights %#x, stream action %u, required %u, enforced %Iu\n",
+            wine_dbgstr_longlong(stream->flow), wine_dbgstr_longlong(filter->data.filterId), chunk->size, data.flags,
+            out.actionType, out.rights, packet.streamAction, packet.countBytesRequired, packet.countBytesEnforced );
+@@ -448,7 +462,6 @@ static enum action check_filter( struct stream *stream, struct direction *dir, s
+     FWP_ACTION_TYPE action = filter->data.action.type;
+     BOOL clear = !!(filter->data.flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT);
+ 
+-    if (filter->new_sublayer) chunk->decided = FALSE;
+     if (chunk->decided)
+     {
+         stage->missed += chunk->size;
+@@ -485,7 +498,7 @@ static BOOL filter_direction( struct stream *stream, struct direction *dir )
+     unsigned int i, j, count, size;
+     struct chunk *chunk, *part;
+     struct stage *stage;
+-    BOOL ret = TRUE, is_end, can_wait, final;
++    BOOL ret = TRUE, is_end, can_wait, decided, final;
+     enum action action;
+     UINT64 serial;
+ 
+@@ -496,10 +509,11 @@ static BOOL filter_direction( struct stream *stream, struct direction *dir )
+     {
+         stage = &dir->stages[i];
+         if (!filters[i]->callout) stage->deferred = FALSE;
+-        while ((ret = get_input( stream, dir, stage, &chunk, &is_end, &can_wait )) && chunk)
++        while ((ret = get_input( stream, dir, stage, filters[i], &chunk, &is_end, &can_wait )) && chunk)
+         {
+             stage->required = 0;
+             size = chunk->size;
++            decided = chunk->decided;
+             final = chunk->final;
+             action = check_filter( stream, dir, stage, filters[i], chunk, is_end, can_wait, &size );
+             part = chunk;
+@@ -507,7 +521,7 @@ static BOOL filter_direction( struct stream *stream, struct direction *dir )
+             {
+                 TRACE( "flow %s: dropped by filter %s\n", wine_dbgstr_longlong(stream->flow),
+                        wine_dbgstr_longlong(filters[i]->data.filterId) );
+-                free( chunk );
++                free_chunk( chunk );
+                 ret = FALSE;
+                 break;
+             }
+@@ -515,7 +529,7 @@ static BOOL filter_direction( struct stream *stream, struct direction *dir )
+             {
+                 if (!(part = create_chunk( chunk->type, size )))
+                 {
+-                    free( chunk );
++                    free_chunk( chunk );
+                     ret = FALSE;
+                     break;
+                 }
+@@ -532,15 +546,21 @@ static BOOL filter_direction( struct stream *stream, struct direction *dir )
+                 /* what the callout has not decided about yet */
+                 if (action != ACTION_WAIT)
+                 {
++                    if (chunk->list && !advance_data_list( chunk->list, size ))
++                    {
++                        release_list( chunk->list );
++                        chunk->list = NULL;
++                    }
+                     chunk->data += size;
+                     chunk->size -= size;
+-                    chunk->decided = FALSE;
++                    chunk->decided = decided;
+                     chunk->final = final;
++                    chunk->rest = TRUE;
+                 }
+                 list_add_head( &stage->queue, &chunk->entry );
+                 dir->queued += chunk->size;
+             }
+-            else if (action == ACTION_BLOCK) free( chunk );
++            else if (action == ACTION_BLOCK) free_chunk( chunk );
+             ReleaseSRWLockExclusive( &stream->lock );
+         }
+     }
+@@ -672,11 +692,11 @@ static BOOL read_data( struct stream *stream, struct direction *dir )
+         break;
+     case STREAM_END:
+         TRACE( "flow %s: end from %s\n", wine_dbgstr_longlong(stream->flow), dir->source ? "program" : "network" );
+-        free( chunk );
++        free_chunk( chunk );
+         return add_end( stream, dir, CHUNK_DISCONNECT );
+     case STREAM_CLOSED:
+         TRACE( "flow %s: closed by program\n", wine_dbgstr_longlong(stream->flow) );
+-        free( chunk );
++        free_chunk( chunk );
+         /* a normal socket sends a reset as well if the program has not read everything */
+         if (!other->finished && other->queued + other->output_size)
+         {
+@@ -687,11 +707,11 @@ static BOOL read_data( struct stream *stream, struct direction *dir )
+         return add_end( stream, dir, CHUNK_DISCONNECT );
+     case STREAM_RESET:
+         TRACE( "flow %s: reset by %s\n", wine_dbgstr_longlong(stream->flow), dir->source ? "program" : "network" );
+-        free( chunk );
++        free_chunk( chunk );
+         finish_direction( stream, other );
+         return add_end( stream, dir, CHUNK_ABORT );
+     }
+-    free( chunk );
++    free_chunk( chunk );
+     return TRUE;
+ }
+ 
+@@ -760,7 +780,7 @@ static BOOL write_data( struct stream *stream, struct direction *dir )
+         if (!chunk->size)
+         {
+             list_remove( &chunk->entry );
+-            free( chunk );
++            free_chunk( chunk );
+         }
+         ReleaseSRWLockExclusive( &stream->lock );
+     }
+@@ -1208,7 +1228,7 @@ NTSTATUS NTAPI FwpsStreamInjectAsync0( HANDLE injection, HANDLE injection_contex
+         if (!(chunk = create_chunk( CHUNK_DATA, size ))) status = STATUS_NO_MEMORY;
+         else if (!(chunk->size = copy_stream_data( &data, chunk->data, size )))
+         {
+-            free( chunk );
++            free_chunk( chunk );
+             chunk = NULL;
+         }
+         else if (stream_flags & (inbound ? FWPS_STREAM_FLAG_RECEIVE_EXPEDITED : FWPS_STREAM_FLAG_SEND_EXPEDITED))
+@@ -1219,8 +1239,8 @@ NTSTATUS NTAPI FwpsStreamInjectAsync0( HANDLE injection, HANDLE injection_contex
+         status = complete_injection( injection, injection_context, FWPS_INJECTION_TYPE_STREAM, lists, complete, context );
+     if (status)
+     {
+-        free( chunk );
+-        free( end );
++        free_chunk( chunk );
++        free_chunk( end );
+         release_stream( stream );
+         return status;
+     }
+-- 
+2.43.0
+

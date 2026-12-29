@@ -164,6 +164,10 @@ static void NTAPI thread(void *arg)
 			if (!entry)
 				break;
 			do_work(CONTAINING_RECORD(entry, struct work, entry));
+			if (settings.gap) {
+				timeout.QuadPart = settings.gap * -10000ll;
+				KeDelayExecutionThread(KernelMode, FALSE, &timeout);
+			}
 		}
 		if (stop)
 			break;
@@ -292,6 +296,9 @@ static void handle_data(const struct record *record, UINT32 callout, UINT16 laye
 		packet->countBytesRequired = settings.count - size;
 		out->actionType = FWP_ACTION_NONE;
 		break;
+	case A_SLOW_PIECES:
+		KeStallExecutionProcessor(2000);
+		/* fall through */
 	case A_PIECES:
 		out->actionType = FWP_ACTION_PERMIT;
 		if (size > settings.count)

@@ -26,10 +26,12 @@ enum action {
 	A_FINISH,		/* sends .replace and ends the direction when it sees .find */
 	A_ANSWER,		/* sends .replace back when it sees .find, which the other side doesn't get */
 	A_CONTEXT,		/* attaches .context to the connection for the layer with the data */
+	A_SLOW_PIECES,		/* like A_PIECES, but needs some time for each */
 };
 
 struct settings {
 	ULONG delay;		/* for the thread, in ms */
+	ULONG gap;		/* between the things that it does at once */
 	ULONG count, context;
 	char find[16], replace[16];
 };

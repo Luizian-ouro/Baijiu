@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Tue, 29 Dec 2026 00:25:49 +0000
+Subject: [PATCH] server: Keep asyncs and waits working when a socket gets
+ another file descriptor.
+
+Queued asyncs only have a weak pointer to the fd of the socket. When a driver
+starts to watch the data of a connection the socket gets a new fd, and the
+asyncs that were waiting kept the pointer to the freed one, which crashed the
+server when they were completed. The new fd also had its own sync object, so
+that waits on the handle that had already started were never satisfied.
+
+Also free the buffer of an accept that has to wait for the first data.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ server/async.c |  8 ++++++++
+ server/fd.c    |  9 +++++++++
+ server/file.h  |  2 ++
+ server/sock.c  | 18 ++++++++++++++++++
+ 4 files changed, 37 insertions(+)
+
+diff --git a/server/async.c b/server/async.c
+index 3bd160fb..a95d6378 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -316,6 +316,14 @@ void free_async_queue( struct async_queue *queue )
+     }
+ }
+ 
++/* the object that the queue belongs to has replaced its fd */
++void set_async_queue_fd( struct async_queue *queue, struct fd *fd )
++{
++    struct async *async;
++
++    LIST_FOR_EACH_ENTRY( async, &queue->queue, struct async, queue_entry ) async->fd = fd;
++}
++
+ void queue_async( struct async_queue *queue, struct async *async )
+ {
+     /* fd will be set to NULL in free_async_queue when fd is destroyed */
+diff --git a/server/fd.c b/server/fd.c
+index 1980fab8..fa65ad01 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3386,6 +3386,15 @@ struct completion *fd_get_completion( struct fd *fd, apc_param_t *p_key )
+     return fd->completion ? (struct completion *)grab_object( fd->completion ) : NULL;
+ }
+ 
++/* the object of src uses dst instead from now on, and whoever waits for it keeps waiting for the same thing */
++void fd_copy_sync( struct fd *src, struct fd *dst )
++{
++    struct object *old = dst->sync;
++
++    dst->sync = src->sync ? grab_object( src->sync ) : NULL;
++    if (old) release_object( old );
++}
++
+ void fd_copy_completion( struct fd *src, struct fd *dst )
+ {
+     assert( !dst->completion );
+diff --git a/server/file.h b/server/file.h
+index fea108d0..eb647bd7 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -288,6 +288,7 @@ extern struct object *create_serial( struct fd *fd );
+ typedef void (*async_completion_callback)( void *private );
+ 
+ extern void free_async_queue( struct async_queue *queue );
++extern void set_async_queue_fd( struct async_queue *queue, struct fd *fd );
+ extern struct async *create_async( struct fd *fd, struct thread *thread, const struct async_data *data, struct iosb *iosb );
+ extern struct async *create_request_async( struct fd *fd, unsigned int comp_flags, const struct async_data *data,
+                                            int is_system );
+@@ -309,6 +310,7 @@ extern void async_request_complete_alloc( struct async *async, unsigned int stat
+                                           data_size_t out_size, const void *out_data );
+ extern void async_wake_up( struct async_queue *queue, unsigned int status );
+ extern struct completion *fd_get_completion( struct fd *fd, apc_param_t *p_key );
++extern void fd_copy_sync( struct fd *src, struct fd *dst );
+ extern void fd_copy_completion( struct fd *src, struct fd *dst );
+ extern struct iosb *async_get_iosb( struct async *async );
+ extern struct thread *async_get_thread( struct async *async );
+diff --git a/server/sock.c b/server/sock.c
+index f112e747..033602ff 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -543,6 +543,7 @@ static struct sock *accept_socket( struct sock *sock );
+ static int drop_blocked_datagrams( struct sock *sock );
+ static int fetch_connection( struct sock *sock );
+ static void init_connection( struct sock *sock );
++static void update_async_fds( struct sock *sock );
+ static void report_socket_end( struct sock *sock );
+ static int is_v6only( struct sock *sock );
+ static int is_send_held( struct sock *sock );
+@@ -1194,6 +1195,7 @@ static void fill_accept_output( struct accept_req *req )
+         {
+             req->accepted = 1;
+             sock_reselect( req->acceptsock );
++            free( out_data );
+             return;
+         }
+ 
+@@ -2306,6 +2308,17 @@ static void report_connection( struct sock *sock )
+     report_net_call( &call );
+ }
+ 
++/* asyncs don't hold a reference to the fd that they were made for */
++static void update_async_fds( struct sock *sock )
++{
++    set_async_queue_fd( &sock->read_q, sock->fd );
++    set_async_queue_fd( &sock->write_q, sock->fd );
++    set_async_queue_fd( &sock->ifchange_q, sock->fd );
++    set_async_queue_fd( &sock->accept_q, sock->fd );
++    set_async_queue_fd( &sock->connect_q, sock->fd );
++    set_async_queue_fd( &sock->poll_q, sock->fd );
++}
++
+ /* A driver can want to see the data of a connection.  The program gets another socket then, whose data goes through the
+  * process with the driver.  This isn't possible any more once the program can have the socket of the connection. */
+ static void start_relay( struct sock *sock )
+@@ -2356,9 +2369,11 @@ static void start_relay( struct sock *sock )
+         return;
+     }
+     sock->relay_fd = relay_fd;
++    fd_copy_sync( sock->fd, new_fd );
+     fd_copy_completion( sock->fd, new_fd );
+     release_object( sock->fd );
+     sock->fd = new_fd;
++    update_async_fds( sock );
+     if (debug_level) fprintf( stderr, "socket %p: the data goes through a driver\n", sock );
+ }
+ 
+@@ -3010,9 +3025,11 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
+     acceptsock->connect_time = current_time;
+     acceptsock->accepted = 1;
+     set_sock_process( acceptsock, sock->process );
++    fd_copy_sync( acceptsock->fd, newfd );
+     fd_copy_completion( acceptsock->fd, newfd );
+     release_object( acceptsock->fd );
+     acceptsock->fd = newfd;
++    update_async_fds( acceptsock );
+ 
+     set_accepted_addresses( sock, acceptsock );
+     if (deferred)
+@@ -4127,6 +4144,7 @@ connected:
+         async_set_completion_callback( async, free_connect_req, req );
+         sock->connect_req = req;
+         queue_async( &sock->connect_q, async );
++        update_async_fds( sock );  /* a new connection can have got another one */
+         sock_reselect( sock );
+         set_error( STATUS_PENDING );
+         return;
+-- 
+2.43.0
+
