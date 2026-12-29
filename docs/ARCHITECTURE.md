@@ -495,7 +495,8 @@ itself, with IGMP or MLD. So `ndis.sys` reads the list again whenever such a pac
 Making an interface takes a right that programs shouldn't have. `lsw-net` (`tools/lsw-net.c`) can be given it, a
 small program that only knows a few commands, for interfaces that it has made itself, and only
 for the process that has the file of the interface. The exceptions are `lsw-net capture`, which is about the packets of all
-interfaces (see "Packets for drivers" below), and `lsw-net frames` for protocol drivers.
+interfaces (see "Packets for drivers" below), `lsw-net frames` for protocol drivers and
+`lsw-net divert` for filter drivers.
 
 What Windows keeps about an adapter is in the registry, and its name, type and GUID also in the
 alias of the Linux interface (`ip link` shows it), where `nsiproxy.sys` in another prefix finds them, too.
@@ -523,6 +524,20 @@ interfaces of Linux, whose drivers have nothing to do with Windows. So `ndis.sys
 * A process of a driver has one thread for each interface that is in use, and passes frames on in batches.
 * The driver sees what it has sent itself where Windows would show it. Linux's own network protocols don't.
 * Drivers for NDIS 5 get packets and buffers of the old kind. `protocol5.c` makes them from those of NDIS 6.
+
+Filter drivers ("light-weight filters") are between an adapter and all that uses it. Here that includes Linux:
+
+* `lsw-net divert` makes two TAP interfaces for an interface, one for the frames that arrive there and one for those that are
+  sent, `lswi2.1` and `lswo2.1` for the first drivers of interface number 2. Small programs (BPF, attached with TCX) lead the frames there
+  before anything else in Linux sees them. What the driver passes on is written to the same TAP interface, and leads back to
+  where it was taken. All of it belongs to file descriptors, so if the driver's process ends, the frames go the usual way again.
+* Each frame that comes back has a mark with a number. So several processes can have drivers for the same interface, one
+  behind the other, and a frame doesn't get to a driver twice. Protocol drivers only take frames that have been through all.
+* In `ndis.sys`, `filter.c` has the stack of the drivers of one process. All go through it: frames in both directions, requests (OIDs) down
+  to the adapter, and changes of the link up from there. When a driver comes or goes, the others are paused as on
+  Windows, and the frames that arrive in the meantime wait in the kernel.
+* The registry says where in the stack a driver wants to be (`FilterClass`). Without that, a new one is above the others.
+* Linux cuts large frames up and completes the checksums before a driver sees them, because the TAP interface can't do that.
 
 If the driver of WinPcap or Win10Pcap is installed, programs use the `wpcap.dll` that came with it. Otherwise they get Wine's,
 which uses the libpcap of Linux and needs the rights to capture itself.

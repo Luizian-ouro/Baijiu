@@ -6,7 +6,8 @@
  * CAP_NET_ADMIN, which neither Wine nor the programs in it should have.  So this program can be
  * given it, for a group of users:
  *
- *	chown root:GROUP lsw-net; chmod 750 lsw-net; setcap cap_net_admin,cap_net_raw+ep lsw-net
+ *	chown root:GROUP lsw-net; chmod 750 lsw-net
+ *	setcap cap_net_admin,cap_net_raw,cap_bpf+ep lsw-net
  *
  * Whoever may run it can then do what a VPN client can: see and change the traffic of this machine.
  * It only changes interfaces that it has created itself, and only for those who have their file,
@@ -21,13 +22,15 @@
  *	lsw-net dns [ADDRESS...] [search DOMAIN...]
  *	lsw-net capture VERSION
  *	lsw-net frames INDEX
+ *	lsw-net divert INDEX
  *
  * A bypass is for the server at the other end of a VPN, which must stay reachable the way it is now,
  * when a route to everything goes into the VPN.  The name servers are given to systemd-resolved.
  *
- * The last two want a socket instead of an interface.  One is for drivers that filter packets, see
- * capture.c.  The other sends a packet socket back, with which drivers that bind to network adapters
- * get and send frames of an Ethernet interface.
+ * The last three want a socket instead of an interface.  One is for drivers that filter packets, see
+ * capture.c.  The others send file descriptors back: a packet socket, with which drivers that bind to
+ * network adapters get and send frames of an Ethernet interface, or what drivers need to decide about
+ * these frames, see divert.c.
  *
  * The exit status is an error number.
  */
@@ -59,7 +62,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-int capture(int argc, char **argv);	/* capture.c */
+#include "lsw-net.h"
 
 #define TUN_FD	3
 #define RTPROT_BYPASS 76	/* nobody else's number, so that only our own routes are removed */
@@ -83,7 +86,7 @@ struct address {
 	unsigned char data[16];
 };
 
-static int usage(void)
+int usage(void)
 {
 	fprintf(stderr, "lsw-net is started by the network drivers of LSW, with an interface\n");
 	return EINVAL;
@@ -486,20 +489,20 @@ static int set_dns(int argc, char **argv)
 	return run_resolvectl(args);
 }
 
-static int send_socket(int fd)
+int send_files(const int *fds, unsigned int count)
 {
 	union {
 		struct cmsghdr hdr;
-		char data[CMSG_SPACE(sizeof(int))];
-	} control = { .hdr = { CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS } };
+		char data[CMSG_SPACE(16 * sizeof(int))];
+	} control = { .hdr = { CMSG_LEN(count * sizeof(int)), SOL_SOCKET, SCM_RIGHTS } };
 	char byte = 0;
 	struct iovec iov = { &byte, 1 };
 	struct msghdr msg = {
 		.msg_iov = &iov, .msg_iovlen = 1,
-		.msg_control = &control, .msg_controllen = sizeof(control)
+		.msg_control = &control, .msg_controllen = CMSG_SPACE(count * sizeof(int))
 	};
 
-	memcpy(CMSG_DATA(&control.hdr), &fd, sizeof(fd));
+	memcpy(CMSG_DATA(&control.hdr), fds, count * sizeof(int));
 	return sendmsg(TUN_FD, &msg, MSG_NOSIGNAL) == 1 ? 0 : errno;
 }
 
@@ -533,7 +536,7 @@ static int frames(int argc, char **argv)
 	    setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof(filter)) ||
 	    bind(fd, (struct sockaddr *)&addr, sizeof(addr)))
 		return errno;
-	return send_socket(fd);
+	return send_files(&fd, 1);
 }
 
 int main(int argc, char **argv)
@@ -551,6 +554,7 @@ int main(int argc, char **argv)
 		{ "dns", set_dns },
 		{ "capture", capture },
 		{ "frames", frames },
+		{ "divert", divert },
 	};
 	unsigned int i;
 

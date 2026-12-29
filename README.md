@@ -143,7 +143,7 @@ programs included, like one for Linux. The administrator has to allow it, for th
 ```sh
 sudo groupadd -f lsw-net && sudo usermod -aG lsw-net "$USER"      # and log in again
 sudo chown root:lsw-net /opt/lsw/bin/lsw-net && sudo chmod 750 /opt/lsw/bin/lsw-net
-sudo setcap cap_net_admin,cap_net_raw+ep /opt/lsw/bin/lsw-net
+sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep /opt/lsw/bin/lsw-net
 ```
 
 `sudo make install NET_GROUP=lsw-net` does the last two, and later versions keep it. **Members of the group,
@@ -157,7 +157,7 @@ that Linux has is faster; this is for programs that bring theirs along.)
 The same right lets drivers look at packets: WinDivert, and programs that are built on it such as GoodbyeDPI, can read, block,
 change and make up the IP packets of the machine, those of Linux programs included. Each packet then takes a detour through
 the driver and often through the program too, which costs a lot of speed while such a program runs. Its rules go away with it,
-also when it crashes.
+also when it crashes. Filter drivers for network adapters work in the same way with Ethernet frames (this needs Linux 6.6).
 
 Programs that capture traffic can do that with the driver of WinPcap or Win10Pcap, on the Ethernet interfaces of Linux. The
 driver gets the frames of an interface as they are, and can send some. This, too, is for the members of the group above.

@@ -1,0 +1,2163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Tue, 29 Dec 2026 02:58:22 +0000
+Subject: [PATCH] ndis.sys: Implement filter drivers.
+
+Drivers that register with NdisFRegisterFilterDriver() are attached to the Ethernet
+interfaces of Linux, in a stack for each. lsw-net diverts the frames of an
+interface that a driver wants to see, in both directions, and takes back what
+comes out of the stack. Requests and status indications go through it, too.
+
+Protocol drivers only get frames that have been through all filter drivers, also
+those in other processes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ndis.sys/Makefile.in    |    1 +
+ dlls/ndis.sys/config.c       |    3 +
+ dlls/ndis.sys/filter.c       | 1283 ++++++++++++++++++++++++++++++++++
+ dlls/ndis.sys/lib.c          |   10 +
+ dlls/ndis.sys/miniport.c     |    3 +
+ dlls/ndis.sys/ndis.sys.spec  |   24 +-
+ dlls/ndis.sys/ndis_private.h |   20 +
+ dlls/ndis.sys/port.c         |   81 ++-
+ dlls/ndis.sys/protocol.c     |   85 +--
+ dlls/ndis.sys/unixlib.c      |  204 ++++--
+ dlls/ndis.sys/unixlib.h      |   11 +
+ 11 files changed, 1595 insertions(+), 130 deletions(-)
+ create mode 100644 dlls/ndis.sys/filter.c
+
+diff --git a/dlls/ndis.sys/Makefile.in b/dlls/ndis.sys/Makefile.in
+index f54c6e17..98dca260 100644
+--- a/dlls/ndis.sys/Makefile.in
++++ b/dlls/ndis.sys/Makefile.in
+@@ -9,6 +9,7 @@ SOURCES = \
+ 	buffer.c \
+ 	config.c \
+ 	dhcp.c \
++	filter.c \
+ 	lib.c \
+ 	main.c \
+ 	miniport.c \
+diff --git a/dlls/ndis.sys/config.c b/dlls/ndis.sys/config.c
+index d95c9f35..c8bc283c 100644
+--- a/dlls/ndis.sys/config.c
++++ b/dlls/ndis.sys/config.c
+@@ -115,6 +115,9 @@ NDIS_STATUS WINAPI NdisOpenConfigurationEx( NDIS_CONFIGURATION_OBJECT *object, N
+         if (!protocol->driver) return NDIS_STATUS_FAILURE;
+         status = open_parameters_key( &protocol->driver->DriverExtension->ServiceKeyName, &key );
+     }
++    else if (*type == NDIS_TYPE_FILTER_DRIVER)
++        status = open_parameters_key( &get_filter_driver( object->NdisHandle )->DriverExtension->ServiceKeyName, &key );
++    else if (*type == NDIS_TYPE_FILTER) status = open_filter_key( object->NdisHandle, object->Flags, &key );
+     else status = NDIS_STATUS_INVALID_PARAMETER;
+     if (status) return status;
+ 
+diff --git a/dlls/ndis.sys/filter.c b/dlls/ndis.sys/filter.c
+new file mode 100644
+index 00000000..71357c31
+--- /dev/null
++++ b/dlls/ndis.sys/filter.c
+@@ -0,0 +1,1283 @@
++/*
++ * NDIS library: filter drivers
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Filter drivers are between an adapter and everything that uses it.  They form a stack for each adapter: what
++ * the first of them, at the top, passes on goes to the next one, and what the last one passes on goes to
++ * the adapter.  Frames that arrive take the opposite way.
++ *
++ * The adapters and most of what uses them belong to Linux.  lsw-net leads the frames of an interface here, one way
++ * for those that arrive and one for those that are sent, and what comes out of the stack back there. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/wdm.h"
++#include "ddk/ntifs.h"
++#include "ndis_private.h"
++#include "ipifcons.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ndis);
++
++#define READ_SIZE    0x40000
++#define MAX_PENDING  2048     /* frames that drivers may keep */
++
++#define DEFAULT_FILTER (NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST | NDIS_PACKET_TYPE_BROADCAST)
++
++extern void CDECL __wine_call_after_driver_entry( DRIVER_OBJECT *obj, PDRIVER_REINITIALIZE func, void *context );
++
++struct filter_driver
++{
++    enum ndis_type  type;       /* NDIS_TYPE_FILTER_DRIVER */
++    struct list     entry;
++    DRIVER_OBJECT  *driver;
++    NDIS_HANDLE     context;
++    NDIS_FILTER_DRIVER_CHARACTERISTICS chars;
++    UINT            class;      /* its place among others, from the bottom */
++    BOOL            suitable;   /* for the adapters that there are here */
++    BOOL            ready;      /* its DriverEntry has returned */
++};
++
++/* a filter driver and an adapter */
++struct filter_module
++{
++    enum ndis_type        type; /* NDIS_TYPE_FILTER */
++    struct list           entry;        /* in the stack, from the bottom */
++    struct list           all_entry;
++    struct filters       *filters;
++    struct filter_driver *driver;
++    NDIS_HANDLE           context;      /* of the driver */
++    NDIS_FILTER_DRIVER_CHARACTERISTICS chars;  /* some may be different for each adapter */
++    BOOL                  attached;     /* otherwise the driver didn't want to */
++    BOOL                  running;
++    BOOL                  restart;      /* the driver wants to be paused, and started again */
++    UINT                  if_index;
++    NET_LUID              luid;
++    WCHAR                 name[88];     /* {GUID of the adapter}-{GUID of the driver}-0000 */
++    KEVENT                event;        /* when the driver doesn't return the result at once */
++    NDIS_STATUS           status;
++};
++
++/* one way through the stack */
++struct direction
++{
++    struct filters *filters;
++    BOOL            outgoing;
++    net_device_t    device;
++    void           *thread;
++    LONG            pending;    /* frames from the device that the drivers have */
++    LONG            waiting;    /* for that to become less */
++    KEVENT          returned;
++};
++
++/* what is attached to an adapter */
++struct filters
++{
++    struct port_open open;      /* for requests, and to hear about the link */
++    struct port     *port;
++    struct list      all;       /* also those drivers that didn't want to */
++    struct list      modules;
++    struct direction in, out;
++    BOOL             failed;    /* to get the frames */
++    /* frames only get in when it is open */
++    LONG             closed;
++    LONG             active;
++    KEVENT           opened;
++    KEVENT           idle;
++};
++
++/* frames that the current thread writes */
++struct writing
++{
++    struct writing         *prev;
++    const struct direction *direction;
++    NET_BUFFER_LIST        *lists, **tail;
++    ULONG                   flags;
++};
++
++static struct list drivers = LIST_INIT( drivers );
++static NDIS_HANDLE frame_pool;
++static DWORD writing_index = TLS_OUT_OF_INDEXES;
++
++/* The next driver that has a function for something, above or below another one.  Without that it starts at the
++ * end of the stack.  The stack only changes while its drivers are paused. */
++static struct filter_module *find_module( const struct filters *filters, const struct filter_module *module, BOOL up,
++                                          SIZE_T handler )
++{
++    const struct list *entry = module ? &module->entry : &filters->modules;
++
++    for (;;)
++    {
++        entry = up ? entry->next : entry->prev;
++        if (entry == &filters->modules) return NULL;
++        module = LIST_ENTRY( entry, struct filter_module, entry );
++        if (*(void **)((char *)&module->chars + handler)) return (struct filter_module *)module;
++    }
++}
++
++#define find_upper( filters, module, name ) \
++    find_module( filters, module, TRUE, offsetof( NDIS_FILTER_DRIVER_CHARACTERISTICS, name ) )
++#define find_lower( filters, module, name ) \
++    find_module( filters, module, FALSE, offsetof( NDIS_FILTER_DRIVER_CHARACTERISTICS, name ) )
++
++/* ---- frames ---- */
++
++static void write_frames( struct direction *direction, NET_BUFFER_LIST *lists, ULONG flags );
++
++static void finish_frames( struct direction *direction, LONG count )
++{
++    LONG left = InterlockedExchangeAdd( &direction->pending, -count ) - count;
++
++    if (direction->waiting && (!left || left <= MAX_PENDING / 2))
++        KeSetEvent( &direction->returned, IO_NO_INCREMENT, FALSE );
++}
++
++/* frames from Linux that all drivers are done with */
++static void free_frames( struct direction *direction, NET_BUFFER_LIST *lists )
++{
++    NET_BUFFER_LIST *next;
++    LONG count = 0;
++
++    for ( ; lists; lists = next)
++    {
++        next = lists->Next;
++        if (lists->NdisPoolHandle != frame_pool)
++        {
++            WARN( "driver has some of its own, but no function to get them back\n" );
++            continue;
++        }
++        free_frame_list( lists );
++        count++;
++    }
++    finish_frames( direction, count );
++}
++
++static void send_down( struct filters *filters, struct filter_module *from, NET_BUFFER_LIST *lists,
++                       NDIS_PORT_NUMBER port, ULONG flags )
++{
++    struct filter_module *module = find_lower( filters, from, SendNetBufferListsHandler );
++
++    if (module) module->chars.SendNetBufferListsHandler( module->context, lists, port, flags );
++    else write_frames( &filters->out, lists, flags );
++}
++
++static void complete_up( struct filters *filters, struct filter_module *from, NET_BUFFER_LIST *lists, ULONG flags )
++{
++    struct filter_module *module = find_upper( filters, from, SendNetBufferListsCompleteHandler );
++
++    if (module) module->chars.SendNetBufferListsCompleteHandler( module->context, lists, flags );
++    else free_frames( &filters->out, lists );
++}
++
++static void receive_up( struct filters *filters, struct filter_module *from, NET_BUFFER_LIST *lists,
++                        NDIS_PORT_NUMBER port, ULONG count, ULONG flags )
++{
++    struct filter_module *module = find_upper( filters, from, ReceiveNetBufferListsHandler );
++
++    if (module) module->chars.ReceiveNetBufferListsHandler( module->context, lists, port, count, flags );
++    else write_frames( &filters->in, lists, flags );
++}
++
++static void return_down( struct filters *filters, struct filter_module *from, NET_BUFFER_LIST *lists, ULONG flags )
++{
++    struct filter_module *module = find_lower( filters, from, ReturnNetBufferListsHandler );
++
++    if (module) module->chars.ReturnNetBufferListsHandler( module->context, lists, flags );
++    else free_frames( &filters->in, lists );
++}
++
++static void write_pieces( struct frame_writer *writer, unsigned int count )
++{
++    const struct direction *direction = writer->context;
++    struct net_write_params params = { .device = direction->device, .pieces = (ULONG_PTR)writer->pieces,
++                                       .count = count };
++    unsigned int i, frames = 0;
++
++    if (!params.device || WINE_UNIX_CALL( unix_net_write, &params )) writer->failed = TRUE;
++    if (!params.errors) return;
++    for (i = 0; i < count; i++) if (writer->pieces[i].last) frames++;
++    if (params.errors == frames) writer->failed = TRUE;
++}
++
++/* What has been through the whole stack goes back to Linux, and then the drivers hear that this is done. */
++static void write_frames( struct direction *direction, NET_BUFFER_LIST *lists, ULONG flags )
++{
++    struct frame_writer writer = { .write = write_pieces, .context = direction };
++    struct filters *filters = direction->filters;
++    struct writing writing, *current;
++
++    if (direction->outgoing) writer.max_size = filters->port->mtu + ETHERNET_HEADER;
++    else if (flags & NDIS_RECEIVE_FLAGS_RESOURCES)
++    {
++        /* the driver takes them back itself */
++        write_lists( &writer, lists );
++        return;
++    }
++
++    /* a driver that sends the next frame when it hears about the last one would do that forever */
++    for (current = TlsGetValue( writing_index ); current; current = current->prev)
++    {
++        if (current->direction != direction) continue;
++        *current->tail = lists;
++        while (*current->tail) current->tail = &(*current->tail)->Next;
++        current->flags = flags;
++        return;
++    }
++
++    writing.prev = TlsGetValue( writing_index );
++    writing.direction = direction;
++    TlsSetValue( writing_index, &writing );
++    while (lists)
++    {
++        writing.lists = NULL;
++        writing.tail = &writing.lists;
++        write_lists( &writer, lists );
++        if (direction->outgoing)
++            complete_up( filters, NULL, lists, flags & NDIS_SEND_FLAGS_DISPATCH_LEVEL ?
++                                               NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0 );
++        else
++            return_down( filters, NULL, lists, flags & NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL ?
++                                               NDIS_RETURN_FLAGS_DISPATCH_LEVEL : 0 );
++        lists = writing.lists;
++        flags = writing.flags;
++    }
++    TlsSetValue( writing_index, writing.prev );
++}
++
++static void enter_filters( struct filters *filters )
++{
++    for (;;)
++    {
++        InterlockedIncrement( &filters->active );
++        if (!filters->closed) return;
++        if (!InterlockedDecrement( &filters->active )) KeSetEvent( &filters->idle, IO_NO_INCREMENT, FALSE );
++        KeWaitForSingleObject( &filters->opened, Executive, KernelMode, FALSE, NULL );
++    }
++}
++
++static void leave_filters( struct filters *filters )
++{
++    if (!InterlockedDecrement( &filters->active ) && filters->closed)
++        KeSetEvent( &filters->idle, IO_NO_INCREMENT, FALSE );
++}
++
++/* Drivers can keep frames for a while, but Linux has to notice when it sends more than they can cope with. */
++static BOOL wait_for_frames( struct direction *direction, LONG count, LONGLONG timeout )
++{
++    LARGE_INTEGER time = { .QuadPart = -timeout };
++    BOOL ret = TRUE;
++
++    if (direction->pending <= count) return TRUE;
++    InterlockedIncrement( &direction->waiting );
++    while (ret && direction->pending > count)
++        ret = KeWaitForSingleObject( &direction->returned, Executive, KernelMode, FALSE, &time ) != STATUS_TIMEOUT;
++    InterlockedDecrement( &direction->waiting );
++    return ret || direction->pending <= count;
++}
++
++static void pass_frames( struct direction *direction, struct frame_batch *batch, const struct net_read_params *params )
++{
++    struct filters *filters = direction->filters;
++    NET_BUFFER_LIST *lists[NET_MAX_FRAMES], *list;
++    unsigned int i, count = 0;
++    ULONG size, pos = 0, flags;
++    KIRQL irql;
++
++    for (i = 0; i < params->count; i++, pos += (size + 15) & ~15)
++    {
++        if ((size = params->lengths[i]) < ETHERNET_HEADER) continue;
++        if (!(list = alloc_frame_list( frame_pool, batch, pos, size ))) break;
++        list->SourceHandle = filters;
++        if (!direction->outgoing)
++            list->NetBufferListInfo[NetBufferListFrameType] = ULongToPtr( *(const USHORT *)(batch->data + pos + 12) );
++        if (count) lists[count - 1]->Next = list;
++        lists[count++] = list;
++    }
++    if (!count) return;
++
++    TRACE( "%p: %u frames %s\n", filters, count, direction->outgoing ? "to send" : "received" );
++    if (direction->outgoing) wait_for_frames( direction, MAX_PENDING, 10000000 );
++    enter_filters( filters );
++    InterlockedExchangeAdd( &direction->pending, count );
++    irql = KeRaiseIrqlToDpcLevel();
++    if (direction->outgoing)
++        send_down( filters, NULL, lists[0], NDIS_DEFAULT_PORT_NUMBER, NDIS_SEND_FLAGS_DISPATCH_LEVEL );
++    else
++    {
++        flags = NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL;
++        if (direction->pending > MAX_PENDING) flags |= NDIS_RECEIVE_FLAGS_RESOURCES;
++        receive_up( filters, NULL, lists[0], NDIS_DEFAULT_PORT_NUMBER, count, flags );
++        if (flags & NDIS_RECEIVE_FLAGS_RESOURCES)
++        {
++            for (i = 0; i < count; i++) free_frame_list( lists[i] );
++            finish_frames( direction, count );
++        }
++    }
++    KeLowerIrql( irql );
++    leave_filters( filters );
++}
++
++static void WINAPI frames_thread( void *arg )
++{
++    struct direction *direction = arg;
++    struct net_read_params *params = calloc( 1, sizeof(*params) );
++    struct frame_batch *batch = NULL;
++
++    while (params && (batch || (batch = alloc_batch( NULL, READ_SIZE ))))
++    {
++        params->device = direction->device;
++        params->buffer = (ULONG_PTR)batch->data;
++        params->size = READ_SIZE;
++        if (WINE_UNIX_CALL( unix_net_read, params )) break;
++        pass_frames( direction, batch, params );
++        /* unless a driver has kept some of the frames there is room for the next ones */
++        if (batch->refs == 1) continue;
++        release_batch( batch );
++        batch = NULL;
++    }
++    if (batch) release_batch( batch );
++    free( params );
++}
++
++static void stop_direction( struct direction *direction )
++{
++    struct net_device_params params = { .device = direction->device };
++
++    if (!params.device) return;
++    if (direction->thread)
++    {
++        WINE_UNIX_CALL( unix_net_stop, &params );
++        KeWaitForSingleObject( direction->thread, Executive, KernelMode, FALSE, NULL );
++        ObDereferenceObject( direction->thread );
++        direction->thread = NULL;
++    }
++    direction->device = 0;
++    WINE_UNIX_CALL( unix_net_destroy, &params );
++}
++
++static NTSTATUS start_direction( struct direction *direction )
++{
++    NTSTATUS status;
++    HANDLE thread;
++
++    if ((status = PsCreateSystemThread( &thread, THREAD_ALL_ACCESS, NULL, 0, NULL, frames_thread, direction )))
++        return status;
++    ObReferenceObjectByHandle( thread, SYNCHRONIZE, NULL, KernelMode, &direction->thread, NULL );
++    ZwClose( thread );
++    return STATUS_SUCCESS;
++}
++
++/* Called while no frames get in, so the threads can wait for that. */
++static void stop_frames( struct filters *filters )
++{
++    if (!filters->in.device) return;
++    TRACE( "%p\n", filters );
++    filters->closed = FALSE;
++    KeSetEvent( &filters->opened, IO_NO_INCREMENT, FALSE );
++    stop_direction( &filters->in );
++    stop_direction( &filters->out );
++}
++
++/* Is there a driver that looks at frames, or has some of its own?  Without that they don't have to come here. */
++static BOOL needs_frames( const struct filters *filters )
++{
++    return find_upper( filters, NULL, SendNetBufferListsHandler ) ||
++           find_upper( filters, NULL, SendNetBufferListsCompleteHandler ) ||
++           find_upper( filters, NULL, ReceiveNetBufferListsHandler ) ||
++           find_upper( filters, NULL, ReturnNetBufferListsHandler );
++}
++
++static void start_frames( struct filters *filters )
++{
++    struct divert_open_params params = { .incoming = (ULONG_PTR)&filters->in.device,
++                                         .outgoing = (ULONG_PTR)&filters->out.device,
++                                         .if_index = filters->port->if_index };
++    NTSTATUS status;
++
++    if (filters->in.device || filters->failed) return;
++    if (!(status = WINE_UNIX_CALL( unix_divert_open, &params )) && !(status = start_direction( &filters->in )))
++        status = start_direction( &filters->out );
++    TRACE( "%p: %s, status %#lx\n", filters, debugstr_w(filters->port->name), status );
++    if (!status) return;
++    filters->failed = TRUE;
++    stop_frames( filters );
++}
++
++/* ---- requests ---- */
++
++static NDIS_STATUS request_down( struct filters *filters, struct filter_module *from, NDIS_OID_REQUEST *request )
++{
++    struct filter_module *module = find_lower( filters, from, OidRequestHandler );
++    NDIS_STATUS status;
++
++    /* a driver has to make a copy to pass it on, so there is one sender */
++    request->NdisReserved[0] = from;
++    if (module) status = module->chars.OidRequestHandler( module->context, request );
++    else status = port_request( &filters->open, request );
++    TRACE( "%p, %p: type %u, oid %#lx, status %#x\n", filters, from, request->RequestType,
++           request->DATA.QUERY_INFORMATION.Oid, status );
++    return status;
++}
++
++static NDIS_STATUS direct_request_down( struct filters *filters, struct filter_module *from, NDIS_OID_REQUEST *request )
++{
++    struct filter_module *module = find_lower( filters, from, DirectOidRequestHandler );
++
++    request->NdisReserved[0] = from;
++    if (module) return module->chars.DirectOidRequestHandler( module->context, request );
++    return NDIS_STATUS_NOT_SUPPORTED;
++}
++
++struct own_request
++{
++    NDIS_OID_REQUEST  request;
++    struct event_wait wait;
++};
++
++/* Sets something for all that is above the stack: there TCP/IP would be. */
++static void set_information( struct filters *filters, NDIS_OID oid, void *buffer, ULONG size )
++{
++    struct own_request *own;
++    unsigned int prev;
++    NDIS_STATUS status;
++
++    if (!(own = calloc( 1, sizeof(*own) + size ))) return;
++    KeInitializeEvent( &own->wait.event, NotificationEvent, FALSE );
++    own->request.Header.Type = NDIS_OBJECT_TYPE_OID_REQUEST;
++    own->request.Header.Revision = 1;
++    own->request.Header.Size = sizeof(own->request);
++    own->request.RequestType = NdisRequestSetInformation;
++    own->request.DATA.SET_INFORMATION.Oid = oid;
++    own->request.DATA.SET_INFORMATION.InformationBuffer = own + 1;
++    own->request.DATA.SET_INFORMATION.InformationBufferLength = size;
++    own->request.NdisReserved[1] = &own->wait;
++    memcpy( own + 1, buffer, size );
++
++    prev = lend_bindings();
++    status = request_down( filters, NULL, &own->request );
++    if (status == NDIS_STATUS_PENDING)
++    {
++        own->wait.status = NDIS_STATUS_PENDING;
++        wait_for_driver( &own->wait.event, &own->wait.status, "set information" );
++        /* it can still come */
++        if (own->wait.status == NDIS_STATUS_PENDING) own = NULL;
++    }
++    take_bindings_back( prev );
++    free( own );
++}
++
++static void send_default_requests( struct filters *filters )
++{
++    struct net_multicast_params params = { .if_index = filters->port->if_index };
++    ULONG filter = DEFAULT_FILTER;
++    BYTE groups[64][6];
++
++    params.list = (ULONG_PTR)groups;
++    params.count = ARRAY_SIZE(groups);
++    if (!WINE_UNIX_CALL( unix_net_multicast, &params ))
++        set_information( filters, OID_802_3_MULTICAST_LIST, groups, params.count * 6 );
++    set_information( filters, OID_GEN_CURRENT_PACKET_FILTER, &filter, sizeof(filter) );
++}
++
++/* ---- the stack ---- */
++
++static struct filters *filters_from_open( struct port_open *open )
++{
++    return CONTAINING_RECORD( open, struct filters, open );
++}
++
++static void link_changed( struct port_open *open )
++{
++    struct filters *filters = filters_from_open( open );
++    struct filter_module *module = find_upper( filters, NULL, StatusHandler );
++    NDIS_STATUS_INDICATION indication;
++    NDIS_LINK_STATE state;
++
++    if (!module) return;
++    get_link_indication( open->port, &indication, &state );
++    module->chars.StatusHandler( module->context, &indication );
++}
++
++static void closed( struct port_open *open )
++{
++}
++
++static void free_filters( struct port_open *open )
++{
++    free( filters_from_open( open ) );
++}
++
++static const struct open_ops filters_ops = { .link_changed = link_changed, .closed = closed, .free = free_filters };
++
++static struct filters *create_filters( struct port *port )
++{
++    struct filters *filters;
++
++    if (!(filters = calloc( 1, sizeof(*filters) ))) return NULL;
++    list_init( &filters->all );
++    list_init( &filters->modules );
++    filters->port = port;
++    filters->in.filters = filters->out.filters = filters;
++    filters->out.outgoing = TRUE;
++    KeInitializeEvent( &filters->in.returned, SynchronizationEvent, FALSE );
++    KeInitializeEvent( &filters->out.returned, SynchronizationEvent, FALSE );
++    KeInitializeEvent( &filters->opened, NotificationEvent, TRUE );
++    KeInitializeEvent( &filters->idle, SynchronizationEvent, FALSE );
++    filters->open.ops = &filters_ops;
++    filters->open.no_frames = TRUE;
++    filters->open.filter = DEFAULT_FILTER;
++    if (open_port( &filters->open, port ))
++    {
++        port->no_filters = TRUE;
++        free( filters );
++        return NULL;
++    }
++    return port->filters = filters;
++}
++
++static void destroy_filters( struct filters *filters )
++{
++    struct filter_module *module, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( module, next, &filters->all, struct filter_module, all_entry )
++    {
++        list_remove( &module->all_entry );
++        free( module );
++    }
++    filters->port->filters = NULL;
++    close_port( &filters->open );
++}
++
++static BOOL pause_module( struct filter_module *module, ULONG reason )
++{
++    NDIS_FILTER_PAUSE_PARAMETERS params = {{0}};
++    NDIS_STATUS status;
++    unsigned int prev;
++
++    if (!module->running) return TRUE;
++    params.Header.Type = NDIS_OBJECT_TYPE_FILTER_PAUSE_PARAMETERS;
++    params.Header.Revision = NDIS_FILTER_PAUSE_PARAMETERS_REVISION_1;
++    params.Header.Size = NDIS_SIZEOF_FILTER_PAUSE_PARAMETERS_REVISION_1;
++    params.PauseReason = reason;
++    KeResetEvent( &module->event );
++    module->status = NDIS_STATUS_SUCCESS;
++    prev = lend_bindings();
++    status = module->chars.PauseHandler( module->context, &params );
++    if (status == NDIS_STATUS_PENDING) status = wait_for_driver( &module->event, &module->status, "pause" );
++    take_bindings_back( prev );
++    TRACE( "%p: status %#x\n", module, status );
++    module->running = FALSE;
++    return !status;
++}
++
++static BOOL restart_module( struct filter_module *module, NDIS_RESTART_ATTRIBUTES *attributes )
++{
++    const struct port *port = module->filters->port;
++    const struct filter_module *lower = NULL;
++    NDIS_FILTER_RESTART_PARAMETERS params = {{0}};
++    NDIS_STATUS status;
++    unsigned int prev;
++
++    if (module->entry.prev != &module->filters->modules)
++        lower = LIST_ENTRY( module->entry.prev, struct filter_module, entry );
++    params.Header.Type = NDIS_OBJECT_TYPE_FILTER_RESTART_PARAMETERS;
++    params.Header.Revision = NDIS_FILTER_RESTART_PARAMETERS_REVISION_1;
++    params.Header.Size = NDIS_SIZEOF_FILTER_RESTART_PARAMETERS_REVISION_1;
++    params.MiniportMediaType = NdisMedium802_3;
++    params.MiniportPhysicalMediaType = port->type == IF_TYPE_IEEE80211 ? NdisPhysicalMediumNative802_11
++                                                                       : NdisPhysicalMedium802_3;
++    params.RestartAttributes = attributes;
++    params.LowerIfIndex = lower ? lower->if_index : port->if_index;
++    params.LowerIfNetLuid = lower ? lower->luid : port->luid;
++    KeResetEvent( &module->event );
++    module->status = NDIS_STATUS_SUCCESS;
++    module->restart = FALSE;
++    prev = lend_bindings();
++    status = module->chars.RestartHandler( module->context, &params );
++    if (status == NDIS_STATUS_PENDING) status = wait_for_driver( &module->event, &module->status, "restart" );
++    take_bindings_back( prev );
++    TRACE( "%p: status %#x\n", module, status );
++    return module->running = !status;
++}
++
++static void detach_module( struct filter_module *module )
++{
++    unsigned int prev;
++
++    TRACE( "%p: %s\n", module, debugstr_w(module->name) );
++    list_remove( &module->entry );
++    module->attached = FALSE;
++    prev = lend_bindings();
++    module->chars.DetachHandler( module->context );
++    take_bindings_back( prev );
++}
++
++/* no frames get in any more, and the drivers don't have any */
++static void suspend_filters( struct filters *filters, ULONG reason )
++{
++    struct filter_module *module;
++
++    KeResetEvent( &filters->opened );
++    InterlockedExchange( &filters->closed, TRUE );
++    while (filters->active) KeWaitForSingleObject( &filters->idle, Executive, KernelMode, FALSE, NULL );
++    LIST_FOR_EACH_ENTRY_REV( module, &filters->modules, struct filter_module, entry ) pause_module( module, reason );
++    if (!wait_for_frames( &filters->in, 0, 50000000 ) || !wait_for_frames( &filters->out, 0, 50000000 ))
++        ERR( "drivers still have %ld frames of %s\n", filters->in.pending + filters->out.pending,
++             debugstr_w(filters->port->name) );
++}
++
++static void resume_filters( struct filters *filters )
++{
++    NDIS_RESTART_ATTRIBUTES *attributes, *attribute;
++    struct filter_module *module, *next;
++    NDIS_STATUS status;
++    unsigned int prev;
++
++    LIST_FOR_EACH_ENTRY( module, &filters->modules, struct filter_module, entry )
++    {
++        if (!module->chars.SetFilterModuleOptionsHandler) continue;
++        prev = lend_bindings();
++        if ((status = module->chars.SetFilterModuleOptionsHandler( module->context )))
++            WARN( "%p: driver failed to set its options, status %#x\n", module, status );
++        take_bindings_back( prev );
++    }
++    if (needs_frames( filters )) start_frames( filters );
++
++    attributes = get_restart_attributes( filters->port );
++    LIST_FOR_EACH_ENTRY_SAFE( module, next, &filters->modules, struct filter_module, entry )
++        if (!restart_module( module, attributes )) detach_module( module );
++    while ((attribute = attributes))
++    {
++        attributes = attribute->Next;
++        ExFreePool( attribute );
++    }
++
++    if (!needs_frames( filters )) stop_frames( filters );
++    InterlockedExchange( &filters->closed, FALSE );
++    KeSetEvent( &filters->opened, IO_NO_INCREMENT, FALSE );
++    if (!list_empty( &filters->modules )) send_default_requests( filters );
++}
++
++static BOOL attach_module( struct filters *filters, struct filter_driver *driver )
++{
++    static LONG last_index;
++    static const BYTE no_offload[112] = { NDIS_OBJECT_TYPE_OFFLOAD, 1, sizeof(no_offload) };
++    const struct port *port = filters->port;
++    const UNICODE_STRING *guid = &driver->chars.UniqueName;
++    UNICODE_STRING name, adapter_name, adapter_description;
++    NDIS_FILTER_ATTACH_PARAMETERS params = {{0}};
++    struct filter_module *module, *upper;
++    const struct filter_module *lower;
++    BYTE offload[sizeof(no_offload)];
++    NDIS_STATUS status;
++    unsigned int prev;
++
++    if (!(module = calloc( 1, sizeof(*module) ))) return FALSE;
++    module->type = NDIS_TYPE_FILTER;
++    module->filters = filters;
++    module->driver = driver;
++    module->chars = driver->chars;
++    KeInitializeEvent( &module->event, NotificationEvent, FALSE );
++    module->if_index = 0x1000000 + InterlockedIncrement( &last_index );
++    module->luid.Info.NetLuidIndex = module->if_index & 0xffffff;
++    module->luid.Info.IfType = port->type;
++    swprintf( module->name, ARRAY_SIZE(module->name), L"%s-%.*s-0000", port->name + ARRAY_SIZE(L"\\Device\\") - 1,
++              min( guid->Length / sizeof(WCHAR), 38 ), guid->Buffer );
++    list_add_tail( &filters->all, &module->all_entry );
++
++    /* above all of its class */
++    LIST_FOR_EACH_ENTRY( upper, &filters->modules, struct filter_module, entry )
++        if (upper->driver->class > driver->class) break;
++    list_add_before( &upper->entry, &module->entry );
++    lower = module->entry.prev == &filters->modules ? NULL :
++            LIST_ENTRY( module->entry.prev, struct filter_module, entry );
++
++    params.Header.Type = NDIS_OBJECT_TYPE_FILTER_ATTACH_PARAMETERS;
++    if (driver->chars.MinorNdisVersion < 1)
++    {
++        params.Header.Revision = NDIS_FILTER_ATTACH_PARAMETERS_REVISION_1;
++        params.Header.Size = NDIS_SIZEOF_FILTER_ATTACH_PARAMETERS_REVISION_1;
++    }
++    else if (driver->chars.MinorNdisVersion < 20)
++    {
++        params.Header.Revision = NDIS_FILTER_ATTACH_PARAMETERS_REVISION_2;
++        params.Header.Size = NDIS_SIZEOF_FILTER_ATTACH_PARAMETERS_REVISION_2;
++    }
++    else if (driver->chars.MinorNdisVersion < 30)
++    {
++        params.Header.Revision = NDIS_FILTER_ATTACH_PARAMETERS_REVISION_3;
++        params.Header.Size = NDIS_SIZEOF_FILTER_ATTACH_PARAMETERS_REVISION_3;
++    }
++    else
++    {
++        params.Header.Revision = NDIS_FILTER_ATTACH_PARAMETERS_REVISION_4;
++        params.Header.Size = NDIS_SIZEOF_FILTER_ATTACH_PARAMETERS_REVISION_4;
++    }
++    RtlInitUnicodeString( &name, module->name );
++    RtlInitUnicodeString( &adapter_name, port->name );
++    RtlInitUnicodeString( &adapter_description, port->description );
++    memcpy( offload, no_offload, sizeof(offload) );
++    params.IfIndex = module->if_index;
++    params.NetLuid = module->luid;
++    params.FilterModuleGuidName = &name;
++    params.BaseMiniportIfIndex = port->if_index;
++    params.BaseMiniportInstanceName = &adapter_description;
++    params.BaseMiniportName = &adapter_name;
++    params.MediaConnectState = port->connected ? MediaConnectStateConnected : MediaConnectStateDisconnected;
++    params.MediaDuplexState = MediaDuplexStateFull;
++    params.XmitLinkSpeed = params.RcvLinkSpeed = port->speed;
++    params.MiniportMediaType = NdisMedium802_3;
++    params.MiniportPhysicalMediaType = port->type == IF_TYPE_IEEE80211 ? NdisPhysicalMediumNative802_11
++                                                                       : NdisPhysicalMedium802_3;
++    params.DefaultOffloadConfiguration = (struct _NDIS_OFFLOAD *)offload;
++    params.MacAddressLength = 6;
++    memcpy( params.CurrentMacAddress, port->mac, 6 );
++    params.BaseMiniportNetLuid = port->luid;
++    params.LowerIfIndex = lower ? lower->if_index : port->if_index;
++    params.LowerIfNetLuid = lower ? lower->luid : port->luid;
++    params.BaseMiniportIfConnectorPresent = TRUE;
++
++    prev = lend_bindings();
++    status = module->chars.AttachHandler( module, driver->context, &params );
++    take_bindings_back( prev );
++    TRACE( "%p: %s, status %#x\n", module, debugstr_w(module->name), status );
++    if ((module->attached = !status)) return TRUE;
++    list_remove( &module->entry );
++    return FALSE;
++}
++
++static struct filter_module *find_driver_module( struct filters *filters, const struct filter_driver *driver )
++{
++    struct filter_module *module;
++
++    LIST_FOR_EACH_ENTRY( module, &filters->all, struct filter_module, all_entry )
++        if (module->driver == driver) return module;
++    return NULL;
++}
++
++/* a driver that attaches, or wants to start again */
++static struct filter_driver *find_change( struct filters *filters, ULONG *reason )
++{
++    struct filter_module *module;
++    struct filter_driver *driver;
++
++    LIST_FOR_EACH_ENTRY( driver, &drivers, struct filter_driver, entry )
++    {
++        if (!driver->ready || !driver->suitable) continue;
++        *reason = NDIS_PAUSE_ATTACH_FILTER;
++        if (!(module = find_driver_module( filters, driver ))) return driver;
++        *reason = NDIS_PAUSE_FILTER_RESTART_STACK;
++        if (module->attached && module->restart) return driver;
++    }
++    return NULL;
++}
++
++static void update_port( struct port *port )
++{
++    struct filters *filters = port->filters;
++    struct filter_driver *driver;
++    struct filter_module *module, *next;
++    ULONG reason;
++
++    if (!port->present)
++    {
++        if (!filters) return;
++        suspend_filters( filters, NDIS_PAUSE_MINIPORT_DEVICE_REMOVE );
++        LIST_FOR_EACH_ENTRY_SAFE_REV( module, next, &filters->modules, struct filter_module, entry )
++            detach_module( module );
++        stop_frames( filters );
++        destroy_filters( filters );
++        return;
++    }
++    if (!filters && (port->no_filters || !(filters = create_filters( port )))) return;
++    if (!find_change( filters, &reason )) return;
++
++    suspend_filters( filters, reason );
++    LIST_FOR_EACH_ENTRY( driver, &drivers, struct filter_driver, entry )
++        if (driver->ready && driver->suitable && !find_driver_module( filters, driver ))
++            attach_module( filters, driver );
++    resume_filters( filters );
++}
++
++/* called with the lock for bindings */
++void update_filters(void)
++{
++    struct port *port;
++
++    LIST_FOR_EACH_ENTRY( port, &ports, struct port, entry )
++        if (port->filters || !list_empty( &drivers )) update_port( port );
++}
++
++static void remove_driver( struct filter_driver *driver )
++{
++    struct filter_module *module;
++    struct filters *filters;
++    struct port *port;
++
++    lock_bindings();
++    driver->ready = FALSE;
++    LIST_FOR_EACH_ENTRY( port, &ports, struct port, entry )
++    {
++        if (!(filters = port->filters) || !(module = find_driver_module( filters, driver ))) continue;
++        if (module->attached)
++        {
++            suspend_filters( filters, NDIS_PAUSE_DETACH_FILTER );
++            detach_module( module );
++            resume_filters( filters );
++        }
++        list_remove( &module->all_entry );
++        free( module );
++        if (list_empty( &filters->all )) destroy_filters( filters );
++    }
++    list_remove( &driver->entry );
++    unlock_bindings();
++
++    RtlFreeUnicodeString( &driver->chars.FriendlyName );
++    RtlFreeUnicodeString( &driver->chars.UniqueName );
++    RtlFreeUnicodeString( &driver->chars.ServiceName );
++    free( driver );
++}
++
++/* The installation of a driver says which adapters it is for, and where it belongs. */
++static void read_settings( struct filter_driver *driver )
++{
++    static const WCHAR *classes[] =
++    {
++        /* from the bottom */
++        L"provider_address", L"custom", L"diagnostic", L"failover", L"loadbalance", L"vpn", L"compression",
++        L"encryption", L"scheduler",
++    };
++    const UNICODE_STRING *guid = &driver->chars.UniqueName;
++    WCHAR path[160], buffer[256], *str, *next;
++    DWORD size;
++    UINT i;
++
++    driver->class = 1;
++    driver->suitable = TRUE;
++    swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Control\\Network\\"
++              L"{4D36E974-E325-11CE-BFC1-08002BE10318}\\%.*s\\Ndi", min( guid->Length / sizeof(WCHAR), 38 ), guid->Buffer );
++    size = sizeof(buffer);
++    if (!RegGetValueW( HKEY_LOCAL_MACHINE, path, L"FilterClass", RRF_RT_REG_SZ, NULL, buffer, &size ))
++        for (i = 0; i < ARRAY_SIZE(classes); i++) if (!_wcsicmp( buffer, classes[i] )) driver->class = i;
++
++    wcscat( path, L"\\Interfaces" );
++    size = sizeof(buffer);
++    if (RegGetValueW( HKEY_LOCAL_MACHINE, path, L"FilterMediaTypes", RRF_RT_REG_SZ, NULL, buffer, &size )) return;
++    driver->suitable = FALSE;
++    for (str = buffer; str; str = next)
++    {
++        if ((next = wcschr( str, ',' ))) *next++ = 0;
++        str += wcsspn( str, L" \t" );
++        str[wcscspn( str, L" \t" )] = 0;
++        if (!_wcsicmp( str, L"ethernet" ) || !_wcsicmp( str, L"wlan" )) driver->suitable = TRUE;
++    }
++    TRACE( "%p: class %u, suitable %u\n", driver, driver->class, driver->suitable );
++}
++
++static void WINAPI attach_new_filters( DRIVER_OBJECT *object, void *context, ULONG count )
++{
++    struct filter_driver *driver;
++
++    lock_bindings();
++    LIST_FOR_EACH_ENTRY( driver, &drivers, struct filter_driver, entry )
++        if (driver->driver == object) driver->ready = TRUE;
++    unlock_bindings();
++    update_bindings();
++}
++
++DRIVER_OBJECT *get_filter_driver( NDIS_HANDLE handle )
++{
++    if (*(enum ndis_type *)handle == NDIS_TYPE_FILTER) handle = ((struct filter_module *)handle)->driver;
++    return ((struct filter_driver *)handle)->driver;
++}
++
++NDIS_STATUS open_filter_key( NDIS_HANDLE handle, ULONG flags, HKEY *key )
++{
++    static const WCHAR machineW[] = L"\\Registry\\Machine\\";
++    static const WCHAR adaptersW[] = L"\\Parameters\\Adapters\\";
++    const struct filter_module *module = handle;
++    const UNICODE_STRING *service = &module->driver->driver->DriverExtension->ServiceKeyName;
++    ULONG skip = ARRAY_SIZE( machineW ) - 1, len = service->Length / sizeof(WCHAR);
++    NDIS_STATUS status = NDIS_STATUS_FAILURE;
++    WCHAR *path;
++
++    if (len <= skip || _wcsnicmp( service->Buffer, machineW, skip )) return NDIS_STATUS_FAILURE;
++    if (!(path = calloc( len + ARRAY_SIZE(adaptersW) + ARRAY_SIZE(module->name), sizeof(WCHAR) )))
++        return NDIS_STATUS_RESOURCES;
++    memcpy( path, service->Buffer + skip, (len - skip) * sizeof(WCHAR) );
++    wcscat( path, adaptersW );
++    wcscat( path, module->name );
++    /* {adapter} for all instances, or {adapter}\{filter}-0000 */
++    len = wcslen( path ) - wcslen( module->name ) + 38;
++    if (path[len]) path[len] = flags & NDIS_CONFIG_FLAG_FILTER_INSTANCE_CONFIGURATION ? '\\' : 0;
++    if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, key, NULL ))
++        status = NDIS_STATUS_SUCCESS;
++    free( path );
++    return status;
++}
++
++NDIS_STATUS set_filter_handlers( NDIS_HANDLE handle, const NDIS_FILTER_PARTIAL_CHARACTERISTICS *handlers )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p\n", handle );
++
++    if (module->type != NDIS_TYPE_FILTER) return NDIS_STATUS_INVALID_PARAMETER;
++    if (handlers->Header.Size < NDIS_SIZEOF_FILTER_PARTIAL_CHARACTERISTICS_REVISION_1)
++        return NDIS_STATUS_BAD_CHARACTERISTICS;
++    if (module->running) return NDIS_STATUS_FAILURE;
++    module->chars.SendNetBufferListsHandler = handlers->SendNetBufferListsHandler;
++    module->chars.SendNetBufferListsCompleteHandler = handlers->SendNetBufferListsCompleteHandler;
++    module->chars.CancelSendNetBufferListsHandler = handlers->CancelSendNetBufferListsHandler;
++    module->chars.ReceiveNetBufferListsHandler = handlers->ReceiveNetBufferListsHandler;
++    module->chars.ReturnNetBufferListsHandler = handlers->ReturnNetBufferListsHandler;
++    return NDIS_STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           NdisFRegisterFilterDriver   (NDIS.SYS.@)
++ */
++NDIS_STATUS WINAPI NdisFRegisterFilterDriver( DRIVER_OBJECT *object, NDIS_HANDLE context,
++                                              NDIS_FILTER_DRIVER_CHARACTERISTICS *chars, NDIS_HANDLE *handle )
++{
++    struct filter_driver *driver;
++    NDIS_STATUS status;
++
++    TRACE( "%p, %p, %s, version %u.%u\n", object, context,
++           debugstr_wn( chars->FriendlyName.Buffer, chars->FriendlyName.Length / sizeof(WCHAR) ),
++           chars->MajorNdisVersion, chars->MinorNdisVersion );
++
++    *handle = NULL;
++    if (chars->MajorNdisVersion != NDIS_FILTER_MAJOR_VERSION) return NDIS_STATUS_BAD_VERSION;
++    if (chars->Header.Type != NDIS_OBJECT_TYPE_FILTER_DRIVER_CHARACTERISTICS ||
++        chars->Header.Size < NDIS_SIZEOF_FILTER_DRIVER_CHARACTERISTICS_REVISION_1 ||
++        !chars->AttachHandler || !chars->DetachHandler || !chars->RestartHandler || !chars->PauseHandler)
++        return NDIS_STATUS_BAD_CHARACTERISTICS;
++    if (__wine_init_unix_call()) return NDIS_STATUS_FAILURE;
++
++    if (!(driver = calloc( 1, sizeof(*driver) ))) return NDIS_STATUS_RESOURCES;
++    driver->type = NDIS_TYPE_FILTER_DRIVER;
++    driver->driver = object;
++    driver->context = context;
++    memcpy( &driver->chars, chars, min( chars->Header.Size, sizeof(*chars) ) );
++    RtlDuplicateUnicodeString( 1, &chars->FriendlyName, &driver->chars.FriendlyName );
++    RtlDuplicateUnicodeString( 1, &chars->UniqueName, &driver->chars.UniqueName );
++    RtlDuplicateUnicodeString( 1, &chars->ServiceName, &driver->chars.ServiceName );
++    read_settings( driver );
++
++    lock_bindings();
++    if (!frame_pool) frame_pool = create_frame_pool();
++    if (writing_index == TLS_OUT_OF_INDEXES) writing_index = TlsAlloc();
++    start_watcher();
++    list_add_tail( &drivers, &driver->entry );
++    unlock_bindings();
++
++    *handle = driver;
++    if (driver->chars.SetOptionsHandler && (status = driver->chars.SetOptionsHandler( driver, context )))
++    {
++        WARN( "driver failed to set its options, status %#x\n", status );
++        *handle = NULL;
++        remove_driver( driver );
++        return status;
++    }
++    /* after its DriverEntry, because it doesn't have to be prepared for this earlier */
++    __wine_call_after_driver_entry( object, attach_new_filters, NULL );
++    return NDIS_STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           NdisFDeregisterFilterDriver   (NDIS.SYS.@)
++ */
++void WINAPI NdisFDeregisterFilterDriver( NDIS_HANDLE handle )
++{
++    TRACE( "%p\n", handle );
++
++    remove_driver( handle );
++}
++
++/***********************************************************************
++ *           NdisFSetAttributes   (NDIS.SYS.@)
++ */
++NDIS_STATUS WINAPI NdisFSetAttributes( NDIS_HANDLE handle, NDIS_HANDLE context, NDIS_FILTER_ATTRIBUTES *attributes )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, %p, flags %#lx\n", handle, context, attributes->Flags );
++
++    if (attributes->Header.Type != NDIS_OBJECT_TYPE_FILTER_ATTRIBUTES ||
++        attributes->Header.Size < NDIS_SIZEOF_FILTER_ATTRIBUTES_REVISION_1) return NDIS_STATUS_BAD_CHARACTERISTICS;
++    module->context = context;
++    return NDIS_STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           NdisFRestartComplete   (NDIS.SYS.@)
++ */
++void WINAPI NdisFRestartComplete( NDIS_HANDLE handle, NDIS_STATUS status )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, status %#x\n", handle, status );
++
++    module->status = status;
++    KeSetEvent( &module->event, IO_NO_INCREMENT, FALSE );
++}
++
++/***********************************************************************
++ *           NdisFPauseComplete   (NDIS.SYS.@)
++ */
++void WINAPI NdisFPauseComplete( NDIS_HANDLE handle )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p\n", handle );
++
++    KeSetEvent( &module->event, IO_NO_INCREMENT, FALSE );
++}
++
++/***********************************************************************
++ *           NdisFRestartFilter   (NDIS.SYS.@)
++ */
++NDIS_STATUS WINAPI NdisFRestartFilter( NDIS_HANDLE handle )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p\n", handle );
++
++    module->restart = TRUE;
++    queue_binding_update();
++    return NDIS_STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           NdisFSendNetBufferLists   (NDIS.SYS.@)
++ */
++void WINAPI NdisFSendNetBufferLists( NDIS_HANDLE handle, NET_BUFFER_LIST *lists, NDIS_PORT_NUMBER port, ULONG flags )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, %p, flags %#lx\n", handle, lists, flags );
++
++    if (lists) send_down( module->filters, module, lists, port, flags );
++}
++
++/***********************************************************************
++ *           NdisFSendNetBufferListsComplete   (NDIS.SYS.@)
++ */
++void WINAPI NdisFSendNetBufferListsComplete( NDIS_HANDLE handle, NET_BUFFER_LIST *lists, ULONG flags )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, %p, flags %#lx\n", handle, lists, flags );
++
++    if (lists) complete_up( module->filters, module, lists, flags );
++}
++
++/***********************************************************************
++ *           NdisFIndicateReceiveNetBufferLists   (NDIS.SYS.@)
++ */
++void WINAPI NdisFIndicateReceiveNetBufferLists( NDIS_HANDLE handle, NET_BUFFER_LIST *lists, NDIS_PORT_NUMBER port,
++                                                ULONG count, ULONG flags )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, %p, count %lu, flags %#lx\n", handle, lists, count, flags );
++
++    if (lists) receive_up( module->filters, module, lists, port, count, flags );
++}
++
++/***********************************************************************
++ *           NdisFReturnNetBufferLists   (NDIS.SYS.@)
++ */
++void WINAPI NdisFReturnNetBufferLists( NDIS_HANDLE handle, NET_BUFFER_LIST *lists, ULONG flags )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, %p, flags %#lx\n", handle, lists, flags );
++
++    if (lists) return_down( module->filters, module, lists, flags );
++}
++
++/***********************************************************************
++ *           NdisFCancelSendNetBufferLists   (NDIS.SYS.@)
++ */
++void WINAPI NdisFCancelSendNetBufferLists( NDIS_HANDLE handle, void *id )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, %p\n", handle, id );
++
++    /* the adapter has sent them at once */
++    if ((module = find_lower( module->filters, module, CancelSendNetBufferListsHandler )))
++        module->chars.CancelSendNetBufferListsHandler( module->context, id );
++}
++
++/***********************************************************************
++ *           NdisFOidRequest   (NDIS.SYS.@)
++ */
++NDIS_STATUS WINAPI NdisFOidRequest( NDIS_HANDLE handle, NDIS_OID_REQUEST *request )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, %p\n", handle, request );
++
++    if (request->Header.Type != NDIS_OBJECT_TYPE_OID_REQUEST) return NDIS_STATUS_INVALID_PARAMETER;
++    return request_down( module->filters, module, request );
++}
++
++/***********************************************************************
++ *           NdisFOidRequestComplete   (NDIS.SYS.@)
++ */
++void WINAPI NdisFOidRequestComplete( NDIS_HANDLE handle, NDIS_OID_REQUEST *request, NDIS_STATUS status )
++{
++    const struct filter_module *sender = request->NdisReserved[0];
++    struct event_wait *wait;
++
++    TRACE( "%p, %p, status %#x\n", handle, request, status );
++
++    if (sender)
++    {
++        if (sender->chars.OidRequestCompleteHandler)
++            sender->chars.OidRequestCompleteHandler( sender->context, request, status );
++        return;
++    }
++    wait = request->NdisReserved[1];
++    wait->status = status;
++    KeSetEvent( &wait->event, IO_NO_INCREMENT, FALSE );
++}
++
++/***********************************************************************
++ *           NdisFCancelOidRequest   (NDIS.SYS.@)
++ */
++void WINAPI NdisFCancelOidRequest( NDIS_HANDLE handle, void *id )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, %p\n", handle, id );
++
++    if ((module = find_lower( module->filters, module, CancelOidRequestHandler )))
++        module->chars.CancelOidRequestHandler( module->context, id );
++}
++
++/***********************************************************************
++ *           NdisFDirectOidRequest   (NDIS.SYS.@)
++ */
++NDIS_STATUS WINAPI NdisFDirectOidRequest( NDIS_HANDLE handle, NDIS_OID_REQUEST *request )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, type %u, oid %#lx\n", handle, request->RequestType, request->DATA.QUERY_INFORMATION.Oid );
++
++    return direct_request_down( module->filters, module, request );
++}
++
++/***********************************************************************
++ *           NdisFDirectOidRequestComplete   (NDIS.SYS.@)
++ */
++void WINAPI NdisFDirectOidRequestComplete( NDIS_HANDLE handle, NDIS_OID_REQUEST *request, NDIS_STATUS status )
++{
++    const struct filter_module *sender = request->NdisReserved[0];
++
++    TRACE( "%p, %p, status %#x\n", handle, request, status );
++
++    if (sender && sender->chars.DirectOidRequestCompleteHandler)
++        sender->chars.DirectOidRequestCompleteHandler( sender->context, request, status );
++}
++
++/***********************************************************************
++ *           NdisFCancelDirectOidRequest   (NDIS.SYS.@)
++ */
++void WINAPI NdisFCancelDirectOidRequest( NDIS_HANDLE handle, void *id )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, %p\n", handle, id );
++
++    if ((module = find_lower( module->filters, module, CancelDirectOidRequestHandler )))
++        module->chars.CancelDirectOidRequestHandler( module->context, id );
++}
++
++/***********************************************************************
++ *           NdisFSynchronousOidRequest   (NDIS.SYS.@)
++ */
++NDIS_STATUS WINAPI NdisFSynchronousOidRequest( NDIS_HANDLE handle, NDIS_OID_REQUEST *request )
++{
++    TRACE( "%p, type %u, oid %#lx\n", handle, request->RequestType, request->DATA.QUERY_INFORMATION.Oid );
++
++    /* only for receive side scaling, which the adapters don't have */
++    return NDIS_STATUS_NOT_SUPPORTED;
++}
++
++/***********************************************************************
++ *           NdisFIndicateStatus   (NDIS.SYS.@)
++ */
++void WINAPI NdisFIndicateStatus( NDIS_HANDLE handle, NDIS_STATUS_INDICATION *indication )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, status %#x\n", handle, indication->StatusCode );
++
++    if ((module = find_upper( module->filters, module, StatusHandler )))
++        module->chars.StatusHandler( module->context, indication );
++}
++
++/***********************************************************************
++ *           NdisFNetPnPEvent   (NDIS.SYS.@)
++ */
++NDIS_STATUS WINAPI NdisFNetPnPEvent( NDIS_HANDLE handle, NET_PNP_EVENT_NOTIFICATION *notification )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, event %u\n", handle, notification->NetPnPEvent.NetEvent );
++
++    if (!(module = find_upper( module->filters, module, NetPnPEventHandler ))) return NDIS_STATUS_SUCCESS;
++    return module->chars.NetPnPEventHandler( module->context, notification );
++}
++
++/***********************************************************************
++ *           NdisFDevicePnPEventNotify   (NDIS.SYS.@)
++ */
++void WINAPI NdisFDevicePnPEventNotify( NDIS_HANDLE handle, NET_DEVICE_PNP_EVENT *event )
++{
++    struct filter_module *module = handle;
++
++    TRACE( "%p, event %u\n", handle, event->DevicePnPEvent );
++
++    if ((module = find_lower( module->filters, module, DevicePnPEventNotifyHandler )))
++        module->chars.DevicePnPEventNotifyHandler( module->context, event );
++}
++
++/***********************************************************************
++ *           NdisFGetOptionalSwitchHandlers   (NDIS.SYS.@)
++ */
++NDIS_STATUS WINAPI NdisFGetOptionalSwitchHandlers( NDIS_HANDLE handle, void **context, void *handlers )
++{
++    TRACE( "%p\n", handle );
++
++    /* the adapters aren't a virtual switch */
++    return NDIS_STATUS_NOT_SUPPORTED;
++}
+diff --git a/dlls/ndis.sys/lib.c b/dlls/ndis.sys/lib.c
+index f43ed708..ed3a8dab 100644
+--- a/dlls/ndis.sys/lib.c
++++ b/dlls/ndis.sys/lib.c
+@@ -149,6 +149,16 @@ void *WINAPI NdisAllocateMemoryWithTagPriority( NDIS_HANDLE handle, UINT length,
+     return ExAllocatePoolWithTag( NonPagedPool, length, tag );
+ }
+ 
++/***********************************************************************
++ *           NdisWriteEventLogEntry   (NDIS.SYS.@)
++ */
++NDIS_STATUS WINAPI NdisWriteEventLogEntry( void *log, NDIS_STATUS code, ULONG value, USHORT count, void *strings,
++                                           ULONG size, void *data )
++{
++    WARN( "%p, code %#x, value %#lx, %u strings, %lu bytes\n", log, code, value, count, size );
++    return NDIS_STATUS_SUCCESS;
++}
++
+ /***********************************************************************
+  *           NdisFreeMemory   (NDIS.SYS.@)
+  */
+diff --git a/dlls/ndis.sys/miniport.c b/dlls/ndis.sys/miniport.c
+index 450cc6c4..1146fe03 100644
+--- a/dlls/ndis.sys/miniport.c
++++ b/dlls/ndis.sys/miniport.c
+@@ -104,6 +104,7 @@ static DRIVER_OBJECT *get_handle_driver( NDIS_HANDLE handle )
+     if (*type == NDIS_TYPE_DRIVER) return ((struct ndis_driver *)handle)->driver;
+     if (*type == NDIS_TYPE_ADAPTER) return ((struct ndis_adapter *)handle)->driver->driver;
+     if (*type == NDIS_TYPE_PROTOCOL) return ((struct protocol *)handle)->driver;
++    if (*type == NDIS_TYPE_FILTER_DRIVER || *type == NDIS_TYPE_FILTER) return get_filter_driver( handle );
+     return NULL;
+ }
+ 
+@@ -906,6 +907,8 @@ void WINAPI NdisMDeregisterMiniportDriver( NDIS_HANDLE handle )
+  */
+ NDIS_STATUS WINAPI NdisSetOptionalHandlers( NDIS_HANDLE handle, NDIS_OBJECT_HEADER *handlers )
+ {
++    if (handlers->Type == NDIS_OBJECT_TYPE_FILTER_PARTIAL_CHARACTERISTICS)
++        return set_filter_handlers( handle, (const NDIS_FILTER_PARTIAL_CHARACTERISTICS *)handlers );
+     FIXME( "%p, type %#x: not used\n", handle, handlers->Type );
+     return NDIS_STATUS_SUCCESS;
+ }
+diff --git a/dlls/ndis.sys/ndis.sys.spec b/dlls/ndis.sys/ndis.sys.spec
+index 980d439d..f3a8b50c 100644
+--- a/dlls/ndis.sys/ndis.sys.spec
++++ b/dlls/ndis.sys/ndis.sys.spec
+@@ -115,6 +115,28 @@
+ @ stdcall NdisDprFreePacketNonInterlocked(ptr) NdisFreePacket
+ @ stdcall NdisDprReleaseSpinLock(ptr)
+ @ stdcall NdisEqualString(ptr ptr long)
++@ stdcall NdisFCancelDirectOidRequest(ptr ptr)
++@ stdcall NdisFCancelOidRequest(ptr ptr)
++@ stdcall NdisFCancelSendNetBufferLists(ptr ptr)
++@ stdcall NdisFDeregisterFilterDriver(ptr)
++@ stdcall NdisFDevicePnPEventNotify(ptr ptr)
++@ stdcall NdisFDirectOidRequest(ptr ptr)
++@ stdcall NdisFDirectOidRequestComplete(ptr ptr long)
++@ stdcall NdisFGetOptionalSwitchHandlers(ptr ptr ptr)
++@ stdcall NdisFIndicateReceiveNetBufferLists(ptr ptr long long long)
++@ stdcall NdisFIndicateStatus(ptr ptr)
++@ stdcall NdisFNetPnPEvent(ptr ptr)
++@ stdcall NdisFOidRequest(ptr ptr)
++@ stdcall NdisFOidRequestComplete(ptr ptr long)
++@ stdcall NdisFPauseComplete(ptr)
++@ stdcall NdisFRegisterFilterDriver(ptr ptr ptr ptr)
++@ stdcall NdisFRestartComplete(ptr long)
++@ stdcall NdisFRestartFilter(ptr)
++@ stdcall NdisFReturnNetBufferLists(ptr ptr long)
++@ stdcall NdisFSendNetBufferLists(ptr ptr long long)
++@ stdcall NdisFSendNetBufferListsComplete(ptr ptr long)
++@ stdcall NdisFSetAttributes(ptr ptr ptr)
++@ stdcall NdisFSynchronousOidRequest(ptr ptr)
+ @ stdcall NdisFreeBuffer(ptr)
+ @ stdcall NdisFreeBufferPool(ptr)
+ @ stdcall NdisFreeCloneNetBufferList(ptr long)
+@@ -348,7 +370,7 @@
+ @ stdcall NdisWaitEvent(ptr long)
+ @ stdcall NdisWriteConfiguration(ptr ptr ptr ptr)
+ @ varargs NdisWriteErrorLogEntry(ptr long long)
+-@ stub NdisWriteEventLogEntry
++@ stdcall NdisWriteEventLogEntry(ptr long long long ptr long ptr)
+ @ stub NdisWritePciSlotInformation
+ @ stub NdisWritePcmciaAttributeMemory
+ @ stub TrFilterDprIndicateReceive
+diff --git a/dlls/ndis.sys/ndis_private.h b/dlls/ndis.sys/ndis_private.h
+index 6ec76bae..197361fb 100644
+--- a/dlls/ndis.sys/ndis_private.h
++++ b/dlls/ndis.sys/ndis_private.h
+@@ -40,6 +40,8 @@ enum ndis_type
+     NDIS_TYPE_CONFIGURATION,
+     NDIS_TYPE_PROTOCOL,
+     NDIS_TYPE_OPEN,
++    NDIS_TYPE_FILTER_DRIVER,
++    NDIS_TYPE_FILTER,
+ };
+ 
+ struct ndis_driver
+@@ -219,6 +221,8 @@ struct port
+     LONG             users;          /* the opens, until nothing uses them any more */
+     net_device_t     device;
+     void            *thread;         /* reads frames */
++    struct filters  *filters;
++    BOOL             no_filters;     /* this isn't possible */
+ };
+ 
+ struct port_open;
+@@ -244,6 +248,7 @@ struct port_open
+     BOOL                   paused;       /* the driver wasn't told yet that it can start */
+     BOOL                   unbind;       /* the driver wants to be asked to close it */
+     BOOL                   unbound;      /* and was asked */
++    BOOL                   no_frames;    /* gets them in another way */
+     ULONG                  filter;
+     ULONG                  lookahead;
+     ULONG                  group_count;
+@@ -276,6 +281,9 @@ extern NDIS_STATUS port_query( struct port_open *open, NDIS_OID oid, void *buffe
+ extern NDIS_STATUS port_set( struct port_open *open, NDIS_OID oid, const void *buffer, ULONG size, UINT *read, UINT *needed );
+ extern void get_link_state( const struct port *port, NDIS_LINK_STATE *state );
+ extern const NDIS_OID *get_supported_oids( ULONG *size );
++extern NDIS_STATUS port_request( struct port_open *open, NDIS_OID_REQUEST *request );
++extern NDIS_RESTART_ATTRIBUTES *get_restart_attributes( const struct port *port );
++extern void get_link_indication( const struct port *port, NDIS_STATUS_INDICATION *indication, NDIS_LINK_STATE *state );
+ 
+ /* protocol.c */
+ 
+@@ -329,6 +337,11 @@ struct event_wait
+ 
+ extern void lock_bindings(void);
+ extern void unlock_bindings(void);
++extern unsigned int lend_bindings(void);
++extern void take_bindings_back( unsigned int prev );
++extern NDIS_STATUS wait_for_driver( KEVENT *event, const NDIS_STATUS *status, const char *what );
++extern void start_watcher(void);
++extern void update_bindings(void);
+ extern NDIS_STATUS add_protocol( struct protocol *protocol, const void *caller );
+ extern void remove_protocol( struct protocol *protocol );
+ extern NDIS_STATUS open_adapter( struct port_open *open, const UNICODE_STRING *name );
+@@ -336,4 +349,11 @@ extern void queue_binding_update(void);
+ extern NDIS_STATUS get_open6_description( UNICODE_STRING *name, NDIS_HANDLE handle );
+ extern NDIS_STATUS get_adapter_description( const struct port *port, UNICODE_STRING *name );
+ 
++/* filter.c */
++
++extern void update_filters(void);
++extern DRIVER_OBJECT *get_filter_driver( NDIS_HANDLE handle );
++extern NDIS_STATUS set_filter_handlers( NDIS_HANDLE handle, const NDIS_FILTER_PARTIAL_CHARACTERISTICS *handlers );
++extern NDIS_STATUS open_filter_key( NDIS_HANDLE handle, ULONG flags, HKEY *key );
++
+ #endif /* __WINE_NDIS_PRIVATE_H */
+diff --git a/dlls/ndis.sys/port.c b/dlls/ndis.sys/port.c
+index fa6a5e61..aed390b7 100644
+--- a/dlls/ndis.sys/port.c
++++ b/dlls/ndis.sys/port.c
+@@ -291,7 +291,7 @@ static void destroy_open( struct port_open *open )
+     InterlockedDecrement( &open->port->users );
+     release_port( open->port );
+     open->ops->free( open );
+-    InterlockedDecrement( &protocol->open_count );
++    if (protocol) InterlockedDecrement( &protocol->open_count );
+     /* the last one closes the port */
+     queue_binding_update();
+ }
+@@ -352,7 +352,8 @@ static void deliver_frames( struct port *port, const struct frame *frames, unsig
+     opens = grab_opens( port, except, buffer, &open_count );
+     irql = KeRaiseIrqlToDpcLevel();
+     for (i = 0; i < open_count; i++)
+-        if (opens[i]->filter && !opens[i]->closing) opens[i]->ops->receive( opens[i], frames, count );
++        if (opens[i]->filter && !opens[i]->closing && !opens[i]->no_frames)
++            opens[i]->ops->receive( opens[i], frames, count );
+     KeLowerIrql( irql );
+     for (i = 0; i < open_count; i++) release_open( opens[i] );
+     if (opens != buffer) free( opens );
+@@ -410,7 +411,7 @@ BOOL port_send( struct port_open *sender, const struct net_piece *pieces, unsign
+ 
+     EnterCriticalSection( &port->cs );
+     LIST_FOR_EACH_ENTRY( open, &port->opens, struct port_open, entry )
+-        if (open->filter && (open != sender || loopback)) wanted = TRUE;
++        if (open->filter && !open->no_frames && (open != sender || loopback)) wanted = TRUE;
+     LeaveCriticalSection( &port->cs );
+     if (!wanted) return TRUE;
+ 
+@@ -447,9 +448,12 @@ static void update_port_filter( struct port *port )
+     groups = malloc( max( count, 1 ) * 6 );
+     LIST_FOR_EACH_ENTRY( open, &port->opens, struct port_open, entry )
+     {
+-        if (open->filter) params.receive = TRUE;
+-        if (open->filter & NDIS_PACKET_TYPE_PROMISCUOUS) params.promiscuous = params.sent = TRUE;
+-        if (open->filter & NDIS_PACKET_TYPE_ALL_LOCAL) params.sent = TRUE;
++        if (open->filter & NDIS_PACKET_TYPE_PROMISCUOUS) params.promiscuous = TRUE;
++        if (open->filter && !open->no_frames)
++        {
++            params.receive = TRUE;
++            if (open->filter & (NDIS_PACKET_TYPE_PROMISCUOUS | NDIS_PACKET_TYPE_ALL_LOCAL)) params.sent = TRUE;
++        }
+         if (open->filter & NDIS_PACKET_TYPE_ALL_MULTICAST) params.all_multicast = TRUE;
+         if (groups && (open->filter & NDIS_PACKET_TYPE_MULTICAST))
+         {
+@@ -631,6 +635,10 @@ void update_ports(void)
+     {
+         if (port->present && !port->found) TRACE( "%p has gone\n", port );
+         if (!port->found) port->present = FALSE;
++        /* there can be filter drivers now that see the frames earlier */
++        EnterCriticalSection( &port->cs );
++        update_port_filter( port );
++        LeaveCriticalSection( &port->cs );
+     }
+ }
+ 
+@@ -660,6 +668,46 @@ void get_link_state( const struct port *port, NDIS_LINK_STATE *state )
+     state->PauseFunctions = NdisPauseFunctionsUnknown;
+ }
+ 
++void get_link_indication( const struct port *port, NDIS_STATUS_INDICATION *indication, NDIS_LINK_STATE *state )
++{
++    get_link_state( port, state );
++    memset( indication, 0, sizeof(*indication) );
++    indication->Header.Type = NDIS_OBJECT_TYPE_STATUS_INDICATION;
++    indication->Header.Revision = 1;
++    indication->Header.Size = sizeof(*indication);
++    indication->StatusCode = NDIS_STATUS_LINK_STATE;
++    indication->StatusBuffer = state;
++    indication->StatusBufferSize = sizeof(*state);
++}
++
++/* What drivers hear about an adapter that starts.  Filter drivers may change it, and free parts of it. */
++NDIS_RESTART_ATTRIBUTES *get_restart_attributes( const struct port *port )
++{
++    ULONG size = offsetof( NDIS_RESTART_ATTRIBUTES, Data[sizeof(NDIS_RESTART_GENERAL_ATTRIBUTES)] );
++    NDIS_RESTART_GENERAL_ATTRIBUTES *general;
++    NDIS_RESTART_ATTRIBUTES *attributes;
++
++    if (!(attributes = ExAllocatePoolWithTag( NonPagedPool, size, NDIS_TAG ))) return NULL;
++    memset( attributes, 0, size );
++    attributes->Oid = OID_GEN_MINIPORT_RESTART_ATTRIBUTES;
++    attributes->DataLength = sizeof(*general);
++    general = (NDIS_RESTART_GENERAL_ATTRIBUTES *)attributes->Data;
++    general->Header.Type = NDIS_OBJECT_TYPE_RESTART_GENERAL_ATTRIBUTES;
++    general->Header.Revision = 1;
++    general->Header.Size = NDIS_SIZEOF_RESTART_GENERAL_ATTRIBUTES_REVISION_1;
++    general->MtuSize = port->mtu;
++    general->MaxXmitLinkSpeed = general->MaxRcvLinkSpeed = port->speed;
++    general->LookaheadSize = port->mtu;
++    general->MacOptions = MAC_OPTIONS;
++    general->SupportedPacketFilters = SUPPORTED_FILTERS;
++    general->MaxMulticastListSize = MAX_GROUPS;
++    general->AccessType = NET_IF_ACCESS_BROADCAST;
++    general->ConnectionType = NET_IF_CONNECTION_DEDICATED;
++    general->SupportedStatistics = SUPPORTED_STATISTICS;
++    general->SupportedOidList = (NDIS_OID *)get_supported_oids( &general->SupportedOidListLength );
++    return attributes;
++}
++
+ const NDIS_OID *get_supported_oids( ULONG *size )
+ {
+     *size = sizeof(supported_oids);
+@@ -950,3 +998,24 @@ NDIS_STATUS port_set( struct port_open *open, NDIS_OID oid, const void *buffer,
+     LeaveCriticalSection( &port->cs );
+     return status;
+ }
++
++NDIS_STATUS port_request( struct port_open *open, NDIS_OID_REQUEST *request )
++{
++    switch (request->RequestType)
++    {
++    case NdisRequestQueryInformation:
++    case NdisRequestQueryStatistics:
++        return port_query( open, request->DATA.QUERY_INFORMATION.Oid,
++                           request->DATA.QUERY_INFORMATION.InformationBuffer,
++                           request->DATA.QUERY_INFORMATION.InformationBufferLength,
++                           &request->DATA.QUERY_INFORMATION.BytesWritten,
++                           &request->DATA.QUERY_INFORMATION.BytesNeeded );
++    case NdisRequestSetInformation:
++        return port_set( open, request->DATA.SET_INFORMATION.Oid,
++                         request->DATA.SET_INFORMATION.InformationBuffer,
++                         request->DATA.SET_INFORMATION.InformationBufferLength,
++                         &request->DATA.SET_INFORMATION.BytesRead, &request->DATA.SET_INFORMATION.BytesNeeded );
++    default:
++        return NDIS_STATUS_NOT_SUPPORTED;
++    }
++}
+diff --git a/dlls/ndis.sys/protocol.c b/dlls/ndis.sys/protocol.c
+index 427271d2..129d782b 100644
+--- a/dlls/ndis.sys/protocol.c
++++ b/dlls/ndis.sys/protocol.c
+@@ -102,7 +102,7 @@ void unlock_bindings(void)
+ }
+ 
+ /* before and after a function of the driver is called */
+-static unsigned int lend_bindings(void)
++unsigned int lend_bindings(void)
+ {
+     unsigned int prev = lent_count;
+ 
+@@ -111,7 +111,7 @@ static unsigned int lend_bindings(void)
+     return prev;
+ }
+ 
+-static void take_bindings_back( unsigned int prev )
++void take_bindings_back( unsigned int prev )
+ {
+     KeWaitForSingleObject( &bindings_lent, Executive, KernelMode, FALSE, NULL );
+     lent_count = prev;
+@@ -141,7 +141,7 @@ static void return_bindings( BOOL borrowed )
+ }
+ 
+ /* What a driver has started it finishes sooner or later, but nothing else can go on until then. */
+-static NDIS_STATUS wait_for_driver( KEVENT *event, const NDIS_STATUS *status, const char *what )
++NDIS_STATUS wait_for_driver( KEVENT *event, const NDIS_STATUS *status, const char *what )
+ {
+     LARGE_INTEGER timeout = { .QuadPart = -300000000 };
+ 
+@@ -229,28 +229,11 @@ static NDIS_STATUS send_event( struct protocol *protocol, struct port_open *open
+ static void restart_open( struct port_open *open )
+ {
+     const struct port *port = open->port;
+-    NDIS_RESTART_GENERAL_ATTRIBUTES *general;
+     NDIS_PROTOCOL_RESTART_PARAMETERS params = {{0}};
+     NDIS_RESTART_ATTRIBUTES *attributes;
+ 
+     open->paused = FALSE;
+-    if (!(attributes = calloc( 1, offsetof( NDIS_RESTART_ATTRIBUTES, Data[sizeof(*general)] ) ))) return;
+-    attributes->Oid = OID_GEN_MINIPORT_RESTART_ATTRIBUTES;
+-    attributes->DataLength = sizeof(*general);
+-    general = (NDIS_RESTART_GENERAL_ATTRIBUTES *)attributes->Data;
+-    general->Header.Type = NDIS_OBJECT_TYPE_RESTART_GENERAL_ATTRIBUTES;
+-    general->Header.Revision = 1;
+-    general->Header.Size = NDIS_SIZEOF_RESTART_GENERAL_ATTRIBUTES_REVISION_1;
+-    general->MtuSize = port->mtu;
+-    general->MaxXmitLinkSpeed = general->MaxRcvLinkSpeed = port->speed;
+-    general->LookaheadSize = port->mtu;
+-    general->MacOptions = MAC_OPTIONS;
+-    general->SupportedPacketFilters = SUPPORTED_FILTERS;
+-    general->MaxMulticastListSize = 1024;
+-    general->AccessType = NET_IF_ACCESS_BROADCAST;
+-    general->ConnectionType = NET_IF_CONNECTION_DEDICATED;
+-    general->SupportedStatistics = SUPPORTED_STATISTICS;
+-    general->SupportedOidList = (NDIS_OID *)get_supported_oids( &general->SupportedOidListLength );
++    if (!(attributes = get_restart_attributes( port ))) return;
+ 
+     params.Header.Type = NDIS_OBJECT_TYPE_PROTOCOL_RESTART_PARAMETERS;
+     params.Header.Revision = 1;
+@@ -259,7 +242,7 @@ static void restart_open( struct port_open *open )
+     params.BoundIfIndex = port->if_index;
+     params.BoundIfNetluid = port->luid;
+     send_event( open->protocol, open, NetEventRestart, &params, sizeof(params) );
+-    free( attributes );
++    ExFreePool( attributes );
+ }
+ 
+ /* an adapter that the driver has open, and one of these: hasn't been told to use, should close */
+@@ -342,7 +325,7 @@ static void bind_protocol( struct protocol *protocol, struct port *port )
+     else TRACE( "%p: driver doesn't bind to %s, status %#x\n", protocol, debugstr_w(port->name), status );
+ }
+ 
+-static void update_bindings(void)
++void update_bindings(void)
+ {
+     struct protocol *protocol;
+     struct binding *binding, *next;
+@@ -350,6 +333,7 @@ static void update_bindings(void)
+ 
+     lock_bindings();
+     update_ports();
++    update_filters();
+     LIST_FOR_EACH_ENTRY( protocol, &protocols, struct protocol, entry )
+     {
+         if (!protocol->ready) continue;
+@@ -413,11 +397,23 @@ static void WINAPI bind_new_protocols( DRIVER_OBJECT *driver, void *context, ULO
+     update_bindings();
+ }
+ 
+-NDIS_STATUS add_protocol( struct protocol *protocol, const void *caller )
++/* called with the lock for bindings */
++void start_watcher(void)
+ {
+     HMODULE module;
+     HANDLE thread;
+ 
++    if (watcher_started) return;
++    /* the threads stay when the driver goes */
++    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                        (const WCHAR *)watcher_thread, &module );
++    update_event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    if (!PsCreateSystemThread( &thread, THREAD_ALL_ACCESS, NULL, 0, NULL, watcher_thread, NULL )) ZwClose( thread );
++    watcher_started = TRUE;
++}
++
++NDIS_STATUS add_protocol( struct protocol *protocol, const void *caller )
++{
+     if (__wine_init_unix_call()) return NDIS_STATUS_FAILURE;
+ 
+     list_init( &protocol->bindings );
+@@ -425,15 +421,7 @@ NDIS_STATUS add_protocol( struct protocol *protocol, const void *caller )
+     protocol->driver = __wine_find_driver( caller );
+ 
+     lock_bindings();
+-    if (!watcher_started)
+-    {
+-        /* the threads stay when the driver goes */
+-        GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+-                            (const WCHAR *)watcher_thread, &module );
+-        update_event = CreateEventW( NULL, FALSE, FALSE, NULL );
+-        if (!PsCreateSystemThread( &thread, THREAD_ALL_ACCESS, NULL, 0, NULL, watcher_thread, NULL )) ZwClose( thread );
+-        watcher_started = TRUE;
+-    }
++    start_watcher();
+     protocol->ready = !protocol->driver;
+     list_add_tail( &protocols, &protocol->entry );
+     unlock_bindings();
+@@ -606,17 +594,11 @@ static void receive6( struct port_open *open, const struct frame *frames, unsign
+ 
+ static void link_changed6( struct port_open *open )
+ {
+-    NDIS_STATUS_INDICATION indication = {{0}};
++    NDIS_STATUS_INDICATION indication;
+     NDIS_LINK_STATE state;
+ 
+     if (!open->protocol->chars.StatusHandlerEx) return;
+-    get_link_state( open->port, &state );
+-    indication.Header.Type = NDIS_OBJECT_TYPE_STATUS_INDICATION;
+-    indication.Header.Revision = 1;
+-    indication.Header.Size = sizeof(indication);
+-    indication.StatusCode = NDIS_STATUS_LINK_STATE;
+-    indication.StatusBuffer = &state;
+-    indication.StatusBufferSize = sizeof(state);
++    get_link_indication( open->port, &indication, &state );
+     open->protocol->chars.StatusHandlerEx( open->context, &indication );
+ }
+ 
+@@ -961,26 +943,7 @@ NDIS_STATUS WINAPI NdisOidRequest( NDIS_HANDLE handle, NDIS_OID_REQUEST *request
+     NDIS_STATUS status;
+ 
+     if (!open) return NDIS_STATUS_INVALID_PARAMETER;
+-    switch (request->RequestType)
+-    {
+-    case NdisRequestQueryInformation:
+-    case NdisRequestQueryStatistics:
+-        status = port_query( &open->open, request->DATA.QUERY_INFORMATION.Oid,
+-                             request->DATA.QUERY_INFORMATION.InformationBuffer,
+-                             request->DATA.QUERY_INFORMATION.InformationBufferLength,
+-                             &request->DATA.QUERY_INFORMATION.BytesWritten,
+-                             &request->DATA.QUERY_INFORMATION.BytesNeeded );
+-        break;
+-    case NdisRequestSetInformation:
+-        status = port_set( &open->open, request->DATA.SET_INFORMATION.Oid,
+-                           request->DATA.SET_INFORMATION.InformationBuffer,
+-                           request->DATA.SET_INFORMATION.InformationBufferLength,
+-                           &request->DATA.SET_INFORMATION.BytesRead, &request->DATA.SET_INFORMATION.BytesNeeded );
+-        break;
+-    default:
+-        status = NDIS_STATUS_NOT_SUPPORTED;
+-        break;
+-    }
++    status = port_request( &open->open, request );
+     TRACE( "%p, type %u, oid %#lx, status %#x\n", handle, request->RequestType,
+            request->DATA.QUERY_INFORMATION.Oid, status );
+     return status;
+diff --git a/dlls/ndis.sys/unixlib.c b/dlls/ndis.sys/unixlib.c
+index d88cc4fa..8de2b99e 100644
+--- a/dlls/ndis.sys/unixlib.c
++++ b/dlls/ndis.sys/unixlib.c
+@@ -79,6 +79,7 @@ struct net_device
+     int  fd;
+     int  stop_fd;
+     int  index;
++    int  links[2];          /* that lead frames of another interface here and back */
+     char name[IFNAMSIZ];
+ };
+ 
+@@ -101,7 +102,7 @@ static NTSTATUS net_create( void *args )
+     int sock;
+ 
+     if (!(device = calloc( 1, sizeof(*device) ))) return STATUS_NO_MEMORY;
+-    device->fd = -1;
++    device->fd = device->links[0] = device->links[1] = -1;
+     device->stop_fd = eventfd( 0, EFD_CLOEXEC | EFD_NONBLOCK );
+ 
+     if ((device->fd = open( "/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC )) == -1)
+@@ -248,11 +249,10 @@ static NTSTATUS net_command( void *args )
+ static NTSTATUS net_multicast( void *args )
+ {
+     struct net_multicast_params *params = args;
+-    struct net_device *device = get_device( params->device );
++    int index, if_index = params->device ? get_device( params->device )->index : params->if_index;
+     UINT i, count = 0, max = params->count, byte;
+     BYTE *list = get_ptr( params->list );
+     char line[256], address[65];
+-    int index;
+     FILE *file;
+ 
+     params->count = 0;
+@@ -260,7 +260,7 @@ static NTSTATUS net_multicast( void *args )
+     while (count < max && fgets( line, sizeof(line), file ))
+     {
+         if (sscanf( line, "%d %*s %*d %*d %64s", &index, address ) != 2) continue;
+-        if (index != device->index || strlen( address ) != 12) continue;
++        if (index != if_index || strlen( address ) != 12) continue;
+         for (i = 0; i < 6; i++)
+         {
+             if (sscanf( address + 2 * i, "%2x", &byte ) != 1) break;
+@@ -286,7 +286,9 @@ static NTSTATUS net_destroy( void *args )
+ {
+     const struct net_device_params *params = args;
+     struct net_device *device = get_device( params->device );
++    int i;
+ 
++    for (i = 0; i < ARRAY_SIZE(device->links); i++) if (device->links[i] != -1) close( device->links[i] );
+     close( device->fd );  /* and the interface is gone */
+     close( device->stop_fd );
+     free( device );
+@@ -341,64 +343,115 @@ static struct net_port *get_port( net_device_t port )
+     return get_ptr( port );
+ }
+ 
+-static int receive_fd( int sock )
++static BOOL receive_files( int sock, int *fds, unsigned int count )
+ {
+-    char control[CMSG_SPACE( sizeof(int) )] = {0}, byte;
++    char control[CMSG_SPACE( 8 * sizeof(int) )] = {0}, byte;
+     struct iovec iov = { &byte, 1 };
+     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                           .msg_controllen = sizeof(control) };
+     struct cmsghdr *cmsg;
+-    int fd = -1;
+ 
+-    if (recvmsg( sock, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC ) <= 0) return -1;
+-    if ((cmsg = CMSG_FIRSTHDR( &msg )) && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS)
+-        memcpy( &fd, CMSG_DATA( cmsg ), sizeof(fd) );
+-    return fd;
++    if (recvmsg( sock, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC ) <= 0) return FALSE;
++    if (!(cmsg = CMSG_FIRSTHDR( &msg )) || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
++        cmsg->cmsg_len != CMSG_LEN( count * sizeof(*fds) )) return FALSE;
++    memcpy( fds, CMSG_DATA( cmsg ), count * sizeof(*fds) );
++    return TRUE;
+ }
+ 
+-static NTSTATUS port_open( void *args )
++/* what the helper has opened for an interface */
++static NTSTATUS get_interface_files( const char *command, UINT if_index, int *files, unsigned int count )
+ {
+-    const struct port_open_params *params = args;
+-    struct net_port *port;
+     NTSTATUS status;
+     char buffer[32];
+-    int fds[2], i, len;
+-
+-    if (!(port = calloc( 1, sizeof(*port) ))) return STATUS_NO_MEMORY;
+-    port->index = params->if_index;
+-    port->fd = -1;
+-    port->stop_fd = eventfd( 0, EFD_CLOEXEC | EFD_NONBLOCK );
+-    for (i = 0; i < PORT_BUFFERS; i++) port->buffers[i].data = port->data[i];
++    int fds[2], len;
+ 
+-    if (socketpair( AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds ))
+-    {
+-        status = STATUS_TOO_MANY_OPENED_FILES;
+-        goto failed;
+-    }
++    if (socketpair( AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds )) return STATUS_TOO_MANY_OPENED_FILES;
+     if (fds[1] == 3)  /* the helper has other plans with it */
+     {
+         fds[1] = fcntl( fds[1], F_DUPFD_CLOEXEC, 4 );
+         close( 3 );
+     }
+-    len = snprintf( buffer, sizeof(buffer) - 1, "frames%c%u", 0, params->if_index );
++    len = snprintf( buffer, sizeof(buffer) - 1, "%s%c%u", command, 0, if_index );
+     buffer[len + 1] = 0;
+     status = run_helper( fds[1], buffer );
+-    if (!status && (port->fd = receive_fd( fds[0] )) == -1) status = STATUS_UNSUCCESSFUL;
++    if (!status && !receive_files( fds[0], files, count )) status = STATUS_UNSUCCESSFUL;
+     close( fds[0] );
+     close( fds[1] );
+-    if (status)
++    return status;
++}
++
++/* In the kernel, frames that filter drivers have passed on carry the number of the last one, see lsw-net. */
++#define DIVERT_MARK 0x4c535700
++
++static UINT get_divert_level( UINT if_index )
++{
++    struct if_nameindex *list = if_nameindex();
++    UINT i, index, level, ret = 0;
++
++    if (!list) return 0;
++    for (i = 0; list[i].if_index; i++)
++        if (sscanf( list[i].if_name, "lswi%u.%u", &index, &level ) == 2 && index == if_index) ret = max( ret, level );
++    if_freenameindex( list );
++    return ret;
++}
++
++static NTSTATUS divert_open( void *args )
++{
++    const struct divert_open_params *params = args;
++    struct net_device *in = calloc( 1, sizeof(*in) ), *out = calloc( 1, sizeof(*out) );
++    int fds[6];
++    NTSTATUS status = STATUS_NO_MEMORY;
++
++    if (!in || !out || (status = get_interface_files( "divert", params->if_index, fds, ARRAY_SIZE(fds) )))
++    {
++        ERR( "filter drivers can only see the frames of network adapters with the rights of the administrator and "
++             "Linux 6.6, see the documentation of LSW about network drivers (status %#x)\n", status );
++        free( in );
++        free( out );
++        return status;
++    }
++    in->fd = fds[0];
++    out->fd = fds[1];
++    /* those that lead to the driver are closed first */
++    in->links[0] = fds[4];
++    in->links[1] = fds[2];
++    out->links[0] = fds[5];
++    out->links[1] = fds[3];
++    fcntl( in->fd, F_SETFL, O_RDWR | O_NONBLOCK );
++    fcntl( out->fd, F_SETFL, O_RDWR | O_NONBLOCK );
++    in->stop_fd = eventfd( 0, EFD_CLOEXEC | EFD_NONBLOCK );
++    out->stop_fd = eventfd( 0, EFD_CLOEXEC | EFD_NONBLOCK );
++    in->index = out->index = params->if_index;
++    snprintf( in->name, sizeof(in->name), "%u (in)", params->if_index );
++    snprintf( out->name, sizeof(out->name), "%u (out)", params->if_index );
++    *(net_device_t *)get_ptr( params->incoming ) = (ULONG_PTR)in;
++    *(net_device_t *)get_ptr( params->outgoing ) = (ULONG_PTR)out;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS port_open( void *args )
++{
++    const struct port_open_params *params = args;
++    struct net_port *port;
++    NTSTATUS status;
++    int i;
++
++    if (!(port = calloc( 1, sizeof(*port) ))) return STATUS_NO_MEMORY;
++    port->index = params->if_index;
++    port->fd = -1;
++    port->stop_fd = eventfd( 0, EFD_CLOEXEC | EFD_NONBLOCK );
++    for (i = 0; i < PORT_BUFFERS; i++) port->buffers[i].data = port->data[i];
++
++    if ((status = get_interface_files( "frames", params->if_index, &port->fd, 1 )))
+     {
+         ERR( "drivers can only bind to network adapters with the rights of the administrator, see the "
+              "documentation of LSW about network drivers (status %#x)\n", status );
+-        goto failed;
++        close( port->stop_fd );
++        free( port );
++        return status;
+     }
+     *(net_device_t *)get_ptr( params->port ) = (ULONG_PTR)port;
+     return STATUS_SUCCESS;
+-
+-failed:
+-    close( port->stop_fd );
+-    free( port );
+-    return status;
+ }
+ 
+ static void change_membership( struct net_port *port, BOOL add, int type, const BYTE *address )
+@@ -422,33 +475,64 @@ static BOOL find_group( const BYTE (*groups)[6], UINT count, const BYTE *group )
+     return FALSE;
+ }
+ 
++static void set_program( struct net_port *port, struct sock_filter *insns, UINT count )
++{
++    struct sock_fprog prog = { .filter = insns, .len = count };
++
++    if (setsockopt( port->fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog) ))
++        WARN( "cannot set the filter of interface %u: %s\n", port->index, strerror( errno ) );
++}
++
++static void add_statement( struct sock_filter *insns, UINT *count, USHORT code, UINT value )
++{
++    insns[(*count)++] = (struct sock_filter)BPF_STMT( code, value );
++}
++
++/* with the numbers of the instructions that are next */
++static void add_jump( struct sock_filter *insns, UINT *count, USHORT op, UINT value, UINT yes, UINT no )
++{
++    UINT next = *count + 1;
++
++    insns[(*count)++] = (struct sock_filter)BPF_JUMP( BPF_JMP | op | BPF_K, value, yes - next, no - next );
++}
++
++/* Leaves out what this computer sends to somebody else, and what others do, unless that is wanted.  With filter
++ * drivers a frame arrives several times, and only counts when it has been through all of them. */
++static void set_receive_program( struct net_port *port, BOOL sent, BOOL promiscuous )
++{
++    UINT level = get_divert_level( port->index ), count = 0;
++    UINT accept = 2 + (promiscuous ? 0 : 1) + (level ? 2 : 0);
++    UINT outgoing = sent ? accept : accept + 1;
++    UINT reject = accept + (sent ? 1 : 3);
++    struct sock_filter insns[16];
++
++    add_statement( insns, &count, BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PKTTYPE );
++    add_jump( insns, &count, BPF_JEQ, PACKET_OUTGOING, outgoing, count + 1 );
++    if (!promiscuous) add_jump( insns, &count, BPF_JEQ, PACKET_OTHERHOST, reject, count + 1 );
++    if (level)
++    {
++        add_statement( insns, &count, BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_MARK );
++        add_jump( insns, &count, BPF_JEQ, DIVERT_MARK | level, accept, reject );
++    }
++    add_statement( insns, &count, BPF_RET | BPF_K, 0xffffffff );
++    if (!sent)
++    {
++        add_statement( insns, &count, BPF_LD | BPF_B | BPF_ABS, 0 );
++        add_jump( insns, &count, BPF_JSET, 1, accept, reject );
++    }
++    add_statement( insns, &count, BPF_RET | BPF_K, 0 );
++    set_program( port, insns, count );
++}
++
+ static NTSTATUS port_filter( void *args )
+ {
+     const struct port_filter_params *params = args;
+     struct net_port *port = get_port( params->port );
+     const BYTE (*groups)[6] = get_ptr( params->list );
+     static struct sock_filter nothing[] = { BPF_STMT( BPF_RET | BPF_K, 0 ) };
+-    static struct sock_filter own[] =
+-    {
+-        /* what this computer sends to somebody else, and what others do */
+-        BPF_STMT( BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PKTTYPE ),
+-        BPF_JUMP( BPF_JMP | BPF_JEQ | BPF_K, PACKET_OTHERHOST, 4, 0 ),
+-        BPF_JUMP( BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 0, 2 ),
+-        BPF_STMT( BPF_LD | BPF_B | BPF_ABS, 0 ),
+-        BPF_JUMP( BPF_JMP | BPF_JSET | BPF_K, 1, 0, 1 ),
+-        BPF_STMT( BPF_RET | BPF_K, 0xffffffff ),
+-        BPF_STMT( BPF_RET | BPF_K, 0 ),
+-    };
+-    struct sock_fprog prog;
+     UINT i, count = min( params->count, MAX_GROUPS );
+-    int zero = 0;
+ 
+-    if (!params->receive)
+-    {
+-        prog.filter = nothing;
+-        prog.len = ARRAY_SIZE(nothing);
+-        setsockopt( port->fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog) );
+-    }
++    if (!params->receive) set_program( port, nothing, ARRAY_SIZE(nothing) );
+     if (port->promiscuous != !!params->promiscuous)
+         change_membership( port, port->promiscuous = !!params->promiscuous, PACKET_MR_PROMISC, NULL );
+     if (port->all_multicast != !!params->all_multicast)
+@@ -462,14 +546,7 @@ static NTSTATUS port_filter( void *args )
+     memcpy( port->groups, groups, count * 6 );
+     port->group_count = count;
+ 
+-    if (params->receive && params->sent)
+-        setsockopt( port->fd, SOL_SOCKET, SO_DETACH_FILTER, &zero, sizeof(zero) );
+-    else if (params->receive)
+-    {
+-        prog.filter = own;
+-        prog.len = ARRAY_SIZE(own);
+-        setsockopt( port->fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog) );
+-    }
++    if (params->receive) set_receive_program( port, params->sent, params->promiscuous );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -797,6 +874,7 @@ static NTSTATUS net_create( void *args )
+ #define port_write    net_create
+ #define port_stop     net_create
+ #define port_close    net_create
++#define divert_open   net_create
+ 
+ #endif
+ 
+@@ -818,6 +896,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     X(port_write),
+     X(port_stop),
+     X(port_close),
++    X(divert_open),
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -840,6 +919,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     X(port_write),
+     X(port_stop),
+     X(port_close),
++    X(divert_open),
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
+diff --git a/dlls/ndis.sys/unixlib.h b/dlls/ndis.sys/unixlib.h
+index 1c90529d..9f09b634 100644
+--- a/dlls/ndis.sys/unixlib.h
++++ b/dlls/ndis.sys/unixlib.h
+@@ -89,6 +89,7 @@ struct net_multicast_params
+     net_device_t device;
+     UINT64 list;        /* BYTE [6] of each */
+     UINT   count;       /* room for how many; result */
++    UINT   if_index;    /* if there is no device */
+ };
+ 
+ struct net_device_params
+@@ -117,6 +118,15 @@ struct port_filter_params
+     UINT64 list;        /* const BYTE [6] of each */
+ };
+ 
++/* All frames of an Ethernet interface, for filter drivers.  They only get further when they are written to the
++ * device from which they were read.  Those that arrive and those that are sent have one each. */
++struct divert_open_params
++{
++    UINT64 incoming;    /* net_device_t * */
++    UINT64 outgoing;    /* net_device_t * */
++    UINT   if_index;
++};
++
+ enum unix_funcs
+ {
+     unix_net_create,
+@@ -134,5 +144,6 @@ enum unix_funcs
+     unix_port_write,
+     unix_port_stop,
+     unix_port_close,
++    unix_divert_open,
+     unix_funcs_count,
+ };
+-- 
+2.43.0
+
