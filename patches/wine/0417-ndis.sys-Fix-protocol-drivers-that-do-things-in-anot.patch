@@ -1,0 +1,724 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Tue, 29 Dec 2026 02:37:40 +0000
+Subject: [PATCH] ndis.sys: Fix protocol drivers that do things in another
+ order.
+
+A driver may finish a binding later, and open the adapter in another thread
+until then. That was a deadlock.
+
+Give packets to NDIS 5 drivers that can keep them.
+
+Reject frames that are too long, and report when nothing could be sent.
+
+Bind to adapters that have no address.
+
+Bind to an adapter again after NdisUnbindAdapter() when the driver asks for it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ndis.sys/Makefile.in    |   2 +-
+ dlls/ndis.sys/ndis_private.h |   7 +-
+ dlls/ndis.sys/port.c         |  49 +++++++++++--
+ dlls/ndis.sys/protocol.c     | 122 ++++++++++++++++++++++++-------
+ dlls/ndis.sys/protocol5.c    | 135 +++++++++++++++++++++++++++++++++--
+ include/ddk/ndis.h           |  11 +++
+ 6 files changed, 286 insertions(+), 40 deletions(-)
+
+diff --git a/dlls/ndis.sys/Makefile.in b/dlls/ndis.sys/Makefile.in
+index d2f118c0..f54c6e17 100644
+--- a/dlls/ndis.sys/Makefile.in
++++ b/dlls/ndis.sys/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = ndis.sys
+ IMPORTLIB = ndis
+ UNIXLIB   = ndis.so
+-IMPORTS   = advapi32 hal ntoskrnl iphlpapi
++IMPORTS   = advapi32 hal ntoskrnl iphlpapi nsi
+ 
+ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+diff --git a/dlls/ndis.sys/ndis_private.h b/dlls/ndis.sys/ndis_private.h
+index 4a8ce29f..6ec76bae 100644
+--- a/dlls/ndis.sys/ndis_private.h
++++ b/dlls/ndis.sys/ndis_private.h
+@@ -170,6 +170,8 @@ extern NET_BUFFER_LIST *alloc_frame_list( NDIS_HANDLE pool, struct frame_batch *
+ extern void free_frame_list( NET_BUFFER_LIST *list );
+ 
+ /* frames of a driver, which consist of pieces */
++#define ETHERNET_HEADER 14
++
+ struct frame_writer
+ {
+     void           (*write)( struct frame_writer *writer, unsigned int count );
+@@ -177,10 +179,13 @@ struct frame_writer
+     BOOL             loopback;
+     unsigned int     count;
+     struct net_piece pieces[MAX_PIECES];
++    ULONG            max_size;   /* of a frame, for an adapter */
++    BOOL             failed;     /* nothing could be written */
+ };
+ 
+ extern void add_frame( struct frame_writer *writer, MDL *mdl, ULONG offset, ULONG size );
+ extern void flush_frames( struct frame_writer *writer );
++extern NDIS_STATUS check_frame( const struct frame_writer *writer, MDL *mdl, ULONG offset, ULONG size );
+ extern void write_lists( struct frame_writer *writer, NET_BUFFER_LIST *lists );
+ 
+ struct frame
+@@ -266,7 +271,7 @@ extern void grab_open( struct port_open *open );
+ extern void release_open( struct port_open *open );
+ extern void release_opens( struct port_open *open, LONG count );
+ extern BOOL wants_frame( const struct port_open *open, const struct frame *frame );
+-extern void port_send( struct port_open *sender, const struct net_piece *pieces, unsigned int count, BOOL loopback );
++extern BOOL port_send( struct port_open *sender, const struct net_piece *pieces, unsigned int count, BOOL loopback );
+ extern NDIS_STATUS port_query( struct port_open *open, NDIS_OID oid, void *buffer, ULONG size, UINT *written, UINT *needed );
+ extern NDIS_STATUS port_set( struct port_open *open, NDIS_OID oid, const void *buffer, ULONG size, UINT *read, UINT *needed );
+ extern void get_link_state( const struct port *port, NDIS_LINK_STATE *state );
+diff --git a/dlls/ndis.sys/port.c b/dlls/ndis.sys/port.c
+index 239ed55a..fa6a5e61 100644
+--- a/dlls/ndis.sys/port.c
++++ b/dlls/ndis.sys/port.c
+@@ -44,7 +44,6 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(ndis);
+ 
+ #define READ_SIZE        0x40000
+-#define ETHERNET_HEADER  14
+ #define MAX_GROUPS       1024
+ 
+ struct list ports = LIST_INIT( ports );
+@@ -193,19 +192,49 @@ void flush_frames( struct frame_writer *writer )
+     writer->count = 0;
+ }
+ 
++/* whether an adapter can send something like this */
++NDIS_STATUS check_frame( const struct frame_writer *writer, MDL *mdl, ULONG offset, ULONG size )
++{
++    ULONG max_size = writer->max_size;
++    const BYTE *data;
++
++    if (!max_size) return NDIS_STATUS_SUCCESS;
++    if (size < ETHERNET_HEADER) return NDIS_STATUS_INVALID_PACKET;
++    if (size <= max_size) return NDIS_STATUS_SUCCESS;
++    if (size > max_size + 4) return NDIS_STATUS_INVALID_LENGTH;
++    /* only with the tag of a VLAN */
++    while (mdl && offset >= mdl->ByteCount)
++    {
++        offset -= mdl->ByteCount;
++        mdl = mdl->Next;
++    }
++    if (!mdl || mdl->ByteCount - offset < ETHERNET_HEADER ||
++        !(data = MmGetSystemAddressForMdlSafe( mdl, NormalPagePriority )) ||
++        data[offset + 12] != 0x81 || data[offset + 13]) return NDIS_STATUS_INVALID_LENGTH;
++    return NDIS_STATUS_SUCCESS;
++}
++
+ void write_lists( struct frame_writer *writer, NET_BUFFER_LIST *lists )
+ {
+     NET_BUFFER_LIST *list;
+     NET_BUFFER *buffer;
++    NDIS_STATUS status;
+ 
+     writer->count = 0;
++    writer->failed = FALSE;
+     for (list = lists; list; list = list->Next)
+     {
+-        for (buffer = list->FirstNetBuffer; buffer; buffer = buffer->Next)
+-            add_frame( writer, buffer->CurrentMdl, buffer->CurrentMdlOffset, buffer->DataLength );
+         list->Status = NDIS_STATUS_SUCCESS;
++        for (buffer = list->FirstNetBuffer; buffer; buffer = buffer->Next)
++        {
++            if ((status = check_frame( writer, buffer->CurrentMdl, buffer->CurrentMdlOffset, buffer->DataLength )))
++                list->Status = status;
++            else add_frame( writer, buffer->CurrentMdl, buffer->CurrentMdlOffset, buffer->DataLength );
++        }
+     }
+     flush_frames( writer );
++    if (!writer->failed) return;
++    for (list = lists; list; list = list->Next) if (!list->Status) list->Status = NDIS_STATUS_FAILURE;
+ }
+ 
+ static BOOL find_group( const BYTE (*groups)[6], ULONG count, const BYTE *group )
+@@ -359,7 +388,8 @@ static void WINAPI port_thread( void *arg )
+ }
+ 
+ /* Sends the frames, and gives them to other drivers in this process. */
+-void port_send( struct port_open *sender, const struct net_piece *pieces, unsigned int count, BOOL loopback )
++/* returns FALSE if nothing could be sent */
++BOOL port_send( struct port_open *sender, const struct net_piece *pieces, unsigned int count, BOOL loopback )
+ {
+     struct port *port = sender->port;
+     struct net_write_params params = { .device = port->device, .pieces = (ULONG_PTR)pieces, .count = count };
+@@ -371,15 +401,21 @@ void port_send( struct port_open *sender, const struct net_piece *pieces, unsign
+     BOOL wanted = FALSE;
+ 
+     WINE_UNIX_CALL( unix_port_write, &params );
++    if (params.errors)
++    {
++        for (i = 0; i < count; i++) if (pieces[i].last) frame_count++;
++        if (params.errors == frame_count) return FALSE;
++        frame_count = 0;
++    }
+ 
+     EnterCriticalSection( &port->cs );
+     LIST_FOR_EACH_ENTRY( open, &port->opens, struct port_open, entry )
+         if (open->filter && (open != sender || loopback)) wanted = TRUE;
+     LeaveCriticalSection( &port->cs );
+-    if (!wanted) return;
++    if (!wanted) return TRUE;
+ 
+     for (i = 0; i < count; i++) size += pieces[i].size + (pieces[i].last ? 15 : 0);
+-    if (!(batch = alloc_batch( NULL, size ))) return;
++    if (!(batch = alloc_batch( NULL, size ))) return TRUE;
+     for (i = 0; i < count; i++)
+     {
+         memcpy( batch->data + pos, (void *)(ULONG_PTR)pieces[i].data, pieces[i].size );
+@@ -395,6 +431,7 @@ void port_send( struct port_open *sender, const struct net_piece *pieces, unsign
+     }
+     deliver_frames( port, frames, frame_count, loopback ? NULL : sender );
+     release_batch( batch );
++    return TRUE;
+ }
+ 
+ /* What all drivers want together is what the interface has to do.  The lock of the port is held. */
+diff --git a/dlls/ndis.sys/protocol.c b/dlls/ndis.sys/protocol.c
+index 9e72ac89..427271d2 100644
+--- a/dlls/ndis.sys/protocol.c
++++ b/dlls/ndis.sys/protocol.c
+@@ -34,6 +34,9 @@
+ #include "ws2ipdef.h"
+ #include "iphlpapi.h"
+ #include "netioapi.h"
++#define __WINE_INIT_NPI_MODULEID
++#include "netiodef.h"
++#include "wine/nsi.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ndis);
+@@ -41,22 +44,24 @@ WINE_DEFAULT_DEBUG_CHANNEL(ndis);
+ #define MAX_RECEIVED  2048  /* frames that a driver may keep before it has to copy them */
+ 
+ extern DRIVER_OBJECT * CDECL __wine_find_driver( const void *address );
++extern void CDECL __wine_call_after_driver_entry( DRIVER_OBJECT *obj, PDRIVER_REINITIALIZE func, void *context );
+ 
+ static struct list protocols = LIST_INIT( protocols );
+ 
+ /* Drivers are told about adapters one after the other.  They may wait in the functions for that, so this isn't
+- * a critical section: KeWaitForSingleObject() lets other threads use the memory of programs. */
+-static KEVENT bindings_free;
++ * a critical section: KeWaitForSingleObject() lets other threads use the memory of programs.  And they may leave
++ * the work to another thread, so while a driver is called the bindings are lent to whoever opens an adapter. */
++static KEVENT bindings_free, bindings_lent;
+ static LONG bindings_state;
+ static DWORD bindings_owner;
+-static unsigned int bindings_count;
++static unsigned int bindings_count, lent_count;
+ 
+-static KEVENT update_event;
++static HANDLE update_event;
+ static LONG watcher_started;
+ 
+ /* ---- bindings, for all versions of NDIS ---- */
+ 
+-void lock_bindings(void)
++static void init_bindings(void)
+ {
+     LONG state;
+ 
+@@ -65,25 +70,76 @@ void lock_bindings(void)
+         if (!state)
+         {
+             KeInitializeEvent( &bindings_free, SynchronizationEvent, TRUE );
++            KeInitializeEvent( &bindings_lent, SynchronizationEvent, FALSE );
+             InterlockedExchange( &bindings_state, 2 );
+         }
+         else Sleep( 0 );
+     }
++}
++
++void lock_bindings(void)
++{
++    init_bindings();
+     if (bindings_owner != GetCurrentThreadId())
+     {
+         KeWaitForSingleObject( &bindings_free, Executive, KernelMode, FALSE, NULL );
+         bindings_owner = GetCurrentThreadId();
+     }
++    else if (bindings_count == lent_count)
++        KeWaitForSingleObject( &bindings_lent, Executive, KernelMode, FALSE, NULL );
+     bindings_count++;
+ }
+ 
+ void unlock_bindings(void)
+ {
+-    if (--bindings_count) return;
++    if (--bindings_count)
++    {
++        if (bindings_count == lent_count) KeSetEvent( &bindings_lent, IO_NO_INCREMENT, FALSE );
++        return;
++    }
+     bindings_owner = 0;
+     KeSetEvent( &bindings_free, IO_NO_INCREMENT, FALSE );
+ }
+ 
++/* before and after a function of the driver is called */
++static unsigned int lend_bindings(void)
++{
++    unsigned int prev = lent_count;
++
++    lent_count = bindings_count;
++    KeSetEvent( &bindings_lent, IO_NO_INCREMENT, FALSE );
++    return prev;
++}
++
++static void take_bindings_back( unsigned int prev )
++{
++    KeWaitForSingleObject( &bindings_lent, Executive, KernelMode, FALSE, NULL );
++    lent_count = prev;
++}
++
++static BOOL borrow_bindings(void)
++{
++    void *events[] = { &bindings_free, &bindings_lent };
++
++    init_bindings();
++    if (bindings_owner == GetCurrentThreadId())
++    {
++        lock_bindings();
++        return FALSE;
++    }
++    if (KeWaitForMultipleObjects( ARRAY_SIZE(events), events, WaitAny, Executive, KernelMode, FALSE,
++                                  NULL, NULL ) == STATUS_WAIT_1) return TRUE;
++    bindings_owner = GetCurrentThreadId();
++    bindings_count++;
++    return FALSE;
++}
++
++static void return_bindings( BOOL borrowed )
++{
++    if (borrowed) KeSetEvent( &bindings_lent, IO_NO_INCREMENT, FALSE );
++    else unlock_bindings();
++}
++
+ /* What a driver has started it finishes sooner or later, but nothing else can go on until then. */
+ static NDIS_STATUS wait_for_driver( KEVENT *event, const NDIS_STATUS *status, const char *what )
+ {
+@@ -154,6 +210,7 @@ static NDIS_STATUS send_event( struct protocol *protocol, struct port_open *open
+ {
+     struct event_wait wait = { .status = NDIS_STATUS_SUCCESS };
+     NET_PNP_EVENT event = { .NetEvent = code, .Buffer = buffer, .BufferLength = size };
++    unsigned int prev = lend_bindings();
+     NDIS_STATUS status;
+ 
+     KeInitializeEvent( &wait.event, NotificationEvent, FALSE );
+@@ -164,6 +221,7 @@ static NDIS_STATUS send_event( struct protocol *protocol, struct port_open *open
+         KeWaitForSingleObject( &wait.event, Executive, KernelMode, FALSE, NULL );
+         status = wait.status;
+     }
++    take_bindings_back( prev );
+     if (status && status != NDIS_STATUS_NOT_SUPPORTED) TRACE( "%p: event %u, status %#x\n", protocol, code, status );
+     return status;
+ }
+@@ -238,6 +296,7 @@ static void unbind_opens( struct binding *binding, BOOL only_requested )
+     NDIS_PROTOCOL_PAUSE_PARAMETERS params = {{0}};
+     struct port_open *open;
+     NDIS_STATUS status;
++    unsigned int prev;
+ 
+     params.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+     params.Header.Revision = 1;
+@@ -253,9 +312,13 @@ static void unbind_opens( struct binding *binding, BOOL only_requested )
+         KeResetEvent( &binding->event );
+         binding->status = NDIS_STATUS_SUCCESS;
+         release_open( open );  /* it may wait until nobody uses it any more */
++        prev = lend_bindings();
+         status = protocol->ops->unbind( binding, open );
+         if (status == NDIS_STATUS_PENDING) status = wait_for_driver( &binding->event, &binding->status, "unbind" );
++        take_bindings_back( prev );
+         if (status) WARN( "%p: status %#x\n", protocol, status );
++        /* it stays like this until the driver wants to be asked again */
++        binding->bound = FALSE;
+     }
+ }
+ 
+@@ -263,6 +326,7 @@ static void bind_protocol( struct protocol *protocol, struct port *port )
+ {
+     struct binding *binding;
+     NDIS_STATUS status;
++    unsigned int prev;
+ 
+     /* a driver whose own adapters are based on others doesn't want them */
+     if (find_binding( protocol, port ) || is_own_adapter( protocol->driver, port->if_index )) return;
+@@ -270,8 +334,10 @@ static void bind_protocol( struct protocol *protocol, struct port *port )
+ 
+     TRACE( "%p: binding to %s\n", protocol, debugstr_w(port->name) );
+     binding->status = NDIS_STATUS_SUCCESS;
++    prev = lend_bindings();
+     status = protocol->ops->bind( binding );
+     if (status == NDIS_STATUS_PENDING) status = wait_for_driver( &binding->event, &binding->status, "bind" );
++    take_bindings_back( prev );
+     if (!status) binding->bound = TRUE;
+     else TRACE( "%p: driver doesn't bind to %s, status %#x\n", protocol, debugstr_w(port->name), status );
+ }
+@@ -306,27 +372,34 @@ static void update_bindings(void)
+     unlock_bindings();
+ }
+ 
+-static void WINAPI interface_changed( void *context, MIB_IPINTERFACE_ROW *row, MIB_NOTIFICATION_TYPE type )
+-{
+-    KeSetEvent( &update_event, IO_NO_INCREMENT, FALSE );
+-}
+-
++/* Not through NotifyIpInterfaceChange(), as an adapter doesn't need an address. */
+ static void WINAPI watcher_thread( void *arg )
+ {
+-    HANDLE handle;
++    OVERLAPPED ovr = { .hEvent = CreateEventW( NULL, TRUE, FALSE, NULL ) };
++    HANDLE handles[2] = { update_event, ovr.hEvent };
++    BOOL armed = FALSE;
++    DWORD ret;
+ 
+-    if (NotifyIpInterfaceChange( AF_UNSPEC, interface_changed, NULL, FALSE, &handle ))
+-        ERR( "cannot watch the network interfaces\n" );
+     for (;;)
+     {
+-        KeWaitForSingleObject( &update_event, Executive, KernelMode, FALSE, NULL );
++        /* first this, so that nothing gets lost */
++        if (!armed)
++        {
++            ResetEvent( ovr.hEvent );
++            ret = NsiRequestChangeNotification( 0, &NPI_MS_NDIS_MODULEID, NSI_NDIS_IFINFO_TABLE, &ovr, NULL );
++            if (!(armed = ret == ERROR_IO_PENDING)) ERR( "cannot watch the network interfaces, error %lu\n", ret );
++        }
+         update_bindings();
++        if (WaitForMultipleObjects( armed ? 2 : 1, handles, FALSE, INFINITE ) != 1) continue;
++        armed = FALSE;
++        /* one thing seldom comes alone */
++        Sleep( 20 );
+     }
+ }
+ 
+ void queue_binding_update(void)
+ {
+-    KeSetEvent( &update_event, IO_NO_INCREMENT, FALSE );
++    SetEvent( update_event );
+ }
+ 
+ static void WINAPI bind_new_protocols( DRIVER_OBJECT *driver, void *context, ULONG count )
+@@ -357,7 +430,7 @@ NDIS_STATUS add_protocol( struct protocol *protocol, const void *caller )
+         /* the threads stay when the driver goes */
+         GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                             (const WCHAR *)watcher_thread, &module );
+-        KeInitializeEvent( &update_event, SynchronizationEvent, FALSE );
++        update_event = CreateEventW( NULL, FALSE, FALSE, NULL );
+         if (!PsCreateSystemThread( &thread, THREAD_ALL_ACCESS, NULL, 0, NULL, watcher_thread, NULL )) ZwClose( thread );
+         watcher_started = TRUE;
+     }
+@@ -366,7 +439,7 @@ NDIS_STATUS add_protocol( struct protocol *protocol, const void *caller )
+     unlock_bindings();
+ 
+     /* after its DriverEntry, because it doesn't have to be prepared for this earlier */
+-    if (protocol->driver) IoRegisterDriverReinitialization( protocol->driver, bind_new_protocols, NULL );
++    if (protocol->driver) __wine_call_after_driver_entry( protocol->driver, bind_new_protocols, NULL );
+     else queue_binding_update();
+     return NDIS_STATUS_SUCCESS;
+ }
+@@ -399,10 +472,9 @@ NDIS_STATUS open_adapter( struct port_open *open, const UNICODE_STRING *name )
+ {
+     NDIS_STATUS status = NDIS_STATUS_ADAPTER_NOT_FOUND;
+     struct port *port;
+-    BOOL binding;
++    BOOL borrowed;
+ 
+-    lock_bindings();
+-    binding = bindings_count > 1;
++    borrowed = borrow_bindings();
+     if (!(port = find_port( name )))
+     {
+         update_ports();
+@@ -420,9 +492,8 @@ NDIS_STATUS open_adapter( struct port_open *open, const UNICODE_STRING *name )
+         }
+     }
+     else WARN( "there is no %s\n", debugstr_wn( name->Buffer, name->Length / sizeof(WCHAR) ) );
+-    unlock_bindings();
+-    /* otherwise it is told to start when it is bound */
+-    if (!status && !binding) queue_binding_update();
++    return_bindings( borrowed );
++    if (!status) queue_binding_update();  /* tells it to start */
+     return status;
+ }
+ 
+@@ -802,7 +873,7 @@ NDIS_STATUS WINAPI NdisUnbindAdapter( NDIS_HANDLE handle )
+ 
+ static void write_sent( struct frame_writer *writer, unsigned int count )
+ {
+-    port_send( writer->context, writer->pieces, count, writer->loopback );
++    if (!port_send( writer->context, writer->pieces, count, writer->loopback )) writer->failed = TRUE;
+ }
+ 
+ /***********************************************************************
+@@ -838,6 +909,7 @@ void WINAPI NdisSendNetBufferLists( NDIS_HANDLE handle, NET_BUFFER_LIST *lists,
+         sending.tail = &sending.lists;
+         writer.context = open;
+         writer.loopback = !!(flags & NDIS_SEND_FLAGS_CHECK_FOR_LOOPBACK);
++        writer.max_size = open->port->mtu + ETHERNET_HEADER;
+         write_lists( &writer, lists );
+         open->protocol->chars.SendNetBufferListsCompleteHandler( open->context, lists,
+                                                                  flags & NDIS_SEND_FLAGS_DISPATCH_LEVEL
+diff --git a/dlls/ndis.sys/protocol5.c b/dlls/ndis.sys/protocol5.c
+index 119a90c0..191b57d2 100644
+--- a/dlls/ndis.sys/protocol5.c
++++ b/dlls/ndis.sys/protocol5.c
+@@ -34,8 +34,6 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ndis);
+ 
+-#define ETHERNET_HEADER 14
+-
+ /* ---- packets, which consist of buffers.  A buffer is an MDL. ---- */
+ 
+ struct packet_pool
+@@ -428,18 +426,119 @@ struct open5
+ {
+     NDIS_OPEN_BLOCK  block;    /* the handle.  Drivers get functions out of it */
+     struct port_open open;
++    LONG             received; /* packets that the driver has */
++};
++
++#define MAX_RECEIVED 2048
++
++/* what a packet for a driver belongs to, in the part of it that is for the adapter and NDIS */
++struct received_packet
++{
++    struct port_open   *open;
++    struct frame_batch *batch;
++    LONG                refs;
+ };
++C_ASSERT( sizeof(struct received_packet) <= 4 * sizeof(void *) );
++
++static NDIS_HANDLE received_pool;
+ 
+ static struct open5 *impl_from_open( struct port_open *open )
+ {
+     return CONTAINING_RECORD( open, struct open5, open );
+ }
+ 
++static struct received_packet *get_received( NDIS_PACKET *packet )
++{
++    return (struct received_packet *)packet->MacReserved;
++}
++
++static NDIS_PACKET *alloc_received_packet( struct port_open *open, struct frame_batch *batch, ULONG pos,
++                                           const struct frame *frame )
++{
++    struct received_packet *received;
++    NDIS_PACKET *packet;
++    NDIS_STATUS status;
++    MDL *mdl;
++
++    if (!(mdl = IoAllocateMdl( batch->data + pos, frame->size, FALSE, FALSE, NULL ))) return NULL;
++    MmBuildMdlForNonPagedPool( mdl );
++    NdisAllocatePacket( &status, &packet, received_pool );
++    if (status)
++    {
++        IoFreeMdl( mdl );
++        return NULL;
++    }
++    packet->Private.Head = packet->Private.Tail = mdl;
++    if (frame->sent) packet->Private.Flags |= NDIS_FLAGS_IS_LOOPBACK_PACKET;
++    get_trailer( packet )->oob.HeaderSize = ETHERNET_HEADER;
++    received = get_received( packet );
++    received->open = open;
++    received->batch = batch;
++    InterlockedIncrement( &batch->refs );
++    return packet;
++}
++
++static void release_packet( NDIS_PACKET *packet, LONG count )
++{
++    struct received_packet *received = get_received( packet );
++    struct port_open *open = received->open;
++
++    if (InterlockedExchangeAdd( &received->refs, -count ) != count) return;
++    release_batch( received->batch );
++    IoFreeMdl( packet->Private.Head );
++    NdisFreePacket( packet );
++    InterlockedDecrement( &impl_from_open( open )->received );
++    release_open( open );
++}
++
++/* for drivers that can keep the packets */
++static void receive_packets5( struct port_open *open, const struct frame *frames, unsigned int count )
++{
++    const NDIS_PROTOCOL_CHARACTERISTICS *chars = &open->protocol->chars5;
++    struct open5 *open5 = impl_from_open( open );
++    ULONG size = 0, pos = 0;
++    struct frame_batch *batch;
++    unsigned int i, n = 0;
++    NDIS_PACKET *packet;
++    LONG refs;
++
++    for (i = 0; i < count; i++) if (wants_frame( open, &frames[i] )) size += (frames[i].size + 15) & ~15;
++    if (!size || !(batch = alloc_batch( NULL, size ))) return;
++
++    for (i = 0; i < count; i++)
++    {
++        /* the filter can have changed in the meantime */
++        if (!wants_frame( open, &frames[i] ) || frames[i].size > size - pos) continue;
++        memcpy( batch->data + pos, frames[i].data, frames[i].size );
++        if (!(packet = alloc_received_packet( open, batch, pos, &frames[i] ))) break;
++        pos += (frames[i].size + 15) & ~15;
++
++        grab_open( open );
++        if (InterlockedIncrement( &open5->received ) > MAX_RECEIVED)
++            get_trailer( packet )->oob.Status = NDIS_STATUS_RESOURCES;
++        /* the driver says how often it will return the packet, and may have done so by then */
++        refs = get_received( packet )->refs = 0x10000;
++        refs -= chars->ReceivePacketHandler( open->context, packet );
++        if (get_trailer( packet )->oob.Status == NDIS_STATUS_RESOURCES) refs = 0x10000;
++        release_packet( packet, refs );
++        n++;
++    }
++    release_batch( batch );
++    TRACE( "%p: %u frames\n", open5, n );
++    if (n && chars->ReceiveCompleteHandler) chars->ReceiveCompleteHandler( open->context );
++}
++
+ static void receive5( struct port_open *open, const struct frame *frames, unsigned int count )
+ {
+     const NDIS_PROTOCOL_CHARACTERISTICS *chars = &open->protocol->chars5;
+     unsigned int i, received = 0;
+ 
++    if (chars->ReceivePacketHandler)
++    {
++        receive_packets5( open, frames, count );
++        return;
++    }
++
+     for (i = 0; i < count; i++)
+     {
+         UINT size = frames[i].size - ETHERNET_HEADER;
+@@ -525,6 +624,15 @@ void WINAPI NdisRegisterProtocol( NDIS_STATUS *status, NDIS_HANDLE *handle, NDIS
+     if (size < offsetof( NDIS_PROTOCOL_CHARACTERISTICS, BindAdapterHandler ) || !chars->ReceiveHandler) return;
+ 
+     *status = NDIS_STATUS_RESOURCES;
++    if (!received_pool)
++    {
++        NDIS_HANDLE pool;
++
++        NdisAllocatePacketPoolEx( status, &pool, 0xffff, 0, PROTOCOL_RESERVED_SIZE_IN_PACKET );
++        if (*status) return;
++        if (InterlockedCompareExchangePointer( &received_pool, pool, NULL )) NdisFreePacketPool( pool );
++        *status = NDIS_STATUS_RESOURCES;
++    }
+     if (!(protocol = calloc( 1, sizeof(*protocol) ))) return;
+     protocol->ops = &protocol_ops5;
+     memcpy( &protocol->chars5, chars, min( size, sizeof(*chars) ) );
+@@ -550,11 +658,12 @@ void WINAPI NdisDeregisterProtocol( NDIS_STATUS *status, NDIS_HANDLE handle )
+ static NDIS_STATUS send_packet( struct port_open *open, struct frame_writer *writer, NDIS_PACKET *packet )
+ {
+     BOOL loopback = !(packet->Private.Flags & (NDIS_FLAGS_DONT_LOOPBACK | NDIS_FLAGS_SKIP_LOOPBACK_W2K));
++    NDIS_STATUS status;
+     ULONG size = 0;
+     MDL *mdl;
+ 
+     for (mdl = packet->Private.Head; mdl; mdl = mdl->Next) size += mdl->ByteCount;
+-    if (size < ETHERNET_HEADER) return NDIS_STATUS_INVALID_PACKET;
++    if ((status = check_frame( writer, packet->Private.Head, 0, size ))) return status;
+     if (writer->loopback != loopback) flush_frames( writer );
+     writer->loopback = loopback;
+     add_frame( writer, packet->Private.Head, 0, size );
+@@ -563,7 +672,7 @@ static NDIS_STATUS send_packet( struct port_open *open, struct frame_writer *wri
+ 
+ static void write_sent( struct frame_writer *writer, unsigned int count )
+ {
+-    port_send( writer->context, writer->pieces, count, writer->loopback );
++    if (!port_send( writer->context, writer->pieces, count, writer->loopback )) writer->failed = TRUE;
+ }
+ 
+ static NDIS_STATUS WINAPI send5( NDIS_HANDLE handle, NDIS_PACKET *packet )
+@@ -577,9 +686,12 @@ static NDIS_STATUS WINAPI send5( NDIS_HANDLE handle, NDIS_PACKET *packet )
+     writer.write = write_sent;
+     writer.context = &open->open;
+     writer.count = 0;
++    writer.failed = FALSE;
++    writer.max_size = open->open.port->mtu + ETHERNET_HEADER;
+     grab_open( &open->open );
+     status = send_packet( &open->open, &writer, packet );
+     flush_frames( &writer );
++    if (!status && writer.failed) status = NDIS_STATUS_FAILURE;
+     release_open( &open->open );
+     return status;
+ }
+@@ -588,6 +700,7 @@ static void WINAPI send_packets5( NDIS_HANDLE handle, NDIS_PACKET **packets, UIN
+ {
+     struct open5 *open = handle;
+     struct frame_writer writer;
++    NDIS_STATUS status;
+     UINT i;
+ 
+     TRACE( "%p, %u packets\n", handle, count );
+@@ -595,12 +708,17 @@ static void WINAPI send_packets5( NDIS_HANDLE handle, NDIS_PACKET **packets, UIN
+     writer.write = write_sent;
+     writer.context = &open->open;
+     writer.count = 0;
++    writer.failed = FALSE;
++    writer.max_size = open->open.port->mtu + ETHERNET_HEADER;
+     grab_open( &open->open );
+     for (i = 0; i < count; i++) get_trailer( packets[i] )->oob.Status = send_packet( &open->open, &writer, packets[i] );
+     flush_frames( &writer );
+     for (i = 0; i < count; i++)
+-        open->open.protocol->chars5.SendCompleteHandler( open->open.context, packets[i],
+-                                                         get_trailer( packets[i] )->oob.Status );
++    {
++        status = get_trailer( packets[i] )->oob.Status;
++        if (!status && writer.failed) status = NDIS_STATUS_FAILURE;
++        open->open.protocol->chars5.SendCompleteHandler( open->open.context, packets[i], status );
++    }
+     release_open( &open->open );
+ }
+ 
+@@ -827,7 +945,10 @@ NDIS_PACKET *WINAPI NdisGetReceivedPacket( NDIS_HANDLE handle, NDIS_HANDLE conte
+  */
+ void WINAPI NdisReturnPackets( NDIS_PACKET **packets, UINT count )
+ {
+-    ERR( "%p, %u: drivers don't get packets\n", packets, count );
++    UINT i;
++
++    TRACE( "%p, %u\n", packets, count );
++    for (i = 0; i < count; i++) release_packet( packets[i], 1 );
+ }
+ 
+ /***********************************************************************
+diff --git a/include/ddk/ndis.h b/include/ddk/ndis.h
+index a7821fb6..f443b917 100644
+--- a/include/ddk/ndis.h
++++ b/include/ddk/ndis.h
+@@ -155,6 +155,14 @@ typedef struct _NDIS_PACKET_EXTENSION
+ #define NDIS_FLAGS_IS_LOOPBACK_PACKET          0x00000100
+ #define NDIS_FLAGS_SKIP_LOOPBACK_W2K           0x00000400
+ 
++#define NDIS_OOB_DATA_FROM_PACKET(p)      ((PNDIS_PACKET_OOB_DATA)((PUCHAR)(p) + (p)->Private.NdisPacketOobOffset))
++#define NDIS_GET_PACKET_STATUS(p)         (NDIS_OOB_DATA_FROM_PACKET(p)->Status)
++#define NDIS_SET_PACKET_STATUS(p,s)       (NDIS_OOB_DATA_FROM_PACKET(p)->Status = (s))
++#define NDIS_GET_PACKET_HEADER_SIZE(p)    (NDIS_OOB_DATA_FROM_PACKET(p)->HeaderSize)
++#define NDIS_SET_PACKET_HEADER_SIZE(p,s)  (NDIS_OOB_DATA_FROM_PACKET(p)->HeaderSize = (s))
++
++#define PROTOCOL_RESERVED_SIZE_IN_PACKET  (4 * sizeof(PVOID))
++
+ #define fPACKET_CONTAINS_MEDIA_SPECIFIC_INFO   0x40
+ #define fPACKET_ALLOCATED_BY_NDIS              0x80
+ 
+@@ -316,6 +324,9 @@ typedef enum _NET_DEVICE_POWER_STATE
+ #define NDIS_STATUS_BUFFER_OVERFLOW                        ((NDIS_STATUS) STATUS_BUFFER_OVERFLOW)
+ #define NDIS_STATUS_RESET_START                            ((NDIS_STATUS) 0x40010004)
+ #define NDIS_STATUS_RESET_END                              ((NDIS_STATUS) 0x40010005)
++#define NDIS_STATUS_NOT_RECOGNIZED                         ((NDIS_STATUS) 0x00010001)
++#define NDIS_STATUS_NOT_COPIED                             ((NDIS_STATUS) 0x00010002)
++#define NDIS_STATUS_NOT_ACCEPTED                           ((NDIS_STATUS) 0x00010003)
+ #define NDIS_STATUS_MEDIA_CONNECT                          ((NDIS_STATUS) 0x4001000b)
+ #define NDIS_STATUS_MEDIA_DISCONNECT                       ((NDIS_STATUS) 0x4001000c)
+ #define NDIS_STATUS_LINK_STATE                             ((NDIS_STATUS) 0x40010017)
+-- 
+2.43.0
+

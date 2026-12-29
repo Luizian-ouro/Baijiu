@@ -62,8 +62,8 @@ def netlink(kind, flags, body, attributes):
         raise OSError(error, os.strerror(error))
 
 
-def link_up(name):
-    netlink(16, 0, struct.pack("=BxHiII", 0, 0, socket.if_nametoindex(name), 1, 1), [])
+def link_up(name, up=True):
+    netlink(16, 0, struct.pack("=BxHiII", 0, 0, socket.if_nametoindex(name), int(up), 1), [])
 
 
 def add_address(name, address, prefix):
@@ -107,10 +107,10 @@ def setup():
     return run
 
 
-def make_veth(there):
-    peer = bytes(16) + attr(3, b"far\0") + attr(28, struct.pack("=I", there))  # IFLA_NET_NS_FD
+def make_veth(there, near="near", far="far"):
+    peer = bytes(16) + attr(3, far.encode() + b"\0") + attr(28, struct.pack("=I", there))  # IFLA_NET_NS_FD
     info = attr(1, b"veth\0") + attr(2, attr(1, peer))
-    netlink(16, 0x600, bytes(16), [(3, b"near\0"), (18, info)])
+    netlink(16, 0x600, bytes(16), [(3, near.encode() + b"\0"), (18, info)])
 
 
 class Packet:
