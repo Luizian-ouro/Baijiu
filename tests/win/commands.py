@@ -7,15 +7,22 @@ usage: commands.py <lsw> [test...]
 LSW_TESTS is the directory with fileop64.exe and fileop32.exe.
 """
 import faulthandler
+import http.server
+import io
 import os
 import re
 import shutil
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
+import zipfile
 
 # where it was when the time was up
 faulthandler.register(signal.SIGTERM, chain=True)
@@ -657,9 +664,1617 @@ def test_robocopy(d):
     expect(16, rx('No Destination Directory'), 'robocopy', windows(a))
 
 
+def test_find(d):
+    write(d + '/a.txt', b'one\r\ntwo\r\n\r\nThree one\r\n')
+    write(d + '/b.txt', b'ONE\r\nlast one')
+    write(d + '/unicode', '\ufeffone\r\ntwo\r\n'.encode('utf-16-le'))
+
+    def find(code, output, command):
+        batch(code, output, d, '@' + command)
+
+    find(0, '\n---------- A.TXT\none\nThree one\n', 'find "one" a.txt')
+    find(0, '\n---------- A.TXT: 2\n', 'find /c "one" a.txt')
+    find(0, '\n---------- A.TXT: 2\n\n---------- B.TXT: 2\n', 'find /i /c "one" *.txt')
+    find(1, 'File not found - *.NONE\n', 'find "one" *.none')
+    find(0, '\n---------- UNICODE\ntwo\n', 'find "tw" unicode')
+    # how scripts count lines and look for something
+    find(0, '4\n', 'type a.txt | find /c /v ""')
+    find(0, '4\n', 'find /v /c "" < a.txt')
+    find(0, '[1]one\n[4]Three one\n', 'type a.txt | find /n "one"')
+    find(0, 'two\n\n', 'type a.txt | find /v "one"')
+    find(0, 'yes\n', 'type a.txt | find /i "ONE" > nul && echo yes')
+    find(1, 'no\n', 'type a.txt | find "xyz" > nul || echo no')
+    find(2, 'FIND: Parameter format not correct\n', 'find one a.txt')
+    find(0, rx(r'^FIND \[/V\]'), 'find /?')
+
+
+def test_findstr(d):
+    write(d + '/a.txt', b'one\r\ntwo\r\n\r\nThree one\r\nfoo.bar 12-34\r\n')
+    write(d + '/b.txt', b'ONE\r\nlast')
+    write(d + '/binary', b'one\0\1\r\n')
+    write(d + '/dir/c.txt', b'one\r\n')
+    write(d + '/dir/sub/d.txt', b'one\r\n')
+    write(d + '/words', b'two\r\nlast\r\n')
+    write(d + '/names', b'a.txt\r\nb.txt\r\n')
+
+    def lines(code, output, *args):
+        expect(code, output, 'findstr', *args, cwd=d)
+
+    lines(0, 'one\nThree one\n', 'one', 'a.txt')
+    lines(0, 'one\ntwo\nThree one\n', 'one two', 'a.txt')
+    lines(1, '', '/c:one two', 'a.txt')
+    lines(0, 'a.txt:one\na.txt:Three one\nb.txt:ONE\n', '/i', 'one', 'a.txt', 'b.txt')
+    lines(0, 'a.txt:1:one\na.txt:4:Three one\n', '/n', 'one', '*.txt')
+    lines(0, '1:one\n4:Three one\n', '/n', 'one', 'a.txt')
+    lines(0, '0:one\n12:Three one\n', '/o', 'one', 'a.txt')
+    lines(0, 'one\n', '/b', 'one', 'a.txt')
+    lines(0, 'one\nThree one\n', '/e', 'one', 'a.txt')
+    lines(0, 'one\n', '/x', 'one', 'a.txt')
+    lines(0, 'two\n\nfoo.bar 12-34\n', '/v', 'one', 'a.txt')
+    lines(0, 'a.txt\n', '/m', 'one', '*.txt')
+    lines(0, 'dir\\c.txt:one\ndir\\sub\\d.txt:one\n', '/s', 'one', 'dir\\*.txt')
+    lines(0, 'dir\\sub\\d.txt\n', '/s', '/m', 'one', 'dir\\d.txt')
+    lines(0, 'one\nThree one\n', '/p', 'one', 'a.txt')
+    lines(1, '', '/p', 'one', 'binary')
+    lines(0, 'a.txt:two\nb.txt:last', '/g:words', 'a.txt', 'b.txt')
+    lines(0, 'a.txt:one\na.txt:Three one\n', '/f:names', 'one')
+    lines(0, '  dir:\nc.txt:one\n', '/d:dir', 'one', '*.txt')
+    lines(1, 'FINDSTR: Cannot open none\n', 'one', 'none')
+    # several options in one argument, and - instead of /
+    lines(0, '1:one\n4:Three one\n', '/inc:ONE', 'a.txt')
+    lines(0, 'one\n', '-x', 'one', 'a.txt')
+    # regular expressions
+    lines(0, 'foo.bar 12-34\n', '/r', '[0-9][0-9]*-[0-9]', 'a.txt')
+    lines(0, 'foo.bar 12-34\n', '/r', '/c:[^a-z .T]', 'a.txt')
+    lines(0, 'Three one\n', '^T.*e$', 'a.txt')
+    lines(0, 'one\ntwo\n', '^[ot][nw][eo]$', 'a.txt')
+    lines(0, '\n', '/r', '^$', 'a.txt')
+    lines(0, 'one\nThree one\n', '\\<one\\>', 'a.txt')
+    lines(1, '', '\\<ne', 'a.txt')
+    lines(0, 'foo.bar 12-34\n', '/r', 'foo\\.bar', 'a.txt')
+    lines(1, '', '/r', 'foo\\.ba\\.', 'a.txt')
+    # without /r the first string decides, and here it has no operators
+    lines(1, '', 'foo\\.bar', 'a.txt')
+    # /c is literal unless /r is there
+    lines(1, '', '/c:o.e', 'a.txt')
+    lines(0, 'one\nThree one\n', '/r', '/c:o.e', 'a.txt')
+    lines(1, '', '/l', 'o.e', 'a.txt')
+    batch(0, 'one\n', d, '@type a.txt | findstr /v /r "^$ two Three foo"')
+    batch(0, 'Three one\n', d, '@type a.txt | findstr /c:"ee one"')
+    expect(2, 'FINDSTR: Bad command line\n', 'findstr')
+
+
+def test_icacls(d):
+    write(d + '/dir/a.txt')
+    write(d + '/dir/sub/b.txt')
+
+    def acl(name):
+        """The entries of a file as pairs of a name and the text in parentheses."""
+        ret, text = run('icacls', name, cwd=d + '/dir')
+        check(ret == 0, 'icacls %s returned %d: %r' % (name, ret, text))
+        return [line.strip().rsplit(':', 1) for line in text[len(name):].split('\n\n')[0].split('\n')]
+
+    def inherited(name):
+        # what the owner and others have comes from the mode of the directory
+        return sorted(entry for entry in acl(name) if entry[0].startswith(('BUILTIN', 'NT AUTHORITY')))
+
+    def change(*args):
+        expect(0, rx(r'^processed file: .*\nSuccessfully processed \d+ files; Failed processing 0 files\n$'), 'icacls', *args, cwd=d + '/dir')
+
+    change('a.txt', '/inheritance:r', '/grant:r', '*S-1-1-0:F')
+    entries = acl('a.txt')
+    check(['Everyone', '(F)'] in entries and not any('(I)' in rights for _, rights in entries), 'the ACL is %r' % entries)
+    change('a.txt', '/grant', 'Users:(RX,W)')
+    change('a.txt', '/grant', 'Users:(DE)')
+    check(['BUILTIN\\Users', '(M)'] in acl('a.txt'), 'rights were not combined: %r' % acl('a.txt'))
+    change('a.txt', '/grant:r', 'Users:R')
+    check(['BUILTIN\\Users', '(R)'] in acl('a.txt'), 'rights were not replaced: %r' % acl('a.txt'))
+    change('a.txt', '/deny', 'Users:(WD,AD)')
+    check(acl('a.txt')[0] == ['BUILTIN\\Users', '(DENY)(WD,AD)'], 'the denial is not the first entry: %r' % acl('a.txt'))
+    change('a.txt', '/remove', 'Users')
+    check(not any(name == 'BUILTIN\\Users' for name, _ in acl('a.txt')), 'the user is still there: %r' % acl('a.txt'))
+    # the entries of a directory are inherited in the ways that they say
+    change('.', '/inheritance:r', '/grant:r', 'Users:(OI)(CI)F', '*S-1-5-11:(CI)R', '*S-1-5-4:(OI)R', '*S-1-5-18:(OI)(CI)(NP)R')
+    change('sub', '/reset')
+    check(inherited('sub') == [['BUILTIN\\Users', '(I)(OI)(CI)(F)'], ['NT AUTHORITY\\Authenticated Users', '(I)(CI)(R)'],
+                                 ['NT AUTHORITY\\INTERACTIVE', '(I)(OI)(IO)(R)'], ['NT AUTHORITY\\SYSTEM', '(I)(R)']],
+          'a directory has %r' % acl('sub'))
+    change('a.txt', '/reset')
+    check(inherited('a.txt') == [['BUILTIN\\Users', '(I)(F)'], ['NT AUTHORITY\\INTERACTIVE', '(I)(R)'], ['NT AUTHORITY\\SYSTEM', '(I)(R)']],
+          'a file has %r' % sorted(acl('a.txt')))
+    change('a.txt', '/inheritance:d')
+    check(['BUILTIN\\Users', '(F)'] in acl('a.txt'), 'the ACEs were not copied: %r' % acl('a.txt'))
+    # protected ACLs stay so when something else is changed
+    change('a.txt', '/setowner', 'Administrators')
+    change('a.txt', '/grant', 'Everyone:R')
+    check(not any('(I)' in rights for _, rights in acl('a.txt')), 'the ACL is not protected any more: %r' % acl('a.txt'))
+    before = acl('a.txt')
+    change('a.txt', '/save', '..\\saved')
+    change('a.txt', '/reset')
+    change('.', '/restore', '..\\saved')
+    check(acl('a.txt') == before, 'the ACL is %r and not %r' % (acl('a.txt'), before))
+    change('a.txt', '/setintegritylevel', 'L')
+    expect(0, rx(r'SID Found: a.txt\.\n'), 'icacls', 'a.txt', '/findsid', 'Everyone', cwd=d + '/dir')
+    expect(0, rx(r'^Successfully processed 4 files'), 'icacls', '.', '/grant', 'Everyone:F', '/t', '/q', cwd=d + '/dir')
+    expect(2, rx(r'^Successfully processed 0 files; Failed processing 1 files'), 'icacls', 'none', cwd=d)
+    expect(1332 & 255, None, 'icacls', 'dir', '/grant', 'nobodyknows:F', cwd=d)
+    expect(87, rx('^Invalid parameter "/bogus"'), 'icacls', 'dir', '/bogus', cwd=d)
+    # the old way
+    expect(0, 'processed file: a.txt\n', 'cacls', 'a.txt', '/e', '/p', 'Users:C', cwd=d + '/dir')
+    expect(0, rx(r'BUILTIN\\Users:C\n'), 'cacls', 'a.txt', cwd=d + '/dir')
+    expect(0, 'Are you sure (Y/N)?processed file: a.txt\n', 'cacls', 'a.txt', '/g', 'Everyone:F', stdin=b'y\n', cwd=d + '/dir')
+    expect(0, 'a.txt Everyone:F\n\n', 'cacls', 'a.txt', cwd=d + '/dir')
+
+
+def test_setx(d):
+    def value(name, key='HKCU\\Environment'):
+        ret, text = run('reg', 'query', key, '/v', name)
+        return text.split(name)[-1].split() if ret == 0 else None
+
+    system = 'HKLM\\System\\CurrentControlSet\\Control\\Session Manager\\Environment'
+    expect(0, '\nSUCCESS: Specified value was saved.\n', 'setx', 'LswTest', 'some value')
+    check(value('LswTest') == ['REG_SZ', 'some', 'value'], 'the variable is %r' % value('LswTest'))
+    expect(0, rx(r'^some value\s*$'), 'cmd', '/c', 'echo %LswTest%')
+    expect(0, rx('SUCCESS'), 'setx', 'LswTest', '%SystemRoot%\\x', '/m')
+    check(value('LswTest', system) == ['REG_EXPAND_SZ', '%SystemRoot%\\x'], 'the variable is %r' % value('LswTest', system))
+    expect(0, rx(r'^Extracted value is: %SystemRoot%\\x\n\nSUCCESS'), 'setx', 'LswTest', '/k', system.replace('HKLM', 'HKEY_LOCAL_MACHINE') + '\\LswTest')
+    write(d + '/file', b'first line\r\nIP Address: 10.0.0.1\r\n')
+    expect(0, '(0,0 first)(0,1 line)\n(1,0 IP)(1,1 Address:)(1,2 10.0.0.1)\n', 'setx', '/f', 'file', '/x', cwd=d)
+    expect(0, rx('^Extracted value is: 10.0.0.1\n'), 'setx', 'LswTest', '/f', 'file', '/a', '1,2', cwd=d)
+    expect(0, rx('^Extracted value is: 0\n'), 'setx', 'LswTest', '/f', 'file', '/r', '0,2', 'Address', '/d', ':.', cwd=d)
+    expect(1, rx('^ERROR: Invalid syntax'), 'setx', 'LswTest')
+    expect(1, rx("^ERROR: Invalid syntax. Default option is not allowed more than '2' time"), 'setx', 'LswTest', 'a', 'b')
+    run('reg', 'delete', 'HKCU\\Environment', '/v', 'LswTest', '/f')
+    run('reg', 'delete', system, '/v', 'LswTest', '/f')
+
+
+
+
+CERTIFICATE = '''-----BEGIN CERTIFICATE-----
+MIIBsTCCAVegAwIBAgIUZgYEDgEfwet+EmzbtEVQYBI5rJEwCgYIKoZIzj0EAwIw
+LTEMMAoGA1UECgwDTFNXMR0wGwYDVQQDDBRMU1cgdGVzdCBjZXJ0aWZpY2F0ZTAg
+Fw0yNjEyMjkwNzE4MDVaGA8yMDgxMTAwMTA3MTgwNVowLTEMMAoGA1UECgwDTFNX
+MR0wGwYDVQQDDBRMU1cgdGVzdCBjZXJ0aWZpY2F0ZTBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABDsicdtod+g08ZbS0QCZLvst8ueffVDTP76UkPDgJ6sjccDF+0h7
+dQ24Jms0VhQo7HHylACC0FtZjkyxKri3BDmjUzBRMB0GA1UdDgQWBBRS6t8BAsQl
+gtsQgWgwoFXNeb6YWTAfBgNVHSMEGDAWgBRS6t8BAsQlgtsQgWgwoFXNeb6YWTAP
+BgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIHapdhSsXD26VZZ3CMjH
+DvNYyBib2UzojyBGUtysVmj2AiEAuZ5gbYPNstXhBSENSjio8u6KEcLp0LHK8ESr
+2bpLmDw=
+-----END CERTIFICATE-----
+'''
+
+
+def test_certutil(d):
+    write(d + '/text', b'hello world')
+    write(d + '/empty')
+    done = 'CertUtil: -%s command completed successfully.\n'
+    expect(0, 'SHA1 hash of text:\n2aae6c35c94fcfb415dbe95f408b9ce91ee846ed\n' + done % 'hashfile', 'certutil', '-hashfile', 'text', cwd=d)
+    expect(0, 'MD5 hash of text:\n5eb63bbbe01eeed093cb22bb8f5acdc3\n' + done % 'hashfile', 'certutil', '/hashfile', 'text', 'md5', cwd=d)
+    expect(0, rx('^b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9$'), 'certutil', '-hashfile', 'text', 'SHA256', cwd=d)
+    expect(0xee, rx(r'^CertUtil: -hashfile command FAILED: 0x800703ee \(WIN32: 1006 ERROR_FILE_INVALID\)$'), 'certutil', '-hashfile', 'empty', cwd=d)
+    expect(2, rx(r'^CertUtil: -hashfile command FAILED: 0x80070002 \(WIN32: 2 ERROR_FILE_NOT_FOUND\)$'), 'certutil', '-hashfile', 'none', cwd=d)
+    # base64 and back
+    expect(0, 'Input Length = 11\nOutput Length = 74\n' + done % 'encode', 'certutil', '-encode', 'text', 'encoded', cwd=d)
+    check(tree(d)['encoded'] == b'-----BEGIN CERTIFICATE-----\r\naGVsbG8gd29ybGQ=\r\n-----END CERTIFICATE-----\r\n', 'encoded is %r' % tree(d)['encoded'])
+    expect(80, rx('ERROR_FILE_EXISTS'), 'certutil', '-encode', 'text', 'encoded', cwd=d)
+    expect(0, None, 'certutil', '-f', '-encode', 'text', 'encoded', cwd=d)
+    expect(0, 'Input Length = 74\nOutput Length = 11\n' + done % 'decode', 'certutil', '-decode', 'encoded', 'decoded', cwd=d)
+    check(tree(d)['decoded'] == b'hello world', 'decoded is %r' % tree(d)['decoded'])
+    write(d + '/plain', b'aGVsbG8g\r\nd29ybGQ=\r\n')
+    expect(0, None, 'certutil', '-f', '-decode', 'plain', 'decoded', cwd=d)
+    check(tree(d)['decoded'] == b'hello world', 'decoded is %r' % tree(d)['decoded'])
+    expect(0, None, 'certutil', '-encodehex', 'text', 'hex', cwd=d)
+    check(tree(d)['hex'].startswith(b'0000\t68 65 6c 6c 6f 20 77 6f  72 6c 64'), 'hex is %r' % tree(d)['hex'])
+    expect(0, None, 'certutil', '-decodehex', '-f', 'hex', 'decoded', cwd=d)
+    check(tree(d)['decoded'] == b'hello world', 'decoded is %r' % tree(d)['decoded'])
+    expect(0, None, 'certutil', '-f', '-encodehex', 'text', 'hex', '12', cwd=d)
+    check(tree(d)['hex'].strip() == b'68656c6c6f20776f726c64', 'hex is %r' % tree(d)['hex'])
+    # stores
+    write(d + '/test.cer', CERTIFICATE)
+    expect(0, rx(r'Subject: .*LSW test certificate[^\0]*Cert Hash\(sha1\): 958f54b0ccfd5002b3365048fb2d4f772ce7abf9'), 'certutil', '-dump', 'test.cer', cwd=d)
+    for options in (), ('-user',):
+        add = ('certutil', *options, '-addstore', 'TrustedPublisher', 'test.cer')
+        expect(0, 'TrustedPublisher "Trusted Publishers"\nSignature matches Public Key\nCertificate "LSW test certificate" added to store.\n' +
+               done % 'addstore', *add, cwd=d)
+        expect(0, rx('already in store'), *add, cwd=d)
+        expect(0, rx('Subject: .*LSW test certificate'), 'certutil', *options, '-store', 'TrustedPublisher', '958f54b0ccfd5002b3365048fb2d4f772ce7abf9')
+        expect(0, rx('Subject: .*LSW test certificate'), 'certutil', *options, '-store', 'TrustedPublisher')
+        expect(0, rx(r'Deleting Certificate \d+'), 'certutil', *options, '-delstore', 'TrustedPublisher', '958f54b0ccfd5002b3365048fb2d4f772ce7abf9')
+        expect(4, rx('FAILED: 0x80092004'), 'certutil', *options, '-store', 'TrustedPublisher', '958f54b0ccfd5002b3365048fb2d4f772ce7abf9')
+    # downloads
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            found = self.path == '/some/file.bin?x=1'
+            self.send_response(200 if found else 404)
+            self.send_header('Content-Length', '20000' if found else '0')
+            self.end_headers()
+            if found:
+                self.wfile.write(b'data' * 5000)
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = 'http://127.0.0.1:%d/' % server.server_port
+        expect(0, '****  Online  ****\n  0000  ...\n  4e20\n' + done % 'URLCache', 'certutil', '-urlcache', '-split', '-f', url + 'some/file.bin?x=1', cwd=d)
+        check(tree(d).get('file.bin') == b'data' * 5000, 'the file is not the one from the server')
+        expect(0, None, 'certutil', '-urlcache', '-f', url + 'some/file.bin?x=1', 'other', cwd=d)
+        check(tree(d).get('other') == b'data' * 5000, 'the file is not the one from the server')
+        expect(0x94, rx('FAILED: 0x80190194'), 'certutil', '-urlcache', '-f', url + 'none', 'nothing', cwd=d)
+        check('nothing' not in tree(d), 'there is a file without a download')
+        server.shutdown()
+    expect(0x57, rx('Missing argument'), 'certutil', '-hashfile')
+    expect(0, rx('^  -hashfile'), 'certutil', '-?')
+
+
+def test_shutdown(d):
+    expect(0, rx('^Usage: shutdown'), 'shutdown')
+    expect(87, rx('^Usage: shutdown'), 'shutdown', '/s', '/t', 'x')
+    expect(1116 & 255, rx(r'\(1116\)$'), 'shutdown', '/a')
+    expect(53, rx(r'\(53\)$'), 'shutdown', '/s', '/m', '\\\\othermachine')
+    # one that is stopped before its time
+    sleeper = subprocess.Popen([lsw, 'cmd', '/c', 'ping -n 60 127.0.0.1 >nul'])
+    time.sleep(1)
+    expect(0, '', 'shutdown', '/s', '/t', '20', '/c', 'some "comment"')
+    expect(1190 & 255, rx(r'\(1190\)$'), 'shutdown', '-r')
+    expect(0, '', 'shutdown', '-a')
+    expect(1116 & 255, None, 'shutdown', '/a')
+    expect(0, '', 'shutdown', '/r', '/t', '20')
+    expect(0, '', 'shutdown', '/a')
+    check(sleeper.poll() is None, 'the program was ended although the shutdown was stopped')
+    # and one that takes place
+    start = time.monotonic()
+    expect(0, '', 'shutdown', '/s', '/t', '2')
+    try:
+        sleeper.wait(20)
+        check(time.monotonic() - start >= 2, 'the shutdown was early')
+    except subprocess.TimeoutExpired:
+        sleeper.kill()
+        check(False, 'the shutdown has not ended the program')
+    # a new session starts with the next program, once the last one has come to its end
+    time.sleep(2)
+    expect(0, rx('Windows'), 'cmd', '/c', 'ver')
+
+
+class WebServer:
+    """A server for the programs that transfer files."""
+    def __init__(self):
+        test = self
+        self.requests = []
+        self.failures = 0
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def answer(self, status, data=b'', **headers):
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name.replace('_', '-'), value)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                if self.command != 'HEAD':
+                    self.wfile.write(data)
+
+            def do_GET(self):
+                size = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(size)
+                test.requests.append((self.command, self.path, dict(self.headers), body))
+                path = self.path.split('?')[0]
+                if path == '/file.bin':
+                    data = bytes(range(256)) * 100
+                    if 'Range' in self.headers:
+                        start, _, end = self.headers['Range'][6:].partition('-')
+                        part = data[int(start):int(end) + 1 if end else None]
+                        return self.answer(206, part, Content_Range='bytes %s-%d/%d' % (start, int(start) + len(part) - 1, len(data)))
+                    return self.answer(200, data, Content_Type='application/x-test', Last_Modified='Fri, 02 Jan 2015 03:04:05 GMT')
+                if path == '/named':
+                    return self.answer(200, b'named', Content_Disposition='attachment; filename="..\\given.txt"')
+                if path == '/moved':
+                    return self.answer(302, b'elsewhere', Location='/echo?moved')
+                if path == '/other':
+                    return self.answer(302, Location='http://localhost:%d/echo' % self.server.server_port)
+                if path == '/loop':
+                    return self.answer(302, Location='/loop')
+                if path == '/cookie':
+                    return self.answer(200, b'', Set_Cookie='name=value; Path=/; Max-Age=1000')
+                if path == '/flaky':
+                    test.failures += 1
+                    return self.answer(503 if test.failures < 3 else 200, b'done' if test.failures >= 3 else b'')
+                if path == '/slow':
+                    time.sleep(5)
+                    return self.answer(200)
+                if path == '/echo':
+                    return self.answer(200, b'%s %s' % (self.command.encode(), body))
+                self.answer(404, b'there is no such thing')
+
+            do_POST = do_PUT = do_HEAD = do_DELETE = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = 'http://127.0.0.1:%d/' % self.server.server_port
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *args):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class WebServer:
+    """A server for the programs that transfer files."""
+    def __init__(self):
+        test = self
+        self.requests = []
+        self.failures = 0
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def answer(self, status, data=b'', **headers):
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name.replace('_', '-'), value)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                if self.command != 'HEAD':
+                    self.wfile.write(data)
+
+            def do_GET(self):
+                size = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(size)
+                test.requests.append((self.command, self.path, dict(self.headers), body))
+                path = self.path.split('?')[0]
+                if path == '/file.bin':
+                    data = bytes(range(256)) * 100
+                    if 'Range' in self.headers:
+                        start, _, end = self.headers['Range'][6:].partition('-')
+                        part = data[int(start):int(end) + 1 if end else None]
+                        return self.answer(206, part, Content_Range='bytes %s-%d/%d' % (start, int(start) + len(part) - 1, len(data)))
+                    return self.answer(200, data, Content_Type='application/x-test', Last_Modified='Fri, 02 Jan 2015 03:04:05 GMT')
+                if path == '/named':
+                    return self.answer(200, b'named', Content_Disposition='attachment; filename="..\\given.txt"')
+                if path == '/moved':
+                    return self.answer(302, b'elsewhere', Location='/echo?moved')
+                if path == '/other':
+                    return self.answer(302, Location='http://localhost:%d/echo' % self.server.server_port)
+                if path == '/loop':
+                    return self.answer(302, Location='/loop')
+                if path == '/cookie':
+                    return self.answer(200, b'', Set_Cookie='name=value; Path=/; Max-Age=1000')
+                if path == '/flaky':
+                    test.failures += 1
+                    return self.answer(503 if test.failures < 3 else 200, b'done' if test.failures >= 3 else b'')
+                if path == '/slow':
+                    time.sleep(5)
+                    return self.answer(200)
+                if path == '/echo':
+                    return self.answer(200, b'%s %s' % (self.command.encode(), body))
+                self.answer(404, b'there is no such thing')
+
+            do_POST = do_PUT = do_HEAD = do_DELETE = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = 'http://127.0.0.1:%d/' % self.server.server_port
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *args):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def batch(code, output, d, text, *args, **kwargs):
+    """Runs the lines as a batch file in the directory d."""
+    write(d + '/test.cmd', text.strip('\n').replace('\n', '\r\n') + '\r\n')
+    return expect(code, output, 'cmd', '/c', windows(d + '/test.cmd'), *args, cwd=d, **kwargs)
+
+
+def test_cmd(d):
+    write(d + '/dir/a.txt', b'one\r\n')
+    write(d + '/dir/b.txt', b'two\r\n')
+    write(d + '/list.txt', b';comment\r\nk1=v1;v2\r\n\r\n k2=v3\r\n')
+    # the names go to the standard error, but only with a wildcard
+    expect(0, 'one\ntwo\n\ndir\\a.txt\n\n\n\ndir\\b.txt\n\n\n', 'cmd', '/c', 'type dir\\*.txt', cwd=d)
+    expect(0, 'one\n', 'cmd', '/c', 'type dir\\a.txt', cwd=d)
+    expect(1, rx('not found|cannot find'), 'cmd', '/c', 'type dir\\*.none', cwd=d)
+    # scripts convert files with TYPE
+    write(d + '/unicode.txt', b'\xff\xfe' + ('caf\xe9\r\n' * 1000).encode('utf-16-le'))
+    write(d + '/oem.txt', ('caf\xe9\r\n' * 1000).encode('cp437'))
+    expect(0, '', 'cmd', '/c', 'type unicode.txt > oem2.txt', cwd=d)
+    expect(0, '', 'cmd', '/u', '/c', 'type oem.txt > unicode2.txt', cwd=d)
+    with open(d + '/oem2.txt', 'rb') as f:
+        check(f.read() == ('caf\xe9\r\n' * 1000).encode('cp437'), 'conversion from Unicode')
+    with open(d + '/unicode2.txt', 'rb') as f:
+        check(f.read() == ('caf\xe9\r\n' * 1000).encode('utf-16-le'), 'conversion to Unicode')
+    batch(0, 'one\n', d, '''
+@echo off
+for /f "tokens=1" %%a in ('type dir\\a.txt') do @echo %%a&& rem.
+''')
+    # lines that begin with ; are comments unless it's a delimiter or eol is something else
+    batch(0, '[k1] [v1;v2]\n[ k2] [v3]\nk1=v1\n k2=v3\n', d, '''
+@echo off
+for /f "tokens=1,2 delims==" %%a in (list.txt) do echo [%%a] [%%b]
+for /f "eol=c tokens=1 delims=;" %%a in (list.txt) do echo %%a
+''')
+    # carets count only where there is something to expand later
+    batch(0, 'a^b\nX!\nvalue\nyes\n', d, '''
+@echo off
+setlocal enabledelayedexpansion
+set v=value
+set n=v
+echo a^^b
+echo X^^!
+echo !%n%!
+for %%i in (v) do if "!%%i!"=="value" echo yes
+''')
+    batch(0, 'x [] [.txt] [a] [dir\\]\n', d, '''
+@echo off
+for %%i in (dir\\a.txt) do for %%j in (noext) do echo x [%%~xj] [%%~xi] [%%~ni] [dir\\]
+''')
+    # what echo has in front of its text
+    batch(0, 'a\na\na\na\na\na\n\n\n', d, '''
+@echo off
+echo,a
+echo;a
+echo=a
+echo(a
+echo:a
+echo[a
+echo.
+echo(
+''')
+    text = expect(0, rx(r'^\nMicrosoft Windows \[Version \d+\.\d+\.\d+\.\d+\]\n$'), 'cmd', '/c', 'ver')
+    expect(0, rx(r'^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d\d/\d\d/\d{4}\|[ 12]\d:\d\d:\d\d\.\d\d\n$'), 'cmd', '/c', 'echo %DATE%^|%TIME%')
+    expect(0, rx(r'^\w{3} \d\d/\d\d/\d{4} ?\n\d\d:\d\d [AP]M\n$'), 'cmd', '/c', 'date /t & time /t')
+    expect(0, rx(r'^\d\d/\d\d/\d{4} \d\d:\d\d [AP]M 5\n$'), 'cmd', '/c', 'for %i in (dir\\a.txt) do @echo %~tzi', cwd=d)
+    # the last error of set /a is 1073750993, of which only a byte is left here
+    batch(209, '1\n1\n9169\n1073750989\n1073750993\nnew\nTarget to GOTO not found\n', d, '''
+@echo off
+call :missing
+echo %errorlevel%
+ver > nul
+set /p x=< nul
+echo %errorlevel%
+cmd /c exit 9169
+echo %errorlevel%
+set /a 1+ 2> nul
+echo %errorlevel%
+set /a x=1/0 2> nul
+echo %errorlevel%
+if cmdextversion 2 echo new
+''')
+    batch(0, 'big\n4 -2147483648\n-1 1 10\n', d, '''
+@echo off
+if 99999999999 gtr 1 echo big
+set /a x=0x10 ^>^> 2
+set /a y=2147483647+1
+echo %x% %y%
+set /a y=-1,z=-7%%3+2
+set /a "x=5,x*=2"
+echo %y% %z% %x%
+''')
+    # the result is only there when no batch file runs
+    expect(0, '6', 'cmd', '/c', 'set /a 2*3')
+    expect(3, '6', 'cmd', '/c', 'set /a 2*3 & exit 3')
+    batch(0, '6\n', d, '''
+@echo off
+for /f %%i in ('set /a 2*3') do echo %%i
+''')
+    # a writer ends when nobody reads what it writes
+    write(d + '/big.txt', b'0123456789abcdef\r\n' * 20000)
+    expect(0, rx('version', re.I), 'cmd', '/c', 'type big.txt | ver', cwd=d)
+
+
+class WebServer:
+    """A server for the programs that transfer files."""
+    def __init__(self):
+        test = self
+        self.requests = []
+        self.failures = 0
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def answer(self, status, data=b'', **headers):
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name.replace('_', '-'), value)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                if self.command != 'HEAD':
+                    self.wfile.write(data)
+
+            def do_GET(self):
+                size = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(size)
+                test.requests.append((self.command, self.path, dict(self.headers), body))
+                path = self.path.split('?')[0]
+                if path == '/file.bin':
+                    data = bytes(range(256)) * 100
+                    if 'Range' in self.headers:
+                        start, _, end = self.headers['Range'][6:].partition('-')
+                        part = data[int(start):int(end) + 1 if end else None]
+                        return self.answer(206, part, Content_Range='bytes %s-%d/%d' % (start, int(start) + len(part) - 1, len(data)))
+                    return self.answer(200, data, Content_Type='application/x-test', Last_Modified='Fri, 02 Jan 2015 03:04:05 GMT')
+                if path == '/named':
+                    return self.answer(200, b'named', Content_Disposition='attachment; filename="..\\given.txt"')
+                if path == '/moved':
+                    return self.answer(302, b'elsewhere', Location='/echo?moved')
+                if path == '/other':
+                    return self.answer(302, Location='http://localhost:%d/echo' % self.server.server_port)
+                if path == '/loop':
+                    return self.answer(302, Location='/loop')
+                if path == '/cookie':
+                    return self.answer(200, b'', Set_Cookie='name=value; Path=/; Max-Age=1000')
+                if path == '/flaky':
+                    test.failures += 1
+                    return self.answer(503 if test.failures < 3 else 200, b'done' if test.failures >= 3 else b'')
+                if path == '/slow':
+                    time.sleep(5)
+                    return self.answer(200)
+                if path == '/echo':
+                    return self.answer(200, b'%s %s' % (self.command.encode(), body))
+                self.answer(404, b'there is no such thing')
+
+            do_POST = do_PUT = do_HEAD = do_DELETE = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = 'http://127.0.0.1:%d/' % self.server.server_port
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *args):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_curl(d):
+    data = bytes(range(256)) * 100
+    with WebServer() as web:
+        def headers():
+            return web.requests[-1][2]
+
+        expect(0, 'GET ', 'curl', '-s', web.url + 'echo')
+        check(headers()['User-Agent'].startswith('curl/') and headers()['Accept'] == '*/*', 'the headers were %r' % headers())
+        expect(0, rx('100 25600  100 25600'), 'curl', '-o', 'out.bin', web.url + 'file.bin', cwd=d)
+        check(tree(d)['out.bin'] == data, 'the file is wrong')
+        expect(0, '', 'curl', '-fsSLRO', web.url + 'file.bin?x', cwd=d)
+        check(tree(d)['file.bin'] == data, 'the file with the name of the server is wrong')
+        check(int(os.stat(d + '/file.bin').st_mtime) == 1420167845, 'the time is %d' % os.stat(d + '/file.bin').st_mtime)
+        expect(0, '', 'curl', '-sOJ', web.url + 'named', cwd=d)
+        check(tree(d).get('given.txt') == b'named', 'the name of the header was not used: %r' % sorted(tree(d)))
+        expect(0, '', 'curl', '-s', '--create-dirs', '-o', 'a/b/c.bin', web.url + 'file.bin', cwd=d)
+        check(tree(d).get('a/b/c.bin') == data, 'the directories were not made')
+        # going on, and parts
+        write(d + '/part.bin', data[:10000])
+        expect(0, '', 'curl', '-s', '-C', '-', '-o', 'part.bin', web.url + 'file.bin', cwd=d)
+        check(tree(d)['part.bin'] == data, 'the rest of the file was not added')
+        expect(0, 'ABC', 'curl', '-s', '-r', '65-67', web.url + 'file.bin')
+        # data
+        expect(0, 'POST a=1&b=2', 'curl', '-s', '-d', 'a=1', '--data', 'b=2', web.url + 'echo')
+        check(headers()['Content-Type'] == 'application/x-www-form-urlencoded', 'the headers were %r' % headers())
+        write(d + '/data', b'x=1\r\ny')
+        expect(0, 'POST x=1y', 'curl', '-s', '-d', '@data', web.url + 'echo', cwd=d)
+        expect(0, 'POST x=1\ny', 'curl', '-s', '--data-binary', '@data', web.url + 'echo', cwd=d)
+        expect(0, 'POST q=a%20%26b', 'curl', '-s', '--data-urlencode', 'q=a &b', web.url + 'echo', cwd=d)
+        expect(0, 'POST [1]', 'curl', '-s', '--json', '[1]', web.url + 'echo')
+        check(headers()['Content-Type'] == 'application/json', 'the headers were %r' % headers())
+        expect(0, 'GET ', 'curl', '-sG', '-d', 'a=1', web.url + 'echo')
+        check(web.requests[-1][1] == '/echo?a=1', 'the address was %r' % web.requests[-1][1])
+        expect(0, None, 'curl', '-s', '-F', 'text=some', '-F', 'up=@data;type=text/x', web.url + 'echo', cwd=d)
+        check(re.fullmatch(rb'--(-+\w+)\r\nContent-Disposition: form-data; name="text"\r\n\r\nsome\r\n--\1\r\nContent-Disposition: form-data; '
+                           rb'name="up"; filename="data"\r\nContent-Type: text/x\r\n\r\nx=1\r\ny\r\n--\1--\r\n', web.requests[-1][3]),
+              'the form was %r' % web.requests[-1][3])
+        expect(0, 'PUT x=1\ny', 'curl', '-s', '-T', 'data', web.url + 'echo', cwd=d)
+        expect(0, 'DELETE ', 'curl', '-s', '-X', 'DELETE', web.url + 'echo')
+        # headers, names and redirections
+        expect(0, None, 'curl', '-s', '-H', 'X-Test: 1', '-A', 'me', '-e', 'there', '-u', 'user:pass', web.url + 'echo')
+        check([headers().get(name) for name in ('X-Test', 'User-Agent', 'Referer', 'Authorization')] ==
+              ['1', 'me', 'there', 'Basic dXNlcjpwYXNz'], 'the headers were %r' % headers())
+        expect(0, 'elsewhere', 'curl', '-s', web.url + 'moved')
+        expect(0, 'GET ', 'curl', '-sL', '-d', 'x', web.url + 'moved')
+        expect(0, 'GET ', 'curl', '-sL', '-u', 'user:pass', '-H', 'X-Test: 1', web.url + 'other')
+        check('Authorization' not in headers() and headers().get('X-Test') == '1', 'the password went to another server')
+        expect(47, rx(r'^curl: \(47\) Maximum \(3\) redirects followed$'), 'curl', '-sSL', '--max-redirs', '3', web.url + 'loop')
+        expect(0, rx('^HTTP/1.1 200 OK\n[^\0]*Content-Type: application/x-test\n[^\0]*\n\n$'), 'curl', '-sI', web.url + 'file.bin')
+        expect(0, rx('^HTTP/1.1 200 OK\n[^\0]*\n\nGET $'), 'curl', '-si', web.url + 'echo')
+        # cookies
+        expect(0, None, 'curl', '-s', '-c', 'jar', web.url + 'cookie', cwd=d)
+        check(re.search(rb'^127.0.0.1\tFALSE\t/\tFALSE\t\d+\tname\tvalue\r\n', tree(d)['jar'], re.M), 'the cookies are %r' % tree(d)['jar'])
+        expect(0, None, 'curl', '-s', '-b', 'jar', web.url + 'echo', cwd=d)
+        check(headers().get('Cookie') == 'name=value', 'the cookie was not sent: %r' % headers())
+        expect(0, None, 'curl', '-s', '-b', 'a=b', web.url + 'echo')
+        check(headers().get('Cookie') == 'a=b', 'the cookie was not sent: %r' % headers())
+        # values at the end and errors
+        expect(0, '404 22 0\n', 'curl', '-s', '-o', 'x', '-w', '%{http_code} %{size_download} %{num_redirects}\\n', web.url + 'none', cwd=d)
+        expect(22, 'curl: (22) The requested URL returned error: 404\n', 'curl', '-sSf', '-o', 'y', web.url + 'none', cwd=d)
+        check('y' not in tree(d), 'there is a file after an error')
+        expect(22, '', 'curl', '-sf', web.url + 'none')
+        expect(22, 'there is no such thing', 'curl', '-s', '--fail-with-body', web.url + 'none')
+        expect(0, 'done', 'curl', '-s', '--retry', '5', '--retry-delay', '1', web.url + 'flaky')
+        expect(28, rx(r'^curl: \(28\) '), 'curl', '-sS', '-m', '1', web.url + 'slow')
+        expect(6, rx(r'^curl: \(6\) Could not resolve host: no.such.invalid$'), 'curl', '-sS', 'http://no.such.invalid/')
+        port = socket.socket()
+        port.bind(('127.0.0.1', 0))
+        expect(7, rx(r'^curl: \(7\) Failed to connect to 127.0.0.1 port \d+'), 'curl', '-sS', 'http://127.0.0.1:%d/' % port.getsockname()[1])
+        port.close()
+        expect(1, rx(r'^curl: \(1\) Protocol "gopher" not supported'), 'curl', '-sS', 'gopher://x/')
+    expect(0, 'x=1\ny', 'curl', '-s', 'file:///Z:%s/data' % d)
+    expect(37, rx(r'^curl: \(37\)'), 'curl', 'file:///Z:%s/none' % d)
+    expect(2, rx('^curl: option --bogus: is unknown'), 'curl', '--bogus')
+    expect(0, rx(r'^curl \d+\.\d+\.\d+ '), 'curl', '--version')
+
+
+def test_tar(d):
+    long_name = 'long' * 20 + '/' + 'name' * 30
+    files = {'one.txt': b'one\n', 'sub/two.bin': bytes(range(256)) * 700, 'sub/deep/empty': b'', long_name: b'far', 'ü.txt': b'umlaut'}
+    for name, data in files.items():
+        write(d + '/src/' + name, data)
+    os.utime(d + '/src/one.txt', (1420167845, 1420167845))
+
+    def same(got, wanted, what):
+        got = {name: data for name, data in got.items() if data is not None}
+        check(got == wanted, '%s: there is %r' % (what, {name: data if len(data) < 20 else len(data) for name, data in got.items()}))
+
+    for archive, options, module in (('a.tar', ['-cf'], tarfile), ('a.tgz', ['-czf'], tarfile), ('b.tar.gz', ['-acf'], tarfile), ('a.zip', ['-a', '-c', '-f'], zipfile)):
+        expect(0, '', 'tar', *options, archive, '-C', 'src', '.', cwd=d)
+        # what it writes can be read by others
+        if module is tarfile:
+            with tarfile.open(d + '/' + archive) as tar:
+                found = {info.name.removeprefix('./'): tar.extractfile(info).read() for info in tar if info.isfile()}
+        else:
+            with zipfile.ZipFile(d + '/' + archive) as archive_file:
+                check(archive_file.testzip() is None, 'the archive is damaged')
+                found = {name.removeprefix('./'): archive_file.read(name) for name in archive_file.namelist() if not name.endswith('/')}
+        same(found, files, archive)
+        # and by itself
+        os.mkdir(d + '/' + archive + '.out')
+        expect(0, '', 'tar', '-xf', archive, '-C', archive + '.out', cwd=d)
+        same(tree(d + '/' + archive + '.out'), files, archive + ' extracted')
+        check(abs(os.stat(d + '/' + archive + '.out/one.txt').st_mtime - 1420167845) < 2, 'the time was not restored')
+    # archives of others
+    with tarfile.open(d + '/other.tar.gz', 'w:gz', format=tarfile.GNU_FORMAT) as tar:
+        tar.add(d + '/src', 'top')
+        for name in ('../evil', '/abs.txt'):
+            info = tarfile.TarInfo(name)
+            info.size = 3
+            tar.addfile(info, io.BytesIO(b'bad'))
+        info = tarfile.TarInfo('top/link')
+        info.type, info.linkname = tarfile.LNKTYPE, 'top/one.txt'
+        tar.addfile(info)
+    os.mkdir(d + '/other')
+    expect(1, "tar: ../evil: Path contains '..'\ntar: Error exit delayed from previous errors.\n", 'tar', 'xzf', '..\\other.tar.gz', cwd=d + '/other')
+    same(tree(d + '/other'), {**{'top/' + name: data for name, data in files.items()}, 'abs.txt': b'bad', 'top/link': b'one\n'}, 'other.tar.gz')
+    check(not os.path.exists(d + '/evil'), 'a file was written outside')
+    os.mkdir(d + '/part')
+    expect(0, 'x two.bin\n', 'tar', '-xvf', 'other.tar.gz', '-C', 'part', '--strip-components=2', 'top/sub/two.bin', cwd=d)
+    same(tree(d + '/part'), {'two.bin': files['sub/two.bin']}, 'a part')
+    with zipfile.ZipFile(d + '/other.zip', 'w') as archive_file:
+        archive_file.writestr('stored.txt', 'stored')
+        archive_file.writestr(zipfile.ZipInfo('dir/packed.txt'), 'packed' * 100, zipfile.ZIP_DEFLATED)
+    expect(0, 'stored.txt\ndir/packed.txt\n', 'tar', '-tf', 'other.zip', cwd=d)
+    expect(0, 'packed' * 100, 'tar', '-xOf', 'other.zip', 'dir', cwd=d)
+    # lists
+    expect(0, rx(r'^-rw-r--r--  0 \S+ +\S+ +4 Jan  2  2015 ./one.txt\n'), 'tar', '-tvf', 'a.tar', '*one.txt', cwd=d)
+    expect(1, 'tar: nothing: Not found in archive\ntar: Error exit delayed from previous errors.\n', 'tar', '-tf', 'a.tar', 'nothing', cwd=d)
+    # choosing files
+    write(d + '/x1.txt', b'1')
+    write(d + '/x2.txt', b'2')
+    write(d + '/list', b'x2.txt\r\n')
+    expect(0, 'a x1.txt\na x2.txt\n', 'tar', '-cvf', 'x.tar', 'x*.txt', cwd=d)
+    expect(0, 'x1.txt\nx2.txt\n', 'tar', '-tf', 'x.tar', cwd=d)
+    expect(0, '', 'tar', '-rf', 'x.tar', 'list', cwd=d)
+    expect(0, 'x1.txt\nx2.txt\nlist\n', 'tar', 'tf', 'x.tar', cwd=d)
+    expect(0, '', 'tar', '-cf', 'y.tar', '-T', 'list', cwd=d)
+    expect(0, 'x2.txt\n', 'tar', '-tf', 'y.tar', cwd=d)
+    expect(0, '', 'tar', '-cf', 'z.tar', '--exclude', '*.txt', '--exclude=deep', 'src/sub', 'x*.txt', cwd=d)
+    expect(0, 'src/sub/\nsrc/sub/two.bin\n', 'tar', '-tf', 'z.tar', cwd=d)
+    expect(1, rx("^tar: Error opening archive: Failed to open 'none.tar'"), 'tar', '-xf', 'none.tar', cwd=d)
+    expect(1, rx('^tar: Unrecognized archive format'), 'tar', '-tf', 'list', cwd=d)
+    expect(0, 'x1.txt\nx2.txt\nlist\n', 'cmd', '/c', 'tar -cf - x1.txt x2.txt list | tar -tf -', cwd=d)
+
+
+def test_cmdkey(d):
+    run('cmdkey', '/delete:lsw-test')
+    expect(0, '\nCurrently stored credentials for lsw-test:\n\n* NONE *\n', 'cmdkey', '/list:lsw-test')
+    expect(1, '\nCMDKEY: Element not found.\n', 'cmdkey', '/delete:lsw-test')
+    expect(0, '\nCMDKEY: Credential added successfully.\n', 'cmdkey', '/add:lsw-test', '/user:me', '/pass:secret')
+    expect(0, rx(r'^    Target: Domain:target=lsw-test\n    Type: Domain Password\n    User: me\n'), 'cmdkey', '/list')
+    expect(0, '\nCMDKEY: Credential deleted successfully.\n', 'cmdkey', '/delete:lsw-test')
+    expect(0, rx('added successfully'), 'cmdkey', '/generic:lsw-test', '/user:me', '/pass', stdin=b'secret\r\n')
+    expect(0, rx(r'^    Target: LegacyGeneric:target=lsw-test\n    Type: Generic\n    User: me\n'), 'cmdkey', '/list:lsw-test')
+    expect(0, None, 'cmdkey', '/delete:LegacyGeneric:target=lsw-test')
+    expect(1, rx('parameters are incorrect'), 'cmdkey', '/add:lsw-test')
+
+
+def test_system():
+    expect(0, 'Updating policy...\n\nComputer Policy update has completed successfully.\nUser Policy update has completed successfully.\n\n', 'gpupdate', '/force')
+    expect(0, 'Updating policy...\n\nUser Policy update has completed successfully.\n\n', 'gpupdate', '/target:user', '/wait:0')
+    expect(1, 'Unrecognized parameter: /x\n', 'gpupdate', '/x')
+    expect(0, rx('No items found that satisfy the query'), 'vssadmin', 'list', 'shadows')
+    expect(1, rx('No items found that satisfy the query'), 'vssadmin', 'delete', 'shadows', '/all', '/quiet')
+    expect(0, rx(r'^Volume path: C:\\\n    Volume name: \\\\\?\\Volume\{'), 'vssadmin', 'list', 'volumes')
+    expect(2, rx('Invalid command'), 'vssadmin', 'bogus')
+    expect(0, rx('^INFO: No shared open files found.$'), 'openfiles', '/query')
+    expect(1, rx("Invalid argument/option - '/x'"), 'openfiles', '/x')
+
+
+def test_sfc():
+    expect(0, rx('^Windows Resource Protection did not find any integrity violations.$'), 'sfc', '/verifyonly')
+    expect(0, rx('did not find any integrity violations'), 'sfc', '/verifyfile=c:\\windows\\system32\\kernel32.dll')
+    expect(1, rx('could not perform the requested operation'), 'sfc', '/verifyfile=c:\\windows\\system32\\none.dll')
+    expect(0, rx('SCANNOW'), 'sfc', '/?')
+
+
+def test_query():
+    for program in (['quser'], ['query', 'user'], ['quser', 'console'], ['quser', '%d' % 1]):
+        code, text = run(*program)
+        check(code == 0 and re.fullmatch(r' USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME\n>\S.{20} console +\d+  Active +none   \S.*\n', text),
+              '%s returned %d, %r' % (program, code, text))
+    expect(1, 'No User exists for nobody-there\n', 'quser', 'nobody-there')
+    expect(0, rx(r'^>console +\S+ +\d+  Active'), 'qwinsta')
+    expect(0, rx(r'^>console +\S+ +\d+  Active'), 'query', 'session')
+    expect(0, rx(r'^ USERNAME              SESSIONNAME         ID    PID  IMAGE\n[^\0]*^>\S.{20} console +\d+ +\d+  qprocess.exe$'), 'qprocess')
+    expect(1, None, 'query', 'bogus')
+    # the box disappears by itself
+    expect(0, rx(r'^Sending message to session Console, display time 1\nTimeout on message to session Console'), 'msg', '*', '/v', '/w', '/time:1', 'some', 'text')
+    expect(0, '', 'msg', '1', '/time:1', stdin=b'from a pipe')
+    expect(1, 'nobody-there does not exist or is disconnected\n', 'msg', 'nobody-there', 'text')
+
+
+def test_comp(d):
+    write(d + '/a.txt', b'one\r\ntwo\r\n')
+    write(d + '/b.txt', b'one\r\nTwO\r\n')
+    write(d + '/long.txt', b'one\r\ntwo\r\nthree\r\n')
+    write(d + '/x/a.txt', b'one\r\ntwo\r\n')
+    write(d + '/x/b.txt', b'0ne\r\nTwO\r\n')
+    expect(0, 'Comparing a.txt and x\\a.txt...\nFiles compare OK\n\n', 'comp', 'a.txt', 'x', '/m', cwd=d)
+    expect(1, 'Comparing a.txt and b.txt...\nCompare error at OFFSET 5\nfile1 = 74\nfile2 = 54\n'
+              'Compare error at OFFSET 7\nfile1 = 6F\nfile2 = 4F\n\n', 'comp', 'a.txt', 'b.txt', '/m', cwd=d)
+    expect(1, 'Comparing a.txt and b.txt...\nCompare error at LINE 2\nfile1 = t\nfile2 = T\n'
+              'Compare error at LINE 2\nfile1 = o\nfile2 = O\n\n', 'comp', 'a.txt', 'b.txt', '/m', '/a', '/l', cwd=d)
+    expect(0, rx('^Files compare OK$'), 'comp', 'a.txt', 'b.txt', '/m', '/c', cwd=d)
+    expect(1, 'Comparing a.txt and long.txt...\nFiles are different sizes.\n\n', 'comp', 'a.txt', 'long.txt', '/m', cwd=d)
+    expect(0, rx('^Files compare OK$'), 'comp', 'a.txt', 'long.txt', '/m', '/n=2', cwd=d)
+    expect(1, rx(r'^Comparing a.txt and x\\a.txt...\nFiles compare OK\n\nComparing b.txt and x\\b.txt...\nCompare error at OFFSET 0\n'),
+           'comp', '?.txt', 'x\\*.*', '/m', '/c', cwd=d)
+    expect(2, rx("^Can't find/open file: none.txt$"), 'comp', 'none.txt', 'a.txt', '/m', cwd=d)
+    expect(0, rx(r'OK\n\nCompare more files \(Y/N\) \? $'), 'comp', 'a.txt', 'a.txt', cwd=d, stdin=b'n\r\n')
+    expect(0, rx(r'second file to compare: Option: Comparing a.txt and a.txt'), 'comp', cwd=d, stdin=b'a.txt\r\na.txt\r\n\r\nn\r\n')
+
+
+def test_replace(d):
+    write(d + '/new/a.txt', b'new a')
+    write(d + '/new/b.txt', b'new b')
+    write(d + '/old/a.txt', b'old a')
+    write(d + '/old/sub/a.txt', b'old sub')
+    expect(0, 'Replacing old\\a.txt\n1 file(s) replaced\n', 'replace', 'new\\*.txt', 'old', cwd=d)
+    expect(0, 'Adding old\\b.txt\n1 file(s) added\n', 'replace', 'new\\*.txt', 'old', '/a', cwd=d)
+    expect(0, 'No files added\n', 'replace', 'new\\*.txt', 'old', '/a', cwd=d)
+    expect(0, rx(r'^Replacing old\\sub\\a.txt\n2 file\(s\) replaced$'), 'replace', 'new\\a.txt', 'old', '/s', cwd=d)
+    check({name: data for name, data in tree(d + '/old').items() if data} == {'a.txt': b'new a', 'b.txt': b'new b', 'sub/a.txt': b'new a'},
+          'there is %r' % tree(d + '/old'))
+    # only older ones, protected ones and questions
+    write(d + '/new/a.txt', b'newer')
+    os.utime(d + '/new/a.txt', (1000000000, 1000000000))
+    expect(0, 'No files replaced\n', 'replace', 'new\\a.txt', 'old', '/u', cwd=d)
+    os.chmod(d + '/old/a.txt', 0o444)
+    expect(5, rx(r'^Access denied\. - old\\a.txt$'), 'replace', 'new\\a.txt', 'old', cwd=d)
+    expect(0, rx('^1 file'), 'replace', 'new\\a.txt', 'old', '/r', cwd=d)
+    expect(0, 'Replace old\\a.txt? (Y/N) No files replaced\n', 'replace', 'new\\a.txt', 'old', '/p', cwd=d, stdin=b'n\r\n')
+    expect(2, 'No files found - new\\*.none\n', 'replace', 'new\\*.none', 'old', cwd=d)
+    expect(3, None, 'replace', 'new\\a.txt', 'nowhere', cwd=d)
+    expect(11, 'Parameter format not correct\n', 'replace', 'new\\a.txt', 'old', '/a', '/u', cwd=d)
+    expect(11, 'Source path required\n', 'replace')
+
+
+def test_compact(d):
+    write(d + '/a.txt', b'12345')
+    write(d + '/sub/b.txt', b'1')
+    expect(0, rx(r'^ Listing Z:.*\\\n New files added to this directory will not be compressed.\n\n        5 : +\d+ = \d+\.\d to 1   a.txt\n\n'
+                 r'Of 1 files within 1 directories\n0 are compressed and 1 are not compressed.\n5 total bytes'), 'compact', cwd=d)
+    expect(0, rx('^Of 2 files within 2 directories$'), 'compact', '/s', cwd=d)
+    expect(0, rx('^Of 1 files within 1 directories$'), 'compact', '/q', 'a.*', cwd=d)
+    # what the file system can't do isn't claimed
+    expect(1, rx('^The file system does not support compression.$'), 'compact', '/c', 'a.txt', cwd=d)
+    expect(0, rx('^0 files within 1 directories were uncompressed.$'), 'compact', '/u', 'a.txt', cwd=d)
+    expect(1, None, 'compact', 'none.txt', cwd=d)
+    expect(0, rx('not in the Compact state'), 'compact', '/CompactOs:query')
+
+
+def test_mountvol(d):
+    code, text = run('mountvol')
+    match = re.search(r'^    (\\\\\?\\Volume\{[-0-9a-f]+\}\\)\n        C:\\$', text, re.M | re.I)
+    check(code == 0 and match, 'the volume of C: is not listed: %r' % text)
+    expect(0, '    %s\n' % match[1], 'mountvol', 'c:', '/l')
+    os.mkdir(d + '/point')
+    expect(0, '', 'mountvol', 'point', match[1], cwd=d)
+    expect(0, '    %s\n' % match[1], 'mountvol', 'point', '/l', cwd=d)
+    expect(0, 'there\n', 'cmd', '/c', 'if exist point\\windows\\system32 echo there', cwd=d)
+    expect(0, '', 'mountvol', 'point\\', '/d', cwd=d)
+    expect(0, 'empty\n', 'cmd', '/c', 'if not exist point\\windows if exist point echo empty', cwd=d)
+    expect(1, None, 'mountvol', 'point', '/l', cwd=d)
+    expect(1, None, 'mountvol', 'point', '\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\', cwd=d)
+    expect(1, None, 'mountvol', 'c:', match[1])
+
+
+def test_bitsadmin(d):
+    data = bytes(range(256)) * 100
+    run('bitsadmin', '/reset')
+    # the jobs end with the service, which ends some time after the last program
+    sleeper = subprocess.Popen([lsw, 'cmd', '/c', 'ping -n 60 127.0.0.1 >nul'])
+    with WebServer() as web:
+        url = web.url
+        expect(0, rx(r"DISPLAY: 'job' TYPE: DOWNLOAD STATE: TRANSFERRED\nPRIORITY: FOREGROUND FILES: 1 / 1 BYTES: 25600 / 25600 \(100%\)\nTransfer complete\.$"),
+               'bitsadmin', '/transfer', 'job', '/download', '/priority', 'foreground', url + 'file.bin', windows(d) + '\\got.bin')
+        check(open(d + '/got.bin', 'rb').read() == data, 'the file differs')
+        check(web.requests[-1][2].get('User-Agent') == 'Microsoft BITS/7.8', 'the headers are %r' % web.requests[-1][2])
+        # several files, redirections
+        expect(0, rx('FILES: 2 / 2'), 'bitsadmin', '/transfer', 'job', url + 'moved', windows(d) + '\\1', url + 'file.bin', windows(d) + '\\2')
+        check(open(d + '/1').read() == 'GET ' and open(d + '/2', 'rb').read() == data, 'the files differ')
+        # what is there stays if it fails
+        write(d + '/old', b'old')
+        expect(0x94, rx(r'^ERROR FILE:    \S+/none -> .*\\old\nERROR CODE:    0x80190194 - Not found \(404\)\.\nERROR CONTEXT: 0x00000005 - The error'),
+               'bitsadmin', '/transfer', 'job', url + 'none', windows(d) + '\\old')
+        check(open(d + '/old').read() == 'old', 'the old file has changed')
+        expect(0, rx(r'^Listed 0 job\(s\)\.$'), 'bitsadmin', '/list')
+
+        # step by step
+        code, guid = run('bitsadmin', '/rawreturn', '/create', 'my job')
+        check(code == 0 and re.fullmatch(r'\{[-0-9A-F]{36}\}', guid), '/create wrote %r' % guid)
+        expect(0, 'SUSPENDED', 'bitsadmin', '/rawreturn', '/getstate', guid)
+        expect(0, rx(r'^Added \S+file.bin -> .*\\3$'), 'bitsadmin', '/addfile', 'my job', url + 'file.bin', windows(d) + '\\3')
+        expect(0, rx(r'^Priority set to HIGH\.$'), 'bitsadmin', '/setpriority', guid, 'HIGH')
+        expect(0, rx(r"^notification command line set to"), 'bitsadmin', '/setnotifycmdline', guid, 'c:\\windows\\system32\\cmd.exe',
+               'cmd.exe /c echo done >%s\\done' % windows(d))
+        expect(0, rx(r"^%s 'my job' SUSPENDED 0 / 1 0 / UNKNOWN$" % guid), 'bitsadmin', '/list')
+        expect(0, rx(r'^Job resumed\.$'), 'bitsadmin', '/resume', guid)
+        for i in range(50):
+            if run('bitsadmin', '/rawreturn', '/getstate', guid)[1] == 'TRANSFERRED' and os.path.exists(d + '/done'):
+                break
+            time.sleep(0.2)
+        check(not os.path.exists(d + '/3'), 'the file is there before the job is completed')
+        check(os.path.exists(d + '/done'), 'the command was not started')
+        expect(0, rx(r'NOTIFICATION COMMAND LINE: c:\\windows\\system32\\cmd.exe'), 'bitsadmin', '/info', guid, '/verbose')
+        expect(0, '25600', 'bitsadmin', '/rawreturn', '/getbytestransferred', guid)
+        expect(0, rx(r'^Job completed\.$'), 'bitsadmin', '/complete', guid)
+        check(open(d + '/3', 'rb').read() == data, 'the file differs')
+        expect(1, rx('^Unable to find job named "my job"'), 'bitsadmin', '/cancel', 'my job')
+
+        # an error that may go away
+        expect(0, None, 'bitsadmin', '/create', 'later')
+        expect(0, None, 'bitsadmin', '/setminretrydelay', 'later', '5')
+        expect(0, None, 'bitsadmin', '/addfile', 'later', url + 'flaky', windows(d) + '\\4')
+        expect(0, None, 'bitsadmin', '/resume', 'later')
+        time.sleep(1)
+        expect(0, 'TRANSIENT_ERROR', 'bitsadmin', '/rawreturn', '/getstate', 'later')
+        for i in range(100):
+            if run('bitsadmin', '/rawreturn', '/getstate', 'later')[1] == 'TRANSFERRED':
+                break
+            time.sleep(0.2)
+        expect(0, '2', 'bitsadmin', '/rawreturn', '/geterrorcount', 'later')
+        # one that is stopped while it is busy
+        expect(0, None, 'bitsadmin', '/addfile', 'later', url + 'slow', windows(d) + '\\5')
+        expect(0, None, 'bitsadmin', '/resume', 'later')
+        time.sleep(0.5)
+        expect(0, None, 'bitsadmin', '/suspend', 'later')
+        expect(0, 'SUSPENDED', 'bitsadmin', '/rawreturn', '/getstate', 'later')
+        expect(0, rx(r'^1 out of 1 jobs canceled\.$'), 'bitsadmin', '/reset')
+        time.sleep(5)
+        expect(0, rx(r'^Listed 0 job\(s\)\.$'), 'bitsadmin', '/list')
+        expect(87, rx('^Invalid command'), 'bitsadmin', '/bogus')
+    sleeper.kill()
+
+
+def test_ping(d):
+    expect(0, rx(r'^\nPinging 127.0.0.1 with 32 bytes of data:\n(Reply from 127.0.0.1: bytes=32 time(<|=)\d+ms TTL=\d+\n){2}\n'
+                 r'Ping statistics for 127.0.0.1:\n    Packets: Sent = 2, Received = 2, Lost = 0 \(0% loss\),\nApproximate'),
+           'ping', '-n', '2', '127.0.0.1')
+    expect(1, 'Ping request could not find host no.such.host.invalid. Please check the name and try again.\n', 'ping', 'no.such.host.invalid')
+    expect(1, rx('^Bad value for option -n, valid range is from 1 to 4294967295'), 'ping', '-n', '0', '127.0.0.1')
+    expect(0, rx(r'^  1    <1 ms    <1 ms    <1 ms  127.0.0.1 \n\nTrace complete.$'), 'tracert', '-d', '127.0.0.1')
+
+    network = ['unshare', '-n', sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'netsim.py')]
+    if subprocess.run(network + ['true'], stderr=subprocess.DEVNULL).returncode:
+        print('ping: a network of its own needs root, skipped')
+        return
+    commands = ['ping -n 1 -i 2 10.9.7.7', 'ping -n 1 10.9.7.13', 'ping -n 1 -w 100 10.9.7.14', 'ping -n 1 -f -l 1450 10.9.7.7',
+                'ping -n 1 11.1.1.1', 'tracert -d -w 200 10.9.7.77', 'tracert -d 10.9.7.13', 'pathping -n -q 10 -p 0 -w 100 10.9.7.66']
+    write(d + '/ping.bat', ''.join('@%s\r\n@echo = %%errorlevel%%\r\n' % command for command in commands))
+    # the server and with it the driver have to start in the other network, once as root and once with only ping sockets
+    for prefix in [], ['sh', '-c', 'echo 0 0 >/proc/sys/net/ipv4/ping_group_range; exec setpriv --bounding-set=-net_raw "$@"', '']:
+        subprocess.run([lsw, 'kill'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child = subprocess.run(network + prefix + [lsw, 'cmd', '/c', windows(d) + '\\ping.bat'], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=200)
+        text = child.stdout.decode('cp437').replace('\r\n', '\n')
+        for expected in (r'^Reply from 10.9.2.254: TTL expired in transit\.\n(.*\n){3}= 0$',
+                         r'^Reply from 10.9.3.254: Destination host unreachable\.\n(.*\n){3}= 0$',
+                         r'^Request timed out\.\n(.*\n){3}= 1$',
+                         r'^Reply from 10.9.1.254: Packet needs to be fragmented but DF set\.\n(.*\n){3}= 0$',
+                         r'^PING: transmit failed\. General failure\. \n(.*\n){3}= 1$',
+                         r'^  1 .*  10.9.1.254 \n  2     \*        \*        \*     Request timed out\.\n  3 .*  10.9.3.254 \n  4 .*  10.9.7.77 \n\nTrace',
+                         r'^  4 .*  10.9.3.254  reports: Destination host unreachable\.\n\nTrace',
+                         r'^                                5/  10 = 50%   \|\n  4    \d+ms     5/  10 = 50%     0/  10 =  0%  10.9.7.66 \n'):
+            check(rx(expected).search(text), '%r is missing in %r' % (expected, text))
+    subprocess.run([lsw, 'kill'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class NameServer:
+    """A server with the records of example.test."""
+    def __init__(self):
+        def name(text):
+            return b''.join(bytes([len(label)]) + label.encode() for label in text.split('.') if label) + b'\0'
+
+        def number(*values):
+            return b''.join(value.to_bytes(2, 'big') for value in values)
+
+        self.records = {
+            ('example.test', 1): [(1, bytes((10, 1, 2, 3)))],
+            ('example.test', 28): [(28, socket.inet_pton(socket.AF_INET6, 'fd00::1')), (28, socket.inet_pton(socket.AF_INET6, 'fd00::2'))],
+            ('www.example.test', 1): [(5, name('example.test')), (1, bytes((10, 1, 2, 3)))],
+            ('example.test', 15): [(15, number(10) + name('mail.example.test'))],
+            ('example.test', 16): [(16, b'\x05v=foo\x03bar')],
+            ('example.test', 2): [(2, name('ns.example.test'))],
+            ('example.test', 6): [(6, name('ns.example.test') + name('admin.example.test') + b''.join(value.to_bytes(4, 'big') for value in (7, 3600, 90, 86400, 60)))],
+            ('_x._tcp.example.test', 33): [(33, number(1, 2, 389) + name('host.example.test'))],
+            ('3.2.1.10.in-addr.arpa', 12): [(12, name('example.test'))],
+            ('1.0.0.127.in-addr.arpa', 12): [(12, name('localhost'))],
+            ('long.example.test', 16): [(16, b'\xff' + b'x' * 255)] * 5,
+        }
+        self.sockets = [socket.socket(socket.AF_INET, kind) for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM)]
+        self.sockets[0].bind(('127.0.0.1', 0))
+        self.port = self.sockets[0].getsockname()[1]
+        self.sockets[1].bind(('127.0.0.1', self.port))
+        self.sockets[1].listen()
+
+    def answer(self, query, limit):
+        labels, pos = [], 12
+        while query[pos]:
+            labels.append(query[pos + 1:pos + 1 + query[pos]].decode())
+            pos += query[pos] + 1
+        kind = int.from_bytes(query[pos + 1:pos + 3], 'big')
+        found = '.'.join(labels).lower()
+        records = self.records.get((found, kind), [])
+        code = 0 if any(known == found for known, _ in self.records) else 3
+        data, owner = b'', b'\xc0\x0c'
+        for value, content in records:
+            data += owner + value.to_bytes(2, 'big') + b'\0\1\0\0\1\0' + len(content).to_bytes(2, 'big') + content
+            owner = content if value == 5 else owner
+        flags = 0x8180 | code
+        if len(data) > limit:
+            data, records, flags = b'', [], flags | 0x200
+        return query[:2] + flags.to_bytes(2, 'big') + b'\0\1' + len(records).to_bytes(2, 'big') + b'\0\0\0\0' + query[12:pos + 5] + data
+
+    def serve_datagrams(self):
+        while True:
+            try:
+                query, address = self.sockets[0].recvfrom(65536)
+            except OSError:
+                return
+            if b'silent' not in query:
+                self.sockets[0].sendto(self.answer(query, 400), address)
+
+    def serve_streams(self):
+        while True:
+            try:
+                connection = self.sockets[1].accept()[0]
+            except OSError:
+                return
+            with connection:
+                size = int.from_bytes(connection.recv(2, socket.MSG_WAITALL), 'big')
+                data = self.answer(connection.recv(size, socket.MSG_WAITALL), 65000)
+                connection.sendall(len(data).to_bytes(2, 'big') + data)
+
+    def __enter__(self):
+        for target in self.serve_datagrams, self.serve_streams:
+            threading.Thread(target=target, daemon=True).start()
+        return self
+
+    def __exit__(self, *args):
+        for s in self.sockets:
+            s.shutdown(socket.SHUT_RDWR) if s.type == socket.SOCK_STREAM else None
+            s.close()
+
+
+def test_nslookup(d):
+    head = 'Server:  localhost\nAddress:  127.0.0.1\n\n'
+    rest = 'Non-authoritative answer:\n'
+    with NameServer() as names:
+        def ask(text, *args):
+            code, out = run('nslookup', '-port=%d' % names.port, *args, '127.0.0.1')
+            wanted = sorted((head + text).split('\n'))
+            check(code == 0 and sorted(out.split('\n')) == wanted, 'nslookup %s returned %d and wrote %r instead of %r' % (args, code, out, text))
+
+        ask(rest + 'Name:    example.test\nAddresses:  10.1.2.3\n\t  fd00::1\n\t  fd00::2\n\n', 'example.test')
+        ask(rest + 'Name:    example.test\nAddress:  10.1.2.3\n\n', '-type=A', 'example.test')
+        ask(rest + 'Name:    example.test\nAddress:  10.1.2.3\nAliases:  www.example.test\n\n', 'www.example.test')
+        ask('Name:    example.test\nAddress:  10.1.2.3\n\n', '10.1.2.3')
+        ask(rest + '3.2.1.10.in-addr.arpa\tname = example.test\n\n', '-q=ptr', '10.1.2.3')
+        ask(rest + 'example.test\tMX preference = 10, mail exchanger = mail.example.test\n\n', '-q=mx', 'example.test')
+        ask(rest + 'example.test\tnameserver = ns.example.test\n\n', '-querytype=ns', 'example.test')
+        ask(rest + 'example.test\ttext =\n\n\t"v=foo"\n\t"bar"\n\n', '-type=txt', 'example.test')
+        ask(rest + '_x._tcp.example.test\tSRV service location:\n\t  priority       = 1\n\t  weight         = 2\n'
+            '\t  port           = 389\n\t  svr hostname   = host.example.test\n\n', '-type=srv', '_x._tcp.example.test')
+        ask(rest + 'example.test\n\tprimary name server = ns.example.test\n\tresponsible mail addr = admin.example.test\n\tserial  = 7\n'
+            '\trefresh = 3600 (1 hour)\n\tretry   = 90 (1 min 30 secs)\n\texpire  = 86400 (1 day)\n\tdefault TTL = 60 (1 min)\n\n',
+            '-type=soa', 'example.test')
+        # more than a datagram holds
+        ask(rest + ('long.example.test\ttext =\n\n\t"%s"\n' % ('x' * 255)) * 5 + '\n', '-type=txt', 'long.example.test')
+        ask("*** localhost can't find no.example.test.: Non-existent domain\n", 'no.example.test.')
+        ask('DNS request timed out.\n    timeout was 1 seconds.\n*** Request to localhost timed-out\n', '-timeout=1', '-retry=0', 'silent.test.')
+        out = run('nslookup', '-port=%d' % names.port, '-', '127.0.0.1', stdin=b'set type=MX\r\nexample.test\r\nset all\r\nset bogus\r\nexit\r\n')[1]
+        check('Default Server:  localhost\nAddress:  127.0.0.1\n\n> ' in out, 'interactive: %r' % out)
+        check('mail exchanger = mail.example.test' in out and '\n  type=MX\n' in out and '*** Invalid option: bogus' in out, 'interactive: %r' % out)
+
+
+def test_bcdedit(d):
+    expect(0, rx(r'^\nWindows Boot Manager\n-{20}\nidentifier {14}\{bootmgr\}\n(.*\n)*\nWindows Boot Loader\n-{19}\nidentifier {14}\{current\}\n'
+                 r'(.*\n)*nx {22}OptIn$'), 'bcdedit')
+    out = expect(0, rx(r'^osdevice {16}partition=C:$'), 'bcdedit', '/enum', '{current}')
+    check('Boot Manager' not in out, 'one entry: %r' % out)
+    expect(0, rx(r'^identifier {14}\{[0-9a-f]{8}-'), 'bcdedit', '/enum', 'all', '/v')
+    expect(0, rx(r'^The operation completed successfully\.$'), 'bcdedit', '/set', 'testsigning', 'on')
+    expect(0, rx(r'^The operation completed successfully\.$'), 'bcdedit', '-set', '{current}', 'nx', 'OptIn')
+    expect(1, rx(r'^The boot configuration data store could not be opened\.\n'), 'bcdedit', '/set', 'hypervisorlaunchtype', 'off')
+    expect(1, rx(r'^The boot configuration data store could not be opened\.\n'), 'bcdedit', '/export', 'c:\\bcd')
+    expect(1, rx(r'command specified is not valid'), 'bcdedit', '/bogus')
+
+
+def test_wmic(d):
+    def wmic(output, line, code=0, stdin=b''):
+        """output has the lines without the \r that wmic writes twice into pipes"""
+        write(d + '/test.cmd', '@echo off\r\n%s\r\n' % line)
+        result, out = run('cmd', '/c', windows(d + '/test.cmd'), cwd=d, stdin=stdin)
+        out = out.replace('\r', '')
+        check(result == code & 0xff, '%s: exit code %d' % (line, result))
+        check(output.search(out) if hasattr(output, 'search') else out == output, '%s: got %r' % (line, out))
+        return out
+
+    # tables have a column for each property, in alphabetical order
+    wmic(rx(r'^Caption +Version +\n\S.* +10\.0\.\d+ +\n\n$'), 'wmic os get version, caption')
+    wmic(rx(r'^\n\nCaption=\S.*\nVersion=10\.0\.\d+\n\n\n\n$'), 'wmic os get version,caption /value')
+    wmic(rx(r'^\n\nCaption=\S.*\n\n\n\n$'), 'wmic os get caption /format:list')
+    wmic(rx(r'^\nNode,Caption\n\w+,\S.*\n$'), 'wmic os get caption /format:csv')
+    wmic(rx(r'^\nNode,Caption\n\w+,\S.*\n$'), 'wmic os get caption /format:"%SystemRoot%\\System32\\wbem\\en-US\\csv"')
+    wmic(rx(r'^\n\nPrimary=TRUE\n'), 'wmic path Win32_OperatingSystem get Primary /value')
+    result, out = run('wmic', 'os', 'get', 'caption')
+    check(out.endswith('  \r\n\r\n'), 'line ends: %r' % out)
+    # what scripts do
+    wmic(rx(r'^\[\d{14}\]\n$'), 'for /f "tokens=2 delims==." %%a in (\'wmic os get localdatetime /value\') do echo [%%a]')
+    wmic(rx(r'^\[C:\]\n$'), 'for /f "skip=1 tokens=1" %%a in (\'wmic logicaldisk where "DeviceID=\'C:\'" get DeviceID\') do echo [%%a]')
+
+    # every way to write conditions
+    for where in ('where "DeviceID=\'C:\'"', "where (DeviceID='C:')", 'where DeviceID="C:"', "where 'DeviceID=\"C:\"'", 'C:', '"C:"', "('C:')",
+                  'where "DeviceID=\\"C:\\""', 'where "DeviceID like \'C%%\' and DriveType=3"', 'where DeviceID = "C:"'):
+        wmic('DeviceID  \nC:        \n\n', 'wmic logicaldisk %s get DeviceID' % where)
+    wmic('DeviceID  \nC:        \n\n', 'wmic path Win32_LogicalDisk.DeviceID="C:" get DeviceID')
+    wmic('No Instance(s) Available.\n', 'wmic process where "name=\'nothing.exe\'" get ProcessId 2>&1')
+    wmic(rx(r'^DeviceID +DriveType +FreeSpace +ProviderName +Size +VolumeName +\nC: +3 +\d+ +\d+ '), 'wmic logicaldisk c: list brief')
+    wmic(rx(r'^HandleCount +Name +Priority +ProcessId +ThreadCount +WorkingSetSize +\n\d+ +services.exe +\d+ +\d+ +\d+ +\d+ +\n\n$'),
+         'wmic process where name="services.exe" list brief')
+    wmic(rx(r'^Name=services.exe$', re.M), 'wmic process where name="services.exe" list full')
+    write(d + '/dir/some file.txt', b'x' * 1234)
+    path = windows(d + '/dir/some file.txt').replace('\\', '\\\\')
+    wmic('FileSize  \n1234      \n\n', 'wmic datafile where name="%s" get FileSize' % path)
+    wmic(rx(r'Deleting instance \\\\\w+\\ROOT\\CIMV2:CIM_DataFile\.Name="Z:\\\\.*some file\.txt"\nInstance deletion successful\.\n'),
+         'wmic datafile where name="%s" delete' % path)
+    check(not os.path.exists(d + '/dir/some file.txt'), 'the file is still there')
+
+    # methods
+    out = wmic(rx(r'^Executing \(Win32_Process\)->Create\(\)\nMethod execution successful\.\nOut Parameters:\ninstance of __PARAMETERS\n\{\n'
+                  r'\tProcessId = \d+;\n\tReturnValue = 0;\n\};\n\n$'), 'wmic process call Create "cmd /c ping -n 60 127.0.0.1 >nul", "C:\\"')
+    pid = re.search(r'ProcessId = (\d+)', out)
+    pid = pid.group(1) if pid else '0'
+    wmic('\n\nCommandLine=cmd /c ping -n 60 127.0.0.1 >nul\n\n\n\n', 'wmic process %s get CommandLine /value' % pid)
+    wmic(rx(r'^Executing \(\\\\\w+\\ROOT\\CIMV2:Win32_Process\.Handle="%s"\)->setpriority\(\)\n(.*\n)*\tReturnValue = 0;\n' % pid),
+         'wmic process where processid=%s call setpriority "below normal"' % pid)
+    wmic('Priority  \n6         \n\n', 'wmic process where ProcessId="%s" get Priority' % pid)
+    wmic(rx(r'^Executing .*->terminate\(\)\n(.*\n)*\tReturnValue = 0;\n'), 'wmic process where "ProcessId=%s" call terminate' % pid)
+    wmic('No Instance(s) Available.\n', 'wmic process %s get Name 2>&1' % pid)
+    wmic(rx('Invalid method'), 'wmic process %s call nothing 2>&1' % pid, 0x8004102e)
+    wmic(rx(r'\tReturnValue = 9;\n'), 'wmic process call create CommandLine="nosuchprogram.exe"')
+
+    # files are Unicode
+    wmic('', 'wmic os get primary > out1.txt')
+    wmic('', 'wmic /output:"%s" os get primary /value' % windows(d + '/dir/out2.txt'))
+    wmic('', 'wmic /append:"%s" os get primary' % windows(d + '/dir/out2.txt'))
+    for name, text in (('out1.txt', 'Primary  \r\nTRUE     \r\n\r\n'),
+                       ('dir/out2.txt', '\r\n\r\nPrimary=TRUE\r\n\r\n\r\n\r\nPrimary  \r\nTRUE     \r\n\r\n')):
+        with open(d + '/' + name, 'rb') as f:
+            data = f.read()
+        check(data == b'\xff\xfe' + text.encode('utf-16-le'), '%s: %r' % (name, data))
+    wmic('Primary  \nTRUE     \n\n', 'type out1.txt')
+
+    wmic(rx(r'^displayName|^No Instance'), 'wmic /namespace:\\\\root\\SecurityCenter2 path AntiVirusProduct get displayName 2>&1')
+    wmic(rx(r'^Primary  \nTRUE '), 'wmic /node:localhost os get primary')
+    wmic(rx(r'^Node - nohost\nERROR:\nDescription = '), 'wmic /node:nohost os get primary 2>&1', 0x800706ba)
+    wmic(rx('Alias not found'), 'wmic nothing get name 2>&1', 44135)
+    wmic(rx('Invalid query'), 'wmic os get nothing 2>&1', 0x80041017)
+    wmic(rx('Invalid class'), 'wmic path Win32_Nothing get name 2>&1', 0x80041010)
+    wmic(rx('Invalid XSL format'), 'wmic os get name /format:nothing 2>&1', 44)
+    wmic(rx(r'^wmic:root\\cli>Primary  \nTRUE     \n\n\nwmic:root\\cli>$'), 'wmic', stdin=b'os get primary\r\nquit\r\n')
+
+
+def test_wmiscripts(d):
+    script = r'''
+const HKCU = &H80000001
+set wmi = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
+set startup = wmi.Get("Win32_ProcessStartup").SpawnInstance_
+startup.ShowWindow = 0
+startup.EnvironmentVariables = Array("SystemRoot=C:\windows", "WMITEST=some value")
+set process = wmi.Get("Win32_Process")
+result = process.Create("cmd /c echo %WMITEST%> env.txt", "@DIR@", startup, pid)
+wscript.echo "create", result, pid > 0
+result = process.Create("nosuchprogram", null, null, pid)
+wscript.echo "create", result, isnull(pid)
+result = process.Create("cmd /c ping -n 60 127.0.0.1 >nul", null, null, pid)
+for each p in wmi.ExecQuery("select * from Win32_Process where ProcessId=" & pid)
+    wscript.echo p.CommandLine, p.Priority, p.GetOwner(user, domain), len(user) > 0, p.SetPriority(64), p.Terminate()
+next
+wscript.sleep 200
+wscript.echo wmi.ExecQuery("select * from Win32_Process where ProcessId=" & pid).Count
+
+set reg = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
+key = "Software\LswWmiTest"
+wscript.echo reg.CreateKey(HKCU, key), reg.SetStringValue(HKCU, key, "str", "text"), reg.SetDWORDValue(HKCU, key, "num", 12), _
+    reg.SetExpandedStringValue(HKCU, key, "exp", "%SystemRoot%\x"), reg.SetMultiStringValue(HKCU, key, "multi", Array("a", "b c")), _
+    reg.SetBinaryValue(HKCU, key, "bin", Array(1, 2, 255)), reg.SetQWORDValue(HKCU, key, "q", "12345678901")
+wscript.echo reg.GetStringValue(HKCU, key, "str", v), v
+wscript.echo reg.GetDWORDValue(HKCU, key, "num", v), v
+wscript.echo reg.GetExpandedStringValue(HKCU, key, "exp", v), lcase(v)
+wscript.echo reg.GetMultiStringValue(HKCU, key, "multi", v), join(v, "|")
+wscript.echo reg.GetBinaryValue(HKCU, key, "bin", v), v(2), ubound(v)
+wscript.echo reg.GetQWORDValue(HKCU, key, "q", v), v
+wscript.echo reg.GetStringValue(HKCU, key, "none", v) <> 0, isnull(v)
+reg.EnumValues HKCU, key, names, types
+for i = 0 to ubound(names): line = line & names(i) & types(i) & " ": next
+wscript.echo line
+wscript.echo reg.CheckAccess(HKCU, key, 1, granted), granted
+wscript.echo reg.DeleteValue(HKCU, key, "str"), reg.DeleteKey(HKCU, key)
+wscript.echo reg.GetStringValue(, "Software\Microsoft\Windows NT\CurrentVersion", "ProductName", v), left(v, 7)
+
+wmi.Get("CIM_DataFile.Name='@FILE@'").Delete_
+wscript.echo CreateObject("Scripting.FileSystemObject").FileExists("file.txt")
+'''
+    write(d + '/file.txt')
+    script = script.replace('@DIR@', windows(d)).replace('@FILE@', windows(d + '/file.txt').replace('\\', '\\\\'))
+    write(d + '/test.vbs', script.replace('\n', '\r\n'))
+    expect(0, 'create 0 -1\ncreate 9 -1\ncmd /c ping -n 60 127.0.0.1 >nul 8 0 -1 0 0\n0\n0 0 0 0 0 0 0\n0 text\n0 12\n0 c:\\windows\\x\n'
+              '0 a|b c\n0 255 2\n0 12345678901\n-1 -1\nstr1 num4 exp2 multi7 bin3 q11 \n0 -1\n0 0\n0 Windows\n0\n',
+           'cscript', '//nologo', windows(d + '/test.vbs'), cwd=d)
+    with open(d + '/env.txt') as f:
+        check(f.read().strip() == 'some value', 'environment of the process')
+
+
+def test_wevtutil(d):
+    guid = '{1c95126e-7eea-49a9-a3fe-a378b03ddb4d}'
+    write(d + '/test.man', '''<?xml version="1.0" encoding="UTF-8"?>
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events" xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events">
+ <instrumentation>
+  <events>
+   <provider name="Lsw-Test-Publisher" guid="%s" symbol="TEST" resourceFileName="C:\\none\\test.dll" messageFileName="C:\\none\\msg.dll">
+    <channels>
+     <importChannel chid="A" name="Application"/>
+     <channel chid="B" name="Lsw-Test/Operational" type="Operational" enabled="true" isolation="Application">
+      <logging><maxSize>2097152</maxSize><retention>true</retention></logging>
+     </channel>
+     <channel chid="C" name="Lsw-Test/Debug" type="Debug" enabled="false"/>
+    </channels>
+    <events><event value="1" channel="B" level="win:Informational"/></events>
+   </provider>
+  </events>
+ </instrumentation>
+</instrumentationManifest>
+''' % guid)
+    expect(0, rx(r'^\*\*\*\* Warning: Publisher Lsw-Test-Publisher resources could not be found'), 'wevtutil', 'im', 'test.man', cwd=d)
+    expect(0, rx(r'^Application\n(.*\n)*Lsw-Test/Debug\nLsw-Test/Operational\n(.*\n)*Security\n'), 'wevtutil', 'el')
+    expect(0, rx(r'^Lsw-Test-Publisher$'), 'wevtutil', 'enum-publishers')
+    expect(0, 'name: Lsw-Test/Operational\nenabled: true\ntype: Operational\nowningPublisher: %s\nisolation: Application\nchannelAccess: \n'
+              'logging:\n  logFileName: %%SystemRoot%%\\System32\\Winevt\\Logs\\Lsw-Test%%4Operational.evtx\n  retention: true\n  autoBackup: false\n'
+              '  maxSize: 2097152\npublishing:\n  fileMax: 1\n' % guid, 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    expect(0, rx(r'^name: Lsw-Test-Publisher\nguid: %s\nhelpLink: \nresourceFileName: C:\\none\\test.dll\n(.*\n)*'
+                 r'    name: Application\n    id: \d+\n    flags: 1\n(.*\n)*    name: Lsw-Test/Debug\n' % guid[1:-1]),
+           'wevtutil', 'gp', 'Lsw-Test-Publisher')
+    expect(0, rx(r'ProviderGuid'), 'reg', 'query', r'HKLM\System\CurrentControlSet\Services\EventLog\Application\Lsw-Test-Publisher')
+    expect(0, '', 'wevtutil', 'sl', 'Lsw-Test/Operational', '/e:false', '/ms:5000000')
+    out = expect(0, rx(r'^<channel name="Lsw-Test/Operational" isolation="Application" type="Operational" enabled="false".*\n(.*\n)*'
+                       r'    <maxSize>5046272</maxSize>$'), 'wevtutil', 'gl', 'Lsw-Test/Operational', '/f:xml')
+    # that output is what /c reads
+    write(d + '/config.xml', out.replace('5046272', '3145728').replace('enabled="false"', 'enabled="true"'))
+    expect(0, '', 'wevtutil', 'sl', '/c:config.xml', cwd=d)
+    expect(0, rx(r'^enabled: true\n(.*\n)*  maxSize: 3145728$'), 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    expect(0, '', 'wevtutil', 'qe', 'Lsw-Test/Operational', '/c:3', '/rd:true', '/f:text')
+    expect(0, '', 'wevtutil', 'cl', 'Application')
+    expect(0, rx('^numberOfLogRecords: 0$'), 'wevtutil', 'gli', 'System')
+
+    expect(0, '', 'wevtutil', 'um', 'test.man', cwd=d)
+    expect(15007 & 0xff, rx('The specified channel could not be found'), 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    expect(15002 & 0xff, rx('publisher metadata cannot be found'), 'wevtutil', 'gp', 'Lsw-Test-Publisher')
+    out = expect(0, None, 'wevtutil', 'el')
+    check('Lsw-Test' not in out, 'channels are left')
+    expect(2, rx('^Failed to open the manifest file'), 'wevtutil', 'im', 'none.man', cwd=d)
+    write(d + '/bad.man', '<instrumentationManifest><x></instrumentationManifest>')
+    result, out = run('wevtutil', 'im', 'bad.man', cwd=d)
+    check(result, 'a bad manifest was installed: %r' % out)
+    expect(50, rx('not supported'), 'wevtutil', 'epl', 'System', 'x.evtx', cwd=d)
+    expect(87, rx('^Invalid command bogus'), 'wevtutil', 'bogus')
+
+
+def test_dism(d):
+    expect(0, rx(r'^No component store corruption detected\.\nThe operation completed successfully\.\n$'), 'dism', '/online', '/cleanup-image', '/checkhealth')
+    expect(0, rx(r'^The operation completed successfully\.\n$'), 'dism', '/Online', '/Cleanup-Image', '/RestoreHealth', '/NoRestart')
+    expect(0, '', 'dism', '/online', '/enable-feature', '/featurename:DirectPlay', '/all', '/norestart', '/quiet')
+    expect(0, rx(r'^The operation completed successfully\.\n$'), 'dism', '/online', '/enable-feature', '/featurename:NetFx3', '/All', '/LimitAccess',
+           '/Source:D:\\sources\\sxs')
+    expect(0x1f, rx(r'^Error: 0x800f081f\n\nThe source files could not be found\.\n'), 'dism', '/online', '/enable-feature', '/featurename:Microsoft-Hyper-V')
+    expect(0, rx(r'^The operation completed successfully\.\n$'), 'dism', '/online', '/disable-feature', '/featurename:SMB1Protocol')
+    expect(0x0c, rx(r'^Error: 0x800f080c\n\nFeature name Bogus is unknown\.\n'), 'dism', '/online', '/enable-feature', '/featurename:Bogus')
+    expect(0, rx(r'^Feature Name : NetFx3\nState : Enabled\n\n(.*\n)*The operation completed successfully\.\n$'), 'dism', '/online', '/get-features')
+    expect(0, rx(r'^NetFx3 +\| Enabled$'), 'dism', '/online', '/get-features', '/format:table')
+    expect(0, rx(r'^Feature Name : TelnetClient\n(.*\n)*State : Disabled\n'), 'dism', '/online', '/get-featureinfo', '/featurename:telnetclient')
+    expect(0, rx(r'^Current Edition : Professional\n'), 'dism', '/online', '/get-currentedition')
+    expect(2, rx(r'^Error: 2\n\nAn error occurred trying to open - none.msu\n'), 'dism', '/online', '/add-package', '/packagepath:none.msu', cwd=d)
+    expect(87, rx(r'^Error: 87\n\nThe bogus option is unknown\.\n'), 'dism', '/online', '/bogus')
+
+
+def test_makecab(d):
+    text = b'some text that can be compressed\r\n' * 1000
+    noise = bytes((i * i * 31 + (i >> 3) * 7) % 251 for i in range(50000))
+    write(d + '/file.txt', text, mode=0o644)
+    write(d + '/in/noise.bin', noise)
+    write(d + '/in/\u00e4\u4e2d.txt', b'name')
+    os.makedirs(d + '/out')
+    os.utime(d + '/file.txt', (1000000000, 1000000000))
+    expect(0, rx(r'^100\.00% - file\.txt\nTotal files: +1\nBytes before: +34000\nBytes after: +\d+\n'), 'makecab', 'file.txt', cwd=d)
+    check(os.path.exists(d + '/file.tx_') and os.path.getsize(d + '/file.tx_') < 2000, 'file.tx_')
+    expect(0, None, 'makecab', '/l', 'out', 'file.txt', 'other.cab', cwd=d)
+    expect(0, 'other.cab: file.txt\n', 'expand', '-d', 'out\\other.cab', cwd=d)
+    expect(1, rx(r'^ERROR: Could not find file: none\.txt\n'), 'makecab', 'none.txt', cwd=d)
+
+    # one name for the only file, the original name, and a directory
+    expect(0, None, 'expand', 'file.tx_', 'new.txt', cwd=d)
+    expect(0, None, 'expand', '-r', 'file.tx_', 'out', cwd=d)
+    for name in 'new.txt', 'out/file.txt':
+        with open(d + '/' + name, 'rb') as f:
+            check(f.read() == text, name)
+        check(abs(os.path.getmtime(d + '/' + name) - 1000000000) <= 2, 'time of ' + name)
+    expect(1, rx(r'^No destination specified for: file\.tx_\.'), 'expand', 'file.tx_', cwd=d)
+    expect(1, rx(r'^Can\'t open input file: none\.cab\.'), 'expand', 'none.cab', 'x', cwd=d)
+
+    write(d + '/test.ddf', """; comment
+.OPTION EXPLICIT
+.Set CabinetNameTemplate=test*.cab ; another
+.Set DiskDirectoryTemplate="out"
+.Set MaxDiskSize=0
+.Set Cabinet=on
+.Set Compress=on
+.Set CompressionType=LZX
+.Define name=file
+%name%.txt
+"in\\noise.bin" renamed.bin
+.Set DestinationDir=sub\\dir
+.Set SourceDir=in
+\u00e4\u4e2d.txt
+.New Cabinet
+.Set DestinationDir=
+noise.bin
+""".replace('\n', '\r\n').encode('utf-8-sig'))
+    expect(0, rx(r'^Total files: +4$'), 'makecab', '/d', 'InfFileName=test.inf', '/f', 'test.ddf', cwd=d)
+    with open(d + '/test.inf', encoding='latin-1') as f:
+        check('[cabinet list]\n1,1,test1.cab\n2,2,test2.cab\n\n[file list]\n1,1,file.txt,34000\n1,1,renamed.bin,50000\n' in f.read(), 'INF file')
+    check(os.path.exists(d + '/setup.rpt'), 'setup.rpt')
+    expect(0, rx(r'^test1\.cab: file\.txt\ntest1\.cab: renamed\.bin\ntest1\.cab: sub\\dir\\.*\.txt\n3 files total\.\n$'),
+           'expand', '-d', 'out\\test1.cab', cwd=d)
+    expect(0, 'test1.cab: renamed.bin\n', 'expand', '-d', 'out\\test1.cab', '-F:*.bin', cwd=d)
+    os.makedirs(d + '/all')
+    os.makedirs(d + '/flat')
+    expect(0, rx(r'^3 files total\.$'), 'expand', 'out\\test1.cab', '-F:*', 'all', cwd=d)
+    expect(0, None, 'expand', '-i', 'out\\test1.cab', 'flat', cwd=d)
+    for name in 'all/sub/dir/\u00e4\u4e2d.txt', 'flat/\u00e4\u4e2d.txt', 'all/file.txt', 'all/renamed.bin':
+        check(os.path.exists(d + '/' + name), name)
+    with open(d + '/all/renamed.bin', 'rb') as f:
+        check(f.read() == noise, 'renamed.bin')
+    expect(1, rx('several files'), 'expand', 'out\\test1.cab', 'one.bin', cwd=d)
+    expect(1, rx(r'^No files of .* match\.'), 'expand', 'out\\test1.cab', '-F:*.none', 'all', cwd=d)
+    # wildcards, and files that aren't compressed
+    expect(0, None, 'expand', 'out\\test?.cab', '-F:*.bin', 'flat', cwd=d)
+    check(sorted(os.listdir(d + '/flat')) == ['file.txt', 'noise.bin', 'renamed.bin', '\u00e4\u4e2d.txt'], 'flat: %s' % os.listdir(d + '/flat'))
+    expect(0, None, 'expand', 'file.txt', 'copy.txt', cwd=d)
+    check(os.path.getsize(d + '/copy.txt') == 34000, 'copy.txt')
+
+    # a cabinet for each disk
+    write(d + '/split.ddf', b'.Set MaxDiskSize=20480\r\n.Set DiskDirectoryTemplate=split\r\n.Set Compress=off\r\nin\\noise.bin\r\n')
+    expect(0, None, 'makecab', '/f', 'split.ddf', cwd=d)
+    check(sorted(os.listdir(d + '/split')) == ['1.cab', '2.cab', '3.cab'], 'split: %s' % os.listdir(d + '/split'))
+    expect(0, None, 'expand', 'split\\1.cab', '-F:*', 'all', cwd=d)
+    with open(d + '/all/noise.bin', 'rb') as f:
+        check(f.read() == noise, 'noise.bin of three cabinets')
+    write(d + '/bad.ddf', b'.Set A=1\r\n.Bogus\r\n')
+    expect(1, rx(r'^ERROR: Unknown directive: \.Bogus\nbad\.ddf\(2\)\n'), 'makecab', '/f', 'bad.ddf', cwd=d)
+
+
+def test_where(d):
+    write(d + '/a/tool.exe', b'x' * 1234)
+    write(d + '/a/tool.txt')
+    write(d + '/b c/Tool.bat')
+    write(d + '/b c/deep/tool.cmd')
+    write(d + '/b c/deep/tool2.cmd')
+    w = windows(d)
+    expect(0, rx(r'^C:\\windows\\system32\\cmd\.exe\n$', re.I), 'where', 'cmd')
+    expect(0, rx(r'^C:\\windows\\system32\\cmd\.exe\n$', re.I), 'where', 'cmd.exe')
+    expect(0, '', 'where', '/q', 'cmd')
+    expect(1, '', 'where', '/q', 'nosuchprogram')
+    expect(1, 'INFO: Could not find files for the given pattern(s).\n', 'where', 'nosuchprogram')
+    expect(0, w + '\\a\\tool.exe\n', 'where', 'tool', cwd=d + '/a')
+    expect(0, '%s\\a\\tool.exe\n%s\\a\\tool.txt\n' % (w, w), 'where', '%s\\a:tool.*' % w)
+    batch(0, '"%s\\a\\tool.exe"\n"%s\\b c\\Tool.bat"\n' % (w, w), d, r'''
+@echo off
+set LIST=%~dp0a;"%~dp0b c"
+where /f $LIST:tool
+''')
+    batch(0, '%s\\a\\tool.exe\n%s\\b c\\Tool.bat\n%s\\b c\\deep\\tool.cmd\n' % (w, w, w), d, r'''
+@echo off
+where /r . tool
+where /r %~dp0 tool > nul || echo failed
+if errorlevel 1 echo failed
+''')
+    expect(0, w + '\\b c\\deep\\tool2.cmd\n', 'where', '/r', 'b c', 'tool?', cwd=d)
+    expect(0, rx(r'^ +1234   \S+   \S.*  Z:.*tool\.exe\n$'), 'where', '/t', '/r', 'a', '*.exe', cwd=d)
+    expect(2, rx('^ERROR: '), 'where', '/r', 'none', 'tool', cwd=d)
+    expect(2, rx(r"^ERROR: Invalid argument/option - '/bogus'"), 'where', '/bogus')
+
+
+def test_wsf(d):
+    def script(code, output, *args):
+        expect(code, output, 'cscript', '//nologo', *args, cwd=d)
+
+    write(d + '/a.vbe', '#@~^swAAAA==o!x^DkKxP:hb^+vxb@#@&P~~,Khb^+,\'P\t~MPyPEPCP@!~(P@*P1~@$,N@#@&AxN~o!x^YbG\t@#@&q?1DkaYc3m4W~JjA3l,JPL~KSkm\x7fc+F*@#@&\x7fjm.raY 214W,Kz2\x7f1lhnv\x7fjmMraY zDTE:\x7fxDd#BP\t?1Dr2DRbMLEs+xDdc!*@#@&4zEAAA==^#~@'.encode('ascii'))
+    write(d + '/a.jse', '#@~^QgAAAA==WKD~v\\mDPbP{~!pPrP@!P+I,k_3b@#@&PP,~\t?1DbwOR3^4WcJxj2=PE~3PkbI@#@&yg4AAA==^#~@\r\n'.encode('ascii'))
+    write(d + '/b.vbe', '#@~^NQAAAA==\tUm.bwDR21tK~J\xe4rP\'Pd+Ucrl\xe44rb@#@&\x7f?1.rwDRAm4W~qJ!@#@&2Q4AAA==^#~@'.encode('cp1252'))
+    write(d + '/c.vbe', b'WScript.Echo "not encoded"\r\n')
+    write(d + '/d.vbe', b'#@~^swAAAA==o!x^DkKxP:hb^+vxb@#@&==^#~@')
+    script(0, 'VBE: 42\nIArguments2 x\n', 'a.vbe', 'x')
+    script(0, 'JSE: 0\nJSE: 1\n', 'a.jse')
+    script(0, rx(r'^.3\n.*b\.vbe\(2, 1\) Microsoft VBScript runtime error: Division by zero'), 'b.vbe')
+    script(0, 'not encoded\n', 'c.vbe')
+    script(1, rx(r'd\.vbe\(1, 1\) Microsoft VBScript compilation error: Invalid character'), 'd.vbe')
+    batch(0, 'JSE: 0\nJSE: 1\n', d, '@cscript //nologo //e:jscript.encode a.jse')
+
+    write(d + '/lib/inc.vbs', b'Function Inc(x)\r\nInc = x + 1\r\nEnd Function\r\nSub Fail\r\nx = 1 / 0\r\nEnd Sub\r\n')
+    write(d + '/jobs.wsf', r'''<package>
+<!-- <job id="comment"/> -->
+<job id="first">
+  <runtime>
+    <description>Does something.</description>
+    <named name="server" helpstring="Name of the server" type="string" required="true"/>
+    <named name="quiet" helpstring="No output" type="boolean" required="false"/>
+    <named name="f" helpstring="Force" type="simple"/>
+    <unnamed name="file" helpstring="Files" required="1" many="true"/>
+    <example>Example: jobs.wsf /server:a b</example>
+  </runtime>
+  <object id="fso" progid="Scripting.FileSystemObject"/>
+  <object id="dict" classid="clsid:EE09B103-97E0-11CF-978F-00A02463E06F"/>
+  <resource id="hello">Hello &amp; <![CDATA[<world>]]></resource>
+  <script language="VBScript" src="lib\inc.vbs"/>
+  <script language="VBScript">
+    ' no quoting needed: 1 < 2 and "a" & "b"
+    If 1 < 2 And 3 > 2 Then WScript.Echo Inc(1) & " " & getResource("hello")
+    dict.Add "a", fso.GetFileName(WScript.ScriptFullName)
+    WScript.Echo dict("a"), WScript.Arguments.Named("server"), WScript.Arguments.Unnamed.Count
+  </script>
+</job>
+<job id="mixed">
+  <reference object="Scripting.FileSystemObject"/>
+  <reference guid="{420B2830-E718-11CF-893D-00A0C9054228}" version="1.0"/>
+  <script language="JScript"><![CDATA[
+    function add(a, b) { return a + b; }
+    var list = "";
+    WScript.Echo("1 " + ForAppending);
+  ]]></script>
+  <script language="VBScript">
+    list2 = "x"
+    Function Twice(n)
+      Twice = n * 2
+    End Function
+    WScript.Echo "2 " & add(1, 2) & " " & ForReading
+  </script>
+  <script language="JScript">
+    WScript.Echo("3 " + Twice(4) + list2);
+  </script>
+</job>
+<job id="usage"><runtime><usage>My own usage</usage></runtime>
+  <script language="VBScript">WScript.Arguments.ShowUsage : WScript.Echo "after"</script></job>
+<job id="error">
+<script language="VBScript" src="lib/inc.vbs"/>
+<script language="VBScript">
+WScript.Echo "before"
+Fail
+</script>
+<script language="VBScript">WScript.Echo "never"</script>
+</job>
+<job id="syntax">
+<script language="VBScript">
+x = = 1
+</script></job>
+<job id="quit"><script>WScript.Quit(5);</script><script>WScript.Echo("never")</script></job>
+<job id="language"><script language="Nothing">x</script></job>
+<job id="object"><object id="x" progid="No.Such.Object"/></job>
+</package>
+'''.replace('\n', '\r\n').encode())
+    script(0, '2 Hello & <world>\njobs.wsf s1 2\n', 'jobs.wsf', '/server:s1', 'a', 'b')
+    script(0, '1 8\n2 3 1\n3 8x\n', 'jobs.wsf', '//job:mixed')
+    script(0, '1 8\n2 3 1\n3 8x\nMy own usage\nafter\n', '//job:mixed', '//job:usage', 'jobs.wsf')
+    script(0, '''Does something.
+Usage: jobs.wsf /server:value [/quiet[+|-]] [/f] file1 [file2...]
+
+Options:
+
+server : Name of the server
+quiet  : No output
+f      : Force
+file   : Files
+
+Example: jobs.wsf /server:a b
+''', 'jobs.wsf', '/?')
+    script(1, rx(r'^before\n.*lib[/\\]inc\.vbs\(5, 1\) Microsoft VBScript runtime error: Division by zero\n$'), 'jobs.wsf', '//job:error')
+    with open(d + '/jobs.wsf') as f:
+        line = f.read().split('\n').index('x = = 1') + 1
+    script(1, rx(r'^.*jobs\.wsf\(%d, 5\) Microsoft VBScript compilation error: Syntax error' % line), 'jobs.wsf', '//job:syntax')
+    script(5, '', 'jobs.wsf', '//job:quit')
+    script(1, rx('Can\'t find script engine "Nothing"'), 'jobs.wsf', '//job:language')
+    script(1, rx('Could not create the object "No.Such.Object"'), 'jobs.wsf', '//job:object')
+    script(1, 'Input Error: Unable to find job "none".\n', 'jobs.wsf', '//job:none')
+
+    write(d + '/x.wsf', '<?xml version="1.0"?>\r\n<job><resource id="r">\u00e4\u00f6</resource><script language="VBScript">\r\nWScript.Echo Len(getResource("r")) &amp; "ok"\r\n</script></job>'.encode())
+    script(0, '2ok\n', 'x.wsf')
+    write(d + '/bad.wsf', b'<job>\r\n<script language="VBScript">\r\nx = 1\r\n')
+    script(1, rx(r'bad\.wsf\(\d, 1\) Windows Script Host: The end of a script element is missing'), 'bad.wsf')
+    write(d + '/x.wsh', b'[ScriptFile]\r\nPath=x.wsf\r\n[Options]\r\nTimeout=0\r\nDisplayLogo=0\r\nBatchMode=0\r\n')
+    expect(0, '2ok\n', 'cscript', 'x.wsh', cwd=d)
+    batch(0, rx('Script File=.*wscript.exe'), d, r'''
+@for %%e in (js jse vbs vbe wsf wsh) do @for /f "tokens=1* delims==" %%a in ('assoc .%%e') do @for /f "tokens=1* delims==" %%c in ('ftype %%b') do @echo Script File=%%d
+''')
+
+
+def test_netstat(d):
+    """the program that belongs to a connection, and who listens"""
+    with socket.create_server(('127.0.0.1', 0)) as server:
+        port = server.getsockname()[1]
+        client = subprocess.Popen([lsw, 'curl', '-s', 'http://127.0.0.1:%d/' % port], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        connection = server.accept()[0]
+        other = connection.getpeername()[1]
+        pid = run('tasklist', '/fi', 'imagename eq curl.exe', '/fo', 'csv', '/nh')[1].split('","')[1]
+        header = r'^\nActive Connections\n\n  Proto  Local Address          Foreign Address        State'
+        line = '  TCP    %-23s%-23s%-16s' % ('127.0.0.1:%d' % other, '127.0.0.1:%d' % port, 'ESTABLISHED') + pid + '\n'
+        expect(0, rx(header + r'           PID\n(.*\n)*' + re.escape(line)), 'netstat', '-ano')
+        expect(0, rx(r'(?m)^' + re.escape(line) + r' \[curl\.exe\]$'), 'netstat', '-n', '-o', '-b')
+        expect(0, rx(r'(?m)^  TCP    127\.0\.0\.1:%d +\S*[A-Za-z]\S*:%d +ESTABLISHED$' % (other, port)), 'netstat')
+        batch(0, pid + '\n', d, '@for /f "tokens=5" %%a in (\'netstat -ano ^| findstr /r /c:":' + '%d .*:%d "\') do @echo %%%%a\r\n' % (other, port))
+        connection.close()
+        client.communicate()
+    exe = os.environ.get('LSW_TESTS', os.path.dirname(os.path.abspath(__file__)) + '/../../build/win')
+    listener = subprocess.Popen([lsw, exe + '/fileop64.exe', 'listen', 'port'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    port, pid = listener.stdout.readline().decode().split()
+    line = '  TCP    %-23s%-23sLISTENING' % ('127.0.0.1:' + port, '0.0.0.0:0')
+    expect(0, rx(r'(?m)^' + re.escape(line) + '       ' + pid + '$'), 'netstat', '-ano')
+    expect(0, rx(header + r'\n(.*\n)*' + re.escape(line + '\n')), 'netstat', '/a', '/n')
+    expect(0, rx(r'(?m)^' + re.escape(line[:32]) + r'\S*[A-Za-z]\S*:0 +LISTENING$'), 'netstat', '-a')
+    check('LISTENING' not in run('netstat', '-n')[1], 'netstat -n shows ports that listen')
+    check('TCP' not in run('netstat', '-an', '-p', 'udp')[1], 'netstat -p udp shows TCP')
+    listener.communicate(b'')
+    check(port not in run('netstat', '-an')[1], 'netstat shows a port that is closed')
+    expect(0, rx(r'(?s)^\nIPv4 Statistics\n\n  Packets Received                   = \d+\n.*\nICMPv4 Statistics\n\n'
+                 r' +Received    Sent\n  Messages +\d+ +\d+\n.*\nTCP Statistics for IPv4\n\n.*\nUDP Statistics for IPv4\n'), 'netstat', '-s')
+    expect(0, rx(r'^\nUDP Statistics for IPv4\n\n(  .* = \d+\n){4}\nActive Connections\n'), 'netstat', '-s', '-p', 'udp')
+    expect(1, rx(r'\nNETSTAT \[-a\] '), 'netstat', '-w')
+    expect(1, rx(r'\nNETSTAT \[-a\] '), 'netstat', '-n', '0')
+    # the kernel's names of the columns, whatever is between them
+    with open('/proc/net/snmp') as f:
+        names, values = [line.split() for line in f if line.startswith('Icmp:')]
+    sent = re.search(r'Destination Unreachable +(\d+) +(\d+)\n(?:.*\n)*  Parameter Problems +(\d+) +(\d+)\n',
+                     run('netstat', '-s', '-p', 'icmp')[1])
+    for number, name in enumerate(('InDestUnreachs', 'OutDestUnreachs', 'InParmProbs', 'OutParmProbs'), 1):
+        value = int(values[names.index(name)])
+        check(value <= int(sent[number]) <= value + 100, '%s is %d, not %s' % (name, value, sent[number]))
+
+
+def test_w32tm(d):
+    """the clock is compared with servers and never set"""
+    done = 'Sending resync command to local computer\n'
+    not_started = r'The following error occurred: .*\(0x80070426\)\n$'
+    expect(0, 'W32Time successfully registered.\n', 'w32tm', '/register')
+    run('net', 'stop', 'w32time')
+    expect(0x26, rx('^' + done + not_started), 'w32tm', '/resync')
+    expect(0x26, rx('^' + not_started), 'w32tm', '/query', '/source')
+    check(run('net', 'start', 'w32time')[0] == 0, 'net start w32time fails')
+    expect(0, 'Local CMOS Clock\n', 'w32tm', '/query', '/source')
+    expect(0, rx(r'^Leap Indicator: 3\(not synchronized\)\nStratum: 0 (.*\n)+Source: Local CMOS Clock\nPoll Interval: 10 \(1024s\)\n$'),
+           'w32tm', '/query', '/status', '/verbose')
+
+    # a server for each second digit of its address: right, two hours ahead, without a time of its own, silent
+    shift = {1: 0, 2: 7200, 3: 0, 4: None}
+    servers = {}
+    try:
+        for i in shift:
+            servers[i] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            servers[i].bind(('127.0.9.%d' % i, 123))
+    except OSError as error:
+        print('w32tm: no server on port 123, partly skipped (%s)' % error)
+        servers = {}
+
+    def serve(i):
+        while True:
+            try:
+                data, peer = servers[i].recvfrom(100)
+            except OSError:
+                return
+            if shift[i] is None or len(data) < 48:
+                continue
+            now = time.time() + 2208988800 + shift[i]
+            stamp = struct.pack('>II', int(now), int(now % 1 * 2 ** 32))
+            servers[i].sendto(struct.pack('>BBBbIII', 0xdc if i == 3 else 0x1c, 0 if i == 3 else 2, 6, -20, 0, 0, 0) + stamp + data[40:48] +
+                              stamp + stamp, peer)
+
+    try:
+        for i in servers:
+            threading.Thread(target=serve, args=(i,), daemon=True).start()
+        for i, code, text in ((1, 0, 'The command completed successfully.\n'),
+                              (2, 0x76, 'The computer did not resync because the required time change was too big.\n'),
+                              (3, 0xb4, 'The computer did not resync because no time data was available.\n'),
+                              (4, 0xb4, 'The computer did not resync because no time data was available.\n')):
+            if not servers:
+                break
+            expect(0, 'The command completed successfully.\n', 'w32tm', '/config', '/manualpeerlist:127.0.9.%d,0x8' % i,
+                   '/syncfromflags:manual', '/update')
+            result, output = run('w32tm', '/resync', '/force')[:2]
+            check(output == done + text and (result == 0) == (code == 0), '/resync with server %d returned %d and %r' % (i, result, output))
+        if servers:
+            expect(0, rx(r'^Tracking 127\.0\.9\.2 \[127\.0\.9\.2:123\]\.\nCollecting 2 samples\.\nThe current time is .*\.\n'
+                         r'(\d\d:\d\d:\d\d, \+(7200\.0\d{6}|7199\.9\d{6})s\n){2}$'),
+                   'w32tm', '/stripchart', '/computer:127.0.9.2', '/samples:2', '/period:1', '/dataonly')
+            expect(0, rx(r'\n\d\d:\d\d:\d\d, d:[+-]00\.0\d{6}s o:[+-]00\.0\d{6}s  \[ {27}\* {27}\]\n$'),
+                   'w32tm', '/stripchart', '/computer:127.0.9.1', '/samples:1')
+            expect(0, rx(r'\n\d\d:\d\d:\d\d, error: 0x800705B4\n$'), 'w32tm', '/stripchart', '/computer:127.0.9.4', '/samples:1')
+    finally:
+        for server in servers.values():
+            server.close()
+
+    expect(0, 'The command completed successfully.\n', 'w32tm', '/config', '/manualpeerlist:a.example,0x8 b.example', '/reliable:yes')
+    expect(0, rx(r'^#Peers: 2\n\nPeer: a\.example,0x8\nState: (.*\n)+\nPeer: b\.example\n'), 'w32tm', '/query', '/peers')
+    expect(0, rx(r'^\[Configuration\]\n\n(.*\n)*AnnounceFlags: 5 \(Local\)\n(.*\n)*\[TimeProviders\]\n\nNtpServer: a\.example,0x8 b\.example \(Local\)\nType: NTP'),
+           'w32tm', '/query', '/configuration')
+    expect(0, rx(r'\nNtpServer +REG_SZ +a\.example,0x8 b\.example\n'), 'w32tm', '/dumpreg', '/subkey:parameters')
+    expect(0x57, 'The argument "/syncfromflags:moon" is not valid.\n', 'w32tm', '/config', '/syncfromflags:moon', '/update')
+    expect(0, rx(r'^148731 10:09:21\.0000000 - '), 'w32tm', '/ntte', '128503949610000000')
+    expect(0, rx(r'^148731 10:09:21\.5000000 - '), 'w32tm', '/ntpte', hex((3414910161 << 32) + 2 ** 31))
+    expect(0, rx(r'^Time zone: Current:TIME_ZONE_ID_\w+ Bias: -?\d+min \(UTC=LocalTime\+Bias\)\n  \[Standard Name:"'), 'w32tm', '/tz')
+    expect(0, 'W32Time successfully unregistered.\n', 'w32tm', '/unregister')
+    check(run('sc', 'query', 'w32time')[0] != 0, 'the service is still there')
+    expect(0, 'W32Time successfully registered.\n', 'w32tm', '/register')
+    expect(0, rx(r'^#Peers: 1\n\nPeer: time\.windows\.com,0x9\n'), 'cmd', '/c', 'net start w32time >nul && w32tm /query /peers')
+
+
 def main():
-    names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg', 'robocopy',
-                             'volumes', 'delete', 'scripts']
+    names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
+                             'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
+                             'tar', 'comp', 'replace', 'compact', 'mountvol', 'cmdkey', 'system', 'sfc', 'query', 'bitsadmin', 'ping', 'nslookup',
+                             'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf']
     for name in names:
         test = globals()['test_' + name]
         before = failures

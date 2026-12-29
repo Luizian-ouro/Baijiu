@@ -2,10 +2,10 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
-TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testdisk$(a).sys)
+TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testdisk$(a).sys $(O)/testinput$(a).sys $(O)/testusb$(a).sys)
 
 CC32 = i686-w64-mingw32-gcc
 CC64 = x86_64-w64-mingw32-gcc
@@ -17,6 +17,11 @@ ifneq ($(wildcard $(KMDF)/x86_64/wdf01000.sys),)
 WDFDRIVERS = testwdf testwdfpnp
 CONSOLE += wdf wdfpnp drvinst
 TARGETS += $(WDFDRIVERS:%=$(O)/%32.sys) $(WDFDRIVERS:%=$(O)/%64.sys)
+endif
+# and those for the User-Mode Driver Framework too
+ifneq ($(wildcard $(KMDF)/src/publicinc/wdf/umdf),)
+CONSOLE += umdf wdfhid
+TARGETS += $(foreach d,testumdf testhid,$(O)/$(d)32.dll $(O)/$(d)64.dll) $(O)/testhid32.sys $(O)/testhid64.sys
 endif
 
 # file system filters need the header and the libraries of the filter manager in LSW's Wine
@@ -70,10 +75,15 @@ ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/miniport5.c),$(wildcard $(WINEO
 CONSOLE += miniport
 TARGETS += $(foreach a,32 64,$(O)/miniport$(a).exe $(O)/testmini$(a).sys)
 endif
+# drivers that are both a protocol and an adapter
+ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/intermediate.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += netmux
+TARGETS += $(foreach a,32 64,$(O)/netmux$(a).exe $(O)/testmux$(a).sys)
+endif
 # and how both of them get installed
 ifneq ($(and $(wildcard $(WINESRC)/dlls/netcfgx/bindings.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += netconfig
-TARGETS += $(foreach a,32 64,$(O)/netconfig$(a).exe $(O)/testnotify$(a).dll)
+TARGETS += $(foreach a,32 64,$(O)/netconfig$(a).exe $(O)/testnotify$(a).dll $(O)/testpass$(a).sys)
 endif
 
 # the same with sockets
@@ -98,6 +108,8 @@ endif
 endif
 
 LIBS = -lole32 -luuid -lshell32 -lws2_32
+umdf_LIBS = -lsetupapi -lnewdev -lcfgmgr32 -ladvapi32
+wdfhid_LIBS = -lsetupapi -lnewdev -lhid -ladvapi32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
 miniport_LIBS = -lsetupapi -lnewdev -liphlpapi -lws2_32 -lole32
@@ -107,6 +119,12 @@ winrt_LIBS = -loleaut32
 container_LIBS = -ladvapi32
 api_LIBS = -ladvapi32 -lgdi32 -lusp10
 registry_LIBS = -lntdll
+regstore_LIBS = -lntdll
+reghive_LIBS = -lntdll -ladvapi32
+offreg_LIBS = -ladvapi32
+regnt_LIBS = -lntdll -ladvapi32
+regcrash_LIBS = -ladvapi32 -lktmw32
+regtx_LIBS = -lntdll -ladvapi32 -lktmw32
 vigem_LIBS = -lsetupapi -lhid -lxinput1_3 -ldinput8 -ldxguid
 d3d9_LIBS = -ld3d9 -ld3d10 -ldxgi -ld3dcompiler_47
 d3d11_LIBS = -ld3d11 -ldxgi -ld3dcompiler_47
@@ -127,6 +145,7 @@ dwm_LIBS = -ldwmapi -lgdi32
 transparent_LIBS = -ldwmapi -lgdi32 -ld3d9 -ld3d11 -ldxgi -lopengl32
 wic_LIBS = -lwindowscodecs
 usb_LIBS = -lsetupapi -lcfgmgr32 -lwinusb
+usbdrv_LIBS = -lsetupapi -lcfgmgr32 -ladvapi32 -lwinusb
 objsec_LIBS = -ladvapi32
 files_LIBS = -municode -lpsapi
 tasks_LIBS = -municode -loleaut32 -ladvapi32 -ltaskschd
@@ -136,6 +155,7 @@ wireguard_LIBS = -liphlpapi -lws2_32 -lole32
 firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32 -lws2_32
 wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 protocol_LIBS = -lws2_32 -ladvapi32 -liphlpapi
+netmux_LIBS = -lws2_32 -ladvapi32 -liphlpapi -lsetupapi -lnewdev -lole32
 netfilter_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 netconfig_LIBS = -lws2_32 -ladvapi32 -liphlpapi -lsetupapi -lole32
 wsk_LIBS = -lws2_32 -ladvapi32 -liphlpapi
@@ -148,6 +168,7 @@ stdio_LIBS = -lntdll
 times_LIBS = -lntdll
 audio_LIBS = -lsetupapi -lnewdev -lwinmm -lksuser -lksguid -ladvapi32
 toast_LIBS = -lruntimeobject -ladvapi32
+inputfilter_LIBS = -lsetupapi -ladvapi32 -lhid
 disks_LIBS = -ladvapi32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
@@ -183,7 +204,20 @@ $(O)/testdisk32.sys: testdisk.c | $(O)
 $(O)/testdisk64.sys: testdisk.c | $(O)
 	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
+$(O)/testinput32.sys: testinput.c testinput.h | $(O)
+	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
+$(O)/testinput64.sys: testinput.c testinput.h | $(O)
+	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
+
+$(O)/testusb32.sys: testusb.c testusb.h | $(O)
+	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lusbd -lntoskrnl -lhal -lgcc
+$(O)/testusb64.sys: testusb.c testusb.h | $(O)
+	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lusbd -lntoskrnl -lhal -lgcc
+
 $(O)/driver32.exe $(O)/driver64.exe: testdrv.h
+$(O)/disks32.exe $(O)/disks64.exe: packed.h
+$(O)/inputfilter32.exe $(O)/inputfilter64.exe: testinput.h
+$(O)/usbdrv32.exe $(O)/usbdrv64.exe: testusb.h
 $(O)/registry32.exe $(O)/registry64.exe: testreg.h
 
 # Wine's "make all" leaves out libraries that nothing in Wine uses
@@ -246,15 +280,18 @@ $(O)/testwfp64.sys $(O)/testale64.sys $(O)/teststm64.sys: $(O)/%64.sys: %.c $(WF
 
 $(O)/protocol32.exe $(O)/protocol64.exe: testprot.h farend.h
 $(O)/netfilter32.exe $(O)/netfilter64.exe: testlwf.h testprot.h farend.h
-$(O)/netconfig32.exe $(O)/netconfig64.exe: testlwf.h testprot.h testnotify.h farend.h
+$(O)/netconfig32.exe $(O)/netconfig64.exe: testlwf.h testpass.h testprot.h testnotify.h farend.h
 $(O)/testprot32.sys $(O)/testprot64.sys: testprot.h
 $(O)/testlwf32.sys $(O)/testlwf64.sys: testlwf.h
 $(O)/miniport32.exe $(O)/miniport64.exe $(O)/testmini32.sys $(O)/testmini64.sys: testmini.h
+$(O)/netmux32.exe $(O)/netmux64.exe: testmux.h testprot.h farend.h
+$(O)/testmux32.sys $(O)/testmux64.sys: testmux.h
+$(O)/testpass32.sys $(O)/testpass64.sys: testpass.h
 NDISDRV_DEPS = wfpcompat/types.h $(O)/include/ndis.h $(O)/include/ntddndis.h
-$(O)/testprot32.sys $(O)/testlwf32.sys $(O)/testmini32.sys: $(O)/%32.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,i386)
+$(O)/testprot32.sys $(O)/testlwf32.sys $(O)/testmini32.sys $(O)/testmux32.sys $(O)/testpass32.sys: $(O)/%32.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,i386)
 	$(CC32) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WINELIB,ndis,i386) -lntoskrnl -lhal -lgcc
-$(O)/testprot64.sys $(O)/testlwf64.sys $(O)/testmini64.sys: $(O)/%64.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,x86_64)
+$(O)/testprot64.sys $(O)/testlwf64.sys $(O)/testmini64.sys $(O)/testmux64.sys $(O)/testpass64.sys: $(O)/%64.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,x86_64)
 	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,ndis,x86_64) -lntoskrnl -lhal -lgcc
 
@@ -295,20 +332,30 @@ $(O)/notifyd: notifyd.c | $(O)
 
 # KMDF_VERSION is the minor version whose headers the driver is built with
 KMDF_VERSION ?= 15
-WDFFLAGS = -Wno-multichar -Wno-unknown-pragmas -Wno-unused-function -Wno-attributes -Wno-switch \
-	-fms-extensions -DKMDF_VERSION_MAJOR=1 -DKMDF_VERSION_MINOR=$(KMDF_VERSION) \
-	-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000 -I../../kmdf/compat \
+WDFWARN = -Wno-multichar -Wno-unknown-pragmas -Wno-unused-function -Wno-attributes -Wno-switch \
+	-fms-extensions -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000 -I../../kmdf/compat
+WDFFLAGS = $(WDFWARN) -DKMDF_VERSION_MAJOR=1 -DKMDF_VERSION_MINOR=$(KMDF_VERSION) \
 	-isystem $(KMDF)/src/publicinc/wdf/kmdf/1.$(KMDF_VERSION) \
 	-shared -nostdlib -s -Wl,--subsystem,native -Wl,--image-base,0x10000 -Wl,--entry,
 WDFLIBS = $(patsubst %,$(KMDF)/$(1)/lib%.a,wdfldr ntoskrnl hal) -lgcc
-$(WDFDRIVERS:%=$(O)/%32.sys): $(O)/%32.sys: %.c testwdf.h wdfentry.h | $(O)
+$(WDFDRIVERS:%=$(O)/%32.sys) $(O)/testhid32.sys: $(O)/%32.sys: %.c testwdf.h wdfentry.h | $(O)
 	$(CC32) $(CFLAGS) -mrtd $(WDFFLAGS)_WdfDriverEntry -isystem /usr/i686-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,i386)
-$(WDFDRIVERS:%=$(O)/%64.sys): $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
+$(WDFDRIVERS:%=$(O)/%64.sys) $(O)/testhid64.sys: $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
 	$(CC64) $(CFLAGS) $(WDFFLAGS)WdfDriverEntry -isystem /usr/x86_64-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,x86_64)
 
+# the driver says itself which version it wants
+UMDFFLAGS = $(WDFWARN) -D__USE_MINGW_ANSI_STDIO=0 -DUMDF_VERSION_MAJOR=2 -DUMDF_VERSION_MINOR=33 \
+	-isystem $(KMDF)/src/publicinc/wdf/umdf/2.33 -shared -static -s
+$(O)/testumdf32.dll $(O)/testhid32.dll: $(O)/%32.dll: %.c testumdf.h testdrv.h umdfentry.h | $(O)
+	$(CC32) $(CFLAGS) $(UMDFFLAGS) -o $@ $< -lntdll
+$(O)/testumdf64.dll $(O)/testhid64.dll: $(O)/%64.dll: %.c testumdf.h testdrv.h umdfentry.h | $(O)
+	$(CC64) $(CFLAGS) $(UMDFFLAGS) -o $@ $< -lntdll
+
 $(foreach a,32 64,$(O)/d3d8$(a).exe $(O)/d3d9$(a).exe): d3dtest.h
+$(O)/umdf32.exe $(O)/umdf64.exe: testumdf.h testdrv.h
+$(foreach a,32 64,$(O)/wdfhid$(a).exe $(O)/testhid$(a).dll $(O)/testhid$(a).sys): testhid.h
 $(O)/d3d1132.exe $(O)/d3d1164.exe: linklib.h
-$(O)/usb32.exe $(O)/usb64.exe: ../usb/device.h
+$(O)/usb32.exe $(O)/usb64.exe $(O)/usbdrv32.exe $(O)/usbdrv64.exe: ../usb/device.h
 $(foreach a,32 64,$(O)/wdf$(a).exe $(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): testwdf.h
 $(foreach a,32 64,$(O)/wdfpnp$(a).exe $(O)/drvinst$(a).exe): wdfpnp.h
 

@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport connections streams wsk audio driver services swdevice objsec registry wdf filter disks stdio toast hotkey commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netmux connections streams wsk audio driver services swdevice objsec registry regstore wdf umdf wdfhid filter disks stdio toast hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -79,6 +79,17 @@ for t in $tests; do
 		check "registry32 with a 64-bit driver" 0 "0 failures" "$bin/registry32.exe" 64
 		check "registry64 with a 32-bit driver" 0 "0 failures" "$bin/registry64.exe" 32
 		;;
+	regstore)
+		# its memory that programs read, its files, and a server that is killed while they change
+		for a in 64 32; do
+			check regstore$a 0 "0 failures" "$bin/regstore$a.exe"
+			check reghive$a 0 "0 failures" "$bin/reghive$a.exe"
+			check offreg$a 0 "0 failures" "$bin/offreg$a.exe"
+			check regnt$a 0 "0 failures" "$bin/regnt$a.exe"
+			check regtx$a 0 "0 failures" "$bin/regtx$a.exe"
+		done
+		check regcrash 0 "regcrash: ok" env LSW="$top/build/tools/lsw" sh "$top/tests/regcrash.sh" "$bin/regcrash64.exe" 4
+		;;
 	wdf)
 		# needs the driver framework, scripts/build-kmdf.sh
 		[ -f "$bin/testwdf64.sys" ] || { echo "SKIP wdf"; continue; }
@@ -89,6 +100,16 @@ for t in $tests; do
 		check wdfpnp64 0 "0 failures" "$bin/wdfpnp64.exe"
 		TIMEOUT=${TIMEOUT:-1200} check drvinst64 0 "0 failures" "$bin/drvinst64.exe"
 		check drvinst32 0 "0 failures" "$bin/drvinst32.exe"
+		;;
+	umdf)
+		# needs the driver framework, too; this starts the 32-bit program itself
+		[ -f "$bin/testumdf64.dll" ] || { echo "SKIP umdf"; continue; }
+		check umdf64 0 "0 failures" "$bin/umdf64.exe"
+		;;
+	wdfhid)
+		# HID minidrivers for both frameworks; this starts the 32-bit program itself
+		[ -f "$bin/testhid64.dll" ] || { echo "SKIP wdfhid"; continue; }
+		check wdfhid64 0 "0 failures" "$bin/wdfhid64.exe"
 		;;
 	filter)
 		# needs the filter manager of LSW's Wine
@@ -138,6 +159,15 @@ for t in $tests; do
 		for a in "64 64" "32 32" "32 64" "64 32"; do
 			check "miniport${a% *} with a ${a#* }-bit driver" 0 " 0 failures" python3 "$top/tests/net/protocol.py" \
 				"$top/build/tools/lsw" "$bin/miniport${a% *}.exe" ${a#* }
+		done
+		;;
+	netmux)
+		# a driver with two adapters of its own on top of another one, for NDIS 5 and NDIS 6
+		[ -f "$bin/testmux64.sys" ] || { echo "SKIP netmux"; continue; }
+		modprobe tun 2>/dev/null
+		for a in "64 64" "32 32" "32 64" "64 32"; do
+			check "netmux${a% *} with a ${a#* }-bit driver" 0 " 0 failures" python3 "$top/tests/net/protocol.py" \
+				"$top/build/tools/lsw" "$bin/netmux${a% *}.exe" ${a#* }
 		done
 		;;
 	connections)
@@ -206,24 +236,37 @@ for t in $tests; do
 				python3 "$top/tests/win/hotkey.py" "$top/build/tools/lsw" "$bin/hotkey$a.exe"
 		done
 		;;
+	inputfilter)
+		# a driver between the keyboard, the mouse and the programs
+		command -v xdotool > /dev/null || { echo "SKIP inputfilter, no xdotool"; continue; }
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-900} check inputfilter$a 0 " 0 failures" \
+				python3 "$top/tests/win/inputfilter.py" "$top/build/tools/lsw" "$bin/inputfilter$a.exe"
+		done
+		;;
 	commands)
 		# command line programs of Windows, and what deleting does with links
-		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts}; do
+		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wevtutil dism makecab where wsf}; do
 			TIMEOUT=2400 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
 		;;
 	usb)
-		# with devices that a program plugs in over USB/IP
-		modprobe -q vhci-hcd || { echo "SKIP usb, no vhci-hcd"; continue; }
-		# Linux tells programs about new devices through udev
+		# with devices that a program plugs in over USB/IP, or a libusb that has nothing but them
 		"$top/build/tools/lsw" kill
-		if ! udevadm control --ping 2>/dev/null; then
+		usbenv=(LSW_USB_DEVICE="$top/build/tests/usb_device")
+		if ! modprobe -q vhci-hcd; then
+			[ -e "$top/build/tests/libusb-1.0.so.0" ] || { echo "SKIP usb, no vhci-hcd"; continue; }
+			usbenv+=(LSW_USBIP="/tmp/lsw-usbip.$$" LD_PRELOAD="$top/build/tests/libusb-1.0.so.0")
+		elif ! udevadm control --ping 2>/dev/null; then
+			# Linux tells programs about new devices through udev
 			mkdir -p /run/udev
 			/lib/systemd/systemd-udevd --daemon --resolve-names=never || { echo "SKIP usb, no udevd"; continue; }
 		fi
 		for a in 64 32; do
-			LSW_USB_DEVICE=$top/build/tests/usb_device check usb$a 0 "0 failures" "$bin/usb$a.exe"
+			check usb$a 0 "0 failures" env "${usbenv[@]}" "$bin/usb$a.exe"
+			check usbdrv$a 0 "0 failures" env "${usbenv[@]}" "$bin/usbdrv$a.exe"
 		done
+		"$top/build/tools/lsw" kill
 		;;
 	tasks)
 		# waits for many programs to start and end
@@ -255,7 +298,14 @@ for t in $tests; do
 	esac
 done
 "$top/build/tools/lsw" kill
-sleep 1
 [ "$xvfb" ] && kill "$xvfb"
-rmmod lsw || { echo "FAIL rmmod"; status=1; }
+for i in $(seq 30); do
+	sleep 1
+	rmmod lsw 2>/dev/null && break
+done
+if [ -d /sys/module/lsw ]; then
+	echo "FAIL rmmod"; status=1
+	ls -l /proc/[0-9]*/fd 2>/dev/null | grep -E "^/proc|lsw" | grep -B1 -- "->" | head -20
+	ps -eo pid,stat,wchan:30,args | grep -v "\]$" | tail -20
+fi
 exit $status

@@ -22,6 +22,11 @@ int main(int argc, char **argv)
 	CHECK(type(STD_INPUT_HANDLE) != FILE_TYPE_CHAR || !GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode));
 	CHECK(!GetConsoleMode(before, &mode));
 
+	/* GLib gives up with a fatal error if this fails for any other reason than
+	 * a missing console */
+	SetLastError(0xdeadbeef);
+	CHECK(GetConsoleOutputCP() || GetLastError() == ERROR_INVALID_HANDLE);
+
 	out = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_WRITE,
 			  NULL, OPEN_EXISTING, 0, NULL);
 	CHECK(out != INVALID_HANDLE_VALUE);

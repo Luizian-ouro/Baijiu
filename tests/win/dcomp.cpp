@@ -2012,6 +2012,21 @@ static void test_transparent_window(void)
 	EXPECT_CONTENT(40, 60, 60, 40, BLUE);
 	EXPECT(105, 80, BACK);
 
+	/* the swap chain and the window get another size, which needs no commit either */
+	hr = swapchain->ResizeBuffers(0, 80, 50, DXGI_FORMAT_UNKNOWN, 0);
+	CHECK(hr == S_OK, "%#lx", hr);
+	present(swapchain, GREEN);
+	EXPECT_CONTENT(40, 60, 80, 50, GREEN);
+	SetWindowPos(popup, 0, 0, 0, 160, 110, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+	hr = swapchain->ResizeBuffers(0, 140, 80, DXGI_FORMAT_UNKNOWN, 0);
+	CHECK(hr == S_OK, "%#lx", hr);
+	present(swapchain, BLUE);
+	EXPECT_CONTENT(40, 60, 140, 80, BLUE);
+	hr = swapchain->ResizeBuffers(0, 60, 40, DXGI_FORMAT_UNKNOWN, 0);
+	CHECK(hr == S_OK, "%#lx", hr);
+	present(swapchain, BLUE);
+	EXPECT_CONTENT(40, 60, 60, 40, BLUE);
+
 	/* round corners, one of them larger and one not round */
 	hr = dcomp->CreateRectangleClip(&clip);
 	CHECK(hr == S_OK, "%#lx", hr);
