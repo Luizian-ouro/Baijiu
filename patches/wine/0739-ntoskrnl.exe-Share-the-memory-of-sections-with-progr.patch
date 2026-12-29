@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 15:43:30 +0000
+Subject: [PATCH] ntoskrnl.exe: Share the memory of sections with programs.
+
+The rings of a driver can be in a section that several programs have mapped. The
+driver got a copy of it, which was only compared when it waited, and whatever a
+second program wrote was lost. Now it maps the same section.
+---
+ dlls/ntoskrnl.exe/memory.c | 58 +++++++++++++++++++++++++++++++++++++-
+ server/mapping.c           | 44 +++++++++++++++++++++++++++++
+ server/protocol.def        | 13 +++++++++
+ 3 files changed, 114 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntoskrnl.exe/memory.c b/dlls/ntoskrnl.exe/memory.c
+index f0a7e2eb..9840a50e 100644
+--- a/dlls/ntoskrnl.exe/memory.c
++++ b/dlls/ntoskrnl.exe/memory.c
+@@ -21,6 +21,7 @@
+ 
+ #include "ntoskrnl_private.h"
+ #include "wine/exception.h"
++#include "wine/server.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+ 
+@@ -868,6 +869,49 @@ void sync_locked_mappings( BOOL read_back )
+     LeaveCriticalSection( &memory_cs );
+ }
+ 
++/* Memory of a section that several programs may have: the driver gets a view of the section, too. */
++static NTSTATUS map_user_view( HANDLE process, char *user, SIZE_T size, struct shared_region *region )
++{
++    ULONGLONG base = 0, start = 0, view_size = 0, skip, end;
++    LARGE_INTEGER offset;
++    HANDLE section = 0;
++    NTSTATUS status;
++
++    SERVER_START_REQ( open_view_mapping )
++    {
++        req->process = wine_server_obj_handle( process );
++        req->access  = SECTION_MAP_READ | SECTION_MAP_WRITE;
++        req->addr    = wine_server_client_ptr( user );
++        if (!(status = wine_server_call( req )))
++        {
++            section   = wine_server_ptr_handle( reply->mapping );
++            base      = reply->base;
++            view_size = reply->size;
++            start     = reply->start;
++        }
++    }
++    SERVER_END_REQ;
++    if (status) return status;
++
++    skip = ((ULONG_PTR)user - base) & ~(ULONGLONG)0xffff;
++    end  = (ULONG_PTR)user - base + size;
++    if (end > view_size) status = STATUS_NOT_SUPPORTED;
++    else
++    {
++        /* all of it, unless it is something big */
++        if (view_size / 4 > end - skip + 0x100000) view_size = end;
++        else skip = 0;
++        region->user    = (char *)(ULONG_PTR)(base + skip);
++        region->size    = view_size - skip;
++        region->kernel  = NULL;
++        offset.QuadPart = start + skip;
++        status = NtMapViewOfSection( section, GetCurrentProcess(), (void **)&region->kernel, 0, 0, &offset,
++                                     &region->size, ViewUnmap, 0, PAGE_READWRITE );
++    }
++    NtClose( section );
++    return status;
++}
++
+ /* The caller holds the critical section, and the program doesn't know about any of this. */
+ static struct shared_region *share_user_pages( HANDLE process, PEPROCESS object, char *user, SIZE_T size )
+ {
+@@ -888,7 +932,18 @@ static struct shared_region *share_user_pages( HANDLE process, PEPROCESS object,
+ 
+     if (size < MIN_SHARED_SIZE) return NULL;
+     if (NtQueryVirtualMemory( process, user, MemoryBasicInformation, &info, sizeof(info), &len )) return NULL;
+-    if (info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || info.Protect != PAGE_READWRITE) return NULL;
++    if (info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE) return NULL;
++    if (info.Type == MEM_MAPPED)
++    {
++        /* not if the program has pages of its own */
++        if (info.AllocationProtect != PAGE_READWRITE || size > info.RegionSize) return NULL;
++        if (!(region = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*region) ))) return NULL;
++        region->ref     = 1;
++        region->process = object;
++        status = map_user_view( process, user, size, region );
++        goto done;
++    }
++    if (info.Type != MEM_PRIVATE) return NULL;
+     /* the information is about what follows the address */
+     if (user != info.AllocationBase && info.AllocationProtect == PAGE_READWRITE &&
+         NtQueryVirtualMemory( process, info.AllocationBase, MemoryBasicInformation, &info, sizeof(info), &len )) return NULL;
+@@ -930,6 +985,7 @@ static struct shared_region *share_user_pages( HANDLE process, PEPROCESS object,
+         }
+         NtClose( section );
+     }
++done:
+     TRACE( "process %p, %p-%p at %p, status %#lx\n", object, region->user, region->user + region->size,
+            region->kernel, status );
+     if (status)
+diff --git a/server/mapping.c b/server/mapping.c
+index efe4cda6..a06be963 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -2062,3 +2062,47 @@ DECL_HANDLER(get_mapping_filename)
+ 
+     release_object( process );
+ }
++
++/* open the section that a view of a program shows */
++DECL_HANDLER(open_view_mapping)
++{
++    const struct unicode_str name = { NULL, 0 };
++    struct process *process;
++    struct mapping *mapping;
++    struct memory_view *view;
++
++    if (!current->process->is_driver_host)
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return;
++    }
++    if (!(process = get_process_from_handle( req->process, PROCESS_VM_OPERATION ))) return;
++
++    if (!(view = find_mapped_addr( process, req->addr ))) goto done;
++    if (!view->fd || (view->flags & SEC_IMAGE))
++    {
++        set_error( STATUS_NOT_SUPPORTED );
++        goto done;
++    }
++    if (!(mapping = create_named_object( NULL, &mapping_ops, &name, 0, NULL ))) goto done;
++    list_init( &mapping->kernel_object );
++    memset( &mapping->image, 0, sizeof(mapping->image) );
++    mapping->size      = view->start + view->size;
++    mapping->flags     = view->flags;
++    mapping->fd        = (struct fd *)grab_object( view->fd );
++    mapping->committed = view->committed ? (struct ranges *)grab_object( view->committed ) : NULL;
++    mapping->shared    = NULL;
++    mapping->exp_name  = NULL;
++    mapping->exp_len   = 0;
++    mapping->ver_res   = NULL;
++    mapping->ver_len   = 0;
++
++    reply->mapping = alloc_handle( current->process, mapping, req->access, 0 );
++    reply->base    = view->base;
++    reply->size    = view->size;
++    reply->start   = view->start;
++    release_object( mapping );
++
++done:
++    release_object( process );
++}
+diff --git a/server/protocol.def b/server/protocol.def
+index 23610b3c..e5cbf1fb 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -2335,6 +2335,19 @@ struct driver_module
+ @END
+ 
+ 
++/* Open the section that a view of a program shows (only for driver hosts) */
++@REQ(open_view_mapping)
++    obj_handle_t process;       /* process handle */
++    unsigned int access;        /* wanted access rights */
++    client_ptr_t addr;          /* address inside mapped view (in process address space) */
++@REPLY
++    obj_handle_t mapping;       /* handle to a section */
++    client_ptr_t base;          /* view base address */
++    mem_size_t   size;          /* view size */
++    file_pos_t   start;         /* start offset in mapping */
++@END
++
++
+ struct thread_info
+ {
+     timeout_t       start_time;
+-- 
+2.43.0
+
