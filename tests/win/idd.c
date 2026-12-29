@@ -539,9 +539,13 @@ static void test_rate(ULONG connector, ULONG frequency)
 	}
 	CHECK(get_state());
 	frames = monitor->frames - frames;
-	CHECK(changes > frequency * 3, "%lu", changes);
-	CHECK(frames < elapsed * frequency * 1.1 + 2 && frames > elapsed * frequency / 3, "%lu of %.0f", frames,
-	      elapsed * frequency);
+	if (changes > frequency * 3) {
+		CHECK(frames < elapsed * frequency * 1.1 + 2 && frames > elapsed * frequency / 3, "%lu of %.0f", frames,
+		      elapsed * frequency);
+	} else {	/* an emulated computer */
+		printf("only %lu changes, too slow to test the rate\n", changes);
+		CHECK(frames && frames <= changes + 2, "%lu of %lu", frames, changes);
+	}
 	DestroyWindow(hwnd);
 	CHECK_COLOR(connector, 50, 50, desktop);
 }

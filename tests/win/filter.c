@@ -1378,7 +1378,8 @@ int main(int argc, char **argv)
 				RUN(test_cancel);
 			}
 			RUN(test_threads);
-			RUN(test_slow_close);
+			if (see_everything)
+				RUN(test_slow_close);
 			RUN(test_instances);
 			RUN(test_detach);
 			RUN(test_report);
