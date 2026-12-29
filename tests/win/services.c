@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
  * What the service manager remembers about services and does with it: actions after a failure, dependents, security,
- * privileges, and that `net` waits for them
+ * privileges, accounts, and that `net` waits for them
  *
  *   services64.exe
  *
  * The program is the service, too: `services64.exe service <file>` writes a line to the file each time it starts.
- * With `slow` as another argument it takes its time to start and to stop, with `broken` it doesn't start.
+ * With `slow` as another argument it takes its time to start and to stop, with `broken` it doesn't start, and with
+ * `account` it writes down who it is, and starts `services64.exe whoami <file>` in some ways, which does the same.
  */
 
 #include <stdio.h>
@@ -14,6 +15,9 @@
 #include <windows.h>
 #include <winsvc.h>
 #include <sddl.h>
+#include <shlobj.h>
+#include <userenv.h>
+#include <wtsapi32.h>
 
 #include "wintest.h"
 
@@ -58,6 +62,139 @@ static void add_line( const char *text )
     CloseHandle( file );
 }
 
+static void add_text( const WCHAR *name, const WCHAR *value )
+{
+    char line[1000];
+
+    snprintf( line, sizeof(line), "%ls=%ls\n", name, value );
+    add_line( line );
+}
+
+static void add_number( const WCHAR *name, DWORD value )
+{
+    WCHAR text[20];
+
+    swprintf( text, ARRAYSIZE(text), L"%lu", value );
+    add_text( name, text );
+}
+
+/* who is it that runs this? */
+static void write_identity( const WCHAR *kind )
+{
+    BYTE buffer[4096];
+    TOKEN_USER *user = (TOKEN_USER *)buffer;
+    TOKEN_GROUPS *groups = (TOKEN_GROUPS *)buffer;
+    TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)buffer;
+    WCHAR text[MAX_PATH], *str;
+    HANDLE token, station;
+    DWORD size, value, i;
+    BOOL ret;
+    HKEY key;
+
+    add_text( L"begin", kind );
+    size = ARRAYSIZE(text);
+    add_text( L"name", GetUserNameW( text, &size ) ? text : L"?" );
+    OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token );
+    GetTokenInformation( token, TokenUser, user, sizeof(buffer), &size );
+    ConvertSidToStringSidW( user->User.Sid, &str );
+    add_text( L"sid", str );
+    LocalFree( str );
+    GetTokenInformation( token, TokenIntegrityLevel, label, sizeof(buffer), &size );
+    ConvertSidToStringSidW( label->Label.Sid, &str );
+    add_text( L"label", str );
+    LocalFree( str );
+    GetTokenInformation( token, TokenSessionId, &value, sizeof(value), &size );
+    add_number( L"session", value );
+    GetTokenInformation( token, TokenElevationType, &value, sizeof(value), &size );
+    add_number( L"elevation", value );
+    GetTokenInformation( token, TokenGroups, groups, sizeof(buffer), &size );
+    for (i = 0; i < groups->GroupCount; i++)
+    {
+        ConvertSidToStringSidW( groups->Groups[i].Sid, &str );
+        if (!wcsncmp( str, L"S-1-5-6", 8 ) || !wcsncmp( str, L"S-1-5-80-", 9 )) add_text( L"group", str );
+        LocalFree( str );
+    }
+    CloseHandle( token );
+
+    if (ProcessIdToSessionId( GetCurrentProcessId(), &value )) add_number( L"process", value );
+    add_number( L"console", WTSGetActiveConsoleSessionId() );
+    station = GetProcessWindowStation();
+    if (GetUserObjectInformationW( station, UOI_NAME, text, sizeof(text), &size ))
+        add_text( L"station", !wcsicmp( text, L"WinSta0" ) ? L"user" : L"other" );
+
+    text[0] = 0;
+    GetEnvironmentVariableW( L"USERPROFILE", text, ARRAYSIZE(text) );
+    add_text( L"profile", text );
+    text[0] = 0;
+    SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA, NULL, 0, text );
+    add_text( L"local", text );
+    add_number( L"exists", GetFileAttributesW( text ) != INVALID_FILE_ATTRIBUTES );
+    text[0] = 0;
+    GetEnvironmentVariableW( L"SystemRoot", text, ARRAYSIZE(text) );
+    add_text( L"root", text );
+
+    /* its own part of the registry */
+    ret = !RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\LswTestAccount", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL );
+    ret = ret && !RegSetValueExW( key, kind, 0, REG_SZ, (BYTE *)kind, (wcslen( kind ) + 1) * sizeof(WCHAR) );
+    RegCloseKey( key );
+    add_number( L"registry", ret );
+    add_text( L"end", kind );
+}
+
+static void run_as( HANDLE token, const WCHAR *kind )
+{
+    WCHAR desktop[] = L"winsta0\\default", path[MAX_PATH], command[3 * MAX_PATH];
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    void *env = NULL;
+
+    si.lpDesktop = desktop;
+    GetModuleFileNameW( NULL, path, MAX_PATH );
+    swprintf( command, ARRAYSIZE(command), L"\"%ls\" whoami \"%ls\" %ls", path, log_path, kind );
+    if (!CreateEnvironmentBlock( &env, token, FALSE )) add_number( L"environment", GetLastError() );
+    if (CreateProcessAsUserW( token, NULL, command, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                              env, NULL, &si, &pi ))
+    {
+        WaitForSingleObject( pi.hProcess, 30000 );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+    }
+    else add_number( L"process", GetLastError() );
+    DestroyEnvironmentBlock( env );
+}
+
+/* what services do that show something to the user */
+static void start_programs( void )
+{
+    HANDLE token, copy;
+    DWORD session = WTSGetActiveConsoleSessionId();
+    WCHAR *name;
+    DWORD size;
+
+    if (WTSQueryUserToken( session, &token ))
+    {
+        run_as( token, L"user" );
+        CloseHandle( token );
+    }
+    else add_number( L"token", GetLastError() );
+    if (WTSQueryUserToken( 0, &token )) add_text( L"token", L"?" );
+    else add_number( L"token", GetLastError() );
+
+    OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &token );
+    if (DuplicateTokenEx( token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &copy ))
+    {
+        if (!SetTokenInformation( copy, TokenSessionId, &session, sizeof(session) )) add_number( L"set", GetLastError() );
+        run_as( copy, L"desktop" );
+        CloseHandle( copy );
+    }
+    CloseHandle( token );
+    if (WTSQuerySessionInformationW( NULL, session, WTSUserName, &name, &size ))
+    {
+        add_text( L"user", name );
+        WTSFreeMemory( name );
+    }
+}
+
 static void take_time( DWORD state )
 {
     int i;
@@ -85,6 +222,12 @@ static void WINAPI service_main( DWORD argc, WCHAR **argv )
     }
     if (!wcscmp( kind, L"slow" )) take_time( SERVICE_START_PENDING );
     set_state( SERVICE_RUNNING, 0 );
+    if (!wcscmp( kind, L"account" ))
+    {
+        write_identity( L"service" );
+        if (IsUserAnAdmin()) start_programs();
+        add_line( "done\n" );
+    }
     WaitForSingleObject( stop_event, INFINITE );
     if (!wcscmp( kind, L"slow" )) take_time( SERVICE_STOP_PENDING );
     set_state( SERVICE_STOPPED, 0 );
@@ -408,6 +551,167 @@ static void test_net( const WCHAR *path )
     CloseServiceHandle( broken );
 }
 
+/* what NAME has in the part of the log about KIND */
+static const char *get_entry( const char *log, const char *kind, const char *name )
+{
+    static char result[2][500];
+    static int index;
+    char line[100];
+    const char *p, *end;
+
+    index = !index;
+    result[index][0] = 0;
+    snprintf( line, sizeof(line), "begin=%s\n", kind );
+    if (!(p = strstr( log, line ))) return "no part";
+    snprintf( line, sizeof(line), "end=%s\n", kind );
+    if (!(end = strstr( p, line ))) return "no end";
+    snprintf( line, sizeof(line), "\n%s=", name );
+    if (!(p = strstr( p, line )) || p > end) return "nothing";
+    p += strlen( line );
+    snprintf( result[index], sizeof(result[index]), "%.*s", (int)strcspn( p, "\n" ), p );
+    return result[index];
+}
+
+static BOOL has_value( HKEY root, const WCHAR *path, const WCHAR *name )
+{
+    return !RegGetValueW( root, path, name, RRF_RT_REG_SZ, NULL, NULL, NULL );
+}
+
+static void test_account( const WCHAR *path, const WCHAR *account, DWORD type, const char *name, const char *sid, const char *profile )
+{
+    static const WCHAR key[] = L"Software\\LswTestAccount";
+    WCHAR command[2 * MAX_PATH + 50], windows[MAX_PATH], user[100];
+    char log[8192], expect[MAX_PATH], computer[100];
+    BOOL admin = !strcmp( sid, "S-1-5-18" );
+    SERVICE_SID_INFO info = { SERVICE_SID_TYPE_UNRESTRICTED };
+    SERVICE_STATUS state;
+    SC_HANDLE handle;
+    HANDLE file;
+    DWORD size;
+    int i;
+
+    swprintf( command, ARRAYSIZE(command), L"%ls account", path );
+    handle = CreateServiceW( manager, L"LswTestAccount", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS | type,
+                             SERVICE_DEMAND_START, SERVICE_ERROR_IGNORE, command, NULL, NULL, NULL, account, NULL );
+    CHECK( handle != NULL, "%ls: error %lu", account, GetLastError() );
+    if (!handle) return;
+    ChangeServiceConfig2W( handle, SERVICE_CONFIG_SERVICE_SID_INFO, &info );
+    DeleteFileW( log_path );
+    CHECK( StartServiceW( handle, 0, NULL ), "%ls: error %lu", account, GetLastError() );
+    for (i = 0; i < 600; i++)
+    {
+        size = 0;
+        file = CreateFileW( log_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            ReadFile( file, log, sizeof(log) - 1, &size, NULL );
+            CloseHandle( file );
+        }
+        log[size] = 0;
+        if (strstr( log, "done\n" )) break;
+        Sleep( 100 );
+    }
+    if (type) printf( "%s", log );
+    CHECK( i < 600, "%ls: not done: %s", account, log );
+
+    size = ARRAYSIZE(computer) - 1;
+    GetComputerNameA( computer, &size );
+    strcat( computer, "$" );
+    if (!name) name = computer;
+    CHECK( !strcmp( get_entry( log, "service", "name" ), name ), "%ls: %s", account, get_entry( log, "service", "name" ) );
+    CHECK( !strcmp( get_entry( log, "service", "sid" ), sid ), "%ls: %s", account, get_entry( log, "service", "sid" ) );
+    CHECK( !strcmp( get_entry( log, "service", "label" ), "S-1-16-16384" ), "%ls: %s", account, get_entry( log, "service", "label" ) );
+    CHECK( !strcmp( get_entry( log, "service", "elevation" ), "1" ), "%ls: %s", account, get_entry( log, "service", "elevation" ) );
+    /* services with windows are on the desktop of the user, as in Windows XP */
+    CHECK( !strcmp( get_entry( log, "service", "session" ), type ? "1" : "0" ), "%ls: %s", account, get_entry( log, "service", "session" ) );
+    CHECK( !strcmp( get_entry( log, "service", "process" ), type ? "1" : "0" ), "%ls: %s", account, get_entry( log, "service", "process" ) );
+    CHECK( !strcmp( get_entry( log, "service", "station" ), type ? "user" : "other" ), "%ls: %s", account, get_entry( log, "service", "station" ) );
+    CHECK( !strcmp( get_entry( log, "service", "console" ), "1" ), "%ls: %s", account, get_entry( log, "service", "console" ) );
+    CHECK( !strcmp( get_entry( log, "service", "registry" ), "1" ), "%ls: %s", account, get_entry( log, "service", "registry" ) );
+    CHECK( strstr( log, "group=S-1-5-80-" ) != NULL, "%ls: no group of the service", account );
+    if (!admin) CHECK( strstr( log, "group=S-1-5-6\n" ) != NULL, "%ls: no group of services", account );
+
+    GetWindowsDirectoryW( windows, ARRAYSIZE(windows) );
+    snprintf( expect, sizeof(expect), "%ls\\%s", windows, profile );
+    CHECK( !_stricmp( get_entry( log, "service", "profile" ), expect ), "%ls: %s", account, get_entry( log, "service", "profile" ) );
+    strcat( expect, "\\AppData\\Local" );
+    if (sizeof(void *) == 4)  /* its files are in the other directory */
+    {
+        char *p = strstr( expect, "system32" );
+        if (p && strstr( get_entry( log, "service", "local" ), "wow64" )) memcpy( p, "SysWOW64", 8 );
+    }
+    CHECK( !_stricmp( get_entry( log, "service", "local" ), expect ), "%ls: %s", account, get_entry( log, "service", "local" ) );
+    CHECK( !strcmp( get_entry( log, "service", "exists" ), "1" ), "%ls: %s", account, get_entry( log, "service", "exists" ) );
+    CHECK( !_stricmp( get_entry( log, "service", "root" ), "C:\\windows" ), "%ls: %s", account, get_entry( log, "service", "root" ) );
+
+    /* its settings are not those of the user */
+    swprintf( windows, ARRAYSIZE(windows), L"%hs\\%ls", sid, key );
+    CHECK( has_value( HKEY_USERS, windows, L"service" ), "%ls: no value", account );
+    swprintf( windows, ARRAYSIZE(windows), L".Default\\%ls", key );
+    if (admin) CHECK( has_value( HKEY_USERS, windows, L"service" ), "%ls: no value", account );
+    CHECK( !has_value( HKEY_CURRENT_USER, key, L"service" ), "%ls: the user has the value", account );
+
+    if (admin)
+    {
+        size = ARRAYSIZE(user);
+        GetUserNameW( user, &size );
+        snprintf( expect, sizeof(expect), "\nuser=%ls\n", user );
+        CHECK( strstr( log, expect ) != NULL, "%ls: no user", account );
+        CHECK( strstr( log, "\ntoken=1008\n" ) != NULL, "%ls: %s", account, log );
+        snprintf( expect, sizeof(expect), "%ls", user );
+        CHECK( !strcmp( get_entry( log, "user", "name" ), expect ), "%ls: %s", account, get_entry( log, "user", "name" ) );
+        CHECK( !strncmp( get_entry( log, "user", "sid" ), "S-1-5-21-", 9 ), "%ls: %s", account, get_entry( log, "user", "sid" ) );
+        CHECK( !strcmp( get_entry( log, "user", "session" ), "1" ), "%ls: %s", account, get_entry( log, "user", "session" ) );
+        CHECK( !strcmp( get_entry( log, "user", "station" ), "user" ), "%ls: %s", account, get_entry( log, "user", "station" ) );
+        CHECK( has_value( HKEY_CURRENT_USER, key, L"user" ), "%ls: no value", account );
+        CHECK( !strcmp( get_entry( log, "desktop", "name" ), name ), "%ls: %s", account, get_entry( log, "desktop", "name" ) );
+        CHECK( !strcmp( get_entry( log, "desktop", "sid" ), sid ), "%ls: %s", account, get_entry( log, "desktop", "sid" ) );
+        CHECK( !strcmp( get_entry( log, "desktop", "process" ), "1" ), "%ls: %s", account, get_entry( log, "desktop", "process" ) );
+        CHECK( !strcmp( get_entry( log, "desktop", "station" ), "user" ), "%ls: %s", account, get_entry( log, "desktop", "station" ) );
+        CHECK( !has_value( HKEY_CURRENT_USER, key, L"desktop" ), "%ls: the user has the value", account );
+    }
+
+    RegDeleteKeyW( HKEY_CURRENT_USER, key );
+    RegDeleteKeyW( HKEY_USERS, windows );
+    swprintf( windows, ARRAYSIZE(windows), L"%hs\\%ls", sid, key );
+    RegDeleteKeyW( HKEY_USERS, windows );
+    ControlService( handle, SERVICE_CONTROL_STOP, &state );
+    CHECK( wait_state( handle, SERVICE_STOPPED, 20000 ) == SERVICE_STOPPED, "%ls: not stopped", account );
+    CHECK( DeleteService( handle ), "%ls: error %lu", account, GetLastError() );
+    CloseServiceHandle( handle );
+}
+
+static void test_accounts( const WCHAR *path )
+{
+    WTS_SESSION_INFOW *sessions;
+    DWORD count, i, size, *state;
+    HANDLE token;
+    BOOL ret;
+
+    test_account( path, NULL, 0, "SYSTEM", "S-1-5-18", "system32\\config\\systemprofile" );
+    test_account( path, L"LocalSystem", SERVICE_INTERACTIVE_PROCESS, "SYSTEM", "S-1-5-18", "system32\\config\\systemprofile" );
+    test_account( path, L"NT AUTHORITY\\LocalService", 0, "LOCAL SERVICE", "S-1-5-19", "ServiceProfiles\\LocalService" );
+    test_account( path, L"NT AUTHORITY\\NetworkService", 0, NULL, "S-1-5-20", "ServiceProfiles\\NetworkService" );
+
+    ret = WTSEnumerateSessionsW( NULL, 0, 1, &sessions, &count );
+    CHECK( ret && count == 2, "%d %lu", ret, count );
+    for (i = 0; ret && i < count; i++)
+    {
+        CHECK( sessions[i].SessionId == i, "%lu", sessions[i].SessionId );
+        CHECK( sessions[i].State == (i ? WTSActive : WTSDisconnected), "%d", sessions[i].State );
+        CHECK( !wcscmp( sessions[i].pWinStationName, i ? L"Console" : L"Services" ), "%ls", sessions[i].pWinStationName );
+        ret = WTSQuerySessionInformationW( NULL, i, WTSConnectState, (WCHAR **)&state, &size );
+        CHECK( ret && *state == (i ? WTSActive : WTSDisconnected), "%d %lu", ret, *state );
+        WTSFreeMemory( state );
+    }
+    WTSFreeMemory( sessions );
+    ret = WTSQuerySessionInformationW( NULL, 7, WTSConnectState, (WCHAR **)&state, &size );
+    CHECK( !ret && GetLastError() == ERROR_FILE_NOT_FOUND, "%d, error %lu", ret, GetLastError() );
+    /* only for services */
+    ret = WTSQueryUserToken( 1, &token );
+    CHECK( !ret && GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "%d, error %lu", ret, GetLastError() );
+}
+
 static void test_failure( void )
 {
     WCHAR command[MAX_PATH + 100];
@@ -499,6 +803,13 @@ int main( void )
         return !StartServiceCtrlDispatcherW( table );
     }
 
+    if (argc >= 4 && !wcscmp( argv[1], L"whoami" ))
+    {
+        wcscpy( log_path, argv[2] );
+        write_identity( argv[3] );
+        return 0;
+    }
+
     GetTempPathW( MAX_PATH, log_path );
     wcscat( log_path, L"lsw-services.txt" );
     GetModuleFileNameW( NULL, path, MAX_PATH );
@@ -523,6 +834,7 @@ int main( void )
         RUN( test_security );
         test_dependents( command );
         test_net( command );
+        test_accounts( command );
         RUN( test_failure );
         CHECK( DeleteService( service ), "error %lu", GetLastError() );
         CloseServiceHandle( service );

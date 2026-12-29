@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 19:05:45 +0000
+Subject: [PATCH] services: Run services with their accounts.
+
+Services of other makers get the token, the profile and the environment of the account they are configured
+for, and run in session 0 unless they are interactive. Our own services still belong to the user.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ programs/services/services.c      | 283 ++++++++++++++++++++++++++----
+ programs/services/tests/service.c |   6 +-
+ 2 files changed, 250 insertions(+), 39 deletions(-)
+
+diff --git a/programs/services/services.c b/programs/services/services.c
+index 3ab1aa7c..9bfac1f1 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -1259,6 +1259,231 @@ static void service_set_starting(struct service_entry *service)
+     ResetEvent(service->status_changed_event);
+ }
+ 
++enum service_account
++{
++    ACCOUNT_USER,
++    ACCOUNT_SYSTEM,
++    ACCOUNT_LOCAL_SERVICE,
++    ACCOUNT_NETWORK_SERVICE,
++    ACCOUNT_COUNT
++};
++
++/* get the file from the command line of a service, in the same way as CreateProcessW() */
++static BOOL get_service_image(const WCHAR *command, WCHAR *image, DWORD size)
++{
++    WCHAR *name, *p, c;
++    BOOL ret = FALSE;
++
++    while (*command == ' ' || *command == '\t') command++;
++    if (!(name = wcsdup(*command == '"' ? command + 1 : command))) return FALSE;
++    if (*command == '"')
++    {
++        if ((p = wcschr(name, '"'))) *p = 0;
++        ret = SearchPathW(NULL, name, L".exe", size, image, NULL) - 1 < size - 1;
++    }
++    else for (p = name; !ret; p++)
++    {
++        if (*p && *p != ' ' && *p != '\t') continue;
++        c = *p;
++        *p = 0;
++        ret = SearchPathW(NULL, name, L".exe", size, image, NULL) - 1 < size - 1
++                && !(GetFileAttributesW(image) & FILE_ATTRIBUTE_DIRECTORY);
++        if (!(*p = c)) break;
++    }
++    free(name);
++    return ret;
++}
++
++static BOOL is_builtin_image(const WCHAR *path)
++{
++    char buffer[sizeof(IMAGE_DOS_HEADER) + 32];
++    HANDLE file;
++    DWORD size;
++
++    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, 0);
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    if (!ReadFile(file, buffer, sizeof(buffer), &size, NULL) || size != sizeof(buffer)) size = 0;
++    CloseHandle(file);
++    return size && (!memcmp(buffer + sizeof(IMAGE_DOS_HEADER), "Wine builtin DLL", 17)
++            || !memcmp(buffer + sizeof(IMAGE_DOS_HEADER), "Wine placeholder DLL", 21));
++}
++
++/* Is this one of our own services?  These do their work for the user, with the user's files and settings. */
++static BOOL is_builtin_service(const struct service_entry *service, const WCHAR *command)
++{
++    /* programs that run something else */
++    static const WCHAR *const hosts[] =
++    {
++        L"cmd.exe", L"cscript.exe", L"powershell.exe", L"regsvr32.exe", L"rundll32.exe", L"start.exe", L"wscript.exe"
++    };
++    WCHAR image[MAX_PATH], key[MAX_PATH], dll[MAX_PATH];
++    const WCHAR *name;
++    unsigned int i;
++    DWORD size;
++
++    if (!get_service_image(command, image, ARRAY_SIZE(image)) || !is_builtin_image(image)) return FALSE;
++    name = (name = wcsrchr(image, '\\')) ? name + 1 : image;
++    for (i = 0; i < ARRAY_SIZE(hosts); i++) if (!wcsicmp(name, hosts[i])) return FALSE;
++    if (wcsicmp(name, L"svchost.exe")) return TRUE;
++
++    swprintf(key, ARRAY_SIZE(key), L"System\\CurrentControlSet\\Services\\%s\\Parameters", service->name);
++    size = sizeof(dll);
++    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"ServiceDll", RRF_RT_REG_SZ, NULL, dll, &size)) return TRUE;
++    return !SearchPathW(NULL, dll, L".dll", ARRAY_SIZE(image), image, NULL) || is_builtin_image(image);
++}
++
++static enum service_account get_service_account(const struct service_entry *service, const WCHAR *command)
++{
++    static const struct
++    {
++        const WCHAR *name;
++        enum service_account account;
++    }
++    names[] =
++    {
++        { L"LocalSystem", ACCOUNT_SYSTEM },
++        { L".\\LocalSystem", ACCOUNT_SYSTEM },
++        { L"NT AUTHORITY\\SYSTEM", ACCOUNT_SYSTEM },
++        { L"NT AUTHORITY\\LocalSystem", ACCOUNT_SYSTEM },
++        { L"NT AUTHORITY\\LocalService", ACCOUNT_LOCAL_SERVICE },
++        { L"NT AUTHORITY\\LOCAL SERVICE", ACCOUNT_LOCAL_SERVICE },
++        { L"NT AUTHORITY\\NetworkService", ACCOUNT_NETWORK_SERVICE },
++        { L"NT AUTHORITY\\NETWORK SERVICE", ACCOUNT_NETWORK_SERVICE },
++    };
++    const WCHAR *account = service->config.lpServiceStartName;
++    unsigned int i;
++
++    if (is_builtin_service(service, command)) return ACCOUNT_USER;
++    if (!account || !*account) return ACCOUNT_SYSTEM;
++    for (i = 0; i < ARRAY_SIZE(names); i++) if (!wcsicmp(account, names[i].name)) return names[i].account;
++    /* accounts of single services have the rights of the network service */
++    if (!wcsnicmp(account, L"NT SERVICE\\", 11)) return ACCOUNT_NETWORK_SERVICE;
++    return ACCOUNT_USER;
++}
++
++/* this one isn't in the headers */
++BOOL WINAPI LogonUserExExW(const WCHAR *username, const WCHAR *domain, const WCHAR *password, DWORD type,
++                           DWORD provider, TOKEN_GROUPS *groups, HANDLE *token, PSID *logon_sid, void **profile,
++                           DWORD *profile_size, QUOTA_LIMITS *quota);
++
++static HANDLE create_service_token(const struct service_entry *service, enum service_account account)
++{
++    static const WCHAR *const names[] = { NULL, L"SYSTEM", L"LocalService", L"NetworkService" };
++    SID service_group = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { SECURITY_SERVICE_RID } };
++    char groups_buffer[offsetof(TOKEN_GROUPS, Groups[2])], sid_buffer[SECURITY_MAX_SID_SIZE];
++    TOKEN_GROUPS *groups = (TOKEN_GROUPS *)groups_buffer;
++    ULONG size = sizeof(sid_buffer);
++    WCHAR key[MAX_PATH];
++    UNICODE_STRING str;
++    DWORD type = SERVICE_SID_TYPE_NONE, len = sizeof(type);
++    HANDLE token = 0;
++
++    if (account == ACCOUNT_USER)
++    {
++        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token);
++        return token;
++    }
++
++    groups->GroupCount = 0;
++    if (account != ACCOUNT_SYSTEM)
++    {
++        groups->Groups[groups->GroupCount].Sid = &service_group;
++        groups->Groups[groups->GroupCount++].Attributes = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY;
++    }
++    swprintf(key, ARRAY_SIZE(key), L"System\\CurrentControlSet\\Services\\%s", service->name);
++    RegGetValueW(HKEY_LOCAL_MACHINE, key, L"ServiceSidType", RRF_RT_REG_DWORD, NULL, &type, &len);
++    if (type == SERVICE_SID_TYPE_UNRESTRICTED || type == SERVICE_SID_TYPE_RESTRICTED
++            || (service->config.lpServiceStartName && !wcsnicmp(service->config.lpServiceStartName, L"NT SERVICE\\", 11)))
++    {
++        RtlInitUnicodeString(&str, service->name);
++        if (!RtlCreateServiceSid(&str, sid_buffer, &size))
++        {
++            groups->Groups[groups->GroupCount].Sid = sid_buffer;
++            groups->Groups[groups->GroupCount++].Attributes = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_OWNER;
++        }
++    }
++    if (!LogonUserExExW(names[account], L"NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE,
++                        LOGON32_PROVIDER_DEFAULT, groups, &token, NULL, NULL, NULL, NULL))
++    {
++        WINE_ERR("no token for %s, error %lu\n", wine_dbgstr_w(service->name), GetLastError());
++        return 0;
++    }
++    return token;
++}
++
++static void create_path(const WCHAR *path)
++{
++    WCHAR buffer[MAX_PATH];
++    const WCHAR *p;
++
++    for (p = wcschr(path, '\\'); p; p = wcschr(p + 1, '\\'))
++    {
++        lstrcpynW(buffer, path, min(p - path + 1, ARRAY_SIZE(buffer)));
++        if (p != path + 2) CreateDirectoryW(buffer, NULL);
++    }
++    CreateDirectoryW(path, NULL);
++}
++
++/* services find their files in the profile of the account */
++static void create_profile_directories(void *env)
++{
++    static const WCHAR *const names[] = { L"USERPROFILE", L"APPDATA", L"LOCALAPPDATA" };
++    WCHAR buffer[MAX_PATH], path[MAX_PATH], system[MAX_PATH];
++    DWORD len = GetSystemDirectoryW(system, ARRAY_SIZE(system));
++    UNICODE_STRING name, value;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        RtlInitUnicodeString(&name, names[i]);
++        value.Buffer = buffer;
++        value.Length = 0;
++        value.MaximumLength = sizeof(buffer) - sizeof(WCHAR);
++        if (RtlQueryEnvironmentVariable_U(env, &name, &value)) continue;
++        buffer[value.Length / sizeof(WCHAR)] = 0;
++        create_path(buffer);
++        /* 32-bit services have another system directory */
++        if (wcsnicmp(buffer, system, len) || !GetSystemWow64DirectoryW(path, ARRAY_SIZE(path))) continue;
++        if (wcslen(path) + wcslen(buffer + len) >= ARRAY_SIZE(path)) continue;
++        wcscat(path, buffer + len);
++        create_path(path);
++    }
++}
++
++static void *get_service_environment(HANDLE token, enum service_account account)
++{
++    static const WCHAR *preserve[] =
++    {
++        L"WINEBOOTSTRAPMODE",
++        L"PROTON_DISABLE_HIDRAW",
++        L"PROTON_ENABLE_HIDRAW",
++        L"FEX_APP_DATA_LOCATION",
++        L"FEX_APP_CONFIG_LOCATION",
++        L"FEX_APP_CONFIG",
++    };
++    static void *environments[ACCOUNT_COUNT];
++    WCHAR buffer[1024];
++    void *env = NULL;
++    size_t i;
++
++    if (environments[account]) return environments[account];
++    if (!CreateEnvironmentBlock(&env, token, FALSE)) return NULL;
++    for (i = 0; i < ARRAY_SIZE(preserve); i++)
++    {
++        if (GetEnvironmentVariableW( preserve[i], buffer, ARRAY_SIZE(buffer) ))
++        {
++            UNICODE_STRING value, name;
++            RtlInitUnicodeString( &name, preserve[i] );
++            RtlInitUnicodeString( &value, buffer );
++            RtlSetEnvironmentVariable( (WCHAR **)&env, &name, &value );
++        }
++    }
++    if (account != ACCOUNT_USER) create_profile_directories(env);
++    if (InterlockedCompareExchangePointer(&environments[account], env, NULL)) DestroyEnvironmentBlock(env);
++    if (account == ACCOUNT_USER) environment = environments[account];
++    return environments[account];
++}
++
+ static DWORD service_start_process(struct service_entry *service_entry, struct process_entry **new_process,
+                                    BOOL *shared_process)
+ {
+@@ -1267,9 +1492,11 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
+     STARTUPINFOW si;
+     BOOL is_wow64 = FALSE;
+     WCHAR event_name[64];
++    DWORD err, session = WTSGetActiveConsoleSessionId();
++    enum service_account account;
+     HANDLE token;
+     WCHAR *path;
+-    DWORD err;
++    void *env;
+     BOOL r;
+ 
+     service_lock(service_entry);
+@@ -1375,42 +1602,21 @@ found:
+ 
+     ZeroMemory(&si, sizeof(STARTUPINFOW));
+     si.cb = sizeof(STARTUPINFOW);
+-    if (!(service_entry->config.dwServiceType & SERVICE_INTERACTIVE_PROCESS)
+-        && service_entry->config.lpDisplayName && wcscmp(service_entry->config.lpDisplayName, L"Arc Service"))
++    if (!(service_entry->config.dwServiceType & SERVICE_INTERACTIVE_PROCESS))
+     {
+-        si.lpDesktop = (WCHAR *)L"__wineservice_winstation\\Default";
+-    }
+-    else if (!(service_entry->config.dwServiceType & SERVICE_INTERACTIVE_PROCESS))
+-    {
+-        FIXME("HACK: Creating service %s on default desktop.\n", debugstr_w(service_entry->config.lpDisplayName));
++        if (!service_entry->config.lpDisplayName || wcscmp(service_entry->config.lpDisplayName, L"Arc Service"))
++            si.lpDesktop = (WCHAR *)L"__wineservice_winstation\\Default";
++        else
++            FIXME("HACK: Creating service %s on default desktop.\n", debugstr_w(service_entry->config.lpDisplayName));
+     }
+ 
+-    if (!environment && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token))
+-    {
+-        static const WCHAR *preserve[] =
+-        {
+-            L"WINEBOOTSTRAPMODE",
+-            L"PROTON_DISABLE_HIDRAW",
+-            L"PROTON_ENABLE_HIDRAW",
+-            L"FEX_APP_DATA_LOCATION",
+-            L"FEX_APP_CONFIG_LOCATION",
+-            L"FEX_APP_CONFIG",
+-        };
+-        WCHAR buffer[1024];
+-
+-        CreateEnvironmentBlock(&environment, token, FALSE);
+-        for (size_t i = 0; i < ARRAY_SIZE(preserve); i++)
+-        {
+-            if (GetEnvironmentVariableW( preserve[i], buffer, ARRAY_SIZE(buffer) ))
+-            {
+-                UNICODE_STRING value, name;
+-                RtlInitUnicodeString( &name, preserve[i] );
+-                RtlInitUnicodeString( &value, buffer );
+-                RtlSetEnvironmentVariable( (WCHAR **)&environment, &name, &value );
+-            }
+-        }
+-        CloseHandle(token);
+-    }
++    account = get_service_account(service_entry, path);
++    if (!(token = create_service_token(service_entry, account)) && account != ACCOUNT_USER)
++        token = create_service_token(service_entry, account = ACCOUNT_USER);
++    /* services with windows are on the desktop of the user */
++    if (account != ACCOUNT_USER && !si.lpDesktop)
++        SetTokenInformation(token, TokenSessionId, &session, sizeof(session));
++    env = get_service_environment(token, account);
+ 
+     service_set_starting(service_entry);
+ 
+@@ -1420,8 +1626,13 @@ found:
+     process->use_count++;
+     service_unlock(service_entry);
+ 
+-    r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_SUSPENDED,
+-                       environment, NULL, &si, &pi);
++    if (account == ACCOUNT_USER)
++        r = CreateProcessW(NULL, path, NULL, NULL, FALSE,
++                           CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_SUSPENDED, env, NULL, &si, &pi);
++    else
++        r = CreateProcessAsUserW(token, NULL, path, NULL, NULL, FALSE,
++                                 CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_SUSPENDED, env, NULL, &si, &pi);
++    if (token) CloseHandle(token);
+     free(path);
+     if (!r)
+     {
+diff --git a/programs/services/tests/service.c b/programs/services/tests/service.c
+index 21cbe137..1962056a 100644
+--- a/programs/services/tests/service.c
++++ b/programs/services/tests/service.c
+@@ -483,21 +483,21 @@ static void check_token_information(const char *username, HANDLE token)
+         {
+             DWORD *id = (DWORD *)buffer;
+ 
+-            service_todo_wine_ok(*id == 0, "Got unexpected id %#lx.\n", *id);
++            service_ok(*id == 0, "Got unexpected id %#lx.\n", *id);
+             break;
+         }
+         case TokenElevationType:
+         {
+             TOKEN_ELEVATION_TYPE *type = (TOKEN_ELEVATION_TYPE *)buffer;
+ 
+-            service_todo_wine_ok(*type == TokenElevationTypeDefault, "Got unexpected type %d.\n", *type);
++            service_ok(*type == TokenElevationTypeDefault, "Got unexpected type %d.\n", *type);
+             break;
+         }
+         case TokenIntegrityLevel:
+         {
+             TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)buffer;
+ 
+-            service_todo_wine_ok(EqualSid(label->Label.Sid, (PSID)&system_label), "Got unexpected label.\n");
++            service_ok(EqualSid(label->Label.Sid, (PSID)&system_label), "Got unexpected label.\n");
+             break;
+         }
+         case TokenUIAccess:
+-- 
+2.43.0
+

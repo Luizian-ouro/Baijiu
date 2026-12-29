@@ -130,6 +130,7 @@ drvinst_LIBS = -lsetupapi -lnewdev
 miniport_LIBS = -lsetupapi -lnewdev -liphlpapi -lws2_32 -lole32
 driver_LIBS = -lntdll -lpsapi -lsetupapi
 alpc_LIBS = -ladvapi32
+services_LIBS = -lwtsapi32 -luserenv -ladvapi32
 winrt_LIBS = -loleaut32
 container_LIBS = -ladvapi32
 api_LIBS = -ladvapi32 -lgdi32 -lusp10

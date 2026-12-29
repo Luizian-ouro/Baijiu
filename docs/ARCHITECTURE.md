@@ -249,6 +249,26 @@ search path. `CreateProcess()` reads it and starts what it points to.
 The settings of `ApplicationData` are in the registry
 (`HKCU\...\AppModel\SystemAppData\<family>\ApplicationData`), not in a file `settings.dat` as on Windows. A value's type is 0x5f5e100 plus that of the Windows Runtime.
 
+### Accounts of services (`programs/services`, `server/token.c`)
+
+Wine has one user, and runs all services as this one. Programs notice: a service that finds itself without
+the rights of `SYSTEM` starts itself again to get them, WireGuard refuses to work, and one that looks for its settings in
+the profile of the system finds those of the user. So:
+
+* `services.exe` creates a token for the account that a service is configured for (`LogonUserExExW()`), with the
+  groups that mark services, and with one of the service itself if it has a type for its SID, and starts the program with it. The services that
+  come with LSW keep the token of the user, whose files and settings many of them work with. A command
+  interpreter, a script host or `svchost.exe` with a foreign library counts as a foreign service.
+* These tokens belong to session 0, and the user is in session 1. Session 0 has its own `\BaseNamedObjects` and window station.
+  Interactive services get session 1. `WTSQueryUserToken()` gives `SYSTEM` the token of the user; with it, or
+  with its own token moved to session 1, a service starts programs on the desktop.
+* `HKEY_USERS\S-1-5-18`, `S-1-5-19` and `S-1-5-20` are links to `.Default`, and `HKEY_CURRENT_USER` of a service leads there. The
+  settings of Wine itself (`Software\Wine`) remain those of the user.
+* The profiles are where Windows has them, `system32\config\systemprofile` and
+  `ServiceProfiles`, and are created when a service first needs them.
+
+For Linux, all of them are the user who started LSW. The accounts are there for compatibility, not for protection.
+
 ### Hotkeys
 
 With X11, a program gets the keys that are typed into its windows. Hotkeys of Windows programs therefore only worked there, which is
