@@ -29,7 +29,10 @@ static const char hlsl[] =
 	"RWStructuredBuffer<uint> buf : register(u0);\n"
 	"cbuffer cb2 { static uint add[2] = { 3, 4 }; };\n"
 	"[numthreads(16, 1, 1)] void cs(uint3 id : SV_DispatchThreadID)\n"
-	"{ bool big = id.x > 20; buf[id.x] = id.x * id.x + add[0] + add[1] - big + (uint)-(id.x > 40); }\n";
+	/* the compiler must not walk through the operands of v 3^40 times */
+	"{ float v = id.x / 1e9; [unroll] for (uint i = 0; i < 40; i++) v = v * v + v;\n"
+	"  v = id.x > 20 ? v + 1 : v;\n"
+	"  bool big = v > 0.5; buf[id.x] = id.x * id.x + add[0] + add[1] - big + (uint)-(id.x > 40); }\n";
 
 static ID3D11Device *dev;
 static ID3D11DeviceContext *ctx;

@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 22:26:52 +0000
+Subject: [PATCH] vkd3d-shader: Visit shared operands once when simplifying
+ conditionals.
+
+Values that are used more than once were visited once for every path to them,
+so that the time doubled or tripled with every step of a calculation like
+"v = v * v + v". A vertex shader of Godot's compatibility renderer (through
+ANGLE) was not ready after seven minutes, and one of Microsoft's BC7 encoder
+not after 45 seconds. They take 3 to 5 and 10 seconds now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c | 110 ++++++++++++++++----
+ 1 file changed, 87 insertions(+), 23 deletions(-)
+
+diff --git a/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c b/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c
+index 8c911aa4..a0bfc2f5 100644
+--- a/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c
++++ b/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c
+@@ -10184,15 +10184,45 @@ static struct hlsl_ir_node *fold_unary_identities(struct hlsl_ctx *ctx,
+     return NULL;
+ }
+ 
+-/* Replaces all conditionals in an expression chain of the form (cond ? x : y)
+- * with x or y, assuming cond = cond_value. */
++struct evaluated_node_entry
++{
++    struct rb_entry entry;
++    const struct hlsl_ir_node *instr;
++    struct hlsl_ir_node *res;
++};
++
++struct evaluate_conditionals_state
++{
++    struct hlsl_block *block;
++    const struct hlsl_ir_node *cond;
++    bool cond_value;
++    const struct vkd3d_shader_location *loc;
++    /* Results for nodes with several uses. Without them the time would be
++     * exponential in the depth of the expression, as would be the number of
++     * new instructions. */
++    struct rb_tree evaluated;
++};
++
++static int evaluated_node_entry_compare(const void *key, const struct rb_entry *entry)
++{
++    const struct evaluated_node_entry *node = RB_ENTRY_VALUE(entry, const struct evaluated_node_entry, entry);
++
++    return vkd3d_ptr_compare(key, node->instr);
++}
++
++static void evaluated_node_entry_destroy(struct rb_entry *entry, void *context)
++{
++    vkd3d_free(RB_ENTRY_VALUE(entry, struct evaluated_node_entry, entry));
++}
++
+ static struct hlsl_ir_node *evaluate_conditionals_recurse(struct hlsl_ctx *ctx,
+-        struct hlsl_block *block, const struct hlsl_ir_node *cond, bool cond_value,
+-        struct hlsl_ir_node *instr, const struct vkd3d_shader_location *loc)
++        struct evaluate_conditionals_state *state, struct hlsl_ir_node *instr)
+ {
+     struct hlsl_ir_node *operands[HLSL_MAX_OPERANDS] = {0};
++    struct evaluated_node_entry *node;
++    struct hlsl_ir_node *res = NULL;
+     struct hlsl_ir_expr *expr;
+-    struct hlsl_ir_node *res;
++    struct rb_entry *entry;
+     bool progress = false;
+     unsigned int i;
+ 
+@@ -10200,31 +10230,65 @@ static struct hlsl_ir_node *evaluate_conditionals_recurse(struct hlsl_ctx *ctx,
+         return NULL;
+     expr = hlsl_ir_expr(instr);
+ 
+-    if (expr->op == HLSL_OP3_TERNARY && nodes_are_equivalent(ctx, cond, expr->operands[0].node))
++    if ((entry = rb_get(&state->evaluated, instr)))
++        return RB_ENTRY_VALUE(entry, struct evaluated_node_entry, entry)->res;
++
++    if (expr->op == HLSL_OP3_TERNARY && nodes_are_equivalent(ctx, state->cond, expr->operands[0].node))
+     {
+-        struct hlsl_ir_node *x = cond_value ? expr->operands[1].node : expr->operands[2].node;
++        struct hlsl_ir_node *x = state->cond_value ? expr->operands[1].node : expr->operands[2].node;
+ 
+-        res = evaluate_conditionals_recurse(ctx, block, cond, cond_value, x, loc);
+-        return res ? res : x;
++        if (!(res = evaluate_conditionals_recurse(ctx, state, x)))
++            res = x;
+     }
+-
+-    for (i = 0; i < HLSL_MAX_OPERANDS; ++i)
++    else
+     {
+-        if (!expr->operands[i].node)
+-            break;
++        for (i = 0; i < HLSL_MAX_OPERANDS; ++i)
++        {
++            if (!expr->operands[i].node)
++                break;
+ 
+-        operands[i] = evaluate_conditionals_recurse(ctx, block, cond, cond_value, expr->operands[i].node, loc);
++            operands[i] = evaluate_conditionals_recurse(ctx, state, expr->operands[i].node);
+ 
+-        if (operands[i])
+-            progress = true;
+-        else
+-            operands[i] = expr->operands[i].node;
++            if (operands[i])
++                progress = true;
++            else
++                operands[i] = expr->operands[i].node;
++        }
++
++        if (progress)
++            res = hlsl_block_add_expr(ctx, state->block, expr->op, operands, expr->node.data_type, state->loc);
+     }
+ 
+-    if (progress)
+-        return hlsl_block_add_expr(ctx, block, expr->op, operands, expr->node.data_type, loc);
++    if (list_head(&instr->uses) != list_tail(&instr->uses) && (node = hlsl_alloc(ctx, sizeof(*node))))
++    {
++        node->instr = instr;
++        node->res = res;
++        rb_put(&state->evaluated, instr, &node->entry);
++    }
+ 
+-    return NULL;
++    return res;
++}
++
++/* Replaces all conditionals in an expression chain of the form (cond ? x : y)
++ * with x or y, assuming cond = cond_value. */
++static struct hlsl_ir_node *evaluate_conditionals(struct hlsl_ctx *ctx,
++        struct hlsl_block *block, const struct hlsl_ir_node *cond, bool cond_value,
++        struct hlsl_ir_node *instr, const struct vkd3d_shader_location *loc)
++{
++    struct evaluate_conditionals_state state =
++    {
++        .block = block,
++        .cond = cond,
++        .cond_value = cond_value,
++        .loc = loc,
++    };
++    struct hlsl_ir_node *res;
++
++    rb_init(&state.evaluated, evaluated_node_entry_compare);
++    res = evaluate_conditionals_recurse(ctx, &state, instr);
++    rb_destroy(&state.evaluated, evaluated_node_entry_destroy, NULL);
++
++    return res;
+ }
+ 
+ static struct hlsl_ir_node *fold_conditional_identities(struct hlsl_ctx *ctx,
+@@ -10282,8 +10346,8 @@ static struct hlsl_ir_node *fold_conditional_identities(struct hlsl_ctx *ctx,
+     if (ec && ec->op == HLSL_OP1_LOGIC_NOT)
+         return hlsl_add_conditional(ctx, block, ec->operands[0].node, y, x);
+ 
+-    res_x = evaluate_conditionals_recurse(ctx, block, c, true, x, &instr->loc);
+-    res_y = evaluate_conditionals_recurse(ctx, block, c, false, y, &instr->loc);
++    res_x = evaluate_conditionals(ctx, block, c, true, x, &instr->loc);
++    res_y = evaluate_conditionals(ctx, block, c, false, y, &instr->loc);
+     if (res_x || res_y)
+         return hlsl_add_conditional(ctx, block, c, res_x ? res_x : x, res_y ? res_y : y);
+ 
+-- 
+2.43.0
+
