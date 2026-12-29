@@ -103,7 +103,7 @@ been run on the machine that LSW is developed on:
   Double Commander 1.1, BleachBit 4.6, WizTree 4.30, Joplin 3.1, Process Hacker 2.39, Cutter 2.3, Lite XL 2.1, Chromium 131, the Image Resizer of PowerToys 0.87 (.NET 9, WPF),
   System Informer 3.2, WinDirStat 2.2, Rufus 4.6 (its window only), AutoHotkey 2, ImHex 1.36, Flow Launcher 1.19,
   dnSpyEx 6.5, Obsidian 1.7, Mumble 1.5, SourceGit 8.43 (Avalonia), LocalSend 1.16 (Flutter), qView 6.1 (Qt),
-  QuickLook 3.7 (its own icons are empty boxes).
+  QuickLook 3.7 (its own icons are empty boxes), DBeaver 24.3 (Java, SWT; its main window).
 * For developers and servers: Bun 1.1 and Deno 2.1 (files, child processes, an HTTP server), uv 0.5, GitHub's `gh` 2.64,
   Hugo 0.140 (builds a site), yt-dlp 2024.12 (without a download), w64devkit 2.0 (compiles C++ with GCC, debugs it with GDB, `make`), Zig 0.13
   (compiles its own language, and C for 32-bit Windows), nginx 1.27 (with several requests at a time, new settings while it runs), Redis 7.4 (built with MSYS2; also saves in the background, which needs `fork()`),
@@ -112,8 +112,8 @@ been run on the machine that LSW is developed on:
   less and nano of Git for Windows, including typing, new window sizes and Ctrl+C.
 * Media and graphics: VLC, mpv, MPC-HC, MPC-BE 1.8, MKVToolNix 89, LosslessCut 3.64, fre:ac 1.1, HandBrakeCLI 1.8 (encodes H.264, HEVC and AV1) and HandBrake 1.9 (.NET 8), OBS Studio 31, Audacity, GIMP 2.10 (installed with its setup program), Krita 5.2,
   Inkscape 1.4, Blender 4.2, ImageGlass 9.1 (.NET 8), paint.net 5.1 (.NET 9; painting, filling and its windows work),
-  the synthesizer Surge XT 1.3 (made with JUCE, as many music programs are).
-* Games and emulators: GZDoom 4.13 (in the first map of Freedoom), Celeste 64 1.1 (.NET), Shattered Pixel Dungeon 2.5 (Java), the engine LÖVE 11.5 (32-bit and 64-bit, with shaders and sound), DOSBox Staging 0.82, Endless Sky 0.10, DDNet 18.8, Teeworlds 0.7, Warzone 2100 4.5, the editor of Godot 4.3, Luanti 5.10, OpenTTD 14.1, ScummVM 2.9, OpenMW 0.48 (launcher and editor), DuckStation,
+  the synthesizer Surge XT 1.3 (made with JUCE, as many music programs are), LMMS 1.2 (up to its first question).
+* Games and emulators: GZDoom 4.13 (in the first map of Freedoom), Celeste 64 1.1 (.NET), Shattered Pixel Dungeon 2.5 (Java), the engine LÖVE 11.5 (32-bit and 64-bit, with shaders and sound), DOSBox Staging 0.82, Cataclysm DDA 0.H (its menu), Endless Sky 0.10, DDNet 18.8, Teeworlds 0.7, Warzone 2100 4.5, the editor of Godot 4.3, Luanti 5.10, OpenTTD 14.1, ScummVM 2.9, OpenMW 0.48 (launcher and editor), DuckStation,
   Cemu 2.5, Dolphin 2412, PCSX2, PPSSPP (32-bit and 64-bit), RetroArch 1.19, xemu, Playnite, Heroic 2.15,
   Prism Launcher, the first page of Steam's setup program. OpenRCT2 gets as far as asking for the data of
   the game, OpenRA to the question whether it shall download them, osu! (lazer) to the first page of its
