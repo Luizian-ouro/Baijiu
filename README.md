@@ -93,6 +93,7 @@ lsw import work.tar.zst here            and back again
 lsw remove work                         when it is not needed any more
 lsw session start                       services and scheduled tasks stay up
 lsw config list                         get and set: lsw config set net.allow_l2 false
+lsw net status                          interfaces, routes, name servers, helpers
 lsw mounts                              the drives, from both sides
 lsw path --linux 'C:\windows'           the same file, named for the other side
 lsw doctor                              what works and what does not
@@ -105,6 +106,12 @@ program and gives back its exit status (`unix -p` turns `Z:\path` into `/path`),
 programs find the directories of Linux at the end of their `PATH`, as the `Z:` drive, unless
 `lsw config set interop.append_linux_path false` says otherwise. `LSWENV=name,other/p` passes
 variables of Linux on to Windows programs; with `/p` the value becomes a `Z:` path.
+
+The network can be narrowed down: `lsw config set net.allow_l2 false` keeps the drivers of the
+prefix from seeing the frames of the adapters, which are what protocol drivers, filters and
+packet filters work on. Registering one fails with "access denied", and `lsw-net` refuses to make
+or watch such an interface. Programs of the prefix keep their sockets, which is what Wine uses for
+them anyway.
 
 These variables turn things off when looking for the cause of a problem:
 

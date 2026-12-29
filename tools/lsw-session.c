@@ -122,6 +122,92 @@ static void note(const char *fmt, ...)
 
 /* ---- the environment of the prefix --------------------------------- */
 
+/* The value of @key in the [@section] of an INI file, or NULL. */
+static const char *config_file_value(const char *path, const char *section, const char *key)
+{
+	static char value[64];
+	char line[256], *text, *eq, *val;
+	int inside = 0;
+	FILE *f;
+
+	if (!path || !(f = fopen(path, "re")))
+		return NULL;
+	while (fgets(line, sizeof(line), f)) {
+		text = line;
+		while (*text == ' ' || *text == '\t')
+			text++;
+		text[strcspn(text, "\r\n")] = 0;
+		if (*text == '[') {
+			size_t len = strlen(text);
+
+			if (text[len - 1] == ']') {
+				text[len - 1] = 0;
+				inside = !strcmp(text + 1, section);
+			}
+			continue;
+		}
+		if (!inside || !(eq = strchr(text, '=')))
+			continue;
+		*eq = 0;
+		val = eq + 1;
+		while (eq > text && (eq[-1] == ' ' || eq[-1] == '\t'))
+			*--eq = 0;
+		if (strcmp(text, key))
+			continue;
+		snprintf(value, sizeof(value), "%s", val);
+		fclose(f);
+		text = value;
+		while (*text == ' ' || *text == '\t')
+			text++;
+		memmove(value, text, strlen(text) + 1);
+		for (text = value + strlen(value); text > value; text--)
+			if (text[-1] == ' ' || text[-1] == '\t')
+				text[-1] = 0;
+			else
+				break;
+		return value;
+	}
+	fclose(f);
+	return NULL;
+}
+
+static int setting_true(const char *value)
+{
+	return strcasecmp(value, "0") && strcasecmp(value, "false") &&
+	       strcasecmp(value, "no") && strcasecmp(value, "off");
+}
+
+/*
+ * net.allow_l2 of the prefix: the launcher exports LSW_NET_ALLOW_L2=0 when it
+ * is false, and a session that was started on its own reads the files itself,
+ * because wineserver and the hosts of the drivers inherit it from here.
+ */
+static void setup_layer2(void)
+{
+	const char *value = getenv("LSW_NET_ALLOW_L2");
+	char *own = aprintf("%s/lsw.conf", prefix), *user = NULL;
+	const char *config = getenv("XDG_CONFIG_HOME");
+
+	if (value) {
+		if (!setting_true(value))
+			setenv("LSW_NET_ALLOW_L2", "0", 1);
+		free(own);
+		return;
+	}
+	value = config_file_value(own, "net", "allow_l2");
+	if (!value) {
+		if (config && *config == '/')
+			user = aprintf("%s/lsw/config", config);
+		else if (getenv("HOME"))
+			user = aprintf("%s/.config/lsw/config", getenv("HOME"));
+		value = config_file_value(user, "net", "allow_l2");
+	}
+	if (value && !setting_true(value))
+		setenv("LSW_NET_ALLOW_L2", "0", 1);
+	free(own);
+	free(user);
+}
+
 static void setup_environment(void)
 {
 	const char *path = getenv("PATH");
@@ -134,6 +220,7 @@ static void setup_environment(void)
 	/* quiet unless asked otherwise, as the launcher does */
 	setenv("WINEDEBUG", "-all", 0);
 	env_prefix = aprintf("WINEPREFIX=%s", prefix);
+	setup_layer2();
 }
 
 static void make_dirs(const char *path, mode_t mode)

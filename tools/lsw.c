@@ -721,6 +721,13 @@ static void setup_environment(void)
 	setup_winepath();
 	setup_lswenv();
 	/*
+	 * A prefix that does not want its drivers to see the frames of the
+	 * adapters says so once, here: wineserver and everything that it starts
+	 * inherit it, and ndis.sys and fwpkclnt.sys ask (see net.allow_l2).
+	 */
+	if (!config_bool(config_prefix_value("net", "allow_l2", "true")))
+		setenv("LSW_NET_ALLOW_L2", "0", 1);
+	/*
 	 * The program starts in the directory of the shell, because Wine takes
 	 * the current directory of Linux and makes it the Z: path of it; a
 	 * program that names its own files by a relative path finds them there.
@@ -1658,6 +1665,161 @@ static int path_command(int argc, char **argv)
 	return OK;
 }
 
+/* ---- the network of the prefix -------------------------------------- */
+
+/* The lsw* interfaces, with what they have: "  lsw0 mtu 1500 inet 10.0.0.1/24". */
+static void net_interfaces(void)
+{
+	DIR *d = opendir("/sys/class/net");
+	struct dirent *entry;
+	int found = 0;
+
+	if (d) {
+		while ((entry = readdir(d))) {
+			char *mtu_path, *out, mtu[32] = "?";
+			FILE *f;
+
+			if (strncmp(entry->d_name, PREFIX, strlen(PREFIX)))
+				continue;
+			mtu_path = format("/sys/class/net/%s/mtu", entry->d_name);
+			if ((f = fopen(mtu_path, "re"))) {
+				if (fgets(mtu, sizeof(mtu), f))
+					mtu[strcspn(mtu, "\n")] = 0;
+				fclose(f);
+			}
+			free(mtu_path);
+			printf("  %s mtu %s", entry->d_name, mtu);
+			out = capture_tool((char *[]){ "ip", "-o", "addr", "show", "dev",
+						       entry->d_name, NULL }, NULL);
+			{
+				char *save = NULL, *token = strtok_r(out, " \t\n", &save);
+
+				while (token) {
+					if (!strcmp(token, "inet") || !strcmp(token, "inet6")) {
+						const char *kind = token;
+
+						token = strtok_r(NULL, " \t\n", &save);
+						if (!token)
+							break;
+						printf(" %s %s", kind, token);
+					}
+					token = strtok_r(NULL, " \t\n", &save);
+				}
+			}
+			free(out);
+			fputc('\n', f);
+			found = 1;
+		}
+		closedir(d);
+	}
+	if (!found)
+		printf("  (none)\n");
+}
+
+/* The routes that belong to lsw, and those that lsw-net left. */
+static void net_routes(void)
+{
+	char *out = capture_tool((char *[]){ "ip", "-o", "route", "show", NULL }, NULL);
+	char *save = NULL, *line = strtok_r(out, "\n", &save);
+	int found = 0;
+
+	while (line) {
+		if (strstr(line, "dev lsw") || strstr(line, "proto 76")) {
+			/* the name of the interface is not part of what a reader of this needs */
+			printf("  %s\n", line);
+			found = 1;
+		}
+		line = strtok_r(NULL, "\n", &save);
+	}
+	if (!found)
+		printf("  (none)\n");
+	free(out);
+}
+
+/* And the name servers that the resolver uses. */
+static void net_dns(void)
+{
+	char *out = capture_tool((char *[]){ "resolvectl", "dns", NULL }, NULL);
+	char *save = NULL, *line = strtok_r(out, "\n", &save);
+	int found = 0;
+
+	while (line) {
+		char *text = line;
+
+		while (*text == ' ' || *text == '\t')
+			text++;
+		if (*text) {
+			printf("  %s\n", text);
+			found = 1;
+		}
+		line = strtok_r(NULL, "\n", &save);
+	}
+	if (!found)
+		printf("  (none)\n");
+	free(out);
+}
+
+/* And the helpers that the drivers started. */
+static void net_helpers(void)
+{
+	DIR *d = opendir("/proc");
+	struct dirent *entry;
+	int found = 0;
+
+	if (d) {
+		while ((entry = readdir(d))) {
+			char *path, cmdline[4096];
+			int fd;
+			ssize_t size;
+
+			if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+				continue;
+			path = format("/proc/%s/cmdline", entry->d_name);
+			fd = open(path, O_RDONLY | O_CLOEXEC);
+			free(path);
+			if (fd < 0)
+				continue;
+			/* a file of /proc says its size is zero, so ask for a buffer */
+			size = read(fd, cmdline, sizeof(cmdline) - 1);
+			close(fd);
+			if (size > 0) {
+				ssize_t i;
+				int ours;
+
+				cmdline[size] = 0;
+				/* the arguments of the command line are separated by zero */
+				for (i = 0; i < size; i++)
+					if (!cmdline[i])
+						cmdline[i] = ' ';
+				ours = strstr(cmdline, "lsw-net") != NULL;
+				if (ours)
+					printf("  %s %s\n", entry->d_name, cmdline);
+				found += ours;
+			}
+		}
+		closedir(d);
+	}
+	if (!found)
+		printf("  (none)\n");
+}
+
+static int net_command(int argc, char **argv)
+{
+	if (argc != 1 || strcmp(argv[0], "status")) {
+		fprintf(stderr, "lsw: usage: lsw net status\n");
+		return USAGE_ERROR;
+	}
+	printf("interfaces:\n");
+	net_interfaces();
+	printf("routes:\n");
+	net_routes();
+	printf("dns:\n");
+	net_dns();
+	printf("helpers:\n");
+	net_helpers();
+	return OK;
+}
+
 static int session_command(int argc, char **argv)
 {
 	const char *what = argc ? argv[0] : NULL;
@@ -2180,6 +2342,7 @@ static void usage(FILE *out)
 		"  lsw import FILE NAME [--winver 7|8|10|11]\n"
 		"  lsw session start|stop|status|enable|disable [NAME]\n"
 		"                                   services and scheduled tasks stay up\n"
+		"  lsw net status                   the interfaces, routes, name servers and helpers\n"
 		"  lsw mounts                       the drives of the prefix, here and in Windows\n"
 		"  lsw path [--windows|--linux] PATH\n"
 		"                                   the same file, named for the other side\n"
@@ -2325,6 +2488,8 @@ int main(int argc, char **argv)
 		return argc > 2 ? USAGE_ERROR : mounts_command();
 	if (!strcmp(cmd, "path"))
 		return path_command(argc - 2, argv + 2);
+	if (!strcmp(cmd, "net"))
+		return net_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "config"))
 		return config_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "session"))

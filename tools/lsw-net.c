@@ -571,6 +571,18 @@ static int frames(int argc, char **argv)
 	return send_files(&fd, 1);
 }
 
+/*
+ * A prefix can be told that its drivers get no frames of the adapters: the
+ * launcher and the session pass LSW_NET_ALLOW_L2=0 on to wineserver, and the
+ * driver host inherits it (see net.allow_l2 in the configuration).
+ */
+static int layer2_allowed(void)
+{
+	const char *value = getenv("LSW_NET_ALLOW_L2");
+
+	return !value || strcmp(value, "0");
+}
+
 int main(int argc, char **argv)
 {
 	static const struct {
@@ -591,7 +603,13 @@ int main(int argc, char **argv)
 	unsigned int i;
 
 	for (i = 0; argc > 1 && i < sizeof(commands) / sizeof(commands[0]); i++)
-		if (!strcmp(argv[1], commands[i].name))
+		if (!strcmp(argv[1], commands[i].name)) {
+			if ((!strcmp(argv[1], "frames") || !strcmp(argv[1], "capture") ||
+			     !strcmp(argv[1], "divert")) && !layer2_allowed()) {
+				fprintf(stderr, "lsw-net: layer 2 is disabled for this prefix\n");
+				return EACCES;
+			}
 			return commands[i].func(argc - 2, argv + 2);
+		}
 	return usage();
 }
