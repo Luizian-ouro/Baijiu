@@ -532,6 +532,79 @@ static void test_remove(void)
 	}
 }
 
+/* does the driver that this handle belongs to still run? */
+static BOOL is_same_driver(HANDLE bus)
+{
+	struct pnp_state state;
+	DWORD n;
+
+	return DeviceIoControl(bus, IOCTL_WDF_PNP_STATE, NULL, 0, &state, sizeof(state), &n, NULL);
+}
+
+/* two devices that share a driver */
+static void test_several(void)
+{
+	SP_DEVINFO_DATA devices[2];
+	HDEVINFO sets[2];
+	HANDLE bus;
+	SC_HANDLE manager, service;
+	SERVICE_STATUS status;
+	BOOL reboot = 2;
+	FILE *f;
+	int i, n;
+
+	for (i = 0; i < 2; i++) {
+		create_device();
+		sets[i] = set;
+		devices[i] = device;
+	}
+	CHECK(UpdateDriverForPlugAndPlayDevicesA(NULL, hardware_id, infs[1], INSTALLFLAG_FORCE, &reboot));
+	CHECK(!reboot);
+	CHECK((n = wait_for(&bus_interface, paths, 4, 2)) == 2, "%d", n);
+	bus = open_path(paths[0], 0);
+	CHECK(bus != INVALID_HANDLE_VALUE);
+
+	/* it is needed, however often somebody tries */
+	manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+	service = OpenServiceA(manager, SERVICE, SERVICE_STOP | SERVICE_QUERY_STATUS);
+	CHECK(service != NULL);
+	for (i = 0; i < 3; i++) {
+		CHECK(!ControlService(service, SERVICE_CONTROL_STOP, &status) || status.dwCurrentState != SERVICE_STOPPED);
+		CHECK(QueryServiceStatus(service, &status) && status.dwCurrentState == SERVICE_RUNNING, "%lu",
+		      status.dwCurrentState);
+	}
+	CHECK((n = find(&bus_interface, paths, 4)) == 2, "%d", n);
+	CHECK(is_same_driver(bus));
+	CloseHandle(bus);
+
+	/* a new version for both of them */
+	f = fopen(SERVICE ".sys", "ab");
+	CHECK(f && fwrite("a new version...", 1, 16, f) == 16);
+	fclose(f);
+	CHECK(UpdateDriverForPlugAndPlayDevicesA(NULL, hardware_id, infs[2], INSTALLFLAG_FORCE, &reboot));
+	CHECK(!reboot);
+	CHECK((n = wait_for(&bus_interface, paths, 4, 2)) == 2, "%d", n);
+	CHECK(strstr(service_path(), "\\drvinst2.inf_"), "%s", service_path());
+	for (i = 0; i < 2; i++) {
+		set = sets[i];
+		device = devices[i];
+		CHECK(!strcmp(description(), "LSW test driver 2"), "%s", description());
+	}
+	CHECK(QueryServiceStatus(service, &status) && status.dwCurrentState == SERVICE_RUNNING);
+
+	/* one of them goes, the other one stays */
+	for (i = 0; i < 2; i++) {
+		CHECK(pDiUninstallDevice(NULL, sets[i], &devices[i], 0, &reboot));
+		CHECK((n = wait_for(&bus_interface, paths, 4, 1 - i)) == 1 - i, "%d", n);
+		SetupDiDestroyDeviceInfoList(sets[i]);
+	}
+	CloseServiceHandle(service);
+	CloseServiceHandle(manager);
+	remove_service();
+	for (i = 1; i < 3; i++)
+		CHECK(pDiUninstallDriverA(NULL, infs[i], 0, NULL));
+}
+
 static char output[65536];
 
 /* returns the exit code; what it wrote is in 'output' */
@@ -761,6 +834,7 @@ int main(int argc, char **argv)
 	RUN(test_state);
 	RUN(test_update);
 	RUN(test_remove);
+	RUN(test_several);
 	RUN(test_pnputil);
 	return finish("drvinst");
 }

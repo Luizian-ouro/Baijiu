@@ -65,6 +65,11 @@ ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/filter.c),$(wildcard $(WINEOBJ)
 CONSOLE += netfilter
 TARGETS += $(foreach a,32 64,$(O)/netfilter$(a).exe $(O)/testlwf$(a).sys)
 endif
+# adapters with drivers for NDIS 5 and before
+ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/miniport5.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += miniport
+TARGETS += $(foreach a,32 64,$(O)/miniport$(a).exe $(O)/testmini$(a).sys)
+endif
 # and how both of them get installed
 ifneq ($(and $(wildcard $(WINESRC)/dlls/netcfgx/bindings.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += netconfig
@@ -95,6 +100,7 @@ endif
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
+miniport_LIBS = -lsetupapi -lnewdev -liphlpapi -lws2_32 -lole32
 driver_LIBS = -lntdll -lpsapi -lsetupapi
 alpc_LIBS = -ladvapi32
 winrt_LIBS = -loleaut32
@@ -243,11 +249,12 @@ $(O)/netfilter32.exe $(O)/netfilter64.exe: testlwf.h testprot.h farend.h
 $(O)/netconfig32.exe $(O)/netconfig64.exe: testlwf.h testprot.h testnotify.h farend.h
 $(O)/testprot32.sys $(O)/testprot64.sys: testprot.h
 $(O)/testlwf32.sys $(O)/testlwf64.sys: testlwf.h
+$(O)/miniport32.exe $(O)/miniport64.exe $(O)/testmini32.sys $(O)/testmini64.sys: testmini.h
 NDISDRV_DEPS = wfpcompat/types.h $(O)/include/ndis.h $(O)/include/ntddndis.h
-$(O)/testprot32.sys $(O)/testlwf32.sys: $(O)/%32.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,i386)
+$(O)/testprot32.sys $(O)/testlwf32.sys $(O)/testmini32.sys: $(O)/%32.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,i386)
 	$(CC32) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WINELIB,ndis,i386) -lntoskrnl -lhal -lgcc
-$(O)/testprot64.sys $(O)/testlwf64.sys: $(O)/%64.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,x86_64)
+$(O)/testprot64.sys $(O)/testlwf64.sys $(O)/testmini64.sys: $(O)/%64.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,x86_64)
 	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,ndis,x86_64) -lntoskrnl -lhal -lgcc
 

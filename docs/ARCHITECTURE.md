@@ -481,12 +481,20 @@ cancel routine has. Programs with their `OVERLAPPED` structure on the stack depe
 
 ### Network drivers (`ndis.sys`)
 
-`ndis.sys` is the library that drivers for network adapters (NDIS 6 miniports) are written for. For each
+`ndis.sys` is the library that drivers for network adapters (miniports) are written for. For each
 adapter that a driver starts, it creates a TAP interface, or a TUN interface if the adapter
 carries IP packets without Ethernet headers. What Linux sends to the interface goes to the driver as if Windows'
 own network protocols had sent it, and what the driver receives goes to Linux. So there is one network, that of
 Linux, and all programs use it. The interface has a carrier while the driver says that the medium is
 connected, and Linux ignores its routes otherwise.
+
+Drivers for NDIS 4 and 5 are adapters of the new kind to everything else. `miniport5.c` registers them as such, with
+functions that translate: lists of frames to packets, received packets or pieces of frames to lists. It also does what NDIS
+did for these drivers and later versions leave to them. Calls into a driver come one at a time unless it says that it doesn't need
+that ("deserialized"), frames wait when it has no place for them, and it is asked every two seconds whether it hangs, and reset if so.
+
+A driver is the same for all of its adapters. A new version of it can only be loaded when all of them have let go of the old one,
+so `UpdateDriverForPlugAndPlayDevices` stops them all before it installs the first one.
 
 Some drivers want to know which multicast groups the computer has joined, because the program behind them asks (ZeroTier's
 does, to join them in its own network). Linux doesn't report changes of that list, but it announces them on the interface
@@ -730,7 +738,7 @@ where Linux and the driver allow it.
 `netio.sys` has the functions of `iphlpapi.dll` for drivers, too: interfaces, addresses, routes, and notifications
 about them. `WskSendEx` and `WskReceiveEx`, and the registrar that connects drivers with other network modules (NMR), are missing.
 
-What is missing: intermediate drivers, filter drivers and miniports for NDIS 5, addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
+What is missing: intermediate drivers and filter drivers for NDIS 5, addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
 network cards need interrupts and DMA, so their drivers don't work at all.
 
 ### Serial ports (`msports.dll`)

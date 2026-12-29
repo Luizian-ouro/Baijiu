@@ -131,7 +131,8 @@ Drivers can also bring file systems of their own. WinFsp and Dokan, on which SSH
 others are built, install with their own setup programs, and their drives, folders and network shares
 work in all Windows programs, `net use` included. Linux programs don't see them.
 
-Network drivers work without a network card of their own: virtual adapters of VPN clients, protocols that capture and send
+Network drivers work without a network card of their own: virtual adapters of VPN clients, also of those from the time of
+Windows XP, protocols that capture and send
 frames, as WinPcap does, and filters between an adapter and everything that uses it. They are installed as on Windows, from `.inf` files,
 by setup programs or with `lsw netcfg`.
 

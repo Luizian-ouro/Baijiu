@@ -13,8 +13,8 @@
  * It only changes interfaces that it has created itself, and only for those who have their file,
  * /dev/net/tun, which is given to it as file descriptor 3.
  *
- *	lsw-net create tap|tun
- *	lsw-net set [mtu N] [alias TEXT] [up|down]
+ *	lsw-net create tap|tun [index N]
+ *	lsw-net set [mtu N] [alias TEXT] [speed N] [up|down]
  *	lsw-net addr add|del ADDRESS/PREFIX
  *	lsw-net route add|del ADDRESS/PREFIX [via ADDRESS] [metric N]
  *	lsw-net bypass add|del ADDRESS
@@ -39,6 +39,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/ethtool.h>
 #include <linux/filter.h>
 #include <linux/if_addr.h>
 #include <linux/if_ether.h>
@@ -49,6 +50,7 @@
 #include <linux/neighbour.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <net/if_arp.h>
 #include <stdint.h>
@@ -223,8 +225,9 @@ static void ignore_routes_without_link(const char *name)
 static int create(int argc, char **argv)
 {
 	struct ifreq ifr = { 0 };
+	uint32_t index = 0;
 
-	if (argc != 1)
+	if (argc != 1 && (argc != 3 || strcmp(argv[1], "index") || !parse_number(argv[2], &index)))
 		return usage();
 	if (!strcmp(argv[0], "tap"))
 		ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
@@ -233,17 +236,43 @@ static int create(int argc, char **argv)
 	else
 		return usage();
 	strcpy(ifr.ifr_name, PREFIX "%d");
-	if (ioctl(TUN_FD, TUNSETIFF, &ifr))
-		return errno;
+	/* the number that it had the last time, if that is free */
+	if (index && ioctl(TUN_FD, TUNSETIFINDEX, &index))
+		index = 0;
+	if (ioctl(TUN_FD, TUNSETIFF, &ifr)) {
+		if (!index || errno != EBUSY)
+			return errno;
+		index = 0;
+		if (ioctl(TUN_FD, TUNSETIFINDEX, &index) || ioctl(TUN_FD, TUNSETIFF, &ifr))
+			return errno;
+	}
 	ignore_routes_without_link(ifr.ifr_name);
 	return 0;
+}
+
+/* in Mbit/s; only for programs that ask */
+static void set_speed(unsigned int index, uint32_t speed)
+{
+	struct ethtool_cmd cmd = { .cmd = ETHTOOL_GSET };
+	struct ifreq ifr = { .ifr_data = (void *)&cmd };
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+	if (fd == -1)
+		return;
+	if (if_indextoname(index, ifr.ifr_name) && !ioctl(fd, SIOCETHTOOL, &ifr)) {
+		cmd.cmd = ETHTOOL_SSET;
+		cmd.duplex = DUPLEX_FULL;
+		ethtool_cmd_speed_set(&cmd, speed);
+		ioctl(fd, SIOCETHTOOL, &ifr);
+	}
+	close(fd);
 }
 
 static int set(int argc, char **argv)
 {
 	unsigned int index = get_interface();
 	struct request req;
-	uint32_t mtu;
+	uint32_t mtu, speed;
 
 	init_request(&req, RTM_NEWLINK, 0, sizeof(req.link));
 	req.link.ifi_index = index;
@@ -255,6 +284,9 @@ static int set(int argc, char **argv)
 			req.link.ifi_change = IFF_UP;
 		} else if (!strcmp(argv[0], "mtu") && argc > 1 && parse_number(argv[1], &mtu)) {
 			add_attr(&req, IFLA_MTU, &mtu, sizeof(mtu));
+			argc--, argv++;
+		} else if (!strcmp(argv[0], "speed") && argc > 1 && parse_number(argv[1], &speed)) {
+			set_speed(index, speed);
 			argc--, argv++;
 		} else if (!strcmp(argv[0], "alias") && argc > 1 && strlen(argv[1]) < ALIAS_SIZE) {
 			add_attr(&req, IFLA_IFALIAS, argv[1], strlen(argv[1]));

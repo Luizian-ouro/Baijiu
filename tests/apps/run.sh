@@ -40,6 +40,8 @@ d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https:/
 2ccd1d40f84937cd71aa95993878fbeea3e3f24eddc29b9ee3d075c3d6fadd17 electron32.zip https://github.com/electron/electron/releases/download/v33.2.0/electron-v33.2.0-win32-ia32.zip
 50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a git.zip https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip
 36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebca8f62a5 tap.zip https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip
+b9c29ae25b5af80fda0f67b54411d74bac686e84e9ac17f7b266ed9aa20f0e65 openvpn2010.exe https://swupdate.openvpn.net/community/releases/openvpn-2.1.4-install.exe
+02e1013ee8d548edc3fbafab672977ea8c677cf1f0b57018652fcf2a2411cbfb tapwindows2013.exe https://swupdate.openvpn.net/community/releases/tap-windows-9.9.2_3.exe
 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
 772c0b1463d8d2212716f43f06f4594d880dea4f735165bd68e388fc41b81605 wireguard.zip https://download.wireguard.com/wireguard-nt/wireguard-nt-0.10.1.zip
 6e5d4359865277430d4ae88c73fb7e648a0ed8e81aea5002478179cfcb0bb0e1 com0com.zip https://downloads.sourceforge.net/project/com0com/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip
@@ -124,7 +126,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap vlan wintun wireguard com0com scream winbtrfs ext2fsd}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap openvpn vlan wintun wireguard com0com scream winbtrfs ext2fsd}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -319,6 +321,22 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		check "TAP driver removal" "1 device(s) were removed" ./devcon.exe remove 'root\tap0901'
 		check "interface is gone" "" sh -c '! ls -d /sys/class/net/lsw*'
 		cd "$work"
+		;;
+	openvpn)
+		# with old drivers, for NDIS 5: one from 2013, and OpenVPN of 2010, which brings its own, with a tunnel
+		cp "$apps/openvpn2010.exe" "$apps/tapwindows2013.exe" .
+		chmod +x openvpn2010.exe tapwindows2013.exe
+		modprobe tun 2>/dev/null
+		check "TAP driver of 2013, setup" "" "$work/tapwindows2013.exe" /S
+		for a in 64 32; do
+			check "TAP adapter $a-bit" ", 0 failures" "$top/build/win/tap$a.exe"
+		done
+		check "OpenVPN 2.1.4 setup" "" "$work/openvpn2010.exe" /S
+		for a in 64 32; do
+			check "TAP adapter of 2010 $a-bit" ", 0 failures" "$top/build/win/tap$a.exe"
+		done
+		check "OpenVPN tunnel" "openvpn: 0 failures" python3 "$top/tests/net/openvpn.py" "$top/build/tools/lsw" \
+			'C:\Program Files (x86)\OpenVPN\bin\openvpn.exe'
 		;;
 	vlan)
 		# the drivers of ZeroTier and SoftEther VPN, for networks over the internet that behave like a local one

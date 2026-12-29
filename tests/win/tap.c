@@ -23,6 +23,7 @@
 
 #define OWN		"10.213.9.2"
 #define PEER		"10.213.9.1"
+#define DHCP_SERVER	"10.213.9.254"
 #define SECOND		"10.213.10.2"
 #define BEHIND		"198.51.100.7"
 
@@ -45,6 +46,7 @@ struct neo_buffer {
 static HANDLE neo_event;
 static NET_IFINDEX if_index;
 static LONG arp_count, echo_count, stop;
+static HANDLE thread;
 
 static BOOL find_adapter(void)
 {
@@ -234,20 +236,74 @@ static BOOL wait_change(int which, MIB_NOTIFICATION_TYPE type)
 	return FALSE;
 }
 
+static BOOL open_tap(void)
+{
+	char path[128];
+
+	sprintf(path, "\\\\.\\Global\\%s.tap", guid_str);
+	tap = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+			  FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, NULL);
+	return tap != INVALID_HANDLE_VALUE;
+}
+
+static void start_network(void)
+{
+	stop = 0;
+	thread = CreateThread(NULL, 0, network_thread, NULL, 0, NULL);
+}
+
+static void stop_network(void)
+{
+	int i;
+
+	stop = 1;
+	for (i = 0; i < 50; i++) {
+		CancelIoEx(tap, NULL);
+		if (!WaitForSingleObject(thread, 100))
+			break;
+	}
+	CHECK(i < 50);
+	CloseHandle(thread);
+	CloseHandle(tap);
+}
+
 /* the driver answers DHCP requests itself */
+static void connect_tap(void)
+{
+	ULONG masq[4] = { inet_addr(OWN), inet_addr("255.255.255.0"), inet_addr(DHCP_SERVER), 3600 }, on = 1;
+	BYTE options[] = { 6, 4, 10, 213, 9, 1, 15, 11, 'l', 's', 'w', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e' };
+
+	CHECK(tap_ioctl(TAP_CONFIG_DHCP_MASQ, masq, sizeof(masq)));
+	CHECK(tap_ioctl(TAP_CONFIG_DHCP_OPTIONS, options, sizeof(options)));
+	CHECK(tap_ioctl(TAP_SET_MEDIA_STATUS, &on, sizeof(on)));
+	CHECK(get_address(OWN, 20000) == 24, "len %u", get_address(OWN, 0));
+}
+
+/* As a VPN program that connects again.  Old drivers refuse more than three DHCP requests until this happens. */
+static void test_reconnect(void)
+{
+	double end = seconds() + 10;
+
+	stop_network();
+	while (get_address(OWN, 0) && seconds() < end)
+		Sleep(20);
+	CHECK(!get_address(OWN, 0));
+	CHECK(open_tap());
+	start_network();
+	connect_tap();
+	for (end = seconds() + 5; echo(PEER, 1, 100, NULL) != 1 && seconds() < end;)
+		;
+	CHECK(echo(PEER, 1, 1000, NULL) == 1);
+}
+
 static void test_dhcp(void)
 {
-	ULONG masq[4] = { inet_addr(OWN), inet_addr("255.255.255.0"), inet_addr("10.213.9.254"), 3600 }, on = 1;
-	BYTE options[] = { 6, 4, 10, 213, 9, 1, 15, 11, 'l', 's', 'w', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e' };
 	IP_ADAPTER_ADDRESSES *list, *ptr;
 	ULONG size = 0x10000;
 	BYTE mac[6];
 
 	CHECK(tap_ioctl(TAP_GET_MAC, mac, sizeof(mac)));
-	CHECK(tap_ioctl(TAP_CONFIG_DHCP_MASQ, masq, sizeof(masq)));
-	CHECK(tap_ioctl(TAP_CONFIG_DHCP_OPTIONS, options, sizeof(options)));
-	CHECK(tap_ioctl(TAP_SET_MEDIA_STATUS, &on, sizeof(on)));
-	CHECK(get_address(OWN, 20000) == 24, "len %u", get_address(OWN, 0));
+	connect_tap();
 
 	list = malloc(size);
 	CHECK(!GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_GATEWAYS, NULL, list, &size));
@@ -263,7 +319,7 @@ static void test_dhcp(void)
 		CHECK(ptr->FirstDnsServerAddress && !ptr->FirstDnsServerAddress->Next &&
 		      ((SOCKADDR_IN *)ptr->FirstDnsServerAddress->Address.lpSockaddr)->sin_addr.s_addr == inet_addr(PEER));
 		CHECK(ptr->Dhcpv4Server.lpSockaddr &&
-		      ((SOCKADDR_IN *)ptr->Dhcpv4Server.lpSockaddr)->sin_addr.s_addr == masq[2]);
+		      ((SOCKADDR_IN *)ptr->Dhcpv4Server.lpSockaddr)->sin_addr.s_addr == inet_addr(DHCP_SERVER));
 	}
 	free(list);
 }
@@ -724,9 +780,7 @@ static void test_disconnect(void)
 
 int main(int argc, char **argv)
 {
-	char path[128];
 	WSADATA data;
-	HANDLE thread;
 	ULONG version[3];
 
 	if (argc > 1 && strcmp(argv[1], "keep")) {
@@ -742,17 +796,14 @@ int main(int argc, char **argv)
 		return 77;
 	}
 	if (strstr(component, "NeoAdapter")) {
-		strcpy(path, "\\\\.\\NEO_NEOADAPTER_VPN_DEVICE");
-		tap = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+		tap = CreateFileA("\\\\.\\NEO_NEOADAPTER_VPN_DEVICE", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
 				  OPEN_EXISTING, 0, NULL);
 		neo_event = OpenEventA(SYNCHRONIZE, FALSE, "Global\\NEO_EVENT_NEOADAPTER_VPN");
 		CHECK(neo_event != NULL);
 	} else {
-		sprintf(path, "\\\\.\\Global\\%s.tap", guid_str);
-		tap = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-				  FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, NULL);
+		open_tap();
 	}
-	CHECK(tap != INVALID_HANDLE_VALUE, "%s", path);
+	CHECK(tap != INVALID_HANDLE_VALUE, "%s", guid_str);
 	if (tap == INVALID_HANDLE_VALUE)
 		return finish("tap");
 	if (neo_event) {
@@ -764,7 +815,7 @@ int main(int argc, char **argv)
 	CHECK(!ConvertInterfaceGuidToLuid(&guid, &luid));
 	CHECK(!ConvertInterfaceLuidToIndex(&luid, &if_index));
 
-	thread = CreateThread(NULL, 0, network_thread, NULL, 0, NULL);
+	start_network();
 	if (has_dhcp) {
 		RUN(test_dhcp);
 	} else {
@@ -780,14 +831,15 @@ int main(int argc, char **argv)
 	RUN(test_route);
 	RUN(test_interface);
 	RUN(test_neighbour);
-	if (has_dhcp)
+	if (has_dhcp) {
 		RUN(test_release);
+		RUN(test_reconnect);
+	}
 	RUN(test_commands);
-	if (has_dhcp)
+	if (has_dhcp) {
+		RUN(test_reconnect);
 		RUN(test_disconnect);
-	stop = 1;
-	CancelIoEx(tap, NULL);
-	CloseHandle(tap);
-	WaitForSingleObject(thread, 5000);
+	}
+	stop_network();
 	return finish("tap");
 }
