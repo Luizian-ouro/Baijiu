@@ -80,7 +80,8 @@ static struct config config;
 
 static void CALLBACK logger(int level, DWORD64 time, const WCHAR *message)
 {
-	if (level)
+	/* the driver doesn't write all lines if there are many at once */
+	if (level && !wcsstr(message, L"swallowed by rate limiting"))
 		InterlockedIncrement(&errors);
 	printf("     wireguard: %s%ls\n", level == 2 ? "error: " : level ? "warning: " : "", message);
 	fflush(stdout);

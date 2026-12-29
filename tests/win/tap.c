@@ -20,6 +20,7 @@
 #define TAP_GET_MULTICAST	TAP_CODE(11)
 
 #define CLASS_KEY "System\\CurrentControlSet\\Control\\Class\\{4D36E972-E325-11CE-BFC1-08002BE10318}"
+#define NETWORK_KEY	"System\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}"
 
 #define OWN		"10.213.9.2"
 #define PEER		"10.213.9.1"
@@ -50,7 +51,7 @@ static HANDLE thread;
 
 static BOOL find_adapter(void)
 {
-	char name[64], id[128];
+	char name[64], id[128], path[200];
 	HKEY class, key;
 	DWORD i, size;
 	WCHAR str[64];
@@ -70,6 +71,9 @@ static BOOL find_adapter(void)
 			continue;
 		ret = !RegGetValueA(key, NULL, "NetCfgInstanceId", RRF_RT_REG_SZ, NULL, guid_str, &size);
 		RegCloseKey(key);
+		/* one that was removed has no connection any more */
+		sprintf(path, NETWORK_KEY "\\%s\\Connection", guid_str);
+		ret = ret && !RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key) && !RegCloseKey(key);
 	}
 	RegCloseKey(class);
 	if (!ret)
@@ -466,8 +470,27 @@ static void test_address(void)
 	CHECK(!get_address(SECOND, 0));
 }
 
+/* the number of gateways that programs see */
+static unsigned int count_gateways(void)
+{
+	ULONG size = 65536, ret;
+	IP_ADAPTER_ADDRESSES *table = malloc(size), *aa;
+	IP_ADAPTER_GATEWAY_ADDRESS *gateway;
+	unsigned int count = 0;
+
+	ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, NULL, table, &size);
+	CHECK(!ret, "%lu", ret);
+	for (aa = ret ? NULL : table; aa; aa = aa->Next)
+		if (aa->Luid.Value == luid.Value)
+			for (gateway = aa->FirstGatewayAddress; gateway; gateway = gateway->Next)
+				count++;
+	free(table);
+	return count;
+}
+
 static void test_route(void)
 {
+	unsigned int gateways = count_gateways();
 	MIB_IPFORWARD_ROW2 row, found;
 	MIB_IPFORWARDROW old = { 0 };
 	HANDLE handle = NULL;
@@ -494,6 +517,7 @@ static void test_route(void)
 	CHECK(found.InterfaceIndex == if_index && found.NextHop.Ipv4.sin_addr.s_addr == inet_addr(PEER));
 	ret = CreateIpForwardEntry2(&row);
 	CHECK(ret == ERROR_OBJECT_ALREADY_EXISTS, "%lu", ret);
+	CHECK(count_gateways() == gateways);	/* only those of default routes count */
 	CHECK(echo(BEHIND, 10, 1000, own) == 10);
 	CHECK(!strcmp(own, OWN), "%s", own);
 	ret = DeleteIpForwardEntry2(&row);
@@ -590,6 +614,7 @@ static void test_interface(void)
 static void test_neighbour(void)
 {
 	MIB_IPNET_ROW2 row = { 0 };
+	MIB_IPNETROW old = { 0 };
 	DWORD ret;
 
 	set_address(&row.Address, "10.213.9.99");
@@ -603,6 +628,30 @@ static void test_neighbour(void)
 	CHECK(!ret && row.PhysicalAddress[5] == 0x99, "%lu", ret);
 	ret = DeleteIpNetEntry2(&row);
 	CHECK(!ret, "%lu", ret);
+
+	/* the functions of old */
+	old.dwIndex = if_index;
+	old.dwAddr = inet_addr("10.213.9.98");
+	old.dwPhysAddrLen = 6;
+	old.dwType = MIB_IPNET_TYPE_DYNAMIC;
+	memcpy(old.bPhysAddr, "\2\0\0\0\0\x98", 6);
+	ret = CreateIpNetEntry(&old);
+	CHECK(!ret, "%lu", ret);
+	set_address(&row.Address, "10.213.9.98");
+	ret = GetIpNetEntry2(&row);
+	CHECK(!ret && row.PhysicalAddress[5] == 0x98, "%lu", ret);
+	old.bPhysAddr[5] = 0x97;
+	ret = SetIpNetEntry(&old);
+	CHECK(!ret, "%lu", ret);
+	ret = GetIpNetEntry2(&row);
+	CHECK(!ret && row.PhysicalAddress[5] == 0x97, "%lu", ret);
+	ret = DeleteIpNetEntry(&old);
+	CHECK(!ret, "%lu", ret);
+	ret = FlushIpNetTable(if_index);
+	CHECK(!ret, "%lu", ret);
+	ret = FlushIpNetTable(0);
+	CHECK(ret == ERROR_INVALID_PARAMETER, "%lu", ret);
+	CHECK(echo(PEER, 1, 100, NULL) == 1);
 }
 
 static void test_release(void)
@@ -671,6 +720,25 @@ static BOOL has_dns_server(const char *addr)
 	return *addr ? !strcmp(value, addr) : !value[0];
 }
 
+/* run a VBScript that needs the index of the adapter */
+static void run_script(const char *script, ULONG if_index, char *out, size_t size)
+{
+	char path[MAX_PATH], text[4096], cmd[MAX_PATH + 40];
+	DWORD len, ret;
+	HANDLE file;
+
+	GetTempPathA(sizeof(path), path);
+	strcat(path, "lswtap.vbs");
+	len = snprintf(text, sizeof(text), script, if_index);
+	file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0);
+	CHECK(WriteFile(file, text, len, &len, NULL));
+	CloseHandle(file);
+	snprintf(cmd, sizeof(cmd), "cscript //nologo \"%s\"", path);
+	ret = command(out, size, "%s", cmd);
+	CHECK(!ret, "%lu %s", ret, out);
+	DeleteFileA(path);
+}
+
 /* the commands that VPN programs and their scripts use */
 static void test_commands(void)
 {
@@ -702,6 +770,28 @@ static void test_commands(void)
 	CHECK(has_dns_server("10.213.7.1,10.213.7.2"));
 	RUN_OK("netsh interface ip delete dns \"%s\" all", name);
 	CHECK(has_dns_server(""));
+
+	/* the methods of WMI that scripts and OpenVPN's service use */
+	RUN_OK("wmic nicconfig where InterfaceIndex=%lu call SetDNSDomain \"lsw.test\"", if_index);
+	CHECK(strstr(out, "ReturnValue = 0;") != NULL, "%s", out);
+	run_script("Set config = GetObject(\"winmgmts:root\\cimv2\").Get(\"Win32_NetworkAdapterConfiguration.Index=%lu\")\r\n"
+		"WScript.Echo config.DNSDomain\r\n"
+		"WScript.Echo config.EnableStatic(Array(\"10.213.7.5\", \"10.213.8.5\"), Array(\"255.255.255.0\", \"255.255.255.240\"))\r\n"
+		"WScript.Echo config.SetDNSServerSearchOrder(Array(\"10.213.7.2\", \"10.213.7.1\"))\r\n"
+		"WScript.Echo config.SetIPConnectionMetric(9)\r\n"
+		"WScript.Echo config.EnableStatic(Array(\"10.213.7\"), Array(\"255.255.255.0\"))\r\n"
+		"WScript.Echo config.EnableStatic(Array(\"10.213.7.5\"), Array(\"\"))\r\n", if_index, out, sizeof(out));
+	CHECK(!strcmp(out, "lsw.test\r\n0\r\n0\r\n0\r\n70\r\n66\r\n"), "%s", out);
+	CHECK(get_address("10.213.7.5", 0) == 24 && get_address("10.213.8.5", 0) == 28);
+	CHECK(has_dns_server("10.213.7.2,10.213.7.1"));
+	run_script("Set config = GetObject(\"winmgmts:root\\cimv2\").Get(\"Win32_NetworkAdapterConfiguration.Index=%lu\")\r\n"
+		"WScript.Echo Join(config.IPAddress, \",\") & \" \" & Join(config.DNSServerSearchOrder, \",\") & \" \" & config.IPConnectionMetric & \" \" & config.DHCPEnabled\r\n"
+		"WScript.Echo config.SetDNSServerSearchOrder()\r\n"
+		"WScript.Echo config.SetDNSDomain(\"\")\r\n"
+		"WScript.Echo config.EnableStatic(Array(\"10.213.7.5\"), Array(\"255.255.255.0\"))\r\n", if_index, out, sizeof(out));
+	CHECK(strstr(out, "10.213.7.5") && strstr(out, "10.213.8.5") && strstr(out, " 10.213.7.2,10.213.7.1 9 "), "%s", out);
+	CHECK(strstr(out, "False\r\n0\r\n0\r\n0\r\n") != NULL, "%s", out);
+	CHECK(has_dns_server("") && !get_address("10.213.8.5", 0) && get_address("10.213.7.5", 0));
 
 	RUN_OK("netsh interface ipv4 set subinterface \"%s\" mtu=1380 store=active", name);
 	RUN_OK("netsh interface ipv4 set interface \"%s\" metric=7", name);
@@ -778,6 +868,33 @@ static void test_disconnect(void)
 	CHECK(echo(PEER, 1, 100, NULL) == 1);
 }
 
+/* an adapter that is disabled still has a name */
+static void test_disable(void)
+{
+	static char out[16384];
+	char name[256], *line;
+	WCHAR alias[256];
+
+	CHECK(!ConvertInterfaceLuidToAlias(&luid, alias, 256));
+	WideCharToMultiByte(CP_ACP, 0, alias, -1, name, sizeof(name), NULL, NULL);
+	RUN_OK("netsh interface set interface name=\"%s\" admin=disabled", name);
+	CHECK(ConvertInterfaceLuidToAlias(&luid, alias, 256) != 0 || !get_address(OWN, 0));
+	RUN_OK("netsh interface set interface name=\"%s\" newname=\"LSW test\"", name);
+	RUN_OK("netsh interface show interface");
+	line = strstr(out, "Disabled       Disconnected   Dedicated        LSW test\r\n");
+	CHECK(line != NULL, "%s", out);
+	RUN_OK("netsh interface show interface \"LSW test\"");
+	CHECK(strstr(out, "Administrative state: Disabled") != NULL, "%s", out);
+	RUN_OK("netsh interface set interface name=\"LSW test\" newname=\"%s\"", name);
+	RUN_OK("netsh interface set interface name=\"%s\" admin=enabled", name);
+	RUN_OK("netsh interface show interface \"%s\"", name);
+	CHECK(strstr(out, "Administrative state: Enabled") != NULL, "%s", out);
+	CHECK(!ConvertInterfaceLuidToAlias(&luid, alias, 256));
+	open_tap();
+	CHECK(tap != INVALID_HANDLE_VALUE);
+	CloseHandle(tap);
+}
+
 int main(int argc, char **argv)
 {
 	WSADATA data;
@@ -841,5 +958,8 @@ int main(int argc, char **argv)
 		RUN(test_disconnect);
 	}
 	stop_network();
+	if (!neo_event) {
+		RUN(test_disable);
+	}
 	return finish("tap");
 }
