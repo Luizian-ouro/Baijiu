@@ -105,6 +105,12 @@ The pipes still exist. A thread uses them until it has its channel and for reque
 and their end is how the server learns that a thread is gone. `LSW_PIPES=1` in the environment of
 `wineserver` turns the channels off, for comparison.
 
+If the server itself is gone, because it crashed or was killed, no program can go on without it. A thread
+notices that with its next request, but those that wait for an object don't make any. So each thread that
+gets a channel binds its process to it (`LSW_IOC_BIND`), and the module ends all bound processes when the
+last file descriptor of the server is closed. Without the module, the first thread that notices ends the
+whole process; a process whose threads all wait in `ntsync` stays until somebody ends it.
+
 ## Raw system calls (`kernel/lsw_syscall.c`)
 
 Some programs, copy protection above all, contain `syscall` instructions with NT
@@ -314,7 +320,10 @@ follows Windows closely where devices are concerned:
 * a driver can say later on that its device has failed, and it is removed,
 * a driver hears at once that a device is gone, and programs do, but it is only asked to forget the
   device (`IRP_MN_REMOVE_DEVICE`) when no program has it open any more, and nobody can open it until
-  then.
+  then,
+* the drivers of a device without a bus that is disabled or uninstalled are asked first, and don't get
+  a surprise removal if nobody uses it. If a program has it open, it goes all the same, and the
+  handles become invalid. Windows would want a restart of the computer.
 
 ### Drivers for UMDF 2 (`wudfrd.sys`, `wudfx02000.dll`)
 
@@ -342,11 +351,28 @@ below them. `mshidkmdf.sys` doesn't change the requests. UMDF drivers get no int
 
 The filters come from the `.HW` section of the `.inf` file or from its `AddFilter` directives; `setupapi` makes them properties of the device.
 
+### Indirect display drivers (`iddcx.dll`, `indirectkmd.sys`)
+
+A driver for a virtual or USB display is a UMDF driver with the class extension IddCx. It says which monitors there are, and gets the picture of
+each through a swap chain. `wudfx02000.dll` binds `iddcx.dll` when a driver asks for it. `indirectkmd.sys` is only there because the `.inf` files
+name it as a filter.
+
+- `iddcx.dll` lists the monitors in a volatile registry key, and makes a section with room for a frame for each.
+- `win32u` adds them to the right of the monitors of the display driver, which never gets to see them. Nobody else can show windows there, so every
+  program copies the contents of such windows to a section, and draws their frames itself. Direct3D, Vulkan and OpenGL go through the window surface.
+- `explorer.exe`, the owner of the desktop, has a thread for each of these monitors. It puts the windows together at the refresh rate, if something
+  has changed, and moves windows back when their monitor goes away.
+- `iddcx.dll` gives the frame to the driver, as a Direct3D 11 texture or in memory.
+
+The documentation has the functions of IddCx, but not their places in its table. Most were found by running drivers; the code says which weren't.
+
 Limits of UMDF:
 - Drivers share a process, whatever `UmdfHostProcessSharing` says. If one crashes, the others of the same architecture go with it.
 - A 64-bit prefix takes 64-bit drivers only, as Windows does. Programs can be of either kind.
 - `UmdfKernelModeClientPolicy` isn't enforced, and activity IDs aren't kept.
-- There are no companions (UMDF 2.23 and later) and no class extensions; a driver that needs one is refused, and its device has problem code 31.
+- There are no companions (UMDF 2.23 and later), and IddCx is the only class extension; a driver that needs another one is refused, and its device
+  has problem code 31.
+- Indirect displays have no cursor and no wallpaper, and aren't used on a virtual desktop.
 
 ### The stack of a device
 
@@ -485,6 +511,15 @@ points without contents, with the data in a stream. `ntfs.c` hides both, and `wo
 decompression. The first change to such a file writes its contents back as a normal file; if that
 fails, for example because the disk is full, the file stays as it was.
 
+A block that the disk doesn't take stays in the cache and is tried again, the program gets the error,
+and the volume keeps its mark ("dirty") on the disk. Before a change the mark is written, and it is
+cleaned when everything has been stored for a while. A thread's next request to a volume waits until the
+files that it has closed are really closed, because file systems know the owners of their locks by thread.
+
+`chkdsk.exe` only shows what `Chkdsk()` in `fmifs.dll` tells it. That works on the volume itself, without
+the file system: it is locked first if anything is to be corrected, and mounted again afterwards. Whether
+a drive belongs to a driver is asked with `FSCTL_ALLOW_EXTENDED_DASD_IO`, which only their file systems know.
+
 Disks without a known file system can be opened as a whole, which is how `fmifs.dll` formats them. It
 locks the volume, writes the new file system, the first sector last, and dismounts the old one. Before
 that it makes sure that a driver of the prefix is behind the drive. The other drives are directories
@@ -496,6 +531,15 @@ What differs from Windows, for all file systems:
 * Programs notice changes to a mapped file that another computer makes only when the driver purges the
   cache.
 * Shares can only come from the 64-bit or the 32-bit drivers, not from both at the same time.
+
+#### Disks of Linux (`mountmgr.sys`)
+
+`sysfs.c` collects what sysfs and the database of udev have, which every user may read, and `harddisk.c`
+answers requests from that. The disks themselves are never opened, so a mistake there can't damage one. A
+drive is found on its disk by the device number of its directory; device mapper and Btrfs have numbers of
+their own, so for those the slaves in sysfs and the source in `mountinfo` are followed. `ntdll` sends
+`\\.\C:` to `mountmgr.sys` even if the user could open the block device, except for CD-ROMs, floppies and
+loop devices.
 
 ### Registry callbacks (`CmRegisterCallbackEx()`)
 

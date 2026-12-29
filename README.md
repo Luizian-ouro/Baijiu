@@ -259,4 +259,5 @@ access to a process protects it from other Windows programs only, not from Linux
 The kernel module is GPL-2.0. The launcher, scripts, tests and Wine patches are
 LGPL-2.1-or-later, like Wine. DXVK is under the zlib license, vkd3d-proton under
 LGPL-2.1, Microsoft's driver framework under the MIT license (`kmdf/LICENSE.MIT`), and the fonts, which are the
-Liberation fonts under the names that Windows uses, under the SIL Open Font License.
+Liberation fonts under the names that Windows uses, under the SIL Open Font License, and the icons of the
+Uno Platform under the Apache License 2.0.
