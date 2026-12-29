@@ -164,10 +164,10 @@ These don't work:
 * SyncTrayzor 1.1: Wine's Mono fails to read its settings.
 * PowerToys as a whole: its main program ends right after it has started, FancyZones crashes.
 
-3D programs, without the module and with the software renderer: the examples of Dear ImGui for Direct3D 9
-and 11 (32-bit), a project in Godot 4.5.1 with its Direct3D 12 renderer, which presents through DirectComposition
-(32-bit and 64-bit), and Daggerfall Unity (Unity 2019.4, Direct3D 11, 64-bit) up to its setup menu, because
-the data of the game was not there.
+3D programs, without the module and with the software renderer: SuperTuxKart 1.4 with its Direct3D 9 renderer
+(races that the computer drives), the examples of Dear ImGui for Direct3D 9 and 11 (32-bit), a project in
+Godot 4.5.1 with its Direct3D 12 renderer, which presents through DirectComposition (32-bit and 64-bit), and
+Daggerfall Unity (Unity 2019.4, Direct3D 11, 64-bit) up to its setup menu, because the data of the game was not there.
 
 ViGEmBus, the driver behind most programs that emulate a game controller, installs with its
 own setup program. Its Xbox 360 controllers reach programs through XInput and DirectInput, its

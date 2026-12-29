@@ -8,6 +8,11 @@ $ ./tool.exe --help | grep output
 $ ./library.dll ExportedFunction arguments
 ```
 
+[![Two minutes of LSW: a race in SuperTuxKart, drawn by Direct3D 9 on Vulkan](docs/demo/poster.jpg)](docs/demo/lsw-demo.mp4)
+
+*[A video of two minutes](docs/demo/lsw-demo.mp4): the module, programs, a driver, Direct3D 9, 11 and 12.
+[How it was recorded](docs/demo/README.md)*
+
 LSW is WSL turned around. A kernel module, `lsw.ko`, gives Windows code the kernel
 services it expects, underneath the Windows user space that Valve's Proton
 provides. Direct3D 8 to 12 are translated to Vulkan.
