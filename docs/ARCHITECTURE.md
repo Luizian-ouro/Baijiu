@@ -221,6 +221,32 @@ Two kinds of links are exceptions. The drives of a prefix are links in `dosdevic
 root of a drive. The directories of the user, such as `Documents`, may be links to those in the home directory:
 a program can't delete these links, because uninstallers do so with directories that they find empty, and the link would be gone.
 
+### Registry (`server/registry.c`, `server/hive.c`)
+
+The registry lives in `wineserver`, as in Wine. What is different:
+
+* **Reading** needs no request in most cases. Keys and values are in a file in memory that the server
+  maps writable and every process read-only. The server makes a sequence number odd while it changes
+  something; a reader that finds another number at the end than at the beginning starts again. Changes
+  are therefore visible to all processes at once. Access rights are checked when a key is opened,
+  which still is a request; the client keeps the rights that a handle has. A missing key, which programs
+  ask for all the time, is found out without a request as well.
+* **Writing** adds a record to a journal next to the file (`system.reg.*.log`) before the program gets
+  its answer, so nothing is lost if the server is killed. `RegFlushKey()` also waits for the disk. The
+  text files are only written again when the journal has become large and when the server exits: first a
+  new journal is started, then the file is replaced, then the old journal is deleted. The number of the
+  journal is in the file. Older versions of LSW and Wine can read the files after a clean end; they
+  ignore a journal.
+* **Hives** of Windows (`regf`) are read into the same structures. A loaded hive is written as a whole
+  some seconds after a change and when it's unloaded. `offreg.dll` uses the same code
+  (`include/wine/regf.h`) without the server.
+* **Transactions.** A handle to a key in a transaction refers to a view of the key that only this
+  transaction has. The view shows the real key until the transaction changes it, then it gets a copy
+  of the values and of the list of subkeys. A commit does the changes to the real keys, with one
+  group of records in the journal of each file: after a crash, all or none of the changes to a file are
+  there, but not necessarily the same for `system.reg` and `user.reg`. If something else changes what
+  a transaction has changed, the transaction is rolled back, as Microsoft documents it.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel
@@ -265,6 +291,10 @@ them. LSW adds:
   nothing at that port, and so does device memory; MSRs read as zero and writes are dropped.
   Drivers seldom check for errors here, because on Windows there are none.
 
+The security of devices: the server checks the security descriptor of a device when it's opened, for `FILE_DEVICE_SECURE_OPEN` also for names below
+the device. Services count as SYSTEM for this. The flag is only noticed if it's given to `IoCreateDevice()`, not if a driver
+sets it later. The `Security` value of an `.inf` file isn't applied to physical devices.
+
 ### Microsoft's driver framework (`kmdf/`)
 
 Drivers for the Kernel-Mode Driver Framework contain little more than callbacks; what
@@ -285,6 +315,38 @@ follows Windows closely where devices are concerned:
 * a driver hears at once that a device is gone, and programs do, but it is only asked to forget the
   device (`IRP_MN_REMOVE_DEVICE`) when no program has it open any more, and nobody can open it until
   then.
+
+### Drivers for UMDF 2 (`wudfrd.sys`, `wudfx02000.dll`)
+
+On Windows, such a driver is a DLL in a process of its own, and the reflector `WUDFRd.sys` passes requests on to it from the kernel. Here all
+drivers run in user mode anyway, so `WUDFRd.sys` loads the DLL into the process that all drivers of devices share. It reads which drivers a device
+has, and in which order, from the values that the `.Wdf` sections of an `.inf` file make.
+
+Microsoft has published the source of the user-mode framework, too, but not of its host. The framework calls about 200 methods of the host's
+interfaces, whose headers aren't there, so it can't be built without inventing them. But UMDF 2 and KMDF come from the same source: of the 274
+functions of version 2.33, 248 are in KMDF 1.33 under the same name, with the same arguments and structures. So `wudfx02000.dll` gives a driver a
+table with the functions of `wdf01000.sys` at the places where it expects them, and has the others itself. `patches/kmdf` tells the framework where
+the two differ: callbacks are always at passive level, there are always file objects, and the buffers of `METHOD_NEITHER` requests can be used,
+because `WUDFRd.sys` has made copies.
+
+A driver only gets as far in impersonating a program as both the program (`SECURITY_SQOS_PRESENT`) and the `.inf` file
+(`UmdfImpersonationLevel`) allow.
+
+### HID minidrivers for the frameworks (`mshidkmdf.sys`, `mshidumdf.sys`)
+
+A driver for a virtual or unusual HID device normally registers itself with `hidclass.sys`, which then takes over its driver object. The frameworks
+want that object, too. So Windows has two small drivers that register with `hidclass.sys` and pass everything on, and the real one is a lower filter
+below them. `mshidkmdf.sys` doesn't change the requests. UMDF drivers get no internal requests and can only use buffers whose size is known, so
+`mshidumdf.sys` makes ordinary requests of them: the report and its number become the input and the output buffer, with the control codes
+`IOCTL_UMDF_HID_*`.
+
+The filters come from the `.HW` section of the `.inf` file or from its `AddFilter` directives; `setupapi` makes them properties of the device.
+
+Limits of UMDF:
+- Drivers share a process, whatever `UmdfHostProcessSharing` says. If one crashes, the others of the same architecture go with it.
+- A 64-bit prefix takes 64-bit drivers only, as Windows does. Programs can be of either kind.
+- `UmdfKernelModeClientPolicy` isn't enforced, and activity IDs aren't kept.
+- There are no companions (UMDF 2.23 and later) and no class extensions; a driver that needs one is refused, and its device has problem code 31.
 
 ### The stack of a device
 
@@ -416,6 +478,13 @@ of them that a program changes aren't compressed any more. A file with several n
 one `node` in `main.c`, with a `link` for each other name that somebody uses, because deleting and
 renaming is about a name, and everything else about the file.
 
+Security descriptors are in a file of the volume that has each of them once, and files have its number.
+Checking one needs several requests to `wineserver`, so that is only done if the descriptor doesn't
+allow everybody what the program wants. Files that Windows compresses for its own programs are reparse
+points without contents, with the data in a stream. `ntfs.c` hides both, and `wof.c` has the
+decompression. The first change to such a file writes its contents back as a normal file; if that
+fails, for example because the disk is full, the file stays as it was.
+
 Disks without a known file system can be opened as a whole, which is how `fmifs.dll` formats them. It
 locks the volume, writes the new file system, the first sector last, and dismounts the old one. Before
 that it makes sure that a driver of the prefix is behind the drive. The other drives are directories
@@ -442,8 +511,10 @@ the second doesn't, as on Windows.
 
 What differs from Windows:
 
-* `NtQueryMultipleValueKey()`, asking for the name of a key, replacing and restoring keys, and
-  transactions are not reported.
+* `NtQueryMultipleValueKey()`, asking for the name of a key, and replacing and restoring keys are
+  not reported.
+* Operations in a transaction are reported, but `Transaction` is always `NULL`, and commit and rollback
+  are not reported.
 * What drivers do in the registry is only seen by callbacks in the same process.
 * If a program ends without closing its keys, callbacks get their contexts back, but are not told that
   the keys are closed. The copy of a handle counts as a key of its own.
@@ -479,6 +550,11 @@ A bulk or interrupt pipe of WinUSB has a queue of its own, so that a program can
 one pipe while it writes to another. Isochronous transfers start as soon as possible, since Linux
 doesn't let programs choose the frame.
 
+Drivers of others can sit above the hubs and devices. A filter of the class `USB` gets each controller and hub in
+`AddDevice`; it finds the devices with `IRP_MN_QUERY_DEVICE_RELATIONS` and attaches to them before their own drivers do.
+`URB_FUNCTION_ABORT_PIPE` ends after the transfers of the pipe. `IOCTL_INTERNAL_USB_CYCLE_PORT` only resets the device,
+it doesn't go away and come back.
+
 ### Devices on a USB of their own (`hidusb.sys`, `xusb22.sys`)
 
 Real controllers come from Linux, by way of `winebus.sys`. A Windows driver can create devices
@@ -488,6 +564,25 @@ requests for input in the pipe, since a driver may drop what comes in when there
 
 When a program cancels a request with `CancelIoEx()`, the function returns after the driver's
 cancel routine has. Programs with their `OVERLAPPED` structure on the stack depend on that.
+
+### Keyboards and mice (`kbdclass.sys`, `mouclass.sys`, `kbdhid.sys`, `mouhid.sys`)
+
+Input of the host comes in through the display driver and goes to the server, which gives it to the programs. The device
+stacks that filters expect are there all the time, with `\Device\KeyboardClass0` and `\Device\PointerClass0` on top and
+the port drivers (`kbdhid.sys`, `mouhid.sys`) below, connected by `IOCTL_INTERNAL_KEYBOARD_CONNECT` and
+`IOCTL_INTERNAL_MOUSE_CONNECT`. But input only goes through them while a driver that isn't ours takes part: as a filter of
+the class or a device, attached to one of the class devices, or with a pointer to one of the driver objects, whose
+functions it may replace. Then an *input port* is enabled in the server, which gives the input of the hardware to our
+drivers instead of the programs. What can be read at the top of the stack goes back to the server, marked as filtered, and
+from there to hooks, raw input and the programs. If nobody takes the input for two seconds it goes to the programs as
+before, so that a broken filter can't lock the user out.
+
+Limits:
+- A filter that doesn't use the usual names runs in a process of its own, where it doesn't see the class drivers of others.
+- While a filter is installed, buttons that are pressed outside of Wine's windows don't get to raw input in the background.
+- The first key after a driver has attached to `\Device\KeyboardClass0` may go past it, as on Windows.
+- On Wayland the pointer can't be moved freely; a filter that changes movements only changes what programs see.
+- Existing prefixes get the new drivers with the second start after an update.
 
 ### Network drivers (`ndis.sys`)
 
@@ -502,6 +597,11 @@ Drivers for NDIS 4 and 5 are adapters of the new kind to everything else. `minip
 functions that translate: lists of frames to packets, received packets or pieces of frames to lists. It also does what NDIS
 did for these drivers and later versions leave to them. Calls into a driver come one at a time unless it says that it doesn't need
 that ("deserialized"), frames wait when it has no place for them, and it is asked every two seconds whether it hangs, and reset if so.
+
+Intermediate drivers (`intermediate.c`) are both: a protocol for the adapters below, and a miniport with adapters of its own.
+Those have devices like others, but they start when the driver says so, not when the device does, because
+they need something below them. The driver has two services on Windows, one for each side, with the same file. Both sides need the same instance
+of it, so it is loaded only once, and services with the same image are started in one process.
 
 A driver is the same for all of its adapters. A new version of it can only be loaded when all of them have let go of the old one,
 so `UpdateDriverForPlugAndPlayDevices` stops them all before it installs the first one.
@@ -556,6 +656,16 @@ Filter drivers ("light-weight filters") are between an adapter and all that uses
   Windows, and the frames that arrive in the meantime wait in the kernel.
 * The registry says where in the stack a driver wants to be (`FilterClass`). Without that, a new one is above the others.
 * Linux cuts large frames up and completes the checksums before a driver sees them, because the TAP interface can't do that.
+
+Before NDIS 6, a filter was an intermediate driver, too: a protocol that opens an adapter, with one adapter
+on top that everything else uses in place of the first. The network on top is the one of Linux here, so the second
+adapter would need an interface that takes over addresses and routes of the first one. Instead, `filter5.c` makes the driver one of the filters of
+the adapter below. What a light-weight filter gets from above is sent through the driver's adapter, and what
+comes from below arrives at its protocol. The adapter on top has neither a device nor an interface. The driver is recognized by its component in the registry
+(`Characteristics` has `NCF_FILTER`), and is started with the system, because there is no device that would start it.
+
+Drivers that start with the system may do so before `nsiproxy.sys`, which knows the network interfaces. `ndis.sys` then tries again every 50 ms
+until it is there.
 
 Drivers of both kinds are parts of the network configuration, which `netcfgx.dll` keeps in the registry where Windows has it.
 Setup programs use its COM objects (`INetCfg`), and so does `netcfg.exe`:

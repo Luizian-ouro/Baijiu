@@ -117,7 +117,8 @@ Drivers that are written for Microsoft's Kernel-Mode Driver Framework (KMDF), as
 ones are, run on that framework itself: Microsoft has published its source, and LSW builds
 it. Drivers for plug and play devices work too, with `.inf` files, the driver store, and
 buses that have devices of their own. `lsw pnputil` lists, adds and removes drivers, and
-restarts devices. Setup programs for drivers have to be 64-bit, as on 64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games, and
+restarts devices. Drivers for version 2 of the User-Mode Driver Framework (UMDF) run on the same
+framework. Setup programs for drivers have to be 64-bit, as on 64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games, and
 HidHide can hide controllers from them. PawnIO, which programs for monitoring hardware use today, installs
 and runs its signed modules; see below for the access to the hardware.
 
@@ -137,7 +138,7 @@ frames, as WinPcap does, and filters between an adapter and everything that uses
 by setup programs or with `lsw netcfg`.
 
 Scripts and setup programs often run the small command line programs of Windows. LSW brings along more of them than
-Wine does, such as `robocopy`, `choice`, `forfiles`, `takeown` and `powercfg`; see [docs/STATUS.md](docs/STATUS.md) for what is missing.
+Wine does, such as `robocopy`, `curl`, `icacls`, `certutil`, `wmic`, `schtasks` and `powercfg`; see [docs/STATUS.md](docs/STATUS.md) for what is missing.
 
 Virtual serial ports work too: com0com makes pairs of connected ports for programs that expect a device at `COM5`.
 
