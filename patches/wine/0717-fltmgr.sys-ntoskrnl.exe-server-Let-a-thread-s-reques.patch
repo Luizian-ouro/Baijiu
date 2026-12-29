@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 12:32:34 +0000
+Subject: [PATCH] fltmgr.sys, ntoskrnl.exe, server: Let a thread's requests
+ wait until its files are closed.
+
+A program doesn't wait for NtClose(), so filters could get the next request of
+a thread while they still worked on its cleanup, and several files that a thread
+had closed at the same time. ntoskrnl.exe has the same for file systems of
+drivers. All of these belong to one thread, so a filter that got a resource
+for one was given it for the others as well.
+
+Files are now closed for the thread that has closed them. It was the one that
+had opened them, which may be busy with something else.
+---
+ dlls/fltmgr.sys/context.c            | 154 ++++++++++++++++++++++++---
+ dlls/fltmgr.sys/fltmgr_private.h     |  10 +-
+ dlls/fltmgr.sys/operation.c          |   4 +
+ dlls/ntoskrnl.exe/file.c             |  18 +++-
+ dlls/ntoskrnl.exe/ntoskrnl.c         |   4 +-
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |   3 +-
+ server/device.c                      |   4 +-
+ 7 files changed, 168 insertions(+), 29 deletions(-)
+
+diff --git a/dlls/fltmgr.sys/context.c b/dlls/fltmgr.sys/context.c
+index 94a81747..3f996139 100644
+--- a/dlls/fltmgr.sys/context.c
++++ b/dlls/fltmgr.sys/context.c
+@@ -874,6 +874,95 @@ struct file *get_file( FILE_OBJECT *object, BOOL create )
+     return file;
+ }
+ 
++
++/* What the threads of programs are doing.  A thread does one thing after the other, and filters rely on that:
++ * a resource that the thread has got for closing a file would be given to it once more, although it's in use.
++ * But a program doesn't wait until a file is closed, so its next request has to. */
++struct client
++{
++    struct list     entry;
++    LONG            ref;        /* requests, and one for client_close_work() */
++    PETHREAD        thread;
++    unsigned int    running;    /* requests that filters are working on */
++    BOOL            closing;    /* client_close_work() has been started */
++    struct list     closes;     /* files that are being closed, one after the other */
++    WORK_QUEUE_ITEM item;
++};
++
++static struct list clients = LIST_INIT(clients);
++static CONDITION_VARIABLE clients_cv = CONDITION_VARIABLE_INIT;
++
++/* This must be called in the order in which the requests come. */
++struct client *grab_client( PETHREAD thread )
++{
++    struct client *client;
++
++    EnterCriticalSection( &fltmgr_cs );
++    LIST_FOR_EACH_ENTRY( client, &clients, struct client, entry ) if (client->thread == thread) goto done;
++    if ((client = calloc( 1, sizeof(*client) )))
++    {
++        client->thread = thread;
++        ObReferenceObject( thread );
++        list_init( &client->closes );
++        list_add_head( &clients, &client->entry );
++    }
++done:
++    if (client) client->ref++;
++    LeaveCriticalSection( &fltmgr_cs );
++    return client;
++}
++
++/* fltmgr_cs must be held */
++static void release_client( struct client *client )
++{
++    if (--client->ref) return;
++    list_remove( &client->entry );
++    ObDereferenceObject( client->thread );
++    free( client );
++}
++
++/* Wait for something that the thread has done before, but not forever: a filter may wait for us.
++ * fltmgr_cs must be held. */
++static BOOL wait_for_client( struct client *client, ULONGLONG end )
++{
++    ULONGLONG now = GetTickCount64();
++
++    if (now < end)
++    {
++        SleepConditionVariableCS( &clients_cv, &fltmgr_cs, end - now );
++        return TRUE;
++    }
++    WARN( "a filter needs too long for thread %p\n", client->thread );
++    return FALSE;
++}
++
++/* everything that the thread has closed before must really be closed */
++void begin_client_request( struct client *client )
++{
++    struct list *ptr, *first = NULL;
++    ULONGLONG end = 0;
++
++    if (!client) return;
++    EnterCriticalSection( &fltmgr_cs );
++    while ((ptr = list_head( &client->closes )))
++    {
++        if (ptr != first) end = GetTickCount64() + 10000;
++        first = ptr;
++        if (!wait_for_client( client, end )) break;
++    }
++    client->running++;
++    LeaveCriticalSection( &fltmgr_cs );
++}
++
++void end_client_request( struct client *client )
++{
++    if (!client) return;
++    EnterCriticalSection( &fltmgr_cs );
++    if (!--client->running && client->closing) WakeAllConditionVariable( &clients_cv );
++    release_client( client );
++    LeaveCriticalSection( &fltmgr_cs );
++}
++
+ static void close_work( struct file *file )
+ {
+     FILE_OBJECT *object = file->object;
+@@ -884,36 +973,67 @@ static void close_work( struct file *file )
+     ObDereferenceObject( object );
+ }
+ 
+-struct close_item
++static void WINAPI client_close_work( void *arg )
+ {
+-    WORK_QUEUE_ITEM item;
+-    struct file    *file;
+-};
++    struct client *client = arg;
++    struct file *file;
++    struct list *ptr;
++    ULONGLONG end;
+ 
+-static void WINAPI close_item_work( void *arg )
+-{
+-    struct close_item *item = arg;
+-    struct file *file = item->file;
++    EnterCriticalSection( &fltmgr_cs );
++    while ((ptr = list_head( &client->closes )))
++    {
++        /* a request can still be running if the thread has been terminated, or if a driver has closed the file */
++        end = GetTickCount64() + 10000;
++        while (client->running && wait_for_client( client, end )) ;
+ 
+-    free( item );
+-    close_work( file );
++        file = LIST_ENTRY( ptr, struct file, close_entry );
++        file->ref++;
++        LeaveCriticalSection( &fltmgr_cs );
++        close_work( file );
++        EnterCriticalSection( &fltmgr_cs );
++        list_remove( &file->close_entry );
++        WakeAllConditionVariable( &clients_cv );
++        LeaveCriticalSection( &fltmgr_cs );
++        release_file( file );
++        EnterCriticalSection( &fltmgr_cs );
++    }
++    client->closing = FALSE;
++    release_client( client );
++    LeaveCriticalSection( &fltmgr_cs );
+ }
+ 
+-/* called by ntoskrnl.exe when no program has the file open any more */
+-BOOL CDECL file_closed( FILE_OBJECT *object )
++/* Called by ntoskrnl.exe when no program has the file open any more, in the order of the requests. */
++BOOL CDECL file_closed( FILE_OBJECT *object, PETHREAD thread )
+ {
+-    struct close_item *item;
++    struct client *client;
+     struct file *file;
+ 
+     if (!(file = get_file( object, FALSE ))) return FALSE;
+     TRACE( "%p %s\n", object, debugstr_w(file->path->name) );
+-    if (!(item = malloc( sizeof(*item) )))
++
++    /* files that drivers close belong to the thread that they work for */
++    if (thread != file->thread && (!file->thread || !PsIsSystemThread( thread )))
++    {
++        if (file->thread) ObDereferenceObject( file->thread );
++        file->thread = thread;
++        ObReferenceObject( thread );
++    }
++    if (!(client = grab_client( file->thread )))
+     {
+         close_work( file );
+         return TRUE;
+     }
+-    item->file = file;
+-    ExInitializeWorkItem( &item->item, close_item_work, item );
+-    ExQueueWorkItem( &item->item, DelayedWorkQueue );
++
++    EnterCriticalSection( &fltmgr_cs );
++    list_add_tail( &client->closes, &file->close_entry );
++    if (!client->closing)
++    {
++        client->closing = TRUE;
++        ExInitializeWorkItem( &client->item, client_close_work, client );
++        ExQueueWorkItem( &client->item, DelayedWorkQueue );
++    }
++    else release_client( client );
++    LeaveCriticalSection( &fltmgr_cs );
+     return TRUE;
+ }
+diff --git a/dlls/fltmgr.sys/fltmgr_private.h b/dlls/fltmgr.sys/fltmgr_private.h
+index 706a5163..dff7bb73 100644
+--- a/dlls/fltmgr.sys/fltmgr_private.h
++++ b/dlls/fltmgr.sys/fltmgr_private.h
+@@ -132,12 +132,13 @@ struct file
+     LONG                 ref;
+     PFLT_VOLUME          volume;
+     struct stream       *stream;
+-    PETHREAD             thread;        /* that has opened it */
++    PETHREAD             thread;        /* that has opened it, then the one that closes it */
+     struct list          contexts;
+     struct file_path    *path;
+     ULONG                priority;      /* IO_PRIORITY_HINT + 1 */
+     struct dir_position *dir_position;
+     HANDLE               dir_handle;    /* with the position of directory queries, once a driver has done one */
++    struct list          close_entry;   /* while it is being closed */
+ };
+ 
+ struct callback
+@@ -238,7 +239,10 @@ void remove_file( struct file *file );
+ void update_file_path( struct file *file );
+ void release_file( struct file *file );
+ void find_stream( struct file *file );
+-BOOL CDECL file_closed( FILE_OBJECT *object );
++BOOL CDECL file_closed( FILE_OBJECT *object, PETHREAD thread );
++struct client *grab_client( PETHREAD thread );
++void begin_client_request( struct client *client );
++void end_client_request( struct client *client );
+ 
+ /* file.c */
+ WCHAR *get_file_path( struct file *file );
+@@ -287,6 +291,6 @@ void WINAPI ExQueueWorkItem( WORK_QUEUE_ITEM *item, WORK_QUEUE_TYPE type );
+ NTSTATUS CDECL __wine_attach_file_object( FILE_OBJECT *file, HANDLE handle );
+ void CDECL __wine_call_for_thread( PETHREAD thread, void (CDECL *func)( void * ), void *arg );
+ FILE_OBJECT * CDECL __wine_create_file_object( const UNICODE_STRING *name, const WCHAR *path );
+-NTSTATUS CDECL __wine_set_file_filter( UINT64 mask, BOOL (CDECL *closed)( FILE_OBJECT * ) );
++NTSTATUS CDECL __wine_set_file_filter( UINT64 mask, BOOL (CDECL *closed)( FILE_OBJECT *, PETHREAD ) );
+ 
+ #endif /* __FLTMGR_PRIVATE_H */
+diff --git a/dlls/fltmgr.sys/operation.c b/dlls/fltmgr.sys/operation.c
+index 42625a39..b0d9bff9 100644
+--- a/dlls/fltmgr.sys/operation.c
++++ b/dlls/fltmgr.sys/operation.c
+@@ -433,6 +433,7 @@ struct work
+     WORK_QUEUE_ITEM   item;
+     IRP              *irp;
+     PETHREAD          thread;
++    struct client    *client;
+     struct operation *op;           /* while filters may hold it back */
+     BOOL              canceled;
+     KEVENT            event;        /* cancel_file_op() has finished */
+@@ -935,7 +936,9 @@ static void WINAPI file_op_work( void *arg )
+     struct work *work = arg;
+     IRP *irp = work->irp;
+ 
++    begin_client_request( work->client );
+     __wine_call_for_thread( work->thread, file_op_callback, work );
++    end_client_request( work->client );
+     if (!IoSetCancelRoutine( irp, NULL )) KeWaitForSingleObject( &work->event, Executive, KernelMode, FALSE, NULL );
+     ObDereferenceObject( work->thread );
+     free( work );
+@@ -959,6 +962,7 @@ NTSTATUS queue_file_op( IRP *irp, ULONG code )
+     work->op       = NULL;
+     work->canceled = FALSE;
+     KeInitializeEvent( &work->event, NotificationEvent, FALSE );
++    work->client   = grab_client( work->thread );
+     ObReferenceObject( work->thread );
+     IoMarkIrpPending( irp );
+     irp->Tail.Overlay.DriverContext[0] = work;
+diff --git a/dlls/ntoskrnl.exe/file.c b/dlls/ntoskrnl.exe/file.c
+index 0c1e9fe1..de7224b7 100644
+--- a/dlls/ntoskrnl.exe/file.c
++++ b/dlls/ntoskrnl.exe/file.c
+@@ -1442,7 +1442,7 @@ NTSTATUS WINAPI IoGetDeviceObjectPointer( UNICODE_STRING *name, ACCESS_MASK acce
+ /* The filter manager sees the files of programs before they are opened, and wants to know when they
+  * are closed.  It uses the following functions for that. */
+ 
+-static BOOL (CDECL *file_filter_closed)( FILE_OBJECT *file );
++static BOOL (CDECL *file_filter_closed)( FILE_OBJECT *file, PETHREAD thread );
+ 
+ /* a file that somebody is going to open */
+ FILE_OBJECT * CDECL __wine_create_file_object( const UNICODE_STRING *name, const WCHAR *path )
+@@ -1486,15 +1486,23 @@ NTSTATUS CDECL __wine_attach_file_object( FILE_OBJECT *file, HANDLE handle )
+     return status;
+ }
+ 
+-/* The program has closed a file.  The filter manager returns TRUE if it knows the file; it has to
++/* A thread of a program has closed a file.  The filter manager returns TRUE if it knows the file; it has to
+  * release the object then. */
+-BOOL file_is_filtered( FILE_OBJECT *file )
++BOOL file_is_filtered( FILE_OBJECT *file, void *thread, DWORD tid )
+ {
+-    return file_filter_closed && file_filter_closed( file );
++    void *own_thread;
++    BOOL ret;
++
++    if (!file_filter_closed) return FALSE;
++    own_thread = NtCurrentTeb()->TEB_THREAD;
++    set_client_thread( thread, tid );
++    ret = file_filter_closed( file, PsGetCurrentThread() );
++    NtCurrentTeb()->TEB_THREAD = own_thread;
++    return ret;
+ }
+ 
+ /* choose the operations that programs have to ask about */
+-NTSTATUS CDECL __wine_set_file_filter( UINT64 mask, BOOL (CDECL *closed)( FILE_OBJECT * ) )
++NTSTATUS CDECL __wine_set_file_filter( UINT64 mask, BOOL (CDECL *closed)( FILE_OBJECT *, PETHREAD ) )
+ {
+     NTSTATUS status;
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index fa563187..98ef6e05 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1214,7 +1214,7 @@ static NTSTATUS dispatch_free( struct dispatch_context *context )
+     {
+         make_local_object( obj, TRUE );
+         ObReferenceObject( obj );
+-        if (!file_is_filtered( obj )) ObDereferenceObject( obj );
++        if (!file_is_filtered( obj, context->client_thread, context->client_tid )) ObDereferenceObject( obj );
+     }
+     else free_kernel_object( obj );
+     return STATUS_SUCCESS;
+@@ -1290,7 +1290,7 @@ static const dispatch_func dispatch_funcs[] =
+     dispatch_section   /* IRP_CALL_SECTION */
+ };
+ 
+-static void set_client_thread( void *thread, DWORD tid )
++void set_client_thread( void *thread, DWORD tid )
+ {
+     HANDLE handle;
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 54b26855..401fdd5b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -325,7 +325,8 @@ NTSTATUS WINAPI IoQueryFileInformation( FILE_OBJECT *file, FILE_INFORMATION_CLAS
+ /* file.c */
+ void *create_file_object( HANDLE handle );
+ void free_file_object( FILE_OBJECT *file );
+-BOOL file_is_filtered( FILE_OBJECT *file );
++BOOL file_is_filtered( FILE_OBJECT *file, void *thread, DWORD tid );
++void set_client_thread( void *thread, DWORD tid );
+ NTSTATUS open_file_object( UNICODE_STRING *name, ACCESS_MASK access, ULONG options, FILE_OBJECT **file );
+ void add_file_request( FILE_OBJECT *file );
+ ECP_LIST *get_file_ecps( FILE_OBJECT *file );
+diff --git a/server/device.c b/server/device.c
+index 12182d06..6baa2d93 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -1561,6 +1561,8 @@ static struct device_manager *create_device_manager(void)
+ void free_kernel_objects( struct object *obj )
+ {
+     struct list *ptr, *list;
++    /* filters of file systems want to know who closes a file */
++    struct thread *thread = obj->ops->type == &file_type ? current : NULL;
+ 
+     if (!(list = obj->ops->get_kernel_obj_list( obj ))) return;
+ 
+@@ -1578,7 +1580,7 @@ void free_kernel_objects( struct object *obj )
+ 
+         if ((irp = create_irp( NULL, &params, NULL )))
+         {
+-            add_irp_to_queue( kernel_object->manager, irp, NULL );
++            add_irp_to_queue( kernel_object->manager, irp, thread );
+             release_object( irp );
+         }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,833 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 12:23:27 +0000
+Subject: [PATCH] schedsvc: Run the jobs of NetScheduleJobAdd() at their time.
+
+The time and the days were ignored. Jobs that ran for the last time are deleted,
+commands can have arguments, and several changes of the directory at once don't
+get lost.
+---
+ dlls/schedsvc/atsvc.c          | 373 +++++++++++++++++++++++----------
+ dlls/schedsvc/svc_main.c       |  89 ++++----
+ dlls/schedsvc/tests/atsvcapi.c |  41 ++++
+ 3 files changed, 353 insertions(+), 150 deletions(-)
+
+diff --git a/dlls/schedsvc/atsvc.c b/dlls/schedsvc/atsvc.c
+index e90b9c83..1d167448 100644
+--- a/dlls/schedsvc/atsvc.c
++++ b/dlls/schedsvc/atsvc.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include <stdarg.h>
++#include <wchar.h>
+ 
+ #include "windef.h"
+ #include "atsvc.h"
+@@ -33,6 +34,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(schedsvc);
+ /* lmat.h defines those, but other types in that file conflict
+  * with generated atsvc.h typedefs.
+  */
++#define JOB_RUN_PERIODICALLY 0x01
++#define JOB_EXEC_ERROR       0x02
++#define JOB_RUNS_TODAY       0x04
+ #define JOB_ADD_CURRENT_DATE 0x08
+ #define JOB_NONINTERACTIVE   0x10
+ 
+@@ -158,10 +162,31 @@ static void get_end_time(const TASK_TRIGGER *trigger, FILETIME *ft)
+     SystemTimeToFileTime(&st, ft);
+ }
+ 
++static BOOL trigger_matches_date(const TASK_TRIGGER *trigger, const FILETIME *ft)
++{
++    SYSTEMTIME st, next_st;
++    FILETIME next_ft = *ft;
++
++    FileTimeToSystemTime(ft, &st);
++    if (trigger->TriggerType == TASK_TIME_TRIGGER_MONTHLYDATE)
++        return trigger->Type.MonthlyDate.rgfMonths & (1 << (st.wMonth - 1)) &&
++               trigger->Type.MonthlyDate.rgfDays & (1u << (st.wDay - 1));
++
++    if (!(trigger->Type.MonthlyDOW.rgfMonths & (1 << (st.wMonth - 1))) ||
++        !(trigger->Type.MonthlyDOW.rgfDaysOfTheWeek & (1 << st.wDayOfWeek)))
++        return FALSE;
++    if (trigger->Type.MonthlyDOW.wWhichWeek != TASK_LAST_WEEK)
++        return (st.wDay - 1) / 7 + 1 == trigger->Type.MonthlyDOW.wWhichWeek;
++    filetime_add_weeks(&next_ft, 1);
++    FileTimeToSystemTime(&next_ft, &next_st);
++    return next_st.wMonth != st.wMonth;
++}
++
+ static BOOL trigger_get_next_runtime(const TASK_TRIGGER *trigger, const FILETIME *current_ft, FILETIME *rt)
+ {
+     SYSTEMTIME st, current_st;
+     FILETIME begin_ft, end_ft, trigger_ft;
++    unsigned int i;
+ 
+     if (trigger->rgFlags & TASK_TRIGGER_FLAG_DISABLED)
+         return FALSE;
+@@ -182,12 +207,8 @@ static BOOL trigger_get_next_runtime(const TASK_TRIGGER *trigger, const FILETIME
+         return FALSE;
+ 
+     case TASK_TIME_TRIGGER_ONCE:
+-        st = current_st;
+-        st.wHour = trigger->wStartHour;
+-        st.wMinute = trigger->wStartMinute;
+-        st.wSecond = 0;
+-        st.wMilliseconds = 0;
+-        SystemTimeToFileTime(&st, &trigger_ft);
++        get_begin_time(trigger, &trigger_ft);
++        filetime_add_minutes(&trigger_ft, trigger->wStartHour * 60 + trigger->wStartMinute);
+         if (CompareFileTime(&begin_ft, &trigger_ft) <= 0 && CompareFileTime(&trigger_ft, &end_ft) < 0)
+         {
+             *rt = trigger_ft;
+@@ -247,6 +268,26 @@ static BOOL trigger_get_next_runtime(const TASK_TRIGGER *trigger, const FILETIME
+         }
+         break;
+ 
++    case TASK_TIME_TRIGGER_MONTHLYDATE:
++    case TASK_TIME_TRIGGER_MONTHLYDOW:
++        FileTimeToSystemTime(&begin_ft, &st);
++        st.wHour = trigger->wStartHour;
++        st.wMinute = trigger->wStartMinute;
++        st.wSecond = 0;
++        st.wMilliseconds = 0;
++        SystemTimeToFileTime(&st, &trigger_ft);
++        /* there can be eight years between two 29ths of February */
++        for (i = 0; i <= 8 * 366 && CompareFileTime(&trigger_ft, &end_ft) < 0; i++)
++        {
++            if (CompareFileTime(&trigger_ft, &begin_ft) >= 0 && trigger_matches_date(trigger, &trigger_ft))
++            {
++                *rt = trigger_ft;
++                return TRUE;
++            }
++            filetime_add_days(&trigger_ft, 1);
++        }
++        break;
++
+     default:
+         FIXME("trigger type %u is not handled\n", trigger->TriggerType);
+         break;
+@@ -350,6 +391,9 @@ static DWORD load_unicode_strings(const char *data, DWORD limit, struct job_t *j
+ 
+         TRACE("string %lu: %s\n", i, wine_dbgstr_wn((const WCHAR *)data, len));
+ 
++        /* there's nothing, not even a terminating null */
++        if (!len) continue;
++
+         switch (i)
+         {
+         case 0:
+@@ -370,8 +414,10 @@ static DWORD load_unicode_strings(const char *data, DWORD limit, struct job_t *j
+ 
+         data += len * sizeof(WCHAR);
+         data_size += len * sizeof(WCHAR);
++        limit -= len * sizeof(WCHAR);
+     }
+ 
++    if (!job->info.Command) job->info.Command = wcsdup(L"");
+     return data_size;
+ }
+ 
+@@ -549,6 +595,61 @@ static BOOL load_job_data(const char *data, DWORD size, struct job_t *info)
+     return TRUE;
+ }
+ 
++/* Returns the number of a job of NetrJobAdd(), whose file is At<number>.job, or 0. */
++static DWORD get_job_id(const WCHAR *path)
++{
++    const WCHAR *name = wcsrchr(path, '\\');
++    WCHAR *end;
++    DWORD id;
++
++    if (!name || wcsnicmp(name, L"\\At", 3) || name[3] < '0' || name[3] > '9') return 0;
++    id = wcstoul(name + 3, &end, 10);
++    return wcsicmp(end, L".job") ? 0 : id;
++}
++
++/* the opposite of write_triggers() */
++static void get_job_schedule(const struct job_t *job, AT_ENUM *info)
++{
++    unsigned int i, day;
++
++    info->JobTime = 0;
++    info->DaysOfMonth = 0;
++    info->DaysOfWeek = 0;
++    info->Flags = job->data.flags & TASK_FLAG_INTERACTIVE ? 0 : JOB_NONINTERACTIVE;
++    for (i = 0; i < job->trigger_count; i++)
++    {
++        const TASK_TRIGGER *trigger = &job->trigger[i];
++
++        info->JobTime = (trigger->wStartHour * 60 + trigger->wStartMinute) * 60 * 1000;
++        if (trigger->TriggerType == TASK_TIME_TRIGGER_MONTHLYDATE)
++            info->DaysOfMonth |= trigger->Type.MonthlyDate.rgfDays;
++        else if (trigger->TriggerType == TASK_TIME_TRIGGER_WEEKLY)
++        {
++            for (day = 0; day < 7; day++)
++                if (trigger->Type.Weekly.rgfDaysOfTheWeek & (1 << (day + 1) % 7)) info->DaysOfWeek |= 1 << day;
++        }
++        else continue;
++        if (!(trigger->rgFlags & TASK_TRIGGER_FLAG_HAS_END_DATE)) info->Flags |= JOB_RUN_PERIODICALLY;
++    }
++}
++
++/* the flags that depend on the time */
++static BYTE get_job_flags(struct job_t *job)
++{
++    FILETIME current_ft, end_ft;
++    SYSTEMTIME st;
++    BYTE flags = job->info.Flags;
++
++    GetLocalTime(&st);
++    SystemTimeToFileTime(&st, &current_ft);
++    st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0;
++    SystemTimeToFileTime(&st, &end_ft);
++    filetime_add_days(&end_ft, 1);
++    if (job_runs_at(job, &current_ft, &end_ft)) flags |= JOB_RUNS_TODAY;
++    if (job->data.status == SCHED_S_TASK_HAS_NOT_RUN && job->data.exit_code) flags |= JOB_EXEC_ERROR;
++    return flags;
++}
++
+ static BOOL load_job(const WCHAR *name, struct job_t *info)
+ {
+     HANDLE file, mapping;
+@@ -608,10 +709,24 @@ static void free_job(struct job_t *job)
+     free(job);
+ }
+ 
+-void add_job(const WCHAR *name)
++static struct job_t *find_job(DWORD jobid, const WCHAR *name, const UUID *id)
+ {
+     struct job_t *job;
+ 
++    LIST_FOR_EACH_ENTRY(job, &at_job_list, struct job_t, entry)
++    {
++        if ((jobid && job->info.JobId == jobid) || (name && !lstrcmpiW(job->name, name)) || (id && IsEqualGUID(&job->data.uuid, id)))
++            return job;
++    }
++
++    return NULL;
++}
++
++/* adds a job, or loads it again if it's there */
++void add_job(const WCHAR *name)
++{
++    struct job_t *job, *old;
++
+     job = calloc(1, sizeof(*job));
+     if (!job) return;
+ 
+@@ -623,11 +738,28 @@ void add_job(const WCHAR *name)
+ 
+     EnterCriticalSection(&at_job_list_section);
+     job->name = wcsdup(name);
+-    job->info.JobId = current_jobid++;
+-    list_add_tail(&at_job_list, &job->entry);
++    if ((job->info.JobId = get_job_id(name))) get_job_schedule(job, &job->info);
++    if ((old = find_job(0, name, NULL)))
++    {
++        list_add_after(&old->entry, &job->entry);
++        list_remove(&old->entry);
++        free_job(old);
++    }
++    else list_add_tail(&at_job_list, &job->entry);
+     LeaveCriticalSection(&at_job_list_section);
+ }
+ 
++/* The directory change notification removes it from the list. */
++static BOOL delete_finished_job(struct job_t *job)
++{
++    FILETIME current_ft, next_ft;
++
++    if (!(job->data.flags & TASK_FLAG_DELETE_WHEN_DONE)) return FALSE;
++    GetSystemTimeAsFileTime(&current_ft);
++    FileTimeToLocalFileTime(&current_ft, &current_ft);
++    return !job_get_next_runtime(job, &current_ft, &next_ft) && DeleteFileW(job->name);
++}
++
+ static inline BOOL is_file(const WIN32_FIND_DATAW *data)
+ {
+     return !(data->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+@@ -638,6 +770,7 @@ void load_at_tasks(void)
+     static const WCHAR tasksW[] = { '\\','T','a','s','k','s','\\',0 };
+     static const WCHAR allW[] = { '*',0 };
+     WCHAR windir[MAX_PATH], path[MAX_PATH];
++    struct job_t *job, *next;
+     WIN32_FIND_DATAW data;
+     HANDLE handle;
+ 
+@@ -667,6 +800,16 @@ void load_at_tasks(void)
+     } while (FindNextFileW(handle, &data));
+ 
+     FindClose(handle);
++
++    /* jobs that missed their only time */
++    EnterCriticalSection(&at_job_list_section);
++    LIST_FOR_EACH_ENTRY_SAFE(job, next, &at_job_list, struct job_t, entry)
++    {
++        if (!job->info.JobId || !delete_finished_job(job)) continue;
++        list_remove(&job->entry);
++        free_job(job);
++    }
++    LeaveCriticalSection(&at_job_list_section);
+ }
+ 
+ static BOOL write_signature(HANDLE hfile)
+@@ -698,44 +841,78 @@ static BOOL write_reserved_data(HANDLE hfile)
+     return WriteFile(hfile, &user, sizeof(user), &size, NULL);
+ }
+ 
+-static BOOL write_trigger(HANDLE hfile, const AT_INFO *info)
++static void set_end_date(TASK_TRIGGER *trigger, FILETIME ft, LONG days)
+ {
+-    USHORT count;
+-    DWORD size;
+     SYSTEMTIME st;
+-    TASK_TRIGGER trigger;
+ 
+-    count = 1;
+-    if (!WriteFile(hfile, &count, sizeof(count), &size, NULL))
+-        return FALSE;
++    filetime_add_days(&ft, days);
++    FileTimeToSystemTime(&ft, &st);
++    trigger->wEndYear = st.wYear;
++    trigger->wEndMonth = st.wMonth;
++    trigger->wEndDay = st.wDay;
++    trigger->rgFlags |= TASK_TRIGGER_FLAG_HAS_END_DATE;
++}
+ 
+-    GetSystemTime(&st);
+-    if (!(info->Flags & JOB_ADD_CURRENT_DATE))
++/* A job that isn't periodic runs once for every day that is set. */
++static BOOL write_triggers(HANDLE hfile, const AT_INFO *info)
++{
++    TASK_TRIGGER triggers[32], template = { sizeof(template) };
++    DWORD size, days = info->DaysOfMonth, minutes = info->JobTime / (60 * 1000);
++    FILETIME current_ft, begin_ft, ft;
++    unsigned int day;
++    USHORT count = 0;
++    SYSTEMTIME st;
++
++    GetLocalTime(&st);
++    if (info->Flags & JOB_ADD_CURRENT_DATE) days |= 1u << (st.wDay - 1);
++    SystemTimeToFileTime(&st, &current_ft);
++    template.wStartHour = st.wHour = minutes / 60;
++    template.wStartMinute = st.wMinute = minutes % 60;
++    st.wSecond = st.wMilliseconds = 0;
++    SystemTimeToFileTime(&st, &begin_ft);
++    if (CompareFileTime(&begin_ft, &current_ft) <= 0) filetime_add_days(&begin_ft, 1);
++    FileTimeToSystemTime(&begin_ft, &st);
++    template.wBeginYear = st.wYear;
++    template.wBeginMonth = st.wMonth;
++    template.wBeginDay = st.wDay;
++
++    if (!days && !info->DaysOfWeek)
++    {
++        triggers[count] = template;
++        triggers[count++].TriggerType = TASK_TIME_TRIGGER_ONCE;
++    }
++    if (info->DaysOfWeek)
++    {
++        triggers[count] = template;
++        triggers[count].TriggerType = TASK_TIME_TRIGGER_WEEKLY;
++        triggers[count].Type.Weekly.WeeksInterval = 1;
++        for (day = 0; day < 7; day++)
++            /* the first bit is Monday in one of them and Sunday in the other */
++            if (info->DaysOfWeek & (1 << day)) triggers[count].Type.Weekly.rgfDaysOfTheWeek |= 1 << (day + 1) % 7;
++        if (!(info->Flags & JOB_RUN_PERIODICALLY)) set_end_date(&triggers[count], begin_ft, 7);
++        count++;
++    }
++    if (days)
+     {
+-        /* FIXME: parse AT_INFO */
++        template.TriggerType = TASK_TIME_TRIGGER_MONTHLYDATE;
++        template.Type.MonthlyDate.rgfMonths = 0xfff;
++        if (info->Flags & JOB_RUN_PERIODICALLY)
++        {
++            triggers[count] = template;
++            triggers[count++].Type.MonthlyDate.rgfDays = days;
++        }
++        else for (day = 0; day < 31; day++)
++        {
++            if (!(days & (1u << day))) continue;
++            triggers[count] = template;
++            triggers[count].Type.MonthlyDate.rgfDays = 1u << day;
++            if (trigger_get_next_runtime(&triggers[count], &current_ft, &ft)) set_end_date(&triggers[count], ft, 1);
++            count++;
++        }
+     }
+ 
+-    trigger.cbTriggerSize = sizeof(trigger);
+-    trigger.Reserved1 = 0;
+-    trigger.wBeginYear = st.wYear;
+-    trigger.wBeginMonth = st.wMonth;
+-    trigger.wBeginDay = st.wDay;
+-    trigger.wEndYear = st.wYear;
+-    trigger.wEndMonth = st.wMonth;
+-    trigger.wEndDay = st.wDay;
+-    trigger.wStartHour = st.wHour;
+-    trigger.wStartMinute = st.wMinute;
+-    trigger.MinutesDuration = 0;
+-    trigger.MinutesInterval = 0;
+-    /* FIXME */
+-    trigger.rgFlags = TASK_TRIGGER_FLAG_HAS_END_DATE;
+-    trigger.TriggerType = TASK_TIME_TRIGGER_MONTHLYDATE;
+-    trigger.Type.MonthlyDate.rgfDays = 0;
+-    trigger.Type.MonthlyDate.rgfMonths = 0xffff;
+-    trigger.Reserved2 = 0;
+-    trigger.wRandomMinutesInterval = 0;
+-
+-    return WriteFile(hfile, &trigger, sizeof(trigger), &size, NULL);
++    return WriteFile(hfile, &count, sizeof(count), &size, NULL) &&
++           WriteFile(hfile, triggers, count * sizeof(triggers[0]), &size, NULL);
+ }
+ 
+ static BOOL write_unicode_string(HANDLE hfile, const WCHAR *str)
+@@ -828,7 +1005,7 @@ static BOOL create_job(const WCHAR *job_name, const AT_INFO *info)
+         goto failed;
+ 
+     /* Triggers */
+-    if (!write_trigger(hfile, info))
++    if (!write_triggers(hfile, info))
+         goto failed;
+ 
+     /* Signature */
+@@ -843,19 +1020,6 @@ failed:
+     return ret;
+ }
+ 
+-static struct job_t *find_job(DWORD jobid, const WCHAR *name, const UUID *id)
+-{
+-    struct job_t *job;
+-
+-    LIST_FOR_EACH_ENTRY(job, &at_job_list, struct job_t, entry)
+-    {
+-        if (job->info.JobId == jobid || (name && !lstrcmpiW(job->name, name)) || (id && IsEqualGUID(&job->data.uuid, id)))
+-            return job;
+-    }
+-
+-    return NULL;
+-}
+-
+ static void update_job_status(struct job_t *job)
+ {
+     HANDLE hfile;
+@@ -898,6 +1062,22 @@ static void update_job_status(struct job_t *job)
+     CloseHandle(hfile);
+ }
+ 
++static BOOL create_job_process(const struct job_t *job, STARTUPINFOW *si, PROCESS_INFORMATION *pi)
++{
++    size_t size = wcslen(job->info.Command) + (job->params ? wcslen(job->params) : 0) + 4;
++    WCHAR *command;
++    BOOL ret;
++
++    if (!(command = malloc(size * sizeof(WCHAR)))) return FALSE;
++    /* only the jobs of NetrJobAdd() have a whole command line */
++    if (job->info.JobId) wcscpy(command, job->info.Command);
++    else swprintf(command, size, job->params && job->params[0] ? L"\"%s\" %s" : L"\"%s\"", job->info.Command, job->params);
++    ret = CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL,
++                         job->curdir && job->curdir[0] ? job->curdir : NULL, si, pi);
++    free(command);
++    return ret;
++}
++
+ void update_process_status(DWORD pid)
+ {
+     struct running_job_t *runjob;
+@@ -925,7 +1105,7 @@ void update_process_status(DWORD pid)
+                     job->data.status = SCHED_S_TASK_TERMINATED;
+                     job->data.flags &= ~0x0c000000;
+                     job->instance_count = 0;
+-                    update_job_status(job);
++                    if (!delete_finished_job(job)) update_job_status(job);
+                 }
+             }
+             break;
+@@ -980,7 +1160,7 @@ void check_task_state(void)
+                 si.dwFlags = STARTF_USESHOWWINDOW;
+                 si.wShowWindow = SW_SHOWNORMAL;
+                 TRACE("executing %s %s at %s\n", debugstr_w(job->info.Command), debugstr_w(job->params), debugstr_w(job->curdir));
+-                if (CreateProcessW(job->info.Command, job->params, NULL, NULL, FALSE, 0, NULL, job->curdir, &si, &pi))
++                if (create_job_process(job, &si, &pi))
+                 {
+                     CloseHandle(pi.hThread);
+ 
+@@ -997,7 +1177,9 @@ void check_task_state(void)
+                 }
+                 else
+                 {
+-                    WARN("failed to execute %s\n", debugstr_w(job->info.Command));
++                    job->data.exit_code = GetLastError();
++                    WARN("failed to execute %s, error %u\n", debugstr_w(job->info.Command), job->data.exit_code);
++                    free(runjob);
+                     job->data.status = SCHED_S_TASK_HAS_NOT_RUN;
+                     job->instance_count = 0;
+                 }
+@@ -1017,25 +1199,27 @@ static void run_job(struct job_t *job)
+     update_job_status(job);
+ }
+ 
++/* runs what had to run since the last call */
+ void check_task_time(void)
+ {
+-    FILETIME current_ft, begin_ft, end_ft;
++    static FILETIME last_ft;
++    FILETIME current_ft, begin_ft;
+     struct job_t *job;
+ 
+     GetSystemTimeAsFileTime(&current_ft);
+     FileTimeToLocalFileTime(&current_ft, &current_ft);
+ 
+-    /* Give -1/+1 minute margin */
++    /* a job that is late by more than this has been missed */
+     begin_ft = current_ft;
+     filetime_add_minutes(&begin_ft, -1);
+-    end_ft = current_ft;
+-    filetime_add_minutes(&end_ft, 1);
++    if (CompareFileTime(&begin_ft, &last_ft) < 0) begin_ft = last_ft;
++    last_ft = current_ft;
+ 
+     EnterCriticalSection(&at_job_list_section);
+ 
+     LIST_FOR_EACH_ENTRY(job, &at_job_list, struct job_t, entry)
+     {
+-        if (job_runs_at(job, &begin_ft, &end_ft))
++        if (job_runs_at(job, &begin_ft, &current_ft))
+         {
+             run_job(job);
+         }
+@@ -1088,53 +1272,31 @@ DWORD __cdecl NetrJobAdd(ATSVC_HANDLE server_name, AT_INFO *info, DWORD *jobid)
+ 
+     TRACE("%s,%p,%p\n", debugstr_w(server_name), info, jobid);
+ 
++    if (!info->Command || !info->Command[0] || info->JobTime >= 24 * 60 * 60 * 1000 || info->DaysOfWeek > 0x7f ||
++        info->DaysOfMonth > 0x7fffffff)
++        return ERROR_INVALID_PARAMETER;
++
+     GetWindowsDirectoryW(windir, MAX_PATH);
+ 
+     for (;;)
+     {
+-        static const WCHAR fmtW[] = { '\\','T','a','s','k','s','\\','A','t','%','u','.','j','o','b',0 };
+-        WCHAR task_name[MAX_PATH], name[32];
++        WCHAR task_name[MAX_PATH];
++        DWORD id = InterlockedIncrement(&current_jobid) - 1;
+ 
+-        lstrcpyW(task_name, windir);
+-        swprintf(name, ARRAY_SIZE(name), fmtW, current_jobid);
+-        lstrcatW(task_name, name);
++        swprintf(task_name, ARRAY_SIZE(task_name), L"%s\\Tasks\\At%u.job", windir, id);
+         if (create_job(task_name, info))
+         {
+-            struct job_t *job;
+-            int i;
+-
+-            for (i = 0; i < 5; i++)
+-            {
+-                EnterCriticalSection(&at_job_list_section);
+-                job = find_job(0, task_name, NULL);
+-                LeaveCriticalSection(&at_job_list_section);
+-
+-                if (job)
+-                {
+-                    *jobid = job->info.JobId;
+-                    break;
+-                }
+-
+-                Sleep(50);
+-            }
+-
+-            if (!job)
+-            {
+-                ERR("couldn't find just created job %s\n", debugstr_w(task_name));
+-                return ERROR_FILE_NOT_FOUND;
+-            }
+-
++            add_job(task_name);
++            schedsvc_auto_start();
++            *jobid = id;
+             break;
+         }
+ 
+         if (GetLastError() != ERROR_FILE_EXISTS)
+         {
+-
+             TRACE("create_job error %lu\n", GetLastError());
+             return GetLastError();
+         }
+-
+-        InterlockedIncrement(&current_jobid);
+     }
+ 
+     return ERROR_SUCCESS;
+@@ -1142,30 +1304,26 @@ DWORD __cdecl NetrJobAdd(ATSVC_HANDLE server_name, AT_INFO *info, DWORD *jobid)
+ 
+ DWORD __cdecl NetrJobDel(ATSVC_HANDLE server_name, DWORD min_jobid, DWORD max_jobid)
+ {
+-    DWORD jobid, ret = APE_AT_ID_NOT_FOUND;
++    DWORD ret = APE_AT_ID_NOT_FOUND;
++    struct job_t *job, *next;
+ 
+     TRACE("%s,%lu,%lu\n", debugstr_w(server_name), min_jobid, max_jobid);
+ 
+     EnterCriticalSection(&at_job_list_section);
+ 
+-    for (jobid = min_jobid; jobid <= max_jobid; jobid++)
++    LIST_FOR_EACH_ENTRY_SAFE(job, next, &at_job_list, struct job_t, entry)
+     {
+-        struct job_t *job = find_job(jobid, NULL, NULL);
+-
+-        if (!job)
+-        {
+-            TRACE("job %lu not found\n", jobid);
+-            ret = APE_AT_ID_NOT_FOUND;
+-            break;
+-        }
++        if (!job->info.JobId || job->info.JobId < min_jobid || job->info.JobId > max_jobid) continue;
+ 
+         TRACE("deleting job %s\n", debugstr_w(job->name));
+-        if (!DeleteFileW(job->name))
++        if (!DeleteFileW(job->name) && GetLastError() != ERROR_FILE_NOT_FOUND)
+         {
+             ret = GetLastError();
+             break;
+         }
+ 
++        list_remove(&job->entry);
++        free_job(job);
+         ret = ERROR_SUCCESS;
+     }
+ 
+@@ -1203,6 +1361,8 @@ DWORD __cdecl NetrJobEnum(ATSVC_HANDLE server_name, AT_ENUM_CONTAINER *container
+ 
+     LIST_FOR_EACH_ENTRY(job, &at_job_list, struct job_t, entry)
+     {
++        if (!job->info.JobId) continue;
++
+         if (container->EntriesRead >= max_length)
+         {
+             *resume = container->EntriesRead;
+@@ -1225,6 +1385,7 @@ DWORD __cdecl NetrJobEnum(ATSVC_HANDLE server_name, AT_ENUM_CONTAINER *container
+         }
+ 
+         container->Buffer[container->EntriesRead] = job->info;
++        container->Buffer[container->EntriesRead].Flags = get_job_flags(job);
+         container->Buffer[container->EntriesRead].Command = wcsdup(job->info.Command);
+         container->EntriesRead++;
+     }
+@@ -1256,7 +1417,7 @@ DWORD __cdecl NetrJobGetInfo(ATSVC_HANDLE server_name, DWORD jobid, AT_INFO **in
+             info_ret->JobTime = job->info.JobTime;
+             info_ret->DaysOfMonth = job->info.DaysOfMonth;
+             info_ret->DaysOfWeek = job->info.DaysOfWeek;
+-            info_ret->Flags = job->info.Flags;
++            info_ret->Flags = get_job_flags(job);
+             info_ret->Command = wcsdup(job->info.Command);
+             *info = info_ret;
+             ret = ERROR_SUCCESS;
+diff --git a/dlls/schedsvc/svc_main.c b/dlls/schedsvc/svc_main.c
+index 6400917e..0b92457d 100644
+--- a/dlls/schedsvc/svc_main.c
++++ b/dlls/schedsvc/svc_main.c
+@@ -44,6 +44,18 @@ void add_process_to_queue(HANDLE process)
+         ERR("AssignProcessToJobObject failed\n");
+ }
+ 
++static void set_timer(HANDLE timer)
++{
++    LARGE_INTEGER period;
++
++    if (get_next_runtime(&period))
++    {
++        if (!SetWaitableTimer(timer, &period, 0, NULL, NULL, FALSE))
++            ERR("SetWaitableTimer failed\n");
++    }
++    else CancelWaitableTimer(timer);
++}
++
+ static DWORD WINAPI tasks_monitor_thread(void *arg)
+ {
+     static const WCHAR tasksW[] = { '\\','T','a','s','k','s','\\',0 };
+@@ -51,12 +63,12 @@ static DWORD WINAPI tasks_monitor_thread(void *arg)
+     HANDLE htasks, hport, htimer;
+     JOBOBJECT_ASSOCIATE_COMPLETION_PORT job_info;
+     OVERLAPPED ov;
+-    LARGE_INTEGER period;
+     struct
+     {
+         FILE_NOTIFY_INFORMATION data;
+-        WCHAR name_buffer[MAX_PATH];
++        WCHAR name_buffer[8 * MAX_PATH];
+     } info;
++    FILE_NOTIFY_INFORMATION *data;
+ 
+     /* the buffer must be DWORD aligned */
+     C_ASSERT(!(sizeof(info) & 3));
+@@ -116,6 +128,7 @@ static DWORD WINAPI tasks_monitor_thread(void *arg)
+     ReadDirectoryChangesW(htasks, &info, sizeof(info), FALSE,
+                           FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                           NULL, &ov, NULL);
++    set_timer(htimer);
+ 
+     for (;;)
+     {
+@@ -135,6 +148,7 @@ static DWORD WINAPI tasks_monitor_thread(void *arg)
+         if (ret == WAIT_OBJECT_0 + 1)
+         {
+             check_task_time();
++            set_timer(htimer);
+             continue;
+         }
+ 
+@@ -157,53 +171,40 @@ static DWORD WINAPI tasks_monitor_thread(void *arg)
+             continue;
+         }
+ 
+-        if (info.data.NextEntryOffset)
+-            FIXME("got multiple entries\n");
+-
+         /* Directory change notification */
+-        info.data.FileName[info.data.FileNameLength/sizeof(WCHAR)] = 0;
+-
+-        switch (info.data.Action)
++        for (data = &info.data;; data = (FILE_NOTIFY_INFORMATION *)((char *)data + data->NextEntryOffset))
+         {
+-        case FILE_ACTION_ADDED:
+-            TRACE("FILE_ACTION_ADDED %s\n", debugstr_w(info.data.FileName));
+-
+-            GetWindowsDirectoryW(path, MAX_PATH);
+-            lstrcatW(path, tasksW);
+-            lstrcatW(path, info.data.FileName);
+-            add_job(path);
+-            break;
+-
+-        case FILE_ACTION_REMOVED:
+-            TRACE("FILE_ACTION_REMOVED %s\n", debugstr_w(info.data.FileName));
+-            GetWindowsDirectoryW(path, MAX_PATH);
+-            lstrcatW(path, tasksW);
+-            lstrcatW(path, info.data.FileName);
+-            remove_job(path);
+-            break;
+-
+-        case FILE_ACTION_MODIFIED:
+-            TRACE("FILE_ACTION_MODIFIED %s\n", debugstr_w(info.data.FileName));
+-
+-            GetWindowsDirectoryW(path, MAX_PATH);
+-            lstrcatW(path, tasksW);
+-            lstrcatW(path, info.data.FileName);
+-            remove_job(path);
+-            add_job(path);
+-            break;
+-
+-        default:
+-            FIXME("%s: action %#lx not handled\n", debugstr_w(info.data.FileName), info.data.Action);
+-            break;
++            /* the length is 0 when there were more changes than fit */
++            if (data->FileNameLength && data->FileNameLength < sizeof(WCHAR) * MAX_PATH / 2)
++            {
++                GetWindowsDirectoryW(path, MAX_PATH);
++                lstrcatW(path, tasksW);
++                lstrcpynW(path + lstrlenW(path), data->FileName, data->FileNameLength / sizeof(WCHAR) + 1);
++                TRACE("action %lu for %s\n", data->Action, debugstr_w(path));
++
++                switch (data->Action)
++                {
++                case FILE_ACTION_ADDED:
++                case FILE_ACTION_MODIFIED:
++                case FILE_ACTION_RENAMED_NEW_NAME:
++                    add_job(path);
++                    break;
++
++                case FILE_ACTION_REMOVED:
++                case FILE_ACTION_RENAMED_OLD_NAME:
++                    remove_job(path);
++                    break;
++
++                default:
++                    FIXME("%s: action %#lx not handled\n", debugstr_w(path), data->Action);
++                    break;
++                }
++            }
++            if (!data->NextEntryOffset) break;
+         }
+ 
+         check_task_state();
+-
+-        if (get_next_runtime(&period))
+-        {
+-            if (!SetWaitableTimer(htimer, &period, 0, NULL, NULL, FALSE))
+-                ERR("SetWaitableTimer failed\n");
+-        }
++        set_timer(htimer);
+ 
+         memset(&info, 0, sizeof(info));
+         if (!ReadDirectoryChangesW(htasks, &info, sizeof(info), FALSE,
+diff --git a/dlls/schedsvc/tests/atsvcapi.c b/dlls/schedsvc/tests/atsvcapi.c
+index 4903c9d9..53a4bfb7 100644
+--- a/dlls/schedsvc/tests/atsvcapi.c
++++ b/dlls/schedsvc/tests/atsvcapi.c
+@@ -28,6 +28,7 @@
+ /* lmat.h defines those, but other types in that file conflict
+  * with generated atsvc.h typedefs.
+  */
++#define JOB_RUN_PERIODICALLY 0x01
+ #define JOB_ADD_CURRENT_DATE 0x08
+ #define JOB_NONINTERACTIVE   0x10
+ 
+@@ -53,6 +54,15 @@ START_TEST(atsvcapi)
+ {
+     static unsigned char ncalrpc[] = "ncalrpc";
+     static WCHAR task1W[] = L"Task1.exe";
++    static const struct { DWORD days_of_month; BYTE days_of_week, flags; } jobs[] =
++    {
++        { 0, 0, JOB_NONINTERACTIVE },
++        { 0, 0x41, 0 },
++        { 0, 0x7f, JOB_RUN_PERIODICALLY },
++        { 0x40000001, 0, JOB_NONINTERACTIVE },
++        { 0x7fffffff, 0, JOB_NONINTERACTIVE },
++        { 0x00000180, 0x02, JOB_RUN_PERIODICALLY | JOB_NONINTERACTIVE },
++    };
+     HRESULT hr;
+     unsigned char *binding_str;
+     WCHAR server_name[MAX_COMPUTERNAME_LENGTH + 1];
+@@ -170,6 +180,37 @@ skip_tests_delete:
+     ret = NetrJobDel(server_name, jobid, jobid);
+     ok(ret == ERROR_SUCCESS, "NetrJobDel error %lu\n", ret);
+ 
++    for (i = 0; i < ARRAY_SIZE(jobs); i++)
++    {
++        winetest_push_context("job %lu", i);
++
++        info.JobTime = (23 * 60 + 59) * 60 * 1000;
++        info.DaysOfMonth = jobs[i].days_of_month;
++        info.DaysOfWeek = jobs[i].days_of_week;
++        info.Flags = jobs[i].flags;
++        ret = NetrJobAdd(server_name, &info, &jobid);
++        ok(ret == ERROR_SUCCESS, "NetrJobAdd error %lu\n", ret);
++        info2 = NULL;
++        ret = NetrJobGetInfo(server_name, jobid, &info2);
++        ok(ret == ERROR_SUCCESS, "NetrJobGetInfo error %lu\n", ret);
++        if (!ret)
++        {
++            ok(info2->JobTime == info.JobTime, "got %#Ix\n", (SIZE_T)info2->JobTime);
++            ok(info2->DaysOfMonth == info.DaysOfMonth, "got %#lx\n", info2->DaysOfMonth);
++            ok(info2->DaysOfWeek == info.DaysOfWeek, "got %#x\n", info2->DaysOfWeek);
++            ok((info2->Flags & (JOB_RUN_PERIODICALLY | JOB_NONINTERACTIVE)) == info.Flags, "got %#x\n", info2->Flags);
++            ok(!lstrcmpW(info2->Command, info.Command), "got %s\n", wine_dbgstr_w(info2->Command));
++            MIDL_user_free(info2->Command);
++            MIDL_user_free(info2);
++        }
++        ret = NetrJobDel(server_name, jobid, jobid);
++        ok(ret == ERROR_SUCCESS, "NetrJobDel error %lu\n", ret);
++        ret = NetrJobDel(server_name, jobid, jobid);
++        ok(ret == APE_AT_ID_NOT_FOUND, "NetrJobDel error %lu\n", ret);
++
++        winetest_pop_context();
++    }
++
+ skip_tests:
+     SetUnhandledExceptionFilter(old_exception_filter);
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,672 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 12:53:19 +0000
+Subject: [PATCH] loadperf: Install and remove the names of counters.
+
+Setup programs register the counters of their services with lodctr and an
+.ini file. All functions returned success without doing anything, so the
+services didn't find their First Counter value. The names are kept in the
+key Perflib, from where kernelbase adds them to those of the system.
+---
+ dlls/kernelbase/registry.c        |  25 +-
+ dlls/loadperf/Makefile.in         |   1 +
+ dlls/loadperf/loadperf_main.c     | 391 +++++++++++++++++++++++++++++-
+ programs/lodctr/Makefile.in       |   2 +-
+ programs/lodctr/lodctr_main.c     |  60 ++++-
+ programs/unlodctr/Makefile.in     |   2 +-
+ programs/unlodctr/unlodctr_main.c |  45 +++-
+ 7 files changed, 507 insertions(+), 19 deletions(-)
+
+diff --git a/dlls/kernelbase/registry.c b/dlls/kernelbase/registry.c
+index 411456ba..15816660 100644
+--- a/dlls/kernelbase/registry.c
++++ b/dlls/kernelbase/registry.c
+@@ -2227,14 +2227,25 @@ LONG WINAPI RegSetKeyValueA( HKEY hkey, LPCSTR subkey, LPCSTR name, DWORD type,
+  * them in system32\\perfc009.dat and perfh009.dat, we have only the English ones. */
+ static DWORD query_perf_text( BOOL help, DWORD *type, void *data, DWORD *ret_size, BOOL unicode )
+ {
+-    DWORD size = *ret_size, len = 0, i;
++    DWORD size = *ret_size, len = 0, i, added_size = 0;
++    const WCHAR *added = help ? L"Added Help" : L"Added Counter";
+     WCHAR *text;
++    HKEY key;
+ 
+     for (i = 0; i < ARRAY_SIZE(perf_names); i++)
+         len += 6 + wcslen( help ? perf_names[i].help : perf_names[i].name ) + 1;
+     len += 8;
+ 
+-    if (!(text = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return ERROR_OUTOFMEMORY;
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Perflib", 0, KEY_READ, &key ))
++        key = 0;
++    else if (RegQueryValueExW( key, added, NULL, NULL, NULL, &added_size ))
++        added_size = 0;
++
++    if (!(text = RtlAllocateHeap( GetProcessHeap(), 0, (len + 1) * sizeof(WCHAR) + added_size )))
++    {
++        if (key) RegCloseKey( key );
++        return ERROR_OUTOFMEMORY;
++    }
+ 
+     len = 0;
+     if (!help)  /* the first pair has the highest number of the counters that are always present */
+@@ -2250,10 +2261,18 @@ static DWORD query_perf_text( BOOL help, DWORD *type, void *data, DWORD *ret_siz
+         wcscpy( text + len, str );
+         len += wcslen( str ) + 1;
+     }
++    /* loadperf keeps those of other providers there */
++    if (added_size && !RegQueryValueExW( key, added, NULL, NULL, (BYTE *)(text + len), &added_size ))
++    {
++        text[len + added_size / sizeof(WCHAR)] = 0;
++        while (text[len]) len += wcslen( text + len ) + 1;
++    }
+     text[len++] = 0;
++    if (key) RegCloseKey( key );
+ 
+     if (type) *type = REG_MULTI_SZ;
+-    *ret_size = unicode ? len * sizeof(WCHAR) : len;
++    if (unicode) *ret_size = len * sizeof(WCHAR);
++    else RtlUnicodeToMultiByteSize( ret_size, text, len * sizeof(WCHAR) );
+ 
+     if (data && size >= *ret_size)
+     {
+diff --git a/dlls/loadperf/Makefile.in b/dlls/loadperf/Makefile.in
+index fa49ff5e..273d57d4 100644
+--- a/dlls/loadperf/Makefile.in
++++ b/dlls/loadperf/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE    = loadperf.dll
+ IMPORTLIB = loadperf
++IMPORTS   = advapi32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/loadperf/loadperf_main.c b/dlls/loadperf/loadperf_main.c
+index a8ed70bf..bed3596a 100644
+--- a/dlls/loadperf/loadperf_main.c
++++ b/dlls/loadperf/loadperf_main.c
+@@ -20,17 +20,377 @@
+ 
+ 
+ #include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winerror.h"
+ #include "winnls.h"
++#include "wincon.h"
++#include "winreg.h"
++#include "wine/cmdtool.h"
+ #include "wine/debug.h"
+ 
+ #include "loadperf.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(loadperf);
+ 
++#define LOADPERF_FLAGS_DISPLAY_USER_MSGS 8
++
++/* the numbers below are for the counters of the system */
++#define FIRST_FREE_COUNTER 10000
++
++static const WCHAR perflib_key[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Perflib";
++
++/* Windows keeps all names in the values of Perflib\\009. That key stands for the names in kernelbase here,
++ * which adds what it finds in these values of Perflib. */
++static const WCHAR added_names[] = L"Added Counter";
++static const WCHAR added_texts[] = L"Added Help";
++
++struct symbol
++{
++    WCHAR name[128];
++    DWORD offset;
++};
++
++static void WINAPIV message( BOOL quiet, const WCHAR *format, ... )
++{
++    va_list args;
++
++    if (quiet) return;
++    va_start( args, format );
++    write_format( STD_OUTPUT_HANDLE, format, args );
++    va_end( args );
++}
++
++/* the second word of the command line, with or without quotes */
++static WCHAR *get_argument( const WCHAR *cmdline )
++{
++    const WCHAR *end;
++    WCHAR *ret;
++
++    if (!cmdline) return NULL;
++    while (*cmdline && *cmdline != ' ' && *cmdline != '\t')
++    {
++        if (*cmdline == '"' && (end = wcschr( cmdline + 1, '"' ))) cmdline = end;
++        cmdline++;
++    }
++    while (*cmdline == ' ' || *cmdline == '\t') cmdline++;
++    if (*cmdline == '"')
++    {
++        cmdline++;
++        if (!(end = wcschr( cmdline, '"' ))) end = cmdline + wcslen( cmdline );
++    }
++    else
++    {
++        end = cmdline + wcslen( cmdline );
++        while (end > cmdline && (end[-1] == ' ' || end[-1] == '\t')) end--;
++    }
++    if (end == cmdline || !(ret = malloc( (end - cmdline + 1) * sizeof(WCHAR) ))) return NULL;
++    memcpy( ret, cmdline, (end - cmdline) * sizeof(WCHAR) );
++    ret[end - cmdline] = 0;
++    return ret;
++}
++
++static DWORD get_dword( HKEY key, const WCHAR *name, DWORD def )
++{
++    DWORD value, size = sizeof(value);
++
++    return RegGetValueW( key, NULL, name, RRF_RT_REG_DWORD, NULL, &value, &size ) ? def : value;
++}
++
++static DWORD set_dword( HKEY key, const WCHAR *name, DWORD value )
++{
++    return RegSetValueExW( key, name, 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
++}
++
++static DWORD open_performance_key( const WCHAR *driver, HKEY *key )
++{
++    WCHAR path[MAX_PATH];
++
++    if (swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Services\\%s\\Performance", driver ) < 0)
++        return ERROR_INVALID_PARAMETER;
++    return RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_READ | KEY_WRITE, key );
++}
++
++/* reads a list of strings and leaves room for more */
++static WCHAR *read_strings( HKEY key, const WCHAR *name, DWORD extra, DWORD *len )
++{
++    DWORD size = 0;
++    WCHAR *ret;
++
++    if (RegQueryValueExW( key, name, NULL, NULL, NULL, &size )) size = 0;
++    if (!(ret = calloc( size / sizeof(WCHAR) + extra + 2, sizeof(WCHAR) ))) return NULL;
++    if (size && RegQueryValueExW( key, name, NULL, NULL, (BYTE *)ret, &size )) memset( ret, 0, size );
++    for (*len = 0; ret[*len]; ) *len += wcslen( ret + *len ) + 1;
++    return ret;
++}
++
++static DWORD write_strings( HKEY key, const WCHAR *name, WCHAR *strings, DWORD len )
++{
++    strings[len++] = 0;
++    if (len == 1)
++    {
++        DWORD ret = RegDeleteValueW( key, name );
++        return ret == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : ret;
++    }
++    return RegSetValueExW( key, name, 0, REG_MULTI_SZ, (BYTE *)strings, len * sizeof(WCHAR) );
++}
++
++/* removes the pairs whose number is in the range */
++static DWORD remove_strings( HKEY key, const WCHAR *name, DWORD first, DWORD last )
++{
++    DWORD len, ret;
++    WCHAR *strings, *p, *next, *out;
++
++    if (!(strings = read_strings( key, name, 0, &len ))) return ERROR_OUTOFMEMORY;
++    for (p = out = strings; p < strings + len; p = next)
++    {
++        DWORD index = wcstoul( p, NULL, 10 );
++
++        next = p + wcslen( p ) + 1;
++        if (next < strings + len) next += wcslen( next ) + 1;
++        if (index >= first && index <= last) continue;
++        memmove( out, p, (next - p) * sizeof(WCHAR) );
++        out += next - p;
++    }
++    ret = write_strings( key, name, strings, out - strings );
++    free( strings );
++    return ret;
++}
++
++/* reads the #define lines of the header */
++static DWORD read_symbols( const WCHAR *file, struct symbol **ret, UINT *count )
++{
++    HANDLE handle = CreateFileW( file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++    struct symbol *symbols = NULL, *new;
++    struct text_reader reader;
++    WCHAR line[512], *p, *end;
++    UINT len = 0, size = 0;
++    int ch;
++
++    *ret = NULL;
++    *count = 0;
++    if (handle == INVALID_HANDLE_VALUE) return GetLastError();
++    init_text_reader( &reader, handle );
++    do
++    {
++        ch = read_text_char( &reader );
++        if (ch != -1 && ch != '\n')
++        {
++            if (len < ARRAY_SIZE(line) - 1) line[len++] = ch == '\t' || ch == '\r' ? ' ' : ch;
++            continue;
++        }
++        line[len] = 0;
++        len = 0;
++        p = line + wcsspn( line, L" " );
++        if (*p++ != '#') continue;
++        p += wcsspn( p, L" " );
++        if (wcsncmp( p, L"define ", 7 )) continue;
++        p += 7;
++        p += wcsspn( p, L" " );
++        end = p + wcscspn( p, L" " );
++        if (!*end || end - p >= ARRAY_SIZE(symbols->name)) continue;
++        *end++ = 0;
++        end += wcsspn( end, L" (" );
++        if (*end < '0' || *end > '9') continue;
++        if (*count == size)
++        {
++            size = size ? size * 2 : 64;
++            if (!(new = realloc( symbols, size * sizeof(*symbols) )))
++            {
++                free( symbols );
++                CloseHandle( handle );
++                return ERROR_OUTOFMEMORY;
++            }
++            symbols = new;
++        }
++        wcscpy( symbols[*count].name, p );
++        symbols[(*count)++].offset = wcstoul( end, NULL, 0 );
++    } while (ch != -1);
++    CloseHandle( handle );
++    *ret = symbols;
++    return ERROR_SUCCESS;
++}
++
++/* English is what kernelbase has, too */
++static void get_language( const WCHAR *ini, WCHAR *language, UINT size )
++{
++    WCHAR buffer[1024];
++
++    if (!GetPrivateProfileStringW( L"languages", NULL, L"", buffer, ARRAY_SIZE(buffer), ini ) ||
++        GetPrivateProfileStringW( L"languages", L"009", L"", language, size, ini ))
++        wcscpy( buffer, L"009" );
++    lstrcpynW( language, buffer, size );
++}
++
++static WCHAR *get_text( const WCHAR *ini, const WCHAR *symbol, const WCHAR *language, const WCHAR *type, WCHAR *buffer, UINT size )
++{
++    WCHAR key[160];
++
++    swprintf( key, ARRAY_SIZE(key), L"%s_%s_%s", symbol, language, type );
++    GetPrivateProfileStringW( L"text", key, L"", buffer, size, ini );
++    return buffer;
++}
++
++static DWORD install_strings( const WCHAR *file, BOOL quiet )
++{
++    WCHAR ini[MAX_PATH], header[MAX_PATH], driver[MAX_PATH], name[MAX_PATH], language[16], *p;
++    WCHAR *names = NULL, *texts = NULL, *text = NULL;
++    DWORD first, last, base, ret, names_len, texts_len, objects_len = 0;
++    WCHAR objects[1024];
++    struct symbol *symbols = NULL;
++    HKEY perflib = 0, key = 0;
++    UINT i, count, found = 0;
++
++    /* the functions for ini files search files without a path in the Windows directory */
++    if (!GetFullPathNameW( file, ARRAY_SIZE(ini), ini, &p )) return GetLastError();
++    if (GetFileAttributesW( ini ) == INVALID_FILE_ATTRIBUTES)
++    {
++        ret = GetLastError();
++        message( quiet, L"\r\nError: The file %s can't be opened.\r\n", ini );
++        return ret;
++    }
++    GetPrivateProfileStringW( L"info", L"drivername", L"", driver, ARRAY_SIZE(driver), ini );
++    GetPrivateProfileStringW( L"info", L"symbolfile", L"", name, ARRAY_SIZE(name), ini );
++    if (!driver[0] || !name[0])
++    {
++        message( quiet, L"\r\nError: The section [info] of %s doesn't have a drivername and a symbolfile.\r\n", ini );
++        return ERROR_BAD_FORMAT;
++    }
++
++    if ((ret = open_performance_key( driver, &key )))
++    {
++        message( quiet, L"\r\nError: The service '%s' doesn't have a key 'Performance'.\r\n", driver );
++        return ret;
++    }
++    if (!RegQueryValueExW( key, L"First Counter", NULL, NULL, NULL, NULL ))
++    {
++        message( quiet, L"\r\nError: The names of the counters of '%s' are installed already.\r\n", driver );
++        RegCloseKey( key );
++        return ERROR_ALREADY_EXISTS;
++    }
++
++    lstrcpynW( header, ini, ARRAY_SIZE(header) );
++    p = wcsrchr( header, '\\' ) + 1;
++    lstrcpynW( p, wcsrchr( name, '\\' ) ? wcsrchr( name, '\\' ) + 1 : name, ARRAY_SIZE(header) - (p - header) );
++    if (GetFileAttributesW( header ) == INVALID_FILE_ATTRIBUTES) lstrcpynW( header, name, ARRAY_SIZE(header) );
++    if ((ret = read_symbols( header, &symbols, &count )))
++    {
++        message( quiet, L"\r\nError: The file %s can't be opened.\r\n", header );
++        goto done;
++    }
++
++    if ((ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, perflib_key, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &perflib, NULL )))
++        goto done;
++    base = max( get_dword( perflib, L"Last Counter", 0 ), FIRST_FREE_COUNTER );
++    first = last = base + 2;
++
++    ret = ERROR_OUTOFMEMORY;
++    if (!(text = malloc( 4096 * sizeof(WCHAR) ))) goto done;
++    names_len = texts_len = 0;
++    get_language( ini, language, ARRAY_SIZE(language) );
++    for (i = 0; i < count; i++)
++    {
++        names_len += wcslen( get_text( ini, symbols[i].name, language, L"NAME", text, 4096 ) ) + 12;
++        texts_len += wcslen( get_text( ini, symbols[i].name, language, L"HELP", text, 4096 ) ) + 12;
++    }
++    if (!(names = read_strings( perflib, added_names, names_len, &names_len ))) goto done;
++    if (!(texts = read_strings( perflib, added_texts, texts_len, &texts_len ))) goto done;
++
++    for (i = 0; i < count; i++)
++    {
++        WCHAR object[160];
++
++        if (!*get_text( ini, symbols[i].name, language, L"NAME", text, 4096 )) continue;
++        names_len += swprintf( names + names_len, 12, L"%lu", first + symbols[i].offset ) + 1;
++        names_len += swprintf( names + names_len, 4096, L"%s", text ) + 1;
++        if (*get_text( ini, symbols[i].name, language, L"HELP", text, 4096 ))
++        {
++            texts_len += swprintf( texts + texts_len, 12, L"%lu", first + symbols[i].offset + 1 ) + 1;
++            texts_len += swprintf( texts + texts_len, 4096, L"%s", text ) + 1;
++        }
++        last = max( last, first + symbols[i].offset );
++        found++;
++
++        /* the value is ignored, it may be missing */
++        swprintf( object, ARRAY_SIZE(object), L"%s_%s_NAME", symbols[i].name, language );
++        GetPrivateProfileStringW( L"objects", object, L"\1", text, 4096, ini );
++        if (*text != 1 && objects_len + 12 < ARRAY_SIZE(objects))
++            objects_len += swprintf( objects + objects_len, 12, objects_len ? L" %lu" : L"%lu", first + symbols[i].offset );
++    }
++    if (!found)
++    {
++        message( quiet, L"\r\nError: The file %s doesn't have names for the symbols in %s.\r\n", ini, header );
++        ret = ERROR_BAD_FORMAT;
++        goto done;
++    }
++
++    if ((ret = write_strings( perflib, added_names, names, names_len ))) goto done;
++    if ((ret = write_strings( perflib, added_texts, texts, texts_len ))) goto done;
++    if ((ret = set_dword( perflib, L"Last Counter", last ))) goto done;
++    if ((ret = set_dword( perflib, L"Last Help", last + 1 ))) goto done;
++    if ((ret = set_dword( key, L"First Counter", first ))) goto done;
++    if ((ret = set_dword( key, L"Last Counter", last ))) goto done;
++    if ((ret = set_dword( key, L"First Help", first + 1 ))) goto done;
++    if ((ret = set_dword( key, L"Last Help", last + 1 ))) goto done;
++    if (objects_len)
++        ret = RegSetValueExW( key, L"Object List", 0, REG_SZ, (BYTE *)objects, (objects_len + 1) * sizeof(WCHAR) );
++
++done:
++    RegCloseKey( perflib );
++    RegCloseKey( key );
++    free( symbols );
++    free( names );
++    free( texts );
++    free( text );
++    return ret;
++}
++
++static DWORD remove_driver( const WCHAR *driver, BOOL quiet )
++{
++    DWORD first, last, ret;
++    HKEY perflib, key;
++
++    if ((ret = open_performance_key( driver, &key )))
++    {
++        message( quiet, L"\r\nError: The service '%s' doesn't have a key 'Performance'.\r\n", driver );
++        return ret;
++    }
++    first = get_dword( key, L"First Counter", 0 );
++    last = get_dword( key, L"Last Counter", 0 );
++    if (!first || last < first)
++    {
++        message( quiet, L"\r\nError: The names of the counters of '%s' aren't installed.\r\n", driver );
++        RegCloseKey( key );
++        return ERROR_FILE_NOT_FOUND;
++    }
++    message( quiet, L"\r\nRemoving the names and descriptions of the counters of %s.\r\n", driver );
++
++    if (!(ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE, perflib_key, 0, KEY_READ | KEY_WRITE, &perflib )))
++    {
++        ret = remove_strings( perflib, added_names, first, last );
++        if (!ret) ret = remove_strings( perflib, added_texts, first, last + 1 );
++        if (!ret && get_dword( perflib, L"Last Counter", 0 ) == last)
++        {
++            set_dword( perflib, L"Last Counter", first - 2 );
++            set_dword( perflib, L"Last Help", first - 1 );
++        }
++        RegCloseKey( perflib );
++    }
++    if (!ret)
++    {
++        RegDeleteValueW( key, L"First Counter" );
++        RegDeleteValueW( key, L"Last Counter" );
++        RegDeleteValueW( key, L"First Help" );
++        RegDeleteValueW( key, L"Last Help" );
++        RegDeleteValueW( key, L"Object List" );
++    }
++    RegCloseKey( key );
++    return ret;
++}
++
+ static WCHAR *strdupAW(const char *str)
+ {
+     WCHAR *ret = NULL;
+@@ -71,8 +431,15 @@ DWORD WINAPI InstallPerfDllA(LPCSTR computer, LPCSTR ini, ULONG_PTR flags)
+  */
+ DWORD WINAPI InstallPerfDllW(LPCWSTR computer, LPCWSTR ini, ULONG_PTR flags)
+ {
+-    FIXME("(%s, %s, %Ix)\n", debugstr_w(computer), debugstr_w(ini), flags);
+-    return ERROR_SUCCESS;
++    TRACE("(%s, %s, %Ix)\n", debugstr_w(computer), debugstr_w(ini), flags);
++
++    if (computer && !is_this_computer( computer ))
++    {
++        FIXME("remote computers aren't supported\n");
++        return ERROR_CALL_NOT_IMPLEMENTED;
++    }
++    if (!ini) return ERROR_INVALID_PARAMETER;
++    return install_strings( ini, !(flags & LOADPERF_FLAGS_DISPLAY_USER_MSGS) );
+ }
+ 
+ /*************************************************************
+@@ -105,9 +472,15 @@ DWORD WINAPI LoadPerfCounterTextStringsA(LPCSTR cmdline, BOOL quiet)
+  */
+ DWORD WINAPI LoadPerfCounterTextStringsW(LPCWSTR cmdline, BOOL quiet)
+ {
+-    FIXME("(%s, %d): stub\n", debugstr_w(cmdline), quiet);
++    WCHAR *file;
++    DWORD ret;
+ 
+-    return ERROR_SUCCESS;
++    TRACE("(%s, %d)\n", debugstr_w(cmdline), quiet);
++
++    if (!(file = get_argument( cmdline ))) return ERROR_INVALID_PARAMETER;
++    ret = install_strings( file, quiet );
++    free( file );
++    return ret;
+ }
+ 
+ /*************************************************************
+@@ -140,7 +513,13 @@ DWORD WINAPI UnloadPerfCounterTextStringsA(LPCSTR cmdline, BOOL quiet)
+  */
+ DWORD WINAPI UnloadPerfCounterTextStringsW(LPCWSTR cmdline, BOOL quiet)
+ {
+-    FIXME("(%s, %d): stub\n", debugstr_w(cmdline), quiet);
++    WCHAR *driver;
++    DWORD ret;
+ 
+-    return ERROR_SUCCESS;
++    TRACE("(%s, %d)\n", debugstr_w(cmdline), quiet);
++
++    if (!(driver = get_argument( cmdline ))) return ERROR_INVALID_PARAMETER;
++    ret = remove_driver( driver, quiet );
++    free( driver );
++    return ret;
+ }
+diff --git a/programs/lodctr/Makefile.in b/programs/lodctr/Makefile.in
+index 1d7aafa3..66451263 100644
+--- a/programs/lodctr/Makefile.in
++++ b/programs/lodctr/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = lodctr.exe
+ IMPORTS   = loadperf
+ 
+-EXTRADLLFLAGS = -mconsole
++EXTRADLLFLAGS = -mconsole -municode
+ 
+ SOURCES = \
+ 	lodctr_main.c
+diff --git a/programs/lodctr/lodctr_main.c b/programs/lodctr/lodctr_main.c
+index 04623753..f19d79ae 100644
+--- a/programs/lodctr/lodctr_main.c
++++ b/programs/lodctr/lodctr_main.c
+@@ -16,10 +16,62 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include <windows.h>
+-#include <loadperf.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+-int __cdecl main( int argc, char *argv[] )
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "wincon.h"
++#include "loadperf.h"
++
++#include "wine/cmdtool.h"
++
++static int usage(void)
++{
++    output( L"\r\nInstalls the names and descriptions of the performance counters of a service.\r\n\r\n"
++            L"LODCTR file\r\n"
++            L"LODCTR /R\r\n"
++            L"LODCTR /T:service\r\n\r\n"
++            L"  file        The .ini file with the names. The header that defines the numbers has\r\n"
++            L"              to be in the same directory.\r\n"
++            L"  /R          Rebuilds the names of the system's counters.\r\n"
++            L"  /T:service  Trusts the performance DLL of a service.\r\n\r\n" );
++    return 0;
++}
++
++/* Like on Windows the exit code only tells that the arguments are valid. */
++int __cdecl wmain( int argc, WCHAR *argv[] )
+ {
+-    return LoadPerfCounterTextStringsW(GetCommandLineW(), FALSE);
++    WCHAR *cmdline;
++    DWORD ret;
++
++    if (argc < 2 || is_option( argv[1], L"?" )) return usage();
++    if (argv[1][0] == '/' || argv[1][0] == '-')
++    {
++        WCHAR option = argv[1][1] | 0x20;
++
++        if (option == 'r' && !argv[1][2])
++            output( L"\r\nThe names of the system's counters are part of the system, there is nothing to rebuild.\r\n" );
++        else if (option == 't' && argv[1][2] == ':')
++            output( L"\r\nPerformance DLLs aren't validated, every service is trusted.\r\n" );
++        else if (option == 'm' && argv[1][2] == ':')
++            error( L"\r\nError: Counters that are described by a manifest aren't supported.\r\n" );
++        else if ((option == 'r' || option == 's') && argv[1][2] == ':')
++            error( L"\r\nError: Saving and restoring the names in a file isn't supported.\r\n" );
++        else
++        {
++            error( L"\r\nError: Invalid option '%s'.\r\n", argv[1] );
++            return 1;
++        }
++        return 0;
++    }
++
++    if (!(cmdline = malloc( (wcslen( argv[1] ) + 10) * sizeof(WCHAR) ))) return 1;
++    swprintf( cmdline, wcslen( argv[1] ) + 10, L"lodctr \"%s\"", argv[1] );
++    if ((ret = LoadPerfCounterTextStringsW( cmdline, FALSE )))
++        error( L"\r\nThe names of the counters weren't installed, error code %lu: %s\r\n", ret, get_error_text( ret ) );
++    free( cmdline );
++    return 0;
+ }
+diff --git a/programs/unlodctr/Makefile.in b/programs/unlodctr/Makefile.in
+index 458dd618..78191b11 100644
+--- a/programs/unlodctr/Makefile.in
++++ b/programs/unlodctr/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = unlodctr.exe
+ IMPORTS   = loadperf
+ 
+-EXTRADLLFLAGS = -mconsole
++EXTRADLLFLAGS = -mconsole -municode
+ 
+ SOURCES = \
+ 	unlodctr_main.c
+diff --git a/programs/unlodctr/unlodctr_main.c b/programs/unlodctr/unlodctr_main.c
+index 4eb44c1a..abd33360 100644
+--- a/programs/unlodctr/unlodctr_main.c
++++ b/programs/unlodctr/unlodctr_main.c
+@@ -16,10 +16,47 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include <windows.h>
+-#include <loadperf.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+-int __cdecl main( int argc, char *argv[] )
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "wincon.h"
++#include "loadperf.h"
++
++#include "wine/cmdtool.h"
++
++static int usage(void)
+ {
+-    return UnloadPerfCounterTextStringsW(GetCommandLineW(), FALSE);
++    output( L"\r\nRemoves the names and descriptions of the performance counters of a service.\r\n\r\n"
++            L"UNLODCTR service\r\n\r\n" );
++    return 0;
++}
++
++/* Like on Windows the exit code only tells that the arguments are valid. */
++int __cdecl wmain( int argc, WCHAR *argv[] )
++{
++    WCHAR *cmdline;
++    DWORD ret;
++
++    if (argc < 2 || is_option( argv[1], L"?" )) return usage();
++    if (argv[1][0] == '/' || argv[1][0] == '-')
++    {
++        if ((argv[1][1] | 0x20) == 'm' && argv[1][2] == ':')
++        {
++            error( L"\r\nError: Counters that are described by a manifest aren't supported.\r\n" );
++            return 0;
++        }
++        error( L"\r\nError: Invalid option '%s'.\r\n", argv[1] );
++        return 1;
++    }
++
++    if (!(cmdline = malloc( (wcslen( argv[1] ) + 12) * sizeof(WCHAR) ))) return 1;
++    swprintf( cmdline, wcslen( argv[1] ) + 12, L"unlodctr \"%s\"", argv[1] );
++    if ((ret = UnloadPerfCounterTextStringsW( cmdline, FALSE )))
++        error( L"\r\nThe names of the counters weren't removed, error code %lu: %s\r\n", ret, get_error_text( ret ) );
++    free( cmdline );
++    return 0;
+ }
+-- 
+2.43.0
+

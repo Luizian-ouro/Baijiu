@@ -1,0 +1,635 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 12:52:02 +0000
+Subject: [PATCH] wbemprox: Follow associations in both directions.
+
+ASSOCIATORS OF only went from the dependent object to the first antecedent, and
+only if the path was written exactly like in the reference.  Scripts go from
+Win32_DiskDrive to its partitions and then to the drive letters, write paths
+with other quotes and with single backslashes, and choose the class with WHERE.
+---
+ dlls/wbemprox/query.c            | 291 ++++++++++++++++---------------
+ dlls/wbemprox/tests/query.c      | 174 +++++++++++++++++-
+ dlls/wbemprox/wbemprox_private.h |   1 +
+ dlls/wbemprox/wql.y              |   2 +-
+ 4 files changed, 321 insertions(+), 147 deletions(-)
+
+diff --git a/dlls/wbemprox/query.c b/dlls/wbemprox/query.c
+index b3c599b1..ade174ec 100644
+--- a/dlls/wbemprox/query.c
++++ b/dlls/wbemprox/query.c
+@@ -525,40 +525,6 @@ HRESULT eval_cond( const struct table *table, UINT row, const struct expr *cond,
+     return WBEM_E_INVALID_QUERY;
+ }
+ 
+-static WCHAR *build_assoc_query( const WCHAR *class, UINT class_len )
+-{
+-    static const WCHAR fmtW[] = L"SELECT * FROM __ASSOCIATORS WHERE Class='%s'";
+-    UINT len = class_len + ARRAY_SIZE(fmtW);
+-    WCHAR *ret;
+-
+-    if (!(ret = malloc( len * sizeof(WCHAR) ))) return NULL;
+-    swprintf( ret, len, fmtW, class );
+-    return ret;
+-}
+-
+-static HRESULT create_assoc_enum( enum wbm_namespace ns, const WCHAR *class, UINT class_len,
+-                                  IEnumWbemClassObject **iter )
+-{
+-    WCHAR *query;
+-    HRESULT hr;
+-
+-    if (!(query = build_assoc_query( class, class_len ))) return E_OUTOFMEMORY;
+-    hr = exec_query( ns, query, FALSE, iter );
+-    free( query );
+-    return hr;
+-}
+-
+-static WCHAR *build_antecedent_query( const WCHAR *assocclass, const WCHAR *dependent )
+-{
+-    static const WCHAR fmtW[] = L"SELECT Antecedent FROM %s WHERE Dependent='%s'";
+-    UINT len = lstrlenW(assocclass) + lstrlenW(dependent) + ARRAY_SIZE(fmtW);
+-    WCHAR *ret;
+-
+-    if (!(ret = malloc( len * sizeof(WCHAR) ))) return NULL;
+-    swprintf( ret, len, fmtW, assocclass, dependent );
+-    return ret;
+-}
+-
+ static BSTR build_servername(void)
+ {
+     WCHAR server[MAX_COMPUTERNAME_LENGTH + 1], *p;
+@@ -574,163 +540,200 @@ static BSTR build_namespace(void)
+     return SysAllocString( L"ROOT\\CIMV2" );
+ }
+ 
+-static WCHAR *build_canonical_path( const WCHAR *relpath )
++static HRESULT do_query( enum wbm_namespace ns, const WCHAR *str, struct query **ret_query )
+ {
+-    BSTR server, namespace;
+-    WCHAR *ret;
+-    UINT len, i;
++    struct query *query;
++    HRESULT hr;
+ 
+-    if (!(server = build_servername())) return NULL;
+-    if (!(namespace = build_namespace()))
++    if (!(query = create_query( ns ))) return E_OUTOFMEMORY;
++    if ((hr = parse_query( ns, str, &query->view, &query->mem )) != S_OK || (hr = execute_view( query->view )) != S_OK)
+     {
+-        SysFreeString( server );
+-        return NULL;
++        release_query( query );
++        return hr;
+     }
++    *ret_query = query;
++    return S_OK;
++}
+ 
+-    len = ARRAY_SIZE( L"\\\\%s\\%s:" ) + SysStringLen( server ) + SysStringLen( namespace ) + lstrlenW( relpath );
+-    if ((ret = malloc( len * sizeof(WCHAR ) )))
++/* split a path like DeviceID="C:" into the name of the key and its value without quotes and escapes */
++static WCHAR *get_path_key( const struct path *path, WCHAR **value )
++{
++    WCHAR *key, *start, *end, *p;
++
++    if (!path->filter || !(key = wcsdup( path->filter ))) return NULL;
++    if (!(start = wcschr( key, '=' )))
+     {
+-        len = swprintf( ret, len, L"\\\\%s\\%s:", server, namespace );
+-        for (i = 0; i < lstrlenW( relpath ); i ++)
+-        {
+-            if (relpath[i] == '\'') ret[len++] = '"';
+-            else ret[len++] = relpath[i];
+-        }
+-        ret[len] = 0;
++        free( key );
++        return NULL;
++    }
++    for (end = start; end > key && end[-1] == ' '; end--) {}
++    *end = 0;
++    for (start++; *start == ' '; start++) {}
++    end = start + lstrlenW( start );
++    while (end > start && end[-1] == ' ') end--;
++    if (end - start >= 2 && (*start == '"' || *start == '\'') && end[-1] == *start)
++    {
++        start++;
++        end--;
+     }
++    *end = 0;
+ 
+-    SysFreeString( server );
+-    SysFreeString( namespace );
+-    return ret;
++    *value = start;
++    if (is_escaped( start, end - start ))
++    {
++        for (p = start; *start; *p++ = *start++) if (*start == '\\' && start[1]) start++;
++        *p = 0;
++    }
++    return key;
+ }
+ 
+-static HRESULT get_antecedent( enum wbm_namespace ns, const WCHAR *assocclass, const WCHAR *dependent, BSTR *ret )
++/* scripts write paths with other quotes than the ones in references, and with single backslashes */
++static BOOL is_reference_to( const WCHAR *ref, const struct path *path )
+ {
+-    WCHAR *fullpath, *str;
+-    IEnumWbemClassObject *iter = NULL;
+-    IWbemClassObject *obj;
+-    HRESULT hr = E_OUTOFMEMORY;
+-    ULONG count;
+-    VARIANT var;
+-
+-    if (!(fullpath = build_canonical_path( dependent ))) return E_OUTOFMEMORY;
+-    if (!(str = build_antecedent_query( assocclass, fullpath ))) goto done;
+-    if ((hr = exec_query( ns, str, FALSE, &iter )) != S_OK) goto done;
++    WCHAR *key, *key2 = NULL, *value, *value2;
++    struct path *path2;
++    BOOL ret = FALSE;
+ 
+-    IEnumWbemClassObject_Next( iter, WBEM_INFINITE, 1, &obj, &count );
+-    if (!count)
++    if (!ref || parse_path( ref, &path2 ) != S_OK) return FALSE;
++    if (!wcsicmp( path->class, path2->class ) && (key = get_path_key( path, &value )))
+     {
+-        *ret = NULL;
+-        goto done;
++        if ((key2 = get_path_key( path2, &value2 ))) ret = !wcsicmp( key, key2 ) && !wcsicmp( value, value2 );
++        free( key2 );
++        free( key );
+     }
++    free_path( path2 );
++    return ret;
++}
+ 
+-    hr = IWbemClassObject_Get( obj, L"Antecedent", 0, &var, NULL, NULL );
+-    IWbemClassObject_Release( obj );
+-    if (hr != S_OK) goto done;
+-    *ret = V_BSTR( &var );
++static HRESULT append_object( struct view *view, const WCHAR *ref )
++{
++    struct query *query = NULL;
++    struct table *table;
++    struct path *path;
++    WCHAR *str;
++    UINT *result;
++    HRESULT hr;
+ 
+-done:
+-    if (iter) IEnumWbemClassObject_Release( iter );
++    if ((hr = parse_path( ref, &path )) != S_OK) return hr;
++    str = query_from_path( path );
++    free_path( path );
++    if (!str) return E_OUTOFMEMORY;
++    hr = do_query( view->ns, str, &query );
+     free( str );
+-    free( fullpath );
++    if (hr != S_OK) return hr;
++
++    if (query->view->result_count)
++    {
++        if (!(result = realloc( view->result, (view->table_count + 1) * sizeof(*result) ))) hr = E_OUTOFMEMORY;
++        else
++        {
++            view->result = result;
++            view->result[view->table_count] = query->view->result[0];
++            table = grab_table( query->view->table[0] );
++            if ((hr = append_table( view, table )) != S_OK) release_table( table );
++            else view->result_count = view->table_count;
++        }
++    }
++    release_query( query );
+     return hr;
+ }
+ 
+-static HRESULT do_query( enum wbm_namespace ns, const WCHAR *str, struct query **ret_query )
++/* add the objects on the other side of an association */
++static HRESULT append_associators( struct view *view, const struct path *path, const WCHAR *assocclass,
++                                   const WCHAR *role, const WCHAR *result_role )
+ {
++    static const WCHAR selectW[] = L"SELECT * FROM %s";
++    UINT i, len = lstrlenW( assocclass ) + ARRAY_SIZE(selectW);
+     struct query *query;
++    WCHAR *str;
+     HRESULT hr;
+ 
+-    if (!(query = create_query( ns ))) return E_OUTOFMEMORY;
+-    if ((hr = parse_query( ns, str, &query->view, &query->mem )) != S_OK || (hr = execute_view( query->view )) != S_OK)
++    if (!(str = malloc( len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    swprintf( str, len, selectW, assocclass );
++    hr = do_query( view->ns, str, &query );
++    free( str );
++    if (hr != S_OK) return hr;
++
++    for (i = 0; i < query->view->result_count && hr == S_OK; i++)
+     {
+-        release_query( query );
+-        return hr;
++        VARIANT ref, result;
++
++        if (get_propval( query->view, i, role, &ref, NULL, NULL ) != S_OK) continue;
++        if (V_VT( &ref ) == VT_BSTR && is_reference_to( V_BSTR( &ref ), path ) &&
++            get_propval( query->view, i, result_role, &result, NULL, NULL ) == S_OK)
++        {
++            if (V_VT( &result ) == VT_BSTR) hr = append_object( view, V_BSTR( &result ) );
++            VariantClear( &result );
++        }
++        VariantClear( &ref );
+     }
+-    *ret_query = query;
+-    return S_OK;
++    release_query( query );
++    return hr;
+ }
+ 
+-static HRESULT get_antecedent_table( enum wbm_namespace ns, const WCHAR *assocclass, const WCHAR *dependent,
+-                                     struct table **table )
++static BOOL match_keywords( const struct view *view, const WCHAR *assocclass, const WCHAR *result_class,
++                            const WCHAR *role, const WCHAR *result_role )
+ {
+-    BSTR antecedent = NULL;
+-    struct path *path = NULL;
+-    WCHAR *str = NULL;
+-    struct query *query = NULL;
+-    HRESULT hr;
++    const struct keyword *keyword;
+ 
+-    if ((hr = get_antecedent( ns, assocclass, dependent, &antecedent )) != S_OK) return hr;
+-    if (!antecedent)
+-    {
+-        *table = NULL;
+-        return S_OK;
+-    }
+-    if ((hr = parse_path( antecedent, &path )) != S_OK) goto done;
+-    if (!(str = query_from_path( path )))
++    for (keyword = view->keywordlist; keyword; keyword = keyword->next)
+     {
+-        hr = E_OUTOFMEMORY;
+-        goto done;
+-    }
+-
+-    if ((hr = do_query( ns, str, &query )) != S_OK) goto done;
+-    if (query->view->table_count) *table = grab_table( query->view->table[0] );
+-    else *table = NULL;
++        const WCHAR *value;
+ 
+-done:
+-    if (query) release_query( query );
+-    free_path( path );
+-    SysFreeString( antecedent );
+-    free( str );
+-    return hr;
++        if (!wcsicmp( keyword->name, L"AssocClass" )) value = assocclass;
++        else if (!wcsicmp( keyword->name, L"ResultClass" )) value = result_class;
++        else if (!wcsicmp( keyword->name, L"Role" )) value = role;
++        else if (!wcsicmp( keyword->name, L"ResultRole" )) value = result_role;
++        else
++        {
++            FIXME( "ignoring keyword %s\n", debugstr_w(keyword->name) );
++            continue;
++        }
++        if (!keyword->value || wcsicmp( keyword->value, value )) return FALSE;
++    }
++    return TRUE;
+ }
+ 
+ static HRESULT exec_assoc_view( struct view *view )
+ {
+-    IEnumWbemClassObject *iter = NULL;
++    struct query *query;
+     struct path *path;
+     HRESULT hr;
++    UINT i;
+ 
+-    if (view->keywordlist) FIXME( "ignoring keywords\n" );
+     if ((hr = parse_path( view->path, &path )) != S_OK) return hr;
+-
+-    if ((hr = create_assoc_enum( view->ns, path->class, path->class_len, &iter )) != S_OK) goto done;
+-    for (;;)
++    if ((hr = do_query( view->ns, L"SELECT * FROM __ASSOCIATORS", &query )) != S_OK)
+     {
+-        ULONG count;
+-        IWbemClassObject *obj;
+-        struct table *table;
+-        VARIANT var;
+-
+-        IEnumWbemClassObject_Next( iter, WBEM_INFINITE, 1, &obj, &count );
+-        if (!count) break;
+-
+-        if ((hr = IWbemClassObject_Get( obj, L"AssocClass", 0, &var, NULL, NULL )) != S_OK)
+-        {
+-            IWbemClassObject_Release( obj );
+-            goto done;
+-        }
+-        IWbemClassObject_Release( obj );
++        free_path( path );
++        return hr;
++    }
+ 
+-        hr = get_antecedent_table( view->ns, V_BSTR(&var), view->path, &table );
+-        VariantClear( &var );
+-        if (hr != S_OK) goto done;
++    for (i = 0; i < query->view->result_count && hr == S_OK; i++)
++    {
++        VARIANT assocclass, dependent, antecedent;
+ 
+-        if (table && (hr = append_table( view, table )) != S_OK)
++        VariantInit( &assocclass );
++        VariantInit( &dependent );
++        VariantInit( &antecedent );
++        if ((hr = get_propval( query->view, i, L"AssocClass", &assocclass, NULL, NULL )) == S_OK &&
++            (hr = get_propval( query->view, i, L"Class", &dependent, NULL, NULL )) == S_OK &&
++            (hr = get_propval( query->view, i, L"Associator", &antecedent, NULL, NULL )) == S_OK)
+         {
+-            release_table( table );
+-            goto done;
++            const WCHAR *class = V_BSTR( &assocclass );
++
++            if (!wcsicmp( path->class, V_BSTR( &dependent ) ) &&
++                match_keywords( view, class, V_BSTR( &antecedent ), L"Dependent", L"Antecedent" ))
++                hr = append_associators( view, path, class, L"Dependent", L"Antecedent" );
++            if (hr == S_OK && !wcsicmp( path->class, V_BSTR( &antecedent ) ) &&
++                match_keywords( view, class, V_BSTR( &dependent ), L"Antecedent", L"Dependent" ))
++                hr = append_associators( view, path, class, L"Antecedent", L"Dependent" );
+         }
++        VariantClear( &assocclass );
++        VariantClear( &dependent );
++        VariantClear( &antecedent );
+     }
+ 
+-    if (view->table_count)
+-    {
+-        if (!(view->result = calloc( view->table_count, sizeof(UINT) ))) hr = E_OUTOFMEMORY;
+-        else view->result_count = view->table_count;
+-    }
+-
+-done:
+-    if (iter) IEnumWbemClassObject_Release( iter );
++    release_query( query );
+     free_path( path );
+     return hr;
+ }
+diff --git a/dlls/wbemprox/tests/query.c b/dlls/wbemprox/tests/query.c
+index eb7d5bfe..03481d74 100644
+--- a/dlls/wbemprox/tests/query.c
++++ b/dlls/wbemprox/tests/query.c
+@@ -20,6 +20,8 @@
+ 
+ #include <stdio.h>
+ #include "windows.h"
++#include "winioctl.h"
++#include "ntddstor.h"
+ #include "ocidl.h"
+ #include "sddl.h"
+ #include "initguid.h"
+@@ -280,6 +282,51 @@ static void test_IWbemClassObject_Next( IWbemServices *services )
+ }
+ 
+ 
++static WCHAR *get_string_property( IWbemClassObject *obj, const WCHAR *name )
++{
++    WCHAR *ret = NULL;
++    VARIANT val;
++    HRESULT hr;
++
++    VariantInit( &val );
++    hr = IWbemClassObject_Get( obj, name, 0, &val, NULL, NULL );
++    ok( hr == S_OK, "%s: got %#lx\n", debugstr_w(name), hr );
++    if (V_VT( &val ) == VT_BSTR) ret = wcsdup( V_BSTR( &val ) );
++    VariantClear( &val );
++    return ret;
++}
++
++/* returns the number of objects, and a property of one of them */
++static UINT count_objects( IWbemServices *services, const WCHAR *query, const WCHAR *class, const WCHAR *name, WCHAR **value )
++{
++    BSTR wql = SysAllocString( L"wql" ), str = SysAllocString( query );
++    IEnumWbemClassObject *result;
++    IWbemClassObject *obj;
++    UINT ret = 0;
++    ULONG count;
++    HRESULT hr;
++
++    *value = NULL;
++    hr = IWbemServices_ExecQuery( services, wql, str, 0, NULL, &result );
++    ok( hr == S_OK, "%s: got %#lx\n", debugstr_w(query), hr );
++    SysFreeString( wql );
++    SysFreeString( str );
++    if (hr != S_OK) return 0;
++    while (IEnumWbemClassObject_Next( result, 10000, 1, &obj, &count ) == S_OK)
++    {
++        WCHAR *name2 = get_string_property( obj, L"__CLASS" );
++
++        ok( name2 && !wcscmp( name2, class ), "%s: got %s\n", debugstr_w(query), debugstr_w(name2) );
++        free( name2 );
++        free( *value );
++        *value = get_string_property( obj, name );
++        IWbemClassObject_Release( obj );
++        ret++;
++    }
++    IEnumWbemClassObject_Release( result );
++    return ret;
++}
++
+ static void test_associators( IWbemServices *services )
+ {
+     static const WCHAR *test[] =
+@@ -292,9 +339,10 @@ static void test_associators( IWbemServices *services )
+         L"ASSOCIATORS OF {Win32_LogicalDisk.DeviceID=\"C:\"} WHERE ClassDefsOnly",
+         L"ASSOCIATORS OF {Win32_LogicalDisk.DeviceID=\"C:\"} WHERE ClassDefsOnly AssocClass = Win32_LogicalDiskToPartition",
+     };
++    WCHAR *partition, *disk, *str, query[256], *p;
+     HRESULT hr;
+     IEnumWbemClassObject *result;
+-    UINT i;
++    UINT i, count;
+ 
+     for (i = 0; i < ARRAY_SIZE( test ); i++)
+     {
+@@ -302,6 +350,58 @@ static void test_associators( IWbemServices *services )
+         ok( hr == S_OK, "query %u failed: %#lx\n", i, hr );
+         if (result) IEnumWbemClassObject_Release( result );
+     }
++
++    /* from the drive to the disk */
++    count = count_objects( services, L"ASSOCIATORS OF {Win32_LogicalDisk.DeviceID='C:'} WHERE AssocClass = "
++                           "Win32_LogicalDiskToPartition", L"Win32_DiskPartition", L"DeviceID", &partition );
++    ok( count == 1, "got %u\n", count );
++    if (!partition)
++    {
++        skip( "C: isn't on a partition\n" );
++        return;
++    }
++    swprintf( query, ARRAY_SIZE(query), L"ASSOCIATORS OF {Win32_DiskPartition.DeviceID='%s'} WHERE AssocClass = "
++              "Win32_DiskDriveToDiskPartition", partition );
++    count = count_objects( services, query, L"Win32_DiskDrive", L"DeviceID", &disk );
++    ok( count == 1, "got %u\n", count );
++    swprintf( query, ARRAY_SIZE(query), L"ASSOCIATORS OF {Win32_DiskPartition.DeviceID='%s'} WHERE ResultClass = "
++              "Win32_DiskDrive", partition );
++    count = count_objects( services, query, L"Win32_DiskDrive", L"DeviceID", &str );
++    ok( count == 1, "got %u\n", count );
++    ok( str && disk && !wcscmp( str, disk ), "got %s, %s\n", debugstr_w(str), debugstr_w(disk) );
++    free( str );
++
++    /* and back */
++    swprintf( query, ARRAY_SIZE(query), L"ASSOCIATORS OF {Win32_DiskPartition.DeviceID='%s'} WHERE AssocClass = "
++              "Win32_LogicalDiskToPartition", partition );
++    count = count_objects( services, query, L"Win32_LogicalDisk", L"DeviceID", &str );
++    ok( count == 1, "got %u\n", count );
++    ok( str && !wcscmp( str, L"C:" ), "got %s\n", debugstr_w(str) );
++    free( str );
++    swprintf( query, ARRAY_SIZE(query), L"ASSOCIATORS OF {Win32_DiskDrive.DeviceID='%s'} WHERE AssocClass = "
++              "Win32_DiskDriveToDiskPartition", disk );
++    count = count_objects( services, query, L"Win32_DiskPartition", L"DeviceID", &str );
++    ok( count, "got %u\n", count );
++    free( str );
++    p = query + swprintf( query, ARRAY_SIZE(query), L"ASSOCIATORS OF {Win32_DiskDrive.DeviceID=\"" );
++    for (i = 0; disk && disk[i]; i++)
++    {
++        if (disk[i] == '\\') *p++ = '\\';
++        *p++ = disk[i];
++    }
++    wcscpy( p, L"\"} WHERE Role = Antecedent" );
++    ok( count_objects( services, query, L"Win32_DiskPartition", L"DeviceID", &str ) == count, "wrong count\n" );
++    free( str );
++
++    count = count_objects( services, L"ASSOCIATORS OF {Win32_LogicalDisk.DeviceID='C:'} WHERE AssocClass = "
++                           "Win32_DiskDriveToDiskPartition", L"", L"DeviceID", &str );
++    ok( !count, "got %u\n", count );
++    free( str );
++    count = count_objects( services, L"ASSOCIATORS OF {Win32_LogicalDisk.DeviceID='1:'}", L"", L"DeviceID", &str );
++    ok( !count, "got %u\n", count );
++    free( str );
++    free( disk );
++    free( partition );
+ }
+ 
+ static void test_IEnumWbemClassObject_Next( IWbemServices *services )
+@@ -2733,20 +2833,62 @@ static void test_Win32_DiskDrive( IWbemServices *services )
+     IWbemClassObject *obj;
+     HRESULT hr;
+     DWORD count;
++    UINT boot;
++    WCHAR *str;
+ 
+     hr = IWbemServices_ExecQuery( services, wql, query, 0, NULL, &result );
+     ok( hr == S_OK, "got %#lx\n", hr );
+ 
+     for (;;)
+     {
++        char buffer[1024] = "";
++        STORAGE_DEVICE_DESCRIPTOR *desc = (STORAGE_DEVICE_DESCRIPTOR *)buffer;
++        STORAGE_PROPERTY_QUERY prop = { StorageDeviceProperty, PropertyStandardQuery };
++        WCHAR *id, *serial, serial2[256] = L"", media[256];
++        HANDLE file;
++
+         hr = IEnumWbemClassObject_Next( result, 10000, 1, &obj, &count );
+         if (hr != S_OK) break;
+ 
++        check_property( obj, L"BytesPerSector", VT_I4, CIM_UINT32 );
++        check_property( obj, L"Capabilities", VT_ARRAY | VT_I4, CIM_FLAG_ARRAY | CIM_UINT16 );
+         check_property( obj, L"DeviceID", VT_BSTR, CIM_STRING );
++        check_property( obj, L"Index", VT_I4, CIM_UINT32 );
++        check_property( obj, L"InterfaceType", VT_BSTR, CIM_STRING );
++        check_property( obj, L"MediaType", VT_BSTR, CIM_STRING );
++        check_property( obj, L"Model", VT_BSTR, CIM_STRING );
++        check_property( obj, L"Partitions", VT_I4, CIM_UINT32 );
++        check_property( obj, L"PNPDeviceID", VT_BSTR, CIM_STRING );
++        check_property( obj, L"Size", VT_BSTR, CIM_UINT64 );
++        check_property( obj, L"TotalSectors", VT_BSTR, CIM_UINT64 );
++
++        /* the disk says the same */
++        id = get_string_property( obj, L"DeviceID" );
++        serial = get_string_property( obj, L"SerialNumber" );
++        file = CreateFileW( id, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++        ok( file != INVALID_HANDLE_VALUE, "failed to open %s, error %lu\n", debugstr_w(id), GetLastError() );
++        ok( DeviceIoControl( file, IOCTL_STORAGE_QUERY_PROPERTY, &prop, sizeof(prop), buffer, sizeof(buffer), &count, NULL ),
++            "failed to query %s, error %lu\n", debugstr_w(id), GetLastError() );
++        CloseHandle( file );
++        if (desc->SerialNumberOffset)
++            MultiByteToWideChar( CP_ACP, 0, buffer + desc->SerialNumberOffset, -1, serial2, ARRAY_SIZE(serial2) );
++        ok( !wcscmp( serial ? serial : L"", serial2 ), "%s: got %s, %s\n", debugstr_w(id), debugstr_w(serial), debugstr_w(serial2) );
++        free( serial );
++
++        swprintf( media, ARRAY_SIZE(media), L"SELECT * FROM Win32_PhysicalMedia WHERE Tag = '%s'", id );
++        ok( count_objects( services, media, L"Win32_PhysicalMedia", L"SerialNumber", &serial ) == 1, "%s: not found\n", debugstr_w(id) );
++        ok( !wcscmp( serial ? serial : L"", serial2 ), "%s: got %s, %s\n", debugstr_w(id), debugstr_w(serial), debugstr_w(serial2) );
++        free( serial );
++        free( id );
+         IWbemClassObject_Release( obj );
+     }
+-
+     IEnumWbemClassObject_Release( result );
++
++    boot = count_objects( services, L"SELECT * FROM Win32_DiskPartition WHERE BootPartition = TRUE",
++                          L"Win32_DiskPartition", L"Type", &str );
++    ok( boot, "no boot partition\n" );
++    free( str );
++
+     SysFreeString( query );
+     SysFreeString( wql );
+ }
+@@ -3117,6 +3259,34 @@ static void test_MSFT_PhysicalDisk( IWbemLocator *locator )
+     }
+ 
+     IEnumWbemClassObject_Release( result );
++
++    SysFreeString( query );
++    query = SysAllocString( L"SELECT * FROM MSFT_Disk" );
++    hr = IWbemServices_ExecQuery( services, wql, query, 0, NULL, &result );
++    ok( hr == S_OK || broken( hr == WBEM_E_INVALID_CLASS ), "got %#lx\n", hr );
++    while (hr == S_OK && IEnumWbemClassObject_Next( result, 10000, 1, &obj, &count ) == S_OK)
++    {
++        check_property( obj, L"AllocatedSize", VT_BSTR, CIM_UINT64 );
++        check_property( obj, L"BusType", VT_I4, CIM_UINT16 );
++        check_property( obj, L"FriendlyName", VT_BSTR, CIM_STRING );
++        check_property_nullable( obj, L"Guid", VT_BSTR, CIM_STRING );
++        check_property( obj, L"HealthStatus", VT_I4, CIM_UINT16 );
++        check_property( obj, L"IsBoot", VT_BOOL, CIM_BOOLEAN );
++        check_property( obj, L"IsSystem", VT_BOOL, CIM_BOOLEAN );
++        check_property( obj, L"LargestFreeExtent", VT_BSTR, CIM_UINT64 );
++        check_property( obj, L"LogicalSectorSize", VT_I4, CIM_UINT32 );
++        check_property( obj, L"Number", VT_I4, CIM_UINT32 );
++        check_property( obj, L"NumberOfPartitions", VT_I4, CIM_UINT32 );
++        check_property( obj, L"OperationalStatus", VT_ARRAY | VT_I4, CIM_FLAG_ARRAY | CIM_UINT16 );
++        check_property( obj, L"PartitionStyle", VT_I4, CIM_UINT16 );
++        check_property( obj, L"Path", VT_BSTR, CIM_STRING );
++        check_property_nullable( obj, L"SerialNumber", VT_BSTR, CIM_STRING );
++        check_property( obj, L"Size", VT_BSTR, CIM_UINT64 );
++        check_property( obj, L"UniqueId", VT_BSTR, CIM_STRING );
++        IWbemClassObject_Release( obj );
++    }
++    if (hr == S_OK) IEnumWbemClassObject_Release( result );
++
+     IWbemServices_Release( services );
+     SysFreeString( wql );
+     SysFreeString( path );
+diff --git a/dlls/wbemprox/wbemprox_private.h b/dlls/wbemprox/wbemprox_private.h
+index 16ceb6f1..cbe12966 100644
+--- a/dlls/wbemprox/wbemprox_private.h
++++ b/dlls/wbemprox/wbemprox_private.h
+@@ -217,6 +217,7 @@ struct query *addref_query( struct query * );
+ void release_query( struct query *query );
+ BOOL is_known_class( IEnumWbemClassObject * );
+ HRESULT exec_query( enum wbm_namespace, const WCHAR *, BOOL, IEnumWbemClassObject ** );
++BOOL is_escaped( const WCHAR *, int );
+ HRESULT parse_query( enum wbm_namespace, const WCHAR *, struct view **, struct list * );
+ HRESULT create_view( enum view_type, enum wbm_namespace, const WCHAR *, const struct keyword *, const WCHAR *,
+                      const struct property *, const struct expr *, struct view ** );
+diff --git a/dlls/wbemprox/wql.y b/dlls/wbemprox/wql.y
+index 3b1a22bc..e5aeb64c 100644
+--- a/dlls/wbemprox/wql.y
++++ b/dlls/wbemprox/wql.y
+@@ -79,7 +79,7 @@ static struct keyword *alloc_keyword( struct parser *parser, const WCHAR *name,
+ }
+ 
+ /* backslashes are doubled in queries, but not everyone does it */
+-static BOOL is_escaped( const WCHAR *str, int len )
++BOOL is_escaped( const WCHAR *str, int len )
+ {
+     int i, count = 0;
+ 
+-- 
+2.43.0
+

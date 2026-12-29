@@ -1,0 +1,582 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 12:45:02 +0000
+Subject: [PATCH] mountmgr.sys: Register disks with setupapi and give every
+ disk a serial number.
+
+Programs look for disks with SetupDiGetClassDevs(GUID_DEVINTERFACE_DISK), but
+there were none.  The disks now have ids that are made from their name and
+serial number, so that they stay the same when Linux finds the disks in another
+order, and they come and go with the disks.
+
+Many virtual disks, and the disk of containers where sysfs shows none, have no
+serial number.  They get one from the id of the Windows installation, which is
+created if it doesn't exist yet, since advapi32 would create it only later and
+the number would change then.  The page of SCSI with the serial number is read
+where udev doesn't have it.
+---
+ dlls/mountmgr.sys/Makefile.in |   3 +-
+ dlls/mountmgr.sys/device.c    |  97 +++++++++++---
+ dlls/mountmgr.sys/diskpnp.c   | 240 ++++++++++++++++++++++++++++++++++
+ dlls/mountmgr.sys/mountmgr.c  |   1 +
+ dlls/mountmgr.sys/mountmgr.h  |   9 ++
+ dlls/mountmgr.sys/sysfs.c     |  29 +++-
+ 6 files changed, 361 insertions(+), 18 deletions(-)
+ create mode 100644 dlls/mountmgr.sys/diskpnp.c
+
+diff --git a/dlls/mountmgr.sys/Makefile.in b/dlls/mountmgr.sys/Makefile.in
+index cd98ea7b..e66d2a01 100644
+--- a/dlls/mountmgr.sys/Makefile.in
++++ b/dlls/mountmgr.sys/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = mountmgr.sys
+ UNIXLIB   = mountmgr.so
+ IMPORTS   = uuid advapi32 ntoskrnl
+-DELAYIMPORTS = user32
++DELAYIMPORTS = setupapi user32
+ UNIX_CFLAGS  = $(DBUS_CFLAGS) $(HAL_CFLAGS)
+ UNIX_LIBS    = $(DISKARBITRATION_LIBS) $(SYSTEMCONFIGURATION_LIBS) $(CORESERVICES_LIBS) $(SECURITY_LIBS)
+ 
+@@ -13,6 +13,7 @@ SOURCES = \
+ 	dbus.c \
+ 	device.c \
+ 	diskarb.c \
++	diskpnp.c \
+ 	harddisk.c \
+ 	mountmgr.c \
+ 	sysfs.c \
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+index 035cc894..e9fed88e 100644
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -97,6 +97,9 @@ struct harddisk
+     struct list           entry;       /* entry in harddisks list */
+     struct disk_device   *device;      /* disk device */
+     HANDLE                directory;   /* object directory with its devices */
++    UINT                  place;       /* part of the device id */
++    UNICODE_STRING        link;        /* device interface, if it is registered */
++    BOOL                  registered;
+     struct disk_info      info;
+ };
+ 
+@@ -126,6 +129,7 @@ struct dos_drive
+ static struct list drives_list = LIST_INIT(drives_list);
+ static struct list volumes_list = LIST_INIT(volumes_list);
+ static struct list harddisks_list = LIST_INIT(harddisks_list);
++static struct list removed_harddisks = LIST_INIT(removed_harddisks);
+ 
+ static DRIVER_OBJECT *disk_driver;
+ static DRIVER_OBJECT *serial_driver;
+@@ -824,7 +828,7 @@ static struct harddisk *create_harddisk( const struct disk_info *info )
+ {
+     OBJECT_ATTRIBUTES attr;
+     struct disk_device *device;
+-    struct harddisk *disk, *other;
++    struct harddisk *disk, *other, *same;
+     DEVICE_OBJECT *dev_obj;
+     UNICODE_STRING name;
+     WCHAR buffer[64];
+@@ -837,6 +841,14 @@ static struct harddisk *create_harddisk( const struct disk_info *info )
+     }
+     if (!(disk = calloc( 1, sizeof(*disk) ))) return NULL;
+     disk->info = *info;
++    set_disk_serial( &disk->info );
++    disk->place = get_disk_place( &disk->info, FALSE );
++    LIST_FOR_EACH_ENTRY( same, &harddisks_list, struct harddisk, entry )
++    {
++        if (same->place != disk->place) continue;
++        disk->place = get_disk_place( &disk->info, TRUE );
++        break;
++    }
+ 
+     swprintf( buffer, ARRAY_SIZE(buffer), L"\\Device\\Harddisk%u", number );
+     RtlInitUnicodeString( &name, buffer );
+@@ -893,23 +905,13 @@ static struct harddisk *get_harddisk( const char *name )
+     }
+     else
+     {
+-        WCHAR guid[40] = L"{";
+-        DWORD size = sizeof(guid) - 2 * sizeof(WCHAR);
+-        UNICODE_STRING str;
+-
+         strcpy( info->product, "Virtual Disk" );
+         info->sector_size = info->physical_sector_size = 512;
+         info->bus  = BusTypeScsi;
+         info->trim = TRUE;
+         info->gpt  = TRUE;
+         info->size = 2 * 1024 * 1024;
+-        if (!RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Cryptography", L"MachineGuid",
+-                           RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, guid + 1, &size ))
+-        {
+-            wcscat( guid, L"}" );
+-            RtlInitUnicodeString( &str, guid );
+-            RtlGUIDFromString( &str, &info->id );
+-        }
++        get_machine_guid( &info->id );
+         disk = create_harddisk( info );
+     }
+     free( info );
+@@ -939,6 +941,7 @@ static void reload_harddisk( struct harddisk *disk )
+             }
+             part->volumes = old->volumes;
+         }
++        set_disk_serial( info );
+         disk->info = *info;
+     }
+     free( info );
+@@ -1028,9 +1031,11 @@ static void update_harddisks( const struct harddisk *keep )
+         LIST_FOR_EACH_ENTRY( volume, &volumes_list, struct volume, entry )
+             if (volume->device->disk == disk) release_volume_disk( volume->device );
+         list_remove( &disk->entry );
++        if (disk->registered) unregister_harddisk( &disk->info, disk->place );
+         delete_disk_device( disk->device );
+         NtClose( disk->directory );
+-        free( disk );
++        if (disk->link.Buffer) list_add_tail( &removed_harddisks, &disk->entry );
++        else free( disk );
+     }
+ 
+     /* what is still mounted there needs another one */
+@@ -1038,6 +1043,52 @@ static void update_harddisks( const struct harddisk *keep )
+         if (!volume->device->disk) set_volume_disk( volume->device, volume->device->unix_device );
+ }
+ 
++/* Tell programs about new disks and the ones that are gone.  They may ask the disks something at once, so
++ * device_section must not be held. */
++void update_harddisk_interfaces(void)
++{
++    static CRITICAL_SECTION interface_section = { NULL, -1, 0, 0, 0, 0 };
++    struct harddisk *disk;
++    DEVICE_OBJECT *device;
++    UNICODE_STRING link;
++    struct list *ptr;
++
++    EnterCriticalSection( &interface_section );
++    for (;;)
++    {
++        EnterCriticalSection( &device_section );
++        if ((ptr = list_head( &removed_harddisks )))
++        {
++            disk = LIST_ENTRY( ptr, struct harddisk, entry );
++            list_remove( &disk->entry );
++            LeaveCriticalSection( &device_section );
++            IoSetDeviceInterfaceState( &disk->link, FALSE );
++            RtlFreeUnicodeString( &disk->link );
++            free( disk );
++            continue;
++        }
++
++        device = NULL;
++        LIST_FOR_EACH_ENTRY( disk, &harddisks_list, struct harddisk, entry )
++        {
++            if (disk->registered) continue;
++            disk->registered = TRUE;
++            device = disk->device->dev_obj;
++            if (register_harddisk( device, &disk->info, disk->place, disk->device->name.Buffer, &disk->link )) device = NULL;
++            else if (!RtlDuplicateUnicodeString( 1, &disk->link, &link )) ObfReferenceObject( device );
++            else device = NULL;
++            break;
++        }
++        LeaveCriticalSection( &device_section );
++        if (&disk->entry == &harddisks_list) break;
++        if (!device) continue;
++        IoSetDeviceInterfaceState( &link, TRUE );
++        RtlFreeUnicodeString( &link );
++        ObDereferenceObject( device );
++    }
++    LeaveCriticalSection( &interface_section );
++}
++
+ /* grab another reference to a volume */
+ static struct volume *grab_volume( struct volume *volume )
+ {
+@@ -1547,6 +1598,7 @@ found:
+     if (volume) release_volume( volume );
+     update_harddisks( NULL );
+     LeaveCriticalSection( &device_section );
++    update_harddisk_interfaces();
+     return status;
+ }
+ 
+@@ -1566,6 +1618,7 @@ NTSTATUS remove_volume( const char *udi )
+     }
+     update_harddisks( NULL );
+     LeaveCriticalSection( &device_section );
++    update_harddisk_interfaces();
+     return status;
+ }
+ 
+@@ -2045,6 +2098,7 @@ done:
+ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
+ {
+     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
++    ULONG code = irpsp->Parameters.DeviceIoControl.IoControlCode;
+     struct disk_device *dev = device->DeviceExtension;
+     NTSTATUS status;
+ 
+@@ -2241,8 +2295,6 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
+         break;
+     default:
+     {
+-        ULONG code = irpsp->Parameters.DeviceIoControl.IoControlCode;
+-
+         if (dev->type == DEVICE_CDROM || dev->type == DEVICE_DVD)
+         {
+             struct cdrom_ioctl_params params;
+@@ -2274,6 +2326,20 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
+ 
+     irp->IoStatus.Status = status;
+     LeaveCriticalSection( &device_section );
++    if (code == IOCTL_DISK_UPDATE_PROPERTIES) update_harddisk_interfaces();
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return status;
++}
++
++static NTSTATUS WINAPI disk_pnp( DEVICE_OBJECT *device, IRP *irp )
++{
++    struct disk_device *dev = device->DeviceExtension;
++    NTSTATUS status = irp->IoStatus.Status;
++
++    EnterCriticalSection( &device_section );
++    if (!dev->volume && dev->disk) status = harddisk_pnp( &dev->disk->info, dev->disk->place, irp );
++    LeaveCriticalSection( &device_section );
++    irp->IoStatus.Status = status;
+     IoCompleteRequest( irp, IO_NO_INCREMENT );
+     return status;
+ }
+@@ -2371,6 +2437,7 @@ NTSTATUS WINAPI disk_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = disk_ioctl;
+     driver->MajorFunction[IRP_MJ_FILE_SYSTEM_CONTROL] = disk_ioctl;
+     driver->MajorFunction[IRP_MJ_QUERY_VOLUME_INFORMATION] = disk_query_volume;
++    driver->MajorFunction[IRP_MJ_PNP] = disk_pnp;
+ 
+     /* the first disk is the one with the C: drive, like on most computers */
+     create_drive_devices();
+diff --git a/dlls/mountmgr.sys/diskpnp.c b/dlls/mountmgr.sys/diskpnp.c
+new file mode 100644
+index 00000000..02b2292e
+--- /dev/null
++++ b/dlls/mountmgr.sys/diskpnp.c
+@@ -0,0 +1,240 @@
++/*
++ * Hard disks in the list of devices
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Programs that look for disks with setupapi open what they find there and ask for the number of the disk. */
++
++#include <stdarg.h>
++#include <stddef.h>
++#include <stdio.h>
++
++#include "mountmgr.h"
++#include "winreg.h"
++#include "winuser.h"
++#include "setupapi.h"
++#include "cfgmgr32.h"
++#include "rpc.h"
++#include "ddk/ntddk.h"
++#include "unixlib.h"
++#include "wine/debug.h"
++
++#include "initguid.h"
++#include "devguid.h"
++#include "devpkey.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
++
++
++DEFINE_GUID( GUID_DEVINTERFACE_DISK, 0x53f56307, 0xb6bf, 0x11d0, 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b );
++
++static const WCHAR enum_path[] = L"System\\CurrentControlSet\\Enum\\";
++
++#define HASH_START 0xcbf29ce484222325
++
++/* FNV-1a */
++static UINT64 hash_string( UINT64 hash, const char *str )
++{
++    while (*str) hash = (hash ^ (unsigned char)*str++) * 0x100000001b3;
++    return hash;
++}
++
++/* The id of the Windows installation.  Usually advapi32 creates it when it is needed for the first time, but
++ * the disks must not get other serial numbers then. */
++BOOL get_machine_guid( GUID *guid )
++{
++    WCHAR buffer[40] = L"{";
++    DWORD size = sizeof(buffer) - 2 * sizeof(WCHAR);
++    UNICODE_STRING str;
++    BOOL ret = FALSE;
++    HKEY key;
++
++    if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Cryptography", 0, NULL, 0,
++                         KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key, NULL )) return FALSE;
++    if (!RegGetValueW( key, NULL, L"MachineGuid", RRF_RT_REG_SZ, NULL, buffer + 1, &size ))
++    {
++        wcscat( buffer, L"}" );
++        RtlInitUnicodeString( &str, buffer );
++        ret = !RtlGUIDFromString( &str, guid );
++    }
++    else if (!ExUuidCreate( guid ))
++    {
++        swprintf( buffer, ARRAY_SIZE(buffer), L"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", guid->Data1,
++                  guid->Data2, guid->Data3, guid->Data4[0], guid->Data4[1], guid->Data4[2], guid->Data4[3],
++                  guid->Data4[4], guid->Data4[5], guid->Data4[6], guid->Data4[7] );
++        ret = !RegSetValueExW( key, L"MachineGuid", 0, REG_SZ, (BYTE *)buffer, (wcslen( buffer ) + 1) * sizeof(WCHAR) );
++    }
++    RegCloseKey( key );
++    return ret;
++}
++
++/* Programs recognize computers by the serial numbers of their disks.  Many virtual disks have none, so they get one
++ * that stays the same as long as the prefix and the name of the disk. */
++void set_disk_serial( struct disk_info *info )
++{
++    char str[40] = "";
++    UINT64 hash;
++    GUID guid;
++
++    if (info->serial[0]) return;
++    if (get_machine_guid( &guid )) sprintf( str, "%08lx%04x%04x", guid.Data1, guid.Data2, guid.Data3 );
++    hash = hash_string( hash_string( HASH_START, str ), info->name );
++    sprintf( info->serial, "%08X%08X", (UINT)(hash >> 32), (UINT)hash );
++}
++
++/* The place of the disk.  The names of disks can change, so they are used only if there is nothing else. */
++UINT get_disk_place( const struct disk_info *info, BOOL use_name )
++{
++    UINT64 hash = hash_string( hash_string( HASH_START, info->product ), info->serial );
++
++    if (use_name) hash = hash_string( hash, info->name );
++    return hash ^ (hash >> 32);
++}
++
++static BOOL is_usb( const struct disk_info *info )
++{
++    return info->bus == BusTypeUsb;
++}
++
++/* ids don't have spaces and separators in names */
++static void add_id_name( WCHAR *buffer, const char *str )
++{
++    WCHAR *p = buffer + wcslen( buffer );
++
++    for (; *str; str++) *p++ = *str > ' ' && *str < 0x7f && *str != ',' && *str != '\\' && *str != '&' ? *str : '_';
++    *p = 0;
++}
++
++static void get_disk_id( const struct disk_info *info, WCHAR *buffer )
++{
++    wcscpy( buffer, is_usb( info ) ? L"USBSTOR\\Disk&Ven_" : L"SCSI\\Disk&Ven_" );
++    add_id_name( buffer, !info->vendor[0] && info->bus == BusTypeNvme ? "NVMe" : info->vendor );
++    wcscat( buffer, L"&Prod_" );
++    add_id_name( buffer, info->product );
++    if (!is_usb( info )) return;
++    wcscat( buffer, L"&Rev_" );
++    add_id_name( buffer, info->revision );
++}
++
++static void get_instance_id( const struct disk_info *info, UINT place, WCHAR *buffer )
++{
++    swprintf( buffer, MAX_DEVICE_ID_LEN, L"5&%x&0&000000", place );
++}
++
++/* ntoskrnl.exe asks for the ids of devices when it registers their interfaces */
++NTSTATUS harddisk_pnp( const struct disk_info *info, UINT place, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    WCHAR *id;
++
++    if (stack->MinorFunction != IRP_MN_QUERY_ID) return irp->IoStatus.Status;
++    if (stack->Parameters.QueryId.IdType != BusQueryDeviceID && stack->Parameters.QueryId.IdType != BusQueryInstanceID)
++        return irp->IoStatus.Status;
++    if (!(id = ExAllocatePool( PagedPool, MAX_DEVICE_ID_LEN * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    if (stack->Parameters.QueryId.IdType == BusQueryDeviceID) get_disk_id( info, id );
++    else get_instance_id( info, place, id );
++    irp->IoStatus.Information = (ULONG_PTR)id;
++    return STATUS_SUCCESS;
++}
++
++static void set_string( HDEVINFO set, SP_DEVINFO_DATA *device, DWORD property, const WCHAR *str )
++{
++    SetupDiSetDeviceRegistryPropertyW( set, device, property, (const BYTE *)str, (wcslen( str ) + 1) * sizeof(WCHAR) );
++}
++
++static void set_properties( const struct disk_info *info, HDEVINFO set, SP_DEVINFO_DATA *device )
++{
++    static const WCHAR parent[] = L"HTREE\\ROOT\\0";
++    WCHAR buffer[2 * MAX_DEVICE_ID_LEN];
++    const WCHAR *enumerator = is_usb( info ) ? L"USBSTOR" : L"SCSI";
++    DWORD capabilities = info->removable || is_usb( info ) ? CM_DEVCAP_REMOVABLE : 0, len;
++
++    set_string( set, device, SPDRP_DEVICEDESC, L"Disk drive" );
++    set_string( set, device, SPDRP_MFG, L"(Standard disk drives)" );
++    set_string( set, device, SPDRP_SERVICE, L"disk" );
++    set_string( set, device, SPDRP_LOCATION_INFORMATION, L"Bus Number 0, Target Id 0, LUN 0" );
++    swprintf( buffer, ARRAY_SIZE(buffer), L"%hs%hs%hs%hs", info->vendor, info->vendor[0] ? " " : "", info->product,
++              is_usb( info ) ? " USB Device" : "" );
++    set_string( set, device, SPDRP_FRIENDLYNAME, buffer );
++
++    swprintf( buffer, ARRAY_SIZE(buffer), L"%s\\Disk", enumerator );
++    add_id_name( buffer, info->vendor );
++    add_id_name( buffer, info->product );
++    len = wcslen( buffer ) + 1;
++    wcscpy( buffer + len, L"GenDisk" );
++    len += ARRAY_SIZE(L"GenDisk");
++    buffer[len++] = 0;
++    SetupDiSetDeviceRegistryPropertyW( set, device, SPDRP_HARDWAREID, (BYTE *)buffer, len * sizeof(WCHAR) );
++    len = swprintf( buffer, ARRAY_SIZE(buffer), L"%s\\Disk", enumerator ) + 1;
++    len += swprintf( buffer + len, ARRAY_SIZE(buffer) - len, L"%s\\RAW", enumerator ) + 1;
++    buffer[len++] = 0;
++    SetupDiSetDeviceRegistryPropertyW( set, device, SPDRP_COMPATIBLEIDS, (BYTE *)buffer, len * sizeof(WCHAR) );
++    SetupDiSetDeviceRegistryPropertyW( set, device, SPDRP_CAPABILITIES, (BYTE *)&capabilities, sizeof(capabilities) );
++    SetupDiSetDevicePropertyW( set, device, &DEVPKEY_Device_Parent, DEVPROP_TYPE_STRING, (const BYTE *)parent,
++                               sizeof(parent), 0 );
++}
++
++/* the key that devices have as long as they are there, see add_to_device_tree() in ntoskrnl.exe */
++static void get_control_key( const struct disk_info *info, UINT place, WCHAR *path )
++{
++    wcscpy( path, enum_path );
++    get_disk_id( info, path + wcslen( path ) );
++    wcscat( path, L"\\" );
++    get_instance_id( info, place, path + wcslen( path ) );
++    wcscat( path, L"\\Control" );
++}
++
++/* put a disk into the registry; its interface has to be enabled then */
++NTSTATUS register_harddisk( DEVICE_OBJECT *device, const struct disk_info *info, UINT place, const WCHAR *name,
++                            UNICODE_STRING *link )
++{
++    WCHAR path[ARRAY_SIZE(enum_path) + 2 * MAX_DEVICE_ID_LEN];
++    SP_DEVINFO_DATA data = { sizeof(data) };
++    DWORD status = DN_DRIVER_LOADED | DN_STARTED, problem = 0;
++    HDEVINFO set;
++    HKEY key;
++
++    get_control_key( info, place, path );
++    if ((set = SetupDiCreateDeviceInfoList( &GUID_DEVCLASS_DISKDRIVE, NULL )) == INVALID_HANDLE_VALUE)
++        return STATUS_UNSUCCESSFUL;
++    path[wcslen( path ) - wcslen( L"\\Control" )] = 0;
++    if (SetupDiOpenDeviceInfoW( set, path + wcslen( enum_path ), NULL, 0, &data ) ||
++        (SetupDiCreateDeviceInfoW( set, path + wcslen( enum_path ), &GUID_DEVCLASS_DISKDRIVE, L"Disk drive", NULL, 0, &data ) &&
++         SetupDiRegisterDeviceInfo( set, &data, 0, NULL, NULL, NULL )))
++        set_properties( info, set, &data );
++    else WARN( "failed to register %s, error %lu\n", debugstr_w(path), GetLastError() );
++    SetupDiDestroyDeviceInfoList( set );
++
++    wcscat( path, L"\\Control" );
++    if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, REG_OPTION_VOLATILE, KEY_SET_VALUE, NULL, &key, NULL ))
++    {
++        RegSetValueExW( key, L"DevNodeStatus", 0, REG_DWORD, (BYTE *)&status, sizeof(status) );
++        RegSetValueExW( key, L"ProblemCode", 0, REG_DWORD, (BYTE *)&problem, sizeof(problem) );
++        RegSetValueExW( key, L"PhysicalDeviceObjectName", 0, REG_SZ, (const BYTE *)name, (wcslen( name ) + 1) * sizeof(WCHAR) );
++        RegCloseKey( key );
++    }
++    return IoRegisterDeviceInterface( device, &GUID_DEVINTERFACE_DISK, NULL, link );
++}
++
++void unregister_harddisk( const struct disk_info *info, UINT place )
++{
++    WCHAR path[ARRAY_SIZE(enum_path) + 2 * MAX_DEVICE_ID_LEN];
++
++    get_control_key( info, place, path );
++    RegDeleteKeyW( HKEY_LOCAL_MACHINE, path );
++}
+diff --git a/dlls/mountmgr.sys/mountmgr.c b/dlls/mountmgr.sys/mountmgr.c
+index 40c13f5a..cae2afaf 100644
+--- a/dlls/mountmgr.sys/mountmgr.c
++++ b/dlls/mountmgr.sys/mountmgr.c
+@@ -678,6 +678,7 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+         RegCloseKey( devicemap_key );
+ 
+     status = IoCreateDriver( &driver_harddisk, disk_driver_entry );
++    update_harddisk_interfaces();
+ 
+     thread = CreateThread( NULL, 0, device_op_thread, NULL, 0, NULL );
+     CloseHandle( CreateThread( NULL, 0, run_loop_thread, thread, 0, NULL ));
+diff --git a/dlls/mountmgr.sys/mountmgr.h b/dlls/mountmgr.sys/mountmgr.h
+index 60d2ceb7..9c9c4105 100644
+--- a/dlls/mountmgr.sys/mountmgr.h
++++ b/dlls/mountmgr.sys/mountmgr.h
+@@ -110,6 +110,15 @@ extern NTSTATUS harddisk_get_geometry( const struct disk_info *info, BOOL remova
+ extern NTSTATUS harddisk_query_property( const struct disk_info *info, const char *serial, IRP *irp );
+ extern const struct disk_partition *find_partition( const struct disk_info *info, unsigned int number );
+ 
++extern BOOL get_machine_guid( GUID *guid );
++extern void set_disk_serial( struct disk_info *info );
++extern UINT get_disk_place( const struct disk_info *info, BOOL use_name );
++extern NTSTATUS harddisk_pnp( const struct disk_info *info, UINT place, IRP *irp );
++extern NTSTATUS register_harddisk( DEVICE_OBJECT *device, const struct disk_info *info, UINT place, const WCHAR *name,
++                                   UNICODE_STRING *link );
++extern void unregister_harddisk( const struct disk_info *info, UINT place );
++extern void update_harddisk_interfaces(void);
++
+ /* mount point functions */
+ 
+ #define MIN_ID_LEN     4
+diff --git a/dlls/mountmgr.sys/sysfs.c b/dlls/mountmgr.sys/sysfs.c
+index 2a87d273..d1d0a9b2 100644
+--- a/dlls/mountmgr.sys/sysfs.c
++++ b/dlls/mountmgr.sys/sysfs.c
+@@ -79,6 +79,30 @@ static BOOL read_attr( const char *dir, const char *name, char *buffer, size_t s
+     return buffer[0] != 0;
+ }
+ 
++/* the page of SCSI with the serial number, which is also there without udev */
++static BOOL read_scsi_serial( const char *dir, char *buffer, size_t size )
++{
++    char path[PATH_MAX];
++    unsigned char page[260];
++    ssize_t len;
++    size_t pos = 4, end;
++    int fd;
++
++    buffer[0] = 0;
++    if (snprintf( path, sizeof(path), "%s/device/vpd_pg80", dir ) >= sizeof(path)) return FALSE;
++    if ((fd = open( path, O_RDONLY | O_CLOEXEC )) == -1) return FALSE;
++    len = read( fd, page, sizeof(page) );
++    close( fd );
++    if (len < 4 || page[1] != 0x80) return FALSE;
++    end = min( len, 4 + (page[2] << 8 | page[3]) );
++    while (pos < end && page[pos] <= ' ') pos++;
++    while (pos < end && (page[end - 1] <= ' ' || page[end - 1] > '~')) end--;
++    end = min( end, pos + size - 1 );
++    memcpy( buffer, page + pos, end - pos );
++    buffer[end - pos] = 0;
++    return end > pos;
++}
++
+ static UINT64 read_number( const char *dir, const char *name )
+ {
+     char buffer[32];
+@@ -294,8 +318,9 @@ NTSTATUS get_disk_info( void *args )
+     if (info->bus == BusTypeSata && get_udev_value( data, "ID_MODEL_ENC", buffer, sizeof(buffer) ) &&
+         strlen( buffer ) < sizeof(info->product)) strcpy( info->product, buffer );
+     if (!get_udev_value( data, "ID_SERIAL_SHORT", info->serial, sizeof(info->serial) ) &&
+-        !read_attr( path, "device/serial", info->serial, sizeof(info->serial) ))
+-        read_attr( path, "serial", info->serial, sizeof(info->serial) );
++        !read_attr( path, "device/serial", info->serial, sizeof(info->serial) ) &&
++        !read_attr( path, "serial", info->serial, sizeof(info->serial) ))
++        read_scsi_serial( path, info->serial, sizeof(info->serial) );
+     free( data );
+ 
+     read_partitions( path, info );
+-- 
+2.43.0
+

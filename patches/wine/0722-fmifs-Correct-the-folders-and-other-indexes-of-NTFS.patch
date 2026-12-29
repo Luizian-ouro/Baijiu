@@ -1,0 +1,2262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 13:18:25 +0000
+Subject: [PATCH] fmifs: Correct the folders and other indexes of NTFS.
+
+Everything that an index of NTFS has is also in the files: their names, object identifiers and reparse points, and the security descriptors with their identifiers. An index that is damaged, or that doesn't fit the files, is now made again as a whole from these; entries of files whose record can't be read are kept. The volume is then looked at again, until nothing has to be done, and only the last look decides about the maps and the mark of the volume.
+
+This also corrects numbers of links, lists of attributes, extended attributes and security identifiers that are wrong, and records that were marked as used, but never written. Files whose folder doesn't exist get into FOUND.000 with a name like FILE0000.CHK.
+
+Before the first change, the log is made empty, so that nothing old is done again by Windows. Volumes of a hibernated system, and those where clusters belong to several files, are only looked at.
+---
+ dlls/fmifs/check.c         |    3 +-
+ dlls/fmifs/chkntfs.c       | 1839 +++++++++++++++++++++++++++++++++---
+ dlls/fmifs/fmifs.rc        |    5 +
+ dlls/fmifs/fmifs_private.h |    1 +
+ dlls/fmifs/resource.h      |    5 +
+ 5 files changed, 1714 insertions(+), 139 deletions(-)
+
+diff --git a/dlls/fmifs/check.c b/dlls/fmifs/check.c
+index 80c76c2f..e917ea85 100644
+--- a/dlls/fmifs/check.c
++++ b/dlls/fmifs/check.c
+@@ -64,8 +64,9 @@ void WINAPIV check_error( struct check *check, BOOL left, UINT id, ... )
+ {
+     va_list args;
+ 
+-    check->found++;
+     if (left) check->left++;
++    if (check->quiet) return;
++    check->found++;
+     if (!check->verbose && check->found > MAX_MESSAGES)
+     {
+         if (check->found == MAX_MESSAGES + 1) check_message( check, STRING_MORE_ERRORS );
+diff --git a/dlls/fmifs/chkntfs.c b/dlls/fmifs/chkntfs.c
+index 6aa3f5d2..6c10f740 100644
+--- a/dlls/fmifs/chkntfs.c
++++ b/dlls/fmifs/chkntfs.c
+@@ -27,7 +27,9 @@ enum
+ {
+     FILE_MFT     = 0,
+     FILE_MIRROR  = 1,
++    FILE_LOG     = 2,
+     FILE_VOLUME  = 3,
++    FILE_ROOT    = 5,
+     FILE_BITMAP  = 6,
+     FILE_BAD     = 8,
+     FILE_SECURE  = 9,
+@@ -49,11 +51,14 @@ enum
+     ATTR_INDEX_ALLOC   = 0xa0,
+     ATTR_BITMAP        = 0xb0,
+     ATTR_REPARSE       = 0xc0,
++    ATTR_EA_INFO       = 0xd0,
++    ATTR_EA            = 0xe0,
+     ATTR_END           = 0xffffffff,
+ };
+ 
+ #define RECORD_USED       0x01
+ #define RECORD_DIRECTORY  0x02
++#define RECORD_VIEW       0x08  /* it has an index of something else */
+ 
+ #define ATTR_COMPRESSED   0x0001
+ #define ATTR_SPARSE       0x8000
+@@ -61,6 +66,12 @@ enum
+ #define INDEX_HAS_CHILD   0x01
+ #define INDEX_LAST        0x02
+ 
++#define KEY_DIRECTORY     0x10000000
++#define KEY_VIEW          0x20000000
++
++#define MAX_ENTRY         (16 + 0x42 + 256 * sizeof(WCHAR))
++#define MAX_ROUNDS        4
++
+ #define VOLUME_DIRTY      0x0001
+ 
+ #define HOLE              (~(ULONGLONG)0)
+@@ -71,6 +82,16 @@ enum
+ #define HEAD_BAD          0x02
+ #define HEAD_PART         0x04  /* not the first record of its file */
+ #define HEAD_SEEN         0x08  /* a file has this one as a part */
++#define HEAD_DIRECTORY    0x10
++#define HEAD_DAMAGED      0x20  /* it may have more than what can be read */
++#define HEAD_DIFFERS      0x40  /* the names are different from the entries */
++#define HEAD_REBUILD      0x80  /* the index has to be written again */
++#define HEAD_LINKS        0x100 /* the number of names is wrong */
++#define HEAD_SECURITY     0x200 /* the descriptor doesn't exist */
++#define HEAD_EAS          0x400 /* the extended attributes are damaged */
++#define HEAD_EMPTY        0x800 /* there is no file, but it is marked as one */
++#define HEAD_ORPHAN       0x1000 /* a folder of the file doesn't exist */
++#define HEAD_LIST         0x2000 /* the list of attributes is wrong */
+ 
+ struct head
+ {
+@@ -142,6 +163,18 @@ struct ntfs
+     WCHAR             *upcase;
+     struct bitmap      used;
+     BOOL               incomplete;    /* there may be clusters that belong to damaged files */
++    BOOL               crossed;       /* some belong to more than one */
++    BOOL               hibernated;
++
++    BOOL               repair;        /* correct the files, and look at them again */
++    BOOL               wrong;         /* there is something to do for that */
++    BOOL               log_reset;
++    BOOL               rebuild_descriptors;
++    BOOL               rebuild_reparse;
++    BOOL               rebuild_objects;
++    ULONG              reparse_file;
++    ULONG              objects_file;
++    ULONG              found_number;  /* for the name of a new folder */
+ 
+     struct descriptor *descriptors;   /* sorted by id */
+     ULONG              descriptor_count;
+@@ -154,6 +187,14 @@ struct ntfs
+     ULONGLONG          volume_object;
+ };
+ 
++/* for errors that can be corrected with the rest of the volume */
++static BOOL is_left( struct ntfs *ntfs )
++{
++    if (!ntfs->repair) return TRUE;
++    ntfs->wrong = TRUE;
++    return FALSE;
++}
++
+ static ULONGLONG add_hash( ULONGLONG hash, const void *data, ULONG size )
+ {
+     const BYTE *ptr = data;
+@@ -295,6 +336,12 @@ static struct attr *find_attr( const struct file *file, ULONG type, const WCHAR
+     return NULL;
+ }
+ 
++static BOOL is_valid_name( const struct attr *attr )
++{
++    return !attr->nonresident && attr->size >= 0x42 && attr->data[0x40] &&
++           attr->size >= 0x42 + attr->data[0x40] * sizeof(WCHAR);
++}
++
+ static LONGLONG get_number( const BYTE *ptr, ULONG size )
+ {
+     ULONGLONG val = size && (ptr[size - 1] & 0x80) ? ~(ULONGLONG)0 : 0;
+@@ -441,7 +488,8 @@ static BOOL load_parts( struct ntfs *ntfs, struct file *file, BOOL quiet )
+     size = list->size;
+     for (pos = 0; pos < size; pos += get_u16( data + pos + 4 ))
+     {
+-        if (size - pos < 0x1a || get_u16( data + pos + 4 ) < 0x1a || get_u16( data + pos + 4 ) > size - pos)
++        if (size - pos < 0x1a || get_u16( data + pos + 4 ) < 0x1a || get_u16( data + pos + 4 ) > size - pos ||
++            data[pos + 7] + data[pos + 6] * sizeof(WCHAR) > get_u16( data + pos + 4 ))
+         {
+             bad = TRUE;
+             break;
+@@ -449,6 +497,7 @@ static BOOL load_parts( struct ntfs *ntfs, struct file *file, BOOL quiet )
+         number = get_u32( data + pos + 0x10 );
+         for (i = 0; i < file->count; i++) if (file->attrs[i].record == number) break;
+         if (i < file->count || number == file->number) continue;
++        if (ntfs->heads && number < ntfs->record_count) ntfs->heads[number].flags |= HEAD_SEEN;
+         /* the table has to be read before anything is known about its records */
+         if (get_u16( data + pos + 0x14 ) || !load_record( ntfs, number, record ) ||
+             get_u64( record + 0x20 ) != file->reference || !(get_u16( record + 0x16 ) & RECORD_USED) ||
+@@ -458,7 +507,6 @@ static BOOL load_parts( struct ntfs *ntfs, struct file *file, BOOL quiet )
+             continue;
+         }
+         if (!parse_record( ntfs, file, number, record, quiet )) goto failed;
+-        if (ntfs->heads && number < ntfs->record_count) ntfs->heads[number].flags |= HEAD_SEEN;
+         if (file->number == FILE_MFT)
+         {
+             /* its other parts may be in this one */
+@@ -483,7 +531,8 @@ static BOOL load_parts( struct ntfs *ntfs, struct file *file, BOOL quiet )
+         {
+             struct attr *attr = &file->attrs[i];
+             if (attr->type == get_u32( data + pos ) && attr->record == number && attr->id == get_u16( data + pos + 0x18 ) &&
+-                attr->first == get_u64( data + pos + 8 ) && attr->name_len == data[pos + 6]) break;
++                attr->first == get_u64( data + pos + 8 ) && attr->name_len == data[pos + 6] &&
++                !memcmp( attr->name, data + pos + data[pos + 7], attr->name_len * sizeof(WCHAR) )) break;
+         }
+         if (i == file->count) bad = TRUE;
+         count++;
+@@ -493,7 +542,11 @@ static BOOL load_parts( struct ntfs *ntfs, struct file *file, BOOL quiet )
+ done:
+     if (bad)
+     {
+-        if (!quiet) check_error( ntfs->check, TRUE, STRING_BAD_LIST, file->number );
++        if (!quiet)
++        {
++            check_error( ntfs->check, is_left( ntfs ), STRING_BAD_LIST, file->number );
++            ntfs->heads[file->number].flags |= HEAD_LIST;
++        }
+         file->damaged = TRUE;
+     }
+     ret = TRUE;
+@@ -570,13 +623,17 @@ static BOOL load_file( struct ntfs *ntfs, ULONG number, struct file *file, BOOL
+  *           indexes
+  */
+ 
++enum index_type { INDEX_NAMES, INDEX_IDS, INDEX_HASHES, INDEX_OBJECTS, INDEX_REPARSE, INDEX_OTHER };
++
+ struct index
+ {
+     struct ntfs       *ntfs;
+     const struct file *file;
+     const WCHAR       *name;
+     const struct attr *alloc;
+-    enum { INDEX_NAMES, INDEX_IDS, INDEX_HASHES, INDEX_OBJECTS, INDEX_REPARSE, INDEX_OTHER } type;
++    enum index_type    type;
++    BOOL             (*visit)( struct index *index, const BYTE *entry, ULONG size );  /* instead of the check */
++    void              *context;
+     ULONG              block_size;
+     ULONG              unit;        /* of the numbers of blocks */
+     struct bitmap      seen;
+@@ -627,6 +684,17 @@ static BOOL is_in_order( const struct index *index, const BYTE *key, ULONG len )
+     return FALSE;
+ }
+ 
++/* the directory of a name, 0 if it doesn't exist */
++static ULONG get_parent( const struct ntfs *ntfs, const BYTE *key )
++{
++    static const USHORT mask = HEAD_USED | HEAD_PART | HEAD_DIRECTORY;
++    ULONG number = get_u32( key );
++
++    if (get_u16( key + 4 ) || number >= ntfs->record_count || ntfs->heads[number].sequence != get_u16( key + 6 ) ||
++        (ntfs->heads[number].flags & mask) != (HEAD_USED | HEAD_DIRECTORY)) return 0;
++    return number;
++}
++
+ static ULONGLONG get_name_hash( ULONG directory, const BYTE *name )
+ {
+     return add_hash( add_hash( HASH_START, &directory, sizeof(directory) ), name + 0x42, name[0x40] * sizeof(WCHAR) );
+@@ -648,8 +716,12 @@ static BOOL check_index_entry( struct index *index, const BYTE *entry, ULONG siz
+         if (get_u16( entry + 4 ) || number >= ntfs->record_count || !(ntfs->heads[number].flags & HEAD_USED) ||
+             (ntfs->heads[number].flags & HEAD_PART) || ntfs->heads[number].sequence != get_u16( entry + 6 ))
+         {
+-            if (number >= ntfs->record_count || !(ntfs->heads[number].flags & HEAD_BAD))
+-                check_error( ntfs->check, TRUE, STRING_INDEX_ENTRY, index->file->number, index->name, number );
++            if (number < ntfs->record_count && (ntfs->heads[number].flags & HEAD_BAD)) ntfs->heads[number].flags |= HEAD_SEEN;
++            else
++            {
++                check_error( ntfs->check, is_left( ntfs ), STRING_INDEX_ENTRY, index->file->number, index->name, number );
++                ntfs->heads[index->file->number].flags |= HEAD_REBUILD;
++            }
+         }
+         else ntfs->heads[number].names -= get_name_hash( index->file->number, key );
+     }
+@@ -745,7 +817,9 @@ static BOOL check_index_node( struct index *index, const BYTE *header, ULONG siz
+             if (index->leaf_depth != depth) goto bad;
+         }
+         if (flags & INDEX_LAST) break;
+-        if (!check_index_entry( index, header + pos, length - (flags & INDEX_HAS_CHILD ? 8 : 0) )) return FALSE;
++        length -= flags & INDEX_HAS_CHILD ? 8 : 0;
++        if (!(index->visit ? index->visit : check_index_entry)( index, header + pos, length )) return FALSE;
++        length += flags & INDEX_HAS_CHILD ? 8 : 0;
+     }
+     if (pos + length == end) return TRUE;
+ 
+@@ -754,55 +828,102 @@ bad:
+     return TRUE;
+ }
+ 
++/* does an index need to be written again?  Tell about it, and remember that. */
++static void check_index_error( struct index *index, UINT id )
++{
++    struct ntfs *ntfs = index->ntfs;
++    BOOL left = index->type == INDEX_OTHER || is_left( ntfs );
++
++    check_error( ntfs->check, left, id, index->file->number, index->name );
++    switch (index->type)
++    {
++    case INDEX_NAMES:
++        ntfs->heads[index->file->number].flags |= HEAD_REBUILD;
++        break;
++    case INDEX_IDS:
++    case INDEX_HASHES:
++        ntfs->rebuild_descriptors = TRUE;
++        break;
++    case INDEX_OBJECTS:
++        ntfs->rebuild_objects = TRUE;
++        break;
++    case INDEX_REPARSE:
++        ntfs->rebuild_reparse = TRUE;
++        break;
++    case INDEX_OTHER:
++        break;
++    }
++}
++
++/* prepare to go through the tree */
++static BOOL open_index( struct index *index, const struct attr *root )
++{
++    const struct ntfs *ntfs = index->ntfs;
++    ULONG count = 0;
++
++    index->alloc = find_attr( index->file, ATTR_INDEX_ALLOC, root->name );
++    if (root->size < 32 || root->nonresident) index->damaged = TRUE;
++    else
++    {
++        index->block_size = get_u32( root->data + 8 );
++        if (index->block_size < 512 || index->block_size > 0x10000 || (index->block_size & (index->block_size - 1)))
++            index->damaged = TRUE;
++    }
++    if (index->damaged) return TRUE;
++    index->unit = ntfs->cluster_size <= index->block_size ? ntfs->cluster_size : 512;
++    if (index->alloc)
++    {
++        if (index->alloc->size > ntfs->clusters * ntfs->cluster_size || index->alloc->size / index->block_size > 0xffffffff)
++            index->damaged = TRUE;
++        else count = index->alloc->size / index->block_size;
++    }
++    return alloc_bitmap( &index->seen, count );
++}
++
+ static BOOL check_index( struct ntfs *ntfs, const struct file *file, const struct attr *root )
+ {
+     struct index index = { .ntfs = ntfs, .file = file, .name = root->name, .type = INDEX_OTHER };
+     const struct attr *map = find_attr( file, ATTR_BITMAP, root->name ), *name = find_attr( file, ATTR_FILE_NAME, L"" );
+     BYTE *bits = NULL;
+-    ULONG i, count = 0;
+     BOOL ret = FALSE;
++    ULONG i, count;
+ 
+-    index.alloc = find_attr( file, ATTR_INDEX_ALLOC, root->name );
+     if (!wcscmp( root->name, L"$I30" )) index.type = INDEX_NAMES;
+     else if (file->number == FILE_SECURE)
+     {
+         if (!wcscmp( root->name, L"$SII" )) index.type = INDEX_IDS;
+         else if (!wcscmp( root->name, L"$SDH" )) index.type = INDEX_HASHES;
+     }
+-    else if (name && name->size >= 0x42 && get_u32( name->data ) == FILE_EXTEND)
++    else if (name && is_valid_name( name ) && get_u32( name->data ) == FILE_EXTEND)
+     {
+         const BYTE *ptr = name->data + 0x42;
+-        if (!wcscmp( root->name, L"$O" ) && name->data[0x40] == 6 && !memcmp( ptr, L"$ObjId", 12 )) index.type = INDEX_OBJECTS;
+-        if (!wcscmp( root->name, L"$R" ) && name->data[0x40] == 8 && !memcmp( ptr, L"$Reparse", 16 )) index.type = INDEX_REPARSE;
++        if (!wcscmp( root->name, L"$O" ) && name->data[0x40] == 6 && !memcmp( ptr, L"$ObjId", 12 ))
++        {
++            index.type = INDEX_OBJECTS;
++            ntfs->objects_file = file->number;
++        }
++        if (!wcscmp( root->name, L"$R" ) && name->data[0x40] == 8 && !memcmp( ptr, L"$Reparse", 16 ))
++        {
++            index.type = INDEX_REPARSE;
++            ntfs->reparse_file = file->number;
++        }
+     }
+ 
+-    if (root->size < 32 || root->nonresident)
+-    {
+-        check_error( ntfs->check, TRUE, STRING_BAD_INDEX, file->number, root->name );
+-        return TRUE;
+-    }
+-    index.block_size = get_u32( root->data + 8 );
+-    if (index.block_size < 512 || index.block_size > 0x10000 || (index.block_size & (index.block_size - 1)))
++    if (!open_index( &index, root )) return FALSE;
++    if (!index.seen.bits)
+     {
+-        check_error( ntfs->check, TRUE, STRING_BAD_INDEX, file->number, root->name );
++        check_index_error( &index, STRING_BAD_INDEX );
+         return TRUE;
+     }
+-    index.unit = ntfs->cluster_size <= index.block_size ? ntfs->cluster_size : 512;
+-    if (index.alloc)
+-    {
+-        if (index.alloc->size > ntfs->clusters * ntfs->cluster_size || index.alloc->size / index.block_size > 0xffffffff)
+-            index.damaged = TRUE;
+-        else count = index.alloc->size / index.block_size;
+-    }
+-    if (!alloc_bitmap( &index.seen, count )) return FALSE;
++    count = index.seen.size;
+     if (!check_index_node( &index, root->data + 16, root->size - 16, 1 )) goto done;
+-    if (index.damaged) check_error( ntfs->check, TRUE, STRING_BAD_INDEX, file->number, root->name );
+-    else if (index.unsorted) check_error( ntfs->check, TRUE, STRING_INDEX_ORDER, file->number, root->name );
++    if (index.damaged) check_index_error( &index, STRING_BAD_INDEX );
++    else if (index.unsorted) check_index_error( &index, STRING_INDEX_ORDER );
+     else if (count)
+     {
+         if (map && map->size >= (count + 7) / 8 && (bits = load_attr( ntfs, map, 0x20000000 )))
+             for (i = 0; i < count; i++) if ((bits[i / 8] >> (i % 8) & 1) != get_bit( &index.seen, i )) break;
+-        if (!bits || i < count) check_error( ntfs->check, TRUE, STRING_INDEX_MAP, file->number, root->name );
++        if (!bits || i < count) check_index_error( &index, STRING_INDEX_MAP );
+     }
+     ret = TRUE;
+ 
+@@ -831,7 +952,7 @@ static void mark_clusters( struct ntfs *ntfs, const struct file *file, const str
+             if (get_bit( &ntfs->used, lcn ) && !crossed)
+             {
+                 check_error( ntfs->check, TRUE, STRING_CLUSTER_TWICE, file->number, attr->type, (ULONG)lcn );
+-                crossed = TRUE;
++                crossed = ntfs->crossed = TRUE;
+             }
+             set_bit( &ntfs->used, lcn );
+         }
+@@ -861,17 +982,66 @@ static BOOL is_known_descriptor( const struct ntfs *ntfs, ULONG id )
+     return FALSE;
+ }
+ 
++/* a system that sleeps relies on its volumes */
++static BOOL is_hibernation( const struct ntfs *ntfs, const struct file *file )
++{
++    const struct attr *attr = find_attr( file, ATTR_DATA, L"" );
++    BYTE magic[4];
++
++    if (!attr || attr->size < 0x1000 || !read_attr( ntfs, attr, 0, magic, sizeof(magic) )) return FALSE;
++    return !memcmp( magic, "hibr", 4 ) || !memcmp( magic, "HIBR", 4 );
++}
++
++/* a folder for lost files */
++static BOOL is_found_name( const BYTE *key, ULONG *number )
++{
++    static const WCHAR prefix[] = L"FOUND.";
++    const WCHAR *name = (const WCHAR *)(key + 0x42);
++    ULONG i;
++
++    if (key[0x40] != 9 || wcsnicmp( name, prefix, 6 )) return FALSE;
++    for (i = 6, *number = 0; i < 9 && name[i] >= '0' && name[i] <= '9'; i++) *number = *number * 10 + name[i] - '0';
++    return i == 9;
++}
++
++/* only whether it is a list; what it is about doesn't matter here */
++static BOOL check_eas( const struct ntfs *ntfs, const struct attr *attr, BOOL *good )
++{
++    ULONG pos, size, next = 0;
++    BYTE *data;
++
++    *good = attr->size <= 0x40000;
++    if (!*good || !attr->size) return TRUE;
++    if (!(data = malloc( attr->size ))) return FALSE;
++    if (!read_attr( ntfs, attr, 0, data, attr->size )) *good = FALSE;
++    for (pos = 0; *good && pos < attr->size; pos += next)
++    {
++        size = attr->size - pos;
++        if (size > 8) size = 9 + data[pos + 5] + get_u16( data + pos + 6 );
++        if (!(next = get_u32( data + pos ))) next = attr->size - pos;
++        *good = size > 8 && next >= size && next <= attr->size - pos && (!(next & 3) || next == attr->size - pos) &&
++                data[pos + 5] && !data[pos + 8 + data[pos + 5]];
++    }
++    free( data );
++    return TRUE;
++}
++
+ static BOOL check_file( struct ntfs *ntfs, ULONG number )
+ {
+     ULONGLONG self = number | (ULONGLONG)ntfs->heads[number].sequence << 48;
+-    ULONG i, names = 0, parent;
+-    BOOL ret = FALSE, bad_name = FALSE;
++    struct head *head = &ntfs->heads[number];
++    BOOL ret = FALSE, bad_name = FALSE, is_orphan = FALSE, good;
++    ULONG i, names = 0, found;
+     struct file file;
+     struct attr *attr;
+     BYTE data[12];
+ 
+     if (!load_file( ntfs, number, &file, FALSE )) goto done;
+-    if (file.damaged) ntfs->incomplete = TRUE;
++    if (file.damaged)
++    {
++        ntfs->incomplete = TRUE;
++        head->flags |= HEAD_DAMAGED;
++    }
+     ntfs->check->files++;
+ 
+     for (i = 0; i < file.count; i++)
+@@ -884,23 +1054,40 @@ static BOOL check_file( struct ntfs *ntfs, ULONG number )
+             if (attr->nonresident || attr->size < 0x30) check_error( ntfs->check, TRUE, STRING_BAD_ATTRIBUTE, number, attr->type );
+             else if (attr->size >= 0x48 && get_u32( attr->data + 0x34 ) && ntfs->has_descriptors &&
+                      !is_known_descriptor( ntfs, get_u32( attr->data + 0x34 )))
+-                check_error( ntfs->check, TRUE, STRING_NO_DESCRIPTOR, number );
++            {
++                check_error( ntfs->check, is_left( ntfs ), STRING_NO_DESCRIPTOR, number );
++                head->flags |= HEAD_SECURITY;
++            }
+             else if (number >= FIRST_FILE && (attr->size < 0x48 || !get_u32( attr->data + 0x34 )) &&
+                      !find_attr( &file, ATTR_SECURITY, L"" ))
+                 check_error( ntfs->check, TRUE, STRING_NO_DESCRIPTOR, number );
+             break;
+         case ATTR_FILE_NAME:
+             names++;
+-            if (attr->nonresident || attr->size < 0x42 || attr->size < 0x42 + attr->data[0x40] * sizeof(WCHAR))
++            if (!is_valid_name( attr ))
+             {
+                 check_error( ntfs->check, TRUE, STRING_BAD_ATTRIBUTE, number, attr->type );
+                 bad_name = TRUE;
+                 break;
+             }
+-            parent = get_u32( attr->data );
+-            if (get_u16( attr->data + 4 ) || parent >= ntfs->record_count || !(ntfs->heads[parent].flags & HEAD_USED) ||
+-                ntfs->heads[parent].sequence != get_u16( attr->data + 6 )) bad_name = TRUE;
+-            ntfs->heads[number].names += get_name_hash( parent, attr->data );
++            if (!get_parent( ntfs, attr->data ))
++            {
++                ULONG parent = get_u32( attr->data );
++
++                /* the folder may be there if somebody else finds a way to read it */
++                if (parent < ntfs->record_count && (ntfs->heads[parent].flags & HEAD_BAD))
++                {
++                    ntfs->heads[parent].flags |= HEAD_SEEN;
++                    bad_name = TRUE;
++                }
++                else is_orphan = TRUE;
++            }
++            if (get_u32( attr->data ) == FILE_ROOT && is_found_name( attr->data, &found ))
++                ntfs->found_number = max( ntfs->found_number, found + 1 );
++            head->names += get_name_hash( get_u32( attr->data ), attr->data );
++            if (get_u32( attr->data ) == FILE_ROOT && attr->data[0x40] == 12 &&
++                !wcsnicmp( (WCHAR *)(attr->data + 0x42), L"hiberfil.sys", 12 ) && is_hibernation( ntfs, &file ))
++                ntfs->hibernated = TRUE;
+             break;
+         case ATTR_OBJECT_ID:
+             if (attr->nonresident || attr->size < 16) check_error( ntfs->check, TRUE, STRING_BAD_ATTRIBUTE, number, attr->type );
+@@ -920,6 +1107,13 @@ static BOOL check_file( struct ntfs *ntfs, ULONG number )
+             }
+             else check_error( ntfs->check, TRUE, STRING_BAD_ATTRIBUTE, number, attr->type );
+             break;
++        case ATTR_EA:
++            if (attr->flags || file.damaged) break;
++            if (!check_eas( ntfs, attr, &good )) goto done;
++            if (good) break;
++            check_error( ntfs->check, is_left( ntfs ), STRING_BAD_ATTRIBUTE, number, attr->type );
++            head->flags |= HEAD_EAS;
++            break;
+         case ATTR_INDEX_ROOT:
+             /* these have been checked before all others */
+             if (number == FILE_SECURE && wcscmp( attr->name, L"$I30" )) break;
+@@ -927,15 +1121,27 @@ static BOOL check_file( struct ntfs *ntfs, ULONG number )
+             break;
+         }
+     }
++    if (!names && number >= FIRST_FILE) is_orphan = TRUE;
++    if (bad_name) is_orphan = FALSE;
+     if (!file.damaged)
+     {
+-        if (!!(file.flags & RECORD_DIRECTORY) != !!find_attr( &file, ATTR_INDEX_ROOT, L"$I30" ))
+-            check_error( ntfs->check, TRUE, STRING_BAD_INDEX, number, L"$I30" );
+-        if (names != file.links) check_error( ntfs->check, TRUE, STRING_LINK_COUNT, number );
+-        if (bad_name)
++        BOOL has_index = !!find_attr( &file, ATTR_INDEX_ROOT, L"$I30" );
++
++        if (!!(file.flags & RECORD_DIRECTORY) != has_index)
++        {
++            check_error( ntfs->check, has_index || is_left( ntfs ), STRING_BAD_INDEX, number, L"$I30" );
++            head->flags |= HEAD_REBUILD;
++        }
++        if (names != file.links)
++        {
++            check_error( ntfs->check, is_left( ntfs ), STRING_LINK_COUNT, number );
++            head->flags |= HEAD_LINKS;
++        }
++        if (bad_name || is_orphan)
+         {
+-            check_error( ntfs->check, TRUE, STRING_NAMES_DIFFER, number );
+-            ntfs->heads[number].names = 0;
++            check_error( ntfs->check, is_orphan ? is_left( ntfs ) : TRUE, STRING_NO_FOLDER, number );
++            if (is_orphan) head->flags |= HEAD_ORPHAN;
++            head->names = 0;
+         }
+         if ((number < 12 || number >= FIRST_FILE) && !find_attr( &file, ATTR_STANDARD_INFO, L"" ))
+             check_error( ntfs->check, TRUE, STRING_BAD_ATTRIBUTE, number, ATTR_STANDARD_INFO );
+@@ -947,6 +1153,12 @@ done:
+     return ret;
+ }
+ 
++static BOOL is_empty( const BYTE *data, ULONG size )
++{
++    while (size && !*data) data++, size--;
++    return !size;
++}
++
+ /* the first look at each record */
+ static BOOL load_heads( struct ntfs *ntfs, const struct file *mft )
+ {
+@@ -970,7 +1182,7 @@ static BOOL load_heads( struct ntfs *ntfs, const struct file *mft )
+             /* one after the other, only some can't be read */
+             for (i = 0; i < count; i++)
+                 if (!read_attr( ntfs, ntfs->mft, (ULONGLONG)(number + i) * ntfs->record_size, buffer + i * ntfs->record_size,
+-                                ntfs->record_size )) memset( buffer + i * ntfs->record_size, 0, ntfs->record_size );
++                                ntfs->record_size )) memcpy( buffer + i * ntfs->record_size, "BAAD", 4 );
+         }
+         for (i = 0; i < count; i++)
+         {
+@@ -980,13 +1192,22 @@ static BOOL load_heads( struct ntfs *ntfs, const struct file *mft )
+             {
+                 head->sequence = get_u16( record + 0x10 );
+                 if (get_u16( record + 0x16 ) & RECORD_USED) head->flags = HEAD_USED;
++                if (get_u16( record + 0x16 ) & RECORD_DIRECTORY) head->flags |= HEAD_DIRECTORY;
+                 if (get_u64( record + 0x20 )) head->flags |= HEAD_PART;
+             }
+             else if (!bits || (number + i) / 8 >= map->size || (bits[(number + i) / 8] >> ((number + i) % 8) & 1))
+             {
+-                head->flags = HEAD_BAD;
+-                ntfs->incomplete = TRUE;
+-                check_error( ntfs->check, TRUE, STRING_BAD_RECORD, number + i );
++                /* Records that have been added, but not written, don't have a file.  If they have something else
++                 * from before, this is only sure when nothing refers to them. */
++                BOOL lost = number + i < FIRST_FILE || !memcmp( record, "FILE", 4 ) || !memcmp( record, "BAAD", 4 );
++
++                if (!lost && is_empty( record, ntfs->record_size )) head->flags = HEAD_EMPTY;
++                else
++                {
++                    head->flags = HEAD_BAD | (lost ? 0 : HEAD_EMPTY);
++                    ntfs->incomplete = TRUE;
++                }
++                check_error( ntfs->check, !(head->flags & HEAD_EMPTY) || is_left( ntfs ), STRING_BAD_RECORD, number + i );
+             }
+         }
+     }
+@@ -998,14 +1219,22 @@ done:
+     return ret;
+ }
+ 
++static ULONG get_descriptor_hash( const BYTE *data, ULONG size )
++{
++    ULONG hash = 0;
++
++    for ( ; size >= 4; size -= 4, data += 4) hash = get_u32( data ) + (hash << 3 | hash >> 29);
++    return hash;
++}
++
+ /* The descriptors are all in one stream, which has each of them twice. */
+ static BOOL check_descriptors( struct ntfs *ntfs )
+ {
+     struct attr *data, *ids, *hashes;
+     struct descriptor *desc;
+     struct file file;
+-    ULONG i, j, hash;
+     BYTE *buffer = NULL;
++    ULONG i;
+     BOOL ret = FALSE;
+ 
+     if (!load_file( ntfs, FILE_SECURE, &file, TRUE )) goto done;
+@@ -1019,7 +1248,11 @@ static BOOL check_descriptors( struct ntfs *ntfs )
+         goto done;
+     }
+     if (!check_index( ntfs, &file, ids ) || !check_index( ntfs, &file, hashes )) goto done;
+-    if (ntfs->descriptors_sum) check_error( ntfs->check, TRUE, STRING_DESCRIPTOR_INDEX );
++    if (ntfs->descriptors_sum)
++    {
++        check_error( ntfs->check, is_left( ntfs ), STRING_DESCRIPTOR_INDEX );
++        ntfs->rebuild_descriptors = TRUE;
++    }
+     ntfs->has_descriptors = TRUE;
+ 
+     if (!(buffer = malloc( 2 * SDS_BLOCK ))) goto done;
+@@ -1033,10 +1266,10 @@ static BOOL check_descriptors( struct ntfs *ntfs )
+             !memcmp( buffer, buffer + SDS_BLOCK, desc->size ) && get_u32( buffer ) == desc->hash &&
+             get_u32( buffer + 4 ) == desc->id && get_u64( buffer + 8 ) == desc->pos && get_u32( buffer + 16 ) == desc->size)
+         {
+-            for (hash = 0, j = 20; j + 4 <= desc->size; j += 4) hash = get_u32( buffer + j ) + (hash << 3 | hash >> 29);
+-            if (hash == desc->hash) continue;
++            if (get_descriptor_hash( buffer + 20, desc->size - 20 ) == desc->hash) continue;
+         }
+-        check_error( ntfs->check, TRUE, STRING_BAD_DESCRIPTOR, desc->id );
++        check_error( ntfs->check, is_left( ntfs ), STRING_BAD_DESCRIPTOR, desc->id );
++        ntfs->rebuild_descriptors = TRUE;
+     }
+     ret = TRUE;
+ 
+@@ -1064,118 +1297,1380 @@ static BOOL load_upcase( struct ntfs *ntfs )
+ }
+ 
+ /***********************************************************************
+- *           maps
++ *           corrections
++ *
++ * The indexes only have what the files have, too: their names, object identifiers and reparse points,
++ * and the places of the security descriptors.  One that is wrong is made from these, as a whole.
+  */
+ 
+-static BOOL check_record_map( struct ntfs *ntfs, const struct file *mft )
++struct entry
+ {
+-    const struct attr *map = find_attr( mft, ATTR_BITMAP, L"" );
+-    ULONG i, wrong = 0;
+-    BOOL bit, used, ret = TRUE;
+-    BYTE *bits;
++    ULONG           file;     /* the one with the index */
++    enum index_type type;
++    BOOL            old;      /* has been in the index before */
++    BYTE            data[1];  /* like on the disk, but without the number of a block */
++};
+ 
+-    if (!map || map->size < (ntfs->record_count + 7) / 8 || !(bits = load_attr( ntfs, map, 0x20000000 )))
++struct entries
++{
++    struct ntfs   *ntfs;
++    struct entry **list;
++    ULONG          count;
++    ULONG          space;
++};
++
++static BOOL add_entry( struct entries *entries, ULONG file, enum index_type type, ULONGLONG reference,
++                       const void *key, ULONG key_len, const void *value, ULONG value_len )
++{
++    ULONG size = (16 + key_len + value_len + 7) & ~7;
++    struct entry *entry;
++
++    if (!grow_array( (void **)&entries->list, &entries->space, entries->count, sizeof(*entries->list) )) return FALSE;
++    if (!(entry = calloc( 1, offsetof( struct entry, data[size] )))) return FALSE;
++    entry->file = file;
++    entry->type = type;
++    if (type == INDEX_NAMES) put_u64( entry->data, reference );
++    else
+     {
+-        check_error( ntfs->check, TRUE, STRING_NO_FILE, FILE_MFT );
+-        return TRUE;
++        put_u16( entry->data, 16 + key_len );
++        put_u16( entry->data + 2, value_len );
+     }
+-    for (i = 0; i < ntfs->record_count; i++)
++    put_u16( entry->data + 8, size );
++    put_u16( entry->data + 10, key_len );
++    memcpy( entry->data + 16, key, key_len );
++    if (value_len) memcpy( entry->data + 16 + key_len, value, value_len );
++    entries->list[entries->count++] = entry;
++    return TRUE;
++}
++
++static void free_entries( struct entries *entries )
++{
++    while (entries->count) free( entries->list[--entries->count] );
++    free( entries->list );
++}
++
++static int compare_keys( const struct ntfs *ntfs, const struct entry *entry1, const struct entry *entry2 )
++{
++    const BYTE *key1 = entry1->data + 16, *key2 = entry2->data + 16;
++    ULONG i;
++    int ret;
++
++    if (entry1->file != entry2->file) return entry1->file < entry2->file ? -1 : 1;
++    if (entry1->type != entry2->type) return entry1->type < entry2->type ? -1 : 1;
++    if (entry1->type == INDEX_NAMES)
+     {
+-        if (ntfs->heads[i].flags & HEAD_BAD) continue;
+-        bit = bits[i / 8] >> (i % 8) & 1;
+-        used = !!(ntfs->heads[i].flags & HEAD_USED);
+-        /* some of the first ones are reserved */
+-        if (bit == used || (i < FIRST_FILE && bit)) continue;
+-        wrong++;
+-        bits[i / 8] ^= 1 << (i % 8);
++        if ((ret = compare_names( ntfs, key1 + 0x42, key1[0x40], key2 + 0x42, key2[0x40] ))) return ret;
++        for (i = 0; i < key1[0x40]; i++)
++        {
++            ret = get_u16( key1 + 0x42 + i * 2 ) - get_u16( key2 + 0x42 + i * 2 );
++            if (ret) return ret;
++        }
++        return 0;
+     }
+-    if (wrong)
++    /* the keys of an index have the same length */
++    for (i = 0; i < get_u16( entry1->data + 10 ); i += 4)
++        if (get_u32( key1 + i ) != get_u32( key2 + i )) return get_u32( key1 + i ) < get_u32( key2 + i ) ? -1 : 1;
++    return 0;
++}
++
++static int __cdecl compare_entries( void *context, const void *a, const void *b )
++{
++    const struct entry *entry1 = *(struct entry **)a, *entry2 = *(struct entry **)b;
++    int ret = compare_keys( context, entry1, entry2 );
++
++    if (ret) return ret;
++    if (entry1->old != entry2->old) return entry1->old ? 1 : -1;
++    return memcmp( entry1->data, entry2->data, 8 );
++}
++
++/* Sort them, and drop what is there twice.  Only one of several files can have a name. */
++static void sort_entries( struct entries *entries )
++{
++    const struct ntfs *ntfs = entries->ntfs;
++    struct entry *entry, *last;
++    ULONG i, count = 0;
++
++    if (!entries->count) return;
++    qsort_s( entries->list, entries->count, sizeof(*entries->list), compare_entries, (void *)ntfs );
++    for (i = 0; i < entries->count; i++)
+     {
+-        check_error( ntfs->check, !map->nonresident, STRING_RECORD_MAP );
+-        if (ntfs->check->fix && map->nonresident) ret = access_attr( ntfs, map, 0, bits, map->size, TRUE );
++        entry = entries->list[i];
++        last = count ? entries->list[count - 1] : NULL;
++        if (!last || compare_keys( ntfs, last, entry )) entries->list[count++] = entry;
++        else if (entry->type == INDEX_NAMES && !entry->old && (ntfs->heads[get_u32( last->data )].flags & HEAD_DIFFERS) &&
++                 !(ntfs->heads[get_u32( entry->data )].flags & HEAD_DIFFERS))
++        {
++            /* this one is in the index now */
++            free( last );
++            entries->list[count - 1] = entry;
++        }
++        else free( entry );
+     }
+-    free( bits );
+-    return ret;
++    entries->count = count;
+ }
+ 
+-static BOOL check_volume_map( struct ntfs *ntfs )
++static ULONG find_entries( const struct entries *entries, ULONG file, enum index_type type, ULONG *count )
+ {
+-    ULONGLONG pos, size, i, lost = 0, missing = 0;
+-    BYTE *buffer = NULL;
+-    struct attr *attr;
+-    struct file file;
+-    BOOL ret = FALSE, changed;
+-    ULONG count, j;
++    ULONG min = 0, max = entries->count, i;
+ 
+-    if (!load_file( ntfs, FILE_BITMAP, &file, TRUE )) goto done;
+-    attr = find_attr( &file, ATTR_DATA, L"" );
+-    size = (ntfs->clusters + 7) / 8;
+-    if (file.damaged || !attr || attr->size < size)
++    while (min < max)
+     {
+-        check_error( ntfs->check, TRUE, STRING_NO_FILE, FILE_BITMAP );
+-        ret = TRUE;
+-        goto done;
++        i = (min + max) / 2;
++        if (entries->list[i]->file < file || (entries->list[i]->file == file && entries->list[i]->type < type)) min = i + 1;
++        else max = i;
+     }
+-    if (!(buffer = malloc( BUFFER_SIZE ))) goto done;
+-    for (pos = 0; pos < size; pos += count)
++    for (i = min; i < entries->count && entries->list[i]->file == file && entries->list[i]->type == type; i++) ;
++    *count = i - min;
++    return min;
++}
++
++/* what the entry in a directory has: the name, and some of the other attributes */
++static ULONG make_name_key( const struct ntfs *ntfs, const struct file *file, const struct attr *name, BYTE *key )
++{
++    const struct attr *info = find_attr( file, ATTR_STANDARD_INFO, L"" ), *data = find_attr( file, ATTR_DATA, L"" );
++    const struct attr *reparse = find_attr( file, ATTR_REPARSE, L"" ), *ea = find_attr( file, ATTR_EA_INFO, L"" );
++    ULONG len = 0x42 + name->data[0x40] * sizeof(WCHAR), flags;
++    BYTE tag[4] = {0};
++
++    memcpy( key, name->data, len );
++    if (!info || info->nonresident || info->size < 0x30) return len;
++    memcpy( key + 0x08, info->data, 0x20 );
++    flags = get_u32( info->data + 0x20 ) & ~(KEY_DIRECTORY | KEY_VIEW);
++    if (file->flags & RECORD_DIRECTORY) flags |= KEY_DIRECTORY;
++    if (file->flags & RECORD_VIEW) flags |= KEY_VIEW;
++    put_u32( key + 0x38, flags );
++    memset( key + 0x28, 0, 16 );
++    if (data && !(file->flags & RECORD_DIRECTORY))
+     {
+-        count = min( size - pos, BUFFER_SIZE );
+-        if (!read_attr( ntfs, attr, pos, buffer, count )) goto done;
+-        changed = FALSE;
+-        for (j = 0; j < count; j++)
++        put_u64( key + 0x28, !data->nonresident ? (data->size + 7) & ~7 :
++                 (data->flags & (ATTR_COMPRESSED | ATTR_SPARSE)) ? data->compressed : data->alloc );
++        put_u64( key + 0x30, data->size );
++    }
++    if (reparse) read_attr( ntfs, reparse, 0, tag, sizeof(tag) );
++    else if (ea && !ea->nonresident && ea->size >= 2) memcpy( tag, ea->data, 2 );
++    memcpy( key + 0x3c, tag, sizeof(tag) );
++    return len;
++}
++
++/***********************************************************************
++ *           writing an index
++ */
++
++struct item
++{
++    const BYTE *entry;
++    ULONG       child;  /* number of the block in front of it */
++};
++
++struct tree
++{
++    ULONG block_size;
++    ULONG unit;
++    BYTE *blocks;
++    ULONG count;
++    ULONG space;
++};
++
++/* returns the size */
++static ULONG put_items( const struct tree *tree, BYTE *dst, const struct item *items, ULONG count, ULONG last, BOOL children )
++{
++    ULONG pos = 0, size, i;
++
++    for (i = 0; i <= count; i++)
++    {
++        if (i < count)
+         {
+-            for (i = (pos + j) * 8; i < min( (pos + j) * 8 + 8, ntfs->clusters ); i++)
++            size = get_u16( items[i].entry + 8 );
++            memcpy( dst + pos, items[i].entry, size );
++        }
++        else
++        {
++            size = 16;
++            memset( dst + pos, 0, size );
++        }
++        put_u16( dst + pos + 8, size + (children ? 8 : 0) );
++        put_u32( dst + pos + 12, (children ? INDEX_HAS_CHILD : 0) | (i < count ? 0 : INDEX_LAST) );
++        pos += size;
++        if (!children) continue;
++        put_u64( dst + pos, (ULONGLONG)(i < count ? items[i].child : last) * tree->block_size / tree->unit );
++        pos += 8;
++    }
++    return pos;
++}
++
++static ULONG get_block_header( const struct tree *tree )
++{
++    return (0x28 + (tree->block_size / 512 + 1) * 2 + 7) & ~7;
++}
++
++static BOOL add_block( struct tree *tree, const struct item *items, ULONG count, ULONG last, BOOL children )
++{
++    ULONG header = get_block_header( tree ), size;
++    BYTE *block;
++
++    if (!grow_array( (void **)&tree->blocks, &tree->space, tree->count, tree->block_size )) return FALSE;
++    block = tree->blocks + (SIZE_T)tree->count * tree->block_size;
++    memset( block, 0, tree->block_size );
++    size = put_items( tree, block + header, items, count, last, children );
++    memcpy( block, "INDX", 4 );
++    put_u16( block + 0x04, 0x28 );
++    put_u16( block + 0x06, tree->block_size / 512 + 1 );
++    put_u64( block + 0x10, (ULONGLONG)tree->count++ * tree->block_size / tree->unit );
++    put_u32( block + 0x18, header - 0x18 );
++    put_u32( block + 0x1c, header - 0x18 + size );
++    put_u32( block + 0x20, tree->block_size - 0x18 );
++    put_u32( block + 0x24, children );
++    apply_fixups( block, tree->block_size );
++    return TRUE;
++}
++
++/* Fill blocks from left to right.  The entries between two of them are for the next level, until the rest fits into
++ * the root.  Returns FALSE only if there's no memory. */
++static BOOL build_tree( struct tree *tree, struct item *items, ULONG *count, ULONG *last, ULONG root_space, BOOL *done )
++{
++    ULONG block_space = tree->block_size - get_block_header( tree ), first, next, i, size, len, extra;
++    ULONGLONG total;
++
++    for (;;)
++    {
++        extra = tree->count ? 8 : 0;
++        for (i = 0, total = 16 + extra; i < *count; i++) total += get_u16( items[i].entry + 8 ) + extra;
++        if ((*done = tree->count && total <= root_space)) return TRUE;
++        if (tree->count && !*count) return TRUE;
++        for (first = next = 0;; first = i + 1)
++        {
++            for (i = first, size = 16 + extra; i < *count; i++, size += len)
+             {
+-                BOOL bit = buffer[j] >> (i % 8) & 1, used = get_bit( &ntfs->used, i );
+-                if (!bit && !used) ntfs->check->free_clusters++;
+-                if (bit == used) continue;
+-                if (used) missing++;
+-                else
+-                {
+-                    lost++;
+-                    if (ntfs->incomplete) continue;  /* they may belong to a damaged file */
+-                    ntfs->check->free_clusters++;
+-                }
+-                buffer[j] ^= 1 << (i % 8);
+-                changed = TRUE;
++                len = get_u16( items[i].entry + 8 ) + extra;
++                if (size + len > block_space) break;
+             }
++            /* the last block needs one, too */
++            if (*count && i == *count - 1) i = i ? i - 1 : 0;
++            if (i < *count && i <= first) return TRUE;
++            if (!add_block( tree, items + first, min( i, *count ) - first, i < *count ? items[i].child : *last, !!extra ))
++                return FALSE;
++            if (i >= *count) break;
++            items[next].entry = items[i].entry;
++            items[next++].child = tree->count - 1;
+         }
+-        if (changed && ntfs->check->fix && attr->nonresident && !access_attr( ntfs, attr, pos, buffer, count, TRUE )) goto done;
++        *last = tree->count - 1;
++        *count = next;
+     }
+-    if (lost || missing) check_error( ntfs->check, !attr->nonresident, STRING_VOLUME_MAP, (ULONG)lost, (ULONG)missing );
+-    if (lost && ntfs->incomplete && ntfs->check->fix)
++}
++
++/* change the map on the disk at once */
++static BOOL mark_on_disk( struct ntfs *ntfs, const struct run *runs, ULONG count, BOOL used )
++{
++    ULONGLONG lcn, left;
++    BYTE buffer[512];
++    struct file file;
++    struct attr *map;
++    ULONG size, i;
++    BOOL ret = FALSE;
++
++    if (!load_file( ntfs, FILE_BITMAP, &file, TRUE )) goto done;
++    SetLastError( ERROR_FILE_CORRUPT );
++    if (file.damaged || !(map = find_attr( &file, ATTR_DATA, L"" )) || !map->nonresident) goto done;
++    for (; count--; runs++)
+     {
+-        check_message( ntfs->check, STRING_LOST_KEPT );
+-        ntfs->check->left++;
++        if (runs->lcn == HOLE) continue;
++        for (lcn = runs->lcn, left = runs->count; left; lcn += i, left -= i)
++        {
++            size = min( sizeof(buffer), (lcn % 8 + left + 7) / 8 );
++            if (!read_attr( ntfs, map, lcn / 8, buffer, size )) goto done;
++            for (i = 0; i < left && lcn % 8 + i < size * 8; i++)
++            {
++                ULONG bit = lcn % 8 + i;
++                if (used) buffer[bit / 8] |= 1 << (bit % 8);
++                else buffer[bit / 8] &= ~(1 << (bit % 8));
++            }
++            if (!access_attr( ntfs, map, lcn / 8, buffer, size, TRUE )) goto done;
++        }
+     }
+     ret = TRUE;
+ 
+ done:
+-    free( buffer );
+     free_file( &file );
+     return ret;
+ }
+ 
+-/* the first records are somewhere else, too */
+-static BOOL check_mirror( struct ntfs *ntfs )
++/* give an attribute more clusters */
++static BOOL alloc_clusters( struct ntfs *ntfs, struct attr *attr, ULONGLONG count, BOOL *done )
+ {
+-    struct attr *attr;
+-    BYTE *records = NULL;
++    ULONG first = attr->run_count, run, pos = ~0u;
++    ULONGLONG lcn, i, end;
++    struct attr *map;
+     struct file file;
+-    BOOL ret = FALSE, differ = FALSE;
++    BYTE buffer[512];
++    BOOL ret = FALSE;
+ 
+-    if (!load_file( ntfs, FILE_MIRROR, &file, TRUE )) goto done;
+-    attr = find_attr( &file, ATTR_DATA, L"" );
+-    if (file.damaged || !attr || !attr->nonresident || attr->size < 4 * ntfs->record_size || attr->size > 0x100000 ||
+-        attr->run_count != 1 || attr->runs[0].lcn == HOLE)
++    *done = FALSE;
++    if (!load_file( ntfs, FILE_BITMAP, &file, TRUE )) goto done;
++    map = find_attr( &file, ATTR_DATA, L"" );
++    if (file.damaged || !map || !map->nonresident)
+     {
+-        check_error( ntfs->check, TRUE, STRING_NO_FILE, FILE_MIRROR );
+         ret = TRUE;
+         goto done;
+     }
+-    if (!(records = malloc( attr->size ))) goto done;
+-    if (!read_attr( ntfs, ntfs->mft, 0, records, attr->size )) goto done;
+-    /* what is damaged itself isn't copied */
++    end = first ? attr->runs[first - 1].lcn + attr->runs[first - 1].count : ntfs->clusters / 4;
++    for (i = 0; i < ntfs->clusters && count; i++)
++    {
++        lcn = (end + i) % ntfs->clusters;
++        if (get_bit( &ntfs->used, lcn )) continue;
++        if (ntfs->incomplete)
++        {
++            /* what is marked may belong to a damaged file */
++            if (pos != lcn / 8 / sizeof(buffer))
++            {
++                memset( buffer, 0xff, sizeof(buffer) );
++                pos = lcn / 8 / sizeof(buffer);
++                read_attr( ntfs, map, (ULONGLONG)pos * sizeof(buffer), buffer,
++                           min( sizeof(buffer), map->size - (ULONGLONG)pos * sizeof(buffer) ));
++            }
++            if (buffer[lcn / 8 % sizeof(buffer)] >> (lcn % 8) & 1) continue;
++        }
++        run = attr->run_count;
++        if (run > first && attr->runs[run - 1].lcn + attr->runs[run - 1].count == lcn) attr->runs[run - 1].count++;
++        else
++        {
++            struct run *runs = realloc( attr->runs, (run + 1) * sizeof(*runs) );
++            if (!runs) goto done;
++            attr->runs = runs;
++            attr->runs[run].lcn = lcn;
++            attr->runs[run].count = 1;
++            attr->run_count++;
++        }
++        set_bit( &ntfs->used, lcn );
++        attr->clusters++;
++        count--;
++    }
++    attr->alloc = attr->clusters * ntfs->cluster_size;
++    if (!count)
++    {
++        *done = TRUE;
++        ret = mark_on_disk( ntfs, attr->runs + first, attr->run_count - first, TRUE );
++    }
++    else ret = TRUE;
++
++done:
++    free_file( &file );
++    return ret;
++}
++
++/* where an attribute is in its record, or where it has to be */
++static BOOL find_raw_attr( const struct ntfs *ntfs, const BYTE *record, ULONG type, const WCHAR *name, ULONG *ret )
++{
++    ULONG pos = get_u16( record + 0x14 ), other;
++    int diff;
++
++    for ( ; (other = get_u32( record + pos )) != ATTR_END; pos += get_u32( record + pos + 4 ))
++    {
++        *ret = pos;
++        if (other > type) return FALSE;
++        if (other < type) continue;
++        diff = compare_names( ntfs, record + pos + get_u16( record + pos + 0x0a ), record[pos + 9],
++                              (const BYTE *)name, wcslen( name ));
++        if (diff >= 0) return !diff;
++    }
++    *ret = pos;
++    return FALSE;
++}
++
++static ULONG get_raw_size( const struct ntfs *ntfs, const BYTE *record, ULONG type, const WCHAR *name )
++{
++    ULONG pos;
++
++    return find_raw_attr( ntfs, record, type, name, &pos ) ? get_u32( record + pos + 4 ) : 0;
++}
++
++static ULONG get_number_size( LONGLONG value )
++{
++    ULONG size = 1;
++
++    while (value < -0x80 || value > 0x7f)
++    {
++        value >>= 8;
++        size++;
++    }
++    return size;
++}
++
++/* Put an attribute into a record, in place of the one that may be there.  It is removed if there's nothing in it.
++ * Returns FALSE if there isn't enough space. */
++static BOOL set_raw_attr( const struct ntfs *ntfs, BYTE *record, ULONG type, const WCHAR *name, const struct attr *attr )
++{
++    ULONG name_len = wcslen( name ), name_size = (name_len * sizeof(WCHAR) + 7) & ~7, header, pos, size = 0, old = 0, end, i;
++    USHORT id = get_u16( record + 0x28 );
++    BYTE *data, *ptr;
++    LONGLONG lcn = 0;
++
++    end = get_u32( record + 0x18 );
++    if (find_raw_attr( ntfs, record, type, name, &pos ))
++    {
++        old = get_u32( record + pos + 4 );
++        id = get_u16( record + pos + 0x0e );
++    }
++    else if (attr) put_u16( record + 0x28, id + 1 );
++    if (attr)
++    {
++        header = (attr->nonresident ? 0x40 : 0x18) + name_size;
++        size = header + (attr->nonresident ? attr->run_count * 17 + 8 : ((attr->size + 7) & ~7));
++        if (size > ntfs->record_size && !attr->nonresident) return FALSE;
++        if (!(data = calloc( 1, size ))) return FALSE;
++        if (attr->nonresident)
++        {
++            for (ptr = data + header, i = 0; i < attr->run_count; i++)
++            {
++                ULONG count_size = get_number_size( attr->runs[i].count ), lcn_size = get_number_size( attr->runs[i].lcn - lcn );
++                BYTE number[8];
++
++                *ptr++ = count_size | lcn_size << 4;
++                put_u64( number, attr->runs[i].count );
++                memcpy( ptr, number, count_size );
++                put_u64( number, attr->runs[i].lcn - lcn );
++                memcpy( ptr + count_size, number, lcn_size );
++                ptr += count_size + lcn_size;
++                lcn = attr->runs[i].lcn;
++            }
++            size = (ptr + 1 - data + 7) & ~7;
++            put_u64( data + 0x18, attr->clusters - 1 );
++            put_u16( data + 0x20, header );
++            put_u64( data + 0x28, attr->alloc );
++            put_u64( data + 0x30, attr->size );
++            put_u64( data + 0x38, attr->valid );
++        }
++        else
++        {
++            put_u32( data + 0x10, attr->size );
++            put_u16( data + 0x14, header );
++            memcpy( data + header, attr->data, attr->size );
++        }
++        put_u32( data, type );
++        put_u32( data + 4, size );
++        data[8] = attr->nonresident;
++        data[9] = name_len;
++        put_u16( data + 0x0a, header - name_size );
++        put_u16( data + 0x0e, id );
++        if (type == ATTR_FILE_NAME) data[0x16] = 1;
++        memcpy( data + header - name_size, name, name_len * sizeof(WCHAR) );
++        if (end - old + size > ntfs->record_size)
++        {
++            free( data );
++            return FALSE;
++        }
++        memmove( record + pos + size, record + pos + old, end - pos - old );
++        memcpy( record + pos, data, size );
++        free( data );
++    }
++    else memmove( record + pos, record + pos + old, end - pos - old );
++    put_u32( record + 0x18, end - old + size );
++    return TRUE;
++}
++
++static BOOL store_record( const struct ntfs *ntfs, ULONG number, BYTE *record )
++{
++    apply_fixups( record, ntfs->record_size );
++    return access_attr( ntfs, ntfs->mft, (ULONGLONG)number * ntfs->record_size, record, ntfs->record_size, TRUE );
++}
++
++static const struct
++{
++    const WCHAR *name;
++    ULONG        attr;  /* what the keys are */
++    ULONG        rule;  /* for their order */
++} index_types[] =
++{
++    { L"$I30", ATTR_FILE_NAME, 0x01 },
++    { L"$SII", 0, 0x10 },
++    { L"$SDH", 0, 0x12 },
++    { L"$O",   0, 0x13 },
++    { L"$R",   0, 0x13 },
++};
++
++/* Returns FALSE only for errors of the disk or if there's no memory.  "done" tells whether the index can be written:
++ * that isn't possible if there's no space, or with a file that has its attributes in several records and needs others. */
++static BOOL write_index( struct entries *entries, ULONG number, enum index_type type, BOOL *done )
++{
++    const WCHAR *name = index_types[type].name;
++    ULONG count, first = find_entries( entries, number, type, &count ), pos, total, avail, overhead, last = 0, bytes, i, size;
++    struct attr *root = NULL, *alloc = NULL, *map = NULL, new_root = {0}, new_alloc = {0}, new_map = {0};
++    BYTE *record = NULL, *other = NULL, *root_data = NULL;
++    struct ntfs *ntfs = entries->ntfs;
++    BOOL ret = FALSE, single, grown = FALSE;
++    struct item *items = NULL;
++    struct tree tree = {0};
++    ULONGLONG needed;
++    struct file file;
++
++    *done = FALSE;
++    if (!load_file( ntfs, number, &file, TRUE )) goto done;
++    root   = find_attr( &file, ATTR_INDEX_ROOT, name );
++    alloc  = find_attr( &file, ATTR_INDEX_ALLOC, name );
++    map    = find_attr( &file, ATTR_BITMAP, name );
++    single = !find_attr( &file, ATTR_LIST, L"" );
++    if (file.damaged || (!root && !single) || (root && root->nonresident)) goto not_done;
++    if (alloc && (!alloc->nonresident || alloc->flags || alloc->alloc != alloc->clusters * ntfs->cluster_size)) goto not_done;
++    if (alloc) for (i = 0; i < alloc->run_count; i++) if (alloc->runs[i].lcn == HOLE) goto not_done;
++
++    tree.block_size = root && root->size >= 16 ? get_u32( root->data + 8 ) : 0;
++    if (tree.block_size < 512 || tree.block_size > 0x10000 || (tree.block_size & (tree.block_size - 1)))
++        tree.block_size = ntfs->index_size;
++    if (tree.block_size < 512 || tree.block_size > 0x10000 || (tree.block_size & (tree.block_size - 1))) goto not_done;
++    tree.unit = ntfs->cluster_size <= tree.block_size ? ntfs->cluster_size : 512;
++
++    if (!(record = malloc( ntfs->record_size )) || !(root_data = calloc( 1, ntfs->record_size ))) goto done;
++    if (!(items = calloc( max( count, 1 ), sizeof(*items) ))) goto done;
++    if (!load_record( ntfs, root ? root->record : number, record )) goto not_done;
++    new_root.data = root_data;
++    for (i = total = 0; i < count; i++)
++    {
++        items[i].entry = entries->list[first + i]->data;
++        total = min( total + get_u16( items[i].entry + 8 ), 0x40000000 );
++    }
++
++    overhead = 0x18 + ((wcslen( name ) * sizeof(WCHAR) + 7) & ~7);
++    avail = ntfs->record_size - get_u32( record + 0x18 ) + get_raw_size( ntfs, record, ATTR_INDEX_ROOT, name );
++    if (single) avail += get_raw_size( ntfs, record, ATTR_INDEX_ALLOC, name ) + get_raw_size( ntfs, record, ATTR_BITMAP, name );
++    if (avail < overhead + 32 + 24) goto not_done;
++    avail -= overhead + 32;
++    if ((!alloc || single) && total + 16 <= avail)
++    {
++        size = put_items( &tree, root_data + 32, items, count, 0, FALSE );
++        if (alloc) set_raw_attr( ntfs, record, ATTR_INDEX_ALLOC, name, NULL );
++        if (map && single) set_raw_attr( ntfs, record, ATTR_BITMAP, name, NULL );
++    }
++    else
++    {
++        /* leave space for the other attributes, or have only the last entry there */
++        size = 0;
++        if (single)
++        {
++            bytes = ((total / (tree.block_size / 2) + 2) / 8 + 8) & ~7;
++            size = 0x40 + 0x18 + 2 * (overhead - 0x18) + min( bytes, 0x100 ) + 32;
++            if (alloc) size += alloc->run_count * 8;
++        }
++        if (!build_tree( &tree, items, &count, &last, avail > size + 24 ? avail - size : 24, done )) goto done;
++        if (!*done) goto not_done;
++        *done = FALSE;
++        size = put_items( &tree, root_data + 32, items, count, last, TRUE );
++
++        needed = (ULONGLONG)tree.count * tree.block_size;
++        if (single)
++        {
++            new_alloc.nonresident = TRUE;
++            if (alloc)
++            {
++                new_alloc.alloc     = alloc->alloc;
++                new_alloc.size      = alloc->size;
++                new_alloc.clusters  = alloc->clusters;
++                new_alloc.run_count = alloc->run_count;
++                if (!(new_alloc.runs = malloc( alloc->run_count * sizeof(*alloc->runs) ))) goto done;
++                memcpy( new_alloc.runs, alloc->runs, alloc->run_count * sizeof(*alloc->runs) );
++            }
++            if (needed > new_alloc.alloc)
++            {
++                if (!alloc_clusters( ntfs, &new_alloc, (needed - new_alloc.alloc + ntfs->cluster_size - 1) / ntfs->cluster_size,
++                                     &grown )) goto done;
++                if (!grown) goto not_done;
++            }
++            new_alloc.size = max( new_alloc.size, needed );
++            new_alloc.size -= new_alloc.size % tree.block_size;
++            new_alloc.valid = new_alloc.size;
++        }
++        else if (!alloc || !map || needed > alloc->valid) goto not_done;
++        else new_alloc = *alloc;
++
++        /* only the first blocks are used */
++        bytes = ((new_alloc.size / tree.block_size + 7) / 8 + 7) & ~7;
++        if (map) bytes = single && !map->nonresident ? max( bytes, map->size ) : map->size;
++        if (new_alloc.size / tree.block_size > (ULONGLONG)bytes * 8 || bytes > 0x1000000) goto not_done;
++        if (!(new_map.data = calloc( 1, bytes ))) goto done;
++        new_map.size = bytes;
++        for (i = 0; i < tree.count; i++) new_map.data[i / 8] |= 1 << (i % 8);
++
++        if (single)
++        {
++            /* the old root may be too big for this */
++            set_raw_attr( ntfs, record, ATTR_INDEX_ROOT, name, &new_root );
++            if (!set_raw_attr( ntfs, record, ATTR_INDEX_ALLOC, name, &new_alloc )) goto not_done;
++            if ((!map || !map->nonresident) && !set_raw_attr( ntfs, record, ATTR_BITMAP, name, &new_map )) goto not_done;
++        }
++        else if (!map->nonresident && map->record == root->record)
++        {
++            if (!set_raw_attr( ntfs, record, ATTR_BITMAP, name, &new_map )) goto not_done;
++        }
++        else if (!map->nonresident)
++        {
++            if (!(other = malloc( ntfs->record_size ))) goto done;
++            if (!load_record( ntfs, map->record, other )) goto not_done;
++            if (!set_raw_attr( ntfs, other, ATTR_BITMAP, name, &new_map )) goto not_done;
++        }
++    }
++
++    put_u32( root_data, index_types[type].attr );
++    put_u32( root_data + 4, index_types[type].rule );
++    put_u32( root_data + 8, tree.block_size );
++    root_data[12] = tree.block_size / tree.unit;
++    put_u32( root_data + 16, 16 );
++    put_u32( root_data + 20, 16 + size );
++    put_u32( root_data + 24, 16 + size );
++    put_u32( root_data + 28, !!tree.count );
++    new_root.size = 32 + size;
++    if (!set_raw_attr( ntfs, record, ATTR_INDEX_ROOT, name, &new_root )) goto not_done;
++
++    for (i = 0; i < tree.count; i++)
++        if (!access_attr( ntfs, &new_alloc, (ULONGLONG)i * tree.block_size, tree.blocks + (SIZE_T)i * tree.block_size,
++                          tree.block_size, TRUE )) goto done;
++    if (tree.count && map && map->nonresident && !access_attr( ntfs, map, 0, new_map.data, new_map.size, TRUE )) goto done;
++    if (other && !store_record( ntfs, map->record, other )) goto done;
++    if (!store_record( ntfs, root ? root->record : number, record )) goto done;
++    *done = TRUE;
++    ret = TRUE;
++    if (!tree.count && alloc) ret = mark_on_disk( ntfs, alloc->runs, alloc->run_count, FALSE );
++    if (ret && !tree.count && map && map->nonresident) ret = mark_on_disk( ntfs, map->runs, map->run_count, FALSE );
++    goto done;
++
++not_done:
++    ret = TRUE;
++    pos = alloc ? alloc->run_count : 0;
++    if (grown) ret = mark_on_disk( ntfs, new_alloc.runs + pos, new_alloc.run_count - pos, FALSE );
++
++done:
++    if (!alloc || new_alloc.runs != alloc->runs) free( new_alloc.runs );
++    free( new_map.data );
++    free( tree.blocks );
++    free( items );
++    free( root_data );
++    free( other );
++    free( record );
++    free_file( &file );
++    return ret;
++}
++
++/***********************************************************************
++ *           correcting files
++ */
++
++/* go through an index that may be damaged */
++static BOOL walk_index( struct ntfs *ntfs, const struct file *file, enum index_type type,
++                        BOOL (*visit)( struct index *index, const BYTE *entry, ULONG size ), void *context )
++{
++    struct index index = { .ntfs = ntfs, .file = file, .name = index_types[type].name, .type = type, .visit = visit,
++                           .context = context };
++    const struct attr *root = find_attr( file, ATTR_INDEX_ROOT, index.name );
++    BOOL ret = TRUE;
++
++    if (!root) return TRUE;
++    if (!open_index( &index, root )) return FALSE;
++    if (index.seen.bits) ret = check_index_node( &index, root->data + 16, root->size - 16, 1 );
++    free_bitmap( &index.seen );
++    return ret;
++}
++
++static BOOL is_name_entry( const struct ntfs *ntfs, const BYTE *entry, ULONG size )
++{
++    ULONG len = get_u16( entry + 10 );
++
++    return size >= 16 + 0x44 && len <= size - 16 && entry[16 + 0x40] && len == 0x42 + entry[16 + 0x40] * sizeof(WCHAR) &&
++           !get_u16( entry + 4 ) && get_u32( entry ) < ntfs->record_count;
++}
++
++static struct attr *find_name( const struct file *file, ULONG directory, const BYTE *key )
++{
++    ULONG i;
++
++    for (i = 0; i < file->count; i++)
++        if (file->attrs[i].type == ATTR_FILE_NAME && is_valid_name( &file->attrs[i] ) &&
++            get_u32( file->attrs[i].data ) == directory && file->attrs[i].data[0x40] == key[0x40] &&
++            !memcmp( file->attrs[i].data + 0x42, key + 0x42, key[0x40] * sizeof(WCHAR) )) return &file->attrs[i];
++    return NULL;
++}
++
++/* does the file of an entry have another name now? */
++static BOOL find_old_name( struct index *index, const BYTE *entry, ULONG size )
++{
++    struct ntfs *ntfs = index->ntfs;
++    ULONG number = get_u32( entry );
++    struct file file;
++    BOOL ret;
++
++    if (!is_name_entry( ntfs, entry, size ) || !(ntfs->heads[number].flags & HEAD_DIFFERS)) return TRUE;
++    if ((ret = load_file( ntfs, number, &file, TRUE )) && !file.damaged && !find_name( &file, index->file->number, entry + 16 ))
++        ntfs->heads[index->file->number].flags |= HEAD_REBUILD;
++    free_file( &file );
++    return ret;
++}
++
++/* what belongs to a damaged file can only be found here */
++static BOOL keep_entry( struct index *index, const BYTE *entry, ULONG size )
++{
++    struct entries *entries = index->context;
++    struct ntfs *ntfs = index->ntfs;
++    const struct head *head;
++
++    if (!is_name_entry( ntfs, entry, size )) return TRUE;
++    head = &ntfs->heads[get_u32( entry )];
++    if (!(head->flags & HEAD_BAD) &&
++        (!(head->flags & HEAD_USED) || !(head->flags & HEAD_DAMAGED) || head->sequence != get_u16( entry + 6 ))) return TRUE;
++    if (!add_entry( entries, index->file->number, INDEX_NAMES, get_u64( entry ), entry + 16, get_u16( entry + 10 ), NULL, 0 ))
++        return FALSE;
++    entries->list[entries->count - 1]->old = TRUE;
++    return TRUE;
++}
++
++/* get everything that a file has for the indexes that will be made */
++static BOOL collect_entries( struct entries *entries, const struct file *file )
++{
++    ULONGLONG self = file->number | (ULONGLONG)entries->ntfs->heads[file->number].sequence << 48;
++    struct ntfs *ntfs = entries->ntfs;
++    const struct attr *attr;
++    BYTE key[MAX_ENTRY], value[56] = {0};
++    ULONG i, parent, len;
++
++    for (i = 0; i < file->count; i++)
++    {
++        attr = &file->attrs[i];
++        switch (attr->type)
++        {
++        case ATTR_FILE_NAME:
++            if (!is_valid_name( attr ) || !(parent = get_parent( ntfs, attr->data ))) break;
++            if (!(ntfs->heads[parent].flags & HEAD_REBUILD)) break;
++            len = make_name_key( ntfs, file, attr, key );
++            if (!add_entry( entries, parent, INDEX_NAMES, self, key, len, NULL, 0 )) return FALSE;
++            break;
++        case ATTR_OBJECT_ID:
++            if (!ntfs->rebuild_objects || attr->nonresident || attr->size < 16 || file->number == FILE_VOLUME) break;
++            put_u64( value, self );
++            memcpy( value + 8, attr->data + 16, min( attr->size - 16, 48 ) );
++            if (!add_entry( entries, ntfs->objects_file, INDEX_OBJECTS, 0, attr->data, 16, value, 56 )) return FALSE;
++            break;
++        case ATTR_REPARSE:
++            if (!ntfs->rebuild_reparse || attr->size < 8 || !read_attr( ntfs, attr, 0, key, 4 )) break;
++            put_u64( key + 4, self );
++            if (!add_entry( entries, ntfs->reparse_file, INDEX_REPARSE, 0, key, 12, NULL, 0 )) return FALSE;
++            break;
++        }
++    }
++    return TRUE;
++}
++
++/* a descriptor with its header, which tells where it is */
++static BOOL is_valid_descriptor( const BYTE *data, ULONGLONG pos, ULONG left )
++{
++    ULONG size = get_u32( data + 16 );
++
++    return size >= 20 && size <= left && get_u64( data + 8 ) == pos && get_u32( data + 4 ) &&
++           get_descriptor_hash( data + 20, size - 20 ) == get_u32( data );
++}
++
++/* Find the descriptors, and correct the copy if only one of the two is good. */
++static BOOL collect_descriptors( struct entries *entries, const struct file *file )
++{
++    const struct attr *attr = find_attr( file, ATTR_DATA, L"$SDS" );
++    struct ntfs *ntfs = entries->ntfs;
++    ULONGLONG start, pos;
++    BYTE *buffer, *data, *copy, key[8];
++    BOOL ret = FALSE;
++    ULONG i, size, count;
++
++    if (!attr || !(buffer = malloc( 2 * SDS_BLOCK ))) return !attr;
++    for (start = 0; start < attr->size; start += 2 * SDS_BLOCK)
++    {
++        memset( buffer, 0, 2 * SDS_BLOCK );
++        count = min( 2 * SDS_BLOCK, attr->size - start );
++        for (i = 0; i < count; i += BUFFER_SIZE)
++            if (!read_attr( ntfs, attr, start + i, buffer + i, min( BUFFER_SIZE, count - i ) ))
++                memset( buffer + i, 0, BUFFER_SIZE );
++        for (i = 0; i + 20 <= SDS_BLOCK && i < count; i += (size + 15) & ~15)
++        {
++            pos = start + i;
++            data = buffer + i;
++            copy = data + SDS_BLOCK;
++            size = 16;
++            if (!is_valid_descriptor( data, pos, SDS_BLOCK - i ))
++            {
++                if (!is_valid_descriptor( copy, pos, SDS_BLOCK - i )) continue;
++                size = get_u32( copy + 16 );
++                memcpy( data, copy, size );
++                if (!access_attr( ntfs, attr, pos, data, size, TRUE )) goto done;
++            }
++            else
++            {
++                size = get_u32( data + 16 );
++                if (i + SDS_BLOCK + size > count)
++                {
++                    size = 16;
++                    continue;
++                }
++                if (memcmp( data, copy, size ) && !access_attr( ntfs, attr, pos + SDS_BLOCK, data, size, TRUE )) goto done;
++            }
++            put_u32( key, get_u32( data + 4 ) );
++            if (!add_entry( entries, FILE_SECURE, INDEX_IDS, 0, key, 4, data, 20 )) goto done;
++            memcpy( key, data, 8 );
++            if (!add_entry( entries, FILE_SECURE, INDEX_HASHES, 0, key, 8, data, 20 )) goto done;
++        }
++    }
++    ret = TRUE;
++
++done:
++    free( buffer );
++    return ret;
++}
++
++/* a record without attributes */
++static BYTE *new_record( const struct ntfs *ntfs, ULONG number )
++{
++    ULONG count = ntfs->record_size / 512 + 1, pos = (0x30 + count * 2 + 7) & ~7;
++    USHORT sequence = ntfs->heads[number].sequence + 1;
++    BYTE *record;
++
++    if (!(record = calloc( 1, ntfs->record_size ))) return NULL;
++    memcpy( record, "FILE", 4 );
++    put_u16( record + 0x04, 0x30 );
++    put_u16( record + 0x06, count );
++    put_u16( record + 0x10, sequence ? sequence : 1 );
++    put_u16( record + 0x14, pos );
++    put_u32( record + 0x18, pos + 8 );
++    put_u32( record + 0x1c, ntfs->record_size );
++    put_u32( record + 0x2c, number );
++    put_u32( record + pos, ATTR_END );
++    return record;
++}
++
++static BOOL clear_record( struct ntfs *ntfs, ULONG number )
++{
++    BYTE *record = new_record( ntfs, number );
++    BOOL ret = record && store_record( ntfs, number, record );
++
++    free( record );
++    return ret;
++}
++
++/* mark an unused record; the number is 0 if there's none */
++static BOOL find_free_record( struct ntfs *ntfs, ULONG *number )
++{
++    struct attr *map;
++    struct file mft;
++    BOOL ret = FALSE;
++    BYTE bits;
++    ULONG i;
++
++    *number = 0;
++    if (!load_file( ntfs, FILE_MFT, &mft, TRUE )) goto done;
++    ret = TRUE;
++    if (mft.damaged || !(map = find_attr( &mft, ATTR_BITMAP, L"" )) || !map->nonresident) goto done;
++    for (i = FIRST_FILE; i < ntfs->record_count && i / 8 < map->size; i++)
++    {
++        if (ntfs->heads[i].flags & (HEAD_USED | HEAD_BAD | HEAD_EMPTY)) continue;
++        if (!read_attr( ntfs, map, i / 8, &bits, 1 )) break;
++        if (bits & (1 << (i % 8))) continue;
++        bits |= 1 << (i % 8);
++        if (!(ret = access_attr( ntfs, map, i / 8, &bits, 1, TRUE ))) break;
++        *number = i;
++        break;
++    }
++
++done:
++    free_file( &mft );
++    return ret;
++}
++
++static ULONG make_found_key( const struct ntfs *ntfs, BYTE *key, ULONG directory, const WCHAR *name )
++{
++    ULONG len = wcslen( name );
++    FILETIME now;
++    ULONG i;
++
++    memset( key, 0, 0x42 );
++    put_u64( key, directory | (ULONGLONG)ntfs->heads[directory].sequence << 48 );
++    GetSystemTimeAsFileTime( &now );
++    for (i = 0x08; i < 0x28; i += 8) put_u64( key + i, now.dwLowDateTime | (ULONGLONG)now.dwHighDateTime << 32 );
++    key[0x40] = len;
++    key[0x41] = 3;  /* it is a short name, too */
++    memcpy( key + 0x42, name, len * sizeof(WCHAR) );
++    return 0x42 + len * sizeof(WCHAR);
++}
++
++/* The entries of the new folder and of the root are made with those of the other files. */
++static BOOL make_found_folder( struct ntfs *ntfs, ULONG *number )
++{
++    static const WORD mask = HEAD_USED | HEAD_DIRECTORY | HEAD_DAMAGED;
++    BYTE info[0x48] = {0}, key[0x60], root[0x30] = {0}, *record = NULL;
++    struct attr attr = {0}, *parent;
++    struct file file = {0};
++    BOOL ret = TRUE;
++    ULONG id = 0;
++    WCHAR name[16];
++
++    *number = 0;
++    if (ntfs->found_number > 999 || (ntfs->heads[FILE_ROOT].flags & mask) != (HEAD_USED | HEAD_DIRECTORY)) return TRUE;
++    if (!(ret = load_file( ntfs, FILE_ROOT, &file, TRUE ))) goto done;
++    parent = find_attr( &file, ATTR_STANDARD_INFO, L"" );
++    if (parent && !parent->nonresident && parent->size >= 0x48 && is_known_descriptor( ntfs, get_u32( parent->data + 0x34 )))
++        id = get_u32( parent->data + 0x34 );
++    else if (ntfs->descriptor_count) id = ntfs->descriptors[0].id;
++    else goto done;
++    if (!(ret = find_free_record( ntfs, number )) || !*number) goto done;
++    if (!(ret = !!(record = new_record( ntfs, *number )))) goto done;
++
++    swprintf( name, ARRAY_SIZE(name), L"FOUND.%03u", ntfs->found_number );
++    attr.size = make_found_key( ntfs, key, FILE_ROOT, name );
++    put_u32( key + 0x38, KEY_DIRECTORY );
++    attr.data = key;
++    set_raw_attr( ntfs, record, ATTR_FILE_NAME, L"", &attr );
++    memcpy( info, key + 0x08, 0x20 );
++    put_u32( info + 0x34, id );
++    attr.data = info;
++    attr.size = sizeof(info);
++    set_raw_attr( ntfs, record, ATTR_STANDARD_INFO, L"", &attr );
++    /* the rest of this is made with the entries */
++    put_u32( root + 8, ntfs->index_size );
++    attr.data = root;
++    attr.size = sizeof(root);
++    set_raw_attr( ntfs, record, ATTR_INDEX_ROOT, L"$I30", &attr );
++    put_u16( record + 0x12, 1 );
++    put_u16( record + 0x16, RECORD_USED | RECORD_DIRECTORY );
++    ntfs->heads[*number].sequence = get_u16( record + 0x10 );
++    ntfs->heads[*number].flags = HEAD_USED | HEAD_DIRECTORY | HEAD_REBUILD;
++    ntfs->heads[FILE_ROOT].flags |= HEAD_REBUILD;
++    if ((ret = store_record( ntfs, *number, record ))) check_message( ntfs->check, STRING_FOUND_FOLDER, name );
++
++done:
++    free( record );
++    free_file( &file );
++    return ret;
++}
++
++/* remove the names in folders that don't exist, and give the file another one if it needs that */
++static BOOL correct_orphan( struct ntfs *ntfs, ULONG number, ULONG *folder, ULONG *count )
++{
++    ULONG pos, size, type, end, names = 0;
++    struct attr attr = {0};
++    BYTE key[0x60], *record;
++    struct file file;
++    BOOL ret = FALSE;
++    WCHAR name[16];
++
++    if (!(record = malloc( ntfs->record_size ))) return FALSE;
++    if (!load_file( ntfs, number, &file, TRUE )) goto done;
++    ret = TRUE;
++    if (file.damaged || find_attr( &file, ATTR_LIST, L"" ) || !load_record( ntfs, number, record )) goto done;
++    for (pos = get_u16( record + 0x14 ); (type = get_u32( record + pos )) != ATTR_END; pos += size)
++    {
++        size = get_u32( record + pos + 4 );
++        if (type != ATTR_FILE_NAME) continue;
++        if (get_parent( ntfs, record + pos + get_u16( record + pos + 0x14 ))) names++;
++        else
++        {
++            end = get_u32( record + 0x18 );
++            memmove( record + pos, record + pos + size, end - pos - size );
++            put_u32( record + 0x18, end - size );
++            size = 0;
++        }
++    }
++    if (!names)
++    {
++        if (!*folder && (!(ret = make_found_folder( ntfs, folder )) || !*folder)) goto done;
++        if (*count > 9999) goto done;
++        swprintf( name, ARRAY_SIZE(name), file.flags & RECORD_DIRECTORY ? L"DIR%04u.CHK" : L"FILE%04u.CHK", (*count)++ );
++        attr.data = key;
++        attr.size = make_found_key( ntfs, key, *folder, name );
++        if (!set_raw_attr( ntfs, record, ATTR_FILE_NAME, L"", &attr )) goto done;
++        names = 1;
++    }
++    put_u16( record + 0x12, names );
++    ret = store_record( ntfs, number, record );
++
++done:
++    free( record );
++    free_file( &file );
++    return ret;
++}
++
++/* do the parts of the attributes fit together? */
++static BOOL is_complete( const struct ntfs *ntfs, const struct file *file )
++{
++    const struct attr *attr, *prev = NULL;
++    ULONGLONG clusters = 0, alloc = 0;
++    ULONG i;
++
++    for (i = 0; i <= file->count; i++)
++    {
++        attr = i < file->count ? &file->attrs[i] : NULL;
++        if (attr && attr->nonresident && attr->first)
++        {
++            if (!prev || attr->type != prev->type || wcscmp( attr->name, prev->name ) || attr->first != clusters) return FALSE;
++        }
++        else
++        {
++            if (prev && clusters * ntfs->cluster_size != alloc) return FALSE;
++            clusters = alloc = 0;
++            prev = NULL;
++        }
++        if (!attr || !attr->nonresident) continue;
++        if (!attr->first) alloc = attr->alloc;
++        clusters += attr->clusters;
++        prev = attr;
++    }
++    return find_attr( file, ATTR_STANDARD_INFO, L"" ) &&
++           find_attr( file, (file->flags & RECORD_DIRECTORY) ? ATTR_INDEX_ROOT : ATTR_DATA,
++                      (file->flags & RECORD_DIRECTORY) ? L"$I30" : L"" );
++}
++
++static int __cdecl compare_parts( void *context, const void *a, const void *b )
++{
++    const struct attr *attr1 = a, *attr2 = b;
++    int ret;
++
++    if (attr1->type != attr2->type) return attr1->type < attr2->type ? -1 : 1;
++    if ((ret = compare_names( context, (const BYTE *)attr1->name, attr1->name_len,
++                              (const BYTE *)attr2->name, attr2->name_len ))) return ret;
++    return compare_attrs( a, b );
++}
++
++/* Find all records of a file, and make its list of attributes from them. */
++static BOOL correct_list( struct ntfs *ntfs, ULONG number )
++{
++    BYTE *base = NULL, *record = NULL, *data = NULL;
++    struct attr *attr, list = {0};
++    struct file file = { .number = number };
++    ULONG i, pos, size;
++    BOOL ret = FALSE;
++
++    if (!(base = malloc( ntfs->record_size )) || !(record = malloc( ntfs->record_size ))) goto done;
++    ret = TRUE;
++    if (!load_record( ntfs, number, base )) goto done;
++    file.reference = number | (ULONGLONG)get_u16( base + 0x10 ) << 48;
++    file.flags = get_u16( base + 0x16 );
++    if (!(ret = parse_record( ntfs, &file, number, base, TRUE ))) goto done;
++    for (i = 0; i < ntfs->record_count; i++)
++    {
++        if ((ntfs->heads[i].flags & (HEAD_USED | HEAD_PART)) != (HEAD_USED | HEAD_PART)) continue;
++        if (!load_record( ntfs, i, record ) || get_u64( record + 0x20 ) != file.reference) continue;
++        if (!(ret = parse_record( ntfs, &file, i, record, TRUE ))) goto done;
++    }
++    if (file.damaged || !file.count) goto done;
++    qsort_s( file.attrs, file.count, sizeof(*file.attrs), compare_parts, ntfs );
++    if (!(attr = find_attr( &file, ATTR_LIST, L"" )) || !is_complete( ntfs, &file )) goto done;
++    list = *attr;
++
++    ret = FALSE;
++    if (!(data = calloc( file.count, 0x20 + 256 * sizeof(WCHAR) ))) goto done;
++    ret = TRUE;
++    for (i = pos = 0; i < file.count; i++)
++    {
++        attr = &file.attrs[i];
++        if (attr->type == ATTR_LIST) continue;
++        size = (0x1a + attr->name_len * sizeof(WCHAR) + 7) & ~7;
++        put_u32( data + pos, attr->type );
++        put_u16( data + pos + 4, size );
++        data[pos + 6] = attr->name_len;
++        data[pos + 7] = 0x1a;
++        put_u64( data + pos + 8, attr->first );
++        put_u64( data + pos + 0x10, attr->record | (ULONGLONG)ntfs->heads[attr->record].sequence << 48 );
++        put_u16( data + pos + 0x18, attr->id );
++        memcpy( data + pos + 0x1a, attr->name, attr->name_len * sizeof(WCHAR) );
++        pos += size;
++    }
++    list.size = list.valid = pos;
++    if (!list.nonresident) list.data = data;
++    else if (pos > list.alloc || !(ret = access_attr( ntfs, &list, 0, data, pos, TRUE ))) goto done;
++    if (set_raw_attr( ntfs, base, ATTR_LIST, L"", &list )) ret = store_record( ntfs, number, base );
++
++done:
++    free( data );
++    free( record );
++    free( base );
++    free_file( &file );
++    return ret;
++}
++
++/* what is only in the record of the file itself */
++static BOOL correct_record( struct ntfs *ntfs, ULONG number )
++{
++    struct attr *eas[2] = { NULL, NULL };
++    ULONG i, names = 0, pos, id = 0;
++    struct file file, parent;
++    struct attr *attr;
++    BYTE *record = NULL;
++    BOOL ret = FALSE;
++
++    if (!load_file( ntfs, number, &file, TRUE )) goto done;
++    for (i = 0; i < file.count; i++)
++    {
++        attr = &file.attrs[i];
++        if (attr->type != ATTR_FILE_NAME) continue;
++        names++;
++        if (id || !is_valid_name( attr ) || !get_parent( ntfs, attr->data )) continue;
++        /* the folder has something that should be good for its files, too */
++        if (!load_file( ntfs, get_u32( attr->data ), &parent, TRUE )) goto done;
++        attr = find_attr( &parent, ATTR_STANDARD_INFO, L"" );
++        if (attr && !attr->nonresident && attr->size >= 0x48 && is_known_descriptor( ntfs, get_u32( attr->data + 0x34 )))
++            id = get_u32( attr->data + 0x34 );
++        free_file( &parent );
++    }
++    /* the first one is that of the system files */
++    if (!id && ntfs->descriptor_count) id = ntfs->descriptors[0].id;
++    if (!(record = malloc( ntfs->record_size ))) goto done;
++    ret = TRUE;
++    if (file.damaged || !load_record( ntfs, number, record )) goto done;
++    if (ntfs->heads[number].flags & HEAD_LINKS) put_u16( record + 0x12, names );
++    if ((ntfs->heads[number].flags & HEAD_SECURITY) && id &&
++        find_raw_attr( ntfs, record, ATTR_STANDARD_INFO, L"", &pos ) && !record[pos + 8] && get_u32( record + pos + 0x10 ) >= 0x48)
++        put_u32( record + pos + get_u16( record + pos + 0x14 ) + 0x34, id );
++    if ((ntfs->heads[number].flags & HEAD_EAS) && !find_attr( &file, ATTR_LIST, L"" ))
++    {
++        eas[0] = find_attr( &file, ATTR_EA_INFO, L"" );
++        eas[1] = find_attr( &file, ATTR_EA, L"" );
++        for (i = 0; i < ARRAY_SIZE(eas); i++) if (eas[i]) set_raw_attr( ntfs, record, eas[i]->type, L"", NULL );
++    }
++    ret = store_record( ntfs, number, record );
++    for (i = 0; i < ARRAY_SIZE(eas) && ret; i++)
++        if (eas[i] && eas[i]->nonresident) ret = mark_on_disk( ntfs, eas[i]->runs, eas[i]->run_count, FALSE );
++
++done:
++    free( record );
++    free_file( &file );
++    return ret;
++}
++
++/* What is in the journal is about the past, and must not be done after the changes.  An empty one is good. */
++static BOOL reset_log( struct ntfs *ntfs )
++{
++    BYTE *buffer = NULL;
++    struct attr *attr;
++    struct file file;
++    BOOL ret = FALSE;
++    ULONGLONG pos;
++
++    if (!load_file( ntfs, FILE_LOG, &file, TRUE )) goto done;
++    if (!(buffer = malloc( BUFFER_SIZE ))) goto done;
++    ret = TRUE;
++    attr = find_attr( &file, ATTR_DATA, L"" );
++    if (file.damaged || !attr || !attr->nonresident) goto done;
++    if (!read_attr( ntfs, attr, 0, buffer, 4 ) || get_u32( buffer ) != ~0u)
++    {
++        memset( buffer, 0xff, BUFFER_SIZE );
++        for (pos = 0; pos < attr->size && ret; pos += BUFFER_SIZE)
++            ret = access_attr( ntfs, attr, pos, buffer, min( BUFFER_SIZE, attr->size - pos ), TRUE );
++        if (ret) ret = FlushFileBuffers( ntfs->target->file );
++    }
++
++done:
++    free( buffer );
++    free_file( &file );
++    return ret;
++}
++
++static BOOL make_index( struct entries *entries, ULONG number, enum index_type type, BOOL *changed )
++{
++    struct check *check = entries->ntfs->check;
++    BOOL done;
++
++    if (!write_index( entries, number, type, &done )) return FALSE;
++    if (!check->quiet) check_message( check, done ? STRING_INDEX_MADE : STRING_INDEX_NOT_MADE, number, index_types[type].name );
++    *changed |= done;
++    return TRUE;
++}
++
++/* Correct the files and folders.  The result has to be looked at again if there are changes. */
++static BOOL correct_files( struct ntfs *ntfs, BOOL *changed )
++{
++    static const USHORT folder = HEAD_USED | HEAD_DIRECTORY;
++    BOOL ret = FALSE, renamed = FALSE, rebuild = FALSE;
++    struct entries entries = { .ntfs = ntfs };
++    struct head *head;
++    ULONG i, k, parent, found = 0, found_count = 0;
++    struct file file = {0};
++
++    *changed = FALSE;
++    /* it isn't known who has the clusters, or what the order is */
++    if (ntfs->crossed || !ntfs->upcase) return TRUE;
++    if (!reset_log( ntfs )) return FALSE;
++
++    for (i = 0; i < ntfs->record_count; i++)
++    {
++        head = &ntfs->heads[i];
++        if (head->flags & HEAD_EMPTY)
++        {
++            if (!clear_record( ntfs, i )) goto done;
++            *changed = TRUE;
++        }
++        if (head->flags & HEAD_LIST)
++        {
++            if (!correct_list( ntfs, i )) goto done;
++            *changed = TRUE;
++        }
++        if ((head->flags & (HEAD_USED | HEAD_PART)) != HEAD_USED || (head->flags & HEAD_DAMAGED)) continue;
++        if (head->flags & (HEAD_LINKS | HEAD_SECURITY | HEAD_EAS))
++        {
++            if (!correct_record( ntfs, i )) goto done;
++            *changed = TRUE;
++        }
++        if (head->flags & HEAD_ORPHAN)
++        {
++            if (!correct_orphan( ntfs, i, &found, &found_count )) goto done;
++            *changed = TRUE;
++        }
++        if (!(head->flags & HEAD_DIFFERS)) continue;
++        renamed = TRUE;
++        if (!load_file( ntfs, i, &file, TRUE )) goto done;
++        for (k = 0; k < file.count; k++)
++            if (file.attrs[k].type == ATTR_FILE_NAME && is_valid_name( &file.attrs[k] ) &&
++                (parent = get_parent( ntfs, file.attrs[k].data ))) ntfs->heads[parent].flags |= HEAD_REBUILD;
++        free_file( &file );
++    }
++    for (i = 0; i < ntfs->record_count; i++)
++    {
++        head = &ntfs->heads[i];
++        if ((head->flags & (folder | HEAD_PART)) != folder || (!renamed && !(head->flags & HEAD_REBUILD))) continue;
++        if (!load_file( ntfs, i, &file, TRUE )) goto done;
++        if (!(head->flags & HEAD_REBUILD) && !walk_index( ntfs, &file, INDEX_NAMES, find_old_name, NULL )) goto done;
++        if ((head->flags & HEAD_REBUILD) && !walk_index( ntfs, &file, INDEX_NAMES, keep_entry, &entries )) goto done;
++        rebuild |= !!(head->flags & HEAD_REBUILD);
++        free_file( &file );
++    }
++    if (ntfs->rebuild_descriptors)
++    {
++        if (!load_file( ntfs, FILE_SECURE, &file, TRUE ) || !collect_descriptors( &entries, &file )) goto done;
++        free_file( &file );
++    }
++    for (i = 0; i < ntfs->record_count && (rebuild || ntfs->rebuild_objects || ntfs->rebuild_reparse); i++)
++    {
++        if ((ntfs->heads[i].flags & (HEAD_USED | HEAD_PART)) != HEAD_USED) continue;
++        if (!load_file( ntfs, i, &file, TRUE ) || !collect_entries( &entries, &file )) goto done;
++        free_file( &file );
++    }
++    sort_entries( &entries );
++
++    for (i = 0; i < ntfs->record_count && rebuild; i++)
++        if ((ntfs->heads[i].flags & (folder | HEAD_PART | HEAD_REBUILD)) == (folder | HEAD_REBUILD) &&
++            !make_index( &entries, i, INDEX_NAMES, changed )) goto done;
++    if (ntfs->rebuild_descriptors && (!make_index( &entries, FILE_SECURE, INDEX_IDS, changed ) ||
++                                      !make_index( &entries, FILE_SECURE, INDEX_HASHES, changed ))) goto done;
++    if (ntfs->rebuild_objects && ntfs->objects_file && !make_index( &entries, ntfs->objects_file, INDEX_OBJECTS, changed )) goto done;
++    if (ntfs->rebuild_reparse && ntfs->reparse_file && !make_index( &entries, ntfs->reparse_file, INDEX_REPARSE, changed )) goto done;
++    ret = TRUE;
++
++done:
++    free_file( &file );
++    free_entries( &entries );
++    return ret;
++}
++
++/***********************************************************************
++ *           maps
++ */
++
++static BOOL check_record_map( struct ntfs *ntfs, const struct file *mft )
++{
++    const struct attr *map = find_attr( mft, ATTR_BITMAP, L"" );
++    ULONG i, wrong = 0;
++    BOOL bit, used, ret = TRUE;
++    BYTE *bits;
++
++    if (!map || map->size < (ntfs->record_count + 7) / 8 || !(bits = load_attr( ntfs, map, 0x20000000 )))
++    {
++        check_error( ntfs->check, TRUE, STRING_NO_FILE, FILE_MFT );
++        return TRUE;
++    }
++    for (i = 0; i < ntfs->record_count; i++)
++    {
++        if (ntfs->heads[i].flags & HEAD_BAD) continue;
++        bit = bits[i / 8] >> (i % 8) & 1;
++        used = !!(ntfs->heads[i].flags & HEAD_USED);
++        /* some of the first ones are reserved */
++        if (bit == used || (i < FIRST_FILE && bit)) continue;
++        wrong++;
++        bits[i / 8] ^= 1 << (i % 8);
++    }
++    if (wrong)
++    {
++        check_error( ntfs->check, !map->nonresident, STRING_RECORD_MAP );
++        if (ntfs->check->fix && map->nonresident) ret = access_attr( ntfs, map, 0, bits, map->size, TRUE );
++    }
++    free( bits );
++    return ret;
++}
++
++static BOOL check_volume_map( struct ntfs *ntfs )
++{
++    ULONGLONG pos, size, i, lost = 0, missing = 0;
++    BYTE *buffer = NULL;
++    struct attr *attr;
++    struct file file;
++    BOOL ret = FALSE, changed;
++    ULONG count, j;
++
++    if (!load_file( ntfs, FILE_BITMAP, &file, TRUE )) goto done;
++    attr = find_attr( &file, ATTR_DATA, L"" );
++    size = (ntfs->clusters + 7) / 8;
++    if (file.damaged || !attr || attr->size < size)
++    {
++        check_error( ntfs->check, TRUE, STRING_NO_FILE, FILE_BITMAP );
++        ret = TRUE;
++        goto done;
++    }
++    if (!(buffer = malloc( BUFFER_SIZE ))) goto done;
++    for (pos = 0; pos < size; pos += count)
++    {
++        count = min( size - pos, BUFFER_SIZE );
++        if (!read_attr( ntfs, attr, pos, buffer, count )) goto done;
++        changed = FALSE;
++        for (j = 0; j < count; j++)
++        {
++            for (i = (pos + j) * 8; i < min( (pos + j) * 8 + 8, ntfs->clusters ); i++)
++            {
++                BOOL bit = buffer[j] >> (i % 8) & 1, used = get_bit( &ntfs->used, i );
++                if (!bit && !used) ntfs->check->free_clusters++;
++                if (bit == used) continue;
++                if (used) missing++;
++                else
++                {
++                    lost++;
++                    if (ntfs->incomplete) continue;  /* they may belong to a damaged file */
++                    ntfs->check->free_clusters++;
++                }
++                buffer[j] ^= 1 << (i % 8);
++                changed = TRUE;
++            }
++        }
++        if (changed && ntfs->check->fix && attr->nonresident && !access_attr( ntfs, attr, pos, buffer, count, TRUE )) goto done;
++    }
++    if (lost || missing) check_error( ntfs->check, !attr->nonresident, STRING_VOLUME_MAP, (ULONG)lost, (ULONG)missing );
++    if (lost && ntfs->incomplete && ntfs->check->fix)
++    {
++        check_message( ntfs->check, STRING_LOST_KEPT );
++        ntfs->check->left++;
++    }
++    ret = TRUE;
++
++done:
++    free( buffer );
++    free_file( &file );
++    return ret;
++}
++
++/* the first records are somewhere else, too */
++static BOOL check_mirror( struct ntfs *ntfs )
++{
++    struct attr *attr;
++    BYTE *records = NULL;
++    struct file file;
++    BOOL ret = FALSE, differ = FALSE;
++
++    if (!load_file( ntfs, FILE_MIRROR, &file, TRUE )) goto done;
++    attr = find_attr( &file, ATTR_DATA, L"" );
++    if (file.damaged || !attr || !attr->nonresident || attr->size < 4 * ntfs->record_size || attr->size > 0x100000 ||
++        attr->run_count != 1 || attr->runs[0].lcn == HOLE)
++    {
++        check_error( ntfs->check, TRUE, STRING_NO_FILE, FILE_MIRROR );
++        ret = TRUE;
++        goto done;
++    }
++    if (!(records = malloc( attr->size ))) goto done;
++    if (!read_attr( ntfs, ntfs->mft, 0, records, attr->size )) goto done;
++    /* what is damaged itself isn't copied */
+     if (ntfs->heads[0].flags & ntfs->heads[1].flags & ntfs->heads[2].flags & ntfs->heads[3].flags & HEAD_USED)
+     {
+         if (!compare_disk( ntfs->check, attr->runs[0].lcn * ntfs->cluster_size, records, attr->size, &differ )) goto done;
+@@ -1248,15 +2743,34 @@ static BOOL parse_boot( struct ntfs *ntfs )
+     return TRUE;
+ }
+ 
+-BOOL check_ntfs( struct check *check )
++/* Nothing needs a part of a file that doesn't exist, or that is complete without it. */
++static BOOL is_lost_record( const struct ntfs *ntfs, ULONG number, BOOL *lost )
+ {
+-    struct ntfs ntfs = { .check = check, .target = check->target };
++    BYTE *record = malloc( ntfs->record_size );
++    ULONG base;
++
++    if (!record) return FALSE;
++    if ((*lost = load_record( ntfs, number, record )))
++    {
++        base = get_u32( record + 0x20 );
++        *lost = !get_u16( record + 0x24 ) && (base >= ntfs->record_count || !(ntfs->heads[base].flags & (HEAD_BAD | HEAD_DAMAGED)));
++    }
++    free( record );
++    return TRUE;
++}
++
++/* Look at everything.  With "repair" this only makes changes if there is something wrong with the files; then
++ * "again" is TRUE, and the maps have to wait.  Otherwise it corrects them, and what is wrong with the files stays. */
++static BOOL check_all( struct check *check, BOOL *repair, BOOL *again )
++{
++    struct ntfs ntfs = { .check = check, .target = check->target, .repair = *repair };
+     struct run first_run;
+     struct attr table = { .type = ATTR_DATA, .nonresident = TRUE, .runs = &first_run, .run_count = 1 }, *attr;
+     struct file mft = {0};
+-    BOOL differ = FALSE, ret = FALSE;
++    BOOL differ = FALSE, ret = FALSE, lost;
+     ULONG i;
+ 
++    *again = FALSE;
+     if (!parse_boot( &ntfs )) return FALSE;
+     check->cluster_size = ntfs.cluster_size;
+     check->clusters = ntfs.clusters;
+@@ -1312,18 +2826,50 @@ BOOL check_ntfs( struct check *check )
+     }
+     for (i = 0; i < ntfs.record_count; i++)
+     {
++        if ((ntfs.heads[i].flags & (HEAD_BAD | HEAD_EMPTY | HEAD_SEEN)) == (HEAD_BAD | HEAD_EMPTY | HEAD_SEEN))
++        {
++            if (ntfs.repair) check->left++;
++            ntfs.heads[i].flags &= ~HEAD_EMPTY;
++        }
+         if (!(ntfs.heads[i].flags & HEAD_USED)) continue;
+         if (ntfs.heads[i].flags & HEAD_PART)
+         {
+             if (ntfs.heads[i].flags & HEAD_SEEN) continue;
+-            check_error( check, TRUE, STRING_LOST_RECORD, i );
++            if (!is_lost_record( &ntfs, i, &lost )) goto done;
++            check_error( check, !lost || is_left( &ntfs ), STRING_LOST_RECORD, i );
++            if (lost) ntfs.heads[i].flags |= HEAD_EMPTY;
+             ntfs.incomplete = TRUE;
+         }
+-        else if (ntfs.heads[i].names) check_error( check, TRUE, STRING_NAMES_DIFFER, i );
++        else if (ntfs.heads[i].names)
++        {
++            check_error( check, is_left( &ntfs ), STRING_NAMES_DIFFER, i );
++            ntfs.heads[i].flags |= HEAD_DIFFERS;
++        }
++    }
++    if (ntfs.reparse_sum)
++    {
++        check_error( check, is_left( &ntfs ), STRING_REPARSE_INDEX );
++        ntfs.rebuild_reparse = TRUE;
++    }
++    if (ntfs.objects_sum && ntfs.objects_sum + ntfs.volume_object)
++    {
++        check_error( check, is_left( &ntfs ), STRING_OBJECT_INDEX );
++        ntfs.rebuild_objects = TRUE;
++    }
++    if (ntfs.hibernated && check->fix)
++    {
++        check_error( check, TRUE, STRING_HIBERNATED );
++        check->fix = FALSE;
++    }
++    else if (ntfs.wrong)
++    {
++        *again = TRUE;
++        ret = correct_files( &ntfs, repair );
++        goto done;
+     }
+-    if (ntfs.reparse_sum) check_error( check, TRUE, STRING_REPARSE_INDEX );
+-    if (ntfs.objects_sum && ntfs.objects_sum + ntfs.volume_object) check_error( check, TRUE, STRING_OBJECT_INDEX );
++    if (check->fix && (check->found || check->target->dirty) && !reset_log( &ntfs )) goto done;
+ 
++    check->quiet = FALSE;
+     check_message( check, STRING_CHECK_SPACE );
+     if (!check_record_map( &ntfs, &mft )) goto done;
+     if (!check_volume_map( &ntfs )) goto done;
+@@ -1340,3 +2886,20 @@ done:
+     free( ntfs.upcase );
+     return ret;
+ }
++
++BOOL check_ntfs( struct check *check )
++{
++    BOOL repair = check->fix, again;
++    ULONG round;
++
++    for (round = 1;; round++)
++    {
++        if (round == MAX_ROUNDS) repair = FALSE;
++        if (!check_all( check, &repair, &again )) return FALSE;
++        if (!again) return TRUE;
++        /* what has been corrected may show more errors, and all that is left then is told by the last round */
++        check->quiet = TRUE;
++        check->left = check->files = 0;
++        check->used_clusters = check->bad_clusters = 0;
++    }
++}
+diff --git a/dlls/fmifs/fmifs.rc b/dlls/fmifs/fmifs.rc
+index 1e47d360..bf983354 100644
+--- a/dlls/fmifs/fmifs.rc
++++ b/dlls/fmifs/fmifs.rc
+@@ -89,4 +89,9 @@ STRINGTABLE
+     STRING_VOLUME_MAP, "The map of allocation units is wrong: %1!u! are marked as used, and %2!u! as free.\n"
+     STRING_MIRROR, "The copy of the first file records is different.\n"
+     STRING_NO_FILE, "System file %1!u! is missing or damaged.\n"
++    STRING_INDEX_MADE, "File %1!u!: the index %2 has been made again.\n"
++    STRING_INDEX_NOT_MADE, "File %1!u!: the index %2 could not be made again.\n"
++    STRING_NO_FOLDER, "File %1!u!: it is not in a folder that exists.\n"
++    STRING_FOUND_FOLDER, "Files without a folder have been put into the folder %1.\n"
++    STRING_HIBERNATED, "The volume belongs to a system that is hibernated, so it wasn't changed.\n"
+ }
+diff --git a/dlls/fmifs/fmifs_private.h b/dlls/fmifs/fmifs_private.h
+index 5a021ba5..719ceca3 100644
+--- a/dlls/fmifs/fmifs_private.h
++++ b/dlls/fmifs/fmifs_private.h
+@@ -78,6 +78,7 @@ struct check
+     struct target *target;
+     BOOL           fix;             /* change something */
+     BOOL           verbose;
++    BOOL           quiet;           /* this has been told already */
+     ULONG          found;           /* number of errors */
+     ULONG          left;            /* those that can't be corrected */
+     ULONG          bad_sectors;
+diff --git a/dlls/fmifs/resource.h b/dlls/fmifs/resource.h
+index 365ba48b..9be76813 100644
+--- a/dlls/fmifs/resource.h
++++ b/dlls/fmifs/resource.h
+@@ -83,3 +83,8 @@
+ #define STRING_VOLUME_MAP         319
+ #define STRING_MIRROR             320
+ #define STRING_NO_FILE            321
++#define STRING_INDEX_MADE         322
++#define STRING_INDEX_NOT_MADE     323
++#define STRING_HIBERNATED         324
++#define STRING_NO_FOLDER          325
++#define STRING_FOUND_FOLDER       326
+-- 
+2.43.0
+
