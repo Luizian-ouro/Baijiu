@@ -13,6 +13,8 @@ if [ ! -f "$marker" ] && [ -d "$root" ] && [ -n "$(ls -A "$root")" ]; then
 fi
 mkdir -p "$root"
 cp "$top/VERSION" "$marker"
+# what lsw version says it was built from
+install -D -m 644 "$top/scripts/versions.sh" "$root/share/lsw/versions.sh"
 
 # STRIP=1 leaves the debugging information out
 make -C "$OBJ/wine" install-lib DESTDIR="$DESTDIR" ${STRIP:+INSTALL_PROGRAM_FLAGS=-s} >/dev/null

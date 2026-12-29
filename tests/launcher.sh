@@ -48,7 +48,7 @@ eac="$library/steamapps/common/Proton EasyAntiCheat Runtime"
 be="$steam/steamapps/common/Proton BattlEye Runtime"
 
 check "arguments" 'arg=[a "b" c]' "$lsw" --exe prog.exe 'a "b" c'
-check "default prefix" "WINEPREFIX=$HOME/.local/share/lsw/prefix" "$lsw" wine x
+check "default prefix" "WINEPREFIX=$HOME/.local/share/lsw/prefixes/default" "$lsw" wine x
 check "chosen prefix" "WINEPREFIX=$tmp/p" env LSW_PREFIX="$tmp/p" "$lsw" wine x
 check "UTF-8 in the C locale" "LC_CTYPE=C.UTF-8" "$lsw" wine x
 check_not "no runtimes" PROTON_ "$lsw" wine x

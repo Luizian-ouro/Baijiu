@@ -80,14 +80,31 @@ lsw status                    what is installed, and whether it is in use
 lsw kill                      end all Windows programs in the prefix
 ```
 
-Programs find their `C:` drive in `~/.local/share/lsw/prefix`, or where `LSW_PREFIX`
-says. These variables turn things off when looking for the cause of a problem:
+Programs find their `C:` drive in a prefix: `~/.local/share/lsw/prefixes/default` at first, or
+`~/.local/share/lsw/prefix` if that is where an older installation left it. There can be more than one,
+as there can be more than one distribution in WSL:
+
+```
+lsw list                                the prefixes, and whether their session runs
+lsw create work --winver 10             a new one, with Windows 10 in it
+lsw default work                        the one that "lsw program.exe" uses
+lsw export work work.tar.zst            a copy to another machine
+lsw import work.tar.zst here            and back again
+lsw remove work                         when it is not needed any more
+lsw session start                       services and scheduled tasks stay up
+lsw config list                         get and set: lsw config set net.allow_l2 false
+lsw doctor                              what works and what does not
+```
+
+`LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is. These
+variables turn things off when looking for the cause of a problem:
 
 | | |
 |---|---|
 | `LSW_DISABLE=1` | do not use the module |
 | `LSW_PIPES=1` | use the module, but not for requests to `wineserver` |
 | `LSW_WINED3D=1` | Direct3D on OpenGL (Wine's) instead of Vulkan |
+| `LSW_SESSION=0` | do not join the session of the prefix |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 
 ### Parts of Windows that are not included
@@ -107,7 +124,7 @@ Microsoft, if you agree to their licences, and it works with LSW:
 
 ```sh
 lsw kill
-WINE=/opt/lsw/bin/wine WINESERVER=/opt/lsw/bin/wineserver WINEPREFIX=~/.local/share/lsw/prefix winetricks vb6run mfc42
+WINE=/opt/lsw/bin/wine WINESERVER=/opt/lsw/bin/wineserver WINEPREFIX=~/.local/share/lsw/prefixes/default winetricks vb6run mfc42
 ```
 
 ## Kernel drivers

@@ -12,6 +12,8 @@
  * no process is left in between.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <langinfo.h>
@@ -26,8 +28,10 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -46,6 +50,9 @@
 #define DLL_CHARACTERISTIC 0x2000
 
 static const char *root;
+
+static const char *prefix_path(void);
+static void set_wine_env(const char *prefix);
 
 static void __attribute__((noreturn, format(printf, 1, 2))) die(const char *fmt, ...)
 {
@@ -87,19 +94,452 @@ static void make_dirs(const char *path)
 	free(copy);
 }
 
+/*
+ * A prefix is a name in a directory of prefixes, so that a machine can have
+ * more than one, the way WSL has more than one distribution.  An installation
+ * from before that has one prefix, which becomes "default"; LSW_PREFIX and
+ * WINEPREFIX still say which prefix a program runs in.
+ */
+static char *data_home(void)
+{
+	const char *p = getenv("XDG_DATA_HOME");
+
+	if (p && *p == '/')
+		return format("%s/lsw", p);
+	if ((p = getenv("HOME")) && *p == '/')
+		return format("%s/.local/share/lsw", p);
+	die("neither XDG_DATA_HOME nor HOME is set");
+}
+
+static char *prefixes_home(void)
+{
+	return format("%s/prefixes", data_home());
+}
+
+static char *prefix_dir(const char *name)
+{
+	return format("%s/%s", prefixes_home(), name);
+}
+
+static int prefix_exists(const char *name)
+{
+	struct stat st;
+
+	return !lstat(prefix_dir(name), &st);
+}
+
+static int prefix_is_legacy(const char *name)
+{
+	struct stat st;
+
+	return !lstat(prefix_dir(name), &st) && S_ISLNK(st.st_mode);
+}
+
+/* The directory of prefixes, with the one of an older installation as default. */
+static void ensure_layout(void)
+{
+	char *data = data_home(), *prefixes = format("%s/prefixes", data), *legacy = format("%s/prefix", data);
+	struct stat st;
+
+	make_dirs(data);
+	if (!lstat(prefixes, &st))
+		return;
+	if (stat(prefixes, &st))
+		make_dirs(prefixes);
+	if (!lstat(legacy, &st) && S_ISDIR(st.st_mode))
+		symlink(legacy, format("%s/default", prefixes));
+}
+
+/* Letters, digits, '.' and '-' after the first letter or digit. */
+static int valid_prefix_name(const char *name)
+{
+	size_t i;
+
+	if (!name[0] || strlen(name) > 63)
+		return 0;
+	for (i = 0; name[i]; i++)
+		if (!isalnum((unsigned char)name[i]) && (i == 0 || (name[i] != '.' && name[i] != '-' && name[i] != '_')))
+			return 0;
+	return 1;
+}
+
+/* ---- configuration ------------------------------------------------- */
+
+/*
+ * INI files, one for the user and one for each prefix:
+ *
+ *	~/.config/lsw/config		the user's
+ *	<prefix>/lsw.conf		one prefix's
+ *
+ * CLI flag > environment (LSW_SECTION_KEY) > the prefix's file > the user's
+ * file > what is built in.  A key that this version does not know is kept when
+ * a file is written again, and the keys of a section come out alphabetically.
+ */
+
+enum { OK = 0, USAGE_ERROR = 1, NOT_FOUND = 2, ENVIRONMENT = 3 };
+
+struct ini_line {
+	char *section;	/* NULL before the first [section] */
+	char *key;	/* NULL for a comment or a line that is not a key */
+	char *value;
+};
+
+struct ini {
+	struct ini_line *line;
+	size_t count, size;
+};
+
+static const struct {
+	const char *section, *key, *value;
+} config_defaults[] = {
+	{ "general", "default_prefix", "default" },
+	{ "interop", "append_linux_path", "true" },
+	{ "net", "allow_l2", "true" },
+	{ "session", "idle_timeout", "600" },
+};
+
+static void ini_add(struct ini *ini, const char *section, const char *key, const char *value)
+{
+	if (ini->count == ini->size) {
+		ini->size = ini->size ? ini->size * 2 : 16;
+		ini->line = realloc(ini->line, ini->size * sizeof(*ini->line));
+		if (!ini->line)
+			die("out of memory");
+	}
+	ini->line[ini->count].section = section ? format("%s", section) : NULL;
+	ini->line[ini->count].key = key ? format("%s", key) : NULL;
+	ini->line[ini->count].value = value ? format("%s", value) : NULL;
+	ini->count++;
+}
+
+static char *trim(char *text)
+{
+	char *end;
+
+	while (*text == ' ' || *text == '\t')
+		text++;
+	end = text + strlen(text);
+	while (end > text && strchr(" \t\r\n", end[-1]))
+		*--end = 0;
+	return text;
+}
+
+static void ini_read(struct ini *ini, const char *path)
+{
+	FILE *f;
+	char *line = NULL, *section = NULL;
+	size_t cap = 0;
+	ssize_t len;
+
+	if (!path || !(f = fopen(path, "re")))
+		return;
+	while ((len = getline(&line, &cap, f)) >= 0) {
+		char *text = trim(line), *eq, *key, *value;
+
+		if (!*text || *text == '#' || *text == ';') {
+			ini_add(ini, section, NULL, text);
+			continue;
+		}
+		if (*text == '[' && text[strlen(text) - 1] == ']') {
+			free(section);
+			text[strlen(text) - 1] = 0;
+			section = format("%s", text + 1);
+			continue;
+		}
+		eq = strchr(text, '=');
+		if (!eq) {
+			/* not a key: keep it as it is */
+			ini_add(ini, section, NULL, text);
+			continue;
+		}
+		*eq = 0;
+		key = trim(text);
+		value = trim(eq + 1);
+		if (*value == '"' && value[strlen(value) - 1] == '"' && strlen(value) > 1) {
+			value[strlen(value) - 1] = 0;
+			value++;
+		}
+		ini_add(ini, section, key, value);
+	}
+	free(line);
+	free(section);
+	fclose(f);
+}
+
+static int same_section(const struct ini_line *line, const char *section)
+{
+	if (!line->section)
+		return !section || !*section;
+	return section && !strcmp(line->section, section);
+}
+
+static const char *ini_find(const struct ini *ini, const char *section, const char *key)
+{
+	const char *value = NULL;
+	size_t i;
+
+	for (i = 0; i < ini->count; i++)
+		if (ini->line[i].key && same_section(&ini->line[i], section) &&
+		    !strcmp(ini->line[i].key, key))
+			value = ini->line[i].value;
+	return value;
+}
+
+static void ini_set(struct ini *ini, const char *section, const char *key, const char *value)
+{
+	size_t i;
+
+	for (i = 0; i < ini->count; i++)
+		if (ini->line[i].key && same_section(&ini->line[i], section) &&
+		    !strcmp(ini->line[i].key, key)) {
+			ini->line[i].value = format("%s", value);
+			return;
+		}
+	ini_add(ini, section, key, value);
+}
+
+static int compare_keys(const void *a, const void *b)
+{
+	const struct ini_line *const *x = a, *const *y = b;
+
+	return strcmp((*x)->key, (*y)->key);
+}
+
+static int ini_write(const struct ini *ini, const char *path)
+{
+	size_t i, j, sections = 0;
+	char **order = calloc(ini->count + 1, sizeof(*order));
+	FILE *f;
+
+	if (!order)
+		die("out of memory");
+	for (i = 0; i < ini->count; i++) {
+		const char *section = ini->line[i].section ? ini->line[i].section : "";
+
+		for (j = 0; j < sections; j++)
+			if (!strcmp(order[j], section))
+				break;
+		if (j == sections)
+			order[sections++] = format("%s", section);
+	}
+	f = fopen(path, "we");
+	if (!f) {
+		free(order);
+		return -1;
+	}
+	for (i = 0; i < sections; i++) {
+		const struct ini_line **keys;
+		size_t keys_count = 0;
+
+		if (*order[i])
+			fprintf(f, "[%s]\n", order[i]);
+		for (j = 0; j < ini->count; j++)
+			if (!ini->line[j].key && ini->line[j].value && same_section(&ini->line[j], order[i]))
+				fprintf(f, "%s\n", ini->line[j].value);
+		keys = calloc(ini->count + 1, sizeof(*keys));
+		if (!keys)
+			die("out of memory");
+		for (j = 0; j < ini->count; j++)
+			if (ini->line[j].key && same_section(&ini->line[j], order[i]))
+				keys[keys_count++] = &ini->line[j];
+		qsort(keys, keys_count, sizeof(*keys), compare_keys);
+		for (j = 0; j < keys_count; j++)
+			fprintf(f, "%s = %s\n", keys[j]->key, keys[j]->value);
+		free(keys);
+		if (*order[i] && i + 1 < sections)
+			fputc('\n', f);
+	}
+	free(order);
+	if (fclose(f))
+		return -1;
+	return 0;
+}
+
+static char *user_config_path(void)
+{
+	const char *dir = getenv("XDG_CONFIG_HOME");
+
+	if (dir && *dir == '/')
+		return format("%s/lsw/config", dir);
+	if ((dir = getenv("HOME")) && *dir == '/')
+		return format("%s/.config/lsw/config", dir);
+	return NULL;
+}
+
+static char *prefix_config_path(const char *prefix)
+{
+	return format("%s/lsw.conf", prefix);
+}
+
+/* LSW_SECTION_KEY, in capitals, with anything else turned into '_'. */
+static char *config_env_name(const char *section, const char *key)
+{
+	char *name = format("LSW_%s_%s", section, key), *p;
+
+	for (p = name; *p; p++)
+		if (*p >= 'a' && *p <= 'z')
+			*p = *p - 'a' + 'A';
+		else if (!isalnum((unsigned char)*p))
+			*p = '_';
+	return name;
+}
+
+static const char *config_user_value(const char *section, const char *key, const char *fallback)
+{
+	const char *value = getenv(config_env_name(section, key)), *ret;
+	struct ini ini = { 0 };
+
+	if (value && *value)
+		return value;
+	ini_read(&ini, user_config_path());
+	ret = ini_find(&ini, section, key);
+	/* the lines stay: the value points into them */
+	return ret ? ret : fallback;
+}
+
+static const char *config_prefix_value(const char *section, const char *key, const char *fallback)
+{
+	const char *value = getenv(config_env_name(section, key)), *ret;
+	struct ini ini = { 0 };
+
+	if (value && *value)
+		return value;
+	ini_read(&ini, prefix_config_path(prefix_path()));
+	ret = ini_find(&ini, section, key);
+	if (ret)
+		return ret;
+	return config_user_value(section, key, fallback);
+}
+
+/* "section.key" */
+static const char *config_default(const char *section, const char *key)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(config_defaults) / sizeof(*config_defaults); i++)
+		if (!strcmp(config_defaults[i].section, section) && !strcmp(config_defaults[i].key, key))
+			return config_defaults[i].value;
+	return NULL;
+}
+
+static int split_config_key(const char *text, char **section, char **key)
+{
+	const char *dot = strchr(text, '.');
+
+	if (!dot || dot == text || !dot[1])
+		return 0;
+	*section = format("%.*s", (int)(dot - text), text);
+	*key = format("%s", dot + 1);
+	return 1;
+}
+
+static void make_parent(const char *path)
+{
+	char *copy = format("%s", path), *slash = strrchr(copy, '/');
+
+	if (!slash) {
+		free(copy);
+		return;
+	}
+	*slash = 0;
+	make_dirs(copy);
+	free(copy);
+}
+
+static int config_command(int argc, char **argv)
+{
+	char *args[8];
+	int in_prefix = 0, count = 0, i;
+
+	for (i = 0; i < argc && count < (int)(sizeof(args) / sizeof(*args)); i++)
+		if (!strcmp(argv[i], "--prefix"))
+			in_prefix = 1;
+		else
+			args[count++] = argv[i];
+	argc = count;
+	argv = args;
+	if (argc == 1 && !strcmp(argv[0], "list")) {
+		struct ini found = { 0 }, out = { 0 };
+		size_t i, j;
+
+		ini_read(&found, user_config_path());
+		ini_read(&found, prefix_config_path(prefix_path()));
+		for (i = 0; i < sizeof(config_defaults) / sizeof(*config_defaults); i++)
+			ini_set(&out, config_defaults[i].section, config_defaults[i].key, "");
+		for (i = 0; i < found.count; i++)
+			if (found.line[i].key)
+				ini_set(&out, found.line[i].section, found.line[i].key, "");
+		for (i = 0; i < out.count; i++) {
+			const char *value;
+
+			for (j = 0; j < i; j++)
+				if (same_section(&out.line[j], out.line[i].section) &&
+				    !strcmp(out.line[j].key, out.line[i].key))
+					break;
+			if (j != i)
+				continue;
+			value = config_prefix_value(out.line[i].section, out.line[i].key,
+						    config_default(out.line[i].section, out.line[i].key));
+			printf("%s.%s = %s\n", out.line[i].section, out.line[i].key, value ? value : "");
+		}
+		return OK;
+	}
+	if (argc == 2 && !strcmp(argv[0], "get")) {
+		char *section, *key;
+		const char *value;
+
+		if (!split_config_key(argv[1], &section, &key)) {
+			fprintf(stderr, "lsw: %s is not a key: section.name\n", argv[1]);
+			return USAGE_ERROR;
+		}
+		value = config_prefix_value(section, key, config_default(section, key));
+		if (!value) {
+			fprintf(stderr, "lsw: there is no %s\n", argv[1]);
+			return NOT_FOUND;
+		}
+		printf("%s\n", value);
+		return OK;
+	}
+	if (argc == 3 && !strcmp(argv[0], "set")) {
+		struct ini ini = { 0 };
+		char *section, *key, *path;
+
+		if (!split_config_key(argv[1], &section, &key)) {
+			fprintf(stderr, "lsw: %s is not a key: section.name\n", argv[1]);
+			return USAGE_ERROR;
+		}
+		path = in_prefix ? prefix_config_path(prefix_path()) : user_config_path();
+		if (!path) {
+			fprintf(stderr, "lsw: neither XDG_CONFIG_HOME nor HOME is set\n");
+			return ENVIRONMENT;
+		}
+		make_parent(path);
+		ini_read(&ini, path);
+		ini_set(&ini, section, key, argv[2]);
+		if (ini_write(&ini, path)) {
+			fprintf(stderr, "lsw: cannot write %s: %s\n", path, strerror(errno));
+			return ENVIRONMENT;
+		}
+		return OK;
+	}
+	fprintf(stderr, "lsw: usage: lsw config [--prefix] get section.key\n"
+			"                  lsw config [--prefix] set section.key value\n"
+			"                  lsw config list\n");
+	return USAGE_ERROR;
+}
+
 static const char *prefix_path(void)
 {
 	const char *p;
+	const char *name;
 
 	if ((p = getenv("LSW_PREFIX")) && *p)
 		return p;
 	if ((p = getenv("WINEPREFIX")) && *p)
 		return p;
-	if ((p = getenv("XDG_DATA_HOME")) && *p == '/')
-		return format("%s/lsw/prefix", p);
-	if ((p = getenv("HOME")) && *p == '/')
-		return format("%s/.local/share/lsw/prefix", p);
-	die("neither LSW_PREFIX nor HOME is set");
+	name = config_user_value("general", "default_prefix", "default");
+	ensure_layout();
+	return prefix_dir(name);
 }
 
 /* Put @dir first in the search path @var. */
@@ -158,12 +598,7 @@ static void setup_environment(void)
 	char *dir;
 
 	make_dirs(prefix);
-	setenv("WINEPREFIX", prefix, 1);
-	setenv("WINELOADER", format("%s/bin/wine", root), 1);
-	setenv("WINESERVER", format("%s/bin/wineserver", root), 1);
-	prepend_path("PATH", format("%s/bin", root), "/usr/local/bin:/usr/bin:/bin");
-
-	fix_locale();
+	set_wine_env(prefix);
 
 	for (ac = anticheats; ac->name; ac++)
 		if ((dir = find_anticheat(ac)))
@@ -386,6 +821,978 @@ static int status(void)
 	return !ok;
 }
 
+/* ---- running programs ---------------------------------------------- */
+
+/* Run a program and return its exit status, or -1. */
+static int run_tool(char *const argv[])
+{
+	pid_t pid = fork();
+	int status;
+
+	if (pid < 0)
+		return -1;
+	if (!pid) {
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return -1;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* Start a program that outlives us: no terminal, no pipes, a session of its own. */
+static int spawn_detached(char *const argv[])
+{
+	pid_t pid = fork();
+	int status;
+
+	if (pid < 0)
+		return -1;
+	if (!pid) {
+		int null;
+
+		/* the one in between leaves at once, so that what it starts is nobody's child */
+		pid = fork();
+		if (pid)
+			_exit(pid < 0 ? 127 : 0);
+		setsid();
+		null = open("/dev/null", O_RDWR);
+		if (null >= 0) {
+			dup2(null, 0);
+			dup2(null, 1);
+			dup2(null, 2);
+			if (null > 2)
+				close(null);
+		}
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return -1;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* What a program prints, with @status set to its exit status. */
+static char *capture_tool(char *const argv[], int *status)
+{
+	char chunk[4096], *text = NULL;
+	size_t size = 0;
+	ssize_t n;
+	int fds[2];
+	pid_t pid;
+
+	if (status)
+		*status = -1;
+	if (pipe(fds))
+		return NULL;
+	pid = fork();
+	if (pid < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		return NULL;
+	}
+	if (!pid) {
+		dup2(fds[1], 1);
+		dup2(fds[1], 2);
+		close(fds[0]);
+		close(fds[1]);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	close(fds[1]);
+	while ((n = read(fds[0], chunk, sizeof(chunk))) > 0) {
+		text = realloc(text, size + n + 1);
+		if (!text)
+			die("out of memory");
+		memcpy(text + size, chunk, n);
+		size += n;
+	}
+	close(fds[0]);
+	if (waitpid(pid, &fds[0], 0) == pid && status)
+		*status = WIFEXITED(fds[0]) ? WEXITSTATUS(fds[0]) : -1;
+	if (!text)
+		text = calloc(1, 1);
+	if (!text)
+		die("out of memory");
+	text[size] = 0;
+	return text;
+}
+
+static int remove_tree(const char *path)
+{
+	struct stat st;
+	DIR *dir;
+	struct dirent *entry;
+	int ret = 0;
+
+	if (lstat(path, &st))
+		return errno == ENOENT ? 0 : -1;
+	if (!S_ISDIR(st.st_mode))
+		return unlink(path) ? -1 : 0;
+	dir = opendir(path);
+	if (!dir)
+		return -1;
+	while ((entry = readdir(dir))) {
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+			continue;
+		if (remove_tree(format("%s/%s", path, entry->d_name)))
+			ret = -1;
+	}
+	closedir(dir);
+	if (rmdir(path))
+		ret = -1;
+	return ret;
+}
+
+/* WINEPREFIX and what Wine needs, without the overrides: create and import add their own. */
+static void set_wine_env(const char *prefix)
+{
+	setenv("WINEPREFIX", prefix, 1);
+	setenv("WINELOADER", format("%s/bin/wine", root), 1);
+	setenv("WINESERVER", format("%s/bin/wineserver", root), 1);
+	prepend_path("PATH", format("%s/bin", root), "/usr/local/bin:/usr/bin:/bin");
+	fix_locale();
+}
+
+static int run_wineboot(void)
+{
+	char *argv[] = { format("%s/bin/wineboot", root), "-u", NULL };
+
+	return run_tool(argv);
+}
+
+/* HKCU\Software\Wine\Version, which is where Wine keeps the Windows version of a prefix. */
+static int set_windows_version(const char *version)
+{
+	char *argv[] = {
+		format("%s/bin/wine", root), "reg", "add", "HKCU\\Software\\Wine",
+		"/v", "Version", "/d", (char *)version, "/f", NULL,
+	};
+
+	return run_tool(argv);
+}
+
+/* "win10" for 10, and so on. */
+static const char *windows_version(const char *number)
+{
+	if (!strcmp(number, "7"))
+		return "win7";
+	if (!strcmp(number, "8"))
+		return "win8";
+	if (!strcmp(number, "10"))
+		return "win10";
+	if (!strcmp(number, "11"))
+		return "win11";
+	return NULL;
+}
+
+/* ---- the session of a prefix --------------------------------------- */
+
+static int session_ping(const char *prefix, uint64_t *clients)
+{
+	struct lsw_session_msg msg = { .op = LSW_SESSION_PING };
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	struct timeval timeout = { .tv_sec = 1 };
+	char *path = lsw_session_socket(prefix);
+	int fd, ok = 0;
+
+	if (!path || strlen(path) >= sizeof(addr.sun_path)) {
+		free(path);
+		return 0;
+	}
+	strcpy(addr.sun_path, path);
+	free(path);
+	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return 0;
+	if (!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
+	    !connect(fd, (struct sockaddr *)&addr, sizeof(addr)) &&
+	    send(fd, &msg, sizeof(msg), MSG_NOSIGNAL) == sizeof(msg) &&
+	    recv(fd, &msg, sizeof(msg), 0) == sizeof(msg)) {
+		if (clients)
+			*clients = msg.value;
+		ok = 1;
+	}
+	close(fd);
+	return ok;
+}
+
+static void session_stop(const char *prefix)
+{
+	struct lsw_session_msg msg = { .op = LSW_SESSION_STOP };
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	struct timeval timeout = { .tv_sec = 2 };
+	char *path = lsw_session_socket(prefix);
+	int fd;
+
+	if (!path || strlen(path) >= sizeof(addr.sun_path))
+		return;
+	strcpy(addr.sun_path, path);
+	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	if (!connect(fd, (struct sockaddr *)&addr, sizeof(addr))) {
+		send(fd, &msg, sizeof(msg), MSG_NOSIGNAL);
+		recv(fd, &msg, sizeof(msg), 0);
+	}
+	close(fd);
+}
+
+/* The user's manager keeps a socket of its own, and systemctl may say yes without one. */
+static int have_systemd(void)
+{
+	static int known = -1;
+	const char *runtime;
+
+	if (known >= 0)
+		return known;
+	known = 0;
+	runtime = getenv("XDG_RUNTIME_DIR");
+	if (runtime && *runtime == '/') {
+		char *path = format("%s/systemd/private", runtime);
+		int status = -1;
+
+		if (!access(path, F_OK)) {
+			free(capture_tool((char *[]){ "systemctl", "--user", "show-environment", NULL },
+					  &status));
+			known = status == 0;
+		}
+		free(path);
+	}
+	return known;
+}
+
+static const char *default_prefix_name(void)
+{
+	return config_user_value("general", "default_prefix", "default");
+}
+
+/* ---- the commands --------------------------------------------------- */
+
+/* The value of "#arch=" in the registry of a prefix, "win64" for example. */
+static char *prefix_arch(const char *prefix)
+{
+	char *path = format("%s/system.reg", prefix), line[1024];
+	char *ret = format("unknown");
+	FILE *f = fopen(path, "re");
+
+	if (!f)
+		return ret;
+	while (fgets(line, sizeof(line), f)) {
+		char *at = strstr(line, "#arch=");
+
+		if (at) {
+			char *end = at + 6;
+
+			while (*end && !isspace((unsigned char)*end))
+				end++;
+			*end = 0;
+			ret = format("%s", at + 6);
+			break;
+		}
+	}
+	fclose(f);
+	return ret;
+}
+
+/* "win10" from HKCU\Software\Wine\Version of a prefix, or NULL. */
+static char *prefix_windows_version(const char *prefix)
+{
+	char *path = format("%s/user.reg", prefix), line[1024], *ret = NULL;
+	int inside = 0;
+	FILE *f = fopen(path, "re");
+
+	if (!f)
+		return NULL;
+	while (fgets(line, sizeof(line), f)) {
+		if (line[0] == '[') {
+			inside = !strncmp(line, "[Software\\\\Wine]", 16);
+			continue;
+		}
+		if (inside && !strncmp(line, "\"Version\"=\"", 11)) {
+			char *end = strchr(line + 11, '"');
+
+			if (end) {
+				*end = 0;
+				ret = format("%s", line + 11);
+			}
+			break;
+		}
+	}
+	fclose(f);
+	return ret;
+}
+
+static int list_command(void)
+{
+	char *dir;
+	struct stat st;
+	DIR *d;
+
+	ensure_layout();
+	dir = prefixes_home();
+	d = opendir(dir);
+	struct dirent *entry;
+	const char *default_name = default_prefix_name();
+
+	if (!d) {
+		fprintf(stderr, "lsw: no prefixes yet: %s\n", dir);
+		return NOT_FOUND;
+	}
+	while ((entry = readdir(d))) {
+		char *path, *name;
+		const char *mark;
+		uint64_t clients;
+
+		if (entry->d_name[0] == '.')
+			continue;
+		path = prefix_dir(entry->d_name);
+		if (lstat(path, &st))
+			continue;
+		name = format("%s%s", entry->d_name, prefix_is_legacy(entry->d_name) ? " (legacy)" : "");
+		mark = !strcmp(entry->d_name, default_name) ? "*" : " ";
+		printf("%s %-24s %-48s %-7s %s\n", mark, name, path, prefix_arch(path),
+		       session_ping(path, &clients) ? "running" : "stopped");
+	}
+	closedir(d);
+	return OK;
+}
+
+static int create_command(const char *name, const char *winver)
+{
+	char *dir;
+
+	if (!valid_prefix_name(name)) {
+		fprintf(stderr, "lsw: %s is not a name for a prefix\n", name);
+		return USAGE_ERROR;
+	}
+	if (prefix_exists(name)) {
+		fprintf(stderr, "lsw: %s exists already\n", prefix_dir(name));
+		return NOT_FOUND;
+	}
+	if (winver && !windows_version(winver)) {
+		fprintf(stderr, "lsw: --winver is 7, 8, 10 or 11\n");
+		return USAGE_ERROR;
+	}
+	ensure_layout();
+	dir = prefix_dir(name);
+	make_dirs(dir);
+	set_wine_env(dir);
+	if (run_wineboot()) {
+		fprintf(stderr, "lsw: wineboot -u failed in %s\n", dir);
+		return ENVIRONMENT;
+	}
+	if (winver && set_windows_version(windows_version(winver))) {
+		fprintf(stderr, "lsw: cannot set the Windows version of %s\n", dir);
+		return ENVIRONMENT;
+	}
+	printf("%s\n", dir);
+	return OK;
+}
+
+static int remove_command(const char *name, int force)
+{
+	char *dir;
+
+	if (!valid_prefix_name(name)) {
+		fprintf(stderr, "lsw: %s is not a name for a prefix\n", name);
+		return USAGE_ERROR;
+	}
+	if (!prefix_exists(name)) {
+		fprintf(stderr, "lsw: there is no %s\n", name);
+		return NOT_FOUND;
+	}
+	if (!force && !strcmp(name, default_prefix_name())) {
+		fprintf(stderr, "lsw: %s is the default prefix; --force removes it anyway\n", name);
+		return NOT_FOUND;
+	}
+	dir = prefix_dir(name);
+	session_stop(dir);
+	if (remove_tree(dir)) {
+		fprintf(stderr, "lsw: cannot remove %s: %s\n", dir, strerror(errno));
+		return ENVIRONMENT;
+	}
+	return OK;
+}
+
+static int export_command(const char *name, const char *file)
+{
+	char *dir, *tmp;
+	char *argv[] = { "tar", "--zstd", "-cf", NULL, "-C", NULL, ".", NULL };
+
+	if (!valid_prefix_name(name) || !prefix_exists(name)) {
+		fprintf(stderr, "lsw: there is no %s\n", name);
+		return NOT_FOUND;
+	}
+	dir = prefix_dir(name);
+	tmp = format("%s.tmp", file);
+	argv[3] = tmp;
+	argv[5] = dir;
+	/* the links of dosdevices are stored as links, so what they point to is not in it */
+	if (run_tool(argv)) {
+		fprintf(stderr, "lsw: tar failed; is the file writable and zstd there?\n");
+		unlink(tmp);
+		return ENVIRONMENT;
+	}
+	if (rename(tmp, file)) {
+		fprintf(stderr, "lsw: cannot rename %s: %s\n", tmp, strerror(errno));
+		unlink(tmp);
+		return ENVIRONMENT;
+	}
+	return OK;
+}
+
+static int import_command(const char *file, const char *name, const char *winver)
+{
+	char *dir, *devices;
+	char *argv[] = { "tar", "--zstd", "-xf", (char *)file, "-C", NULL, NULL };
+
+	if (!valid_prefix_name(name)) {
+		fprintf(stderr, "lsw: %s is not a name for a prefix\n", name);
+		return USAGE_ERROR;
+	}
+	if (winver && !windows_version(winver)) {
+		fprintf(stderr, "lsw: --winver is 7, 8, 10 or 11\n");
+		return USAGE_ERROR;
+	}
+	if (access(file, R_OK)) {
+		fprintf(stderr, "lsw: %s: %s\n", file, strerror(errno));
+		return NOT_FOUND;
+	}
+	if (prefix_exists(name)) {
+		fprintf(stderr, "lsw: %s exists already\n", prefix_dir(name));
+		return NOT_FOUND;
+	}
+	ensure_layout();
+	dir = prefix_dir(name);
+	make_dirs(dir);
+	argv[5] = dir;
+	if (run_tool(argv)) {
+		fprintf(stderr, "lsw: cannot unpack %s\n", file);
+		remove_tree(dir);
+		return ENVIRONMENT;
+	}
+	/* the drives of this machine, not those of the one that made the file */
+	devices = format("%s/dosdevices", dir);
+	remove_tree(devices);
+	set_wine_env(dir);
+	if (run_wineboot()) {
+		fprintf(stderr, "lsw: wineboot -u failed in %s\n", dir);
+		return ENVIRONMENT;
+	}
+	if (winver && set_windows_version(windows_version(winver))) {
+		fprintf(stderr, "lsw: cannot set the Windows version of %s\n", dir);
+		return ENVIRONMENT;
+	}
+	return OK;
+}
+
+static int session_command(int argc, char **argv)
+{
+	const char *what = argc ? argv[0] : NULL;
+	const char *name = argc > 1 ? argv[1] : default_prefix_name();
+	char *dir = prefix_dir(name), *service;
+	uint64_t clients;
+
+	if (!what) {
+		fprintf(stderr, "lsw: usage: lsw session start|stop|status|enable|disable [name]\n");
+		return USAGE_ERROR;
+	}
+	if (!valid_prefix_name(name)) {
+		fprintf(stderr, "lsw: %s is not a name for a prefix\n", name);
+		return USAGE_ERROR;
+	}
+	service = format("lsw-session@%s", name);
+	if (!strcmp(what, "status")) {
+		if (session_ping(dir, &clients)) {
+			printf("running %s (%llu clients)\n", name, (unsigned long long)clients);
+			return OK;
+		}
+		printf("stopped %s\n", name);
+		return NOT_FOUND;
+	}
+	if (!strcmp(what, "start")) {
+		if (!prefix_exists(name)) {
+			fprintf(stderr, "lsw: there is no %s\n", name);
+			return NOT_FOUND;
+		}
+		if (have_systemd()) {
+			if (run_tool((char *[]){ "systemctl", "--user", "start", service, NULL })) {
+				fprintf(stderr, "lsw: systemctl could not start %s\n", service);
+				return ENVIRONMENT;
+			}
+		} else {
+			const char *idle = config_prefix_value("session", "idle_timeout", "600");
+			int status = spawn_detached((char *[]){ "lsw-session", "--prefix", dir,
+								"--idle-timeout", (char *)idle,
+								"--foreground", NULL });
+
+			if (status) {
+				fprintf(stderr, "lsw: lsw-session failed for %s\n", dir);
+				return ENVIRONMENT;
+			}
+		}
+		for (int i = 0; i < 100; i++) {
+			if (session_ping(dir, NULL))
+				return OK;
+			usleep(100 * 1000);
+		}
+		fprintf(stderr, "lsw: the session of %s did not answer\n", name);
+		return ENVIRONMENT;
+	}
+	if (!strcmp(what, "stop")) {
+		if (have_systemd()) {
+			if (run_tool((char *[]){ "systemctl", "--user", "stop", service, NULL }))
+				return NOT_FOUND;
+		}
+		session_stop(dir);
+		for (int i = 0; i < 50; i++) {
+			if (!session_ping(dir, NULL))
+				return OK;
+			usleep(100 * 1000);
+		}
+		return NOT_FOUND;
+	}
+	if (!strcmp(what, "enable") || !strcmp(what, "disable")) {
+		if (!have_systemd()) {
+			fprintf(stderr, "lsw: there is no systemd here to %s a session in\n", what);
+			return NOT_FOUND;
+		}
+		if (run_tool((char *[]){ "systemctl", "--user", (char *)what, service, NULL })) {
+			fprintf(stderr, "lsw: systemctl could not %s %s\n", what, service);
+			return ENVIRONMENT;
+		}
+		return OK;
+	}
+	fprintf(stderr, "lsw: usage: lsw session start|stop|status|enable|disable [name]\n");
+	return USAGE_ERROR;
+}
+
+/* ---- doctor --------------------------------------------------------- */
+
+enum { CHECK_OK, CHECK_WARN, CHECK_FAIL };
+
+static int check_kernel(char *detail, size_t size)
+{
+	struct utsname u;
+	int major, minor;
+
+	if (uname(&u)) {
+		snprintf(detail, size, "uname failed: %s", strerror(errno));
+		return CHECK_FAIL;
+	}
+	if (sscanf(u.release, "%d.%d", &major, &minor) != 2) {
+		snprintf(detail, size, "%s", u.release);
+		return CHECK_WARN;
+	}
+	snprintf(detail, size, "%s", u.release);
+	return major > 6 || (major == 6 && minor >= 8) ? CHECK_OK : CHECK_FAIL;
+}
+
+static int check_module(char *detail, size_t size)
+{
+	struct lsw_version_args args = { 0 };
+	int fd = open("/dev/lsw", O_RDWR | O_CLOEXEC), ok;
+
+	if (fd < 0) {
+		snprintf(detail, size, "no /dev/lsw: %s", strerror(errno));
+		return CHECK_FAIL;
+	}
+	if (ioctl(fd, LSW_IOC_VERSION, &args)) {
+		snprintf(detail, size, "/dev/lsw does not answer: %s", strerror(errno));
+		close(fd);
+		return CHECK_FAIL;
+	}
+	close(fd);
+	ok = args.abi == LSW_ABI_VERSION;
+	snprintf(detail, size, "abi %u%s%s%s%s%s%s", args.abi,
+		 args.features & LSW_FEAT_ARENA ? ", shared state" : "",
+		 args.features & LSW_FEAT_PORTS ? ", ports" : "",
+		 args.features & LSW_FEAT_SIGNAL_WAIT ? ", signal-and-wait" : "",
+		 args.features & LSW_FEAT_SYSCALL ? ", raw syscalls" : "",
+		 args.features & LSW_FEAT_CALLS ? ", server calls" : "",
+		 args.features & LSW_FEAT_BIND ? ", bound processes" : "");
+	if (!ok) {
+		size_t len = strlen(detail);
+
+		snprintf(detail + len, size - len, "; this lsw wants abi %u", LSW_ABI_VERSION);
+	}
+	return ok ? CHECK_OK : CHECK_FAIL;
+}
+
+static int check_ftrace(char *detail, size_t size)
+{
+	static const char *const paths[] = {
+		"/sys/kernel/tracing/available_filter_functions",
+		"/sys/kernel/debug/tracing/available_filter_functions",
+	};
+	char line[512];
+	FILE *f = NULL;
+	size_t i;
+
+	for (i = 0; i < sizeof(paths) / sizeof(*paths) && !f; i++)
+		f = fopen(paths[i], "re");
+	if (!f) {
+		snprintf(detail, size, "no tracing filesystem; raw system calls fall back to seccomp");
+		return CHECK_WARN;
+	}
+	while (fgets(line, sizeof(line), f)) {
+		if (!strncmp(line, "force_sig_info", 14)) {
+			fclose(f);
+			snprintf(detail, size, "force_sig_info can be hooked");
+			return CHECK_OK;
+		}
+	}
+	fclose(f);
+	snprintf(detail, size, "force_sig_info is not hookable; raw system calls are off");
+	return CHECK_WARN;
+}
+
+static int check_dkms(char *detail, size_t size)
+{
+	char *text, *line, *save, want[64];
+	int status;
+
+	snprintf(want, sizeof(want), "lsw/%s", LSW_VERSION);
+	text = capture_tool((char *[]){ "dkms", "status", NULL }, &status);
+	if (!text || status != 0) {
+		free(text);
+		snprintf(detail, size, "dkms is not installed");
+		return CHECK_WARN;
+	}
+	for (line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
+		if (strstr(line, want)) {
+			snprintf(detail, size, "%s", line);
+			free(text);
+			return CHECK_OK;
+		}
+	snprintf(detail, size, "no %s in dkms status", want);
+	free(text);
+	return CHECK_WARN;
+}
+
+static int check_hw(char *detail, size_t size)
+{
+	char level[32];
+
+	if (!module_param("hw", level, sizeof(level))) {
+		snprintf(detail, size, "the module says nothing about hardware");
+		return CHECK_WARN;
+	}
+	if (!strcmp(level, "off")) {
+		snprintf(detail, size, "hw=off: drivers reach no hardware");
+		return CHECK_OK;
+	}
+	if (access("/dev/lsw-hw", R_OK | W_OK)) {
+		snprintf(detail, size, "hw=%s, but /dev/lsw-hw is not open to us", level);
+		return CHECK_WARN;
+	}
+	snprintf(detail, size, "hw=%s, and /dev/lsw-hw is ours", level);
+	return CHECK_OK;
+}
+
+static int check_net(char *detail, size_t size)
+{
+	char *path = format("%s/bin/lsw-net", root), *caps;
+	struct stat st;
+	int status;
+
+	if (access(path, X_OK)) {
+		snprintf(detail, size, "no %s", path);
+		return CHECK_WARN;
+	}
+	caps = capture_tool((char *[]){ "getcap", path, NULL }, &status);
+	if (caps && status == 0 && strstr(caps, "cap_net_admin")) {
+		snprintf(detail, size, "lsw-net has the capabilities it needs");
+		free(caps);
+		return CHECK_OK;
+	}
+	free(caps);
+	if (!stat(path, &st)) {
+		gid_t groups[64];
+		int count = getgroups(sizeof(groups) / sizeof(*groups), groups);
+
+		for (int i = 0; i < count; i++)
+			if (groups[i] == st.st_gid) {
+				snprintf(detail, size, "lsw-net belongs to our group");
+				return CHECK_OK;
+			}
+	}
+	snprintf(detail, size, "lsw-net lacks cap_net_admin and is not in one of our groups");
+	return CHECK_WARN;
+}
+
+static int check_vulkan(char *detail, size_t size)
+{
+	char *text, *at;
+	int status, major = 0, minor = 0;
+
+	text = capture_tool((char *[]){ "vulkaninfo", "--summary", NULL }, &status);
+	if (!text || status != 0) {
+		free(text);
+		snprintf(detail, size, "vulkaninfo is not there or finds no driver");
+		return CHECK_WARN;
+	}
+	at = strstr(text, "apiVersion");
+	if (at && sscanf(at, "apiVersion = %d.%d", &major, &minor) == 2) {
+		snprintf(detail, size, "Vulkan %d.%d", major, minor);
+		free(text);
+		return major > 1 || (major == 1 && minor >= 3) ? CHECK_OK : CHECK_WARN;
+	}
+	free(text);
+	snprintf(detail, size, "no Vulkan version in what vulkaninfo says");
+	return CHECK_WARN;
+}
+
+static int check_fonts(char *detail, size_t size)
+{
+	char *text;
+	int status;
+
+	text = capture_tool((char *[]){ "fc-list", ":lang=zh", NULL }, &status);
+	if (!text || status != 0) {
+		free(text);
+		snprintf(detail, size, "no fontconfig to ask for a CJK font");
+		return CHECK_WARN;
+	}
+	if (*text) {
+		free(text);
+		snprintf(detail, size, "there is a font for Chinese");
+		return CHECK_OK;
+	}
+	free(text);
+	snprintf(detail, size, "no font for Chinese, Japanese or Korean; see README.md");
+	return CHECK_WARN;
+}
+
+static int check_prefix(char *detail, size_t size)
+{
+	const char *prefix = prefix_path();
+	char *drive_c = format("%s/drive_c", prefix), *reg = format("%s/system.reg", prefix);
+	char head[64] = "";
+	struct stat st;
+	FILE *f;
+
+	if (!stat(drive_c, &st)) {
+		f = fopen(reg, "re");
+		if (f) {
+			size_t got = fread(head, 1, sizeof(head) - 1, f);
+
+			head[got] = 0;
+			fclose(f);
+		}
+		if (!strncmp(head, "WINE REGISTRY Version", 21)) {
+			snprintf(detail, size, "%s (%s, %s)", prefix, prefix_arch(prefix),
+				 prefix_windows_version(prefix) ? prefix_windows_version(prefix) : "no Windows version");
+			return CHECK_OK;
+		}
+		snprintf(detail, size, "%s has no readable system.reg", prefix);
+		return CHECK_FAIL;
+	}
+	snprintf(detail, size, "%s is not there yet; lsw create makes it", prefix);
+	return CHECK_WARN;
+}
+
+static int check_session(char *detail, size_t size)
+{
+	uint64_t clients;
+
+	if (session_ping(prefix_path(), &clients)) {
+		snprintf(detail, size, "running, %llu clients", (unsigned long long)clients);
+		return CHECK_OK;
+	}
+	snprintf(detail, size, "no session; lsw session start keeps services and tasks up");
+	return CHECK_WARN;
+}
+
+static int check_wineserver(char *detail, size_t size)
+{
+	static const char *const dirs[] = { "wine", NULL };
+	char *runtime = getenv("XDG_RUNTIME_DIR"), *path;
+	DIR *d;
+	struct dirent *entry;
+	size_t i;
+
+	if (session_ping(prefix_path(), NULL)) {
+		snprintf(detail, size, "the session has one");
+		return CHECK_OK;
+	}
+	for (i = 0; i < 2; i++) {
+		path = i == 0 && runtime && *runtime == '/'
+			     ? format("%s/%s", runtime, dirs[0])
+			     : format("/tmp/.wine-%u", (unsigned int)getuid());
+		d = opendir(path);
+		if (!d)
+			continue;
+		while ((entry = readdir(d)))
+			if (!strncmp(entry->d_name, "server-", 7)) {
+				closedir(d);
+				snprintf(detail, size, "there is a server in %s", path);
+				return CHECK_OK;
+			}
+		closedir(d);
+	}
+	snprintf(detail, size, "no wineserver is running");
+	return CHECK_WARN;
+}
+
+static int check_dmesg(char *detail, size_t size)
+{
+	char *text, *line, *save;
+	int status;
+
+	text = capture_tool((char *[]){ "dmesg", "--level=err", NULL }, &status);
+	if (!text || status != 0) {
+		free(text);
+		snprintf(detail, size, "cannot read the kernel log");
+		return CHECK_WARN;
+	}
+	for (line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
+		if (strstr(line, "lsw")) {
+			snprintf(detail, size, "%s", line);
+			free(text);
+			return CHECK_FAIL;
+		}
+	free(text);
+	snprintf(detail, size, "no error of lsw since boot");
+	return CHECK_OK;
+}
+
+static int doctor_command(int json)
+{
+	static const struct {
+		const char *name;
+		int (*check)(char *, size_t);
+	} checks[] = {
+		{ "kernel", check_kernel },
+		{ "module", check_module },
+		{ "ftrace", check_ftrace },
+		{ "dkms", check_dkms },
+		{ "hw", check_hw },
+		{ "net", check_net },
+		{ "vulkan", check_vulkan },
+		{ "fonts", check_fonts },
+		{ "prefix", check_prefix },
+		{ "session", check_session },
+		{ "wineserver", check_wineserver },
+		{ "dmesg", check_dmesg },
+	};
+	static const char *const levels[] = { "ok", "warn", "fail" };
+	int worst = CHECK_OK;
+	size_t i;
+
+	if (json)
+		printf("{\"checks\": [");
+	for (i = 0; i < sizeof(checks) / sizeof(*checks); i++) {
+		char detail[512] = "";
+		int level = checks[i].check(detail, sizeof(detail));
+
+		if (level > worst)
+			worst = level;
+		if (json) {
+			char *escaped = format("%s", detail), *p;
+
+			for (p = escaped; *p; p++)
+				;
+			/* the details are ours: quotes and backslashes are all that can be in them */
+			{
+				size_t len = strlen(detail), j = 0;
+				char *out = calloc(2 * len + 1, 1);
+
+				if (!out)
+					die("out of memory");
+				for (j = 0; j < len; j++) {
+					if (detail[j] == '"' || detail[j] == '\\')
+						out[strlen(out)] = '\\';
+					out[strlen(out)] = detail[j];
+				}
+				printf("%s{\"name\": \"%s\", \"level\": \"%s\", \"detail\": \"%s\"}",
+				       i ? ", " : "", checks[i].name, levels[level], out);
+				free(out);
+			}
+			free(escaped);
+		} else {
+			printf("%-4s %s: %s\n", levels[level], checks[i].name, detail);
+		}
+	}
+	if (json)
+		printf("]}\n");
+	return worst == CHECK_FAIL ? NOT_FOUND : worst == CHECK_WARN ? USAGE_ERROR : OK;
+}
+
+/* ---- what is installed --------------------------------------------- */
+
+/* WINE_REV=..., and what it says after it, from the installed scripts/versions.sh. */
+static char *pin(const char *name)
+{
+	char *path = format("%s/share/lsw/versions.sh", root), line[1024];
+	char *ret = format("unknown");
+	size_t len = strlen(name);
+	FILE *f = fopen(path, "re");
+
+	if (!f)
+		return ret;
+	while (fgets(line, sizeof(line), f)) {
+		char *end;
+
+		if (strncmp(line, name, len) || line[len] != '=')
+			continue;
+		end = line + len + 1;
+		if (!*end || *end == '\n')
+			continue;
+		{
+			char *comment = strpbrk(end, " \t\n");
+			char *text;
+
+			if (comment)
+				*comment = 0;
+			text = end;
+			if (!strncmp(text, "http", 4))
+				continue;
+			ret = format("%s", text);
+		}
+		break;
+	}
+	fclose(f);
+	return ret;
+}
+
+static int version_command(void)
+{
+	struct lsw_version_args args = { 0 };
+	const char *prefix = prefix_path();
+	char *windows;
+	int fd;
+
+	printf("lsw %s\n", LSW_VERSION);
+	fd = open("/dev/lsw", O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		printf("module:   no /dev/lsw: %s\n", strerror(errno));
+	} else if (ioctl(fd, LSW_IOC_VERSION, &args)) {
+		printf("module:   /dev/lsw does not answer: %s\n", strerror(errno));
+		close(fd);
+	} else {
+		printf("module:   abi %u%s%s%s%s%s%s\n", args.abi,
+		       args.features & LSW_FEAT_ARENA ? ", shared state" : "",
+		       args.features & LSW_FEAT_PORTS ? ", ports" : "",
+		       args.features & LSW_FEAT_SIGNAL_WAIT ? ", signal-and-wait" : "",
+		       args.features & LSW_FEAT_SYSCALL ? ", raw syscalls" : "",
+		       args.features & LSW_FEAT_CALLS ? ", server calls" : "",
+		       args.features & LSW_FEAT_BIND ? ", bound processes" : "");
+		close(fd);
+	}
+	printf("wine:     %s\n", pin("WINE_REV"));
+	printf("dxvk:     %s\n", pin("DXVK_REV"));
+	printf("vkd3d:    %s\n", pin("VKD3D_REV"));
+	printf("kmdf:     %s\n", pin("KMDF_REV"));
+	windows = prefix_windows_version(prefix);
+	printf("prefix:   %s (%s, %s)\n", prefix, prefix_arch(prefix), windows ? windows : "unknown");
+	return OK;
+}
+
 static void usage(FILE *out)
 {
 	fprintf(out,
@@ -396,12 +1803,28 @@ static void usage(FILE *out)
 		"       lsw wine arguments...   run Wine tools in the prefix, e.g. lsw wine winecfg\n"
 		"       lsw kill                end everything running in the prefix\n"
 		"\n"
+		"the prefixes:\n"
+		"  lsw list                         the prefixes, and whether their session runs\n"
+		"  lsw create NAME [--winver 7|8|10|11]\n"
+		"  lsw remove NAME [--force]        and everything in it\n"
+		"  lsw default [NAME]               which prefix a program runs in\n"
+		"  lsw export NAME FILE             a compressed copy, with tar --zstd\n"
+		"  lsw import FILE NAME [--winver 7|8|10|11]\n"
+		"  lsw session start|stop|status|enable|disable [NAME]\n"
+		"                                   services and scheduled tasks stay up\n"
+		"\n"
+		"the installation:\n"
+		"  lsw config get section.name      also: set [--prefix] section.name value\n"
+		"  lsw doctor [--json]              what works and what does not\n"
+		"  lsw version                      what is installed and in use\n"
+		"\n"
 		"environment:\n"
-		"  LSW_PREFIX       directory with the Windows environment\n"
-		"                   (default ~/.local/share/lsw/prefix)\n"
+		"  LSW_PREFIX       directory with the Windows environment, which overrides\n"
+		"                   the default prefix (default: the prefix \"default\")\n"
 		"  LSW_DISABLE=1    do not use the kernel module\n"
 		"  LSW_WINED3D=1    Direct3D through OpenGL (wined3d) instead of Vulkan\n"
-		"  LSW_SESSION=0    do not join the session of the prefix\n");
+		"  LSW_SESSION=0    do not join the session of the prefix\n"
+		"  LSW_SECTION_KEY  a setting of the configuration file, e.g. LSW_NET_ALLOW_L2=0\n");
 }
 
 /* packages of applications, which are opened with their installer */
@@ -448,6 +1871,96 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(cmd, "status"))
 		return status();
+	if (!strcmp(cmd, "version"))
+		return version_command();
+	if (!strcmp(cmd, "list"))
+		return argc > 2 ? USAGE_ERROR : list_command();
+	if (!strcmp(cmd, "create")) {
+		const char *name = NULL, *winver = NULL;
+		int i;
+
+		for (i = 2; i < argc; i++) {
+			if (!strcmp(argv[i], "--winver") && i + 1 < argc) {
+				winver = argv[++i];
+			} else if (!name) {
+				name = argv[i];
+			} else {
+				break;
+			}
+		}
+		if (!name || i != argc) {
+			usage(stderr);
+			return USAGE_ERROR;
+		}
+		return create_command(name, winver);
+	}
+	if (!strcmp(cmd, "remove")) {
+		const char *name = NULL;
+		int force = 0, i;
+
+		for (i = 2; i < argc; i++)
+			if (!strcmp(argv[i], "--force"))
+				force = 1;
+			else if (!name)
+				name = argv[i];
+			else
+				break;
+		if (!name || i != argc) {
+			usage(stderr);
+			return USAGE_ERROR;
+		}
+		return remove_command(name, force);
+	}
+	if (!strcmp(cmd, "default")) {
+		if (argc == 2) {
+			printf("%s\n", default_prefix_name());
+			return OK;
+		}
+		if (argc > 3 || !valid_prefix_name(argv[2]))
+			return USAGE_ERROR;
+		if (!prefix_exists(argv[2])) {
+			fprintf(stderr, "lsw: there is no %s\n", argv[2]);
+			return NOT_FOUND;
+		}
+		return config_command(3, (char *[]){ "set", "general.default_prefix", argv[2] });
+	}
+	if (!strcmp(cmd, "export")) {
+		if (argc != 4)
+			return USAGE_ERROR;
+		return export_command(argv[2], argv[3]);
+	}
+	if (!strcmp(cmd, "import")) {
+		const char *file = NULL, *name = NULL, *winver = NULL;
+		int i;
+
+		for (i = 2; i < argc; i++) {
+			if (!strcmp(argv[i], "--winver") && i + 1 < argc) {
+				winver = argv[++i];
+			} else if (!file) {
+				file = argv[i];
+			} else if (!name) {
+				name = argv[i];
+			} else {
+				break;
+			}
+		}
+		if (!file || !name || i != argc) {
+			usage(stderr);
+			return USAGE_ERROR;
+		}
+		return import_command(file, name, winver);
+	}
+	if (!strcmp(cmd, "config"))
+		return config_command(argc - 2, argv + 2);
+	if (!strcmp(cmd, "session"))
+		return session_command(argc - 2, argv + 2);
+	if (!strcmp(cmd, "doctor")) {
+		if (argc == 3 && !strcmp(argv[2], "--json"))
+			return doctor_command(1);
+		if (argc != 2)
+			return USAGE_ERROR;
+		return doctor_command(0);
+	}
 	if (!strcmp(cmd, "wine")) {
 		if (argc < 3)
 			die("what should wine run?");
