@@ -11,6 +11,7 @@ import ctypes, os, socket, struct, subprocess, sys, threading, time
 
 IN, FORWARD, OUT = range(3)
 PACKET, CONFIGURED, CONFIGURE, VERDICT, INJECT = range(5)
+LOOPBACK = 0x40
 ACCEPT, DROP, HOLD = range(3)
 HEADER = struct.Struct("=6I")
 libc = ctypes.CDLL(None, use_errno=True)
@@ -158,7 +159,7 @@ class Capture:
         self.sock, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         os.set_inheritable(other.fileno(), True)
         fd = other.fileno()
-        ret = subprocess.run([helper, "capture", "1"], close_fds=False, preexec_fn=lambda: os.dup2(fd, 3)).returncode
+        ret = subprocess.run([helper, "capture", "2"], close_fds=False, preexec_fn=lambda: os.dup2(fd, 3)).returncode
         other.close()
         if ret:
             raise OSError(ret, os.strerror(ret))
@@ -265,6 +266,45 @@ def test_accept(helper, run):
     b.sendto(b"2", a.getsockname())
     check(receive(a)[0] == b"2", "captured")
     check([(p.hook, p.version) for p in capture.packets if p.proto == 17] == [(IN, 4)], "only one direction")
+    capture.close()
+
+
+def test_loopback(helper, run):
+    """both sides of packets that don't leave the machine, if that is asked for"""
+    capture = Capture(helper, 0x3f | LOOPBACK, lambda c, p: ACCEPT)
+    for address in ["127.0.0.1"] + ["::1"] * (len(PAIRS) - 1):
+        capture.packets.clear()
+        capture.func = lambda c, p: ACCEPT
+        a, b = bound(address), bound(address)
+        a.sendto(b"hello", b.getsockname()[:2])
+        check(receive(b)[0] == b"hello", "over %s" % address)
+        seen = [(p.hook, p.in_index, p.out_index) for p in capture.find(proto=17)]
+        check(seen == [(OUT, 0, 1), (IN, 1, 0)], "%s" % seen)
+        for hook in OUT, IN:
+            capture.func = lambda c, p: DROP if p.hook == hook and p.proto == 17 else ACCEPT
+            a.sendto(b"dropped", b.getsockname()[:2])
+            check(receive(b)[0] is None, "dropped at %d" % hook)
+
+        # one that comes from the driver isn't seen again
+        capture.func = lambda c, p: ACCEPT
+        capture.packets.clear()
+        port, to = a.getsockname()[1], b.getsockname()[1]
+        capture.inject(IN, udp(address, address, port, to, b"injected"), 1)
+        check(receive(b)[0] == b"injected", "injected")
+        check(receive(b, 0.2)[0] is None, "injected twice")
+        check(not capture.find(proto=17), "seen %d times" % len(capture.find(proto=17)))
+
+        # in place of another one
+        def change(c, p):
+            if p.hook != IN or p.proto != 17:
+                return ACCEPT
+            c.inject(IN, udp(address, address, p.sport, p.dport, p.payload.upper()), 1)
+            return DROP
+
+        capture.func = change
+        a.sendto(b"changed", b.getsockname()[:2])
+        check(receive(b)[0] == b"CHANGED", "changed")
+        check(receive(b, 0.2)[0] is None, "changed twice")
     capture.close()
 
 

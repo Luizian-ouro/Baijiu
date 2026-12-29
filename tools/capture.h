@@ -8,7 +8,7 @@
 
 #include <stdint.h>
 
-#define CAPTURE_VERSION 1	/* the argument of "lsw-net capture" */
+#define CAPTURE_VERSION 2	/* the argument of "lsw-net capture" */
 #define CAPTURE_MAX_PACKET 0xffff
 
 /* where a packet is */
@@ -20,7 +20,8 @@ enum capture_hook {
 };
 
 #define CAPTURE_LAYER(hook, ipv6) (1u << ((hook) * 2 + !!(ipv6)))
-#define CAPTURE_ALL_LAYERS 0x3f
+#define CAPTURE_LOOPBACK 0x40	/* incoming packets of the loopback interface as well, which go out first */
+#define CAPTURE_ALL_LAYERS 0x7f
 
 enum capture_type {
 	/* from lsw-net */
@@ -29,7 +30,7 @@ enum capture_type {
 	/* to lsw-net */
 	CAPTURE_CONFIGURE,	/* id: the layers whose packets are wanted */
 	CAPTURE_VERDICT,	/* id, verdict */
-	CAPTURE_INJECT,		/* hook, data */
+	CAPTURE_INJECT,		/* hook, in_index or, for link-local addresses, out_index, data */
 };
 
 enum capture_verdict {

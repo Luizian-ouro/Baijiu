@@ -59,6 +59,7 @@
 #define ARRIVAL_TIME	1000	/* of packets that are written to a TUN interface */
 #define MAX_TUNS	9
 #define ANSWER_TIME	2000	/* a driver that hangs must not take the network away */
+#define LOOPBACK	1	/* interface */
 
 #ifndef NFT_TABLE_F_OWNER
 #define NFT_TABLE_F_OWNER 0x2
@@ -413,8 +414,8 @@ static int set_rules(unsigned int layers)
 			continue;
 		if (i == CAPTURE_OUT)
 			add_accept_rule(&buf, i, NFT_META_PRIORITY, PRIORITY | queue_num);
-		if (i == CAPTURE_IN)
-			add_accept_rule(&buf, i, NFT_META_IIF, 1);	/* these were seen when they were sent */
+		if (i == CAPTURE_IN && !(layers & CAPTURE_LOOPBACK))
+			add_accept_rule(&buf, i, NFT_META_IIF, LOOPBACK);	/* these were seen when they were sent */
 		if (i != CAPTURE_OUT && nb_tuns)
 			add_accept_rule(&buf, i, NFT_META_IIF, tuns[0].index);
 		if (layers & CAPTURE_LAYER(i, 0))
@@ -656,12 +657,14 @@ static void send_fragments(const uint8_t *data, unsigned int size, const struct 
 	}
 }
 
-static void send_raw(const uint8_t *data, unsigned int size)
+static void send_raw(const uint8_t *data, unsigned int size, unsigned int index)
 {
 	if (is_ipv6(data)) {
 		struct sockaddr_in6 addr = { .sin6_family = AF_INET6 };
 
 		memcpy(&addr.sin6_addr, data + 24, 16);
+		if (IN6_IS_ADDR_LINKLOCAL(&addr.sin6_addr) || IN6_IS_ADDR_MC_LINKLOCAL(&addr.sin6_addr))
+			addr.sin6_scope_id = index;
 		sendto(raw6_fd, data, size, 0, (struct sockaddr *)&addr, sizeof(addr));
 	} else {
 		struct sockaddr_in addr = { .sin_family = AF_INET };
@@ -802,9 +805,22 @@ static uint32_t get_hash(const uint8_t *data, unsigned int size)
 	uint32_t hash = 0x811c9dc5;
 	unsigned int i;
 
-	for (i = 0; i < size; i++)
+	for (i = 0; i < size; i++) {
+		/* a packet that is sent gets an identification if it has none, and another checksum */
+		if (!is_ipv6(data) && (i == 4 || i == 5 || i == 10 || i == 11))
+			continue;
 		hash = (hash ^ data[i]) * 0x1000193;
+	}
 	return hash;
+}
+
+static void expect(const uint8_t *data, unsigned int size)
+{
+	unsigned int i = nb_expected++ % 64;
+
+	expected[i].time = now();
+	expected[i].size = size;
+	expected[i].hash = get_hash(data, size);
 }
 
 static int is_expected(const uint8_t *data, unsigned int size)
@@ -839,18 +855,13 @@ static void receive_packet(int hook, unsigned int index, const uint8_t *data, un
 
 	if (!tun)
 		return;
-	if (tun != &tuns[0]) {
-		unsigned int i = nb_expected++ % 64;
-
-		expected[i].time = now();
-		expected[i].size = size;
-		expected[i].hash = get_hash(data, size);
-	}
+	if (tun != &tuns[0])
+		expect(data, size);
 	if (write(tun->fd, data, size) == -1 && errno != EAGAIN)
 		fprintf(stderr, "lsw-net: can't deliver a packet: %s\n", strerror(errno));
 }
 
-static void inject(int hook, unsigned int index, const uint8_t *data, unsigned int size)
+static void inject(int hook, unsigned int in_index, unsigned int out_index, const uint8_t *data, unsigned int size)
 {
 	struct packet_key key;
 	struct entry *entry;
@@ -862,9 +873,13 @@ static void inject(int hook, unsigned int index, const uint8_t *data, unsigned i
 		unlink_entry(entry);
 		send_verdict(entry->id, NF_ACCEPT, data, size);
 	} else if (hook == CAPTURE_OUT) {
-		send_raw(data, size);
+		send_raw(data, size, out_index);
+	} else if (hook == CAPTURE_IN && in_index == LOOPBACK && raw_fd != -1) {
+		/* the only way to get there */
+		expect(data, size);
+		send_raw(data, size, LOOPBACK);
 	} else {
-		receive_packet(hook, index, data, size);
+		receive_packet(hook, in_index, data, size);
 	}
 }
 
@@ -1010,7 +1025,7 @@ static void read_host(void)
 			send_verdict(msg->id, msg->verdict == CAPTURE_ACCEPT ? NF_ACCEPT : NF_DROP, NULL, 0);
 		break;
 	case CAPTURE_INJECT:
-		inject(msg->hook, msg->in_index, (uint8_t *)(msg + 1), size - sizeof(*msg));
+		inject(msg->hook, msg->in_index, msg->out_index, (uint8_t *)(msg + 1), size - sizeof(*msg));
 		break;
 	}
 }

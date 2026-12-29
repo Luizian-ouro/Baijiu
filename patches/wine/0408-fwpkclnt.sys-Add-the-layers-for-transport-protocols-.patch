@@ -1,0 +1,1522 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Tue, 29 Dec 2026 01:09:34 +0000
+Subject: [PATCH] fwpkclnt.sys: Add the layers for transport protocols and
+ datagrams.
+
+They are further stations of the packets that lsw-net captures. Callouts can
+look at segments, datagrams and ICMP messages, block them, and send others.
+
+FwpsCompleteOperation0 returns only when the callout has been asked again, as
+drivers like Microsoft's sample "inspect" expect.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/bfe/enforce.c            |   6 +
+ dlls/fwpkclnt.sys/Makefile.in |   1 +
+ dlls/fwpkclnt.sys/capture.h   |   7 +-
+ dlls/fwpkclnt.sys/classify.c  |  26 +-
+ dlls/fwpkclnt.sys/packet.c    | 423 +++++++++++++++++++++++++---
+ dlls/fwpkclnt.sys/private.h   |  35 +++
+ dlls/fwpkclnt.sys/socket.c    |  45 ++-
+ dlls/fwpkclnt.sys/stubs.c     |  15 -
+ dlls/fwpkclnt.sys/transport.c | 506 ++++++++++++++++++++++++++++++++++
+ dlls/fwpuclnt/codec.h         |   8 +-
+ 10 files changed, 1002 insertions(+), 70 deletions(-)
+ create mode 100644 dlls/fwpkclnt.sys/transport.c
+
+diff --git a/dlls/bfe/enforce.c b/dlls/bfe/enforce.c
+index 85ff9514..f1244da5 100644
+--- a/dlls/bfe/enforce.c
++++ b/dlls/bfe/enforce.c
+@@ -124,6 +124,12 @@ static const GUID * const packet_layers[PACKET_LAYER_COUNT] =
+     &FWPM_LAYER_IPFORWARD_V6,
+     &FWPM_LAYER_OUTBOUND_IPPACKET_V4,
+     &FWPM_LAYER_OUTBOUND_IPPACKET_V6,
++    &FWPM_LAYER_INBOUND_TRANSPORT_V4,
++    &FWPM_LAYER_INBOUND_TRANSPORT_V6,
++    &FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
++    &FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
++    &FWPM_LAYER_DATAGRAM_DATA_V4,
++    &FWPM_LAYER_DATAGRAM_DATA_V6,
+     &FWPM_LAYER_STREAM_V4,
+     &FWPM_LAYER_STREAM_V6,
+ };
+diff --git a/dlls/fwpkclnt.sys/Makefile.in b/dlls/fwpkclnt.sys/Makefile.in
+index 2ce74fd3..dfa12332 100644
+--- a/dlls/fwpkclnt.sys/Makefile.in
++++ b/dlls/fwpkclnt.sys/Makefile.in
+@@ -20,4 +20,5 @@ SOURCES = \
+ 	socket.c \
+ 	stream.c \
+ 	stubs.c \
++	transport.c \
+ 	unixlib.c
+diff --git a/dlls/fwpkclnt.sys/capture.h b/dlls/fwpkclnt.sys/capture.h
+index 710d69fc..cb803e15 100644
+--- a/dlls/fwpkclnt.sys/capture.h
++++ b/dlls/fwpkclnt.sys/capture.h
+@@ -8,7 +8,7 @@
+ 
+ #include <stdint.h>
+ 
+-#define CAPTURE_VERSION 1	/* the argument of "lsw-net capture" */
++#define CAPTURE_VERSION 2	/* the argument of "lsw-net capture" */
+ #define CAPTURE_MAX_PACKET 0xffff
+ 
+ /* where a packet is */
+@@ -20,7 +20,8 @@ enum capture_hook {
+ };
+ 
+ #define CAPTURE_LAYER(hook, ipv6) (1u << ((hook) * 2 + !!(ipv6)))
+-#define CAPTURE_ALL_LAYERS 0x3f
++#define CAPTURE_LOOPBACK 0x40	/* incoming packets of the loopback interface as well, which go out first */
++#define CAPTURE_ALL_LAYERS 0x7f
+ 
+ enum capture_type {
+ 	/* from lsw-net */
+@@ -29,7 +30,7 @@ enum capture_type {
+ 	/* to lsw-net */
+ 	CAPTURE_CONFIGURE,	/* id: the layers whose packets are wanted */
+ 	CAPTURE_VERDICT,	/* id, verdict */
+-	CAPTURE_INJECT,		/* hook, data */
++	CAPTURE_INJECT,		/* hook, in_index or, for link-local addresses, out_index, data */
+ };
+ 
+ enum capture_verdict {
+diff --git a/dlls/fwpkclnt.sys/classify.c b/dlls/fwpkclnt.sys/classify.c
+index 58f5ea7a..f82022cb 100644
+--- a/dlls/fwpkclnt.sys/classify.c
++++ b/dlls/fwpkclnt.sys/classify.c
+@@ -71,6 +71,9 @@ static SRWLOCK filters_lock = SRWLOCK_INIT;
+     F( layer, ARRIVAL_INTERFACE_PROFILE_ID ), F( layer, IP_PHYSICAL_NEXTHOP_INTERFACE ), \
+     F( layer, NEXTHOP_INTERFACE_PROFILE_ID ), F( layer, COMPARTMENT_ID )
+ 
++#define TRANSPORT_FIELDS(layer) \
++    IN_FIELDS( layer ), F( layer, IP_PROTOCOL ), F( layer, IP_LOCAL_PORT ), F( layer, IP_REMOTE_PORT )
++
+ #define STREAM_FIELDS(layer) \
+     F( layer, IP_LOCAL_ADDRESS ), F( layer, IP_LOCAL_ADDRESS_TYPE ), F( layer, IP_REMOTE_ADDRESS ), \
+     F( layer, IP_LOCAL_PORT ), F( layer, IP_REMOTE_PORT ), F( layer, DIRECTION ), F( layer, FLAGS ), \
+@@ -84,6 +87,18 @@ static const GUID * const layer_fields[PACKET_LAYER_COUNT][16] =
+     [PACKET_LAYER_FORWARD_V6] = { FORWARD_FIELDS( IPFORWARD_V6 ) },
+     [PACKET_LAYER_OUT_V4]     = { IN_FIELDS( OUTBOUND_IPPACKET_V4 ) },
+     [PACKET_LAYER_OUT_V6]     = { IN_FIELDS( OUTBOUND_IPPACKET_V6 ) },
++    [PACKET_LAYER_TRANSPORT_IN_V4]  = { TRANSPORT_FIELDS( INBOUND_TRANSPORT_V4 ),
++                                        [FWPS_FIELD_INBOUND_TRANSPORT_V4_PROFILE_ID] = &FWPM_CONDITION_CURRENT_PROFILE_ID },
++    [PACKET_LAYER_TRANSPORT_IN_V6]  = { TRANSPORT_FIELDS( INBOUND_TRANSPORT_V6 ),
++                                        [FWPS_FIELD_INBOUND_TRANSPORT_V6_PROFILE_ID] = &FWPM_CONDITION_CURRENT_PROFILE_ID },
++    [PACKET_LAYER_TRANSPORT_OUT_V4] = { TRANSPORT_FIELDS( OUTBOUND_TRANSPORT_V4 ),
++                                        F( OUTBOUND_TRANSPORT_V4, IP_DESTINATION_ADDRESS_TYPE ),
++                                        [FWPS_FIELD_OUTBOUND_TRANSPORT_V4_PROFILE_ID] = &FWPM_CONDITION_CURRENT_PROFILE_ID },
++    [PACKET_LAYER_TRANSPORT_OUT_V6] = { TRANSPORT_FIELDS( OUTBOUND_TRANSPORT_V6 ),
++                                        F( OUTBOUND_TRANSPORT_V6, IP_DESTINATION_ADDRESS_TYPE ),
++                                        [FWPS_FIELD_OUTBOUND_TRANSPORT_V6_PROFILE_ID] = &FWPM_CONDITION_CURRENT_PROFILE_ID },
++    [PACKET_LAYER_DATAGRAM_V4] = { TRANSPORT_FIELDS( DATAGRAM_DATA_V4 ), F( DATAGRAM_DATA_V4, DIRECTION ) },
++    [PACKET_LAYER_DATAGRAM_V6] = { TRANSPORT_FIELDS( DATAGRAM_DATA_V6 ), F( DATAGRAM_DATA_V6, DIRECTION ) },
+     [PACKET_LAYER_STREAM_V4]  = { STREAM_FIELDS( STREAM_V4 ) },
+     [PACKET_LAYER_STREAM_V6]  = { STREAM_FIELDS( STREAM_V6 ) },
+ };
+@@ -358,6 +373,9 @@ DWORD check_callout( const FWPM_CALLOUT0 *callout )
+         &FWPM_LAYER_INBOUND_IPPACKET_V4, &FWPM_LAYER_INBOUND_IPPACKET_V6,
+         &FWPM_LAYER_OUTBOUND_IPPACKET_V4, &FWPM_LAYER_OUTBOUND_IPPACKET_V6,
+         &FWPM_LAYER_IPFORWARD_V4, &FWPM_LAYER_IPFORWARD_V6,
++        &FWPM_LAYER_INBOUND_TRANSPORT_V4, &FWPM_LAYER_INBOUND_TRANSPORT_V6,
++        &FWPM_LAYER_OUTBOUND_TRANSPORT_V4, &FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
++        &FWPM_LAYER_DATAGRAM_DATA_V4, &FWPM_LAYER_DATAGRAM_DATA_V6,
+     };
+     unsigned int i;
+ 
+@@ -511,6 +529,7 @@ enum capture_verdict classify_packet( const struct packet_info *info, NET_BUFFER
+     enum capture_verdict verdict = CAPTURE_ACCEPT;
+     BOOL decided = FALSE, final = FALSE;
+     FWPS_CLASSIFY_OUT0 out;
++    UINT64 flow_context;
+     unsigned int i;
+ 
+     AcquireSRWLockShared( &filters_lock );
+@@ -536,11 +555,14 @@ enum capture_verdict classify_packet( const struct packet_info *info, NET_BUFFER
+             }
+             else
+             {
+-                if (filter->callout->flags & FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW) continue;
++                flow_context = 0;
++                if (info->meta.flowHandle)
++                    flow_context = get_flow_context( info->meta.flowHandle, info->values.layerId, filter->callout->id );
++                if (!flow_context && (filter->callout->flags & FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW)) continue;
+                 memset( &out, 0, sizeof(out) );
+                 out.actionType = final ? FWP_ACTION_PERMIT : FWP_ACTION_CONTINUE;
+                 out.rights = final ? 0 : FWPS_RIGHT_ACTION_WRITE;
+-                call_callout( filter, &info->values, &info->meta, list, NULL, 0, &out );
++                call_callout( filter, &info->values, &info->meta, list, NULL, flow_context, &out );
+                 TRACE( "layer %u filter %s: action %#x, rights %#x, flags %#x\n", info->layer,
+                        wine_dbgstr_longlong(filter->data.filterId), out.actionType, out.rights, out.flags );
+                 if (action == FWP_ACTION_CALLOUT_INSPECTION) continue;
+diff --git a/dlls/fwpkclnt.sys/packet.c b/dlls/fwpkclnt.sys/packet.c
+index 6ad54038..f12c01a3 100644
+--- a/dlls/fwpkclnt.sys/packet.c
++++ b/dlls/fwpkclnt.sys/packet.c
+@@ -20,7 +20,8 @@
+ 
+ /* Packets on their way between the network and drivers.
+  *
+- * lsw-net gives us each packet of the layers that have callouts and waits for a verdict.  A driver that wants to
++ * lsw-net gives us each packet of the layers that have callouts and waits for a verdict.  It passes through the layers for
++ * IP packets, transport protocols and datagrams in the order in which this happens on Windows.  A driver that wants to
+  * change a packet, or to look at it for longer, blocks it and injects a copy.  Such a packet is shown to the callouts
+  * once more, which can tell that they know it, and then goes to lsw-net. */
+ 
+@@ -39,13 +40,13 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(fwpkclnt);
+ 
+-extern KIRQL WINAPI KeRaiseIrqlToDpcLevel(void);
+-extern void WINAPI KeLowerIrql( KIRQL irql );
+ 
+ #define HANDLE_MAGIC  0x68706677
+ #define MAX_HISTORY   8
+ #define HEAD_ROOM     64     /* that drivers can use in front of a packet without another MDL */
++#define MAX_HEADER    256    /* everything in front of the transport protocol */
+ #define NO_CAPTURE    (~(capture_t)0)
++#define LOOPBACK_INDEX 1
+ 
+ /* values of the *_ADDRESS_TYPE fields */
+ enum
+@@ -56,6 +57,17 @@ enum
+     ADDRESS_BROADCAST,
+ };
+ 
++/* where a driver sends the packets of a transport protocol */
++struct transport_target
++{
++    ADDRESS_FAMILY family;
++    const UCHAR   *remote;
++    const UCHAR   *header;
++    ULONG          header_size;
++    UINT64         endpoint;
++    UINT32         iface;
++};
++
+ struct injection_handle
+ {
+     DWORD          magic;
+@@ -85,8 +97,12 @@ struct list_info
+     UINT32                   iface;
+     FWPS_INJECT_COMPLETE0    complete;
+     void                    *context;
++    BYTE                    *header;                /* what goes in front of the data */
++    unsigned int             header_size;
+     /* for one that we have made */
+     MDL                     *mdl;
++    unsigned int             size;                  /* of the packet */
++    BOOL                     outgoing;
+     struct socket_call      *call;                  /* that it belongs to */
+     BYTE                     packet[1];
+ };
+@@ -147,6 +163,8 @@ static void finish_injection( NET_BUFFER_LIST *list, struct list_info *info )
+     void *context = info->context;
+ 
+     info->handle = NULL;
++    free( info->header );
++    info->header = NULL;
+     list->Status = STATUS_SUCCESS;
+     if (info->temporary) free_info( list );
+     TRACE( "completing %p\n", list );
+@@ -482,6 +500,12 @@ static void set_uint8( struct packet_info *info, unsigned int field, UINT8 value
+     info->fields[field].value.uint8 = value;
+ }
+ 
++static void set_uint16( struct packet_info *info, unsigned int field, UINT16 value )
++{
++    info->fields[field].value.type = FWP_UINT16;
++    info->fields[field].value.uint16 = value;
++}
++
+ static void set_uint32( struct packet_info *info, unsigned int field, UINT32 value )
+ {
+     info->fields[field].value.type = FWP_UINT32;
+@@ -622,6 +646,91 @@ static void get_packet_info( struct packet_info *info, enum capture_hook hook, c
+     }
+ }
+ 
++/* the fields have the same numbers for IPv4 and IPv6 */
++#define SET_TRANSPORT_FIELDS( layer ) \
++    info->values.valueCount = FWPS_FIELD_##layer##_V4_MAX; \
++    set_uint8( info, FWPS_FIELD_##layer##_V4_IP_PROTOCOL, transport->proto ); \
++    set_address( info, FWPS_FIELD_##layer##_V4_IP_LOCAL_ADDRESS, 0, local, is_v6 ); \
++    set_address( info, FWPS_FIELD_##layer##_V4_IP_REMOTE_ADDRESS, 1, remote, is_v6 ); \
++    set_uint8( info, FWPS_FIELD_##layer##_V4_IP_LOCAL_ADDRESS_TYPE, get_address_type( local, is_v6 )); \
++    set_uint16( info, FWPS_FIELD_##layer##_V4_IP_LOCAL_PORT, local_port ); \
++    set_uint16( info, FWPS_FIELD_##layer##_V4_IP_REMOTE_PORT, remote_port ); \
++    set_luid( info, FWPS_FIELD_##layer##_V4_IP_LOCAL_INTERFACE, 0, iface.luid ); \
++    set_uint32( info, FWPS_FIELD_##layer##_V4_INTERFACE_INDEX, index ); \
++    set_uint32( info, FWPS_FIELD_##layer##_V4_SUB_INTERFACE_INDEX, 0 ); \
++    set_uint32( info, FWPS_FIELD_##layer##_V4_FLAGS, flags ); \
++    set_uint32( info, FWPS_FIELD_##layer##_V4_INTERFACE_TYPE, iface.type ); \
++    set_uint32( info, FWPS_FIELD_##layer##_V4_TUNNEL_TYPE, iface.tunnel_type ); \
++    set_uint32( info, FWPS_FIELD_##layer##_V4_COMPARTMENT_ID, DEFAULT_COMPARTMENT_ID )
++
++static void get_transport_info( struct packet_info *info, enum packet_layer layer, BOOL incoming, const BYTE *data,
++                                const struct transport *transport, const struct packet_socket *socket, UINT32 index )
++{
++    BOOL is_v6 = data[0] >> 4 == 6;
++    const BYTE *source = data + (is_v6 ? 8 : 12), *dest = data + (is_v6 ? 24 : 16);
++    const BYTE *local = incoming ? dest : source, *remote = incoming ? source : dest;
++    BOOL is_icmp = transport->proto == IPPROTO_ICMP || transport->proto == IPPROTO_ICMPV6;
++    UINT16 local_port = incoming && !is_icmp ? transport->dest_port : transport->source_port;
++    UINT16 remote_port = incoming && !is_icmp ? transport->source_port : transport->dest_port;
++    struct iface iface = get_iface( index );
++    UINT32 flags = 0;
++
++    if (iface.type == IF_TYPE_SOFTWARE_LOOPBACK) flags |= FWP_CONDITION_FLAG_IS_LOOPBACK;
++    if (socket->is_new) flags |= FWP_CONDITION_FLAG_REQUIRES_ALE_CLASSIFY;
++
++    memset( info, 0, sizeof(*info) );
++    info->values.incomingValue = info->fields;
++    info->meta.currentMetadataValues = FWPS_METADATA_FIELD_COMPARTMENT_ID | FWPS_METADATA_FIELD_TRANSPORT_HEADER_SIZE |
++                                       FWPS_METADATA_FIELD_TRANSPORT_ENDPOINT_HANDLE;
++    info->meta.compartmentId = DEFAULT_COMPARTMENT_ID;
++    info->meta.transportHeaderSize = transport->header;
++    info->meta.transportEndpointHandle = socket->endpoint;
++    if (socket->flow)
++    {
++        info->meta.currentMetadataValues |= FWPS_METADATA_FIELD_FLOW_HANDLE;
++        info->meta.flowHandle = socket->flow;
++    }
++    if (socket->is_new) info->meta.currentMetadataValues |= FWPS_METADATA_FIELD_ALE_CLASSIFY_REQUIRED;
++    if (incoming)
++    {
++        info->meta.currentMetadataValues |= FWPS_METADATA_FIELD_IP_HEADER_SIZE;
++        info->meta.ipHeaderSize = transport->offset;
++    }
++    else
++    {
++        info->meta.currentMetadataValues |= FWPS_METADATA_FIELD_REMOTE_SCOPE_ID;
++        if (is_v6 && ((dest[0] == 0xfe && (dest[1] & 0xc0) == 0x80) || (dest[0] == 0xff && (dest[1] & 0xf) == 2)))
++            info->meta.remoteScopeId.Value = index;
++    }
++
++    if (transport->proto == IPPROTO_ICMP && (transport->source_port == 0 || transport->source_port == 8))
++    {
++        info->meta.currentMetadataValues |= FWPS_METADATA_FIELD_ICMP_ID_AND_SEQUENCE;
++        info->meta.icmpIdAndSequence = RtlUlongByteSwap( *(const UINT32 UNALIGNED *)(data + transport->offset + 4) );
++    }
++
++    if (layer == PACKET_LAYER_DATAGRAM_V4)
++    {
++        info->values.layerId = is_v6 ? FWPS_LAYER_DATAGRAM_DATA_V6 : FWPS_LAYER_DATAGRAM_DATA_V4;
++        SET_TRANSPORT_FIELDS( DATAGRAM_DATA );
++        set_uint32( info, FWPS_FIELD_DATAGRAM_DATA_V4_DIRECTION, incoming ? FWP_DIRECTION_INBOUND : FWP_DIRECTION_OUTBOUND );
++    }
++    else if (layer == PACKET_LAYER_TRANSPORT_IN_V4)
++    {
++        info->values.layerId = is_v6 ? FWPS_LAYER_INBOUND_TRANSPORT_V6 : FWPS_LAYER_INBOUND_TRANSPORT_V4;
++        SET_TRANSPORT_FIELDS( INBOUND_TRANSPORT );
++        set_uint32( info, FWPS_FIELD_INBOUND_TRANSPORT_V4_PROFILE_ID, 0 );
++    }
++    else
++    {
++        info->values.layerId = is_v6 ? FWPS_LAYER_OUTBOUND_TRANSPORT_V6 : FWPS_LAYER_OUTBOUND_TRANSPORT_V4;
++        SET_TRANSPORT_FIELDS( OUTBOUND_TRANSPORT );
++        set_uint8( info, FWPS_FIELD_OUTBOUND_TRANSPORT_V4_IP_DESTINATION_ADDRESS_TYPE, get_address_type( dest, is_v6 ));
++        set_uint32( info, FWPS_FIELD_OUTBOUND_TRANSPORT_V4_PROFILE_ID, 0 );
++    }
++    info->layer = layer + is_v6;
++}
++
+ /* On Windows this is done at dispatch level, and some drivers care. */
+ static enum capture_verdict classify_at_dispatch( const struct packet_info *info, NET_BUFFER_LIST *list )
+ {
+@@ -633,6 +742,63 @@ static enum capture_verdict classify_at_dispatch( const struct packet_info *info
+     return verdict;
+ }
+ 
++static void move_data_start( NET_BUFFER_LIST *list, unsigned int *pos, unsigned int offset )
++{
++    NET_BUFFER *buffer = NET_BUFFER_LIST_FIRST_NB( list );
++
++    if (offset > *pos) NdisAdvanceNetBufferDataStart( buffer, offset - *pos, FALSE, NULL );
++    else if (offset < *pos) NdisRetreatNetBufferDataStart( buffer, *pos - offset, 0, NULL );
++    *pos = offset;
++}
++
++/* Show a packet to the callouts of all layers that it passes through until one of them stops it.  The data of the list,
++ * which we have made, starts somewhere else in each of them. */
++static enum capture_verdict classify_layers( enum capture_hook hook, const BYTE *data, unsigned int size, unsigned int header,
++                                             UINT32 in_index, UINT32 out_index, NET_BUFFER_LIST *list )
++{
++    static const enum packet_layer layers[CAPTURE_HOOKS][3] =
++    {
++        [CAPTURE_IN]      = { PACKET_LAYER_IN_V4, PACKET_LAYER_TRANSPORT_IN_V4, PACKET_LAYER_DATAGRAM_V4 },
++        [CAPTURE_FORWARD] = { PACKET_LAYER_FORWARD_V4, PACKET_LAYER_COUNT, PACKET_LAYER_COUNT },
++        [CAPTURE_OUT]     = { PACKET_LAYER_DATAGRAM_V4, PACKET_LAYER_TRANSPORT_OUT_V4, PACKET_LAYER_OUT_V4 },
++    };
++    BOOL is_v6 = data[0] >> 4 == 6, have_transport = FALSE, have_socket = FALSE;
++    UINT32 index = hook == CAPTURE_IN ? in_index : out_index;
++    enum capture_verdict verdict = CAPTURE_ACCEPT;
++    struct packet_socket socket;
++    struct transport transport;
++    struct packet_info info;
++    unsigned int i, pos = 0;
++
++    get_info( list )->outgoing = hook == CAPTURE_OUT;
++    if (hook != CAPTURE_FORWARD) have_transport = get_transport( data, size, &transport );
++    for (i = 0; i < ARRAY_SIZE(layers[hook]) && verdict == CAPTURE_ACCEPT; i++)
++    {
++        enum packet_layer layer = layers[hook][i];
++
++        if (layer == PACKET_LAYER_COUNT || !have_filters( layer + is_v6 )) continue;
++        if (layer < PACKET_LAYER_TRANSPORT_IN_V4)
++        {
++            /* those of the loopback interface are only here because of the other layers */
++            if (hook == CAPTURE_IN && in_index == LOOPBACK_INDEX) continue;
++            get_packet_info( &info, hook, data, header, in_index, out_index );
++            /* the stack is behind the header when it receives something */
++            move_data_start( list, &pos, hook == CAPTURE_IN ? header : 0 );
++        }
++        else
++        {
++            if (!have_transport) continue;
++            if (layer == PACKET_LAYER_DATAGRAM_V4 && transport.proto == IPPROTO_TCP) continue;
++            if (!have_socket) find_packet_socket( data, &transport, hook == CAPTURE_IN, &socket );
++            have_socket = TRUE;
++            get_transport_info( &info, layer, hook == CAPTURE_IN, data, &transport, &socket, index );
++            move_data_start( list, &pos, transport.offset + (hook == CAPTURE_IN ? transport.header : 0) );
++        }
++        verdict = classify_at_dispatch( &info, list );
++    }
++    return verdict;
++}
++
+ /***********************************************************************
+  *           connection to lsw-net
+  */
+@@ -671,6 +837,7 @@ static NET_BUFFER_LIST *create_list( const BYTE *data, unsigned int size, unsign
+     }
+     info->ref = 1;
+     info->mdl = mdl;
++    info->size = size;
+     list->NetBufferListInfo[WfpNetBufferListInfo] = info;
+     return list;
+ }
+@@ -698,18 +865,15 @@ static void handle_packet( const struct capture_msg *msg, const BYTE *data, unsi
+     struct capture_msg reply = { .type = CAPTURE_VERDICT, .id = msg->id, .verdict = CAPTURE_ACCEPT };
+     unsigned int header = check_packet( data, size );
+     NET_BUFFER_LIST *list;
+-    struct packet_info packet;
+ 
+-    /* the stack is behind the header when it receives something */
+-    if (!header || msg->hook >= CAPTURE_HOOKS || !(list = create_list( data, size, msg->hook == CAPTURE_IN ? header : 0 )))
++    if (!header || msg->hook >= CAPTURE_HOOKS || !(list = create_list( data, size, 0 )))
+     {
+         WARN( "packet of %u bytes isn't filtered\n", size );
+         write_capture( &reply, NULL, 0 );
+         return;
+     }
+     if (msg->hook == CAPTURE_OUT) set_route( data + (data[0] >> 4 == 6 ? 24 : 16), data[0] >> 4 == 6, msg->out_index );
+-    get_packet_info( &packet, msg->hook, data, header, msg->in_index, msg->out_index );
+-    reply.verdict = classify_at_dispatch( &packet, list );
++    reply.verdict = classify_layers( msg->hook, data, size, header, msg->in_index, msg->out_index, list );
+     TRACE( "packet %u of %u bytes at %u: verdict %u\n", msg->id, size, msg->hook, reply.verdict );
+     write_capture( &reply, NULL, 0 );
+     release_list( list );
+@@ -823,13 +987,26 @@ NTSTATUS start_capture(void)
+ /* Callouts want the packets of these layers.  This returns when they get them. */
+ void set_capture_layers( UINT32 mask )
+ {
+-    struct capture_msg msg = { .type = CAPTURE_CONFIGURE, .id = mask };
++    struct capture_msg msg = { .type = CAPTURE_CONFIGURE };
++    unsigned int i;
+     NTSTATUS status;
+ 
+     C_ASSERT( CAPTURE_LAYER( CAPTURE_IN, 0 )      == 1u << PACKET_LAYER_IN_V4 );
+     C_ASSERT( CAPTURE_LAYER( CAPTURE_FORWARD, 1 ) == 1u << PACKET_LAYER_FORWARD_V6 );
+     C_ASSERT( CAPTURE_LAYER( CAPTURE_OUT, 1 )     == 1u << PACKET_LAYER_OUT_V6 );
+ 
++    /* lsw-net has the IP packets, and the others are inside */
++    for (i = 0; i < 2; i++)
++    {
++        UINT32 datagram = mask >> (PACKET_LAYER_DATAGRAM_V4 + i) & 1;
++        UINT32 in = datagram | (mask >> (PACKET_LAYER_TRANSPORT_IN_V4 + i) & 1);
++        UINT32 out = datagram | (mask >> (PACKET_LAYER_TRANSPORT_OUT_V4 + i) & 1);
++
++        msg.id |= mask & (CAPTURE_LAYER( CAPTURE_IN, i ) | CAPTURE_LAYER( CAPTURE_FORWARD, i ) | CAPTURE_LAYER( CAPTURE_OUT, i ));
++        if (in) msg.id |= CAPTURE_LAYER( CAPTURE_IN, i ) | CAPTURE_LOOPBACK;
++        if (out) msg.id |= CAPTURE_LAYER( CAPTURE_OUT, i );
++    }
++    mask = msg.id;
+     if (mask == captured_layers) return;
+     if ((status = start_capture()))
+     {
+@@ -858,36 +1035,88 @@ void set_capture_layers( UINT32 mask )
+ 
+ #define NO_HOOK CAPTURE_HOOKS   /* it only has to be completed */
+ 
++static BOOL have_any_filters( enum capture_hook hook )
++{
++    unsigned int i;
++
++    for (i = 0; i < 2; i++)
++    {
++        if (have_filters( hook * 2 + i ) || have_filters( PACKET_LAYER_DATAGRAM_V4 + i )) return TRUE;
++        if (hook == CAPTURE_IN && have_filters( PACKET_LAYER_TRANSPORT_IN_V4 + i )) return TRUE;
++        if (hook == CAPTURE_OUT && have_filters( PACKET_LAYER_TRANSPORT_OUT_V4 + i )) return TRUE;
++    }
++    return FALSE;
++}
++
++/* the callouts get a copy, which can have another header in front of it */
++static NET_BUFFER_LIST *create_injected_list( const NET_BUFFER_LIST *source, const BYTE *data, unsigned int size )
++{
++    const struct list_info *old = get_info( source );
++    NET_BUFFER_LIST *list;
++    struct list_info *info;
++
++    if (!(list = create_list( data, size, 0 ))) return NULL;
++    info = get_info( list );
++    memcpy( list->NetBufferListInfo, source->NetBufferListInfo, sizeof(list->NetBufferListInfo) );
++    list->NetBufferListInfo[WfpNetBufferListInfo] = info;
++    memcpy( info->history, old->history, sizeof(info->history) );
++    info->nb_history = old->nb_history;
++    return list;
++}
++
+ static void inject_buffer( struct list_info *info, NET_BUFFER_LIST *list, NET_BUFFER *buffer, BYTE *temp )
+ {
+     struct capture_msg msg = { .type = CAPTURE_INJECT, .hook = info->hook, .in_index = info->iface };
+     enum capture_verdict verdict = CAPTURE_ACCEPT;
+     ULONG size = NET_BUFFER_DATA_LENGTH( buffer );
++    struct transport transport;
++    NET_BUFFER_LIST *copy;
+     unsigned int header;
+     const BYTE *data;
++    UINT32 iface;
++    BOOL is_v6;
+ 
+-    if (!size || size > CAPTURE_MAX_PACKET || !(data = NdisGetDataBuffer( buffer, size, temp, 1, 0 )) ||
+-        !(header = check_packet( data, size )))
++    if (!size || size + info->header_size > CAPTURE_MAX_PACKET ||
++        !(data = NdisGetDataBuffer( buffer, size, temp + info->header_size, 1, 0 )))
++    {
++        WARN( "can't inject %lu bytes\n", size );
++        return;
++    }
++    if (info->header_size)
++    {
++        if (data != temp + info->header_size) memcpy( temp + info->header_size, data, size );
++        memcpy( temp, info->header, info->header_size );
++        size += info->header_size;
++        finish_packet( temp, size );
++        data = temp;
++    }
++    if (!(header = check_packet( data, size )))
+     {
+         WARN( "%lu bytes aren't a packet\n", size );
+         return;
+     }
++    is_v6 = data[0] >> 4 == 6;
++    /* many drivers don't care about the checksum of a packet that they have changed, which IPv6 doesn't allow */
++    if (is_v6 && info->hook == CAPTURE_IN && get_transport( data, size, &transport ) && transport.proto == IPPROTO_UDP &&
++        !data[transport.offset + 6] && !data[transport.offset + 7])
++    {
++        if (data != temp) memcpy( temp, data, size );
++        finish_packet( temp, size );
++        data = temp;
++    }
++    iface = info->iface;
++    if (info->hook == CAPTURE_OUT)
++    {
++        if (!iface) iface = get_route( data + (is_v6 ? 24 : 16), is_v6 );
++        msg.in_index = 0;
++        msg.out_index = iface;
++    }
+     /* On Windows a forwarded packet isn't seen by callouts again. */
+-    if (info->hook != CAPTURE_FORWARD && have_filters( info->hook * 2 + (data[0] >> 4 == 6) ))
++    if (info->hook != CAPTURE_FORWARD && have_any_filters( info->hook ) &&
++        (copy = create_injected_list( list, data, size )))
+     {
+-        NET_BUFFER *first = list->FirstNetBuffer, *next = buffer->Next;
+-        struct packet_info packet;
+-        BOOL is_v6 = data[0] >> 4 == 6;
+-        UINT32 iface = info->hook == CAPTURE_OUT ? get_route( data + (is_v6 ? 24 : 16), is_v6 ) : info->iface;
+-
+-        get_packet_info( &packet, info->hook, data, header, iface, iface );
+-        list->FirstNetBuffer = buffer;
+-        buffer->Next = NULL;
+-        if (info->hook == CAPTURE_IN) NdisAdvanceNetBufferDataStart( buffer, header, FALSE, NULL );
+-        verdict = classify_at_dispatch( &packet, list );
+-        if (info->hook == CAPTURE_IN) NdisRetreatNetBufferDataStart( buffer, header, 0, NULL );
+-        buffer->Next = next;
+-        list->FirstNetBuffer = first;
++        verdict = classify_layers( info->hook, data, size, header, iface, iface, copy );
++        release_list( copy );
+     }
+     TRACE( "packet of %lu bytes at %u: verdict %u\n", size, info->hook, verdict );
+     if (verdict == CAPTURE_ACCEPT) write_capture( &msg, data, size );
+@@ -901,7 +1130,7 @@ static void WINAPI injection_thread( void *arg )
+     BYTE *temp;
+ 
+     SetThreadDescription( GetCurrentThread(), L"wine_fwp_injection" );
+-    temp = VirtualAlloc( NULL, CAPTURE_MAX_PACKET, MEM_COMMIT, PAGE_READWRITE );
++    temp = VirtualAlloc( NULL, CAPTURE_MAX_PACKET + MAX_HEADER, MEM_COMMIT, PAGE_READWRITE );
+     for (;;)
+     {
+         AcquireSRWLockExclusive( &queue_lock );
+@@ -937,8 +1166,73 @@ void add_injection( NET_BUFFER_LIST *list, HANDLE handle, HANDLE context )
+     info->history[info->nb_history++].context = context;
+ }
+ 
++/* The packets of a transport protocol that a driver sends have no IP header.  That of the packet that they are copies of
++ * is a good one, and has the source address.  Otherwise the endpoint has it, or the route. */
++static NTSTATUS create_header( NET_BUFFER_LIST *list, const struct transport_target *target )
++{
++    BOOL is_v6 = target->family == AF_INET6;
++    struct list_info *info = get_info( list );
++    unsigned int len = is_v6 ? 16 : 4;
++    BYTE header[MAX_HEADER], source[16] = { 0 };
++    const NET_BUFFER_LIST *original;
++    struct transport transport;
++    UINT8 proto;
++
++    for (original = list; original; original = original->ParentNetBufferList)
++    {
++        const struct list_info *other = get_info( original );
++        const BYTE *data;
++
++        if (!other || !other->mdl) continue;
++        if (!other->outgoing) break;
++        data = other->packet + HEAD_ROOM;
++        if (!check_packet( data, other->size ) || (data[0] >> 4 == 6) != is_v6) break;
++        if (!get_transport( data, other->size, &transport ) || transport.offset > sizeof(header)) break;
++        memcpy( header, data, transport.offset );
++        info->header_size = transport.offset;
++        break;
++    }
++    if (target->header)
++    {
++        if (!check_packet( target->header, target->header_size ) || target->header_size > sizeof(header) ||
++            (target->header[0] >> 4 == 6) != is_v6) return STATUS_INVALID_PARAMETER;
++        memcpy( header, target->header, target->header_size );
++        info->header_size = target->header_size;
++    }
++    if (!info->header_size)
++    {
++        SOCKADDR_INET dest = { 0 }, best;
++        MIB_IPFORWARD_ROW2 row;
++
++        if (!get_endpoint( target->endpoint, &proto, is_v6, source ))
++        {
++            WARN( "unknown endpoint %s\n", wine_dbgstr_longlong(target->endpoint) );
++            return STATUS_FWP_NOT_FOUND;
++        }
++        if (!memcmp( source, (BYTE[16]){ 0 }, 16 ))
++        {
++            dest.si_family = target->family;
++            if (is_v6) memcpy( &dest.Ipv6.sin6_addr, target->remote, 16 );
++            else memcpy( &dest.Ipv4.sin_addr, target->remote, 4 );
++            if (GetBestRoute2( NULL, target->iface, NULL, &dest, 0, &row, &best )) return STATUS_NETWORK_UNREACHABLE;
++            memcpy( source, is_v6 ? (BYTE *)&best.Ipv6.sin6_addr : (BYTE *)&best.Ipv4.sin_addr, len );
++        }
++        info->header_size = build_ip_header( header, target->family, proto, source, target->remote );
++    }
++    else memcpy( header + (is_v6 ? 24 : 16), target->remote, len );
++
++    if (!(info->header = malloc( info->header_size )))
++    {
++        info->header_size = 0;
++        return STATUS_NO_MEMORY;
++    }
++    memcpy( info->header, header, info->header_size );
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS inject_lists( HANDLE injection, HANDLE injection_context, enum capture_hook hook, UINT32 flag,
+-                              UINT32 iface, NET_BUFFER_LIST *lists, FWPS_INJECT_COMPLETE0 complete, void *context )
++                              UINT32 iface, NET_BUFFER_LIST *lists, const struct transport_target *target,
++                              FWPS_INJECT_COMPLETE0 complete, void *context )
+ {
+     struct injection_handle *handle = get_injection_handle( injection );
+     NET_BUFFER_LIST *list, *next;
+@@ -957,6 +1251,11 @@ static NTSTATUS inject_lists( HANDLE injection, HANDLE injection_context, enum c
+ 
+         if (!had_info && !(info = add_info( list, 0 ))) return STATUS_NO_MEMORY;
+         get_info( list )->temporary = !had_info;
++        info = get_info( list );
++        free( info->header );   /* from a call that failed */
++        info->header = NULL;
++        info->header_size = 0;
++        if (target && (status = create_header( list, target ))) return status;
+     }
+     AcquireSRWLockExclusive( &queue_lock );
+     for (list = lists; list; list = next)
+@@ -984,7 +1283,7 @@ static NTSTATUS inject_lists( HANDLE injection, HANDLE injection_context, enum c
+ NTSTATUS complete_injection( HANDLE injection, HANDLE injection_context, UINT32 type, NET_BUFFER_LIST *lists,
+                              FWPS_INJECT_COMPLETE0 complete, void *context )
+ {
+-    return inject_lists( injection, injection_context, NO_HOOK, type, 0, lists, complete, context );
++    return inject_lists( injection, injection_context, NO_HOOK, type, 0, lists, NULL, complete, context );
+ }
+ 
+ /***********************************************************************
+@@ -1033,7 +1332,8 @@ NTSTATUS NTAPI FwpsInjectNetworkSendAsync0( HANDLE injection, HANDLE injection_c
+                                             FWPS_INJECT_COMPLETE0 complete, HANDLE context )
+ {
+     TRACE( "%p %p %#x %u %p\n", injection, injection_context, flags, compartment, list );
+-    return inject_lists( injection, injection_context, CAPTURE_OUT, FWPS_INJECTION_TYPE_NETWORK, 0, list, complete, context );
++    return inject_lists( injection, injection_context, CAPTURE_OUT, FWPS_INJECTION_TYPE_NETWORK, 0, list, NULL,
++                         complete, context );
+ }
+ 
+ /***********************************************************************
+@@ -1044,7 +1344,8 @@ NTSTATUS NTAPI FwpsInjectNetworkReceiveAsync0( HANDLE injection, HANDLE injectio
+                                                NET_BUFFER_LIST *list, FWPS_INJECT_COMPLETE0 complete, HANDLE context )
+ {
+     TRACE( "%p %p %#x %u %lu %lu %p\n", injection, injection_context, flags, compartment, iface, sub_iface, list );
+-    return inject_lists( injection, injection_context, CAPTURE_IN, FWPS_INJECTION_TYPE_NETWORK, iface, list, complete, context );
++    return inject_lists( injection, injection_context, CAPTURE_IN, FWPS_INJECTION_TYPE_NETWORK, iface, list, NULL,
++                         complete, context );
+ }
+ 
+ /***********************************************************************
+@@ -1055,7 +1356,7 @@ NTSTATUS NTAPI FwpsInjectForwardAsync0( HANDLE injection, HANDLE injection_conte
+                                         FWPS_INJECT_COMPLETE0 complete, HANDLE context )
+ {
+     TRACE( "%p %p %#x %u %u %lu %p\n", injection, injection_context, flags, family, compartment, iface, list );
+-    return inject_lists( injection, injection_context, CAPTURE_FORWARD, FWPS_INJECTION_TYPE_FORWARD, iface, list,
++    return inject_lists( injection, injection_context, CAPTURE_FORWARD, FWPS_INJECTION_TYPE_FORWARD, iface, list, NULL,
+                          complete, context );
+ }
+ 
+@@ -1081,24 +1382,34 @@ static struct socket_call *get_socket_call( const NET_BUFFER_LIST *list )
+ }
+ 
+ /* The packets that callouts for sockets get aren't those that go through the network, which wait for the driver. */
+-static NTSTATUS inject_socket_packet( HANDLE injection, HANDLE injection_context, NET_BUFFER_LIST *list,
+-                                      FWPS_INJECT_COMPLETE0 complete, void *context )
++static NTSTATUS inject_socket_packet( struct socket_call *call, HANDLE injection, HANDLE injection_context,
++                                      NET_BUFFER_LIST *list, FWPS_INJECT_COMPLETE0 complete, void *context )
+ {
+-    struct socket_call *call;
+     NTSTATUS status;
+ 
+-    if (!(call = get_socket_call( list )))
+-    {
+-        FIXME( "%p: only the first packets of connections can be injected\n", list );
+-        return STATUS_NOT_SUPPORTED;
+-    }
+     grab_socket_call( call );
+-    status = inject_lists( injection, injection_context, NO_HOOK, FWPS_INJECTION_TYPE_TRANSPORT, 0, list, complete, context );
++    status = inject_lists( injection, injection_context, NO_HOOK, FWPS_INJECTION_TYPE_TRANSPORT, 0, list, NULL, complete, context );
+     if (!status) reinject_socket_packet( call, injection, injection_context );
+     release_socket_call( call );
+     return status;
+ }
+ 
++static NTSTATUS inject_transport_packet( HANDLE injection, HANDLE injection_context, NET_BUFFER_LIST *list, UINT32 flags,
++                                         const struct transport_target *target, FWPS_INJECT_COMPLETE0 complete,
++                                         void *context )
++{
++    struct socket_call *call;
++
++    if (!list) return STATUS_FWP_NULL_POINTER;
++    if (flags) return STATUS_INVALID_PARAMETER;
++    if (target->family != AF_INET && target->family != AF_INET6) return STATUS_INVALID_PARAMETER;
++    if ((call = get_socket_call( list )))
++        return inject_socket_packet( call, injection, injection_context, list, complete, context );
++    /* without an address there has to be an IP header already */
++    return inject_lists( injection, injection_context, CAPTURE_OUT, FWPS_INJECTION_TYPE_TRANSPORT, target->iface, list,
++                         target->remote ? target : NULL, complete, context );
++}
++
+ /***********************************************************************
+  *           FwpsInjectTransportReceiveAsync0   (FWPKCLNT.SYS.@)
+  */
+@@ -1107,8 +1418,16 @@ NTSTATUS NTAPI FwpsInjectTransportReceiveAsync0( HANDLE injection, HANDLE inject
+                                                  IF_INDEX sub_iface, NET_BUFFER_LIST *list,
+                                                  FWPS_INJECT_COMPLETE0 complete, HANDLE context )
+ {
++    struct socket_call *call;
++
+     TRACE( "%p %p %#x %u %u %lu %lu %p\n", injection, injection_context, flags, family, compartment, iface, sub_iface, list );
+-    return inject_socket_packet( injection, injection_context, list, complete, context );
++
++    if (!list) return STATUS_FWP_NULL_POINTER;
++    if (reserved || flags) return STATUS_INVALID_PARAMETER;
++    if ((call = get_socket_call( list )))
++        return inject_socket_packet( call, injection, injection_context, list, complete, context );
++    return inject_lists( injection, injection_context, CAPTURE_IN, FWPS_INJECTION_TYPE_TRANSPORT, iface, list, NULL,
++                         complete, context );
+ }
+ 
+ /***********************************************************************
+@@ -1119,9 +1438,17 @@ NTSTATUS NTAPI FwpsInjectTransportSendAsync0( HANDLE injection, HANDLE injection
+                                               COMPARTMENT_ID compartment, NET_BUFFER_LIST *list,
+                                               FWPS_INJECT_COMPLETE0 complete, HANDLE context )
+ {
++    struct transport_target target = { .family = family, .endpoint = endpoint };
++
+     TRACE( "%p %p %s %#x %p %u %u %p\n", injection, injection_context, wine_dbgstr_longlong(endpoint), flags, params,
+            family, compartment, list );
+-    return inject_socket_packet( injection, injection_context, list, complete, context );
++
++    if (params)
++    {
++        target.remote = params->remoteAddress;
++        target.iface  = params->remoteScopeId.Zone;
++    }
++    return inject_transport_packet( injection, injection_context, list, flags, &target, complete, context );
+ }
+ 
+ /***********************************************************************
+@@ -1132,7 +1459,17 @@ NTSTATUS NTAPI FwpsInjectTransportSendAsync1( HANDLE injection, HANDLE injection
+                                               COMPARTMENT_ID compartment, NET_BUFFER_LIST *list,
+                                               FWPS_INJECT_COMPLETE0 complete, HANDLE context )
+ {
++    struct transport_target target = { .family = family, .endpoint = endpoint };
++
+     TRACE( "%p %p %s %#x %p %u %u %p\n", injection, injection_context, wine_dbgstr_longlong(endpoint), flags, params,
+            family, compartment, list );
+-    return inject_socket_packet( injection, injection_context, list, complete, context );
++
++    if (params)
++    {
++        target.remote = params->remoteAddress;
++        target.iface  = params->remoteScopeId.Zone;
++        target.header = params->headerIncludeHeader;
++        target.header_size = params->headerIncludeHeaderLength;
++    }
++    return inject_transport_packet( injection, injection_context, list, flags, &target, complete, context );
+ }
+diff --git a/dlls/fwpkclnt.sys/private.h b/dlls/fwpkclnt.sys/private.h
+index cf39b5db..69bed269 100644
+--- a/dlls/fwpkclnt.sys/private.h
++++ b/dlls/fwpkclnt.sys/private.h
+@@ -123,8 +123,21 @@ extern BOOL call_socket_callout( UINT64 id, const FWPS_INCOMING_VALUES0 *values,
+                                  const FWPS_INCOMING_METADATA_VALUES0 *meta, NET_BUFFER_LIST *list, const void *context,
+                                  FWPS_CLASSIFY_OUT0 *out );
+ 
++extern KIRQL WINAPI KeRaiseIrqlToDpcLevel(void);
++extern void WINAPI KeLowerIrql( KIRQL irql );
++
+ /* packet.c */
+ 
++/* what follows the IP header of a packet */
++struct transport
++{
++    UINT8        proto;
++    unsigned int offset;       /* where it starts */
++    unsigned int header;       /* size of its header, 0 if the protocol has none that callouts are told about */
++    UINT16       source_port;  /* or the type for ICMP */
++    UINT16       dest_port;    /* or the code */
++};
++
+ extern NTSTATUS start_capture(void);
+ extern void set_capture_layers( UINT32 mask );
+ 
+@@ -152,6 +165,7 @@ extern void release_list( NET_BUFFER_LIST *list );
+ 
+ extern unsigned int get_socket_field( unsigned int layer, const GUID *key );
+ extern UINT64 get_flow_context( UINT64 flow, UINT16 layer, UINT32 callout );
++extern void wait_for_question( UINT64 serial );
+ extern BOOL has_flow_contexts( UINT32 callout );
+ extern void end_flow( UINT64 flow );
+ extern void get_call_values( const struct socket_call *call, const FWPS_INCOMING_VALUES0 **values,
+@@ -161,6 +175,27 @@ extern void grab_socket_call( struct socket_call *call );
+ extern void release_socket_call( struct socket_call *call );
+ extern void reinject_socket_packet( struct socket_call *call, HANDLE injection, HANDLE injection_context );
+ 
++/* transport.c */
++
++struct net_question;
++
++/* the socket that has sent a packet or gets it */
++struct packet_socket
++{
++    UINT64 flow;
++    UINT64 endpoint;
++    BOOL   is_new;     /* filters haven't decided about the conversation yet */
++};
++
++extern BOOL get_transport( const BYTE *data, unsigned int size, struct transport *transport );
++extern void find_packet_socket( const BYTE *data, const struct transport *transport, BOOL incoming,
++                                struct packet_socket *socket );
++extern BOOL get_endpoint( UINT64 id, UINT8 *proto, BOOL is_v6, BYTE *address );
++extern void forget_packet_flow( UINT64 flow );
++extern void forget_packet_path( const struct net_question *question );
++extern void finish_packet( BYTE *data, unsigned int size );
++extern unsigned int build_ip_header( BYTE *header, ADDRESS_FAMILY family, UINT8 proto, const BYTE *source, const BYTE *dest );
++
+ /* stream.c */
+ 
+ extern BOOL start_stream( struct socket_call *call, HANDLE connection, HANDLE program, BOOL next_driver );
+diff --git a/dlls/fwpkclnt.sys/socket.c b/dlls/fwpkclnt.sys/socket.c
+index 0389e671..ee644f5f 100644
+--- a/dlls/fwpkclnt.sys/socket.c
++++ b/dlls/fwpkclnt.sys/socket.c
+@@ -700,24 +700,44 @@ void release_socket_call( struct socket_call *call )
+     free( call );
+ }
+ 
+-static void send_answer( struct socket_call *call, enum net_answer_type type, BOOL final,
+-                         const struct net_redirect_records *records )
++/* Packets that follow a question must not overtake it.  But they don't wait for a callout that takes its time. */
++static SRWLOCK serial_lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE serial_cv = CONDITION_VARIABLE_INIT;
++static UINT64 last_serial;   /* of the questions that we have dealt with */
++static DWORD question_thread_id;
++
++void wait_for_question( UINT64 serial )
++{
++    DWORD end = GetTickCount() + 200, now;
++
++    if (GetCurrentThreadId() == question_thread_id) return;
++    AcquireSRWLockShared( &serial_lock );
++    while (last_serial < serial && (LONG)(end - (now = GetTickCount())) > 0)
++        SleepConditionVariableSRW( &serial_cv, &serial_lock, end - now, CONDITION_VARIABLE_LOCKMODE_SHARED );
++    if (last_serial < serial) WARN( "question %s isn't answered yet\n", wine_dbgstr_longlong(serial) );
++    ReleaseSRWLockShared( &serial_lock );
++}
++
++/* returns the serial number of the last question that we get */
++static UINT64 send_answer( struct socket_call *call, enum net_answer_type type, BOOL final,
++                           const struct net_redirect_records *records )
+ {
+-    UINT64 id = call->question.id;
++    UINT64 id = call->question.id, serial = 0;
+     NTSTATUS status;
+ 
+-    if (!id) return;
++    if (!id) return 0;
+     SERVER_START_REQ( answer_net_question )
+     {
+         req->id     = id;
+         req->answer = type;
+         req->final  = final;
+         if (records) wine_server_add_data( req, records, sizeof(*records) + records->context_len );
+-        status = wine_server_call( req );
++        if (!(status = wine_server_call( req ))) serial = reply->serial;
+     }
+     SERVER_END_REQ;
+     TRACE( "question %s: answer %u%s%s, status %#lx\n", wine_dbgstr_longlong(id), type, final ? " (final)" : "",
+            records ? " with another path" : "", status );
++    return serial;
+ }
+ 
+ /* returns NULL if the driver hasn't changed anything */
+@@ -919,6 +939,8 @@ NTSTATUS NTAPI FwpsPendOperation0( HANDLE completion_handle, HANDLE *completion_
+ void NTAPI FwpsCompleteOperation0( HANDLE completion_context, NET_BUFFER_LIST *net_buffer_list )
+ {
+     struct socket_call *call = completion_context;
++    UINT64 serial = 0;
++    KIRQL irql;
+     BOOL done;
+ 
+     TRACE( "%p %p\n", completion_context, net_buffer_list );
+@@ -935,9 +957,13 @@ void NTAPI FwpsCompleteOperation0( HANDLE completion_context, NET_BUFFER_LIST *n
+         done = call->answered;
+         call->answered = TRUE;
+         ReleaseSRWLockExclusive( &calls_lock );
+-        if (!done) send_answer( call, NET_ANSWER_AGAIN, FALSE, NULL );
++        if (!done) serial = send_answer( call, NET_ANSWER_AGAIN, FALSE, NULL );
+     }
+     release_socket_call( call );
++    /* The callout is asked again before this returns, and some drivers don't expect anything else.  It can't be if
++     * the driver has a lock that the callout wants too. */
++    KeLowerIrql( irql = KeRaiseIrqlToDpcLevel() );
++    if (serial && irql < DISPATCH_LEVEL) wait_for_question( serial );
+ }
+ 
+ /* the handle is the call, and has a reference */
+@@ -1329,6 +1355,7 @@ static void handle_question( const struct net_question *question, HANDLE connect
+ 
+     if (question->what & NET_QUESTION_FLOW_CLOSED)
+     {
++        forget_packet_flow( question->flow );
+         if (!end_stream_flow( question->flow )) end_flow( question->flow );
+         return;
+     }
+@@ -1376,6 +1403,7 @@ static void WINAPI question_thread( void *arg )
+     DWORD timeout;
+     NTSTATUS status;
+ 
++    question_thread_id = GetCurrentThreadId();
+     SetThreadDescription( GetCurrentThread(), L"wine_fwp_sockets" );
+     while (buffer)
+     {
+@@ -1391,7 +1419,12 @@ static void WINAPI question_thread( void *arg )
+         switch (status)
+         {
+         case STATUS_SUCCESS:
++            forget_packet_path( buffer );
+             handle_question( buffer, connection, program );
++            AcquireSRWLockExclusive( &serial_lock );
++            last_serial = buffer->serial;
++            ReleaseSRWLockExclusive( &serial_lock );
++            WakeAllConditionVariable( &serial_cv );
+             if (connection) NtClose( connection );
+             if (program) NtClose( program );
+             break;
+diff --git a/dlls/fwpkclnt.sys/stubs.c b/dlls/fwpkclnt.sys/stubs.c
+index a24229bd..d9b29070 100644
+--- a/dlls/fwpkclnt.sys/stubs.c
++++ b/dlls/fwpkclnt.sys/stubs.c
+@@ -108,21 +108,6 @@ NTSTATUS NTAPI FwpsClassifyOptionSet0( const FWPS_INCOMING_METADATA_VALUES0 *in_
+     return STATUS_NOT_SUPPORTED;
+ }
+ 
+-/***********************************************************************
+- *           FwpsConstructIpHeaderForTransportPacket0   (FWPKCLNT.SYS.@)
+- */
+-NTSTATUS NTAPI FwpsConstructIpHeaderForTransportPacket0( NET_BUFFER_LIST *net_buffer_list,
+-                                                         ULONG header_include_header_length,
+-                                                         ADDRESS_FAMILY address_family, const UCHAR *source_address,
+-                                                         const UCHAR *remote_address, IPPROTO next_protocol,
+-                                                         UINT64 endpoint_handle, const WSACMSGHDR *control_data,
+-                                                         ULONG control_data_length, UINT32 flags, PVOID reserved,
+-                                                         IF_INDEX interface_index, IF_INDEX sub_interface_index )
+-{
+-    FIXME( "%p stub\n", net_buffer_list );
+-    return STATUS_NOT_SUPPORTED;
+-}
+-
+ /***********************************************************************
+  *           FwpsDereferencevSwitchPacketContext0   (FWPKCLNT.SYS.@)
+  */
+diff --git a/dlls/fwpkclnt.sys/transport.c b/dlls/fwpkclnt.sys/transport.c
+new file mode 100644
+index 00000000..b06d22fc
+--- /dev/null
++++ b/dlls/fwpkclnt.sys/transport.c
+@@ -0,0 +1,506 @@
++/*
++ * Transport protocols in packets for the callouts of drivers
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A packet belongs to a socket, which the server knows if it is one of ours.  We remember what it says, because asking
++ * for each packet would take too long. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/wdm.h"
++#include "private.h"
++#include "wine/server.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(fwpkclnt);
++
++#define FOREIGN_TIME     250          /* ms; how long we believe that a socket isn't ours */
++#define ENDED_TIME       2000         /* a connection has some packets after its end */
++#define OTHER_ENDPOINT   (1ull << 63) /* of a socket that isn't ours; the rest describes it */
++
++/***********************************************************************
++ *           headers
++ */
++
++/* extension headers of IPv6 */
++#define PROTO_HOPOPTS   0
++#define PROTO_ROUTING   43
++#define PROTO_FRAGMENT  44
++#define PROTO_DSTOPTS   60
++
++static UINT16 get_uint16( const BYTE *data )
++{
++    return data[0] << 8 | data[1];
++}
++
++static void put_uint16( BYTE *data, unsigned int value )
++{
++    data[0] = value >> 8;
++    data[1] = value;
++}
++
++/* Returns FALSE if there is no transport protocol in it, as in fragments. */
++BOOL get_transport( const BYTE *data, unsigned int size, struct transport *transport )
++{
++    unsigned int pos;
++    BYTE proto;
++
++    memset( transport, 0, sizeof(*transport) );
++    if (data[0] >> 4 == 6)
++    {
++        proto = data[6];
++        pos = 40;
++        /* hop-by-hop options, routing, destination options */
++        while (proto == PROTO_HOPOPTS || proto == PROTO_ROUTING || proto == PROTO_DSTOPTS)
++        {
++            if (size < pos + 8) return FALSE;
++            proto = data[pos];
++            pos += (data[pos + 1] + 1) * 8;
++        }
++        if (proto == PROTO_FRAGMENT) return FALSE;
++    }
++    else
++    {
++        proto = data[9];
++        pos = (data[0] & 0xf) * 4;
++        if ((data[6] & 0x3f) || data[7]) return FALSE;
++    }
++    if (pos > size) return FALSE;
++    transport->proto = proto;
++    transport->offset = pos;
++    switch (proto)
++    {
++    case IPPROTO_TCP:
++        if (size < pos + 20) return FALSE;
++        transport->header = (data[pos + 12] >> 4) * 4;
++        if (transport->header < 20 || size < pos + transport->header) return FALSE;
++        break;
++    case IPPROTO_UDP:
++        if (size < pos + 8) return FALSE;
++        transport->header = 8;
++        break;
++    case IPPROTO_ICMP:
++    case IPPROTO_ICMPV6:
++        if (size < pos + 4) return FALSE;
++        transport->source_port = data[pos];
++        transport->dest_port = data[pos + 1];
++        return TRUE;
++    default:
++        return TRUE;
++    }
++    transport->source_port = get_uint16( data + pos );
++    transport->dest_port = get_uint16( data + pos + 2 );
++    return TRUE;
++}
++
++static UINT32 add_checksum( UINT32 sum, const BYTE *data, unsigned int size )
++{
++    unsigned int i;
++
++    for (i = 0; i + 1 < size; i += 2)
++    {
++        sum += get_uint16( data + i );
++        if (sum >> 24) sum = (sum & 0xffff) + (sum >> 16);
++    }
++    if (i < size) sum += data[i] << 8;
++    return sum;
++}
++
++static UINT16 end_checksum( UINT32 sum )
++{
++    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
++    return ~sum;
++}
++
++/* set the lengths and checksums of a packet that somebody has put together */
++void finish_packet( BYTE *data, unsigned int size )
++{
++    BOOL is_v6 = data[0] >> 4 == 6;
++    unsigned int field, header;
++    struct transport transport;
++    UINT32 sum;
++    BYTE *start;
++
++    if (is_v6) put_uint16( data + 4, size - 40 );
++    else
++    {
++        header = (data[0] & 0xf) * 4;
++        put_uint16( data + 2, size );
++        put_uint16( data + 10, 0 );
++        put_uint16( data + 10, end_checksum( add_checksum( 0, data, header )));
++    }
++    if (!get_transport( data, size, &transport )) return;
++    start = data + transport.offset;
++    size -= transport.offset;
++    switch (transport.proto)
++    {
++    case IPPROTO_TCP:
++        field = 16;
++        break;
++    case IPPROTO_UDP:
++        put_uint16( start + 4, size );
++        field = 6;
++        break;
++    case IPPROTO_ICMP:
++        put_uint16( start + 2, 0 );
++        put_uint16( start + 2, end_checksum( add_checksum( 0, start, size )));
++        return;
++    case IPPROTO_ICMPV6:
++        field = 2;
++        break;
++    default:
++        return;
++    }
++    put_uint16( start + field, 0 );
++    sum = is_v6 ? add_checksum( 0, data + 8, 32 ) : add_checksum( 0, data + 12, 8 );
++    sum = end_checksum( add_checksum( sum + transport.proto + size, start, size ));
++    if (!sum && transport.proto == IPPROTO_UDP) sum = 0xffff;
++    put_uint16( start + field, sum );
++}
++
++/* returns the size of the header */
++unsigned int build_ip_header( BYTE *header, ADDRESS_FAMILY family, UINT8 proto, const BYTE *source, const BYTE *dest )
++{
++    if (family == AF_INET6)
++    {
++        memset( header, 0, 40 );
++        header[0] = 0x60;
++        header[6] = proto;
++        header[7] = 128;
++        memcpy( header + 8, source, 16 );
++        memcpy( header + 24, dest, 16 );
++        return 40;
++    }
++    memset( header, 0, 20 );
++    header[0] = 0x45;
++    header[8] = 128;
++    header[9] = proto;
++    memcpy( header + 12, source, 4 );
++    memcpy( header + 16, dest, 4 );
++    return 20;
++}
++
++/***********************************************************************
++ *           sockets
++ */
++
++enum socket_state { SOCKET_FREE, SOCKET_FOREIGN, SOCKET_KNOWN, SOCKET_ENDED };
++
++struct known_socket
++{
++    enum socket_state state;
++    DWORD             time;
++    UINT8             proto;
++    BOOL              is_v6;
++    struct net_path   path;
++    UINT64            flow;
++    UINT64            endpoint;
++};
++
++struct endpoint
++{
++    UINT64 id;
++    UINT8  proto;
++    BOOL   is_v6;
++    BYTE   address[16];   /* as in the last packet */
++};
++
++#define SOCKET_WAYS 4
++
++static SRWLOCK sockets_lock = SRWLOCK_INIT;
++static struct known_socket sockets[256][SOCKET_WAYS];
++static struct endpoint endpoints[256];
++
++static struct known_socket *get_socket_set( const struct net_path *path )
++{
++    unsigned int i, hash = path->local_port * 31 + path->remote_port;
++
++    for (i = 0; i < 16; i++) hash = hash * 31 + path->remote[i];
++    return sockets[(hash ^ hash >> 11) % ARRAY_SIZE(sockets)];
++}
++
++static BOOL is_same_path( const struct net_path *a, const struct net_path *b )
++{
++    return a->local_port == b->local_port && a->remote_port == b->remote_port &&
++           !memcmp( a->local, b->local, sizeof(a->local) ) && !memcmp( a->remote, b->remote, sizeof(a->remote) );
++}
++
++static struct known_socket *find_socket( UINT8 proto, BOOL is_v6, const struct net_path *path )
++{
++    struct known_socket *socket = get_socket_set( path );
++    unsigned int i;
++
++    for (i = 0; i < SOCKET_WAYS; i++, socket++)
++        if (socket->state != SOCKET_FREE && socket->proto == proto && socket->is_v6 == is_v6 &&
++            is_same_path( &socket->path, path )) return socket;
++    return NULL;
++}
++
++static BOOL is_socket_valid( const struct known_socket *socket )
++{
++    if (socket->state == SOCKET_FOREIGN) return GetTickCount() - socket->time < FOREIGN_TIME;
++    if (socket->state == SOCKET_ENDED) return GetTickCount() - socket->time < ENDED_TIME;
++    return socket->state == SOCKET_KNOWN;
++}
++
++static void remember_socket( enum socket_state state, UINT8 proto, BOOL is_v6, const struct net_path *path,
++                             const struct packet_socket *data )
++{
++    struct known_socket *socket, *set = get_socket_set( path );
++    DWORD now = GetTickCount();
++    unsigned int i;
++
++    AcquireSRWLockExclusive( &sockets_lock );
++    if (!(socket = find_socket( proto, is_v6, path )))
++    {
++        for (i = 0, socket = set; i < SOCKET_WAYS; i++)
++        {
++            if (set[i].state == SOCKET_FREE)
++            {
++                socket = &set[i];
++                break;
++            }
++            if (now - set[i].time > now - socket->time) socket = &set[i];
++        }
++    }
++    socket->state    = state;
++    socket->time     = now;
++    socket->proto    = proto;
++    socket->is_v6    = is_v6;
++    socket->path     = *path;
++    socket->flow     = data->flow;
++    socket->endpoint = data->endpoint;
++    ReleaseSRWLockExclusive( &sockets_lock );
++}
++
++/* It has ended for the program.  Its last packets still say what they belong to. */
++void forget_packet_flow( UINT64 flow )
++{
++    unsigned int i;
++
++    AcquireSRWLockExclusive( &sockets_lock );
++    for (i = 0; i < ARRAY_SIZE(sockets) * SOCKET_WAYS; i++)
++    {
++        struct known_socket *socket = &sockets[0][0] + i;
++
++        if (socket->state != SOCKET_KNOWN || socket->flow != flow) continue;
++        socket->state = SOCKET_ENDED;
++        socket->time = GetTickCount();
++    }
++    ReleaseSRWLockExclusive( &sockets_lock );
++}
++
++/* a socket does something new */
++void forget_packet_path( const struct net_question *question )
++{
++    struct known_socket *socket;
++
++    if (question->what & NET_QUESTION_FLOW_CLOSED) return;
++    AcquireSRWLockExclusive( &sockets_lock );
++    if ((socket = find_socket( question->proto, question->layer & 1, &question->path )) && socket->flow != question->flow)
++        socket->state = SOCKET_FREE;
++    ReleaseSRWLockExclusive( &sockets_lock );
++}
++
++static void remember_endpoint( const struct packet_socket *socket, UINT8 proto, BOOL is_v6, const struct net_path *path )
++{
++    struct endpoint *endpoint = &endpoints[socket->endpoint % ARRAY_SIZE(endpoints)];
++
++    AcquireSRWLockExclusive( &sockets_lock );
++    endpoint->id    = socket->endpoint;
++    endpoint->proto = proto;
++    endpoint->is_v6 = is_v6;
++    memcpy( endpoint->address, path->local, sizeof(endpoint->address) );
++    ReleaseSRWLockExclusive( &sockets_lock );
++}
++
++/* Returns FALSE if we don't know it.  The address is only set if there is one. */
++BOOL get_endpoint( UINT64 id, UINT8 *proto, BOOL is_v6, BYTE *address )
++{
++    const struct endpoint *endpoint = &endpoints[id % ARRAY_SIZE(endpoints)];
++    BOOL ret;
++
++    if (id & OTHER_ENDPOINT)
++    {
++        *proto = id >> 16;
++        return TRUE;
++    }
++    AcquireSRWLockShared( &sockets_lock );
++    if ((ret = id && endpoint->id == id))
++    {
++        *proto = endpoint->proto;
++        if (endpoint->is_v6 == is_v6) memcpy( address, endpoint->address + (is_v6 ? 0 : 12), is_v6 ? 16 : 4 );
++    }
++    ReleaseSRWLockShared( &sockets_lock );
++    return ret;
++}
++
++void find_packet_socket( const BYTE *data, const struct transport *transport, BOOL incoming, struct packet_socket *ret )
++{
++    const BYTE *local, *remote;
++    struct net_path path = { { 0 } };
++    BOOL is_v6 = data[0] >> 4 == 6, known = FALSE;
++    unsigned int len = is_v6 ? 16 : 4;
++    struct known_socket *socket;
++    UINT64 serial = 0;
++    NTSTATUS status;
++
++    memset( ret, 0, sizeof(*ret) );
++    local  = data + (is_v6 ? 8 : 12) + (incoming ? len : 0);
++    remote = data + (is_v6 ? 8 : 12) + (incoming ? 0 : len);
++    memcpy( path.local + 16 - len, local, len );
++    memcpy( path.remote + 16 - len, remote, len );
++    if (transport->proto == IPPROTO_TCP || transport->proto == IPPROTO_UDP)
++    {
++        path.local_port  = incoming ? transport->dest_port : transport->source_port;
++        path.remote_port = incoming ? transport->source_port : transport->dest_port;
++    }
++    ret->endpoint = OTHER_ENDPOINT | transport->proto << 16 | path.local_port;
++    if (transport->proto != IPPROTO_TCP && transport->proto != IPPROTO_UDP) return;
++
++    /* a new connection can have the ports of an old one */
++    if (transport->proto != IPPROTO_TCP || (data[transport->offset + 13] & 0x12) != 0x02)
++    {
++        AcquireSRWLockShared( &sockets_lock );
++        if ((socket = find_socket( transport->proto, is_v6, &path )) && is_socket_valid( socket ))
++        {
++            if (socket->state != SOCKET_FOREIGN)
++            {
++                ret->flow = socket->flow;
++                ret->endpoint = socket->endpoint;
++            }
++            known = TRUE;
++        }
++        ReleaseSRWLockShared( &sockets_lock );
++        if (known) return;
++    }
++
++    SERVER_START_REQ( get_net_socket )
++    {
++        req->path     = path;
++        req->proto    = transport->proto;
++        req->is_v6    = is_v6;
++        req->incoming = incoming;
++        if (!(status = wine_server_call( req )))
++        {
++            ret->flow     = reply->flow;
++            ret->endpoint = reply->endpoint;
++            ret->is_new   = reply->is_new;
++            serial        = reply->serial;
++        }
++    }
++    SERVER_END_REQ;
++    TRACE( "proto %u ports %u %u: status %#lx, flow %s, endpoint %s%s\n", transport->proto, path.local_port,
++           path.remote_port, status, wine_dbgstr_longlong(ret->flow), wine_dbgstr_longlong(ret->endpoint),
++           ret->is_new ? ", new" : "" );
++
++    if (status)
++    {
++        remember_socket( SOCKET_FOREIGN, transport->proto, is_v6, &path, ret );
++        return;
++    }
++    remember_endpoint( ret, transport->proto, is_v6, &path );
++    if (!ret->flow) return;   /* that can change at any time */
++    remember_socket( SOCKET_KNOWN, transport->proto, is_v6, &path, ret );
++    /* a driver may have been told about the connection a moment ago */
++    if (serial) wait_for_question( serial );
++}
++
++/***********************************************************************
++ *           FwpsConstructIpHeaderForTransportPacket0   (FWPKCLNT.SYS.@)
++ */
++
++/* read or write data that can be in several pieces */
++static void access_buffer( NET_BUFFER *buffer, void *data, unsigned int size, BOOL write )
++{
++    unsigned int offset = NET_BUFFER_CURRENT_MDL_OFFSET( buffer ), count;
++    MDL *mdl = NET_BUFFER_CURRENT_MDL( buffer );
++    BYTE *ptr;
++
++    for ( ; mdl && size; mdl = mdl->Next, offset = 0)
++    {
++        if (!(count = min( size, MmGetMdlByteCount( mdl ) - offset ))) continue;
++        ptr = (BYTE *)MmGetSystemAddressForMdlSafe( mdl, NormalPagePriority ) + offset;
++        if (write) memcpy( ptr, data, count );
++        else memcpy( data, ptr, count );
++        data = (BYTE *)data + count;
++        size -= count;
++    }
++}
++
++NTSTATUS NTAPI FwpsConstructIpHeaderForTransportPacket0( NET_BUFFER_LIST *list, ULONG old_size, ADDRESS_FAMILY family,
++                                                         const UCHAR *source, const UCHAR *dest, IPPROTO proto,
++                                                         UINT64 endpoint, const WSACMSGHDR *control, ULONG control_size,
++                                                         UINT32 flags, PVOID reserved, IF_INDEX iface, IF_INDEX sub_iface )
++{
++    unsigned int size, header, len = family == AF_INET6 ? 16 : 4;
++    NET_BUFFER *buffer;
++    BYTE *data;
++
++    TRACE( "%p %lu %u %p %p %u %s %p %lu %#x %p %lu %lu\n", list, old_size, family, source, dest, proto,
++           wine_dbgstr_longlong(endpoint), control, control_size, flags, reserved, iface, sub_iface );
++
++    if (!list || !source || !dest) return STATUS_FWP_NULL_POINTER;
++    if ((family != AF_INET && family != AF_INET6) || flags || reserved) return STATUS_INVALID_PARAMETER;
++    header = family == AF_INET6 ? 40 : 20;
++    if (old_size && old_size < header) return STATUS_INVALID_PARAMETER;
++    if (family == AF_INET && old_size > 60) return STATUS_INVALID_PARAMETER;
++    if (family == AF_INET && old_size) header = old_size;  /* options stay */
++
++    for (buffer = NET_BUFFER_LIST_FIRST_NB( list ); buffer; buffer = NET_BUFFER_NEXT_NB( buffer ))
++    {
++        if (NET_BUFFER_DATA_LENGTH( buffer ) < old_size) return STATUS_INVALID_PARAMETER;
++        if (NET_BUFFER_DATA_LENGTH( buffer ) - old_size + header > CAPTURE_MAX_PACKET) return STATUS_INVALID_PARAMETER;
++    }
++    if (!(data = ExAllocatePoolWithTag( NonPagedPool, CAPTURE_MAX_PACKET, FWP_TAG ))) return STATUS_NO_MEMORY;
++
++    for (buffer = NET_BUFFER_LIST_FIRST_NB( list ); buffer; buffer = NET_BUFFER_NEXT_NB( buffer ))
++    {
++        if (old_size > header) NdisAdvanceNetBufferDataStart( buffer, old_size - header, FALSE, NULL );
++        else if (!old_size && NdisRetreatNetBufferDataStart( buffer, header, 0, NULL ))
++        {
++            ExFreePoolWithTag( data, FWP_TAG );
++            return STATUS_NO_MEMORY;
++        }
++        size = NET_BUFFER_DATA_LENGTH( buffer );
++        access_buffer( buffer, data, size, FALSE );
++        if (family == AF_INET && old_size && data[0] == (0x40 | header / 4))
++        {
++            data[9] = proto;
++            memcpy( data + 12, source, len );
++            memcpy( data + 16, dest, len );
++        }
++        else
++        {
++            build_ip_header( data, family, proto, source, dest );
++            if (family == AF_INET) data[0] = 0x40 | header / 4;
++        }
++        finish_packet( data, size );
++        access_buffer( buffer, data, size, TRUE );
++    }
++    ExFreePoolWithTag( data, FWP_TAG );
++    return STATUS_SUCCESS;
++}
+diff --git a/dlls/fwpuclnt/codec.h b/dlls/fwpuclnt/codec.h
+index 2246fa42..bbf5cd40 100644
+--- a/dlls/fwpuclnt/codec.h
++++ b/dlls/fwpuclnt/codec.h
+@@ -118,10 +118,16 @@ enum packet_layer
+     PACKET_LAYER_FORWARD_V6,
+     PACKET_LAYER_OUT_V4,
+     PACKET_LAYER_OUT_V6,
++    PACKET_LAYER_TRANSPORT_IN_V4,
++    PACKET_LAYER_TRANSPORT_IN_V6,
++    PACKET_LAYER_TRANSPORT_OUT_V4,
++    PACKET_LAYER_TRANSPORT_OUT_V6,
++    PACKET_LAYER_DATAGRAM_V4,
++    PACKET_LAYER_DATAGRAM_V6,
+     PACKET_LAYER_STREAM_V4,   /* data of connections */
+     PACKET_LAYER_STREAM_V6,
+     PACKET_LAYER_COUNT,
+-    PACKET_LAYER_SOCKET = 8   /* the layers of the server, NET_LAYER_*, follow here */
++    PACKET_LAYER_SOCKET = 14  /* the layers of the server, NET_LAYER_*, follow here */
+ };
+ 
+ /* a filter of one of them for BFE_GET_PACKET_FILTERS; those for sockets are only there when they have a callout */
+-- 
+2.43.0
+

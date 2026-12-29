@@ -579,10 +579,28 @@ queue, passes them on through a socket, and returns what the driver decided. Det
 * Packets that a driver sends are shown to the callouts again, as on Windows, with the note that they are its own.
 * It is about the network namespace that LSW runs in, and all programs there, not only those of Windows.
 
-Supported are the layers for incoming, outgoing and forwarded IP packets, version 4 and 6, and those for sockets and
-connections and their data (next sections). **Not supported** are the layers for transport protocols and datagrams, with which some
-antivirus software reads and changes what programs send and receive. Such callouts can be registered but aren't called; a message
-in the log says so.
+Antivirus software and parental controls often want what is inside: the segments of TCP, datagrams, and ICMP messages. The
+layers for transport protocols and for datagrams are further stations of the same packets (`classify_layers()` in `packet.c`).
+A packet that comes in goes through the layers for IP, the transport protocol and datagrams, and one that is sent takes the
+opposite way. The first callout that blocks it ends this. On Windows the data of a packet starts somewhere else in each layer,
+and drivers count on it, so `fwpkclnt.sys` moves the start.
+
+* With each packet comes a handle of the socket and of the conversation (flow). The wineserver finds them by the addresses
+  and ports; `transport.c` remembers the answers, as asking for every packet would take long. Sockets of Linux programs have
+  a handle too, but no flow.
+* A driver can attach data to a flow when it is established, and gets it back with each packet. That takes place in another
+  thread, so the first packet of a flow waits until the driver has been told about it, for 200 ms at most.
+* What a driver sends in these layers has no IP header. It gets the one of the packet that it is a copy of, or a new one, and
+  correct checksums. `FwpsConstructIpHeaderForTransportPacket0` makes a header for packets that are to be received.
+* Packets inside the machine come by twice, when they are sent and when they are received. The layers for IP only
+  show the first, as described above.
+* A driver may send a datagram of a program to another address. The answers from there belong to the program's socket, and
+  are a flow of their own.
+
+Supported are the layers for incoming, outgoing and forwarded IP packets, for transport protocols and datagrams, version 4 and
+6, and those for sockets and connections and their data (next sections). **Not supported** are the layers for ICMP errors,
+for packets that Windows throws away, for frames (`MAC`) and for virtual switches. Such callouts can be registered but aren't
+called; a message in the log says so.
 
 What it costs: with WinDivert's example that takes out and sends again every packet, the round trip of a small
 packet between two ends in the same machine took 2.7 ms instead of 0.03 ms, and TCP reached 1 to 5 MB/s. That was in a virtual machine
@@ -613,9 +631,11 @@ filters again from the start with the answers that it has so far, because the li
 * A socket that connects without a port of its own gets one before the drivers are asked, if there are any, because they recognize
   the connection's packets by it later.
 
-What is different from Windows: datagrams to changing addresses aren't redirected, only those of connected sockets. Transport
-packets that a driver makes itself can't be sent (`FwpsInjectTransportSendAsync0`). As for all filters here, only the sockets of
-the prefix's Windows programs are seen.
+* When a driver has delayed something and says that it can go on, it is asked again before that function returns
+  (`FwpsCompleteOperation0`). Drivers rely on it, Microsoft's sample `inspect` among them.
+
+What is different from Windows: datagrams to changing addresses aren't redirected, only those of connected sockets. As for all
+filters here, only the sockets of the prefix's Windows programs are seen.
 
 #### Data of connections for drivers
 

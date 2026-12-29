@@ -210,8 +210,8 @@ processor registers and PCI configuration space remains.
 
 What does not work: drivers that need interrupts or DMA, which most drivers for PCI cards
 do, and drivers that look into undocumented structures of the Windows kernel, or patch it. Drivers
-that read or change datagrams or the segments of connections, or that filter network adapters, and file systems for disks that
-bring their own metadata cache, need parts of the Windows kernel that LSW does not have yet.
+that filter network adapters, and file systems for disks that bring their own metadata cache, need
+parts of the Windows kernel that LSW does not have yet.
 
 ## Anti-cheat systems
 

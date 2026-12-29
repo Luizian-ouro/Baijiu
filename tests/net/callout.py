@@ -28,6 +28,27 @@ def echo(run, address):
 
     threading.Thread(target=serve, daemon=True).start()
 
+    # and the same with connections
+    def listen():
+        s = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((address, 7))
+        s.listen(5)
+        return s
+
+    listener = run(listen)
+
+    def connection(c):
+        while data := c.recv(70000):
+            c.sendall(data.upper())
+        c.close()
+
+    def accept():
+        while True:
+            threading.Thread(target=connection, args=(listener.accept()[0],), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+
 
 def main():
     lsw, program = sys.argv[1:3]

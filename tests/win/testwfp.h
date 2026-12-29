@@ -6,7 +6,13 @@
 #define TESTWFP_NAME L"lswtestwfp"
 
 /* the layers that it has a callout for, whose key ends with this */
-enum layer { L_IN4, L_IN6, L_OUT4, L_OUT6, LAYERS };
+enum layer {
+	L_IN4, L_IN6, L_OUT4, L_OUT6,
+	L_TRANSPORT_IN4, L_TRANSPORT_IN6, L_TRANSPORT_OUT4, L_TRANSPORT_OUT6,
+	L_DATAGRAM4, L_DATAGRAM6,
+	L_FLOW4, L_FLOW6,	/* gives flows a context for the layers above */
+	LAYERS
+};
 #define CALLOUT_KEY(layer) { 0x6c737766, 0x7465, 0x7374, { 0x63, 0x61, 0x6c, 0x6c, 0x6f, 0x75, 0x74, (layer) } }
 
 /* what the callout does with a packet, in the context of the filter */
@@ -33,6 +39,12 @@ struct record {
 	ULONG buffers, irql;
 	ULONG size;			/* from where the data starts */
 	UCHAR data[200];
+	/* transport protocols and datagrams */
+	ULONGLONG flow, flow_context, endpoint;
+	ULONG outbound, protocol, local_port, remote_port;
+	ULONG transport_header_size, scope, icmp;
+	ULONG whole;			/* size with all headers */
+	UCHAR first;			/* byte of it */
 };
 
 #define MAX_RECORDS 256
@@ -43,10 +55,12 @@ struct state {
 	ULONG injected, completed, failed;
 	LONG last_error;
 	LONG lost;
+	ULONG flows, flows_deleted;	/* contexts */
 };
 
 struct registration {
 	ULONG version, flags;
+	ULONG conditional;		/* mask of layers whose callouts want only flows with a context */
 };
 
 struct injection {

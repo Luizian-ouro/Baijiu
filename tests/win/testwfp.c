@@ -17,7 +17,10 @@
 NTSYSAPI NTSTATUS NTAPI ZwClose(HANDLE);
 
 static const GUID keys[LAYERS] = {
-	CALLOUT_KEY(L_IN4), CALLOUT_KEY(L_IN6), CALLOUT_KEY(L_OUT4), CALLOUT_KEY(L_OUT6)
+	CALLOUT_KEY(L_IN4), CALLOUT_KEY(L_IN6), CALLOUT_KEY(L_OUT4), CALLOUT_KEY(L_OUT6),
+	CALLOUT_KEY(L_TRANSPORT_IN4), CALLOUT_KEY(L_TRANSPORT_IN6),
+	CALLOUT_KEY(L_TRANSPORT_OUT4), CALLOUT_KEY(L_TRANSPORT_OUT6),
+	CALLOUT_KEY(L_DATAGRAM4), CALLOUT_KEY(L_DATAGRAM6), CALLOUT_KEY(L_FLOW4), CALLOUT_KEY(L_FLOW6)
 };
 
 /* a packet that is sent by the driver */
@@ -27,13 +30,18 @@ struct work {
 	MDL *mdl;
 	UCHAR *data;
 	ULONG inbound, interface_index, context, advanced;
-	int deep;
+	/* for a transport protocol */
+	int transport;
+	UINT64 endpoint;
+	UCHAR remote[16];
+	SCOPE_ID scope;
 };
 
 static DEVICE_OBJECT *device;
 static UNICODE_STRING device_name, link_name;
 static NDIS_HANDLE pool;
 static HANDLE injection[2];	/* IPv4 and IPv6 */
+static HANDLE transport_injection[2];
 static KSPIN_LOCK lock;
 static struct record records[MAX_RECORDS];
 static ULONG record_count;
@@ -84,7 +92,21 @@ static NTSTATUS inject(struct work *work, int v6)
 	HANDLE context = (HANDLE)(ULONG_PTR)work->context;
 
 	count(&state.injected);
-	if (work->inbound)
+	if (work->transport && work->inbound) {
+		status = FwpsInjectTransportReceiveAsync0(transport_injection[v6], context, NULL, 0, v6 ? AF_INET6 : AF_INET,
+							  DEFAULT_COMPARTMENT_ID, work->interface_index, 0, work->list,
+							  injection_done, work);
+	} else if (work->transport) {
+		FWPS_TRANSPORT_SEND_PARAMS0 params = { 0 };
+
+		params.remoteAddress = work->remote;
+		params.remoteScopeId = work->scope;
+		status = FwpsInjectTransportSendAsync0(transport_injection[v6], context, work->endpoint, 0, &params,
+						       v6 ? AF_INET6 : AF_INET, DEFAULT_COMPARTMENT_ID, work->list,
+						       injection_done, work);
+		/* it doesn't need them any longer */
+		RtlFillMemory(work->remote, sizeof(work->remote), 0xcc);
+	} else if (work->inbound)
 		status = FwpsInjectNetworkReceiveAsync0(injection[v6], context, 0, DEFAULT_COMPARTMENT_ID,
 							work->interface_index, 0, work->list, injection_done, work);
 	else
@@ -163,29 +185,287 @@ static void swap_words(UCHAR *data, ULONG size, ULONG header)
 	}
 }
 
+/* returns 0 if it isn't one of ours */
+static int get_transport_values(const FWPS_INCOMING_VALUES0 *values, struct record *record)
+{
+	const FWPS_INCOMING_VALUE0 *v = values->incomingValue;
+	const FWP_VALUE0 *local, *remote;
+
+/* the fields have the same numbers for both protocols */
+#define GET_VALUES(name) do { \
+	local = &v[FWPS_FIELD_##name##_V4_IP_LOCAL_ADDRESS].value; \
+	remote = &v[FWPS_FIELD_##name##_V4_IP_REMOTE_ADDRESS].value; \
+	record->protocol = v[FWPS_FIELD_##name##_V4_IP_PROTOCOL].value.uint8; \
+	record->local_port = v[FWPS_FIELD_##name##_V4_IP_LOCAL_PORT].value.uint16; \
+	record->remote_port = v[FWPS_FIELD_##name##_V4_IP_REMOTE_PORT].value.uint16; \
+	record->address_type = v[FWPS_FIELD_##name##_V4_IP_LOCAL_ADDRESS_TYPE].value.uint8; \
+	record->luid = *v[FWPS_FIELD_##name##_V4_IP_LOCAL_INTERFACE].value.uint64; \
+	record->interface_index = v[FWPS_FIELD_##name##_V4_INTERFACE_INDEX].value.uint32; \
+	record->flags = v[FWPS_FIELD_##name##_V4_FLAGS].value.uint32; \
+	record->interface_type = v[FWPS_FIELD_##name##_V4_INTERFACE_TYPE].value.uint32; \
+} while (0)
+
+	switch (values->layerId) {
+	case FWPS_LAYER_INBOUND_TRANSPORT_V4:
+	case FWPS_LAYER_INBOUND_TRANSPORT_V6:
+		record->layer = L_TRANSPORT_IN4 + (values->layerId == FWPS_LAYER_INBOUND_TRANSPORT_V6);
+		GET_VALUES(INBOUND_TRANSPORT);
+		break;
+	case FWPS_LAYER_OUTBOUND_TRANSPORT_V4:
+	case FWPS_LAYER_OUTBOUND_TRANSPORT_V6:
+		record->layer = L_TRANSPORT_OUT4 + (values->layerId == FWPS_LAYER_OUTBOUND_TRANSPORT_V6);
+		record->outbound = 1;
+		GET_VALUES(OUTBOUND_TRANSPORT);
+		break;
+	case FWPS_LAYER_DATAGRAM_DATA_V4:
+	case FWPS_LAYER_DATAGRAM_DATA_V6:
+		record->layer = L_DATAGRAM4 + (values->layerId == FWPS_LAYER_DATAGRAM_DATA_V6);
+		record->outbound = v[FWPS_FIELD_DATAGRAM_DATA_V4_DIRECTION].value.uint32 == FWP_DIRECTION_OUTBOUND;
+		GET_VALUES(DATAGRAM_DATA);
+		break;
+	default:
+		return 0;
+	}
+#undef GET_VALUES
+	if (record->layer & 1) {
+		memcpy(record->local6, local->byteArray16, 16);
+		memcpy(record->remote6, remote->byteArray16, 16);
+	} else {
+		record->local = local->uint32;
+		record->remote = remote->uint32;
+	}
+	return 1;
+}
+
+/* what the transport layers and the one for datagrams do instead of the packet */
+static struct work *replace_transport(const FWPS_INCOMING_METADATA_VALUES0 *meta, NET_BUFFER_LIST *list,
+				      const struct record *record, ULONG action)
+{
+	NET_BUFFER *buffer = NET_BUFFER_LIST_FIRST_NB(list);
+	/* an incoming packet starts with the data here, and one that is sent with the header of the protocol */
+	ULONG retreat = record->outbound ? 0 : meta->transportHeaderSize, size;
+	UCHAR local[16], remote[16], *data;
+	int v6 = record->layer & 1;
+	struct work *work;
+	NTSTATUS status;
+
+	if (v6) {
+		memcpy(local, record->local6, 16);
+		memcpy(remote, record->remote6, 16);
+	} else {
+		*(ULONG *)local = __builtin_bswap32(record->local);
+		*(ULONG *)remote = __builtin_bswap32(record->remote);
+	}
+	if (!record->outbound && action != A_CHANGE)
+		retreat += meta->ipHeaderSize;
+	if (retreat && NdisRetreatNetBufferDataStart(buffer, retreat, 0, NULL))
+		return NULL;
+	if (action == A_CHANGE) {
+		/* without a header for IP, which the driver makes if it receives the packet */
+		size = NET_BUFFER_DATA_LENGTH(buffer);
+		if ((work = create_work(size))) {
+			data = NdisGetDataBuffer(buffer, size, work->data, 1, 0);
+			if (data && data != work->data)
+				memcpy(work->data, data, size);
+			swap_words(work->data, size, 0);
+			if (size >= 8)
+				work->data[6] = work->data[7] = 0;	/* the checksum */
+		}
+		if (retreat)
+			NdisAdvanceNetBufferDataStart(buffer, retreat, FALSE, NULL);
+	} else if ((work = create_work(0))) {
+		if (action == A_CLONE)
+			status = FwpsAllocateCloneNetBufferList0(list, NULL, NULL, 0, &work->list);
+		else
+			status = FwpsAllocateDeepCloneNetBufferList0(list, NULL, NULL, &work->list);
+		if (status) {
+			InterlockedExchange(&state.last_error, status);
+			ExFreePoolWithTag(work, TAG);
+			work = NULL;
+			if (retreat)
+				NdisAdvanceNetBufferDataStart(buffer, retreat, FALSE, NULL);
+		} else {
+			FwpsReferenceNetBufferList0(list, FALSE);
+			work->original = list;
+			work->advanced = retreat;
+		}
+	}
+	if (!work)
+		return NULL;
+	work->transport = 1;
+	work->inbound = !record->outbound;
+	work->interface_index = record->interface_index;
+	work->context = v6 << 16 | (0x100 + action);
+	work->endpoint = meta->transportEndpointHandle;
+	memcpy(work->remote, remote, sizeof(remote));
+	work->scope = meta->remoteScopeId;
+	if (work->inbound && action != A_DEEP_CLONE) {
+		status = FwpsConstructIpHeaderForTransportPacket0(work->list, action == A_CHANGE ? 0 : meta->ipHeaderSize,
+								  v6 ? AF_INET6 : AF_INET, remote, local,
+								  (IPPROTO)record->protocol, meta->transportEndpointHandle,
+								  NULL, 0, 0, NULL, record->interface_index, 0);
+		if (status) {
+			InterlockedExchange(&state.last_error, status);
+			free_work(work);
+			return NULL;
+		}
+	}
+	return work;
+}
+
+static void add_record(const struct record *record)
+{
+	KIRQL irql;
+
+	KeAcquireSpinLock(&lock, &irql);
+	if (record_count < MAX_RECORDS)
+		records[record_count++] = *record;
+	else
+		state.lost++;
+	KeReleaseSpinLock(&lock, irql);
+}
+
+static void queue_work(struct work *work)
+{
+	KIRQL irql;
+
+	KeAcquireSpinLock(&lock, &irql);
+	InsertTailList(&queue, &work->entry);
+	KeReleaseSpinLock(&lock, irql);
+	KeSetEvent(&queue_event, 0, FALSE);
+}
+
+/* the layers for transport protocols and datagrams */
+static void classify_transport(const FWPS_INCOMING_VALUES0 *values, const FWPS_INCOMING_METADATA_VALUES0 *meta,
+			       NET_BUFFER_LIST *list, const FWPS_FILTER0 *filter, UINT64 flow, FWPS_CLASSIFY_OUT0 *out)
+{
+	NET_BUFFER *buffer = NET_BUFFER_LIST_FIRST_NB(list);
+	ULONG action = filter->context, retreat, size;
+	struct record buffered, *record = &buffered;
+	HANDLE context = NULL;
+	struct work *work;
+	UCHAR *data;
+	int v6;
+
+	RtlZeroMemory(record, sizeof(*record));
+	if (!get_transport_values(values, record))
+		return;
+	v6 = record->layer & 1;
+	record->filter = filter->filterId;
+	record->action = action;
+	record->metadata = meta->currentMetadataValues;
+	record->header_size = meta->ipHeaderSize;
+	record->transport_header_size = meta->transportHeaderSize;
+	record->compartment = meta->compartmentId;
+	record->endpoint = meta->transportEndpointHandle;
+	record->flow = meta->flowHandle;
+	record->flow_context = flow;
+	record->scope = meta->remoteScopeId.Value;
+	record->icmp = meta->icmpIdAndSequence;
+	record->type_before = out->actionType;
+	record->rights_before = out->rights;
+	record->state = FwpsQueryPacketInjectionState0(transport_injection[v6], list, &context);
+	record->context = (ULONG)(ULONG_PTR)context;
+	record->irql = KeGetCurrentIrql();
+	for (; buffer; buffer = NET_BUFFER_NEXT_NB(buffer))
+		record->buffers++;
+	buffer = NET_BUFFER_LIST_FIRST_NB(list);
+	record->size = NET_BUFFER_DATA_LENGTH(buffer);
+	size = record->size < sizeof(record->data) ? record->size : sizeof(record->data);
+	data = NdisGetDataBuffer(buffer, size, record->data, 1, 0);
+	if (data && data != record->data)
+		memcpy(record->data, data, size);
+	if (!record->outbound) {
+		/* the headers are still there */
+		retreat = meta->ipHeaderSize + meta->transportHeaderSize;
+		if (!NdisRetreatNetBufferDataStart(buffer, retreat, 0, NULL)) {
+			record->whole = NET_BUFFER_DATA_LENGTH(buffer);
+			if ((data = NdisGetDataBuffer(buffer, 1, &record->first, 1, 0)))
+				record->first = *data;
+			NdisAdvanceNetBufferDataStart(buffer, retreat, FALSE, NULL);
+		}
+	}
+	add_record(record);
+
+	if (filter->action.type == FWP_ACTION_CALLOUT_INSPECTION || !(out->rights & FWPS_RIGHT_ACTION_WRITE))
+		return;
+	if (action >= A_CHANGE && (record->state == FWPS_PACKET_INJECTED_BY_SELF ||
+				   record->state == FWPS_PACKET_PREVIOUSLY_INJECTED_BY_SELF))
+		action = A_PERMIT;
+	if (action < A_CHANGE) {
+		out->actionType = action == A_BLOCK ? FWP_ACTION_BLOCK : action == A_PERMIT ? FWP_ACTION_PERMIT :
+				  FWP_ACTION_CONTINUE;
+		return;
+	}
+	if (!(work = replace_transport(meta, list, record, action))) {
+		count(&state.failed);
+		return;
+	}
+	out->actionType = FWP_ACTION_BLOCK;
+	out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+	out->flags |= FWPS_CLASSIFY_OUT_FLAG_ABSORB;
+	if (action == A_CHANGE)
+		inject(work, v6);
+	else
+		queue_work(work);
+}
+
+/* a new flow gets a context for the layers that see its packets */
+static void classify_flow(const FWPS_INCOMING_METADATA_VALUES0 *meta, int v6, FWPS_CLASSIFY_OUT0 *out)
+{
+	static const struct {
+		UINT16 id[2];
+		ULONG layer;
+	} layers[] = {
+		{ { FWPS_LAYER_DATAGRAM_DATA_V4, FWPS_LAYER_DATAGRAM_DATA_V6 }, L_DATAGRAM4 },
+		{ { FWPS_LAYER_OUTBOUND_TRANSPORT_V4, FWPS_LAYER_OUTBOUND_TRANSPORT_V6 }, L_TRANSPORT_OUT4 },
+	};
+	NTSTATUS status;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		status = FwpsFlowAssociateContext0(meta->flowHandle, layers[i].id[v6], state.ids[layers[i].layer + v6],
+						   0xf100 + InterlockedIncrement((LONG *)&state.flows));
+		if (status) {
+			InterlockedExchange(&state.last_error, status);
+			count(&state.failed);
+		}
+	}
+	if (out->rights & FWPS_RIGHT_ACTION_WRITE)
+		out->actionType = FWP_ACTION_CONTINUE;
+}
+
+static void NTAPI flow_deleted(UINT16 layer, UINT32 callout, UINT64 context)
+{
+	if (context > 0xf100)
+		count(&state.flows_deleted);
+}
+
 static void NTAPI classify(const FWPS_INCOMING_VALUES0 *values, const FWPS_INCOMING_METADATA_VALUES0 *meta,
 			   void *layer_data, const FWPS_FILTER0 *filter, UINT64 flow, FWPS_CLASSIFY_OUT0 *out)
 {
 	const FWPS_INCOMING_VALUE0 *v = values->incomingValue;
 	NET_BUFFER_LIST *list = layer_data;
-	NET_BUFFER *buffer = NET_BUFFER_LIST_FIRST_NB(list);
+	NET_BUFFER *buffer;
 	ULONG action = filter->context, retreat = 0, size;
 	struct record buffered, *record = &buffered;
 	HANDLE context = NULL;
 	struct work *work;
 	UCHAR *data;
-	KIRQL irql;
 	ULONG layer, i;
 	int v6;
 
 	switch (values->layerId) {
+	case FWPS_LAYER_ALE_FLOW_ESTABLISHED_V4: classify_flow(meta, 0, out); return;
+	case FWPS_LAYER_ALE_FLOW_ESTABLISHED_V6: classify_flow(meta, 1, out); return;
 	case FWPS_LAYER_INBOUND_IPPACKET_V4: layer = L_IN4; break;
 	case FWPS_LAYER_INBOUND_IPPACKET_V6: layer = L_IN6; break;
 	case FWPS_LAYER_OUTBOUND_IPPACKET_V4: layer = L_OUT4; break;
 	case FWPS_LAYER_OUTBOUND_IPPACKET_V6: layer = L_OUT6; break;
-	default: return;
+	default: classify_transport(values, meta, list, filter, flow, out); return;
 	}
 	v6 = layer & 1;
+	buffer = NET_BUFFER_LIST_FIRST_NB(list);
 
 	RtlZeroMemory(record, sizeof(*record));
 	record->filter = filter->filterId;
@@ -199,6 +479,7 @@ static void NTAPI classify(const FWPS_INCOMING_VALUES0 *values, const FWPS_INCOM
 	record->state = FwpsQueryPacketInjectionState0(injection[v6], list, &context);
 	record->context = (ULONG)(ULONG_PTR)context;
 	record->irql = KeGetCurrentIrql();
+	record->outbound = layer >= L_OUT4;
 	if (layer < L_OUT4) {
 		if (v6) {
 			memcpy(record->local6, v[FWPS_FIELD_INBOUND_IPPACKET_V6_IP_LOCAL_ADDRESS].value.byteArray16, 16);
@@ -234,12 +515,7 @@ static void NTAPI classify(const FWPS_INCOMING_VALUES0 *values, const FWPS_INCOM
 	data = NdisGetDataBuffer(buffer, i, record->data, 1, 0);
 	if (data && data != record->data)
 		memcpy(record->data, data, i);
-	KeAcquireSpinLock(&lock, &irql);
-	if (record_count < MAX_RECORDS)
-		records[record_count++] = *record;
-	else
-		state.lost++;
-	KeReleaseSpinLock(&lock, irql);
+	add_record(record);
 
 	if (filter->action.type == FWP_ACTION_CALLOUT_INSPECTION || !(out->rights & FWPS_RIGHT_ACTION_WRITE)) {
 		/* a veto is still possible */
@@ -314,14 +590,10 @@ static void NTAPI classify(const FWPS_INCOMING_VALUES0 *values, const FWPS_INCOM
 	out->actionType = FWP_ACTION_BLOCK;
 	out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
 	out->flags |= FWPS_CLASSIFY_OUT_FLAG_ABSORB;
-	if (action == A_CHANGE) {
+	if (action == A_CHANGE)
 		inject(work, v6);
-	} else {
-		KeAcquireSpinLock(&lock, &irql);
-		InsertTailList(&queue, &work->entry);
-		KeReleaseSpinLock(&lock, irql);
-		KeSetEvent(&queue_event, 0, FALSE);
-	}
+	else
+		queue_work(work);
 }
 
 static void NTAPI classify1(const FWPS_INCOMING_VALUES0 *values, const FWPS_INCOMING_METADATA_VALUES0 *meta,
@@ -374,7 +646,7 @@ static NTSTATUS unregister_callouts(ULONG mask)
 	return ret;
 }
 
-static NTSTATUS register_callouts(ULONG version, ULONG flags)
+static NTSTATUS register_callouts(ULONG version, ULONG all_flags, ULONG conditional)
 {
 	NTSTATUS status = STATUS_SUCCESS;
 	int i;
@@ -384,10 +656,11 @@ static NTSTATUS register_callouts(ULONG version, ULONG flags)
 	RtlZeroMemory(&state, sizeof(state));
 	registered = TRUE;
 	for (i = 0; i < LAYERS && !status; i++) {
-		FWPS_CALLOUT0 callout0 = { keys[i], flags, classify, notify, NULL };
-		FWPS_CALLOUT1 callout1 = { keys[i], flags, classify1, notify1, NULL };
+		ULONG flags = all_flags | (conditional & 1 << i ? FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW : 0);
+		FWPS_CALLOUT0 callout0 = { keys[i], flags, classify, notify, flow_deleted };
+		FWPS_CALLOUT1 callout1 = { keys[i], flags, classify1, notify1, flow_deleted };
 		FWPS_CALLOUT2 callout2 = { keys[i], flags, (FWPS_CALLOUT_CLASSIFY_FN2)classify1,
-					   (FWPS_CALLOUT_NOTIFY_FN2)notify1, NULL };
+					   (FWPS_CALLOUT_NOTIFY_FN2)notify1, flow_deleted };
 
 		if (version == 0)
 			status = FwpsCalloutRegister0(device, &callout0, (UINT32 *)&state.ids[i]);
@@ -590,7 +863,7 @@ static NTSTATUS NTAPI ioctl(DEVICE_OBJECT *dev, IRP *irp)
 		struct registration *r = buffer;
 
 		if (in >= sizeof(*r))
-			status = register_callouts(r->version, r->flags);
+			status = register_callouts(r->version, r->flags, r->conditional);
 		break;
 	}
 	case IOCTL_UNREGISTER:
@@ -647,6 +920,8 @@ static void NTAPI unload(DRIVER_OBJECT *driver)
 	stop = TRUE;
 	KeSetEvent(&queue_event, 0, FALSE);
 	KeWaitForSingleObject(&thread_done, Executive, KernelMode, FALSE, NULL);
+	FwpsInjectionHandleDestroy0(transport_injection[0]);
+	FwpsInjectionHandleDestroy0(transport_injection[1]);
 	FwpsInjectionHandleDestroy0(injection[0]);
 	FwpsInjectionHandleDestroy0(injection[1]);
 	NdisFreeNetBufferListPool(pool);
@@ -685,6 +960,10 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 		goto failed_handle;
 	if ((status = FwpsInjectionHandleCreate0(AF_INET6, FWPS_INJECTION_TYPE_NETWORK, &injection[1])))
 		goto failed_handle2;
+	if ((status = FwpsInjectionHandleCreate0(AF_INET, FWPS_INJECTION_TYPE_TRANSPORT, &transport_injection[0])))
+		goto failed_handle3;
+	if ((status = FwpsInjectionHandleCreate0(AF_INET6, FWPS_INJECTION_TYPE_TRANSPORT, &transport_injection[1])))
+		goto failed_handle4;
 	if ((status = PsCreateSystemThread(&handle, THREAD_ALL_ACCESS, NULL, NULL, NULL, thread, NULL)))
 		goto failed_thread;
 	ZwClose(handle);
@@ -696,6 +975,10 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 	return STATUS_SUCCESS;
 
 failed_thread:
+	FwpsInjectionHandleDestroy0(transport_injection[1]);
+failed_handle4:
+	FwpsInjectionHandleDestroy0(transport_injection[0]);
+failed_handle3:
 	FwpsInjectionHandleDestroy0(injection[1]);
 failed_handle2:
 	FwpsInjectionHandleDestroy0(injection[0]);
