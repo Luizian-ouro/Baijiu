@@ -539,6 +539,17 @@ Filter drivers ("light-weight filters") are between an adapter and all that uses
 * The registry says where in the stack a driver wants to be (`FilterClass`). Without that, a new one is above the others.
 * Linux cuts large frames up and completes the checksums before a driver sees them, because the TAP interface can't do that.
 
+Drivers of both kinds are parts of the network configuration, which `netcfgx.dll` keeps in the registry where Windows has it.
+Setup programs use its COM objects (`INetCfg`), and so does `netcfg.exe`:
+
+* A component (an adapter, protocol, service, filter or client) says in its INF file what it offers to those above it, and what it needs
+  below (`UpperRange`, `LowerRange`). From that follow the binding paths, from the top down to an adapter.
+* A path can be disabled. This is written to the key `Linkage\Disabled` of the driver's service. `ndis.sys` watches
+  the configuration, and binds or unbinds the driver while it runs.
+* A component can bring a DLL whose object hears about its installation, its removal and each new path, and
+  can disable paths.
+* The interfaces of Linux are in there as adapters that nobody can remove, and Linux's IP as TCP/IP, with the names that programs look for.
+
 If the driver of WinPcap or Win10Pcap is installed, programs use the `wpcap.dll` that came with it. Otherwise they get Wine's,
 which uses the libpcap of Linux and needs the rights to capture itself.
 
@@ -719,7 +730,7 @@ where Linux and the driver allow it.
 `netio.sys` has the functions of `iphlpapi.dll` for drivers, too: interfaces, addresses, routes, and notifications
 about them. `WskSendEx` and `WskReceiveEx`, and the registrar that connects drivers with other network modules (NMR), are missing.
 
-What is missing: filter and intermediate drivers, miniports for NDIS 5, addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
+What is missing: intermediate drivers, filter drivers and miniports for NDIS 5, addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
 network cards need interrupts and DMA, so their drivers don't work at all.
 
 ### Serial ports (`msports.dll`)

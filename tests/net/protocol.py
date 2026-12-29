@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Test drivers that bind to network adapters, with tests/win/protocol.c, or filter their frames, with netfilter.c.
+"""Test drivers that bind to network adapters, with tests/win/protocol.c, or filter their frames, with netfilter.c,
+and the configuration that says which ones there are, with netconfig.c.
 
-    tests/net/protocol.py lsw protocol64.exe|netfilter64.exe [driver bits [test]]
+    tests/net/protocol.py lsw protocol64.exe|netfilter64.exe|netconfig64.exe [driver bits [test]]
 
 This makes a network with two ends that is separate from the one of the system, and runs the program
 at one end.  The program says what should happen at the other one through a connection to port 99:

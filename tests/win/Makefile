@@ -65,6 +65,11 @@ ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/filter.c),$(wildcard $(WINEOBJ)
 CONSOLE += netfilter
 TARGETS += $(foreach a,32 64,$(O)/netfilter$(a).exe $(O)/testlwf$(a).sys)
 endif
+# and how both of them get installed
+ifneq ($(and $(wildcard $(WINESRC)/dlls/netcfgx/bindings.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += netconfig
+TARGETS += $(foreach a,32 64,$(O)/netconfig$(a).exe $(O)/testnotify$(a).dll)
+endif
 
 # the same with sockets
 ifneq ($(and $(wildcard $(WINESRC)/dlls/netio.sys/unixlib.h),$(wildcard $(WINEOBJ)/Makefile)),)
@@ -126,6 +131,7 @@ firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32 -lws2_32
 wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 protocol_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 netfilter_LIBS = -lws2_32 -ladvapi32 -liphlpapi
+netconfig_LIBS = -lws2_32 -ladvapi32 -liphlpapi -lsetupapi -lole32
 wsk_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 callout_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 connections_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -luser32
@@ -149,6 +155,9 @@ $(O)/win7%.exe: win7.c wintest.h | $(O)
 
 $(O)/testdll%.dll: testdll.c | $(O)
 	$(CC$*) $(CFLAGS) -shared -s -o $@ $< -Wl,--kill-at
+
+$(O)/testnotify%.dll: testnotify.c testnotify.h | $(O)
+	$(CC$*) $(CFLAGS) -shared -s -o $@ $< -Wl,--kill-at -lole32 -luuid
 
 # a kernel driver: no C runtime, imports from ntoskrnl.exe
 DRVFLAGS = -Wno-multichar -D_WIN32_WINNT=0x0601 -DNTDDI_VERSION=0x06010000 \
@@ -231,6 +240,7 @@ $(O)/testwfp64.sys $(O)/testale64.sys $(O)/teststm64.sys: $(O)/%64.sys: %.c $(WF
 
 $(O)/protocol32.exe $(O)/protocol64.exe: testprot.h farend.h
 $(O)/netfilter32.exe $(O)/netfilter64.exe: testlwf.h testprot.h farend.h
+$(O)/netconfig32.exe $(O)/netconfig64.exe: testlwf.h testprot.h testnotify.h farend.h
 $(O)/testprot32.sys $(O)/testprot64.sys: testprot.h
 $(O)/testlwf32.sys $(O)/testlwf64.sys: testlwf.h
 NDISDRV_DEPS = wfpcompat/types.h $(O)/include/ndis.h $(O)/include/ntddndis.h

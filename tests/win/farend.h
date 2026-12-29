@@ -48,7 +48,7 @@ static void parse_bytes(const char *hex, UCHAR *data, int count)
 	}
 }
 
-static const char *format_mac(const UCHAR *mac)
+static inline const char *format_mac(const UCHAR *mac)
 {
 	static char buffer[4][20];
 	static int next;
@@ -71,7 +71,7 @@ static void connect_control(void)
 }
 
 /* what protocol.py sends */
-static BOOL check_pattern(const UCHAR *data, ULONG size)
+static inline BOOL check_pattern(const UCHAR *data, ULONG size)
 {
 	ULONG i;
 
@@ -81,7 +81,7 @@ static BOOL check_pattern(const UCHAR *data, ULONG size)
 	return TRUE;
 }
 
-static USHORT checksum(const UCHAR *data, ULONG size, ULONG sum)
+static inline USHORT checksum(const UCHAR *data, ULONG size, ULONG sum)
 {
 	ULONG i;
 

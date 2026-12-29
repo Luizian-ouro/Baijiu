@@ -500,12 +500,24 @@ static void remove_service(void)
 
 static void test_remove(void)
 {
-	char name[MAX_PATH];
+	char name[MAX_PATH], path[200] = "System\\CurrentControlSet\\Control\\Class\\";
 	BOOL reboot = 2;
+	HKEY key, sub;
 	int i, n;
+
+	/* its driver's key goes with everything that is in there */
+	CHECK(SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_DRIVER, NULL, (BYTE *)path + strlen(path), 100, NULL));
+	key = SetupDiOpenDevRegKey(set, &device, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_ALL_ACCESS);
+	CHECK(key != INVALID_HANDLE_VALUE);
+	CHECK(!RegCreateKeyExA(key, "one\\two", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, NULL));
+	RegCloseKey(sub);
+	RegCloseKey(key);
+	CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key), "%s", path);
+	RegCloseKey(key);
 
 	CHECK(pDiUninstallDevice(NULL, set, &device, 0, &reboot));
 	CHECK(!reboot);
+	CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key) == ERROR_FILE_NOT_FOUND, "%s", path);
 	CHECK((n = wait_for(&bus_interface, paths, 4, 0)) == 0, "%d", n);
 	SetupDiDestroyDeviceInfoList(set);
 

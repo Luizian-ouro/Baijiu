@@ -1,0 +1,3315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lsw <lsw@localhost>
+Date: Tue, 29 Dec 2026 03:44:55 +0000
+Subject: [PATCH] netcfgx: Implement the network configuration.
+
+INetCfg now knows the adapters, protocols, services and clients that there are,
+installs and removes them with their INF files, and computes what is bound to
+what: paths, their order, which ones are disabled.  Changes are only made with
+the write lock, and get written by Apply().  Objects of the components are told
+about all of it, and can refuse a binding.
+
+NDIS filter drivers and protocol drivers can be installed this way now, which is
+what the setup programs of packet capture, VPN and virtual machine software do.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/netcfgx/Makefile.in      |   8 +-
+ dlls/netcfgx/bindings.c       | 867 ++++++++++++++++++++++++++++++++++
+ dlls/netcfgx/component.c      | 494 +++++++++++++++++++
+ dlls/netcfgx/installer.c      |  11 +-
+ dlls/netcfgx/main.c           |   1 +
+ dlls/netcfgx/netcfg.c         | 629 ++++++++++++++++++++----
+ dlls/netcfgx/netcfg_private.h | 121 ++++-
+ dlls/netcfgx/setup.c          | 768 ++++++++++++++++++++++++++++++
+ dlls/netcfgx/tests/netcfgx.c  |  97 +++-
+ loader/wine.inf.in            |  33 ++
+ 10 files changed, 2911 insertions(+), 118 deletions(-)
+ create mode 100644 dlls/netcfgx/bindings.c
+ create mode 100644 dlls/netcfgx/component.c
+ create mode 100644 dlls/netcfgx/setup.c
+
+diff --git a/dlls/netcfgx/Makefile.in b/dlls/netcfgx/Makefile.in
+index 6d8f2a7d..a8355940 100644
+--- a/dlls/netcfgx/Makefile.in
++++ b/dlls/netcfgx/Makefile.in
+@@ -1,10 +1,14 @@
+ MODULE    = netcfgx.dll
+-IMPORTS   = uuid setupapi ole32 advapi32
++IMPORTS   = uuid setupapi cfgmgr32 ole32 advapi32
++DELAYIMPORTS = comctl32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+ SOURCES = \
++	bindings.c \
++	component.c \
+ 	installer.c \
+ 	main.c \
+ 	netcfg.c \
+-	netcfgx_classes.idl
++	netcfgx_classes.idl \
++	setup.c
+diff --git a/dlls/netcfgx/bindings.c b/dlls/netcfgx/bindings.c
+new file mode 100644
+index 00000000..b3d5a4ca
+--- /dev/null
++++ b/dlls/netcfgx/bindings.c
+@@ -0,0 +1,867 @@
++/*
++ * Bindings between the components of the network configuration
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include "netcfg_private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(netcfgx);
++
++/* Each component has a list of interfaces that others can use, and another one with those that it uses.  Where they
++ * have one in common, the component is above the other one.  A binding path leads from a component to an adapter, so
++ * it says over which protocols and adapters that component can reach the network. */
++
++/* ---- one step of a path ---- */
++
++struct binding_interface
++{
++    INetCfgBindingInterface INetCfgBindingInterface_iface;
++    LONG ref;
++    struct component *upper, *lower;
++    WCHAR *name;
++};
++
++static struct binding_interface *impl_from_INetCfgBindingInterface( INetCfgBindingInterface *iface )
++{
++    return CONTAINING_RECORD( iface, struct binding_interface, INetCfgBindingInterface_iface );
++}
++
++static HRESULT WINAPI interface_QueryInterface( INetCfgBindingInterface *iface, REFIID riid, void **ret )
++{
++    if (IsEqualGUID( riid, &IID_IUnknown ) || IsEqualGUID( riid, &IID_INetCfgBindingInterface ))
++    {
++        *ret = iface;
++        INetCfgBindingInterface_AddRef( iface );
++        return S_OK;
++    }
++    WARN( "interface %s not implemented\n", debugstr_guid( riid ) );
++    *ret = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI interface_AddRef( INetCfgBindingInterface *iface )
++{
++    return InterlockedIncrement( &impl_from_INetCfgBindingInterface( iface )->ref );
++}
++
++static ULONG WINAPI interface_Release( INetCfgBindingInterface *iface )
++{
++    struct binding_interface *step = impl_from_INetCfgBindingInterface( iface );
++    ULONG ref = InterlockedDecrement( &step->ref );
++
++    if (ref) return ref;
++    INetCfgComponent_Release( &step->upper->INetCfgComponent_iface );
++    INetCfgComponent_Release( &step->lower->INetCfgComponent_iface );
++    free( step->name );
++    free( step );
++    return 0;
++}
++
++static HRESULT return_component( struct component *component, INetCfgComponent **ret )
++{
++    if (!ret) return E_POINTER;
++    *ret = &component->INetCfgComponent_iface;
++    INetCfgComponent_AddRef( *ret );
++    return S_OK;
++}
++
++static HRESULT WINAPI interface_GetName( INetCfgBindingInterface *iface, WCHAR **name )
++{
++    TRACE( "%p, %p\n", iface, name );
++    return copy_string( impl_from_INetCfgBindingInterface( iface )->name, name );
++}
++
++static HRESULT WINAPI interface_GetUpperComponent( INetCfgBindingInterface *iface, INetCfgComponent **component )
++{
++    TRACE( "%p, %p\n", iface, component );
++    return return_component( impl_from_INetCfgBindingInterface( iface )->upper, component );
++}
++
++static HRESULT WINAPI interface_GetLowerComponent( INetCfgBindingInterface *iface, INetCfgComponent **component )
++{
++    TRACE( "%p, %p\n", iface, component );
++    return return_component( impl_from_INetCfgBindingInterface( iface )->lower, component );
++}
++
++static const INetCfgBindingInterfaceVtbl interface_vtbl =
++{
++    interface_QueryInterface,
++    interface_AddRef,
++    interface_Release,
++    interface_GetName,
++    interface_GetUpperComponent,
++    interface_GetLowerComponent,
++};
++
++static IUnknown *create_interface( struct component *upper, struct component *lower )
++{
++    struct binding_interface *step;
++
++    if (!(step = calloc( 1, sizeof(*step) ))) return NULL;
++    step->INetCfgBindingInterface_iface.lpVtbl = &interface_vtbl;
++    step->ref = 1;
++    step->upper = upper;
++    step->lower = lower;
++    step->name = find_interface( upper, lower );
++    INetCfgComponent_AddRef( &upper->INetCfgComponent_iface );
++    INetCfgComponent_AddRef( &lower->INetCfgComponent_iface );
++    return (IUnknown *)&step->INetCfgBindingInterface_iface;
++}
++
++/* ---- names ---- */
++
++static const WCHAR *next_name( const WCHAR **list, unsigned int *len )
++{
++    const WCHAR *start = *list, *end;
++
++    if (!start) return NULL;
++    start += wcsspn( start, L" \t," );
++    if (!*start) return NULL;
++    end = start + wcscspn( start, L"," );
++    *list = end;
++    while (end[-1] == ' ' || end[-1] == '\t') end--;
++    *len = end - start;
++    return start;
++}
++
++static BOOL has_name( const WCHAR *list, const WCHAR *name, unsigned int len )
++{
++    unsigned int other_len;
++    const WCHAR *other;
++
++    while ((other = next_name( &list, &other_len )))
++        if (len == other_len && !wcsnicmp( name, other, len )) return TRUE;
++    return FALSE;
++}
++
++/* the first one that is in both lists */
++WCHAR *find_interface( const struct component *upper, const struct component *lower )
++{
++    const WCHAR *uses = upper->lower, *has = lower->upper, *name;
++    unsigned int len;
++    WCHAR *ret;
++
++    if (upper->characteristics & NCF_LW_FILTER)
++    {
++        if (lower->class != CLASS_ADAPTER) return NULL;
++        uses = upper->media;
++        has = lower->lower;
++    }
++    while ((name = next_name( &uses, &len )))
++    {
++        if ((len == 7 && (!wcsnicmp( name, L"nolower", len ) || !wcsnicmp( name, L"noupper", len ))) ||
++            !has_name( has, name, len ))
++            continue;
++        if ((ret = calloc( len + 1, sizeof(WCHAR) ))) memcpy( ret, name, len * sizeof(WCHAR) );
++        return ret;
++    }
++    return NULL;
++}
++
++/* Drivers get these: \Device\Tcpip_{GUID} is what the protocol Tcpip makes of the adapter {GUID}. */
++static WCHAR *get_device_name( const struct path *path, unsigned int first )
++{
++    unsigned int i, len = ARRAY_SIZE( L"\\Device\\" );
++    WCHAR *ret;
++
++    for (i = first; i < path->count; i++)
++    {
++        if (path->components[i]->class == CLASS_ADAPTER) len += ARRAY_SIZE( path->components[i]->guid );
++        else if (path->components[i]->service) len += wcslen( path->components[i]->service ) + 1;
++    }
++    if (!(ret = calloc( len, sizeof(WCHAR) ))) return NULL;
++    wcscpy( ret, L"\\Device\\" );
++    for (i = first; i < path->count; i++)
++    {
++        if (path->components[i]->class == CLASS_ADAPTER) wcscat( ret, path->components[i]->guid );
++        else if (path->components[i]->service)
++        {
++            wcscat( ret, path->components[i]->service );
++            wcscat( ret, L"_" );
++        }
++    }
++    return ret;
++}
++
++/* "Tcpip" "{GUID}" */
++static WCHAR *get_route( const struct path *path )
++{
++    unsigned int i, len = 1;
++    const WCHAR *name;
++    WCHAR *ret;
++
++    for (i = 1; i < path->count; i++)
++        len += (path->components[i]->service ? wcslen( path->components[i]->service ) : 0) + 39 + 3;
++    if (!(ret = calloc( len, sizeof(WCHAR) ))) return NULL;
++    for (i = 1; i < path->count; i++)
++    {
++        name = path->components[i]->class == CLASS_ADAPTER ? path->components[i]->guid : path->components[i]->service;
++        if (!name) continue;
++        if (*ret) wcscat( ret, L" " );
++        wcscat( ret, L"\"" );
++        wcscat( ret, name );
++        wcscat( ret, L"\"" );
++    }
++    return ret;
++}
++
++struct multi_sz
++{
++    WCHAR *data;
++    SIZE_T len;
++};
++
++static void add_string( struct multi_sz *multi, const WCHAR *str )
++{
++    SIZE_T len = str ? wcslen( str ) + 1 : 0;
++    WCHAR *data;
++
++    if (len < 2 || !(data = realloc( multi->data, (multi->len + len + 1) * sizeof(WCHAR) ))) return;
++    memcpy( data + multi->len, str, len * sizeof(WCHAR) );
++    multi->data = data;
++    multi->len += len;
++    data[multi->len] = 0;
++}
++
++static void write_strings( HKEY key, const WCHAR *name, struct multi_sz *multi )
++{
++    if (multi->data) RegSetValueExW( key, name, 0, REG_MULTI_SZ, (BYTE *)multi->data, (multi->len + 1) * sizeof(WCHAR) );
++    else RegSetValueExW( key, name, 0, REG_MULTI_SZ, (const BYTE *)L"\0", 2 * sizeof(WCHAR) );
++    free( multi->data );
++    multi->data = NULL;
++    multi->len = 0;
++}
++
++/* ---- INetCfgBindingPath ---- */
++
++static struct path *impl_from_INetCfgBindingPath( INetCfgBindingPath *iface )
++{
++    return CONTAINING_RECORD( iface, struct path, INetCfgBindingPath_iface );
++}
++
++/* Returns FALSE if somebody would rather not have it. */
++static BOOL query_path( struct path *path, DWORD change )
++{
++    struct component *component = path->components[0];
++    BOOL ret = TRUE;
++
++    if (component->notify_binding &&
++        INetCfgComponentNotifyBinding_QueryBindingPath( component->notify_binding, change,
++                                                        &path->INetCfgBindingPath_iface ) == NETCFG_S_DISABLE_QUERY)
++        ret = FALSE;
++    LIST_FOR_EACH_ENTRY( component, &path->config->components, struct component, entry )
++    {
++        if (!component->notify_global || !(component->notifications & NCN_BINDING_PATH)) continue;
++        if (INetCfgComponentNotifyGlobal_SysQueryBindingPath( component->notify_global, change,
++                &path->INetCfgBindingPath_iface ) == NETCFG_S_DISABLE_QUERY)
++            ret = FALSE;
++    }
++    return ret;
++}
++
++static void notify_path( struct path *path, DWORD change )
++{
++    struct component *component = path->components[0];
++
++    if (component->notify_binding)
++        INetCfgComponentNotifyBinding_NotifyBindingPath( component->notify_binding, change,
++                                                         &path->INetCfgBindingPath_iface );
++    LIST_FOR_EACH_ENTRY( component, &path->config->components, struct component, entry )
++    {
++        if (!component->notify_global || !(component->notifications & NCN_BINDING_PATH)) continue;
++        INetCfgComponentNotifyGlobal_SysNotifyBindingPath( component->notify_global, change,
++                                                           &path->INetCfgBindingPath_iface );
++    }
++}
++
++static void enable_path( struct path *path, BOOL enable )
++{
++    DWORD change = enable ? NCN_ENABLE : NCN_DISABLE;
++
++    if (path->enabled == enable) return;
++    load_notify_objects( path->config );
++    if (!query_path( path, change ) && enable) return;
++    path->enabled = enable;
++    notify_path( path, change );
++}
++
++static HRESULT WINAPI path_QueryInterface( INetCfgBindingPath *iface, REFIID riid, void **ret )
++{
++    if (IsEqualGUID( riid, &IID_IUnknown ) || IsEqualGUID( riid, &IID_INetCfgBindingPath ))
++    {
++        *ret = iface;
++        INetCfgBindingPath_AddRef( iface );
++        return S_OK;
++    }
++    WARN( "interface %s not implemented\n", debugstr_guid( riid ) );
++    *ret = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI path_AddRef( INetCfgBindingPath *iface )
++{
++    return InterlockedIncrement( &impl_from_INetCfgBindingPath( iface )->ref );
++}
++
++static ULONG WINAPI path_Release( INetCfgBindingPath *iface )
++{
++    struct path *path = impl_from_INetCfgBindingPath( iface );
++    ULONG ref = InterlockedDecrement( &path->ref );
++    unsigned int i;
++
++    if (ref) return ref;
++    for (i = 0; i < path->count; i++) INetCfgComponent_Release( &path->components[i]->INetCfgComponent_iface );
++    free( path );
++    return 0;
++}
++
++static HRESULT WINAPI path_IsSamePathAs( INetCfgBindingPath *iface, INetCfgBindingPath *other )
++{
++    struct path *path1 = impl_from_INetCfgBindingPath( iface ), *path2;
++
++    TRACE( "%p, %p\n", iface, other );
++
++    if (!other) return E_POINTER;
++    path2 = impl_from_INetCfgBindingPath( other );
++    if (path1->count != path2->count) return S_FALSE;
++    return memcmp( path1->components, path2->components, path1->count * sizeof(*path1->components) ) ? S_FALSE : S_OK;
++}
++
++static HRESULT WINAPI path_IsSubPathOf( INetCfgBindingPath *iface, INetCfgBindingPath *other )
++{
++    struct path *path1 = impl_from_INetCfgBindingPath( iface ), *path2;
++
++    TRACE( "%p, %p\n", iface, other );
++
++    if (!other) return E_POINTER;
++    /* all of them end with an adapter, so this can only be the last part of it */
++    path2 = impl_from_INetCfgBindingPath( other );
++    if (path1->count >= path2->count) return S_FALSE;
++    return memcmp( path1->components, path2->components + path2->count - path1->count,
++                   path1->count * sizeof(*path1->components) ) ? S_FALSE : S_OK;
++}
++
++static HRESULT WINAPI path_IsEnabled( INetCfgBindingPath *iface )
++{
++    struct path *path = impl_from_INetCfgBindingPath( iface );
++
++    TRACE( "%p\n", iface );
++
++    if (!path->config) return NETCFG_E_NOT_INITIALIZED;
++    return path->enabled ? S_OK : S_FALSE;
++}
++
++static HRESULT WINAPI path_Enable( INetCfgBindingPath *iface, BOOL enable )
++{
++    struct path *path = impl_from_INetCfgBindingPath( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %d\n", iface, enable );
++
++    if (FAILED( hr = check_writable( path->config ) )) return hr;
++    enable_path( path, !!enable );
++    return S_OK;
++}
++
++static HRESULT WINAPI path_GetPathToken( INetCfgBindingPath *iface, WCHAR **token )
++{
++    struct path *path = impl_from_INetCfgBindingPath( iface );
++    unsigned int i, len = 1;
++    const WCHAR *name;
++    WCHAR *str;
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iface, token );
++
++    if (!token) return E_POINTER;
++    for (i = 0; i < path->count; i++) len += wcslen( path->components[i]->id ) + 39 + 2;
++    if (!(str = calloc( len, sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < path->count; i++)
++    {
++        /* there can be several adapters of the same kind */
++        name = path->components[i]->class == CLASS_ADAPTER ? path->components[i]->guid : path->components[i]->id;
++        if (i) wcscat( str, L"->" );
++        wcscat( str, name );
++    }
++    hr = copy_string( str, token );
++    free( str );
++    return hr;
++}
++
++static HRESULT WINAPI path_GetOwner( INetCfgBindingPath *iface, INetCfgComponent **component )
++{
++    TRACE( "%p, %p\n", iface, component );
++    return return_component( impl_from_INetCfgBindingPath( iface )->components[0], component );
++}
++
++static HRESULT WINAPI path_GetDepth( INetCfgBindingPath *iface, ULONG *count )
++{
++    TRACE( "%p, %p\n", iface, count );
++
++    if (!count) return E_POINTER;
++    *count = impl_from_INetCfgBindingPath( iface )->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI path_EnumBindingInterfaces( INetCfgBindingPath *iface, IEnumNetCfgBindingInterface **ret )
++{
++    struct path *path = impl_from_INetCfgBindingPath( iface );
++    IUnknown *steps[MAX_DEPTH];
++    unsigned int i, count = 0;
++    HRESULT hr = S_OK;
++
++    TRACE( "%p, %p\n", iface, ret );
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    for (i = 0; i + 1 < path->count && SUCCEEDED( hr ); i++)
++    {
++        if ((steps[count] = create_interface( path->components[i], path->components[i + 1] ))) count++;
++        else hr = E_OUTOFMEMORY;
++    }
++    if (SUCCEEDED( hr )) hr = create_enumerator( &IID_IEnumNetCfgBindingInterface, steps, count, (void **)ret );
++    for (i = 0; i < count; i++) IUnknown_Release( steps[i] );
++    return hr;
++}
++
++static const INetCfgBindingPathVtbl path_vtbl =
++{
++    path_QueryInterface,
++    path_AddRef,
++    path_Release,
++    path_IsSamePathAs,
++    path_IsSubPathOf,
++    path_IsEnabled,
++    path_Enable,
++    path_GetPathToken,
++    path_GetOwner,
++    path_GetDepth,
++    path_EnumBindingInterfaces,
++};
++
++/* ---- all paths ---- */
++
++static BOOL is_disabled( const struct path *path )
++{
++    WCHAR key[MAX_PATH], *name, *disabled, *ptr;
++    BOOL ret = FALSE;
++
++    if (!path->components[0]->service) return FALSE;
++    swprintf( key, ARRAY_SIZE(key), SERVICES_PATH L"\\%s\\Linkage\\Disabled", path->components[0]->service );
++    if (!(disabled = read_string( HKEY_LOCAL_MACHINE, key, L"Bind", RRF_RT_REG_MULTI_SZ ))) return FALSE;
++    if ((name = get_device_name( path, 1 )))
++        for (ptr = disabled; *ptr && !ret; ptr += wcslen( ptr ) + 1) ret = !wcsicmp( ptr, name );
++    free( name );
++    free( disabled );
++    return ret;
++}
++
++static void add_path( struct config *config, struct component **components, unsigned int count )
++{
++    struct path *path;
++    unsigned int i;
++
++    LIST_FOR_EACH_ENTRY( path, &config->paths, struct path, entry )
++    {
++        if (path->count != count || memcmp( path->components, components, count * sizeof(*components) )) continue;
++        path->stale = FALSE;
++        return;
++    }
++    if (!(path = calloc( 1, sizeof(*path) ))) return;
++    path->INetCfgBindingPath_iface.lpVtbl = &path_vtbl;
++    path->ref = 1;
++    path->config = config;
++    path->count = count;
++    for (i = 0; i < count; i++)
++    {
++        path->components[i] = components[i];
++        INetCfgComponent_AddRef( &components[i]->INetCfgComponent_iface );
++    }
++    path->enabled = !is_disabled( path );
++    list_add_tail( &config->paths, &path->entry );
++}
++
++static void extend_path( struct config *config, struct component **components, unsigned int count )
++{
++    struct component *last = components[count - 1], *component;
++    unsigned int i;
++    WCHAR *name;
++
++    if (last->class == CLASS_ADAPTER)
++    {
++        add_path( config, components, count );
++        return;
++    }
++    if (count == MAX_DEPTH) return;
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++    {
++        for (i = 0; i < count && components[i] != component; i++) {}
++        if (i < count || component->removed || !(name = find_interface( last, component ))) continue;
++        free( name );
++        components[count] = component;
++        extend_path( config, components, count + 1 );
++    }
++}
++
++static void remove_path( struct path *path )
++{
++    list_remove( &path->entry );
++    path->config = NULL;
++    INetCfgBindingPath_Release( &path->INetCfgBindingPath_iface );
++}
++
++/* in the order that somebody has given them before */
++static void sort_paths( struct config *config, const struct component *component )
++{
++    struct list sorted = LIST_INIT( sorted );
++    WCHAR key[MAX_PATH], *bind, *ptr, *name;
++    struct path *path, *next;
++    BOOL found;
++
++    if (!component->service) return;
++    swprintf( key, ARRAY_SIZE(key), SERVICES_PATH L"\\%s\\Linkage", component->service );
++    if (!(bind = read_string( HKEY_LOCAL_MACHINE, key, L"Bind", RRF_RT_REG_MULTI_SZ ))) return;
++    for (ptr = bind; *ptr; ptr += wcslen( ptr ) + 1)
++    {
++        LIST_FOR_EACH_ENTRY_SAFE( path, next, &config->paths, struct path, entry )
++        {
++            if (path->components[0] != component || !(name = get_device_name( path, 1 ))) continue;
++            found = !wcsicmp( ptr, name );
++            free( name );
++            if (!found) continue;
++            list_remove( &path->entry );
++            list_add_tail( &sorted, &path->entry );
++            break;
++        }
++    }
++    free( bind );
++    LIST_FOR_EACH_ENTRY_SAFE( path, next, &config->paths, struct path, entry )
++    {
++        if (path->components[0] != component) continue;
++        list_remove( &path->entry );
++        list_add_tail( &sorted, &path->entry );
++    }
++    list_move_tail( &config->paths, &sorted );
++}
++
++/* after components have been added or removed */
++void update_paths( struct config *config, BOOL notify )
++{
++    struct component *components[MAX_DEPTH], *component;
++    struct path *path, *next, *last;
++
++    LIST_FOR_EACH_ENTRY( path, &config->paths, struct path, entry ) path->stale = TRUE;
++    last = list_empty( &config->paths ) ? NULL : LIST_ENTRY( list_tail( &config->paths ), struct path, entry );
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++    {
++        if (component->removed || component->class == CLASS_ADAPTER) continue;
++        components[0] = component;
++        extend_path( config, components, 1 );
++    }
++    if (!last)
++    {
++        LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++            if (component->class != CLASS_ADAPTER) sort_paths( config, component );
++    }
++
++    if (notify)
++    {
++        struct list *ptr = last ? list_next( &config->paths, &last->entry ) : list_head( &config->paths );
++
++        for (; ptr; ptr = list_next( &config->paths, ptr ))
++        {
++            path = LIST_ENTRY( ptr, struct path, entry );
++            if (!query_path( path, NCN_ADD | NCN_ENABLE )) path->enabled = FALSE;
++            notify_path( path, NCN_ADD | (path->enabled ? NCN_ENABLE : NCN_DISABLE) );
++        }
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( path, next, &config->paths, struct path, entry )
++    {
++        if (!path->stale) continue;
++        if (notify) notify_path( path, NCN_REMOVE );
++        remove_path( path );
++    }
++}
++
++void unload_paths( struct config *config )
++{
++    struct path *path, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( path, next, &config->paths, struct path, entry ) remove_path( path );
++}
++
++/* What drivers find in the registry: their adapters, and those that they should leave alone. */
++static void write_component_linkage( struct config *config, const struct component *component )
++{
++    struct multi_sz bind = { 0 }, export = { 0 }, route = { 0 }, disabled = { 0 };
++    WCHAR path[MAX_PATH], *device, *name, *way;
++    struct path *binding;
++    HKEY key, subkey;
++    LSTATUS status;
++
++    if (!component->service) return;
++    swprintf( path, ARRAY_SIZE(path), SERVICES_PATH L"\\%s", component->service );
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_ALL_ACCESS, &subkey )) return;
++    status = RegCreateKeyExW( subkey, L"Linkage", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL );
++    RegCloseKey( subkey );
++    if (status) return;
++    LIST_FOR_EACH_ENTRY( binding, &config->paths, struct path, entry )
++    {
++        if (binding->components[0] != component) continue;
++        device = get_device_name( binding, 1 );
++        name = get_device_name( binding, 0 );
++        way = get_route( binding );
++        if (binding->enabled)
++        {
++            add_string( &bind, device );
++            add_string( &export, name );
++            add_string( &route, way );
++        }
++        else add_string( &disabled, device );
++        free( device );
++        free( name );
++        free( way );
++    }
++    write_strings( key, L"Bind", &bind );
++    write_strings( key, L"Export", &export );
++    write_strings( key, L"Route", &route );
++    if (!disabled.data) RegDeleteTreeW( key, L"Disabled" );
++    else if (!RegCreateKeyExW( key, L"Disabled", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &subkey, NULL ))
++    {
++        write_strings( subkey, L"Bind", &disabled );
++        RegCloseKey( subkey );
++    }
++    RegCloseKey( key );
++}
++
++static void write_adapter_linkage( struct config *config, const struct component *component )
++{
++    struct multi_sz above = { 0 }, filters = { 0 };
++    const struct component *owner;
++    struct path *binding;
++    WCHAR name[84];
++    HKEY key, subkey;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, component->path, 0, KEY_ALL_ACCESS, &key )) return;
++    if (!RegOpenKeyExW( key, L"Linkage", 0, KEY_ALL_ACCESS, &subkey ))
++    {
++        LIST_FOR_EACH_ENTRY( binding, &config->paths, struct path, entry )
++        {
++            if (binding->count != 2 || binding->components[1] != component || !binding->enabled) continue;
++            owner = binding->components[0];
++            if (owner->characteristics & NCF_LW_FILTER)
++            {
++                swprintf( name, ARRAY_SIZE(name), L"%s-%s-0000", component->guid, owner->guid );
++                add_string( &filters, name );
++            }
++            else add_string( &above, owner->service );
++        }
++        write_strings( subkey, L"UpperBind", &above );
++        write_strings( subkey, L"FilterList", &filters );
++        RegCloseKey( subkey );
++    }
++    RegCloseKey( key );
++}
++
++void write_linkage( struct config *config )
++{
++    struct component *component;
++    FILETIME time;
++    HKEY key;
++
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++    {
++        if (component->removed) continue;
++        if (component->class == CLASS_ADAPTER) write_adapter_linkage( config, component );
++        else write_component_linkage( config, component );
++    }
++    /* ndis.sys waits for changes of this key */
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, NETWORK_PATH, 0, KEY_SET_VALUE, &key )) return;
++    GetSystemTimeAsFileTime( &time );
++    RegSetValueExW( key, L"Config", 0, REG_BINARY, (BYTE *)&time, sizeof(time) );
++    RegCloseKey( key );
++}
++
++/* ---- INetCfgComponentBindings ---- */
++
++static struct component *impl_from_INetCfgComponentBindings( INetCfgComponentBindings *iface )
++{
++    return CONTAINING_RECORD( iface, struct component, INetCfgComponentBindings_iface );
++}
++
++static BOOL is_in_path( const struct path *path, const struct component *component )
++{
++    unsigned int i;
++
++    for (i = 0; i < path->count; i++) if (path->components[i] == component) return TRUE;
++    return FALSE;
++}
++
++static HRESULT WINAPI bindings_QueryInterface( INetCfgComponentBindings *iface, REFIID riid, void **ret )
++{
++    struct component *component = impl_from_INetCfgComponentBindings( iface );
++    return INetCfgComponent_QueryInterface( &component->INetCfgComponent_iface, riid, ret );
++}
++
++static ULONG WINAPI bindings_AddRef( INetCfgComponentBindings *iface )
++{
++    return INetCfgComponent_AddRef( &impl_from_INetCfgComponentBindings( iface )->INetCfgComponent_iface );
++}
++
++static ULONG WINAPI bindings_Release( INetCfgComponentBindings *iface )
++{
++    return INetCfgComponent_Release( &impl_from_INetCfgComponentBindings( iface )->INetCfgComponent_iface );
++}
++
++static HRESULT enable_paths( struct component *component, INetCfgComponent *item, BOOL enable )
++{
++    struct component *other;
++    struct path *path;
++    HRESULT hr;
++
++    if (!item) return E_POINTER;
++    if (FAILED( hr = check_writable( component->config ) )) return hr;
++    other = impl_from_INetCfgComponent( item );
++    LIST_FOR_EACH_ENTRY( path, &component->config->paths, struct path, entry )
++        if (is_in_path( path, component ) && is_in_path( path, other )) enable_path( path, enable );
++    return S_OK;
++}
++
++static HRESULT WINAPI bindings_BindTo( INetCfgComponentBindings *iface, INetCfgComponent *item )
++{
++    TRACE( "%p, %p\n", iface, item );
++    return enable_paths( impl_from_INetCfgComponentBindings( iface ), item, TRUE );
++}
++
++static HRESULT WINAPI bindings_UnbindFrom( INetCfgComponentBindings *iface, INetCfgComponent *item )
++{
++    TRACE( "%p, %p\n", iface, item );
++    return enable_paths( impl_from_INetCfgComponentBindings( iface ), item, FALSE );
++}
++
++static HRESULT WINAPI bindings_SupportsBindingInterface( INetCfgComponentBindings *iface, DWORD flags, const WCHAR *name )
++{
++    struct component *component = impl_from_INetCfgComponentBindings( iface );
++
++    TRACE( "%p, %#lx, %s\n", iface, flags, debugstr_w(name) );
++
++    if (!name) return E_POINTER;
++    if ((flags & NCF_LOWER) && has_name( component->lower, name, wcslen( name ) )) return S_OK;
++    if ((flags & NCF_UPPER) && has_name( component->upper, name, wcslen( name ) )) return S_OK;
++    return S_FALSE;
++}
++
++static HRESULT find_shared_path( struct component *component, INetCfgComponent *item, BOOL only_enabled )
++{
++    struct component *other;
++    struct path *path;
++
++    if (!item) return E_POINTER;
++    if (!component->config) return NETCFG_E_NOT_INITIALIZED;
++    other = impl_from_INetCfgComponent( item );
++    LIST_FOR_EACH_ENTRY( path, &component->config->paths, struct path, entry )
++    {
++        if (only_enabled && !path->enabled) continue;
++        if (is_in_path( path, component ) && is_in_path( path, other )) return S_OK;
++    }
++    return S_FALSE;
++}
++
++static HRESULT WINAPI bindings_IsBoundTo( INetCfgComponentBindings *iface, INetCfgComponent *item )
++{
++    TRACE( "%p, %p\n", iface, item );
++    return find_shared_path( impl_from_INetCfgComponentBindings( iface ), item, TRUE );
++}
++
++static HRESULT WINAPI bindings_IsBindableTo( INetCfgComponentBindings *iface, INetCfgComponent *item )
++{
++    TRACE( "%p, %p\n", iface, item );
++    return find_shared_path( impl_from_INetCfgComponentBindings( iface ), item, FALSE );
++}
++
++static HRESULT WINAPI bindings_EnumBindingPaths( INetCfgComponentBindings *iface, DWORD flags, IEnumNetCfgBindingPath **ret )
++{
++    struct component *component = impl_from_INetCfgComponentBindings( iface );
++    unsigned int count = 0;
++    IUnknown **items;
++    struct path *path;
++    HRESULT hr;
++
++    TRACE( "%p, %#lx, %p\n", iface, flags, ret );
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (!component->config) return NETCFG_E_NOT_INITIALIZED;
++    if (!(items = calloc( list_count( &component->config->paths ) + 1, sizeof(*items) ))) return E_OUTOFMEMORY;
++    LIST_FOR_EACH_ENTRY( path, &component->config->paths, struct path, entry )
++    {
++        if ((flags & EBP_ABOVE) ? is_in_path( path, component ) : path->components[0] == component)
++            items[count++] = (IUnknown *)&path->INetCfgBindingPath_iface;
++    }
++    hr = create_enumerator( &IID_IEnumNetCfgBindingPath, items, count, (void **)ret );
++    free( items );
++    return hr;
++}
++
++static HRESULT move_path( struct component *component, INetCfgBindingPath *src, INetCfgBindingPath *dst, BOOL after )
++{
++    struct path *path;
++    HRESULT hr;
++
++    if (!src) return E_POINTER;
++    if (FAILED( hr = check_writable( component->config ) )) return hr;
++    path = impl_from_INetCfgBindingPath( src );
++    if (!path->config) return NETCFG_E_NOT_INITIALIZED;
++    if (src == dst) return S_OK;
++    list_remove( &path->entry );
++    if (!dst && after) list_add_tail( &component->config->paths, &path->entry );
++    else if (!dst) list_add_head( &component->config->paths, &path->entry );
++    else if (after) list_add_after( &impl_from_INetCfgBindingPath( dst )->entry, &path->entry );
++    else list_add_before( &impl_from_INetCfgBindingPath( dst )->entry, &path->entry );
++    return S_OK;
++}
++
++static HRESULT WINAPI bindings_MoveBefore( INetCfgComponentBindings *iface, INetCfgBindingPath *src, INetCfgBindingPath *dst )
++{
++    TRACE( "%p, %p, %p\n", iface, src, dst );
++    return move_path( impl_from_INetCfgComponentBindings( iface ), src, dst, FALSE );
++}
++
++static HRESULT WINAPI bindings_MoveAfter( INetCfgComponentBindings *iface, INetCfgBindingPath *src, INetCfgBindingPath *dst )
++{
++    TRACE( "%p, %p, %p\n", iface, src, dst );
++    return move_path( impl_from_INetCfgComponentBindings( iface ), src, dst, TRUE );
++}
++
++const INetCfgComponentBindingsVtbl component_bindings_vtbl =
++{
++    bindings_QueryInterface,
++    bindings_AddRef,
++    bindings_Release,
++    bindings_BindTo,
++    bindings_UnbindFrom,
++    bindings_SupportsBindingInterface,
++    bindings_IsBoundTo,
++    bindings_IsBindableTo,
++    bindings_EnumBindingPaths,
++    bindings_MoveBefore,
++    bindings_MoveAfter,
++};
+diff --git a/dlls/netcfgx/component.c b/dlls/netcfgx/component.c
+new file mode 100644
+index 00000000..6d3d5f4d
+--- /dev/null
++++ b/dlls/netcfgx/component.c
+@@ -0,0 +1,494 @@
++/*
++ * Components of the network configuration
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include "netcfg_private.h"
++#include "setupapi.h"
++#include "cfgmgr32.h"
++#include "prsht.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(netcfgx);
++
++struct component *impl_from_INetCfgComponent( INetCfgComponent *iface )
++{
++    return CONTAINING_RECORD( iface, struct component, INetCfgComponent_iface );
++}
++
++WCHAR *read_string( HKEY key, const WCHAR *subkey, const WCHAR *name, DWORD type )
++{
++    DWORD size = 0;
++    WCHAR *ret;
++
++    if (RegGetValueW( key, subkey, name, type, NULL, NULL, &size )) return NULL;
++    if (!(ret = calloc( 1, size + 2 * sizeof(WCHAR) ))) return NULL;
++    if (!RegGetValueW( key, subkey, name, type, NULL, ret, &size )) return ret;
++    free( ret );
++    return NULL;
++}
++
++/* which can be in the resources of a file */
++static WCHAR *read_text( HKEY key, const WCHAR *subkey, const WCHAR *name )
++{
++    WCHAR *str = read_string( key, subkey, name, RRF_RT_REG_SZ ), buffer[512];
++    HKEY source = key;
++
++    if (!str || *str != '@') return str;
++    if (subkey && RegOpenKeyExW( key, subkey, 0, KEY_READ, &source )) return str;
++    if (!RegLoadMUIStringW( source, name, buffer, sizeof(buffer), NULL, 0, NULL ))
++    {
++        free( str );
++        str = wcsdup( buffer );
++    }
++    if (source != key) RegCloseKey( source );
++    return str;
++}
++
++/* ---- notify objects ---- */
++
++static HRESULT create_notify_object( struct component *component, const CLSID *clsid, const WCHAR *dll )
++{
++    HRESULT (WINAPI *get_class_object)( REFCLSID, REFIID, void ** );
++    IClassFactory *factory;
++    HRESULT hr = E_FAIL;
++
++    if (dll && (component->module = LoadLibraryExW( dll, NULL, LOAD_WITH_ALTERED_SEARCH_PATH )) &&
++        (get_class_object = (void *)GetProcAddress( component->module, "DllGetClassObject" )) &&
++        SUCCEEDED( hr = get_class_object( clsid, &IID_IClassFactory, (void **)&factory ) ))
++    {
++        hr = IClassFactory_CreateInstance( factory, NULL, &IID_INetCfgComponentControl, (void **)&component->control );
++        IClassFactory_Release( factory );
++    }
++    if (FAILED( hr ))
++        hr = CoCreateInstance( clsid, NULL, CLSCTX_INPROC_SERVER, &IID_INetCfgComponentControl,
++                               (void **)&component->control );
++    if (FAILED( hr )) component->control = NULL;
++    return hr;
++}
++
++void load_notify_object( struct component *component, BOOL installing )
++{
++    WCHAR *id, *dll;
++    CLSID clsid;
++    HRESULT hr;
++    HKEY key;
++
++    if (component->notify_loaded) return;
++    component->notify_loaded = TRUE;
++    if (component->class == CLASS_ADAPTER) return;
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, component->path, 0, KEY_READ, &key )) return;
++    id = read_string( key, L"Ndi", L"ClsID", RRF_RT_REG_SZ );
++    dll = read_string( key, L"Ndi", L"ComponentDll", RRF_RT_REG_SZ );
++    RegCloseKey( key );
++
++    if (id && !CLSIDFromString( id, &clsid ))
++    {
++        hr = create_notify_object( component, &clsid, dll );
++        TRACE( "%s: %s, %s, hr %#lx\n", debugstr_w(component->id), debugstr_w(id), debugstr_w(dll), hr );
++        if (FAILED( hr )) ERR( "%s: failed to create the notify object, hr %#lx\n", debugstr_w(component->id), hr );
++    }
++    free( id );
++    free( dll );
++    if (!component->control) return;
++
++    INetCfgComponentControl_QueryInterface( component->control, &IID_INetCfgComponentSetup, (void **)&component->setup );
++    INetCfgComponentControl_QueryInterface( component->control, &IID_INetCfgComponentNotifyBinding,
++                                            (void **)&component->notify_binding );
++    INetCfgComponentControl_QueryInterface( component->control, &IID_INetCfgComponentNotifyGlobal,
++                                            (void **)&component->notify_global );
++    hr = INetCfgComponentControl_Initialize( component->control, &component->INetCfgComponent_iface,
++                                             &component->config->INetCfg_iface, installing );
++    if (FAILED( hr ))
++    {
++        WARN( "%s: the notify object doesn't want to start, hr %#lx\n", debugstr_w(component->id), hr );
++        unload_notify_object( component );
++        return;
++    }
++    if (component->notify_global &&
++        FAILED( INetCfgComponentNotifyGlobal_GetSupportedNotifications( component->notify_global, &component->notifications ) ))
++        component->notifications = 0;
++}
++
++void unload_notify_object( struct component *component )
++{
++    INetCfgComponentControl *control = component->control;
++
++    component->control = NULL;
++    component->notifications = 0;
++    if (component->setup) INetCfgComponentSetup_Release( component->setup );
++    if (component->notify_binding) INetCfgComponentNotifyBinding_Release( component->notify_binding );
++    if (component->notify_global) INetCfgComponentNotifyGlobal_Release( component->notify_global );
++    component->setup = NULL;
++    component->notify_binding = NULL;
++    component->notify_global = NULL;
++    if (control) INetCfgComponentControl_Release( control );
++    if (component->module) FreeLibrary( component->module );
++    component->module = NULL;
++}
++
++/* ---- INetCfgComponent ---- */
++
++static HRESULT WINAPI component_QueryInterface( INetCfgComponent *iface, REFIID riid, void **ret )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++
++    if (IsEqualGUID( riid, &IID_IUnknown ) || IsEqualGUID( riid, &IID_INetCfgComponent ))
++        *ret = &component->INetCfgComponent_iface;
++    else if (IsEqualGUID( riid, &IID_INetCfgComponentBindings ))
++        *ret = &component->INetCfgComponentBindings_iface;
++    else
++    {
++        WARN( "interface %s not implemented\n", debugstr_guid( riid ) );
++        *ret = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*ret );
++    return S_OK;
++}
++
++static ULONG WINAPI component_AddRef( INetCfgComponent *iface )
++{
++    return InterlockedIncrement( &impl_from_INetCfgComponent( iface )->ref );
++}
++
++static ULONG WINAPI component_Release( INetCfgComponent *iface )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++    ULONG ref = InterlockedDecrement( &component->ref );
++
++    if (ref) return ref;
++    free( component->path );
++    free( component->id );
++    free( component->name );
++    free( component->service );
++    free( component->devnode );
++    free( component->upper );
++    free( component->lower );
++    free( component->media );
++    free( component );
++    return 0;
++}
++
++static HRESULT WINAPI component_GetDisplayName( INetCfgComponent *iface, WCHAR **name )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++
++    TRACE( "%p, %p\n", iface, name );
++    return copy_string( component->name ? component->name : component->id, name );
++}
++
++static HRESULT WINAPI component_SetDisplayName( INetCfgComponent *iface, const WCHAR *name )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++    WCHAR path[MAX_PATH], *copy;
++    HRESULT hr;
++    HKEY key;
++
++    TRACE( "%p, %s\n", iface, debugstr_w(name) );
++
++    if (component->class != CLASS_ADAPTER) return E_NOTIMPL;
++    if (!name) return E_POINTER;
++    if (FAILED( hr = check_writable( component->config ) )) return hr;
++    if (component->devnode)
++    {
++        swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Enum\\%s", component->devnode );
++        if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE, &key ))
++        {
++            RegSetValueExW( key, L"FriendlyName", 0, REG_SZ, (const BYTE *)name, (wcslen( name ) + 1) * sizeof(WCHAR) );
++            RegCloseKey( key );
++        }
++    }
++    if (!(copy = wcsdup( name ))) return E_OUTOFMEMORY;
++    free( component->name );
++    component->name = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI component_GetHelpText( INetCfgComponent *iface, WCHAR **text )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++    WCHAR *str = NULL;
++    HRESULT hr;
++    HKEY key;
++
++    TRACE( "%p, %p\n", iface, text );
++
++    if (!text) return E_POINTER;
++    if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, component->path, 0, KEY_READ, &key ))
++    {
++        str = read_text( key, L"Ndi", L"HelpText" );
++        RegCloseKey( key );
++    }
++    hr = copy_string( str ? str : L"", text );
++    free( str );
++    return hr;
++}
++
++static HRESULT WINAPI component_GetId( INetCfgComponent *iface, WCHAR **id )
++{
++    TRACE( "%p, %p\n", iface, id );
++    return copy_string( impl_from_INetCfgComponent( iface )->id, id );
++}
++
++static HRESULT WINAPI component_GetCharacteristics( INetCfgComponent *iface, DWORD *characteristics )
++{
++    TRACE( "%p, %p\n", iface, characteristics );
++
++    if (!characteristics) return E_POINTER;
++    *characteristics = impl_from_INetCfgComponent( iface )->characteristics;
++    return S_OK;
++}
++
++static HRESULT WINAPI component_GetInstanceGuid( INetCfgComponent *iface, GUID *guid )
++{
++    TRACE( "%p, %p\n", iface, guid );
++
++    if (!guid) return E_POINTER;
++    return CLSIDFromString( impl_from_INetCfgComponent( iface )->guid, guid );
++}
++
++static HRESULT WINAPI component_GetPnpDevNodeId( INetCfgComponent *iface, WCHAR **id )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++
++    TRACE( "%p, %p\n", iface, id );
++
++    if (!id) return E_POINTER;
++    *id = NULL;
++    if (component->class != CLASS_ADAPTER) return E_NOTIMPL;
++    /* those of Linux aren't devices for us */
++    return component->devnode ? copy_string( component->devnode, id ) : NETCFG_E_ADAPTER_NOT_FOUND;
++}
++
++static HRESULT WINAPI component_GetClassGuid( INetCfgComponent *iface, GUID *guid )
++{
++    TRACE( "%p, %p\n", iface, guid );
++
++    if (!guid) return E_POINTER;
++    *guid = *classes[impl_from_INetCfgComponent( iface )->class].guid;
++    return S_OK;
++}
++
++static HRESULT WINAPI component_GetBindName( INetCfgComponent *iface, WCHAR **name )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++
++    TRACE( "%p, %p\n", iface, name );
++
++    if (component->class == CLASS_ADAPTER) return copy_string( component->guid, name );
++    return copy_string( component->service ? component->service : component->id, name );
++}
++
++static HRESULT WINAPI component_GetDeviceStatus( INetCfgComponent *iface, ULONG *status )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++    ULONG flags, problem;
++    DEVINST device;
++
++    TRACE( "%p, %p\n", iface, status );
++
++    if (!status) return E_POINTER;
++    *status = 0;
++    if (component->class != CLASS_ADAPTER) return E_UNEXPECTED;
++    if (!component->devnode) return S_OK;
++    if (CM_Locate_DevNodeW( &device, component->devnode, CM_LOCATE_DEVNODE_NORMAL ) ||
++        CM_Get_DevNode_Status( &flags, &problem, device, 0 ))
++        return NETCFG_E_ADAPTER_NOT_FOUND;
++    if (flags & DN_HAS_PROBLEM) *status = problem;
++    return S_OK;
++}
++
++static HRESULT WINAPI component_OpenParamKey( INetCfgComponent *iface, HKEY *key )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++    WCHAR path[MAX_PATH];
++    LSTATUS status;
++
++    TRACE( "%p, %p\n", iface, key );
++
++    if (!key) return E_POINTER;
++    *key = NULL;
++    if (component->class == CLASS_ADAPTER)
++        status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, component->path, 0, KEY_ALL_ACCESS, key );
++    else if (component->service)
++    {
++        swprintf( path, ARRAY_SIZE(path), SERVICES_PATH L"\\%s\\Parameters", component->service );
++        status = RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, key, NULL );
++    }
++    else return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++    return HRESULT_FROM_WIN32( status );
++}
++
++static HRESULT show_property_sheet( const struct component *component, INetCfgComponentPropertyUi *ui, HWND parent )
++{
++    PROPSHEETHEADERW sheet = { sizeof(sheet) };
++    const WCHAR *start = NULL;
++    BYTE *pages = NULL;
++    DWORD defaults = 0;
++    UINT count = 0;
++    INT_PTR ret;
++    HRESULT hr;
++
++    hr = INetCfgComponentPropertyUi_MergePropPages( ui, &defaults, &pages, &count, parent, &start );
++    if (FAILED( hr )) return hr;
++    if (!count) return S_FALSE;
++    sheet.dwFlags = PSH_NOAPPLYNOW;
++    sheet.hwndParent = parent;
++    sheet.pszCaption = component->name;
++    sheet.nPages = count;
++    sheet.phpage = (HPROPSHEETPAGE *)pages;
++    if (start && !IS_INTRESOURCE(start))
++    {
++        sheet.dwFlags |= PSH_USEPSTARTPAGE;
++        sheet.pStartPage = start;
++    }
++    else sheet.nStartPage = LOWORD(start);
++    ret = PropertySheetW( &sheet );
++    CoTaskMemFree( pages );
++    if (ret < 0) return E_FAIL;
++    if (!ret)
++    {
++        INetCfgComponentPropertyUi_CancelProperties( ui );
++        return S_FALSE;
++    }
++    if (FAILED( hr = INetCfgComponentPropertyUi_ValidateProperties( ui, parent ) )) return hr;
++    return INetCfgComponentPropertyUi_ApplyProperties( ui );
++}
++
++static HRESULT WINAPI component_RaisePropertyUi( INetCfgComponent *iface, HWND parent, DWORD flags, IUnknown *context )
++{
++    struct component *component = impl_from_INetCfgComponent( iface );
++    INetCfgComponentPropertyUi *ui;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %#lx, %p\n", iface, parent, flags, context );
++
++    if (!component->config) return NETCFG_E_NOT_INITIALIZED;
++    load_notify_object( component, FALSE );
++    if (!component->control || FAILED( INetCfgComponentControl_QueryInterface( component->control,
++            &IID_INetCfgComponentPropertyUi, (void **)&ui ) ))
++        return S_FALSE;
++    hr = INetCfgComponentPropertyUi_QueryPropertyUi( ui, context );
++    if (hr == S_OK && (flags & NCRP_SHOW_PROPERTY_UI))
++    {
++        INetCfgComponentPropertyUi_SetContext( ui, context );
++        hr = show_property_sheet( component, ui, parent );
++        INetCfgComponentPropertyUi_SetContext( ui, NULL );
++    }
++    INetCfgComponentPropertyUi_Release( ui );
++    return hr;
++}
++
++static const INetCfgComponentVtbl component_vtbl =
++{
++    component_QueryInterface,
++    component_AddRef,
++    component_Release,
++    component_GetDisplayName,
++    component_SetDisplayName,
++    component_GetHelpText,
++    component_GetId,
++    component_GetCharacteristics,
++    component_GetInstanceGuid,
++    component_GetPnpDevNodeId,
++    component_GetClassGuid,
++    component_GetBindName,
++    component_GetDeviceStatus,
++    component_OpenParamKey,
++    component_RaisePropertyUi,
++};
++
++/* ---- the registry ---- */
++
++static void load_adapter( struct component *component, HKEY key )
++{
++    WCHAR path[MAX_PATH], *name;
++
++    swprintf( path, ARRAY_SIZE(path), NETWORK_PATH L"\\{4D36E972-E325-11CE-BFC1-08002BE10318}\\%s\\Connection",
++              component->guid );
++    component->devnode = read_string( HKEY_LOCAL_MACHINE, path, L"PnpInstanceID", RRF_RT_REG_SZ );
++    if (component->devnode)
++    {
++        swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Enum\\%s", component->devnode );
++        if ((name = read_text( HKEY_LOCAL_MACHINE, path, L"FriendlyName" )))
++        {
++            free( component->name );
++            component->name = name;
++        }
++    }
++    /* what nearly all of them have */
++    if (!component->upper) component->upper = wcsdup( L"ndis5" );
++    if (!component->lower) component->lower = wcsdup( L"ethernet" );
++}
++
++/* The path is that of a registry key.  The component gets added to the configuration. */
++struct component *load_component( struct config *config, enum component_class class, const WCHAR *path )
++{
++    BOOL adapter = class == CLASS_ADAPTER;
++    struct component *component;
++    WCHAR *guid;
++    DWORD size;
++    HKEY key;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key )) return NULL;
++    if (!(component = calloc( 1, sizeof(*component) )))
++    {
++        RegCloseKey( key );
++        return NULL;
++    }
++    component->INetCfgComponent_iface.lpVtbl = &component_vtbl;
++    component->INetCfgComponentBindings_iface.lpVtbl = &component_bindings_vtbl;
++    component->ref = 1;
++    component->config = config;
++    component->class = class;
++    component->path = wcsdup( path );
++    if (adapter) guid = read_string( key, NULL, L"NetCfgInstanceId", RRF_RT_REG_SZ );
++    else guid = wcsdup( wcsrchr( path, '\\' ) + 1 );
++    if (guid) lstrcpynW( component->guid, guid, ARRAY_SIZE(component->guid) );
++    free( guid );
++    component->id = read_string( key, NULL, L"ComponentId", RRF_RT_REG_SZ );
++    if (!component->id && adapter) component->id = read_string( key, NULL, L"MatchingDeviceId", RRF_RT_REG_SZ );
++    component->name = read_text( key, NULL, adapter ? L"DriverDesc" : L"Description" );
++    component->service = read_string( key, L"Ndi", L"Service", RRF_RT_REG_SZ );
++    component->upper = read_string( key, L"Ndi\\Interfaces", L"UpperRange", RRF_RT_REG_SZ );
++    component->lower = read_string( key, L"Ndi\\Interfaces", L"LowerRange", RRF_RT_REG_SZ );
++    component->media = read_string( key, L"Ndi\\Interfaces", L"FilterMediaTypes", RRF_RT_REG_SZ );
++    size = sizeof(component->characteristics);
++    RegGetValueW( key, NULL, L"Characteristics", RRF_RT_REG_DWORD, NULL, &component->characteristics, &size );
++    if (adapter) load_adapter( component, key );
++    RegCloseKey( key );
++
++    if (!component->id || *component->guid != '{')
++    {
++        INetCfgComponent_Release( &component->INetCfgComponent_iface );
++        return NULL;
++    }
++    list_add_tail( &config->components, &component->entry );
++    return component;
++}
++
++void unload_component( struct component *component )
++{
++    list_remove( &component->entry );
++    unload_notify_object( component );
++    component->config = NULL;
++    INetCfgComponent_Release( &component->INetCfgComponent_iface );
++}
+diff --git a/dlls/netcfgx/installer.c b/dlls/netcfgx/installer.c
+index 75e85862..5c50fb53 100644
+--- a/dlls/netcfgx/installer.c
++++ b/dlls/netcfgx/installer.c
+@@ -18,14 +18,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include <stdarg.h>
+-#include <stdlib.h>
+-
+-#include "windef.h"
+-#include "winbase.h"
+-#include "winreg.h"
+-#include "winnls.h"
+-#include "objbase.h"
++#include "netcfg_private.h"
+ #include "setupapi.h"
+ #include "cfgmgr32.h"
+ #include "wine/debug.h"
+@@ -183,6 +176,7 @@ static void install_adapter( HDEVINFO devinfo, SP_DEVINFO_DATA *device )
+     TRACE( "%s, %s\n", debugstr_w(guid), debugstr_w(id) );
+     RegCloseKey( key );
+     free( detail );
++    refresh_linkage( NULL );
+ }
+ 
+ static void remove_adapter( HDEVINFO devinfo, SP_DEVINFO_DATA *device )
+@@ -196,6 +190,7 @@ static void remove_adapter( HDEVINFO devinfo, SP_DEVINFO_DATA *device )
+     if (!RegGetValueW( key, NULL, L"NetCfgInstanceId", RRF_RT_REG_SZ, NULL, guid, &size ) && *guid == '{')
+     {
+         TRACE( "%s\n", debugstr_w(guid) );
++        refresh_linkage( guid );
+         swprintf( path, ARRAY_SIZE(path), NETWORK_KEY L"\\%s", guid );
+         RegDeleteTreeW( HKEY_LOCAL_MACHINE, path );
+         swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\%s", guid );
+diff --git a/dlls/netcfgx/main.c b/dlls/netcfgx/main.c
+index d3dcf4a7..a160a5d9 100644
+--- a/dlls/netcfgx/main.c
++++ b/dlls/netcfgx/main.c
+@@ -28,6 +28,7 @@
+ #include "wine/debug.h"
+ 
+ #include "netcfgx.h"
++#include "initguid.h"
+ #include "netcfg_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(netcfgx);
+diff --git a/dlls/netcfgx/netcfg.c b/dlls/netcfgx/netcfg.c
+index c64c2486..5da1f725 100644
+--- a/dlls/netcfgx/netcfg.c
++++ b/dlls/netcfgx/netcfg.c
+@@ -15,143 +15,477 @@
+  * License along with this library; if not, write to the Free Software
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+-#include <stdio.h>
+-#include <stdarg.h>
+-#include <assert.h>
+-
+ #define COBJMACROS
+ 
+-#include "netcfgx.h"
++#include "netcfg_private.h"
+ #include "wine/debug.h"
+ 
+-WINE_DEFAULT_DEBUG_CHANNEL( netcfgx );
++WINE_DEFAULT_DEBUG_CHANNEL(netcfgx);
++
++#define LOCK_NAME L"Global\\__wine_netcfg_write_lock"
++
++static const GUID net_class = {0x4d36e972,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
++static const GUID client_class = {0x4d36e973,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
++static const GUID service_class = {0x4d36e974,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
++static const GUID protocol_class = {0x4d36e975,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
+ 
++/* in the order of enum component_class */
++const struct class_info classes[CLASS_COUNT] =
++{
++    { &net_class,      L"{4D36E972-E325-11CE-BFC1-08002BE10318}", NCN_NET },
++    { &protocol_class, L"{4D36E975-E325-11CE-BFC1-08002BE10318}", NCN_NETTRANS },
++    { &service_class,  L"{4D36E974-E325-11CE-BFC1-08002BE10318}", NCN_NETSERVICE },
++    { &client_class,   L"{4D36E973-E325-11CE-BFC1-08002BE10318}", NCN_NETCLIENT },
++};
+ 
+-typedef struct NetConfiguration
++HRESULT copy_string( const WCHAR *str, WCHAR **ret )
+ {
+-    INetCfg INetCfg_iface;
+-    INetCfgLock INetCfgLock_iface;
++    SIZE_T size;
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (!str) return E_FAIL;
++    size = (wcslen( str ) + 1) * sizeof(WCHAR);
++    if (!(*ret = CoTaskMemAlloc( size ))) return E_OUTOFMEMORY;
++    memcpy( *ret, str, size );
++    return S_OK;
++}
+ 
++/* ---- enumerators ----
++ *
++ * There are three interfaces for them, which only differ in the type of what they return. */
++
++struct enumerator
++{
++    IEnumNetCfgComponent IEnumNetCfgComponent_iface;
+     LONG ref;
+-} NetConfiguration;
++    IID iid;
++    unsigned int pos, count;
++    IUnknown *items[1];
++};
++
++static struct enumerator *impl_from_IEnumNetCfgComponent( IEnumNetCfgComponent *iface )
++{
++    return CONTAINING_RECORD( iface, struct enumerator, IEnumNetCfgComponent_iface );
++}
++
++static HRESULT WINAPI enumerator_QueryInterface( IEnumNetCfgComponent *iface, REFIID riid, void **ret )
++{
++    if (IsEqualGUID( riid, &IID_IUnknown ) || IsEqualGUID( riid, &impl_from_IEnumNetCfgComponent( iface )->iid ))
++    {
++        *ret = iface;
++        IEnumNetCfgComponent_AddRef( iface );
++        return S_OK;
++    }
++    WARN( "interface %s not implemented\n", debugstr_guid( riid ) );
++    *ret = NULL;
++    return E_NOINTERFACE;
++}
+ 
+-static inline NetConfiguration *impl_from_INetCfg(INetCfg *iface)
++static ULONG WINAPI enumerator_AddRef( IEnumNetCfgComponent *iface )
+ {
+-    return CONTAINING_RECORD(iface, NetConfiguration, INetCfg_iface);
++    return InterlockedIncrement( &impl_from_IEnumNetCfgComponent( iface )->ref );
+ }
+ 
+-static inline NetConfiguration *impl_from_INetCfgLock(INetCfgLock *iface)
++static ULONG WINAPI enumerator_Release( IEnumNetCfgComponent *iface )
+ {
+-    return CONTAINING_RECORD(iface, NetConfiguration, INetCfgLock_iface);
++    struct enumerator *enumerator = impl_from_IEnumNetCfgComponent( iface );
++    ULONG ref = InterlockedDecrement( &enumerator->ref );
++    unsigned int i;
++
++    if (ref) return ref;
++    for (i = 0; i < enumerator->count; i++) IUnknown_Release( enumerator->items[i] );
++    free( enumerator );
++    return 0;
+ }
+ 
+-static HRESULT WINAPI netcfg_QueryInterface(INetCfg *iface, REFIID riid, void **ppvObject)
++static HRESULT WINAPI enumerator_Next( IEnumNetCfgComponent *iface, ULONG count, INetCfgComponent **ret, ULONG *fetched )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    TRACE("%p %s %p\n", This, debugstr_guid(riid), ppvObject);
++    struct enumerator *enumerator = impl_from_IEnumNetCfgComponent( iface );
++    ULONG i;
+ 
+-    if (IsEqualGUID(riid, &IID_INetCfg) ||
+-        IsEqualGUID(riid, &IID_IUnknown))
++    TRACE( "%p, %lu, %p, %p\n", iface, count, ret, fetched );
++
++    if (!ret || (!fetched && count != 1)) return E_POINTER;
++    for (i = 0; i < count && enumerator->pos < enumerator->count; i++)
+     {
+-        *ppvObject = &This->INetCfg_iface;
++        ret[i] = (INetCfgComponent *)enumerator->items[enumerator->pos++];
++        INetCfgComponent_AddRef( ret[i] );
+     }
+-    else if(IsEqualGUID(riid, &IID_INetCfgLock))
++    if (fetched) *fetched = i;
++    if (i == count) return S_OK;
++    memset( ret + i, 0, (count - i) * sizeof(*ret) );
++    return S_FALSE;
++}
++
++static HRESULT WINAPI enumerator_Skip( IEnumNetCfgComponent *iface, ULONG count )
++{
++    struct enumerator *enumerator = impl_from_IEnumNetCfgComponent( iface );
++    ULONG left = enumerator->count - enumerator->pos;
++
++    TRACE( "%p, %lu\n", iface, count );
++
++    enumerator->pos += min( count, left );
++    return count <= left ? S_OK : S_FALSE;
++}
++
++static HRESULT WINAPI enumerator_Reset( IEnumNetCfgComponent *iface )
++{
++    TRACE( "%p\n", iface );
++    impl_from_IEnumNetCfgComponent( iface )->pos = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI enumerator_Clone( IEnumNetCfgComponent *iface, IEnumNetCfgComponent **ret )
++{
++    struct enumerator *enumerator = impl_from_IEnumNetCfgComponent( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iface, ret );
++
++    if (!ret) return E_POINTER;
++    hr = create_enumerator( &enumerator->iid, enumerator->items, enumerator->count, (void **)ret );
++    if (SUCCEEDED( hr )) impl_from_IEnumNetCfgComponent( *ret )->pos = enumerator->pos;
++    return hr;
++}
++
++static const IEnumNetCfgComponentVtbl enumerator_vtbl =
++{
++    enumerator_QueryInterface,
++    enumerator_AddRef,
++    enumerator_Release,
++    enumerator_Next,
++    enumerator_Skip,
++    enumerator_Reset,
++    enumerator_Clone,
++};
++
++HRESULT create_enumerator( const IID *iid, IUnknown *const *items, unsigned int count, void **ret )
++{
++    struct enumerator *enumerator;
++    unsigned int i;
++
++    *ret = NULL;
++    if (!(enumerator = calloc( 1, offsetof( struct enumerator, items[count + 1] ) ))) return E_OUTOFMEMORY;
++    enumerator->IEnumNetCfgComponent_iface.lpVtbl = &enumerator_vtbl;
++    enumerator->ref = 1;
++    enumerator->iid = *iid;
++    enumerator->count = count;
++    for (i = 0; i < count; i++)
+     {
+-        *ppvObject = &This->INetCfgLock_iface;
++        enumerator->items[i] = items[i];
++        IUnknown_AddRef( items[i] );
+     }
+-    else
++    *ret = &enumerator->IEnumNetCfgComponent_iface;
++    return S_OK;
++}
++
++/* ---- the configuration ---- */
++
++HRESULT check_writable( const struct config *config )
++{
++    if (!config || !config->initialized) return NETCFG_E_NOT_INITIALIZED;
++    return config->lock ? S_OK : NETCFG_E_NO_WRITE_LOCK;
++}
++
++/* a negative class means all of them */
++struct component *find_component( const struct config *config, int class, const WCHAR *id )
++{
++    struct component *component;
++
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
+     {
+-        FIXME("Unsupported interface %s\n", debugstr_guid(riid));
+-        return E_NOINTERFACE;
++        if (component->removed || (class >= 0 && component->class != class)) continue;
++        if (!wcsicmp( component->id, id )) return component;
+     }
++    return NULL;
++}
+ 
+-    IUnknown_AddRef((IUnknown*)*ppvObject);
++HRESULT enum_components( const struct config *config, int class, IEnumNetCfgComponent **ret )
++{
++    struct component *component;
++    unsigned int count = 0;
++    IUnknown **items;
++    HRESULT hr;
+ 
+-    return S_OK;
++    if (!(items = calloc( list_count( &config->components ) + 1, sizeof(*items) ))) return E_OUTOFMEMORY;
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++    {
++        if (component->removed || (class >= 0 && component->class != class)) continue;
++        items[count++] = (IUnknown *)&component->INetCfgComponent_iface;
++    }
++    hr = create_enumerator( &IID_IEnumNetCfgComponent, items, count, (void **)ret );
++    free( items );
++    return hr;
++}
++
++static void load_class( struct config *config, enum component_class class )
++{
++    WCHAR path[MAX_PATH], name[64];
++    DWORD i, len;
++    HKEY key;
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%s", class == CLASS_ADAPTER ? CLASS_PATH : NETWORK_PATH, classes[class].name );
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key )) return;
++    for (i = 0; len = ARRAY_SIZE(name), !RegEnumKeyExW( key, i, name, &len, NULL, NULL, NULL, NULL ); i++)
++    {
++        if (class != CLASS_ADAPTER && *name != '{') continue;
++        swprintf( path, ARRAY_SIZE(path), L"%s\\%s\\%s", class == CLASS_ADAPTER ? CLASS_PATH : NETWORK_PATH,
++                  classes[class].name, name );
++        load_component( config, class, path );
++    }
++    RegCloseKey( key );
++}
++
++static void load_config( struct config *config )
++{
++    enum component_class class;
++
++    for (class = 0; class < CLASS_COUNT; class++) load_class( config, class );
++    update_paths( config, FALSE );
++}
++
++static void unload_config( struct config *config )
++{
++    struct component *component;
++    struct list *ptr;
++
++    unload_paths( config );
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry ) unload_notify_object( component );
++    while ((ptr = list_head( &config->components ))) unload_component( LIST_ENTRY( ptr, struct component, entry ) );
++}
++
++/* After adapters have been added, or before one gets removed.  Nobody waits for the lock then. */
++void refresh_linkage( const WCHAR *removed )
++{
++    struct component *component;
++    struct config *config;
++    IUnknown *unk;
++
++    if (FAILED( INetCfg_CreateInstance( &unk ) )) return;
++    config = CONTAINING_RECORD( unk, struct config, INetCfg_iface );
++    load_config( config );
++    if (removed)
++    {
++        LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++            if (component->class == CLASS_ADAPTER && !wcsicmp( component->guid, removed )) component->removed = TRUE;
++        update_paths( config, FALSE );
++    }
++    write_linkage( config );
++    unload_config( config );
++    IUnknown_Release( unk );
+ }
+ 
+-static ULONG WINAPI netcfg_AddRef(INetCfg *iface)
++void load_notify_objects( struct config *config )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    ULONG ref = InterlockedIncrement(&This->ref);
++    struct component *component;
+ 
+-    TRACE("%p ref=%lu\n", This, ref);
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++        load_notify_object( component, FALSE );
++}
++
++void notify_component( struct component *component, DWORD change )
++{
++    struct component *other;
+ 
+-    return ref;
++    LIST_FOR_EACH_ENTRY( other, &component->config->components, struct component, entry )
++    {
++        if (other == component || !other->notify_global) continue;
++        if (!(other->notifications & classes[component->class].notification)) continue;
++        INetCfgComponentNotifyGlobal_SysNotifyComponent( other->notify_global, change,
++                                                         &component->INetCfgComponent_iface );
++    }
+ }
+ 
+-static ULONG WINAPI netcfg_Release(INetCfg *iface)
++/* ---- INetCfg ---- */
++
++static struct config *impl_from_INetCfg( INetCfg *iface )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    ULONG ref = InterlockedDecrement(&This->ref);
++    return CONTAINING_RECORD( iface, struct config, INetCfg_iface );
++}
+ 
+-    TRACE("%p ref=%lu\n", This, ref);
++static HRESULT WINAPI netcfg_QueryInterface( INetCfg *iface, REFIID riid, void **ret )
++{
++    struct config *config = impl_from_INetCfg( iface );
+ 
+-    if (ref == 0)
++    if (IsEqualGUID( riid, &IID_INetCfg ) || IsEqualGUID( riid, &IID_IUnknown )) *ret = &config->INetCfg_iface;
++    else if (IsEqualGUID( riid, &IID_INetCfgLock )) *ret = &config->INetCfgLock_iface;
++    else if (IsEqualGUID( riid, &IID_INetCfgPnpReconfigCallback )) *ret = &config->INetCfgPnpReconfigCallback_iface;
++    else
+     {
+-        HeapFree(GetProcessHeap(), 0, This);
++        WARN( "interface %s not implemented\n", debugstr_guid( riid ) );
++        *ret = NULL;
++        return E_NOINTERFACE;
+     }
++    IUnknown_AddRef( (IUnknown *)*ret );
++    return S_OK;
++}
+ 
+-    return ref;
++static ULONG WINAPI netcfg_AddRef( INetCfg *iface )
++{
++    return InterlockedIncrement( &impl_from_INetCfg( iface )->ref );
+ }
+ 
+-static HRESULT WINAPI netcfg_Initialize(INetCfg *iface, PVOID pvReserved)
++static ULONG WINAPI netcfg_Release( INetCfg *iface )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    FIXME("%p %p\n", This, pvReserved);
++    struct config *config = impl_from_INetCfg( iface );
++    ULONG ref = InterlockedDecrement( &config->ref );
++
++    if (ref) return ref;
++    config->ref = 1; /* for notify objects that let go of theirs now */
++    if (config->initialized) unload_config( config );
++    if (config->lock) CloseHandle( config->lock );
++    free( config );
++    return 0;
++}
+ 
++static HRESULT WINAPI netcfg_Initialize( INetCfg *iface, void *reserved )
++{
++    struct config *config = impl_from_INetCfg( iface );
++
++    TRACE( "%p, %p\n", iface, reserved );
++
++    if (config->initialized) return NETCFG_E_ALREADY_INITIALIZED;
++    config->initialized = TRUE;
++    load_config( config );
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI netcfg_Uninitialize(INetCfg *iface)
++static HRESULT WINAPI netcfg_Uninitialize( INetCfg *iface )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    FIXME("%p\n", This);
++    struct config *config = impl_from_INetCfg( iface );
+ 
++    TRACE( "%p\n", iface );
++
++    if (!config->initialized) return NETCFG_E_NOT_INITIALIZED;
++    INetCfg_AddRef( iface );
++    unload_config( config );
++    config->initialized = FALSE;
++    INetCfg_Release( iface );
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI netcfg_Apply(INetCfg *iface)
++static struct component *find_removed_component( struct config *config )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    FIXME("%p\n", This);
++    struct component *component;
+ 
+-    return E_NOTIMPL;
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++        if (component->removed) return component;
++    return NULL;
+ }
+ 
+-static HRESULT WINAPI netcfg_Cancel(INetCfg *iface)
++static HRESULT WINAPI netcfg_Apply( INetCfg *iface )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    FIXME("%p\n", This);
++    struct config *config = impl_from_INetCfg( iface );
++    struct component *component;
++    BOOL reboot = FALSE;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    TRACE( "%p\n", iface );
++
++    if (FAILED( hr = check_writable( config ) )) return hr;
++
++    /* a notify object may add or remove others here */
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++    {
++        if (!component->control) continue;
++        hr = INetCfgComponentControl_ApplyRegistryChanges( component->control );
++        TRACE( "%s: hr %#lx\n", debugstr_w(component->id), hr );
++        if (hr == NETCFG_S_REBOOT) reboot = TRUE;
++    }
++    while ((component = find_removed_component( config ))) remove_component( component );
++
++    write_linkage( config );
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++    {
++        if (!component->installed) continue;
++        start_component( component );
++        component->installed = FALSE;
++    }
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++    {
++        if (!component->control) continue;
++        hr = INetCfgComponentControl_ApplyPnpChanges( component->control, &config->INetCfgPnpReconfigCallback_iface );
++        TRACE( "%s: hr %#lx\n", debugstr_w(component->id), hr );
++        if (hr == NETCFG_S_REBOOT) reboot = TRUE;
++    }
++    return reboot ? NETCFG_S_REBOOT : S_OK;
+ }
+ 
+-static HRESULT WINAPI netcfg_EnumComponents(INetCfg *iface, const GUID *pguidClass, IEnumNetCfgComponent **ppenumComponent)
++static HRESULT WINAPI netcfg_Cancel( INetCfg *iface )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    FIXME("%p %s %p\n", This, debugstr_guid(pguidClass), ppenumComponent);
++    struct config *config = impl_from_INetCfg( iface );
++    struct component *component, *next;
+ 
+-    return E_NOTIMPL;
++    TRACE( "%p\n", iface );
++
++    if (!config->initialized) return NETCFG_E_NOT_INITIALIZED;
++    LIST_FOR_EACH_ENTRY( component, &config->components, struct component, entry )
++        if (component->control) INetCfgComponentControl_CancelChanges( component->control );
++    unload_paths( config );
++    LIST_FOR_EACH_ENTRY_SAFE( component, next, &config->components, struct component, entry )
++    {
++        if (component->installed) remove_component( component );
++        else component->removed = FALSE;
++    }
++    update_paths( config, FALSE );
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI netcfg_FindComponent(INetCfg *iface, LPCWSTR pszwInfId, INetCfgComponent **pComponent)
++static int get_class( const GUID *guid )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    FIXME("%p %s %p\n", This, debugstr_w(pszwInfId), pComponent);
++    enum component_class class;
+ 
+-    return E_NOTIMPL;
++    for (class = 0; class < CLASS_COUNT; class++) if (IsEqualGUID( guid, classes[class].guid )) return class;
++    return -1;
+ }
+ 
+-static HRESULT WINAPI netcfg_QueryNetCfgClass(INetCfg *iface, const GUID *pguidClass, REFIID riid, void **ppvObject)
++static HRESULT WINAPI netcfg_EnumComponents( INetCfg *iface, const GUID *guid, IEnumNetCfgComponent **ret )
+ {
+-    NetConfiguration *This = impl_from_INetCfg(iface);
+-    FIXME("%p %s %p\n", This, debugstr_guid(pguidClass), ppvObject);
++    struct config *config = impl_from_INetCfg( iface );
++    int class;
+ 
+-    return E_NOTIMPL;
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid(guid), ret );
++
++    if (!guid || !ret) return E_POINTER;
++    *ret = NULL;
++    if (!config->initialized) return NETCFG_E_NOT_INITIALIZED;
++    if ((class = get_class( guid )) < 0) return E_INVALIDARG;
++    return enum_components( config, class, ret );
+ }
+ 
+-static const struct INetCfgVtbl NetCfgVtbl =
++static HRESULT WINAPI netcfg_FindComponent( INetCfg *iface, const WCHAR *id, INetCfgComponent **ret )
++{
++    struct config *config = impl_from_INetCfg( iface );
++    struct component *component;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_w(id), ret );
++
++    if (!id) return E_POINTER;
++    if (ret) *ret = NULL;
++    if (!config->initialized) return NETCFG_E_NOT_INITIALIZED;
++    if (!(component = find_component( config, -1, id ))) return S_FALSE;
++    if (!ret) return S_OK;
++    *ret = &component->INetCfgComponent_iface;
++    INetCfgComponent_AddRef( *ret );
++    return S_OK;
++}
++
++static HRESULT WINAPI netcfg_QueryNetCfgClass( INetCfg *iface, const GUID *guid, REFIID riid, void **ret )
++{
++    struct config *config = impl_from_INetCfg( iface );
++    int class;
++
++    TRACE( "%p, %s, %s, %p\n", iface, debugstr_guid(guid), debugstr_guid(riid), ret );
++
++    if (!guid || !ret) return E_POINTER;
++    *ret = NULL;
++    if (!config->initialized) return NETCFG_E_NOT_INITIALIZED;
++    if ((class = get_class( guid )) < 0) return E_INVALIDARG;
++    return create_class( config, class, riid, ret );
++}
++
++static const INetCfgVtbl netcfg_vtbl =
+ {
+     netcfg_QueryInterface,
+     netcfg_AddRef,
+@@ -162,78 +496,165 @@ static const struct INetCfgVtbl NetCfgVtbl =
+     netcfg_Cancel,
+     netcfg_EnumComponents,
+     netcfg_FindComponent,
+-    netcfg_QueryNetCfgClass
++    netcfg_QueryNetCfgClass,
+ };
+ 
++/* ---- INetCfgLock ----
++ *
++ * The object with the name exists as long as a process has the lock, so it goes away together with the process. */
+ 
+-static HRESULT WINAPI netcfglock_QueryInterface(INetCfgLock *iface, REFIID riid,void **ppvObject)
++static struct config *impl_from_INetCfgLock( INetCfgLock *iface )
+ {
+-    NetConfiguration *This = impl_from_INetCfgLock(iface);
+-
+-    return netcfg_QueryInterface(&This->INetCfg_iface, riid, ppvObject);
++    return CONTAINING_RECORD( iface, struct config, INetCfgLock_iface );
+ }
+ 
+-static ULONG WINAPI netcfglock_AddRef(INetCfgLock *iface)
++static HRESULT WINAPI netcfg_lock_QueryInterface( INetCfgLock *iface, REFIID riid, void **ret )
+ {
+-    NetConfiguration *This = impl_from_INetCfgLock(iface);
++    return INetCfg_QueryInterface( &impl_from_INetCfgLock( iface )->INetCfg_iface, riid, ret );
++}
+ 
+-    return netcfg_AddRef(&This->INetCfg_iface);
++static ULONG WINAPI netcfg_lock_AddRef( INetCfgLock *iface )
++{
++    return INetCfg_AddRef( &impl_from_INetCfgLock( iface )->INetCfg_iface );
+ }
+ 
+-static ULONG WINAPI netcfglock_Release(INetCfgLock *iface)
++static ULONG WINAPI netcfg_lock_Release( INetCfgLock *iface )
+ {
+-    NetConfiguration *This = impl_from_INetCfgLock(iface);
+-    return netcfg_Release(&This->INetCfg_iface);
++    return INetCfg_Release( &impl_from_INetCfgLock( iface )->INetCfg_iface );
+ }
+ 
+-static HRESULT WINAPI netcfglock_AcquireWriteLock(INetCfgLock *iface, DWORD cmsTimeout,
+-                                 LPCWSTR pszwClientDescription, LPWSTR *ppszwClientDescription)
++static HRESULT get_lock_holder( WCHAR **holder )
+ {
+-    NetConfiguration *This = impl_from_INetCfgLock(iface);
+-    FIXME("%p %ld %s %p\n", This, cmsTimeout, debugstr_w(pszwClientDescription), ppszwClientDescription);
++    WCHAR *name;
++    HRESULT hr;
++
++    if (!holder) return S_OK;
++    name = read_string( HKEY_LOCAL_MACHINE, NETWORK_PATH L"\\NetCfgLockHolder", NULL, RRF_RT_REG_SZ );
++    hr = copy_string( name ? name : L"", holder );
++    free( name );
++    return hr;
++}
+ 
++static HRESULT WINAPI netcfg_lock_AcquireWriteLock( INetCfgLock *iface, DWORD timeout, const WCHAR *name, WCHAR **holder )
++{
++    struct config *config = impl_from_INetCfgLock( iface );
++    ULONGLONG start = GetTickCount64();
++    HANDLE lock;
++    HRESULT hr;
++    HKEY key;
++
++    TRACE( "%p, %lu, %s, %p\n", iface, timeout, debugstr_w(name), holder );
++
++    if (!name) return E_POINTER;
++    if (holder) *holder = NULL;
++    if (config->initialized) return NETCFG_E_ALREADY_INITIALIZED;
++    if (config->lock) return S_OK;
++    for (;;)
++    {
++        lock = CreateEventW( NULL, TRUE, FALSE, LOCK_NAME );
++        if (lock && GetLastError() != ERROR_ALREADY_EXISTS) break;
++        if (!lock) return HRESULT_FROM_WIN32( GetLastError() );
++        CloseHandle( lock );
++        if (timeout != INFINITE && GetTickCount64() - start >= timeout)
++        {
++            hr = get_lock_holder( holder );
++            return FAILED( hr ) ? hr : S_FALSE;
++        }
++        Sleep( 50 );
++    }
++    config->lock = lock;
++    if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE, NETWORK_PATH L"\\NetCfgLockHolder", 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL ))
++    {
++        RegSetValueExW( key, NULL, 0, REG_SZ, (const BYTE *)name, (wcslen( name ) + 1) * sizeof(WCHAR) );
++        RegCloseKey( key );
++    }
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI netcfglock_ReleaseWriteLock(INetCfgLock *iface)
++static HRESULT WINAPI netcfg_lock_ReleaseWriteLock( INetCfgLock *iface )
+ {
+-    NetConfiguration *This = impl_from_INetCfgLock(iface);
+-    FIXME("%p\n", This);
++    struct config *config = impl_from_INetCfgLock( iface );
++
++    TRACE( "%p\n", iface );
+ 
++    if (config->initialized) return NETCFG_E_ALREADY_INITIALIZED;
++    if (config->lock) CloseHandle( config->lock );
++    config->lock = NULL;
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI netcfglock_IsWriteLocked(INetCfgLock *iface, LPWSTR *ppszwClientDescription)
++static HRESULT WINAPI netcfg_lock_IsWriteLocked( INetCfgLock *iface, WCHAR **holder )
+ {
+-    NetConfiguration *This = impl_from_INetCfgLock(iface);
+-    FIXME("%p %p\n", This, ppszwClientDescription);
++    HANDLE lock;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    TRACE( "%p, %p\n", iface, holder );
++
++    if (holder) *holder = NULL;
++    if (!(lock = OpenEventW( SYNCHRONIZE, FALSE, LOCK_NAME ))) return S_FALSE;
++    hr = get_lock_holder( holder );
++    CloseHandle( lock );
++    return hr;
+ }
+ 
+-static const struct INetCfgLockVtbl NetCfgLockVtbl =
++static const INetCfgLockVtbl netcfg_lock_vtbl =
+ {
+-    netcfglock_QueryInterface,
+-    netcfglock_AddRef,
+-    netcfglock_Release,
+-    netcfglock_AcquireWriteLock,
+-    netcfglock_ReleaseWriteLock,
+-    netcfglock_IsWriteLocked
++    netcfg_lock_QueryInterface,
++    netcfg_lock_AddRef,
++    netcfg_lock_Release,
++    netcfg_lock_AcquireWriteLock,
++    netcfg_lock_ReleaseWriteLock,
++    netcfg_lock_IsWriteLocked,
+ };
+ 
+-HRESULT INetCfg_CreateInstance(IUnknown **ppUnk)
++/* ---- INetCfgPnpReconfigCallback ---- */
++
++static struct config *impl_from_INetCfgPnpReconfigCallback( INetCfgPnpReconfigCallback *iface )
++{
++    return CONTAINING_RECORD( iface, struct config, INetCfgPnpReconfigCallback_iface );
++}
++
++static HRESULT WINAPI reconfig_QueryInterface( INetCfgPnpReconfigCallback *iface, REFIID riid, void **ret )
++{
++    return INetCfg_QueryInterface( &impl_from_INetCfgPnpReconfigCallback( iface )->INetCfg_iface, riid, ret );
++}
++
++static ULONG WINAPI reconfig_AddRef( INetCfgPnpReconfigCallback *iface )
+ {
+-    NetConfiguration *This;
++    return INetCfg_AddRef( &impl_from_INetCfgPnpReconfigCallback( iface )->INetCfg_iface );
++}
+ 
+-    This = HeapAlloc(GetProcessHeap(), 0, sizeof(NetConfiguration));
+-    if (!This)
+-        return E_OUTOFMEMORY;
++static ULONG WINAPI reconfig_Release( INetCfgPnpReconfigCallback *iface )
++{
++    return INetCfg_Release( &impl_from_INetCfgPnpReconfigCallback( iface )->INetCfg_iface );
++}
+ 
+-    This->INetCfg_iface.lpVtbl = &NetCfgVtbl;
+-    This->INetCfgLock_iface.lpVtbl = &NetCfgLockVtbl;
+-    This->ref = 1;
++static HRESULT WINAPI reconfig_SendPnpReconfig( INetCfgPnpReconfigCallback *iface, NCPNP_RECONFIG_LAYER layer,
++                                                const WCHAR *upper, const WCHAR *lower, void *data, DWORD size )
++{
++    FIXME( "%p, %u, %s, %s, %p, %lu: the driver isn't told\n", iface, layer, debugstr_w(upper), debugstr_w(lower), data, size );
++    return E_NOTIMPL;
++}
+ 
+-    *ppUnk = (IUnknown*)&This->INetCfg_iface;
++static const INetCfgPnpReconfigCallbackVtbl reconfig_vtbl =
++{
++    reconfig_QueryInterface,
++    reconfig_AddRef,
++    reconfig_Release,
++    reconfig_SendPnpReconfig,
++};
+ 
++HRESULT INetCfg_CreateInstance( IUnknown **ret )
++{
++    struct config *config;
++
++    if (!(config = calloc( 1, sizeof(*config) ))) return E_OUTOFMEMORY;
++    config->INetCfg_iface.lpVtbl = &netcfg_vtbl;
++    config->INetCfgLock_iface.lpVtbl = &netcfg_lock_vtbl;
++    config->INetCfgPnpReconfigCallback_iface.lpVtbl = &reconfig_vtbl;
++    config->ref = 1;
++    list_init( &config->components );
++    list_init( &config->paths );
++    *ret = (IUnknown *)&config->INetCfg_iface;
+     return S_OK;
+ }
+diff --git a/dlls/netcfgx/netcfg_private.h b/dlls/netcfgx/netcfg_private.h
+index a43dd881..49e95bea 100644
+--- a/dlls/netcfgx/netcfg_private.h
++++ b/dlls/netcfgx/netcfg_private.h
+@@ -18,6 +18,125 @@
+ #ifndef __NETCFG_PRIVATE_H__
+ #define __NETCFG_PRIVATE_H__
+ 
+-extern HRESULT INetCfg_CreateInstance(IUnknown **ppUnk);
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "winnls.h"
++#include "objbase.h"
++#include "netcfgx.h"
++#include "netcfgn.h"
++#include "wine/list.h"
++
++#define NETWORK_PATH  L"System\\CurrentControlSet\\Control\\Network"
++#define CLASS_PATH    L"System\\CurrentControlSet\\Control\\Class"
++#define SERVICES_PATH L"System\\CurrentControlSet\\Services"
++
++#define MAX_DEPTH 8  /* components of a binding path */
++
++enum component_class
++{
++    CLASS_ADAPTER,
++    CLASS_PROTOCOL,
++    CLASS_SERVICE,
++    CLASS_CLIENT,
++    CLASS_COUNT
++};
++
++struct class_info
++{
++    const GUID *guid;
++    const WCHAR *name;
++    DWORD notification;
++};
++extern const struct class_info classes[CLASS_COUNT];
++
++/* An adapter, protocol, service or client.  The configuration has a reference to each one. */
++struct component
++{
++    INetCfgComponent INetCfgComponent_iface;
++    INetCfgComponentBindings INetCfgComponentBindings_iface;
++    LONG ref;
++    struct list entry;
++    struct config *config;       /* NULL when it isn't there any more */
++    enum component_class class;
++    WCHAR guid[39];              /* of this instance */
++    WCHAR *path;                 /* its registry key */
++    WCHAR *id;
++    WCHAR *name;                 /* as the user sees it */
++    WCHAR *service;
++    WCHAR *devnode;              /* only of adapters */
++    WCHAR *upper, *lower;        /* interfaces that it has for others, and that it can use */
++    WCHAR *media;                /* the adapters that a filter driver is for */
++    DWORD characteristics;
++    BOOL installed, removed;     /* since the last time that changes were applied */
++
++    /* the notify object */
++    BOOL notify_loaded;
++    HMODULE module;
++    INetCfgComponentControl *control;
++    INetCfgComponentSetup *setup;
++    INetCfgComponentNotifyBinding *notify_binding;
++    INetCfgComponentNotifyGlobal *notify_global;
++    DWORD notifications;
++};
++
++/* from a component down to an adapter */
++struct path
++{
++    INetCfgBindingPath INetCfgBindingPath_iface;
++    LONG ref;
++    struct list entry;
++    struct config *config;
++    struct component *components[MAX_DEPTH];
++    unsigned int count;
++    BOOL enabled, stale;
++};
++
++struct config
++{
++    INetCfg INetCfg_iface;
++    INetCfgLock INetCfgLock_iface;
++    INetCfgPnpReconfigCallback INetCfgPnpReconfigCallback_iface;
++    LONG ref;
++    BOOL initialized;
++    HANDLE lock;
++    struct list components;
++    struct list paths;
++};
++
++/* netcfg.c */
++extern HRESULT INetCfg_CreateInstance( IUnknown **ret );
++extern HRESULT copy_string( const WCHAR *str, WCHAR **ret );
++extern HRESULT create_enumerator( const IID *iid, IUnknown *const *items, unsigned int count, void **ret );
++extern HRESULT check_writable( const struct config *config );
++extern struct component *find_component( const struct config *config, int class, const WCHAR *id );
++extern HRESULT enum_components( const struct config *config, int class, IEnumNetCfgComponent **ret );
++extern void load_notify_objects( struct config *config );
++extern void notify_component( struct component *component, DWORD change );
++extern void refresh_linkage( const WCHAR *removed );
++
++/* component.c */
++extern struct component *impl_from_INetCfgComponent( INetCfgComponent *iface );
++extern WCHAR *read_string( HKEY key, const WCHAR *subkey, const WCHAR *name, DWORD type );
++extern struct component *load_component( struct config *config, enum component_class class, const WCHAR *path );
++extern void unload_component( struct component *component );
++extern void load_notify_object( struct component *component, BOOL installing );
++extern void unload_notify_object( struct component *component );
++
++/* bindings.c */
++extern const INetCfgComponentBindingsVtbl component_bindings_vtbl;
++extern WCHAR *find_interface( const struct component *upper, const struct component *lower );
++extern void update_paths( struct config *config, BOOL notify );
++extern void unload_paths( struct config *config );
++extern void write_linkage( struct config *config );
++
++/* setup.c */
++extern HRESULT create_class( struct config *config, enum component_class class, REFIID riid, void **ret );
++extern void remove_component( struct component *component );
++extern void start_component( struct component *component );
+ 
+ #endif
+diff --git a/dlls/netcfgx/setup.c b/dlls/netcfgx/setup.c
+new file mode 100644
+index 00000000..c78a441d
+--- /dev/null
++++ b/dlls/netcfgx/setup.c
+@@ -0,0 +1,768 @@
++/*
++ * Installation of the components of the network configuration
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include "netcfg_private.h"
++#include "winsvc.h"
++#include "setupapi.h"
++#include "cfgmgr32.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(netcfgx);
++
++#define SP_COPY_WINE_DRIVER 0x80000000  /* from setupapi */
++
++/* ---- INF files ---- */
++
++/* a component that a file in the INF directory describes */
++struct inf_component
++{
++    WCHAR path[MAX_PATH];
++    WCHAR section[LINE_LEN];
++    WCHAR description[LINE_LEN];
++    WCHAR id[MAX_DEVICE_ID_LEN];
++    ULONGLONG date, version;
++};
++
++static void get_driver_version( HINF inf, ULONGLONG *date, ULONGLONG *version )
++{
++    unsigned int month = 0, day = 0, year = 0, parts[4] = { 0 };
++    WCHAR str[64];
++    INFCONTEXT line;
++
++    *date = *version = 0;
++    if (!SetupFindFirstLineW( inf, L"Version", L"DriverVer", &line )) return;
++    if (SetupGetStringFieldW( &line, 1, str, ARRAY_SIZE(str), NULL ) &&
++        swscanf( str, L"%u%*[/-]%u%*[/-]%u", &month, &day, &year ) == 3)
++        *date = year * 10000 + month * 100 + day;
++    if (SetupGetStringFieldW( &line, 2, str, ARRAY_SIZE(str), NULL ) &&
++        swscanf( str, L"%u.%u.%u.%u", &parts[0], &parts[1], &parts[2], &parts[3] ) > 0)
++        *version = ((ULONGLONG)(WORD)parts[0] << 48) | ((ULONGLONG)(WORD)parts[1] << 32) |
++                   ((ULONGLONG)(WORD)parts[2] << 16) | (WORD)parts[3];
++}
++
++static BOOL find_in_inf( HINF inf, const WCHAR *id, struct inf_component *found )
++{
++    INFCONTEXT manufacturer, line;
++    WCHAR models[LINE_LEN];
++    DWORD i;
++
++    if (!SetupFindFirstLineW( inf, L"Manufacturer", NULL, &manufacturer )) return FALSE;
++    do
++    {
++        if (!SetupDiGetActualModelsSectionW( &manufacturer, NULL, models, ARRAY_SIZE(models), NULL, NULL )) continue;
++        if (!SetupFindFirstLineW( inf, models, NULL, &line )) continue;
++        do
++        {
++            for (i = 2; SetupGetStringFieldW( &line, i, found->id, ARRAY_SIZE(found->id), NULL ); i++)
++            {
++                if (wcsicmp( found->id, id )) continue;
++                return SetupGetStringFieldW( &line, 0, found->description, ARRAY_SIZE(found->description), NULL ) &&
++                       SetupGetStringFieldW( &line, 1, found->section, ARRAY_SIZE(found->section), NULL );
++            }
++        } while (SetupFindNextLine( &line, &line ));
++    } while (SetupFindNextLine( &manufacturer, &manufacturer ));
++    return FALSE;
++}
++
++/* When there are several, the newest one wins. */
++static BOOL find_inf_component( enum component_class class, const WCHAR *id, struct inf_component *best )
++{
++    struct inf_component found;
++    WCHAR dir[MAX_PATH], str[64];
++    WIN32_FIND_DATAW data;
++    INFCONTEXT line;
++    BOOL ret = FALSE;
++    HANDLE handle;
++    HINF inf;
++
++    GetWindowsDirectoryW( dir, ARRAY_SIZE(dir) );
++    swprintf( found.path, ARRAY_SIZE(found.path), L"%s\\inf\\*.inf", dir );
++    if ((handle = FindFirstFileW( found.path, &data )) == INVALID_HANDLE_VALUE) return FALSE;
++    do
++    {
++        swprintf( found.path, ARRAY_SIZE(found.path), L"%s\\inf\\%s", dir, data.cFileName );
++        if ((inf = SetupOpenInfFileW( found.path, NULL, INF_STYLE_WIN4, NULL )) == INVALID_HANDLE_VALUE) continue;
++        if (SetupFindFirstLineW( inf, L"Version", L"ClassGUID", &line ) &&
++            SetupGetStringFieldW( &line, 1, str, ARRAY_SIZE(str), NULL ) &&
++            !wcsicmp( str, classes[class].name ) && find_in_inf( inf, id, &found ))
++        {
++            get_driver_version( inf, &found.date, &found.version );
++            if (!ret || found.date > best->date || (found.date == best->date && found.version >= best->version))
++                *best = found;
++            ret = TRUE;
++        }
++        SetupCloseInfFile( inf );
++    } while (FindNextFileW( handle, &data ));
++    FindClose( handle );
++    if (ret) TRACE( "%s is in %s, section %s\n", debugstr_w(id), debugstr_w(best->path), debugstr_w(best->section) );
++    return ret;
++}
++
++/* The files of the driver are next to the copy in the driver store. */
++static HINF open_inf( const WCHAR *path )
++{
++    WCHAR store[MAX_PATH];
++    HINF inf;
++
++    if (SetupGetInfDriverStoreLocationW( path, NULL, NULL, store, ARRAY_SIZE(store), NULL ) &&
++        (inf = SetupOpenInfFileW( store, NULL, INF_STYLE_WIN4, NULL )) != INVALID_HANDLE_VALUE)
++        return inf;
++    return SetupOpenInfFileW( path, NULL, INF_STYLE_WIN4, NULL );
++}
++
++static BOOL install_section( HINF inf, const WCHAR *section, HKEY key )
++{
++    WCHAR services[LINE_LEN + 16];
++    void *context;
++    BOOL ret;
++
++    if (SetupGetLineCountW( inf, section ) >= 0)
++    {
++        context = SetupInitDefaultQueueCallback( NULL );
++        ret = SetupInstallFromInfSectionW( NULL, inf, section, SPINST_FILES | SPINST_INIFILES | SPINST_INI2REG |
++                                           SPINST_REGISTRY | SPINST_BITREG, key, NULL, SP_COPY_WINE_DRIVER,
++                                           SetupDefaultQueueCallbackW, context, NULL, NULL );
++        SetupTermDefaultQueueCallback( context );
++        if (!ret)
++        {
++            ERR( "failed to install section %s, error %#lx\n", debugstr_w(section), GetLastError() );
++            return FALSE;
++        }
++    }
++    swprintf( services, ARRAY_SIZE(services), L"%s.Services", section );
++    if (SetupGetLineCountW( inf, services ) >= 0 && !SetupInstallServicesFromInfSectionW( inf, services, 0 ))
++    {
++        ERR( "failed to install the services of %s, error %#lx\n", debugstr_w(section), GetLastError() );
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static void set_string( HKEY key, const WCHAR *name, const WCHAR *value )
++{
++    RegSetValueExW( key, name, 0, REG_SZ, (const BYTE *)value, (wcslen( value ) + 1) * sizeof(WCHAR) );
++}
++
++static HRESULT last_error(void)
++{
++    DWORD error = GetLastError();
++    return error ? HRESULT_FROM_SETUPAPI( error ) : E_FAIL;
++}
++
++/* The path is that of the component's key.  If it's empty, this is a new one. */
++static HRESULT install_inf_component( enum component_class class, const struct inf_component *source, WCHAR *path )
++{
++    WCHAR section[LINE_LEN], guid[39] = L"";
++    DWORD characteristics = 0;
++    INFCONTEXT line;
++    SYSTEMTIME time;
++    HRESULT hr = S_OK;
++    HKEY key;
++    HINF inf;
++    GUID id;
++    INT value;
++
++    if ((inf = open_inf( source->path )) == INVALID_HANDLE_VALUE) return last_error();
++    if (!SetupDiGetActualSectionToInstallW( inf, source->section, section, ARRAY_SIZE(section), NULL, NULL ))
++    {
++        hr = last_error();
++        SetupCloseInfFile( inf );
++        return hr;
++    }
++    if (!*path)
++    {
++        /* the names that filter drivers have in their code */
++        if (!SetupFindFirstLineW( inf, section, L"NetCfgInstanceId", &line ) ||
++            !SetupGetStringFieldW( &line, 1, guid, ARRAY_SIZE(guid), NULL ) || FAILED( CLSIDFromString( guid, &id ) ))
++            CoCreateGuid( &id );
++        StringFromGUID2( &id, guid, ARRAY_SIZE(guid) );
++        swprintf( path, MAX_PATH, NETWORK_PATH L"\\%s\\%s", classes[class].name, guid );
++        if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key ))
++        {
++            RegCloseKey( key );
++            SetupCloseInfFile( inf );
++            WARN( "%s: there is another component with %s\n", debugstr_w(source->id), debugstr_w(guid) );
++            return NETCFG_E_DUPLICATE_INSTANCEID;
++        }
++    }
++    if ((value = RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL )))
++    {
++        SetupCloseInfFile( inf );
++        return HRESULT_FROM_WIN32( value );
++    }
++
++    if (SetupFindFirstLineW( inf, section, L"Characteristics", &line ) && SetupGetIntField( &line, 1, &value ))
++        characteristics = value;
++    RegSetValueExW( key, L"Characteristics", 0, REG_DWORD, (BYTE *)&characteristics, sizeof(characteristics) );
++    set_string( key, L"ComponentId", source->id );
++    set_string( key, L"Description", source->description );
++    set_string( key, L"InfPath", wcsrchr( source->path, '\\' ) + 1 );
++    set_string( key, L"InfSection", source->section );
++    GetSystemTime( &time );
++    RegSetValueExW( key, L"InstallTimeStamp", 0, REG_BINARY, (BYTE *)&time, sizeof(time) );
++    if (!install_section( inf, section, key )) hr = last_error();
++    RegCloseKey( key );
++    SetupCloseInfFile( inf );
++    return hr;
++}
++
++/* The section has another name than those for the installation, and doesn't have to exist. */
++static void run_remove_section( const struct component *component )
++{
++    WCHAR path[MAX_PATH], section[LINE_LEN], remove[LINE_LEN + 32], services[LINE_LEN + 32], dir[MAX_PATH];
++    WCHAR *name, *install;
++    unsigned int i;
++    HKEY key;
++    HINF inf;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, component->path, 0, KEY_ALL_ACCESS, &key )) return;
++    name = read_string( key, NULL, L"InfPath", RRF_RT_REG_SZ );
++    install = read_string( key, NULL, L"InfSection", RRF_RT_REG_SZ );
++    if (name && install)
++    {
++        GetWindowsDirectoryW( dir, ARRAY_SIZE(dir) );
++        swprintf( path, ARRAY_SIZE(path), L"%s\\inf\\%s", dir, name );
++        if ((inf = open_inf( path )) != INVALID_HANDLE_VALUE)
++        {
++            if (!SetupDiGetActualSectionToInstallW( inf, install, section, ARRAY_SIZE(section), NULL, NULL ))
++                lstrcpynW( section, install, ARRAY_SIZE(section) );
++            for (i = 0; i < 2; i++)
++            {
++                swprintf( remove, ARRAY_SIZE(remove), L"%s.Remove", i ? install : section );
++                swprintf( services, ARRAY_SIZE(services), L"%s.Services", remove );
++                if (SetupGetLineCountW( inf, remove ) < 0 && SetupGetLineCountW( inf, services ) < 0) continue;
++                install_section( inf, remove, key );
++                break;
++            }
++            SetupCloseInfFile( inf );
++        }
++        else WARN( "%s: no %s any more\n", debugstr_w(component->id), debugstr_w(path) );
++    }
++    free( name );
++    free( install );
++    RegCloseKey( key );
++}
++
++/* ---- services ---- */
++
++static WCHAR *get_services( const struct component *component )
++{
++    WCHAR *ret = NULL;
++    SIZE_T len;
++    HKEY key;
++
++    if (component->class == CLASS_ADAPTER || (component->characteristics & NCF_NO_SERVICE)) return NULL;
++    if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, component->path, 0, KEY_READ, &key ))
++    {
++        ret = read_string( key, L"Ndi", L"CoServices", RRF_RT_REG_MULTI_SZ );
++        RegCloseKey( key );
++    }
++    if (ret || !component->service) return ret;
++    len = wcslen( component->service );
++    if ((ret = calloc( len + 2, sizeof(WCHAR) ))) wcscpy( ret, component->service );
++    return ret;
++}
++
++void start_component( struct component *component )
++{
++    WCHAR *services = get_services( component ), *name;
++    SC_HANDLE manager, service;
++
++    if (!services) return;
++    if ((manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT )))
++    {
++        for (name = services; *name; name += wcslen( name ) + 1)
++        {
++            if (!(service = OpenServiceW( manager, name, SERVICE_START ))) continue;
++            TRACE( "starting %s\n", debugstr_w(name) );
++            if (!StartServiceW( service, 0, NULL ) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
++                WARN( "failed to start %s, error %lu\n", debugstr_w(name), GetLastError() );
++            CloseServiceHandle( service );
++        }
++        CloseServiceHandle( manager );
++    }
++    free( services );
++}
++
++static void stop_service( SC_HANDLE manager, const WCHAR *name )
++{
++    SERVICE_STATUS status;
++    SC_HANDLE service;
++    unsigned int i;
++
++    if (!(service = OpenServiceW( manager, name, SERVICE_STOP | SERVICE_QUERY_STATUS ))) return;
++    TRACE( "stopping %s\n", debugstr_w(name) );
++    if (ControlService( service, SERVICE_CONTROL_STOP, &status ))
++    {
++        for (i = 0; i < 200 && status.dwCurrentState != SERVICE_STOPPED; i++)
++        {
++            Sleep( 50 );
++            if (!QueryServiceStatus( service, &status )) break;
++        }
++    }
++    else if (GetLastError() != ERROR_SERVICE_NOT_ACTIVE)
++        WARN( "failed to stop %s, error %lu\n", debugstr_w(name), GetLastError() );
++    CloseServiceHandle( service );
++}
++
++static void stop_component( struct component *component )
++{
++    WCHAR *services = get_services( component ), *name;
++    SC_HANDLE manager;
++
++    if (!services) return;
++    if ((manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT )))
++    {
++        for (name = services; *name; name += wcslen( name ) + 1) {}
++        while (name > services)
++        {
++            for (name--; name > services && name[-1]; name--) {}
++            stop_service( manager, name );
++        }
++        CloseServiceHandle( manager );
++    }
++    free( services );
++}
++
++/* ---- adapters ---- */
++
++static HRESULT install_adapter( struct config *config, const WCHAR *id, struct component **ret )
++{
++    WCHAR path[MAX_PATH], driver[64], ids[MAX_DEVICE_ID_LEN + 1] = L"";
++    SP_DEVINFO_DATA device = { sizeof(device) };
++    struct component *component;
++    HRESULT hr = S_OK;
++    HDEVINFO set;
++
++    lstrcpynW( ids, id, ARRAY_SIZE(ids) - 1 );
++    set = SetupDiCreateDeviceInfoList( classes[CLASS_ADAPTER].guid, NULL );
++    if (set == INVALID_HANDLE_VALUE) return last_error();
++    if (!SetupDiCreateDeviceInfoW( set, L"NET", classes[CLASS_ADAPTER].guid, NULL, NULL, DICD_GENERATE_ID, &device ) ||
++        !SetupDiSetDeviceRegistryPropertyW( set, &device, SPDRP_HARDWAREID, (BYTE *)ids, (wcslen( ids ) + 2) * sizeof(WCHAR) ) ||
++        !SetupDiCallClassInstaller( DIF_REGISTERDEVICE, set, &device ))
++    {
++        hr = last_error();
++        SetupDiDestroyDeviceInfoList( set );
++        return hr;
++    }
++    if (!SetupDiBuildDriverInfoList( set, &device, SPDIT_COMPATDRIVER ) ||
++        !SetupDiCallClassInstaller( DIF_SELECTBESTCOMPATDRV, set, &device ) ||
++        !SetupDiCallClassInstaller( DIF_INSTALLDEVICE, set, &device ) ||
++        !SetupDiGetDeviceRegistryPropertyW( set, &device, SPDRP_DRIVER, NULL, (BYTE *)driver, sizeof(driver), NULL ))
++        hr = last_error();
++    else
++    {
++        swprintf( path, ARRAY_SIZE(path), CLASS_PATH L"\\%s", driver );
++        if (!(component = load_component( config, CLASS_ADAPTER, path ))) hr = E_FAIL;
++        else *ret = component;
++    }
++    if (FAILED( hr ))
++    {
++        WARN( "failed to install %s, hr %#lx\n", debugstr_w(id), hr );
++        SetupDiCallClassInstaller( DIF_REMOVE, set, &device );
++    }
++    SetupDiDestroyDeviceInfoList( set );
++    return hr;
++}
++
++static void remove_adapter( const struct component *component )
++{
++    SP_DEVINFO_DATA device = { sizeof(device) };
++    HDEVINFO set;
++
++    if (!component->devnode) return;
++    if ((set = SetupDiCreateDeviceInfoList( NULL, NULL )) == INVALID_HANDLE_VALUE) return;
++    if (!SetupDiOpenDeviceInfoW( set, component->devnode, NULL, 0, &device ) ||
++        !SetupDiCallClassInstaller( DIF_REMOVE, set, &device ))
++        WARN( "failed to remove %s, error %#lx\n", debugstr_w(component->devnode), GetLastError() );
++    SetupDiDestroyDeviceInfoList( set );
++}
++
++/* what is left to do when changes are applied, or when an installation is cancelled */
++void remove_component( struct component *component )
++{
++    TRACE( "%s\n", debugstr_w(component->id) );
++
++    if (component->class == CLASS_ADAPTER) remove_adapter( component );
++    else
++    {
++        stop_component( component );
++        run_remove_section( component );
++        RegDeleteTreeW( HKEY_LOCAL_MACHINE, component->path );
++    }
++    unload_component( component );
++}
++
++/* ---- references ----
++ *
++ * Each component is there because the user, a program or another component needs it.  It stays until nobody does. */
++
++static HRESULT get_reference_name( const OBO_TOKEN *token, WCHAR *name, WCHAR *display, unsigned int size )
++{
++    switch (token->Type)
++    {
++    case OBO_USER:
++        lstrcpynW( name, L"User", size );
++        *display = 0;
++        return S_OK;
++    case OBO_COMPONENT:
++        if (!token->pncc) return E_INVALIDARG;
++        swprintf( name, size, L"Component %s", impl_from_INetCfgComponent( token->pncc )->guid );
++        lstrcpynW( display, impl_from_INetCfgComponent( token->pncc )->name, size );
++        return S_OK;
++    case OBO_SOFTWARE:
++        if (!token->pszwManufacturer || !token->pszwProduct || !token->pszwDisplayName) return E_INVALIDARG;
++        swprintf( name, size, L"Software %s, %s", token->pszwManufacturer, token->pszwProduct );
++        lstrcpynW( display, token->pszwDisplayName, size );
++        return S_OK;
++    }
++    return E_INVALIDARG;
++}
++
++static HKEY open_references( const struct component *component )
++{
++    WCHAR path[MAX_PATH];
++    HKEY key;
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\References", component->path );
++    if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL )) return NULL;
++    return key;
++}
++
++static void add_reference( const struct component *component, const OBO_TOKEN *token )
++{
++    WCHAR name[256], display[256];
++    HKEY key;
++
++    if (component->class == CLASS_ADAPTER || !token) return;
++    if (FAILED( get_reference_name( token, name, display, ARRAY_SIZE(name) ) )) return;
++    if (!(key = open_references( component ))) return;
++    set_string( key, name, display );
++    RegCloseKey( key );
++}
++
++/* Returns those that still need it. */
++static BOOL remove_reference( const struct component *component, const OBO_TOKEN *token, WCHAR **left )
++{
++    WCHAR name[256], display[256], *ret;
++    DWORD i, len, size, total = 0;
++    HKEY key;
++
++    if (left) *left = NULL;
++    if (!(key = open_references( component ))) return FALSE;
++    if (SUCCEEDED( get_reference_name( token, name, display, ARRAY_SIZE(name) ) )) RegDeleteValueW( key, name );
++    for (i = 0; len = ARRAY_SIZE(name), size = sizeof(display),
++                !RegEnumValueW( key, i, name, &len, NULL, NULL, (BYTE *)display, &size ); i++)
++    {
++        if (!left) continue;
++        len = wcslen( display ) + 1;
++        if (len == 1) continue;
++        if (!(ret = CoTaskMemRealloc( *left, (total + len + 1) * sizeof(WCHAR) ))) continue;
++        memcpy( ret + total, display, len * sizeof(WCHAR) );
++        total += len;
++        ret[total] = 0;
++        *left = ret;
++    }
++    RegCloseKey( key );
++    return i > 0;
++}
++
++/* ---- INetCfgClass and INetCfgClassSetup ---- */
++
++struct class
++{
++    INetCfgClass INetCfgClass_iface;
++    INetCfgClassSetup2 INetCfgClassSetup2_iface;
++    LONG ref;
++    struct config *config;
++    enum component_class class;
++};
++
++static struct class *impl_from_INetCfgClass( INetCfgClass *iface )
++{
++    return CONTAINING_RECORD( iface, struct class, INetCfgClass_iface );
++}
++
++static HRESULT WINAPI class_QueryInterface( INetCfgClass *iface, REFIID riid, void **ret )
++{
++    struct class *class = impl_from_INetCfgClass( iface );
++
++    if (IsEqualGUID( riid, &IID_IUnknown ) || IsEqualGUID( riid, &IID_INetCfgClass ))
++        *ret = &class->INetCfgClass_iface;
++    else if (IsEqualGUID( riid, &IID_INetCfgClassSetup ) || IsEqualGUID( riid, &IID_INetCfgClassSetup2 ))
++        *ret = &class->INetCfgClassSetup2_iface;
++    else
++    {
++        WARN( "interface %s not implemented\n", debugstr_guid( riid ) );
++        *ret = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*ret );
++    return S_OK;
++}
++
++static ULONG WINAPI class_AddRef( INetCfgClass *iface )
++{
++    return InterlockedIncrement( &impl_from_INetCfgClass( iface )->ref );
++}
++
++static ULONG WINAPI class_Release( INetCfgClass *iface )
++{
++    struct class *class = impl_from_INetCfgClass( iface );
++    ULONG ref = InterlockedDecrement( &class->ref );
++
++    if (ref) return ref;
++    INetCfg_Release( &class->config->INetCfg_iface );
++    free( class );
++    return 0;
++}
++
++static HRESULT WINAPI class_FindComponent( INetCfgClass *iface, const WCHAR *id, INetCfgComponent **ret )
++{
++    struct class *class = impl_from_INetCfgClass( iface );
++    struct component *component;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_w(id), ret );
++
++    if (!id) return E_POINTER;
++    if (ret) *ret = NULL;
++    if (!class->config->initialized) return NETCFG_E_NOT_INITIALIZED;
++    if (!(component = find_component( class->config, class->class, id ))) return S_FALSE;
++    if (!ret) return S_OK;
++    *ret = &component->INetCfgComponent_iface;
++    INetCfgComponent_AddRef( *ret );
++    return S_OK;
++}
++
++static HRESULT WINAPI class_EnumComponents( INetCfgClass *iface, IEnumNetCfgComponent **ret )
++{
++    struct class *class = impl_from_INetCfgClass( iface );
++
++    TRACE( "%p, %p\n", iface, ret );
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (!class->config->initialized) return NETCFG_E_NOT_INITIALIZED;
++    return enum_components( class->config, class->class, ret );
++}
++
++static const INetCfgClassVtbl class_vtbl =
++{
++    class_QueryInterface,
++    class_AddRef,
++    class_Release,
++    class_FindComponent,
++    class_EnumComponents,
++};
++
++static struct class *impl_from_INetCfgClassSetup2( INetCfgClassSetup2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct class, INetCfgClassSetup2_iface );
++}
++
++static HRESULT WINAPI setup_QueryInterface( INetCfgClassSetup2 *iface, REFIID riid, void **ret )
++{
++    return INetCfgClass_QueryInterface( &impl_from_INetCfgClassSetup2( iface )->INetCfgClass_iface, riid, ret );
++}
++
++static ULONG WINAPI setup_AddRef( INetCfgClassSetup2 *iface )
++{
++    return INetCfgClass_AddRef( &impl_from_INetCfgClassSetup2( iface )->INetCfgClass_iface );
++}
++
++static ULONG WINAPI setup_Release( INetCfgClassSetup2 *iface )
++{
++    return INetCfgClass_Release( &impl_from_INetCfgClassSetup2( iface )->INetCfgClass_iface );
++}
++
++static HRESULT WINAPI setup_SelectAndInstall( INetCfgClassSetup2 *iface, HWND parent, OBO_TOKEN *token, INetCfgComponent **ret )
++{
++    struct class *class = impl_from_INetCfgClassSetup2( iface );
++
++    FIXME( "%p, %p, %p, %p: there is no dialog for this\n", iface, parent, token, ret );
++
++    if (ret) *ret = NULL;
++    return class->class == CLASS_ADAPTER ? E_INVALIDARG : E_NOTIMPL;
++}
++
++/* the part with the notify object, which only knows about what is already in the registry */
++static HRESULT prepare_component( struct component *component, DWORD flags, DWORD build, const WCHAR *answer_file,
++                                  const WCHAR *answer_sections )
++{
++    HRESULT hr;
++
++    load_notify_object( component, TRUE );
++    if (!component->setup) return S_OK;
++    hr = INetCfgComponentSetup_Install( component->setup, flags );
++    TRACE( "%s: hr %#lx\n", debugstr_w(component->id), hr );
++    if (SUCCEEDED( hr ) && build) INetCfgComponentSetup_Upgrade( component->setup, flags, build );
++    if (SUCCEEDED( hr ) && answer_file && answer_sections)
++        INetCfgComponentSetup_ReadAnswerFile( component->setup, answer_file, answer_sections );
++    return hr;
++}
++
++static HRESULT WINAPI setup_Install( INetCfgClassSetup2 *iface, const WCHAR *id, OBO_TOKEN *token, DWORD flags, DWORD build,
++                                     const WCHAR *answer_file, const WCHAR *answer_sections, INetCfgComponent **ret )
++{
++    struct class *class = impl_from_INetCfgClassSetup2( iface );
++    WCHAR name[256], display[256], path[MAX_PATH] = L"";
++    struct config *config = class->config;
++    struct component *component = NULL;
++    struct inf_component *source;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p, %#lx, %lu, %s, %s, %p\n", iface, debugstr_w(id), token, flags, build, debugstr_w(answer_file),
++           debugstr_w(answer_sections), ret );
++
++    if (ret) *ret = NULL;
++    if (!id) return E_POINTER;
++    if (class->class != CLASS_ADAPTER)
++    {
++        if (!token) return E_INVALIDARG;
++        if (FAILED( hr = get_reference_name( token, name, display, ARRAY_SIZE(name) ) )) return hr;
++    }
++    if (FAILED( hr = check_writable( config ) )) return hr;
++
++    load_notify_objects( config );
++    if (class->class == CLASS_ADAPTER) hr = install_adapter( config, id, &component );
++    else if ((component = find_component( config, class->class, id ))) hr = S_OK;
++    else
++    {
++        if (!(source = malloc( sizeof(*source) ))) return E_OUTOFMEMORY;
++        if (!find_inf_component( class->class, id, source ))
++        {
++            WARN( "there is no INF file for %s\n", debugstr_w(id) );
++            hr = HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++        }
++        else hr = install_inf_component( class->class, source, path );
++        free( source );
++        if (hr == NETCFG_E_DUPLICATE_INSTANCEID) return hr;
++        if (SUCCEEDED( hr ) && !(component = load_component( config, class->class, path ))) hr = E_FAIL;
++        if (FAILED( hr ))
++        {
++            if (*path) RegDeleteTreeW( HKEY_LOCAL_MACHINE, path );
++            return hr;
++        }
++        component->installed = TRUE;
++        hr = prepare_component( component, flags, build, answer_file, answer_sections );
++        if (FAILED( hr ))
++        {
++            remove_component( component );
++            return hr;
++        }
++    }
++    if (FAILED( hr )) return hr;
++    add_reference( component, token );
++    if (component->installed || class->class == CLASS_ADAPTER)
++    {
++        notify_component( component, NCN_ADD );
++        update_paths( config, TRUE );
++    }
++    if (ret)
++    {
++        *ret = &component->INetCfgComponent_iface;
++        INetCfgComponent_AddRef( *ret );
++    }
++    return hr;
++}
++
++static HRESULT WINAPI setup_DeInstall( INetCfgClassSetup2 *iface, INetCfgComponent *item, OBO_TOKEN *token, WCHAR **left )
++{
++    struct class *class = impl_from_INetCfgClassSetup2( iface );
++    struct component *component;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %p, %p\n", iface, item, token, left );
++
++    if (left) *left = NULL;
++    if (!item) return E_POINTER;
++    component = impl_from_INetCfgComponent( item );
++    if (component->class != class->class || (!token && component->class != CLASS_ADAPTER)) return E_INVALIDARG;
++    if (FAILED( hr = check_writable( class->config ) )) return hr;
++    if (component->config != class->config || component->removed) return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++    if (component->class != CLASS_ADAPTER && remove_reference( component, token, left )) return NETCFG_S_STILL_REFERENCED;
++
++    load_notify_objects( class->config );
++    component->removed = TRUE;
++    update_paths( class->config, TRUE );
++    notify_component( component, NCN_REMOVE );
++    if (component->setup) INetCfgComponentSetup_Removing( component->setup );
++    return S_OK;
++}
++
++static HRESULT WINAPI setup_UpdateNonEnumeratedComponent( INetCfgClassSetup2 *iface, INetCfgComponent *item, DWORD flags,
++                                                          DWORD build )
++{
++    struct class *class = impl_from_INetCfgClassSetup2( iface );
++    struct inf_component *source;
++    struct component *component;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %#lx, %lu\n", iface, item, flags, build );
++
++    if (!item) return E_POINTER;
++    component = impl_from_INetCfgComponent( item );
++    if (component->class != class->class || class->class == CLASS_ADAPTER) return E_INVALIDARG;
++    if (FAILED( hr = check_writable( class->config ) )) return hr;
++    if (component->config != class->config || component->removed) return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++
++    if (!(source = malloc( sizeof(*source) ))) return E_OUTOFMEMORY;
++    if (find_inf_component( class->class, component->id, source ))
++    {
++        /* its driver can only be replaced when it isn't running */
++        stop_component( component );
++        hr = install_inf_component( class->class, source, component->path );
++        component->installed = TRUE;
++    }
++    else hr = HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++    free( source );
++    if (SUCCEEDED( hr )) notify_component( component, NCN_UPDATE );
++    return hr;
++}
++
++static const INetCfgClassSetup2Vtbl setup_vtbl =
++{
++    setup_QueryInterface,
++    setup_AddRef,
++    setup_Release,
++    setup_SelectAndInstall,
++    setup_Install,
++    setup_DeInstall,
++    setup_UpdateNonEnumeratedComponent,
++};
++
++HRESULT create_class( struct config *config, enum component_class id, REFIID riid, void **ret )
++{
++    struct class *class;
++    HRESULT hr;
++
++    if (!(class = calloc( 1, sizeof(*class) ))) return E_OUTOFMEMORY;
++    class->INetCfgClass_iface.lpVtbl = &class_vtbl;
++    class->INetCfgClassSetup2_iface.lpVtbl = &setup_vtbl;
++    class->ref = 1;
++    class->config = config;
++    class->class = id;
++    INetCfg_AddRef( &config->INetCfg_iface );
++    hr = INetCfgClass_QueryInterface( &class->INetCfgClass_iface, riid, ret );
++    INetCfgClass_Release( &class->INetCfgClass_iface );
++    return hr;
++}
+diff --git a/dlls/netcfgx/tests/netcfgx.c b/dlls/netcfgx/tests/netcfgx.c
+index ab8104fa..45e58573 100644
+--- a/dlls/netcfgx/tests/netcfgx.c
++++ b/dlls/netcfgx/tests/netcfgx.c
+@@ -54,17 +54,17 @@ static void create_configuration(void)
+ 
+         /* AcquireWriteLock needs to be run before Initialize */
+         hr = INetCfgLock_AcquireWriteLock(netlock, 5000, L"MY CLIENT", &client);
+-        todo_wine ok(hr == NETCFG_E_ALREADY_INITIALIZED || hr == E_ACCESSDENIED, "got 0x%08lx\n", hr);
++        ok(hr == NETCFG_E_ALREADY_INITIALIZED || hr == E_ACCESSDENIED, "got 0x%08lx\n", hr);
+ 
+         hr =  INetCfg_FindComponent(config, L"MS_TCPIP", &component);
+-        todo_wine ok(hr == S_OK, "got 0x%08lx\n", hr);
++        ok(hr == S_OK, "got 0x%08lx\n", hr);
+         if(hr == S_OK)
+         {
+             INetCfgComponent_Release(component);
+         }
+ 
+         hr = INetCfg_Apply(config);
+-        todo_wine ok(hr == S_OK || hr == NETCFG_E_NO_WRITE_LOCK, "got 0x%08lx\n", hr);
++        ok(hr == S_OK || hr == NETCFG_E_NO_WRITE_LOCK, "got 0x%08lx\n", hr);
+ 
+         hr = INetCfg_Uninitialize(config);
+         ok(hr == S_OK, "got 0x%08lx\n", hr);
+@@ -77,6 +77,96 @@ static void create_configuration(void)
+     }
+ }
+ 
++static void test_components(void)
++{
++    static const GUID classes[] =
++    {
++        { 0x4d36e972, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } },
++        { 0x4d36e973, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } },
++        { 0x4d36e974, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } },
++        { 0x4d36e975, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } },
++    };
++    INetCfgComponentBindings *bindings;
++    IEnumNetCfgBindingPath *paths;
++    IEnumNetCfgComponent *components;
++    INetCfgComponent *component, *found;
++    INetCfgClass *class;
++    DWORD characteristics;
++    ULONG count, depth;
++    INetCfgBindingPath *path;
++    INetCfg *config;
++    unsigned int i;
++    WCHAR *str;
++    HRESULT hr;
++    GUID guid;
++
++    hr = CoCreateInstance( &CLSID_CNetCfg, NULL, CLSCTX_ALL, &IID_INetCfg, (void **)&config );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    hr = INetCfg_Uninitialize( config );
++    ok( hr == NETCFG_E_NOT_INITIALIZED, "got %#lx\n", hr );
++    hr = INetCfg_FindComponent( config, L"ms_tcpip", &component );
++    ok( hr == NETCFG_E_NOT_INITIALIZED, "got %#lx\n", hr );
++
++    hr = INetCfg_Initialize( config, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = INetCfg_Initialize( config, NULL );
++    ok( hr == NETCFG_E_ALREADY_INITIALIZED, "got %#lx\n", hr );
++    hr = INetCfg_FindComponent( config, L"no_such_component", &component );
++    ok( hr == S_FALSE, "got %#lx\n", hr );
++
++    for (i = 0; i < ARRAY_SIZE(classes); i++)
++    {
++        hr = INetCfg_EnumComponents( config, &classes[i], &components );
++        ok( hr == S_OK, "%u: got %#lx\n", i, hr );
++        hr = INetCfg_QueryNetCfgClass( config, &classes[i], &IID_INetCfgClass, (void **)&class );
++        ok( hr == S_OK, "%u: got %#lx\n", i, hr );
++        while (IEnumNetCfgComponent_Next( components, 1, &component, &count ) == S_OK)
++        {
++            ok( count == 1, "got %lu\n", count );
++            hr = INetCfgComponent_GetClassGuid( component, &guid );
++            ok( hr == S_OK && IsEqualGUID( &guid, &classes[i] ), "got %#lx, %s\n", hr, wine_dbgstr_guid(&guid) );
++            hr = INetCfgComponent_GetInstanceGuid( component, &guid );
++            ok( hr == S_OK, "got %#lx\n", hr );
++            hr = INetCfgComponent_GetCharacteristics( component, &characteristics );
++            ok( hr == S_OK, "got %#lx\n", hr );
++            hr = INetCfgComponent_GetDisplayName( component, &str );
++            ok( hr == S_OK && *str, "got %#lx\n", hr );
++            CoTaskMemFree( str );
++            hr = INetCfgComponent_GetId( component, &str );
++            ok( hr == S_OK && *str, "got %#lx\n", hr );
++            winetest_push_context( "%s", wine_dbgstr_w(str) );
++            hr = INetCfgClass_FindComponent( class, str, &found );
++            ok( hr == S_OK, "got %#lx\n", hr );
++            if (hr == S_OK) INetCfgComponent_Release( found );
++            CoTaskMemFree( str );
++
++            hr = INetCfgComponent_QueryInterface( component, &IID_INetCfgComponentBindings, (void **)&bindings );
++            ok( hr == S_OK, "got %#lx\n", hr );
++            hr = INetCfgComponentBindings_EnumBindingPaths( bindings, EBP_BELOW, &paths );
++            ok( hr == S_OK, "got %#lx\n", hr );
++            while (IEnumNetCfgBindingPath_Next( paths, 1, &path, NULL ) == S_OK)
++            {
++                hr = INetCfgBindingPath_GetDepth( path, &depth );
++                ok( hr == S_OK && depth >= 2, "got %#lx, %lu\n", hr, depth );
++                hr = INetCfgBindingPath_IsEnabled( path );
++                ok( hr == S_OK || hr == S_FALSE, "got %#lx\n", hr );
++                INetCfgBindingPath_Release( path );
++            }
++            IEnumNetCfgBindingPath_Release( paths );
++            INetCfgComponentBindings_Release( bindings );
++            INetCfgComponent_Release( component );
++            winetest_pop_context();
++        }
++        INetCfgClass_Release( class );
++        IEnumNetCfgComponent_Release( components );
++    }
++
++    hr = INetCfg_Uninitialize( config );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    INetCfg_Release( config );
++}
++
+ START_TEST(netcfgx)
+ {
+     HRESULT hr;
+@@ -87,6 +177,7 @@ START_TEST(netcfgx)
+         return;
+ 
+     create_configuration();
++    test_components();
+ 
+     CoUninitialize();
+ }
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index f446b143..31d4c002 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -365,6 +365,15 @@ HKLM,System\CurrentControlSet\Control\Class\{4d36e96f-e325-11ce-bfc1-08002be1031
+ HKLM,System\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318},,,"Network adapters"
+ HKLM,System\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318},"Class",,"Net"
+ HKLM,System\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318},"Installer32",,"NetCfgx.dll,NetClassInstaller"
++HKLM,System\CurrentControlSet\Control\Class\{4d36e973-e325-11ce-bfc1-08002be10318},,,"Network clients"
++HKLM,System\CurrentControlSet\Control\Class\{4d36e973-e325-11ce-bfc1-08002be10318},"Class",,"NetClient"
++HKLM,System\CurrentControlSet\Control\Class\{4d36e973-e325-11ce-bfc1-08002be10318},"NoInstallClass",,"1"
++HKLM,System\CurrentControlSet\Control\Class\{4d36e974-e325-11ce-bfc1-08002be10318},,,"Network services"
++HKLM,System\CurrentControlSet\Control\Class\{4d36e974-e325-11ce-bfc1-08002be10318},"Class",,"NetService"
++HKLM,System\CurrentControlSet\Control\Class\{4d36e974-e325-11ce-bfc1-08002be10318},"NoInstallClass",,"1"
++HKLM,System\CurrentControlSet\Control\Class\{4d36e975-e325-11ce-bfc1-08002be10318},,,"Network protocols"
++HKLM,System\CurrentControlSet\Control\Class\{4d36e975-e325-11ce-bfc1-08002be10318},"Class",,"NetTrans"
++HKLM,System\CurrentControlSet\Control\Class\{4d36e975-e325-11ce-bfc1-08002be10318},"NoInstallClass",,"1"
+ HKLM,System\CurrentControlSet\Control\Class\{4d36e978-e325-11ce-bfc1-08002be10318},,,"Ports (COM & LPT)"
+ HKLM,System\CurrentControlSet\Control\Class\{4d36e978-e325-11ce-bfc1-08002be10318},"Class",,"Ports"
+ HKLM,System\CurrentControlSet\Control\Class\{4d36e978-e325-11ce-bfc1-08002be10318},"Installer32",,"MsPorts.Dll,PortsClassInstaller"
+@@ -380,6 +389,30 @@ HKLM,System\CurrentControlSet\Control\Class\{88bae032-5a81-49f0-bc3d-a4ff138216d
+ HKLM,System\CurrentControlSet\Control\Class\{88bae032-5a81-49f0-bc3d-a4ff138216d6},"Class",,"USBDevice"
+ HKLM,System\CurrentControlSet\Control\Class\{d61ca365-5af4-4486-998b-9db4734c6ca3},,,"Xbox 360 Peripherals"
+ HKLM,System\CurrentControlSet\Control\Class\{d61ca365-5af4-4486-998b-9db4734c6ca3},"Class",,"XnaComposite"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{6a0c1f52-93b7-4d5e-a1c8-2f7d40e35b91},"Characteristics",0x10001,0xa0
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{6a0c1f52-93b7-4d5e-a1c8-2f7d40e35b91},"ComponentId",,"ms_tcpip"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{6a0c1f52-93b7-4d5e-a1c8-2f7d40e35b91},"Description",,"Internet Protocol Version 4 (TCP/IPv4)"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{6a0c1f52-93b7-4d5e-a1c8-2f7d40e35b91}\Ndi,"Service",,"Tcpip"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{6a0c1f52-93b7-4d5e-a1c8-2f7d40e35b91}\Ndi\Interfaces,"UpperRange",,"tdi"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{6a0c1f52-93b7-4d5e-a1c8-2f7d40e35b91}\Ndi\Interfaces,"LowerRange",,"ndis5"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{b9e4d7a3-05c6-4f18-8e2d-71a3c69f0d42},"Characteristics",0x10001,0xa0
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{b9e4d7a3-05c6-4f18-8e2d-71a3c69f0d42},"ComponentId",,"ms_tcpip6"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{b9e4d7a3-05c6-4f18-8e2d-71a3c69f0d42},"Description",,"Internet Protocol Version 6 (TCP/IPv6)"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{b9e4d7a3-05c6-4f18-8e2d-71a3c69f0d42}\Ndi,"Service",,"Tcpip6"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{b9e4d7a3-05c6-4f18-8e2d-71a3c69f0d42}\Ndi\Interfaces,"UpperRange",,"tdi"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e975-e325-11ce-bfc1-08002be10318}\{b9e4d7a3-05c6-4f18-8e2d-71a3c69f0d42}\Ndi\Interfaces,"LowerRange",,"ndis5"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e973-e325-11ce-bfc1-08002be10318}\{3d81f6ce-4a27-49b0-b5f3-9c0e82d7164a},"Characteristics",0x10001,0x80
++HKLM,System\CurrentControlSet\Control\Network\{4d36e973-e325-11ce-bfc1-08002be10318}\{3d81f6ce-4a27-49b0-b5f3-9c0e82d7164a},"ComponentId",,"ms_msclient"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e973-e325-11ce-bfc1-08002be10318}\{3d81f6ce-4a27-49b0-b5f3-9c0e82d7164a},"Description",,"Client for Microsoft Networks"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e973-e325-11ce-bfc1-08002be10318}\{3d81f6ce-4a27-49b0-b5f3-9c0e82d7164a}\Ndi,"Service",,"LanmanWorkstation"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e973-e325-11ce-bfc1-08002be10318}\{3d81f6ce-4a27-49b0-b5f3-9c0e82d7164a}\Ndi\Interfaces,"UpperRange",,"winnet5"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e973-e325-11ce-bfc1-08002be10318}\{3d81f6ce-4a27-49b0-b5f3-9c0e82d7164a}\Ndi\Interfaces,"LowerRange",,"tdi"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e974-e325-11ce-bfc1-08002be10318}\{e57b20d9-c81f-4b36-9a74-0d5f6e13a8c2},"Characteristics",0x10001,0x80
++HKLM,System\CurrentControlSet\Control\Network\{4d36e974-e325-11ce-bfc1-08002be10318}\{e57b20d9-c81f-4b36-9a74-0d5f6e13a8c2},"ComponentId",,"ms_server"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e974-e325-11ce-bfc1-08002be10318}\{e57b20d9-c81f-4b36-9a74-0d5f6e13a8c2},"Description",,"File and Printer Sharing for Microsoft Networks"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e974-e325-11ce-bfc1-08002be10318}\{e57b20d9-c81f-4b36-9a74-0d5f6e13a8c2}\Ndi,"Service",,"LanmanServer"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e974-e325-11ce-bfc1-08002be10318}\{e57b20d9-c81f-4b36-9a74-0d5f6e13a8c2}\Ndi\Interfaces,"UpperRange",,"winnet5"
++HKLM,System\CurrentControlSet\Control\Network\{4d36e974-e325-11ce-bfc1-08002be10318}\{e57b20d9-c81f-4b36-9a74-0d5f6e13a8c2}\Ndi\Interfaces,"LowerRange",,"tdi"
+ HKLM,System\CurrentControlSet\Control\NetworkProvider\Order,"ProviderOrder",2,"LanmanWorkstation"
+ 
+ [CurrentVersion]
+-- 
+2.43.0
+
