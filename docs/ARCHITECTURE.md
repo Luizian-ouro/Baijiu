@@ -168,6 +168,27 @@ errors that Wine 12.0-rc3 has as well are fixed: the first call of a function in
 lost its floating-point arguments, and the name of a sound device that isn't there any more grew with
 each start of a program.
 
+### Fewer requests
+
+Most of the time that a small program needs is spent on starting it, and most of that on requests to `wineserver`. What they are saved with:
+
+* **Things that belong together come together.** The reply to a request that makes a handle for a file or a section brings the file
+  descriptor along, and for a section also what is necessary to map it. `open_image_mapping` opens a DLL and makes its section in one go. An fd that nobody uses
+  costs 2 to 3 microseconds, a request much more.
+* **The volume of a file** (`get_mountmgr_fs_info()` in `ntdll/unix/file.c`) used to be a question to the mount manager, which is a driver in another
+  process, for each `GetFileInformationByHandle()`. `ntdll` keeps the answers. `mountmgr.sys` counts changes of drives and volumes in
+  `KUSER_SHARED_DATA.DismountCount`, which each process can read; the file with a volume's label is looked at each time.
+* **Names in directories** (`find_file_in_dir()`): a name that isn't there as it is written may be there in another case, so a file that doesn't exist
+  means reading its whole directory. From the second time on, `ntdll` keeps the names, and compares the time stamps of the directory each time.
+  Only for local file systems, whose time stamps can be relied on, and only if the last change is more than 3 seconds ago, so that the next one must get
+  another time stamp.
+* **New processes** share the memory of the one that starts them until they run the loader, as with `vfork()`. Everything that needs memory
+  (arguments, environment, paths) is prepared before, because the child must not change any. `fork()` copies the page tables: 60 milliseconds for a
+  program that uses 500 MB.
+* **Things that few programs need** are done when they are needed: loading fonts, the names of the time zone.
+
+File system filters still see everything: if there are any, information by name opens the file.
+
 ### Libraries that programs bring with them
 
 A program finds a library in its own directory before those of Windows. Proton nevertheless uses its own
@@ -664,6 +685,27 @@ What differs from Windows, for all file systems:
   cache.
 * Shares can only come from the 64-bit or the 32-bit drivers, not from both at the same time.
 
+#### Storage adapters (`storport.sys`, `disk.sys`, `cdrom.sys`)
+
+A miniport is a driver that knows only how to handle SCSI commands. Everything else is in Microsoft's library
+`storport.sys`: it is the driver of the adapter's device for the PnP manager, asks the miniport which units there are,
+makes a device for each, queues the requests, and tells the miniport when something takes too long or goes away. LSW has a
+library with the same functions for *virtual* miniports, those without hardware. The miniport's functions are called as on
+Windows: `HwStorStartIo` with the lock or without it, depending on the synchronization that the miniport wants, and
+completed requests are finished in a DPC, never inside of the miniport's call.
+
+`disk.sys` is the driver for units that are disks. It does what `disk.sys`, `partmgr.sys` and `volmgr.sys` do together on
+Windows: `\Device\HarddiskN\DR0` for the whole disk, and a volume `\Device\HarddiskVolumeN` for every partition in the
+table. The volumes are announced to the mount manager, which gives them letters, and the first program that opens a file
+there lets `diskfs.sys` or another file system driver mount them. A disk without a partition table gets no volume, unless
+it's a removable one, as on Windows. The numbers follow those of the disks of Linux, which no driver can write to. When a
+program changes the table, only the volumes of partitions that have changed go away. `cdrom.sys` is the same program for
+CD-ROM drives, which have no partitions.
+
+When a disk goes away, the PnP manager sends the requests about it to the mounted file system first. It writes what it
+still has in memory when the removal is an orderly one, and gives up the volume. For removable media, the file system asks
+the drive at every open whether it still has the same medium.
+
 #### Disks of Linux (`mountmgr.sys`)
 
 `sysfs.c` collects what sysfs and the database of udev have, which every user may read, and `harddisk.c`
@@ -1125,6 +1167,27 @@ only known at run time; programs that use wgpu with Direct3D 12 don't start with
   last image is shown again.
 * A minimized full screen window of Direct3D 9 has no client area. Games look at that to see that they are minimized.
 * DXVK's threads keep their DLL loaded. Programs unload `d3d9.dll` while a device is still there, and then the threads ran into code that was gone.
+* `Present1()` with dirty rectangles, where the swap chain doesn't allow it, is refused before an image is
+  taken. The next `Present()` waited for ever otherwise.
+* While one thread changes to full screen, the thread of the window doesn't wait for it. The change sends
+  messages to the window, and both waited for each other if its procedure used the swap chain.
+* Alt+Enter changes to full screen and back, unless the program refuses it with `MakeWindowAssociation()`.
+  A keyboard hook in the thread of the window does this; it sees real key strokes, not posted messages.
+* `RegisterOcclusionStatusWindow()` and `RegisterOcclusionStatusEvent()`: programs stop drawing when their
+  window is minimized and wait for this notice.
+* `IDXGIFactory1::IsCurrent()`, `GetRestrictToOutput()` and swap chain descriptions that Windows refuses.
+* Shared textures: keyed mutexes with drivers that can't share semaphores, handles with security attributes
+  (which programs need for handles that child processes inherit), and `OpenSharedResourceByName()`.
+* `d3d11.dll` and `dxgi.dll` have the D3DKMT functions of `gdi32.dll`, as on Windows.
+* Desktop duplication (`DuplicateOutput()`, `DuplicateOutput1()`), for remote control and screen recorders. It
+  reads the screen with GDI and compares it with the last image in tiles of 32x32 pixels to find what has
+  changed. There are no move rectangles, the image is always B8G8R8A8, and it is never in system memory.
+  The screen is read once per refresh, but for at most half of the time, and a third as often when nothing has
+  changed for a second. Changes of the display mode end the duplication, as on Windows.
+  On desktops that aren't on the screen it fails with `E_ACCESSDENIED`. Pointers of other processes are
+  returned as an arrow, because Wine keeps the images of cursors in the process that has loaded them.
+* There is a message or event right after `RegisterOcclusionStatusWindow()` or `RegisterOcclusionStatusEvent()`,
+  which some programs wait for before they draw.
 
 That compositor also puts its shaders together at run time, from functions of a compiled library.
 `d3dcompiler_47.dll` does this now: every call of a function in the graph gets registers of its own,
@@ -1132,3 +1195,10 @@ the resources get the slots that the program asked for, and the inputs and outpu
 Microsoft's linker places them, because the two shaders of a pipeline are linked one by one and
 have to agree. For the 230 functions in the two libraries of that compositor the signatures were
 the same as Microsoft's, and so were the pixels drawn with them (up to rounding).
+
+`patches/vkd3d-proton` has these:
+
+* An empty blob makes an empty pipeline library. Programs pass their cache file, which is empty at first.
+* `OpenExistingHeapFromFileMapping()` keeps the memory mapped as long as the heap exists.
+* Shared handles with a name or security attributes, and `OpenSharedHandleByName()`.
+* The index of the back buffer starts from 0 after `ResizeBuffers()`.

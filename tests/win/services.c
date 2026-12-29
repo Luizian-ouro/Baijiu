@@ -800,7 +800,10 @@ int main( void )
 
         wcscpy( log_path, argv[2] );
         if (argc > 3) lstrcpynW( kind, argv[3], ARRAYSIZE(kind) );
-        return !StartServiceCtrlDispatcherW( table );
+        if (!StartServiceCtrlDispatcherW( table )) return 1;
+        /* the next service with this name doesn't have to wait for the end of the process */
+        if (!wcscmp( kind, L"account" )) Sleep( 1000 );
+        return 0;
     }
 
     if (argc >= 4 && !wcscmp( argv[1], L"whoami" ))

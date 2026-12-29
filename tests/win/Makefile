@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent display d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench filebench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dxgi duplication dcomp transparent display d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testdisk$(a).sys $(O)/testinput$(a).sys $(O)/testusb$(a).sys)
@@ -110,6 +110,12 @@ CONSOLE += ks
 TARGETS += $(foreach a,32 64,$(O)/ks$(a).exe $(O)/testks$(a).sys)
 endif
 
+# storage adapters, whose headers mingw has only in part
+ifneq ($(and $(wildcard $(WINESRC)/dlls/storport.sys/queue.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += stor
+TARGETS += $(foreach a,32 64,$(O)/stor$(a).exe $(O)/teststor$(a).sys $(O)/teststorx$(a).sys)
+endif
+
 # notifications need the headers that Wine's build makes
 ifneq ($(and $(wildcard $(WINESRC)/dlls/wpnapps/toast.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += toast
@@ -146,6 +152,8 @@ vigem_LIBS = -lsetupapi -lhid -lxinput1_3 -ldinput8 -ldxguid
 d3d9_LIBS = -ld3d9 -ld3d10 -ldxgi -ld3dcompiler_47
 d3d11_LIBS = -ld3d11 -ldxgi -ld3dcompiler_47
 d3d12_LIBS = -ld3d12 -ldxgi -ld3dcompiler_47
+dxgi_LIBS = -lgdi32 -ld3d11 -ld3d12 -ldxgi -ldxguid
+duplication_LIBS = -lgdi32 -ld3d11 -ldxgi -ldxguid
 dcomp_LIBS = -ld3d11 -ld2d1 -ldxgi -ldcomp -lgdi32
 propsys_LIBS = -loleaut32 -lpropsys
 listgroup_LIBS = -lgdi32
@@ -187,6 +195,7 @@ audio_LIBS = -lsetupapi -lnewdev -lwinmm -lksuser -lksguid -ladvapi32
 toast_LIBS = -lruntimeobject -ladvapi32
 inputfilter_LIBS = -lsetupapi -ladvapi32 -lhid
 disks_LIBS = -ladvapi32
+stor_LIBS = -lsetupapi -lcfgmgr32 -lnewdev -ladvapi32
 diskinfo_LIBS = -lntdll -lsetupapi -lcfgmgr32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
@@ -282,7 +291,7 @@ $(O)/callout32.exe $(O)/callout64.exe: testwfp.h
 $(O)/connections32.exe $(O)/connections64.exe: testale.h
 $(O)/streams32.exe $(O)/streams64.exe: teststm.h
 
-$(foreach l,ndis fwpkclnt netio portcls ks,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
+$(foreach l,ndis fwpkclnt netio portcls ks storport,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
 	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
 WFPLIBS = $(call WINELIB,fwpkclnt,$(1)) $(call WINELIB,ndis,$(1))
 WFPDRV_DEPS = $(wildcard wfpcompat/*.h) $(FWPSHDRS) $(FWPHDRS) $(O)/include/fwpstypes.h $(O)/include/ntddndis.h
@@ -325,6 +334,19 @@ $(O)/testwsk32.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,i386)
 $(O)/testwsk64.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,x86_64)
 	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,netio,x86_64) -lntoskrnl -lhal -lgcc
+
+$(O)/stor32.exe $(O)/stor64.exe: teststor.h isoimage.h
+$(O)/include/ddk/storport.h: $(WINESRC)/include/ddk/storport.h
+	mkdir -p $(@D)
+	cp $< $@
+STORFLAGS = -DWINAPIV=__cdecl -I$(O)/include
+$(O)/teststorx32.sys $(O)/teststorx64.sys: STORFLAGS += -DEXTENDED_REQUESTS=1
+$(O)/teststor32.sys $(O)/teststorx32.sys: teststor.c teststor.h $(O)/include/ddk/storport.h $(call WINELIB,storport,i386) | $(O)
+	$(CC32) $(CFLAGS) $(STORFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+		$(call WINELIB,storport,i386) -lntoskrnl -lhal -lgcc
+$(O)/teststor64.sys $(O)/teststorx64.sys: teststor.c teststor.h $(O)/include/ddk/storport.h $(call WINELIB,storport,x86_64) | $(O)
+	$(CC64) $(CFLAGS) $(STORFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+		$(call WINELIB,storport,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/audio32.exe $(O)/audio64.exe: testaudio.h
 # it is in C++, like most drivers of this kind

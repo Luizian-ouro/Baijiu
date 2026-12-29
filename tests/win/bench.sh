@@ -16,6 +16,8 @@ measure() {	# name environment...
 		env "$@" "$lsw" "$top/build/win/args64.exe" < /dev/null >/dev/null 2>&1
 		echo "== $name"
 		env "$@" "$lsw" "$top/build/win/bench$a.exe" "${SECONDS_EACH:-1}" 2>&1 | tr -d '\r'
+		# starting programs, and files
+		[ -n "$NO_FILES" ] || env "$@" "$lsw" "$top/build/win/filebench$a.exe" 2>&1 | tr -d '\r'
 	done
 	"$lsw" kill
 	sleep 1

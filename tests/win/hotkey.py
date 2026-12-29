@@ -248,7 +248,8 @@ def main():
     lines = keys("alt+F9", kinds=("key", "syscommand"))
     check("the key was taken", switcher.used, 1)
     check("Alt+key of the window manager", [line for line in lines if line in ("key down 78", "syscommand f100")], [])
-    check("Alt is released", ("key up 12" in lines, program.command("state")), (True, "state"))
+    check("Alt is released", "released" if "key up 12" in lines else lines, "released")
+    check("state after that", program.command("state"), "state")
     check("Alt alone again", keys("alt", kinds="syscommand"), ["syscommand f100"])
 
     # changing and giving back hotkeys

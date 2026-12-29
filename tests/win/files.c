@@ -187,6 +187,40 @@ static void test_lock_waits(void)
 	CHECK(DeleteFileW(path(L"locks")));
 }
 
+/* Make a drive of a directory, or remove it again without one. Windows has no such request. */
+static BOOL define_drive(WCHAR letter, const WCHAR *directory)
+{
+	struct {
+		ULONG size, type, fs_type;
+		DWORD serial;
+		ULONGLONG unix_dev;
+		WCHAR letter;
+		USHORT mount_point, device, label;
+		char path[MAX_PATH * 3];
+	} drive = { .letter = letter, .type = DRIVE_NO_ROOT_DIR };
+	char *(CDECL *get_unix_name)(const WCHAR *) =
+		(void *)GetProcAddress(GetModuleHandleW(L"kernel32"), "wine_get_unix_file_name");
+	HANDLE manager;
+	char *name;
+	DWORD size;
+	BOOL ret;
+
+	if (directory) {
+		if (!get_unix_name || !(name = get_unix_name(directory)))
+			return FALSE;
+		lstrcpynA(drive.path, name, sizeof(drive.path));
+		HeapFree(GetProcessHeap(), 0, name);
+		drive.type = DRIVE_FIXED;
+		drive.mount_point = offsetof(__typeof__(drive), path);
+	}
+	manager = CreateFileW(MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+			      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+	ret = DeviceIoControl(manager, CTL_CODE(MOUNTMGRCONTROLTYPE, 32, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS),
+			      &drive, sizeof(drive), NULL, 0, &size, NULL);
+	CloseHandle(manager);
+	return ret;
+}
+
 static int child(int argc, WCHAR **argv)
 {
 	OVERLAPPED ov = {0};
@@ -194,6 +228,15 @@ static int child(int argc, WCHAR **argv)
 
 	if (argc < 3)
 		return 1;
+	if (!wcscmp(argv[1], L"drive"))
+		return !define_drive(argv[2][0], argc > 3 ? argv[3] : NULL);
+	if (!wcscmp(argv[1], L"label") && argc > 3) {
+		WCHAR root[4] = { argv[2][0], ':', '\\', 0 };
+
+		return !SetVolumeLabelW(root, argv[3]);
+	}
+	if (!wcscmp(argv[1], L"move") && argc > 3)
+		return !MoveFileW(argv[2], argv[3]);
 	file = CreateFileW(argv[2], GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE |
 			   FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
 	event = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"lsw_files_locked");
@@ -533,6 +576,302 @@ static void test_sparse(void)
 	CloseHandle(file);
 }
 
+static BOOL write_text(const WCHAR *name, const char *text)
+{
+	HANDLE file = CreateFileW(path(name), GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+	DWORD size;
+	BOOL ret = WriteFile(file, text, lstrlenA(text), &size, NULL);
+
+	CloseHandle(file);
+	return ret;
+}
+
+static DWORD run_child(const WCHAR *args)
+{
+	HANDLE process = start_child(args);
+	DWORD ret = ~0u;
+
+	WaitForSingleObject(process, 30000);
+	GetExitCodeProcess(process, &ret);
+	CloseHandle(process);
+	return ret;
+}
+
+/* The serial number and the label of the volume that a file is on, however often somebody asks: they have to be
+ * right after another process has changed them. */
+static void test_volume_changes(void)
+{
+	WCHAR label[64], expect[64], args[MAX_PATH * 2], letter;
+	BY_HANDLE_FILE_INFORMATION info;
+	DWORD serial, old_serial, i;
+	char text[64];
+	HANDLE file;
+
+	for (letter = 'Y'; letter > 'D' && (GetLogicalDrives() & (1 << (letter - 'A'))); letter--)
+		;
+	CHECK(CreateDirectoryW(path(L"volume"), NULL));
+	CHECK(write_text(L"volume\\.windows-serial", "12345678\n"));
+	file = create(L"volume\\file", FILE_FLAG_DELETE_ON_CLOSE);
+	for (i = 0; i < 3; i++)
+		CHECK(GetFileInformationByHandle(file, &info));
+	old_serial = info.dwVolumeSerialNumber;
+	CHECK(old_serial != 0x12345678);
+
+	swprintf(args, ARRAYSIZE(args), L"drive %lc \"%ls\"", letter, path(L"volume"));
+	if (run_child(args)) {
+		printf("can't make drives of directories, not checked\n");
+		goto done;
+	}
+	if (GetFileInformationByHandle(file, &info) && info.dwVolumeSerialNumber == old_serial) {
+		Sleep(1100);
+		if (GetFileInformationByHandle(file, &info) && info.dwVolumeSerialNumber == old_serial) {
+			/* on overlayfs files have other device numbers than their directories */
+			printf("the drive of a file isn't found on this file system, not checked\n");
+			define_drive(letter, NULL);
+			goto done;
+		}
+		CHECK(0, "the new drive is found late");
+	}
+	for (i = 0; i < 3; i++) {
+		CHECK(GetFileInformationByHandle(file, &info));
+		CHECK(info.dwVolumeSerialNumber == 0x12345678, "%lx", info.dwVolumeSerialNumber);
+		CHECK(GetVolumeInformationByHandleW(file, label, ARRAYSIZE(label), NULL, NULL, NULL, NULL, 0));
+		CHECK(!label[0], "%ls", label);
+	}
+
+	/* the label is a file, too */
+	for (i = 0; i < 40; i++) {
+		sprintf(text, "label %lu\n", i / 2 % 10);
+		swprintf(expect, ARRAYSIZE(expect), L"label %lu", i / 2 % 10);
+		if (i == 30)	/* old enough to be remembered */
+			Sleep(1500);
+		if (!(i % 2))
+			CHECK(write_text(L"volume\\.windows-label", text));
+		CHECK(GetVolumeInformationByHandleW(file, label, ARRAYSIZE(label), &serial, NULL, NULL, NULL, 0));
+		CHECK(!lstrcmpW(label, expect) && serial == 0x12345678, "%lu: %ls %lx", i, label, serial);
+	}
+	Sleep(1500);
+	for (i = 0; i < 3; i++) {
+		CHECK(GetVolumeInformationByHandleW(file, label, ARRAYSIZE(label), NULL, NULL, NULL, NULL, 0));
+		CHECK(!lstrcmpW(label, expect), "%ls", label);
+	}
+	swprintf(args, ARRAYSIZE(args), L"label %lc other", letter);
+	CHECK(!run_child(args));
+	CHECK(GetVolumeInformationByHandleW(file, label, ARRAYSIZE(label), NULL, NULL, NULL, NULL, 0));
+	CHECK(!lstrcmpW(label, L"other"), "%ls", label);
+	CHECK(DeleteFileW(path(L"volume\\.windows-label")));
+	CHECK(GetVolumeInformationByHandleW(file, label, ARRAYSIZE(label), NULL, NULL, NULL, NULL, 0));
+	CHECK(!label[0], "%ls", label);
+
+	/* another volume with the same letter */
+	CHECK(write_text(L"volume\\.windows-serial", "87654321\n"));
+	swprintf(args, ARRAYSIZE(args), L"drive %lc", letter);
+	CHECK(!run_child(args));
+	CHECK(GetFileInformationByHandle(file, &info));
+	CHECK(info.dwVolumeSerialNumber == old_serial, "%lx %lx", info.dwVolumeSerialNumber, old_serial);
+	swprintf(args, ARRAYSIZE(args), L"drive %lc \"%ls\"", letter, path(L"volume"));
+	CHECK(!run_child(args));
+	CHECK(GetFileInformationByHandle(file, &info));
+	CHECK(info.dwVolumeSerialNumber == 0x87654321, "%lx", info.dwVolumeSerialNumber);
+	CHECK(define_drive(letter, NULL));
+	CHECK(GetFileInformationByHandle(file, &info));
+	CHECK(info.dwVolumeSerialNumber == old_serial, "%lx %lx", info.dwVolumeSerialNumber, old_serial);
+done:
+	CloseHandle(file);
+	CHECK(DeleteFileW(path(L"volume\\.windows-serial")));
+	CHECK(RemoveDirectoryW(path(L"volume")));
+}
+
+/* Information about files that nobody has to open: what newer versions of Python and Node ask for with each stat().
+ * It has to be the same as that of an open file. */
+static void test_information_by_name(void)
+{
+	struct stat_basic {
+		LARGE_INTEGER id, creation, access, write, change, allocation, size;
+		ULONG attributes, tag, links, device_type, characteristics, reserved;
+		LARGE_INTEGER serial;
+		BYTE id128[16];
+	} info, info2;
+	struct {
+		LARGE_INTEGER id, creation, access, write, change, allocation, size;
+		ULONG attributes, tag, links, access_mask;
+	} stat;
+	BOOL (WINAPI *get_info)(const WCHAR *, int, void *, ULONG) =
+		(void *)GetProcAddress(LoadLibraryW(L"api-ms-win-core-file-l2-1-4"), "GetFileInformationByName");
+	NTSTATUS (NTAPI *query)(OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, void *, ULONG, int) =
+		(void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtQueryInformationByName");
+	WCHAR name[MAX_PATH], windows[MAX_PATH], root[4] = { dir[0], ':', '\\', 0 };
+	OBJECT_ATTRIBUTES attr = { .Length = sizeof(attr), .Attributes = OBJ_CASE_INSENSITIVE };
+	const WCHAR *names[8];
+	BY_HANDLE_FILE_INFORMATION by_handle;
+	FILE_ID_INFO id;
+	FILE_BASIC_INFO basic;
+	UNICODE_STRING str;
+	IO_STATUS_BLOCK io;
+	NTSTATUS status;
+	HANDLE file;
+	DWORD size, i, count = 0;
+
+	if (!get_info || !query) {
+		printf("no GetFileInformationByName, not checked\n");
+		return;
+	}
+	CHECK(CreateDirectoryW(path(L"by name"), NULL));
+	file = create(L"by name\\file.txt", 0);
+	CHECK(WriteFile(file, "12345", 5, &size, NULL));
+	CloseHandle(file);
+	CHECK(CreateHardLinkW(path(L"by name\\link.txt"), path(L"by name\\file.txt"), NULL));
+	CHECK(SetFileAttributesW(path(L"by name\\link.txt"), FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN));
+	GetWindowsDirectoryW(windows, MAX_PATH);
+	names[count++] = path(L"by name");
+	names[count++] = path(L"by name\\file.txt");
+	names[count++] = L"file.TXT";
+	names[count++] = self;
+	names[count++] = windows;
+	names[count++] = root;
+	CHECK(SetCurrentDirectoryW(names[0]));
+	/* only with the right to make them */
+	if (CreateSymbolicLinkW(L"symlink", windows, SYMBOLIC_LINK_FLAG_DIRECTORY))
+		names[count++] = L"symlink";
+
+	for (i = 0; i < count; i++) {
+		memset(&info, 0xcc, sizeof(info));
+		SetLastError(0xdead);
+		CHECK(get_info(names[i], 3, &info, sizeof(info)), "%ls", names[i]);
+		CHECK(!info.reserved);
+		CHECK(info.device_type == FILE_DEVICE_DISK, "%lx", info.device_type);
+
+		file = CreateFileW(names[i], FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				   NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+		CHECK(file != INVALID_HANDLE_VALUE, "%ls", names[i]);
+		CHECK(GetFileInformationByHandle(file, &by_handle));
+		CHECK(GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)));
+		CHECK(GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)));
+		CHECK(info.attributes == by_handle.dwFileAttributes, "%ls %lx %lx", names[i], info.attributes, by_handle.dwFileAttributes);
+		CHECK(info.size.LowPart == by_handle.nFileSizeLow, "%ls %lx %lx", names[i], info.size.LowPart, by_handle.nFileSizeLow);
+		CHECK(info.links == by_handle.nNumberOfLinks, "%ls %lu %lu", names[i], info.links, by_handle.nNumberOfLinks);
+		CHECK(info.id.LowPart == by_handle.nFileIndexLow && info.id.HighPart == by_handle.nFileIndexHigh, "%ls", names[i]);
+		CHECK(info.serial.LowPart == by_handle.dwVolumeSerialNumber, "%ls %llx %lx", names[i], info.serial.QuadPart,
+		      by_handle.dwVolumeSerialNumber);
+		CHECK(info.serial.QuadPart == id.VolumeSerialNumber, "%ls %llx %llx", names[i], info.serial.QuadPart, id.VolumeSerialNumber);
+		CHECK(!memcmp(info.id128, &id.FileId, sizeof(info.id128)), "%ls", names[i]);
+		CHECK(info.creation.QuadPart == basic.CreationTime.QuadPart, "%ls", names[i]);
+		CHECK(info.write.QuadPart == basic.LastWriteTime.QuadPart, "%ls", names[i]);
+		CHECK(info.change.QuadPart == basic.ChangeTime.QuadPart, "%ls", names[i]);
+		CloseHandle(file);
+
+		memset(&stat, 0xcc, sizeof(stat));
+		CHECK(get_info(names[i], 0, &stat, sizeof(stat)), "%ls", names[i]);
+		CHECK(!memcmp(&stat.creation, &info.creation, offsetof(struct stat_basic, device_type) - sizeof(info.id)) ||
+		      stat.access.QuadPart != info.access.QuadPart, "%ls", names[i]);
+	}
+	CHECK(get_info(L"link.txt", 3, &info, sizeof(info)));
+	CHECK((info.attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)) == (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN) &&
+	      info.links == 2 && info.size.QuadPart == 5, "%lx %lu", info.attributes, info.links);
+	if (count > 6 && !lstrcmpW(names[count - 1], L"symlink")) {
+		CHECK(get_info(L"symlink", 3, &info, sizeof(info)));
+		CHECK((info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) && info.tag == IO_REPARSE_TAG_SYMLINK, "%lx %lx",
+		      info.attributes, info.tag);
+	}
+
+	/* a file that others may not open; links have the same attributes */
+	CHECK(SetFileAttributesW(L"link.txt", FILE_ATTRIBUTE_NORMAL));
+	file = CreateFileW(L"file.txt", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	CHECK(get_info(L"file.txt", 3, &info2, sizeof(info2)));
+	CHECK(WriteFile(file, "1234567", 7, &size, NULL));
+	CHECK(get_info(L"file.txt", 3, &info2, sizeof(info2)) && info2.size.QuadPart == 7);
+	CloseHandle(file);
+
+	/* errors */
+	SetLastError(0);
+	CHECK(!get_info(L"missing", 3, &info, sizeof(info)) && GetLastError() == ERROR_FILE_NOT_FOUND);
+	SetLastError(0);
+	CHECK(!get_info(L"missing\\file", 3, &info, sizeof(info)) && GetLastError() == ERROR_PATH_NOT_FOUND);
+	SetLastError(0);
+	CHECK(!get_info(L"file.txt", 3, &info, sizeof(info) - 1) && GetLastError() == ERROR_BAD_LENGTH);
+	SetLastError(0);
+	CHECK(!get_info(L"file.txt", 4, &info, sizeof(info)) && GetLastError() == ERROR_INVALID_PARAMETER);
+	swprintf(name, MAX_PATH, L"\\??\\%ls", path(L"by name\\file.txt"));
+	str.Buffer = name;
+	str.Length = lstrlenW(name) * sizeof(WCHAR);
+	str.MaximumLength = str.Length + sizeof(WCHAR);
+	attr.ObjectName = &str;
+	memset(&io, 0xcc, sizeof(io));
+	status = query(&attr, &io, &info, sizeof(info) + 10, 77);
+	CHECK(!status && !io.Status && io.Information == sizeof(info), "%lx %lx %lu", status, io.Status, (long)io.Information);
+	status = query(&attr, &io, &info, sizeof(info), 4);
+	CHECK(status == STATUS_INVALID_PARAMETER, "%lx", status);
+	status = query(&attr, &io, &info, sizeof(info) - 1, 77);
+	CHECK(status == STATUS_INFO_LENGTH_MISMATCH, "%lx", status);
+
+	SetCurrentDirectoryW(root);
+	RemoveDirectoryW(path(L"by name\\symlink"));
+	CHECK(DeleteFileW(path(L"by name\\link.txt")));
+	CHECK(DeleteFileW(path(L"by name\\file.txt")));
+	CHECK(RemoveDirectoryW(path(L"by name")));
+}
+
+/* Names are found whatever their case is.  That must stay right however often somebody looked for a name before,
+ * when another process creates, renames or deletes files. */
+static void test_names_in_directory(void)
+{
+	WCHAR name[MAX_PATH], other[MAX_PATH], args[MAX_PATH * 2];
+	WIN32_FIND_DATAW data;
+	HANDLE file, find;
+	int i, round;
+
+	CHECK(CreateDirectoryW(path(L"names"), NULL));
+	for (i = 0; i < 50; i++) {
+		swprintf(name, MAX_PATH, L"names\\Some long name %02d.txt", i);
+		CloseHandle(create(name, 0));
+	}
+	for (round = 0; round < 3; round++) {
+		/* not a directory that changes all the time */
+		if (round)
+			Sleep(4500);
+		for (i = 0; i < 4; i++) {
+			SetLastError(0);
+			CHECK(GetFileAttributesW(path(L"names\\missing.txt")) == INVALID_FILE_ATTRIBUTES &&
+			      GetLastError() == ERROR_FILE_NOT_FOUND);
+			SetLastError(0);
+			CHECK(GetFileAttributesW(path(L"names\\missing\\file")) == INVALID_FILE_ATTRIBUTES &&
+			      GetLastError() == ERROR_PATH_NOT_FOUND);
+			CHECK(GetFileAttributesW(path(L"NAMES\\SOME LONG NAME 07.TXT")) != INVALID_FILE_ATTRIBUTES);
+			CHECK(GetShortPathNameW(path(L"names\\Some long name 08.txt"), other, MAX_PATH));
+			CHECK(GetFileAttributesW(other) != INVALID_FILE_ATTRIBUTES, "%ls", other);
+			CharLowerW(other);
+			CHECK(GetFileAttributesW(other) != INVALID_FILE_ATTRIBUTES, "%ls", other);
+		}
+		swprintf(args, ARRAYSIZE(args), L"move \"%ls\" \"%ls\"", path(L"names\\Some long name 09.txt"),
+			 path(L"names\\Missing.txt"));
+		CHECK(!run_child(args));
+		CHECK(GetFileAttributesW(path(L"names\\missing.txt")) != INVALID_FILE_ATTRIBUTES);
+		CHECK(GetFileAttributesW(path(L"names\\SOME LONG NAME 09.TXT")) == INVALID_FILE_ATTRIBUTES);
+		find = FindFirstFileW(path(L"names\\MISSING.TXT"), &data);
+		CHECK(find != INVALID_HANDLE_VALUE && !wcscmp(data.cFileName, L"Missing.txt"), "%ls", data.cFileName);
+		FindClose(find);
+		swprintf(args, ARRAYSIZE(args), L"move \"%ls\" \"%ls\"", path(L"names\\Missing.txt"),
+			 path(L"names\\Some long name 09.txt"));
+		CHECK(!run_child(args));
+		CHECK(GetFileAttributesW(path(L"names\\MISSING.txt")) == INVALID_FILE_ATTRIBUTES);
+		CHECK(GetFileAttributesW(path(L"names\\SOME LONG NAME 09.TXT")) != INVALID_FILE_ATTRIBUTES);
+	}
+	for (i = 0; i < 200; i++) {
+		CHECK(GetFileAttributesW(path(L"names\\NEW.TXT")) == INVALID_FILE_ATTRIBUTES, "%d", i);
+		file = CreateFileW(path(i & 1 ? L"names\\new.txt" : L"names\\New.txt"), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+		CHECK(file != INVALID_HANDLE_VALUE, "%d", i);
+		CloseHandle(file);
+		CHECK(GetFileAttributesW(path(L"names\\NEW.TXT")) != INVALID_FILE_ATTRIBUTES, "%d", i);
+		CHECK(DeleteFileW(path(L"names\\NEW.txt")), "%d", i);
+	}
+	for (i = 0; i < 50; i++) {
+		swprintf(name, MAX_PATH, L"names\\SOME long name %02d.txt", i);
+		CHECK(DeleteFileW(path(name)), "%d", i);
+	}
+	CHECK(RemoveDirectoryW(path(L"names")));
+}
+
 int wmain(int argc, WCHAR **argv)
 {
 	WCHAR temp[MAX_PATH];
@@ -550,6 +889,9 @@ int wmain(int argc, WCHAR **argv)
 	RUN(test_find);
 	RUN(test_attributes);
 	RUN(test_sparse);
+	RUN(test_volume_changes);
+	RUN(test_information_by_name);
+	RUN(test_names_in_directory);
 	CHECK(RemoveDirectoryW(dir));
 	return finish("files");
 }

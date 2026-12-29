@@ -1104,6 +1104,7 @@ class WebServer:
                 pass
 
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.handle_error = lambda *args: None  # clients may hang up
         self.url = 'http://127.0.0.1:%d/' % self.server.server_port
 
     def __enter__(self):
@@ -1389,7 +1390,7 @@ def test_bitsadmin(d):
     data = bytes(range(256)) * 100
     run('bitsadmin', '/reset')
     # the jobs end with the service, which ends some time after the last program
-    sleeper = subprocess.Popen([lsw, 'cmd', '/c', 'ping -n 60 127.0.0.1 >nul'])
+    sleeper = subprocess.Popen([lsw, 'cmd', '/c', 'pause >nul'], stdin=subprocess.PIPE)
     with WebServer() as web:
         url = web.url
         expect(0, rx(r"DISPLAY: 'job' TYPE: DOWNLOAD STATE: TRANSFERRED\nPRIORITY: FOREGROUND FILES: 1 / 1 BYTES: 25600 / 25600 \(100%\)\nTransfer complete\.$"),
@@ -1444,9 +1445,25 @@ def test_bitsadmin(d):
         expect(0, None, 'bitsadmin', '/addfile', 'later', url + 'slow', windows(d) + '\\5')
         expect(0, None, 'bitsadmin', '/resume', 'later')
         time.sleep(0.5)
+        start = time.monotonic()
         expect(0, None, 'bitsadmin', '/suspend', 'later')
+        check(time.monotonic() - start < 3, 'the job waited for the server before it stopped')
         expect(0, 'SUSPENDED', 'bitsadmin', '/rawreturn', '/getstate', 'later')
+
+        # jobs are still there after the service was stopped, with the file that they already have
+        expect(0, None, 'bitsadmin', '/setdescription', 'later', 'it "stays"')
+        expect(0, None, 'bitsadmin', '/create', 'older')
+        expect(0, None, 'net', 'stop', 'BITS')
+        code, out = run('bitsadmin', '/list')
+        check(re.search(r"^\{[-0-9A-F]+\} 'later' SUSPENDED 1 / 2 4 / UNKNOWN$", out, re.M) and "'older' SUSPENDED 0 / 0" in out
+              and 'Listed 2 job(s).' in out, '/list after a restart wrote %r' % out)
+        expect(0, rx(r'it "stays"'), 'bitsadmin', '/info', 'later', '/verbose')
+        expect(0, None, 'bitsadmin', '/cancel', 'older')
+        expect(0, None, 'net', 'stop', 'BITS')
+        expect(0, rx(r'^Listed 1 job\(s\)\.$'), 'bitsadmin', '/list')
         expect(0, rx(r'^1 out of 1 jobs canceled\.$'), 'bitsadmin', '/reset')
+        expect(0, None, 'net', 'stop', 'BITS')
+        expect(0, rx(r'^Listed 0 job\(s\)\.$'), 'bitsadmin', '/list')
         time.sleep(5)
         expect(0, rx(r'^Listed 0 job\(s\)\.$'), 'bitsadmin', '/list')
         expect(87, rx('^Invalid command'), 'bitsadmin', '/bogus')
