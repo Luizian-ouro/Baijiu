@@ -7,10 +7,13 @@ usage: commands.py <lsw> [test...]
 LSW_TESTS is the directory with fileop64.exe and fileop32.exe.
 """
 import faulthandler
+import fcntl
 import http.server
 import io
 import os
+import pty
 import re
+import select
 import shutil
 import signal
 import socket
@@ -20,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
 import threading
 import time
 import zipfile
@@ -1862,60 +1866,6 @@ wscript.echo CreateObject("Scripting.FileSystemObject").FileExists("file.txt")
         check(f.read().strip() == 'some value', 'environment of the process')
 
 
-def test_wevtutil(d):
-    guid = '{1c95126e-7eea-49a9-a3fe-a378b03ddb4d}'
-    write(d + '/test.man', '''<?xml version="1.0" encoding="UTF-8"?>
-<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events" xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events">
- <instrumentation>
-  <events>
-   <provider name="Lsw-Test-Publisher" guid="%s" symbol="TEST" resourceFileName="C:\\none\\test.dll" messageFileName="C:\\none\\msg.dll">
-    <channels>
-     <importChannel chid="A" name="Application"/>
-     <channel chid="B" name="Lsw-Test/Operational" type="Operational" enabled="true" isolation="Application">
-      <logging><maxSize>2097152</maxSize><retention>true</retention></logging>
-     </channel>
-     <channel chid="C" name="Lsw-Test/Debug" type="Debug" enabled="false"/>
-    </channels>
-    <events><event value="1" channel="B" level="win:Informational"/></events>
-   </provider>
-  </events>
- </instrumentation>
-</instrumentationManifest>
-''' % guid)
-    expect(0, rx(r'^\*\*\*\* Warning: Publisher Lsw-Test-Publisher resources could not be found'), 'wevtutil', 'im', 'test.man', cwd=d)
-    expect(0, rx(r'^Application\n(.*\n)*Lsw-Test/Debug\nLsw-Test/Operational\n(.*\n)*Security\n'), 'wevtutil', 'el')
-    expect(0, rx(r'^Lsw-Test-Publisher$'), 'wevtutil', 'enum-publishers')
-    expect(0, 'name: Lsw-Test/Operational\nenabled: true\ntype: Operational\nowningPublisher: %s\nisolation: Application\nchannelAccess: \n'
-              'logging:\n  logFileName: %%SystemRoot%%\\System32\\Winevt\\Logs\\Lsw-Test%%4Operational.evtx\n  retention: true\n  autoBackup: false\n'
-              '  maxSize: 2097152\npublishing:\n  fileMax: 1\n' % guid, 'wevtutil', 'gl', 'Lsw-Test/Operational')
-    expect(0, rx(r'^name: Lsw-Test-Publisher\nguid: %s\nhelpLink: \nresourceFileName: C:\\none\\test.dll\n(.*\n)*'
-                 r'    name: Application\n    id: \d+\n    flags: 1\n(.*\n)*    name: Lsw-Test/Debug\n' % guid[1:-1]),
-           'wevtutil', 'gp', 'Lsw-Test-Publisher')
-    expect(0, rx(r'ProviderGuid'), 'reg', 'query', r'HKLM\System\CurrentControlSet\Services\EventLog\Application\Lsw-Test-Publisher')
-    expect(0, '', 'wevtutil', 'sl', 'Lsw-Test/Operational', '/e:false', '/ms:5000000')
-    out = expect(0, rx(r'^<channel name="Lsw-Test/Operational" isolation="Application" type="Operational" enabled="false".*\n(.*\n)*'
-                       r'    <maxSize>5046272</maxSize>$'), 'wevtutil', 'gl', 'Lsw-Test/Operational', '/f:xml')
-    # that output is what /c reads
-    write(d + '/config.xml', out.replace('5046272', '3145728').replace('enabled="false"', 'enabled="true"'))
-    expect(0, '', 'wevtutil', 'sl', '/c:config.xml', cwd=d)
-    expect(0, rx(r'^enabled: true\n(.*\n)*  maxSize: 3145728$'), 'wevtutil', 'gl', 'Lsw-Test/Operational')
-    expect(0, '', 'wevtutil', 'qe', 'Lsw-Test/Operational', '/c:3', '/rd:true', '/f:text')
-    expect(0, '', 'wevtutil', 'cl', 'Application')
-    expect(0, rx('^numberOfLogRecords: 0$'), 'wevtutil', 'gli', 'System')
-
-    expect(0, '', 'wevtutil', 'um', 'test.man', cwd=d)
-    expect(15007 & 0xff, rx('The specified channel could not be found'), 'wevtutil', 'gl', 'Lsw-Test/Operational')
-    expect(15002 & 0xff, rx('publisher metadata cannot be found'), 'wevtutil', 'gp', 'Lsw-Test-Publisher')
-    out = expect(0, None, 'wevtutil', 'el')
-    check('Lsw-Test' not in out, 'channels are left')
-    expect(2, rx('^Failed to open the manifest file'), 'wevtutil', 'im', 'none.man', cwd=d)
-    write(d + '/bad.man', '<instrumentationManifest><x></instrumentationManifest>')
-    result, out = run('wevtutil', 'im', 'bad.man', cwd=d)
-    check(result, 'a bad manifest was installed: %r' % out)
-    expect(50, rx('not supported'), 'wevtutil', 'epl', 'System', 'x.evtx', cwd=d)
-    expect(87, rx('^Invalid command bogus'), 'wevtutil', 'bogus')
-
-
 def test_dism(d):
     expect(0, rx(r'^No component store corruption detected\.\nThe operation completed successfully\.\n$'), 'dism', '/online', '/cleanup-image', '/checkhealth')
     expect(0, rx(r'^The operation completed successfully\.\n$'), 'dism', '/Online', '/Cleanup-Image', '/RestoreHealth', '/NoRestart')
@@ -2270,11 +2220,630 @@ def test_w32tm(d):
     expect(0, rx(r'^#Peers: 1\n\nPeer: time\.windows\.com,0x9\n'), 'cmd', '/c', 'net start w32time >nul && w32tm /query /peers')
 
 
+def typed(lines, *args):
+    """What a program shows in a terminal in which somebody types lines; it has to end after the last one."""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 50, 120, 0, 0))
+    p = subprocess.Popen([lsw, *args], stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                         env=dict(os.environ, TERM='xterm'), preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    os.close(slave)
+    out, lines, end = b'', list(lines), time.time() + 60
+    quiet = time.time() + 3
+    while time.time() < end:
+        if select.select([master], [], [], 0.1)[0]:
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data: break
+            out += data
+            quiet = max(quiet, time.time() + 0.5)
+        elif lines and time.time() > quiet:
+            os.write(master, lines.pop(0).encode() + b'\r')
+            quiet = time.time() + 1
+    if p.poll() is None and time.time() >= end: p.terminate()
+    p.wait()
+    os.close(master)
+    text = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\r', b'', out).decode('utf-8', 'replace')
+    return [line.rstrip() for line in text.split('\n')]
+
+
+def test_doskey(d):
+    # without a console there's nothing that a macro could change, but scripts begin with them
+    expect(0, '', 'doskey', 'ls=dir $*')
+    expect(0, rx('^DOSKEY \\[/REINSTALL\\]'), 'doskey', '/?')
+    expect(1, 'DOSKEY: Invalid macro definition.\n', 'doskey', 'something')
+    expect(1, 'DOSKEY: Invalid parameter - /wrong\n', 'doskey', '/wrong')
+    write(d + '/macros.txt', 'say=echo said $1$techo rest $*\r\n\r\nquoted = echo "$1" $$\r\n')
+    lines = typed(['doskey one=echo first $1$gout.txt', 'one a b', 'type out.txt', 'doskey /macrofile=macros.txt', 'say x y',
+                   'quoted z', ' say x', 'doskey /exename=other.exe a=b', 'doskey /macros', 'doskey /macros:all',
+                   'doskey /macros:other.exe', 'doskey say=', 'say q', 'doskey /history > history.txt', 'exit'],
+                  'cmd', '/k', 'cd /d ' + windows(d))
+    for line in ('first a', 'said x', windows(d) + '>rest x y', '"z" $', '[cmd.exe]', '[other.exe]'):
+        check(line in lines, 'no line %r in %r' % (line, lines))
+    for line, count in (('one=echo first $1$gout.txt', 2), ('quoted=echo "$1" $$', 2), ('say=echo said $1$techo rest $*', 2), ('a=b', 2)):
+        check(lines.count(line) == count, '%d times %r in %r' % (lines.count(line), line, lines))
+    check(len([line for line in lines if "'say" in line]) == 2, 'a macro was used in %r' % lines)
+    history = open(d + '/history.txt').read().split('\n')
+    check(history[:2] == ['doskey one=echo first $1$gout.txt', 'one a b'] and ' say x' in history, 'the history is %r' % history)
+
+
+def test_subst(d):
+    free = [c for c in 'ZYXWVUTSRQPONMLKJIHGFED' if run('subst', c + ':', windows(d) + '\\nothing')[1].startswith('Path not found - ')]
+    one, two = free[0] + ':', free[1] + ':'
+    for name in ('sub dir/file.txt', 'sub dir/deep/more.txt', 'other.txt'):
+        write(d + '/' + name, name)
+    expect(0, '', 'subst')
+    expect(0, '', 'subst', one.lower(), windows(d) + '\\')
+    expect(0, '', 'subst', two, 'sub dir', cwd=d)
+    try:
+        expect(0, ''.join(sorted('%s\\: => %s\n' % line for line in ((one, windows(d)), (two, windows(d) + '\\sub dir')))), 'subst')
+        batch(0, rx('^other.txt\nsub dir/file.txt\nsub dir/deep/more.txt\n%s\\\\deep\nmore.txt$' % two), d, '''
+@type %s\\other.txt
+@echo.
+@type %s\\file.txt
+@echo.
+@cd /d %s\\deep
+@type more.txt
+@echo.
+@cd
+@dir /b''' % (one, two, two))
+        batch(0, None, d, '''
+@mkdir %s\\new
+@copy %s\\other.txt %s\\new\\copy.txt
+@del %s\\other.txt
+@ren %s\\file.txt renamed.txt''' % (one, one, one, one, two))
+        check(open(d + '/new/copy.txt').read() == 'other.txt' and not os.path.exists(d + '/other.txt'), 'the copy is wrong')
+        check(os.path.exists(d + '/sub dir/renamed.txt'), 'the file has not been renamed')
+        # programs start from there, too
+        shutil.copy(os.environ['LSW_TESTS'] + '/fileop64.exe', d + '/new/fileop.exe')
+        expect(0, rx('^' + one + r'\\ \w+ serial$'), one + '\\new\\fileop.exe', 'volume', one + '\\new\\copy.txt')
+        expect(1, 'Drive already SUBSTed\n', 'subst', one, 'C:\\')
+    finally:
+        expect(0, '', 'subst', one, '/d')
+        expect(0, '', 'subst', '/D', two.lower())
+    expect(0, '', 'subst')
+    expect(1, 'Invalid parameter - %s\n' % one, 'subst', one, '/d')
+    expect(1, 'Invalid parameter - C:\n', 'subst', 'c:', windows(d))
+    expect(1, 'Invalid parameter - C:\n', 'subst', 'c:', '/d')
+    expect(1, 'Invalid parameter - cc:\n', 'subst', 'cc:', windows(d))
+    expect(1, 'Incorrect number of parameters - %s\n' % one, 'subst', one)
+    expect(1, 'Path not found - C:\\none\n', 'subst', one, 'C:\\none')
+    expect(0, rx('^SUBST drive1: /D$'), 'subst', '/?')
+
+
+def test_tskill(d):
+    name = os.path.basename(d).replace('-', '')
+    for i in 'ab':
+        shutil.copy(os.environ['LSW_TESTS'] + '/fileop64.exe', '%s/%s%s.exe' % (d, name, i))
+    children = [subprocess.Popen([lsw, '%s\\%s%s.exe' % (windows(d), name, i), 'listen', 'port'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL) for i in 'abb']
+    time.sleep(3)
+    expect(0, rx(r'^End Process\(\d+\)\n$'), 'tskill', name + 'a', '/v')
+    check(children[0].wait(10) == 0, 'the program ended with %r' % children[0].returncode)
+    check(children[1].poll() is None and children[2].poll() is None, 'other programs were ended')
+    expect(1, 'Could not find process: %sa\n' % name, 'tskill', name + 'a')
+    expect(0, '', 'tskill', name[:-1].upper() + '*.EXE')
+    for child in children: child.wait(10)
+    expect(1, 'Could not find process: 999999\n', 'tskill', '999999', '/a')
+    expect(1, 'Invalid parameter(s)\n', 'tskill')
+    expect(0, rx('^TSKILL processid'), 'tskill', '/?')
+
+
+def test_session(d):
+    """The one session, and what servers have."""
+    session = re.search(r'(?m)^>\S+ +\S+ +(\d+) ', run('qwinsta')[1])
+    check(session is not None, 'there is no session')
+    session = session.group(1) if session else '1'
+    expect(1, 'Session other not found\n', 'logoff', 'other')
+    expect(1, 'Session 99 not found\n', 'tscon', '99')
+    # what scripts do to go on without a remote desktop
+    expect(0, '', 'tscon', session, '/dest:console')
+    expect(1, rx('^Could not disconnect session ID %s, Error code 7041$' % session), 'tsdiscon')
+    expect(0, 'Application EXECUTE mode is enabled.\n', 'change', 'user', '/query')
+    expect(0, '', 'change', 'user', '/execute')
+    expect(0, rx('^Install mode does not apply'), 'chgusr', '/install')
+    expect(0, 'Session logins are currently DISABLED\n', 'change', 'logon', '/query')
+    expect(1, rx('^Unable to enable session logins'), 'chglogon', '/enable')
+    expect(1, rx('CHANGE LOGON {/QUERY'), 'chglogon')
+    expect(1, rx('^Invalid parameter'), 'change', 'other')
+    expect(0, rx('^COM1 = |^No serial ports'), 'chgport')
+    # logging off ends the programs of the session
+    sleeper = subprocess.Popen([lsw, 'ping', '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL)
+    time.sleep(2)
+    expect(0, 'Logging off session ID %s\n' % session, 'logoff', session, '/v')
+    try:
+        sleeper.wait(20)
+    except subprocess.TimeoutExpired:
+        sleeper.kill()
+        check(False, 'the program was not ended')
+    time.sleep(2)
+
+
+def test_help(d):
+    expect(1, rx('^DIR '), 'help', 'dir')
+    expect(0, 'No help available for tskill\n', 'help', 'tskill')
+    expect(1, rx('XCOPY'), 'help')
+    expect(0, rx('no-such-command'), 'help', 'no-such-command')
+    expect(1, rx(r'^HELP \[command\]'), 'help', '/?')
+
+
+def test_label(d):
+    drive = 'C:'
+    old = re.search(r'(?m)^Volume in drive C: is (.*)$', run('label', drive, stdin=b'\r\n')[1])
+    try:
+        expect(0, '', 'label', 'c:Some', 'label')
+        expect(0, rx(r'^Volume in drive C: is Some label\nVolume Serial Number is [0-9A-F]{4}-[0-9A-F]{4}\n'), 'label', drive, stdin=b'New\r\n')
+        expect(0, rx(r'^Volume in drive c is New$', re.I), 'cmd', '/c', 'vol', drive)
+        expect(0, rx(r'Delete current volume label \(Y/N\)\?'), 'label', '/mp', 'C:', stdin=b'\r\nn\r\n')
+        expect(0, rx(r'is New$'), 'label', drive, stdin=b'\r\ny\r\n')
+        expect(0, rx(r'^Volume in drive C: has no label$'), 'label', drive, stdin=b'\r\n')
+    finally:
+        if old: run('label', drive, old.group(1))
+    expect(1, rx('^The volume label is not valid'), 'label', 'C:' + 33 * 'x')
+    expect(1, rx('^The system cannot find the drive'), 'label', 'B:name')
+    expect(0, rx(r'^LABEL \[drive:\]\[label\]$'), 'label', '/?')
+
+
+HTA = '''<html>
+<head>
+<title>First HTA</title>
+%s<HTA:APPLICATION ID="oHTA" APPLICATIONNAME="Test" BORDER="dialog" MAXIMIZEBUTTON="no" SCROLL="no" />
+<script language="VBScript">
+Set out = CreateObject("Scripting.FileSystemObject").GetStandardStream(1)
+out.WriteLine "inline " & oHTA.applicationName & " " & oHTA.commandLine
+window.resizeTo 500, 300
+Sub Window_OnLoad
+  out.WriteLine "loaded " & document.title & " " & document.location.protocol & " " & document.body.bgColor
+  out.WriteLine "border " & oHTA.border & " caption " & oHTA.caption & " " & document.getElementsByTagName("HTA:APPLICATION").length
+  btn.click
+End Sub
+Sub btn_OnClick
+  out.WriteLine "clicked " & CreateObject("WScript.Shell").AppActivate("First HTA")
+  document.title = "Second title"
+  setTimeout "Finish", 100
+End Sub
+Sub Finish
+  out.WriteLine "activated " & CreateObject("WScript.Shell").AppActivate("Second title")
+  self.close
+End Sub
+Sub window_onunload
+  out.WriteLine "unload"
+End Sub
+</script>
+</head>
+<body bgcolor="#ffeedd"><h1>Hello</h1><input type="button" id="btn" value="Go"></body>
+</html>
+'''
+
+HTA_JS = '''<html><head><title>JS</title>
+<hta:application id="app" applicationname="Other" singleinstance="yes" />
+<script src="lib.js"></script>
+</head>
+<body onload="start()" onunload="show('unload')"><p id="t">text</p></body></html>
+'''
+
+HTA_LIB = '''var out = new ActiveXObject("Scripting.FileSystemObject").GetStandardStream(1);
+function show(s) { out.WriteLine(s); }
+function start() {
+  show(app.applicationName + "," + app.windowState + "," + app.sysMenu + "," + app.version + "," + document.getElementById("t").innerText);
+  window.close();
+}
+'''
+
+
+HTA = '''<html>
+<head>
+<title>First HTA</title>
+%s<HTA:APPLICATION ID="oHTA" APPLICATIONNAME="Test" BORDER="dialog" MAXIMIZEBUTTON="no" SCROLL="no" />
+<script language="VBScript">
+Set out = CreateObject("Scripting.FileSystemObject").GetStandardStream(1)
+out.WriteLine "inline " & oHTA.applicationName & " " & oHTA.commandLine
+window.resizeTo 500, 300
+Sub Window_OnLoad
+  out.WriteLine "loaded " & document.title & " " & document.location.protocol & " " & document.body.bgColor
+  out.WriteLine "border " & oHTA.border & " caption " & oHTA.caption & " " & document.getElementsByTagName("HTA:APPLICATION").length
+  btn.click
+End Sub
+Sub btn_OnClick
+  out.WriteLine "clicked " & CreateObject("WScript.Shell").AppActivate("First HTA")
+  document.title = "Second title"
+  setTimeout "Finish", 100
+End Sub
+Sub Finish
+  out.WriteLine "activated " & CreateObject("WScript.Shell").AppActivate("Second title")
+  self.close
+End Sub
+Sub window_onunload
+  out.WriteLine "unload"
+End Sub
+</script>
+</head>
+<body bgcolor="#ffeedd"><h1>Hello</h1><input type="button" id="btn" value="Go"></body>
+</html>
+'''
+
+HTA_JS = '''<html><head><title>JS</title>
+<hta:application id="app" applicationname="Other" singleinstance="yes" />
+<script src="lib.js"></script>
+</head>
+<body onload="start()" onunload="show('unload')"><p id="t">text</p></body></html>
+'''
+
+HTA_LIB = '''var out = new ActiveXObject("Scripting.FileSystemObject").GetStandardStream(1);
+function show(s) { out.WriteLine(s); }
+function start() {
+  show(app.applicationName + "," + app.windowState + "," + app.sysMenu + "," + app.version + "," + document.getElementById("t").innerText);
+  window.close();
+}
+'''
+
+
+def test_mshta(d):
+    out = ('inline Test a.hta one "two three"\n'
+           'loaded First HTA file: #ffeedd\n'
+           'border dialog caption yes 1\n'
+           'clicked True\n'
+           'activated True\n'
+           'unload\n')
+    write(d + '/a.hta', HTA % '')
+    expect(0, out, 'mshta', 'a.hta', 'one', 'two three', cwd=d)
+    # the tag at all places in the blocks in which the file is read, and in UTF-16
+    for n in range(1024 - 75, 1024 - 45, 3):
+        write(d + '/a.hta', HTA % ('<!--%s-->' % ('x' * (n - 7))))
+        expect(0, out, 'mshta', 'a.hta', 'one', 'two three', cwd=d)
+    write(d + '/a.hta', ('\ufeff' + HTA % ('<!--%s-->' % ('x' * 420))).encode('utf-16-le'))
+    expect(0, out, 'mshta', 'a.hta', 'one', 'two three', cwd=d)
+
+    write(d + '/with space/b.hta', HTA_JS)
+    write(d + '/with space/lib.js', HTA_LIB)
+    expect(0, 'Other,normal,yes,,text\nunload\n', 'mshta', windows(d + '/with space/b.hta'), cwd=d)
+
+    batch(0, 'from js\n0\nfrom vbs\n0\nhi\nfrom about\n', d, '''
+        @echo off
+        mshta "javascript:var f=new ActiveXObject('Scripting.FileSystemObject');f.GetStandardStream(1).WriteLine('from%%20js');close();"
+        echo %errorlevel%
+        mshta vbscript:Execute("CreateObject(""Scripting.FileSystemObject"").GetStandardStream(1).WriteLine(""from vbs""):close")
+        echo %errorlevel%
+        mshta vbscript:CreateObject("WScript.Shell").Run("cmd /c echo hi> hta.txt",0,true)(window.close)
+        type hta.txt
+        for /f "delims=" %%I in ('mshta "about:<title>x</title><script>new ActiveXObject('Scripting.FileSystemObject').GetStandardStream(1).WriteLine('from about');close();resizeTo(0,0);</script>"') do set "file=%%I"
+        echo %file%''')
+
+
+def wait_for(path, text):
+    """Programs that runas starts write to a file, and runas doesn't wait for them."""
+    end = time.time() + 30
+    data = ''
+    while time.time() < end and text not in data:
+        time.sleep(0.2)
+        if os.path.exists(path):
+            with open(path, encoding='cp437') as f:
+                data = f.read()
+    return data
+
+
+def test_whoami():
+    code, name = run('whoami')
+    name = name.strip()
+    check(code == 0 and re.fullmatch(r'[^\\]+\\[^\\]+', name), 'whoami: %r' % name)
+    expect(0, rx(r'^\nUSER INFORMATION\n-+\n\nUser Name +SID +\n=+ =+\n%s +S-1-5-21-[-\d]+ *\n$' % re.escape(name)), 'whoami', '/user')
+    expect(0, rx(r'^"%s","S-1-5-21-[-\d]+"\n$' % re.escape(name)), 'whoami', '/user', '/fo', 'csv', '/nh')
+    expect(0, rx(r'^\nGROUP INFORMATION\n-+\n\nGroup Name +Type +SID +Attributes +\n[= ]+\n'
+                 r'.*BUILTIN\\Administrators +Alias +S-1-5-32-544 +Mandatory group, Enabled by default, Enabled group, Group owner *\n'
+                 r'.*Mandatory Label\\High Mandatory Level +Label +S-1-16-12288 +\n$', re.S), 'whoami', '/groups')
+    expect(0, rx(r'^"Privilege Name","Description","State"\n.*"SeShutdownPrivilege","Shut down the system","(En|Dis)abled"\n', re.S),
+           'whoami', '/priv', '/fo', 'csv')
+    expect(0, rx(r'\nPrivilege Name: SeDebugPrivilege\nDescription:    Debug programs\nState:          Disabled\n'),
+           'whoami', '/priv', '/fo', 'list')
+    expect(0, rx('USER INFORMATION.*GROUP INFORMATION.*CLAIMS INFORMATION.*PRIVILEGES INFORMATION', re.S), 'whoami', '/all')
+    expect(0, rx(r'^S-1-5-5-\d+-\d+\n$'), 'whoami', '/logonid')
+    expect(1, rx('^ERROR: Unable to get the User Principal Name'), 'whoami', '/upn')
+    expect(1, rx("^ERROR: Invalid argument/option - '/x'"), 'whoami', '/x')
+    expect(1, rx('^ERROR: '), 'whoami', '/user', '/fo', 'list', '/nh')
+    expect(1, rx('^ERROR: '), 'whoami', '/nh')
+
+
+def test_runas(d):
+    name = run('whoami')[1].strip()
+    domain, user = name.split('\\')
+
+    expect(0, rx(r'\n0x20000 \(Basic User\)\n$'), 'runas', '/showtrustlevels')
+    expect(1, rx('^RUNAS USAGE:'), 'runas')
+    expect(0, rx('^RUNAS USAGE:'), 'runas', '/?')
+    expect(1, rx('^RUNAS USAGE:'), 'runas', '/user:' + user)
+    expect(1, rx('^RUNAS USAGE:'), 'runas', 'cmd')
+    expect(1, rx('^RUNAS USAGE:'), 'runas', '/trustlevel:0x20000', 'cmd', '/c', 'echo')
+    expect(1, rx("trust level \"0x500\" isn't available"), 'runas', '/trustlevel:0x500', 'cmd')
+
+    # the rights of administrators are gone, and the program runs in the current directory
+    write(d + '/who.cmd', '@whoami /groups > %1\r\n@whoami /priv >> %1\r\n@cd >> %1\r\n@echo %MARK% end >> %1\r\n')
+    batch(0, '', d, '@set MARK=marked\n@runas /trustlevel:0x20000 "cmd /c who.cmd level.txt"')
+    text = wait_for(d + '/level.txt', ' end')
+    check(re.search(r'Administrators +Alias +S-1-5-32-544 .*Group used for deny only', text), 'groups with a trust level: %s' % text)
+    check('S-1-16-8192' in text and 'S-1-16-12288' not in text, 'integrity with a trust level: %s' % text)
+    check('SeShutdownPrivilege' in text and 'SeDebugPrivilege' not in text, 'privileges with a trust level: %s' % text)
+    check(windows(d).lower() in text.lower() and 'marked end' in text, 'environment with a trust level: %s' % text)
+
+    # the own user with all rights; without /env in the system directory and with a new environment
+    for i, own in enumerate((user, name, '.\\' + user, user.upper() + '@' + domain, 'localhost\\' + user)):
+        batch(0, rx(r'^Enter the password for %s: \nAttempting to start .* as user "%s" \.\.\.\n$' % (re.escape(own), re.escape(name))),
+              d, '@set MARK=marked\n@runas /user:%s "cmd /c %s %s"' % (own, windows(d + '/who.cmd'), windows(d + '/own%d.txt' % i)))
+        text = wait_for(d + '/own%d.txt' % i, ' end')
+        check('S-1-16-12288' in text and 'SeDebugPrivilege' in text, 'groups of the own user: %s' % text)
+        check('\\windows\\system32\n' in text.lower() and 'marked' not in text, 'environment of the own user: %s' % text)
+    batch(0, rx(r'^Attempting to start [^\n]*\n$'), d, '@set MARK=marked\n@runas /env /savecred /user:%s "cmd /c who.cmd env.txt"' % user)
+    text = wait_for(d + '/env.txt', ' end')
+    check(windows(d).lower() in text.lower() and 'marked end' in text, 'environment with /env: %s' % text)
+
+    # nobody else can start programs, and it doesn't look as if they could
+    for other in ('Administrator', 'OTHER\\' + user, user + '@example.com', user + 'x'):
+        expect(1, rx(r'RUNAS ERROR: Unable to run - cmd /c echo > other.txt\n1326: .*\nPrograms can only be started as %s' % re.escape(name)),
+               'runas', '/user:' + other, 'cmd /c echo > other.txt', cwd=d)
+    time.sleep(1)
+    check(not os.path.exists(d + '/other.txt'), 'a program was started for another user')
+    expect(1, rx("Smart cards aren't supported"), 'runas', '/smartcard', 'cmd')
+    expect(1, rx(r'RUNAS ERROR: Unable to run - nothing.exe\n2: '), 'runas', '/savecred', '/user:' + user, 'nothing.exe')
+    expect(1, rx(r'RUNAS ERROR: Unable to run - nothing.exe\n2: '), 'runas', '/trustlevel:0x20000', 'nothing.exe')
+
+    # the password is read from the console and isn't shown
+    lines = typed(['secret word'], 'runas', '/user:' + user, 'cmd /c exit')
+    check(not [line for line in lines if 'secret' in line], 'the password is shown: %s' % lines)
+    check([line for line in lines if line.startswith('Attempting to start')], 'the password is not read: %s' % lines)
+
+
+def test_cipher(d):
+    write(d + '/a.txt', 'a')
+    write(d + '/b.dat', 'b')
+    write(d + '/sub/c.txt', 'c')
+    w = re.escape(windows(d))
+    expect(0, rx(r'^\n Listing %s\\\n New files added to this directory will not be encrypted\.\n\nU a\.txt\nU b\.dat\nU sub\n$' % w), 'cipher', cwd=d)
+    expect(0, rx(r'^\n Listing %s\\\n[^\n]*\n\nU a\.txt\n$' % w), 'cipher', '/c', 'a.txt', cwd=d)
+    expect(0, rx(r'Listing %s\\sub\\\n[^\n]*\n\nU c\.txt\n$' % w), 'cipher', 'sub', cwd=d)
+    expect(0, rx(r'U a\.txt\n\n Listing %s\\sub\\\n[^\n]*\n\nU c\.txt\n$' % w), 'cipher', '/s:' + windows(d), '*.txt')
+    expect(0, rx(r'\na\.txt +\[OK\]\n\n1 file\(s\) \[or directorie\(s\)\] within 1 directorie\(s\) were decrypted\.\n$'), 'cipher', '/d', 'a.txt', cwd=d)
+    # nothing gets encrypted, and it says so
+    expect(1, rx(r'\na\.txt +\[ERR\]\n.*\n0 file\(s\) \[or directorie\(s\)\] within 1 directorie\(s\) were encrypted\.\n', re.S), 'cipher', '/e', 'a.txt', cwd=d)
+    expect(0, rx('There are no encrypted files'), 'cipher', '/u', '/n')
+    for args in (['/k'], ['/y'], ['/r:key'], ['/x:a.txt', 'b'], ['/adduser', '/certhash:12', 'a.txt'], ['/nothing'], ['none.txt'], ['/s:none']):
+        expect(1, rx('.'), 'cipher', *args, cwd=d)
+    expect(1, rx(r'Nothing was written\.\n$'), 'cipher', '/w:' + windows(d))
+    check(sorted(os.listdir(d)) == ['a.txt', 'b.dat', 'sub'], 'cipher left files: %s' % os.listdir(d))
+
+
+def test_wevtutil(d):
+    guid = '{1c95126e-7eea-49a9-a3fe-a378b03ddb4d}'
+    write(d + '/test.man', '''<?xml version="1.0" encoding="UTF-8"?>
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events" xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events">
+ <instrumentation>
+  <events>
+   <provider name="Lsw-Test-Publisher" guid="%s" symbol="TEST" resourceFileName="C:\\none\\test.dll" messageFileName="C:\\none\\msg.dll">
+    <channels>
+     <importChannel chid="A" name="Application"/>
+     <channel chid="B" name="Lsw-Test/Operational" type="Operational" enabled="true" isolation="Application">
+      <logging><maxSize>2097152</maxSize><retention>true</retention></logging>
+     </channel>
+     <channel chid="C" name="Lsw-Test/Debug" type="Debug" enabled="false"/>
+    </channels>
+    <events><event value="1" channel="B" level="win:Informational"/></events>
+   </provider>
+  </events>
+ </instrumentation>
+</instrumentationManifest>
+''' % guid)
+    expect(0, rx(r'^\*\*\*\* Warning: Publisher Lsw-Test-Publisher resources could not be found'), 'wevtutil', 'im', 'test.man', cwd=d)
+    expect(0, rx(r'^Application\n(.*\n)*Lsw-Test/Debug\nLsw-Test/Operational\n(.*\n)*Security\n'), 'wevtutil', 'el')
+    expect(0, rx(r'^Lsw-Test-Publisher$'), 'wevtutil', 'enum-publishers')
+    expect(0, 'name: Lsw-Test/Operational\nenabled: true\ntype: Operational\nowningPublisher: %s\nisolation: Application\nchannelAccess: \n'
+              'logging:\n  logFileName: %%SystemRoot%%\\System32\\Winevt\\Logs\\Lsw-Test%%4Operational.evtx\n  retention: true\n  autoBackup: false\n'
+              '  maxSize: 2097152\npublishing:\n  fileMax: 1\n' % guid, 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    expect(0, rx(r'^name: Lsw-Test-Publisher\nguid: %s\nhelpLink: \nresourceFileName: C:\\none\\test.dll\n(.*\n)*'
+                 r'    name: Application\n    id: \d+\n    flags: 1\n(.*\n)*    name: Lsw-Test/Debug\n' % guid[1:-1]),
+           'wevtutil', 'gp', 'Lsw-Test-Publisher')
+    expect(0, rx(r'ProviderGuid'), 'reg', 'query', r'HKLM\System\CurrentControlSet\Services\EventLog\Application\Lsw-Test-Publisher')
+    expect(0, '', 'wevtutil', 'sl', 'Lsw-Test/Operational', '/e:false', '/ms:5000000')
+    out = expect(0, rx(r'^<channel name="Lsw-Test/Operational" isolation="Application" type="Operational" enabled="false".*\n(.*\n)*'
+                       r'    <maxSize>5046272</maxSize>$'), 'wevtutil', 'gl', 'Lsw-Test/Operational', '/f:xml')
+    # that output is what /c reads
+    write(d + '/config.xml', out.replace('5046272', '3145728').replace('enabled="false"', 'enabled="true"'))
+    expect(0, '', 'wevtutil', 'sl', '/c:config.xml', cwd=d)
+    expect(0, rx(r'^enabled: true\n(.*\n)*  maxSize: 3145728$'), 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    expect(0, '', 'wevtutil', 'qe', 'Lsw-Test/Operational', '/c:3', '/rd:true', '/f:text')
+    expect(0, '', 'wevtutil', 'cl', 'Application')
+    expect(0, rx(r'^fileSize: \d+\nattributes: \d+\nnumberOfLogRecords: 0\n'), 'wevtutil', 'gli', 'Application')
+    expect(0, rx(r'^numberOfLogRecords: 0$'), 'wevtutil', 'gli', 'Lsw-Test/Operational')
+
+    expect(0, '', 'wevtutil', 'um', 'test.man', cwd=d)
+    expect(15007 & 0xff, rx('The specified channel could not be found'), 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    expect(15002 & 0xff, rx('publisher metadata cannot be found'), 'wevtutil', 'gp', 'Lsw-Test-Publisher')
+    out = expect(0, None, 'wevtutil', 'el')
+    check('Lsw-Test' not in out, 'channels are left')
+    expect(2, rx('^Failed to open the manifest file'), 'wevtutil', 'im', 'none.man', cwd=d)
+    write(d + '/bad.man', '<instrumentationManifest><x></instrumentationManifest>')
+    result, out = run('wevtutil', 'im', 'bad.man', cwd=d)
+    check(result, 'a bad manifest was installed: %r' % out)
+    expect(50, rx('not supported'), 'wevtutil', 'al', 'x.evtx', cwd=d)
+    expect(87, rx('^Invalid command bogus'), 'wevtutil', 'bogus')
+
+
+def test_eventcreate(d):
+    key = r'HKLM\System\CurrentControlSet\Services\EventLog\Application\Lsw test'
+    try:
+        expect(0, '', 'wevtutil', 'cl', 'Application')
+        expect(0, '', 'wevtutil', 'cl', 'System')
+        expect(0, "\nSUCCESS: An event of type 'ERROR' was created in the 'application' log with 'EventCreate' as the source.\n",
+               'eventcreate', '/t', 'error', '/id', '100', '/l', 'application', '/d', 'First <event> & more')
+        expect(0, rx("^SUCCESS: .* 'INFORMATION' was created in the 'Application' log with 'Lsw test' as the source"),
+               'eventcreate', '/T', 'INFORMATION', '/ID', '1000', '/SO', 'Lsw test', '/D', '100% ready')
+        expect(0, rx("^SUCCESS: .* 'WARNING' was created in the 'system' log"), 'eventcreate', '/t', 'warning', '/id', '7', '/l', 'system', '/d', 'Third')
+        expect(1, rx("ERROR: Source already exists in 'Application' log"), 'eventcreate', '/t', 'error', '/id', '1', '/l', 'system', '/so', 'Lsw test', '/d', 'x')
+        expect(1, rx("ID must be in the range of 1 - 1000"), 'eventcreate', '/t', 'error', '/id', '1001', '/d', 'x')
+        expect(1, rx("Mandatory option '/D' is missing"), 'eventcreate', '/t', 'error', '/id', '1')
+        expect(1, rx("'other' value is not allowed for '/T' option"), 'eventcreate', '/t', 'other', '/id', '1', '/d', 'x')
+        expect(1, rx("'Security' value is not allowed for '/L' option"), 'eventcreate', '/t', 'error', '/id', '1', '/l', 'Security', '/d', 'x')
+        expect(0, rx(r'CustomSource +REG_DWORD +0x1\n +EventMessageFile +REG_EXPAND_SZ +%SystemRoot%'), 'reg', 'query', key)
+
+        # wevtutil shows them
+        expect(0, rx(r'^numberOfLogRecords: 2$'), 'wevtutil', 'gli', 'Application')
+        first = (r"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='EventCreate'/><EventID Qualifiers='0'>100"
+                 r"</EventID>.*<Level>2</Level>.*<Channel>Application</Channel>.*<EventData><Data>First &lt;event&gt; &amp; more</Data></EventData></Event>\n")
+        expect(0, rx('^' + first + '<Event .*Lsw test.*</Event>\n$', 0), 'wevtutil', 'qe', 'Application')
+        expect(0, rx('^' + first + '$', 0), 'wevtutil', 'qe', 'Application', '/q:*[System[(Level=2) and TimeCreated[timediff(@SystemTime) <= 3600000]]]',
+               '/sbm:mark.xml', cwd=d)
+        text = (r'^Event\[0\]:\n  Log Name: Application\n  Source: Lsw test\n  Date: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\n  Event ID: 1000\n  Task: N/A\n'
+                r'  Level: Information\n(  .*\n)*  Description: \n100% ready\n\n')
+        expect(0, rx(text + '$', 0), 'wevtutil', 'qe', 'Application', '/bm:mark.xml', '/f:text', cwd=d)
+        expect(0, rx(text + r'Event\[1\]:\n', 0), 'wevtutil', 'qe', 'Application', '/rd:true', '/f:text')
+        expect(0, rx(text + '$', 0), 'wevtutil', 'qe', 'Application', '/rd:true', '/f:text', '/c:1')
+        expect(0, rx(r'^<all>\n.*<RenderingInfo Culture=.en-US.><Message>Third</Message><Level>Warning</Level>.*\n</all>\n$', 0),
+               'wevtutil', 'qe', 'System', '/q:*[System[Provider[@Name="EventCreate"]]]', '/f:RenderedXml', '/e:all')
+        write(d + '/query.xml', '<QueryList><Query Id="0"><Select Path="Application">*</Select><Select Path="System">*[System[(EventID=7)]]</Select>'
+              '<Suppress Path="Application">*[System[(EventID=100)]]</Suppress></Query></QueryList>')
+        expect(0, rx(r'^<Event .*Lsw test.*\n<Event .*Third.*\n$', 0), 'wevtutil', 'qe', 'query.xml', '/sq:true', cwd=d)
+        expect(15001 & 0xff, rx('The specified query is invalid'), 'wevtutil', 'qe', 'Application', '/q:*[System[')
+        expect(0, '', 'wevtutil', 'epl', 'Application', 'export.evtx', '/q:*[System[EventID=1000]]', cwd=d)
+        expect(80, rx('Failed to export log Application'), 'wevtutil', 'epl', 'Application', 'export.evtx', cwd=d)
+        expect(0, rx(r'^<Event .*Lsw test.*\n$', 0), 'wevtutil', 'qe', 'export.evtx', '/lf:true', cwd=d)
+        expect(0, '', 'wevtutil', 'cl', 'Application', '/bu:backup.evtx', cwd=d)
+        expect(0, '', 'wevtutil', 'qe', 'Application')
+        expect(0, rx(r'^numberOfLogRecords: 2$'), 'wevtutil', 'gli', 'backup.evtx', '/lf:true', cwd=d)
+    finally:
+        expect(0, None, 'reg', 'delete', key, '/f')
+        expect(0, None, 'wevtutil', 'cl', 'System')
+
+
+def test_auditpol(d):
+    done = 'The command was successfully executed.\n'
+    guid = '{0CCE922B-69AE-11D9-BED3-505054503030}'
+    try:
+        expect(0, done, 'auditpol', '/clear', '/y')
+        expect(0, rx(r'^System audit policy\nCategory/Subcategory {22}Setting\nSystem\n  Security State Change {19}No Auditing\n(.*\n)*Account Logon\n'),
+               'auditpol', '/get', '/category:*')
+        expect(0, done, 'auditpol', '/set', '/subcategory:Logon,' + guid, '/success:enable', '/failure:enable')
+        expect(0, done, 'auditpol', '/set', '/subcategory:Process Creation', '/success:disable')
+        expect(0, 'System audit policy\nCategory/Subcategory                      Setting\nLogon/Logoff\n  Logon                                   Success and Failure\n'
+                  'Detailed Tracking\n  Process Creation                        Failure\n', 'auditpol', '/get', '/subcategory:Logon,Process Creation')
+        expect(0, rx(r'^Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting\n(.*\n)*[^,]+,System,Process Creation,'
+                     + guid + ',Failure,$'), 'auditpol', '/get', '/category:Detailed Tracking', '/r')
+        expect(0, done, 'auditpol', '/set', '/option:CrashOnAuditFail', '/value:enable')
+        expect(0, rx(r'^CrashOnAuditFail +Enabled$'), 'auditpol', '/get', '/option:CrashOnAuditFail')
+        expect(0, done, 'auditpol', '/backup', '/file:policy.csv', cwd=d)
+        expect(0, done, 'auditpol', '/clear', '/y')
+        expect(0, rx(r'^  Process Creation +No Auditing$'), 'auditpol', '/get', '/subcategory:' + guid)
+        expect(0, done, 'auditpol', '/restore', '/file:policy.csv', cwd=d)
+        expect(0, rx(r'^  Process Creation +Failure$'), 'auditpol', '/get', '/subcategory:' + guid)
+        expect(0, rx(r'^CrashOnAuditFail +Enabled$'), 'auditpol', '/get', '/option:CrashOnAuditFail')
+        expect(0, rx(r'^System +\{69979848-797A-11D9-BED3-505054503030\}\n(.*\n)*Account Logon '), 'auditpol', '/list', '/category', '/v')
+        expect(0, rx(r'^Category/Subcategory\nPrivilege Use\n  Sensitive Privilege Use\n  Non Sensitive Privilege Use\n  Other Privilege Use Events\n$', 0),
+               'auditpol', '/list', '/subcategory:Privilege Use')
+        for args in (['/get'], ['/get', '/category:Nothing'], ['/set', '/category:System', '/success:maybe'], ['/other']):
+            expect(87, rx(r'^Error 0x00000057 occurred:\n'), 'auditpol', *args)
+        expect(50, rx("aren't supported"), 'auditpol', '/get', '/user:somebody', '/category:*')
+    finally:
+        expect(0, done, 'auditpol', '/clear', '/y')
+
+
+def test_gpresult(d):
+    out = expect(0, rx(r'^RSOP data for \S+\\\S+ on \S+ : Logging Mode\n-+\n\nOS Configuration: +Standalone Workstation\nOS Version: +\d+\.\d+\.\d+\n(.*\n)*'
+                       r'COMPUTER SETTINGS\n-+\n(.*\n)*    Applied Group Policy Objects\n    -+\n        N/A\n(.*\n)*USER SETTINGS\n(.*\n)*'
+                       r'    The user is a part of the following security groups\n    -+\n(        .*\n)*        Everyone\n'), 'gpresult', '/r')
+    check('Resultant Set' not in out, 'too much for a summary')
+    out = expect(0, rx(r'^USER SETTINGS\n(.*\n)*    The user has the following security privileges\n(.*\n)*    Resultant Set Of Policies for User\n'),
+                 'gpresult', '/scope', 'user', '/v')
+    check('COMPUTER SETTINGS' not in out, 'the settings of the computer are shown')
+    expect(0, '', 'gpresult', '/x', 'report.xml', cwd=d)
+    text = open(d + '/report.xml', encoding='utf-16').read()
+    check(re.search(r'<Rsop [^>]*>\n(.*\n)*  <UserResults>\n(.*\n)*  <ComputerResults>\n(.*\n)*</Rsop>$', text), 'wrong report %r' % text)
+    expect(1, rx('exists'), 'gpresult', '/x', 'report.xml', cwd=d)
+    expect(0, '', 'gpresult', '/h', 'report.xml', '/f', cwd=d)
+    check('<h1>Group Policy Results</h1>' in open(d + '/report.xml', encoding='utf-16').read(), 'wrong report')
+    expect(1, rx('GPRESULT'), 'gpresult')
+    expect(1, rx("'other' value is not allowed for '/SCOPE' option"), 'gpresult', '/r', '/scope', 'other')
+    expect(1, rx('ERROR: '), 'gpresult', '/s', 'otherhost', '/r')
+
+
+def test_regini(d):
+    key = r'HKLM\Software\Lsw regini test'
+    try:
+        write(d + '/list.txt', 'one\r\ntwo\r\n')
+        write(d + '/data.bin', 'abc')
+        write(d + '/test.ini', '''; a comment
+\\Registry\\Machine\\Software\\Lsw regini test
+    Text = REG_SZ some text  
+    Quoted = REG_SZ " more text "
+    No type = plain
+    = REG_SZ default value
+    Path = REG_EXPAND_SZ %windir%\\x
+    Number = REG_DWORD 0x10
+    Big = REG_QWORD 0x123456789a
+    Bytes = REG_BINARY 0x5 0x04030201 0x05
+    Nothing = REG_NONE 0
+    List = REG_MULTI_SZ "a" "b""c" \\
+        "d"
+    File list = REG_MULTISZ_FILE list.txt
+    File data = REG_BINARYFILE "data.bin"
+    "a = b" = REG_DWORD 7
+    Child key
+        @ = child
+        Grandchild
+            Level = REG_DWORD 3
+    Other child [1 8]
+        Level = REG_DWORD 2
+USER:\\Software\\Lsw regini test
+Same level = REG_SZ here
+''')
+        expect(0, '', 'regini', 'test.ini', cwd=d)
+        out = expect(0, None, 'reg', 'query', key, '/s')
+        for line in ('(Default)    REG_SZ    default value', 'Text    REG_SZ    some text', 'Quoted    REG_SZ     more text ', 'No type    REG_SZ    plain',
+                     'Path    REG_EXPAND_SZ    %windir%\\x', 'Number    REG_DWORD    0x10', 'Big    REG_QWORD    0x123456789a',
+                     'Bytes    REG_BINARY    0102030405', 'Nothing    REG_NONE    ', 'List    REG_MULTI_SZ    a\\0b"c\\0d', 'File list    REG_MULTI_SZ    one\\0two',
+                     'File data    REG_BINARY    616263', 'a = b    REG_DWORD    0x7'):
+            check('\n    ' + line + '\n' in out, '%r is missing in %r' % (line, out))
+        check(re.search(r'Child key\n    \(Default\)    REG_SZ    child\n(.*\n)*.*Child key\\Grandchild\n    Level    REG_DWORD    0x3\n(.*\n)*.*Other child\n'
+                        r'    Level    REG_DWORD    0x2\n', out), 'wrong keys in %r' % out)
+        expect(0, rx(r'^    Same level    REG_SZ    here$'), 'reg', 'query', r'HKCU\Software\Lsw regini test')
+
+        write(d + '/more.ini', '''HKEY_LOCAL_MACHINE\\Software\\Lsw regini test
+    Text = DELETE
+    Nothing there = DELETE
+    Child key [DELETE]
+''')
+        # old scripts have no backslashes in binary data
+        write(d + '/old.ini', '''HKEY_LOCAL_MACHINE\\Software\\Lsw regini test
+    Bytes = REG_BINARY 8
+        0x1 0x2
+''')
+        expect(0, '', 'regini', '-m', '\\\\.', 'more.ini', cwd=d)
+        expect(1, rx(r"old.ini\(2\): Invalid data for the value 'Bytes'"), 'regini', 'old.ini', cwd=d)
+        expect(0, '', 'regini', '-b', 'old.ini', cwd=d)
+        out = expect(0, rx(r'^    Bytes    REG_BINARY    0100000002000000$'), 'reg', 'query', key, '/s')
+        check('Text ' not in out and 'Child key' not in out, 'something is left: %r' % out)
+
+        # only the permission to read
+        write(d + '/lock.ini', key.replace('HKLM', 'HKEY_LOCAL_MACHINE') + '\\Other child [2 19]\n')
+        expect(0, '', 'regini', 'lock.ini', cwd=d)
+        code, out = run('reg', 'add', key + '\\Other child', '/v', 'x', '/d', '1', '/f')
+        check(code, 'the key can still be changed')
+        write(d + '/unlock.ini', key.replace('HKLM', 'HKEY_LOCAL_MACHINE') + '\\Other child [1 17]\n')
+        expect(0, '', 'regini', 'unlock.ini', cwd=d)
+        expect(0, None, 'reg', 'add', key + '\\Other child', '/v', 'x', '/d', '1', '/f')
+
+        write(d + '/bad.ini', 'Software\\Test\n    a = 1\n')
+        expect(1, rx('Invalid key'), 'regini', 'bad.ini', cwd=d)
+        expect(1, rx('Failed to load from file'), 'regini', 'nothing.ini', cwd=d)
+        expect(1, rx('usage: REGINI'), 'regini')
+    finally:
+        expect(0, None, 'reg', 'delete', key, '/f')
+        run('reg', 'delete', r'HKCU\Software\Lsw regini test', '/f')
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
                              'tar', 'comp', 'replace', 'compact', 'mountvol', 'cmdkey', 'system', 'sfc', 'query', 'bitsadmin', 'ping', 'nslookup',
-                             'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf']
+                             'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
+                             'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'test_wevtutil', 'test_eventcreate',
+                             'test_auditpol', 'test_gpresult', 'test_regini']
     for name in names:
         test = globals()['test_' + name]
         before = failures

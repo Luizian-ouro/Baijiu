@@ -17,11 +17,17 @@
 #include "packed.h"
 
 typedef BOOLEAN (WINAPI *callback_fn)(ULONG type, ULONG size, void *data);
-enum { PERCENT, REPORT, BAD_FS = 3, WRITE_PROTECTED = 7, CANT_LOCK, FINISHED = 11, BAD_LABEL, TOO_SMALL_CLUSTER = 16,
+enum { PERCENT, REPORT, BAD_FS = 3, BAD_MEDIA = 5, WRITE_PROTECTED = 7, CANT_LOCK, FINISHED = 11, BAD_LABEL, TOO_SMALL_CLUSTER = 16,
 	TOO_BIG_CLUSTER, TOO_SMALL };
+
+typedef struct {
+	ULONG lines;
+	char *output;
+} text_message;
 
 static void (WINAPI *pFormatEx)(WCHAR *, MEDIA_TYPE, WCHAR *, WCHAR *, BOOLEAN, ULONG, callback_fn);
 static BOOL (WINAPI *pSetLabel)(WCHAR *, WCHAR *);
+static void (WINAPI *pChkdsk)(WCHAR *, WCHAR *, BOOLEAN, BOOLEAN, BOOLEAN, BOOLEAN, void *, void *, callback_fn);
 static BOOLEAN (WINAPI *pQueryAvailableFileSystemFormat)(ULONG, WCHAR *, UCHAR *, UCHAR *, BOOLEAN *);
 
 static const char *only[8];
@@ -89,6 +95,8 @@ static BOOL control(HANDLE file, DWORD code, void *in, DWORD in_size, void *out,
 	return DeviceIoControl(file, code, in, in_size, out, size, &done, NULL);
 }
 
+static const char *answer;	/* what run() types, or NULL */
+
 static int run(char *command, char *output, DWORD size)
 {
 	SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -102,6 +110,14 @@ static int run(char *command, char *output, DWORD size)
 	SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
 	si.dwFlags = STARTF_USESTDHANDLES;
 	si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+	if (answer) {
+		HANDLE input;
+
+		CreatePipe(&si.hStdInput, &input, &sa, 0);
+		SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0);
+		CHECK(WriteFile(input, answer, strlen(answer), &done, NULL));
+		CloseHandle(input);
+	}
 	si.hStdOutput = si.hStdError = write;
 	if (!CreateProcessA(NULL, command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
 		CHECK(0, "%s", command);
@@ -110,6 +126,8 @@ static int run(char *command, char *output, DWORD size)
 		return -1;
 	}
 	CloseHandle(write);
+	if (answer)
+		CloseHandle(si.hStdInput);
 	while (pos < size - 1 && ReadFile(read, output + pos, size - 1 - pos, &done, NULL) && done)
 		pos += done;
 	output[pos] = 0;
@@ -431,6 +449,662 @@ static void remount(void)
 	CloseHandle(raw);
 }
 
+#define SHARE_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+#define IOCTL_SET_ERRORS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+enum { NO_ERRORS, READ_ERRORS, WRITE_ERRORS, ALL_ERRORS };
+static ULONG write_delay, overlaps;
+
+/* some of the requests that the disk gets from now on fail; returns how many have failed before */
+static ULONG set_errors(HANDLE disk, int what, LONG after, LONG count)
+{
+	struct { ULONG reads, writes; LONG after, count; ULONG delay; } errors =
+		{ what & READ_ERRORS, what & WRITE_ERRORS, after, count, write_delay };
+	struct { ULONG failed, overlaps; } results = { ~0u };
+
+	CHECK(control(disk, IOCTL_SET_ERRORS, &errors, sizeof(errors), &results, sizeof(results)));
+	overlaps += results.overlaps;
+	return results.failed;
+}
+
+static ULONG is_dirty(void)
+{
+	HANDLE raw = open_raw(GENERIC_READ);
+	ULONG flags = ~0u;
+
+	CHECK(control(raw, FSCTL_IS_VOLUME_DIRTY, NULL, 0, &flags, sizeof(flags)), "%lu", GetLastError());
+	CloseHandle(raw);
+	return flags;
+}
+
+/* what isn't on the disk yet is lost */
+static void dismount(void)
+{
+	HANDLE raw = open_raw(GENERIC_READ | GENERIC_WRITE);
+
+	CHECK(control(raw, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0));
+	CloseHandle(raw);
+}
+
+static const WCHAR *error_name(const char *name)
+{
+	static WCHAR buffers[4][MAX_PATH];
+	static int next;
+	WCHAR *buffer = buffers[next++ % 4];
+
+	swprintf(buffer, MAX_PATH, L"%ls\\%hs", drive, name);
+	return buffer;
+}
+
+static void error_data(char *data, DWORD size, int seed)
+{
+	DWORD i;
+
+	for (i = 0; i < size; i++)
+		data[i] = i * 7 + i / 256 + seed;
+}
+
+static BOOL write_file(const char *name, int seed, DWORD size, DWORD flags)
+{
+	HANDLE file = CreateFileW(error_name(name), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, flags, NULL);
+	static char data[0x20000];
+	DWORD done, error;
+	BOOL ret;
+
+	if (file == INVALID_HANDLE_VALUE)
+		return FALSE;
+	error_data(data, size, seed);
+	ret = WriteFile(file, data, size, &done, NULL);
+	error = GetLastError();
+	CHECK(!ret || done == size, "%lu", done);
+	CloseHandle(file);
+	SetLastError(error);
+	return ret;
+}
+
+/* 0 if there is no such file, -1 if it has other contents */
+static int check_file(const char *name, int seed, DWORD size)
+{
+	HANDLE file = CreateFileW(error_name(name), GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	static char data[0x20000], expected[0x20000];
+	DWORD done;
+	int ret;
+
+	if (file == INVALID_HANDLE_VALUE)
+		return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+	error_data(expected, size, seed);
+	ret = ReadFile(file, data, sizeof(data), &done, NULL) && done == size && !memcmp(data, expected, size) ? 1 : -1;
+	CloseHandle(file);
+	return ret;
+}
+
+/* a disk that doesn't work, for a while or for good */
+static void test_errors(void)
+{
+	static char data[0x10000];
+	HANDLE disk = open_raw(0), file, raw;
+	ULONG i, count, bad = 0, wrong = 0;
+	DWORD done, error;
+	char name[64];
+	BOOL ret;
+
+	CHECK(!set_errors(disk, NO_ERRORS, 0, 0));
+	CHECK(!is_dirty());
+
+	/* the program gets to know that its data isn't on the disk, and it isn't lost */
+	file = CreateFileW(error_name("write.bin"), GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	error_data(data, sizeof(data), 1);
+	CHECK(WriteFile(file, data, 1000, &done, NULL) && done == 1000);
+	CHECK(FlushFileBuffers(file));
+	set_errors(disk, WRITE_ERRORS, 0, 0x7fffffff);
+	ret = WriteFile(file, data + 1000, 20000, &done, NULL);
+	CHECK(ret || GetLastError() == ERROR_IO_DEVICE, "%lu", GetLastError());
+	CHECK(!FlushFileBuffers(file) && GetLastError() == ERROR_IO_DEVICE, "%lu", GetLastError());
+	CHECK(!FlushFileBuffers(file) && GetLastError() == ERROR_IO_DEVICE, "%lu", GetLastError());
+	SetLastError(0);
+	raw = CreateFileW(error_name("new.bin"), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+	CHECK(raw == INVALID_HANDLE_VALUE && GetLastError() == ERROR_IO_DEVICE, "%lu", GetLastError());
+	SetFilePointer(file, 0, NULL, FILE_BEGIN);
+	CHECK(ReadFile(file, data, 1000, &done, NULL) && done == 1000);
+	CHECK(set_errors(disk, NO_ERRORS, 0, 0) > 0);
+	if (!ret) {
+		SetFilePointer(file, 1000, NULL, FILE_BEGIN);
+		CHECK(WriteFile(file, data + 1000, 20000, &done, NULL) && done == 20000);
+	}
+	CHECK(FlushFileBuffers(file));
+	CloseHandle(file);
+	CHECK(write_file("new.bin", 2, 5000, 0));
+	remount();
+	CHECK(!is_dirty());
+	CHECK(check_file("write.bin", 1, 21000) == 1);
+	CHECK(check_file("new.bin", 2, 5000) == 1);
+
+	/* programs that want everything to be written at once */
+	CHECK(write_file("through.bin", 3, 3000, FILE_FLAG_WRITE_THROUGH));
+	set_errors(disk, WRITE_ERRORS, 0, 0x7fffffff);
+	CHECK(!write_file("through2.bin", 3, 3000, FILE_FLAG_WRITE_THROUGH) && GetLastError() == ERROR_IO_DEVICE, "%lu", GetLastError());
+	raw = open_raw(GENERIC_READ | GENERIC_WRITE);
+	CHECK(!control(raw, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0), "%lu", GetLastError());
+	CHECK(!FlushFileBuffers(raw));
+	set_errors(disk, NO_ERRORS, 0, 0);
+	CHECK(FlushFileBuffers(raw));
+	CHECK(control(raw, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0), "%lu", GetLastError());
+	CHECK(control(raw, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0));
+	CloseHandle(raw);
+	CHECK(check_file("through.bin", 3, 3000) == 1);
+
+	/* reading */
+	CHECK(write_file("read.bin", 4, 0x20000, 0));
+	remount();
+	file = CreateFileW(error_name("read.bin"), GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	set_errors(disk, READ_ERRORS, 0, 0x7fffffff);
+	SetFilePointer(file, 0x10000, NULL, FILE_BEGIN);
+	CHECK(!ReadFile(file, data, sizeof(data), &done, NULL) && GetLastError() == ERROR_IO_DEVICE, "%lu %lu", GetLastError(), done);
+	set_errors(disk, NO_ERRORS, 0, 0);
+	CHECK(SetFilePointer(file, 0, NULL, FILE_CURRENT) == 0x10000);
+	CHECK(ReadFile(file, data, sizeof(data), &done, NULL) && done == sizeof(data), "%lu %lu", GetLastError(), done);
+	CloseHandle(file);
+
+	/* errors somewhere while a lot is changed */
+	for (i = 0; i < 60; i++) {
+		BOOL made, wrote, renamed, deleted;
+
+		remount();
+		GetFileAttributesW(error_name("write.bin"));
+		set_errors(disk, 1 + i % 3, i / 3, 1 + i % 4 * i % 4);
+		sprintf(name, "dir%lu", i);
+		made = CreateDirectoryW(error_name(name), NULL);
+		sprintf(name, "file %lu with a long name", i);
+		wrote = write_file(name, i, 9000 + i * 1000, i % 5 ? 0 : FILE_FLAG_WRITE_THROUGH);
+		error = GetLastError();
+		CHECK(wrote || error == ERROR_IO_DEVICE, "%lu: %lu", i, error);
+		renamed = i && MoveFileW(error_name("moved 0"), error_name("moved 1"));
+		if (i && !renamed)
+			CHECK(GetLastError() == ERROR_IO_DEVICE, "%lu: %lu", i, GetLastError());
+		CHECK(CopyFileW(error_name("through.bin"), error_name("copy"), FALSE) || GetLastError() == ERROR_IO_DEVICE,
+		      "%lu: %lu", i, GetLastError());
+		deleted = DeleteFileW(error_name("copy"));
+		bad += set_errors(disk, NO_ERRORS, 0, 0);
+
+		raw = open_raw(GENERIC_READ | GENERIC_WRITE);
+		CHECK(FlushFileBuffers(raw), "%lu: %lu", i, GetLastError());
+		CloseHandle(raw);
+		remount();
+		CHECK(!is_dirty(), "%lu", i);
+		sprintf(name, "dir%lu", i);
+		wrong += made != (GetFileAttributesW(error_name(name)) != INVALID_FILE_ATTRIBUTES);
+		sprintf(name, "file %lu with a long name", i);
+		if (wrote)
+			wrong += check_file(name, i, 9000 + i * 1000) != 1;
+		if (i)
+			wrong += check_file(renamed ? "moved 1" : "moved 0", 77, 7000) != 1 || check_file(renamed ? "moved 0" : "moved 1", 77, 7000);
+		if (deleted)
+			wrong += check_file("copy", 0, 0) != 0;
+		DeleteFileW(error_name("moved 1"));
+		CHECK(write_file("moved 0", 77, 7000, 0), "%lu: %lu", i, GetLastError());
+	}
+	CHECK(bad > 40, "%lu", bad);
+	CHECK(!wrong, "%lu", wrong);
+
+	/* a disk that disappears while it is changed leaves a volume that has to be checked... */
+	remount();
+	CHECK(write_file("last.bin", 9, 3000, FILE_FLAG_WRITE_THROUGH));
+	set_errors(disk, WRITE_ERRORS, 0, 0x7fffffff);
+	dismount();
+	count = set_errors(disk, NO_ERRORS, 0, 0);
+	CHECK(count > 0);
+	CHECK(is_dirty() == VOLUME_IS_DIRTY);
+	CHECK(check_file("last.bin", 9, 3000) == 1);
+	CHECK(write_file("last2.bin", 9, 3000, 0));
+	remount();
+	CHECK(is_dirty() == VOLUME_IS_DIRTY);
+	CHECK(check_file("last2.bin", 9, 3000) == 1);
+	CloseHandle(disk);
+}
+
+/* ... but not if nothing has happened for a while */
+static void test_idle(void)
+{
+	HANDLE disk = open_raw(0);
+
+	CHECK(!is_dirty());
+	CHECK(write_file("idle.bin", 9, 3000, 0));
+	Sleep(4000);
+	set_errors(disk, WRITE_ERRORS, 0, 0x7fffffff);
+	dismount();
+	CHECK(!set_errors(disk, NO_ERRORS, 0, 0));
+	CHECK(!is_dirty());
+	CHECK(check_file("idle.bin", 9, 3000) == 1);
+	CloseHandle(disk);
+}
+
+/* A program doesn't wait until its files are closed.  What the same thread does then has to wait, as
+ * the locks of a file system know their owners by the thread. */
+static void test_slow_disk(void)
+{
+	HANDLE disk = open_raw(0), files[8], others[8];
+	char name[32];
+	int i;
+
+	overlaps = 0;
+	for (i = 0; i < 8; i++) {
+		sprintf(name, "slow%d", i);
+		files[i] = CreateFileW(error_name(name), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_FLAG_WRITE_THROUGH, NULL);
+		CHECK(files[i] != INVALID_HANDLE_VALUE);
+		sprintf(name, "other%d", i);
+		others[i] = CreateFileW(error_name(name), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+		CHECK(others[i] != INVALID_HANDLE_VALUE);
+	}
+	write_delay = 10;
+	set_errors(disk, NO_ERRORS, 0, 0);
+	for (i = 0; i < 8; i++) {
+		static char data[3000];
+		DWORD done;
+
+		error_data(data, sizeof(data), i);
+		CHECK(WriteFile(others[i], data, sizeof(data), &done, NULL) && done == sizeof(data));
+		CloseHandle(others[i]);
+		CHECK(WriteFile(files[i], data, sizeof(data), &done, NULL) && done == sizeof(data));
+	}
+	write_delay = 0;
+	set_errors(disk, NO_ERRORS, 0, 0);
+	CHECK(!overlaps, "%lu", overlaps);
+	for (i = 0; i < 8; i++)
+		CloseHandle(files[i]);
+	remount();
+	for (i = 0; i < 8; i++) {
+		sprintf(name, "slow%d", i);
+		CHECK(check_file(name, i, 3000) == 1, "%d", i);
+		sprintf(name, "other%d", i);
+		CHECK(check_file(name, i, 3000) == 1, "%d", i);
+	}
+	CloseHandle(disk);
+}
+
+static ULONGLONG le(const UCHAR *ptr, int size)
+{
+	ULONGLONG value = 0;
+
+	while (size--)
+		value = value << 8 | ptr[size];
+	return value;
+}
+
+static BOOL raw_io(HANDLE raw, ULONGLONG pos, void *data, DWORD size, BOOL write)
+{
+	LARGE_INTEGER offset = { .QuadPart = pos };
+	DWORD done;
+
+	return SetFilePointerEx(raw, offset, NULL, FILE_BEGIN) &&
+	       (write ? WriteFile(raw, data, size, &done, NULL) : ReadFile(raw, data, size, &done, NULL)) && done == size;
+}
+
+/* to see whether anything was changed */
+static ULONGLONG disk_sum(void)
+{
+	HANDLE raw = open_raw(GENERIC_READ | GENERIC_WRITE);
+	static ULONGLONG data[0x20000 / 8];
+	ULONGLONG sum = 0, pos;
+	int i;
+
+	CHECK(control(raw, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0));
+	for (pos = 0; pos < (ULONGLONG)megabytes << 20; pos += sizeof(data)) {
+		if (!raw_io(raw, pos, data, sizeof(data), FALSE)) {
+			CHECK(0, "%#llx", pos);
+			break;
+		}
+		for (i = 0; i < ARRAYSIZE(data); i++)
+			sum = (sum << 7 | sum >> 57) + data[i];
+	}
+	CloseHandle(raw);
+	return sum;
+}
+
+/* the first cluster of the unnamed stream of one of the first files of NTFS, whose record this reads */
+static ULONGLONG ntfs_data(HANDLE raw, const UCHAR *boot, ULONG number, UCHAR record[1024], ULONGLONG *pos)
+{
+	ULONG cluster = le(boot + 11, 2) * boot[13], offset;
+
+	*pos = le(boot + 0x30, 8) * cluster + number * 1024;
+	CHECK(raw_io(raw, *pos, record, 1024, FALSE) && !memcmp(record, "FILE", 4));
+	for (offset = le(record + 20, 2); offset < 1000 && le(record + offset, 4) != 0x80; offset += le(record + offset + 4, 4))
+		;
+	if (offset >= 1000 || !record[offset + 8])
+		return 0;
+	offset += le(record + offset + 32, 2);
+	return le(record + offset + 1 + (record[offset] & 15), record[offset] >> 4) * cluster;
+}
+
+/* Damage that can be repaired: something is used that belongs to nothing, what is there twice is different, and
+ * the volume is marked. Returns the size of the clusters. */
+static ULONG damage(void)
+{
+	static UCHAR boot[512], data[0x10000], record[1024];
+	HANDLE raw = open_raw(GENERIC_READ | GENERIC_WRITE);
+	ULONG cluster, count, size, i, last, bits;
+	ULONGLONG table, heap, pos;
+
+	CHECK(control(raw, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0));
+	CHECK(raw_io(raw, 0, boot, sizeof(boot), FALSE));
+	if (!memcmp(boot + 3, "NTFS", 4)) {
+		cluster = 512 * boot[13];
+		count = le(boot + 0x28, 8) / boot[13];
+		heap = ntfs_data(raw, boot, 6, record, &pos);
+		CHECK(heap != 0);
+		/* used, but by nothing */
+		pos = heap + (count - 9) / 8 / 512 * 512;
+		CHECK(raw_io(raw, pos, data, 512, FALSE));
+		data[(count - 9) / 8 % 512] |= 1 << (count - 9) % 8;
+		CHECK(raw_io(raw, pos, data, 512, TRUE));
+		/* the first records again */
+		pos = le(boot + 0x38, 8) * cluster + 1024;
+		CHECK(raw_io(raw, pos, data, 1024, FALSE) && !memcmp(data, "FILE", 4));
+		data[200] ^= 0xff;
+		CHECK(raw_io(raw, pos, data, 1024, TRUE));
+		/* the boot sector again */
+		pos = le(boot + 0x28, 8) * 512;
+		CHECK(raw_io(raw, pos, data, 512, FALSE) && !memcmp(data, boot, 512));
+		data[0x100] ^= 1;
+		CHECK(raw_io(raw, pos, data, 512, TRUE));
+		/* the mark */
+		ntfs_data(raw, boot, 3, record, &pos);
+		for (i = le(record + 20, 2); i < 1000 && le(record + i, 4) != 0x70; i += le(record + i + 4, 4))
+			;
+		CHECK(i < 1000);
+		record[i + le(record + i + 20, 2) + 10] |= 1;
+		CHECK(raw_io(raw, pos, record, 1024, TRUE));
+	} else if (!memcmp(boot + 3, "EXFAT", 5)) {
+		cluster = 512 << boot[109];
+		count = le(boot + 92, 4);
+		heap = le(boot + 88, 4) * 512;
+		CHECK(raw_io(raw, heap + (le(boot + 96, 4) - 2) * cluster, data, 4096, FALSE));
+		for (i = 0; i < 4096 && data[i] != 0x81; i += 32)
+			;
+		CHECK(i < 4096);
+		pos = heap + (le(data + i + 20, 4) - 2) * cluster + (count - 1) / 8 / 512 * 512;
+		CHECK(raw_io(raw, pos, data, 512, FALSE));
+		CHECK(!(data[(count - 1) / 8 % 512] >> (count - 1) % 8 & 1));
+		data[(count - 1) / 8 % 512] |= 1 << (count - 1) % 8;
+		CHECK(raw_io(raw, pos, data, 512, TRUE));
+		error_data((char *)data, cluster, 77);
+		CHECK(raw_io(raw, heap + (ULONGLONG)(count - 1) * cluster, data, cluster, TRUE));
+		CHECK(raw_io(raw, 12 * 512, data, 512, FALSE) && !memcmp(data, boot, 100));
+		data[72] ^= 1;
+		CHECK(raw_io(raw, 12 * 512, data, 512, TRUE));
+		boot[106] |= 2;
+		CHECK(raw_io(raw, 0, boot, 512, TRUE));
+	} else {
+		cluster = 512 * boot[13];
+		table = le(boot + 14, 2) * 512;
+		size = (le(boot + 22, 2) ? le(boot + 22, 2) : le(boot + 36, 4)) * 512;
+		bits = le(boot + 22, 2) ? 16 : 32;
+		heap = table + 2 * size + (le(boot + 17, 2) * 32 + 511) / 512 * 512;
+		count = ((le(boot + 19, 2) ? le(boot + 19, 2) : le(boot + 32, 4)) - heap / 512) / boot[13];
+		/* the end of a chain that has no beginning */
+		last = count + 1;
+		pos = last * (bits / 8) / 512 * 512;
+		CHECK(raw_io(raw, table + pos, data, 512, FALSE) && !le(data + last * (bits / 8) % 512, bits / 8));
+		memset(data + last * (bits / 8) % 512, 0xff, bits / 8);
+		if (bits == 32)
+			data[last * 4 % 512 + 3] = 0x0f;
+		CHECK(raw_io(raw, table + pos, data, 512, TRUE));
+		/* only the first table is right */
+		data[last * (bits / 8) % 512] ^= 0x55;
+		CHECK(raw_io(raw, table + size + pos, data, 512, TRUE));
+		error_data((char *)data, cluster, 77);
+		CHECK(raw_io(raw, heap + (ULONGLONG)(count - 1) * cluster, data, cluster, TRUE));
+		boot[bits == 32 ? 65 : 37] |= 1;
+		CHECK(raw_io(raw, 0, boot, 512, TRUE));
+	}
+	CHECK(control(raw, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0));
+	CloseHandle(raw);
+	return cluster;
+}
+
+static int tool(const char *name, const char *args, char *output, DWORD size)
+{
+	char command[512], system[MAX_PATH];
+
+	GetSystemDirectoryA(system, sizeof(system));
+	sprintf(command, "%s\\%s.exe %s", system, name, args);
+	return run(command, output, size);
+}
+
+/* chkdsk with the drive of the test */
+static int chkdsk(const char *args, char *output, DWORD size)
+{
+	char line[256];
+
+	sprintf(line, "%lc: %s", drive[0], args);
+	return tool("chkdsk", line, output, size);
+}
+
+static ULONG texts;
+
+static BOOLEAN WINAPI check_callback(ULONG type, ULONG size, void *data)
+{
+	if (type == 14) {
+		text_message *message = data;
+
+		CHECK(size == sizeof(*message) && message->output[0], "%lu", size);
+		texts++;
+	}
+	return callback(type, size, data);
+}
+
+static ULONG check_packets(WCHAR *volume, BOOLEAN fix, BOOLEAN only_dirty)
+{
+	WCHAR fs[] = L"FAT";	/* this may be wrong */
+
+	packets = finished = texts = 0;
+	last_percent = ~0u;
+	success = 2;
+	pChkdsk(volume, fs, fix, FALSE, only_dirty, FALSE, NULL, NULL, check_callback);
+	CHECK(finished == 1, "%lu", finished);
+	return packets & ~(1u << FINISHED | 1u << PERCENT | 1u << 14);
+}
+
+static BOOL check_files(void)
+{
+	char name[32];
+	int i;
+
+	for (i = 0; i < 40; i++) {
+		sprintf(name, "checked\\file %d.bin", i);
+		if (check_file(name, i, i * 1500) != 1) {
+			printf("%s is wrong\n", name);
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+static void test_check(void)
+{
+	static char output[65536];
+	ULONGLONG sum;
+	HANDLE file, disk;
+	ULONG ret, cluster;
+	char name[40];
+	WCHAR fs[16];
+	int i;
+
+	CHECK(GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, fs, ARRAYSIZE(fs)));
+	CHECK(CreateDirectoryW(error_name("checked"), NULL));
+	for (i = 0; i < 40; i++) {
+		sprintf(name, "checked\\file %d.bin", i);
+		CHECK(write_file(name, i, i * 1500, 0));
+	}
+
+	/* nothing is wrong, and nothing changes; other programs may use the volume */
+	file = CreateFileW(error_name("checked\\file 7.bin"), GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	ret = chkdsk("", output, sizeof(output));
+	CHECK(!ret && strstr(output, "found no problems") && strstr(output, "read-only mode"), "%lu %s", ret, output);
+	sprintf(name, "is %ls.", fs);
+	CHECK(strstr(output, name) != NULL, "%s", output);
+	/* they may not when it is to be repaired */
+	answer = "n\n";
+	ret = chkdsk("/f", output, sizeof(output));
+	CHECK(ret == 3 && strstr(output, "in use"), "%lu %s", ret, output);
+	CHECK(GetFileSize(file, NULL) == 7 * 1500);
+	CHECK(check_packets(root, TRUE, FALSE) == 1u << CANT_LOCK && !success && !texts, "%#lx %lu", packets, success);
+	answer = "y\n";
+	ret = chkdsk("/f", output, sizeof(output));
+	CHECK(!ret && strstr(output, "found no problems"), "%lu %s", ret, output);
+	CHECK(!ReadFile(file, name, 1, &ret, NULL));
+	CloseHandle(file);
+	answer = NULL;
+	CHECK(check_files());
+	ret = chkdsk("/x", output, sizeof(output));
+	CHECK(!ret && strstr(output, "found no problems"), "%lu %s", ret, output);
+	ret = chkdsk("/r /v", output, sizeof(output));
+	CHECK(!ret && strstr(output, "all sectors"), "%lu %s", ret, output);
+	ret = chkdsk("/c", output, sizeof(output));
+	CHECK(!ret && strstr(output, "not marked"), "%lu %s", ret, output);
+	ret = chkdsk("/nosuchoption", output, sizeof(output));
+	CHECK(ret == 3, "%lu %s", ret, output);
+	sum = disk_sum();
+	ret = chkdsk("", output, sizeof(output));
+	CHECK(!ret, "%lu %s", ret, output);
+	CHECK(disk_sum() == sum);
+
+	cluster = damage();
+	CHECK(is_dirty() == VOLUME_IS_DIRTY);
+	CHECK(check_files());
+	sum = disk_sum();
+	ret = chkdsk("", output, sizeof(output));
+	CHECK(ret == 3 && strstr(output, "Run CHKDSK with the /F") && strstr(output, "marked as damaged"), "%lu %s", ret, output);
+	CHECK(!check_packets(root, FALSE, TRUE) && success == 0 && texts > 5, "%#lx %lu %lu", packets, success, texts);
+	CHECK(disk_sum() == sum);
+	CHECK(is_dirty() == VOLUME_IS_DIRTY);
+
+	/* the disk doesn't take what is repaired */
+	disk = open_raw(0);
+	set_errors(disk, WRITE_ERRORS, 0, 0x7fffffff);
+	ret = chkdsk("/f", output, sizeof(output));
+	CHECK(ret == 3, "%lu %s", ret, output);
+	CHECK(set_errors(disk, NO_ERRORS, 0, 0) > 0);
+	CloseHandle(disk);
+	CHECK(is_dirty() == VOLUME_IS_DIRTY);
+
+	ret = chkdsk("/f", output, sizeof(output));
+	CHECK(ret == 1 && strstr(output, "made corrections"), "%lu %s", ret, output);
+	CHECK(!is_dirty());
+	CHECK(check_files());
+	ret = chkdsk("", output, sizeof(output));
+	CHECK(!ret, "%lu %s", ret, output);
+	if (wcscmp(fs, L"NTFS"))
+		CHECK(check_file("FOUND.000\\FILE0000.CHK", 77, cluster) == 1);
+	CHECK(!check_packets(root, TRUE, FALSE) && success == 1 && texts > 5, "%#lx %lu %lu", packets, success, texts);
+
+	/* a disk that can't be read */
+	disk = open_raw(0);
+	dismount();
+	CHECK(check_files());
+	set_errors(disk, READ_ERRORS, 0, 0x7fffffff);
+	ret = chkdsk("/r", output, sizeof(output));
+	CHECK(ret == 3, "%lu %s", ret, output);
+	set_errors(disk, NO_ERRORS, 0, 0);
+	CloseHandle(disk);
+	ret = chkdsk("/f", output, sizeof(output));
+	CHECK(ret == 0 || ret == 1, "%lu %s", ret, output);
+	CHECK(check_files());
+}
+
+/* directories of the Unix system are none of its business, not even without /f */
+static void test_unix_drives(void)
+{
+	static char output[65536];
+	WCHAR label[32], label2[32], volume[] = L"C:\\";
+	ULONG ret;
+
+	CHECK(GetVolumeInformationW(volume, label, 32, NULL, NULL, NULL, NULL, 0));
+	answer = "y\ny\n";
+	ret = tool("chkdsk", "c:", output, sizeof(output));
+	CHECK(ret == 3 && strstr(output, "belong"), "%lu %s", ret, output);
+	ret = tool("chkdsk", "c: /f /x", output, sizeof(output));
+	CHECK(ret == 3 && strstr(output, "belong"), "%lu %s", ret, output);
+	/* the drive of the current directory; that may be a block device that can't be opened */
+	ret = tool("chkdsk", "", output, sizeof(output));
+	CHECK(ret == 3 && (strstr(output, "belong") || strstr(output, "Access Denied")), "%lu %s", ret, output);
+	CHECK(check_packets(volume, TRUE, FALSE) == 1u << BAD_MEDIA && !success, "%#lx %lu", packets, success);
+	/* but they have labels, in a file */
+	ret = tool("label", "c:lswtest", output, sizeof(output));
+	CHECK(!ret, "%lu %s", ret, output);
+	CHECK(GetVolumeInformationW(volume, label2, 32, NULL, NULL, NULL, NULL, 0));
+	CHECK(!wcscmp(label2, L"lswtest"), "%ls", label2);
+	answer = "lsw two\n";
+	ret = tool("label", "c:", output, sizeof(output));
+	CHECK(!ret, "%lu %s", ret, output);
+	answer = NULL;
+	CHECK(GetVolumeInformationW(volume, label2, 32, NULL, NULL, NULL, NULL, 0));
+	CHECK(!wcscmp(label2, L"lsw two"), "%ls", label2);
+	CHECK(SetVolumeLabelW(volume, label));
+	ret = tool("chkdsk", "b:", output, sizeof(output));
+	CHECK(ret == 3 && strstr(output, "not valid"), "%lu %s", ret, output);
+	ret = tool("label", "b:x", output, sizeof(output));
+	CHECK(ret == 1 && strstr(output, "cannot find the drive"), "%lu %s", ret, output);
+}
+
+static const WCHAR *get_label(void)
+{
+	static WCHAR label[64];
+
+	wcscpy(label, L"?");
+	CHECK(GetVolumeInformationW(root, label, 64, NULL, NULL, NULL, NULL, 0));
+	return label;
+}
+
+static void test_label(void)
+{
+	static char output[65536];
+	char line[128], serial_text[16];
+	DWORD serial;
+	WCHAR fs[16];
+	ULONG ret;
+	BOOL fat;
+
+	CHECK(GetVolumeInformationW(root, NULL, 0, &serial, NULL, NULL, fs, ARRAYSIZE(fs)));
+	fat = !wcsncmp(fs, L"FAT", 3);
+	sprintf(line, "%lc:first", drive[0]);
+	ret = tool("label", line, output, sizeof(output));
+	CHECK(!ret && !wcsicmp(get_label(), L"first"), "%lu %s %ls", ret, output, get_label());
+	sprintf(line, "%lc: two words", drive[0]);
+	ret = tool("label", line, output, sizeof(output));
+	CHECK(!ret && !wcsicmp(get_label(), L"two words"), "%lu %s %ls", ret, output, get_label());
+	sprintf(line, "/mp %lc: third", drive[0]);
+	ret = tool("label", line, output, sizeof(output));
+	CHECK(!ret && !wcsicmp(get_label(), L"third"), "%lu %s %ls", ret, output, get_label());
+	remount();
+	CHECK(!wcsicmp(get_label(), L"third"), "%ls", get_label());
+
+	sprintf(line, "%lc:", drive[0]);
+	answer = "fourth\n";
+	ret = tool("label", line, output, sizeof(output));
+	CHECK(!ret && !wcsicmp(get_label(), L"fourth"), "%lu %s %ls", ret, output, get_label());
+	sprintf(serial_text, "%04X-%04X", HIWORD(serial), LOWORD(serial));
+	CHECK(strstr(output, serial_text) && strstr(output, fat ? "THIRD" : "third"), "%s", output);
+	answer = "\nn\n";
+	ret = tool("label", line, output, sizeof(output));
+	CHECK(!ret && !wcsicmp(get_label(), L"fourth"), "%lu %s %ls", ret, output, get_label());
+	answer = "\ny\n";
+	ret = tool("label", line, output, sizeof(output));
+	CHECK(!ret && !*get_label(), "%lu %s %ls", ret, output, get_label());
+	answer = NULL;
+	sprintf(line, "%lc:%s", drive[0], "a name of more than thirty-two characters");
+	ret = tool("label", line, output, sizeof(output));
+	CHECK(ret == 1 && !*get_label(), "%lu %s %ls", ret, output, get_label());
+	if (fat) {
+		sprintf(line, "%lc:a*b", drive[0]);
+		ret = tool("label", line, output, sizeof(output));
+		CHECK(ret == 1 && !*get_label(), "%lu %s %ls", ret, output, get_label());
+	}
+	ret = tool("label", "/?", output, sizeof(output));
+	CHECK(!ret && strstr(output, "LABEL"), "%lu %s", ret, output);
+}
+
 #define FILES 2000
 
 static void many_name(WCHAR *name, unsigned int i)
@@ -573,7 +1247,6 @@ static WCHAR *path(const WCHAR *name)
 	return ret;
 }
 
-#define SHARE_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 
 static HANDLE open_file(const WCHAR *name, DWORD access, DWORD share, DWORD creation)
 {
@@ -1724,7 +2397,7 @@ static int run_command(const char *load, const char *command, const char *save)
 	return ret;
 }
 
-static int wanted(const char *fs)
+static int wanted_fs(const char *fs)
 {
 	int i;
 
@@ -1763,6 +2436,7 @@ int main(int argc, char **argv)
 	CHECK(fmifs != NULL);
 	pFormatEx = (void *)GetProcAddress(fmifs, "FormatEx");
 	pSetLabel = (void *)GetProcAddress(fmifs, "SetLabel");
+	pChkdsk = (void *)GetProcAddress(fmifs, "Chkdsk");
 	pQueryAvailableFileSystemFormat = (void *)GetProcAddress(fmifs, "QueryAvailableFileSystemFormat");
 	if (!pFormatEx || !pSetLabel || !pQueryAvailableFileSystemFormat || !start_driver())
 		return finish("disks") + 1;
@@ -1775,13 +2449,14 @@ int main(int argc, char **argv)
 	}
 	RUN(test_raw);
 	RUN(test_refusals);
-	if (wanted("fat"))
+	RUN(test_unix_drives);
+	if (wanted_fs("fat"))
 		test_format("FAT", "", "/a:4096");
-	if (wanted("fat32"))
+	if (wanted_fs("fat32"))
 		test_format("FAT32", "/q", "/a:512");
-	if (wanted("exfat"))
+	if (wanted_fs("exfat"))
 		test_format("exFAT", "/q", "");
-	if (wanted("ntfs"))
+	if (wanted_fs("ntfs"))
 		test_format("NTFS", "/q", "/a:1024");
 	if (!only_count) {
 		RUN(test_contents);
@@ -1792,7 +2467,20 @@ int main(int argc, char **argv)
 		RUN(test_mount);
 		RUN(test_many);
 	}
-	if (wanted("ntfs")) {
+	for (i = 0; i < 4; i++) {
+		static const WCHAR *names[] = { L"FAT", L"FAT32", L"exFAT", L"NTFS" };
+		char name[8];
+
+		sprintf(name, "%ls", names[i]);
+		if (!wanted_fs(name) || format_packets(names[i], L"", TRUE, 0))
+			continue;	/* the disk has the wrong size for it */
+		RUN(test_label);
+		RUN(test_check);
+		RUN(test_idle);
+		RUN(test_slow_disk);
+		RUN(test_errors);
+	}
+	if (wanted_fs("ntfs")) {
 		CHECK(!format_packets(L"NTFS", L"Test", TRUE, 0) && success == 1);
 		RUN(test_streams);
 		RUN(test_ids);

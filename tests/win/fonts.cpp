@@ -159,10 +159,42 @@ static void test_dwrite(void)
 	factory->Release();
 }
 
+// WinUI and many WPF programs draw their buttons with characters of these fonts
+static void test_icons(void)
+{
+	static const wchar_t icons[] = {
+		0xe700, 0xe70d, 0xe710, 0xe711, 0xe713, 0xe718, 0xe721, 0xe72b, 0xe72c, 0xe73e, 0xe74d, 0xe74e,
+		0xe76c, 0xe838, 0xe897, 0xe8b7, 0xe8bb, 0xe8c8, 0xe921, 0xe922, 0xe923, 0xe946,
+	};
+	const int count = ARRAYSIZE(icons);
+	HDC dc = CreateCompatibleDC(NULL);
+
+	for (const wchar_t *name : { L"Segoe Fluent Icons", L"Segoe MDL2 Assets" }) {
+		HFONT font = CreateFontW(-32, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, name);
+		HGDIOBJ old = SelectObject(dc, font);
+		WORD glyphs[ARRAYSIZE(icons)];
+		wchar_t face[LF_FACESIZE];
+
+		CHECK(GetTextFaceW(dc, LF_FACESIZE, face) && !lstrcmpW(face, name), "%ls: %ls", name, face);
+		CHECK(GetGlyphIndicesW(dc, icons, count, glyphs, GGI_MARK_NONEXISTING_GLYPHS) == (DWORD)count);
+		for (int i = 0; i < count; i++) {
+			int width = 0;
+
+			CHECK(glyphs[i] != 0xffff, "%ls %04x", name, icons[i]);
+			CHECK(GetCharWidth32W(dc, icons[i], icons[i], &width) && width == 32, "%ls %04x: %d",
+			      name, icons[i], width);
+		}
+		SelectObject(dc, old);
+		DeleteObject(font);
+	}
+	DeleteDC(dc);
+}
+
 int main(void)
 {
 	RUN(test_files);
 	RUN(test_gdi);
 	RUN(test_dwrite);
+	RUN(test_icons);
 	return finish("fonts");
 }

@@ -3,6 +3,7 @@
  *
  * usage: fileop <operation> <path> [<path>]
  */
+#include <winsock2.h>
 #include <windows.h>
 #include <winioctl.h>
 #include <shellapi.h>
@@ -126,6 +127,23 @@ int main(void)
 		return shell_operation(FO_COPY, path, to);
 	if (!wcscmp(op, L"shmove"))
 		return shell_operation(FO_MOVE, path, to);
+	/* no file: a port that commands can find, until the input ends */
+	if (!wcscmp(op, L"listen")) {
+		struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = inet_addr("127.0.0.1") };
+		int len = sizeof(addr);
+		WSADATA wsa;
+		SOCKET s;
+
+		WSAStartup(MAKEWORD(2, 2), &wsa);
+		s = socket(AF_INET, SOCK_STREAM, 0);
+		if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) || listen(s, 1) || getsockname(s, (struct sockaddr *)&addr, &len))
+			return WSAGetLastError();
+		printf("%d %lu\n", ntohs(addr.sin_port), GetCurrentProcessId());
+		fflush(stdout);
+		while (getchar() != EOF)
+			;
+		return 0;
+	}
 	fprintf(stderr, "unknown operation %ls\n", op);
 	return 255;
 }

@@ -11,11 +11,29 @@
 #define TAG 'dswl'
 #define SECTOR 512
 
+/* which requests are going to fail: some of a kind, after others that work */
+struct errors {
+	ULONG reads;
+	ULONG writes;
+	LONG after;
+	LONG count;
+	ULONG delay;	/* of every write, in ms */
+};
+
+/* since they have been set the last time */
+struct results {
+	LONG failed;	/* requests */
+	LONG overlaps;	/* writes of a thread that has not finished the last one yet */
+};
+
 struct disk {
 	UCHAR *data;
 	ULONGLONG size;
 	BOOLEAN read_only;
 	ULONG changes;
+	struct errors errors;
+	struct results results;
+	PKTHREAD writer;
 };
 
 static DEVICE_OBJECT *device;
@@ -34,12 +52,25 @@ static NTSTATUS NTAPI open_close(DEVICE_OBJECT *dev, IRP *irp)
 	return complete(irp, STATUS_SUCCESS, FILE_OPENED);
 }
 
+static BOOLEAN has_error(struct disk *disk, UCHAR major)
+{
+	if (!(major == IRP_MJ_READ ? disk->errors.reads : disk->errors.writes))
+		return FALSE;
+	if (InterlockedDecrement(&disk->errors.after) >= 0)
+		return FALSE;
+	if (InterlockedDecrement(&disk->errors.count) < 0)
+		return FALSE;
+	InterlockedIncrement(&disk->results.failed);
+	return TRUE;
+}
+
 static NTSTATUS NTAPI read_write(DEVICE_OBJECT *dev, IRP *irp)
 {
 	IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
 	struct disk *disk = dev->DeviceExtension;
 	ULONGLONG pos = stack->Parameters.Read.ByteOffset.QuadPart;
 	ULONG size = stack->Parameters.Read.Length;
+	LARGE_INTEGER time;
 	void *buffer;
 
 	if (!size)
@@ -50,6 +81,16 @@ static NTSTATUS NTAPI read_write(DEVICE_OBJECT *dev, IRP *irp)
 		return complete(irp, STATUS_INVALID_PARAMETER, 0);
 	if (stack->MajorFunction == IRP_MJ_WRITE && disk->read_only)
 		return complete(irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+	if (stack->MajorFunction == IRP_MJ_WRITE && disk->errors.delay) {
+		if (disk->writer == KeGetCurrentThread())
+			InterlockedIncrement(&disk->results.overlaps);
+		disk->writer = KeGetCurrentThread();
+		time.QuadPart = disk->errors.delay * -10000LL;
+		KeDelayExecutionThread(KernelMode, FALSE, &time);
+		disk->writer = NULL;
+	}
+	if (has_error(disk, stack->MajorFunction))
+		return complete(irp, STATUS_IO_DEVICE_ERROR, 0);
 	buffer = MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority);
 	if (!buffer)
 		return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
@@ -66,6 +107,7 @@ static NTSTATUS NTAPI flush(DEVICE_OBJECT *dev, IRP *irp)
 }
 
 #define IOCTL_SET_READ_ONLY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SET_ERRORS    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 static NTSTATUS NTAPI control(DEVICE_OBJECT *dev, IRP *irp)
 {
@@ -139,6 +181,13 @@ static NTSTATUS NTAPI control(DEVICE_OBJECT *dev, IRP *irp)
 			return complete(irp, STATUS_INVALID_PARAMETER, 0);
 		disk->read_only = *(ULONG *)buffer != 0;
 		return complete(irp, STATUS_SUCCESS, 0);
+	case IOCTL_SET_ERRORS:
+		if (in_size < sizeof(struct errors) || size < sizeof(struct results))
+			return complete(irp, STATUS_INVALID_PARAMETER, 0);
+		disk->errors = *(struct errors *)buffer;
+		*(struct results *)buffer = disk->results;
+		disk->results.failed = disk->results.overlaps = 0;
+		return complete(irp, STATUS_SUCCESS, sizeof(struct results));
 	}
 	return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }

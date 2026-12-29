@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testdisk$(a).sys $(O)/testinput$(a).sys $(O)/testusb$(a).sys)
@@ -20,8 +20,8 @@ TARGETS += $(WDFDRIVERS:%=$(O)/%32.sys) $(WDFDRIVERS:%=$(O)/%64.sys)
 endif
 # and those for the User-Mode Driver Framework too
 ifneq ($(wildcard $(KMDF)/src/publicinc/wdf/umdf),)
-CONSOLE += umdf wdfhid
-TARGETS += $(foreach d,testumdf testhid,$(O)/$(d)32.dll $(O)/$(d)64.dll) $(O)/testhid32.sys $(O)/testhid64.sys
+CONSOLE += umdf wdfhid idd
+TARGETS += $(foreach d,testumdf testhid testidd,$(O)/$(d)32.dll $(O)/$(d)64.dll) $(O)/testhid32.sys $(O)/testhid64.sys
 endif
 
 # file system filters need the header and the libraries of the filter manager in LSW's Wine
@@ -110,6 +110,7 @@ endif
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 umdf_LIBS = -lsetupapi -lnewdev -lcfgmgr32 -ladvapi32
 wdfhid_LIBS = -lsetupapi -lnewdev -lhid -ladvapi32
+idd_LIBS = -lsetupapi -lnewdev -ladvapi32 -lgdi32 -ldxguid
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
 miniport_LIBS = -lsetupapi -lnewdev -liphlpapi -lws2_32 -lole32
@@ -170,6 +171,7 @@ audio_LIBS = -lsetupapi -lnewdev -lwinmm -lksuser -lksguid -ladvapi32
 toast_LIBS = -lruntimeobject -ladvapi32
 inputfilter_LIBS = -lsetupapi -ladvapi32 -lhid
 disks_LIBS = -ladvapi32
+diskinfo_LIBS = -lntdll
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
 all: $(TARGETS)
@@ -350,9 +352,14 @@ $(O)/testumdf32.dll $(O)/testhid32.dll: $(O)/%32.dll: %.c testumdf.h testdrv.h u
 	$(CC32) $(CFLAGS) $(UMDFFLAGS) -o $@ $< -lntdll
 $(O)/testumdf64.dll $(O)/testhid64.dll: $(O)/%64.dll: %.c testumdf.h testdrv.h umdfentry.h | $(O)
 	$(CC64) $(CFLAGS) $(UMDFFLAGS) -o $@ $< -lntdll
+$(O)/testidd32.dll: testidd.c testidd.h testumdf.h testdrv.h umdfentry.h | $(O)
+	$(CC32) $(CFLAGS) $(UMDFFLAGS) -o $@ $< -ld3d11 -ldxgi -ldxguid -lntdll
+$(O)/testidd64.dll: testidd.c testidd.h testumdf.h testdrv.h umdfentry.h | $(O)
+	$(CC64) $(CFLAGS) $(UMDFFLAGS) -o $@ $< -ld3d11 -ldxgi -ldxguid -lntdll
 
 $(foreach a,32 64,$(O)/d3d8$(a).exe $(O)/d3d9$(a).exe): d3dtest.h
 $(O)/umdf32.exe $(O)/umdf64.exe: testumdf.h testdrv.h
+$(O)/idd32.exe $(O)/idd64.exe: testidd.h testdrv.h
 $(foreach a,32 64,$(O)/wdfhid$(a).exe $(O)/testhid$(a).dll $(O)/testhid$(a).sys): testhid.h
 $(O)/d3d1132.exe $(O)/d3d1164.exe: linklib.h
 $(O)/usb32.exe $(O)/usb64.exe $(O)/usbdrv32.exe $(O)/usbdrv64.exe: ../usb/device.h

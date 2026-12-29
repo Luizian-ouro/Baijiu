@@ -9,6 +9,7 @@ lsw=${LSW:-lsw}
 prefix=${LSW_PREFIX:-$HOME/.lsw}
 dir=$(mktemp -d)
 failed=0
+bound=$("$lsw" status 2>/dev/null | grep "bound processes")
 
 own_ns() {	# <pid>: with others' mounts, the same names are other files
 	[ "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" = "$(readlink /proc/self/ns/mnt)" ]
@@ -23,15 +24,19 @@ server() {	# the server of the prefix runs in a directory with the number of its
 	done
 }
 
-# Programs that only wait don't notice that their server is gone. End those of this prefix, and no others: in the
-# same mount namespace, with the same prefix, and only as long as there's no new server that they could belong to.
+# With the module, everything that belongs to the server ends together with it. Otherwise programs that only wait don't
+# notice that it's gone. End those of this prefix, and no others: in the same mount namespace, with the same prefix, and
+# only as long as there's no new server that they could belong to. The first thread of a process may have ended already,
+# so this looks at all of them.
 end_orphans() {
 	[ -z "$(server)" ] || return
-	for p in /proc/[0-9]*; do
+	for p in /proc/[0-9]*/task/[0-9]*; do
 		own_ns "${p#/proc/}" || continue
 		case $(readlink "$p/exe" 2>/dev/null) in */wine-preloader|*/wine|*/wine64) ;; *) continue;; esac
 		[ "$(tr '\0' '\n' 2>/dev/null <"$p/environ" | sed -n 's/^WINEPREFIX=//p')" -ef "$prefix" ] || continue
-		kill -9 "${p#/proc/}" 2>/dev/null
+		p=${p#/proc/}
+		[ "$bound" ] && { failed=1; echo "FAIL: process ${p%%/*} is left"; }
+		kill -9 "${p%%/*}" 2>/dev/null
 	done
 }
 
@@ -51,6 +56,11 @@ while [ $i -lt "$rounds" ]; do
 	"$lsw" "$exe" clean </dev/null >/dev/null 2>&1
 	"$lsw" "$exe" write </dev/null >"$dir/steps" 2>/dev/null &
 	writer=$!
+	n=0		# under emulation it takes a while until something happens
+	while [ $n -lt 240 ] && { [ ! -s "$dir/steps" ] || [ -z "$(server)" ]; }; do
+		sleep 0.5
+		n=$((n + 1))
+	done
 	sleep "$((i % 3 + 1)).$((i * 37 % 10))"
 	kill -9 $(server)
 	sleep 0.5
@@ -59,7 +69,7 @@ while [ $i -lt "$rounds" ]; do
 	end_orphans
 	ls "$prefix" | grep -q '\.log$' || { failed=1; echo "FAIL: round $i: there is no journal"; }
 	[ $((i % 4)) = 0 ] && for log in "$prefix"/user.reg.*.log; do
-		printf 'the last record is not complete' >>"$log"	# like after a power cut
+		[ -e "$log" ] && printf 'the last record is not complete' >>"$log"	# like after a power cut
 	done
 	check "round $i: $(wc -l <"$dir/steps") steps, server killed"
 	"$lsw" kill

@@ -42,7 +42,8 @@ typedef struct {
 	ULONG size;
 	NTSTATUS (NTAPI *bind)(void *context, BIND_INFO *info, WDF_DRIVER_GLOBALS **globals);
 	NTSTATUS (NTAPI *unbind)(void *context, BIND_INFO *info, WDF_DRIVER_GLOBALS *globals);
-	void *bind_class, *unbind_class;
+	NTSTATUS (NTAPI *bind_class)(void *context, BIND_INFO *info, WDF_DRIVER_GLOBALS *globals, void *class_info);
+	void (NTAPI *unbind_class)(void *context, BIND_INFO *info, WDF_DRIVER_GLOBALS *globals, void *class_info);
 	void *unknown[2];
 } LOADER_INTERFACE;
 
@@ -114,6 +115,10 @@ NTSTATUS NTAPI FxDriverEntryUm(void *loader_interface, void *context, void *driv
 	}
 	original_info = bind_info;
 	status = loader->bind(context, &bind_info, &WdfDriverGlobals);
+#ifdef CLASS_BIND_INFO	/* of the class extension that the driver uses */
+	if (NT_SUCCESS(status))
+		status = loader->bind_class(context, &bind_info, WdfDriverGlobals, CLASS_BIND_INFO);
+#endif
 	return NT_SUCCESS(status) ? DriverEntry(driver, path) : status;
 }
 

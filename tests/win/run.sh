@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netmux connections streams wsk audio driver services swdevice objsec registry regstore wdf umdf wdfhid filter disks stdio toast hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netmux connections streams wsk audio driver services swdevice objsec registry regstore wdf umdf wdfhid idd filter disks diskinfo stdio toast hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -58,6 +58,9 @@ for t in $tests; do
 			check "testdll$a.dll" 0 "dll $a-bit attached=1 args=[x y]" ./testdll$a.dll Entry x y
 		done
 		check "from PATH" 42 "64-bit" env PATH="$bin:$PATH" args64.exe
+		check "environment" 0 '[%SHELL%] [/bin/sh] [%JAVA_HOME%] [C:\lib]' \
+			env SHELL=/bin/sh JAVA_HOME=/usr/lib/jvm 'PYTHONPATH=C:\lib' "$top/build/tools/lsw" \
+			cmd /c 'echo [%SHELL%] [%WINE_HOST_SHELL%] [%JAVA_HOME%] [%PYTHONPATH%]'
 		;;
 	hardware)
 		# only for the virtual machine: this writes to devices
@@ -110,6 +113,11 @@ for t in $tests; do
 		# HID minidrivers for both frameworks; this starts the 32-bit program itself
 		[ -f "$bin/testhid64.dll" ] || { echo "SKIP wdfhid"; continue; }
 		check wdfhid64 0 "0 failures" "$bin/wdfhid64.exe"
+		;;
+	idd)
+		# a driver for displays, which needs Direct3D 11; this starts the 32-bit program itself
+		[ -f "$bin/testidd64.dll" ] || { echo "SKIP idd"; continue; }
+		check idd64 0 "0 failures" "$bin/idd64.exe"
 		;;
 	filter)
 		# needs the filter manager of LSW's Wine
@@ -246,7 +254,7 @@ for t in $tests; do
 		;;
 	commands)
 		# command line programs of Windows, and what deleting does with links
-		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wevtutil dism makecab where wsf}; do
+		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wevtutil dism makecab where wsf netstat w32tm doskey subst tskill session help label mshta whoami runas cipher eventcreate auditpol gpresult regini}; do
 			TIMEOUT=2400 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
 		;;

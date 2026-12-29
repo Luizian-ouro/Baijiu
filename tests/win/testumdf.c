@@ -27,6 +27,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_CONTEXT, get_file)
 
 typedef struct {
 	WDFREQUEST request;
+	WDFTIMER timer;
 } LATER_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(LATER_CONTEXT, get_later)
 
@@ -37,6 +38,21 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILTER_CONTEXT, get_filter)
 
 static const GUID interface_guid = UMDF_INTERFACE, event_guid = UMDF_EVENT;
 static const DEVPROPKEY device_property = { UMDF_PROPERTIES, 2 }, interface_property = { UMDF_PROPERTIES, 3 };
+
+/* what happens to a device that is going away can only be told outside of it */
+static void log_event(char event)
+{
+	char text[64] = "";
+	DWORD size = sizeof(text) - 2;
+	HKEY key;
+
+	if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, UMDF_EVENTS, 0, KEY_READ | KEY_SET_VALUE, &key))
+		return;
+	RegQueryValueExA(key, "Events", NULL, NULL, (BYTE *)text, &size);
+	text[strlen(text)] = event;
+	RegSetValueExA(key, "Events", 0, REG_SZ, (const BYTE *)text, strlen(text) + 1);
+	RegCloseKey(key);
+}
 
 /***** what doesn't need requests *****/
 
@@ -218,6 +234,8 @@ static void NTAPI work_done(WDFWORKITEM item)
 {
 	WDFREQUEST request = get_later(item)->request;
 
+	/* a timer waits for its callback when it is deleted, so that can't do it */
+	WdfObjectDelete(get_later(item)->timer);
 	WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, 0);
 	WdfObjectDelete(item);
 }
@@ -239,9 +257,9 @@ static void NTAPI later(WDFTIMER timer)
 		WdfRequestComplete(request, status);
 	} else {
 		get_later(item)->request = request;
+		get_later(item)->timer = timer;
 		WdfWorkItemEnqueue(item);
 	}
-	WdfObjectDelete(timer);
 }
 
 static NTSTATUS start_later(WDFDEVICE device, WDFREQUEST request)
@@ -523,11 +541,13 @@ static void NTAPI file_create(WDFDEVICE device, WDFREQUEST request, WDFFILEOBJEC
 static void NTAPI file_cleanup(WDFFILEOBJECT file)
 {
 	InterlockedIncrement((LONG *)&get_device(WdfFileObjectGetDevice(file))->state.cleaned);
+	log_event('C');
 }
 
 static void NTAPI file_close(WDFFILEOBJECT file)
 {
 	InterlockedIncrement((LONG *)&get_device(WdfFileObjectGetDevice(file))->state.closed);
+	log_event('L');
 }
 
 /***** plug and play *****/
@@ -549,6 +569,7 @@ static NTSTATUS NTAPI prepare_hardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCM
 static NTSTATUS NTAPI release_hardware(WDFDEVICE device, WDFCMRESLIST translated)
 {
 	get_device(device)->state.released++;
+	log_event('R');
 	return STATUS_SUCCESS;
 }
 
@@ -561,7 +582,18 @@ static NTSTATUS NTAPI d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous
 static NTSTATUS NTAPI d0_exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 {
 	get_device(device)->state.d0_exits++;
+	log_event('X');
 	return STATUS_SUCCESS;
+}
+
+static void NTAPI surprise_removal(WDFDEVICE device)
+{
+	log_event('S');
+}
+
+static void NTAPI destroy_device(WDFOBJECT device)
+{
+	log_event('D');
 }
 
 static NTSTATUS NTAPI io_init(WDFDEVICE device)
@@ -712,6 +744,7 @@ static NTSTATUS NTAPI add_device(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	callbacks.EvtDeviceReleaseHardware = release_hardware;
 	callbacks.EvtDeviceD0Entry = d0_entry;
 	callbacks.EvtDeviceD0Exit = d0_exit;
+	callbacks.EvtDeviceSurpriseRemoval = surprise_removal;
 	callbacks.EvtDeviceSelfManagedIoInit = io_init;
 	callbacks.EvtDeviceSelfManagedIoFlush = io_flush;
 	WdfDeviceInitSetPnpPowerEventCallbacks(init, &callbacks);
@@ -723,6 +756,7 @@ static NTSTATUS NTAPI add_device(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	WdfDeviceInitSetIoType(init, WdfDeviceIoBufferedOrDirect);
 
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, DEVICE_CONTEXT);
+	attributes.EvtDestroyCallback = destroy_device;
 	status = WdfDeviceCreate(&init, &attributes, &device);
 	if (status)
 		return status;

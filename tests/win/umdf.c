@@ -568,7 +568,7 @@ static int is_directory(const WCHAR *path)
 
 static void test_restart(DEVINST node)
 {
-	HANDLE dev;
+	HANDLE dev, old;
 	ULONG n;
 
 	CHECK((dev = open_file("", 0)) != INVALID_HANDLE_VALUE);
@@ -586,7 +586,78 @@ static void test_restart(DEVINST node)
 	CHECK((n = wait_for(1)) == 1, "%lu", n);
 	CHECK((dev = open_file("", 0)) != INVALID_HANDLE_VALUE);
 	CHECK(get_state(dev) && state.prepared == 1 && !state.released);
+
+	/* there can be a new one while a program still has a file of the old one */
+	old = dev;
+	CHECK(!(n = disable_device(node, 0)), "%#lx", n);
+	CHECK((n = wait_for(0)) == 0, "%lu", n);
+	CHECK(!(n = enable_device(node, 0)), "%#lx", n);
+	CHECK((n = wait_for(1)) == 1, "%lu", n);
+	CHECK((dev = open_file("", 0)) != INVALID_HANDLE_VALUE);
+	CHECK(get_state(dev) && state.created == 1 && !state.released);
+	CHECK(!get_state(old));
+	CloseHandle(old);
+	CHECK(get_state(dev) && state.created == 1 && !state.cleaned && !state.closed && !state.released);
 	CloseHandle(dev);
+}
+
+static const char *get_events(void)
+{
+	static char text[64];
+	DWORD size = sizeof(text);
+
+	text[0] = 0;
+	RegGetValueA(HKEY_LOCAL_MACHINE, UMDF_EVENTS, "Events", RRF_RT_REG_SZ, NULL, text, &size);
+	return text;
+}
+
+/* A device goes away while somebody uses it: its driver hears of it at once, and has to keep what belongs to
+ * the file until that is closed. */
+static void test_removal(HDEVINFO set, SP_DEVINFO_DATA *device, int in_use)
+{
+	SP_DEVINSTALL_PARAMS_A params = { sizeof(params) };
+	OVERLAPPED ov = { 0 };
+	HANDLE dev;
+	DWORD n;
+	HKEY key;
+	int i;
+
+	CHECK(!RegCreateKeyExA(HKEY_LOCAL_MACHINE, UMDF_EVENTS, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL));
+	/* the driver may still have to hear that other files are closed */
+	Sleep(300);
+	RegDeleteValueA(key, "Events");
+	if (!in_use) {
+		CHECK(SetupDiCallClassInstaller(DIF_REMOVE, set, device));
+		for (i = 0; i < 50 && !strchr(get_events(), 'D'); i++)
+			Sleep(100);
+		CHECK(!strcmp(get_events(), "XRD"), "%s", get_events());
+		RegCloseKey(key);
+		RegDeleteKeyA(HKEY_LOCAL_MACHINE, UMDF_EVENTS);
+		return;
+	}
+	CHECK((dev = open_file("", FILE_FLAG_OVERLAPPED)) != INVALID_HANDLE_VALUE);
+	ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+	CHECK(!DeviceIoControl(dev, IOCTL_UMDF_PARK, NULL, 0, NULL, 0, NULL, &ov) && GetLastError() == ERROR_IO_PENDING);
+	CHECK(SetupDiCallClassInstaller(DIF_REMOVE, set, device));
+	CHECK(SetupDiGetDeviceInstallParamsA(set, device, &params));
+	printf("     flags %#lx, events %s\n", params.Flags, get_events());
+	CHECK(!WaitForSingleObject(ov.hEvent, 5000));
+	CHECK(!GetOverlappedResult(dev, &ov, &n, FALSE));
+	printf("     the request ended with error %lu\n", GetLastError());
+	CHECK(!DeviceIoControl(dev, IOCTL_UMDF_STATE, NULL, 0, &state, sizeof(state), &n, &ov) &&
+	      (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult(dev, &ov, &n, TRUE)));
+	printf("     the next one with error %lu\n", GetLastError());
+	CHECK(open_file("", 0) == INVALID_HANDLE_VALUE);
+	printf("     nobody can open it, error %lu\n", GetLastError());
+	Sleep(300);
+	CHECK(!strcmp(get_events(), "SXR"), "%s", get_events());
+	CloseHandle(dev);
+	for (i = 0; i < 50 && !strchr(get_events(), 'D'); i++)
+		Sleep(100);
+	CHECK(!strcmp(get_events(), "SXRCLD"), "%s", get_events());
+	CloseHandle(ov.hEvent);
+	RegCloseKey(key);
+	RegDeleteKeyA(HKEY_LOCAL_MACHINE, UMDF_EVENTS);
 }
 
 static void expand(char *path, const char *name)
@@ -653,9 +724,10 @@ static void test_package(const char *driver, int second)
 		CHECK(state.report.checks > 30 && !state.report.failures, "in the driver:\n%s", state.report.text);
 		checks += state.report.checks;
 		CloseHandle(dev);
+		test_removal(set, &device, second);
+	} else {
+		CHECK(SetupDiCallClassInstaller(DIF_REMOVE, set, &device));
 	}
-
-	CHECK(SetupDiCallClassInstaller(DIF_REMOVE, set, &device));
 	CHECK((n = wait_for(0)) == 0, "%d", n);
 	SetupDiDestroyDeviceInfoList(set);
 	set = SetupDiGetClassDevsA(NULL, "ROOT\\LSWUMDF", NULL, DIGCF_ALLCLASSES);

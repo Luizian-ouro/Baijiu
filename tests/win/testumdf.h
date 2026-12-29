@@ -28,6 +28,10 @@
 
 #define UMDF_LINK	L"\\DosDevices\\Global\\LswUmdfTest"
 
+/* While this key is there, the driver adds a letter to its value "Events" for each callback:
+ * Surprise removal, d0 eXit, Release hardware, file Cleanup, cLose, Device destroyed */
+#define UMDF_EVENTS	"SOFTWARE\\LswUmdfTest"
+
 struct umdf_state {
 	ULONG size;
 	ULONG pid;
