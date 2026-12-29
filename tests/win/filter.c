@@ -4,7 +4,10 @@
  * does with files.
  *
  *	filter.exe [32|64]
+ *	filter.exe time
  *
+ * The second one tells how long opening and reading takes, without a filter and with one that looks at everything.
+ * The first runs the tests,
  * with the 32-bit or the 64-bit driver.  Which one of them can do what: 32-bit drivers see only
  * how 64-bit programs open files.
  */
@@ -1042,6 +1045,97 @@ static void test_threads(void)
 	clear_log();
 }
 
+/* opens two files, and reads one while the other thread closes the second one */
+static DWORD CALLBACK slow_read_thread(void *arg)
+{
+	HANDLE *files = arg;
+	char path[MAX_PATH], data[SLOW_SIZE];
+	DWORD n;
+	int i;
+
+	sprintf(path, "%s\\slow.txt", dir);
+	for (i = 0; i < 2; i++) {
+		files[i] = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+		CHECK(files[i] != INVALID_HANDLE_VALUE);
+	}
+	SetEvent(files[2]);
+	CHECK(ReadFile(files[0], data, sizeof(data), &n, NULL));
+	return 0;
+}
+
+/* a program doesn't wait until its files are closed, but it doesn't do anything else on them before that */
+static void test_slow_close(void)
+{
+	struct counts before, after;
+	HANDLE files[6], file, thread, shared[3];
+	char path[MAX_PATH], data[16] = "";
+	DWORD n;
+	int i;
+
+	sprintf(path, "%s\\slow.txt", dir);
+	file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
+	CHECK(file != INVALID_HANDLE_VALUE);
+	for (i = 0; i < ARRAYSIZE(files); i++) {
+		files[i] = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+		CHECK(files[i] != INVALID_HANDLE_VALUE);
+	}
+	CHECK(command(CMD_COUNTS, &before, sizeof(before), NULL) == S_OK);
+	CloseHandle(files[0]);
+	CHECK(DeviceIoControl(file, FSCTL_LSW_INVERT, data, 4, data, 4, &n, NULL) && n == 4 && data[0] == (char)0xff);
+	CloseHandle(files[1]);
+	CHECK(WriteFile(file, "test", 4, &n, NULL) && n == 4);
+	CloseHandle(files[2]);
+	SetFilePointer(file, 0, NULL, FILE_BEGIN);
+	CHECK(ReadFile(file, data, 4, &n, NULL) && n == 4 && !memcmp(data, "test", 4));
+	CloseHandle(files[3]);
+	CHECK(FlushFileBuffers(file));
+	CloseHandle(files[4]);
+	CHECK(GetFileSize(file, NULL) == 4);
+	CloseHandle(files[5]);
+	CHECK(SetFilePointer(file, 2, NULL, FILE_BEGIN) == 2 && SetEndOfFile(file));
+	CHECK(command(CMD_COUNTS, &after, sizeof(after), NULL) == S_OK);
+	CHECK(after.slow_closes == before.slow_closes + 6, "%lu", after.slow_closes - before.slow_closes);
+	CHECK(after.slow_requests >= before.slow_requests + 6, "%lu", after.slow_requests - before.slow_requests);
+	CHECK(after.reentered == before.reentered, "%lu", after.reentered - before.reentered);
+
+	/* several files, one after the other */
+	before = after;
+	for (i = 0; i < 3; i++) {
+		files[i] = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+		CHECK(files[i] != INVALID_HANDLE_VALUE);
+	}
+	for (i = 0; i < 3; i++)
+		CloseHandle(files[i]);
+	CHECK(FlushFileBuffers(file));
+	CHECK(command(CMD_COUNTS, &after, sizeof(after), NULL) == S_OK);
+	CHECK(after.slow_closes == before.slow_closes + 3, "%lu", after.slow_closes - before.slow_closes);
+	CHECK(after.reentered == before.reentered, "%lu", after.reentered - before.reentered);
+
+	/* while the thread that has opened it reads something else */
+	before = after;
+	shared[2] = CreateEventA(NULL, FALSE, FALSE, NULL);
+	thread = CreateThread(NULL, 0, slow_read_thread, shared, 0, NULL);
+	CHECK(WaitForSingleObject(shared[2], 10000) == WAIT_OBJECT_0);
+	Sleep(50);
+	CloseHandle(shared[1]);
+	CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+	CloseHandle(thread);
+	CloseHandle(shared[0]);
+	CloseHandle(shared[2]);
+	for (i = 0; i < 100; i++) {
+		CHECK(command(CMD_COUNTS, &after, sizeof(after), NULL) == S_OK);
+		if (after.slow_closes == before.slow_closes + 2)
+			break;
+		Sleep(20);
+	}
+	CHECK(i < 100, "%lu", after.slow_closes - before.slow_closes);
+	CHECK(after.slow_reads == before.slow_reads + 1, "%lu", after.slow_reads - before.slow_reads);
+	CHECK(after.reentered == before.reentered, "%lu", after.reentered - before.reentered);
+	CloseHandle(file);
+	CHECK(DeleteFileA(path));
+	clear_log();
+}
+
 /* another instance of the filter below the first one */
 static void test_instances(void)
 {
@@ -1186,11 +1280,59 @@ static void delete_dir(const char *path)
 	RemoveDirectoryA(path);
 }
 
+static void print_times(const char *what)
+{
+	char path[MAX_PATH], data[4096] = "";
+	double start, times[3];
+	HANDLE file;
+	DWORD n;
+	int i;
+
+	sprintf(path, "%s\\time.txt", dir);
+	file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+	CHECK(WriteFile(file, data, sizeof(data), &n, NULL));
+	start = seconds();
+	for (i = 0; i < 20000; i++)
+		ReadFile(file, data, 0, &n, NULL);
+	times[0] = seconds() - start;
+	start = seconds();
+	for (i = 0; i < 20000; i++) {
+		SetFilePointer(file, 0, NULL, FILE_BEGIN);
+		ReadFile(file, data, sizeof(data), &n, NULL);
+	}
+	times[1] = seconds() - start;
+	CHECK(n == sizeof(data));
+	CloseHandle(file);
+	start = seconds();
+	for (i = 0; i < 5000; i++) {
+		file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+		CloseHandle(file);
+	}
+	times[2] = seconds() - start;
+	CHECK(DeleteFileA(path));
+	printf("%s: read nothing %.2f us, read 4 KB %.2f us, open and close %.2f us\n", what, times[0] / 20000 * 1e6,
+	       times[1] / 20000 * 1e6, times[2] / 5000 * 1e6);
+	fflush(stdout);
+}
+
+static int run_times(void)
+{
+	CHECK(CreateDirectoryA(dir, NULL));
+	print_times("no filter loaded yet");
+	CHECK(FilterLoad(FILTER) == S_OK);
+	print_times("with filter");
+	CHECK(FilterUnload(FILTER) == S_OK);
+	print_times("filter unloaded");
+	delete_dir(dir);
+	delete_service(OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS));
+	return finish("filter");
+}
+
 int main(int argc, char **argv)
 {
 	HANDLE token;
 	TOKEN_PRIVILEGES privilege = { 1 };
-	int bits = sizeof(void *) * 8, driver_bits = argc > 1 ? atoi(argv[1]) : bits;
+	int bits = sizeof(void *) * 8, driver_bits = argc > 1 && atoi(argv[1]) ? atoi(argv[1]) : bits;
 
 	if (argc > 2 && !strcmp(argv[1], "wait"))
 		return wait_for_file(argv[2]);
@@ -1212,6 +1354,8 @@ int main(int argc, char **argv)
 	if (install(driver_bits)) {
 		/* also what is left over from a run that crashed */
 		delete_dir(dir);
+		if (argc > 1 && !strcmp(argv[1], "time"))
+			return run_times();
 		CHECK(CreateDirectoryA(dir, NULL));
 		RUN(test_load);
 		if (port) {
@@ -1234,6 +1378,7 @@ int main(int argc, char **argv)
 				RUN(test_cancel);
 			}
 			RUN(test_threads);
+			RUN(test_slow_close);
 			RUN(test_instances);
 			RUN(test_detach);
 			RUN(test_report);

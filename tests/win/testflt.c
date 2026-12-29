@@ -58,6 +58,7 @@ static struct counts counts;
 static LONG instances;
 
 static KSPIN_LOCK lock;
+static ERESOURCE slow_lock;
 static struct entry *entries;
 static ULONG entry_count;
 
@@ -244,6 +245,28 @@ static enum behaviour get_behaviour(const FLT_RELATED_OBJECTS *objs)
 		FltReleaseContext(context);
 	}
 	return ret;
+}
+
+/* a resource knows its owner by the thread, so a thread must not do two things at the same time */
+static void check_reentered(const FLT_RELATED_OBJECTS *objs)
+{
+	if (get_behaviour(objs) != B_SLOW)
+		return;
+	InterlockedIncrement((LONG *)&counts.slow_requests);
+	if (ExIsResourceAcquiredExclusiveLite(&slow_lock))
+		InterlockedIncrement((LONG *)&counts.reentered);
+}
+
+static void take_time(LONG *count)
+{
+	LARGE_INTEGER time = { .QuadPart = -100 * 10000 };
+
+	KeEnterCriticalRegion();
+	ExAcquireResourceExclusiveLite(&slow_lock, TRUE);
+	KeDelayExecutionThread(KernelMode, FALSE, &time);
+	ExReleaseResourceLite(&slow_lock);
+	KeLeaveCriticalRegion();
+	InterlockedIncrement(count);
 }
 
 static FLT_PREOP_CALLBACK_STATUS complete(FLT_CALLBACK_DATA *data, NTSTATUS status, ULONG_PTR info)
@@ -657,6 +680,7 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_io(FLT_CALLBACK_DATA *data, const FLT
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
 	log_op(data, objs, 0, &name->Name, NULL);
 	FltReleaseFileNameInformation(name);
+	check_reentered(objs);
 	if (!data->Iopb->Parameters.Read.Length)
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
 
@@ -695,6 +719,10 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_io(FLT_CALLBACK_DATA *data, const FLT
 	case B_LOCKS:
 		if (!(is_read ? FltCheckLockForReadAccess(locks, data) : FltCheckLockForWriteAccess(locks, data)))
 			return complete(data, STATUS_FILE_LOCK_CONFLICT, 0);
+		break;
+	case B_SLOW:
+		if (is_read && data->Iopb->Parameters.Read.Length == SLOW_SIZE)
+			take_time((LONG *)&counts.slow_reads);
 		break;
 	case B_WAIT:
 		if (!is_read)
@@ -812,6 +840,10 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_other(FLT_CALLBACK_DATA *data, const 
 		CHECK(PsGetCurrentProcessId() == client_pid || HandleToULong(PsGetCurrentProcessId()) == watched);
 	log_op(data, objs, 0, &name->Name, NULL);
 	FltReleaseFileNameInformation(name);
+	if (data->Iopb->MajorFunction != IRP_MJ_CLOSE)
+		check_reentered(objs);
+	if (data->Iopb->MajorFunction == IRP_MJ_CLEANUP && get_behaviour(objs) == B_SLOW)
+		take_time((LONG *)&counts.slow_closes);
 	if (get_behaviour(objs) == B_LOCKS) {
 		if (data->Iopb->MajorFunction == IRP_MJ_LOCK_CONTROL)
 			return FltProcessFileLock(locks, data, &locks);
@@ -848,6 +880,7 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_fsctl(FLT_CALLBACK_DATA *data, const 
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
 	log_op(data, objs, 0, &name->Name, NULL);
 	FltReleaseFileNameInformation(name);
+	check_reentered(objs);
 	if (params->FileSystemControl.Common.FsControlCode != FSCTL_LSW_INVERT)
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
 	len = params->FileSystemControl.Buffered.InputBufferLength;
@@ -1456,6 +1489,7 @@ static NTSTATUS NTAPI unload(FLT_FILTER_UNLOAD_FLAGS flags)
 	FltCloseCommunicationPort(server_port);
 	FltUnregisterFilter(filter);
 	FltFreeFileLock(locks);
+	ExDeleteResourceLite(&slow_lock);
 	ExFreePoolWithTag(entries, TAG);
 	ExFreePoolWithTag(report, TAG);
 	return STATUS_SUCCESS;
@@ -1481,6 +1515,7 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 	NTSTATUS status;
 
 	KeInitializeSpinLock(&lock);
+	ExInitializeResourceLite(&slow_lock);
 	RtlInitUnicodeString(&str, L"IoReplaceFileObjectName");
 	replace_name = (replace_name_fn)MmGetSystemRoutineAddress(&str);
 	report = ExAllocatePoolWithTag(NonPagedPool, sizeof(*report), TAG);

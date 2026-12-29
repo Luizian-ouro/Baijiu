@@ -1013,6 +1013,147 @@ static void test_check(void)
 	CHECK(check_files());
 }
 
+/* where the clusters of an attribute are, or 0 */
+static ULONGLONG ntfs_clusters(const UCHAR *record, ULONG type, ULONGLONG cluster)
+{
+	ULONGLONG first = 0, vcn = 0, count;
+	const UCHAR *run;
+	ULONG offset;
+
+	for (offset = le(record + 20, 2); offset < 1000 && le(record + offset, 4) != type; offset += le(record + offset + 4, 4))
+		;
+	if (offset >= 1000 || !record[offset + 8])
+		return 0;
+	for (run = record + offset + le(record + offset + 32, 2); *run; run += 1 + (*run & 15) + (*run >> 4)) {
+		count = le(run + 1, *run & 15);
+		first += le(run + 1 + (*run & 15), *run >> 4);
+		if (run[(*run & 15) + (*run >> 4)] & 0x80)
+			first -= 1ull << (*run >> 4) * 8;
+		if (cluster - vcn < count)
+			return first + cluster - vcn;
+		vcn += count;
+	}
+	return 0;
+}
+
+/* read the record of a file of NTFS */
+static ULONGLONG ntfs_record(HANDLE raw, const UCHAR *boot, ULONGLONG number, UCHAR record[1024])
+{
+	ULONGLONG cluster = le(boot + 11, 2) * boot[13], pos = le(boot + 0x30, 8) * cluster;
+
+	CHECK(raw_io(raw, pos, record, 1024, FALSE) && !memcmp(record, "FILE", 4));
+	pos = ntfs_clusters(record, 0x80, number * 1024 / cluster) * cluster + number * 1024 % cluster;
+	CHECK(raw_io(raw, pos, record, 1024, FALSE) && !memcmp(record, "FILE", 4), "%#llx", number);
+	return pos;
+}
+
+static ULONGLONG file_number(const char *name)
+{
+	HANDLE file = CreateFileW(error_name(name), 0, SHARE_ALL, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	BY_HANDLE_FILE_INFORMATION info = {0};
+
+	CHECK(file != INVALID_HANDLE_VALUE && GetFileInformationByHandle(file, &info), "%s", name);
+	CloseHandle(file);
+	return (ULONGLONG)(info.nFileIndexHigh & 0xffff) << 32 | info.nFileIndexLow;
+}
+
+/* the number of files with the right contents and of entries */
+static ULONG count_files(ULONG count, ULONG *entries)
+{
+	WIN32_FIND_DATAW data;
+	ULONG i, found = 0;
+	char name[64];
+	HANDLE find;
+
+	for (i = 0; i < count; i++) {
+		sprintf(name, "folders\\many\\a longer name for file %lu.bin", i);
+		if (check_file(name, i, i * 7) == 1)
+			found++;
+	}
+	*entries = 0;
+	find = FindFirstFileW(error_name("folders\\many\\*"), &data);
+	if (find == INVALID_HANDLE_VALUE)
+		return found;
+	do {
+		*entries += data.cFileName[0] != '.';
+	} while (FindNextFileW(find, &data));
+	FindClose(find);
+	return found;
+}
+
+/* the entries of folders are made again from the files */
+static void test_check_folders(void)
+{
+	static char output[65536];
+	static UCHAR boot[512], record[1024], empty[4096];
+	ULONGLONG many, gone, sum, pos;
+	ULONG i, ret, entries, count = 400;
+	char name[64];
+	WCHAR fs[16];
+	HANDLE raw;
+
+	CHECK(GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, fs, ARRAYSIZE(fs)));
+	if (wcscmp(fs, L"NTFS"))
+		return;
+	CHECK(CreateDirectoryW(error_name("folders"), NULL));
+	CHECK(CreateDirectoryW(error_name("folders\\many"), NULL));
+	CHECK(CreateDirectoryW(error_name("folders\\gone"), NULL));
+	for (i = 0; i < count; i++) {
+		sprintf(name, "folders\\many\\a longer name for file %lu.bin", i);
+		CHECK(write_file(name, i, i * 7, 0));
+	}
+	CHECK(write_file("folders\\gone\\child.bin", 99, 12345, 0));
+	CHECK(count_files(count, &entries) == count && entries == count, "%lu", entries);
+	many = file_number("folders\\many");
+	gone = file_number("folders\\gone");
+
+	/* a part of one index is overwritten, and one folder has never been written */
+	raw = open_raw(GENERIC_READ | GENERIC_WRITE);
+	CHECK(control(raw, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0));
+	CHECK(raw_io(raw, 0, boot, sizeof(boot), FALSE));
+	ntfs_record(raw, boot, many, record);
+	pos = ntfs_clusters(record, 0xa0, 0) * le(boot + 11, 2) * boot[13];
+	CHECK(pos != 0);
+	CHECK(raw_io(raw, pos, empty, sizeof(empty), TRUE));
+	pos = ntfs_record(raw, boot, gone, record);
+	CHECK(record[0x16] == 3);
+	record[0x16] = 0;
+	CHECK(raw_io(raw, pos, record, sizeof(record), TRUE));
+	CHECK(control(raw, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0));
+	CloseHandle(raw);
+
+	ret = count_files(count, &entries);
+	CHECK(ret < count, "%lu", ret);
+	sum = disk_sum();
+	ret = chkdsk("", output, sizeof(output));
+	CHECK(ret == 3 && strstr(output, "Run CHKDSK with the /F") && strstr(output, "$I30"), "%lu %s", ret, output);
+	CHECK(disk_sum() == sum);
+
+	ret = chkdsk("/f", output, sizeof(output));
+	CHECK(ret == 1 && strstr(output, "made corrections") && strstr(output, "FOUND.000"), "%lu %s", ret, output);
+	CHECK(!is_dirty());
+	ret = count_files(count, &entries);
+	CHECK(ret == count && entries == count, "%lu %lu", ret, entries);
+	CHECK(GetFileAttributesW(error_name("folders\\gone")) == INVALID_FILE_ATTRIBUTES);
+	CHECK(check_file("FOUND.000\\FILE0000.CHK", 99, 12345) == 1);
+	ret = chkdsk("", output, sizeof(output));
+	CHECK(!ret, "%lu %s", ret, output);
+
+	/* the folder can be used as before */
+	for (i = 0; i < count; i += 2) {
+		sprintf(name, "folders\\many\\a longer name for file %lu.bin", i);
+		CHECK(DeleteFileW(error_name(name)), "%lu", GetLastError());
+	}
+	for (i = 0; i < count; i += 2) {
+		sprintf(name, "folders\\many\\a longer name for file %lu.bin", i);
+		CHECK(write_file(name, i, i * 7, 0));
+	}
+	CHECK(CreateDirectoryW(error_name("folders\\gone"), NULL));
+	CHECK(count_files(count, &entries) == count && entries == count, "%lu", entries);
+	ret = chkdsk("/f", output, sizeof(output));
+	CHECK(!ret, "%lu %s", ret, output);
+}
+
 /* directories of the Unix system are none of its business, not even without /f */
 static void test_unix_drives(void)
 {
@@ -2476,6 +2617,7 @@ int main(int argc, char **argv)
 			continue;	/* the disk has the wrong size for it */
 		RUN(test_label);
 		RUN(test_check);
+		RUN(test_check_folders);
 		RUN(test_idle);
 		RUN(test_slow_disk);
 		RUN(test_errors);

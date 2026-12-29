@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netmux connections streams wsk audio driver services swdevice objsec registry regstore wdf umdf wdfhid idd filter disks diskinfo stdio toast hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netmux connections streams wsk audio driver services swdevice objsec registry regstore hkcr wdf umdf wdfhid idd filter disks diskinfo stdio toast hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -92,6 +92,12 @@ for t in $tests; do
 			check regtx$a 0 "0 failures" "$bin/regtx$a.exe"
 		done
 		check regcrash 0 "regcrash: ok" env LSW="$top/build/tools/lsw" sh "$top/tests/regcrash.sh" "$bin/regcrash64.exe" 4
+		;;
+	hkcr)
+		# what is registered for the user, in the registry, for COM and for the shell
+		for a in 64 32; do
+			check hkcr$a 0 "0 failures" "$bin/hkcr$a.exe"
+		done
 		;;
 	wdf)
 		# needs the driver framework, scripts/build-kmdf.sh
@@ -254,7 +260,7 @@ for t in $tests; do
 		;;
 	commands)
 		# command line programs of Windows, and what deleting does with links
-		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wevtutil dism makecab where wsf netstat w32tm doskey subst tskill session help label mshta whoami runas cipher eventcreate auditpol gpresult regini}; do
+		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wevtutil dism makecab where wsf netstat w32tm doskey subst tskill session help label mshta whoami runas cipher eventcreate auditpol gpresult regini ftp nbtstat at volume_tools remote_tools sdbinst nltest perf wmievents diskpart mode}; do
 			TIMEOUT=2400 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
 		;;

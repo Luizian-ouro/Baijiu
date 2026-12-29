@@ -8,6 +8,7 @@ LSW_TESTS is the directory with fileop64.exe and fileop32.exe.
 """
 import faulthandler
 import fcntl
+import fnmatch
 import http.server
 import io
 import os
@@ -26,6 +27,7 @@ import tempfile
 import termios
 import threading
 import time
+import uuid
 import zipfile
 
 # where it was when the time was up
@@ -2837,13 +2839,672 @@ Same level = REG_SZ here
         run('reg', 'delete', r'HKCU\Software\Lsw regini test', '/f')
 
 
+class FtpServer(threading.Thread):
+    """A small FTP server for one directory, whose files are kept in memory."""
+
+    def __init__(self, files, passive=True):
+        super().__init__(daemon=True)
+        self.files, self.passive, self.commands = files, passive, []
+        self.socket = socket.create_server(('127.0.0.1', 0))
+        self.port = self.socket.getsockname()[1]
+        self.start()
+
+    def run(self):
+        while True:
+            try:
+                control, _ = self.socket.accept()
+            except OSError:
+                return
+            with control:
+                try:
+                    self.serve(control)
+                except OSError:
+                    pass
+
+    def stop(self):
+        self.socket.shutdown(socket.SHUT_RDWR)
+        self.socket.close()
+
+    def serve(self, control):
+        lines = control.makefile('r', encoding='utf-8', newline='\r\n')
+        listener = address = source = None
+
+        def reply(text):
+            control.sendall(text.replace('\n', '\r\n').encode() + b'\r\n')
+
+        def transfer(send=None):
+            if listener:
+                data, _ = listener.accept()
+            else:
+                data = socket.create_connection(address)
+            reply('150 Opening data connection')
+            received = b''
+            with data:
+                if send is not None:
+                    data.sendall(send)
+                else:
+                    while block := data.recv(65536):
+                        received += block
+            reply('226 Transfer complete')
+            return received
+
+        reply('220-Test server\n220 Ready')
+        while line := lines.readline():
+            line = line.rstrip('\r\n')
+            self.commands.append(line)
+            command, _, arg = line.partition(' ')
+            if command == 'USER':
+                reply('331 Password required')
+            elif command == 'PASS':
+                reply('230 Logged in' if arg == 'secret' else '530 Login incorrect')
+            elif command == 'PASV' and self.passive:
+                listener = socket.create_server(('127.0.0.1', 0))
+                port = listener.getsockname()[1]
+                reply('227 Entering Passive Mode (127,0,0,1,%d,%d)' % (port >> 8, port & 255))
+            elif command == 'PORT':
+                values = arg.split(',')
+                address, listener = ('.'.join(values[:4]), int(values[4]) * 256 + int(values[5])), None
+                reply('200 PORT command successful')
+            elif command == 'RETR':
+                if arg in self.files:
+                    transfer(self.files[arg])
+                else:
+                    reply('550 %s: not found' % arg)
+            elif command == 'STOR':
+                self.files[arg] = transfer()
+            elif command == 'APPE':
+                self.files[arg] = self.files.get(arg, b'') + transfer()
+            elif command in ('LIST', 'NLST'):
+                names = sorted(n for n in self.files if arg in ('', '.') or fnmatch.fnmatch(n, arg))
+                transfer(b''.join((b'-rw-r--r-- ' if command == 'LIST' else b'') + n.encode() + b'\r\n' for n in names))
+            elif command == 'DELE' and self.files.pop(arg, None) is not None:
+                reply('250 Deleted')
+            elif command == 'RNFR' and arg in self.files:
+                source = arg
+                reply('350 Ready')
+            elif command == 'RNTO':
+                self.files[arg] = self.files.pop(source)
+                reply('250 Renamed')
+            elif command in ('CWD', 'TYPE', 'XMKD', 'XRMD'):
+                reply('200 %s is fine' % command)
+            elif command == 'XPWD':
+                reply('257 "/" is current directory.')
+            elif command == 'QUIT':
+                reply('221 Goodbye')
+                return
+            else:
+                reply('502 Not implemented')
+
+
+def test_ftp(d):
+    def read(path):
+        with open(path, 'rb') as f:
+            return f.read()
+
+    expect(0, rx('^FTP .*-s:filename'), 'ftp', '-?')
+    for passive in (True, False):
+        server = FtpServer({'one.txt': b'one\r\n', 'two.txt': b'2' * 100000, 'other.bin': bytes(range(256)), '../evil.txt': b'evil'}, passive)
+        for name in ('one.txt', 'two.txt', 'local.txt', 'dir.txt', 'evil.txt', 'missing.txt'):
+            if os.path.exists(d + '/' + name):
+                os.remove(d + '/' + name)
+        write(d + '/up.dat', 'up' * 50000)
+        write(d + '/more.dat', 'more')
+        write(d + '/script.txt', '''open 127.0.0.1 %d
+someone
+secret
+binary
+cd My files
+dir
+ls . dir.txt
+get one.txt
+get two.txt local.txt
+get missing.txt
+prompt
+mget *.txt
+put up.dat
+append more.dat up.dat
+mput m*.dat
+rename up.dat new.dat
+delete other.bin
+pwd
+quote SITE something
+nonsense
+status
+bye
+''' % server.port)
+        out = expect(0, None, 'ftp', '-s:script.txt', cwd=d)
+        for line in ('ftp> open 127.0.0.1 %d' % server.port, 'Connected to 127.0.0.1.', '220-Test server', '220 Ready', '331 Password required', '230 Logged in',
+                     '-rw-r--r-- one.txt', '226 Transfer complete', '550 missing.txt: not found', 'Interactive mode Off .', '257 "/" is current directory.',
+                     '502 Not implemented', 'Invalid command.', 'Type: binary; Verbose: On ; Bell: Off ; Prompting: Off ; Globbing: On', '221 Goodbye'):
+            check(line in out, '%r is missing in %r' % (line, out))
+        check('secret' not in out, 'the password is shown')
+        check(re.search(r'^ftp: 100000 bytes received in \d+\.\d\dSeconds ', out, re.M), 'no rate in %r' % out)
+        check(read(d + '/one.txt') == b'one\r\n' and read(d + '/local.txt') == b'2' * 100000 == read(d + '/two.txt'), 'wrong files')
+        check(read(d + '/dir.txt') == b'../evil.txt\r\none.txt\r\nother.bin\r\ntwo.txt\r\n', 'wrong list')
+        check(not os.path.exists(d + '/missing.txt'), 'a file that is not on the server was made')
+        check(read(d + '/evil.txt') == b'evil' and not os.path.exists(d + '/../evil.txt'), 'a file was written to another directory')
+        check(server.files['new.dat'] == b'up' * 50000 + b'more' and server.files['more.dat'] == b'more', 'wrong files on the server')
+        check('other.bin' not in server.files and 'up.dat' not in server.files, 'files are left on the server')
+        check('TYPE I' in server.commands and 'CWD My files' in server.commands and 'SITE something' in server.commands, 'wrong commands %r' % server.commands)
+        check(any(c.startswith('PORT ') for c in server.commands) != passive, 'wrong kind of data connection')
+        server.stop()
+
+    # what scripts without -s: do
+    server = FtpServer({'a': b'a'})
+    out = expect(0, None, 'ftp', '-n', '-v', '-i', stdin=b'open 127.0.0.1 %d\nuser someone wrong\nuser someone secret\nget a b\nquit\n' % server.port, cwd=d)
+    check('Login failed.' in out and '230' not in out and read(d + '/b') == b'a', 'wrong output %r' % out)
+    server.stop()
+    expect(0, rx('Not connected.'), 'ftp', stdin=b'dir\n')
+    expect(0, rx('connect :'), 'ftp', '-n', stdin=b'open 127.0.0.1 %d\n' % server.port)
+    expect(1, rx('Error opening script file'), 'ftp', '-s:nothing.txt', cwd=d)
+
+
+def test_nbtstat(d):
+    expect(1, rx(r'^NBTSTAT \[ \[-a RemoteName\]'), 'nbtstat', '-x')
+    expect(1, rx(r'^NBTSTAT '), 'nbtstat', '-A')
+    expect(1, 'Bad IP address 1.2.3\n', 'nbtstat', '-A', '1.2.3')
+    if 'No network adapter' in run('nbtstat', '-c')[1]:
+        print('nbtstat: there is no network adapter, the rest is skipped')
+        return
+    expect(0, rx(r'^Node IpAddress: \[[\d.]+\] Scope Id: \[\]\n\n    No names in cache$'), 'nbtstat', '-c')
+    expect(0, rx(r'^    No Connections$'), 'nbtstat', '-S')
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        server.bind(('', 137))
+    except OSError:
+        print('nbtstat: the port 137 can not be used, skipped')
+        return
+    queries = []
+
+    def answer():
+        while True:
+            query, address = server.recvfrom(1500)
+            if len(query) != 50:
+                return
+            name = bytes((a - 65) << 4 | b - 65 for a, b in zip(query[13:45:2], query[14:45:2]))
+            queries.append((name, query[46:]))
+            if query[46:48] == b'\0\x21':
+                data = b'\x03' + b'TESTPC         \0\x04\0' + b'TESTGROUP      \0\x84\0' + b'TESTPC         \x20\x0c\0' + bytes(range(1, 7)) + bytes(40)
+            elif name == b'TESTPC          ':
+                data = b'\0\0' + socket.inet_aton('127.0.0.1')
+            else:
+                continue
+            server.sendto(query[:2] + b'\x84\0\0\0\0\1\0\0\0\0' + query[12:] + b'\0\0\0\0' + struct.pack('!H', len(data)) + data, address)
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    names = ('       Name               Type         Status\n    ---------------------------------------------\n'
+             '    TESTPC         <00>  UNIQUE      Registered  \n    TESTGROUP      <00>  GROUP       Registered  \n'
+             '    TESTPC         <20>  UNIQUE      Conflict    \n')
+    remote = re.escape('           NetBIOS Remote Machine Name Table\n\n' + names + '\n    MAC Address = 01-02-03-04-05-06\n')
+    expect(0, rx(remote), 'nbtstat', '-A', '127.0.0.1')
+    check((b'*' + bytes(15), b'\0\x21\0\1') in queries, 'wrong query in %r' % queries)
+    expect(0, rx(remote), 'nbtstat', '/a', 'testpc')
+    check((b'TESTPC          ', b'\0\x20\0\1') in queries, 'wrong query in %r' % queries)
+    expect(0, rx(re.escape('                NetBIOS Local Name Table\n\n' + names)), 'nbtstat', '-n')
+    expect(0, rx(r'^    Host not found\.$'), 'nbtstat', '-a', 'other.invalid')
+    server.sendto(b'end', ('127.0.0.1', 137))
+    thread.join(5)
+    server.close()
+    expect(0, rx(r'^    Host not found\.$'), 'nbtstat', '-A', '127.0.0.1')
+    expect(0, rx(r'^    No names in cache$'), 'nbtstat', '-n')
+
+
+def test_at(d):
+    line = '-------------------------------------------------------------------------------\n'
+    head = 'Status ID   Day                     Time          Command Line\n' + line
+    expect(0, rx(r'^AT \[\\\\computername\] time '), 'at', '/?')
+    for args in (['25:00', 'x'], ['10:00'], ['10:00', '/every:X', 'x'], ['/yes'], ['10:0', 'x'], ['13:00p', 'x'], ['5', 'x']):
+        expect(1, rx('^The command or its parameters are invalid'), 'at', *args)
+    expect(1, rx('^Bad network path'), 'at', '\\\\no-such-computer')
+    expect(0, '', 'at', '/delete', '/yes')
+    expect(0, 'There are no entries in the list.\n', 'at')
+
+    ids = []
+
+    def add(*args):
+        code, out = run('at', *args)
+        match = re.fullmatch(r'Added a new job with job ID = (\d+)\n', out)
+        check(code == 0 and match, 'at %s returned %d and wrote %r' % (args, code, out))
+        ids.append(int(match.group(1)) if match else 0)
+
+    # without another program the system ends, and its services with it
+    keeper = subprocess.Popen([lsw, 'waitfor', '/t', '200', 'nothing'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        # wait for a minute that has enough seconds left
+        if time.localtime().tm_sec > 40:
+            time.sleep(61 - time.localtime().tm_sec)
+        soon, late = time.localtime(time.time() + 60), time.localtime(time.time() - 120)
+        add('%d:%02d' % (soon.tm_hour, soon.tm_min), 'cmd /c echo one>"%s\\one.txt"' % windows(d))
+        add('%d:%02d' % (soon.tm_hour, soon.tm_min), '/every:M,T,W,Th,F,S,Su', 'cmd /c echo two>>"%s\\two.txt"' % windows(d))
+        add('%d:%02d' % (soon.tm_hour, soon.tm_min), 'no such program.exe')
+        add('%d:%02d' % (late.tm_hour, late.tm_min), 'cmd', '/c', 'x y')
+        add('\\\\.', '4:05PM', '/interactive', '/every:F,15,monday', 'c:\\x.exe')
+        add('0:30', '/next:1,31', 'c:\\x.exe')
+        add('12:15a', '/every:', 'c:\\x.exe')
+        out = expect(0, None, 'at')
+        check(out.startswith(head), 'wrong list %r' % out)
+        day = lambda t: 'Today' if t.tm_yday == time.localtime().tm_yday else 'Tomorrow'
+        clock = r'\d+:\d\d [AP]M +'
+        for n, text in enumerate((day(soon) + ' +' + clock + 'cmd /c echo one>.*', r'Each M T W Th F S Su +' + clock + 'cmd /c echo two>>.*',
+                                  day(soon) + ' +' + clock + r'no such program\.exe', r'Tomorrow +' + clock + r'cmd /c "x y"',
+                                  r'Each M F 15 +4:05 PM +c:\\x\.exe', r'Next 1 31 +12:30 AM +c:\\x\.exe',
+                                  r'Each %d +12:15 AM +c:\\x\.exe' % time.localtime().tm_mday)):
+            check(re.search(r'^ +%d   %s$' % (ids[n], text), out, re.M), '%r is missing in %r' % (text, out))
+        expect(0, 'Task ID:       %d\nStatus:        OK\nSchedule:      Each M F 15\nTime of day:   4:05 PM\nInteractive:   Yes\nCommand:       c:\\x.exe\n\n' % ids[4],
+               'at', str(ids[4]))
+        expect(1, 'The AT job ID does not exist.\n', 'at', '9999')
+
+        # the jobs are still there after the service was started again
+        expect(0, None, 'net', 'stop', 'schedule')
+        expect(0, rx(r'^ +%d   Each M F 15 ' % ids[4]), 'at')
+        check(not os.path.exists(d + '/one.txt'), 'the job ran too early')
+
+        while time.time() < time.mktime(soon[:5] + (0,) + soon[6:]) + 4:
+            time.sleep(1)
+        for name in ('one', 'two'):
+            text = wait_for(d + '/%s.txt' % name, name)
+            check(text == name + '\n', 'wrong output of a job: %r' % text)
+        time.sleep(1)
+        out = expect(0, rx(r'^ERROR +%d   ' % ids[2]), 'at')
+        check(not re.search(r'^ +%d ' % ids[0], out, re.M), 'a job that is done is still there: %r' % out)
+        check(re.search(r'^ +%d   Each M T' % ids[1], out, re.M), 'a job that is not done is not there: %r' % out)
+
+        expect(0, '', 'at', str(ids[1]), '/delete')
+        expect(1, 'The AT job ID does not exist.\n', 'at', str(ids[1]), '/delete')
+        expect(1, rx(r'\(Y/N\) \[N\]: '), 'at', '/delete', stdin=b'\n')
+        expect(0, rx(r'^ +%d   ' % ids[4]), 'at')
+        expect(0, rx(r'\(Y/N\) \[N\]: '), 'at', '/delete', stdin=b'y\n')
+        expect(0, 'There are no entries in the list.\n', 'at')
+    finally:
+        keeper.terminate()
+        run('at', '/delete', '/yes')
+
+
+def test_volume_tools(d):
+    """defrag, recover, ktmutil, wbadmin and the boot tools change nothing and don't claim that they did."""
+    expect(0, rx(r'^c:: There is nothing to optimize\.$'), 'defrag', 'c:', '/u', '/v')
+    expect(0, rx(r'^C:: There is nothing to analyze\.$'), 'defrag', '/c', '/a')
+    code, text = run('defrag', '/e', 'c:')
+    check(code == 0 and 'C:' not in text, 'defrag /e c: → %d %r' % (code, text))
+    expect(0, rx('nothing to optimize'), 'defrag', 'c:', '/m', '4', '/h')
+    expect(1, rx('was not found'), 'defrag', 'q:')
+    expect(1, rx('was not found'), 'defrag', windows(d))
+    expect(1, rx('Syntax:'), 'defrag')
+    expect(1, rx('Invalid command line parameter: /y'), 'defrag', 'c:', '/y')
+    expect(0, rx('Syntax:'), 'defrag', '/?')
+
+    data = bytes(range(256)) * 9000 + b'end'
+    path = os.path.join(d, 'recover.bin')
+    write(path, data)
+    expect(0, '%d of %d bytes recovered.\n' % (len(data), len(data)), 'recover', windows(path))
+    check(open(path, 'rb').read() == data, 'recover changed the file')
+    write(os.path.join(d, 'empty.bin'), b'')
+    expect(0, '0 of 0 bytes recovered.\n', 'recover', 'empty.bin', cwd=d)
+    expect(1, None, 'recover', 'missing.bin', cwd=d)
+    expect(1, rx('Wildcards'), 'recover', '*.bin', cwd=d)
+    expect(1, rx('^RECOVER'), 'recover')
+
+    expect(0, rx('no transactions'), 'ktmutil', 'list', 'transactions')
+    expect(0, rx('no transaction managers'), 'ktmutil', 'list', 'tms')
+    expect(1, rx('none to force'), 'ktmutil', 'force', 'commit', '{311a9209-03f4-11dc-918f-00188b8f707b}')
+    expect(1, rx('^ktmutil list tms'), 'ktmutil', 'other')
+    expect(0, rx('No backup or recovery'), 'wbadmin', 'get', 'status')
+    expect(1, rx('No backup was found'), 'wbadmin', 'get', 'versions')
+    expect(1, rx('Nothing was done'), 'wbadmin', 'start', 'backup', '-backupTarget:d:', '-include:c:', '-quiet')
+    expect(1, rx(r'no BOOT\.INI'), 'bootcfg', '/query')
+    expect(0, rx('BOOTCFG /parameter'), 'bootcfg', '/?')
+    expect(1, rx('nothing was changed'), 'bcdboot', 'C:\\windows')
+
+
+def test_remote_tools(d):
+    """finger asks a server; winrs, winrm, wecutil and setspn say what this system doesn't have."""
+    requests = []
+
+    def serve(sock):
+        for _ in range(3):
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            with conn:
+                line = b''
+                while not line.endswith(b'\n'):
+                    part = conn.recv(100)
+                    if not part:
+                        break
+                    line += part
+                requests.append(line)
+                conn.sendall(b'Login: alice\nShell: \x1b[31m/bin/sh\r\n')
+
+    try:
+        sock = socket.create_server(('127.0.0.1', 79))
+    except OSError as error:
+        print('  finger server: %s, skipped' % error)
+    else:
+        thread = threading.Thread(target=serve, args=(sock,), daemon=True)
+        thread.start()
+        expect(0, '\n[127.0.0.1]\nLogin: alice\nShell: .[31m/bin/sh\n', 'finger', 'alice@127.0.0.1')
+        expect(0, rx('^Login: alice'), 'finger', '-l', '@127.0.0.1', 'bob@127.0.0.1')
+        thread.join(10)
+        sock.close()
+        check(requests == [b'alice\r\n', b'/W \r\n', b'/W bob\r\n'], 'finger sent %r' % requests)
+        expect(1, rx('connect::'), 'finger', 'alice@127.0.0.1')
+    expect(1, rx('no finger service on this computer'), 'finger', 'alice')
+    expect(1, rx(r'^FINGER \[-l\]'), 'finger')
+
+    expect(1, rx("The command wasn't run"), 'winrs', '-r:other', 'ipconfig')
+    expect(1, rx("isn't available"), 'winrm', 'quickconfig', '-q')
+    expect(0, rx('^winrm OPERATION'), 'winrm', '-?')
+    expect(0, '', 'wecutil', 'es')
+    expect(1060 & 0xff, rx("isn't available"), 'wecutil', 'qc', '/q')
+    expect(1, rx('1355'), 'setspn', '-L', 'server')
+    expect(1, rx('^Usage: setspn'), 'setspn')
+
+
+def test_sdbinst(d):
+    """Databases of compatibility fixes are registered and can be removed by file, GUID and name."""
+    def tag(kind, data, sized=True):
+        return struct.pack('<H', kind) + (struct.pack('<I', len(data)) if sized else b'') + data + b'\0' * (len(data) & 1)
+
+    guid = '{5a5b1c4e-1d2f-4a3b-8c9d-0123456789ab}'
+    item = tag(0x8801, 'Other'.encode('utf-16le') + b'\0\0')
+    name = tag(0x8801, 'Lsw test fixes'.encode('utf-16le') + b'\0\0')
+    database = tag(0x5001, struct.pack('<Q', 1), False) + tag(0x6001, struct.pack('<I', 6 + len(item)), False) + \
+        tag(0x4023, struct.pack('<I', 1), False) + tag(0x9007, uuid.UUID(guid).bytes_le)
+    data = struct.pack('<II4s', 2, 1, b'sdbf') + tag(0x7802, b'') + tag(0x7001, database) + tag(0x7801, item + name)
+    write(os.path.join(d, 'fixes.sdb'), data)
+    write(os.path.join(d, 'broken.sdb'), data[:40])
+    write(os.path.join(d, 'text.sdb'), b'not a database, but long enough')
+    key = 'HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\InstalledSDB\\' + guid
+    uninstall = 'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%s.sdb' % guid
+
+    expect(1, rx('^Usage: sdbinst'), 'sdbinst')
+    expect(0, rx('^Usage: sdbinst'), 'sdbinst', '-?')
+    for file in ('broken.sdb', 'text.sdb'):
+        expect(1, rx("isn't a database"), 'sdbinst', '-q', file, cwd=d)
+    expect(1, rx('Unable to open'), 'sdbinst', '-q', 'missing.sdb', cwd=d)
+    expect(1, rx("isn't installed"), 'sdbinst', '-u', 'fixes.sdb', cwd=d)
+
+    expect(0, rx(r"^Installation of Lsw test fixes complete\. The fixes of databases aren't applied"), 'sdbinst', 'fixes.sdb', cwd=d)
+    expect(0, rx(r'DatabasePath +REG_SZ +C:\\windows\\AppPatch\\Custom\\%s\.sdb' % re.escape(guid)), 'reg', 'query', key)
+    expect(0, rx(r'DisplayName +REG_SZ +Lsw test fixes'), 'reg', 'query', uninstall)
+    expect(0, rx(r'^Uninstall of Lsw test fixes complete'), 'sdbinst', '-u', 'C:\\windows\\AppPatch\\Custom\\%s.sdb' % guid)
+    expect(1, None, 'reg', 'query', key)
+    expect(1, None, 'reg', 'query', uninstall)
+    expect(0, '', 'sdbinst', '/q', 'fixes.sdb', cwd=d)
+    expect(0, '', 'sdbinst', '-q', '-u', '-g', guid)
+    expect(1, rx("isn't installed"), 'sdbinst', '-q', '-u', '-g', guid)
+    expect(0, '', 'sdbinst', '-q', '-p', 'fixes.sdb', cwd=d)
+    expect(0, rx('^Uninstall of Lsw test fixes'), 'sdbinst', '-u', '-n', 'LSW test fixes')
+    expect(1, rx("isn't installed"), 'sdbinst', '-u', '-n', 'LSW test fixes')
+
+
+def test_nltest(d):
+    """There is no domain."""
+    expect(1, rx('^Getting DC name failed: Status = 1355 0x54b ERROR_NO_SUCH_DOMAIN$'), 'nltest', '/dsgetdc:example.com')
+    expect(1, rx('ERROR_NO_SUCH_DOMAIN'), 'nltest', '/server:%s' % run('hostname')[1].strip(), '/sc_query:example')
+    expect(1, rx("can't be asked"), 'nltest', '/server:other', '/query')
+    expect(1, rx('^Usage: nltest'), 'nltest', '/bogus')
+    expect(0, rx('^Usage: nltest'), 'nltest', '/?')
+
+
+def test_perf(d):
+    """typeperf, logman, lodctr, unlodctr"""
+    processor = r'\Processor(_Total)\% Processor Time'
+    ok = r'\n\nExiting, please wait\.\.\.\nThe command completed successfully\.\n'
+    stamp = r'"\d\d/\d\d/\d{4} \d\d:\d\d:\d\d\.\d{3}"'
+    text = expect(0, rx(r'\A\n"\(PDH-CSV 4\.0\)","\\\\[^\\]+\\Processor\(_Total\)\\% Processor Time"\n(' + stamp +
+                              r',"\d+\.\d{6}"\n){2}\nExiting, please wait\.\.\.\nThe command completed successfully\.\n\Z', 0),
+                        'typeperf', processor, '-sc', '2')
+    values = [float(v) for v in re.findall(r',"(\d+\.\d+)"\n', text)]
+    check(all(0 <= v <= 100 for v in values), values)
+    # what batch files do with it
+    batch(0, rx(r'^load \d+\.\d+$'), d, '@echo off\r\nfor /f "skip=2 tokens=2 delims=," %%a in (\'typeperf "\\Processor(_Total)\\%% '
+          'Processor Time" -sc 1\') do @echo load %%~a\r\n')
+    # names with spaces without quotes, several counters, files
+    write(d + '/counters.txt', b'; comment\r\n\\Memory\\Available MBytes\r\n"\\System\\Processes"\r\n')
+    expect(0, rx(r'\A\nExiting', 0), 'typeperf', '-cf', 'counters.txt', r'\System\System', 'Up', 'Time', '-sc', '1', '-f', 'TSV',
+           '-o', 'out.tsv', cwd=d)
+    lines = open(d + '/out.tsv').read().splitlines()
+    check(len(lines) == 2 and re.match(r'"\(PDH-TSV 4\.0\) \(.*\)\(-?\d+\)"\t"\\\\[^\\]+\\Memory\\Available MBytes"\t'
+                                       r'"\\\\[^\\]+\\System\\Processes"\t"\\\\[^\\]+\\System\\System Up Time"$', lines[0]), lines)
+    check(re.match(stamp + r'(\t"\d+\.\d{6}"){3}$', lines[-1]), lines)
+    check(float(lines[-1].split('\t')[2].strip('"')) >= 3, lines)
+    expect(1, rx('already exists'), 'typeperf', processor, '-sc', '1', '-o', 'out.tsv', cwd=d, stdin=b'n\r\n')
+    expect(0, rx('completed successfully'), 'typeperf', processor, '-sc', '1', '-o', 'out.tsv', '-y', cwd=d)
+    # wildcards become the instances of now
+    expect(0, rx(r'Processor\(0\)\\% Idle Time".*Processor\(_Total\)\\% Idle Time"'), 'typeperf', r'\Processor(*)\% Idle Time',
+                        '-sc', '1')
+    # lists
+    expect(0, rx(r'\A\\Processor\(\*\)\\% Processor Time\n(\\Processor\(\*\)\\.+\n)+\nThe command completed successfully\.\n\Z', 0),
+           'typeperf', '-q', 'Processor')
+    expect(0, rx(r'^\\Processor\(0\)\\% User Time\n(.*\n)*\\Processor\(_Total\)\\% User Time$'), 'typeperf', '-qx', 'Processor')
+    expect(0, rx(r'^\\Memory\\Available Bytes$(.*\n)*\\Process\(\*\)\\% Processor Time$|^\\Process\(\*\)\\% Processor Time$(.*\n)*'
+                 r'\\Memory\\Available Bytes$'), 'typeperf', '-q')
+    # mistakes
+    expect(1, rx(r'^Error: No valid counters\.$'), 'typeperf', r'\Nothing\Counter', '-sc', '1')
+    expect(1, rx('performance object .Nothing. wasn.t found'), 'typeperf', '-q', 'Nothing')
+    expect(1, rx('No counters were given'), 'typeperf')
+    expect(1, rx("Invalid value '0'"), 'typeperf', processor, '-sc', '0')
+    expect(1, rx("BIN"), 'typeperf', processor, '-f', 'BIN')
+
+    # nothing collects
+    expect(0, rx('Data Collector Set.*\n-+\n\nThe command completed'), 'logman', 'query')
+    expect(0, rx('The command completed'), 'logman', 'query', '-ets')
+    expect(2, rx(r'^Data Collector Set was not found\.$'), 'logman', 'stop', 'lswtest', '-ets')
+    expect(1, rx("doesn't have a service"), 'logman', 'create', 'counter', 'lswtest', '-c', processor)
+    expect(1, rx('Invalid command'), 'logman', 'nothing')
+
+    # names of other providers
+    service = r'HKLM\System\CurrentControlSet\Services\lswperf'
+    perflib = r'HKLM\Software\Microsoft\Windows NT\CurrentVersion\Perflib'
+    write(d + '/symbols.h', b'#ifndef X\r\n#define X\r\n#define  LSW_OBJECT 0 // first\r\n#define\tLSW_COUNTER\t2\r\n#define LSW_OTHER (4)\r\n#endif\r\n')
+    ini = ('[info]\r\ndrivername=lswperf\r\nsymbolfile=symbols.h\r\n[languages]\r\n009=English\r\n[objects]\r\nLSW_OBJECT_009_NAME=x\r\n'
+           '[text]\r\nLSW_OBJECT_009_NAME=LSW Object\r\nLSW_OBJECT_009_HELP=An object.\r\nLSW_COUNTER_009_NAME=LSW Counter\r\n'
+           'LSW_COUNTER_009_HELP=A counter.\r\nLSW_OTHER_009_NAME=LSW Other\r\n')
+    write(d + '/lsw perf.ini', b'\xff\xfe' + ini.encode('utf-16le'))
+    run('unlodctr', 'lswperf')
+    expect(0, rx("doesn't have a key 'Performance'.*\n(.*\n)*.*weren't installed, error code 2: "), 'lodctr', 'lsw perf.ini', cwd=d)
+    expect(0, None, 'reg', 'add', service + r'\Performance', '/f')
+    expect(0, '', 'lodctr', 'lsw perf.ini', cwd=d)
+    text = expect(0, rx(r'Object List +REG_SZ +\d+$'), 'reg', 'query', service + r'\Performance')
+    first = int(re.search('Object List.* (\\d+)', text).group(1))
+    for name, value in ('First Counter', first), ('Last Counter', first + 4), ('First Help', first + 1), ('Last Help', first + 5):
+        check(re.search(r'%s +REG_DWORD +0x%x$' % (name, value), text, re.M), (name, value, text))
+    expect(0, rx(r'Added Counter.*%d\\0LSW Object\\0%d\\0LSW Counter\\0%d\\0LSW Other' % (first, first + 2, first + 4)), 'reg', 'query', perflib)
+    expect(0, rx(r'%d\\0LSW Object\\0%d\\0LSW Counter' % (first, first + 2)), 'reg', 'query', perflib + r'\009', '/v', 'Counter')
+    expect(0, rx(r'%d\\0An object\.\\0%d\\0A counter\.' % (first + 1, first + 3)), 'reg', 'query', perflib + r'\009', '/v', 'Help')
+    expect(0, rx("installed already"), 'lodctr', 'lsw perf.ini', cwd=d)
+    expect(0, rx('^Removing .* lswperf'), 'unlodctr', 'lswperf')
+    text = expect(0, None, 'reg', 'query', perflib)
+    check('LSW' not in text, text)
+    text = expect(0, None, 'reg', 'query', service + r'\Performance')
+    check('Counter' not in text and 'Help' not in text, text)
+    expect(0, rx("aren't installed"), 'unlodctr', 'lswperf')
+    expect(0, rx("can't be opened"), 'lodctr', 'nothing.ini', cwd=d)
+    expect(0, rx('nothing to rebuild'), 'lodctr', '/r')
+    expect(0, rx("aren't supported"), 'lodctr', '/m:x.man')
+    expect(1, rx('Invalid option'), 'lodctr', '/x')
+    expect(0, None, 'reg', 'delete', service, '/f')
+
+
+def test_wmievents(d):
+    """Event queries of WMI, changes of its objects and the classes of the event log"""
+    def script(name, code, want, flags=0):
+        write(f'{d}/{name}.vbs', code)
+        return expect(0, rx(want, flags), 'cscript', '//nologo', f'{windows(d)}\\{name}.vbs')
+
+    script('evsource', '''
+        Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")
+        Set sh = CreateObject("WScript.Shell")
+        Set ev = wmi.ExecNotificationQuery("SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE " & _
+                                           "TargetInstance ISA 'Win32_Process' AND TargetInstance.Name = 'waitfor.exe'")
+        sh.Run "waitfor /t 3 evtest", 0, False
+        Set o = ev.NextEvent(20000)
+        id = o.TargetInstance.ProcessId
+        WScript.Echo o.Path_.Class, o.TargetInstance.Path_.Class, o.TargetInstance.Name, id > 0
+        WScript.Echo o.Properties_("TargetInstance").Value.Name, o.TargetInstance.Path_.Keys("Handle") = CStr(id)
+        Set gone = wmi.ExecNotificationQuery("SELECT * FROM __InstanceDeletionEvent WITHIN 0.5 WHERE " & _
+                                             "TargetInstance ISA 'Win32_Process' AND TargetInstance.ProcessId = " & id)
+        Set o = gone.NextEvent(20000)
+        WScript.Echo o.Path_.Class, o.TargetInstance.Name
+        On Error Resume Next
+        gone.NextEvent 100
+        WScript.Echo Hex(Err.Number) : Err.Clear
+        wmi.ExecNotificationQuery "SELECT * FROM __InstanceCreationEvent WHERE TargetInstance ISA 'Win32_Process'"
+        WScript.Echo Hex(Err.Number) : Err.Clear
+        wmi.ExecQuery("SELECT * FROM Win32_Process WITHIN 1").Count
+        WScript.Echo Err.Number <> 0
+        On Error Goto 0
+        Set tr = wmi.ExecNotificationQuery("SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName = 'waitfor.exe'")
+        sh.Run "waitfor /t 1 evtest2", 0, False
+        Set o = tr.NextEvent(20000)
+        WScript.Echo o.Path_.Class, LCase(o.ProcessName), o.ProcessID > 0
+        ''', r'__InstanceCreationEvent Win32_Process waitfor\.exe -1\nwaitfor\.exe -1\n'
+             r'__InstanceDeletionEvent waitfor\.exe\n80043001\n80042002\n-1\nWin32_ProcessStartTrace waitfor\.exe -1\n')
+
+    script('evregistry', '''
+        Set wmi = GetObject("winmgmts:\\\\.\\root\\default")
+        Set sh = CreateObject("WScript.Shell")
+        sh.RegWrite "HKLM\\Software\\LswEv\\a", 1, "REG_DWORD"
+        Set ev = wmi.ExecNotificationQuery("SELECT * FROM RegistryValueChangeEvent WHERE Hive = 'HKEY_LOCAL_MACHINE' " & _
+                                           "AND KeyPath = 'Software\\\\LswEv' AND ValueName = 'a'")
+        sh.RegWrite "HKLM\\Software\\LswEv\\a", 2, "REG_DWORD"
+        Set o = ev.NextEvent(20000)
+        WScript.Echo o.Path_.Class, o.Hive, o.KeyPath, o.ValueName
+        sh.RegDelete "HKLM\\Software\\LswEv\\"
+        ''', r'RegistryValueChangeEvent HKEY_LOCAL_MACHINE Software\\LswEv a\n')
+
+    script('evsink', '''
+        Dim done, got
+        Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")
+        Set sh = CreateObject("WScript.Shell")
+        key = "HKLM\\System\\CurrentControlSet\\Control\\Session Manager\\Environment\\EVTEST"
+        On Error Resume Next
+        sh.RegDelete key
+        On Error Goto 0
+        Set sink = WScript.CreateObject("WbemScripting.SWbemSink", "Sink_")
+        Set ctx = CreateObject("WbemScripting.SWbemNamedValueSet")
+        ctx.Add "which", "ctx1"
+        wmi.ExecNotificationQueryAsync sink, "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE " & _
+                                             "TargetInstance ISA 'Win32_Environment'", , , , ctx
+        Set v = wmi.Get("Win32_Environment").SpawnInstance_
+        v.Name = "EVTEST" : v.UserName = "<SYSTEM>" : v.VariableValue = "%SystemRoot%\\x"
+        Set p = v.Put_
+        WScript.Echo p.Class, p.RelPath, p.Keys.Count, p.IsClass
+        Do Until got : WScript.Sleep 50 : Loop
+        sink.Cancel
+        Do Until done : WScript.Sleep 50 : Loop
+        WScript.Echo LCase(sh.RegRead(key))
+        Set v = wmi.Get(p.RelPath)
+        v.VariableValue = "changed" : v.Put_
+        WScript.Echo sh.RegRead(key)
+        v.Delete_
+        WScript.Echo wmi.ExecQuery("SELECT * FROM Win32_Environment WHERE Name = 'EVTEST'").Count
+        done = False
+        wmi.ExecQueryAsync sink, "SELECT * FROM Win32_OperatingSystem"
+        Do Until done : WScript.Sleep 50 : Loop
+        done = False
+        wmi.InstancesOfAsync sink, "Win32_ComputerSystem"
+        Do Until done : WScript.Sleep 50 : Loop
+        On Error Resume Next
+        wmi.Get("Win32_Process").SpawnInstance_.Put_
+        WScript.Echo Hex(Err.Number)
+        Sub Sink_OnObjectReady(o, c)
+          If o.Path_.Class = "__InstanceCreationEvent" Then
+            got = True : WScript.Echo "ready", o.TargetInstance.Name, c("which").Value
+          Else
+            WScript.Echo "ready", o.Path_.Class
+          End If
+        End Sub
+        Sub Sink_OnCompleted(hr, e, c)
+          done = True : WScript.Echo "completed", Hex(hr)
+        End Sub
+        ''', r'Win32_Environment Win32_Environment\.Name="EVTEST",UserName="<SYSTEM>" 2 0\nready EVTEST ctx1\n'
+             r'completed 80041032\nc:\\windows\\x\nchanged\n0\nready Win32_OperatingSystem\ncompleted 0\n'
+             r'ready Win32_ComputerSystem\ncompleted 0\n80041024\n')
+
+    script('evlog', '''
+        Set wmi = GetObject("winmgmts:{impersonationLevel=impersonate,(Security)}!\\\\.\\root\\cimv2")
+        Set sh = CreateObject("WScript.Shell")
+        Set ev = wmi.ExecNotificationQuery("SELECT * FROM __InstanceCreationEvent WHERE TargetInstance ISA 'Win32_NTLogEvent'")
+        sh.LogEvent 2, "disk is nearly full"
+        Set o = ev.NextEvent(20000).TargetInstance
+        WScript.Echo o.Logfile, o.SourceName, o.EventCode, o.Type, o.EventType, Split(o.Message, vbCr)(0)
+        For Each e In wmi.ExecQuery("SELECT * FROM Win32_NTLogEvent WHERE Logfile = 'Application' AND RecordNumber = " & o.RecordNumber)
+          WScript.Echo e.InsertionStrings(0), Len(e.TimeGenerated), IsNull(e.CategoryString), IsNull(e.Data)
+        Next
+        For Each f In wmi.ExecQuery("SELECT * FROM Win32_NTEventlogFile WHERE LogfileName = 'Application'")
+          WScript.Echo f.FileName, f.Extension, f.NumberOfRecords > 0, f.FileSize > 0
+          WScript.Echo f.BackupEventlog("c:\\evbak.evt"), f.BackupEventlog("c:\\evbak.evt")
+          size = f.MaxFileSize : days = f.OverwriteOutDated
+          f.MaxFileSize = 2097152 : f.OverwriteOutDated = 7 : f.Put_
+        Next
+        For Each f In wmi.ExecQuery("SELECT * FROM Win32_NTEventlogFile WHERE LogfileName = 'Application'")
+          WScript.Echo f.MaxFileSize, f.OverwriteOutDated, f.OverWritePolicy
+          f.MaxFileSize = size : f.OverwriteOutDated = days : f.Put_
+        Next
+        CreateObject("Scripting.FileSystemObject").DeleteFile "c:\\evbak.evt"
+        ''', r'Application WSH 2 Warning 2 disk is nearly full\ndisk is nearly full 25 -1 -1\n'
+             r'Application evtx -1 -1\n0 183\n2097152 7 OutDated\n')
+
+
+def test_diskpart(d):
+    """The disks are shown, and everything that would change one is refused"""
+    def script(code, want, *lines):
+        write(f'{d}/dp.txt', '\r\n'.join(lines) + '\r\n')
+        return expect(code, rx(want, re.S), 'diskpart', '/s', windows(d) + '\\dp.txt')
+
+    text = script(0, r'\n  Disk ###  Status +Size +Free +Dyn  Gpt\n.*\n  Disk 0    Online   .*\n\* Volume \d+ +C .*Boot',
+                  'rem comment', 'list disk', 'list volume', 'select volume c', 'list volume')
+    script(0, r'Disk 0 is now the selected disk\..*Disk ID: .*Status : Online.*'
+              r'Partition ###  Type +Size +Offset\n', 'select disk 0', 'detail disk', 'sel dis 0 noerr', 'list partition')
+    script(0, r'Read-only +: No.*Volume Capacity .*Volume Free Space .*Current File System\n.*Allocation Unit Size : \d+\n',
+           'select volume=C', 'detail volume', 'filesystems')
+    for command in ('clean', 'clean all', 'create partition primary', 'delete partition override', 'convert gpt', 'active',
+                    'format fs=ntfs quick', 'offline disk', 'uniqueid disk id=12345678', 'attributes disk clear readonly',
+                    'create vdisk file=c:\\x.vhd maximum=10', 'remove letter=C', 'remove letter=Z', 'assign letter=Q'):
+        text = script(4, r'(belong to Linux|programs run from it|does not have this drive letter)',
+                      'select volume c', command, 'list disk')
+        check('Disk ###' not in text, '%s: the script went on' % command)
+    script(0, r'belong to Linux.*Disk ###', 'select disk 0', 'clean noerr', 'list disk')
+    script(4, r'There is no disk 99\.', 'select disk 99')
+    script(4, r'No disk is selected\.', 'list partition')
+    script(5, r'LIST +- ', 'nonsense', 'list disk')
+    script(5, r'not valid', 'list nonsense')
+    script(0, r'^((?!Disk ###).)*$', 'exit', 'list disk')
+    expect(3, rx('cannot be opened'), 'diskpart', '/s', 'missing.txt')
+    expect(2, rx('DISKPART'), 'diskpart', '/nonsense')
+    expect(0, rx(r'DISKPART> .*Disk ###.*DISKPART> .*Leaving DiskPart', re.S), 'diskpart', stdin=b'list disk\r\nexit\r\n')
+
+
+def test_mode(d):
+    """The size and the code page of a console; serial ports are left alone here"""
+    write(f'{d}/m.bat', '@echo off\r\ncd /d %~dp0\r\n' + ''.join(f'mode {args}>nul\r\necho {args} %errorlevel%>>out\r\nmode con | find "s:">>out\r\n' for args in
+          ('80,25', 'con cols=90,lines=30', 'con:cols=100 lines=40', 'co80,50', 'con: 70,20')) +
+          'mode con cp select=850>nul\r\nmode con cp | find "page">>out\r\nmode con cols=0 >nul || echo no>>out\r\n'
+          'mode con cols=80;lines=2 >nul || echo no>>out\r\n')
+    typed([], 'cmd', '/c', windows(d) + '\\m.bat')
+    text = open(f'{d}/out', newline='').read().replace('\r\n', '\n')
+    want = ''.join(f'{args} 0\n    Lines:          {lines}\n    Columns:        {cols}\n' for args, cols, lines in
+                   (('80,25', 80, 25), ('con cols=90,lines=30', 90, 30), ('con:cols=100 lines=40', 100, 40), ('co80,50', 80, 50),
+                    ('con: 70,20', 70, 20)))
+    check(text == want + '    Code page:      850\nno\nno\n', 'mode wrote %r' % text)
+    expect(1, rx('cannot be rerouted'), 'mode', 'lpt1:=com1:')
+    expect(0, rx('is not being rerouted'), 'mode', 'lpt1', '/status')
+    expect(1, rx('Illegal device name - nonsense'), 'mode', 'nonsense')
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
                              'tar', 'comp', 'replace', 'compact', 'mountvol', 'cmdkey', 'system', 'sfc', 'query', 'bitsadmin', 'ping', 'nslookup',
                              'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
-                             'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'test_wevtutil', 'test_eventcreate',
-                             'test_auditpol', 'test_gpresult', 'test_regini']
+                             'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
+                             'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
+                             'mode']
     for name in names:
         test = globals()['test_' + name]
         before = failures

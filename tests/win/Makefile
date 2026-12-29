@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
+CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testdisk$(a).sys $(O)/testinput$(a).sys $(O)/testusb$(a).sys)
@@ -126,6 +126,7 @@ offreg_LIBS = -ladvapi32
 regnt_LIBS = -lntdll -ladvapi32
 regcrash_LIBS = -ladvapi32 -lktmw32
 regtx_LIBS = -lntdll -ladvapi32 -lktmw32
+hkcr_LIBS = -lntdll -ladvapi32 -loleaut32 -lshlwapi -lktmw32
 vigem_LIBS = -lsetupapi -lhid -lxinput1_3 -ldinput8 -ldxguid
 d3d9_LIBS = -ld3d9 -ld3d10 -ldxgi -ld3dcompiler_47
 d3d11_LIBS = -ld3d11 -ldxgi -ld3dcompiler_47
@@ -171,7 +172,7 @@ audio_LIBS = -lsetupapi -lnewdev -lwinmm -lksuser -lksguid -ladvapi32
 toast_LIBS = -lruntimeobject -ladvapi32
 inputfilter_LIBS = -lsetupapi -ladvapi32 -lhid
 disks_LIBS = -ladvapi32
-diskinfo_LIBS = -lntdll
+diskinfo_LIBS = -lntdll -lsetupapi -lcfgmgr32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
 all: $(TARGETS)
@@ -183,7 +184,7 @@ $(O)/win7%.exe: win7.c wintest.h | $(O)
 	$(CC$*) $(CFLAGS) -Wl,--subsystem,console:6.1 -Wl,--major-os-version,6,--minor-os-version,1 -s -o $@ $< $(LIBS)
 
 $(O)/testdll%.dll: testdll.c | $(O)
-	$(CC$*) $(CFLAGS) -shared -s -o $@ $< -Wl,--kill-at
+	$(CC$*) $(CFLAGS) -shared -s -o $@ $< -Wl,--kill-at -luuid
 
 $(O)/testnotify%.dll: testnotify.c testnotify.h | $(O)
 	$(CC$*) $(CFLAGS) -shared -s -o $@ $< -Wl,--kill-at -lole32 -luuid

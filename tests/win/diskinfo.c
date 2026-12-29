@@ -3,16 +3,19 @@
  * What disk tools ask \\.\PhysicalDrive0 and the volumes: the answers have to
  * fit together, and nothing may change a disk.
  *
- * usage: diskinfo.exe [--show] [--wait]
+ * usage: diskinfo.exe [--show] [--wait] [--ids]
  *
  * --show prints what the disks look like, and --wait does all of it again after
- * a key, with a disk that may have been removed.  Every request that would change
+ * a key, with a disk that may have been removed.  --ids prints only what programs
+ * recognize disks by, which must be the same the next time.  Every request that would change
  * something has a wrong size, or a handle without the right to do it, so that
  * this can run on a real Windows, too.
  */
 #include "wintest.h"
 #include <stddef.h>
 #include <winioctl.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
 
 #define SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE)
 /* mingw doesn't have that */
@@ -20,6 +23,8 @@
 #define ATTRIBUTE_READ_ONLY 2
 
 static const GUID basic_data = { 0xebd0a0a2, 0xb9e5, 0x4433, { 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7 } };
+static const GUID disk_interface = { 0x53f56307, 0xb6bf, 0x11d0, { 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b } };
+static const GUID disk_class = { 0x4d36e967, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 static BOOL show;
 static DWORD returned;
 
@@ -81,6 +86,24 @@ static PARTITION_INFORMATION_EX *find_partition(DRIVE_LAYOUT_INFORMATION_EX *lay
 	return NULL;
 }
 
+/* the partitions after the first four are inside of an extended one */
+static BOOL is_in_extended(DRIVE_LAYOUT_INFORMATION_EX *layout, const PARTITION_INFORMATION_EX *part)
+{
+	DWORD i;
+
+	for (i = 0; i < layout->PartitionCount; i++) {
+		PARTITION_INFORMATION_EX *extended = &layout->PartitionEntry[i];
+
+		if ((extended->Mbr.PartitionType == PARTITION_EXTENDED ||
+		     extended->Mbr.PartitionType == PARTITION_XINT13_EXTENDED) &&
+		    part->StartingOffset.QuadPart > extended->StartingOffset.QuadPart &&
+		    part->StartingOffset.QuadPart + part->PartitionLength.QuadPart <=
+		    extended->StartingOffset.QuadPart + extended->PartitionLength.QuadPart)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 static void check_layout(HANDLE disk, DWORD number, ULONGLONG size)
 {
 	DRIVE_LAYOUT_INFORMATION_EX *layout = get_layout(disk), small;
@@ -112,6 +135,8 @@ static void check_layout(HANDLE disk, DWORD number, ULONGLONG size)
 			printf("  %2lu: %12llu + %12llu %02x%s%s\n", part->PartitionNumber, part->StartingOffset.QuadPart,
 			       part->PartitionLength.QuadPart, part->Mbr.PartitionType, part->Mbr.BootIndicator ? " boot" : "",
 			       part->Mbr.RecognizedPartition ? " recognized" : "");
+		if (part->PartitionStyle == PARTITION_STYLE_MBR && part->PartitionNumber > 4)
+			CHECK(is_in_extended(layout, part), "%lu", part->PartitionNumber);
 		CHECK(part->StartingOffset.QuadPart + part->PartitionLength.QuadPart <= size, "%lu", part->PartitionNumber);
 		for (j = 0; j < i; j++)
 			CHECK(!part->PartitionNumber || part->PartitionNumber != layout->PartitionEntry[j].PartitionNumber,
@@ -340,6 +365,105 @@ static void test_volumes(void)
 	CHECK(volumes > 0);
 }
 
+/* opens the next disk that setupapi knows */
+static HANDLE open_interface(HDEVINFO set, DWORD index, SP_DEVINFO_DATA *device, char *path)
+{
+	union {
+		SP_DEVICE_INTERFACE_DETAIL_DATA_A data;
+		char buffer[MAX_PATH + 64];
+	} detail;
+	SP_DEVICE_INTERFACE_DATA iface = { sizeof(iface) };
+
+	device->cbSize = sizeof(*device);
+	detail.data.cbSize = sizeof(detail.data);
+	if (!SetupDiEnumDeviceInterfaces(set, NULL, &disk_interface, index, &iface))
+		return NULL;
+	CHECK(iface.Flags & SPINT_ACTIVE);
+	CHECK(SetupDiGetDeviceInterfaceDetailA(set, &iface, &detail.data, sizeof(detail), NULL, device));
+	strcpy(path, detail.data.DevicePath);
+	return CreateFileA(path, 0, SHARE, NULL, OPEN_EXISTING, 0, NULL);
+}
+
+/* setupapi has the same disks */
+static void test_setupapi(void)
+{
+	HDEVINFO set = SetupDiGetClassDevsA(&disk_interface, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE), all;
+	DWORD i, j, count = 0, classes = 0, found[64] = { 0 };
+	SP_DEVINFO_DATA device;
+	char path[MAX_PATH], id[256], name[256], ids[512], ids2[256];
+
+	CHECK(set != INVALID_HANDLE_VALUE);
+	all = SetupDiGetClassDevsA(&disk_class, NULL, NULL, DIGCF_PRESENT);
+	CHECK(all != INVALID_HANDLE_VALUE);
+	for (i = 0;; i++) {
+		HANDLE disk = open_interface(set, i, &device, path);
+		char buffer[1024] = "";
+		STORAGE_DEVICE_DESCRIPTOR *desc = (STORAGE_DEVICE_DESCRIPTOR *)buffer;
+		STORAGE_DEVICE_NUMBER devnum = { 0 };
+		ULONG status = 0, problem = 1;
+
+		if (!disk)
+			break;
+		CHECK(disk != INVALID_HANDLE_VALUE, "%s", path);
+		if (disk == INVALID_HANDLE_VALUE)
+			continue;
+		CHECK(ask(disk, IOCTL_STORAGE_GET_DEVICE_NUMBER, &devnum, sizeof(devnum)) && !devnum.PartitionNumber);
+		CHECK(devnum.DeviceNumber < 64 && !found[devnum.DeviceNumber]++, "%lu", devnum.DeviceNumber);
+		CHECK(query(disk, StorageDeviceProperty, desc, sizeof(buffer)));
+		CloseHandle(disk);
+		count++;
+
+		CHECK(IsEqualGUID(&device.ClassGuid, &disk_class));
+		CHECK(SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL));
+		CHECK(!strnicmp(id, desc->BusType == BusTypeUsb ? "USBSTOR\\DISK&" : "SCSI\\DISK&",
+				desc->BusType == BusTypeUsb ? 13 : 10), "%s", id);
+		CHECK(CM_Get_DevNode_Status(&status, &problem, device.DevInst, 0) == CR_SUCCESS);
+		CHECK((status & (DN_STARTED | DN_DRIVER_LOADED)) == (DN_STARTED | DN_DRIVER_LOADED) && !problem, "%lx %lu", status, problem);
+		CHECK(SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_FRIENDLYNAME, NULL, (BYTE *)name, sizeof(name), NULL));
+		CHECK(strstr(name, buffer + desc->ProductIdOffset) != NULL, "%s", name);
+		CHECK(SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_HARDWAREID, NULL, (BYTE *)ids, sizeof(ids), NULL));
+		CHECK(SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_CLASS, NULL, (BYTE *)ids2, sizeof(ids2), NULL));
+		CHECK(!strcmp(ids2, "DiskDrive"), "%s", ids2);
+		if (show)
+			printf("PhysicalDrive%lu: %s '%s' %s\n", devnum.DeviceNumber, id, name, ids);
+		for (j = 0; SetupDiEnumDeviceInfo(all, j, &device); j++) {
+			CHECK(SetupDiGetDeviceInstanceIdA(all, &device, ids, sizeof(ids), NULL));
+			if (!stricmp(ids, id))
+				classes++;
+		}
+	}
+	CHECK(classes == count, "%lu %lu", classes, count);
+	for (i = 0; i < 64; i++) {
+		HANDLE disk = open_name(0, "PhysicalDrive%lu", i);
+
+		CHECK((disk != INVALID_HANDLE_VALUE) == found[i], "%lu", i);
+		if (disk != INVALID_HANDLE_VALUE)
+			CloseHandle(disk);
+	}
+	SetupDiDestroyDeviceInfoList(set);
+	SetupDiDestroyDeviceInfoList(all);
+}
+
+static void print_ids(void)
+{
+	HDEVINFO set = SetupDiGetClassDevsA(&disk_interface, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+	SP_DEVINFO_DATA device;
+	char path[MAX_PATH], id[256];
+	HANDLE disk;
+	DWORD i;
+
+	for (i = 0; (disk = open_interface(set, i, &device, path)); i++) {
+		char buffer[1024] = "";
+		STORAGE_DEVICE_DESCRIPTOR *desc = (STORAGE_DEVICE_DESCRIPTOR *)buffer;
+
+		if (query(disk, StorageDeviceProperty, desc, sizeof(buffer)) &&
+		    SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL))
+			printf("%s %s\n", id, desc->SerialNumberOffset ? buffer + desc->SerialNumberOffset : "no serial number");
+		CloseHandle(disk);
+	}
+	SetupDiDestroyDeviceInfoList(set);
+}
+
 static void find_changes(void)
 {
 	HANDLE disks[64];
@@ -375,13 +499,19 @@ int main(int argc, char **argv)
 			show = TRUE;
 		if (!strcmp(argv[i], "--wait"))
 			wait = 1;
+		if (!strcmp(argv[i], "--ids")) {
+			print_ids();
+			return 0;
+		}
 	}
 	RUN(test_disks);
 	RUN(test_volumes);
+	RUN(test_setupapi);
 	if (wait) {
 		find_changes();
 		RUN(test_disks);
 		RUN(test_volumes);
+		RUN(test_setupapi);
 	}
 	return finish("diskinfo");
 }
