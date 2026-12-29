@@ -11,7 +11,8 @@ else
 	find /lib/modules -name 'lsw.ko*' -delete
 	depmod -a
 fi
-rm -f /usr/bin/lsw /usr/lib/modules-load.d/lsw.conf /usr/share/applications/lsw.desktop
+rm -f /usr/bin/lsw /usr/bin/lsw-session /usr/lib/modules-load.d/lsw.conf \
+	/usr/share/applications/lsw.desktop /usr/lib/systemd/user/lsw-session@.service
 if [ -d "/usr/src/lsw-$version" ]; then
 	rm -r "/usr/src/lsw-$version"
 fi

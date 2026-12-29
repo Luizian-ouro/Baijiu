@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+/*
+ * lsw-session - keep a prefix up
+ *
+ * Without it a prefix lives only as long as a program of it: wineserver goes
+ * away with the last one, and with it services, tray icons, COM servers and the
+ * tasks that the task scheduler would otherwise run.  This program stays, keeps
+ * wineserver and services.exe alive, and talks to the launcher over a socket:
+ * it hears that a program is starting (CLIENT_ADD), that one has ended
+ * (CLIENT_DEL) and can run one (EXEC).
+ *
+ *	lsw-session --prefix DIR [--idle-timeout SECONDS] [--foreground]
+ *
+ * The socket is $XDG_RUNTIME_DIR/lsw/<name>.sock, where <name> is the name of
+ * the directory; struct lsw_session_msg is what travels over it.  Without
+ * --foreground the program goes into the background once it listens.
+ */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "lsw.h"
+
+_Static_assert(sizeof(struct lsw_session_msg) == LSW_SESSION_MAX, "a message is 32 bytes");
+
+#ifndef LSW_ROOT
+#define LSW_ROOT "/opt/lsw"
+#endif
+
+#define MAX_CLIENTS	64
+#define MAX_FRAME	(LSW_SESSION_MAX + 65536)
+#define MAX_ARGS	4096
+#define RESTART_MAX	3
+#define RESTART_MS	1000
+#define KILL_MS		5000
+
+static const char *root;
+static const char *prefix;
+static char *socket_path;
+static char *pid_path;
+static int idle_timeout = 600;
+static int listen_fd = -1;
+static volatile sig_atomic_t stop_signal;
+
+struct client {
+	int fd;
+	int added;
+};
+
+static struct client clients[MAX_CLIENTS];
+static int nr_clients;
+static unsigned int nr_added;	/* clients that said LSW_SESSION_CLIENT_ADD */
+static uint64_t last_add;	/* ms, of the last one, or of the last program seen */
+static pid_t services_pid;
+static int services_restarts;
+static uint64_t restart_at;	/* ms, when services.exe is started again */
+static char *env_prefix;	/* "WINEPREFIX=<prefix>", to find programs in /proc */
+
+static uint64_t now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000ull + ts.tv_nsec / 1000000;
+}
+
+static char *aprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+static char *aprintf(const char *fmt, ...)
+{
+	va_list ap;
+	char *s;
+
+	va_start(ap, fmt);
+	if (vasprintf(&s, fmt, ap) < 0) {
+		fputs("lsw-session: out of memory\n", stderr);
+		exit(3);
+	}
+	va_end(ap);
+	return s;
+}
+
+static void __attribute__((noreturn, format(printf, 2, 3))) fail(int status, const char *fmt, ...)
+{
+	va_list ap;
+
+	fputs("lsw-session: ", stderr);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+	exit(status);
+}
+
+static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+static void note(const char *fmt, ...)
+{
+	va_list ap;
+
+	fputs("lsw-session: ", stderr);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+}
+
+/* ---- the environment of the prefix --------------------------------- */
+
+static void setup_environment(void)
+{
+	const char *path = getenv("PATH");
+
+	setenv("WINEPREFIX", prefix, 1);
+	setenv("WINELOADER", aprintf("%s/bin/wine", root), 1);
+	setenv("WINESERVER", aprintf("%s/bin/wineserver", root), 1);
+	setenv("PATH", aprintf("%s/bin:%s", root,
+			       path && *path ? path : "/usr/local/bin:/usr/bin:/bin"), 1);
+	/* quiet unless asked otherwise, as the launcher does */
+	setenv("WINEDEBUG", "-all", 0);
+	env_prefix = aprintf("WINEPREFIX=%s", prefix);
+}
+
+static void make_dirs(const char *path, mode_t mode)
+{
+	char *copy = aprintf("%s", path), *p;
+
+	for (p = copy + 1; *p; p++) {
+		if (*p != '/')
+			continue;
+		*p = 0;
+		mkdir(copy, mode);
+		*p = '/';
+	}
+	if (mkdir(copy, mode) && errno != EEXIST)
+		fail(3, "cannot create %s: %s", copy, strerror(errno));
+	free(copy);
+}
+
+static void make_paths(void)
+{
+	const char *name = strrchr(prefix, '/');
+	char *dir = lsw_session_dir();
+	unsigned int i;
+
+	name = name ? name + 1 : prefix;
+	if (!*name || strlen(name) > 63)
+		fail(1, "%s: the name of a prefix is 1 to 63 characters", prefix);
+	for (i = 0; name[i]; i++)
+		if (!((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= 'A' && name[i] <= 'Z') ||
+		      (name[i] >= '0' && name[i] <= '9') || (i && strchr("._-", name[i]))))
+			fail(1, "%s: a prefix name has letters, digits, '.' and '-'", prefix);
+	if (!dir)
+		fail(3, "out of memory");
+	make_dirs(dir, 0700);
+	free(dir);
+	socket_path = lsw_session_socket(prefix);
+	pid_path = lsw_session_pidfile(prefix);
+	if (!socket_path || !pid_path)
+		fail(3, "out of memory");
+}
+
+/* ---- children ------------------------------------------------------ */
+
+static pid_t spawn(char *const argv[])
+{
+	pid_t pid = fork();
+
+	if (pid < 0)
+		return -1;
+	if (!pid) {
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	return pid;
+}
+
+/* Wait for @pid, and kill it if it takes longer than @timeout_ms. */
+static int wait_for(pid_t pid, int timeout_ms, const char *what)
+{
+	uint64_t end = now_ms() + timeout_ms;
+	int status = 0;
+
+	for (;;) {
+		pid_t ret = waitpid(pid, &status, WNOHANG);
+
+		if (ret == pid)
+			return status;
+		if (ret < 0 && errno != EINTR)
+			return -1;
+		if (now_ms() >= end) {
+			kill(pid, SIGKILL);
+			waitpid(pid, &status, 0);
+			fail(3, "%s did not finish in %d ms", what, timeout_ms);
+		}
+		usleep(10 * 1000);
+	}
+}
+
+/* A program that comes with the prefix, such as wineboot; 3 if it fails. */
+static void run(int timeout_ms, const char *what, char *const argv[])
+{
+	pid_t pid = spawn(argv);
+	int status;
+
+	if (pid < 0)
+		fail(3, "cannot run %s: %s", argv[0], strerror(errno));
+	status = wait_for(pid, timeout_ms, what);
+	if (status == -1)
+		fail(3, "cannot wait for %s: %s", what, strerror(errno));
+	if (!WIFEXITED(status) || WEXITSTATUS(status))
+		fail(3, "%s failed: %s", what,
+		     WIFSIGNALED(status) ? strsignal(WTERMSIG(status)) : "exit status");
+}
+
+static void prepare_prefix(void)
+{
+	char *drive_c = aprintf("%s/drive_c", prefix);
+
+	if (!access(drive_c, F_OK))
+		return;
+	note("%s is new, creating it", prefix);
+	{
+		char *argv[] = { aprintf("%s/bin/wineboot", root), "-u", NULL };
+
+		run(600 * 1000, "wineboot -u", argv);
+	}
+	if (access(drive_c, F_OK))
+		fail(3, "wineboot -u did not create %s", drive_c);
+}
+
+static void start_wineserver(void)
+{
+	char *argv[] = { aprintf("%s/bin/wineserver", root), "-p", NULL };
+	pid_t pid = spawn(argv);
+	int status;
+
+	if (pid < 0)
+		fail(3, "cannot run wineserver: %s", strerror(errno));
+	/* it goes into the background itself when it has made its socket */
+	status = wait_for(pid, 60 * 1000, "wineserver -p");
+	if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status))
+		note("wineserver -p exited with %d; is there a server already?", WEXITSTATUS(status));
+}
+
+static pid_t start_services(void)
+{
+	char *argv[] = { aprintf("%s/bin/wine", root), "C:\\windows\\system32\\services.exe", NULL };
+	pid_t pid = spawn(argv);
+
+	if (pid < 0)
+		note("cannot run services.exe: %s", strerror(errno));
+	return pid;
+}
+
+static void stop_services(void)
+{
+	uint64_t end;
+
+	if (!services_pid)
+		return;
+	kill(services_pid, SIGTERM);
+	for (end = now_ms() + KILL_MS; now_ms() < end; ) {
+		if (waitpid(services_pid, NULL, WNOHANG) == services_pid) {
+			services_pid = 0;
+			return;
+		}
+		usleep(10 * 1000);
+	}
+	kill(services_pid, SIGKILL);
+	waitpid(services_pid, NULL, 0);
+	services_pid = 0;
+}
+
+static void stop_wineserver(void)
+{
+	char *argv[] = { aprintf("%s/bin/wineserver", root), "-k", NULL };
+	pid_t pid = spawn(argv);
+
+	if (pid < 0)
+		return;
+	wait_for(pid, KILL_MS, "wineserver -k");
+}
+
+static void reap(void)
+{
+	int status;
+	pid_t pid;
+
+	while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+		if (pid != services_pid)
+			continue;
+		services_pid = 0;
+		if (services_restarts >= RESTART_MAX) {
+			note("services.exe has stopped %d times, not starting it again",
+			     services_restarts);
+			continue;
+		}
+		services_restarts++;
+		restart_at = now_ms() + RESTART_MS;
+		note("services.exe stopped, starting it again in %d ms", RESTART_MS);
+	}
+}
+
+/* ---- clients ------------------------------------------------------- */
+
+static void drop_client(struct client *c)
+{
+	int i;
+
+	if (c->added && nr_added)
+		nr_added--;
+	if (c->fd >= 0)
+		close(c->fd);
+	for (i = 0; i < nr_clients; i++)
+		if (&clients[i] == c) {
+			memmove(clients + i, clients + i + 1, (nr_clients - i - 1) * sizeof(*clients));
+			nr_clients--;
+			memset(clients + nr_clients, 0, sizeof(*clients));
+			break;
+		}
+}
+
+static void reply(struct client *c, const struct lsw_session_msg *msg, uint64_t value)
+{
+	struct lsw_session_msg out = *msg;
+
+	out.value = value;
+	send(c->fd, &out, sizeof(out), MSG_NOSIGNAL);
+}
+
+static void finish(int status) __attribute__((noreturn));
+
+static void finish(int status)
+{
+	int i;
+
+	/* in the reverse order of the start: services, then the server */
+	stop_services();
+	stop_wineserver();
+	for (i = 0; i < nr_clients; i++)
+		close(clients[i].fd);
+	if (listen_fd >= 0)
+		close(listen_fd);
+	if (socket_path)
+		unlink(socket_path);
+	if (pid_path)
+		unlink(pid_path);
+	exit(status);
+}
+
+static void on_signal(int sig)
+{
+	stop_signal = sig;
+}
+
+/* ---- EXEC ---------------------------------------------------------- */
+
+static void exec_client(struct client *c, const struct lsw_session_msg *msg, char *payload,
+			size_t size, int *fds, int nfds, int *nfds_out)
+{
+	uint64_t argc64 = msg->arg[0], len64 = msg->arg[1];
+	unsigned int argc, i;
+	size_t pos = 0;
+	char **argv;
+	pid_t pid;
+	int status = 0;
+
+	if (!(msg->flags & LSW_SESSION_FDS) || nfds != 3 || !argc64 || argc64 > MAX_ARGS ||
+	    len64 > size)
+		goto malformed;
+	argc = argc64;
+	*nfds_out = nfds;
+	argv = calloc(argc + 1, sizeof(*argv));
+	if (!argv)
+		fail(3, "out of memory");
+	for (i = 0; i < argc; i++) {
+		size_t left = size - pos;
+
+		if (!left || !memchr(payload + pos, 0, left)) {
+			free(argv);
+			goto malformed;
+		}
+		argv[i] = payload + pos;
+		pos += strlen(payload + pos) + 1;
+	}
+	if (pos != size) {
+		free(argv);
+		goto malformed;
+	}
+	pid = fork();
+	if (pid < 0) {
+		free(argv);
+		reply(c, msg, (uint64_t)-1);
+		return;
+	}
+	if (!pid) {
+		dup2(fds[0], 0);
+		dup2(fds[1], 1);
+		dup2(fds[2], 2);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	/* the same ends in this process would keep the program from seeing the end of them */
+	for (i = 0; i < (unsigned int)nfds; i++) {
+		close(fds[i]);
+		fds[i] = -1;
+	}
+	*nfds_out = 0;
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+	reply(c, msg, status);
+	free(argv);
+	return;
+
+malformed:
+	drop_client(c);
+}
+
+/* ---- the loop ------------------------------------------------------ */
+
+/*
+ * Whether any program of the prefix is running.  A client that says CLIENT_ADD
+ * connects, says so and is gone at once -- the launcher leaves nothing open in
+ * the program -- so the count of clients says nothing about that; the time of
+ * the last one is all that is left.  So look for a process that has WINEPREFIX
+ * set to ours and is not one of ours, which services.exe and its children are.
+ */
+static int is_ours(pid_t pid)
+{
+	char buf[4096];
+
+	for (int depth = 0; depth < 16; depth++) {
+		pid_t ppid = 0;
+		char *path, *end;
+		ssize_t size;
+		int fd;
+
+		path = aprintf("/proc/%u/stat", (unsigned)pid);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		free(path);
+		if (fd < 0)
+			return 0;
+		size = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (size <= 0)
+			return 0;
+		buf[size] = 0;
+		/* the format is "pid (name) state ppid ...", and a name can have ')' */
+		end = strrchr(buf, ')');
+		if (!end || sscanf(end + 1, " %*c %d", &ppid) != 1)
+			return 0;
+		if (ppid == getpid())
+			return 1;
+		if (ppid <= 1)
+			return 0;
+		pid = ppid;
+	}
+	return 0;
+}
+
+static int prefix_in_use(void)
+{
+	DIR *dir;
+	struct dirent *entry;
+	int busy = 0;
+
+	dir = opendir("/proc");
+	if (!dir)
+		return 0;
+	while (!busy && (entry = readdir(dir))) {
+		pid_t pid;
+		char *path, *buf;
+		struct stat st;
+		int fd;
+
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			continue;
+		pid = atoi(entry->d_name);
+		if (pid == getpid())
+			continue;
+		path = aprintf("/proc/%u/environ", pid);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		free(path);
+		if (fd < 0)
+			continue;
+		if (fstat(fd, &st) || (size_t)st.st_size > 1 << 20) {
+			close(fd);
+			continue;
+		}
+		buf = malloc(st.st_size + 1);
+		if (buf) {
+			ssize_t size = read(fd, buf, st.st_size);
+
+			if (size > 0 &&
+			    memmem(buf, size, env_prefix, strlen(env_prefix) + 1) && !is_ours(pid))
+				busy = 1;
+		}
+		free(buf);
+		close(fd);
+	}
+	closedir(dir);
+	return busy;
+}
+
+static int idle_expired(void)
+{
+	if (!idle_timeout || nr_clients || nr_added)
+		return 0;
+	if (now_ms() - last_add < (uint64_t)idle_timeout * 1000)
+		return 0;
+	if (prefix_in_use()) {
+		last_add = now_ms();
+		return 0;
+	}
+	return 1;
+}
+
+static void accept_client(void)
+{
+	struct client *c;
+	int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+
+	if (fd < 0)
+		return;
+	if (nr_clients == MAX_CLIENTS) {
+		close(fd);
+		return;
+	}
+	c = &clients[nr_clients++];
+	c->fd = fd;
+	c->added = 0;
+}
+
+static ssize_t read_frame(int fd, void *frame, size_t size, int *fds, int *nfds)
+{
+	struct iovec iov = { frame, size };
+	char control[CMSG_SPACE(3 * sizeof(int))];
+	struct msghdr hdr = {
+		.msg_iov = &iov, .msg_iovlen = 1,
+		.msg_control = control, .msg_controllen = sizeof(control),
+	};
+	struct cmsghdr *cm;
+	ssize_t ret;
+
+	*nfds = 0;
+	ret = recvmsg(fd, &hdr, MSG_CMSG_CLOEXEC);
+	if (ret < 0)
+		return errno == EINTR ? 0 : -1;
+	if (!ret)
+		return -1;
+	for (cm = CMSG_FIRSTHDR(&hdr); cm; cm = CMSG_NXTHDR(&hdr, cm)) {
+		int *rights, n, i;
+
+		if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS)
+			continue;
+		n = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+		rights = (int *)CMSG_DATA(cm);
+		for (i = 0; i < n; i++)
+			if (*nfds < 3)
+				fds[(*nfds)++] = rights[i];
+			else
+				close(rights[i]);
+	}
+	if (hdr.msg_flags & MSG_TRUNC)
+		return -1;
+	return ret;
+}
+
+static void handle_client(struct client *c)
+{
+	static uint8_t frame[MAX_FRAME];
+	struct lsw_session_msg *msg = (struct lsw_session_msg *)frame;
+	int fds[3], nfds = 0, i;
+	ssize_t size;
+
+	size = read_frame(c->fd, frame, sizeof(frame), fds, &nfds);
+	if (size < 0) {
+		for (i = 0; i < nfds; i++)
+			close(fds[i]);
+		drop_client(c);
+		return;
+	}
+	if (size == 0)
+		return;		/* EINTR */
+	if (size < (ssize_t)sizeof(*msg)) {
+		for (i = 0; i < nfds; i++)
+			close(fds[i]);
+		drop_client(c);
+		return;
+	}
+
+	switch (msg->op) {
+	case LSW_SESSION_PING:
+		reply(c, msg, nr_added);
+		break;
+	case LSW_SESSION_CLIENT_ADD:
+		if (!c->added) {
+			c->added = 1;
+			nr_added++;
+			last_add = now_ms();
+		}
+		reply(c, msg, nr_added);
+		break;
+	case LSW_SESSION_CLIENT_DEL:
+		if (c->added) {
+			c->added = 0;
+			nr_added--;
+		}
+		reply(c, msg, nr_added);
+		break;
+	case LSW_SESSION_STOP:
+		for (i = 0; i < nfds; i++)
+			close(fds[i]);
+		reply(c, msg, 0);
+		finish(0);
+	case LSW_SESSION_EXEC:
+		exec_client(c, msg, (char *)frame + sizeof(*msg), size - sizeof(*msg), fds, nfds,
+			    &nfds);
+		break;
+	default:
+		/* what this version does not know, it answers without doing anything */
+		reply(c, msg, 0);
+		break;
+	}
+	for (i = 0; i < nfds; i++)
+		close(fds[i]);
+}
+
+static void open_socket(void)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int fd, old;
+
+	if (strlen(socket_path) >= sizeof(addr.sun_path))
+		fail(1, "%s is too long for a socket", socket_path);
+	strcpy(addr.sun_path, socket_path);
+	if (!access(socket_path, F_OK)) {
+		old = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+		if (old >= 0 && !connect(old, (struct sockaddr *)&addr, sizeof(addr))) {
+			close(old);
+			fail(2, "there is a session for %s already", prefix);
+		}
+		if (old >= 0)
+			close(old);
+		/* a session that died without cleaning up leaves its file */
+		unlink(socket_path);
+	}
+	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		fail(3, "cannot make a socket: %s", strerror(errno));
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)))
+		fail(3, "cannot bind %s: %s", socket_path, strerror(errno));
+	if (listen(fd, 16))
+		fail(3, "cannot listen on %s: %s", socket_path, strerror(errno));
+	if (chmod(socket_path, 0600))
+		fail(3, "cannot restrict %s: %s", socket_path, strerror(errno));
+	listen_fd = fd;
+}
+
+static void write_pid_file(void)
+{
+	char buf[32];
+	int fd, size;
+
+	fd = open(pid_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0)
+		fail(3, "cannot write %s: %s", pid_path, strerror(errno));
+	size = snprintf(buf, sizeof(buf), "%u\n", getpid());
+	if (write(fd, buf, size) != size)
+		fail(3, "cannot write %s: %s", pid_path, strerror(errno));
+	close(fd);
+}
+
+/* Leave @ready open in the child, so that the parent knows when it listens. */
+static void daemonize(int ready_fd)
+{
+	pid_t pid = fork();
+
+	if (pid < 0)
+		fail(3, "cannot fork: %s", strerror(errno));
+	if (!pid) {
+		int null;
+
+		setsid();
+		null = open("/dev/null", O_RDWR | O_CLOEXEC);
+		if (null >= 0) {
+			dup2(null, 0);
+			dup2(null, 1);
+			if (null > 2)
+				close(null);
+		}
+		return;
+	}
+	/* the parent waits for the child to listen, and leaves with its status */
+	close(listen_fd);
+	{
+		char status;
+
+		if (read(ready_fd, &status, 1) == 1)
+			exit(0);
+		waitpid(pid, NULL, 0);
+		exit(3);
+	}
+}
+
+static int handle_ready(int fd)
+{
+	char status = 'k';
+
+	return write(fd, &status, 1) == 1 ? 0 : -1;
+}
+
+static void usage(FILE *out)
+{
+	fprintf(out,
+		"usage: lsw-session --prefix DIR [--idle-timeout SECONDS] [--foreground]\n"
+		"\n"
+		"  --prefix DIR         the prefix to keep up\n"
+		"  --idle-timeout N     end after N seconds in which nothing used it,\n"
+		"                       0 never (default 600)\n"
+		"  --foreground         do not go into the background\n");
+}
+
+int main(int argc, char **argv)
+{
+	const char *given = NULL;
+	int foreground = 0, i, ready[2] = { -1, -1 }, timeout, polled;
+	struct pollfd fds[1 + MAX_CLIENTS];
+
+	root = getenv("LSW_ROOT");
+	if (!root || !*root)
+		root = LSW_ROOT;
+
+	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--prefix") && i + 1 < argc) {
+			given = argv[++i];
+		} else if (!strcmp(argv[i], "--idle-timeout") && i + 1 < argc) {
+			char *end;
+
+			idle_timeout = strtol(argv[++i], &end, 10);
+			if (*end || idle_timeout < 0)
+				fail(1, "%s is not a number of seconds", argv[i]);
+		} else if (!strcmp(argv[i], "--foreground")) {
+			foreground = 1;
+		} else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+			usage(stdout);
+			return 0;
+		} else {
+			usage(stderr);
+			return 1;
+		}
+	}
+	if (!given) {
+		usage(stderr);
+		return 1;
+	}
+	prefix = realpath(given, NULL);
+	if (!prefix)
+		fail(2, "%s: %s", given, strerror(errno));
+	if (access(prefix, W_OK))
+		fail(2, "%s: %s", prefix, strerror(errno));
+
+	umask(077);
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGTERM, on_signal);
+	signal(SIGINT, on_signal);
+	setup_environment();
+	make_paths();
+	prepare_prefix();
+	open_socket();
+
+	if (!foreground) {
+		if (pipe2(ready, O_CLOEXEC))
+			fail(3, "cannot make a pipe: %s", strerror(errno));
+		daemonize(ready[0]);
+		close(ready[0]);
+	}
+	write_pid_file();
+	if (ready[1] >= 0) {
+		handle_ready(ready[1]);
+		close(ready[1]);
+	}
+
+	note("keeping %s up; socket %s", prefix, socket_path);
+	start_wineserver();
+	services_pid = start_services();
+	last_add = now_ms();
+
+	for (;;) {
+		uint64_t now;
+		int nr;
+
+		if (stop_signal)
+			finish(0);
+		reap();
+		if (!services_pid && restart_at && now_ms() >= restart_at) {
+			restart_at = 0;
+			services_pid = start_services();
+		}
+		if (idle_expired())
+			finish(0);
+
+		/* what is needed soonest: a client, the restart, or the idle end */
+		now = now_ms();
+		timeout = 1000;
+		if (restart_at && restart_at > now && restart_at - now < (uint64_t)timeout)
+			timeout = restart_at - now;
+		if (idle_timeout && !nr_clients && !nr_added) {
+			uint64_t end = last_add + (uint64_t)idle_timeout * 1000;
+
+			if (end <= now)
+				timeout = 0;
+			else if (end - now < (uint64_t)timeout)
+				timeout = end - now;
+		}
+
+		fds[0].fd = listen_fd;
+		fds[0].events = POLLIN;
+		fds[0].revents = 0;
+		for (nr = 0; nr < nr_clients; nr++) {
+			fds[nr + 1].fd = clients[nr].fd;
+			fds[nr + 1].events = POLLIN;
+			fds[nr + 1].revents = 0;
+		}
+		if (poll(fds, nr_clients + 1, timeout) < 0) {
+			if (errno == EINTR)
+				continue;
+			fail(3, "cannot poll: %s", strerror(errno));
+		}
+		polled = nr_clients;
+		if (fds[0].revents & POLLIN)
+			accept_client();
+		/* from the end, since a client that leaves moves the others */
+		for (nr = polled - 1; nr >= 0; nr--) {
+			if (!fds[nr + 1].revents)
+				continue;
+			if (fds[nr + 1].revents & (POLLIN | POLLHUP | POLLERR))
+				handle_client(&clients[nr]);
+		}
+	}
+}

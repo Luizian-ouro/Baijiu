@@ -24,6 +24,8 @@ check "install-module.sh" "$top/scripts/install-module.sh"
 command -v dkms >/dev/null && check "built by DKMS" sh -c 'dkms status lsw | grep installed'
 check "loaded" grep -q '^lsw ' /proc/modules
 check "loads at boot" grep -qx lsw /usr/lib/modules-load.d/lsw.conf
+check "session unit" test -f /usr/lib/systemd/user/lsw-session@.service
+check "session command" test -x /usr/bin/lsw-session
 # devtmpfs applies the mode that the module asks for
 check "device for everybody" sh -c '[ "$(stat -c %a /dev/lsw)" = 666 ]'
 lsw status

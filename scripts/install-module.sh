@@ -14,6 +14,8 @@ sed "s/@VERSION@/$version/" "$top/packaging/dkms.conf.in" > "$src/dkms.conf"
 
 make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="$PREFIX" LSW_VERSION="$version"
 install -D -m 755 "$OBJ/tools/lsw" "$bindir/lsw"
+install -D -m 755 "$OBJ/tools/lsw-session" "$bindir/lsw-session"
+install -D -m 644 "$top/packaging/lsw-session@.service" "$DESTDIR/usr/lib/systemd/user/lsw-session@.service"
 install -D -m 644 "$top/packaging/modules-load.conf" "$DESTDIR/usr/lib/modules-load.d/lsw.conf"
 install -D -m 644 "$top/packaging/lsw.desktop" "$DESTDIR/usr/share/applications/lsw.desktop"
 

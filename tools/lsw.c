@@ -24,7 +24,10 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -174,6 +177,44 @@ static void setup_environment(void)
 	set_overrides();
 }
 
+/*
+ * Tell the session of the prefix that a program is starting.  The session keeps
+ * services and scheduled tasks alive and ends when nothing uses the prefix for a
+ * while; it must not hold anything open in the program, so the socket is closed
+ * right away.  Anything that goes wrong only means that there is no session.
+ */
+static void session_client_add(void)
+{
+	struct lsw_session_msg msg = { .op = LSW_SESSION_CLIENT_ADD };
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	struct timeval timeout = { .tv_sec = 2 };
+	char *path;
+	int fd;
+
+	if (getenv("LSW_SESSION"))	/* LSW_SESSION=0, or anything else: not wanted */
+		return;
+	path = lsw_session_socket(prefix_path());
+	if (!path || access(path, F_OK) || strlen(path) >= sizeof(addr.sun_path)) {
+		free(path);
+		return;
+	}
+	strcpy(addr.sun_path, path);
+	free(path);
+	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return;
+	if (!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
+	    !connect(fd, (struct sockaddr *)&addr, sizeof(addr)) &&
+	    send(fd, &msg, sizeof(msg), MSG_NOSIGNAL) == sizeof(msg) &&
+	    recv(fd, &msg, sizeof(msg), 0) == sizeof(msg)) {
+		close(fd);
+		setenv("LSW_SESSION_ADDED", "1", 1);
+		return;
+	}
+	close(fd);
+	fputs("lsw: no session, running standalone\n", stderr);
+}
+
 static void __attribute__((noreturn)) exec_wine(char **args)
 {
 	char *wine = format("%s/bin/wine", root);
@@ -188,6 +229,7 @@ static void __attribute__((noreturn)) exec_wine(char **args)
 	argv[0] = wine;
 	memcpy(argv + 1, args, n * sizeof(*argv));
 	setup_environment();
+	session_client_add();
 	execv(wine, argv);
 	die("cannot run %s: %s", wine, strerror(errno));
 }
@@ -358,7 +400,8 @@ static void usage(FILE *out)
 		"  LSW_PREFIX       directory with the Windows environment\n"
 		"                   (default ~/.local/share/lsw/prefix)\n"
 		"  LSW_DISABLE=1    do not use the kernel module\n"
-		"  LSW_WINED3D=1    Direct3D through OpenGL (wined3d) instead of Vulkan\n");
+		"  LSW_WINED3D=1    Direct3D through OpenGL (wined3d) instead of Vulkan\n"
+		"  LSW_SESSION=0    do not join the session of the prefix\n");
 }
 
 /* packages of applications, which are opened with their installer */
