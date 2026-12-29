@@ -34,6 +34,12 @@ if [ -n "$NET_GROUP" ]; then
 	setcap cap_net_admin,cap_net_raw,cap_bpf+ep "$root/bin/lsw-net"
 fi
 
+# the command that runs a Linux program from a Windows shell
+for arch in 32 64; do
+	[ -f "$OBJ/win/unix$arch.exe" ] || continue
+	install -D -m 644 "$OBJ/win/unix$arch.exe" "$root/share/lsw/unix$arch.exe"
+done
+
 # only DLLs with this mark are looked up outside the prefix
 builtin() {
 	"$OBJ/wine/tools/winebuild/winebuild" --builtin "$1"

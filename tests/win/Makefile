@@ -412,6 +412,13 @@ $(O)/$(1)$(2).exe: $(1).c wintest.h | $(O)
 endef
 $(foreach p,$(filter-out win7 $(CPLUSPLUS),$(CONSOLE)),$(foreach a,32 64,$(eval $(call console,$(p),$(a)))))
 
+# unix.exe: run a Linux program from a Windows shell, the other direction of lsw
+$(O)/unix32.exe: ../../tools/unix.c | $(O)
+	$(CC32) $(CFLAGS) -municode -s -o $@ $<
+$(O)/unix64.exe: ../../tools/unix.c | $(O)
+	$(CC64) $(CFLAGS) -municode -s -o $@ $<
+TARGETS += $(O)/unix32.exe $(O)/unix64.exe
+
 define cplusplus
 $(O)/$(1)$(2).exe: $(1).cpp wintest.h | $(O)
 	$$(CXX$(2)) $$(CFLAGS) -static-libstdc++ -fno-exceptions -fno-rtti -s -o $$@ $$< $$($(1)_LIBS) $$(LIBS)

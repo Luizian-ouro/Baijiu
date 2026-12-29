@@ -96,8 +96,15 @@ lsw config list                         get and set: lsw config set net.allow_l2
 lsw doctor                              what works and what does not
 ```
 
-`LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is. These
-variables turn things off when looking for the cause of a problem:
+`LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
+
+The two sides see each other's programs: a Windows command prompt has `unix`, which runs a Linux
+program and gives back its exit status (`unix -p` turns `Z:\path` into `/path`), and Windows
+programs find the directories of Linux at the end of their `PATH`, as the `Z:` drive, unless
+`lsw config set interop.append_linux_path false` says otherwise. `LSWENV=name,other/p` passes
+variables of Linux on to Windows programs; with `/p` the value becomes a `Z:` path.
+
+These variables turn things off when looking for the cause of a problem:
 
 | | |
 |---|---|

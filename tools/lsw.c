@@ -53,6 +53,8 @@ static const char *root;
 
 static const char *prefix_path(void);
 static void set_wine_env(const char *prefix);
+static void install_unix_exe(const char *prefix);
+static char *try_dos_path(const char *path);
 
 static void __attribute__((noreturn, format(printf, 1, 2))) die(const char *fmt, ...)
 {
@@ -411,6 +413,12 @@ static const char *config_prefix_value(const char *section, const char *key, con
 	return config_user_value(section, key, fallback);
 }
 
+static int config_bool(const char *value)
+{
+	return !strcasecmp(value, "1") || !strcasecmp(value, "true") ||
+	       !strcasecmp(value, "yes") || !strcasecmp(value, "on");
+}
+
 /* "section.key" */
 static const char *config_default(const char *section, const char *key)
 {
@@ -591,6 +599,106 @@ static void set_overrides(void)
 		      user ? user : ""), 1);
 }
 
+/*
+ * Where Windows programs look for programs: the ones of the prefix first, and
+ * then, unless interop.append_linux_path is false, the directories of Linux as
+ * the Z: drive, in the order that Linux has them.  WINEPATH is what Wine puts
+ * in front of the Windows PATH.
+ */
+static void setup_winepath(void)
+{
+	const char *path = getenv("PATH"), *old = getenv("WINEPATH"), *p, *end;
+	char **seen = NULL;
+	size_t count = 0;
+	char *value = format("C:\\windows\\system32;C:\\windows;"
+			     "C:\\windows\\system32\\WindowsPowerShell\\v1.0");
+
+	if (old && *old)
+		value = format("%s;%s", value, old);
+	if (!config_bool(config_prefix_value("interop", "append_linux_path", "true")) || !path) {
+		setenv("WINEPATH", value, 1);
+		return;
+	}
+	for (p = path; *p; p = *end ? end + 1 : end) {
+		char *dos;
+		size_t i;
+		int known = 0;
+
+		end = strchr(p, ':');
+		if (!end)
+			end = p + strlen(p);
+		if (end == p)
+			continue;	/* an empty part means this directory, which has its own name */
+		{
+			char *entry = format("%.*s", (int)(end - p), p);
+
+			if (access(entry, F_OK)) {
+				free(entry);
+				continue;
+			}
+			dos = try_dos_path(entry);
+			free(entry);
+		}
+		if (!dos)
+			continue;
+		for (i = 0; i < count; i++)
+			if (!strcasecmp(seen[i], dos))
+				known = 1;
+		if (known) {
+			free(dos);
+			continue;
+		}
+		seen = realloc(seen, (count + 1) * sizeof(*seen));
+		if (!seen)
+			die("out of memory");
+		seen[count++] = dos;
+		value = format("%s;%s", value, dos);
+	}
+	free(seen);
+	setenv("WINEPATH", value, 1);
+}
+
+/*
+ * LSWENV names variables of Linux that Windows programs are to see: "name" as
+ * it is, and "name/p" as the Z: path that it stands for.  Whatever is not set
+ * in Linux is left alone.
+ */
+static void setup_lswenv(void)
+{
+	const char *list = getenv("LSWENV"), *p, *end;
+
+	if (!list || !*list)
+		return;
+	for (p = list; *p; p = *end ? end + 1 : end) {
+		char *name, *value, *dos;
+		size_t len;
+		int mapped;
+
+		end = strchr(p, ',');
+		if (!end)
+			end = p + strlen(p);
+		name = format("%.*s", (int)(end - p), p);
+		len = strlen(name);
+		mapped = len > 2 && !strcmp(name + len - 2, "/p");
+		if (mapped)
+			name[len - 2] = 0;
+		value = getenv(name);
+		if (!value || !*value) {
+			free(name);
+			continue;
+		}
+		if (!mapped) {
+			setenv(name, value, 1);
+			free(name);
+			continue;
+		}
+		dos = try_dos_path(value);
+		if (dos)
+			setenv(name, dos, 1);
+		free(name);
+	}
+}
+
 static void setup_environment(void)
 {
 	const char *prefix = prefix_path();
@@ -610,6 +718,17 @@ static void setup_environment(void)
 	setenv("VKD3D_DEBUG", "none", 0);
 	setenv("VKD3D_SHADER_DEBUG", "none", 0);
 	set_overrides();
+	setup_winepath();
+	setup_lswenv();
+	/*
+	 * The program starts in the directory of the shell, because Wine takes
+	 * the current directory of Linux and makes it the Z: path of it; a
+	 * program that names its own files by a relative path finds them there.
+	 * If the directory has gone, there is nothing to map and Z:\ is used.
+	 */
+	if (!try_dos_path("."))
+		chdir("/");
+	install_unix_exe(prefix);
 }
 
 /*
@@ -695,17 +814,27 @@ static int read_pe(const char *path, struct pe *pe)
 	return ok;
 }
 
-/* The Windows name of a file, by way of the Z: drive. */
-static char *dos_path(const char *path)
+/* The Windows name of a file, by way of the Z: drive, or NULL. */
+static char *try_dos_path(const char *path)
 {
 	char real[PATH_MAX], *dos, *p;
 
 	if (!realpath(path, real))
-		die("%s: %s", path, strerror(errno));
+		return NULL;
 	dos = format("Z:%s", real);
 	for (p = dos; *p; p++)
 		if (*p == '/')
 			*p = '\\';
+	return dos;
+}
+
+/* The Windows name of a file, by way of the Z: drive. */
+static char *dos_path(const char *path)
+{
+	char *dos = try_dos_path(path);
+
+	if (!dos)
+		die("%s: %s", path, strerror(errno));
 	return dos;
 }
 
@@ -986,6 +1115,70 @@ static const char *windows_version(const char *number)
 	if (!strcmp(number, "11"))
 		return "win11";
 	return NULL;
+}
+
+static int copy_file(const char *from, const char *to)
+{
+	char buffer[16384];
+	ssize_t size;
+	int in, out;
+
+	in = open(from, O_RDONLY | O_CLOEXEC);
+	if (in < 0)
+		return -1;
+	out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (out < 0) {
+		close(in);
+		return -1;
+	}
+	while ((size = read(in, buffer, sizeof(buffer))) > 0)
+		if (write(out, buffer, size) != size) {
+			close(in);
+			close(out);
+			return -1;
+		}
+	close(in);
+	close(out);
+	return size < 0 ? -1 : 0;
+}
+
+/*
+ * Every prefix gets unix.exe, which runs a Linux program from a Windows shell:
+ * the 64-bit one in system32, and the 32-bit one in syswow64 where the prefix
+ * has that.  A prefix without the directory, which wineboot has not made yet,
+ * gets it when it is made.
+ */
+static void install_unix_exe(const char *prefix)
+{
+	static const struct {
+		const char *source, *target;
+	} files[] = {
+		{ "share/lsw/unix64.exe", "drive_c/windows/system32/unix.exe" },
+		{ "share/lsw/unix32.exe", "drive_c/windows/syswow64/unix.exe" },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(files) / sizeof(*files); i++) {
+		char *from = format("%s/%s", root, files[i].source);
+		char *to = format("%s/%s", prefix, files[i].target);
+		char *dir = format("%s", to), *slash = strrchr(dir, '/');
+		struct stat st;
+
+		if (slash) {
+			*slash = 0;
+			if (stat(dir, &st)) {	/* not there: not this kind of prefix */
+				free(from);
+				free(to);
+				free(dir);
+				continue;
+			}
+		}
+		if (!access(from, R_OK) && access(to, F_OK))
+			copy_file(from, to);
+		free(from);
+		free(to);
+		free(dir);
+	}
 }
 
 /* ---- the session of a prefix --------------------------------------- */
