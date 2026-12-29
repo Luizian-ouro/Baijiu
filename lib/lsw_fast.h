@@ -152,6 +152,22 @@ static inline enum lsw_fast lsw_fast_acquire(lsw_slot_t *slot, uint32_t type, in
 }
 
 /*
+ * Convert a time as NT has it, in units of 100 ns: relative if it is not
+ * positive, else since 1601, and never if it is the highest possible one.
+ */
+static inline void lsw_timer_due(struct lsw_timer_args *args, int64_t time)
+{
+	const int64_t epoch = 116444736000000000ll;	/* 1970 */
+	uint64_t t = -(uint64_t)time;
+
+	if (time > 0) {
+		args->flags |= LSW_TIMER_ABSOLUTE;
+		t = time > epoch ? time - epoch : 0;
+	}
+	args->due = time == INT64_MAX || t > INT64_MAX / 100 ? ~0ull : t * 100;
+}
+
+/*
  * What a query returns: the count of a semaphore, the state of an event, the
  * depth of a port.  Works whoever owns the word.
  */

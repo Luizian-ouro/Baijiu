@@ -42,11 +42,14 @@ struct lsw_inst {
 	 * Serialises everything that has to look at several objects at once.
 	 * Lock order: all_lock, then any number of obj->lock.  Nobody who
 	 * holds only an obj->lock ever waits for all_lock, so the order in
-	 * which obj->locks are taken under it is irrelevant.
+	 * which obj->locks are taken under it is irrelevant.  Timers expire in
+	 * softirqs, so all of them are taken with those disabled.
 	 */
 	spinlock_t all_lock;
 
 	struct lsw_user *user;
+	struct mutex mutants_lock;	/* the list, not what is in it */
+	struct list_head mutants;
 	struct mutex arena_lock;	/* allocation of arena pages */
 	struct ida slots;
 	atomic64_t last_id;		/* of an object with a slot */
@@ -54,6 +57,7 @@ struct lsw_inst {
 };
 
 struct lsw_wpkt;
+struct lsw_timer;
 
 struct lsw_msg {
 	struct list_head node;
@@ -88,7 +92,9 @@ struct lsw_obj {
 	struct file *file;
 	u32 slot;
 	struct list_head msgs;		/* port */
+	struct list_head mutant;	/* mutex, on inst->mutants */
 	struct lsw_wpkt *wpkt;		/* wait packet */
+	struct lsw_timer *timer;	/* event that is a timer */
 	atomic64_t private_state;
 };
 
@@ -110,6 +116,8 @@ long lsw_create_mutex(struct lsw_inst *inst, void __user *argp);
 long lsw_create_event(struct lsw_inst *inst, void __user *argp);
 long lsw_create_port(struct lsw_inst *inst);
 long lsw_create_wait_packet(struct lsw_inst *inst);
+long lsw_create_timer(struct lsw_inst *inst, void __user *argp);
+long lsw_abandon(struct lsw_inst *inst, void __user *argp);
 long lsw_ntsync_wait(struct lsw_inst *inst, void __user *argp, bool all);
 long lsw_wait(struct lsw_inst *inst, void __user *argp);
 void lsw_wake_task(struct task_struct *task, bool sync);

@@ -240,6 +240,75 @@ static void test_timer(void)
 #define NAME L"lsw-test-named-mutex"
 #define EVNAME L"lsw-test-named-event"
 
+static NTSTATUS (WINAPI *pNtClose)(HANDLE);
+static NTSTATUS (WINAPI *pNtCreateEvent)(HANDLE *, ACCESS_MASK, void *, int, BOOLEAN);
+static NTSTATUS (WINAPI *pNtSetEvent)(HANDLE, LONG *);
+static NTSTATUS (WINAPI *pNtWaitForSingleObject)(HANDLE, BOOLEAN, LARGE_INTEGER *);
+static NTSTATUS (WINAPI *pNtDuplicateObject)(HANDLE, HANDLE, HANDLE, HANDLE *, ACCESS_MASK, ULONG, ULONG);
+static NTSTATUS (WINAPI *pNtQueryInformationFile)(HANDLE, void *, void *, ULONG, int);
+
+/* only system calls, because the locks of the C library or the heap would be lost with the thread on Windows, too */
+static DWORD WINAPI busy_thread(void *arg)
+{
+	static HANDLE file;
+	LARGE_INTEGER zero = { .QuadPart = 0 }, info[3];
+	void *iosb[2];
+	HANDLE h;
+
+	if (!file)
+		file = CreateFileW(L"C:\\windows\\system32\\ntdll.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0);
+	for (;; InterlockedIncrement(arg)) {
+		if (!pNtCreateEvent(&h, EVENT_ALL_ACCESS, NULL, 1, FALSE)) {
+			pNtSetEvent(h, NULL);
+			pNtWaitForSingleObject(h, FALSE, &zero);
+			pNtClose(h);
+		}
+		if (!pNtDuplicateObject(GetCurrentProcess(), file, GetCurrentProcess(), &h, 0, 0, DUPLICATE_SAME_ACCESS)) {
+			pNtQueryInformationFile(h, iosb, info, sizeof(info), 5 /* FileStandardInformation */);
+			pNtClose(h);
+		}
+	}
+	return 0;
+}
+
+/* Threads that are terminated at any time don't take locks with them that the system calls of others need. */
+static void test_terminate(void)
+{
+	HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+	volatile LONG rounds;
+	HANDLE thread, event;
+	unsigned int i, j;
+
+	pNtClose = (void *)GetProcAddress(ntdll, "NtClose");
+	pNtCreateEvent = (void *)GetProcAddress(ntdll, "NtCreateEvent");
+	pNtSetEvent = (void *)GetProcAddress(ntdll, "NtSetEvent");
+	pNtWaitForSingleObject = (void *)GetProcAddress(ntdll, "NtWaitForSingleObject");
+	pNtDuplicateObject = (void *)GetProcAddress(ntdll, "NtDuplicateObject");
+	pNtQueryInformationFile = (void *)GetProcAddress(ntdll, "NtQueryInformationFile");
+
+	for (i = 0; i < 400; i++) {
+		rounds = 0;
+		thread = CreateThread(NULL, 0, busy_thread, (void *)&rounds, i % 2 ? CREATE_SUSPENDED : 0, NULL);
+		CHECK(thread != NULL);
+		if (!thread) {
+			printf("no thread in round %u\n", i);
+			break;
+		}
+		if (!(i % 2)) {
+			while (!rounds)
+				Sleep(0);
+			for (j = 0; j < i * 50; j++)
+				YieldProcessor();
+		}
+		CHECK(TerminateThread(thread, 5));
+		CHECK(WaitForSingleObject(thread, 20000) == WAIT_OBJECT_0);
+		CloseHandle(thread);
+		event = CreateEventW(NULL, FALSE, TRUE, NULL);
+		CHECK(WaitForSingleObject(event, 0) == WAIT_OBJECT_0);
+		CloseHandle(event);
+	}
+}
+
 static int child(void)
 {
 	HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, NAME);
@@ -295,6 +364,7 @@ int main(int argc, char **argv)
 	RUN(test_apc);
 	RUN(test_contention);
 	RUN(test_timer);
+	RUN(test_terminate);
 	RUN(test_processes);
 	return finish("sync");
 }

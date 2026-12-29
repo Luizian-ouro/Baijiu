@@ -117,6 +117,32 @@ static inline int lsw_wait_packet(struct lsw_dev *dev, struct lsw_handle *h)
 	return lsw_import(dev, h, ioctl(dev->fd, LSW_IOC_CREATE_WAIT_PACKET));
 }
 
+/* The thread @owner has ended. */
+static inline int lsw_abandon(struct lsw_dev *dev, uint32_t owner)
+{
+	return ioctl(dev->fd, LSW_IOC_ABANDON, &owner) < 0 ? -errno : 0;
+}
+
+static inline int lsw_timer(struct lsw_dev *dev, struct lsw_handle *h, uint32_t manual)
+{
+	return lsw_import(dev, h, ioctl(dev->fd, LSW_IOC_CREATE_TIMER, &manual));
+}
+
+/* Returns whether it was signaled, or a negative error. */
+static inline int lsw_set_timer(struct lsw_handle *h, uint64_t due, uint32_t period, uint32_t flags)
+{
+	struct lsw_timer_args args = { .due = due, .period = period, .flags = flags };
+
+	return ioctl(h->fd, LSW_IOC_TIMER_SET, &args) < 0 ? -errno : (int)args.signaled;
+}
+
+static inline int lsw_cancel_timer(struct lsw_handle *h)
+{
+	uint32_t signaled;
+
+	return ioctl(h->fd, LSW_IOC_TIMER_CANCEL, &signaled) < 0 ? -errno : (int)signaled;
+}
+
 /* Returns whether the target was signaled already, or a negative error. */
 static inline int lsw_associate(struct lsw_handle *packet, struct lsw_handle *port,
 				struct lsw_handle *target, uint64_t key, uint64_t value)

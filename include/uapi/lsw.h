@@ -76,6 +76,8 @@ struct ntsync_wait_args {
 #define LSW_FEAT_SYSCALL	(1u << 3)	/* signal-free raw NT syscalls */
 #define LSW_FEAT_WAIT_PACKETS	(1u << 4)	/* waits that end in a port */
 #define LSW_FEAT_CALLS		(1u << 5)	/* calls to a server process */
+#define LSW_FEAT_TIMERS		(1u << 6)	/* waitable timers */
+#define LSW_FEAT_ABANDON	(1u << 7)	/* LSW_IOC_ABANDON */
 
 struct lsw_version_args {
 	__u32 abi;
@@ -189,6 +191,33 @@ struct lsw_associate_args {
 #define LSW_CANCEL_NOT_IN_USE	2
 
 /*
+ * A timer (LSW_FEAT_TIMERS) is an event that also becomes signaled when its time
+ * has come.  LSW_IOC_CREATE_TIMER takes a boolean, whether it is a manual reset
+ * event; those have no period.  Setting it makes it nonsignaled first.
+ *
+ * A timer that has to do more than that, such as queueing an APC, belongs to a
+ * server.  That reserves it: it then does not run, and whoever has not set
+ * LSW_TIMER_OVERRIDE gets -EBUSY and is supposed to ask the server.
+ */
+#define LSW_TIMER_ABSOLUTE	0x1	/* due is CLOCK_REALTIME */
+#define LSW_TIMER_OVERRIDE	0x2	/* also if it is reserved, which ends that */
+#define LSW_TIMER_RESERVE	0x4	/* only stop it */
+
+struct lsw_timer_args {
+	__u64 due;		/* in ns; ~0 never */
+	__u32 period;		/* in ms */
+	__u32 flags;
+	__u32 signaled;		/* out: whether it was */
+	__u32 pad;
+};
+
+struct lsw_timer_info {
+	__s64 remaining;	/* in ns, negative if it has expired */
+	__u32 signaled;
+	__u32 pad;
+};
+
+/*
  * Signal-free raw NT system calls (LSW_FEAT_SYSCALL).
  *
  * Windows code that contains a bare "syscall" instruction must not reach the
@@ -283,6 +312,9 @@ struct lsw_serve_args {
 #define LSW_IOC_CREATE_PORT	_IO  (LSW_IOC_MAGIC, 0x02)
 #define LSW_IOC_CREATE_WAIT_PACKET	_IO  (LSW_IOC_MAGIC, 0x03)
 #define LSW_IOC_CREATE_SERVER	_IO  (LSW_IOC_MAGIC, 0x04)
+#define LSW_IOC_CREATE_TIMER	_IOW (LSW_IOC_MAGIC, 0x05, __u32)
+/* NTSYNC_IOC_MUTEX_KILL for all mutexes, also those that only waiting threads refer to */
+#define LSW_IOC_ABANDON		_IOW (LSW_IOC_MAGIC, 0x06, __u32)
 
 #define LSW_IOC_OBJ_INFO	_IOR (LSW_IOC_MAGIC, 0x20, struct lsw_obj_info)
 #define LSW_IOC_PORT_POST	_IOW (LSW_IOC_MAGIC, 0x21, struct lsw_packet)
@@ -291,6 +323,9 @@ struct lsw_serve_args {
 #define LSW_IOC_PORT_SHUTDOWN	_IO  (LSW_IOC_MAGIC, 0x24)
 #define LSW_IOC_WAIT_PACKET_ASSOCIATE	_IOWR(LSW_IOC_MAGIC, 0x25, struct lsw_associate_args)
 #define LSW_IOC_WAIT_PACKET_CANCEL	_IOWR(LSW_IOC_MAGIC, 0x26, __u32)
+#define LSW_IOC_TIMER_SET	_IOWR(LSW_IOC_MAGIC, 0x27, struct lsw_timer_args)
+#define LSW_IOC_TIMER_CANCEL	_IOR (LSW_IOC_MAGIC, 0x28, __u32)	/* whether it is signaled */
+#define LSW_IOC_TIMER_QUERY	_IOR (LSW_IOC_MAGIC, 0x29, struct lsw_timer_info)
 
 /* on a server; the two without a structure take a number in place of a pointer */
 #define LSW_IOC_SERVER_SERVE		_IOWR(LSW_IOC_MAGIC, 0x30, struct lsw_serve_args)

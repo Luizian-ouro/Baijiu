@@ -1,0 +1,757 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 07:42:03 +0000
+Subject: [PATCH] ntdll, server: Let the kernel module run waitable timers.
+
+Setting, cancelling and querying a timer is a single system call then, and
+the kernel wakes the waiting thread itself when the time has come. Timers
+that call an APC function still belong to the server.
+
+Setting an auto-reset timer makes it nonsignaled, too, and the state of one
+that a thread has waited for is not reported as signaled any more.
+---
+ dlls/ntdll/tests/sync.c | 188 ++++++++++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/sync.c  | 107 +++++++++++++++++++++++
+ include/wine/lsw.h      |  32 +++++++
+ include/wine/lsw_fast.h |  16 ++++
+ server/inproc_sync.c    |  99 +++++++++++++++++++++
+ server/object.h         |   5 ++
+ server/protocol.def     |   1 +
+ server/timer.c          |  61 ++++++++++---
+ 8 files changed, 498 insertions(+), 11 deletions(-)
+
+diff --git a/dlls/ntdll/tests/sync.c b/dlls/ntdll/tests/sync.c
+index dcbb8b18..111f31ab 100644
+--- a/dlls/ntdll/tests/sync.c
++++ b/dlls/ntdll/tests/sync.c
+@@ -1427,6 +1427,193 @@ static void test_barrier(void)
+     }
+ }
+ 
++static unsigned int timer_apcs;
++
++static void CALLBACK timer_apc( void *arg, ULONG low, LONG high )
++{
++    ok( arg == (void *)0xdeadbeef, "got arg %p\n", arg );
++    timer_apcs++;
++}
++
++static NTSTATUS wait_timer( HANDLE timer, LONGLONG ms, BOOLEAN alertable )
++{
++    LARGE_INTEGER timeout;
++
++    timeout.QuadPart = -ms * 10000;
++    return NtWaitForSingleObject( timer, alertable, &timeout );
++}
++
++static void set_timer_( unsigned int line, HANDLE timer, LONGLONG when, ULONG period, BOOLEAN expect_state )
++{
++    LARGE_INTEGER due;
++    BOOLEAN state = 0xcc;
++    NTSTATUS status;
++
++    due.QuadPart = when;
++    status = NtSetTimer( timer, &due, NULL, NULL, FALSE, period, &state );
++    ok_(__FILE__, line)( !status, "NtSetTimer returned %#lx\n", status );
++    ok_(__FILE__, line)( state == expect_state, "got state %#x\n", state );
++}
++#define set_timer(timer, when, period, state) set_timer_( __LINE__, timer, when, period, state )
++
++static void query_timer_( unsigned int line, HANDLE timer, LONGLONG low, LONGLONG high, BOOLEAN expect_state )
++{
++    TIMER_BASIC_INFORMATION info;
++    NTSTATUS status;
++    ULONG len = 0;
++
++    memset( &info, 0xcc, sizeof(info) );
++    status = NtQueryTimer( timer, TimerBasicInformation, &info, sizeof(info), &len );
++    ok_(__FILE__, line)( !status, "NtQueryTimer returned %#lx\n", status );
++    ok_(__FILE__, line)( len == sizeof(info), "got length %lu\n", len );
++    ok_(__FILE__, line)( info.RemainingTime.QuadPart >= low && info.RemainingTime.QuadPart <= high,
++                         "got remaining time %s\n", wine_dbgstr_longlong( info.RemainingTime.QuadPart ));
++    ok_(__FILE__, line)( info.TimerState == expect_state, "got state %#x\n", info.TimerState );
++}
++#define query_timer(timer, low, high, state) query_timer_( __LINE__, timer, low, high, state )
++
++static void test_timer(void)
++{
++    static const LONGLONG ms = 10000;
++    HANDLE timer, manual, event, dup, handles[2];
++    LARGE_INTEGER due, now;
++    unsigned int i, apcs;
++    NTSTATUS status;
++    BOOLEAN state;
++    DWORD start;
++
++    status = NtCreateTimer( &timer, TIMER_ALL_ACCESS, NULL, SynchronizationTimer );
++    ok( !status, "got %#lx\n", status );
++    status = NtCreateTimer( &manual, TIMER_ALL_ACCESS, NULL, NotificationTimer );
++    ok( !status, "got %#lx\n", status );
++    status = NtCreateEvent( &event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE );
++    ok( !status, "got %#lx\n", status );
++
++    /* never set */
++    ok( wait_timer( timer, 0, FALSE ) == STATUS_TIMEOUT, "timer is signaled\n" );
++    status = NtCancelTimer( timer, &state );
++    ok( !status, "got %#lx\n", status );
++    ok( !state, "got state %u\n", state );
++
++    /* wrong objects and access rights */
++    due.QuadPart = -1;
++    status = NtSetTimer( event, &due, NULL, NULL, FALSE, 0, NULL );
++    ok( status == STATUS_OBJECT_TYPE_MISMATCH, "got %#lx\n", status );
++    status = NtCancelTimer( event, NULL );
++    ok( status == STATUS_OBJECT_TYPE_MISMATCH, "got %#lx\n", status );
++    status = NtSetEvent( timer, NULL );
++    ok( status == STATUS_OBJECT_TYPE_MISMATCH, "got %#lx\n", status );
++    status = NtSetTimer( (HANDLE)0xdead0, &due, NULL, NULL, FALSE, 0, NULL );
++    ok( status == STATUS_INVALID_HANDLE, "got %#lx\n", status );
++    DuplicateHandle( GetCurrentProcess(), timer, GetCurrentProcess(), &dup, SYNCHRONIZE | TIMER_QUERY_STATE, FALSE, 0 );
++    status = NtSetTimer( dup, &due, NULL, NULL, FALSE, 0, NULL );
++    ok( status == STATUS_ACCESS_DENIED, "got %#lx\n", status );
++    status = NtCancelTimer( dup, NULL );
++    ok( status == STATUS_ACCESS_DENIED, "got %#lx\n", status );
++
++    /* relative times; both handles are for the same timer */
++    set_timer( timer, -50 * ms, 0, FALSE );
++    query_timer( timer, 1, 50 * ms, FALSE );
++    query_timer( dup, 1, 50 * ms, FALSE );
++    start = GetTickCount();
++    ok( !wait_timer( dup, 5000, FALSE ), "wait failed\n" );
++    ok( GetTickCount() - start >= 30, "too early\n" );
++    query_timer( dup, 0, 0, FALSE );
++    ok( wait_timer( timer, 0, FALSE ) == STATUS_TIMEOUT, "timer is signaled\n" );
++
++    /* setting a timer makes it nonsignaled */
++    set_timer( timer, -1, 0, FALSE );
++    Sleep( 50 );
++    query_timer( timer, 0, 0, TRUE );
++    set_timer( timer, -1000 * ms, 0, TRUE );
++    query_timer( timer, 1, 1000 * ms, FALSE );
++    ok( wait_timer( timer, 0, FALSE ) == STATUS_TIMEOUT, "timer is signaled\n" );
++
++    set_timer( manual, -1, 0, FALSE );
++    ok( !wait_timer( manual, 5000, FALSE ), "wait failed\n" );
++    ok( !wait_timer( manual, 0, FALSE ), "wait failed\n" );
++    /* cancelling it does not */
++    status = NtCancelTimer( manual, &state );
++    ok( !status, "got %#lx\n", status );
++    ok( state == TRUE, "got state %u\n", state );
++    ok( !wait_timer( manual, 0, FALSE ), "wait failed\n" );
++    set_timer( manual, -1000 * ms, 0, TRUE );
++    ok( wait_timer( manual, 0, FALSE ) == STATUS_TIMEOUT, "timer is signaled\n" );
++    set_timer( manual, MAXLONGLONG, 0, FALSE );
++    ok( wait_timer( manual, 20, FALSE ) == STATUS_TIMEOUT, "timer is signaled\n" );
++    set_timer( manual, MINLONGLONG, 0, FALSE );
++    ok( wait_timer( manual, 20, FALSE ) == STATUS_TIMEOUT, "timer is signaled\n" );
++
++    /* absolute times, also in the past */
++    NtQuerySystemTime( &now );
++    set_timer( timer, now.QuadPart + 50 * ms, 0, FALSE );
++    query_timer( timer, 1, 60 * ms, FALSE );
++    ok( !wait_timer( timer, 5000, FALSE ), "wait failed\n" );
++    set_timer( timer, now.QuadPart, 0, FALSE );
++    ok( !wait_timer( timer, 5000, FALSE ), "wait failed\n" );
++    set_timer( timer, 1, 0, FALSE );
++    ok( !wait_timer( timer, 5000, FALSE ), "wait failed\n" );
++
++    /* periodic */
++    start = GetTickCount();
++    set_timer( timer, -20 * ms, 20, FALSE );
++    for (i = 0; i < 5; i++) ok( !wait_timer( timer, 5000, FALSE ), "wait failed\n" );
++    ok( GetTickCount() - start >= 80, "too early\n" );
++    status = NtCancelTimer( timer, NULL );
++    ok( !status, "got %#lx\n", status );
++    wait_timer( timer, 0, FALSE );
++    ok( wait_timer( timer, 60, FALSE ) == STATUS_TIMEOUT, "timer is signaled\n" );
++
++    /* together with other objects */
++    handles[0] = timer;
++    handles[1] = event;
++    set_timer( timer, -20 * ms, 0, FALSE );
++    due.QuadPart = -5000 * ms;
++    status = NtWaitForMultipleObjects( 2, handles, WaitAny, FALSE, &due );
++    ok( status == 0, "got %#lx\n", status );
++    set_timer( timer, -20 * ms, 0, FALSE );
++    NtSetEvent( event, NULL );
++    status = NtWaitForMultipleObjects( 2, handles, WaitAll, FALSE, &due );
++    ok( status == 0, "got %#lx\n", status );
++    ok( wait_timer( event, 0, FALSE ) == STATUS_TIMEOUT, "event is signaled\n" );
++
++    /* with an APC */
++    due.QuadPart = -10 * ms;
++    status = NtSetTimer( timer, &due, timer_apc, (void *)0xdeadbeef, FALSE, 10, NULL );
++    ok( !status, "got %#lx\n", status );
++    query_timer( timer, 0, 10 * ms, FALSE );
++    start = GetTickCount();
++    while (timer_apcs < 3 && GetTickCount() - start < 5000) SleepEx( 100, TRUE );
++    ok( timer_apcs >= 3, "got %u APCs\n", timer_apcs );
++    ok( !wait_timer( timer, 5000, FALSE ), "wait failed\n" );
++    /* and without one again */
++    due.QuadPart = -20 * ms;
++    status = NtSetTimer( timer, &due, NULL, NULL, FALSE, 0, NULL );
++    ok( !status, "got %#lx\n", status );
++    SleepEx( 0, TRUE );
++    apcs = timer_apcs;
++    ok( !wait_timer( timer, 5000, FALSE ), "wait failed\n" );
++    SleepEx( 50, TRUE );
++    ok( timer_apcs == apcs, "got %u APCs, had %u\n", timer_apcs, apcs );
++    ok( wait_timer( timer, 0, FALSE ) == STATUS_TIMEOUT, "timer is signaled\n" );
++
++    /* cancelling it also takes back the APC */
++    due.QuadPart = -10 * ms;
++    status = NtSetTimer( manual, &due, timer_apc, (void *)0xdeadbeef, FALSE, 0, NULL );
++    ok( !status, "got %#lx\n", status );
++    ok( !wait_timer( manual, 5000, FALSE ), "wait failed\n" );
++    status = NtCancelTimer( manual, &state );
++    ok( !status, "got %#lx\n", status );
++    ok( state == TRUE, "got state %u\n", state );
++    SleepEx( 20, TRUE );
++    ok( timer_apcs == apcs, "got %u APCs, had %u\n", timer_apcs, apcs );
++
++    NtClose( dup );
++    NtClose( timer );
++    NtClose( manual );
++    NtClose( event );
++}
++
+ START_TEST(sync)
+ {
+     HMODULE module = GetModuleHandleA("ntdll.dll");
+@@ -1477,6 +1664,7 @@ START_TEST(sync)
+     test_event();
+     test_mutant();
+     test_semaphore();
++    test_timer();
+     test_keyed_events();
+     test_resource();
+     test_tid_alert( argv );
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 2b811279..9394ac09 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -756,6 +756,43 @@ static NTSTATUS lsw_cancel_wait_packet( int packet, BOOL remove )
+     }
+ }
+ 
++static BOOL use_lsw_timers(void)
++{
++    return !!(lsw_features & LSW_FEAT_TIMERS);
++}
++
++static NTSTATUS lsw_set_timer( int timer, LONGLONG when, ULONG period, BOOLEAN *state )
++{
++    struct lsw_timer_args args = { .period = period };
++
++    lsw_timer_due( &args, when );
++    if (ioctl( timer, LSW_IOC_TIMER_SET, &args ) < 0)
++        return errno == EBUSY ? STATUS_NOT_IMPLEMENTED : errno_to_status( errno );
++    if (state) *state = args.signaled;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS lsw_cancel_timer( int timer, BOOLEAN *state )
++{
++    __u32 signaled;
++
++    if (ioctl( timer, LSW_IOC_TIMER_CANCEL, &signaled ) < 0)
++        return errno == EBUSY ? STATUS_NOT_IMPLEMENTED : errno_to_status( errno );
++    if (state) *state = signaled;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS lsw_query_timer( int timer, TIMER_BASIC_INFORMATION *info )
++{
++    struct lsw_timer_info args;
++
++    if (ioctl( timer, LSW_IOC_TIMER_QUERY, &args ) < 0)
++        return errno == EBUSY ? STATUS_NOT_IMPLEMENTED : errno_to_status( errno );
++    info->RemainingTime.QuadPart = max( args.remaining, 0 ) / 100;
++    info->TimerState = args.signaled;
++    return STATUS_SUCCESS;
++}
++
+ #else /* NTSYNC_IOC_EVENT_READ */
+ 
+ struct lsw_object
+@@ -855,6 +892,26 @@ static NTSTATUS lsw_cancel_wait_packet( int packet, BOOL remove )
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
++static BOOL use_lsw_timers(void)
++{
++    return FALSE;
++}
++
++static NTSTATUS lsw_set_timer( int timer, LONGLONG when, ULONG period, BOOLEAN *state )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS lsw_cancel_timer( int timer, BOOLEAN *state )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS lsw_query_timer( int timer, TIMER_BASIC_INFORMATION *info )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
+ static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
+ {
+     return STATUS_NOT_IMPLEMENTED;
+@@ -1161,6 +1218,7 @@ extern NTSTATUS check_signal_access( struct inproc_sync *sync )
+         return STATUS_SUCCESS;
+     case INPROC_SYNC_PORT:
+     case INPROC_SYNC_WAIT_PACKET:
++    case INPROC_SYNC_TIMER:
+         return STATUS_OBJECT_TYPE_MISMATCH;
+     }
+ 
+@@ -1475,6 +1533,44 @@ static NTSTATUS inproc_query_completion( HANDLE handle, ULONG *depth )
+     return ret;
+ }
+ 
++/* these three return STATUS_NOT_IMPLEMENTED if the server is responsible for the timer */
++
++static NTSTATUS inproc_set_timer( HANDLE handle, LONGLONG when, ULONG period, BOOLEAN *state )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++    if (!use_lsw_timers()) return STATUS_NOT_IMPLEMENTED;
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_TIMER, TIMER_MODIFY_STATE, &stack, &sync ))) return ret;
++    ret = lsw_set_timer( sync->fd, when, period, state );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++static NTSTATUS inproc_cancel_timer( HANDLE handle, BOOLEAN *state )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++    if (!use_lsw_timers()) return STATUS_NOT_IMPLEMENTED;
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_TIMER, TIMER_MODIFY_STATE, &stack, &sync ))) return ret;
++    ret = lsw_cancel_timer( sync->fd, state );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++static NTSTATUS inproc_query_timer( HANDLE handle, TIMER_BASIC_INFORMATION *info )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++    if (!use_lsw_timers()) return STATUS_NOT_IMPLEMENTED;
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_TIMER, TIMER_QUERY_STATE, &stack, &sync ))) return ret;
++    ret = lsw_query_timer( sync->fd, info );
++    release_inproc_sync( sync );
++    return ret;
++}
++
+ /***********************************************************************
+  *             unixcall_associate_wait_packet
+  *
+@@ -2782,6 +2878,9 @@ NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC
+ 
+     TRACE( "(%p,%p,%p,%p,%08x,0x%08x,%p)\n", handle, when, callback, arg, resume, period, state );
+ 
++    if (!callback && (ret = inproc_set_timer( handle, when->QuadPart, period, state )) != STATUS_NOT_IMPLEMENTED)
++        return resume && !ret ? STATUS_TIMER_RESUME_IGNORED : ret;
++
+     SERVER_START_REQ( set_timer )
+     {
+         req->handle   = wine_server_obj_handle( handle );
+@@ -2809,6 +2908,8 @@ NTSTATUS WINAPI NtCancelTimer( HANDLE handle, BOOLEAN *state )
+ 
+     TRACE( "handle %p, state %p\n", handle, state );
+ 
++    if ((ret = inproc_cancel_timer( handle, state )) != STATUS_NOT_IMPLEMENTED) return ret;
++
+     SERVER_START_REQ( cancel_timer )
+     {
+         req->handle = wine_server_obj_handle( handle );
+@@ -2837,6 +2938,12 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
+     case TimerBasicInformation:
+         if (len < sizeof(TIMER_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+ 
++        if ((ret = inproc_query_timer( handle, basic_info )) != STATUS_NOT_IMPLEMENTED)
++        {
++            if (!ret && ret_len) *ret_len = sizeof(TIMER_BASIC_INFORMATION);
++            return ret;
++        }
++
+         SERVER_START_REQ( get_timer_info )
+         {
+             req->handle = wine_server_obj_handle( handle );
+diff --git a/include/wine/lsw.h b/include/wine/lsw.h
+index 125eb3b9..d23dba06 100644
+--- a/include/wine/lsw.h
++++ b/include/wine/lsw.h
+@@ -76,6 +76,7 @@ struct ntsync_wait_args {
+ #define LSW_FEAT_SYSCALL	(1u << 3)	/* signal-free raw NT syscalls */
+ #define LSW_FEAT_WAIT_PACKETS	(1u << 4)	/* waits that end in a port */
+ #define LSW_FEAT_CALLS		(1u << 5)	/* calls to a server process */
++#define LSW_FEAT_TIMERS		(1u << 6)	/* waitable timers */
+ 
+ struct lsw_version_args {
+ 	__u32 abi;
+@@ -188,6 +189,33 @@ struct lsw_associate_args {
+ #define LSW_CANCEL_PENDING	1	/* signaled and not removed from the port */
+ #define LSW_CANCEL_NOT_IN_USE	2
+ 
++/*
++ * A timer (LSW_FEAT_TIMERS) is an event that also becomes signaled when its time
++ * has come.  LSW_IOC_CREATE_TIMER takes a boolean, whether it is a manual reset
++ * event; those have no period.  Setting it makes it nonsignaled first.
++ *
++ * A timer that has to do more than that, such as queueing an APC, belongs to a
++ * server.  That reserves it: it then does not run, and whoever has not set
++ * LSW_TIMER_OVERRIDE gets -EBUSY and is supposed to ask the server.
++ */
++#define LSW_TIMER_ABSOLUTE	0x1	/* due is CLOCK_REALTIME */
++#define LSW_TIMER_OVERRIDE	0x2	/* also if it is reserved, which ends that */
++#define LSW_TIMER_RESERVE	0x4	/* only stop it */
++
++struct lsw_timer_args {
++	__u64 due;		/* in ns; ~0 never */
++	__u32 period;		/* in ms */
++	__u32 flags;
++	__u32 signaled;		/* out: whether it was */
++	__u32 pad;
++};
++
++struct lsw_timer_info {
++	__s64 remaining;	/* in ns, negative if it has expired */
++	__u32 signaled;
++	__u32 pad;
++};
++
+ /*
+  * Signal-free raw NT system calls (LSW_FEAT_SYSCALL).
+  *
+@@ -283,6 +311,7 @@ struct lsw_serve_args {
+ #define LSW_IOC_CREATE_PORT	_IO  (LSW_IOC_MAGIC, 0x02)
+ #define LSW_IOC_CREATE_WAIT_PACKET	_IO  (LSW_IOC_MAGIC, 0x03)
+ #define LSW_IOC_CREATE_SERVER	_IO  (LSW_IOC_MAGIC, 0x04)
++#define LSW_IOC_CREATE_TIMER	_IOW (LSW_IOC_MAGIC, 0x05, __u32)
+ 
+ #define LSW_IOC_OBJ_INFO	_IOR (LSW_IOC_MAGIC, 0x20, struct lsw_obj_info)
+ #define LSW_IOC_PORT_POST	_IOW (LSW_IOC_MAGIC, 0x21, struct lsw_packet)
+@@ -291,6 +320,9 @@ struct lsw_serve_args {
+ #define LSW_IOC_PORT_SHUTDOWN	_IO  (LSW_IOC_MAGIC, 0x24)
+ #define LSW_IOC_WAIT_PACKET_ASSOCIATE	_IOWR(LSW_IOC_MAGIC, 0x25, struct lsw_associate_args)
+ #define LSW_IOC_WAIT_PACKET_CANCEL	_IOWR(LSW_IOC_MAGIC, 0x26, __u32)
++#define LSW_IOC_TIMER_SET	_IOWR(LSW_IOC_MAGIC, 0x27, struct lsw_timer_args)
++#define LSW_IOC_TIMER_CANCEL	_IOR (LSW_IOC_MAGIC, 0x28, __u32)	/* whether it is signaled */
++#define LSW_IOC_TIMER_QUERY	_IOR (LSW_IOC_MAGIC, 0x29, struct lsw_timer_info)
+ 
+ /* on a server; the two without a structure take a number in place of a pointer */
+ #define LSW_IOC_SERVER_SERVE		_IOWR(LSW_IOC_MAGIC, 0x30, struct lsw_serve_args)
+diff --git a/include/wine/lsw_fast.h b/include/wine/lsw_fast.h
+index 75d17d7c..132567bc 100644
+--- a/include/wine/lsw_fast.h
++++ b/include/wine/lsw_fast.h
+@@ -151,6 +151,22 @@ static inline enum lsw_fast lsw_fast_acquire(lsw_slot_t *slot, uint32_t type, in
+ 	}
+ }
+ 
++/*
++ * Convert a time as NT has it, in units of 100 ns: relative if it is not
++ * positive, else since 1601, and never if it is the highest possible one.
++ */
++static inline void lsw_timer_due(struct lsw_timer_args *args, int64_t time)
++{
++	const int64_t epoch = 116444736000000000ll;	/* 1970 */
++	uint64_t t = -(uint64_t)time;
++
++	if (time > 0) {
++		args->flags |= LSW_TIMER_ABSOLUTE;
++		t = time > epoch ? time - epoch : 0;
++	}
++	args->due = time == INT64_MAX || t > INT64_MAX / 100 ? ~0ull : t * 100;
++}
++
+ /*
+  * What a query returns: the count of a semaphore, the state of an event, the
+  * depth of a port.  Works whoever owns the word.
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index f45d448e..7cb2d4e8 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -351,6 +351,79 @@ struct inproc_sync *create_inproc_wait_packet_sync(void)
+     return packet;
+ }
+ 
++/* returns -1 if it is not known */
++int inproc_event_state( struct object *obj )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    struct ntsync_event_args args;
++
++    if (obj->ops != &inproc_sync_ops || do_fsync()) return -1;
++    if (ioctl( sync->fd, NTSYNC_IOC_EVENT_READ, &args ) < 0) return -1;
++    return args.signaled;
++}
++
++/* returns NULL without an error if the kernel has no timers */
++struct inproc_sync *create_inproc_timer_sync( int manual )
++{
++    struct inproc_sync *timer;
++    __u32 arg = manual;
++    int fd;
++
++    if ((fd = get_inproc_device_fd()) < 0 || !(lsw_features & LSW_FEAT_TIMERS)) return NULL;
++    if (!(timer = alloc_object( &inproc_sync_ops ))) return NULL;
++    timer->type = INPROC_SYNC_TIMER;
++    timer->fd   = ioctl( fd, LSW_IOC_CREATE_TIMER, &arg );
++    timer->slot = get_lsw_slot( timer->fd );
++    list_init( &timer->entry );
++
++    if (timer->fd == -1)
++    {
++        set_error( STATUS_TOO_MANY_OPENED_FILES );
++        release_object( timer );
++        return NULL;
++    }
++    return timer;
++}
++
++/* Set a timer, or reserve it, which means that only the server can use it until it is set again.
++ * Returns the previous state, or -1 if the sync object is not a timer. */
++int inproc_timer_set( struct object *obj, timeout_t expire, unsigned int period, int reserve )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    struct lsw_timer_args args = { .period = period, .flags = LSW_TIMER_OVERRIDE };
++
++    if (obj->ops != &inproc_sync_ops || sync->type != INPROC_SYNC_TIMER) return -1;
++    if (reserve) args.flags |= LSW_TIMER_RESERVE;
++    lsw_timer_due( &args, expire );
++    ioctl( sync->fd, LSW_IOC_TIMER_SET, &args );
++    return args.signaled;
++}
++
++/* returns 0 if the kernel does not run this timer */
++int inproc_timer_cancel( struct object *obj, int *signaled )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    __u32 state;
++
++    if (obj->ops != &inproc_sync_ops || sync->type != INPROC_SYNC_TIMER) return 0;
++    if (ioctl( sync->fd, LSW_IOC_TIMER_CANCEL, &state ) < 0) return 0;
++    *signaled = state;
++    return 1;
++}
++
++/* returns 0 if the kernel does not run this timer */
++int inproc_timer_query( struct object *obj, timeout_t *remaining, int *signaled )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    struct lsw_timer_info info;
++
++    if (obj->ops != &inproc_sync_ops || sync->type != INPROC_SYNC_TIMER) return 0;
++    if (ioctl( sync->fd, LSW_IOC_TIMER_QUERY, &info ) < 0) return 0;
++    *remaining = info.remaining / 100;
++    *signaled  = info.signaled;
++    return 1;
++}
++
+ static void inproc_sync_dump( struct object *obj, int verbose )
+ {
+     struct inproc_sync *sync = (struct inproc_sync *)obj;
+@@ -384,6 +457,7 @@ static int inproc_sync_signal( struct object *obj, unsigned int access, int sign
+ 
+     if (!do_fsync())
+         assert( sync->type == INPROC_SYNC_INTERNAL || sync->type == INPROC_SYNC_EVENT ||
++                sync->type == INPROC_SYNC_TIMER ||
+                 (sync->type == INPROC_SYNC_PORT && signal) ); /* never called for mutex / semaphore */
+     assert( signal == 0 || signal == 1 ); /* never called from signal_object */
+ 
+@@ -499,6 +573,31 @@ struct inproc_sync *create_inproc_wait_packet_sync(void)
+     return NULL;
+ }
+ 
++struct inproc_sync *create_inproc_timer_sync( int manual )
++{
++    return NULL;
++}
++
++int inproc_event_state( struct object *obj )
++{
++    return -1;
++}
++
++int inproc_timer_set( struct object *obj, timeout_t expire, unsigned int period, int reserve )
++{
++    return -1;
++}
++
++int inproc_timer_cancel( struct object *obj, int *signaled )
++{
++    return 0;
++}
++
++int inproc_timer_query( struct object *obj, timeout_t *remaining, int *signaled )
++{
++    return 0;
++}
++
+ void signal_inproc_sync( struct inproc_sync *sync )
+ {
+ }
+diff --git a/server/object.h b/server/object.h
+index c95494d0..93f5e893 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -251,6 +251,11 @@ struct inproc_sync;
+ extern int get_inproc_device_fd(void);
+ extern int create_lsw_server(void);
+ extern int get_inproc_sync_fd( struct inproc_sync *sync );
++extern int inproc_event_state( struct object *obj );
++extern struct inproc_sync *create_inproc_timer_sync( int manual );
++extern int inproc_timer_set( struct object *obj, timeout_t expire, unsigned int period, int reserve );
++extern int inproc_timer_cancel( struct object *obj, int *signaled );
++extern int inproc_timer_query( struct object *obj, timeout_t *remaining, int *signaled );
+ extern struct inproc_sync *create_inproc_internal_sync( int manual, int signaled );
+ extern struct inproc_sync *create_inproc_event_sync( int manual, int signaled );
+ extern struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned int max );
+diff --git a/server/protocol.def b/server/protocol.def
+index 0bce9ff3..14db24ec 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4990,6 +4990,7 @@ enum inproc_sync_type
+     INPROC_SYNC_SEMAPHORE = 4,
+     INPROC_SYNC_PORT      = 5,  /* completion port, only with /dev/lsw */
+     INPROC_SYNC_WAIT_PACKET = 6, /* wait completion packet, only with /dev/lsw */
++    INPROC_SYNC_TIMER     = 7,  /* waitable timer, only with /dev/lsw */
+ };
+ 
+ /* Get the in-process synchronization fd associated with the waitable handle */
+diff --git a/server/timer.c b/server/timer.c
+index a4309d54..185e0022 100644
+--- a/server/timer.c
++++ b/server/timer.c
+@@ -55,7 +55,7 @@ struct timer
+     struct object        obj;       /* object header */
+     struct object       *sync;      /* sync object for wait/signal */
+     int                  manual;    /* manual reset */
+-    int                  signaled;  /* current signaled state */
++    int                  signaled;  /* has it been signaled since it was set? */
+     unsigned int         period;    /* timer period in ms */
+     abstime_t            when;      /* next expiration */
+     struct timeout_user *timeout;   /* timeout user */
+@@ -94,6 +94,16 @@ static const struct object_ops timer_ops =
+ };
+ 
+ 
++/* The kernel module can run timers itself, unless there is an APC function to call. */
++static struct object *create_timer_sync( int manual )
++{
++    struct inproc_sync *sync;
++
++    if ((sync = create_inproc_timer_sync( manual ))) return (struct object *)sync;
++    if (get_error() == STATUS_TOO_MANY_OPENED_FILES) return NULL;
++    return create_internal_sync( manual, 0 );
++}
++
+ /* create a timer object */
+ static struct timer *create_timer( struct object *root, const struct unicode_str *name,
+                                    unsigned int attr, int manual, const struct security_descriptor *sd )
+@@ -113,7 +123,7 @@ static struct timer *create_timer( struct object *root, const struct unicode_str
+             timer->timeout  = NULL;
+             timer->thread   = NULL;
+ 
+-            if (!(timer->sync = create_internal_sync( manual, 0 )))
++            if (!(timer->sync = create_timer_sync( manual )))
+             {
+                 release_object( timer );
+                 return NULL;
+@@ -123,6 +133,17 @@ static struct timer *create_timer( struct object *root, const struct unicode_str
+     return timer;
+ }
+ 
++/* is the timer still signaled, or has a thread waited for it in the meantime? */
++static int get_timer_state( struct timer *timer )
++{
++    int state;
++
++    if (!timer->signaled || timer->manual) return timer->signaled;
++    if (timer->sync->ops->signaled) return timer->sync->ops->signaled( timer->sync, NULL );
++    if ((state = inproc_event_state( timer->sync )) >= 0) return state;
++    return timer->signaled;
++}
++
+ /* callback on timer expiration */
+ static void timer_callback( void *private )
+ {
+@@ -164,7 +185,7 @@ static void timer_callback( void *private )
+ /* cancel a running timer */
+ static int cancel_timer( struct timer *timer )
+ {
+-    int signaled = timer->signaled;
++    int signaled = get_timer_state( timer );
+ 
+     if (timer->timeout)
+     {
+@@ -184,13 +205,17 @@ static int cancel_timer( struct timer *timer )
+ static int set_timer( struct timer *timer, timeout_t expire, unsigned int period,
+                       client_ptr_t callback, client_ptr_t arg )
+ {
+-    int signaled = cancel_timer( timer );
+-    if (timer->manual)
++    int prev, signaled = cancel_timer( timer );
++
++    timer->signaled = 0;
++    if ((prev = inproc_timer_set( timer->sync, expire, period, !!callback )) >= 0)
+     {
+-        period = 0;  /* period doesn't make any sense for a manual timer */
+-        timer->signaled = 0;
+-        reset_sync( timer->sync );
++        if (!callback) return prev;
++        signaled = prev;
+     }
++    else reset_sync( timer->sync );
++
++    if (timer->manual) period = 0;  /* period doesn't make any sense for a manual timer */
+     timer->when     = (expire <= 0) ? expire - monotonic_time : max( expire, current_time );
+     timer->period   = period;
+     timer->callback = callback;
+@@ -281,7 +306,10 @@ DECL_HANDLER(cancel_timer)
+     if ((timer = (struct timer *)get_handle_obj( current->process, req->handle,
+                                                  TIMER_MODIFY_STATE, &timer_ops )))
+     {
+-        reply->signaled = cancel_timer( timer );
++        int signaled;
++
++        if (!inproc_timer_cancel( timer->sync, &signaled )) signaled = cancel_timer( timer );
++        reply->signaled = signaled;
+         release_object( timer );
+     }
+ }
+@@ -294,8 +322,19 @@ DECL_HANDLER(get_timer_info)
+     if ((timer = (struct timer *)get_handle_obj( current->process, req->handle,
+                                                  TIMER_QUERY_STATE, &timer_ops )))
+     {
+-        reply->when      = timer->when;
+-        reply->signaled  = timer->signaled;
++        timeout_t remaining;
++        int signaled;
++
++        if (inproc_timer_query( timer->sync, &remaining, &signaled ))
++        {
++            reply->when     = -(monotonic_time + max( remaining, 0 ));
++            reply->signaled = signaled;
++        }
++        else
++        {
++            reply->when     = timer->when;
++            reply->signaled = get_timer_state( timer );
++        }
+         release_object( timer );
+     }
+ }
+-- 
+2.43.0
+

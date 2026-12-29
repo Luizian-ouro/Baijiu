@@ -21,8 +21,19 @@ static LONG failures, checks;
 	} \
 } while (0)
 
+/* WINTEST=test_name in the environment runs only that one */
+static inline int wanted(const char *name)
+{
+	char only[100];
+	DWORD len = GetEnvironmentVariableA("WINTEST", only, sizeof(only));
+
+	return !len || len >= sizeof(only) || !strcmp(only, name);
+}
+
 #define RUN(fn) do { \
 	LONG before = failures; \
+	if (!wanted(#fn)) \
+		break; \
 	fn(); \
 	printf("%-4s %s\n", failures == before ? "ok" : "FAIL", #fn); \
 	fflush(stdout); \

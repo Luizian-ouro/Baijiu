@@ -1259,6 +1259,274 @@ TEST_F_TIMEOUT(dev, stress_wait_packet, 300)
 	close(g_port.fd);
 }
 
+/* A thread ends: all its mutexes know, also one that has no name any more. */
+TEST_F(dev, abandon)
+{
+	struct lsw_handle m[4];
+	struct job job = { .n = 1, .owner = 9, .timeout = in_ms(10000) };
+	uint32_t owner = 0;
+	int i;
+
+	ASSERT_TRUE(dev.features & LSW_FEAT_ABANDON);
+	for (i = 0; i < 4; i++)
+		ASSERT_EQ(0, lsw_mutex(&dev, &m[i], i == 3 ? 8 : i ? 7 : 0, !!i));
+	EXPECT_EQ(-1, ioctl(dev.fd, LSW_IOC_ABANDON, &owner));
+	EXPECT_EQ(EINVAL, errno);
+	EXPECT_EQ(-1, ioctl(dev.fd, LSW_IOC_ABANDON, NULL));
+	EXPECT_EQ(EFAULT, errno);
+
+	job.objs[0] = &m[2];
+	pthread_create(&job.thread, NULL, wait_fn, &job);
+	sleep_ms(50);
+	EXPECT_EQ(0, job.done);
+	close(m[2].fd);
+
+	EXPECT_EQ(0, lsw_abandon(&dev, 6));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &m[1], 9, 0));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &m[0], 7, 0));
+	EXPECT_EQ(0, lsw_abandon(&dev, 7));
+	pthread_join(job.thread, NULL);
+	EXPECT_EQ(-EOWNERDEAD, job.ret);
+	EXPECT_EQ(-EOWNERDEAD, lsw_wait_one(&dev, &m[0], 9, 0));
+	EXPECT_EQ(-EOWNERDEAD, lsw_wait_one(&dev, &m[1], 9, 0));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &m[1], 9, 0));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &m[3], 9, 0));
+	close(m[0].fd);
+	close(m[1].fd);
+	close(m[3].fd);
+}
+
+/* ---- timers ------------------------------------------------------- */
+
+static uint64_t realtime(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	return ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+TEST_F(dev, timer_basic)
+{
+	struct lsw_timer_info info;
+	struct lsw_handle t, m, e;
+	uint32_t val = 0;
+	uint64_t start;
+	int i;
+
+	ASSERT_TRUE(dev.features & LSW_FEAT_TIMERS);
+	ASSERT_EQ(0, lsw_timer(&dev, &t, 0));
+	ASSERT_EQ(0, lsw_timer(&dev, &m, 1));
+	ASSERT_EQ(0, lsw_event(&dev, &e, 0, 0));
+	EXPECT_EQ(LSW_OBJ_EVENT, t.type);
+	EXPECT_EQ(-EINVAL, lsw_set_timer(&e, 0, 0, 0));
+	EXPECT_EQ(-EINVAL, lsw_cancel_timer(&e));
+	EXPECT_EQ(-1, ioctl(e.fd, LSW_IOC_TIMER_QUERY, &info));
+	EXPECT_EQ(-EINVAL, lsw_set_timer(&t, 0, 0, 8));
+
+	/* never set */
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &t, 1, 0));
+	EXPECT_EQ(0, lsw_cancel_timer(&t));
+	EXPECT_EQ(0, ioctl(t.fd, LSW_IOC_TIMER_QUERY, &info));
+	EXPECT_LT(info.remaining, 0);
+	EXPECT_EQ(0, info.signaled);
+
+	/* at once */
+	EXPECT_EQ(0, lsw_set_timer(&t, 0, 0, 0));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &t, 1, 0));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &t, 1, 0));
+	EXPECT_EQ(0, lsw_set_timer(&t, realtime() - MS, 0, LSW_TIMER_ABSOLUTE));
+	EXPECT_EQ(1, lsw_set_timer(&t, 0, 0, LSW_TIMER_ABSOLUTE));
+	/* setting it takes the signal back */
+	EXPECT_EQ(1, lsw_set_timer(&t, 20 * MS, 0, 0));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &t, 1, 0));
+
+	/* relative, with a wait and without, and absolute */
+	for (i = 0; i < 3; i++) {
+		start = lsw_now();
+		EXPECT_EQ(0, lsw_set_timer(&t, i == 2 ? realtime() + 20 * MS : 20 * MS, 0,
+					   i == 2 ? LSW_TIMER_ABSOLUTE : 0));
+		EXPECT_EQ(0, ioctl(t.fd, LSW_IOC_TIMER_QUERY, &info));
+		EXPECT_LE(info.remaining, 20 * MS);
+		EXPECT_EQ(0, info.signaled);
+		if (i == 1)
+			sleep_ms(40);
+		EXPECT_EQ(0, lsw_wait_one(&dev, &t, 1, in_ms(5000)));
+		EXPECT_GE(lsw_now() - start, 20 * MS - (i == 2 ? MS : 0));
+		EXPECT_LT(lsw_now() - start, 4000 * MS);
+		EXPECT_EQ(0, ioctl(t.fd, LSW_IOC_TIMER_QUERY, &info));
+		EXPECT_LE(info.remaining, 0);
+		EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &t, 1, 0));
+		EXPECT_EQ(0, kernel_owned(&t));
+	}
+
+	/* manual reset: remains signaled until it is set; no period */
+	EXPECT_EQ(0, lsw_set_timer(&m, 5 * MS, 1, 0));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &m, 1, in_ms(5000)));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &m, 1, 0));
+	EXPECT_EQ(1, lsw_cancel_timer(&m));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &m, 1, 0));
+	EXPECT_EQ(1, lsw_set_timer(&m, ~0ull, 0, 0));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &m, 1, 0));
+	EXPECT_EQ(0, ioctl(m.fd, LSW_IOC_TIMER_QUERY, &info));
+	EXPECT_EQ(INT64_MAX, info.remaining);
+
+	/* cancelled in time */
+	EXPECT_EQ(0, lsw_set_timer(&t, 100 * MS, 0, 0));
+	EXPECT_EQ(0, lsw_cancel_timer(&t));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &t, 1, in_ms(150)));
+
+	/* closed in time */
+	EXPECT_EQ(0, lsw_set_timer(&t, MS, 1, 0));
+	close(t.fd);
+	close(m.fd);
+	close(e.fd);
+
+	/* reserved: only for those who know what they do */
+	ASSERT_EQ(0, lsw_timer(&dev, &t, 0));
+	EXPECT_EQ(0, lsw_set_timer(&t, 0, 0, 0));
+	EXPECT_EQ(1, lsw_set_timer(&t, 0, 1, LSW_TIMER_RESERVE));
+	EXPECT_EQ(-EBUSY, lsw_set_timer(&t, 0, 0, 0));
+	EXPECT_EQ(-EBUSY, lsw_set_timer(&t, 0, 0, LSW_TIMER_RESERVE));
+	EXPECT_EQ(-EBUSY, lsw_cancel_timer(&t));
+	EXPECT_EQ(-1, ioctl(t.fd, LSW_IOC_TIMER_QUERY, &info));
+	EXPECT_EQ(EBUSY, errno);
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &t, 1, in_ms(20)));
+	EXPECT_EQ(0, ioctl(t.fd, NTSYNC_IOC_EVENT_SET, &val));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &t, 1, 0));
+	EXPECT_EQ(0, lsw_set_timer(&t, 0, 0, LSW_TIMER_OVERRIDE));
+	EXPECT_EQ(1, lsw_set_timer(&t, 0, 0, 0));
+	close(t.fd);
+}
+
+TEST_F(dev, timer_period)
+{
+	struct lsw_handle t, e, port, packet;
+	struct lsw_timer_info info;
+	struct lsw_packet pkt;
+	struct job job = { .n = 2, .all = 1, .owner = 1, .timeout = in_ms(10000) };
+	uint64_t start;
+	int i;
+
+	ASSERT_EQ(0, lsw_timer(&dev, &t, 0));
+	start = lsw_now();
+	EXPECT_EQ(0, lsw_set_timer(&t, 30 * MS, 20, 0));
+	for (i = 0; i < 5; i++)
+		EXPECT_EQ(0, lsw_wait_one(&dev, &t, 1, in_ms(5000)));
+	EXPECT_GE(lsw_now() - start, 110 * MS);
+
+	/* those that nobody has waited for count once, and the rhythm is kept */
+	start = lsw_now();
+	EXPECT_EQ(0, lsw_set_timer(&t, 30 * MS, 100, 0));
+	sleep_ms(270);
+	EXPECT_EQ(0, ioctl(t.fd, LSW_IOC_TIMER_QUERY, &info));
+	EXPECT_EQ(1, info.signaled);
+	EXPECT_GT(info.remaining, 0);
+	EXPECT_LE(info.remaining, 100 * MS);
+	EXPECT_EQ(1, kernel_owned(&t));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &t, 1, 0));
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &t, 1, 0));
+	EXPECT_EQ(0, lsw_wait_one(&dev, &t, 1, in_ms(5000)));
+	EXPECT_LE((lsw_now() - start - 30 * MS) % (100 * MS), 60 * MS);
+
+	/* the clock can be set, but matters only for the first time */
+	EXPECT_EQ(0, lsw_set_timer(&t, realtime() + 10 * MS, 10, LSW_TIMER_ABSOLUTE));
+	for (i = 0; i < 3; i++)
+		EXPECT_EQ(0, lsw_wait_one(&dev, &t, 1, in_ms(5000)));
+
+	/* as one of several objects */
+	ASSERT_EQ(0, lsw_event(&dev, &e, 0, 0));
+	job.objs[0] = &t;
+	job.objs[1] = &e;
+	pthread_create(&job.thread, NULL, wait_fn, &job);
+	sleep_ms(50);
+	EXPECT_EQ(0, job.done);
+	EXPECT_EQ(0, lsw_set_event(&e));
+	pthread_join(job.thread, NULL);
+	EXPECT_EQ(0, job.ret);
+	job.done = 0;
+	EXPECT_LE(0, lsw_set_timer(&t, 50 * MS, 0, 0));
+	EXPECT_EQ(0, lsw_set_event(&e));
+	pthread_create(&job.thread, NULL, wait_fn, &job);
+	pthread_join(job.thread, NULL);
+	EXPECT_EQ(0, job.ret);
+	EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &e, 1, 0));
+
+	/* with a packet instead of a thread */
+	ASSERT_EQ(0, lsw_port(&dev, &port));
+	ASSERT_EQ(0, lsw_wait_packet(&dev, &packet));
+	EXPECT_EQ(0, lsw_set_timer(&t, 10 * MS, 5, 0));
+	for (i = 0; i < 4; i++) {
+		EXPECT_LE(0, lsw_associate(&packet, &port, &t, i, 0));
+		EXPECT_EQ(1, lsw_remove(&port, &pkt, 1, in_ms(5000), NULL));
+		EXPECT_EQ(i, pkt.key);
+	}
+	/* the packet keeps the timer alive */
+	EXPECT_LE(0, lsw_set_timer(&t, 30 * MS, 0, 0));
+	EXPECT_EQ(0, lsw_associate(&packet, &port, &t, 7, 0));
+	close(t.fd);
+	EXPECT_EQ(1, lsw_remove(&port, &pkt, 1, in_ms(5000), NULL));
+	EXPECT_EQ(7, pkt.key);
+	close(packet.fd);
+	close(port.fd);
+	close(e.fd);
+}
+
+static struct lsw_handle g_timers[2];
+
+static void *timer_abuse_fn(void *arg)
+{
+	unsigned int seed = (long)arg;
+
+	while (!stop) {
+		struct lsw_handle *t = &g_timers[rand_r(&seed) % 2];
+
+		switch (rand_r(&seed) % 4) {
+		case 0: lsw_cancel_timer(t); break;
+		case 1: lsw_set_timer(t, realtime() + rand_r(&seed) % 50000, 0,
+				      LSW_TIMER_ABSOLUTE); break;
+		default: lsw_set_timer(t, rand_r(&seed) % 50000, rand_r(&seed) % 2, 0); break;
+		}
+	}
+	return NULL;
+}
+
+/* Setting it over and over while it expires: the last word counts. */
+TEST_F_TIMEOUT(dev, stress_timer, 300)
+{
+	struct lsw_handle *any[2] = { &g_timers[0], &g_timers[1] };
+	pthread_t threads[3];
+	uint64_t end;
+	uint32_t index;
+	int i, n = 0;
+
+	ASSERT_EQ(0, lsw_timer(&dev, &g_timers[0], 0));
+	ASSERT_EQ(0, lsw_timer(&dev, &g_timers[1], 0));
+	stop = 0;
+	for (i = 0; i < 3; i++)
+		pthread_create(&threads[i], NULL, timer_abuse_fn, (void *)(long)(i + 1));
+	end = in_ms(3000);
+	while (lsw_now() < end) {
+		if (!lsw_wait_objs(&dev, any, 2, n & 1, 1, in_ms(10), NULL, &index))
+			n++;
+	}
+	stop = 1;
+	for (i = 0; i < 3; i++)
+		pthread_join(threads[i], NULL);
+	EXPECT_GT(n, 0);
+	for (i = 0; i < 200; i++) {
+		lsw_set_timer(&g_timers[0], 100000, i & 1, 0);
+		lsw_set_timer(&g_timers[0], 200000 + i * 1000, 0, 0);
+		EXPECT_EQ(0, lsw_wait_one(&dev, &g_timers[0], 1, in_ms(5000)));
+		lsw_set_timer(&g_timers[0], i * 500, 1, 0);
+		lsw_cancel_timer(&g_timers[0]);
+		lsw_set_timer(&g_timers[0], ~0ull, 0, 0);
+		EXPECT_EQ(-ETIMEDOUT, lsw_wait_one(&dev, &g_timers[0], 1, 0));
+	}
+	close(g_timers[0].fd);
+	close(g_timers[1].fd);
+}
+
 /* ---- raw system calls --------------------------------------------- */
 
 /*

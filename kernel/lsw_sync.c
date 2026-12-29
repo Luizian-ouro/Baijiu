@@ -95,6 +95,24 @@ struct lsw_wake {
 };
 
 /*
+ * An event that is a timer.  Everything but the hrtimers, which have locks of
+ * their own, is protected by the lock of the object.
+ *
+ * If it is periodic and nobody takes notice of it, being signaled once more
+ * makes no difference.  Then it stops, and goes on when its state is consumed,
+ * which user space can't do on its own in this case.
+ */
+struct lsw_timer {
+	struct hrtimer mono, real;
+	struct lsw_obj *obj;
+	ktime_t due;		/* the next time; KTIME_MAX: never */
+	u32 period;		/* in ms */
+	bool realtime;		/* due is CLOCK_REALTIME */
+	bool armed;
+	bool reserved;
+};
+
+/*
  * These two are private to the scheduler, but default_wake_function() is there
  * for everybody and takes them.  They have had these values since Linux 6.6;
  * look them up in kernel/sched/sched.h before raising the version below.
@@ -200,7 +218,7 @@ static void obj_store(struct lsw_obj *obj)
 	lockdep_assert_held(&obj->lock);
 
 	obj->kowned = !list_empty(&obj->any_waiters) || obj->all_count ||
-		      obj->type == LSW_OBJ_PORT;
+		      obj->type == LSW_OBJ_PORT || (obj->timer && obj->timer->period);
 
 	if (obj->type == LSW_OBJ_MUTEX) {
 		if (obj->owner & ~(u32)LSW_STATE_OWNER_MASK)
@@ -225,26 +243,29 @@ static bool obj_lock(struct lsw_obj *obj)
 
 	for (;;) {
 		if (unlikely(READ_ONCE(obj->all_count))) {
-			spin_lock(&inst->all_lock);
+			spin_lock_bh(&inst->all_lock);
 			spin_lock_nest_lock(&obj->lock, &inst->all_lock);
 			obj_load(obj);
 			return true;
 		}
-		spin_lock(&obj->lock);
+		spin_lock_bh(&obj->lock);
 		if (likely(!obj->all_count)) {
 			obj_load(obj);
 			return false;
 		}
-		spin_unlock(&obj->lock);
+		spin_unlock_bh(&obj->lock);
 	}
 }
 
 static void obj_unlock(struct lsw_obj *obj, bool all)
 {
 	obj_store(obj);
-	spin_unlock(&obj->lock);
-	if (all)
-		spin_unlock(&obj->inst->all_lock);
+	if (all) {
+		spin_unlock(&obj->lock);
+		spin_unlock_bh(&obj->inst->all_lock);
+	} else {
+		spin_unlock_bh(&obj->lock);
+	}
 }
 
 static bool obj_signaled(const struct lsw_obj *obj, u32 owner)
@@ -278,6 +299,33 @@ static struct lsw_msg *port_pop(struct lsw_obj *port)
 	return msg;
 }
 
+static void timer_start(struct lsw_timer *t)
+{
+	t->armed = true;
+	hrtimer_start(t->realtime ? &t->real : &t->mono, t->due, HRTIMER_MODE_ABS_SOFT);
+}
+
+/* Set ->due of a periodic timer to the next time that is not over yet. */
+static void timer_advance(struct lsw_timer *t)
+{
+	u64 period = (u64)t->period * NSEC_PER_MSEC;
+	ktime_t now = ktime_get();
+
+	if (t->due <= now)
+		t->due += (div64_u64(now - t->due, period) + 1) * period;
+}
+
+/* @obj is not signaled any more. */
+static void timer_resume(struct lsw_obj *obj)
+{
+	struct lsw_timer *t = obj->timer;
+
+	if (t && t->period && !t->armed) {
+		timer_advance(t);
+		timer_start(t);
+	}
+}
+
 /* A wait by @w has been satisfied by @obj: apply the side effects. */
 static void obj_consume(struct lsw_obj *obj, struct lsw_waiter *w)
 {
@@ -293,8 +341,10 @@ static void obj_consume(struct lsw_obj *obj, struct lsw_waiter *w)
 		obj->count++;
 		break;
 	case LSW_OBJ_EVENT:
-		if (!obj->manual)
-			obj->count = 0;
+		if (obj->manual)
+			break;
+		obj->count = 0;
+		timer_resume(obj);
 		break;
 	case LSW_OBJ_PORT:
 		if (!w->remove)
@@ -449,7 +499,8 @@ static void wake_flush(struct lsw_wake *wake, bool sync)
 		wake->wpkts = p->next;
 		wpkt_post(p, wake);
 		kref_put(&p->ref, wpkt_free);
-		cond_resched();	/* any number of them can wait for one object */
+		if (in_task())	/* any number of them can wait for one object */
+			cond_resched();
 	}
 	wake_threads(wake, sync);
 }
@@ -522,6 +573,34 @@ static int mutant_kill(struct lsw_obj *obj, u32 owner, struct lsw_wake *wake)
 	return ret;
 }
 
+/* A thread has ended: whoever waits for one of its mutexes has to know. */
+long lsw_abandon(struct lsw_inst *inst, void __user *argp)
+{
+	struct lsw_obj *obj;
+	u32 owner;
+
+	if (get_user(owner, (u32 __user *)argp))
+		return -EFAULT;
+	if (!owner)
+		return -EINVAL;
+
+	mutex_lock(&inst->mutants_lock);
+	list_for_each_entry(obj, &inst->mutants, mutant) {
+		u64 word = atomic64_read(obj->state);
+
+		/* it has hardly any of them */
+		if (((word >> LSW_STATE_OWNER_SHIFT ^ owner) & LSW_STATE_OWNER_MASK) == 0) {
+			struct lsw_wake wake = { };
+
+			mutant_kill(obj, owner, &wake);
+			wake_flush(&wake, false);
+		}
+		cond_resched();
+	}
+	mutex_unlock(&inst->mutants_lock);
+	return 0;
+}
+
 enum event_op { EVENT_SET, EVENT_RESET, EVENT_PULSE };
 
 static int event_op(struct lsw_obj *obj, enum event_op op, u32 *prev,
@@ -542,8 +621,148 @@ static int event_op(struct lsw_obj *obj, enum event_op op, u32 *prev,
 		if (op == EVENT_PULSE)
 			obj->count = 0;
 	}
+	if (!obj->count)
+		timer_resume(obj);
 	obj_unlock(obj, all);
 	return 0;
+}
+
+/* ---- timers ------------------------------------------------------- */
+
+/* The time has come.  Called with the object locked. */
+static void timer_expire(struct lsw_timer *t, bool all, struct lsw_wake *wake)
+{
+	struct lsw_obj *obj = t->obj;
+
+	t->armed = false;
+	if (t->period && t->realtime) {
+		/* only the first time was that of a clock which can be set */
+		t->realtime = false;
+		t->due = ktime_get();
+	}
+	obj->count = 1;
+	obj_wake(obj, all, wake);	/* starts it again if somebody waits */
+}
+
+static enum hrtimer_restart timer_fn(struct lsw_timer *t, bool realtime)
+{
+	struct lsw_wake wake = { };
+	bool all;
+
+	all = obj_lock(t->obj);
+	/* somebody may have been faster and stopped it or set it anew */
+	if (t->armed && t->realtime == realtime) {
+		if ((realtime ? ktime_get_real() : ktime_get()) >= t->due)
+			timer_expire(t, all, &wake);
+		else
+			timer_start(t);
+	}
+	obj_unlock(t->obj, all);
+	wake_flush(&wake, false);
+	return HRTIMER_NORESTART;
+}
+
+static enum hrtimer_restart timer_mono_fn(struct hrtimer *timer)
+{
+	return timer_fn(container_of(timer, struct lsw_timer, mono), false);
+}
+
+static enum hrtimer_restart timer_real_fn(struct hrtimer *timer)
+{
+	return timer_fn(container_of(timer, struct lsw_timer, real), true);
+}
+
+static void timer_stop(struct lsw_timer *t)
+{
+	/* if it runs already, it waits for the lock and will see this */
+	t->armed = false;
+	hrtimer_try_to_cancel(t->realtime ? &t->real : &t->mono);
+}
+
+static long timer_set(struct lsw_obj *obj, void __user *argp)
+{
+	struct lsw_timer_args __user *uargs = argp;
+	struct lsw_timer *t = obj->timer;
+	struct lsw_wake wake = { };
+	struct lsw_timer_args args;
+	ktime_t now, due;
+	bool all;
+
+	if (!t)
+		return -EINVAL;
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (args.pad || (args.flags & ~(LSW_TIMER_ABSOLUTE | LSW_TIMER_OVERRIDE |
+					LSW_TIMER_RESERVE)))
+		return -EINVAL;
+	due = min_t(u64, args.due, KTIME_MAX);
+
+	all = obj_lock(obj);
+	if (t->reserved && !(args.flags & LSW_TIMER_OVERRIDE)) {
+		obj_unlock(obj, all);
+		return -EBUSY;
+	}
+	timer_stop(t);
+	args.signaled = obj->count;
+	obj->count = 0;
+	t->reserved = args.flags & LSW_TIMER_RESERVE;
+	t->realtime = args.flags & LSW_TIMER_ABSOLUTE;
+	t->period = obj->manual || t->reserved ? 0 : args.period;
+	now = t->realtime ? ktime_get_real() : ktime_get();
+	t->due = t->realtime ? due : ktime_add_safe(now, due);
+	if (t->reserved || t->due == KTIME_MAX)
+		t->period = 0;
+	else if (t->due <= now)
+		timer_expire(t, all, &wake);
+	else
+		timer_start(t);
+	obj_unlock(obj, all);
+	wake_flush(&wake, false);
+	return put_user(args.signaled, &uargs->signaled);
+}
+
+static long timer_cancel(struct lsw_obj *obj, u32 __user *argp)
+{
+	struct lsw_timer *t = obj->timer;
+	u32 signaled;
+	bool all;
+
+	if (!t)
+		return -EINVAL;
+	all = obj_lock(obj);
+	if (t->reserved) {
+		obj_unlock(obj, all);
+		return -EBUSY;
+	}
+	timer_stop(t);
+	t->period = 0;
+	signaled = obj->count;
+	obj_unlock(obj, all);
+	return put_user(signaled, argp);
+}
+
+static long timer_query(struct lsw_obj *obj, void __user *argp)
+{
+	struct lsw_timer *t = obj->timer;
+	struct lsw_timer_info info = { };
+	bool all;
+
+	if (!t)
+		return -EINVAL;
+	all = obj_lock(obj);
+	if (t->reserved) {
+		obj_unlock(obj, all);
+		return -EBUSY;
+	}
+	if (t->period && !t->armed)
+		timer_advance(t);
+	if (t->due == KTIME_MAX)
+		info.remaining = S64_MAX;
+	else
+		info.remaining = t->due - (t->realtime ? ktime_get_real() : ktime_get());
+	info.signaled = obj->count;
+	obj_unlock(obj, all);
+	return copy_to_user(argp, &info, sizeof(info)) ? -EFAULT : 0;
 }
 
 /* The "signal" half of SignalObjectAndWait. */
@@ -674,7 +893,7 @@ static void waiter_dequeue(struct lsw_inst *inst, struct lsw_waiter *w, u32 tota
 		return;
 
 	if (w->all) {
-		spin_lock(&inst->all_lock);
+		spin_lock_bh(&inst->all_lock);
 		for (i = 0; i < w->count; i++) {
 			struct lsw_wentry *e = &w->entries[i];
 
@@ -688,7 +907,7 @@ static void waiter_dequeue(struct lsw_inst *inst, struct lsw_waiter *w, u32 tota
 			obj_store(e->obj);
 			spin_unlock(&e->obj->lock);
 		}
-		spin_unlock(&inst->all_lock);
+		spin_unlock_bh(&inst->all_lock);
 		i = w->count;		/* the alert event is on an "any" list */
 	} else {
 		i = 0;
@@ -752,7 +971,7 @@ static void queue_all(struct lsw_inst *inst, struct lsw_waiter *w, bool queue)
 {
 	u32 i;
 
-	spin_lock(&inst->all_lock);
+	spin_lock_bh(&inst->all_lock);
 	if (!try_wake_all(inst, w, NULL, NULL) && queue) {
 		for (i = 0; i < w->count; i++) {
 			struct lsw_wentry *e = &w->entries[i];
@@ -773,7 +992,7 @@ static void queue_all(struct lsw_inst *inst, struct lsw_waiter *w, bool queue)
 		 */
 		try_wake_all(inst, w, NULL, NULL);
 	}
-	spin_unlock(&inst->all_lock);
+	spin_unlock_bh(&inst->all_lock);
 }
 
 /*
@@ -1288,6 +1507,13 @@ static long obj_ioctl(struct file *file, unsigned int cmd, unsigned long parm)
 	case LSW_IOC_WAIT_PACKET_CANCEL:
 		return wpkt_cancel_ioctl(obj, argp);
 
+	case LSW_IOC_TIMER_SET:
+		return timer_set(obj, argp);
+	case LSW_IOC_TIMER_CANCEL:
+		return timer_cancel(obj, argp);
+	case LSW_IOC_TIMER_QUERY:
+		return timer_query(obj, argp);
+
 	default:
 		return -ENOIOCTLCMD;
 	}
@@ -1302,11 +1528,21 @@ static void free_obj(struct lsw_obj *obj)
 {
 	struct lsw_msg *msg, *next;
 
+	if (!list_empty(&obj->mutant)) {
+		mutex_lock(&obj->inst->mutants_lock);
+		list_del(&obj->mutant);
+		mutex_unlock(&obj->inst->mutants_lock);
+	}
 	if (obj->wpkt) {
 		mutex_lock(&obj->wpkt->mutex);
 		wpkt_cancel(obj->wpkt, true, true);
 		mutex_unlock(&obj->wpkt->mutex);
 		kref_put(&obj->wpkt->ref, wpkt_free);
+	}
+	if (obj->timer) {
+		hrtimer_cancel(&obj->timer->mono);
+		hrtimer_cancel(&obj->timer->real);
+		kfree(obj->timer);
 	}
 	/* those of wait packets are gone, they hold a reference to the port */
 	list_for_each_entry_safe(msg, next, &obj->msgs, node) {
@@ -1342,6 +1578,7 @@ static struct lsw_obj *alloc_obj(struct lsw_inst *inst, enum lsw_obj_type type)
 	INIT_LIST_HEAD(&obj->any_waiters);
 	INIT_LIST_HEAD(&obj->all_waiters);
 	INIT_LIST_HEAD(&obj->msgs);
+	INIT_LIST_HEAD(&obj->mutant);
 	obj->type = type;
 	obj->inst = inst;
 	lsw_inst_get(inst);
@@ -1360,9 +1597,9 @@ static long install_obj(struct lsw_obj *obj)
 	struct file *file;
 	int fd;
 
-	spin_lock(&obj->lock);
+	spin_lock_bh(&obj->lock);
 	obj_store(obj);
-	spin_unlock(&obj->lock);
+	spin_unlock_bh(&obj->lock);
 
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0) {
@@ -1411,6 +1648,9 @@ long lsw_create_mutex(struct lsw_inst *inst, void __user *argp)
 		return -ENOMEM;
 	obj->count = args.count;
 	obj->owner = args.owner;
+	mutex_lock(&inst->mutants_lock);
+	list_add(&obj->mutant, &inst->mutants);
+	mutex_unlock(&inst->mutants_lock);
 	return install_obj(obj);
 }
 
@@ -1458,6 +1698,41 @@ long lsw_create_wait_packet(struct lsw_inst *inst)
 		return -ENOMEM;
 	}
 	obj->wpkt = p;
+	return install_obj(obj);
+}
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
+static void hrtimer_setup(struct hrtimer *timer,
+			  enum hrtimer_restart (*function)(struct hrtimer *),
+			  clockid_t clock, enum hrtimer_mode mode)
+{
+	hrtimer_init(timer, clock, mode);
+	timer->function = function;
+}
+#endif
+
+long lsw_create_timer(struct lsw_inst *inst, void __user *argp)
+{
+	struct lsw_timer *t;
+	struct lsw_obj *obj;
+	u32 manual;
+
+	if (get_user(manual, (u32 __user *)argp))
+		return -EFAULT;
+	t = kzalloc(sizeof(*t), GFP_KERNEL_ACCOUNT);
+	if (!t)
+		return -ENOMEM;
+	hrtimer_setup(&t->mono, timer_mono_fn, CLOCK_MONOTONIC, HRTIMER_MODE_ABS_SOFT);
+	hrtimer_setup(&t->real, timer_real_fn, CLOCK_REALTIME, HRTIMER_MODE_ABS_SOFT);
+
+	obj = alloc_obj(inst, LSW_OBJ_EVENT);
+	if (!obj) {
+		kfree(t);
+		return -ENOMEM;
+	}
+	obj->manual = !!manual;
+	obj->timer = t;
+	t->obj = obj;
 	return install_obj(obj);
 }
 

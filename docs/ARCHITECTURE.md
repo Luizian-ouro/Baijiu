@@ -68,6 +68,16 @@ their timers, WinUI 3 for its event loop. In `lsw.ko` such a packet stands in th
 like a thread would, and whoever signals the object passes it on to the port once all locks are
 dropped. Without the module, a thread of the program's own thread pool does the waiting.
 
+**Waitable timers** (`CreateWaitableTimer()`) are events with a timer of the kernel attached to them. Frame
+limiters, audio engines and event loops set, cancel and query them all the time, which takes a system call
+each in place of a request, and the kernel wakes the waiting thread itself when the time has come, without a
+detour through the server. A periodic timer that nobody waits for expires once and then rests until somebody
+does, without losing its rhythm. Timers with an APC function stay with the server, which queues the APC. The
+server reserves such a timer in the module, so other processes with a handle of it notice.
+
+**Threads that end** abandon their mutexes. One call to the module does that for all of them, also for one
+without any handle left that another thread still waits for.
+
 **Signal and wait in one call**, for `SignalObjectAndWait()`.
 
 ## Requests to `wineserver` (`kernel/lsw_call.c`)

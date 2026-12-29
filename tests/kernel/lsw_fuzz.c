@@ -117,7 +117,8 @@ static void create(struct rng *r)
 
 	struct lsw_channel_args channel = { rnd(r) };
 
-	switch (rnd(r) % 10) {
+	switch (rnd(r) % 11) {
+	case 10: replace(r, ioctl(dev.fd, LSW_IOC_CREATE_TIMER, &event.manual)); break;
 	case 6: replace(r, ioctl(dev.fd, LSW_IOC_CREATE_SERVER)); break;
 	case 7: case 8:
 		replace(r, ioctl(pick(r), LSW_IOC_SERVER_CREATE_CHANNEL,
@@ -194,6 +195,35 @@ static void do_wait_packet(struct rng *r)
 		else
 			ioctl(pick(r), LSW_IOC_WAIT_PACKET_CANCEL,
 			      rnd(r) % 64 ? (void *)&remove : (void *)(uintptr_t)rnd(r));
+}
+
+static void do_timer(struct rng *r)
+{
+	struct lsw_timer_args a = {
+		.due = rnd(r) % 16 ? rnd(r) % 100000 : (uint64_t)val(r) << 32 | val(r),
+		.period = rnd(r) % 16 ? rnd(r) % 2 : val(r),
+		.flags = rnd(r) % 8 ? 0 : rnd(r) % 9,
+	};
+	struct lsw_timer_info info;
+	struct timespec ts;
+	uint32_t i, prev;
+
+	if (a.flags & LSW_TIMER_ABSOLUTE) {
+		clock_gettime(CLOCK_REALTIME, &ts);
+		a.due += ts.tv_sec * 1000000000ull + ts.tv_nsec;
+	}
+	for (i = 0; i < 16; i++) {
+		int fd = pick(r);
+
+		switch (rnd(r) % 8) {
+		case 0: ioctl(fd, LSW_IOC_TIMER_CANCEL, &prev); break;
+		case 1: ioctl(fd, LSW_IOC_TIMER_QUERY, &info); break;
+		default:
+			ioctl(fd, LSW_IOC_TIMER_SET,
+			      rnd(r) % 64 ? (void *)&a : (void *)(uintptr_t)rnd(r));
+			break;
+		}
+	}
 }
 
 static uint64_t bad(struct rng *r, void *ptr)
@@ -286,7 +316,9 @@ static void *thread(void *arg)
 	for (i = 0; ; i++) {
 		if (!(i & 63) && time(NULL) >= end)
 			return NULL;
-		switch (rnd(&r) % 22) {
+		switch (rnd(&r) % 25) {
+		case 22: case 23: do_timer(&r); break;
+		case 24: { uint32_t owner = rnd(&r) % 8; ioctl(dev.fd, LSW_IOC_ABANDON, &owner); break; }
 		case 16 ... 21: do_call(&r); break;
 		case 0: case 1: create(&r); break;
 		case 2: send_fd(pick(&r)); break;

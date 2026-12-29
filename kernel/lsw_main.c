@@ -251,6 +251,8 @@ static int lsw_open(struct inode *inode, struct file *file)
 	}
 	kref_init(&inst->ref);
 	spin_lock_init(&inst->all_lock);
+	mutex_init(&inst->mutants_lock);
+	INIT_LIST_HEAD(&inst->mutants);
 	mutex_init(&inst->arena_lock);
 	ida_init(&inst->slots);
 
@@ -269,7 +271,8 @@ static long lsw_get_version(void __user *argp)
 	struct lsw_version_args args = {
 		.abi = LSW_ABI_VERSION,
 		.features = LSW_FEAT_ARENA | LSW_FEAT_PORTS | LSW_FEAT_SIGNAL_WAIT |
-			    LSW_FEAT_WAIT_PACKETS | LSW_FEAT_CALLS,
+			    LSW_FEAT_WAIT_PACKETS | LSW_FEAT_CALLS |
+			    LSW_FEAT_TIMERS | LSW_FEAT_ABANDON,
 		.arena_size = (u64)LSW_ARENA_PAGES * PAGE_SIZE,
 	};
 
@@ -302,6 +305,10 @@ static long lsw_ioctl(struct file *file, unsigned int cmd, unsigned long parm)
 		return lsw_create_port(inst);
 	case LSW_IOC_CREATE_WAIT_PACKET:
 		return lsw_create_wait_packet(inst);
+	case LSW_IOC_CREATE_TIMER:
+		return lsw_create_timer(inst, argp);
+	case LSW_IOC_ABANDON:
+		return lsw_abandon(inst, argp);
 	case LSW_IOC_CREATE_SERVER:
 		return lsw_create_server();
 	default:
