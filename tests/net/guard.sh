@@ -1,6 +1,9 @@
 #!/bin/bash
 # net.allow_l2: what a prefix that says no gets.  Without Wine, only the host
 # side can be tested; the rest says so and exits 2.
+#
+# The "sh -c" parts are POSIX on purpose: the runner's /bin/sh is dash, where a
+# herestring is a syntax error, and this script's own shell is bash.
 top=$(cd "$(dirname "$0")/../.." && pwd)
 bin=${BIN:-$top/build/tools}
 lsw=$bin/lsw
@@ -88,23 +91,17 @@ export PATH=$tmp/stub:$LSW_ROOT/bin:$bin:$PATH
 for command in frames capture divert; do
 	check_status "$command is refused with 0" 13 env LSW_NET_ALLOW_L2=0 "$net" "$command"
 	check "and says why" sh -c '
-		out=$(LSW_NET_ALLOW_L2=0 "$1" "$2" 2>&1)
-		grep -qx "lsw-net: layer 2 is disabled for this prefix" <<< "$out"' sh "$net" "$command"
+		LSW_NET_ALLOW_L2=0 "$1" "$2" 2>&1 |
+			grep -qx "lsw-net: layer 2 is disabled for this prefix"' sh "$net" "$command"
 done
 for command in frames capture divert; do
 	check "$command without the variable is not refused" sh -c '
-		out=$("$1" "$2" 2>&1)
-		grep -q "layer 2 is disabled" <<< "$out" && exit 1
-		exit 0' sh "$net" "$command"
+		! "$1" "$2" 2>&1 | grep -q "layer 2 is disabled"' sh "$net" "$command"
 done
 check "nor with 1" sh -c '
-	out=$(LSW_NET_ALLOW_L2=1 "$1" frames 2>&1)
-	grep -q "layer 2 is disabled" <<< "$out" && exit 1
-	exit 0' sh "$net"
+	! LSW_NET_ALLOW_L2=1 "$1" frames 2>&1 | grep -q "layer 2 is disabled"' sh "$net"
 check "the other commands do not care" sh -c '
-	out=$(LSW_NET_ALLOW_L2=0 "$1" 2>&1)
-	grep -q "layer 2 is disabled" <<< "$out" && exit 1
-	exit 0' sh "$net"
+	! LSW_NET_ALLOW_L2=0 "$1" 2>&1 | grep -q "layer 2 is disabled"' sh "$net"
 
 # ---- what the launcher passes on ------------------------------------
 
