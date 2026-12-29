@@ -2,7 +2,19 @@
 /* Files on normal drives: what programs expect beyond what Wine does (fsdrive.c has the basics) */
 #include "wintest.h"
 #include <winioctl.h>
+#include <ddk/mountmgr.h>
+#include <psapi.h>
 #include <stddef.h>
+
+#ifndef STATUS_INFO_LENGTH_MISMATCH
+#define STATUS_INFO_LENGTH_MISMATCH ((NTSTATUS)0xc0000004)
+#endif
+#ifndef STATUS_LOCK_NOT_GRANTED
+#define STATUS_LOCK_NOT_GRANTED ((NTSTATUS)0xc0000055)
+#endif
+#ifndef STATUS_BUFFER_OVERFLOW
+#define STATUS_BUFFER_OVERFLOW ((NTSTATUS)0x80000005)
+#endif
 
 static WCHAR dir[MAX_PATH], self[MAX_PATH];
 
@@ -70,6 +82,9 @@ static void test_lock_waits(void)
 	/* without a conflict it's done at once */
 	CHECK(LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov[0]));
 	CHECK(WaitForSingleObject(ov[0].hEvent, 0) == WAIT_OBJECT_0);
+	/* this has a status of its own, not that of reads and writes */
+	status = lock(b, NULL, NULL, NULL, &io, &offset, &count, NULL, TRUE, TRUE);
+	CHECK(status == STATUS_LOCK_NOT_GRANTED, "%#lx", status);
 
 	/* shared ones all get the lock when the exclusive one goes, the exclusive one behind them has to wait */
 	CHECK(PENDING(LockFileEx(b, 0, 0, 5, 0, &ov[1])));
@@ -255,6 +270,112 @@ static void test_volume_names(void)
 	CHECK(handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND);
 }
 
+/* which drive a device is, as programs find out that got the name of a file from the system */
+static WCHAR get_device_letter(const WCHAR *device)
+{
+	static ULONGLONG in[64], out[2048];
+	MOUNTMGR_MOUNT_POINTS *points = (MOUNTMGR_MOUNT_POINTS *)out;
+	MOUNTMGR_MOUNT_POINT *point = (MOUNTMGR_MOUNT_POINT *)in;
+	HANDLE manager = CreateFileW(MOUNTMGR_DOS_DEVICE_NAME, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+				     OPEN_EXISTING, 0, NULL);
+	DWORD size = 0, i;
+	WCHAR ret = 0;
+
+	memset(point, 0, sizeof(*point));
+	point->DeviceNameOffset = sizeof(*point);
+	point->DeviceNameLength = lstrlenW(device) * sizeof(WCHAR);
+	memcpy(point + 1, device, point->DeviceNameLength);
+	CHECK(DeviceIoControl(manager, IOCTL_MOUNTMGR_QUERY_POINTS, point, sizeof(*point) + point->DeviceNameLength,
+			      points, sizeof(out), &size, NULL));
+	for (i = 0; size && i < points->NumberOfMountPoints; i++) {
+		const WCHAR *link = (WCHAR *)((char *)points + points->MountPoints[i].SymbolicLinkNameOffset);
+
+		if (points->MountPoints[i].SymbolicLinkNameLength == 14 * sizeof(WCHAR) &&
+		    !memcmp(link, L"\\DosDevices\\", 12 * sizeof(WCHAR)))
+			ret = link[12];
+	}
+	CloseHandle(manager);
+	return ret;
+}
+
+/* The object manager has the names of devices, and the DOS names come from the mount manager. */
+static void test_object_names(void)
+{
+	static ULONGLONG buffer[1024];
+	NTSTATUS (NTAPI *query)(HANDLE, int, void *, ULONG, ULONG *) =
+		(void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtQueryObject");
+	NTSTATUS (NTAPI *open)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG) =
+		(void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtOpenFile");
+	UNICODE_STRING *str = (UNICODE_STRING *)buffer;
+	WCHAR file[MAX_PATH], drive[3], device[MAX_PATH], expect[MAX_PATH * 2], name[MAX_PATH * 2];
+	OBJECT_ATTRIBUTES attr = { .Length = sizeof(attr), .Attributes = OBJ_CASE_INSENSITIVE };
+	IO_STATUS_BLOCK io;
+	HANDLE a, b, mapping;
+	ULONG size, needed;
+	NTSTATUS status;
+	void *view;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		if (i == 0)
+			lstrcpyW(file, path(L"object name.txt"));
+		else if (i == 1)
+			lstrcpyW(file, self);
+		else
+			GetWindowsDirectoryW(file, MAX_PATH);
+		lstrcpynW(drive, file, 3);
+		CHECK(QueryDosDeviceW(drive, device, MAX_PATH) && !_wcsnicmp(device, L"\\Device\\", 8), "%ls", device);
+		swprintf(expect, ARRAYSIZE(expect), L"%ls%ls", device, file + 2);
+		a = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+				i ? OPEN_EXISTING : OPEN_ALWAYS, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+		CHECK(a != INVALID_HANDLE_VALUE);
+
+		status = query(a, 1, buffer, sizeof(buffer), &size);
+		CHECK(!status, "%#lx", status);
+		CHECK(!_wcsicmp(str->Buffer, expect), "%ls %ls", str->Buffer, expect);
+		CHECK(str->Length == lstrlenW(expect) * sizeof(WCHAR), "%u", str->Length);
+		CHECK(str->MaximumLength == str->Length + sizeof(WCHAR));
+		CHECK(size == sizeof(*str) + str->MaximumLength, "%lu", size);
+		CHECK(query(a, 1, buffer, 0, &needed) == STATUS_INFO_LENGTH_MISMATCH && needed == size, "%lu", needed);
+		status = query(a, 1, buffer, size - 2, &needed);
+		CHECK(status == STATUS_BUFFER_OVERFLOW && needed == size, "%#lx %lu", status, needed);
+		CHECK(!query(a, 1, buffer, size, &needed) && needed == size, "%lu", needed);
+
+		attr.ObjectName = str;
+		status = open(&b, GENERIC_READ | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			      FILE_SYNCHRONOUS_IO_NONALERT);
+		CHECK(!status, "%#lx", status);
+		size = GetFinalPathNameByHandleW(b, name, ARRAYSIZE(name), VOLUME_NAME_DOS);
+		CHECK(size && !_wcsicmp(name + 4, file), "%ls", name);
+		size = GetFinalPathNameByHandleW(b, name, ARRAYSIZE(name), VOLUME_NAME_NT);
+		CHECK(size && !_wcsicmp(name, expect), "%ls", name);
+		CloseHandle(b);
+
+		if (i == 1) {
+			mapping = CreateFileMappingW(a, NULL, PAGE_READONLY, 0, 0, NULL);
+			view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+			CHECK(GetMappedFileNameW(GetCurrentProcess(), view, name, ARRAYSIZE(name)) &&
+			      !_wcsicmp(name, expect), "%ls", name);
+			UnmapViewOfFile(view);
+			CloseHandle(mapping);
+			CHECK(GetProcessImageFileNameW(GetCurrentProcess(), name, ARRAYSIZE(name)) &&
+			      !_wcsicmp(name, expect), "%ls", name);
+		}
+		CloseHandle(a);
+		CHECK(get_device_letter(device) == drive[0], "%ls %c %ls", device, get_device_letter(device), drive);
+	}
+	DeleteFileW(path(L"object name.txt"));
+
+	/* other files have the names of their devices */
+	a = CreateFileW(L"NUL", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(!query(a, 1, buffer, sizeof(buffer), &size) && !_wcsicmp(str->Buffer, L"\\Device\\Null"), "%ls", str->Buffer);
+	CloseHandle(a);
+	a = CreateNamedPipeW(L"\\\\.\\pipe\\lsw object name", PIPE_ACCESS_DUPLEX, 0, 1, 0, 0, 0, NULL);
+	CHECK(!query(a, 1, buffer, sizeof(buffer), &size) &&
+	      !_wcsicmp(str->Buffer, L"\\Device\\NamedPipe\\lsw object name"), "%ls", str->Buffer);
+	CloseHandle(a);
+}
+
 static void test_find(void)
 {
 	WIN32_FIND_DATAW data;
@@ -425,6 +546,7 @@ int wmain(int argc, WCHAR **argv)
 	CHECK(CreateDirectoryW(dir, NULL));
 	RUN(test_lock_waits);
 	RUN(test_volume_names);
+	RUN(test_object_names);
 	RUN(test_find);
 	RUN(test_attributes);
 	RUN(test_sparse);

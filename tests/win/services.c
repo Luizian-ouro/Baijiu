@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
  * What the service manager remembers about services and does with it: actions after a failure, dependents, security,
- * privileges
+ * privileges, and that `net` waits for them
  *
  *   services64.exe
  *
  * The program is the service, too: `services64.exe service <file>` writes a line to the file each time it starts.
+ * With `slow` as another argument it takes its time to start and to stop, with `broken` it doesn't start.
  */
 
 #include <stdio.h>
@@ -21,7 +22,7 @@
 static SERVICE_STATUS_HANDLE handle;
 static SERVICE_STATUS status = { SERVICE_WIN32_OWN_PROCESS };
 static HANDLE stop_event;
-static WCHAR log_path[MAX_PATH];
+static WCHAR log_path[MAX_PATH], kind[16];
 
 static void set_state( DWORD state, DWORD error )
 {
@@ -57,13 +58,35 @@ static void add_line( const char *text )
     CloseHandle( file );
 }
 
+static void take_time( DWORD state )
+{
+    int i;
+
+    status.dwWaitHint = 1000;
+    for (i = 0; i < 5; i++)
+    {
+        status.dwCheckPoint++;
+        set_state( state, 0 );
+        Sleep( 400 );
+    }
+    status.dwCheckPoint = status.dwWaitHint = 0;
+}
+
 static void WINAPI service_main( DWORD argc, WCHAR **argv )
 {
     handle = RegisterServiceCtrlHandlerExW( NAME, control, NULL );
     stop_event = CreateEventW( NULL, TRUE, FALSE, NULL );
     add_line( "s" );
+    if (!wcscmp( kind, L"broken" ))
+    {
+        status.dwServiceSpecificExitCode = 4711;
+        set_state( SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR );
+        return;
+    }
+    if (!wcscmp( kind, L"slow" )) take_time( SERVICE_START_PENDING );
     set_state( SERVICE_RUNNING, 0 );
     WaitForSingleObject( stop_event, INFINITE );
+    if (!wcscmp( kind, L"slow" )) take_time( SERVICE_STOP_PENDING );
     set_state( SERVICE_STOPPED, 0 );
 }
 
@@ -309,6 +332,82 @@ static void test_dependents( const WCHAR *path )
     CloseServiceHandle( first );
 }
 
+/* the exit code of `net` with these arguments, and what it says */
+static DWORD run_net( const WCHAR *args, char *output, DWORD size )
+{
+    SECURITY_ATTRIBUTES attr = { sizeof(attr), NULL, TRUE };
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    DWORD code = ~0u, len, pos = 0;
+    WCHAR command[200];
+    HANDLE read;
+
+    swprintf( command, ARRAYSIZE(command), L"net %ls", args );
+    CreatePipe( &read, &si.hStdOutput, &attr, 0 );
+    SetHandleInformation( read, HANDLE_FLAG_INHERIT, 0 );
+    si.dwFlags = STARTF_USESTDHANDLES;
+    if (CreateProcessW( NULL, command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi ))
+    {
+        CloseHandle( si.hStdOutput );
+        while (pos < size - 1 && ReadFile( read, output + pos, size - 1 - pos, &len, NULL ) && len) pos += len;
+        WaitForSingleObject( pi.hProcess, 60000 );
+        GetExitCodeProcess( pi.hProcess, &code );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+    }
+    else CloseHandle( si.hStdOutput );
+    output[pos] = 0;
+    CloseHandle( read );
+    return code;
+}
+
+static void test_net( const WCHAR *path )
+{
+    WCHAR command[2 * MAX_PATH + 50];
+    SC_HANDLE slow, broken;
+    char text[1000];
+    ULONGLONG time;
+    DWORD code;
+    int i;
+
+    swprintf( command, ARRAYSIZE(command), L"%ls slow", path );
+    slow = CreateServiceW( manager, L"LswTestSlow", L"LSW's slow service", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+                           SERVICE_DEMAND_START, SERVICE_ERROR_IGNORE, command, NULL, NULL, NULL, NULL, NULL );
+    CHECK( slow != NULL, "error %lu", GetLastError() );
+    swprintf( command, ARRAYSIZE(command), L"%ls broken", path );
+    broken = create_dependent( L"LswTestBroken", command, NULL );
+
+    /* it returns when the service has started or stopped, so that this can be repeated */
+    for (i = 0; i < 2; i++)
+    {
+        time = GetTickCount64();
+        code = run_net( i ? L"start \"LSW's slow service\"" : L"start LswTestSlow", text, sizeof(text) );
+        time = GetTickCount64() - time;
+        CHECK( !code && strstr( text, "LSW's slow service" ), "%lu, %s", code, text );
+        CHECK( wait_state( slow, SERVICE_RUNNING, 0 ) == SERVICE_RUNNING && time >= 1500, "after %llu ms", time );
+        code = run_net( L"start LswTestSlow", text, sizeof(text) );
+        CHECK( code == 2, "%lu, %s", code, text );
+
+        time = GetTickCount64();
+        code = run_net( L"stop LswTestSlow", text, sizeof(text) );
+        time = GetTickCount64() - time;
+        CHECK( !code, "%lu, %s", code, text );
+        CHECK( wait_state( slow, SERVICE_STOPPED, 0 ) == SERVICE_STOPPED && time >= 1500, "after %llu ms", time );
+    }
+    code = run_net( L"stop LswTestSlow", text, sizeof(text) );
+    CHECK( code == 2, "%lu, %s", code, text );
+
+    code = run_net( L"start LswTestBroken", text, sizeof(text) );
+    CHECK( code == 2 && strstr( text, "4711" ), "%lu, %s", code, text );
+    code = run_net( L"start LswTestMissing", text, sizeof(text) );
+    CHECK( code == 2, "%lu, %s", code, text );
+
+    CHECK( DeleteService( slow ), "error %lu", GetLastError() );
+    CHECK( DeleteService( broken ), "error %lu", GetLastError() );
+    CloseServiceHandle( slow );
+    CloseServiceHandle( broken );
+}
+
 static void test_failure( void )
 {
     WCHAR command[MAX_PATH + 100];
@@ -390,12 +489,13 @@ int main( void )
 
     setvbuf( stdout, NULL, _IONBF, 0 );
     argv = CommandLineToArgvW( GetCommandLineW(), &argc );
-    if (argc == 3 && !wcscmp( argv[1], L"service" ))
+    if (argc >= 3 && !wcscmp( argv[1], L"service" ))
     {
         WCHAR name[] = L"";
         SERVICE_TABLE_ENTRYW table[] = { { name, service_main }, { NULL, NULL } };
 
         wcscpy( log_path, argv[2] );
+        if (argc > 3) lstrcpynW( kind, argv[3], ARRAYSIZE(kind) );
         return !StartServiceCtrlDispatcherW( table );
     }
 
@@ -422,6 +522,7 @@ int main( void )
         RUN( test_settings );
         RUN( test_security );
         test_dependents( command );
+        test_net( command );
         RUN( test_failure );
         CHECK( DeleteService( service ), "error %lu", GetLastError() );
         CloseServiceHandle( service );

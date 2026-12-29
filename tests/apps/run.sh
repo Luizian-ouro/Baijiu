@@ -337,6 +337,12 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		done
 		check "OpenVPN tunnel" "openvpn: 0 failures" python3 "$top/tests/net/openvpn.py" "$top/build/tools/lsw" \
 			'C:\Program Files (x86)\OpenVPN\bin\openvpn.exe'
+		# these continue in the background, as a copy of themselves
+		drive=${LSW_PREFIX:-$HOME/.local/share/lsw/prefix}/drive_c
+		check "OpenVPN 2.1.4 removal" "" "$drive/Program Files (x86)/OpenVPN/Uninstall.exe" /S
+		check "TAP driver of 2013, removal" "" "$drive/Program Files/TAP-Windows/Uninstall.exe" /S
+		check "adapters are gone" "gone" sh -c 'for i in $(seq 60); do
+			"$0" reg query "HKLM\\System\\CurrentControlSet\\Enum\\Root\\NET" > /dev/null 2>&1 || { echo gone; exit; }; sleep 2; done' "$top/build/tools/lsw"
 		;;
 	vlan)
 		# the drivers of ZeroTier and SoftEther VPN, for networks over the internet that behave like a local one
