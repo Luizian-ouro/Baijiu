@@ -34,6 +34,9 @@ if [ -f "$kernel" ]; then
 	image=$kernel		# must have 9p, overlayfs and virtio built in
 else
 	image=/boot/vmlinuz-$kernel
+	# Arch and its children keep the image next to the modules
+	[ -f "$image" ] || image=/usr/lib/modules/$kernel/vmlinuz
+	[ -f "$image" ] || { echo "no kernel image for $kernel: $image" >&2; exit 2; }
 	# In dependency order.
 	for m in 9pnet_virtio 9p overlay; do
 		modprobe -S "$kernel" --show-depends "$m" 2>/dev/null |
