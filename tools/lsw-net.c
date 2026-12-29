@@ -20,11 +20,14 @@
  *	lsw-net neigh add|del ADDRESS MAC
  *	lsw-net dns [ADDRESS...] [search DOMAIN...]
  *	lsw-net capture VERSION
+ *	lsw-net frames INDEX
  *
  * A bypass is for the server at the other end of a VPN, which must stay reachable the way it is now,
  * when a route to everything goes into the VPN.  The name servers are given to systemd-resolved.
  *
- * The last one is for drivers that filter packets, see capture.c, and wants a socket instead.
+ * The last two want a socket instead of an interface.  One is for drivers that filter packets, see
+ * capture.c.  The other sends a packet socket back, with which drivers that bind to network adapters
+ * get and send frames of an Ethernet interface.
  *
  * The exit status is an error number.
  */
@@ -33,14 +36,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/filter.h>
 #include <linux/if_addr.h>
+#include <linux/if_ether.h>
 #include <linux/if_link.h>
+#include <linux/if_packet.h>
 #include <linux/if_tun.h>
 #include <linux/ip.h>
 #include <linux/neighbour.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
+#include <net/if_arp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -479,6 +486,56 @@ static int set_dns(int argc, char **argv)
 	return run_resolvectl(args);
 }
 
+static int send_socket(int fd)
+{
+	union {
+		struct cmsghdr hdr;
+		char data[CMSG_SPACE(sizeof(int))];
+	} control = { .hdr = { CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS } };
+	char byte = 0;
+	struct iovec iov = { &byte, 1 };
+	struct msghdr msg = {
+		.msg_iov = &iov, .msg_iovlen = 1,
+		.msg_control = &control, .msg_controllen = sizeof(control)
+	};
+
+	memcpy(CMSG_DATA(&control.hdr), &fd, sizeof(fd));
+	return sendmsg(TUN_FD, &msg, MSG_NOSIGNAL) == 1 ? 0 : errno;
+}
+
+static int frames(int argc, char **argv)
+{
+	/* nothing arrives until the driver has said what it wants */
+	struct sock_filter nothing = BPF_STMT(BPF_RET | BPF_K, 0);
+	struct sock_fprog filter = { 1, &nothing };
+	struct sockaddr_ll addr = { .sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL) };
+	int fd, type, on = 1, size = 4 << 20;
+	socklen_t len = sizeof(type);
+	struct ifreq ifr = { 0 };
+	uint32_t index;
+
+	if (argc != 1 || !parse_number(argv[0], &index) || !index)
+		return usage();
+	if (getsockopt(TUN_FD, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET)
+		return EINVAL;
+	fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, 0);
+	if (fd == -1)
+		return errno;
+	if (!if_indextoname(index, ifr.ifr_name) || ioctl(fd, SIOCGIFHWADDR, &ifr))
+		return errno;
+	if (ifr.ifr_hwaddr.sa_family != ARPHRD_ETHER)
+		return EOPNOTSUPP;
+	addr.sll_ifindex = index;
+	setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof(size));
+	setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &size, sizeof(size));
+	if (setsockopt(fd, SOL_PACKET, PACKET_VNET_HDR, &on, sizeof(on)) ||
+	    setsockopt(fd, SOL_PACKET, PACKET_AUXDATA, &on, sizeof(on)) ||
+	    setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof(filter)) ||
+	    bind(fd, (struct sockaddr *)&addr, sizeof(addr)))
+		return errno;
+	return send_socket(fd);
+}
+
 int main(int argc, char **argv)
 {
 	static const struct {
@@ -493,6 +550,7 @@ int main(int argc, char **argv)
 		{ "neigh", set_neighbour },
 		{ "dns", set_dns },
 		{ "capture", capture },
+		{ "frames", frames },
 	};
 	unsigned int i;
 

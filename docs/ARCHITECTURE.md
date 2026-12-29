@@ -494,8 +494,8 @@ itself, with IGMP or MLD. So `ndis.sys` reads the list again whenever such a pac
 
 Making an interface takes a right that programs shouldn't have. `lsw-net` (`tools/lsw-net.c`) can be given it, a
 small program that only knows a few commands, for interfaces that it has made itself, and only
-for the process that has the file of the interface. The exception is `lsw-net capture`, which is about the packets of all
-interfaces; see "Packets for drivers" below.
+for the process that has the file of the interface. The exceptions are `lsw-net capture`, which is about the packets of all
+interfaces (see "Packets for drivers" below), and `lsw-net frames` for protocol drivers.
 
 What Windows keeps about an adapter is in the registry, and its name, type and GUID also in the
 alias of the Linux interface (`ip link` shows it), where `nsiproxy.sys` in another prefix finds them, too.
@@ -511,6 +511,21 @@ applies them with `lsw-net`:
   DHCP server along that answers nobody but Windows.
 * Name servers go to systemd-resolved, for the interface. If there is a route to everything through the interface, all
   names are asked there. Without systemd-resolved they are only shown.
+
+Protocol drivers, such as the ones of WinPcap, bind to network adapters. The adapters that they find are the Ethernet
+interfaces of Linux, whose drivers have nothing to do with Windows. So `ndis.sys` answers what a driver asks of its adapter (the
+"OIDs") itself:
+
+* `lsw-net frames` opens a packet socket for one interface and hands it over. The socket gets no frames until the driver
+  has set a packet filter; the filter becomes a program (BPF) in the kernel, so that frames that nobody wants cost little.
+* Linux joins small packets to large ones before a packet socket sees them, and leaves checksums and VLAN tags to the
+  network card. The socket says so, and `ndis.sys` splits and completes them, because drivers expect what was on the wire.
+* A process of a driver has one thread for each interface that is in use, and passes frames on in batches.
+* The driver sees what it has sent itself where Windows would show it. Linux's own network protocols don't.
+* Drivers for NDIS 5 get packets and buffers of the old kind. `protocol5.c` makes them from those of NDIS 6.
+
+If the driver of WinPcap or Win10Pcap is installed, programs use the `wpcap.dll` that came with it. Otherwise they get Wine's,
+which uses the libpcap of Linux and needs the rights to capture itself.
 
 Wintun, the driver that WireGuard's authors wrote and that many VPN clients use, has more in common with a program
 than with a network card. It needs a few things that are useful elsewhere, too:
@@ -689,7 +704,7 @@ where Linux and the driver allow it.
 `netio.sys` has the functions of `iphlpapi.dll` for drivers, too: interfaces, addresses, routes, and notifications
 about them. `WskSendEx` and `WskReceiveEx`, and the registrar that connects drivers with other network modules (NMR), are missing.
 
-What is missing: filter and protocol drivers, drivers for NDIS 5, addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
+What is missing: filter and intermediate drivers, miniports for NDIS 5, addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
 network cards need interrupts and DMA, so their drivers don't work at all.
 
 ### Serial ports (`msports.dll`)

@@ -159,6 +159,9 @@ change and make up the IP packets of the machine, those of Linux programs includ
 the driver and often through the program too, which costs a lot of speed while such a program runs. Its rules go away with it,
 also when it crashes.
 
+Programs that capture traffic can do that with the driver of WinPcap or Win10Pcap, on the Ethernet interfaces of Linux. The
+driver gets the frames of an interface as they are, and can send some. This, too, is for the members of the group above.
+
 Virtual sound cards work as well, for example Scream, which sends the sound over the network. Programs of the same
 prefix can choose them next to the devices of Linux. Linux programs can't use them.
 
@@ -210,8 +213,8 @@ processor registers and PCI configuration space remains.
 
 What does not work: drivers that need interrupts or DMA, which most drivers for PCI cards
 do, and drivers that look into undocumented structures of the Windows kernel, or patch it. Drivers
-that filter network adapters, and file systems for disks that bring their own metadata cache, need
-parts of the Windows kernel that LSW does not have yet.
+that sit between a network adapter and Windows and change its traffic, and file systems for disks that bring their
+own metadata cache, need parts of the Windows kernel that LSW does not have yet.
 
 ## Anti-cheat systems
 
