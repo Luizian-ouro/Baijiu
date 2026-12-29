@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-/* Direct3D 12: draw, compute, bind descriptors and present, then look at the pixels. */
+/* Direct3D 12: draw, compute, bind arrays of descriptors and present, then look at the results. */
 #define COBJMACROS
 #define WIDL_C_INLINE_WRAPPERS	/* for the methods that return structures */
 #define INITGUID
@@ -7,6 +7,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
+#include <d3d12shader.h>
 
 #define SIZE 64
 #define PITCH 256	/* D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, and SIZE * 4 */
@@ -20,6 +21,22 @@ static const char hlsl[] =
 	"RWStructuredBuffer<uint> buf : register(u0);\n"
 	"[numthreads(16, 1, 1)] void cs(uint3 id : SV_DispatchThreadID)\n"
 	"{ buf[id.x] = id.x * id.x + 7; }\n";
+
+/* Shader model 5.1 has arrays of resources with dynamic indices. */
+static const char hlsl_arrays[] =
+	"StructuredBuffer<uint> values[3] : register(t2, space1);\n"
+	"StructuredBuffer<uint> order : register(t0, space7);\n"
+	"Texture2D<float> white : register(t0);\n"
+	"SamplerState samplers[2048] : register(s0);\n"
+	"static const SamplerState chosen = samplers[order[3]];\n"
+	"RWStructuredBuffer<uint> outs[2] : register(u1);\n"
+	"[numthreads(8, 1, 1)] void cs(uint3 id : SV_DispatchThreadID)\n"
+	"{\n"
+	"	uint v = values[order[id.x % 3]][1] + values[1][0];\n"
+	"	v += 1000 * white.SampleLevel(chosen, float2(-1, 0.5), 0);\n"
+	"	v += 10000 * white.SampleLevel(samplers[id.x / 4], float2(-1, 0.5), 0);\n"
+	"	outs[NonUniformResourceIndex(id.x & 1)][id.x >> 1] = v;\n"
+	"}\n";
 
 static ID3D12Device *dev;
 static ID3D12CommandQueue *queue;
@@ -44,10 +61,10 @@ static void flush(void)
 	ID3D12GraphicsCommandList_Reset(list, allocator, NULL);
 }
 
-static ID3DBlob *compile(const char *entry, const char *target)
+static ID3DBlob *compile(const char *source, const char *entry, const char *target)
 {
 	ID3DBlob *code = NULL, *errors = NULL;
-	HRESULT hr = D3DCompile(hlsl, sizeof(hlsl) - 1, NULL, NULL, NULL, entry, target, 0, 0,
+	HRESULT hr = D3DCompile(source, strlen(source), NULL, NULL, NULL, entry, target, 0, 0,
 				&code, &errors);
 
 	CHECK(hr == S_OK, "%s: %#lx %s", entry, hr,
@@ -121,10 +138,10 @@ static void test_create(void)
 	fence_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 }
 
-static ID3D12RootSignature *root_signature(const D3D12_ROOT_PARAMETER *param)
+static ID3D12RootSignature *root_signature(const D3D12_ROOT_PARAMETER *param, UINT count)
 {
 	D3D12_ROOT_SIGNATURE_DESC desc = {
-		.NumParameters = 1, .pParameters = param,
+		.NumParameters = count, .pParameters = param,
 		.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
 	};
 	ID3D12RootSignature *sig = NULL;
@@ -206,7 +223,7 @@ static void test_draw(void)
 	D3D12_ROOT_PARAMETER param = {
 		.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = { 0, 0, 4 },
 	};
-	ID3DBlob *vs = compile("vs", "vs_5_0"), *ps = compile("ps", "ps_5_0");
+	ID3DBlob *vs = compile(hlsl, "vs", "vs_5_0"), *ps = compile(hlsl, "ps", "ps_5_0");
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {
 		.SampleMask = ~0u, .InputLayout = { elements, 2 }, .NumRenderTargets = 1,
 		.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -227,7 +244,7 @@ static void test_draw(void)
 
 	if (!vs || !ps)
 		return;
-	draw_sig = root_signature(&param);
+	draw_sig = root_signature(&param, 1);
 	pd.pRootSignature = draw_sig;
 	pd.VS.pShaderBytecode = ID3D10Blob_GetBufferPointer(vs);
 	pd.VS.BytecodeLength = ID3D10Blob_GetBufferSize(vs);
@@ -250,7 +267,7 @@ static void test_draw(void)
 static void test_compute(void)
 {
 	D3D12_ROOT_PARAMETER param = { .ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV };
-	ID3DBlob *cs = compile("cs", "cs_5_0");
+	ID3DBlob *cs = compile(hlsl, "cs", "cs_5_0");
 	D3D12_COMPUTE_PIPELINE_STATE_DESC pd = { 0 };
 	ID3D12PipelineState *pso = NULL;
 	ID3D12Resource *buf, *readback;
@@ -259,7 +276,7 @@ static void test_compute(void)
 
 	if (!cs)
 		return;
-	pd.pRootSignature = root_signature(&param);
+	pd.pRootSignature = root_signature(&param, 1);
 	pd.CS.pShaderBytecode = ID3D10Blob_GetBufferPointer(cs);
 	pd.CS.BytecodeLength = ID3D10Blob_GetBufferSize(cs);
 	hr = ID3D12Device_CreateComputePipelineState(dev, &pd, &IID_ID3D12PipelineState, (void **)&pso);
@@ -284,6 +301,151 @@ static void test_compute(void)
 	ID3D12PipelineState_Release(pso);
 	ID3D12RootSignature_Release(pd.pRootSignature);
 	ID3D10Blob_Release(cs);
+}
+
+static void check_binding(ID3D12ShaderReflection *refl, const char *name, UINT point, UINT count, UINT space)
+{
+	D3D12_SHADER_INPUT_BIND_DESC desc = { 0 };
+	HRESULT hr = ID3D12ShaderReflection_GetResourceBindingDescByName(refl, name, &desc);
+
+	CHECK(hr == S_OK, "%s: %#lx", name, hr);
+	CHECK(desc.BindPoint == point && desc.BindCount == count && desc.Space == space,
+	      "%s: %u, %u, space %u", name, desc.BindPoint, desc.BindCount, desc.Space);
+}
+
+static void test_arrays(void)
+{
+	static const UINT order[] = { 2, 0, 1, 1 }, values[3][2] = { { 1, 10 }, { 2, 20 }, { 3, 30 } };
+	static const float white = 1;
+	D3D12_DESCRIPTOR_RANGE ranges[] = {
+		{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 2, 1, 0 }, { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 7, 3 },
+		{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 4 }, { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 1, 0, 5 },
+	}, sampler_range = { D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2048, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER params[] = {
+		{ .ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = { 4, ranges } },
+		{ .ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = { 1, &sampler_range } },
+	};
+	D3D12_DESCRIPTOR_HEAP_DESC hd = {
+		.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 7,
+		.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+	};
+	D3D12_SHADER_RESOURCE_VIEW_DESC srv = {
+		.ViewDimension = D3D12_SRV_DIMENSION_BUFFER, .Buffer = { .NumElements = 2, .StructureByteStride = 4 },
+		.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+	};
+	D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {
+		.ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = { .NumElements = 4, .StructureByteStride = 4 },
+	};
+	/* Outside the texture one sampler gives the border color, 0, the other one the edge, 1. */
+	D3D12_SAMPLER_DESC sd = {
+		.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT, .AddressU = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+		.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+	};
+	D3D12_HEAP_PROPERTIES heap = { .Type = D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_RESOURCE_DESC td = {
+		.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 1, .Height = 1, .DepthOrArraySize = 1,
+		.MipLevels = 1, .Format = DXGI_FORMAT_R32_FLOAT, .SampleDesc = { 1, 0 },
+	};
+	D3D12_TEXTURE_COPY_LOCATION dst = { .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX }, src = {
+		.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+		.PlacedFootprint.Footprint = { DXGI_FORMAT_R32_FLOAT, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT },
+	};
+	ID3DBlob *cs = compile(hlsl_arrays, "cs", "cs_5_1");
+	ID3D12Resource *in[5], *out[2], *readback, *tex = NULL;
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pd = { 0 };
+	ID3D12DescriptorHeap *heaps[2] = { NULL };
+	D3D12_CPU_DESCRIPTOR_HANDLE view, sampler;
+	ID3D12ShaderReflection *refl = NULL;
+	ID3D12PipelineState *pso = NULL;
+	UINT *data = NULL, i, size;
+	HRESULT hr;
+
+	if (!cs)
+		return;
+	hr = D3DReflect(ID3D10Blob_GetBufferPointer(cs), ID3D10Blob_GetBufferSize(cs),
+			&IID_ID3D12ShaderReflection, (void **)&refl);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (refl) {
+		check_binding(refl, "values", 2, 3, 1);
+		check_binding(refl, "order", 0, 1, 7);
+		check_binding(refl, "samplers", 0, 2048, 0);
+		check_binding(refl, "outs", 1, 2, 0);
+		ID3D12ShaderReflection_Release(refl);
+	}
+
+	pd.pRootSignature = root_signature(params, 2);
+	pd.CS.pShaderBytecode = ID3D10Blob_GetBufferPointer(cs);
+	pd.CS.BytecodeLength = ID3D10Blob_GetBufferSize(cs);
+	hr = ID3D12Device_CreateComputePipelineState(dev, &pd, &IID_ID3D12PipelineState, (void **)&pso);
+	CHECK(hr == S_OK, "%#lx", hr);
+	ID3D10Blob_Release(cs);
+	if (!pso)
+		return;
+
+	CHECK(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&heaps[0]) == S_OK);
+	size = ID3D12Device_GetDescriptorHandleIncrementSize(dev, hd.Type);
+	view = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heaps[0]);
+	hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+	hd.NumDescriptors = 2048;
+	CHECK(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&heaps[1]) == S_OK);
+	sampler = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heaps[1]);
+	ID3D12Device_CreateSampler(dev, &sd, sampler);
+	sd.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	sampler.ptr += ID3D12Device_GetDescriptorHandleIncrementSize(dev, hd.Type);
+	ID3D12Device_CreateSampler(dev, &sd, sampler);
+
+	for (i = 0; i < 4; i++, view.ptr += size) {
+		srv.Buffer.NumElements = i < 3 ? 2 : 4;
+		in[i] = buffer(D3D12_HEAP_TYPE_UPLOAD, srv.Buffer.NumElements * 4, 0,
+			       D3D12_RESOURCE_STATE_GENERIC_READ, i < 3 ? values[i] : order);
+		ID3D12Device_CreateShaderResourceView(dev, in[i], &srv, view);
+	}
+	in[4] = buffer(D3D12_HEAP_TYPE_UPLOAD, sizeof(white), 0, D3D12_RESOURCE_STATE_GENERIC_READ, &white);
+	hr = ID3D12Device_CreateCommittedResource(dev, &heap, 0, &td, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+						  &IID_ID3D12Resource, (void **)&tex);
+	CHECK(hr == S_OK, "%#lx", hr);
+	ID3D12Device_CreateShaderResourceView(dev, tex, NULL, view);
+	view.ptr += size;
+	for (i = 0; i < 2; i++, view.ptr += size) {
+		out[i] = buffer(D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+				D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL);
+		ID3D12Device_CreateUnorderedAccessView(dev, out[i], NULL, &uav, view);
+	}
+	readback = buffer(D3D12_HEAP_TYPE_READBACK, 32, 0, D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+
+	dst.pResource = tex;
+	src.pResource = in[4];
+	ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
+	transition(tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 2, heaps);
+	ID3D12GraphicsCommandList_SetComputeRootSignature(list, pd.pRootSignature);
+	ID3D12GraphicsCommandList_SetPipelineState(list, pso);
+	for (i = 0; i < 2; i++)
+		ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, i,
+			ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heaps[i]));
+	ID3D12GraphicsCommandList_Dispatch(list, 1, 1, 1);
+	for (i = 0; i < 2; i++) {
+		transition(out[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, i * 16, out[i], 0, 16);
+	}
+	flush();
+	CHECK(ID3D12Resource_Map(readback, 0, NULL, (void **)&data) == S_OK);
+	for (i = 0; data && i < 8; i++) {
+		UINT value = data[(i & 1) * 4 + i / 2];
+
+		CHECK(value == values[order[i % 3]][1] + 2 + 1000 + (i < 4 ? 0 : 10000), "%u: %u", i, value);
+	}
+
+	for (i = 0; i < 5; i++)
+		ID3D12Resource_Release(in[i]);
+	for (i = 0; i < 2; i++) {
+		ID3D12Resource_Release(out[i]);
+		ID3D12DescriptorHeap_Release(heaps[i]);
+	}
+	ID3D12Resource_Release(readback);
+	ID3D12Resource_Release(tex);
+	ID3D12PipelineState_Release(pso);
+	ID3D12RootSignature_Release(pd.pRootSignature);
 }
 
 static void test_present(void)
@@ -330,6 +492,7 @@ int main(void)
 	if (dev && list) {
 		RUN(test_draw);
 		RUN(test_compute);
+		RUN(test_arrays);
 		RUN(test_present);
 	}
 	return finish("d3d12");

@@ -972,6 +972,9 @@ which one it is, so that `setupapi.dll` in any program can ask it. The drivers a
 Windows: while a program has the device open, or one behind it, nothing happens, and the
 program that wanted the change hears that the computer has to be restarted.
 
+A virtual device whose driver can't be loaded is present nevertheless, with a problem code, as on Windows. Uninstallers look
+for their devices that way, and would leave them behind otherwise.
+
 Devices of `winebus.sys` (controllers and other HID devices from Linux) can't be restarted yet, because their
 bus driver forgets them when they are stopped. A new driver for them takes effect the next time they show up.
 
@@ -1009,7 +1012,8 @@ DXVK and vkd3d-proton are installed in `lib/wine/dxvk` and take the place of Win
 OpenGL-based Direct3D for all programs. `LSW_WINED3D=1` brings the latter back,
 for machines without a Vulkan 1.3 driver. Shaders that programs compile at run time
 with `D3DCompile()` go through vkd3d's HLSL compiler, which LSW updates to a
-newer version than Proton has.
+newer version than Proton has. `patches/vkd3d` adds arrays of resources in shader model 5.1 with indices that are
+only known at run time; programs that use wgpu with Direct3D 12 don't start without them.
 
 `patches/dxvk` has four changes:
 

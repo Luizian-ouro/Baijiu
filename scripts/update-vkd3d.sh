@@ -1,5 +1,5 @@
 #!/bin/sh
-# Update libs/vkd3d of a Wine checkout.
+# Update libs/vkd3d of a Wine checkout, and apply our patches.
 #
 #   update-vkd3d.sh <wine checkout>
 set -e
@@ -56,3 +56,8 @@ d3d12=$new/include/vkd3d_d3d12.idl
 		sed -n "/^typedef struct D3D12_FEATURE_DATA_$t\$/,/^}/p" "$d3d12"
 	done
 } > include/vkd3d_compat.h
+
+cd ../..
+for p in "$top"/patches/vkd3d/*.patch; do
+	git apply --whitespace=nowarn "$p"
+done
