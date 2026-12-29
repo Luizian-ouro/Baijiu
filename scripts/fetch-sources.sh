@@ -16,8 +16,8 @@ checkout() {	# name url rev
 }
 
 # .NET (wine-mono), HTML (wine-gecko) and Unicode (ICU) support, and fonts
-fetch() {	# url sha256
-	file=$SRC/dl/${1##*/}
+fetch() {	# url sha256 [file]
+	file=$SRC/dl/${3:-${1##*/}}
 	[ -f "$file" ] || curl -fsSL -o "$file" "$1"
 	echo "$2  $file" | sha256sum -c --quiet - || { rm -f "$file"; exit 1; }
 }
@@ -30,6 +30,8 @@ if [ -z "$LSW_NO_ADDONS" ]; then
 	fetch "$PROTON_RAW/$ICU32" "$ICU32_SHA"
 	fetch "$PROTON_RAW/$ICU64" "$ICU64_SHA"
 	fetch "$LIBERATION" "$LIBERATION_SHA"
+	fetch "$ICONS_RAW/$ICONS" "$ICONS_SHA"
+	fetch "$ICONS_RAW/LICENSE.md" "$ICONS_LICENSE_SHA" LICENSE.uno-fonts
 fi
 for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
 	# shellcheck disable=SC2086

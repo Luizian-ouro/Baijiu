@@ -97,3 +97,11 @@ if [ -f "$SRC/dl/${LIBERATION##*/}" ]; then
 	fonts LiberationMono "Lucida Console" lucon
 	cp "$tmp/LICENSE" "$root/share/wine/fonts/LICENSE.liberation"
 fi
+if [ -f "$SRC/dl/${ICONS##*/}" ]; then
+	icons() {	# name on Windows, file
+		python3 -I "$top/scripts/rename-font.py" "$SRC/dl/${ICONS##*/}" "$root/share/wine/fonts/$2.ttf" "$1"
+	}
+	icons "Segoe Fluent Icons" SegoeIcons
+	icons "Segoe MDL2 Assets" segmdl2
+	cp "$SRC/dl/LICENSE.uno-fonts" "$root/share/wine/fonts/LICENSE.uno-fonts"
+fi

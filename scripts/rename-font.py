@@ -4,8 +4,9 @@
 usage: rename-font.py in.ttf out.ttf family [style]
 
 Programs look for the fonts of Windows by name, or open their files.  The
-licence of the fonts that replace them (the SIL Open Font License) asks for
-modified versions to have another name, so nothing else is needed.
+licence of the Liberation fonts (the SIL Open Font License) asks for modified
+versions to have another name, that of the icons (the Apache License) for a note
+of the change; the unique name of the copy says what it is made from.
 """
 import struct
 import sys

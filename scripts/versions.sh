@@ -40,6 +40,12 @@ ICU64_SHA=5fc3a5cf3af42d96f11c59db3033401ebd9488a2807175dd1931c873ca9a3387
 LIBERATION=https://dev-www.libreoffice.org/src/liberation-fonts-ttf-2.1.5.tar.gz
 LIBERATION_SHA=7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
 
+# free icons at the code points of Segoe Fluent Icons and Segoe MDL2 Assets
+ICONS_RAW=https://raw.githubusercontent.com/unoplatform/uno.fonts/4f0aaee9689ce64f88823eb8fe36305c2c0f4caf
+ICONS=webfonts/Uno%20Fluent%20Icons/uno-fluentui-assets.ttf
+ICONS_SHA=4b81f01d293bf23093c79f9c4588444dd97cde006220f8fc01488dd530c11006
+ICONS_LICENSE_SHA=7afed34064d93afd447bb2ef72398f68789792e302b0792d1bcc3217b204f88e
+
 # replaces Wine's copy of vkd3d, whose HLSL compiler is behind D3DCompile()
 VKD3D_LIB=2.2
 VKD3D_LIB_SHA=6f8cdbfc52e36eb74ab6aff42b1e958c3d9af912ab8f23d16d63711f2bab051b
