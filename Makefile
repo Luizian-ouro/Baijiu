@@ -32,6 +32,7 @@ test-programs:
 	$(MAKE) -C tests/win
 check: module tools test-programs
 	tests/launcher.sh
+	tests/winimage.sh
 	tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
 	QEMU_ARGS="-machine q35 -device intel-iommu" \
 		tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
