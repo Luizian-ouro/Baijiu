@@ -6,6 +6,7 @@ usage: commands.py <lsw> [test...]
 
 LSW_TESTS is the directory with fileop64.exe and fileop32.exe.
 """
+import base64
 import faulthandler
 import fcntl
 import fnmatch
@@ -942,142 +943,6 @@ def test_shutdown(d):
     # a new session starts with the next program, once the last one has come to its end
     time.sleep(2)
     expect(0, rx('Windows'), 'cmd', '/c', 'ver')
-
-
-class WebServer:
-    """A server for the programs that transfer files."""
-    def __init__(self):
-        test = self
-        self.requests = []
-        self.failures = 0
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = 'HTTP/1.1'
-
-            def answer(self, status, data=b'', **headers):
-                self.send_response(status)
-                for name, value in headers.items():
-                    self.send_header(name.replace('_', '-'), value)
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                if self.command != 'HEAD':
-                    self.wfile.write(data)
-
-            def do_GET(self):
-                size = int(self.headers.get('Content-Length', 0))
-                body = self.rfile.read(size)
-                test.requests.append((self.command, self.path, dict(self.headers), body))
-                path = self.path.split('?')[0]
-                if path == '/file.bin':
-                    data = bytes(range(256)) * 100
-                    if 'Range' in self.headers:
-                        start, _, end = self.headers['Range'][6:].partition('-')
-                        part = data[int(start):int(end) + 1 if end else None]
-                        return self.answer(206, part, Content_Range='bytes %s-%d/%d' % (start, int(start) + len(part) - 1, len(data)))
-                    return self.answer(200, data, Content_Type='application/x-test', Last_Modified='Fri, 02 Jan 2015 03:04:05 GMT')
-                if path == '/named':
-                    return self.answer(200, b'named', Content_Disposition='attachment; filename="..\\given.txt"')
-                if path == '/moved':
-                    return self.answer(302, b'elsewhere', Location='/echo?moved')
-                if path == '/other':
-                    return self.answer(302, Location='http://localhost:%d/echo' % self.server.server_port)
-                if path == '/loop':
-                    return self.answer(302, Location='/loop')
-                if path == '/cookie':
-                    return self.answer(200, b'', Set_Cookie='name=value; Path=/; Max-Age=1000')
-                if path == '/flaky':
-                    test.failures += 1
-                    return self.answer(503 if test.failures < 3 else 200, b'done' if test.failures >= 3 else b'')
-                if path == '/slow':
-                    time.sleep(5)
-                    return self.answer(200)
-                if path == '/echo':
-                    return self.answer(200, b'%s %s' % (self.command.encode(), body))
-                self.answer(404, b'there is no such thing')
-
-            do_POST = do_PUT = do_HEAD = do_DELETE = do_GET
-
-            def log_message(self, *args):
-                pass
-
-        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        self.url = 'http://127.0.0.1:%d/' % self.server.server_port
-
-    def __enter__(self):
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        return self
-
-    def __exit__(self, *args):
-        self.server.shutdown()
-        self.server.server_close()
-
-
-class WebServer:
-    """A server for the programs that transfer files."""
-    def __init__(self):
-        test = self
-        self.requests = []
-        self.failures = 0
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = 'HTTP/1.1'
-
-            def answer(self, status, data=b'', **headers):
-                self.send_response(status)
-                for name, value in headers.items():
-                    self.send_header(name.replace('_', '-'), value)
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                if self.command != 'HEAD':
-                    self.wfile.write(data)
-
-            def do_GET(self):
-                size = int(self.headers.get('Content-Length', 0))
-                body = self.rfile.read(size)
-                test.requests.append((self.command, self.path, dict(self.headers), body))
-                path = self.path.split('?')[0]
-                if path == '/file.bin':
-                    data = bytes(range(256)) * 100
-                    if 'Range' in self.headers:
-                        start, _, end = self.headers['Range'][6:].partition('-')
-                        part = data[int(start):int(end) + 1 if end else None]
-                        return self.answer(206, part, Content_Range='bytes %s-%d/%d' % (start, int(start) + len(part) - 1, len(data)))
-                    return self.answer(200, data, Content_Type='application/x-test', Last_Modified='Fri, 02 Jan 2015 03:04:05 GMT')
-                if path == '/named':
-                    return self.answer(200, b'named', Content_Disposition='attachment; filename="..\\given.txt"')
-                if path == '/moved':
-                    return self.answer(302, b'elsewhere', Location='/echo?moved')
-                if path == '/other':
-                    return self.answer(302, Location='http://localhost:%d/echo' % self.server.server_port)
-                if path == '/loop':
-                    return self.answer(302, Location='/loop')
-                if path == '/cookie':
-                    return self.answer(200, b'', Set_Cookie='name=value; Path=/; Max-Age=1000')
-                if path == '/flaky':
-                    test.failures += 1
-                    return self.answer(503 if test.failures < 3 else 200, b'done' if test.failures >= 3 else b'')
-                if path == '/slow':
-                    time.sleep(5)
-                    return self.answer(200)
-                if path == '/echo':
-                    return self.answer(200, b'%s %s' % (self.command.encode(), body))
-                self.answer(404, b'there is no such thing')
-
-            do_POST = do_PUT = do_HEAD = do_DELETE = do_GET
-
-            def log_message(self, *args):
-                pass
-
-        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        self.url = 'http://127.0.0.1:%d/' % self.server.server_port
-
-    def __enter__(self):
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        return self
-
-    def __exit__(self, *args):
-        self.server.shutdown()
-        self.server.server_close()
 
 
 def batch(code, output, d, text, *args, **kwargs):
@@ -3497,6 +3362,140 @@ def test_mode(d):
     expect(1, rx('Illegal device name - nonsense'), 'mode', 'nonsense')
 
 
+PS_SCRIPT = r'''<# what setup scripts
+   look like #>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$Name,
+    [int]$Count = 1,
+    [switch]$Loud
+)
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+. "$PSScriptRoot\lib.ps1"
+$script:total = 0
+function Add-Total([int]$n) {
+    $script:total += $n
+}
+foreach ($i in 1..$Count) {
+    Add-Total $i   # a comment
+}
+$text = "Hello $Name ($total)"
+if ($Loud) { $text = $text.ToUpper() }
+Write-Host $text
+$here = @"
+two
+lines $(Get-Name $Name)
+"@
+$here
+& "$PSScriptRoot\child.ps1" 5
+"child $LASTEXITCODE in $(Split-Path -Leaf $PSCommandPath)"
+exit 3
+'''
+
+
+def test_powershell(d):
+    def ps(code, output, script, **kw):
+        return expect(code, output, 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script, cwd=d, **kw)
+
+    # the language
+    ps(0, 'ab3\nbig\n30\n2.5\n1024\n', "'a' + \"b$(1+2)\"; $x = 5; if ($x -gt 3) { 'big' } else { 'small' }; "
+       '1..5 | % { $_ * 2 } | Measure-Object -Sum | Select -Expand Sum; 10/4; 1kb')
+    ps(0, '1,234.57 0042     ab|ff\nf0 bar\nTrue\na\nb;c\n',
+       "'{0:N2} {1:D4} {2,6}|{3:x}' -f 1234.567, 42, 'ab', 255; 'foo bar' -replace 'o+','0'; 'xa-1' -match '(a)-(\\d)'; $Matches[1]; "
+       "('b,c' -split ',') -join ';'")
+    ps(0, '10\n4\n3 2 1 0\nA abc\nX\nD\n',
+       "$s = 0; for ($i = 0; $i -lt 10; $i++) { if ($i -eq 5) { break }; $s += $i }; $s; "
+       "$s = 0; while ($true) { $s++; if ($s -lt 4) { continue }; break }; \"$s\"; (3..0) -join ' '; "
+       "switch -Wildcard ('abc','xyz','q') { 'a*' { \"A $_\"; continue } { $_ -like 'x*' } { 'X' } default { 'D' } }")
+    ps(0, 'caught oops\ndone\n8\n15\nplain n\nforced def\n',
+       "try { throw 'oops' } catch { \"caught $_\" } finally { 'done' }; function f($a, [int]$b = 2) { return $a * $b }; f 4; f -b 3 -a 5; "
+       "function Get-X { param([string]$Name = 'def', [switch]$Force) if ($Force) { \"forced $Name\" } else { \"plain $Name\" } }; "
+       'Get-X n; Get-X -Force')
+    ps(0, '1 z a\n2\nTrue\nz=1\n0\nx,y\n', "$h = [ordered]@{z=1}; $h['a'] = 2; \"$($h.z) $($h.Keys)\"; $h.a; $h.ContainsKey('z'); $h.Remove('a'); "
+       "$h.GetEnumerator() | % { \"$($_.Key)=$($_.Value)\" }; $h.Clear(); $h.Count; "
+       "$l = New-Object System.Collections.ArrayList; [void]$l.Add('x'); $l.Add('y') | Out-Null; $l -join ','")
+    ps(0, 'aGk=\nhi\n3\nv1\n4\n', "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('hi')); "
+       "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('aGk=')); 6 -band 3 -bor 1; "
+       "$j = '{\"tag\":\"v1\",\"assets\":[{\"name\":\"a\",\"size\":3},{\"name\":\"b\",\"size\":4}]}' | ConvertFrom-Json; $j.tag; "
+       "($j.assets | ? { $_.name -eq 'b' }).size")
+    ps(0, '\nName Value\n---- -----\nn        3\n\n', "[pscustomobject]@{Name='n';Value=3}")
+    ps(0, '\nA B C D E\n- - - - -\n1 2 3 4 5\n\nx True\nd\n', "[pscustomobject]@{A=1;B=2;C=3;D=4;E=5} | Format-Table A, B, C, D, E; "
+       "function g($a, [switch]$b) { \"$a $b\" }; $q = @{a='x';b=$true}; g @q; $o = [pscustomobject]@{'Display Name'='d'}; $o.'Display Name'")
+    out = ps(0, None, "Get-Date -Format yyyyMMdd; (Get-Date '2024-02-29').AddYears(1).ToString('yyyy-MM-dd')")
+    check(re.fullmatch(r'20\d{6}\n2025-02-28\n', out), 'powershell dates: %r' % out)
+
+    # exit codes and errors
+    ps(5, '', 'exit 5')
+    ps(1, 'bad\n', "throw 'bad'")
+    ps(1, 'Get-Item : C:\\nothing does not exist.\n', 'Get-Item C:\\nothing')
+    ps(0, 'E: C:\\nothing does not exist.\nFalse\n1\n',
+       "$ErrorActionPreference = 'Stop'; try { Get-Item C:\\nothing } catch { \"E: $($_.Exception.Message)\" }; "
+       'Remove-Item C:\\nothing -ErrorAction SilentlyContinue; $?; $LASTEXITCODE; cmd /c exit 1; $LASTEXITCODE')
+    ps(0, 'hi there\n7\n"a b"\n2\nOK\n', "cmd /c echo hi there; cmd /c exit 7; $LASTEXITCODE; & \"$env:windir\\system32\\cmd.exe\" /c 'echo \"a b\"'; "
+       "$o = cmd /c \"echo 1& echo 2\"; $o.Count; if ($o[1] -eq 2) { 'OK' }")
+    ps(4, '3\n4\n', "Start-Process cmd -ArgumentList '/c exit 3' -Wait -PassThru | % ExitCode; "
+       "$p = Start-Process -FilePath cmd.exe -ArgumentList '/c','exit','4' -PassThru -Wait -WindowStyle Hidden; $p.ExitCode; exit $p.ExitCode")
+
+    # files and archives
+    ps(0, 'baz 1\nbar 2\nf.txt\ng.txt\n', "New-Item -ItemType Directory -Force -Path dir\\a\\b | Out-Null; 'x' > dir\\a\\f.txt; "
+       "Set-Content dir\\a\\b\\g.txt 'foo 1','bar 2'; (gc dir\\a\\b\\g.txt) -replace 'foo','baz' | Set-Content dir\\a\\b\\g.txt; "
+       'gc dir\\a\\b\\g.txt; Get-ChildItem dir -Recurse -File | % { $_.Name }')
+    check(open(d + '/dir/a/f.txt', 'rb').read() == b'\xff\xfex\0\r\0\n\0', 'powershell > writes UTF-16')
+    ps(0, 'a\na\\b\na\\f.txt\na\\b\\g.txt\nbaz 1\n', "Compress-Archive -Path dir\\a -DestinationPath z.zip; Expand-Archive z.zip out; "
+       'Get-ChildItem out -Recurse -Name; Add-Type -AssemblyName System.IO.Compression.FileSystem; '
+       "[IO.Compression.ZipFile]::ExtractToDirectory(\"$PWD\\z.zip\", \"$PWD\\out2\"); (Get-Content out2\\a\\b\\g.txt)[0]")
+    ps(1, rx(r'Expand-Archive : .* exists already\.\n'), 'Expand-Archive z.zip out')
+    ps(0, rx(r'True\nFalse\nRemove-Item : .*dir is not empty, and -Recurse was not given\.\n'),
+       'Remove-Item dir; Test-Path dir; Remove-Item dir -Recurse -Force; Test-Path dir')
+    ps(0, 'C:\\windows\\notepad.exe a b\n', "$s = (New-Object -COM WScript.Shell).CreateShortcut(\"$PWD\\x.lnk\"); "
+       "$s.TargetPath = 'C:\\windows\\notepad.exe'; $s.Arguments = 'a b'; $s.Save(); "
+       "$t = (New-Object -ComObject WScript.Shell).CreateShortcut(\"$PWD\\x.lnk\"); \"$($t.TargetPath) $($t.Arguments)\"")
+
+    # the system
+    key = 'HKCU:\\Software\\LSW ps'
+    ps(0, '5\ntext\nTrue\nFalse\n', "New-Item -Path '%s' -Force | Out-Null; New-ItemProperty -Path '%s' -Name N -Value 5 -PropertyType DWord -Force | "
+       "Out-Null; Set-ItemProperty '%s' S 'text'; (Get-ItemProperty '%s').N; Get-ItemPropertyValue '%s' S; Test-Path '%s'; "
+       "Remove-Item '%s' -Recurse; Test-Path '%s'" % ((key,) * 8))
+    ps(0, 'True\n5\nMicrosoft Windows 10 Pro\nRunning\nTrue\n',
+       '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('
+       '[Security.Principal.WindowsBuiltInRole]::Administrator); $PSVersionTable.PSVersion.Major; '
+       '(Get-CimInstance Win32_OperatingSystem).Caption; (Get-Service RpcSs).Status; '
+       '[Environment]::OSVersion.Version.Build -eq (Get-WmiObject Win32_OperatingSystem).BuildNumber')
+    ps(1, 'Add-MpPreference : There is no Windows Defender here that could be changed.\n', 'Add-MpPreference -ExclusionPath C:\\x')
+    with WebServer() as web:
+        ps(0, 'True\nTrue\nTrue\n200\n', "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor "
+           "[Net.SecurityProtocolType]::Tls12; $u = '%s/file.bin'; Invoke-WebRequest -Uri $u -OutFile 1.bin -UseBasicParsing; "
+           "(New-Object Net.WebClient).DownloadFile($u, \"$PWD\\2.bin\"); Start-BitsTransfer -Source $u -Destination 3.bin; "
+           "1..3 | %% { (Get-FileHash \"$_.bin\").Hash -eq (Get-FileHash 1.bin).Hash }; (iwr $u).StatusCode" % web.url)
+        data = open(d + '/1.bin', 'rb').read()
+        check(data and data == open(d + '/3.bin', 'rb').read(), 'powershell downloads')
+        ps(0, rx(r'E: .*404.*\nFalse\n'), "try { Invoke-WebRequest %s/none -OutFile none.bin } catch { \"E: $_\" }; Test-Path none.bin" % web.url)
+
+    # scripts in files
+    write(d + '/s 1.ps1', PS_SCRIPT)
+    write(d + '/lib.ps1', 'function Get-Name($n) { "<$n>" }\n')
+    write(d + '/child.ps1', 'param($x)\n"child: $x $(Split-Path -Leaf $PSCommandPath)"\nexit ($x + 1)\n')
+    rest = 'two\nlines <you>\nchild: 5 child.ps1\nchild 6 in s 1.ps1\n'
+    expect(3, 'HELLO YOU (10)\n' + rest, 'powershell', '-ExecutionPolicy', 'Bypass', '-File', 's 1.ps1', '-Name', 'you', '-Count', '4',
+           '-Loud', cwd=d)
+    expect(3, 'Hello you (3)\n' + rest, 'powershell', '-File', '.\\s 1.ps1', 'you', '2', cwd=d)
+    expect(0, 'child: 41 child.ps1\n42\n', 'powershell', '& ".\\child.ps1"', '41;', '$LASTEXITCODE', cwd=d)
+    code, out = run('powershell', '-File', 'none.ps1', cwd=d)
+    check(code and 'none.ps1 cannot be read' in out, 'powershell -File without the file: %r %r' % (code, out))
+    text = base64.b64encode('"enc"; 1+1'.encode('utf-16-le')).decode()
+    expect(0, 'enc\n2\n', 'powershell', '-enc', text)
+    expect(9, 'yes 1\nafter\n', 'powershell', '-NoProfile', '-', stdin=b'$a = 1\r\nif ($a) {\r\n  "yes $a"\r\n}\r\n"after"\r\nexit 9\r\n"never"\r\n')
+    expect(0, 'plain\n', 'powershell', stdin=b"'plain'\n")
+
+    # nothing of a script is run if there is something in it that needs the real one
+    for script in ("Add-Type -TypeDefinition 'class X {}'", '$x = New-Object System.Net.Sockets.TcpClient', 'Get-Unknown -Name x',
+                   'Get-ChildItem -Unknown x', '[System.Unknown]::Do()', 'trap { 1 }', 'class A { }', 'Import-Module Unknown'):
+        ps(0, '', "New-Item run.txt; 'x'; " + script)
+        check(not os.path.exists(d + '/run.txt'), 'powershell runs a part of %r' % script)
+    ps(1, 'This script needs PowerShell 7: Foo-Bar is not known.\n', "iex 'Foo-Bar'; 'x'")
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
@@ -3504,7 +3503,7 @@ def main():
                              'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'mode']
+                             'mode', 'powershell']
     for name in names:
         test = globals()['test_' + name]
         before = failures

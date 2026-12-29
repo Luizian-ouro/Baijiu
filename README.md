@@ -92,9 +92,10 @@ says. These variables turn things off when looking for the cause of a problem:
 
 ### Parts of Windows that are not included
 
-Windows PowerShell has no free implementation, so `powershell` does nothing on its own. PowerShell 7 has the same
-language and most of the commands. Once it is installed in the prefix, `powershell` runs it, also for the scripts and setup
-programs that call it:
+Windows PowerShell has no free implementation. On its own, `powershell` runs only simple scripts, like those of setup
+programs and batch files: files, registry, services, processes, archives, downloads. A script that needs more than that is
+ignored as a whole; `WINEDEBUG=fixme+powershell` shows what it needs. PowerShell 7 has the same language and most of the
+commands. Once it is installed in the prefix, `powershell` runs it, also for the scripts and setup programs that call it:
 
 ```
 lsw msiexec /i PowerShell-7.4.6-win-x64.msi /qn      # from https://github.com/PowerShell/PowerShell/releases
