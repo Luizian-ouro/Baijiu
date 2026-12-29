@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 18:47:01 +0000
+Subject: [PATCH] ntdll, mountmgr.sys: Don't ask the mount manager for each
+ file's volume.
+
+GetFileInformationByHandle() needs the serial number of the volume, and so does each stat() of the C
+runtimes, Python, Node and Go. The driver for that is in another process: it was opened and asked each
+time, which took 20 requests to the server. The answer stays valid until a volume or drive changes, and
+the mount manager counts that in the shared user data now, or until the file with the label changes.
+The path that tells which drive a file is on comes from the kernel instead of from the server.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/mountmgr.sys/device.c |  35 +++++++
+ dlls/ntdll/unix/file.c     | 199 ++++++++++++++++++++++++++++++++-----
+ 2 files changed, 208 insertions(+), 26 deletions(-)
+
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+index 1f63385a..96376ede 100644
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -177,6 +177,36 @@ void send_notify( int drive, int code )
+ #define GETWORD(buf,off)  MAKEWORD(buf[(off)],buf[(off+1)])
+ #define GETLONG(buf,off)  MAKELONG(GETWORD(buf,off),GETWORD(buf,off+2))
+ 
++/* tell all processes that what they know about volumes and drives may be out of date, see
++ * get_mountmgr_fs_info() in ntdll. device_section must be held, except at the start. */
++static void volumes_changed(void)
++{
++    UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\KernelObjects\\__wine_user_shared_data" );
++    OBJECT_ATTRIBUTES attr = { sizeof(attr), 0, &name };
++    static KUSER_SHARED_DATA *data;
++    SIZE_T size = 0;
++    NTSTATUS status;
++    HANDLE section;
++
++    if (!data)
++    {
++        if (!(status = NtOpenSection( &section, SECTION_MAP_READ | SECTION_MAP_WRITE, &attr )))
++        {
++            status = NtMapViewOfSection( section, GetCurrentProcess(), (void **)&data, 0, 0, NULL, &size,
++                                         ViewUnmap, 0, PAGE_READWRITE );
++            NtClose( section );
++        }
++        if (status)
++        {
++            ERR( "failed to map the shared data, status %#lx\n", status );
++            data = NULL;
++            return;
++        }
++    }
++    /* 0 means that nobody counts */
++    if (!InterlockedIncrement( (LONG *)&data->DismountCount )) InterlockedIncrement( (LONG *)&data->DismountCount );
++}
++
+ /* get the label by reading it from a file at the root of the filesystem */
+ static void get_filesystem_label( struct volume *volume )
+ {
+@@ -1604,6 +1634,7 @@ found:
+     if (!status && scsi_info) create_scsi_entry( volume, scsi_info );
+     if (volume) release_volume( volume );
+     update_harddisks( NULL );
++    volumes_changed();
+     LeaveCriticalSection( &device_section );
+     update_harddisk_interfaces();
+     return status;
+@@ -1624,6 +1655,7 @@ NTSTATUS remove_volume( const char *udi )
+         break;
+     }
+     update_harddisks( NULL );
++    volumes_changed();
+     LeaveCriticalSection( &device_section );
+     update_harddisk_interfaces();
+     return status;
+@@ -1717,6 +1749,7 @@ found:
+ 
+ done:
+     if (volume) release_volume( volume );
++    volumes_changed();
+     LeaveCriticalSection( &device_section );
+     if (notify != -1) send_notify( notify, DBT_DEVICEARRIVAL );
+     return status;
+@@ -1762,6 +1795,7 @@ NTSTATUS remove_dos_device( int letter, const char *udi )
+         status = STATUS_SUCCESS;
+         break;
+     }
++    volumes_changed();
+     LeaveCriticalSection( &device_section );
+     if (notify != -1) send_notify( notify, DBT_DEVICEREMOVECOMPLETE );
+     return status;
+@@ -2448,6 +2482,7 @@ NTSTATUS WINAPI disk_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+ 
+     /* the first disk is the one with the C: drive, like on most computers */
+     create_drive_devices();
++    volumes_changed();
+     update_harddisks( NULL );
+     if (list_empty( &harddisks_list )) get_harddisk( "" );
+ 
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 685b37d3..b98b0110 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2212,6 +2212,28 @@ static unsigned int server_get_unix_name( HANDLE handle, BOOL link, char **unix_
+     return ret;
+ }
+ 
++/* get the path of a file or directory; most of the time there's no need to ask the server for it */
++static unsigned int get_unix_path( HANDLE handle, int fd, char **unix_name )
++{
++#ifdef __linux__
++    static const char deletedA[] = " (deleted)";
++    static const int deleted_len = sizeof(deletedA) - 1;
++    char link[32], path[PATH_MAX];
++    struct stat st;
++    int len;
++
++    snprintf( link, sizeof(link), "/proc/self/fd/%u", fd );
++    if (!fstat( fd, &st ) && (S_ISREG( st.st_mode ) || S_ISDIR( st.st_mode )) &&
++        (len = readlink( link, path, sizeof(path) )) > 0 && len < sizeof(path) && path[0] == '/' &&
++        (len < deleted_len || memcmp( path + len - deleted_len, deletedA, deleted_len )))
++    {
++        path[len] = 0;
++        return (*unix_name = strdup( path )) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
++    }
++#endif
++    return server_get_unix_name( handle, FALSE, unix_name );
++}
++
+ static NTSTATUS server_get_name_info( HANDLE handle, FILE_NAME_INFORMATION *info, LONG *name_len )
+ {
+     data_size_t size = 1024;
+@@ -2438,12 +2460,15 @@ static unsigned int get_drives_info( struct file_identity info[MAX_DOS_DRIVES] )
+     static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+     static struct file_identity cache[MAX_DOS_DRIVES];
+     static time_t last_update;
++    static ULONG last_count;
+     static unsigned int nb_drives;
++    const volatile ULONG *change_count = &user_shared_data->DismountCount;
++    ULONG count = *change_count;
+     unsigned int ret;
+     time_t now = time(NULL);
+ 
+     mutex_lock( &cache_mutex );
+-    if (now != last_update)
++    if (now != last_update || count != last_count)
+     {
+         char *buffer, *p;
+         struct stat st;
+@@ -2471,6 +2496,7 @@ static unsigned int get_drives_info( struct file_identity info[MAX_DOS_DRIVES] )
+             free( buffer );
+         }
+         last_update = now;
++        last_count = count;
+     }
+     memcpy( info, cache, sizeof(cache) );
+     ret = nb_drives;
+@@ -2579,46 +2605,172 @@ static NTSTATUS get_unix_fs_info( int fd, struct mountmgr_unix_drive *drive, ULO
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_unix_drive *drive, ULONG size )
++static NTSTATUS query_unix_drive( WCHAR letter, ULONGLONG unix_dev, struct mountmgr_unix_drive *drive, ULONG size )
+ {
+     OBJECT_ATTRIBUTES attr;
+     UNICODE_STRING string, new_name;
+-    char *unix_name;
+     HANDLE mountmgr;
+     unsigned int status;
++
++    memset( drive, 0, sizeof(*drive) );
++    drive->unix_dev = unix_dev;
++    drive->letter = letter;
++
++    init_unicode_string( &string, MOUNTMGR_DEVICE_NAME );
++    InitializeObjectAttributes( &attr, &string, 0, NULL, NULL );
++    status = server_open_file_object( &mountmgr, GENERIC_READ | SYNCHRONIZE, &attr, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                                      FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0, NULL, &new_name );
++    if (status) return status;
++
++    status = sync_ioctl( mountmgr, IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE, drive, sizeof(*drive), drive, size );
++    NtClose( mountmgr );
++    if (status == STATUS_BUFFER_OVERFLOW) status = STATUS_SUCCESS;
++    return status;
++}
++
++/* path of the file with the label of a file system, NULL if it can't have one */
++static char *get_label_path( const struct mountmgr_unix_drive *drive )
++{
++    const char *mount_point;
++    char *path;
++
++    if (!drive->mount_point_offset) return NULL;
++    mount_point = (const char *)drive + drive->mount_point_offset;
++    if (mount_point[0] == '/') asprintf( &path, "%s/.windows-label", mount_point );
++    else asprintf( &path, "%s/dosdevices/%s/.windows-label", config_dir, mount_point );
++    return path;
++}
++
++/* identifies the contents of the file with the label */
++struct label_stamp
++{
++    ULONGLONG dev;
++    ULONGLONG ino;   /* 0 if there's no file */
++    ULONGLONG size;
++    ULONGLONG time;
++};
++
++static void get_label_stamp( const struct mountmgr_unix_drive *drive, struct label_stamp *stamp )
++{
++    LARGE_INTEGER write, change, access, creation;
++    char *path = get_label_path( drive );
++    struct stat st;
++
++    memset( stamp, 0, sizeof(*stamp) );
++    if (path && !stat( path, &st ))
++    {
++        get_file_times( &st, &write, &change, &access, &creation );
++        stamp->dev  = st.st_dev;
++        stamp->ino  = st.st_ino;
++        stamp->size = st.st_size;
++        stamp->time = change.QuadPart;
++    }
++    free( path );
++}
++
++/***********************************************************************
++ *           get_mountmgr_fs_info
++ *
++ * Each stat() of a C runtime wants to know the serial number, so what the mount manager says is kept until
++ * it counts a change of any volume, or until the file with the label changes.
++ */
++static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_unix_drive *drive, ULONG size )
++{
++    static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
++    static struct fs_info
++    {
++        ULONG              count;    /* changes of volumes when we asked, 0 if this isn't used */
++        WCHAR              letter;
++        ULONGLONG          unix_dev;
++        unsigned int       status;
++        struct label_stamp label;
++        union
++        {
++            struct mountmgr_unix_drive drive;
++            ULONGLONG data[64];
++        };
++    } cache[8];
++    static unsigned int next;
++    const volatile ULONG *change_count = &user_shared_data->DismountCount;
++    struct fs_info info = { .count = *change_count };
++    struct label_stamp label;
++    BOOL found = FALSE;
++    char *unix_name;
++    LARGE_INTEGER now;
++    unsigned int i;
+     int letter = -1;
+ 
+-    if (!server_get_unix_name( handle, FALSE, &unix_name ))
++    if (!get_unix_path( handle, fd, &unix_name ))
+     {
+         letter = find_dos_device( unix_name );
+         free( unix_name );
+     }
+-    memset( drive, 0, sizeof(*drive) );
+     if (letter == -1)
+     {
+         struct stat st;
+ 
+         fstat( fd, &st );
+-        drive->unix_dev = st.st_rdev ? st.st_rdev : st.st_dev;
++        info.unix_dev = st.st_rdev ? st.st_rdev : st.st_dev;
+     }
+-    else
+-        drive->letter = 'a' + letter;
++    else info.letter = 'a' + letter;
+ 
+-    init_unicode_string( &string, MOUNTMGR_DEVICE_NAME );
+-    InitializeObjectAttributes( &attr, &string, 0, NULL, NULL );
+-    status = server_open_file_object( &mountmgr, GENERIC_READ | SYNCHRONIZE, &attr, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+-                                      FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0, NULL, &new_name );
+-    if (status) return status;
++    mutex_lock( &cache_mutex );
++    for (i = 0; info.count && i < ARRAY_SIZE(cache) && !found; i++)
++    {
++        if (cache[i].count != info.count || cache[i].letter != info.letter ||
++            cache[i].unix_dev != info.unix_dev) continue;
++        info = cache[i];
++        found = TRUE;
++    }
++    mutex_unlock( &cache_mutex );
+ 
+-    status = sync_ioctl( mountmgr, IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE, drive, sizeof(*drive), drive, size );
+-    NtClose( mountmgr );
+-    if (status == STATUS_BUFFER_OVERFLOW) status = STATUS_SUCCESS;
+-    else if (status)
++    if (found && !info.status)
+     {
+-        TRACE( "mountmgr doesn't know the file system, status %#x\n", status );
+-        status = get_unix_fs_info( fd, drive, size );
++        get_label_stamp( &info.drive, &label );
++        found = !memcmp( &label, &info.label, sizeof(label) );
+     }
+-    return status;
++    if (!found)
++    {
++        NtQuerySystemTime( &now );
++        info.status = query_unix_drive( info.letter, info.unix_dev, &info.drive, sizeof(info.data) );
++        if (!info.status)
++        {
++            get_label_stamp( &info.drive, &info.label );
++            /* without a file the label is from the file system, or the file was just deleted */
++            if (!info.label.ino && info.drive.label_offset &&
++                *(WCHAR *)((char *)&info.drive + info.drive.label_offset))
++                info.status = query_unix_drive( info.letter, info.unix_dev, &info.drive, sizeof(info.data) );
++
++            /* the path of the file must be known, and it must not have changed since we asked;
++             * the time stamps of files aren't that exact */
++            if (info.status || info.drive.size > sizeof(info.data) ||
++                (info.label.ino && info.label.time > now.QuadPart - TICKSPERSEC)) info.count = 0;
++        }
++        else if (info.status != STATUS_NO_SUCH_DEVICE) info.count = 0;
++
++        if (info.count)
++        {
++            mutex_lock( &cache_mutex );
++            for (i = 0; i < ARRAY_SIZE(cache); i++)
++                if (cache[i].letter == info.letter && cache[i].unix_dev == info.unix_dev) break;
++            if (i == ARRAY_SIZE(cache)) i = next++ % ARRAY_SIZE(cache);
++            cache[i] = info;
++            mutex_unlock( &cache_mutex );
++        }
++    }
++
++    if (info.status)
++    {
++        TRACE( "mountmgr doesn't know the file system, status %#x\n", info.status );
++        return get_unix_fs_info( fd, drive, size );
++    }
++    if (size < sizeof(info.data))  /* no strings */
++    {
++        info.drive.mount_point_offset = info.drive.device_offset = info.drive.label_offset = 0;
++        size = sizeof(*drive);
++    }
++    memcpy( drive, &info.drive, min( size, sizeof(info.data) ));
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+@@ -10248,7 +10400,6 @@ static NTSTATUS set_volume_label( HANDLE handle, const FILE_FS_LABEL_INFORMATION
+     ULONGLONG data[64];
+     struct mountmgr_unix_drive *drive = (struct mountmgr_unix_drive *)data;
+     unsigned int status;
+-    const char *mount_point;
+     char *path, *label;
+     int fd, len, needs_close;
+ 
+@@ -10266,13 +10417,9 @@ static NTSTATUS set_volume_label( HANDLE handle, const FILE_FS_LABEL_INFORMATION
+ 
+     if (drive->type != DRIVE_FIXED && drive->type != DRIVE_REMOVABLE) return STATUS_ACCESS_DENIED;
+     if (drive->fs_type == MOUNTMGR_FS_TYPE_ISO9660 || drive->fs_type == MOUNTMGR_FS_TYPE_UDF ||
+-        !drive->mount_point_offset)
++        !(path = get_label_path( drive )))
+         return STATUS_ACCESS_DENIED;
+ 
+-    mount_point = (const char *)data + drive->mount_point_offset;
+-    if (mount_point[0] == '/') asprintf( &path, "%s/.windows-label", mount_point );
+-    else asprintf( &path, "%s/dosdevices/%s/.windows-label", config_dir, mount_point );
+-
+     if (!len)
+     {
+         if (unlink( path ) == -1 && errno != ENOENT) status = errno_to_status( errno );
+-- 
+2.43.0
+

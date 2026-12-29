@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 19:10:00 +0000
+Subject: [PATCH] ntdll: Remember the names in directories that are searched
+ again and again.
+
+A name that isn't in a directory as it is written may be there in another case, so all of the directory
+was read twice for each file that doesn't exist: compilers look for each header in many directories, and
+interpreters for each module. From the second time on, the names stay in memory. The directory's time
+stamps tell if they're still right; that's only relied on for local file systems, and for directories
+that didn't change in the last seconds, so that the next change must have another time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/file.c | 230 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 230 insertions(+)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index a383150f..8994ea50 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -3482,6 +3482,224 @@ NTSTATUS query_directory_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_
+ }
+ 
+ 
++#ifdef __linux__
++
++/* The names in directories that were searched more than once.  Programs look for many files that don't exist, or
++ * that have another case: compilers in each directory with headers, interpreters in each one with modules. */
++struct dir_names
++{
++    dev_t               dev;
++    ino_t               ino;
++    struct timespec     mtime;
++    struct timespec     ctime;
++    unsigned int        last_used;
++    BOOL                valid;       /* are the names there? */
++    BOOL                unusable;    /* it has to be read each time */
++    unsigned int        mask;        /* size of the hash table - 1 */
++    struct
++    {
++        unsigned int    hash;
++        unsigned int    offset;      /* in names + 1, 0 if it's free */
++    }                  *table;
++    char               *names;
++};
++
++static struct dir_names dir_names[64];
++static pthread_mutex_t dir_names_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static unsigned int hash_dir_name( const WCHAR *name, int len )
++{
++    unsigned int hash = 0;
++
++    while (len--) hash = hash * 65599 + ntdll_towupper( *name++ );
++    return hash;
++}
++
++static BOOL is_same_dir( const struct dir_names *dir, const struct stat *st )
++{
++    return dir->dev == st->st_dev && dir->ino == st->st_ino;
++}
++
++static BOOL is_dir_unchanged( const struct dir_names *dir, const struct stat *st )
++{
++    return dir->mtime.tv_sec == st->st_mtim.tv_sec && dir->mtime.tv_nsec == st->st_mtim.tv_nsec &&
++           dir->ctime.tv_sec == st->st_ctim.tv_sec && dir->ctime.tv_nsec == st->st_ctim.tv_nsec;
++}
++
++/* A later change has to get another time stamp.  Some file systems only count seconds, or every other one. */
++static BOOL is_old_enough( const struct stat *st )
++{
++    time_t limit = time( NULL ) - 3;
++
++    return st->st_mtim.tv_sec < limit && st->st_ctim.tv_sec < limit;
++}
++
++/* Does each change of a directory change its time stamps right away?  With network file systems it can take a while
++ * until this machine sees them, and FUSE may do anything. */
++static BOOL has_reliable_dir_times( int fd )
++{
++    struct statfs stfs;
++
++    if (fstatfs( fd, &stfs ) == -1) return FALSE;
++    switch ((unsigned int)stfs.f_type)
++    {
++    case 0x0000ef53:  /* ext2, ext3, ext4 */
++    case 0x01021994:  /* tmpfs */
++    case 0x2fc12fc1:  /* zfs */
++    case 0x58465342:  /* xfs */
++    case 0x794c7630:  /* overlayfs */
++    case 0x9123683e:  /* btrfs */
++    case 0xca451a4e:  /* bcachefs */
++    case 0xf2f52010:  /* f2fs */
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++/* read all the names in a directory */
++static BOOL load_dir_names( int root_fd, const char *path, struct dir_names *names )
++{
++    unsigned int i, len, count = 0, size = 0, capacity = 0;
++    WCHAR buffer[MAX_DIR_ENTRY_LEN];
++    struct dirent *de;
++    struct stat st;
++    BOOL ret = FALSE;
++    char *ptr;
++    DIR *dir;
++    int fd;
++
++    memset( names, 0, sizeof(*names) );
++    if ((fd = openat( root_fd, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return FALSE;
++    if (fstat( fd, &st ) == -1 || !is_old_enough( &st ) || !has_reliable_dir_times( fd ) || !(dir = fdopendir( fd )))
++    {
++        close( fd );
++        return FALSE;
++    }
++    names->dev = st.st_dev;
++    names->ino = st.st_ino;
++    names->mtime = st.st_mtim;
++    names->ctime = st.st_ctim;
++
++    while ((de = readdir( dir )))
++    {
++        len = strlen( de->d_name ) + 1;
++        if (size + len > capacity)
++        {
++            capacity = max( 4096, capacity * 2 );
++            if (capacity > 0x100000 || !(ptr = realloc( names->names, capacity ))) goto done;
++            names->names = ptr;
++        }
++        memcpy( names->names + size, de->d_name, len );
++        size += len;
++        count++;
++    }
++
++    for (names->mask = 15; names->mask < count * 2; names->mask = names->mask * 2 + 1) /* nothing */;
++    if (!(names->table = calloc( names->mask + 1, sizeof(*names->table) ))) goto done;
++    for (ptr = names->names; count--; ptr += strlen( ptr ) + 1)
++    {
++        len = ntdll_umbstowcs( ptr, strlen( ptr ), buffer, MAX_DIR_ENTRY_LEN );
++        i = hash_dir_name( buffer, len );
++        for (len = i; names->table[len & names->mask].offset; len++) /* nothing */;
++        names->table[len & names->mask].hash = i;
++        names->table[len & names->mask].offset = ptr - names->names + 1;
++    }
++    names->valid = ret = TRUE;
++done:
++    closedir( dir );
++    if (!ret)
++    {
++        free( names->names );
++        free( names->table );
++    }
++    return ret;
++}
++
++/* Look for a file in a directory without reading that again.  Returns FALSE if it has to be read, otherwise the name
++ * of the file, which is empty if there is none. */
++static BOOL find_known_file_in_dir( int root_fd, const char *path, const WCHAR *name, int length, char *ret_name )
++{
++    struct dir_names new, *dir = NULL, *oldest = dir_names;
++    WCHAR buffer[MAX_DIR_ENTRY_LEN];
++    static unsigned int counter;
++    unsigned int i, hash;
++    BOOL found = FALSE;
++    struct stat st;
++
++    if (fstatat( root_fd, path, &st, 0 )) return FALSE;
++
++    mutex_lock( &dir_names_mutex );
++    for (i = 0; i < ARRAY_SIZE(dir_names) && !dir; i++)
++    {
++        if (is_same_dir( &dir_names[i], &st )) dir = &dir_names[i];
++        else if (dir_names[i].last_used < oldest->last_used) oldest = &dir_names[i];
++    }
++
++    if (dir && !dir->valid && !dir->unusable && is_dir_unchanged( dir, &st ) && is_old_enough( &st ))
++    {
++        /* it's the second time */
++        mutex_unlock( &dir_names_mutex );
++        if (!load_dir_names( root_fd, path, &new ))
++        {
++            memset( &new, 0, sizeof(new) );
++            new.dev = st.st_dev;
++            new.ino = st.st_ino;
++            new.mtime = st.st_mtim;
++            new.ctime = st.st_ctim;
++            new.unusable = TRUE;
++        }
++        mutex_lock( &dir_names_mutex );
++        /* another thread may have used the entry meanwhile */
++        for (i = 0, dir = NULL; i < ARRAY_SIZE(dir_names) && !dir; i++)
++            if (is_same_dir( &dir_names[i], &st )) dir = &dir_names[i];
++        if (!dir) dir = oldest;
++        free( dir->names );
++        free( dir->table );
++        *dir = new;
++    }
++
++    if (dir && is_same_dir( dir, &st ) && is_dir_unchanged( dir, &st ))
++    {
++        dir->last_used = ++counter;
++        if (!dir->valid)
++        {
++            mutex_unlock( &dir_names_mutex );
++            return FALSE;
++        }
++        found = TRUE;
++        ret_name[0] = 0;
++        hash = hash_dir_name( name, length );
++        for (i = hash; dir->table[i & dir->mask].offset; i++)
++        {
++            const char *entry = dir->names + dir->table[i & dir->mask].offset - 1;
++
++            if (dir->table[i & dir->mask].hash != hash) continue;
++            if (ntdll_umbstowcs( entry, strlen( entry ), buffer, MAX_DIR_ENTRY_LEN ) != length) continue;
++            if (wcsnicmp( buffer, name, length )) continue;
++            strcpy( ret_name, entry );
++            break;
++        }
++    }
++    else
++    {
++        if (!dir) dir = oldest;
++        free( dir->names );
++        free( dir->table );
++        memset( dir, 0, sizeof(*dir) );
++        dir->dev = st.st_dev;
++        dir->ino = st.st_ino;
++        dir->mtime = st.st_mtim;
++        dir->ctime = st.st_ctim;
++        dir->last_used = ++counter;
++    }
++    mutex_unlock( &dir_names_mutex );
++    return found;
++}
++
++#endif  /* __linux__ */
++
++
+ /***********************************************************************
+  *           find_file_in_dir
+  *
+@@ -3520,6 +3738,18 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
+     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
+ #endif
+ 
++#ifdef __linux__
++    /* only the names that we make up for long ones aren't in the directory, and have this character */
++    for (ret = 0; ret < length && name[ret] != '~'; ret++) /* nothing */;
++    if ((!is_name_8_dot_3 || ret == length) &&
++        find_known_file_in_dir( root_fd, unix_name, name, length, unix_name + pos ))
++    {
++        if (!unix_name[pos]) goto not_found;
++        unix_name[pos - 1] = '/';
++        return STATUS_SUCCESS;
++    }
++#endif
++
+     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+ 
+     /* now look for it through the directory */
+-- 
+2.43.0
+

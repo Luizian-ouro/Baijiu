@@ -81,8 +81,47 @@ processor is also cheaper than there.
 How much of this a program notices depends on how much time it spends there. One that is
 limited by the graphics card, or by its own computations, will not get faster.
 
+## Starting programs, and files
+
+These changes are in Wine and don't need the module. They were measured **without it**, on a Xeon in a virtual machine with hardware
+virtualization, which was shared with other work, with files in memory (tmpfs and overlayfs). Old and new version ran alternately. The number of
+requests is exact; the times are medians in milliseconds, and in other runs the ratios were different, for the last two rows between 2 and 14.
+
+| | requests before | after | time before | after |
+|---|---:|---:|---:|---:|
+| `hostname` | 543 | 121 | 25 | 10 |
+| `cmd /c exit` | 1435 | 432 | 49 | 21 |
+| `git --version` | | | 42 | 22 |
+| `git status`, 1000 files | 1361 | 788 | 79 | 52 |
+| `python -c pass` | 1030 | 388 | 54 | 36 |
+| `node -e 0` | 1938 | 690 | 176 | 109 |
+| Python: walk through 1000 files, stat and read them | 136158 | 5131 | 2016 | 192 |
+| Node: the same | 30526 | 3127 | 697 | 204 |
+
+"Before" is the version of LSW before these changes. The walks gain that much because asking for a file's volume took two processes and more than 20 requests per file.
+
+Single operations, microseconds, the fastest of 10 runs, 64-bit:
+
+| | before | after |
+|---|---:|---:|
+| open a file, get its information, close it | 109 | 29 |
+| the same by its name (`GetFileInformationByName()`) | - | 13 |
+| look for a file that doesn't exist, 50 others in the directory | 32 | 17 |
+| read a small file | 27 | 25 |
+| map a small file | 49 | 46 |
+| list a directory of 50 files | 118 | 117 |
+| open and close a file, without using it | 20 | 23 |
+| create and delete an empty file | 88 | 90 |
+
+The last two are slower: the descriptor of the file is sent along when it is opened, which saves a request only if the program does something with the file.
+
+Nobody has measured this on a disk, with the module or on real hardware yet.
+
 ## Measuring it yourself
 
 `tests/win/bench.sh`, as root, loads the module and prints this table for the machine it runs
 on. Building it takes `make` and `make -C tests/win`. `tests/win/bench.sh lsw pipes` compares the two
 ways to `wineserver`, and results from real hardware are welcome.
+
+`tests/win/bench.sh` also runs `filebench`, which starts programs and works with files; `NO_FILES=1` leaves it out.
+`filebench64.exe -n 5000 missing` looks only for missing files, among 5000; `-m 500` also starts programs while 500 MB are in use.

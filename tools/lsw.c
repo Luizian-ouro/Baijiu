@@ -182,13 +182,23 @@ void exec_wine(char **args)
 
 	for (n = 0; args[n]; n++)
 		;
-	argv = calloc(n + 2, sizeof(*argv));
+	argv = calloc(n + 3, sizeof(*argv));
 	if (!argv)
 		die("out of memory");
-	argv[0] = wine;
-	memcpy(argv + 1, args, n * sizeof(*argv));
+	memcpy(argv + 2, args, n * sizeof(*argv));
 	setup_environment();
-	execv(wine, argv);
+
+	/* What bin/wine does for a program, without loading all of ntdll.so for it. */
+	argv[0] = format("%s/lib/wine/x86_64-unix/wine-preloader", root);
+	argv[1] = format("%s/lib/wine/x86_64-unix/wine", root);
+	if (n && args[0][0] != '-' && !access(argv[1], X_OK)) {
+		setenv("WINELOADERNOEXEC", "1", 1);
+		execv(argv[0], argv);
+		unsetenv("WINELOADERNOEXEC");
+	}
+
+	argv[1] = wine;
+	execv(wine, argv + 1);
 	die("cannot run %s: %s", wine, strerror(errno));
 }
 
