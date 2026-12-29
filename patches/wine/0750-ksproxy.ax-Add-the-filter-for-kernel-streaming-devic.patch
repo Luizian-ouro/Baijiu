@@ -1,0 +1,2601 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 15:25:09 +0000
+Subject: [PATCH] ksproxy.ax: Add the filter for kernel streaming devices.
+
+It has an output pin for each pin of the driver that gives data, with
+IAMStreamConfig, IKsPropertySet, IAMBufferNegotiation, IAMVideoControl,
+IAMVideoProcAmp and IAMCameraControl.
+
+Frames are requested from the first Run() on.  The state of the pin is set
+before we wait for the requests, since drivers may keep frames until they are
+told to stop.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ksproxy.ax/Makefile.in         |    5 +
+ dlls/ksproxy.ax/filter.c            | 1978 +++++++++++++++++++++++++++
+ dlls/ksproxy.ax/ksproxy.ax.spec     |   12 +-
+ dlls/ksproxy.ax/ksproxy_classes.idl |   28 +
+ dlls/ksproxy.ax/ksproxy_private.h   |   41 +
+ dlls/ksproxy.ax/main.c              |  356 +++++
+ include/Makefile.in                 |    1 +
+ include/ksproxy.h                   |   74 +
+ loader/wine.inf.in                  |    1 +
+ 9 files changed, 2490 insertions(+), 6 deletions(-)
+ create mode 100644 dlls/ksproxy.ax/filter.c
+ create mode 100644 dlls/ksproxy.ax/ksproxy_classes.idl
+ create mode 100644 dlls/ksproxy.ax/ksproxy_private.h
+ create mode 100644 dlls/ksproxy.ax/main.c
+ create mode 100644 include/ksproxy.h
+
+diff --git a/dlls/ksproxy.ax/Makefile.in b/dlls/ksproxy.ax/Makefile.in
+index af7954b2..31a9b80f 100644
+--- a/dlls/ksproxy.ax/Makefile.in
++++ b/dlls/ksproxy.ax/Makefile.in
+@@ -1,4 +1,9 @@
+ MODULE    = ksproxy.ax
++IMPORTS   = strmbase strmiids uuid ksuser ole32 oleaut32 msvcrt
++DELAYIMPORTS = setupapi
+ 
+ SOURCES = \
++	filter.c \
++	ksproxy_classes.idl \
++	main.c \
+ 	version.rc
+diff --git a/dlls/ksproxy.ax/filter.c b/dlls/ksproxy.ax/filter.c
+new file mode 100644
+index 00000000..a815d0d4
+--- /dev/null
++++ b/dlls/ksproxy.ax/filter.c
+@@ -0,0 +1,1978 @@
++/*
++ * Filters of kernel streaming drivers for DirectShow
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "ksproxy_private.h"
++#include "vfwmsgs.h"
++#include "evcode.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ksproxy);
++
++#define MAX_REQUESTS 32
++
++/* a picture that the driver shall fill */
++#define TICKS_PER_SEC 10000000
++
++struct request
++{
++    struct
++    {
++        KSSTREAM_HEADER header;
++        KS_FRAME_INFO   info;
++    } data;
++    OVERLAPPED    ov;
++    IMediaSample *sample;
++};
++
++struct ks_filter
++{
++    struct strmbase_filter filter;
++    IPersistPropertyBag IPersistPropertyBag_iface;
++    IKsPropertySet      IKsPropertySet_iface;
++    IKsControl          IKsControl_iface;
++    IKsObject           IKsObject_iface;
++    IAMFilterMiscFlags  IAMFilterMiscFlags_iface;
++    IAMVideoControl     IAMVideoControl_iface;
++    IAMVideoProcAmp     IAMVideoProcAmp_iface;
++    IAMCameraControl    IAMCameraControl_iface;
++
++    /* protects the handles of the filter and its pins; a streaming thread closes them if the device is gone */
++    SRWLOCK          handle_lock;
++    HANDLE           handle;
++    BOOL             has_procamp;
++    BOOL             has_camera_control;
++    IReferenceClock *stream_clock;
++    REFERENCE_TIME   stream_start;
++    CRITICAL_SECTION clock_cs;
++    ULONG            pin_count;
++    struct ks_pin  **pins;
++};
++
++struct ks_pin
++{
++    struct strmbase_source source;
++    IAMStreamConfig       IAMStreamConfig_iface;
++    IAMBufferNegotiation  IAMBufferNegotiation_iface;
++    IKsPropertySet        IKsPropertySet_iface;
++    IKsControl            IKsControl_iface;
++    IKsObject             IKsObject_iface;
++
++    struct ks_filter    *filter;
++    ULONG                id;          /* of the pin factory */
++    HANDLE               handle;      /* exists while the pin is connected */
++    GUID                 category;
++    KSMULTIPLE_ITEM     *ranges;
++    ULONG                type_count;
++    AM_MEDIA_TYPE       *types;       /* what the driver makes of its ranges */
++    BOOL                 has_format;  /* the program wants this one and nothing else */
++    AM_MEDIA_TYPE        format;
++    ALLOCATOR_PROPERTIES suggested;
++    ULONG                buffer_count;
++
++    HANDLE               thread;
++    HANDLE               stop_event;
++    HANDLE               run_event;   /* set by the first start */
++    REFERENCE_TIME       last_time;
++};
++
++static struct ks_filter *impl_from_strmbase_filter( struct strmbase_filter *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_filter, filter );
++}
++
++static struct ks_pin *impl_from_strmbase_pin( struct strmbase_pin *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_pin, source.pin );
++}
++
++/* access to the driver; "handle" is a member of the filter or of a pin */
++
++static HRESULT control( struct ks_filter *filter, HANDLE *handle, ULONG code, void *in, ULONG in_size,
++                        void *out, ULONG out_size, ULONG *returned )
++{
++    HRESULT hr = HRESULT_FROM_WIN32( ERROR_DEVICE_NOT_CONNECTED );
++
++    if (returned) *returned = 0;
++    AcquireSRWLockShared( &filter->handle_lock );
++    if (*handle != INVALID_HANDLE_VALUE)
++        hr = KsSynchronousDeviceControl( *handle, code, in, in_size, out, out_size, returned );
++    ReleaseSRWLockShared( &filter->handle_lock );
++    return hr;
++}
++
++/* the data of an instance follows the identifier */
++static HRESULT property_set_request( struct ks_filter *filter, HANDLE *handle, const GUID *set, ULONG id, ULONG flags,
++                                     const void *instance, ULONG instance_size, void *data, ULONG size, ULONG *returned )
++{
++    KSPROPERTY *prop;
++    HRESULT hr;
++
++    if (instance_size > 0x100000 || !(prop = calloc( 1, sizeof(*prop) + instance_size ))) return E_OUTOFMEMORY;
++    prop->Set   = *set;
++    prop->Id    = id;
++    prop->Flags = flags;
++    if (instance_size) memcpy( prop + 1, instance, instance_size );
++    hr = control( filter, handle, IOCTL_KS_PROPERTY, prop, sizeof(*prop) + instance_size, data, size, returned );
++    free( prop );
++    return hr;
++}
++
++static HRESULT query_supported( struct ks_filter *filter, HANDLE *handle, const GUID *set, ULONG id, DWORD *support )
++{
++    ULONG flags = 0, returned;
++    HRESULT hr;
++
++    hr = property_set_request( filter, handle, set, id, KSPROPERTY_TYPE_BASICSUPPORT, NULL, 0,
++                               &flags, sizeof(flags), &returned );
++    if (FAILED(hr)) return hr;
++    if (support)
++    {
++        *support = 0;
++        if (flags & KSPROPERTY_TYPE_GET) *support |= KSPROPERTY_SUPPORT_GET;
++        if (flags & KSPROPERTY_TYPE_SET) *support |= KSPROPERTY_SUPPORT_SET;
++    }
++    return S_OK;
++}
++
++static BOOL is_set_supported( struct ks_filter *filter, const GUID *set )
++{
++    return SUCCEEDED(property_set_request( filter, &filter->handle, set, 0, KSPROPERTY_TYPE_SETSUPPORT,
++                                           NULL, 0, NULL, 0, NULL ));
++}
++
++static HRESULT set_pin_state( struct ks_pin *pin, KSSTATE state )
++{
++    HRESULT hr;
++
++    hr = property_set_request( pin->filter, &pin->handle, &KSPROPSETID_Connection, KSPROPERTY_CONNECTION_STATE,
++                               KSPROPERTY_TYPE_SET, NULL, 0, &state, sizeof(state), NULL );
++    if (FAILED(hr)) WARN( "pin %lu doesn't go to state %u, hr %#lx\n", pin->id, state, hr );
++    return hr;
++}
++
++static void close_pin( struct ks_pin *pin )
++{
++    AcquireSRWLockExclusive( &pin->filter->handle_lock );
++    if (pin->handle != INVALID_HANDLE_VALUE) CloseHandle( pin->handle );
++    pin->handle = INVALID_HANDLE_VALUE;
++    ReleaseSRWLockExclusive( &pin->filter->handle_lock );
++}
++
++/* media types */
++
++static const BITMAPINFOHEADER *get_bitmap_header( const AM_MEDIA_TYPE *mt )
++{
++    if (IsEqualGUID( &mt->formattype, &FORMAT_VideoInfo ) && mt->cbFormat >= sizeof(VIDEOINFOHEADER))
++        return &((const VIDEOINFOHEADER *)mt->pbFormat)->bmiHeader;
++    if (IsEqualGUID( &mt->formattype, &FORMAT_VideoInfo2 ) && mt->cbFormat >= sizeof(VIDEOINFOHEADER2))
++        return &((const VIDEOINFOHEADER2 *)mt->pbFormat)->bmiHeader;
++    return NULL;
++}
++
++static REFERENCE_TIME get_frame_time( const AM_MEDIA_TYPE *mt )
++{
++    /* it is at the same place in both */
++    return get_bitmap_header( mt ) ? ((const VIDEOINFOHEADER *)mt->pbFormat)->AvgTimePerFrame : 0;
++}
++
++static BOOL is_in_range( LONG value, LONG min, LONG max, LONG step )
++{
++    if (max <= 0) return TRUE;  /* not told */
++    if (value < min || value > max) return FALSE;
++    return step <= 0 || !((value - min) % step);
++}
++
++static BOOL is_type_in_range( const AM_MEDIA_TYPE *mt, const KSDATARANGE *range )
++{
++    const BITMAPINFOHEADER *bitmap = get_bitmap_header( mt );
++
++    if (!IsEqualGUID( &range->MajorFormat, &GUID_NULL ) && !IsEqualGUID( &range->MajorFormat, &mt->majortype )) return FALSE;
++    if (!IsEqualGUID( &range->SubFormat, &GUID_NULL ) && !IsEqualGUID( &range->SubFormat, &mt->subtype )) return FALSE;
++    if (!IsEqualGUID( &range->Specifier, &GUID_NULL ) && !IsEqualGUID( &range->Specifier, &mt->formattype )) return FALSE;
++    if (is_video_range( range ))
++    {
++        const KS_VIDEO_STREAM_CONFIG_CAPS *caps = &((const KS_DATARANGE_VIDEO *)range)->ConfigCaps;
++
++        if (!bitmap) return FALSE;
++        return is_in_range( bitmap->biWidth, caps->MinOutputSize.cx, caps->MaxOutputSize.cx, caps->OutputGranularityX ) &&
++               is_in_range( abs( bitmap->biHeight ), caps->MinOutputSize.cy, caps->MaxOutputSize.cy, caps->OutputGranularityY );
++    }
++    return TRUE;
++}
++
++/* returns the number of the range that has the type, or -1 */
++static int find_type( struct ks_pin *pin, const AM_MEDIA_TYPE *mt )
++{
++    const KSDATARANGE *range;
++    int i;
++
++    for (i = 0; (range = get_range( pin->ranges, i )); i++)
++        if (is_type_in_range( mt, range )) return i;
++    return -1;
++}
++
++static LONG get_image_size( LONG width, LONG height, WORD depth )
++{
++    return ((width * depth + 31) / 8 & ~3) * abs( height );
++}
++
++/* changes the header to that of a picture with another size */
++static void set_picture_size( BITMAPINFOHEADER *bitmap, LONG width, LONG height )
++{
++    LONG old_size = get_image_size( bitmap->biWidth, bitmap->biHeight, bitmap->biBitCount );
++
++    if (bitmap->biWidth && bitmap->biHeight)
++    {
++        if (!bitmap->biSizeImage || bitmap->biSizeImage == old_size)
++            bitmap->biSizeImage = get_image_size( width, height, bitmap->biBitCount );
++        else
++            bitmap->biSizeImage = (LONGLONG)bitmap->biSizeImage * width * abs( height ) /
++                                  ((LONGLONG)bitmap->biWidth * abs( bitmap->biHeight ));
++    }
++    bitmap->biWidth  = width;
++    bitmap->biHeight = height;
++}
++
++/* A program chooses the size and the speed of the pictures, the driver knows how they look then. */
++static HRESULT get_wanted_type( struct ks_pin *pin, const AM_MEDIA_TYPE *wanted, AM_MEDIA_TYPE *mt )
++{
++    const BITMAPINFOHEADER *wanted_bitmap = get_bitmap_header( wanted ), *bitmap;
++    int index = find_type( pin, wanted );
++    const KSDATARANGE *range;
++    KS_DATARANGE_VIDEO *copy;
++    REFERENCE_TIME time;
++    HRESULT hr;
++
++    if (index < 0) return E_FAIL;
++    range = get_range( pin->ranges, index );
++    if (!wanted_bitmap || !is_video_range( range ) || !(bitmap = get_bitmap_header( &pin->types[index] )))
++        return CopyMediaType( mt, wanted );
++
++    if ((time = get_frame_time( wanted )) <= 0) time = get_frame_time( &pin->types[index] );
++    else
++    {
++        const KS_VIDEO_STREAM_CONFIG_CAPS *caps = &((const KS_DATARANGE_VIDEO *)range)->ConfigCaps;
++
++        if (caps->MaxFrameInterval > 0) time = min( time, caps->MaxFrameInterval );
++        time = max( time, caps->MinFrameInterval );
++    }
++    if (bitmap->biWidth == wanted_bitmap->biWidth && bitmap->biHeight == wanted_bitmap->biHeight &&
++        get_frame_time( &pin->types[index] ) == time)
++        return CopyMediaType( mt, &pin->types[index] );
++
++    if (!(copy = malloc( range->FormatSize ))) return E_OUTOFMEMORY;
++    memcpy( copy, range, range->FormatSize );
++    copy->VideoInfoHeader.AvgTimePerFrame = time;
++    if (IsEqualGUID( &range->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO2 ))
++        set_picture_size( (BITMAPINFOHEADER *)&((KS_DATARANGE_VIDEO2 *)copy)->VideoInfoHeader.bmiHeader,
++                          wanted_bitmap->biWidth, wanted_bitmap->biHeight );
++    else
++        set_picture_size( (BITMAPINFOHEADER *)&copy->VideoInfoHeader.bmiHeader, wanted_bitmap->biWidth, wanted_bitmap->biHeight );
++    hr = get_range_type( pin->filter->handle, pin->id, &copy->DataRange, mt );
++    free( copy );
++    if (SUCCEEDED(hr))
++    {
++        if ((bitmap = get_bitmap_header( mt )) && bitmap->biWidth == wanted_bitmap->biWidth &&
++            bitmap->biHeight == wanted_bitmap->biHeight) return S_OK;
++        FreeMediaType( mt );
++    }
++
++    /* there are drivers that always tell the same one */
++    if (FAILED(hr = CopyMediaType( mt, &pin->types[index] ))) return hr;
++    ((VIDEOINFOHEADER *)mt->pbFormat)->AvgTimePerFrame = time;
++    set_picture_size( (BITMAPINFOHEADER *)get_bitmap_header( mt ), wanted_bitmap->biWidth, wanted_bitmap->biHeight );
++    if (mt->bFixedSizeSamples) mt->lSampleSize = get_bitmap_header( mt )->biSizeImage;
++    return S_OK;
++}
++
++static HRESULT source_query_accept( struct strmbase_pin *iface, const AM_MEDIA_TYPE *mt )
++{
++    struct ks_pin *pin = impl_from_strmbase_pin( iface );
++
++    if (!mt) return E_POINTER;
++    if (pin->has_format)
++    {
++        const BITMAPINFOHEADER *bitmap = get_bitmap_header( mt ), *wanted = get_bitmap_header( &pin->format );
++
++        if (!IsEqualGUID( &mt->majortype, &pin->format.majortype ) || !IsEqualGUID( &mt->subtype, &pin->format.subtype ) ||
++            !IsEqualGUID( &mt->formattype, &pin->format.formattype ))
++            return S_FALSE;
++        if (bitmap && wanted) return bitmap->biWidth == wanted->biWidth && bitmap->biHeight == wanted->biHeight ? S_OK : S_FALSE;
++        return mt->cbFormat == pin->format.cbFormat && !memcmp( mt->pbFormat, pin->format.pbFormat, mt->cbFormat ) ? S_OK : S_FALSE;
++    }
++    return find_type( pin, mt ) >= 0 ? S_OK : S_FALSE;
++}
++
++static HRESULT source_get_media_type( struct strmbase_pin *iface, unsigned int index, AM_MEDIA_TYPE *mt )
++{
++    struct ks_pin *pin = impl_from_strmbase_pin( iface );
++
++    if (pin->has_format) return index ? VFW_S_NO_MORE_ITEMS : CopyMediaType( mt, &pin->format );
++    return index < pin->type_count ? CopyMediaType( mt, &pin->types[index] ) : VFW_S_NO_MORE_ITEMS;
++}
++
++static HRESULT source_query_interface( struct strmbase_pin *iface, REFIID iid, void **out )
++{
++    struct ks_pin *pin = impl_from_strmbase_pin( iface );
++
++    if (IsEqualGUID( iid, &IID_IAMStreamConfig )) *out = &pin->IAMStreamConfig_iface;
++    else if (IsEqualGUID( iid, &IID_IAMBufferNegotiation )) *out = &pin->IAMBufferNegotiation_iface;
++    else if (IsEqualGUID( iid, &IID_IKsPropertySet )) *out = &pin->IKsPropertySet_iface;
++    else if (IsEqualGUID( iid, &IID_IKsControl )) *out = &pin->IKsControl_iface;
++    else if (IsEqualGUID( iid, &IID_IKsObject )) *out = &pin->IKsObject_iface;
++    else return E_NOINTERFACE;
++
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++/* connections */
++
++static HRESULT create_pin( struct ks_pin *pin, const AM_MEDIA_TYPE *mt )
++{
++    struct ks_filter *filter = pin->filter;
++    KSPIN_CONNECT *connect;
++    KSDATAFORMAT *format;
++    DWORD error;
++
++    if (mt->cbFormat > 0x100000 || !(connect = calloc( 1, sizeof(*connect) + sizeof(*format) + mt->cbFormat ))) return E_OUTOFMEMORY;
++    connect->Interface.Set          = KSINTERFACESETID_Standard;
++    connect->Interface.Id           = KSINTERFACE_STANDARD_STREAMING;
++    connect->Medium.Set             = KSMEDIUMSETID_Standard;
++    connect->Medium.Id              = KSMEDIUM_TYPE_ANYINSTANCE;
++    connect->PinId                  = pin->id;
++    connect->Priority.PriorityClass = KSPRIORITY_NORMAL;
++    connect->Priority.PrioritySubClass = 1;
++    format = (KSDATAFORMAT *)(connect + 1);
++    format->FormatSize  = sizeof(*format) + mt->cbFormat;
++    format->Flags       = mt->bTemporalCompression ? KSDATAFORMAT_TEMPORAL_COMPRESSION : 0;
++    format->SampleSize  = mt->bFixedSizeSamples ? mt->lSampleSize : 0;
++    format->MajorFormat = mt->majortype;
++    format->SubFormat   = mt->subtype;
++    format->Specifier   = mt->formattype;
++    if (mt->cbFormat) memcpy( format + 1, mt->pbFormat, mt->cbFormat );
++
++    AcquireSRWLockExclusive( &filter->handle_lock );
++    if (pin->handle != INVALID_HANDLE_VALUE) CloseHandle( pin->handle );
++    pin->handle = INVALID_HANDLE_VALUE;
++    if (filter->handle == INVALID_HANDLE_VALUE) error = ERROR_DEVICE_NOT_CONNECTED;
++    else error = KsCreatePin( filter->handle, connect, GENERIC_READ, &pin->handle );
++    if (error) pin->handle = INVALID_HANDLE_VALUE;
++    ReleaseSRWLockExclusive( &filter->handle_lock );
++    free( connect );
++    TRACE( "pin %lu, error %lu\n", pin->id, error );
++    return HRESULT_FROM_WIN32( error );
++}
++
++static HRESULT WINAPI source_attempt_connection( struct strmbase_source *iface, IPin *peer, const AM_MEDIA_TYPE *mt )
++{
++    struct ks_pin *pin = impl_from_strmbase_pin( &iface->pin );
++    HRESULT hr;
++
++    if (source_query_accept( &iface->pin, mt ) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
++    /* it's the driver that has the last word */
++    if (FAILED(hr = create_pin( pin, mt )))
++        return hr == HRESULT_FROM_WIN32( ERROR_NO_MATCH ) ? VFW_E_TYPE_NOT_ACCEPTED : hr;
++    if (FAILED(hr = BaseOutputPinImpl_AttemptConnection( iface, peer, mt ))) close_pin( pin );
++    return hr;
++}
++
++static HRESULT WINAPI source_decide_buffer_size( struct strmbase_source *iface, IMemAllocator *allocator,
++                                                 ALLOCATOR_PROPERTIES *props )
++{
++    struct ks_pin *pin = impl_from_strmbase_pin( &iface->pin );
++    const BITMAPINFOHEADER *bitmap = get_bitmap_header( &iface->pin.mt );
++    KSALLOCATOR_FRAMING framing = {0};
++    ALLOCATOR_PROPERTIES actual;
++    HRESULT hr;
++
++    if (FAILED(property_set_request( pin->filter, &pin->handle, &KSPROPSETID_Connection, KSPROPERTY_CONNECTION_ALLOCATORFRAMING,
++                                     KSPROPERTY_TYPE_GET, NULL, 0, &framing, sizeof(framing), NULL )))
++        memset( &framing, 0, sizeof(framing) );
++
++    if (pin->suggested.cBuffers > 0) props->cBuffers = pin->suggested.cBuffers;
++    else props->cBuffers = max( props->cBuffers, max( 4, min( framing.Frames, MAX_REQUESTS ) ));
++    if (pin->suggested.cbBuffer > 0) props->cbBuffer = pin->suggested.cbBuffer;
++    props->cbBuffer = max( props->cbBuffer, (LONG)min( framing.FrameSize, 0x10000000 ) );
++    if (bitmap) props->cbBuffer = max( props->cbBuffer, (LONG)bitmap->biSizeImage );
++    if (iface->pin.mt.bFixedSizeSamples) props->cbBuffer = max( props->cbBuffer, (LONG)iface->pin.mt.lSampleSize );
++    if (props->cbBuffer <= 0) props->cbBuffer = 0x10000;
++    if (props->cbAlign <= 0) props->cbAlign = pin->suggested.cbAlign > 0 ? pin->suggested.cbAlign : 1;
++    if (framing.FileAlignment < 0x1000 && !((framing.FileAlignment + 1) & framing.FileAlignment))
++        props->cbAlign = max( props->cbAlign, (LONG)framing.FileAlignment + 1 );
++    if (pin->suggested.cbPrefix > 0) props->cbPrefix = max( props->cbPrefix, pin->suggested.cbPrefix );
++
++    if (FAILED(hr = IMemAllocator_SetProperties( allocator, props, &actual ))) return hr;
++    if (actual.cbBuffer < props->cbBuffer) return VFW_E_BUFFER_UNDERFLOW;
++    pin->buffer_count = max( 1, min( actual.cBuffers, MAX_REQUESTS ) );
++    TRACE( "pin %lu, %ld buffers of %ld bytes\n", pin->id, actual.cBuffers, actual.cbBuffer );
++    return S_OK;
++}
++
++static void source_disconnect( struct strmbase_source *iface )
++{
++    close_pin( impl_from_strmbase_pin( &iface->pin ) );
++}
++
++static const struct strmbase_source_ops source_ops =
++{
++    .base.pin_query_accept    = source_query_accept,
++    .base.pin_get_media_type  = source_get_media_type,
++    .base.pin_query_interface = source_query_interface,
++    .pfnAttemptConnection     = source_attempt_connection,
++    .pfnDecideBufferSize      = source_decide_buffer_size,
++    .pfnDecideAllocator       = BaseOutputPinImpl_DecideAllocator,
++    .source_disconnect        = source_disconnect,
++};
++
++/* streaming */
++
++static BOOL is_device_gone( DWORD error )
++{
++    switch (error)
++    {
++    case ERROR_BAD_COMMAND:
++    case ERROR_NOT_READY:
++    case ERROR_DEV_NOT_EXIST:
++    case ERROR_NO_SUCH_DEVICE:
++    case ERROR_DEVICE_NOT_CONNECTED:
++    case ERROR_DEVICE_REMOVED:
++    case ERROR_DEVICE_NOT_AVAILABLE:
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static void notify( struct ks_pin *pin, LONG code, LONG_PTR param1, LONG_PTR param2 )
++{
++    IFilterGraph *graph = pin->filter->filter.graph;
++    IMediaEventSink *sink;
++
++    if (!graph || FAILED(IFilterGraph_QueryInterface( graph, &IID_IMediaEventSink, (void **)&sink ))) return;
++    IMediaEventSink_Notify( sink, code, param1, param2 );
++    IMediaEventSink_Release( sink );
++}
++
++static DWORD submit( struct ks_pin *pin, struct request *request )
++{
++    KSSTREAM_HEADER *header = &request->data.header;
++    BOOL is_video = get_bitmap_header( &pin->source.pin.mt ) != NULL;
++    HANDLE event = request->ov.hEvent;
++    AM_MEDIA_TYPE *mt = NULL;
++    BYTE *data;
++
++    /* the renderer may ask for another format this way */
++    if (IMediaSample_GetMediaType( request->sample, &mt ) == S_OK && mt)
++    {
++        FIXME( "pin %lu, format change by the allocator isn't supported\n", pin->id );
++        DeleteMediaType( mt );
++        IMediaSample_SetMediaType( request->sample, NULL );
++    }
++    IMediaSample_GetPointer( request->sample, &data );
++    memset( &request->data, 0, sizeof(request->data) );
++    header->Size = is_video ? sizeof(request->data) : sizeof(*header);
++    header->PresentationTime.Numerator   = 1;
++    header->PresentationTime.Denominator = 1;
++    header->FrameExtent = IMediaSample_GetSize( request->sample );
++    header->Data        = data;
++    request->data.info.ExtendedHeaderSize = sizeof(request->data.info);
++    memset( &request->ov, 0, sizeof(request->ov) );
++    request->ov.hEvent = event;
++    ResetEvent( event );
++    if (DeviceIoControl( pin->handle, IOCTL_KS_READ_STREAM, NULL, 0, &request->data, header->Size, NULL, &request->ov )) return 0;
++    return GetLastError() == ERROR_IO_PENDING ? 0 : GetLastError();
++}
++
++/* The times of the driver refer to a clock that we don't know, so the time of arrival has to do. */
++static void set_sample_time( struct ks_pin *pin, struct request *request )
++{
++    const KSSTREAM_HEADER *header = &request->data.header;
++    struct ks_filter *filter = pin->filter;
++    REFERENCE_TIME now = 0, start, stop, duration;
++    BOOL has_clock;
++
++    IMediaSample_SetTime( request->sample, NULL, NULL );
++    /* a preview shows everything at once */
++    if (IsEqualGUID( &pin->category, &PIN_CATEGORY_PREVIEW )) return;
++
++    EnterCriticalSection( &filter->clock_cs );
++    has_clock = filter->stream_clock && SUCCEEDED(IReferenceClock_GetTime( filter->stream_clock, &now ));
++    start = max( now - filter->stream_start, 0 );
++    if (start <= pin->last_time) start = pin->last_time + 1;
++    pin->last_time = start;
++    LeaveCriticalSection( &filter->clock_cs );
++    if (!has_clock) return;
++
++    duration = (header->OptionsFlags & KSSTREAM_HEADER_OPTIONSF_DURATIONVALID) ? header->Duration : 0;
++    if (duration <= 0) duration = get_frame_time( &pin->source.pin.mt );
++    stop = start + max( duration, 1 );
++    IMediaSample_SetTime( request->sample, &start, &stop );
++}
++
++static HRESULT deliver( struct ks_pin *pin, struct request *request, BOOL is_first )
++{
++    const KSSTREAM_HEADER *header = &request->data.header;
++    LONG size = min( header->DataUsed, header->FrameExtent );
++    HRESULT hr = S_OK;
++
++    if (size)
++    {
++        TRACE( "pin %lu, %ld bytes\n", pin->id, size );
++        IMediaSample_SetActualDataLength( request->sample, size );
++        IMediaSample_SetPreroll( request->sample, FALSE );
++        IMediaSample_SetDiscontinuity( request->sample, is_first || (header->OptionsFlags & KSSTREAM_HEADER_OPTIONSF_DATADISCONTINUITY) );
++        IMediaSample_SetSyncPoint( request->sample, !pin->source.pin.mt.bTemporalCompression ||
++                                                    (header->OptionsFlags & KSSTREAM_HEADER_OPTIONSF_SPLICEPOINT) );
++        set_sample_time( pin, request );
++        hr = IMemInputPin_Receive( pin->source.pMemInputPin, request->sample );
++        if (hr != S_OK) WARN( "pin %lu, receiver returned %#lx\n", pin->id, hr );
++    }
++    if (hr == S_OK && (header->OptionsFlags & KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM))
++    {
++        IPin_EndOfStream( pin->source.pin.peer );
++        hr = S_FALSE;
++    }
++    return hr;
++}
++
++/* Keeps as many requests at the driver as there are buffers. */
++static DWORD WINAPI stream_thread( void *arg )
++{
++    struct ks_pin *pin = arg;
++    struct request *requests;
++    HANDLE start_events[2] = { pin->stop_event, pin->run_event };
++    ULONG i, first = 0, pending = 0;
++    BOOL is_first = TRUE;
++    DWORD error = 0, size;
++    HRESULT hr = S_OK;
++
++    /* the buffers are free as long as the camera hasn't been started */
++    if (WaitForMultipleObjects( 2, start_events, FALSE, INFINITE ) != WAIT_OBJECT_0 + 1) return 0;
++
++    if (!(requests = calloc( pin->buffer_count, sizeof(*requests) ))) return 0;
++    for (i = 0; i < pin->buffer_count; i++)
++        if (!(requests[i].ov.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL ))) goto done;
++
++    for (;;)
++    {
++        struct request *request;
++        HANDLE events[2];
++
++        while (pending < pin->buffer_count)
++        {
++            request = &requests[(first + pending) % pin->buffer_count];
++            /* others may want the next picture before they give back their last one */
++            hr = IMemAllocator_GetBuffer( pin->source.pAllocator, &request->sample, NULL, NULL, pending ? AM_GBF_NOWAIT : 0 );
++            if (FAILED(hr))
++            {
++                request->sample = NULL;
++                break;
++            }
++            if ((error = submit( pin, request )))
++            {
++                IMediaSample_Release( request->sample );
++                request->sample = NULL;
++                break;
++            }
++            pending++;
++        }
++        if (error || !pending) break;
++
++        request = &requests[first];
++        events[0] = pin->stop_event;
++        events[1] = request->ov.hEvent;
++        if (WaitForMultipleObjects( 2, events, FALSE, INFINITE ) != WAIT_OBJECT_0 + 1) break;
++        if (!GetOverlappedResult( pin->handle, &request->ov, &size, FALSE ))
++        {
++            error = GetLastError();
++            break;
++        }
++        hr = deliver( pin, request, is_first );
++        is_first = FALSE;
++        IMediaSample_Release( request->sample );
++        request->sample = NULL;
++        first = (first + 1) % pin->buffer_count;
++        pending--;
++        if (hr != S_OK) break;
++    }
++
++done:
++    if (pending) CancelIoEx( pin->handle, NULL );
++    for (i = 0; i < pin->buffer_count; i++)
++    {
++        if (requests[i].sample)
++        {
++            GetOverlappedResult( pin->handle, &requests[i].ov, &size, TRUE );
++            IMediaSample_Release( requests[i].sample );
++        }
++        if (requests[i].ov.hEvent) CloseHandle( requests[i].ov.hEvent );
++    }
++    free( requests );
++
++    if (error && WaitForSingleObject( pin->stop_event, 0 ))
++    {
++        KSSTATE state;
++
++        WARN( "pin %lu, error %lu\n", pin->id, error );
++        /* requests may just have been cancelled when it went */
++        if (!is_device_gone( error ) &&
++            SUCCEEDED(hr = property_set_request( pin->filter, &pin->handle, &KSPROPSETID_Connection, KSPROPERTY_CONNECTION_STATE,
++                                                 KSPROPERTY_TYPE_GET, NULL, 0, &state, sizeof(state), NULL )))
++        {
++            notify( pin, EC_STREAM_ERROR_STOPPED, HRESULT_FROM_WIN32( error ), 0 );
++        }
++        else
++        {
++            struct ks_filter *filter = pin->filter;
++
++            /* it can only come back when nobody has it open any more */
++            close_pin( pin );
++            AcquireSRWLockExclusive( &filter->handle_lock );
++            for (i = 0; i < filter->pin_count; i++)
++                if (filter->pins[i]->handle != INVALID_HANDLE_VALUE) break;
++            if (i == filter->pin_count && filter->handle != INVALID_HANDLE_VALUE)
++            {
++                CloseHandle( filter->handle );
++                filter->handle = INVALID_HANDLE_VALUE;
++            }
++            ReleaseSRWLockExclusive( &filter->handle_lock );
++            notify( pin, EC_DEVICE_LOST, (LONG_PTR)&filter->filter.IBaseFilter_iface, 0 );
++        }
++    }
++    return 0;
++}
++
++static struct strmbase_pin *filter_get_pin( struct strmbase_filter *iface, unsigned int index )
++{
++    struct ks_filter *filter = impl_from_strmbase_filter( iface );
++    return index < filter->pin_count ? &filter->pins[index]->source.pin : NULL;
++}
++
++static void free_pin( struct ks_pin *pin )
++{
++    ULONG i;
++
++    if (pin->source.pin.peer)
++    {
++        IPin_Disconnect( pin->source.pin.peer );
++        IPin_Disconnect( &pin->source.pin.IPin_iface );
++    }
++    close_pin( pin );
++    for (i = 0; i < pin->type_count; i++) FreeMediaType( &pin->types[i] );
++    free( pin->types );
++    if (pin->has_format) FreeMediaType( &pin->format );
++    CoTaskMemFree( pin->ranges );
++    if (pin->stop_event) CloseHandle( pin->stop_event );
++    if (pin->run_event) CloseHandle( pin->run_event );
++    strmbase_source_cleanup( &pin->source );
++    free( pin );
++}
++
++static void filter_destroy( struct strmbase_filter *iface )
++{
++    struct ks_filter *filter = impl_from_strmbase_filter( iface );
++    ULONG i;
++
++    for (i = 0; i < filter->pin_count; i++) free_pin( filter->pins[i] );
++    free( filter->pins );
++    if (filter->handle != INVALID_HANDLE_VALUE) CloseHandle( filter->handle );
++    if (filter->stream_clock) IReferenceClock_Release( filter->stream_clock );
++    DeleteCriticalSection( &filter->clock_cs );
++    strmbase_filter_cleanup( &filter->filter );
++    free( filter );
++}
++
++static HRESULT filter_query_interface( struct strmbase_filter *iface, REFIID iid, void **out )
++{
++    struct ks_filter *filter = impl_from_strmbase_filter( iface );
++
++    if (IsEqualGUID( iid, &IID_IPersistPropertyBag )) *out = &filter->IPersistPropertyBag_iface;
++    else if (IsEqualGUID( iid, &IID_IKsPropertySet )) *out = &filter->IKsPropertySet_iface;
++    else if (IsEqualGUID( iid, &IID_IKsControl )) *out = &filter->IKsControl_iface;
++    else if (IsEqualGUID( iid, &IID_IKsObject )) *out = &filter->IKsObject_iface;
++    else if (IsEqualGUID( iid, &IID_IAMFilterMiscFlags )) *out = &filter->IAMFilterMiscFlags_iface;
++    else if (IsEqualGUID( iid, &IID_IAMVideoControl )) *out = &filter->IAMVideoControl_iface;
++    else if (IsEqualGUID( iid, &IID_IAMVideoProcAmp ) && filter->has_procamp) *out = &filter->IAMVideoProcAmp_iface;
++    else if (IsEqualGUID( iid, &IID_IAMCameraControl ) && filter->has_camera_control) *out = &filter->IAMCameraControl_iface;
++    else return E_NOINTERFACE;
++
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static HRESULT stop_pin( struct ks_pin *pin )
++{
++    if (!pin->thread) return S_OK;
++    SetEvent( pin->stop_event );
++    IMemAllocator_Decommit( pin->source.pAllocator );
++    /* There are drivers that keep their buffers until the pin stops. An error here can only mean
++     * that the device is gone. */
++    set_pin_state( pin, KSSTATE_ACQUIRE );
++    set_pin_state( pin, KSSTATE_STOP );
++    WaitForSingleObject( pin->thread, INFINITE );
++    CloseHandle( pin->thread );
++    pin->thread = NULL;
++    return S_OK;
++}
++
++static HRESULT filter_cleanup_stream( struct strmbase_filter *iface )
++{
++    struct ks_filter *filter = impl_from_strmbase_filter( iface );
++    ULONG i;
++
++    for (i = 0; i < filter->pin_count; i++) stop_pin( filter->pins[i] );
++    return S_OK;
++}
++
++static HRESULT filter_init_stream( struct strmbase_filter *iface )
++{
++    struct ks_filter *filter = impl_from_strmbase_filter( iface );
++    HRESULT hr = S_OK;
++    ULONG i;
++
++    for (i = 0; i < filter->pin_count && SUCCEEDED(hr); i++)
++    {
++        struct ks_pin *pin = filter->pins[i];
++
++        if (!pin->source.pin.peer) continue;
++        if (FAILED(hr = IMemAllocator_Commit( pin->source.pAllocator ))) break;
++        if (FAILED(hr = set_pin_state( pin, KSSTATE_ACQUIRE )) || FAILED(hr = set_pin_state( pin, KSSTATE_PAUSE )))
++        {
++            set_pin_state( pin, KSSTATE_STOP );
++            IMemAllocator_Decommit( pin->source.pAllocator );
++            break;
++        }
++        ResetEvent( pin->stop_event );
++        ResetEvent( pin->run_event );
++        pin->last_time = -1;
++        if (!(pin->thread = CreateThread( NULL, 0, stream_thread, pin, 0, NULL )))
++        {
++            hr = HRESULT_FROM_WIN32( GetLastError() );
++            set_pin_state( pin, KSSTATE_STOP );
++            IMemAllocator_Decommit( pin->source.pAllocator );
++        }
++        else SetThreadPriority( pin->thread, THREAD_PRIORITY_ABOVE_NORMAL );
++    }
++    if (FAILED(hr)) filter_cleanup_stream( iface );
++    return hr;
++}
++
++static HRESULT set_state( struct ks_filter *filter, KSSTATE state )
++{
++    HRESULT hr = S_OK, ret = S_OK;
++    ULONG i;
++
++    for (i = 0; i < filter->pin_count; i++)
++    {
++        if (!filter->pins[i]->thread) continue;
++        hr = set_pin_state( filter->pins[i], state );
++        if (FAILED(hr) && SUCCEEDED(ret)) ret = hr;
++    }
++    return ret;
++}
++
++static HRESULT filter_start_stream( struct strmbase_filter *iface, REFERENCE_TIME start )
++{
++    struct ks_filter *filter = impl_from_strmbase_filter( iface );
++    REFERENCE_TIME now = 0;
++    IReferenceClock *old;
++    ULONG i;
++
++    EnterCriticalSection( &filter->clock_cs );
++    old = filter->stream_clock;
++    if ((filter->stream_clock = iface->clock))
++    {
++        IReferenceClock_AddRef( iface->clock );
++        IReferenceClock_GetTime( iface->clock, &now );
++    }
++    filter->stream_start = start;
++    for (i = 0; i < filter->pin_count; i++)
++    {
++        /* A graph that goes on after a pause sets the start a bit into the future, the times
++         * of the pictures must not go back then. The time of the stream may start again, too. */
++        if (now - start < filter->pins[i]->last_time - TICKS_PER_SEC) filter->pins[i]->last_time = -1;
++    }
++    LeaveCriticalSection( &filter->clock_cs );
++    if (old) IReferenceClock_Release( old );
++    for (i = 0; i < filter->pin_count; i++) SetEvent( filter->pins[i]->run_event );
++    return set_state( filter, KSSTATE_RUN );
++}
++
++static HRESULT filter_stop_stream( struct strmbase_filter *iface )
++{
++    /* a device that is gone doesn't keep the graph from stopping */
++    set_state( impl_from_strmbase_filter( iface ), KSSTATE_PAUSE );
++    return S_OK;
++}
++
++static HRESULT filter_wait_state( struct strmbase_filter *iface, DWORD timeout )
++{
++    struct ks_filter *filter = impl_from_strmbase_filter( iface );
++    ULONG i;
++
++    if (iface->state == State_Paused)
++        for (i = 0; i < filter->pin_count; i++)
++            if (filter->pins[i]->source.pin.peer) return VFW_S_CANT_CUE;
++    return S_OK;
++}
++
++static const struct strmbase_filter_ops filter_ops =
++{
++    .filter_get_pin         = filter_get_pin,
++    .filter_destroy         = filter_destroy,
++    .filter_query_interface = filter_query_interface,
++    .filter_init_stream     = filter_init_stream,
++    .filter_start_stream    = filter_start_stream,
++    .filter_stop_stream     = filter_stop_stream,
++    .filter_cleanup_stream  = filter_cleanup_stream,
++    .filter_wait_state      = filter_wait_state,
++};
++
++/* IAMStreamConfig of a pin */
++
++static struct ks_pin *pin_from_IAMStreamConfig( IAMStreamConfig *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_pin, IAMStreamConfig_iface );
++}
++
++static HRESULT WINAPI stream_config_QueryInterface( IAMStreamConfig *iface, REFIID iid, void **out )
++{
++    return IPin_QueryInterface( &pin_from_IAMStreamConfig( iface )->source.pin.IPin_iface, iid, out );
++}
++
++static ULONG WINAPI stream_config_AddRef( IAMStreamConfig *iface )
++{
++    return IPin_AddRef( &pin_from_IAMStreamConfig( iface )->source.pin.IPin_iface );
++}
++
++static ULONG WINAPI stream_config_Release( IAMStreamConfig *iface )
++{
++    return IPin_Release( &pin_from_IAMStreamConfig( iface )->source.pin.IPin_iface );
++}
++
++static HRESULT WINAPI stream_config_SetFormat( IAMStreamConfig *iface, AM_MEDIA_TYPE *mt )
++{
++    struct ks_pin *pin = pin_from_IAMStreamConfig( iface );
++    struct strmbase_filter *filter = &pin->filter->filter;
++    AM_MEDIA_TYPE format = {0}, old;
++    BOOL had_format;
++    HRESULT hr;
++
++    TRACE( "pin %p, mt %p\n", pin, mt );
++    strmbase_dump_media_type( mt );
++
++    if (mt && FAILED(hr = get_wanted_type( pin, mt, &format ))) return hr;
++
++    EnterCriticalSection( &filter->filter_cs );
++    if (filter->state != State_Stopped) hr = VFW_E_NOT_STOPPED;
++    else if (mt && pin->source.pin.peer && IPin_QueryAccept( pin->source.pin.peer, &format ) != S_OK) hr = VFW_E_INVALIDMEDIATYPE;
++    else
++    {
++        hr = S_OK;
++        old        = pin->format;
++        had_format = pin->has_format;
++        pin->format     = format;
++        pin->has_format = mt != NULL;
++        memset( &format, 0, sizeof(format) );
++        if (mt && pin->source.pin.peer && filter->graph)
++        {
++            if (FAILED(hr = IFilterGraph_Reconnect( filter->graph, &pin->source.pin.IPin_iface )))
++            {
++                WARN( "cannot connect again, hr %#lx\n", hr );
++                FreeMediaType( &pin->format );
++                pin->format     = old;
++                pin->has_format = had_format;
++                had_format = FALSE;
++                if (FAILED(IFilterGraph_Reconnect( filter->graph, &pin->source.pin.IPin_iface ))) hr = VFW_E_CANNOT_CONNECT;
++            }
++        }
++        if (had_format) FreeMediaType( &old );
++    }
++    LeaveCriticalSection( &filter->filter_cs );
++    FreeMediaType( &format );
++    return hr;
++}
++
++static HRESULT WINAPI stream_config_GetFormat( IAMStreamConfig *iface, AM_MEDIA_TYPE **mt )
++{
++    struct ks_pin *pin = pin_from_IAMStreamConfig( iface );
++    struct strmbase_filter *filter = &pin->filter->filter;
++    const AM_MEDIA_TYPE *type = NULL;
++
++    TRACE( "pin %p, mt %p\n", pin, mt );
++
++    if (!mt) return E_POINTER;
++    EnterCriticalSection( &filter->filter_cs );
++    if (pin->source.pin.peer) type = &pin->source.pin.mt;
++    else if (pin->has_format) type = &pin->format;
++    else if (pin->type_count) type = pin->types;
++    *mt = type ? CreateMediaType( type ) : NULL;
++    LeaveCriticalSection( &filter->filter_cs );
++    if (!type) return VFW_E_NO_TYPES;
++    return *mt ? S_OK : E_OUTOFMEMORY;
++}
++
++static BOOL has_audio_types( struct ks_pin *pin )
++{
++    return pin->type_count && IsEqualGUID( &pin->types[0].majortype, &MEDIATYPE_Audio );
++}
++
++static HRESULT WINAPI stream_config_GetNumberOfCapabilities( IAMStreamConfig *iface, int *count, int *size )
++{
++    struct ks_pin *pin = pin_from_IAMStreamConfig( iface );
++
++    TRACE( "pin %p, count %p, size %p\n", pin, count, size );
++
++    if (!count || !size) return E_POINTER;
++    *count = pin->type_count;
++    *size  = has_audio_types( pin ) ? sizeof(AUDIO_STREAM_CONFIG_CAPS) : sizeof(VIDEO_STREAM_CONFIG_CAPS);
++    return S_OK;
++}
++
++static HRESULT WINAPI stream_config_GetStreamCaps( IAMStreamConfig *iface, int index, AM_MEDIA_TYPE **mt, BYTE *caps )
++{
++    struct ks_pin *pin = pin_from_IAMStreamConfig( iface );
++    const KSDATARANGE *range;
++
++    TRACE( "pin %p, index %d, mt %p, caps %p\n", pin, index, mt, caps );
++
++    if (index < 0) return E_INVALIDARG;
++    if (index >= pin->type_count) return S_FALSE;
++    range = get_range( pin->ranges, index );
++    if (caps)
++    {
++        if (has_audio_types( pin ))
++        {
++            AUDIO_STREAM_CONFIG_CAPS *audio = (AUDIO_STREAM_CONFIG_CAPS *)caps;
++            const KSDATARANGE_AUDIO *audio_range = (const KSDATARANGE_AUDIO *)range;
++
++            memset( audio, 0, sizeof(*audio) );
++            audio->guid = pin->types[index].majortype;
++            if (range->FormatSize >= sizeof(*audio_range))
++            {
++                audio->MinimumChannels            = 1;
++                audio->MaximumChannels            = audio_range->MaximumChannels;
++                audio->ChannelsGranularity        = 1;
++                audio->MinimumBitsPerSample       = audio_range->MinimumBitsPerSample;
++                audio->MaximumBitsPerSample       = audio_range->MaximumBitsPerSample;
++                audio->BitsPerSampleGranularity   = 8;
++                audio->MinimumSampleFrequency     = audio_range->MinimumSampleFrequency;
++                audio->MaximumSampleFrequency     = audio_range->MaximumSampleFrequency;
++                audio->SampleFrequencyGranularity = 1;
++            }
++        }
++        else if (is_video_range( range ))
++        {
++            C_ASSERT( sizeof(VIDEO_STREAM_CONFIG_CAPS) == sizeof(KS_VIDEO_STREAM_CONFIG_CAPS) );
++            memcpy( caps, &((const KS_DATARANGE_VIDEO *)range)->ConfigCaps, sizeof(VIDEO_STREAM_CONFIG_CAPS) );
++        }
++        else memset( caps, 0, sizeof(VIDEO_STREAM_CONFIG_CAPS) );
++    }
++    if (mt && !(*mt = CreateMediaType( &pin->types[index] ))) return E_OUTOFMEMORY;
++    return S_OK;
++}
++
++static const IAMStreamConfigVtbl stream_config_vtbl =
++{
++    stream_config_QueryInterface,
++    stream_config_AddRef,
++    stream_config_Release,
++    stream_config_SetFormat,
++    stream_config_GetFormat,
++    stream_config_GetNumberOfCapabilities,
++    stream_config_GetStreamCaps,
++};
++
++/* IAMBufferNegotiation of a pin */
++
++static struct ks_pin *pin_from_IAMBufferNegotiation( IAMBufferNegotiation *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_pin, IAMBufferNegotiation_iface );
++}
++
++static HRESULT WINAPI buffer_negotiation_QueryInterface( IAMBufferNegotiation *iface, REFIID iid, void **out )
++{
++    return IPin_QueryInterface( &pin_from_IAMBufferNegotiation( iface )->source.pin.IPin_iface, iid, out );
++}
++
++static ULONG WINAPI buffer_negotiation_AddRef( IAMBufferNegotiation *iface )
++{
++    return IPin_AddRef( &pin_from_IAMBufferNegotiation( iface )->source.pin.IPin_iface );
++}
++
++static ULONG WINAPI buffer_negotiation_Release( IAMBufferNegotiation *iface )
++{
++    return IPin_Release( &pin_from_IAMBufferNegotiation( iface )->source.pin.IPin_iface );
++}
++
++static HRESULT WINAPI buffer_negotiation_SuggestAllocatorProperties( IAMBufferNegotiation *iface, const ALLOCATOR_PROPERTIES *props )
++{
++    struct ks_pin *pin = pin_from_IAMBufferNegotiation( iface );
++
++    TRACE( "pin %p, props %p\n", pin, props );
++
++    if (!props) return E_POINTER;
++    if (pin->source.pin.peer) return VFW_E_ALREADY_CONNECTED;
++    pin->suggested = *props;
++    return S_OK;
++}
++
++static HRESULT WINAPI buffer_negotiation_GetAllocatorProperties( IAMBufferNegotiation *iface, ALLOCATOR_PROPERTIES *props )
++{
++    struct ks_pin *pin = pin_from_IAMBufferNegotiation( iface );
++
++    TRACE( "pin %p, props %p\n", pin, props );
++
++    if (!props) return E_POINTER;
++    if (!pin->source.pAllocator) return VFW_E_NOT_CONNECTED;
++    return IMemAllocator_GetProperties( pin->source.pAllocator, props );
++}
++
++static const IAMBufferNegotiationVtbl buffer_negotiation_vtbl =
++{
++    buffer_negotiation_QueryInterface,
++    buffer_negotiation_AddRef,
++    buffer_negotiation_Release,
++    buffer_negotiation_SuggestAllocatorProperties,
++    buffer_negotiation_GetAllocatorProperties,
++};
++
++/* IKsPropertySet of a pin; what the driver doesn't know about are the properties of AMPROPSETID_Pin */
++
++static struct ks_pin *pin_from_IKsPropertySet( IKsPropertySet *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_pin, IKsPropertySet_iface );
++}
++
++static HRESULT WINAPI pin_property_set_QueryInterface( IKsPropertySet *iface, REFIID iid, void **out )
++{
++    return IPin_QueryInterface( &pin_from_IKsPropertySet( iface )->source.pin.IPin_iface, iid, out );
++}
++
++static ULONG WINAPI pin_property_set_AddRef( IKsPropertySet *iface )
++{
++    return IPin_AddRef( &pin_from_IKsPropertySet( iface )->source.pin.IPin_iface );
++}
++
++static ULONG WINAPI pin_property_set_Release( IKsPropertySet *iface )
++{
++    return IPin_Release( &pin_from_IKsPropertySet( iface )->source.pin.IPin_iface );
++}
++
++static HRESULT WINAPI pin_property_set_Set( IKsPropertySet *iface, REFGUID set, DWORD id, void *instance, DWORD instance_size,
++                                            void *data, DWORD size )
++{
++    struct ks_pin *pin = pin_from_IKsPropertySet( iface );
++
++    TRACE( "pin %p, set %s, id %lu\n", pin, debugstr_guid(set), id );
++    if (IsEqualGUID( set, &AMPROPSETID_Pin )) return E_PROP_ID_UNSUPPORTED;
++    return property_set_request( pin->filter, &pin->handle, set, id, KSPROPERTY_TYPE_SET, instance, instance_size, data, size, NULL );
++}
++
++static HRESULT WINAPI pin_property_set_Get( IKsPropertySet *iface, REFGUID set, DWORD id, void *instance, DWORD instance_size,
++                                            void *data, DWORD size, DWORD *returned )
++{
++    struct ks_pin *pin = pin_from_IKsPropertySet( iface );
++
++    TRACE( "pin %p, set %s, id %lu\n", pin, debugstr_guid(set), id );
++    if (IsEqualGUID( set, &AMPROPSETID_Pin ))
++    {
++        KSPIN_MEDIUM medium = {{{0}}};
++        const void *value;
++        DWORD value_size;
++
++        if (id == AMPROPERTY_PIN_CATEGORY)
++        {
++            value      = &pin->category;
++            value_size = sizeof(pin->category);
++        }
++        else if (id == AMPROPERTY_PIN_MEDIUM)
++        {
++            medium.Set = KSMEDIUMSETID_Standard;
++            value      = &medium;
++            value_size = sizeof(medium);
++        }
++        else return E_PROP_ID_UNSUPPORTED;
++        if (!data && !returned) return E_POINTER;
++        if (returned) *returned = value_size;
++        if (!data) return S_OK;
++        if (size < value_size) return E_UNEXPECTED;
++        memcpy( data, value, value_size );
++        return S_OK;
++    }
++    return property_set_request( pin->filter, &pin->handle, set, id, KSPROPERTY_TYPE_GET, instance, instance_size, data, size, returned );
++}
++
++static HRESULT WINAPI pin_property_set_QuerySupported( IKsPropertySet *iface, REFGUID set, DWORD id, DWORD *support )
++{
++    struct ks_pin *pin = pin_from_IKsPropertySet( iface );
++
++    TRACE( "pin %p, set %s, id %lu\n", pin, debugstr_guid(set), id );
++    if (IsEqualGUID( set, &AMPROPSETID_Pin ))
++    {
++        if (id != AMPROPERTY_PIN_CATEGORY && id != AMPROPERTY_PIN_MEDIUM) return E_PROP_ID_UNSUPPORTED;
++        if (support) *support = KSPROPERTY_SUPPORT_GET;
++        return S_OK;
++    }
++    return query_supported( pin->filter, &pin->handle, set, id, support );
++}
++
++static const IKsPropertySetVtbl pin_property_set_vtbl =
++{
++    pin_property_set_QueryInterface,
++    pin_property_set_AddRef,
++    pin_property_set_Release,
++    pin_property_set_Set,
++    pin_property_set_Get,
++    pin_property_set_QuerySupported,
++};
++
++/* IKsControl and IKsObject of a pin */
++
++static struct ks_pin *pin_from_IKsControl( IKsControl *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_pin, IKsControl_iface );
++}
++
++static HRESULT WINAPI pin_control_QueryInterface( IKsControl *iface, REFIID iid, void **out )
++{
++    return IPin_QueryInterface( &pin_from_IKsControl( iface )->source.pin.IPin_iface, iid, out );
++}
++
++static ULONG WINAPI pin_control_AddRef( IKsControl *iface )
++{
++    return IPin_AddRef( &pin_from_IKsControl( iface )->source.pin.IPin_iface );
++}
++
++static ULONG WINAPI pin_control_Release( IKsControl *iface )
++{
++    return IPin_Release( &pin_from_IKsControl( iface )->source.pin.IPin_iface );
++}
++
++static HRESULT WINAPI pin_control_KsProperty( IKsControl *iface, PKSPROPERTY request, ULONG request_size, void *data, ULONG size, ULONG *returned )
++{
++    struct ks_pin *obj = pin_from_IKsControl( iface );
++
++    TRACE( "ks_pin %p, request %p, data %p\n", obj, request, data );
++    return control( obj->filter, &obj->handle, IOCTL_KS_PROPERTY, request, request_size, data, size, returned );
++}
++
++static HRESULT WINAPI pin_control_KsMethod( IKsControl *iface, PKSMETHOD request, ULONG request_size, void *data, ULONG size, ULONG *returned )
++{
++    struct ks_pin *obj = pin_from_IKsControl( iface );
++
++    TRACE( "ks_pin %p, request %p, data %p\n", obj, request, data );
++    return control( obj->filter, &obj->handle, IOCTL_KS_METHOD, request, request_size, data, size, returned );
++}
++
++static HRESULT WINAPI pin_control_KsEvent( IKsControl *iface, PKSEVENT request, ULONG request_size, void *data, ULONG size, ULONG *returned )
++{
++    struct ks_pin *obj = pin_from_IKsControl( iface );
++
++    TRACE( "ks_pin %p, request %p, data %p\n", obj, request, data );
++    /* without a request the event is disabled */
++    if (!request) return control( obj->filter, &obj->handle, IOCTL_KS_DISABLE_EVENT, data, size, NULL, 0, returned );
++    return control( obj->filter, &obj->handle, IOCTL_KS_ENABLE_EVENT, request, request_size, data, size, returned );
++}
++
++static const IKsControlVtbl pin_control_vtbl =
++{
++    pin_control_QueryInterface,
++    pin_control_AddRef,
++    pin_control_Release,
++    pin_control_KsProperty,
++    pin_control_KsMethod,
++    pin_control_KsEvent,
++};
++
++static struct ks_pin *pin_from_IKsObject( IKsObject *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_pin, IKsObject_iface );
++}
++
++static HRESULT WINAPI pin_object_QueryInterface( IKsObject *iface, REFIID iid, void **out )
++{
++    return IPin_QueryInterface( &pin_from_IKsObject( iface )->source.pin.IPin_iface, iid, out );
++}
++
++static ULONG WINAPI pin_object_AddRef( IKsObject *iface )
++{
++    return IPin_AddRef( &pin_from_IKsObject( iface )->source.pin.IPin_iface );
++}
++
++static ULONG WINAPI pin_object_Release( IKsObject *iface )
++{
++    return IPin_Release( &pin_from_IKsObject( iface )->source.pin.IPin_iface );
++}
++
++static HANDLE WINAPI pin_object_KsGetObjectHandle( IKsObject *iface )
++{
++    return pin_from_IKsObject( iface )->handle;
++}
++
++static const IKsObjectVtbl pin_object_vtbl =
++{
++    pin_object_QueryInterface,
++    pin_object_AddRef,
++    pin_object_Release,
++    pin_object_KsGetObjectHandle,
++};
++
++/* IKsPropertySet, IKsControl and IKsObject of the filter */
++
++static struct ks_filter *filter_from_IKsPropertySet( IKsPropertySet *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_filter, IKsPropertySet_iface );
++}
++
++static HRESULT WINAPI filter_property_set_QueryInterface( IKsPropertySet *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( filter_from_IKsPropertySet( iface )->filter.outer_unk, iid, out );
++}
++
++static ULONG WINAPI filter_property_set_AddRef( IKsPropertySet *iface )
++{
++    return IUnknown_AddRef( filter_from_IKsPropertySet( iface )->filter.outer_unk );
++}
++
++static ULONG WINAPI filter_property_set_Release( IKsPropertySet *iface )
++{
++    return IUnknown_Release( filter_from_IKsPropertySet( iface )->filter.outer_unk );
++}
++
++static HRESULT WINAPI filter_property_set_Set( IKsPropertySet *iface, REFGUID set, DWORD id, void *instance, DWORD instance_size,
++                                               void *data, DWORD size )
++{
++    struct ks_filter *filter = filter_from_IKsPropertySet( iface );
++
++    TRACE( "filter %p, set %s, id %lu\n", filter, debugstr_guid(set), id );
++    return property_set_request( filter, &filter->handle, set, id, KSPROPERTY_TYPE_SET, instance, instance_size, data, size, NULL );
++}
++
++static HRESULT WINAPI filter_property_set_Get( IKsPropertySet *iface, REFGUID set, DWORD id, void *instance, DWORD instance_size,
++                                               void *data, DWORD size, DWORD *returned )
++{
++    struct ks_filter *filter = filter_from_IKsPropertySet( iface );
++
++    TRACE( "filter %p, set %s, id %lu\n", filter, debugstr_guid(set), id );
++    return property_set_request( filter, &filter->handle, set, id, KSPROPERTY_TYPE_GET, instance, instance_size, data, size, returned );
++}
++
++static HRESULT WINAPI filter_property_set_QuerySupported( IKsPropertySet *iface, REFGUID set, DWORD id, DWORD *support )
++{
++    struct ks_filter *filter = filter_from_IKsPropertySet( iface );
++
++    TRACE( "filter %p, set %s, id %lu\n", filter, debugstr_guid(set), id );
++    return query_supported( filter, &filter->handle, set, id, support );
++}
++
++static const IKsPropertySetVtbl filter_property_set_vtbl =
++{
++    filter_property_set_QueryInterface,
++    filter_property_set_AddRef,
++    filter_property_set_Release,
++    filter_property_set_Set,
++    filter_property_set_Get,
++    filter_property_set_QuerySupported,
++};
++
++static struct ks_filter *filter_from_IKsControl( IKsControl *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_filter, IKsControl_iface );
++}
++
++static HRESULT WINAPI filter_control_QueryInterface( IKsControl *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( filter_from_IKsControl( iface )->filter.outer_unk, iid, out );
++}
++
++static ULONG WINAPI filter_control_AddRef( IKsControl *iface )
++{
++    return IUnknown_AddRef( filter_from_IKsControl( iface )->filter.outer_unk );
++}
++
++static ULONG WINAPI filter_control_Release( IKsControl *iface )
++{
++    return IUnknown_Release( filter_from_IKsControl( iface )->filter.outer_unk );
++}
++
++static HRESULT WINAPI filter_control_KsProperty( IKsControl *iface, PKSPROPERTY request, ULONG request_size, void *data, ULONG size, ULONG *returned )
++{
++    struct ks_filter *obj = filter_from_IKsControl( iface );
++
++    TRACE( "ks_filter %p, request %p, data %p\n", obj, request, data );
++    return control( obj, &obj->handle, IOCTL_KS_PROPERTY, request, request_size, data, size, returned );
++}
++
++static HRESULT WINAPI filter_control_KsMethod( IKsControl *iface, PKSMETHOD request, ULONG request_size, void *data, ULONG size, ULONG *returned )
++{
++    struct ks_filter *obj = filter_from_IKsControl( iface );
++
++    TRACE( "ks_filter %p, request %p, data %p\n", obj, request, data );
++    return control( obj, &obj->handle, IOCTL_KS_METHOD, request, request_size, data, size, returned );
++}
++
++static HRESULT WINAPI filter_control_KsEvent( IKsControl *iface, PKSEVENT request, ULONG request_size, void *data, ULONG size, ULONG *returned )
++{
++    struct ks_filter *obj = filter_from_IKsControl( iface );
++
++    TRACE( "ks_filter %p, request %p, data %p\n", obj, request, data );
++    /* without a request the event is disabled */
++    if (!request) return control( obj, &obj->handle, IOCTL_KS_DISABLE_EVENT, data, size, NULL, 0, returned );
++    return control( obj, &obj->handle, IOCTL_KS_ENABLE_EVENT, request, request_size, data, size, returned );
++}
++
++static const IKsControlVtbl filter_control_vtbl =
++{
++    filter_control_QueryInterface,
++    filter_control_AddRef,
++    filter_control_Release,
++    filter_control_KsProperty,
++    filter_control_KsMethod,
++    filter_control_KsEvent,
++};
++
++static struct ks_filter *filter_from_IKsObject( IKsObject *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_filter, IKsObject_iface );
++}
++
++static HRESULT WINAPI filter_object_QueryInterface( IKsObject *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( filter_from_IKsObject( iface )->filter.outer_unk, iid, out );
++}
++
++static ULONG WINAPI filter_object_AddRef( IKsObject *iface )
++{
++    return IUnknown_AddRef( filter_from_IKsObject( iface )->filter.outer_unk );
++}
++
++static ULONG WINAPI filter_object_Release( IKsObject *iface )
++{
++    return IUnknown_Release( filter_from_IKsObject( iface )->filter.outer_unk );
++}
++
++static HANDLE WINAPI filter_object_KsGetObjectHandle( IKsObject *iface )
++{
++    return filter_from_IKsObject( iface )->handle;
++}
++
++static const IKsObjectVtbl filter_object_vtbl =
++{
++    filter_object_QueryInterface,
++    filter_object_AddRef,
++    filter_object_Release,
++    filter_object_KsGetObjectHandle,
++};
++
++/* IAMFilterMiscFlags */
++
++static struct ks_filter *filter_from_IAMFilterMiscFlags( IAMFilterMiscFlags *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_filter, IAMFilterMiscFlags_iface );
++}
++
++static HRESULT WINAPI misc_flags_QueryInterface( IAMFilterMiscFlags *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( filter_from_IAMFilterMiscFlags( iface )->filter.outer_unk, iid, out );
++}
++
++static ULONG WINAPI misc_flags_AddRef( IAMFilterMiscFlags *iface )
++{
++    return IUnknown_AddRef( filter_from_IAMFilterMiscFlags( iface )->filter.outer_unk );
++}
++
++static ULONG WINAPI misc_flags_Release( IAMFilterMiscFlags *iface )
++{
++    return IUnknown_Release( filter_from_IAMFilterMiscFlags( iface )->filter.outer_unk );
++}
++
++static ULONG WINAPI misc_flags_GetMiscFlags( IAMFilterMiscFlags *iface )
++{
++    return AM_FILTER_MISC_FLAGS_IS_SOURCE;
++}
++
++static const IAMFilterMiscFlagsVtbl misc_flags_vtbl =
++{
++    misc_flags_QueryInterface,
++    misc_flags_AddRef,
++    misc_flags_Release,
++    misc_flags_GetMiscFlags,
++};
++
++/* IAMVideoProcAmp and IAMCameraControl have the same functions, and their properties have the same data */
++
++static HRESULT get_control_range( struct ks_filter *filter, const GUID *set, LONG id, LONG *min, LONG *max, LONG *step,
++                                  LONG *def, LONG *flags )
++{
++    KSPROPERTY_VIDEOPROCAMP_S prop = {{{{0}}}};
++    char buffer[512];
++    const KSPROPERTY_DESCRIPTION *desc = (const KSPROPERTY_DESCRIPTION *)buffer;
++    ULONG size, pos = sizeof(*desc), i;
++    BOOL has_range = FALSE;
++    HRESULT hr;
++
++    if (!min || !max || !step || !def || !flags) return E_POINTER;
++    prop.Property.Set   = *set;
++    prop.Property.Id    = id;
++    prop.Property.Flags = KSPROPERTY_TYPE_BASICSUPPORT;
++    hr = control( filter, &filter->handle, IOCTL_KS_PROPERTY, &prop, sizeof(prop), buffer, sizeof(buffer), &size );
++    if (FAILED(hr)) return hr;
++    *min = *max = *step = *def = 0;
++    if (size >= sizeof(*desc))
++    {
++        size = min( size, desc->DescriptionSize );
++        for (i = 0; i < desc->MembersListCount && pos + sizeof(KSPROPERTY_MEMBERSHEADER) <= size; i++)
++        {
++            const KSPROPERTY_MEMBERSHEADER *members = (const KSPROPERTY_MEMBERSHEADER *)(buffer + pos);
++
++            pos += sizeof(*members);
++            if (members->MembersSize > size - pos) break;
++            if (members->Flags & KSPROPERTY_MEMBER_FLAG_DEFAULT)
++            {
++                if (members->MembersSize >= sizeof(LONG)) *def = *(const LONG *)(members + 1);
++            }
++            else if (members->MembersFlags == KSPROPERTY_MEMBER_STEPPEDRANGES && members->MembersSize >= sizeof(KSPROPERTY_STEPPING_LONG))
++            {
++                const KSPROPERTY_STEPPING_LONG *stepping = (const KSPROPERTY_STEPPING_LONG *)(members + 1);
++
++                *min  = stepping->Bounds.SignedMinimum;
++                *max  = stepping->Bounds.SignedMaximum;
++                *step = stepping->SteppingDelta;
++                has_range = TRUE;
++            }
++            pos += members->MembersSize;
++        }
++    }
++    if (!has_range) return E_PROP_ID_UNSUPPORTED;
++
++    *flags = KSPROPERTY_VIDEOPROCAMP_FLAGS_MANUAL;
++    prop.Property.Flags = KSPROPERTY_TYPE_GET;
++    if (SUCCEEDED(control( filter, &filter->handle, IOCTL_KS_PROPERTY, &prop, sizeof(prop), &prop, sizeof(prop), NULL )) &&
++        prop.Capabilities) *flags = prop.Capabilities;
++    return S_OK;
++}
++
++static HRESULT get_control( struct ks_filter *filter, const GUID *set, LONG id, LONG *value, LONG *flags )
++{
++    KSPROPERTY_VIDEOPROCAMP_S prop = {{{{0}}}}, data = {{{{0}}}};
++    HRESULT hr;
++
++    if (!value || !flags) return E_POINTER;
++    prop.Property.Set   = *set;
++    prop.Property.Id    = id;
++    prop.Property.Flags = KSPROPERTY_TYPE_GET;
++    hr = control( filter, &filter->handle, IOCTL_KS_PROPERTY, &prop, sizeof(prop), &data, sizeof(data), NULL );
++    if (FAILED(hr)) return hr;
++    *value = data.Value;
++    *flags = data.Flags;
++    return S_OK;
++}
++
++static HRESULT set_control( struct ks_filter *filter, const GUID *set, LONG id, LONG value, LONG flags )
++{
++    KSPROPERTY_VIDEOPROCAMP_S prop = {{{{0}}}}, data;
++
++    prop.Property.Set   = *set;
++    prop.Property.Id    = id;
++    prop.Property.Flags = KSPROPERTY_TYPE_SET;
++    prop.Value          = value;
++    prop.Flags          = flags;
++    data = prop;
++    return control( filter, &filter->handle, IOCTL_KS_PROPERTY, &prop, sizeof(prop), &data, sizeof(data), NULL );
++}
++
++static struct ks_filter *filter_from_IAMVideoProcAmp( IAMVideoProcAmp *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_filter, IAMVideoProcAmp_iface );
++}
++
++static HRESULT WINAPI video_proc_amp_QueryInterface( IAMVideoProcAmp *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( filter_from_IAMVideoProcAmp( iface )->filter.outer_unk, iid, out );
++}
++
++static ULONG WINAPI video_proc_amp_AddRef( IAMVideoProcAmp *iface )
++{
++    return IUnknown_AddRef( filter_from_IAMVideoProcAmp( iface )->filter.outer_unk );
++}
++
++static ULONG WINAPI video_proc_amp_Release( IAMVideoProcAmp *iface )
++{
++    return IUnknown_Release( filter_from_IAMVideoProcAmp( iface )->filter.outer_unk );
++}
++
++static HRESULT WINAPI video_proc_amp_GetRange( IAMVideoProcAmp *iface, LONG id, LONG *min, LONG *max, LONG *step, LONG *def, LONG *flags )
++{
++    return get_control_range( filter_from_IAMVideoProcAmp( iface ), &PROPSETID_VIDCAP_VIDEOPROCAMP, id, min, max, step, def, flags );
++}
++
++static HRESULT WINAPI video_proc_amp_Set( IAMVideoProcAmp *iface, LONG id, LONG value, LONG flags )
++{
++    return set_control( filter_from_IAMVideoProcAmp( iface ), &PROPSETID_VIDCAP_VIDEOPROCAMP, id, value, flags );
++}
++
++static HRESULT WINAPI video_proc_amp_Get( IAMVideoProcAmp *iface, LONG id, LONG *value, LONG *flags )
++{
++    return get_control( filter_from_IAMVideoProcAmp( iface ), &PROPSETID_VIDCAP_VIDEOPROCAMP, id, value, flags );
++}
++
++static const IAMVideoProcAmpVtbl video_proc_amp_vtbl =
++{
++    video_proc_amp_QueryInterface,
++    video_proc_amp_AddRef,
++    video_proc_amp_Release,
++    video_proc_amp_GetRange,
++    video_proc_amp_Set,
++    video_proc_amp_Get,
++};
++
++static struct ks_filter *filter_from_IAMCameraControl( IAMCameraControl *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_filter, IAMCameraControl_iface );
++}
++
++static HRESULT WINAPI camera_control_QueryInterface( IAMCameraControl *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( filter_from_IAMCameraControl( iface )->filter.outer_unk, iid, out );
++}
++
++static ULONG WINAPI camera_control_AddRef( IAMCameraControl *iface )
++{
++    return IUnknown_AddRef( filter_from_IAMCameraControl( iface )->filter.outer_unk );
++}
++
++static ULONG WINAPI camera_control_Release( IAMCameraControl *iface )
++{
++    return IUnknown_Release( filter_from_IAMCameraControl( iface )->filter.outer_unk );
++}
++
++static HRESULT WINAPI camera_control_GetRange( IAMCameraControl *iface, LONG id, LONG *min, LONG *max, LONG *step, LONG *def, LONG *flags )
++{
++    return get_control_range( filter_from_IAMCameraControl( iface ), &PROPSETID_VIDCAP_CAMERACONTROL, id, min, max, step, def, flags );
++}
++
++static HRESULT WINAPI camera_control_Set( IAMCameraControl *iface, LONG id, LONG value, LONG flags )
++{
++    return set_control( filter_from_IAMCameraControl( iface ), &PROPSETID_VIDCAP_CAMERACONTROL, id, value, flags );
++}
++
++static HRESULT WINAPI camera_control_Get( IAMCameraControl *iface, LONG id, LONG *value, LONG *flags )
++{
++    return get_control( filter_from_IAMCameraControl( iface ), &PROPSETID_VIDCAP_CAMERACONTROL, id, value, flags );
++}
++
++static const IAMCameraControlVtbl camera_control_vtbl =
++{
++    camera_control_QueryInterface,
++    camera_control_AddRef,
++    camera_control_Release,
++    camera_control_GetRange,
++    camera_control_Set,
++    camera_control_Get,
++};
++
++/* IAMVideoControl */
++
++static struct ks_filter *filter_from_IAMVideoControl( IAMVideoControl *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_filter, IAMVideoControl_iface );
++}
++
++static HRESULT WINAPI video_control_QueryInterface( IAMVideoControl *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( filter_from_IAMVideoControl( iface )->filter.outer_unk, iid, out );
++}
++
++static ULONG WINAPI video_control_AddRef( IAMVideoControl *iface )
++{
++    return IUnknown_AddRef( filter_from_IAMVideoControl( iface )->filter.outer_unk );
++}
++
++static ULONG WINAPI video_control_Release( IAMVideoControl *iface )
++{
++    return IUnknown_Release( filter_from_IAMVideoControl( iface )->filter.outer_unk );
++}
++
++static struct ks_pin *find_pin( struct ks_filter *filter, IPin *iface )
++{
++    ULONG i;
++
++    for (i = 0; i < filter->pin_count; i++)
++        if (iface == &filter->pins[i]->source.pin.IPin_iface) return filter->pins[i];
++    return NULL;
++}
++
++/* these structures are the request and its data at the same time */
++static HRESULT video_control_request( struct ks_filter *filter, ULONG id, ULONG flags, KSPROPERTY *prop, ULONG size )
++{
++    prop->Set   = PROPSETID_VIDCAP_VIDEOCONTROL;
++    prop->Id    = id;
++    prop->Flags = flags;
++    return control( filter, &filter->handle, IOCTL_KS_PROPERTY, prop, size, prop, size, NULL );
++}
++
++static HRESULT WINAPI video_control_GetCaps( IAMVideoControl *iface, IPin *pin_iface, LONG *flags )
++{
++    struct ks_filter *filter = filter_from_IAMVideoControl( iface );
++    struct ks_pin *pin = find_pin( filter, pin_iface );
++    KSPROPERTY_VIDEOCONTROL_CAPS_S caps = {0};
++    HRESULT hr;
++
++    if (!flags) return E_POINTER;
++    if (!pin) return E_INVALIDARG;
++    caps.StreamIndex = pin->id;
++    hr = video_control_request( filter, KSPROPERTY_VIDEOCONTROL_CAPS, KSPROPERTY_TYPE_GET, &caps.Property, sizeof(caps) );
++    *flags = SUCCEEDED(hr) ? caps.VideoControlCaps : 0;
++    return hr;
++}
++
++static HRESULT WINAPI video_control_SetMode( IAMVideoControl *iface, IPin *pin_iface, LONG value )
++{
++    struct ks_filter *filter = filter_from_IAMVideoControl( iface );
++    struct ks_pin *pin = find_pin( filter, pin_iface );
++    KSPROPERTY_VIDEOCONTROL_MODE_S mode = {0};
++
++    if (!pin) return E_INVALIDARG;
++    mode.StreamIndex = pin->id;
++    mode.Mode        = value;
++    return video_control_request( filter, KSPROPERTY_VIDEOCONTROL_MODE, KSPROPERTY_TYPE_SET, &mode.Property, sizeof(mode) );
++}
++
++static HRESULT WINAPI video_control_GetMode( IAMVideoControl *iface, IPin *pin_iface, LONG *value )
++{
++    struct ks_filter *filter = filter_from_IAMVideoControl( iface );
++    struct ks_pin *pin = find_pin( filter, pin_iface );
++    KSPROPERTY_VIDEOCONTROL_MODE_S mode = {0};
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    if (!pin) return E_INVALIDARG;
++    mode.StreamIndex = pin->id;
++    hr = video_control_request( filter, KSPROPERTY_VIDEOCONTROL_MODE, KSPROPERTY_TYPE_GET, &mode.Property, sizeof(mode) );
++    if (SUCCEEDED(hr)) *value = mode.Mode;
++    return hr;
++}
++
++static HRESULT get_frame_rate( struct ks_filter *filter, IPin *pin_iface, LONG index, SIZE size,
++                               KSPROPERTY_VIDEOCONTROL_ACTUAL_FRAME_RATE_S *rate )
++{
++    struct ks_pin *pin = find_pin( filter, pin_iface );
++
++    if (!pin) return E_INVALIDARG;
++    memset( rate, 0, sizeof(*rate) );
++    rate->StreamIndex = pin->id;
++    rate->RangeIndex  = index;
++    rate->Dimensions  = size;
++    return video_control_request( filter, KSPROPERTY_VIDEOCONTROL_ACTUAL_FRAME_RATE, KSPROPERTY_TYPE_GET,
++                                  &rate->Property, sizeof(*rate) );
++}
++
++static HRESULT WINAPI video_control_GetCurrentActualFrameRate( IAMVideoControl *iface, IPin *pin_iface, LONGLONG *time )
++{
++    struct ks_filter *filter = filter_from_IAMVideoControl( iface );
++    KSPROPERTY_VIDEOCONTROL_ACTUAL_FRAME_RATE_S rate;
++    const BITMAPINFOHEADER *bitmap;
++    struct ks_pin *pin;
++    LONG index = 0;
++    SIZE size = {0};
++    HRESULT hr;
++
++    if (!time) return E_POINTER;
++    if (!(pin = find_pin( filter, pin_iface ))) return E_INVALIDARG;
++    EnterCriticalSection( &filter->filter.filter_cs );
++    if (pin->source.pin.peer && (bitmap = get_bitmap_header( &pin->source.pin.mt )))
++    {
++        size.cx = bitmap->biWidth;
++        size.cy = abs( bitmap->biHeight );
++        index   = max( find_type( pin, &pin->source.pin.mt ), 0 );
++    }
++    LeaveCriticalSection( &filter->filter.filter_cs );
++    hr = get_frame_rate( filter, pin_iface, index, size, &rate );
++    if (SUCCEEDED(hr)) *time = rate.CurrentActualFrameRate;
++    return hr;
++}
++
++static HRESULT WINAPI video_control_GetMaxAvailableFrameRate( IAMVideoControl *iface, IPin *pin_iface, LONG index,
++                                                              SIZE size, LONGLONG *time )
++{
++    KSPROPERTY_VIDEOCONTROL_ACTUAL_FRAME_RATE_S rate;
++    HRESULT hr;
++
++    if (!time) return E_POINTER;
++    hr = get_frame_rate( filter_from_IAMVideoControl( iface ), pin_iface, index, size, &rate );
++    if (SUCCEEDED(hr)) *time = rate.CurrentMaxAvailableFrameRate;
++    return hr;
++}
++
++static HRESULT WINAPI video_control_GetFrameRateList( IAMVideoControl *iface, IPin *pin_iface, LONG index, SIZE size,
++                                                      LONG *count, LONGLONG **times )
++{
++    struct ks_filter *filter = filter_from_IAMVideoControl( iface );
++    struct ks_pin *pin = find_pin( filter, pin_iface );
++    KSPROPERTY_VIDEOCONTROL_FRAME_RATES_S rates = {0};
++    const KS_VIDEO_STREAM_CONFIG_CAPS *caps;
++    const KSDATARANGE *range;
++    struct
++    {
++        KSMULTIPLE_ITEM header;
++        LONGLONG        times[128];
++    } list;
++    ULONG returned = 0;
++    LONGLONG time;
++
++    if (!count || !times) return E_POINTER;
++    *count = 0;
++    *times = NULL;
++    if (!pin || index < 0 || !(range = get_range( pin->ranges, index )) || !is_video_range( range )) return E_INVALIDARG;
++
++    rates.Property.Set   = PROPSETID_VIDCAP_VIDEOCONTROL;
++    rates.Property.Id    = KSPROPERTY_VIDEOCONTROL_FRAME_RATES;
++    rates.Property.Flags = KSPROPERTY_TYPE_GET;
++    rates.StreamIndex    = pin->id;
++    rates.RangeIndex     = index;
++    rates.Dimensions     = size;
++    list.header.Count    = 0;
++    if (FAILED(control( filter, &filter->handle, IOCTL_KS_PROPERTY, &rates, sizeof(rates), &list, sizeof(list), &returned )) ||
++        returned < sizeof(list.header) || !list.header.Count ||
++        list.header.Count > (returned - sizeof(list.header)) / sizeof(LONGLONG))
++    {
++        /* what is sure is what the range says */
++        caps = &((const KS_DATARANGE_VIDEO *)range)->ConfigCaps;
++        time = get_frame_time( &pin->types[index] );
++        list.header.Count = 0;
++        list.times[list.header.Count++] = caps->MinFrameInterval;
++        if (time > caps->MinFrameInterval && time < caps->MaxFrameInterval) list.times[list.header.Count++] = time;
++        if (caps->MaxFrameInterval > caps->MinFrameInterval) list.times[list.header.Count++] = caps->MaxFrameInterval;
++    }
++    if (!(*times = CoTaskMemAlloc( list.header.Count * sizeof(LONGLONG) ))) return E_OUTOFMEMORY;
++    memcpy( *times, list.times, list.header.Count * sizeof(LONGLONG) );
++    *count = list.header.Count;
++    return S_OK;
++}
++
++static const IAMVideoControlVtbl video_control_vtbl =
++{
++    video_control_QueryInterface,
++    video_control_AddRef,
++    video_control_Release,
++    video_control_GetCaps,
++    video_control_SetMode,
++    video_control_GetMode,
++    video_control_GetCurrentActualFrameRate,
++    video_control_GetMaxAvailableFrameRate,
++    video_control_GetFrameRateList,
++};
++
++/* IPersistPropertyBag, which tells the device */
++
++static struct ks_filter *filter_from_IPersistPropertyBag( IPersistPropertyBag *iface )
++{
++    return CONTAINING_RECORD( iface, struct ks_filter, IPersistPropertyBag_iface );
++}
++
++static HRESULT WINAPI property_bag_QueryInterface( IPersistPropertyBag *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( filter_from_IPersistPropertyBag( iface )->filter.outer_unk, iid, out );
++}
++
++static ULONG WINAPI property_bag_AddRef( IPersistPropertyBag *iface )
++{
++    return IUnknown_AddRef( filter_from_IPersistPropertyBag( iface )->filter.outer_unk );
++}
++
++static ULONG WINAPI property_bag_Release( IPersistPropertyBag *iface )
++{
++    return IUnknown_Release( filter_from_IPersistPropertyBag( iface )->filter.outer_unk );
++}
++
++static HRESULT WINAPI property_bag_GetClassID( IPersistPropertyBag *iface, CLSID *clsid )
++{
++    return IBaseFilter_GetClassID( &filter_from_IPersistPropertyBag( iface )->filter.IBaseFilter_iface, clsid );
++}
++
++static HRESULT WINAPI property_bag_InitNew( IPersistPropertyBag *iface )
++{
++    return S_OK;
++}
++
++/* the system's name for the category of the pin, if it has one */
++static void get_pin_name( HANDLE filter, ULONG id, const GUID *category, WCHAR *name, ULONG count )
++{
++    KSP_PIN prop = {{{{0}}}};
++    ULONG size;
++
++    prop.Property.Set   = KSPROPSETID_Pin;
++    prop.Property.Id    = KSPROPERTY_PIN_NAME;
++    prop.Property.Flags = KSPROPERTY_TYPE_GET;
++    prop.PinId          = id;
++    if (SUCCEEDED(KsSynchronousDeviceControl( filter, IOCTL_KS_PROPERTY, &prop, sizeof(prop), name,
++                                              (count - 1) * sizeof(WCHAR), &size )) && size > sizeof(WCHAR))
++        name[size / sizeof(WCHAR)] = 0;
++    else if (IsEqualGUID( category, &PIN_CATEGORY_CAPTURE )) wcscpy( name, L"Capture" );
++    else if (IsEqualGUID( category, &PIN_CATEGORY_PREVIEW )) wcscpy( name, L"Preview" );
++    else if (IsEqualGUID( category, &PIN_CATEGORY_STILL )) wcscpy( name, L"Still" );
++    else swprintf( name, count, L"Pin %lu", id );
++}
++
++static HRESULT create_filter_pin( struct ks_filter *filter, ULONG id )
++{
++    KSPIN_COMMUNICATION communication;
++    KSPIN_DATAFLOW flow;
++    WCHAR name[128];
++    struct ks_pin *pin;
++    ULONG count;
++    GUID category;
++    HRESULT hr;
++
++    if (FAILED(hr = get_pin_property( filter->handle, id, KSPROPERTY_PIN_DATAFLOW, &flow, sizeof(flow) ))) return hr;
++    if (FAILED(hr = get_pin_property( filter->handle, id, KSPROPERTY_PIN_COMMUNICATION, &communication, sizeof(communication) )))
++        return hr;
++    if (flow != KSPIN_DATAFLOW_OUT || (communication != KSPIN_COMMUNICATION_SINK && communication != KSPIN_COMMUNICATION_BOTH))
++    {
++        FIXME( "pin %lu with data flow %u and communication %u isn't supported\n", id, flow, communication );
++        return S_FALSE;
++    }
++
++    if (!(pin = calloc( 1, sizeof(*pin) ))) return E_OUTOFMEMORY;
++    if (FAILED(get_pin_property( filter->handle, id, KSPROPERTY_PIN_CATEGORY, &category, sizeof(category) )))
++        category = PIN_CATEGORY_CAPTURE;
++    get_pin_name( filter->handle, id, &category, name, ARRAY_SIZE(name) );
++    strmbase_source_init( &pin->source, &filter->filter, name, &source_ops );
++    swprintf( pin->source.pin.id, ARRAY_SIZE(pin->source.pin.id), L"%lu", id );
++    pin->IAMStreamConfig_iface.lpVtbl      = &stream_config_vtbl;
++    pin->IAMBufferNegotiation_iface.lpVtbl = &buffer_negotiation_vtbl;
++    pin->IKsPropertySet_iface.lpVtbl       = &pin_property_set_vtbl;
++    pin->IKsControl_iface.lpVtbl           = &pin_control_vtbl;
++    pin->IKsObject_iface.lpVtbl            = &pin_object_vtbl;
++    pin->filter   = filter;
++    pin->id       = id;
++    pin->category = category;
++    pin->handle   = INVALID_HANDLE_VALUE;
++
++    hr = KsGetMultiplePinFactoryItems( filter->handle, id, KSPROPERTY_PIN_CONSTRAINEDDATARANGES, (void **)&pin->ranges );
++    if (FAILED(hr)) hr = KsGetMultiplePinFactoryItems( filter->handle, id, KSPROPERTY_PIN_DATARANGES, (void **)&pin->ranges );
++    if (FAILED(hr)) goto failed;
++    for (count = 0; get_range( pin->ranges, count ); count++) /* nothing */;
++    if (!(pin->stop_event = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
++        !(pin->run_event = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
++        !(pin->types = calloc( max( count, 1 ), sizeof(*pin->types) )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto failed;
++    }
++    for (; pin->type_count < count; pin->type_count++)
++    {
++        const KSDATARANGE *range = get_range( pin->ranges, pin->type_count );
++        /* the number of a type is that of its range */
++        if (FAILED(hr = get_range_type( filter->handle, id, range, &pin->types[pin->type_count] )))
++        {
++            WARN( "range %lu of pin %lu has no type, hr %#lx\n", pin->type_count, id, hr );
++            pin->types[pin->type_count].majortype  = range->MajorFormat;
++            pin->types[pin->type_count].subtype    = range->SubFormat;
++            pin->types[pin->type_count].formattype = range->Specifier;
++        }
++    }
++    TRACE( "pin %lu: %s, category %s, %lu types\n", id, debugstr_w(name), debugstr_guid( &pin->category ), pin->type_count );
++    filter->pins[filter->pin_count++] = pin;
++    return S_OK;
++
++failed:
++    free_pin( pin );
++    return hr;
++}
++
++static HRESULT WINAPI property_bag_Load( IPersistPropertyBag *iface, IPropertyBag *bag, IErrorLog *log )
++{
++    struct ks_filter *filter = filter_from_IPersistPropertyBag( iface );
++    HANDLE handle;
++    ULONG count, i;
++    VARIANT var;
++    HRESULT hr;
++
++    TRACE( "filter %p, bag %p, log %p\n", filter, bag, log );
++
++    if (!bag) return E_POINTER;
++    if (filter->pins) return E_UNEXPECTED;
++    V_VT(&var) = VT_BSTR;
++    V_BSTR(&var) = NULL;
++    if (FAILED(hr = IPropertyBag_Read( bag, L"DevicePath", &var, log ))) return hr;
++    handle = CreateFileW( V_BSTR(&var), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
++                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL );
++    if (handle == INVALID_HANDLE_VALUE) hr = HRESULT_FROM_WIN32( GetLastError() );
++    TRACE( "device %s, handle %p\n", debugstr_w(V_BSTR(&var)), handle );
++    VariantClear( &var );
++    if (FAILED(hr)) return hr;
++
++    if (FAILED(hr = get_pin_property( handle, 0, KSPROPERTY_PIN_CTYPES, &count, sizeof(count) )) ||
++        !(filter->pins = calloc( max( count, 1 ), sizeof(*filter->pins) )))
++    {
++        CloseHandle( handle );
++        return FAILED(hr) ? hr : E_OUTOFMEMORY;
++    }
++    filter->handle = handle;
++    for (i = 0; i < count; i++)
++        if (FAILED(hr = create_filter_pin( filter, i ))) WARN( "no pin %lu, hr %#lx\n", i, hr );
++    filter->has_procamp        = is_set_supported( filter, &PROPSETID_VIDCAP_VIDEOPROCAMP );
++    filter->has_camera_control = is_set_supported( filter, &PROPSETID_VIDCAP_CAMERACONTROL );
++    BaseFilterImpl_IncrementPinVersion( &filter->filter );
++    return S_OK;
++}
++
++static HRESULT WINAPI property_bag_Save( IPersistPropertyBag *iface, IPropertyBag *bag, BOOL clear, BOOL all )
++{
++    FIXME( "filter %p, bag %p: stub\n", filter_from_IPersistPropertyBag( iface ), bag );
++    return E_NOTIMPL;
++}
++
++static const IPersistPropertyBagVtbl property_bag_vtbl =
++{
++    property_bag_QueryInterface,
++    property_bag_AddRef,
++    property_bag_Release,
++    property_bag_GetClassID,
++    property_bag_InitNew,
++    property_bag_Load,
++    property_bag_Save,
++};
++
++HRESULT filter_create( IUnknown *outer, IUnknown **out )
++{
++    struct ks_filter *filter;
++
++    if (!(filter = calloc( 1, sizeof(*filter) ))) return E_OUTOFMEMORY;
++    strmbase_filter_init( &filter->filter, outer, &CLSID_Proxy, &filter_ops );
++    filter->IPersistPropertyBag_iface.lpVtbl = &property_bag_vtbl;
++    filter->IKsPropertySet_iface.lpVtbl      = &filter_property_set_vtbl;
++    filter->IKsControl_iface.lpVtbl          = &filter_control_vtbl;
++    filter->IKsObject_iface.lpVtbl           = &filter_object_vtbl;
++    filter->IAMFilterMiscFlags_iface.lpVtbl  = &misc_flags_vtbl;
++    filter->IAMVideoControl_iface.lpVtbl     = &video_control_vtbl;
++    filter->IAMVideoProcAmp_iface.lpVtbl     = &video_proc_amp_vtbl;
++    filter->IAMCameraControl_iface.lpVtbl    = &camera_control_vtbl;
++    filter->handle = INVALID_HANDLE_VALUE;
++    InitializeSRWLock( &filter->handle_lock );
++    InitializeCriticalSection( &filter->clock_cs );
++    TRACE( "created %p\n", filter );
++    *out = &filter->filter.IUnknown_inner;
++    return S_OK;
++}
+diff --git a/dlls/ksproxy.ax/ksproxy.ax.spec b/dlls/ksproxy.ax/ksproxy.ax.spec
+index 6e4cea6b..e6a9f34e 100644
+--- a/dlls/ksproxy.ax/ksproxy.ax.spec
++++ b/dlls/ksproxy.ax/ksproxy.ax.spec
+@@ -1,10 +1,10 @@
+ @ stdcall -private DllCanUnloadNow()
+-@ stub DllGetClassObject
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
+ @ stdcall -private DllRegisterServer()
+ @ stdcall -private DllUnregisterServer()
+-@ stub KsGetMediaType
+-@ stub KsGetMediaTypeCount
+-@ stub KsGetMultiplePinFactoryItems
+-@ stub KsOpenDefaultDevice
++@ stdcall KsGetMediaType(long ptr ptr long)
++@ stdcall KsGetMediaTypeCount(ptr long ptr)
++@ stdcall KsGetMultiplePinFactoryItems(ptr long long ptr)
++@ stdcall KsOpenDefaultDevice(ptr long ptr)
+ @ stub KsResolveRequiredAttributes
+-@ stub KsSynchronousDeviceControl
++@ stdcall KsSynchronousDeviceControl(ptr long ptr long ptr long ptr)
+diff --git a/dlls/ksproxy.ax/ksproxy_classes.idl b/dlls/ksproxy.ax/ksproxy_classes.idl
+new file mode 100644
+index 00000000..98ec5357
+--- /dev/null
++++ b/dlls/ksproxy.ax/ksproxy_classes.idl
+@@ -0,0 +1,28 @@
++/*
++ * COM classes for ksproxy
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++[
++    helpstring("WDM Streaming Proxy"),
++    threading(both),
++    uuid(17cca71b-ecd7-11d0-b908-00a0c9223196)
++]
++coclass Proxy {}
+diff --git a/dlls/ksproxy.ax/ksproxy_private.h b/dlls/ksproxy.ax/ksproxy_private.h
+new file mode 100644
+index 00000000..d8500f49
+--- /dev/null
++++ b/dlls/ksproxy.ax/ksproxy_private.h
+@@ -0,0 +1,41 @@
++/*
++ * Kernel streaming proxy
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stddef.h>
++
++#ifndef COBJMACROS
++#define COBJMACROS
++#endif
++#include "windef.h"
++#include "winbase.h"
++#include "winioctl.h"
++#include "wine/strmbase.h"
++#include "dvdmedia.h"
++#include "ks.h"
++#include "ksmedia.h"
++#include "ksproxy.h"
++
++const KSDATARANGE *get_range( const KSMULTIPLE_ITEM *ranges, ULONG index );
++BOOL is_video_range( const KSDATARANGE *range );
++HRESULT get_pin_property( HANDLE filter, ULONG pin, ULONG id, void *data, ULONG size );
++HRESULT get_range_type( HANDLE filter, ULONG pin, const KSDATARANGE *range, AM_MEDIA_TYPE *mt );
++
++HRESULT filter_create( IUnknown *outer, IUnknown **out );
+diff --git a/dlls/ksproxy.ax/main.c b/dlls/ksproxy.ax/main.c
+new file mode 100644
+index 00000000..14db7fb9
+--- /dev/null
++++ b/dlls/ksproxy.ax/main.c
+@@ -0,0 +1,356 @@
++/*
++ * Kernel streaming proxy: classes and helper functions
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winioctl.h"
++#include "dshow.h"
++#include "rpcproxy.h"
++#include "setupapi.h"
++
++#include "initguid.h"
++#include "ksproxy_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ksproxy);
++
++struct class_factory
++{
++    IClassFactory IClassFactory_iface;
++    HRESULT (*create_instance)( IUnknown *outer, IUnknown **out );
++};
++
++static struct class_factory *impl_from_IClassFactory( IClassFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct class_factory, IClassFactory_iface );
++}
++
++static HRESULT WINAPI class_factory_QueryInterface( IClassFactory *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p\n", iface, debugstr_guid(iid), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IClassFactory ))
++    {
++        *out = iface;
++        IClassFactory_AddRef( iface );
++        return S_OK;
++    }
++    WARN( "%s not implemented\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI class_factory_AddRef( IClassFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI class_factory_Release( IClassFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI class_factory_CreateInstance( IClassFactory *iface, IUnknown *outer, REFIID iid, void **out )
++{
++    struct class_factory *factory = impl_from_IClassFactory( iface );
++    IUnknown *unk;
++    HRESULT hr;
++
++    TRACE( "iface %p, outer %p, iid %s, out %p\n", iface, outer, debugstr_guid(iid), out );
++
++    *out = NULL;
++    if (outer && !IsEqualGUID( iid, &IID_IUnknown )) return E_NOINTERFACE;
++    if (SUCCEEDED(hr = factory->create_instance( outer, &unk )))
++    {
++        hr = IUnknown_QueryInterface( unk, iid, out );
++        IUnknown_Release( unk );
++    }
++    return hr;
++}
++
++static HRESULT WINAPI class_factory_LockServer( IClassFactory *iface, BOOL lock )
++{
++    TRACE( "iface %p, lock %d\n", iface, lock );
++    return S_OK;
++}
++
++static const IClassFactoryVtbl class_factory_vtbl =
++{
++    class_factory_QueryInterface,
++    class_factory_AddRef,
++    class_factory_Release,
++    class_factory_CreateInstance,
++    class_factory_LockServer,
++};
++
++static struct class_factory filter_factory = {{ &class_factory_vtbl }, filter_create };
++
++/***********************************************************************
++ *           DllGetClassObject   (KSPROXY.@)
++ */
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID iid, void **out )
++{
++    TRACE( "clsid %s, iid %s, out %p\n", debugstr_guid(clsid), debugstr_guid(iid), out );
++
++    if (IsEqualGUID( clsid, &CLSID_Proxy ))
++        return IClassFactory_QueryInterface( &filter_factory.IClassFactory_iface, iid, out );
++    FIXME( "%s not implemented\n", debugstr_guid(clsid) );
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++/***********************************************************************
++ *           KsSynchronousDeviceControl   (KSPROXY.@)
++ */
++HRESULT WINAPI KsSynchronousDeviceControl( HANDLE device, ULONG code, void *in, ULONG in_size,
++                                           void *out, ULONG out_size, ULONG *returned )
++{
++    OVERLAPPED ov = {0};
++    DWORD size = 0, error = 0;
++
++    /* the lowest bit keeps it from completion ports */
++    if (!(ov.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL ))) return HRESULT_FROM_WIN32( GetLastError() );
++    ov.hEvent = (HANDLE)((ULONG_PTR)ov.hEvent | 1);
++    if (!DeviceIoControl( device, code, in, in_size, out, out_size, &size, &ov ))
++    {
++        error = GetLastError();
++        if (error == ERROR_IO_PENDING) error = GetOverlappedResult( device, &ov, &size, TRUE ) ? 0 : GetLastError();
++    }
++    CloseHandle( (HANDLE)((ULONG_PTR)ov.hEvent & ~(ULONG_PTR)1) );
++    if (returned) *returned = size;
++    return HRESULT_FROM_WIN32( error );
++}
++
++HRESULT get_pin_property( HANDLE filter, ULONG pin, ULONG id, void *data, ULONG size )
++{
++    KSP_PIN prop = {{{{0}}}};
++    ULONG returned;
++    HRESULT hr;
++
++    prop.Property.Set   = KSPROPSETID_Pin;
++    prop.Property.Id    = id;
++    prop.Property.Flags = KSPROPERTY_TYPE_GET;
++    prop.PinId          = pin;
++    hr = KsSynchronousDeviceControl( filter, IOCTL_KS_PROPERTY, &prop, sizeof(prop), data, size, &returned );
++    if (SUCCEEDED(hr) && returned < size) hr = E_FAIL;
++    return hr;
++}
++
++/***********************************************************************
++ *           KsGetMultiplePinFactoryItems   (KSPROXY.@)
++ */
++HRESULT WINAPI KsGetMultiplePinFactoryItems( HANDLE filter, ULONG id, ULONG property, void **items )
++{
++    KSP_PIN prop = {{{{0}}}};
++    KSMULTIPLE_ITEM *data;
++    ULONG size = 0;
++    HRESULT hr;
++
++    TRACE( "filter %p, id %lu, property %lu, items %p\n", filter, id, property, items );
++
++    *items = NULL;
++    prop.Property.Set   = KSPROPSETID_Pin;
++    prop.Property.Id    = property;
++    prop.Property.Flags = KSPROPERTY_TYPE_GET;
++    prop.PinId          = id;
++    hr = KsSynchronousDeviceControl( filter, IOCTL_KS_PROPERTY, &prop, sizeof(prop), NULL, 0, &size );
++    if (SUCCEEDED(hr) && size < sizeof(*data)) return E_FAIL;
++    if (FAILED(hr) && hr != HRESULT_FROM_WIN32( ERROR_MORE_DATA )) return hr;
++    if (!(data = CoTaskMemAlloc( size ))) return E_OUTOFMEMORY;
++    hr = KsSynchronousDeviceControl( filter, IOCTL_KS_PROPERTY, &prop, sizeof(prop), data, size, &size );
++    if (SUCCEEDED(hr) && (size < sizeof(*data) || data->Size > size)) hr = E_FAIL;
++    if (FAILED(hr)) CoTaskMemFree( data );
++    else *items = data;
++    return hr;
++}
++
++/* a range with attributes has a list of them behind it, which isn't a range */
++const KSDATARANGE *get_range( const KSMULTIPLE_ITEM *ranges, ULONG index )
++{
++    const char *ptr = (const char *)(ranges + 1), *end = (const char *)ranges + ranges->Size;
++    BOOL is_attributes = FALSE;
++    ULONG i;
++
++    for (i = 0; i < ranges->Count && end - ptr >= sizeof(KSMULTIPLE_ITEM); i++)
++    {
++        const KSDATARANGE *range = (const KSDATARANGE *)ptr;
++
++        if (range->FormatSize > end - ptr || range->FormatSize < sizeof(KSMULTIPLE_ITEM)) break;
++        if (is_attributes) is_attributes = FALSE;
++        else
++        {
++            if (range->FormatSize < sizeof(*range)) break;
++            if (!index--) return range;
++            is_attributes = !!(range->Flags & KSDATARANGE_ATTRIBUTES);
++        }
++        if (((range->FormatSize + 7) & ~7) > end - ptr) break;
++        ptr += (range->FormatSize + 7) & ~7;
++    }
++    return NULL;
++}
++
++BOOL is_video_range( const KSDATARANGE *range )
++{
++    if (IsEqualGUID( &range->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO ))
++        return range->FormatSize >= sizeof(KS_DATARANGE_VIDEO);
++    if (IsEqualGUID( &range->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO2 ))
++        return range->FormatSize >= sizeof(KS_DATARANGE_VIDEO2);
++    return FALSE;
++}
++
++static HRESULT set_type( AM_MEDIA_TYPE *mt, const KSDATAFORMAT *format, ULONG flags, const void *block, ULONG size )
++{
++    memset( mt, 0, sizeof(*mt) );
++    mt->majortype            = format->MajorFormat;
++    mt->subtype              = format->SubFormat;
++    mt->bFixedSizeSamples    = format->SampleSize != 0;
++    mt->bTemporalCompression = !!(flags & KSDATAFORMAT_TEMPORAL_COMPRESSION);
++    mt->lSampleSize          = format->SampleSize;
++    mt->formattype           = format->Specifier;
++    if (!size) return S_OK;
++    if (!(mt->pbFormat = CoTaskMemAlloc( size ))) return E_OUTOFMEMORY;
++    memcpy( mt->pbFormat, block, size );
++    mt->cbFormat = size;
++    return S_OK;
++}
++
++/* the driver tells what it would make of a range */
++HRESULT get_range_type( HANDLE filter, ULONG pin, const KSDATARANGE *range, AM_MEDIA_TYPE *mt )
++{
++    ULONG in_size = sizeof(KSP_PIN) + sizeof(KSMULTIPLE_ITEM) + range->FormatSize, size = 0;
++    KSMULTIPLE_ITEM *items;
++    KSDATAFORMAT *format;
++    KSP_PIN *prop;
++    HRESULT hr;
++
++    if (!(prop = calloc( 1, in_size ))) return E_OUTOFMEMORY;
++    prop->Property.Set   = KSPROPSETID_Pin;
++    prop->Property.Id    = KSPROPERTY_PIN_DATAINTERSECTION;
++    prop->Property.Flags = KSPROPERTY_TYPE_GET;
++    prop->PinId          = pin;
++    items = (KSMULTIPLE_ITEM *)(prop + 1);
++    items->Size  = sizeof(*items) + range->FormatSize;
++    items->Count = 1;
++    memcpy( items + 1, range, range->FormatSize );
++    /* its attributes don't come along */
++    ((KSDATARANGE *)(items + 1))->Flags &= ~(KSDATARANGE_ATTRIBUTES | KSDATARANGE_REQUIRED_ATTRIBUTES);
++
++    hr = KsSynchronousDeviceControl( filter, IOCTL_KS_PROPERTY, prop, in_size, NULL, 0, &size );
++    if (hr == HRESULT_FROM_WIN32( ERROR_MORE_DATA )) hr = S_OK;
++    if (SUCCEEDED(hr) && size >= sizeof(*format))
++    {
++        if ((format = calloc( 1, size )))
++        {
++            hr = KsSynchronousDeviceControl( filter, IOCTL_KS_PROPERTY, prop, in_size, format, size, &size );
++            if (SUCCEEDED(hr) && (size < sizeof(*format) || format->FormatSize > size || format->FormatSize < sizeof(*format)))
++                hr = E_FAIL;
++            if (SUCCEEDED(hr)) hr = set_type( mt, format, format->Flags, format + 1, format->FormatSize - sizeof(*format) );
++            free( format );
++        }
++        else hr = E_OUTOFMEMORY;
++    }
++    else if (SUCCEEDED(hr)) hr = E_FAIL;
++    free( prop );
++
++    if (FAILED(hr) && is_video_range( range ))
++    {
++        /* the header in the range is the default */
++        BOOL is_video2 = IsEqualGUID( &range->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO2 );
++        const KS_DATARANGE_VIDEO *video = (const KS_DATARANGE_VIDEO *)range;
++
++        WARN( "no intersection for range %p of pin %lu, hr %#lx\n", range, pin, hr );
++        hr = set_type( mt, range, video->bTemporalCompression ? KSDATAFORMAT_TEMPORAL_COMPRESSION : 0,
++                       &video->VideoInfoHeader, is_video2 ? sizeof(KS_VIDEOINFOHEADER2) : sizeof(KS_VIDEOINFOHEADER) );
++    }
++    return hr;
++}
++
++static HRESULT get_ranges( HANDLE filter, ULONG id, KSMULTIPLE_ITEM **ranges )
++{
++    HRESULT hr = KsGetMultiplePinFactoryItems( filter, id, KSPROPERTY_PIN_CONSTRAINEDDATARANGES, (void **)ranges );
++
++    if (FAILED(hr)) hr = KsGetMultiplePinFactoryItems( filter, id, KSPROPERTY_PIN_DATARANGES, (void **)ranges );
++    return hr;
++}
++
++/***********************************************************************
++ *           KsGetMediaTypeCount   (KSPROXY.@)
++ */
++HRESULT WINAPI KsGetMediaTypeCount( HANDLE filter, ULONG id, ULONG *count )
++{
++    KSMULTIPLE_ITEM *ranges;
++    HRESULT hr;
++
++    TRACE( "filter %p, id %lu, count %p\n", filter, id, count );
++
++    *count = 0;
++    if (FAILED(hr = get_ranges( filter, id, &ranges ))) return hr;
++    while (get_range( ranges, *count )) ++*count;
++    CoTaskMemFree( ranges );
++    return S_OK;
++}
++
++/***********************************************************************
++ *           KsGetMediaType   (KSPROXY.@)
++ */
++HRESULT WINAPI KsGetMediaType( int position, AM_MEDIA_TYPE *mt, HANDLE filter, ULONG id )
++{
++    const KSDATARANGE *range;
++    KSMULTIPLE_ITEM *ranges;
++    HRESULT hr;
++
++    TRACE( "position %d, mt %p, filter %p, id %lu\n", position, mt, filter, id );
++
++    if (position < 0) return E_INVALIDARG;
++    if (FAILED(hr = get_ranges( filter, id, &ranges ))) return hr;
++    if ((range = get_range( ranges, position ))) hr = get_range_type( filter, id, range, mt );
++    else hr = VFW_S_NO_MORE_ITEMS;
++    CoTaskMemFree( ranges );
++    return hr;
++}
++
++/***********************************************************************
++ *           KsOpenDefaultDevice   (KSPROXY.@)
++ */
++HRESULT WINAPI KsOpenDefaultDevice( REFGUID category, ACCESS_MASK access, HANDLE *handle )
++{
++    char buffer[offsetof( SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath[MAX_PATH] )];
++    SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer;
++    SP_DEVICE_INTERFACE_DATA iface = { sizeof(iface) };
++    HRESULT hr = S_OK;
++    HDEVINFO set;
++
++    TRACE( "category %s, access %#lx, handle %p\n", debugstr_guid(category), access, handle );
++
++    *handle = INVALID_HANDLE_VALUE;
++    set = SetupDiGetClassDevsW( category, NULL, NULL, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT );
++    if (set == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
++    detail->cbSize = sizeof(*detail);
++    if (!SetupDiEnumDeviceInterfaces( set, NULL, category, 0, &iface ) ||
++        !SetupDiGetDeviceInterfaceDetailW( set, &iface, detail, sizeof(buffer), NULL, NULL ) ||
++        (*handle = CreateFileW( detail->DevicePath, access, 0, NULL, OPEN_EXISTING,
++                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL )) == INVALID_HANDLE_VALUE)
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++    SetupDiDestroyDeviceInfoList( set );
++    return hr;
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 993e319c..76c2e3c0 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -448,6 +448,7 @@ SOURCES = \
+ 	ks.h \
+ 	ksguid.h \
+ 	ksmedia.h \
++	ksproxy.h \
+ 	ksuuids.h \
+ 	languageexception.idl \
+ 	libloaderapi.h \
+diff --git a/include/ksproxy.h b/include/ksproxy.h
+new file mode 100644
+index 00000000..49d2d3fe
+--- /dev/null
++++ b/include/ksproxy.h
+@@ -0,0 +1,74 @@
++/*
++ * Interfaces and functions of the kernel streaming proxy
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __KSPROXY__
++#define __KSPROXY__
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++DEFINE_GUID(CLSID_Proxy,   0x17cca71b, 0xecd7, 0x11d0, 0xb9, 0x08, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96);
++DEFINE_GUID(IID_IKsObject, 0x423c13a2, 0x2070, 0x11d0, 0x9e, 0xf7, 0x00, 0xaa, 0x00, 0xa2, 0x16, 0xa1);
++
++#undef INTERFACE
++#define INTERFACE IKsObject
++DECLARE_INTERFACE_(IKsObject,IUnknown)
++{
++    /*** IUnknown methods ***/
++    STDMETHOD_(HRESULT,QueryInterface)(THIS_ REFIID riid, void **out) PURE;
++    STDMETHOD_(ULONG,AddRef)(THIS) PURE;
++    STDMETHOD_(ULONG,Release)(THIS) PURE;
++    /*** IKsObject methods ***/
++    STDMETHOD_(HANDLE,KsGetObjectHandle)(THIS) PURE;
++};
++#undef INTERFACE
++
++#ifndef __IKsControl_INTERFACE_DEFINED__
++#define __IKsControl_INTERFACE_DEFINED__
++DEFINE_GUID(IID_IKsControl, 0x28f54685, 0x06fd, 0x11d2, 0xb2, 0x7a, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96);
++#define INTERFACE IKsControl
++DECLARE_INTERFACE_(IKsControl,IUnknown)
++{
++    /*** IUnknown methods ***/
++    STDMETHOD_(HRESULT,QueryInterface)(THIS_ REFIID riid, void **out) PURE;
++    STDMETHOD_(ULONG,AddRef)(THIS) PURE;
++    STDMETHOD_(ULONG,Release)(THIS) PURE;
++    /*** IKsControl methods ***/
++    STDMETHOD(KsProperty)(THIS_ PKSPROPERTY property, ULONG property_size, void *data, ULONG size, ULONG *returned) PURE;
++    STDMETHOD(KsMethod)(THIS_ PKSMETHOD method, ULONG method_size, void *data, ULONG size, ULONG *returned) PURE;
++    STDMETHOD(KsEvent)(THIS_ PKSEVENT event, ULONG event_size, void *data, ULONG size, ULONG *returned) PURE;
++};
++#undef INTERFACE
++#endif
++
++HRESULT WINAPI KsGetMediaType(int position, AM_MEDIA_TYPE *mt, HANDLE filter, ULONG factory);
++HRESULT WINAPI KsGetMediaTypeCount(HANDLE filter, ULONG factory, ULONG *count);
++HRESULT WINAPI KsGetMultiplePinFactoryItems(HANDLE filter, ULONG factory, ULONG property, void **items);
++HRESULT WINAPI KsOpenDefaultDevice(REFGUID category, ACCESS_MASK access, HANDLE *handle);
++HRESULT WINAPI KsResolveRequiredAttributes(KSDATARANGE *range, KSMULTIPLE_ITEM *attributes);
++HRESULT WINAPI KsSynchronousDeviceControl(HANDLE handle, ULONG code, void *in, ULONG in_size,
++        void *out, ULONG out_size, ULONG *returned);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __KSPROXY__ */
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index 0ecf4761..55ddda57 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -928,6 +928,7 @@ HKLM,SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x86,"Version",2,"14.42.344
+ 11,,cryptdlg.dll,1
+ 11,,cryptnet.dll,1
+ 11,,devenum.dll,1
++11,,ksproxy.ax,1
+ 11,,l3codecx.ax,1
+ 11,,mfasfsrcsnk.dll,1
+ 11,,mfh264enc.dll,1
+-- 
+2.43.0
+

@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 15:25:09 +0000
+Subject: [PATCH] qcap: Give the outputs of the Smart Tee their own buffers.
+
+They used the allocator of the input, which nobody committed if the source
+brought its own, and a source that keeps all of its buffers in the driver left
+none for the copies.
+
+A connected Smart Tee can also change its format now, as programs do that set
+up the camera after the preview.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/qcap/smartteefilter.c | 127 ++++++++++++++++++++++++++++++-------
+ 1 file changed, 103 insertions(+), 24 deletions(-)
+
+diff --git a/dlls/qcap/smartteefilter.c b/dlls/qcap/smartteefilter.c
+index 9c736a40..21bbd11d 100644
+--- a/dlls/qcap/smartteefilter.c
++++ b/dlls/qcap/smartteefilter.c
+@@ -62,6 +62,46 @@ static void smart_tee_destroy(struct strmbase_filter *iface)
+     free(filter);
+ }
+ 
++static HRESULT commit_source(SmartTeeFilter *filter, struct strmbase_source *source)
++{
++    ALLOCATOR_PROPERTIES input_props, props, ret_props;
++
++    if (!source->pin.peer || !source->pAllocator)
++        return S_OK;
++
++    /* The input may have been connected or have got its buffers after the output. */
++    if (filter->sink.pAllocator && SUCCEEDED(IMemAllocator_GetProperties(filter->sink.pAllocator, &input_props))
++            && SUCCEEDED(IMemAllocator_GetProperties(source->pAllocator, &props))
++            && props.cbBuffer < input_props.cbBuffer)
++    {
++        props.cbBuffer = input_props.cbBuffer;
++        IMemAllocator_SetProperties(source->pAllocator, &props, &ret_props);
++    }
++
++    return IMemAllocator_Commit(source->pAllocator);
++}
++
++static HRESULT smart_tee_init_stream(struct strmbase_filter *iface)
++{
++    SmartTeeFilter *filter = impl_from_strmbase_filter(iface);
++    HRESULT hr;
++
++    if (FAILED(hr = commit_source(filter, &filter->capture)))
++        return hr;
++    return commit_source(filter, &filter->preview);
++}
++
++static HRESULT smart_tee_cleanup_stream(struct strmbase_filter *iface)
++{
++    SmartTeeFilter *filter = impl_from_strmbase_filter(iface);
++
++    if (filter->capture.pin.peer && filter->capture.pAllocator)
++        IMemAllocator_Decommit(filter->capture.pAllocator);
++    if (filter->preview.pin.peer && filter->preview.pAllocator)
++        IMemAllocator_Decommit(filter->preview.pAllocator);
++    return S_OK;
++}
++
+ static HRESULT smart_tee_wait_state(struct strmbase_filter *iface, DWORD timeout)
+ {
+     return iface->state == State_Paused ? VFW_S_CANT_CUE : S_OK;
+@@ -71,6 +111,8 @@ static const struct strmbase_filter_ops filter_ops =
+ {
+     .filter_get_pin = smart_tee_get_pin,
+     .filter_destroy = smart_tee_destroy,
++    .filter_init_stream = smart_tee_init_stream,
++    .filter_cleanup_stream = smart_tee_cleanup_stream,
+     .filter_wait_state = smart_tee_wait_state,
+ };
+ 
+@@ -81,10 +123,47 @@ static HRESULT sink_query_accept(struct strmbase_pin *base, const AM_MEDIA_TYPE
+     if (!pmt)
+         return VFW_E_TYPE_NOT_ACCEPTED;
+     /* We'll take any media type, but the output pins will later
+-     * struggle to connect downstream. */
++     * struggle to connect downstream. Those that are connected have to
++     * change with us. */
++    if (This->capture.pin.peer && IPin_QueryAccept(This->capture.pin.peer, pmt) != S_OK)
++        return S_FALSE;
++    if (This->preview.pin.peer && IPin_QueryAccept(This->preview.pin.peer, pmt) != S_OK)
++        return S_FALSE;
+     return S_OK;
+ }
+ 
++static BOOL is_same_type(const AM_MEDIA_TYPE *a, const AM_MEDIA_TYPE *b)
++{
++    return IsEqualGUID(&a->majortype, &b->majortype) && IsEqualGUID(&a->subtype, &b->subtype)
++            && IsEqualGUID(&a->formattype, &b->formattype) && a->cbFormat == b->cbFormat
++            && !memcmp(a->pbFormat, b->pbFormat, a->cbFormat);
++}
++
++static HRESULT reconnect_source(struct strmbase_source *source, const AM_MEDIA_TYPE *mt)
++{
++    IFilterGraph *graph = source->pin.filter->graph;
++    IFilterGraph2 *graph2;
++    HRESULT hr;
++
++    if (!source->pin.peer || !graph || is_same_type(&source->pin.mt, mt))
++        return S_OK;
++    if (FAILED(hr = IFilterGraph_QueryInterface(graph, &IID_IFilterGraph2, (void **)&graph2)))
++        return hr;
++    hr = IFilterGraph2_ReconnectEx(graph2, &source->pin.IPin_iface, mt);
++    IFilterGraph2_Release(graph2);
++    return hr;
++}
++
++static HRESULT sink_connect(struct strmbase_sink *iface, IPin *peer, const AM_MEDIA_TYPE *mt)
++{
++    SmartTeeFilter *filter = impl_from_strmbase_pin(&iface->pin);
++    HRESULT hr;
++
++    if (FAILED(hr = reconnect_source(&filter->capture, mt)))
++        return hr;
++    return reconnect_source(&filter->preview, mt);
++}
++
+ static HRESULT sink_get_media_type(struct strmbase_pin *base,
+         unsigned int iPosition, AM_MEDIA_TYPE *amt)
+ {
+@@ -211,19 +290,18 @@ static HRESULT WINAPI SmartTeeFilterInput_Receive(struct strmbase_sink *base, IM
+      * that's possible. */
+ 
+     /* FIXME: we should ideally do each of these in a separate thread */
+-    EnterCriticalSection(&This->filter.filter_cs);
++
++    /* The pins can't be disconnected while we stream. Waiting for a buffer
++     * with the lock would keep the filter from stopping. */
+     if (This->capture.pin.peer)
+         hrCapture = copy_sample(inputSample, This->capture.pAllocator, &captureSample);
+-    LeaveCriticalSection(&This->filter.filter_cs);
+     if (SUCCEEDED(hrCapture) && This->capture.pMemInputPin)
+         hrCapture = IMemInputPin_Receive(This->capture.pMemInputPin, captureSample);
+     if (captureSample)
+         IMediaSample_Release(captureSample);
+ 
+-    EnterCriticalSection(&This->filter.filter_cs);
+     if (This->preview.pin.peer)
+         hrPreview = copy_sample(inputSample, This->preview.pAllocator, &previewSample);
+-    LeaveCriticalSection(&This->filter.filter_cs);
+     /* No timestamps on preview stream: */
+     if (SUCCEEDED(hrPreview))
+         hrPreview = IMediaSample_SetTime(previewSample, NULL, NULL);
+@@ -245,6 +323,7 @@ static const struct strmbase_sink_ops sink_ops =
+     .base.pin_get_media_type = sink_get_media_type,
+     .base.pin_query_interface = sink_query_interface,
+     .pfnReceive = SmartTeeFilterInput_Receive,
++    .sink_connect = sink_connect,
+ };
+ 
+ static HRESULT capture_query_accept(struct strmbase_pin *base, const AM_MEDIA_TYPE *amt)
+@@ -272,14 +351,22 @@ static HRESULT source_get_media_type(struct strmbase_pin *iface,
+     return hr;
+ }
+ 
+-static HRESULT WINAPI SmartTeeFilterCapture_DecideAllocator(struct strmbase_source *base,
+-        IMemInputPin *pPin, IMemAllocator **pAlloc)
++/* The output pins have their own buffers; the source may use all of its own ones. */
++static HRESULT WINAPI source_DecideBufferSize(struct strmbase_source *base,
++        IMemAllocator *allocator, ALLOCATOR_PROPERTIES *props)
+ {
+-    SmartTeeFilter *This = impl_from_strmbase_pin(&base->pin);
+-    TRACE("(%p, %p, %p)\n", This, pPin, pAlloc);
+-    *pAlloc = This->sink.pAllocator;
+-    IMemAllocator_AddRef(This->sink.pAllocator);
+-    return IMemInputPin_NotifyAllocator(pPin, This->sink.pAllocator, TRUE);
++    SmartTeeFilter *filter = impl_from_strmbase_pin(&base->pin);
++    ALLOCATOR_PROPERTIES input_props = {0}, ret_props;
++
++    if (filter->sink.pAllocator)
++        IMemAllocator_GetProperties(filter->sink.pAllocator, &input_props);
++
++    props->cBuffers = max(props->cBuffers, max(input_props.cBuffers, 1));
++    props->cbBuffer = max(props->cbBuffer, max(input_props.cbBuffer, 1));
++    props->cbAlign = max(props->cbAlign, max(input_props.cbAlign, 1));
++    props->cbPrefix = max(props->cbPrefix, input_props.cbPrefix);
++
++    return IMemAllocator_SetProperties(allocator, props, &ret_props);
+ }
+ 
+ static const struct strmbase_source_ops capture_ops =
+@@ -287,7 +374,8 @@ static const struct strmbase_source_ops capture_ops =
+     .base.pin_query_accept = capture_query_accept,
+     .base.pin_get_media_type = source_get_media_type,
+     .pfnAttemptConnection = BaseOutputPinImpl_AttemptConnection,
+-    .pfnDecideAllocator = SmartTeeFilterCapture_DecideAllocator,
++    .pfnDecideBufferSize = source_DecideBufferSize,
++    .pfnDecideAllocator = BaseOutputPinImpl_DecideAllocator,
+ };
+ 
+ static HRESULT preview_query_accept(struct strmbase_pin *base, const AM_MEDIA_TYPE *amt)
+@@ -296,22 +384,13 @@ static HRESULT preview_query_accept(struct strmbase_pin *base, const AM_MEDIA_TY
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI SmartTeeFilterPreview_DecideAllocator(struct strmbase_source *base,
+-        IMemInputPin *pPin, IMemAllocator **pAlloc)
+-{
+-    SmartTeeFilter *This = impl_from_strmbase_pin(&base->pin);
+-    TRACE("(%p, %p, %p)\n", This, pPin, pAlloc);
+-    *pAlloc = This->sink.pAllocator;
+-    IMemAllocator_AddRef(This->sink.pAllocator);
+-    return IMemInputPin_NotifyAllocator(pPin, This->sink.pAllocator, TRUE);
+-}
+-
+ static const struct strmbase_source_ops preview_ops =
+ {
+     .base.pin_query_accept = preview_query_accept,
+     .base.pin_get_media_type = source_get_media_type,
+     .pfnAttemptConnection = BaseOutputPinImpl_AttemptConnection,
+-    .pfnDecideAllocator = SmartTeeFilterPreview_DecideAllocator,
++    .pfnDecideBufferSize = source_DecideBufferSize,
++    .pfnDecideAllocator = BaseOutputPinImpl_DecideAllocator,
+ };
+ 
+ HRESULT smart_tee_create(IUnknown *outer, IUnknown **out)
+-- 
+2.43.0
+
