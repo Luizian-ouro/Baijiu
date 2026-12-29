@@ -253,6 +253,41 @@ The registry lives in `wineserver`, as in Wine. What is different:
   there, but not necessarily the same for `system.reg` and `user.reg`. If something else changes what
   a transaction has changed, the transaction is rolled back, as Microsoft documents it.
 
+### `HKEY_CLASSES_ROOT` (`dlls/kernelbase/registry.c`)
+
+`HKEY_CLASSES_ROOT` is `HKEY_LOCAL_MACHINE\Software\Classes` merged with `HKEY_CURRENT_USER\Software\Classes`.
+The kernel's functions and the server know nothing about it. A handle to a key in this view is one to a real key,
+that of the user if there is one and otherwise that of the machine, with bit 1 set, which the server ignores.
+Windows marks such handles the same way (Wine's tests check it). So `NtQueryKey()`, `DuplicateHandle()` or `NtClose()`
+work with them, but a copy made by `DuplicateHandle()` only shows the one key.
+
+With each call for a marked handle `kernelbase` gets the name of the key and looks for the key of the same name in the
+other part. Handles without the mark take the same way as before.
+
+* Subkeys and values of both parts are there. A value of the user hides that of the machine.
+* New keys are created for the machine, also below a key that only the user has. Values are set in the user's key
+  if it exists, otherwise in that of the machine.
+* Deleting a key or a value takes that of the user first; the one of the machine is visible then and goes with a
+  second call. `RegDeleteTree()` works on one part in the same way.
+* Enumerating returns what the user has, then what only the machine has. The place of the last enumerations is
+  remembered, so that the next index doesn't start from the beginning.
+* `RegNotifyChangeKeyValue()` watches both keys. One that is created later in the other part isn't noticed.
+* `RegSaveKey()`, `RegGetKeySecurity()`, `RegSetKeySecurity()` and `RegFlushKey()` are about the key behind the handle.
+* A key set with `RegOverridePredefKey()` is used as it is, without merging. COM doesn't look there.
+* With a transaction, a key is opened or created in it, but the other key for a handle is looked up outside. Deleting a
+  value that only the machine's key has through a handle to the user's key is therefore not part of the transaction.
+
+Microsoft's text about this view says that a key which both have is shown without the contents of the machine's one.
+The example on the same page and the tests of Wine, which run on Windows, merge the contents. That is what LSW does.
+
+On Windows, COM ignores the classes of the user in processes with high integrity if UAC is switched off. Programs in LSW
+always have the rights of an administrator, so this would mean that classes registered for the user never work.
+LSW therefore always takes them into account.
+
+The keys `CLSID`, `Interface`, `DirectShow`, `Media Type` and `MediaFoundation` below `Software\Classes\Wow6432Node` of the
+user come from `wine.inf`, as those of the machine. In a user's registry without them, 32-bit programs that open
+`HKEY_CURRENT_USER\Software\Classes\CLSID` get the one of 64-bit programs, and their classes aren't found.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel
@@ -435,6 +470,10 @@ What differs from Windows:
 * A program that closes a file doesn't wait for the filters. They hear about it a little later, still
   in the context of the thread that had opened the file.
 
+When a program closes a file, the filters are told by another thread. The program's next request to a file
+that is filtered waits for that, because Windows does both one after the other, and filters rely on it.
+Programs without a filter don't wait for anything.
+
 ### File system drivers
 
 Here a driver does own the files. `wineserver` finds out that a name leads to a device of a driver,
@@ -517,8 +556,9 @@ cleaned when everything has been stored for a while. A thread's next request to 
 files that it has closed are really closed, because file systems know the owners of their locks by thread.
 
 `chkdsk.exe` only shows what `Chkdsk()` in `fmifs.dll` tells it. That works on the volume itself, without
-the file system: it is locked first if anything is to be corrected, and mounted again afterwards. Whether
-a drive belongs to a driver is asked with `FSCTL_ALLOW_EXTENDED_DASD_IO`, which only their file systems know.
+the file system: it is locked first if anything is to be corrected, and mounted again afterwards. An index
+of NTFS has nothing that the files don't have, so it isn't repaired, but made again as a whole. Whether a
+drive belongs to a driver is asked with `FSCTL_ALLOW_EXTENDED_DASD_IO`, which only their file systems know.
 
 Disks without a known file system can be opened as a whole, which is how `fmifs.dll` formats them. It
 locks the volume, writes the new file system, the first sector last, and dismounts the old one. Before
