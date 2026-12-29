@@ -344,12 +344,18 @@ TEST_F(call, charge)
 	static const char path[] = "/sys/module/lsw/parameters/max_user_mb";
 	uint8_t *data = malloc(65536), *reply = malloc(65536);
 	int param, fds[24], n = 0, i, ret = 0;
-	char old[32] = "";
+	char old[32] = "", now[32];
+	ssize_t got;
 
 	param = open(path, O_RDWR);
 	ASSERT_LE(0, param);
 	ASSERT_LT(0, pread(param, old, sizeof(old) - 1, 0));
 	ASSERT_LT(0, pwrite(param, "1", 1, 0));
+	/* what the module reads, not what was asked for */
+	got = pread(param, now, sizeof(now) - 1, 0);
+	now[got > 0 ? got : 0] = 0;
+	ASSERT_LT(0, got);
+	ASSERT_EQ(0, strcmp(now, "1\n")) TH_LOG("the limit is %s", now);
 
 	for (i = 0; i < (int)(sizeof(fds) / sizeof(*fds)); i++) {
 		fds[i] = new_channel(self->fd, i + 2);

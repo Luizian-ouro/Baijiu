@@ -70,15 +70,29 @@ void lsw_user_put(struct lsw_user *user)
 	kfree(user);
 }
 
-/* With @force, this only counts. */
+/*
+ * With @force, this only counts.  Otherwise the limit is what the user may hold
+ * at once, so the charge is refused when it would take them past it.
+ *
+ * Reading the counter is a plain load of the part that has been added up, which
+ * lags behind by up to a batch for each processor; the sum over all of them is
+ * taken only when the limit is that close, because that is what every wait
+ * packet would pay for otherwise.
+ */
 bool lsw_charge(struct lsw_user *user, size_t size, bool force)
 {
 	unsigned int mb = READ_ONCE(max_user_mb);
 	s64 limit = mb ? (s64)mb << 20 : (s64)(totalram_pages() / 8) << PAGE_SHIFT;
+	s64 amount = size;
 
-	if (!force && __percpu_counter_compare(&user->bytes, limit, CHARGE_BATCH) >= 0)
-		return false;
-	percpu_counter_add_batch(&user->bytes, size, CHARGE_BATCH);
+	if (!force) {
+		s64 slack = (s64)CHARGE_BATCH * num_online_cpus();
+
+		if (percpu_counter_read(&user->bytes) + amount + slack > limit &&
+		    percpu_counter_sum(&user->bytes) + amount > limit)
+			return false;
+	}
+	percpu_counter_add_batch(&user->bytes, amount, CHARGE_BATCH);
 	return true;
 }
 
