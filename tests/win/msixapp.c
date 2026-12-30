@@ -249,7 +249,7 @@ static HRESULT WINAPI handler_Invoke(IMapChangedEventHandler_HSTRING_IInspectabl
 	CollectionChange change;
 	HSTRING key;
 
-	IMapChangedEventArgs_HSTRING_get_CollectionChanged(args, &change);
+	IMapChangedEventArgs_HSTRING_get_CollectionChange(args, &change);
 	IMapChangedEventArgs_HSTRING_get_Key(args, &key);
 	printf("change=%d %s\n", change, utf8(WindowsGetStringRawBuffer(key, NULL)));
 	return S_OK;

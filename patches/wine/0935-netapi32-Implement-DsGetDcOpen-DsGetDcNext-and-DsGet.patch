@@ -1,0 +1,654 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 08:01:32 +0000
+Subject: [PATCH] netapi32: Implement DsGetDcOpen, DsGetDcNext and
+ DsGetDcClose.
+
+They look for the SRV records of a domain's controllers in the DNS, first for those of the site,
+and sort them by priority and weight. System.DirectoryServices uses them. The exports had names
+that Windows doesn't have.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/netapi32/Makefile.in   |   1 +
+ dlls/netapi32/dc.c          | 415 ++++++++++++++++++++++++++++++++++++
+ dlls/netapi32/netapi32.c    |  24 ---
+ dlls/netapi32/netapi32.spec |   5 +-
+ dlls/netapi32/tests/ds.c    |  79 +++++++
+ include/dsgetdc.h           |  24 +++
+ 6 files changed, 522 insertions(+), 26 deletions(-)
+ create mode 100644 dlls/netapi32/dc.c
+
+diff --git a/dlls/netapi32/Makefile.in b/dlls/netapi32/Makefile.in
+index 2f372972..ce4db199 100644
+--- a/dlls/netapi32/Makefile.in
++++ b/dlls/netapi32/Makefile.in
+@@ -5,6 +5,7 @@ IMPORTS   = rpcrt4 iphlpapi ws2_32 advapi32 dnsapi netutils wkscli
+ 
+ SOURCES = \
+ 	atsvc.idl \
++	dc.c \
+ 	nbcmdqueue.c \
+ 	nbnamecache.c \
+ 	nbt.c \
+diff --git a/dlls/netapi32/dc.c b/dlls/netapi32/dc.c
+new file mode 100644
+index 00000000..9412ce6c
+--- /dev/null
++++ b/dlls/netapi32/dc.c
+@@ -0,0 +1,415 @@
++/*
++ * Enumeration of a domain's controllers
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winsock2.h"
++#include "ws2ipdef.h"
++#include "windns.h"
++#include "ntsecapi.h"
++#include "lm.h"
++#include "dsgetdc.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(netapi32);
++
++/* The names of the records in the DNS are those of MS-ADTS, 6.3.2.3 "SRV Records". */
++
++struct server
++{
++    WCHAR *name;
++    WORD   port;
++    WORD   priority;
++    WORD   weight;
++};
++
++enum stage { STAGE_SITE, STAGE_MARK, STAGE_DOMAIN, STAGE_END };
++
++struct dc_enum
++{
++    WCHAR         *domain;
++    WCHAR         *site;
++    WCHAR         *forest;
++    WCHAR          guid[37];
++    ULONG          options;
++    ULONG          flags;
++    enum stage     stage;
++    BOOL           loaded;      /* the servers of this stage */
++    struct server *servers;
++    ULONG          count;
++    ULONG          site_count;  /* the first ones come from the site */
++    ULONG          pos;
++};
++
++static ULONG random_number( ULONG limit )
++{
++    ULONG ret;
++
++    if (!RtlGenRandom( &ret, sizeof(ret) )) ret = GetTickCount();
++    return ret % (limit + 1);
++}
++
++/* RFC 2782: those with the lowest priority first, and among them by chance according to the weight */
++static void sort_servers( struct server *servers, ULONG count )
++{
++    ULONG i, j, sum, pick, pass;
++    struct server tmp;
++    WORD priority;
++
++    for (i = 0; i + 1 < count; i++)
++    {
++        for (j = i + 1, priority = servers[i].priority; j < count; j++) priority = min( priority, servers[j].priority );
++        for (j = i, sum = 0; j < count; j++) if (servers[j].priority == priority) sum += servers[j].weight;
++        pick = random_number( sum );
++        /* those without a weight have to be at the beginning */
++        for (pass = sum = 0; pass < 2; pass++)
++        {
++            for (j = i; j < count; j++)
++            {
++                if (servers[j].priority != priority || !servers[j].weight != !pass) continue;
++                if ((sum += servers[j].weight) >= pick) break;
++            }
++            if (j < count) break;
++        }
++        tmp = servers[i];
++        servers[i] = servers[j];
++        servers[j] = tmp;
++    }
++}
++
++static BOOL is_site_server( const struct dc_enum *dcs, const WCHAR *name )
++{
++    ULONG i;
++
++    for (i = 0; i < dcs->site_count; i++) if (!wcsicmp( dcs->servers[i].name, name )) return TRUE;
++    return FALSE;
++}
++
++static DWORD query_servers( struct dc_enum *dcs, const WCHAR *name )
++{
++    DWORD ret, flags = dcs->flags & DS_FORCE_REDISCOVERY ? DNS_QUERY_BYPASS_CACHE : DNS_QUERY_STANDARD;
++    DNS_RECORDW *records = NULL, *rec;
++    struct server *servers;
++    ULONG first = dcs->count;
++
++    ret = DnsQuery_W( name, DNS_TYPE_SRV, flags, NULL, (DNS_RECORD **)&records, NULL );
++    TRACE( "%s: %lu\n", debugstr_w(name), ret );
++    if (ret == DNS_INFO_NO_RECORDS) return DNS_ERROR_RCODE_NAME_ERROR;
++    if (ret) return ret;
++
++    for (rec = records; rec; rec = rec->pNext)
++    {
++        const WCHAR *target = rec->Data.Srv.pNameTarget;
++
++        /* a dot means that there is no such service */
++        if (rec->wType != DNS_TYPE_SRV || !target || !target[0] || !wcscmp( target, L"." )) continue;
++        if (dcs->stage == STAGE_DOMAIN && !(dcs->options & DS_NOTIFY_AFTER_SITE_RECORDS) && is_site_server( dcs, target )) continue;
++
++        if (!(servers = realloc( dcs->servers, (dcs->count + 1) * sizeof(*servers) ))) break;
++        dcs->servers = servers;
++        if (!(servers[dcs->count].name = wcsdup( target ))) break;
++        servers[dcs->count].port = rec->Data.Srv.wPort;
++        servers[dcs->count].priority = rec->Data.Srv.wPriority;
++        servers[dcs->count].weight = rec->Data.Srv.wWeight;
++        dcs->count++;
++    }
++    DnsRecordListFree( (DNS_RECORD *)records, DnsFreeRecordList );
++    if (rec) return ERROR_NOT_ENOUGH_MEMORY;
++    sort_servers( dcs->servers + first, dcs->count - first );
++    return ERROR_SUCCESS;
++}
++
++static DWORD load_servers( struct dc_enum *dcs )
++{
++    const WCHAR *service = L"_ldap", *type = L"", *domain = dcs->domain;
++    WCHAR *name;
++    size_t len;
++    DWORD ret;
++
++    if (dcs->flags & DS_ONLY_LDAP_NEEDED)
++    {
++        if (dcs->flags & DS_GC_SERVER_REQUIRED) service = L"_gc";
++    }
++    else if (dcs->flags & DS_GC_SERVER_REQUIRED) type = L"gc._msdcs.";
++    else if (dcs->flags & DS_PDC_REQUIRED) type = L"pdc._msdcs.";
++    else
++    {
++        if (dcs->flags & DS_KDC_REQUIRED) service = L"_kerberos";
++        type = L"dc._msdcs.";
++    }
++
++    len = wcslen( domain ) + (dcs->site ? wcslen( dcs->site ) : 0) + (dcs->forest ? wcslen( dcs->forest ) : 0) + 100;
++    if (!(name = malloc( len * sizeof(*name) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    if (dcs->stage == STAGE_SITE) swprintf( name, len, L"%s._tcp.%s._sites.%s%s", service, dcs->site, type, domain );
++    else swprintf( name, len, L"%s._tcp.%s%s", service, type, domain );
++    ret = query_servers( dcs, name );
++
++    /* the domain may have got another name */
++    if (ret == DNS_ERROR_RCODE_NAME_ERROR && dcs->stage == STAGE_DOMAIN && dcs->guid[0] && dcs->forest &&
++        !(dcs->flags & (DS_GC_SERVER_REQUIRED | DS_PDC_REQUIRED | DS_KDC_REQUIRED)))
++    {
++        swprintf( name, len, L"_ldap._tcp.%s.domains._msdcs.%s", dcs->guid, dcs->forest );
++        ret = query_servers( dcs, name );
++    }
++    free( name );
++    return ret;
++}
++
++static DWORD get_addresses( const struct server *server, ULONG *ret_count, SOCKET_ADDRESS **ret_addresses )
++{
++    static const WORD types[] = { DNS_TYPE_A, DNS_TYPE_AAAA };
++    DNS_RECORDW *records[ARRAY_SIZE(types)] = {0}, *rec;
++    SOCKET_ADDRESS *addresses = NULL;
++    SOCKADDR_INET *addr;
++    ULONG i, count = 0;
++
++    for (i = 0; i < ARRAY_SIZE(types); i++)
++    {
++        if (DnsQuery_W( server->name, types[i], DNS_QUERY_STANDARD, NULL, (DNS_RECORD **)&records[i], NULL )) records[i] = NULL;
++        for (rec = records[i]; rec; rec = rec->pNext) if (rec->wType == types[i]) count++;
++    }
++
++    if (count && (addresses = LocalAlloc( LMEM_ZEROINIT, count * (sizeof(*addresses) + sizeof(*addr)) )))
++    {
++        addr = (SOCKADDR_INET *)(addresses + count);
++        for (i = count = 0; i < ARRAY_SIZE(types); i++)
++        {
++            for (rec = records[i]; rec; rec = rec->pNext)
++            {
++                if (rec->wType != types[i]) continue;
++                addresses[count].lpSockaddr = (SOCKADDR *)addr;
++                if (types[i] == DNS_TYPE_A)
++                {
++                    addr->Ipv4.sin_family = AF_INET;
++                    addr->Ipv4.sin_port = htons( server->port );
++                    addr->Ipv4.sin_addr.s_addr = rec->Data.A.IpAddress;
++                    addresses[count].iSockaddrLength = sizeof(addr->Ipv4);
++                }
++                else
++                {
++                    addr->Ipv6.sin6_family = AF_INET6;
++                    addr->Ipv6.sin6_port = htons( server->port );
++                    memcpy( &addr->Ipv6.sin6_addr, &rec->Data.AAAA.Ip6Address, sizeof(addr->Ipv6.sin6_addr) );
++                    addresses[count].iSockaddrLength = sizeof(addr->Ipv6);
++                }
++                count++;
++                addr++;
++            }
++        }
++    }
++    for (i = 0; i < ARRAY_SIZE(types); i++) if (records[i]) DnsRecordListFree( (DNS_RECORD *)records[i], DnsFreeRecordList );
++    if (count && !addresses) return ERROR_NOT_ENOUGH_MEMORY;
++    *ret_count = count;
++    *ret_addresses = addresses;
++    return ERROR_SUCCESS;
++}
++
++static void next_stage( struct dc_enum *dcs )
++{
++    dcs->loaded = FALSE;
++    dcs->pos = dcs->count;
++    switch (dcs->stage)
++    {
++    case STAGE_SITE:
++        dcs->site_count = dcs->count;
++        if (dcs->options & DS_ONLY_DO_SITE_NAME) dcs->stage = STAGE_END;
++        else dcs->stage = dcs->options & DS_NOTIFY_AFTER_SITE_RECORDS ? STAGE_MARK : STAGE_DOMAIN;
++        break;
++    case STAGE_MARK:
++        dcs->stage = STAGE_DOMAIN;
++        break;
++    default:
++        dcs->stage = STAGE_END;
++        break;
++    }
++}
++
++/************************************************************
++ *                DsGetDcOpenW  (NETAPI32.@)
++ */
++DWORD WINAPI DsGetDcOpenW( const WCHAR *domain, ULONG options, const WCHAR *site, GUID *guid,
++                           const WCHAR *forest, ULONG flags, HANDLE *context )
++{
++    struct dc_enum *dcs;
++
++    TRACE( "%s, %#lx, %s, %s, %s, %#lx, %p\n", debugstr_w(domain), options, debugstr_w(site),
++           debugstr_guid(guid), debugstr_w(forest), flags, context );
++
++    if (!context) return ERROR_INVALID_PARAMETER;
++    *context = NULL;
++    if (!domain || !domain[0]) return ERROR_INVALID_PARAMETER;
++    if ((options & ~DS_OPEN_VALID_OPTION_FLAGS) || (flags & ~DS_OPEN_VALID_FLAGS)) return ERROR_INVALID_FLAGS;
++    if (flags & DS_ONLY_LDAP_NEEDED) flags &= ~(DS_PDC_REQUIRED | DS_KDC_REQUIRED); /* documented as ignored */
++    if ((flags & DS_PDC_REQUIRED) && (flags & (DS_GC_SERVER_REQUIRED | DS_KDC_REQUIRED))) return ERROR_INVALID_FLAGS;
++    if ((flags & DS_KDC_REQUIRED) && (flags & DS_GC_SERVER_REQUIRED)) return ERROR_INVALID_FLAGS;
++
++    if (!(dcs = calloc( 1, sizeof(*dcs) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    dcs->options = options;
++    dcs->flags = flags;
++    if (site && site[0]) dcs->site = wcsdup( site );
++    if (forest && forest[0]) dcs->forest = wcsdup( forest );
++    dcs->domain = wcsdup( domain );
++    if (!dcs->domain || (site && site[0] && !dcs->site) || (forest && forest[0] && !dcs->forest))
++    {
++        DsGetDcCloseW( dcs );
++        return ERROR_NOT_ENOUGH_MEMORY;
++    }
++    if (guid) swprintf( dcs->guid, ARRAY_SIZE(dcs->guid), L"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++                        guid->Data1, guid->Data2, guid->Data3, guid->Data4[0], guid->Data4[1], guid->Data4[2],
++                        guid->Data4[3], guid->Data4[4], guid->Data4[5], guid->Data4[6], guid->Data4[7] );
++
++    /* This computer doesn't know its site, and there's only one primary controller for all sites. */
++    if (!dcs->site || (flags & DS_PDC_REQUIRED)) next_stage( dcs );
++    *context = dcs;
++    return ERROR_SUCCESS;
++}
++
++/************************************************************
++ *                DsGetDcOpenA  (NETAPI32.@)
++ */
++DWORD WINAPI DsGetDcOpenA( const char *domain, ULONG options, const char *site, GUID *guid,
++                           const char *forest, ULONG flags, HANDLE *context )
++{
++    const char *strings[] = { domain, site, forest };
++    DWORD i, len, ret = ERROR_SUCCESS;
++    WCHAR *stringsW[3] = {0};
++
++    for (i = 0; i < ARRAY_SIZE(strings); i++)
++    {
++        if (!strings[i]) continue;
++        len = MultiByteToWideChar( CP_ACP, 0, strings[i], -1, NULL, 0 );
++        if (!(stringsW[i] = malloc( len * sizeof(WCHAR) ))) ret = ERROR_NOT_ENOUGH_MEMORY;
++        else MultiByteToWideChar( CP_ACP, 0, strings[i], -1, stringsW[i], len );
++    }
++    if (!ret) ret = DsGetDcOpenW( stringsW[0], options, stringsW[1], guid, stringsW[2], flags, context );
++    for (i = 0; i < ARRAY_SIZE(strings); i++) free( stringsW[i] );
++    return ret;
++}
++
++/************************************************************
++ *                DsGetDcNextW  (NETAPI32.@)
++ */
++DWORD WINAPI DsGetDcNextW( HANDLE context, ULONG *address_count, SOCKET_ADDRESS **addresses, WCHAR **name )
++{
++    struct dc_enum *dcs = context;
++    struct server *server;
++    DWORD ret;
++
++    TRACE( "%p, %p, %p, %p\n", context, address_count, addresses, name );
++
++    if (!dcs || (address_count && !addresses)) return ERROR_INVALID_PARAMETER;
++    if (address_count)
++    {
++        *address_count = 0;
++        *addresses = NULL;
++    }
++    if (name) *name = NULL;
++
++    for (;;)
++    {
++        if (dcs->stage == STAGE_END) return ERROR_NO_MORE_ITEMS;
++        if (dcs->stage == STAGE_MARK)
++        {
++            next_stage( dcs );
++            return ERROR_FILEMARK_DETECTED;
++        }
++        if (!dcs->loaded)
++        {
++            /* The next call goes on with the next group. */
++            if ((ret = load_servers( dcs )))
++            {
++                next_stage( dcs );
++                return ret;
++            }
++            dcs->loaded = TRUE;
++        }
++        if (dcs->pos < dcs->count) break;
++        next_stage( dcs );
++    }
++
++    server = &dcs->servers[dcs->pos++];
++    TRACE( "%s, port %u\n", debugstr_w(server->name), server->port );
++    if (address_count && (ret = get_addresses( server, address_count, addresses ))) return ret;
++    if (name)
++    {
++        DWORD size = (wcslen( server->name ) + 1) * sizeof(WCHAR);
++
++        if (NetApiBufferAllocate( size, (void **)name ))
++        {
++            if (address_count)
++            {
++                LocalFree( *addresses );
++                *addresses = NULL;
++                *address_count = 0;
++            }
++            *name = NULL;
++            return ERROR_NOT_ENOUGH_MEMORY;
++        }
++        memcpy( *name, server->name, size );
++    }
++    return ERROR_SUCCESS;
++}
++
++/************************************************************
++ *                DsGetDcNextA  (NETAPI32.@)
++ */
++DWORD WINAPI DsGetDcNextA( HANDLE context, ULONG *address_count, SOCKET_ADDRESS **addresses, char **name )
++{
++    WCHAR *nameW = NULL;
++    DWORD ret, size;
++
++    if (name) *name = NULL;
++    if ((ret = DsGetDcNextW( context, address_count, addresses, name ? &nameW : NULL )) || !name) return ret;
++
++    size = WideCharToMultiByte( CP_ACP, 0, nameW, -1, NULL, 0, NULL, NULL );
++    if (!(ret = NetApiBufferAllocate( size, (void **)name ))) WideCharToMultiByte( CP_ACP, 0, nameW, -1, *name, size, NULL, NULL );
++    else if (address_count)
++    {
++        LocalFree( *addresses );
++        *addresses = NULL;
++        *address_count = 0;
++    }
++    NetApiBufferFree( nameW );
++    return ret;
++}
++
++/************************************************************
++ *                DsGetDcCloseW  (NETAPI32.@)
++ */
++void WINAPI DsGetDcCloseW( HANDLE context )
++{
++    struct dc_enum *dcs = context;
++    ULONG i;
++
++    TRACE( "%p\n", context );
++
++    if (!dcs) return;
++    for (i = 0; i < dcs->count; i++) free( dcs->servers[i].name );
++    free( dcs->servers );
++    free( dcs->domain );
++    free( dcs->site );
++    free( dcs->forest );
++    free( dcs );
++}
+diff --git a/dlls/netapi32/netapi32.c b/dlls/netapi32/netapi32.c
+index 5b9f7888..83555918 100644
+--- a/dlls/netapi32/netapi32.c
++++ b/dlls/netapi32/netapi32.c
+@@ -2245,30 +2245,6 @@ DWORD WINAPI DsGetSiteNameA(LPCSTR ComputerName, LPSTR *SiteName)
+     return ERROR_CALL_NOT_IMPLEMENTED;
+ }
+ 
+-DWORD WINAPI DsGetDcOpenA(LPCSTR domain, ULONG flags, LPCSTR site,
+-    GUID *domain_guid, LPCSTR forest, ULONG dc_flags, PHANDLE context)
+-{
+-    FIXME("(%s, %08lx, %s, %s, %s, %08lx, %p)\n", debugstr_a(domain),
+-        flags, debugstr_a(site), wine_dbgstr_guid(domain_guid),
+-        debugstr_a(forest), dc_flags, context);
+-
+-    *context = NULL;
+-
+-    return ERROR_CALL_NOT_IMPLEMENTED;
+-}
+-
+-DWORD WINAPI DsGetDcOpenW(LPCWSTR domain, ULONG flags, LPCWSTR site,
+-    GUID *domain_guid, LPCWSTR forest, ULONG dc_flags, PHANDLE context)
+-{
+-    FIXME("(%s, %08lx, %s, %s, %s, %08lx, %p)\n", debugstr_w(domain),
+-        flags, debugstr_w(site), wine_dbgstr_guid(domain_guid),
+-        debugstr_w(forest), dc_flags, context);
+-
+-    *context = NULL;
+-
+-    return ERROR_CALL_NOT_IMPLEMENTED;
+-}
+-
+ /************************************************************
+  *                NetLocalGroupAdd  (NETAPI32.@)
+  */
+diff --git a/dlls/netapi32/netapi32.spec b/dlls/netapi32/netapi32.spec
+index 14cf6a3a..52f5a5e3 100644
+--- a/dlls/netapi32/netapi32.spec
++++ b/dlls/netapi32/netapi32.spec
+@@ -5,10 +5,11 @@
+ @ stub DsDeregisterDnsHostRecords
+ @ stdcall DsEnumerateDomainTrustsA(str long ptr ptr)
+ @ stdcall DsEnumerateDomainTrustsW(wstr long ptr ptr)
+-@ stub DsGetDcClose
++@ stdcall DsGetDcCloseW(ptr)
+ @ stdcall DsGetDcNameA(str str ptr str long ptr)
+ @ stdcall DsGetDcNameW(wstr wstr ptr wstr long ptr)
+-@ stub DsGetDcNext
++@ stdcall DsGetDcNextA(ptr ptr ptr ptr)
++@ stdcall DsGetDcNextW(ptr ptr ptr ptr)
+ @ stdcall DsGetDcOpenA(str long str ptr str long ptr)
+ @ stdcall DsGetDcOpenW(wstr long wstr ptr wstr long ptr)
+ @ stub DsGetDcSiteCoverage
+diff --git a/dlls/netapi32/tests/ds.c b/dlls/netapi32/tests/ds.c
+index 5208cd72..db184cf5 100644
+--- a/dlls/netapi32/tests/ds.c
++++ b/dlls/netapi32/tests/ds.c
+@@ -24,7 +24,10 @@
+ #include <windef.h>
+ #include <winbase.h>
+ #include <winerror.h>
++#include <winsock2.h>
++#include <lm.h>
+ #include <dsrole.h>
++#include <dsgetdc.h>
+ 
+ static void test_params(void)
+ {
+@@ -70,9 +73,85 @@ static void test_get(void)
+     DsRoleFreeMemory(dosi);
+ }
+ 
++static void test_DsGetDcOpen(void)
++{
++    static const GUID guid = {0x12345678, 0x1234, 0x5678, {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0}};
++    static const struct
++    {
++        ULONG options, flags;
++        DWORD ret;
++    }
++    tests[] =
++    {
++        { 0, 0, ERROR_SUCCESS },
++        { DS_NOTIFY_AFTER_SITE_RECORDS, 0, ERROR_SUCCESS },
++        { DS_ONLY_DO_SITE_NAME, DS_FORCE_REDISCOVERY, ERROR_SUCCESS },
++        { 0, DS_GC_SERVER_REQUIRED, ERROR_SUCCESS },
++        { 0, DS_PDC_REQUIRED, ERROR_SUCCESS },
++        { 0, DS_KDC_REQUIRED, ERROR_SUCCESS },
++        { 0, DS_ONLY_LDAP_NEEDED | DS_GC_SERVER_REQUIRED, ERROR_SUCCESS },
++        { 0, DS_ONLY_LDAP_NEEDED | DS_PDC_REQUIRED, ERROR_SUCCESS },
++        { 0, DS_GC_SERVER_REQUIRED | DS_PDC_REQUIRED, ERROR_INVALID_FLAGS },
++        { 0, DS_GC_SERVER_REQUIRED | DS_KDC_REQUIRED, ERROR_INVALID_FLAGS },
++        { 0, DS_PDC_REQUIRED | DS_KDC_REQUIRED, ERROR_INVALID_FLAGS },
++        { 4, 0, ERROR_INVALID_FLAGS },
++        { 0, DS_RETURN_FLAT_NAME, ERROR_INVALID_FLAGS },
++    };
++    unsigned int i, calls, marks;
++    SOCKET_ADDRESS *addresses;
++    char *name_a;
++    WCHAR *name;
++    HANDLE dcs;
++    ULONG count;
++    DWORD ret;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context("%u", i);
++        dcs = NULL;
++        ret = DsGetDcOpenW(L"domain.invalid", tests[i].options, NULL, (GUID *)&guid, L"forest.invalid", tests[i].flags, &dcs);
++        ok(ret == tests[i].ret, "got %lu\n", ret);
++        if (!ret)
++        {
++            ok(!!dcs, "got no handle\n");
++            DsGetDcCloseW(dcs);
++        }
++        winetest_pop_context();
++    }
++
++    dcs = NULL;
++    ret = DsGetDcOpenW(NULL, 0, NULL, NULL, NULL, 0, &dcs);
++    ok(ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret);
++
++    /* There is no such domain. That's an error for each group of names, but not the end. */
++    for (i = 0; i < 4; i++)
++    {
++        winetest_push_context("%u", i);
++        if (i & 1) ret = DsGetDcOpenA("domain.invalid", i & 2 ? DS_NOTIFY_AFTER_SITE_RECORDS : 0, "site", NULL, NULL, 0, &dcs);
++        else ret = DsGetDcOpenW(L"domain.invalid", i & 2 ? DS_NOTIFY_AFTER_SITE_RECORDS : 0, L"site", NULL, NULL, 0, &dcs);
++        ok(!ret, "got %lu\n", ret);
++        for (calls = marks = 0; calls < 10; calls++)
++        {
++            count = 0xdeadbeef;
++            addresses = (void *)0xdeadbeef;
++            name = (void *)0xdeadbeef;
++            name_a = (void *)0xdeadbeef;
++            if (i & 1) ret = DsGetDcNextA(dcs, &count, &addresses, &name_a);
++            else ret = DsGetDcNextW(dcs, &count, &addresses, &name);
++            ok(ret, "found a controller\n");
++            if (ret == ERROR_FILEMARK_DETECTED) marks++;
++            if (ret == ERROR_NO_MORE_ITEMS) break;
++        }
++        ok(ret == ERROR_NO_MORE_ITEMS, "got %lu\n", ret);
++        ok(marks == !!(i & 2), "got %u marks\n", marks);
++        DsGetDcCloseW(dcs);
++        winetest_pop_context();
++    }
++}
+ 
+ START_TEST(ds)
+ {
++    test_DsGetDcOpen();
+     test_params();
+     test_get();
+ }
+diff --git a/include/dsgetdc.h b/include/dsgetdc.h
+index 85691221..0b50915e 100644
+--- a/include/dsgetdc.h
++++ b/include/dsgetdc.h
+@@ -69,6 +69,19 @@ extern "C" {
+     DS_RETURN_FLAT_NAME  | \
+     DS_RETURN_DNS_NAME )
+ 
++#define DS_ONLY_DO_SITE_NAME            0x01
++#define DS_NOTIFY_AFTER_SITE_RECORDS    0x02
++
++#define DS_OPEN_VALID_OPTION_FLAGS (DS_ONLY_DO_SITE_NAME | DS_NOTIFY_AFTER_SITE_RECORDS)
++
++#define DS_OPEN_VALID_FLAGS ( \
++    DS_FORCE_REDISCOVERY | \
++    DS_ONLY_LDAP_NEEDED | \
++    DS_KDC_REQUIRED | \
++    DS_PDC_REQUIRED | \
++    DS_GC_SERVER_REQUIRED | \
++    DS_WRITABLE_REQUIRED )
++
+ typedef struct _DOMAIN_CONTROLLER_INFOA {
+     LPSTR DomainControllerName;
+     LPSTR DomainControllerAddress;
+@@ -125,6 +138,17 @@ DWORD WINAPI DsGetSiteNameA(LPCSTR ComputerName, LPSTR *SiteName);
+ DWORD WINAPI DsGetSiteNameW(LPCWSTR ComputerName, LPWSTR *SiteName);
+ #define     DsGetSiteName WINELIB_NAME_AW(DsGetSiteName)
+ 
++#ifdef _WINSOCK2API_
++DWORD WINAPI DsGetDcOpenA(LPCSTR,ULONG,LPCSTR,GUID*,LPCSTR,ULONG,PHANDLE);
++DWORD WINAPI DsGetDcOpenW(LPCWSTR,ULONG,LPCWSTR,GUID*,LPCWSTR,ULONG,PHANDLE);
++#define     DsGetDcOpen WINELIB_NAME_AW(DsGetDcOpen)
++DWORD WINAPI DsGetDcNextA(HANDLE,PULONG,LPSOCKET_ADDRESS*,LPSTR*);
++DWORD WINAPI DsGetDcNextW(HANDLE,PULONG,LPSOCKET_ADDRESS*,LPWSTR*);
++#define     DsGetDcNext WINELIB_NAME_AW(DsGetDcNext)
++VOID  WINAPI DsGetDcCloseW(HANDLE);
++#define     DsGetDcClose DsGetDcCloseW
++#endif
++
+ DWORD WINAPI DsEnumerateDomainTrustsA(LPSTR, ULONG, PDS_DOMAIN_TRUSTSA*, PULONG);
+ DWORD WINAPI DsEnumerateDomainTrustsW(LPWSTR, ULONG, PDS_DOMAIN_TRUSTSW*, PULONG);
+ #define      DsEnumerateDomainTrusts WINELIB_NAME_AW(DsEnumerateDomainTrusts)
+-- 
+2.43.0
+

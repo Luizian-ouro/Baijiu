@@ -1,0 +1,847 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 08:04:00 +0000
+Subject: [PATCH] netapi32: Implement NetUserSetInfo and NetUserModalsSet.
+
+NetUserSetInfo() changes the accounts that NetUserAdd() keeps for a process, and NetUserGetInfo()
+now shows what was set. Accounts of the host can't be changed. The policies for passwords and the
+lockout are kept in the registry; only the minimum length of passwords has an effect.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/netapi32/netapi32.c     | 360 +++++++++++++++++++++++++++++++----
+ dlls/netapi32/netapi32.spec  |   4 +-
+ dlls/netapi32/tests/access.c | 187 ++++++++++++++++++
+ include/lmaccess.h           |  75 ++++++++
+ 4 files changed, 587 insertions(+), 39 deletions(-)
+
+diff --git a/dlls/netapi32/netapi32.c b/dlls/netapi32/netapi32.c
+index 83555918..29993781 100644
+--- a/dlls/netapi32/netapi32.c
++++ b/dlls/netapi32/netapi32.c
+@@ -1098,10 +1098,12 @@ struct sam_user
+     struct list entry;
+     WCHAR user_name[LM20_UNLEN+1];
+     WCHAR user_password[PWLEN + 1];
+-    DWORD sec_since_passwd_change;
++    ULONGLONG passwd_change; /* tick count */
+     DWORD user_priv;
+     LPWSTR home_dir;
+     LPWSTR user_comment;
++    LPWSTR usr_comment;
++    LPWSTR full_name;
+     DWORD user_flags;
+     LPWSTR user_logon_script_path;
+ };
+@@ -1151,6 +1153,79 @@ static struct sam_user* NETAPI_FindUser(LPCWSTR UserName)
+     return NULL;
+ }
+ 
++static BOOL set_user_string( WCHAR **string, const WCHAR *value )
++{
++    size_t size;
++    WCHAR *new;
++
++    if (!value) return TRUE; /* stays as it is */
++    size = (wcslen( value ) + 1) * sizeof(WCHAR);
++    if (!(new = HeapAlloc( GetProcessHeap(), 0, size ))) return FALSE;
++    memcpy( new, value, size );
++    HeapFree( GetProcessHeap(), 0, *string );
++    *string = new;
++    return TRUE;
++}
++
++static const WCHAR *get_user_string( const WCHAR *string )
++{
++    return string ? string : L"";
++}
++
++static void free_user( struct sam_user *user )
++{
++    HeapFree( GetProcessHeap(), 0, user->home_dir );
++    HeapFree( GetProcessHeap(), 0, user->user_comment );
++    HeapFree( GetProcessHeap(), 0, user->usr_comment );
++    HeapFree( GetProcessHeap(), 0, user->full_name );
++    HeapFree( GetProcessHeap(), 0, user->user_logon_script_path );
++    HeapFree( GetProcessHeap(), 0, user );
++}
++
++/* the type of an account stays the same */
++static DWORD get_user_flags( DWORD flags, DWORD old_flags )
++{
++    DWORD type = old_flags & UF_ACCOUNT_TYPE_MASK;
++
++    return (flags & ~UF_ACCOUNT_TYPE_MASK) | (type ? type : UF_NORMAL_ACCOUNT);
++}
++
++/* The policies for the passwords and the lockout of accounts. Only the minimum length of passwords matters to Wine. */
++static const WCHAR modals_key[] = L"Software\\Wine\\Account Policy";
++
++static const struct
++{
++    const WCHAR *name;
++    DWORD        value; /* as long as nothing else has been set */
++}
++modals[] =
++{
++    [MODALS_MIN_PASSWD_LEN_PARMNUM]             = { L"MinimumPasswordLength", 0 },
++    [MODALS_MAX_PASSWD_AGE_PARMNUM]             = { L"MaximumPasswordAge", 42 * ONE_DAY },
++    [MODALS_MIN_PASSWD_AGE_PARMNUM]             = { L"MinimumPasswordAge", 0 },
++    [MODALS_FORCE_LOGOFF_PARMNUM]               = { L"ForceLogoff", TIMEQ_FOREVER },
++    [MODALS_PASSWD_HIST_LEN_PARMNUM]            = { L"PasswordHistoryLength", 0 },
++    [MODALS_LOCKOUT_DURATION_PARMNUM]           = { L"LockoutDuration", 30 * 60 },
++    [MODALS_LOCKOUT_OBSERVATION_WINDOW_PARMNUM] = { L"LockoutObservationWindow", 30 * 60 },
++    [MODALS_LOCKOUT_THRESHOLD_PARMNUM]          = { L"LockoutThreshold", 0 },
++};
++
++static DWORD get_modal( DWORD id )
++{
++    DWORD value, size = sizeof(value);
++
++    if (RegGetValueW( HKEY_LOCAL_MACHINE, modals_key, modals[id].name, RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &value, &size ))
++        return modals[id].value;
++    return value;
++}
++
++static BOOL is_valid_password_length( const WCHAR *password )
++{
++    size_t len = wcslen( password );
++
++    return len >= get_modal( MODALS_MIN_PASSWD_LEN_PARMNUM ) && len <= PWLEN;
++}
++
+ static BOOL NETAPI_IsCurrentUser(LPCWSTR username)
+ {
+     LPWSTR curr_user = NULL;
+@@ -1206,7 +1281,7 @@ NET_API_STATUS WINAPI NetUserAdd(LPCWSTR servername,
+     case 1:
+     {
+         PUSER_INFO_1 ui = (PUSER_INFO_1) bufptr;
+-        su = HeapAlloc(GetProcessHeap(), 0, sizeof(struct sam_user));
++        su = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(struct sam_user));
+         if(!su)
+         {
+             status = NERR_InternalError;
+@@ -1222,7 +1297,7 @@ NET_API_STATUS WINAPI NetUserAdd(LPCWSTR servername,
+         /*FIXME: do other checks for a valid username */
+         lstrcpyW(su->user_name, ui->usri1_name);
+ 
+-        if(lstrlenW(ui->usri1_password) > PWLEN)
++        if(!is_valid_password_length(ui->usri1_password))
+         {
+             /* Always return PasswordTooShort on invalid passwords. */
+             status = NERR_PasswordTooShort;
+@@ -1230,14 +1305,18 @@ NET_API_STATUS WINAPI NetUserAdd(LPCWSTR servername,
+         }
+         lstrcpyW(su->user_password, ui->usri1_password);
+ 
+-        su->sec_since_passwd_change = ui->usri1_password_age;
++        su->passwd_change = GetTickCount64();
+         su->user_priv = ui->usri1_priv;
+-        su->user_flags = ui->usri1_flags;
+-
+-        /*FIXME: set the other LPWSTRs to NULL for now */
+-        su->home_dir = NULL;
+-        su->user_comment = NULL;
+-        su->user_logon_script_path = NULL;
++        su->user_flags = get_user_flags(ui->usri1_flags, ui->usri1_flags);
++        if (!set_user_string(&su->home_dir, ui->usri1_home_dir) ||
++            !set_user_string(&su->user_comment, ui->usri1_comment) ||
++            !set_user_string(&su->user_logon_script_path, ui->usri1_script_path) ||
++            (level > 1 && (!set_user_string(&su->full_name, ((USER_INFO_2 *)ui)->usri2_full_name) ||
++                           !set_user_string(&su->usr_comment, ((USER_INFO_2 *)ui)->usri2_usr_comment))))
++        {
++            free_user(su);
++            return ERROR_NOT_ENOUGH_MEMORY;
++        }
+ 
+         list_add_head(&user_list, &su->entry);
+         return NERR_Success;
+@@ -1270,11 +1349,7 @@ NET_API_STATUS WINAPI NetUserDel(LPCWSTR servername, LPCWSTR username)
+         return NERR_UserNotFound;
+ 
+     list_remove(&user->entry);
+-
+-    HeapFree(GetProcessHeap(), 0, user->home_dir);
+-    HeapFree(GetProcessHeap(), 0, user->user_comment);
+-    HeapFree(GetProcessHeap(), 0, user->user_logon_script_path);
+-    HeapFree(GetProcessHeap(), 0, user);
++    free_user(user);
+ 
+     return NERR_Success;
+ }
+@@ -1286,6 +1361,7 @@ NET_API_STATUS WINAPI
+ NetUserGetInfo(LPCWSTR servername, LPCWSTR username, DWORD level,
+                LPBYTE* bufptr)
+ {
++    struct sam_user *user;
+     NET_API_STATUS status;
+     TRACE("(%s, %s, %ld, %p)\n", debugstr_w(servername), debugstr_w(username),
+           level, bufptr);
+@@ -1300,7 +1376,7 @@ NetUserGetInfo(LPCWSTR servername, LPCWSTR username, DWORD level,
+         return NERR_InvalidComputer;
+     }
+ 
+-    if(!NETAPI_FindUser(username) && !NETAPI_IsCurrentUser(username))
++    if(!(user = NETAPI_FindUser(username)) && !NETAPI_IsCurrentUser(username))
+     {
+         TRACE("User %s is unknown.\n", debugstr_w(username));
+         return NERR_UserNotFound;
+@@ -1334,9 +1410,9 @@ NetUserGetInfo(LPCWSTR servername, LPCWSTR username, DWORD level,
+         /* sizes of the field buffers in WCHARS */
+         int name_sz, comment_sz, usr_comment_sz, full_name_sz;
+ 
+-        comment_sz = 1;
+-        usr_comment_sz = 1;
+-        full_name_sz = 1;
++        comment_sz = user ? lstrlenW(get_user_string(user->user_comment)) + 1 : 1;
++        usr_comment_sz = user ? lstrlenW(get_user_string(user->usr_comment)) + 1 : 1;
++        full_name_sz = user ? lstrlenW(get_user_string(user->full_name)) + 1 : 1;
+ 
+         /* get data */
+         status = NetUserGetInfo(servername, username, 0, (LPBYTE *) &ui0);
+@@ -1364,9 +1440,9 @@ NetUserGetInfo(LPCWSTR servername, LPCWSTR username, DWORD level,
+         /* set data */
+         lstrcpyW(ui->usri10_name, ui0->usri0_name);
+         NetApiBufferFree(ui0);
+-        ui->usri10_comment[0] = 0;
+-        ui->usri10_usr_comment[0] = 0;
+-        ui->usri10_full_name[0] = 0;
++        lstrcpyW(ui->usri10_comment, user ? get_user_string(user->user_comment) : L"");
++        lstrcpyW(ui->usri10_usr_comment, user ? get_user_string(user->usr_comment) : L"");
++        lstrcpyW(ui->usri10_full_name, user ? get_user_string(user->full_name) : L"");
+         break;
+     }
+ 
+@@ -1378,8 +1454,8 @@ NetUserGetInfo(LPCWSTR servername, LPCWSTR username, DWORD level,
+         int name_sz, password_sz, home_dir_sz, comment_sz, script_path_sz;
+ 
+         password_sz = 1; /* not filled out for security reasons for NetUserGetInfo*/
+-        comment_sz = 1;
+-        script_path_sz = 1;
++        comment_sz = user ? lstrlenW(get_user_string(user->user_comment)) + 1 : 1;
++        script_path_sz = user ? lstrlenW(get_user_string(user->user_logon_script_path)) + 1 : 1;
+ 
+        /* get data */
+         status = NetUserGetInfo(servername, username, 0, (LPBYTE *) &ui0);
+@@ -1389,7 +1465,7 @@ NetUserGetInfo(LPCWSTR servername, LPCWSTR username, DWORD level,
+             return status;
+         }
+         name_sz = lstrlenW(ui0->usri0_name) + 1;
+-        home_dir_sz = GetEnvironmentVariableW(L"HOME", NULL,0);
++        home_dir_sz = user ? lstrlenW(get_user_string(user->home_dir)) + 1 : GetEnvironmentVariableW(L"HOME", NULL,0);
+         /* set up buffer */
+         NetApiBufferAllocate(sizeof(USER_INFO_1) +
+                              (name_sz + password_sz + home_dir_sz +
+@@ -1406,12 +1482,13 @@ NetUserGetInfo(LPCWSTR servername, LPCWSTR username, DWORD level,
+         lstrcpyW(ui->usri1_name, ui0->usri0_name);
+         NetApiBufferFree(ui0);
+         ui->usri1_password[0] = 0;
+-        ui->usri1_password_age = 0;
+-        ui->usri1_priv = 0;
+-        GetEnvironmentVariableW(L"HOME", ui->usri1_home_dir,home_dir_sz);
+-        ui->usri1_comment[0] = 0;
+-        ui->usri1_flags = 0;
+-        ui->usri1_script_path[0] = 0;
++        ui->usri1_password_age = user ? (GetTickCount64() - user->passwd_change) / 1000 : 0;
++        ui->usri1_priv = user ? user->user_priv : 0;
++        if (user) lstrcpyW(ui->usri1_home_dir, get_user_string(user->home_dir));
++        else GetEnvironmentVariableW(L"HOME", ui->usri1_home_dir,home_dir_sz);
++        lstrcpyW(ui->usri1_comment, user ? get_user_string(user->user_comment) : L"");
++        ui->usri1_flags = user ? user->user_flags : 0;
++        lstrcpyW(ui->usri1_script_path, user ? get_user_string(user->user_logon_script_path) : L"");
+         break;
+       }
+     case 2:
+@@ -1451,6 +1528,118 @@ NetUserGetInfo(LPCWSTR servername, LPCWSTR username, DWORD level,
+     return NERR_Success;
+ }
+ 
++/************************************************************
++ *                NetUserSetInfo  (NETAPI32.@)
++ */
++NET_API_STATUS WINAPI NetUserSetInfo( const WCHAR *servername, const WCHAR *username, DWORD level, BYTE *buffer, DWORD *parm_err )
++{
++    const WCHAR *name = NULL, *password = NULL, *home_dir = NULL, *comment = NULL, *script_path = NULL;
++    const WCHAR *full_name = NULL, *usr_comment = NULL;
++    const DWORD *priv = NULL, *flags = NULL;
++    DWORD dummy, invalid = 0;
++    NET_API_STATUS status;
++    struct sam_user *user;
++
++    TRACE( "(%s, %s, %lu, %p, %p)\n", debugstr_w(servername), debugstr_w(username), level, buffer, parm_err );
++
++    if (!parm_err) parm_err = &dummy;
++    if ((status = NETAPI_ValidateServername( servername ))) return status;
++    if (!NETAPI_IsLocalComputer( servername ))
++    {
++        FIXME( "only implemented for the local computer, not for %s\n", debugstr_w(servername) );
++        return NERR_InvalidComputer;
++    }
++    if (!username || !buffer) return ERROR_INVALID_PARAMETER;
++
++    switch (level)
++    {
++    case 0:
++        name = ((USER_INFO_0 *)buffer)->usri0_name;
++        if (!name) invalid = USER_NAME_PARMNUM;
++        break;
++    case 2:
++    case 3:
++    case 4:
++        /* they begin with the same members */
++        FIXME( "ignoring some members of level %lu\n", level );
++        full_name = ((USER_INFO_2 *)buffer)->usri2_full_name;
++        usr_comment = ((USER_INFO_2 *)buffer)->usri2_usr_comment;
++        /* fall through */
++    case 1:
++        password = ((USER_INFO_1 *)buffer)->usri1_password;
++        priv = &((USER_INFO_1 *)buffer)->usri1_priv;
++        home_dir = ((USER_INFO_1 *)buffer)->usri1_home_dir;
++        comment = ((USER_INFO_1 *)buffer)->usri1_comment;
++        flags = &((USER_INFO_1 *)buffer)->usri1_flags;
++        script_path = ((USER_INFO_1 *)buffer)->usri1_script_path;
++        break;
++    case 1003:
++        password = ((USER_INFO_1003 *)buffer)->usri1003_password;
++        if (!password) invalid = USER_PASSWORD_PARMNUM;
++        break;
++    case 1005: priv = &((USER_INFO_1005 *)buffer)->usri1005_priv; break;
++    case 1006: home_dir = ((USER_INFO_1006 *)buffer)->usri1006_home_dir; break;
++    case 1007: comment = ((USER_INFO_1007 *)buffer)->usri1007_comment; break;
++    case 1008: flags = &((USER_INFO_1008 *)buffer)->usri1008_flags; break;
++    case 1009: script_path = ((USER_INFO_1009 *)buffer)->usri1009_script_path; break;
++    case 1011: full_name = ((USER_INFO_1011 *)buffer)->usri1011_full_name; break;
++    case 1012: usr_comment = ((USER_INFO_1012 *)buffer)->usri1012_usr_comment; break;
++    case 21:
++    case 22:
++    case 1010:
++    case 1013:
++    case 1014:
++    case 1017:
++    case 1018:
++    case 1020:
++    case 1023:
++    case 1024:
++    case 1025:
++    case 1051:
++    case 1052:
++    case 1053:
++        FIXME( "level %lu is not implemented\n", level );
++        return ERROR_NOT_SUPPORTED;
++    default:
++        return ERROR_INVALID_LEVEL;
++    }
++
++    if (!(user = NETAPI_FindUser( username )))
++    {
++        if (!NETAPI_IsCurrentUser( username )) return NERR_UserNotFound;
++        FIXME( "the current user is an account of the host\n" );
++        return ERROR_ACCESS_DENIED;
++    }
++
++    if (!invalid && priv && *priv != user->user_priv) invalid = USER_PRIV_PARMNUM;
++    if (invalid)
++    {
++        *parm_err = invalid;
++        return ERROR_INVALID_PARAMETER;
++    }
++    if (password && !is_valid_password_length( password )) return NERR_PasswordTooShort;
++    if (name)
++    {
++        struct sam_user *other = NETAPI_FindUser( name );
++
++        if (!name[0] || wcslen( name ) > LM20_UNLEN) return NERR_BadUsername;
++        if ((other && other != user) || NETAPI_IsCurrentUser( name )) return NERR_UserExists;
++        wcscpy( user->user_name, name );
++    }
++
++    if (!set_user_string( &user->home_dir, home_dir ) || !set_user_string( &user->user_comment, comment ) ||
++        !set_user_string( &user->user_logon_script_path, script_path ) || !set_user_string( &user->full_name, full_name ) ||
++        !set_user_string( &user->usr_comment, usr_comment ))
++        return ERROR_NOT_ENOUGH_MEMORY;
++    if (flags) user->user_flags = get_user_flags( *flags, user->user_flags );
++    if (password)
++    {
++        wcscpy( user->user_password, password );
++        user->passwd_change = GetTickCount64();
++    }
++    return NERR_Success;
++}
++
+ /************************************************************
+  *                NetUserGetLocalGroups  (NETAPI32.@)
+  */
+@@ -1934,10 +2123,21 @@ NET_API_STATUS WINAPI NetUserModalsGet(
+     switch (level)
+     {
+         case 0:
++        {
+             /* return global passwords parameters */
+-            FIXME("level 0 not implemented!\n");
+-            *pbuffer = NULL;
+-            return NERR_InternalError;
++            USER_MODALS_INFO_0 *info;
++            NET_API_STATUS status;
++
++            if ((status = NetApiBufferAllocate(sizeof(*info), (void **)pbuffer)))
++                return status;
++            info = (USER_MODALS_INFO_0 *)*pbuffer;
++            info->usrmod0_min_passwd_len = get_modal(MODALS_MIN_PASSWD_LEN_PARMNUM);
++            info->usrmod0_max_passwd_age = get_modal(MODALS_MAX_PASSWD_AGE_PARMNUM);
++            info->usrmod0_min_passwd_age = get_modal(MODALS_MIN_PASSWD_AGE_PARMNUM);
++            info->usrmod0_force_logoff = get_modal(MODALS_FORCE_LOGOFF_PARMNUM);
++            info->usrmod0_password_hist_len = get_modal(MODALS_PASSWD_HIST_LEN_PARMNUM);
++            break;
++        }
+         case 1:
+             /* return logon server and domain controller info */
+             FIXME("level 1 not implemented!\n");
+@@ -2010,10 +2210,19 @@ NET_API_STATUS WINAPI NetUserModalsGet(
+             break;
+         }
+         case 3:
++        {
+             /* return lockout information */
+-            FIXME("level 3 not implemented!\n");
+-            *pbuffer = NULL;
+-            return NERR_InternalError;
++            USER_MODALS_INFO_3 *info;
++            NET_API_STATUS status;
++
++            if ((status = NetApiBufferAllocate(sizeof(*info), (void **)pbuffer)))
++                return status;
++            info = (USER_MODALS_INFO_3 *)*pbuffer;
++            info->usrmod3_lockout_duration = get_modal(MODALS_LOCKOUT_DURATION_PARMNUM);
++            info->usrmod3_lockout_observation_window = get_modal(MODALS_LOCKOUT_OBSERVATION_WINDOW_PARMNUM);
++            info->usrmod3_lockout_threshold = get_modal(MODALS_LOCKOUT_THRESHOLD_PARMNUM);
++            break;
++        }
+         default:
+             TRACE("Invalid level %ld is specified\n", level);
+             *pbuffer = NULL;
+@@ -2023,6 +2232,80 @@ NET_API_STATUS WINAPI NetUserModalsGet(
+     return NERR_Success;
+ }
+ 
++/************************************************************
++ *                NetUserModalsSet  (NETAPI32.@)
++ */
++NET_API_STATUS WINAPI NetUserModalsSet( const WCHAR *servername, DWORD level, BYTE *buffer, DWORD *parm_err )
++{
++    DWORD values[ARRAY_SIZE(modals)], i, first, count = 1, dummy, invalid = 0;
++    NET_API_STATUS status;
++    HKEY key;
++
++    TRACE( "(%s, %lu, %p, %p)\n", debugstr_w(servername), level, buffer, parm_err );
++
++    if (!parm_err) parm_err = &dummy;
++    if ((status = NETAPI_ValidateServername( servername ))) return status;
++    if (!NETAPI_IsLocalComputer( servername ))
++    {
++        FIXME( "only implemented for the local computer, not for %s\n", debugstr_w(servername) );
++        return NERR_InvalidComputer;
++    }
++
++    switch (level)
++    {
++    case 0:
++        first = MODALS_MIN_PASSWD_LEN_PARMNUM;
++        count = sizeof(USER_MODALS_INFO_0) / sizeof(DWORD);
++        break;
++    case 3:
++        first = MODALS_LOCKOUT_DURATION_PARMNUM;
++        count = sizeof(USER_MODALS_INFO_3) / sizeof(DWORD);
++        break;
++    case 1001:
++    case 1002:
++    case 1003:
++    case 1004:
++    case 1005:
++        first = level - 1000;
++        break;
++    case 1:
++    case 2:
++    case 1006:
++    case 1007:
++        FIXME( "level %lu is not implemented\n", level );
++        return ERROR_NOT_SUPPORTED;
++    default:
++        return ERROR_INVALID_LEVEL;
++    }
++    if (!buffer) return ERROR_INVALID_PARAMETER;
++
++    /* all of them have to fit together */
++    for (i = 0; i < ARRAY_SIZE(modals); i++) if (modals[i].name) values[i] = get_modal( i );
++    memcpy( &values[first], buffer, count * sizeof(DWORD) );
++
++    if (values[MODALS_MIN_PASSWD_LEN_PARMNUM] > LM20_PWLEN) invalid = MODALS_MIN_PASSWD_LEN_PARMNUM;
++    else if (values[MODALS_MAX_PASSWD_AGE_PARMNUM] < ONE_DAY) invalid = MODALS_MAX_PASSWD_AGE_PARMNUM;
++    else if (values[MODALS_MIN_PASSWD_AGE_PARMNUM] > values[MODALS_MAX_PASSWD_AGE_PARMNUM])
++        invalid = level == 1002 ? MODALS_MAX_PASSWD_AGE_PARMNUM : MODALS_MIN_PASSWD_AGE_PARMNUM;
++    /* the editor for policies allows more than DEF_MAX_PWHIST */
++    else if (values[MODALS_PASSWD_HIST_LEN_PARMNUM] > 24) invalid = MODALS_PASSWD_HIST_LEN_PARMNUM;
++    else if (values[MODALS_LOCKOUT_DURATION_PARMNUM] < values[MODALS_LOCKOUT_OBSERVATION_WINDOW_PARMNUM])
++        invalid = MODALS_LOCKOUT_DURATION_PARMNUM;
++    if (invalid)
++    {
++        WARN( "invalid value %lu for %s\n", values[invalid], debugstr_w(modals[invalid].name) );
++        *parm_err = invalid;
++        return ERROR_INVALID_PARAMETER;
++    }
++
++    if ((status = RegCreateKeyExW( HKEY_LOCAL_MACHINE, modals_key, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key, NULL )))
++        return status;
++    for (i = first; i < first + count && !status; i++)
++        status = RegSetValueExW( key, modals[i].name, 0, REG_DWORD, (BYTE *)&values[i], sizeof(DWORD) );
++    RegCloseKey( key );
++    return status;
++}
++
+ /******************************************************************************
+  *                NetUserChangePassword  (NETAPI32.@)
+  * PARAMS
+@@ -2060,8 +2343,11 @@ NET_API_STATUS WINAPI NetUserChangePassword(LPCWSTR domainname, LPCWSTR username
+ 
+     if(lstrlenW(newpassword) > PWLEN)
+         return ERROR_PASSWORD_RESTRICTION;
++    if(!is_valid_password_length(newpassword))
++        return NERR_PasswordTooShort;
+ 
+     lstrcpyW(user->user_password, newpassword);
++    user->passwd_change = GetTickCount64();
+ 
+     return NERR_Success;
+ }
+diff --git a/dlls/netapi32/netapi32.spec b/dlls/netapi32/netapi32.spec
+index 52f5a5e3..8dbe1740 100644
+--- a/dlls/netapi32/netapi32.spec
++++ b/dlls/netapi32/netapi32.spec
+@@ -216,9 +216,9 @@
+ @ stdcall NetUserGetInfo(wstr wstr long ptr)
+ @ stdcall NetUserGetLocalGroups(wstr wstr long long ptr long ptr ptr)
+ @ stdcall NetUserModalsGet(wstr long ptr)
+-@ stub NetUserModalsSet
++@ stdcall NetUserModalsSet(wstr long ptr ptr)
+ @ stub NetUserSetGroups
+-@ stub NetUserSetInfo
++@ stdcall NetUserSetInfo(wstr wstr long ptr ptr)
+ @ stdcall NetValidatePasswordPolicy(wstr ptr long ptr ptr)
+ @ stdcall NetValidatePasswordPolicyFree(ptr)
+ @ stdcall NetWkstaGetInfo(wstr long ptr)
+diff --git a/dlls/netapi32/tests/access.c b/dlls/netapi32/tests/access.c
+index 5fdcb157..4a443807 100644
+--- a/dlls/netapi32/tests/access.c
++++ b/dlls/netapi32/tests/access.c
+@@ -188,6 +188,190 @@ static void run_usermodalsget_tests(void)
+         NetApiBufferFree(umi2);
+ }
+ 
++static void check_user_(int line, const WCHAR *name, const WCHAR *home, const WCHAR *comment, DWORD flags,
++                        const WCHAR *script, const WCHAR *full_name, const WCHAR *usr_comment)
++{
++    USER_INFO_10 *info10;
++    USER_INFO_1 *info1;
++    NET_API_STATUS ret;
++
++    ret = NetUserGetInfo(NULL, name, 1, (BYTE **)&info1);
++    ok_(__FILE__, line)(!ret, "got %lu\n", ret);
++    if (ret) return;
++    ok_(__FILE__, line)(!wcscmp(info1->usri1_name, name), "got name %s\n", debugstr_w(info1->usri1_name));
++    ok_(__FILE__, line)(info1->usri1_priv == USER_PRIV_USER, "got priv %lu\n", info1->usri1_priv);
++    ok_(__FILE__, line)(!wcscmp(info1->usri1_home_dir, home), "got home %s\n", debugstr_w(info1->usri1_home_dir));
++    ok_(__FILE__, line)(!wcscmp(info1->usri1_comment, comment), "got comment %s\n", debugstr_w(info1->usri1_comment));
++    ok_(__FILE__, line)(info1->usri1_flags == flags, "got flags %#lx\n", info1->usri1_flags);
++    ok_(__FILE__, line)(!wcscmp(info1->usri1_script_path, script), "got script %s\n", debugstr_w(info1->usri1_script_path));
++    ok_(__FILE__, line)(info1->usri1_password_age < 60, "got age %lu\n", info1->usri1_password_age);
++    NetApiBufferFree(info1);
++
++    ret = NetUserGetInfo(NULL, name, 10, (BYTE **)&info10);
++    ok_(__FILE__, line)(!ret, "got %lu\n", ret);
++    ok_(__FILE__, line)(!wcscmp(info10->usri10_comment, comment), "got comment %s\n", debugstr_w(info10->usri10_comment));
++    ok_(__FILE__, line)(!wcscmp(info10->usri10_full_name, full_name), "got name %s\n", debugstr_w(info10->usri10_full_name));
++    ok_(__FILE__, line)(!wcscmp(info10->usri10_usr_comment, usr_comment), "got comment %s\n", debugstr_w(info10->usri10_usr_comment));
++    NetApiBufferFree(info10);
++}
++#define check_user(a,b,c,d,e,f,g) check_user_(__LINE__,a,b,c,d,e,f,g)
++
++static void test_NetUserSetInfo(const WCHAR *user)
++{
++    const DWORD flags = UF_SCRIPT | UF_NORMAL_ACCOUNT;
++    WCHAR other[] = L"testuser2", *string;
++    USER_INFO_1 info1 = {0};
++    DWORD err, value;
++    NET_API_STATUS ret;
++
++    check_user(user, L"", L"", flags, L"", L"", L"");
++
++    string = (WCHAR *)L"a comment";
++    ret = NetUserSetInfo(NULL, user, 1007, (BYTE *)&string, NULL);
++    ok(!ret, "got %lu\n", ret);
++    string = (WCHAR *)L"Test User";
++    ret = NetUserSetInfo(NULL, user, 1011, (BYTE *)&string, NULL);
++    ok(!ret, "got %lu\n", ret);
++    string = (WCHAR *)L"another comment";
++    ret = NetUserSetInfo(NULL, user, 1012, (BYTE *)&string, NULL);
++    ok(!ret, "got %lu\n", ret);
++    string = (WCHAR *)L"c:\\home";
++    ret = NetUserSetInfo(NULL, user, 1006, (BYTE *)&string, NULL);
++    ok(!ret, "got %lu\n", ret);
++    string = (WCHAR *)L"logon.cmd";
++    ret = NetUserSetInfo(NULL, user, 1009, (BYTE *)&string, NULL);
++    ok(!ret, "got %lu\n", ret);
++    value = UF_SCRIPT | UF_ACCOUNTDISABLE | UF_DONT_EXPIRE_PASSWD;
++    ret = NetUserSetInfo(NULL, user, 1008, (BYTE *)&value, NULL);
++    ok(!ret, "got %lu\n", ret);
++    check_user(user, L"c:\\home", L"a comment", flags | UF_ACCOUNTDISABLE | UF_DONT_EXPIRE_PASSWD, L"logon.cmd", L"Test User", L"another comment");
++
++    /* the name is ignored */
++    info1.usri1_name = other;
++    info1.usri1_priv = USER_PRIV_USER;
++    info1.usri1_home_dir = (WCHAR *)L"";
++    info1.usri1_comment = (WCHAR *)L"new";
++    info1.usri1_flags = UF_SCRIPT;
++    info1.usri1_script_path = (WCHAR *)L"";
++    ret = NetUserSetInfo(NULL, user, 1, (BYTE *)&info1, NULL);
++    ok(!ret, "got %lu\n", ret);
++    check_user(user, L"", L"new", flags, L"", L"Test User", L"another comment");
++
++    info1.usri1_priv = USER_PRIV_ADMIN;
++    info1.usri1_comment = (WCHAR *)L"not set";
++    err = 0xdeadbeef;
++    ret = NetUserSetInfo(NULL, user, 1, (BYTE *)&info1, &err);
++    ok(ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret);
++    ok(err == USER_PRIV_PARMNUM, "got parameter %lu\n", err);
++
++    string = sTooLongPassword;
++    ret = NetUserSetInfo(NULL, user, 1003, (BYTE *)&string, NULL);
++    ok(ret == NERR_PasswordTooShort, "got %lu\n", ret);
++    string = (WCHAR *)L"NewPassw0rd!";
++    ret = NetUserSetInfo(NULL, user, 1003, (BYTE *)&string, NULL);
++    ok(!ret, "got %lu\n", ret);
++
++    string = other;
++    ret = NetUserSetInfo(NULL, L"nosuchuser", 0, (BYTE *)&string, NULL);
++    ok(ret == NERR_UserNotFound, "got %lu\n", ret);
++    ret = NetUserSetInfo(NULL, user, 5, (BYTE *)&string, NULL);
++    ok(ret == ERROR_INVALID_LEVEL, "got %lu\n", ret);
++    ret = NetUserSetInfo(NULL, user, 0, (BYTE *)&string, NULL);
++    ok(!ret, "got %lu\n", ret);
++    check_user(other, L"", L"new", flags, L"", L"Test User", L"another comment");
++    ret = NetUserSetInfo(NULL, user, 0, (BYTE *)&string, NULL);
++    ok(ret == NERR_UserNotFound, "got %lu\n", ret);
++    string = (WCHAR *)user;
++    ret = NetUserSetInfo(NULL, other, 0, (BYTE *)&string, NULL);
++    ok(!ret, "got %lu\n", ret);
++    check_user(user, L"", L"new", flags, L"", L"Test User", L"another comment");
++}
++
++static void test_NetUserModalsSet(void)
++{
++    USER_MODALS_INFO_0 *old0, *info0, new0;
++    USER_MODALS_INFO_3 *old3, *info3, new3;
++    WCHAR shortpw[] = L"Ab1!", name[] = L"testuser3";
++    USER_INFO_1 user = {0};
++    NET_API_STATUS ret;
++    DWORD value, err;
++
++    ret = NetUserModalsGet(NULL, 0, (BYTE **)&old0);
++    ok(!ret, "got %lu\n", ret);
++    if (ret) return;
++    ok(old0->usrmod0_min_passwd_len <= PWLEN, "got length %lu\n", old0->usrmod0_min_passwd_len);
++    ok(old0->usrmod0_max_passwd_age >= ONE_DAY, "got age %lu\n", old0->usrmod0_max_passwd_age);
++    ok(old0->usrmod0_min_passwd_age <= old0->usrmod0_max_passwd_age, "got age %lu\n", old0->usrmod0_min_passwd_age);
++    ret = NetUserModalsGet(NULL, 3, (BYTE **)&old3);
++    ok(!ret, "got %lu\n", ret);
++
++    new0.usrmod0_min_passwd_len = 6;
++    new0.usrmod0_max_passwd_age = 30 * ONE_DAY;
++    new0.usrmod0_min_passwd_age = ONE_DAY;
++    new0.usrmod0_force_logoff = TIMEQ_FOREVER;
++    new0.usrmod0_password_hist_len = 5;
++    ret = NetUserModalsSet(NULL, 0, (BYTE *)&new0, NULL);
++    if (ret == ERROR_ACCESS_DENIED)
++    {
++        skip("not enough permissions to change the policies\n");
++        NetApiBufferFree(old0);
++        NetApiBufferFree(old3);
++        return;
++    }
++    ok(!ret, "got %lu\n", ret);
++    ret = NetUserModalsGet(NULL, 0, (BYTE **)&info0);
++    ok(!ret, "got %lu\n", ret);
++    ok(!memcmp(info0, &new0, sizeof(new0)), "got %lu, %lu, %lu, %lu, %lu\n", info0->usrmod0_min_passwd_len, info0->usrmod0_max_passwd_age,
++       info0->usrmod0_min_passwd_age, info0->usrmod0_force_logoff, info0->usrmod0_password_hist_len);
++    NetApiBufferFree(info0);
++
++    user.usri1_name = name;
++    user.usri1_password = shortpw;
++    user.usri1_priv = USER_PRIV_USER;
++    user.usri1_flags = UF_SCRIPT;
++    ret = NetUserAdd(NULL, 1, (BYTE *)&user, NULL);
++    ok(ret == NERR_PasswordTooShort, "got %lu\n", ret);
++
++    value = 7;
++    ret = NetUserModalsSet(NULL, 1001, (BYTE *)&value, NULL);
++    ok(!ret, "got %lu\n", ret);
++    value = 3600;
++    ret = NetUserModalsSet(NULL, 1003, (BYTE *)&value, NULL);
++    ok(!ret, "got %lu\n", ret);
++    ret = NetUserModalsGet(NULL, 0, (BYTE **)&info0);
++    ok(!ret, "got %lu\n", ret);
++    ok(info0->usrmod0_min_passwd_len == 7, "got length %lu\n", info0->usrmod0_min_passwd_len);
++    ok(info0->usrmod0_max_passwd_age == 30 * ONE_DAY, "got age %lu\n", info0->usrmod0_max_passwd_age);
++    ok(info0->usrmod0_min_passwd_age == 3600, "got age %lu\n", info0->usrmod0_min_passwd_age);
++    NetApiBufferFree(info0);
++
++    new0.usrmod0_max_passwd_age = 100;
++    err = 0xdeadbeef;
++    ret = NetUserModalsSet(NULL, 0, (BYTE *)&new0, &err);
++    ok(ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret);
++    ok(err == MODALS_MAX_PASSWD_AGE_PARMNUM, "got parameter %lu\n", err);
++    ret = NetUserModalsSet(NULL, 4, (BYTE *)&new0, NULL);
++    ok(ret == ERROR_INVALID_LEVEL, "got %lu\n", ret);
++
++    new3.usrmod3_lockout_duration = 1200;
++    new3.usrmod3_lockout_observation_window = 600;
++    new3.usrmod3_lockout_threshold = 4;
++    ret = NetUserModalsSet(NULL, 3, (BYTE *)&new3, NULL);
++    ok(!ret, "got %lu\n", ret);
++    ret = NetUserModalsGet(NULL, 3, (BYTE **)&info3);
++    ok(!ret, "got %lu\n", ret);
++    ok(!memcmp(info3, &new3, sizeof(new3)), "got %lu, %lu, %lu\n", info3->usrmod3_lockout_duration,
++       info3->usrmod3_lockout_observation_window, info3->usrmod3_lockout_threshold);
++    NetApiBufferFree(info3);
++
++    ret = NetUserModalsSet(NULL, 0, (BYTE *)old0, NULL);
++    ok(!ret, "got %lu\n", ret);
++    ret = NetUserModalsSet(NULL, 3, (BYTE *)old3, NULL);
++    ok(!ret, "got %lu\n", ret);
++    NetApiBufferFree(old0);
++    NetApiBufferFree(old3);
++}
++
+ static void run_userhandling_tests(void)
+ {
+     NET_API_STATUS ret;
+@@ -256,6 +440,8 @@ static void run_userhandling_tests(void)
+      * So let's not test NetUserChangePassword for now.
+      */
+ 
++    test_NetUserSetInfo(L"testuser");
++
+     ret = NetUserDel(NULL, L"testuser");
+     ok(ret == NERR_Success, "Deleting the user failed.\n");
+ 
+@@ -502,6 +688,7 @@ START_TEST(access)
+     ok(ret, "Failed to get computer name, error %lu.\n", GetLastError());
+ 
+     run_userhandling_tests();
++    test_NetUserModalsSet();
+     run_usergetinfo_tests();
+     run_querydisplayinformation1_tests();
+     run_usermodalsget_tests();
+diff --git a/include/lmaccess.h b/include/lmaccess.h
+index d4b5110f..e1fc88cb 100644
+--- a/include/lmaccess.h
++++ b/include/lmaccess.h
+@@ -381,6 +381,34 @@ typedef struct _USER_MODALS_INFO_3 {
+     DWORD usrmod3_lockout_threshold;
+ } USER_MODALS_INFO_3, *PUSER_MODALS_INFO_3, *LPUSER_MODALS_INFO_3;
+ 
++typedef struct _USER_MODALS_INFO_1001 {
++    DWORD usrmod1001_min_passwd_len;
++} USER_MODALS_INFO_1001, *PUSER_MODALS_INFO_1001, *LPUSER_MODALS_INFO_1001;
++
++typedef struct _USER_MODALS_INFO_1002 {
++    DWORD usrmod1002_max_passwd_age;
++} USER_MODALS_INFO_1002, *PUSER_MODALS_INFO_1002, *LPUSER_MODALS_INFO_1002;
++
++typedef struct _USER_MODALS_INFO_1003 {
++    DWORD usrmod1003_min_passwd_age;
++} USER_MODALS_INFO_1003, *PUSER_MODALS_INFO_1003, *LPUSER_MODALS_INFO_1003;
++
++typedef struct _USER_MODALS_INFO_1004 {
++    DWORD usrmod1004_force_logoff;
++} USER_MODALS_INFO_1004, *PUSER_MODALS_INFO_1004, *LPUSER_MODALS_INFO_1004;
++
++typedef struct _USER_MODALS_INFO_1005 {
++    DWORD usrmod1005_password_hist_len;
++} USER_MODALS_INFO_1005, *PUSER_MODALS_INFO_1005, *LPUSER_MODALS_INFO_1005;
++
++typedef struct _USER_MODALS_INFO_1006 {
++    DWORD usrmod1006_role;
++} USER_MODALS_INFO_1006, *PUSER_MODALS_INFO_1006, *LPUSER_MODALS_INFO_1006;
++
++typedef struct _USER_MODALS_INFO_1007 {
++    LPWSTR usrmod1007_primary;
++} USER_MODALS_INFO_1007, *PUSER_MODALS_INFO_1007, *LPUSER_MODALS_INFO_1007;
++
+ typedef struct _NET_DISPLAY_USER {
+     LPWSTR usri1_name;
+     LPWSTR usri1_comment;
+@@ -468,6 +496,51 @@ typedef struct _NET_VALIDATE_OUTPUT_ARG {
+ #define USER_PRIV_ADMIN   2
+ #define USER_PRIV_MASK    3
+ 
++#define USER_NAME_PARMNUM                          1
++#define USER_PASSWORD_PARMNUM                      3
++#define USER_PASSWORD_AGE_PARMNUM                  4
++#define USER_PRIV_PARMNUM                          5
++#define USER_HOME_DIR_PARMNUM                      6
++#define USER_COMMENT_PARMNUM                       7
++#define USER_FLAGS_PARMNUM                         8
++#define USER_SCRIPT_PATH_PARMNUM                   9
++#define USER_AUTH_FLAGS_PARMNUM                    10
++#define USER_FULL_NAME_PARMNUM                     11
++#define USER_USR_COMMENT_PARMNUM                   12
++#define USER_PARMS_PARMNUM                         13
++#define USER_WORKSTATIONS_PARMNUM                  14
++#define USER_LAST_LOGON_PARMNUM                    15
++#define USER_LAST_LOGOFF_PARMNUM                   16
++#define USER_ACCT_EXPIRES_PARMNUM                  17
++#define USER_MAX_STORAGE_PARMNUM                   18
++#define USER_UNITS_PER_WEEK_PARMNUM                19
++#define USER_LOGON_HOURS_PARMNUM                   20
++#define USER_PAD_PW_COUNT_PARMNUM                  21
++#define USER_NUM_LOGONS_PARMNUM                    22
++#define USER_LOGON_SERVER_PARMNUM                  23
++#define USER_COUNTRY_CODE_PARMNUM                  24
++#define USER_CODE_PAGE_PARMNUM                     25
++#define USER_PRIMARY_GROUP_PARMNUM                 51
++#define USER_PROFILE_PARMNUM                       52
++#define USER_HOME_DIR_DRIVE_PARMNUM                53
++
++#define TIMEQ_FOREVER   ((DWORD)-1)
++#define ONE_DAY         (24 * 3600)
++#define DEF_MAX_PWHIST  8
++
++#define MODALS_MIN_PASSWD_LEN_PARMNUM              1
++#define MODALS_MAX_PASSWD_AGE_PARMNUM              2
++#define MODALS_MIN_PASSWD_AGE_PARMNUM              3
++#define MODALS_FORCE_LOGOFF_PARMNUM                4
++#define MODALS_PASSWD_HIST_LEN_PARMNUM             5
++#define MODALS_ROLE_PARMNUM                        6
++#define MODALS_PRIMARY_PARMNUM                     7
++#define MODALS_DOMAIN_NAME_PARMNUM                 8
++#define MODALS_DOMAIN_ID_PARMNUM                   9
++#define MODALS_LOCKOUT_DURATION_PARMNUM            10
++#define MODALS_LOCKOUT_OBSERVATION_WINDOW_PARMNUM  11
++#define MODALS_LOCKOUT_THRESHOLD_PARMNUM           12
++
+ #define LOCALGROUP_NAME_PARMNUM         1
+ #define LOCALGROUP_COMMENT_PARMNUM      2
+ 
+@@ -493,6 +566,8 @@ NET_API_STATUS WINAPI NetUserGetInfo(LPCWSTR,LPCWSTR,DWORD,LPBYTE*);
+ NET_API_STATUS WINAPI NetUserGetGroups(LPCWSTR,LPCWSTR,DWORD,LPBYTE*,DWORD,LPDWORD,LPDWORD);
+ NET_API_STATUS WINAPI NetUserGetLocalGroups(LPCWSTR,LPCWSTR,DWORD,DWORD,LPBYTE*,DWORD,LPDWORD,LPDWORD);
+ NET_API_STATUS WINAPI NetUserModalsGet(LPCWSTR,DWORD,LPBYTE*);
++NET_API_STATUS WINAPI NetUserModalsSet(LPCWSTR,DWORD,LPBYTE,LPDWORD);
++NET_API_STATUS WINAPI NetUserSetInfo(LPCWSTR,LPCWSTR,DWORD,LPBYTE,LPDWORD);
+ NET_API_STATUS WINAPI NetValidatePasswordPolicy(LPCWSTR, LPVOID, DWORD, LPVOID, LPVOID*);
+ NET_API_STATUS WINAPI NetValidatePasswordPolicyFree(LPVOID*);
+ 
+-- 
+2.43.0
+

@@ -479,6 +479,23 @@ because the server gives everything that the user's own SID may do to the Unix
 group as well. A changed key is written to a new file that replaces the old one,
 so that other processes never see half of it.
 
+### HTTP servers (`http.sys`)
+
+`httpapi.dll` passes everything on to the driver `http.sys`, which has one
+thread for all sockets. The driver owns the connections; a program only
+gets requests from its queue. For HTTPS the driver uses `schannel`. It
+finds a certificate like Windows does, below
+`HKLM\System\CurrentControlSet\Services\HTTP\Parameters`:
+`SslSniBindingInfo\host:port` first, then `SslBindingInfo\address:port`,
+then `0.0.0.0:port`. If the certificate of a binding can't be used, no more
+general one takes its place. The keys belong to the computer
+(`CRYPT_MACHINE_KEYSET`), and can be those of the old providers or of CNG.
+If a key must not be exported, `schannel` reads its container or file
+itself.
+
+Nobody can check passwords of Windows in LSW, so the driver never reports
+a client as authenticated.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel

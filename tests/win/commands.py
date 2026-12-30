@@ -2518,11 +2518,13 @@ def test_wevtutil(d):
     expect(0, rx(r'^\*\*\*\* Warning: Publisher Lsw-Test-Publisher resources could not be found'), 'wevtutil', 'im', 'test.man', cwd=d)
     expect(0, rx(r'^Application\n(.*\n)*Lsw-Test/Debug\nLsw-Test/Operational\n(.*\n)*Security\n'), 'wevtutil', 'el')
     expect(0, rx(r'^Lsw-Test-Publisher$'), 'wevtutil', 'enum-publishers')
-    expect(0, 'name: Lsw-Test/Operational\nenabled: true\ntype: Operational\nowningPublisher: %s\nisolation: Application\nchannelAccess: \n'
-              'logging:\n  logFileName: %%SystemRoot%%\\System32\\Winevt\\Logs\\Lsw-Test%%4Operational.evtx\n  retention: true\n  autoBackup: false\n'
-              '  maxSize: 2097152\npublishing:\n  fileMax: 1\n' % guid, 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    expect(0, rx(r'^name: Lsw-Test/Operational\nenabled: true\ntype: Operational\nowningPublisher: Lsw-Test-Publisher\nisolation: Application\n'
+                 r'channelAccess: O:BAG:SYD:\(A;;0xf0007;;;SY\).*\nlogging:\n'
+                 r'  logFileName: %SystemRoot%\\System32\\Winevt\\Logs\\Lsw-Test%4Operational.evtx\n  retention: true\n  autoBackup: false\n'
+                 r'  maxSize: 2097152\npublishing:\n  fileMax: 1\n$'), 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    # the files of this publisher don't exist, but the registry knows something
     expect(0, rx(r'^name: Lsw-Test-Publisher\nguid: %s\nhelpLink: \nresourceFileName: C:\\none\\test.dll\n(.*\n)*'
-                 r'    name: Application\n    id: \d+\n    flags: 1\n(.*\n)*    name: Lsw-Test/Debug\n' % guid[1:-1]),
+                 r'    name: Application\n    id: 9\n    flags: 1\n(.*\n)*    name: Lsw-Test/Debug\n' % guid[1:-1]),
            'wevtutil', 'gp', 'Lsw-Test-Publisher')
     expect(0, rx(r'ProviderGuid'), 'reg', 'query', r'HKLM\System\CurrentControlSet\Services\EventLog\Application\Lsw-Test-Publisher')
     expect(0, '', 'wevtutil', 'sl', 'Lsw-Test/Operational', '/e:false', '/ms:5000000')
@@ -2535,6 +2537,24 @@ def test_wevtutil(d):
     expect(0, '', 'wevtutil', 'qe', 'Lsw-Test/Operational', '/c:3', '/rd:true', '/f:text')
     expect(0, '', 'wevtutil', 'cl', 'Application')
     expect(0, rx(r'^fileSize: \d+\nattributes: \d+\nnumberOfLogRecords: 0\n'), 'wevtutil', 'gli', 'Application')
+    # logs that ReportEvent writes to are always enabled
+    expect(15023 & 0xff, rx('^Failed to set the property /e:false'), 'wevtutil', 'sl', 'Application', '/e:false')
+    # an event source has no manifest, but messages
+    expect(0, rx('SUCCESS'), 'eventcreate', '/t', 'ERROR', '/id', '7', '/l', 'APPLICATION', '/d', 'archived text')
+    expect(0, rx(r'^name: EventCreate\nguid: 00000000-0000-0000-0000-000000000000\n(.*\n)*messageFileName: .*EventCreate.exe\n(.*\n)*'
+                 r'channels:\n  channel:\n    name: Application\n    id: 9\n    flags: 1\n    message: \nlevels:\n(.*\n)*'
+                 r'events:\n  event:\n    value: 1\n(.*\n)*    message: %1\n'), 'wevtutil', 'gp', 'EventCreate', '/ge:true', '/gm:true')
+    out = expect(0, rx(r'<provider name="EventCreate" '), 'wevtutil', 'gp', 'EventCreate', '/ge:true', '/f:xml')
+    from xml.etree import ElementTree
+    ns = '{http://schemas.microsoft.com/win/2004/08/events}'
+    tree = ElementTree.fromstring(out[out.index('<provider'):])
+    check([c.get('name') for c in tree.iter(ns + 'channel')] == ['Application'] and len(list(tree.iter(ns + 'event'))) > 100,
+          'the publisher as xml is %r' % out[:1000])
+    expect(0, '', 'wevtutil', 'epl', 'Application', 'test.evtx', cwd=d)
+    expect(0, '', 'wevtutil', 'al', 'test.evtx', '/l:1033', cwd=d)
+    check(os.listdir(d + '/LocaleMetaData') == ['test_1033.MTA'], 'the archive is %r' % os.listdir(d + '/LocaleMetaData'))
+    expect(2, rx('^Failed to archive log none.evtx'), 'wevtutil', 'al', 'none.evtx', cwd=d)
+    expect(0, '', 'wevtutil', 'cl', 'Application')
     expect(0, rx(r'^numberOfLogRecords: 0$'), 'wevtutil', 'gli', 'Lsw-Test/Operational')
 
     expect(0, '', 'wevtutil', 'um', 'test.man', cwd=d)
@@ -2546,7 +2566,20 @@ def test_wevtutil(d):
     write(d + '/bad.man', '<instrumentationManifest><x></instrumentationManifest>')
     result, out = run('wevtutil', 'im', 'bad.man', cwd=d)
     check(result, 'a bad manifest was installed: %r' % out)
-    expect(50, rx('not supported'), 'wevtutil', 'al', 'x.evtx', cwd=d)
+    # performance counters are described by elements with the same names
+    write(d + '/counters.man', '\n'.join([
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v3"><instrumentation>',
+        ' <events xmlns="http://schemas.microsoft.com/win/2004/08/events"><provider name="Lsw-Test-Publisher" guid="%s"' % guid,
+        '   symbol="TEST" resourceFileName="C:\\none\\test.dll" messageFileName="C:\\none\\msg.dll">',
+        '  <channels><channel chid="B" name="Lsw-Test/Analytic" type="Analytic"><publishing><level>3</level><keywords>0x10</keywords>',
+        '   </publishing></channel></channels></provider></events>',
+        ' <counters xmlns="http://schemas.microsoft.com/win/2005/12/counters"><provider providerGuid="{5db760bc-64b2-4da7-b4ef-7dab105fbb8c}"',
+        '   applicationIdentity="x.dll" symbol="X"><counterSet name="X" uri="X"/></provider></counters>',
+        '</instrumentation></assembly>']))
+    expect(0, None, 'wevtutil', 'im', 'counters.man', cwd=d)
+    expect(0, rx(r'^enabled: false\ntype: Analytic\n(.*\n)*  logFileName: .*Analytic.etl\n(.*\n)*publishing:\n  level: 3\n  keywords: 0x10\n  fileMax: 1$'),
+           'wevtutil', 'gl', 'Lsw-Test/Analytic')
+    expect(0, '', 'wevtutil', 'um', 'counters.man', cwd=d)
     expect(87, rx('^Invalid command bogus'), 'wevtutil', 'bogus')
 
 
@@ -3610,6 +3643,53 @@ def test_msiexec(d):
     check(out == [str(code) for _, code in cases], 'msiexec: %r' % out)
 
 
+def test_netsh_http(d):
+    """The configuration of the HTTP Server API"""
+    def netsh(code, output, *args):
+        return expect(code, rx(output), 'netsh', 'http', *args)
+
+    url = 'url=http://+:8123/lsw_test/'
+    netsh(0, '^URL reservation successfully added$', 'add', 'urlacl', url, 'user=Everyone', 'delegate=yes')
+    netsh(1, '^URL reservation add failed, Error: 183$', 'add', 'urlacl', url, 'user=Everyone')
+    text = netsh(0, r'Reserved URL +: http://\+:8123/lsw_test/$', 'show', 'urlacl', url)
+    check(all(x in text for x in ('User: Everyone\n', 'Listen: Yes\n', 'Delegate: Yes\n', 'SDDL: D:(A;;GA;;;WD)\n')), 'the reservation is %r' % text)
+    netsh(0, r'http://\+:8123/lsw_test/$', 'show', 'urlacl')
+    netsh(0, '^URL reservation successfully deleted$', 'delete', 'urlacl', url)
+    netsh(1, '^URL reservation deletion failed, Error: 2$', 'delete', 'urlacl', url)
+    netsh(1, '^Usage: add urlacl ', 'add', 'urlacl')
+    netsh(1, 'was not found: http unknown', 'unknown')
+
+    netsh(0, '^IP address successfully added$', 'add', 'iplisten', 'ipaddress=127.0.0.99')
+    netsh(0, r'^    127\.0\.0\.99$', 'show', 'iplisten')
+    netsh(0, '^IP address successfully deleted$', 'delete', 'iplisten', 'ipaddress=127.0.0.99')
+    check('127.0.0.99' not in netsh(0, 'listen list', 'show', 'iplisten'), 'the address is still there')
+
+    netsh(0, '^Timeout successfully added$', 'add', 'timeout', 'timeouttype=headerwaittimeout', 'value=77')
+    netsh(0, r'^Header wait timeout \(secs\) +: 77$', 'show', 'timeout')
+    netsh(0, '^Timeout successfully deleted$', 'delete', 'timeout', 'timeouttype=headerwaittimeout')
+    netsh(0, r'^Header wait timeout \(secs\) +: 120$', 'show', 'timeout')
+
+    app = 'appid={00112233-4455-6677-8899-aabbccddeeff}'
+    netsh(1, '^SSL Certificate add failed, Error: 1312$', 'add', 'sslcert', 'ipport=127.0.0.99:8124', 'certhash=' + '01' * 20, app)
+    if not shutil.which('openssl'):
+        return
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=lsw netsh test',
+                    '-keyout', d + '/key', '-out', d + '/crt'], check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(['openssl', 'pkcs12', '-export', '-inkey', d + '/key', '-in', d + '/crt', '-out', d + '/x.pfx', '-passout', 'pass:x'], check=True)
+    digest = subprocess.run(['openssl', 'x509', '-in', d + '/crt', '-noout', '-fingerprint', '-sha1'], check=True, stdout=subprocess.PIPE).stdout
+    digest = digest.decode().strip().split('=')[1].replace(':', '').lower()
+    expect(0, None, 'certutil', '-p', 'x', '-importpfx', windows(d) + '\\x.pfx')
+    netsh(0, '^SSL Certificate successfully added$', 'add', 'sslcert', 'ipport=127.0.0.99:8124', 'certhash=' + digest, app, 'certstorename=MY')
+    text = netsh(0, r'IP:port +: 127\.0\.0\.99:8124$', 'show', 'sslcert', 'ipport=127.0.0.99:8124')
+    check(re.search('Certificate Hash +: %s$' % digest, text, re.M) and app[6:] in text.lower(), 'the binding is %r' % text)
+    netsh(0, '^SSL Certificate successfully added$', 'add', 'sslcert', 'hostnameport=lsw.test:8124', 'certhash=' + digest, app, 'certstorename=MY')
+    netsh(0, 'Hostname:port +: lsw.test:8124$', 'show', 'sslcert')
+    netsh(0, '^SSL Certificate successfully deleted$', 'delete', 'sslcert', 'hostnameport=lsw.test:8124')
+    netsh(0, '^SSL Certificate successfully deleted$', 'delete', 'sslcert', 'ipport=127.0.0.99:8124')
+    netsh(1, '^SSL Certificate deletion failed, Error: 2$', 'delete', 'sslcert', 'ipport=127.0.0.99:8124')
+    expect(0, None, 'certutil', '-delstore', 'MY', digest)
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
@@ -3617,7 +3697,7 @@ def main():
                              'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'diskimage', 'mode', 'powershell', 'msiexec']
+                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http']
     for name in names:
         test = globals()['test_' + name]
         before = failures
