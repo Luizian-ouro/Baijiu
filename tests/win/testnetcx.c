@@ -4,6 +4,7 @@
  * them.  See netcx.c.
  */
 #include "netcxddi.h"
+#include <bcrypt.h>
 #include "echonet.h"
 #include "testnetcx.h"
 
@@ -789,6 +790,54 @@ static void NTAPI unload(WDFDRIVER driver)
 	RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, NETCX_KERNEL_KEY, L"testnetcx", REG_BINARY, &state, sizeof(state));
 }
 
+/* what drivers of tunnels need: they encrypt in the callbacks of their queues */
+static void test_encryption(void)
+{
+	static const WCHAR *const algorithms[] = { BCRYPT_AES_ALGORITHM, L"CHACHA20_POLY1305", L"HKDF" };
+	/* test case 2 of "The Galois/Counter Mode of Operation" */
+	static const UCHAR result[16] = { 0x03, 0x88, 0xda, 0xce, 0x60, 0xb6, 0xa3, 0x92, 0xf3, 0x28, 0xc2, 0xb9, 0x71, 0xb2, 0xfe, 0x78 };
+	static const UCHAR result_tag[16] = { 0xab, 0x6e, 0x47, 0xd4, 0x2c, 0xec, 0x13, 0xbd, 0xf5, 0x3a, 0x67, 0xb2, 0x12, 0x57, 0xbd, 0xdf };
+	BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+	BCRYPT_ALG_HANDLE algorithm;
+	UCHAR secret[16] = { 0 }, nonce[12] = { 0 }, data[16] = { 0 }, tag[16];
+	BCRYPT_KEY_HANDLE key;
+	NTSTATUS status;
+	ULONG i, size;
+	KIRQL irql;
+
+	for (i = 0; i < ARRAYSIZE(algorithms); i++) {
+		status = BCryptOpenAlgorithmProvider(&algorithm, algorithms[i], NULL, BCRYPT_PROV_DISPATCH);
+		CHECK(!status);
+		if (!status)
+			BCryptCloseAlgorithmProvider(algorithm, 0);
+	}
+
+	status = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_AES_ALGORITHM, NULL, BCRYPT_PROV_DISPATCH);
+	if (status)
+		return;
+	status = BCryptSetProperty(algorithm, BCRYPT_CHAINING_MODE, (UCHAR *)BCRYPT_CHAIN_MODE_GCM, sizeof(BCRYPT_CHAIN_MODE_GCM), 0);
+	CHECK(!status);
+	status = BCryptGenerateSymmetricKey(algorithm, &key, NULL, 0, secret, sizeof(secret), 0);
+	CHECK(!status);
+	BCRYPT_INIT_AUTH_MODE_INFO(info);
+	info.pbNonce = nonce;
+	info.cbNonce = sizeof(nonce);
+	info.pbTag = tag;
+	info.cbTag = sizeof(tag);
+	KeRaiseIrql(DISPATCH_LEVEL, &irql);
+	for (i = 0; i < 3; i++) {
+		status = BCryptEncrypt(key, data, sizeof(data), &info, NULL, 0, data, sizeof(data), &size, 0);
+		CHECK(!status && size == sizeof(data));
+		CHECK(!memcmp(data, result, sizeof(result)));
+		CHECK(!memcmp(tag, result_tag, sizeof(result_tag)));
+		status = BCryptDecrypt(key, data, sizeof(data), &info, NULL, 0, data, sizeof(data), &size, 0);
+		CHECK(!status && size == sizeof(data) && !data[0] && !data[15]);
+	}
+	KeLowerIrql(irql);
+	BCryptDestroyKey(key);
+	BCryptCloseAlgorithmProvider(algorithm, 0);
+}
+
 NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 {
 	DECLARE_CONST_UNICODE_STRING(name, L"Mode");
@@ -809,5 +858,6 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 		CHECK(!status);
 		WdfRegistryClose(key);
 	}
+	test_encryption();
 	return STATUS_SUCCESS;
 }

@@ -334,6 +334,13 @@ $(O)/netcx32.exe $(O)/netcx64.exe $(O)/testnetcx32.sys $(O)/testnetcx64.sys: tes
 $(O)/miniport32.exe $(O)/miniport64.exe $(O)/netcx32.exe $(O)/netcx64.exe: adapter.h
 $(O)/testmini32.sys $(O)/testmini64.sys $(O)/testnetcx32.sys $(O)/testnetcx64.sys: echonet.h
 $(O)/testnetcx32.sys $(O)/testnetcx64.sys: netcxddi.h
+$(O)/testnetcx32.sys: $(O)/libcng32.a
+$(O)/testnetcx64.sys: $(O)/libcng64.a
+$(O)/testnetcx32.sys $(O)/testnetcx64.sys: LIBCNG = $(filter %.a,$^)
+$(O)/libcng32.a: cng.def | $(O)
+	i686-w64-mingw32-dlltool -d $< -l $@
+$(O)/libcng64.a: cng.def | $(O)
+	x86_64-w64-mingw32-dlltool -d $< -l $@
 $(O)/netmux32.exe $(O)/netmux64.exe: testmux.h testprot.h farend.h
 $(O)/testmux32.sys $(O)/testmux64.sys: testmux.h
 $(O)/testpass32.sys $(O)/testpass64.sys: testpass.h
@@ -428,9 +435,9 @@ WDFFLAGS = $(WDFWARN) -DKMDF_VERSION_MAJOR=1 -DKMDF_VERSION_MINOR=$(KMDF_VERSION
 	-shared -nostdlib -s -Wl,--subsystem,native -Wl,--image-base,0x10000 -Wl,--entry,
 WDFLIBS = $(patsubst %,$(KMDF)/$(1)/lib%.a,wdfldr ntoskrnl hal) -lgcc
 $(WDFDRIVERS:%=$(O)/%32.sys) $(O)/testhid32.sys $(O)/testnetcx32.sys: $(O)/%32.sys: %.c testwdf.h wdfentry.h | $(O)
-	$(CC32) $(CFLAGS) -mrtd $(WDFFLAGS)_WdfDriverEntry -isystem /usr/i686-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,i386)
+	$(CC32) $(CFLAGS) -mrtd $(WDFFLAGS)_WdfDriverEntry -isystem /usr/i686-w64-mingw32/include/ddk -o $@ $< $(LIBCNG) $(call WDFLIBS,i386)
 $(WDFDRIVERS:%=$(O)/%64.sys) $(O)/testhid64.sys $(O)/testnetcx64.sys: $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
-	$(CC64) $(CFLAGS) $(WDFFLAGS)WdfDriverEntry -isystem /usr/x86_64-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,x86_64)
+	$(CC64) $(CFLAGS) $(WDFFLAGS)WdfDriverEntry -isystem /usr/x86_64-w64-mingw32/include/ddk -o $@ $< $(LIBCNG) $(call WDFLIBS,x86_64)
 
 # the driver says itself which version it wants
 UMDFFLAGS = $(WDFWARN) -D__USE_MINGW_ANSI_STDIO=0 -DUMDF_VERSION_MAJOR=2 -DUMDF_VERSION_MINOR=33 \
