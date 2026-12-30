@@ -19,6 +19,7 @@ import select
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -493,6 +494,22 @@ def test_scripts(d):
     write(d + '/loop.vbs', b'WScript.Timeout = 2\r\nDo\r\nLoop\r\n')
     expect(1, rx('^Script execution time was exceeded'), 'cscript.exe', '//nologo', windows(d + '/loop.vbs'))
     expect(1, rx('^Input Error: '), 'cscript.exe', '//nologo', windows(d + '/none.vbs'))
+
+    # objects that ask where they are, although a script host is no web page
+    write(d + '/objects.vbs', '''
+        For Each name In Array("MSXML2.DOMDocument.6.0", "MSXML2.DOMDocument", "Microsoft.XMLDOM", "MSXML2.XMLHTTP.6.0", "Microsoft.XMLHTTP", _
+                               "MSXML2.ServerXMLHTTP.6.0", "WinHttp.WinHttpRequest.5.1", "Scripting.FileSystemObject", "Scripting.Dictionary", _
+                               "Shell.Application", "htmlfile", "ADODB.Stream", "WScript.Network", "VBScript.RegExp", "Msxml2.XSLTemplate")
+            Set o = CreateObject(name)
+        Next
+        Set x = CreateObject("MSXML2.DOMDocument.6.0")
+        x.LoadXML "<a><b c='1'>two</b></a>"
+        WScript.Echo x.SelectSingleNode("/a/b[@c=1]").Text
+        x.Async = False
+        WScript.Echo x.Load(WScript.Arguments(0)), x.DocumentElement.NodeName
+    ''')
+    write(d + '/x.xml', b'<?xml version="1.0"?><file/>')
+    expect(0, 'two\n-1 file\n', 'cscript.exe', '//nologo', windows(d + '/objects.vbs'), windows(d + '/x.xml'))
 
 
 def robocopy(code, d, *args, stdin=b''):
@@ -3692,6 +3709,424 @@ def test_netsh_http(d):
     expect(0, None, 'certutil', '-delstore', 'MY', digest)
 
 
+class HttpPeer:
+    """A server, or a proxy that plays all servers. It notes every request as (connection, name of the server, request
+    line, headers, body)."""
+    def __init__(self, answer, context=None, connect=None):
+        self.answer, self.context, self.connect = answer, context, connect
+        self.log = []
+        self.users = {}
+        self.connections = 0
+        self.lock = threading.Lock()
+        self.listener = socket.create_server(('127.0.0.1', 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        while True:
+            try:
+                s, _ = self.listener.accept()
+            except OSError:
+                return
+            self.connections += 1
+            threading.Thread(target=self.serve, args=(s, self.connections), daemon=True).start()
+
+    def serve(self, s, number):
+        tunnel = None
+        try:
+            s.settimeout(60)
+            f = s.makefile('rb')
+            while True:
+                line = f.readline().decode('latin-1').strip()
+                if not line:
+                    return
+                headers = {}
+                while True:
+                    h = f.readline().decode('latin-1').strip()
+                    if not h:
+                        break
+                    name, _, value = h.partition(':')
+                    headers[name.lower()] = value.strip()
+                body = f.read(int(headers.get('content-length', 0)))
+                with self.lock:
+                    self.log.append((number, tunnel or headers.get('host'), line, headers, body))
+                if line.startswith('CONNECT '):
+                    name = line.split()[1].rsplit(':', 1)[0]
+                    reply = self.connect(number, name, headers)
+                    s.sendall(reply)
+                    if b' 200 ' in reply.split(b'\r\n')[0]:
+                        s = self.context(name).wrap_socket(s, server_side=True)
+                        f = s.makefile('rb')
+                        tunnel = name
+                    continue
+                status, extra, text = self.answer(self, number, tunnel or headers.get('host'), line, headers)
+                s.sendall(f'HTTP/1.1 {status}\r\n{extra}Content-Type: text/plain\r\nContent-Length: {len(text)}\r\n\r\n{text}'.encode())
+        except OSError:
+            pass
+        finally:
+            s.close()
+
+    def take(self):
+        with self.lock:
+            log, self.log = self.log, []
+        return log
+
+
+def ntlm_login(peer, number, headers, prefix='', target=''):
+    """Accepts everybody who logs in with NTLM; returns the challenge or None if somebody has done that with the connection."""
+    auth = headers.get(prefix.lower() + 'authorization', '')
+    if auth.startswith('NTLM '):
+        message = base64.b64decode(auth[5:])
+        if message[8] == 1:
+            peer.users.pop(number, None)
+            info = b''.join(struct.pack('<HH', i, 8) + 'TEST'.encode('utf-16le') for i in (2, 1)) + bytes(4)
+            challenge = (b'NTLMSSP\0' + struct.pack('<IHHII', 2, 8, 8, 56, 0xe2898205) + b'8bytes!!' + bytes(8) +
+                         struct.pack('<HHI', len(info), len(info), 64) + bytes([10, 0, 0, 0, 0, 0, 0, 15]) + 'TEST'.encode('utf-16le') + info)
+            peer.users[number] = None
+            return 'NTLM ' + base64.b64encode(challenge).decode()
+        if message[8] == 3 and number in peer.users:
+            size, _, start = struct.unpack_from('<HHI', message, 36)
+            peer.users[number] = message[start:start + size].decode('utf-16le')
+    return None if peer.users.get(number) else 'NTLM'
+
+
+def test_winhttp(d):
+    """Which server gets what from WinHTTP: with proxies, redirects, cookies and logins"""
+    def script(name, code):
+        write(f'{d}/{name}.vbs', '''
+            Function Fetch(r, url)
+                r.Open "GET", url, False
+                Send r
+            End Function
+            Sub Send(r)
+                On Error Resume Next
+                r.Send
+                If Err.Number Then WScript.Echo Hex(Err.Number) Else WScript.Echo r.Status, r.ResponseText
+                Err.Clear
+            End Sub
+            Function Request(port)
+                Dim r
+                Set r = CreateObject("WinHttp.WinHttpRequest.5.1")
+                If port Then r.SetProxy 2, "http=127.0.0.1:" & port & ";https=http://127.0.0.1:" & port Else r.SetProxy 1
+                r.Option(4) = &H3300
+                Set Request = r
+            End Function
+            ''' + code)
+        ret, text = run('cscript', '//nologo', f'{windows(d)}\\{name}.vbs')
+        check(ret == 0, '%s.vbs returned %d and wrote %r' % (name, ret, text))
+        return text.split('\n')[:-1]
+
+    def got(lines, *want):
+        check(lines == list(want), 'the program got %r instead of %r' % (lines, list(want)))
+
+    def sent(entry, name):
+        return entry[3].get(name)
+
+    def cookies(entry):
+        return sorted(filter(None, (sent(entry, 'cookie') or '').split('; ')))
+
+    def answer(peer, number, server, line, headers):
+        path = re.sub('^http://[^/]*', '', line.split()[1])
+        extra, status = '', '200 OK'
+        if path == '/set':
+            extra = ''.join('Set-Cookie: %s\r\n' % c for c in (
+                'own=1', 'sub=1; Domain=.a.test', 'bad=1; Domain=b.test', 'top=1; Domain=test', 'past=1; Expires=Thu, 01 Jan 2015 00:00:00 GMT',
+                'future=1; expires=Tue, 01-Jan-2036 00:00:00 GMT', 'sec=1; Secure; HttpOnly', 'dir=1; path=/dir', 'gone=1; Max-Age=0'))
+        elif path == '/unset':
+            extra = 'Set-Cookie: own=; Expires=Thu, 01 Jan 2015 00:00:00 GMT\r\n'
+        elif path.startswith('/to='):
+            extra, status = 'Location: %s\r\n' % path[4:], '302 Found'
+        elif path == '/basic' and 'authorization' not in headers:
+            extra, status = 'WWW-Authenticate: Basic realm="x"\r\n', '401 Unauthorized'
+        elif path == '/ntlm':
+            challenge = ntlm_login(peer, number, headers)
+            if challenge:
+                return '401 Unauthorized', 'WWW-Authenticate: %s\r\n' % challenge, 'who?'
+            return status, extra, '%s on %d' % (peer.users[number], number)
+        return status, extra, '%s %s' % (server, path)
+
+    # only the scheme and the address of the proxy count, not its name; its own cookies must not get into the session
+    established = b'HTTP/1.0 200 Connection established\r\nSet-Cookie: proxy=1\r\nX-Proxy: 1\r\n\r\n'
+    required = b'HTTP/1.1 407 Who?\r\nProxy-Authenticate: Basic realm="p"\r\nContent-Length: 5\r\n%s\r\nproxy'
+
+    def connect(number, name, headers):
+        if name == 'refused.test':
+            return b'HTTP/1.1 502 Bad\r\nContent-Length: 4\r\n\r\nevil'
+        # what comes before the tunnel is there isn't from the server
+        return established + (b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil' if name == 'inject.test' else b'')
+
+    def connect_basic(number, name, headers):
+        if headers.get('proxy-authorization') == 'Basic ' + base64.b64encode(b'pu:pp').decode():
+            return established
+        return required % (b'Connection: close\r\n' if name == 'close.test' else b'')
+
+    def connect_ntlm(number, name, headers):
+        challenge = ntlm_login(ntlm_proxy, number, headers, 'Proxy-')
+        if challenge:
+            return b'HTTP/1.1 407 Who?\r\nProxy-Authenticate: %s\r\nContent-Length: 5\r\n\r\nproxy' % challenge.encode()
+        return established
+
+    if not shutil.which('openssl'):
+        print('winhttp: openssl is missing')
+        return
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=lsw winhttp test',
+                    '-keyout', d + '/key', '-out', d + '/crt'], check=True, stderr=subprocess.DEVNULL)
+
+    def context(name):
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        c.load_cert_chain(d + '/crt', d + '/key')
+        return c
+
+    proxy = HttpPeer(answer, context, connect)
+    basic_proxy = HttpPeer(answer, context, connect_basic)
+    ntlm_proxy = HttpPeer(answer, context, connect_ntlm)
+    server = HttpPeer(answer)
+
+    # every server is reached through its own tunnel, and the proxy only gets to know its name
+    lines = script('tunnels', f'''
+        Set r = Request({proxy.port})
+        r.Open "GET", "https://a.test/one", False
+        r.SetRequestHeader "Authorization", "Bearer secret"
+        r.SetRequestHeader "Cookie", "app=secret"
+        r.SetRequestHeader "X-Private", "secret"
+        Send r
+        WScript.Echo "[" & r.GetAllResponseHeaders() & "]"
+        Fetch Request({proxy.port}), "https://b.test/two"
+        Fetch Request({proxy.port}), "https://b.test:444/three"
+        Fetch Request({proxy.port}), "https://a.test/four"
+        Fetch Request({proxy.port}), "http://a.test/five"
+        Fetch Request({proxy.port}), "https://refused.test/"
+        Fetch Request({proxy.port}), "https://inject.test/six"
+    ''')
+    headers = '\n'.join(lines)
+    check('X-Proxy' not in headers and 'proxy=1' not in headers, 'headers of the proxy are in the response: %r' % headers)
+    got([x for x in lines if re.match('[0-9A-F]+( |$)', x)], '200 a.test /one', '200 b.test /two', '200 b.test /three', '200 a.test /four', '200 a.test /five',
+        '80072EFD', '200 inject.test /six')
+    log = proxy.take()
+    check([x[2] for x in log] == ['CONNECT a.test:443 HTTP/1.1', 'GET /one HTTP/1.1', 'CONNECT b.test:443 HTTP/1.1', 'GET /two HTTP/1.1',
+                                  'CONNECT b.test:444 HTTP/1.1', 'GET /three HTTP/1.1', 'GET /four HTTP/1.1', 'GET http://a.test/five HTTP/1.1',
+                                  'CONNECT refused.test:443 HTTP/1.1', 'CONNECT inject.test:443 HTTP/1.1', 'GET /six HTTP/1.1'], 'the proxy got %r' % [x[2] for x in log])
+    for x in log:
+        if x[2].startswith('CONNECT'):
+            check(not set(x[3]) - {'host', 'user-agent', 'proxy-connection'}, 'the proxy was told %r' % x[3])
+    if len(log) == 11:
+        check(sent(log[1], 'x-private') == 'secret' and sent(log[1], 'cookie') == 'app=secret', 'the server got %r' % log[1][3])
+        check(log[6][0] == log[1][0], 'the tunnel was not used again')
+
+    # cookies are only for the servers that they were made for
+    script('cookies', f'''
+        Set r = Request({proxy.port})
+        For Each url In Array("https://a.test/set", "https://a.test/x", "https://b.test/x", "http://a.test/x", "https://a.test/dirx", _
+                              "https://a.test/dir/x?y", "http://sub.a.test/x", "http://ba.test/x", "http://a.test.b.test/x", _
+                              "https://a.test/unset", "https://a.test/dir")
+            Fetch r, url
+        Next
+    ''')
+    log = [x for x in proxy.take() if not x[2].startswith('CONNECT')]
+    want = [[], ['future=1', 'own=1', 'sec=1', 'sub=1'], [], ['future=1', 'own=1', 'sub=1'], ['future=1', 'own=1', 'sec=1', 'sub=1'],
+            ['dir=1', 'future=1', 'own=1', 'sec=1', 'sub=1'], None, [], [], ['future=1', 'own=1', 'sec=1', 'sub=1'],
+            ['dir=1', 'future=1', 'sec=1', 'sub=1']]
+    check(len(log) == len(want), '%d requests came instead of %d' % (len(log), len(want)))
+    for x, y in zip(log, want):
+        if y is None:
+            check('sub=1' in cookies(x), 'the subdomain got %r' % cookies(x))
+        else:
+            check(cookies(x) == y, '%s %s got the cookies %r instead of %r' % (x[1], x[2], cookies(x), y))
+
+    # neither a login nor cookies follow a redirect to another server
+    lines = script('redirect', f'''
+        Set r = Request({proxy.port})
+        Fetch r, "https://a.test/set"
+        r.Open "GET", "https://a.test/to=https://b.test/basic", False
+        r.SetCredentials "user", "secret", 0
+        r.SetRequestHeader "Cookie", "app=1"
+        Send r
+        r.Open "GET", "https://a.test/to=/basic", False
+        r.SetCredentials "user", "secret", 0
+        Send r
+        r.Open "GET", "http://a.test/to=https://a.test/basic", False
+        r.SetCredentials "user", "secret", 0
+        Send r
+    ''')
+    got(lines, '200 a.test /set', '401 b.test /basic', '200 a.test /basic', '200 a.test /basic')
+    log = [x for x in proxy.take() if not x[2].startswith('CONNECT')]
+    for x in log:
+        if x[1] == 'b.test':
+            check(cookies(x) == ['app=1'] and not sent(x, 'authorization'), 'the other server got %r' % x[3])
+        elif not x[2].startswith('GET /set'):
+            check(len(cookies(x)) == len(set(cookies(x))), 'cookies were sent twice: %r' % cookies(x))
+    check(any(x[1] == 'b.test' for x in log), 'the other server was not asked')
+    check(len(log) > 1 and not sent(log[1], 'authorization'), 'the password was sent without being asked for')
+
+    # a request of the program for another one leaves the server of the first alone; the same names, but no proxy
+    got(script('direct', f'''
+        Set r = Request(0)
+        Fetch r, "http://127.0.0.1:{server.port}/to=http://localhost:{server.port}/x"
+        Fetch r, "http://127.0.0.1:{server.port}/y"
+        Set p = Request({proxy.port})
+        p.SetProxy 2, "127.0.0.1:{proxy.port}", "*.local;127.0.0.1"
+        Fetch p, "http://127.0.0.1:{server.port}/bypassed"
+        Fetch p, "http://a.test/not"
+    '''), f'200 localhost:{server.port} /x', f'200 127.0.0.1:{server.port} /y', f'200 127.0.0.1:{server.port} /bypassed', '200 a.test /not')
+    server.take(), proxy.take()
+
+    # a proxy that wants to know who it is; the server doesn't get to know that, and nobody else gets the tunnel
+    lines = script('proxyauth', f'''
+        Set r = Request({basic_proxy.port})
+        Fetch r, "https://a.test/one"
+        r.Open "GET", "https://a.test/one", False
+        r.SetCredentials "pu", "pp", 1
+        Send r
+        r.Open "GET", "https://close.test/two", False
+        r.SetCredentials "pu", "pp", 1
+        Send r
+        Fetch Request({basic_proxy.port}), "https://a.test/three"
+        r.Open "GET", "https://a.test/four", False
+        r.SetCredentials "pu", "wrong", 1
+        Send r
+    ''')
+    got(lines, '407 proxy', '200 a.test /one', '200 close.test /two', '407 proxy', '407 proxy')
+    log = basic_proxy.take()
+    for x in log:
+        if not x[2].startswith('CONNECT'):
+            check(not any('proxy' in y for y in x[3]) and x[2].endswith('HTTP/1.1'), 'the server got %r, %r' % (x[2], x[3]))
+
+    # with NTLM, a connection belongs to somebody
+    lines = script('ntlm', f'''
+        url = "http://127.0.0.1:{server.port}/ntlm"
+        Set r = Request(0)
+        r.Open "GET", url, False
+        r.SetCredentials "one", "x", 0
+        Send r
+        Fetch r, url
+        r.Open "GET", url, False
+        r.SetCredentials "two", "x", 0
+        Send r
+        r.Open "GET", url, False
+        r.SetCredentials "three", "x", 0
+        Send r
+        Set o = Request(0)
+        o.SetAutoLogonPolicy 2
+        Fetch o, url
+    ''')
+    users = [x.split(' on ') for x in lines]
+    check([x[0] for x in users] == ['200 one', '200 one', '200 two', '200 three', '401 who?'], 'the logins are %r' % lines)
+    check(len(users) == 5 and users[0] == users[1] and len({x[1] for x in users[:4]}) == 3, 'the connections are %r' % lines)
+
+    # who is logged on is only told to the servers that the settings except from the proxy
+    server.take()
+    script('logon', f'''
+        url = "http://localhost:{server.port}/ntlm"
+        Fetch Request(0), url
+        Set r = Request(0)
+        r.SetProxy 2, "127.0.0.1:{proxy.port}", "other.test"
+        Fetch r, "http://a.test/ntlm"
+        r.SetProxy 2, "127.0.0.1:{proxy.port}", "other.test;localhost"
+        r.SetAutoLogonPolicy 2
+        Fetch r, url
+    ''')
+    for x in server.take() + proxy.take():
+        check(not sent(x, 'authorization'), '%s was told %r' % (x[1], x[3]))
+    script('bypass', f'''
+        Set r = Request(0)
+        r.SetProxy 2, "127.0.0.1:{proxy.port}", "other.test;localhost"
+        Fetch r, "http://localhost:{server.port}/ntlm"
+    ''')
+    log = server.take()
+    check(len(log) > 1 and (sent(log[1], 'authorization') or '').startswith('NTLM '), 'the server on the list got %r' % [x[3] for x in log])
+
+    lines = script('ntlmproxy', f'''
+        Set r = Request({ntlm_proxy.port})
+        r.Open "GET", "https://a.test/one", False
+        r.SetCredentials "one", "x", 1
+        Send r
+        Set o = Request({ntlm_proxy.port})
+        o.SetAutoLogonPolicy 2
+        Fetch o, "https://a.test/two"
+    ''')
+    got(lines, '200 a.test /one', '407 proxy')
+    for peer in proxy, basic_proxy, ntlm_proxy, server:
+        peer.listener.close()
+
+
+def test_wininet(d):
+    """What a proxy gets to know from WinINet when it opens a tunnel, and what it can do with it"""
+    if not shutil.which('openssl'):
+        print('wininet: openssl is missing')
+        return
+    settings = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
+    evil = b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil'
+    replies = {
+        'fine.test': b'HTTP/1.0 200 Connection established\r\nSet-Cookie: proxy=1\r\n\r\n',
+        'inject.test': b'HTTP/1.0 200 Connection established\r\n\r\n' + evil,
+        'refused.test': b'HTTP/1.1 502 Bad\r\nSet-Cookie: proxy=2\r\nContent-Length: 4\r\n\r\nevil',
+        'moved.test': b'HTTP/1.1 302 Found\r\nLocation: http://fine.test/evil\r\nContent-Length: 0\r\n\r\n',
+        'who.test': b'HTTP/1.1 407 Who?\r\nProxy-Authenticate: Basic realm="p"\r\nContent-Length: 5\r\n\r\nproxy',
+    }
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=lsw wininet test',
+                    '-addext', 'subjectAltName=' + ','.join('DNS:' + name for name in replies), '-keyout', d + '/key', '-out', d + '/crt'],
+                   check=True, stderr=subprocess.DEVNULL)
+    digest = subprocess.run(['openssl', 'x509', '-in', d + '/crt', '-noout', '-fingerprint', '-sha1'], check=True, stdout=subprocess.PIPE).stdout
+    digest = digest.decode().strip().split('=')[1].replace(':', '').lower()
+
+    def answer(peer, number, server, line, headers):
+        path = re.sub('^http://[^/]*', '', line.split()[1])
+        return '200 OK', 'Set-Cookie: own=1; Domain=fine.test\r\n' if path == '/set' else '', '%s %s' % (server, path)
+
+    def context(name):
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        c.load_cert_chain(d + '/crt', d + '/key')
+        return c
+
+    proxy = HttpPeer(answer, context, lambda number, name, headers: replies[name])
+    write(d + '/x.vbs', '''
+        Sub Fetch(url)
+            Set r = CreateObject("MSXML2.XMLHTTP.6.0")
+            On Error Resume Next
+            r.Open "POST", url, False
+            r.SetRequestHeader "X-Private", "secret"
+            r.SetRequestHeader "Authorization", "Bearer secret"
+            r.Send "body"
+            If Err.Number Then
+                WScript.Echo Hex(Err.Number)
+            Else
+                WScript.Echo r.Status, r.ResponseText
+            End If
+        End Sub
+        Fetch "http://fine.test/set"
+        For Each server In Array("fine.test", "inject.test", "refused.test", "moved.test", "who.test", "fine.test")
+            Fetch "https://" & server & "/x"
+        Next
+    ''')
+    expect(0, None, 'certutil', '-addstore', 'Root', windows(d) + '\\crt')
+    run('reg', 'add', settings, '/v', 'ProxyServer', '/d', '127.0.0.1:%d' % proxy.port, '/f')
+    run('reg', 'add', settings, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f')
+    ret, text = run('cscript', '//nologo', windows(d) + '\\x.vbs')
+    run('reg', 'delete', settings, '/v', 'ProxyServer', '/f')
+    run('reg', 'add', settings, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '0', '/f')
+    expect(0, None, 'certutil', '-delstore', 'Root', digest)
+    proxy.listener.close()
+
+    lines = text.split('\n')[:-1]
+    check(ret == 0 and len(lines) == 7, 'x.vbs returned %d and wrote %r' % (ret, text))
+    if len(lines) != 7:
+        return
+    check(lines[:3] == ['200 fine.test /set', '200 fine.test /x', '200 inject.test /x'] and lines[6] == '200 fine.test /x', 'the program got %r' % lines)
+    check(all(re.match('[0-9A-F]+$', x) for x in lines[3:5]), 'the program got something from the proxy: %r' % lines[3:5])
+    log = proxy.take()
+    want = ['POST http://fine.test/set', 'CONNECT fine.test:443', 'POST /x', 'CONNECT inject.test:443', 'POST /x', 'CONNECT refused.test:443',
+            'CONNECT moved.test:443', 'CONNECT who.test:443', 'CONNECT fine.test:443', 'POST /x']
+    check([x[2].rsplit(' ', 1)[0] for x in log] == want, 'the proxy got %r' % [x[2] for x in log])
+    for x in log:
+        if x[2].startswith('CONNECT'):
+            check(not set(x[3]) - {'host', 'user-agent', 'content-length', 'connection', 'proxy-connection', 'pragma', 'cache-control'} and
+                  x[3].get('content-length', '0') == '0', 'the proxy was told %r' % x[3])
+        else:
+            check(x[3].get('x-private') == 'secret' and x[4] == b'body' and 'proxy' not in x[3].get('cookie', ''), 'the server got %r' % (x,))
+            if x[1] == 'fine.test' and '/x' in x[2]:
+                check(x[3].get('cookie') == 'own=1', 'the cookie is %r' % x[3].get('cookie'))
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
@@ -3699,7 +4134,7 @@ def main():
                              'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http']
+                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet']
     for name in names:
         test = globals()['test_' + name]
         before = failures

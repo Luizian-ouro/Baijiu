@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 16:14:04 +0000
+Subject: [PATCH] esent: Inform the application about durable commits.
+
+The callback of the instance gets the number of the last commit that is in the
+log file. The log is written after the time that has been specified for a lazy
+commit. The context of a session for its commits is only stored.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/esent/esent_private.h |  9 ++++
+ dlls/esent/log.c           | 29 ++++++++++--
+ dlls/esent/main.c          | 58 +++++++++++++++++++++---
+ dlls/esent/params.c        |  2 +-
+ dlls/esent/tests/esent.c   | 93 ++++++++++++++++++++++++++++++++++++++
+ dlls/esent/version.c       |  2 +-
+ 6 files changed, 181 insertions(+), 12 deletions(-)
+
+diff --git a/dlls/esent/esent_private.h b/dlls/esent/esent_private.h
+index d19c2160..32cec4ae 100644
+--- a/dlls/esent/esent_private.h
++++ b/dlls/esent/esent_private.h
+@@ -534,6 +534,7 @@ struct log
+     ULONGLONG          base;         /* sequence number of the start of the file */
+     ULONGLONG          written;      /* sequence number of the data that has been written */
+     ULONGLONG          flushed;      /* ... and is on the disk */
++    ULONGLONG          reported;     /* ... and the application has been informed */
+     BYTE              *buffer;
+     UINT               buffer_len;
+     UINT               buffer_size;
+@@ -544,14 +545,18 @@ struct log
+     ULONG              last_trx;
+     HANDLE             thread;       /* writes lazy commits */
+     HANDLE             event;
++    ULONGLONG          flush_time;   /* tick count when the thread has to write the log */
+     BOOL               stop;
+     ULONGLONG          threshold;
+ };
+ 
++#define LAZY_FLUSH_DELAY 50   /* milliseconds */
++
+ JET_ERR log_open( struct instance *inst, JET_GRBIT grbit );
+ JET_ERR log_close( struct instance *inst, BOOL clean );
+ JET_ERR log_commit( struct session *ses );
+ JET_ERR log_flush( struct instance *inst, ULONGLONG lsn, BOOL wait );
++void    log_flush_later( struct instance *inst, ULONG delay );
+ JET_ERR log_checkpoint( struct instance *inst );
+ JET_ERR mtr_commit( struct instance *inst, struct session *ses, enum ver_op op, const struct ver *ver );
+ BOOL    log_is_ours( const WCHAR *path );
+@@ -708,8 +713,11 @@ struct session
+     UINT              opens[MAX_DBS];
+     JET_GRBIT         commit_grbit;
+     JET_OPERATIONCONTEXT operation;
++    BYTE             *commit_context;
++    UINT              commit_context_len;
+     ULONG             correlation;
+     ULONGLONG         last_commit;      /* sequence number in the log */
++    ULONG             flush_delay;      /* for the current commit, 0 is the default */
+     ULONG             lv_update;        /* number of the record update that changes long values */
+     BOOL              latest;           /* see everything that has been committed, for the catalog */
+     struct { BYTE *data; UINT size; } buffers[4];  /* scratch buffers */
+@@ -759,6 +767,7 @@ JET_ERR lock_instance( JET_INSTANCE handle, struct instance **inst );
+ JET_ERR lock_instance_any( JET_INSTANCE handle, struct instance **inst );
+ void    unlock_instance( struct instance *inst );
+ void    suspend_instance( struct instance *inst );
++void    report_commits( struct instance *inst );
+ void    resume_instance( struct instance *inst );
+ void    wait_instance( struct instance *inst, CONDITION_VARIABLE *cond, DWORD timeout );
+ JET_ERR recover_instance( struct instance *inst, const JET_RSTINFO_W *info );
+diff --git a/dlls/esent/log.c b/dlls/esent/log.c
+index f9e889cb..1908595f 100644
+--- a/dlls/esent/log.c
++++ b/dlls/esent/log.c
+@@ -312,19 +312,41 @@ static DWORD WINAPI flush_thread( void *arg )
+ {
+     struct instance *inst = arg;
+     struct log *log = &inst->log;
++    DWORD timeout = INFINITE;
+     BOOL stop = FALSE;
+ 
+     while (!stop)
+     {
+-        WaitForSingleObject( log->event, INFINITE );
+-        Sleep( 50 );
++        WaitForSingleObject( log->event, timeout );
+         resume_instance( inst );
+-        if (!(stop = log->stop)) log_flush( inst, log->base + log->size, TRUE );
++        if (!(stop = log->stop) && log->flush_time)
++        {
++            ULONGLONG now = GetTickCount64();
++
++            if (now >= log->flush_time)
++            {
++                log->flush_time = 0;
++                log_flush( inst, log->base + log->size, TRUE );
++            }
++            timeout = log->flush_time > now ? min( log->flush_time - now, 0x7fffffff ) : log->flush_time ? 0 : INFINITE;
++        }
+         suspend_instance( inst );
++        if (!stop) report_commits( inst );
+     }
+     return 0;
+ }
+ 
++/* write the log in the background after some milliseconds */
++void log_flush_later( struct instance *inst, ULONG delay )
++{
++    struct log *log = &inst->log;
++    ULONGLONG time = GetTickCount64() + delay;
++
++    if (!log->event || (log->flush_time && log->flush_time <= time)) return;
++    log->flush_time = time;
++    SetEvent( log->event );
++}
++
+ /* the changes of a transaction are durable when the log is flushed up to ses->last_commit */
+ JET_ERR log_commit( struct session *ses )
+ {
+@@ -815,6 +837,7 @@ JET_ERR log_open( struct instance *inst, JET_GRBIT grbit )
+     }
+     log->enabled = TRUE;
+     if ((err = new_generation( inst ))) goto done;
++    log->reported = log->flushed;
+     log->event = CreateEventW( NULL, FALSE, FALSE, NULL );
+     log->thread = CreateThread( NULL, 0, flush_thread, inst, 0, NULL );
+     if (!log->event || !log->thread) err = JET_errOutOfThreads;
+diff --git a/dlls/esent/main.c b/dlls/esent/main.c
+index 4a7b3af9..a7f6d7dd 100644
+--- a/dlls/esent/main.c
++++ b/dlls/esent/main.c
+@@ -206,6 +206,31 @@ static void leave_instance( struct instance *inst )
+     LeaveCriticalSection( &inst->cs );
+ }
+ 
++static void get_commit_id( const struct instance *inst, ULONGLONG commit, JET_COMMIT_ID *id )
++{
++    memset( id, 0, sizeof(*id) );
++    id->signLog = inst->log.sign;
++    id->commitId = commit;
++}
++
++/* Tell the application which transactions are durable now. The lock of the instance should not be held. */
++void report_commits( struct instance *inst )
++{
++    JET_PFNDURABLECOMMITCALLBACK callback = (JET_PFNDURABLECOMMITCALLBACK)param_value( inst, JET_paramDurableCommitCallback );
++    JET_COMMIT_ID id;
++    BOOL report;
++
++    if (!callback) return;
++    EnterCriticalSection( &inst->cs );
++    if ((report = inst->log.enabled && inst->log.flushed > inst->log.reported))
++    {
++        inst->log.reported = inst->log.flushed;
++        get_commit_id( inst, inst->log.flushed, &id );
++    }
++    LeaveCriticalSection( &inst->cs );
++    if (report) callback( inst->handle, &id, 0 );
++}
++
+ /* Release the lock of an instance while waiting. Only possible when it isn't held recursively. */
+ void suspend_instance( struct instance *inst )
+ {
+@@ -272,8 +297,11 @@ static void safe_point( struct instance *inst )
+ 
+ void unlock_instance( struct instance *inst )
+ {
++    BOOL outer = inst->depth == 1;
++
+     safe_point( inst );
+     leave_instance( inst );
++    if (outer) report_commits( inst );
+     release_instance( inst );
+ }
+ 
+@@ -395,6 +423,7 @@ JET_ERR session_create( struct instance *inst, struct session **ret )
+     ses->inst = inst;
+     ses->context = ses->trx_context = JET_sesidNil;
+     ses->commit_grbit = param_int( inst, JET_paramCommitDefault );
++    ses->operation.ulUserID = 0x80000000;  /* not set */
+     list_init( &ses->vers );
+     list_init( &ses->cursors );
+     list_init( &ses->escrow );
+@@ -451,6 +480,7 @@ JET_ERR session_free( struct session *ses )
+     inst->session_count--;
+     free_handle( ses->handle );
+     for (i = 0; i < ARRAY_SIZE(ses->buffers); i++) free( ses->buffers[i].data );
++    free( ses->commit_context );
+     if (!list_empty( &ses->vers ))
+     {
+         /* after an error the versions belong to a transaction that has to be reverted by the recovery */
+@@ -929,6 +959,7 @@ JET_ERR WINAPI JetTerm2( JET_INSTANCE instance, JET_GRBIT grbit )
+             cache_drop_db( inst, db );
+             db_free( db );
+         }
++        report_commits( inst );
+         log_close( inst, !dirty );
+         ver_destroy( inst );
+         cache_destroy( inst );
+@@ -1347,6 +1378,10 @@ JET_ERR WINAPI JetGetSessionParameter( JET_SESID sesid, ULONG id, void *param, U
+         data = &ses->commit_grbit;
+         len = sizeof(ses->commit_grbit);
+         break;
++    case 4098 /* JET_sesparamCommitGenericContext */:
++        data = ses->commit_context ? ses->commit_context : (BYTE *)"";
++        len = ses->commit_context_len;
++        break;
+     case JET_sesparamTransactionLevel:
+         data = &level;
+         len = sizeof(level);
+@@ -1367,7 +1402,7 @@ JET_ERR WINAPI JetGetSessionParameter( JET_SESID sesid, ULONG id, void *param, U
+     if (!err)
+     {
+         if (actual) *actual = len;
+-        if (param && size < len) err = JET_errInvalidBufferSize;
++        if (param && size < len) err = JET_errBufferTooSmall;
+         else if (param) memcpy( param, data, len );
+     }
+     return unlock_session( ses, err );
+@@ -1393,6 +1428,17 @@ JET_ERR WINAPI JetSetSessionParameter( JET_SESID sesid, ULONG id, void *param, U
+         data = &ses->commit_grbit;
+         len = sizeof(ses->commit_grbit);
+         break;
++    case 4098 /* JET_sesparamCommitGenericContext */:
++        /* it would be added to the log, which can only be read by the engine */
++        ses->commit_context_len = 0;
++        if (size > 30000) err = JET_errInvalidBufferSize;
++        else if (!(data = realloc( ses->commit_context, size + 1 ))) err = JET_errOutOfMemory;
++        else
++        {
++            ses->commit_context = data;
++            ses->commit_context_len = len = size;
++        }
++        break;
+     case JET_sesparamTransactionLevel:
+         err = JET_errFeatureNotAvailable;
+         break;
+@@ -1477,13 +1523,11 @@ JET_ERR WINAPI JetCommitTransaction2( JET_SESID sesid, JET_GRBIT grbit, ULONG ti
+     {
+         BOOL outer = ses->level == 1;
+ 
++        ses->flush_delay = timeout;
+         err = session_commit( ses, grbit );
+-        if (!err && outer && id)
+-        {
+-            memset( id, 0, sizeof(*id) );
+-            id->signLog = inst->log.sign;
+-            id->commitId = ses->last_commit;
+-        }
++        ses->flush_delay = 0;
++        /* the transaction is durable when a larger number has been reported */
++        if (!err && outer && id) get_commit_id( inst, ses->last_commit ? ses->last_commit - 1 : 0, id );
+     }
+     return unlock_session( ses, err );
+ }
+diff --git a/dlls/esent/params.c b/dlls/esent/params.c
+index 5afab43c..1cde575b 100644
+--- a/dlls/esent/params.c
++++ b/dlls/esent/params.c
+@@ -175,7 +175,7 @@ static const struct
+     [JET_paramMinDataForXpress] = { PARAM_INT, ADV | GLOBAL | GINIT, 0, MAX_INT, 1024 },
+     [JET_paramEnableShrinkDatabase] = { PARAM_INT, INIT, 0, 0xffff, JET_bitShrinkDatabaseOff },
+     [JET_paramProcessFriendlyName] = { PARAM_STR, GLOBAL | GINIT, 0, 64, 0, L"" },
+-    [JET_paramDurableCommitCallback] = { PARAM_PTR, ADV | INIT, 0, ANY, 0 },
++    [JET_paramDurableCommitCallback] = { PARAM_PTR, INIT, 0, ANY, 0 },
+     [JET_paramEnableSqm] = { PARAM_INT, INIT, 0, 2, 0 },
+     [JET_paramConfigStoreSpec] = { PARAM_STR, INIT, 0, 259, 0, L"" },
+ };
+diff --git a/dlls/esent/tests/esent.c b/dlls/esent/tests/esent.c
+index dda68363..da36cd82 100644
+--- a/dlls/esent/tests/esent.c
++++ b/dlls/esent/tests/esent.c
+@@ -30,6 +30,9 @@
+ #include "wine/test.h"
+ 
+ static WCHAR dir[MAX_PATH], db_path[MAX_PATH];
++static JET_COMMIT_ID last_commit;
++static JET_INSTANCE last_commit_inst;
++static HANDLE commit_event;
+ 
+ #define ok_err( err, expect ) ok_err_( __LINE__, err, expect )
+ static void ok_err_( int line, JET_ERR err, JET_ERR expect )
+@@ -1810,6 +1813,95 @@ static LONG get_list_long( JET_SESID ses, JET_TABLEID table, JET_COLUMNID id )
+     return val;
+ }
+ 
++static JET_ERR WINAPI commit_callback( JET_INSTANCE inst, JET_COMMIT_ID *id, JET_GRBIT grbit )
++{
++    last_commit_inst = inst;
++    if (!grbit) last_commit = *id;
++    if (commit_event) SetEvent( commit_event );
++    return JET_errSuccess;
++}
++
++static void test_durable_commits(void)
++{
++    JET_OPERATIONCONTEXT context = { 0 };
++    JET_INSTANCE inst = 0;
++    JET_COMMIT_ID id, id2;
++    JET_SESID ses;
++    JET_DBID db;
++    JET_TABLEID table;
++    JET_COLUMNID col;
++    ULONG size, time;
++    BYTE buf[8];
++
++    commit_event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    ok_err( JetCreateInstanceW( &inst, L"durable" ), JET_errSuccess );
++    ok_err( JetSetSystemParameterW( &inst, 0, JET_paramSystemPath, 0, dir ), JET_errSuccess );
++    ok_err( JetSetSystemParameterW( &inst, 0, JET_paramLogFilePath, 0, dir ), JET_errSuccess );
++    ok_err( JetSetSystemParameterW( &inst, 0, JET_paramTempPath, 0, dir ), JET_errSuccess );
++    ok_err( JetSetSystemParameterW( &inst, 0, JET_paramDurableCommitCallback, (JET_API_PTR)commit_callback, NULL ), JET_errSuccess );
++    ok_err( JetInit( &inst ), JET_errSuccess );
++    ok_err( JetBeginSessionW( inst, &ses, NULL, NULL ), JET_errSuccess );
++    ok_err( JetCreateDatabaseW( ses, db_path, NULL, &db, JET_bitDbOverwriteExisting ), JET_errSuccess );
++    ok_err( JetCreateTableW( ses, db, L"table", 0, 0, &table ), JET_errSuccess );
++    col = add_column( ses, table, L"value", JET_coltypLong, 0, 0, 0, NULL, 0 );
++
++    ok_err( JetBeginTransaction( ses ), JET_errSuccess );
++    insert_long( ses, table, col, 1 );
++    memset( &id, 0xcc, sizeof(id) );
++    memset( &last_commit, 0, sizeof(last_commit) );
++    ok_err( JetCommitTransaction2( ses, 0, 0, &id ), JET_errSuccess );
++    ok( last_commit_inst == inst, "got instance %#Ix\n", last_commit_inst );
++    ok( !memcmp( &last_commit.signLog, &id.signLog, sizeof(id.signLog) ), "different signatures\n" );
++    ok( last_commit.commitId > id.commitId, "transaction isn't durable\n" );
++
++    /* the log is written after the specified time */
++    ResetEvent( commit_event );
++    time = GetTickCount();
++    ok_err( JetBeginTransaction( ses ), JET_errSuccess );
++    insert_long( ses, table, col, 2 );
++    ok_err( JetCommitTransaction2( ses, JET_bitCommitLazyFlush, 60000, &id2 ), JET_errSuccess );
++    ok( id2.commitId > id.commitId, "commit numbers have to increase\n" );
++    ok( last_commit.commitId <= id2.commitId, "transaction is durable\n" );
++    ok_err( JetBeginTransaction( ses ), JET_errSuccess );
++    insert_long( ses, table, col, 3 );
++    ok_err( JetCommitTransaction2( ses, JET_bitCommitLazyFlush, 500, &id2 ), JET_errSuccess );
++    ok( last_commit.commitId <= id2.commitId, "transaction is durable\n" );
++    ok( !WaitForSingleObject( commit_event, 10000 ), "no callback\n" );
++    time = GetTickCount() - time;
++    ok( time >= 400 && time < 10000, "got %lu ms\n", time );
++    ok( last_commit.commitId > id2.commitId, "transaction isn't durable\n" );
++
++    ok_err( JetBeginTransaction( ses ), JET_errSuccess );
++    insert_long( ses, table, col, 4 );
++    ok_err( JetCommitTransaction2( ses, JET_bitCommitLazyFlush, 60000, &id2 ), JET_errSuccess );
++    ok( last_commit.commitId <= id2.commitId, "transaction is durable\n" );
++    ok_err( JetCommitTransaction( ses, JET_bitWaitLastLevel0Commit ), JET_errSuccess );
++    ok( last_commit.commitId > id2.commitId, "transaction isn't durable\n" );
++
++    /* parameters of the session */
++    ok_err( JetGetSessionParameter( ses, JET_sesparamOperationContext, &context, sizeof(context), &size ), JET_errSuccess );
++    ok( size == sizeof(context) && context.ulUserID == 0x80000000 && !context.nOperationID, "got user %#lx\n", context.ulUserID );
++    context.ulUserID = 5;
++    context.nOperationID = 7;
++    ok_err( JetSetSessionParameter( ses, JET_sesparamOperationContext, &context, sizeof(context) - 1 ), JET_errInvalidBufferSize );
++    ok_err( JetSetSessionParameter( ses, JET_sesparamOperationContext, &context, sizeof(context) ), JET_errSuccess );
++    memset( &context, 0, sizeof(context) );
++    ok_err( JetGetSessionParameter( ses, JET_sesparamOperationContext, &context, sizeof(context), NULL ), JET_errSuccess );
++    ok( context.ulUserID == 5 && context.nOperationID == 7, "got user %#lx, operation %u\n", context.ulUserID, context.nOperationID );
++    ok_err( JetSetSessionParameter( ses, 4098, (void *)"abc", 3 ), JET_errSuccess );
++    ok_err( JetGetSessionParameter( ses, 4098, buf, sizeof(buf), &size ), JET_errSuccess );
++    ok( size == 3 && !memcmp( buf, "abc", 3 ), "got %lu bytes\n", size );
++    ok_err( JetSetSessionParameter( ses, 4098, NULL, 0 ), JET_errSuccess );
++    ok_err( JetGetSessionParameter( ses, 4098, buf, sizeof(buf), &size ), JET_errSuccess );
++    ok( !size, "got %lu bytes\n", size );
++    ok_err( JetSetSessionParameter( ses, 5000, buf, 4 ), JET_errInvalidSesparamId );
++
++    close_db( inst, ses );
++    CloseHandle( commit_event );
++    commit_event = 0;
++    delete_files( dir );
++}
++
+ static void test_info(void)
+ {
+     WCHAR name[JET_cbNameMost + 1], str[100];
+@@ -2363,6 +2455,7 @@ START_TEST(esent)
+     test_long_values();
+     test_templates();
+     test_temp_tables();
++    test_durable_commits();
+     test_info();
+     test_compact();
+     test_resize();
+diff --git a/dlls/esent/version.c b/dlls/esent/version.c
+index e957e5d8..9edad7fa 100644
+--- a/dlls/esent/version.c
++++ b/dlls/esent/version.c
+@@ -1039,7 +1039,7 @@ JET_ERR trx_commit( struct session *ses, JET_GRBIT grbit )
+             {
+                 if ((err = log_flush( inst, ses->last_commit, inst->depth <= 1 ))) return err;
+             }
+-            else if (inst->log.event) SetEvent( inst->log.event );
++            else log_flush_later( inst, ses->flush_delay ? ses->flush_delay : LAZY_FLUSH_DELAY );
+         }
+     }
+     ses->level = 0;
+-- 
+2.43.0
+

@@ -1,0 +1,447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 17:52:12 +0000
+Subject: [PATCH] winhttp: Only send cookies to the servers that they are for.
+
+Domains were compared as parts of names, cookies for foreign domains were accepted, and Secure, Expires and Max-Age were ignored.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/winhttp/cookie.c          | 226 ++++++++++++++++++++++-----------
+ dlls/winhttp/request.c         |  42 +++++-
+ dlls/winhttp/session.c         |   1 +
+ dlls/winhttp/tests/winhttp.c   |   2 +-
+ dlls/winhttp/winhttp_private.h |   3 +-
+ 5 files changed, 199 insertions(+), 75 deletions(-)
+
+diff --git a/dlls/winhttp/cookie.c b/dlls/winhttp/cookie.c
+index 12c6073d..227d18ba 100644
+--- a/dlls/winhttp/cookie.c
++++ b/dlls/winhttp/cookie.c
+@@ -36,6 +36,8 @@ struct cookie
+     WCHAR *name;
+     WCHAR *value;
+     WCHAR *path;
++    BOOL secure;       /* not to be sent without encryption */
++    ULONGLONG expires; /* 0 if it's one of the session */
+ };
+ 
+ struct domain
+@@ -45,7 +47,7 @@ struct domain
+     struct list cookies;
+ };
+ 
+-static struct domain *add_domain( struct session *session, WCHAR *name )
++static struct domain *add_domain( struct session *session, const WCHAR *name )
+ {
+     struct domain *domain;
+ 
+@@ -82,13 +84,40 @@ static struct cookie *find_cookie( struct domain *domain, const WCHAR *path, con
+     return NULL;
+ }
+ 
+-static BOOL domain_match( const WCHAR *name, struct domain *domain, BOOL partial )
++/* a domain includes everything below it */
++static BOOL is_in_domain( const WCHAR *host, const WCHAR *domain )
+ {
+-    TRACE("comparing %s with %s\n", debugstr_w(name), debugstr_w(domain->name));
++    size_t len = wcslen( host ), len_domain = wcslen( domain );
+ 
+-    if (partial && !wcsstr( name, domain->name )) return FALSE;
+-    else if (!partial && wcscmp( name, domain->name )) return FALSE;
+-    return TRUE;
++    TRACE( "comparing %s with %s\n", debugstr_w(host), debugstr_w(domain) );
++
++    if (len < len_domain || wcsicmp( host + len - len_domain, domain )) return FALSE;
++    if (len == len_domain) return TRUE;
++    if (!len_domain || host[len - len_domain - 1] != '.') return FALSE;
++    /* there's nothing below an address */
++    return !wcschr( host, ':' ) && host[wcsspn( host, L"0123456789." )];
++}
++
++static BOOL is_in_path( const WCHAR *path, const WCHAR *cookie_path )
++{
++    size_t len = wcslen( cookie_path );
++
++    if (wcsncmp( path, cookie_path, len )) return FALSE;
++    return !len || cookie_path[len - 1] == '/' || !path[len] || wcschr( L"/?#", path[len] );
++}
++
++/* whether a server is allowed to set a cookie for a domain; a whole top-level domain isn't the server's */
++static BOOL is_own_domain( const WCHAR *host, const WCHAR *domain )
++{
++    return is_in_domain( host, domain ) && (wcschr( domain, '.' ) || !wcsicmp( host, domain ));
++}
++
++static ULONGLONG get_current_time(void)
++{
++    FILETIME ft;
++
++    GetSystemTimeAsFileTime( &ft );
++    return ft.dwLowDateTime | (ULONGLONG)ft.dwHighDateTime << 32;
+ }
+ 
+ static void free_cookie( struct cookie *cookie )
+@@ -133,7 +162,7 @@ void destroy_cookies( struct session *session )
+     }
+ }
+ 
+-static BOOL add_cookie( struct session *session, struct cookie *cookie, WCHAR *domain_name, WCHAR *path )
++static BOOL add_cookie( struct session *session, struct cookie *cookie, const WCHAR *domain_name, const WCHAR *path )
+ {
+     struct domain *domain = NULL;
+     struct cookie *old_cookie;
+@@ -146,13 +175,18 @@ static BOOL add_cookie( struct session *session, struct cookie *cookie, WCHAR *d
+     LIST_FOR_EACH( item, &session->cookie_cache )
+     {
+         domain = LIST_ENTRY( item, struct domain, entry );
+-        if (domain_match( domain_name, domain, FALSE )) break;
++        if (!wcsicmp( domain_name, domain->name )) break;
+         domain = NULL;
+     }
+     if (!domain) domain = add_domain( session, domain_name );
+     else if ((old_cookie = find_cookie( domain, path, cookie->name ))) delete_cookie( old_cookie );
+ 
+-    if (domain)
++    if (domain && cookie->expires && cookie->expires <= get_current_time())
++    {
++        TRACE( "deleting %s\n", debugstr_w(cookie->name) );
++        free_cookie( cookie );
++    }
++    else if (domain)
+     {
+         list_add_head( &domain->cookies, &cookie->entry );
+         TRACE("domain %s path %s <- %s=%s\n", debugstr_w(domain_name), debugstr_w(cookie->path),
+@@ -264,12 +298,55 @@ static struct attr *parse_attr( const WCHAR *str, int *used )
+     return attr;
+ }
+ 
++static void free_replaced_attr( struct attr **ptr, struct attr *attr )
++{
++    free_attr( *ptr );
++    *ptr = attr;
++}
++
++/* the directory of a request */
++static WCHAR *get_default_path( const WCHAR *path )
++{
++    size_t len = wcscspn( path, L"?#" );
++    WCHAR *ret;
++
++    while (len && path[len - 1] != '/') len--;
++    if (len > 1) len--; /* without the slash */
++
++    if (!(ret = malloc( (len + 2) * sizeof(WCHAR) ))) return NULL;
++    if (len) memcpy( ret, path, len * sizeof(WCHAR) );
++    else ret[len++] = '/';
++    ret[len] = 0;
++    return ret;
++}
++
++static ULONGLONG get_expiry_time( const struct attr *expires, const struct attr *max_age )
++{
++    SYSTEMTIME st;
++    FILETIME ft;
++    __int64 seconds;
++
++    if (max_age && max_age->value && (iswdigit( max_age->value[0] ) || max_age->value[0] == '-'))
++    {
++        seconds = _wcstoi64( max_age->value, NULL, 10 );
++        if (seconds <= 0) return 1;
++        return get_current_time() + min( seconds, 0x7fffffff ) * 10000000;
++    }
++    if (expires && expires->value && WinHttpTimeToSystemTime( expires->value, &st ))
++    {
++        if (st.wYear < 70) st.wYear += 2000;
++        else if (st.wYear < 100) st.wYear += 1900;
++        if (SystemTimeToFileTime( &st, &ft )) return ft.dwLowDateTime | (ULONGLONG)ft.dwHighDateTime << 32;
++    }
++    return 0;
++}
++
+ BOOL set_cookies( struct request *request, const WCHAR *cookies )
+ {
+     BOOL ret = FALSE;
+-    WCHAR *buffer, *p;
+-    WCHAR *cookie_domain = NULL, *cookie_path = NULL;
+-    struct attr *attr, *domain = NULL, *path = NULL;
++    WCHAR *buffer, *p, *default_path = NULL;
++    const WCHAR *cookie_domain, *cookie_path;
++    struct attr *attr, *domain = NULL, *path = NULL, *expires = NULL, *max_age = NULL;
+     struct session *session = request->connect->session;
+     struct cookie *cookie;
+     int len, used;
+@@ -287,98 +364,103 @@ BOOL set_cookies( struct request *request, const WCHAR *cookies )
+     len = lstrlenW( p );
+     while (len && (attr = parse_attr( p, &used )))
+     {
+-        if (!wcsicmp( attr->name, L"domain" ))
+-        {
+-            domain = attr;
+-            cookie_domain = attr->value;
+-        }
+-        else if (!wcsicmp( attr->name, L"path" ))
+-        {
+-            path = attr;
+-            cookie_path = attr->value;
+-        }
++        if (!wcsicmp( attr->name, L"domain" )) free_replaced_attr( &domain, attr );
++        else if (!wcsicmp( attr->name, L"path" )) free_replaced_attr( &path, attr );
++        else if (!wcsicmp( attr->name, L"expires" )) free_replaced_attr( &expires, attr );
++        else if (!wcsicmp( attr->name, L"max-age" )) free_replaced_attr( &max_age, attr );
+         else
+         {
+-            FIXME( "unhandled attribute %s\n", debugstr_w(attr->name) );
++            if (!wcsicmp( attr->name, L"secure" )) cookie->secure = TRUE;
++            else TRACE( "ignoring attribute %s\n", debugstr_w(attr->name) );
+             free_attr( attr );
+         }
+         len -= used;
+         p += used;
+     }
+-    if (!cookie_domain && !(cookie_domain = wcsdup( request->connect->servername ))) goto end;
+-    if (!cookie_path && !(cookie_path = wcsdup( request->path ))) goto end;
+ 
+-    if ((p = wcsrchr( cookie_path, '/' )) && p != cookie_path) *p = 0;
++    cookie_domain = request->hostname;
++    if (domain && domain->value)
++    {
++        const WCHAR *name = domain->value;
++
++        if (name[0] == '.') name++;
++        if (name[0] && !is_own_domain( request->hostname, name ))
++        {
++            WARN( "%s can't set a cookie for %s\n", debugstr_w(request->hostname), debugstr_w(name) );
++            goto end;
++        }
++        if (name[0]) cookie_domain = name;
++    }
++
++    if (path && path->value && path->value[0] == '/') cookie_path = path->value;
++    else if (!(cookie_path = default_path = get_default_path( request->path ))) goto end;
++
++    cookie->expires = get_expiry_time( expires, max_age );
+     ret = add_cookie( session, cookie, cookie_domain, cookie_path );
+ 
+ end:
+     if (!ret) free_cookie( cookie );
+-    if (domain) free_attr( domain );
+-    else free( cookie_domain );
+-    if (path) free_attr( path );
+-    else free( cookie_path );
++    free_attr( domain );
++    free_attr( path );
++    free_attr( expires );
++    free_attr( max_age );
++    free( default_path );
+     free( buffer );
+     return ret;
+ }
+ 
+-DWORD add_cookie_headers( struct request *request )
++/* Returns the cookies for a request in the form "name=value; name=value", or NULL if there are none. */
++DWORD get_cookies( struct request *request, WCHAR **ret_cookies )
+ {
+-    struct list *domain_cursor;
++    BOOL is_secure = request->hdr.flags & WINHTTP_FLAG_SECURE;
+     struct session *session = request->connect->session;
++    unsigned int len = 0, size = 0, len_cookie;
+     DWORD ret = ERROR_SUCCESS;
++    struct cookie *cookie, *next;
++    struct domain *domain;
++    ULONGLONG now = get_current_time();
++    WCHAR *str = NULL, *tmp;
+ 
+     EnterCriticalSection( &session->cs );
+ 
+-    LIST_FOR_EACH( domain_cursor, &session->cookie_cache )
++    LIST_FOR_EACH_ENTRY( domain, &session->cookie_cache, struct domain, entry )
+     {
+-        struct domain *domain = LIST_ENTRY( domain_cursor, struct domain, entry );
+-        if (domain_match( request->connect->servername, domain, TRUE ))
+-        {
+-            struct list *cookie_cursor;
+-            TRACE("found domain %s\n", debugstr_w(domain->name));
++        if (!is_in_domain( request->hostname, domain->name )) continue;
+ 
+-            LIST_FOR_EACH( cookie_cursor, &domain->cookies )
++        LIST_FOR_EACH_ENTRY_SAFE( cookie, next, &domain->cookies, struct cookie, entry )
++        {
++            if (cookie->expires && cookie->expires <= now)
+             {
+-                struct cookie *cookie = LIST_ENTRY( cookie_cursor, struct cookie, entry );
+-
+-                TRACE("comparing path %s with %s\n", debugstr_w(request->path), debugstr_w(cookie->path));
++                delete_cookie( cookie );
++                continue;
++            }
++            if ((cookie->secure && !is_secure) || !is_in_path( request->path, cookie->path )) continue;
+ 
+-                if (wcsstr( request->path, cookie->path ) == request->path)
++            len_cookie = wcslen( cookie->name ) + 4; /* "; ", "=" and the terminating null */
++            if (cookie->value) len_cookie += wcslen( cookie->value );
++            if (len + len_cookie > size)
++            {
++                size = max( size * 2, len + len_cookie );
++                if (!(tmp = realloc( str, size * sizeof(WCHAR) )))
+                 {
+-                    static const WCHAR cookieW[] = {'C','o','o','k','i','e',':',' '};
+-                    int len, len_cookie = ARRAY_SIZE( cookieW ), len_name = lstrlenW( cookie->name );
+-                    WCHAR *header;
+-
+-                    len = len_cookie + len_name;
+-                    if (cookie->value) len += lstrlenW( cookie->value ) + 1;
+-                    if (!(header = malloc( (len + 1) * sizeof(WCHAR) )))
+-                    {
+-                        LeaveCriticalSection( &session->cs );
+-                        return ERROR_OUTOFMEMORY;
+-                    }
+-
+-                    memcpy( header, cookieW, len_cookie * sizeof(WCHAR) );
+-                    lstrcpyW( header + len_cookie, cookie->name );
+-                    if (cookie->value)
+-                    {
+-                        header[len_cookie + len_name] = '=';
+-                        lstrcpyW( header + len_cookie + len_name + 1, cookie->value );
+-                    }
+-
+-                    TRACE("%s\n", debugstr_w(header));
+-                    ret = add_request_headers( request, header, len,
+-                                               WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON );
+-                    free( header );
+-                    if (ret)
+-                    {
+-                        LeaveCriticalSection( &session->cs );
+-                        return ret;
+-                    }
++                    ret = ERROR_OUTOFMEMORY;
++                    goto end;
+                 }
++                str = tmp;
+             }
++            len += swprintf( str + len, size - len, L"%s%s%s%s", len ? L"; " : L"", cookie->name,
++                             cookie->value ? L"=" : L"", cookie->value ? cookie->value : L"" );
+         }
+     }
+ 
++end:
+     LeaveCriticalSection( &session->cs );
++    if (ret)
++    {
++        free( str );
++        str = NULL;
++    }
++    TRACE( "%s\n", debugstr_w(str) );
++    *ret_cookies = str;
+     return ret;
+ }
+diff --git a/dlls/winhttp/request.c b/dlls/winhttp/request.c
+index 9cc5d393..ee9d9f39 100644
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -2710,6 +2710,46 @@ static char *build_wire_request( struct request *request, DWORD *len )
+     return ret;
+ }
+ 
++/* Puts the cookies of the session into the request, and takes out those of an earlier one, which may have been for
++ * another server. */
++static DWORD update_cookies( struct request *request )
++{
++    WCHAR *value, *p, *cookies;
++    int index;
++    DWORD ret;
++    size_t len;
++
++    if (request->cookies && (index = get_header_index( request, L"Cookie", 0, TRUE )) >= 0 &&
++        (p = wcsstr( request->headers[index].value, request->cookies )))
++    {
++        value = request->headers[index].value;
++        len = wcslen( request->cookies );
++        if (p == value && !p[len]) delete_header( request, index );
++        else
++        {
++            if (p >= value + 2)
++            {
++                p -= 2; /* "; " */
++                len += 2;
++            }
++            else while (p[len] == ';' || p[len] == ' ') len++;
++            memmove( p, p + len, (wcslen( p + len ) + 1) * sizeof(WCHAR) );
++        }
++    }
++    free( request->cookies );
++    request->cookies = NULL;
++
++    if (request->hdr.disable_flags & WINHTTP_DISABLE_COOKIES) return ERROR_SUCCESS;
++    if ((ret = get_cookies( request, &cookies )) || !cookies) return ret;
++
++    if ((ret = process_header( request, L"Cookie", cookies,
++                               WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON, TRUE )))
++        free( cookies );
++    else
++        request->cookies = cookies;
++    return ret;
++}
++
+ static WCHAR *create_websocket_key(void)
+ {
+     WCHAR *ret;
+@@ -2823,7 +2863,7 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD
+         else if (request->hdr.decompression == WINHTTP_DECOMPRESSION_FLAG_DEFLATE) wcscpy( encoding, L"deflate" );
+         process_header( request, L"Accept-Encoding", encoding, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE, TRUE );
+     }
+-    if (!(request->hdr.disable_flags & WINHTTP_DISABLE_COOKIES) && (ret = add_cookie_headers( request )))
++    if ((ret = update_cookies( request )))
+     {
+         WARN( "failed to add cookie headers: %lu\n", ret );
+         goto end;
+diff --git a/dlls/winhttp/session.c b/dlls/winhttp/session.c
+index ff0c4f4b..980db60c 100644
+--- a/dlls/winhttp/session.c
++++ b/dlls/winhttp/session.c
+@@ -931,6 +931,7 @@ static void request_destroy( struct object_header *hdr )
+     free( request->verb );
+     free( request->path );
+     free( request->send_version );
++    free( request->cookies );
+     free( request->version );
+     free( request->reply );
+     free( request->raw_headers );
+diff --git a/dlls/winhttp/tests/winhttp.c b/dlls/winhttp/tests/winhttp.c
+index b7152e69..62d082d4 100644
+--- a/dlls/winhttp/tests/winhttp.c
++++ b/dlls/winhttp/tests/winhttp.c
+@@ -4365,7 +4365,7 @@ static void test_cookies( int port )
+     size = sizeof(status);
+     ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &size, NULL );
+     ok( ret, "failed to query status code %lu\n", GetLastError() );
+-    todo_wine ok( status == HTTP_STATUS_BAD_REQUEST, "request failed unexpectedly %lu\n", status );
++    ok( status == HTTP_STATUS_BAD_REQUEST, "request failed unexpectedly %lu\n", status );
+ 
+     WinHttpCloseHandle( req );
+     WinHttpCloseHandle( con );
+diff --git a/dlls/winhttp/winhttp_private.h b/dlls/winhttp/winhttp_private.h
+index de96de26..0100e701 100644
+--- a/dlls/winhttp/winhttp_private.h
++++ b/dlls/winhttp/winhttp_private.h
+@@ -277,6 +277,7 @@ struct request
+     struct netconn_stream netconn_stream;
+     struct header *headers;
+     DWORD num_headers;
++    WCHAR *cookies; /* the part of the request's Cookie header that's from the session */
+     struct authinfo *authinfo;
+     struct authinfo *proxy_authinfo;
+     BOOL in_handshake; /* the next message of a login has to be sent over the same connection */
+@@ -478,7 +479,7 @@ const void *netconn_get_certificate( struct netconn * );
+ int netconn_get_cipher_strength( struct netconn * );
+ 
+ BOOL set_cookies( struct request *, const WCHAR * );
+-DWORD add_cookie_headers( struct request * );
++DWORD get_cookies( struct request *, WCHAR ** );
+ DWORD add_request_headers( struct request *, const WCHAR *, DWORD, DWORD );
+ void destroy_cookies( struct session * );
+ BOOL is_proxy_bypassed( struct request *, const WCHAR * );
+-- 
+2.43.0
+

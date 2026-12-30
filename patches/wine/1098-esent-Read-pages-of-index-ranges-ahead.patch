@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 16:14:06 +0000
+Subject: [PATCH] esent: Read pages of index ranges ahead.
+
+JetPrereadIndexRanges and JetPrereadKeys only checked the parameters. They load
+up to 128 pages now, optionally with the long values of the records.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/esent/btree.c         |  34 +++++++
+ dlls/esent/cache.c         |  12 +++
+ dlls/esent/cursor.c        | 204 ++++++++++++++++++++++++++++++++++---
+ dlls/esent/esent_private.h |   3 +
+ dlls/esent/lv.c            |  13 +++
+ dlls/esent/tests/esent.c   |  28 +++++
+ 6 files changed, 279 insertions(+), 15 deletions(-)
+
+diff --git a/dlls/esent/btree.c b/dlls/esent/btree.c
+index 595f1666..4ece499c 100644
+--- a/dlls/esent/btree.c
++++ b/dlls/esent/btree.c
+@@ -220,6 +220,40 @@ JET_ERR bt_leaf_prev( struct tree *tree, struct page **page )
+     return err;
+ }
+ 
++/* Read the pages with the keys from start to end, starting with the first or the last one. The pages are counted. */
++static JET_ERR preread_children( struct tree *tree, ULONG pgno, UINT depth, const BYTE *start, UINT start_len, const BYTE *end, UINT end_len,
++                                 BOOL forward, ULONG max, ULONG *count )
++{
++    UINT first, last, i;
++    struct page *page;
++    BOOL exact;
++    JET_ERR err;
++
++    if (depth == MAX_DEPTH) return JET_errDatabaseCorrupted;
++    if ((err = page_get( tree->db, pgno, &page ))) return err;
++    if (!check_tree_page( tree, page, depth )) return JET_errDatabaseCorrupted;
++    if (page_is_leaf( page )) return JET_errSuccess;
++    first = min( page_search( tree, page, start, start_len, NULL, 0, &exact ), page_count( page ) - 1 );
++    last = min( page_search( tree, page, end, end_len, NULL, 0, &exact ), page_count( page ) - 1 );
++    for (i = first; i <= last && *count < max; i++)
++    {
++        ULONG child = page_get_child( page, forward ? i : last - (i - first) );
++
++        if (page_hdr( page )->flags & PAGE_PARENT_OF_LEAF)
++        {
++            page_preread( tree->db, child );
++            ++*count;
++        }
++        else if ((err = preread_children( tree, child, depth + 1, start, start_len, end, end_len, forward, max, count ))) return err;
++    }
++    return JET_errSuccess;
++}
++
++JET_ERR bt_preread( struct tree *tree, const BYTE *start, UINT start_len, const BYTE *end, UINT end_len, BOOL forward, ULONG max, ULONG *count )
++{
++    return preread_children( tree, tree->fdp, 0, start, start_len, end, end_len, forward, max, count );
++}
++
+ /***********************************************************************
+  *  splits
+  */
+diff --git a/dlls/esent/cache.c b/dlls/esent/cache.c
+index d29938b1..a0bc8e78 100644
+--- a/dlls/esent/cache.c
++++ b/dlls/esent/cache.c
+@@ -238,6 +238,18 @@ JET_ERR page_get( struct database *db, ULONG pgno, struct page **ret )
+     return JET_errSuccess;
+ }
+ 
++/* read a page that probably will be needed, errors are found when it is used */
++void page_preread( struct database *db, ULONG pgno )
++{
++    struct stats old = db->inst->stats;
++    struct page *page;
++
++    if (find_page( &db->inst->cache, db, pgno )) return;
++    page_get( db, pgno, &page );
++    old.prereads += db->inst->stats.reads - old.reads;
++    db->inst->stats = old;
++}
++
+ /* remember the contents of a page before it is changed */
+ JET_ERR page_modify( struct page *page )
+ {
+diff --git a/dlls/esent/cursor.c b/dlls/esent/cursor.c
+index a3fae800..b4497e5e 100644
+--- a/dlls/esent/cursor.c
++++ b/dlls/esent/cursor.c
+@@ -1872,6 +1872,140 @@ JET_ERR WINAPI JetGetCursorInfo( JET_SESID sesid, JET_TABLEID tableid, void *res
+     return unlock_session( ses, err );
+ }
+ 
++/***********************************************************************
++ *  prereading; the pages stay in the cache
++ */
++
++#define MAX_PREREAD_PAGES 128
++#define MAX_PREREAD_LVS   256
++
++struct preread_range
++{
++    BYTE *start, *end;
++    ULONG start_len, end_len;
++};
++
++static JET_ERR get_range_key( struct cursor *cursor, const JET_INDEX_COLUMN *columns, ULONG count, BOOL is_start, BYTE **key, ULONG *len )
++{
++    JET_ERR err;
++    ULONG i;
++
++    if (!columns || !count) return JET_errInvalidParameter;
++    for (i = 0; i < count; i++)
++    {
++        BOOL last = i == count - 1, prefix = columns[i].relop == JET_relopPrefixEquals;
++        JET_GRBIT grbit = i ? 0 : JET_bitNewKey;
++
++        if (columns[i].relop != JET_relopEquals && (!last || !prefix)) return JET_errInvalidParameter;
++        if (columns[i].grbit && (columns[i].grbit != JET_bitZeroLength || columns[i].cb)) return JET_errInvalidParameter;
++        if (columns[i].cb && !columns[i].pv) return JET_errInvalidParameter;
++        if (columns[i].grbit) grbit |= JET_bitKeyDataZeroLength;
++        if (last && prefix) grbit |= is_start ? JET_bitPartialColumnStartLimit : JET_bitPartialColumnEndLimit;
++        else if (last) grbit |= is_start ? JET_bitFullColumnStartLimit : JET_bitFullColumnEndLimit;
++        if ((err = make_key( cursor, columns[i].pv, columns[i].cb, grbit ))) return err;
++    }
++    if (!(*key = malloc( cursor->key_len + 1 ))) return JET_errOutOfMemory;
++    memcpy( *key, cursor->key, cursor->key_len );
++    *len = cursor->key_len;
++    return JET_errSuccess;
++}
++
++/* read the first pages of the long values of the records in the ranges */
++static JET_ERR preread_long_values( struct cursor *cursor, const struct preread_range *ranges, ULONG count, const JET_COLUMNID *columns,
++                                    ULONG column_count, BOOL forward, BOOL first_page )
++{
++    ULONG i, j, itag, values = 0, pages = 0;
++    struct tcur cur;
++    JET_ERR err = JET_errSuccess;
++    BOOL exact;
++
++    tcur_init( &cur, cursor->cur.tree );
++    for (i = 0; !err && i < count; i++)
++    {
++        const BYTE *limit = forward ? ranges[i].end : ranges[i].start;
++        ULONG limit_len = forward ? ranges[i].end_len : ranges[i].start_len;
++
++        if (forward) err = tcur_seek( cursor->ses, &cur, ranges[i].start, ranges[i].start_len, NULL, 0, &exact );
++        else err = tcur_seek( cursor->ses, &cur, ranges[i].end, ranges[i].end_len, NULL, 0, &exact );
++        /* the position is before the record */
++        if (!err) err = tcur_move( cursor->ses, &cur, forward || exact ? 1 : -1 );
++        while (!err)
++        {
++            int cmp = cmp_bytes( cur.key, cur.key_len, limit, limit_len );
++
++            if (forward ? cmp > 0 : cmp < 0) break;
++            for (j = 0; !err && j < column_count; j++)
++            {
++                const struct column *col = table_get_column( cursor->ses, cursor->table, columns[j] );
++
++                for (itag = 1; !err; itag++)
++                {
++                    struct value value;
++
++                    if (values >= MAX_PREREAD_LVS || pages >= MAX_PREREAD_PAGES) goto done;
++                    if (!col || rec_get_value( cursor->table, col, cur.rec, cur.rec_len, itag, &value ) || value.null) break;
++                    if (!value.separated) continue;
++                    values++;
++                    err = lv_preread( cursor->ses, cursor->table, value.data, value.len, first_page, MAX_PREREAD_PAGES, &pages );
++                }
++            }
++            if (!err) err = tcur_move( cursor->ses, &cur, forward ? 1 : -1 );
++        }
++        if (err == JET_errNoCurrentRecord || err == JET_errRecordNotFound) err = JET_errSuccess;
++    }
++done:
++    tcur_free( &cur );
++    return err;
++}
++
++static JET_ERR preread_ranges( struct cursor *cursor, struct preread_range *ranges, ULONG count, ULONG *ret, const JET_COLUMNID *columns,
++                               ULONG column_count, JET_GRBIT grbit )
++{
++    BOOL forward = !!(grbit & JET_bitPrereadForward);
++    ULONG i, pages = 0;
++    JET_ERR err;
++
++    if (column_count && !columns) return JET_errInvalidParameter;
++    if (column_count && cursor->index) return JET_errInvalidPreread;
++    for (i = 0; i < column_count; i++)
++    {
++        const struct column *col = table_get_column( cursor->ses, cursor->table, columns[i] );
++
++        if (!col) return JET_errColumnNotFound;
++        if (!is_long_type( col->type )) return JET_errMustBeSeparateLongValue;
++    }
++    for (i = 0; i < count; i++)
++    {
++        int cmp = cmp_bytes( ranges[i].start, ranges[i].start_len, ranges[i].end, ranges[i].end_len );
++
++        if (forward ? cmp > 0 : cmp < 0) return JET_errInvalidParameter;
++        if (!i || !ret) continue;
++        cmp = cmp_bytes( ranges[i - 1].end, ranges[i - 1].end_len, ranges[i].start, ranges[i].start_len );
++        if (forward ? cmp > 0 : cmp < 0) return JET_errInvalidParameter;
++    }
++    /* the smaller key is the start from here on */
++    for (i = 0; i < count && pages < MAX_PREREAD_PAGES; i++)
++    {
++        struct preread_range tmp = ranges[i];
++
++        if (!forward)
++        {
++            ranges[i].start = tmp.end;
++            ranges[i].start_len = tmp.end_len;
++            ranges[i].end = tmp.start;
++            ranges[i].end_len = tmp.start_len;
++        }
++        if ((err = bt_preread( current_pos( cursor )->tree, ranges[i].start, ranges[i].start_len, ranges[i].end, ranges[i].end_len,
++                               forward, MAX_PREREAD_PAGES, &pages )))
++            return err;
++    }
++    count = i;
++    if (column_count && (err = preread_long_values( cursor, ranges, count, columns, column_count, forward, !!(grbit & JET_bitPrereadFirstPage) )))
++        return err;
++    if (ret) *ret = count;
++    return JET_errSuccess;
++}
++
+ /***********************************************************************
+  *              JetPrereadKeys   (ESENT.@)
+  */
+@@ -1880,6 +2014,7 @@ JET_ERR WINAPI JetPrereadKeys( JET_SESID sesid, JET_TABLEID tableid, const void
+ {
+     struct session *ses;
+     struct cursor *cursor;
++    ULONG pages = 0;
+     JET_ERR err;
+     LONG i;
+ 
+@@ -1888,22 +2023,20 @@ JET_ERR WINAPI JetPrereadKeys( JET_SESID sesid, JET_TABLEID tableid, const void
+     if (preread) *preread = 0;
+     if ((err = lock_cursor( sesid, tableid, &ses, &cursor ))) return err;
+     if (count <= 0 || !keys || !sizes) err = JET_errInvalidParameter;
+-    else if (!(grbit & JET_bitPrereadForward) == !(grbit & JET_bitPrereadBackward)) err = JET_errInvalidGrbit;
+-    for (i = 1; !err && i < count; i++)
++    else if (grbit != JET_bitPrereadForward && grbit != JET_bitPrereadBackward) err = JET_errInvalidGrbit;
++    for (i = 0; !err && i < count; i++)
+     {
+-        int cmp = cmp_bytes( keys[i - 1], sizes[i - 1], keys[i], sizes[i] );
++        int cmp;
+ 
++        if (!keys[i]) err = JET_errInvalidParameter;
++        else if (!sizes[i] || sizes[i] > KEY_BUFFER_SIZE) err = JET_errInvalidBufferSize;
++        if (err || !i) continue;
++        cmp = cmp_bytes( keys[i - 1], sizes[i - 1], keys[i], sizes[i] );
+         if (grbit & JET_bitPrereadForward ? cmp > 0 : cmp < 0) err = JET_errInvalidParameter;
+     }
+-    /* the pages stay in the cache */
+-    for (i = 0; !err && i < min( count, 64 ); i++)
+-    {
+-        struct path path;
+-        BOOL exact;
+-
+-        err = bt_seek( current_pos( cursor )->tree, keys[i], sizes[i], NULL, 0, &path, &exact );
+-    }
+-    if (!err && preread) *preread = min( count, 64 );
++    for (i = 0; !err && i < count && pages < MAX_PREREAD_PAGES; i++)
++        err = bt_preread( current_pos( cursor )->tree, keys[i], sizes[i], keys[i], sizes[i], TRUE, MAX_PREREAD_PAGES, &pages );
++    if (!err && preread) *preread = i;
+     return unlock_session( ses, err );
+ }
+ 
+@@ -1913,16 +2046,57 @@ JET_ERR WINAPI JetPrereadKeys( JET_SESID sesid, JET_TABLEID tableid, const void
+ JET_ERR WINAPI JetPrereadIndexRanges( JET_SESID sesid, JET_TABLEID tableid, const JET_INDEX_RANGE *ranges, ULONG count, ULONG *preread,
+                                       const JET_COLUMNID *columns, ULONG column_count, JET_GRBIT grbit )
+ {
++    static const JET_GRBIT mask = JET_bitPrereadForward | JET_bitPrereadBackward | JET_bitPrereadFirstPage | JET_bitPrereadNormalizedKey;
++    struct preread_range *keys = NULL;
++    BOOL forward = !!(grbit & JET_bitPrereadForward);
+     struct session *ses;
+     struct cursor *cursor;
+     JET_ERR err;
++    ULONG i;
+ 
+     TRACE( "%#Ix, %#Ix, %p, %lu, %p, %p, %lu, %#lx\n", sesid, tableid, ranges, count, preread, columns, column_count, grbit );
+ 
+     if (preread) *preread = 0;
+     if ((err = lock_cursor( sesid, tableid, &ses, &cursor ))) return err;
+-    if (!ranges || !count) err = JET_errInvalidParameter;
+-    else if (!(grbit & JET_bitPrereadForward) == !(grbit & JET_bitPrereadBackward)) err = JET_errInvalidGrbit;
+-    else if (preread) *preread = count;
++    if (!ranges || !count || count > 0x10000) err = JET_errInvalidParameter;
++    else if (forward == !!(grbit & JET_bitPrereadBackward) || (grbit & ~mask)) err = JET_errInvalidGrbit;
++    else if (cursor->table->sorting) err = JET_errIllegalOperation;
++    else if (!(keys = calloc( count, sizeof(*keys) ))) err = JET_errOutOfMemory;
++    for (i = 0; !err && i < count; i++)
++    {
++        if (grbit & JET_bitPrereadNormalizedKey)
++        {
++            const JET_INDEX_COLUMN *start = ranges[i].rgStartColumns, *end = ranges[i].rgEndColumns;
++
++            if (ranges[i].cStartColumns != 1 || ranges[i].cEndColumns > 1 || !start || (ranges[i].cEndColumns && !end))
++            {
++                err = JET_errInvalidParameter;
++                break;
++            }
++            if (!ranges[i].cEndColumns) end = start;
++            keys[i].start = start->pv;
++            keys[i].start_len = start->cb;
++            keys[i].end = end->pv;
++            keys[i].end_len = end->cb;
++            if (!start->pv || !end->pv || start->cb > KEY_BUFFER_SIZE || end->cb > KEY_BUFFER_SIZE) err = JET_errInvalidParameter;
++            continue;
++        }
++        err = get_range_key( cursor, ranges[i].rgStartColumns, ranges[i].cStartColumns, forward, &keys[i].start, &keys[i].start_len );
++        if (err) break;
++        if (ranges[i].cEndColumns)
++            err = get_range_key( cursor, ranges[i].rgEndColumns, ranges[i].cEndColumns, !forward, &keys[i].end, &keys[i].end_len );
++        else
++            err = get_range_key( cursor, ranges[i].rgStartColumns, ranges[i].cStartColumns, !forward, &keys[i].end, &keys[i].end_len );
++    }
++    if (!err) err = preread_ranges( cursor, keys, count, preread, columns, column_count, grbit );
++    if (keys && !(grbit & JET_bitPrereadNormalizedKey))
++    {
++        for (i = 0; i < count; i++)
++        {
++            free( keys[i].start );
++            free( keys[i].end );
++        }
++    }
++    free( keys );
+     return unlock_session( ses, err );
+ }
+diff --git a/dlls/esent/esent_private.h b/dlls/esent/esent_private.h
+index 32cec4ae..0f5e8617 100644
+--- a/dlls/esent/esent_private.h
++++ b/dlls/esent/esent_private.h
+@@ -319,6 +319,7 @@ void    cache_drop_db( struct instance *inst, struct database *db );
+ void    cache_drop_pages( struct database *db, ULONG first );
+ JET_ERR page_read( struct database *db, ULONG pgno, BYTE *data );
+ JET_ERR page_get( struct database *db, ULONG pgno, struct page **ret );
++void    page_preread( struct database *db, ULONG pgno );
+ JET_ERR page_new( struct database *db, ULONG pgno, ULONG objid, ULONG flags, struct page **ret );
+ JET_ERR page_modify( struct page *page );
+ JET_ERR db_read_file( HANDLE file, ULONGLONG offset, void *data, UINT size );
+@@ -454,6 +455,7 @@ JET_ERR bt_first( struct tree *tree, struct path *path );
+ JET_ERR bt_last( struct tree *tree, struct path *path );
+ JET_ERR bt_leaf_next( struct tree *tree, struct page **page );
+ JET_ERR bt_leaf_prev( struct tree *tree, struct page **page );
++JET_ERR bt_preread( struct tree *tree, const BYTE *start, UINT start_len, const BYTE *end, UINT end_len, BOOL forward, ULONG max, ULONG *count );
+ 
+ void    tcur_init( struct tcur *cur, struct tree *tree );
+ void    tcur_free( struct tcur *cur );
+@@ -1103,6 +1105,7 @@ JET_ERR lv_get_size( struct session *ses, struct table *table, const BYTE *lid,
+ JET_ERR lv_read( struct session *ses, struct table *table, const BYTE *lid, ULONG lid_len, ULONG offset, void *data, ULONG len, ULONG *actual );
+ JET_ERR lv_write( struct session *ses, struct table *table, const struct column *col, BYTE *lid, ULONG *lid_len, ULONG offset,
+                   const void *data, ULONG len, ULONG new_size );
++JET_ERR lv_preread( struct session *ses, struct table *table, const BYTE *lid, ULONG lid_len, BOOL first_page, ULONG max, ULONG *count );
+ JET_ERR lv_addref( struct session *ses, struct table *table, const BYTE *lid, ULONG lid_len );
+ JET_ERR lv_release( struct session *ses, struct table *table, const BYTE *lid, ULONG lid_len );
+ JET_ERR value_get( struct session *ses, struct table *table, const struct value *value, ULONG offset, void *data, ULONG size, ULONG *actual );
+diff --git a/dlls/esent/lv.c b/dlls/esent/lv.c
+index 19db24ab..6f9c62f2 100644
+--- a/dlls/esent/lv.c
++++ b/dlls/esent/lv.c
+@@ -326,6 +326,19 @@ static JET_ERR delete_chunks( struct session *ses, struct tree *tree, const BYTE
+     return err;
+ }
+ 
++JET_ERR lv_preread( struct session *ses, struct table *table, const BYTE *lid, ULONG lid_len, BOOL first_page, ULONG max, ULONG *count )
++{
++    BYTE start[MAX_LID + 4], end[MAX_LID + 4];
++    UINT start_len, end_len;
++    struct tree *tree;
++    JET_ERR err;
++
++    if ((err = get_tree( ses, table, &tree ))) return err;
++    start_len = get_key( lid, lid_len, first_page ? 0 : ~0u, start );
++    end_len = get_key( lid, lid_len, first_page ? 0 : ~0u - 1, end );
++    return bt_preread( tree, start, start_len, end, end_len, TRUE, max, count );
++}
++
+ JET_ERR lv_addref( struct session *ses, struct table *table, const BYTE *lid, ULONG lid_len )
+ {
+     struct lv_root root;
+diff --git a/dlls/esent/tests/esent.c b/dlls/esent/tests/esent.c
+index da36cd82..68ea143a 100644
+--- a/dlls/esent/tests/esent.c
++++ b/dlls/esent/tests/esent.c
+@@ -2022,6 +2022,34 @@ static void test_info(void)
+     ok( page.fCorrectableError, "a single wrong bit can be corrected\n" );
+     VirtualFree( data, 0, MEM_RELEASE );
+ 
++    /* prereading, only the results can be checked */
++    {
++        JET_INDEX_COLUMN start = { 0 }, end = { 0 };
++        JET_INDEX_RANGE ranges[2] = {{ &start, 1, &end, 1 }, { &start, 1 }};
++        const void *keys[2] = { "\x7f\x80\0\0\1", "\x7f\x80\0\0\2" };
++        LONG first = 10, last = 20;
++        ULONG sizes[2] = { 5, 5 };
++
++        ok_err( JetGetTableColumnInfoW( ses, table, L"key", &def, sizeof(def), JET_ColInfo ), JET_errSuccess );
++        start.columnid = end.columnid = def.columnid;
++        start.relop = end.relop = JET_relopEquals;
++        start.pv = &first;
++        end.pv = &last;
++        start.cb = end.cb = 4;
++        ok_err( JetPrereadIndexRanges( ses, table, ranges, 1, &count, NULL, 0, 0 ), JET_errInvalidGrbit );
++        ok_err( JetPrereadIndexRanges( ses, table, ranges, 1, &count, NULL, 0, JET_bitPrereadForward ), JET_errSuccess );
++        ok( count == 1, "got %lu\n", count );
++        ok_err( JetPrereadIndexRanges( ses, table, ranges, 1, &count, NULL, 0, JET_bitPrereadBackward ), JET_errInvalidParameter );
++        ok_err( JetPrereadIndexRanges( ses, table, ranges, 2, &count, NULL, 0, JET_bitPrereadForward ), JET_errInvalidParameter );
++        ok_err( JetPrereadIndexRanges( ses, table, ranges, 1, &count, &def.columnid, 1, JET_bitPrereadForward ), JET_errMustBeSeparateLongValue );
++        start.relop = JET_relopGreaterThan;
++        ok_err( JetPrereadIndexRanges( ses, table, ranges, 1, &count, NULL, 0, JET_bitPrereadForward ), JET_errInvalidParameter );
++        ok_err( JetPrereadKeys( ses, table, keys, sizes, 2, (LONG *)&val, JET_bitPrereadForward ), JET_errSuccess );
++        ok( val == 2, "got %lu\n", val );
++        ok_err( JetPrereadKeys( ses, table, keys, sizes, 2, NULL, JET_bitPrereadBackward ), JET_errInvalidParameter );
++        ok_err( JetPrereadKeys( ses, table, keys, sizes, 2, NULL, 0 ), JET_errInvalidGrbit );
++    }
++
+     /* some columns at once */
+     ok_err( JetMove( ses, table, JET_MoveFirst, 0 ), JET_errSuccess );
+     {
+-- 
+2.43.0
+

@@ -553,6 +553,23 @@ of the errors.
 * What a transaction sees comes from a store of old versions in memory. Old values, records and entries of indexes stay until no transaction
   needs them.
 
+### HTTP clients (`winhttp.dll`, `wininet.dll`)
+
+`winhttp.dll` has one pool of connections for all sessions of a process. A connection is only used again if it fits in all of this:
+
+* the server that it leads to, which behind a proxy isn't the one it is made to (`is_connected_to_server()`): a tunnel belongs to a server
+  and a proxy;
+* how strictly the certificate was checked, and the certificate of the client (`is_checked_connection()`, `is_connection_allowed()`);
+* who has logged in. NTLM and Negotiate log somebody in for a connection, not for a request, so the connection remembers the session
+  and the name, for the server and for the proxy.
+
+A request has a server and a proxy of its own; a redirect changes only them, not the connect handle. `is_other_server` notes that a
+redirect has led to another server or from HTTPS to HTTP: from then on, the login isn't used, and headers that were made from it are taken out.
+
+The `CONNECT` request for a tunnel is built separately (`build_connect_request()`) and has only what is for the proxy. Its answer never gets
+into the response, and bytes that come before the tunnel is there are thrown away: whoever sits between the program and the proxy
+could have sent them.
+
 ### HTTP servers (`http.sys`)
 
 `httpapi.dll` passes everything on to the driver `http.sys`, which has one
@@ -1428,8 +1445,19 @@ the derivation of keys (SP 800-108 and SP 800-56A), and a small reader and write
 PKCS #8 and X.509. `vaultcli.dll` keeps the passwords of a `PasswordVault` as generic credentials of the credential manager
 (`WindowsRuntime:<length>:<resource>/<user>`), so they are as safe as all others that programs keep there, and no safer.
 
-`ApiInformation` says that members of classes exist only if the class is in the table `complete_types` of `dlls/wintypes/main.c`.
-Classes that are finished belong there, because programs leave out what they are told is missing.
+`windows.web.http.dll` sends requests with `winhttp.dll`, in threads of the thread pool. WinHTTP is only used for connections, TLS,
+decompression and logins. Redirects, cookies and the choice between a known length and `chunked` are its own, as programs can look at
+them and change them. A blocked call of WinHTTP can't be ended from outside, so cancelling an operation completes it at once, while the
+thread ends later without anyone noticing. A program that wants to check certificates itself must see them before anything is sent.
+WinHTTP has no such step, so there is a `HEAD /` without any data before the real request, which then uses the same connection.
+
+Programs ask for sensors, vibration motors, Bluetooth and the like at their start. They handle that there are none, but not always that
+the class is missing. So the classes are complete: `GetDefault()` gives NULL, lists are empty, `IsSupported` is FALSE, and watchers for
+Bluetooth stop at once with the error `RadioNotAvailable`. Real functions are behind MIDI (over `winmm.dll`) and the battery.
+
+`ApiInformation` says that members of classes exist only if the class is in the table `complete_types` of `dlls/wintypes/main.c`; the table
+`missing_members` has the exceptions. Classes belong there only if all their members work, because programs leave out what they are told
+is missing.
 
 ### Installing drivers (`setupapi.dll`, `newdev.dll`, `pnputil.exe`)
 
