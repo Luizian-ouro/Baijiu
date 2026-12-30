@@ -48,6 +48,7 @@ struct device {
 
 	/* filters */
 	USHORT product;
+	DEVICE_OBJECT *hub;			/* physical one of the hub above a child */
 	DEVICE_OBJECT *children[MAX_CHILDREN];	/* physical ones that have a filter already */
 
 	/* function driver */
@@ -284,6 +285,7 @@ static void add_children(struct device *hub, const DEVICE_RELATIONS *relations)
 		if (!dev)
 			continue;
 		CHECK(dev->lower == dev->pdo, "a new device has drivers already");
+		dev->hub = hub->pdo;
 		state.children++;
 		state.attached++;
 	}
@@ -305,7 +307,7 @@ static void child_started(struct device *dev)
 	last_child = dev;
 
 	status = internal_ioctl(dev->lower, IOCTL_INTERNAL_USB_GET_ROOTHUB_PDO, &root, NULL, 0);
-	CHECK(!status && last_hub && root == last_hub->pdo, "status %#lx, root hub %p", status, root);
+	CHECK(!status && root && root == dev->hub, "status %#lx, root hub %p, %p expected", status, root, dev->hub);
 }
 
 static NTSTATUS filter_pnp(struct device *dev, IRP *irp)
