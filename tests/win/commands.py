@@ -3621,6 +3621,128 @@ exit 3
 '''
 
 
+def test_discs(d):
+    """Images of discs and what is there without a recorder (IMAPI2FS and IMAPI2)"""
+    os.makedirs(d + '/tree/Sub directory/empty')
+    write(d + '/tree/Read me first.txt', b'hello')
+    write(d + '/tree/Sub directory/data.bin', bytes(range(256)) * 20)
+    write(d + '/boot.img', b'boot' * 512)
+    write(d + '/image.vbs', '''
+        dir = "%s"
+        Function File(name)
+            Set File = CreateObject("ADODB.Stream")
+            File.Type = 1
+            File.Open
+            File.LoadFromFile dir & "\\" & name
+        End Function
+        Sub Failed(what)
+            WScript.Echo what, Hex(Err.Number), Err.Description
+            Err.Clear
+        End Sub
+
+        Set image = CreateObject("IMAPI2FS.MsftFileSystemImage")
+        WScript.Echo TypeName(image), image.FileSystemsToCreate, image.FreeMediaBlocks, Hex(image.UDFRevision)
+        image.ChooseImageDefaultsForMediaType 13
+        WScript.Echo image.FileSystemsToCreate, image.FreeMediaBlocks, UBound(image.UDFRevisionsSupported)
+        image.VolumeName = "My disc"
+        WScript.Echo image.VolumeName, image.VolumeNameISO9660, image.VolumeNameJoliet, image.VolumeNameUDF
+
+        ' files and directories
+        Set root = image.Root
+        root.AddTree dir & "\\tree", False
+        root.AddDirectory "Sub directory\\new"
+        root.AddFile "Sub directory\\new\\copy of boot.img", File("boot.img")
+        root.AddTree dir & "\\boot.img", False
+        WScript.Echo root.Count, image.FileCount, image.DirectoryCount, image.ChangePoint
+        For Each path In root: WScript.Echo path: Next
+        Set item = root.Item("sub directory\\DATA.BIN")
+        WScript.Echo item.Name, item.FullPath, item.DataSize32BitLow, item.FileSystemPath(1), item.IsHidden, Year(item.LastModifiedTime) >= 2024
+        WScript.Echo image.Exists("\\Sub directory"), image.Exists("\\Sub directory\\data.bin"), image.Exists("\\data.bin")
+        On Error Resume Next
+        root.AddDirectory "Sub directory": Failed "directory"
+        root.Remove "Sub directory": Failed "remove"
+        root.AddFile "a\\b", File("boot.img"): Failed "file"
+        image.UDFRevision = 5: Failed "revision"
+        image.VolumeName = String(40, "x"): Failed "name"
+        On Error Goto 0
+        point = image.ChangePoint
+        root.RemoveTree "Sub directory"
+        WScript.Echo root.Count, image.FileCount, image.ChangePoint - point
+        image.RollbackToChangePoint point
+        WScript.Echo root.Count, image.FileCount, image.ChangePoint - point
+
+        ' an image that computers can be started from
+        Set boot = CreateObject("IMAPI2FS.BootOptions")
+        boot.AssignBootImage File("boot.img")
+        boot.Manufacturer = "LSW"
+        image.BootImageOptions = boot
+        WScript.Echo image.BootImageOptions.Manufacturer, image.BootImageOptions.ImageSize, UBound(image.BootImageOptionsArray)
+        Set manager = CreateObject("IMAPI2FS.MsftIsoImageManager")
+        For Each systems In Array(1, 3, 7, 4)
+            image.FileSystemsToCreate = systems
+            Set result = image.CreateResultImage()
+            manager.SetStream result.ImageStream
+            manager.Validate
+            Set items = result.ProgressItems
+            last = -1
+            sorted = True
+            For Each item In items
+                If CLng(item.FirstBlock) <= last Or CLng(item.LastBlock) - CLng(item.FirstBlock) + 1 <> CLng(item.BlockCount) Then sorted = False
+                last = CLng(item.LastBlock)
+            Next
+            blocks = 0
+            For Each range In result.ModifiedBlocks.BlockRanges
+                blocks = blocks + range.EndLba - range.StartLba + 1
+            Next
+            Set item = items.ProgressItemFromDescription("\\Sub directory\\data.bin")
+            WScript.Echo systems, result.BlockSize, result.TotalBlocks > 20, items.Count >= 4, sorted, last < result.TotalBlocks, _
+                         blocks <= result.TotalBlocks, item.BlockCount, items.ProgressItemFromBlock(item.LastBlock).Description
+        Next
+
+        ' no recorder
+        Set master = CreateObject("IMAPI2.MsftDiscMaster2")
+        n = 0
+        For Each id In master: n = n + 1: Next
+        WScript.Echo master.Count - n, master.Count > 0 Or Not master.IsSupportedEnvironment
+        Set format = CreateObject("IMAPI2.MsftDiscFormat2Data")
+        format.ClientName = "test"
+        WScript.Echo format.ClientName, UBound(format.SupportedMediaTypes) > 5
+        On Error Resume Next
+        format.Write result.ImageStream: Failed "write"
+        x = master.Item(master.Count): Failed "item"
+        For Each name In Array("MsftDiscRecorder2", "MsftDiscFormat2Erase", "MsftDiscFormat2TrackAtOnce", "MsftDiscFormat2RawCD", "MsftWriteEngine2")
+            Set x = CreateObject("IMAPI2." & name)
+            If Err Then Failed name
+        Next
+    ''' % windows(d))
+    expect(0, '''IFileSystemImage3 3 332800 102
+7 4173824 4
+My disc MY_DISC My disc My disc
+3 4 3 4
+\\boot.img
+\\Read me first.txt
+\\Sub directory
+data.bin \\Sub directory\\data.bin 5120 \\SUB_DIRECTORY\\DATA.BIN 0 -1
+1 2 0
+directory C0AAB112 'Sub directory' name already exists.
+remove C0AAB10A The directory 'Sub directory' is not empty.
+file C0AAB11A The directory 'a\\b' not found in FileSystemImage hierarchy.
+revision C0AAB101 The value specified for parameter 'newVal' is not valid.
+name C0AAB104 The specified Volume Identifier is either too long or contains one or more invalid characters.
+2 2 1
+3 4 0
+LSW 2048 0
+1 2048 -1 -1 -1 -1 -1 3 \\Sub directory\\data.bin
+3 2048 -1 -1 -1 -1 -1 3 \\Sub directory\\data.bin
+7 2048 -1 -1 -1 -1 -1 3 \\Sub directory\\data.bin
+4 2048 -1 -1 -1 -1 -1 3 \\Sub directory\\data.bin
+0 -1
+test -1
+write C0AA0003 The request requires a current disc recorder to be selected.
+item 5 Invalid procedure call or argument
+''', 'cscript', '//nologo', windows(d) + '\\image.vbs')
+
+
 def test_diskimage(d):
     """Images of disks in WMI and PowerShell; only files of this test"""
     image = windows(d) + "\\it's an image.vhdx"
@@ -4682,7 +4804,7 @@ def main():
                              'bcdedit', 'wmic', 'wmiscripts', 'wmiobjects', 'wmiperf', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail']
+                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail', 'discs']
     for name in names:
         test = globals()['test_' + name]
         before = failures

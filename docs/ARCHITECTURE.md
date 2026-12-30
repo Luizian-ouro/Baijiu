@@ -577,6 +577,13 @@ values are cleaned when they are written, so no program can add headers or SMTP 
 subject or an address. Every interface has its own `IUnknown`: .NET keeps one object for each, and
 `$message.DataSource.OpenObject(…)` in PowerShell would otherwise look for the method in the message.
 
+## Images of discs (`imapi2fs.dll`, `imapi2.dll`)
+
+`item.c` keeps the tree that a script builds, `content.c` what a file consists of (a path, a stream or memory; nothing is read before it is needed, unless `StageFiles` is set),
+`image.c` a log of changes, so that a failed `AddTree()` or `RollbackToChangePoint()` can undo them. `result.c` asks the writers (`iso9660.c`, `udf.c`, `boot.c`) twice: they first
+reserve blocks and then write descriptors and directories to memory. The result is a list of pieces, and the stream that the script reads puts them together, so an image of any size
+needs little memory. The file systems share the contents of the files. UDF 2.50 gets a metadata partition, with a second copy if asked for.
+
 ### HTTP clients (`winhttp.dll`, `wininet.dll`)
 
 `winhttp.dll` has one pool of connections for all sessions of a process. A connection is only used again if it fits in all of this:
