@@ -664,6 +664,10 @@ them. LSW adds:
   (`hw=sensors` or `hw=full`). Without it, port reads return all ones, as if there was
   nothing at that port, and so does device memory; MSRs read as zero and writes are dropped.
   Drivers seldom check for errors here, because on Windows there are none.
+* **Functions that can't work here** fail, as their documentation allows, instead of ending the
+  driver: memory for registers and callbacks for crash dumps (`MmAllocateMdlForIoSpace()`,
+  `KeInitializeCrashDumpHeader()` ...), IOMMUs, `MmProtectDriverSection()`, `IoSetSystemPartition()`.
+  Entropy from a driver is accepted, but doesn't count: the random numbers are those of Linux.
 
 The security of devices: the server checks the security descriptor of a device when it's opened, for `FILE_DEVICE_SECURE_OPEN` also for names below
 the device. Services count as SYSTEM for this. The flag is only noticed if it's given to `IoCreateDevice()`, not if a driver
@@ -1012,6 +1016,10 @@ When a disk goes away, the PnP manager sends the requests about it to the mounte
 still has in memory when the removal is an orderly one, and gives up the volume. For removable media, the file system asks
 the drive at every open whether it still has the same medium.
 
+What `disk.sys` knows about partition tables is in `ntoskrnl.exe` (`disk.c`), so that drivers for disks can use it with
+`IoReadPartitionTableEx()`, `IoWritePartitionTableEx()`, `IoVerifyPartitionTable()` etc. The latter can restore one copy of a
+GPT from the other.
+
 #### Virtual disks (`vhdmp.sys`, `virtdisk.dll`)
 
 `vhdmp.sys` is a virtual miniport for our `storport.sys`, like those of other vendors. `virtdisk.dll` opens its control
@@ -1062,6 +1070,30 @@ What differs from Windows:
   the keys are closed. The copy of a handle counts as a key of its own.
 * 32-bit callbacks don't see operations of 64-bit programs that have their data beyond 4 GB.
 
+### Signatures and security packages for drivers (`ci.dll`, `ksecdd.sys`)
+
+Some drivers check who has signed a program before they let it do something. The functions for this, `CiCheckSignedFile()`,
+`CiValidateFileObject()` and `CiFreePolicyInfo()`, aren't documented; ours follow what open source drivers expect from them.
+They only report a signature as valid if it is:
+
+* the digest of the file (SHA-1, SHA-256, SHA-384 or SHA-512) is the signed one, and the table of signatures is the end of the
+  file,
+* the signature is right, and so is what it says about its content,
+* the chain of certificates ends in a root that the machine trusts (`LocalMachine\Root`, which includes those of Linux) and is
+  valid for signing code, at the time that a verified time stamp says, otherwise now; and none of the machine's disallowed
+  certificates is in it.
+
+The best of several signatures counts. There are no lists of revoked certificates and no catalogs, so files of Windows that are
+only in a catalog count as not signed. Linux distributions come with the roots for web sites. Some for signing code are missing
+there (e.g. *Sectigo Public Code Signing Root R46*, *GlobalSign Code Signing Root R45*): files with such a signature aren't valid
+until somebody adds the root to `LocalMachine\Root`.
+
+The functions say nothing about the system: there is no Secure Boot here, no code integrity policy, and nothing pretends that
+there was.
+
+`ksecdd.sys` gives drivers the security packages (SSPI) of `secur32.dll`. The contexts belong to the driver host. For accounts and
+SIDs, it asks as the user of the program for which the thread works.
+
 ### Loading drivers without a service
 
 Many tools that bring a driver along write its registry key themselves and call `NtLoadDriver()`.
@@ -1069,6 +1101,10 @@ Many tools that bring a driver along write its registry key themselves and call 
 enabled first) and passes the name of the key on to `services.exe`, because that is where it is decided
 which process a driver runs in. The driver becomes an entry in the list of services only when somebody
 creates a service with its name.
+
+`services.exe` waits 10 seconds for a process with drivers (`ServicesPipeTimeout`). A driver that needs longer goes on if it
+shares the process with others: the process reports it when it is loaded, and it can be stopped like any other then. The answers
+of a process come in the order of the commands; the ones that nobody waited for are read before the next command.
 
 ### USB devices (`wineusb.sys`, `usbccgp.sys`, `winusb.sys`)
 

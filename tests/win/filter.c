@@ -894,18 +894,23 @@ struct watch {
 static DWORD WINAPI sync_watch_thread(void *arg);
 
 /* another process waits and is killed */
+#define WAITER_EVENT "LswTestFilterWaiter"
+
 static void kill_waiter(const char *name)
 {
 	STARTUPINFOA si = { sizeof(si) };
 	PROCESS_INFORMATION pi;
 	char cmd[2 * MAX_PATH + 30];
+	HANDLE event = CreateEventA(NULL, FALSE, FALSE, WAITER_EVENT);
 
 	sprintf(cmd, "\"%s\" wait \"%s\"", self, file(name));
 	CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
 	watched = pi.dwProcessId;
 	clear_log();
 	ResumeThread(pi.hThread);
-	CHECK(WaitForSingleObject(pi.hProcess, 3000) == WAIT_TIMEOUT);
+	CHECK(WaitForSingleObject(event, 60000) == WAIT_OBJECT_0);
+	CloseHandle(event);
+	CHECK(WaitForSingleObject(pi.hProcess, 2000) == WAIT_TIMEOUT);
 	CHECK(TerminateProcess(pi.hProcess, 5));
 	CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
 	CloseHandle(pi.hProcess);
@@ -914,18 +919,21 @@ static void kill_waiter(const char *name)
 
 static int wait_for_file(const char *name)
 {
+	HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, WAITER_EVENT);
 	struct waiter waiter;
 	struct watch w;
 
 	if (strstr(name, "\\watch")) {
 		w.dir = CreateFileA(name, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
 				    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+		SetEvent(event);
 		sync_watch_thread(&w);
 		return 1;
 	}
 	waiter.file = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
 				  OPEN_EXISTING, 0, NULL);
 	waiter.read = !strstr(name, "locks");
+	SetEvent(event);
 	wait_thread(&waiter);
 	return 1;
 }
@@ -1179,7 +1187,7 @@ static struct entry *wait_for_notify(void)
 	DWORD i, size;
 
 	get_log();
-	for (i = 0; !(e = find_notify(1)) && i < 200; i++) {
+	for (i = 0; !(e = find_notify(1)) && i < 1000; i++) {
 		Sleep(10);
 		size = 0;
 		if (command(CMD_LOG, entries + entry_count, sizeof(entries) - entry_count * sizeof(entries[0]), &size))

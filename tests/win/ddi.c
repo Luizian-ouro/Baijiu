@@ -17,6 +17,7 @@ static HANDLE start_driver(int bits)
 	char path[MAX_PATH];
 	SERVICE_STATUS status;
 	SC_HANDLE manager;
+	int i;
 
 	GetModuleFileNameA(NULL, path, sizeof(path));
 	sprintf(strrchr(path, '\\') + 1, "testddi%d.sys", bits);
@@ -34,7 +35,13 @@ static HANDLE start_driver(int bits)
 	CloseServiceHandle(manager);
 	if (!service)
 		return INVALID_HANDLE_VALUE;
-	CHECK(StartServiceA(service, 0, NULL));
+	if (!StartServiceA(service, 0, NULL)) {
+		/* on a slow machine the other drivers of the process may take longer than the service manager waits */
+		CHECK(GetLastError() == ERROR_SERVICE_REQUEST_TIMEOUT);
+		for (i = 0; i < 1200 && QueryServiceStatus(service, &status) && status.dwCurrentState != SERVICE_RUNNING; i++)
+			Sleep(100);
+		CHECK(status.dwCurrentState == SERVICE_RUNNING, "state %lu", status.dwCurrentState);
+	}
 	return CreateFileA("\\\\.\\" TESTDDI_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
 }
 

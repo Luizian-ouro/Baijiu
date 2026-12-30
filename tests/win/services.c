@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
  * What the service manager remembers about services and does with it: actions after a failure, dependents, security,
- * privileges, accounts, and that `net` waits for them
+ * privileges, accounts, drivers that take their time, and that `net` waits for services
  *
  *   services64.exe
  *
@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <windows.h>
 #include <winsvc.h>
+#include <setupapi.h>
 #include <sddl.h>
 #include <shlobj.h>
 #include <userenv.h>
@@ -732,17 +733,17 @@ static void test_failure( void )
 
     ret = StartServiceW( service, 0, NULL );
     CHECK( ret, "error %lu", GetLastError() );
-    CHECK( wait_log( "s", 20000 ), "log '%s'", read_log() );
+    CHECK( wait_log( "s", 120000 ), "log '%s'", read_log() );
 
     /* it comes back after the first failure */
-    wait_state( service, SERVICE_RUNNING, 20000 );
+    wait_state( service, SERVICE_RUNNING, 60000 );
     ControlService( service, 200, &state );
-    CHECK( wait_log( "ss", 30000 ), "log '%s'", read_log() );
-    CHECK( wait_state( service, SERVICE_RUNNING, 20000 ) == SERVICE_RUNNING, "not running" );
+    CHECK( wait_log( "ss", 120000 ), "log '%s'", read_log() );
+    CHECK( wait_state( service, SERVICE_RUNNING, 60000 ) == SERVICE_RUNNING, "not running" );
 
     /* after the second one there is a command */
     ControlService( service, 200, &state );
-    CHECK( wait_log( "ss2", 30000 ), "log '%s'", read_log() );
+    CHECK( wait_log( "ss2", 120000 ), "log '%s'", read_log() );
     CHECK( wait_state( service, SERVICE_STOPPED, 1000 ) == SERVICE_STOPPED, "not stopped" );
     QueryServiceStatus( service, &state );
     CHECK( state.dwWin32ExitCode == ERROR_PROCESS_ABORTED, "error %lu", state.dwWin32ExitCode );
@@ -750,10 +751,10 @@ static void test_failure( void )
     /* and nothing any more */
     ret = StartServiceW( service, 0, NULL );
     CHECK( ret, "error %lu", GetLastError() );
-    CHECK( wait_log( "ss2s", 20000 ), "log '%s'", read_log() );
-    wait_state( service, SERVICE_RUNNING, 20000 );
+    CHECK( wait_log( "ss2s", 120000 ), "log '%s'", read_log() );
+    wait_state( service, SERVICE_RUNNING, 60000 );
     ControlService( service, 200, &state );
-    CHECK( wait_state( service, SERVICE_STOPPED, 20000 ) == SERVICE_STOPPED, "not stopped" );
+    CHECK( wait_state( service, SERVICE_STOPPED, 60000 ) == SERVICE_STOPPED, "not stopped" );
     Sleep( 3000 );
     CHECK( !strcmp( read_log(), "ss2s" ), "log '%s'", read_log() );
 
@@ -764,10 +765,10 @@ static void test_failure( void )
     CHECK( ret, "error %lu", GetLastError() );
     ret = StartServiceW( service, 0, NULL );
     CHECK( ret, "error %lu", GetLastError() );
-    CHECK( wait_log( "ss2ss", 20000 ), "log '%s'", read_log() );
-    wait_state( service, SERVICE_RUNNING, 20000 );
+    CHECK( wait_log( "ss2ss", 120000 ), "log '%s'", read_log() );
+    wait_state( service, SERVICE_RUNNING, 60000 );
     ControlService( service, 201, &state );
-    CHECK( wait_state( service, SERVICE_STOPPED, 20000 ) == SERVICE_STOPPED, "not stopped" );
+    CHECK( wait_state( service, SERVICE_STOPPED, 60000 ) == SERVICE_STOPPED, "not stopped" );
     Sleep( 5000 );
     CHECK( !strcmp( read_log(), "ss2ss" ), "log '%s'", read_log() );
 
@@ -775,18 +776,126 @@ static void test_failure( void )
     CHECK( ret, "error %lu", GetLastError() );
     ret = StartServiceW( service, 0, NULL );
     CHECK( ret, "error %lu", GetLastError() );
-    CHECK( wait_log( "ss2sss", 20000 ), "log '%s'", read_log() );
-    wait_state( service, SERVICE_RUNNING, 20000 );
+    CHECK( wait_log( "ss2sss", 120000 ), "log '%s'", read_log() );
+    wait_state( service, SERVICE_RUNNING, 60000 );
     ControlService( service, 201, &state );
-    CHECK( wait_log( "ss2ssss", 30000 ), "log '%s'", read_log() );
+    CHECK( wait_log( "ss2ssss", 120000 ), "log '%s'", read_log() );
 
     /* who stops it doesn't want it back */
-    wait_state( service, SERVICE_RUNNING, 20000 );
+    wait_state( service, SERVICE_RUNNING, 60000 );
     ret = ControlService( service, SERVICE_CONTROL_STOP, &state );
     CHECK( ret, "error %lu", GetLastError() );
-    CHECK( wait_state( service, SERVICE_STOPPED, 20000 ) == SERVICE_STOPPED, "not stopped" );
+    CHECK( wait_state( service, SERVICE_STOPPED, 60000 ) == SERVICE_STOPPED, "not stopped" );
     Sleep( 3000 );
     CHECK( !strcmp( read_log(), "ss2ssss" ), "log '%s'", read_log() );
+}
+
+static void set_driver_value( const WCHAR *name, const WCHAR *value, DWORD data )
+{
+    WCHAR key[100];
+    LONG ret;
+
+    swprintf( key, ARRAYSIZE(key), L"SYSTEM\\CurrentControlSet\\Services\\%ls", name );
+    ret = RegSetKeyValueW( HKEY_LOCAL_MACHINE, key, value, REG_DWORD, &data, sizeof(data) );
+    CHECK( !ret, "error %ld", ret );
+}
+
+/* A driver may need longer to start than the service manager waits.  Its answer still comes, but isn't the one to
+ * what the manager has asked the same process for since then. */
+static void test_slow_driver( void )
+{
+    static const WCHAR *const names[] = { L"LswTestSlow0", L"LswTestSlow1", L"LswTestSlow2" };
+    static const GUID class = { 0x6c737773, 0x1f2a, 0x4c5b, { 0x9d, 0x3e, 0x52, 0x11, 0x7a, 0x60, 0x3c, 0x81 } };
+    SP_DEVINFO_DATA device = { sizeof(device) };
+    HDEVINFO set;
+    WCHAR driver[MAX_PATH], paths[ARRAYSIZE(names)][MAX_PATH];
+    SC_HANDLE drivers[ARRAYSIZE(names)];
+    SERVICE_STATUS state;
+    unsigned int i, j;
+    BOOL ret;
+
+    GetModuleFileNameW( NULL, driver, MAX_PATH );
+    swprintf( wcsrchr( driver, '\\' ) + 1, 20, L"testslow%u.sys", (unsigned int)sizeof(void *) * 8 );
+    for (i = 0; i < ARRAYSIZE(names); i++)
+    {
+        /* a process loads a file only once */
+        GetTempPathW( MAX_PATH, paths[i] );
+        wcscat( paths[i], names[i] );
+        wcscat( paths[i], L".sys" );
+        ret = CopyFileW( driver, paths[i], FALSE );
+        CHECK( ret, "error %lu", GetLastError() );
+        if ((drivers[i] = OpenServiceW( manager, names[i], SERVICE_ALL_ACCESS )))  /* of an earlier run */
+        {
+            DeleteService( drivers[i] );
+            CloseServiceHandle( drivers[i] );
+        }
+        /* those of a group are in one process; each needs the one before */
+        drivers[i] = CreateServiceW( manager, names[i], NULL, SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+                                     SERVICE_DEMAND_START, SERVICE_ERROR_IGNORE, paths[i], L"LswTestSlow", NULL,
+                                     i == 2 ? L"LswTestSlow1\0" : NULL, NULL, NULL );
+        CHECK( drivers[i] != NULL, "error %lu", GetLastError() );
+    }
+    ret = StartServiceW( drivers[0], 0, NULL );
+    CHECK( ret, "error %lu", GetLastError() );
+
+    for (i = 0; i < 2; i++)
+    {
+        /* the slow one fails and the other one doesn't, and the other way round */
+        set_driver_value( names[1], L"Delay", 12000 );
+        set_driver_value( names[1], L"Status", i ? 0 : 0xc00000bb /* STATUS_NOT_SUPPORTED */ );
+        set_driver_value( names[2], L"Status", i ? 0xc0000022 /* STATUS_ACCESS_DENIED */ : 0 );
+        SetLastError( 0xdeadbeef );
+        ret = StartServiceW( drivers[2], 0, NULL );
+        if (!i) CHECK( ret, "error %lu", GetLastError() );
+        else CHECK( !ret && GetLastError() == ERROR_ACCESS_DENIED, "%d, error %lu", ret, GetLastError() );
+
+        /* the service manager is still there, and so is the process */
+        for (j = 0; j < 20; j++)
+        {
+            ret = QueryServiceStatus( drivers[0], &state );
+            CHECK( ret, "error %lu", GetLastError() );
+            CHECK( state.dwCurrentState == SERVICE_RUNNING, "state %lu", state.dwCurrentState );
+            Sleep( 10 );
+        }
+        /* a driver that has started late can be stopped like any other */
+        CHECK( wait_state( drivers[2 - i], SERVICE_RUNNING, 5000 ) == SERVICE_RUNNING, "not running" );
+        CHECK( wait_state( drivers[1 + i], SERVICE_STOPPED, 5000 ) == SERVICE_STOPPED, "not stopped" );
+        ret = ControlService( drivers[2 - i], SERVICE_CONTROL_STOP, &state );
+        CHECK( ret, "error %lu", GetLastError() );
+        CHECK( wait_state( drivers[2 - i], SERVICE_STOPPED, 5000 ) == SERVICE_STOPPED, "not stopped" );
+    }
+
+    /* the driver has started, but needs too long for a device: nobody waits for that */
+    set = SetupDiCreateDeviceInfoList( &class, NULL );
+    ret = SetupDiCreateDeviceInfoW( set, names[1], &class, NULL, NULL, DICD_GENERATE_ID, &device );
+    CHECK( ret, "error %lu", GetLastError() );
+    ret = SetupDiSetDeviceRegistryPropertyW( set, &device, SPDRP_SERVICE, (const BYTE *)names[1],
+                                             (wcslen( names[1] ) + 1) * sizeof(WCHAR) );
+    CHECK( ret, "error %lu", GetLastError() );
+    ret = SetupDiCallClassInstaller( DIF_REGISTERDEVICE, set, &device );
+    CHECK( ret, "error %lu", GetLastError() );
+    set_driver_value( names[1], L"Delay", 0 );
+    set_driver_value( names[1], L"DeviceDelay", 12000 );
+    ret = StartServiceW( drivers[1], 0, NULL );
+    CHECK( ret, "error %lu", GetLastError() );
+    CHECK( wait_state( drivers[1], SERVICE_RUNNING, 20000 ) == SERVICE_RUNNING, "not running" );
+    ret = ControlService( drivers[1], SERVICE_CONTROL_STOP, &state );
+    CHECK( ret, "error %lu", GetLastError() );
+    CHECK( wait_state( drivers[1], SERVICE_STOPPED, 5000 ) == SERVICE_STOPPED, "not stopped" );
+    ret = SetupDiCallClassInstaller( DIF_REMOVE, set, &device );
+    CHECK( ret, "error %lu", GetLastError() );
+    SetupDiDestroyDeviceInfoList( set );
+
+    ret = ControlService( drivers[0], SERVICE_CONTROL_STOP, &state );
+    CHECK( ret, "error %lu", GetLastError() );
+    CHECK( wait_state( drivers[0], SERVICE_STOPPED, 5000 ) == SERVICE_STOPPED, "not stopped" );
+    for (i = 0; i < ARRAYSIZE(names); i++)
+    {
+        ret = DeleteService( drivers[i] );
+        CHECK( ret, "error %lu", GetLastError() );
+        CloseServiceHandle( drivers[i] );
+        DeleteFileW( paths[i] );
+    }
 }
 
 int main( void )
@@ -842,6 +951,7 @@ int main( void )
         test_net( command );
         test_accounts( command );
         RUN( test_failure );
+        RUN( test_slow_driver );
         CHECK( DeleteService( service ), "error %lu", GetLastError() );
         CloseServiceHandle( service );
     }

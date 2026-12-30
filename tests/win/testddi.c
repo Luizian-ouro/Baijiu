@@ -13,11 +13,12 @@
 int __cdecl _vsnprintf(char *str, size_t size, const char *format, va_list args);
 int __cdecl _snprintf(char *str, size_t size, const char *format, ...);
 
-static const struct test *const files[] = { nmr_tests };
+static const struct test *const files[] = { nmr_tests, disk_tests, io_tests, rtl_tests, lib_tests };
 static UNICODE_STRING device_name, link_name;
 static struct result *result;	/* of the test that runs */
 static KSPIN_LOCK lock;
 LONG checks;
+DRIVER_OBJECT *test_driver;
 
 void report(const char *file, int line, const char *cond, const char *format, ...)
 {
@@ -113,7 +114,7 @@ static const struct test *get_test(ULONG index)
 	return NULL;
 }
 
-static NTSTATUS NTAPI dispatch_ioctl(DEVICE_OBJECT *device, IRP *irp)
+static NTSTATUS dispatch_ioctl(IRP *irp)
 {
 	IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
 	ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
@@ -152,24 +153,35 @@ static NTSTATUS NTAPI dispatch_ioctl(DEVICE_OBJECT *device, IRP *irp)
 	return status;
 }
 
-static NTSTATUS NTAPI dispatch_create_close(DEVICE_OBJECT *device, IRP *irp)
+static NTSTATUS NTAPI dispatch(DEVICE_OBJECT *device, IRP *irp)
 {
-	irp->IoStatus.Status = STATUS_SUCCESS;
+	UCHAR major = IoGetCurrentIrpStackLocation(irp)->MajorFunction;
+	NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+
+	if (device->DeviceExtension)
+		return ((struct test_device *)device->DeviceExtension)->dispatch(device, irp);
+	if (major == IRP_MJ_DEVICE_CONTROL)
+		return dispatch_ioctl(irp);
+	if (major == IRP_MJ_CREATE || major == IRP_MJ_CLOSE || major == IRP_MJ_CLEANUP)
+		status = STATUS_SUCCESS;
+	irp->IoStatus.Status = status;
 	irp->IoStatus.Information = 0;
 	IoCompleteRequest(irp, IO_NO_INCREMENT);
-	return STATUS_SUCCESS;
+	return status;
 }
 
 static void NTAPI unload(DRIVER_OBJECT *driver)
 {
 	IoDeleteSymbolicLink(&link_name);
-	IoDeleteDevice(driver->DeviceObject);
+	while (driver->DeviceObject)
+		IoDeleteDevice(driver->DeviceObject);
 }
 
 NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 {
 	DEVICE_OBJECT *device;
 	NTSTATUS status;
+	int i;
 
 	KeInitializeSpinLock(&lock);
 	RtlInitUnicodeString(&device_name, L"\\Device\\" TESTDDI_NAME);
@@ -180,8 +192,9 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 		IoDeleteDevice(device);
 		return status;
 	}
-	driver->MajorFunction[IRP_MJ_CREATE] = driver->MajorFunction[IRP_MJ_CLOSE] = dispatch_create_close;
-	driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = dispatch_ioctl;
+	test_driver = driver;
+	for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
+		driver->MajorFunction[i] = dispatch;
 	driver->DriverUnload = unload;
 	device->Flags &= ~DO_DEVICE_INITIALIZING;
 	return STATUS_SUCCESS;

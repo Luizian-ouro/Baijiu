@@ -451,6 +451,16 @@ static void add_client_thread(void *arg)
 	add_client(arg);
 }
 
+/* waits until another thread has done that much */
+static void wait_log(const char *expected)
+{
+	int i;
+
+	for (i = 0; i < 1000 && strcmp(log, expected); i++)
+		sleep_ms(10);
+	CHECK_LOG(expected);
+}
+
 /* one side goes while the other one is about to attach */
 static void test_nmr_attaching(void)
 {
@@ -462,10 +472,9 @@ static void test_nmr_attaching(void)
 	init_module(&client);
 	init_module(&provider);
 	add_provider(&provider);
-	client.delay = 200;
+	client.delay = 1000;
 	thread = start_thread(add_client_thread, &client);
-	sleep_ms(50);
-	CHECK_LOG("a");
+	wait_log("a");
 	status = NmrDeregisterProvider(provider.handle);
 	CHECK(status == STATUS_PENDING, "status %lx", status);
 	CHECK_LOG("");
@@ -481,11 +490,10 @@ static void test_nmr_attaching(void)
 	CHECK(client.attached == client.detached + 1);
 	remove_client(&client);
 	clear_log();
-	provider.delay = 200;
+	provider.delay = 1000;
 	client.delay = 0;
 	thread = start_thread(add_client_thread, &client);
-	sleep_ms(50);
-	CHECK_LOG("aA");
+	wait_log("aA");
 	remove_client(&client);
 	CHECK(wait_thread(thread, 10000));
 	remove_provider(&provider);

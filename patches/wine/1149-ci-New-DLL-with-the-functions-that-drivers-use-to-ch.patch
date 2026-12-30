@@ -1,0 +1,1036 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 17:46:14 +0000
+Subject: [PATCH] ci: New DLL, with the functions that drivers use to check
+ signatures.
+
+CiCheckSignedFile(), CiValidateFileObject() and CiFreePolicyInfo() aren't
+documented; the interface is what open source drivers use.
+
+Only a valid signature is reported as one: the digest of the file must be
+the signed one, the signature must be right, and the chain must end in a
+root that the machine trusts and be valid for signing code, now or at the
+time that a verified time stamp says. Certificates that the machine
+disallows, weak hashes, data behind the table of signatures and files that
+aren't signed fail.
+
+There are no lists of revoked certificates and no catalogs, and nothing is
+said about policies of the system or Secure Boot.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac        |   1 +
+ dlls/ci/Makefile.in |   9 +
+ dlls/ci/ci.spec     |   3 +
+ dlls/ci/main.c      | 960 ++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 973 insertions(+)
+ create mode 100644 dlls/ci/Makefile.in
+ create mode 100644 dlls/ci/ci.spec
+ create mode 100644 dlls/ci/main.c
+
+diff --git a/configure.ac b/configure.ac
+index 974583e9..f85f0e33 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2598,6 +2598,7 @@ WINE_CONFIG_MAKEFILE(dlls/cdrom.sys)
+ WINE_CONFIG_MAKEFILE(dlls/cfgmgr32)
+ WINE_CONFIG_MAKEFILE(dlls/cfgmgr32/tests)
+ WINE_CONFIG_MAKEFILE(dlls/chakra)
++WINE_CONFIG_MAKEFILE(dlls/ci)
+ WINE_CONFIG_MAKEFILE(dlls/cldapi)
+ WINE_CONFIG_MAKEFILE(dlls/clusapi)
+ WINE_CONFIG_MAKEFILE(dlls/clusapi/tests)
+diff --git a/dlls/ci/Makefile.in b/dlls/ci/Makefile.in
+new file mode 100644
+index 00000000..0f67fefb
+--- /dev/null
++++ b/dlls/ci/Makefile.in
+@@ -0,0 +1,9 @@
++MODULE    = ci.dll
++IMPORTLIB = ci
++IMPORTS   = crypt32 bcrypt advapi32 ntoskrnl
++
++EXTRADLLFLAGS = -Wl,--subsystem,native
++
++SOURCES = \
++	ci.spec \
++	main.c
+diff --git a/dlls/ci/ci.spec b/dlls/ci/ci.spec
+new file mode 100644
+index 00000000..236dda70
+--- /dev/null
++++ b/dlls/ci/ci.spec
+@@ -0,0 +1,3 @@
++@ stdcall CiCheckSignedFile(ptr long long ptr long ptr ptr ptr)
++@ stdcall CiFreePolicyInfo(ptr)
++@ stdcall CiValidateFileObject(ptr long long ptr ptr ptr ptr ptr ptr)
+diff --git a/dlls/ci/main.c b/dlls/ci/main.c
+new file mode 100644
+index 00000000..8580d39e
+--- /dev/null
++++ b/dlls/ci/main.c
+@@ -0,0 +1,960 @@
++/*
++ * Checking the signatures of files for drivers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Microsoft doesn't document these functions.  What they look like is known from drivers that use them.
++ *
++ * They say what is true here: a file is fine if its signature is right and comes from a certificate for
++ * signing programs that a root certificate of this machine vouches for.  They know nothing about rules for
++ * the drivers of a genuine Windows, and they don't claim that such rules are in force. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winternl.h"
++#include "wincrypt.h"
++#include "bcrypt.h"
++#include "wintrust.h"
++#include "ddk/ntifs.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ci);
++
++#define ENCODING (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)
++#define CHUNK_SIZE 0x10000
++#define MAX_TABLE_SIZE 0x2000000
++#define MAX_SIGNATURES 16
++
++typedef struct
++{
++    INT   size;
++    void *data;
++} CI_BLOB;
++
++typedef struct
++{
++    void  *name;
++    USHORT length;
++    USHORT unknown;
++} CI_NAME;
++
++typedef struct
++{
++    INT     digest_algorithm;   /* of the signature of the certificate */
++    INT     digest_size;
++    BYTE    digest[64];
++    CI_NAME subject;
++    CI_NAME issuer;
++    CI_BLOB certificate;
++} CI_CHAIN_MEMBER;
++
++typedef struct
++{
++    INT              size;
++    CI_BLOB         *public_keys;
++    INT              public_key_count;
++    CI_BLOB         *ekus;
++    INT              eku_count;
++    CI_CHAIN_MEMBER *members;   /* the signer comes first */
++    INT              member_count;
++    INT              unknown;
++    CI_BLOB          attributes;
++} CI_CHAIN_INFO;
++
++typedef struct
++{
++    INT            size;
++    NTSTATUS       status;
++    INT            flags;
++    CI_CHAIN_INFO *chain;
++    FILETIME       revocation_time;
++    FILETIME       not_before;
++    FILETIME       not_after;
++} CI_POLICY_INFO;
++
++struct signature
++{
++    HCRYPTMSG msg;
++    ALG_ID    algorithm;        /* what the digest of the file was made with */
++    ULONG     digest_size;
++    BYTE      digest[64];
++};
++
++static const struct
++{
++    ALG_ID       id;
++    const WCHAR *name;
++    ULONG        size;
++}
++algorithms[] =
++{
++    { CALG_SHA1,    BCRYPT_SHA1_ALGORITHM,   20 },
++    { CALG_SHA_256, BCRYPT_SHA256_ALGORITHM, 32 },
++    { CALG_SHA_384, BCRYPT_SHA384_ALGORITHM, 48 },
++    { CALG_SHA_512, BCRYPT_SHA512_ALGORITHM, 64 },
++};
++
++/* 0 for those that prove nothing, like MD5 */
++static ULONG get_digest_size( ALG_ID algorithm )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(algorithms); i++) if (algorithms[i].id == algorithm) return algorithms[i].size;
++    return 0;
++}
++
++static BCRYPT_HASH_HANDLE create_hash( ALG_ID algorithm )
++{
++    BCRYPT_HASH_HANDLE hash = NULL;
++    BCRYPT_ALG_HANDLE alg;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(algorithms); i++) if (algorithms[i].id == algorithm) break;
++    if (i == ARRAY_SIZE(algorithms) || BCryptOpenAlgorithmProvider( &alg, algorithms[i].name, NULL, 0 )) return NULL;
++    if (BCryptCreateHash( alg, &hash, NULL, 0, NULL, 0, 0 )) hash = NULL;
++    BCryptCloseAlgorithmProvider( alg, 0 );
++    return hash;
++}
++
++static void *get_param( HCRYPTMSG msg, DWORD type, DWORD *size )
++{
++    void *ret;
++
++    if (!CryptMsgGetParam( msg, type, 0, NULL, size ) || !(ret = malloc( *size ))) return NULL;
++    if (CryptMsgGetParam( msg, type, 0, ret, size )) return ret;
++    free( ret );
++    return NULL;
++}
++
++/* the result has to be freed with LocalFree */
++static void *decode( const char *type, const BYTE *data, DWORD size )
++{
++    DWORD ret_size;
++    void *ret;
++
++    if (!CryptDecodeObjectEx( ENCODING, type, data, size, CRYPT_DECODE_ALLOC_FLAG, NULL, &ret, &ret_size )) return NULL;
++    return ret;
++}
++
++static CRYPT_SEQUENCE_OF_ANY *decode_sequence( const BYTE *data, DWORD size, DWORD min_count )
++{
++    CRYPT_SEQUENCE_OF_ANY *ret = decode( X509_SEQUENCE_OF_ANY, data, size );
++
++    if (!ret || ret->cValue >= min_count) return ret;
++    LocalFree( ret );
++    return NULL;
++}
++
++/* the algorithm and the digest in what is called DigestInfo or MessageImprint */
++static BOOL decode_digest( const CRYPT_DER_BLOB *blob, struct signature *signature )
++{
++    CRYPT_SEQUENCE_OF_ANY *info, *alg = NULL;
++    CRYPT_DATA_BLOB *digest = NULL;
++    char **oid = NULL;
++    BOOL ret = FALSE;
++
++    if (!(info = decode_sequence( blob->pbData, blob->cbData, 2 ))) return FALSE;
++    if ((alg = decode_sequence( info->rgValue[0].pbData, info->rgValue[0].cbData, 1 )) &&
++        (oid = decode( X509_OBJECT_IDENTIFIER, alg->rgValue[0].pbData, alg->rgValue[0].cbData )) &&
++        (digest = decode( X509_OCTET_STRING, info->rgValue[1].pbData, info->rgValue[1].cbData )))
++    {
++        signature->algorithm = CertOIDToAlgId( *oid );
++        signature->digest_size = get_digest_size( signature->algorithm );
++        if ((ret = signature->digest_size && signature->digest_size == digest->cbData))
++            memcpy( signature->digest, digest->pbData, digest->cbData );
++    }
++    LocalFree( digest );
++    LocalFree( oid );
++    LocalFree( alg );
++    LocalFree( info );
++    return ret;
++}
++
++/* a message with one signature, about something of the given type */
++static HCRYPTMSG open_message( const BYTE *data, DWORD size, const char *type )
++{
++    DWORD count, param_size = sizeof(count);
++    HCRYPTMSG msg;
++    char *inner;
++    BOOL ret;
++
++    if (!(msg = CryptMsgOpenToDecode( ENCODING, 0, 0, 0, NULL, NULL ))) return NULL;
++    ret = CryptMsgUpdate( msg, data, size, TRUE ) &&
++          CryptMsgGetParam( msg, CMSG_TYPE_PARAM, 0, &count, &param_size ) && count == CMSG_SIGNED &&
++          CryptMsgGetParam( msg, CMSG_SIGNER_COUNT_PARAM, 0, &count, &param_size ) && count == 1;
++    if (ret)
++    {
++        inner = get_param( msg, CMSG_INNER_CONTENT_TYPE_PARAM, &param_size );
++        ret = inner && !strcmp( inner, type );
++        free( inner );
++    }
++    if (ret) return msg;
++    CryptMsgClose( msg );
++    return NULL;
++}
++
++/* add the signature in a message, and those that are stored inside of it */
++static void add_signatures( struct signature *signatures, ULONG *count, const BYTE *data, DWORD size, BOOL nested )
++{
++    struct signature *signature = &signatures[*count];
++    CRYPT_SEQUENCE_OF_ANY *content = NULL;
++    CRYPT_ATTRIBUTES *attrs;
++    DWORD i, j, param_size;
++    BYTE *param;
++    BOOL ret;
++
++    if (*count == MAX_SIGNATURES) return;
++    if (!(signature->msg = open_message( data, size, SPC_INDIRECT_DATA_OBJID )))
++    {
++        WARN( "this isn't a signature of a file\n" );
++        return;
++    }
++    if ((param = get_param( signature->msg, CMSG_CONTENT_PARAM, &param_size )))
++        content = decode_sequence( param, param_size, 2 );
++    ret = content && decode_digest( &content->rgValue[1], signature );
++    LocalFree( content );
++    free( param );
++    attrs = nested ? NULL : get_param( signature->msg, CMSG_SIGNER_UNAUTH_ATTR_PARAM, &param_size );
++    if (ret) (*count)++;
++    else CryptMsgClose( signature->msg );
++
++    for (i = 0; attrs && i < attrs->cAttr; i++)
++    {
++        if (strcmp( attrs->rgAttr[i].pszObjId, szOID_NESTED_SIGNATURE )) continue;
++        for (j = 0; j < attrs->rgAttr[i].cValue; j++)
++            add_signatures( signatures, count, attrs->rgAttr[i].rgValue[j].pbData,
++                            attrs->rgAttr[i].rgValue[j].cbData, TRUE );
++    }
++    free( attrs );
++}
++
++/* the signatures in the certificate table of a file */
++static ULONG get_signatures( const BYTE *table, ULONG size, struct signature *signatures )
++{
++    const WIN_CERTIFICATE *cert;
++    ULONG pos = 0, count = 0;
++
++    while (size - pos >= offsetof( WIN_CERTIFICATE, bCertificate ))
++    {
++        cert = (const WIN_CERTIFICATE *)(table + pos);
++        if (cert->dwLength < offsetof( WIN_CERTIFICATE, bCertificate ) || cert->dwLength > size - pos) break;
++        if (cert->wCertificateType == WIN_CERT_TYPE_PKCS_SIGNED_DATA)
++            add_signatures( signatures, &count, cert->bCertificate,
++                            cert->dwLength - offsetof( WIN_CERTIFICATE, bCertificate ), FALSE );
++        if (size - pos - cert->dwLength < 8) break;
++        pos += (cert->dwLength + 7) & ~7;
++    }
++    return count;
++}
++
++static void close_signatures( struct signature *signatures, ULONG count )
++{
++    while (count--) CryptMsgClose( signatures[count].msg );
++}
++
++static BOOL has_usage( const CERT_CONTEXT *cert, const char *usage )
++{
++    CERT_ENHKEY_USAGE *usages;
++    DWORD size, i;
++    BOOL ret = FALSE;
++
++    if (!CertGetEnhancedKeyUsage( cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, NULL, &size )) return FALSE;
++    if (!(usages = malloc( size ))) return FALSE;
++    if (CertGetEnhancedKeyUsage( cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, usages, &size ))
++        for (i = 0; !ret && i < usages->cUsageIdentifier; i++) ret = !strcmp( usages->rgpszUsageIdentifier[i], usage );
++    free( usages );
++    return ret;
++}
++
++static BOOL is_disallowed( const CERT_SIMPLE_CHAIN *chain )
++{
++    const CERT_CONTEXT *cert;
++    HCERTSTORE store;
++    DWORD i;
++
++    if (!(store = CertOpenStore( CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE |
++                                 CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG, L"Disallowed" )))
++        return FALSE;
++    for (i = 0, cert = NULL; !cert && i < chain->cElement; i++)
++        cert = CertFindCertificateInStore( store, ENCODING, 0, CERT_FIND_EXISTING,
++                                           chain->rgpElement[i]->pCertContext, NULL );
++    if (cert) CertFreeCertificateContext( cert );
++    CertCloseStore( store, 0 );
++    return cert != NULL;
++}
++
++/* Who vouches for a certificate?  Only the roots of the machine count, not those that a user has added. */
++static NTSTATUS check_chain( const CERT_CONTEXT *cert, HCERTSTORE store, FILETIME *time, const char *usage,
++                             const CERT_CHAIN_CONTEXT **chain )
++{
++    CERT_CHAIN_PARA para = { sizeof(para) };
++    char *usages[] = { (char *)usage };
++    DWORD errors;
++
++    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
++    para.RequestedUsage.Usage.cUsageIdentifier = 1;
++    para.RequestedUsage.Usage.rgpszUsageIdentifier = usages;
++    if (!CertGetCertificateChain( HCCE_LOCAL_MACHINE, cert, time, store, &para, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
++                                  NULL, chain ))
++    {
++        *chain = NULL;
++        return STATUS_INVALID_IMAGE_HASH;
++    }
++    errors = (*chain)->TrustStatus.dwErrorStatus;
++    TRACE( "%s errors %#lx\n", debugstr_a(usage), errors );
++    if ((errors & (CERT_TRUST_IS_REVOKED | CERT_TRUST_IS_EXPLICIT_DISTRUST)) || is_disallowed( (*chain)->rgpChain[0] ))
++        return STATUS_IMAGE_CERT_REVOKED;
++    if (errors & ~CERT_TRUST_IS_NOT_TIME_VALID) return STATUS_INVALID_IMAGE_HASH;
++    if (errors) return STATUS_IMAGE_CERT_EXPIRED;
++    /* a certificate that doesn't mention any usage isn't one for this */
++    return has_usage( cert, usage ) ? STATUS_SUCCESS : STATUS_INVALID_IMAGE_HASH;
++}
++
++/* the certificate that made the signature in a message, if the signature is right */
++static const CERT_CONTEXT *verify_message( HCRYPTMSG msg, HCERTSTORE store )
++{
++    CMSG_CTRL_VERIFY_SIGNATURE_EX_PARA para = { sizeof(para), 0, 0, CMSG_VERIFY_SIGNER_CERT };
++    const CERT_CONTEXT *cert;
++    CERT_INFO *info;
++    DWORD size;
++
++    if (!(info = get_param( msg, CMSG_SIGNER_CERT_INFO_PARAM, &size ))) return NULL;
++    cert = CertGetSubjectCertificateFromStore( store, ENCODING, info );
++    free( info );
++    if (!cert) return NULL;
++    para.pvSigner = (void *)cert;
++    if (CryptMsgControl( msg, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &para )) return cert;
++    WARN( "wrong signature, error %#lx\n", GetLastError() );
++    CertFreeCertificateContext( cert );
++    return NULL;
++}
++
++static BOOL get_signing_time( const CRYPT_ATTRIBUTES *attrs, FILETIME *time )
++{
++    CRYPT_ATTRIBUTE *attr = CertFindAttribute( szOID_RSA_signingTime, attrs->cAttr, attrs->rgAttr );
++    DWORD size = sizeof(*time);
++
++    return attr && attr->cValue == 1 && CryptDecodeObjectEx( ENCODING, X509_CHOICE_OF_TIME, attr->rgValue[0].pbData,
++                                                             attr->rgValue[0].cbData, 0, NULL, time, &size );
++}
++
++/* the older kind of time stamp: a signature of the signature, with the time as an attribute */
++static const CERT_CONTEXT *verify_countersignature( HCRYPTMSG msg, const CRYPT_ATTR_BLOB *blob, HCERTSTORE store,
++                                                    FILETIME *time )
++{
++    const CERT_CONTEXT *cert = NULL;
++    CMSG_SIGNER_INFO *counter;
++    CERT_INFO info = { 0 };
++    BYTE *signer = NULL;
++    DWORD size;
++
++    if (!(counter = decode( PKCS7_SIGNER_INFO, blob->pbData, blob->cbData ))) return NULL;
++    info.Issuer = counter->Issuer;
++    info.SerialNumber = counter->SerialNumber;
++    if (get_digest_size( CertOIDToAlgId( counter->HashAlgorithm.pszObjId )) &&
++        get_signing_time( &counter->AuthAttrs, time ) &&
++        (signer = get_param( msg, CMSG_ENCODED_SIGNER, &size )) &&
++        (cert = CertGetSubjectCertificateFromStore( store, ENCODING, &info )) &&
++        !CryptMsgVerifyCountersignatureEncodedEx( 0, ENCODING, signer, size, blob->pbData, blob->cbData,
++                                                  CMSG_VERIFY_SIGNER_CERT, (void *)cert, 0, NULL ))
++    {
++        WARN( "wrong countersignature, error %#lx\n", GetLastError() );
++        CertFreeCertificateContext( cert );
++        cert = NULL;
++    }
++    free( signer );
++    LocalFree( counter );
++    return cert;
++}
++
++/* a time stamp as in RFC 3161: a message of its own */
++static const CERT_CONTEXT *verify_token( const CMSG_SIGNER_INFO *signer, const CRYPT_ATTR_BLOB *blob, HCERTSTORE store,
++                                         FILETIME *time )
++{
++    DWORD size, time_size = sizeof(*time);
++    CRYPT_SEQUENCE_OF_ANY *info = NULL;
++    CRYPT_DATA_BLOB *octets = NULL;
++    const CERT_CONTEXT *cert = NULL;
++    struct signature imprint;
++    BCRYPT_HASH_HANDLE hash;
++    HCERTSTORE own_store;
++    BYTE digest[64], *content;
++    HCRYPTMSG msg;
++    BOOL ret = FALSE;
++
++    if (!(msg = open_message( blob->pbData, blob->cbData, "1.2.840.113549.1.9.16.1.4" ))) return NULL;
++    if ((content = get_param( msg, CMSG_CONTENT_PARAM, &size )))
++    {
++        if (size && content[0] == 4 /* OCTET STRING */ && (octets = decode( X509_OCTET_STRING, content, size )))
++            info = decode_sequence( octets->pbData, octets->cbData, 5 );
++        else info = decode_sequence( content, size, 5 );
++    }
++    /* version, policy, imprint, serial number, time */
++    if (info && decode_digest( &info->rgValue[2], &imprint ) &&
++        CryptDecodeObjectEx( ENCODING, X509_CHOICE_OF_TIME, info->rgValue[4].pbData, info->rgValue[4].cbData,
++                             0, NULL, time, &time_size ) &&
++        (hash = create_hash( imprint.algorithm )))
++    {
++        ret = !BCryptHashData( hash, signer->EncryptedHash.pbData, signer->EncryptedHash.cbData, 0 ) &&
++              !BCryptFinishHash( hash, digest, imprint.digest_size, 0 ) &&
++              !memcmp( digest, imprint.digest, imprint.digest_size );
++        BCryptDestroyHash( hash );
++        if (!ret) WARN( "the time stamp is for something else\n" );
++    }
++    if (ret && (own_store = CertOpenStore( CERT_STORE_PROV_MSG, ENCODING, 0, 0, msg )))
++    {
++        /* the caller looks for the other certificates of the chain in its own store */
++        if ((cert = verify_message( msg, own_store )))
++        {
++            const CERT_CONTEXT *other = NULL;
++
++            while ((other = CertEnumCertificatesInStore( own_store, other )))
++                CertAddCertificateContextToStore( store, other, CERT_STORE_ADD_USE_EXISTING, NULL );
++        }
++        CertCloseStore( own_store, 0 );
++    }
++    LocalFree( info );
++    LocalFree( octets );
++    free( content );
++    CryptMsgClose( msg );
++    return cert;
++}
++
++/* the common name, or else the most specific part, as UTF-8 */
++static char *get_name( const CERT_NAME_BLOB *blob )
++{
++    CERT_RDN_ATTR *attr;
++    CERT_NAME_INFO *info;
++    char *ret = NULL;
++    CERT_RDN *rdn;
++    int len;
++
++    if (!(info = decode( X509_UNICODE_NAME, blob->pbData, blob->cbData ))) return NULL;
++    if (!(attr = CertFindRDNAttr( szOID_COMMON_NAME, info )) && info->cRDN)
++    {
++        rdn = &info->rgRDN[info->cRDN - 1];
++        if (rdn->cRDNAttr) attr = rdn->rgRDNAttr;
++    }
++    if (attr && attr->dwValueType != CERT_RDN_ENCODED_BLOB && attr->dwValueType != CERT_RDN_OCTET_STRING &&
++        (len = WideCharToMultiByte( CP_UTF8, 0, (WCHAR *)attr->Value.pbData, -1, NULL, 0, NULL, NULL )) &&
++        len <= 0x7fff && (ret = malloc( len )))
++        WideCharToMultiByte( CP_UTF8, 0, (WCHAR *)attr->Value.pbData, -1, ret, len, NULL, NULL );
++    LocalFree( info );
++    return ret;
++}
++
++/* Everything is in one block.  Called without one, this returns the size. */
++static ULONG build_chain_info( CI_CHAIN_INFO *info, const CERT_SIMPLE_CHAIN *chain, const CMSG_SIGNER_INFO *signer )
++{
++    CERT_EXTENSION *ext = CertFindExtension( szOID_ENHANCED_KEY_USAGE,
++                                             chain->rgpElement[0]->pCertContext->pCertInfo->cExtension,
++                                             chain->rgpElement[0]->pCertContext->pCertInfo->rgExtension );
++    CRYPT_SEQUENCE_OF_ANY *ekus = ext ? decode_sequence( ext->Value.pbData, ext->Value.cbData, 0 ) : NULL;
++    ULONG i, j, pos = sizeof(*info), count = ekus ? ekus->cValue : 0;
++    BYTE *base = (BYTE *)info;
++    CI_BLOB *keys = NULL, *usages = NULL;
++    CI_CHAIN_MEMBER *members = NULL;
++    DWORD size;
++
++#define ADD( ptr, len ) do { if (info) (ptr) = (void *)(base + pos); pos += (len + 7) & ~7; } while (0)
++    ADD( keys, chain->cElement * sizeof(*keys) );
++    ADD( usages, count * sizeof(*usages) );
++    ADD( members, chain->cElement * sizeof(*members) );
++    if (info)
++    {
++        info->public_keys = keys;
++        info->public_key_count = chain->cElement;
++        info->ekus = usages;
++        info->eku_count = count;
++        info->members = members;
++        info->member_count = chain->cElement;
++    }
++    for (i = 0; i < count; i++)
++    {
++        size = ekus->rgValue[i].cbData;
++        if (info) usages[i].size = size;
++        ADD( usages[i].data, size );
++        if (info) memcpy( usages[i].data, ekus->rgValue[i].pbData, size );
++    }
++    for (i = 0; i < chain->cElement; i++)
++    {
++        const CERT_CONTEXT *cert = chain->rgpElement[i]->pCertContext;
++        CERT_SIGNED_CONTENT_INFO *content;
++
++        size = cert->cbCertEncoded;
++        if (info) members[i].certificate.size = size;
++        ADD( members[i].certificate.data, size );
++        if (info) memcpy( members[i].certificate.data, cert->pbCertEncoded, size );
++
++        size = 0;
++        CryptEncodeObjectEx( ENCODING, X509_PUBLIC_KEY_INFO, &cert->pCertInfo->SubjectPublicKeyInfo, 0, NULL, NULL, &size );
++        if (info) keys[i].size = size;
++        ADD( keys[i].data, size );
++        if (info) CryptEncodeObjectEx( ENCODING, X509_PUBLIC_KEY_INFO, &cert->pCertInfo->SubjectPublicKeyInfo, 0, NULL,
++                                       keys[i].data, &size );
++        for (j = 0; j < 2; j++)
++        {
++            CI_NAME *name = info ? (j ? &members[i].issuer : &members[i].subject) : NULL;
++            char *str = get_name( j ? &cert->pCertInfo->Issuer : &cert->pCertInfo->Subject );
++
++            size = str ? strlen( str ) : 0;
++            if (info) name->length = size;
++            ADD( name->name, size );
++            if (info && size) memcpy( name->name, str, size );
++            free( str );
++        }
++        if (info && (content = decode( X509_CERT, cert->pbCertEncoded, cert->cbCertEncoded )))
++        {
++            BCRYPT_HASH_HANDLE hash;
++            ALG_ID alg = CertOIDToAlgId( content->SignatureAlgorithm.pszObjId );
++            const CRYPT_OID_INFO *oid = CryptFindOIDInfo( CRYPT_OID_INFO_OID_KEY, content->SignatureAlgorithm.pszObjId,
++                                                          CRYPT_SIGN_ALG_OID_GROUP_ID );
++
++            if (oid) alg = oid->Algid;
++            if ((hash = create_hash( alg )))
++            {
++                members[i].digest_algorithm = alg;
++                members[i].digest_size = get_digest_size( alg );
++                BCryptHashData( hash, content->ToBeSigned.pbData, content->ToBeSigned.cbData, 0 );
++                BCryptFinishHash( hash, members[i].digest, members[i].digest_size, 0 );
++                BCryptDestroyHash( hash );
++            }
++            LocalFree( content );
++        }
++    }
++    size = 0;
++    if (signer && signer->AuthAttrs.cAttr)
++        CryptEncodeObjectEx( ENCODING, PKCS_ATTRIBUTES, &signer->AuthAttrs, 0, NULL, NULL, &size );
++    if (info) info->attributes.size = size;
++    ADD( info->attributes.data, size );
++    if (info && size)
++        CryptEncodeObjectEx( ENCODING, PKCS_ATTRIBUTES, &signer->AuthAttrs, 0, NULL, info->attributes.data, &size );
++#undef ADD
++    if (info) info->size = pos;
++    LocalFree( ekus );
++    return pos;
++}
++
++static void fill_policy_info( CI_POLICY_INFO *info, NTSTATUS status, const CERT_CHAIN_CONTEXT *chain,
++                              const CMSG_SIGNER_INFO *signer )
++{
++    const CERT_SIMPLE_CHAIN *simple;
++    ULONG size;
++
++    if (!info) return;
++    info->size = sizeof(*info);
++    info->status = status;
++    if (!chain || !chain->cChain || !(simple = chain->rgpChain[0])->cElement) return;
++    info->not_before = simple->rgpElement[0]->pCertContext->pCertInfo->NotBefore;
++    info->not_after = simple->rgpElement[0]->pCertContext->pCertInfo->NotAfter;
++    size = build_chain_info( NULL, simple, signer );
++    if (!(info->chain = ExAllocatePool( PagedPool, size ))) return;
++    memset( info->chain, 0, size );
++    build_chain_info( info->chain, simple, signer );
++}
++
++/* is there somebody who confirms when the signature was made? */
++static BOOL check_timestamp( HCRYPTMSG msg, const CMSG_SIGNER_INFO *signer, HCERTSTORE store, FILETIME *time,
++                             CI_POLICY_INFO *info )
++{
++    const CERT_CHAIN_CONTEXT *chain;
++    const CERT_CONTEXT *cert;
++    NTSTATUS status = STATUS_INVALID_SIGNATURE;
++    BOOL found = FALSE;
++    FILETIME now;
++    DWORD i, j;
++
++    GetSystemTimeAsFileTime( &now );
++    for (i = 0; i < signer->UnauthAttrs.cAttr; i++)
++    {
++        const CRYPT_ATTRIBUTE *attr = &signer->UnauthAttrs.rgAttr[i];
++        BOOL token = !strcmp( attr->pszObjId, "1.3.6.1.4.1.311.3.3.1" );
++
++        if (!token && strcmp( attr->pszObjId, szOID_RSA_counterSign )) continue;
++        for (j = 0; j < attr->cValue; j++)
++        {
++            found = TRUE;
++            if (token) cert = verify_token( signer, &attr->rgValue[j], store, time );
++            else cert = verify_countersignature( msg, &attr->rgValue[j], store, time );
++            if (!cert) continue;
++            status = check_chain( cert, store, time, szOID_PKIX_KP_TIMESTAMP_SIGNING, &chain );
++            if (!status && CompareFileTime( time, &now ) > 0) status = STATUS_INVALID_SIGNATURE;
++            if (!status) fill_policy_info( info, status, chain, NULL );
++            if (chain) CertFreeCertificateChain( chain );
++            CertFreeCertificateContext( cert );
++            if (!status) return TRUE;
++        }
++    }
++    if (found) fill_policy_info( info, status, NULL, NULL );
++    return FALSE;
++}
++
++static NTSTATUS check_signature( HCRYPTMSG msg, CI_POLICY_INFO *signer_info, CI_POLICY_INFO *stamp_info,
++                                 LARGE_INTEGER *signing_time )
++{
++    const CERT_CHAIN_CONTEXT *chain = NULL;
++    const CERT_CONTEXT *cert = NULL;
++    CMSG_SIGNER_INFO *signer;
++    HCERTSTORE store, stamp_store;
++    NTSTATUS status;
++    FILETIME time;
++    BOOL stamped;
++    DWORD size;
++
++    if (!(signer = get_param( msg, CMSG_SIGNER_INFO_PARAM, &size ))) return STATUS_INVALID_SIGNATURE;
++    if (!get_digest_size( CertOIDToAlgId( signer->HashAlgorithm.pszObjId )) ||
++        !(store = CertOpenStore( CERT_STORE_PROV_MSG, ENCODING, 0, 0, msg )))
++    {
++        free( signer );
++        return STATUS_INVALID_SIGNATURE;
++    }
++    status = STATUS_INVALID_SIGNATURE;
++    if ((cert = verify_message( msg, store )))
++    {
++        /* what comes with a time stamp has nothing to do with the signer */
++        if ((stamp_store = CertOpenStore( CERT_STORE_PROV_COLLECTION, 0, 0, 0, NULL )))
++        {
++            HCERTSTORE memory = CertOpenStore( CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL );
++
++            CertAddStoreToCollection( stamp_store, store, 0, 0 );
++            if (memory) CertAddStoreToCollection( stamp_store, memory, CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG, 1 );
++            stamped = check_timestamp( msg, signer, stamp_store, &time, stamp_info );
++            CertCloseStore( stamp_store, 0 );
++            if (memory) CertCloseStore( memory, 0 );
++        }
++        else stamped = FALSE;
++        if (stamped && signing_time)
++        {
++            signing_time->u.LowPart = time.dwLowDateTime;
++            signing_time->u.HighPart = time.dwHighDateTime;
++        }
++        /* some certificates end the life of what they have signed together with their own */
++        if (!stamped || has_usage( cert, szOID_KP_LIFETIME_SIGNING )) GetSystemTimeAsFileTime( &time );
++        status = check_chain( cert, store, &time, szOID_PKIX_KP_CODE_SIGNING, &chain );
++    }
++    fill_policy_info( signer_info, status, chain, signer );
++    if (chain) CertFreeCertificateChain( chain );
++    if (cert) CertFreeCertificateContext( cert );
++    CertCloseStore( store, 0 );
++    free( signer );
++    return status;
++}
++
++static void init_results( CI_POLICY_INFO *signer, CI_POLICY_INFO *stamp, LARGE_INTEGER *time )
++{
++    if (signer) memset( signer, 0, sizeof(*signer) );
++    if (stamp) memset( stamp, 0, sizeof(*stamp) );
++    if (time) time->QuadPart = 0;
++}
++
++/***********************************************************************
++ *           CiFreePolicyInfo   (CI.@)
++ */
++CI_POLICY_INFO * WINAPI CiFreePolicyInfo( CI_POLICY_INFO *info )
++{
++    TRACE( "%p\n", info );
++
++    if (!info) return NULL;
++    if (info->chain) ExFreePool( info->chain );
++    memset( info, 0, sizeof(*info) );
++    return info;
++}
++
++/***********************************************************************
++ *           CiCheckSignedFile   (CI.@)
++ *
++ * Does one of the signatures belong to a file with this digest?
++ */
++NTSTATUS WINAPI CiCheckSignedFile( const void *digest, INT digest_size, INT algorithm, const WIN_CERTIFICATE *table,
++                                   INT table_size, CI_POLICY_INFO *signer, LARGE_INTEGER *time, CI_POLICY_INFO *stamp )
++{
++    struct signature signatures[MAX_SIGNATURES];
++    NTSTATUS status = STATUS_INVALID_IMAGE_HASH;
++    ULONG i, count;
++
++    TRACE( "%p %d %#x %p %d %p %p %p\n", digest, digest_size, algorithm, table, table_size, signer, time, stamp );
++
++    init_results( signer, stamp, time );
++    if (!digest || !table || table_size <= 0) return STATUS_INVALID_PARAMETER;
++    if (!get_digest_size( algorithm ) || digest_size != get_digest_size( algorithm )) return STATUS_INVALID_PARAMETER;
++
++    count = get_signatures( (const BYTE *)table, table_size, signatures );
++    for (i = 0; i < count && status; i++)
++    {
++        if (signatures[i].algorithm != algorithm || memcmp( signatures[i].digest, digest, digest_size )) continue;
++        CiFreePolicyInfo( signer );
++        CiFreePolicyInfo( stamp );
++        if (time) time->QuadPart = 0;
++        status = check_signature( signatures[i].msg, signer, stamp, time );
++    }
++    close_signatures( signatures, count );
++    if (signer && !signer->size) fill_policy_info( signer, status, NULL, NULL );
++    TRACE( "returning %#lx\n", status );
++    return status;
++}
++
++/* reads a file in pieces that suit any file system */
++struct reader
++{
++    FILE_OBJECT  *file;
++    LARGE_INTEGER size;
++    MDL          *mdl;
++    BYTE         *buffer;
++    LONGLONG      start;       /* what is in the buffer */
++};
++
++static NTSTATUS open_reader( struct reader *reader, FILE_OBJECT *file )
++{
++    NTSTATUS status;
++
++    reader->file = file;
++    reader->mdl = NULL;
++    reader->buffer = NULL;
++    reader->start = -1;
++    if ((status = FsRtlGetFileSize( file, &reader->size ))) return status;
++    if (!(reader->buffer = ExAllocatePool( NonPagedPool, CHUNK_SIZE ))) return STATUS_NO_MEMORY;
++    if (!(reader->mdl = IoAllocateMdl( reader->buffer, CHUNK_SIZE, FALSE, FALSE, NULL ))) return STATUS_NO_MEMORY;
++    MmBuildMdlForNonPagedPool( reader->mdl );
++    return STATUS_SUCCESS;
++}
++
++static void close_reader( struct reader *reader )
++{
++    if (reader->mdl) IoFreeMdl( reader->mdl );
++    if (reader->buffer) ExFreePool( reader->buffer );
++}
++
++/* get at least one byte at an offset */
++static NTSTATUS get_file_data( struct reader *reader, LONGLONG offset, const BYTE **data, ULONG *size )
++{
++    LARGE_INTEGER start = { .QuadPart = offset & ~(LONGLONG)(CHUNK_SIZE - 1) };
++    ULONG len = min( CHUNK_SIZE, reader->size.QuadPart - start.QuadPart );
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    KEVENT event;
++
++    if (reader->start != start.QuadPart)
++    {
++        reader->start = -1;
++        KeInitializeEvent( &event, NotificationEvent, FALSE );
++        io.Status = STATUS_SUCCESS;
++        status = IoPageRead( reader->file, reader->mdl, &start, &event, &io );
++        if (status == STATUS_PENDING)
++        {
++            KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
++            status = io.Status;
++        }
++        if (NT_ERROR( status )) return status;
++        if (io.Information < len) return STATUS_END_OF_FILE;  /* somebody makes it shorter */
++        reader->start = start.QuadPart;
++    }
++    *data = reader->buffer + (offset - start.QuadPart);
++    *size = len - (offset - start.QuadPart);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS read_file( struct reader *reader, LONGLONG offset, void *buffer, ULONG size )
++{
++    const BYTE *data;
++    NTSTATUS status;
++    ULONG len;
++
++    if (offset < 0 || offset > reader->size.QuadPart || size > reader->size.QuadPart - offset)
++        return STATUS_INVALID_IMAGE_FORMAT;
++    while (size)
++    {
++        if ((status = get_file_data( reader, offset, &data, &len ))) return status;
++        len = min( len, size );
++        memcpy( buffer, data, len );
++        buffer = (BYTE *)buffer + len;
++        offset += len;
++        size -= len;
++    }
++    return STATUS_SUCCESS;
++}
++
++struct image
++{
++    ULONG checksum;      /* offsets of what isn't part of the digest */
++    ULONG directory;
++    ULONG table;
++    ULONG table_size;
++};
++
++static NTSTATUS read_headers( struct reader *reader, struct image *image )
++{
++    IMAGE_NT_HEADERS64 nt = { 0 };
++    IMAGE_DATA_DIRECTORY dir;
++    IMAGE_DOS_HEADER dos;
++    ULONG optional, count, dirs;
++    NTSTATUS status;
++
++    if (reader->size.QuadPart < sizeof(dos)) return STATUS_INVALID_IMAGE_FORMAT;
++    if ((status = read_file( reader, 0, &dos, sizeof(dos) ))) return status;
++    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0) return STATUS_INVALID_IMAGE_FORMAT;
++    /* the header of a 32-bit program is smaller, but there is always something behind it */
++    if ((status = read_file( reader, dos.e_lfanew, &nt, sizeof(IMAGE_NT_HEADERS32) ))) return status;
++    if (nt.Signature != IMAGE_NT_SIGNATURE) return STATUS_INVALID_IMAGE_FORMAT;
++    optional = dos.e_lfanew + offsetof( IMAGE_NT_HEADERS64, OptionalHeader );
++    switch (nt.OptionalHeader.Magic)
++    {
++    case IMAGE_NT_OPTIONAL_HDR32_MAGIC:
++        dirs = offsetof( IMAGE_OPTIONAL_HEADER32, DataDirectory );
++        count = ((IMAGE_NT_HEADERS32 *)&nt)->OptionalHeader.NumberOfRvaAndSizes;
++        break;
++    case IMAGE_NT_OPTIONAL_HDR64_MAGIC:
++        dirs = offsetof( IMAGE_OPTIONAL_HEADER64, DataDirectory );
++        count = nt.OptionalHeader.NumberOfRvaAndSizes;
++        break;
++    default:
++        return STATUS_INVALID_IMAGE_FORMAT;
++    }
++    dirs += IMAGE_DIRECTORY_ENTRY_SECURITY * sizeof(dir);
++    if (count <= IMAGE_DIRECTORY_ENTRY_SECURITY || nt.FileHeader.SizeOfOptionalHeader < dirs + sizeof(dir))
++        return STATUS_INVALID_IMAGE_HASH;
++    if ((status = read_file( reader, optional + dirs, &dir, sizeof(dir) ))) return status;
++    if (!dir.Size) return STATUS_INVALID_IMAGE_HASH;   /* there is no signature */
++
++    image->checksum = optional + offsetof( IMAGE_OPTIONAL_HEADER64, CheckSum );
++    image->directory = optional + dirs;
++    image->table = dir.VirtualAddress;
++    image->table_size = dir.Size;
++    /* the table has to be the end of the file: what comes behind it isn't covered by the signature */
++    if (image->table < image->directory + sizeof(dir) || image->table_size > MAX_TABLE_SIZE ||
++        (ULONGLONG)image->table + image->table_size != reader->size.QuadPart)
++        return STATUS_INVALID_IMAGE_HASH;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS hash_range( struct reader *reader, BCRYPT_HASH_HANDLE hash, ULONG start, ULONG end )
++{
++    const BYTE *data;
++    NTSTATUS status;
++    ULONG size;
++
++    while (start < end)
++    {
++        if ((status = get_file_data( reader, start, &data, &size ))) return status;
++        size = min( size, end - start );
++        if ((status = BCryptHashData( hash, (UCHAR *)data, size, 0 ))) return status;
++        start += size;
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS get_image_digest( struct reader *reader, const struct image *image, ALG_ID algorithm, BYTE *digest )
++{
++    BCRYPT_HASH_HANDLE hash;
++    NTSTATUS status;
++
++    if (!(hash = create_hash( algorithm ))) return STATUS_NO_MEMORY;
++    if (!(status = hash_range( reader, hash, 0, image->checksum )) &&
++        !(status = hash_range( reader, hash, image->checksum + sizeof(ULONG), image->directory )) &&
++        !(status = hash_range( reader, hash, image->directory + sizeof(IMAGE_DATA_DIRECTORY), image->table )))
++        status = BCryptFinishHash( hash, digest, get_digest_size( algorithm ), 0 );
++    BCryptDestroyHash( hash );
++    return status;
++}
++
++/***********************************************************************
++ *           CiValidateFileObject   (CI.@)
++ *
++ * Is the signature of a program right?
++ */
++NTSTATUS WINAPI CiValidateFileObject( FILE_OBJECT *file, INT unknown1, INT unknown2, CI_POLICY_INFO *signer,
++                                      CI_POLICY_INFO *stamp, LARGE_INTEGER *time, BYTE *digest, INT *digest_size,
++                                      INT *algorithm )
++{
++    struct signature signatures[MAX_SIGNATURES];
++    ULONG i, count = 0, size, value_size = 0;
++    ALG_ID alg;
++    struct reader reader;
++    struct image image;
++    BYTE *table = NULL, value[64];
++    NTSTATUS status, ret;
++
++    TRACE( "%p %#x %#x %p %p %p %p %p %p\n", file, unknown1, unknown2, signer, stamp, time, digest, digest_size, algorithm );
++
++    if (unknown1 || unknown2) FIXME( "unknown parameters %#x %#x\n", unknown1, unknown2 );
++    init_results( signer, stamp, time );
++    if (!file || !digest || !digest_size || !algorithm) return STATUS_INVALID_PARAMETER;
++    size = max( *digest_size, 0 );
++    *digest_size = 0;
++    *algorithm = 0;
++
++    if (!(status = open_reader( &reader, file )) && !(status = read_headers( &reader, &image )))
++    {
++        if (!(table = malloc( image.table_size ))) status = STATUS_NO_MEMORY;
++        else status = read_file( &reader, image.table, table, image.table_size );
++    }
++    if (!status)
++    {
++        count = get_signatures( table, image.table_size, signatures );
++        status = STATUS_INVALID_IMAGE_HASH;
++    }
++    /* the strongest algorithm comes first, which has the highest number */
++    for (alg = CALG_SHA_512; count && status && alg >= CALG_SHA1; alg--)
++    {
++        for (i = 0; i < count; i++) if (signatures[i].algorithm == alg) break;
++        if (i == count) continue;
++        if ((ret = get_image_digest( &reader, &image, alg, value )))
++        {
++            status = ret;
++            break;
++        }
++        value_size = get_digest_size( alg );
++        if (size < value_size)
++        {
++            *digest_size = value_size;
++            status = STATUS_BUFFER_TOO_SMALL;
++            break;
++        }
++        memcpy( digest, value, value_size );
++        *digest_size = value_size;
++        *algorithm = alg;
++        for ( ; i < count && status; i++)
++        {
++            if (signatures[i].algorithm != alg || memcmp( signatures[i].digest, value, value_size )) continue;
++            CiFreePolicyInfo( signer );
++            CiFreePolicyInfo( stamp );
++            if (time) time->QuadPart = 0;
++            status = check_signature( signatures[i].msg, signer, stamp, time );
++        }
++    }
++    close_signatures( signatures, count );
++    free( table );
++    close_reader( &reader );
++    if (signer && !signer->size) fill_policy_info( signer, status, NULL, NULL );
++    TRACE( "returning %#lx\n", status );
++    return status;
++}
++
++BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
++{
++    if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls( instance );
++    return TRUE;
++}
++
++NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
++{
++    return STATUS_SUCCESS;
++}
+-- 
+2.43.0
+

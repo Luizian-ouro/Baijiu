@@ -21,7 +21,13 @@ struct test {
 };
 
 /* each file has one of these, which ends with an empty entry */
-extern const struct test nmr_tests[];
+extern const struct test disk_tests[], io_tests[], lib_tests[], nmr_tests[], rtl_tests[];
+
+/* the devices that tests create have an extension that starts with this */
+struct test_device {
+	NTSTATUS (*dispatch)(DEVICE_OBJECT *device, IRP *irp);
+};
+extern DRIVER_OBJECT *test_driver;
 
 extern LONG checks;
 
