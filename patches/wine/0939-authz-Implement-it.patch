@@ -1,0 +1,4326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 08:04:22 +0000
+Subject: [PATCH] authz: Implement it.
+
+Resource managers, client contexts, access checks with callbacks and
+conditions, claims and security event sources didn't exist. Whoever has the
+privilege to generate audits can write to the security log for that.
+There is a test program now: configure has to be made again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                 |    1 +
+ dlls/advapi32/eventlog.c     |   17 +-
+ dlls/authz/Makefile.in       |    7 +-
+ dlls/authz/access_check.c    |  548 ++++++++++++++++
+ dlls/authz/audit.c           |  608 ++++++++++++++++++
+ dlls/authz/authz.c           | 1178 ++++++++++++++++++++++++++++++++--
+ dlls/authz/authz.spec        |   50 +-
+ dlls/authz/authz_private.h   |  106 +++
+ dlls/authz/condition.c       |  483 ++++++++++++++
+ dlls/authz/tests/Makefile.in |    5 +
+ dlls/authz/tests/authz.c     |  783 ++++++++++++++++++++++
+ include/Makefile.in          |    1 +
+ include/adtgen.h             |  118 ++++
+ include/authz.h              |  185 ++++++
+ 14 files changed, 4020 insertions(+), 70 deletions(-)
+ create mode 100644 dlls/authz/access_check.c
+ create mode 100644 dlls/authz/audit.c
+ create mode 100644 dlls/authz/authz_private.h
+ create mode 100644 dlls/authz/condition.c
+ create mode 100644 dlls/authz/tests/Makefile.in
+ create mode 100644 dlls/authz/tests/authz.c
+ create mode 100644 include/adtgen.h
+
+diff --git a/configure.ac b/configure.ac
+index 1d25a1c8..b4dc3e20 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2567,6 +2567,7 @@ WINE_CONFIG_MAKEFILE(dlls/atmlib)
+ WINE_CONFIG_MAKEFILE(dlls/audioses)
+ WINE_CONFIG_MAKEFILE(dlls/audiosrv)
+ WINE_CONFIG_MAKEFILE(dlls/authz)
++WINE_CONFIG_MAKEFILE(dlls/authz/tests)
+ WINE_CONFIG_MAKEFILE(dlls/avicap32)
+ WINE_CONFIG_MAKEFILE(dlls/avifil32)
+ WINE_CONFIG_MAKEFILE(dlls/avifil32/tests)
+diff --git a/dlls/advapi32/eventlog.c b/dlls/advapi32/eventlog.c
+index 6b8f3d8c..20de0f82 100644
+--- a/dlls/advapi32/eventlog.c
++++ b/dlls/advapi32/eventlog.c
+@@ -283,6 +283,21 @@ static void free_log( struct eventlog *log )
+     free( log );
+ }
+ 
++/* the security log is only for those who may generate audits, like authz */
++static BOOL is_audit_allowed(void)
++{
++    PRIVILEGE_SET set = { 1, PRIVILEGE_SET_ALL_NECESSARY };
++    BOOL ret = FALSE;
++    HANDLE token;
++
++    if (!OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ) &&
++        !OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return FALSE;
++    set.Privilege[0].Luid.LowPart = SE_AUDIT_PRIVILEGE;
++    if (!PrivilegeCheck( token, &set, &ret )) ret = FALSE;
++    CloseHandle( token );
++    return ret;
++}
++
+ static HANDLE open_log( const WCHAR *server, const WCHAR *name, BOOL write )
+ {
+     struct eventlog *log;
+@@ -299,7 +314,7 @@ static HANDLE open_log( const WCHAR *server, const WCHAR *name, BOOL write )
+ 
+     if (!(log = calloc( 1, sizeof(*log) ))) return NULL;
+     key = open_log_key( name, log_name, ARRAY_SIZE(log_name) );
+-    if (write && !wcsicmp( log_name, L"Security" ))
++    if (write && !wcsicmp( log_name, L"Security" ) && !is_audit_allowed())
+     {
+         RegCloseKey( key );
+         free( log );
+diff --git a/dlls/authz/Makefile.in b/dlls/authz/Makefile.in
+index 53befbbc..27e53cf6 100644
+--- a/dlls/authz/Makefile.in
++++ b/dlls/authz/Makefile.in
+@@ -1,6 +1,11 @@
+ MODULE    = authz.dll
++IMPORTLIB = authz
++IMPORTS   = advapi32 secur32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+ SOURCES = \
+-	authz.c
++	access_check.c \
++	audit.c \
++	authz.c \
++	condition.c
+diff --git a/dlls/authz/access_check.c b/dlls/authz/access_check.c
+new file mode 100644
+index 00000000..b10adfae
+--- /dev/null
++++ b/dlls/authz/access_check.c
+@@ -0,0 +1,548 @@
++/*
++ * Access checks
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "authz_private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(authz);
++
++/* a token with restricted SIDs, or one of an app container, gets only what more than one check allows */
++enum pass
++{
++    PASS_USER,
++    PASS_RESTRICTED,
++    PASS_PACKAGE,
++};
++
++struct node
++{
++    int   parent;
++    DWORD granted;
++    DWORD denied;
++    DWORD result;
++};
++
++struct access_check
++{
++    struct client_context      *context;
++    const AUTHZ_ACCESS_REQUEST *request;
++    ACL                       **dacls;
++    ACL                       **sacls;
++    DWORD                       count;        /* of the lists */
++    BOOL                        is_owner;
++    struct node                *nodes;
++    DWORD                       node_count;
++};
++
++struct entry
++{
++    BOOL        allow;
++    BOOL        callback;
++    DWORD       mask;
++    PSID        sid;
++    const GUID *type;
++    const BYTE *data;
++    DWORD       size;
++};
++
++static SRWLOCK results_lock = SRWLOCK_INIT;
++
++static BOOL is_well_known_sid( PSID sid, BYTE authority, DWORD rid )
++{
++    static const SID_IDENTIFIER_AUTHORITY null_authority;
++    const SID *ptr = sid;
++
++    return ptr->SubAuthorityCount == 1 && ptr->SubAuthority[0] == rid && ptr->IdentifierAuthority.Value[5] == authority &&
++           !memcmp( &ptr->IdentifierAuthority, &null_authority, 5 );
++}
++
++/* get the parts of an entry; returns FALSE if it's of another kind */
++static BOOL get_entry( const ACE_HEADER *ace, BOOL audit, struct entry *entry )
++{
++    const ACCESS_ALLOWED_OBJECT_ACE *object = (const ACCESS_ALLOWED_OBJECT_ACE *)ace;
++    const BYTE *ptr, *end = (const BYTE *)ace + ace->AceSize;
++
++    if (ace->AceFlags & INHERIT_ONLY_ACE) return FALSE;
++    memset( entry, 0, sizeof(*entry) );
++    ptr = (const BYTE *)&object->Flags;
++    switch (ace->AceType)
++    {
++    case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
++    case ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
++        entry->callback = TRUE;
++        /* fall through */
++    case ACCESS_ALLOWED_ACE_TYPE:
++    case ACCESS_ALLOWED_OBJECT_ACE_TYPE:
++        entry->allow = TRUE;
++        if (audit) return FALSE;
++        break;
++    case ACCESS_DENIED_CALLBACK_ACE_TYPE:
++    case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
++        entry->callback = TRUE;
++        /* fall through */
++    case ACCESS_DENIED_ACE_TYPE:
++    case ACCESS_DENIED_OBJECT_ACE_TYPE:
++        if (audit) return FALSE;
++        break;
++    case SYSTEM_AUDIT_CALLBACK_ACE_TYPE:
++    case SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE:
++        entry->callback = TRUE;
++        /* fall through */
++    case SYSTEM_AUDIT_ACE_TYPE:
++    case SYSTEM_AUDIT_OBJECT_ACE_TYPE:
++        if (!audit) return FALSE;
++        break;
++    default:
++        return FALSE;
++    }
++    switch (ace->AceType)
++    {
++    case ACCESS_ALLOWED_OBJECT_ACE_TYPE:
++    case ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
++    case ACCESS_DENIED_OBJECT_ACE_TYPE:
++    case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
++    case SYSTEM_AUDIT_OBJECT_ACE_TYPE:
++    case SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE:
++        ptr = (const BYTE *)&object->ObjectType;
++        if (object->Flags & ACE_OBJECT_TYPE_PRESENT)
++        {
++            entry->type = (const GUID *)ptr;
++            ptr += sizeof(GUID);
++        }
++        if (object->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) ptr += sizeof(GUID);
++        break;
++    }
++    entry->mask = object->Mask;
++    entry->sid = (PSID)ptr;
++    if (end - ptr < 8 || end - ptr < RtlLengthRequiredSid( ((const SID *)ptr)->SubAuthorityCount )) return FALSE;
++    ptr += RtlLengthSid( entry->sid );
++    entry->data = ptr;
++    entry->size = end - ptr;
++    return TRUE;
++}
++
++static BOOL is_client_sid( const struct access_check *check, PSID sid, BOOL deny, enum pass pass )
++{
++    const struct client_context *context = check->context;
++    DWORD i;
++
++    if (check->request->PrincipalSelfSid && is_well_known_sid( sid, 5, SECURITY_PRINCIPAL_SELF_RID ))
++        sid = check->request->PrincipalSelfSid;
++    if (check->is_owner && is_well_known_sid( sid, 3, SECURITY_CREATOR_OWNER_RIGHTS_RID )) return TRUE;
++
++    switch (pass)
++    {
++    case PASS_RESTRICTED:
++        for (i = 0; i < context->restricted.count; i++)
++            if (RtlEqualSid( context->restricted.sids[i].Sid, sid )) return TRUE;
++        return FALSE;
++    case PASS_PACKAGE:
++        return RtlEqualSid( context->package, sid ) || IsWellKnownSid( sid, WinBuiltinAnyPackageSid ) ||
++               is_sid_in_list( &context->capabilities, sid, deny );
++    default:
++        if (RtlEqualSid( context->user.Sid, sid )) return !(context->user.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) || deny;
++        return is_sid_in_list( &context->groups, sid, deny );
++    }
++}
++
++/* check the condition of an entry; returns FALSE if the application's callback fails */
++static BOOL check_condition( const struct access_check *check, ACE_HEADER *ace, const struct entry *entry, BOOL *applies )
++{
++    PFN_AUTHZ_DYNAMIC_ACCESS_CHECK callback = check->context->manager ? check->context->manager->access_check : NULL;
++    int ret;
++
++    *applies = TRUE;
++    if (!entry->callback) return TRUE;
++    if (entry->size >= 4 && !memcmp( entry->data, "artx", 4 ))
++    {
++        ret = evaluate_condition( check->context, check->sacls, check->count, entry->data, entry->size );
++        /* when it's unknown the client has to get less, not more */
++        *applies = entry->allow ? ret == TRUE : ret != FALSE;
++        return TRUE;
++    }
++    *applies = !entry->allow;
++    return !callback || callback( (AUTHZ_CLIENT_CONTEXT_HANDLE)check->context, ace, check->request->OptionalArguments, applies );
++}
++
++static int find_node( const struct access_check *check, const GUID *type )
++{
++    const OBJECT_TYPE_LIST *types = check->request->ObjectTypeList;
++    DWORD i;
++
++    if (!type) return 0;
++    for (i = 0; i < check->request->ObjectTypeListLength; i++)
++        if (types[i].ObjectType && IsEqualGUID( types[i].ObjectType, type )) return i;
++    return -1;
++}
++
++static BOOL is_node_below( const struct node *nodes, int node, int ancestor )
++{
++    while (node > ancestor) node = nodes[node].parent;
++    return node == ancestor;
++}
++
++/* apply an entry to an element, to all that are below it, and to those above as far as that follows from it */
++static void apply_entry( struct access_check *check, int node, DWORD mask, BOOL allow )
++{
++    struct node *nodes = check->nodes;
++    DWORD i, denied = 0;
++    int parent;
++
++    for (i = node; i < check->node_count; i++)
++    {
++        if (!is_node_below( nodes, i, node )) break;
++        if (allow) nodes[i].granted |= mask & ~nodes[i].denied;
++        else
++        {
++            denied |= mask & ~nodes[i].granted;
++            nodes[i].denied |= mask & ~nodes[i].granted;
++        }
++    }
++    for (parent = nodes[node].parent; parent >= 0; parent = nodes[parent].parent)
++    {
++        if (allow)
++        {
++            DWORD all = ~0u;
++
++            for (i = parent + 1; i < check->node_count; i++) if (nodes[i].parent == parent) all &= nodes[i].granted;
++            nodes[parent].granted |= all & ~nodes[parent].denied;
++        }
++        else nodes[parent].denied |= denied & ~nodes[parent].granted;
++    }
++}
++
++static BOOL has_privilege( const struct client_context *context, DWORD privilege )
++{
++    const TOKEN_PRIVILEGES *privileges = context->privileges;
++    DWORD i;
++
++    for (i = 0; i < privileges->PrivilegeCount; i++)
++        if (privileges->Privileges[i].Luid.LowPart == privilege && !privileges->Privileges[i].Luid.HighPart)
++            return !!(privileges->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED);
++    return FALSE;
++}
++
++static BOOL check_dacls( struct access_check *check, enum pass pass )
++{
++    BOOL owner_rights = FALSE, applies;
++    struct entry entry;
++    ACE_HEADER *ace;
++    DWORD i, j;
++    int node;
++
++    for (i = 0; i < check->count; i++)
++    {
++        for (j = 0; check->dacls[i] && !RtlGetAce( check->dacls[i], j, (void **)&ace ); j++)
++            if (get_entry( ace, FALSE, &entry ) && is_well_known_sid( entry.sid, 3, SECURITY_CREATOR_OWNER_RIGHTS_RID ))
++                owner_rights = TRUE;
++    }
++    for (i = 0; i < check->node_count; i++)
++    {
++        check->nodes[i].denied = 0;
++        check->nodes[i].granted = check->is_owner && !owner_rights ? READ_CONTROL | WRITE_DAC : 0;
++    }
++    if (!check->dacls[0])  /* everything is allowed */
++    {
++        for (i = 0; i < check->node_count; i++) check->nodes[i].granted = ~(ACCESS_SYSTEM_SECURITY | MAXIMUM_ALLOWED);
++        return TRUE;
++    }
++    for (i = 0; i < check->count; i++)
++    {
++        for (j = 0; check->dacls[i] && !RtlGetAce( check->dacls[i], j, (void **)&ace ); j++)
++        {
++            if (!get_entry( ace, FALSE, &entry ) || !is_client_sid( check, entry.sid, !entry.allow, pass )) continue;
++            if ((node = find_node( check, entry.type )) < 0) continue;
++            if (!check_condition( check, ace, &entry, &applies )) return FALSE;
++            if (applies) apply_entry( check, node, entry.mask, entry.allow );
++        }
++    }
++    return TRUE;
++}
++
++/* returns the kinds of audits that a list asks for */
++static BOOL check_sacl( const struct access_check *check, ACL *sacl, int node, DWORD access, BOOL success, DWORD *audits )
++{
++    struct entry entry;
++    ACE_HEADER *ace;
++    BOOL applies;
++    DWORD i;
++    int type;
++
++    for (i = 0; sacl && !RtlGetAce( sacl, i, (void **)&ace ); i++)
++    {
++        if (!get_entry( ace, TRUE, &entry ) || !(entry.mask & access)) continue;
++        if (!(ace->AceFlags & (success ? SUCCESSFUL_ACCESS_ACE_FLAG : FAILED_ACCESS_ACE_FLAG))) continue;
++        if (!is_client_sid( check, entry.sid, TRUE, PASS_USER )) continue;
++        if ((type = find_node( check, entry.type )) < 0 || (check->nodes && !is_node_below( check->nodes, node, type ))) continue;
++        if (!check_condition( check, ace, &entry, &applies )) return FALSE;
++        if (applies) *audits |= success ? AUTHZ_GENERATE_SUCCESS_AUDIT : AUTHZ_GENERATE_FAILURE_AUDIT;
++    }
++    return TRUE;
++}
++
++static BOOL init_nodes( struct access_check *check )
++{
++    const OBJECT_TYPE_LIST *types = check->request->ObjectTypeList;
++    DWORD i, level[ACCESS_MAX_LEVEL + 1] = {0};
++
++    check->node_count = types ? max( check->request->ObjectTypeListLength, 1 ) : 1;
++    if (check->node_count > MAXLONG / sizeof(*check->nodes) || (types && types[0].Level)) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(check->nodes = calloc( check->node_count, sizeof(*check->nodes) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    check->nodes[0].parent = -1;
++    for (i = 1; i < check->node_count; i++)
++    {
++        if (!types[i].Level || types[i].Level > ACCESS_MAX_LEVEL || types[i].Level > types[i - 1].Level + 1 || !types[i].ObjectType)
++            return set_error( ERROR_INVALID_PARAMETER );
++        check->nodes[i].parent = level[types[i].Level - 1];
++        level[types[i].Level] = i;
++    }
++    return TRUE;
++}
++
++static BOOL check_access( struct client_context *context, const AUTHZ_ACCESS_REQUEST *request, PSECURITY_DESCRIPTOR *descriptors,
++                          DWORD count, AUTHZ_ACCESS_REPLY *reply )
++{
++    struct access_check check = { context, request };
++    DWORD i, j, access, always = 0, *granted = NULL;
++    BOOLEAN present, defaulted;
++    BOOL ret = FALSE;
++    enum pass pass;
++    PSID owner;
++
++    if (!request || !reply || !reply->GrantedAccessMask || !reply->Error || !descriptors[0] ||
++        (request->ObjectTypeListLength && !request->ObjectTypeList) ||
++        (reply->ResultListLength != 1 && reply->ResultListLength != request->ObjectTypeListLength))
++        return set_error( ERROR_INVALID_PARAMETER );
++    access = request->DesiredAccess;
++
++    for (i = 0; i < count; i++)
++        if (!descriptors[i] || !RtlValidSecurityDescriptor( descriptors[i] )) return set_error( ERROR_INVALID_SECURITY_DESCR );
++    if (RtlGetOwnerSecurityDescriptor( descriptors[0], &owner, &defaulted ) || !owner)
++        return set_error( ERROR_INVALID_SECURITY_DESCR );
++
++    check.count = count;
++    if (!(check.dacls = calloc( count, 2 * sizeof(*check.dacls) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    check.sacls = check.dacls + count;
++    if (!init_nodes( &check )) goto done;
++    if (!(granted = calloc( check.node_count, sizeof(*granted) )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        goto done;
++    }
++    for (i = 0; i < count; i++)
++    {
++        if (RtlGetDaclSecurityDescriptor( descriptors[i], &present, &check.dacls[i], &defaulted ) || !present) check.dacls[i] = NULL;
++        if (RtlGetSaclSecurityDescriptor( descriptors[i], &present, &check.sacls[i], &defaulted ) || !present) check.sacls[i] = NULL;
++    }
++    check.is_owner = is_client_sid( &check, owner, FALSE, PASS_USER );
++
++    for (pass = PASS_USER; pass <= PASS_PACKAGE; pass++)
++    {
++        if (pass == PASS_RESTRICTED && !context->restricted.count) continue;
++        if (pass == PASS_PACKAGE && !context->package) continue;
++        if (!check_dacls( &check, pass )) goto done;
++        for (i = 0; i < check.node_count; i++)
++        {
++            if (pass == PASS_USER) granted[i] = check.nodes[i].granted;
++            else granted[i] &= check.nodes[i].granted;
++        }
++    }
++
++    if (has_privilege( context, SE_SECURITY_PRIVILEGE )) always |= access & ACCESS_SYSTEM_SECURITY;
++    if (has_privilege( context, SE_TAKE_OWNERSHIP_PRIVILEGE )) always |= WRITE_OWNER;
++    for (i = 0; i < check.node_count; i++)
++    {
++        DWORD needed = access & ~MAXIMUM_ALLOWED;
++
++        granted[i] = (granted[i] & ~ACCESS_SYSTEM_SECURITY) | always;
++        if ((access & ACCESS_SYSTEM_SECURITY) && !(always & ACCESS_SYSTEM_SECURITY)) check.nodes[i].result = ERROR_PRIVILEGE_NOT_HELD;
++        else if ((granted[i] & needed) != needed) check.nodes[i].result = ERROR_ACCESS_DENIED;
++        else
++        {
++            if (!(access & MAXIMUM_ALLOWED)) granted[i] = needed;
++            check.nodes[i].result = granted[i] ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
++        }
++        if (check.nodes[i].result) granted[i] = 0;
++    }
++
++    for (i = 0; i < reply->ResultListLength; i++)
++    {
++        reply->GrantedAccessMask[i] = granted[i];
++        reply->Error[i] = check.nodes[i].result;
++        if (reply->SaclEvaluationResults)
++        {
++            /* an audit is only asked for, nothing is written to the security log: that is off unless somebody turns it on */
++            reply->SaclEvaluationResults[i] = 0;
++            for (j = 0; j < count; j++)
++            {
++                BOOL success = !check.nodes[i].result;
++
++                if (!check_sacl( &check, check.sacls[j], i, success ? granted[i] : access, success, &reply->SaclEvaluationResults[i] ))
++                    goto done;
++            }
++        }
++    }
++    ret = TRUE;
++done:
++    free( granted );
++    free( check.nodes );
++    free( check.dacls );
++    return ret;
++}
++
++static PSECURITY_DESCRIPTOR copy_descriptor( PSECURITY_DESCRIPTOR descriptor )
++{
++    SECURITY_DESCRIPTOR_CONTROL control;
++    PSECURITY_DESCRIPTOR ret;
++    DWORD revision, size = 0;
++
++    if (!GetSecurityDescriptorControl( descriptor, &control, &revision )) return NULL;
++    if (control & SE_SELF_RELATIVE)
++    {
++        size = GetSecurityDescriptorLength( descriptor );
++        if ((ret = malloc( size ))) memcpy( ret, descriptor, size );
++        return ret;
++    }
++    MakeSelfRelativeSD( descriptor, NULL, &size );
++    if ((ret = malloc( size )) && !MakeSelfRelativeSD( descriptor, ret, &size ))
++    {
++        free( ret );
++        ret = NULL;
++    }
++    return ret;
++}
++
++/***********************************************************************
++ *              AuthzAccessCheck (AUTHZ.@)
++ */
++BOOL WINAPI AuthzAccessCheck(DWORD flags, AUTHZ_CLIENT_CONTEXT_HANDLE client_context,
++        AUTHZ_ACCESS_REQUEST *request, AUTHZ_AUDIT_EVENT_HANDLE audit_event,
++        PSECURITY_DESCRIPTOR security, PSECURITY_DESCRIPTOR *optional_security,
++        DWORD optional_security_count, AUTHZ_ACCESS_REPLY *reply,
++        AUTHZ_ACCESS_CHECK_RESULTS_HANDLE *access_check_result)
++{
++    struct client_context *context;
++    struct access_results *results;
++    BOOL ret;
++    DWORD i;
++
++    TRACE( "%#lx %p %p %p %p %p %lu %p %p\n", flags, client_context, request, audit_event, security, optional_security,
++           optional_security_count, reply, access_check_result );
++
++    if (access_check_result) *access_check_result = NULL;
++    if (!(context = get_context( client_context ))) return FALSE;
++    if ((flags & ~AUTHZ_ACCESS_CHECK_NO_DEEP_COPY_SD) || (optional_security_count && !optional_security) ||
++        optional_security_count > MAXWORD || ((flags & AUTHZ_ACCESS_CHECK_NO_DEEP_COPY_SD) && !access_check_result))
++        return set_error( ERROR_INVALID_PARAMETER );
++
++    if (!(results = calloc( 1, offsetof( struct access_results, descriptors[optional_security_count + 1] ))))
++        return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    results->magic = RESULTS_MAGIC;
++    results->context = context;
++    results->count = optional_security_count + 1;
++    results->descriptors[0] = security;
++    for (i = 0; i < optional_security_count; i++) results->descriptors[i + 1] = optional_security[i];
++
++    ret = check_access( context, request, results->descriptors, results->count, reply );
++    if (ret && access_check_result && !(flags & AUTHZ_ACCESS_CHECK_NO_DEEP_COPY_SD))
++    {
++        results->copied = TRUE;
++        for (i = 0; i < results->count; i++)
++            if (!(results->descriptors[i] = copy_descriptor( results->descriptors[i] ))) ret = FALSE;
++        if (!ret) SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++    }
++    if (!ret || !access_check_result)
++    {
++        DWORD error = GetLastError();
++        free_results( results );
++        return ret || set_error( error );
++    }
++    AcquireSRWLockExclusive( &results_lock );
++    list_add_tail( &context->results, &results->entry );
++    ReleaseSRWLockExclusive( &results_lock );
++    *access_check_result = (AUTHZ_ACCESS_CHECK_RESULTS_HANDLE)results;
++    return TRUE;
++}
++
++/***********************************************************************
++ *              AuthzCachedAccessCheck (AUTHZ.@)
++ */
++BOOL WINAPI AuthzCachedAccessCheck( DWORD flags, AUTHZ_ACCESS_CHECK_RESULTS_HANDLE handle, AUTHZ_ACCESS_REQUEST *request,
++                                    AUTHZ_AUDIT_EVENT_HANDLE audit_event, AUTHZ_ACCESS_REPLY *reply )
++{
++    struct access_results *results = (struct access_results *)handle;
++
++    TRACE( "%#lx %p %p %p %p\n", flags, handle, request, audit_event, reply );
++
++    if (flags || !results || results->magic != RESULTS_MAGIC) return set_error( ERROR_INVALID_PARAMETER );
++    return check_access( results->context, request, results->descriptors, results->count, reply );
++}
++
++/***********************************************************************
++ *              AuthzFreeHandle (AUTHZ.@)
++ */
++BOOL WINAPI AuthzFreeHandle( AUTHZ_ACCESS_CHECK_RESULTS_HANDLE handle )
++{
++    struct access_results *results = (struct access_results *)handle;
++
++    TRACE( "%p\n", handle );
++
++    if (!results || results->magic != RESULTS_MAGIC) return set_error( ERROR_INVALID_PARAMETER );
++    AcquireSRWLockExclusive( &results_lock );
++    list_remove( &results->entry );
++    ReleaseSRWLockExclusive( &results_lock );
++    free_results( results );
++    return TRUE;
++}
++
++/***********************************************************************
++ *              AuthzEvaluateSacl (AUTHZ.@)
++ */
++BOOL WINAPI AuthzEvaluateSacl( AUTHZ_CLIENT_CONTEXT_HANDLE handle, AUTHZ_ACCESS_REQUEST *request, ACL *sacl,
++                               ACCESS_MASK granted, BOOL success, BOOL *generate )
++{
++    struct access_check check = { NULL, request, NULL, &sacl, 1 };
++    DWORD audits = 0;
++
++    TRACE( "%p %p %p %#lx %d %p\n", handle, request, sacl, granted, success, generate );
++
++    if (!(check.context = get_context( handle ))) return FALSE;
++    if (!request || !generate) return set_error( ERROR_INVALID_PARAMETER );
++    if (!check_sacl( &check, sacl, 0, success ? granted : request->DesiredAccess, success, &audits )) return FALSE;
++    *generate = !!audits;
++    return TRUE;
++}
++
++/***********************************************************************
++ *              AuthzOpenObjectAudit (AUTHZ.@)
++ *
++ * As everywhere else accesses to objects aren't written to the security log. That is what happens on Windows too
++ * unless the policy says something else.
++ */
++BOOL WINAPI AuthzOpenObjectAudit( DWORD flags, AUTHZ_CLIENT_CONTEXT_HANDLE handle, AUTHZ_ACCESS_REQUEST *request,
++                                  AUTHZ_AUDIT_EVENT_HANDLE audit_event, PSECURITY_DESCRIPTOR security,
++                                  PSECURITY_DESCRIPTOR *optional_security, DWORD count, AUTHZ_ACCESS_REPLY *reply )
++{
++    TRACE( "%#lx %p %p %p %p %p %lu %p\n", flags, handle, request, audit_event, security, optional_security, count, reply );
++
++    if (!get_context( handle )) return FALSE;
++    if (flags || !request || !audit_event || !security || (count && !optional_security) || !reply)
++        return set_error( ERROR_INVALID_PARAMETER );
++    if (!RtlValidSecurityDescriptor( security )) return set_error( ERROR_INVALID_SECURITY_DESCR );
++    return TRUE;
++}
+diff --git a/dlls/authz/audit.c b/dlls/authz/audit.c
+new file mode 100644
+index 00000000..68465b56
+--- /dev/null
++++ b/dlls/authz/audit.c
+@@ -0,0 +1,608 @@
++/*
++ * Security events
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "authz_private.h"
++#include "winreg.h"
++#include "ntsecapi.h"
++#include "sddl.h"
++#include "winsock2.h"
++#include "ws2ipdef.h"
++#include "ip2string.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(authz);
++
++#define SECURITY_LOG_KEY L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\Security"
++
++/* the task of the events of applications in the category "object access" */
++#define TASK_APPLICATION_GENERATED 12806
++
++struct event_source
++{
++    DWORD  magic;
++    HANDLE log;
++    HANDLE mutex;     /* unless there may be more than one instance */
++};
++
++struct strings
++{
++    WORD   count;
++    WCHAR *str[256];
++};
++
++static void format_guid( const GUID *guid, WCHAR *str, DWORD size )
++{
++    swprintf( str, size, L"{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", guid->Data1, guid->Data2, guid->Data3,
++              guid->Data4[0], guid->Data4[1], guid->Data4[2], guid->Data4[3], guid->Data4[4], guid->Data4[5],
++              guid->Data4[6], guid->Data4[7] );
++}
++
++static HKEY open_sources( DWORD access )
++{
++    LSTATUS err;
++    HKEY key;
++
++    if ((err = RegCreateKeyExW( HKEY_LOCAL_MACHINE, SECURITY_LOG_KEY, 0, NULL, 0, access, NULL, &key, NULL )))
++    {
++        SetLastError( err );
++        return NULL;
++    }
++    return key;
++}
++
++static LSTATUS set_string( HKEY key, const WCHAR *name, const WCHAR *value )
++{
++    if (!value) return ERROR_SUCCESS;
++    return RegSetValueExW( key, name, 0, REG_SZ, (const BYTE *)value, (wcslen( value ) + 1) * sizeof(WCHAR) );
++}
++
++/***********************************************************************
++ *              AuthzInstallSecurityEventSource (AUTHZ.@)
++ */
++BOOL WINAPI AuthzInstallSecurityEventSource(DWORD flags, AUTHZ_SOURCE_SCHEMA_REGISTRATION *registration)
++{
++    DWORD i, disposition;
++    HKEY key, source, names;
++    WCHAR guid[39];
++    LSTATUS err;
++
++    TRACE( "%#lx %p\n", flags, registration );
++
++    if (flags || !registration || !registration->szEventSourceName || !registration->szEventSourceName[0] ||
++        wcschr( registration->szEventSourceName, '\\' ) ||
++        (registration->dwFlags & ~(AUTHZ_ALLOW_MULTIPLE_SOURCE_INSTANCES | AUTHZ_MIGRATED_LEGACY_PUBLISHER)) ||
++        ((registration->dwFlags & AUTHZ_MIGRATED_LEGACY_PUBLISHER) && !registration->pProviderGuid))
++        return set_error( ERROR_INVALID_PARAMETER );
++
++    if (!(key = open_sources( KEY_CREATE_SUB_KEY | DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE ))) return FALSE;
++    err = RegCreateKeyExW( key, registration->szEventSourceName, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &source, &disposition );
++    if (!err && disposition == REG_OPENED_EXISTING_KEY)
++    {
++        RegCloseKey( source );
++        err = ERROR_OBJECT_ALREADY_EXISTS;
++    }
++    else if (!err)
++    {
++        err = RegSetValueExW( source, L"EventSourceFlags", 0, REG_DWORD, (const BYTE *)&registration->dwFlags, sizeof(DWORD) );
++        if (!err) err = set_string( source, L"EventMessageFile", registration->szEventMessageFile );
++        if (!err) err = set_string( source, L"ParameterMessageFile", registration->szEventAccessStringsFile );
++        if (!err) err = set_string( source, L"XmlSchemaFile", registration->szEventSourceXmlSchemaFile );
++        if (!err) err = set_string( source, L"ExecutableImagePath", registration->szExecutableImagePath );
++        if (!err && (registration->dwFlags & AUTHZ_MIGRATED_LEGACY_PUBLISHER))
++        {
++            format_guid( registration->pProviderGuid, guid, ARRAY_SIZE(guid) );
++            err = set_string( source, L"ProviderGuid", guid );
++        }
++        if (!err && registration->dwObjectTypeNameCount &&
++            !(err = RegCreateKeyExW( source, L"ObjectNames", 0, NULL, 0, KEY_SET_VALUE, NULL, &names, NULL )))
++        {
++            for (i = 0; !err && i < registration->dwObjectTypeNameCount; i++)
++                err = RegSetValueExW( names, registration->ObjectTypeNames[i].szObjectTypeName, 0, REG_DWORD,
++                                      (const BYTE *)&registration->ObjectTypeNames[i].dwOffset, sizeof(DWORD) );
++            RegCloseKey( names );
++        }
++        RegCloseKey( source );
++        if (err) RegDeleteTreeW( key, registration->szEventSourceName );
++    }
++    RegCloseKey( key );
++    return set_error( err );
++}
++
++static BOOL get_source_flags( HKEY key, const WCHAR *name, DWORD *flags )
++{
++    DWORD size = sizeof(*flags);
++
++    return !RegGetValueW( key, name, L"EventSourceFlags", RRF_RT_REG_DWORD, NULL, flags, &size );
++}
++
++/***********************************************************************
++ *              AuthzUninstallSecurityEventSource (AUTHZ.@)
++ */
++BOOL WINAPI AuthzUninstallSecurityEventSource( DWORD flags, const WCHAR *name )
++{
++    DWORD source_flags;
++    LSTATUS err;
++    HKEY key;
++
++    TRACE( "%#lx %s\n", flags, debugstr_w(name) );
++
++    if (flags || !name || !name[0] || wcschr( name, '\\' )) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(key = open_sources( DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE ))) return FALSE;
++    /* the sources of the system aren't installed with this API */
++    if (!get_source_flags( key, name, &source_flags )) err = ERROR_FILE_NOT_FOUND;
++    else err = RegDeleteTreeW( key, name );
++    RegCloseKey( key );
++    return set_error( err );
++}
++
++/* append a string of the registry to a buffer */
++static WCHAR *get_string( HKEY key, const WCHAR *name, const WCHAR *value, BYTE *buffer, DWORD size, DWORD *pos )
++{
++    WCHAR *ret = NULL;
++    DWORD len = 0;
++
++    if (RegGetValueW( key, name, value, RRF_RT_REG_SZ, NULL, NULL, &len )) return NULL;
++    if (*pos + len <= size && !RegGetValueW( key, name, value, RRF_RT_REG_SZ, NULL, buffer + *pos, &len ))
++        ret = (WCHAR *)(buffer + *pos);
++    *pos += (len + 7) & ~7;
++    return ret;
++}
++
++/***********************************************************************
++ *              AuthzEnumerateSecurityEventSources (AUTHZ.@)
++ */
++BOOL WINAPI AuthzEnumerateSecurityEventSources( DWORD flags, AUTHZ_SOURCE_SCHEMA_REGISTRATION *buffer, DWORD *count, DWORD *length )
++{
++    DWORD i, len, size, pos, source_flags, sources = 0, index = 0;
++    WCHAR name[256];
++    HKEY key;
++
++    TRACE( "%#lx %p %p %p\n", flags, buffer, count, length );
++
++    if (flags || !count || !length || (*length && !buffer)) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(key = open_sources( KEY_READ ))) return FALSE;
++    for (i = 0; len = ARRAY_SIZE(name), !RegEnumKeyExW( key, i, name, &len, NULL, NULL, NULL, NULL ); i++)
++        if (get_source_flags( key, name, &source_flags )) sources++;
++
++    size = *length;
++    pos = sources * sizeof(*buffer);
++    for (i = 0; len = ARRAY_SIZE(name), !RegEnumKeyExW( key, i, name, &len, NULL, NULL, NULL, NULL ); i++)
++    {
++        AUTHZ_SOURCE_SCHEMA_REGISTRATION info = {0};
++
++        if (!get_source_flags( key, name, &info.dwFlags )) continue;
++        if (++index > sources) break;
++        len = (wcslen( name ) + 1) * sizeof(WCHAR);
++        if (pos + len <= size) info.szEventSourceName = memcpy( (BYTE *)buffer + pos, name, len );
++        pos += (len + 7) & ~7;
++        info.szEventMessageFile = get_string( key, name, L"EventMessageFile", (BYTE *)buffer, size, &pos );
++        info.szEventAccessStringsFile = get_string( key, name, L"ParameterMessageFile", (BYTE *)buffer, size, &pos );
++        info.szEventSourceXmlSchemaFile = get_string( key, name, L"XmlSchemaFile", (BYTE *)buffer, size, &pos );
++        info.szExecutableImagePath = get_string( key, name, L"ExecutableImagePath", (BYTE *)buffer, size, &pos );
++        /* the array has no room for the object types */
++        if (sources * sizeof(*buffer) <= size) buffer[index - 1] = info;
++    }
++    RegCloseKey( key );
++    *length = pos;
++    *count = sources;
++    return pos <= size || set_error( ERROR_INSUFFICIENT_BUFFER );
++}
++
++static BOOL has_audit_privilege(void)
++{
++    PRIVILEGE_SET set = { 1, PRIVILEGE_SET_ALL_NECESSARY };
++    BOOL ret = FALSE;
++    HANDLE token;
++
++    if (!OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ) &&
++        !OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return FALSE;
++    set.Privilege[0].Luid.LowPart = SE_AUDIT_PRIVILEGE;
++    if (!PrivilegeCheck( token, &set, &ret )) ret = FALSE;
++    CloseHandle( token );
++    return ret;
++}
++
++/***********************************************************************
++ *              AuthzRegisterSecurityEventSource (AUTHZ.@)
++ */
++BOOL WINAPI AuthzRegisterSecurityEventSource( DWORD flags, const WCHAR *name, AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE *handle )
++{
++    WCHAR path[MAX_PATH], image[MAX_PATH], object[300];
++    DWORD size = sizeof(path), source_flags;
++    struct event_source *source;
++    BOOL exists;
++    HKEY key;
++
++    TRACE( "%#lx %s %p\n", flags, debugstr_w(name), handle );
++
++    if (flags || !name || !name[0] || wcslen( name ) > 255 || wcschr( name, '\\' ) || !handle)
++        return set_error( ERROR_INVALID_PARAMETER );
++    *handle = NULL;
++    if (!has_audit_privilege()) return set_error( ERROR_PRIVILEGE_NOT_HELD );
++
++    if (!(key = open_sources( KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS ))) return FALSE;
++    exists = get_source_flags( key, name, &source_flags );
++    if (!exists || RegGetValueW( key, name, L"ExecutableImagePath", RRF_RT_REG_SZ, NULL, path, &size )) path[0] = 0;
++    RegCloseKey( key );
++    if (!exists) return set_error( ERROR_FILE_NOT_FOUND );
++    if (path[0] && (!GetModuleFileNameW( NULL, image, ARRAY_SIZE(image) ) || wcsicmp( path, image )))
++        return set_error( ERROR_ACCESS_DENIED );
++
++    if (!(source = calloc( 1, sizeof(*source) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    source->magic = SOURCE_MAGIC;
++    if (!(source_flags & AUTHZ_ALLOW_MULTIPLE_SOURCE_INSTANCES))
++    {
++        swprintf( object, ARRAY_SIZE(object), L"Global\\__wine_security_event_source_%s", name );
++        source->mutex = CreateMutexW( NULL, FALSE, object );
++        if (!source->mutex || GetLastError() == ERROR_ALREADY_EXISTS)
++        {
++            if (source->mutex) CloseHandle( source->mutex );
++            free( source );
++            return set_error( ERROR_OBJECT_ALREADY_EXISTS );
++        }
++    }
++    if (!(source->log = RegisterEventSourceW( NULL, name )))
++    {
++        DWORD error = GetLastError();
++        if (source->mutex) CloseHandle( source->mutex );
++        free( source );
++        return set_error( error );
++    }
++    *handle = (AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE)source;
++    return TRUE;
++}
++
++static struct event_source *get_source( AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE handle )
++{
++    struct event_source *source = (struct event_source *)handle;
++
++    if (source && source->magic == SOURCE_MAGIC) return source;
++    SetLastError( ERROR_INVALID_PARAMETER );
++    return NULL;
++}
++
++/***********************************************************************
++ *              AuthzUnregisterSecurityEventSource (AUTHZ.@)
++ */
++BOOL WINAPI AuthzUnregisterSecurityEventSource( DWORD flags, AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE *handle )
++{
++    struct event_source *source;
++
++    TRACE( "%#lx %p\n", flags, handle );
++
++    if (flags || !handle) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(source = get_source( *handle ))) return FALSE;
++    DeregisterEventSource( source->log );
++    if (source->mutex) CloseHandle( source->mutex );
++    source->magic = 0;
++    free( source );
++    *handle = NULL;
++    return TRUE;
++}
++
++static BOOL is_audit_enabled( BOOL success )
++{
++    static const GUID application_generated = {0x0cce9222,0x69ae,0x11d9,{0xbe,0xd3,0x50,0x50,0x54,0x50,0x30,0x30}};
++    AUDIT_POLICY_INFORMATION *policy;
++    BOOL ret;
++
++    if (!AuditQuerySystemPolicy( &application_generated, 1, &policy )) return FALSE;
++    ret = !!(policy->AuditingInformation & (success ? POLICY_AUDIT_EVENT_SUCCESS : POLICY_AUDIT_EVENT_FAILURE));
++    AuditFree( policy );
++    return ret;
++}
++
++static BOOL add_string( struct strings *strings, const WCHAR *str )
++{
++    if (strings->count == ARRAY_SIZE(strings->str)) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(strings->str[strings->count] = wcsdup( str ? str : L"-" ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    strings->count++;
++    return TRUE;
++}
++
++static BOOL add_sid_string( struct strings *strings, PSID sid )
++{
++    WCHAR *str;
++    BOOL ret;
++
++    if (!sid) return add_string( strings, NULL );
++    if (!ConvertSidToStringSidW( sid, &str )) return FALSE;
++    ret = add_string( strings, str );
++    LocalFree( str );
++    return ret;
++}
++
++/* a logon is written as four strings: the SID, the name, the domain and the identifier */
++static BOOL add_logon_strings( struct strings *strings, PSID sid, const LUID *luid )
++{
++    WCHAR name[256] = L"-", domain[256] = L"-", buffer[32] = L"-";
++    DWORD len = ARRAY_SIZE(name), domain_len = ARRAY_SIZE(domain);
++    SECURITY_LOGON_SESSION_DATA *data = NULL;
++    SID_NAME_USE use;
++    BOOL ret;
++
++    if (luid)
++    {
++        if (!sid && !LsaGetLogonSessionData( (LUID *)luid, &data )) sid = data->Sid;
++        swprintf( buffer, ARRAY_SIZE(buffer), L"0x%I64x", ((ULONG64)luid->HighPart << 32) | luid->LowPart );
++    }
++    if (sid && !LookupAccountSidW( NULL, sid, name, &len, domain, &domain_len, &use ))
++    {
++        wcscpy( name, L"-" );
++        wcscpy( domain, L"-" );
++    }
++    ret = add_sid_string( strings, sid ) && add_string( strings, name ) && add_string( strings, domain ) && add_string( strings, buffer );
++    if (data) LsaFreeReturnBuffer( data );
++    return ret;
++}
++
++static BOOL add_address_strings( struct strings *strings, const AUDIT_IP_ADDRESS *address )
++{
++    const SOCKADDR_INET *addr = (const SOCKADDR_INET *)address;
++    WCHAR str[INET6_ADDRSTRLEN], port[8];
++
++    if (addr && addr->si_family == AF_INET) RtlIpv4AddressToStringW( &addr->Ipv4.sin_addr, str );
++    else if (addr && addr->si_family == AF_INET6) RtlIpv6AddressToStringW( &addr->Ipv6.sin6_addr, str );
++    else return add_string( strings, NULL ) && add_string( strings, NULL );
++    swprintf( port, ARRAY_SIZE(port), L"%u", RtlUshortByteSwap( addr->Ipv4.sin_port ) );  /* it's at the same place in both */
++    return add_string( strings, str ) && add_string( strings, port );
++}
++
++static BOOL add_object_types( struct strings *strings, const AUDIT_OBJECT_TYPES *types )
++{
++    WCHAR *str, *ptr, guid[39];
++    DWORD i;
++    BOOL ret;
++
++    if (!types || !types->Count) return add_string( strings, NULL );
++    if (!(str = malloc( types->Count * 80 * sizeof(WCHAR) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    for (i = 0, ptr = str; i < types->Count; i++)
++    {
++        format_guid( &types->pObjectTypes[i].ObjectType, guid, ARRAY_SIZE(guid) );
++        ptr += swprintf( ptr, 80, L"%s%.*s%s 0x%x", i ? L"\r\n" : L"", min( types->pObjectTypes[i].Level, ACCESS_MAX_LEVEL ),
++                         L"\t\t\t\t\t", guid, types->pObjectTypes[i].AccessMask );
++    }
++    ret = add_string( strings, str );
++    free( str );
++    return ret;
++}
++
++static BOOL add_param( struct strings *strings, const AUDIT_PARAM *param )
++{
++    DWORD type = param->Type, flags = ApExtractFlags( type );
++    SYSTEMTIME time;
++    FILETIME stamp;
++    WCHAR buffer[80];
++    LUID luid;
++
++    luid.LowPart = param->LogonId_LowPart;
++    luid.HighPart = param->LogonId_HighPart;
++    switch (ApExtractType( type ))
++    {
++    case APT_None:
++        return add_string( strings, NULL );
++    case APT_String:
++        return add_string( strings, param->String );
++    case APT_Ulong:
++        swprintf( buffer, ARRAY_SIZE(buffer), flags & (AP_FormatHex | AP_AccessMask) ? L"0x%x" : L"%u", (ULONG)param->Data0 );
++        return add_string( strings, buffer );
++    case APT_Pointer:
++        swprintf( buffer, ARRAY_SIZE(buffer), L"0x%I64x", (ULONG64)param->Data0 );
++        return add_string( strings, buffer );
++    case APT_Sid:
++        if (flags & AP_SidAsLogonId) return add_logon_strings( strings, param->psid, NULL );
++        return add_sid_string( strings, param->psid );
++    case APT_LogonId:
++        return add_logon_strings( strings, NULL, &luid );
++    case APT_LogonIdWithSid:
++        /* the SID has the first field for itself */
++        luid.LowPart = param->Data1;
++        luid.HighPart = 0;
++        return add_logon_strings( strings, param->psid, &luid );
++    case APT_ObjectTypeList:
++        return add_object_types( strings, param->pObjectTypes );
++    case APT_Luid:
++        swprintf( buffer, ARRAY_SIZE(buffer), L"0x%I64x", ((ULONG64)luid.HighPart << 32) | luid.LowPart );
++        return add_string( strings, buffer );
++    case APT_Int64:
++        swprintf( buffer, ARRAY_SIZE(buffer), flags & AP_FormatHex ? L"0x%I64x" : L"%I64u", ((ULONG64)luid.HighPart << 32) | luid.LowPart );
++        return add_string( strings, buffer );
++    case APT_Guid:
++        if (!param->pguid) return add_string( strings, NULL );
++        format_guid( param->pguid, buffer, ARRAY_SIZE(buffer) );
++        return add_string( strings, buffer );
++    case APT_Time:
++        stamp.dwLowDateTime = luid.LowPart;
++        stamp.dwHighDateTime = luid.HighPart;
++        if (!FileTimeToSystemTime( &stamp, &time )) return FALSE;
++        swprintf( buffer, ARRAY_SIZE(buffer), L"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ", time.wYear, time.wMonth, time.wDay,
++                  time.wHour, time.wMinute, time.wSecond, time.wMilliseconds );
++        return add_string( strings, buffer );
++    case APT_IpAddress:
++        return add_address_strings( strings, param->pIpAddress );
++    default:
++        return set_error( ERROR_INVALID_PARAMETER );
++    }
++}
++
++static BOOL report_event( struct event_source *source, BOOL success, DWORD id, PSID sid, const AUDIT_PARAM *params, DWORD count )
++{
++    struct strings strings;
++    BOOL ret = TRUE;
++    DWORD i;
++
++    if (sid && !IsValidSid( sid )) return set_error( ERROR_INVALID_SID );
++    if (count && !params) return set_error( ERROR_INVALID_PARAMETER );
++    if (!is_audit_enabled( success )) return TRUE;
++
++    strings.count = 0;
++    for (i = 0; ret && i < count; i++) ret = add_param( &strings, &params[i] );
++    if (ret) ret = ReportEventW( source->log, success ? EVENTLOG_AUDIT_SUCCESS : EVENTLOG_AUDIT_FAILURE, TASK_APPLICATION_GENERATED,
++                                 id, sid, strings.count, 0, (const WCHAR **)strings.str, NULL );
++    for (i = 0; i < strings.count; i++) free( strings.str[i] );
++    return ret;
++}
++
++/***********************************************************************
++ *              AuthzReportSecurityEventFromParams (AUTHZ.@)
++ */
++BOOL WINAPI AuthzReportSecurityEventFromParams( DWORD flags, AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE handle, DWORD id, PSID sid,
++                                                AUDIT_PARAMS *params )
++{
++    struct event_source *source;
++
++    TRACE( "%#lx %p %lu %p %p\n", flags, handle, id, sid, params );
++
++    if (!(source = get_source( handle ))) return FALSE;
++    if (!params) return set_error( ERROR_INVALID_PARAMETER );
++    return report_event( source, !!(params->Flags & APF_AuditSuccess), id, sid, params->Parameters, params->Count );
++}
++
++/***********************************************************************
++ *              AuthzReportSecurityEvent (AUTHZ.@)
++ */
++BOOL WINAPIV AuthzReportSecurityEvent( DWORD flags, AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE handle, DWORD id, PSID sid, DWORD count, ... )
++{
++    struct event_source *source;
++    AUDIT_PARAM *params;
++    BOOL ret = TRUE;
++    ULONG64 value;
++    va_list args;
++    LUID luid;
++    DWORD i;
++
++    TRACE( "%#lx %p %lu %p %lu\n", flags, handle, id, sid, count );
++
++    if (!(source = get_source( handle ))) return FALSE;
++    if ((flags & ~APF_ValidFlags) || count > ARRAY_SIZE(((struct strings *)0)->str)) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(params = calloc( max( count, 1 ), sizeof(*params) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    va_start( args, count );
++    for (i = 0; ret && i < count; i++)
++    {
++        params[i].Type = va_arg( args, DWORD );
++        switch (ApExtractType( params[i].Type ))
++        {
++        case APT_None:
++            break;
++        case APT_Ulong:
++            params[i].Data0 = va_arg( args, ULONG );
++            break;
++        case APT_LogonId:
++        case APT_Luid:
++            luid = va_arg( args, LUID );
++            params[i].LogonId_LowPart = luid.LowPart;
++            params[i].LogonId_HighPart = luid.HighPart;
++            break;
++        case APT_Int64:
++        case APT_Time:
++            value = va_arg( args, ULONG64 );
++            params[i].LogonId_LowPart = value;
++            params[i].LogonId_HighPart = value >> 32;
++            break;
++        case APT_LogonIdWithSid:
++            luid = va_arg( args, LUID );
++            params[i].Data1 = luid.LowPart;
++            params[i].psid = va_arg( args, SID * );
++            break;
++        case APT_String:
++        case APT_Pointer:
++        case APT_Sid:
++        case APT_ObjectTypeList:
++        case APT_Guid:
++        case APT_IpAddress:
++            params[i].Data0 = va_arg( args, ULONG_PTR );
++            break;
++        default:
++            ret = set_error( ERROR_INVALID_PARAMETER );
++            break;
++        }
++    }
++    va_end( args );
++    if (ret) ret = report_event( source, !!(flags & APF_AuditSuccess), id, sid, params, count );
++    free( params );
++    return ret;
++}
++
++static BOOL create_audit_event( DWORD flags, WCHAR **strings, DWORD count, DWORD param_count, AUTHZ_AUDIT_EVENT_HANDLE *handle )
++{
++    struct audit_event *event;
++    DWORD i;
++
++    if (!handle || param_count || (flags & ~AUTHZ_VALID_OBJECT_ACCESS_AUDIT_FLAGS)) return set_error( ERROR_INVALID_PARAMETER );
++    *handle = NULL;
++    for (i = 0; i < count; i++) if (!strings[i]) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(event = calloc( 1, sizeof(*event) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    event->magic = EVENT_MAGIC;
++    event->flags = flags;
++    for (i = 0; i < count; i++)
++    {
++        event->strings[i] = flags & AUTHZ_NO_ALLOC_STRINGS ? strings[i] : wcsdup( strings[i] );
++        if (event->strings[i]) continue;
++        AuthzFreeAuditEvent( (AUTHZ_AUDIT_EVENT_HANDLE)event );
++        return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    }
++    *handle = (AUTHZ_AUDIT_EVENT_HANDLE)event;
++    return TRUE;
++}
++
++/***********************************************************************
++ *              AuthzInitializeObjectAccessAuditEvent (AUTHZ.@)
++ */
++BOOL WINAPIV AuthzInitializeObjectAccessAuditEvent( DWORD flags, AUTHZ_AUDIT_EVENT_TYPE_HANDLE type, WCHAR *operation,
++                                                    WCHAR *object_type, WCHAR *object_name, WCHAR *info,
++                                                    AUTHZ_AUDIT_EVENT_HANDLE *handle, DWORD count, ... )
++{
++    WCHAR *strings[] = { operation, object_type, object_name, info };
++
++    TRACE( "%#lx %p %s %s %s %s %p %lu\n", flags, type, debugstr_w(operation), debugstr_w(object_type), debugstr_w(object_name),
++           debugstr_w(info), handle, count );
++
++    return create_audit_event( flags, strings, ARRAY_SIZE(strings), count, handle );
++}
++
++/***********************************************************************
++ *              AuthzInitializeObjectAccessAuditEvent2 (AUTHZ.@)
++ */
++BOOL WINAPIV AuthzInitializeObjectAccessAuditEvent2( DWORD flags, AUTHZ_AUDIT_EVENT_TYPE_HANDLE type, WCHAR *operation,
++                                                     WCHAR *object_type, WCHAR *object_name, WCHAR *info, WCHAR *info2,
++                                                     AUTHZ_AUDIT_EVENT_HANDLE *handle, DWORD count, ... )
++{
++    WCHAR *strings[] = { operation, object_type, object_name, info, info2 };
++
++    TRACE( "%#lx %p %s %s %s %s %s %p %lu\n", flags, type, debugstr_w(operation), debugstr_w(object_type), debugstr_w(object_name),
++           debugstr_w(info), debugstr_w(info2), handle, count );
++
++    return create_audit_event( flags, strings, ARRAY_SIZE(strings), count, handle );
++}
++
++/***********************************************************************
++ *              AuthzFreeAuditEvent (AUTHZ.@)
++ */
++BOOL WINAPI AuthzFreeAuditEvent( AUTHZ_AUDIT_EVENT_HANDLE handle )
++{
++    struct audit_event *event = (struct audit_event *)handle;
++    DWORD i;
++
++    TRACE( "%p\n", handle );
++
++    if (!event || event->magic != EVENT_MAGIC) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(event->flags & AUTHZ_NO_ALLOC_STRINGS)) for (i = 0; i < ARRAY_SIZE(event->strings); i++) free( event->strings[i] );
++    event->magic = 0;
++    free( event );
++    return TRUE;
++}
+diff --git a/dlls/authz/authz.c b/dlls/authz/authz.c
+index 6f542932..18e142dc 100644
+--- a/dlls/authz/authz.c
++++ b/dlls/authz/authz.c
+@@ -17,16 +17,656 @@
+  * License along with this library; if not, write to the Free Software
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+-#include <stdarg.h>
+ 
+-#include "windef.h"
+-#include "winbase.h"
++#include "authz_private.h"
++#include "winreg.h"
++#include "ntsecapi.h"
++#include "sddl.h"
+ #include "wine/debug.h"
+ 
+-#include "authz.h"
+-
+ WINE_DEFAULT_DEBUG_CHANNEL(authz);
+ 
++#define SUBSCRIPTION_MAGIC 0x535a5541  /* AUZS */
++
++BOOL set_error( DWORD error )
++{
++    SetLastError( error );
++    return !error;
++}
++
++static struct resource_manager *get_manager( AUTHZ_RESOURCE_MANAGER_HANDLE handle )
++{
++    struct resource_manager *manager = (struct resource_manager *)handle;
++
++    if (manager && manager->magic == MANAGER_MAGIC) return manager;
++    SetLastError( ERROR_INVALID_PARAMETER );
++    return NULL;
++}
++
++struct client_context *get_context( AUTHZ_CLIENT_CONTEXT_HANDLE handle )
++{
++    struct client_context *context = (struct client_context *)handle;
++
++    if (context && context->magic == CONTEXT_MAGIC) return context;
++    SetLastError( ERROR_INVALID_PARAMETER );
++    return NULL;
++}
++
++/* lists of SIDs */
++
++static PSID copy_sid( PSID sid )
++{
++    DWORD len = RtlLengthSid( sid );
++    PSID ret = malloc( len );
++
++    if (ret) memcpy( ret, sid, len );
++    return ret;
++}
++
++static void free_sids( struct sid_list *list )
++{
++    DWORD i;
++
++    for (i = 0; i < list->count; i++) free( list->sids[i].Sid );
++    free( list->sids );
++    memset( list, 0, sizeof(*list) );
++}
++
++static int find_sid( const struct sid_list *list, PSID sid )
++{
++    DWORD i;
++
++    for (i = 0; i < list->count; i++) if (RtlEqualSid( list->sids[i].Sid, sid )) return i;
++    return -1;
++}
++
++static BOOL add_sid( struct sid_list *list, PSID sid, DWORD attributes )
++{
++    SID_AND_ATTRIBUTES *sids;
++
++    if (!sid || !RtlValidSid( sid )) return set_error( ERROR_INVALID_SID );
++    if (!(sids = realloc( list->sids, (list->count + 1) * sizeof(*sids) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    list->sids = sids;
++    if (!(sids[list->count].Sid = copy_sid( sid ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    sids[list->count++].Attributes = attributes;
++    return TRUE;
++}
++
++static BOOL add_sids( struct sid_list *list, const SID_AND_ATTRIBUTES *sids, DWORD count )
++{
++    DWORD i;
++
++    if (count && !sids) return set_error( ERROR_INVALID_PARAMETER );
++    for (i = 0; i < count; i++) if (!add_sid( list, sids[i].Sid, sids[i].Attributes )) return FALSE;
++    return TRUE;
++}
++
++static void remove_sid( struct sid_list *list, DWORD index )
++{
++    free( list->sids[index].Sid );
++    memmove( list->sids + index, list->sids + index + 1, (--list->count - index) * sizeof(*list->sids) );
++}
++
++BOOL is_sid_in_list( const struct sid_list *list, PSID sid, BOOL deny )
++{
++    DWORD i;
++
++    for (i = 0; i < list->count; i++)
++    {
++        DWORD attributes = list->sids[i].Attributes;
++
++        if (attributes & SE_GROUP_USE_FOR_DENY_ONLY)
++        {
++            if (!deny) continue;
++        }
++        else if (!(attributes & SE_GROUP_ENABLED)) continue;
++        if (RtlEqualSid( list->sids[i].Sid, sid )) return TRUE;
++    }
++    return FALSE;
++}
++
++/* lists of security attributes */
++
++static DWORD get_value_size( USHORT type )
++{
++    switch (type)
++    {
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_INT64:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_UINT64:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_BOOLEAN:
++        return sizeof(ULONG64);
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING:
++        return sizeof(WCHAR *);
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_FQBN:
++        return sizeof(AUTHZ_SECURITY_ATTRIBUTE_FQBN_VALUE);
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING:
++        return sizeof(AUTHZ_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE);
++    default:
++        return 0;
++    }
++}
++
++static BOOL is_value_equal( const AUTHZ_SECURITY_ATTRIBUTE_V1 *a, DWORD i, const AUTHZ_SECURITY_ATTRIBUTE_V1 *b, DWORD j )
++{
++    BOOL ignore_case = !(a->Flags & AUTHZ_SECURITY_ATTRIBUTE_VALUE_CASE_SENSITIVE);
++
++    switch (a->ValueType)
++    {
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING:
++        return CompareStringOrdinal( a->Values.ppString[i], -1, b->Values.ppString[j], -1, ignore_case ) == CSTR_EQUAL;
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_FQBN:
++        return a->Values.pFqbn[i].Version == b->Values.pFqbn[j].Version &&
++               CompareStringOrdinal( a->Values.pFqbn[i].pName, -1, b->Values.pFqbn[j].pName, -1, ignore_case ) == CSTR_EQUAL;
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING:
++        return a->Values.pOctetString[i].ValueLength == b->Values.pOctetString[j].ValueLength &&
++               !memcmp( a->Values.pOctetString[i].pValue, b->Values.pOctetString[j].pValue, a->Values.pOctetString[i].ValueLength );
++    default:
++        return a->Values.pUint64[i] == b->Values.pUint64[j];
++    }
++}
++
++static void free_value( AUTHZ_SECURITY_ATTRIBUTE_V1 *attr, DWORD i )
++{
++    switch (attr->ValueType)
++    {
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING:
++        free( attr->Values.ppString[i] );
++        break;
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_FQBN:
++        free( attr->Values.pFqbn[i].pName );
++        break;
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING:
++        free( attr->Values.pOctetString[i].pValue );
++        break;
++    }
++}
++
++static void free_attribute( AUTHZ_SECURITY_ATTRIBUTE_V1 *attr )
++{
++    DWORD i;
++
++    for (i = 0; i < attr->ValueCount; i++) free_value( attr, i );
++    free( attr->Values.pInt64 );
++    free( attr->pName );
++}
++
++static void free_attributes( struct attribute_list *list )
++{
++    DWORD i;
++
++    for (i = 0; i < list->count; i++) free_attribute( &list->attrs[i] );
++    free( list->attrs );
++    memset( list, 0, sizeof(*list) );
++}
++
++static BOOL add_value( AUTHZ_SECURITY_ATTRIBUTE_V1 *attr, const AUTHZ_SECURITY_ATTRIBUTE_V1 *src, DWORD i )
++{
++    DWORD size = get_value_size( attr->ValueType );
++    AUTHZ_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE *octets;
++    WCHAR **string, *str;
++    void *values;
++
++    if (!(values = realloc( attr->Values.pInt64, (attr->ValueCount + 1) * size ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    attr->Values.pInt64 = values;
++    memcpy( (char *)values + attr->ValueCount * size, (char *)src->Values.pInt64 + i * size, size );
++    switch (attr->ValueType)
++    {
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_FQBN:
++        if (attr->ValueType == AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING) string = &attr->Values.ppString[attr->ValueCount];
++        else string = &attr->Values.pFqbn[attr->ValueCount].pName;
++        if (!*string) return set_error( ERROR_INVALID_PARAMETER );
++        if (!(str = wcsdup( *string ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++        *string = str;
++        break;
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING:
++        octets = &attr->Values.pOctetString[attr->ValueCount];
++        if (!octets->pValue && octets->ValueLength) return set_error( ERROR_INVALID_PARAMETER );
++        if (attr->ValueType == AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID &&
++            (octets->ValueLength < sizeof(SID) - sizeof(DWORD) || !RtlValidSid( octets->pValue ) ||
++             octets->ValueLength < RtlLengthSid( octets->pValue )))
++            return set_error( ERROR_INVALID_SID );
++        if (!(values = malloc( max( octets->ValueLength, 1 )))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++        octets->pValue = memcpy( values, octets->pValue, octets->ValueLength );
++        break;
++    }
++    attr->ValueCount++;
++    return TRUE;
++}
++
++static int find_value( const AUTHZ_SECURITY_ATTRIBUTE_V1 *attr, const AUTHZ_SECURITY_ATTRIBUTE_V1 *other, DWORD value )
++{
++    DWORD i;
++
++    if (attr->ValueType != other->ValueType) return -1;
++    for (i = 0; i < attr->ValueCount; i++) if (is_value_equal( attr, i, other, value )) return i;
++    return -1;
++}
++
++/* add values that aren't there yet */
++static BOOL add_values( AUTHZ_SECURITY_ATTRIBUTE_V1 *attr, const AUTHZ_SECURITY_ATTRIBUTE_V1 *src )
++{
++    DWORD i;
++
++    if (attr->ValueType != src->ValueType || (src->ValueCount && !src->Values.pInt64)) return set_error( ERROR_INVALID_PARAMETER );
++    for (i = 0; i < src->ValueCount; i++)
++    {
++        if (!add_value( attr, src, i )) return FALSE;
++        if (find_value( attr, src, i ) != attr->ValueCount - 1) return set_error( ERROR_ALREADY_EXISTS );
++    }
++    return TRUE;
++}
++
++const AUTHZ_SECURITY_ATTRIBUTE_V1 *find_attribute( const struct attribute_list *list, const WCHAR *name, DWORD len )
++{
++    DWORD i;
++
++    for (i = 0; i < list->count; i++)
++        if (CompareStringOrdinal( list->attrs[i].pName, -1, name, len, TRUE ) == CSTR_EQUAL) return &list->attrs[i];
++    return NULL;
++}
++
++static BOOL add_attribute( struct attribute_list *list, const AUTHZ_SECURITY_ATTRIBUTE_V1 *src )
++{
++    AUTHZ_SECURITY_ATTRIBUTE_V1 *attrs, *attr;
++
++    if (!get_value_size( src->ValueType )) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(attrs = realloc( list->attrs, (list->count + 1) * sizeof(*attrs) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    list->attrs = attrs;
++    attr = &attrs[list->count];
++    *attr = *src;
++    attr->ValueCount = 0;
++    attr->Values.pInt64 = NULL;
++    if (!(attr->pName = wcsdup( src->pName ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    list->count++;
++    return add_values( attr, src );
++}
++
++static void remove_attribute( struct attribute_list *list, AUTHZ_SECURITY_ATTRIBUTE_V1 *attr )
++{
++    DWORD index = attr - list->attrs;
++
++    free_attribute( attr );
++    memmove( attr, attr + 1, (--list->count - index) * sizeof(*attr) );
++}
++
++static BOOL copy_attributes( struct attribute_list *list, const struct attribute_list *src )
++{
++    DWORD i;
++
++    for (i = 0; i < src->count; i++) if (!add_attribute( list, &src->attrs[i] )) return FALSE;
++    return TRUE;
++}
++
++static BOOL modify_attribute( struct attribute_list *list, AUTHZ_SECURITY_ATTRIBUTE_OPERATION operation,
++                              const AUTHZ_SECURITY_ATTRIBUTE_V1 *src )
++{
++    AUTHZ_SECURITY_ATTRIBUTE_V1 *attr;
++    DWORD i;
++    int index;
++
++    if (operation == AUTHZ_SECURITY_ATTRIBUTE_OPERATION_NONE) return TRUE;
++    if (!src->pName) return set_error( ERROR_INVALID_PARAMETER );
++    attr = (AUTHZ_SECURITY_ATTRIBUTE_V1 *)find_attribute( list, src->pName, wcslen( src->pName ));
++    switch (operation)
++    {
++    case AUTHZ_SECURITY_ATTRIBUTE_OPERATION_ADD:
++        return attr ? add_values( attr, src ) : add_attribute( list, src );
++    case AUTHZ_SECURITY_ATTRIBUTE_OPERATION_REPLACE:
++        if (attr) remove_attribute( list, attr );
++        return !src->ValueCount || add_attribute( list, src );
++    case AUTHZ_SECURITY_ATTRIBUTE_OPERATION_DELETE:
++        if (!attr) return set_error( ERROR_NOT_FOUND );
++        if (src->ValueCount && !src->Values.pInt64) return set_error( ERROR_INVALID_PARAMETER );
++        for (i = 0; i < src->ValueCount; i++)
++        {
++            DWORD size = get_value_size( attr->ValueType );
++            char *values = (char *)attr->Values.pInt64;
++
++            if ((index = find_value( attr, src, i )) < 0) return set_error( ERROR_NOT_FOUND );
++            free_value( attr, index );
++            memmove( values + index * size, values + (index + 1) * size, (--attr->ValueCount - index) * size );
++        }
++        if (!src->ValueCount || !attr->ValueCount) remove_attribute( list, attr );
++        return TRUE;
++    default:
++        return set_error( ERROR_INVALID_PARAMETER );
++    }
++}
++
++/* change all or nothing */
++static BOOL modify_attributes( struct attribute_list *list, const AUTHZ_SECURITY_ATTRIBUTE_OPERATION *operations,
++                               const AUTHZ_SECURITY_ATTRIBUTES_INFORMATION *info )
++{
++    struct attribute_list new_list = {0};
++    BOOL ret = TRUE;
++    DWORD i;
++
++    if (!operations || (info && info->Version != AUTHZ_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1) ||
++        (info && info->AttributeCount && !info->Attribute.pAttributeV1))
++        return set_error( ERROR_INVALID_PARAMETER );
++
++    if (operations[0] == AUTHZ_SECURITY_ATTRIBUTE_OPERATION_REPLACE_ALL)
++    {
++        for (i = 0; ret && info && i < info->AttributeCount; i++)
++            ret = modify_attribute( &new_list, AUTHZ_SECURITY_ATTRIBUTE_OPERATION_ADD, &info->Attribute.pAttributeV1[i] );
++    }
++    else
++    {
++        if (!info) return set_error( ERROR_INVALID_PARAMETER );
++        ret = copy_attributes( &new_list, list );
++        for (i = 0; ret && i < info->AttributeCount; i++)
++            ret = modify_attribute( &new_list, operations[i], &info->Attribute.pAttributeV1[i] );
++    }
++    if (ret)
++    {
++        struct attribute_list old = *list;
++        *list = new_list;
++        new_list = old;
++    }
++    free_attributes( &new_list );
++    return ret;
++}
++
++/* contexts */
++
++void free_results( struct access_results *results )
++{
++    DWORD i;
++
++    results->magic = 0;
++    if (results->copied) for (i = 0; i < results->count; i++) free( results->descriptors[i] );
++    free( results );
++}
++
++static void release_manager( struct resource_manager *manager )
++{
++    if (manager && !InterlockedDecrement( &manager->refs )) free( manager );
++}
++
++static void free_context( struct client_context *context )
++{
++    struct access_results *results, *next;
++
++    if (!context) return;
++    context->magic = 0;
++    LIST_FOR_EACH_ENTRY_SAFE( results, next, &context->results, struct access_results, entry ) free_results( results );
++    free_sids( &context->groups );
++    free_sids( &context->restricted );
++    free_sids( &context->device_groups );
++    free_sids( &context->capabilities );
++    free_attributes( &context->attributes );
++    free_attributes( &context->user_claims );
++    free_attributes( &context->device_claims );
++    free( context->user.Sid );
++    free( context->package );
++    free( context->privileges );
++    release_manager( context->manager );
++    free( context );
++}
++
++static struct client_context *create_context( struct resource_manager *manager, PSID user, DWORD attributes,
++                                              const LARGE_INTEGER *expiration, LUID identifier )
++{
++    struct client_context *context;
++
++    if (!(context = calloc( 1, sizeof(*context) )) || !(context->user.Sid = copy_sid( user )) ||
++        !(context->privileges = calloc( 1, sizeof(*context->privileges) )))
++    {
++        if (context) free( context->user.Sid );
++        free( context );
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return NULL;
++    }
++    context->magic = CONTEXT_MAGIC;
++    context->user.Attributes = attributes;
++    if (manager)
++    {
++        InterlockedIncrement( &manager->refs );
++        context->manager = manager;
++    }
++    if (expiration) context->expiration = *expiration;
++    else context->expiration.QuadPart = MAXLONGLONG;
++    context->identifier = identifier;
++    list_init( &context->results );
++    return context;
++}
++
++/* let the callback of the resource manager add groups */
++static BOOL compute_dynamic_groups( struct client_context *context, void *args )
++{
++    struct resource_manager *manager = context->manager;
++    SID_AND_ATTRIBUTES *sids = NULL, *restricted = NULL;
++    DWORD count = 0, restricted_count = 0, error;
++    BOOL ret;
++
++    if (!manager || !manager->compute_groups) return TRUE;
++    if (!manager->compute_groups( (AUTHZ_CLIENT_CONTEXT_HANDLE)context, args, &sids, &count, &restricted, &restricted_count ))
++        return FALSE;
++    ret = add_sids( &context->groups, sids, count ) && add_sids( &context->restricted, restricted, restricted_count );
++    error = GetLastError();
++    if (manager->free_groups)
++    {
++        if (sids) manager->free_groups( sids );
++        if (restricted) manager->free_groups( restricted );
++    }
++    return ret || set_error( error );
++}
++
++static BOOL return_context( struct client_context *context, BOOL valid, AUTHZ_CLIENT_CONTEXT_HANDLE *handle )
++{
++    DWORD error = GetLastError();
++
++    if (valid)
++    {
++        *handle = (AUTHZ_CLIENT_CONTEXT_HANDLE)context;
++        return TRUE;
++    }
++    free_context( context );
++    return set_error( error );
++}
++
++static struct client_context *copy_context( const struct client_context *src, const LARGE_INTEGER *expiration, LUID identifier )
++{
++    DWORD size = offsetof( TOKEN_PRIVILEGES, Privileges[src->privileges->PrivilegeCount] );
++    struct client_context *context;
++    void *privileges;
++
++    if (!(context = create_context( src->manager, src->user.Sid, src->user.Attributes, expiration, identifier ))) return NULL;
++    if (!(privileges = realloc( context->privileges, max( size, sizeof(*context->privileges) )))) goto failed;
++    context->privileges = memcpy( privileges, src->privileges, size );
++    if (src->package && !(context->package = copy_sid( src->package ))) goto failed;
++    if (add_sids( &context->groups, src->groups.sids, src->groups.count ) &&
++        add_sids( &context->restricted, src->restricted.sids, src->restricted.count ) &&
++        add_sids( &context->device_groups, src->device_groups.sids, src->device_groups.count ) &&
++        add_sids( &context->capabilities, src->capabilities.sids, src->capabilities.count ) &&
++        copy_attributes( &context->attributes, &src->attributes ) &&
++        copy_attributes( &context->user_claims, &src->user_claims ) &&
++        copy_attributes( &context->device_claims, &src->device_claims )) return context;
++failed:
++    free_context( context );
++    SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++    return NULL;
++}
++
++static void *query_token( HANDLE token, TOKEN_INFORMATION_CLASS class )
++{
++    DWORD size = 0;
++    void *info;
++
++    if (GetTokenInformation( token, class, NULL, 0, &size ) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) return NULL;
++    if (!(info = malloc( size ))) SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++    else if (!GetTokenInformation( token, class, info, size, &size ))
++    {
++        free( info );
++        info = NULL;
++    }
++    return info;
++}
++
++static BOOL add_token_sids( struct sid_list *list, HANDLE token, TOKEN_INFORMATION_CLASS class, BOOL required )
++{
++    TOKEN_GROUPS *groups;
++    BOOL ret;
++
++    if (!(groups = query_token( token, class ))) return !required;
++    ret = add_sids( list, groups->Groups, groups->GroupCount );
++    free( groups );
++    return ret;
++}
++
++static BOOL get_token_privileges( struct client_context *context, HANDLE token )
++{
++    TOKEN_PRIVILEGES *privileges;
++
++    if (!(privileges = query_token( token, TokenPrivileges ))) return FALSE;
++    free( context->privileges );
++    context->privileges = privileges;
++    return TRUE;
++}
++
++static struct client_context *create_token_context( struct resource_manager *manager, HANDLE token,
++                                                    const LARGE_INTEGER *expiration, LUID identifier )
++{
++    struct client_context *context;
++    TOKEN_USER *user;
++    BOOL ret;
++
++    if (!(user = query_token( token, TokenUser ))) return NULL;
++    context = create_context( manager, user->User.Sid, user->User.Attributes, expiration, identifier );
++    free( user );
++    if (!context) return NULL;
++
++    if ((ret = add_token_sids( &context->groups, token, TokenGroups, TRUE ) &&
++               add_token_sids( &context->restricted, token, TokenRestrictedSids, TRUE ) &&
++               get_token_privileges( context, token )))
++    {
++        TOKEN_APPCONTAINER_INFORMATION *package = query_token( token, TokenAppContainerSid );
++
++        if (package && package->TokenAppContainer)
++            ret = (context->package = copy_sid( package->TokenAppContainer )) &&
++                  add_token_sids( &context->capabilities, token, TokenCapabilities, FALSE );
++        free( package );
++    }
++    if (ret) return context;
++    return_context( context, FALSE, NULL );
++    return NULL;
++}
++
++static BOOL add_well_known_sid( struct sid_list *list, WELL_KNOWN_SID_TYPE type )
++{
++    BYTE sid[SECURITY_MAX_SID_SIZE];
++    DWORD size = sizeof(sid);
++
++    return CreateWellKnownSid( type, NULL, sid, &size ) &&
++           add_sid( list, sid, SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED );
++}
++
++/* the privileges of an account that doesn't have a token */
++static BOOL add_account_privileges( struct client_context *context, LSA_HANDLE policy, PSID sid )
++{
++    TOKEN_PRIVILEGES *privileges;
++    UNICODE_STRING *rights;
++    ULONG count, i, j;
++    BOOL ret = TRUE;
++    WCHAR *name;
++    LUID luid;
++
++    if (LsaEnumerateAccountRights( policy, sid, &rights, &count )) return TRUE;  /* it has none */
++    for (i = 0; ret && i < count; i++)
++    {
++        if (!(name = calloc( 1, rights[i].Length + sizeof(WCHAR) ))) ret = FALSE;
++        else
++        {
++            memcpy( name, rights[i].Buffer, rights[i].Length );
++            if (LookupPrivilegeValueW( NULL, name, &luid ))
++            {
++                privileges = context->privileges;
++                for (j = 0; j < privileges->PrivilegeCount; j++)
++                    if (RtlEqualLuid( &privileges->Privileges[j].Luid, &luid )) break;
++                if (j == privileges->PrivilegeCount)
++                {
++                    if ((privileges = realloc( privileges, offsetof( TOKEN_PRIVILEGES, Privileges[j + 1] ))))
++                    {
++                        privileges->Privileges[j].Luid = luid;
++                        privileges->Privileges[j].Attributes = SE_PRIVILEGE_ENABLED_BY_DEFAULT | SE_PRIVILEGE_ENABLED;
++                        privileges->PrivilegeCount++;
++                        context->privileges = privileges;
++                    }
++                    else ret = FALSE;
++                }
++            }
++            free( name );
++        }
++    }
++    LsaFreeMemory( rights );
++    return ret || set_error( ERROR_NOT_ENOUGH_MEMORY );
++}
++
++static BOOL compute_privileges( struct client_context *context )
++{
++    LSA_OBJECT_ATTRIBUTES attr = { sizeof(attr) };
++    LSA_HANDLE policy;
++    NTSTATUS status;
++    BOOL ret;
++    DWORD i;
++
++    if ((status = LsaOpenPolicy( NULL, &attr, POLICY_LOOKUP_NAMES, &policy ))) return set_error( LsaNtStatusToWinError( status ));
++    ret = add_account_privileges( context, policy, context->user.Sid );
++    for (i = 0; ret && i < context->groups.count; i++) ret = add_account_privileges( context, policy, context->groups.sids[i].Sid );
++    LsaClose( policy );
++    return ret;
++}
++
++/***********************************************************************
++ *              AuthzInitializeResourceManagerEx (AUTHZ.@)
++ */
++BOOL WINAPI AuthzInitializeResourceManagerEx( DWORD flags, AUTHZ_INIT_INFO *info, AUTHZ_RESOURCE_MANAGER_HANDLE *handle )
++{
++    struct resource_manager *manager;
++    HANDLE token = 0;
++
++    TRACE( "%#lx %p %p\n", flags, info, handle );
++
++    if (!handle || (flags & ~AUTHZ_VALID_RM_INIT_FLAGS) || (info && info->version != AUTHZ_INIT_INFO_VERSION_V1))
++        return set_error( ERROR_INVALID_PARAMETER );
++    *handle = NULL;
++
++    if (!(flags & AUTHZ_RM_FLAG_NO_AUDIT))
++    {
++        PRIVILEGE_SET set = { 1, PRIVILEGE_SET_ALL_NECESSARY };
++        BOOL enabled = FALSE;
++
++        if (!(flags & AUTHZ_RM_FLAG_INITIALIZE_UNDER_IMPERSONATION) ||
++            !OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ))
++        {
++            if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return FALSE;
++        }
++        set.Privilege[0].Luid.LowPart = SE_AUDIT_PRIVILEGE;
++        if (!PrivilegeCheck( token, &set, &enabled )) enabled = FALSE;
++        CloseHandle( token );
++        if (!enabled) return set_error( ERROR_PRIVILEGE_NOT_HELD );
++    }
++
++    if (!(manager = calloc( 1, sizeof(*manager) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    manager->magic = MANAGER_MAGIC;
++    manager->refs = 1;
++    manager->flags = flags;
++    if (info)
++    {
++        manager->access_check = info->pfnDynamicAccessCheck;
++        manager->compute_groups = info->pfnComputeDynamicGroups;
++        manager->free_groups = info->pfnFreeDynamicGroups;
++        /* there are no central access policies here; without them entries that refer to one are ignored */
++    }
++    *handle = (AUTHZ_RESOURCE_MANAGER_HANDLE)manager;
++    return TRUE;
++}
++
+ /***********************************************************************
+  *              AuthzInitializeResourceManager (AUTHZ.@)
+  */
+@@ -34,11 +674,22 @@ BOOL WINAPI AuthzInitializeResourceManager(DWORD flags, PFN_AUTHZ_DYNAMIC_ACCESS
+         PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS compute_dyn_groups, PFN_AUTHZ_FREE_DYNAMIC_GROUPS free_dyn_groups,
+         const WCHAR *managername, AUTHZ_RESOURCE_MANAGER_HANDLE *handle )
+ {
+-    FIXME("(0x%lx,%p,%p,%p,%s,%p): stub\n", flags, access_checker,
+-        compute_dyn_groups, free_dyn_groups,
+-        debugstr_w(managername), handle);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    AUTHZ_INIT_INFO info = { AUTHZ_INIT_INFO_VERSION_V1, managername, access_checker, compute_dyn_groups, free_dyn_groups };
++
++    TRACE( "%#lx %p %p %p %s %p\n", flags, access_checker, compute_dyn_groups, free_dyn_groups, debugstr_w(managername), handle );
++
++    return AuthzInitializeResourceManagerEx( flags, &info, handle );
++}
++
++/***********************************************************************
++ *              AuthzInitializeRemoteResourceManager (AUTHZ.@)
++ */
++BOOL WINAPI AuthzInitializeRemoteResourceManager( AUTHZ_RPC_INIT_INFO_CLIENT *info, AUTHZ_RESOURCE_MANAGER_HANDLE *handle )
++{
++    if (!info || info->version != AUTHZ_RPC_INIT_INFO_CLIENT_VERSION_V1 || !handle) return set_error( ERROR_INVALID_PARAMETER );
++    FIXME( "%s: not supported\n", debugstr_w(info->NetworkAddr) );
++    *handle = NULL;
++    return set_error( ERROR_NOT_SUPPORTED );
+ }
+ 
+ /***********************************************************************
+@@ -46,49 +697,77 @@ BOOL WINAPI AuthzInitializeResourceManager(DWORD flags, PFN_AUTHZ_DYNAMIC_ACCESS
+  */
+ BOOL WINAPI AuthzFreeResourceManager(AUTHZ_RESOURCE_MANAGER_HANDLE handle)
+ {
+-    FIXME("%p\n", handle);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    struct resource_manager *manager;
++
++    TRACE( "%p\n", handle );
++
++    if (!(manager = get_manager( handle ))) return FALSE;
++    release_manager( manager );
++    return TRUE;
+ }
+ 
+ /***********************************************************************
+- *              AuthzInstallSecurityEventSource (AUTHZ.@)
++ *              AuthzFreeCentralAccessPolicyCache (AUTHZ.@)
+  */
+-BOOL WINAPI AuthzInstallSecurityEventSource(DWORD flags, AUTHZ_SOURCE_SCHEMA_REGISTRATION *registration)
++BOOL WINAPI AuthzFreeCentralAccessPolicyCache(void)
+ {
+-    FIXME("(0x%lx,%p): stub\n", flags, registration);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    TRACE( "\n" );  /* there are none */
++    return TRUE;
+ }
+ 
+-
+ /***********************************************************************
+- *              AuthzAccessCheck (AUTHZ.@)
++ *              AuthzRegisterCapChangeNotification (AUTHZ.@)
++ *
++ * Central access policies come from a domain. There are none here, so that they don't change either.
+  */
+-BOOL WINAPI AuthzAccessCheck(DWORD flags, AUTHZ_CLIENT_CONTEXT_HANDLE client_context,
+-        AUTHZ_ACCESS_REQUEST *request, AUTHZ_AUDIT_EVENT_HANDLE audit_event,
+-        PSECURITY_DESCRIPTOR security, PSECURITY_DESCRIPTOR *optional_security,
+-        DWORD optional_security_count, AUTHZ_ACCESS_REPLY *reply,
+-        AUTHZ_ACCESS_CHECK_RESULTS_HANDLE *access_check_result)
++BOOL WINAPI AuthzRegisterCapChangeNotification( AUTHZ_CAP_CHANGE_SUBSCRIPTION_HANDLE *handle,
++                                                LPTHREAD_START_ROUTINE callback, void *context )
+ {
+-    FIXME("(0x%lx,%p,%p,%p,%p,%p,0x%lx,%p,%p): stub\n", flags, client_context,
+-            request, audit_event, security, optional_security,
+-            optional_security_count, reply, access_check_result);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
+-}
++    DWORD *subscription;
+ 
++    TRACE( "%p %p %p\n", handle, callback, context );
++
++    if (!handle || !callback) return set_error( ERROR_INVALID_PARAMETER );
++    if (!(subscription = malloc( sizeof(*subscription) ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    *subscription = SUBSCRIPTION_MAGIC;
++    *handle = (AUTHZ_CAP_CHANGE_SUBSCRIPTION_HANDLE)subscription;
++    return TRUE;
++}
+ 
+ /***********************************************************************
+- *              AuthzFreeContext (AUTHZ.@)
++ *              AuthzUnregisterCapChangeNotification (AUTHZ.@)
+  */
+-BOOL WINAPI AuthzFreeContext(AUTHZ_CLIENT_CONTEXT_HANDLE client_context)
++BOOL WINAPI AuthzUnregisterCapChangeNotification( AUTHZ_CAP_CHANGE_SUBSCRIPTION_HANDLE handle )
+ {
+-    FIXME("(%p): stub\n", client_context);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    DWORD *subscription = (DWORD *)handle;
++
++    TRACE( "%p\n", handle );
++
++    if (!subscription || *subscription != SUBSCRIPTION_MAGIC) return set_error( ERROR_INVALID_PARAMETER );
++    *subscription = 0;
++    free( subscription );
++    return TRUE;
+ }
+ 
++/***********************************************************************
++ *              AuthzInitializeContextFromToken (AUTHZ.@)
++ */
++BOOL WINAPI AuthzInitializeContextFromToken(DWORD flags, HANDLE token_handle,
++        AUTHZ_RESOURCE_MANAGER_HANDLE resource_manager, LARGE_INTEGER *expire_time,
++        LUID id, void *dynamic_group, AUTHZ_CLIENT_CONTEXT_HANDLE *client_context)
++{
++    struct resource_manager *manager;
++    struct client_context *context;
++
++    TRACE( "%#lx %p %p %p %08lx:%08lx %p %p\n", flags, token_handle, resource_manager,
++           expire_time, id.HighPart, id.LowPart, dynamic_group, client_context );
++
++    if (!client_context) return set_error( ERROR_INVALID_PARAMETER );
++    *client_context = NULL;
++    if (!(manager = get_manager( resource_manager ))) return FALSE;
++    if (!(context = create_token_context( manager, token_handle, expire_time, id ))) return FALSE;
++    return return_context( context, compute_dynamic_groups( context, dynamic_group ), client_context );
++}
+ 
+ /***********************************************************************
+  *              AuthzInitializeContextFromSid (AUTHZ.@)
+@@ -97,22 +776,425 @@ BOOL WINAPI AuthzInitializeContextFromSid(DWORD flags, PSID sid,
+         AUTHZ_RESOURCE_MANAGER_HANDLE resource_manager, LARGE_INTEGER *expire_time,
+         LUID id, void *dynamic_group, AUTHZ_CLIENT_CONTEXT_HANDLE *client_context)
+ {
+-    FIXME("(0x%lx,%p,%p,%p,%08lx:%08lx,%p,%p): stub\n", flags, sid, resource_manager,
+-            expire_time, id.HighPart, id.LowPart, dynamic_group, client_context);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    struct resource_manager *manager = NULL;
++    struct client_context *context = NULL;
++    WCHAR name[256], domain[256];
++    DWORD i, len = ARRAY_SIZE(name), domain_len = ARRAY_SIZE(domain);
++    TOKEN_USER *user;
++    SID_NAME_USE use;
++    HANDLE token;
++    BOOL ret;
++
++    TRACE( "%#lx %p %p %p %08lx:%08lx %p %p\n", flags, sid, resource_manager,
++           expire_time, id.HighPart, id.LowPart, dynamic_group, client_context );
++
++    if (!client_context || (flags & ~(AUTHZ_SKIP_TOKEN_GROUPS | AUTHZ_REQUIRE_S4U_LOGON | AUTHZ_COMPUTE_PRIVILEGES)))
++        return set_error( ERROR_INVALID_PARAMETER );
++    *client_context = NULL;
++    if (!sid || !IsValidSid( sid )) return set_error( ERROR_INVALID_SID );
++    if (resource_manager && !(manager = get_manager( resource_manager ))) return FALSE;
++
++    if (flags & AUTHZ_SKIP_TOKEN_GROUPS)
++    {
++        if (!(context = create_context( manager, sid, 0, expire_time, id ))) return FALSE;
++        ret = !(flags & AUTHZ_COMPUTE_PRIVILEGES) || compute_privileges( context );
++        return return_context( context, ret && compute_dynamic_groups( context, dynamic_group ), client_context );
++    }
++
++    /* the user who is logged on gets what a new logon would result in */
++    if (OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token ))
++    {
++        if ((user = query_token( token, TokenUser )))
++        {
++            if (EqualSid( sid, user->User.Sid ) && (context = create_token_context( manager, token, expire_time, id )))
++            {
++                free_sids( &context->restricted );
++                for (i = 0; i < context->groups.count; i++)
++                {
++                    if ((context->groups.sids[i].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID) remove_sid( &context->groups, i-- );
++                    else if (context->groups.sids[i].Attributes & SE_GROUP_USE_FOR_DENY_ONLY)
++                        context->groups.sids[i].Attributes = SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED;
++                }
++                if (!(flags & AUTHZ_COMPUTE_PRIVILEGES)) context->privileges->PrivilegeCount = 0;
++            }
++            free( user );
++        }
++        CloseHandle( token );
++        if (context) return return_context( context, compute_dynamic_groups( context, dynamic_group ), client_context );
++    }
++
++    if (!LookupAccountSidW( NULL, sid, name, &len, domain, &domain_len, &use )) return FALSE;
++    if (use != SidTypeUser && use != SidTypeComputer && !IsWellKnownSid( sid, WinLocalSystemSid ) &&
++        !IsWellKnownSid( sid, WinLocalServiceSid ) && !IsWellKnownSid( sid, WinNetworkServiceSid ))
++        return set_error( ERROR_INVALID_PARAMETER );
++    if (flags & AUTHZ_REQUIRE_S4U_LOGON) return set_error( ERROR_NOT_SUPPORTED );
++
++    if (!(context = create_context( manager, sid, 0, expire_time, id ))) return FALSE;
++    ret = add_well_known_sid( &context->groups, WinWorldSid ) &&
++          add_well_known_sid( &context->groups, WinAuthenticatedUserSid ) &&
++          add_well_known_sid( &context->groups, IsWellKnownSid( sid, WinLocalSystemSid ) ? WinBuiltinAdministratorsSid
++                                                                                         : WinBuiltinUsersSid );
++    if (ret && (flags & AUTHZ_COMPUTE_PRIVILEGES)) ret = compute_privileges( context );
++    return return_context( context, ret && compute_dynamic_groups( context, dynamic_group ), client_context );
+ }
+ 
++/***********************************************************************
++ *              AuthzInitializeContextFromAuthzContext (AUTHZ.@)
++ */
++BOOL WINAPI AuthzInitializeContextFromAuthzContext( DWORD flags, AUTHZ_CLIENT_CONTEXT_HANDLE handle, LARGE_INTEGER *expiration,
++                                                    LUID id, void *args, AUTHZ_CLIENT_CONTEXT_HANDLE *ret )
++{
++    struct client_context *context;
++
++    TRACE( "%#lx %p %p %08lx:%08lx %p %p\n", flags, handle, expiration, id.HighPart, id.LowPart, args, ret );
++
++    if (!ret) return set_error( ERROR_INVALID_PARAMETER );
++    *ret = NULL;
++    if (!(context = get_context( handle )) || !(context = copy_context( context, expiration, id ))) return FALSE;
++    return return_context( context, !args || compute_dynamic_groups( context, args ), ret );
++}
+ 
+ /***********************************************************************
+- *              AuthzInitializeContextFromToken (AUTHZ.@)
++ *              AuthzInitializeCompoundContext (AUTHZ.@)
+  */
+-BOOL WINAPI AuthzInitializeContextFromToken(DWORD flags, HANDLE token_handle,
+-        AUTHZ_RESOURCE_MANAGER_HANDLE resource_manager, LARGE_INTEGER *expire_time,
+-        LUID id, void *dynamic_group, AUTHZ_CLIENT_CONTEXT_HANDLE *client_context)
++BOOL WINAPI AuthzInitializeCompoundContext( AUTHZ_CLIENT_CONTEXT_HANDLE user_handle, AUTHZ_CLIENT_CONTEXT_HANDLE device_handle,
++                                            AUTHZ_CLIENT_CONTEXT_HANDLE *ret )
+ {
+-    FIXME("(0x%lx,%p,%p,%p,%08lx:%08lx,%p,%p): stub\n", flags, token_handle, resource_manager,
+-            expire_time, id.HighPart, id.LowPart, dynamic_group, client_context);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    struct client_context *context, *user, *device;
++    BOOL valid;
++
++    TRACE( "%p %p %p\n", user_handle, device_handle, ret );
++
++    if (!ret || user_handle == device_handle) return set_error( ERROR_INVALID_PARAMETER );
++    *ret = NULL;
++    if (!(user = get_context( user_handle )) || !(device = get_context( device_handle ))) return FALSE;
++    if (!(context = copy_context( user, &user->expiration, user->identifier ))) return FALSE;
++    free_sids( &context->device_groups );
++    free_attributes( &context->device_claims );
++    valid = add_sid( &context->device_groups, device->user.Sid, SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED ) &&
++            add_sids( &context->device_groups, device->groups.sids, device->groups.count ) &&
++            copy_attributes( &context->device_claims, &device->user_claims );
++    return return_context( context, valid, ret );
++}
++
++/***********************************************************************
++ *              AuthzAddSidsToContext (AUTHZ.@)
++ */
++BOOL WINAPI AuthzAddSidsToContext( AUTHZ_CLIENT_CONTEXT_HANDLE handle, SID_AND_ATTRIBUTES *sids, DWORD count,
++                                   SID_AND_ATTRIBUTES *restricted, DWORD restricted_count, AUTHZ_CLIENT_CONTEXT_HANDLE *ret )
++{
++    struct client_context *context;
++
++    TRACE( "%p %p %lu %p %lu %p\n", handle, sids, count, restricted, restricted_count, ret );
++
++    if (!ret) return set_error( ERROR_INVALID_PARAMETER );
++    *ret = NULL;
++    if (!(context = get_context( handle ))) return FALSE;
++    if (!(context = copy_context( context, &context->expiration, context->identifier ))) return FALSE;
++    return return_context( context, add_sids( &context->groups, sids, count ) &&
++                                    add_sids( &context->restricted, restricted, restricted_count ), ret );
++}
++
++/***********************************************************************
++ *              AuthzFreeContext (AUTHZ.@)
++ */
++BOOL WINAPI AuthzFreeContext(AUTHZ_CLIENT_CONTEXT_HANDLE client_context)
++{
++    struct client_context *context;
++
++    TRACE( "%p\n", client_context );
++
++    if (!(context = get_context( client_context ))) return FALSE;
++    free_context( context );
++    return TRUE;
++}
++
++/***********************************************************************
++ *              AuthzModifySids (AUTHZ.@)
++ */
++BOOL WINAPI AuthzModifySids( AUTHZ_CLIENT_CONTEXT_HANDLE handle, AUTHZ_CONTEXT_INFORMATION_CLASS class,
++                             AUTHZ_SID_OPERATION *operations, TOKEN_GROUPS *groups )
++{
++    struct sid_list *list, new_list = {0}, old;
++    struct client_context *context;
++    BOOL ret = TRUE;
++    DWORD i;
++    int index;
++
++    TRACE( "%p %u %p %p\n", handle, class, operations, groups );
++
++    if (!(context = get_context( handle ))) return FALSE;
++    switch (class)
++    {
++    case AuthzContextInfoGroupsSids:     list = &context->groups; break;
++    case AuthzContextInfoRestrictedSids: list = &context->restricted; break;
++    case AuthzContextInfoDeviceSids:     list = &context->device_groups; break;
++    default: return set_error( ERROR_INVALID_PARAMETER );
++    }
++    if (!operations) return set_error( ERROR_INVALID_PARAMETER );
++
++    if (operations[0] == AUTHZ_SID_OPERATION_REPLACE_ALL)
++        ret = !groups || add_sids( &new_list, groups->Groups, groups->GroupCount );
++    else
++    {
++        if (!groups) return set_error( ERROR_INVALID_PARAMETER );
++        ret = add_sids( &new_list, list->sids, list->count );
++        for (i = 0; ret && i < groups->GroupCount; i++)
++        {
++            PSID sid = groups->Groups[i].Sid;
++
++            if (operations[i] == AUTHZ_SID_OPERATION_NONE) continue;
++            if (!sid || !IsValidSid( sid ))
++            {
++                ret = set_error( ERROR_INVALID_SID );
++                break;
++            }
++            index = find_sid( &new_list, sid );
++            switch (operations[i])
++            {
++            case AUTHZ_SID_OPERATION_ADD:
++                if (index >= 0) ret = set_error( ERROR_ALREADY_EXISTS );
++                else ret = add_sid( &new_list, sid, groups->Groups[i].Attributes );
++                break;
++            case AUTHZ_SID_OPERATION_DELETE:
++                if (index < 0) ret = set_error( ERROR_NOT_FOUND );
++                else remove_sid( &new_list, index );
++                break;
++            case AUTHZ_SID_OPERATION_REPLACE:
++                if (index >= 0) new_list.sids[index].Attributes = groups->Groups[i].Attributes;
++                else ret = add_sid( &new_list, sid, groups->Groups[i].Attributes );
++                break;
++            default:
++                ret = set_error( ERROR_INVALID_PARAMETER );
++                break;
++            }
++        }
++    }
++    if (ret)
++    {
++        old = *list;
++        *list = new_list;
++        new_list = old;
++    }
++    free_sids( &new_list );
++    return ret;
++}
++
++/***********************************************************************
++ *              AuthzModifyClaims (AUTHZ.@)
++ */
++BOOL WINAPI AuthzModifyClaims( AUTHZ_CLIENT_CONTEXT_HANDLE handle, AUTHZ_CONTEXT_INFORMATION_CLASS class,
++                               AUTHZ_SECURITY_ATTRIBUTE_OPERATION *operations, AUTHZ_SECURITY_ATTRIBUTES_INFORMATION *claims )
++{
++    struct client_context *context;
++
++    TRACE( "%p %u %p %p\n", handle, class, operations, claims );
++
++    if (!(context = get_context( handle ))) return FALSE;
++    if (class == AuthzContextInfoUserClaims) return modify_attributes( &context->user_claims, operations, claims );
++    if (class == AuthzContextInfoDeviceClaims) return modify_attributes( &context->device_claims, operations, claims );
++    return set_error( ERROR_INVALID_PARAMETER );
++}
++
++/***********************************************************************
++ *              AuthzModifySecurityAttributes (AUTHZ.@)
++ */
++BOOL WINAPI AuthzModifySecurityAttributes( AUTHZ_CLIENT_CONTEXT_HANDLE handle, AUTHZ_SECURITY_ATTRIBUTE_OPERATION *operations,
++                                           AUTHZ_SECURITY_ATTRIBUTES_INFORMATION *attributes )
++{
++    struct client_context *context;
++
++    TRACE( "%p %p %p\n", handle, operations, attributes );
++
++    if (!(context = get_context( handle ))) return FALSE;
++    return modify_attributes( &context->attributes, operations, attributes );
++}
++
++/***********************************************************************
++ *              AuthzSetAppContainerInformation (AUTHZ.@)
++ */
++BOOL WINAPI AuthzSetAppContainerInformation( AUTHZ_CLIENT_CONTEXT_HANDLE handle, PSID package, DWORD count,
++                                             SID_AND_ATTRIBUTES *capabilities )
++{
++    static const SID_IDENTIFIER_AUTHORITY authority = {SECURITY_APP_PACKAGE_AUTHORITY};
++    struct client_context *context;
++    struct sid_list list = {0};
++    PSID sid;
++
++    TRACE( "%p %p %lu %p\n", handle, package, count, capabilities );
++
++    if (!(context = get_context( handle ))) return FALSE;
++    if (context->package || !package || !IsValidSid( package ) || !count != !capabilities ||
++        memcmp( GetSidIdentifierAuthority( package ), &authority, sizeof(authority) ) ||
++        *GetSidSubAuthorityCount( package ) < SECURITY_APP_PACKAGE_RID_COUNT ||
++        *GetSidSubAuthority( package, 0 ) != SECURITY_APP_PACKAGE_BASE_RID)
++        return set_error( ERROR_INVALID_PARAMETER );
++    if (!add_sids( &list, capabilities, count ))
++    {
++        free_sids( &list );
++        return FALSE;
++    }
++    if (!(sid = copy_sid( package )))
++    {
++        free_sids( &list );
++        return set_error( ERROR_NOT_ENOUGH_MEMORY );
++    }
++    context->package = sid;
++    context->capabilities = list;
++    return TRUE;
++}
++
++static DWORD get_groups_info( const struct sid_list *list, BYTE *buffer, DWORD size )
++{
++    DWORD i, len, needed = offsetof( TOKEN_GROUPS, Groups[max( list->count, 1 )] ), pos = needed;
++    TOKEN_GROUPS *groups = (TOKEN_GROUPS *)buffer;
++
++    for (i = 0; i < list->count; i++) needed += RtlLengthSid( list->sids[i].Sid );
++    if (size < needed) return needed;
++    groups->GroupCount = list->count;
++    for (i = 0; i < list->count; i++)
++    {
++        len = RtlLengthSid( list->sids[i].Sid );
++        groups->Groups[i].Sid = memcpy( buffer + pos, list->sids[i].Sid, len );
++        groups->Groups[i].Attributes = list->sids[i].Attributes;
++        pos += len;
++    }
++    return needed;
++}
++
++/* reserve space; only with a buffer that is big enough something is copied */
++static void *add_data( BYTE *buffer, DWORD size, DWORD *pos, const void *data, DWORD len )
++{
++    void *ret = NULL;
++
++    *pos = (*pos + 7) & ~7;
++    if (*pos + len <= size)
++    {
++        ret = buffer + *pos;
++        memcpy( ret, data, len );
++    }
++    *pos += len;
++    return ret;
++}
++
++static DWORD get_attributes_info( const struct attribute_list *list, BYTE *buffer, DWORD size )
++{
++    AUTHZ_SECURITY_ATTRIBUTES_INFORMATION info = { AUTHZ_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1, 0, list->count };
++    AUTHZ_SECURITY_ATTRIBUTE_V1 *attrs;
++    DWORD i, j, pos = sizeof(info);
++    void *ptr;
++
++    attrs = add_data( buffer, size, &pos, list->attrs, list->count * sizeof(*attrs) );
++    for (i = 0; i < list->count; i++)
++    {
++        const AUTHZ_SECURITY_ATTRIBUTE_V1 *src = &list->attrs[i];
++        AUTHZ_SECURITY_ATTRIBUTE_V1 attr = *src;
++
++        attr.pName = add_data( buffer, size, &pos, src->pName, (wcslen( src->pName ) + 1) * sizeof(WCHAR) );
++        attr.Values.pInt64 = add_data( buffer, size, &pos, src->Values.pInt64, src->ValueCount * get_value_size( src->ValueType ));
++        if (attrs && pos <= size) attrs[i] = attr;
++        for (j = 0; j < src->ValueCount; j++)
++        {
++            switch (src->ValueType)
++            {
++            case AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING:
++                ptr = add_data( buffer, size, &pos, src->Values.ppString[j], (wcslen( src->Values.ppString[j] ) + 1) * sizeof(WCHAR) );
++                if (ptr) attr.Values.ppString[j] = ptr;
++                break;
++            case AUTHZ_SECURITY_ATTRIBUTE_TYPE_FQBN:
++                ptr = add_data( buffer, size, &pos, src->Values.pFqbn[j].pName, (wcslen( src->Values.pFqbn[j].pName ) + 1) * sizeof(WCHAR) );
++                if (ptr) attr.Values.pFqbn[j].pName = ptr;
++                break;
++            case AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID:
++            case AUTHZ_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING:
++                ptr = add_data( buffer, size, &pos, src->Values.pOctetString[j].pValue, src->Values.pOctetString[j].ValueLength );
++                if (ptr) attr.Values.pOctetString[j].pValue = ptr;
++                break;
++            }
++        }
++    }
++    if (pos <= size)
++    {
++        info.Attribute.pAttributeV1 = list->count ? attrs : NULL;
++        memcpy( buffer, &info, sizeof(info) );
++    }
++    return pos;
++}
++
++static DWORD get_fixed_info( const void *data, DWORD len, BYTE *buffer, DWORD size )
++{
++    if (size >= len) memcpy( buffer, data, len );
++    return len;
++}
++
++/***********************************************************************
++ *              AuthzGetInformationFromContext (AUTHZ.@)
++ */
++BOOL WINAPI AuthzGetInformationFromContext( AUTHZ_CLIENT_CONTEXT_HANDLE handle, AUTHZ_CONTEXT_INFORMATION_CLASS class,
++                                            DWORD size, DWORD *ret_size, void *buffer )
++{
++    struct client_context *context;
++    DWORD needed, len;
++
++    TRACE( "%p %u %lu %p %p\n", handle, class, size, ret_size, buffer );
++
++    if (!(context = get_context( handle ))) return FALSE;
++    if (!buffer) size = 0;
++    switch (class)
++    {
++    case AuthzContextInfoUserSid:
++        len = RtlLengthSid( context->user.Sid );
++        needed = sizeof(TOKEN_USER) + len;
++        if (size >= needed)
++        {
++            TOKEN_USER *user = buffer;
++            user->User.Sid = memcpy( user + 1, context->user.Sid, len );
++            user->User.Attributes = context->user.Attributes;
++        }
++        break;
++    case AuthzContextInfoGroupsSids:
++        needed = get_groups_info( &context->groups, buffer, size );
++        break;
++    case AuthzContextInfoRestrictedSids:
++        needed = get_groups_info( &context->restricted, buffer, size );
++        break;
++    case AuthzContextInfoDeviceSids:
++        needed = get_groups_info( &context->device_groups, buffer, size );
++        break;
++    case AuthzContextInfoCapabilitySids:
++        needed = get_groups_info( &context->capabilities, buffer, size );
++        break;
++    case AuthzContextInfoPrivileges:
++        needed = get_fixed_info( context->privileges, offsetof( TOKEN_PRIVILEGES, Privileges[context->privileges->PrivilegeCount] ),
++                                 buffer, size );
++        break;
++    case AuthzContextInfoExpirationTime:
++        needed = get_fixed_info( &context->expiration, sizeof(context->expiration), buffer, size );
++        break;
++    case AuthzContextInfoIdentifier:
++        needed = get_fixed_info( &context->identifier, sizeof(context->identifier), buffer, size );
++        break;
++    case AuthzContextInfoSecurityAttributes:
++        needed = get_attributes_info( &context->attributes, buffer, size );
++        break;
++    case AuthzContextInfoUserClaims:
++        needed = get_attributes_info( &context->user_claims, buffer, size );
++        break;
++    case AuthzContextInfoDeviceClaims:
++        needed = get_attributes_info( &context->device_claims, buffer, size );
++        break;
++    case AuthzContextInfoAppContainerSid:
++        len = context->package ? RtlLengthSid( context->package ) : 0;
++        needed = sizeof(TOKEN_APPCONTAINER_INFORMATION) + len;
++        if (size >= needed)
++        {
++            TOKEN_APPCONTAINER_INFORMATION *info = buffer;
++            info->TokenAppContainer = len ? memcpy( info + 1, context->package, len ) : NULL;
++        }
++        break;
++    default:
++        return set_error( ERROR_INVALID_PARAMETER );
++    }
++    if (ret_size) *ret_size = needed;
++    return size >= needed || set_error( ERROR_INSUFFICIENT_BUFFER );
+ }
+diff --git a/dlls/authz/authz.spec b/dlls/authz/authz.spec
+index 933e3d5c..c48c3b90 100644
+--- a/dlls/authz/authz.spec
++++ b/dlls/authz/authz.spec
+@@ -1,26 +1,36 @@
+-@ stdcall AuthzAccessCheck(long long ptr long ptr ptr long ptr ptr)
+-@ stub AuthzAddSidsToContext
+-@ stub AuthzCachedAccessCheck
+-@ stub AuthzEnumerateSecurityEventSources
+-@ stub AuthzEvaluateSacl
+-@ stub AuthzFreeAuditEvent
+-@ stdcall AuthzFreeContext(long)
+-@ stub AuthzFreeHandle
++@ stdcall AuthzAccessCheck(long ptr ptr ptr ptr ptr long ptr ptr)
++@ stdcall AuthzAddSidsToContext(ptr ptr long ptr long ptr)
++@ stdcall AuthzCachedAccessCheck(long ptr ptr ptr ptr)
++@ stdcall AuthzEnumerateSecurityEventSources(long ptr ptr ptr)
++@ stdcall AuthzEvaluateSacl(ptr ptr ptr long long ptr)
++@ stdcall AuthzFreeAuditEvent(ptr)
++@ stdcall AuthzFreeCentralAccessPolicyCache()
++@ stdcall AuthzFreeContext(ptr)
++@ stdcall AuthzFreeHandle(ptr)
+ @ stdcall AuthzFreeResourceManager(ptr)
+-@ stub AuthzGetInformationFromContext
+-@ stub AuthzInitializeContextFromAuthzContext
+-@ stdcall AuthzInitializeContextFromSid(long ptr long ptr int64 ptr ptr)
+-@ stdcall AuthzInitializeContextFromToken(long long long ptr int64 ptr ptr)
+-@ stub AuthzInitializeObjectAccessAuditEvent
+-@ stub AuthzInitializeObjectAccessAuditEvent2
++@ stdcall AuthzGetInformationFromContext(ptr long long ptr ptr)
++@ stdcall AuthzInitializeCompoundContext(ptr ptr ptr)
++@ stdcall AuthzInitializeContextFromAuthzContext(long ptr ptr int64 ptr ptr)
++@ stdcall AuthzInitializeContextFromSid(long ptr ptr ptr int64 ptr ptr)
++@ stdcall AuthzInitializeContextFromToken(long long ptr ptr int64 ptr ptr)
++@ varargs AuthzInitializeObjectAccessAuditEvent(long ptr wstr wstr wstr wstr ptr long)
++@ varargs AuthzInitializeObjectAccessAuditEvent2(long ptr wstr wstr wstr wstr wstr ptr long)
++@ stdcall AuthzInitializeRemoteResourceManager(ptr ptr)
+ @ stdcall AuthzInitializeResourceManager(long ptr ptr ptr wstr ptr)
++@ stdcall AuthzInitializeResourceManagerEx(long ptr ptr)
+ @ stdcall AuthzInstallSecurityEventSource(long ptr)
+-@ stub AuthzOpenObjectAudit
+-@ stub AuthzRegisterSecurityEventSource
+-@ stub AuthzReportSecurityEvent
+-@ stub AuthzReportSecurityEventFromParams
+-@ stub AuthzUninstallSecurityEventSource
+-@ stub AuthzUnregisterSecurityEventSource
++@ stdcall AuthzModifyClaims(ptr long ptr ptr)
++@ stdcall AuthzModifySecurityAttributes(ptr ptr ptr)
++@ stdcall AuthzModifySids(ptr long ptr ptr)
++@ stdcall AuthzOpenObjectAudit(long ptr ptr ptr ptr ptr long ptr)
++@ stdcall AuthzRegisterCapChangeNotification(ptr ptr ptr)
++@ stdcall AuthzRegisterSecurityEventSource(long wstr ptr)
++@ varargs AuthzReportSecurityEvent(long ptr long ptr long)
++@ stdcall AuthzReportSecurityEventFromParams(long ptr long ptr ptr)
++@ stdcall AuthzSetAppContainerInformation(ptr ptr long ptr)
++@ stdcall AuthzUninstallSecurityEventSource(long wstr)
++@ stdcall AuthzUnregisterCapChangeNotification(ptr)
++@ stdcall AuthzUnregisterSecurityEventSource(long ptr)
+ @ stub AuthziAllocateAuditParams
+ @ stub AuthziCheckContextMembership
+ @ stub AuthziFreeAuditEventType
+diff --git a/dlls/authz/authz_private.h b/dlls/authz/authz_private.h
+new file mode 100644
+index 00000000..d65b6d0a
+--- /dev/null
++++ b/dlls/authz/authz_private.h
+@@ -0,0 +1,106 @@
++/*
++ * Private definitions of authz
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "authz.h"
++
++#include "wine/list.h"
++
++#define MANAGER_MAGIC 0x4d5a5541  /* AUZM */
++#define CONTEXT_MAGIC 0x435a5541  /* AUZC */
++#define RESULTS_MAGIC 0x525a5541  /* AUZR */
++#define EVENT_MAGIC   0x455a5541  /* AUZE */
++#define SOURCE_MAGIC  0x505a5541  /* AUZP */
++
++#define ACCESS_MAX_LEVEL 4
++
++struct sid_list
++{
++    DWORD               count;
++    SID_AND_ATTRIBUTES *sids;      /* every SID has its own memory */
++};
++
++struct attribute_list
++{
++    DWORD                        count;
++    AUTHZ_SECURITY_ATTRIBUTE_V1 *attrs;     /* names and values have their own memory */
++};
++
++struct resource_manager
++{
++    DWORD                            magic;
++    LONG                             refs;
++    DWORD                            flags;
++    PFN_AUTHZ_DYNAMIC_ACCESS_CHECK   access_check;
++    PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS compute_groups;
++    PFN_AUTHZ_FREE_DYNAMIC_GROUPS    free_groups;
++};
++
++struct client_context
++{
++    DWORD                    magic;
++    struct resource_manager *manager;
++    SID_AND_ATTRIBUTES       user;
++    struct sid_list          groups;
++    struct sid_list          restricted;
++    struct sid_list          device_groups;
++    struct sid_list          capabilities;
++    PSID                     package;
++    TOKEN_PRIVILEGES        *privileges;
++    struct attribute_list    attributes;
++    struct attribute_list    user_claims;
++    struct attribute_list    device_claims;
++    LARGE_INTEGER            expiration;
++    LUID                     identifier;
++    struct list              results;        /* cached access checks */
++};
++
++struct audit_event
++{
++    DWORD  magic;
++    DWORD  flags;
++    WCHAR *strings[5];
++};
++
++struct access_results
++{
++    DWORD                  magic;
++    struct list            entry;
++    struct client_context *context;
++    BOOL                   copied;
++    DWORD                  count;
++    PSECURITY_DESCRIPTOR   descriptors[1];
++};
++
++/* authz.c */
++extern BOOL set_error( DWORD error );
++extern struct client_context *get_context( AUTHZ_CLIENT_CONTEXT_HANDLE handle );
++extern void free_results( struct access_results *results );
++extern BOOL is_sid_in_list( const struct sid_list *list, PSID sid, BOOL deny );
++extern const AUTHZ_SECURITY_ATTRIBUTE_V1 *find_attribute( const struct attribute_list *list, const WCHAR *name, DWORD len );
++
++/* condition.c */
++extern int evaluate_condition( const struct client_context *context, ACL **sacls, DWORD count, const BYTE *expr, DWORD size );
+diff --git a/dlls/authz/condition.c b/dlls/authz/condition.c
+new file mode 100644
+index 00000000..d2e00b4d
+--- /dev/null
++++ b/dlls/authz/condition.c
+@@ -0,0 +1,483 @@
++/*
++ * Conditional expressions of access control entries
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The format of the expressions is documented in [MS-DTYP], section 2.4.4.17. */
++
++#include "authz_private.h"
++
++#define TOKEN_INT8                    0x01
++#define TOKEN_INT64                   0x04
++#define TOKEN_STRING                  0x10
++#define TOKEN_OCTETS                  0x18
++#define TOKEN_COMPOSITE               0x50
++#define TOKEN_SID                     0x51
++#define TOKEN_EQUAL                   0x80
++#define TOKEN_NOT_EQUAL               0x81
++#define TOKEN_LESS                    0x82
++#define TOKEN_LESS_EQUAL              0x83
++#define TOKEN_GREATER                 0x84
++#define TOKEN_GREATER_EQUAL           0x85
++#define TOKEN_CONTAINS                0x86
++#define TOKEN_EXISTS                  0x87
++#define TOKEN_ANY_OF                  0x88
++#define TOKEN_MEMBER_OF               0x89
++#define TOKEN_DEVICE_MEMBER_OF        0x8a
++#define TOKEN_MEMBER_OF_ANY           0x8b
++#define TOKEN_DEVICE_MEMBER_OF_ANY    0x8c
++#define TOKEN_NOT_EXISTS              0x8d
++#define TOKEN_NOT_CONTAINS            0x8e
++#define TOKEN_NOT_ANY_OF              0x8f
++#define TOKEN_NOT_MEMBER_OF           0x90
++#define TOKEN_NOT_DEVICE_MEMBER_OF    0x91
++#define TOKEN_NOT_MEMBER_OF_ANY       0x92
++#define TOKEN_NOT_DEVICE_MEMBER_OF_ANY 0x93
++#define TOKEN_AND                     0xa0
++#define TOKEN_OR                      0xa1
++#define TOKEN_NOT                     0xa2
++#define TOKEN_LOCAL_ATTRIBUTE         0xf8
++#define TOKEN_USER_ATTRIBUTE          0xf9
++#define TOKEN_RESOURCE_ATTRIBUTE      0xfa
++#define TOKEN_DEVICE_ATTRIBUTE        0xfb
++
++#define UNKNOWN (-1)
++
++/* an attribute in a SYSTEM_RESOURCE_ATTRIBUTE_ACE; everything is relative to its start */
++struct resource_attribute
++{
++    DWORD  name;
++    USHORT type;
++    USHORT reserved;
++    DWORD  flags;
++    DWORD  count;
++    DWORD  values[1];
++};
++
++struct value
++{
++    USHORT      type;
++    BOOL        case_sensitive;
++    ULONG64     number;
++    const void *data;
++    DWORD       len;
++};
++
++struct operand
++{
++    enum { RESULT, LITERAL, ATTRIBUTE, RESOURCE } kind;
++    int                                result;
++    const BYTE                        *literal;    /* one or more of them, without the head of a composite */
++    DWORD                              size;       /* of the literal, or of the resource attribute */
++    const AUTHZ_SECURITY_ATTRIBUTE_V1 *attr;       /* NULL if it doesn't exist */
++    const struct resource_attribute   *resource;
++};
++
++static DWORD get_dword( const BYTE *ptr )
++{
++    return ptr[0] | ptr[1] << 8 | ptr[2] << 16 | (DWORD)ptr[3] << 24;
++}
++
++/* the size of a token including its data, 0 if it's invalid */
++static DWORD get_token_size( const BYTE *ptr, DWORD size )
++{
++    DWORD len;
++
++    if (*ptr >= TOKEN_INT8 && *ptr <= TOKEN_INT64) return size >= 11 ? 11 : 0;
++    switch (*ptr)
++    {
++    case TOKEN_STRING:
++    case TOKEN_OCTETS:
++    case TOKEN_COMPOSITE:
++    case TOKEN_SID:
++    case TOKEN_LOCAL_ATTRIBUTE:
++    case TOKEN_USER_ATTRIBUTE:
++    case TOKEN_RESOURCE_ATTRIBUTE:
++    case TOKEN_DEVICE_ATTRIBUTE:
++        if (size < 5) return 0;
++        len = get_dword( ptr + 1 );
++        return len <= size - 5 ? len + 5 : 0;
++    default:
++        return 1;
++    }
++}
++
++/* get one of the literals in a row */
++static BOOL get_literal( const BYTE *ptr, DWORD size, DWORD index, struct value *value )
++{
++    DWORD len;
++
++    for (;;)
++    {
++        if (!size || !(len = get_token_size( ptr, size ))) return FALSE;
++        if (!index--) break;
++        ptr += len;
++        size -= len;
++    }
++    value->case_sensitive = FALSE;
++    value->data = ptr + 5;
++    value->len = len - 5;
++    switch (*ptr)
++    {
++    case TOKEN_STRING:
++        value->type = AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING;
++        return TRUE;
++    case TOKEN_OCTETS:
++        value->type = AUTHZ_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING;
++        return TRUE;
++    case TOKEN_SID:
++        value->type = AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID;
++        return TRUE;
++    }
++    if (*ptr < TOKEN_INT8 || *ptr > TOKEN_INT64) return FALSE;
++    value->type = AUTHZ_SECURITY_ATTRIBUTE_TYPE_INT64;
++    value->number = get_dword( ptr + 1 ) | (ULONG64)get_dword( ptr + 5 ) << 32;
++    return TRUE;
++}
++
++static BOOL get_resource_value( const struct resource_attribute *attr, DWORD size, DWORD index, struct value *value )
++{
++    const BYTE *base = (const BYTE *)attr;
++    DWORD offset, end;
++
++    if (index >= attr->count || index >= (size - offsetof( struct resource_attribute, values )) / sizeof(DWORD)) return FALSE;
++    offset = attr->values[index];
++    value->type = attr->type;
++    value->case_sensitive = !!(attr->flags & AUTHZ_SECURITY_ATTRIBUTE_VALUE_CASE_SENSITIVE);
++    switch (attr->type)
++    {
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_INT64:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_UINT64:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_BOOLEAN:
++        if (offset > size || size - offset < sizeof(ULONG64)) return FALSE;
++        value->number = get_dword( base + offset ) | (ULONG64)get_dword( base + offset + 4 ) << 32;
++        return TRUE;
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING:
++        for (end = offset; end < size && size - end >= sizeof(WCHAR) && (base[end] || base[end + 1]); end += sizeof(WCHAR)) ;
++        if (end >= size || size - end < sizeof(WCHAR)) return FALSE;
++        value->data = base + offset;
++        value->len = end - offset;
++        return TRUE;
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID:
++    case AUTHZ_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING:
++        if (offset > size || size - offset < sizeof(DWORD)) return FALSE;
++        value->len = get_dword( base + offset );
++        value->data = base + offset + sizeof(DWORD);
++        return value->len <= size - offset - sizeof(DWORD);
++    default:
++        return FALSE;
++    }
++}
++
++static BOOL get_value( const struct operand *op, DWORD index, struct value *value )
++{
++    memset( value, 0, sizeof(*value) );
++    switch (op->kind)
++    {
++    case LITERAL:
++        return get_literal( op->literal, op->size, index, value );
++    case RESOURCE:
++        return get_resource_value( op->resource, op->size, index, value );
++    case ATTRIBUTE:
++        if (!op->attr || index >= op->attr->ValueCount) return FALSE;
++        value->type = op->attr->ValueType;
++        value->case_sensitive = !!(op->attr->Flags & AUTHZ_SECURITY_ATTRIBUTE_VALUE_CASE_SENSITIVE);
++        switch (value->type)
++        {
++        case AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING:
++            value->data = op->attr->Values.ppString[index];
++            value->len = wcslen( value->data ) * sizeof(WCHAR);
++            return TRUE;
++        case AUTHZ_SECURITY_ATTRIBUTE_TYPE_FQBN:
++            value->data = op->attr->Values.pFqbn[index].pName;
++            value->len = wcslen( value->data ) * sizeof(WCHAR);
++            value->number = op->attr->Values.pFqbn[index].Version;
++            return TRUE;
++        case AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID:
++        case AUTHZ_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING:
++            value->data = op->attr->Values.pOctetString[index].pValue;
++            value->len = op->attr->Values.pOctetString[index].ValueLength;
++            return TRUE;
++        default:
++            value->number = op->attr->Values.pUint64[index];
++            return TRUE;
++        }
++    default:
++        return FALSE;
++    }
++}
++
++static BOOL is_number( const struct value *value )
++{
++    return value->type == AUTHZ_SECURITY_ATTRIBUTE_TYPE_INT64 || value->type == AUTHZ_SECURITY_ATTRIBUTE_TYPE_UINT64 ||
++           value->type == AUTHZ_SECURITY_ATTRIBUTE_TYPE_BOOLEAN;
++}
++
++/* returns FALSE if the values can't be compared */
++static BOOL compare_values( const struct value *a, const struct value *b, int *order )
++{
++    if (is_number( a ) && is_number( b ))
++    {
++        BOOL a_negative = a->type == AUTHZ_SECURITY_ATTRIBUTE_TYPE_INT64 && (LONG64)a->number < 0;
++        BOOL b_negative = b->type == AUTHZ_SECURITY_ATTRIBUTE_TYPE_INT64 && (LONG64)b->number < 0;
++
++        if (a_negative != b_negative) *order = a_negative ? -1 : 1;
++        else *order = a->number < b->number ? -1 : a->number > b->number;
++        return TRUE;
++    }
++    if (a->type != b->type) return FALSE;
++    if (a->type == AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING || a->type == AUTHZ_SECURITY_ATTRIBUTE_TYPE_FQBN)
++    {
++        *order = CompareStringOrdinal( a->data, a->len / sizeof(WCHAR), b->data, b->len / sizeof(WCHAR),
++                                       !a->case_sensitive && !b->case_sensitive ) - CSTR_EQUAL;
++        return TRUE;
++    }
++    if (!(*order = memcmp( a->data, b->data, min( a->len, b->len ) ))) *order = a->len < b->len ? -1 : a->len > b->len;
++    return TRUE;
++}
++
++/* check whether an operand has all or any of the values of another one */
++static int has_values( const struct operand *op, const struct operand *values, BOOL all )
++{
++    struct value a, b;
++    DWORD i, j;
++    int order;
++
++    if (!get_value( op, 0, &a ) || !get_value( values, 0, &b )) return UNKNOWN;
++    for (i = 0; get_value( values, i, &b ); i++)
++    {
++        BOOL found = FALSE;
++
++        for (j = 0; !found && get_value( op, j, &a ); j++)
++        {
++            if (!compare_values( &a, &b, &order )) return UNKNOWN;
++            found = !order;
++        }
++        if (found != all) return found;
++    }
++    return all;
++}
++
++static int compare_operands( BYTE token, const struct operand *a, const struct operand *b )
++{
++    struct value left, right, more;
++    int ret, order;
++
++    if (token == TOKEN_EQUAL || token == TOKEN_NOT_EQUAL)
++    {
++        if ((ret = has_values( a, b, TRUE )) == TRUE) ret = has_values( b, a, TRUE );
++        return ret == UNKNOWN || token == TOKEN_EQUAL ? ret : !ret;
++    }
++    if (!get_value( a, 0, &left ) || !get_value( b, 0, &right ) || get_value( a, 1, &more ) || get_value( b, 1, &more ) ||
++        !compare_values( &left, &right, &order )) return UNKNOWN;
++    switch (token)
++    {
++    case TOKEN_LESS:       return order < 0;
++    case TOKEN_LESS_EQUAL: return order <= 0;
++    case TOKEN_GREATER:    return order > 0;
++    default:               return order >= 0;
++    }
++}
++
++static int is_member( const struct client_context *context, const struct operand *op, BOOL device, BOOL all )
++{
++    struct value value;
++    BOOL found;
++    DWORD i;
++
++    if (!get_value( op, 0, &value )) return UNKNOWN;
++    for (i = 0; get_value( op, i, &value ); i++)
++    {
++        PSID sid = (PSID)value.data;
++
++        if (value.type != AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID || value.len < 8 || !RtlValidSid( sid ) ||
++            value.len < RtlLengthSid( sid )) return UNKNOWN;
++        if (device) found = is_sid_in_list( &context->device_groups, sid, FALSE );
++        else found = RtlEqualSid( context->user.Sid, sid ) || is_sid_in_list( &context->groups, sid, FALSE );
++        if (found != all) return found;
++    }
++    return all;
++}
++
++/* the logical value of an operand */
++static int get_result( const struct operand *op )
++{
++    struct value value;
++
++    if (op->kind == RESULT) return op->result;
++    if (op->kind == LITERAL || !get_value( op, 0, &value )) return UNKNOWN;
++    return is_number( &value ) ? !!value.number : !!value.len;
++}
++
++static const struct resource_attribute *find_resource_attribute( ACL **sacls, DWORD count, const WCHAR *name, DWORD len, DWORD *size )
++{
++    ACE_HEADER *ace;
++    DWORD i, j, end;
++
++    for (i = 0; i < count; i++)
++    {
++        for (j = 0; sacls[i] && !RtlGetAce( sacls[i], j, (void **)&ace ); j++)
++        {
++            const DWORD start = offsetof( SYSTEM_MANDATORY_LABEL_ACE, SidStart );
++            const struct resource_attribute *attr;
++            PSID sid = (BYTE *)ace + start;
++
++            if (ace->AceType != SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE || (ace->AceFlags & INHERIT_ONLY_ACE)) continue;
++            if (ace->AceSize < start + 8 || ace->AceSize - start < RtlLengthRequiredSid( ((SID *)sid)->SubAuthorityCount ) + sizeof(*attr))
++                continue;
++            attr = (const struct resource_attribute *)((BYTE *)sid + RtlLengthSid( sid ));
++            *size = (BYTE *)ace + ace->AceSize - (BYTE *)attr;
++            for (end = attr->name; end < *size && *size - end >= sizeof(WCHAR); end += sizeof(WCHAR))
++                if (!((BYTE *)attr)[end] && !((BYTE *)attr)[end + 1]) break;
++            if (end >= *size || (attr->name & 1)) continue;
++            if (CompareStringOrdinal( (const WCHAR *)((BYTE *)attr + attr->name), (end - attr->name) / sizeof(WCHAR),
++                                      name, len, TRUE ) == CSTR_EQUAL) return attr;
++        }
++    }
++    return NULL;
++}
++
++/* returns TRUE, FALSE or -1 if the result can't be determined */
++int evaluate_condition( const struct client_context *context, ACL **sacls, DWORD sacl_count, const BYTE *expr, DWORD size )
++{
++    static const BYTE signature[] = {'a','r','t','x'};
++    struct operand *stack, *op;
++    DWORD len, name_len, count = 0;
++    int left, right, ret = UNKNOWN;
++    struct value value;
++    WCHAR *name;
++
++    if (size < sizeof(signature) || memcmp( expr, signature, sizeof(signature) )) return UNKNOWN;
++    expr += sizeof(signature);
++    size -= sizeof(signature);
++    if (!(stack = calloc( size + 1, sizeof(*stack) ))) return UNKNOWN;
++
++    for ( ; size; expr += len, size -= len)
++    {
++        BYTE token = *expr;
++
++        if (!(len = get_token_size( expr, size ))) goto done;
++        if (!token) continue;  /* padding */
++
++        if (token < TOKEN_EQUAL)
++        {
++            op = &stack[count++];
++            op->kind = LITERAL;
++            op->literal = token == TOKEN_COMPOSITE ? expr + 5 : expr;
++            op->size = token == TOKEN_COMPOSITE ? len - 5 : len;
++            continue;
++        }
++        if (token >= TOKEN_LOCAL_ATTRIBUTE)
++        {
++            if (token > TOKEN_DEVICE_ATTRIBUTE) goto done;
++            name_len = (len - 5) / sizeof(WCHAR);
++            if (!(name = malloc( (name_len + 1) * sizeof(WCHAR) ))) goto done;
++            memcpy( name, expr + 5, name_len * sizeof(WCHAR) );
++            op = &stack[count++];
++            op->kind = ATTRIBUTE;
++            op->attr = NULL;
++            switch (token)
++            {
++            case TOKEN_LOCAL_ATTRIBUTE:
++                op->attr = find_attribute( &context->attributes, name, name_len );
++                break;
++            case TOKEN_USER_ATTRIBUTE:
++                op->attr = find_attribute( &context->user_claims, name, name_len );
++                break;
++            case TOKEN_DEVICE_ATTRIBUTE:
++                op->attr = find_attribute( &context->device_claims, name, name_len );
++                break;
++            case TOKEN_RESOURCE_ATTRIBUTE:
++                if ((op->resource = find_resource_attribute( sacls, sacl_count, name, name_len, &op->size ))) op->kind = RESOURCE;
++                break;
++            }
++            free( name );
++            continue;
++        }
++
++        /* the result of an operator replaces its operands */
++        switch (token)
++        {
++        case TOKEN_EXISTS:
++        case TOKEN_NOT_EXISTS:
++            if (count < 1 || stack[count - 1].kind < ATTRIBUTE) goto done;
++            op = &stack[count - 1];
++            op->result = get_value( op, 0, &value ) == (token == TOKEN_EXISTS);
++            break;
++        case TOKEN_MEMBER_OF:
++        case TOKEN_MEMBER_OF_ANY:
++        case TOKEN_DEVICE_MEMBER_OF:
++        case TOKEN_DEVICE_MEMBER_OF_ANY:
++        case TOKEN_NOT_MEMBER_OF:
++        case TOKEN_NOT_MEMBER_OF_ANY:
++        case TOKEN_NOT_DEVICE_MEMBER_OF:
++        case TOKEN_NOT_DEVICE_MEMBER_OF_ANY:
++        {
++            BYTE base = token >= TOKEN_NOT_MEMBER_OF ? token - TOKEN_NOT_MEMBER_OF + TOKEN_MEMBER_OF : token;
++
++            if (count < 1) goto done;
++            op = &stack[count - 1];
++            op->result = is_member( context, op, base == TOKEN_DEVICE_MEMBER_OF || base == TOKEN_DEVICE_MEMBER_OF_ANY,
++                                    base == TOKEN_MEMBER_OF || base == TOKEN_DEVICE_MEMBER_OF );
++            if (base != token && op->result != UNKNOWN) op->result = !op->result;
++            break;
++        }
++        case TOKEN_NOT:
++            if (count < 1) goto done;
++            op = &stack[count - 1];
++            if ((op->result = get_result( op )) != UNKNOWN) op->result = !op->result;
++            break;
++        default:
++            if (count < 2) goto done;
++            op = &stack[--count - 1];
++            switch (token)
++            {
++            case TOKEN_EQUAL:
++            case TOKEN_NOT_EQUAL:
++            case TOKEN_LESS:
++            case TOKEN_LESS_EQUAL:
++            case TOKEN_GREATER:
++            case TOKEN_GREATER_EQUAL:
++                op->result = compare_operands( token, op, op + 1 );
++                break;
++            case TOKEN_CONTAINS:
++            case TOKEN_ANY_OF:
++                op->result = has_values( op, op + 1, token == TOKEN_CONTAINS );
++                break;
++            case TOKEN_NOT_CONTAINS:
++            case TOKEN_NOT_ANY_OF:
++                op->result = has_values( op, op + 1, token == TOKEN_NOT_CONTAINS );
++                if (op->result != UNKNOWN) op->result = !op->result;
++                break;
++            case TOKEN_AND:
++            case TOKEN_OR:
++                left = get_result( op );
++                right = get_result( op + 1 );
++                if (left == (token == TOKEN_OR) || right == (token == TOKEN_OR)) op->result = token == TOKEN_OR;
++                else if (left == UNKNOWN || right == UNKNOWN) op->result = UNKNOWN;
++                else op->result = token == TOKEN_AND;
++                break;
++            default:
++                goto done;
++            }
++        }
++        op->kind = RESULT;
++    }
++    if (count == 1) ret = get_result( stack );
++done:
++    free( stack );
++    return ret;
++}
+diff --git a/dlls/authz/tests/Makefile.in b/dlls/authz/tests/Makefile.in
+new file mode 100644
+index 00000000..11728eae
+--- /dev/null
++++ b/dlls/authz/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = authz.dll
++IMPORTS   = authz advapi32
++
++SOURCES = \
++	authz.c
+diff --git a/dlls/authz/tests/authz.c b/dlls/authz/tests/authz.c
+new file mode 100644
+index 00000000..6156efd0
+--- /dev/null
++++ b/dlls/authz/tests/authz.c
+@@ -0,0 +1,783 @@
++/*
++ * Tests for authz
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <windows.h>
++#include <ntsecapi.h>
++#include <sddl.h>
++#include <authz.h>
++
++#include "wine/test.h"
++
++static const LUID null_luid;
++
++static PSID get_sid( const char *str )
++{
++    PSID sid;
++    BOOL ret = ConvertStringSidToSidA( str, &sid );
++    ok( ret, "%s: got error %lu\n", str, GetLastError() );
++    return sid;
++}
++
++static PSECURITY_DESCRIPTOR get_descriptor( const char *str )
++{
++    PSECURITY_DESCRIPTOR sd;
++    BOOL ret = ConvertStringSecurityDescriptorToSecurityDescriptorA( str, SDDL_REVISION_1, &sd, NULL );
++    ok( ret, "%s: got error %lu\n", str, GetLastError() );
++    return sd;
++}
++
++static void *get_info( AUTHZ_CLIENT_CONTEXT_HANDLE context, AUTHZ_CONTEXT_INFORMATION_CLASS class, DWORD *ret_size )
++{
++    DWORD size = 0;
++    void *ret;
++    BOOL res;
++
++    SetLastError( 0xdeadbeef );
++    res = AuthzGetInformationFromContext( context, class, 0, &size, NULL );
++    ok( !res && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "%u: got %d, error %lu\n", class, res, GetLastError() );
++    ret = calloc( 1, size );
++    res = AuthzGetInformationFromContext( context, class, size, &size, ret );
++    ok( res, "%u: got error %lu\n", class, GetLastError() );
++    if (ret_size) *ret_size = size;
++    return ret;
++}
++
++static BOOL has_group( AUTHZ_CLIENT_CONTEXT_HANDLE context, AUTHZ_CONTEXT_INFORMATION_CLASS class, PSID sid )
++{
++    TOKEN_GROUPS *groups = get_info( context, class, NULL );
++    BOOL ret = FALSE;
++    DWORD i;
++
++    for (i = 0; i < groups->GroupCount; i++) if (EqualSid( groups->Groups[i].Sid, sid )) ret = TRUE;
++    free( groups );
++    return ret;
++}
++
++#define check_access(a,b,c,d,e) check_access_(__LINE__,a,b,c,d,e)
++static void check_access_( int line, AUTHZ_CLIENT_CONTEXT_HANDLE context, const char *sddl, DWORD access, DWORD granted, DWORD error )
++{
++    AUTHZ_ACCESS_REQUEST request = { access };
++    DWORD mask = 0xdeadbeef, err = 0xdeadbeef, audit = 0xdeadbeef;
++    AUTHZ_ACCESS_REPLY reply = { 1, &mask, &audit, &err };
++    PSECURITY_DESCRIPTOR sd = get_descriptor( sddl );
++    AUTHZ_ACCESS_CHECK_RESULTS_HANDLE results;
++    BOOL ret;
++
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, &results );
++    ok_(__FILE__, line)( ret, "got error %lu\n", GetLastError() );
++    ok_(__FILE__, line)( mask == granted, "got mask %#lx\n", mask );
++    ok_(__FILE__, line)( err == error, "got result %lu\n", err );
++    ok_(__FILE__, line)( !audit, "got audit %#lx\n", audit );
++    LocalFree( sd );
++
++    mask = err = 0xdeadbeef;
++    ret = AuthzCachedAccessCheck( 0, results, &request, NULL, &reply );
++    ok_(__FILE__, line)( ret && mask == granted && err == error, "got %d, mask %#lx, result %lu\n", ret, mask, err );
++    ret = AuthzFreeHandle( results );
++    ok_(__FILE__, line)( ret, "got error %lu\n", GetLastError() );
++}
++
++static int callback_calls;
++
++static BOOL CALLBACK access_callback( AUTHZ_CLIENT_CONTEXT_HANDLE context, ACE_HEADER *ace, void *args, BOOL *applicable )
++{
++    ACCESS_ALLOWED_CALLBACK_ACE *allowed = (ACCESS_ALLOWED_CALLBACK_ACE *)ace;
++    const BYTE *data = (const BYTE *)&allowed->SidStart + GetLengthSid( (PSID)&allowed->SidStart );
++
++    callback_calls++;
++    ok( context != NULL, "no context\n" );
++    if (!args)
++    {
++        SetLastError( 0xbeef );
++        return FALSE;
++    }
++    *applicable = data[0] == *(BYTE *)args;
++    return TRUE;
++}
++
++static BOOL CALLBACK groups_callback( AUTHZ_CLIENT_CONTEXT_HANDLE context, void *args, SID_AND_ATTRIBUTES **sids, DWORD *count,
++                                      SID_AND_ATTRIBUTES **restricted, DWORD *restricted_count )
++{
++    if (!args) return TRUE;
++    *sids = calloc( 1, sizeof(**sids) );
++    (*sids)->Sid = args;
++    (*sids)->Attributes = SE_GROUP_ENABLED;
++    *count = 1;
++    return TRUE;
++}
++
++static int freed;
++
++static void CALLBACK free_groups_callback( SID_AND_ATTRIBUTES *sids )
++{
++    freed++;
++    free( sids );
++}
++
++/* a descriptor with one entry of a callback type */
++static PSECURITY_DESCRIPTOR make_callback_descriptor( BYTE type, DWORD mask, PSID sid, const void *data, DWORD size )
++{
++    DWORD sid_len = GetLengthSid( sid ), ace_size = offsetof( ACCESS_ALLOWED_CALLBACK_ACE, SidStart ) + sid_len + ((size + 3) & ~3);
++    SECURITY_DESCRIPTOR *sd = calloc( 1, sizeof(*sd) + sizeof(ACL) + ace_size );
++    ACL *acl = (ACL *)(sd + 1);
++    ACCESS_ALLOWED_CALLBACK_ACE *ace = (ACCESS_ALLOWED_CALLBACK_ACE *)(acl + 1);
++    BOOL ret;
++
++    InitializeSecurityDescriptor( sd, SECURITY_DESCRIPTOR_REVISION );
++    ret = InitializeAcl( acl, sizeof(ACL) + ace_size, ACL_REVISION );
++    ok( ret, "got error %lu\n", GetLastError() );
++    acl->AceCount = 1;
++    ace->Header.AceType = type;
++    ace->Header.AceSize = ace_size;
++    ace->Mask = mask;
++    CopySid( sid_len, (PSID)&ace->SidStart, sid );
++    memcpy( (BYTE *)&ace->SidStart + sid_len, data, size );
++    SetSecurityDescriptorDacl( sd, TRUE, acl, FALSE );
++    SetSecurityDescriptorOwner( sd, get_sid( "S-1-5-32-549" ), FALSE );
++    SetSecurityDescriptorGroup( sd, get_sid( "S-1-5-32-549" ), FALSE );
++    return sd;
++}
++
++static void test_context(void)
++{
++    static const char admins[] = "S-1-5-32-544", other[] = "S-1-5-21-1-2-3-1234", self[] = "S-1-5-21-1-2-3-1000";
++    AUTHZ_CLIENT_CONTEXT_HANDLE context, context2, context3;
++    TOKEN_GROUPS *groups, *groups2;
++    AUTHZ_RESOURCE_MANAGER_HANDLE manager, no_audit;
++    AUTHZ_INIT_INFO init = { AUTHZ_INIT_INFO_VERSION_V1, L"test", access_callback, groups_callback, free_groups_callback };
++    AUTHZ_SID_OPERATION ops[2];
++    SID_AND_ATTRIBUTES sids[2];
++    PSID world = get_sid( "S-1-1-0" ), other_sid = get_sid( other ), self_sid = get_sid( self );
++    LARGE_INTEGER expiration, *info_expiration;
++    LUID id = { 0x1234, 0x5678 }, *info_id;
++    TOKEN_USER *user;
++    HANDLE token;
++    DWORD size;
++    BOOL ret;
++
++    manager = (void *)0xdeadbeef;
++    SetLastError( 0xdeadbeef );
++    ret = AuthzInitializeResourceManager( 0, NULL, NULL, NULL, NULL, &manager );
++    ok( ret || GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "got error %lu\n", GetLastError() );
++    if (ret) AuthzFreeResourceManager( manager );
++    ret = AuthzInitializeResourceManager( AUTHZ_RM_FLAG_NO_AUDIT, NULL, NULL, NULL, L"test", &no_audit );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzInitializeResourceManager( AUTHZ_RM_FLAG_NO_AUDIT, NULL, NULL, NULL, L"test", NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++    ret = AuthzInitializeResourceManagerEx( AUTHZ_RM_FLAG_NO_AUDIT, &init, &manager );
++    ok( ret, "got error %lu\n", GetLastError() );
++
++    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzInitializeContextFromToken( 0, token, manager, NULL, id, NULL, &context );
++    ok( ret, "got error %lu\n", GetLastError() );
++
++    GetTokenInformation( token, TokenGroups, NULL, 0, &size );
++    groups2 = malloc( size );
++    GetTokenInformation( token, TokenGroups, groups2, size, &size );
++    groups = get_info( context, AuthzContextInfoGroupsSids, NULL );
++    ok( groups->GroupCount == groups2->GroupCount, "got %lu, expected %lu\n", groups->GroupCount, groups2->GroupCount );
++    free( groups );
++    free( groups2 );
++    info_id = get_info( context, AuthzContextInfoIdentifier, &size );
++    ok( size == sizeof(id) && !memcmp( info_id, &id, sizeof(id) ), "got %lx:%lx\n", info_id->HighPart, info_id->LowPart );
++    free( info_id );
++    free( get_info( context, AuthzContextInfoPrivileges, NULL ));
++    free( get_info( context, AuthzContextInfoSecurityAttributes, NULL ));
++    ret = AuthzGetInformationFromContext( context, AuthzContextInfoAll, 0, &size, NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++
++    /* a copy, with a group from the callback */
++    expiration.QuadPart = 0x123456789;
++    ret = AuthzInitializeContextFromAuthzContext( 0, context, &expiration, null_luid, other_sid, &context2 );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( freed == 1, "got %d\n", freed );
++    ok( has_group( context2, AuthzContextInfoGroupsSids, other_sid ), "group is missing\n" );
++    ok( !has_group( context, AuthzContextInfoGroupsSids, other_sid ), "group is there\n" );
++    info_expiration = get_info( context2, AuthzContextInfoExpirationTime, NULL );
++    ok( info_expiration->QuadPart == expiration.QuadPart, "got %s\n", wine_dbgstr_longlong( info_expiration->QuadPart ));
++    free( info_expiration );
++    ret = AuthzFreeContext( context2 );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzFreeContext( context );
++    ok( ret, "got error %lu\n", GetLastError() );
++
++    /* a user that doesn't exist */
++    ret = AuthzInitializeContextFromSid( 0, self_sid, no_audit, NULL, id, NULL, &context );
++    ok( !ret, "got a context\n" );
++    ret = AuthzInitializeContextFromSid( AUTHZ_SKIP_TOKEN_GROUPS, self_sid, no_audit, NULL, id, NULL, &context );
++    ok( ret, "got error %lu\n", GetLastError() );
++    user = get_info( context, AuthzContextInfoUserSid, NULL );
++    ok( EqualSid( user->User.Sid, self_sid ) && !user->User.Attributes, "got attributes %#lx\n", user->User.Attributes );
++    free( user );
++    groups = get_info( context, AuthzContextInfoGroupsSids, NULL );
++    ok( !groups->GroupCount, "got %lu\n", groups->GroupCount );
++    free( groups );
++
++    check_access( context, "O:BAG:BAD:(A;;0x7;;;S-1-5-21-1-2-3-1000)", 3, 3, 0 );
++    check_access( context, "O:BAG:BAD:(A;;0x7;;;S-1-5-21-1-2-3-1000)", 8, 0, ERROR_ACCESS_DENIED );
++    check_access( context, "O:BAG:BAD:(A;;0x7;;;S-1-5-21-1-2-3-1000)", MAXIMUM_ALLOWED, 7, 0 );
++    check_access( context, "O:BAG:BAD:(A;;0x7;;;S-1-5-21-1-2-3-1000)", MAXIMUM_ALLOWED | 8, 0, ERROR_ACCESS_DENIED );
++    check_access( context, "O:BAG:BAD:(D;;0x2;;;S-1-5-21-1-2-3-1000)(A;;0x7;;;S-1-5-21-1-2-3-1000)", MAXIMUM_ALLOWED, 5, 0 );
++    check_access( context, "O:BAG:BAD:(A;;0x7;;;S-1-5-21-1-2-3-1000)", 0, 0, ERROR_ACCESS_DENIED );
++    check_access( context, "O:BAG:BAD:(A;;0x7;;;WD)", 1, 0, ERROR_ACCESS_DENIED );
++    check_access( context, "O:BAG:BAD:(A;;0x7;;;S-1-5-21-1-2-3-1000)", ACCESS_SYSTEM_SECURITY, 0, ERROR_PRIVILEGE_NOT_HELD );
++    check_access( context, "O:S-1-5-21-1-2-3-1000G:BAD:", MAXIMUM_ALLOWED, READ_CONTROL | WRITE_DAC, 0 );
++    check_access( context, "O:S-1-5-21-1-2-3-1000G:BAD:(A;;0x1;;;S-1-3-4)", MAXIMUM_ALLOWED, 1, 0 );
++    check_access( context, "O:BAG:BAD:NO_ACCESS_CONTROL", 0x13, 0x13, 0 );
++
++    /* groups */
++    sids[0].Sid = world;
++    sids[0].Attributes = SE_GROUP_ENABLED;
++    sids[1].Sid = other_sid;
++    sids[1].Attributes = SE_GROUP_USE_FOR_DENY_ONLY;
++    ret = AuthzAddSidsToContext( context, sids, 2, NULL, 0, &context2 );
++    ok( ret, "got error %lu\n", GetLastError() );
++    check_access( context2, "O:BAG:BAD:(A;;0x7;;;WD)", 1, 1, 0 );
++    check_access( context2, "O:BAG:BAD:(A;;0x7;;;S-1-5-21-1-2-3-1234)", 1, 0, ERROR_ACCESS_DENIED );
++    check_access( context2, "O:BAG:BAD:(D;;0x1;;;S-1-5-21-1-2-3-1234)(A;;0x7;;;WD)", MAXIMUM_ALLOWED, 6, 0 );
++
++    /* restricted */
++    ret = AuthzAddSidsToContext( context2, NULL, 0, sids, 1, &context3 );
++    ok( ret, "got error %lu\n", GetLastError() );
++    check_access( context3, "O:BAG:BAD:(A;;0x7;;;WD)", 1, 1, 0 );
++    check_access( context3, "O:BAG:BAD:(A;;0x7;;;S-1-5-21-1-2-3-1000)(A;;0x1;;;WD)", MAXIMUM_ALLOWED, 1, 0 );
++    ok( has_group( context3, AuthzContextInfoRestrictedSids, world ), "group is missing\n" );
++    AuthzFreeContext( context3 );
++
++    /* application containers */
++    ret = AuthzSetAppContainerInformation( context2, other_sid, 0, NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++    ret = AuthzSetAppContainerInformation( context2, get_sid( "S-1-15-2-1-2-3-4-5-6-7" ), 0, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzSetAppContainerInformation( context2, get_sid( "S-1-15-2-1-2-3-4-5-6-7" ), 0, NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++    check_access( context2, "O:BAG:BAD:(A;;0x7;;;WD)", 1, 0, ERROR_ACCESS_DENIED );
++    check_access( context2, "O:BAG:BAD:(A;;0x7;;;WD)(A;;0x1;;;S-1-15-2-1)", MAXIMUM_ALLOWED, 1, 0 );
++    check_access( context2, "O:BAG:BAD:(A;;0x7;;;WD)(A;;0x3;;;S-1-15-2-1-2-3-4-5-6-7)", MAXIMUM_ALLOWED, 3, 0 );
++    AuthzFreeContext( context2 );
++
++    /* modifications */
++    groups = calloc( 1, offsetof( TOKEN_GROUPS, Groups[2] ));
++    groups->GroupCount = 2;
++    memcpy( groups->Groups, sids, sizeof(sids) );
++    ops[0] = AUTHZ_SID_OPERATION_ADD;
++    ops[1] = AUTHZ_SID_OPERATION_DELETE;
++    ret = AuthzModifySids( context, AuthzContextInfoGroupsSids, ops, groups );
++    ok( !ret, "deleted a group that isn't there\n" );
++    ok( !has_group( context, AuthzContextInfoGroupsSids, world ), "group is there\n" );
++    ops[1] = AUTHZ_SID_OPERATION_NONE;
++    ret = AuthzModifySids( context, AuthzContextInfoGroupsSids, ops, groups );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( has_group( context, AuthzContextInfoGroupsSids, world ), "group is missing\n" );
++    ret = AuthzModifySids( context, AuthzContextInfoGroupsSids, ops, groups );
++    ok( !ret, "added a group twice\n" );
++    ops[0] = AUTHZ_SID_OPERATION_REPLACE_ALL;
++    ret = AuthzModifySids( context, AuthzContextInfoGroupsSids, ops, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !has_group( context, AuthzContextInfoGroupsSids, world ), "group is there\n" );
++    ret = AuthzModifySids( context, AuthzContextInfoPrivileges, ops, NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++    free( groups );
++
++    ret = AuthzInitializeContextFromSid( AUTHZ_SKIP_TOKEN_GROUPS, other_sid, manager, NULL, id, world, &context2 );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( has_group( context2, AuthzContextInfoGroupsSids, world ), "group is missing\n" );
++    ret = AuthzInitializeCompoundContext( context, context, &context3 );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++    ret = AuthzInitializeCompoundContext( context, context2, &context3 );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( has_group( context3, AuthzContextInfoDeviceSids, world ), "group is missing\n" );
++    ok( has_group( context3, AuthzContextInfoDeviceSids, other_sid ), "group is missing\n" );
++    ok( !has_group( context3, AuthzContextInfoGroupsSids, other_sid ), "group is there\n" );
++    AuthzFreeContext( context3 );
++    AuthzFreeContext( context2 );
++    AuthzFreeContext( context );
++
++    /* existing accounts */
++    ret = AuthzInitializeContextFromSid( AUTHZ_COMPUTE_PRIVILEGES, get_sid( "S-1-5-18" ), no_audit, NULL, id, NULL, &context );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( has_group( context, AuthzContextInfoGroupsSids, world ), "group is missing\n" );
++    ok( has_group( context, AuthzContextInfoGroupsSids, get_sid( admins ) ), "group is missing\n" );
++    AuthzFreeContext( context );
++    GetTokenInformation( token, TokenUser, NULL, 0, &size );
++    user = malloc( size );
++    GetTokenInformation( token, TokenUser, user, size, &size );
++    ret = AuthzInitializeContextFromSid( 0, user->User.Sid, NULL, NULL, id, NULL, &context );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( has_group( context, AuthzContextInfoGroupsSids, world ), "group is missing\n" );
++    AuthzFreeContext( context );
++    free( user );
++    CloseHandle( token );
++
++    ret = AuthzFreeResourceManager( no_audit );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzFreeResourceManager( manager );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzFreeResourceManager( NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++}
++
++static void test_types(void)
++{
++    static GUID guid1 = {0x11111111}, guid2 = {0x22222222}, guid3 = {0x33333333};
++    static const char type_sddl[] = "O:BAG:BAD:(OA;;0x1;22222222-0000-0000-0000-000000000000;;WD)"
++        "(OA;;0x3;33333333-0000-0000-0000-000000000000;;WD)S:(AU;SA;0x1;;;WD)(OU;FA;0x2;22222222-0000-0000-0000-000000000000;;WD)";
++    OBJECT_TYPE_LIST types[] = { { 0, 0, &guid1 }, { 1, 0, &guid2 }, { 1, 0, &guid3 } };
++    DWORD masks[3], errors[3], audits[3];
++    AUTHZ_ACCESS_REPLY reply = { 3, masks, audits, errors };
++    AUTHZ_ACCESS_REQUEST request = { 1, NULL, types, 3 };
++    AUTHZ_RESOURCE_MANAGER_HANDLE manager;
++    AUTHZ_CLIENT_CONTEXT_HANDLE context;
++    PSECURITY_DESCRIPTOR sd, sds[2];
++    PSID world = get_sid( "S-1-1-0" );
++    BOOL ret, generate, absent, defaulted;
++    BYTE key;
++    ACL *sacl;
++
++    ret = AuthzInitializeResourceManager( AUTHZ_RM_FLAG_NO_AUDIT, access_callback, NULL, NULL, NULL, &manager );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzInitializeContextFromSid( AUTHZ_SKIP_TOKEN_GROUPS, world, manager, NULL, null_luid, NULL, &context );
++    ok( ret, "got error %lu\n", GetLastError() );
++
++    sd = get_descriptor( type_sddl );
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( errors[0] == ERROR_ACCESS_DENIED || !errors[0], "got %lu\n", errors[0] );
++
++    types[1].Level = types[2].Level = 1;
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !errors[0] && !errors[1] && !errors[2], "got %lu, %lu, %lu\n", errors[0], errors[1], errors[2] );
++    ok( masks[0] == 1 && masks[1] == 1 && masks[2] == 1, "got %#lx, %#lx, %#lx\n", masks[0], masks[1], masks[2] );
++    ok( audits[0] == AUTHZ_GENERATE_SUCCESS_AUDIT, "got %#lx\n", audits[0] );
++    request.DesiredAccess = 2;
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( errors[0] == ERROR_ACCESS_DENIED && errors[1] == ERROR_ACCESS_DENIED && !errors[2],
++        "got %lu, %lu, %lu\n", errors[0], errors[1], errors[2] );
++    ok( !masks[0] && !masks[1] && masks[2] == 2, "got %#lx, %#lx, %#lx\n", masks[0], masks[1], masks[2] );
++    ok( !audits[0] && audits[1] == AUTHZ_GENERATE_FAILURE_AUDIT && !audits[2], "got %#lx, %#lx, %#lx\n", audits[0], audits[1], audits[2] );
++    reply.ResultListLength = 2;
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++
++    ret = GetSecurityDescriptorSacl( sd, &absent, &sacl, &defaulted );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzEvaluateSacl( context, &request, sacl, 1, TRUE, &generate );
++    ok( ret && generate, "got %d, %d, error %lu\n", ret, generate, GetLastError() );
++    ret = AuthzEvaluateSacl( context, &request, sacl, 8, TRUE, &generate );
++    ok( ret && !generate, "got %d, %d, error %lu\n", ret, generate, GetLastError() );
++    LocalFree( sd );
++
++    /* more than one descriptor */
++    request.ObjectTypeList = NULL;
++    request.ObjectTypeListLength = 0;
++    reply.ResultListLength = 1;
++    request.DesiredAccess = 3;
++    sd = get_descriptor( "O:BAG:BAD:(A;;0x1;;;WD)" );
++    sds[0] = get_descriptor( "O:BAG:BAD:(A;;0x2;;;WD)" );
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, NULL );
++    ok( ret && errors[0] == ERROR_ACCESS_DENIED, "got %d, %lu\n", ret, errors[0] );
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, sds, 1, &reply, NULL );
++    ok( ret && !errors[0] && masks[0] == 3, "got %d, %lu, %#lx\n", ret, errors[0], masks[0] );
++    LocalFree( sd );
++    LocalFree( sds[0] );
++
++    /* callbacks */
++    sd = make_callback_descriptor( ACCESS_ALLOWED_CALLBACK_ACE_TYPE, 3, world, "x", 1 );
++    key = 'x';
++    request.OptionalArguments = &key;
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, NULL );
++    ok( ret && !errors[0] && masks[0] == 3, "got %d, %lu, %#lx\n", ret, errors[0], masks[0] );
++    ok( callback_calls == 1, "got %d calls\n", callback_calls );
++    key = 'y';
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, NULL );
++    ok( ret && errors[0] == ERROR_ACCESS_DENIED, "got %d, %lu, %#lx\n", ret, errors[0], masks[0] );
++    request.OptionalArguments = NULL;
++    SetLastError( 0 );
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, NULL );
++    ok( !ret && GetLastError() == 0xbeef, "got %d, error %lu\n", ret, GetLastError() );
++    free( sd );
++
++    AuthzFreeContext( context );
++    AuthzFreeResourceManager( manager );
++}
++
++struct expression
++{
++    BYTE  data[256];
++    DWORD size;
++};
++
++static void put( struct expression *expr, const void *data, DWORD size )
++{
++    memcpy( expr->data + expr->size, data, size );
++    expr->size += size;
++}
++
++static void put_token( struct expression *expr, BYTE token )
++{
++    if (!expr->size) put( expr, "artx", 4 );
++    put( expr, &token, 1 );
++}
++
++static void put_data( struct expression *expr, BYTE token, const void *data, DWORD size )
++{
++    put_token( expr, token );
++    put( expr, &size, sizeof(size) );
++    put( expr, data, size );
++}
++
++static void put_name( struct expression *expr, BYTE token, const WCHAR *name )
++{
++    put_data( expr, token, name, wcslen( name ) * sizeof(WCHAR) );
++}
++
++static void put_int( struct expression *expr, LONG64 value )
++{
++    put_token( expr, 0x04 );
++    put( expr, &value, sizeof(value) );
++    put( expr, value < 0 ? "\2\2" : "\3\2", 2 );
++}
++
++#define check_expression(a,b,c,d) check_expression_(__LINE__,a,b,c,d)
++static void check_expression_( int line, AUTHZ_CLIENT_CONTEXT_HANDLE context, struct expression *expr, BOOL allowed, BOOL denied )
++{
++    DWORD mask, error;
++    AUTHZ_ACCESS_REPLY reply = { 1, &mask, NULL, &error };
++    AUTHZ_ACCESS_REQUEST request = { 1 };
++    PSECURITY_DESCRIPTOR sd, sds[1];
++    PSID world = get_sid( "S-1-1-0" );
++    BOOL ret;
++
++    sd = make_callback_descriptor( ACCESS_ALLOWED_CALLBACK_ACE_TYPE, 1, world, expr->data, expr->size );
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, NULL, 0, &reply, NULL );
++    ok_(__FILE__, line)( ret, "got error %lu\n", GetLastError() );
++    ok_(__FILE__, line)( error == (allowed ? 0 : ERROR_ACCESS_DENIED), "got %lu\n", error );
++    free( sd );
++
++    sds[0] = get_descriptor( "O:BAG:BAD:(A;;0x1;;;WD)" );
++    sd = make_callback_descriptor( ACCESS_DENIED_CALLBACK_ACE_TYPE, 1, world, expr->data, expr->size );
++    ret = AuthzAccessCheck( 0, context, &request, NULL, sd, sds, 1, &reply, NULL );
++    ok_(__FILE__, line)( ret, "got error %lu\n", GetLastError() );
++    ok_(__FILE__, line)( error == (denied ? ERROR_ACCESS_DENIED : 0), "got %lu\n", error );
++    free( sd );
++    LocalFree( sds[0] );
++    expr->size = 0;
++}
++
++static void test_claims(void)
++{
++    WCHAR *names[] = { (WCHAR *)L"Sales", (WCHAR *)L"HR" };
++    LONG64 numbers[] = { -5 };
++    AUTHZ_SECURITY_ATTRIBUTE_V1 attrs[2] =
++    {
++        { (WCHAR *)L"Department", AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING, 0, 0, 2 },
++        { (WCHAR *)L"Level", AUTHZ_SECURITY_ATTRIBUTE_TYPE_INT64, 0, 0, 1 },
++    };
++    AUTHZ_SECURITY_ATTRIBUTES_INFORMATION info = { 1, 0, 2, { attrs } }, *ret_info;
++    AUTHZ_SECURITY_ATTRIBUTE_OPERATION ops[2];
++    AUTHZ_RESOURCE_MANAGER_HANDLE manager;
++    AUTHZ_CLIENT_CONTEXT_HANDLE context;
++    PSID world = get_sid( "S-1-1-0" ), other = get_sid( "S-1-5-21-1-2-3-1234" );
++    struct expression expr = {{0}}, composite = {{0}};
++    BOOL ret;
++
++    attrs[0].Values.ppString = names;
++    attrs[1].Values.pInt64 = numbers;
++    ret = AuthzInitializeResourceManager( AUTHZ_RM_FLAG_NO_AUDIT, NULL, NULL, NULL, NULL, &manager );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzInitializeContextFromSid( AUTHZ_SKIP_TOKEN_GROUPS, world, manager, NULL, null_luid, NULL, &context );
++    ok( ret, "got error %lu\n", GetLastError() );
++
++    ops[0] = AUTHZ_SECURITY_ATTRIBUTE_OPERATION_ADD;
++    ops[1] = AUTHZ_SECURITY_ATTRIBUTE_OPERATION_REPLACE;
++    ret = AuthzModifyClaims( context, AuthzContextInfoUserClaims, ops, &info );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzModifyClaims( context, AuthzContextInfoUserClaims, ops, &info );
++    ok( !ret && GetLastError() == ERROR_ALREADY_EXISTS, "got %d, error %lu\n", ret, GetLastError() );
++    ret = AuthzModifyClaims( context, AuthzContextInfoGroupsSids, ops, &info );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++
++    ret_info = get_info( context, AuthzContextInfoUserClaims, NULL );
++    ok( ret_info->Version == 1 && ret_info->AttributeCount == 2, "got %u, %lu\n", ret_info->Version, ret_info->AttributeCount );
++    ok( !wcscmp( ret_info->Attribute.pAttributeV1[0].pName, L"Department" ), "got %s\n", wine_dbgstr_w( ret_info->Attribute.pAttributeV1[0].pName ));
++    ok( ret_info->Attribute.pAttributeV1[0].ValueCount == 2, "got %lu\n", ret_info->Attribute.pAttributeV1[0].ValueCount );
++    ok( !wcscmp( ret_info->Attribute.pAttributeV1[0].Values.ppString[1], L"HR" ), "got %s\n",
++        wine_dbgstr_w( ret_info->Attribute.pAttributeV1[0].Values.ppString[1] ));
++    ok( ret_info->Attribute.pAttributeV1[1].Values.pInt64[0] == -5, "got %s\n",
++        wine_dbgstr_longlong( ret_info->Attribute.pAttributeV1[1].Values.pInt64[0] ));
++    free( ret_info );
++
++    /* @User.Level < 3 */
++    put_name( &expr, 0xf9, L"level" );
++    put_int( &expr, 3 );
++    put_token( &expr, 0x82 );
++    check_expression( context, &expr, TRUE, TRUE );
++    put_name( &expr, 0xf9, L"Level" );
++    put_int( &expr, -5 );
++    put_token( &expr, 0x81 );
++    check_expression( context, &expr, FALSE, FALSE );
++    /* unknown: @User.Missing == 3 */
++    put_name( &expr, 0xf9, L"Missing" );
++    put_int( &expr, 3 );
++    put_token( &expr, 0x80 );
++    check_expression( context, &expr, FALSE, TRUE );
++    /* Exists @User.Missing, Not_Exists */
++    put_name( &expr, 0xf9, L"Missing" );
++    put_token( &expr, 0x87 );
++    check_expression( context, &expr, FALSE, FALSE );
++    put_name( &expr, 0xf9, L"Missing" );
++    put_token( &expr, 0x8d );
++    check_expression( context, &expr, TRUE, TRUE );
++    /* @User.Department Any_of {"hr","IT"} && !(@User.Department Contains {"hr","IT"}) */
++    composite.size = 0;
++    put_name( &composite, 0x10, L"hr" );
++    put_name( &composite, 0x10, L"IT" );
++    put_name( &expr, 0xf9, L"Department" );
++    put_data( &expr, 0x50, composite.data + 4, composite.size - 4 );
++    put_token( &expr, 0x88 );
++    put_name( &expr, 0xf9, L"Department" );
++    put_data( &expr, 0x50, composite.data + 4, composite.size - 4 );
++    put_token( &expr, 0x86 );
++    put_token( &expr, 0xa2 );
++    put_token( &expr, 0xa0 );
++    check_expression( context, &expr, TRUE, TRUE );
++    /* Member_of {SID(WD)}, Member_of {WD, other}, Member_of_Any */
++    composite.size = 0;
++    put_data( &composite, 0x51, world, GetLengthSid( world ));
++    put_data( &expr, 0x50, composite.data + 4, composite.size - 4 );
++    put_token( &expr, 0x89 );
++    check_expression( context, &expr, TRUE, TRUE );
++    put_data( &composite, 0x51, other, GetLengthSid( other ));
++    put_data( &expr, 0x50, composite.data + 4, composite.size - 4 );
++    put_token( &expr, 0x89 );
++    check_expression( context, &expr, FALSE, FALSE );
++    put_data( &expr, 0x50, composite.data + 4, composite.size - 4 );
++    put_token( &expr, 0x8b );
++    check_expression( context, &expr, TRUE, TRUE );
++    put_data( &expr, 0x50, composite.data + 4, composite.size - 4 );
++    put_token( &expr, 0x92 );
++    check_expression( context, &expr, FALSE, FALSE );
++    /* incomplete */
++    put_token( &expr, 0xa0 );
++    check_expression( context, &expr, FALSE, TRUE );
++    put_token( &expr, 0x10 );
++    check_expression( context, &expr, FALSE, TRUE );
++
++    /* delete one value, then the claim */
++    attrs[0].ValueCount = 1;
++    ops[0] = ops[1] = AUTHZ_SECURITY_ATTRIBUTE_OPERATION_DELETE;
++    ret = AuthzModifyClaims( context, AuthzContextInfoUserClaims, ops, &info );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret_info = get_info( context, AuthzContextInfoUserClaims, NULL );
++    ok( ret_info->AttributeCount == 1, "got %lu\n", ret_info->AttributeCount );
++    ok( ret_info->Attribute.pAttributeV1[0].ValueCount == 1, "got %lu\n", ret_info->Attribute.pAttributeV1[0].ValueCount );
++    ok( !wcscmp( ret_info->Attribute.pAttributeV1[0].Values.ppString[0], L"HR" ), "got %s\n",
++        wine_dbgstr_w( ret_info->Attribute.pAttributeV1[0].Values.ppString[0] ));
++    free( ret_info );
++    ops[0] = AUTHZ_SECURITY_ATTRIBUTE_OPERATION_REPLACE_ALL;
++    ret = AuthzModifyClaims( context, AuthzContextInfoUserClaims, ops, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret_info = get_info( context, AuthzContextInfoUserClaims, NULL );
++    ok( !ret_info->AttributeCount, "got %lu\n", ret_info->AttributeCount );
++    free( ret_info );
++
++    /* attributes of the token: Level >= 0 */
++    ops[0] = ops[1] = AUTHZ_SECURITY_ATTRIBUTE_OPERATION_ADD;
++    ret = AuthzModifySecurityAttributes( context, ops, &info );
++    ok( ret, "got error %lu\n", GetLastError() );
++    put_name( &expr, 0xf8, L"Level" );
++    put_int( &expr, 0 );
++    put_token( &expr, 0x85 );
++    check_expression( context, &expr, FALSE, FALSE );
++
++    AuthzFreeContext( context );
++    AuthzFreeResourceManager( manager );
++}
++
++static DWORD count_events( const WCHAR *source, WCHAR *text, DWORD size )
++{
++    DWORD read, needed, count = 0;
++    HANDLE log = OpenEventLogW( NULL, L"Security" );
++    BYTE buffer[0x10000];
++
++    ok( log != NULL, "got error %lu\n", GetLastError() );
++    while (ReadEventLogW( log, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0, buffer, sizeof(buffer), &read, &needed ))
++    {
++        EVENTLOGRECORD *record = (EVENTLOGRECORD *)buffer;
++
++        while ((BYTE *)record < buffer + read)
++        {
++            if (!wcscmp( (WCHAR *)(record + 1), source ))
++            {
++                WCHAR *str = (WCHAR *)((BYTE *)record + record->StringOffset);
++                WORD i;
++
++                count++;
++                text[0] = 0;
++                for (i = 0; i < record->NumStrings; i++, str += wcslen( str ) + 1)
++                {
++                    if (i) wcscat( text, L"|" );
++                    wcscat( text, str );
++                }
++            }
++            record = (EVENTLOGRECORD *)((BYTE *)record + record->Length);
++        }
++    }
++    CloseEventLog( log );
++    return count;
++}
++
++static void test_event_source(void)
++{
++    static const GUID application_generated = {0x0cce9222,0x69ae,0x11d9,{0xbe,0xd3,0x50,0x50,0x54,0x50,0x30,0x30}};
++    AUTHZ_SOURCE_SCHEMA_REGISTRATION reg = { 0, (WCHAR *)L"winetest_authz", (WCHAR *)L"msg.dll" }, *sources;
++    AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE source, source2;
++    AUDIT_POLICY_INFORMATION *policy, new_policy;
++    TOKEN_PRIVILEGES privileges = { 1 };
++    DWORD i, size, count;
++    WCHAR text[1024] = L"";
++    HANDLE token = 0;
++    BOOL ret, found;
++
++    ret = AuthzInstallSecurityEventSource( 0, &reg );
++    if (!ret && GetLastError() == ERROR_ACCESS_DENIED)
++    {
++        skip( "not enough rights\n" );
++        return;
++    }
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzInstallSecurityEventSource( 0, &reg );
++    ok( !ret && GetLastError() == ERROR_OBJECT_ALREADY_EXISTS, "got %d, error %lu\n", ret, GetLastError() );
++
++    size = 0;
++    ret = AuthzEnumerateSecurityEventSources( 0, NULL, &count, &size );
++    ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError() );
++    sources = malloc( size );
++    ret = AuthzEnumerateSecurityEventSources( 0, sources, &count, &size );
++    ok( ret, "got error %lu\n", GetLastError() );
++    for (i = found = 0; i < count; i++)
++    {
++        if (wcscmp( sources[i].szEventSourceName, L"winetest_authz" )) continue;
++        found = TRUE;
++        ok( !wcscmp( sources[i].szEventMessageFile, L"msg.dll" ), "got %s\n", wine_dbgstr_w( sources[i].szEventMessageFile ));
++        ok( !sources[i].szExecutableImagePath, "got %s\n", wine_dbgstr_w( sources[i].szExecutableImagePath ));
++    }
++    ok( found, "source not found\n" );
++    free( sources );
++
++    ret = AuthzRegisterSecurityEventSource( 0, L"winetest_authz", &source );
++    ok( ret || GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "got error %lu\n", GetLastError() );
++    if (ret) AuthzUnregisterSecurityEventSource( 0, &source );
++
++    /* only the system may do that */
++    if (LogonUserW( L"SYSTEM", L"NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &token ))
++    {
++        ret = AuditQuerySystemPolicy( &application_generated, 1, &policy );
++        ok( ret, "got error %lu\n", GetLastError() );
++        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
++        LookupPrivilegeValueW( NULL, L"SeSecurityPrivilege", &privileges.Privileges[0].Luid );
++        AdjustTokenPrivileges( token, FALSE, &privileges, 0, NULL, NULL );
++        ret = ImpersonateLoggedOnUser( token );
++        ok( ret, "got error %lu\n", GetLastError() );
++
++        ret = AuthzRegisterSecurityEventSource( 0, L"winetest_missing", &source );
++        ok( !ret && GetLastError() == ERROR_FILE_NOT_FOUND, "got %d, error %lu\n", ret, GetLastError() );
++        ret = AuthzRegisterSecurityEventSource( 0, L"winetest_authz", &source );
++        ok( ret, "got error %lu\n", GetLastError() );
++        ret = AuthzRegisterSecurityEventSource( 0, L"winetest_authz", &source2 );
++        ok( !ret, "registered twice\n" );
++
++        count = count_events( L"winetest_authz", text, sizeof(text) );
++        new_policy = *policy;
++        new_policy.AuditingInformation = POLICY_AUDIT_EVENT_SUCCESS;
++        ret = AuditSetSystemPolicy( &new_policy, 1 );
++        ok( ret, "got error %lu\n", GetLastError() );
++        ret = AuthzReportSecurityEvent( 0, source, 1, NULL, 1, APT_String, L"failure" );
++        ok( ret, "got error %lu\n", GetLastError() );
++        size = count_events( L"winetest_authz", text, sizeof(text) );
++        ok( size == count, "got %s\n", wine_dbgstr_w( text ));
++        ret = AuthzReportSecurityEvent( APF_AuditSuccess, source, 1, NULL, 6, APT_String, L"text", APT_Ulong | AP_FormatHex, 0x1234,
++                                        APT_Int64, (ULONG64)0x100000000, APT_Sid, get_sid( "S-1-1-0" ),
++                                        APT_Guid, &application_generated, APT_Pointer, (void *)0xabcd );
++        ok( ret, "got error %lu\n", GetLastError() );
++        size = count_events( L"winetest_authz", text, sizeof(text) );
++        ok( size == count + 1, "got %lu events, expected %lu\n", size, count + 1 );
++        ok( !wcscmp( text, L"text|0x1234|4294967296|S-1-1-0|{0cce9222-69ae-11d9-bed3-505054503030}|0xabcd" ),
++            "got %s\n", wine_dbgstr_w( text ));
++
++        ret = AuditSetSystemPolicy( policy, 1 );
++        ok( ret, "got error %lu\n", GetLastError() );
++        AuditFree( policy );
++        ret = AuthzUnregisterSecurityEventSource( 0, &source );
++        ok( ret, "got error %lu\n", GetLastError() );
++        RevertToSelf();
++        CloseHandle( token );
++    }
++    else skip( "can't become the system\n" );
++
++    ret = AuthzUninstallSecurityEventSource( 0, L"winetest_authz" );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzUninstallSecurityEventSource( 0, L"winetest_authz" );
++    ok( !ret && GetLastError() == ERROR_FILE_NOT_FOUND, "got %d, error %lu\n", ret, GetLastError() );
++}
++
++static DWORD WINAPI policy_callback( void *arg )
++{
++    return 0;
++}
++
++static void test_misc(void)
++{
++    AUTHZ_CAP_CHANGE_SUBSCRIPTION_HANDLE subscription;
++    AUTHZ_AUDIT_EVENT_HANDLE event;
++    BOOL ret;
++
++    ret = AuthzInitializeObjectAccessAuditEvent( 0, NULL, (WCHAR *)L"op", (WCHAR *)L"type", (WCHAR *)L"name", (WCHAR *)L"info", &event, 0 );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzFreeAuditEvent( event );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzInitializeObjectAccessAuditEvent2( AUTHZ_NO_ALLOC_STRINGS, NULL, (WCHAR *)L"op", (WCHAR *)L"type", (WCHAR *)L"name",
++                                                  (WCHAR *)L"info", (WCHAR *)L"info2", &event, 0 );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzFreeAuditEvent( event );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzFreeAuditEvent( NULL );
++    ok( !ret, "freed nothing\n" );
++
++    ret = AuthzRegisterCapChangeNotification( &subscription, policy_callback, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzUnregisterCapChangeNotification( subscription );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = AuthzFreeCentralAccessPolicyCache();
++    ok( ret, "got error %lu\n", GetLastError() );
++}
++
++START_TEST(authz)
++{
++    test_context();
++    test_types();
++    test_claims();
++    test_event_source();
++    test_misc();
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 2333d929..230376f7 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -10,6 +10,7 @@ SOURCES = \
+ 	activscp.idl \
+ 	adserr.h \
+ 	adshlp.h \
++	adtgen.h \
+ 	advpub.h \
+ 	af_irda.h \
+ 	afunix.h \
+diff --git a/include/adtgen.h b/include/adtgen.h
+new file mode 100644
+index 00000000..dc347b9f
+--- /dev/null
++++ b/include/adtgen.h
+@@ -0,0 +1,118 @@
++/*
++ * Parameters of security audits
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef _ADTGEN_H
++#define _ADTGEN_H
++
++#define AUDIT_TYPE_LEGACY 1
++#define AUDIT_TYPE_WMI    2
++
++typedef enum _AUDIT_PARAM_TYPE
++{
++    APT_None = 1,
++    APT_String,
++    APT_Ulong,
++    APT_Pointer,
++    APT_Sid,
++    APT_LogonId,
++    APT_ObjectTypeList,
++    APT_Luid,
++    APT_Guid,
++    APT_Time,
++    APT_Int64,
++    APT_IpAddress,
++    APT_LogonIdWithSid
++} AUDIT_PARAM_TYPE;
++
++#define AP_ParamTypeBits  8
++#define AP_ParamTypeMask  __MSABI_LONG(0x000000ff)
++
++#define AP_FormatHex      (__MSABI_LONG(0x1) << AP_ParamTypeBits)
++#define AP_AccessMask     (__MSABI_LONG(0x2) << AP_ParamTypeBits)
++#define AP_Filespec       (__MSABI_LONG(0x1) << AP_ParamTypeBits)
++#define AP_SidAsLogonId   (__MSABI_LONG(0x1) << AP_ParamTypeBits)
++#define AP_PrimaryLogonId (__MSABI_LONG(0x1) << AP_ParamTypeBits)
++#define AP_ClientLogonId  (__MSABI_LONG(0x2) << AP_ParamTypeBits)
++
++#define ApExtractType(flags)  ((AUDIT_PARAM_TYPE)((flags) & AP_ParamTypeMask))
++#define ApExtractFlags(flags) ((flags) & ~AP_ParamTypeMask)
++
++#define _AUTHZ_SS_MAXSIZE 128
++
++#define APF_AuditFailure 0x00000000
++#define APF_AuditSuccess 0x00000001
++#define APF_ValidFlags   (APF_AuditSuccess)
++
++#define AUTHZ_ALLOW_MULTIPLE_SOURCE_INSTANCES 0x1
++#define AUTHZ_MIGRATED_LEGACY_PUBLISHER       0x2
++#define AUTHZ_AUDIT_INSTANCE_INFORMATION      0x2
++
++typedef struct _AUDIT_OBJECT_TYPE
++{
++    GUID        ObjectType;
++    USHORT      Flags;
++    USHORT      Level;
++    ACCESS_MASK AccessMask;
++} AUDIT_OBJECT_TYPE, *PAUDIT_OBJECT_TYPE;
++
++typedef struct _AUDIT_OBJECT_TYPES
++{
++    USHORT             Count;
++    USHORT             Flags;
++    AUDIT_OBJECT_TYPE *pObjectTypes;
++} AUDIT_OBJECT_TYPES, *PAUDIT_OBJECT_TYPES;
++
++typedef struct _AUDIT_IP_ADDRESS
++{
++    BYTE pIpAddress[_AUTHZ_SS_MAXSIZE];
++} AUDIT_IP_ADDRESS, *PAUDIT_IP_ADDRESS;
++
++typedef struct _AUDIT_PARAM
++{
++    AUDIT_PARAM_TYPE Type;
++    ULONG            Length;
++    DWORD            Flags;
++    union
++    {
++        ULONG_PTR           Data0;
++        PWSTR               String;
++        ULONG_PTR           u;
++        SID                *psid;
++        GUID               *pguid;
++        ULONG               LogonId_LowPart;
++        AUDIT_OBJECT_TYPES *pObjectTypes;
++        AUDIT_IP_ADDRESS   *pIpAddress;
++    } DUMMYUNIONNAME1;
++    union
++    {
++        ULONG_PTR           Data1;
++        LONG                LogonId_HighPart;
++    } DUMMYUNIONNAME2;
++} AUDIT_PARAM, *PAUDIT_PARAM;
++
++typedef struct _AUDIT_PARAMS
++{
++    ULONG        Length;
++    DWORD        Flags;
++    USHORT       Count;
++    AUDIT_PARAM *Parameters;
++} AUDIT_PARAMS, *PAUDIT_PARAMS;
++
++typedef PVOID AUDIT_HANDLE, *PAUDIT_HANDLE;
++
++#endif /* _ADTGEN_H */
+diff --git a/include/authz.h b/include/authz.h
+index d93372ac..346f880a 100644
+--- a/include/authz.h
++++ b/include/authz.h
+@@ -19,17 +19,32 @@
+ #ifndef __AUTHZ_H__
+ #define __AUTHZ_H__
+ 
++#include <windows.h>
++#include <adtgen.h>
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
++#define AUTHZ_SKIP_TOKEN_GROUPS  0x2
++#define AUTHZ_REQUIRE_S4U_LOGON  0x4
++#define AUTHZ_COMPUTE_PRIVILEGES 0x8
++
+ DECLARE_HANDLE(AUTHZ_ACCESS_CHECK_RESULTS_HANDLE);
+ DECLARE_HANDLE(AUTHZ_CLIENT_CONTEXT_HANDLE);
+ DECLARE_HANDLE(AUTHZ_RESOURCE_MANAGER_HANDLE);
+ DECLARE_HANDLE(AUTHZ_AUDIT_EVENT_HANDLE);
++DECLARE_HANDLE(AUTHZ_AUDIT_EVENT_TYPE_HANDLE);
++DECLARE_HANDLE(AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE);
++DECLARE_HANDLE(AUTHZ_CAP_CHANGE_SUBSCRIPTION_HANDLE);
+ 
+ typedef AUTHZ_ACCESS_CHECK_RESULTS_HANDLE *PAUTHZ_ACCESS_CHECK_RESULTS_HANDLE;
+ typedef AUTHZ_CLIENT_CONTEXT_HANDLE *PAUTHZ_CLIENT_CONTEXT_HANDLE;
++typedef AUTHZ_RESOURCE_MANAGER_HANDLE *PAUTHZ_RESOURCE_MANAGER_HANDLE;
++typedef AUTHZ_AUDIT_EVENT_HANDLE *PAUTHZ_AUDIT_EVENT_HANDLE;
++typedef AUTHZ_AUDIT_EVENT_TYPE_HANDLE *PAUTHZ_AUDIT_EVENT_TYPE_HANDLE;
++typedef AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE *PAUTHZ_SECURITY_EVENT_PROVIDER_HANDLE;
++typedef AUTHZ_CAP_CHANGE_SUBSCRIPTION_HANDLE *PAUTHZ_CAP_CHANGE_SUBSCRIPTION_HANDLE;
+ 
+ typedef BOOL (CALLBACK *PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS) (
+         AUTHZ_CLIENT_CONTEXT_HANDLE handle, void *args,
+@@ -44,6 +59,149 @@ typedef BOOL (CALLBACK *PFN_AUTHZ_DYNAMIC_ACCESS_CHECK) (
+ typedef VOID (CALLBACK *PFN_AUTHZ_FREE_DYNAMIC_GROUPS) (
+         PSID_AND_ATTRIBUTES sid_attr_array);
+ 
++typedef BOOL (CALLBACK *PFN_AUTHZ_GET_CENTRAL_ACCESS_POLICY) (
++        AUTHZ_CLIENT_CONTEXT_HANDLE handle, PSID id, void *args,
++        BOOL *applicable, void **policy);
++
++typedef VOID (CALLBACK *PFN_AUTHZ_FREE_CENTRAL_ACCESS_POLICY) (void *policy);
++
++#define AUTHZ_SECURITY_ATTRIBUTE_TYPE_INVALID      0x00
++#define AUTHZ_SECURITY_ATTRIBUTE_TYPE_INT64        0x01
++#define AUTHZ_SECURITY_ATTRIBUTE_TYPE_UINT64       0x02
++#define AUTHZ_SECURITY_ATTRIBUTE_TYPE_STRING       0x03
++#define AUTHZ_SECURITY_ATTRIBUTE_TYPE_FQBN         0x04
++#define AUTHZ_SECURITY_ATTRIBUTE_TYPE_SID          0x05
++#define AUTHZ_SECURITY_ATTRIBUTE_TYPE_BOOLEAN      0x06
++#define AUTHZ_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING 0x10
++
++typedef struct _AUTHZ_SECURITY_ATTRIBUTE_FQBN_VALUE
++{
++    ULONG64 Version;
++    PWSTR   pName;
++} AUTHZ_SECURITY_ATTRIBUTE_FQBN_VALUE, *PAUTHZ_SECURITY_ATTRIBUTE_FQBN_VALUE;
++
++typedef struct _AUTHZ_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE
++{
++    PVOID pValue;
++    ULONG ValueLength;
++} AUTHZ_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE, *PAUTHZ_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE;
++
++typedef enum
++{
++    AUTHZ_SECURITY_ATTRIBUTE_OPERATION_NONE,
++    AUTHZ_SECURITY_ATTRIBUTE_OPERATION_REPLACE_ALL,
++    AUTHZ_SECURITY_ATTRIBUTE_OPERATION_ADD,
++    AUTHZ_SECURITY_ATTRIBUTE_OPERATION_DELETE,
++    AUTHZ_SECURITY_ATTRIBUTE_OPERATION_REPLACE
++} AUTHZ_SECURITY_ATTRIBUTE_OPERATION, *PAUTHZ_SECURITY_ATTRIBUTE_OPERATION;
++
++typedef enum
++{
++    AUTHZ_SID_OPERATION_NONE,
++    AUTHZ_SID_OPERATION_REPLACE_ALL,
++    AUTHZ_SID_OPERATION_ADD,
++    AUTHZ_SID_OPERATION_DELETE,
++    AUTHZ_SID_OPERATION_REPLACE
++} AUTHZ_SID_OPERATION, *PAUTHZ_SID_OPERATION;
++
++#define AUTHZ_SECURITY_ATTRIBUTE_NON_INHERITABLE      0x1
++#define AUTHZ_SECURITY_ATTRIBUTE_VALUE_CASE_SENSITIVE 0x2
++#define AUTHZ_SECURITY_ATTRIBUTE_VALID_FLAGS \
++    (AUTHZ_SECURITY_ATTRIBUTE_NON_INHERITABLE | AUTHZ_SECURITY_ATTRIBUTE_VALUE_CASE_SENSITIVE)
++
++#define AUTHZ_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1 1
++#define AUTHZ_SECURITY_ATTRIBUTES_INFORMATION_VERSION AUTHZ_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1
++
++typedef struct _AUTHZ_SECURITY_ATTRIBUTE_V1
++{
++    PWSTR  pName;
++    USHORT ValueType;
++    USHORT Reserved;
++    ULONG  Flags;
++    ULONG  ValueCount;
++    union
++    {
++        PLONG64  pInt64;
++        PULONG64 pUint64;
++        PWSTR   *ppString;
++        PAUTHZ_SECURITY_ATTRIBUTE_FQBN_VALUE         pFqbn;
++        PAUTHZ_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE pOctetString;
++    } Values;
++} AUTHZ_SECURITY_ATTRIBUTE_V1, *PAUTHZ_SECURITY_ATTRIBUTE_V1;
++
++typedef struct _AUTHZ_SECURITY_ATTRIBUTES_INFORMATION
++{
++    USHORT Version;
++    USHORT Reserved;
++    ULONG  AttributeCount;
++    union
++    {
++        PAUTHZ_SECURITY_ATTRIBUTE_V1 pAttributeV1;
++    } Attribute;
++} AUTHZ_SECURITY_ATTRIBUTES_INFORMATION, *PAUTHZ_SECURITY_ATTRIBUTES_INFORMATION;
++
++typedef enum _AUTHZ_CONTEXT_INFORMATION_CLASS
++{
++    AuthzContextInfoUserSid = 1,
++    AuthzContextInfoGroupsSids,
++    AuthzContextInfoRestrictedSids,
++    AuthzContextInfoPrivileges,
++    AuthzContextInfoExpirationTime,
++    AuthzContextInfoServerContext,
++    AuthzContextInfoIdentifier,
++    AuthzContextInfoSource,
++    AuthzContextInfoAll,
++    AuthzContextInfoAuthenticationId,
++    AuthzContextInfoSecurityAttributes,
++    AuthzContextInfoDeviceSids,
++    AuthzContextInfoUserClaims,
++    AuthzContextInfoDeviceClaims,
++    AuthzContextInfoAppContainerSid,
++    AuthzContextInfoCapabilitySids
++} AUTHZ_CONTEXT_INFORMATION_CLASS;
++
++#define AUTHZ_ACCESS_CHECK_NO_DEEP_COPY_SD 0x1
++
++#define AUTHZ_RM_FLAG_NO_AUDIT                       0x1
++#define AUTHZ_RM_FLAG_INITIALIZE_UNDER_IMPERSONATION 0x2
++#define AUTHZ_RM_FLAG_NO_CENTRAL_ACCESS_POLICIES     0x4
++#define AUTHZ_VALID_RM_INIT_FLAGS \
++    (AUTHZ_RM_FLAG_NO_AUDIT | AUTHZ_RM_FLAG_INITIALIZE_UNDER_IMPERSONATION | AUTHZ_RM_FLAG_NO_CENTRAL_ACCESS_POLICIES)
++
++#define AUTHZ_RPC_INIT_INFO_CLIENT_VERSION_V1 1
++#define AUTHZ_INIT_INFO_VERSION_V1            1
++
++typedef struct _AUTHZ_RPC_INIT_INFO_CLIENT
++{
++    USHORT version;
++    PWSTR  ObjectUuid;
++    PWSTR  ProtSeq;
++    PWSTR  NetworkAddr;
++    PWSTR  Endpoint;
++    PWSTR  Options;
++    PWSTR  ServerSpn;
++} AUTHZ_RPC_INIT_INFO_CLIENT, *PAUTHZ_RPC_INIT_INFO_CLIENT;
++
++typedef struct _AUTHZ_INIT_INFO
++{
++    USHORT                               version;
++    PCWSTR                               szResourceManagerName;
++    PFN_AUTHZ_DYNAMIC_ACCESS_CHECK       pfnDynamicAccessCheck;
++    PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS     pfnComputeDynamicGroups;
++    PFN_AUTHZ_FREE_DYNAMIC_GROUPS        pfnFreeDynamicGroups;
++    PFN_AUTHZ_GET_CENTRAL_ACCESS_POLICY  pfnGetCentralAccessPolicy;
++    PFN_AUTHZ_FREE_CENTRAL_ACCESS_POLICY pfnFreeCentralAccessPolicy;
++} AUTHZ_INIT_INFO, *PAUTHZ_INIT_INFO;
++
++#define AUTHZ_NO_SUCCESS_AUDIT  0x1
++#define AUTHZ_NO_FAILURE_AUDIT  0x2
++#define AUTHZ_NO_ALLOC_STRINGS  0x4
++#define AUTHZ_WPD_CATEGORY_FLAG 0x10
++#define AUTHZ_VALID_OBJECT_ACCESS_AUDIT_FLAGS \
++    (AUTHZ_NO_SUCCESS_AUDIT | AUTHZ_NO_FAILURE_AUDIT | AUTHZ_NO_ALLOC_STRINGS | AUTHZ_WPD_CATEGORY_FLAG)
++
++#define AUTHZ_FLAG_ALLOW_MULTIPLE_SOURCE_INSTANCES 0x1
++
+ typedef struct _AUTHZ_REGISTRATION_OBJECT_TYPE_NAME_OFFSET
+ {
+     WCHAR *szObjectTypeName;
+@@ -113,6 +271,33 @@ BOOL WINAPI AuthzInitializeContextFromToken(DWORD flags, HANDLE token_handle,
+         AUTHZ_RESOURCE_MANAGER_HANDLE resource_manager, LARGE_INTEGER *expire_time,
+         LUID id, void *dynamic_group, AUTHZ_CLIENT_CONTEXT_HANDLE *client_context);
+ 
++BOOL WINAPI AuthzAddSidsToContext(AUTHZ_CLIENT_CONTEXT_HANDLE,PSID_AND_ATTRIBUTES,DWORD,PSID_AND_ATTRIBUTES,DWORD,PAUTHZ_CLIENT_CONTEXT_HANDLE);
++BOOL WINAPI AuthzCachedAccessCheck(DWORD,AUTHZ_ACCESS_CHECK_RESULTS_HANDLE,PAUTHZ_ACCESS_REQUEST,AUTHZ_AUDIT_EVENT_HANDLE,PAUTHZ_ACCESS_REPLY);
++BOOL WINAPI AuthzEnumerateSecurityEventSources(DWORD,PAUTHZ_SOURCE_SCHEMA_REGISTRATION,PDWORD,PDWORD);
++BOOL WINAPI AuthzEvaluateSacl(AUTHZ_CLIENT_CONTEXT_HANDLE,PAUTHZ_ACCESS_REQUEST,PACL,ACCESS_MASK,BOOL,PBOOL);
++BOOL WINAPI AuthzFreeAuditEvent(AUTHZ_AUDIT_EVENT_HANDLE);
++BOOL WINAPI AuthzFreeCentralAccessPolicyCache(void);
++BOOL WINAPI AuthzFreeHandle(AUTHZ_ACCESS_CHECK_RESULTS_HANDLE);
++BOOL WINAPI AuthzGetInformationFromContext(AUTHZ_CLIENT_CONTEXT_HANDLE,AUTHZ_CONTEXT_INFORMATION_CLASS,DWORD,PDWORD,PVOID);
++BOOL WINAPI AuthzInitializeCompoundContext(AUTHZ_CLIENT_CONTEXT_HANDLE,AUTHZ_CLIENT_CONTEXT_HANDLE,PAUTHZ_CLIENT_CONTEXT_HANDLE);
++BOOL WINAPI AuthzInitializeContextFromAuthzContext(DWORD,AUTHZ_CLIENT_CONTEXT_HANDLE,PLARGE_INTEGER,LUID,PVOID,PAUTHZ_CLIENT_CONTEXT_HANDLE);
++BOOL WINAPIV AuthzInitializeObjectAccessAuditEvent(DWORD,AUTHZ_AUDIT_EVENT_TYPE_HANDLE,PWSTR,PWSTR,PWSTR,PWSTR,PAUTHZ_AUDIT_EVENT_HANDLE,DWORD,...);
++BOOL WINAPIV AuthzInitializeObjectAccessAuditEvent2(DWORD,AUTHZ_AUDIT_EVENT_TYPE_HANDLE,PWSTR,PWSTR,PWSTR,PWSTR,PWSTR,PAUTHZ_AUDIT_EVENT_HANDLE,DWORD,...);
++BOOL WINAPI AuthzInitializeRemoteResourceManager(PAUTHZ_RPC_INIT_INFO_CLIENT,PAUTHZ_RESOURCE_MANAGER_HANDLE);
++BOOL WINAPI AuthzInitializeResourceManagerEx(DWORD,PAUTHZ_INIT_INFO,PAUTHZ_RESOURCE_MANAGER_HANDLE);
++BOOL WINAPI AuthzModifyClaims(AUTHZ_CLIENT_CONTEXT_HANDLE,AUTHZ_CONTEXT_INFORMATION_CLASS,PAUTHZ_SECURITY_ATTRIBUTE_OPERATION,PAUTHZ_SECURITY_ATTRIBUTES_INFORMATION);
++BOOL WINAPI AuthzModifySecurityAttributes(AUTHZ_CLIENT_CONTEXT_HANDLE,PAUTHZ_SECURITY_ATTRIBUTE_OPERATION,PAUTHZ_SECURITY_ATTRIBUTES_INFORMATION);
++BOOL WINAPI AuthzModifySids(AUTHZ_CLIENT_CONTEXT_HANDLE,AUTHZ_CONTEXT_INFORMATION_CLASS,PAUTHZ_SID_OPERATION,PTOKEN_GROUPS);
++BOOL WINAPI AuthzOpenObjectAudit(DWORD,AUTHZ_CLIENT_CONTEXT_HANDLE,PAUTHZ_ACCESS_REQUEST,AUTHZ_AUDIT_EVENT_HANDLE,PSECURITY_DESCRIPTOR,PSECURITY_DESCRIPTOR*,DWORD,PAUTHZ_ACCESS_REPLY);
++BOOL WINAPI AuthzRegisterCapChangeNotification(PAUTHZ_CAP_CHANGE_SUBSCRIPTION_HANDLE,LPTHREAD_START_ROUTINE,PVOID);
++BOOL WINAPI AuthzRegisterSecurityEventSource(DWORD,PCWSTR,PAUTHZ_SECURITY_EVENT_PROVIDER_HANDLE);
++BOOL WINAPIV AuthzReportSecurityEvent(DWORD,AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE,DWORD,PSID,DWORD,...);
++BOOL WINAPI AuthzReportSecurityEventFromParams(DWORD,AUTHZ_SECURITY_EVENT_PROVIDER_HANDLE,DWORD,PSID,PAUDIT_PARAMS);
++BOOL WINAPI AuthzSetAppContainerInformation(AUTHZ_CLIENT_CONTEXT_HANDLE,PSID,DWORD,PSID_AND_ATTRIBUTES);
++BOOL WINAPI AuthzUninstallSecurityEventSource(DWORD,PCWSTR);
++BOOL WINAPI AuthzUnregisterCapChangeNotification(AUTHZ_CAP_CHANGE_SUBSCRIPTION_HANDLE);
++BOOL WINAPI AuthzUnregisterSecurityEventSource(DWORD,PAUTHZ_SECURITY_EVENT_PROVIDER_HANDLE);
++
+ #ifdef __cplusplus
+ }
+ #endif
+-- 
+2.43.0
+
