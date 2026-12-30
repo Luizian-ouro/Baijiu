@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync handles iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
+tests=${*:-exec console sync handles iocp sockets alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -309,6 +309,7 @@ for t in $tests; do
 		done
 		[ -f "$bin/testumdf164.dll" ] && WINTEST=usb check umdf1usb 0 "0 failures" env "${usbenv[@]}" "$bin/umdf164.exe"
 		"$top/build/tools/lsw" kill
+		rm -f "/tmp/lsw-usbip.$$"
 		;;
 	tasks)
 		# waits for many programs to start and end

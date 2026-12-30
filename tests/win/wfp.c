@@ -719,25 +719,38 @@ static void test_options(void)
 	EXPECT(FwpmEngineSetOption0(engine, FWPM_ENGINE_NET_EVENT_MATCH_ANY_KEYWORDS, &new), 0);
 }
 
+static BOOL wait_state(SC_HANDLE service, DWORD state, SERVICE_STATUS *status)
+{
+	int i;
+
+	for (i = 0; i < 300; i++) {
+		QueryServiceStatus(service, status);
+		if (status->dwCurrentState == state)
+			return TRUE;
+		Sleep(100);
+	}
+	return FALSE;
+}
+
 static void control_engine(BOOL start)
 {
 	SC_HANDLE manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
 	SC_HANDLE service = OpenServiceA(manager, "BFE", SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+	SC_HANDLE firewall = OpenServiceA(manager, "MpsSvc", SERVICE_STOP | SERVICE_QUERY_STATUS);
 	SERVICE_STATUS status;
-	int i;
 
 	CHECK(service != NULL, "no service");
-	if (start)
+	if (start) {
 		CHECK(StartServiceA(service, 0, NULL), "can't start");
-	else
+	} else {
+		/* it depends on the engine, and another test can have started it */
+		if (firewall && ControlService(firewall, SERVICE_CONTROL_STOP, &status))
+			CHECK(wait_state(firewall, SERVICE_STOPPED, &status), "firewall: state %lu", status.dwCurrentState);
 		CHECK(ControlService(service, SERVICE_CONTROL_STOP, &status), "can't stop");
-	for (i = 0; i < 300; i++) {
-		QueryServiceStatus(service, &status);
-		if (status.dwCurrentState == (start ? SERVICE_RUNNING : SERVICE_STOPPED))
-			break;
-		Sleep(100);
 	}
-	CHECK(i < 300, "state %lu", status.dwCurrentState);
+	CHECK(wait_state(service, start ? SERVICE_RUNNING : SERVICE_STOPPED, &status), "state %lu", status.dwCurrentState);
+	if (firewall)
+		CloseServiceHandle(firewall);
 	CloseServiceHandle(service);
 	CloseServiceHandle(manager);
 }

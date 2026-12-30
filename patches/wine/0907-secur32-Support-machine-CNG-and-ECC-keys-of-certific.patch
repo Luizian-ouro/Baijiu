@@ -1,0 +1,893 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 06:33:28 +0000
+Subject: [PATCH] secur32: Support machine, CNG and ECC keys of certificates.
+
+schannel only found RSA keys that cryptographic service providers keep for the
+current user, so servers couldn't use certificates with keys of the computer
+or of the CNG provider, which includes all ECC keys. AcquireCredentialsHandle()
+failed for them.
+
+CNG keys are exported if that's allowed. If not, schannel reads the file of the
+key, as it already does with the containers of RSA keys. Programs still can't
+export such a key. A certificate whose key can't be used gives
+SEC_E_UNKNOWN_CREDENTIALS.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/secur32/Makefile.in       |   2 +-
+ dlls/secur32/schannel.c        | 233 ++++++++++++++++---------
+ dlls/secur32/schannel_gnutls.c | 128 ++++++++++++--
+ dlls/secur32/tests/Makefile.in |   2 +-
+ dlls/secur32/tests/schannel.c  | 310 +++++++++++++++++++++++++++++++++
+ 5 files changed, 582 insertions(+), 93 deletions(-)
+
+diff --git a/dlls/secur32/Makefile.in b/dlls/secur32/Makefile.in
+index 2120a9c0..6123a4c5 100644
+--- a/dlls/secur32/Makefile.in
++++ b/dlls/secur32/Makefile.in
+@@ -2,7 +2,7 @@ MODULE    = secur32.dll
+ IMPORTLIB = secur32
+ UNIXLIB   = secur32.so
+ IMPORTS   = advapi32
+-DELAYIMPORTS = crypt32
++DELAYIMPORTS = crypt32 ncrypt shell32
+ UNIX_CFLAGS  = $(GNUTLS_CFLAGS)
+ 
+ SOURCES = \
+diff --git a/dlls/secur32/schannel.c b/dlls/secur32/schannel.c
+index 8ce0ac83..34762d2e 100644
+--- a/dlls/secur32/schannel.c
++++ b/dlls/secur32/schannel.c
+@@ -28,7 +28,8 @@
+ #include "winternl.h"
+ #include "winreg.h"
+ #include "winnls.h"
+-#include "lmcons.h"
++#include "shlobj.h"
++#include "ncrypt.h"
+ #include "sspi.h"
+ #define SCHANNEL_USE_BLACKLISTS
+ #include "schannel.h"
+@@ -362,6 +363,12 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryCredentialsAttributesW(
+     return ret;
+ }
+ 
++static void release_key(HCRYPTPROV_OR_NCRYPT_KEY_HANDLE key, DWORD spec)
++{
++    if (spec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(key);
++    else CryptReleaseContext(key, 0);
++}
++
+ static SECURITY_STATUS get_cert(const void *credentials, CERT_CONTEXT const **cert)
+ {
+     SECURITY_STATUS status;
+@@ -422,13 +429,14 @@ static SECURITY_STATUS get_cert(const void *credentials, CERT_CONTEXT const **ce
+     else if (cert_count > 1) status = SEC_E_UNKNOWN_CREDENTIALS;
+     else
+     {
++        HCRYPTPROV_OR_NCRYPT_KEY_HANDLE key;
+         DWORD spec;
+-        HCRYPTPROV prov;
+         BOOL free;
+ 
+-        if (CryptAcquireCertificatePrivateKey(cert_list[0], CRYPT_ACQUIRE_CACHE_FLAG, NULL, &prov, &spec, &free))
++        if (CryptAcquireCertificatePrivateKey(cert_list[0], CRYPT_ACQUIRE_CACHE_FLAG | CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG,
++                                              NULL, &key, &spec, &free))
+         {
+-            if (free) CryptReleaseContext(prov, 0);
++            if (free) release_key(key, spec);
+             *cert = cert_list[0];
+             status = SEC_E_OK;
+         }
+@@ -460,105 +468,160 @@ static DWORD get_enabled_protocols(const void *credentials)
+     }
+ }
+ 
+-static WCHAR *get_key_container_path(const CERT_CONTEXT *ctx)
++static BYTE *unprotect_key(BYTE *data, DWORD size, DWORD lead_bytes, DWORD *ret_size)
+ {
+-    CERT_KEY_CONTEXT keyctx;
+-    DWORD size = sizeof(keyctx), prov_size = 0;
+-    CRYPT_KEY_PROV_INFO *prov;
+-    WCHAR username[UNLEN + 1], *ret = NULL;
+-    DWORD len = ARRAY_SIZE(username);
++    DATA_BLOB blob_in = { size, data }, blob_out;
++    BYTE *ret;
+ 
+-    if (CertGetCertificateContextProperty(ctx, CERT_KEY_CONTEXT_PROP_ID, &keyctx, &size))
++    if (!CryptUnprotectData(&blob_in, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &blob_out)) return NULL;
++    if ((ret = calloc(1, blob_out.cbData + lead_bytes)))
+     {
+-        char *str;
+-        if (!CryptGetProvParam(keyctx.hCryptProv, PP_CONTAINER, NULL, &size, 0)) return NULL;
+-        if (!(str = malloc(size))) return NULL;
+-        if (!CryptGetProvParam(keyctx.hCryptProv, PP_CONTAINER, (BYTE *)str, &size, 0)) return NULL;
+-
+-        len = MultiByteToWideChar(CP_ACP, 0, str, -1, NULL, 0);
+-        if (!(ret = malloc(sizeof(L"Software\\Wine\\Crypto\\RSA\\") + len * sizeof(WCHAR))))
+-        {
+-            free(str);
+-            return NULL;
+-        }
+-        wcscpy(ret, L"Software\\Wine\\Crypto\\RSA\\");
+-        MultiByteToWideChar(CP_ACP, 0, str, -1, ret + wcslen(ret), len);
+-        free(str);
++        memcpy(ret, blob_out.pbData, blob_out.cbData);
++        *ret_size = blob_out.cbData + lead_bytes;
+     }
+-    else if (CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, NULL, &prov_size))
++    SecureZeroMemory(blob_out.pbData, blob_out.cbData);
++    LocalFree(blob_out.pbData);
++    return ret;
++}
++
++/* Reads the key where rsaenh keeps it, as programs may not be allowed to export it. */
++static BYTE *get_csp_key_blob(HCRYPTPROV prov, DWORD spec, DWORD *size)
++{
++    static const char prefix[] = "Software\\Wine\\Crypto\\RSA\\";
++    static const DWORD lead_bytes = 8; /* that the Unix side adds to the numbers */
++    const WCHAR *names[] = { L"KeyExchangeKeyPair", L"SignatureKeyPair" };
++    BYTE *buf = NULL, *ret = NULL;
++    DWORD type, len, keyset = 0;
++    LSTATUS status;
++    char *path;
++    HKEY hkey;
++    UINT i;
++
++    if (!CryptGetProvParam(prov, PP_CONTAINER, NULL, &len, 0)) return NULL;
++    if (!(path = malloc(sizeof(prefix) + len))) return NULL;
++    strcpy(path, prefix);
++    if (!CryptGetProvParam(prov, PP_CONTAINER, (BYTE *)path + strlen(prefix), &len, 0))
+     {
+-        if (!(prov = malloc(prov_size))) return NULL;
+-        if (!CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, prov, &prov_size))
+-        {
+-            free(prov);
+-            return NULL;
+-        }
+-        if (!(ret = malloc(sizeof(L"Software\\Wine\\Crypto\\RSA\\") + wcslen(prov->pwszContainerName) * sizeof(WCHAR))))
+-        {
+-            free(prov);
+-            return NULL;
+-        }
+-        wcscpy(ret, L"Software\\Wine\\Crypto\\RSA\\");
+-        wcscat(ret, prov->pwszContainerName);
+-        free(prov);
++        free(path);
++        return NULL;
+     }
++    len = sizeof(keyset);
++    CryptGetProvParam(prov, PP_KEYSET_TYPE, (BYTE *)&keyset, &len, 0);
+ 
+-    if (!ret && GetUserNameW(username, &len) && (ret = malloc(sizeof(L"Software\\Wine\\Crypto\\RSA\\") + len * sizeof(WCHAR))))
++    status = RegOpenKeyExA(keyset & CRYPT_MACHINE_KEYSET ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, path, 0, KEY_READ, &hkey);
++    free(path);
++    if (status) return NULL;
++
++    /* the other key is used if there's only that one */
++    for (i = 0; i < ARRAY_SIZE(names); i++)
+     {
+-        wcscpy(ret, L"Software\\Wine\\Crypto\\RSA\\");
+-        wcscat(ret, username);
+-    }
++        const WCHAR *name = names[(spec == AT_SIGNATURE) ^ i];
+ 
++        if (RegQueryValueExW(hkey, name, 0, &type, NULL, &len)) continue;
++        if ((buf = malloc(len)) && !RegQueryValueExW(hkey, name, 0, &type, buf, &len))
++            ret = unprotect_key(buf, len, lead_bytes, size);
++        break;
++    }
++    free(buf);
++    RegCloseKey(hkey);
+     return ret;
+ }
+ 
+-#define MAX_LEAD_BYTES 8
+-static BYTE *get_key_blob(const CERT_CONTEXT *ctx, DWORD *size)
++static BOOL get_key_property(NCRYPT_KEY_HANDLE key, const WCHAR *name, void *buf, DWORD size)
+ {
+-    BYTE *buf, *ret = NULL;
+-    DATA_BLOB blob_in, blob_out;
+-    DWORD spec = 0, type, len;
+-    LSTATUS retval;
+-    WCHAR *path;
+-    HKEY hkey;
++    return !NCryptGetProperty(key, name, buf, size, &size, NCRYPT_SILENT_FLAG);
++}
+ 
+-    if (!(path = get_key_container_path(ctx))) return NULL;
+-    retval = RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &hkey);
+-    free(path);
+-    if (retval)
++/* Reads a key that programs may not export from its file. dlls/ncrypt/storage.c describes the format: there are
++ * a header and items, which have a name and data that are padded to 4 bytes. */
++static BYTE *read_cng_key_file(NCRYPT_KEY_HANDLE key, DWORD *ret_size)
++{
++    static const DWORD magic = 0x4b43574c, version = 1, protected_item = 4;
++    struct { DWORD magic, version, count; } *header;
++    struct { DWORD kind, name_size, size; } *item;
++    WCHAR path[MAX_PATH + 128], name[80];
++    DWORD type, size, pos, i;
++    BYTE *data, *ret = NULL;
++    HANDLE file;
++
++    if (!get_key_property(key, NCRYPT_UNIQUE_NAME_PROPERTY, name, sizeof(name)) ||
++        !get_key_property(key, NCRYPT_KEY_TYPE_PROPERTY, &type, sizeof(type)) ||
++        SHGetFolderPathW(NULL, type & NCRYPT_MACHINE_KEY_FLAG ? CSIDL_COMMON_APPDATA : CSIDL_APPDATA, NULL,
++                         SHGFP_TYPE_CURRENT, path)) return NULL;
++    wcscat(path, L"\\Microsoft\\Crypto\\Keys\\");
++    wcscat(path, name);
++
++    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
++    if (file == INVALID_HANDLE_VALUE) return NULL;
++    size = GetFileSize(file, NULL);
++    if (size > 0x1000000 || !(data = malloc(size + 1)))
++    {
++        CloseHandle(file);
+         return NULL;
++    }
++    if (!ReadFile(file, data, size, &size, NULL)) size = 0;
++    CloseHandle(file);
+ 
+-    if (!RegQueryValueExW(hkey, L"KeyExchangeKeyPair", 0, &type, NULL, &len)) spec = AT_KEYEXCHANGE;
+-    else if (!RegQueryValueExW(hkey, L"SignatureKeyPair", 0, &type, NULL, &len)) spec = AT_SIGNATURE;
+-    else
++    header = (void *)data;
++    pos = sizeof(*header);
++    if (size >= pos && header->magic == magic && header->version == version)
+     {
+-        RegCloseKey(hkey);
+-        return NULL;
++        for (i = 0; i < header->count && size - pos >= sizeof(*item); i++)
++        {
++            item = (void *)(data + pos);
++            pos += sizeof(*item);
++            if (item->name_size > size - pos || ((item->name_size + 3) & ~3) > size - pos) break;
++            pos += (item->name_size + 3) & ~3;
++            if (item->size > size - pos || ((item->size + 3) & ~3) > size - pos) break;
++            if (item->kind == protected_item)
++            {
++                ret = unprotect_key(data + pos, item->size, 0, ret_size);
++                break;
++            }
++            pos += (item->size + 3) & ~3;
++        }
+     }
++    free(data);
++    return ret;
++}
+ 
+-    if (!(buf = malloc(len + MAX_LEAD_BYTES)))
++static BYTE *get_cng_key_blob(NCRYPT_KEY_HANDLE key, DWORD *size)
++{
++    const WCHAR *type;
++    WCHAR group[32];
++    BYTE *ret;
++
++    if (!get_key_property(key, NCRYPT_ALGORITHM_GROUP_PROPERTY, group, sizeof(group))) return NULL;
++    if (!wcscmp(group, BCRYPT_RSA_ALGORITHM)) type = BCRYPT_RSAFULLPRIVATE_BLOB;
++    else if (!wcscmp(group, BCRYPT_ECDSA_ALGORITHM) || !wcscmp(group, BCRYPT_ECDH_ALGORITHM))
++        type = BCRYPT_ECCPRIVATE_BLOB;
++    else
+     {
+-        RegCloseKey(hkey);
++        WARN("%s keys are not supported\n", debugstr_w(group));
+         return NULL;
+     }
+ 
+-    if (!RegQueryValueExW(hkey, (spec == AT_KEYEXCHANGE) ? L"KeyExchangeKeyPair" : L"SignatureKeyPair", 0,
+-                          &type, buf, &len))
+-    {
+-        blob_in.pbData = buf;
+-        blob_in.cbData = len;
+-        if (CryptUnprotectData(&blob_in, NULL, NULL, NULL, NULL, 0, &blob_out))
+-        {
+-            assert(blob_in.cbData >= blob_out.cbData);
+-            memcpy(buf, blob_out.pbData, blob_out.cbData);
+-            LocalFree(blob_out.pbData);
+-            *size = blob_out.cbData + MAX_LEAD_BYTES;
+-            ret = buf;
+-        }
+-    }
+-    else free(buf);
++    if (NCryptExportKey(key, 0, type, NULL, NULL, 0, size, NCRYPT_SILENT_FLAG)) return read_cng_key_file(key, size);
++    if (!(ret = malloc(*size))) return NULL;
++    if (!NCryptExportKey(key, 0, type, NULL, ret, *size, size, NCRYPT_SILENT_FLAG)) return ret;
++    free(ret);
++    return NULL;
++}
+ 
+-    RegCloseKey(hkey);
++/* Returns a PRIVATEKEYBLOB or one of the blobs for BCryptImportKeyPair(). */
++static BYTE *get_key_blob(const CERT_CONTEXT *cert, DWORD *size)
++{
++    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE key;
++    BYTE *ret;
++    DWORD spec;
++    BOOL free;
++
++    if (!CryptAcquireCertificatePrivateKey(cert, CRYPT_ACQUIRE_CACHE_FLAG | CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG,
++                                           NULL, &key, &spec, &free)) return NULL;
++    if (spec == CERT_NCRYPT_KEY_SPEC) ret = get_cng_key_blob(key, size);
++    else ret = get_csp_key_blob(key, spec, size);
++    if (free) release_key(key, spec);
++    if (!ret) WARN("cannot read the private key\n");
+     return ret;
+ }
+ 
+@@ -615,7 +678,11 @@ static SECURITY_STATUS acquire_credentials_handle(ULONG fCredentialUse,
+     creds->credential_use = fCredentialUse;
+     creds->enabled_protocols = enabled_protocols;
+ 
+-    if (cert && !(key_blob = get_key_blob(cert, &key_size))) goto fail;
++    if (cert && !(key_blob = get_key_blob(cert, &key_size)))
++    {
++        free(creds);
++        return SEC_E_UNKNOWN_CREDENTIALS;
++    }
+     params.c = creds;
+     if (cert)
+     {
+@@ -626,7 +693,13 @@ static SECURITY_STATUS acquire_credentials_handle(ULONG fCredentialUse,
+     params.key_size = key_size;
+     params.key_blob = key_blob;
+     status = GNUTLS_CALL( allocate_certificate_credentials, &params );
++    if (key_blob) SecureZeroMemory(key_blob, key_size);
+     free(key_blob);
++    if (status == SEC_E_UNKNOWN_CREDENTIALS)
++    {
++        free(creds);
++        return status;
++    }
+     if (status) goto fail;
+ 
+     handle = schan_alloc_handle(creds, SCHAN_HANDLE_CRED);
+diff --git a/dlls/secur32/schannel_gnutls.c b/dlls/secur32/schannel_gnutls.c
+index 49e5b2cf..a1fdc2d6 100644
+--- a/dlls/secur32/schannel_gnutls.c
++++ b/dlls/secur32/schannel_gnutls.c
+@@ -44,6 +44,7 @@
+ #include "winbase.h"
+ #include "winternl.h"
+ #include "sspi.h"
++#include "bcrypt.h"
+ #include "secur32_priv.h"
+ 
+ #include "wine/unixlib.h"
+@@ -71,6 +72,8 @@ static int (*pgnutls_alpn_set_protocols)(gnutls_session_t, const gnutls_datum_t
+                                          unsigned, unsigned int);
+ 
+ /* Not present in gnutls version < 3.3.0. */
++static int (*pgnutls_privkey_import_ecc_raw)(gnutls_privkey_t, gnutls_ecc_curve_t, const gnutls_datum_t *,
++                                        const gnutls_datum_t *, const gnutls_datum_t *);
+ static int (*pgnutls_privkey_import_rsa_raw)(gnutls_privkey_t, const gnutls_datum_t *,
+                                         const gnutls_datum_t *, const gnutls_datum_t *,
+                                         const gnutls_datum_t *, const gnutls_datum_t *,
+@@ -206,6 +209,14 @@ static int compat_gnutls_privkey_export_x509(gnutls_privkey_t privkey, gnutls_x5
+     return GNUTLS_E_UNKNOWN_PK_ALGORITHM;
+ }
+ 
++static int compat_gnutls_privkey_import_ecc_raw(gnutls_privkey_t key, gnutls_ecc_curve_t curve,
++                                        const gnutls_datum_t *x, const gnutls_datum_t *y,
++                                        const gnutls_datum_t *k)
++{
++    FIXME("\n");
++    return GNUTLS_E_UNKNOWN_PK_ALGORITHM;
++}
++
+ static int compat_gnutls_privkey_import_rsa_raw(gnutls_privkey_t key, const gnutls_datum_t *p1,
+                                         const gnutls_datum_t *p2, const gnutls_datum_t *p3,
+                                         const gnutls_datum_t *p4, const gnutls_datum_t *p5,
+@@ -1328,17 +1339,16 @@ static ULONG set_component(gnutls_datum_t *comp, BYTE *data, ULONG len, ULONG *b
+     return comp->size;
+ }
+ 
+-static gnutls_x509_privkey_t get_x509_key(ULONG key_size, const BYTE *key_blob)
++/* key of a cryptographic service provider */
++static BOOL import_csp_key(gnutls_privkey_t key, ULONG key_size, const BYTE *key_blob)
+ {
+-    gnutls_privkey_t key = NULL;
+-    gnutls_x509_privkey_t x509key = NULL;
+     gnutls_datum_t m, e, d, p, q, u, e1, e2;
+     BYTE *ptr;
+     RSAPUBKEY *rsakey;
+     DWORD size = key_size;
+     int ret;
+ 
+-    if (size < sizeof(BLOBHEADER)) return NULL;
++    if (size < sizeof(BLOBHEADER)) return FALSE;
+ 
+     rsakey = (RSAPUBKEY *)(key_blob + sizeof(BLOBHEADER));
+     TRACE("RSA key bitlen %u pubexp %u\n", (unsigned)rsakey->bitlen, (unsigned)rsakey->pubexp);
+@@ -1355,20 +1365,111 @@ static gnutls_x509_privkey_t get_x509_key(ULONG key_size, const BYTE *key_blob)
+     ptr += set_component(&u, ptr, rsakey->bitlen / 16, &size);
+     ptr += set_component(&d, ptr, rsakey->bitlen / 8, &size);
+ 
+-    if ((ret = pgnutls_privkey_init(&key)) < 0)
++    if ((ret = pgnutls_privkey_import_rsa_raw(key, &m, &e, &d, &p, &q, &u, &e1, &e2)) < 0)
+     {
+         pgnutls_perror(ret);
+-        return NULL;
++        return FALSE;
+     }
++    return TRUE;
++}
+ 
+-    if (((ret = pgnutls_privkey_import_rsa_raw(key, &m, &e, &d, &p, &q, &u, &e1, &e2)) < 0) ||
+-         (ret = pgnutls_privkey_export_x509(key, &x509key)) < 0)
++static BOOL import_cng_rsa_key(gnutls_privkey_t key, ULONG key_size, const BYTE *key_blob)
++{
++    const BCRYPT_RSAKEY_BLOB *blob = (const BCRYPT_RSAKEY_BLOB *)key_blob;
++    ULONG sizes[8], left = key_size - sizeof(*blob);
++    gnutls_datum_t values[8];
++    BYTE *ptr = (BYTE *)(blob + 1);
++    unsigned int i;
++    int ret;
++
++    if (key_size < sizeof(*blob)) return FALSE;
++    TRACE("RSA key with %u bits\n", (unsigned)blob->BitLength);
++
++    sizes[0] = blob->cbPublicExp;
++    sizes[1] = sizes[7] = blob->cbModulus;
++    sizes[2] = sizes[4] = sizes[6] = blob->cbPrime1;
++    sizes[3] = sizes[5] = blob->cbPrime2;
++    for (i = 0; i < ARRAY_SIZE(values); i++)
++    {
++        if (sizes[i] > left) return FALSE;
++        values[i].data = ptr;
++        values[i].size = sizes[i];
++        ptr += sizes[i];
++        left -= sizes[i];
++    }
++
++    /* the blob has e, n, p, q, d mod p-1, d mod q-1, q^-1 mod p and d */
++    if ((ret = pgnutls_privkey_import_rsa_raw(key, &values[1], &values[0], &values[7], &values[2], &values[3],
++                                              &values[6], &values[4], &values[5])) < 0)
+     {
+         pgnutls_perror(ret);
+-        pgnutls_privkey_deinit(key);
+-        return NULL;
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL import_cng_ecc_key(gnutls_privkey_t key, gnutls_ecc_curve_t curve, ULONG key_size, const BYTE *key_blob)
++{
++    const BCRYPT_ECCKEY_BLOB *blob = (const BCRYPT_ECCKEY_BLOB *)key_blob;
++    gnutls_datum_t x, y, k;
++    int ret;
++
++    if (key_size < sizeof(*blob) || blob->cbKey > (key_size - sizeof(*blob)) / 3) return FALSE;
++    TRACE("ECC key with %u bytes\n", (unsigned)blob->cbKey);
++
++    x.size = y.size = k.size = blob->cbKey;
++    x.data = (BYTE *)(blob + 1);
++    y.data = x.data + x.size;
++    k.data = y.data + y.size;
++    if ((ret = pgnutls_privkey_import_ecc_raw(key, curve, &x, &y, &k)) < 0)
++    {
++        pgnutls_perror(ret);
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL import_key(gnutls_privkey_t key, ULONG key_size, const BYTE *key_blob)
++{
++    if (key_size < sizeof(ULONG)) return FALSE;
++
++    switch (*(const ULONG *)key_blob)
++    {
++    case BCRYPT_RSAFULLPRIVATE_MAGIC:
++        return import_cng_rsa_key(key, key_size, key_blob);
++    case BCRYPT_ECDSA_PRIVATE_P256_MAGIC:
++    case BCRYPT_ECDH_PRIVATE_P256_MAGIC:
++        return import_cng_ecc_key(key, GNUTLS_ECC_CURVE_SECP256R1, key_size, key_blob);
++    case BCRYPT_ECDSA_PRIVATE_P384_MAGIC:
++    case BCRYPT_ECDH_PRIVATE_P384_MAGIC:
++        return import_cng_ecc_key(key, GNUTLS_ECC_CURVE_SECP384R1, key_size, key_blob);
++    case BCRYPT_ECDSA_PRIVATE_P521_MAGIC:
++    case BCRYPT_ECDH_PRIVATE_P521_MAGIC:
++        return import_cng_ecc_key(key, GNUTLS_ECC_CURVE_SECP521R1, key_size, key_blob);
++    default:
++        if (key_blob[0] == PRIVATEKEYBLOB) return import_csp_key(key, key_size, key_blob);
++        FIXME("unsupported key %#x\n", (unsigned)*(const ULONG *)key_blob);
++        return FALSE;
+     }
++}
+ 
++static gnutls_x509_privkey_t get_x509_key(ULONG key_size, const BYTE *key_blob)
++{
++    gnutls_privkey_t key = NULL;
++    gnutls_x509_privkey_t x509key = NULL;
++    int ret;
++
++    if ((ret = pgnutls_privkey_init(&key)) < 0)
++    {
++        pgnutls_perror(ret);
++        return NULL;
++    }
++    if (import_key(key, key_size, key_blob) && (ret = pgnutls_privkey_export_x509(key, &x509key)) < 0)
++    {
++        pgnutls_perror(ret);
++        x509key = NULL;
++    }
++    pgnutls_privkey_deinit(key);
+     return x509key;
+ }
+ 
+@@ -1433,7 +1534,7 @@ static NTSTATUS schan_allocate_certificate_credentials( void *args )
+     {
+         pgnutls_x509_crt_deinit(crt);
+         pgnutls_certificate_free_credentials(creds);
+-        return STATUS_INTERNAL_ERROR;
++        return SEC_E_UNKNOWN_CREDENTIALS;
+     }
+ 
+     ret = pgnutls_certificate_set_x509_key(creds, &crt, 1, key);
+@@ -1567,6 +1668,11 @@ static NTSTATUS process_attach( void *args )
+         WARN("gnutls_privkey_export_x509 not found\n");
+         pgnutls_privkey_export_x509 = compat_gnutls_privkey_export_x509;
+     }
++    if (!(pgnutls_privkey_import_ecc_raw = dlsym(libgnutls_handle, "gnutls_privkey_import_ecc_raw")))
++    {
++        WARN("gnutls_privkey_import_ecc_raw not found\n");
++        pgnutls_privkey_import_ecc_raw = compat_gnutls_privkey_import_ecc_raw;
++    }
+     if (!(pgnutls_privkey_import_rsa_raw = dlsym(libgnutls_handle, "gnutls_privkey_import_rsa_raw")))
+     {
+         WARN("gnutls_privkey_import_rsa_raw not found\n");
+diff --git a/dlls/secur32/tests/Makefile.in b/dlls/secur32/tests/Makefile.in
+index caeac7e4..06518618 100644
+--- a/dlls/secur32/tests/Makefile.in
++++ b/dlls/secur32/tests/Makefile.in
+@@ -1,5 +1,5 @@
+ TESTDLL   = secur32.dll
+-IMPORTS   = secur32 crypt32 advapi32 ws2_32
++IMPORTS   = secur32 crypt32 ncrypt advapi32 ws2_32
+ 
+ SOURCES = \
+ 	main.c \
+diff --git a/dlls/secur32/tests/schannel.c b/dlls/secur32/tests/schannel.c
+index 2f693c6f..c01fa449 100644
+--- a/dlls/secur32/tests/schannel.c
++++ b/dlls/secur32/tests/schannel.c
+@@ -23,10 +23,12 @@
+ #include <winsock2.h>
+ #include <ws2tcpip.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #define SECURITY_WIN32
+ #include <security.h>
+ #define SCHANNEL_USE_BLACKLISTS
+ #include <schannel.h>
++#include <ncrypt.h>
+ 
+ #include "wine/test.h"
+ 
+@@ -2048,6 +2050,313 @@ static void test_connection_shutdown(void)
+     FreeCredentialsHandle( &cred_handle );
+ }
+ 
++/* certificate with an ECDSA key on the curve P-256 */
++static const BYTE ec_pfxdata[] =
++{
++    0x30, 0x82, 0x03, 0x82, 0x02, 0x01, 0x03, 0x30, 0x82, 0x03, 0x48, 0x06,
++    0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0xa0, 0x82,
++    0x03, 0x39, 0x04, 0x82, 0x03, 0x35, 0x30, 0x82, 0x03, 0x31, 0x30, 0x82,
++    0x02, 0x27, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
++    0x06, 0xa0, 0x82, 0x02, 0x18, 0x30, 0x82, 0x02, 0x14, 0x02, 0x01, 0x00,
++    0x30, 0x82, 0x02, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d,
++    0x01, 0x07, 0x01, 0x30, 0x1c, 0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7,
++    0x0d, 0x01, 0x0c, 0x01, 0x03, 0x30, 0x0e, 0x04, 0x08, 0x83, 0x78, 0x10,
++    0xf6, 0x76, 0x9f, 0x29, 0x0b, 0x02, 0x02, 0x08, 0x00, 0x80, 0x82, 0x01,
++    0xe0, 0xa2, 0x03, 0x8d, 0x53, 0xd0, 0x8a, 0x29, 0x61, 0x81, 0xda, 0x9b,
++    0x84, 0x4e, 0xd4, 0x42, 0x26, 0xf1, 0xe5, 0x43, 0xc0, 0x49, 0x5d, 0x62,
++    0x77, 0xb2, 0xc2, 0xa3, 0xdf, 0x93, 0x8d, 0x55, 0x2c, 0xf1, 0x16, 0xf7,
++    0x9e, 0xf4, 0x1d, 0xb1, 0x6d, 0x42, 0xb5, 0xec, 0x06, 0x5c, 0xbd, 0xf2,
++    0x42, 0x23, 0x4b, 0xa1, 0x21, 0xf5, 0x2b, 0xb1, 0x66, 0x6c, 0xcf, 0xa3,
++    0xf6, 0xdd, 0xf9, 0x16, 0xc0, 0x74, 0xc5, 0x13, 0x8a, 0xc4, 0xe3, 0x2c,
++    0xf7, 0xae, 0x9a, 0xcd, 0xf3, 0x82, 0x6e, 0x16, 0x80, 0xd2, 0xd7, 0x21,
++    0xac, 0xa4, 0xc2, 0x79, 0x8c, 0x86, 0xeb, 0x63, 0x69, 0xa2, 0x19, 0x53,
++    0x1b, 0x59, 0xbf, 0x92, 0x68, 0x1d, 0xf0, 0x58, 0xbe, 0x88, 0xa4, 0x2f,
++    0x2f, 0xce, 0x3a, 0xa6, 0x4e, 0x71, 0xfc, 0xf5, 0x10, 0x82, 0xe7, 0x94,
++    0x7a, 0x02, 0x82, 0x41, 0xb2, 0x42, 0x3f, 0xb9, 0x59, 0xce, 0x3c, 0xb6,
++    0xbe, 0xc5, 0x54, 0x73, 0x75, 0x49, 0x78, 0x59, 0xb1, 0xd6, 0xcb, 0x2a,
++    0xe6, 0xa3, 0x27, 0x3b, 0x60, 0x75, 0x89, 0xc2, 0xf7, 0x6d, 0x51, 0x12,
++    0xde, 0xdd, 0x6d, 0x61, 0xae, 0x20, 0x2b, 0x4e, 0x45, 0x07, 0x81, 0x25,
++    0xb8, 0x4c, 0x4a, 0x9b, 0x5c, 0xf8, 0xf8, 0x46, 0x88, 0x50, 0x5f, 0xdf,
++    0x7d, 0x8d, 0x5f, 0xac, 0x4e, 0xea, 0x49, 0xf6, 0xd7, 0x83, 0xdd, 0xa7,
++    0x02, 0x7d, 0x1d, 0x2b, 0xd5, 0x64, 0x14, 0x21, 0x7a, 0x03, 0x4c, 0x56,
++    0x27, 0xdb, 0x34, 0x2f, 0xe8, 0x62, 0xc4, 0x29, 0x77, 0x19, 0x66, 0x23,
++    0xa3, 0x49, 0x31, 0x12, 0x92, 0x88, 0xbf, 0xc2, 0x88, 0x17, 0xa2, 0x82,
++    0x30, 0xcd, 0x1f, 0x82, 0x1d, 0xce, 0xdb, 0x44, 0x38, 0x4c, 0x6c, 0xe3,
++    0xad, 0xf2, 0x59, 0xcb, 0x8f, 0x09, 0x4c, 0xd7, 0x4a, 0xc1, 0xd8, 0x31,
++    0x13, 0xb9, 0x57, 0xc8, 0xf9, 0xed, 0x2e, 0xfb, 0xf5, 0x99, 0x84, 0xe2,
++    0x9c, 0xfc, 0xb1, 0x21, 0xd8, 0x03, 0xd3, 0x67, 0x8e, 0x48, 0x13, 0x5a,
++    0xe5, 0x3d, 0xc1, 0x92, 0x5a, 0x3c, 0x55, 0x22, 0x27, 0xd1, 0x61, 0xe2,
++    0xf7, 0x5d, 0x62, 0x48, 0xfc, 0xcc, 0x34, 0x96, 0x6c, 0xc4, 0xbb, 0x7a,
++    0xc7, 0x1b, 0x32, 0x0b, 0xc4, 0xf4, 0x7c, 0x2f, 0x6d, 0x7a, 0x9b, 0xeb,
++    0xd9, 0xe2, 0xb9, 0x26, 0x14, 0x0a, 0xc7, 0xe6, 0xb3, 0x18, 0x0b, 0xe2,
++    0xf9, 0xb2, 0x5a, 0xdd, 0x6b, 0xe5, 0x5e, 0xd5, 0x35, 0x67, 0x0c, 0xf4,
++    0x06, 0xbf, 0x20, 0x7f, 0xc2, 0xd4, 0x62, 0x73, 0x6f, 0xca, 0xee, 0x83,
++    0xe3, 0x74, 0x54, 0x8a, 0x96, 0x83, 0xc1, 0x83, 0x67, 0xe1, 0x6d, 0xe3,
++    0x88, 0xa0, 0x06, 0x83, 0xf9, 0x74, 0xca, 0xbb, 0x6a, 0x7a, 0x0e, 0x74,
++    0x1b, 0xd1, 0x07, 0x30, 0x3e, 0xc2, 0x0f, 0x40, 0xff, 0xcf, 0x99, 0xdb,
++    0xca, 0x72, 0x1d, 0x18, 0xd2, 0x47, 0xb4, 0xe7, 0x5f, 0x0e, 0x85, 0xd8,
++    0x3d, 0x83, 0x12, 0x88, 0x05, 0x45, 0xcb, 0x36, 0x79, 0x09, 0x5b, 0x4f,
++    0x87, 0xf9, 0xec, 0x6d, 0x74, 0x4b, 0x8d, 0xc2, 0xd9, 0x64, 0x56, 0xc5,
++    0xe0, 0x8c, 0xc7, 0x86, 0xb2, 0xbe, 0xbe, 0xba, 0x73, 0x31, 0x99, 0xb4,
++    0x41, 0xd6, 0x0b, 0x6c, 0x10, 0x29, 0x4b, 0xb3, 0x1f, 0x4d, 0x6b, 0xd1,
++    0x5c, 0xb8, 0xc2, 0xdd, 0xc9, 0xbe, 0xdf, 0x73, 0x5d, 0xac, 0x66, 0x48,
++    0xc2, 0x04, 0x43, 0x3a, 0xe9, 0x0d, 0xbb, 0xaa, 0xc4, 0x17, 0xdb, 0x43,
++    0xfd, 0x9f, 0xb0, 0x39, 0x7a, 0xc2, 0x9e, 0xbe, 0x93, 0xda, 0x4a, 0x58,
++    0xef, 0x30, 0x82, 0x01, 0x02, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7,
++    0x0d, 0x01, 0x07, 0x01, 0xa0, 0x81, 0xf4, 0x04, 0x81, 0xf1, 0x30, 0x81,
++    0xee, 0x30, 0x81, 0xeb, 0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d,
++    0x01, 0x0c, 0x0a, 0x01, 0x02, 0xa0, 0x81, 0xb4, 0x30, 0x81, 0xb1, 0x30,
++    0x1c, 0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01,
++    0x03, 0x30, 0x0e, 0x04, 0x08, 0x00, 0x1e, 0x67, 0xda, 0xf9, 0x8c, 0xef,
++    0x41, 0x02, 0x02, 0x08, 0x00, 0x04, 0x81, 0x90, 0x4a, 0x6a, 0x3d, 0x1c,
++    0xf8, 0x65, 0xb7, 0x97, 0x54, 0xf8, 0x87, 0xd6, 0x92, 0xbf, 0x80, 0x84,
++    0xb3, 0x20, 0x77, 0x43, 0xc5, 0xac, 0xa1, 0x3f, 0xda, 0x8f, 0xfe, 0x85,
++    0xd1, 0x15, 0xa5, 0x05, 0xa0, 0x0c, 0xae, 0x1c, 0x0d, 0xa0, 0x10, 0x82,
++    0x57, 0x6c, 0x3c, 0xae, 0x28, 0xc9, 0xd5, 0xd4, 0x7e, 0x8d, 0x88, 0x68,
++    0xc1, 0x1f, 0x2f, 0x6c, 0xe4, 0x8e, 0xdd, 0x65, 0xf1, 0x3c, 0x7e, 0xc7,
++    0xc2, 0xe5, 0xf6, 0x99, 0x8e, 0x86, 0x27, 0x98, 0xbb, 0x16, 0x78, 0xb5,
++    0x9d, 0xc7, 0x71, 0x5e, 0xf3, 0x7a, 0x28, 0x78, 0xd9, 0x81, 0xe2, 0xe5,
++    0x71, 0xb2, 0x36, 0x7f, 0xf4, 0x6c, 0x84, 0xa9, 0xf5, 0xef, 0x36, 0x5e,
++    0xec, 0x19, 0x02, 0xa7, 0x37, 0x52, 0x17, 0x26, 0x92, 0x2c, 0x27, 0xef,
++    0xb9, 0x70, 0x15, 0x28, 0x2e, 0xf6, 0x6e, 0xba, 0xf6, 0xda, 0xbb, 0x83,
++    0xa0, 0x1f, 0x2e, 0x6a, 0x8c, 0xa3, 0x6d, 0x2d, 0x12, 0x93, 0xd6, 0x20,
++    0xf0, 0x74, 0xe3, 0x5d, 0x48, 0xb0, 0x35, 0x97, 0x31, 0x25, 0x30, 0x23,
++    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x15, 0x31,
++    0x16, 0x04, 0x14, 0x2c, 0x8c, 0x8f, 0xee, 0xff, 0x67, 0x83, 0x86, 0x67,
++    0x31, 0x2b, 0xf2, 0xe2, 0xb7, 0x82, 0x91, 0xd4, 0x97, 0x3f, 0x1d, 0x30,
++    0x31, 0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a,
++    0x05, 0x00, 0x04, 0x14, 0xf9, 0xbd, 0x20, 0x63, 0x85, 0x4e, 0xa2, 0x82,
++    0x9d, 0xd3, 0xfe, 0x54, 0x93, 0x9b, 0x45, 0xeb, 0xe2, 0xe6, 0x7d, 0x37,
++    0x04, 0x08, 0xe2, 0x25, 0x58, 0x75, 0xf8, 0x0e, 0x83, 0x39, 0x02, 0x02,
++    0x08, 0x00
++};
++
++/* Lets both sides talk until they agree. */
++static void do_handshake(CredHandle *client_cred, CredHandle *server_cred, CtxtHandle *client, CtxtHandle *server)
++{
++    SECURITY_STATUS client_status = SEC_I_CONTINUE_NEEDED, server_status = SEC_I_CONTINUE_NEEDED;
++    BOOL client_started = FALSE, server_started = FALSE;
++    SecBuffer token = {0};
++    unsigned int i;
++    ULONG attrs;
++
++    for (i = 0; i < 10 && (client_status == SEC_I_CONTINUE_NEEDED || server_status == SEC_I_CONTINUE_NEEDED); ++i)
++    {
++        BOOL is_server = i & 1;
++        SecBuffer in[2] = {{token.cbBuffer, SECBUFFER_TOKEN, token.pvBuffer}}, out = {0, SECBUFFER_TOKEN};
++        SecBufferDesc in_desc = {SECBUFFER_VERSION, 2, in}, out_desc = {SECBUFFER_VERSION, 1, &out};
++
++        if (is_server)
++        {
++            server_status = AcceptSecurityContext(server_cred, server_started ? server : NULL, &in_desc,
++                    ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_CONFIDENTIALITY | ASC_REQ_STREAM, 0, server, &out_desc, &attrs, NULL);
++            ok(server_status == SEC_E_OK || server_status == SEC_I_CONTINUE_NEEDED, "got %08lx\n", server_status);
++            server_started = TRUE;
++        }
++        else
++        {
++            client_status = InitializeSecurityContextA(client_cred, client_started ? client : NULL, (char *)"localhost",
++                    ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_CONFIDENTIALITY | ISC_REQ_STREAM | ISC_REQ_USE_SUPPLIED_CREDS, 0, 0,
++                    client_started ? &in_desc : NULL, 0, client, &out_desc, &attrs, NULL);
++            ok(client_status == SEC_E_OK || client_status == SEC_I_CONTINUE_NEEDED, "got %08lx\n", client_status);
++            client_started = TRUE;
++        }
++        if (token.pvBuffer) FreeContextBuffer(token.pvBuffer);
++        token = out;
++    }
++    if (token.pvBuffer) FreeContextBuffer(token.pvBuffer);
++    ok(client_status == SEC_E_OK, "got %08lx\n", client_status);
++    ok(server_status == SEC_E_OK, "got %08lx\n", server_status);
++}
++
++static void send_data(CtxtHandle *from, CtxtHandle *to)
++{
++    static const char text[] = "some text";
++    SecPkgContext_StreamSizes sizes;
++    SECURITY_STATUS status;
++    SecBufferDesc desc;
++    SecBuffer bufs[4];
++    unsigned int len;
++    BYTE *data;
++
++    status = QueryContextAttributesA(from, SECPKG_ATTR_STREAM_SIZES, &sizes);
++    ok(status == SEC_E_OK, "got %08lx\n", status);
++    if (status != SEC_E_OK) return;
++
++    data = calloc(1, sizes.cbHeader + sizeof(text) + sizes.cbTrailer);
++    memcpy(data + sizes.cbHeader, text, sizeof(text));
++    memset(bufs, 0, sizeof(bufs));
++    bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
++    bufs[0].pvBuffer = data;
++    bufs[0].cbBuffer = sizes.cbHeader;
++    bufs[1].BufferType = SECBUFFER_DATA;
++    bufs[1].pvBuffer = data + sizes.cbHeader;
++    bufs[1].cbBuffer = sizeof(text);
++    bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
++    bufs[2].pvBuffer = data + sizes.cbHeader + sizeof(text);
++    bufs[2].cbBuffer = sizes.cbTrailer;
++    desc.ulVersion = SECBUFFER_VERSION;
++    desc.cBuffers = ARRAY_SIZE(bufs);
++    desc.pBuffers = bufs;
++    status = EncryptMessage(from, 0, &desc, 0);
++    ok(status == SEC_E_OK, "got %08lx\n", status);
++    ok(memcmp(data + sizes.cbHeader, text, sizeof(text)), "the text wasn't encrypted\n");
++    len = bufs[0].cbBuffer + bufs[1].cbBuffer + bufs[2].cbBuffer;
++
++    memset(bufs, 0, sizeof(bufs));
++    bufs[0].BufferType = SECBUFFER_DATA;
++    bufs[0].pvBuffer = data;
++    bufs[0].cbBuffer = len;
++    status = DecryptMessage(to, &desc, 0, NULL);
++    ok(status == SEC_E_OK, "got %08lx\n", status);
++    ok(bufs[1].BufferType == SECBUFFER_DATA, "got type %lu\n", bufs[1].BufferType);
++    ok(bufs[1].cbBuffer == sizeof(text) && !memcmp(bufs[1].pvBuffer, text, sizeof(text)), "got wrong data\n");
++    free(data);
++}
++
++/* Deletes the key of the certificate. Before that, checks that schannel didn't change who may read it. */
++static void delete_key(const CERT_CONTEXT *cert, BOOL is_cng, BOOL is_exportable)
++{
++    CRYPT_KEY_PROV_INFO *info;
++    NCRYPT_PROV_HANDLE nprov;
++    NCRYPT_KEY_HANDLE nkey;
++    HCRYPTPROV prov;
++    HCRYPTKEY key;
++    DWORD size = 0;
++    BOOL ret;
++
++    ret = CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, NULL, &size);
++    ok(ret, "got error %#lx\n", GetLastError());
++    if (!ret) return;
++    info = malloc(size);
++    CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, info, &size);
++    ok((info->dwProvType == 0) == is_cng, "got type %lu\n", info->dwProvType);
++
++    if (is_cng)
++    {
++        HRESULT hr;
++
++        hr = NCryptOpenStorageProvider(&nprov, info->pwszProvName, 0);
++        ok(hr == S_OK, "got %#lx\n", hr);
++        hr = NCryptOpenKey(nprov, &nkey, info->pwszContainerName, 0,
++                info->dwFlags & CRYPT_MACHINE_KEYSET ? NCRYPT_MACHINE_KEY_FLAG : 0);
++        ok(hr == S_OK, "got %#lx\n", hr);
++        hr = NCryptExportKey(nkey, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, NULL, 0, &size, 0);
++        if (!is_exportable) ok(FAILED(hr), "got %#lx\n", hr);
++        hr = NCryptDeleteKey(nkey, 0);
++        ok(hr == S_OK, "got %#lx\n", hr);
++        NCryptFreeObject(nprov);
++    }
++    else
++    {
++        ret = CryptAcquireContextW(&prov, info->pwszContainerName, info->pwszProvName, info->dwProvType, info->dwFlags);
++        ok(ret, "got error %#lx\n", GetLastError());
++        ret = CryptGetUserKey(prov, info->dwKeySpec, &key);
++        ok(ret, "got error %#lx\n", GetLastError());
++        ret = CryptExportKey(key, 0, PRIVATEKEYBLOB, 0, NULL, &size);
++        ok(ret == is_exportable, "got %d, error %#lx\n", ret, GetLastError());
++        CryptDestroyKey(key);
++        CryptReleaseContext(prov, 0);
++        ret = CryptAcquireContextW(&prov, info->pwszContainerName, info->pwszProvName, info->dwProvType,
++                info->dwFlags | CRYPT_DELETEKEYSET);
++        ok(ret, "got error %#lx\n", GetLastError());
++    }
++    free(info);
++}
++
++static void test_private_keys(void)
++{
++    static const struct
++    {
++        const char *name;
++        const BYTE *pfx;
++        unsigned int size;
++        DWORD flags;
++        BOOL is_cng;
++    }
++    tests[] =
++    {
++        {"CSP RSA", pfxdata, sizeof(pfxdata), CRYPT_USER_KEYSET | CRYPT_EXPORTABLE},
++        {"CSP RSA, not exportable", pfxdata, sizeof(pfxdata), CRYPT_USER_KEYSET},
++        {"CSP RSA, machine", pfxdata, sizeof(pfxdata), CRYPT_MACHINE_KEYSET},
++        {"CNG RSA", pfxdata, sizeof(pfxdata), CRYPT_USER_KEYSET | CRYPT_EXPORTABLE | PKCS12_ALWAYS_CNG_KSP, TRUE},
++        {"CNG RSA, not exportable", pfxdata, sizeof(pfxdata), CRYPT_USER_KEYSET | PKCS12_ALWAYS_CNG_KSP, TRUE},
++        {"CNG RSA, machine", pfxdata, sizeof(pfxdata), CRYPT_MACHINE_KEYSET | PKCS12_ALWAYS_CNG_KSP, TRUE},
++        {"CNG EC", ec_pfxdata, sizeof(ec_pfxdata), CRYPT_USER_KEYSET | CRYPT_EXPORTABLE, TRUE},
++        {"CNG EC, not exportable", ec_pfxdata, sizeof(ec_pfxdata), CRYPT_USER_KEYSET, TRUE},
++        {"CNG EC, machine", ec_pfxdata, sizeof(ec_pfxdata), CRYPT_MACHINE_KEYSET, TRUE},
++    };
++    CredHandle client_cred, server_cred;
++    const CERT_CONTEXT *cert, *remote;
++    SecPkgContext_KeyInfoA key_info;
++    CtxtHandle client, server;
++    SECURITY_STATUS status;
++    CRYPT_DATA_BLOB pfx;
++    SCHANNEL_CRED cred;
++    HCERTSTORE store;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(tests); ++i)
++    {
++        winetest_push_context("%s", tests[i].name);
++
++        pfx.pbData = (BYTE *)tests[i].pfx;
++        pfx.cbData = tests[i].size;
++        store = PFXImportCertStore(&pfx, NULL, tests[i].flags);
++        ok(!!store || GetLastError() == ERROR_ACCESS_DENIED, "got error %#lx\n", GetLastError());
++        if (!store)
++        {
++            skip("no permission to store the key\n");
++            winetest_pop_context();
++            continue;
++        }
++        cert = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, NULL);
++        ok(!!cert, "got error %#lx\n", GetLastError());
++
++        init_cred(&cred);
++        cred.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
++        cred.cCreds = 1;
++        cred.paCred = &cert;
++        status = AcquireCredentialsHandleA(NULL, unisp_name_a, SECPKG_CRED_INBOUND, NULL, &cred, NULL, NULL,
++                &server_cred, NULL);
++        ok(status == SEC_E_OK, "got %08lx\n", status);
++        if (status == SEC_E_OK)
++        {
++            cred.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
++            cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
++            status = AcquireCredentialsHandleA(NULL, unisp_name_a, SECPKG_CRED_OUTBOUND, NULL, &cred, NULL, NULL,
++                    &client_cred, NULL);
++            ok(status == SEC_E_OK, "got %08lx\n", status);
++
++            do_handshake(&client_cred, &server_cred, &client, &server);
++
++            remote = NULL;
++            status = QueryContextAttributesA(&client, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &remote);
++            ok(status == SEC_E_OK, "got %08lx\n", status);
++            ok(remote && remote->cbCertEncoded == cert->cbCertEncoded
++                    && !memcmp(remote->pbCertEncoded, cert->pbCertEncoded, cert->cbCertEncoded), "got another certificate\n");
++            if (remote) CertFreeCertificateContext(remote);
++            status = QueryContextAttributesA(&server, SECPKG_ATTR_KEY_INFO, &key_info);
++            ok(status == SEC_E_OK, "got %08lx\n", status);
++            ok(key_info.SignatureAlgorithm == (tests[i].pfx == ec_pfxdata ? CALG_ECDSA : CALG_RSA_SIGN),
++                    "got %#lx\n", key_info.SignatureAlgorithm);
++
++            send_data(&client, &server);
++            send_data(&server, &client);
++
++            DeleteSecurityContext(&client);
++            DeleteSecurityContext(&server);
++            FreeCredentialsHandle(&client_cred);
++            FreeCredentialsHandle(&server_cred);
++        }
++
++        delete_key(cert, tests[i].is_cng, !!(tests[i].flags & CRYPT_EXPORTABLE));
++        CertFreeCertificateContext(cert);
++        CertCloseStore(store, 0);
++        winetest_pop_context();
++    }
++}
++
+ START_TEST(schannel)
+ {
+     WSADATA wsa_data;
+@@ -2062,4 +2371,5 @@ START_TEST(schannel)
+     test_server_protocol_negotiation();
+     test_dtls();
+     test_connection_shutdown();
++    test_private_keys();
+ }
+-- 
+2.43.0
+

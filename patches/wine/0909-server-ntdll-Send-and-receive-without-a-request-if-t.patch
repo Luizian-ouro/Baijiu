@@ -1,0 +1,1701 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 04:40:20 +0000
+Subject: [PATCH] server, ntdll: Send and receive without a request if the
+ socket is ready.
+
+Each send and each receive cost two requests, even if the data fitted into the
+buffer or was there already: one to ask whether the program may do it, and
+one to tell the result.
+
+The server now tells in memory that all processes can read whether anything is
+in the way of sending or receiving on a TCP or UDP socket: operations that
+wait already, whoever has started them, the end of a direction, a reset
+connection, an AcceptEx that wants the first data, filters. It
+changes that before it replies to the request, or reports the event, which is
+the reason. If nothing is in the way, ntdll sends or receives at once, and asks
+only if there is no room or no data, so that the operation has to wait.
+
+What the server does at the end is done by ntdll as well: the I/O status
+block, the completion port, the state of the socket itself, and the event, in
+this order. With lsw.ko it can queue the packet to the port itself. One request,
+finish_socket_io, is left for user APCs, for ports without the module, and to
+report FD_READ or FD_WRITE again if the program has got it before. FD_READ is
+no longer recorded for a socket if nobody has asked for events. That didn't have an
+effect, as the state is asked again when somebody does, but each receive would have
+to reset it.
+
+An event of the program can be changed without a request only with fsync or a
+kernel module. Without them, operations with an event are done as before.
+
+LSW_NO_SOCKET_CACHE=1 in the environment turns it off for a process.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/file.c         |   7 +-
+ dlls/ntdll/unix/server.c       |  94 +++++++++
+ dlls/ntdll/unix/socket.c       | 347 +++++++++++++++++++++++----------
+ dlls/ntdll/unix/sync.c         |  89 ++++++++-
+ dlls/ntdll/unix/unix_private.h |  26 ++-
+ include/Makefile.in            |   1 +
+ include/wine/fd_shm.h          |  60 ++++++
+ server/async.c                 |  25 +++
+ server/completion.c            |   6 +
+ server/fd.c                    | 157 +++++++++++++++
+ server/file.h                  |   5 +
+ server/inproc_sync.c           |  20 +-
+ server/object.h                |   1 +
+ server/protocol.def            |  28 +++
+ server/sock.c                  |  90 ++++++++-
+ 15 files changed, 840 insertions(+), 116 deletions(-)
+ create mode 100644 include/wine/fd_shm.h
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index e1b9c1c2..dc308232 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -7227,6 +7227,7 @@ NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+                 status = wine_server_call( req );
+             }
+             SERVER_END_REQ;
++            if (!status) add_file_port( info->CompletionPort );
+         }
+         else status = STATUS_INVALID_PARAMETER_3;
+         break;
+@@ -7612,7 +7613,7 @@ static BOOL async_write_proc( void *user, ULONG_PTR *info, unsigned int *status
+     return TRUE;
+ }
+ 
+-static void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info, unsigned int options )
++void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info, unsigned int options )
+ {
+     if (in_wow64_call() && !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))
+     {
+@@ -8893,7 +8894,7 @@ NTSTATUS read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_
+     }
+     else if (type == FD_TYPE_SOCKET)
+     {
+-        status = sock_read( handle, unix_handle, event, apc, apc_user, io, buffer, length );
++        status = sock_read( handle, unix_handle, options, event, apc, apc_user, io, buffer, length );
+         if (needs_close) close( unix_handle );
+         return status;
+     }
+@@ -9229,7 +9230,7 @@ NTSTATUS write_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+     }
+     else if (type == FD_TYPE_SOCKET)
+     {
+-        status = sock_write( handle, unix_handle, event, apc, apc_user, io, buffer, length );
++        status = sock_write( handle, unix_handle, options, event, apc, apc_user, io, buffer, length );
+         if (needs_close) close( unix_handle );
+         return status;
+     }
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 0f2c3f5f..8d5939c1 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -81,6 +81,7 @@
+ #include "winioctl.h"
+ #include "wine/server.h"
+ #include "wine/debug.h"
++#include "wine/fd_shm.h"
+ #include "unix_private.h"
+ #include "ddk/wdm.h"
+ 
+@@ -1271,6 +1272,97 @@ static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
+ }
+ 
+ 
++/***********************************************************************
++ * State of sockets that the server shares with us, see wine/fd_shm.h.  There is a second entry for each handle, which
++ * is valid as long as there is one in the fd cache.
++ */
++
++static LONG64 *fd_shm_cache[FD_CACHE_ENTRIES];   /* index of the entry, and its identifier in the upper half */
++static const struct fd_shm *fd_shm;
++
++/* caller must hold fd_cache_mutex */
++static BOOL map_fd_shm(void)
++{
++    static BOOL failed;
++    unsigned int size = 0;
++    int fd = -1;
++    void *ptr;
++
++    if (fd_shm) return TRUE;
++    if (failed) return FALSE;
++    failed = TRUE;
++    /* 32-bit systems don't have the address space to spare */
++    if (sizeof(void *) == sizeof(int) || getenv( "LSW_NO_SOCKET_CACHE" )) return FALSE;
++
++    SERVER_START_REQ( get_fd_shm )
++    {
++        if (!wine_server_call( req ))
++        {
++            size = reply->size;
++            fd = wine_server_receive_fd( reply->token );
++        }
++    }
++    SERVER_END_REQ;
++    if (fd == -1) return FALSE;
++
++    ptr = mmap( NULL, size, PROT_READ, MAP_SHARED | MAP_NORESERVE, fd, 0 );
++    close( fd );
++    if (ptr == MAP_FAILED) return FALSE;
++    __atomic_store_n( &fd_shm, ptr, __ATOMIC_RELEASE );
++    return TRUE;
++}
++
++/* caller must hold fd_cache_mutex, and add the fd to the cache afterwards */
++static void add_fd_shm_to_cache( HANDLE handle, unsigned int index, unsigned int id )
++{
++    unsigned int entry, idx = handle_to_index( handle, &entry );
++
++    if (entry >= FD_CACHE_ENTRIES || !index || !map_fd_shm()) return;
++    if (!fd_shm_cache[entry])
++    {
++        void *ptr = anon_mmap_alloc( FD_CACHE_BLOCK_SIZE * sizeof(LONG64), PROT_READ | PROT_WRITE );
++        if (ptr == MAP_FAILED) return;
++        __atomic_store_n( &fd_shm_cache[entry], ptr, __ATOMIC_RELEASE );
++    }
++    __atomic_store_n( &fd_shm_cache[entry][idx], index | (ULONG64)id << 32, __ATOMIC_RELEASE );
++}
++
++/***********************************************************************
++ *           get_socket_state
++ */
++void get_socket_state( HANDLE handle, struct socket_state *state )
++{
++    unsigned int entry, idx = handle_to_index( handle, &entry );
++    ULONG64 data = 0;
++
++    if (entry < FD_CACHE_ENTRIES && fd_shm_cache[entry])
++        data = __atomic_load_n( &fd_shm_cache[entry][idx], __ATOMIC_ACQUIRE );
++    state->shm = data ? fd_shm + (unsigned int)data : NULL;
++    state->id = data >> 32;
++    if (!(state->flags = get_socket_flags( state ))) return;
++    if (state->flags & FD_SHM_COMPLETION)
++    {
++        state->comp_key = state->shm->comp_key;
++        state->port = state->shm->port;
++        __atomic_thread_fence( __ATOMIC_ACQUIRE );
++        /* somebody else has closed the socket, and these can be the ones of another */
++        if (__atomic_load_n( &state->shm->id, __ATOMIC_RELAXED ) != state->id) state->flags = 0;
++    }
++}
++
++/***********************************************************************
++ *           get_socket_flags
++ */
++unsigned int get_socket_flags( const struct socket_state *state )
++{
++    unsigned int flags;
++
++    if (!state->shm) return 0;
++    flags = __atomic_load_n( &state->shm->flags, __ATOMIC_ACQUIRE );
++    return __atomic_load_n( &state->shm->id, __ATOMIC_ACQUIRE ) == state->id ? flags : 0;
++}
++
++
+ /***********************************************************************
+  *           add_fd_to_cache
+  *
+@@ -1349,6 +1441,7 @@ static int remove_fd_from_cache( HANDLE handle )
+         union fd_cache_entry cache;
+         cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
+         if (cache.s.type != FD_TYPE_INVALID) fd = cache.s.fd - 1;
++        if (fd_shm_cache[entry]) __atomic_store_n( &fd_shm_cache[entry][idx], 0, __ATOMIC_RELEASE );
+     }
+ 
+     return fd;
+@@ -1408,6 +1501,7 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                 access = reply->access;
+                 if ((fd = wine_server_receive_fd( wine_server_obj_handle( handle ))) != -1)
+                 {
++                    add_fd_shm_to_cache( handle, reply->shm, reply->shm_id );
+                     *needs_close = (!reply->cacheable ||
+                                     !add_fd_to_cache( handle, fd, reply->type,
+                                                       reply->access, reply->options ));
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index 9436e7e1..8a43d313 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -82,6 +82,7 @@
+ #include "wsipx.h"
+ #include "af_irda.h"
+ #include "wine/afd.h"
++#include "wine/fd_shm.h"
+ 
+ #include "unix_private.h"
+ 
+@@ -1031,8 +1032,104 @@ static BOOL is_icmp_over_dgram( int fd )
+ #endif
+ }
+ 
+-static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io,
+-                           int fd, struct async_recv_ioctl *async, int force_async )
++/* What there is to know about an operation on a socket.  Unless told otherwise, the event is one of ws2_32, which looks at
++ * it only if the operation is pending. */
++struct sock_io
++{
++    HANDLE           handle;
++    HANDLE           event;
++    BOOL             user_event;   /* can others wait for the event? */
++    PIO_APC_ROUTINE  apc;
++    void            *apc_user;
++    IO_STATUS_BLOCK *io;
++    int              fd;
++    unsigned int     options;      /* options that the socket has been created with */
++};
++
++/* Can we do it ourselves, if nothing on the socket is in the way? */
++static BOOL begin_fast_io( const struct sock_io *sock_io, const struct socket_state *state )
++{
++    if (sock_io->apc && (state->flags & FD_SHM_COMPLETION)) return FALSE;  /* that's an error */
++    if (!sock_io->event || !sock_io->user_event) return TRUE;
++    return has_inproc_events() && !NtResetEvent( sock_io->event, NULL );
++}
++
++/* Do what the server does at the end of an operation.  It has to be asked only for what we can't do. */
++static void finish_fast_io( const struct sock_io *sock_io, const struct socket_state *state, NTSTATUS status,
++                            ULONG_PTR information, unsigned int events )
++{
++    BOOL success = !NT_ERROR( status ), signaled = success && !sock_io->event;
++    unsigned int flags = 0;
++
++    if (success)
++    {
++        set_sync_iosb( sock_io->io, status, information, sock_io->options );
++
++        if (sock_io->apc) flags = SERVER_SOCKET_DONE_COMPLETE;
++        else if (sock_io->apc_user && (state->flags & FD_SHM_COMPLETION) && !(state->flags & FD_SHM_SKIP_COMPLETION) &&
++                 !post_file_completion( state->port, state->comp_key, (ULONG_PTR)sock_io->apc_user, status, information ))
++            flags = SERVER_SOCKET_DONE_COMPLETE;
++    }
++
++    if (!(state->flags & FD_SHM_SKIP_SET_EVENT) &&
++        ((state->flags & FD_SHM_SYNC_SHARED) || !!(state->flags & FD_SHM_SIGNALED) != signaled))
++    {
++        /* most sockets are reset once and never signaled, that isn't worth an fd for the sync object */
++        if (flags || (!signaled && !(state->flags & FD_SHM_SYNC_SHARED)) ||
++            !set_file_signaled( sock_io->handle, signaled ))
++            flags |= signaled ? SERVER_SOCKET_DONE_SIGNAL : SERVER_SOCKET_DONE_RESET;
++    }
++
++    if (flags || events)
++    {
++        SERVER_START_REQ( finish_socket_io )
++        {
++            req->handle      = wine_server_obj_handle( sock_io->handle );
++            req->flags       = flags;
++            req->events      = events;
++            req->status      = status;
++            req->iosb        = iosb_client_ptr( sock_io->io );
++            req->apc         = wine_server_client_ptr( sock_io->apc );
++            req->apc_context = wine_server_client_ptr( sock_io->apc_user );
++            req->information = information;
++            wine_server_call( req );
++        }
++        SERVER_END_REQ;
++    }
++
++    if (success && sock_io->event && sock_io->user_event) NtSetEvent( sock_io->event, NULL );
++}
++
++/* Receive what is there without asking the server.  Returns STATUS_PENDING if it has to be asked. */
++static NTSTATUS sock_fast_recv( const struct sock_io *sock_io, struct async_recv_ioctl *async, BOOL force_async )
++{
++    struct socket_state state;
++    ULONG_PTR information = 0;
++    unsigned int i, flags;
++    SIZE_T size = 0;
++    NTSTATUS status;
++
++    get_socket_state( sock_io->handle, &state );
++    if (!(state.flags & FD_SHM_RECV) || (async->unix_flags & MSG_OOB)) return STATUS_PENDING;
++    for (i = 0; i < async->count; i++) size += async->iov[i].iov_len;
++    if (!size) return STATUS_PENDING;
++    if (!begin_fast_io( sock_io, &state )) return STATUS_PENDING;
++
++    async->icmp_over_dgram = FALSE;
++    async->ctrlrecv_options = state.flags >> FD_SHM_RECV_OPTIONS_SHIFT;
++    status = try_recv( sock_io->fd, async, &information );
++
++    if (status == STATUS_DEVICE_NOT_READY && (force_async || !(state.flags & FD_SHM_NONBLOCKING))) return STATUS_PENDING;
++    /* the end of the connection, or an error that the server has seen */
++    if (!status && !information && (state.flags & FD_SHM_STREAM)) return STATUS_PENDING;
++
++    /* the program can have been told only now about the data that we have got */
++    flags = (state.flags | get_socket_flags( &state )) & FD_SHM_READ_REPORTED;
++    finish_fast_io( sock_io, &state, status, information, flags ? AFD_POLL_READ : 0 );
++    return status;
++}
++
++static NTSTATUS sock_recv( const struct sock_io *sock_io, struct async_recv_ioctl *async, int force_async )
+ {
+     HANDLE wait_handle;
+     BOOL nonblocking;
+@@ -1048,10 +1145,18 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+         }
+     }
+ 
++    if ((status = sock_fast_recv( sock_io, async, force_async )) != STATUS_PENDING)
++    {
++        release_fileio( &async->io );
++        return status;
++    }
++    async->icmp_over_dgram = is_icmp_over_dgram( sock_io->fd );
++
+     SERVER_START_REQ( recv_socket )
+     {
+         req->force_async = force_async;
+-        req->async  = server_async( handle, &async->io, event, apc, apc_user, iosb_client_ptr(io) );
++        req->async  = server_async( sock_io->handle, &async->io, sock_io->event, sock_io->apc, sock_io->apc_user,
++                                    iosb_client_ptr( sock_io->io ));
+         req->oob    = !!(async->unix_flags & MSG_OOB);
+         status = wine_server_call( req );
+         wait_handle = wine_server_ptr_handle( reply->wait );
+@@ -1068,10 +1173,10 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+     {
+         ULONG_PTR information;
+ 
+-        status = try_recv( fd, async, &information );
++        status = try_recv( sock_io->fd, async, &information );
+         if (status == STATUS_DEVICE_NOT_READY && (force_async || !nonblocking))
+             status = STATUS_PENDING;
+-        set_async_direct_result( &wait_handle, options, io, status, information, FALSE );
++        set_async_direct_result( &wait_handle, options, sock_io->io, status, information, FALSE );
+     }
+ 
+     if (status != STATUS_PENDING)
+@@ -1082,8 +1187,7 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+ }
+ 
+ 
+-static NTSTATUS sock_ioctl_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io,
+-                                 int fd, const void *buffers_ptr, unsigned int count, WSABUF *control,
++static NTSTATUS sock_ioctl_recv( const struct sock_io *sock_io, const void *buffers_ptr, unsigned int count, WSABUF *control,
+                                  struct WS_sockaddr *addr, int *addr_len, unsigned int *ret_flags, int unix_flags, int force_async )
+ {
+     struct async_recv_ioctl *async;
+@@ -1094,16 +1198,16 @@ static NTSTATUS sock_ioctl_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
+     {
+         int oobinline;
+         socklen_t len = sizeof(oobinline);
+-        if (!getsockopt( fd, SOL_SOCKET, SO_OOBINLINE, (char *)&oobinline, &len ) && oobinline)
++        if (!getsockopt( sock_io->fd, SOL_SOCKET, SO_OOBINLINE, (char *)&oobinline, &len ) && oobinline)
+             return STATUS_INVALID_PARAMETER;
+     }
+ 
+     async_size = offsetof( struct async_recv_ioctl, iov[count] );
+ 
+-    if (!(async = (struct async_recv_ioctl *)alloc_fileio( async_size, async_recv_proc, handle )))
++    if (!(async = (struct async_recv_ioctl *)alloc_fileio( async_size, async_recv_proc, sock_io->handle )))
+         return STATUS_NO_MEMORY;
+ 
+-    async->handle = handle;
++    async->handle = sock_io->handle;
+     async->count = count;
+     if (in_wow64_call())
+     {
+@@ -1130,17 +1234,18 @@ static NTSTATUS sock_ioctl_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
+     async->addr = addr;
+     async->addr_len = addr_len;
+     async->ret_flags = ret_flags;
+-    async->icmp_over_dgram = is_icmp_over_dgram( fd );
++    async->icmp_over_dgram = FALSE;
+     async->ctrlrecv_options = 0;
+ 
+-    return sock_recv( handle, event, apc, apc_user, io, fd, async, force_async );
++    return sock_recv( sock_io, async, force_async );
+ }
+ 
+ 
+-NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
++NTSTATUS sock_read( HANDLE handle, int fd, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc,
+                     void *apc_user, IO_STATUS_BLOCK *io, void *buffer, ULONG length )
+ {
+     static const DWORD async_size = offsetof( struct async_recv_ioctl, iov[1] );
++    struct sock_io sock_io = { handle, event, TRUE, apc, apc_user, io, fd, options };
+     struct async_recv_ioctl *async;
+ 
+     if (!(async = (struct async_recv_ioctl *)alloc_fileio( async_size, async_recv_proc, handle )))
+@@ -1154,10 +1259,10 @@ NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
+     async->addr = NULL;
+     async->addr_len = NULL;
+     async->ret_flags = NULL;
+-    async->icmp_over_dgram = is_icmp_over_dgram( fd );
++    async->icmp_over_dgram = FALSE;
+     async->ctrlrecv_options = 0;
+ 
+-    return sock_recv( handle, event, apc, apc_user, io, fd, async, 1 );
++    return sock_recv( &sock_io, async, 1 );
+ }
+ 
+ 
+@@ -1171,10 +1276,8 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
+     socklen_t len = sizeof(sock_type);
+     ssize_t ret;
+ 
+-    getsockopt(fd, SOL_SOCKET, SO_TYPE, &sock_type, &len);
+-
+     memset( &hdr, 0, sizeof(hdr) );
+-    if (async->addr && sock_type != SOCK_STREAM)
++    if (async->addr && !getsockopt( fd, SOL_SOCKET, SO_TYPE, &sock_type, &len ) && sock_type != SOCK_STREAM)
+     {
+         hdr.msg_name = &unix_addr;
+         hdr.msg_namelen = sockaddr_to_unix( async->addr, async->addr_len, &unix_addr );
+@@ -1380,8 +1483,95 @@ static void sock_save_icmp_id( struct async_send_ioctl *async )
+     SERVER_END_REQ;
+ }
+ 
+-static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+-                           IO_STATUS_BLOCK *io, int fd, struct async_send_ioctl *async, unsigned int server_flags )
++static NTSTATUS sock_send( const struct sock_io *sock_io, struct async_send_ioctl *async, unsigned int server_flags );
++
++/* If we had a short write and the socket is nonblocking (and we are
++ * not trying to force the operation to be asynchronous), return
++ * success, pretened we've written everything to the socket and queue writing
++ * remaining data. Windows never reports partial write in this case and queues
++ * virtually unlimited amount of data for background write in this case. */
++static NTSTATUS queue_remaining_data( const struct sock_io *sock_io, struct async_send_ioctl *async )
++{
++    struct iovec *iov = async->iov + async->iov_cursor;
++    SIZE_T data_size = 0, async_size, addr_size = max( 0, async->addr_len );
++    unsigned int i, iov_count = async->count - async->iov_cursor;
++    struct sock_io rem_sock_io = { sock_io->handle };
++    struct async_send_ioctl *rem_async;
++    NTSTATUS status;
++    char *p;
++
++    TRACE( "Short write, queueing remaining data.\n" );
++    for (i = 0; i < iov_count; ++i)
++        data_size += iov[i].iov_len;
++
++    async_size = offsetof( struct async_send_ioctl, iov[1] ) + data_size + addr_size
++                 + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
++    if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, sock_io->handle )))
++        return STATUS_NO_MEMORY;
++
++    /* Use a local copy of socket fd so the async send works after socket handle is closed. */
++    rem_async->handle = sock_io->handle;
++    rem_async->fd = dup( sock_io->fd );
++    rem_async->count = 1;
++    p = (char *)rem_async + offsetof( struct async_send_ioctl, iov[1] );
++    rem_async->iov[0].iov_base = p;
++    rem_async->iov[0].iov_len = data_size;
++    for (i = 0; i < iov_count; ++i)
++    {
++        memcpy( p, iov[i].iov_base, iov[i].iov_len );
++        p += iov[i].iov_len;
++    }
++    rem_async->unix_flags = async->unix_flags;
++    memcpy( p, async->addr, addr_size );
++    rem_async->addr = (const struct WS_sockaddr *)p;
++    rem_async->control = async->control;
++    p += addr_size;
++    rem_async->addr_len = async->addr_len;
++    rem_async->iov_cursor = 0;
++    rem_async->sent_len = 0;
++    rem_sock_io.fd = sock_io->fd;
++    rem_sock_io.io = (IO_STATUS_BLOCK *)p;
++    p += sizeof(IO_STATUS_BLOCK);
++    rem_sock_io.io->Pointer = p;
++    p += sizeof(IO_STATUS_BLOCK32);
++    status = sock_send( &rem_sock_io, rem_async, SERVER_SOCKET_IO_FORCE_ASYNC | SERVER_SOCKET_IO_SYSTEM );
++    if (status == STATUS_PENDING) status = STATUS_SUCCESS;
++    if (!status)
++    {
++        async->sent_len += data_size;
++        async->iov_cursor = async->count;
++    }
++    else ERR( "Remaining write queue failed, status %#x.\n", status );
++    return status;
++}
++
++/* Send without asking the server, if nothing else is to be sent before.  Returns STATUS_PENDING if it has to be asked,
++ * which is also the case if there isn't enough room.  A part of the data can have been sent then. */
++static NTSTATUS sock_fast_send( const struct sock_io *sock_io, struct async_send_ioctl *async, unsigned int server_flags )
++{
++    struct socket_state state;
++    unsigned int status;
++
++    if (server_flags & SERVER_SOCKET_IO_SYSTEM) return STATUS_PENDING;
++    get_socket_state( sock_io->handle, &state );
++    if (!(state.flags & FD_SHM_SEND)) return STATUS_PENDING;
++    if (!begin_fast_io( sock_io, &state )) return STATUS_PENDING;
++
++    status = try_send( sock_io->fd, async );
++    hack_update_status( sock_io->handle, &status );
++
++    if (status == STATUS_DEVICE_NOT_READY)
++    {
++        if ((server_flags & SERVER_SOCKET_IO_FORCE_ASYNC) || !(state.flags & FD_SHM_NONBLOCKING)) return STATUS_PENDING;
++        if (async->sent_len) status = queue_remaining_data( sock_io, async );
++    }
++
++    /* the program is told that it can send again only after it couldn't */
++    finish_fast_io( sock_io, &state, status, async->sent_len, status ? AFD_POLL_WRITE : 0 );
++    return status;
++}
++
++static NTSTATUS sock_send( const struct sock_io *sock_io, struct async_send_ioctl *async, unsigned int server_flags )
+ {
+     static BOOL tell_address;  /* there are filters that the server has to ask about it */
+     HANDLE wait_handle;
+@@ -1389,13 +1579,22 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+     unsigned int status;
+     ULONG options;
+ 
++    if ((status = sock_fast_send( sock_io, async, server_flags )) != STATUS_PENDING)
++    {
++        if (async->fd != -1) close( async->fd );
++        release_fileio( &async->io );
++        return status;
++    }
++
++    if (async->sent_len) server_flags |= SERVER_SOCKET_IO_STARTED;
+     if (async->addr && async->addr_len > 0) server_flags |= SERVER_SOCKET_IO_ADDRESS;
+     for (;;)
+     {
+         SERVER_START_REQ( send_socket )
+         {
+             req->flags = server_flags;
+-            req->async  = server_async( handle, &async->io, event, apc, apc_user, iosb_client_ptr(io) );
++            req->async  = server_async( sock_io->handle, &async->io, sock_io->event, sock_io->apc, sock_io->apc_user,
++                                        iosb_client_ptr( sock_io->io ));
+             if (tell_address && (server_flags & SERVER_SOCKET_IO_ADDRESS))
+                 wine_server_add_data( req, async->addr, async->addr_len );
+             status = wine_server_call( req );
+@@ -1411,83 +1610,21 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+     /* the server currently will never succeed immediately */
+     assert(status == STATUS_ALERTED || status == STATUS_PENDING || NT_ERROR(status));
+ 
+-    if (!NT_ERROR(status) && is_icmp_over_dgram( fd ))
++    if (!NT_ERROR(status) && is_icmp_over_dgram( sock_io->fd ))
+         sock_save_icmp_id( async );
+ 
+     if (status == STATUS_ALERTED)
+     {
+-        status = try_send( fd, async );
+-        hack_update_status( handle, &status );
++        status = try_send( sock_io->fd, async );
++        hack_update_status( sock_io->handle, &status );
+ 
+         if (status == STATUS_DEVICE_NOT_READY && ((server_flags & SERVER_SOCKET_IO_FORCE_ASYNC) || !nonblocking))
+             status = STATUS_PENDING;
+ 
+-        /* If we had a short write and the socket is nonblocking (and we are
+-         * not trying to force the operation to be asynchronous), return
+-         * success, pretened we've written everything to the socket and queue writing
+-         * remaining data. Windows never reports partial write in this case and queues
+-         * virtually unlimited amount of data for background write in this case. */
+         if (status == STATUS_DEVICE_NOT_READY && async->sent_len && async->iov_cursor < async->count)
+-        {
+-            struct iovec *iov = async->iov + async->iov_cursor;
+-            SIZE_T data_size, async_size, addr_size;
+-            struct async_send_ioctl *rem_async;
+-            unsigned int i, iov_count;
+-            IO_STATUS_BLOCK *rem_io;
+-            char *p;
+-
+-            TRACE( "Short write, queueing remaining data.\n" );
+-            data_size = 0;
+-            iov_count = async->count - async->iov_cursor;
+-            for (i = 0; i < iov_count; ++i)
+-                data_size += iov[i].iov_len;
+-
+-            addr_size = max( 0, async->addr_len );
+-            async_size = offsetof( struct async_send_ioctl, iov[1] ) + data_size + addr_size
+-                         + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
+-            if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, handle )))
+-            {
+-                status = STATUS_NO_MEMORY;
+-            }
+-            else
+-            {
+-                /* Use a local copy of socket fd so the async send works after socket handle is closed. */
+-                rem_async->handle = handle;
+-                rem_async->fd = dup( fd );
+-                rem_async->count = 1;
+-                p = (char *)rem_async + offsetof( struct async_send_ioctl, iov[1] );
+-                rem_async->iov[0].iov_base = p;
+-                rem_async->iov[0].iov_len = data_size;
+-                for (i = 0; i < iov_count; ++i)
+-                {
+-                    memcpy( p, iov[i].iov_base, iov[i].iov_len );
+-                    p += iov[i].iov_len;
+-                }
+-                rem_async->unix_flags = async->unix_flags;
+-                memcpy( p, async->addr, addr_size );
+-                rem_async->addr = (const struct WS_sockaddr *)p;
+-                rem_async->control = async->control;
+-                p += addr_size;
+-                rem_async->addr_len = async->addr_len;
+-                rem_async->iov_cursor = 0;
+-                rem_async->sent_len = 0;
+-                rem_io = (IO_STATUS_BLOCK *)p;
+-                p += sizeof(IO_STATUS_BLOCK);
+-                rem_io->Pointer = p;
+-                p += sizeof(IO_STATUS_BLOCK32);
+-                status = sock_send( handle, NULL, NULL, NULL, rem_io, fd, rem_async,
+-                                    SERVER_SOCKET_IO_FORCE_ASYNC | SERVER_SOCKET_IO_SYSTEM );
+-                if (status == STATUS_PENDING) status = STATUS_SUCCESS;
+-                if (!status)
+-                {
+-                    async->sent_len += data_size;
+-                    async->iov_cursor = async->count;
+-                }
+-                else ERR( "Remaining write queue failed, status %#x.\n", status );
+-            }
+-        }
++            status = queue_remaining_data( sock_io, async );
+ 
+-        set_async_direct_result( &wait_handle, options, io, status, async->sent_len, FALSE );
++        set_async_direct_result( &wait_handle, options, sock_io->io, status, async->sent_len, FALSE );
+     }
+ 
+     if (status != STATUS_PENDING)
+@@ -1500,8 +1637,7 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+     return status;
+ }
+ 
+-static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+-                                 IO_STATUS_BLOCK *io, int fd, const void *buffers_ptr, const void *control_ptr,
++static NTSTATUS sock_ioctl_send( const struct sock_io *sock_io, const void *buffers_ptr, const void *control_ptr,
+                                  unsigned int count, const struct WS_sockaddr *addr, unsigned int addr_len,
+                                  int unix_flags, int force_async )
+ {
+@@ -1511,10 +1647,10 @@ static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
+ 
+     async_size = offsetof( struct async_send_ioctl, iov[count] );
+ 
+-    if (!(async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, handle )))
++    if (!(async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, sock_io->handle )))
+         return STATUS_NO_MEMORY;
+ 
+-    async->handle = handle;
++    async->handle = sock_io->handle;
+     async->count = count;
+     async->control.len = 0;
+     if (in_wow64_call())
+@@ -1566,14 +1702,15 @@ static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
+     async->iov_cursor = 0;
+     async->sent_len = 0;
+ 
+-    return sock_send( handle, event, apc, apc_user, io, fd, async, force_async ? SERVER_SOCKET_IO_FORCE_ASYNC : 0 );
++    return sock_send( sock_io, async, force_async ? SERVER_SOCKET_IO_FORCE_ASYNC : 0 );
+ }
+ 
+ 
+-NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
++NTSTATUS sock_write( HANDLE handle, int fd, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc,
+                      void *apc_user, IO_STATUS_BLOCK *io, const void *buffer, ULONG length )
+ {
+     static const DWORD async_size = offsetof( struct async_send_ioctl, iov[1] );
++    struct sock_io sock_io = { handle, event, TRUE, apc, apc_user, io, fd, options };
+     struct async_send_ioctl *async;
+ 
+     if (!(async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, handle )))
+@@ -1591,7 +1728,7 @@ NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
+     async->sent_len = 0;
+     async->control.len = 0;
+ 
+-    return sock_send( handle, event, apc, apc_user, io, fd, async, SERVER_SOCKET_IO_FORCE_ASYNC );
++    return sock_send( &sock_io, async, SERVER_SOCKET_IO_FORCE_ASYNC );
+ }
+ 
+ 
+@@ -2359,10 +2496,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ 
+         case IOCTL_AFD_RECV:
+         {
++            struct sock_io sock_io = { handle, event, TRUE, apc, apc_user, io };
+             struct afd_recv_params params;
+             int unix_flags = 0;
+ 
+-            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
++            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &sock_io.options )))
+                 return status;
+ 
+             if (out_size) FIXME( "unexpected output size %u\n", out_size );
+@@ -2411,7 +2549,8 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+                 unix_flags |= MSG_PEEK;
+             if (params.msg_flags & AFD_MSG_WAITALL)
+                 FIXME( "MSG_WAITALL is not supported\n" );
+-            status = sock_ioctl_recv( handle, event, apc, apc_user, io, fd, params.buffers, params.count, NULL,
++            sock_io.fd = fd;
++            status = sock_ioctl_recv( &sock_io, params.buffers, params.count, NULL,
+                                       NULL, NULL, NULL, unix_flags, !!(params.recv_flags & AFD_RECV_FORCE_ASYNC) );
+             if (needs_close) close( fd );
+             return status;
+@@ -2419,11 +2558,12 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ 
+         case IOCTL_AFD_WINE_RECVMSG:
+         {
++            struct sock_io sock_io = { handle, event, FALSE, apc, apc_user, io };
+             struct afd_recvmsg_params *params = in_buffer;
+             unsigned int *ws_flags = u64_to_user_ptr(params->ws_flags_ptr);
+             int unix_flags = 0;
+ 
+-            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
++            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &sock_io.options )))
+                 return status;
+ 
+             if (in_size < sizeof(*params))
+@@ -2438,7 +2578,9 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+                 unix_flags |= MSG_PEEK;
+             if (*ws_flags & WS_MSG_WAITALL)
+                 FIXME( "MSG_WAITALL is not supported\n" );
+-            status = sock_ioctl_recv( handle, event, apc, apc_user, io, fd, u64_to_user_ptr(params->buffers_ptr),
++            sock_io.fd = fd;
++            sock_io.user_event = params->force_async;
++            status = sock_ioctl_recv( &sock_io, u64_to_user_ptr(params->buffers_ptr),
+                                       params->count, u64_to_user_ptr(params->control_ptr),
+                                       u64_to_user_ptr(params->addr_ptr), u64_to_user_ptr(params->addr_len_ptr),
+                                       ws_flags, unix_flags, params->force_async );
+@@ -2448,10 +2590,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ 
+         case IOCTL_AFD_WINE_SENDMSG:
+         {
++            struct sock_io sock_io = { handle, event, FALSE, apc, apc_user, io };
+             const struct afd_sendmsg_params *params = in_buffer;
+             int unix_flags = 0;
+ 
+-            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
++            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &sock_io.options )))
+                 return status;
+ 
+             if (in_size < sizeof(*params))
+@@ -2466,7 +2609,9 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+                 WARN( "ignoring MSG_PARTIAL\n" );
+             if (params->ws_flags & ~(WS_MSG_OOB | WS_MSG_PARTIAL))
+                 FIXME( "unknown flags %#x\n", params->ws_flags );
+-            status = sock_ioctl_send( handle, event, apc, apc_user, io, fd, u64_to_user_ptr( params->buffers_ptr ),
++            sock_io.fd = fd;
++            sock_io.user_event = params->force_async;
++            status = sock_ioctl_send( &sock_io, u64_to_user_ptr( params->buffers_ptr ),
+                                       u64_to_user_ptr( params->control_ptr ),
+                                       params->count, u64_to_user_ptr( params->addr_ptr ), params->addr_len,
+                                       unix_flags, params->force_async );
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index e4efabe0..1ebc7f17 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -650,12 +650,18 @@ static NTSTATUS lsw_port_post( int port, ULONG_PTR key, ULONG_PTR value, NTSTATU
+     return STATUS_SUCCESS;
+ }
+ 
++/* what a port can be recognized by, or 0 */
++static ULONG64 lsw_port_id( const struct lsw_object *port )
++{
++    return port->slot ? port->slot->id : 0;
++}
++
+ /* Is the current thread associated with the port? That matters if both a packet and a user APC
+  * are available: the APC goes first, unless the thread has removed packets from the port before. */
+ static BOOL lsw_port_associate( const struct lsw_object *port, BOOL alerted )
+ {
+     struct ntdll_thread_data *data = ntdll_get_thread_data();
+-    ULONG64 id = port->slot ? port->slot->id : 0;
++    ULONG64 id = lsw_port_id( port );
+ 
+     if (id && data->lsw_port == id) return TRUE;
+     if (alerted) return FALSE;
+@@ -883,6 +889,11 @@ static NTSTATUS lsw_port_remove( int fd, const struct lsw_object *port, FILE_IO_
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
++static ULONG64 lsw_port_id( const struct lsw_object *port )
++{
++    return 0;
++}
++
+ static NTSTATUS lsw_port_query( int port, ULONG *depth )
+ {
+     return STATUS_NOT_IMPLEMENTED;
+@@ -1681,6 +1692,82 @@ static NTSTATUS inproc_query_completion( HANDLE handle, ULONG *depth )
+     return ret;
+ }
+ 
++/* The ports that files of this process belong to.  Entries can be wrong when several threads change them, so they
++ * have to be checked. */
++static struct
++{
++    ULONG64 id;
++    HANDLE  handle;
++} file_ports[16];
++
++/* remember a port that a file has been associated with */
++void add_file_port( HANDLE port )
++{
++    static LONG next;
++    struct inproc_sync stack, *sync;
++    unsigned int i;
++    ULONG64 id;
++
++    if (!use_lsw_ports() || get_inproc_sync( port, INPROC_SYNC_PORT, 0, &stack, &sync )) return;
++    id = lsw_port_id( &sync->lsw );
++    release_inproc_sync( sync );
++    if (!id) return;
++
++    for (i = 0; i < ARRAY_SIZE(file_ports); i++) if (file_ports[i].id == id) break;
++    if (i == ARRAY_SIZE(file_ports)) i = (InterlockedIncrement( &next ) - 1) % ARRAY_SIZE(file_ports);
++    file_ports[i].handle = port;
++    __atomic_store_n( &file_ports[i].id, id, __ATOMIC_RELEASE );
++}
++
++/* Queue a packet to the port of a file; returns FALSE if the server has to do it. */
++BOOL post_file_completion( ULONG64 port, ULONG_PTR key, ULONG_PTR value, NTSTATUS status, SIZE_T count )
++{
++    struct inproc_sync stack, *sync;
++    unsigned int i;
++    BOOL ret;
++
++    if (!port || !use_lsw_ports()) return FALSE;
++    for (i = 0; i < ARRAY_SIZE(file_ports); i++)
++        if (__atomic_load_n( &file_ports[i].id, __ATOMIC_ACQUIRE ) == port) break;
++    if (i == ARRAY_SIZE(file_ports)) return FALSE;
++
++    /* the handle can have been closed */
++    if (!(sync = get_cached_inproc_sync( file_ports[i].handle )))
++    {
++        if (get_inproc_sync( file_ports[i].handle, INPROC_SYNC_PORT, 0, &stack, &sync ))
++        {
++            file_ports[i].id = 0;
++            return FALSE;
++        }
++    }
++    ret = sync->type == INPROC_SYNC_PORT && lsw_port_id( &sync->lsw ) == port &&
++          !lsw_port_post( sync->fd, key, value, status, count );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++/* can events be changed without a request? */
++BOOL has_inproc_events(void)
++{
++    return do_fsync() || inproc_device_fd >= 0;
++}
++
++/* Set the state of a file itself, for threads that wait for it; returns FALSE if the server has to do it. */
++BOOL set_file_signaled( HANDLE handle, BOOL signaled )
++{
++    struct inproc_sync stack, *sync;
++    unsigned int state;
++    NTSTATUS ret;
++
++    if (do_fsync() || inproc_device_fd < 0) return FALSE;
++    if (get_inproc_sync( handle, INPROC_SYNC_INTERNAL, 0, &stack, &sync )) return FALSE;
++    if (lsw_query_count( &sync->lsw, &state ) && state == signaled) ret = STATUS_SUCCESS;
++    else if ((ret = lsw_change_event( &sync->lsw, signaled, NULL )) == STATUS_NOT_IMPLEMENTED)
++        ret = signaled ? linux_set_event_obj( sync->fd, NULL ) : linux_reset_event_obj( sync->fd, NULL );
++    release_inproc_sync( sync );
++    return !ret;
++}
++
+ /* these three return STATUS_NOT_IMPLEMENTED if the server is responsible for the timer */
+ 
+ static NTSTATUS inproc_set_timer( HANDLE handle, LONGLONG when, ULONG period, BOOLEAN *state )
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 74638986..82d90404 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -213,6 +213,23 @@ extern BOOL has_lsw_syscalls(void);
+ extern timeout_t server_start_time;
+ extern sigset_t server_block_set;
+ extern pthread_mutex_t fd_cache_mutex;
++
++/* what the server tells us about a socket, see wine/fd_shm.h */
++struct socket_state
++{
++    const struct fd_shm *shm;      /* entry of the socket, or NULL */
++    unsigned int         id;       /* identifier that it has as long as it's the one of this socket */
++    unsigned int         flags;    /* FD_SHM_* flags, or 0 if there is no entry */
++    ULONG64              comp_key; /* key for the completion port, valid if there is FD_SHM_COMPLETION */
++    ULONG64              port;     /* and the identifier of the port */
++};
++
++extern void get_socket_state( HANDLE handle, struct socket_state *state );
++extern unsigned int get_socket_flags( const struct socket_state *state );
++extern BOOL has_inproc_events(void);
++extern BOOL set_file_signaled( HANDLE handle, BOOL signaled );
++extern void add_file_port( HANDLE port );
++extern BOOL post_file_completion( ULONG64 port, ULONG_PTR key, ULONG_PTR value, NTSTATUS status, SIZE_T count );
+ extern struct _KUSER_SHARED_DATA *user_shared_data;
+ extern ULONG process_cookie;
+ 
+@@ -433,16 +450,17 @@ extern NTSTATUS serial_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROU
+ extern NTSTATUS serial_FlushBuffersFile( int fd );
+ extern NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io,
+                             UINT code, void *in_buffer, UINT in_size, void *out_buffer, UINT out_size );
+-extern NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+-                           IO_STATUS_BLOCK *io, void *buffer, ULONG length );
+-extern NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+-                            IO_STATUS_BLOCK *io, const void *buffer, ULONG length );
++extern NTSTATUS sock_read( HANDLE handle, int fd, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc,
++                           void *apc_user, IO_STATUS_BLOCK *io, void *buffer, ULONG length );
++extern NTSTATUS sock_write( HANDLE handle, int fd, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc,
++                            void *apc_user, IO_STATUS_BLOCK *io, const void *buffer, ULONG length );
+ extern NTSTATUS tape_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                       IO_STATUS_BLOCK *io, UINT code, void *in_buffer,
+                                       UINT in_size, void *out_buffer, UINT out_size );
+ 
+ extern struct async_fileio *alloc_fileio( DWORD size, async_callback_t callback, HANDLE handle );
+ extern void release_fileio( struct async_fileio *io );
++extern void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info, unsigned int options );
+ extern NTSTATUS errno_to_status( int err );
+ extern unsigned int open_driver_pe_file( OBJECT_ATTRIBUTES *attr, HANDLE *handle );
+ extern unsigned int get_driver_section_file( HANDLE file, ACCESS_MASK access, ULONG sec_flags, const LARGE_INTEGER *size,
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 76105aee..caaafbde 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1032,6 +1032,7 @@ SOURCES = \
+ 	wine/dplaysp.h \
+ 	wine/epm.idl \
+ 	wine/exception.h \
++	wine/fd_shm.h \
+ 	wine/file_filter.h \
+ 	wine/filter_info.h \
+ 	wine/fil_data.idl \
+diff --git a/include/wine/fd_shm.h b/include/wine/fd_shm.h
+new file mode 100644
+index 00000000..4c672f4c
+--- /dev/null
++++ b/include/wine/fd_shm.h
+@@ -0,0 +1,60 @@
++/*
++ * The state of sockets in memory that the server shares with all processes
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINE_FD_SHM_H
++#define __WINE_WINE_FD_SHM_H
++
++/* There is an entry for each socket that a process can have a file descriptor of.  It tells whether data can be
++ * sent or received right away, without asking the server first.  Processes map the entries read-only, so there is
++ * nothing that they could leave behind in a wrong state.
++ *
++ * The server changes an entry before it replies to the request that is the reason for the change.  So what a
++ * program has done before, in whatever process, is always taken into account.  Between threads that use a socket
++ * at the same time there is no order that could be relied on, with or without requests.
++ *
++ * An entry is used again when the socket is gone, with another identifier.  The server changes that while there are no
++ * flags, so what has been read is right if the identifier is still the same afterwards. */
++
++#define FD_SHM_MAX_SIZE 0x400000  /* address space that is reserved for the entries; sockets beyond that have none */
++
++struct fd_shm
++{
++    unsigned int     flags;       /* FD_SHM_* flags */
++    unsigned int     id;          /* identifier, or 0 if the entry isn't used */
++    unsigned __int64 comp_key;    /* key for the completion port, valid if there is FD_SHM_COMPLETION */
++    unsigned __int64 port;        /* identifier of the port if it's one of the kernel module, or 0 */
++    unsigned __int64 pad[5];      /* fill the cache line */
++};
++
++#define FD_SHM_STREAM          0x00000001  /* TCP */
++#define FD_SHM_DGRAM           0x00000002  /* UDP */
++#define FD_SHM_SEND            0x00000004  /* nothing is in the way of sending data */
++#define FD_SHM_RECV            0x00000008  /* nor of receiving it */
++#define FD_SHM_NONBLOCKING     0x00000010
++#define FD_SHM_READ_REPORTED   0x00000020  /* the program has got AFD_POLL_READ and gets it again after a receive */
++#define FD_SHM_COMPLETION      0x00000040  /* there is a completion port */
++#define FD_SHM_SKIP_COMPLETION 0x00000080  /* it doesn't get what succeeds at once */
++#define FD_SHM_SKIP_SET_EVENT  0x00000100  /* the socket itself is never signaled */
++#define FD_SHM_SIGNALED        0x00000200  /* the socket itself is signaled */
++#define FD_SHM_SYNC_SHARED     0x00000400  /* but processes can have changed that */
++#define FD_SHM_RECV_OPTIONS    0xffff0000  /* SERVER_SOCKET_RECV_* flags */
++#define FD_SHM_RECV_OPTIONS_SHIFT 16
++
++#endif /* __WINE_WINE_FD_SHM_H */
+diff --git a/server/async.c b/server/async.c
+index 9f085416..f637897d 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -689,6 +689,31 @@ void async_set_result( struct object *obj, unsigned int status, apc_param_t tota
+     }
+ }
+ 
++/* tell the current thread or the completion port about an operation that has succeeded without an async */
++void fd_complete_io( struct fd *fd, client_ptr_t iosb, client_ptr_t apc, apc_param_t apc_context,
++                     unsigned int status, apc_param_t information )
++{
++    struct completion *completion;
++    apc_param_t key;
++
++    if (apc)
++    {
++        union apc_call data;
++        memset( &data, 0, sizeof(data) );
++        data.type         = APC_USER;
++        data.user.func    = apc;
++        data.user.args[0] = apc_context;
++        data.user.args[1] = iosb;
++        thread_queue_apc( NULL, current, NULL, &data );
++    }
++    else if (apc_context && !(get_fd_comp_flags( fd ) & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) &&
++             (completion = fd_get_completion( fd, &key )))
++    {
++        add_completion( completion, key, apc_context, status, information );
++        release_object( completion );
++    }
++}
++
+ int async_queue_has_waiting_asyncs( struct async_queue *queue )
+ {
+     struct async *async;
+diff --git a/server/completion.c b/server/completion.c
+index e3ddd8d6..14b2bf89 100644
+--- a/server/completion.c
++++ b/server/completion.c
+@@ -332,6 +332,12 @@ struct completion *get_completion_obj( struct process *process, obj_handle_t han
+     return (struct completion *) get_handle_obj( process, handle, access, &completion_ops );
+ }
+ 
++/* what a client can recognize the port by, or 0 if packets can only be queued by us */
++unsigned __int64 get_completion_id( struct completion *completion )
++{
++    return inproc_port_id( completion->sync );
++}
++
+ static void queue_completion_msg( struct completion *completion, struct comp_msg *msg )
+ {
+     struct completion_wait *wait;
+diff --git a/server/fd.c b/server/fd.c
+index e56cb8c2..e36eab5b 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -33,6 +33,7 @@
+ #include <stdlib.h>
+ #include <stdint.h>
+ #include <poll.h>
++#include <sys/mman.h>
+ #ifdef HAVE_LINUX_MAJOR_H
+ #include <linux/major.h>
+ #endif
+@@ -106,6 +107,7 @@
+ #include "winioctl.h"
+ #include "ddk/ntifs.h"
+ #include "ddk/wdm.h"
++#include "wine/fd_shm.h"
+ 
+ #if defined(HAVE_SYS_EPOLL_H) && defined(HAVE_EPOLL_CREATE)
+ # include <sys/epoll.h>
+@@ -156,6 +158,10 @@ struct fd
+     unsigned int         no_fd_status;/* status to return when unix_fd is -1 */
+     unsigned int         cacheable :1;/* can the fd be cached on the client side? */
+     unsigned int         fs_locks :1; /* can we use filesystem locks for this fd? */
++    unsigned int         signaled :1; /* have we set the sync object? */
++    unsigned int         sync_shared :1; /* can clients have changed it since? */
++    unsigned int         shm;         /* index of the entry in shared memory, or 0 */
++    unsigned int         shm_flags;   /* FD_SHM_* flags that the user of the fd has set */
+     int                  poll_index;  /* index of fd in poll array */
+     struct async_queue   read_q;      /* async readers of this fd */
+     struct async_queue   write_q;     /* async writers of this fd */
+@@ -1789,10 +1795,129 @@ static struct object *fd_get_sync( struct object *obj )
+     return grab_object( fd->sync );
+ }
+ 
++/* memory that clients can read, see wine/fd_shm.h */
++
++static struct fd_shm *fd_shm;          /* the first entry isn't used */
++static int fd_shm_fd = -1;
++static int fd_shm_client_fd = -1;
++static unsigned int fd_shm_count;      /* number of entries that have memory */
++static unsigned int fd_shm_free;       /* first one that isn't in use; its key is the next one */
++
++static int init_fd_shm(void)
++{
++    static int failed;
++    char path[32];
++    void *ptr;
++
++    if (failed) return 0;
++    failed = 1;
++#ifdef HAVE_MEMFD_CREATE
++    fd_shm_fd = memfd_create( "wine-sockets", MFD_CLOEXEC | MFD_ALLOW_SEALING );
++#endif
++    if (fd_shm_fd == -1) return 0;
++    ptr = mmap( NULL, FD_SHM_MAX_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd_shm_fd, 0 );
++#ifdef F_SEAL_FUTURE_WRITE
++    /* nobody else can get it writable */
++    if (ptr != MAP_FAILED && fcntl( fd_shm_fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL ) != -1)
++    {
++        snprintf( path, sizeof(path), "/proc/self/fd/%d", fd_shm_fd );
++        fd_shm_client_fd = open( path, O_RDONLY | O_CLOEXEC );
++    }
++#endif
++    if (fd_shm_client_fd == -1)
++    {
++        if (ptr != MAP_FAILED) munmap( ptr, FD_SHM_MAX_SIZE );
++        close( fd_shm_fd );
++        return 0;
++    }
++    fd_shm = ptr;
++    return 1;
++}
++
++static void grow_fd_shm(void)
++{
++    unsigned int i, count = max( fd_shm_count * 2, 0x1000 / sizeof(*fd_shm) );
++
++    if (count > FD_SHM_MAX_SIZE / sizeof(*fd_shm)) return;
++    if (ftruncate( fd_shm_fd, count * sizeof(*fd_shm) ) == -1) return;
++    for (i = max( fd_shm_count, 1 ); i < count - 1; i++) fd_shm[i].comp_key = i + 1;
++    fd_shm_free = max( fd_shm_count, 1 );
++    fd_shm_count = count;
++}
++
++static void update_fd_shm( struct fd *fd )
++{
++    struct fd_shm *shm = fd_shm + fd->shm;
++    unsigned int flags = fd->shm_flags;
++
++    if (!fd->shm) return;
++    if (fd->signaled) flags |= FD_SHM_SIGNALED;
++    if (fd->sync_shared) flags |= FD_SHM_SYNC_SHARED;
++    if (fd->comp_flags & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) flags |= FD_SHM_SKIP_COMPLETION;
++    if (fd->comp_flags & FILE_SKIP_SET_EVENT_ON_HANDLE) flags |= FD_SHM_SKIP_SET_EVENT;
++    if (fd->completion)
++    {
++        /* it never gets another one */
++        if (!(shm->flags & FD_SHM_COMPLETION))
++        {
++            shm->comp_key = fd->comp_key;
++            shm->port = get_completion_id( fd->completion );
++        }
++        flags |= FD_SHM_COMPLETION;
++    }
++    __atomic_store_n( &shm->flags, flags, __ATOMIC_RELEASE );
++}
++
++static void alloc_fd_shm( struct fd *fd )
++{
++    static unsigned int last_id;
++
++    if (!fd_shm && !init_fd_shm()) return;
++    if (!fd_shm_free) grow_fd_shm();
++    if (!(fd->shm = fd_shm_free)) return;
++    fd_shm_free = fd_shm[fd->shm].comp_key;
++    if (!++last_id) last_id++;
++    __atomic_store_n( &fd_shm[fd->shm].id, last_id, __ATOMIC_RELEASE );
++    update_fd_shm( fd );
++}
++
++static void free_fd_shm( struct fd *fd )
++{
++    if (!fd->shm) return;
++    __atomic_store_n( &fd_shm[fd->shm].flags, 0, __ATOMIC_RELEASE );
++    __atomic_store_n( &fd_shm[fd->shm].id, 0, __ATOMIC_RELEASE );
++    fd_shm[fd->shm].comp_key = fd_shm_free;
++    fd_shm_free = fd->shm;
++    fd->shm = 0;
++}
++
++/* tell the clients what they can do without asking us; an fd without flags doesn't get an entry */
++void set_fd_shm_flags( struct fd *fd, unsigned int flags )
++{
++    if (fd->shm_flags == flags) return;
++    fd->shm_flags = flags;
++    update_fd_shm( fd );
++}
++
++/* a client gets the sync object of an fd and may change it without telling us */
++void share_fd_sync( struct object *obj )
++{
++    struct fd *fd;
++
++    if (obj->ops->get_fd == no_get_fd || !(fd = get_obj_fd( obj ))) return;
++    if (!fd->sync_shared)
++    {
++        fd->sync_shared = 1;
++        update_fd_shm( fd );
++    }
++    release_object( fd );
++}
++
+ static void fd_destroy( struct object *obj )
+ {
+     struct fd *fd = (struct fd *)obj;
+ 
++    free_fd_shm( fd );
+     free_async_queue( &fd->read_q );
+     free_async_queue( &fd->write_q );
+     free_async_queue( &fd->wait_q );
+@@ -1948,6 +2073,10 @@ static struct fd *alloc_fd_object(void)
+     fd->nt_name    = NULL;
+     fd->nt_namelen = 0;
+     fd->cacheable  = 0;
++    fd->signaled   = 1;
++    fd->sync_shared = 0;
++    fd->shm        = 0;
++    fd->shm_flags  = 0;
+     fd->fs_locks   = 1;
+     fd->poll_index = -1;
+     fd->completion = NULL;
+@@ -1991,6 +2120,10 @@ struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *use
+     fd->nt_namelen = 0;
+     fd->unix_fd    = -1;
+     fd->cacheable  = 0;
++    fd->signaled   = 1;
++    fd->sync_shared = 0;
++    fd->shm        = 0;
++    fd->shm_flags  = 0;
+     fd->fs_locks   = 0;
+     fd->poll_index = -1;
+     fd->completion = NULL;
+@@ -2515,6 +2648,9 @@ void set_fd_signaled( struct fd *fd, int signaled )
+     if (fd->comp_flags & FILE_SKIP_SET_EVENT_ON_HANDLE) return;
+     if (signaled) signal_sync( fd->sync );
+     else reset_sync( fd->sync );
++    if (fd->signaled == !!signaled) return;
++    fd->signaled = !!signaled;
++    update_fd_shm( fd );
+ }
+ 
+ /* check if events are pending and if yes return which one(s) */
+@@ -3476,7 +3612,10 @@ void fd_copy_sync( struct fd *src, struct fd *dst )
+     struct object *old = dst->sync;
+ 
+     dst->sync = src->sync ? grab_object( src->sync ) : NULL;
++    dst->signaled = src->signaled;
++    dst->sync_shared = src->sync_shared;
+     if (old) release_object( old );
++    update_fd_shm( dst );
+ }
+ 
+ void fd_copy_completion( struct fd *src, struct fd *dst )
+@@ -3484,6 +3623,7 @@ void fd_copy_completion( struct fd *src, struct fd *dst )
+     assert( !dst->completion );
+     dst->completion = fd_get_completion( src, &dst->comp_key );
+     dst->comp_flags = src->comp_flags;
++    update_fd_shm( dst );
+ }
+ 
+ /* flush a file buffers */
+@@ -3637,12 +3777,27 @@ DECL_HANDLER(get_handle_fd)
+             reply->type = fd->fd_ops->get_fd_type( fd );
+             reply->options = fd->options;
+             reply->access = get_handle_access( current->process, req->handle );
++            if (fd->cacheable && fd->shm_flags && !fd->shm) alloc_fd_shm( fd );
++            if ((reply->shm = fd->shm)) reply->shm_id = fd_shm[fd->shm].id;
+             send_reply_fd( unix_fd, &fd->obj, req->handle );
+         }
+         release_object( fd );
+     }
+ }
+ 
++/* get the memory with the state of sockets */
++DECL_HANDLER(get_fd_shm)
++{
++    if (!fd_shm)
++    {
++        set_error( STATUS_NOT_SUPPORTED );
++        return;
++    }
++    reply->token = get_thread_id( current ) | 1;  /* arbitrary token */
++    reply->size = FD_SHM_MAX_SIZE;
++    send_reply_fd( fd_shm_client_fd, NULL, reply->token );
++}
++
+ client_ptr_t user_buffer_ptrs[2];
+ 
+ /* take the last ones off the data of the request */
+@@ -3781,6 +3936,7 @@ DECL_HANDLER(set_completion_info)
+             fd->completion = get_completion_obj( current->process, req->chandle, IO_COMPLETION_MODIFY_STATE );
+             fd->comp_key = req->ckey;
+             set_fd_signaled( fd, 1 );
++            update_fd_shm( fd );
+         }
+         else set_error( STATUS_INVALID_PARAMETER );
+         release_object( fd );
+@@ -3813,6 +3969,7 @@ DECL_HANDLER(set_fd_completion_mode)
+             fd->comp_flags |= req->flags & ( FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
+                                            | FILE_SKIP_SET_EVENT_ON_HANDLE
+                                            | FILE_SKIP_SET_USER_EVENT_ON_FAST_IO );
++            update_fd_shm( fd );
+         }
+         else
+             set_error( STATUS_INVALID_PARAMETER );
+diff --git a/server/file.h b/server/file.h
+index cfbee42c..82464cdc 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -113,6 +113,8 @@ extern int is_fd_cacheable( struct fd *fd );
+ extern void send_new_handle_fd( obj_handle_t handle, struct fd *fd, struct handle_fd *info );
+ extern void set_unix_pipe_mode( obj_handle_t handle, int nonblocking );
+ extern void set_fd_signaled( struct fd *fd, int signaled );
++extern void set_fd_shm_flags( struct fd *fd, unsigned int flags );
++extern void share_fd_sync( struct object *obj );
+ extern char *dup_fd_name( struct fd *root, const char *name ) __WINE_DEALLOC(free) __WINE_MALLOC;
+ extern void get_nt_name( struct fd *fd, struct unicode_str *name );
+ 
+@@ -312,6 +314,8 @@ extern obj_handle_t async_handoff( struct async *async, data_size_t *result, int
+ extern void queue_async( struct async_queue *queue, struct async *async );
+ extern void async_set_timeout( struct async *async, timeout_t timeout, unsigned int status );
+ extern void async_set_result( struct object *obj, unsigned int status, apc_param_t total );
++extern void fd_complete_io( struct fd *fd, client_ptr_t iosb, client_ptr_t apc, apc_param_t apc_context,
++                            unsigned int status, apc_param_t information );
+ extern void async_set_completion_callback( struct async *async, async_completion_callback func, void *private );
+ extern void async_set_unknown_status( struct async *async );
+ extern void set_async_pending( struct async *async );
+@@ -326,6 +330,7 @@ extern void async_request_complete_alloc( struct async *async, unsigned int stat
+                                           data_size_t out_size, const void *out_data );
+ extern void async_wake_up( struct async_queue *queue, unsigned int status );
+ extern struct completion *fd_get_completion( struct fd *fd, apc_param_t *p_key );
++extern unsigned __int64 get_completion_id( struct completion *completion );
+ extern void fd_copy_sync( struct fd *src, struct fd *dst );
+ extern void fd_copy_completion( struct fd *src, struct fd *dst );
+ extern struct iosb *async_get_iosb( struct async *async );
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index 8c7be2c2..4c9ecfe5 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -359,6 +359,15 @@ int inproc_port_post( struct object *obj, apc_param_t ckey, apc_param_t cvalue,
+     return 1;
+ }
+ 
++/* returns 0 if the sync object is not a port, or if the module has no room for its state */
++unsigned __int64 inproc_port_id( struct object *obj )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++
++    if (obj->ops != &inproc_sync_ops || sync->type != INPROC_SYNC_PORT || !sync->slot) return 0;
++    return sync->slot->id;
++}
++
+ /* returns -1 if the sync object is not a port */
+ int inproc_port_depth( struct object *obj )
+ {
+@@ -631,6 +640,11 @@ int inproc_port_depth( struct object *sync )
+     return -1;
+ }
+ 
++unsigned __int64 inproc_port_id( struct object *sync )
++{
++    return 0;
++}
++
+ struct inproc_sync *create_inproc_wait_packet_sync(void)
+ {
+     return NULL;
+@@ -691,7 +705,11 @@ DECL_HANDLER(get_inproc_sync_fd)
+ 
+     if (!(sync = get_obj_inproc_sync( obj, &reply->type, &fd )) || fd < 0) set_error( STATUS_NOT_IMPLEMENTED );
+     else if (do_fsync()) reply->fsync_shm_idx = fsync_grab_shm_idx( fd );
+-    else send_reply_fd( fd, sync, req->handle );
++    else
++    {
++        if (reply->type == INPROC_SYNC_INTERNAL) share_fd_sync( obj );
++        send_reply_fd( fd, sync, req->handle );
++    }
+ 
+     if (sync) release_object( sync );
+     release_object( obj );
+diff --git a/server/object.h b/server/object.h
+index 8793e222..88a095d9 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -270,6 +270,7 @@ extern struct inproc_sync *create_inproc_port_sync(void);
+ extern int inproc_port_post( struct object *sync, apc_param_t ckey, apc_param_t cvalue,
+                              unsigned int status, apc_param_t information );
+ extern int inproc_port_depth( struct object *sync );
++extern unsigned __int64 inproc_port_id( struct object *sync );
+ extern struct inproc_sync *create_inproc_wait_packet_sync(void);
+ extern void abandon_inproc_mutexes( thread_id_t owner );
+ extern void signal_inproc_sync( struct inproc_sync *sync );
+diff --git a/server/protocol.def b/server/protocol.def
+index 44092689..22459c10 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1774,6 +1774,8 @@ struct handle_fd
+     int          cacheable;     /* can fd be cached in the client? */
+     unsigned int access;        /* file access rights */
+     unsigned int options;       /* file open options */
++    unsigned int shm;           /* entry in shared memory, see wine/fd_shm.h */
++    unsigned int shm_id;        /* identifier of the entry */
+ @END
+ enum server_fd_type
+ {
+@@ -1899,6 +1901,7 @@ enum server_fd_type
+ #define SERVER_SOCKET_IO_FORCE_ASYNC 0x01
+ #define SERVER_SOCKET_IO_SYSTEM      0x02
+ #define SERVER_SOCKET_IO_ADDRESS     0x04  /* there is an address, STATUS_RETRY means that the server wants it */
++#define SERVER_SOCKET_IO_STARTED     0x08  /* a part of the data has been sent already */
+ 
+ /* Filters of the Windows Filtering Platform for what sockets do */
+ struct net_filter
+@@ -5370,3 +5373,28 @@ enum fsync_type
+ @REPLY
+     affinity_t   cpu_sets;      /* the mask as it was before */
+ @END
++
++
++/* Get the memory with the state of sockets */
++@REQ(get_fd_shm)
++@REPLY
++    obj_handle_t token;         /* the fd is in flight with this handle */
++    unsigned int size;          /* size of the mapping that the file can grow into */
++@END
++
++
++/* Tell the server about a send or recv that a client has done without it */
++@REQ(finish_socket_io)
++    obj_handle_t handle;        /* handle to the socket */
++    unsigned int flags;         /* SERVER_SOCKET_DONE_* flags */
++    unsigned int events;        /* AFD_POLL_* events that can be reported again */
++    unsigned int status;        /* result of the operation */
++    client_ptr_t iosb;          /* its I/O status block */
++    client_ptr_t apc;           /* user APC to call */
++    apc_param_t  apc_context;   /* argument for the APC, or value for the completion port */
++    apc_param_t  information;   /* I/O status block information */
++@END
++
++#define SERVER_SOCKET_DONE_COMPLETE  0x01  /* call the user APC, or notify the completion port */
++#define SERVER_SOCKET_DONE_SIGNAL    0x02  /* signal the socket */
++#define SERVER_SOCKET_DONE_RESET     0x04  /* or the opposite */
+diff --git a/server/sock.c b/server/sock.c
+index 359b5e1d..1ca69b43 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -121,6 +121,7 @@
+ #include "request.h"
+ #include "user.h"
+ #include "wfp.h"
++#include "wine/fd_shm.h"
+ 
+ #if defined(linux) && !defined(IP_UNICAST_IF)
+ #define IP_UNICAST_IF 50
+@@ -1030,6 +1031,39 @@ void sock_init(void)
+     }
+ }
+ 
++/* Tell the clients whether they can send or receive data without a request, which would only cause what they can do
++ * themselves then.  This has to be up to date whenever a client gets to know about something that has changed. */
++static void share_sock_state( struct sock *sock )
++{
++    unsigned int flags = 0;
++
++    if (!sock->fd) return;
++    if (is_tcp_socket( sock )) flags = FD_SHM_STREAM;
++    else if (sock->type == WS_SOCK_DGRAM && (sock->family == WS_AF_INET || sock->family == WS_AF_INET6) &&
++             (!sock->proto || sock->proto == WS_IPPROTO_UDP)) flags = FD_SHM_DGRAM;
++
++    if (flags)
++    {
++        if (sock->nonblocking) flags |= FD_SHM_NONBLOCKING;
++        if ((sock->pending_events | sock->reported_events) & AFD_POLL_READ) flags |= FD_SHM_READ_REPORTED;
++        flags |= sock->ctrlrecv_options << FD_SHM_RECV_OPTIONS_SHIFT;
++
++        if (sock->state != SOCK_CONNECTED && sock->state != SOCK_CONNECTIONLESS) goto done;
++        if (sock->relay_fd != -1) goto done;
++        /* filters have to be asked about each datagram */
++        if ((flags & FD_SHM_DGRAM) && filtered_layers && sock->process) goto done;
++
++        /* the same conditions as for the requests */
++        if (!sock->wr_shutdown && !sock->blocked && !sock->connect_req && ((flags & FD_SHM_STREAM) || sock->bound) &&
++            !async_queue_has_waiting_asyncs( &sock->write_q ))
++            flags |= FD_SHM_SEND;
++        if (!sock->rd_shutdown && !sock->reset && !sock->accept_recv_req && !async_queued( &sock->read_q ))
++            flags |= FD_SHM_RECV;
++    }
++done:
++    set_fd_shm_flags( sock->fd, flags );
++}
++
+ static void sock_reselect( struct sock *sock )
+ {
+     int ev = sock_get_poll_events( sock->fd );
+@@ -1038,6 +1072,7 @@ static void sock_reselect( struct sock *sock )
+         fprintf(stderr,"sock_reselect(%p): new mask %x\n", sock, ev);
+ 
+     set_fd_events( sock->fd, ev );
++    share_sock_state( sock );
+ }
+ 
+ static unsigned int afd_poll_flag_to_win32( unsigned int flags )
+@@ -1147,6 +1182,7 @@ static void free_accept_req( void *private )
+     if (req->acceptsock)
+     {
+         req->acceptsock->accept_recv_req = NULL;
++        share_sock_state( req->acceptsock );
+         release_object( req->acceptsock );
+     }
+     release_object( req->async );
+@@ -1597,10 +1633,15 @@ static void post_socket_event( struct sock *sock, enum afd_poll_bit event_bit )
+ {
+     unsigned int event = (1 << event_bit);
+ 
++    /* If nobody has asked for it, it doesn't have to be reset by every receive.  Whoever asks for it later still gets
++     * it, as we ask the system again then. */
++    if (event == AFD_POLL_READ && !sock->mask) return;
++
+     if (!(sock->reported_events & event))
+     {
+         sock->pending_events |= event;
+         sock->reported_events |= event;
++        if (event == AFD_POLL_READ) share_sock_state( sock );
+ 
+         if ((sock->mask & event) && sock->event)
+             set_event( sock->event );
+@@ -1775,6 +1816,7 @@ static void sock_poll_event( struct fd *fd, int event )
+         break;
+     }
+ 
++    share_sock_state( sock );
+     event = sock_dispatch_asyncs( sock, event, error );
+     sock_dispatch_events( sock, prevstate, event );
+     complete_async_polls( sock, unread_data ? event | POLLHUP : event, error );
+@@ -2544,6 +2586,7 @@ void check_connected_sockets(void)
+ {
+     struct sock *sock;
+ 
++    LIST_FOR_EACH_ENTRY( sock, &inet_sockets, struct sock, inet_entry ) share_sock_state( sock );
+     if (!any_blocked && !is_layer_filtered( NET_LAYER_ACCEPT ) && !is_layer_filtered( NET_LAYER_CONNECT )) return;
+     any_blocked = 0;
+     LIST_FOR_EACH_ENTRY( sock, &inet_sockets, struct sock, inet_entry ) check_connection( sock );
+@@ -3099,6 +3142,8 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
+     }
+     else init_accepted_socket( sock, acceptsock );
+ 
++    share_sock_state( acceptsock );
++
+     clear_error();
+     sock->pending_events &= ~AFD_POLL_ACCEPT;
+     sock->reported_events &= ~AFD_POLL_ACCEPT;
+@@ -3964,7 +4009,7 @@ static struct accept_req *alloc_accept_req( struct sock *sock, struct sock *acce
+     return req;
+ }
+ 
+-static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
++static void handle_sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ {
+     struct sock *sock = get_fd_user( fd );
+     int unix_fd = -1;
+@@ -4065,6 +4110,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+         }
+         list_add_tail( &sock->accept_list, &req->entry );
+         acceptsock->accept_recv_req = req;
++        share_sock_state( acceptsock );
+         release_object( acceptsock );
+ 
+         acceptsock->wparam = params->accept_handle;
+@@ -5183,6 +5229,15 @@ connected:
+     }
+ }
+ 
++static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
++{
++    struct sock *sock = (struct sock *)grab_object( get_fd_user( fd ));
++
++    handle_sock_ioctl( fd, code, async );
++    share_sock_state( sock );
++    release_object( sock );
++}
++
+ static void handle_exclusive_poll(struct poll_req *req)
+ {
+     unsigned int i;
+@@ -5661,6 +5716,26 @@ DECL_HANDLER(recv_socket)
+     release_object( sock );
+ }
+ 
++DECL_HANDLER(finish_socket_io)
++{
++    struct sock *sock = (struct sock *)get_handle_obj( current->process, req->handle, 0, &sock_ops );
++    unsigned int events = req->events & (AFD_POLL_READ | AFD_POLL_WRITE);
++
++    if (!sock) return;
++
++    if (req->flags & SERVER_SOCKET_DONE_COMPLETE)
++        fd_complete_io( sock->fd, req->iosb, req->apc, req->apc_context, req->status, req->information );
++    if (req->flags & (SERVER_SOCKET_DONE_SIGNAL | SERVER_SOCKET_DONE_RESET))
++        set_fd_signaled( sock->fd, req->flags & SERVER_SOCKET_DONE_SIGNAL );
++    if (events)
++    {
++        sock->pending_events &= ~events;
++        sock->reported_events &= ~events;
++        sock_reselect( sock );
++    }
++    release_object( sock );
++}
++
+ static void send_socket_completion_callback( void *private )
+ {
+     struct send_req *send_req = private;
+@@ -5697,9 +5772,12 @@ DECL_HANDLER(send_socket)
+     struct async *async;
+     struct fd *fd;
+     BOOL force_async = req->flags & SERVER_SOCKET_IO_FORCE_ASYNC;
++    BOOL nonblocking;
+ 
+     if (!sock) return;
+     fd = sock->fd;
++    /* what has been begun is always finished */
++    nonblocking = sock->nonblocking && !(req->flags & SERVER_SOCKET_IO_STARTED);
+ 
+     if (sock->type != WS_SOCK_STREAM && ((filtered_layers && sock->process) || !sock->bound))
+     {
+@@ -5740,13 +5818,13 @@ DECL_HANDLER(send_socket)
+         }
+     }
+ 
+-    if (!force_async && !sock->nonblocking && is_fd_overlapped( fd ))
++    if (!force_async && !nonblocking && is_fd_overlapped( fd ))
+         timeout = (timeout_t)sock->sndtimeo * -10000;
+ 
+     if (op)
+     {
+         /* a program that doesn't want to wait gets a little time nevertheless, as this is news for it */
+-        if (!force_async && sock->nonblocking)
++        if (!force_async && nonblocking)
+         {
+             timeout = -TICKS_PER_SEC / 5;
+             timeout_status = STATUS_DEVICE_NOT_READY;
+@@ -5760,7 +5838,7 @@ DECL_HANDLER(send_socket)
+          * asyncs will not consume all available space; if there's no space
+          * available, the current request won't be immediately satiable.
+          */
+-        if ((!force_async && sock->nonblocking) || check_fd_events( sock->fd, POLLOUT ))
++        if ((!force_async && nonblocking) || check_fd_events( sock->fd, POLLOUT ))
+         {
+             /* Give the client opportunity to complete synchronously.
+              * If it turns out that the I/O request is not actually immediately satiable,
+@@ -5785,7 +5863,7 @@ DECL_HANDLER(send_socket)
+         }
+     }
+ 
+-    if (status == STATUS_PENDING && !op && !force_async && sock->nonblocking)
++    if (status == STATUS_PENDING && !op && !force_async && nonblocking)
+         status = STATUS_DEVICE_NOT_READY;
+ 
+     if ((async = create_request_async( fd, get_fd_comp_flags( fd ), &req->async,
+@@ -5824,7 +5902,7 @@ DECL_HANDLER(send_socket)
+ 
+         reply->wait = async_handoff( async, NULL, 0 );
+         reply->options = get_fd_options( fd );
+-        reply->nonblocking = sock->nonblocking;
++        reply->nonblocking = nonblocking;
+         release_object( async );
+     }
+     release_object( sock );
+-- 
+2.43.0
+

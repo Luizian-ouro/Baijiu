@@ -222,6 +222,29 @@ Most of the time that a small program needs is spent on starting it, and most of
 * **New processes** share the memory of the one that starts them until they run the loader, as with `vfork()`. Everything that needs memory
   (arguments, environment, paths) is prepared before, because the child must not change any. `fork()` copies the page tables: 60 milliseconds for a
   program that uses 500 MB.
+* **Sockets that are ready need no request.** A program used to ask the server twice for each `send()` and `recv()`:
+  whether it may do it, and to tell the result, even if the data fitted into the buffer of the system or was there
+  already. Now the server says in memory, which programs can read but not write (`include/wine/fd_shm.h`), whether
+  anything is in the way of sending or receiving on a TCP or UDP socket: an operation that waits already, whichever
+  process has started it, `shutdown()`, a reset connection, `AcceptEx()` that wants the first data, a firewall rule or
+  a driver. It changes that before it replies to the request that is the reason. If nothing is in the way, `ntdll`
+  sends or receives at once, and asks only if there is no room or no data, that is, if the operation has to wait. Then
+  it does what the server would do at the end, in the same order: I/O status block, completion port, event. The module
+  isn't needed for that, but without it `ntdll` can't signal events or queue packets to ports itself: operations with
+  an event (`OVERLAPPED.hEvent`) go through the server as before (fsync, which can change events, is the exception),
+  and those for a port need one request instead of two. With the module both need none. What still takes one request
+  in any case: a completion routine (user APC), reporting `FD_READ` or `FD_WRITE` again to a program that has asked
+  for these events, and the first operation on each socket, which resets the socket's own state. UDP sockets are
+  always handled by the server while there are rules in the filtering platform (WFP), because each datagram has to be
+  checked, and so are connections whose data goes through a driver. `LSW_NO_SOCKET_CACHE=1` in the environment of a
+  program turns all this off, for comparison.
+  What can be different from before:
+  * If one thread receives and the server sees the data at the same time, `FD_READ` can be reported although the data
+    is gone. Windows allows that, and programs have to expect `WSAEWOULDBLOCK` there.
+  * If a program closes a socket in one thread while another one sends or receives on it, and the end of the operation
+    needs a request (see above), its completion can get lost, though the data has been sent or received.
+  * All programs of a prefix can read the completion keys of each other's sockets. They belong to the same user, who
+    can read the memory of these programs anyway.
 * **The first child of each window** is in the shared memory of the session. `winex11` needs it for every frame that a game shows.
 * **Things that few programs need** are done when they are needed: loading fonts, the names of the time zone.
 
@@ -1058,6 +1081,8 @@ IPv4 and IPv6) into a flat list, sorted in the order in which they are evaluated
 looks at it when a program binds a socket, listens, accepts, connects or sends a datagram to a new address, and remembers
 which datagram conversations it has allowed, so that answers get through. When the list changes, connections that are no
 longer allowed stop until they are allowed again. Without filters, all of this is one comparison.
+Programs send and receive on connections that are allowed without asking the server; it tells them in shared memory
+when that ends (see "Fewer requests").
 
 This covers less than on Windows:
 
