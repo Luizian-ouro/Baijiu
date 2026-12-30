@@ -1,0 +1,811 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 05:24:30 +0000
+Subject: [PATCH] cabinet: Implement the Compression API.
+
+For MSZIP and the two Xpress formats, with and without COMPRESS_RAW; LZMS isn't
+supported. The checksum in the header that buffers have without COMPRESS_RAW is
+neither computed nor checked, as it isn't known how that works.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/cabinet/cabinet.spec        |   6 +
+ dlls/cabinet/compressapi.c       | 456 +++++++++++++++++++++++++++++--
+ dlls/cabinet/tests/Makefile.in   |   1 +
+ dlls/cabinet/tests/compressapi.c | 201 ++++++++++++++
+ include/compressapi.h            |  16 ++
+ 5 files changed, 653 insertions(+), 27 deletions(-)
+ create mode 100644 dlls/cabinet/tests/compressapi.c
+
+diff --git a/dlls/cabinet/cabinet.spec b/dlls/cabinet/cabinet.spec
+index e744fb5d..b907e4dd 100644
+--- a/dlls/cabinet/cabinet.spec
++++ b/dlls/cabinet/cabinet.spec
+@@ -13,8 +13,14 @@
+ 23 cdecl FDIDestroy(long)
+ 24 cdecl FDITruncateCabinet(long ptr long)
+ 30 stdcall CreateCompressor(long ptr ptr)
++31 stdcall SetCompressorInformation(ptr long ptr long)
++32 stdcall QueryCompressorInformation(ptr long ptr long)
+ 33 stdcall Compress(ptr ptr long ptr long ptr)
++34 stdcall ResetCompressor(ptr)
+ 35 stdcall CloseCompressor(ptr)
+ 40 stdcall CreateDecompressor(long ptr ptr)
++41 stdcall SetDecompressorInformation(ptr long ptr long)
++42 stdcall QueryDecompressorInformation(ptr long ptr long)
+ 43 stdcall Decompress(ptr ptr long ptr long ptr)
++44 stdcall ResetDecompressor(ptr)
+ 45 stdcall CloseDecompressor(ptr)
+diff --git a/dlls/cabinet/compressapi.c b/dlls/cabinet/compressapi.c
+index 9d3464de..93f971e9 100644
+--- a/dlls/cabinet/compressapi.c
++++ b/dlls/cabinet/compressapi.c
+@@ -18,46 +18,378 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <stdarg.h>
++#include <string.h>
++#include <zlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "ddk/ntifs.h"
+ #include "compressapi.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(cabinet);
+ 
++#define MSZIP_BLOCK_SIZE    0x8000
++#define XPRESS_BLOCK_SIZE   0x10000
++#define MAX_RAW_BLOCK_SIZE  0x40000000
++
++/* what buffers start with, unless COMPRESS_RAW is used */
++#include "pshpack1.h"
++struct compress_header
++{
++    DWORD  magic;
++    WORD   size;
++    BYTE   checksum;       /* not known how it's computed, not checked */
++    BYTE   algorithm;
++    UINT64 data_size;      /* of everything without compression */
++    UINT64 block_size;     /* the same for each block but the last one */
++};
++#include "poppack.h"
++
++C_ASSERT( sizeof(struct compress_header) == 24 );
++
++#define HEADER_MAGIC  0xc0e5510a
++
++/* the headers are followed by the blocks, each with its size as a DWORD; one that has
++ * the same size as its data isn't compressed */
++
++struct compressor
++{
++    DWORD  magic;
++    DWORD  algorithm;
++    BOOL   raw;
++    DWORD  level;
++    COMPRESS_ALLOCATION_ROUTINES routines;
++};
++
++#define COMPRESSOR_MAGIC    0x504d4f43
++#define DECOMPRESSOR_MAGIC  0x4d434544
++
++static struct compressor *get_compressor( void *handle, DWORD magic )
++{
++    struct compressor *compressor = handle;
++
++    if (compressor && compressor->magic == magic) return compressor;
++    SetLastError( ERROR_INVALID_HANDLE );
++    return NULL;
++}
++
++static BOOL create_compressor( DWORD algorithm, const COMPRESS_ALLOCATION_ROUTINES *routines, DWORD magic,
++                               struct compressor **ret )
++{
++    struct compressor *compressor;
++
++    if (!ret || (routines && (!routines->Allocate || !routines->Free)))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    switch (algorithm & ~COMPRESS_RAW)
++    {
++    case COMPRESS_ALGORITHM_MSZIP:
++    case COMPRESS_ALGORITHM_XPRESS:
++    case COMPRESS_ALGORITHM_XPRESS_HUFF:
++        break;
++    case COMPRESS_ALGORITHM_LZMS:
++        FIXME( "LZMS is not supported\n" );
++        /* fall through */
++    default:
++        SetLastError( ERROR_NOT_SUPPORTED );
++        return FALSE;
++    }
++
++    if (routines) compressor = routines->Allocate( routines->UserContext, sizeof(*compressor) );
++    else compressor = HeapAlloc( GetProcessHeap(), 0, sizeof(*compressor) );
++    if (!compressor)
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return FALSE;
++    }
++    memset( compressor, 0, sizeof(*compressor) );
++    compressor->magic     = magic;
++    compressor->algorithm = algorithm & ~COMPRESS_RAW;
++    compressor->raw       = !!(algorithm & COMPRESS_RAW);
++    if (routines) compressor->routines = *routines;
++    *ret = compressor;
++    return TRUE;
++}
++
++static BOOL close_compressor( void *handle, DWORD magic )
++{
++    struct compressor *compressor = get_compressor( handle, magic );
++
++    if (!compressor) return FALSE;
++    compressor->magic = 0;
++    if (compressor->routines.Free) compressor->routines.Free( compressor->routines.UserContext, compressor );
++    else HeapFree( GetProcessHeap(), 0, compressor );
++    return TRUE;
++}
++
++static BOOL set_information( struct compressor *compressor, COMPRESS_INFORMATION_CLASS class, const void *info,
++                             SIZE_T size )
++{
++    DWORD level;
++
++    if (!compressor) return FALSE;
++    if (class != COMPRESS_INFORMATION_CLASS_LEVEL)
++    {
++        SetLastError( class == COMPRESS_INFORMATION_CLASS_BLOCK_SIZE ? ERROR_NOT_SUPPORTED : ERROR_UNSUPPORTED_TYPE );
++        return FALSE;
++    }
++    if (compressor->algorithm == COMPRESS_ALGORITHM_MSZIP)
++    {
++        SetLastError( ERROR_UNSUPPORTED_TYPE );
++        return FALSE;
++    }
++    if (!info || size < sizeof(level))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    memcpy( &level, info, sizeof(level) );
++    if (level > 1)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    compressor->level = level;
++    return TRUE;
++}
++
++static BOOL query_information( struct compressor *compressor, COMPRESS_INFORMATION_CLASS class, void *info,
++                               SIZE_T size )
++{
++    DWORD value;
++
++    if (!compressor) return FALSE;
++    if (class == COMPRESS_INFORMATION_CLASS_LEVEL && compressor->algorithm != COMPRESS_ALGORITHM_MSZIP)
++        value = compressor->level;
++    else if (class == COMPRESS_INFORMATION_CLASS_BLOCK_SIZE)
++        value = compressor->algorithm == COMPRESS_ALGORITHM_MSZIP ? MSZIP_BLOCK_SIZE : XPRESS_BLOCK_SIZE;
++    else
++    {
++        SetLastError( ERROR_UNSUPPORTED_TYPE );
++        return FALSE;
++    }
++    if (!info || size < sizeof(value))
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    memcpy( info, &value, sizeof(value) );
++    return TRUE;
++}
++
++static void *zlib_alloc( void *context, unsigned int count, unsigned int size )
++{
++    return HeapAlloc( GetProcessHeap(), 0, count * size );
++}
++
++static void zlib_free( void *context, void *ptr )
++{
++    HeapFree( GetProcessHeap(), 0, ptr );
++}
++
++static DWORD mszip_compress( const BYTE *src, DWORD src_size, BYTE *dst, DWORD dst_size, DWORD *size )
++{
++    z_stream stream = { .zalloc = zlib_alloc, .zfree = zlib_free };
++    int ret;
++
++    if (dst_size < 2) return ERROR_INSUFFICIENT_BUFFER;
++    dst[0] = 'C';
++    dst[1] = 'K';
++    stream.next_in   = (BYTE *)src;
++    stream.avail_in  = src_size;
++    stream.next_out  = dst + 2;
++    stream.avail_out = dst_size - 2;
++    if (deflateInit2( &stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY ) != Z_OK)
++        return ERROR_NOT_ENOUGH_MEMORY;
++    ret = deflate( &stream, Z_FINISH );
++    *size = stream.total_out + 2;
++    deflateEnd( &stream );
++    return ret == Z_STREAM_END ? ERROR_SUCCESS : ERROR_INSUFFICIENT_BUFFER;
++}
++
++/* 'history' is the size of what is there before the block, it may refer to that */
++static DWORD mszip_decompress( const BYTE *src, DWORD src_size, BYTE *dst, DWORD dst_size, DWORD history, DWORD *size )
++{
++    z_stream stream = { .zalloc = zlib_alloc, .zfree = zlib_free };
++    int ret;
++
++    if (src_size < 2 || src[0] != 'C' || src[1] != 'K') return ERROR_BAD_COMPRESSION_BUFFER;
++    stream.next_in   = (BYTE *)src + 2;
++    stream.avail_in  = src_size - 2;
++    stream.next_out  = dst;
++    stream.avail_out = dst_size;
++    if (inflateInit2( &stream, -15 ) != Z_OK) return ERROR_NOT_ENOUGH_MEMORY;
++    if (history) inflateSetDictionary( &stream, dst - history, history );
++    ret = inflate( &stream, Z_FINISH );
++    *size = stream.total_out;
++    inflateEnd( &stream );
++    return ret == Z_STREAM_END ? ERROR_SUCCESS : ERROR_BAD_COMPRESSION_BUFFER;
++}
++
++static DWORD compress_block( struct compressor *compressor, const BYTE *src, DWORD src_size, BYTE *dst, DWORD dst_size,
++                             DWORD *size )
++{
++    USHORT format = COMPRESSION_FORMAT_XPRESS;
++    ULONG final;
++    NTSTATUS status;
++
++    if (compressor->algorithm == COMPRESS_ALGORITHM_MSZIP)
++        return mszip_compress( src, src_size, dst, dst_size, size );
++
++    if (compressor->algorithm == COMPRESS_ALGORITHM_XPRESS_HUFF) format = COMPRESSION_FORMAT_XPRESS_HUFF;
++    if (compressor->level) format |= COMPRESSION_ENGINE_MAXIMUM;
++    status = RtlCompressBuffer( format, (BYTE *)src, src_size, dst, dst_size, 4096, &final, NULL );
++    *size = final;
++    if (status == STATUS_BUFFER_TOO_SMALL) return ERROR_INSUFFICIENT_BUFFER;
++    return NT_SUCCESS( status ) ? ERROR_SUCCESS : ERROR_FUNCTION_FAILED;
++}
++
++static DWORD decompress_block( struct compressor *compressor, const BYTE *src, DWORD src_size, BYTE *dst, DWORD dst_size,
++                               DWORD history, DWORD *size )
++{
++    USHORT format = COMPRESSION_FORMAT_XPRESS;
++    ULONG final;
++    NTSTATUS status;
++
++    if (compressor->algorithm == COMPRESS_ALGORITHM_MSZIP)
++        return mszip_decompress( src, src_size, dst, dst_size, history, size );
++
++    if (compressor->algorithm == COMPRESS_ALGORITHM_XPRESS_HUFF) format = COMPRESSION_FORMAT_XPRESS_HUFF;
++    status = RtlDecompressBufferEx( format, dst, dst_size, (BYTE *)src, src_size, &final, NULL );
++    *size = final;
++    return status ? ERROR_BAD_COMPRESSION_BUFFER : ERROR_SUCCESS;
++}
++
++/* enough for data that can't be compressed */
++static UINT64 get_max_size( UINT64 size )
++{
++    return sizeof(struct compress_header) + size + size / 4 + (size / MSZIP_BLOCK_SIZE + 1) * 1024;
++}
++
++static BOOL set_error( DWORD error )
++{
++    if (error) SetLastError( error );
++    return !error;
++}
++
+ /***********************************************************************
+  *		CreateCompressor (CABINET.30)
+  */
+ BOOL WINAPI CreateCompressor( DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES *routines, COMPRESSOR_HANDLE *handle )
+ {
+-    FIXME("algo (%lu) stub\n", algorithm);
+-    return TRUE;
++    TRACE( "%#lx %p %p\n", algorithm, routines, handle );
++    return create_compressor( algorithm, routines, COMPRESSOR_MAGIC, (struct compressor **)handle );
++}
++
++/***********************************************************************
++ *		SetCompressorInformation (CABINET.31)
++ */
++BOOL WINAPI SetCompressorInformation( COMPRESSOR_HANDLE handle, COMPRESS_INFORMATION_CLASS class,
++                                      const void *info, SIZE_T size )
++{
++    TRACE( "%p %u %p %Iu\n", handle, class, info, size );
++    return set_information( get_compressor( handle, COMPRESSOR_MAGIC ), class, info, size );
++}
++
++/***********************************************************************
++ *		QueryCompressorInformation (CABINET.32)
++ */
++BOOL WINAPI QueryCompressorInformation( COMPRESSOR_HANDLE handle, COMPRESS_INFORMATION_CLASS class,
++                                        void *info, SIZE_T size )
++{
++    TRACE( "%p %u %p %Iu\n", handle, class, info, size );
++    return query_information( get_compressor( handle, COMPRESSOR_MAGIC ), class, info, size );
+ }
+ 
+ /***********************************************************************
+  *		Compress (CABINET.33)
+  */
+-BOOL WINAPI Compress( COMPRESSOR_HANDLE handle, const VOID *data, SIZE_T data_size,
+-                      VOID *buffer, SIZE_T buffer_size, SIZE_T *compressed_data_size )
++BOOL WINAPI Compress( COMPRESSOR_HANDLE handle, const void *data, SIZE_T data_size,
++                      void *buffer, SIZE_T buffer_size, SIZE_T *compressed_data_size )
+ {
+-    FIXME("stub\n");
++    struct compressor *compressor = get_compressor( handle, COMPRESSOR_MAGIC );
++    const BYTE *src = data, *src_end = src + data_size;
++    BYTE *dst = buffer, *dst_end = dst + buffer_size;
++    DWORD error = ERROR_SUCCESS, block, size;
++    struct compress_header header;
++
++    TRACE( "%p %p %Iu %p %Iu %p\n", handle, data, data_size, buffer, buffer_size, compressed_data_size );
+ 
+-    *compressed_data_size = data_size;
++    if (!compressor) return FALSE;
++    if (!compressed_data_size || (!data && data_size) || (!buffer && buffer_size)) return set_error( ERROR_INVALID_PARAMETER );
+ 
+-    if( buffer_size < data_size )
++    if (compressor->raw)
+     {
+-        SetLastError( ERROR_INSUFFICIENT_BUFFER );
+-        return FALSE;
++        if (data_size > (compressor->algorithm == COMPRESS_ALGORITHM_MSZIP ? MSZIP_BLOCK_SIZE : MAX_RAW_BLOCK_SIZE))
++            return set_error( ERROR_FUNCTION_FAILED );
++        error = compress_block( compressor, src, data_size, dst, min( buffer_size, 0xffffffff ), &size );
++        *compressed_data_size = error == ERROR_INSUFFICIENT_BUFFER ? get_max_size( data_size ) : error ? 0 : size;
++        return set_error( error );
+     }
+-    memcpy(buffer, data, data_size);
+-    return TRUE;
++
++    header.magic      = HEADER_MAGIC;
++    header.size       = sizeof(header);
++    header.checksum   = 0;
++    header.algorithm  = compressor->algorithm;
++    header.data_size  = data_size;
++    header.block_size = compressor->algorithm == COMPRESS_ALGORITHM_MSZIP ? MSZIP_BLOCK_SIZE : XPRESS_BLOCK_SIZE;
++    if (buffer_size < sizeof(header)) error = ERROR_INSUFFICIENT_BUFFER;
++    else
++    {
++        memcpy( dst, &header, sizeof(header) );
++        dst += sizeof(header);
++    }
++
++    while (!error && src < src_end)
++    {
++        block = min( header.block_size, src_end - src );
++        if (dst_end - dst < sizeof(size)) error = ERROR_INSUFFICIENT_BUFFER;
++        else
++        {
++            dst += sizeof(size);
++            error = compress_block( compressor, src, block, dst, min( dst_end - dst, block - 1 ), &size );
++            if (error == ERROR_INSUFFICIENT_BUFFER && dst_end - dst >= block)
++            {
++                /* it only gets larger */
++                memcpy( dst, src, block );
++                size = block;
++                error = ERROR_SUCCESS;
++            }
++        }
++        if (error) break;
++        memcpy( dst - sizeof(size), &size, sizeof(size) );
++        dst += size;
++        src += block;
++    }
++
++    *compressed_data_size = error == ERROR_INSUFFICIENT_BUFFER ? get_max_size( data_size ) : dst - (BYTE *)buffer;
++    return set_error( error );
++}
++
++/***********************************************************************
++ *		ResetCompressor (CABINET.34)
++ */
++BOOL WINAPI ResetCompressor( COMPRESSOR_HANDLE handle )
++{
++    TRACE( "%p\n", handle );
++    return !!get_compressor( handle, COMPRESSOR_MAGIC );
+ }
+ 
+ /***********************************************************************
+- *		CloseCompressor  (CABINET.35)
++ *		CloseCompressor (CABINET.35)
+  */
+ BOOL WINAPI CloseCompressor( COMPRESSOR_HANDLE handle )
+ {
+-    FIXME("stub\n");
+-    return TRUE;
++    TRACE( "%p\n", handle );
++    return close_compressor( handle, COMPRESSOR_MAGIC );
+ }
+ 
+ /***********************************************************************
+@@ -65,34 +397,104 @@ BOOL WINAPI CloseCompressor( COMPRESSOR_HANDLE handle )
+  */
+ BOOL WINAPI CreateDecompressor( DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES *routines, DECOMPRESSOR_HANDLE *handle )
+ {
+-    FIXME("algo (%lu) stub\n", algorithm);
+-    return TRUE;
++    TRACE( "%#lx %p %p\n", algorithm, routines, handle );
++    return create_compressor( algorithm, routines, DECOMPRESSOR_MAGIC, (struct compressor **)handle );
++}
++
++/***********************************************************************
++ *		SetDecompressorInformation (CABINET.41)
++ */
++BOOL WINAPI SetDecompressorInformation( DECOMPRESSOR_HANDLE handle, COMPRESS_INFORMATION_CLASS class,
++                                        const void *info, SIZE_T size )
++{
++    TRACE( "%p %u %p %Iu\n", handle, class, info, size );
++    return set_information( get_compressor( handle, DECOMPRESSOR_MAGIC ), class, info, size );
++}
++
++/***********************************************************************
++ *		QueryDecompressorInformation (CABINET.42)
++ */
++BOOL WINAPI QueryDecompressorInformation( DECOMPRESSOR_HANDLE handle, COMPRESS_INFORMATION_CLASS class,
++                                          void *info, SIZE_T size )
++{
++    TRACE( "%p %u %p %Iu\n", handle, class, info, size );
++    return query_information( get_compressor( handle, DECOMPRESSOR_MAGIC ), class, info, size );
+ }
+ 
+ /***********************************************************************
+  *		Decompress (CABINET.43)
+  */
+-BOOL WINAPI Decompress( DECOMPRESSOR_HANDLE handle, const VOID *data, SIZE_T data_size,
+-                        VOID *buffer, SIZE_T buffer_size, SIZE_T *decompressed_data_size)
++BOOL WINAPI Decompress( DECOMPRESSOR_HANDLE handle, const void *data, SIZE_T data_size,
++                        void *buffer, SIZE_T buffer_size, SIZE_T *decompressed_data_size )
+ {
+-    FIXME("stub\n");
++    struct compressor *decompressor = get_compressor( handle, DECOMPRESSOR_MAGIC );
++    const BYTE *src = data, *src_end = src + data_size;
++    BYTE *dst = buffer, *dst_end;
++    struct compress_header header;
++    DWORD error, block, size, done;
++
++    TRACE( "%p %p %Iu %p %Iu %p\n", handle, data, data_size, buffer, buffer_size, decompressed_data_size );
+ 
+-    *decompressed_data_size = data_size;
++    if (!decompressor) return FALSE;
++    if ((!data && data_size) || (!buffer && buffer_size)) return set_error( ERROR_INVALID_PARAMETER );
+ 
+-    if( buffer_size < data_size )
++    if (!data_size)  /* the most that compressed data of this size can take */
+     {
+-        SetLastError( ERROR_INSUFFICIENT_BUFFER );
+-        return FALSE;
++        if (decompressed_data_size) *decompressed_data_size = get_max_size( buffer_size );
++        return set_error( ERROR_INSUFFICIENT_BUFFER );
++    }
++
++    if (decompressor->raw)
++    {
++        if (buffer_size > MAX_RAW_BLOCK_SIZE || data_size > 0xffffffff) return set_error( ERROR_FUNCTION_FAILED );
++        error = decompress_block( decompressor, src, data_size, dst, buffer_size, 0, &done );
++        if (decompressed_data_size) *decompressed_data_size = error ? 0 : done;
++        return set_error( error );
++    }
++
++    if (data_size < sizeof(header)) return set_error( ERROR_BAD_COMPRESSION_BUFFER );
++    memcpy( &header, src, sizeof(header) );
++    if (header.magic != HEADER_MAGIC || header.size < sizeof(header) || header.size > data_size ||
++        header.algorithm != decompressor->algorithm || !header.block_size || header.block_size > MAX_RAW_BLOCK_SIZE ||
++        header.data_size > ~(SIZE_T)0)
++        return set_error( ERROR_BAD_COMPRESSION_BUFFER );
++    src += header.size;
++    if (decompressed_data_size) *decompressed_data_size = header.data_size;
++    if (header.data_size > buffer_size) return set_error( ERROR_INSUFFICIENT_BUFFER );
++
++    for (dst_end = dst + header.data_size; dst < dst_end; dst += block)
++    {
++        block = min( header.block_size, dst_end - dst );
++        if (src_end - src < sizeof(size)) return set_error( ERROR_BAD_COMPRESSION_BUFFER );
++        memcpy( &size, src, sizeof(size) );
++        src += sizeof(size);
++        if (size > src_end - src) return set_error( ERROR_BAD_COMPRESSION_BUFFER );
++        if (size == block) memcpy( dst, src, block );
++        else
++        {
++            error = decompress_block( decompressor, src, size, dst, block, min( dst - (BYTE *)buffer, 0x8000 ), &done );
++            if (!error && done != block) error = ERROR_BAD_COMPRESSION_BUFFER;
++            if (error) return set_error( error );
++        }
++        src += size;
+     }
+-    memcpy(buffer, data, data_size);
+     return TRUE;
+ }
+ 
+ /***********************************************************************
+- *		CloseCompressor  (CABINET.45)
++ *		ResetDecompressor (CABINET.44)
++ */
++BOOL WINAPI ResetDecompressor( DECOMPRESSOR_HANDLE handle )
++{
++    TRACE( "%p\n", handle );
++    return !!get_compressor( handle, DECOMPRESSOR_MAGIC );
++}
++
++/***********************************************************************
++ *		CloseDecompressor (CABINET.45)
+  */
+ BOOL WINAPI CloseDecompressor( DECOMPRESSOR_HANDLE handle )
+ {
+-    FIXME("stub\n");
+-    return TRUE;
++    TRACE( "%p\n", handle );
++    return close_compressor( handle, DECOMPRESSOR_MAGIC );
+ }
+diff --git a/dlls/cabinet/tests/Makefile.in b/dlls/cabinet/tests/Makefile.in
+index 9ce1e90c..cc10558e 100644
+--- a/dlls/cabinet/tests/Makefile.in
++++ b/dlls/cabinet/tests/Makefile.in
+@@ -2,5 +2,6 @@ TESTDLL   = cabinet.dll
+ IMPORTS   = cabinet
+ 
+ SOURCES = \
++	compressapi.c \
+ 	extract.c \
+ 	fdi.c
+diff --git a/dlls/cabinet/tests/compressapi.c b/dlls/cabinet/tests/compressapi.c
+new file mode 100644
+index 00000000..9cdc4170
+--- /dev/null
++++ b/dlls/cabinet/tests/compressapi.c
+@@ -0,0 +1,201 @@
++/*
++ * Tests of the Compression API
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "compressapi.h"
++#include "wine/test.h"
++
++static int allocations;
++
++static void * CALLBACK test_alloc( void *context, SIZE_T size )
++{
++    ok( context == (void *)0x1234, "got %p\n", context );
++    allocations++;
++    return malloc( size );
++}
++
++static void CALLBACK test_free( void *context, void *ptr )
++{
++    ok( context == (void *)0x1234, "got %p\n", context );
++    if (ptr) allocations--;
++    free( ptr );
++}
++
++static void fill_buffer( BYTE *buffer, SIZE_T size, int type )
++{
++    DWORD seed = 0x1234;
++    SIZE_T i;
++
++    for (i = 0; i < size; i++)
++    {
++        seed = seed * 1103515245 + 12345;
++        if (!type) buffer[i] = seed >> 16;
++        else buffer[i] = "What is written here can be made much smaller. "[(i + i / 1000) % 47];
++    }
++}
++
++static void test_algorithm( DWORD algorithm )
++{
++    COMPRESS_ALLOCATION_ROUTINES routines = { test_alloc, test_free, (void *)0x1234 };
++    static const SIZE_T sizes[] = { 0, 1, 100, 0x7fff, 0x8000, 0x8001, 0x10000, 0x23456, 0x100000 };
++    BOOL raw = !!(algorithm & COMPRESS_RAW), ret;
++    BYTE *src, *dst, *back;
++    COMPRESSOR_HANDLE comp;
++    DECOMPRESSOR_HANDLE decomp;
++    SIZE_T size, done, max;
++    DWORD i, type, value;
++
++    src = malloc( 0x100000 );
++    dst = malloc( 0x200000 );
++    back = malloc( 0x100000 );
++
++    comp = NULL;
++    ret = CreateCompressor( algorithm, &routines, &comp );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !!comp, "got no handle\n" );
++    ok( allocations > 0, "got %d\n", allocations );
++    ret = CreateDecompressor( algorithm, NULL, &decomp );
++    ok( ret, "got error %lu\n", GetLastError() );
++
++    value = 1;
++    SetLastError( 0xdeadbeef );
++    ret = SetCompressorInformation( comp, COMPRESS_INFORMATION_CLASS_LEVEL, &value, sizeof(value) );
++    if ((algorithm & ~COMPRESS_RAW) == COMPRESS_ALGORITHM_MSZIP) ok( !ret, "succeeded\n" );
++    else
++    {
++        ok( ret, "got error %lu\n", GetLastError() );
++        value = 0xdeadbeef;
++        ret = QueryCompressorInformation( comp, COMPRESS_INFORMATION_CLASS_LEVEL, &value, sizeof(value) );
++        ok( ret, "got error %lu\n", GetLastError() );
++        ok( value == 1, "got %lu\n", value );
++        SetLastError( 0xdeadbeef );
++        ret = QueryCompressorInformation( comp, COMPRESS_INFORMATION_CLASS_LEVEL, &value, 1 );
++        ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, %lu\n", ret, GetLastError() );
++    }
++
++    for (type = 0; type < 2; type++)
++    {
++        fill_buffer( src, 0x100000, type );
++        for (i = raw; i < ARRAY_SIZE(sizes); i++)
++        {
++            size = sizes[i];
++            if (algorithm == (COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW) && size > 0x8000)
++            {
++                ret = Compress( comp, src, size, dst, 0x200000, &done );
++                ok( !ret, "succeeded\n" );
++                break;
++            }
++            winetest_push_context( "type %lu, size %#Ix", type, size );
++
++            max = 0;
++            SetLastError( 0xdeadbeef );
++            ret = Compress( comp, src, size, NULL, 0, &max );
++            ok( !ret, "succeeded\n" );
++            ok( GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got error %lu\n", GetLastError() );
++            ok( max >= size && max <= 0x200000, "got %#Ix\n", max );
++
++            memset( dst, 0xcc, 0x200000 );
++            done = 0;
++            ret = Compress( comp, src, size, dst, max, &done );
++            ok( ret, "got error %lu\n", GetLastError() );
++            ok( done && done <= max, "got %#Ix\n", done );
++            if (type && size > 0x7000) ok( done < size / 4, "got %#Ix\n", done );
++            ok( dst[max] == 0xcc, "too much was written\n" );
++
++            max = done;
++            if (!raw)
++            {
++                done = 0xdeadbeef;
++                SetLastError( 0xdeadbeef );
++                ret = Decompress( decomp, dst, max, NULL, 0, &done );
++                ok( ret == !size, "got %d\n", ret );
++                if (!ret) ok( GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got error %lu\n", GetLastError() );
++                ok( done == size, "got %#Ix\n", done );
++            }
++            memset( back, 0xcc, 0x100000 );
++            done = 0xdeadbeef;
++            ret = Decompress( decomp, dst, max, back, raw ? size : 0x100000, &done );
++            ok( ret, "got error %lu\n", GetLastError() );
++            ok( done == size, "got %#Ix\n", done );
++            ok( !memcmp( src, back, size ), "wrong data\n" );
++
++            ret = ResetCompressor( comp );
++            ok( ret, "got error %lu\n", GetLastError() );
++            ret = ResetDecompressor( decomp );
++            ok( ret, "got error %lu\n", GetLastError() );
++            winetest_pop_context();
++        }
++    }
++
++    done = 0;
++    SetLastError( 0xdeadbeef );
++    ret = Decompress( decomp, NULL, 0, back, 0x1000, &done );
++    ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, %lu\n", ret, GetLastError() );
++    ok( done >= 0x1000, "got %#Ix\n", done );
++
++    if (!raw)
++    {
++        fill_buffer( dst, 0x1000, 0 );
++        SetLastError( 0xdeadbeef );
++        ret = Decompress( decomp, dst, 0x1000, back, 0x100000, &done );
++        ok( !ret && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER, "got %d, %lu\n", ret, GetLastError() );
++    }
++
++    ret = CloseCompressor( comp );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !allocations, "got %d\n", allocations );
++    ret = CloseDecompressor( decomp );
++    ok( ret, "got error %lu\n", GetLastError() );
++
++    free( src );
++    free( dst );
++    free( back );
++}
++
++START_TEST(compressapi)
++{
++    static const DWORD algorithms[] = { COMPRESS_ALGORITHM_MSZIP, COMPRESS_ALGORITHM_XPRESS, COMPRESS_ALGORITHM_XPRESS_HUFF };
++    COMPRESSOR_HANDLE comp;
++    DWORD i;
++    BOOL ret;
++
++    for (i = 0; i < ARRAY_SIZE(algorithms); i++)
++    {
++        winetest_push_context( "algorithm %lu", algorithms[i] );
++        test_algorithm( algorithms[i] );
++        winetest_pop_context();
++        winetest_push_context( "raw algorithm %lu", algorithms[i] );
++        test_algorithm( algorithms[i] | COMPRESS_RAW );
++        winetest_pop_context();
++    }
++
++    SetLastError( 0xdeadbeef );
++    ret = CreateCompressor( 100, NULL, &comp );
++    ok( !ret && GetLastError() == ERROR_NOT_SUPPORTED, "got %d, %lu\n", ret, GetLastError() );
++    SetLastError( 0xdeadbeef );
++    ret = CloseCompressor( NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_HANDLE, "got %d, %lu\n", ret, GetLastError() );
++}
+diff --git a/include/compressapi.h b/include/compressapi.h
+index a23d6544..4ab46345 100644
+--- a/include/compressapi.h
++++ b/include/compressapi.h
+@@ -50,15 +50,31 @@ typedef struct
+ #define COMPRESS_ALGORITHM_XPRESS       3
+ #define COMPRESS_ALGORITHM_XPRESS_HUFF  4
+ #define COMPRESS_ALGORITHM_LZMS         5
++#define COMPRESS_ALGORITHM_MAX          6
++
++#define COMPRESS_RAW                    (1 << 29)
++
++typedef enum
++{
++    COMPRESS_INFORMATION_CLASS_INVALID = 0,
++    COMPRESS_INFORMATION_CLASS_BLOCK_SIZE,
++    COMPRESS_INFORMATION_CLASS_LEVEL,
++} COMPRESS_INFORMATION_CLASS;
+ 
+ /**********************************************************************/
+ 
+ BOOL WINAPI CreateCompressor( DWORD, COMPRESS_ALLOCATION_ROUTINES*, COMPRESSOR_HANDLE* );
+ BOOL WINAPI Compress( COMPRESSOR_HANDLE, const VOID*, SIZE_T, VOID*, SIZE_T, SIZE_T* );
++BOOL WINAPI SetCompressorInformation( COMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, const VOID*, SIZE_T );
++BOOL WINAPI QueryCompressorInformation( COMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, VOID*, SIZE_T );
++BOOL WINAPI ResetCompressor( COMPRESSOR_HANDLE );
+ BOOL WINAPI CloseCompressor( COMPRESSOR_HANDLE );
+ 
+ BOOL WINAPI CreateDecompressor( DWORD, COMPRESS_ALLOCATION_ROUTINES*, DECOMPRESSOR_HANDLE* );
+ BOOL WINAPI Decompress( DECOMPRESSOR_HANDLE, const VOID*, SIZE_T, VOID*, SIZE_T, SIZE_T* );
++BOOL WINAPI SetDecompressorInformation( DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, const VOID*, SIZE_T );
++BOOL WINAPI QueryDecompressorInformation( DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, VOID*, SIZE_T );
++BOOL WINAPI ResetDecompressor( DECOMPRESSOR_HANDLE );
+ BOOL WINAPI CloseDecompressor( DECOMPRESSOR_HANDLE );
+ 
+ #ifdef __cplusplus
+-- 
+2.43.0
+
