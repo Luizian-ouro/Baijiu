@@ -82,6 +82,7 @@ struct lsw_obj {
 	u32 owner;			/* mutex */
 	u32 count;			/* signaled / count / recursion / depth */
 	u32 max;			/* semaphore */
+	u32 access;			/* of its only handle, see lsw_handle.c */
 	u32 all_count;			/* length of all_waiters */
 
 	atomic64_t *state;		/* shared word, or &private_state */
@@ -111,6 +112,7 @@ void lsw_slot_free(struct lsw_inst *inst, struct lsw_obj *obj);
 /* lsw_sync.c */
 int lsw_sync_init(void);
 void lsw_sync_exit(void);
+struct file *lsw_create_obj(struct lsw_inst *inst, u32 type, u32 count, u32 param);
 long lsw_create_sem(struct lsw_inst *inst, void __user *argp);
 long lsw_create_mutex(struct lsw_inst *inst, void __user *argp);
 long lsw_create_event(struct lsw_inst *inst, void __user *argp);
@@ -124,7 +126,20 @@ void lsw_wake_task(struct task_struct *task, bool sync);
 bool lsw_is_obj(struct file *file);
 
 /* lsw_call.c */
-long lsw_create_server(void);
+long lsw_create_server(struct lsw_inst *inst);
+
+/* lsw_handle.c */
+struct lsw_handles *lsw_handles_alloc(struct lsw_inst *inst);
+void lsw_handles_destroy(struct lsw_handles *h);
+void lsw_handles_get(struct lsw_handles *h);
+void lsw_handles_put(struct lsw_handles *h);
+long lsw_handle_create(struct lsw_handles *h, void __user *argp);
+long lsw_handle_close(struct lsw_handles *h, void __user *argp);
+long lsw_handle_take(struct lsw_handles *h, struct lsw_handle_args *args, bool next,
+		     void __user *argp);
+long lsw_handle_reserve(struct lsw_handles *h, u32 index);
+long lsw_handle_free(struct lsw_handles *h, u32 index);
+long lsw_handle_count(struct lsw_handles *h, struct lsw_handle_count_args *args);
 
 /* lsw_binfmt.c */
 void lsw_binfmt_init(void);

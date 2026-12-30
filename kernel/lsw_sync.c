@@ -1596,82 +1596,108 @@ static struct lsw_obj *alloc_obj(struct lsw_inst *inst, enum lsw_obj_type type)
 	return obj;
 }
 
-/* Publish the initial state and return a new fd for @obj, consuming it. */
-static long install_obj(struct lsw_obj *obj)
+/* Publish the initial state and return a new file for @obj, consuming it. */
+static struct file *open_obj(struct lsw_obj *obj)
 {
 	struct file *file;
-	int fd;
 
 	spin_lock_bh(&obj->lock);
 	obj_store(obj);
 	spin_unlock_bh(&obj->lock);
 
-	fd = get_unused_fd_flags(O_CLOEXEC);
-	if (fd < 0) {
-		free_obj(obj);
-		return fd;
-	}
 	file = anon_inode_getfile("lsw", &lsw_obj_fops, obj, O_RDWR);
-	if (IS_ERR(file)) {
-		put_unused_fd(fd);
+	if (IS_ERR(file))
 		free_obj(obj);
+	else
+		obj->file = file;
+	return file;
+}
+
+static long install_file(struct file *file)
+{
+	int fd;
+
+	if (IS_ERR(file))
 		return PTR_ERR(file);
-	}
-	obj->file = file;
-	fd_install(fd, file);
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		fput(file);
+	else
+		fd_install(fd, file);
 	return fd;
+}
+
+static long install_obj(struct lsw_obj *obj)
+{
+	return install_file(open_obj(obj));
+}
+
+/* @param is the maximum of a semaphore, the owner of a mutex, or if an event is a manual one. */
+struct file *lsw_create_obj(struct lsw_inst *inst, u32 type, u32 count, u32 param)
+{
+	struct lsw_obj *obj;
+
+	switch (type) {
+	case LSW_OBJ_SEM:
+		if (count > param)
+			return ERR_PTR(-EINVAL);
+		break;
+	case LSW_OBJ_MUTEX:
+		if (!param != !count)
+			return ERR_PTR(-EINVAL);
+		break;
+	case LSW_OBJ_EVENT:
+		break;
+	default:
+		return ERR_PTR(-EINVAL);
+	}
+	obj = alloc_obj(inst, type);
+	if (!obj)
+		return ERR_PTR(-ENOMEM);
+	obj->count = count;
+	switch (type) {
+	case LSW_OBJ_SEM:
+		obj->max = param;
+		break;
+	case LSW_OBJ_MUTEX:
+		obj->owner = param;
+		mutex_lock(&inst->mutants_lock);
+		list_add(&obj->mutant, &inst->mutants);
+		mutex_unlock(&inst->mutants_lock);
+		break;
+	case LSW_OBJ_EVENT:
+		obj->count = !!count;
+		obj->manual = !!param;
+		break;
+	}
+	return open_obj(obj);
 }
 
 long lsw_create_sem(struct lsw_inst *inst, void __user *argp)
 {
 	struct ntsync_sem_args args;
-	struct lsw_obj *obj;
 
 	if (copy_from_user(&args, argp, sizeof(args)))
 		return -EFAULT;
-	if (args.count > args.max)
-		return -EINVAL;
-	obj = alloc_obj(inst, LSW_OBJ_SEM);
-	if (!obj)
-		return -ENOMEM;
-	obj->count = args.count;
-	obj->max = args.max;
-	return install_obj(obj);
+	return install_file(lsw_create_obj(inst, LSW_OBJ_SEM, args.count, args.max));
 }
 
 long lsw_create_mutex(struct lsw_inst *inst, void __user *argp)
 {
 	struct ntsync_mutex_args args;
-	struct lsw_obj *obj;
 
 	if (copy_from_user(&args, argp, sizeof(args)))
 		return -EFAULT;
-	if (!args.owner != !args.count)
-		return -EINVAL;
-	obj = alloc_obj(inst, LSW_OBJ_MUTEX);
-	if (!obj)
-		return -ENOMEM;
-	obj->count = args.count;
-	obj->owner = args.owner;
-	mutex_lock(&inst->mutants_lock);
-	list_add(&obj->mutant, &inst->mutants);
-	mutex_unlock(&inst->mutants_lock);
-	return install_obj(obj);
+	return install_file(lsw_create_obj(inst, LSW_OBJ_MUTEX, args.count, args.owner));
 }
 
 long lsw_create_event(struct lsw_inst *inst, void __user *argp)
 {
 	struct ntsync_event_args args;
-	struct lsw_obj *obj;
 
 	if (copy_from_user(&args, argp, sizeof(args)))
 		return -EFAULT;
-	obj = alloc_obj(inst, LSW_OBJ_EVENT);
-	if (!obj)
-		return -ENOMEM;
-	obj->manual = !!args.manual;
-	obj->count = !!args.signaled;
-	return install_obj(obj);
+	return install_file(lsw_create_obj(inst, LSW_OBJ_EVENT, args.signaled, args.manual));
 }
 
 long lsw_create_port(struct lsw_inst *inst)

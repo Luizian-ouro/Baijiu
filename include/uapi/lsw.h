@@ -80,6 +80,7 @@ struct ntsync_wait_args {
 #define LSW_FEAT_ABANDON	(1u << 7)	/* LSW_IOC_ABANDON */
 #define LSW_FEAT_BIND		(1u << 8)	/* LSW_IOC_BIND */
 #define LSW_FEAT_CALL_FDS	(1u << 9)	/* files that come with replies */
+#define LSW_FEAT_HANDLES	(1u << 10)	/* LSW_IOC_CREATE_HANDLE */
 
 struct lsw_version_args {
 	__u32 abi;
@@ -302,7 +303,7 @@ struct lsw_call_args {
 struct lsw_channel_args {
 	__u64 cookie;		/* comes with each request */
 	__u32 id;		/* out */
-	__u32 pad;
+	__u32 table;		/* of handles, or 0 */
 };
 
 #define LSW_SERVE_NOTHING	0	/* timeout or signal */
@@ -321,6 +322,55 @@ struct lsw_serve_args {
 	__u32 id;		/* the channel to reply to, or 0; out: that of the request */
 	__u32 event;		/* out: LSW_SERVE_* */
 	__u32 reply_fd;		/* a file for the caller, plus 1; or 0 */
+};
+
+/*
+ * Handles that a client makes without asking its server (LSW_FEAT_HANDLES).
+ *
+ * The server creates a table for each process, and names it when it creates the
+ * channels of that process.  LSW_IOC_CREATE_HANDLE on one of these makes a
+ * semaphore, mutex or event, an entry for it, whose index becomes the value of
+ * the handle somehow, and a file descriptor.  LSW_IOC_CLOSE_HANDLE removes the
+ * entry and closes a file descriptor.
+ *
+ * When the server is asked about a handle that it doesn't know, it takes it
+ * with LSW_IOC_SERVER_TAKE_HANDLE.  It gets the object, and the handle belongs
+ * to it: LSW_IOC_CLOSE_HANDLE has no effect any more, and returns
+ * LSW_HANDLE_TAKEN, to tell that it is the server that has to close it.  The
+ * index is not used again before LSW_IOC_SERVER_FREE_HANDLE.  The server can
+ * reserve one that is not in use, for a handle that the process has inherited.
+ */
+#define LSW_MAX_HANDLES		0x00ffffff
+
+struct lsw_handle_args {
+	__u32 table;		/* only for the server */
+	__u32 index;		/* out, except for LSW_IOC_SERVER_TAKE_HANDLE */
+	__s32 fd;		/* out */
+	__u32 access;		/* whatever the client says; not used here */
+	__u32 type;		/* enum lsw_obj_type */
+	__u32 count;		/* initial state of the object */
+	__u32 param;		/* maximum of a semaphore, owner of a mutex, or if an event is a manual one */
+	__u32 slot;		/* out: as in struct lsw_obj_info */
+};
+
+struct lsw_handle_close_args {
+	__u32 index;
+	__s32 fd;		/* to close, too, unless it is negative */
+};
+
+/* LSW_IOC_CLOSE_HANDLE returns this if the server has to do it; nothing is closed */
+#define LSW_HANDLE_TAKEN	1
+
+struct lsw_handle_id {
+	__u32 table;
+	__u32 index;
+};
+
+struct lsw_handle_count_args {
+	__u32 table;
+	__u32 semaphores;	/* out: how many the server doesn't know */
+	__u32 mutexes;
+	__u32 events;
 };
 
 #define LSW_IOC_MAGIC	0xF7
@@ -350,9 +400,19 @@ struct lsw_serve_args {
 #define LSW_IOC_SERVER_POLL		_IO  (LSW_IOC_MAGIC, 0x31)	/* epoll fd to wait for as well */
 #define LSW_IOC_SERVER_CREATE_CHANNEL	_IOWR(LSW_IOC_MAGIC, 0x32, struct lsw_channel_args)
 #define LSW_IOC_SERVER_DESTROY_CHANNEL	_IO  (LSW_IOC_MAGIC, 0x33)	/* id */
+#define LSW_IOC_SERVER_CREATE_TABLE	_IO  (LSW_IOC_MAGIC, 0x34)	/* returns its id */
+#define LSW_IOC_SERVER_DESTROY_TABLE	_IO  (LSW_IOC_MAGIC, 0x35)	/* id */
+#define LSW_IOC_SERVER_TAKE_HANDLE	_IOWR(LSW_IOC_MAGIC, 0x36, struct lsw_handle_args)
+/* the same for the first one that it doesn't know, from this index on */
+#define LSW_IOC_SERVER_TAKE_NEXT_HANDLE	_IOWR(LSW_IOC_MAGIC, 0x37, struct lsw_handle_args)
+#define LSW_IOC_SERVER_RESERVE_HANDLE	_IOW (LSW_IOC_MAGIC, 0x40, struct lsw_handle_id)
+#define LSW_IOC_SERVER_FREE_HANDLE	_IOW (LSW_IOC_MAGIC, 0x41, struct lsw_handle_id)
+#define LSW_IOC_SERVER_COUNT_HANDLES	_IOWR(LSW_IOC_MAGIC, 0x42, struct lsw_handle_count_args)
 
 /* on a channel */
 #define LSW_IOC_CALL			_IOW (LSW_IOC_MAGIC, 0x38, struct lsw_call_args)
 #define LSW_IOC_BIND			_IO  (LSW_IOC_MAGIC, 0x39)
+#define LSW_IOC_CREATE_HANDLE		_IOWR(LSW_IOC_MAGIC, 0x3a, struct lsw_handle_args)
+#define LSW_IOC_CLOSE_HANDLE		_IOW (LSW_IOC_MAGIC, 0x3b, struct lsw_handle_close_args)
 
 #endif /* _UAPI_LSW_H */

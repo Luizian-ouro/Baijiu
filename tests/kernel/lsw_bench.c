@@ -212,6 +212,34 @@ static void bench_calls(long n, enum file_way way)
 	}
 }
 
+/* An object that only its process knows; with the server, that is two calls and the way of the file. */
+static void bench_handles(long n)
+{
+	struct lsw_channel_args chan = { 0 };
+	struct lsw_handle_args args = { .type = LSW_OBJ_EVENT };
+	struct lsw_handle_close_args end;
+	int srv = ioctl(dev.fd, LSW_IOC_CREATE_SERVER), fd;
+	uint64_t t0;
+	long i;
+
+	chan.table = ioctl(srv, LSW_IOC_SERVER_CREATE_TABLE);
+	fd = ioctl(srv, LSW_IOC_SERVER_CREATE_CHANNEL, &chan);
+	t0 = lsw_now();
+	for (i = 0; i < n; i++) {
+		if (ioctl(fd, LSW_IOC_CREATE_HANDLE, &args))
+			break;
+		end.index = args.index;
+		end.fd = args.fd;
+		if (ioctl(fd, LSW_IOC_CLOSE_HANDLE, &end))
+			break;
+	}
+	report("create and close an event, no server", t0, n);
+	if (i < n)
+		perror("handle");
+	close(fd);
+	close(srv);
+}
+
 int main(int argc, char **argv)
 {
 	struct lsw_handle ev[8], *pev[8], *pa = &a, *pb = &b;
@@ -236,6 +264,8 @@ int main(int argc, char **argv)
 		bench_calls(n, FILE_IN_SOCKET);
 		bench_calls(n, FILE_IN_REPLY);
 	}
+	if (dev.features & LSW_FEAT_HANDLES)
+		bench_handles(n);
 	if (dev.features & LSW_FEAT_CALLS) {
 		uint32_t features = dev.features;
 

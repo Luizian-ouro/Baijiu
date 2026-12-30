@@ -123,6 +123,31 @@ gets a channel binds its process to it (`LSW_IOC_BIND`), and the module ends all
 last file descriptor of the server is closed. Without the module, the first thread that notices ends the
 whole process; a process whose threads all wait in `ntsync` stays until somebody ends it.
 
+## Handles without the server (`kernel/lsw_handle.c`)
+
+Most events, semaphores and mutexes have no name and are never used by anybody but the process that made
+them; Python, for example, makes one or two semaphores for every file that it opens. Such an object needs no request:
+the process has a table in the module, which `wineserver` has made for it, and creates and closes objects there through its channel
+(`LSW_IOC_CREATE_HANDLE`, `LSW_IOC_CLOSE_HANDLE`). These handles have values from 0x8000 to 0xfffc, which the server
+leaves out in processes that have such a table, and if there are more than 8192 of them, from 0x04008000 on, beyond all handles of the server. They begin
+that low because programs expect small numbers, and because `SystemHandleInformation` only has space for 16 bits.
+
+The server learns of an object when it is asked about its handle, because somebody duplicates it, queries it, wants to
+pass it on to a child, uses it from another process or waits for it together with things that only the server knows. It
+doesn't find the handle in its own table then, and takes it out of the one of the module (`LSW_IOC_SERVER_TAKE_HANDLE`), with its file, its
+type and its access rights. From then on it is a handle like all others; only the number stays
+reserved in the module until the handle is closed. A process that closes such a handle gets told to ask the server.
+So all the rules about handles are still in one place, and only the usual life of an object, from its creation to `CloseHandle()`, passes the
+server by. Whoever wants to see all handles (`NtQuerySystemInformation()`) makes the server take all of them;
+to count them (`NtQueryObject()`, `GetProcessHandleCount()`), it asks the module for the numbers.
+
+The process ends, and the server removes the table; mutexes that a thread still owns are abandoned by the module as
+before. Objects with a name, with a security descriptor, for children (`OBJ_INHERIT`) or with generic access rights go to the server
+from the start, and so does everything in processes that run drivers. The table refers to at most 16 million handles, and every entry counts for
+the limit of the user (`max_user_mb`). Each object has a file descriptor in its process, but if more than half of
+those that a process may have are in use, `ntdll` closes them again and gets one from the server when it needs it, so that a program with very many
+events can still open files.
+
 ## Raw system calls (`kernel/lsw_syscall.c`)
 
 Some programs, copy protection above all, contain `syscall` instructions with NT

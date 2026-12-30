@@ -50,6 +50,7 @@ enum channel_state {
 
 struct lsw_server {
 	struct kref ref;
+	struct lsw_inst *inst;
 	struct lsw_user *user;
 	spinlock_t lock;
 	struct list_head pending;	/* channels with a request */
@@ -61,6 +62,7 @@ struct lsw_server {
 	struct xarray channels;		/* these references are the server's */
 	u32 next_id;
 	u32 nr_channels;
+	struct xarray tables;		/* struct lsw_handles */
 	bool poll_turn;			/* the file comes before requests */
 
 	struct file *poll_file;
@@ -84,6 +86,7 @@ struct lsw_channel {
 	u64 cookie;
 	struct task_struct *task;	/* whose call it is, unless IDLE */
 	struct pid *process;		/* that ends with the server, or NULL */
+	struct lsw_handles *handles;	/* of the process, or NULL */
 	struct file *file;		/* comes with the reply, or NULL */
 	sigset_t sigmask;
 	u32 size;			/* of the request or reply */
@@ -97,7 +100,9 @@ static void server_free(struct kref *ref)
 	struct lsw_server *srv = container_of(ref, struct lsw_server, ref);
 
 	xa_destroy(&srv->channels);
+	xa_destroy(&srv->tables);
 	lsw_user_put(srv->user);
+	lsw_inst_put(srv->inst);
 	kfree(srv);
 }
 
@@ -140,6 +145,8 @@ static void channel_free(struct kref *ref)
 	if (ch->task)
 		put_task_struct(ch->task);
 	put_pid(ch->process);
+	if (ch->handles)
+		lsw_handles_put(ch->handles);
 	lsw_uncharge(ch->srv->user, sizeof(*ch));
 	kref_put(&ch->srv->ref, server_free);
 	kfree(ch);
@@ -361,11 +368,18 @@ static long channel_bind(struct lsw_channel *ch)
 
 static long channel_ioctl(struct file *file, unsigned int cmd, unsigned long parm)
 {
+	struct lsw_channel *ch = file->private_data;
+	void __user *argp = (void __user *)parm;
+
 	switch (cmd) {
 	case LSW_IOC_CALL:
-		return lsw_call(file->private_data, (void __user *)parm);
+		return lsw_call(ch, argp);
 	case LSW_IOC_BIND:
-		return channel_bind(file->private_data);
+		return channel_bind(ch);
+	case LSW_IOC_CREATE_HANDLE:
+		return ch->handles ? lsw_handle_create(ch->handles, argp) : -ENXIO;
+	case LSW_IOC_CLOSE_HANDLE:
+		return ch->handles ? lsw_handle_close(ch->handles, argp) : -ENXIO;
 	default:
 		return -ENOIOCTLCMD;
 	}
@@ -397,6 +411,7 @@ static const struct file_operations channel_fops = {
 
 static long create_channel(struct lsw_server *srv, void __user *argp)
 {
+	struct lsw_handles *handles = NULL;
 	struct lsw_channel_args args;
 	struct lsw_channel *ch;
 	struct file *file;
@@ -406,6 +421,11 @@ static long create_channel(struct lsw_server *srv, void __user *argp)
 		return -EFAULT;
 	if (srv->nr_channels >= CALL_MAX_CHANNELS)
 		return -ENOSPC;
+	if (args.table) {
+		handles = xa_load(&srv->tables, args.table);
+		if (!handles)
+			return -ENOENT;
+	}
 
 	if (!lsw_charge(srv->user, sizeof(*ch), false))
 		return -ENOMEM;
@@ -419,6 +439,9 @@ static long create_channel(struct lsw_server *srv, void __user *argp)
 	ch->srv = srv;
 	INIT_LIST_HEAD(&ch->node);
 	ch->cookie = args.cookie;
+	if (handles)
+		lsw_handles_get(handles);
+	ch->handles = handles;
 	ch->buffer = ch->data;
 	ch->max_size = sizeof(ch->data);
 
@@ -464,6 +487,68 @@ static long destroy_channel(struct lsw_server *srv, unsigned long id)
 	srv->nr_channels--;
 	channel_detach(ch);
 	return 0;
+}
+
+/* ---- tables of handles -------------------------------------------- */
+
+static long create_table(struct lsw_server *srv)
+{
+	struct lsw_handles *h = lsw_handles_alloc(srv->inst);
+	u32 id;
+	int ret;
+
+	if (!h)
+		return -ENOMEM;
+	ret = xa_alloc(&srv->tables, &id, h, XA_LIMIT(1, INT_MAX), GFP_KERNEL_ACCOUNT);
+	if (ret) {
+		lsw_handles_put(h);
+		return ret;
+	}
+	return id;
+}
+
+static long destroy_table(struct lsw_server *srv, unsigned long id)
+{
+	struct lsw_handles *h = xa_erase(&srv->tables, id);
+
+	if (!h)
+		return -ENOENT;
+	lsw_handles_destroy(h);
+	return 0;
+}
+
+static long table_ioctl(struct lsw_server *srv, unsigned int cmd, void __user *argp)
+{
+	/* they all start with the id of the table */
+	union {
+		u32 table;
+		struct lsw_handle_args handle;
+		struct lsw_handle_id id;
+		struct lsw_handle_count_args count;
+	} args;
+	struct lsw_handles *h;
+	long ret;
+
+	if (copy_from_user(&args, argp, _IOC_SIZE(cmd)))
+		return -EFAULT;
+	h = xa_load(&srv->tables, args.table);
+	if (!h)
+		return -ENOENT;
+
+	switch (cmd) {
+	case LSW_IOC_SERVER_TAKE_HANDLE:
+	case LSW_IOC_SERVER_TAKE_NEXT_HANDLE:
+		return lsw_handle_take(h, &args.handle, cmd == LSW_IOC_SERVER_TAKE_NEXT_HANDLE, argp);
+	case LSW_IOC_SERVER_RESERVE_HANDLE:
+		return lsw_handle_reserve(h, args.id.index);
+	case LSW_IOC_SERVER_FREE_HANDLE:
+		return lsw_handle_free(h, args.id.index);
+	default:
+		ret = lsw_handle_count(h, &args.count);
+		if (!ret && copy_to_user(argp, &args.count, sizeof(args.count)))
+			ret = -EFAULT;
+		return ret;
+	}
 }
 
 /* ---- the server --------------------------------------------------- */
@@ -771,6 +856,19 @@ static long server_ioctl(struct file *file, unsigned int cmd, unsigned long parm
 	case LSW_IOC_SERVER_DESTROY_CHANNEL:
 		ret = destroy_channel(srv, parm);
 		break;
+	case LSW_IOC_SERVER_CREATE_TABLE:
+		ret = create_table(srv);
+		break;
+	case LSW_IOC_SERVER_DESTROY_TABLE:
+		ret = destroy_table(srv, parm);
+		break;
+	case LSW_IOC_SERVER_TAKE_HANDLE:
+	case LSW_IOC_SERVER_TAKE_NEXT_HANDLE:
+	case LSW_IOC_SERVER_RESERVE_HANDLE:
+	case LSW_IOC_SERVER_FREE_HANDLE:
+	case LSW_IOC_SERVER_COUNT_HANDLES:
+		ret = table_ioctl(srv, cmd, argp);
+		break;
 	default:
 		ret = -ENOIOCTLCMD;
 		break;
@@ -784,8 +882,11 @@ static int server_release(struct inode *inode, struct file *file)
 	struct lsw_server *srv = file->private_data;
 	struct lsw_channel *ch;
 	unsigned long id;
+	void *table;
 
 	server_unpoll(srv);
+	xa_for_each(&srv->tables, id, table)
+		destroy_table(srv, id);
 	xa_for_each(&srv->channels, id, ch) {
 		xa_erase(&srv->channels, id);
 		kref_get(&ch->ref);
@@ -807,7 +908,7 @@ static const struct file_operations server_fops = {
 	.compat_ioctl	= compat_ptr_ioctl,
 };
 
-long lsw_create_server(void)
+long lsw_create_server(struct lsw_inst *inst)
 {
 	struct lsw_server *srv;
 	int fd;
@@ -820,12 +921,15 @@ long lsw_create_server(void)
 		kfree(srv);
 		return -ENOMEM;
 	}
+	lsw_inst_get(inst);
+	srv->inst = inst;
 	kref_init(&srv->ref);
 	spin_lock_init(&srv->lock);
 	INIT_LIST_HEAD(&srv->pending);
 	init_waitqueue_head(&srv->wq);
 	mutex_init(&srv->serve_lock);
 	xa_init_flags(&srv->channels, XA_FLAGS_ALLOC1);
+	xa_init_flags(&srv->tables, XA_FLAGS_ALLOC1);
 
 	fd = anon_inode_getfd("lsw-server", &server_fops, srv, O_RDWR | O_CLOEXEC);
 	if (fd < 0)
