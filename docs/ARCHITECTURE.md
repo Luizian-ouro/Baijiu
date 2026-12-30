@@ -494,6 +494,11 @@ A thread can be killed while it writes an event. Readers recognize what it has l
 the buffer. The `EventLog` service writes the log files, so a session goes on without the program that has started it,
 as on Windows. The format of the files is our own.
 
+`tdh` finds the description of an event in three places: in the resource of a provider that is installed
+(below `WINEVT\Publishers` in the registry; `wevtapi` reads the same resource, see `wine/evtmanifest.h`),
+in a manifest that the program has loaded, or in the event itself (TraceLogging). It keeps the parsed
+manifests until the registry changes.
+
 ### HTTP servers (`http.sys`)
 
 `httpapi.dll` passes everything on to the driver `http.sys`, which has one
