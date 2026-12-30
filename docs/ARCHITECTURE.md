@@ -141,10 +141,13 @@ missing and Wine uses seccomp.
 
 ## Wine (`patches/wine`)
 
-The 773 patch files apply to the Proton branch named in `scripts/versions.sh` and are 36 MB in all.
+The 774 patch files apply to the Proton branch named in `scripts/versions.sh` and are 36 MB in all.
 Most of them are small; 12 MB is the twenty patches that take the fixes of Wine 12.0-rc3, and two carry
 the design: 0001, with which `ntdll` keeps synchronization objects in `/dev/lsw`, and 0221, through
-which the server takes its requests.  The last one, 0773, is what `net.allow_l2` turns into. `wineserver` opens `/dev/lsw` and still creates all objects,
+which the server takes its requests.  Of the last two, 0773 is what `net.allow_l2` turns into, and 0774
+spells out the names of four privileges that `icacls` looks up, because the macros that it used are
+narrow strings where the PE build does not define `UNICODE`, which clang refuses and gcc would only
+warn about. `wineserver` opens `/dev/lsw` and still creates all objects,
 checks access rights and handles names. `ntdll` caches the file descriptor and
 slot of each handle and works directly on them. `LSW_DISABLE` turns off only the in-process
 initialization of that synchronization and `LSW_PIPES` only the channel to the server; every other
