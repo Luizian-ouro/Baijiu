@@ -504,6 +504,10 @@ publisher with an enabled channel is installed, and asks publishers only for the
 private filter in `wine/etw.h`). The records keep the documented form of the old event log; what it has no
 room for follows behind the data (`wine/evtrecord.h`), and `wevtapi` makes the XML from it.
 
+The events of the kernel logger (processes, threads, images) come from the wineserver itself, which writes
+into the buffers of the sessions like any other program. That way killed processes get their end events too,
+and without such a session it costs one comparison.
+
 ### HTTP servers (`http.sys`)
 
 `httpapi.dll` passes everything on to the driver `http.sys`, which has one
