@@ -620,7 +620,7 @@ static void test_remove(void)
 	CHECK(!state->bad, "%lu: %s", state->bad, state->bad_text);
 	CHECK(SetupDiCallClassInstaller(DIF_REMOVE, set, &adapters[0].device));
 	CHECK(wait_down(&adapters[0]));
-	CHECK(echo(&adapters[1], 100, 3));
+	CHECK(echo(&adapters[1], 100, 10));
 	CHECK(SetupDiCallClassInstaller(DIF_REMOVE, set, &adapters[1].device));
 	CHECK(wait_down(&adapters[1]));
 	SetupDiDestroyDeviceInfoList(set);

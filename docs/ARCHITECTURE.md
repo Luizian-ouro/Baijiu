@@ -479,6 +479,21 @@ because the server gives everything that the user's own SID may do to the Unix
 group as well. A changed key is written to a new file that replaces the old one,
 so that other processes never see half of it.
 
+### Event tracing (`server/etw.c`, `ntdll/etw.c`, `sechost`)
+
+The server keeps the names and settings of sessions and who wants what from which provider. Events never
+go through it. Each session has a section with buffers; writers reserve room in them with atomic operations,
+without a lock and without waiting. If there is no free buffer, the event is counted as lost, because it's
+better to lose one than to block a program. Consumers read the same section.
+
+Every provider has a number in a section that all programs can read. It is 0 while no session wants its events,
+so an unused provider costs one read of memory. When the number changes, the program asks the server for
+the details. Callbacks of providers run on a thread that the server has the process create.
+
+A thread can be killed while it writes an event. Readers recognize what it has left unfinished, and reuse
+the buffer. The `EventLog` service writes the log files, so a session goes on without the program that has started it,
+as on Windows. The format of the files is our own.
+
 ### HTTP servers (`http.sys`)
 
 `httpapi.dll` passes everything on to the driver `http.sys`, which has one

@@ -1,0 +1,1971 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 10:36:46 +0000
+Subject: [PATCH] server: Keep the sessions and providers of event tracing.
+
+The new request etw_control does what NtTraceControl() needs it for: names and settings of
+sessions, their sections, which providers they want events from, and the notifications for the
+callbacks of the providers. Events don't go through the server. The generated files have to be
+made again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/debug.c |   25 +-
+ server/Makefile.in      |    1 +
+ server/directory.c      |    1 +
+ server/etw.c            | 1712 +++++++++++++++++++++++++++++++++++++++
+ server/file.h           |    1 +
+ server/mapping.c        |   13 +
+ server/mutex.c          |    5 +
+ server/object.h         |    2 +
+ server/process.c        |    2 +
+ server/process.h        |    5 +
+ server/protocol.def     |   10 +
+ server/thread.c         |    7 +-
+ 12 files changed, 1780 insertions(+), 4 deletions(-)
+ create mode 100644 server/etw.c
+
+diff --git a/dlls/ntdll/unix/debug.c b/dlls/ntdll/unix/debug.c
+index 992e7c4a..9456e1b7 100644
+--- a/dlls/ntdll/unix/debug.c
++++ b/dlls/ntdll/unix/debug.c
+@@ -38,10 +38,11 @@
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+-#include "winnt.h"
++#include "winbase.h"
+ #include "winternl.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
++#include "wine/etw.h"
+ 
+ WINE_DECLARE_DEBUG_CHANNEL(pid);
+ WINE_DECLARE_DEBUG_CHANNEL(timestamp);
+@@ -442,9 +443,27 @@ void dbg_init(void)
+ NTSTATUS WINAPI NtTraceControl( ULONG code, void *inbuf, ULONG inbuf_len,
+                                 void *outbuf, ULONG outbuf_len, ULONG *size )
+ {
+-    FIXME( "code %u, inbuf %p, inbuf_len %u, outbuf %p, outbuf_len %u, size %p\n",
++    unsigned int status;
++
++    TRACE( "code %#x, inbuf %p, inbuf_len %u, outbuf %p, outbuf_len %u, size %p\n",
+            code, inbuf, inbuf_len, outbuf, outbuf_len, size );
+-    return STATUS_SUCCESS;
++
++    if (code < ETW_REGISTER_PROVIDER)
++    {
++        FIXME( "code %#x not supported\n", code );
++        return STATUS_SUCCESS;
++    }
++
++    SERVER_START_REQ( etw_control )
++    {
++        req->code = code;
++        if (inbuf_len) wine_server_add_data( req, inbuf, inbuf_len );
++        if (outbuf_len) wine_server_set_reply( req, outbuf, outbuf_len );
++        status = wine_server_call( req );
++        if (size) *size = reply->total;
++    }
++    SERVER_END_REQ;
++    return status;
+ }
+ 
+ 
+diff --git a/server/Makefile.in b/server/Makefile.in
+index 06cda777..73b62214 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -14,6 +14,7 @@ SOURCES = \
+ 	debugger.c \
+ 	device.c \
+ 	directory.c \
++	etw.c \
+ 	event.c \
+ 	fd.c \
+ 	file.c \
+diff --git a/server/directory.c b/server/directory.c
+index 753d1650..6014efbd 100644
+--- a/server/directory.c
++++ b/server/directory.c
+@@ -168,6 +168,7 @@ static struct type_descr *types[] =
+     &wait_packet_type,
+     &alpc_port_type,
+     &transaction_type,
++    &etw_registration_type,
+ };
+ 
+ static void object_type_dump( struct object *obj, int verbose )
+diff --git a/server/etw.c b/server/etw.c
+new file mode 100644
+index 00000000..fda6d33d
+--- /dev/null
++++ b/server/etw.c
+@@ -0,0 +1,1712 @@
++/*
++ * Event tracing: sessions, providers, and who wants what from whom
++ *
++ * Copyright 2026 The LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The server isn't asked for events.  Programs write them to the buffers of a session, which are in a section
++ * (see include/wine/etw.h), and consumers read them there.
++ *
++ * A provider is a GUID that programs have registered, or that a session has enabled, no matter which comes first.
++ * All of them have a number in a section that every program can read.  It is 0 as long as no session wants events
++ * of this provider, so that is all that a program has to look at then.  When it changes, the program asks for the
++ * details, and gets those that apply to its process.
++ *
++ * Providers can have a callback that hears about changes.  The server lets the process create a thread for it, which
++ * asks for notifications until there are none left.
++ */
++
++#include "config.h"
++
++#include <assert.h>
++#include <limits.h>
++#ifdef HAVE_SCHED_H
++# include <sched.h>
++#endif
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/types.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "wine/etw.h"
++
++#include "file.h"
++#include "handle.h"
++#include "object.h"
++#include "process.h"
++#include "request.h"
++#include "security.h"
++#include "thread.h"
++#include "unicode.h"
++
++/* what a session wants from a provider */
++struct enable
++{
++    struct list            provider_entry;  /* entry in the list of the provider, the latest is the last one */
++    struct list            session_entry;   /* entry in the list of the session */
++    struct session        *session;
++    struct provider       *provider;
++    struct etw_enable_info info;
++    GUID                   source;
++    unsigned int           pid_count;
++    unsigned int           pids[MAX_EVENT_FILTER_PID_COUNT];
++    WCHAR                 *exe;             /* names of programs, separated by semicolons */
++    data_size_t            exe_len;
++    void                  *filter;          /* that the provider understands */
++    data_size_t            filter_size;
++    unsigned int           filter_type;
++};
++
++/* a provider, or a group of them */
++struct provider
++{
++    struct list            entry;           /* entry in hash table */
++    GUID                   guid;
++    int                    is_group;
++    unsigned int           index;           /* in the section with the numbers */
++    struct list            registrations;
++    struct list            enables;
++};
++
++/* somebody waits for callbacks */
++struct waiter
++{
++    unsigned int           refcount;
++    struct event          *event;
++};
++
++struct notification
++{
++    struct list            entry;           /* entry in the list of the registration */
++    struct waiter         *waiter;
++    struct etw_notification data;           /* the filter is shorter than there */
++};
++
++/* a program has registered a provider */
++struct registration
++{
++    struct object          obj;             /* object header */
++    struct process        *process;
++    struct provider       *provider;
++    struct provider       *group;
++    struct list            entry;           /* entry in the list of the provider */
++    struct list            group_entry;     /* entry in the list of the group */
++    struct list            process_entry;   /* entry in the list of the process */
++    struct list            notifications;
++    unsigned __int64       id;
++    unsigned int           flags;
++    unsigned int           session;         /* that a classic provider was enabled for last */
++    int                    initial;         /* the thread that registers it calls the callback itself */
++};
++
++/* what the notifications of a process need */
++struct etw_process
++{
++    struct list            registrations;
++    client_ptr_t           func;            /* entry point of the thread */
++    struct thread         *thread;          /* that gets notifications */
++    timeout_t              start_time;      /* when the thread was asked for, 0 if it's there already */
++    struct waiter         *waiter;          /* waits for the callback that the thread is in */
++};
++
++struct session
++{
++    struct object          obj;             /* object header */
++    struct etw_session_info info;           /* without the numbers that are in the section */
++    WCHAR                 *name;
++    WCHAR                 *file_name;
++    struct object         *mapping;
++    struct etw_view        view;            /* mapped by the server */
++    size_t                 size;
++    struct object         *mutex;           /* for the log file */
++    struct file           *file;
++    struct process        *owner;           /* of a private session, not a reference */
++    struct list            enables;
++    struct list            connections;
++    unsigned int           has_logger : 1;  /* somebody writes the log file */
++    unsigned int           stopped : 1;
++};
++
++/* a process uses a session */
++struct connection
++{
++    struct object          obj;             /* object header */
++    struct session        *session;
++    struct list            entry;           /* entry in the list of the session */
++    unsigned int           role;
++    unsigned int           consumer;        /* bit in the state of the buffers */
++    struct event          *event;
++};
++
++static const WCHAR registration_name[] = {'E','t','w','R','e','g','i','s','t','r','a','t','i','o','n'};
++
++struct type_descr etw_registration_type =
++{
++    { registration_name, sizeof(registration_name) },   /* name */
++    STANDARD_RIGHTS_REQUIRED | 0x0fff,                  /* valid_access */
++    {                                                   /* mapping */
++        STANDARD_RIGHTS_READ | WMIGUID_QUERY,
++        STANDARD_RIGHTS_WRITE | WMIGUID_SET,
++        STANDARD_RIGHTS_EXECUTE | WMIGUID_EXECUTE,
++        STANDARD_RIGHTS_REQUIRED | 0x0fff
++    },
++};
++
++static void registration_dump( struct object *obj, int verbose );
++static void registration_destroy( struct object *obj );
++static void session_dump( struct object *obj, int verbose );
++static void session_destroy( struct object *obj );
++static void connection_dump( struct object *obj, int verbose );
++static void connection_destroy( struct object *obj );
++
++static const struct object_ops registration_ops =
++{
++    sizeof(struct registration),   /* size */
++    &etw_registration_type,        /* type */
++    registration_dump,             /* dump */
++    no_add_queue,                  /* add_queue */
++    NULL,                          /* remove_queue */
++    NULL,                          /* signaled */
++    NULL,                          /* satisfied */
++    no_signal,                     /* signal */
++    no_get_fd,                     /* get_fd */
++    default_get_sync,              /* get_sync */
++    default_map_access,            /* map_access */
++    default_get_sd,                /* get_sd */
++    default_set_sd,                /* set_sd */
++    no_get_full_name,              /* get_full_name */
++    no_lookup_name,                /* lookup_name */
++    no_link_name,                  /* link_name */
++    NULL,                          /* unlink_name */
++    no_open_file,                  /* open_file */
++    no_kernel_obj_list,            /* get_kernel_obj_list */
++    no_close_handle,               /* close_handle */
++    registration_destroy           /* destroy */
++};
++
++static const struct object_ops session_ops =
++{
++    sizeof(struct session),        /* size */
++    &no_type,                      /* type */
++    session_dump,                  /* dump */
++    no_add_queue,                  /* add_queue */
++    NULL,                          /* remove_queue */
++    NULL,                          /* signaled */
++    NULL,                          /* satisfied */
++    no_signal,                     /* signal */
++    no_get_fd,                     /* get_fd */
++    default_get_sync,              /* get_sync */
++    default_map_access,            /* map_access */
++    default_get_sd,                /* get_sd */
++    default_set_sd,                /* set_sd */
++    no_get_full_name,              /* get_full_name */
++    no_lookup_name,                /* lookup_name */
++    no_link_name,                  /* link_name */
++    NULL,                          /* unlink_name */
++    no_open_file,                  /* open_file */
++    no_kernel_obj_list,            /* get_kernel_obj_list */
++    no_close_handle,               /* close_handle */
++    session_destroy                /* destroy */
++};
++
++static const struct object_ops connection_ops =
++{
++    sizeof(struct connection),     /* size */
++    &no_type,                      /* type */
++    connection_dump,               /* dump */
++    no_add_queue,                  /* add_queue */
++    NULL,                          /* remove_queue */
++    NULL,                          /* signaled */
++    NULL,                          /* satisfied */
++    no_signal,                     /* signal */
++    no_get_fd,                     /* get_fd */
++    default_get_sync,              /* get_sync */
++    default_map_access,            /* map_access */
++    default_get_sd,                /* get_sd */
++    default_set_sd,                /* set_sd */
++    no_get_full_name,              /* get_full_name */
++    no_lookup_name,                /* lookup_name */
++    no_link_name,                  /* link_name */
++    NULL,                          /* unlink_name */
++    no_open_file,                  /* open_file */
++    no_kernel_obj_list,            /* get_kernel_obj_list */
++    no_close_handle,               /* close_handle */
++    connection_destroy             /* destroy */
++};
++
++#define HASH_SIZE 251
++
++static struct list providers[HASH_SIZE];
++static struct provider *provider_table[ETW_MAX_PROVIDERS];
++static unsigned int provider_count;            /* used part of the table */
++static struct object *numbers_mapping;
++static LONG *numbers;                          /* section with the numbers of the providers */
++static LONG last_number;
++
++static struct session *sessions[ETW_MAX_SESSIONS];
++static unsigned char generations[ETW_MAX_SESSIONS];
++
++static struct event *logger_event;             /* set when there's a new log file to write */
++static struct process *logger_process;         /* the service that does it, not a reference */
++
++static const GUID null_guid;
++
++static int is_equal_guid( const GUID *a, const GUID *b )
++{
++    return !memcmp( a, b, sizeof(*a) );
++}
++
++/* everybody who may look at sessions of others and change them */
++static int check_access(void)
++{
++    static const struct sid perf_log_users_sid = { SID_REVISION, 2, SECURITY_NT_AUTHORITY,
++                                                   { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_LOGGING_USERS } };
++    static const struct sid local_service_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_LOCAL_SERVICE_RID } };
++    static const struct sid network_service_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_NETWORK_SERVICE_RID } };
++    struct token *token = thread_get_impersonation_token( current );
++
++    if (token_sid_present( token, &builtin_admins_sid, FALSE ) ||
++        token_sid_present( token, &local_system_sid, FALSE ) ||
++        token_sid_present( token, &local_service_sid, FALSE ) ||
++        token_sid_present( token, &network_service_sid, FALSE ) ||
++        token_sid_present( token, &perf_log_users_sid, FALSE )) return 1;
++    set_error( STATUS_ACCESS_DENIED );
++    return 0;
++}
++
++static struct etw_process *get_etw_process( struct process *process )
++{
++    struct etw_process *ret;
++
++    if (process->etw) return process->etw;
++    if (!(ret = mem_alloc( sizeof(*ret) ))) return NULL;
++    memset( ret, 0, sizeof(*ret) );
++    list_init( &ret->registrations );
++    process->etw = ret;
++    return ret;
++}
++
++
++/* waiting for callbacks */
++
++static struct waiter *grab_waiter( struct waiter *waiter )
++{
++    if (waiter) waiter->refcount++;
++    return waiter;
++}
++
++static void release_waiter( struct waiter *waiter )
++{
++    if (!waiter || --waiter->refcount) return;
++    set_event( waiter->event );
++    release_object( waiter->event );
++    free( waiter );
++}
++
++static struct waiter *create_waiter(void)
++{
++    struct waiter *waiter;
++
++    if (!(waiter = mem_alloc( sizeof(*waiter) ))) return NULL;
++    waiter->refcount = 1;
++    if ((waiter->event = create_event( NULL, NULL, 0, 1, 0, NULL ))) return waiter;
++    free( waiter );
++    return NULL;
++}
++
++
++/* notifications */
++
++static void free_notification( struct notification *notification )
++{
++    list_remove( &notification->entry );
++    release_waiter( notification->waiter );
++    free( notification );
++}
++
++/* a thread that died in a callback doesn't finish it */
++static void check_notifier( struct etw_process *etw )
++{
++    if (!etw->thread || etw->thread->state != TERMINATED) return;
++    release_object( etw->thread );
++    etw->thread = NULL;
++    release_waiter( etw->waiter );
++    etw->waiter = NULL;
++}
++
++/* lets a process create the thread for notifications, if it has none */
++static void start_notifier( struct process *process )
++{
++    struct etw_process *etw = process->etw;
++    union apc_call call;
++
++    if (!etw) return;  /* it has ended, and somebody else still has a handle to the registration */
++    check_notifier( etw );
++    if (etw->thread) return;
++    if (etw->start_time && monotonic_time - etw->start_time < 5 * TICKS_PER_SEC) return;
++
++    memset( &call, 0, sizeof(call) );
++    call.type = APC_CREATE_THREAD;
++    call.create_thread.func = etw->func;
++    if (thread_queue_apc( process, NULL, NULL, &call )) etw->start_time = monotonic_time;
++}
++
++static int match_enable( const struct enable *enable, struct process *process )
++{
++    unsigned int i;
++
++    if (enable->session->owner && enable->session->owner != process) return 0;
++    if (enable->pid_count)
++    {
++        for (i = 0; i < enable->pid_count; i++) if (enable->pids[i] == process->id) break;
++        if (i == enable->pid_count) return 0;
++    }
++    if (enable->exe)
++    {
++        data_size_t pos = 0, end, count = enable->exe_len / sizeof(WCHAR);
++        const WCHAR *image = process->image;
++        data_size_t image_len = process->imagelen / sizeof(WCHAR);
++
++        while (image_len && !image[image_len - 1]) image_len--;
++        for (i = image_len; i; i--) if (image[i - 1] == '\\' || image[i - 1] == '/') break;
++        image += i;
++        image_len -= i;
++        for (;;)
++        {
++            for (end = pos; end < count && enable->exe[end] && enable->exe[end] != ';'; end++) /* nothing */;
++            if (end - pos == image_len && !memicmp_strW( enable->exe + pos, image, image_len * sizeof(WCHAR) )) return 1;
++            if (end >= count || !enable->exe[end]) return 0;
++            pos = end + 1;
++        }
++    }
++    return 1;
++}
++
++/* All that apply to a registration. A classic provider only has one session, the last one that has enabled it. */
++static unsigned int get_enables( struct registration *reg, struct enable **enables )
++{
++    struct provider *provider = reg->provider;
++    unsigned int i, count = 0;
++    struct enable *enable;
++
++    if (reg->flags & ETW_REGISTER_CLASSIC)
++    {
++        LIST_FOR_EACH_ENTRY_REV( enable, &provider->enables, struct enable, provider_entry )
++        {
++            if (!match_enable( enable, reg->process )) continue;
++            enables[0] = enable;
++            return 1;
++        }
++        return 0;
++    }
++    for (;;)
++    {
++        LIST_FOR_EACH_ENTRY( enable, &provider->enables, struct enable, provider_entry )
++        {
++            if (count == ETW_MAX_PROVIDER_SESSIONS) return count;
++            if (!match_enable( enable, reg->process )) continue;
++            for (i = 0; i < count; i++) if (enables[i]->session == enable->session) break;
++            if (i == count) enables[count++] = enable;
++        }
++        if (provider == reg->group || !reg->group) return count;
++        provider = reg->group;
++    }
++}
++
++static void queue_notification( struct registration *reg, const struct enable *enable, unsigned int code,
++                                const GUID *source, struct waiter *waiter )
++{
++    struct enable *enables[ETW_MAX_PROVIDER_SESSIONS];
++    struct notification *notification;
++    data_size_t size = enable->filter_size;
++    unsigned int i, count;
++
++    if (!(reg->flags & ETW_REGISTER_CALLBACK)) return;
++    if (reg->flags & ETW_REGISTER_CLASSIC)
++    {
++        /* it may belong to another session already */
++        if (code == EVENT_CONTROL_CODE_DISABLE_PROVIDER && reg->session != (unsigned int)enable->session->info.handle) return;
++        reg->session = code == EVENT_CONTROL_CODE_DISABLE_PROVIDER ? 0 : enable->session->info.handle;
++    }
++    if (!(notification = mem_alloc( offsetof( struct notification, data.filter[size] )))) return;
++    memset( notification, 0, offsetof( struct notification, data.filter[0] ));
++    notification->data.id = reg->id;
++    notification->data.code = code;
++    notification->data.source = *source;
++    notification->data.session = enable->session->info.handle;
++    notification->data.filter_type = enable->filter_type;
++    notification->data.filter_size = size;
++    if (size) memcpy( notification->data.filter, enable->filter, size );
++
++    count = get_enables( reg, enables );
++    if (reg->flags & ETW_REGISTER_CLASSIC)
++    {
++        if (code != EVENT_CONTROL_CODE_DISABLE_PROVIDER)
++        {
++            notification->data.level = enable->info.level;
++            notification->data.any = enable->info.any;
++        }
++    }
++    else if (count)
++    {
++        if (code == EVENT_CONTROL_CODE_DISABLE_PROVIDER)
++            notification->data.code = EVENT_CONTROL_CODE_ENABLE_PROVIDER;  /* there are other sessions */
++        notification->data.all = ~(unsigned __int64)0;
++        notification->data.level = enables[0]->info.level;
++        for (i = 0; i < count; i++)
++        {
++            /* a level of 0 lets everything through, and all sessions should get what they want */
++            if (enables[i]->info.level != notification->data.level && (!enables[i]->info.level || !notification->data.level))
++                notification->data.level = 0xff;
++            if (enables[i]->info.level > notification->data.level) notification->data.level = enables[i]->info.level;
++            /* providers only compare bits, but no bits stand for all of them */
++            notification->data.any |= enables[i]->info.any ? enables[i]->info.any : ~(unsigned __int64)0;
++            notification->data.all &= enables[i]->info.all;
++        }
++    }
++    notification->waiter = grab_waiter( waiter );
++    list_add_tail( &reg->notifications, &notification->entry );
++    if (!reg->initial) start_notifier( reg->process );
++}
++
++
++/* providers */
++
++static int init_providers(void)
++{
++    void *ptr;
++    unsigned int i;
++
++    if (numbers) return 1;
++    if (!(numbers_mapping = create_shared_mapping( ETW_MAX_PROVIDERS * sizeof(*numbers), &ptr ))) return 0;
++    numbers = ptr;
++    for (i = 0; i < HASH_SIZE; i++) list_init( &providers[i] );
++    return 1;
++}
++
++static unsigned int hash_guid( const GUID *guid )
++{
++    return (guid->Data1 ^ guid->Data2 ^ ((unsigned int)guid->Data3 << 16) ^ guid->Data4[7]) % HASH_SIZE;
++}
++
++static struct provider *find_provider( const GUID *guid, int is_group )
++{
++    struct provider *provider;
++
++    if (!numbers) return NULL;
++    LIST_FOR_EACH_ENTRY( provider, &providers[hash_guid( guid )], struct provider, entry )
++        if (provider->is_group == is_group && is_equal_guid( &provider->guid, guid )) return provider;
++    return NULL;
++}
++
++static struct provider *get_provider( const GUID *guid, int is_group )
++{
++    struct provider *provider;
++    unsigned int i;
++
++    if (!init_providers()) return NULL;
++    if ((provider = find_provider( guid, is_group ))) return provider;
++    for (i = 0; i < provider_count; i++) if (!provider_table[i]) break;
++    if (i == ETW_MAX_PROVIDERS)
++    {
++        set_error( STATUS_INSUFFICIENT_RESOURCES );
++        return NULL;
++    }
++    if (!(provider = mem_alloc( sizeof(*provider) ))) return NULL;
++    provider->guid = *guid;
++    provider->is_group = is_group;
++    provider->index = i;
++    list_init( &provider->registrations );
++    list_init( &provider->enables );
++    list_add_tail( &providers[hash_guid( guid )], &provider->entry );
++    provider_table[i] = provider;
++    if (i == provider_count) provider_count++;
++    return provider;
++}
++
++/* frees a provider that nobody has registered or enabled */
++static void check_provider( struct provider *provider )
++{
++    if (!list_empty( &provider->registrations ) || !list_empty( &provider->enables )) return;
++    numbers[provider->index] = 0;
++    provider_table[provider->index] = NULL;
++    while (provider_count && !provider_table[provider_count - 1]) provider_count--;
++    list_remove( &provider->entry );
++    free( provider );
++}
++
++/* makes programs ask what sessions want */
++static void update_provider( struct provider *provider )
++{
++    struct registration *reg;
++    int enabled = !list_empty( &provider->enables );
++
++    if (provider->is_group)
++    {
++        LIST_FOR_EACH_ENTRY( reg, &provider->registrations, struct registration, group_entry )
++            update_provider( reg->provider );
++        return;
++    }
++    if (!enabled)
++    {
++        LIST_FOR_EACH_ENTRY( reg, &provider->registrations, struct registration, entry )
++            if (reg->group && !list_empty( &reg->group->enables )) enabled = 1;
++    }
++    if (enabled && !++last_number) last_number++;
++    WriteRelease( &numbers[provider->index], enabled ? last_number : 0 );
++}
++
++/* calls the function for all registrations of a provider or a group */
++static void notify_registrations( struct enable *enable, unsigned int code, const GUID *source, struct waiter *waiter )
++{
++    struct provider *provider = enable->provider;
++    struct registration *reg;
++
++    if (provider->is_group)
++    {
++        LIST_FOR_EACH_ENTRY( reg, &provider->registrations, struct registration, group_entry )
++            if (match_enable( enable, reg->process )) queue_notification( reg, enable, code, source, waiter );
++    }
++    else
++    {
++        LIST_FOR_EACH_ENTRY( reg, &provider->registrations, struct registration, entry )
++            if (match_enable( enable, reg->process )) queue_notification( reg, enable, code, source, waiter );
++    }
++}
++
++static void registration_dump( struct object *obj, int verbose )
++{
++    struct registration *reg = (struct registration *)obj;
++    assert( obj->ops == &registration_ops );
++    fprintf( stderr, "EtwRegistration process=%04x provider=%08x flags=%x\n",
++             reg->process->id, (int)reg->provider->guid.Data1, reg->flags );
++}
++
++static void registration_destroy( struct object *obj )
++{
++    struct registration *reg = (struct registration *)obj;
++    struct provider *provider = reg->provider, *group = reg->group;
++    struct list *ptr;
++
++    assert( obj->ops == &registration_ops );
++    while ((ptr = list_head( &reg->notifications ))) free_notification( LIST_ENTRY( ptr, struct notification, entry ));
++    if (group)
++    {
++        list_remove( &reg->group_entry );
++        check_provider( group );
++    }
++    if (provider)
++    {
++        list_remove( &reg->entry );
++        list_remove( &reg->process_entry );
++        check_provider( provider );
++    }
++    release_object( reg->process );
++}
++
++static struct registration *get_registration( obj_handle_t handle )
++{
++    return (struct registration *)get_handle_obj( current->process, handle, 0, &registration_ops );
++}
++
++/* tells a new registration, or one that has come to a group, about the sessions that there are */
++static void queue_initial_notifications( struct registration *reg )
++{
++    struct enable *enables[ETW_MAX_PROVIDER_SESSIONS];
++    unsigned int i, count = get_enables( reg, enables );
++
++    for (i = 0; i < count; i++)
++        if (!i || enables[i]->filter_size)
++            queue_notification( reg, enables[i], EVENT_CONTROL_CODE_ENABLE_PROVIDER, &enables[i]->source, NULL );
++}
++
++
++/* sessions */
++
++static void session_dump( struct object *obj, int verbose )
++{
++    struct session *session = (struct session *)obj;
++    assert( obj->ops == &session_ops );
++    fprintf( stderr, "EtwSession id=%u name=L\"", ETW_HANDLE_ID( session->info.handle ) );
++    dump_strW( session->name, session->info.name_len, stderr, "\"\"" );
++    fprintf( stderr, "\" mode=%08x stopped=%u\n", (int)session->info.mode, session->stopped );
++}
++
++static void session_destroy( struct object *obj )
++{
++    struct session *session = (struct session *)obj;
++
++    assert( obj->ops == &session_ops );
++    assert( list_empty( &session->enables ) );
++    assert( list_empty( &session->connections ) );
++    if (session->view.data) munmap( session->view.data, session->size );
++    if (session->mapping) release_object( session->mapping );
++    if (session->mutex) release_object( session->mutex );
++    if (session->file) release_object( session->file );
++    free( session->name );
++    free( session->file_name );
++}
++
++static void signal_session( struct session *session )
++{
++    struct connection *connection;
++
++    LIST_FOR_EACH_ENTRY( connection, &session->connections, struct connection, entry )
++        if (connection->event) set_event( connection->event );
++}
++
++static void free_buffers( struct session *session )
++{
++    unsigned int i;
++
++    for (i = 0; i < session->view.buffer_count; i++)
++    {
++        struct etw_buffer *buffer = &session->view.data->buffers[i];
++        LONG64 state = ReadAcquire64( &buffer->state );
++
++        if (state & ETW_BUFFER_CLOSED) etw_free_buffer( session->view.data, buffer, state );
++    }
++}
++
++/* the session can go when its log file is complete, or when it had none */
++static void check_session( struct session *session )
++{
++    unsigned int id = ETW_HANDLE_ID( session->info.handle );
++
++    if (!session->stopped || session->file || sessions[id] != session) return;
++    sessions[id] = NULL;
++    release_object( session );
++}
++
++/* somebody has to write the log file */
++static void check_logger( struct session *session )
++{
++    if (session->file && !session->has_logger && !session->owner && logger_event) set_event( logger_event );
++}
++
++static void free_enable( struct enable *enable )
++{
++    list_remove( &enable->provider_entry );
++    list_remove( &enable->session_entry );
++    free( enable->exe );
++    free( enable->filter );
++    free( enable );
++}
++
++static void disable_provider( struct enable *enable, const GUID *source, struct waiter *waiter )
++{
++    struct provider *provider = enable->provider;
++    struct enable copy = *enable;
++
++    /* the callbacks have to hear what is left without this one */
++    enable->exe = NULL;
++    copy.filter_size = 0;
++    free_enable( enable );
++    notify_registrations( &copy, EVENT_CONTROL_CODE_DISABLE_PROVIDER, source, waiter );
++    free( copy.exe );
++    update_provider( provider );
++    check_provider( provider );
++}
++
++static void stop_session( struct session *session )
++{
++    struct list *ptr;
++
++    if (session->stopped) return;
++    session->stopped = 1;
++    while ((ptr = list_head( &session->enables )))
++        disable_provider( LIST_ENTRY( ptr, struct enable, session_entry ), &null_guid, NULL );
++    WriteRelease( &session->view.data->stopped, 1 );
++    signal_session( session );
++}
++
++/* finds a session that isn't stopped, by its name or a handle */
++static struct session *find_session( unsigned __int64 handle, const struct unicode_str *name )
++{
++    struct session *session;
++    unsigned int i;
++
++    if (name && name->len)
++    {
++        for (i = 0; i < ETW_MAX_SESSIONS; i++)
++        {
++            if (!(session = sessions[i]) || session->stopped) continue;
++            if (session->owner && session->owner != current->process) continue;
++            if (session->info.name_len == name->len && !memicmp_strW( session->name, name->str, name->len )) return session;
++        }
++        set_error( STATUS_WMI_INSTANCE_NOT_FOUND );
++        return NULL;
++    }
++    i = ETW_HANDLE_ID( handle );
++    if (i < ETW_MAX_SESSIONS && (session = sessions[i]) && !session->stopped &&
++        (!session->owner || session->owner == current->process) &&
++        (!ETW_HANDLE_GENERATION( handle ) || ETW_HANDLE_GENERATION( handle ) == ETW_HANDLE_GENERATION( session->info.handle )))
++        return session;
++    set_error( STATUS_WMI_INSTANCE_NOT_FOUND );
++    return NULL;
++}
++
++/* checks the names in a request, which are padded to a multiple of 8 */
++static int get_names( const void *data, data_size_t size, data_size_t name_len, data_size_t file_len,
++                      struct unicode_str *name, struct unicode_str *file )
++{
++    if (name_len > ETW_MAX_NAME * sizeof(WCHAR) || file_len > ETW_MAX_NAME * sizeof(WCHAR) ||
++        (name_len | file_len) % sizeof(WCHAR) || size < ETW_ROUND( name_len ) + file_len)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return 0;
++    }
++    name->str = data;
++    name->len = name_len;
++    file->str = (const WCHAR *)((const char *)data + ETW_ROUND( name_len ));
++    file->len = file_len;
++    return 1;
++}
++
++static struct session *create_session( const struct etw_session_info *info, const struct unicode_str *name )
++{
++    struct session *session;
++    unsigned int i, id, buffers;
++    size_t offset;
++    void *ptr;
++
++    for (i = 0, id = ETW_MAX_SESSIONS; i < ETW_MAX_SESSIONS; i++)
++    {
++        if (!sessions[i])
++        {
++            if (id == ETW_MAX_SESSIONS) id = i;
++            continue;
++        }
++        if (sessions[i]->stopped) continue;
++        if (!is_equal_guid( &sessions[i]->info.guid, &info->guid ) &&
++            (sessions[i]->info.name_len != name->len || memicmp_strW( sessions[i]->name, name->str, name->len ))) continue;
++        set_error( STATUS_OBJECT_NAME_COLLISION );
++        return NULL;
++    }
++    if (id == ETW_MAX_SESSIONS)
++    {
++        set_error( STATUS_INSUFFICIENT_RESOURCES );
++        return NULL;
++    }
++    buffers = info->max_buffers;
++    if (!name->len || !buffers || buffers > ETW_MAX_BUFFERS || !info->buffer_size || info->buffer_size > 16384 ||
++        !info->processors || info->processors > ETW_MAX_SLOTS || info->min_buffers > buffers ||
++        (unsigned __int64)buffers * info->buffer_size * 1024 > ETW_MAX_SECTION_SIZE)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return NULL;
++    }
++
++    if (!(session = alloc_object( &session_ops ))) return NULL;
++    memset( &session->obj + 1, 0, sizeof(*session) - sizeof(session->obj) );
++    list_init( &session->enables );
++    list_init( &session->connections );
++    session->info = *info;
++    session->info.name_len = name->len;
++    session->info.file_len = 0;
++    offset = (offsetof( struct etw_session_data, buffers[buffers] ) + 0xfff) & ~(size_t)0xfff;
++    session->size = offset + (size_t)buffers * info->buffer_size * 1024;
++    if (!(session->name = memdup( name->str, name->len )) ||
++        !(session->mutex = create_unnamed_mutex()) ||
++        !(session->mapping = create_shared_mapping( session->size, &ptr )))
++    {
++        release_object( session );
++        return NULL;
++    }
++    session->view.data = ptr;
++    session->view.data_offset = offset;
++    session->view.buffer_size = info->buffer_size * 1024;
++    session->view.buffer_count = buffers;
++    session->view.slot_count = info->processors;
++    session->view.clock = info->clock;
++    session->view.mode = info->mode;
++    session->view.data->flush_timer = info->flush_timer;
++    session->view.data->mode = info->mode;
++
++    if (!++generations[id]) generations[id]++;
++    session->info.handle = ETW_HANDLE( id, generations[id] );
++    if (info->private) session->owner = current->process;
++    sessions[id] = session;
++    return session;
++}
++
++static void get_session_info( struct session *session, struct etw_session_info *info )
++{
++    struct etw_session_data *data = session->view.data;
++    unsigned int i, used = min( ReadNoFence( &data->buffers_used ), session->view.buffer_count );
++
++    *info = session->info;
++    info->buffer_count = max( used, info->min_buffers );
++    info->free_buffers = info->buffer_count;
++    for (i = 0; i < used; i++) if (ReadNoFence64( &data->buffers[i].state )) info->free_buffers--;
++    info->events_lost = ReadNoFence( &data->events_lost );
++    info->buffers_written = ReadNoFence( &data->buffers_written );
++    info->real_time_buffers_lost = ReadNoFence( &data->real_time_lost );
++    info->log_buffers_lost = ReadNoFence( &data->log_buffers_lost );
++}
++
++
++/* connections */
++
++static void connection_dump( struct object *obj, int verbose )
++{
++    struct connection *connection = (struct connection *)obj;
++    assert( obj->ops == &connection_ops );
++    fprintf( stderr, "EtwConnection session=%u role=%u consumer=%08x\n",
++             ETW_HANDLE_ID( connection->session->info.handle ), connection->role, connection->consumer );
++}
++
++static void connection_destroy( struct object *obj )
++{
++    struct connection *connection = (struct connection *)obj;
++    struct session *session = connection->session;
++
++    assert( obj->ops == &connection_ops );
++    list_remove( &connection->entry );
++    if (connection->event) release_object( connection->event );
++    if (connection->role == ETW_ROLE_CONSUMER)
++    {
++        InterlockedAnd( &session->view.data->consumers, ~connection->consumer );
++        free_buffers( session );  /* the ones that only waited for this consumer */
++    }
++    if (connection->role == ETW_ROLE_LOGGER)
++    {
++        session->has_logger = 0;
++        check_logger( session );
++    }
++    release_object( session );
++}
++
++static struct connection *get_connection( obj_handle_t handle )
++{
++    return (struct connection *)get_handle_obj( current->process, handle, 0, &connection_ops );
++}
++
++static struct connection *create_connection( struct session *session, unsigned int role )
++{
++    struct connection *connection;
++    unsigned int consumers = session->view.data->consumers | ETW_CONSUMER_LOG;
++
++    if (role == ETW_ROLE_CONSUMER && consumers == ~0u)
++    {
++        set_error( STATUS_INSUFFICIENT_RESOURCES );
++        return NULL;
++    }
++    if (!(connection = alloc_object( &connection_ops ))) return NULL;
++    connection->session = (struct session *)grab_object( session );
++    connection->role = role;
++    connection->consumer = 0;
++    connection->event = NULL;
++    list_add_tail( &session->connections, &connection->entry );
++    if (role == ETW_ROLE_CONSUMER || role == ETW_ROLE_LOGGER)
++    {
++        if (!(connection->event = create_event( NULL, NULL, 0, 0, 0, NULL )))
++        {
++            release_object( connection );
++            return NULL;
++        }
++    }
++    if (role == ETW_ROLE_LOGGER) session->has_logger = 1;
++    if (role == ETW_ROLE_CONSUMER)
++    {
++        connection->consumer = ~consumers & (consumers + 1);  /* lowest free one */
++        InterlockedOr( &session->view.data->consumers, connection->consumer );
++    }
++    return connection;
++}
++
++/* allocates the reply, or says how much space it needs */
++static void *get_reply( struct etw_control_reply *reply, data_size_t size )
++{
++    void *ret;
++
++    reply->total = size;
++    if (size > get_reply_max_size())
++    {
++        set_error( STATUS_BUFFER_TOO_SMALL );
++        return NULL;
++    }
++    if ((ret = set_reply_data_size( size ))) memset( ret, 0, size );
++    return ret;
++}
++
++static void connect_session( struct session *session, unsigned int role, struct etw_control_reply *reply )
++{
++    static const unsigned int access = SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE;
++    struct etw_connection *ret;
++    struct connection *connection;
++    data_size_t size = sizeof(*ret);
++
++    if (role != ETW_ROLE_WRITER) size += ETW_ROUND( session->info.name_len ) + ETW_ROUND( session->info.file_len );
++    if (!(ret = get_reply( reply, size ))) return;
++
++    if (role != ETW_ROLE_WRITER)
++    {
++        if (!(connection = create_connection( session, role ))) return;
++        ret->handle = alloc_handle_no_access_check( current->process, connection, 0, 0 );
++        if (connection->event)
++            ret->event = alloc_handle_no_access_check( current->process, connection->event, EVENT_ALL_ACCESS, 0 );
++        ret->mutex = alloc_handle_no_access_check( current->process, session->mutex, MUTEX_ALL_ACCESS, 0 );
++        ret->consumer = role == ETW_ROLE_CONSUMER ? connection->consumer : ETW_CONSUMER_LOG;
++        release_object( connection );
++        memcpy( ret + 1, session->name, session->info.name_len );
++        memcpy( (char *)(ret + 1) + ETW_ROUND( session->info.name_len ), session->file_name, session->info.file_len );
++    }
++    ret->section = alloc_handle_no_access_check( current->process, session->mapping, access, 0 );
++    ret->section_size = session->size;
++    ret->data_offset = session->view.data_offset;
++    ret->slot_count = session->view.slot_count;
++    ret->service = logger_process != NULL;
++    get_session_info( session, &ret->info );
++}
++
++
++/* what a process leaves behind when it ends */
++void remove_process_etw( struct process *process )
++{
++    struct etw_process *etw = process->etw;
++    unsigned int i;
++
++    for (i = 0; i < ETW_MAX_SESSIONS; i++)
++    {
++        struct session *session = sessions[i];
++
++        if (!session || session->owner != process) continue;
++        stop_session( session );
++        session->owner = NULL;
++        check_logger( session );
++        check_session( session );
++    }
++    if (logger_process == process) logger_process = NULL;
++    if (!etw) return;
++    while (!list_empty( &etw->registrations ))
++    {
++        /* somebody else has a handle to it */
++        struct registration *reg = LIST_ENTRY( list_head( &etw->registrations ), struct registration, process_entry );
++        list_remove( &reg->process_entry );
++        list_init( &reg->process_entry );
++    }
++    if (etw->thread) release_object( etw->thread );
++    release_waiter( etw->waiter );
++    free( etw );
++    process->etw = NULL;
++}
++
++
++/* the requests */
++
++static void register_provider( const struct etw_register_params *params, struct etw_control_reply *reply )
++{
++    struct etw_register_result *ret;
++    struct registration *reg;
++    struct etw_process *etw;
++
++    if (!init_providers() || !(etw = get_etw_process( current->process ))) return;
++    if (!(ret = get_reply( reply, sizeof(*ret) ))) return;
++    if (!(reg = alloc_object( &registration_ops ))) return;
++    reg->process  = (struct process *)grab_object( current->process );
++    reg->group    = NULL;
++    reg->id       = params->id;
++    reg->flags    = params->flags;
++    reg->session  = 0;
++    reg->initial  = 1;
++    list_init( &reg->notifications );
++    if (!(reg->provider = get_provider( &params->guid, 0 )))
++    {
++        release_object( reg );
++        return;
++    }
++    list_add_tail( &reg->provider->registrations, &reg->entry );
++    list_add_tail( &etw->registrations, &reg->process_entry );
++    if (params->func) etw->func = params->func;
++    queue_initial_notifications( reg );
++    ret->index   = reg->provider->index;
++    ret->enabled = !list_empty( &reg->notifications );
++    if (!ret->enabled) reg->initial = 0;
++    if (params->flags & ETW_REGISTER_SECTION)
++        ret->section = alloc_handle_no_access_check( current->process, numbers_mapping, SECTION_QUERY | SECTION_MAP_READ, 0 );
++    ret->handle  = alloc_handle_no_access_check( current->process, reg, 0, 0 );
++    release_object( reg );
++}
++
++static void set_provider_group( const struct etw_group_params *params )
++{
++    struct registration *reg;
++    struct provider *group;
++
++    if (!(reg = get_registration( params->handle ))) return;
++    if (reg->group) set_error( STATUS_INVALID_PARAMETER );
++    else if ((group = get_provider( &params->guid, 1 )))
++    {
++        unsigned int count = 0;
++        struct enable *enable;
++
++        reg->group = group;
++        list_add_tail( &group->registrations, &reg->group_entry );
++        LIST_FOR_EACH_ENTRY( enable, &group->enables, struct enable, provider_entry )
++        {
++            if (!match_enable( enable, reg->process )) continue;
++            queue_notification( reg, enable, EVENT_CONTROL_CODE_ENABLE_PROVIDER, &enable->source, NULL );
++            count++;
++        }
++        if (count) update_provider( reg->provider );
++    }
++    release_object( reg );
++}
++
++static void get_provider_state( const obj_handle_t *handle, struct etw_control_reply *reply )
++{
++    struct enable *enables[ETW_MAX_PROVIDER_SESSIONS];
++    struct etw_provider_state *ret;
++    struct registration *reg;
++    unsigned int i, count;
++
++    if (!(reg = get_registration( *handle ))) return;
++    count = get_enables( reg, enables );
++    if ((ret = get_reply( reply, offsetof( struct etw_provider_state, sessions[count] ))))
++    {
++        ret->state = numbers[reg->provider->index];
++        ret->count = count;
++        for (i = 0; i < count; i++) ret->sessions[i] = enables[i]->info;
++    }
++    release_object( reg );
++}
++
++static void get_notification( const obj_handle_t *handle, struct etw_control_reply *reply )
++{
++    struct etw_process *etw = current->process->etw;
++    struct notification *notification = NULL;
++    struct registration *reg = NULL;
++    struct etw_notification *ret;
++    data_size_t size;
++
++    if (!etw)
++    {
++        set_error( STATUS_NO_MORE_ENTRIES );
++        return;
++    }
++    if (*handle)  /* for a thread that has just registered this one */
++    {
++        if (!(reg = get_registration( *handle ))) return;
++        if (!list_empty( &reg->notifications ))
++            notification = LIST_ENTRY( list_head( &reg->notifications ), struct notification, entry );
++        else
++            reg->initial = 0;
++    }
++    else
++    {
++        check_notifier( etw );
++        if (etw->thread && etw->thread != current)
++        {
++            set_error( STATUS_NO_MORE_ENTRIES );
++            return;
++        }
++        if (!etw->thread) etw->thread = (struct thread *)grab_object( current );
++        etw->start_time = 0;
++        release_waiter( etw->waiter );  /* of the last callback */
++        etw->waiter = NULL;
++        LIST_FOR_EACH_ENTRY( reg, &etw->registrations, struct registration, process_entry )
++        {
++            if (reg->initial || list_empty( &reg->notifications )) continue;
++            notification = LIST_ENTRY( list_head( &reg->notifications ), struct notification, entry );
++            break;
++        }
++        reg = NULL;
++        if (!notification)
++        {
++            release_object( etw->thread );
++            etw->thread = NULL;
++        }
++    }
++
++    if (!notification) set_error( STATUS_NO_MORE_ENTRIES );
++    else
++    {
++        size = offsetof( struct etw_notification, filter[notification->data.filter_size] );
++        if ((ret = get_reply( reply, size )))
++        {
++            memcpy( ret, &notification->data, size );
++            if (!*handle) etw->waiter = grab_waiter( notification->waiter );
++            free_notification( notification );
++        }
++    }
++    if (reg) release_object( reg );
++}
++
++static void start_session( const void *data, data_size_t size, struct etw_control_reply *reply )
++{
++    const struct etw_session_info *info = data;
++    struct unicode_str name, file;
++    struct session *session;
++
++    if (!get_names( info + 1, size - sizeof(*info), info->name_len, 0, &name, &file )) return;
++    if (!info->private && !check_access()) return;
++    if (get_reply_max_size() < sizeof(struct etw_connection) + ETW_ROUND( name.len ))
++    {
++        set_error( STATUS_BUFFER_TOO_SMALL );
++        return;
++    }
++    if (!(session = create_session( info, &name ))) return;
++    connect_session( session, ETW_ROLE_CONTROLLER, reply );
++    if (get_error())
++    {
++        stop_session( session );
++        check_session( session );
++    }
++}
++
++static void open_session( const struct etw_open_params *params, data_size_t size, struct etw_control_reply *reply )
++{
++    struct session *session = NULL;
++    struct unicode_str name;
++    unsigned int i;
++
++    name.str = (const WCHAR *)(params + 1);
++    name.len = (size - sizeof(*params)) / sizeof(WCHAR) * sizeof(WCHAR);
++    if (params->role > ETW_ROLE_LOGGER)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    if (params->role == ETW_ROLE_LOGGER && !params->session && !name.len)
++    {
++        if (logger_process != current->process)
++        {
++            set_error( STATUS_ACCESS_DENIED );
++            return;
++        }
++        for (i = 0; i < ETW_MAX_SESSIONS; i++)
++        {
++            if (!(session = sessions[i])) continue;
++            if (session->file && !session->has_logger && !session->owner) break;
++        }
++        if (i == ETW_MAX_SESSIONS)
++        {
++            set_error( STATUS_NO_MORE_ENTRIES );
++            return;
++        }
++    }
++    else if (!(session = find_session( params->session, &name ))) return;
++
++    if (params->role != ETW_ROLE_WRITER && !session->owner && !check_access()) return;
++    if (params->role == ETW_ROLE_LOGGER && session->has_logger) set_error( STATUS_SHARING_VIOLATION );
++    else if (params->role == ETW_ROLE_CONSUMER && !(session->info.mode & EVENT_TRACE_REAL_TIME_MODE))
++        set_error( STATUS_WMI_INSTANCE_NOT_FOUND );
++    else connect_session( session, params->role, reply );
++}
++
++static void update_session( const struct etw_update_params *params, data_size_t size )
++{
++    struct connection *connection;
++    struct session *session;
++    struct unicode_str name;
++    struct file *file = NULL;
++    WCHAR *str = NULL;
++
++    if (!(connection = get_connection( params->handle ))) return;
++    session = connection->session;
++    if (params->mask & ETW_UPDATE_FILE)
++    {
++        name.str = (const WCHAR *)(params + 1);
++        name.len = min( (size - sizeof(*params)) / sizeof(WCHAR), ETW_MAX_NAME ) * sizeof(WCHAR);
++        if (!name.len) set_error( STATUS_INVALID_PARAMETER );
++        else if ((file = get_file_obj( current->process, params->file, FILE_WRITE_DATA )) && !(str = memdup( name.str, name.len )))
++            release_object( file );
++        if (!str)
++        {
++            release_object( connection );
++            return;
++        }
++        if (session->file) release_object( session->file );
++        free( session->file_name );
++        session->file = file;
++        session->file_name = str;
++        session->info.file_len = name.len;
++        InterlockedOr( &session->view.data->consumers, ETW_CONSUMER_LOG );
++        check_logger( session );
++    }
++    if (params->mask & ETW_UPDATE_TIMER)
++    {
++        session->info.flush_timer = params->flush_timer;
++        WriteRelease( &session->view.data->flush_timer, params->flush_timer );
++        signal_session( session );
++    }
++    if (params->mask & ETW_UPDATE_MODE)
++    {
++        session->info.mode = params->mode;
++        WriteRelease( &session->view.data->mode, params->mode );
++        signal_session( session );
++    }
++    if (params->mask & ETW_UPDATE_FLAGS) session->info.enable_flags = params->enable_flags;
++    if (params->mask & ETW_UPDATE_THREAD) session->info.logger_thread = current->id;
++    release_object( connection );
++}
++
++static struct enable *find_enable( struct session *session, struct provider *provider )
++{
++    struct enable *enable;
++
++    LIST_FOR_EACH_ENTRY( enable, &provider->enables, struct enable, provider_entry )
++        if (enable->session == session) return enable;
++    return NULL;
++}
++
++/* what EVENT_FILTER_TYPE_EVENT_ID and EVENT_FILTER_TYPE_STACKWALK have in common */
++static int get_event_filter( const void *data, data_size_t size, USHORT *events, USHORT *count, UCHAR *flags,
++                             unsigned int flag_in, unsigned int flag_out )
++{
++    const EVENT_FILTER_EVENT_ID *filter = data;
++
++    if (size < offsetof( EVENT_FILTER_EVENT_ID, Events[0] ) || filter->Count > MAX_EVENT_FILTER_EVENT_ID_COUNT ||
++        size < offsetof( EVENT_FILTER_EVENT_ID, Events[filter->Count] )) return 0;
++    *count = filter->Count;
++    *flags |= filter->FilterIn ? flag_in : flag_out;
++    memcpy( events, filter->Events, filter->Count * sizeof(*events) );
++    return 1;
++}
++
++static int get_filters( struct enable *enable, unsigned int count, const char *data, data_size_t size )
++{
++    const struct etw_filter *filter;
++    const void *ptr;
++
++    while (count--)
++    {
++        filter = (const struct etw_filter *)data;
++        if (size < sizeof(*filter) || size - sizeof(*filter) < filter->size) goto error;
++        ptr = filter + 1;
++        switch (filter->type)
++        {
++        case EVENT_FILTER_TYPE_PID:
++            if (filter->size > sizeof(enable->pids) || filter->size % sizeof(enable->pids[0])) goto error;
++            enable->pid_count = filter->size / sizeof(enable->pids[0]);
++            memcpy( enable->pids, ptr, filter->size );
++            break;
++        case EVENT_FILTER_TYPE_EXECUTABLE_NAME:
++            free( enable->exe );
++            enable->exe_len = filter->size / sizeof(WCHAR) * sizeof(WCHAR);
++            if (!(enable->exe = memdup( ptr, enable->exe_len ))) return 0;
++            break;
++        case EVENT_FILTER_TYPE_EVENT_ID:
++            if (!get_event_filter( ptr, filter->size, enable->info.events, &enable->info.event_count, &enable->info.filters,
++                                   ETW_FILTER_EVENTS_IN, ETW_FILTER_EVENTS_OUT )) goto error;
++            break;
++        case EVENT_FILTER_TYPE_STACKWALK:
++            if (!get_event_filter( ptr, filter->size, enable->info.stack_events, &enable->info.stack_count, &enable->info.filters,
++                                   ETW_FILTER_STACK_IN, ETW_FILTER_STACK_OUT )) goto error;
++            break;
++        case ETW_FILTER_TYPE_CHANNELS:
++            if (filter->size != sizeof(enable->info.channels)) goto error;
++            enable->info.filters |= ETW_FILTER_CHANNELS;
++            memcpy( enable->info.channels, ptr, filter->size );
++            break;
++        default:  /* for the provider */
++            if (filter->size > MAX_EVENT_FILTER_DATA_SIZE || enable->filter) goto error;
++            if (filter->size && !(enable->filter = memdup( ptr, filter->size ))) return 0;
++            enable->filter_type = filter->type;
++            enable->filter_size = filter->size;
++            break;
++        }
++        data += min( size, sizeof(*filter) + ETW_ROUND( filter->size ));
++        size -= min( size, sizeof(*filter) + ETW_ROUND( filter->size ));
++    }
++    return 1;
++
++error:
++    set_error( STATUS_INVALID_PARAMETER );
++    return 0;
++}
++
++static void enable_provider( const struct etw_enable_params *params, data_size_t size, struct etw_control_reply *reply )
++{
++    int is_group = (params->property & EVENT_ENABLE_PROPERTY_PROVIDER_GROUP) != 0;
++    struct enable *enable, *old = NULL, *other, *next;
++    struct registration *reg;
++    struct waiter *waiter = NULL;
++    struct provider *provider;
++    struct session *session;
++    unsigned int used = 0, count = 0;
++    obj_handle_t *ret;
++
++    if (!(session = find_session( params->session, NULL ))) return;
++    if (!session->owner && !check_access()) return;
++    if (!init_providers()) return;
++    if (!(ret = get_reply( reply, sizeof(*ret) ))) return;
++    if (params->wait && !(waiter = create_waiter())) return;
++
++    if ((provider = find_provider( &params->provider, is_group ))) old = find_enable( session, provider );
++
++    switch (params->code)
++    {
++    case EVENT_CONTROL_CODE_DISABLE_PROVIDER:
++        if (old) disable_provider( old, &params->source, waiter );
++        break;
++
++    case EVENT_CONTROL_CODE_CAPTURE_STATE:
++        if (!old) break;
++        if (!(enable = mem_alloc( sizeof(*enable) ))) break;
++        /* what the session has asked for before stays as it is */
++        *enable = *old;
++        enable->exe = NULL;
++        enable->filter = NULL;
++        enable->filter_size = enable->pid_count = 0;
++        if (get_filters( enable, params->filter_count, (const char *)(params + 1), size - sizeof(*params) ))
++            notify_registrations( enable, params->code, &params->source, waiter );
++        free( enable->exe );
++        free( enable->filter );
++        free( enable );
++        break;
++
++    case EVENT_CONTROL_CODE_ENABLE_PROVIDER:
++        if (!(enable = mem_alloc( sizeof(*enable) ))) break;
++        memset( enable, 0, sizeof(*enable) );
++        enable->session          = session;
++        enable->source           = params->source;
++        enable->info.any         = params->any;
++        enable->info.all         = params->all;
++        enable->info.property    = params->property;
++        enable->info.session     = session->info.handle;
++        enable->info.level       = params->level;
++        if (!get_filters( enable, params->filter_count, (const char *)(params + 1), size - sizeof(*params) ) ||
++            (!provider && !(provider = get_provider( &params->provider, is_group ))))
++        {
++            free( enable->exe );
++            free( enable->filter );
++            free( enable );
++            break;
++        }
++        LIST_FOR_EACH_ENTRY( other, &provider->enables, struct enable, provider_entry )
++        {
++            used |= other->info.instance;
++            count++;
++        }
++        if (old) enable->info.instance = old->info.instance;
++        else if (count == ETW_MAX_PROVIDER_SESSIONS)
++        {
++            free( enable->exe );
++            free( enable->filter );
++            free( enable );
++            set_error( STATUS_INSUFFICIENT_RESOURCES );
++            break;
++        }
++        else enable->info.instance = ~used & (used + 1);
++        enable->provider = provider;
++        list_add_tail( &provider->enables, &enable->provider_entry );
++        list_add_tail( &session->enables, &enable->session_entry );
++
++        /* only one session can have a classic provider */
++        LIST_FOR_EACH_ENTRY( reg, &provider->registrations, struct registration, entry )
++        {
++            if (is_group || !(reg->flags & ETW_REGISTER_CLASSIC)) continue;
++            LIST_FOR_EACH_ENTRY_SAFE( other, next, &provider->enables, struct enable, provider_entry )
++                if (other != enable && other != old) free_enable( other );
++            break;
++        }
++
++        /* programs that a new filter excludes have to hear that */
++        if (old)
++        {
++            struct enable copy = *old;
++
++            old->exe = NULL;
++            free_enable( old );
++            copy.filter_size = 0;
++            LIST_FOR_EACH_ENTRY( reg, &provider->registrations, struct registration, entry )
++            {
++                if (is_group) break;
++                if (match_enable( &copy, reg->process ) && !match_enable( enable, reg->process ))
++                    queue_notification( reg, &copy, EVENT_CONTROL_CODE_DISABLE_PROVIDER, &params->source, waiter );
++            }
++            free( copy.exe );
++        }
++        update_provider( provider );
++        notify_registrations( enable, params->code, &params->source, waiter );
++        break;
++
++    default:
++        set_error( STATUS_INVALID_PARAMETER );
++        break;
++    }
++
++    if (waiter)
++    {
++        if (!get_error() && waiter->refcount > 1)
++            *ret = alloc_handle_no_access_check( current->process, waiter->event, SYNCHRONIZE, 0 );
++        release_waiter( waiter );
++    }
++}
++
++static void query_sessions( struct etw_control_reply *reply )
++{
++    unsigned int i, count = 0;
++    unsigned __int64 *ret;
++
++    for (i = 0; i < ETW_MAX_SESSIONS; i++)
++        if (sessions[i] && !sessions[i]->stopped && (!sessions[i]->owner || sessions[i]->owner == current->process)) count++;
++    if (!(ret = get_reply( reply, count * sizeof(*ret) ))) return;
++    for (i = 0; i < ETW_MAX_SESSIONS; i++)
++        if (sessions[i] && !sessions[i]->stopped && (!sessions[i]->owner || sessions[i]->owner == current->process))
++            *ret++ = sessions[i]->info.handle;
++}
++
++static void query_providers( struct etw_control_reply *reply, int classic )
++{
++    TRACE_GUID_PROPERTIES *props;
++    unsigned int i, pass, count = 0;
++    struct registration *reg;
++    struct enable *enable;
++    GUID *guids;
++    void *ret = NULL;
++
++    for (pass = 0; pass < 2; pass++)
++    {
++        guids = ret;
++        props = ret;
++        for (i = 0; i < provider_count; i++)
++        {
++            int found = !classic;
++
++            if (!provider_table[i] || provider_table[i]->is_group) continue;
++            if (classic)
++                LIST_FOR_EACH_ENTRY( reg, &provider_table[i]->registrations, struct registration, entry )
++                    if (reg->flags & ETW_REGISTER_CLASSIC) found = 1;
++            if (!found) continue;
++            if (!pass)
++            {
++                count++;
++                continue;
++            }
++            if (!classic)
++            {
++                *guids++ = provider_table[i]->guid;
++                continue;
++            }
++            props->Guid = provider_table[i]->guid;
++            if (!list_empty( &provider_table[i]->enables ))
++            {
++                enable = LIST_ENTRY( list_tail( &provider_table[i]->enables ), struct enable, provider_entry );
++                props->LoggerId = ETW_HANDLE_ID( enable->info.session );
++                props->EnableLevel = enable->info.level;
++                props->EnableFlags = enable->info.any;
++                props->IsEnable = TRUE;
++            }
++            props++;
++        }
++        if (!pass && !(ret = get_reply( reply, count * (classic ? sizeof(*props) : sizeof(*guids)) ))) return;
++    }
++}
++
++static void add_instance( TRACE_PROVIDER_INSTANCE_INFO *info, unsigned int pid, unsigned int flags,
++                          struct enable **enables, unsigned int count )
++{
++    TRACE_ENABLE_INFO *enable = (TRACE_ENABLE_INFO *)(info + 1);
++    unsigned int i;
++
++    info->EnableCount = count;
++    info->Pid = pid;
++    info->Flags = flags;
++    for (i = 0; i < count; i++, enable++)
++    {
++        enable->IsEnabled = TRUE;
++        enable->Level = enables[i]->info.level;
++        enable->LoggerId = ETW_HANDLE_ID( enables[i]->info.session );
++        enable->EnableProperty = enables[i]->info.property;
++        enable->MatchAnyKeyword = enables[i]->info.any;
++        enable->MatchAllKeyword = enables[i]->info.all;
++    }
++}
++
++static void query_provider( const struct etw_group_params *params, struct etw_control_reply *reply )
++{
++    struct provider *provider = find_provider( &params->guid, params->group != 0 );
++    struct enable *enables[ETW_MAX_PROVIDER_SESSIONS], *enable;
++    TRACE_PROVIDER_INSTANCE_INFO *info = NULL;
++    unsigned int pass, count = 0, instances = 0;
++    struct registration *reg;
++    data_size_t size = sizeof(TRACE_GUID_INFO), instance_size;
++    char *ret = NULL;
++
++    if (!provider)
++    {
++        set_error( STATUS_WMI_GUID_NOT_FOUND );
++        return;
++    }
++    if (params->group)  /* the members */
++    {
++        GUID *guid;
++
++        LIST_FOR_EACH_ENTRY( reg, &provider->registrations, struct registration, group_entry ) count++;
++        if (!(guid = get_reply( reply, count * sizeof(*guid) ))) return;
++        LIST_FOR_EACH_ENTRY( reg, &provider->registrations, struct registration, group_entry )
++            *guid++ = reg->provider->guid;
++        return;
++    }
++    for (pass = 0; pass < 2; pass++)
++    {
++        LIST_FOR_EACH_ENTRY( reg, &provider->registrations, struct registration, entry )
++        {
++            count = get_enables( reg, enables );
++            instance_size = sizeof(*info) + count * sizeof(TRACE_ENABLE_INFO);
++            if (pass)
++            {
++                info = (TRACE_PROVIDER_INSTANCE_INFO *)(ret + size);
++                info->NextOffset = instance_size;
++                add_instance( info, (reg->flags & ETW_REGISTER_DRIVER) ? 0 : reg->process->id,
++                              (reg->flags & ETW_REGISTER_CLASSIC) ? TRACE_PROVIDER_FLAG_LEGACY : 0, enables, count );
++            }
++            else instances++;
++            size += instance_size;
++        }
++        if (list_empty( &provider->registrations ))  /* sessions have enabled it before there was one */
++        {
++            count = 0;
++            LIST_FOR_EACH_ENTRY( enable, &provider->enables, struct enable, provider_entry ) enables[count++] = enable;
++            instance_size = sizeof(*info) + count * sizeof(TRACE_ENABLE_INFO);
++            if (pass)
++            {
++                info = (TRACE_PROVIDER_INSTANCE_INFO *)(ret + size);
++                add_instance( info, 0, TRACE_PROVIDER_FLAG_PRE_ENABLE, enables, count );
++            }
++            else instances++;
++            size += instance_size;
++        }
++        if (pass) break;
++        if (!(ret = get_reply( reply, size ))) return;
++        ((TRACE_GUID_INFO *)ret)->InstanceCount = instances;
++        size = sizeof(TRACE_GUID_INFO);
++    }
++    if (info) info->NextOffset = 0;
++}
++
++static void register_logger( struct etw_control_reply *reply )
++{
++    obj_handle_t *ret;
++
++    if (!check_access()) return;
++    if (logger_process)
++    {
++        set_error( STATUS_ALREADY_REGISTERED );
++        return;
++    }
++    if (!(ret = get_reply( reply, sizeof(*ret) ))) return;
++    if (!logger_event)
++    {
++        if (!(logger_event = create_event( NULL, NULL, 0, 0, 1, NULL ))) return;
++        make_object_permanent( (struct object *)logger_event );
++    }
++    set_event( logger_event );
++    logger_process = current->process;
++    *ret = alloc_handle_no_access_check( current->process, logger_event, EVENT_ALL_ACCESS, 0 );
++}
++
++/* control event tracing */
++DECL_HANDLER(etw_control)
++{
++    const void *data = get_req_data();
++    data_size_t size = get_req_data_size(), min_size = 0;
++    struct connection *connection;
++    struct session *session;
++    obj_handle_t *handle;
++
++    switch (req->code)
++    {
++    case ETW_REGISTER_PROVIDER:       min_size = sizeof(struct etw_register_params); break;
++    case ETW_QUERY_PROVIDER:
++    case ETW_SET_PROVIDER_GROUP:      min_size = sizeof(struct etw_group_params); break;
++    case ETW_GET_PROVIDER_STATE:
++    case ETW_GET_NOTIFICATION:
++    case ETW_STOP_SESSION:
++    case ETW_GET_LOG_FILE:
++    case ETW_FINISH_LOG:              min_size = sizeof(obj_handle_t); break;
++    case ETW_SIGNAL_SESSION:          min_size = sizeof(unsigned __int64); break;
++    case ETW_START_SESSION:           min_size = sizeof(struct etw_session_info); break;
++    case ETW_OPEN_SESSION:            min_size = sizeof(struct etw_open_params); break;
++    case ETW_UPDATE_SESSION:          min_size = sizeof(struct etw_update_params); break;
++    case ETW_ENABLE_PROVIDER:         min_size = sizeof(struct etw_enable_params); break;
++    }
++    if (size < min_size)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++
++    switch (req->code)
++    {
++    case ETW_REGISTER_PROVIDER:       register_provider( data, reply ); break;
++    case ETW_SET_PROVIDER_GROUP:      set_provider_group( data ); break;
++    case ETW_GET_PROVIDER_STATE:      get_provider_state( data, reply ); break;
++    case ETW_GET_NOTIFICATION:        get_notification( data, reply ); break;
++    case ETW_START_SESSION:           start_session( data, size, reply ); break;
++    case ETW_OPEN_SESSION:            open_session( data, size, reply ); break;
++    case ETW_UPDATE_SESSION:          update_session( data, size ); break;
++    case ETW_ENABLE_PROVIDER:         enable_provider( data, size, reply ); break;
++    case ETW_QUERY_SESSIONS:          query_sessions( reply ); break;
++    case ETW_QUERY_PROVIDERS:         query_providers( reply, 0 ); break;
++    case ETW_QUERY_CLASSIC_PROVIDERS: query_providers( reply, 1 ); break;
++    case ETW_QUERY_PROVIDER:          query_provider( data, reply ); break;
++    case ETW_REGISTER_LOGGER:         register_logger( reply ); break;
++
++    case ETW_SIGNAL_SESSION:
++        if ((session = find_session( *(const unsigned __int64 *)data, NULL ))) signal_session( session );
++        break;
++
++    case ETW_STOP_SESSION:
++        if (!(connection = get_connection( *(const obj_handle_t *)data ))) break;
++        session = connection->session;
++        if (session->stopped) set_error( STATUS_WMI_INSTANCE_NOT_FOUND );
++        else
++        {
++            stop_session( session );
++            check_session( session );
++        }
++        release_object( connection );
++        break;
++
++    case ETW_GET_LOG_FILE:
++        if (!(connection = get_connection( *(const obj_handle_t *)data ))) break;
++        if (!connection->session->file) set_error( STATUS_OBJECT_NAME_NOT_FOUND );
++        else if ((handle = get_reply( reply, sizeof(*handle) )))
++            *handle = alloc_handle_no_access_check( current->process, connection->session->file, FILE_ALL_ACCESS, 0 );
++        release_object( connection );
++        break;
++
++    case ETW_FINISH_LOG:
++        if (!(connection = get_connection( *(const obj_handle_t *)data ))) break;
++        session = connection->session;
++        if (session->file) release_object( session->file );
++        session->file = NULL;
++        InterlockedAnd( &session->view.data->consumers, ~ETW_CONSUMER_LOG );
++        free_buffers( session );
++        if (session->stopped) WriteRelease( &session->view.data->finished, 1 );
++        signal_session( session );
++        check_session( session );
++        release_object( connection );
++        break;
++
++    default:
++        set_error( STATUS_INVALID_PARAMETER );
++        break;
++    }
++}
+diff --git a/server/file.h b/server/file.h
+index 82464cdc..f043e5c3 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -209,6 +209,7 @@ extern struct mapping *create_fd_mapping( struct object *root, const struct unic
+                                           unsigned int attr, const struct security_descriptor *sd );
+ extern struct object *create_user_data_mapping( struct object *root, const struct unicode_str *name,
+                                                 unsigned int attr, const struct security_descriptor *sd );
++extern struct object *create_shared_mapping( mem_size_t size, void **ptr );
+ extern struct mapping *create_session_mapping( struct object *root, const struct unicode_str *name,
+                                                unsigned int attr, const struct security_descriptor *sd );
+ extern void set_session_mapping( struct mapping *mapping );
+diff --git a/server/mapping.c b/server/mapping.c
+index c37f09cf..91707847 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1311,6 +1311,19 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
+     return NULL;
+ }
+ 
++/* create a mapping that the server uses too */
++struct object *create_shared_mapping( mem_size_t size, void **ptr )
++{
++    struct mapping *mapping;
++
++    if (!(mapping = create_mapping( NULL, NULL, 0, size, SEC_COMMIT, 0, FILE_READ_DATA | FILE_WRITE_DATA, NULL ))) return NULL;
++    *ptr = mmap( NULL, mapping->size, PROT_READ | PROT_WRITE, MAP_SHARED, get_unix_fd( mapping->fd ), 0 );
++    if (*ptr != MAP_FAILED) return &mapping->obj;
++    file_set_error();
++    release_object( mapping );
++    return NULL;
++}
++
+ /* create a read-only file mapping for the specified fd */
+ struct mapping *create_fd_mapping( struct object *root, const struct unicode_str *name,
+                                    struct fd *fd, unsigned int attr, const struct security_descriptor *sd )
+diff --git a/server/mutex.c b/server/mutex.c
+index 8f6bc3e9..4cce9bc9 100644
+--- a/server/mutex.c
++++ b/server/mutex.c
+@@ -236,6 +236,11 @@ struct object *create_client_mutex( struct inproc_sync *sync )
+     return &mutex->obj;
+ }
+ 
++struct object *create_unnamed_mutex(void)
++{
++    return (struct object *)create_mutex( NULL, NULL, 0, 0, NULL );
++}
++
+ void abandon_mutexes( struct thread *thread )
+ {
+     struct list *ptr;
+diff --git a/server/object.h b/server/object.h
+index 88a095d9..d1806a29 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -242,6 +242,7 @@ extern void reset_event( struct event *event );
+ 
+ /* mutex functions */
+ 
++extern struct object *create_unnamed_mutex(void);
+ extern void abandon_mutexes( struct thread *thread );
+ extern void abandon_d3dkmt_mutexes( struct thread *thread );
+ 
+@@ -399,6 +400,7 @@ extern struct type_descr apc_reserve_type;
+ extern struct type_descr completion_reserve_type;
+ extern struct type_descr wait_packet_type;
+ extern struct type_descr alpc_port_type;
++extern struct type_descr etw_registration_type;
+ 
+ #define KEYEDEVENT_WAIT       0x0001
+ #define KEYEDEVENT_WAKE       0x0002
+diff --git a/server/process.c b/server/process.c
+index e7c0e2e5..5c3e2faf 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -726,6 +726,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     process->rawinput_mouse  = NULL;
+     process->rawinput_kbd    = NULL;
+     memset( &process->image_info, 0, sizeof(process->image_info) );
++    process->etw             = NULL;
+     process->cpu_override.cpu_count = 0;
+     list_init( &process->rawinput_entry );
+     list_init( &process->kernel_object );
+@@ -1088,6 +1089,7 @@ static void process_killed( struct process *process )
+     free_process_user_handles( process );
+     remove_process_locks( process );
+     remove_net_filters( process );
++    remove_process_etw( process );
+     set_process_startup_state( process, STARTUP_ABORTED );
+     finish_process_tracing( process );
+     release_job_process( process );
+diff --git a/server/process.h b/server/process.h
+index f9d8a50c..56b5edf4 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -99,6 +99,7 @@ struct process
+     thread_id_t          creator_id;      /* id of the thread that created it */
+     struct pe_image_info image_info;      /* main exe image info */
+     unsigned int         ctrl_events;     /* console events that the process hasn't got yet */
++    struct etw_process  *etw;             /* providers of events, if there are any */
+     struct cpu_topology_override cpu_override; /* Overridden CPUs to host CPUs mapping. */
+     unsigned char   wine_cpu_id_from_host[64]; /* Host to overridden CPU mapping. */
+ };
+@@ -136,6 +137,10 @@ extern void enum_processes( int (*cb)(struct process*, void*), void *user);
+ extern void get_unix_cpu_times( int unix_pid, int unix_tid, timeout_t *user, timeout_t *kernel );
+ extern void set_process_base_priority( struct process *process, int base_priority );
+ 
++/* event tracing */
++
++extern void remove_process_etw( struct process *process );
++
+ /* console functions */
+ extern struct thread *console_get_renderer( struct console *console );
+ extern void check_console_users( struct console *console );
+diff --git a/server/protocol.def b/server/protocol.def
+index 22459c10..a08febdd 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -5398,3 +5398,13 @@ enum fsync_type
+ #define SERVER_SOCKET_DONE_COMPLETE  0x01  /* call the user APC, or notify the completion port */
+ #define SERVER_SOCKET_DONE_SIGNAL    0x02  /* signal the socket */
+ #define SERVER_SOCKET_DONE_RESET     0x04  /* or the opposite */
++
++
++/* Control event tracing, see wine/etw.h */
++@REQ(etw_control)
++    unsigned int code;          /* ETW_* */
++    VARARG(in,bytes);           /* depends on the code */
++@REPLY
++    data_size_t  total;         /* size that the reply has or needs */
++    VARARG(out,bytes);          /* depends on the code */
++@END
+diff --git a/server/thread.c b/server/thread.c
+index 26931d50..d6c7debb 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -2164,7 +2164,12 @@ DECL_HANDLER(select)
+                                                          0, &thread_apc_ops ))) return;
+         apc->result = *result;
+         apc->executed = 1;
+-        if (apc->result.type == APC_CREATE_THREAD)  /* transfer the handle to the caller process */
++        if (apc->result.type == APC_CREATE_THREAD && !apc->caller)  /* it was the server's own idea */
++        {
++            close_handle( current->process, apc->result.create_thread.handle );
++            clear_error();
++        }
++        else if (apc->result.type == APC_CREATE_THREAD)  /* transfer the handle to the caller process */
+         {
+             obj_handle_t handle = duplicate_handle( current->process, apc->result.create_thread.handle,
+                                                     apc->caller->process, 0, 0, DUPLICATE_SAME_ACCESS );
+-- 
+2.43.0
+
