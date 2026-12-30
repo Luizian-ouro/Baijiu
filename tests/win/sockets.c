@@ -1190,6 +1190,100 @@ static void test_event_threads(void)
 	CloseHandle(event);
 }
 
+struct half_close {
+	SOCKET s;
+	char *data;
+	int size, ret;
+};
+
+static DWORD WINAPI blocking_send(void *arg)
+{
+	struct half_close *h = arg;
+
+	h->ret = send(h->s, h->data, h->size, 0);
+	return 0;
+}
+
+/* who has nothing more to say can still listen */
+static void test_half_close(void)
+{
+	const int size = 16 * 1024 * 1024;
+	DWORD timeout = 5000;
+	char *data = malloc(size), *buffer = malloc(65536);
+	int i, j, ret, received, errors;
+	struct half_close h;
+	OVERLAPPED ov, read_ov;
+	DWORD done, flags;
+	WSABUF buf;
+	SOCKET a, b;
+	HANDLE thread;
+	char c;
+
+	for (i = 0; i < size; i++)
+		data[i] = i * 7 + (i >> 8);
+	for (i = 0; i < 3; i++) {
+		tcp_pair(&a, &b);
+		CHECK(!setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, (void *)&timeout, sizeof(timeout)));
+		/* something has to wait for the end */
+		memset(&read_ov, 0, sizeof(read_ov));
+		read_ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+		buf.buf = &c;
+		buf.len = 1;
+		flags = 0;
+		CHECK(WSARecv(a, &buf, 1, NULL, &flags, &read_ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+
+		thread = NULL;
+		memset(&ov, 0, sizeof(ov));
+		ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+		if (i) {
+			buf.buf = data;
+			buf.len = size;
+			ret = WSASend(a, &buf, 1, NULL, 0, &ov, NULL);
+			CHECK(!ret || WSAGetLastError() == WSA_IO_PENDING);
+		} else {
+			h = (struct half_close){ a, data, size };
+			thread = CreateThread(NULL, 0, blocking_send, &h, 0, NULL);
+			Sleep(200);
+		}
+		if (i == 2) {
+			/* this is not an end that anybody likes */
+			closesocket(b);
+			CHECK(!WaitForSingleObject(ov.hEvent, 5000));
+			CHECK(!WSAGetOverlappedResult(a, &ov, &done, FALSE, &flags));
+		} else {
+			CHECK(!shutdown(b, SD_SEND));
+			CHECK(!WaitForSingleObject(read_ov.hEvent, 5000));
+			CHECK(WSAGetOverlappedResult(a, &read_ov, &done, FALSE, &flags) && !done, "%lu", done);
+			if (thread)
+				CHECK(WaitForSingleObject(thread, 300) == WAIT_TIMEOUT);
+			else
+				CHECK(WaitForSingleObject(ov.hEvent, 300) == WAIT_TIMEOUT);
+			received = errors = 0;
+			while (received < size && (ret = recv(b, buffer, 65536, 0)) > 0) {
+				for (j = 0; j < ret; j++)
+					errors += buffer[j] != data[received + j];
+				received += ret;
+			}
+			CHECK(received == size && !errors, "%d %d", received, errors);
+			if (thread) {
+				CHECK(!WaitForSingleObject(thread, 5000));
+				CHECK(h.ret == size, "%d", h.ret);
+			} else {
+				CHECK(!WaitForSingleObject(ov.hEvent, 5000));
+				CHECK(WSAGetOverlappedResult(a, &ov, &done, FALSE, &flags) && done == size, "%lu", done);
+			}
+			closesocket(b);
+		}
+		closesocket(a);
+		if (thread)
+			CloseHandle(thread);
+		CloseHandle(ov.hEvent);
+		CloseHandle(read_ov.hEvent);
+	}
+	free(data);
+	free(buffer);
+}
+
 int main(int argc, char **argv)
 {
 	WSADATA data;
@@ -1213,6 +1307,7 @@ int main(int argc, char **argv)
 	RUN(test_events);
 	RUN(test_completions);
 	RUN(test_errors);
+	RUN(test_half_close);
 	RUN(test_control);
 	RUN(test_accept_connect);
 	RUN(test_reuse);

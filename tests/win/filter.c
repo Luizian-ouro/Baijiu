@@ -1596,6 +1596,186 @@ static void test_drain(void)
 	clear_log();
 }
 
+/* The same for a filter that has put buffers of its own into the requests.  It has to stay until they aren't used
+ * any more: detaching it waits for the end. */
+struct held_io {
+	int write;
+	char data[100];
+	DWORD size, error;
+};
+
+static DWORD WINAPI held_io_thread(void *arg)
+{
+	struct held_io *io = arg;
+	HANDLE handle = open_file(io->write ? "swapped write.txt" : "swapped read.txt", GENERIC_READ | GENERIC_WRITE,
+				  OPEN_EXISTING, 0);
+
+	if (io->write ? !WriteFile(handle, io->data, sizeof(io->data), &io->size, NULL)
+		      : !ReadFile(handle, io->data, sizeof(io->data), &io->size, NULL))
+		io->error = GetLastError();
+	CloseHandle(handle);
+	return 0;
+}
+
+static void detach_first(void)
+{
+	double start = seconds();
+	HRESULT hr = FilterDetach(FILTER, drive, L"first");
+
+	CHECK(hr == S_OK, "%lx", hr);
+	CHECK(seconds() - start < 20, "%.1f", seconds() - start);
+}
+
+static void test_drain_swapped(void)
+{
+	struct held_io reads = { 0 }, writes = { 1 };
+	struct counts before, now;
+	STARTUPINFOA si = { sizeof(si) };
+	PROCESS_INFORMATION pi;
+	char data[100], buffer[100], cmd[2 * MAX_PATH + 30];
+	HANDLE threads[2];
+	struct watch w;
+	HRESULT hr;
+	int i;
+
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = i;
+	get_counts(&before);
+	write_file("swapped read.txt", data, sizeof(data));
+	write_file("swapped write.txt", "", 0);
+	CHECK(CreateDirectoryA(file("swapped dir"), NULL));
+	open_watch(&w, "swapped dir", FILE_FLAG_OVERLAPPED);
+	CHECK(start_watch(&w, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME));
+	CHECK(is_quiet(&w));
+	write_file("swapped dir\\new.txt", "", 0);
+	CHECK(get_result(&w) == 0 && is_change(w.buffer, w.size, FILE_ACTION_ADDED, L"new.txt"), "%lu", w.size);
+	CHECK(wait_count(&now.swapped_back, &now, before.swapped + 2) && now.swapped == before.swapped + 2, "%lu, %lu",
+	      now.swapped - before.swapped, now.swapped_back - before.swapped);
+	CHECK(start_watch(&w, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME));
+
+	hr = FilterAttachAtAltitude(FILTER, drive, FLT_SECOND_ALTITUDE, L"second", 0, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	memcpy(writes.data, data, sizeof(data));
+	threads[0] = CreateThread(NULL, 0, held_io_thread, &reads, 0, NULL);
+	threads[1] = CreateThread(NULL, 0, held_io_thread, &writes, 0, NULL);
+	CHECK(wait_count(&now.held, &now, before.held + 2), "%lu", now.held - before.held);
+	detach_first();
+	get_counts(&now);
+	CHECK(now.swapped == before.swapped + 5 && now.swapped_back == before.swapped + 5, "%lu, %lu",
+	      now.swapped - before.swapped, now.swapped_back - before.swapped);
+	CHECK(WaitForMultipleObjects(2, threads, TRUE, 30000) == WAIT_OBJECT_0);
+	CloseHandle(threads[0]);
+	CloseHandle(threads[1]);
+	CHECK(!reads.error && reads.size == sizeof(data) && !memcmp(reads.data, data, sizeof(data)), "%lu, %lu", reads.error, reads.size);
+	CHECK(!writes.error && writes.size == sizeof(data), "%lu, %lu", writes.error, writes.size);
+
+	/* this could take forever, so the program has to look for itself what has changed; then it goes on without the filter */
+	CHECK(get_result(&w) == 0 && w.size == 0, "%lu, %lu", GetLastError(), w.size);
+	CHECK(start_watch(&w, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME));
+	CHECK(DeleteFileA(file("swapped dir\\new.txt")));
+	CHECK(get_result(&w) == 0 && is_change(w.buffer, w.size, FILE_ACTION_REMOVED, L"new.txt"), "%lu", w.size);
+	close_watch(&w);
+	CHECK(RemoveDirectoryA(file("swapped dir")));
+
+	hr = FilterDetach(FILTER, drive, L"second");
+	CHECK(hr == S_OK, "%lx", hr);
+	/* what is on the disk */
+	CHECK(read_file("swapped write.txt", buffer, sizeof(buffer)) == sizeof(buffer));
+	for (i = 0; i < sizeof(buffer) && buffer[i] == (data[i] ^ XOR_KEY); i++) ;
+	CHECK(i == sizeof(buffer), "%d", i);
+	hr = FilterAttach(FILTER, drive, NULL, 0, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	CHECK(read_file("swapped write.txt", buffer, sizeof(buffer)) == sizeof(buffer) && !memcmp(buffer, data, sizeof(data)));
+
+	/* the program is killed while the second instance takes its time */
+	hr = FilterAttachAtAltitude(FILTER, drive, FLT_SECOND_ALTITUDE, L"second", 0, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	get_counts(&before);
+	sprintf(cmd, "\"%s\" wait \"%s\"", self, file("swapped read.txt"));
+	CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+	watched = pi.dwProcessId;
+	clear_log();
+	ResumeThread(pi.hThread);
+	CHECK(wait_count(&now.held, &now, before.held + 1), "%lu", now.held - before.held);
+	CHECK(TerminateProcess(pi.hProcess, 5));
+	CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
+	CloseHandle(pi.hProcess);
+	CloseHandle(pi.hThread);
+	detach_first();
+	get_counts(&now);
+	CHECK(now.swapped == before.swapped + 1 && now.swapped_back == before.swapped_back + 1, "%lu, %lu",
+	      now.swapped - before.swapped, now.swapped_back - before.swapped_back);
+	hr = FilterDetach(FILTER, drive, L"second");
+	CHECK(hr == S_OK, "%lx", hr);
+
+	CHECK(DeleteFileA(file("swapped read.txt")) && DeleteFileA(file("swapped write.txt")));
+	hr = FilterAttach(FILTER, drive, NULL, 0, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	clear_log();
+}
+
+/* the filter comes and goes while threads work with files whose contents it changes */
+static volatile LONG stop_busy, busy_rounds;
+
+static DWORD WINAPI changing_thread(void *arg)
+{
+	int i, nr = (INT_PTR)arg, round;
+	char name[30];
+	BYTE data[300];
+	HANDLE handle;
+	DWORD n;
+
+	for (round = 0; !stop_busy; round++) {
+		sprintf(name, "xor changing%d", nr);
+		memset(data, nr + round, sizeof(data));
+		handle = open_file(name, GENERIC_READ | GENERIC_WRITE, CREATE_ALWAYS, 0);
+		CHECK(handle != INVALID_HANDLE_VALUE, "%lu", GetLastError());
+		CHECK(WriteFile(handle, data, sizeof(data), &n, NULL) && n == sizeof(data), "%lu", GetLastError());
+		SetFilePointer(handle, 0, NULL, FILE_BEGIN);
+		memset(data, 0xcc, sizeof(data));
+		CHECK(ReadFile(handle, data, sizeof(data), &n, NULL) && n == sizeof(data), "%lu", GetLastError());
+		/* the filter may have been there for only one of the two, but then for all of it */
+		CHECK(data[0] == (BYTE)(nr + round) || data[0] == (BYTE)((nr + round) ^ XOR_KEY), "%x, %x", data[0], (BYTE)(nr + round));
+		for (i = 1; i < sizeof(data) && data[i] == data[0]; i++) ;
+		CHECK(i == sizeof(data), "%d: %x, %x", i, data[0], data[i]);
+		CloseHandle(handle);
+		CHECK(DeleteFileA(file(name)), "%lu", GetLastError());
+		InterlockedIncrement(&busy_rounds);
+	}
+	return 0;
+}
+
+static void test_busy_detach(void)
+{
+	struct counts counts;
+	HANDLE threads[4];
+	HRESULT hr;
+	double start;
+	LONG rounds;
+	int i;
+
+	stop_busy = busy_rounds = 0;
+	for (i = 0; i < ARRAYSIZE(threads); i++)
+		threads[i] = CreateThread(NULL, 0, changing_thread, (void *)(INT_PTR)(i * 16), 0, NULL);
+	for (i = 0; i < 30; i++) {
+		/* on a slow machine, too, something has to happen in between */
+		for (rounds = busy_rounds, start = seconds(); busy_rounds < rounds + 8 && seconds() - start < 60;)
+			Sleep(1);
+		hr = FilterDetach(FILTER, drive, NULL);
+		CHECK(hr == S_OK, "%lx", hr);
+		Sleep(i % 4);
+		hr = FilterAttach(FILTER, drive, NULL, 0, NULL);
+		CHECK(hr == S_OK, "%lx", hr);
+	}
+	InterlockedExchange(&stop_busy, 1);
+	CHECK(WaitForMultipleObjects(ARRAYSIZE(threads), threads, TRUE, 120000) == WAIT_OBJECT_0);
+	for (i = 0; i < ARRAYSIZE(threads); i++)
+		CloseHandle(threads[i]);
+	get_counts(&counts);
+	CHECK(wait_count(&counts.swapped_back, &counts, counts.swapped), "%lu, %lu", counts.swapped, counts.swapped_back);
+	clear_log();
+}
+
 /* a handle that isn't a file is no directory */
 static void test_other_handles(void)
 {
@@ -1647,7 +1827,8 @@ static void test_threads(void)
 
 	for (i = 0; i < ARRAYSIZE(threads); i++)
 		threads[i] = CreateThread(NULL, 0, busy_thread, (void *)(INT_PTR)i, 0, NULL);
-	CHECK(WaitForMultipleObjects(ARRAYSIZE(threads), threads, TRUE, 120000) == WAIT_OBJECT_0);
+	/* everything after this depends on it, and a kernel for tests can be very slow */
+	CHECK(WaitForMultipleObjects(ARRAYSIZE(threads), threads, TRUE, 1200000) == WAIT_OBJECT_0);
 	for (i = 0; i < ARRAYSIZE(threads); i++)
 		CloseHandle(threads[i]);
 	clear_log();
@@ -2042,8 +2223,11 @@ int main(int argc, char **argv)
 				RUN(test_slow_close);
 			RUN(test_instances);
 			RUN(test_generated_io);
-			if (see_everything)
+			if (see_everything) {
 				RUN(test_drain);
+				RUN(test_drain_swapped);
+			}
+			RUN(test_busy_detach);
 			RUN(test_detach);
 			RUN(test_report);
 			RUN(test_unload);

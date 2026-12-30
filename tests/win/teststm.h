@@ -52,6 +52,7 @@ struct state {
 	ULONG ids[LAYERS];
 	ULONG calls, injected, completed, deleted_contexts, last_deleted;
 	LONG last_error;
+	ULONG line, stream_flags;	/* where that was, and what it was about */
 	ULONGLONG bytes[2];	/* seen, in both directions */
 };
 

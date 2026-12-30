@@ -584,6 +584,9 @@ them. LSW adds:
   begins to wait, another thread goes on with the next requests, and the first one reports the result once the driver returns.
   Only closing a file is different: a program can count on the driver having finished when `CloseHandle()` returns, so
   later requests for the same device wait for that. File system drivers get each request in a thread of its own.
+* **Threads of drivers.** Many drivers let a thread set an event as the last thing it does and wait for that while they are
+  unloaded. The thread still has a few instructions of the driver ahead of it then. On Windows that nearly always goes well.
+  Here the code stays until the driver's threads have ended, for a second at most.
 * **Interrupt levels, DPCs, APCs** and the locks that depend on them, as far as they make
   sense for threads that the Linux scheduler can preempt at any time.
 * **Privileged instructions** are emulated if they have a meaning here, such as reading

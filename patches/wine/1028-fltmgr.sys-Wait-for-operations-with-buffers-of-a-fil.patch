@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 14:20:02 +0000
+Subject: [PATCH] fltmgr.sys: Wait for operations with buffers of a filter
+ before it is detached.
+
+The callbacks after an operation were called at once, as "draining", when an
+instance was detached. A filter that had replaced the buffer (as Microsoft's
+sample swapBuffers does) then freed it, while fltmgr.sys or the program still
+worked with it: the memory of the driver host was overwritten, programs got
+data that the filter had not converted, and a write could put anything into
+the file. Windows doesn't drain such operations. Now the instance waits for
+their end. Only waiting for changes in a directory could take forever; that
+ends with STATUS_NOTIFY_ENUM_DIR, after which programs look for themselves.
+
+An operation of a program that is killed while the filters look at it was kept
+forever, because the connection to the program was closed before it was put
+into the list. It is canceled now. If the program was killed while it opened
+a file, the file object is released, too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/fltmgr.sys/fltmgr_private.h |   2 +
+ dlls/fltmgr.sys/main.c           |  11 ++-
+ dlls/fltmgr.sys/operation.c      | 162 ++++++++++++++++++++-----------
+ 3 files changed, 118 insertions(+), 57 deletions(-)
+
+diff --git a/dlls/fltmgr.sys/fltmgr_private.h b/dlls/fltmgr.sys/fltmgr_private.h
+index 69d88897..738396f1 100644
+--- a/dlls/fltmgr.sys/fltmgr_private.h
++++ b/dlls/fltmgr.sys/fltmgr_private.h
+@@ -149,6 +149,7 @@ struct callback
+     void                             *context;
+     FLT_IO_PARAMETER_BLOCK            iopb;         /* as the filter has got it */
+     MDL                              *swapped_mdl;  /* put there by the filter */
++    BOOL                              swapped;      /* there is a buffer of the filter; keeps the instance active */
+ };
+ 
+ /* for a buffer that has been locked, or (without that address) put into an operation by a filter */
+@@ -196,6 +197,7 @@ struct operation
+     PFLT_COMPLETE_CANCELED_CALLBACK cancel;
+     BOOL                        canceled;       /* the program doesn't wait for it any longer */
+     BOOL                        closed;         /* because it has closed the file */
++    BOOL                        interrupted;    /* an instance goes away and can't wait for the end */
+     BOOL                        waiting;        /* for the host system, see wait_io() */
+     BOOL                        own_position;   /* a directory query with the position of the file object */
+     KEVENT                      cancel_event;   /* signaled when it is canceled */
+diff --git a/dlls/fltmgr.sys/main.c b/dlls/fltmgr.sys/main.c
+index 3cabf0ba..09a39dcb 100644
+--- a/dlls/fltmgr.sys/main.c
++++ b/dlls/fltmgr.sys/main.c
+@@ -535,6 +535,7 @@ static NTSTATUS detach_instance( PFLT_INSTANCE instance, ULONG reason )
+ {
+     PFLT_FILTER filter = instance->filter;
+     FLT_RELATED_OBJECTS objs;
++    LARGE_INTEGER timeout;
+     NTSTATUS status;
+ 
+     init_related_objects( &objs, instance, NULL );
+@@ -556,10 +557,16 @@ static NTSTATUS detach_instance( PFLT_INSTANCE instance, ULONG reason )
+     EnterCriticalSection( &fltmgr_cs );
+     instance->attached = FALSE;
+     LeaveCriticalSection( &fltmgr_cs );
++    /* a callback that is running may ask for the other one, too */
++    for (;;)
++    {
++        drain_operations( NULL, instance );
++        if (!ReadNoFence( &instance->active )) break;
++        timeout.QuadPart = -10000;
++        KeDelayExecutionThread( KernelMode, FALSE, &timeout );
++    }
+     drain_operations( NULL, instance );
+     wait_for_zero( &instance->active );
+-    drain_operations( NULL, instance );  /* a callback that was running may have asked for the other one */
+-    wait_for_zero( &instance->active );
+     if (filter->reg.InstanceTeardownCompleteCallback) filter->reg.InstanceTeardownCompleteCallback( &objs, reason );
+ 
+     EnterCriticalSection( &fltmgr_cs );
+diff --git a/dlls/fltmgr.sys/operation.c b/dlls/fltmgr.sys/operation.c
+index 74579855..f5b55e75 100644
+--- a/dlls/fltmgr.sys/operation.c
++++ b/dlls/fltmgr.sys/operation.c
+@@ -102,7 +102,12 @@ void release_operation( struct operation *op )
+     unsigned int i;
+ 
+     if (InterlockedDecrement( &op->ref )) return;
+-    for (i = 0; i < op->count; i++) release_object( op->callbacks[i].instance );
++    for (i = 0; i < op->count; i++)
++    {
++        if (!op->callbacks[i].instance) continue;
++        if (op->callbacks[i].swapped) InterlockedDecrement( &op->callbacks[i].instance->active );
++        release_object( op->callbacks[i].instance );
++    }
+     while ((mdl = op->mdls))
+     {
+         op->mdls = mdl->next;
+@@ -208,6 +213,7 @@ static unsigned int get_instances( const struct operation *op, struct callback *
+             list[count].reg      = reg;
+             list[count].context  = NULL;
+             list[count].swapped_mdl = NULL;
++            list[count].swapped  = FALSE;
+             count++;
+         }
+     }
+@@ -242,14 +248,13 @@ static void remove_instance_thread( PFLT_INSTANCE instance )
+ #define CHANGED_PARAMS  2  /* it is another operation */
+ 
+ static unsigned int get_changes( const struct operation *op, const FLT_IO_PARAMETER_BLOCK *old,
+-                                 const FLT_IO_PARAMETER_BLOCK *new, MDL **swapped )
++                                 const FLT_IO_PARAMETER_BLOCK *new, struct callback *callback )
+ {
+     FLT_IO_PARAMETER_BLOCK a = *old, b = *new;
+     void **old_buffer, **new_buffer;
+     MDL **old_mdl, **new_mdl;
+     unsigned int ret = 0;
+ 
+-    *swapped = NULL;
+     a.TargetInstance = b.TargetInstance;
+     if (a.MajorFunction == b.MajorFunction && a.MinorFunction == b.MinorFunction &&
+         !decode_parameters( &a, &old_mdl, &old_buffer, NULL, NULL ) &&
+@@ -257,12 +262,14 @@ static unsigned int get_changes( const struct operation *op, const FLT_IO_PARAME
+     {
+         if (old_mdl && new_mdl)
+         {
+-            if (*old_mdl != *new_mdl && *new_mdl && *new_mdl != find_locked_mdl( op, *new_buffer )) *swapped = *new_mdl;
++            if (*old_mdl != *new_mdl && *new_mdl && *new_mdl != find_locked_mdl( op, *new_buffer ))
++                callback->swapped_mdl = *new_mdl;
+             *old_mdl = *new_mdl;
+         }
+         if (*old_buffer != *new_buffer) ret = CHANGED_BUFFER;
+         *old_buffer = *new_buffer;
+-        if (*swapped) ret = CHANGED_BUFFER;
++        if (callback->swapped_mdl) ret = CHANGED_BUFFER;
++        callback->swapped = !!ret;
+         if (ret && (a.MajorFunction == IRP_MJ_WRITE || a.MajorFunction == IRP_MJ_SET_INFORMATION ||
+                     a.MajorFunction == IRP_MJ_FILE_SYSTEM_CONTROL || a.MajorFunction == IRP_MJ_DEVICE_CONTROL))
+             ret = CHANGED_PARAMS;
+@@ -345,7 +352,7 @@ static BOOL call_pre_callbacks( struct operation *op, unsigned int *changes )
+             if (!(op->data.Flags & FLTFL_CALLBACK_DATA_DIRTY)) restore_parameters( op, &list[i].iopb );
+             else
+             {
+-                unsigned int change = get_changes( op, &list[i].iopb, &op->iopb, &list[i].swapped_mdl );
++                unsigned int change = get_changes( op, &list[i].iopb, &op->iopb, &list[i] );
+ 
+                 if (list[i].swapped_mdl && !add_mdl( op, list[i].swapped_mdl, NULL ))
+                     WARN( "MDL %p will not be freed\n", list[i].swapped_mdl );
+@@ -361,6 +368,8 @@ static BOOL call_pre_callbacks( struct operation *op, unsigned int *changes )
+         else if (list[i].reg->PostOperation && status != FLT_PREOP_SUCCESS_NO_CALLBACK)
+         {
+             list[i].context = context;
++            /* its buffer is in use until the end, so it cannot go away before that */
++            if (list[i].swapped) InterlockedIncrement( &instance->active );
+             EnterCriticalSection( &fltmgr_cs );
+             op->callbacks[op->count++] = list[i];
+             LeaveCriticalSection( &fltmgr_cs );
+@@ -379,7 +388,7 @@ static BOOL take_callback( struct operation *op, unsigned int i, struct callback
+     EnterCriticalSection( &fltmgr_cs );
+     *callback = op->callbacks[i];
+     op->callbacks[i].instance = NULL;
+-    if (callback->instance) InterlockedIncrement( &callback->instance->active );
++    if (callback->instance && !callback->swapped) InterlockedIncrement( &callback->instance->active );
+     LeaveCriticalSection( &fltmgr_cs );
+     return callback->instance != NULL;
+ }
+@@ -414,9 +423,18 @@ static void call_post_callbacks( struct operation *op, FLT_POST_OPERATION_FLAGS
+     op->post = TRUE;
+     op->data.Flags |= FLTFL_CALLBACK_DATA_POST_OPERATION;
+     op->data.Flags &= ~FLTFL_CALLBACK_DATA_DIRTY;
+-    if (flags & FLTFL_POST_OPERATION_DRAINING) op->data.Flags |= FLTFL_CALLBACK_DATA_DRAINING_IO;
+     for (i = op->count; i > 0; i--)
+-        if (take_callback( op, i - 1, &callback )) call_post_callback( op, &callback, flags );
++    {
++        if (!take_callback( op, i - 1, &callback )) continue;
++        /* with a buffer of its own a filter doesn't expect that, it only gets the error */
++        if ((flags & FLTFL_POST_OPERATION_DRAINING) && !callback.swapped)
++        {
++            op->data.Flags |= FLTFL_CALLBACK_DATA_DRAINING_IO;
++            call_post_callback( op, &callback, flags );
++            op->data.Flags &= ~FLTFL_CALLBACK_DATA_DRAINING_IO;
++        }
++        else call_post_callback( op, &callback, flags & ~FLTFL_POST_OPERATION_DRAINING );
++    }
+     unlink_operation( op );
+     op->iopb = op->orig;
+ }
+@@ -457,18 +475,31 @@ static void call_draining_callback( struct operation *op, struct callback *callb
+     free( copy );
+ }
+ 
++/* a file object that was kept for the callbacks, but the program could not open the file */
++static void remove_unused_file( FILE_OBJECT *object )
++{
++    struct file *file;
++
++    if ((object->Flags & FO_HANDLE_CREATED) || !(file = get_file( object, FALSE ))) return;
++    remove_file( file );
++    release_file( file );
++}
++
+ /* A program is gone (if instance is NULL), or an instance: the operations that have been started
+- * will not get their callbacks at the end in the usual way. */
++ * will not get their callbacks at the end in the usual way.  An instance that has put a buffer of its own into
++ * an operation is needed until the end, and has to wait. */
+ void drain_operations( FILE_OBJECT *owner, PFLT_INSTANCE instance )
+ {
+     struct callback callback;
+     struct operation *op;
++    FILE_OBJECT *object;
+     unsigned int i;
+-    BOOL found;
++    BOOL found, interrupt;
+ 
+     do
+     {
+-        found = FALSE;
++        object = NULL;
++        found = interrupt = FALSE;
+         EnterCriticalSection( &fltmgr_cs );
+         LIST_FOR_EACH_ENTRY( op, &pending, struct operation, entry )
+         {
+@@ -481,17 +512,33 @@ void drain_operations( FILE_OBJECT *owner, PFLT_INSTANCE instance )
+             }
+             for (i = 0; i < op->count && !found; i++) found = op->callbacks[i].instance == instance;
+             if (!found) continue;
++            if (op->callbacks[i - 1].swapped)
++            {
++                /* that would take too long */
++                interrupt = !op->interrupted && !op->post && op->orig.MajorFunction == IRP_MJ_DIRECTORY_CONTROL &&
++                            op->orig.MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY;
++                if (!(found = interrupt)) continue;
++                op->interrupted = TRUE;
++            }
++            else take_callback( op, i - 1, &callback );
+             InterlockedIncrement( &op->ref );
+-            take_callback( op, i - 1, &callback );
+             break;
+         }
+         LeaveCriticalSection( &fltmgr_cs );
+         if (!found) return;
+ 
+         TRACE( "operation %#x\n", op->iopb.MajorFunction );
+-        if (instance) call_draining_callback( op, &callback );
+-        else call_post_callbacks( op, FLTFL_POST_OPERATION_DRAINING );
++        if (interrupt) cancel_operation( op );
++        else if (instance) call_draining_callback( op, &callback );
++        else
++        {
++            op->data.IoStatus.Status = STATUS_CANCELLED;
++            op->data.IoStatus.Information = 0;
++            call_post_callbacks( op, FLTFL_POST_OPERATION_DRAINING );
++            if (op->iopb.MajorFunction == IRP_MJ_CREATE) remove_unused_file( object = op->iopb.TargetFileObject );
++        }
+         release_operation( op );
++        if (object) ObDereferenceObject( object );
+     } while (found);
+ }
+ 
+@@ -940,42 +987,52 @@ static ULONG_PTR start_operation( struct work *work, struct file_filter_op *para
+ 
+     memset( reply, 0, sizeof(*reply) );
+     ret = sizeof(*reply);
+-    if (completed)
++    if (!completed)
+     {
+-        call_post_callbacks( op, 0 );
+-        put_results( op );
+-        reply->action      = FILE_FILTER_COMPLETE;
+-        reply->status      = op->data.IoStatus.Status;
+-        reply->information = op->data.IoStatus.Information;
+-        if (create && reply->status == STATUS_REPARSE && out_size >= sizeof(*reply) + object->FileName.Length)
++        reply->action = FILE_FILTER_CONTINUE;
++        if (create)
+         {
+-            /* a filter has given the file another name */
+-            TRACE( "-> %s\n", debugstr_us(&object->FileName) );
+-            reply->name_len = object->FileName.Length;
+-            memcpy( reply + 1, object->FileName.Buffer, reply->name_len );
+-            ret += reply->name_len;
++            const FLT_PARAMETERS *flt = &op->iopb.Parameters;
++
++            reply->access     = flt->Create.SecurityContext->DesiredAccess;
++            reply->options    = flt->Create.Options;
++            reply->attributes = flt->Create.FileAttributes;
++            reply->sharing    = flt->Create.ShareAccess;
+         }
+-        goto done;
+-    }
+-    reply->action = FILE_FILTER_CONTINUE;
+-    if (create)
+-    {
+-        const FLT_PARAMETERS *flt = &op->iopb.Parameters;
++        else if (!op->count && !is_rename( op )) goto done;
+ 
+-        reply->access     = flt->Create.SecurityContext->DesiredAccess;
+-        reply->options    = flt->Create.Options;
+-        reply->attributes = flt->Create.FileAttributes;
+-        reply->sharing    = flt->Create.ShareAccess;
+-    }
+-    if (create || op->count || is_rename( op ))
+-    {
++        /* The program will tell how it ends, or its connection is closed.  But if it has been killed while the
++         * filters were at work, that has already happened.  Its requests are canceled before that. */
+         link_operation( op );
+         EnterCriticalSection( &fltmgr_cs );
+-        op->owner  = owner;
+-        op->cookie = reply->cookie = ++next_cookie;
++        if (!(completed = work->canceled))
++        {
++            op->owner  = owner;
++            op->cookie = reply->cookie = ++next_cookie;
++        }
+         LeaveCriticalSection( &fltmgr_cs );
+-        if (create) return ret;  /* keep the file object */
+-        op = NULL;
++        if (!completed)
++        {
++            if (create) return ret;  /* keep the file object */
++            op = NULL;
++            goto done;
++        }
++        op->data.IoStatus.Status = STATUS_CANCELLED;
++        op->data.IoStatus.Information = 0;
++        memset( reply, 0, sizeof(*reply) );
++    }
++    call_post_callbacks( op, 0 );
++    put_results( op );
++    reply->action      = FILE_FILTER_COMPLETE;
++    reply->status      = op->data.IoStatus.Status;
++    reply->information = op->data.IoStatus.Information;
++    if (create && reply->status == STATUS_REPARSE && out_size >= sizeof(*reply) + object->FileName.Length)
++    {
++        /* a filter has given the file another name */
++        TRACE( "-> %s\n", debugstr_us(&object->FileName) );
++        reply->name_len = object->FileName.Length;
++        memcpy( reply + 1, object->FileName.Buffer, reply->name_len );
++        ret += reply->name_len;
+     }
+ 
+ done:
+@@ -1033,13 +1090,7 @@ static ULONG_PTR end_operation( struct file_filter_op *params, FILE_OBJECT *owne
+         }
+     }
+     ret = finish_operation( op, (struct file_filter_reply *)params );
+-    if (create && !(object->Flags & FO_HANDLE_CREATED))
+-    {
+-        struct file *file = get_file( object, FALSE );
+-
+-        remove_file( file );
+-        release_file( file );
+-    }
++    if (create) remove_unused_file( object );
+     release_operation( op );
+     if (create) ObDereferenceObject( object );
+     return ret;
+@@ -1156,12 +1207,13 @@ static void CDECL run_operation( void *arg )
+             completed = call_pre_callbacks( op, &changes );
+             if (completed || op->count || changes || work->async)
+             {
+-                if (!completed)
++                if (!completed) perform_io( &op->data );
++                if (op->data.IoStatus.Status == STATUS_CANCELLED && params->major == IRP_MJ_DIRECTORY_CONTROL)
+                 {
+-                    perform_io( &op->data );
+                     /* that's how a file system ends them when the directory is closed */
+-                    if (op->closed && op->data.IoStatus.Status == STATUS_CANCELLED && params->major == IRP_MJ_DIRECTORY_CONTROL)
+-                        op->data.IoStatus.Status = STATUS_NOTIFY_CLEANUP;
++                    if (op->closed) op->data.IoStatus.Status = STATUS_NOTIFY_CLEANUP;
++                    /* a filter goes away; the program looks for itself what has changed, and asks again */
++                    else if (op->interrupted) op->data.IoStatus.Status = STATUS_NOTIFY_ENUM_DIR;
+                 }
+                 call_post_callbacks( op, 0 );
+                 work->io = op->data.IoStatus;
+-- 
+2.43.0
+

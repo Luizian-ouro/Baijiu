@@ -405,7 +405,7 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_create(FLT_CALLBACK_DATA *data, const
 		/* the second instance only watches */
 		if (behaviour == B_ECP)
 			check_ecp(data, 0);
-		if (behaviour != B_BELOW && behaviour != B_LATE)
+		if (behaviour != B_BELOW && behaviour != B_LATE && behaviour != B_SWAPPED)
 			behaviour = B_NONE;
 	} else if (behaviour == B_BELOW) {
 		behaviour = B_NONE;
@@ -474,7 +474,7 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_create(FLT_CALLBACK_DATA *data, con
 	FLT_FILE_NAME_INFORMATION *name;
 	struct handle_context *handle;
 	struct stream_context *stream, *old;
-	NTSTATUS status;
+	NTSTATUS status, deleting = STATUS_SUCCESS;
 	BOOLEAN dir;
 
 	if (flags & FLTFL_POST_OPERATION_DRAINING)
@@ -496,7 +496,9 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_create(FLT_CALLBACK_DATA *data, con
 	if (!FltAllocateContext(filter, FLT_STREAMHANDLE_CONTEXT, sizeof(*handle), PagedPool, (PFLT_CONTEXT *)&handle)) {
 		handle->behaviour = behaviour;
 		status = FltSetStreamHandleContext(objs->Instance, objs->FileObject, FLT_SET_CONTEXT_KEEP_IF_EXISTS, handle, NULL);
-		CHECK(!status);
+		if (status == STATUS_FLT_DELETING_OBJECT)
+			deleting = status;	/* the test detaches it at the same time */
+		CHECK(status == deleting);
 		if (!status)
 			InterlockedIncrement((LONG *)&counts.contexts[2]);
 		else
@@ -512,8 +514,7 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_create(FLT_CALLBACK_DATA *data, con
 		if (!status) {
 			InterlockedIncrement((LONG *)&counts.contexts[1]);
 		} else {
-			CHECK(status == STATUS_FLT_CONTEXT_ALREADY_DEFINED);
-			CHECK(old != NULL);
+			CHECK(status == STATUS_FLT_DELETING_OBJECT || (status == STATUS_FLT_CONTEXT_ALREADY_DEFINED && old));
 			InterlockedDecrement((LONG *)&counts.cleanups[1]);
 			if (old) {
 				InterlockedIncrement(&old->opens);
@@ -556,10 +557,15 @@ static UCHAR *map_buffer(FLT_CALLBACK_DATA *data)
 /* the operation is to work with another buffer */
 static struct swap *swap_buffer(FLT_CALLBACK_DATA *data, UCHAR *old)
 {
-	ULONG len = data->Iopb->Parameters.Write.Length;
-	struct swap *swap = ExAllocatePoolWithTag(NonPagedPool, sizeof(*swap), TAG);
+	struct swap *swap;
+	void **buffer;
+	MDL **mdl;
+	ULONG *size, len;
 
-	if (!swap)
+	if (FltDecodeParameters(data, &mdl, &buffer, &size, NULL))
+		return NULL;
+	len = *size;
+	if (!(swap = ExAllocatePoolWithTag(NonPagedPool, sizeof(*swap), TAG)))
 		return NULL;
 	swap->buffer = ExAllocatePoolWithTag(NonPagedPool, len, TAG);
 	swap->mdl = swap->buffer ? IoAllocateMdl(swap->buffer, len, FALSE, FALSE, NULL) : NULL;
@@ -570,16 +576,32 @@ static struct swap *swap_buffer(FLT_CALLBACK_DATA *data, UCHAR *old)
 		return NULL;
 	}
 	MmBuildMdlForNonPagedPool(swap->mdl);
-	if (data->Iopb->MajorFunction == IRP_MJ_WRITE) {
+	if (data->Iopb->MajorFunction == IRP_MJ_WRITE)
 		xor(swap->buffer, old, len);
-		data->Iopb->Parameters.Write.WriteBuffer = swap->buffer;
-		data->Iopb->Parameters.Write.MdlAddress = swap->mdl;
-	} else {
-		data->Iopb->Parameters.Read.ReadBuffer = swap->buffer;
-		data->Iopb->Parameters.Read.MdlAddress = swap->mdl;
-	}
+	*buffer = swap->buffer;
+	*mdl = swap->mdl;
 	FltSetCallbackDataDirty(data);
+	InterlockedIncrement((LONG *)&counts.swapped);
 	return swap;
+}
+
+/* the operation is over, and nobody uses the buffer any more */
+static void free_swap(struct swap *swap)
+{
+	/* whoever still writes to it can be seen in what the next one finds there */
+	memset(swap->buffer, 0xdd, MmGetMdlByteCount(swap->mdl));
+	ExFreePoolWithTag(swap->buffer, TAG);
+	ExFreePoolWithTag(swap, TAG);
+	InterlockedIncrement((LONG *)&counts.swapped_back);
+}
+
+/* the second instance takes its time */
+static void hold(void)
+{
+	LARGE_INTEGER time = { .QuadPart = -HELD_TIME * 10000 };
+
+	InterlockedIncrement((LONG *)&counts.held);
+	KeDelayExecutionThread(KernelMode, FALSE, &time);
 }
 
 static void fill_virtual(FLT_CALLBACK_DATA *data, UCHAR *buffer)
@@ -718,6 +740,12 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_io(FLT_CALLBACK_DATA *data, const FLT
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
 
 	switch (behaviour) {
+	case B_SWAPPED:
+		if (instance_number(objs)) {
+			hold();
+			break;
+		}
+		/* fall through */
 	case B_XOR:
 		buffer = map_buffer(data);
 		CHECK(buffer != NULL);
@@ -797,8 +825,9 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_io_safe(FLT_CALLBACK_DATA *data, co
 	struct swap *swap = completion;
 	UCHAR *buffer;
 
-	if (data->Iopb->MajorFunction == IRP_MJ_READ && NT_SUCCESS(data->IoStatus.Status) &&
-	    !(flags & FLTFL_POST_OPERATION_DRAINING)) {
+	/* never for an operation with another buffer */
+	CHECK(!(flags & FLTFL_POST_OPERATION_DRAINING) && !(data->Flags & FLTFL_CALLBACK_DATA_DRAINING_IO));
+	if (data->Iopb->MajorFunction == IRP_MJ_READ && NT_SUCCESS(data->IoStatus.Status)) {
 		/* these are the program's own parameters again */
 		CHECK(data->Iopb->Parameters.Read.ReadBuffer != swap->buffer);
 		buffer = map_buffer(data);
@@ -806,8 +835,7 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_io_safe(FLT_CALLBACK_DATA *data, co
 		if (buffer)
 			xor(buffer, swap->buffer, data->IoStatus.Information);
 	}
-	ExFreePoolWithTag(swap->buffer, TAG);
-	ExFreePoolWithTag(swap, TAG);
+	free_swap(swap);
 	return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
@@ -937,7 +965,7 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_section(FLT_CALLBACK_DATA *data, cons
 }
 
 /* somebody waits for changes in a directory */
-static FLT_PREOP_CALLBACK_STATUS pre_notify(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs)
+static FLT_PREOP_CALLBACK_STATUS pre_notify(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, void **context)
 {
 	FLT_PARAMETERS *params = &data->Iopb->Parameters;
 	FILE_NOTIFY_INFORMATION *info;
@@ -962,6 +990,10 @@ static FLT_PREOP_CALLBACK_STATUS pre_notify(FLT_CALLBACK_DATA *data, const FLT_R
 	case B_QUEUE:
 		CHECK(!FltCbdqInsertIo(&queue, data, NULL, &queued));
 		return FLT_PREOP_PENDING;
+	case B_SWAPPED:
+		if (!instance_number(objs))
+			CHECK((*context = swap_buffer(data, NULL)) != NULL);
+		break;
 	default:
 		break;
 	}
@@ -979,7 +1011,7 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_dir(FLT_CALLBACK_DATA *data, const FL
 		log_op(data, objs, 0, &name->Name, NULL);
 	FltReleaseFileNameInformation(name);
 	if (data->Iopb->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY)
-		return pre_notify(data, objs);
+		return pre_notify(data, objs, context);
 	if (data->Iopb->MinorFunction != IRP_MN_QUERY_DIRECTORY)
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
 	return FLT_PREOP_SYNCHRONIZE;
@@ -1034,8 +1066,19 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_dir(FLT_CALLBACK_DATA *data, const 
 						 void *completion, FLT_POST_OPERATION_FLAGS flags)
 {
 	FLT_PARAMETERS *params = &data->Iopb->Parameters;
+	struct swap *swap = completion;
 	UCHAR *buffer;
 
+	if (swap) {
+		CHECK(!(flags & FLTFL_POST_OPERATION_DRAINING) && !(data->Flags & FLTFL_CALLBACK_DATA_DRAINING_IO));
+		if (NT_SUCCESS(data->IoStatus.Status) && data->IoStatus.Information) {
+			buffer = map_buffer(data);
+			CHECK(buffer != NULL && buffer != swap->buffer);
+			if (buffer)
+				memcpy(buffer, swap->buffer, data->IoStatus.Information);
+		}
+		free_swap(swap);
+	}
 	if (flags & FLTFL_POST_OPERATION_DRAINING) {
 		InterlockedIncrement((LONG *)&counts.drained);
 		return FLT_POSTOP_FINISHED_PROCESSING;
@@ -1093,6 +1136,8 @@ static NTSTATUS NTAPI instance_setup(const FLT_RELATED_OBJECTS *objs, FLT_INSTAN
 	struct instance_context *context;
 	WCHAR name[100];
 	UNICODE_STRING str = { 0, sizeof(name), name };
+	ULONGLONG buffer[20];
+	INSTANCE_BASIC_INFORMATION *info = (INSTANCE_BASIC_INFORMATION *)buffer;
 	ULONG size = 0;
 	NTSTATUS status;
 
@@ -1113,8 +1158,11 @@ static NTSTATUS NTAPI instance_setup(const FLT_RELATED_OBJECTS *objs, FLT_INSTAN
 	CHECK(!status);
 	if (status)
 		return STATUS_FLT_DO_NOT_ATTACH;
-	/* the test attaches a second one by hand */
-	context->number = (flags & FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT) ? 1 : 0;
+	/* the test attaches a second one by hand, and sometimes the first one again */
+	status = FltGetInstanceInformation(objs->Instance, InstanceBasicInformation, info, sizeof(buffer), &size);
+	CHECK(!status);
+	context->number = !status && info->InstanceNameLength != 5 * sizeof(WCHAR);
+	CHECK(context->number == 0 || (flags & FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT));
 	status = FltSetInstanceContext(objs->Instance, FLT_SET_CONTEXT_KEEP_IF_EXISTS, context, NULL);
 	CHECK(!status);
 	InterlockedIncrement((LONG *)&counts.contexts[0]);

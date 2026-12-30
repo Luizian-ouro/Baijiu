@@ -2242,9 +2242,24 @@ static BOOLEAN create_named_event(void)
 	return TRUE;
 }
 
+/* many drivers do it like this, but usually the thread is faster */
+static void NTAPI slow_thread(void *context)
+{
+	KeSetEvent(&done, 0, FALSE);
+	KeStallExecutionProcessor(50000);
+	PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
 /* a driver that takes its time and doesn't expect to be started twice */
 static void NTAPI twin_unload(DRIVER_OBJECT *driver)
 {
+	HANDLE handle;
+
+	KeInitializeEvent(&done, NotificationEvent, FALSE);
+	if (!PsCreateSystemThread(&handle, THREAD_ALL_ACCESS, NULL, NULL, NULL, slow_thread, NULL)) {
+		KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
+		ZwClose(handle);
+	}
 	IoDeleteDevice(device);
 }
 
