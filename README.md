@@ -1,6 +1,6 @@
-# LSW - Linux Subsystem for Windows
+# Baijiu - Linux Subsystem for Windows, forked
 
-Run Windows executables and DLLs on Linux as if they were native programs:
+Baijiu runs Windows executables and DLLs on Linux as if they were native programs:
 
 ```
 $ ./setup.exe
@@ -10,11 +10,21 @@ $ ./library.dll ExportedFunction arguments
 
 [![Two minutes of LSW: a race in SuperTuxKart, drawn by Direct3D 9 on Vulkan](docs/demo/poster.jpg)](docs/demo/lsw-demo.mp4)
 
-*[A video of two minutes](docs/demo/lsw-demo.mp4): the module, programs, a driver, Direct3D 9, 11 and 12.
-[How it was recorded](docs/demo/README.md)*
+*[A video of two minutes](docs/demo/lsw-demo.mp4), of LSW, which this is a fork of: the module, programs,
+a driver, Direct3D 9, 11 and 12. [How it was recorded](docs/demo/README.md)*
 
-LSW is WSL turned around. A kernel module, `lsw.ko`, gives Windows code the kernel
-services it expects, underneath the Windows user space that Valve's Proton
+Baijiu is a fork of [LSW](https://github.com/simonsickle/LSW), and the engine is LSW's, with its names:
+the module is `lsw.ko`, the command is `lsw`, the Wine patches are the same series. What this fork adds
+is the other half of what WSL is, the part that manages a distribution rather than runs one program:
+a prefix that stays up and is looked after, a command line for it, the two directions of interop, and
+a way to install, update and roll it back.
+
+The fork follows upstream `main`; its own additions to the Wine series are the last two patches,
+`1153` for `net.allow_l2` and `1154` for a build that clang accepts. Everything under `docs/` still
+says LSW where it describes the engine, which is the point: it is the same engine.
+
+The engine, LSW, is WSL turned around. A kernel module, `lsw.ko`, gives Windows code
+the kernel services it expects, underneath the Windows user space that Valve's Proton
 provides. Direct3D 8 to 12 are translated to Vulkan.
 
 * i386 and x86-64 programs, reporting to be the Windows version you choose, from
@@ -30,6 +40,27 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
   without a signal or a seccomp filter
 * kernel drivers (`.sys`) that serve programs run in a process of their own, see below
 * everything goes on working, as in Proton, on kernels where the module is not loaded
+
+### What the fork adds
+
+* **a session per prefix**, `lsw-session`: `wineserver` and `services.exe` stay up without a program,
+  so services, tray icons, COM servers and scheduled tasks outlive the program that started them
+* **prefixes like distributions**: `lsw list`, `lsw create`, `lsw default`, `lsw export`,
+  `lsw import`, `lsw remove`, and a configuration in INI files, read as CLI > environment >
+  the prefix's file > the user's file
+* **interop both ways**: `unix.exe` in the prefix runs Linux programs from a Windows command prompt,
+  and Windows programs find the directories of Linux on their `PATH` as `Z:`, start in the directory
+  of the shell, and see the variables that `LSWENV` names
+* **the drives, named from both sides**: `lsw mounts` and `lsw path --windows|--linux`
+* **network guardrails**: `net.allow_l2 = false` keeps a prefix's drivers from the frames of the
+  adapters, and `lsw net status` says what is there
+* **a lifecycle**: `/opt/lsw/<version>` with `current` as a link, `lsw update [--check|--version]`,
+  tarballs whose SHA-256 is checked before they are unpacked, and `uninstall.sh --force`
+* **diagnosis**: `lsw doctor`, twelve checks with `--json`, and `lsw version` with the pins
+* **two things the engine had only on paper**: `max_user_mb` covers reply buffers now and is exact,
+  and `lsw-net` refuses to put a packet on an interface that LSW did not make
+* **CI**, and [docs/PARITY.md](docs/PARITY.md): every capability of WSL next to what this fork does,
+  with the test that pins it and the gap where there is none
 
 **This is new software.** Read [docs/STATUS.md](docs/STATUS.md) for what has been
 tested and what has not, before relying on it. It is built on Proton and runs what
@@ -60,6 +91,11 @@ sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoc
 ```
 
 ## Installing
+
+```sh
+git clone https://github.com/Luizian-ouro/Baijiu.git
+cd Baijiu
+```
 
 ```
 make fetch           # Wine, DXVK, vkd3d-proton, dxvk-nvapi and Microsoft's driver framework, at fixed
@@ -348,6 +384,18 @@ and get players banned. Only their makers can change this.
 `make check` runs the module's and the Windows tests in a virtual machine, so that a
 bug cannot take the host down. `tests/wine/run.sh` runs Wine's conformance tests with
 LSW and with the stock ntsync driver and compares the results.
+
+The tests of what the fork adds need neither root nor Wine, except where they say so:
+
+| | |
+|---|---|
+| `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session |
+| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, signals |
+| `tests/path.sh` | `lsw mounts` and `lsw path`, both directions and round trips |
+| `tests/net/guard.sh` | `net.allow_l2`, and `lsw net status` |
+| `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
+| `tests/install.sh` | two versions, `current`, `lsw update --check`, uninstall (in the emulator) |
 
 ## Security
 

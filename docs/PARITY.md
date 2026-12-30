@@ -1,6 +1,6 @@
 # What WSL does, and what LSW does
 
-WSL runs Linux on Windows; LSW runs Windows on Linux.  A capability of WSL's is
+WSL runs Linux on Windows; Baijiu, which is LSW forked, runs Windows on Linux.  A capability of WSL's is
 therefore something that LSW has to have in the other direction.  The rows are in
 WSL's own order, from `wsl --install` to the guarantees about what a distribution
 may do to the machine.
