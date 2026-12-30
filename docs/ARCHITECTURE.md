@@ -1395,6 +1395,11 @@ Pictures (`Windows.Graphics.Imaging`) are in `windowscodecs.dll`, as a layer ove
 gets; the frame is written by `FlushAsync()` or `GoToNextFrameAsync()` in a thread of the pool. `metadatawriter.c` makes the Exif
 segment of a JPEG file from the metadata.
 
+The clipboard (`windows.applicationmodel.datatransfer.dll`) is the normal one: the content of a package is put there as soon as
+the program sets it, and only what a program makes on request waits until somebody asks. The windows for that and for notices
+about changes belong to the thread that has called, if it has a single-threaded apartment. Otherwise each has a thread of its own, so
+that a handler that waits for a lock of the program can't block the clipboard.
+
 `ApiInformation` says that members of classes exist only if the class is in the table `complete_types` of `dlls/wintypes/main.c`.
 Classes that are finished belong there, because programs leave out what they are told is missing.
 
