@@ -912,6 +912,12 @@ static void NTAPI process_service_request(PVOID extension, PVOID arg)
 	case TESTSTOR_DELAY:
 		adapter->delay = cmd->u.delay.delay;
 		break;
+	case TESTSTOR_PAUSE:
+		if (cmd->u.delay.delay)
+			StorPortPause(adapter, cmd->u.delay.delay / 1000);
+		else
+			StorPortResume(adapter);
+		break;
 	case TESTSTOR_MEDIUM:
 		change_medium(lun, cmd->u.medium.present);
 		break;

@@ -273,7 +273,8 @@ static long lsw_get_version(void __user *argp)
 		.features = LSW_FEAT_ARENA | LSW_FEAT_PORTS | LSW_FEAT_SIGNAL_WAIT |
 			    LSW_FEAT_WAIT_PACKETS | LSW_FEAT_CALLS |
 			    LSW_FEAT_TIMERS | LSW_FEAT_ABANDON |
-			    LSW_FEAT_BIND | LSW_FEAT_CALL_FDS | LSW_FEAT_HANDLES,
+			    LSW_FEAT_BIND | LSW_FEAT_CALL_FDS | LSW_FEAT_HANDLES |
+			    LSW_FEAT_LATE_CLOSE,
 		.arena_size = (u64)LSW_ARENA_PAGES * PAGE_SIZE,
 	};
 
@@ -350,7 +351,9 @@ static int __init lsw_init(void)
 	BUILD_BUG_ON(sizeof(struct lsw_port_remove_args) != 40);
 	BUILD_BUG_ON(sizeof(struct lsw_associate_args) != 48);
 	BUILD_BUG_ON(sizeof(struct lsw_call_args) != 56);
-	BUILD_BUG_ON(sizeof(struct lsw_serve_args) != 64);
+	BUILD_BUG_ON(offsetof(struct lsw_serve_args, closed) != LSW_SERVE_ARGS_SIZE0);
+	BUILD_BUG_ON(sizeof(struct lsw_serve_args) != 80);
+	BUILD_BUG_ON(sizeof(struct lsw_closed) != 8);
 	BUILD_BUG_ON(sizeof(struct lsw_channel_args) != 16);
 	BUILD_BUG_ON(sizeof(struct lsw_handle_args) != 32);
 

@@ -279,7 +279,7 @@ TEST_F(call, arguments)
 	EXPECT_EQ(-1, ioctl(self->fd, LSW_IOC_CALL, &args));
 	EXPECT_EQ(EINVAL, errno);
 	args.count = 1;
-	args.flags = 4;
+	args.flags = 8;
 	EXPECT_EQ(-1, ioctl(self->fd, LSW_IOC_CALL, &args));
 	EXPECT_EQ(EINVAL, errno);
 	args.flags = 0;
@@ -1452,6 +1452,393 @@ TEST_F_TIMEOUT(handles, races, 300)
 	EXPECT_EQ(0, count_handles(self->srv, self->table));
 	EXPECT_EQ(n, count_fds());
 	EXPECT_EQ(slot, next_slot());
+}
+
+/* ---- handles that are closed without waiting ---------------------- */
+
+struct late_call {
+	pthread_t thread;
+	int ch;
+	uint32_t close;		/* number of a handle, or 0 */
+	int ret;
+	uint64_t value;
+};
+
+static int call_close(int ch, struct message *msg, uint32_t nr)
+{
+	struct lsw_call_args args = {
+		.request = (uintptr_t)msg, .reply = (uintptr_t)msg,
+		.flags = nr ? LSW_CALL_CLOSE : 0, .close = nr,
+	};
+	int ret = ioctl(ch, LSW_IOC_CALL, &args);
+
+	return ret < 0 ? -errno : ret;
+}
+
+static void *late_call_fn(void *arg)
+{
+	struct late_call *c = arg;
+	struct message msg = { .value = 1 };
+
+	c->ret = call_close(c->ch, &msg, c->close);
+	c->value = msg.value;
+	return NULL;
+}
+
+struct late_server {
+	int fd;
+	uint8_t request[LSW_CALL_MAX_SIZE];
+	struct lsw_closed closed[LSW_MAX_CLOSED];
+	struct lsw_serve_args args;
+	uint32_t before;	/* how many were closed before the request came */
+};
+
+/* Reply to a request, if id isn't 0, and get the next one; returns what happens. */
+static int serve_late(struct late_server *s, uint32_t id, uint32_t late, uint64_t timeout)
+{
+	struct message reply = { .value = 2 };
+
+	s->args = (struct lsw_serve_args){
+		.request = (uintptr_t)s->request, .request_max = LSW_CALL_MAX_SIZE,
+		.reply = (uintptr_t)&reply, .timeout = timeout,
+		.id = id, .late = late, .closed = (uintptr_t)s->closed,
+	};
+	return ioctl(s->fd, LSW_IOC_SERVER_SERVE, &s->args) ? -errno : (int)s->args.event;
+}
+
+/* Make a request, and name a handle with the reply; returns whether it was really one. */
+static bool request_late(struct late_server *s, int ch, uint32_t close, uint32_t late)
+{
+	struct late_call c = { .ch = ch, .close = close };
+	int event;
+
+	pthread_create(&c.thread, NULL, late_call_fn, &c);
+	event = serve_late(s, 0, 0, 5000 * MS);
+	s->before = s->args.closed_count;
+	if (event == LSW_SERVE_REQUEST && serve_late(s, s->args.id, late, 0) < 0)
+		event = -1;
+	pthread_join(c.thread, NULL);
+	return event == LSW_SERVE_REQUEST && c.ret == 0 && c.value == 2;
+}
+
+static struct late_server late;
+
+static void *close_all_fn(void *arg)
+{
+	struct late_call *c = arg;
+	struct message msg;
+	uint32_t i;
+
+	sleep_ms(50);
+	for (i = 1; i <= LSW_MAX_CLOSED && !c->ret; i++)
+		c->ret = call_close(c->ch, &msg, i) != LSW_CALL_CLOSED;
+	return NULL;
+}
+
+TEST_F_TIMEOUT(handles, close_late, 60)
+{
+	const uint32_t table = self->table;
+	struct lsw_closed closed[LSW_MAX_CLOSED];
+	struct lsw_call_args bad = { .flags = LSW_CALL_CLOSE | LSW_CALL_FD, .close = 5 };
+	struct late_call c;
+	struct message msg = { 0 };
+	int ch, other_table, other;
+	uint64_t start;
+	uint32_t i;
+
+	ASSERT_TRUE(dev.features & LSW_FEAT_LATE_CLOSE);
+	late.fd = self->srv;
+	ch = self->ch[0];
+	other_table = ioctl(self->srv, LSW_IOC_SERVER_CREATE_TABLE);
+	other = table_channel(self->srv, other_table);
+	ASSERT_LE(0, other);
+
+	/* only the server decides which ones, and each can be closed once */
+	EXPECT_TRUE(request_late(&late, ch, 5, 0));
+	EXPECT_TRUE(request_late(&late, ch, 0, 5));
+	EXPECT_EQ(LSW_CALL_CLOSED, call_close(self->ch[1], &msg, 5));
+	EXPECT_EQ(LSW_SERVE_NOTHING, serve_late(&late, 0, 0, 0));
+	EXPECT_EQ(1, late.args.closed_count);
+	EXPECT_EQ(table, late.closed[0].table);
+	EXPECT_EQ(5, late.closed[0].handle);
+	EXPECT_EQ(LSW_SERVE_NOTHING, serve_late(&late, 0, 0, 0));
+	EXPECT_EQ(0, late.args.closed_count);
+	EXPECT_TRUE(request_late(&late, ch, 5, 0));
+
+	/* only by the process that has it */
+	EXPECT_TRUE(request_late(&late, ch, 0, 5));
+	EXPECT_TRUE(request_late(&late, other, 5, 0));
+	EXPECT_EQ(LSW_CALL_CLOSED, call_close(ch, &msg, 5));
+	EXPECT_EQ(1, ioctl(self->srv, LSW_IOC_SERVER_GET_CLOSED, closed));
+	EXPECT_EQ(table, closed[0].table);
+	EXPECT_EQ(5, closed[0].handle);
+	EXPECT_EQ(0, ioctl(self->srv, LSW_IOC_SERVER_GET_CLOSED, closed));
+
+	/* there are no such numbers */
+	EXPECT_TRUE(request_late(&late, ch, 0, LSW_MAX_LATE));
+	EXPECT_TRUE(request_late(&late, ch, LSW_MAX_LATE, ~0u));
+	EXPECT_TRUE(request_late(&late, ch, ~0u, LSW_MAX_LATE - 1));
+	EXPECT_EQ(LSW_CALL_CLOSED, call_close(ch, &msg, LSW_MAX_LATE - 1));
+	EXPECT_EQ(-1, ioctl(ch, LSW_IOC_CALL, &bad));
+	EXPECT_EQ(EINVAL, errno);
+
+	/* it comes along with the request of somebody else */
+	EXPECT_TRUE(request_late(&late, other, 0, 0));
+	EXPECT_EQ(1, late.before);
+	EXPECT_EQ(LSW_MAX_LATE - 1, late.closed[0].handle);
+	EXPECT_TRUE(request_late(&late, ch, 0, 6));
+	EXPECT_EQ(LSW_CALL_CLOSED, call_close(ch, &msg, 6));
+	c = (struct late_call){ .ch = other };
+	pthread_create(&c.thread, NULL, late_call_fn, &c);
+	sleep_ms(50);
+	EXPECT_EQ(LSW_SERVE_REQUEST, serve_late(&late, 0, 0, 5000 * MS));
+	EXPECT_EQ(1, late.args.closed_count);
+	EXPECT_EQ(6, late.closed[0].handle);
+	EXPECT_EQ(LSW_SERVE_NOTHING, serve_late(&late, late.args.id, 0, 0));
+	pthread_join(c.thread, NULL);
+	EXPECT_EQ(0, c.ret);
+
+	/* the server changes its mind */
+	EXPECT_TRUE(request_late(&late, ch, 0, 7));
+	EXPECT_EQ(-ENOENT, handle_id(self->srv, LSW_IOC_SERVER_KEEP_HANDLE, table, 8));
+	EXPECT_EQ(-ENOENT, handle_id(self->srv, LSW_IOC_SERVER_KEEP_HANDLE, 77, 7));
+	EXPECT_EQ(-ENOENT, handle_id(self->srv, LSW_IOC_SERVER_KEEP_HANDLE, table, ~0u));
+	EXPECT_EQ(0, handle_id(self->srv, LSW_IOC_SERVER_KEEP_HANDLE, table, 7));
+	EXPECT_EQ(-ENOENT, handle_id(self->srv, LSW_IOC_SERVER_KEEP_HANDLE, table, 7));
+	EXPECT_TRUE(request_late(&late, ch, 7, 7));
+	EXPECT_TRUE(request_late(&late, other, 0, 9));
+	EXPECT_EQ(0, ioctl(self->srv, LSW_IOC_SERVER_KEEP_HANDLES));
+	EXPECT_TRUE(request_late(&late, ch, 7, 0));
+	EXPECT_TRUE(request_late(&late, other, 9, 0));
+
+	/* it doesn't sleep while there are many, and there is an end to it */
+	for (i = 1; i <= LSW_MAX_CLOSED + 1; i++)
+		ASSERT_TRUE(request_late(&late, ch, 0, i));
+	c = (struct late_call){ .ch = ch };
+	pthread_create(&c.thread, NULL, close_all_fn, &c);
+	start = lsw_now();
+	EXPECT_EQ(LSW_SERVE_NOTHING, serve_late(&late, 0, 0, 10000 * MS));
+	EXPECT_GT(5000 * MS, lsw_now() - start);
+	EXPECT_LE(LSW_MAX_CLOSED / 2, late.args.closed_count);
+	EXPECT_EQ(1, late.closed[0].handle);
+	i = late.args.closed_count;
+	pthread_join(c.thread, NULL);
+	EXPECT_EQ(0, c.ret);
+	EXPECT_EQ(LSW_SERVE_NOTHING, serve_late(&late, 0, 0, 0));
+	EXPECT_EQ(LSW_MAX_CLOSED, i + late.args.closed_count);
+	for (i = 1; i <= LSW_MAX_CLOSED; i++)
+		ASSERT_TRUE(request_late(&late, ch, 0, i));
+	for (i = 1; i <= LSW_MAX_CLOSED; i++)
+		ASSERT_EQ(LSW_CALL_CLOSED, call_close(ch, &msg, i));
+	c = (struct late_call){ .ch = ch, .close = LSW_MAX_CLOSED + 1 };
+	pthread_create(&c.thread, NULL, late_call_fn, &c);
+	sleep_ms(50);
+	EXPECT_EQ(LSW_SERVE_REQUEST, serve_late(&late, 0, 0, 5000 * MS));
+	EXPECT_EQ(LSW_MAX_CLOSED, late.args.closed_count);
+	EXPECT_EQ(LSW_SERVE_NOTHING, serve_late(&late, late.args.id, 0, 0));
+	pthread_join(c.thread, NULL);
+	EXPECT_EQ(0, c.ret);
+	EXPECT_EQ(LSW_CALL_CLOSED, call_close(ch, &msg, LSW_MAX_CLOSED + 1));
+
+	/* nor does it find those of a process that is gone */
+	EXPECT_TRUE(request_late(&late, other, 0, 9));
+	EXPECT_EQ(0, ioctl(self->srv, LSW_IOC_SERVER_DESTROY_TABLE, (unsigned long)other_table));
+	EXPECT_TRUE(request_late(&late, other, 9, 9));
+	EXPECT_TRUE(request_late(&late, other, 9, 0));
+	close(other);
+
+	/* the next process with the same number doesn't lose handles because of the last one */
+	other_table = ioctl(self->srv, LSW_IOC_SERVER_CREATE_TABLE);
+	other = table_channel(self->srv, other_table);
+	ASSERT_LE(0, other);
+	EXPECT_TRUE(request_late(&late, ch, 0, 10));
+	EXPECT_TRUE(request_late(&late, other, 0, 9));
+	EXPECT_EQ(LSW_CALL_CLOSED, call_close(other, &msg, 9));
+	EXPECT_EQ(LSW_CALL_CLOSED, call_close(ch, &msg, 10));
+	EXPECT_EQ(0, ioctl(self->srv, LSW_IOC_SERVER_DESTROY_TABLE, (unsigned long)other_table));
+	EXPECT_EQ(other_table, ioctl(self->srv, LSW_IOC_SERVER_CREATE_TABLE));
+	EXPECT_EQ(1, ioctl(self->srv, LSW_IOC_SERVER_GET_CLOSED, closed));
+	EXPECT_EQ(table, closed[0].table);
+	EXPECT_EQ(10, closed[0].handle);
+	close(other);
+
+	/* a server that has never heard of all this */
+	memset(&late.args, 0x55, sizeof(late.args));
+	late.args.id = late.args.reply_fd = 0;
+	late.args.request = (uintptr_t)late.request;
+	late.args.request_max = LSW_CALL_MAX_SIZE;
+	late.args.timeout = 0;
+	EXPECT_EQ(0, ioctl(self->srv, LSW_IOC_SERVER_SERVE0, &late.args));
+	EXPECT_EQ(LSW_SERVE_NOTHING, late.args.event);
+	EXPECT_EQ(0x55555555, late.args.closed_count);
+	EXPECT_EQ(0x55555555, late.args.late);
+}
+
+/*
+ * Clients open and close handles, and tell each other and the server about it.
+ * What is in the message shows when it has been closed: before anybody can know.
+ */
+#define LATE_HANDLES	64
+#define LATE_CLIENTS	4
+
+enum { LATE_OPEN = 100, LATE_CLOSE, LATE_CHECK };
+
+static struct late_state {
+	uint32_t round[LATE_HANDLES];	/* the server's: odd while it is open */
+	volatile uint32_t closed[LATE_HANDLES];	/* the last round that the client has ended */
+	int pipe[2];
+	long late, slow, checks, events, errors;
+	volatile int running;
+} state;
+
+static void late_check(uint32_t nr, uint32_t round)
+{
+	/* it may be open again, but not still */
+	state.errors += (int32_t)(state.round[nr] - round) <= 0;
+}
+
+static void *late_client_fn(void *arg)
+{
+	struct late_call *c = arg;
+	uint64_t seed = c->ch;
+	long late = 0, slow = 0, errors = 0;
+	uint32_t event[2], nr, round;
+	int ret;
+
+	while (!stop) {
+		struct message msg = { .op = LATE_OPEN };
+
+		if (call_close(c->ch, &msg, 0))
+			errors++;
+		nr = msg.client;
+		round = msg.value;
+		msg = (struct message){ .op = LATE_CLOSE, .client = nr, .value = round };
+		ret = call_close(c->ch, &msg, nr);
+		if (ret == LSW_CALL_CLOSED)
+			late++;
+		else if (!ret && msg.value)
+			slow++;
+		else
+			errors++;
+		__atomic_store_n(&state.closed[nr], round, __ATOMIC_RELEASE);
+
+		seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+		if ((seed >> 60) < 4) {		/* through something else */
+			event[0] = nr;
+			event[1] = round;
+			errors += write(state.pipe[1], event, sizeof(event)) != sizeof(event);
+		}
+		if ((seed >> 56 & 15) < 8) {	/* what others have done */
+			nr = 1 + (seed >> 40) % (LATE_HANDLES - 1);
+			round = __atomic_load_n(&state.closed[nr], __ATOMIC_ACQUIRE);
+			msg = (struct message){ .op = LATE_CHECK, .client = nr, .value = round };
+			if (round)
+				errors += call_close(c->ch, &msg, 0) != 0;
+		}
+	}
+	__atomic_add_fetch(&state.late, late, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&state.slow, slow, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&state.errors, errors, __ATOMIC_RELAXED);
+	__atomic_sub_fetch(&state.running, 1, __ATOMIC_RELAXED);
+	return NULL;
+}
+
+static void late_closed(const struct lsw_closed *closed, int count, uint32_t table)
+{
+	int i;
+
+	for (i = 0; i < count; i++) {
+		state.errors += closed[i].table != table || !(state.round[closed[i].handle] & 1);
+		state.round[closed[i].handle]++;
+	}
+}
+
+TEST_F_TIMEOUT(handles, close_late_order, 300)
+{
+	struct late_call c[LATE_CLIENTS] = { 0 };
+	struct epoll_event event = { .events = EPOLLIN };
+	struct lsw_closed closed[LSW_MAX_CLOSED];
+	struct message *msg = (struct message *)late.request, reply;
+	uint32_t data[2], table = self->table, nr, late_nr = 0;
+	uint64_t end = lsw_now() + 5000 * MS;
+	int i, epoll = epoll_create1(EPOLL_CLOEXEC);
+	unsigned long loops = 0;
+
+	ASSERT_EQ(0, pipe2(state.pipe, O_CLOEXEC));
+	ASSERT_EQ(0, epoll_ctl(epoll, EPOLL_CTL_ADD, state.pipe[0], &event));
+	ASSERT_EQ(0, ioctl(self->srv, LSW_IOC_SERVER_POLL, (unsigned long)epoll));
+	stop = 0;
+	state.running = LATE_CLIENTS;
+	for (i = 0; i < LATE_CLIENTS; i++) {
+		c[i].ch = table_channel(self->srv, table);
+		ASSERT_LE(0, c[i].ch);
+		pthread_create(&c[i].thread, NULL, late_client_fn, &c[i]);
+	}
+
+	late.args = (struct lsw_serve_args){
+		.request = (uintptr_t)late.request, .request_max = LSW_CALL_MAX_SIZE,
+		.reply = (uintptr_t)&reply, .closed = (uintptr_t)late.closed,
+	};
+	while (state.running) {
+		if (lsw_now() > end)
+			stop = 1;
+		late.args.timeout = 10 * MS;
+		late.args.late = late_nr;
+		late_nr = 0;
+		ASSERT_EQ(0, ioctl(self->srv, LSW_IOC_SERVER_SERVE, &late.args));
+		late_closed(late.closed, late.args.closed_count, table);
+		if (late.args.event == LSW_SERVE_POLL) {
+			while (epoll_wait(epoll, &event, 1, 0) == 1) {
+				i = ioctl(self->srv, LSW_IOC_SERVER_GET_CLOSED, closed);
+				ASSERT_LE(0, i);
+				late_closed(closed, i, table);
+				ASSERT_EQ(sizeof(data), read(state.pipe[0], data, sizeof(data)));
+				late_check(data[0], data[1]);
+				state.events++;
+			}
+			late.args.id = 0;
+		}
+		if (late.args.event != LSW_SERVE_REQUEST)
+			continue;
+
+		reply = *msg;
+		switch (msg->op) {
+		case LATE_OPEN:
+			for (nr = 1; nr < LATE_HANDLES && state.round[nr] & 1; nr++) ;
+			ASSERT_GT(LATE_HANDLES, nr);
+			reply.client = nr;
+			reply.value = ++state.round[nr];
+			late_nr = ++loops % 8 ? nr : 0;
+			break;
+		case LATE_CLOSE:
+			reply.value = state.round[msg->client] == msg->value;
+			state.round[msg->client]++;
+			/* a mark may be left if there were too many */
+			handle_id(self->srv, LSW_IOC_SERVER_KEEP_HANDLE, table, msg->client);
+			break;
+		case LATE_CHECK:
+			late_check(msg->client, msg->value);
+			state.checks++;
+			break;
+		}
+		if (loops % 64 == 0)
+			ASSERT_EQ(0, ioctl(self->srv, LSW_IOC_SERVER_KEEP_HANDLES));
+	}
+	for (i = 0; i < LATE_CLIENTS; i++) {
+		pthread_join(c[i].thread, NULL);
+		close(c[i].ch);
+	}
+	late_closed(closed, ioctl(self->srv, LSW_IOC_SERVER_GET_CLOSED, closed), table);
+	for (i = 1; i < LATE_HANDLES; i++)
+		EXPECT_EQ(0, state.round[i] & 1);
+	EXPECT_EQ(0, state.errors);
+	EXPECT_LT(100, state.late);
+	EXPECT_LT(10, state.slow);
+	EXPECT_LT(100, state.checks);
+	EXPECT_LT(50, state.events);
+	TH_LOG("%ld late, %ld requests, %ld checks, %ld events", state.late, state.slow,
+	       state.checks, state.events);
+	close(epoll);
 }
 
 TEST_HARNESS_MAIN

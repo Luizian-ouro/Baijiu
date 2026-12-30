@@ -845,18 +845,31 @@ static DWORD WINAPI churn_thread(void *arg)
 	return 0;
 }
 
+static int all_have_done(const LONG *rounds, int count)
+{
+	int i;
+
+	for (i = 0; i < 4; i++)
+		if (rounds[i] <= count)
+			return 0;
+	return 1;
+}
+
 /* while they are created and closed, somebody looks at all of them */
 static void test_races(void)
 {
 	HANDLE threads[4];
 	LONG rounds[4] = { 0 };
-	double end;
+	double start = seconds(), now;
 	int i, lists = 0;
 
 	for (i = 0; i < 4; i++)
 		threads[i] = CreateThread(NULL, 0, churn_thread, &rounds[i], 0, NULL);
-	for (end = seconds() + 3; seconds() < end; lists++)
+	/* kernels with all their checks need longer, above all in an emulator */
+	while ((now = seconds() - start) < 3 || (now < 60 && !all_have_done(rounds, 10))) {
 		free(system_handles());
+		lists++;
+	}
 	stop = 1;
 	CHECK(WaitForMultipleObjects(4, threads, TRUE, 60000) == WAIT_OBJECT_0);
 	for (i = 0; i < 4; i++) {

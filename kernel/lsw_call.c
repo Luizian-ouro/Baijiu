@@ -20,6 +20,12 @@
  * A file that comes with a reply is open in the channel until the caller takes
  * it.  If it never does, the channel being closed ends that, so nobody can hide
  * more files here than there are open channels.
+ *
+ * There are handles whose end nobody can notice but by calling the server.  A
+ * call to close one of these just adds it to srv->closed.  The server gets that
+ * list together with the next request, and both have been put there with
+ * srv->lock held, so it has everything that was closed before the request was
+ * made, no matter by whom, and how the caller got to know about it.
  */
 #include <linux/anon_inodes.h>
 #include <linux/file.h>
@@ -39,6 +45,7 @@
 
 #define CALL_INLINE		896	/* enough for nearly all requests */
 #define CALL_MAX_CHANNELS	(1u << 17)
+#define CLOSED_WAKE		(LSW_MAX_CLOSED / 2)	/* the server shouldn't sleep any more */
 
 enum channel_state {
 	CH_IDLE,
@@ -57,6 +64,8 @@ struct lsw_server {
 	struct wait_queue_head wq;	/* the server, when it has nothing to do */
 	struct task_struct *sleeper;	/* the same, until a request wakes it */
 	bool dead;
+	u32 closed_count;
+	struct lsw_closed closed[LSW_MAX_CLOSED];
 
 	struct mutex serve_lock;	/* the following belong to the server */
 	struct xarray channels;		/* these references are the server's */
@@ -64,6 +73,8 @@ struct lsw_server {
 	u32 nr_channels;
 	struct xarray tables;		/* struct lsw_handles */
 	bool poll_turn;			/* the file comes before requests */
+	u32 taken_count;		/* closed handles on their way to the server */
+	struct lsw_closed taken[LSW_MAX_CLOSED];
 
 	struct file *poll_file;
 	struct wait_queue_head *poll_head;
@@ -253,6 +264,33 @@ static void channel_idle(struct lsw_channel *ch)
 		fput(file);
 }
 
+/* Leave a handle to the server without waiting for it; returns false if that is not possible. */
+static bool close_late(struct lsw_channel *ch, u32 nr)
+{
+	struct lsw_server *srv = ch->srv;
+	struct task_struct *server = NULL;
+	bool done = false;
+
+	if (!ch->handles)
+		return false;
+	spin_lock(&srv->lock);
+	if (!ch->dead && srv->closed_count < LSW_MAX_CLOSED &&
+	    lsw_handle_clear_late(ch->handles, nr)) {
+		srv->closed[srv->closed_count].table = lsw_handles_id(ch->handles);
+		srv->closed[srv->closed_count].handle = nr;
+		srv->closed_count++;
+		if (srv->closed_count >= CLOSED_WAKE && srv->sleeper) {
+			server = get_task_struct(srv->sleeper);
+			srv->sleeper = NULL;
+		}
+		done = true;
+	}
+	spin_unlock(&srv->lock);
+	if (server)
+		lsw_wake_task(server, false);
+	return done;
+}
+
 static int wait_for_reply(struct lsw_channel *ch)
 {
 	int ret;
@@ -293,8 +331,11 @@ static long lsw_call(struct lsw_channel *ch, void __user *argp)
 	if (copy_from_user(&args, argp, sizeof(args)))
 		return -EFAULT;
 	if (args.count > LSW_CALL_MAX_VECS ||
-	    args.flags & ~(LSW_CALL_SIGMASK | LSW_CALL_FD))
+	    args.flags & ~(LSW_CALL_SIGMASK | LSW_CALL_FD | LSW_CALL_CLOSE) ||
+	    (args.flags & LSW_CALL_FD && args.flags & LSW_CALL_CLOSE))
 		return -EINVAL;
+	if (args.flags & LSW_CALL_CLOSE && close_late(ch, args.close))
+		return LSW_CALL_CLOSED;
 
 	spin_lock(&srv->lock);
 	if (ch->state != CH_IDLE) {
@@ -504,16 +545,30 @@ static long create_table(struct lsw_server *srv)
 		lsw_handles_put(h);
 		return ret;
 	}
+	lsw_handles_set_id(h, id);
 	return id;
 }
 
 static long destroy_table(struct lsw_server *srv, unsigned long id)
 {
 	struct lsw_handles *h = xa_erase(&srv->tables, id);
+	struct lsw_closed *closed = srv->closed;
+	u32 i, count = 0;
 
 	if (!h)
 		return -ENOENT;
 	lsw_handles_destroy(h);
+
+	/*
+	 * The next table may get the same id, so forget what the client has closed.
+	 * From now on, close_late() sees that the table is dead.
+	 */
+	spin_lock(&srv->lock);
+	for (i = 0; i < srv->closed_count; i++)
+		if (closed[i].table != id)
+			closed[count++] = closed[i];
+	srv->closed_count = count;
+	spin_unlock(&srv->lock);
 	return 0;
 }
 
@@ -543,6 +598,8 @@ static long table_ioctl(struct lsw_server *srv, unsigned int cmd, void __user *a
 		return lsw_handle_reserve(h, args.id.index);
 	case LSW_IOC_SERVER_FREE_HANDLE:
 		return lsw_handle_free(h, args.id.index);
+	case LSW_IOC_SERVER_KEEP_HANDLE:
+		return lsw_handle_clear_late(h, args.id.index) ? 0 : -ENOENT;
 	default:
 		ret = lsw_handle_count(h, &args.count);
 		if (!ret && copy_to_user(argp, &args.count, sizeof(args.count)))
@@ -551,7 +608,43 @@ static long table_ioctl(struct lsw_server *srv, unsigned int cmd, void __user *a
 	}
 }
 
+static long keep_handles(struct lsw_server *srv)
+{
+	struct lsw_handles *h;
+	unsigned long id;
+
+	xa_for_each(&srv->tables, id, h) {
+		lsw_handles_clear_late(h);
+		cond_resched();
+	}
+	return 0;
+}
+
 /* ---- the server --------------------------------------------------- */
+
+static void take_closed(struct lsw_server *srv)
+{
+	lockdep_assert_held(&srv->lock);
+	srv->taken_count = srv->closed_count;
+	memcpy(srv->taken, srv->closed, srv->closed_count * sizeof(*srv->closed));
+	srv->closed_count = 0;
+}
+
+static long get_closed(struct lsw_server *srv, void __user *argp)
+{
+	/*
+	 * What the server is going to do now has made it here through at least
+	 * one lock, so if something was closed before that, this sees it.
+	 */
+	if (!READ_ONCE(srv->closed_count))
+		return 0;
+	spin_lock(&srv->lock);
+	take_closed(srv);
+	spin_unlock(&srv->lock);
+	if (copy_to_user(argp, srv->taken, srv->taken_count * sizeof(*srv->taken)))
+		return -EFAULT;
+	return srv->taken_count;
+}
 
 static bool is_anon_inode(struct file *file)
 {
@@ -638,6 +731,8 @@ static int server_reply(struct lsw_server *srv, const struct lsw_serve_args *arg
 		if (file)
 			fput(file);
 	}
+	if (args->late && ch->handles)
+		lsw_handle_set_late(ch->handles, args->late);
 	task = get_task_struct(ch->task);
 	smp_store_release(&ch->state, CH_REPLIED);	/* pairs with wait_for_reply() */
 	/*
@@ -664,6 +759,7 @@ static int server_request(struct lsw_server *srv, struct lsw_serve_args *args)
 	if (ch) {
 		list_del_init(&ch->node);
 		ch->state = CH_SERVED;
+		take_closed(srv);
 	}
 	spin_unlock(&srv->lock);
 	if (!ch)
@@ -726,12 +822,13 @@ static int server_wait(struct lsw_server *srv, struct lsw_serve_args *args)
 			args->event = LSW_SERVE_POLL;
 			return 0;
 		}
-		if (timeout || signal_pending(current))
+		if (timeout || signal_pending(current) ||
+		    READ_ONCE(srv->closed_count) >= CLOSED_WAKE)
 			return 0;
 
 		prepare_to_wait(&srv->wq, &wait, TASK_INTERRUPTIBLE | TASK_FREEZABLE);
 		spin_lock(&srv->lock);
-		if (list_empty(&srv->pending))
+		if (list_empty(&srv->pending) && srv->closed_count < CLOSED_WAKE)
 			srv->sleeper = current;
 		spin_unlock(&srv->lock);
 		if (READ_ONCE(srv->sleeper) && !READ_ONCE(srv->poll_event) && !signal_pending(current))
@@ -744,12 +841,12 @@ static int server_wait(struct lsw_server *srv, struct lsw_serve_args *args)
 	}
 }
 
-static long server_serve(struct lsw_server *srv, void __user *argp)
+static long server_serve(struct lsw_server *srv, void __user *argp, size_t size)
 {
-	struct lsw_serve_args args;
+	struct lsw_serve_args args = {};
 	int ret;
 
-	if (copy_from_user(&args, argp, sizeof(args)))
+	if (copy_from_user(&args, argp, size))
 		return -EFAULT;
 	if (args.request_max < LSW_CALL_MAX_SIZE)
 		return -EINVAL;
@@ -761,7 +858,17 @@ static long server_serve(struct lsw_server *srv, void __user *argp)
 	ret = server_wait(srv, &args);
 	if (ret)
 		return ret;
-	return copy_to_user(argp, &args, sizeof(args)) ? -EFAULT : 0;
+	if (args.event != LSW_SERVE_REQUEST) {	/* else server_request() has done it */
+		spin_lock(&srv->lock);
+		take_closed(srv);
+		spin_unlock(&srv->lock);
+	}
+	args.closed_count = srv->taken_count;
+	if (srv->taken_count &&
+	    copy_to_user(u64_to_user_ptr(args.closed), srv->taken,
+			 srv->taken_count * sizeof(*srv->taken)))
+		return -EFAULT;
+	return copy_to_user(argp, &args, size) ? -EFAULT : 0;
 }
 
 /* Called with the lock of a wait queue held, and from interrupts. */
@@ -845,7 +952,8 @@ static long server_ioctl(struct file *file, unsigned int cmd, unsigned long parm
 		return -EBUSY;
 	switch (cmd) {
 	case LSW_IOC_SERVER_SERVE:
-		ret = server_serve(srv, argp);
+	case LSW_IOC_SERVER_SERVE0:
+		ret = server_serve(srv, argp, _IOC_SIZE(cmd));
 		break;
 	case LSW_IOC_SERVER_POLL:
 		ret = server_set_poll(srv, parm);
@@ -867,7 +975,14 @@ static long server_ioctl(struct file *file, unsigned int cmd, unsigned long parm
 	case LSW_IOC_SERVER_RESERVE_HANDLE:
 	case LSW_IOC_SERVER_FREE_HANDLE:
 	case LSW_IOC_SERVER_COUNT_HANDLES:
+	case LSW_IOC_SERVER_KEEP_HANDLE:
 		ret = table_ioctl(srv, cmd, argp);
+		break;
+	case LSW_IOC_SERVER_KEEP_HANDLES:
+		ret = keep_handles(srv);
+		break;
+	case LSW_IOC_SERVER_GET_CLOSED:
+		ret = get_closed(srv, argp);
 		break;
 	default:
 		ret = -ENOIOCTLCMD;

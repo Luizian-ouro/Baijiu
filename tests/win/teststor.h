@@ -64,6 +64,7 @@ enum {
 	TESTSTOR_COUNTS,	/* and start again from 0 */
 	TESTSTOR_WAIT,		/* finished by the next TESTSTOR_WAKE */
 	TESTSTOR_WAKE,
+	TESTSTOR_PAUSE,		/* no commands until this comes again with a delay of 0 */
 	TESTSTOR_FUNCTIONS,	/* the result is the line of the first one that has failed */
 };
 

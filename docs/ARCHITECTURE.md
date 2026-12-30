@@ -245,10 +245,38 @@ Most of the time that a small program needs is spent on starting it, and most of
     needs a request (see above), its completion can get lost, though the data has been sent or received.
   * All programs of a prefix can read the completion keys of each other's sockets. They belong to the same user, who
     can read the memory of these programs anyway.
+* **Handles are closed without waiting for the server**, if nobody can notice it. Closing was a sixth to two fifths of the
+  requests of most programs. The server names such a handle to the module along with the reply that has made it. `NtClose()`
+  then only leaves a note in the module and returns. The module gives these notes to the server together with the next request,
+  whichever process and thread it comes from, and the server closes the handles before it looks at the request. It asks for the
+  notes again when a file descriptor that it waits for is ready, because somebody may have written to a pipe after the close. So
+  whoever learns through the server that a handle has been closed finds it closed. At the latest, that happens with the server's
+  clock, after 16 ms.
+  The server decides for each handle, and the answer is no unless the kind is known to be harmless: events, semaphores,
+  mutexes, threads, processes, tokens, directories and links of the object manager, registry keys, sections, and files and directories
+  that have been opened only for reading. Never for:
+  * files that can be written to: whoever opens or starts the file next, perhaps without the server, would get `ETXTBSY`, or on a
+    network file system not the data;
+  * files that go away with the last handle, or were opened with `DELETE` access, and files with locks: `NtQueryAttributesFile()`
+    and Linux programs look at the disk themselves;
+  * devices, pipes, sockets, consoles, mailslots, ports, jobs and debug objects: the other side notices the end;
+  * completion ports, timers and wait packets, on which the module itself lets threads wait;
+  * directories that are watched, files on removable media, keys of hives that are unloaded with the last handle;
+  * all files while there is a file system filter, and all handles of processes that run drivers.
+
+  If one of these becomes true later, or the handle gets protected from being closed, the server takes the permission back.
+  This needs the module; without it, closing is a request as before.
+* **DLLs of the system directory need fewer requests.** There are two files for most of them, a placeholder in the prefix and the
+  one of the installation. The server remembers which one belongs to which, and sends the second one along with a section of the first. The
+  program uses it only if it would have opened the same file itself. A known DLL takes two requests and a close that doesn't wait, instead of
+  four requests, the others one less than before. The server keeps up to 256 of these files open.
 * **The first child of each window** is in the shared memory of the session. `winex11` needs it for every frame that a game shows.
 * **Things that few programs need** are done when they are needed: loading fonts, the names of the time zone.
 
 File system filters still see everything: if there are any, information by name opens the file.
+
+What can be different from before: a Linux program that looks into `/proc`, or an unmount, can find a file that a Windows program has had open for
+reading still open up to 16 ms after it has been closed.
 
 ### Libraries that programs bring with them
 
@@ -741,6 +769,15 @@ the reply. The buffers stay where they are; a filter that looks into one gets it
 driver gets the memory of a program. A read or write that a filter wants to see afterwards runs
 with a private status block, and the program is told only when the filter is through.
 
+Two operations can take as long as they like while the program does something else: waiting for changes in a
+directory, and waiting for a lock with an overlapped request. The filter manager does those completely, in a
+thread of its own for each one that waits, and the program gets the result when the filters have seen it. To the
+program it is an operation of the file: events, completion ports, cancelling and the end of the thread or the
+process work as without filters.
+
+What a filter does with files itself (`FltCreateFile()`, `FltReadFile()`, `FltPerformSynchronousIo()` and so on)
+is seen by the instances below the one that it does it for, and not by that one or those above.
+
 If the process with the filters dies, programs carry on without them.
 
 What differs from Windows:
@@ -752,12 +789,17 @@ What differs from Windows:
   because they can't reach their memory.
 * The services that are part of Wine are not filtered. A filter that waited for one of them, while
   that waited for the filter, would never end.
-* When a filter or another driver reads a file or opens one itself, no filter sees that. On Windows,
-  the filters below that one do, and all of them see what other drivers do.
-* Filters can keep the locks of files themselves (`FltProcessFileLock()`). But a program that asks for
-  a lock and doesn't want to wait for it (an overlapped `LockFileEx()`) waits nevertheless.
+* What other drivers do with files (`ZwCreateFile()`, `ZwReadFile()`), no filter sees, also not if a
+  filter does it with a handle from `FltCreateFile()`. The same is true for `FltIsDirectory()`,
+  `FltQueryInformationByName()`, `FltQueryVolumeInformation()`, the functions for quotas, security and
+  extended attributes, files that are opened by their ID, `FltCreateNamedPipeFile()` and
+  `FltCreateMailslotFile()`.
 * A filter that manages oplocks itself (`FltOplockFsctrl()` and its relatives) never grants one.
-  Filters don't see requests for notifications about directories.
+* A program learns some milliseconds later about a change in a directory if a filter wants to see the
+  result. When a directory is closed, the notifications that wait for it end before the filters hear
+  that it is being closed.
+* If a 64-bit and a 32-bit filter both want to see the same notification or the same overlapped lock,
+  only the 64-bit one does.
 * There are no transactions.
 * A program that closes a file doesn't wait for the filters. They hear about it a little later, still
   in the context of the thread that had opened the file.
@@ -864,7 +906,7 @@ What differs from Windows, for all file systems:
   cache.
 * Shares can only come from the 64-bit or the 32-bit drivers, not from both at the same time.
 
-#### Storage adapters (`storport.sys`, `disk.sys`, `cdrom.sys`)
+#### Storage adapters (`storport.sys`, `scsiport.sys`, `disk.sys`, `cdrom.sys`)
 
 A miniport is a driver that knows only how to handle SCSI commands. Everything else is in Microsoft's library
 `storport.sys`: it is the driver of the adapter's device for the PnP manager, asks the miniport which units there are,
@@ -872,6 +914,23 @@ makes a device for each, queues the requests, and tells the miniport when someth
 library with the same functions for *virtual* miniports, those without hardware. The miniport's functions are called as on
 Windows: `HwStorStartIo` with the lock or without it, depending on the synchronization that the miniport wants, and
 completed requests are finished in a DPC, never inside of the miniport's call.
+
+`scsiport.sys` is the same for older drivers: miniports for the library that Windows had before `storport.sys`, which many
+drivers of virtual CD and disk drives use. Both are built from one source; `scsiport.sys` has the older functions and rules on top of
+it. Such a miniport gets one request at a time and asks for the next one, with or without another one for the same unit
+(`NextRequest`, `NextLuRequest`), and all of its functions are called with one lock, the timer's too. Commands with and without a
+tag are never mixed on a unit. When a request takes too long, the miniport is told to reset the bus. If the miniport doesn't
+fetch the sense data of a failed command itself, the library sends it the command for that. Units are found by asking every target,
+and every logical unit of the targets that answer, who they are; `REPORT LUNS` is only for units that say that they know it.
+
+A miniport says with `Parameters\PnpInterface` in its service's registry key that the PnP manager brings its adapters, as on Windows.
+Without that it looks for them when it is loaded, once for each kind of bus, and says itself what it has found; those adapters appear as
+devices `ROOT\<service>\0000` and so on. They have to be removed before the service can be stopped. The settings below
+`Parameters\Device<n>` (`DriverParameter`, `InitiatorTargetId`, `MaximumLogicalUnit`, `DisableTaggedQueuing`, `DisableMultipleRequests`)
+are used as well. `\\.\Scsi<n>:` counts the adapters of both libraries together.
+
+There are no adapters with hardware here either: `ScsiPortGetDeviceBase()` returns nothing, reading a port gives all ones, and a bus has no
+configuration data. A miniport that looks for a real adapter finds none.
 
 `disk.sys` is the driver for units that are disks. It does what `disk.sys`, `partmgr.sys` and `volmgr.sys` do together on
 Windows: `\Device\HarddiskN\DR0` for the whole disk, and a volume `\Device\HarddiskVolumeN` for every partition in the

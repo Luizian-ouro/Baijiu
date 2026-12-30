@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync handles iocp sockets alpc winrt mui container syscalls bench filebench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dxgi duplication dcomp transparent display d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks vdisk diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
+CONSOLE = console driver sync handles closing iocp sockets alpc winrt mui container syscalls bench filebench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dxgi duplication dcomp transparent display d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks vdisk diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testdisk$(a).sys $(O)/testinput$(a).sys $(O)/testusb$(a).sys)
@@ -127,6 +127,12 @@ CONSOLE += stor
 TARGETS += $(foreach a,32 64,$(O)/stor$(a).exe $(O)/teststor$(a).sys $(O)/teststorx$(a).sys)
 endif
 
+# and older ones, for which it has only the import library
+ifneq ($(and $(wildcard $(WINESRC)/dlls/scsiport.sys/scsiport.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += scsi
+TARGETS += $(foreach a,32 64,$(O)/scsi$(a).exe $(O)/testscsi$(a).sys)
+endif
+
 # version 1 of UMDF, whose interfaces mingw-w64 doesn't have
 ifneq ($(and $(wildcard $(WINESRC)/dlls/wudfx/device.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += umdf1
@@ -161,6 +167,7 @@ container_LIBS = -ladvapi32
 api_LIBS = -ladvapi32 -lgdi32 -lusp10
 registry_LIBS = -lntdll
 handles_LIBS = -lntdll -ladvapi32
+closing_LIBS = -lntdll -ladvapi32 -lws2_32
 regstore_LIBS = -lntdll
 reghive_LIBS = -lntdll -ladvapi32
 offreg_LIBS = -ladvapi32
@@ -217,6 +224,7 @@ toast_LIBS = -lruntimeobject -ladvapi32
 inputfilter_LIBS = -lsetupapi -ladvapi32 -lhid
 disks_LIBS = -ladvapi32
 stor_LIBS = -lsetupapi -lcfgmgr32 -lnewdev -ladvapi32
+scsi_LIBS = -lsetupapi -lcfgmgr32 -lnewdev -ladvapi32
 vdisk_LIBS = -lvirtdisk
 diskinfo_LIBS = -lntdll -lsetupapi -lcfgmgr32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
@@ -319,7 +327,7 @@ $(O)/callout32.exe $(O)/callout64.exe: testwfp.h
 $(O)/connections32.exe $(O)/connections64.exe: testale.h
 $(O)/streams32.exe $(O)/streams64.exe: teststm.h
 
-$(foreach l,ndis fwpkclnt netio portcls ks storport,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
+$(foreach l,ndis fwpkclnt netio portcls ks storport scsiport,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
 	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
 WFPLIBS = $(call WINELIB,fwpkclnt,$(1)) $(call WINELIB,ndis,$(1))
 WFPDRV_DEPS = $(wildcard wfpcompat/*.h) $(FWPSHDRS) $(FWPHDRS) $(O)/include/fwpstypes.h $(O)/include/ntddndis.h
@@ -387,6 +395,14 @@ $(O)/teststor32.sys $(O)/teststorx32.sys: teststor.c teststor.h $(O)/include/ddk
 $(O)/teststor64.sys $(O)/teststorx64.sys: teststor.c teststor.h $(O)/include/ddk/storport.h $(call WINELIB,storport,x86_64) | $(O)
 	$(CC64) $(CFLAGS) $(STORFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,storport,x86_64) -lntoskrnl -lhal -lgcc
+
+$(O)/scsi32.exe $(O)/scsi64.exe: testscsi.h isoimage.h
+$(O)/testscsi32.sys: testscsi.c testscsi.h $(call WINELIB,scsiport,i386) | $(O)
+	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+		$(call WINELIB,scsiport,i386) -lntoskrnl -lhal -lgcc
+$(O)/testscsi64.sys: testscsi.c testscsi.h $(call WINELIB,scsiport,x86_64) | $(O)
+	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+		$(call WINELIB,scsiport,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/audio32.exe $(O)/audio64.exe: testaudio.h
 # it is in C++, like most drivers of this kind

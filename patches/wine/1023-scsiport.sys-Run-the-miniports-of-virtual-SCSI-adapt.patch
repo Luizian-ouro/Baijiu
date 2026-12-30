@@ -1,0 +1,1969 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 10:01:27 +0000
+Subject: [PATCH] scsiport.sys: Run the miniports of virtual SCSI adapters.
+
+Drivers of virtual disks and CD drives from before Windows Server 2003 are
+miniports of scsiport.sys, which was a stub.  Nearly everything that it has to
+do is in storport.sys already, so both are built from the same source, as
+cdrom.sys is with disk.sys.  What is different is in storport.c and scsiport.c:
+
+- The adapters come from the PnP manager, or the miniport looks for them when
+  it is loaded, once for each kind of bus.
+- A miniport gets one request at a time and asks for the next one, for the same
+  unit or for any, and all its functions are called with one lock.
+- Units with tagged commands don't get others at the same time.
+- Requests that take too long lead to a reset of the bus.
+- The sense data of a failed command come from another one that we send, unless
+  the miniport fetches them itself.
+- Units are found with INQUIRY; REPORT LUNS is only for those that know it.
+
+There is no access to the ports and memory of adapters that exist.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/scsiport.sys/Makefile.in        |   9 +-
+ dlls/scsiport.sys/scsiport.c         | 585 ++++++++++++++++++++++++++-
+ dlls/scsiport.sys/scsiport.sys.spec  |  96 ++---
+ dlls/storport.sys/Makefile.in        |   1 +
+ dlls/storport.sys/extfunc.c          |  39 --
+ dlls/storport.sys/main.c             | 400 +++++++++---------
+ dlls/storport.sys/queue.c            | 138 ++++++-
+ dlls/storport.sys/storport.c         | 141 +++++++
+ dlls/storport.sys/storport_private.h |  47 ++-
+ dlls/storport.sys/unit.c             |  31 +-
+ 10 files changed, 1177 insertions(+), 310 deletions(-)
+ create mode 100644 dlls/storport.sys/storport.c
+
+diff --git a/dlls/scsiport.sys/Makefile.in b/dlls/scsiport.sys/Makefile.in
+index 7c6c3411..8ea12adc 100644
+--- a/dlls/scsiport.sys/Makefile.in
++++ b/dlls/scsiport.sys/Makefile.in
+@@ -1,8 +1,13 @@
+ MODULE    = scsiport.sys
+-IMPORTS   = ntoskrnl
++IMPORTLIB = scsiport
++IMPORTS   = hal ntoskrnl
++PARENTSRC = ../storport.sys
+ 
+ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+ SOURCES = \
++	main.c \
++	queue.c \
+ 	scsiport.c \
+-	scsiport.sys.spec
++	scsiport.sys.spec \
++	unit.c
+diff --git a/dlls/scsiport.sys/scsiport.c b/dlls/scsiport.sys/scsiport.c
+index baafaecf..f8ec6c7a 100644
+--- a/dlls/scsiport.sys/scsiport.c
++++ b/dlls/scsiport.sys/scsiport.c
+@@ -1,5 +1,7 @@
+ /*
+- * Copyright (C) 2012 Christian Costa
++ * What is different in storport.sys and scsiport.sys: the part for scsiport.sys
++ *
++ * Copyright 2026 The LSW project
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -16,21 +18,582 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include <stdarg.h>
++/* The miniports are older ones than those of storport.sys: they get one request at a time and ask for each, all
++ * their functions run with the same lock, and they may look for their adapters themselves. */
+ 
+-#include "ntstatus.h"
+-#define WIN32_NO_STATUS
+-#include "windef.h"
+-#include "winbase.h"
+-#include "winternl.h"
+-#include "ddk/wdm.h"
+-#include "wine/debug.h"
++#include "storport_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(scsiport);
+ 
+-NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
++NTSTATUS WINAPI IoReportDetectedDevice( DRIVER_OBJECT *driver, INTERFACE_TYPE type, ULONG bus, ULONG slot,
++                                        CM_RESOURCE_LIST *resources, IO_RESOURCE_REQUIREMENTS_LIST *requirements,
++                                        BOOLEAN assigned, DEVICE_OBJECT **device );
++
++#define CallDisableInterrupts _obsolete1
++#define CallEnableInterrupts  _obsolete2
++
++#define MAX_DETECTED_ADAPTERS 32
++#define SCSI_MAXIMUM_TARGETS  8  /* unless the miniport wants more */
++
++/* the sizes of the structures in the headers for these drivers, whose start is the same */
++#define SCSI_CONFIG_SIZE ((offsetof( PORT_CONFIGURATION_INFORMATION, SynchronizationModel ) + sizeof(void *) - 1) & ~(sizeof(void *) - 1))
++#define SCSI_INIT_SIZE   offsetof( HW_INITIALIZATION_DATA, HwBuildIo )
++
++const BOOL is_scsiport = TRUE;
++const WCHAR port_device_name[] = L"\\Device\\ScsiPort%u";
++
++/***********************************************************************
++ * finding adapters
++ */
++
++/* what the administrator has set for this adapter, or for all */
++static ULONG get_device_parameter( struct adapter *adapter, const WCHAR *value, ULONG def )
++{
++    WCHAR key[24];
++
++    swprintf( key, ARRAY_SIZE(key), L"\\Device%u", adapter->port );
++    return get_dword_parameter( adapter->driver->path, key, value,
++                                get_dword_parameter( adapter->driver->path, L"\\Device", value, def ));
++}
++
++/* the same for the string that the miniport gets, in ASCII */
++static char *get_driver_parameter( struct adapter *adapter )
++{
++    char buffer[1024];
++    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
++    UNICODE_STRING name, value = RTL_CONSTANT_STRING( L"DriverParameter" );
++    OBJECT_ATTRIBUTES attr;
++    WCHAR path[512];
++    NTSTATUS status;
++    ULONG size, i;
++    HANDLE key;
++    char *ret;
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\Parameters\\Device%u", adapter->driver->path, adapter->port );
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL );
++    for (;;)
++    {
++        RtlInitUnicodeString( &name, path );
++        if (!(status = ZwOpenKey( &key, KEY_READ, &attr )))
++        {
++            status = ZwQueryValueKey( key, &value, KeyValuePartialInformation, info, sizeof(buffer), &size );
++            ZwClose( key );
++        }
++        if (!status && info->Type == REG_SZ) break;
++        if (path[wcslen( path ) - 1] == 'e') return NULL;
++        path[wcslen( path ) - (adapter->port > 99 ? 3 : adapter->port > 9 ? 2 : 1)] = 0;
++    }
++    size = info->DataLength / sizeof(WCHAR);
++    if (!(ret = calloc( 1, size + 1 ))) return NULL;
++    for (i = 0; i < size; i++) ret[i] = ((WCHAR *)info->Data)[i];
++    return ret;
++}
++
++static void init_config( struct adapter *adapter )
++{
++    const HW_INITIALIZATION_DATA *init = &adapter->driver->init;
++    PORT_CONFIGURATION_INFORMATION *config = &adapter->config;
++
++    config->Length                      = SCSI_CONFIG_SIZE;
++    config->AdapterInterfaceType        = init->AdapterInterfaceType;
++    config->InterruptMode               = init->AdapterInterfaceType == PCIBus ? LevelSensitive : Latched;
++    config->MaximumTransferLength       = SP_UNINITIALIZED_VALUE;
++    config->NumberOfPhysicalBreaks      = SP_UNINITIALIZED_VALUE;
++    config->DmaChannel                  = SP_UNINITIALIZED_VALUE;
++    config->DmaPort                     = SP_UNINITIALIZED_VALUE;
++    config->DmaChannel2                 = SP_UNINITIALIZED_VALUE;
++    config->DmaPort2                    = SP_UNINITIALIZED_VALUE;
++    config->NumberOfAccessRanges        = init->NumberOfAccessRanges;
++    config->AccessRanges                = (void *)adapter->ranges;
++    memset( config->InitiatorBusId, 0xff, sizeof(config->InitiatorBusId) );
++    config->InitiatorBusId[0]           = get_device_parameter( adapter, L"InitiatorTargetId", 0xff );
++    config->MapBuffers                  = init->MapBuffers;
++    config->NeedPhysicalAddresses       = init->NeedPhysicalAddresses;
++    config->TaggedQueuing               = init->TaggedQueuing;
++    config->AutoRequestSense            = init->AutoRequestSense;
++    config->MultipleRequestPerLu        = init->MultipleRequestPerLu;
++    config->ReceiveEvent                = init->ReceiveEvent;
++    config->MaximumNumberOfTargets      = SCSI_MAXIMUM_TARGETS;
++    config->MaximumNumberOfLogicalUnits = SCSI_MAXIMUM_LOGICAL_UNITS;
++    config->DeviceExtensionSize         = init->DeviceExtensionSize;
++    config->SpecificLuExtensionSize     = init->SpecificLuExtensionSize;
++    config->SrbExtensionSize            = init->SrbExtensionSize;
++    if (sizeof(void *) > sizeof(int)) config->Dma64BitAddresses = SCSI_DMA64_SYSTEM_SUPPORTED;
++}
++
++ULONG call_find_adapter( struct adapter *adapter, BOOLEAN *again )
++{
++    const struct driver_data *data = adapter->driver;
++    PORT_CONFIGURATION_INFORMATION *config = &adapter->config;
++    char *arguments = get_driver_parameter( adapter );
++    ULONG ret;
++
++    init_config( adapter );
++    ret = ((PHW_FIND_ADAPTER)data->init.HwFindAdapter)( adapter->extension, data->context, NULL, arguments, config, again );
++    free( arguments );
++
++    config->NumberOfBuses               = min( config->NumberOfBuses, ARRAY_SIZE(config->InitiatorBusId) );
++    config->MaximumNumberOfTargets      = min( config->MaximumNumberOfTargets, SCSI_MAXIMUM_TARGETS_PER_BUS );
++    config->MaximumNumberOfLogicalUnits = min( config->MaximumNumberOfLogicalUnits,
++                                               get_device_parameter( adapter, L"MaximumLogicalUnit", 0xff ));
++    if (get_device_parameter( adapter, L"DisableTaggedQueuing", 0 )) config->TaggedQueuing = FALSE;
++    if (get_device_parameter( adapter, L"DisableMultipleRequests", 0 ))
++        config->TaggedQueuing = config->MultipleRequestPerLu = FALSE;
++
++    /* what these miniports don't know */
++    config->SrbType              = SRB_TYPE_SCSI_REQUEST_BLOCK;
++    config->SynchronizationModel = StorSynchronizeHalfDuplex;
++    config->MaxNumberOfIO        = 1000;
++    config->MaxIOsPerLun         = 254;
++    config->InitialLunQueueDepth = 254;
++    return ret;
++}
++
++/* A miniport without a device of the PnP manager looks for its adapters, as all did in Windows NT. */
++static ULONG detect_adapters( DRIVER_OBJECT *driver, struct driver_data *data )
++{
++    struct adapter *adapter;
++    DEVICE_OBJECT *pdo;
++    BOOLEAN again = TRUE;
++    ULONG i, count = 0;
++    NTSTATUS status;
++
++    for (i = 0; again && i < MAX_DETECTED_ADAPTERS; i++)
++    {
++        again = FALSE;
++        pdo = NULL;
++        if (create_adapter( driver, data, &adapter )) break;
++        if (!(status = find_adapter( adapter, &again )) && !(status = initialize_adapter( adapter )))
++            status = IoReportDetectedDevice( driver, data->init.AdapterInterfaceType, ~0u, ~0u, NULL, NULL, FALSE, &pdo );
++        TRACE( "adapter %lu: status %#lx, again %u\n", i, status, again );
++        if (status)
++        {
++            KeCancelTimer( &adapter->miniport_timer );
++            KeFlushQueuedDpcs();
++            delete_adapter( adapter );
++            continue;
++        }
++        attach_adapter( adapter, pdo );
++        ObDereferenceObject( pdo );
++        publish_adapter( adapter );
++        look_for_units( adapter );
++        count++;
++    }
++    return count;
++}
++
++static BOOL is_pnp_interface( const WCHAR *path, INTERFACE_TYPE type )
++{
++    WCHAR value[12];
++
++    swprintf( value, ARRAY_SIZE(value), L"%u", type );
++    return get_dword_parameter( path, L"\\PnpInterface", value, 0 ) != 0;
++}
++
++/***********************************************************************
++ *           ScsiPortInitialize   (SCSIPORT.SYS.@)
++ */
++ULONG WINAPI ScsiPortInitialize( void *arg1, void *arg2, HW_INITIALIZATION_DATA *init, void *context )
+ {
+-    TRACE("(%p, %s)\n", driver, debugstr_w(path->Buffer));
++    DRIVER_OBJECT *driver = arg1;
++    UNICODE_STRING *path = arg2;
++    struct driver_data *data;
++    NTSTATUS status;
++    ULONG size;
++
++    if (!driver || !path || !init) return STATUS_INVALID_PARAMETER;
++
++    size = init->HwInitializationDataSize;
++    TRACE( "driver %p, path %s, size %#lx, type %d, context %p\n", driver, debugstr_w(path->Buffer), size,
++           init->AdapterInterfaceType, context );
++    if (size < offsetof( HW_INITIALIZATION_DATA, HwAdapterControl )) return STATUS_REVISION_MISMATCH;
++    if (!init->HwInitialize || !init->HwStartIo || !init->HwFindAdapter || !init->HwResetBus) return STATUS_INVALID_PARAMETER;
++
++    if ((status = add_miniport( driver, path, init, min( size, SCSI_INIT_SIZE ), &data ))) return status;
++    data->context = context;
++    if ((data->pnp = is_pnp_interface( data->path, init->AdapterInterfaceType ))) return STATUS_SUCCESS;
++    return detect_adapters( driver, data ) ? STATUS_SUCCESS : STATUS_DEVICE_DOES_NOT_EXIST;
++}
+ 
++/***********************************************************************
++ * notifications
++ */
++
++static void WINAPI call_dpc( KDPC *dpc, void *context, void *arg1, void *arg2 )
++{
++    struct adapter *adapter = context;
++    BOOL locked = adapter->call_locked;
++
++    if (adapter->stopped) return;
++    if (locked) lock_adapter( adapter );
++    adapter->call_func( adapter->extension );
++    if (locked) unlock_adapter( adapter );
++}
++
++/***********************************************************************
++ *           ScsiPortNotification   (SCSIPORT.SYS.@)
++ */
++void WINAPIV ScsiPortNotification( SCSI_NOTIFICATION_TYPE type, void *extension, ... )
++{
++    struct adapter *adapter = get_adapter( extension );
++    va_list args;
++
++    TRACE( "%#x, %p\n", type, extension );
++
++    va_start( args, extension );
++    switch (type)
++    {
++    case RequestComplete:
++        request_completed( adapter, va_arg( args, void * ));
++        break;
++
++    case NextRequest:
++        next_request_wanted( adapter, NULL );
++        break;
++
++    case NextLuRequest:
++    {
++        struct scsi_address address;
++
++        address.path   = va_arg( args, int );
++        address.target = va_arg( args, int );
++        address.lun    = va_arg( args, int );
++        next_request_wanted( adapter, &address );
++        break;
++    }
++
++    case CallDisableInterrupts:
++    case CallEnableInterrupts:
++        /* parts of its interrupt routine that take long, and what has to be done after them */
++        if (!adapter->call_func) KeInitializeDpc( &adapter->call_dpc, call_dpc, adapter );
++        adapter->call_func   = va_arg( args, void * );
++        adapter->call_locked = type == CallDisableInterrupts;
++        KeInsertQueueDpc( &adapter->call_dpc, NULL, NULL );
++        break;
++
++    case RequestTimerCall:
++    {
++        PHW_TIMER func = va_arg( args, PHW_TIMER );
++        ULONG microseconds = va_arg( args, ULONG );
++
++        request_miniport_timer( adapter, func, microseconds );
++        break;
++    }
++
++    case BusChangeDetected:
++        look_for_units( adapter );
++        break;
++
++    case ResetDetected:  /* there's no bus that needs some time then */
++    case WMIEvent:
++    case WMIReregister:
++        break;
++
++    default:
++        FIXME( "type %#x is not supported\n", type );
++        break;
++    }
++    va_end( args );
++}
++
++/***********************************************************************
++ *           ScsiPortCompleteRequest   (SCSIPORT.SYS.@)
++ */
++void WINAPI ScsiPortCompleteRequest( void *extension, UCHAR path, UCHAR target, UCHAR lun, UCHAR status )
++{
++    TRACE( "%p, %u:%u:%u, status %#x\n", extension, path, target, lun, status );
++    complete_all( get_adapter( extension ), path, target, lun, status );
++}
++
++/***********************************************************************
++ *           ScsiPortGetLogicalUnit   (SCSIPORT.SYS.@)
++ */
++void * WINAPI ScsiPortGetLogicalUnit( void *extension, UCHAR path, UCHAR target, UCHAR lun )
++{
++    struct adapter *adapter = get_adapter( extension );
++    struct unit *unit;
++    void *ret = NULL;
++
++    EnterCriticalSection( &adapter->cs );
++    if ((unit = find_unit( adapter, path, target, lun ))) ret = unit->extension;
++    LeaveCriticalSection( &adapter->cs );
++    TRACE( "%p, %u:%u:%u: %p\n", extension, path, target, lun, ret );
++    return ret;
++}
++
++/***********************************************************************
++ *           ScsiPortGetSrb   (SCSIPORT.SYS.@)
++ */
++SCSI_REQUEST_BLOCK * WINAPI ScsiPortGetSrb( void *extension, UCHAR path, UCHAR target, UCHAR lun, LONG tag )
++{
++    TRACE( "%p, %u:%u:%u, tag %ld\n", extension, path, target, lun, tag );
++    return find_srb( get_adapter( extension ), path, target, lun, tag );
++}
++
++/***********************************************************************
++ * memory
++ */
++
++/***********************************************************************
++ *           ScsiPortGetUncachedExtension   (SCSIPORT.SYS.@)
++ */
++void * WINAPI ScsiPortGetUncachedExtension( void *extension, PORT_CONFIGURATION_INFORMATION *config, ULONG size )
++{
++    struct adapter *adapter = get_adapter( extension );
++    PHYSICAL_ADDRESS highest = {.QuadPart = ~0ull >> 1};
++
++    TRACE( "%p, %p, %#lx\n", extension, config, size );
++
++    if (adapter->uncached) return size <= adapter->uncached_size ? adapter->uncached : NULL;
++    if (!(adapter->uncached = MmAllocateContiguousMemory( size, highest ))) return NULL;
++    adapter->uncached_size = size;
++    memset( adapter->uncached, 0, size );
++    return adapter->uncached;
++}
++
++static BOOL get_rest( const void *address, const void *start, ULONG size, ULONG *length )
++{
++    SIZE_T offset = (const char *)address - (const char *)start;
++
++    if (!start || offset >= size) return FALSE;
++    *length = size - offset;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           ScsiPortGetPhysicalAddress   (SCSIPORT.SYS.@)
++ *
++ * Memory is in one piece, as physical addresses are the virtual ones here.
++ */
++SCSI_PHYSICAL_ADDRESS WINAPI ScsiPortGetPhysicalAddress( void *extension, SCSI_REQUEST_BLOCK *srb, void *address, ULONG *length )
++{
++    struct adapter *adapter = get_adapter( extension );
++    struct request *request;
++
++    TRACE( "%p, %p, %p\n", extension, srb, address );
++
++    if (!get_rest( address, adapter->uncached, adapter->uncached_size, length ) &&
++        !(srb && (request = request_from_srb( adapter, srb )) &&
++          (get_rest( address, request->data, request->length, length ) ||
++           get_rest( address, request->sense, request->sense_len, length ) ||
++           get_rest( address, request->extension, adapter->config.SrbExtensionSize, length ))))
++        *length = PAGE_SIZE - BYTE_OFFSET( address );
++    return MmGetPhysicalAddress( address );
++}
++
++/***********************************************************************
++ *           ScsiPortGetVirtualAddress   (SCSIPORT.SYS.@)
++ */
++void * WINAPI ScsiPortGetVirtualAddress( void *extension, SCSI_PHYSICAL_ADDRESS address )
++{
++    return MmGetVirtualForPhysical( address );
++}
++
++/***********************************************************************
++ *           ScsiPortConvertPhysicalAddressToUlong   (SCSIPORT.SYS.@)
++ */
++ULONG WINAPI ScsiPortConvertPhysicalAddressToUlong( SCSI_PHYSICAL_ADDRESS address )
++{
++    return address.LowPart;
++}
++
++/***********************************************************************
++ *           ScsiPortConvertUlongToPhysicalAddress   (SCSIPORT.SYS.@)
++ */
++SCSI_PHYSICAL_ADDRESS WINAPI ScsiPortConvertUlongToPhysicalAddress( ULONG_PTR address )
++{
++    SCSI_PHYSICAL_ADDRESS ret;
++
++    ret.QuadPart = address;
++    return ret;
++}
++
++/***********************************************************************
++ *           ScsiPortMoveMemory   (SCSIPORT.SYS.@)
++ */
++void WINAPI ScsiPortMoveMemory( void *dst, void *src, ULONG length )
++{
++    memmove( dst, src, length );
++}
++
++/***********************************************************************
++ * hardware: there is none, as with storport.sys
++ */
++
++/***********************************************************************
++ *           ScsiPortGetDeviceBase   (SCSIPORT.SYS.@)
++ */
++void * WINAPI ScsiPortGetDeviceBase( void *extension, INTERFACE_TYPE type, ULONG bus, SCSI_PHYSICAL_ADDRESS address,
++                                     ULONG size, BOOLEAN io_space )
++{
++    WARN( "%p, address %s, size %#lx: there's no hardware\n", extension, wine_dbgstr_longlong(address.QuadPart), size );
++    return NULL;
++}
++
++/***********************************************************************
++ *           ScsiPortFreeDeviceBase   (SCSIPORT.SYS.@)
++ */
++void WINAPI ScsiPortFreeDeviceBase( void *extension, void *address )
++{
++    TRACE( "%p, %p\n", extension, address );
++}
++
++/***********************************************************************
++ *           ScsiPortValidateRange   (SCSIPORT.SYS.@)
++ */
++BOOLEAN WINAPI ScsiPortValidateRange( void *extension, INTERFACE_TYPE type, ULONG bus, SCSI_PHYSICAL_ADDRESS address,
++                                      ULONG size, BOOLEAN io_space )
++{
++    return TRUE;
++}
++
++/***********************************************************************
++ *           ScsiPortGetBusData   (SCSIPORT.SYS.@)
++ */
++ULONG WINAPI ScsiPortGetBusData( void *extension, ULONG type, ULONG bus, ULONG slot, void *buffer, ULONG length )
++{
++    WARN( "%p, type %lu, length %#lx: there's no hardware\n", extension, type, length );
++    return 0;
++}
++
++/***********************************************************************
++ *           ScsiPortSetBusDataByOffset   (SCSIPORT.SYS.@)
++ */
++ULONG WINAPI ScsiPortSetBusDataByOffset( void *extension, ULONG type, ULONG bus, ULONG slot, void *buffer,
++                                         ULONG offset, ULONG length )
++{
++    WARN( "%p, type %lu, length %#lx: there's no hardware\n", extension, type, length );
++    return 0;
++}
++
++/***********************************************************************
++ *           ScsiPortIoMapTransfer   (SCSIPORT.SYS.@)
++ */
++void WINAPI ScsiPortIoMapTransfer( void *extension, SCSI_REQUEST_BLOCK *srb, void *address, ULONG length )
++{
++    WARN( "%p, %p, %p, %#lx: there's no hardware\n", extension, srb, address, length );
++}
++
++/***********************************************************************
++ *           ScsiPortFlushDma   (SCSIPORT.SYS.@)
++ */
++void WINAPI ScsiPortFlushDma( void *extension )
++{
++    TRACE( "%p\n", extension );
++}
++
++/* Drivers have their ports from ScsiPortGetDeviceBase(), so these aren't called with any that exist.  Registers
++ * can also be memory of theirs. */
++#define DEFINE_ACCESS( name, type ) \
++type WINAPI ScsiPortReadPort##name( type *port ) \
++{ \
++    WARN( "%p\n", port ); \
++    return ~0; \
++} \
++void WINAPI ScsiPortReadPortBuffer##name( type *port, type *buffer, ULONG count ) \
++{ \
++    WARN( "%p, %lu\n", port, count ); \
++    memset( buffer, 0xff, count * sizeof(type) ); \
++} \
++void WINAPI ScsiPortWritePort##name( type *port, type value ) \
++{ \
++    WARN( "%p, %#lx\n", port, (ULONG)value ); \
++} \
++void WINAPI ScsiPortWritePortBuffer##name( type *port, type *buffer, ULONG count ) \
++{ \
++    WARN( "%p, %lu\n", port, count ); \
++} \
++type WINAPI ScsiPortReadRegister##name( type *reg ) \
++{ \
++    type ret = *(volatile type *)reg; \
++    MemoryBarrier(); \
++    return ret; \
++} \
++void WINAPI ScsiPortReadRegisterBuffer##name( type *reg, type *buffer, ULONG count ) \
++{ \
++    while (count--) *buffer++ = *(volatile type *)reg++; \
++    MemoryBarrier(); \
++} \
++void WINAPI ScsiPortWriteRegister##name( type *reg, type value ) \
++{ \
++    *(volatile type *)reg = value; \
++    MemoryBarrier(); \
++} \
++void WINAPI ScsiPortWriteRegisterBuffer##name( type *reg, type *buffer, ULONG count ) \
++{ \
++    while (count--) *(volatile type *)reg++ = *buffer++; \
++    MemoryBarrier(); \
++}
++
++DEFINE_ACCESS( Uchar, UCHAR )
++DEFINE_ACCESS( Ushort, USHORT )
++DEFINE_ACCESS( Ulong, ULONG )
++
++/***********************************************************************
++ * the rest
++ */
++
++/***********************************************************************
++ *           ScsiPortLogError   (SCSIPORT.SYS.@)
++ */
++void WINAPI ScsiPortLogError( void *extension, SCSI_REQUEST_BLOCK *srb, UCHAR path, UCHAR target, UCHAR lun,
++                              ULONG code, ULONG id )
++{
++    WARN( "%p, srb %p, %u:%u:%u: error %#lx, id %#lx\n", extension, srb, path, target, lun, code, id );
++}
++
++/***********************************************************************
++ *           ScsiDebugPrint   (SCSIPORT.SYS.@)
++ */
++void WINAPIV ScsiDebugPrint( ULONG level, const char *format, ... )
++{
++    char buffer[1024];
++    va_list args;
++
++    if (!TRACE_ON( scsiport )) return;
++    va_start( args, format );
++    vsnprintf( buffer, sizeof(buffer), format, args );
++    va_end( args );
++    TRACE( "%lu: %s\n", level, debugstr_a(buffer) );
++}
++
++/***********************************************************************
++ *           ScsiPortQuerySystemTime   (SCSIPORT.SYS.@)
++ */
++void WINAPI ScsiPortQuerySystemTime( LARGE_INTEGER *time )
++{
++    KeQuerySystemTime( time );
++}
++
++/***********************************************************************
++ *           ScsiPortStallExecution   (SCSIPORT.SYS.@)
++ */
++void WINAPI ScsiPortStallExecution( ULONG microseconds )
++{
++    KeStallExecutionProcessor( microseconds );
++}
++
++/***********************************************************************
++ *           DllInitialize   (SCSIPORT.SYS.@)
++ */
++NTSTATUS WINAPI DllInitialize( UNICODE_STRING *path )
++{
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           DllUnload   (SCSIPORT.SYS.@)
++ */
++NTSTATUS WINAPI DllUnload(void)
++{
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           DriverEntry
++ */
++NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
++{
++    TRACE( "driver %p, path %s\n", driver, debugstr_w(path->Buffer) );
+     return STATUS_SUCCESS;
+ }
+diff --git a/dlls/scsiport.sys/scsiport.sys.spec b/dlls/scsiport.sys/scsiport.sys.spec
+index 55a373e7..b1244a1d 100644
+--- a/dlls/scsiport.sys/scsiport.sys.spec
++++ b/dlls/scsiport.sys/scsiport.sys.spec
+@@ -1,48 +1,48 @@
+-@ stub DllInitialize
+-@ stub PortNotification
+-@ stub ScsiDebugPrint
+-@ stub ScsiPortCompleteRequest
+-@ stub ScsiPortConvertPhysicalAddressToUlong
+-@ stub ScsiPortConvertUlongToPhysicalAddress
+-@ stub ScsiPortFlushDma
+-@ stub ScsiPortFreeDeviceBase
+-@ stub ScsiPortGetBusData
+-@ stub ScsiPortGetDeviceBase
+-@ stub ScsiPortGetLogicalUnit
+-@ stub ScsiPortGetPhysicalAddress
+-@ stub ScsiPortGetSrb
+-@ stub ScsiPortGetUncachedExtension
+-@ stub ScsiPortGetVirtualAddress
+-@ stub ScsiPortInitialize
+-@ stub ScsiPortIoMapTransfer
+-@ stub ScsiPortLogError
+-@ stub ScsiPortMoveMemory
+-@ stub ScsiPortNotification
+-@ stub ScsiPortQuerySystemTime
+-@ stub ScsiPortReadPortBufferUchar
+-@ stub ScsiPortReadPortBufferUlong
+-@ stub ScsiPortReadPortBufferUshort
+-@ stub ScsiPortReadPortUchar
+-@ stub ScsiPortReadPortUlong
+-@ stub ScsiPortReadPortUshort
+-@ stub ScsiPortReadRegisterBufferUchar
+-@ stub ScsiPortReadRegisterBufferUlong
+-@ stub ScsiPortReadRegisterBufferUshort
+-@ stub ScsiPortReadRegisterUchar
+-@ stub ScsiPortReadRegisterUlong
+-@ stub ScsiPortReadRegisterUshort
+-@ stub ScsiPortSetBusDataByOffset
+-@ stub ScsiPortStallExecution
+-@ stub ScsiPortValidateRange
+-@ stub ScsiPortWritePortBufferUchar
+-@ stub ScsiPortWritePortBufferUlong
+-@ stub ScsiPortWritePortBufferUshort
+-@ stub ScsiPortWritePortUchar
+-@ stub ScsiPortWritePortUlong
+-@ stub ScsiPortWritePortUshort
+-@ stub ScsiPortWriteRegisterBufferUchar
+-@ stub ScsiPortWriteRegisterBufferUlong
+-@ stub ScsiPortWriteRegisterBufferUshort
+-@ stub ScsiPortWriteRegisterUchar
+-@ stub ScsiPortWriteRegisterUlong
+-@ stub ScsiPortWriteRegisterUshort
++@ stdcall -private DllInitialize(ptr)
++@ stdcall -private DllUnload()
++@ varargs ScsiDebugPrint(long str)
++@ stdcall ScsiPortCompleteRequest(ptr long long long long)
++@ stdcall ScsiPortConvertPhysicalAddressToUlong(int64)
++@ stdcall -ret64 ScsiPortConvertUlongToPhysicalAddress(long)
++@ stdcall ScsiPortFlushDma(ptr)
++@ stdcall ScsiPortFreeDeviceBase(ptr ptr)
++@ stdcall ScsiPortGetBusData(ptr long long long ptr long)
++@ stdcall ScsiPortGetDeviceBase(ptr long long int64 long long)
++@ stdcall ScsiPortGetLogicalUnit(ptr long long long)
++@ stdcall -ret64 ScsiPortGetPhysicalAddress(ptr ptr ptr ptr)
++@ stdcall ScsiPortGetSrb(ptr long long long long)
++@ stdcall ScsiPortGetUncachedExtension(ptr ptr long)
++@ stdcall ScsiPortGetVirtualAddress(ptr int64)
++@ stdcall ScsiPortInitialize(ptr ptr ptr ptr)
++@ stdcall ScsiPortIoMapTransfer(ptr ptr ptr long)
++@ stdcall ScsiPortLogError(ptr ptr long long long long long)
++@ stdcall ScsiPortMoveMemory(ptr ptr long)
++@ varargs ScsiPortNotification(long ptr)
++@ stdcall ScsiPortQuerySystemTime(ptr)
++@ stdcall ScsiPortReadPortBufferUchar(ptr ptr long)
++@ stdcall ScsiPortReadPortBufferUlong(ptr ptr long)
++@ stdcall ScsiPortReadPortBufferUshort(ptr ptr long)
++@ stdcall ScsiPortReadPortUchar(ptr)
++@ stdcall ScsiPortReadPortUlong(ptr)
++@ stdcall ScsiPortReadPortUshort(ptr)
++@ stdcall ScsiPortReadRegisterBufferUchar(ptr ptr long)
++@ stdcall ScsiPortReadRegisterBufferUlong(ptr ptr long)
++@ stdcall ScsiPortReadRegisterBufferUshort(ptr ptr long)
++@ stdcall ScsiPortReadRegisterUchar(ptr)
++@ stdcall ScsiPortReadRegisterUlong(ptr)
++@ stdcall ScsiPortReadRegisterUshort(ptr)
++@ stdcall ScsiPortSetBusDataByOffset(ptr long long long ptr long long)
++@ stdcall ScsiPortStallExecution(long)
++@ stdcall ScsiPortValidateRange(ptr long long int64 long long)
++@ stdcall ScsiPortWritePortBufferUchar(ptr ptr long)
++@ stdcall ScsiPortWritePortBufferUlong(ptr ptr long)
++@ stdcall ScsiPortWritePortBufferUshort(ptr ptr long)
++@ stdcall ScsiPortWritePortUchar(ptr long)
++@ stdcall ScsiPortWritePortUlong(ptr long)
++@ stdcall ScsiPortWritePortUshort(ptr long)
++@ stdcall ScsiPortWriteRegisterBufferUchar(ptr ptr long)
++@ stdcall ScsiPortWriteRegisterBufferUlong(ptr ptr long)
++@ stdcall ScsiPortWriteRegisterBufferUshort(ptr ptr long)
++@ stdcall ScsiPortWriteRegisterUchar(ptr long)
++@ stdcall ScsiPortWriteRegisterUlong(ptr long)
++@ stdcall ScsiPortWriteRegisterUshort(ptr long)
+diff --git a/dlls/storport.sys/Makefile.in b/dlls/storport.sys/Makefile.in
+index ba05be39..a468f485 100644
+--- a/dlls/storport.sys/Makefile.in
++++ b/dlls/storport.sys/Makefile.in
+@@ -8,5 +8,6 @@ SOURCES = \
+ 	extfunc.c \
+ 	main.c \
+ 	queue.c \
++	storport.c \
+ 	storport.sys.spec \
+ 	unit.c
+diff --git a/dlls/storport.sys/extfunc.c b/dlls/storport.sys/extfunc.c
+index fd8aa7b7..ede147ef 100644
+--- a/dlls/storport.sys/extfunc.c
++++ b/dlls/storport.sys/extfunc.c
+@@ -44,22 +44,6 @@ struct worker
+     LONG            queued;
+ };
+ 
+-/* The lock of a DPC is the one that StorPortAcquireSpinLock( DpcLock ) takes. */
+-
+-static void lock_adapter( struct adapter *adapter )
+-{
+-    if (adapter->driver->is_virtual) return;
+-    EnterCriticalSection( &adapter->start_lock );
+-    if (adapter->config.SynchronizationModel == StorSynchronizeHalfDuplex) EnterCriticalSection( &adapter->interrupt_lock );
+-}
+-
+-static void unlock_adapter( struct adapter *adapter )
+-{
+-    if (adapter->driver->is_virtual) return;
+-    if (adapter->config.SynchronizationModel == StorSynchronizeHalfDuplex) LeaveCriticalSection( &adapter->interrupt_lock );
+-    LeaveCriticalSection( &adapter->start_lock );
+-}
+-
+ static void WINAPI timer_dpc( KDPC *dpc, void *context, void *arg1, void *arg2 )
+ {
+     struct timer *timer = context;
+@@ -67,17 +51,6 @@ static void WINAPI timer_dpc( KDPC *dpc, void *context, void *arg1, void *arg2 )
+     if (!timer->adapter->stopped && timer->func) timer->func( timer->adapter->extension, timer->context );
+ }
+ 
+-static void WINAPI miniport_timer_dpc( KDPC *dpc, void *context, void *arg1, void *arg2 )
+-{
+-    struct adapter *adapter = context;
+-    PHW_TIMER func = adapter->miniport_timer_func;
+-
+-    if (adapter->stopped || !func) return;
+-    lock_adapter( adapter );
+-    func( adapter->extension );
+-    unlock_adapter( adapter );
+-}
+-
+ static LARGE_INTEGER relative_time( ULONGLONG microseconds )
+ {
+     LARGE_INTEGER time;
+@@ -86,18 +59,6 @@ static LARGE_INTEGER relative_time( ULONGLONG microseconds )
+     return time;
+ }
+ 
+-static void request_miniport_timer( struct adapter *adapter, PHW_TIMER func, ULONG microseconds )
+-{
+-    if (!microseconds)
+-    {
+-        KeCancelTimer( &adapter->miniport_timer );
+-        return;
+-    }
+-    if (!adapter->miniport_timer_func) KeInitializeDpc( &adapter->miniport_timer_dpc, miniport_timer_dpc, adapter );
+-    adapter->miniport_timer_func = func;
+-    KeSetTimer( &adapter->miniport_timer, relative_time( microseconds ), &adapter->miniport_timer_dpc );
+-}
+-
+ static ULONG initialize_timer( struct adapter *adapter, void **handle )
+ {
+     struct timer *timer;
+diff --git a/dlls/storport.sys/main.c b/dlls/storport.sys/main.c
+index f1d212e2..ee0d2b82 100644
+--- a/dlls/storport.sys/main.c
++++ b/dlls/storport.sys/main.c
+@@ -18,11 +18,6 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-/* A miniport tells us its functions, and we do the rest: we are the driver of its adapter, find the units
+- * that it has, and hand it one request after the other.  There's no hardware for a driver here, so this is
+- * for the virtual ones, which get their data from somewhere else.  Physical ones come as far as they
+- * get without resources. */
+-
+ #include "initguid.h"
+ #include "storport_private.h"
+ #include "cfgmgr32.h"
+@@ -31,8 +26,6 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(storport);
+ 
+-#define STORPORT_TAG 0x20726f53  /* 'Sor ' */
+-
+ NTSTATUS complete_irp( IRP *irp, NTSTATUS status, ULONG_PTR info )
+ {
+     irp->IoStatus.Status = status;
+@@ -71,6 +64,7 @@ void release_adapter( struct adapter *adapter )
+     DeleteCriticalSection( &adapter->start_lock );
+     DeleteCriticalSection( &adapter->interrupt_lock );
+     if (adapter->extension) free( (struct extension_header *)adapter->extension - 1 );
++    if (adapter->uncached) MmFreeContiguousMemory( adapter->uncached );
+     free( adapter->ranges );
+     free( adapter );
+ }
+@@ -79,28 +73,20 @@ void release_adapter( struct adapter *adapter )
+  * registry
+  */
+ 
+-static HANDLE open_parameters( struct adapter *adapter, const WCHAR *subkey, ACCESS_MASK access )
+-{
+-    OBJECT_ATTRIBUTES attr;
+-    UNICODE_STRING name;
+-    WCHAR path[512];
+-    HANDLE key;
+-
+-    if (swprintf( path, ARRAY_SIZE(path), L"%s\\Parameters%s", adapter->driver->path, subkey ) < 0) return NULL;
+-    RtlInitUnicodeString( &name, path );
+-    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL );
+-    return ZwOpenKey( &key, access, &attr ) ? NULL : key;
+-}
+-
+-static ULONG get_dword_parameter( struct adapter *adapter, const WCHAR *subkey, const WCHAR *value, ULONG def )
++ULONG get_dword_parameter( const WCHAR *path, const WCHAR *subkey, const WCHAR *value, ULONG def )
+ {
+     char buffer[offsetof( KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(ULONG)] )];
+     KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
++    OBJECT_ATTRIBUTES attr;
+     UNICODE_STRING name;
++    WCHAR key_path[512];
+     ULONG ret = def, size;
+     HANDLE key;
+ 
+-    if (!(key = open_parameters( adapter, subkey, KEY_READ ))) return def;
++    if (swprintf( key_path, ARRAY_SIZE(key_path), L"%s\\Parameters%s", path, subkey ) < 0) return def;
++    RtlInitUnicodeString( &name, key_path );
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL );
++    if (ZwOpenKey( &key, KEY_READ, &attr )) return def;
+     RtlInitUnicodeString( &name, value );
+     if (!ZwQueryValueKey( key, &name, KeyValuePartialInformation, info, sizeof(buffer), &size ) &&
+         info->Type == REG_DWORD && info->DataLength == sizeof(ULONG))
+@@ -109,6 +95,51 @@ static ULONG get_dword_parameter( struct adapter *adapter, const WCHAR *subkey,
+     return ret;
+ }
+ 
++/***********************************************************************
++ * what the miniport needs from us while it runs
++ */
++
++/* Miniports of scsiport.sys do everything with one lock, those of storport.sys can have several. */
++void lock_adapter( struct adapter *adapter )
++{
++    if (adapter->driver->is_virtual) return;
++    EnterCriticalSection( &adapter->start_lock );
++    if (adapter->config.SynchronizationModel == StorSynchronizeHalfDuplex) EnterCriticalSection( &adapter->interrupt_lock );
++}
++
++void unlock_adapter( struct adapter *adapter )
++{
++    if (adapter->driver->is_virtual) return;
++    if (adapter->config.SynchronizationModel == StorSynchronizeHalfDuplex) LeaveCriticalSection( &adapter->interrupt_lock );
++    LeaveCriticalSection( &adapter->start_lock );
++}
++
++static void WINAPI miniport_timer_dpc( KDPC *dpc, void *context, void *arg1, void *arg2 )
++{
++    struct adapter *adapter = context;
++    PHW_TIMER func = adapter->miniport_timer_func;
++
++    if (adapter->stopped || !func) return;
++    lock_adapter( adapter );
++    func( adapter->extension );
++    unlock_adapter( adapter );
++}
++
++void request_miniport_timer( struct adapter *adapter, PHW_TIMER func, ULONG microseconds )
++{
++    LARGE_INTEGER time;
++
++    if (!microseconds)
++    {
++        KeCancelTimer( &adapter->miniport_timer );
++        return;
++    }
++    if (!adapter->miniport_timer_func) KeInitializeDpc( &adapter->miniport_timer_dpc, miniport_timer_dpc, adapter );
++    adapter->miniport_timer_func = func;
++    time.QuadPart = microseconds * -10ll;
++    KeSetTimer( &adapter->miniport_timer, time, &adapter->miniport_timer_dpc );
++}
++
+ /***********************************************************************
+  * the adapter
+  */
+@@ -125,18 +156,43 @@ static ULONG get_id_hash( DEVICE_OBJECT *pdo )
+     return hash & 0xfffffff;
+ }
+ 
+-static NTSTATUS WINAPI add_device( DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo )
++static BOOL set_port_link( ULONG port, BOOL create )
++{
++    UNICODE_STRING link, target;
++    WCHAR link_buffer[32], target_buffer[40];
++
++    swprintf( link_buffer, ARRAY_SIZE(link_buffer), L"\\??\\Scsi%u:", port );
++    swprintf( target_buffer, ARRAY_SIZE(target_buffer), port_device_name, port );
++    RtlInitUnicodeString( &link, link_buffer );
++    RtlInitUnicodeString( &target, target_buffer );
++    return !(create ? IoCreateSymbolicLink( &link, &target ) : IoDeleteSymbolicLink( &link ));
++}
++
++/* The numbers are the same for the adapters of storport.sys and of scsiport.sys, so the link has to be a new one, too. */
++static NTSTATUS create_port_device( DRIVER_OBJECT *driver, DEVICE_OBJECT **device, ULONG *port )
+ {
+-    struct driver_data *data = IoGetDriverObjectExtension( driver, StorPortInitialize );
+-    struct extension_header *header;
+-    struct adapter *adapter;
+-    DEVICE_OBJECT *device;
+     UNICODE_STRING name;
+     WCHAR buffer[40];
+     NTSTATUS status;
+-    ULONG port;
+ 
+-    TRACE( "driver %p, device %p\n", driver, pdo );
++    for (*port = 0; *port < 256; ++*port)
++    {
++        swprintf( buffer, ARRAY_SIZE(buffer), port_device_name, *port );
++        RtlInitUnicodeString( &name, buffer );
++        status = IoCreateDevice( driver, sizeof(struct device), &name, FILE_DEVICE_CONTROLLER,
++                                 FILE_DEVICE_SECURE_OPEN, FALSE, device );
++        if (status == STATUS_OBJECT_NAME_COLLISION || status == STATUS_OBJECT_NAME_EXISTS) continue;
++        if (status || set_port_link( *port, TRUE )) return status;
++        IoDeleteDevice( *device );
++    }
++    return STATUS_OBJECT_NAME_COLLISION;
++}
++
++NTSTATUS create_adapter( DRIVER_OBJECT *driver, struct driver_data *data, struct adapter **ret )
++{
++    struct extension_header *header;
++    struct adapter *adapter;
++    NTSTATUS status;
+ 
+     if (!(adapter = calloc( 1, sizeof(*adapter) ))) return STATUS_NO_MEMORY;
+     if (!(header = calloc( 1, sizeof(*header) + data->init.DeviceExtensionSize )))
+@@ -144,15 +200,7 @@ static NTSTATUS WINAPI add_device( DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo )
+         free( adapter );
+         return STATUS_NO_MEMORY;
+     }
+-    for (port = 0;; port++)
+-    {
+-        swprintf( buffer, ARRAY_SIZE(buffer), L"\\Device\\RaidPort%u", port );
+-        RtlInitUnicodeString( &name, buffer );
+-        status = IoCreateDevice( driver, sizeof(struct device), &name, FILE_DEVICE_CONTROLLER,
+-                                 FILE_DEVICE_SECURE_OPEN, FALSE, &device );
+-        if (status != STATUS_OBJECT_NAME_COLLISION && status != STATUS_OBJECT_NAME_EXISTS) break;
+-    }
+-    if (status)
++    if ((status = create_port_device( driver, &adapter->device, &adapter->port )))
+     {
+         ERR( "failed to create a device, status %#lx\n", status );
+         free( header );
+@@ -163,10 +211,7 @@ static NTSTATUS WINAPI add_device( DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo )
+     adapter->refs      = 1;
+     adapter->extension = header + 1;
+     adapter->driver    = data;
+-    adapter->device    = device;
+-    adapter->pdo       = pdo;
+-    adapter->port      = port;
+-    adapter->id_hash   = get_id_hash( pdo );
++    adapter->ready     = TRUE;
+     list_init( &adapter->units );
+     list_init( &adapter->queues );
+     list_init( &adapter->running );
+@@ -182,25 +227,59 @@ static NTSTATUS WINAPI add_device( DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo )
+     KeInitializeDpc( &adapter->tick_dpc, process_tick, adapter );
+     KeInitializeTimer( &adapter->tick_timer );
+     KeInitializeTimer( &adapter->miniport_timer );
+-
+-    ((struct device *)device->DeviceExtension)->adapter = adapter;
+-    adapter->next = IoAttachDeviceToDeviceStack( device, pdo );
+-    device->Flags |= DO_DIRECT_IO;
+-    device->Flags &= ~DO_DEVICE_INITIALIZING;
++    ((struct device *)adapter->device->DeviceExtension)->adapter = adapter;
++    *ret = adapter;
+     return STATUS_SUCCESS;
+ }
+ 
+-static void set_port_link( struct adapter *adapter, BOOL create )
++/* the miniport doesn't run any more */
++void delete_adapter( struct adapter *adapter )
+ {
+-    UNICODE_STRING link, target;
+-    WCHAR link_buffer[32], target_buffer[40];
++    set_port_link( adapter->port, FALSE );
++    if (adapter->next) IoDetachDevice( adapter->next );
++    IoDeleteDevice( adapter->device );
++    release_adapter( adapter );
++}
+ 
+-    swprintf( link_buffer, ARRAY_SIZE(link_buffer), L"\\??\\Scsi%u:", adapter->port );
+-    swprintf( target_buffer, ARRAY_SIZE(target_buffer), L"\\Device\\RaidPort%u", adapter->port );
+-    RtlInitUnicodeString( &link, link_buffer );
+-    RtlInitUnicodeString( &target, target_buffer );
+-    if (create) IoCreateSymbolicLink( &link, &target );
+-    else IoDeleteSymbolicLink( &link );
++void attach_adapter( struct adapter *adapter, DEVICE_OBJECT *pdo )
++{
++    adapter->pdo     = pdo;
++    adapter->id_hash = get_id_hash( pdo );
++    adapter->next    = IoAttachDeviceToDeviceStack( adapter->device, pdo );
++    adapter->device->Flags |= DO_DIRECT_IO;
++    adapter->device->Flags &= ~DO_DEVICE_INITIALIZING;
++}
++
++static NTSTATUS WINAPI add_device( DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo );
++
++/* what the miniport has told for this kind of bus */
++static struct driver_data *find_miniport( DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo )
++{
++    struct driver_data **list = IoGetDriverObjectExtension( driver, add_device ), *data, *ret = NULL;
++    INTERFACE_TYPE type;
++    ULONG size;
++
++    if (IoGetDeviceProperty( pdo, DevicePropertyLegacyBusType, sizeof(type), &type, &size )) type = Internal;
++    for (data = *list; data; data = data->next)
++    {
++        if (!data->pnp) continue;
++        if (data->init.AdapterInterfaceType == type) return data;
++        if (!ret) ret = data;
++    }
++    return ret;
++}
++
++static NTSTATUS WINAPI add_device( DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo )
++{
++    struct driver_data *data = find_miniport( driver, pdo );
++    struct adapter *adapter;
++    NTSTATUS status;
++
++    TRACE( "driver %p, device %p\n", driver, pdo );
++
++    if (!data) return STATUS_NO_SUCH_DEVICE;  /* it has found its adapters itself */
++    if (!(status = create_adapter( driver, data, &adapter ))) attach_adapter( adapter, pdo );
++    return status;
+ }
+ 
+ static ULONG get_control_types( struct adapter *adapter, BOOL unit )
+@@ -233,82 +312,35 @@ static ULONG get_control_types( struct adapter *adapter, BOOL unit )
+ 
+ BOOL adapter_control( struct adapter *adapter, SCSI_ADAPTER_CONTROL_TYPE type, void *param )
+ {
+-    if (!(adapter->controls & (1u << type))) return FALSE;
+-    return adapter->driver->init.HwAdapterControl( adapter->extension, type, param ) == ScsiAdapterControlSuccess;
+-}
+-
+-static void init_config( struct adapter *adapter )
+-{
+-    const HW_INITIALIZATION_DATA *init = &adapter->driver->init;
+-    PORT_CONFIGURATION_INFORMATION *config = &adapter->config;
++    SCSI_ADAPTER_CONTROL_STATUS status;
++    KIRQL irql = 0;
+ 
+-    memset( config, 0, sizeof(*config) );
+-    config->Length                      = sizeof(*config);
+-    config->AdapterInterfaceType        = init->AdapterInterfaceType;
+-    config->InterruptMode               = LevelSensitive;
+-    config->InterruptMode2              = LevelSensitive;
+-    config->MaximumTransferLength       = SP_UNINITIALIZED_VALUE;
+-    config->NumberOfPhysicalBreaks      = 0x11;
+-    config->DmaChannel                  = SP_UNINITIALIZED_VALUE;
+-    config->DmaPort                     = SP_UNINITIALIZED_VALUE;
+-    config->DmaChannel2                 = SP_UNINITIALIZED_VALUE;
+-    config->DmaPort2                    = SP_UNINITIALIZED_VALUE;
+-    config->NumberOfAccessRanges        = init->NumberOfAccessRanges;
+-    config->AccessRanges                = (void *)adapter->ranges;
+-    memset( config->InitiatorBusId, 0xff, sizeof(config->InitiatorBusId) );
+-    config->ScatterGather               = TRUE;
+-    config->Master                      = TRUE;
+-    config->Dma32BitAddresses           = TRUE;
+-    config->Dma64BitAddresses           = SCSI_DMA64_SYSTEM_SUPPORTED;
+-    config->MapBuffers                  = init->MapBuffers;
+-    config->NeedPhysicalAddresses       = init->NeedPhysicalAddresses;
+-    config->TaggedQueuing               = init->TaggedQueuing;
+-    config->AutoRequestSense            = init->AutoRequestSense;
+-    config->MultipleRequestPerLu        = init->MultipleRequestPerLu;
+-    config->ReceiveEvent                = init->ReceiveEvent;
+-    config->MaximumNumberOfTargets      = SCSI_MAXIMUM_TARGETS_PER_BUS;
+-    config->MaximumNumberOfLogicalUnits = SCSI_MAXIMUM_LOGICAL_UNITS;
+-    config->WmiDataProvider             = TRUE;
+-    config->DeviceExtensionSize         = init->DeviceExtensionSize;
+-    config->SpecificLuExtensionSize     = init->SpecificLuExtensionSize;
+-    config->SrbExtensionSize            = init->SrbExtensionSize;
+-    config->SynchronizationModel        = adapter->driver->is_virtual ? StorSynchronizeFullDuplex : StorSynchronizeHalfDuplex;
+-    config->VirtualDevice               = adapter->driver->is_virtual;
+-    config->MaxNumberOfIO               = 1000;
+-    config->MaxIOsPerLun                = 255;
+-    config->InitialLunQueueDepth        = adapter->driver->is_virtual ? 250 : 20;
+-    config->FeatureSupport              = init->FeatureSupport;
+-    if (init->SrbTypeFlags & SRB_TYPE_FLAG_STORAGE_REQUEST_BLOCK) config->SrbType = SRB_TYPE_STORAGE_REQUEST_BLOCK;
++    if (!(adapter->controls & (1u << type))) return FALSE;
++    if (is_scsiport)
++    {
++        irql = KeRaiseIrqlToDpcLevel();
++        lock_adapter( adapter );
++    }
++    status = adapter->driver->init.HwAdapterControl( adapter->extension, type, param );
++    if (is_scsiport)
++    {
++        unlock_adapter( adapter );
++        KeLowerIrql( irql );
++    }
++    return status == ScsiAdapterControlSuccess;
+ }
+ 
+-static NTSTATUS start_adapter( struct adapter *adapter )
++/* asks the miniport for its adapter, and what it can do */
++NTSTATUS find_adapter( struct adapter *adapter, BOOLEAN *again )
+ {
+-    const HW_INITIALIZATION_DATA *init = &adapter->driver->init;
++    const struct driver_data *data = adapter->driver;
+     PORT_CONFIGURATION_INFORMATION *config = &adapter->config;
+-    BOOLEAN again = FALSE;
+-    BOOLEAN success;
+-    NTSTATUS status;
+     ULONG ret;
+ 
+-    if (adapter->started)
+-    {
+-        if (!adapter->stopped) return STATUS_SUCCESS;
+-        if (!adapter_control( adapter, ScsiRestartAdapter, NULL ) && !init->HwInitialize( adapter->extension ))
+-            return STATUS_ADAPTER_HARDWARE_ERROR;
+-        adapter->stopped = FALSE;
+-        return STATUS_SUCCESS;
+-    }
+-
+-    if (!(adapter->ranges = calloc( max( init->NumberOfAccessRanges, 1 ), sizeof(*adapter->ranges) ))) return STATUS_NO_MEMORY;
+-    adapter->bus_type = get_dword_parameter( adapter, L"", L"BusType",
+-                                             adapter->driver->is_virtual ? BusTypeVirtual : BusTypeScsi );
+-    init_config( adapter );
+-
+-    if (adapter->driver->is_virtual)
+-        ret = ((PVIRTUAL_HW_FIND_ADAPTER)init->HwFindAdapter)( adapter->extension, adapter->pdo, adapter->device,
+-                                                               adapter->next, NULL, config, &again );
+-    else
+-        ret = ((PHW_FIND_ADAPTER)init->HwFindAdapter)( adapter->extension, NULL, NULL, NULL, config, &again );
++    if (!(adapter->ranges = calloc( max( data->init.NumberOfAccessRanges, 1 ), sizeof(*adapter->ranges) ))) return STATUS_NO_MEMORY;
++    adapter->bus_type = get_dword_parameter( data->path, L"", L"BusType", data->is_virtual ? BusTypeVirtual : BusTypeScsi );
++    memset( config, 0, sizeof(*config) );
++    ret = call_find_adapter( adapter, again );
+ 
+     TRACE( "adapter %p: result %lu, %u buses, %u targets, %u units, transfers of %#lx, srb type %u with %lu more bytes, model %u\n",
+            adapter, ret, config->NumberOfBuses, config->MaximumNumberOfTargets, config->MaximumNumberOfLogicalUnits,
+@@ -327,6 +359,13 @@ static NTSTATUS start_adapter( struct adapter *adapter )
+     if (!config->NumberOfBuses) config->NumberOfBuses = 1;
+     if (!config->MaxNumberOfIO) config->MaxNumberOfIO = 1000;
+     if (!config->MaxIOsPerLun) config->MaxIOsPerLun = 255;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS initialize_adapter( struct adapter *adapter )
++{
++    const HW_INITIALIZATION_DATA *init = &adapter->driver->init;
++    BOOLEAN success;
+ 
+     adapter->started      = TRUE;
+     adapter->initializing = TRUE;
+@@ -350,11 +389,34 @@ static NTSTATUS start_adapter( struct adapter *adapter )
+     }
+     adapter->controls      = get_control_types( adapter, FALSE );
+     adapter->unit_controls = get_control_types( adapter, TRUE );
++    return STATUS_SUCCESS;
++}
++
++void publish_adapter( struct adapter *adapter )
++{
++    NTSTATUS status;
+ 
+-    set_port_link( adapter, TRUE );
+     if (!(status = IoRegisterDeviceInterface( adapter->pdo, &StoragePortClassGuid, NULL, &adapter->interface_name )))
+         IoSetDeviceInterfaceState( &adapter->interface_name, TRUE );
+     else WARN( "failed to register the interface, status %#lx\n", status );
++}
++
++static NTSTATUS start_adapter( struct adapter *adapter )
++{
++    BOOLEAN again = FALSE;
++    NTSTATUS status;
++
++    if (adapter->started)
++    {
++        if (!adapter->stopped) return STATUS_SUCCESS;
++        if (!adapter_control( adapter, ScsiRestartAdapter, NULL ) && !adapter->driver->init.HwInitialize( adapter->extension ))
++            return STATUS_ADAPTER_HARDWARE_ERROR;
++        adapter->stopped = FALSE;
++        return STATUS_SUCCESS;
++    }
++    if ((status = find_adapter( adapter, &again ))) return status;
++    if ((status = initialize_adapter( adapter ))) return status;
++    publish_adapter( adapter );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -389,7 +451,6 @@ static void remove_adapter( struct adapter *adapter )
+     stop_adapter( adapter );
+     if (adapter->started)
+     {
+-        set_port_link( adapter, FALSE );
+         if (adapter->interface_name.Buffer)
+         {
+             IoSetDeviceInterfaceState( &adapter->interface_name, FALSE );
+@@ -414,9 +475,7 @@ static void remove_adapter( struct adapter *adapter )
+         unit = LIST_ENTRY( ptr, struct unit, entry );
+         remove_unit( unit );
+     }
+-    IoDetachDevice( adapter->next );
+-    IoDeleteDevice( adapter->device );
+-    release_adapter( adapter );
++    delete_adapter( adapter );
+ }
+ 
+ static NTSTATUS query_bus_relations( struct adapter *adapter, IRP *irp )
+@@ -738,44 +797,40 @@ static NTSTATUS WINAPI dispatch_system_control( DEVICE_OBJECT *device, IRP *irp
+ 
+ static void WINAPI driver_unload( DRIVER_OBJECT *driver )
+ {
+-    struct driver_data *data = IoGetDriverObjectExtension( driver, StorPortInitialize );
++    struct driver_data **list = IoGetDriverObjectExtension( driver, add_device ), *data;
+ 
+     TRACE( "%p\n", driver );
+-    if (data) free( data->path );
+-}
+-
+-/* The structure has grown with time, and there's a shorter one with the same start for virtual miniports. */
+-static BOOL is_virtual_miniport( const HW_INITIALIZATION_DATA *init, ULONG size )
+-{
+-    if (init->FeatureSupport & STOR_FEATURE_VIRTUAL_MINIPORT) return TRUE;
+-    return init->HwFreeAdapterResources && !init->HwInterrupt && size < offsetof( HW_INITIALIZATION_DATA, FeatureSupport );
++    if (!list) return;
++    while ((data = *list))
++    {
++        *list = data->next;
++        free( data->path );
++        free( data );
++    }
+ }
+ 
+-/***********************************************************************
+- *           StorPortInitialize   (STORPORT.SYS.@)
+- */
+-ULONG WINAPI StorPortInitialize( void *arg1, void *arg2, HW_INITIALIZATION_DATA *init, void *unused )
++/* for StorPortInitialize() and ScsiPortInitialize() */
++NTSTATUS add_miniport( DRIVER_OBJECT *driver, const UNICODE_STRING *path, const HW_INITIALIZATION_DATA *init, ULONG size,
++                       struct driver_data **ret )
+ {
+-    DRIVER_OBJECT *driver = arg1;
+-    UNICODE_STRING *path = arg2;
+-    struct driver_data *data;
++    struct driver_data **list, *data;
+     NTSTATUS status;
+-    ULONG size;
+ 
+-    if (!driver || !path || !init) return STATUS_INVALID_PARAMETER;
+-
+-    size = init->HwInitializationDataSize;
+-    TRACE( "driver %p, path %s, size %#lx\n", driver, debugstr_w(path->Buffer), size );
+-    if (size < offsetof( HW_INITIALIZATION_DATA, HwFreeAdapterResources ) || size > 0x1000) return STATUS_REVISION_MISMATCH;
+-    if (!init->HwInitialize || !init->HwStartIo || !init->HwFindAdapter || !init->HwResetBus) return STATUS_INVALID_PARAMETER;
+-
+-    if ((status = IoAllocateDriverObjectExtension( driver, StorPortInitialize, sizeof(*data), (void **)&data ))) return status;
+-    memset( data, 0, sizeof(*data) );
+-    memcpy( &data->init, init, min( size, sizeof(*init) ));
+-    data->is_virtual = is_virtual_miniport( &data->init, size );
+-    if (!(data->path = malloc( path->Length + sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    if (!(list = IoGetDriverObjectExtension( driver, add_device )))
++    {
++        if ((status = IoAllocateDriverObjectExtension( driver, add_device, sizeof(*list), (void **)&list ))) return status;
++        *list = NULL;
++    }
++    if (!(data = calloc( 1, sizeof(*data) ))) return STATUS_NO_MEMORY;
++    if (!(data->path = calloc( 1, path->Length + sizeof(WCHAR) )))
++    {
++        free( data );
++        return STATUS_NO_MEMORY;
++    }
+     memcpy( data->path, path->Buffer, path->Length );
+-    data->path[path->Length / sizeof(WCHAR)] = 0;
++    memcpy( &data->init, init, min( size, sizeof(*init) ));
++    while (*list) list = &(*list)->next;
++    *list = *ret = data;
+ 
+     driver->DriverExtension->AddDevice                  = add_device;
+     driver->DriverUnload                                = driver_unload;
+@@ -789,28 +844,3 @@ ULONG WINAPI StorPortInitialize( void *arg1, void *arg2, HW_INITIALIZATION_DATA
+     driver->MajorFunction[IRP_MJ_SYSTEM_CONTROL]        = dispatch_system_control;
+     return STATUS_SUCCESS;
+ }
+-
+-/***********************************************************************
+- *           DllInitialize   (STORPORT.SYS.@)
+- */
+-NTSTATUS WINAPI DllInitialize( UNICODE_STRING *path )
+-{
+-    return STATUS_SUCCESS;
+-}
+-
+-/***********************************************************************
+- *           DllUnload   (STORPORT.SYS.@)
+- */
+-NTSTATUS WINAPI DllUnload(void)
+-{
+-    return STATUS_SUCCESS;
+-}
+-
+-/***********************************************************************
+- *           DriverEntry
+- */
+-NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+-{
+-    TRACE( "driver %p, path %s\n", driver, debugstr_w(path->Buffer) );
+-    return STATUS_SUCCESS;
+-}
+diff --git a/dlls/storport.sys/queue.c b/dlls/storport.sys/queue.c
+index 7947d447..202520fc 100644
+--- a/dlls/storport.sys/queue.c
++++ b/dlls/storport.sys/queue.c
+@@ -136,6 +136,32 @@ struct request *request_from_srb( struct adapter *adapter, void *srb )
+     return NULL;
+ }
+ 
++/* commands of class drivers for units that can have several ones; always for storport.sys */
++static BOOL is_tagged( const struct request *request )
++{
++    if (!is_scsiport) return TRUE;
++    return request->class_srb && request->function == SRB_FUNCTION_EXECUTE_SCSI && request->adapter->config.TaggedQueuing;
++}
++
++/* the one with this tag, or one that has got none */
++SCSI_REQUEST_BLOCK *find_srb( struct adapter *adapter, UCHAR path, UCHAR target, UCHAR lun, UCHAR tag )
++{
++    SCSI_REQUEST_BLOCK *ret = NULL, *srb;
++    struct request *request;
++
++    EnterCriticalSection( &adapter->cs );
++    LIST_FOR_EACH_ENTRY( request, &adapter->running, struct request, entry )
++    {
++        srb = request_srb( request );
++        if (!request->running || request->address.path != path || request->address.target != target ||
++            request->address.lun != lun || srb->QueueTag != tag) continue;
++        ret = srb;
++        if (request->unit) break;  /* requests to the adapter have no address of their own */
++    }
++    LeaveCriticalSection( &adapter->cs );
++    return ret;
++}
++
+ /***********************************************************************
+  * request blocks
+  */
+@@ -240,8 +266,10 @@ static void build_srb( struct request *request )
+     struct adapter *adapter = request->adapter;
+     ULONG flags = request->flags;
+     BOOL has_cdb = request->function == SRB_FUNCTION_EXECUTE_SCSI;
++    BOOL tagged = is_tagged( request );
+ 
+-    if (request->class_srb) flags |= SRB_FLAGS_QUEUE_ACTION_ENABLE;
++    if (!tagged) flags &= ~SRB_FLAGS_QUEUE_ACTION_ENABLE;
++    else if (request->class_srb) flags |= SRB_FLAGS_QUEUE_ACTION_ENABLE;
+     if (request->extension) memset( request->extension, 0, adapter->config.SrbExtensionSize );
+ 
+     if (adapter->config.SrbType != SRB_TYPE_STORAGE_REQUEST_BLOCK)
+@@ -274,7 +302,7 @@ static void build_srb( struct request *request )
+             pnp->SrbPnPFlags    = request->pnp_flags;
+             return;
+         }
+-        srb->QueueTag              = request->tag;
++        srb->QueueTag              = tagged ? request->tag : SP_UNTAGGED;
+         srb->QueueAction           = SRB_SIMPLE_TAG_REQUEST;
+         srb->SenseInfoBuffer       = request->sense;
+         srb->SenseInfoBufferLength = request->sense_len;
+@@ -472,6 +500,27 @@ static void free_tag( struct queue *queue, UCHAR tag )
+     if (tag != SP_UNTAGGED) queue->tags[tag / 32] &= ~(1u << (tag % 32));
+ }
+ 
++/* A miniport of scsiport.sys gets one request at a time, and says when it can have the next one: for units that
++ * have got none, or also for the same one.  adapter->cs is held */
++static BOOL can_have_request( struct adapter *adapter, struct queue *queue )
++{
++    if (queue->outstanding >= queue->depth || adapter->outstanding >= adapter->config.MaxNumberOfIO) return FALSE;
++    if (!is_scsiport || !queue->outstanding) return TRUE;
++    return queue->ready && (adapter->config.TaggedQueuing || adapter->config.MultipleRequestPerLu);
++}
++
++void next_request_wanted( struct adapter *adapter, const struct scsi_address *address )
++{
++    struct unit *unit;
++
++    EnterCriticalSection( &adapter->cs );
++    adapter->ready = TRUE;
++    if (address && (unit = find_unit( adapter, address->path, address->target, address->lun ))) unit->queue.ready = TRUE;
++    LeaveCriticalSection( &adapter->cs );
++    /* not at once, the miniport may still have something to do; if it is in HwStartIo, the loop goes on after that */
++    if (TlsGetValue( running_tls ) != adapter) KeInsertQueueDpc( &adapter->done_dpc, NULL, NULL );
++}
++
+ /* adapter->cs is held */
+ static struct request *next_request( struct adapter *adapter )
+ {
+@@ -479,12 +528,12 @@ static struct request *next_request( struct adapter *adapter )
+     struct queue *queue;
+     struct request *request;
+ 
+-    if (adapter->stopped) return NULL;
++    if (adapter->stopped || !adapter->ready) return NULL;
+     LIST_FOR_EACH_ENTRY( queue, &adapter->queues, struct queue, entry )
+     {
+         if (list_empty( &queue->pending )) continue;
+         if (!now) now = get_time();
+-        if (queue->outstanding >= queue->depth || adapter->outstanding >= adapter->config.MaxNumberOfIO) continue;
++        if (!can_have_request( adapter, queue )) continue;
+         LIST_FOR_EACH_ENTRY( request, &queue->pending, struct request, entry )
+         {
+             /* resets have to get through */
+@@ -496,6 +545,9 @@ static struct request *next_request( struct adapter *adapter )
+                 if (queue->locked && !(request->flags & SRB_FLAGS_BYPASS_LOCKED_QUEUE)) continue;
+             }
+             else if (queue->retry_time > now) break;
++            /* a unit can't have commands with tags and without them at the same time */
++            if (is_scsiport && queue->outstanding && adapter->config.TaggedQueuing &&
++                request->function == SRB_FUNCTION_EXECUTE_SCSI && (queue->untagged || !is_tagged( request ))) break;
+             list_remove( &request->entry );
+             /* everybody gets a turn */
+             list_remove( &queue->entry );
+@@ -527,6 +579,65 @@ void start_ticking( struct adapter *adapter )
+     LeaveCriticalSection( &adapter->cs );
+ }
+ 
++static void complete_request( struct request *request )
++{
++    TRACE( "request %p, function %#x, cdb %#x: status %#x, scsi status %#x, length %#lx\n", request, request->function,
++           request->cdb[0], request->status, request->scsi_status, request->length );
++    if (request->class_srb) return_results( request );
++    request->finished( request );
++    release_request( request );
++}
++
++static void finish_sense( struct request *request )
++{
++    struct request *failed = request->failed;
++    UCHAR status = SRB_STATUS( request->status );
++
++    if (status == SRB_STATUS_SUCCESS || status == SRB_STATUS_DATA_OVERRUN)
++    {
++        failed->sense_len = min( failed->sense_len, request->length );
++        memcpy( failed->sense, request->data, failed->sense_len );
++        failed->status |= SRB_STATUS_AUTOSENSE_VALID;
++    }
++    complete_request( failed );
++}
++
++/* Some miniports of scsiport.sys leave it to us to ask the unit what is wrong. */
++static BOOL get_sense( struct request *failed )
++{
++    struct adapter *adapter = failed->adapter;
++    struct request *request;
++    BOOL ret;
++
++    if (!is_scsiport || adapter->config.AutoRequestSense || failed->function != SRB_FUNCTION_EXECUTE_SCSI) return FALSE;
++    if (failed->status & SRB_STATUS_AUTOSENSE_VALID || SRB_STATUS( failed->status ) == SRB_STATUS_SUCCESS ||
++        failed->scsi_status != SCSISTAT_CHECK_CONDITION) return FALSE;
++    if (failed->failed || !failed->unit || !failed->sense || !failed->sense_len ||
++        failed->flags & SRB_FLAGS_DISABLE_AUTOSENSE) return FALSE;
++
++    if (!(request = alloc_request( adapter, failed->unit, NULL ))) return FALSE;
++    if (!(request->own_data = calloc( 1, failed->sense_len )))
++    {
++        release_request( request );
++        return FALSE;
++    }
++    request->failed   = failed;
++    request->finished = finish_sense;
++    request->data     = request->own_data;
++    request->length   = failed->sense_len;
++    request->flags    = SRB_FLAGS_DATA_IN | SRB_FLAGS_DISABLE_AUTOSENSE | SRB_FLAGS_NO_QUEUE_FREEZE;
++    request->cdb_len  = 6;
++    request->cdb[0]   = SCSIOP_REQUEST_SENSE;
++    request->cdb[4]   = failed->sense_len;
++
++    /* before any other command, as that would make the unit forget; our caller starts it */
++    EnterCriticalSection( &adapter->cs );
++    if ((ret = !adapter->stopped && !failed->unit->gone)) list_add_head( &request->queue->pending, &request->entry );
++    LeaveCriticalSection( &adapter->cs );
++    if (!ret) release_request( request );
++    return ret;
++}
++
+ static void finish_request( struct request *request )
+ {
+     struct adapter *adapter = request->adapter;
+@@ -550,13 +661,7 @@ static void finish_request( struct request *request )
+         retry = TRUE;
+     }
+     LeaveCriticalSection( &adapter->cs );
+-    if (retry) return;
+-
+-    TRACE( "request %p, function %#x, cdb %#x: status %#x, scsi status %#x, length %#lx\n", request, request->function,
+-           request->cdb[0], request->status, request->scsi_status, request->length );
+-    if (request->class_srb) return_results( request );
+-    request->finished( request );
+-    release_request( request );
++    if (!retry && !get_sense( request )) complete_request( request );
+ }
+ 
+ static void start_request( struct request *request )
+@@ -598,7 +703,7 @@ static void start_request( struct request *request )
+     {
+         TRACE( "request %p is not accepted\n", request );
+         set_srb_status( request, SRB_STATUS_BUSY );
+-        done_early = TRUE;
++        done_early = adapter->ready = TRUE;
+     }
+     /* somebody else may have started it again by now */
+     InterlockedCompareExchange( (LONG *)&request->starter, 0, GetCurrentThreadId() );
+@@ -623,6 +728,8 @@ void run_queues( struct adapter *adapter )
+             list_add_tail( &adapter->running, &request->entry );
+             adapter->outstanding++;
+             request->queue->outstanding++;
++            if (is_scsiport) adapter->ready = request->queue->ready = FALSE;
++            request->queue->untagged = !is_tagged( request );
+             request->tag = alloc_tag( request->queue );
+             request->escalation = 0;
+             request->deadline = request->timeout ? get_time() + request->timeout * 1000ull : 0;
+@@ -773,10 +880,11 @@ void reset_bus( struct adapter *adapter, UCHAR path )
+     if (!init->HwResetBus) return;
+     WARN( "resetting bus %u of adapter %lu\n", path, adapter->port );
+     irql = KeRaiseIrqlToDpcLevel();
+-    if (!adapter->driver->is_virtual) EnterCriticalSection( &adapter->start_lock );
++    lock_adapter( adapter );
+     init->HwResetBus( adapter->extension, path );
+-    if (!adapter->driver->is_virtual) LeaveCriticalSection( &adapter->start_lock );
++    unlock_adapter( adapter );
+     KeLowerIrql( irql );
++    if (is_scsiport) next_request_wanted( adapter, NULL );
+ }
+ 
+ /* the miniport has to give back all that it has got */
+@@ -861,7 +969,7 @@ void WINAPI process_tick( KDPC *dpc, void *context, void *arg1, void *arg2 )
+ 
+     for (i = 0; i < count; i++)
+     {
+-        if (!late_step[i]) reset_unit( adapter, &late[i] );
++        if (!late_step[i] && !is_scsiport) reset_unit( adapter, &late[i] );
+         else reset_bus( adapter, late[i].path );
+     }
+     run_queues( adapter );
+diff --git a/dlls/storport.sys/storport.c b/dlls/storport.sys/storport.c
+new file mode 100644
+index 00000000..6e08b523
+--- /dev/null
++++ b/dlls/storport.sys/storport.c
+@@ -0,0 +1,141 @@
++/*
++ * What is different in storport.sys and scsiport.sys: the part for storport.sys
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A miniport tells us its functions, and we do the rest: we are the driver of its adapter, find the units
++ * that it has, and hand it one request after the other.  There's no hardware for a driver here, so this is
++ * for the virtual ones, which get their data from somewhere else.  Physical ones come as far as they
++ * get without resources. */
++
++#include "storport_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(storport);
++
++const BOOL is_scsiport = FALSE;
++const WCHAR port_device_name[] = L"\\Device\\RaidPort%u";
++
++static void init_config( struct adapter *adapter )
++{
++    const HW_INITIALIZATION_DATA *init = &adapter->driver->init;
++    PORT_CONFIGURATION_INFORMATION *config = &adapter->config;
++
++    config->Length                      = sizeof(*config);
++    config->AdapterInterfaceType        = init->AdapterInterfaceType;
++    config->InterruptMode               = LevelSensitive;
++    config->InterruptMode2              = LevelSensitive;
++    config->MaximumTransferLength       = SP_UNINITIALIZED_VALUE;
++    config->NumberOfPhysicalBreaks      = 0x11;
++    config->DmaChannel                  = SP_UNINITIALIZED_VALUE;
++    config->DmaPort                     = SP_UNINITIALIZED_VALUE;
++    config->DmaChannel2                 = SP_UNINITIALIZED_VALUE;
++    config->DmaPort2                    = SP_UNINITIALIZED_VALUE;
++    config->NumberOfAccessRanges        = init->NumberOfAccessRanges;
++    config->AccessRanges                = (void *)adapter->ranges;
++    memset( config->InitiatorBusId, 0xff, sizeof(config->InitiatorBusId) );
++    config->ScatterGather               = TRUE;
++    config->Master                      = TRUE;
++    config->Dma32BitAddresses           = TRUE;
++    config->Dma64BitAddresses           = SCSI_DMA64_SYSTEM_SUPPORTED;
++    config->MapBuffers                  = init->MapBuffers;
++    config->NeedPhysicalAddresses       = init->NeedPhysicalAddresses;
++    config->TaggedQueuing               = init->TaggedQueuing;
++    config->AutoRequestSense            = init->AutoRequestSense;
++    config->MultipleRequestPerLu        = init->MultipleRequestPerLu;
++    config->ReceiveEvent                = init->ReceiveEvent;
++    config->MaximumNumberOfTargets      = SCSI_MAXIMUM_TARGETS_PER_BUS;
++    config->MaximumNumberOfLogicalUnits = SCSI_MAXIMUM_LOGICAL_UNITS;
++    config->WmiDataProvider             = TRUE;
++    config->DeviceExtensionSize         = init->DeviceExtensionSize;
++    config->SpecificLuExtensionSize     = init->SpecificLuExtensionSize;
++    config->SrbExtensionSize            = init->SrbExtensionSize;
++    config->SynchronizationModel        = adapter->driver->is_virtual ? StorSynchronizeFullDuplex : StorSynchronizeHalfDuplex;
++    config->VirtualDevice               = adapter->driver->is_virtual;
++    config->MaxNumberOfIO               = 1000;
++    config->MaxIOsPerLun                = 255;
++    config->InitialLunQueueDepth        = adapter->driver->is_virtual ? 250 : 20;
++    config->FeatureSupport              = init->FeatureSupport;
++    if (init->SrbTypeFlags & SRB_TYPE_FLAG_STORAGE_REQUEST_BLOCK) config->SrbType = SRB_TYPE_STORAGE_REQUEST_BLOCK;
++}
++
++ULONG call_find_adapter( struct adapter *adapter, BOOLEAN *again )
++{
++    const struct driver_data *data = adapter->driver;
++
++    init_config( adapter );
++    if (data->is_virtual)
++        return ((PVIRTUAL_HW_FIND_ADAPTER)data->init.HwFindAdapter)( adapter->extension, adapter->pdo, adapter->device,
++                                                                     adapter->next, NULL, &adapter->config, again );
++    return ((PHW_FIND_ADAPTER)data->init.HwFindAdapter)( adapter->extension, NULL, NULL, NULL, &adapter->config, again );
++}
++
++/* The structure has grown with time, and there's a shorter one with the same start for virtual miniports. */
++static BOOL is_virtual_miniport( const HW_INITIALIZATION_DATA *init, ULONG size )
++{
++    if (init->FeatureSupport & STOR_FEATURE_VIRTUAL_MINIPORT) return TRUE;
++    return init->HwFreeAdapterResources && !init->HwInterrupt && size < offsetof( HW_INITIALIZATION_DATA, FeatureSupport );
++}
++
++/***********************************************************************
++ *           StorPortInitialize   (STORPORT.SYS.@)
++ */
++ULONG WINAPI StorPortInitialize( void *arg1, void *arg2, HW_INITIALIZATION_DATA *init, void *unused )
++{
++    DRIVER_OBJECT *driver = arg1;
++    UNICODE_STRING *path = arg2;
++    struct driver_data *data;
++    NTSTATUS status;
++    ULONG size;
++
++    if (!driver || !path || !init) return STATUS_INVALID_PARAMETER;
++
++    size = init->HwInitializationDataSize;
++    TRACE( "driver %p, path %s, size %#lx\n", driver, debugstr_w(path->Buffer), size );
++    if (size < offsetof( HW_INITIALIZATION_DATA, HwFreeAdapterResources ) || size > 0x1000) return STATUS_REVISION_MISMATCH;
++    if (!init->HwInitialize || !init->HwStartIo || !init->HwFindAdapter || !init->HwResetBus) return STATUS_INVALID_PARAMETER;
++
++    if ((status = add_miniport( driver, path, init, size, &data ))) return status;
++    data->is_virtual = is_virtual_miniport( &data->init, size );
++    data->pnp = TRUE;
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           DllInitialize   (STORPORT.SYS.@)
++ */
++NTSTATUS WINAPI DllInitialize( UNICODE_STRING *path )
++{
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           DllUnload   (STORPORT.SYS.@)
++ */
++NTSTATUS WINAPI DllUnload(void)
++{
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           DriverEntry
++ */
++NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
++{
++    TRACE( "driver %p, path %s\n", driver, debugstr_w(path->Buffer) );
++    return STATUS_SUCCESS;
++}
+diff --git a/dlls/storport.sys/storport_private.h b/dlls/storport.sys/storport_private.h
+index af0e1589..91fac21a 100644
+--- a/dlls/storport.sys/storport_private.h
++++ b/dlls/storport.sys/storport_private.h
+@@ -54,18 +54,31 @@ NTSTATUS WINAPI KeSetTargetProcessorDpcEx( KDPC *dpc, PROCESSOR_NUMBER *number )
+ void WINAPI KeStallExecutionProcessor( ULONG microseconds );
+ void * WINAPI MmAllocateContiguousMemorySpecifyCache( SIZE_T size, PHYSICAL_ADDRESS lowest, PHYSICAL_ADDRESS highest,
+                                                       PHYSICAL_ADDRESS boundary, MEMORY_CACHING_TYPE type );
++void WINAPI MmFreeContiguousMemory( void *address );
+ void WINAPI MmFreeContiguousMemorySpecifyCache( void *address, SIZE_T size, MEMORY_CACHING_TYPE type );
+ PHYSICAL_ADDRESS WINAPI MmGetPhysicalAddress( void *address );
+ void * WINAPI MmGetVirtualForPhysical( PHYSICAL_ADDRESS address );
+ 
++struct scsi_address
++{
++    UCHAR path, target, lun;
++};
++
+ #define DEFAULT_TIMEOUT 10  /* seconds */
+ #define MAX_RETRIES     20
+ #define RETRY_DELAY     50  /* milliseconds */
+ 
++/* Most of this is in scsiport.sys, too.  What is different is in storport.c and scsiport.c, and depends on this. */
++extern const BOOL is_scsiport;
++
++/* what a miniport has told in its DriverEntry, maybe more than once for different kinds of buses */
+ struct driver_data
+ {
++    struct driver_data    *next;
+     HW_INITIALIZATION_DATA init;
+     BOOL                   is_virtual;
++    BOOL                   pnp;         /* its adapters come from the PnP manager */
++    void                  *context;     /* for HwFindAdapter */
+     WCHAR                 *path;        /* of the registry key */
+ };
+ 
+@@ -81,6 +94,8 @@ struct queue
+     ULONGLONG   resume_time;
+     ULONGLONG   retry_time;
+     ULONG       locked;
++    BOOL        ready;                  /* the miniport has asked for another one while it has got some (scsiport.sys) */
++    BOOL        untagged;               /* what it has got is a request without a tag */
+     ULONG       tags[256 / 32];
+ };
+ 
+@@ -140,6 +155,7 @@ struct adapter
+     ULONG               busy;
+     BOOL                paused;
+     ULONGLONG           resume_time;
++    BOOL                ready;          /* the miniport has asked for the next request (scsiport.sys) */
+     BOOL                ticking;
+     KDPC                done_dpc;
+     KTIMER              tick_timer;
+@@ -151,6 +167,13 @@ struct adapter
+     KDPC                miniport_timer_dpc;
+     PHW_TIMER           miniport_timer_func;
+     LONG                services;       /* requests that go to the miniport as they are */
++
++    /* only in scsiport.sys */
++    void               *uncached;
++    ULONG               uncached_size;
++    KDPC                call_dpc;
++    void       (WINAPI *call_func)( void *extension );
++    BOOL                call_locked;
+ };
+ 
+ /* What comes before the extension of the miniport, which is all that it knows us by. */
+@@ -164,11 +187,6 @@ struct extension_header
+ #endif
+ };
+ 
+-struct scsi_address
+-{
+-    UCHAR path, target, lun;
+-};
+-
+ /* a request of a class driver or of ours */
+ struct request
+ {
+@@ -207,15 +225,32 @@ struct request
+     ULONG               retries;
+     ULONGLONG           deadline;
+     ULONG               escalation;
++    struct request     *failed;         /* the one whose sense data this one gets */
+     UCHAR               tag;
+     STOR_SCATTER_GATHER_LIST *sg_list;
+     void               *extension;
+     BYTE                own_sense[sizeof(SENSE_DATA)];
+ };
+ 
++/* storport.c or scsiport.c */
++extern const WCHAR port_device_name[];
++extern ULONG call_find_adapter( struct adapter *adapter, BOOLEAN *again );
++
+ /* main.c */
++extern NTSTATUS add_miniport( DRIVER_OBJECT *driver, const UNICODE_STRING *path, const HW_INITIALIZATION_DATA *init,
++                              ULONG size, struct driver_data **ret );
+ extern struct adapter *get_adapter( void *extension );
+ extern void release_adapter( struct adapter *adapter );
++extern NTSTATUS create_adapter( DRIVER_OBJECT *driver, struct driver_data *data, struct adapter **ret );
++extern void delete_adapter( struct adapter *adapter );
++extern NTSTATUS find_adapter( struct adapter *adapter, BOOLEAN *again );
++extern NTSTATUS initialize_adapter( struct adapter *adapter );
++extern void attach_adapter( struct adapter *adapter, DEVICE_OBJECT *pdo );
++extern void publish_adapter( struct adapter *adapter );
++extern ULONG get_dword_parameter( const WCHAR *path, const WCHAR *subkey, const WCHAR *value, ULONG def );
++extern void lock_adapter( struct adapter *adapter );
++extern void unlock_adapter( struct adapter *adapter );
++extern void request_miniport_timer( struct adapter *adapter, PHW_TIMER func, ULONG microseconds );
+ extern BOOL adapter_control( struct adapter *adapter, SCSI_ADAPTER_CONTROL_TYPE type, void *param );
+ extern NTSTATUS complete_irp( IRP *irp, NTSTATUS status, ULONG_PTR info );
+ extern NTSTATUS miniport_ioctl( struct adapter *adapter, struct unit *unit, IRP *irp );
+@@ -231,6 +266,8 @@ extern UCHAR run_request( struct request *request );
+ extern void run_queues( struct adapter *adapter );
+ extern void fail_requests( struct adapter *adapter, struct unit *unit, UCHAR status );
+ extern struct request *request_from_srb( struct adapter *adapter, void *srb );
++extern SCSI_REQUEST_BLOCK *find_srb( struct adapter *adapter, UCHAR path, UCHAR target, UCHAR lun, UCHAR tag );
++extern void next_request_wanted( struct adapter *adapter, const struct scsi_address *address );
+ extern void request_completed( struct adapter *adapter, void *srb );
+ extern void complete_all( struct adapter *adapter, UCHAR path, UCHAR target, UCHAR lun, UCHAR status );
+ extern NTSTATUS queue_class_srb( struct adapter *adapter, struct unit *unit, IRP *irp, void *srb );
+diff --git a/dlls/storport.sys/unit.c b/dlls/storport.sys/unit.c
+index 885fc60e..22359b71 100644
+--- a/dlls/storport.sys/unit.c
++++ b/dlls/storport.sys/unit.c
+@@ -257,18 +257,35 @@ static BOOL no_target( UCHAR status )
+            status == SRB_STATUS_INVALID_PATH_ID || status == SRB_STATUS_NO_HBA || status == SRB_STATUS_TIMEOUT;
+ }
+ 
++static BOOL follows_scsi3( struct adapter *adapter, UCHAR path, UCHAR target )
++{
++    struct unit *unit;
++    BOOL ret;
++
++    EnterCriticalSection( &adapter->cs );
++    ret = (unit = find_unit( adapter, path, target, 0 )) && unit->present && unit->inquiry.Versions >= 3;
++    LeaveCriticalSection( &adapter->cs );
++    return ret;
++}
++
+ static void scan_target( struct adapter *adapter, UCHAR path, UCHAR target )
+ {
+     ULONG lun, max_luns = min( adapter->config.MaximumNumberOfLogicalUnits, 255 );
+     UCHAR status = SRB_STATUS_SUCCESS;
+     BYTE luns[256] = {0};
+ 
+-    if (max_luns > 1 && report_luns( adapter, path, target, luns, &status ))
++    if (max_luns > 1 && !is_scsiport && report_luns( adapter, path, target, luns, &status ))
+     {
+         for (lun = 0; lun < max_luns; lun++) if (luns[lun]) probe_unit( adapter, path, target, lun, NULL );
+         return;
+     }
+     if (!probe_unit( adapter, path, target, 0, &status ) && no_target( status )) return;
++    /* the miniports of scsiport.sys may be older than this command */
++    if (max_luns > 1 && is_scsiport && follows_scsi3( adapter, path, target ) && report_luns( adapter, path, target, luns, NULL ))
++    {
++        for (lun = 1; lun < max_luns; lun++) if (luns[lun]) probe_unit( adapter, path, target, lun, NULL );
++        return;
++    }
+     for (lun = 1; lun < min( max_luns, SCSI_MAXIMUM_LOGICAL_UNITS ); lun++) probe_unit( adapter, path, target, lun, NULL );
+ }
+ 
+@@ -276,8 +293,10 @@ static void scan_target( struct adapter *adapter, UCHAR path, UCHAR target )
+  * our own miniports would do it at once, and could take a disk away that the other one is busy with. */
+ void look_for_units( struct adapter *adapter )
+ {
+-    KIRQL irql = KeRaiseIrqlToDpcLevel();
++    KIRQL irql;
+ 
++    if (!adapter->pdo) return;  /* it will be asked anyway */
++    irql = KeRaiseIrqlToDpcLevel();
+     IoInvalidateDeviceRelations( adapter->pdo, BusRelations );
+     KeLowerIrql( irql );
+ }
+@@ -473,7 +492,11 @@ static void query_capabilities( struct unit *unit, DEVICE_CAPABILITIES *caps )
+     caps->SurpriseRemovalOK = FALSE;
+     caps->SilentInstall     = TRUE;
+     caps->Address           = unit->target;
++    /* the instance ID has got the adapter in it */
++    caps->UniqueID          = TRUE;
++    caps->RawDeviceOK       = FALSE;
+ 
++    if (is_scsiport) return;
+     if (!(request = alloc_request( adapter, unit, NULL ))) return;
+     if (!(request->own_data = calloc( 1, sizeof(*ex) )))
+     {
+@@ -523,9 +546,7 @@ static void query_capabilities( struct unit *unit, DEVICE_CAPABILITIES *caps )
+             caps->NoDisplayInUI     = old->NoDisplayInUI;
+         }
+     }
+-    /* the instance ID has got the adapter in it */
+-    caps->UniqueID    = TRUE;
+-    caps->RawDeviceOK = FALSE;
++    caps->UniqueID = TRUE;
+     release_request( request );
+ }
+ 
+-- 
+2.43.0
+

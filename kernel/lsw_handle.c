@@ -13,7 +13,11 @@
  * below.  All changes are made with the lock of the xarray held.
  *
  * What is in a table can't refer to it: these objects don't hold other files.
+ *
+ * Apart from that, a table says which handles, be they the server's or in here,
+ * the client can close without waiting for the server.  lsw_call.c knows more.
  */
+#include <linux/bitmap.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/slab.h>
@@ -39,6 +43,8 @@ struct lsw_handles {
 	struct xarray entries;
 	bool dead;
 	u32 count[LSW_OBJ_EVENT + 1];	/* of files, by type */
+	u32 id;				/* the server's name for the table */
+	DECLARE_BITMAP(late, LSW_MAX_LATE);
 };
 
 static size_t entry_cost(void *entry)
@@ -86,7 +92,7 @@ void lsw_handles_destroy(struct lsw_handles *h)
 	void *entry;
 
 	xa_lock(&h->entries);
-	h->dead = true;
+	WRITE_ONCE(h->dead, true);
 	xa_unlock(&h->entries);
 
 	xa_for_each(&h->entries, index, entry) {
@@ -120,6 +126,16 @@ void lsw_handles_get(struct lsw_handles *h)
 void lsw_handles_put(struct lsw_handles *h)
 {
 	kref_put(&h->ref, handles_free);
+}
+
+void lsw_handles_set_id(struct lsw_handles *h, u32 id)
+{
+	h->id = id;
+}
+
+u32 lsw_handles_id(struct lsw_handles *h)
+{
+	return h->id;
 }
 
 /* ---- for the client ----------------------------------------------- */
@@ -308,4 +324,27 @@ long lsw_handle_count(struct lsw_handles *h, struct lsw_handle_count_args *args)
 	args->events = h->count[LSW_OBJ_EVENT];
 	xa_unlock(&h->entries);
 	return 0;
+}
+
+/* ---- handles that can be closed late ------------------------------ */
+
+/* Only the server sets these bits, and whoever clears one has the right to close the handle. */
+void lsw_handle_set_late(struct lsw_handles *h, u32 nr)
+{
+	if (nr < LSW_MAX_LATE && !h->dead)
+		set_bit(nr, h->late);
+}
+
+bool lsw_handle_clear_late(struct lsw_handles *h, u32 nr)
+{
+	return nr < LSW_MAX_LATE && !READ_ONCE(h->dead) && test_and_clear_bit(nr, h->late);
+}
+
+void lsw_handles_clear_late(struct lsw_handles *h)
+{
+	u32 i;
+
+	for (i = 0; i < BITS_TO_LONGS(LSW_MAX_LATE); i++)
+		if (READ_ONCE(h->late[i]))
+			xchg(&h->late[i], 0);
 }

@@ -34,13 +34,15 @@ enum behaviour {
 	B_QUEUE,	/* reads are queued until the program says CMD_RELEASE */
 	B_ECP,		/* one instance tells the next one something about the new file */
 	B_SLOW,		/* it takes a while until it is closed, with a lock */
+	B_BELOW,	/* the second instance says that it is target.txt */
+	B_LATE,		/* like B_WORKER, but the worker is the first to look at the buffer; for both instances */
 	B_COUNT
 };
 
 #define BEHAVIOURS \
 	L"", L"deny", L"noexec", L"redirect", L"xor", L"virtual", L"keep", L"scan", L"pend", L"worker", \
 	L"sync", L"nomap", L"size", L"hidden", L"notarget", L"fail", L"short", \
-	L"locks", L"wait", L"queue", L"ecp", L"slow"
+	L"locks", L"wait", L"queue", L"ecp", L"slow", L"below", L"late"
 
 #define ECP_VALUE	0x12345678
 
@@ -50,6 +52,9 @@ enum behaviour {
 #define VIRTUAL_BYTE(offset) ((UCHAR)((offset) * 7 + 3))
 #define FAKE_SIZE	0x123456789LL
 
+/* the filter tells programs that wait for changes in a "virtual" directory that this has been added */
+#define VIRTUAL_CHANGE	L"made up"
+
 /* answered by the filter: every byte of the input is inverted */
 #define FSCTL_LSW_INVERT CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xe77, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
@@ -58,13 +63,15 @@ enum command_code {
 	CMD_LOG,	/* struct entry[]; they are deleted */
 	CMD_KERNEL_IO,	/* work with a file in the driver; path is its directory */
 	CMD_COUNTS,	/* struct counts */
-	CMD_RELEASE,	/* complete the reads in the queue */
+	CMD_RELEASE,	/* go on with the operations in the queue */
+	CMD_GENERATED,	/* work with a file in the driver, below the instance number param; path is its directory */
 	CMD_REFUSE	/* fails with STATUS_ACCESS_DENIED */
 };
 
 struct command {
 	ULONG code;
 	ULONG watched;		/* another process to look at */
+	ULONG param;
 	WCHAR path[260];
 };
 
@@ -81,6 +88,7 @@ struct entry {
 	ULONG length;
 	ULONGLONG offset;
 	ULONGLONG information;
+	ULONG generated;	/* by a driver */
 	WCHAR name[60];		/* after FLT_DIR */
 	WCHAR target[60];
 };
@@ -91,7 +99,7 @@ struct counts {
 	ULONG disconnects;
 	ULONG synchronized;
 	ULONG locks, unlocks;		/* that have been completed, or gone at the end */
-	ULONG canceled, queued;
+	ULONG canceled, queued, drained;
 	ULONG ecps, ecp_cleanups, acknowledged;
 	ULONG slow_closes, slow_reads, slow_requests, reentered;	/* requests of a thread that is still closing a file */
 };

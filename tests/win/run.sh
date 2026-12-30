@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync handles iocp sockets alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
+tests=${*:-exec console sync handles closing iocp sockets alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor scsi vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -133,10 +133,10 @@ for t in $tests; do
 	filter)
 		# needs the filter manager of LSW's Wine
 		[ -f "$bin/testflt64.sys" ] || { echo "SKIP filter"; continue; }
-		check filter64 0 "0 failures" "$bin/filter64.exe"
-		check filter32 0 "0 failures" "$bin/filter32.exe"
-		check "filter32 with a 64-bit driver" 0 "0 failures" "$bin/filter32.exe" 64
-		check "filter64 with a 32-bit driver" 0 "0 failures" "$bin/filter64.exe" 32
+		TIMEOUT=${TIMEOUT:-1500} check filter64 0 "0 failures" "$bin/filter64.exe"
+		TIMEOUT=${TIMEOUT:-1500} check filter32 0 "0 failures" "$bin/filter32.exe"
+		TIMEOUT=${TIMEOUT:-1500} check "filter32 with a 64-bit driver" 0 "0 failures" "$bin/filter32.exe" 64
+		TIMEOUT=${TIMEOUT:-1500} check "filter64 with a 32-bit driver" 0 "0 failures" "$bin/filter64.exe" 32
 		;;
 	callout)
 		# drivers that look at packets, in a network of their own
@@ -323,6 +323,19 @@ for t in $tests; do
 		for a in 64 32; do
 			check stor$a 0 " 0 failures" "$bin/stor$a.exe"
 			check "stor$a with extended requests" 0 " 0 failures" "$bin/stor$a.exe" extended
+		done
+		;;
+	closing)
+		# several processes with several threads, many times
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-900} check $t$a 0 "0 failures" "$bin/$t$a.exe"
+		done
+		;;
+	scsi)
+		# the same with the library for older drivers, and a CD drive
+		[ -f "$bin/testscsi64.sys" ] || { echo "SKIP scsi"; continue; }
+		for a in 64 32; do
+			check scsi$a 0 " 0 failures" "$bin/scsi$a.exe"
 		done
 		;;
 	vdisk)

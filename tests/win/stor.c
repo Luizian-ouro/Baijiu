@@ -168,6 +168,14 @@ static void set_delay(ULONG delay)
 	CHECK(!command(&cmd));
 }
 
+static void set_pause(ULONG delay)
+{
+	struct teststor_command cmd = { TESTSTOR_PAUSE };
+
+	cmd.u.delay.delay = delay;
+	CHECK(!command(&cmd));
+}
+
 static void install(void)
 {
 	char dir[MAX_PATH], path[MAX_PATH + 20], src[MAX_PATH], *p;
@@ -710,7 +718,7 @@ static void test_transfers(struct found *disk, ULONG target, ULONG sectors)
 	BYTE *copy = VirtualAlloc(NULL, SIZE, MEM_COMMIT, PAGE_READWRITE);
 	OVERLAPPED ovl[PARALLEL] = { { 0 } };
 	struct teststor_command cmd;
-	DWORD i, done;
+	DWORD i, done, time;
 
 	for (i = 0; i < SIZE / 4; i++)
 		((DWORD *)data)[i] = i * 0x01000193 + 7;
@@ -743,6 +751,20 @@ static void test_transfers(struct found *disk, ULONG target, ULONG sectors)
 	cmd = counts();
 	CHECK(cmd.u.counts.at_once > 1, "%lu", cmd.u.counts.at_once);
 	set_delay(0);
+
+	/* what waits goes on when the adapter wants it, not some time later */
+	for (i = time = 0; i < PARALLEL; i++) {
+		set_pause(60000);
+		ovl[i].hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+		CHECK(!ReadFile(disk->file, copy, 65536, NULL, &ovl[i]) && GetLastError() == ERROR_IO_PENDING);
+		CHECK(WaitForSingleObject(ovl[i].hEvent, 50) == WAIT_TIMEOUT);
+		done = GetTickCount();
+		set_pause(0);
+		CHECK(!WaitForSingleObject(ovl[i].hEvent, 5000));
+		time += GetTickCount() - done;
+		CloseHandle(ovl[i].hEvent);
+	}
+	CHECK(time < PARALLEL * 200, "%lu ms", time);
 
 	/* a disk without a cache doesn't have to do anything */
 	CHECK(FlushFileBuffers(disk->file));

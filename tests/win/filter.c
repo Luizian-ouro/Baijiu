@@ -5,13 +5,16 @@
  *
  *	filter.exe [32|64]
  *	filter.exe time
+ *	filter.exe run <program> [arguments]
  *
+ * The last one runs a program while the filter looks at everything that it does with its temporary files.
  * The second one tells how long opening and reading takes, without a filter and with one that looks at everything.
  * The first runs the tests,
  * with the 32-bit or the 64-bit driver.  Which one of them can do what: 32-bit drivers see only
  * how 64-bit programs open files.
  */
 #include "wintest.h"
+#include <stddef.h>
 #include <winioctl.h>
 #include <winsvc.h>
 #include <fltuser.h>
@@ -68,11 +71,11 @@ static DWORD read_file(const char *name, void *data, DWORD size)
 	return n;
 }
 
-static DWORD watched;
+static DWORD watched, param;
 
 static HRESULT command(ULONG code, void *out, DWORD out_size, DWORD *size)
 {
-	struct command cmd = { code, watched };
+	struct command cmd = { code, watched, param };
 	DWORD n;
 
 	wcscpy(cmd.path, L"\\??\\");
@@ -144,7 +147,9 @@ static void print_log(void)
 }
 
 /* IRP_MJ_* */
-enum { CREATE = 0, CLOSE = 2, READ = 3, WRITE = 4, QUERY_INFO = 5, SET_INFO = 6, FLUSH = 9, FSCTL = 13, LOCK = 17, CLEANUP = 18 };
+enum { CREATE = 0, CLOSE = 2, READ = 3, WRITE = 4, QUERY_INFO = 5, SET_INFO = 6, FLUSH = 9, DIR = 12, FSCTL = 13, LOCK = 17,
+       CLEANUP = 18 };
+#define NOTIFY 2	/* IRP_MN_NOTIFY_CHANGE_DIRECTORY */
 
 static void delete_service(SC_HANDLE manager)
 {
@@ -597,7 +602,7 @@ static void test_swapped_buffers(void)
 /* reads that the filter answers, changes or holds back */
 static void test_reads(void)
 {
-	static const char * const held[] = { "pend.txt", "worker.txt" };
+	static const char * const held[] = { "pend.txt", "worker.txt", "late.txt" };
 	struct counts before, after;
 	OVERLAPPED ov = { 0 };
 	UCHAR buffer[5000];
@@ -622,7 +627,7 @@ static void test_reads(void)
 	CHECK(read_file("short.txt", buffer, 8) == 4 && !memcmp(buffer, "0123\xcc", 5));
 	CHECK(DeleteFileA(file("short.txt")));
 
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < ARRAYSIZE(held); i++) {
 		write_file(held[i], "0123456789", 10);
 		start = seconds();
 		n = read_file(held[i], buffer, 5);
@@ -637,6 +642,15 @@ static void test_reads(void)
 		CHECK(buffer[1] == (i ? VIRTUAL_BYTE(1) : '1'));
 		CloseHandle(ov.hEvent);
 		CloseHandle(handle);
+		if (i == 2) {
+			/* there is no such memory */
+			handle = open_file(held[i], GENERIC_READ, OPEN_EXISTING, 0);
+			SetLastError(0);
+			CHECK(!ReadFile(handle, (void *)0x10, 5, &n, NULL) &&
+			      (GetLastError() == ERROR_NOACCESS || GetLastError() == ERROR_INVALID_USER_BUFFER),
+			      "%lu", GetLastError());
+			CloseHandle(handle);
+		}
 		CHECK(DeleteFileA(file(held[i])));
 	}
 
@@ -871,6 +885,14 @@ static void cancel_waiter(struct waiter *waiter)
 	end_waiter(waiter, ERROR_OPERATION_ABORTED);
 }
 
+struct watch {
+	HANDLE dir;
+	OVERLAPPED ov;
+	DWORD buffer[256];
+	DWORD size, error;
+};
+static DWORD WINAPI sync_watch_thread(void *arg);
+
 /* another process waits and is killed */
 static void kill_waiter(const char *name)
 {
@@ -893,7 +915,14 @@ static void kill_waiter(const char *name)
 static int wait_for_file(const char *name)
 {
 	struct waiter waiter;
+	struct watch w;
 
+	if (strstr(name, "\\watch")) {
+		w.dir = CreateFileA(name, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+				    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+		sync_watch_thread(&w);
+		return 1;
+	}
 	waiter.file = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
 				  OPEN_EXISTING, 0, NULL);
 	waiter.read = !strstr(name, "locks");
@@ -1010,6 +1039,585 @@ static void test_cancel(void)
 	for (i = 0; i < 3; i++)
 		CloseHandle(others[i].file);
 	CHECK(DeleteFileA(file("queue.txt")));
+}
+
+/* Overlapped requests for a lock that somebody else has: the program goes on until it gets the lock. */
+static void test_lock_requests(const char *name, int kept_by_filter)
+{
+	OVERLAPPED ov = { 0 }, ov2 = { 0 };
+	struct entry *e;
+	HANDLE a, b;
+	DWORD n = 0;
+	WCHAR name_w[60];
+	double start;
+
+	MultiByteToWideChar(CP_ACP, 0, name, -1, name_w, ARRAYSIZE(name_w));
+	write_file(name, "0123456789abcdefghij", 20);
+	a = open_file(name, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_OVERLAPPED);
+	b = open_file(name, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_OVERLAPPED);
+	CHECK(a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE);
+	ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+	ov2.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+
+	CHECK(LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov) || GetLastError() == ERROR_IO_PENDING);
+	CHECK(GetOverlappedResult(a, &ov, &n, TRUE));
+	clear_log();
+	start = seconds();
+	CHECK(!LockFileEx(b, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov2) && GetLastError() == ERROR_IO_PENDING);
+	CHECK(seconds() - start < 5, "%.1f", seconds() - start);
+	CHECK(WaitForSingleObject(ov2.hEvent, 300) == WAIT_TIMEOUT);
+	CHECK(!GetOverlappedResult(b, &ov2, &n, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE);
+	get_log();
+	CHECK((e = find(LOCK, 0, name_w)) && e->offset == 0 && e->length == 10 && e->access == 1);
+	CHECK(!find(LOCK, 1, NULL));
+
+	/* other requests go on */
+	CHECK(LockFileEx(b, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 5, 0, &(OVERLAPPED){ .Offset = 10 }) ||
+	      GetLastError() == ERROR_IO_PENDING);
+
+	CHECK(UnlockFileEx(a, 0, 10, 0, &ov));
+	CHECK(WaitForSingleObject(ov2.hEvent, 10000) == WAIT_OBJECT_0);
+	CHECK(GetOverlappedResult(b, &ov2, &n, FALSE), "%lu", GetLastError());
+	CHECK(!LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &ov) &&
+	      GetLastError() == ERROR_LOCK_VIOLATION);
+	if (!kept_by_filter) {
+		get_log();
+		CHECK((e = find(LOCK, 1, NULL)) && e->status == 0, "%lx", e ? e->status : ~0);
+	}
+
+	/* cancelled */
+	clear_log();
+	ResetEvent(ov.hEvent);
+	CHECK(!LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov) && GetLastError() == ERROR_IO_PENDING);
+	CHECK(WaitForSingleObject(ov.hEvent, 100) == WAIT_TIMEOUT);
+	CHECK(CancelIoEx(a, &ov), "%lu", GetLastError());
+	CHECK(WaitForSingleObject(ov.hEvent, 10000) == WAIT_OBJECT_0);
+	CHECK(!GetOverlappedResult(a, &ov, &n, FALSE) && GetLastError() == ERROR_OPERATION_ABORTED, "%lu", GetLastError());
+	if (!kept_by_filter) {
+		get_log();
+		CHECK((e = find(LOCK, 1, NULL)) && e->status == 0xc0000120 /* STATUS_CANCELLED */, "%lx", e ? e->status : ~0);
+	}
+	CHECK(!CancelIoEx(a, &ov) && GetLastError() == ERROR_NOT_FOUND);
+
+	/* the owner closes the file */
+	ResetEvent(ov.hEvent);
+	CHECK(!LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov) && GetLastError() == ERROR_IO_PENDING);
+	CloseHandle(b);
+	CHECK(WaitForSingleObject(ov.hEvent, 10000) == WAIT_OBJECT_0);
+	CHECK(GetOverlappedResult(a, &ov, &n, FALSE), "%lu", GetLastError());
+	CloseHandle(a);
+	CloseHandle(ov.hEvent);
+	CloseHandle(ov2.hEvent);
+	CHECK(DeleteFileA(file(name)));
+	clear_log();
+}
+
+static void test_waiting_locks(void)
+{
+	test_lock_requests("plain lock.txt", 0);
+	test_lock_requests("locks.txt", 1);
+}
+
+/* programs that want to know what changes in a directory */
+static void open_watch(struct watch *w, const char *name, DWORD flags)
+{
+	memset(w, 0, sizeof(*w));
+	w->dir = open_file(name, FILE_LIST_DIRECTORY, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | flags);
+	CHECK(w->dir != INVALID_HANDLE_VALUE, "%s", name);
+	w->ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+}
+
+static void close_watch(struct watch *w)
+{
+	CloseHandle(w->dir);
+	CloseHandle(w->ov.hEvent);
+}
+
+static BOOL start_watch(struct watch *w, BOOL tree, DWORD filter)
+{
+	ResetEvent(w->ov.hEvent);
+	memset(w->buffer, 0xcc, sizeof(w->buffer));
+	return ReadDirectoryChangesW(w->dir, w->buffer, sizeof(w->buffer), tree, filter, NULL, &w->ov, NULL);
+}
+
+static int is_quiet(struct watch *w)
+{
+	return WaitForSingleObject(w->ov.hEvent, 300) == WAIT_TIMEOUT;
+}
+
+/* the result, as an error code */
+static DWORD get_result(struct watch *w)
+{
+	w->size = 0;
+	if (WaitForSingleObject(w->ov.hEvent, 10000))
+		return ERROR_TIMEOUT;
+	return GetOverlappedResult(w->dir, &w->ov, &w->size, FALSE) ? 0 : GetLastError();
+}
+
+static int is_change(const DWORD *buffer, DWORD size, DWORD action, const WCHAR *name)
+{
+	const FILE_NOTIFY_INFORMATION *info = (const FILE_NOTIFY_INFORMATION *)buffer;
+
+	return size >= offsetof(FILE_NOTIFY_INFORMATION, FileName) + wcslen(name) * 2 && info->Action == action &&
+	       info->FileNameLength == wcslen(name) * 2 && !memcmp(info->FileName, name, info->FileNameLength);
+}
+
+static struct entry *find_notify(int post)
+{
+	DWORD i;
+
+	for (i = 0; i < entry_count; i++)
+		if (entries[i].major == DIR && entries[i].minor == NOTIFY && entries[i].post == post && !entries[i].instance)
+			return &entries[i];
+	return NULL;
+}
+
+/* the filter hears about the end of a request that the program has seen already */
+static struct entry *wait_for_notify(void)
+{
+	struct entry *e;
+	DWORD i, size;
+
+	get_log();
+	for (i = 0; !(e = find_notify(1)) && i < 200; i++) {
+		Sleep(10);
+		size = 0;
+		if (command(CMD_LOG, entries + entry_count, sizeof(entries) - entry_count * sizeof(entries[0]), &size))
+			break;
+		entry_count += size / sizeof(entries[0]);
+	}
+	return e;
+}
+
+static DWORD WINAPI start_watch_thread(void *arg)
+{
+	return start_watch(arg, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
+}
+
+static DWORD WINAPI sync_watch_thread(void *arg)
+{
+	struct watch *w = arg;
+
+	w->error = ReadDirectoryChangesW(w->dir, w->buffer, sizeof(w->buffer), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME,
+					 &w->size, NULL, NULL) ? 0 : GetLastError();
+	return 0;
+}
+
+static DWORD done_error = ~0, done_size;
+static void WINAPI watch_done(DWORD error, DWORD size, OVERLAPPED *ov)
+{
+	done_error = error;
+	done_size = size;
+}
+
+static void test_notifications(void)
+{
+	const DWORD names = FILE_NOTIFY_CHANGE_FILE_NAME;
+	HANDLE find_change, iocp, thread;
+	struct counts before, now;
+	struct watch w, w2;
+	OVERLAPPED *ov;
+	struct entry *e;
+	ULONG_PTR key;
+	DWORD n;
+
+	CHECK(CreateDirectoryA(file("watch"), NULL));
+	open_watch(&w, "watch", FILE_FLAG_OVERLAPPED);
+	clear_log();
+	CHECK(start_watch(&w, TRUE, names), "%lu", GetLastError());
+	CHECK(is_quiet(&w));
+	get_log();
+	CHECK((e = find_notify(0)) && e->access == names && e->length == sizeof(w.buffer) && (e->flags & 1 /* SL_WATCH_TREE */) &&
+	      !wcsicmp(e->name, L"watch"));
+	CHECK(!find_notify(1));
+	write_file("watch\\new.txt", "new", 3);
+	CHECK(get_result(&w) == 0 && is_change(w.buffer, w.size, FILE_ACTION_ADDED, L"new.txt"), "%lu", w.size);
+	CHECK((e = wait_for_notify()) && e->status == 0 && e->information == w.size, "%lx", e ? e->status : ~0);
+
+	/* it has happened before the next request */
+	CHECK(DeleteFileA(file("watch\\new.txt")));
+	clear_log();
+	CHECK(start_watch(&w, TRUE, names));
+	CHECK(get_result(&w) == 0 && is_change(w.buffer, w.size, FILE_ACTION_REMOVED, L"new.txt"), "%lu", w.size);
+	CHECK((e = wait_for_notify()) && e->status == 0, "%lx", e ? e->status : ~0);
+
+	/* cancelled */
+	clear_log();
+	CHECK(start_watch(&w, FALSE, names));
+	CHECK(is_quiet(&w));
+	CHECK(CancelIoEx(w.dir, &w.ov), "%lu", GetLastError());
+	CHECK(get_result(&w) == ERROR_OPERATION_ABORTED, "%lu", GetLastError());
+	CHECK((e = wait_for_notify()) && e->status == 0xc0000120 && !(e->flags & 1), "%lx", e ? e->status : ~0);
+
+	/* CancelIo() and the end of the thread are the same */
+	clear_log();
+	CHECK(start_watch(&w, FALSE, names));
+	CHECK(CancelIo(w.dir));
+	CHECK(get_result(&w) == ERROR_OPERATION_ABORTED, "%lu", GetLastError());
+	thread = CreateThread(NULL, 0, start_watch_thread, &w, 0, NULL);
+	CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+	CloseHandle(thread);
+	CHECK(get_result(&w) == ERROR_OPERATION_ABORTED, "%lu", GetLastError());
+
+	/* the directory is closed */
+	clear_log();
+	CHECK(start_watch(&w, FALSE, names));
+	CHECK(is_quiet(&w));
+	CloseHandle(w.dir);
+	CHECK(WaitForSingleObject(w.ov.hEvent, 10000) == WAIT_OBJECT_0 && w.ov.Internal == 0x10b /* STATUS_NOTIFY_CLEANUP */,
+	      "%lx", (DWORD)w.ov.Internal);
+	CHECK((e = wait_for_notify()) && e->status == 0x10b, "%lx", e ? e->status : ~0);
+	CloseHandle(w.ov.hEvent);
+
+	/* two that watch the same directory, one of them with a completion port */
+	open_watch(&w, "watch", FILE_FLAG_OVERLAPPED);
+	open_watch(&w2, "watch", FILE_FLAG_OVERLAPPED);
+	iocp = CreateIoCompletionPort(w2.dir, NULL, 77, 0);
+	CHECK(iocp != NULL);
+	CHECK(start_watch(&w, FALSE, names) && start_watch(&w2, FALSE, names));
+	CHECK(!GetQueuedCompletionStatus(iocp, &n, &key, &ov, 300) && !ov);
+	write_file("watch\\both.txt", "", 0);
+	CHECK(get_result(&w) == 0 && is_change(w.buffer, w.size, FILE_ACTION_ADDED, L"both.txt"));
+	CHECK(GetQueuedCompletionStatus(iocp, &n, &key, &ov, 10000) && key == 77 && ov == &w2.ov &&
+	      is_change(w2.buffer, n, FILE_ACTION_ADDED, L"both.txt"));
+	close_watch(&w2);
+	CloseHandle(iocp);
+
+	/* with a completion routine */
+	CHECK(ReadDirectoryChangesW(w.dir, w.buffer, sizeof(w.buffer), FALSE, names, NULL, &w.ov, watch_done));
+	CHECK(!SleepEx(200, TRUE) && done_error == ~0);
+	CHECK(DeleteFileA(file("watch\\both.txt")));
+	CHECK(SleepEx(10000, TRUE) == WAIT_IO_COMPLETION && !done_error &&
+	      is_change(w.buffer, done_size, FILE_ACTION_REMOVED, L"both.txt"), "%lu", done_error);
+	close_watch(&w);
+
+	/* a thread that waits */
+	open_watch(&w, "watch", 0);
+	thread = CreateThread(NULL, 0, sync_watch_thread, &w, 0, NULL);
+	CHECK(WaitForSingleObject(thread, 300) == WAIT_TIMEOUT);
+	write_file("watch\\sync.txt", "", 0);
+	CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+	CloseHandle(thread);
+	CHECK(!w.error && is_change(w.buffer, w.size, FILE_ACTION_ADDED, L"sync.txt"), "%lu", w.error);
+	thread = CreateThread(NULL, 0, sync_watch_thread, &w, 0, NULL);
+	CHECK(WaitForSingleObject(thread, 300) == WAIT_TIMEOUT);
+	CHECK(CancelSynchronousIo(thread), "%lu", GetLastError());
+	CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0 && w.error == ERROR_OPERATION_ABORTED, "%lu", w.error);
+	CloseHandle(thread);
+	close_watch(&w);
+
+	/* without details */
+	find_change = FindFirstChangeNotificationA(file("watch"), FALSE, names);
+	CHECK(find_change != INVALID_HANDLE_VALUE);
+	CHECK(WaitForSingleObject(find_change, 200) == WAIT_TIMEOUT);
+	CHECK(DeleteFileA(file("watch\\sync.txt")));
+	CHECK(WaitForSingleObject(find_change, 10000) == WAIT_OBJECT_0);
+	CHECK(FindNextChangeNotification(find_change));
+	CHECK(WaitForSingleObject(find_change, 200) == WAIT_TIMEOUT);
+	CHECK(FindCloseChangeNotification(find_change));
+
+	/* the program is killed */
+	kill_waiter("watch");
+	CHECK((e = wait_for_notify()) && (e->status == 0xc0000120 || e->status == 0x10b), "%lx", e ? e->status : ~0);
+	watched = 0;
+	CHECK(RemoveDirectoryA(file("watch")));
+
+	/* the filter wants to know about directories only */
+	CHECK(CreateDirectoryA(file("short"), NULL));
+	open_watch(&w, "short", FILE_FLAG_OVERLAPPED);
+	CHECK(start_watch(&w, FALSE, names));
+	write_file("short\\file.txt", "", 0);
+	CHECK(is_quiet(&w));
+	CHECK(CreateDirectoryA(file("short\\dir"), NULL));
+	CHECK(get_result(&w) == 0 && is_change(w.buffer, w.size, FILE_ACTION_ADDED, L"dir"), "%lu", w.size);
+	close_watch(&w);
+	CHECK(DeleteFileA(file("short\\file.txt")) && RemoveDirectoryA(file("short\\dir")) && RemoveDirectoryA(file("short")));
+
+	/* the filter makes something up */
+	CHECK(CreateDirectoryA(file("virtual"), NULL));
+	open_watch(&w, "virtual", FILE_FLAG_OVERLAPPED);
+	CHECK(start_watch(&w, FALSE, names));
+	CHECK(get_result(&w) == 0 && is_change(w.buffer, w.size, FILE_ACTION_ADDED, VIRTUAL_CHANGE), "%lu", w.size);
+	close_watch(&w);
+	CHECK(RemoveDirectoryA(file("virtual")));
+
+	/* the filter keeps the request for a while */
+	get_counts(&before);
+	CHECK(CreateDirectoryA(file("queue"), NULL));
+	open_watch(&w, "queue", FILE_FLAG_OVERLAPPED);
+	CHECK(start_watch(&w, FALSE, names));
+	CHECK(is_quiet(&w));
+	CHECK(CancelIoEx(w.dir, &w.ov), "%lu", GetLastError());
+	CHECK(get_result(&w) == ERROR_OPERATION_ABORTED, "%lu", GetLastError());
+	CHECK(wait_count(&now.canceled, &now, before.canceled + 1), "%lu", now.canceled - before.canceled);
+	CHECK(start_watch(&w, FALSE, names));
+	CHECK(is_quiet(&w));
+	CHECK(command(CMD_RELEASE, NULL, 0, NULL) == S_OK);
+	CHECK(is_quiet(&w));
+	write_file("queue\\queued.txt", "", 0);
+	CHECK(get_result(&w) == 0 && is_change(w.buffer, w.size, FILE_ACTION_ADDED, L"queued.txt"), "%lu", w.size);
+	get_counts(&now);
+	CHECK(now.queued == before.queued + 2, "%lu", now.queued - before.queued);
+	/* or until the file is closed */
+	CHECK(start_watch(&w, FALSE, names));
+	CloseHandle(w.dir);
+	CHECK(WaitForSingleObject(w.ov.hEvent, 10000) == WAIT_OBJECT_0, "%lx", (DWORD)w.ov.Internal);
+	CHECK(wait_count(&now.canceled, &now, before.canceled + 2), "%lu", now.canceled - before.canceled);
+	CloseHandle(w.ov.hEvent);
+	CHECK(DeleteFileA(file("queue\\queued.txt")) && RemoveDirectoryA(file("queue")));
+	clear_log();
+}
+
+/* many requests that end in all possible ways at about the same time */
+static DWORD WINAPI notify_thread(void *arg)
+{
+	int i, nr = (INT_PTR)arg;
+	char name[30], new[40];
+	struct watch w;
+	DWORD error;
+
+	sprintf(name, "watch%d", nr);
+	CHECK(CreateDirectoryA(file(name), NULL));
+	for (i = 0; i < 60; i++) {
+		sprintf(new, "%s\\%d", name, i);
+		open_watch(&w, name, FILE_FLAG_OVERLAPPED);
+		CHECK(start_watch(&w, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME));
+		switch ((i + nr) % 4) {
+		case 0:
+			write_file(new, "", 0);
+			CHECK(get_result(&w) == 0 && w.size);
+			break;
+		case 1:
+			CancelIoEx(w.dir, &w.ov);
+			CHECK((error = get_result(&w)) == ERROR_OPERATION_ABORTED, "%lu", error);
+			break;
+		case 2:
+			write_file(new, "", 0);
+			CancelIoEx(w.dir, &w.ov);
+			error = get_result(&w);
+			CHECK(!error || error == ERROR_OPERATION_ABORTED, "%lu", error);
+			break;
+		case 3:
+			CloseHandle(w.dir);
+			CHECK(WaitForSingleObject(w.ov.hEvent, 10000) == WAIT_OBJECT_0);
+			CloseHandle(w.ov.hEvent);
+			continue;
+		}
+		close_watch(&w);
+		DeleteFileA(file(new));
+	}
+	CHECK(RemoveDirectoryA(file(name)));
+	return 0;
+}
+
+static void test_notify_threads(void)
+{
+	HANDLE threads[6];
+	int i;
+
+	for (i = 0; i < ARRAYSIZE(threads); i++)
+		threads[i] = CreateThread(NULL, 0, notify_thread, (void *)(INT_PTR)i, 0, NULL);
+	CHECK(WaitForMultipleObjects(ARRAYSIZE(threads), threads, TRUE, 120000) == WAIT_OBJECT_0);
+	for (i = 0; i < ARRAYSIZE(threads); i++)
+		CloseHandle(threads[i]);
+	clear_log();
+}
+
+static DWORD WINAPI close_thread(void *arg)
+{
+	Sleep(20);
+	CloseHandle(arg);
+	Sleep(500);
+	return 0;
+}
+
+/* a thread waits for the directory itself when another one closes it, like in FindCloseChangeNotification() */
+static void test_wait_for_closed_directory(void)
+{
+	HANDLE handles[2];
+	DWORD status;
+	int i;
+
+	CHECK(CreateDirectoryA(file("closed"), NULL));
+	for (i = 0; i < 5; i++) {
+		handles[0] = FindFirstChangeNotificationA(file("closed"), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
+		CHECK(handles[0] != INVALID_HANDLE_VALUE);
+		CHECK(WaitForSingleObject(handles[0], 0) == WAIT_TIMEOUT);
+		handles[1] = CreateThread(NULL, 0, close_thread, handles[0], 0, NULL);
+		SetLastError(0);
+		status = WaitForMultipleObjects(2, handles, FALSE, 10000);
+		CHECK(status == WAIT_OBJECT_0, "%ld", status);
+		CHECK(WaitForSingleObject(handles[1], 10000) == WAIT_OBJECT_0);
+		CloseHandle(handles[1]);
+	}
+	CHECK(RemoveDirectoryA(file("closed")));
+	clear_log();
+}
+
+/* How often has an instance seen this for a file that a driver works with? */
+static int count_entries(int instance, int major, const WCHAR *name, int generated)
+{
+	DWORD i;
+	int count = 0;
+
+	for (i = 0; i < entry_count; i++)
+		if (entries[i].instance == instance && entries[i].major == major && !entries[i].post &&
+		    entries[i].generated == generated && !wcsicmp(entries[i].name, name))
+			count++;
+	return count;
+}
+
+/* the filter works with a file itself */
+static void test_generated_io(void)
+{
+	static const struct {
+		int major, count;
+	} ops[] = {
+		{ CREATE, 1 }, { WRITE, 1 }, { READ, 4 }, { QUERY_INFO, 1 }, { FLUSH, 1 }, { FSCTL, 1 }, { SET_INFO, 1 },
+		{ CLEANUP, 1 }, { CLOSE, 1 },
+	};
+	int i, j, instance, first = -1, last = -1;
+	char buffer[20];
+	HRESULT hr;
+
+	write_file("target.txt", "target", 6);
+	write_file("below.txt", "not this one", 12);
+	write_file("late.txt", "0123456789", 10);
+	hr = FilterAttachAtAltitude(FILTER, drive, FLT_SECOND_ALTITUDE, L"second", 0, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	CHECK(DeleteFileA(file("target.txt")));
+	write_file("target.txt", "target", 6);
+
+	/* for the first instance, the second one and none */
+	for (i = 0; i < 3; i++) {
+		clear_log();
+		param = i;
+		CHECK(command(CMD_GENERATED, NULL, 0, NULL) == S_OK);
+		param = 0;
+		get_log();
+		for (instance = 0; instance < 2; instance++) {
+			for (j = 0; j < ARRAYSIZE(ops); j++) {
+				/* The file is opened without an instance in the last case, but the rest is done for the first
+				 * one that there is, and closing it is seen by all that have seen that it was opened. */
+				int all = ops[j].major == CREATE || ops[j].major == CLEANUP || ops[j].major == CLOSE;
+				int expected = i == 0 ? instance == 1 : i == 1 ? 0 : all ? 1 : -1;
+				int n = count_entries(instance, ops[j].major, L"generated.txt", all && ops[j].major != CREATE ? 0 : 1);
+
+				/* these two may come without a program or a mark */
+				if (ops[j].major == CLEANUP || ops[j].major == CLOSE)
+					n += count_entries(instance, ops[j].major, L"generated.txt", 1);
+				if (expected >= 0)
+					CHECK(n == expected * ops[j].count, "case %d, instance %d, operation %d: %d", i, instance,
+					      ops[j].major, n);
+			}
+		}
+	}
+
+	/* a file that is read by the first instance before the program gets it */
+	write_file("scan twice.txt", "nothing", 7);
+	clear_log();
+	CHECK(read_file("scan twice.txt", buffer, sizeof(buffer)) == 7);
+	get_log();
+	for (i = 0; i < entry_count; i++) {
+		if (entries[i].major == READ && entries[i].instance == 1 && entries[i].generated && first < 0)
+			first = i;
+		if (entries[i].major == CREATE && entries[i].instance == 1 && entries[i].post && last < 0)
+			last = i;
+	}
+	CHECK(last >= 0 && first > last, "%d, %d", first, last);
+	CHECK(count_entries(0, READ, L"scan twice.txt", 1) == 0);
+	CHECK(count_entries(1, READ, L"scan twice.txt", 1) == 1);
+	if (see_everything)
+		CHECK(count_entries(0, READ, L"scan twice.txt", 0) >= 1);
+
+	/* programs are sent to the other file, too */
+	CHECK(read_file("below.txt", buffer, sizeof(buffer)) == 6 && !memcmp(buffer, "target", 6));
+	hr = FilterDetach(FILTER, drive, L"second");
+	CHECK(hr == S_OK, "%lx", hr);
+	CHECK(read_file("below.txt", buffer, sizeof(buffer)) == 12);
+	CHECK(DeleteFileA(file("below.txt")) && DeleteFileA(file("target.txt")) && DeleteFileA(file("scan twice.txt")));
+	CHECK(DeleteFileA(file("late.txt")));
+	clear_log();
+}
+
+/* requests that haven't ended when the filter goes away */
+static void test_drain(void)
+{
+	OVERLAPPED ov = { 0 }, ov2 = { 0 };
+	struct counts before, now;
+	struct watch w, queued;
+	HANDLE a, b;
+	double start;
+	HRESULT hr;
+	DWORD n;
+
+	CHECK(CreateDirectoryA(file("watch"), NULL) && CreateDirectoryA(file("queue"), NULL));
+	open_watch(&w, "watch", FILE_FLAG_OVERLAPPED);
+	open_watch(&queued, "queue", FILE_FLAG_OVERLAPPED);
+	write_file("wants a lock.txt", "", 0);
+	a = open_file("wants a lock.txt", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_OVERLAPPED);
+	b = open_file("wants a lock.txt", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_OVERLAPPED);
+	ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+	ov2.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+	get_counts(&before);
+	CHECK(LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov) || GetLastError() == ERROR_IO_PENDING);
+	CHECK(!LockFileEx(b, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov2) && GetLastError() == ERROR_IO_PENDING);
+	CHECK(start_watch(&w, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME));
+	CHECK(start_watch(&queued, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME));
+	CHECK(is_quiet(&w) && is_quiet(&queued));
+
+	start = seconds();
+	hr = FilterDetach(FILTER, drive, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	CHECK(seconds() - start < 5, "%.1f", seconds() - start);
+	get_counts(&now);
+	CHECK(now.drained >= before.drained + 2, "%lu", now.drained - before.drained);
+	CHECK(is_quiet(&w) && is_quiet(&queued));
+
+	/* the program doesn't notice it */
+	write_file("watch\\new.txt", "", 0);
+	CHECK(get_result(&w) == 0 && is_change(w.buffer, w.size, FILE_ACTION_ADDED, L"new.txt"), "%lu", w.size);
+	write_file("queue\\new.txt", "", 0);
+	CHECK(get_result(&queued) == 0 && is_change(queued.buffer, queued.size, FILE_ACTION_ADDED, L"new.txt"), "%lu", queued.size);
+	CHECK(WaitForSingleObject(ov2.hEvent, 100) == WAIT_TIMEOUT);
+	CHECK(UnlockFileEx(a, 0, 10, 0, &ov));
+	CHECK(WaitForSingleObject(ov2.hEvent, 10000) == WAIT_OBJECT_0 && GetOverlappedResult(b, &ov2, &n, FALSE));
+	close_watch(&w);
+	close_watch(&queued);
+	CloseHandle(a);
+	CloseHandle(b);
+	CloseHandle(ov.hEvent);
+	CloseHandle(ov2.hEvent);
+	hr = FilterAttach(FILTER, drive, NULL, 0, NULL);
+	CHECK(hr == S_OK, "%lx", hr);
+	CHECK(DeleteFileA(file("wants a lock.txt")));
+	CHECK(DeleteFileA(file("watch\\new.txt")) && RemoveDirectoryA(file("watch")));
+	CHECK(DeleteFileA(file("queue\\new.txt")) && RemoveDirectoryA(file("queue")));
+	clear_log();
+}
+
+/* a handle that isn't a file is no directory */
+static void test_other_handles(void)
+{
+	static NTSTATUS without_filter;
+	typedef NTSTATUS (WINAPI *create_file_fn)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *,
+						  ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+	create_file_fn create_file = (create_file_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCreateFile");
+	UNICODE_STRING name = { 10, 12, (WCHAR *)L"a.txt" };
+	HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL), handle = NULL;
+	OBJECT_ATTRIBUTES attr;
+	IO_STATUS_BLOCK io;
+	NTSTATUS status;
+
+	InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, event, NULL);
+	status = create_file(&handle, GENERIC_READ | SYNCHRONIZE, &attr, &io, NULL, 0, 7, FILE_OPEN, 0, NULL, 0);
+	/* the first time it is called before the filter is loaded */
+	if (!without_filter)
+		without_filter = status;
+	CHECK(status < 0 && status == without_filter, "%lx, %lx", status, without_filter);
+	CHECK(!FlushFileBuffers(event) && GetLastError() == ERROR_INVALID_HANDLE, "%lu", GetLastError());
+	CHECK(!LockFile(event, 0, 0, 1, 0) && GetLastError() == ERROR_INVALID_HANDLE, "%lu", GetLastError());
+	CloseHandle(event);
 }
 
 static DWORD WINAPI busy_thread(void *arg)
@@ -1328,6 +1936,38 @@ static int run_times(void)
 	return finish("filter");
 }
 
+static int run_program(void)
+{
+	PROCESS_INFORMATION pi;
+	STARTUPINFOA si = { sizeof(si) };
+	char *cmd = strstr(GetCommandLineA(), " run ");
+	DWORD code = 1;
+
+	CHECK(CreateDirectoryA(dir, NULL));
+	RUN(test_load);
+	if (port && cmd) {
+		SetEnvironmentVariableA("TEMP", dir);
+		SetEnvironmentVariableA("TMP", dir);
+		CHECK(CreateProcessA(NULL, cmd + 5, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+		watched = pi.dwProcessId;
+		clear_log();
+		ResumeThread(pi.hThread);
+		WaitForSingleObject(pi.hProcess, INFINITE);
+		GetExitCodeProcess(pi.hProcess, &code);
+		get_log();
+		CHECK(entry_count != 0);
+		CloseHandle(pi.hProcess);
+		CloseHandle(pi.hThread);
+		printf("exit code %lu\n", code);
+		RUN(test_report);
+		CloseHandle(port);
+		CHECK(FilterUnload(FILTER) == S_OK);
+	}
+	delete_dir(dir);
+	delete_service(OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS));
+	return finish("filter");
+}
+
 int main(int argc, char **argv)
 {
 	HANDLE token;
@@ -1338,6 +1978,11 @@ int main(int argc, char **argv)
 	if (argc > 2 && !strcmp(argv[1], "wait"))
 		return wait_for_file(argv[2]);
 
+	/* The copy that a filter doesn't let start, see test_refuse(): it must not run all of this again if it starts. */
+	GetModuleFileNameA(NULL, self, sizeof(self));
+	if (strstr(self, "noexec.exe"))
+		return 1;
+
 	see_everything = driver_bits >= bits;
 
 	/* needed to load filters */
@@ -1346,7 +1991,6 @@ int main(int argc, char **argv)
 	privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
 	AdjustTokenPrivileges(token, FALSE, &privilege, 0, NULL, NULL);
 
-	GetModuleFileNameA(NULL, self, sizeof(self));
 	GetWindowsDirectoryA(dir, sizeof(dir));
 	drive[0] = dir[0];
 	strcpy(dir + 3, "lswflt");
@@ -1357,7 +2001,10 @@ int main(int argc, char **argv)
 		delete_dir(dir);
 		if (argc > 1 && !strcmp(argv[1], "time"))
 			return run_times();
+		if (argc > 2 && !strcmp(argv[1], "run"))
+			return run_program();
 		CHECK(CreateDirectoryA(dir, NULL));
+		RUN(test_other_handles);
 		RUN(test_load);
 		if (port && repeat) {
 			while (repeat--) {
@@ -1384,11 +2031,19 @@ int main(int argc, char **argv)
 			if (see_everything) {
 				RUN(test_locks);
 				RUN(test_cancel);
+				RUN(test_waiting_locks);
+				RUN(test_notifications);
+				RUN(test_notify_threads);
+				RUN(test_wait_for_closed_directory);
 			}
 			RUN(test_threads);
+			RUN(test_other_handles);
 			if (see_everything)
 				RUN(test_slow_close);
 			RUN(test_instances);
+			RUN(test_generated_io);
+			if (see_everything)
+				RUN(test_drain);
 			RUN(test_detach);
 			RUN(test_report);
 			RUN(test_unload);

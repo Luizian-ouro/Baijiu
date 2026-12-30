@@ -235,6 +235,7 @@ static void do_handle(struct rng *r)
 {
 	struct lsw_handle_close_args close_args = { rnd(r) % 8, -1 };
 	struct lsw_handle_count_args count = { val(r) };
+	struct lsw_closed closed[LSW_MAX_CLOSED];
 	struct lsw_handle_id id;
 	struct lsw_handle_args h;
 	int i;
@@ -247,7 +248,7 @@ static void do_handle(struct rng *r)
 			.type = rnd(r) % 64 ? 1 + rnd(r) % 3 : val(r), .count = val(r), .param = val(r),
 		};
 		id = (struct lsw_handle_id){ h.table, h.index };
-		switch (rnd(r) % 12) {
+		switch (rnd(r) % 16) {
 		case 0: ioctl(fd, LSW_IOC_SERVER_CREATE_TABLE); break;
 		case 1:
 			if (rnd(r) % 8 == 0)
@@ -259,6 +260,9 @@ static void do_handle(struct rng *r)
 		case 5: ioctl(fd, LSW_IOC_SERVER_FREE_HANDLE, bad(r, &id)); break;
 		case 6: ioctl(fd, LSW_IOC_SERVER_COUNT_HANDLES, bad(r, &count)); break;
 		case 7: case 8: case 9: ioctl(fd, LSW_IOC_CREATE_HANDLE, bad(r, &h)); break;
+		case 10: ioctl(fd, LSW_IOC_SERVER_KEEP_HANDLE, bad(r, &id)); break;
+		case 11: ioctl(fd, LSW_IOC_SERVER_KEEP_HANDLES); break;
+		case 12: case 13: ioctl(fd, LSW_IOC_SERVER_GET_CLOSED, bad(r, closed)); break;
 		default:
 			if (rnd(r) % 4 == 0)	/* the one whose number we take is gone */
 				close_args.fd = __atomic_exchange_n(&fds[rnd(r) % NFDS], -1,
@@ -279,11 +283,13 @@ static void do_call(struct rng *r)
 	struct lsw_call_args call = {
 		.request = bad(r, buf), .vecs = bad(r, vec), .reply = bad(r, out),
 		.reply_data = bad(r, out + 64), .reply_max = rnd(r) % 4 ? rnd(r) % 64 : val(r),
-		.count = rnd(r) % 16 ? rnd(r) % 4 : val(r), .flags = rnd(r) % 16 ? rnd(r) % 4 : val(r),
+		.count = rnd(r) % 16 ? rnd(r) % 4 : val(r), .flags = rnd(r) % 16 ? rnd(r) % 8 : val(r),
 		.fd = -1,
 		.sigmask = rnd(r) % 4 ? 0 : rnd(r) & ~(1ull << (SIGALRM - 1)),
 	};
+	struct lsw_closed closed[LSW_MAX_CLOSED];
 	struct lsw_serve_args serve = {
+		.closed = bad(r, closed), .late = rnd(r) % 8,
 		.reply = bad(r, buf), .reply_data = bad(r, buf), .request = bad(r, out),
 		.timeout = rnd(r) % 2000000,
 		.reply_size = rnd(r) % 16 ? rnd(r) % 2000 : val(r),
@@ -309,13 +315,21 @@ static void do_call(struct rng *r)
 			vec[i].base = bad(r, buf);
 			vec[i].size = rnd(r) % 16 ? rnd(r) % 300 : val(r);
 		}
+		if (call.flags & LSW_CALL_CLOSE) {
+			call.close = rnd(r) % 16 ? rnd(r) % 8 : val(r);
+			if (rnd(r) % 16)
+				call.flags &= ~LSW_CALL_FD;
+		}
 		ioctl(fd, LSW_IOC_CALL, bad(r, &call));
-		replace(r, call.fd);
+		if (!(call.flags & LSW_CALL_CLOSE))
+			replace(r, call.fd);
 		break;
 	default:
 		for (i = 0; i < 64; i++) {
-			if (ioctl(fd, LSW_IOC_SERVER_SERVE, &serve) && errno != EFAULT && errno != EOPNOTSUPP)
+			if (ioctl(fd, rnd(r) % 16 ? LSW_IOC_SERVER_SERVE : LSW_IOC_SERVER_SERVE0, &serve) &&
+			    errno != EFAULT && errno != EOPNOTSUPP)
 				break;
+			serve.late = rnd(r) % 4 ? rnd(r) % 8 : val(r);
 			serve.reply_fd = rnd(r) % 2 ? 0 : pick(r) + 1;
 			if (rnd(r) % 16 == 0)
 				serve.id = rnd(r) % 8;

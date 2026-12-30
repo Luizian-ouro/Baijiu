@@ -133,6 +133,8 @@ struct lsw_handles *lsw_handles_alloc(struct lsw_inst *inst);
 void lsw_handles_destroy(struct lsw_handles *h);
 void lsw_handles_get(struct lsw_handles *h);
 void lsw_handles_put(struct lsw_handles *h);
+void lsw_handles_set_id(struct lsw_handles *h, u32 id);
+u32 lsw_handles_id(struct lsw_handles *h);
 long lsw_handle_create(struct lsw_handles *h, void __user *argp);
 long lsw_handle_close(struct lsw_handles *h, void __user *argp);
 long lsw_handle_take(struct lsw_handles *h, struct lsw_handle_args *args, bool next,
@@ -140,6 +142,9 @@ long lsw_handle_take(struct lsw_handles *h, struct lsw_handle_args *args, bool n
 long lsw_handle_reserve(struct lsw_handles *h, u32 index);
 long lsw_handle_free(struct lsw_handles *h, u32 index);
 long lsw_handle_count(struct lsw_handles *h, struct lsw_handle_count_args *args);
+void lsw_handle_set_late(struct lsw_handles *h, u32 nr);
+bool lsw_handle_clear_late(struct lsw_handles *h, u32 nr);
+void lsw_handles_clear_late(struct lsw_handles *h);
 
 /* lsw_binfmt.c */
 void lsw_binfmt_init(void);
