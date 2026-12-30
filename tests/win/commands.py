@@ -3590,6 +3590,17 @@ def test_powershell(d):
     ps(1, 'This script needs PowerShell 7: Foo-Bar is not known.\n', "iex 'Foo-Bar'; 'x'")
 
 
+def test_msiexec(d):
+    """the errors that scripts know"""
+    write(d + '/text.msi', b'no package')
+    cases = (('/i missing.msi', 1619), ('/i C:\\no\\directory\\missing.msi', 1619), ('/x missing.msi', 1619), ('/i text.msi', 1620),
+             ('/p missing.msp', 1635), ('/p text.msi', 1636), ('/x {5C2A0E1B-7E0F-4B3C-9C57-0E1D2F3A4B5C}', 1605))
+    lines = ['@echo off'] + ['start /wait msiexec %s /qn\necho %%errorlevel%%' % args for args, _ in cases]
+    write(d + '/msi.cmd', '\n'.join(lines) + '\n')
+    out = run('cmd', '/c', 'msi.cmd', cwd=d)[1].split()
+    check(out == [str(code) for _, code in cases], 'msiexec: %r' % out)
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
@@ -3597,7 +3608,7 @@ def main():
                              'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'diskimage', 'mode', 'powershell']
+                             'diskimage', 'mode', 'powershell', 'msiexec']
     for name in names:
         test = globals()['test_' + name]
         before = failures
