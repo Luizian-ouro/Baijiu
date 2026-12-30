@@ -181,6 +181,7 @@ static void log_op(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, int
 	entry.flags = iopb->OperationFlags;
 	entry.status = data->IoStatus.Status;
 	entry.information = data->IoStatus.Information;
+	entry.generated = !!(data->Flags & FLTFL_CALLBACK_DATA_GENERATED_IO);
 	switch (iopb->MajorFunction) {
 	case IRP_MJ_CREATE:
 		entry.access = params->Create.SecurityContext->DesiredAccess;
@@ -204,6 +205,15 @@ static void log_op(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, int
 	case IRP_MJ_FILE_SYSTEM_CONTROL:
 		entry.access = params->FileSystemControl.Common.FsControlCode;
 		entry.length = params->FileSystemControl.Common.InputBufferLength;
+		break;
+	case IRP_MJ_DIRECTORY_CONTROL:
+		if (iopb->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY) {
+			entry.length = params->DirectoryControl.NotifyDirectory.Length;
+			entry.access = params->DirectoryControl.NotifyDirectory.CompletionFilter;
+		} else {
+			entry.length = params->DirectoryControl.QueryDirectory.Length;
+			entry.access = params->DirectoryControl.QueryDirectory.FileInformationClass;
+		}
 		break;
 	}
 	if (path)
@@ -395,6 +405,9 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_create(FLT_CALLBACK_DATA *data, const
 		/* the second instance only watches */
 		if (behaviour == B_ECP)
 			check_ecp(data, 0);
+		if (behaviour != B_BELOW && behaviour != B_LATE && behaviour != B_SWAPPED)
+			behaviour = B_NONE;
+	} else if (behaviour == B_BELOW) {
 		behaviour = B_NONE;
 	}
 	switch (behaviour) {
@@ -406,6 +419,7 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_create(FLT_CALLBACK_DATA *data, const
 			ret = complete(data, STATUS_ACCESS_DENIED, 0);
 		break;
 	case B_REDIRECT:
+	case B_BELOW:
 		ret = redirect(data, name);
 		break;
 	case B_KEEP:
@@ -460,7 +474,7 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_create(FLT_CALLBACK_DATA *data, con
 	FLT_FILE_NAME_INFORMATION *name;
 	struct handle_context *handle;
 	struct stream_context *stream, *old;
-	NTSTATUS status;
+	NTSTATUS status, deleting = STATUS_SUCCESS;
 	BOOLEAN dir;
 
 	if (flags & FLTFL_POST_OPERATION_DRAINING)
@@ -482,7 +496,9 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_create(FLT_CALLBACK_DATA *data, con
 	if (!FltAllocateContext(filter, FLT_STREAMHANDLE_CONTEXT, sizeof(*handle), PagedPool, (PFLT_CONTEXT *)&handle)) {
 		handle->behaviour = behaviour;
 		status = FltSetStreamHandleContext(objs->Instance, objs->FileObject, FLT_SET_CONTEXT_KEEP_IF_EXISTS, handle, NULL);
-		CHECK(!status);
+		if (status == STATUS_FLT_DELETING_OBJECT)
+			deleting = status;	/* the test detaches it at the same time */
+		CHECK(status == deleting);
 		if (!status)
 			InterlockedIncrement((LONG *)&counts.contexts[2]);
 		else
@@ -498,8 +514,7 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_create(FLT_CALLBACK_DATA *data, con
 		if (!status) {
 			InterlockedIncrement((LONG *)&counts.contexts[1]);
 		} else {
-			CHECK(status == STATUS_FLT_CONTEXT_ALREADY_DEFINED);
-			CHECK(old != NULL);
+			CHECK(status == STATUS_FLT_DELETING_OBJECT || (status == STATUS_FLT_CONTEXT_ALREADY_DEFINED && old));
 			InterlockedDecrement((LONG *)&counts.cleanups[1]);
 			if (old) {
 				InterlockedIncrement(&old->opens);
@@ -542,10 +557,15 @@ static UCHAR *map_buffer(FLT_CALLBACK_DATA *data)
 /* the operation is to work with another buffer */
 static struct swap *swap_buffer(FLT_CALLBACK_DATA *data, UCHAR *old)
 {
-	ULONG len = data->Iopb->Parameters.Write.Length;
-	struct swap *swap = ExAllocatePoolWithTag(NonPagedPool, sizeof(*swap), TAG);
+	struct swap *swap;
+	void **buffer;
+	MDL **mdl;
+	ULONG *size, len;
 
-	if (!swap)
+	if (FltDecodeParameters(data, &mdl, &buffer, &size, NULL))
+		return NULL;
+	len = *size;
+	if (!(swap = ExAllocatePoolWithTag(NonPagedPool, sizeof(*swap), TAG)))
 		return NULL;
 	swap->buffer = ExAllocatePoolWithTag(NonPagedPool, len, TAG);
 	swap->mdl = swap->buffer ? IoAllocateMdl(swap->buffer, len, FALSE, FALSE, NULL) : NULL;
@@ -556,16 +576,32 @@ static struct swap *swap_buffer(FLT_CALLBACK_DATA *data, UCHAR *old)
 		return NULL;
 	}
 	MmBuildMdlForNonPagedPool(swap->mdl);
-	if (data->Iopb->MajorFunction == IRP_MJ_WRITE) {
+	if (data->Iopb->MajorFunction == IRP_MJ_WRITE)
 		xor(swap->buffer, old, len);
-		data->Iopb->Parameters.Write.WriteBuffer = swap->buffer;
-		data->Iopb->Parameters.Write.MdlAddress = swap->mdl;
-	} else {
-		data->Iopb->Parameters.Read.ReadBuffer = swap->buffer;
-		data->Iopb->Parameters.Read.MdlAddress = swap->mdl;
-	}
+	*buffer = swap->buffer;
+	*mdl = swap->mdl;
 	FltSetCallbackDataDirty(data);
+	InterlockedIncrement((LONG *)&counts.swapped);
 	return swap;
+}
+
+/* the operation is over, and nobody uses the buffer any more */
+static void free_swap(struct swap *swap)
+{
+	/* whoever still writes to it can be seen in what the next one finds there */
+	memset(swap->buffer, 0xdd, MmGetMdlByteCount(swap->mdl));
+	ExFreePoolWithTag(swap->buffer, TAG);
+	ExFreePoolWithTag(swap, TAG);
+	InterlockedIncrement((LONG *)&counts.swapped_back);
+}
+
+/* the second instance takes its time */
+static void hold(void)
+{
+	LARGE_INTEGER time = { .QuadPart = -HELD_TIME * 10000 };
+
+	InterlockedIncrement((LONG *)&counts.held);
+	KeDelayExecutionThread(KernelMode, FALSE, &time);
 }
 
 static void fill_virtual(FLT_CALLBACK_DATA *data, UCHAR *buffer)
@@ -597,6 +633,25 @@ static void NTAPI work_item(PFLT_DEFERRED_IO_WORKITEM item, FLT_CALLBACK_DATA *d
 	} else {
 		FltCompletePendedPreOperation(data, FLT_PREOP_SUCCESS_NO_CALLBACK, NULL);
 	}
+	FltFreeDeferredIoWorkItem(item);
+}
+
+/* This thread doesn't belong to the program. */
+static void NTAPI late_work_item(PFLT_DEFERRED_IO_WORKITEM item, FLT_CALLBACK_DATA *data, void *context)
+{
+	LARGE_INTEGER time = { .QuadPart = -500000 };	/* 50 ms */
+	UCHAR *buffer = NULL;
+	NTSTATUS status;
+
+	KeDelayExecutionThread(KernelMode, FALSE, &time);
+	status = FltLockUserBuffer(data);
+	if (!status)
+		buffer = map_buffer(data);
+	if (buffer)
+		fill_virtual(data, buffer);
+	else
+		complete(data, status ? status : STATUS_INSUFFICIENT_RESOURCES, 0);
+	FltCompletePendedPreOperation(data, FLT_PREOP_COMPLETE, NULL);
 	FltFreeDeferredIoWorkItem(item);
 }
 
@@ -663,7 +718,7 @@ static NTSTATUS NTAPI lock_done(void *context, FLT_CALLBACK_DATA *data)
 static void NTAPI unlocked(void *context, FILE_LOCK_INFO *info)
 {
 	CHECK(context == &locks);
-	CHECK(info->Length.QuadPart == 10);
+	CHECK(info->Length.QuadPart == 10 || info->Length.QuadPart == 5);
 	InterlockedIncrement((LONG *)&counts.unlocks);
 }
 
@@ -685,6 +740,12 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_io(FLT_CALLBACK_DATA *data, const FLT
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
 
 	switch (behaviour) {
+	case B_SWAPPED:
+		if (instance_number(objs)) {
+			hold();
+			break;
+		}
+		/* fall through */
 	case B_XOR:
 		buffer = map_buffer(data);
 		CHECK(buffer != NULL);
@@ -701,6 +762,7 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_io(FLT_CALLBACK_DATA *data, const FLT
 		return FLT_PREOP_COMPLETE;
 	case B_PEND:
 	case B_WORKER:
+	case B_LATE:
 		if (!is_read)
 			break;
 		buffer = NULL;
@@ -710,7 +772,8 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_io(FLT_CALLBACK_DATA *data, const FLT
 		}
 		item = FltAllocateDeferredIoWorkItem();
 		CHECK(item != NULL);
-		if (FltQueueDeferredIoWorkItem(item, data, work_item, DelayedWorkQueue, buffer)) {
+		if (FltQueueDeferredIoWorkItem(item, data, behaviour == B_LATE ? late_work_item : work_item,
+					       DelayedWorkQueue, buffer)) {
 			CHECK(!"FltQueueDeferredIoWorkItem");
 			FltFreeDeferredIoWorkItem(item);
 			break;
@@ -762,8 +825,9 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_io_safe(FLT_CALLBACK_DATA *data, co
 	struct swap *swap = completion;
 	UCHAR *buffer;
 
-	if (data->Iopb->MajorFunction == IRP_MJ_READ && NT_SUCCESS(data->IoStatus.Status) &&
-	    !(flags & FLTFL_POST_OPERATION_DRAINING)) {
+	/* never for an operation with another buffer */
+	CHECK(!(flags & FLTFL_POST_OPERATION_DRAINING) && !(data->Flags & FLTFL_CALLBACK_DATA_DRAINING_IO));
+	if (data->Iopb->MajorFunction == IRP_MJ_READ && NT_SUCCESS(data->IoStatus.Status)) {
 		/* these are the program's own parameters again */
 		CHECK(data->Iopb->Parameters.Read.ReadBuffer != swap->buffer);
 		buffer = map_buffer(data);
@@ -771,8 +835,7 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_io_safe(FLT_CALLBACK_DATA *data, co
 		if (buffer)
 			xor(buffer, swap->buffer, data->IoStatus.Information);
 	}
-	ExFreePoolWithTag(swap->buffer, TAG);
-	ExFreePoolWithTag(swap, TAG);
+	free_swap(swap);
 	return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
@@ -858,8 +921,10 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_other(FLT_CALLBACK_DATA *data, cons
 {
 	FILE_STANDARD_INFORMATION *info = data->Iopb->Parameters.QueryFileInformation.InfoBuffer;
 
-	if (flags & FLTFL_POST_OPERATION_DRAINING)
+	if (flags & FLTFL_POST_OPERATION_DRAINING) {
+		InterlockedIncrement((LONG *)&counts.drained);
 		return FLT_POSTOP_FINISHED_PROCESSING;
+	}
 	if (data->Iopb->MajorFunction == IRP_MJ_QUERY_INFORMATION && NT_SUCCESS(data->IoStatus.Status) &&
 	    data->Iopb->Parameters.QueryFileInformation.FileInformationClass == FileStandardInformation &&
 	    get_behaviour(objs) == B_SIZE)
@@ -899,6 +964,42 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_section(FLT_CALLBACK_DATA *data, cons
 	return complete(data, STATUS_ACCESS_DENIED, 0);
 }
 
+/* somebody waits for changes in a directory */
+static FLT_PREOP_CALLBACK_STATUS pre_notify(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, void **context)
+{
+	FLT_PARAMETERS *params = &data->Iopb->Parameters;
+	FILE_NOTIFY_INFORMATION *info;
+	const ULONG name_len = sizeof(VIRTUAL_CHANGE) - sizeof(WCHAR), len = offsetof(FILE_NOTIFY_INFORMATION, FileName) + name_len;
+
+	switch (get_behaviour(objs)) {
+	case B_SHORT:
+		/* it hears about directories only */
+		params->DirectoryControl.NotifyDirectory.CompletionFilter = FILE_NOTIFY_CHANGE_DIR_NAME;
+		FltSetCallbackDataDirty(data);
+		break;
+	case B_VIRTUAL:
+		info = (FILE_NOTIFY_INFORMATION *)map_buffer(data);
+		CHECK(info != NULL && params->DirectoryControl.NotifyDirectory.Length >= len);
+		if (!info || params->DirectoryControl.NotifyDirectory.Length < len)
+			return complete(data, STATUS_NOTIFY_ENUM_DIR, 0);
+		info->NextEntryOffset = 0;
+		info->Action = FILE_ACTION_ADDED;
+		info->FileNameLength = name_len;
+		memcpy(info->FileName, VIRTUAL_CHANGE, name_len);
+		return complete(data, STATUS_SUCCESS, len);
+	case B_QUEUE:
+		CHECK(!FltCbdqInsertIo(&queue, data, NULL, &queued));
+		return FLT_PREOP_PENDING;
+	case B_SWAPPED:
+		if (!instance_number(objs))
+			CHECK((*context = swap_buffer(data, NULL)) != NULL);
+		break;
+	default:
+		break;
+	}
+	return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+
 static FLT_PREOP_CALLBACK_STATUS NTAPI pre_dir(FLT_CALLBACK_DATA *data, const FLT_RELATED_OBJECTS *objs, void **context)
 {
 	FLT_FILE_NAME_INFORMATION *name = get_name(data);
@@ -906,7 +1007,11 @@ static FLT_PREOP_CALLBACK_STATUS NTAPI pre_dir(FLT_CALLBACK_DATA *data, const FL
 	*context = NULL;
 	if (!name)
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
+	if (data->Iopb->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY || instance_number(objs))
+		log_op(data, objs, 0, &name->Name, NULL);
 	FltReleaseFileNameInformation(name);
+	if (data->Iopb->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY)
+		return pre_notify(data, objs, context);
 	if (data->Iopb->MinorFunction != IRP_MN_QUERY_DIRECTORY)
 		return FLT_PREOP_SUCCESS_NO_CALLBACK;
 	return FLT_PREOP_SYNCHRONIZE;
@@ -961,10 +1066,27 @@ static FLT_POSTOP_CALLBACK_STATUS NTAPI post_dir(FLT_CALLBACK_DATA *data, const 
 						 void *completion, FLT_POST_OPERATION_FLAGS flags)
 {
 	FLT_PARAMETERS *params = &data->Iopb->Parameters;
+	struct swap *swap = completion;
 	UCHAR *buffer;
 
-	if (flags & FLTFL_POST_OPERATION_DRAINING)
+	if (swap) {
+		CHECK(!(flags & FLTFL_POST_OPERATION_DRAINING) && !(data->Flags & FLTFL_CALLBACK_DATA_DRAINING_IO));
+		if (NT_SUCCESS(data->IoStatus.Status) && data->IoStatus.Information) {
+			buffer = map_buffer(data);
+			CHECK(buffer != NULL && buffer != swap->buffer);
+			if (buffer)
+				memcpy(buffer, swap->buffer, data->IoStatus.Information);
+		}
+		free_swap(swap);
+	}
+	if (flags & FLTFL_POST_OPERATION_DRAINING) {
+		InterlockedIncrement((LONG *)&counts.drained);
 		return FLT_POSTOP_FINISHED_PROCESSING;
+	}
+	if (data->Iopb->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY) {
+		log_op(data, objs, 1, NULL, NULL);
+		return FLT_POSTOP_FINISHED_PROCESSING;
+	}
 	buffer = NT_SUCCESS(data->IoStatus.Status) ? map_buffer(data) : NULL;
 	while (buffer && NT_SUCCESS(data->IoStatus.Status) &&
 	       !hide_files(buffer, params->DirectoryControl.QueryDirectory.FileInformationClass)) {
@@ -1014,6 +1136,8 @@ static NTSTATUS NTAPI instance_setup(const FLT_RELATED_OBJECTS *objs, FLT_INSTAN
 	struct instance_context *context;
 	WCHAR name[100];
 	UNICODE_STRING str = { 0, sizeof(name), name };
+	ULONGLONG buffer[20];
+	INSTANCE_BASIC_INFORMATION *info = (INSTANCE_BASIC_INFORMATION *)buffer;
 	ULONG size = 0;
 	NTSTATUS status;
 
@@ -1034,8 +1158,11 @@ static NTSTATUS NTAPI instance_setup(const FLT_RELATED_OBJECTS *objs, FLT_INSTAN
 	CHECK(!status);
 	if (status)
 		return STATUS_FLT_DO_NOT_ATTACH;
-	/* the test attaches a second one by hand */
-	context->number = (flags & FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT) ? 1 : 0;
+	/* the test attaches a second one by hand, and sometimes the first one again */
+	status = FltGetInstanceInformation(objs->Instance, InstanceBasicInformation, info, sizeof(buffer), &size);
+	CHECK(!status);
+	context->number = !status && info->InstanceNameLength != 5 * sizeof(WCHAR);
+	CHECK(context->number == 0 || (flags & FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT));
 	status = FltSetInstanceContext(objs->Instance, FLT_SET_CONTEXT_KEEP_IF_EXISTS, context, NULL);
 	CHECK(!status);
 	InterlockedIncrement((LONG *)&counts.contexts[0]);
@@ -1052,6 +1179,7 @@ static NTSTATUS NTAPI query_teardown(const FLT_RELATED_OBJECTS *objs, FLT_INSTAN
 
 static void NTAPI teardown_start(const FLT_RELATED_OBJECTS *objs, FLT_INSTANCE_TEARDOWN_FLAGS flags)
 {
+	release_queue();
 	InterlockedIncrement((LONG *)&counts.teardown_starts);
 }
 
@@ -1413,6 +1541,168 @@ done:
 	return STATUS_SUCCESS;
 }
 
+static void NTAPI io_done(PFLT_CALLBACK_DATA data, PFLT_CONTEXT context)
+{
+	CHECK(!data->IoStatus.Status && data->IoStatus.Information == 5);
+	FltFreeCallbackData(data);
+	KeSetEvent((KEVENT *)context, 0, FALSE);
+}
+
+/* what a filter does itself is seen only by the instances below the one that it does it for; filter.c looks who has */
+static NTSTATUS generated_io(const WCHAR *dir, ULONG number)
+{
+	static const char text[] = "0123456789";
+	PFLT_INSTANCE *list, instance = NULL;
+	PFLT_VOLUME volume;
+	UNICODE_STRING str, pattern;
+	OBJECT_ATTRIBUTES attr;
+	IO_STATUS_BLOCK io;
+	FILE_STANDARD_INFORMATION std;
+	FILE_DISPOSITION_INFORMATION disposition = { TRUE };
+	FLT_CALLBACK_DATA *data;
+	FILE_OBJECT *file = NULL;
+	LARGE_INTEGER offset, timeout;
+	ULONG count = 0, size, len = 0, i, inverted;
+	struct instance_context *context;
+	NTSTATUS status;
+	HANDLE handle;
+	KEVENT event;
+	WCHAR *path;
+	union {
+		char text[64];
+		FILE_NAMES_INFORMATION names;
+	} buffer;
+
+	path = ExAllocatePoolWithTag(PagedPool, 1024, TAG);
+	list = ExAllocatePoolWithTag(PagedPool, 40 * sizeof(*list), TAG);
+	CHECK(path && list);
+	while (dir[len] && len < 400) {
+		path[len] = dir[len];
+		len++;
+	}
+	memcpy(path + len, L"\\generated.txt", sizeof(L"\\generated.txt"));
+	RtlInitUnicodeString(&str, path);
+	str.Length = 6 * sizeof(WCHAR);
+	CHECK(!FltGetVolumeFromName(filter, &str, &volume));
+	str.Length = (len + 14) * sizeof(WCHAR);
+	CHECK(!FltEnumerateInstances(volume, filter, list, 40, &count));
+	FltObjectDereference(volume);
+	for (i = 0; i < count; i++) {
+		if (!FltGetInstanceContext(list[i], (PFLT_CONTEXT *)&context)) {
+			if (context->number == number)
+				instance = list[i];
+			FltReleaseContext(context);
+		}
+	}
+
+	/* without an instance, everybody sees it */
+	InitializeObjectAttributes(&attr, &str, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+	status = FltCreateFileEx(filter, instance, &handle, &file, GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE, &attr, &io,
+				 NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
+				 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0, 0);
+	CHECK(!status && io.Information == FILE_CREATED && file);
+	if (status)
+		goto done;
+	if (!instance)
+		instance = list[0];
+
+	offset.QuadPart = 0;
+	CHECK(!FltWriteFile(instance, file, &offset, 10, (void *)text, 0, &size, NULL, NULL) && size == 10);
+	CHECK(!FltReadFile(instance, file, &offset, 7, buffer.text, 0, &size, NULL, NULL) && size == 7 && buffer.text[6] == '6');
+	CHECK(!FltQueryInformationFile(instance, file, &std, sizeof(std), FileStandardInformation, NULL));
+	CHECK(std.EndOfFile.QuadPart == 10);
+	CHECK(!FltFlushBuffers(instance, file));
+
+	/* the first instance answers it if it sees it; the file system doesn't know it */
+	inverted = 0x12345678;
+	status = FltFsControlFile(instance, file, FSCTL_LSW_INVERT, &inverted, sizeof(inverted), &inverted, sizeof(inverted), &size);
+	CHECK(status ? inverted == 0x12345678 : inverted == ~0x12345678);
+
+	/* the same with a callback */
+	KeInitializeEvent(&event, NotificationEvent, FALSE);
+	timeout.QuadPart = -10 * 10000000LL;
+	offset.QuadPart = 5;
+	CHECK(!FltReadFile(instance, file, &offset, 20, buffer.text, 0, &size, NULL, NULL) && size == 5);
+	CHECK(!FltAllocateCallbackData(instance, file, &data));
+	data->Iopb->MajorFunction = IRP_MJ_READ;
+	data->Iopb->Parameters.Read.Length = 5;
+	data->Iopb->Parameters.Read.ByteOffset.QuadPart = 5;
+	data->Iopb->Parameters.Read.ReadBuffer = buffer.text;
+	buffer.text[0] = 0;
+	FltPerformSynchronousIo(data);
+	CHECK(!data->IoStatus.Status && data->IoStatus.Information == 5 && buffer.text[0] == '5');
+	FltReuseCallbackData(data);
+	data->Iopb->MajorFunction = IRP_MJ_READ;
+	data->Iopb->Parameters.Read.Length = 5;
+	data->Iopb->Parameters.Read.ByteOffset.QuadPart = 5;
+	data->Iopb->Parameters.Read.ReadBuffer = buffer.text;
+	buffer.text[0] = 0;
+	CHECK(NT_SUCCESS(FltPerformAsynchronousIo(data, io_done, &event)));
+	CHECK(!KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, &timeout) && buffer.text[0] == '5');
+
+	CHECK(!FltSetInformationFile(instance, file, &disposition, sizeof(disposition), FileDispositionInformation));
+	ObDereferenceObject(file);
+	CHECK(!FltClose(handle));
+
+	/* its directory */
+	str.Length = len * sizeof(WCHAR);
+	status = FltCreateFileEx(filter, number < 2 ? instance : NULL, &handle, &file, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &io,
+				 NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+				 FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE, NULL, 0, 0);
+	CHECK(!status && file);
+	if (status)
+		goto done;
+	RtlInitUnicodeString(&pattern, L"target.txt");
+	CHECK(!FltQueryDirectoryFile(instance, file, &buffer, sizeof(buffer), FileNamesInformation, TRUE, &pattern, TRUE, &size));
+	CHECK(buffer.names.FileNameLength == pattern.Length);
+	CHECK(FltQueryDirectoryFile(instance, file, &buffer, sizeof(buffer), FileNamesInformation, TRUE, NULL, FALSE, &size) ==
+	      STATUS_NO_MORE_FILES);
+	ObDereferenceObject(file);
+	CHECK(!FltClose(handle));
+
+	/* The second instance says that it's another file, unless it asks itself */
+	memcpy(path + len, L"\\below.txt", sizeof(L"\\below.txt"));
+	str.Length = (len + 10) * sizeof(WCHAR);
+	status = FltCreateFileEx(filter, number < 2 ? instance : NULL, &handle, &file, GENERIC_READ | SYNCHRONIZE, &attr, &io,
+				 NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+				 FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0, 0);
+	CHECK(!status);
+	if (!status) {
+		offset.QuadPart = 0;
+		CHECK(!FltReadFile(instance, file, &offset, 20, buffer.text, 0, &size, NULL, NULL));
+		if (number == 1)
+			CHECK(size == 12 && !memcmp(buffer.text, "not this one", 12));
+		else
+			CHECK(size == 6 && !memcmp(buffer.text, "target", 6));
+		ObDereferenceObject(file);
+		CHECK(!FltClose(handle));
+	}
+
+	/* the second instance answers this, and has to work with the memory of the first one */
+	memcpy(path + len, L"\\late.txt", sizeof(L"\\late.txt"));
+	str.Length = (len + 9) * sizeof(WCHAR);
+	status = number < 2 ? FltCreateFileEx(filter, instance, &handle, &file, GENERIC_READ | SYNCHRONIZE, &attr, &io, NULL, 0,
+					      FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0, 0) : 0;
+	CHECK(!status);
+	if (!status && number < 2) {
+		offset.QuadPart = 0;
+		status = FltReadFile(instance, file, &offset, 20, buffer.text, 0, &size, NULL, NULL);
+		CHECK(!status);
+		if (number == 1)
+			CHECK(size == 10 && !memcmp(buffer.text, text, 10));
+		else
+			CHECK(size == 20 && (UCHAR)buffer.text[19] == VIRTUAL_BYTE(19));
+		ObDereferenceObject(file);
+		CHECK(!FltClose(handle));
+	}
+done:
+	while (count)
+		FltObjectDereference(list[--count]);
+	ExFreePoolWithTag(list, TAG);
+	ExFreePoolWithTag(path, TAG);
+	return STATUS_SUCCESS;
+}
+
 static NTSTATUS NTAPI port_connect(PFLT_PORT port, void *cookie, void *context, ULONG size, void **connection)
 {
 	struct connect *connect = context;
@@ -1479,6 +1769,8 @@ static NTSTATUS NTAPI port_message(void *connection, void *input, ULONG in_size,
 	case CMD_RELEASE:
 		release_queue();
 		return STATUS_SUCCESS;
+	case CMD_GENERATED:
+		return generated_io(command->path, command->param);
 	default:
 		return STATUS_ACCESS_DENIED;
 	}

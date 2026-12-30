@@ -223,7 +223,7 @@ static void setup_environment(void)
 	setup_layer2();
 }
 
-static void make_dirs(const char *path, mode_t mode)
+static void make_path_dirs(const char *path, mode_t mode)
 {
 	char *copy = aprintf("%s", path), *p;
 
@@ -254,7 +254,7 @@ static void make_paths(void)
 			fail(1, "%s: a prefix name has letters, digits, '.' and '-'", prefix);
 	if (!dir)
 		fail(3, "out of memory");
-	make_dirs(dir, 0700);
+	make_path_dirs(dir, 0700);
 	free(dir);
 	socket_path = lsw_session_socket(prefix);
 	pid_path = lsw_session_pidfile(prefix);

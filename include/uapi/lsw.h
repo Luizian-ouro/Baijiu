@@ -79,6 +79,9 @@ struct ntsync_wait_args {
 #define LSW_FEAT_TIMERS		(1u << 6)	/* waitable timers */
 #define LSW_FEAT_ABANDON	(1u << 7)	/* LSW_IOC_ABANDON */
 #define LSW_FEAT_BIND		(1u << 8)	/* LSW_IOC_BIND */
+#define LSW_FEAT_CALL_FDS	(1u << 9)	/* files that come with replies */
+#define LSW_FEAT_HANDLES	(1u << 10)	/* LSW_IOC_CREATE_HANDLE */
+#define LSW_FEAT_LATE_CLOSE	(1u << 11)	/* LSW_CALL_CLOSE */
 
 struct lsw_version_args {
 	__u32 abi;
@@ -259,6 +262,13 @@ struct lsw_syscall_desc {
  * away.  A process that can't do anything without it uses LSW_IOC_BIND
  * (LSW_FEAT_BIND) on one of its channels: it gets a SIGKILL then, unless the
  * server has destroyed this channel before.
+ *
+ * A reply can bring a file along (LSW_FEAT_CALL_FDS), which is then open in the
+ * calling process, with close-on-exec set.  Both sides have to want that: the
+ * caller sets LSW_CALL_FD, and the server names the file.  -EOPNOTSUPP tells
+ * the server, before anything has been sent, that this caller doesn't, or that
+ * it is not a regular file, directory, pipe, internet socket or object of this
+ * module.  It has to use its socket then, as for everything else.
  */
 #define LSW_CALL_HEADER		64
 #define LSW_CALL_MAX_SIZE	0x10000		/* of request or reply, with the header */
@@ -271,6 +281,11 @@ struct lsw_call_vec {
 };
 
 #define LSW_CALL_SIGMASK	0x1		/* block signals in the meantime */
+#define LSW_CALL_FD		0x2		/* there is a place for a file */
+#define LSW_CALL_CLOSE		0x4		/* closes a handle, not together with LSW_CALL_FD */
+
+#define LSW_NO_FD		(-1)
+#define LSW_FD_LOST		(-2)	/* too many files are open, for example */
 
 struct lsw_call_args {
 	__u64 request;		/* LSW_CALL_HEADER bytes */
@@ -280,17 +295,22 @@ struct lsw_call_args {
 	__u32 reply_max;	/* size of reply_data; the rest is dropped */
 	__u32 count;
 	__u32 flags;
-	__u32 pad;
+	union {
+		__s32 fd;	/* with LSW_CALL_FD; set only if there is a file */
+		__u32 close;	/* with LSW_CALL_CLOSE: number of the handle */
+	};
 	__u64 sigmask;		/* with LSW_CALL_SIGMASK */
 };
 
 /* LSW_IOC_CALL returns this if only reply_data could not be written to */
 #define LSW_CALL_DATA_FAULT	1
+/* and this if it was enough to take note of the handle to close; there is no reply */
+#define LSW_CALL_CLOSED		2
 
 struct lsw_channel_args {
 	__u64 cookie;		/* comes with each request */
 	__u32 id;		/* out */
-	__u32 pad;
+	__u32 table;		/* of handles, or 0 */
 };
 
 #define LSW_SERVE_NOTHING	0	/* timeout or signal */
@@ -308,7 +328,88 @@ struct lsw_serve_args {
 	__u32 request_size;	/* out, with the header */
 	__u32 id;		/* the channel to reply to, or 0; out: that of the request */
 	__u32 event;		/* out: LSW_SERVE_* */
-	__u32 pad;
+	__u32 reply_fd;		/* a file for the caller, plus 1; or 0 */
+	/* the rest exists with LSW_FEAT_LATE_CLOSE only */
+	__u64 closed;		/* struct lsw_closed[LSW_MAX_CLOSED] */
+	__u32 closed_count;	/* out */
+	__u32 late;		/* number of a handle to be closed late, or 0 */
+};
+#define LSW_SERVE_ARGS_SIZE0	64		/* without LSW_FEAT_LATE_CLOSE */
+
+/*
+ * Closing handles without waiting for the server (LSW_FEAT_LATE_CLOSE).
+ *
+ * Often nobody can tell whether a handle has been closed already or is going to
+ * be before the server does anything else.  The server knows for which ones
+ * that is so, and names them with the reply that brings them to the client, by
+ * a number below LSW_MAX_LATE.  Only a process with a table of handles can have
+ * such.  When a request to close one is made with LSW_CALL_CLOSE and its number,
+ * LSW_IOC_CALL returns LSW_CALL_CLOSED at once.  For other handles, it is a
+ * request like all others.
+ *
+ * What has been closed comes with everything that LSW_IOC_SERVER_SERVE returns,
+ * and has been closed before that request was made.  When the server has been
+ * told about its other file, and has looked what is ready there, it has to use
+ * LSW_IOC_SERVER_GET_CLOSED before it does anything about it, because it may
+ * have happened after a handle was closed.  LSW_IOC_SERVER_KEEP_HANDLE is for
+ * when the server changes its mind.  Handles that have been closed before are
+ * returned by the next LSW_IOC_SERVER_GET_CLOSED then.
+ */
+#define LSW_MAX_LATE		0x4000
+#define LSW_MAX_CLOSED		128
+
+struct lsw_closed {
+	__u32 table;
+	__u32 handle;		/* its number */
+};
+
+/*
+ * Handles that a client makes without asking its server (LSW_FEAT_HANDLES).
+ *
+ * The server creates a table for each process, and names it when it creates the
+ * channels of that process.  LSW_IOC_CREATE_HANDLE on one of these makes a
+ * semaphore, mutex or event, an entry for it, whose index becomes the value of
+ * the handle somehow, and a file descriptor.  LSW_IOC_CLOSE_HANDLE removes the
+ * entry and closes a file descriptor.
+ *
+ * When the server is asked about a handle that it doesn't know, it takes it
+ * with LSW_IOC_SERVER_TAKE_HANDLE.  It gets the object, and the handle belongs
+ * to it: LSW_IOC_CLOSE_HANDLE has no effect any more, and returns
+ * LSW_HANDLE_TAKEN, to tell that it is the server that has to close it.  The
+ * index is not used again before LSW_IOC_SERVER_FREE_HANDLE.  The server can
+ * reserve one that is not in use, for a handle that the process has inherited.
+ */
+#define LSW_MAX_HANDLES		0x00ffffff
+
+struct lsw_handle_args {
+	__u32 table;		/* only for the server */
+	__u32 index;		/* out, except for LSW_IOC_SERVER_TAKE_HANDLE */
+	__s32 fd;		/* out */
+	__u32 access;		/* whatever the client says; not used here */
+	__u32 type;		/* enum lsw_obj_type */
+	__u32 count;		/* initial state of the object */
+	__u32 param;		/* maximum of a semaphore, owner of a mutex, or if an event is a manual one */
+	__u32 slot;		/* out: as in struct lsw_obj_info */
+};
+
+struct lsw_handle_close_args {
+	__u32 index;
+	__s32 fd;		/* to close, too, unless it is negative */
+};
+
+/* LSW_IOC_CLOSE_HANDLE returns this if the server has to do it; nothing is closed */
+#define LSW_HANDLE_TAKEN	1
+
+struct lsw_handle_id {
+	__u32 table;
+	__u32 index;
+};
+
+struct lsw_handle_count_args {
+	__u32 table;
+	__u32 semaphores;	/* out: how many the server doesn't know */
+	__u32 mutexes;
+	__u32 events;
 };
 
 #define LSW_IOC_MAGIC	0xF7
@@ -338,9 +439,24 @@ struct lsw_serve_args {
 #define LSW_IOC_SERVER_POLL		_IO  (LSW_IOC_MAGIC, 0x31)	/* epoll fd to wait for as well */
 #define LSW_IOC_SERVER_CREATE_CHANNEL	_IOWR(LSW_IOC_MAGIC, 0x32, struct lsw_channel_args)
 #define LSW_IOC_SERVER_DESTROY_CHANNEL	_IO  (LSW_IOC_MAGIC, 0x33)	/* id */
+#define LSW_IOC_SERVER_CREATE_TABLE	_IO  (LSW_IOC_MAGIC, 0x34)	/* returns its id */
+#define LSW_IOC_SERVER_DESTROY_TABLE	_IO  (LSW_IOC_MAGIC, 0x35)	/* id */
+#define LSW_IOC_SERVER_TAKE_HANDLE	_IOWR(LSW_IOC_MAGIC, 0x36, struct lsw_handle_args)
+/* the same for the first one that it doesn't know, from this index on */
+#define LSW_IOC_SERVER_TAKE_NEXT_HANDLE	_IOWR(LSW_IOC_MAGIC, 0x37, struct lsw_handle_args)
+#define LSW_IOC_SERVER_RESERVE_HANDLE	_IOW (LSW_IOC_MAGIC, 0x40, struct lsw_handle_id)
+#define LSW_IOC_SERVER_FREE_HANDLE	_IOW (LSW_IOC_MAGIC, 0x41, struct lsw_handle_id)
+#define LSW_IOC_SERVER_COUNT_HANDLES	_IOWR(LSW_IOC_MAGIC, 0x42, struct lsw_handle_count_args)
+/* takes struct lsw_closed[LSW_MAX_CLOSED], returns how many of them have been set */
+#define LSW_IOC_SERVER_GET_CLOSED	_IO  (LSW_IOC_MAGIC, 0x43)
+#define LSW_IOC_SERVER_KEEP_HANDLE	_IOW (LSW_IOC_MAGIC, 0x44, struct lsw_handle_id)
+#define LSW_IOC_SERVER_KEEP_HANDLES	_IO  (LSW_IOC_MAGIC, 0x45)	/* of all tables */
+#define LSW_IOC_SERVER_SERVE0		_IOC(_IOC_READ | _IOC_WRITE, LSW_IOC_MAGIC, 0x30, LSW_SERVE_ARGS_SIZE0)
 
 /* on a channel */
 #define LSW_IOC_CALL			_IOW (LSW_IOC_MAGIC, 0x38, struct lsw_call_args)
 #define LSW_IOC_BIND			_IO  (LSW_IOC_MAGIC, 0x39)
+#define LSW_IOC_CREATE_HANDLE		_IOWR(LSW_IOC_MAGIC, 0x3a, struct lsw_handle_args)
+#define LSW_IOC_CLOSE_HANDLE		_IOW (LSW_IOC_MAGIC, 0x3b, struct lsw_handle_close_args)
 
 #endif /* _UAPI_LSW_H */

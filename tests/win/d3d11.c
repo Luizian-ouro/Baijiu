@@ -19,16 +19,20 @@ DEFINE_GUID(IID_ID3D11PartnerDevice, 0x26c5dc23, 0xe49c, 0x4b0a,
 	    0x8f, 0x79, 0xe7, 0xb1, 0xac, 0x80, 0x4d, 0x32);
 
 static const char hlsl[] =
-	"cbuffer cb : register(b0) { float4 tint; };\n"
+	"cbuffer cb : register(b0) { float4 tint; static float4 dim = tint / 2; };\n"
 	"struct v2p { float4 pos : SV_Position; float4 col : COLOR; };\n"
 	"v2p vs(float2 pos : POSITION, float4 col : COLOR)\n"
 	"{ v2p o; o.pos = float4(pos, 0.5, 1); o.col = col; return o; }\n"
-	"float4 ps(v2p i) : SV_Target { return i.col * tint; }\n"
+	"float4 ps(v2p i) : SV_Target { return i.col * (dim + tint / 2); }\n"
 	"Texture2D tex : register(t0); SamplerState samp : register(s0);\n"
 	"float4 ps_tex(v2p i) : SV_Target { return tex.Sample(samp, i.pos.xy / 64.0); }\n"
 	"RWStructuredBuffer<uint> buf : register(u0);\n"
+	"cbuffer cb2 { static uint add[2] = { 3, 4 }; };\n"
 	"[numthreads(16, 1, 1)] void cs(uint3 id : SV_DispatchThreadID)\n"
-	"{ buf[id.x] = id.x * id.x + 7; }\n";
+	/* the compiler must not walk through the operands of v 3^40 times */
+	"{ float v = id.x / 1e9; [unroll] for (uint i = 0; i < 40; i++) v = v * v + v;\n"
+	"  v = id.x > 20 ? v + 1 : v;\n"
+	"  bool big = v > 0.5; buf[id.x] = id.x * id.x + add[0] + add[1] - big + (uint)-(id.x > 40); }\n";
 
 static ID3D11Device *dev;
 static ID3D11DeviceContext *ctx;
@@ -351,7 +355,7 @@ static void test_compute(void)
 	ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)staging, (ID3D11Resource *)buf);
 	CHECK(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map) == S_OK);
 	for (i = 0; i < 64; i++)
-		bad += ((UINT *)map.pData)[i] != i * i + 7;
+		bad += ((UINT *)map.pData)[i] != i * i + 7 - (i > 20) - (i > 40);
 	CHECK(!bad, "%u wrong values", bad);
 	ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
 	ID3D11Buffer_Release(staging);

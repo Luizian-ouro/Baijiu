@@ -1,0 +1,782 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 17:52:12 +0000
+Subject: [PATCH] winhttp: Let every request have its own server and proxy.
+
+A redirect changed the server of the connect handle and thus that of all its other requests. WINHTTP_OPTION_PROXY was ignored, and
+absolute URLs for a proxy named the default port.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/winhttp/request.c         | 110 ++++++------
+ dlls/winhttp/session.c         | 302 ++++++++++++++++++++++++++-------
+ dlls/winhttp/winhttp_private.h |  23 ++-
+ 3 files changed, 312 insertions(+), 123 deletions(-)
+
+diff --git a/dlls/winhttp/request.c b/dlls/winhttp/request.c
+index 72191974..f1ab176f 100644
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -968,23 +968,22 @@ BOOL WINAPI WinHttpAddRequestHeaders( HINTERNET hrequest, const WCHAR *headers,
+ 
+ static WCHAR *build_absolute_request_path( struct request *request, const WCHAR **path )
+ {
+-    const WCHAR *scheme;
++    BOOL secure = request->netconn ? request->netconn->secure : !!(request->hdr.flags & WINHTTP_FLAG_SECURE);
++    const WCHAR *scheme = secure ? L"https" : L"http";
++    INTERNET_PORT port = request->hostport;
+     WCHAR *ret;
+     int len, offset;
+ 
+-    scheme = (request->netconn ? request->netconn->secure : (request->hdr.flags & WINHTTP_FLAG_SECURE)) ? L"https" : L"http";
++    if (port == (secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT)) port = 0;
+ 
+-    len = lstrlenW( scheme ) + lstrlenW( request->connect->hostname ) + 4; /* '://' + nul */
+-    if (request->connect->hostport) len += 6; /* ':' between host and port, up to 5 for port */
++    len = lstrlenW( scheme ) + lstrlenW( request->hostname ) + 4; /* '://' + nul */
++    if (port) len += 6; /* ':' between host and port, up to 5 for port */
+ 
+     len += lstrlenW( request->path );
+     if ((ret = malloc( len * sizeof(WCHAR) )))
+     {
+-        offset = swprintf( ret, len, L"%s://%s", scheme, request->connect->hostname );
+-        if (request->connect->hostport)
+-        {
+-            offset += swprintf( ret + offset, len - offset, L":%u", request->connect->hostport );
+-        }
++        offset = swprintf( ret, len, L"%s://%s", scheme, request->hostname );
++        if (port) offset += swprintf( ret + offset, len - offset, L":%u", port );
+         lstrcpyW( ret + offset, request->path );
+         if (path) *path = ret + offset;
+     }
+@@ -992,12 +991,18 @@ static WCHAR *build_absolute_request_path( struct request *request, const WCHAR
+     return ret;
+ }
+ 
++/* Only a proxy that passes the request on itself has to know the server. */
++static BOOL uses_absolute_url( const struct request *request )
++{
++    return request->uses_proxy && !(request->hdr.flags & WINHTTP_FLAG_SECURE);
++}
++
+ static WCHAR *build_request_string( struct request *request )
+ {
+     WCHAR *path, *ret;
+     unsigned int i, len;
+ 
+-    if (!wcsicmp( request->connect->hostname, request->connect->servername )) path = request->path;
++    if (!uses_absolute_url( request )) path = request->path;
+     else if (!(path = build_absolute_request_path( request, NULL ))) return NULL;
+ 
+     len = lstrlenW( request->verb ) + 1 /* ' ' */;
+@@ -1567,9 +1572,9 @@ static BOOL can_use_default_credentials( struct request *request, DWORD target )
+ 
+     case WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM:
+         /* with a proxy, that's the server we are connected to */
+-        name = target == WINHTTP_AUTH_TARGET_PROXY ? request->connect->servername : request->connect->hostname;
++        name = target == WINHTTP_AUTH_TARGET_PROXY ? request->servername : request->hostname;
+         if (!wcspbrk( name, L".:" )) return TRUE;
+-        return target == WINHTTP_AUTH_TARGET_SERVER && should_bypass_proxy( request->connect->session, name );
++        return target == WINHTTP_AUTH_TARGET_SERVER && is_proxy_bypassed( request, name );
+ 
+     default:
+         return FALSE;
+@@ -1763,8 +1768,7 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
+ 
+         if (first)
+         {
+-            const WCHAR *name = target == WINHTTP_AUTH_TARGET_PROXY ? request->connect->servername
+-                                                                    : request->connect->hostname;
++            const WCHAR *name = target == WINHTTP_AUTH_TARGET_PROXY ? request->servername : request->hostname;
+             service_len = lstrlenW( name ) + ARRAY_SIZE( L"HTTP/" );
+             if ((service = malloc( service_len * sizeof(WCHAR) ))) swprintf( service, service_len, L"HTTP/%s", name );
+         }
+@@ -1823,10 +1827,10 @@ static WCHAR *build_proxy_connect_string( struct request *request )
+ {
+     WCHAR *ret, *host;
+     unsigned int i;
+-    int len = lstrlenW( request->connect->hostname ) + 7;
++    int len = lstrlenW( request->hostname ) + 7;
+ 
+     if (!(host = malloc( len * sizeof(WCHAR) ))) return NULL;
+-    len = swprintf( host, len, L"%s:%u", request->connect->hostname, request->connect->hostport );
++    len = swprintf( host, len, L"%s:%u", request->hostname, request->hostport );
+ 
+     len += ARRAY_SIZE(L"CONNECT");
+     len += ARRAY_SIZE(L"HTTP/1.1");
+@@ -2085,21 +2089,19 @@ static DWORD open_connection( struct request *request )
+     BOOL is_secure = request->hdr.flags & WINHTTP_FLAG_SECURE;
+     struct hostdata *host = NULL, *iter;
+     struct netconn *netconn = NULL, *conn;
+-    struct connect *connect;
+     WCHAR *addressW = NULL;
+     INTERNET_PORT port;
+     DWORD ret, len;
+ 
+     if (request->netconn) goto done;
+ 
+-    connect = request->connect;
+-    port = connect->serverport ? connect->serverport : (request->hdr.flags & WINHTTP_FLAG_SECURE ? 443 : 80);
++    port = request->serverport;
+ 
+     EnterCriticalSection( &connection_pool_cs );
+ 
+     LIST_FOR_EACH_ENTRY( iter, &connection_pool, struct hostdata, entry )
+     {
+-        if (iter->port == port && !wcscmp( connect->servername, iter->hostname ) && !is_secure == !iter->secure)
++        if (iter->port == port && !wcscmp( request->servername, iter->hostname ) && !is_secure == !iter->secure)
+         {
+             host = iter;
+             host->ref++;
+@@ -2115,7 +2117,7 @@ static DWORD open_connection( struct request *request )
+             host->secure = is_secure;
+             host->port = port;
+             list_init( &host->connections );
+-            if ((host->hostname = wcsdup( connect->servername )))
++            if ((host->hostname = wcsdup( request->servername )))
+             {
+                 list_add_head( &connection_pool, &host->entry );
+             }
+@@ -2150,25 +2152,27 @@ static DWORD open_connection( struct request *request )
+         netconn = NULL;
+     }
+ 
+-    if (!connect->resolved && netconn)
++    if (!request->resolved && netconn)
+     {
+-        connect->sockaddr = netconn->sockaddr;
+-        connect->resolved = TRUE;
++        request->sockaddr = netconn->sockaddr;
++        request->resolved = TRUE;
++        save_server_address( request );
+     }
+ 
+-    if (!connect->resolved)
++    if (!request->resolved)
+     {
+         len = lstrlenW( host->hostname ) + 1;
+         send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_RESOLVING_NAME, host->hostname, len );
+ 
+-        if ((ret = netconn_resolve( host->hostname, port, 0, &connect->sockaddr, request->resolve_timeout )))
++        if ((ret = netconn_resolve( host->hostname, port, 0, &request->sockaddr, request->resolve_timeout )))
+         {
+             release_host( host );
+             return ret;
+         }
+-        connect->resolved = TRUE;
++        request->resolved = TRUE;
++        save_server_address( request );
+ 
+-        if (!(addressW = addr_to_str( &connect->sockaddr )))
++        if (!(addressW = addr_to_str( &request->sockaddr )))
+         {
+             release_host( host );
+             return ERROR_OUTOFMEMORY;
+@@ -2179,7 +2183,7 @@ static DWORD open_connection( struct request *request )
+ 
+     if (!netconn)
+     {
+-        if (!addressW && !(addressW = addr_to_str( &connect->sockaddr )))
++        if (!addressW && !(addressW = addr_to_str( &request->sockaddr )))
+         {
+             release_host( host );
+             return ERROR_OUTOFMEMORY;
+@@ -2190,7 +2194,7 @@ static DWORD open_connection( struct request *request )
+         len = lstrlenW( addressW ) + 1;
+         send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER, addressW, len );
+ 
+-        if ((ret = netconn_create( host, &connect->sockaddr, request->connect_timeout, &netconn )))
++        if ((ret = netconn_create( host, &request->sockaddr, request->connect_timeout, &netconn )))
+         {
+             free( addressW );
+             release_host( host );
+@@ -2203,7 +2207,7 @@ static DWORD open_connection( struct request *request )
+ 
+         if (is_secure)
+         {
+-            if (connect->session->proxy_server && wcsicmp( connect->hostname, connect->servername ))
++            if (request->uses_proxy)
+             {
+                 if ((ret = secure_proxy_connect( request )))
+                 {
+@@ -2220,7 +2224,7 @@ static DWORD open_connection( struct request *request )
+             netconn->security_flags = request->security_flags;
+             netconn->check_revocation = request->check_revocation;
+             if ((ret = ensure_cred_handle( request )) ||
+-                (ret = netconn_secure_connect( netconn, connect->hostname, request->security_flags,
++                (ret = netconn_secure_connect( netconn, request->hostname, request->security_flags,
+                                                &request->cred_handle, request->check_revocation )))
+             {
+                 ret = report_secure_failure( request, ret );
+@@ -2267,18 +2271,15 @@ static DWORD add_host_header( struct request *request, DWORD modifier )
+ {
+     DWORD ret, len;
+     WCHAR *host;
+-    struct connect *connect = request->connect;
+-    INTERNET_PORT port;
+-
+-    port = connect->hostport ? connect->hostport : (request->hdr.flags & WINHTTP_FLAG_SECURE ? 443 : 80);
++    INTERNET_PORT port = get_host_port( request );
+ 
+     if (port == INTERNET_DEFAULT_HTTP_PORT || port == INTERNET_DEFAULT_HTTPS_PORT)
+     {
+-        return process_header( request, L"Host", connect->hostname, modifier, TRUE );
++        return process_header( request, L"Host", request->hostname, modifier, TRUE );
+     }
+-    len = lstrlenW( connect->hostname ) + 7; /* sizeof(":65535") */
++    len = lstrlenW( request->hostname ) + 7; /* sizeof(":65535") */
+     if (!(host = malloc( len * sizeof(WCHAR) ))) return ERROR_OUTOFMEMORY;
+-    swprintf( host, len, L"%s:%u", connect->hostname, port );
++    swprintf( host, len, L"%s:%u", request->hostname, port );
+     ret = process_header( request, L"Host", host, modifier, TRUE );
+     free( host );
+     return ret;
+@@ -2417,7 +2418,7 @@ static char *build_wire_path( struct request *request, DWORD *ret_len )
+     enum escape_flags path_flags, query_flags;
+     char *ret;
+ 
+-    if (!wcsicmp( request->connect->hostname, request->connect->servername )) start = full_path = request->path;
++    if (!uses_absolute_url( request )) start = full_path = request->path;
+     else if (!(full_path = build_absolute_request_path( request, &start ))) return NULL;
+ 
+     len = lstrlenW( full_path );
+@@ -2524,8 +2525,7 @@ static DWORD add_websocket_key_header( struct request *request )
+ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD headers_len, void *optional,
+                            DWORD optional_len, DWORD total_len, DWORD_PTR context, BOOL async )
+ {
+-    struct connect *connect = request->connect;
+-    struct session *session = connect->session;
++    struct session *session = request->connect->session;
+     DWORD ret, len, buflen;
+     WCHAR buf[21];
+     char *wire_req;
+@@ -2551,8 +2551,12 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD
+     if (session->agent)
+         process_header( request, L"User-Agent", session->agent, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );
+ 
+-    if (connect->hostname)
+-        add_host_header( request, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW );
++    if (!set_request_server( request ))
++    {
++        ret = ERROR_OUTOFMEMORY;
++        goto end;
++    }
++    add_host_header( request, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW );
+ 
+     if (request->creds[TARGET_SERVER][SCHEME_NTLM].username)
+         do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NTLM );
+@@ -3157,7 +3161,6 @@ static DWORD handle_redirect( struct request *request, DWORD status )
+ {
+     DWORD ret, len, len_loc = 0;
+     URL_COMPONENTS uc;
+-    struct connect *connect = request->connect;
+     INTERNET_PORT port;
+     WCHAR *hostname = NULL, *location = NULL;
+ 
+@@ -3196,6 +3199,9 @@ static DWORD handle_redirect( struct request *request, DWORD status )
+     }
+     else
+     {
++        INTERNET_PORT old_port = get_host_port( request );
++        DWORD old_secure = request->hdr.flags & WINHTTP_FLAG_SECURE;
++
+         if (uc.nScheme == INTERNET_SCHEME_HTTP && request->hdr.flags & WINHTTP_FLAG_SECURE)
+         {
+             if (request->hdr.redirect_policy == WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP)
+@@ -3224,16 +3230,12 @@ static DWORD handle_redirect( struct request *request, DWORD status )
+         hostname[len] = 0;
+ 
+         port = uc.nPort ? uc.nPort : (uc.nScheme == INTERNET_SCHEME_HTTPS ? 443 : 80);
+-        if (wcsicmp( connect->hostname, hostname ) || connect->serverport != port)
++        if (wcsicmp( request->hostname, hostname ) || old_port != port ||
++            old_secure != (request->hdr.flags & WINHTTP_FLAG_SECURE))
+         {
+-            free( connect->hostname );
+-            connect->hostname = hostname;
+-            connect->hostport = port;
+-            if (!set_server_for_hostname( connect, hostname, port ))
+-            {
+-                ret = ERROR_OUTOFMEMORY;
+-                goto end;
+-            }
++            free( request->hostname );
++            request->hostname = hostname;
++            request->hostport = port;
+ 
+             netconn_release( request->netconn );
+             request->netconn = NULL;
+diff --git a/dlls/winhttp/session.c b/dlls/winhttp/session.c
+index 36bed5dd..47858983 100644
+--- a/dlls/winhttp/session.c
++++ b/dlls/winhttp/session.c
+@@ -18,6 +18,8 @@
+ 
+ #include <stdarg.h>
+ 
++#include <wchar.h>
++
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winsock2.h"
+@@ -96,12 +98,100 @@ static BOOL validate_buffer( void *buffer, DWORD *buflen, DWORD required )
+     return TRUE;
+ }
+ 
++static WCHAR *global_strdup( const WCHAR *str )
++{
++    WCHAR *ret;
++
++    if (!str || !(ret = GlobalAlloc( 0, (wcslen( str ) + 1) * sizeof(WCHAR) ))) return NULL;
++    return wcscpy( ret, str );
++}
++
++static BOOL query_proxy_option( const WCHAR *server, const WCHAR *bypass, void *buffer, DWORD *buflen )
++{
++    WINHTTP_PROXY_INFO *info = buffer;
++
++    if (!validate_buffer( buffer, buflen, sizeof(*info) )) return FALSE;
++
++    info->dwAccessType = server ? WINHTTP_ACCESS_TYPE_NAMED_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY;
++    info->lpszProxy = global_strdup( server );
++    info->lpszProxyBypass = server ? global_strdup( bypass ) : NULL;
++    *buflen = sizeof(*info);
++    return TRUE;
++}
++
++static BOOL set_proxy_option( WCHAR **server, WCHAR **bypass, const void *buffer, DWORD buflen )
++{
++    const WINHTTP_PROXY_INFO *info = buffer;
++    WCHAR *new_server = NULL, *new_bypass = NULL;
++    WINHTTP_PROXY_INFO info_default;
++    BOOL ret = TRUE;
++
++    if (buflen != sizeof(*info))
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    TRACE( "access type %lu proxy %s bypass %s\n", info->dwAccessType, debugstr_w(info->lpszProxy),
++           debugstr_w(info->lpszProxyBypass) );
++
++    switch (info->dwAccessType)
++    {
++    case WINHTTP_ACCESS_TYPE_DEFAULT_PROXY:
++    case WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY:
++        memset( &info_default, 0, sizeof(info_default) );
++        if (!WinHttpGetDefaultProxyConfiguration( &info_default )) return FALSE;
++        if ((info_default.lpszProxy && !(new_server = wcsdup( info_default.lpszProxy ))) ||
++            (info_default.lpszProxyBypass && !(new_bypass = wcsdup( info_default.lpszProxyBypass )))) ret = FALSE;
++        GlobalFree( info_default.lpszProxy );
++        GlobalFree( info_default.lpszProxyBypass );
++        break;
++
++    case WINHTTP_ACCESS_TYPE_NO_PROXY:
++        break;
++
++    case WINHTTP_ACCESS_TYPE_NAMED_PROXY:
++        if (!info->lpszProxy || !info->lpszProxy[0])
++        {
++            SetLastError( ERROR_INVALID_PARAMETER );
++            return FALSE;
++        }
++        if (!(new_server = wcsdup( info->lpszProxy )) ||
++            (info->lpszProxyBypass && !(new_bypass = wcsdup( info->lpszProxyBypass )))) ret = FALSE;
++        break;
++
++    default:
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!ret)
++    {
++        free( new_server );
++        free( new_bypass );
++        SetLastError( ERROR_OUTOFMEMORY );
++        return FALSE;
++    }
++    free( *server );
++    free( *bypass );
++    *server = new_server;
++    *bypass = new_bypass;
++    return TRUE;
++}
++
+ static BOOL session_query_option( struct object_header *hdr, DWORD option, void *buffer, DWORD *buflen )
+ {
+     struct session *session = (struct session *)hdr;
+ 
+     switch (option)
+     {
++    case WINHTTP_OPTION_PROXY:
++    {
++        BOOL ret;
++
++        EnterCriticalSection( &session->cs );
++        ret = query_proxy_option( session->proxy_server, session->proxy_bypass, buffer, buflen );
++        LeaveCriticalSection( &session->cs );
++        return ret;
++    }
+     case WINHTTP_OPTION_REDIRECT_POLICY:
+     {
+         if (!validate_buffer( buffer, buflen, sizeof(DWORD) )) return FALSE;
+@@ -174,11 +264,13 @@ static BOOL session_set_option( struct object_header *hdr, DWORD option, void *b
+     {
+     case WINHTTP_OPTION_PROXY:
+     {
+-        WINHTTP_PROXY_INFO *pi = buffer;
++        BOOL ret;
+ 
+-        FIXME( "dwAccessType %lu lpszProxy %s lpszProxyBypass %s\n", pi->dwAccessType, debugstr_w(pi->lpszProxy),
+-               debugstr_w(pi->lpszProxyBypass) );
+-        return TRUE;
++        EnterCriticalSection( &session->cs );
++        if ((ret = set_proxy_option( &session->proxy_server, &session->proxy_bypass, buffer, buflen )))
++            session->access = session->proxy_server ? WINHTTP_ACCESS_TYPE_NAMED_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY;
++        LeaveCriticalSection( &session->cs );
++        return ret;
+     }
+     case WINHTTP_OPTION_REDIRECT_POLICY:
+     {
+@@ -594,13 +686,13 @@ static BOOL domain_matches(LPCWSTR server, LPCWSTR domain)
+ /* Matches INTERNET_MAX_HOST_NAME_LENGTH in wininet.h, also RFC 1035 */
+ #define MAX_HOST_NAME_LENGTH 256
+ 
+-BOOL should_bypass_proxy(struct session *session, LPCWSTR server)
++static BOOL should_bypass_proxy( const WCHAR *bypass, const WCHAR *server )
+ {
+     LPCWSTR ptr;
+     BOOL ret = FALSE;
+ 
+-    if (!session->proxy_bypass) return FALSE;
+-    ptr = session->proxy_bypass;
++    if (!bypass) return FALSE;
++    ptr = bypass;
+     do {
+         LPCWSTR tmp = ptr;
+ 
+@@ -625,65 +717,131 @@ BOOL should_bypass_proxy(struct session *session, LPCWSTR server)
+     return ret;
+ }
+ 
+-BOOL set_server_for_hostname( struct connect *connect, const WCHAR *server, INTERNET_PORT port )
++/* Finds the proxy for a scheme in a list such as "proxy:8080" or "http=proxy:3128;https=http://proxy:3129". */
++static BOOL find_proxy( const WCHAR *list, BOOL secure, WCHAR **ret_host, INTERNET_PORT *ret_port )
+ {
+-    struct session *session = connect->session;
+-    BOOL ret = TRUE;
++    const WCHAR *scheme = secure ? L"https" : L"http", *p, *q, *end, *host;
++    unsigned int len, port;
+ 
+-    if (session->proxy_server && !should_bypass_proxy(session, server))
++    for (p = list; *p; p = end)
+     {
+-        LPCWSTR colon;
++        while (*p == ';' || iswspace( *p )) p++;
++        for (end = p; *end && *end != ';' && !iswspace( *end ); end++) ;
+ 
+-        if ((colon = wcschr( session->proxy_server, ':' )))
++        if ((q = wmemchr( p, '=', end - p )))
+         {
+-            if (!connect->servername || wcsnicmp( connect->servername,
+-                session->proxy_server, colon - session->proxy_server - 1 ))
+-            {
+-                free( connect->servername );
+-                connect->resolved = FALSE;
+-                if (!(connect->servername = malloc( (colon - session->proxy_server + 1) * sizeof(WCHAR) )))
+-                {
+-                    ret = FALSE;
+-                    goto end;
+-                }
+-                memcpy( connect->servername, session->proxy_server, (colon - session->proxy_server) * sizeof(WCHAR) );
+-                connect->servername[colon - session->proxy_server] = 0;
+-                if (*(colon + 1))
+-                    connect->serverport = wcstol( colon + 1, NULL, 10 );
+-                else
+-                    connect->serverport = INTERNET_DEFAULT_PORT;
+-            }
++            if (q - p != wcslen( scheme ) || wcsnicmp( p, scheme, q - p )) continue;
++            p = q + 1;
++        }
++        for (q = p; q + 3 <= end; q++)
++        {
++            if (wcsncmp( q, L"://", 3 )) continue;
++            p = q + 3;
++            break;
++        }
++        if (*p == '[' && (q = wmemchr( p, ']', end - p )))
++        {
++            host = p + 1;
++            len = q++ - host;
+         }
+         else
+         {
+-            if (!connect->servername || wcsicmp( connect->servername, session->proxy_server ))
+-            {
+-                free( connect->servername );
+-                connect->resolved = FALSE;
+-                if (!(connect->servername = wcsdup( session->proxy_server )))
+-                {
+-                    ret = FALSE;
+-                    goto end;
+-                }
+-                connect->serverport = INTERNET_DEFAULT_PORT;
+-            }
++            host = p;
++            for (q = p; q < end && *q != ':' && *q != '/'; q++) ;
++            len = q - host;
+         }
++        if (!len) continue;
++
++        *ret_port = INTERNET_DEFAULT_HTTP_PORT;
++        if (q < end && *q == ':' && (port = wcstoul( q + 1, NULL, 10 )) && port <= 0xffff) *ret_port = port;
++
++        if (!(*ret_host = malloc( (len + 1) * sizeof(WCHAR) ))) return FALSE;
++        memcpy( *ret_host, host, len * sizeof(WCHAR) );
++        (*ret_host)[len] = 0;
++        return TRUE;
+     }
+-    else if (server)
++    *ret_host = NULL;
++    return TRUE;
++}
++
++/* The port that the request is for. */
++INTERNET_PORT get_host_port( const struct request *request )
++{
++    if (request->hostport) return request->hostport;
++    return request->hdr.flags & WINHTTP_FLAG_SECURE ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
++}
++
++BOOL is_proxy_bypassed( struct request *request, const WCHAR *server )
++{
++    struct session *session = request->connect->session;
++    BOOL ret;
++
++    EnterCriticalSection( &session->cs );
++    ret = should_bypass_proxy( request->has_proxy_settings ? request->proxy_bypass : session->proxy_bypass, server );
++    LeaveCriticalSection( &session->cs );
++    return ret;
++}
++
++/* Finds out which server has to be connected to: a proxy or the one that the request is for. */
++BOOL set_request_server( struct request *request )
++{
++    struct connect *connect = request->connect;
++    struct session *session = connect->session;
++    WCHAR *servername = NULL;
++    const WCHAR *proxy;
++    INTERNET_PORT port;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &session->cs );
++
++    proxy = request->has_proxy_settings ? request->proxy_server : session->proxy_server;
++    if (proxy && !is_proxy_bypassed( request, request->hostname ) &&
++        !find_proxy( proxy, request->hdr.flags & WINHTTP_FLAG_SECURE, &servername, &port )) goto end;
++
++    if (!(request->uses_proxy = servername != NULL))
+     {
+-        free( connect->servername );
+-        connect->resolved = FALSE;
+-        if (!(connect->servername = wcsdup( server )))
+-        {
+-            ret = FALSE;
+-            goto end;
+-        }
+-        connect->serverport = port;
++        if (!(servername = wcsdup( request->hostname ))) goto end;
++        port = get_host_port( request );
++    }
++    if (!request->servername || wcsicmp( request->servername, servername ) || request->serverport != port)
++    {
++        free( request->servername );
++        request->servername = servername;
++        request->serverport = port;
++        request->resolved = FALSE;
+     }
++    else free( servername );
++
++    if (!request->resolved && connect->servername && connect->serverport == port &&
++        !wcsicmp( connect->servername, request->servername ))
++    {
++        request->sockaddr = connect->sockaddr;
++        request->resolved = TRUE;
++    }
++    ret = TRUE;
++
+ end:
++    LeaveCriticalSection( &session->cs );
+     return ret;
+ }
+ 
++/* The next requests of the connect handle don't have to look for the address again. */
++BOOL save_server_address( struct request *request )
++{
++    struct connect *connect = request->connect;
++    WCHAR *servername;
++
++    if (!(servername = wcsdup( request->servername ))) return FALSE;
++
++    EnterCriticalSection( &connect->session->cs );
++    free( connect->servername );
++    connect->servername = servername;
++    connect->serverport = request->serverport;
++    connect->sockaddr = request->sockaddr;
++    LeaveCriticalSection( &connect->session->cs );
++    return TRUE;
++}
++
+ /***********************************************************************
+  *          WinHttpConnect (winhttp.@)
+  */
+@@ -732,7 +890,6 @@ HINTERNET WINAPI WinHttpConnect( HINTERNET hsession, const WCHAR *server, INTERN
+ 
+     if (!(connect->hostname = wcsdup( server ))) goto end;
+     connect->hostport = port;
+-    if (!set_server_for_hostname( connect, server, port )) goto end;
+ 
+     if ((hconnect = alloc_handle( &connect->hdr )))
+     {
+@@ -764,6 +921,10 @@ static void request_destroy( struct object_header *hdr )
+     destroy_authinfo( request->authinfo );
+     destroy_authinfo( request->proxy_authinfo );
+ 
++    free( request->hostname );
++    free( request->servername );
++    free( request->proxy_server );
++    free( request->proxy_bypass );
+     free( request->verb );
+     free( request->path );
+     free( request->version );
+@@ -856,9 +1017,9 @@ static WCHAR *build_url( struct request *request )
+     memset( &uc, 0, sizeof(uc) );
+     uc.dwStructSize = sizeof(uc);
+     uc.nScheme = (request->hdr.flags & WINHTTP_FLAG_SECURE) ? INTERNET_SCHEME_HTTPS : INTERNET_SCHEME_HTTP;
+-    uc.lpszHostName = request->connect->hostname;
++    uc.lpszHostName = request->hostname;
+     uc.dwHostNameLength = wcslen( uc.lpszHostName );
+-    uc.nPort = request->connect->hostport;
++    uc.nPort = request->hostport;
+     uc.lpszUserName = request->connect->username;
+     uc.dwUserNameLength = request->connect->username ? wcslen( request->connect->username ) : 0;
+     uc.lpszPassword = request->connect->password;
+@@ -994,7 +1155,7 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void
+         WINHTTP_CONNECTION_INFO *info = buffer;
+         struct sockaddr local;
+         socklen_t len = sizeof(local);
+-        const struct sockaddr *remote = (const struct sockaddr *)&request->connect->sockaddr;
++        const struct sockaddr *remote = (const struct sockaddr *)&request->sockaddr;
+ 
+         if (!validate_buffer( buffer, buflen, sizeof(*info) )) return FALSE;
+ 
+@@ -1068,6 +1229,19 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void
+         *buflen = sizeof(DWORD);
+         return TRUE;
+ 
++    case WINHTTP_OPTION_PROXY:
++    {
++        struct session *session = request->connect->session;
++        BOOL ret;
++
++        EnterCriticalSection( &session->cs );
++        if (request->has_proxy_settings)
++            ret = query_proxy_option( request->proxy_server, request->proxy_bypass, buffer, buflen );
++        else
++            ret = query_proxy_option( session->proxy_server, session->proxy_bypass, buffer, buflen );
++        LeaveCriticalSection( &session->cs );
++        return ret;
++    }
+     case WINHTTP_OPTION_USERNAME:
+         return return_string_option( buffer, request->connect->username, buflen );
+ 
+@@ -1148,16 +1322,14 @@ static BOOL request_set_option( struct object_header *hdr, DWORD option, void *b
+     {
+     case WINHTTP_OPTION_PROXY:
+     {
+-        WINHTTP_PROXY_INFO *pi = buffer;
++        struct session *session = request->connect->session;
++        BOOL ret;
+ 
+-        if (buflen != sizeof(*pi))
+-        {
+-            SetLastError( ERROR_INSUFFICIENT_BUFFER );
+-            return FALSE;
+-        }
+-        FIXME( "dwAccessType %lu lpszProxy %s lpszProxyBypass %s\n", pi->dwAccessType, debugstr_w(pi->lpszProxy),
+-               debugstr_w(pi->lpszProxyBypass) );
+-        return TRUE;
++        EnterCriticalSection( &session->cs );
++        if ((ret = set_proxy_option( &request->proxy_server, &request->proxy_bypass, buffer, buflen )))
++            request->has_proxy_settings = TRUE;
++        LeaveCriticalSection( &session->cs );
++        return ret;
+     }
+     case WINHTTP_OPTION_DISABLE_FEATURE:
+     {
+@@ -1548,6 +1720,10 @@ HINTERNET WINAPI WinHttpOpenRequest( HINTERNET hconnect, const WCHAR *verb, cons
+     request->netconn_stream.data_stream.vtbl = &netconn_stream_vtbl;
+     request->data_stream = &request->netconn_stream.data_stream;
+ 
++    if (!(request->hostname = wcsdup( connect->hostname ))) goto end;
++    request->hostport = connect->hostport;
++    if (!set_request_server( request )) goto end;
++
+     if (!verb || !verb[0]) verb = L"GET";
+     if (!(request->verb = wcsdup( verb ))) goto end;
+     if (!(request->path = get_request_path( object ))) goto end;
+diff --git a/dlls/winhttp/winhttp_private.h b/dlls/winhttp/winhttp_private.h
+index cdd0c432..63621560 100644
+--- a/dlls/winhttp/winhttp_private.h
++++ b/dlls/winhttp/winhttp_private.h
+@@ -90,14 +90,13 @@ struct connect
+ {
+     struct object_header hdr;
+     struct session *session;
+-    WCHAR *hostname;    /* final destination of the request */
+-    WCHAR *servername;  /* name of the server we directly connect to */
++    WCHAR *hostname;
++    INTERNET_PORT hostport;
+     WCHAR *username;
+     WCHAR *password;
+-    INTERNET_PORT hostport;
++    WCHAR *servername;  /* the address found last for a request */
+     INTERNET_PORT serverport;
+     struct sockaddr_storage sockaddr;
+-    BOOL resolved;
+ };
+ 
+ struct netconn
+@@ -221,6 +220,16 @@ struct request
+ {
+     struct object_header hdr;
+     struct connect *connect;
++    WCHAR *hostname;    /* final destination of the request, another one than that of the connect handle after a redirect */
++    INTERNET_PORT hostport;
++    BOOL has_proxy_settings; /* others than those of the session */
++    WCHAR *proxy_server;
++    WCHAR *proxy_bypass;
++    BOOL uses_proxy;
++    WCHAR *servername;  /* name of the server we directly connect to */
++    INTERNET_PORT serverport;
++    struct sockaddr_storage sockaddr;
++    BOOL resolved;
+     enum request_flags flags;
+     WCHAR *verb;
+     WCHAR *path;
+@@ -454,8 +463,10 @@ BOOL set_cookies( struct request *, const WCHAR * );
+ DWORD add_cookie_headers( struct request * );
+ DWORD add_request_headers( struct request *, const WCHAR *, DWORD, DWORD );
+ void destroy_cookies( struct session * );
+-BOOL should_bypass_proxy( struct session *, const WCHAR * );
+-BOOL set_server_for_hostname( struct connect *, const WCHAR *, INTERNET_PORT );
++BOOL is_proxy_bypassed( struct request *, const WCHAR * );
++INTERNET_PORT get_host_port( const struct request * );
++BOOL set_request_server( struct request * );
++BOOL save_server_address( struct request * );
+ void destroy_authinfo( struct authinfo * );
+ void destroy_data_stream( struct data_stream * );
+ 
+-- 
+2.43.0
+

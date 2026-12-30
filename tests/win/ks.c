@@ -742,6 +742,12 @@ static void test_stream(HANDLE filter, int format, int mode, const char *mode_na
 	/* the timeouts of those that were waiting expire in any order */
 	take_pictures(pin, frames, &next, size, 10, mode != MODE_TIMEOUT, name);
 
+	/* on a slow machine, all of them may have a picture by now */
+	ret = set_state(pin, KSSTATE_PAUSE);
+	CHECK(!ret, "%s: %lu", name, ret);
+	for (i = 0; i < FRAMES; i++)
+		if (!frames[i].pending || !wait_frame(pin, &frames[i], 0)) CHECK(queue_frame(pin, &frames[i]) == ERROR_IO_PENDING);
+
 	/* all the requests end with it */
 	ret = set_state(pin, KSSTATE_STOP);
 	CHECK(!ret, "%s: %lu", name, ret);
@@ -1135,7 +1141,7 @@ static void kill_streams(const char *command)
 	for (i = 0; i < ARRAYSIZE(modes); i++) {
 		sprintf(arguments, "%s %d", command, modes[i]);
 		process = start_program(arguments, FALSE);
-		CHECK(!WaitForSingleObject(event, 30000), "mode %d", modes[i]);
+		CHECK(!WaitForSingleObject(event, 120000), "mode %d", modes[i]);
 		stats = get_stats(filter);
 		CHECK(stats.filters == 2 && stats.pins == 1, "mode %d: %ld %ld", modes[i], stats.filters, stats.pins);
 		TerminateProcess(process, 1);

@@ -1,0 +1,612 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 07:38:47 +0000
+Subject: [PATCH] wevtapi: Implement EvtArchiveExportedLog.
+
+It stores the texts that the events of an exported log need in LocaleMetaData next to the log, so that
+they can be shown on computers that don't have the publishers. The format of the files is our own, that of
+Windows isn't documented.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/wevtapi/Makefile.in       |   1 +
+ dlls/wevtapi/archive.c         | 532 +++++++++++++++++++++++++++++++++
+ dlls/wevtapi/publisher.c       |   6 +-
+ dlls/wevtapi/wevtapi.spec      |   2 +-
+ dlls/wevtapi/wevtapi_private.h |   1 +
+ 5 files changed, 540 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/wevtapi/archive.c
+
+diff --git a/dlls/wevtapi/Makefile.in b/dlls/wevtapi/Makefile.in
+index 8890a2e5..ebfd9dde 100644
+--- a/dlls/wevtapi/Makefile.in
++++ b/dlls/wevtapi/Makefile.in
+@@ -4,6 +4,7 @@ IMPORTS   = advapi32
+ DELAYIMPORTS = ole32 shlwapi xmllite
+ 
+ SOURCES = \
++	archive.c \
+ 	event.c \
+ 	main.c \
+ 	publisher.c
+diff --git a/dlls/wevtapi/archive.c b/dlls/wevtapi/archive.c
+new file mode 100644
+index 00000000..7aaf0499
+--- /dev/null
++++ b/dlls/wevtapi/archive.c
+@@ -0,0 +1,532 @@
++/*
++ * Archived logs with the texts of their publishers
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The texts are in the file LocaleMetaData\<name of the log>_<locale>.MTA beside the log. What Windows writes
++ * there isn't documented; this is a format of our own: a header and records. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "ole2.h"
++#include "winevt.h"
++#include "wine/debug.h"
++
++#include "wevtapi_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wevtapi);
++
++#define ARCHIVE_MAGIC   0x4d77734c  /* LswM */
++#define ARCHIVE_VERSION 1
++
++struct archive_header
++{
++    DWORD magic;
++    DWORD version;
++    DWORD locale;
++};
++
++enum record_type
++{
++    RECORD_PUBLISHER,    /* the records up to the next one of this type are about it */
++    RECORD_MANIFEST,
++    RECORD_ITEM,
++    RECORD_MESSAGE,
++    RECORD_PARAMETER,
++};
++
++struct record
++{
++    DWORD type;
++    DWORD size;          /* of the data, the next record starts at a multiple of 4 */
++};
++
++struct publisher_record
++{
++    DWORD kind;
++    DWORD message;
++    GUID  guid;
++    /* followed by the name, the files with resources, messages and parameters, and the link, each with a null */
++};
++
++struct item_record
++{
++    ULONGLONG value;
++    DWORD     type;
++    DWORD     message;
++    DWORD     flags;
++    GUID      guid;
++    /* followed by the name */
++};
++
++struct buffer
++{
++    BYTE  *data;
++    size_t len;
++    size_t size;
++    BOOL   failed;
++};
++
++static void put( struct buffer *buffer, const void *data, size_t size )
++{
++    BYTE *new_data;
++
++    if (buffer->failed) return;
++    if (size > buffer->size - buffer->len)
++    {
++        size_t new_size = max( buffer->size * 2, buffer->len + size + 4096 );
++
++        if (!(new_data = realloc( buffer->data, new_size )))
++        {
++            buffer->failed = TRUE;
++            return;
++        }
++        buffer->data = new_data;
++        buffer->size = new_size;
++    }
++    memcpy( buffer->data + buffer->len, data, size );
++    buffer->len += size;
++}
++
++static void put_text( struct buffer *buffer, const WCHAR *str )
++{
++    if (!str) str = L"";
++    put( buffer, str, (wcslen( str ) + 1) * sizeof(WCHAR) );
++}
++
++static size_t begin_record( struct buffer *buffer, enum record_type type )
++{
++    struct record record = { type };
++
++    put( buffer, &record, sizeof(record) );
++    return buffer->len;
++}
++
++static void end_record( struct buffer *buffer, size_t start )
++{
++    static const BYTE zeros[3];
++
++    if (buffer->failed) return;
++    ((struct record *)(buffer->data + start) - 1)->size = buffer->len - start;
++    put( buffer, zeros, -buffer->len & 3 );
++}
++
++static void put_message( struct buffer *buffer, enum record_type type, DWORD id, const WCHAR *text )
++{
++    size_t start = begin_record( buffer, type );
++
++    put( buffer, &id, sizeof(id) );
++    put_text( buffer, text );
++    end_record( buffer, start );
++}
++
++/* A publisher while its log is archived. The lists of texts show what has been written already. */
++struct archived
++{
++    struct archived  *next;
++    WCHAR            *name;
++    struct publisher *publisher;     /* NULL if there's no such publisher */
++    struct messages   messages;
++    struct messages   parameters;
++};
++
++static BOOL has_text( const struct messages *messages, DWORD id )
++{
++    DWORD i;
++
++    for (i = 0; i < messages->text_count; i++) if (messages->texts[i].id == id) return TRUE;
++    return FALSE;
++}
++
++static void add_parameters( struct archived *archived, const WCHAR *text )
++{
++    const WCHAR *p = text;
++    WCHAR *value;
++    DWORD id;
++
++    while ((p = wcsstr( p, L"%%" )))
++    {
++        p += 2;
++        if (*p < '0' || *p > '9') continue;
++        id = wcstoul( p, NULL, 10 );
++        if (has_text( &archived->parameters, id ) || !(value = load_parameter( &archived->publisher->parameters, id ))) continue;
++        add_text( &archived->parameters, id, value );
++        free( value );
++    }
++}
++
++static void add_message( struct archived *archived, DWORD id )
++{
++    WCHAR *text;
++
++    if (has_text( &archived->messages, id ) || !(text = load_text( &archived->publisher->messages, id ))) return;
++    add_text( &archived->messages, id, text );
++    add_parameters( archived, text );
++    free( text );
++}
++
++static struct archived *find_archived( struct archived **list, const WCHAR *name, LCID locale )
++{
++    struct archived *ret;
++    struct definition *definitions;
++    unsigned int type;
++    DWORD i, count;
++
++    for (ret = *list; ret; ret = ret->next) if (!wcsicmp( ret->name, name )) return ret;
++    if (!(ret = calloc( 1, sizeof(*ret) ))) return NULL;
++    ret->name = wcsdup( name );
++    ret->publisher = open_publisher( name, locale );
++    ret->next = *list;
++    *list = ret;
++    if (ret->publisher && ret->publisher->kind == PUBLISHER_MANIFEST)
++    {
++        add_message( ret, ret->publisher->message );
++        for (type = 0; type < ITEM_TYPE_COUNT; type++)
++            for (i = 0; i < ret->publisher->item_count[type]; i++) add_message( ret, ret->publisher->items[type][i].message );
++        definitions = get_definitions( ret->publisher, &count );
++        for (i = 0; definitions && i < count; i++) add_message( ret, definitions[i].message );
++        free( definitions );
++    }
++    return ret;
++}
++
++static void put_publisher( struct buffer *buffer, const struct archived *archived )
++{
++    const struct publisher *publisher = archived->publisher;
++    struct publisher_record header = { publisher->kind, publisher->message, publisher->guid };
++    unsigned int type;
++    size_t start;
++    DWORD i;
++
++    start = begin_record( buffer, RECORD_PUBLISHER );
++    put( buffer, &header, sizeof(header) );
++    put_text( buffer, publisher->name );
++    put_text( buffer, publisher->resource );
++    put_text( buffer, publisher->messages.files );
++    put_text( buffer, publisher->parameters.files );
++    put_text( buffer, publisher->help );
++    end_record( buffer, start );
++    if (publisher->manifest)
++    {
++        start = begin_record( buffer, RECORD_MANIFEST );
++        put( buffer, publisher->manifest, publisher->manifest_size );
++        end_record( buffer, start );
++    }
++    else for (type = 0; type < ITEM_TYPE_COUNT; type++)
++    {
++        for (i = 0; i < publisher->item_count[type]; i++)
++        {
++            const struct item *item = &publisher->items[type][i];
++            struct item_record data = { item->value, type, item->message, item->flags, item->guid };
++
++            start = begin_record( buffer, RECORD_ITEM );
++            put( buffer, &data, sizeof(data) );
++            put_text( buffer, item->name );
++            end_record( buffer, start );
++        }
++    }
++    for (i = 0; i < archived->messages.text_count; i++)
++        put_message( buffer, RECORD_MESSAGE, archived->messages.texts[i].id, archived->messages.texts[i].text );
++    for (i = 0; i < archived->parameters.text_count; i++)
++        put_message( buffer, RECORD_PARAMETER, archived->parameters.texts[i].id, archived->parameters.texts[i].text );
++}
++
++/* directory\name.evtx -> directory\LocaleMetaData\name_suffix */
++static WCHAR *get_archive_name( const WCHAR *file, const WCHAR *suffix, WCHAR **name )
++{
++    WCHAR full[MAX_PATH], *base, *ext, *ret;
++    size_t size;
++
++    if (!GetFullPathNameW( file, ARRAY_SIZE(full), full, &base ) || !base) return NULL;
++    if ((ext = wcsrchr( base, '.' ))) *ext = 0;
++    size = wcslen( full ) + wcslen( L"LocaleMetaData\\_.MTA" ) + wcslen( suffix ) + 1;
++    if (!(ret = malloc( size * sizeof(WCHAR) ))) return NULL;
++    swprintf( ret, size, L"%.*sLocaleMetaData\\%s_%s.MTA", (int)(base - full), full, base, suffix );
++    *name = ret + (base - full) + wcslen( L"LocaleMetaData\\" );
++    return ret;
++}
++
++static HANDLE open_archive( const WCHAR *file, LCID locale )
++{
++    WCHAR *path, *name, *found, buffer[16];
++    WIN32_FIND_DATAW data;
++    HANDLE ret = INVALID_HANDLE_VALUE, find;
++
++    swprintf( buffer, ARRAY_SIZE(buffer), L"%lu", locale ? locale : GetThreadLocale() );
++    if ((path = get_archive_name( file, buffer, &name )))
++    {
++        ret = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++        free( path );
++    }
++    if (ret != INVALID_HANDLE_VALUE || !(path = get_archive_name( file, L"*", &name ))) return ret;
++    if ((find = FindFirstFileW( path, &data )) != INVALID_HANDLE_VALUE)
++    {
++        FindClose( find );
++        if ((found = malloc( (name - path + wcslen( data.cFileName ) + 1) * sizeof(WCHAR) )))
++        {
++            memcpy( found, path, (name - path) * sizeof(WCHAR) );
++            wcscpy( found + (name - path), data.cFileName );
++            ret = CreateFileW( found, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++            free( found );
++        }
++    }
++    free( path );
++    return ret;
++}
++
++/* the next string of a record */
++static const WCHAR *get_text( const BYTE **pos, const BYTE *end )
++{
++    const WCHAR *ret = (const WCHAR *)*pos;
++    size_t i, len = (end - *pos) / sizeof(WCHAR);
++
++    for (i = 0; i < len; i++)
++    {
++        if (ret[i]) continue;
++        *pos += (i + 1) * sizeof(WCHAR);
++        return ret;
++    }
++    return NULL;
++}
++
++static WCHAR *copy_text( const BYTE **pos, const BYTE *end )
++{
++    const WCHAR *text = get_text( pos, end );
++
++    return text && text[0] ? wcsdup( text ) : NULL;
++}
++
++struct publisher *open_archived_publisher( const WCHAR *name, const WCHAR *file, LCID locale )
++{
++    HANDLE handle = open_archive( file, locale );
++    struct publisher *ret = NULL;
++    const struct archive_header *header;
++    const BYTE *pos, *end, *next;
++    const WCHAR *text;
++    DWORD size, read;
++    BYTE *data;
++
++    if (handle == INVALID_HANDLE_VALUE) return NULL;
++    size = GetFileSize( handle, NULL );
++    if (!(data = malloc( size )) || !ReadFile( handle, data, size, &read, NULL ) || read != size || size < sizeof(*header)) size = 0;
++    CloseHandle( handle );
++    header = (const struct archive_header *)data;
++    if (size && (header->magic != ARCHIVE_MAGIC || header->version != ARCHIVE_VERSION)) size = 0;
++
++    pos = data + sizeof(*header);
++    end = data + size;
++    while (size && end - pos >= sizeof(struct record))
++    {
++        const struct record *record = (const struct record *)pos;
++        struct publisher_record publisher;
++        struct item_record item_data;
++        struct item *item;
++        DWORD id;
++
++        pos += sizeof(*record);
++        if (record->size > end - pos) break;
++        next = pos + record->size;
++        if (record->type == RECORD_PUBLISHER)
++        {
++            WCHAR guid[39];
++
++            if (ret || record->size < sizeof(publisher)) break;
++            memcpy( &publisher, pos, sizeof(publisher) );
++            pos += sizeof(publisher);
++            StringFromGUID2( &publisher.guid, guid, ARRAY_SIZE(guid) );
++            if ((text = get_text( &pos, next )) && (!wcsicmp( text, name ) || !wcsicmp( guid, name )))
++            {
++                if (!(ret = alloc_publisher( text, locale ))) break;
++                ret->kind = publisher.kind;
++                ret->message = publisher.message;
++                ret->guid = publisher.guid;
++                ret->resource = copy_text( &pos, next );
++                ret->messages.files = copy_text( &pos, next );
++                ret->parameters.files = copy_text( &pos, next );
++                ret->help = copy_text( &pos, next );
++                /* the files may exist here, too, but they can be others */
++                ret->messages.loaded = ret->parameters.loaded = ret->categories.loaded = TRUE;
++            }
++        }
++        else if (ret) switch (record->type)
++        {
++        case RECORD_MANIFEST:
++            if (ret->manifest || !(ret->manifest = malloc( record->size ))) break;
++            memcpy( ret->manifest, pos, record->size );
++            ret->manifest_size = record->size;
++            parse_manifest( ret );
++            break;
++        case RECORD_ITEM:
++            if (record->size < sizeof(item_data)) break;
++            memcpy( &item_data, pos, sizeof(item_data) );
++            pos += sizeof(item_data);
++            if (item_data.type >= ITEM_TYPE_COUNT || !(text = get_text( &pos, next )) || !(item = add_item( ret, item_data.type ))) break;
++            item->value = item_data.value;
++            item->message = item_data.message;
++            item->flags = item_data.flags;
++            item->guid = item_data.guid;
++            item->name = wcsdup( text );
++            break;
++        case RECORD_MESSAGE:
++        case RECORD_PARAMETER:
++            if (record->size < sizeof(id)) break;
++            memcpy( &id, pos, sizeof(id) );
++            pos += sizeof(id);
++            if ((text = get_text( &pos, next ))) add_text( record->type == RECORD_MESSAGE ? &ret->messages : &ret->parameters, id, text );
++            break;
++        }
++        if (end - next < (-record->size & 3)) break;
++        pos = next + (-record->size & 3);
++    }
++    free( data );
++    return ret;
++}
++
++static BOOL write_archive( const WCHAR *file, LCID locale, const struct buffer *buffer )
++{
++    WCHAR *path, *name, suffix[16];
++    DWORD written, error;
++    BOOL ret = FALSE;
++    HANDLE handle;
++
++    swprintf( suffix, ARRAY_SIZE(suffix), L"%lu", locale );
++    if (!(path = get_archive_name( file, suffix, &name ))) return FALSE;
++    name[-1] = 0;
++    if (CreateDirectoryW( path, NULL ) || GetLastError() == ERROR_ALREADY_EXISTS)
++    {
++        name[-1] = '\\';
++        handle = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0 );
++        if (handle != INVALID_HANDLE_VALUE)
++        {
++            ret = WriteFile( handle, buffer->data, buffer->len, &written, NULL );
++            error = GetLastError();
++            CloseHandle( handle );
++            if (!ret) DeleteFileW( path );
++            SetLastError( error );
++        }
++    }
++    free( path );
++    return ret;
++}
++
++/* what the texts of an event need */
++static BOOL add_event( struct archived **list, EVT_HANDLE event, EVT_HANDLE system, EVT_HANDLE user, LCID locale )
++{
++    EVT_VARIANT *values = NULL;
++    struct archived *archived;
++    DWORD i, size, count;
++    struct item *item;
++    WCHAR *text;
++    BOOL ret;
++
++    EvtRender( system, event, EvtRenderEventValues, 0, NULL, &size, &count );
++    ret = (values = malloc( size )) && EvtRender( system, event, EvtRenderEventValues, size, values, &size, &count ) &&
++          (archived = find_archived( list, values[EvtSystemProviderName].StringVal, locale ));
++    if (!ret || !archived->publisher)
++    {
++        free( values );
++        return ret;
++    }
++    add_message( archived, MAKELONG( values[EvtSystemEventID].UInt16Val, values[EvtSystemQualifiers].UInt16Val ));
++
++    /* categories don't have to be in the list of the source */
++    for (i = 0; i < archived->publisher->item_count[ITEM_TASK]; i++)
++        if (archived->publisher->items[ITEM_TASK][i].value == values[EvtSystemTask].UInt16Val) break;
++    if (i == archived->publisher->item_count[ITEM_TASK] && archived->publisher->kind == PUBLISHER_CLASSIC &&
++        (text = get_item_text( archived->publisher, ITEM_TASK, values[EvtSystemTask].UInt16Val )))
++    {
++        if ((item = add_item( archived->publisher, ITEM_TASK )))
++        {
++            item->value = values[EvtSystemTask].UInt16Val;
++            item->message = ~0u;
++            item->name = text;
++        }
++        else free( text );
++    }
++    free( values );
++
++    EvtRender( user, event, EvtRenderEventValues, 0, NULL, &size, &count );
++    if ((values = malloc( size )) && EvtRender( user, event, EvtRenderEventValues, size, values, &size, &count ))
++        for (i = 0; i < count; i++) if (values[i].Type == EvtVarTypeString) add_parameters( archived, values[i].StringVal );
++    free( values );
++    return TRUE;
++}
++
++BOOL WINAPI EvtArchiveExportedLog( EVT_HANDLE session, const WCHAR *file, LCID locale, DWORD flags )
++{
++    struct archive_header header = { ARCHIVE_MAGIC, ARCHIVE_VERSION };
++    struct archived *list = NULL, *archived;
++    EVT_HANDLE query, system, user, event;
++    struct buffer buffer = {0};
++    DWORD error, count;
++    BOOL ret = TRUE;
++
++    TRACE( "(%p %s %#lx %#lx)\n", session, debugstr_w(file), locale, flags );
++
++    if (!file || flags)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!(query = EvtQuery( NULL, file, NULL, EvtQueryFilePath ))) return FALSE;
++    if (!locale) locale = GetThreadLocale();
++    header.locale = locale;
++    put( &buffer, &header, sizeof(header) );
++
++    system = EvtCreateRenderContext( 0, NULL, EvtRenderContextSystem );
++    user = EvtCreateRenderContext( 0, NULL, EvtRenderContextUser );
++    while (ret && EvtNext( query, 1, &event, INFINITE, 0, &count ))
++    {
++        ret = add_event( &list, event, system, user, locale );
++        EvtClose( event );
++    }
++    if (ret && GetLastError() != ERROR_NO_MORE_ITEMS) ret = FALSE;
++    error = GetLastError();
++    EvtClose( system );
++    EvtClose( user );
++    EvtClose( query );
++
++    while ((archived = list))
++    {
++        list = archived->next;
++        if (archived->publisher) put_publisher( &buffer, archived );
++        free_messages( &archived->messages );
++        free_messages( &archived->parameters );
++        release_publisher( archived->publisher );
++        free( archived->name );
++        free( archived );
++    }
++    if (ret && buffer.failed)
++    {
++        error = ERROR_NOT_ENOUGH_MEMORY;
++        ret = FALSE;
++    }
++    if (ret)
++    {
++        ret = write_archive( file, locale, &buffer );
++        error = ret ? ERROR_SUCCESS : GetLastError();
++    }
++    free( buffer.data );
++    SetLastError( error );
++    return ret;
++}
+diff --git a/dlls/wevtapi/publisher.c b/dlls/wevtapi/publisher.c
+index cedb05d1..038419ed 100644
+--- a/dlls/wevtapi/publisher.c
++++ b/dlls/wevtapi/publisher.c
+@@ -1215,7 +1215,11 @@ EVT_HANDLE WINAPI EvtOpenPublisherMetadata( EVT_HANDLE session, const WCHAR *nam
+     TRACE( "(%p %s %s %#lx %#lx)\n", session, debugstr_w(name), debugstr_w(file), locale, flags );
+ 
+     if (!name) publisher = open_standard_publisher( locale );
+-    else publisher = open_publisher( name, locale );
++    else
++    {
++        if (file) publisher = open_archived_publisher( name, file, locale );
++        if (!publisher) publisher = open_publisher( name, locale );
++    }
+     return return_handle( publisher );
+ }
+ 
+diff --git a/dlls/wevtapi/wevtapi.spec b/dlls/wevtapi/wevtapi.spec
+index e5a44013..43e6b9ce 100644
+--- a/dlls/wevtapi/wevtapi.spec
++++ b/dlls/wevtapi/wevtapi.spec
+@@ -1,4 +1,4 @@
+-@ stub EvtArchiveExportedLog
++@ stdcall EvtArchiveExportedLog(ptr wstr long long)
+ @ stdcall EvtCancel(ptr)
+ @ stdcall EvtClearLog(ptr wstr wstr long)
+ @ stdcall EvtClose(ptr)
+diff --git a/dlls/wevtapi/wevtapi_private.h b/dlls/wevtapi/wevtapi_private.h
+index 49707f1c..05555fba 100644
+--- a/dlls/wevtapi/wevtapi_private.h
++++ b/dlls/wevtapi/wevtapi_private.h
+@@ -144,6 +144,7 @@ extern WCHAR *load_parameter( struct messages *parameters, DWORD id );
+ extern struct publisher *alloc_publisher( const WCHAR *name, LCID locale );
+ extern struct publisher *open_classic_publisher( const WCHAR *channel, const WCHAR *source, LCID locale );
+ extern struct publisher *open_publisher( const WCHAR *name, LCID locale );
++extern struct publisher *open_archived_publisher( const WCHAR *name, const WCHAR *file, LCID locale );
+ extern void release_publisher( struct publisher *publisher );
+ extern BOOL parse_manifest( struct publisher *publisher );
+ extern struct item *add_item( struct publisher *publisher, enum item_type type );
+-- 
+2.43.0
+

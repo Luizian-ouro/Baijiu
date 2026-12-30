@@ -96,7 +96,7 @@ static struct state get_state(void)
 	struct state state = { { 0 } };
 
 	CHECK(command(IOCTL_STATE, NULL, 0, &state, sizeof(state)) == sizeof(state));
-	CHECK(!state.last_error, "%#lx", state.last_error);
+	CHECK(!state.last_error, "%#lx, teststm.c:%lu, flags %#lx", state.last_error, state.line, state.stream_flags);
 	return state;
 }
 
@@ -542,6 +542,7 @@ struct bulk {
 	SOCKET s;
 	int is_client;
 	int sent, received, errors, chunk;
+	int send_error;
 };
 
 static BYTE bulk_byte(int is_client, int pos)
@@ -559,8 +560,10 @@ static DWORD WINAPI bulk_sender(void *arg)
 		len = min(bulk->chunk, BULK_SIZE - bulk->sent);
 		for (i = 0; i < len; i++)
 			buffer[i] = bulk_byte(bulk->is_client, bulk->sent + i);
-		if ((ret = send(bulk->s, (char *)buffer, len, 0)) <= 0)
+		if ((ret = send(bulk->s, (char *)buffer, len, 0)) <= 0) {
+			bulk->send_error = ret ? WSAGetLastError() : -1;
 			break;
+		}
 		bulk->sent += ret;
 	}
 	shutdown(bulk->s, SD_SEND);
@@ -602,8 +605,8 @@ static void run_bulk(const char *name)
 	ret = WaitForMultipleObjects(4, threads, TRUE, 120000);
 	CHECK(!ret, "%s: %lu", name, ret);
 	for (i = 0; i < 2; i++) {
-		CHECK(sides[i].sent == BULK_SIZE && sides[i].received == BULK_SIZE && !sides[i].errors, "%s: %d %d %d", name,
-		      sides[i].sent, sides[i].received, sides[i].errors);
+		CHECK(sides[i].sent == BULK_SIZE && sides[i].received == BULK_SIZE && !sides[i].errors, "%s: %d %d %d, send() %d", name,
+		      sides[i].sent, sides[i].received, sides[i].errors, sides[i].send_error);
 		closesocket(sides[i].s);
 	}
 	for (i = 0; i < 4; i++)

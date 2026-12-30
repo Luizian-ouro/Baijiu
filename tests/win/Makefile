@@ -2,10 +2,10 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dcomp transparent display d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
+CONSOLE = console driver sync handles closing iocp sockets alpc winrt mui container syscalls bench filebench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dxgi duplication dcomp transparent display d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks vdisk diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
-TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testdisk$(a).sys $(O)/testinput$(a).sys $(O)/testusb$(a).sys)
+TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testslow$(a).sys $(O)/testdisk$(a).sys $(O)/testinput$(a).sys $(O)/testusb$(a).sys)
 
 CC32 = i686-w64-mingw32-gcc
 CC64 = x86_64-w64-mingw32-gcc
@@ -34,6 +34,12 @@ CONSOLE += filter
 TARGETS += $(O)/testflt32.sys $(O)/testflt64.sys
 endif
 
+# Wine has the headers of Vulkan, mingw-w64 does not
+ifneq ($(wildcard $(WINESRC)/include/wine/vulkan.h),)
+CONSOLE += vulkan
+TARGETS += $(foreach a,32 64,$(O)/vulkan$(a).exe)
+endif
+
 # mingw-w64 has no header for interaction contexts
 ifneq ($(wildcard $(WINESRC)/include/interactioncontext.h),)
 CONSOLE += gesture
@@ -50,6 +56,7 @@ endif
 # drivers with callouts need headers and libraries that mingw-w64 doesn't have
 FWPSHDRS = $(addprefix $(O)/include/,ndis.h fwpsk.h fwpmk.h)
 WINELIB = $(WINEOBJ)/dlls/$(1).sys/$(2)-windows/lib$(1).a
+NTOSLIB = $(WINEOBJ)/dlls/ntoskrnl.exe/$(1)-windows/libntoskrnl.a
 ifneq ($(and $(wildcard $(WINESRC)/include/ddk/fwpsk.h),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += callout connections
 TARGETS += $(foreach a,32 64,$(O)/callout$(a).exe $(O)/testwfp$(a).sys $(O)/connections$(a).exe $(O)/testale$(a).sys)
@@ -75,6 +82,11 @@ ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/miniport5.c),$(wildcard $(WINEO
 CONSOLE += miniport
 TARGETS += $(foreach a,32 64,$(O)/miniport$(a).exe $(O)/testmini$(a).sys)
 endif
+# and with drivers for the framework
+ifneq ($(and $(WDFDRIVERS),$(wildcard $(WINESRC)/dlls/netadaptercx.sys/main.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += netcx
+TARGETS += $(foreach a,32 64,$(O)/netcx$(a).exe $(O)/testnetcx$(a).sys)
+endif
 # drivers that are both a protocol and an adapter
 ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/intermediate.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += netmux
@@ -90,6 +102,18 @@ endif
 ifneq ($(and $(wildcard $(WINESRC)/dlls/netio.sys/unixlib.h),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += wsk
 TARGETS += $(foreach a,32 64,$(O)/wsk$(a).exe $(O)/testwsk$(a).sys)
+endif
+
+# functions of the kernel, many of which mingw-w64 doesn't know
+ifneq ($(and $(wildcard $(WINESRC)/include/ddk/netioddk.h),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += ddi
+TARGETS += $(foreach a,32 64,$(O)/ddi$(a).exe $(O)/testddi$(a).sys)
+endif
+
+# drivers that check signatures
+ifneq ($(and $(wildcard $(WINESRC)/dlls/ci/ci.spec),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += ci
+TARGETS += $(foreach a,32 64,$(O)/ci$(a).exe $(O)/testci$(a).sys) $(O)/ci/expected.txt
 endif
 
 # drivers of audio devices need a library that mingw-w64 has only the header of
@@ -110,6 +134,24 @@ CONSOLE += ks
 TARGETS += $(foreach a,32 64,$(O)/ks$(a).exe $(O)/testks$(a).sys)
 endif
 
+# storage adapters, whose headers mingw has only in part
+ifneq ($(and $(wildcard $(WINESRC)/dlls/storport.sys/queue.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += stor
+TARGETS += $(foreach a,32 64,$(O)/stor$(a).exe $(O)/teststor$(a).sys $(O)/teststorx$(a).sys)
+endif
+
+# and older ones, for which it has only the import library
+ifneq ($(and $(wildcard $(WINESRC)/dlls/scsiport.sys/scsiport.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += scsi
+TARGETS += $(foreach a,32 64,$(O)/scsi$(a).exe $(O)/testscsi$(a).sys)
+endif
+
+# version 1 of UMDF, whose interfaces mingw-w64 doesn't have
+ifneq ($(and $(wildcard $(WINESRC)/dlls/wudfx/device.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += umdf1
+TARGETS += $(foreach a,32 64,$(O)/umdf1$(a).exe $(O)/testumdf1$(a).dll)
+endif
+
 # notifications need the headers that Wine's build makes
 ifneq ($(and $(wildcard $(WINESRC)/dlls/wpnapps/toast.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += toast
@@ -121,6 +163,7 @@ endif
 
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 umdf_LIBS = -lsetupapi -lnewdev -lcfgmgr32 -ladvapi32
+umdf1_LIBS = $(umdf_LIBS) -lwinscard
 wdfhid_LIBS = -lsetupapi -lnewdev -lhid -ladvapi32
 msix_LIBS = -loleaut32 -lshlwapi -lcrypt32 -ladvapi32 -lruntimeobject
 ks_LIBS = -lsetupapi -lnewdev -lksuser -lksguid -ladvapi32 -lstrmiids -lole32 -loleaut32 -luuid
@@ -128,12 +171,16 @@ idd_LIBS = -lsetupapi -lnewdev -ladvapi32 -lgdi32 -ldxguid
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
 miniport_LIBS = -lsetupapi -lnewdev -liphlpapi -lws2_32 -lole32
+netcx_LIBS = $(miniport_LIBS)
 driver_LIBS = -lntdll -lpsapi -lsetupapi
 alpc_LIBS = -ladvapi32
+services_LIBS = -lwtsapi32 -luserenv -ladvapi32 -lsetupapi
 winrt_LIBS = -loleaut32
 container_LIBS = -ladvapi32
 api_LIBS = -ladvapi32 -lgdi32 -lusp10
 registry_LIBS = -lntdll
+handles_LIBS = -lntdll -ladvapi32
+closing_LIBS = -lntdll -ladvapi32 -lws2_32
 regstore_LIBS = -lntdll
 reghive_LIBS = -lntdll -ladvapi32
 offreg_LIBS = -ladvapi32
@@ -145,6 +192,8 @@ vigem_LIBS = -lsetupapi -lhid -lxinput1_3 -ldinput8 -ldxguid
 d3d9_LIBS = -ld3d9 -ld3d10 -ldxgi -ld3dcompiler_47
 d3d11_LIBS = -ld3d11 -ldxgi -ld3dcompiler_47
 d3d12_LIBS = -ld3d12 -ldxgi -ld3dcompiler_47
+dxgi_LIBS = -lgdi32 -ld3d11 -ld3d12 -ldxgi -ldxguid
+duplication_LIBS = -lgdi32 -ld3d11 -ldxgi -ldxguid
 dcomp_LIBS = -ld3d11 -ld2d1 -ldxgi -ldcomp -lgdi32
 propsys_LIBS = -loleaut32 -lpropsys
 listgroup_LIBS = -lgdi32
@@ -170,11 +219,13 @@ wintun_LIBS = -liphlpapi -lws2_32 -lole32
 wireguard_LIBS = -liphlpapi -lws2_32 -lole32
 firewall_LIBS = -lole32 -loleaut32 -luuid -ladvapi32 -lws2_32
 wfp_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
+sockets_LIBS = -lws2_32 -lmswsock
 protocol_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 netmux_LIBS = -lws2_32 -ladvapi32 -liphlpapi -lsetupapi -lnewdev -lole32
 netfilter_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 netconfig_LIBS = -lws2_32 -ladvapi32 -liphlpapi -lsetupapi -lole32
 wsk_LIBS = -lws2_32 -ladvapi32 -liphlpapi
+ci_LIBS = -lcrypt32 -lwintrust -ladvapi32
 callout_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 connections_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -luser32
 streams_LIBS = -lfwpuclnt -lws2_32 -lmswsock -lrpcrt4 -ladvapi32
@@ -186,6 +237,9 @@ audio_LIBS = -lsetupapi -lnewdev -lwinmm -lksuser -lksguid -ladvapi32
 toast_LIBS = -lruntimeobject -ladvapi32
 inputfilter_LIBS = -lsetupapi -ladvapi32 -lhid
 disks_LIBS = -ladvapi32
+stor_LIBS = -lsetupapi -lcfgmgr32 -lnewdev -ladvapi32
+scsi_LIBS = -lsetupapi -lcfgmgr32 -lnewdev -ladvapi32
+vdisk_LIBS = -lvirtdisk
 diskinfo_LIBS = -lntdll -lsetupapi -lcfgmgr32
 fsdrive_LIBS = -municode -ladvapi32 -lpsapi -lmpr
 
@@ -214,6 +268,11 @@ $(O)/testdrv64.sys: testdrv.c testdrv.h testhw.h | $(O)
 $(O)/testreg32.sys: testreg.c testreg.h | $(O)
 	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
 $(O)/testreg64.sys: testreg.c testreg.h | $(O)
+	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
+
+$(O)/testslow32.sys: testslow.c | $(O)
+	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
+$(O)/testslow64.sys: testslow.c | $(O)
 	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
 $(O)/testdisk32.sys: testdisk.c | $(O)
@@ -260,6 +319,12 @@ $(O)/filter32.exe: filter_LIBS = $(call FLTLIB,i386) -lntdll
 $(O)/filter64.exe: $(call FLTLIB,x86_64)
 $(O)/filter64.exe: filter_LIBS = $(call FLTLIB,x86_64) -lntdll
 
+$(O)/include/wine/vulkan.h: $(WINESRC)/include/wine/vulkan.h
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/vulkan32.exe $(O)/vulkan64.exe: $(O)/include/wine/vulkan.h
+$(O)/vulkan32.exe $(O)/vulkan64.exe: CFLAGS += -I$(O)/include
+
 $(O)/include/interactioncontext.h: $(WINESRC)/include/interactioncontext.h
 	mkdir -p $(@D)
 	cp $< $@
@@ -281,7 +346,8 @@ $(O)/callout32.exe $(O)/callout64.exe: testwfp.h
 $(O)/connections32.exe $(O)/connections64.exe: testale.h
 $(O)/streams32.exe $(O)/streams64.exe: teststm.h
 
-$(foreach l,ndis fwpkclnt netio portcls ks,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))):
+$(foreach l,ndis fwpkclnt netio portcls ks storport scsiport hidparse usbd ksecdd cng,$(foreach a,i386 x86_64,$(call WINELIB,$(l),$(a)))) \
+$(foreach a,i386 x86_64,$(call NTOSLIB,$(a))):
 	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
 WFPLIBS = $(call WINELIB,fwpkclnt,$(1)) $(call WINELIB,ndis,$(1))
 WFPDRV_DEPS = $(wildcard wfpcompat/*.h) $(FWPSHDRS) $(FWPHDRS) $(O)/include/fwpstypes.h $(O)/include/ntddndis.h
@@ -301,6 +367,17 @@ $(O)/netconfig32.exe $(O)/netconfig64.exe: testlwf.h testpass.h testprot.h testn
 $(O)/testprot32.sys $(O)/testprot64.sys: testprot.h
 $(O)/testlwf32.sys $(O)/testlwf64.sys: testlwf.h
 $(O)/miniport32.exe $(O)/miniport64.exe $(O)/testmini32.sys $(O)/testmini64.sys: testmini.h
+$(O)/netcx32.exe $(O)/netcx64.exe $(O)/testnetcx32.sys $(O)/testnetcx64.sys: testnetcx.h testdrv.h
+$(O)/miniport32.exe $(O)/miniport64.exe $(O)/netcx32.exe $(O)/netcx64.exe: adapter.h testlwf.h
+$(O)/testmini32.sys $(O)/testmini64.sys $(O)/testnetcx32.sys $(O)/testnetcx64.sys: echonet.h
+$(O)/testnetcx32.sys $(O)/testnetcx64.sys: netcxddi.h
+$(O)/testnetcx32.sys: $(O)/libcng32.a
+$(O)/testnetcx64.sys: $(O)/libcng64.a
+$(O)/testnetcx32.sys $(O)/testnetcx64.sys: LIBCNG = $(filter %.a,$^)
+$(O)/libcng32.a: cng.def | $(O)
+	i686-w64-mingw32-dlltool -d $< -l $@
+$(O)/libcng64.a: cng.def | $(O)
+	x86_64-w64-mingw32-dlltool -d $< -l $@
 $(O)/netmux32.exe $(O)/netmux64.exe: testmux.h testprot.h farend.h
 $(O)/testmux32.sys $(O)/testmux64.sys: testmux.h
 $(O)/testpass32.sys $(O)/testpass64.sys: testpass.h
@@ -324,6 +401,55 @@ $(O)/testwsk32.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,i386)
 $(O)/testwsk64.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,x86_64)
 	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,netio,x86_64) -lntoskrnl -lhal -lgcc
+
+$(O)/include/netioddk.h $(O)/include/netiodef.h: $(O)/include/%.h:
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/include/netioddk.h: $(WINESRC)/include/ddk/netioddk.h
+$(O)/include/netiodef.h: $(WINESRC)/include/netiodef.h
+$(O)/ddi32.exe $(O)/ddi64.exe: testddi.h
+TESTDDI_SRC = testddi.c ddidisk.c ddiio.c ddilib.c ddinmr.c ddirtl.c
+TESTDDI_LIBS = $(foreach l,netio hidparse usbd storport ksecdd cng,$(call WINELIB,$(l),$(1))) $(call NTOSLIB,$(1))
+TESTDDI_DEPS = $(TESTDDI_SRC) testddi.h $(wildcard wskcompat/*.h) $(addprefix $(O)/include/,wsk.h netioddk.h netiodef.h)
+$(O)/testddi32.sys: $(TESTDDI_DEPS) $(call TESTDDI_LIBS,i386)
+	$(CC32) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ \
+		$(TESTDDI_SRC) $(call TESTDDI_LIBS,i386) -lntoskrnl -lhal -lgcc
+$(O)/testddi64.sys: $(TESTDDI_DEPS) $(call TESTDDI_LIBS,x86_64)
+	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ \
+		$(TESTDDI_SRC) $(call TESTDDI_LIBS,x86_64) -lntoskrnl -lhal -lgcc
+
+$(O)/ci32.exe $(O)/ci64.exe: testci.h
+CILIB = $(WINEOBJ)/dlls/ci/$(1)-windows/libci.a
+$(foreach a,i386 x86_64,$(call CILIB,$(a))):
+	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
+$(O)/testci32.sys: testci.c testci.h $(call CILIB,i386) | $(O)
+	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< $(call CILIB,i386) -lntoskrnl -lhal -lgcc
+$(O)/testci64.sys: testci.c testci.h $(call CILIB,x86_64) | $(O)
+	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< $(call CILIB,x86_64) -lntoskrnl -lhal -lgcc
+$(O)/ci/expected.txt: cifiles.py msix.py $(O)/args64.exe
+	python3 cifiles.py $(O)/args64.exe $(@D)
+
+$(O)/stor32.exe $(O)/stor64.exe: teststor.h isoimage.h
+$(O)/vdisk32.exe $(O)/vdisk64.exe: isoimage.h
+$(O)/include/ddk/storport.h: $(WINESRC)/include/ddk/storport.h
+	mkdir -p $(@D)
+	cp $< $@
+STORFLAGS = -DWINAPIV=__cdecl -I$(O)/include
+$(O)/teststorx32.sys $(O)/teststorx64.sys: STORFLAGS += -DEXTENDED_REQUESTS=1
+$(O)/teststor32.sys $(O)/teststorx32.sys: teststor.c teststor.h $(O)/include/ddk/storport.h $(call WINELIB,storport,i386) | $(O)
+	$(CC32) $(CFLAGS) $(STORFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+		$(call WINELIB,storport,i386) -lntoskrnl -lhal -lgcc
+$(O)/teststor64.sys $(O)/teststorx64.sys: teststor.c teststor.h $(O)/include/ddk/storport.h $(call WINELIB,storport,x86_64) | $(O)
+	$(CC64) $(CFLAGS) $(STORFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+		$(call WINELIB,storport,x86_64) -lntoskrnl -lhal -lgcc
+
+$(O)/scsi32.exe $(O)/scsi64.exe: testscsi.h isoimage.h
+$(O)/testscsi32.sys: testscsi.c testscsi.h $(call WINELIB,scsiport,i386) | $(O)
+	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+		$(call WINELIB,scsiport,i386) -lntoskrnl -lhal -lgcc
+$(O)/testscsi64.sys: testscsi.c testscsi.h $(call WINELIB,scsiport,x86_64) | $(O)
+	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+		$(call WINELIB,scsiport,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/audio32.exe $(O)/audio64.exe: testaudio.h
 # it is in C++, like most drivers of this kind
@@ -380,10 +506,10 @@ WDFFLAGS = $(WDFWARN) -DKMDF_VERSION_MAJOR=1 -DKMDF_VERSION_MINOR=$(KMDF_VERSION
 	-isystem $(KMDF)/src/publicinc/wdf/kmdf/1.$(KMDF_VERSION) \
 	-shared -nostdlib -s -Wl,--subsystem,native -Wl,--image-base,0x10000 -Wl,--entry,
 WDFLIBS = $(patsubst %,$(KMDF)/$(1)/lib%.a,wdfldr ntoskrnl hal) -lgcc
-$(WDFDRIVERS:%=$(O)/%32.sys) $(O)/testhid32.sys: $(O)/%32.sys: %.c testwdf.h wdfentry.h | $(O)
-	$(CC32) $(CFLAGS) -mrtd $(WDFFLAGS)_WdfDriverEntry -isystem /usr/i686-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,i386)
-$(WDFDRIVERS:%=$(O)/%64.sys) $(O)/testhid64.sys: $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
-	$(CC64) $(CFLAGS) $(WDFFLAGS)WdfDriverEntry -isystem /usr/x86_64-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,x86_64)
+$(WDFDRIVERS:%=$(O)/%32.sys) $(O)/testhid32.sys $(O)/testnetcx32.sys: $(O)/%32.sys: %.c testwdf.h wdfentry.h | $(O)
+	$(CC32) $(CFLAGS) -mrtd $(WDFFLAGS)_WdfDriverEntry -isystem /usr/i686-w64-mingw32/include/ddk -o $@ $< $(LIBCNG) $(call WDFLIBS,i386)
+$(WDFDRIVERS:%=$(O)/%64.sys) $(O)/testhid64.sys $(O)/testnetcx64.sys: $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
+	$(CC64) $(CFLAGS) $(WDFFLAGS)WdfDriverEntry -isystem /usr/x86_64-w64-mingw32/include/ddk -o $@ $< $(LIBCNG) $(call WDFLIBS,x86_64)
 
 # the driver says itself which version it wants
 UMDFFLAGS = $(WDFWARN) -D__USE_MINGW_ANSI_STDIO=0 -DUMDF_VERSION_MAJOR=2 -DUMDF_VERSION_MINOR=33 \
@@ -399,6 +525,13 @@ $(O)/testidd64.dll: testidd.c testidd.h testumdf.h testdrv.h umdfentry.h | $(O)
 
 $(foreach a,32 64,$(O)/d3d8$(a).exe $(O)/d3d9$(a).exe): d3dtest.h
 $(O)/umdf32.exe $(O)/umdf64.exe: testumdf.h testdrv.h
+$(O)/umdf132.exe $(O)/umdf164.exe: testumdf1.h testumdf.h testdrv.h
+
+$(O)/include/wudf/wudfddi.h $(O)/include/wudf/wudfusb.h: $(O)/include/wudf/%.h: $(WINEOBJ)/include/%.h
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/testumdf1%.dll: testumdf1.c testumdf1.def testumdf1.h testumdf.h testdrv.h ../usb/device.h $(O)/include/wudf/wudfddi.h $(O)/include/wudf/wudfusb.h | $(O)
+	$(CC$*) $(CFLAGS) -I$(O)/include/wudf -shared -static -s -o $@ $< testumdf1.def -Wl,--kill-at -Wl,--enable-stdcall-fixup -lwinusb -lws2_32 -lole32 -luuid -ladvapi32
 $(O)/idd32.exe $(O)/idd64.exe: testidd.h testdrv.h
 $(foreach a,32 64,$(O)/wdfhid$(a).exe $(O)/testhid$(a).dll $(O)/testhid$(a).sys): testhid.h
 $(O)/d3d1132.exe $(O)/d3d1164.exe: linklib.h

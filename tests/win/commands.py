@@ -7,6 +7,8 @@ usage: commands.py <lsw> [test...]
 LSW_TESTS is the directory with fileop64.exe and fileop32.exe.
 """
 import base64
+import email
+import email.policy
 import faulthandler
 import fcntl
 import fnmatch
@@ -19,6 +21,7 @@ import select
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -493,6 +496,22 @@ def test_scripts(d):
     write(d + '/loop.vbs', b'WScript.Timeout = 2\r\nDo\r\nLoop\r\n')
     expect(1, rx('^Script execution time was exceeded'), 'cscript.exe', '//nologo', windows(d + '/loop.vbs'))
     expect(1, rx('^Input Error: '), 'cscript.exe', '//nologo', windows(d + '/none.vbs'))
+
+    # objects that ask where they are, although a script host is no web page
+    write(d + '/objects.vbs', '''
+        For Each name In Array("MSXML2.DOMDocument.6.0", "MSXML2.DOMDocument", "Microsoft.XMLDOM", "MSXML2.XMLHTTP.6.0", "Microsoft.XMLHTTP", _
+                               "MSXML2.ServerXMLHTTP.6.0", "WinHttp.WinHttpRequest.5.1", "Scripting.FileSystemObject", "Scripting.Dictionary", _
+                               "Shell.Application", "htmlfile", "ADODB.Stream", "WScript.Network", "VBScript.RegExp", "Msxml2.XSLTemplate")
+            Set o = CreateObject(name)
+        Next
+        Set x = CreateObject("MSXML2.DOMDocument.6.0")
+        x.LoadXML "<a><b c='1'>two</b></a>"
+        WScript.Echo x.SelectSingleNode("/a/b[@c=1]").Text
+        x.Async = False
+        WScript.Echo x.Load(WScript.Arguments(0)), x.DocumentElement.NodeName
+    ''')
+    write(d + '/x.xml', b'<?xml version="1.0"?><file/>')
+    expect(0, 'two\n-1 file\n', 'cscript.exe', '//nologo', windows(d + '/objects.vbs'), windows(d + '/x.xml'))
 
 
 def robocopy(code, d, *args, stdin=b''):
@@ -1104,6 +1123,7 @@ class WebServer:
                 pass
 
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.handle_error = lambda *args: None  # clients may hang up
         self.url = 'http://127.0.0.1:%d/' % self.server.server_port
 
     def __enter__(self):
@@ -1389,7 +1409,7 @@ def test_bitsadmin(d):
     data = bytes(range(256)) * 100
     run('bitsadmin', '/reset')
     # the jobs end with the service, which ends some time after the last program
-    sleeper = subprocess.Popen([lsw, 'cmd', '/c', 'ping -n 60 127.0.0.1 >nul'])
+    sleeper = subprocess.Popen([lsw, 'cmd', '/c', 'pause >nul'], stdin=subprocess.PIPE)
     with WebServer() as web:
         url = web.url
         expect(0, rx(r"DISPLAY: 'job' TYPE: DOWNLOAD STATE: TRANSFERRED\nPRIORITY: FOREGROUND FILES: 1 / 1 BYTES: 25600 / 25600 \(100%\)\nTransfer complete\.$"),
@@ -1444,9 +1464,25 @@ def test_bitsadmin(d):
         expect(0, None, 'bitsadmin', '/addfile', 'later', url + 'slow', windows(d) + '\\5')
         expect(0, None, 'bitsadmin', '/resume', 'later')
         time.sleep(0.5)
+        start = time.monotonic()
         expect(0, None, 'bitsadmin', '/suspend', 'later')
+        check(time.monotonic() - start < 3, 'the job waited for the server before it stopped')
         expect(0, 'SUSPENDED', 'bitsadmin', '/rawreturn', '/getstate', 'later')
+
+        # jobs are still there after the service was stopped, with the file that they already have
+        expect(0, None, 'bitsadmin', '/setdescription', 'later', 'it "stays"')
+        expect(0, None, 'bitsadmin', '/create', 'older')
+        expect(0, None, 'net', 'stop', 'BITS')
+        code, out = run('bitsadmin', '/list')
+        check(re.search(r"^\{[-0-9A-F]+\} 'later' SUSPENDED 1 / 2 4 / UNKNOWN$", out, re.M) and "'older' SUSPENDED 0 / 0" in out
+              and 'Listed 2 job(s).' in out, '/list after a restart wrote %r' % out)
+        expect(0, rx(r'it "stays"'), 'bitsadmin', '/info', 'later', '/verbose')
+        expect(0, None, 'bitsadmin', '/cancel', 'older')
+        expect(0, None, 'net', 'stop', 'BITS')
+        expect(0, rx(r'^Listed 1 job\(s\)\.$'), 'bitsadmin', '/list')
         expect(0, rx(r'^1 out of 1 jobs canceled\.$'), 'bitsadmin', '/reset')
+        expect(0, None, 'net', 'stop', 'BITS')
+        expect(0, rx(r'^Listed 0 job\(s\)\.$'), 'bitsadmin', '/list')
         time.sleep(5)
         expect(0, rx(r'^Listed 0 job\(s\)\.$'), 'bitsadmin', '/list')
         expect(87, rx('^Invalid command'), 'bitsadmin', '/bogus')
@@ -1731,6 +1767,93 @@ wscript.echo CreateObject("Scripting.FileSystemObject").FileExists("file.txt")
            'cscript', '//nologo', windows(d + '/test.vbs'), cwd=d)
     with open(d + '/env.txt') as f:
         check(f.read().strip() == 'some value', 'environment of the process')
+
+
+def test_wmiobjects(d):
+    script = r'''
+on error resume next
+sub check(name)
+  if err.number <> 0 then wscript.echo name & ": " & hex(err.number) & " " & err.source: err.clear
+end sub
+set wmi = GetObject("winmgmts:{impersonationLevel=impersonate,(Debug, !Shutdown)}!\\.\root\cimv2")
+wscript.echo typename(wmi), wmi.Security_.ImpersonationLevel, wmi.Security_.Privileges.Count
+for each p in wmi.Security_.Privileges: wscript.echo p.Name, p.IsEnabled: next
+set disk = wmi.Get("Win32_LogicalDisk='C:'")
+wscript.echo typename(disk), disk.Path_.RelPath, disk.Path_.Class, disk.Path_.IsClass, disk.Path_.Keys("DeviceID").Value
+wscript.echo disk.Path_.DisplayName = "WINMGMTS:{authenticationLevel=pktPrivacy,impersonationLevel=impersonate," _
+    & "(Debug,!Shutdown)}!" & disk.Path_.Path
+wscript.echo join(disk.Derivation_, " ")
+wscript.echo disk.Properties_("DeviceID").Qualifiers_("key").Value, disk.Properties_("DeviceID").Origin, _
+    disk.SystemProperties_("__RELPATH").Value & "."
+for each m in wmi.Get("Win32_Process").Methods_
+  line = line & m.Name & "("
+  if not m.InParameters is nothing then for each p in m.InParameters.Properties_: line = line & p.Name & " ": next
+  line = line & ") "
+next
+wscript.echo line
+wscript.echo disk.CompareTo_(disk.Clone_), disk.CompareTo_(wmi.Get("Win32_LogicalDisk"))
+check "ready"
+
+wmi.Get "Win32_Nothing": check "Get"
+set last = CreateObject("WbemScripting.SWbemLastError")
+wscript.echo last.Operation, last.ParameterInfo
+set items = wmi.ExecQuery("select * from Win32_Nothing"): check "ExecQuery"
+wscript.echo items.Count: check "Count"
+for each x in items: next: check "for each"
+wscript.echo wmi.InstancesOf("Win32_LogicalDisk")("Win32_LogicalDisk='C:'").DeviceID
+GetObject "winmgmts:root\nothing": check "GetObject"
+GetObject "winmgmts:{impersonationLevel=nothing}": check "GetObject"
+
+set path = CreateObject("WbemScripting.SWbemObjectPath")
+path.Server = "dingle": path.Namespace = "root/default": path.Class = "ho"
+path.Keys.Add "one", 10: path.Keys.Add "two", "a""b"
+wscript.echo path.Path, path.Keys.Count, path.ParentNamespace
+
+set context = CreateObject("WbemScripting.SWbemNamedValueSet")
+context.Add "IncludeQualifiers", true: context.Add "PathLevel", 3
+set xml = CreateObject("Microsoft.XMLDOM"): xml.async = false
+wscript.echo xml.loadXML(disk.GetText_(2, , context)), xml.documentElement.nodeName, _
+    xml.selectSingleNode("//PROPERTY[@NAME='DeviceID']/VALUE").text
+wscript.echo xml.loadXML(wmi.Get("Win32_Process").GetText_(1, , context)), xml.selectNodes("//METHOD").length > 3
+
+dim calls, done
+set sink = wscript.CreateObject("WbemScripting.SWbemSink", "sink_")
+sub sink_OnObjectReady(obj, ctx): wscript.echo "ready", obj.Path_.RelPath: end sub
+sub sink_OnObjectPut(path, ctx): wscript.echo "put", path.RelPath: end sub
+sub sink_OnCompleted(result, obj, ctx): wscript.echo "completed", hex(result): done = done + 1: end sub
+sub wait(name)
+  check name
+  calls = calls + 1
+  do while done < calls: wscript.sleep 20: loop
+end sub
+wmi.GetAsync sink, "Win32_LogicalDisk='C:'": wait "GetAsync"
+wmi.ExecQueryAsync sink, "select * from Win32_Nothing": wait "ExecQueryAsync"
+wmi.SubclassesOfAsync sink, "CIM_OperatingSystem": wait "SubclassesOfAsync"
+set var = wmi.Get("Win32_Environment").SpawnInstance_
+var.Name = "LSWTEST": var.UserName = "<SYSTEM>": var.VariableValue = "1"
+var.PutAsync_ sink: wait "PutAsync_"
+for each x in wmi.ExecQuery("select * from Win32_Environment where Name='LSWTEST'"): x.DeleteAsync_ sink: wait "DeleteAsync_": next
+wscript.echo wmi.ExecQuery("select * from Win32_Environment where Name='LSWTEST'").Count
+
+set refresher = CreateObject("WbemScripting.SWbemRefresher")
+set cpus = refresher.AddEnum(wmi, "Win32_PerfFormattedData_PerfOS_Processor").ObjectSet
+set system = refresher.Add(wmi, "Win32_PerfFormattedData_PerfOS_System=@").Object
+refresher.Refresh
+wscript.echo cpus.Count > 1, system.Processes > 0, refresher.Count
+check "end"
+'''
+    write(d + '/test.vbs', script.replace('\n', '\r\n'))
+    expect(0, 'SWbemServicesEx 3 2\nSeDebugPrivilege -1\nSeShutdownPrivilege 0\n'
+              'SWbemObjectEx Win32_LogicalDisk.DeviceID="C:" Win32_LogicalDisk 0 C:\n-1\n'
+              'CIM_LogicalDisk CIM_StorageExtent CIM_LogicalDevice CIM_LogicalElement CIM_ManagedSystemElement\n'
+              '-1 CIM_LogicalDevice Win32_LogicalDisk.DeviceID="C:".\n'
+              'Create(CommandLine CurrentDirectory ProcessStartupInformation ) GetOwner() GetOwnerSid() SetPriority(Priority ) Terminate(Reason ) \n'
+              '-1 0\nGet: 80041002 SWbemServicesEx\nGetObject Win32_Nothing\nCount: 80041010 SWbemObjectSet\nfor each: 80041010 \nC:\n'
+              'GetObject: 8004100E \nGetObject: 800401E4 \n'
+              '\\\\dingle\\root\\default:ho.one=10,two="a\\"b" 2 root\n-1 VALUE.OBJECTWITHPATH C:\n-1 -1\n'
+              'ready Win32_LogicalDisk.DeviceID="C:"\ncompleted 0\ncompleted 80041010\nready Win32_OperatingSystem\ncompleted 0\n'
+              'put Win32_Environment.Name="LSWTEST",UserName="<SYSTEM>"\ncompleted 0\ncompleted 0\n0\n-1 -1 2\n',
+           'cscript', '//nologo', windows(d + '/test.vbs'), cwd=d)
 
 
 def test_dism(d):
@@ -2478,6 +2601,41 @@ def test_cipher(d):
     check(sorted(os.listdir(d)) == ['a.txt', 'b.dat', 'sub'], 'cipher left files: %s' % os.listdir(d))
 
 
+def test_wmiperf(d):
+    script = r"""
+Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+For Each c In Array("PerfOS_Processor", "PerfOS_Memory", "PerfOS_System", "PerfProc_Process", "PerfDisk_LogicalDisk", "PerfOS_PagingFile")
+    WScript.Echo c, wmi.ExecQuery("SELECT * FROM Win32_PerfRawData_" & c).Count > 0, wmi.ExecQuery("SELECT * FROM Win32_PerfFormattedData_" & c).Count > 0
+Next
+For Each p In wmi.ExecQuery("SELECT * FROM Win32_PerfFormattedData_PerfOS_Memory")
+    WScript.Echo p.AvailableBytes > 1000000, p.AvailableMBytes > 0, Abs(p.AvailableBytes / 1048576 - p.AvailableMBytes) < 2
+Next
+Set own = CreateObject("Scripting.Dictionary")
+For Each p In wmi.ExecQuery("SELECT * FROM Win32_PerfFormattedData_PerfProc_Process WHERE IDProcess<>0")
+    own(p.IDProcess) = p.Name
+Next
+For Each p In wmi.ExecQuery("SELECT * FROM Win32_Process WHERE Name='cscript.exe'")
+    WScript.Echo own.Exists(p.ProcessId), own(p.ProcessId)
+Next
+busy = 0
+Set raw = wmi.ExecQuery("SELECT * FROM Win32_PerfRawData_PerfProc_Process WHERE Name='cscript'")
+For Each p In raw: first = CDbl(p.PercentProcessorTime): since = CDbl(p.Timestamp_Sys100NS): Next
+start = Timer
+Do While Timer - start < 1 And Timer >= start: busy = busy + 1: Loop
+For Each p In wmi.ExecQuery("SELECT * FROM Win32_PerfRawData_PerfProc_Process WHERE Name='cscript'")
+    WScript.Echo CDbl(p.PercentProcessorTime) > first, CDbl(p.Timestamp_Sys100NS) - since > 5000000, p.Frequency_Sys100NS
+Next
+"""
+    write(d + '/test.vbs', script.replace('\n', '\r\n'))
+    ret, out = run('cscript', '//nologo', windows(d) + '\\test.vbs')
+    names = ['PerfOS_Processor', 'PerfOS_Memory', 'PerfOS_System', 'PerfProc_Process', 'PerfDisk_LogicalDisk', 'PerfOS_PagingFile']
+    lines = out.split('\n')
+    check(ret == 0 and lines[:6] == [x + ' -1 -1' for x in names], 'the classes are %r' % out)
+    check(lines[6:7] == ['-1 -1 -1'], 'the memory is %r' % lines[6:7])
+    check(lines[7:8] == ['-1 cscript'], 'the program is %r' % lines[7:8])
+    check(lines[8:9] == ['-1 -1 10000000'], 'the processor time is %r' % lines[8:])
+
+
 def test_wevtutil(d):
     guid = '{1c95126e-7eea-49a9-a3fe-a378b03ddb4d}'
     write(d + '/test.man', '''<?xml version="1.0" encoding="UTF-8"?>
@@ -2501,11 +2659,13 @@ def test_wevtutil(d):
     expect(0, rx(r'^\*\*\*\* Warning: Publisher Lsw-Test-Publisher resources could not be found'), 'wevtutil', 'im', 'test.man', cwd=d)
     expect(0, rx(r'^Application\n(.*\n)*Lsw-Test/Debug\nLsw-Test/Operational\n(.*\n)*Security\n'), 'wevtutil', 'el')
     expect(0, rx(r'^Lsw-Test-Publisher$'), 'wevtutil', 'enum-publishers')
-    expect(0, 'name: Lsw-Test/Operational\nenabled: true\ntype: Operational\nowningPublisher: %s\nisolation: Application\nchannelAccess: \n'
-              'logging:\n  logFileName: %%SystemRoot%%\\System32\\Winevt\\Logs\\Lsw-Test%%4Operational.evtx\n  retention: true\n  autoBackup: false\n'
-              '  maxSize: 2097152\npublishing:\n  fileMax: 1\n' % guid, 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    expect(0, rx(r'^name: Lsw-Test/Operational\nenabled: true\ntype: Operational\nowningPublisher: Lsw-Test-Publisher\nisolation: Application\n'
+                 r'channelAccess: O:BAG:SYD:\(A;;0xf0007;;;SY\).*\nlogging:\n'
+                 r'  logFileName: %SystemRoot%\\System32\\Winevt\\Logs\\Lsw-Test%4Operational.evtx\n  retention: true\n  autoBackup: false\n'
+                 r'  maxSize: 2097152\npublishing:\n  fileMax: 1\n$'), 'wevtutil', 'gl', 'Lsw-Test/Operational')
+    # the files of this publisher don't exist, but the registry knows something
     expect(0, rx(r'^name: Lsw-Test-Publisher\nguid: %s\nhelpLink: \nresourceFileName: C:\\none\\test.dll\n(.*\n)*'
-                 r'    name: Application\n    id: \d+\n    flags: 1\n(.*\n)*    name: Lsw-Test/Debug\n' % guid[1:-1]),
+                 r'    name: Application\n    id: 9\n    flags: 1\n(.*\n)*    name: Lsw-Test/Debug\n' % guid[1:-1]),
            'wevtutil', 'gp', 'Lsw-Test-Publisher')
     expect(0, rx(r'ProviderGuid'), 'reg', 'query', r'HKLM\System\CurrentControlSet\Services\EventLog\Application\Lsw-Test-Publisher')
     expect(0, '', 'wevtutil', 'sl', 'Lsw-Test/Operational', '/e:false', '/ms:5000000')
@@ -2518,6 +2678,24 @@ def test_wevtutil(d):
     expect(0, '', 'wevtutil', 'qe', 'Lsw-Test/Operational', '/c:3', '/rd:true', '/f:text')
     expect(0, '', 'wevtutil', 'cl', 'Application')
     expect(0, rx(r'^fileSize: \d+\nattributes: \d+\nnumberOfLogRecords: 0\n'), 'wevtutil', 'gli', 'Application')
+    # logs that ReportEvent writes to are always enabled
+    expect(15023 & 0xff, rx('^Failed to set the property /e:false'), 'wevtutil', 'sl', 'Application', '/e:false')
+    # an event source has no manifest, but messages
+    expect(0, rx('SUCCESS'), 'eventcreate', '/t', 'ERROR', '/id', '7', '/l', 'APPLICATION', '/d', 'archived text')
+    expect(0, rx(r'^name: EventCreate\nguid: 00000000-0000-0000-0000-000000000000\n(.*\n)*messageFileName: .*EventCreate.exe\n(.*\n)*'
+                 r'channels:\n  channel:\n    name: Application\n    id: 9\n    flags: 1\n    message: \nlevels:\n(.*\n)*'
+                 r'events:\n  event:\n    value: 1\n(.*\n)*    message: %1\n'), 'wevtutil', 'gp', 'EventCreate', '/ge:true', '/gm:true')
+    out = expect(0, rx(r'<provider name="EventCreate" '), 'wevtutil', 'gp', 'EventCreate', '/ge:true', '/f:xml')
+    from xml.etree import ElementTree
+    ns = '{http://schemas.microsoft.com/win/2004/08/events}'
+    tree = ElementTree.fromstring(out[out.index('<provider'):])
+    check([c.get('name') for c in tree.iter(ns + 'channel')] == ['Application'] and len(list(tree.iter(ns + 'event'))) > 100,
+          'the publisher as xml is %r' % out[:1000])
+    expect(0, '', 'wevtutil', 'epl', 'Application', 'test.evtx', cwd=d)
+    expect(0, '', 'wevtutil', 'al', 'test.evtx', '/l:1033', cwd=d)
+    check(os.listdir(d + '/LocaleMetaData') == ['test_1033.MTA'], 'the archive is %r' % os.listdir(d + '/LocaleMetaData'))
+    expect(2, rx('^Failed to archive log none.evtx'), 'wevtutil', 'al', 'none.evtx', cwd=d)
+    expect(0, '', 'wevtutil', 'cl', 'Application')
     expect(0, rx(r'^numberOfLogRecords: 0$'), 'wevtutil', 'gli', 'Lsw-Test/Operational')
 
     expect(0, '', 'wevtutil', 'um', 'test.man', cwd=d)
@@ -2529,7 +2707,20 @@ def test_wevtutil(d):
     write(d + '/bad.man', '<instrumentationManifest><x></instrumentationManifest>')
     result, out = run('wevtutil', 'im', 'bad.man', cwd=d)
     check(result, 'a bad manifest was installed: %r' % out)
-    expect(50, rx('not supported'), 'wevtutil', 'al', 'x.evtx', cwd=d)
+    # performance counters are described by elements with the same names
+    write(d + '/counters.man', '\n'.join([
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v3"><instrumentation>',
+        ' <events xmlns="http://schemas.microsoft.com/win/2004/08/events"><provider name="Lsw-Test-Publisher" guid="%s"' % guid,
+        '   symbol="TEST" resourceFileName="C:\\none\\test.dll" messageFileName="C:\\none\\msg.dll">',
+        '  <channels><channel chid="B" name="Lsw-Test/Analytic" type="Analytic"><publishing><level>3</level><keywords>0x10</keywords>',
+        '   </publishing></channel></channels></provider></events>',
+        ' <counters xmlns="http://schemas.microsoft.com/win/2005/12/counters"><provider providerGuid="{5db760bc-64b2-4da7-b4ef-7dab105fbb8c}"',
+        '   applicationIdentity="x.dll" symbol="X"><counterSet name="X" uri="X"/></provider></counters>',
+        '</instrumentation></assembly>']))
+    expect(0, None, 'wevtutil', 'im', 'counters.man', cwd=d)
+    expect(0, rx(r'^enabled: false\ntype: Analytic\n(.*\n)*  logFileName: .*Analytic.etl\n(.*\n)*publishing:\n  level: 3\n  keywords: 0x10\n  fileMax: 1$'),
+           'wevtutil', 'gl', 'Lsw-Test/Analytic')
+    expect(0, '', 'wevtutil', 'um', 'counters.man', cwd=d)
     expect(87, rx('^Invalid command bogus'), 'wevtutil', 'bogus')
 
 
@@ -3301,6 +3492,8 @@ def test_wmievents(d):
         For Each e In wmi.ExecQuery("SELECT * FROM Win32_NTLogEvent WHERE Logfile = 'Application' AND RecordNumber = " & o.RecordNumber)
           WScript.Echo e.InsertionStrings(0), Len(e.TimeGenerated), IsNull(e.CategoryString), IsNull(e.Data)
         Next
+        Set fso = CreateObject("Scripting.FileSystemObject")
+        If fso.FileExists("c:\\evbak.evt") Then fso.DeleteFile "c:\\evbak.evt" ' of a run that failed
         For Each f In wmi.ExecQuery("SELECT * FROM Win32_NTEventlogFile WHERE LogfileName = 'Application'")
           WScript.Echo f.FileName, f.Extension, f.NumberOfRecords > 0, f.FileSize > 0
           WScript.Echo f.BackupEventlog("c:\\evbak.evt"), f.BackupEventlog("c:\\evbak.evt")
@@ -3311,13 +3504,13 @@ def test_wmievents(d):
           WScript.Echo f.MaxFileSize, f.OverwriteOutDated, f.OverWritePolicy
           f.MaxFileSize = size : f.OverwriteOutDated = days : f.Put_
         Next
-        CreateObject("Scripting.FileSystemObject").DeleteFile "c:\\evbak.evt"
+        fso.DeleteFile "c:\\evbak.evt"
         ''', r'Application WSH 2 Warning 2 disk is nearly full\ndisk is nearly full 25 -1 -1\n'
              r'Application evtx -1 -1\n0 183\n2097152 7 OutDated\n')
 
 
 def test_diskpart(d):
-    """The disks are shown, and everything that would change one is refused"""
+    """The disks are shown, and everything that would change one is refused, unless it's the disk of an image file"""
     def script(code, want, *lines):
         write(f'{d}/dp.txt', '\r\n'.join(lines) + '\r\n')
         return expect(code, rx(want, re.S), 'diskpart', '/s', windows(d) + '\\dp.txt')
@@ -3330,7 +3523,7 @@ def test_diskpart(d):
            'select volume=C', 'detail volume', 'filesystems')
     for command in ('clean', 'clean all', 'create partition primary', 'delete partition override', 'convert gpt', 'active',
                     'format fs=ntfs quick', 'offline disk', 'uniqueid disk id=12345678', 'attributes disk clear readonly',
-                    'create vdisk file=c:\\x.vhd maximum=10', 'remove letter=C', 'remove letter=Z', 'assign letter=Q'):
+                    'attributes disk set readonly', 'inactive', 'remove letter=C', 'remove letter=Z', 'assign letter=Q'):
         text = script(4, r'(belong to Linux|programs run from it|does not have this drive letter)',
                       'select volume c', command, 'list disk')
         check('Disk ###' not in text, '%s: the script went on' % command)
@@ -3340,6 +3533,40 @@ def test_diskpart(d):
     script(5, r'LIST +- ', 'nonsense', 'list disk')
     script(5, r'not valid', 'list nonsense')
     script(0, r'^((?!Disk ###).)*$', 'exit', 'list disk')
+
+    # virtual disks
+    image = windows(d) + '\\a disk.vhdx'
+    text = script(0, r'none.*\* VDisk 0 +Added +VHDX .*was attached\..*State +: Attached\n.*Virtual size +: +96 MB.*Associated disk: Disk \d+\n'
+                     r'.*Partition 1    System +40 MB +1024 KB\n  Partition 2    Reserved +8 MB +41 MB\n\* Partition 3    Primary +46 MB +49 MB\n'
+                     r'.*  Volume \d+ +SYSTEM +FAT32 .*\n\* Volume \d+ +Q   My files     NTFS .*was detached',
+                  f'create vdisk file="{image}" maximum=96 type=expandable', 'detail vdisk', 'list vdisk', 'attach vdisk', 'detail vdisk',
+                  'convert gpt', 'create partition efi size=40', 'format fs=fat32 quick label=SYSTEM', 'create partition msr size=8',
+                  'create partition primary', 'format fs=ntfs quick label="My files"', 'assign letter=Q', 'list partition', 'list volume',
+                  'detach vdisk')
+    script(0, r'My files.*was deleted.*Partition 1    System[^\n]*\n  Partition 2    Reserved[^\n]*\n\n.*was cleaned.*was converted.*'
+              r'\* Partition 1    Primary +20 MB.*Active: Yes.*  D   +RAW +Partition +20 MB  Healthy .*Active: No.*Offset in Bytes: 52428800\n.*exFAT .*was detached',
+           f'select vdisk file="{image}"', 'attach vdisk', 'list volume', 'select partition 3', 'delete partition', 'list partition',
+           'select partition 1', 'delete partition noerr', 'clean', 'convert mbr', 'create partition primary size=20', 'list partition',
+           'active', 'detail partition', 'inactive', 'detail partition', 'create partition primary offset=51200', 'format fs=exfat quick',
+           'detail partition', 'offline disk', 'online disk', 'attributes disk set readonly', 'attributes disk clear readonly',
+           'detach vdisk')
+    child = windows(d) + '\\child.vhdx'
+    script(0, r'differencing.*Is Child +: Yes\nParent Filename: .*a disk\.vhdx\n.*was merged.*made smaller.*Virtual size +: +200 MB',
+           f'create vdisk file="{child}" parent="{image}"', 'detail vdisk', 'merge vdisk depth=1', f'select vdisk file="{image}"',
+           'compact vdisk', 'expand vdisk maximum=200', 'detail vdisk')
+    # an attached disk stays for as long as the prefix runs, which without a program is only a few seconds
+    keeper = subprocess.Popen([lsw, 'waitfor', '/t', '600', 'nothing'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        script(4, r'protected', f'select vdisk file="{image}"', 'attach vdisk', 'clean', 'convert gpt', 'create partition efi',
+               'delete partition', 'list disk')
+        script(0, r'was detached', f'select vdisk file="{image}"', 'detach vdisk')
+    finally:
+        keeper.terminate()
+        keeper.wait()
+    script(4, r'No virtual disk is selected', 'attach vdisk')
+    script(5, r'not valid', f'create vdisk file="{image}"')
+    script(4, r'^((?!was created).)*$', f'create vdisk file="{image}" maximum=10')
+
     expect(3, rx('cannot be opened'), 'diskpart', '/s', 'missing.txt')
     expect(2, rx('DISKPART'), 'diskpart', '/nonsense')
     expect(0, rx(r'DISKPART> .*Disk ###.*DISKPART> .*Leaving DiskPart', re.S), 'diskpart', stdin=b'list disk\r\nexit\r\n')
@@ -3392,6 +3619,177 @@ $here
 "child $LASTEXITCODE in $(Split-Path -Leaf $PSCommandPath)"
 exit 3
 '''
+
+
+def test_discs(d):
+    """Images of discs and what is there without a recorder (IMAPI2FS and IMAPI2)"""
+    os.makedirs(d + '/tree/Sub directory/empty')
+    write(d + '/tree/Read me first.txt', b'hello')
+    write(d + '/tree/Sub directory/data.bin', bytes(range(256)) * 20)
+    write(d + '/boot.img', b'boot' * 512)
+    write(d + '/image.vbs', '''
+        dir = "%s"
+        Function File(name)
+            Set File = CreateObject("ADODB.Stream")
+            File.Type = 1
+            File.Open
+            File.LoadFromFile dir & "\\" & name
+        End Function
+        Sub Failed(what)
+            WScript.Echo what, Hex(Err.Number), Err.Description
+            Err.Clear
+        End Sub
+
+        Set image = CreateObject("IMAPI2FS.MsftFileSystemImage")
+        WScript.Echo TypeName(image), image.FileSystemsToCreate, image.FreeMediaBlocks, Hex(image.UDFRevision)
+        image.ChooseImageDefaultsForMediaType 13
+        WScript.Echo image.FileSystemsToCreate, image.FreeMediaBlocks, UBound(image.UDFRevisionsSupported)
+        image.VolumeName = "My disc"
+        WScript.Echo image.VolumeName, image.VolumeNameISO9660, image.VolumeNameJoliet, image.VolumeNameUDF
+
+        ' files and directories
+        Set root = image.Root
+        root.AddTree dir & "\\tree", False
+        root.AddDirectory "Sub directory\\new"
+        root.AddFile "Sub directory\\new\\copy of boot.img", File("boot.img")
+        root.AddTree dir & "\\boot.img", False
+        WScript.Echo root.Count, image.FileCount, image.DirectoryCount, image.ChangePoint
+        For Each path In root: WScript.Echo path: Next
+        Set item = root.Item("sub directory\\DATA.BIN")
+        WScript.Echo item.Name, item.FullPath, item.DataSize32BitLow, item.FileSystemPath(1), item.IsHidden, Year(item.LastModifiedTime) >= 2024
+        WScript.Echo image.Exists("\\Sub directory"), image.Exists("\\Sub directory\\data.bin"), image.Exists("\\data.bin")
+        On Error Resume Next
+        root.AddDirectory "Sub directory": Failed "directory"
+        root.Remove "Sub directory": Failed "remove"
+        root.AddFile "a\\b", File("boot.img"): Failed "file"
+        image.UDFRevision = 5: Failed "revision"
+        image.VolumeName = String(40, "x"): Failed "name"
+        On Error Goto 0
+        point = image.ChangePoint
+        root.RemoveTree "Sub directory"
+        WScript.Echo root.Count, image.FileCount, image.ChangePoint - point
+        image.RollbackToChangePoint point
+        WScript.Echo root.Count, image.FileCount, image.ChangePoint - point
+
+        ' an image that computers can be started from
+        Set boot = CreateObject("IMAPI2FS.BootOptions")
+        boot.AssignBootImage File("boot.img")
+        boot.Manufacturer = "LSW"
+        image.BootImageOptions = boot
+        WScript.Echo image.BootImageOptions.Manufacturer, image.BootImageOptions.ImageSize, UBound(image.BootImageOptionsArray)
+        Set manager = CreateObject("IMAPI2FS.MsftIsoImageManager")
+        For Each systems In Array(1, 3, 7, 4)
+            image.FileSystemsToCreate = systems
+            Set result = image.CreateResultImage()
+            manager.SetStream result.ImageStream
+            manager.Validate
+            Set items = result.ProgressItems
+            last = -1
+            sorted = True
+            For Each item In items
+                If CLng(item.FirstBlock) <= last Or CLng(item.LastBlock) - CLng(item.FirstBlock) + 1 <> CLng(item.BlockCount) Then sorted = False
+                last = CLng(item.LastBlock)
+            Next
+            blocks = 0
+            For Each range In result.ModifiedBlocks.BlockRanges
+                blocks = blocks + range.EndLba - range.StartLba + 1
+            Next
+            Set item = items.ProgressItemFromDescription("\\Sub directory\\data.bin")
+            WScript.Echo systems, result.BlockSize, result.TotalBlocks > 20, items.Count >= 4, sorted, last < result.TotalBlocks, _
+                         blocks <= result.TotalBlocks, item.BlockCount, items.ProgressItemFromBlock(item.LastBlock).Description
+        Next
+
+        ' no recorder
+        Set master = CreateObject("IMAPI2.MsftDiscMaster2")
+        n = 0
+        For Each id In master: n = n + 1: Next
+        WScript.Echo master.Count - n, master.Count > 0 Or Not master.IsSupportedEnvironment
+        Set format = CreateObject("IMAPI2.MsftDiscFormat2Data")
+        format.ClientName = "test"
+        WScript.Echo format.ClientName, UBound(format.SupportedMediaTypes) > 5
+        On Error Resume Next
+        format.Write result.ImageStream: Failed "write"
+        x = master.Item(master.Count): Failed "item"
+        For Each name In Array("MsftDiscRecorder2", "MsftDiscFormat2Erase", "MsftDiscFormat2TrackAtOnce", "MsftDiscFormat2RawCD", "MsftWriteEngine2")
+            Set x = CreateObject("IMAPI2." & name)
+            If Err Then Failed name
+        Next
+    ''' % windows(d))
+    expect(0, '''IFileSystemImage3 3 332800 102
+7 4173824 4
+My disc MY_DISC My disc My disc
+3 4 3 4
+\\boot.img
+\\Read me first.txt
+\\Sub directory
+data.bin \\Sub directory\\data.bin 5120 \\SUB_DIRECTORY\\DATA.BIN 0 -1
+1 2 0
+directory C0AAB112 'Sub directory' name already exists.
+remove C0AAB10A The directory 'Sub directory' is not empty.
+file C0AAB11A The directory 'a\\b' not found in FileSystemImage hierarchy.
+revision C0AAB101 The value specified for parameter 'newVal' is not valid.
+name C0AAB104 The specified Volume Identifier is either too long or contains one or more invalid characters.
+2 2 1
+3 4 0
+LSW 2048 0
+1 2048 -1 -1 -1 -1 -1 3 \\Sub directory\\data.bin
+3 2048 -1 -1 -1 -1 -1 3 \\Sub directory\\data.bin
+7 2048 -1 -1 -1 -1 -1 3 \\Sub directory\\data.bin
+4 2048 -1 -1 -1 -1 -1 3 \\Sub directory\\data.bin
+0 -1
+test -1
+write C0AA0003 The request requires a current disc recorder to be selected.
+item 5 Invalid procedure call or argument
+''', 'cscript', '//nologo', windows(d) + '\\image.vbs')
+
+
+def test_diskimage(d):
+    """Images of disks in WMI and PowerShell; only files of this test"""
+    image = windows(d) + "\\it's an image.vhdx"
+    write(d + '/dp.txt', f'create vdisk file="{image}" maximum=20 type=expandable\r\n')
+    expect(0, rx('was created'), 'diskpart', '/s', windows(d) + '\\dp.txt')
+    write(d + '/no image.vhd', b'text')
+
+    # nothing is attached
+    quoted = image.replace('\\', '\\\\')
+    write(d + '/images.vbs', '''
+        Set wmi = GetObject("winmgmts:\\\\.\\root\\Microsoft\\Windows\\Storage")
+        Function Find(path)
+            Dim i
+            Set Find = Nothing
+            For Each i In wmi.ExecQuery("SELECT * FROM MSFT_DiskImage WHERE ImagePath=""" & path & """")
+                Set Find = i
+            Next
+        End Function
+        Function Attached()
+            Dim i
+            Attached = 0
+            For Each i In wmi.InstancesOf("MSFT_DiskImage")
+                If LCase(i.ImagePath) = LCase("%s") Then Attached = Attached + 1
+            Next
+        End Function
+        path = "%s"
+        Set i = Find(path)
+        WScript.Echo i.StorageType, i.Attached, i.Size, i.LogicalSectorSize, i.BlockSize > 0, i.FileSize > 0, Attached()
+        WScript.Echo Find("%s") Is Nothing, Find("C:\\\\none.iso") Is Nothing
+        WScript.Echo i.Mount(1, False), i.Mount(3, True), i.Mount(3, True) <> 0
+        Set i = Find(path)
+        WScript.Echo i.Attached, i.DevicePath = "\\\\.\\PhysicalDrive" & i.Number, Attached()
+        For Each disk In wmi.ExecQuery("SELECT * FROM MSFT_Disk WHERE Number=" & i.Number)
+            WScript.Echo disk.BusType, disk.Size
+        Next
+        WScript.Echo i.Dismount(), i.Dismount() <> 0, Find(path).Attached, Attached()
+    ''' % (image, quoted, (windows(d) + '\\no image.vhd').replace('\\', '\\\\')))
+    expect(0, '3 0 20971520 512 -1 -1 0\n-1 -1\n-2147024809 0 -1\n-1 -1 1\n15 20971520\n0 -1 0 0\n',
+           'cscript', '//nologo', windows(d) + '\\images.vbs')
+
+    if '5' not in run('powershell', '-Command', '$PSVersionTable.PSVersion.Major')[1]:
+        return      # another one is installed, which doesn't have these
+    path = "'" + image.replace("'", "''") + "'"
+    expect(0, 'True\n20971520\n3\nFalse\n', 'powershell', '-Command',
+           f'$i = Mount-DiskImage -ImagePath {path} -Access ReadOnly -NoDriveLetter -PassThru; $i.Attached; $i.Size; $i.StorageType; '
+           f'$i | Dismount-DiskImage; (Get-DiskImage {path}).Attached')
+    expect(0, rx('is not the image of a disk'), 'powershell', '-Command', "Mount-DiskImage 'no image.vhd'; 'x'", cwd=d)
 
 
 def test_powershell(d):
@@ -3488,6 +3886,9 @@ def test_powershell(d):
     expect(9, 'yes 1\nafter\n', 'powershell', '-NoProfile', '-', stdin=b'$a = 1\r\nif ($a) {\r\n  "yes $a"\r\n}\r\n"after"\r\nexit 9\r\n"never"\r\n')
     expect(0, 'plain\n', 'powershell', stdin=b"'plain'\n")
 
+    # with a real interface it is tested by tests/net/openvpn_tls.py
+    ps(0, rx('There is no network interface 4711'), "Set-DnsClient -InterfaceIndex 4711 -ConnectionSpecificSuffix 'a.test'; 'x'")
+
     # nothing of a script is run if there is something in it that needs the real one
     for script in ("Add-Type -TypeDefinition 'class X {}'", '$x = New-Object System.Net.Sockets.TcpClient', 'Get-Unknown -Name x',
                    'Get-ChildItem -Unknown x', '[System.Unknown]::Do()', 'trap { 1 }', 'class A { }', 'Import-Module Unknown'):
@@ -3496,14 +3897,914 @@ def test_powershell(d):
     ps(1, 'This script needs PowerShell 7: Foo-Bar is not known.\n', "iex 'Foo-Bar'; 'x'")
 
 
+def test_msiexec(d):
+    """the errors that scripts know"""
+    write(d + '/text.msi', b'no package')
+    cases = (('/i missing.msi', 1619), ('/i C:\\no\\directory\\missing.msi', 1619), ('/x missing.msi', 1619), ('/i text.msi', 1620),
+             ('/p missing.msp', 1635), ('/p text.msi', 1636), ('/x {5C2A0E1B-7E0F-4B3C-9C57-0E1D2F3A4B5C}', 1605))
+    lines = ['@echo off'] + ['start /wait msiexec %s /qn\necho %%errorlevel%%' % args for args, _ in cases]
+    write(d + '/msi.cmd', '\n'.join(lines) + '\n')
+    out = run('cmd', '/c', 'msi.cmd', cwd=d)[1].split()
+    check(out == [str(code) for _, code in cases], 'msiexec: %r' % out)
+
+
+def test_netsh_http(d):
+    """The configuration of the HTTP Server API"""
+    def netsh(code, output, *args):
+        return expect(code, rx(output), 'netsh', 'http', *args)
+
+    url = 'url=http://+:8123/lsw_test/'
+    netsh(0, '^URL reservation successfully added$', 'add', 'urlacl', url, 'user=Everyone', 'delegate=yes')
+    netsh(1, '^URL reservation add failed, Error: 183$', 'add', 'urlacl', url, 'user=Everyone')
+    text = netsh(0, r'Reserved URL +: http://\+:8123/lsw_test/$', 'show', 'urlacl', url)
+    check(all(x in text for x in ('User: Everyone\n', 'Listen: Yes\n', 'Delegate: Yes\n', 'SDDL: D:(A;;GA;;;WD)\n')), 'the reservation is %r' % text)
+    netsh(0, r'http://\+:8123/lsw_test/$', 'show', 'urlacl')
+    netsh(0, '^URL reservation successfully deleted$', 'delete', 'urlacl', url)
+    netsh(1, '^URL reservation deletion failed, Error: 2$', 'delete', 'urlacl', url)
+    netsh(1, '^Usage: add urlacl ', 'add', 'urlacl')
+    netsh(1, 'was not found: http unknown', 'unknown')
+
+    netsh(0, '^IP address successfully added$', 'add', 'iplisten', 'ipaddress=127.0.0.99')
+    netsh(0, r'^    127\.0\.0\.99$', 'show', 'iplisten')
+    netsh(0, '^IP address successfully deleted$', 'delete', 'iplisten', 'ipaddress=127.0.0.99')
+    check('127.0.0.99' not in netsh(0, 'listen list', 'show', 'iplisten'), 'the address is still there')
+
+    netsh(0, '^Timeout successfully added$', 'add', 'timeout', 'timeouttype=headerwaittimeout', 'value=77')
+    netsh(0, r'^Header wait timeout \(secs\) +: 77$', 'show', 'timeout')
+    netsh(0, '^Timeout successfully deleted$', 'delete', 'timeout', 'timeouttype=headerwaittimeout')
+    netsh(0, r'^Header wait timeout \(secs\) +: 120$', 'show', 'timeout')
+
+    app = 'appid={00112233-4455-6677-8899-aabbccddeeff}'
+    netsh(1, '^SSL Certificate add failed, Error: 1312$', 'add', 'sslcert', 'ipport=127.0.0.99:8124', 'certhash=' + '01' * 20, app)
+    if not shutil.which('openssl'):
+        return
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=lsw netsh test',
+                    '-keyout', d + '/key', '-out', d + '/crt'], check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(['openssl', 'pkcs12', '-export', '-inkey', d + '/key', '-in', d + '/crt', '-out', d + '/x.pfx', '-passout', 'pass:x'], check=True)
+    digest = subprocess.run(['openssl', 'x509', '-in', d + '/crt', '-noout', '-fingerprint', '-sha1'], check=True, stdout=subprocess.PIPE).stdout
+    digest = digest.decode().strip().split('=')[1].replace(':', '').lower()
+    expect(0, None, 'certutil', '-p', 'x', '-importpfx', windows(d) + '\\x.pfx')
+    netsh(0, '^SSL Certificate successfully added$', 'add', 'sslcert', 'ipport=127.0.0.99:8124', 'certhash=' + digest, app, 'certstorename=MY')
+    text = netsh(0, r'IP:port +: 127\.0\.0\.99:8124$', 'show', 'sslcert', 'ipport=127.0.0.99:8124')
+    check(re.search('Certificate Hash +: %s$' % digest, text, re.M) and app[6:] in text.lower(), 'the binding is %r' % text)
+    netsh(0, '^SSL Certificate successfully added$', 'add', 'sslcert', 'hostnameport=lsw.test:8124', 'certhash=' + digest, app, 'certstorename=MY')
+    netsh(0, 'Hostname:port +: lsw.test:8124$', 'show', 'sslcert')
+    netsh(0, '^SSL Certificate successfully deleted$', 'delete', 'sslcert', 'hostnameport=lsw.test:8124')
+    netsh(0, '^SSL Certificate successfully deleted$', 'delete', 'sslcert', 'ipport=127.0.0.99:8124')
+    netsh(1, '^SSL Certificate deletion failed, Error: 2$', 'delete', 'sslcert', 'ipport=127.0.0.99:8124')
+    expect(0, None, 'certutil', '-delstore', 'MY', digest)
+
+
+class HttpPeer:
+    """A server, or a proxy that plays all servers. It notes every request as (connection, name of the server, request
+    line, headers, body)."""
+    def __init__(self, answer, context=None, connect=None):
+        self.answer, self.context, self.connect = answer, context, connect
+        self.log = []
+        self.users = {}
+        self.connections = 0
+        self.lock = threading.Lock()
+        self.listener = socket.create_server(('127.0.0.1', 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        while True:
+            try:
+                s, _ = self.listener.accept()
+            except OSError:
+                return
+            self.connections += 1
+            threading.Thread(target=self.serve, args=(s, self.connections), daemon=True).start()
+
+    def serve(self, s, number):
+        tunnel = None
+        try:
+            s.settimeout(60)
+            f = s.makefile('rb')
+            while True:
+                line = f.readline().decode('latin-1').strip()
+                if not line:
+                    return
+                headers = {}
+                while True:
+                    h = f.readline().decode('latin-1').strip()
+                    if not h:
+                        break
+                    name, _, value = h.partition(':')
+                    headers[name.lower()] = value.strip()
+                body = f.read(int(headers.get('content-length', 0)))
+                with self.lock:
+                    self.log.append((number, tunnel or headers.get('host'), line, headers, body))
+                if line.startswith('CONNECT '):
+                    name = line.split()[1].rsplit(':', 1)[0]
+                    reply = self.connect(number, name, headers)
+                    s.sendall(reply)
+                    if b' 200 ' in reply.split(b'\r\n')[0]:
+                        s = self.context(name).wrap_socket(s, server_side=True)
+                        f = s.makefile('rb')
+                        tunnel = name
+                    continue
+                status, extra, text = self.answer(self, number, tunnel or headers.get('host'), line, headers)
+                if 'Content-Type:' not in extra:
+                    extra += 'Content-Type: text/plain\r\n'
+                s.sendall(f'HTTP/1.1 {status}\r\n{extra}Content-Length: {len(text.encode())}\r\n\r\n{text}'.encode())
+        except OSError:
+            pass
+        finally:
+            s.close()
+
+    def take(self):
+        with self.lock:
+            log, self.log = self.log, []
+        return log
+
+
+def ntlm_login(peer, number, headers, prefix='', target=''):
+    """Accepts everybody who logs in with NTLM; returns the challenge or None if somebody has done that with the connection."""
+    auth = headers.get(prefix.lower() + 'authorization', '')
+    if auth.startswith('NTLM '):
+        message = base64.b64decode(auth[5:])
+        if message[8] == 1:
+            peer.users.pop(number, None)
+            info = b''.join(struct.pack('<HH', i, 8) + 'TEST'.encode('utf-16le') for i in (2, 1)) + bytes(4)
+            challenge = (b'NTLMSSP\0' + struct.pack('<IHHII', 2, 8, 8, 56, 0xe2898205) + b'8bytes!!' + bytes(8) +
+                         struct.pack('<HHI', len(info), len(info), 64) + bytes([10, 0, 0, 0, 0, 0, 0, 15]) + 'TEST'.encode('utf-16le') + info)
+            peer.users[number] = None
+            return 'NTLM ' + base64.b64encode(challenge).decode()
+        if message[8] == 3 and number in peer.users:
+            size, _, start = struct.unpack_from('<HHI', message, 36)
+            peer.users[number] = message[start:start + size].decode('utf-16le')
+    return None if peer.users.get(number) else 'NTLM'
+
+
+def test_winhttp(d):
+    """Which server gets what from WinHTTP: with proxies, redirects, cookies and logins"""
+    def script(name, code):
+        write(f'{d}/{name}.vbs', '''
+            Function Fetch(r, url)
+                r.Open "GET", url, False
+                Send r
+            End Function
+            Sub Send(r)
+                On Error Resume Next
+                r.Send
+                If Err.Number Then WScript.Echo Hex(Err.Number) Else WScript.Echo r.Status, r.ResponseText
+                Err.Clear
+            End Sub
+            Function Request(port)
+                Dim r
+                Set r = CreateObject("WinHttp.WinHttpRequest.5.1")
+                If port Then r.SetProxy 2, "http=127.0.0.1:" & port & ";https=http://127.0.0.1:" & port Else r.SetProxy 1
+                r.Option(4) = &H3300
+                Set Request = r
+            End Function
+            ''' + code)
+        ret, text = run('cscript', '//nologo', f'{windows(d)}\\{name}.vbs')
+        check(ret == 0, '%s.vbs returned %d and wrote %r' % (name, ret, text))
+        return text.split('\n')[:-1]
+
+    def got(lines, *want):
+        check(lines == list(want), 'the program got %r instead of %r' % (lines, list(want)))
+
+    def sent(entry, name):
+        return entry[3].get(name)
+
+    def cookies(entry):
+        return sorted(filter(None, (sent(entry, 'cookie') or '').split('; ')))
+
+    def answer(peer, number, server, line, headers):
+        path = re.sub('^http://[^/]*', '', line.split()[1])
+        extra, status = '', '200 OK'
+        if path == '/set':
+            extra = ''.join('Set-Cookie: %s\r\n' % c for c in (
+                'own=1', 'sub=1; Domain=.a.test', 'bad=1; Domain=b.test', 'top=1; Domain=test', 'past=1; Expires=Thu, 01 Jan 2015 00:00:00 GMT',
+                'future=1; expires=Tue, 01-Jan-2036 00:00:00 GMT', 'sec=1; Secure; HttpOnly', 'dir=1; path=/dir', 'gone=1; Max-Age=0'))
+        elif path == '/unset':
+            extra = 'Set-Cookie: own=; Expires=Thu, 01 Jan 2015 00:00:00 GMT\r\n'
+        elif path.startswith('/to='):
+            extra, status = 'Location: %s\r\n' % path[4:], '302 Found'
+        elif path == '/basic' and 'authorization' not in headers:
+            extra, status = 'WWW-Authenticate: Basic realm="x"\r\n', '401 Unauthorized'
+        elif path == '/ntlm':
+            challenge = ntlm_login(peer, number, headers)
+            if challenge:
+                return '401 Unauthorized', 'WWW-Authenticate: %s\r\n' % challenge, 'who?'
+            return status, extra, '%s on %d' % (peer.users[number], number)
+        return status, extra, '%s %s' % (server, path)
+
+    # only the scheme and the address of the proxy count, not its name; its own cookies must not get into the session
+    established = b'HTTP/1.0 200 Connection established\r\nSet-Cookie: proxy=1\r\nX-Proxy: 1\r\n\r\n'
+    required = b'HTTP/1.1 407 Who?\r\nProxy-Authenticate: Basic realm="p"\r\nContent-Length: 5\r\n%s\r\nproxy'
+
+    def connect(number, name, headers):
+        if name == 'refused.test':
+            return b'HTTP/1.1 502 Bad\r\nContent-Length: 4\r\n\r\nevil'
+        # what comes before the tunnel is there isn't from the server
+        return established + (b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil' if name == 'inject.test' else b'')
+
+    def connect_basic(number, name, headers):
+        if headers.get('proxy-authorization') == 'Basic ' + base64.b64encode(b'pu:pp').decode():
+            return established
+        return required % (b'Connection: close\r\n' if name == 'close.test' else b'')
+
+    def connect_ntlm(number, name, headers):
+        challenge = ntlm_login(ntlm_proxy, number, headers, 'Proxy-')
+        if challenge:
+            return b'HTTP/1.1 407 Who?\r\nProxy-Authenticate: %s\r\nContent-Length: 5\r\n\r\nproxy' % challenge.encode()
+        return established
+
+    if not shutil.which('openssl'):
+        print('winhttp: openssl is missing')
+        return
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=lsw winhttp test',
+                    '-keyout', d + '/key', '-out', d + '/crt'], check=True, stderr=subprocess.DEVNULL)
+
+    def context(name):
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        c.load_cert_chain(d + '/crt', d + '/key')
+        return c
+
+    proxy = HttpPeer(answer, context, connect)
+    basic_proxy = HttpPeer(answer, context, connect_basic)
+    ntlm_proxy = HttpPeer(answer, context, connect_ntlm)
+    server = HttpPeer(answer)
+
+    # every server is reached through its own tunnel, and the proxy only gets to know its name
+    lines = script('tunnels', f'''
+        Set r = Request({proxy.port})
+        r.Open "GET", "https://a.test/one", False
+        r.SetRequestHeader "Authorization", "Bearer secret"
+        r.SetRequestHeader "Cookie", "app=secret"
+        r.SetRequestHeader "X-Private", "secret"
+        Send r
+        WScript.Echo "[" & r.GetAllResponseHeaders() & "]"
+        Fetch Request({proxy.port}), "https://b.test/two"
+        Fetch Request({proxy.port}), "https://b.test:444/three"
+        Fetch Request({proxy.port}), "https://a.test/four"
+        Fetch Request({proxy.port}), "http://a.test/five"
+        Fetch Request({proxy.port}), "https://refused.test/"
+        Fetch Request({proxy.port}), "https://inject.test/six"
+    ''')
+    headers = '\n'.join(lines)
+    check('X-Proxy' not in headers and 'proxy=1' not in headers, 'headers of the proxy are in the response: %r' % headers)
+    got([x for x in lines if re.match('[0-9A-F]+( |$)', x)], '200 a.test /one', '200 b.test /two', '200 b.test /three', '200 a.test /four', '200 a.test /five',
+        '80072EFD', '200 inject.test /six')
+    log = proxy.take()
+    check([x[2] for x in log] == ['CONNECT a.test:443 HTTP/1.1', 'GET /one HTTP/1.1', 'CONNECT b.test:443 HTTP/1.1', 'GET /two HTTP/1.1',
+                                  'CONNECT b.test:444 HTTP/1.1', 'GET /three HTTP/1.1', 'GET /four HTTP/1.1', 'GET http://a.test/five HTTP/1.1',
+                                  'CONNECT refused.test:443 HTTP/1.1', 'CONNECT inject.test:443 HTTP/1.1', 'GET /six HTTP/1.1'], 'the proxy got %r' % [x[2] for x in log])
+    for x in log:
+        if x[2].startswith('CONNECT'):
+            check(not set(x[3]) - {'host', 'user-agent', 'proxy-connection'}, 'the proxy was told %r' % x[3])
+    if len(log) == 11:
+        check(sent(log[1], 'x-private') == 'secret' and sent(log[1], 'cookie') == 'app=secret', 'the server got %r' % log[1][3])
+        check(log[6][0] == log[1][0], 'the tunnel was not used again')
+
+    # cookies are only for the servers that they were made for
+    script('cookies', f'''
+        Set r = Request({proxy.port})
+        For Each url In Array("https://a.test/set", "https://a.test/x", "https://b.test/x", "http://a.test/x", "https://a.test/dirx", _
+                              "https://a.test/dir/x?y", "http://sub.a.test/x", "http://ba.test/x", "http://a.test.b.test/x", _
+                              "https://a.test/unset", "https://a.test/dir")
+            Fetch r, url
+        Next
+    ''')
+    log = [x for x in proxy.take() if not x[2].startswith('CONNECT')]
+    want = [[], ['future=1', 'own=1', 'sec=1', 'sub=1'], [], ['future=1', 'own=1', 'sub=1'], ['future=1', 'own=1', 'sec=1', 'sub=1'],
+            ['dir=1', 'future=1', 'own=1', 'sec=1', 'sub=1'], None, [], [], ['future=1', 'own=1', 'sec=1', 'sub=1'],
+            ['dir=1', 'future=1', 'sec=1', 'sub=1']]
+    check(len(log) == len(want), '%d requests came instead of %d' % (len(log), len(want)))
+    for x, y in zip(log, want):
+        if y is None:
+            check('sub=1' in cookies(x), 'the subdomain got %r' % cookies(x))
+        else:
+            check(cookies(x) == y, '%s %s got the cookies %r instead of %r' % (x[1], x[2], cookies(x), y))
+
+    # neither a login nor cookies follow a redirect to another server
+    lines = script('redirect', f'''
+        Set r = Request({proxy.port})
+        Fetch r, "https://a.test/set"
+        r.Open "GET", "https://a.test/to=https://b.test/basic", False
+        r.SetCredentials "user", "secret", 0
+        r.SetRequestHeader "Cookie", "app=1"
+        Send r
+        r.Open "GET", "https://a.test/to=/basic", False
+        r.SetCredentials "user", "secret", 0
+        Send r
+        r.Open "GET", "http://a.test/to=https://a.test/basic", False
+        r.SetCredentials "user", "secret", 0
+        Send r
+    ''')
+    got(lines, '200 a.test /set', '401 b.test /basic', '200 a.test /basic', '200 a.test /basic')
+    log = [x for x in proxy.take() if not x[2].startswith('CONNECT')]
+    for x in log:
+        if x[1] == 'b.test':
+            check(cookies(x) == ['app=1'] and not sent(x, 'authorization'), 'the other server got %r' % x[3])
+        elif not x[2].startswith('GET /set'):
+            check(len(cookies(x)) == len(set(cookies(x))), 'cookies were sent twice: %r' % cookies(x))
+    check(any(x[1] == 'b.test' for x in log), 'the other server was not asked')
+    check(len(log) > 1 and not sent(log[1], 'authorization'), 'the password was sent without being asked for')
+
+    # a request of the program for another one leaves the server of the first alone; the same names, but no proxy
+    got(script('direct', f'''
+        Set r = Request(0)
+        Fetch r, "http://127.0.0.1:{server.port}/to=http://localhost:{server.port}/x"
+        Fetch r, "http://127.0.0.1:{server.port}/y"
+        Set p = Request({proxy.port})
+        p.SetProxy 2, "127.0.0.1:{proxy.port}", "*.local;127.0.0.1"
+        Fetch p, "http://127.0.0.1:{server.port}/bypassed"
+        Fetch p, "http://a.test/not"
+    '''), f'200 localhost:{server.port} /x', f'200 127.0.0.1:{server.port} /y', f'200 127.0.0.1:{server.port} /bypassed', '200 a.test /not')
+    server.take(), proxy.take()
+
+    # a proxy that wants to know who it is; the server doesn't get to know that, and nobody else gets the tunnel
+    lines = script('proxyauth', f'''
+        Set r = Request({basic_proxy.port})
+        Fetch r, "https://a.test/one"
+        r.Open "GET", "https://a.test/one", False
+        r.SetCredentials "pu", "pp", 1
+        Send r
+        r.Open "GET", "https://close.test/two", False
+        r.SetCredentials "pu", "pp", 1
+        Send r
+        Fetch Request({basic_proxy.port}), "https://a.test/three"
+        r.Open "GET", "https://a.test/four", False
+        r.SetCredentials "pu", "wrong", 1
+        Send r
+    ''')
+    got(lines, '407 proxy', '200 a.test /one', '200 close.test /two', '407 proxy', '407 proxy')
+    log = basic_proxy.take()
+    for x in log:
+        if not x[2].startswith('CONNECT'):
+            check(not any('proxy' in y for y in x[3]) and x[2].endswith('HTTP/1.1'), 'the server got %r, %r' % (x[2], x[3]))
+
+    # with NTLM, a connection belongs to somebody
+    lines = script('ntlm', f'''
+        url = "http://127.0.0.1:{server.port}/ntlm"
+        Set r = Request(0)
+        r.Open "GET", url, False
+        r.SetCredentials "one", "x", 0
+        Send r
+        Fetch r, url
+        r.Open "GET", url, False
+        r.SetCredentials "two", "x", 0
+        Send r
+        r.Open "GET", url, False
+        r.SetCredentials "three", "x", 0
+        Send r
+        Set o = Request(0)
+        o.SetAutoLogonPolicy 2
+        Fetch o, url
+    ''')
+    users = [x.split(' on ') for x in lines]
+    check([x[0] for x in users] == ['200 one', '200 one', '200 two', '200 three', '401 who?'], 'the logins are %r' % lines)
+    check(len(users) == 5 and users[0] == users[1] and len({x[1] for x in users[:4]}) == 3, 'the connections are %r' % lines)
+
+    # who is logged on is only told to the servers that the settings except from the proxy
+    server.take()
+    script('logon', f'''
+        url = "http://localhost:{server.port}/ntlm"
+        Fetch Request(0), url
+        Set r = Request(0)
+        r.SetProxy 2, "127.0.0.1:{proxy.port}", "other.test"
+        Fetch r, "http://a.test/ntlm"
+        r.SetProxy 2, "127.0.0.1:{proxy.port}", "other.test;localhost"
+        r.SetAutoLogonPolicy 2
+        Fetch r, url
+    ''')
+    for x in server.take() + proxy.take():
+        check(not sent(x, 'authorization'), '%s was told %r' % (x[1], x[3]))
+    script('bypass', f'''
+        Set r = Request(0)
+        r.SetProxy 2, "127.0.0.1:{proxy.port}", "other.test;localhost"
+        Fetch r, "http://localhost:{server.port}/ntlm"
+    ''')
+    log = server.take()
+    check(len(log) > 1 and (sent(log[1], 'authorization') or '').startswith('NTLM '), 'the server on the list got %r' % [x[3] for x in log])
+
+    lines = script('ntlmproxy', f'''
+        Set r = Request({ntlm_proxy.port})
+        r.Open "GET", "https://a.test/one", False
+        r.SetCredentials "one", "x", 1
+        Send r
+        Set o = Request({ntlm_proxy.port})
+        o.SetAutoLogonPolicy 2
+        Fetch o, "https://a.test/two"
+    ''')
+    got(lines, '200 a.test /one', '407 proxy')
+    for peer in proxy, basic_proxy, ntlm_proxy, server:
+        peer.listener.close()
+
+
+class SmtpPeer:
+    """A mail server. It notes every message as a dictionary: the commands, the sender, the recipients, the data."""
+    def __init__(self, context=None, tls=None, auth='LOGIN PLAIN NTLM', refuse=()):
+        self.context, self.tls, self.auth, self.refuse = context, tls, auth, refuse
+        self.log = []
+        self.lock = threading.Lock()
+        self.listener = socket.create_server(('127.0.0.1', 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        while True:
+            try:
+                s, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(s,), daemon=True).start()
+
+    def serve(self, s):
+        mail = {'commands': [], 'user': None, 'secure': False, 'from': None, 'to': [], 'data': None}
+        with self.lock:
+            self.log.append(mail)
+
+        def say(*lines):
+            for i, line in enumerate(lines):
+                s.sendall((line[:3] + ('-' if i < len(lines) - 1 else ' ') + line[4:] + '\r\n').encode())
+
+        def ask(text):
+            say('334 ' + base64.b64encode(text).decode())
+            return base64.b64decode(f.readline())
+
+        try:
+            s.settimeout(60)
+            if self.tls == 'implicit':
+                s = self.context.wrap_socket(s, server_side=True)
+                mail['secure'] = True
+            f = s.makefile('rb')
+            say('220 lsw.test ready')
+            while True:
+                line = f.readline()
+                if not line:
+                    return
+                check(line.endswith(b'\r\n'), 'a command ends with %r' % line)
+                line = line.decode().rstrip()
+                mail['commands'].append(line)
+                verb, _, rest = line.partition(' ')
+                if verb == 'EHLO':
+                    say('250 lsw.test', '250 8BITMIME', '250 DSN', *(['250 STARTTLS'] if self.tls == 'start' and not mail['secure'] else []),
+                        *(['250 AUTH ' + self.auth] if self.auth else []), '250 SIZE')
+                elif verb == 'STARTTLS' and self.tls == 'start':
+                    say('220 go ahead')
+                    s = self.context.wrap_socket(s, server_side=True)
+                    f = s.makefile('rb')
+                    mail['secure'] = True
+                elif verb == 'AUTH':
+                    kind, _, first = rest.partition(' ')
+                    if kind == 'LOGIN':
+                        mail['user'] = (ask(b'Username:').decode(), ask(b'Password:').decode())
+                    elif kind == 'PLAIN':
+                        mail['user'] = tuple(base64.b64decode(first).decode().split('\0')[1:])
+                    elif kind == 'NTLM':
+                        check(base64.b64decode(first)[:12] == b'NTLMSSP\0\1\0\0\0', 'NTLM started with %r' % first)
+                        answer = ask(b'NTLMSSP\0' + struct.pack('<IHHII', 2, 8, 8, 56, 0xe2898205) + b'8bytes!!' + bytes(8) +
+                                     struct.pack('<HHI', 20, 20, 64) + bytes(8) + 'TEST'.encode('utf-16-le') +
+                                     struct.pack('<HH8s', 2, 8, 'TEST'.encode('utf-16-le')) + struct.pack('<HHI', 0, 0, 0))
+                        size, _, pos = struct.unpack_from('<HHI', answer, 28)
+                        user = answer[pos:pos + size].decode('utf-16-le')
+                        size, _, pos = struct.unpack_from('<HHI', answer, 36)
+                        mail['user'] = (user, answer[pos:pos + size].decode('utf-16-le'))
+                    if mail['user'] and mail['user'][0] == 'nobody':
+                        say('535 5.7.8 who is that?')
+                    else:
+                        say('235 welcome')
+                elif verb in ('MAIL', 'RCPT'):
+                    address = re.match(r'(FROM|TO):<([^<>]*)>', rest).group(2)
+                    if address in self.refuse:
+                        say('550 5.1.1 not ' + address)
+                        continue
+                    if verb == 'MAIL':
+                        mail['from'] = address
+                    else:
+                        mail['to'].append(address)
+                    say('250 fine')
+                elif verb == 'DATA':
+                    say('354 go ahead')
+                    data = []
+                    while True:
+                        line = f.readline()
+                        check(line.endswith(b'\r\n') and b'\r' not in line[:-2], 'a line of the message ends with %r' % line[-10:])
+                        check(len(line) <= 1000, 'a line of the message has %d characters' % len(line))
+                        if line == b'.\r\n' or not line:
+                            break
+                        check(not line.startswith(b'.') or line.startswith(b'..'), 'a line of the message is %r' % line)
+                        data.append(line[1:] if line.startswith(b'.') else line)
+                    mail['data'] = b''.join(data)
+                    if b'\nSubject: spam' in mail['data']:
+                        say('554 5.7.1 we do not want this')
+                    else:
+                        say('250 queued')
+                elif verb == 'QUIT':
+                    say('221 bye')
+                    return
+                else:
+                    say('502 what?')
+        except OSError as e:
+            mail['commands'].append(repr(e))
+        finally:
+            s.close()
+
+    def take(self):
+        with self.lock:
+            log, self.log = self.log, []
+        return log
+
+
+def test_mail(d):
+    """Messages that scripts make with CDO"""
+    schemas = 'http://schemas.microsoft.com/cdo/configuration/'
+    start = f'''
+        Function Message(server, port)
+            Dim m, f
+            Set m = CreateObject("CDO.Message")
+            Set f = m.Configuration.Fields
+            f("{schemas}sendusing") = 2
+            f("{schemas}smtpserver") = server
+            f("{schemas}smtpserverport") = port
+            f("{schemas}smtpconnectiontimeout") = 10
+            f.Update
+            m.From = "LSW <lsw@example.com>"
+            m.To = "to@example.com"
+            Set Message = m
+        End Function
+        Sub Configure(m, name, value)
+            m.Configuration.Fields.Item("{schemas}" & name) = value
+            m.Configuration.Fields.Update
+        End Sub
+        Sub Send(m)
+            On Error Resume Next
+            m.Send
+            If Err.Number Then WScript.Echo Hex(Err.Number), Err.Source, Err.Description Else WScript.Echo "sent"
+        End Sub
+        '''
+
+    def script(name, code):
+        # the byte order mark makes it Unicode
+        write(f'{d}/{name}.vbs', (start + code).encode('utf-16'))
+        ret, text = run('cscript', '//nologo', f'{windows(d)}\\{name}.vbs')
+        check(ret == 0, '%s.vbs returned %d and wrote %r' % (name, ret, text))
+        return text.split('\n')[:-1]
+
+    def got(lines, *want):
+        check(lines == list(want), 'the program got %r instead of %r' % (lines, list(want)))
+
+    def same(value, want, what):
+        check(value == want, '%s is %r instead of %r' % (what, value, want))
+
+    def message(mail):
+        m = email.message_from_bytes(mail['data'], policy=email.policy.SMTP)
+        for part in m.walk():
+            check(not part.defects, 'the message has defects: %r' % part.defects)
+        return m
+
+    def form(part):
+        return [part.get_content_type(), *map(form, part.iter_parts())] if part.is_multipart() else part.get_content_type()
+
+    server = SmtpPeer(refuse=('nosender@example.com', 'norcpt@example.com'))
+    # a simple text with everything that needs care
+    text = 'Eins\n.zwei\r\n..\r\n.\r\nFrom vier\r\n' + 'lang ' * 400 + 'x' * 1500 + ' \r\nletzte = Zeile\t\r\n'
+    vbtext = ' & '.join({'\n': 'vbLf', '\r': 'vbCr', '\t': 'vbTab'}.get(x) or '"%s"' % x for x in re.findall('[\r\n\t]|[^\r\n\t]+', text))
+    lines = script('text', f'''
+        Set m = Message("127.0.0.1", {server.port})
+        m.Subject = "Gr\u00fc\u00dfe" & vbCrLf & "Bcc: evil@example.com" & vbCrLf & vbCrLf & "evil"
+        m.To = """M\u00fcller, J\u00f6rg"" <joerg@example.com>; Bob <bob@example.com>, plain@example.com"
+        m.CC = "cc@example.com (Carla \u010capek)"
+        m.BCC = "hidden@example.com"
+        m.ReplyTo = "reply@example.com"
+        m.TextBody = {vbtext}
+        m.Fields("urn:schemas:mailheader:X-Test") = "a" & vbLf & "X-Evil: 1"
+        m.Fields("urn:schemas:httpmail:importance") = 2
+        m.Fields.Update
+        m.DSNOptions = 14
+        Send m
+        WScript.Echo m.Fields("urn:schemas:mailheader:message-id") <> "", Abs(DateDiff("s", m.SentOn, Now)) < 100
+    ''')
+    got(lines, 'sent', '-1 -1')
+    mail, = server.take()
+    m = message(mail)
+    same(mail['from'], 'lsw@example.com', 'the sender')
+    same(mail['to'], ['joerg@example.com', 'bob@example.com', 'plain@example.com', 'cc@example.com', 'hidden@example.com'], 'the list of recipients')
+    check(all(x.endswith(' NOTIFY=SUCCESS,FAILURE,DELAY') for x in mail['commands'] if x.startswith('RCPT')), 'the commands are %r' % mail['commands'])
+    same([(x.display_name, x.addr_spec) for x in m['To'].addresses],
+         [('M\u00fcller, J\u00f6rg', 'joerg@example.com'), ('Bob', 'bob@example.com'), ('', 'plain@example.com')], 'To')
+    same(m['Cc'].addresses[0].display_name, 'Carla \u010capek', 'the name in Cc')
+    same(m['Subject'], 'Gr\u00fc\u00dfe Bcc: evil@example.com evil', 'the subject')
+    same(m['X-Test'], 'a X-Evil: 1', 'X-Test')
+    same(m['Importance'], 'high', 'the importance')
+    same(m['Reply-To'], 'reply@example.com', 'Reply-To')
+    check(b'hidden' not in mail['data'] and m['Bcc'] is None and m['X-Evil'] is None, 'the headers are %r' % m.items())
+    check(m['Message-ID'].endswith('@example.com>') and m['Date'].datetime, 'the headers are %r' % m.items())
+    same(form(m), 'text/plain', 'the form')
+    same(m.get_payload(decode=True).decode(m.get_content_charset()), re.sub('\r?\n', '\r\n', text), 'the text')
+
+    # HTML with pictures and attachments
+    picture, zipped = os.urandom(5000), os.urandom(100000)
+    write(d + '/\u00e4 b.png', picture)
+    write(d + '/x.zip', zipped)
+    write(d + '/note.txt', b'one\ntwo\r\n\xe4')
+    http = HttpPeer(lambda peer, number, host, line, headers: ('200 OK', '', 'from the net') if '/f/n%20m.txt' in line else ('404 No', '', 'no'))
+    lines = script('html', f'''
+        Set m = Message("127.0.0.1", {server.port})
+        m.Subject = "HTML"
+        m.HTMLBody = "<html><body><p>H\u00e4llo &amp; <b>W\u20aclt</b><br><img src=""cid:pic""></p></body></html>"
+        Set p = m.AddRelatedBodyPart("{windows(d)}\\\u00e4 b.png", "pic", 0)
+        WScript.Echo p.ContentMediaType, p.Fields("urn:schemas:mailheader:content-id")
+        Set p = m.AddAttachment("{windows(d)}\\x.zip")
+        WScript.Echo p.FileName, p.ContentTransferEncoding
+        m.AddAttachment "file:///Z:{d}/note.txt"
+        m.AddAttachment "http://127.0.0.1:{http.port}/f/n%20m.txt?x"
+        WScript.Echo m.Attachments.Count, m.BodyPart.BodyParts.Count, m.TextBody
+        For Each p In m.Attachments
+            WScript.Echo p.FileName
+        Next
+        On Error Resume Next
+        m.AddAttachment "{windows(d)}\\missing"
+        WScript.Echo Hex(Err.Number)
+        Err.Clear
+        m.AddAttachment "note.txt"
+        WScript.Echo Hex(Err.Number)
+        Err.Clear
+        m.AddAttachment "http://127.0.0.1:{http.port}/missing"
+        WScript.Echo Hex(Err.Number)
+        Send m
+    ''')
+    got(lines, 'image/png <pic>', 'x.zip base64', '3 4 H\u00e4llo & W?lt', 'x.zip', 'note.txt', 'n m.txt', '80070002', '800C000D', '80040218', 'sent')
+    mail, = server.take()
+    m = message(mail)
+    same(form(m), ['multipart/mixed', ['multipart/related', ['multipart/alternative', 'text/plain', 'text/html'], 'image/png'],
+                   m.get_payload(1).get_content_type(), 'text/plain', 'text/plain'], 'the form')
+    same(m.get_body(('plain',)).get_content(), 'H\u00e4llo & W\u20aclt', 'the text')
+    same(m.get_body(('html',)).get_content(), '<html><body><p>H\u00e4llo &amp; <b>W\u20aclt</b><br><img src="cid:pic"></p></body></html>', 'the HTML text')
+    part = m.get_payload(0).get_payload(1)
+    same((part['Content-ID'], part.get_content_disposition(), part.get_payload(decode=True) == picture), ('<pic>', 'inline', True), 'the picture')
+    parts = m.get_payload()[1:]
+    same([x.get_filename() for x in parts], ['x.zip', 'note.txt', 'n m.txt'], 'the list of files')
+    check([x.get_payload(decode=True) for x in parts] == [zipped, b'one\ntwo\r\n\xe4', b'from the net'], 'the files are different')
+
+    # names that aren't ASCII, embedded messages, other character sets, saving and loading
+    lines = script('more', f'''
+        Set m = Message("127.0.0.1", {server.port})
+        m.Subject = "\u041f\u0440\u0438\u0432\u0435\u0442"
+        m.BodyPart.Charset = "koi8-r"
+        m.TextBody = "\u041f\u0440\u0438\u0432\u0435\u0442"
+        m.AddAttachment "{windows(d)}\\\u00e4 b.png"
+        Set s = m.GetStream
+        s.SaveToFile "{windows(d)}\\out.eml", 2
+        Set o = Message("127.0.0.1", {server.port})
+        o.DataSource.OpenObject s, "_Stream"
+        WScript.Echo o.Subject = m.Subject, o.TextBody = m.TextBody, o.Attachments.Count, AscW(o.Attachments(1).FileName), o.AutoGenerateTextBody
+        o.Attachments(1).SaveToFile "{windows(d)}\\copy.png"
+        Set e = Message("127.0.0.1", {server.port})
+        e.TextBody = "outside"
+        Set p = e.BodyPart.AddBodyPart
+        p.DataSource.OpenObject m, "IMessage"
+        WScript.Echo p.ContentMediaType
+        Set o = CreateObject("CDO.Message")
+        o.DataSource.OpenObject p, "IBodyPart"
+        WScript.Echo o.Subject = m.Subject, o.Attachments.Count
+        Send m
+        Send e
+        Set r = m.Reply
+        WScript.Echo r.To, r.Subject = "RE: " & m.Subject, InStr(r.TextBody, "-----Original Message-----") > 0, InStr(r.TextBody, m.TextBody) > 0
+    ''')
+    got(lines, '-1 -1 1 228 0', 'message/rfc822', '-1 1', 'sent', 'sent', '"LSW" <lsw@example.com> -1 -1 -1')
+    mails = server.take()
+    m = message(mails[0])
+    same((m['Subject'], m.get_payload(0).get_content_charset(), m.get_body(('plain',)).get_content()),
+         ('\u041f\u0440\u0438\u0432\u0435\u0442', 'koi8-r', '\u041f\u0440\u0438\u0432\u0435\u0442'), 'the Russian message')
+    same(m.get_payload(1).get_filename(), '\u00e4 b.png', 'the file name')
+    with open(d + '/out.eml', 'rb') as f:
+        same(email.message_from_binary_file(f, policy=email.policy.SMTP)['Subject'], m['Subject'], 'the subject in the file')
+    with open(d + '/copy.png', 'rb') as f:
+        check(f.read() == picture, 'the saved attachment is different')
+    m = message(mails[1])
+    same(form(m)[:2] + [m.get_payload(1).get_content_type()], ['multipart/mixed', 'text/plain', 'message/rfc822'], 'the form')
+    same(m.get_payload(1).get_content()['Subject'], '\u041f\u0440\u0438\u0432\u0435\u0442', 'the subject of the message inside')
+
+    # what goes wrong
+    lines = script('errors', f'''
+        Set m = CreateObject("CDO.Message")
+        Send m
+        Configure m, "sendusing", 2
+        Send m
+        m.To = "a@example.com"
+        Send m
+        m.From = "nosender@example.com"
+        Send m
+        Configure m, "smtpserver", "127.0.0.1"
+        Configure m, "smtpserverport", 1
+        Send m
+        Configure m, "smtpserverport", {server.port}
+        Send m
+        m.From = "x@example.com"
+        m.To = "a@example.com, norcpt@example.com"
+        Send m
+        m.To = "a@example.com"
+        m.Subject = "spam"
+        Send m
+        Configure m, "sendusing", 1
+        Send m
+    ''')
+    got(lines, '80040220 CDO.Message.1 The "SendUsing" configuration value is invalid.',
+        '8004020C CDO.Message.1 At least one recipient is required, but none were found.',
+        '8004020D CDO.Message.1 At least one of the From or Sender fields is required, and neither was found.',
+        '8004020A CDO.Message.1 The SMTP server name is required, and was not found in the configuration source.',
+        '80040213 CDO.Message.1 The transport failed to connect to the server.',
+        '8004020E CDO.Message.1 The server rejected the sender address. The server response was: 550 5.1.1 not nosender@example.com',
+        '8004020F CDO.Message.1 The server rejected one or more recipient addresses. The server response was: 550 5.1.1 not norcpt@example.com',
+        '80040211 CDO.Message.1 The message could not be sent to the SMTP server. The transport error code was 0x800ccc6f. The server response was 554 5.7.1 we do not want this',
+        '80040222 CDO.Message.1 The pickup directory path is required and was not specified.')
+    server.take()
+
+    # a directory for the mail service
+    os.mkdir(d + '/pickup')
+    lines = script('pickup', f'''
+        Set m = Message("", 0)
+        Configure m, "sendusing", 1
+        Configure m, "smtpserverpickupdirectory", "{windows(d)}\\pickup"
+        m.BCC = "hidden@example.com"
+        m.Subject = "pickup"
+        m.TextBody = "text"
+        Send m
+        Set l = CreateObject("CDO.DropDirectory").GetMessages("{windows(d)}\\pickup")
+        WScript.Echo l.Count, l(1).Subject, l(1).TextBody
+    ''')
+    got(lines, 'sent', '1 pickup text', '')
+    names = os.listdir(d + '/pickup')
+    check(len(names) == 1 and names[0].endswith('.eml'), 'the directory has %r' % names)
+    with open(d + '/pickup/' + names[0], 'rb') as f:
+        data = f.read()
+    check(data.startswith(b'x-sender: lsw@example.com\r\nx-receiver: to@example.com\r\nx-receiver: hidden@example.com\r\n') and data.count(b'hidden') == 1,
+          'the file is %r' % data)
+
+    # names and passwords
+    lines = script('login', f'''
+        Set m = Message("127.0.0.1", {server.port})
+        m.TextBody = "text"
+        Configure m, "smtpauthenticate", 1
+        Configure m, "sendusername", "j\u00f6rg"
+        Configure m, "sendpassword", "geh\u20acim"
+        Send m
+        Configure m, "smtpauthenticate", 2
+        Configure m, "sendusername", "DOMAIN\\j\u00f6rg"
+        Send m
+        Configure m, "smtpauthenticate", 1
+        Configure m, "sendusername", "nobody"
+        Send m
+    ''')
+    got(lines, 'sent', 'sent', '80040217 CDO.Message.1 The message could not be sent to the SMTP server. The transport error code was 0x80040217. '
+        'The server response was 535 5.7.8 who is that?')
+    same([x['user'] for x in server.take()], [('j\u00f6rg', 'geh\u20acim'), ('DOMAIN', 'j\u00f6rg'), ('nobody', 'geh\u20acim')], 'the list of users')
+
+    # with TLS; without a certificate that is known, or when the server doesn't have it, nothing gets sent
+    if not shutil.which('openssl'):
+        print('mail: openssl is missing')
+        return
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=lsw mail test',
+                    '-addext', 'subjectAltName=DNS:localhost', '-keyout', d + '/key', '-out', d + '/crt'], check=True, stderr=subprocess.DEVNULL)
+    digest = subprocess.run(['openssl', 'x509', '-in', d + '/crt', '-noout', '-fingerprint', '-sha1'], check=True, stdout=subprocess.PIPE).stdout
+    digest = digest.decode().strip().split('=')[1].replace(':', '').lower()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(d + '/crt', d + '/key')
+    implicit, starttls = SmtpPeer(context, 'implicit'), SmtpPeer(context, 'start')
+    code = f'''
+        For Each server In Array("localhost", "127.0.0.1")
+            For Each port In Array({implicit.port}, {starttls.port}, {server.port})
+                Set m = Message(server, port)
+                m.TextBody = String(100000, "t")
+                Configure m, "smtpusessl", True
+                Configure m, "smtpauthenticate", 1
+                Configure m, "sendusername", "user"
+                Configure m, "sendpassword", "secret"
+                Send m
+            Next
+        Next
+    '''
+    failed = '80040213 CDO.Message.1 The transport failed to connect to the server.'
+    got(script('tls', code), *[failed] * 6)
+    check(all(x['data'] is None and x['user'] is None for x in implicit.take() + starttls.take() + server.take()), 'something was sent')
+    expect(0, None, 'certutil', '-addstore', 'Root', windows(d) + '\\crt')
+    got(script('tls', code), 'sent', 'sent', *[failed] * 4)
+    expect(0, None, 'certutil', '-delstore', 'Root', digest)
+    for peer in implicit, starttls:
+        mails = [x for x in peer.take() if x['data']]
+        check(len(mails) == 1 and mails[0]['secure'] and mails[0]['user'] == ('user', 'secret'), 'the server got %r' % [x['commands'] for x in mails])
+        if mails:
+            check(message(mails[0]).get_content().rstrip() == 't' * 100000, 'the text is different')
+    check(all(x['data'] is None and x['user'] is None for x in server.take()), 'something was sent')
+
+    # a page with what belongs to it
+    page = '<html><head><meta charset="utf-8"><link rel="stylesheet" href="s.css"></head><body background="/b.png"><img src=p/a.gif>\u20ac' \
+           '<img src="p/a.gif"><img src="file:///etc/passwd"><iframe src="f.html"></iframe><img src="data:x"></body></html>'
+    files = {'/d/page.html': page, '/d/s.css': 'b {}', '/b.png': 'back', '/d/p/a.gif': 'gif', '/d/f.html': '<img src=g.png>', '/d/g.png': 'inner'}
+    http.answer = lambda peer, number, host, line, headers: \
+        ('200 OK', 'Content-Type: text/html\r\n' if '.html' in line else '', files.get(line.split()[1], 'none'))
+    http.take()
+    for name, data in files.items():
+        write(d + '/site' + name, data)
+    code = f'''
+        Set m = CreateObject("CDO.Message")
+        m.CreateMHTMLBody "%s", %d
+        m.GetStream.SaveToFile "{windows(d)}\\page.mht", 2
+    '''
+    web = f'http://127.0.0.1:{http.port}'
+    for name, base, flags, want in (('web', web, 0, ['/d/s.css', '/b.png', '/d/p/a.gif', '/d/f.html', '/d/g.png']), ('some', web, 1 | 4, ['/d/s.css']),
+                                    ('file', 'file:///Z:' + d + '/site', 31, [])):
+        script(name, code % (base + '/d/page.html', flags))
+        with open(d + '/page.mht', 'rb') as f:
+            m = email.message_from_binary_file(f, policy=email.policy.SMTP)
+        same(m.get_body(('html',)).get_content(), page, 'the page')
+        same([(x['Content-Location']) for x in m.walk() if x['Content-Location']], [base + x for x in ['/d/page.html'] + want], 'the list of parts')
+
+
+def test_wininet(d):
+    """What a proxy gets to know from WinINet when it opens a tunnel, and what it can do with it"""
+    if not shutil.which('openssl'):
+        print('wininet: openssl is missing')
+        return
+    settings = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
+    evil = b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil'
+    replies = {
+        'fine.test': b'HTTP/1.0 200 Connection established\r\nSet-Cookie: proxy=1\r\n\r\n',
+        'inject.test': b'HTTP/1.0 200 Connection established\r\n\r\n' + evil,
+        'refused.test': b'HTTP/1.1 502 Bad\r\nSet-Cookie: proxy=2\r\nContent-Length: 4\r\n\r\nevil',
+        'moved.test': b'HTTP/1.1 302 Found\r\nLocation: http://fine.test/evil\r\nContent-Length: 0\r\n\r\n',
+        'who.test': b'HTTP/1.1 407 Who?\r\nProxy-Authenticate: Basic realm="p"\r\nContent-Length: 5\r\n\r\nproxy',
+    }
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=lsw wininet test',
+                    '-addext', 'subjectAltName=' + ','.join('DNS:' + name for name in replies), '-keyout', d + '/key', '-out', d + '/crt'],
+                   check=True, stderr=subprocess.DEVNULL)
+    digest = subprocess.run(['openssl', 'x509', '-in', d + '/crt', '-noout', '-fingerprint', '-sha1'], check=True, stdout=subprocess.PIPE).stdout
+    digest = digest.decode().strip().split('=')[1].replace(':', '').lower()
+
+    def answer(peer, number, server, line, headers):
+        path = re.sub('^http://[^/]*', '', line.split()[1])
+        return '200 OK', 'Set-Cookie: own=1; Domain=fine.test\r\n' if path == '/set' else '', '%s %s' % (server, path)
+
+    def context(name):
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        c.load_cert_chain(d + '/crt', d + '/key')
+        return c
+
+    proxy = HttpPeer(answer, context, lambda number, name, headers: replies[name])
+    write(d + '/x.vbs', '''
+        Sub Fetch(url)
+            Set r = CreateObject("MSXML2.XMLHTTP.6.0")
+            On Error Resume Next
+            r.Open "POST", url, False
+            r.SetRequestHeader "X-Private", "secret"
+            r.SetRequestHeader "Authorization", "Bearer secret"
+            r.Send "body"
+            If Err.Number Then
+                WScript.Echo Hex(Err.Number)
+            Else
+                WScript.Echo r.Status, r.ResponseText
+            End If
+        End Sub
+        Fetch "http://fine.test/set"
+        For Each server In Array("fine.test", "inject.test", "refused.test", "moved.test", "who.test", "fine.test")
+            Fetch "https://" & server & "/x"
+        Next
+    ''')
+    expect(0, None, 'certutil', '-addstore', 'Root', windows(d) + '\\crt')
+    run('reg', 'add', settings, '/v', 'ProxyServer', '/d', '127.0.0.1:%d' % proxy.port, '/f')
+    run('reg', 'add', settings, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f')
+    ret, text = run('cscript', '//nologo', windows(d) + '\\x.vbs')
+    run('reg', 'delete', settings, '/v', 'ProxyServer', '/f')
+    run('reg', 'add', settings, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '0', '/f')
+    expect(0, None, 'certutil', '-delstore', 'Root', digest)
+    proxy.listener.close()
+
+    lines = text.split('\n')[:-1]
+    check(ret == 0 and len(lines) == 7, 'x.vbs returned %d and wrote %r' % (ret, text))
+    if len(lines) != 7:
+        return
+    check(lines[:3] == ['200 fine.test /set', '200 fine.test /x', '200 inject.test /x'] and lines[6] == '200 fine.test /x', 'the program got %r' % lines)
+    check(all(re.match('[0-9A-F]+$', x) for x in lines[3:5]), 'the program got something from the proxy: %r' % lines[3:5])
+    log = proxy.take()
+    want = ['POST http://fine.test/set', 'CONNECT fine.test:443', 'POST /x', 'CONNECT inject.test:443', 'POST /x', 'CONNECT refused.test:443',
+            'CONNECT moved.test:443', 'CONNECT who.test:443', 'CONNECT fine.test:443', 'POST /x']
+    check([x[2].rsplit(' ', 1)[0] for x in log] == want, 'the proxy got %r' % [x[2] for x in log])
+    for x in log:
+        if x[2].startswith('CONNECT'):
+            check(not set(x[3]) - {'host', 'user-agent', 'content-length', 'connection', 'proxy-connection', 'pragma', 'cache-control'} and
+                  x[3].get('content-length', '0') == '0', 'the proxy was told %r' % x[3])
+        else:
+            check(x[3].get('x-private') == 'secret' and x[4] == b'body' and 'proxy' not in x[3].get('cookie', ''), 'the server got %r' % (x,))
+            if x[1] == 'fine.test' and '/x' in x[2]:
+                check(x[3].get('cookie') == 'own=1', 'the cookie is %r' % x[3].get('cookie'))
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
                              'tar', 'comp', 'replace', 'compact', 'mountvol', 'cmdkey', 'system', 'sfc', 'query', 'bitsadmin', 'ping', 'nslookup',
-                             'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
+                             'bcdedit', 'wmic', 'wmiscripts', 'wmiobjects', 'wmiperf', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'mode', 'powershell']
+                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail', 'discs']
     for name in names:
         test = globals()['test_' + name]
         before = failures

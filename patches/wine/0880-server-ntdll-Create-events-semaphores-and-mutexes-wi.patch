@@ -1,0 +1,1266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 00:14:50 +0000
+Subject: [PATCH] server, ntdll: Create events, semaphores and mutexes without
+ the server, if lsw.ko can.
+
+Many programs create such objects all the time, often for a single use, and
+most of them are never seen by anybody but the process itself. With
+LSW_FEAT_HANDLES, ntdll creates objects without a name through its channel,
+without a request. The handles are in a table of the module, which the
+server has made for the process, and have values that the server leaves out
+in such a process. The first 8192 are below 0x10000, because programs expect
+that and SystemHandleInformation has no space for more.
+
+The server takes a handle out of that table as soon as it has to deal with
+it: when it is duplicated, queried, made inheritable, waited for together with
+objects that only it knows, used by another process, or counted. From then on it is
+like any other handle. The access rights are kept in the module, which
+checks nothing itself; ntdll does, as before, and the server when it takes
+the handle.
+
+Anything special goes to the server from the start: names, security
+descriptors, handles to be inherited, generic access rights, processes that
+run drivers.
+
+close_handle() looked up the entry of a global handle with the wrong index
+when it cleared the table; the common function for all tables does it right.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/server.c       |   1 +
+ dlls/ntdll/unix/sync.c         | 178 ++++++++++++++++++++--
+ dlls/ntdll/unix/unix_private.h |   1 +
+ include/wine/lsw.h             |  62 +++++++-
+ server/channel.c               |  82 +++++++++++
+ server/directory.c             |  20 ++-
+ server/event.c                 |  11 ++
+ server/handle.c                | 260 +++++++++++++++++++++++++++------
+ server/handle.h                |   9 +-
+ server/inproc_sync.c           |  34 +++++
+ server/mutex.c                 |  10 ++
+ server/object.h                |   5 +
+ server/process.c               |   4 +-
+ server/process.h               |   2 +
+ server/request.h               |   8 +
+ server/semaphore.c             |  10 ++
+ 16 files changed, 622 insertions(+), 75 deletions(-)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 2013d198..0f2c3f5f 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -2216,6 +2216,7 @@ NTSTATUS close_object( HANDLE handle )
+ 
+     if (HandleToLong( handle ) >= ~5 && HandleToLong( handle ) <= ~0)
+         return STATUS_SUCCESS;
++    if (close_local_handle( handle )) return STATUS_SUCCESS;
+ 
+     /* hold fd_cache_mutex to prevent the fd from being added again between the
+      * call to remove_fd_from_cache and close_handle */
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 71dba080..e4efabe0 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -1020,13 +1020,44 @@ struct inproc_sync
+ #define INPROC_SYNC_CACHE_ENTRIES     256
+ 
+ static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
++static struct inproc_sync *local_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
+ static struct inproc_sync inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOCK_SIZE];
+ 
+-static inline unsigned int inproc_sync_handle_to_index( HANDLE handle, unsigned int *entry )
++/* Handles that we create without the server have values from two ranges, which the server knows, too:
++ * the first ones are small, as programs expect it, and the second range is beyond the server's own handles.
++ * If a process has no such handles, the server uses the first range, too. */
++#define LOCAL_HANDLE        0x04000000
++#define LOCAL_HANDLE_SMALL  0x8000
++
++static inline BOOL is_local_handle( HANDLE handle )
+ {
+-    unsigned int idx = ((wine_server_obj_handle(handle) & ~0x80000000) >> 2) - 1;
+-    *entry = idx / INPROC_SYNC_CACHE_BLOCK_SIZE;
+-    return idx % INPROC_SYNC_CACHE_BLOCK_SIZE;
++    obj_handle_t value = wine_server_obj_handle( handle );
++    return (value >= LOCAL_HANDLE_SMALL && value < 2 * LOCAL_HANDLE_SMALL) ||
++           (value >= LOCAL_HANDLE + LOCAL_HANDLE_SMALL && value < 2 * LOCAL_HANDLE);
++}
++
++static inline unsigned int local_handle_to_index( HANDLE handle )
++{
++    obj_handle_t value = wine_server_obj_handle( handle );
++    return (value - (value < LOCAL_HANDLE ? LOCAL_HANDLE_SMALL : LOCAL_HANDLE)) >> 2;
++}
++
++static inline HANDLE local_index_to_handle( unsigned int index )
++{
++    return wine_server_ptr_handle( (index << 2) | (index < LOCAL_HANDLE_SMALL >> 2 ? LOCAL_HANDLE_SMALL : LOCAL_HANDLE) );
++}
++
++/* returns the block of the cache that the handle belongs to, or NULL if there is none for it */
++static inline struct inproc_sync **get_inproc_sync_block( HANDLE handle, unsigned int *idx )
++{
++    BOOL local = is_local_handle( handle );
++    unsigned int index = local ? local_handle_to_index( handle )
++                               : ((wine_server_obj_handle( handle ) & ~0x80000000) >> 2) - 1;
++    unsigned int entry = index / INPROC_SYNC_CACHE_BLOCK_SIZE;
++
++    *idx = index % INPROC_SYNC_CACHE_BLOCK_SIZE;
++    if (entry >= INPROC_SYNC_CACHE_ENTRIES) return NULL;
++    return (local ? local_sync_cache : inproc_sync_cache) + entry;
+ }
+ 
+ static BOOL is_pseudo_handle( HANDLE handle )
+@@ -1036,32 +1067,32 @@ static BOOL is_pseudo_handle( HANDLE handle )
+ 
+ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync *sync )
+ {
+-    unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
+-    struct inproc_sync *cache;
++    unsigned int idx;
++    struct inproc_sync *cache, **block = get_inproc_sync_block( handle, &idx );
+     int refcount;
+ 
+     /* don't cache pseudo-handles; waiting on them is pointless anyway */
+     if (is_pseudo_handle( handle )) return sync;
+ 
+-    if (entry >= INPROC_SYNC_CACHE_ENTRIES)
++    if (!block)
+     {
+         FIXME( "too many allocated handles, not caching %p\n", handle );
+         return sync;
+     }
+ 
+-    if (!inproc_sync_cache[entry])  /* do we need to allocate a new block of entries? */
++    if (!*block)  /* do we need to allocate a new block of entries? */
+     {
+-        if (!entry) inproc_sync_cache[0] = inproc_sync_cache_initial_block;
++        if (block == inproc_sync_cache) *block = inproc_sync_cache_initial_block;
+         else
+         {
+             static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
+             void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+             if (ptr == MAP_FAILED) return sync;
+-            inproc_sync_cache[entry] = ptr;
++            *block = ptr;
+         }
+     }
+ 
+-    cache = &inproc_sync_cache[entry][idx];
++    cache = *block + idx;
+ 
+     if (InterlockedCompareExchange( &cache->refcount, 0, 0 ))
+     {
+@@ -1114,12 +1145,12 @@ static void release_inproc_sync( struct inproc_sync *sync )
+ 
+ static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
+ {
+-    unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
+-    struct inproc_sync *cache;
++    unsigned int idx;
++    struct inproc_sync *cache, **block = get_inproc_sync_block( handle, &idx );
+ 
+-    if (entry >= INPROC_SYNC_CACHE_ENTRIES || !inproc_sync_cache[entry]) return NULL;
++    if (!block || !*block) return NULL;
+ 
+-    cache = &inproc_sync_cache[entry][idx];
++    cache = *block + idx;
+ 
+     /* this load needs acquire semantics [paired with the store in
+      * cache_inproc_sync()] */
+@@ -1256,6 +1287,115 @@ void close_inproc_sync( HANDLE handle )
+     }
+ }
+ 
++#ifdef NTSYNC_IOC_EVENT_READ
++
++static BOOL no_local_handles;  /* not for this process */
++
++/* Create an object without the server, if there is nothing special about it.  The server gets it from
++ * the module when the handle is used for anything that we can't do ourselves. */
++static BOOL create_local_sync( HANDLE *handle, ACCESS_MASK access, ACCESS_MASK valid_access,
++                               const OBJECT_ATTRIBUTES *attr, enum inproc_sync_type type,
++                               unsigned int count, unsigned int param )
++{
++    struct lsw_handle_args args = { .access = access, .count = count, .param = param };
++    int channel = ntdll_get_thread_data()->channel_fd;
++    struct inproc_sync stack, *sync;
++    static int max_cached_fd;
++    sigset_t sigset;
++    BOOL ret;
++
++    if (!(lsw_features & LSW_FEAT_HANDLES) || channel == -1 || no_local_handles) return FALSE;
++    if (access & ~valid_access) return FALSE;
++    if (attr && (attr->Length != sizeof(*attr) || attr->ObjectName || attr->RootDirectory ||
++                 attr->SecurityDescriptor || (attr->Attributes & ~(OBJ_CASE_INSENSITIVE | OBJ_OPENIF))))
++        return FALSE;
++
++    switch (type)
++    {
++    case INPROC_SYNC_SEMAPHORE: args.type = LSW_OBJ_SEM; break;
++    case INPROC_SYNC_MUTEX:     args.type = LSW_OBJ_MUTEX; break;
++    case INPROC_SYNC_EVENT:     args.type = LSW_OBJ_EVENT; break;
++    default: return FALSE;
++    }
++
++    if (!max_cached_fd)
++    {
++        struct rlimit limit;
++
++        if (getrlimit( RLIMIT_NOFILE, &limit )) return FALSE;
++        max_cached_fd = min( limit.rlim_cur, INT_MAX ) / 2;
++    }
++
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++    if ((ret = !ioctl( channel, LSW_IOC_CREATE_HANDLE, &args )))
++    {
++        *handle = local_index_to_handle( args.index );
++
++        memset( &stack, 0, sizeof(stack) );
++        stack.refcount   = 1;
++        stack.fd         = args.fd;
++        stack.access     = access;
++        stack.type       = type;
++        stack.lsw.slot   = lsw_arena && args.slot != LSW_NO_SLOT ? &lsw_arena[args.slot] : NULL;
++        stack.lsw.type   = args.type;
++        stack.lsw.max    = type == INPROC_SYNC_SEMAPHORE ? param : 0;
++        stack.lsw.manual = type == INPROC_SYNC_EVENT && param;
++
++        /* A program can have many objects that it hardly ever uses.  They must not take the fds away
++         * that it needs for its files; the object doesn't need one to stay. */
++        sync = args.fd < max_cached_fd ? cache_inproc_sync( *handle, &stack ) : &stack;
++        release_inproc_sync( sync );
++    }
++    else if (errno == ENXIO) no_local_handles = TRUE;
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    return ret;
++}
++
++/* Close a handle that the server hasn't heard of; returns FALSE if it is up to the server. */
++BOOL close_local_handle( HANDLE handle )
++{
++    int channel = ntdll_get_thread_data()->channel_fd;
++    struct lsw_handle_close_args args = { .fd = -1 };
++    struct inproc_sync *cache;
++    sigset_t sigset;
++    BOOL ret;
++
++    if (!is_local_handle( handle ) || channel == -1) return FALSE;
++    args.index = local_handle_to_index( handle );
++
++    /* like in NtClose, it must not get into the cache again before it is closed */
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++    if ((cache = get_cached_inproc_sync( handle )))
++    {
++        int fd = cache->fd;
++
++        cache->closed = 1;
++        release_inproc_sync( cache );  /* the reference we just grabbed */
++        /* the one for the handle; if there are others, their owners will close the fd */
++        if (!InterlockedDecrement( &cache->refcount )) args.fd = fd;
++    }
++    ret = !ioctl( channel, LSW_IOC_CLOSE_HANDLE, &args );
++    if (!ret && args.fd != -1) close( args.fd );
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    return ret;
++}
++
++#else
++
++static BOOL create_local_sync( HANDLE *handle, ACCESS_MASK access, ACCESS_MASK valid_access,
++                               const OBJECT_ATTRIBUTES *attr, enum inproc_sync_type type,
++                               unsigned int count, unsigned int param )
++{
++    return FALSE;
++}
++
++BOOL close_local_handle( HANDLE handle )
++{
++    return FALSE;
++}
++
++#endif
++
+ static NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *prev_count )
+ {
+     struct inproc_sync stack, *sync;
+@@ -1647,6 +1787,8 @@ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJ
+ 
+     *handle = 0;
+     if (max <= 0 || initial < 0 || initial > max) return STATUS_INVALID_PARAMETER;
++    if (create_local_sync( handle, access, SEMAPHORE_ALL_ACCESS, attr, INPROC_SYNC_SEMAPHORE, initial, max ))
++        return STATUS_SUCCESS;
+     if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+ 
+     SERVER_START_REQ( create_semaphore )
+@@ -1775,6 +1917,9 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
+ 
+     *handle = 0;
+     if (type != NotificationEvent && type != SynchronizationEvent) return STATUS_INVALID_PARAMETER;
++    if (create_local_sync( handle, access, EVENT_ALL_ACCESS, attr, INPROC_SYNC_EVENT,
++                           !!state, type == NotificationEvent ))
++        return STATUS_SUCCESS;
+     if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+ 
+     SERVER_START_REQ( create_event )
+@@ -1965,6 +2110,9 @@ NTSTATUS WINAPI NtCreateMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT
+            attr ? debugstr_us(attr->ObjectName) : "(null)", owned );
+ 
+     *handle = 0;
++    if (create_local_sync( handle, access, MUTANT_ALL_ACCESS, attr, INPROC_SYNC_MUTEX,
++                           !!owned, owned ? GetCurrentThreadId() : 0 ))
++        return STATUS_SUCCESS;
+     if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+ 
+     SERVER_START_REQ( create_mutex )
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 2ce6bf71..b316f1c7 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -595,6 +595,7 @@ extern NTSTATUS wow64_wine_spawnvp( void *args );
+ extern void dbg_init(void);
+ 
+ extern void close_inproc_sync( HANDLE handle );
++extern BOOL close_local_handle( HANDLE handle );
+ 
+ extern NTSTATUS call_user_apc_dispatcher( CONTEXT *context_ptr, unsigned int flags, ULONG_PTR arg1, ULONG_PTR arg2,
+                                           ULONG_PTR arg3, PNTAPCFUNC func, NTSTATUS status );
+diff --git a/include/wine/lsw.h b/include/wine/lsw.h
+index 681beec9..12ebadda 100644
+--- a/include/wine/lsw.h
++++ b/include/wine/lsw.h
+@@ -80,6 +80,7 @@ struct ntsync_wait_args {
+ #define LSW_FEAT_ABANDON	(1u << 7)	/* LSW_IOC_ABANDON */
+ #define LSW_FEAT_BIND		(1u << 8)	/* LSW_IOC_BIND */
+ #define LSW_FEAT_CALL_FDS	(1u << 9)	/* files that come with replies */
++#define LSW_FEAT_HANDLES	(1u << 10)	/* LSW_IOC_CREATE_HANDLE */
+ 
+ struct lsw_version_args {
+ 	__u32 abi;
+@@ -302,7 +303,7 @@ struct lsw_call_args {
+ struct lsw_channel_args {
+ 	__u64 cookie;		/* comes with each request */
+ 	__u32 id;		/* out */
+-	__u32 pad;
++	__u32 table;		/* of handles, or 0 */
+ };
+ 
+ #define LSW_SERVE_NOTHING	0	/* timeout or signal */
+@@ -323,6 +324,55 @@ struct lsw_serve_args {
+ 	__u32 reply_fd;		/* a file for the caller, plus 1; or 0 */
+ };
+ 
++/*
++ * Handles that a client makes without asking its server (LSW_FEAT_HANDLES).
++ *
++ * The server creates a table for each process, and names it when it creates the
++ * channels of that process.  LSW_IOC_CREATE_HANDLE on one of these makes a
++ * semaphore, mutex or event, an entry for it, whose index becomes the value of
++ * the handle somehow, and a file descriptor.  LSW_IOC_CLOSE_HANDLE removes the
++ * entry and closes a file descriptor.
++ *
++ * When the server is asked about a handle that it doesn't know, it takes it
++ * with LSW_IOC_SERVER_TAKE_HANDLE.  It gets the object, and the handle belongs
++ * to it: LSW_IOC_CLOSE_HANDLE has no effect any more, and returns
++ * LSW_HANDLE_TAKEN, to tell that it is the server that has to close it.  The
++ * index is not used again before LSW_IOC_SERVER_FREE_HANDLE.  The server can
++ * reserve one that is not in use, for a handle that the process has inherited.
++ */
++#define LSW_MAX_HANDLES		0x00ffffff
++
++struct lsw_handle_args {
++	__u32 table;		/* only for the server */
++	__u32 index;		/* out, except for LSW_IOC_SERVER_TAKE_HANDLE */
++	__s32 fd;		/* out */
++	__u32 access;		/* whatever the client says; not used here */
++	__u32 type;		/* enum lsw_obj_type */
++	__u32 count;		/* initial state of the object */
++	__u32 param;		/* maximum of a semaphore, owner of a mutex, or if an event is a manual one */
++	__u32 slot;		/* out: as in struct lsw_obj_info */
++};
++
++struct lsw_handle_close_args {
++	__u32 index;
++	__s32 fd;		/* to close, too, unless it is negative */
++};
++
++/* LSW_IOC_CLOSE_HANDLE returns this if the server has to do it; nothing is closed */
++#define LSW_HANDLE_TAKEN	1
++
++struct lsw_handle_id {
++	__u32 table;
++	__u32 index;
++};
++
++struct lsw_handle_count_args {
++	__u32 table;
++	__u32 semaphores;	/* out: how many the server doesn't know */
++	__u32 mutexes;
++	__u32 events;
++};
++
+ #define LSW_IOC_MAGIC	0xF7
+ 
+ #define LSW_IOC_VERSION		_IOR (LSW_IOC_MAGIC, 0x00, struct lsw_version_args)
+@@ -350,9 +400,19 @@ struct lsw_serve_args {
+ #define LSW_IOC_SERVER_POLL		_IO  (LSW_IOC_MAGIC, 0x31)	/* epoll fd to wait for as well */
+ #define LSW_IOC_SERVER_CREATE_CHANNEL	_IOWR(LSW_IOC_MAGIC, 0x32, struct lsw_channel_args)
+ #define LSW_IOC_SERVER_DESTROY_CHANNEL	_IO  (LSW_IOC_MAGIC, 0x33)	/* id */
++#define LSW_IOC_SERVER_CREATE_TABLE	_IO  (LSW_IOC_MAGIC, 0x34)	/* returns its id */
++#define LSW_IOC_SERVER_DESTROY_TABLE	_IO  (LSW_IOC_MAGIC, 0x35)	/* id */
++#define LSW_IOC_SERVER_TAKE_HANDLE	_IOWR(LSW_IOC_MAGIC, 0x36, struct lsw_handle_args)
++/* the same for the first one that it doesn't know, from this index on */
++#define LSW_IOC_SERVER_TAKE_NEXT_HANDLE	_IOWR(LSW_IOC_MAGIC, 0x37, struct lsw_handle_args)
++#define LSW_IOC_SERVER_RESERVE_HANDLE	_IOW (LSW_IOC_MAGIC, 0x40, struct lsw_handle_id)
++#define LSW_IOC_SERVER_FREE_HANDLE	_IOW (LSW_IOC_MAGIC, 0x41, struct lsw_handle_id)
++#define LSW_IOC_SERVER_COUNT_HANDLES	_IOWR(LSW_IOC_MAGIC, 0x42, struct lsw_handle_count_args)
+ 
+ /* on a channel */
+ #define LSW_IOC_CALL			_IOW (LSW_IOC_MAGIC, 0x38, struct lsw_call_args)
+ #define LSW_IOC_BIND			_IO  (LSW_IOC_MAGIC, 0x39)
++#define LSW_IOC_CREATE_HANDLE		_IOWR(LSW_IOC_MAGIC, 0x3a, struct lsw_handle_args)
++#define LSW_IOC_CLOSE_HANDLE		_IOW (LSW_IOC_MAGIC, 0x3b, struct lsw_handle_close_args)
+ 
+ #endif /* _UAPI_LSW_H */
+diff --git a/server/channel.c b/server/channel.c
+index 3647690a..c6a043e3 100644
+--- a/server/channel.c
++++ b/server/channel.c
+@@ -205,6 +205,81 @@ int serve_channels( const struct timespec *timeout )
+     return 0;
+ }
+ 
++unsigned int create_client_table(void)
++{
++    int id;
++
++    if (server_fd == -1 || !has_lsw_handles()) return 0;
++    if ((id = ioctl( server_fd, LSW_IOC_SERVER_CREATE_TABLE )) > 0) return id;
++    return 0;
++}
++
++void destroy_client_table( unsigned int table )
++{
++    ioctl( server_fd, LSW_IOC_SERVER_DESTROY_TABLE, (unsigned long)table );
++}
++
++/* get an object that the client has created itself, or the next one from there on */
++struct object *take_client_object( unsigned int table, int *index, int next, unsigned int *access )
++{
++    struct lsw_handle_args args = { .table = table, .index = *index };
++    enum inproc_sync_type type;
++    struct inproc_sync *sync;
++    struct object *obj;
++
++    if (ioctl( server_fd, next ? LSW_IOC_SERVER_TAKE_NEXT_HANDLE : LSW_IOC_SERVER_TAKE_HANDLE, &args ) == -1)
++    {
++        if (errno != ENOENT) file_set_error();
++        return NULL;
++    }
++    *index  = args.index;
++    *access = args.access;
++    switch (args.type)
++    {
++    case LSW_OBJ_SEM:   type = INPROC_SYNC_SEMAPHORE; break;
++    case LSW_OBJ_MUTEX: type = INPROC_SYNC_MUTEX; break;
++    default:            type = INPROC_SYNC_EVENT; break;
++    }
++    obj = NULL;
++    if ((sync = create_inproc_client_sync( args.fd, type, args.slot )))
++    {
++        if (type == INPROC_SYNC_SEMAPHORE)  obj = create_client_semaphore( sync );
++        else if (type == INPROC_SYNC_MUTEX) obj = create_client_mutex( sync );
++        else                                obj = create_client_event( sync );
++        if (!obj) release_object( sync );
++    }
++    if (!obj) free_client_handle( table, args.index );
++    return obj;
++}
++
++/* the client must not use this one, it is ours */
++int reserve_client_handle( unsigned int table, int index )
++{
++    struct lsw_handle_id args = { .table = table, .index = index };
++
++    return ioctl( server_fd, LSW_IOC_SERVER_RESERVE_HANDLE, &args ) != -1;
++}
++
++/* the client can use it again */
++void free_client_handle( unsigned int table, int index )
++{
++    struct lsw_handle_id args = { .table = table, .index = index };
++
++    ioctl( server_fd, LSW_IOC_SERVER_FREE_HANDLE, &args );
++}
++
++/* return how many handles there are that we haven't taken, of all types if type is NULL */
++unsigned int count_client_handles( unsigned int table, const struct type_descr *type )
++{
++    struct lsw_handle_count_args args = { .table = table };
++
++    if (!table || ioctl( server_fd, LSW_IOC_SERVER_COUNT_HANDLES, &args ) == -1) return 0;
++    if (!type) return args.semaphores + args.mutexes + args.events;
++    if (type == &semaphore_type) return args.semaphores;
++    if (type == &mutex_type) return args.mutexes;
++    return type == &event_type ? args.events : 0;
++}
++
+ /* create a channel for the requests of the current thread */
+ DECL_HANDLER(get_channel_fd)
+ {
+@@ -221,6 +296,7 @@ DECL_HANDLER(get_channel_fd)
+         set_error( STATUS_INVALID_PARAMETER );
+         return;
+     }
++    args.table = get_client_handle_table( current->process );
+     if ((fd = ioctl( server_fd, LSW_IOC_SERVER_CREATE_CHANNEL, &args )) == -1)
+     {
+         file_set_error();
+@@ -239,6 +315,12 @@ int add_channel_fd( int fd, struct object *owner, obj_handle_t handle ) { return
+ void send_channel_reply( const union generic_reply *reply ) { }
+ void close_channel( struct thread *thread ) { }
+ int serve_channels( const struct timespec *timeout ) { return 1; }
++unsigned int create_client_table(void) { return 0; }
++void destroy_client_table( unsigned int table ) { }
++struct object *take_client_object( unsigned int table, int *index, int next, unsigned int *access ) { return NULL; }
++int reserve_client_handle( unsigned int table, int index ) { return 0; }
++void free_client_handle( unsigned int table, int index ) { }
++unsigned int count_client_handles( unsigned int table, const struct type_descr *type ) { return 0; }
+ 
+ DECL_HANDLER(get_channel_fd)
+ {
+diff --git a/server/directory.c b/server/directory.c
+index 67e6c093..753d1650 100644
+--- a/server/directory.c
++++ b/server/directory.c
+@@ -659,6 +659,16 @@ DECL_HANDLER(get_directory_entries)
+     }
+ }
+ 
++static void fill_type_counts( struct object_type_info *info, const struct type_descr *type )
++{
++    unsigned int count = get_client_handle_count( type );
++
++    info->obj_count    = type->obj_count + count;
++    info->handle_count = type->handle_count + count;
++    info->obj_max      = max( type->obj_max, info->obj_count );
++    info->handle_max   = max( type->handle_max, info->handle_count );
++}
++
+ /* query object type name information */
+ DECL_HANDLER(get_object_type)
+ {
+@@ -675,10 +685,7 @@ DECL_HANDLER(get_object_type)
+         {
+             info->name_len     = type->name.len;
+             info->index        = type->index;
+-            info->obj_count    = type->obj_count;
+-            info->handle_count = type->handle_count;
+-            info->obj_max      = type->obj_max;
+-            info->handle_max   = type->handle_max;
++            fill_type_counts( info, type );
+             info->valid_access = type->valid_access;
+             info->mapping      = type->mapping;
+             memcpy( info + 1, type->name.str, type->name.len );
+@@ -707,10 +714,7 @@ DECL_HANDLER(get_object_types)
+             {
+                 info->name_len     = types[i]->name.len;
+                 info->index        = types[i]->index;
+-                info->obj_count    = types[i]->obj_count;
+-                info->handle_count = types[i]->handle_count;
+-                info->obj_max      = types[i]->obj_max;
+-                info->handle_max   = types[i]->handle_max;
++                fill_type_counts( info, types[i] );
+                 info->valid_access = types[i]->valid_access;
+                 info->mapping      = types[i]->mapping;
+                 memcpy( info + 1, types[i]->name.str, types[i]->name.len );
+diff --git a/server/event.c b/server/event.c
+index b70e9e06..5e3dd583 100644
+--- a/server/event.c
++++ b/server/event.c
+@@ -261,6 +261,17 @@ struct event *create_event( struct object *root, const struct unicode_str *name,
+     return event;
+ }
+ 
++/* make an event out of what the client has created itself; it keeps the reference to sync */
++struct object *create_client_event( struct inproc_sync *sync )
++{
++    struct event *event;
++
++    if (!(event = alloc_object( &event_ops ))) return NULL;
++    event->sync = (struct object *)sync;
++    list_init( &event->kernel_object );
++    return &event->obj;
++}
++
+ struct event *get_event_obj( struct process *process, obj_handle_t handle, unsigned int access )
+ {
+     return (struct event *)get_handle_obj( process, handle, access, &event_ops );
+diff --git a/server/handle.c b/server/handle.c
+index 08f2003d..865cf3b0 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -75,6 +75,29 @@ static struct handle_table *global_table;
+  * those of the program that a driver works for */
+ #define KERNEL_HANDLE 0x80000000
+ 
++/* Handles that a process has created without us are in a table that the kernel module shares between the
++ * process and us.  When we have to know one of them, we take it from there, and it is like all others
++ * from then on.  They have two ranges of values, which ntdll knows, too.  In the first one they fit into
++ * 16 bits, which is all that SystemHandleInformation has space for; we don't use it ourselves in a process
++ * that has local handles.  The second one is beyond our handles. */
++#define LOCAL_HANDLE        0x04000000
++#define LOCAL_HANDLE_SMALL  0x8000
++#define LOCAL_SMALL_COUNT   (LOCAL_HANDLE_SMALL >> 2)
++
++static inline int handle_is_local( obj_handle_t handle )
++{
++    return (handle >= LOCAL_HANDLE_SMALL && handle < 2 * LOCAL_HANDLE_SMALL) ||
++           (handle >= LOCAL_HANDLE + LOCAL_HANDLE_SMALL && handle < 2 * LOCAL_HANDLE);
++}
++static inline obj_handle_t local_index_to_handle( int index )
++{
++    return ((obj_handle_t)index << 2) | (index < LOCAL_SMALL_COUNT ? LOCAL_HANDLE_SMALL : LOCAL_HANDLE);
++}
++static inline int local_handle_to_index( obj_handle_t handle )
++{
++    return (handle - (handle < LOCAL_HANDLE ? LOCAL_HANDLE_SMALL : LOCAL_HANDLE)) >> 2;
++}
++
+ /* handles are a multiple of 4 under NT; handle 0 is not used */
+ static inline obj_handle_t index_to_handle( int index )
+ {
+@@ -84,6 +107,11 @@ static inline int handle_to_index( obj_handle_t handle )
+ {
+     return ((handle & ~KERNEL_HANDLE) >> 2) - 1;
+ }
++static inline obj_handle_t entry_to_handle( const struct handle_table *table, int index )
++{
++    if (table->flag == LOCAL_HANDLE) return local_index_to_handle( index );
++    return index_to_handle( index ) | table->flag;
++}
+ 
+ /* global handle conversion */
+ 
+@@ -123,6 +151,7 @@ static void release_object_from_handle( struct object *obj )
+ 
+ static void handle_table_dump( struct object *obj, int verbose );
+ static void handle_table_destroy( struct object *obj );
++static int grow_handle_table( struct handle_table *table );
+ 
+ static const struct object_ops handle_table_ops =
+ {
+@@ -166,7 +195,7 @@ static void handle_table_dump( struct object *obj, int verbose )
+     {
+         if (!entry->ptr) continue;
+         fprintf( stderr, "    %04x: %p %08x ",
+-                 index_to_handle(i), entry->ptr, entry->access );
++                 entry_to_handle( table, i ), entry->ptr, entry->access );
+         dump_object_name( entry->ptr );
+         entry->ptr->ops->dump( entry->ptr, 0 );
+     }
+@@ -195,9 +224,87 @@ static void handle_table_destroy( struct object *obj )
+     free( table->entries );
+ }
+ 
++/* add an object that comes from the client's table */
++static struct handle_entry *add_client_handle( struct process *process, int index, struct object *obj,
++                                               unsigned int access )
++{
++    struct handle_table *table = process->local_handles;
++    struct handle_entry *entry;
++
++    while (index >= table->count) if (!grow_handle_table( table )) return NULL;
++    while (table->last < index) table->entries[++table->last].ptr = NULL;
++    entry = table->entries + index;
++    assert( !entry->ptr );
++    entry->ptr    = grab_object_for_handle( obj );
++    entry->access = access & obj->ops->type->valid_access;  /* it can be anything */
++    return entry;
++}
++
++/* take a handle, or the next one from there on, from the client's table */
++static struct handle_entry *take_client_handle( struct process *process, int *index, int next )
++{
++    struct handle_entry *entry;
++    struct object *obj;
++    unsigned int access;
++
++    if (!process->client_table || *index < 0) return NULL;
++    if (!(obj = take_client_object( process->client_table, index, next, &access ))) return NULL;
++    if (!(entry = add_client_handle( process, *index, obj, access )))
++        free_client_handle( process->client_table, *index );
++    release_object( obj );
++    return entry;
++}
++
++/* take all handles, for those who want to see them */
++static int take_client_handles( struct process *process, void *user )
++{
++    int index = 0;
++
++    while (take_client_handle( process, &index, 1 )) index++;
++    return 0;
++}
++
++/* Get the table for the handles that a process creates without us; 0 if it can't have one. */
++unsigned int get_client_handle_table( struct process *process )
++{
++    struct handle_table *table = process->local_handles;
++    unsigned int id;
++    int i;
++
++    if (process->client_table || !process->handles || is_kernel_process( process ))
++        return process->client_table;
++
++    if (!table)
++    {
++        for (i = 0; i <= process->handles->last; i++)  /* do we use their values already? */
++            if (process->handles->entries[i].ptr && handle_is_local( index_to_handle( i ))) return 0;
++        if (!(table = alloc_handle_table( process, 0 )))
++        {
++            clear_error();
++            return 0;
++        }
++        table->flag = LOCAL_HANDLE;
++        process->local_handles = table;
++    }
++    if (!(id = create_client_table())) return 0;
++    for (i = 0; i <= table->last; i++)  /* these have been inherited */
++    {
++        if (!table->entries[i].ptr || reserve_client_handle( id, i )) continue;
++        destroy_client_table( id );
++        return 0;
++    }
++    return process->client_table = id;
++}
++
+ /* the process is going to run drivers */
+ void use_kernel_handles( struct process *process )
+ {
++    if (process->client_table)
++    {
++        take_client_handles( process, NULL );
++        destroy_client_table( process->client_table );
++        process->client_table = 0;
++    }
+     if (process->handles) process->handles->flag = KERNEL_HANDLE;
+ }
+ 
+@@ -212,10 +319,14 @@ int is_kernel_process( struct process *process )
+ /* close all the process handles and free the handle table */
+ void close_process_handles( struct process *process )
+ {
+-    struct handle_table *table = process->handles;
++    struct handle_table *table = process->handles, *local = process->local_handles;
+ 
+     process->handles = NULL;
++    process->local_handles = NULL;
++    if (process->client_table) destroy_client_table( process->client_table );
++    process->client_table = 0;
+     if (table) release_object( table );
++    if (local) release_object( local );
+ }
+ 
+ /* allocate a new handle table */
+@@ -253,10 +364,12 @@ static int grow_handle_table( struct handle_table *table )
+     return 1;
+ }
+ 
+-/* check for a kernel handle that would look like a predefined registry key */
++/* check for a handle that would look like one of the client's, or for a kernel handle that would look
++ * like a predefined registry key */
+ static int is_reserved_index( const struct handle_table *table, int index )
+ {
+-    if (!table->flag) return 0;
++    if (!table->flag)
++        return table->process && table->process->local_handles && handle_is_local( index_to_handle( index ));
+     switch (index_to_handle( index ) | table->flag)
+     {
+     case 0x80000004:  /* HKEY_PERFORMANCE_DATA */
+@@ -358,26 +471,36 @@ static obj_handle_t alloc_global_handle( void *obj, unsigned int access )
+     return alloc_global_handle_no_access_check( obj, access );
+ }
+ 
+-/* return a handle entry, or NULL if the handle is invalid */
+-static struct handle_entry *get_handle( struct process *process, obj_handle_t handle )
++/* return the table that a handle belongs to, if there is one, and the index in it */
++static struct handle_table *get_table( struct process *process, obj_handle_t handle, int *index )
+ {
+     struct handle_table *table = process->handles;
+-    struct handle_entry *entry;
+-    int index;
+ 
+     if (handle_is_global(handle))
+     {
+         handle = handle_global_to_local(handle);
+         table = global_table;
+     }
+-    if (!table) return NULL;
+-    if ((handle & KERNEL_HANDLE) && !table->flag) return NULL;
+-    index = handle_to_index( handle );
+-    if (index < 0) return NULL;
+-    if (index > table->last) return NULL;
+-    entry = table->entries + index;
+-    if (!entry->ptr) return NULL;
+-    return entry;
++    else if (process->local_handles && handle_is_local( handle ))
++    {
++        *index = local_handle_to_index( handle );
++        return process->local_handles;
++    }
++    *index = handle_to_index( handle );
++    if (table && (handle & KERNEL_HANDLE) && !table->flag) return NULL;
++    return table;
++}
++
++/* return a handle entry, or NULL if the handle is invalid */
++static struct handle_entry *get_handle( struct process *process, obj_handle_t handle )
++{
++    int index;
++    struct handle_table *table = get_table( process, handle, &index );
++
++    if (!table || index < 0) return NULL;
++    if (index <= table->last && table->entries[index].ptr) return table->entries + index;
++    if (table == process->local_handles) return take_client_handle( process, &index, 0 );
++    return NULL;
+ }
+ 
+ /* attempt to shrink a table */
+@@ -401,29 +524,28 @@ static void shrink_handle_table( struct handle_table *table )
+     table->entries = new_entries;
+ }
+ 
+-static void inherit_handle( struct process *parent, const obj_handle_t handle, struct handle_table *table )
++static void inherit_handle( struct process *parent, const struct handle_table *parent_table,
++                            const obj_handle_t handle, struct handle_table *table )
+ {
+     struct handle_entry *dst, *src;
+     int index;
+ 
+     dst = table->entries;
+ 
++    if (get_table( parent, handle, &index ) != parent_table) return;
+     src = get_handle( parent, handle );
+     if (!src || !(src->access & RESERVED_INHERIT)) return;
+-    index = handle_to_index( handle );
+     if (dst[index].ptr) return;
+     grab_object_for_handle( src->ptr );
+     dst[index] = *src;
+     table->last = max( table->last, index );
+ }
+ 
+-/* copy the handle table of the parent process */
+-/* return 1 if OK, 0 on error */
+-struct handle_table *copy_handle_table( struct process *process, struct process *parent,
++static struct handle_table *copy_table( struct process *process, struct process *parent,
++                                        const struct handle_table *parent_table,
+                                         const obj_handle_t *handles, unsigned int handle_count,
+                                         const obj_handle_t *std_handles )
+ {
+-    struct handle_table *parent_table = parent->handles;
+     struct handle_table *table;
+     int i;
+ 
+@@ -432,6 +554,7 @@ struct handle_table *copy_handle_table( struct process *process, struct process
+ 
+     if (!(table = alloc_handle_table( process, parent_table->count )))
+         return NULL;
++    if (parent_table->flag == LOCAL_HANDLE) table->flag = LOCAL_HANDLE;
+ 
+     if (handles)
+     {
+@@ -439,12 +562,12 @@ struct handle_table *copy_handle_table( struct process *process, struct process
+ 
+         for (i = 0; i < handle_count; i++)
+         {
+-            inherit_handle( parent, handles[i], table );
++            inherit_handle( parent, parent_table, handles[i], table );
+         }
+ 
+         for (i = 0; i < 3; i++)
+         {
+-            inherit_handle( parent, std_handles[i], table );
++            inherit_handle( parent, parent_table, std_handles[i], table );
+         }
+     }
+     else
+@@ -466,23 +589,38 @@ struct handle_table *copy_handle_table( struct process *process, struct process
+     return table;
+ }
+ 
++/* copy the handle tables of the parent process */
++void copy_process_handles( struct process *process, struct process *parent,
++                           const obj_handle_t *handles, unsigned int handle_count,
++                           const obj_handle_t *std_handles )
++{
++    /* those that only the client knows can't be inherited: they would need a flag that only we can set */
++    if (parent->local_handles &&
++        !(process->local_handles = copy_table( process, parent, parent->local_handles,
++                                               handles, handle_count, std_handles )))
++        return;
++    process->handles = copy_table( process, parent, parent->handles, handles, handle_count, std_handles );
++}
++
+ /* close a handle and decrement the refcount of the associated object */
+ unsigned int close_handle( struct process *process, obj_handle_t handle )
+ {
+     struct handle_table *table;
+     struct handle_entry *entry;
+     struct object *obj;
+-    int index = handle_to_index( handle );
++    int index;
+ 
+     if (!(entry = get_handle( process, handle ))) return STATUS_INVALID_HANDLE;
+     if (entry->access & RESERVED_CLOSE_PROTECT) return STATUS_HANDLE_NOT_CLOSABLE;
+     obj = entry->ptr;
+     if (!obj->ops->close_handle( obj, process, handle )) return STATUS_HANDLE_NOT_CLOSABLE;
+ 
+-    table = handle_is_global(handle) ? global_table : process->handles;
++    table = get_table( process, handle, &index );
+     table->entries[index].ptr = NULL;
+     if (index < table->free) table->free = index;
+     if (index == table->last) shrink_handle_table( table );
++    if (table == process->local_handles && process->client_table)
++        free_client_handle( process->client_table, index );
+     release_object_from_handle( obj );
+     return STATUS_SUCCESS;
+ }
+@@ -586,21 +724,24 @@ obj_handle_t find_inherited_handle( struct process *process, const struct object
+     return 0;
+ }
+ 
+-/* return number of open handles to the object in the process */
+-unsigned int get_obj_handle_count( struct process *process, const struct object *obj )
++static unsigned int count_handles( const struct handle_table *table, const struct object *obj )
+ {
+-    struct handle_table *table = process->handles;
+-    struct handle_entry *ptr;
+     unsigned int count = 0;
+     int i;
+ 
+     if (!table) return 0;
+-
+-    for (i = 0, ptr = table->entries; i <= table->last; i++, ptr++)
+-        if (ptr->ptr == obj) ++count;
++    /* table->count is the number of allocated entries */
++    for (i = 0; i <= table->last; i++)
++        if (obj ? table->entries[i].ptr == obj : table->entries[i].ptr != NULL) count++;
+     return count;
+ }
+ 
++/* return number of open handles to the object in the process */
++unsigned int get_obj_handle_count( struct process *process, const struct object *obj )
++{
++    return count_handles( process->handles, obj ) + count_handles( process->local_handles, obj );
++}
++
+ /* get/set the handle reserved flags */
+ /* return the old flags (or -1 on error) */
+ static int set_handle_flags( struct process *process, obj_handle_t handle,
+@@ -718,17 +859,35 @@ obj_handle_t open_object( struct process *process, obj_handle_t parent, unsigned
+     return handle;
+ }
+ 
+-/* return the size of the handle table of a given process */
++/* return the number of handles of a given process */
+ unsigned int get_handle_table_count( struct process *process )
+ {
+-    struct handle_table *table = process->handles;
+-    unsigned int count = 0;
+-    int i;
++    return count_handles( process->handles, NULL ) + count_handles( process->local_handles, NULL ) +
++           count_client_handles( process->client_table, NULL );
++}
+ 
+-    if (!table) return 0;
+-    /* table->count is the number of allocated entries */
+-    for (i = 0; i <= table->last; i++) if (table->entries[i].ptr) count++;
+-    return count;
++struct client_handle_count
++{
++    const struct type_descr *type;
++    unsigned int             count;
++};
++
++static int add_client_handle_count( struct process *process, void *user )
++{
++    struct client_handle_count *info = user;
++
++    info->count += count_client_handles( process->client_table, info->type );
++    return 0;
++}
++
++/* return how many handles of a type there are that we haven't seen yet; each has an object of its own */
++unsigned int get_client_handle_count( const struct type_descr *type )
++{
++    struct client_handle_count info = { .type = type };
++
++    if (type == &event_type || type == &mutex_type || type == &semaphore_type)
++        enum_processes( add_client_handle_count, &info );
++    return info.count;
+ }
+ 
+ /* close a handle */
+@@ -944,16 +1103,13 @@ struct enum_handle_info
+     struct handle_info *handle;
+ };
+ 
+-static int enum_handles( struct process *process, void *user )
++static void enum_table( struct process *process, struct handle_table *table, struct enum_handle_info *info )
+ {
+-    struct enum_handle_info *info = user;
+-    struct handle_table *table = process->handles;
+     struct handle_entry *entry;
+     struct handle_info *handle;
+     int i;
+ 
+-    if (!table)
+-        return 0;
++    if (!table) return;
+ 
+     for (i = 0, entry = table->entries; i <= table->last; i++, entry++)
+     {
+@@ -966,7 +1122,7 @@ static int enum_handles( struct process *process, void *user )
+         assert( info->count );
+         handle = info->handle++;
+         handle->owner      = process->id;
+-        handle->handle     = index_to_handle(i) | table->flag;
++        handle->handle     = entry_to_handle( table, i );
+         handle->access     = entry->access & ~RESERVED_ALL;
+         handle->type       = entry->ptr->ops->type->index;
+         handle->attributes = 0;
+@@ -976,7 +1132,12 @@ static int enum_handles( struct process *process, void *user )
+         if (entry->access & RESERVED_CLOSE_PROTECT) handle->attributes |= OBJ_PROTECT_CLOSE;
+         info->count--;
+     }
++}
+ 
++static int enum_handles( struct process *process, void *user )
++{
++    enum_table( process, process->handles, user );
++    enum_table( process, process->local_handles, user );
+     return 0;
+ }
+ 
+@@ -993,6 +1154,11 @@ DECL_HANDLER(get_system_handles)
+         if (!(process = get_process_from_handle( req->process, access ))) return;
+     }
+ 
++    /* only once, or there could be more of them the next time */
++    if (process) take_client_handles( process, NULL );
++    else enum_processes( take_client_handles, NULL );
++    clear_error();
++
+     info.handle = NULL;
+     info.count  = 0;
+     if (process) enum_handles( process, &info );
+diff --git a/server/handle.h b/server/handle.h
+index 5bd9797e..b61bc0ea 100644
+--- a/server/handle.h
++++ b/server/handle.h
+@@ -27,6 +27,7 @@
+ 
+ struct process;
+ struct object_ops;
++struct type_descr;
+ struct namespace;
+ struct unicode_str;
+ 
+@@ -55,9 +56,11 @@ extern obj_handle_t find_inherited_handle( struct process *process, const struct
+ extern unsigned int get_obj_handle_count( struct process *process, const struct object *obj );
+ extern void close_process_handles( struct process *process );
+ extern struct handle_table *alloc_handle_table( struct process *process, int count );
+-extern struct handle_table *copy_handle_table( struct process *process, struct process *parent,
+-                                               const obj_handle_t *handles, unsigned int handle_count,
+-                                               const obj_handle_t *std_handles );
++extern void copy_process_handles( struct process *process, struct process *parent,
++                                  const obj_handle_t *handles, unsigned int handle_count,
++                                  const obj_handle_t *std_handles );
++extern unsigned int get_client_handle_table( struct process *process );
++extern unsigned int get_client_handle_count( const struct type_descr *type );
+ extern unsigned int get_handle_table_count( struct process *process);
+ void enum_handles_of_type( const struct object_ops *ops,
+                            int (*cb)(struct process*, struct object*, void*), void *user );
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index 63f2e740..8c7be2c2 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -123,6 +123,12 @@ int create_lsw_server(void)
+     return ioctl( fd, LSW_IOC_CREATE_SERVER );
+ }
+ 
++/* can clients create objects without us? */
++int has_lsw_handles(void)
++{
++    return !!(lsw_features & LSW_FEAT_HANDLES);
++}
++
+ /* can an fd be sent with a reply? */
+ int has_lsw_call_fds(void)
+ {
+@@ -298,6 +304,24 @@ struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned
+     return sem;
+ }
+ 
++/* for an object that a client has created itself; the fd is ours then */
++struct inproc_sync *create_inproc_client_sync( int fd, enum inproc_sync_type type, unsigned int slot )
++{
++    struct inproc_sync *sync;
++
++    if (!(sync = alloc_object( &inproc_sync_ops )))
++    {
++        close( fd );
++        return NULL;
++    }
++    sync->type = type;
++    sync->fd   = fd;
++    sync->slot = lsw_arena && slot != LSW_NO_SLOT ? &lsw_arena[slot] : NULL;
++    if (type == INPROC_SYNC_MUTEX) list_add_tail( &inproc_mutexes, &sync->entry );
++    else list_init( &sync->entry );
++    return sync;
++}
++
+ /* returns NULL without an error if the kernel has no completion ports */
+ struct inproc_sync *create_inproc_port_sync(void)
+ {
+@@ -556,6 +580,16 @@ int has_lsw_call_fds(void)
+     return 0;
+ }
+ 
++int has_lsw_handles(void)
++{
++    return 0;
++}
++
++struct inproc_sync *create_inproc_client_sync( int fd, enum inproc_sync_type type, unsigned int slot )
++{
++    return NULL;
++}
++
+ int get_inproc_sync_fd( struct inproc_sync *sync )
+ {
+     return -1;
+diff --git a/server/mutex.c b/server/mutex.c
+index a1684536..8f6bc3e9 100644
+--- a/server/mutex.c
++++ b/server/mutex.c
+@@ -226,6 +226,16 @@ static struct mutex *create_mutex( struct object *root, const struct unicode_str
+     return mutex;
+ }
+ 
++/* make a mutex out of what the client has created itself; it keeps the reference to sync */
++struct object *create_client_mutex( struct inproc_sync *sync )
++{
++    struct mutex *mutex;
++
++    if (!(mutex = alloc_object( &mutex_ops ))) return NULL;
++    mutex->sync = (struct object *)sync;
++    return &mutex->obj;
++}
++
+ void abandon_mutexes( struct thread *thread )
+ {
+     struct list *ptr;
+diff --git a/server/object.h b/server/object.h
+index 6d369f1e..8793e222 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -251,6 +251,7 @@ struct inproc_sync;
+ extern int get_inproc_device_fd(void);
+ extern int create_lsw_server(void);
+ extern int has_lsw_call_fds(void);
++extern int has_lsw_handles(void);
+ extern int get_inproc_sync_fd( struct inproc_sync *sync );
+ extern int inproc_event_state( struct object *obj );
+ extern struct inproc_sync *create_inproc_timer_sync( int manual );
+@@ -261,6 +262,10 @@ extern struct inproc_sync *create_inproc_internal_sync( int manual, int signaled
+ extern struct inproc_sync *create_inproc_event_sync( int manual, int signaled );
+ extern struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned int max );
+ extern struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int count );
++extern struct inproc_sync *create_inproc_client_sync( int fd, enum inproc_sync_type type, unsigned int slot );
++extern struct object *create_client_event( struct inproc_sync *sync );
++extern struct object *create_client_mutex( struct inproc_sync *sync );
++extern struct object *create_client_semaphore( struct inproc_sync *sync );
+ extern struct inproc_sync *create_inproc_port_sync(void);
+ extern int inproc_port_post( struct object *sync, apc_param_t ckey, apc_param_t cvalue,
+                              unsigned int status, apc_param_t information );
+diff --git a/server/process.c b/server/process.c
+index 4317a23a..a605643a 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -688,6 +688,8 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     process->debug_obj       = NULL;
+     process->debug_event     = NULL;
+     process->handles         = NULL;
++    process->local_handles   = NULL;
++    process->client_table    = 0;
+     process->msg_fd          = NULL;
+     process->sigkill_timeout = NULL;
+     process->sigkill_delay   = TICKS_PER_SEC / 64;
+@@ -772,7 +774,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+ 
+         process->parent_id = parent->id;
+         if (flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES)
+-            process->handles = copy_handle_table( process, parent, handles, handle_count, std_handles );
++            copy_process_handles( process, parent, handles, handle_count, std_handles );
+         else
+             process->handles = alloc_handle_table( process, 0 );
+         /* Note: for security reasons, starting a new process does not attempt
+diff --git a/server/process.h b/server/process.h
+index 1004856f..e3d5174b 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -44,6 +44,8 @@ struct process
+     struct debug_obj    *debug_obj;       /* debug object debugging this process */
+     struct debug_event  *debug_event;     /* debug event being sent to debugger */
+     struct handle_table *handles;         /* handle entries */
++    struct handle_table *local_handles;   /* entries of handles that the client has created itself */
++    unsigned int         client_table;    /* table that it uses for them, 0 if there is none */
+     struct fd           *msg_fd;          /* fd for sendmsg/recvmsg */
+     process_id_t         id;              /* id of the process */
+     process_id_t         group_id;        /* group id of the process */
+diff --git a/server/request.h b/server/request.h
+index 49cb624c..7117f3e4 100644
+--- a/server/request.h
++++ b/server/request.h
+@@ -65,6 +65,14 @@ extern int serve_channels( const struct timespec *timeout );
+ extern int add_channel_fd( int fd, struct object *owner, obj_handle_t handle );
+ extern void send_channel_reply( const union generic_reply *reply );
+ extern void close_channel( struct thread *thread );
++
++/* tables for the handles of clients, functions return 0 if they fail */
++extern unsigned int create_client_table(void);
++extern void destroy_client_table( unsigned int table );
++extern struct object *take_client_object( unsigned int table, int *index, int next, unsigned int *access );
++extern int reserve_client_handle( unsigned int table, int index );
++extern void free_client_handle( unsigned int table, int index );
++extern unsigned int count_client_handles( unsigned int table, const struct type_descr *type );
+ extern timeout_t monotonic_counter(void);
+ extern void open_master_socket(void);
+ extern void close_master_socket( timeout_t timeout );
+diff --git a/server/semaphore.c b/server/semaphore.c
+index 69e4cef9..4b7fa453 100644
+--- a/server/semaphore.c
++++ b/server/semaphore.c
+@@ -206,6 +206,16 @@ static struct semaphore *create_semaphore( struct object *root, const struct uni
+     return sem;
+ }
+ 
++/* make a semaphore out of what the client has created itself; it keeps the reference to sync */
++struct object *create_client_semaphore( struct inproc_sync *sync )
++{
++    struct semaphore *sem;
++
++    if (!(sem = alloc_object( &semaphore_ops ))) return NULL;
++    sem->sync = (struct object *)sync;
++    return &sem->obj;
++}
++
+ static void semaphore_dump( struct object *obj, int verbose )
+ {
+     struct semaphore *sem = (struct semaphore *)obj;
+-- 
+2.43.0
+

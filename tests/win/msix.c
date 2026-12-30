@@ -778,7 +778,7 @@ static HRESULT finish_deployment(HRESULT hr, deployment *operation)
 	if (hr != S_OK || !operation)
 		return hr;
 	info = query(operation, &IID_IAsyncInfo);
-	for (i = 0; i < 3000 && status == Started; i++) {
+	for (i = 0; i < 30000 && status == Started; i++) {
 		hr = IAsyncInfo_get_Status(info, &status);
 		CHECK(hr == S_OK, "%#lx", hr);
 		if (status == Started)

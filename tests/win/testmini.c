@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 /*
- * A driver of a network adapter as they were before NDIS 6.  Behind the adapter is a network in which every address
- * answers ARP requests, pings and what is sent to UDP port 7, in upper case.  The driver takes the longest way
+ * A driver of a network adapter as they were before NDIS 6.  Behind the adapter is the network of echonet.h.  The driver takes the longest way
  * that is allowed whenever it can, and notes when it is called in a way that it shouldn't be.  See miniport.c.
  */
 #include <ntifs.h>
@@ -10,6 +9,7 @@
 #define NDIS51_MINIPORT 1
 #include "types.h"	/* of wfpcompat */
 #include "ndis.h"
+#include "echonet.h"
 #include "testmini.h"
 
 #define TAG 'mrsl'
@@ -61,7 +61,6 @@ struct adapter {
 	UCHAR mac[6];
 };
 
-static const UCHAR peer_mac[6] = { 2, 0, 0, 0x4c, 0x53, 0x57 };
 static NDIS_HANDLE wrapper;
 static struct adapter *the_adapter;
 static struct mini_state state;
@@ -127,60 +126,6 @@ static void arm(struct adapter *a)
 		return;
 	a->armed = TRUE;
 	NdisMSetTimer(&a->timer, 1);
-}
-
-static BOOLEAN is_same(const void *a, const void *b, ULONG size)
-{
-	return RtlCompareMemory(a, b, size) == size;
-}
-
-/* --- the network --- */
-
-static void swap(UCHAR *a, UCHAR *b, ULONG size)
-{
-	UCHAR byte;
-
-	while (size--) {
-		byte = *a;
-		*a++ = *b;
-		*b++ = byte;
-	}
-}
-
-static BOOLEAN make_answer(UCHAR *data, ULONG size)
-{
-	ULONG type = data[12] << 8 | data[13], i;
-
-	if (type == 0x806 && size >= 42 && data[21] == 1) {
-		if (is_same(data + 28, data + 38, 4) || is_same(data + 28, "\0\0\0", 4))
-			return FALSE;	/* somebody says or asks who has their own address */
-		NdisMoveMemory(data, data + 6, 6);
-		NdisMoveMemory(data + 6, peer_mac, 6);
-		data[21] = 2;
-		swap(data + 22, data + 32, 10);
-		NdisMoveMemory(data + 22, peer_mac, 6);
-		return TRUE;
-	}
-	if (type != 0x800 || size < 42 || data[14] != 0x45 || !is_same(data, peer_mac, 6))
-		return FALSE;
-	if (data[23] == 17 && !data[36] && data[37] == 7) {
-		swap(data + 34, data + 36, 2);
-		data[40] = data[41] = 0;	/* no checksum */
-		for (i = 42; i < size; i++)
-			if (data[i] >= 'a' && data[i] <= 'z')
-				data[i] -= 'a' - 'A';
-	} else if (data[23] == 1 && data[34] == 8) {
-		i = data[36] + 8;
-		data[34] = 0;
-		data[36] = (UCHAR)i;
-		if (i > 0xff && !++data[37])
-			data[36]++;
-	} else {
-		return FALSE;
-	}
-	swap(data, data + 6, 6);
-	swap(data + 26, data + 30, 4);
-	return TRUE;
 }
 
 static void transmit(struct adapter *a, NDIS_PACKET *packet)

@@ -1,0 +1,1502 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 03:53:32 +0000
+Subject: [PATCH] winscard: Use smart card readers that have a driver for
+ Windows.
+
+Programs only saw the readers of pcscd.  Now those whose drivers have the
+device interface for readers are there, too, also without pcscd.
+
+Windows has a service that owns the readers.  Here each program opens the
+devices itself, and named objects tell the others about connections,
+transactions and the protocol.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/winscard/Makefile.in |   2 +
+ dlls/winscard/reader.c    | 889 ++++++++++++++++++++++++++++++++++++++
+ dlls/winscard/reader.h    |  39 ++
+ dlls/winscard/winscard.c  | 241 ++++++++---
+ include/winsmcrd.h        |  33 +-
+ 5 files changed, 1136 insertions(+), 68 deletions(-)
+ create mode 100644 dlls/winscard/reader.c
+ create mode 100644 dlls/winscard/reader.h
+
+diff --git a/dlls/winscard/Makefile.in b/dlls/winscard/Makefile.in
+index 39471044..d64abe60 100644
+--- a/dlls/winscard/Makefile.in
++++ b/dlls/winscard/Makefile.in
+@@ -1,9 +1,11 @@
+ MODULE    = winscard.dll
+ IMPORTLIB = winscard
++DELAYIMPORTS = cfgmgr32
+ UNIXLIB   = winscard.so
+ UNIX_LIBS = $(PCSCLITE_LIBS)
+ 
+ SOURCES = \
++	reader.c \
+ 	rsrc.rc \
+ 	unixlib.c \
+ 	winscard.c
+diff --git a/dlls/winscard/reader.c b/dlls/winscard/reader.c
+new file mode 100644
+index 00000000..5579cd36
+--- /dev/null
++++ b/dlls/winscard/reader.c
+@@ -0,0 +1,889 @@
++/*
++ * Smart card readers that have a driver for Windows
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* On Windows a service has the readers, and programs talk to it.  Here each program opens the device itself, and
++ * named objects tell the others about it: they are gone as soon as the program is.  A driver that lets only one
++ * file be opened is shared by the connections of one program, but not by several programs at a time. */
++
++#include <stdarg.h>
++#include <stdio.h>
++#define WINSCARDAPI
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winreg.h"
++#include "winternl.h"
++#include "initguid.h"
++#include "cfgmgr32.h"
++#include "winscard.h"
++
++#include "wine/debug.h"
++#include "wine/list.h"
++#include "unixlib.h"
++#include "reader.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winscard);
++
++DEFINE_GUID( reader_class, 0x50dd5230, 0xba8a, 0x11d1, 0xbf, 0x5d, 0x00, 0x00, 0xf8, 0x05, 0xf5, 0x30 );
++
++struct reader
++{
++    struct list  entry;
++    char        *name;          /* UTF-8 */
++    HANDLE       file;          /* while something uses it */
++    unsigned int users;
++    BOOL         present;       /* the device is there */
++    BOOL         gone;          /* it was removed while something used it, another can have the same path */
++    HANDLE       section;
++    DWORD       *protocol;      /* in it: what was agreed on with the card, the same for all programs */
++    BYTE         atr[MAX_ATR_SIZE];
++    DWORD        atr_size;
++    OVERLAPPED   insertion;     /* the request that ends when there is a card */
++    BOOL         waiting;
++    WCHAR        path[1];
++};
++
++struct card
++{
++    struct reader *reader;
++    HANDLE         share, transaction;
++    DWORD          share_mode;
++    BOOL           alone;       /* nobody had the card before */
++};
++
++static struct list readers = LIST_INIT( readers );
++
++static CRITICAL_SECTION readers_cs;
++static CRITICAL_SECTION_DEBUG readers_cs_debug =
++{
++    0, 0, &readers_cs,
++    { &readers_cs_debug.ProcessLocksList, &readers_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": readers_cs") }
++};
++static CRITICAL_SECTION readers_cs = { &readers_cs_debug, -1, 0, 0, 0, 0 };
++
++/***********************************************************************
++ *           requests to the driver
++ */
++
++static LONG map_error( DWORD error )
++{
++    switch (error)
++    {
++    case ERROR_SUCCESS:
++        return SCARD_S_SUCCESS;
++    case ERROR_NO_MEDIA_IN_DRIVE:
++    case ERROR_MEDIA_CHANGED:
++        return SCARD_W_REMOVED_CARD;
++    case ERROR_UNRECOGNIZED_MEDIA:
++        return SCARD_W_UNRESPONSIVE_CARD;
++    case ERROR_INSUFFICIENT_BUFFER:
++    case ERROR_MORE_DATA:
++        return SCARD_E_INSUFFICIENT_BUFFER;
++    case ERROR_ACCESS_DENIED:
++    case ERROR_SHARING_VIOLATION:
++    case ERROR_BUSY:
++        return SCARD_E_SHARING_VIOLATION;
++    case ERROR_NOT_SUPPORTED:
++    case ERROR_INVALID_FUNCTION:
++        return SCARD_E_UNSUPPORTED_FEATURE;
++    case ERROR_FILE_NOT_FOUND:
++    case ERROR_PATH_NOT_FOUND:
++    case ERROR_DEV_NOT_EXIST:
++    case ERROR_NO_SUCH_DEVICE:
++    case ERROR_DEVICE_NOT_CONNECTED:
++    case ERROR_DEVICE_REMOVED:
++        return SCARD_E_READER_UNAVAILABLE;
++    case ERROR_NOT_ENOUGH_MEMORY:
++        return SCARD_E_NO_MEMORY;
++    default:
++        return SCARD_F_COMM_ERROR;
++    }
++}
++
++static DWORD send_ioctl( HANDLE file, DWORD code, const void *in, DWORD in_size, void *out, DWORD out_size, DWORD *ret_size )
++{
++    OVERLAPPED ov = { .hEvent = CreateEventW( NULL, TRUE, FALSE, NULL ) };
++    DWORD error = 0;
++
++    *ret_size = 0;
++    if (!ov.hEvent) return GetLastError();
++    if (!DeviceIoControl( file, code, (void *)in, in_size, out, out_size, NULL, &ov )) error = GetLastError();
++    if (!error || error == ERROR_IO_PENDING)
++        error = GetOverlappedResult( file, &ov, ret_size, TRUE ) ? 0 : GetLastError();
++    CloseHandle( ov.hEvent );
++    TRACE( "file %p, code %#lx, sizes %#lx %#lx, returning %lu, size %#lx\n", file, code, in_size, out_size, error, *ret_size );
++    return error;
++}
++
++static HANDLE open_reader( const WCHAR *path )
++{
++    return CreateFileW( path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
++                        FILE_FLAG_OVERLAPPED, NULL );
++}
++
++static DWORD get_attribute( HANDLE file, DWORD id, void *value, DWORD size, DWORD *ret_size )
++{
++    return send_ioctl( file, IOCTL_SMARTCARD_GET_ATTRIBUTE, &id, sizeof(id), value, size, ret_size );
++}
++
++/***********************************************************************
++ *           list of readers
++ */
++
++static struct reader *find_reader( const char *name )
++{
++    struct reader *reader;
++
++    if (!name) return NULL;
++    LIST_FOR_EACH_ENTRY( reader, &readers, struct reader, entry )
++        if (reader->present && !reader->gone && !strcmp( reader->name, name )) return reader;
++    return NULL;
++}
++
++/* Like on Windows: "manufacturer type number". */
++static char *get_reader_name( HANDLE file )
++{
++    char vendor[100], type[100], *name;
++    unsigned int i;
++    DWORD size;
++
++    if (get_attribute( file, SCARD_ATTR_VENDOR_NAME, vendor, sizeof(vendor) - 1, &size )) return NULL;
++    vendor[size] = 0;
++    if (get_attribute( file, SCARD_ATTR_VENDOR_IFD_TYPE, type, sizeof(type) - 1, &size )) return NULL;
++    type[size] = 0;
++    if (!(name = malloc( sizeof(vendor) + sizeof(type) + 12 ))) return NULL;
++    for (i = 0;; i++)
++    {
++        sprintf( name, "%s %s %u", vendor, type, i );
++        if (!find_reader( name )) return name;
++    }
++}
++
++static void add_reader( const WCHAR *path )
++{
++    struct reader *reader;
++    HANDLE file;
++
++    LIST_FOR_EACH_ENTRY( reader, &readers, struct reader, entry )
++    {
++        if (reader->gone || wcsicmp( reader->path, path )) continue;
++        reader->present = TRUE;
++        return;
++    }
++    if ((file = open_reader( path )) == INVALID_HANDLE_VALUE)
++    {
++        WARN( "can't open %s, error %lu\n", debugstr_w( path ), GetLastError() );
++        return;
++    }
++    if ((reader = calloc( 1, offsetof( struct reader, path[wcslen( path ) + 1] ) )))
++    {
++        wcscpy( reader->path, path );
++        if ((reader->name = get_reader_name( file )))
++        {
++            TRACE( "%s is %s\n", debugstr_w( path ), debugstr_a( reader->name ));
++            reader->present = TRUE;
++            list_add_tail( &readers, &reader->entry );
++        }
++        else free( reader );
++    }
++    CloseHandle( file );
++}
++
++static void free_unused_reader( struct reader *reader )
++{
++    if (reader->present) return;
++    reader->gone = TRUE;
++    if (reader->users) return;
++    list_remove( &reader->entry );
++    free( reader->name );
++    free( reader );
++}
++
++static void update_readers(void)
++{
++    struct reader *reader, *next;
++    WCHAR *paths = NULL, *path;
++    ULONG size;
++
++    LIST_FOR_EACH_ENTRY( reader, &readers, struct reader, entry ) reader->present = FALSE;
++
++    if (!CM_Get_Device_Interface_List_SizeW( &size, (GUID *)&reader_class, NULL, CM_GET_DEVICE_INTERFACE_LIST_PRESENT ) &&
++        size > 1 && (paths = calloc( size, sizeof(WCHAR) )) &&
++        !CM_Get_Device_Interface_ListW( (GUID *)&reader_class, NULL, paths, size, CM_GET_DEVICE_INTERFACE_LIST_PRESENT ))
++        for (path = paths; *path; path += wcslen( path ) + 1) add_reader( path );
++    free( paths );
++
++    LIST_FOR_EACH_ENTRY_SAFE( reader, next, &readers, struct reader, entry ) free_unused_reader( reader );
++}
++
++static WCHAR *get_object_name( const struct reader *reader, const WCHAR *type )
++{
++    WCHAR *name, *p;
++
++    if (!(name = malloc( (wcslen( reader->path ) + 50) * sizeof(WCHAR) ))) return NULL;
++    p = name + swprintf( name, 50, L"Global\\__wine_winscard_%s_", type );
++    wcscpy( p, reader->path );
++    for (; *p; p++) *p = *p == '\\' ? '/' : towlower( *p );
++    return name;
++}
++
++static BOOL map_protocol( struct reader *reader )
++{
++    WCHAR *name = get_object_name( reader, L"protocol" );
++
++    if (!name) return FALSE;
++    reader->section = CreateFileMappingW( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(DWORD), name );
++    if (reader->section) reader->protocol = MapViewOfFile( reader->section, FILE_MAP_WRITE, 0, 0, sizeof(DWORD) );
++    free( name );
++    return reader->protocol != NULL;
++}
++
++static void close_reader( struct reader *reader )
++{
++    DWORD size;
++
++    if (reader->waiting)
++    {
++        CancelIoEx( reader->file, &reader->insertion );
++        GetOverlappedResult( reader->file, &reader->insertion, &size, TRUE );
++    }
++    if (reader->insertion.hEvent) CloseHandle( reader->insertion.hEvent );
++    if (reader->protocol) UnmapViewOfFile( reader->protocol );
++    if (reader->section) CloseHandle( reader->section );
++    CloseHandle( reader->file );
++    memset( &reader->insertion, 0, sizeof(reader->insertion) );
++    reader->waiting = FALSE;
++    reader->protocol = NULL;
++    reader->section = NULL;
++    reader->file = NULL;
++    reader->atr_size = 0;
++}
++
++/* open the device */
++static LONG use_reader( const char *name, struct reader **ret )
++{
++    struct reader *reader;
++    HANDLE file;
++
++    if (!(reader = find_reader( name ))) return SCARD_E_UNKNOWN_READER;
++    if (!reader->file)
++    {
++        if ((file = open_reader( reader->path )) == INVALID_HANDLE_VALUE) return map_error( GetLastError() );
++        reader->file = file;
++        reader->insertion.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL );
++        if (!reader->insertion.hEvent || !map_protocol( reader ))
++        {
++            close_reader( reader );
++            return SCARD_E_NO_MEMORY;
++        }
++    }
++    reader->users++;
++    *ret = reader;
++    return SCARD_S_SUCCESS;
++}
++
++static void leave_reader( struct reader *reader )
++{
++    if (--reader->users) return;
++    close_reader( reader );
++    free_unused_reader( reader );
++}
++
++struct reader *hold_reader( const char *name )
++{
++    struct reader *reader = NULL;
++
++    EnterCriticalSection( &readers_cs );
++    update_readers();
++    if (use_reader( name, &reader )) reader = NULL;
++    LeaveCriticalSection( &readers_cs );
++    return reader;
++}
++
++void release_reader( struct reader *reader )
++{
++    if (!reader) return;
++    EnterCriticalSection( &readers_cs );
++    leave_reader( reader );
++    LeaveCriticalSection( &readers_cs );
++}
++
++BOOL have_readers(void)
++{
++    BOOL ret;
++
++    EnterCriticalSection( &readers_cs );
++    update_readers();
++    ret = !list_empty( &readers );
++    LeaveCriticalSection( &readers_cs );
++    return ret;
++}
++
++/* Add those that have a driver to an allocated list, which can be NULL. */
++LONG list_reader_names( char **names )
++{
++    struct reader *reader;
++    size_t len = 0, count;
++    char *new;
++
++    if (*names) while ((*names)[len]) len += strlen( *names + len ) + 1;
++    EnterCriticalSection( &readers_cs );
++    update_readers();
++    LIST_FOR_EACH_ENTRY( reader, &readers, struct reader, entry )
++    {
++        if (!reader->present) continue;
++        count = strlen( reader->name ) + 1;
++        if (!(new = realloc( *names, len + count + 1 ))) break;
++        *names = new;
++        memcpy( new + len, reader->name, count );
++        len += count;
++        new[len] = 0;
++    }
++    LeaveCriticalSection( &readers_cs );
++    return len ? SCARD_S_SUCCESS : SCARD_E_NO_READERS_AVAILABLE;
++}
++
++/***********************************************************************
++ *           sharing
++ */
++
++static HANDLE create_marker( const struct reader *reader, const WCHAR *type, BOOL *exists )
++{
++    WCHAR *name = get_object_name( reader, type );
++    HANDLE ret;
++
++    *exists = FALSE;
++    if (!name) return NULL;
++    ret = CreateEventW( NULL, TRUE, FALSE, name );
++    *exists = ret && GetLastError() == ERROR_ALREADY_EXISTS;
++    free( name );
++    return ret;
++}
++
++static BOOL has_marker( const struct reader *reader, const WCHAR *type )
++{
++    BOOL exists;
++    CloseHandle( create_marker( reader, type, &exists ));
++    return exists;
++}
++
++static LONG share_reader( struct card *card, DWORD mode )
++{
++    BOOL exists;
++
++    card->alone = TRUE;
++    if (mode == SCARD_SHARE_SHARED)
++    {
++        card->share = create_marker( card->reader, L"shared", &exists );
++        card->alone = !exists;
++        exists = has_marker( card->reader, L"exclusive" );
++    }
++    else
++    {
++        card->share = create_marker( card->reader, L"exclusive", &exists );
++        if (!exists) exists = has_marker( card->reader, L"shared" );
++    }
++    if (!card->share) return SCARD_E_NO_MEMORY;
++    if (exists)
++    {
++        CloseHandle( card->share );
++        card->share = NULL;
++        return SCARD_E_SHARING_VIOLATION;
++    }
++    card->share_mode = mode;
++    return SCARD_S_SUCCESS;
++}
++
++/* wait until no other connection has a transaction, and start one */
++static HANDLE lock_reader( struct card *card )
++{
++    HANDLE marker;
++    BOOL exists;
++
++    for (;;)
++    {
++        if (!(marker = create_marker( card->reader, L"transaction", &exists )) || !exists) return marker;
++        CloseHandle( marker );
++        Sleep( 5 );
++    }
++}
++
++static LONG card_ioctl( struct card *card, DWORD code, const void *in, DWORD in_size, void *out, DWORD out_size, DWORD *ret_size )
++{
++    HANDLE marker = card->transaction ? NULL : lock_reader( card );
++    DWORD error = send_ioctl( card->reader->file, code, in, in_size, out, out_size, ret_size );
++
++    if (marker) CloseHandle( marker );
++    return error;
++}
++
++/***********************************************************************
++ *           cards
++ */
++
++static DWORD power_card( struct reader *reader, DWORD action )
++{
++    BYTE atr[MAX_ATR_SIZE];
++    DWORD size, error;
++
++    if ((error = send_ioctl( reader->file, IOCTL_SMARTCARD_POWER, &action, sizeof(action), atr, sizeof(atr), &size )))
++        return error;
++    *reader->protocol = 0;
++    if (action == SCARD_POWER_DOWN) return 0;
++    memcpy( reader->atr, atr, size );
++    reader->atr_size = size;
++    return 0;
++}
++
++/* Windows always has a request that ends when there is a card, and there are drivers that don't look for one
++ * without it.  Here it stays until the device isn't used any more. */
++static BOOL is_card_inserted( struct reader *reader )
++{
++    DWORD size, error = 0;
++
++    if (!reader->waiting)
++    {
++        if (!DeviceIoControl( reader->file, IOCTL_SMARTCARD_IS_PRESENT, NULL, 0, NULL, 0, NULL, &reader->insertion ))
++            error = GetLastError();
++        if (error && error != ERROR_IO_PENDING) return FALSE;
++        reader->waiting = TRUE;
++        WaitForSingleObject( reader->insertion.hEvent, 250 );
++    }
++    if (WaitForSingleObject( reader->insertion.hEvent, 0 )) return FALSE;
++    reader->waiting = FALSE;
++    return GetOverlappedResult( reader->file, &reader->insertion, &size, FALSE );
++}
++
++static DWORD get_card_state( struct reader *reader, DWORD *state )
++{
++    DWORD size, error, i;
++
++    for (i = 0; i < 2; i++)
++    {
++        *state = SCARD_UNKNOWN;
++        if ((error = send_ioctl( reader->file, IOCTL_SMARTCARD_GET_STATE, NULL, 0, state, sizeof(*state), &size )))
++            return error;
++        if (size != sizeof(*state)) return ERROR_GEN_FAILURE;
++        if (*state > SCARD_ABSENT) break;
++        if (i) *state = SCARD_SWALLOWED;
++        else if (!is_card_inserted( reader )) break;
++    }
++    return 0;
++}
++
++/* The state of the card with its ATR.  It only has one when it got power. */
++static DWORD update_card( struct reader *reader, DWORD *state )
++{
++    BYTE atr[MAX_ATR_SIZE];
++    DWORD size, error;
++
++    if ((error = get_card_state( reader, state ))) return error;
++    if (*state <= SCARD_ABSENT || (*state < SCARD_NEGOTIABLE && *reader->protocol))
++    {
++        /* it was taken out, and perhaps there already is another one */
++        *reader->protocol = 0;
++        reader->atr_size = 0;
++    }
++    if (*state > SCARD_ABSENT && !reader->atr_size)
++    {
++        if (!get_attribute( reader->file, SCARD_ATTR_ATR_STRING, atr, sizeof(atr), &size ) && size)
++        {
++            memcpy( reader->atr, atr, size );
++            reader->atr_size = size;
++        }
++        else if (!has_marker( reader, L"shared" ) && !has_marker( reader, L"exclusive" ))
++        {
++            power_card( reader, SCARD_COLD_RESET );
++            error = get_card_state( reader, state );
++        }
++    }
++    return error;
++}
++
++/* the protocols that the ATR offers, or only the first one */
++static DWORD get_atr_protocols( const struct reader *reader, BOOL first )
++{
++    DWORD i = 1, mask = 0;  /* T0 */
++    BYTE present;
++
++    if (reader->atr_size < 2) return SCARD_PROTOCOL_T0;
++    present = reader->atr[1] >> 4;
++    while (present & 8)
++    {
++        /* TD comes after TA, TB and TC, as far as they are there */
++        i += (present & 1) + (present >> 1 & 1) + (present >> 2 & 1) + 1;
++        if (i >= reader->atr_size) break;
++        if ((reader->atr[i] & 15) < 2) mask |= SCARD_PROTOCOL_T0 << (reader->atr[i] & 15);
++        if (first && mask) break;
++        present = reader->atr[i] >> 4;
++    }
++    return mask ? mask : SCARD_PROTOCOL_T0;
++}
++
++static LONG negotiate_protocol( struct card *card, DWORD wanted )
++{
++    struct reader *reader = card->reader;
++    DWORD offered, protocol = 0, size, error;
++
++    if (wanted & SCARD_PROTOCOL_RAW) offered = SCARD_PROTOCOL_RAW;
++    else if (!(offered = get_atr_protocols( reader, FALSE ) & wanted)) return SCARD_E_PROTO_MISMATCH;
++
++    if ((error = send_ioctl( reader->file, IOCTL_SMARTCARD_SET_PROTOCOL, &offered, sizeof(offered), &protocol,
++                             sizeof(protocol), &size )))
++        return error == ERROR_NOT_SUPPORTED ? SCARD_E_PROTO_MISMATCH : map_error( error );
++    /* not all of them say what they have chosen */
++    if ((size != sizeof(protocol) || !protocol) &&
++        (get_attribute( reader->file, SCARD_ATTR_CURRENT_PROTOCOL_TYPE, &protocol, sizeof(protocol), &size ) ||
++         size != sizeof(protocol) || !(protocol & offered)))
++    {
++        protocol = get_atr_protocols( reader, TRUE );
++        if (!(protocol & offered)) protocol = offered;
++    }
++    *reader->protocol = protocol;
++    return SCARD_S_SUCCESS;
++}
++
++static LONG start_card( struct card *card, DWORD protocols, DWORD action )
++{
++    struct reader *reader = card->reader;
++    DWORD state, error, size, protocol;
++
++    if ((error = update_card( reader, &state ))) return map_error( error );
++    if (state <= SCARD_ABSENT) return card->share_mode == SCARD_SHARE_DIRECT ? SCARD_S_SUCCESS : SCARD_E_NO_SMARTCARD;
++    if (card->share_mode == SCARD_SHARE_DIRECT && !protocols) return SCARD_S_SUCCESS;
++
++    if (!action)
++    {
++        /* a program may have left it like that */
++        if (!*reader->protocol && state == SCARD_SPECIFIC &&
++            !get_attribute( reader->file, SCARD_ATTR_CURRENT_PROTOCOL_TYPE, &protocol, sizeof(protocol), &size ) &&
++            size == sizeof(protocol))
++            *reader->protocol = protocol;
++        if (*reader->protocol & protocols) return SCARD_S_SUCCESS;
++        if (!card->alone) return SCARD_E_PROTO_MISMATCH;
++        action = SCARD_COLD_RESET;
++    }
++    if ((error = power_card( reader, action ))) return map_error( error );
++    return negotiate_protocol( card, protocols );
++}
++
++/* with readers_cs */
++static void release_card( struct card *card )
++{
++    if (card->transaction) CloseHandle( card->transaction );
++    if (card->share) CloseHandle( card->share );
++    leave_reader( card->reader );
++    free( card );
++}
++
++LONG card_connect( const struct scard_connect_params *params, struct card **ret )
++{
++    struct card *card;
++    HANDLE marker;
++    LONG status;
++
++    if (params->share_mode < SCARD_SHARE_EXCLUSIVE || params->share_mode > SCARD_SHARE_DIRECT) return SCARD_E_INVALID_VALUE;
++    if (!params->preferred_protocols && params->share_mode != SCARD_SHARE_DIRECT) return SCARD_E_INVALID_VALUE;
++    if (!(card = calloc( 1, sizeof(*card) ))) return SCARD_E_NO_MEMORY;
++    EnterCriticalSection( &readers_cs );
++    update_readers();
++    status = use_reader( params->reader, &card->reader );
++    LeaveCriticalSection( &readers_cs );
++    if (status)
++    {
++        free( card );
++        return status;
++    }
++    if (!(status = share_reader( card, params->share_mode )))
++    {
++        marker = lock_reader( card );
++        EnterCriticalSection( &readers_cs );
++        if (!(status = start_card( card, params->preferred_protocols, 0 ))) *params->protocol = *card->reader->protocol;
++        LeaveCriticalSection( &readers_cs );
++        if (marker) CloseHandle( marker );
++    }
++    if (!status) *ret = card;
++    else
++    {
++        EnterCriticalSection( &readers_cs );
++        release_card( card );
++        LeaveCriticalSection( &readers_cs );
++    }
++    return status;
++}
++
++static LONG dispose_card( struct card *card, DWORD disposition )
++{
++    DWORD size, error, protocol = *card->reader->protocol;
++
++    switch (disposition)
++    {
++    case SCARD_LEAVE_CARD:
++        return SCARD_S_SUCCESS;
++    case SCARD_RESET_CARD:
++        error = power_card( card->reader, SCARD_WARM_RESET );
++        if (!error && protocol) return negotiate_protocol( card, protocol );  /* the others go on */
++        break;
++    case SCARD_UNPOWER_CARD:
++        error = power_card( card->reader, SCARD_POWER_DOWN );
++        break;
++    case SCARD_EJECT_CARD:
++        error = send_ioctl( card->reader->file, IOCTL_SMARTCARD_EJECT, NULL, 0, NULL, 0, &size );
++        break;
++    default:
++        return SCARD_E_INVALID_VALUE;
++    }
++    return map_error( error );
++}
++
++LONG card_disconnect( struct card *card, DWORD disposition )
++{
++    HANDLE marker = NULL;
++
++    if (disposition > SCARD_EJECT_CARD) disposition = SCARD_LEAVE_CARD;
++    if (disposition != SCARD_LEAVE_CARD && !card->transaction) marker = lock_reader( card );
++    EnterCriticalSection( &readers_cs );
++    dispose_card( card, disposition );  /* there may be no card any more */
++    if (marker) CloseHandle( marker );
++    release_card( card );
++    LeaveCriticalSection( &readers_cs );
++    return SCARD_S_SUCCESS;
++}
++
++LONG card_reconnect( struct card *card, const struct scard_reconnect_params *params )
++{
++    static const DWORD actions[] = { 0, SCARD_WARM_RESET, SCARD_COLD_RESET };
++    HANDLE marker, share = card->share;
++    DWORD mode = card->share_mode;
++    LONG status = SCARD_S_SUCCESS;
++
++    if (params->initialization >= ARRAY_SIZE(actions)) return SCARD_E_INVALID_VALUE;
++    if (params->share_mode < SCARD_SHARE_EXCLUSIVE || params->share_mode > SCARD_SHARE_DIRECT) return SCARD_E_INVALID_VALUE;
++    if (!params->preferred_protocols && params->share_mode != SCARD_SHARE_DIRECT) return SCARD_E_INVALID_VALUE;
++
++    marker = card->transaction ? NULL : lock_reader( card );
++    EnterCriticalSection( &readers_cs );
++    if (params->share_mode != mode)
++    {
++        CloseHandle( share );
++        if ((status = share_reader( card, params->share_mode ))) share_reader( card, mode );
++    }
++    if (!status) status = start_card( card, params->preferred_protocols, actions[params->initialization] );
++    if (!status) *params->protocol = *card->reader->protocol;
++    LeaveCriticalSection( &readers_cs );
++    if (marker) CloseHandle( marker );
++    return status;
++}
++
++LONG card_begin_transaction( struct card *card )
++{
++    HANDLE marker;
++
++    if (card->transaction) return SCARD_S_SUCCESS;
++    if (!(marker = lock_reader( card ))) return SCARD_E_NO_MEMORY;
++    card->transaction = marker;
++    return SCARD_S_SUCCESS;
++}
++
++LONG card_end_transaction( struct card *card, DWORD disposition )
++{
++    HANDLE marker = card->transaction;
++    LONG status;
++
++    if (!marker) return SCARD_E_NOT_TRANSACTED;
++    EnterCriticalSection( &readers_cs );
++    status = dispose_card( card, disposition );
++    LeaveCriticalSection( &readers_cs );
++    card->transaction = NULL;
++    CloseHandle( marker );
++    return status;
++}
++
++LONG card_status( struct card *card, struct scard_status_params *params )
++{
++    struct reader *reader = card->reader;
++    DWORD state, error, len = strlen( reader->name ) + 2;
++    LONG status = SCARD_S_SUCCESS;
++
++    EnterCriticalSection( &readers_cs );
++    if ((error = update_card( reader, &state ))) status = map_error( error );
++    else if (state <= SCARD_ABSENT && card->share_mode != SCARD_SHARE_DIRECT) status = SCARD_W_REMOVED_CARD;
++    else if ((params->names && *params->names_len < len) ||
++             (params->atr && params->atr_len && *params->atr_len < reader->atr_size)) status = SCARD_E_INSUFFICIENT_BUFFER;
++    else
++    {
++        if (params->names)
++        {
++            strcpy( params->names, reader->name );
++            params->names[len - 1] = 0;
++        }
++        if (params->atr && params->atr_len) memcpy( params->atr, reader->atr, reader->atr_size );
++    }
++    *params->names_len = len;
++    *params->state = state;
++    *params->protocol = *reader->protocol;
++    if (params->atr_len) *params->atr_len = reader->atr_size;
++    LeaveCriticalSection( &readers_cs );
++    return status;
++}
++
++LONG card_transmit( struct card *card, const struct scard_transmit_params *params )
++{
++    DWORD in_size = sizeof(SCARD_IO_REQUEST) + params->send_buflen, size, error;
++    DWORD out_size = sizeof(SCARD_IO_REQUEST) + *params->recv_buflen;
++    SCARD_IO_REQUEST *in, *out;
++
++    if (*params->recv_buflen == SCARD_AUTOALLOCATE)
++    {
++        FIXME( "SCARD_AUTOALLOCATE isn't supported\n" );
++        return SCARD_E_UNSUPPORTED_FEATURE;
++    }
++    /* the longest answer has 65536 bytes and a status */
++    out_size = min( out_size, sizeof(SCARD_IO_REQUEST) + 65538 );
++    in = malloc( in_size );
++    out = malloc( out_size );
++    if (!in || !out) error = ERROR_NOT_ENOUGH_MEMORY;
++    else
++    {
++        in->dwProtocol  = params->send->protocol;
++        in->cbPciLength = sizeof(*in);
++        memcpy( in + 1, params->send_buf, params->send_buflen );
++        error = card_ioctl( card, IOCTL_SMARTCARD_TRANSMIT, in, in_size, out, out_size, &size );
++        if (!error && size < sizeof(*out)) error = ERROR_IO_DEVICE;
++        if (!error && size - sizeof(*out) > *params->recv_buflen) error = ERROR_INSUFFICIENT_BUFFER;
++    }
++    if (!error)
++    {
++        params->recv->protocol = out->dwProtocol;
++        params->recv->pci_len  = sizeof(*out);
++        *params->recv_buflen = size - sizeof(*out);
++        memcpy( params->recv_buf, out + 1, size - sizeof(*out) );
++    }
++    free( in );
++    free( out );
++    return map_error( error );
++}
++
++LONG card_control( struct card *card, const struct scard_control_params *params )
++{
++    DWORD size, error;
++
++    error = card_ioctl( card, params->code, params->in_buf, params->in_buflen, params->out_buf, params->out_buflen, &size );
++    *params->ret_len = size;
++    return error;   /* as it is, only the driver knows what it means */
++}
++
++LONG card_get_attrib( struct card *card, const struct scard_get_attrib_params *params )
++{
++    const char *name = card->reader->name;
++    DWORD size, error;
++    WCHAR *nameW;
++
++    if (params->attr && *params->attr_len == SCARD_AUTOALLOCATE)
++    {
++        FIXME( "SCARD_AUTOALLOCATE isn't supported\n" );
++        return SCARD_E_UNSUPPORTED_FEATURE;
++    }
++
++    switch (params->id)
++    {
++    case SCARD_ATTR_DEVICE_FRIENDLY_NAME_A:
++    case SCARD_ATTR_DEVICE_SYSTEM_NAME_A:
++        size = strlen( name ) + 1;
++        if (params->attr && *params->attr_len < size) return SCARD_E_INSUFFICIENT_BUFFER;
++        if (params->attr) memcpy( params->attr, name, size );
++        break;
++    case SCARD_ATTR_DEVICE_FRIENDLY_NAME_W:
++    case SCARD_ATTR_DEVICE_SYSTEM_NAME_W:
++        size = MultiByteToWideChar( CP_UTF8, 0, name, -1, NULL, 0 ) * sizeof(WCHAR);
++        if (params->attr && *params->attr_len < size) return SCARD_E_INSUFFICIENT_BUFFER;
++        if (!params->attr) break;
++        if (!(nameW = malloc( size ))) return SCARD_E_NO_MEMORY;
++        MultiByteToWideChar( CP_UTF8, 0, name, -1, nameW, size / sizeof(WCHAR) );
++        memcpy( params->attr, nameW, size );
++        free( nameW );
++        break;
++    default:
++    {
++        BYTE buffer[1024];
++
++        if ((error = get_attribute( card->reader->file, params->id, buffer, sizeof(buffer), &size ))) return map_error( error );
++        if (params->attr && *params->attr_len < size) return SCARD_E_INSUFFICIENT_BUFFER;
++        if (params->attr) memcpy( params->attr, buffer, size );
++        break;
++    }
++    }
++    *params->attr_len = size;
++    return SCARD_S_SUCCESS;
++}
++
++LONG card_set_attrib( struct card *card, const struct scard_set_attrib_params *params )
++{
++    DWORD *in, size, error;
++
++    if (!(in = malloc( sizeof(*in) + params->attr_len ))) return SCARD_E_NO_MEMORY;
++    *in = params->id;
++    memcpy( in + 1, params->attr, params->attr_len );
++    error = card_ioctl( card, IOCTL_SMARTCARD_SET_ATTRIBUTE, in, sizeof(*in) + params->attr_len, NULL, 0, &size );
++    free( in );
++    return map_error( error );
++}
++
++/* What SCardGetStatusChange() tells about a reader.  SCARD_E_UNKNOWN_READER if it isn't one with a driver. */
++LONG get_reader_state( struct reader_state *state )
++{
++    static const DWORD mask = SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE | SCARD_STATE_EMPTY | SCARD_STATE_PRESENT |
++                              SCARD_STATE_EXCLUSIVE | SCARD_STATE_INUSE | SCARD_STATE_MUTE;
++    struct reader *reader = NULL;
++    DWORD card_state, event = 0;
++    LONG status;
++
++    EnterCriticalSection( &readers_cs );
++    update_readers();
++    if ((status = use_reader( (const char *)(ULONG_PTR)state->reader, &reader )) == SCARD_E_UNKNOWN_READER)
++    {
++        LeaveCriticalSection( &readers_cs );
++        return status;
++    }
++    state->atr_size = 0;
++    if (status || update_card( reader, &card_state ))
++        event = SCARD_STATE_UNAVAILABLE;
++    else if (card_state <= SCARD_ABSENT)
++        event = SCARD_STATE_EMPTY;
++    else
++    {
++        event = SCARD_STATE_PRESENT;
++        if (!reader->atr_size) event |= SCARD_STATE_MUTE;
++        memcpy( state->atr, reader->atr, reader->atr_size );
++        state->atr_size = reader->atr_size;
++    }
++    if (reader)
++    {
++        if (has_marker( reader, L"exclusive" )) event |= SCARD_STATE_EXCLUSIVE | SCARD_STATE_INUSE;
++        else if (has_marker( reader, L"shared" )) event |= SCARD_STATE_INUSE;
++        leave_reader( reader );
++    }
++    LeaveCriticalSection( &readers_cs );
++
++    if ((state->current_state ^ event) & mask) event |= SCARD_STATE_CHANGED;
++    state->event_state = event;
++    return SCARD_S_SUCCESS;
++}
+diff --git a/dlls/winscard/reader.h b/dlls/winscard/reader.h
+new file mode 100644
+index 00000000..3f19dc0f
+--- /dev/null
++++ b/dlls/winscard/reader.h
+@@ -0,0 +1,39 @@
++/*
++ * Smart card readers that have a driver for Windows
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++struct reader;
++struct card;
++
++extern BOOL have_readers(void);
++extern LONG list_reader_names( char **names );
++extern LONG get_reader_state( struct reader_state *state );
++extern struct reader *hold_reader( const char *name );
++extern void release_reader( struct reader *reader );
++
++extern LONG card_connect( const struct scard_connect_params *params, struct card **ret );
++extern LONG card_reconnect( struct card *card, const struct scard_reconnect_params *params );
++extern LONG card_disconnect( struct card *card, DWORD disposition );
++extern LONG card_begin_transaction( struct card *card );
++extern LONG card_end_transaction( struct card *card, DWORD disposition );
++extern LONG card_status( struct card *card, struct scard_status_params *params );
++extern LONG card_transmit( struct card *card, const struct scard_transmit_params *params );
++extern LONG card_control( struct card *card, const struct scard_control_params *params );
++extern LONG card_get_attrib( struct card *card, const struct scard_get_attrib_params *params );
++extern LONG card_set_attrib( struct card *card, const struct scard_set_attrib_params *params );
+diff --git a/dlls/winscard/winscard.c b/dlls/winscard/winscard.c
+index 4497ee7c..4dfc2ee7 100644
+--- a/dlls/winscard/winscard.c
++++ b/dlls/winscard/winscard.c
+@@ -27,10 +27,16 @@
+ #include "wine/debug.h"
+ #include "wine/unixlib.h"
+ #include "unixlib.h"
++#include "reader.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winscard);
+ 
+-#define UNIX_CALL( func, params ) WINE_UNIX_CALL( unix_ ## func, params )
++static BOOL have_pcsclite;
++
++#define UNIX_CALL( func, params ) (have_pcsclite ? WINE_UNIX_CALL( unix_ ## func, params ) : SCARD_E_NO_SERVICE)
++/* for a connection, which either belongs to pcscd or to a driver */
++#define CARD_CALL( func, handle, ... ) ((handle)->card ? card_ ## func( (handle)->card, __VA_ARGS__ ) \
++                                                       : UNIX_CALL( scard_ ## func, &params ))
+ 
+ static HANDLE g_startedEvent;
+ 
+@@ -147,6 +153,11 @@ struct handle
+     DWORD  magic;
+     UINT64 unix_handle;
+     DWORD  protocol;
++    /* of a context */
++    BOOL   has_pcscd;
++    HANDLE cancel;
++    /* of a connection to a reader with a driver */
++    struct card *card;
+ };
+ 
+ LONG WINAPI SCardEstablishContext( DWORD scope, const void *reserved1, const void *reserved2, SCARDCONTEXT *context )
+@@ -158,12 +169,23 @@ LONG WINAPI SCardEstablishContext( DWORD scope, const void *reserved1, const voi
+     TRACE( "%#lx, %p, %p, %p\n", scope, reserved1, reserved2, context );
+ 
+     if (!context) return SCARD_E_INVALID_PARAMETER;
+-    if (!(handle = malloc( sizeof(*handle) ))) return SCARD_E_NO_MEMORY;
++    if (!(handle = calloc( 1, sizeof(*handle) ))) return SCARD_E_NO_MEMORY;
+     handle->magic = CONTEXT_MAGIC;
+ 
+     params.scope = scope;
+     params.handle = &handle->unix_handle;
+-    if (!(ret = UNIX_CALL( scard_establish_context, &params ))) *context = (SCARDCONTEXT)handle;
++    ret = UNIX_CALL( scard_establish_context, &params );
++    handle->has_pcscd = !ret;
++    /* readers with a driver don't need pcscd */
++    if (ret && have_readers()) ret = SCARD_S_SUCCESS;
++    if (!ret && !(handle->cancel = CreateEventW( NULL, TRUE, FALSE, NULL )))
++    {
++        struct scard_release_context_params release = { handle->unix_handle };
++
++        if (handle->has_pcscd) UNIX_CALL( scard_release_context, &release );
++        ret = SCARD_E_NO_MEMORY;
++    }
++    if (!ret) *context = (SCARDCONTEXT)handle;
+     else free( handle );
+ 
+     TRACE( "returning %#lx\n", ret );
+@@ -181,7 +203,7 @@ LONG WINAPI SCardIsValidContext( SCARDCONTEXT context )
+     if (!handle || handle->magic != CONTEXT_MAGIC) return ERROR_INVALID_HANDLE;
+ 
+     params.handle = handle->unix_handle;
+-    ret = UNIX_CALL( scard_is_valid_context, &params );
++    ret = handle->has_pcscd ? UNIX_CALL( scard_is_valid_context, &params ) : SCARD_S_SUCCESS;
+     TRACE( "returning %#lx\n", ret );
+     return ret;
+ }
+@@ -205,7 +227,8 @@ LONG WINAPI SCardReleaseContext( SCARDCONTEXT context )
+     if (!handle || handle->magic != CONTEXT_MAGIC) return ERROR_INVALID_HANDLE;
+ 
+     params.handle = handle->unix_handle;
+-    ret = UNIX_CALL( scard_release_context, &params );
++    ret = handle->has_pcscd ? UNIX_CALL( scard_release_context, &params ) : SCARD_S_SUCCESS;
++    CloseHandle( handle->cancel );
+     /* Ensure compiler doesn't optimize out the assignment with 0. */
+     SecureZeroMemory( &handle->magic, sizeof(handle->magic) );
+     free( handle );
+@@ -301,10 +324,10 @@ LONG WINAPI SCardStatusA( SCARDHANDLE connect, char *names, DWORD *names_len, DW
+         atr_len64 = *atr_len;
+         params.atr_len = &atr_len64;
+     }
+-    if ((ret = UNIX_CALL( scard_status, &params ))) return ret;
++    if ((ret = CARD_CALL( status, handle, &params ))) return ret;
+ 
+     if (!(params.names = malloc( names_len_utf8 ))) return SCARD_E_NO_MEMORY;
+-    if (!(ret = UNIX_CALL( scard_status, &params )) && !(ret = copy_multiszA( params.names, names, names_len )))
++    if (!(ret = CARD_CALL( status, handle, &params )) && !(ret = copy_multiszA( params.names, names, names_len )))
+     {
+         handle->protocol = protocol64;
+         if (state) *state = state64;
+@@ -404,10 +427,10 @@ LONG WINAPI SCardStatusW( SCARDHANDLE connect, WCHAR *names, DWORD *names_len, D
+         atr_len64 = *atr_len;
+         params.atr_len = &atr_len64;
+     }
+-    if ((ret = UNIX_CALL( scard_status, &params ))) return ret;
++    if ((ret = CARD_CALL( status, handle, &params ))) return ret;
+ 
+     if (!(params.names = malloc( names_len_utf8 ))) return SCARD_E_NO_MEMORY;
+-    if (!(ret = UNIX_CALL( scard_status, &params )) && !(ret = copy_multiszW( params.names, names, names_len )))
++    if (!(ret = CARD_CALL( status, handle, &params )) && !(ret = copy_multiszW( params.names, names, names_len )))
+     {
+         handle->protocol = protocol64;
+         if (state) *state = state64;
+@@ -425,11 +448,31 @@ void WINAPI SCardReleaseStartedEvent(void)
+     FIXME( "stub\n" );
+ }
+ 
++static LONG list_readers( struct handle *handle, const char *groups, char **names )
++{
++    struct scard_list_readers_params params = { handle->unix_handle, groups };
++    UINT64 len = 0;
++    LONG ret;
++
++    *names = NULL;
++    params.readers_len = &len;
++    if (handle->has_pcscd)
++    {
++        if (!(ret = UNIX_CALL( scard_list_readers, &params )))
++        {
++            if (!(params.readers = malloc( len ))) return SCARD_E_NO_MEMORY;
++            if (!(ret = UNIX_CALL( scard_list_readers, &params ))) *names = params.readers;
++            else free( params.readers );
++        }
++        if (ret && ret != SCARD_E_NO_READERS_AVAILABLE) return ret;
++    }
++    return list_reader_names( names );
++}
++
+ LONG WINAPI SCardListReadersA( SCARDCONTEXT context, const char *groups, char *readers, DWORD *readers_len )
+ {
+     struct handle *handle = (struct handle *)context;
+-    struct scard_list_readers_params params;
+-    UINT64 readers_len_utf8;
++    char *groups_utf8 = NULL, *names;
+     LONG ret;
+ 
+     TRACE( "%Ix, %s, %p, %p\n", context, debugstr_a(groups), readers, readers_len );
+@@ -437,26 +480,11 @@ LONG WINAPI SCardListReadersA( SCARDCONTEXT context, const char *groups, char *r
+     if (!handle || handle->magic != CONTEXT_MAGIC) return ERROR_INVALID_HANDLE;
+     if (!readers_len) return SCARD_E_INVALID_PARAMETER;
+ 
+-    params.handle = handle->unix_handle;
+-    if (!groups) params.groups = NULL;
+-    else if (ansi_to_utf8( groups, (char **)&params.groups ) < 0) return SCARD_E_NO_MEMORY;
+-    params.readers = NULL;
+-    params.readers_len = &readers_len_utf8;
+-    if ((ret = UNIX_CALL( scard_list_readers, &params ))) goto done;
+-
+-    if (!(params.readers = malloc( readers_len_utf8 )))
+-    {
+-        free( (void *)params.groups );
+-        return SCARD_E_NO_MEMORY;
+-    }
+-    if (!(ret = UNIX_CALL( scard_list_readers, &params )))
+-    {
+-        ret = copy_multiszA( params.readers, readers, readers_len );
+-    }
++    if (groups && ansi_to_utf8( groups, &groups_utf8 ) < 0) return SCARD_E_NO_MEMORY;
++    if (!(ret = list_readers( handle, groups_utf8, &names ))) ret = copy_multiszA( names, readers, readers_len );
+ 
+-done:
+-    free( (void *)params.groups );
+-    free( params.readers );
++    free( groups_utf8 );
++    free( names );
+     TRACE( "returning %#lx\n", ret );
+     return ret;
+ }
+@@ -464,8 +492,7 @@ done:
+ LONG WINAPI SCardListReadersW( SCARDCONTEXT context, const WCHAR *groups, WCHAR *readers, DWORD *readers_len )
+ {
+     struct handle *handle = (struct handle *)context;
+-    struct scard_list_readers_params params;
+-    UINT64 readers_len_utf8;
++    char *groups_utf8 = NULL, *names;
+     LONG ret;
+ 
+     TRACE( "%Ix, %s, %p, %p\n", context, debugstr_w(groups), readers, readers_len );
+@@ -473,26 +500,11 @@ LONG WINAPI SCardListReadersW( SCARDCONTEXT context, const WCHAR *groups, WCHAR
+     if (!handle || handle->magic != CONTEXT_MAGIC) return ERROR_INVALID_HANDLE;
+     if (!readers_len) return SCARD_E_INVALID_PARAMETER;
+ 
+-    params.handle = handle->unix_handle;
+-    if (!groups) params.groups = NULL;
+-    else if (utf16_to_utf8( groups, (char **)&params.groups ) < 0) return SCARD_E_NO_MEMORY;
+-    params.readers = NULL;
+-    params.readers_len = &readers_len_utf8;
+-    if ((ret = UNIX_CALL( scard_list_readers, &params ))) goto done;
++    if (groups && utf16_to_utf8( groups, &groups_utf8 ) < 0) return SCARD_E_NO_MEMORY;
++    if (!(ret = list_readers( handle, groups_utf8, &names ))) ret = copy_multiszW( names, readers, readers_len );
+ 
+-    if (!(params.readers = malloc( readers_len_utf8 )))
+-    {
+-        free( (void *)params.groups );
+-        return SCARD_E_NO_MEMORY;
+-    }
+-    if (!(ret = UNIX_CALL( scard_list_readers, &params )))
+-    {
+-        ret = copy_multiszW( params.readers, readers, readers_len );
+-    }
+-
+-done:
+-    free( (void *)params.groups );
+-    free( params.readers );
++    free( groups_utf8 );
++    free( names );
+     TRACE( "returning %#lx\n", ret );
+     return ret;
+ }
+@@ -508,7 +520,8 @@ LONG WINAPI SCardCancel( SCARDCONTEXT context )
+     if (!handle || handle->magic != CONTEXT_MAGIC) return ERROR_INVALID_HANDLE;
+ 
+     params.handle = handle->unix_handle;
+-    ret = UNIX_CALL( scard_cancel, &params );
++    SetEvent( handle->cancel );
++    ret = handle->has_pcscd ? UNIX_CALL( scard_cancel, &params ) : SCARD_S_SUCCESS;
+     TRACE( "returning %#lx\n", ret );
+     return ret;
+ }
+@@ -528,6 +541,7 @@ LONG WINAPI SCardListReaderGroupsA( SCARDCONTEXT context, char *groups, DWORD *g
+     params.handle = handle->unix_handle;
+     params.groups = NULL;
+     params.groups_len = &groups_len_utf8;
++    if (!handle->has_pcscd) return copy_multiszA( "SCard$DefaultReaders\0", groups, groups_len );
+     if ((ret = UNIX_CALL( scard_list_reader_groups, &params ))) goto done;
+ 
+     if (!(params.groups = malloc( groups_len_utf8 ))) return SCARD_E_NO_MEMORY;
+@@ -557,6 +571,7 @@ LONG WINAPI SCardListReaderGroupsW( SCARDCONTEXT context, WCHAR *groups, DWORD *
+     params.handle = handle->unix_handle;
+     params.groups = NULL;
+     params.groups_len = &groups_len_utf8;
++    if (!handle->has_pcscd) return copy_multiszW( "SCard$DefaultReaders\0", groups, groups_len );
+     if ((ret = UNIX_CALL( scard_list_reader_groups, &params ))) goto done;
+ 
+     if (!(params.groups = malloc( groups_len_utf8 ))) return SCARD_E_NO_MEMORY;
+@@ -603,6 +618,93 @@ static void free_states( struct reader_state *states, DWORD count )
+     free( states );
+ }
+ 
++static BOOL is_pnp_name( const char *name )
++{
++    return name && !stricmp( name, "\\\\?PnP?\\Notification" );
++}
++
++static DWORD count_readers( struct handle *handle )
++{
++    DWORD count = 0;
++    char *names, *p;
++
++    if (!list_readers( handle, NULL, &names )) for (p = names; *p; p += strlen( p ) + 1) count++;
++    free( names );
++    return count;
++}
++
++/* pcscd doesn't know about readers that have a driver, and the drivers nothing about the others. */
++static LONG update_states( struct handle *handle, struct reader_state *states, DWORD count, BOOL first )
++{
++    struct scard_get_status_change_params params = { handle->unix_handle, 0, NULL, 1 };
++    LONG ret, result = SCARD_E_TIMEOUT;
++    DWORD i, readers;
++
++    for (i = 0; i < count; i++)
++    {
++        const char *name = (const char *)(ULONG_PTR)states[i].reader;
++
++        states[i].event_state = SCARD_STATE_IGNORE;
++        if (states[i].current_state & SCARD_STATE_IGNORE) continue;
++        if (is_pnp_name( name ))
++        {
++            /* the upper half of the state is the number of readers */
++            readers = count_readers( handle );
++            states[i].event_state = readers << 16;
++            if (readers != states[i].current_state >> 16) states[i].event_state |= SCARD_STATE_CHANGED;
++        }
++        else if ((ret = get_reader_state( &states[i] )))
++        {
++            if (ret == SCARD_E_UNKNOWN_READER && handle->has_pcscd)
++            {
++                params.states = &states[i];
++                ret = UNIX_CALL( scard_get_status_change, &params );
++            }
++            /* it was removed */
++            if (ret == SCARD_E_UNKNOWN_READER && !first)
++                states[i].event_state = SCARD_STATE_UNKNOWN | SCARD_STATE_CHANGED | SCARD_STATE_IGNORE;
++            else if (ret == SCARD_E_TIMEOUT)
++                states[i].event_state &= ~SCARD_STATE_CHANGED;
++            else if (ret)
++                return ret;
++        }
++        if (states[i].event_state & SCARD_STATE_CHANGED) result = SCARD_S_SUCCESS;
++    }
++    return result;
++}
++
++static LONG get_status_change( struct handle *handle, struct scard_get_status_change_params *params )
++{
++    ULONGLONG start = GetTickCount64(), elapsed;
++    DWORD i, wait, timeout = params->timeout;
++    struct reader **held;
++    LONG ret;
++
++    ResetEvent( handle->cancel );
++    if (handle->has_pcscd && !have_readers()) return UNIX_CALL( scard_get_status_change, params );
++
++    if (!params->count) return SCARD_S_SUCCESS;  /* like pcscd */
++    if (!(held = calloc( params->count, sizeof(*held) ))) return SCARD_E_NO_MEMORY;
++    for (i = 0; i < params->count; i++)
++        if (!(params->states[i].current_state & SCARD_STATE_IGNORE))
++            held[i] = hold_reader( (const char *)(ULONG_PTR)params->states[i].reader );
++
++    for (ret = update_states( handle, params->states, params->count, TRUE ); ret == SCARD_E_TIMEOUT;
++         ret = update_states( handle, params->states, params->count, FALSE ))
++    {
++        elapsed = GetTickCount64() - start;
++        if (timeout != INFINITE && elapsed >= timeout) break;
++        wait = timeout == INFINITE ? 200 : min( timeout - elapsed, 200 );
++        if (WaitForSingleObject( handle->cancel, wait )) continue;
++        ret = SCARD_E_CANCELLED;
++        break;
++    }
++
++    for (i = 0; i < params->count; i++) release_reader( held[i] );
++    free( held );
++    return ret;
++}
++
+ LONG WINAPI SCardGetStatusChangeA( SCARDCONTEXT context, DWORD timeout, SCARD_READERSTATEA *states, DWORD count )
+ {
+     struct handle *handle = (struct handle *)context;
+@@ -625,7 +727,7 @@ LONG WINAPI SCardGetStatusChangeA( SCARDCONTEXT context, DWORD timeout, SCARD_RE
+     params.timeout = timeout;
+     params.states = states_utf8;
+     params.count = count;
+-    if (!(ret = UNIX_CALL( scard_get_status_change, &params )) && states)
++    if (!(ret = get_status_change( handle, &params )) && states)
+     {
+         map_states_out( states_utf8, states, count );
+     }
+@@ -670,7 +772,7 @@ LONG WINAPI SCardGetStatusChangeW( SCARDCONTEXT context, DWORD timeout, SCARD_RE
+     params.timeout = timeout;
+     params.states = states_utf8;
+     params.count = count;
+-    if (!(ret = UNIX_CALL( scard_get_status_change, &params )) && states)
++    if (!(ret = get_status_change( handle, &params )) && states)
+     {
+         map_states_out( states_utf8, (SCARD_READERSTATEA *)states, count );
+     }
+@@ -695,7 +797,7 @@ LONG WINAPI SCardConnectA( SCARDCONTEXT context, const char *reader, DWORD share
+     if (!context_handle || context_handle->magic != CONTEXT_MAGIC) return ERROR_INVALID_HANDLE;
+     if (!connect) return SCARD_E_INVALID_PARAMETER;
+ 
+-    if (!(connect_handle = malloc( sizeof(*connect_handle) ))) return SCARD_E_NO_MEMORY;
++    if (!(connect_handle = calloc( 1, sizeof(*connect_handle) ))) return SCARD_E_NO_MEMORY;
+     connect_handle->magic = CONNECT_MAGIC;
+ 
+     if (ansi_to_utf8( reader, &reader_utf8 ) < 0)
+@@ -710,7 +812,9 @@ LONG WINAPI SCardConnectA( SCARDCONTEXT context, const char *reader, DWORD share
+     params.preferred_protocols = preferred_protocols;
+     params.connect_handle = &connect_handle->unix_handle;
+     params.protocol = &protocol64;
+-    if ((ret = UNIX_CALL( scard_connect, &params ))) free( connect_handle );
++    ret = card_connect( &params, &connect_handle->card );
++    if (ret == SCARD_E_UNKNOWN_READER && context_handle->has_pcscd) ret = UNIX_CALL( scard_connect, &params );
++    if (ret) free( connect_handle );
+     else
+     {
+         connect_handle->protocol = protocol64;
+@@ -738,7 +842,7 @@ LONG WINAPI SCardConnectW( SCARDCONTEXT context, const WCHAR *reader, DWORD shar
+     if (!context_handle || context_handle->magic != CONTEXT_MAGIC) return ERROR_INVALID_HANDLE;
+     if (!connect) return SCARD_E_INVALID_PARAMETER;
+ 
+-    if (!(connect_handle = malloc( sizeof(*connect_handle) ))) return SCARD_E_NO_MEMORY;
++    if (!(connect_handle = calloc( 1, sizeof(*connect_handle) ))) return SCARD_E_NO_MEMORY;
+     connect_handle->magic = CONNECT_MAGIC;
+ 
+     if (utf16_to_utf8( reader, &reader_utf8 ) < 0)
+@@ -753,7 +857,9 @@ LONG WINAPI SCardConnectW( SCARDCONTEXT context, const WCHAR *reader, DWORD shar
+     params.preferred_protocols = preferred_protocols;
+     params.connect_handle = &connect_handle->unix_handle;
+     params.protocol = &protocol64;
+-    if ((ret = UNIX_CALL( scard_connect, &params ))) free( connect_handle );
++    ret = card_connect( &params, &connect_handle->card );
++    if (ret == SCARD_E_UNKNOWN_READER && context_handle->has_pcscd) ret = UNIX_CALL( scard_connect, &params );
++    if (ret) free( connect_handle );
+     else
+     {
+         connect_handle->protocol = protocol64;
+@@ -783,7 +889,7 @@ LONG WINAPI SCardReconnect( SCARDHANDLE connect, DWORD share_mode, DWORD preferr
+     params.preferred_protocols = preferred_protocols;
+     params.initialization = initialization;
+     params.protocol = &protocol64;
+-    if (!(ret = UNIX_CALL( scard_reconnect, &params )))
++    if (!(ret = CARD_CALL( reconnect, handle, &params )))
+     {
+         handle->protocol = protocol64;
+         if (protocol) *protocol = protocol64;
+@@ -804,7 +910,7 @@ LONG WINAPI SCardDisconnect( SCARDHANDLE connect, DWORD disposition )
+ 
+     params.handle = handle->unix_handle;
+     params.disposition = disposition;
+-    if (!(ret = UNIX_CALL( scard_disconnect, &params )))
++    if (!(ret = CARD_CALL( disconnect, handle, disposition )))
+     {
+         /* Ensure compiler doesn't optimize out the assignment with 0. */
+         SecureZeroMemory( &handle->magic, sizeof(handle->magic) );
+@@ -825,7 +931,7 @@ LONG WINAPI SCardBeginTransaction( SCARDHANDLE connect )
+     if (!handle || handle->magic != CONNECT_MAGIC) return ERROR_INVALID_HANDLE;
+ 
+     params.handle = handle->unix_handle;
+-    ret = UNIX_CALL( scard_begin_transaction, &params );
++    ret = handle->card ? card_begin_transaction( handle->card ) : UNIX_CALL( scard_begin_transaction, &params );
+     TRACE( "returning %#lx\n", ret );
+     return ret;
+ }
+@@ -842,7 +948,7 @@ LONG WINAPI SCardEndTransaction( SCARDHANDLE connect, DWORD disposition )
+ 
+     params.handle = handle->unix_handle;
+     params.disposition = disposition;
+-    ret = UNIX_CALL( scard_end_transaction, &params );
++    ret = CARD_CALL( end_transaction, handle, disposition );
+     TRACE( "returning %#lx\n", ret );
+     return ret;
+ }
+@@ -880,7 +986,7 @@ LONG WINAPI SCardTransmit( SCARDHANDLE connect, const SCARD_IO_REQUEST *send, co
+     params.recv_buf = recv_buf;
+     recv_buflen64 = *recv_buflen;
+     params.recv_buflen = &recv_buflen64;
+-    if (!(ret = UNIX_CALL( scard_transmit, &params )))
++    if (!(ret = CARD_CALL( transmit, handle, &params )))
+     {
+         if (recv)
+         {
+@@ -914,7 +1020,7 @@ LONG WINAPI SCardControl( SCARDHANDLE connect, DWORD code, const void *in_buf, D
+     params.out_buf = out_buf;
+     params.out_buflen = out_buflen;
+     params.ret_len = &ret_len64;
+-    if (!(ret = UNIX_CALL( scard_control, &params ))) *ret_len = ret_len64;
++    if (!(ret = CARD_CALL( control, handle, &params ))) *ret_len = ret_len64;
+     TRACE( "returning %#lx\n", ret );
+     return ret;
+ }
+@@ -936,7 +1042,7 @@ LONG WINAPI SCardGetAttrib( SCARDHANDLE connect, DWORD id, BYTE *attr, DWORD *at
+     params.attr = attr;
+     attr_len64 = *attr_len;
+     params.attr_len = &attr_len64;
+-    if (!(ret = UNIX_CALL( scard_get_attrib, &params ))) *attr_len = attr_len64;
++    if (!(ret = CARD_CALL( get_attrib, handle, &params ))) *attr_len = attr_len64;
+     TRACE( "returning %#lx\n", ret );
+     return ret;
+ }
+@@ -955,7 +1061,7 @@ LONG WINAPI SCardSetAttrib( SCARDHANDLE connect, DWORD id, const BYTE *attr, DWO
+     params.id = id;
+     params.attr = attr;
+     params.attr_len = attr_len;
+-    ret = UNIX_CALL( scard_set_attrib, &params );
++    ret = CARD_CALL( set_attrib, handle, &params );
+     TRACE( "returning %#lx\n", ret );
+     return ret;
+ }
+@@ -974,7 +1080,8 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, void *reserved )
+     {
+     case DLL_PROCESS_ATTACH:
+         DisableThreadLibraryCalls( hinst );
+-        if (__wine_init_unix_call()) ERR( "no pcsclite support, expect problems\n" );
++        have_pcsclite = !__wine_init_unix_call();
++        if (!have_pcsclite) WARN( "no pcsclite support, only readers with a driver work\n" );
+ 
+         /* FIXME: for now, we act as if the pcsc daemon is always started */
+         g_startedEvent = CreateEventW( NULL, TRUE, TRUE, NULL );
+diff --git a/include/winsmcrd.h b/include/winsmcrd.h
+index 15c427c4..39f97d4e 100644
+--- a/include/winsmcrd.h
++++ b/include/winsmcrd.h
+@@ -49,10 +49,41 @@
+ #define SCARD_CLASS_PERF           0x7ffe
+ #define SCARD_CLASS_SYSTEM         0x7fff
+ 
+-#define SCARD_ATTR_VENDOR_NAME SCARD_ATTR_VALUE(SCARD_CLASS_VENDOR_INFO, 0x0100)
++#define SCARD_ATTR_VENDOR_NAME            SCARD_ATTR_VALUE(SCARD_CLASS_VENDOR_INFO, 0x0100)
++#define SCARD_ATTR_VENDOR_IFD_TYPE        SCARD_ATTR_VALUE(SCARD_CLASS_VENDOR_INFO, 0x0101)
++#define SCARD_ATTR_VENDOR_IFD_VERSION     SCARD_ATTR_VALUE(SCARD_CLASS_VENDOR_INFO, 0x0102)
++#define SCARD_ATTR_VENDOR_IFD_SERIAL_NO   SCARD_ATTR_VALUE(SCARD_CLASS_VENDOR_INFO, 0x0103)
++#define SCARD_ATTR_CHANNEL_ID             SCARD_ATTR_VALUE(SCARD_CLASS_COMMUNICATIONS, 0x0110)
++#define SCARD_ATTR_CURRENT_PROTOCOL_TYPE  SCARD_ATTR_VALUE(SCARD_CLASS_IFD_PROTOCOL, 0x0201)
++#define SCARD_ATTR_ICC_PRESENCE           SCARD_ATTR_VALUE(SCARD_CLASS_ICC_STATE, 0x0300)
++#define SCARD_ATTR_ICC_INTERFACE_STATUS   SCARD_ATTR_VALUE(SCARD_CLASS_ICC_STATE, 0x0301)
++#define SCARD_ATTR_ATR_STRING             SCARD_ATTR_VALUE(SCARD_CLASS_ICC_STATE, 0x0303)
++#define SCARD_ATTR_ICC_TYPE_PER_ATR       SCARD_ATTR_VALUE(SCARD_CLASS_ICC_STATE, 0x0304)
++#define SCARD_ATTR_DEVICE_UNIT            SCARD_ATTR_VALUE(SCARD_CLASS_SYSTEM, 0x0001)
++#define SCARD_ATTR_DEVICE_IN_USE          SCARD_ATTR_VALUE(SCARD_CLASS_SYSTEM, 0x0002)
++#define SCARD_ATTR_DEVICE_FRIENDLY_NAME_A SCARD_ATTR_VALUE(SCARD_CLASS_SYSTEM, 0x0003)
++#define SCARD_ATTR_DEVICE_SYSTEM_NAME_A   SCARD_ATTR_VALUE(SCARD_CLASS_SYSTEM, 0x0004)
++#define SCARD_ATTR_DEVICE_FRIENDLY_NAME_W SCARD_ATTR_VALUE(SCARD_CLASS_SYSTEM, 0x0005)
++#define SCARD_ATTR_DEVICE_SYSTEM_NAME_W   SCARD_ATTR_VALUE(SCARD_CLASS_SYSTEM, 0x0006)
+ 
+ #define SCARD_CTL_CODE(code) CTL_CODE(FILE_DEVICE_SMARTCARD, (code), METHOD_BUFFERED, FILE_ANY_ACCESS)
+ 
++#define IOCTL_SMARTCARD_POWER         SCARD_CTL_CODE(1)
++#define IOCTL_SMARTCARD_GET_ATTRIBUTE SCARD_CTL_CODE(2)
++#define IOCTL_SMARTCARD_SET_ATTRIBUTE SCARD_CTL_CODE(3)
++#define IOCTL_SMARTCARD_CONFISCATE    SCARD_CTL_CODE(4)
++#define IOCTL_SMARTCARD_TRANSMIT      SCARD_CTL_CODE(5)
++#define IOCTL_SMARTCARD_EJECT         SCARD_CTL_CODE(6)
++#define IOCTL_SMARTCARD_SWALLOW       SCARD_CTL_CODE(7)
++#define IOCTL_SMARTCARD_IS_PRESENT    SCARD_CTL_CODE(10)
++#define IOCTL_SMARTCARD_IS_ABSENT     SCARD_CTL_CODE(11)
++#define IOCTL_SMARTCARD_SET_PROTOCOL  SCARD_CTL_CODE(12)
++#define IOCTL_SMARTCARD_GET_STATE     SCARD_CTL_CODE(14)
++
++#define SCARD_POWER_DOWN 0
++#define SCARD_COLD_RESET 1
++#define SCARD_WARM_RESET 2
++
+ typedef struct _SCARD_IO_REQUEST
+ {
+     DWORD dwProtocol;
+-- 
+2.43.0
+

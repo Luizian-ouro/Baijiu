@@ -864,6 +864,18 @@ static struct upper *find_upper(NDIS_HANDLE handle, void *context)
 	return u;
 }
 
+/* not documented, but drivers use it to find their adapter in a request for its device */
+NTSYSAPI void *NTAPI NdisWdfGetAdapterContextFromAdapterHandle(void *extension);
+
+static void check_context(struct upper *u, NDIS_HANDLE handle)
+{
+	DEVICE_OBJECT *device = NULL;
+
+	NdisMGetDeviceProperty(handle, NULL, &device, NULL, NULL, NULL);
+	if (!device || NdisWdfGetAdapterContextFromAdapterHandle(device->DeviceExtension) != u)
+		bad("the context by the device", PtrToUlong(device));
+}
+
 static NDIS_STATUS NTAPI mini_initialize5(NDIS_STATUS *open_error, UINT *selected, NDIS_MEDIUM *media, UINT count,
 					  NDIS_HANDLE handle, NDIS_HANDLE config)
 {
@@ -880,6 +892,7 @@ static NDIS_STATUS NTAPI mini_initialize5(NDIS_STATUS *open_error, UINT *selecte
 	NdisMSetAttributesEx(handle, u, 0, NDIS_ATTRIBUTE_INTERMEDIATE_DRIVER | NDIS_ATTRIBUTE_DESERIALIZE |
 			     NDIS_ATTRIBUTE_IGNORE_PACKET_TIMEOUT | NDIS_ATTRIBUTE_IGNORE_REQUEST_TIMEOUT |
 			     NDIS_ATTRIBUTE_NO_HALT_ON_SUSPEND, 0);
+	check_context(u, handle);
 	u->handle = handle;
 	u->info.started++;
 	return NDIS_STATUS_SUCCESS;
@@ -906,6 +919,7 @@ static NDIS_STATUS NTAPI mini_initialize6(NDIS_HANDLE handle, NDIS_HANDLE driver
 		bad("registration attributes", status);
 		return status;
 	}
+	check_context(u, handle);
 	RtlZeroMemory(&attr, sizeof(attr));
 	attr.GeneralAttributes.Header.Type = NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES;
 	attr.GeneralAttributes.Header.Revision = 1;

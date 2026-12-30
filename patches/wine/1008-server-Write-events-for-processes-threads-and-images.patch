@@ -1,0 +1,626 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 12:16:49 +0000
+Subject: [PATCH] server: Write events for processes, threads and images.
+
+Sessions ask for them with the flags of the kernel logger. The events have
+the documented classes Process, Thread and Image, and a session also gets
+them for everything that is there when it starts and when it ends. Without
+such a session this costs nothing but a look at a flag.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ server/etw.c     | 379 ++++++++++++++++++++++++++++++++++++++++++++++-
+ server/file.h    |   2 +
+ server/mapping.c |  32 +++-
+ server/process.c |   4 +
+ server/process.h |   8 +
+ server/thread.c  |   1 +
+ 6 files changed, 424 insertions(+), 2 deletions(-)
+
+diff --git a/server/etw.c b/server/etw.c
+index fda6d33d..8ab92af6 100644
+--- a/server/etw.c
++++ b/server/etw.c
+@@ -28,6 +28,9 @@
+  *
+  * Providers can have a callback that hears about changes.  The server lets the process create a thread for it, which
+  * asks for notifications until there are none left.
++ *
++ * The events of the system are the only ones that the server writes itself, to sessions that have asked for them with
++ * the flags of the kernel logger.  They have the form of the classes Process, Thread and Image.
+  */
+ 
+ #include "config.h"
+@@ -42,6 +45,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <sys/time.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
+@@ -147,6 +151,7 @@ struct session
+     struct list            connections;
+     unsigned int           has_logger : 1;  /* somebody writes the log file */
+     unsigned int           stopped : 1;
++    unsigned int           system_flags;    /* EVENT_TRACE_FLAG_* that the server writes events for */
+ };
+ 
+ /* a process uses a session */
+@@ -730,11 +735,378 @@ static void disable_provider( struct enable *enable, const GUID *source, struct
+     check_provider( provider );
+ }
+ 
++/* the events of the system */
++
++#define EVENT_START     1
++#define EVENT_END       2
++#define EVENT_DC_START  3   /* it was there already when the session started */
++#define EVENT_DC_END    4   /* it's still there when the session ends */
++#define EVENT_LOAD     10   /* for images, the others are the same */
++
++static const GUID process_class = { 0x3d6fa8d0, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c } };
++static const GUID thread_class  = { 0x3d6fa8d1, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c } };
++static const GUID image_class   = { 0x2cb15d1d, 0x5fc1, 0x11d2, { 0xab, 0xe1, 0x00, 0xa0, 0xc9, 0x11, 0xf5, 0x18 } };
++
++/* they always look like on a 64-bit system */
++struct process_event
++{
++    unsigned __int64 key;
++    unsigned int     pid;
++    unsigned int     parent;
++    unsigned int     session;
++    int              exit_code;
++    unsigned __int64 page_table;
++    struct
++    {
++        unsigned __int64 ptr;
++        unsigned int     attributes;
++        unsigned int     padding;
++    } user;                       /* TOKEN_USER, the SID follows, and then the names */
++};
++
++struct thread_event
++{
++    unsigned int     pid;
++    unsigned int     tid;
++    unsigned __int64 kernel_stack_base;
++    unsigned __int64 kernel_stack_limit;
++    unsigned __int64 stack_base;
++    unsigned __int64 stack_limit;
++    unsigned __int64 affinity;
++    unsigned __int64 entry_point;
++    unsigned __int64 teb;
++    unsigned int     service_tag;
++    unsigned char    base_priority;
++    unsigned char    page_priority;
++    unsigned char    io_priority;
++    unsigned char    flags;
++};
++
++struct image_event
++{
++    unsigned __int64 base;
++    unsigned __int64 size;
++    unsigned int     pid;
++    unsigned int     checksum;
++    unsigned int     timestamp;
++    unsigned int     reserved0;
++    unsigned __int64 default_base;
++    unsigned int     reserved[4];
++};
++
++static unsigned int system_flags;       /* EVENT_TRACE_FLAG_* that any session wants */
++
++static LONGLONG get_event_time( ULONG clock )
++{
++    static const timeout_t ticks_1601_to_1970 = (timeout_t)86400 * (369 * 365 + 89) * TICKS_PER_SEC;
++    struct timeval now;
++
++    if (clock != 2) return monotonic_counter();
++    gettimeofday( &now, NULL );
++    return (timeout_t)now.tv_sec * TICKS_PER_SEC + now.tv_usec * 10 + ticks_1601_to_1970;
++}
++
++/* writes an event to one session, or to all that want it; it ends with a string that is shortened if there isn't enough room */
++static void write_system_event( struct session *session, unsigned int flag, const GUID *class, unsigned int version, unsigned int type,
++                                const struct process *process, const struct thread *thread, const void *data, data_size_t size,
++                                const struct unicode_str *str )
++{
++    unsigned int i, processor = 0;
++    struct etw_event *event;
++    data_size_t len, total;
++    BOOL closed;
++    char *ptr;
++
++#ifdef HAVE_SCHED_GETCPU
++    int cpu = sched_getcpu();
++    if (cpu > 0) processor = cpu;
++#endif
++
++    if (!session)
++    {
++        for (i = 0; i < ETW_MAX_SESSIONS; i++)
++            if (sessions[i] && (sessions[i]->system_flags & flag))
++                write_system_event( sessions[i], flag, class, version, type, process, thread, data, size, str );
++        return;
++    }
++
++    len = str ? str->len + sizeof(WCHAR) : 0;
++    total = min( session->view.buffer_size, ETW_MAX_EVENT_SIZE - 8 );
++    if (sizeof(*event) + size + (str ? sizeof(WCHAR) : 0) > total)
++    {
++        InterlockedIncrement( &session->view.data->events_lost );
++        return;
++    }
++    len = min( len, total - sizeof(*event) - size );
++    total = ETW_ROUND( sizeof(*event) + size + len );
++
++    closed = FALSE;
++    if ((event = etw_reserve_event( &session->view, processor, thread->id, total, get_event_time, &closed )))
++    {
++        EVENT_HEADER header = { 0 };
++
++        header.Size       = total - offsetof( struct etw_event, header );
++        header.Flags      = EVENT_HEADER_FLAG_CLASSIC_HEADER | EVENT_HEADER_FLAG_NO_CPUTIME | EVENT_HEADER_FLAG_64_BIT_HEADER;
++        header.ThreadId   = thread->id;
++        header.ProcessId  = process->id;
++        header.TimeStamp  = event->header.TimeStamp;
++        header.ProviderId = *class;
++        header.EventDescriptor.Version = version;
++        header.EventDescriptor.Opcode  = type;
++        event->flags      = 0;
++        event->items      = 0;
++        event->data_size  = size + len;
++        ptr = (char *)(event + 1);
++        memcpy( ptr, data, size );
++        if (str)
++        {
++            memcpy( ptr + size, str->str, len - sizeof(WCHAR) );
++            memset( ptr + size + len - sizeof(WCHAR), 0, sizeof(WCHAR) );
++        }
++        event->header = header;
++        etw_commit_event( event );
++    }
++    if (closed) signal_session( session );
++}
++
++/* the program may have changed its command line, so this is about the one that it has now; nobody needs it without a session */
++static void read_command_line( struct process *process )
++{
++    unsigned __int64 params;
++    struct { unsigned short len, max; unsigned int padding; unsigned __int64 buffer; } str;
++    WCHAR *buffer;
++
++    if (!is_machine_64bit( native_machine )) return;
++    if (!read_process_memory( process, process->peb + 0x20, sizeof(params), (char *)&params )) return;
++    if (!params || !read_process_memory( process, params + 0x70, sizeof(str), (char *)&str )) return;
++    str.len &= ~1;
++    if (!str.len || !str.buffer || !(buffer = mem_alloc( str.len ))) return;
++    if (!read_process_memory( process, str.buffer, str.len, (char *)buffer ))
++    {
++        free( buffer );
++        return;
++    }
++    free( process->cmdline );
++    process->cmdline = buffer;
++    process->cmdline_len = str.len;
++}
++
++/* the name of the program without its path, in UTF-8 */
++static data_size_t get_program_name( const struct process *process, char *buffer, data_size_t size )
++{
++    const WCHAR *name = process->image, *end = name + process->imagelen / sizeof(WCHAR), *ptr;
++    data_size_t pos = 0;
++    unsigned int ch;
++
++    for (ptr = name; ptr < end; ptr++) if (*ptr == '\\') name = ptr + 1;
++    while (name < end && pos + 5 <= size)
++    {
++        ch = *name++;
++        if (ch >= 0xd800 && ch < 0xdc00 && name < end && *name >= 0xdc00 && *name < 0xe000)
++            ch = 0x10000 + ((ch & 0x3ff) << 10) + (*name++ & 0x3ff);
++        if (ch < 0x80) buffer[pos++] = ch;
++        else if (ch < 0x800)
++        {
++            buffer[pos++] = 0xc0 | (ch >> 6);
++            buffer[pos++] = 0x80 | (ch & 0x3f);
++        }
++        else
++        {
++            if (ch < 0x10000) buffer[pos++] = 0xe0 | (ch >> 12);
++            else
++            {
++                buffer[pos++] = 0xf0 | (ch >> 18);
++                buffer[pos++] = 0x80 | ((ch >> 12) & 0x3f);
++            }
++            buffer[pos++] = 0x80 | ((ch >> 6) & 0x3f);
++            buffer[pos++] = 0x80 | (ch & 0x3f);
++        }
++    }
++    buffer[pos++] = 0;
++    return pos;
++}
++
++static void write_process_event( struct session *session, unsigned int type, struct process *process, const struct thread *thread )
++{
++    const struct sid *sid = token_get_user( process->token );
++    struct unicode_str str;
++    struct
++    {
++        struct process_event event;
++        char                 names[SECURITY_MAX_SID_SIZE + 1024];
++    } data;
++    data_size_t len;
++
++    /* it can't be read any more when the process is gone */
++    if (type != EVENT_END) read_command_line( process );
++
++    memset( &data.event, 0, sizeof(data.event) );
++    data.event.key       = process->start_time + process->id;   /* ids are used again */
++    data.event.pid       = process->id;
++    data.event.parent    = process->parent_id;
++    data.event.session   = process->session_id;
++    data.event.exit_code = type == EVENT_END ? process->exit_code : STATUS_PENDING;
++    data.event.user.ptr  = 1;                                   /* 0 stands for no SID */
++    len = sid_len( sid );
++    memcpy( data.names, sid, len );
++    len += get_program_name( process, data.names + len, sizeof(data.names) - len );
++    str.str = process->cmdline;
++    str.len = process->cmdline_len;
++    write_system_event( session, EVENT_TRACE_FLAG_PROCESS, &process_class, 3, type, process, thread,
++                        &data, sizeof(data.event) + len, &str );
++}
++
++static void write_thread_event( struct session *session, unsigned int type, const struct thread *thread )
++{
++    struct thread_event event = { 0 };
++    unsigned __int64 stack[2];
++
++    event.pid           = thread->process->id;
++    event.tid           = thread->id;
++    event.affinity      = thread->affinity;
++    event.entry_point   = thread->entry_point;
++    event.teb           = thread->teb;
++    event.base_priority = thread->priority;
++    event.page_priority = 5;  /* all threads are normal */
++    event.io_priority   = 2;
++    if (is_machine_64bit( native_machine ) && read_process_memory( thread->process, thread->teb + 8, sizeof(stack), (char *)stack ))
++    {
++        event.stack_base  = stack[0];
++        event.stack_limit = stack[1];
++    }
++    write_system_event( session, EVENT_TRACE_FLAG_THREAD, &thread_class, 3, type, thread->process, thread,
++                        &event, sizeof(event), NULL );
++}
++
++static void write_image_event( struct session *session, unsigned int type, const struct thread *thread, struct memory_view *view )
++{
++    struct image_event event = { 0 };
++    const struct pe_image_info *info;
++    struct unicode_str name = { 0 };
++    WCHAR *device_path = NULL;
++    client_ptr_t base;
++
++    if (!(info = get_view_image_info( view, &base ))) return;
++    event.base         = base;
++    event.size         = info->map_size;
++    event.pid          = thread->process->id;
++    event.checksum     = info->checksum;
++    event.timestamp    = get_view_timestamp( thread->process, view );
++    event.default_base = info->base;
++    if (get_view_nt_name( view, &name ) && (device_path = get_device_path( &name, &name.len ))) name.str = device_path;
++    write_system_event( session, EVENT_TRACE_FLAG_IMAGE_LOAD, &image_class, 2, type, thread->process, thread,
++                        &event, sizeof(event), &name );
++    free( device_path );
++}
++
++/* writes events for a process and what belongs to it */
++static void write_process_events( struct session *session, unsigned int flags, unsigned int type, struct process *process )
++{
++    struct thread *thread, *first = get_process_first_thread( process );
++    struct memory_view *view = NULL;
++
++    if (!first) return;
++    if (flags & EVENT_TRACE_FLAG_PROCESS) write_process_event( session, type, process, first );
++    if (flags & EVENT_TRACE_FLAG_THREAD)
++    {
++        LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
++            if (thread->teb) write_thread_event( session, type, thread );
++    }
++    if (flags & EVENT_TRACE_FLAG_IMAGE_LOAD)
++    {
++        while ((view = get_next_image_view( process, view )))
++            write_image_event( session, type == EVENT_START ? EVENT_LOAD : type, first, view );
++    }
++}
++
++struct rundown
++{
++    struct session *session;
++    unsigned int    flags;
++    unsigned int    type;
++};
++
++static int write_rundown_events( struct process *process, void *user )
++{
++    struct rundown *rundown = user;
++
++    if (process->is_started) write_process_events( rundown->session, rundown->flags, rundown->type, process );
++    return 0;
++}
++
++/* describes everything that is there when a session starts or ends */
++static void write_rundown( struct session *session, unsigned int flags, unsigned int type )
++{
++    struct rundown rundown = { session, flags, type };
++    unsigned int error = get_error();
++
++    if (!flags) return;
++    enum_processes( write_rundown_events, &rundown );
++    set_error( error );
++}
++
++/* what the system tells a session; private ones don't get anything because everybody can have one */
++static void set_system_flags( struct session *session, unsigned int flags )
++{
++    static const unsigned int supported = EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_IMAGE_LOAD;
++    unsigned int i, old = session->system_flags;
++
++    session->system_flags = session->owner ? 0 : flags & supported;
++    for (i = system_flags = 0; i < ETW_MAX_SESSIONS; i++) if (sessions[i]) system_flags |= sessions[i]->system_flags;
++    write_rundown( session, session->system_flags & ~old, EVENT_DC_START );
++}
++
++/* a process is ready to run */
++void trace_process_start( struct process *process )
++{
++    unsigned int error = get_error();
++
++    process->is_started = 1;
++    if (!system_flags) return;
++    write_process_events( NULL, system_flags, EVENT_START, process );
++    set_error( error );
++}
++
++void trace_thread_start( const struct thread *thread )
++{
++    unsigned int error = get_error();
++
++    if (!(system_flags & EVENT_TRACE_FLAG_THREAD) || !thread->process->is_started) return;
++    write_thread_event( NULL, EVENT_START, thread );
++    set_error( error );
++}
++
++/* a thread has ended, and its process too if it was the last one */
++void trace_thread_end( const struct thread *thread, int is_last )
++{
++    struct process *process = thread->process;
++    struct memory_view *view = NULL;
++    unsigned int error = get_error();
++
++    if (!system_flags || !process->is_started) return;
++    if (is_last && (system_flags & EVENT_TRACE_FLAG_IMAGE_LOAD))
++        while ((view = get_next_image_view( process, view ))) write_image_event( NULL, EVENT_END, thread, view );
++    if ((system_flags & EVENT_TRACE_FLAG_THREAD) && thread->teb) write_thread_event( NULL, EVENT_END, thread );
++    if (is_last && (system_flags & EVENT_TRACE_FLAG_PROCESS)) write_process_event( NULL, EVENT_END, process, thread );
++    set_error( error );
++}
++
++void trace_image( const struct thread *thread, struct memory_view *view, int is_loaded )
++{
++    unsigned int error = get_error();
++
++    if (!(system_flags & EVENT_TRACE_FLAG_IMAGE_LOAD) || !thread->process->is_started) return;
++    write_image_event( NULL, is_loaded ? EVENT_LOAD : EVENT_END, thread, view );
++    set_error( error );
++}
++
+ static void stop_session( struct session *session )
+ {
+     struct list *ptr;
+ 
+     if (session->stopped) return;
++    write_rundown( session, session->system_flags, EVENT_DC_END );
++    set_system_flags( session, 0 );
+     session->stopped = 1;
+     while ((ptr = list_head( &session->enables )))
+         disable_provider( LIST_ENTRY( ptr, struct enable, session_entry ), &null_guid, NULL );
+@@ -1175,6 +1547,7 @@ static void start_session( const void *data, data_size_t size, struct etw_contro
+         stop_session( session );
+         check_session( session );
+     }
++    else set_system_flags( session, session->info.enable_flags );
+ }
+ 
+ static void open_session( const struct etw_open_params *params, data_size_t size, struct etw_control_reply *reply )
+@@ -1259,7 +1632,11 @@ static void update_session( const struct etw_update_params *params, data_size_t
+         WriteRelease( &session->view.data->mode, params->mode );
+         signal_session( session );
+     }
+-    if (params->mask & ETW_UPDATE_FLAGS) session->info.enable_flags = params->enable_flags;
++    if (params->mask & ETW_UPDATE_FLAGS)
++    {
++        session->info.enable_flags = params->enable_flags;
++        if (!session->stopped) set_system_flags( session, params->enable_flags );
++    }
+     if (params->mask & ETW_UPDATE_THREAD) session->info.logger_thread = current->id;
+     release_object( connection );
+ }
+diff --git a/server/file.h b/server/file.h
+index f043e5c3..8e1d3c11 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -203,6 +203,8 @@ extern struct memory_view *get_exe_view( struct process *process );
+ extern struct file *get_view_file( const struct memory_view *view, unsigned int access, unsigned int sharing );
+ extern const struct pe_image_info *get_view_image_info( const struct memory_view *view, client_ptr_t *base );
+ extern int get_view_nt_name( const struct memory_view *view, struct unicode_str *name );
++extern unsigned int get_view_timestamp( struct process *process, struct memory_view *view );
++extern struct memory_view *get_next_image_view( struct process *process, const struct memory_view *view );
+ extern void free_mapped_views( struct process *process );
+ extern size_t get_page_size(void);
+ extern struct mapping *create_fd_mapping( struct object *root, const struct unicode_str *name, struct fd *fd,
+diff --git a/server/mapping.c b/server/mapping.c
+index 91707847..a42f97c0 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -141,6 +141,7 @@ struct memory_view
+     client_ptr_t    base;            /* view base address (in process addr space) */
+     mem_size_t      size;            /* view size */
+     file_pos_t      start;           /* start offset in mapping */
++    unsigned int    timestamp;       /* TimeDateStamp of an image, once somebody has asked for it */
+     data_size_t     namelen;
+     WCHAR           name[1];         /* filename for .so dll image views */
+ };
+@@ -533,6 +534,7 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
+     if (is_process_init_done( process ))
+     {
+         generate_debug_event( thread, DbgLoadDllStateChange, view );
++        trace_image( thread, view, 1 );
+         notify_view( thread, view );
+     }
+     else if (!(view->image.image_charact & IMAGE_FILE_DLL))
+@@ -1398,6 +1400,28 @@ int get_view_nt_name( const struct memory_view *view, struct unicode_str *name )
+     return 1;
+ }
+ 
++/* get the time stamp of an image, or 0 if its header can't be read any more */
++unsigned int get_view_timestamp( struct process *process, struct memory_view *view )
++{
++    IMAGE_DOS_HEADER dos;
++    DWORD nt[3];  /* signature and the first two fields of the file header */
++
++    if (view->timestamp) return view->timestamp;
++    if (!read_process_memory( process, view->base, sizeof(dos), (char *)&dos )) return 0;
++    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 || dos.e_lfanew + sizeof(nt) > view->size) return 0;
++    if (!read_process_memory( process, view->base + dos.e_lfanew, sizeof(nt), (char *)nt )) return 0;
++    if (nt[0] == IMAGE_NT_SIGNATURE) view->timestamp = nt[2];
++    return view->timestamp;
++}
++
++/* get the images of a process in loading order */
++struct memory_view *get_next_image_view( struct process *process, const struct memory_view *view )
++{
++    struct list *ptr = view ? list_next( &process->views, &view->entry ) : list_head( &process->views );
++
++    return ptr ? LIST_ENTRY( ptr, struct memory_view, entry ) : NULL;
++}
++
+ /* generate all startup events of a given process */
+ void generate_startup_debug_events( struct process *process )
+ {
+@@ -1900,6 +1924,7 @@ DECL_HANDLER(map_view)
+         view->base      = req->base;
+         view->size      = req->size;
+         view->start     = req->start;
++        view->timestamp = 0;
+         view->flags     = mapping->flags;
+         view->namelen   = 0;
+         view->fd        = !is_fd_removable( mapping->fd ) ? (struct fd *)grab_object( mapping->fd ) : NULL;
+@@ -1934,6 +1959,7 @@ DECL_HANDLER(map_image_view)
+         view->size      = req->size;
+         view->flags     = mapping->flags;
+         view->start     = 0;
++        view->timestamp = 0;
+         view->namelen   = 0;
+         view->fd        = !is_fd_removable( mapping->fd ) ? (struct fd *)grab_object( mapping->fd ) : NULL;
+         view->committed = NULL;
+@@ -2001,7 +2027,11 @@ DECL_HANDLER(unmap_view)
+     struct memory_view *view = find_mapped_view( current->process, req->base );
+ 
+     if (!view) return;
+-    if (view->flags & SEC_IMAGE) generate_debug_event( current, DbgUnloadDllStateChange, view );
++    if (view->flags & SEC_IMAGE)
++    {
++        generate_debug_event( current, DbgUnloadDllStateChange, view );
++        trace_image( current, view, 0 );
++    }
+     rb_remove( &current->process->views_tree, &view->rb_entry );
+     free_memory_view( view );
+ }
+diff --git a/server/process.c b/server/process.c
+index 5c3e2faf..3ff9268f 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -855,6 +855,7 @@ static void process_destroy( struct object *obj )
+     free( process->rawinput_devices );
+     free( process->dir_cache );
+     free( process->image );
++    free( process->cmdline );
+ }
+ 
+ /* dump a process on stdout for debugging purposes */
+@@ -1129,6 +1130,7 @@ void remove_process_thread( struct process *process, struct thread *thread )
+     {
+         /* we have removed the last running thread, exit the process */
+         process->exit_code = thread->exit_code;
++        trace_thread_end( thread, 1 );
+         notify_exit( thread, NOTIFY_THREAD_EXIT );
+         notify_exit( thread, NOTIFY_PROCESS_EXIT );
+         generate_debug_event( thread, DbgExitProcessStateChange, process );
+@@ -1137,6 +1139,7 @@ void remove_process_thread( struct process *process, struct thread *thread )
+     }
+     else
+     {
++        trace_thread_end( thread, 0 );
+         notify_exit( thread, NOTIFY_THREAD_EXIT );
+         generate_debug_event( thread, DbgExitThreadStateChange, thread );
+     }
+@@ -1589,6 +1592,7 @@ DECL_HANDLER(init_process_done)
+     init_process_tracing( process );
+     generate_startup_debug_events( process );
+     process->startup_state = STARTUP_DONE;
++    trace_process_start( process );
+     if (!notify_process_create( current )) set_process_startup_state( process, STARTUP_DONE );
+ 
+     if (process->image_info.subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI)
+diff --git a/server/process.h b/server/process.h
+index 56b5edf4..67f2082f 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -71,6 +71,7 @@ struct process
+     unsigned int         is_terminating:1;/* is process terminating? */
+     unsigned int         is_driver_host:1;/* does it run drivers? */
+     unsigned int         is_service:1;    /* is it a service, or started by one? */
++    unsigned int         is_started:1;    /* has it ever run? */
+     data_size_t          imagelen;        /* length of image path in bytes */
+     WCHAR               *image;           /* main exe image full path */
+     struct job          *job;             /* job object associated with this process */
+@@ -100,6 +101,8 @@ struct process
+     struct pe_image_info image_info;      /* main exe image info */
+     unsigned int         ctrl_events;     /* console events that the process hasn't got yet */
+     struct etw_process  *etw;             /* providers of events, if there are any */
++    data_size_t          cmdline_len;     /* length of the command line in bytes */
++    WCHAR               *cmdline;         /* command line, only for the events of processes */
+     struct cpu_topology_override cpu_override; /* Overridden CPUs to host CPUs mapping. */
+     unsigned char   wine_cpu_id_from_host[64]; /* Host to overridden CPU mapping. */
+ };
+@@ -140,6 +143,11 @@ extern void set_process_base_priority( struct process *process, int base_priorit
+ /* event tracing */
+ 
+ extern void remove_process_etw( struct process *process );
++struct memory_view;
++extern void trace_process_start( struct process *process );
++extern void trace_thread_start( const struct thread *thread );
++extern void trace_thread_end( const struct thread *thread, int is_last );
++extern void trace_image( const struct thread *thread, struct memory_view *view, int is_loaded );
+ 
+ /* console functions */
+ extern struct thread *console_get_renderer( struct console *console );
+diff --git a/server/thread.c b/server/thread.c
+index d6c7debb..b6f58108 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -1922,6 +1922,7 @@ DECL_HANDLER(init_thread)
+     generate_debug_event( current, DbgCreateThreadStateChange, &req->entry );
+     set_thread_base_priority( current, current->base_priority );
+     set_thread_affinity( current, current->affinity );
++    trace_thread_start( current );
+     notify_thread_create( current );
+ 
+     reply->suspend = (is_thread_suspended( current ) || current->context != NULL);
+-- 
+2.43.0
+

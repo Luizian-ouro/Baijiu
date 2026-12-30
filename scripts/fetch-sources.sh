@@ -1,13 +1,14 @@
 #!/bin/sh
-# Get the sources that LSW is built from: the tarballs of the commits that
-# versions.sh pins, unpacked, with our patches applied.
+# Get the sources that LSW is built from: Wine, DXVK, vkd3d-proton, dxvk-nvapi
+# and the driver framework, at the versions that versions.sh pins, with our
+# patches applied.
 #
 #   fetch-sources.sh [-f]
 #
 # A tarball whose SHA-256 is not the one in versions.sh is not used: the
-# digests are what was tested, and -f does not change that.  DXVK and
-# vkd3d-proton have submodules, so theirs is a clone, and what is checked is
-# the commit it is at.
+# digests are what was tested, and -f does not change that.  DXVK,
+# vkd3d-proton and dxvk-nvapi have submodules, so theirs is a clone, and what
+# is checked is the commit that it is at.
 set -e
 force=$1
 . "$(dirname "$0")/versions.sh"
@@ -99,8 +100,9 @@ unpack() {	# name rev tarball
 	git -C "$SRC/$1" update-ref refs/lsw/fetched HEAD
 }
 
-# DXVK and vkd3d-proton: a clone, because of their submodules.
-for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
+# DXVK, vkd3d-proton and dxvk-nvapi: a clone, because of their submodules.
+for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV" \
+	 "dxvk-nvapi $NVAPI_URL $NVAPI_REV"; do
 	# shellcheck disable=SC2086
 	set -- $p
 	dir=$SRC/$1
@@ -114,8 +116,10 @@ for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
 	git -C "$dir" reset -q --hard
 	git -C "$dir" checkout -q -f "$3"
 	git -C "$dir" submodule update --init --recursive --depth 1
-	[ "$(git -C "$dir" rev-parse HEAD)" = "$3" ] || {
+	# $3 may name a tag, and then the commit that it stands for is what is wanted
+	[ "$(git -C "$dir" rev-parse -q --verify HEAD)" = "$(git -C "$dir" rev-parse -q --verify "$3^{commit}")" ] || {
 		echo "$dir is not at $3" >&2
+		echo "  it is at $(git -C "$dir" rev-parse -q --verify HEAD)" >&2
 		exit 3
 	}
 	for p in "$me/../patches/$1"/*.patch; do

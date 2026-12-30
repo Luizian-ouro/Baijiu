@@ -1,0 +1,716 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 08:26:55 +0000
+Subject: [PATCH] avrt: Implement thread ordering groups.
+
+The waiting threads do the work of the server that Windows has for them, so
+a group can only have threads of one process.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                |   1 +
+ dlls/avrt/Makefile.in       |   5 +-
+ dlls/avrt/avrt.spec         |  14 +-
+ dlls/avrt/order.c           | 392 ++++++++++++++++++++++++++++++++++++
+ dlls/avrt/tests/Makefile.in |   5 +
+ dlls/avrt/tests/avrt.c      | 210 +++++++++++++++++++
+ include/avrt.h              |   2 +-
+ 7 files changed, 619 insertions(+), 10 deletions(-)
+ create mode 100644 dlls/avrt/order.c
+ create mode 100644 dlls/avrt/tests/Makefile.in
+ create mode 100644 dlls/avrt/tests/avrt.c
+
+diff --git a/configure.ac b/configure.ac
+index b4dc3e20..723b5d3c 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2573,6 +2573,7 @@ WINE_CONFIG_MAKEFILE(dlls/avifil32)
+ WINE_CONFIG_MAKEFILE(dlls/avifil32/tests)
+ WINE_CONFIG_MAKEFILE(dlls/avifile.dll16)
+ WINE_CONFIG_MAKEFILE(dlls/avrt)
++WINE_CONFIG_MAKEFILE(dlls/avrt/tests)
+ WINE_CONFIG_MAKEFILE(dlls/bcp47langs)
+ WINE_CONFIG_MAKEFILE(dlls/bcp47langs/tests)
+ WINE_CONFIG_MAKEFILE(dlls/bcp47mrm)
+diff --git a/dlls/avrt/Makefile.in b/dlls/avrt/Makefile.in
+index 19ce3034..9db94c12 100644
+--- a/dlls/avrt/Makefile.in
++++ b/dlls/avrt/Makefile.in
+@@ -1,8 +1,9 @@
+ MODULE    = avrt.dll
+ IMPORTLIB = avrt
+-IMPORTS   = user32
++IMPORTS   = user32 rpcrt4
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	order.c
+diff --git a/dlls/avrt/avrt.spec b/dlls/avrt/avrt.spec
+index 0a05abcd..ddab080e 100644
+--- a/dlls/avrt/avrt.spec
++++ b/dlls/avrt/avrt.spec
+@@ -1,12 +1,12 @@
+ @ stdcall AvQuerySystemResponsiveness(long ptr)
+ @ stdcall AvRevertMmThreadCharacteristics(long)
+-@ stub AvRtCreateThreadOrderingGroup
+-@ stub AvRtCreateThreadOrderingGroupExA
+-@ stub AvRtCreateThreadOrderingGroupExW
+-@ stub AvRtDeleteThreadOrderingGroup
+-@ stub AvRtJoinThreadOrderingGroup
+-@ stub AvRtLeaveThreadOrderingGroup
+-@ stub AvRtWaitOnThreadOrderingGroup
++@ stdcall AvRtCreateThreadOrderingGroup(ptr ptr ptr ptr)
++@ stdcall AvRtCreateThreadOrderingGroupExA(ptr ptr ptr ptr str)
++@ stdcall AvRtCreateThreadOrderingGroupExW(ptr ptr ptr ptr wstr)
++@ stdcall AvRtDeleteThreadOrderingGroup(long)
++@ stdcall AvRtJoinThreadOrderingGroup(ptr ptr long)
++@ stdcall AvRtLeaveThreadOrderingGroup(long)
++@ stdcall AvRtWaitOnThreadOrderingGroup(long)
+ @ stdcall AvSetMmMaxThreadCharacteristicsA(str str ptr)
+ @ stdcall AvSetMmMaxThreadCharacteristicsW(wstr wstr ptr)
+ @ stdcall AvSetMmThreadCharacteristicsA(str ptr)
+diff --git a/dlls/avrt/order.c b/dlls/avrt/order.c
+new file mode 100644
+index 00000000..a46eea78
+--- /dev/null
++++ b/dlls/avrt/order.c
+@@ -0,0 +1,392 @@
++/*
++ * Thread ordering groups
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "rpc.h"
++#include "avrt.h"
++#include "wine/list.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(avrt);
++
++/* The members of a group run one after the other, once in each period. Windows has a service for this, so
++ * that threads of other processes can join, too. Here the waiting threads do the work of the server:
++ * each of them knows when the next thing has to happen. */
++
++#define MIN_INTERVAL 5000 /* 500 microseconds */
++#define MAX_INTERVAL 0x1fffffffffffffff
++
++struct member
++{
++    struct list entry;       /* in all_members */
++    struct list group_entry; /* in the group's list in the order in which they run */
++    struct group *group;     /* NULL when it was removed */
++    DWORD tid;
++    BOOL waiting;
++};
++
++struct group
++{
++    struct list entry;
++    GUID guid;
++    LONGLONG period;
++    LONGLONG timeout;        /* -1 for an infinite one */
++    LONGLONG start;          /* of the current period */
++    struct list members;
++    struct member *parent;
++    struct member *current;  /* the one that runs */
++    LONGLONG deadline;       /* for it, 0 if there's none */
++};
++
++static const GUID null_guid;
++static struct list all_groups = LIST_INIT( all_groups );
++static struct list all_members = LIST_INIT( all_members );
++static SRWLOCK lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE changed = CONDITION_VARIABLE_INIT;
++
++static LONGLONG get_time(void)
++{
++    static LARGE_INTEGER frequency;
++    LARGE_INTEGER counter;
++
++    if (!frequency.QuadPart) QueryPerformanceFrequency( &frequency );
++    QueryPerformanceCounter( &counter );
++    return counter.QuadPart / frequency.QuadPart * 10000000 + counter.QuadPart % frequency.QuadPart * 10000000 / frequency.QuadPart;
++}
++
++static LONGLONG get_interval( const LARGE_INTEGER *value )
++{
++    if (value->QuadPart < MIN_INTERVAL) return MIN_INTERVAL;
++    return min( value->QuadPart, MAX_INTERVAL );
++}
++
++static struct group *find_group( const GUID *guid )
++{
++    struct group *group;
++
++    LIST_FOR_EACH_ENTRY( group, &all_groups, struct group, entry )
++        if (IsEqualGUID( &group->guid, guid )) return group;
++    return NULL;
++}
++
++static struct member *find_member( HANDLE context )
++{
++    struct member *member;
++
++    LIST_FOR_EACH_ENTRY( member, &all_members, struct member, entry )
++        if (member == context) return member;
++    return NULL;
++}
++
++static struct member *add_member( struct group *group )
++{
++    struct member *member;
++
++    if (!(member = calloc( 1, sizeof(*member) ))) return NULL;
++    member->group = group;
++    member->tid = GetCurrentThreadId();
++    list_add_tail( &all_members, &member->entry );
++    return member;
++}
++
++/* let the first waiting thread behind the entry run */
++static void run_next( struct group *group, struct list *entry )
++{
++    group->current = NULL;
++    while ((entry = list_next( &group->members, entry )))
++    {
++        struct member *member = LIST_ENTRY( entry, struct member, group_entry );
++
++        if (!member->waiting) continue;
++        group->current = member;
++        /* the others don't have to suffer when one of them was late */
++        if (group->timeout != -1)
++            group->deadline = max( group->start + group->period, get_time() ) + group->timeout;
++        break;
++    }
++    WakeAllConditionVariable( &changed );
++}
++
++static void delete_group( struct group *group )
++{
++    struct member *member, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( member, next, &group->members, struct member, group_entry )
++    {
++        list_remove( &member->group_entry );
++        member->group = NULL;
++    }
++    list_remove( &group->entry );
++    free( group );
++    WakeAllConditionVariable( &changed );
++}
++
++static void remove_member( struct member *member )
++{
++    struct group *group = member->group;
++
++    if (group->parent == member)
++    {
++        delete_group( group );
++        return;
++    }
++    if (group->current == member) run_next( group, &member->group_entry );
++    list_remove( &member->group_entry );
++    member->group = NULL;
++}
++
++static BOOL create_group( HANDLE *context, LARGE_INTEGER *period, GUID *guid, LARGE_INTEGER *timeout )
++{
++    struct group *group;
++    struct member *member;
++    LONGLONG interval;
++
++    TRACE( "context %p, period %p, guid %s, timeout %p\n", context, period, debugstr_guid(guid), timeout );
++
++    if (!context || !period || !guid)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    interval = get_interval( period );
++    if (!(group = calloc( 1, sizeof(*group) )))
++    {
++        SetLastError( ERROR_OUTOFMEMORY );
++        return FALSE;
++    }
++    group->period = interval;
++    if (timeout == THREAD_ORDER_GROUP_INFINITE_TIMEOUT) group->timeout = -1;
++    else if (timeout && timeout->QuadPart) group->timeout = get_interval( timeout );
++    else group->timeout = min( interval, MAX_INTERVAL / 5 ) * 5;
++    list_init( &group->members );
++
++    AcquireSRWLockExclusive( &lock );
++    if (IsEqualGUID( guid, &null_guid )) UuidCreate( guid );
++    else if (find_group( guid ))
++    {
++        ReleaseSRWLockExclusive( &lock );
++        free( group );
++        SetLastError( ERROR_ALREADY_EXISTS );
++        return FALSE;
++    }
++    if (!(member = add_member( group )))
++    {
++        ReleaseSRWLockExclusive( &lock );
++        free( group );
++        SetLastError( ERROR_OUTOFMEMORY );
++        return FALSE;
++    }
++    group->guid = *guid;
++    group->parent = member;
++    group->start = get_time() - interval; /* so that the first period can start at once */
++    list_add_tail( &group->members, &member->group_entry );
++    list_add_tail( &all_groups, &group->entry );
++    ReleaseSRWLockExclusive( &lock );
++    *context = member;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           AvRtCreateThreadOrderingGroup   (AVRT.@)
++ */
++BOOL WINAPI AvRtCreateThreadOrderingGroup( HANDLE *context, LARGE_INTEGER *period, GUID *guid, LARGE_INTEGER *timeout )
++{
++    return create_group( context, period, guid, timeout );
++}
++
++/***********************************************************************
++ *           AvRtCreateThreadOrderingGroupExA   (AVRT.@)
++ *
++ * The task is for the server thread, and there's none.
++ */
++BOOL WINAPI AvRtCreateThreadOrderingGroupExA( HANDLE *context, LARGE_INTEGER *period, GUID *guid, LARGE_INTEGER *timeout,
++                                              const char *task )
++{
++    TRACE( "task %s\n", debugstr_a(task) );
++    return create_group( context, period, guid, timeout );
++}
++
++/***********************************************************************
++ *           AvRtCreateThreadOrderingGroupExW   (AVRT.@)
++ */
++BOOL WINAPI AvRtCreateThreadOrderingGroupExW( HANDLE *context, LARGE_INTEGER *period, GUID *guid, LARGE_INTEGER *timeout,
++                                              const WCHAR *task )
++{
++    TRACE( "task %s\n", debugstr_w(task) );
++    return create_group( context, period, guid, timeout );
++}
++
++/***********************************************************************
++ *           AvRtJoinThreadOrderingGroup   (AVRT.@)
++ */
++BOOL WINAPI AvRtJoinThreadOrderingGroup( HANDLE *context, GUID *guid, BOOL before )
++{
++    struct member *member = NULL;
++    DWORD error = ERROR_SUCCESS;
++    struct group *group;
++
++    TRACE( "context %p, guid %s, before %d\n", context, debugstr_guid(guid), before );
++
++    if (!context || !guid)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    AcquireSRWLockExclusive( &lock );
++    if ((group = find_group( guid )))
++    {
++        LIST_FOR_EACH_ENTRY( member, &group->members, struct member, group_entry )
++            if (member->tid == GetCurrentThreadId()) error = ERROR_ALREADY_EXISTS;
++        if (!error && !(member = add_member( group ))) error = ERROR_OUTOFMEMORY;
++        if (!error)
++        {
++            if (before) list_add_before( &group->parent->group_entry, &member->group_entry );
++            else list_add_tail( &group->members, &member->group_entry );
++        }
++    }
++    else
++    {
++        /* it could also belong to another process */
++        WARN( "no group %s\n", debugstr_guid(guid) );
++        error = ERROR_FILE_NOT_FOUND;
++    }
++    ReleaseSRWLockExclusive( &lock );
++    if (error) SetLastError( error );
++    else *context = member;
++    return !error;
++}
++
++/***********************************************************************
++ *           AvRtWaitOnThreadOrderingGroup   (AVRT.@)
++ */
++BOOL WINAPI AvRtWaitOnThreadOrderingGroup( HANDLE context )
++{
++    struct member *member;
++    LARGE_INTEGER wait;
++    struct group *group;
++    LONGLONG now, end;
++
++    TRACE( "context %p\n", context );
++
++    AcquireSRWLockExclusive( &lock );
++    if (!(member = find_member( context )) || member->waiting || member->tid != GetCurrentThreadId())
++    {
++        ReleaseSRWLockExclusive( &lock );
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    group = member->group;
++    /* it's too late if nobody else has noticed the timeout */
++    if (group && group->current == member)
++    {
++        if (group->deadline && get_time() > group->deadline) remove_member( member );
++        else run_next( group, &member->group_entry );
++    }
++
++    member->waiting = TRUE;
++    while ((group = member->group) && group->current != member)
++    {
++        now = get_time();
++        if (!group->current)
++        {
++            end = group->start + group->period;
++            if (now >= end)
++            {
++                /* keep the rhythm if it's possible */
++                group->start = now - end < group->period ? end : now;
++                run_next( group, &group->members );
++                continue;
++            }
++        }
++        else if ((end = group->deadline) && now > end)
++        {
++            WARN( "thread %04lx needs too long\n", group->current->tid );
++            remove_member( group->current );
++            continue;
++        }
++        wait.QuadPart = now - end - 1;
++        RtlSleepConditionVariableSRW( &changed, &lock, end ? &wait : NULL, 0 );
++    }
++    member->waiting = FALSE;
++    if (!group)
++    {
++        list_remove( &member->entry );
++        free( member );
++    }
++    ReleaseSRWLockExclusive( &lock );
++    if (!group) SetLastError( ERROR_ACCESS_DENIED );
++    return group != NULL;
++}
++
++/***********************************************************************
++ *           AvRtLeaveThreadOrderingGroup   (AVRT.@)
++ */
++BOOL WINAPI AvRtLeaveThreadOrderingGroup( HANDLE context )
++{
++    DWORD error = ERROR_SUCCESS;
++    struct member *member;
++
++    TRACE( "context %p\n", context );
++
++    AcquireSRWLockExclusive( &lock );
++    if (!(member = find_member( context )) || member->waiting) error = ERROR_INVALID_PARAMETER;
++    else if (member->group && member->group->parent == member) error = ERROR_INVALID_FUNCTION;
++    else
++    {
++        if (member->group) remove_member( member );
++        else error = ERROR_INVALID_PARAMETER;
++        list_remove( &member->entry );
++        free( member );
++    }
++    ReleaseSRWLockExclusive( &lock );
++    if (error) SetLastError( error );
++    return !error;
++}
++
++/***********************************************************************
++ *           AvRtDeleteThreadOrderingGroup   (AVRT.@)
++ */
++BOOL WINAPI AvRtDeleteThreadOrderingGroup( HANDLE context )
++{
++    DWORD error = ERROR_SUCCESS;
++    struct member *member;
++
++    TRACE( "context %p\n", context );
++
++    AcquireSRWLockExclusive( &lock );
++    if (!(member = find_member( context ))) error = ERROR_INVALID_PARAMETER;
++    else if (member->tid != GetCurrentThreadId() || (member->group && member->group->parent != member)) error = ERROR_INVALID_FUNCTION;
++    else
++    {
++        if (member->group) delete_group( member->group );
++        else error = ERROR_INVALID_PARAMETER;
++        list_remove( &member->entry );
++        free( member );
++    }
++    ReleaseSRWLockExclusive( &lock );
++    if (error) SetLastError( error );
++    return !error;
++}
+diff --git a/dlls/avrt/tests/Makefile.in b/dlls/avrt/tests/Makefile.in
+new file mode 100644
+index 00000000..f1a4f87e
+--- /dev/null
++++ b/dlls/avrt/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = avrt.dll
++IMPORTS   = avrt
++
++SOURCES = \
++	avrt.c
+diff --git a/dlls/avrt/tests/avrt.c b/dlls/avrt/tests/avrt.c
+new file mode 100644
+index 00000000..06f6bdc5
+--- /dev/null
++++ b/dlls/avrt/tests/avrt.c
+@@ -0,0 +1,210 @@
++/*
++ * Tests for avrt
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#include <stdarg.h>
++#include <stdio.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "avrt.h"
++
++#include "wine/test.h"
++
++static const GUID null_guid;
++static GUID group_guid;
++static char order[200];
++static LONG order_pos;
++static HANDLE joined, start;
++
++struct thread
++{
++    char name;
++    BOOL before;
++    int rounds;
++    DWORD sleep;
++    DWORD error;    /* of the last wait */
++    HANDLE handle;
++};
++
++static DWORD WINAPI member_thread( void *arg )
++{
++    struct thread *thread = arg;
++    HANDLE context = NULL;
++    int i;
++    BOOL ret;
++
++    ret = AvRtJoinThreadOrderingGroup( &context, &group_guid, thread->before );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ReleaseSemaphore( joined, 1, NULL );
++    WaitForSingleObject( start, INFINITE );
++    for (i = 0; i < thread->rounds; i++)
++    {
++        SetLastError( 0xdeadbeef );
++        ret = AvRtWaitOnThreadOrderingGroup( context );
++        if (!ret) break;
++        order[InterlockedIncrement( &order_pos ) - 1] = thread->name;
++        if (thread->sleep) Sleep( thread->sleep );
++    }
++    thread->error = ret ? 0 : GetLastError();
++    if (ret)
++    {
++        ret = AvRtLeaveThreadOrderingGroup( context );
++        ok( ret, "got error %lu\n", GetLastError() );
++    }
++    SetLastError( 0xdeadbeef );
++    ret = AvRtLeaveThreadOrderingGroup( context );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, %lu\n", ret, GetLastError() );
++    return 0;
++}
++
++static void start_threads( struct thread *threads, int count )
++{
++    int i;
++
++    order_pos = 0;
++    memset( order, 0, sizeof(order) );
++    joined = CreateSemaphoreW( NULL, 0, 10, NULL );
++    start = CreateEventW( NULL, TRUE, FALSE, NULL );
++    for (i = 0; i < count; i++)
++    {
++        threads[i].handle = CreateThread( NULL, 0, member_thread, &threads[i], 0, NULL );
++        WaitForSingleObject( joined, 5000 );
++    }
++}
++
++static void end_threads( struct thread *threads, int count )
++{
++    int i;
++
++    for (i = 0; i < count; i++)
++    {
++        ok( !WaitForSingleObject( threads[i].handle, 5000 ), "thread %d didn't stop\n", i );
++        CloseHandle( threads[i].handle );
++    }
++    CloseHandle( joined );
++    CloseHandle( start );
++}
++
++static void test_order(void)
++{
++    struct thread threads[] = { { 's', FALSE, 5 }, { 'a', TRUE, 5 }, { 'b', TRUE, 5 } };
++    LARGE_INTEGER period, timeout;
++    HANDLE context = NULL, context2;
++    DWORD ticks;
++    BOOL ret;
++    int i;
++
++    period.QuadPart = 50 * 10000;
++    timeout.QuadPart = 2000 * 10000;
++    memset( &group_guid, 0, sizeof(group_guid) );
++    ret = AvRtCreateThreadOrderingGroup( &context, &period, &group_guid, &timeout );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !IsEqualGUID( &group_guid, &null_guid ), "no id\n" );
++    SetLastError( 0xdeadbeef );
++    ret = AvRtCreateThreadOrderingGroupExA( &context2, &period, &group_guid, &timeout, "Audio" );
++    ok( !ret && GetLastError() == ERROR_ALREADY_EXISTS, "got %d, %lu\n", ret, GetLastError() );
++    ret = AvRtJoinThreadOrderingGroup( &context2, &group_guid, TRUE );
++    ok( !ret, "joined twice\n" );
++
++    start_threads( threads, ARRAY_SIZE(threads) );
++    SetEvent( start );
++    Sleep( 100 ); /* all of them are waiting then */
++    ticks = GetTickCount();
++    for (i = 0; i < 5; i++)
++    {
++        ret = AvRtWaitOnThreadOrderingGroup( context );
++        ok( ret, "got error %lu\n", GetLastError() );
++        order[InterlockedIncrement( &order_pos ) - 1] = 'p';
++    }
++    ticks = GetTickCount() - ticks;
++    ok( ticks >= 150 && ticks < 1000, "got %lu ms\n", ticks );
++    ret = AvRtWaitOnThreadOrderingGroup( context );
++    ok( ret, "got error %lu\n", GetLastError() );
++    end_threads( threads, ARRAY_SIZE(threads) );
++    /* the first threads may have had rounds of their own before the parent */
++    ok( strstr( order, "abpsabps" ) != NULL, "got %s\n", order );
++    ok( strlen( order ) == 20, "got %s\n", order );
++
++    ret = AvRtDeleteThreadOrderingGroup( context );
++    ok( ret, "got error %lu\n", GetLastError() );
++    SetLastError( 0xdeadbeef );
++    ret = AvRtDeleteThreadOrderingGroup( context );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, %lu\n", ret, GetLastError() );
++    ret = AvRtJoinThreadOrderingGroup( &context2, &group_guid, TRUE );
++    ok( !ret, "joined a deleted group\n" );
++}
++
++static void test_timeout(void)
++{
++    struct thread slow = { 's', TRUE, 5, 400 }, waiting = { 'w', FALSE, 1000 };
++    LARGE_INTEGER period, timeout;
++    HANDLE context = NULL;
++    BOOL ret;
++
++    /* a client that needs too long is removed */
++    period.QuadPart = timeout.QuadPart = 50 * 10000;
++    memset( &group_guid, 0, sizeof(group_guid) );
++    ret = AvRtCreateThreadOrderingGroupExW( &context, &period, &group_guid, &timeout, L"Audio" );
++    ok( ret, "got error %lu\n", GetLastError() );
++    start_threads( &slow, 1 );
++    SetEvent( start );
++    Sleep( 20 );
++    ret = AvRtWaitOnThreadOrderingGroup( context );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !strcmp( order, "s" ), "got %s\n", order );
++    ok( WaitForSingleObject( slow.handle, 0 ) == WAIT_TIMEOUT, "thread has finished\n" );
++    while (WaitForSingleObject( slow.handle, 0 ))
++    {
++        ret = AvRtWaitOnThreadOrderingGroup( context );
++        ok( ret, "got error %lu\n", GetLastError() );
++        if (!ret) break;
++    }
++    end_threads( &slow, 1 );
++    ok( slow.error == ERROR_ACCESS_DENIED, "got %lu\n", slow.error );
++
++    /* the group ends with the parent */
++    start_threads( &waiting, 1 );
++    SetEvent( start );
++    ret = AvRtWaitOnThreadOrderingGroup( context );
++    ok( ret, "got error %lu\n", GetLastError() );
++    Sleep( 400 );
++    ret = AvRtDeleteThreadOrderingGroup( context );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, %lu\n", ret, GetLastError() );
++    end_threads( &waiting, 1 );
++    ok( waiting.error == ERROR_ACCESS_DENIED, "got %lu\n", waiting.error );
++
++    /* or when it's deleted */
++    ret = AvRtCreateThreadOrderingGroup( &context, &period, &group_guid, THREAD_ORDER_GROUP_INFINITE_TIMEOUT );
++    ok( ret, "got error %lu\n", GetLastError() );
++    start_threads( &waiting, 1 );
++    SetEvent( start );
++    ret = AvRtWaitOnThreadOrderingGroup( context );
++    ok( ret, "got error %lu\n", GetLastError() );
++    Sleep( 200 );
++    ret = AvRtDeleteThreadOrderingGroup( context );
++    ok( ret, "got error %lu\n", GetLastError() );
++    end_threads( &waiting, 1 );
++    ok( waiting.error == ERROR_ACCESS_DENIED, "got %lu\n", waiting.error );
++}
++
++START_TEST(avrt)
++{
++    test_order();
++    test_timeout();
++}
+diff --git a/include/avrt.h b/include/avrt.h
+index 88beebb0..3b2f5d5e 100644
+--- a/include/avrt.h
++++ b/include/avrt.h
+@@ -59,7 +59,7 @@ BOOL WINAPI AvRtCreateThreadOrderingGroupExA(
+ BOOL WINAPI AvRtCreateThreadOrderingGroupExW(
+     PHANDLE Context, PLARGE_INTEGER Period,
+     GUID *ThreadOrderingGuid, PLARGE_INTEGER Timeout,
+-    LPCSTR TaskName);
++    LPCWSTR TaskName);
+ #define AvRtCreateThreadOrderingGroupEx WINELIB_NAME_AW(AvRtCreateThreadOrderingGroupEx)
+ 
+ BOOL WINAPI AvRtJoinThreadOrderingGroup(PHANDLE Context, GUID *ThreadOrderingGuid, BOOL Before);
+-- 
+2.43.0
+

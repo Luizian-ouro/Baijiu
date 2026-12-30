@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 17:52:12 +0000
+Subject: [PATCH] winhttp: Only use connections again that belong to the same
+ user.
+
+NTLM and Negotiate log somebody in for a whole connection. The connections are shared by all sessions of a process.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/winhttp/net.c             |   8 ++
+ dlls/winhttp/request.c         | 160 ++++++++++++++++++++++++++++++---
+ dlls/winhttp/session.c         |   3 +
+ dlls/winhttp/winhttp_private.h |  51 +++++++----
+ 4 files changed, 193 insertions(+), 29 deletions(-)
+
+diff --git a/dlls/winhttp/net.c b/dlls/winhttp/net.c
+index 1c6cea16..9c086d9e 100644
+--- a/dlls/winhttp/net.c
++++ b/dlls/winhttp/net.c
+@@ -290,6 +290,8 @@ void netconn_addref( struct netconn *conn )
+ 
+ void netconn_release( struct netconn *conn )
+ {
++    unsigned int i;
++
+     if (InterlockedDecrement( &conn->refs )) return;
+     TRACE( "Closing connection %p.\n", conn );
+     if (conn->secure)
+@@ -305,6 +307,12 @@ void netconn_release( struct netconn *conn )
+         closesocket( conn->socket );
+     release_host( conn->host );
+     free( conn->tunnel_host );
++    for (i = 0; i < TARGET_MAX; i++)
++    {
++        free( conn->login[i].username );
++        free( conn->login[i].password );
++    }
++    CertFreeCertificateContext( conn->client_cert );
+     if (conn->port)
+         CloseHandle( conn->port );
+     free(conn);
+diff --git a/dlls/winhttp/request.c b/dlls/winhttp/request.c
+index c24f5727..9cc5d393 100644
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -1559,6 +1559,123 @@ static BOOL get_authvalue( struct request *request, DWORD level, DWORD scheme, W
+     return TRUE;
+ }
+ 
++/* whether a proxy only connects us to the server, without knowing what we tell it */
++static BOOL uses_tunnel( const struct request *request )
++{
++    return request->uses_proxy && (request->hdr.flags & WINHTTP_FLAG_SECURE);
++}
++
++static struct authinfo **get_authinfo( struct request *request, enum auth_target target )
++{
++    return target == TARGET_PROXY ? &request->proxy_authinfo : &request->authinfo;
++}
++
++static const WCHAR *get_auth_header( enum auth_target target )
++{
++    return target == TARGET_PROXY ? L"Proxy-Authorization" : L"Authorization";
++}
++
++/* forgets about a login, and doesn't send anything of it anymore */
++static void reset_authorization( struct request *request, enum auth_target target )
++{
++    struct authinfo **authinfo = get_authinfo( request, target );
++
++    if (!*authinfo) return;
++    destroy_authinfo( *authinfo );
++    *authinfo = NULL;
++    process_header( request, get_auth_header( target ), NULL, WINHTTP_ADDREQ_FLAG_REPLACE, TRUE );
++}
++
++/* NTLM and Negotiate log in a connection, and don't work with another one */
++static BOOL is_connection_scheme( enum auth_scheme scheme )
++{
++    return scheme == SCHEME_NTLM || scheme == SCHEME_NEGOTIATE;
++}
++
++static void get_credentials( const struct request *request, enum auth_target target, enum auth_scheme scheme,
++                             const WCHAR **username, const WCHAR **password )
++{
++    const struct connect *connect = request->connect;
++
++    if (request->creds[target][scheme].username)
++    {
++        *username = request->creds[target][scheme].username;
++        *password = request->creds[target][scheme].password;
++    }
++    else if (target == TARGET_PROXY)
++    {
++        *username = connect->session->proxy_username;
++        *password = connect->session->proxy_password;
++    }
++    else
++    {
++        *username = connect->username;
++        *password = connect->password;
++    }
++}
++
++/* Remembers who the connection is being logged in for, if that's what the request does. */
++static BOOL save_login( struct request *request, enum auth_target target )
++{
++    struct login *login = &request->netconn->login[target];
++    const WCHAR *value, *username, *password;
++    enum auth_scheme scheme;
++    int index;
++
++    if ((index = get_header_index( request, get_auth_header( target ), 0, TRUE )) < 0) return TRUE;
++    value = request->headers[index].value;
++
++    for (scheme = 0; scheme < SCHEME_MAX; scheme++)
++        if (!wcsnicmp( value, auth_schemes[scheme].str, auth_schemes[scheme].len ) &&
++            value[auth_schemes[scheme].len] == ' ') break;
++    if (scheme == SCHEME_MAX) return TRUE;
++
++    /* a tunnel is always one for somebody */
++    if (!is_connection_scheme( scheme ) && !(target == TARGET_PROXY && uses_tunnel( request ))) return TRUE;
++
++    free( login->username );
++    free( login->password );
++    memset( login, 0, sizeof(*login) );
++    login->session = request->connect->session->id;
++    login->scheme = scheme;
++
++    get_credentials( request, target, scheme, &username, &password );
++    if (username && !(login->username = wcsdup( username ))) return FALSE;
++    if (password && !(login->password = wcsdup( password ))) return FALSE;
++    return TRUE;
++}
++
++static BOOL is_same_string( const WCHAR *str1, const WCHAR *str2 )
++{
++    if (!str1 || !str2) return str1 == str2;
++    return !wcscmp( str1, str2 );
++}
++
++/* Connections somebody is logged in with can be used by further requests of the same session, even if these don't come
++ * with credentials, but not by those that have to be made in the name of somebody else. */
++static BOOL is_connection_allowed( const struct request *request, const struct netconn *netconn )
++{
++    const WCHAR *username, *password;
++    const struct login *login;
++    unsigned int i;
++
++    for (i = 0; i < TARGET_MAX; i++)
++    {
++        login = &netconn->login[i];
++        if (!login->session) continue;
++        if (login->session != request->connect->session->id) return FALSE;
++        get_credentials( request, i, login->scheme, &username, &password );
++        if (!username) continue;
++        if (!is_same_string( username, login->username ) || !is_same_string( password, login->password )) return FALSE;
++    }
++
++    if (!netconn->secure) return TRUE;
++    if (!request->client_cert || !netconn->client_cert) return request->client_cert == netconn->client_cert;
++    return request->client_cert->cbCertEncoded == netconn->client_cert->cbCertEncoded &&
++           !memcmp( request->client_cert->pbCertEncoded, netconn->client_cert->pbCertEncoded,
++                    request->client_cert->cbCertEncoded );
++}
++
+ /* Whether a server gets to know the user who is logged on, without the program having given any credentials:
+  * by default, that's only for servers of the local network. */
+ static BOOL can_use_default_credentials( struct request *request, DWORD target )
+@@ -1808,6 +1925,7 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
+         return FALSE;
+     }
+     *auth_ptr = authinfo;
++    if (is_connection_scheme( authinfo->scheme )) request->in_handshake = TRUE;
+ 
+     len_scheme = auth_schemes[authinfo->scheme].len;
+     len = len_scheme + 1 + ((authinfo->data_len + 2) * 4) / 3;
+@@ -1823,12 +1941,6 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
+     return ret;
+ }
+ 
+-/* whether a proxy only connects us to the server, without knowing what we tell it */
+-static BOOL uses_tunnel( const struct request *request )
+-{
+-    return request->uses_proxy && (request->hdr.flags & WINHTTP_FLAG_SECURE);
+-}
+-
+ /* The proxy only gets what it has to know, since everything else is for the server alone. */
+ static WCHAR *build_connect_request( struct request *request )
+ {
+@@ -1877,7 +1989,11 @@ static DWORD send_connect_request( struct request *request, DWORD *status )
+ 
+     reset_data_stream( request );
+     clear_response_headers( request );
+-
++    if (!save_login( request, TARGET_PROXY ))
++    {
++        free( strA );
++        return ERROR_OUTOFMEMORY;
++    }
+     ret = netconn_send( request->netconn, strA, strlen( strA ), &bytes_sent, NULL );
+     free( strA );
+     if (ret || (ret = read_reply( request ))) return ret;
+@@ -2200,7 +2316,8 @@ static DWORD open_connection( struct request *request )
+         EnterCriticalSection( &connection_pool_cs );
+         LIST_FOR_EACH_ENTRY( conn, &host->connections, struct netconn, entry )
+         {
+-            if (!is_connected_to_server( request, conn ) || !is_checked_connection( request, conn )) continue;
++            if (!is_connected_to_server( request, conn ) || !is_connection_allowed( request, conn ) ||
++                !is_checked_connection( request, conn )) continue;
+             netconn = conn;
+             list_remove( &netconn->entry );
+             break;
+@@ -2293,6 +2410,7 @@ static DWORD open_connection( struct request *request )
+             netconn->secure_protocols = request->connect->session->secure_protocols;
+             netconn->security_flags = request->security_flags;
+             netconn->check_revocation = request->check_revocation;
++            if (request->client_cert) netconn->client_cert = CertDuplicateCertificateContext( request->client_cert );
+             if ((ret = ensure_cred_handle( request )) ||
+                 (ret = netconn_secure_connect( netconn, request->hostname, request->security_flags,
+                                                &request->cred_handle, request->check_revocation )))
+@@ -2411,6 +2529,7 @@ static void finished_reading( struct request *request )
+         netconn_release( request->netconn );
+         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CONNECTION_CLOSED, 0, 0 );
+     }
++    else if (request->in_handshake && netconn_is_alive( request->netconn )) return;
+     else cache_connection( request->netconn );
+     request->netconn = NULL;
+ }
+@@ -2636,6 +2755,15 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD
+     drain_data_stream( request );
+     finished_reading( request );
+ 
++    if (!request->in_handshake)
++    {
++        /* the connection may be another one now, and then a login has to be made again */
++        if (request->authinfo && is_connection_scheme( request->authinfo->scheme ))
++            reset_authorization( request, TARGET_SERVER );
++        if (request->proxy_authinfo && is_connection_scheme( request->proxy_authinfo->scheme ))
++            reset_authorization( request, TARGET_PROXY );
++    }
++
+     if (session->agent)
+         process_header( request, L"User-Agent", session->agent, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );
+ 
+@@ -2646,7 +2774,8 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD
+     }
+     add_host_header( request, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW );
+ 
+-    if (request->creds[TARGET_SERVER][SCHEME_NTLM].username)
++    if (request->in_handshake) TRACE( "continuing with a login\n" );
++    else if (request->creds[TARGET_SERVER][SCHEME_NTLM].username)
+         do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NTLM );
+     else if (request->creds[TARGET_SERVER][SCHEME_BASIC].username)
+         do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC );
+@@ -2703,7 +2832,15 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD
+     if (context) request->hdr.context = context;
+ 
+     request->tunnel_refused = FALSE;
+-    if ((ret = open_connection( request ))) goto end;
++    ret = open_connection( request );
++    request->in_handshake = FALSE;
++    if (ret) goto end;
++    if (!request->tunnel_refused && (!save_login( request, TARGET_SERVER ) ||
++                                     (!uses_tunnel( request ) && !save_login( request, TARGET_PROXY ))))
++    {
++        ret = ERROR_OUTOFMEMORY;
++        goto end;
++    }
+     if (!(wire_req = build_wire_request( request, &len )))
+     {
+         ret = ERROR_OUTOFMEMORY;
+@@ -2822,6 +2959,9 @@ static DWORD set_credentials( struct request *request, DWORD target, DWORD schem
+     {
+         return ERROR_INVALID_PARAMETER;
+     }
++    /* what was sent with the credentials before doesn't count anymore */
++    if (target == WINHTTP_AUTH_TARGET_SERVER) reset_authorization( request, TARGET_SERVER );
++    else if (target == WINHTTP_AUTH_TARGET_PROXY) reset_authorization( request, TARGET_PROXY );
+     switch (target)
+     {
+     case WINHTTP_AUTH_TARGET_SERVER:
+diff --git a/dlls/winhttp/session.c b/dlls/winhttp/session.c
+index 0bb1585f..ff0c4f4b 100644
+--- a/dlls/winhttp/session.c
++++ b/dlls/winhttp/session.c
+@@ -489,6 +489,8 @@ static const struct object_vtbl session_vtbl =
+     session_set_option
+ };
+ 
++static LONG last_session_id;
++
+ /***********************************************************************
+  *          WinHttpOpen (winhttp.@)
+  */
+@@ -502,6 +504,7 @@ HINTERNET WINAPI WinHttpOpen( LPCWSTR agent, DWORD access, LPCWSTR proxy, LPCWST
+ 
+     if (!(session = calloc( 1, sizeof(*session) ))) return NULL;
+ 
++    session->id = InterlockedIncrement( &last_session_id );
+     session->hdr.type = WINHTTP_HANDLE_TYPE_SESSION;
+     session->hdr.vtbl = &session_vtbl;
+     session->hdr.flags = flags;
+diff --git a/dlls/winhttp/winhttp_private.h b/dlls/winhttp/winhttp_private.h
+index 21f06998..de96de26 100644
+--- a/dlls/winhttp/winhttp_private.h
++++ b/dlls/winhttp/winhttp_private.h
+@@ -67,6 +67,7 @@ struct session
+ {
+     struct object_header hdr;
+     CRITICAL_SECTION cs;
++    LONG id;
+     WCHAR *agent;
+     DWORD access;
+     int resolve_timeout;
+@@ -99,6 +100,34 @@ struct connect
+     struct sockaddr_storage sockaddr;
+ };
+ 
++enum auth_target
++{
++    TARGET_INVALID = -1,
++    TARGET_SERVER,
++    TARGET_PROXY,
++    TARGET_MAX
++};
++
++enum auth_scheme
++{
++    SCHEME_INVALID = -1,
++    SCHEME_BASIC,
++    SCHEME_NTLM,
++    SCHEME_PASSPORT,
++    SCHEME_DIGEST,
++    SCHEME_NEGOTIATE,
++    SCHEME_MAX
++};
++
++/* who a server or proxy thinks that a connection belongs to */
++struct login
++{
++    LONG session; /* id, 0 if nobody is logged in */
++    enum auth_scheme scheme;
++    WCHAR *username;
++    WCHAR *password;
++};
++
+ struct netconn
+ {
+     struct list entry;
+@@ -112,6 +141,8 @@ struct netconn
+     const CERT_CHAIN_CONTEXT *chain;
+     WCHAR *tunnel_host;   /* the server that a proxy has connected us to, if any */
+     INTERNET_PORT tunnel_port;
++    struct login login[TARGET_MAX];
++    const CERT_CONTEXT *client_cert;
+     DWORD security_flags; /* the errors that were ignored */
+     BOOL check_revocation;
+     DWORD secure_protocols;
+@@ -132,25 +163,6 @@ struct header
+     BOOL is_request; /* part of request headers? */
+ };
+ 
+-enum auth_target
+-{
+-    TARGET_INVALID = -1,
+-    TARGET_SERVER,
+-    TARGET_PROXY,
+-    TARGET_MAX
+-};
+-
+-enum auth_scheme
+-{
+-    SCHEME_INVALID = -1,
+-    SCHEME_BASIC,
+-    SCHEME_NTLM,
+-    SCHEME_PASSPORT,
+-    SCHEME_DIGEST,
+-    SCHEME_NEGOTIATE,
+-    SCHEME_MAX
+-};
+-
+ struct authinfo
+ {
+     enum auth_scheme scheme;
+@@ -267,6 +279,7 @@ struct request
+     DWORD num_headers;
+     struct authinfo *authinfo;
+     struct authinfo *proxy_authinfo;
++    BOOL in_handshake; /* the next message of a login has to be sent over the same connection */
+     struct queue queue;
+     struct
+     {
+-- 
+2.43.0
+

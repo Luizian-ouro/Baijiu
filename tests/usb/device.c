@@ -117,7 +117,7 @@ static struct endpoint *get_ep(uint8_t address)
 
 #define WORD(x) (uint8_t)(x), (uint8_t)((x) >> 8)
 #define DWORD(x) WORD(x), WORD((x) >> 16)
-#define CONFIG(size, interfaces) 9, USB_DT_CONFIG, WORD(size), interfaces, 1, 0, 0x80, 50
+#define CONFIG(size, interfaces) 9, USB_DT_CONFIG, WORD(size), interfaces, 1, 0, 0xa0, 50
 #define INTERFACE(number, setting, eps, name) 9, USB_DT_INTERFACE, number, setting, eps, 0xff, 0, 0, name
 #define ENDPOINT(address, type, size, interval) 7, USB_DT_ENDPOINT, address, type, WORD(size), interval
 #define BULK_PAIR(out, in) ENDPOINT(out, 2, PACKET_SIZE, 0), ENDPOINT(in, 2, PACKET_SIZE, 0)

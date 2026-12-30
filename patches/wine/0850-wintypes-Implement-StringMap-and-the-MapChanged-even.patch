@@ -1,0 +1,1118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 01:59:53 +0000
+Subject: [PATCH] wintypes: Implement StringMap and the MapChanged event.
+
+The second half of a split view had the entries of the first one, GetMany()
+reported more items than it returned and did not advance.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/wintypes/classes.idl                  |   1 +
+ dlls/wintypes/main.c                       |   2 +
+ dlls/wintypes/map.c                        |  80 ++++--
+ dlls/wintypes/private.h                    |   6 +-
+ dlls/wintypes/propertyset.c                | 296 +++++++++++++++++---
+ dlls/wintypes/tests/wintypes.c             | 297 +++++++++++++++++++++
+ include/windows.foundation.collections.idl |   2 +-
+ include/windows.foundation.idl             |  15 ++
+ 8 files changed, 638 insertions(+), 61 deletions(-)
+
+diff --git a/dlls/wintypes/classes.idl b/dlls/wintypes/classes.idl
+index 3bc12245..8dd6dd2c 100644
+--- a/dlls/wintypes/classes.idl
++++ b/dlls/wintypes/classes.idl
+@@ -31,6 +31,7 @@ namespace Windows.Foundation {
+ }
+ namespace Windows.Foundation.Collections {
+     runtimeclass PropertySet;
++    runtimeclass StringMap;
+     runtimeclass ValueSet;
+ }
+ namespace Windows.Foundation.Metadata {
+diff --git a/dlls/wintypes/main.c b/dlls/wintypes/main.c
+index 8f8441f9..89f2d3e1 100644
+--- a/dlls/wintypes/main.c
++++ b/dlls/wintypes/main.c
+@@ -1844,6 +1844,8 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
+         IActivationFactory_AddRef((*factory = &property_value_statics.IActivationFactory_iface));
+     if (!wcscmp(buffer, L"Windows.Foundation.Collections.PropertySet"))
+         IActivationFactory_AddRef((*factory = property_set_factory));
++    if (!wcscmp(buffer, L"Windows.Foundation.Collections.StringMap"))
++        IActivationFactory_AddRef((*factory = string_map_factory));
+     if (!wcscmp(buffer, L"Windows.Foundation.Collections.ValueSet"))
+         IActivationFactory_AddRef((*factory = value_set_factory));
+     if (!wcscmp(buffer, L"Windows.Storage.Streams.Buffer"))
+diff --git a/dlls/wintypes/map.c b/dlls/wintypes/map.c
+index c9ff2516..dbe033d2 100644
+--- a/dlls/wintypes/map.c
++++ b/dlls/wintypes/map.c
+@@ -30,26 +30,35 @@ struct map_entry
+     IInspectable *value;
+ };
+ 
+-static HRESULT map_entry_init( HSTRING key, IInspectable *value, struct map_entry *entry )
++/* a value is an object or a string */
++static HRESULT map_value_copy( IInspectable **dst, IInspectable *src, BOOL strings )
++{
++    if (strings) return WindowsDuplicateString( (HSTRING)src, (HSTRING *)dst );
++    if ((*dst = src)) IInspectable_AddRef( src );
++    return S_OK;
++}
++
++static HRESULT map_entry_init( HSTRING key, IInspectable *value, BOOL strings, struct map_entry *entry )
+ {
+     HRESULT hr;
+     if (FAILED(hr = WindowsDuplicateString( key, &entry->key ))) return hr;
+-    IInspectable_AddRef( (entry->value = value) );
+-    return S_OK;
++    if (FAILED(hr = map_value_copy( &entry->value, value, strings ))) WindowsDeleteString( entry->key );
++    return hr;
+ }
+ 
+-static void map_entry_copy( struct map_entry *dst, const struct map_entry *src )
++static void map_entry_copy( struct map_entry *dst, const struct map_entry *src, BOOL strings )
+ {
+     /* key has been duplicated already and further duplication cannot fail */
+     WindowsDuplicateString( src->key, &dst->key );
+-    IInspectable_AddRef( (dst->value = src->value) );
++    map_value_copy( &dst->value, src->value, strings );
+ }
+ 
+-static void map_entry_clear( struct map_entry *entry )
++static void map_entry_clear( struct map_entry *entry, BOOL strings )
+ {
+     WindowsDeleteString( entry->key );
+     entry->key = NULL;
+-    IInspectable_Release( entry->value );
++    if (strings) WindowsDeleteString( (HSTRING)entry->value );
++    else if (entry->value) IInspectable_Release( entry->value );
+     entry->value = NULL;
+ }
+ 
+@@ -76,6 +85,7 @@ struct pair
+ {
+     IKeyValuePair_HSTRING_IInspectable IKeyValuePair_HSTRING_IInspectable_iface;
+     const GUID *iid;
++    BOOL strings;
+     LONG ref;
+ 
+     struct map_entry entry;
+@@ -123,7 +133,7 @@ static ULONG WINAPI pair_Release( IKeyValuePair_HSTRING_IInspectable *iface )
+ 
+     if (!ref)
+     {
+-        map_entry_clear( &impl->entry );
++        map_entry_clear( &impl->entry, impl->strings );
+         free( impl );
+     }
+ 
+@@ -159,8 +169,7 @@ static HRESULT WINAPI pair_get_Value( IKeyValuePair_HSTRING_IInspectable *iface,
+ {
+     struct pair *impl = impl_from_IKeyValuePair_HSTRING_IInspectable( iface );
+     TRACE( "iface %p, value %p\n", iface, value );
+-    IInspectable_AddRef( (*value = impl->entry.value) );
+-    return S_OK;
++    return map_value_copy( value, impl->entry.value, impl->strings );
+ }
+ 
+ static const IKeyValuePair_HSTRING_IInspectableVtbl pair_vtbl =
+@@ -177,15 +186,16 @@ static const IKeyValuePair_HSTRING_IInspectableVtbl pair_vtbl =
+     pair_get_Value,
+ };
+ 
+-static HRESULT pair_create( const GUID *iid, struct map_entry *entry, IKeyValuePair_HSTRING_IInspectable **out )
++static HRESULT pair_create( const struct map_iids *iids, struct map_entry *entry, IKeyValuePair_HSTRING_IInspectable **out )
+ {
+     struct pair *pair;
+ 
+     if (!(pair = calloc(1, sizeof(*pair)))) return E_OUTOFMEMORY;
+     pair->IKeyValuePair_HSTRING_IInspectable_iface.lpVtbl = &pair_vtbl;
+-    pair->iid = iid;
++    pair->iid = iids->pair;
++    pair->strings = iids->strings;
+     pair->ref = 1;
+-    map_entry_copy( &pair->entry, entry );
++    map_entry_copy( &pair->entry, entry, iids->strings );
+ 
+     *out = &pair->IKeyValuePair_HSTRING_IInspectable_iface;
+     return S_OK;
+@@ -308,7 +318,7 @@ static HRESULT WINAPI iterator_get_Current( IIterator_IKeyValuePair_HSTRING_IIns
+ 
+     if (FAILED(hr = map_view_check_serial( impl->view ))) return hr;
+     if (impl->index >= impl->view->size) return E_BOUNDS;
+-    return pair_create( impl->view->map->iids.pair, impl->view->entries + impl->index, value );
++    return pair_create( &impl->view->map->iids, impl->view->entries + impl->index, value );
+ }
+ 
+ static HRESULT WINAPI iterator_get_HasCurrent( IIterator_IKeyValuePair_HSTRING_IInspectable *iface, boolean *value )
+@@ -338,21 +348,21 @@ static HRESULT WINAPI iterator_GetMany( IIterator_IKeyValuePair_HSTRING_IInspect
+ {
+     struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IInspectable( iface );
+     HRESULT hr;
+-    int len;
++    UINT32 len;
+ 
+     TRACE( "iface %p, items_size %u, items %p, count %p\n", iface, items_size, items, count );
+ 
+     if (FAILED(hr = map_view_check_serial( impl->view ))) return hr;
+-    if ((len = impl->view->size - impl->index) < 0) return E_BOUNDS;
++    len = min( impl->view->size - impl->index, items_size );
+     for (UINT32 i = 0; i < len; ++i)
+     {
+-        if (i >= items_size) break;
+-        if (FAILED(hr = pair_create( impl->view->map->iids.pair, impl->view->entries + impl->index + i, items + i )))
++        if (FAILED(hr = pair_create( &impl->view->map->iids, impl->view->entries + impl->index + i, items + i )))
+         {
+             while (i) IKeyValuePair_HSTRING_IInspectable_Release( items[--i] );
+             return hr;
+         }
+     }
++    impl->index += len;
+     *count = len;
+     return S_OK;
+ }
+@@ -421,6 +431,7 @@ static ULONG WINAPI map_view_Release( IMapView_HSTRING_IInspectable *iface )
+ 
+     if (!ref)
+     {
++        while (impl->size) map_entry_clear( impl->entries + --impl->size, impl->map->iids.strings );
+         IMap_HSTRING_IInspectable_Release( &impl->map->IMap_HSTRING_IInspectable_iface );
+         free( impl );
+     }
+@@ -456,8 +467,7 @@ static HRESULT WINAPI map_view_Lookup( IMapView_HSTRING_IInspectable *iface, HST
+ 
+     if (FAILED(hr = map_view_check_serial( impl ))) return hr;
+     if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order )) || order) return E_BOUNDS;
+-    IInspectable_AddRef( (*value = entry->value ));
+-    return S_OK;
++    return map_value_copy( value, entry->value, impl->map->iids.strings );
+ }
+ 
+ static HRESULT WINAPI map_view_get_Size( IMapView_HSTRING_IInspectable *iface, UINT32 *value )
+@@ -570,7 +580,8 @@ static HRESULT map_view_create( struct map *map, UINT first, UINT count, IMapVie
+     view->map = map;
+     view->serial = map->serial;
+ 
+-    for (UINT32 i = 0; i < count; ++i) map_entry_copy( view->entries + view->size++, map->entries + i );
++    for (UINT32 i = 0; i < count; ++i)
++        map_entry_copy( view->entries + view->size++, map->entries + first + i, map->iids.strings );
+ 
+     *out = &view->IMapView_HSTRING_IInspectable_iface;
+     return S_OK;
+@@ -677,8 +688,7 @@ static HRESULT WINAPI map_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key,
+     TRACE( "iface %p, key %s, value %p\n", iface, debugstr_hstring( key ), value );
+ 
+     if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order )) || order) return E_BOUNDS;
+-    IInspectable_AddRef( (*value = entry->value ));
+-    return S_OK;
++    return map_value_copy( value, entry->value, impl->iids.strings );
+ }
+ 
+ static HRESULT WINAPI map_get_Size( IMap_HSTRING_IInspectable *iface, UINT32 *size )
+@@ -730,9 +740,9 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
+     }
+ 
+     if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order ))) return E_OUTOFMEMORY;
+-    if (FAILED(hr = map_entry_init( key, value, &copy ))) return hr;
++    if (FAILED(hr = map_entry_init( key, value, impl->iids.strings, &copy ))) return hr;
+ 
+-    if ((*replaced = !order)) map_entry_clear( entry );
++    if ((*replaced = !order)) map_entry_clear( entry, impl->iids.strings );
+     else memmove( entry + 1, entry, (impl->entries + impl->size++ - entry) * sizeof(*impl->entries) );
+     *entry = copy;
+ 
+@@ -749,7 +759,7 @@ static HRESULT WINAPI map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key
+     TRACE( "iface %p, key %s\n", iface, debugstr_hstring( key ) );
+ 
+     if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order )) || order) return E_BOUNDS;
+-    map_entry_clear( entry );
++    map_entry_clear( entry, impl->iids.strings );
+     memmove( entry, entry + 1, (impl->entries + --impl->size - entry) * sizeof(*impl->entries) );
+ 
+     InterlockedIncrement64( &impl->serial );
+@@ -768,7 +778,7 @@ static HRESULT WINAPI map_Clear( IMap_HSTRING_IInspectable *iface )
+     impl->capacity = 0;
+     impl->size = 0;
+ 
+-    while (size) map_entry_clear( entries + --size );
++    while (size) map_entry_clear( entries + --size, impl->iids.strings );
+     free( entries );
+ 
+     InterlockedIncrement64( &impl->serial );
+@@ -802,11 +812,16 @@ static HRESULT WINAPI iterable_First( IIterable_IKeyValuePair_HSTRING_IInspectab
+     struct map *impl = impl_from_IIterable_IKeyValuePair_HSTRING_IInspectable( iface );
+     IIterable_IKeyValuePair_HSTRING_IInspectable *iterable;
+     IMapView_HSTRING_IInspectable *view;
++    IMap_HSTRING_IInspectable *map;
+     HRESULT hr;
+ 
+     TRACE( "iface %p, value %p.\n", iface, value );
+ 
+-    if (FAILED(hr = IMap_HSTRING_IInspectable_GetView( &impl->IMap_HSTRING_IInspectable_iface, &view ))) return hr;
++    /* the outer object may have a lock */
++    if (FAILED(hr = IInspectable_QueryInterface( impl->IInspectable_outer, impl->iids.map, (void **)&map ))) return hr;
++    hr = IMap_HSTRING_IInspectable_GetView( map, &view );
++    IMap_HSTRING_IInspectable_Release( map );
++    if (FAILED(hr)) return hr;
+ 
+     hr = IMapView_HSTRING_IInspectable_QueryInterface( view, impl->iids.iterable, (void **)&iterable );
+     IMapView_HSTRING_IInspectable_Release( view );
+@@ -858,6 +873,7 @@ struct locked_map
+     LONG ref;
+ 
+     SRWLOCK lock;
++    map_changed_callback changed;
+     IInspectable *inner;
+     IMap_HSTRING_IInspectable *inner_map;
+ };
+@@ -1007,6 +1023,8 @@ static HRESULT WINAPI locked_map_Insert( IMap_HSTRING_IInspectable *iface, HSTRI
+     AcquireSRWLockExclusive( &impl->lock );
+     hr = IMap_HSTRING_IInspectable_Insert( impl->inner_map, key, value, replaced );
+     ReleaseSRWLockExclusive( &impl->lock );
++    if (SUCCEEDED(hr) && impl->changed)
++        impl->changed( impl->IInspectable_outer, *replaced ? CollectionChange_ItemChanged : CollectionChange_ItemInserted, key );
+ 
+     return hr;
+ }
+@@ -1019,6 +1037,7 @@ static HRESULT WINAPI locked_map_Remove( IMap_HSTRING_IInspectable *iface, HSTRI
+     AcquireSRWLockExclusive( &impl->lock );
+     hr = IMap_HSTRING_IInspectable_Remove( impl->inner_map, key );
+     ReleaseSRWLockExclusive( &impl->lock );
++    if (SUCCEEDED(hr) && impl->changed) impl->changed( impl->IInspectable_outer, CollectionChange_ItemRemoved, key );
+ 
+     return hr;
+ }
+@@ -1031,6 +1050,7 @@ static HRESULT WINAPI locked_map_Clear( IMap_HSTRING_IInspectable *iface )
+     AcquireSRWLockExclusive( &impl->lock );
+     hr = IMap_HSTRING_IInspectable_Clear( impl->inner_map );
+     ReleaseSRWLockExclusive( &impl->lock );
++    if (SUCCEEDED(hr) && impl->changed) impl->changed( impl->IInspectable_outer, CollectionChange_Reset, NULL );
+ 
+     return hr;
+ }
+@@ -1055,7 +1075,8 @@ static const IMap_HSTRING_IInspectableVtbl locked_map_vtbl =
+     locked_map_Clear,
+ };
+ 
+-HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *outer, IInspectable **out )
++HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *outer, map_changed_callback changed,
++                                   IInspectable **out )
+ {
+     struct locked_map *impl;
+     HRESULT hr;
+@@ -1066,6 +1087,7 @@ HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *ou
+     impl->IInspectable_iface.lpVtbl = &locked_map_inner_vtbl;
+     impl->IMap_HSTRING_IInspectable_iface.lpVtbl = &locked_map_vtbl;
+     impl->IInspectable_outer = outer ? outer : &impl->IInspectable_iface;
++    impl->changed = changed;
+     impl->iids = *iids;
+     impl->ref = 1;
+ 
+diff --git a/dlls/wintypes/private.h b/dlls/wintypes/private.h
+index 0494081c..d51e6799 100644
+--- a/dlls/wintypes/private.h
++++ b/dlls/wintypes/private.h
+@@ -46,14 +46,18 @@ struct map_iids
+     const GUID *iterable;
+     const GUID *iterator;
+     const GUID *pair;
++    BOOL strings;  /* the values are strings instead of objects */
+ };
++typedef void (*map_changed_callback)( IInspectable *outer, CollectionChange change, HSTRING key );
+ extern HRESULT single_threaded_map_create( const struct map_iids *iids, IInspectable *outer, IInspectable **out );
+-extern HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *outer, IInspectable **out );
++extern HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *outer, map_changed_callback changed,
++                                          IInspectable **out );
+ 
+ extern IActivationFactory *data_writer_activation_factory;
+ extern IActivationFactory *buffer_activation_factory;
+ extern IActivationFactory *deferral_activation_factory;
+ extern IActivationFactory *property_set_factory;
++extern IActivationFactory *string_map_factory;
+ extern IActivationFactory *value_set_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+diff --git a/dlls/wintypes/propertyset.c b/dlls/wintypes/propertyset.c
+index 598408c0..505efcef 100644
+--- a/dlls/wintypes/propertyset.c
++++ b/dlls/wintypes/propertyset.c
+@@ -20,22 +20,164 @@
+ #include <winstring.h>
+ #include <objbase.h>
+ #include <wine/debug.h>
++#include <wine/list.h>
+ #include <activation.h>
+ 
+ #include "private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL( wintypes );
+ 
++/* These classes only differ in their names and in the types of their values. IPropertySet has no methods. */
++struct propertyset_class
++{
++    const WCHAR *name;
++    const GUID *property_set;
++    const GUID *observable;
++    struct map_iids map;
++};
++
++struct map_handler
++{
++    struct list entry;
++    IMapChangedEventHandler_HSTRING_IInspectable *handler;
++    INT64 token;
++};
++
+ struct propertyset
+ {
+     IPropertySet IPropertySet_iface;
+     IObservableMap_HSTRING_IInspectable IObservableMap_HSTRING_IInspectable_iface;
+     LONG ref;
+ 
+-    const WCHAR *class_name;
++    const struct propertyset_class *class;
+     IInspectable *map_inner;
++
++    SRWLOCK lock;
++    struct list handlers;
++    INT64 next_token;
+ };
+ 
++struct map_changed_args
++{
++    IMapChangedEventArgs_HSTRING IMapChangedEventArgs_HSTRING_iface;
++    LONG ref;
++
++    CollectionChange change;
++    HSTRING key;
++};
++
++static struct map_changed_args *impl_from_IMapChangedEventArgs( IMapChangedEventArgs_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct map_changed_args, IMapChangedEventArgs_HSTRING_iface );
++}
++
++static HRESULT WINAPI map_changed_args_QueryInterface( IMapChangedEventArgs_HSTRING *iface, REFIID iid, void **out )
++{
++    TRACE( "(%p, %s, %p)\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMapChangedEventArgs_HSTRING ))
++    {
++        IMapChangedEventArgs_HSTRING_AddRef( (*out = iface) );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI map_changed_args_AddRef( IMapChangedEventArgs_HSTRING *iface )
++{
++    struct map_changed_args *impl = impl_from_IMapChangedEventArgs( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI map_changed_args_Release( IMapChangedEventArgs_HSTRING *iface )
++{
++    struct map_changed_args *impl = impl_from_IMapChangedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->key );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI map_changed_args_GetIids( IMapChangedEventArgs_HSTRING *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "(%p, %p, %p) stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI map_changed_args_GetRuntimeClassName( IMapChangedEventArgs_HSTRING *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.Foundation.Collections.IMapChangedEventArgs`1<String>";
++
++    TRACE( "(%p, %p)\n", iface, class_name );
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI map_changed_args_GetTrustLevel( IMapChangedEventArgs_HSTRING *iface, TrustLevel *trust_level )
++{
++    FIXME( "(%p, %p) stub!\n", iface, trust_level );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI map_changed_args_get_CollectionChange( IMapChangedEventArgs_HSTRING *iface, CollectionChange *value )
++{
++    struct map_changed_args *impl = impl_from_IMapChangedEventArgs( iface );
++
++    TRACE( "(%p, %p)\n", iface, value );
++    *value = impl->change;
++    return S_OK;
++}
++
++static HRESULT WINAPI map_changed_args_get_Key( IMapChangedEventArgs_HSTRING *iface, HSTRING *value )
++{
++    struct map_changed_args *impl = impl_from_IMapChangedEventArgs( iface );
++
++    TRACE( "(%p, %p)\n", iface, value );
++    return WindowsDuplicateString( impl->key, value );
++}
++
++static const IMapChangedEventArgs_HSTRINGVtbl map_changed_args_vtbl =
++{
++    /* IUnknown */
++    map_changed_args_QueryInterface,
++    map_changed_args_AddRef,
++    map_changed_args_Release,
++    /* IInspectable */
++    map_changed_args_GetIids,
++    map_changed_args_GetRuntimeClassName,
++    map_changed_args_GetTrustLevel,
++    /* IMapChangedEventArgs<HSTRING> */
++    map_changed_args_get_CollectionChange,
++    map_changed_args_get_Key,
++};
++
++static HRESULT map_changed_args_create( CollectionChange change, HSTRING key, IMapChangedEventArgs_HSTRING **out )
++{
++    struct map_changed_args *impl;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IMapChangedEventArgs_HSTRING_iface.lpVtbl = &map_changed_args_vtbl;
++    impl->ref = 1;
++    impl->change = change;
++    if (FAILED(hr = WindowsDuplicateString( key, &impl->key )))
++    {
++        free( impl );
++        return hr;
++    }
++    *out = &impl->IMapChangedEventArgs_HSTRING_iface;
++    return S_OK;
++}
++
+ static inline struct propertyset *impl_from_IPropertySet( IPropertySet *iface )
+ {
+     return CONTAINING_RECORD( iface, struct propertyset, IPropertySet_iface );
+@@ -50,13 +192,14 @@ static HRESULT STDMETHODCALLTYPE propertyset_QueryInterface( IPropertySet *iface
+     *out = NULL;
+     if (IsEqualGUID( iid, &IID_IUnknown ) ||
+         IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IPropertySet ))
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        (impl->class->property_set && IsEqualGUID( iid, impl->class->property_set )))
+     {
+         *out = iface;
+         IUnknown_AddRef( (IUnknown *)*out );
+         return S_OK;
+     }
+-    else if (IsEqualGUID( iid, &IID_IObservableMap_HSTRING_IInspectable ))
++    else if (IsEqualGUID( iid, impl->class->observable ))
+     {
+         *out = &impl->IObservableMap_HSTRING_IInspectable_iface;
+         IUnknown_AddRef( (IUnknown *)*out );
+@@ -86,8 +229,15 @@ static ULONG STDMETHODCALLTYPE propertyset_Release( IPropertySet *iface )
+ 
+     if (!ref)
+     {
++        struct map_handler *handler, *next;
++
+         /* guard against re-entry if inner releases an outer iface */
+         InterlockedIncrement( &impl->ref );
++        LIST_FOR_EACH_ENTRY_SAFE( handler, next, &impl->handlers, struct map_handler, entry )
++        {
++            IMapChangedEventHandler_HSTRING_IInspectable_Release( handler->handler );
++            free( handler );
++        }
+         IInspectable_Release( impl->map_inner );
+         free( impl );
+     }
+@@ -106,7 +256,7 @@ static HRESULT STDMETHODCALLTYPE propertyset_GetRuntimeClassName( IPropertySet *
+     struct propertyset *impl = impl_from_IPropertySet( iface );
+ 
+     TRACE( "(%p, %p)\n", iface, class_name );
+-    return WindowsCreateString( impl->class_name, wcslen( impl->class_name ), class_name );
++    return WindowsCreateString( impl->class->name, wcslen( impl->class->name ), class_name );
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE propertyset_GetTrustLevel( IPropertySet *iface, TrustLevel *trust_level )
+@@ -133,14 +283,46 @@ static HRESULT STDMETHODCALLTYPE propertyset_IObservableMap_add_MapChanged( IObs
+                                                                             IMapChangedEventHandler_HSTRING_IInspectable *handler,
+                                                                             EventRegistrationToken *token )
+ {
+-    FIXME( "(%p, %p, %p) stub!\n", iface, handler, token );
+-    return E_NOTIMPL;
++    struct propertyset *impl = impl_from_IObservableMap_HSTRING_IInspectable( iface );
++    struct map_handler *entry;
++
++    TRACE( "(%p, %p, %p)\n", iface, handler, token );
++
++    token->value = 0;
++    if (!handler) return E_INVALIDARG;
++    if (!(entry = malloc( sizeof(*entry) ))) return E_OUTOFMEMORY;
++    IMapChangedEventHandler_HSTRING_IInspectable_AddRef( (entry->handler = handler) );
++
++    AcquireSRWLockExclusive( &impl->lock );
++    token->value = entry->token = ++impl->next_token;
++    list_add_tail( &impl->handlers, &entry->entry );
++    ReleaseSRWLockExclusive( &impl->lock );
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE propertyset_IObservableMap_remove_MapChanged( IObservableMap_HSTRING_IInspectable *iface, EventRegistrationToken token )
+ {
+-    FIXME( "(%p, %I64d) stub!\n", iface, token.value );
+-    return E_NOTIMPL;
++    struct propertyset *impl = impl_from_IObservableMap_HSTRING_IInspectable( iface );
++    struct map_handler *entry, *found = NULL;
++
++    TRACE( "(%p, %I64d)\n", iface, token.value );
++
++    AcquireSRWLockExclusive( &impl->lock );
++    LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct map_handler, entry )
++    {
++        if (entry->token != token.value) continue;
++        list_remove( &entry->entry );
++        found = entry;
++        break;
++    }
++    ReleaseSRWLockExclusive( &impl->lock );
++
++    if (found)
++    {
++        IMapChangedEventHandler_HSTRING_IInspectable_Release( found->handler );
++        free( found );
++    }
++    return S_OK;
+ }
+ 
+ const static IObservableMap_HSTRING_IInspectableVtbl propertyset_IObservableMap_vtbl =
+@@ -158,12 +340,41 @@ const static IObservableMap_HSTRING_IInspectableVtbl propertyset_IObservableMap_
+     propertyset_IObservableMap_remove_MapChanged,
+ };
+ 
++static void propertyset_changed( IInspectable *outer, CollectionChange change, HSTRING key )
++{
++    struct propertyset *impl = impl_from_IPropertySet( (IPropertySet *)outer );
++    IMapChangedEventHandler_HSTRING_IInspectable **handlers = NULL;
++    IMapChangedEventArgs_HSTRING *args;
++    struct map_handler *entry;
++    UINT count = 0, i = 0;
++
++    /* the handlers may add and remove handlers, and change the map */
++    AcquireSRWLockShared( &impl->lock );
++    if ((count = list_count( &impl->handlers )) && (handlers = malloc( count * sizeof(*handlers) )))
++    {
++        LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct map_handler, entry )
++            IMapChangedEventHandler_HSTRING_IInspectable_AddRef( (handlers[i++] = entry->handler) );
++    }
++    ReleaseSRWLockShared( &impl->lock );
++    if (!handlers) return;
++
++    if (FAILED(map_changed_args_create( change, key, &args ))) args = NULL;
++    for (i = 0; i < count; i++)
++    {
++        if (args) IMapChangedEventHandler_HSTRING_IInspectable_Invoke( handlers[i],
++                                                                      &impl->IObservableMap_HSTRING_IInspectable_iface, args );
++        IMapChangedEventHandler_HSTRING_IInspectable_Release( handlers[i] );
++    }
++    if (args) IMapChangedEventArgs_HSTRING_Release( args );
++    free( handlers );
++}
++
+ struct propertyset_factory
+ {
+     IActivationFactory IActivationFactory_iface;
+     LONG ref;
+ 
+-    const WCHAR *class_name;
++    const struct propertyset_class *class;
+ };
+ 
+ static inline struct propertyset_factory *impl_from_IActivationFactory( IActivationFactory *iface )
+@@ -214,7 +425,7 @@ static HRESULT STDMETHODCALLTYPE factory_GetRuntimeClassName( IActivationFactory
+     struct propertyset_factory *impl = impl_from_IActivationFactory( iface );
+ 
+     TRACE( "(%p, %p)\n", iface, class_name );
+-    return WindowsCreateString( impl->class_name, wcslen( impl->class_name ), class_name );
++    return WindowsCreateString( impl->class->name, wcslen( impl->class->name ), class_name );
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
+@@ -225,15 +436,6 @@ static HRESULT STDMETHODCALLTYPE factory_GetTrustLevel( IActivationFactory *ifac
+ 
+ static HRESULT STDMETHODCALLTYPE factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+ {
+-    static const struct map_iids iids =
+-    {
+-        .map = &IID_IMap_HSTRING_IInspectable,
+-        .view = &IID_IMapView_HSTRING_IInspectable,
+-        .iterable = &IID_IIterable_IKeyValuePair_HSTRING_IInspectable,
+-        .iterator = &IID_IIterator_IKeyValuePair_HSTRING_IInspectable,
+-        .pair = &IID_IKeyValuePair_HSTRING_IInspectable,
+-    };
+-
+     struct propertyset_factory *factory = impl_from_IActivationFactory( iface );
+     struct propertyset *impl;
+     HRESULT hr;
+@@ -247,9 +449,12 @@ static HRESULT STDMETHODCALLTYPE factory_ActivateInstance( IActivationFactory *i
+     impl->IPropertySet_iface.lpVtbl = &propertyset_vtbl;
+     impl->IObservableMap_HSTRING_IInspectable_iface.lpVtbl = &propertyset_IObservableMap_vtbl;
+     impl->ref = 1;
+-    impl->class_name = factory->class_name;
++    impl->class = factory->class;
++    InitializeSRWLock( &impl->lock );
++    list_init( &impl->handlers );
+ 
+-    if (FAILED(hr = multi_threaded_map_create( &iids, (IInspectable *)&impl->IPropertySet_iface, &impl->map_inner )))
++    if (FAILED(hr = multi_threaded_map_create( &impl->class->map, (IInspectable *)&impl->IPropertySet_iface,
++                                               propertyset_changed, &impl->map_inner )))
+     {
+         free( impl );
+         return hr;
+@@ -273,20 +478,51 @@ static const IActivationFactoryVtbl propertyset_factory_vtbl =
+     factory_ActivateInstance,
+ };
+ 
+-static struct propertyset_factory propertyset_factory =
++#define OBJECT_MAP_IIDS \
++    { \
++        .map = &IID_IMap_HSTRING_IInspectable, \
++        .view = &IID_IMapView_HSTRING_IInspectable, \
++        .iterable = &IID_IIterable_IKeyValuePair_HSTRING_IInspectable, \
++        .iterator = &IID_IIterator_IKeyValuePair_HSTRING_IInspectable, \
++        .pair = &IID_IKeyValuePair_HSTRING_IInspectable, \
++    }
++
++static const struct propertyset_class property_set_class =
+ {
+-    {&propertyset_factory_vtbl},
+-    1,
+-    L"Windows.Foundation.Collections.PropertySet"
++    .name = L"Windows.Foundation.Collections.PropertySet",
++    .property_set = &IID_IPropertySet,
++    .observable = &IID_IObservableMap_HSTRING_IInspectable,
++    .map = OBJECT_MAP_IIDS,
+ };
+ 
+-/* Windows only takes values that it can serialize into the second one */
+-static struct propertyset_factory valueset_factory =
++/* Windows only takes values that it can serialize into this one */
++static const struct propertyset_class value_set_class =
+ {
+-    {&propertyset_factory_vtbl},
+-    1,
+-    L"Windows.Foundation.Collections.ValueSet"
++    .name = L"Windows.Foundation.Collections.ValueSet",
++    .property_set = &IID_IPropertySet,
++    .observable = &IID_IObservableMap_HSTRING_IInspectable,
++    .map = OBJECT_MAP_IIDS,
+ };
+ 
++static const struct propertyset_class string_map_class =
++{
++    .name = L"Windows.Foundation.Collections.StringMap",
++    .observable = &IID_IObservableMap_HSTRING_HSTRING,
++    .map =
++    {
++        .map = &IID_IMap_HSTRING_HSTRING,
++        .view = &IID_IMapView_HSTRING_HSTRING,
++        .iterable = &IID_IIterable_IKeyValuePair_HSTRING_HSTRING,
++        .iterator = &IID_IIterator_IKeyValuePair_HSTRING_HSTRING,
++        .pair = &IID_IKeyValuePair_HSTRING_HSTRING,
++        .strings = TRUE,
++    },
++};
++
++static struct propertyset_factory propertyset_factory = {{&propertyset_factory_vtbl}, 1, &property_set_class};
++static struct propertyset_factory valueset_factory = {{&propertyset_factory_vtbl}, 1, &value_set_class};
++static struct propertyset_factory stringmap_factory = {{&propertyset_factory_vtbl}, 1, &string_map_class};
++
+ IActivationFactory *property_set_factory = &propertyset_factory.IActivationFactory_iface;
+ IActivationFactory *value_set_factory = &valueset_factory.IActivationFactory_iface;
++IActivationFactory *string_map_factory = &stringmap_factory.IActivationFactory_iface;
+diff --git a/dlls/wintypes/tests/wintypes.c b/dlls/wintypes/tests/wintypes.c
+index 67527939..912dddc3 100644
+--- a/dlls/wintypes/tests/wintypes.c
++++ b/dlls/wintypes/tests/wintypes.c
+@@ -1956,6 +1956,302 @@ static void test_DataWriter(void)
+     RoUninitialize();
+ }
+ 
++struct map_handler
++{
++    IMapChangedEventHandler_HSTRING_HSTRING iface;
++    LONG ref;
++    IObservableMap_HSTRING_HSTRING *remove_from;
++    EventRegistrationToken token;
++    unsigned int count;
++    CollectionChange change;
++    WCHAR key[16];
++};
++
++static HRESULT WINAPI map_handler_QueryInterface( IMapChangedEventHandler_HSTRING_HSTRING *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMapChangedEventHandler_HSTRING_HSTRING ))
++    {
++        IMapChangedEventHandler_HSTRING_HSTRING_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI map_handler_AddRef( IMapChangedEventHandler_HSTRING_HSTRING *iface )
++{
++    struct map_handler *handler = CONTAINING_RECORD( iface, struct map_handler, iface );
++    return InterlockedIncrement( &handler->ref );
++}
++
++static ULONG WINAPI map_handler_Release( IMapChangedEventHandler_HSTRING_HSTRING *iface )
++{
++    struct map_handler *handler = CONTAINING_RECORD( iface, struct map_handler, iface );
++    return InterlockedDecrement( &handler->ref );
++}
++
++static HRESULT WINAPI map_handler_Invoke( IMapChangedEventHandler_HSTRING_HSTRING *iface, IObservableMap_HSTRING_HSTRING *sender,
++                                          IMapChangedEventArgs_HSTRING *args )
++{
++    struct map_handler *handler = CONTAINING_RECORD( iface, struct map_handler, iface );
++    IMap_HSTRING_HSTRING *map;
++    UINT32 size;
++    HSTRING key;
++    HRESULT hr;
++
++    handler->count++;
++    hr = IMapChangedEventArgs_HSTRING_get_CollectionChange( args, &handler->change );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IMapChangedEventArgs_HSTRING_get_Key( args, &key );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    lstrcpynW( handler->key, WindowsGetStringRawBuffer( key, NULL ), ARRAY_SIZE(handler->key) );
++    WindowsDeleteString( key );
++
++    /* the map can be used in here */
++    hr = IObservableMap_HSTRING_HSTRING_QueryInterface( sender, &IID_IMap_HSTRING_HSTRING, (void **)&map );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IMap_HSTRING_HSTRING_get_Size( map, &size );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    IMap_HSTRING_HSTRING_Release( map );
++
++    if (handler->remove_from)
++    {
++        hr = IObservableMap_HSTRING_HSTRING_remove_MapChanged( handler->remove_from, handler->token );
++        ok( hr == S_OK, "got %#lx\n", hr );
++    }
++    return S_OK;
++}
++
++static const IMapChangedEventHandler_HSTRING_HSTRINGVtbl map_handler_vtbl =
++{
++    map_handler_QueryInterface,
++    map_handler_AddRef,
++    map_handler_Release,
++    map_handler_Invoke,
++};
++
++#define check_string( a, b ) check_string_( __LINE__, a, b )
++static void check_string_( unsigned int line, HSTRING string, const WCHAR *expect )
++{
++    const WCHAR *buffer = WindowsGetStringRawBuffer( string, NULL );
++    ok_(__FILE__, line)( !wcscmp( buffer, expect ), "got %s\n", debugstr_w( buffer ) );
++    WindowsDeleteString( string );
++}
++
++static void test_StringMap(void)
++{
++    static const WCHAR *class_name = RuntimeClass_Windows_Foundation_Collections_StringMap;
++    static const WCHAR *keys[] = {L"a", L"b", L"c"}, *values[] = {L"1", L"", L"three"};
++    struct map_handler handler = {{&map_handler_vtbl}, 1}, handler2 = {{&map_handler_vtbl}, 1};
++    IIterable_IKeyValuePair_HSTRING_HSTRING *iterable;
++    IIterator_IKeyValuePair_HSTRING_HSTRING *iterator;
++    IKeyValuePair_HSTRING_HSTRING *pair, *pairs[4];
++    IObservableMap_HSTRING_HSTRING *observable;
++    IMapView_HSTRING_HSTRING *view, *first, *second;
++    IInspectable *inspectable;
++    IMap_HSTRING_HSTRING *map;
++    HSTRING str, key, value;
++    IPropertySet *propset;
++    IUnknown *unk, *unk2;
++    boolean ret;
++    UINT32 size;
++    HRESULT hr;
++    int i;
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    WindowsCreateString( class_name, wcslen( class_name ), &str );
++    hr = RoActivateInstance( str, &inspectable );
++    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got %#lx\n", hr );
++    WindowsDeleteString( str );
++    if (hr != S_OK)
++    {
++        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( class_name ) );
++        RoUninitialize();
++        return;
++    }
++    hr = IInspectable_GetRuntimeClassName( inspectable, &str );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_string( str, class_name );
++
++    hr = IInspectable_QueryInterface( inspectable, &IID_IPropertySet, (void **)&propset );
++    ok( hr == E_NOINTERFACE, "got %#lx\n", hr );
++    check_interface( inspectable, &IID_IAgileObject, TRUE );
++    hr = IInspectable_QueryInterface( inspectable, &IID_IMap_HSTRING_HSTRING, (void **)&map );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IInspectable_QueryInterface( inspectable, &IID_IObservableMap_HSTRING_HSTRING, (void **)&observable );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IInspectable_QueryInterface( inspectable, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING, (void **)&iterable );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    IInspectable_QueryInterface( inspectable, &IID_IUnknown, (void **)&unk );
++    IMap_HSTRING_HSTRING_QueryInterface( map, &IID_IUnknown, (void **)&unk2 );
++    ok( unk == unk2, "got %p, %p\n", unk, unk2 );
++    IUnknown_Release( unk2 );
++    IIterable_IKeyValuePair_HSTRING_HSTRING_QueryInterface( iterable, &IID_IUnknown, (void **)&unk2 );
++    ok( unk == unk2, "got %p, %p\n", unk, unk2 );
++    IUnknown_Release( unk2 );
++    IUnknown_Release( unk );
++    IInspectable_Release( inspectable );
++
++    hr = IObservableMap_HSTRING_HSTRING_add_MapChanged( observable, &handler.iface, &handler.token );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( handler.token.value, "got no token\n" );
++    hr = IObservableMap_HSTRING_HSTRING_add_MapChanged( observable, &handler2.iface, &handler2.token );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( handler.token.value != handler2.token.value, "got the same token\n" );
++    handler2.remove_from = observable;
++
++    for (i = ARRAY_SIZE(keys) - 1; i >= 0; i--)
++    {
++        WindowsCreateString( keys[i], wcslen( keys[i] ), &key );
++        WindowsCreateString( values[i], wcslen( values[i] ), &value );
++        ret = TRUE;
++        hr = IMap_HSTRING_HSTRING_Insert( map, key, value, &ret );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( !ret, "got %d\n", ret );
++        WindowsDeleteString( key );
++        WindowsDeleteString( value );
++        ok( handler.change == CollectionChange_ItemInserted, "got %d\n", handler.change );
++        ok( !wcscmp( handler.key, keys[i] ), "got %s\n", debugstr_w( handler.key ) );
++    }
++    ok( handler.count == 3, "got %u\n", handler.count );
++    ok( handler2.count == 1, "got %u\n", handler2.count );
++    ok( handler2.ref == 1, "got %lu\n", handler2.ref );
++
++    hr = IMap_HSTRING_HSTRING_get_Size( map, &size );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( size == 3, "got %u\n", size );
++    hr = IMap_HSTRING_HSTRING_GetView( map, &view );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    for (i = 0; i < ARRAY_SIZE(keys); i++)
++    {
++        WindowsCreateString( keys[i], wcslen( keys[i] ), &key );
++        hr = IMap_HSTRING_HSTRING_Lookup( map, key, &value );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        check_string( value, values[i] );
++        hr = IMapView_HSTRING_HSTRING_Lookup( view, key, &value );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        check_string( value, values[i] );
++        WindowsDeleteString( key );
++    }
++    WindowsCreateString( L"d", 1, &key );
++    hr = IMap_HSTRING_HSTRING_Lookup( map, key, &value );
++    ok( hr == E_BOUNDS, "got %#lx\n", hr );
++    ret = TRUE;
++    hr = IMap_HSTRING_HSTRING_HasKey( map, key, &ret );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !ret, "got %d\n", ret );
++    hr = IMap_HSTRING_HSTRING_Remove( map, key );
++    ok( hr == E_BOUNDS, "got %#lx\n", hr );
++    ok( handler.count == 3, "got %u\n", handler.count );
++    WindowsDeleteString( key );
++
++    /* the halves of a view have all of its entries */
++    hr = IMapView_HSTRING_HSTRING_Split( view, &first, &second );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (first && second)
++    {
++        UINT32 size1, size2;
++
++        IMapView_HSTRING_HSTRING_get_Size( first, &size1 );
++        IMapView_HSTRING_HSTRING_get_Size( second, &size2 );
++        ok( size1 && size2 && size1 + size2 == 3, "got %u, %u\n", size1, size2 );
++        for (i = 0; i < ARRAY_SIZE(keys); i++)
++        {
++            boolean in_first = FALSE, in_second = FALSE;
++
++            WindowsCreateString( keys[i], wcslen( keys[i] ), &key );
++            IMapView_HSTRING_HSTRING_HasKey( first, key, &in_first );
++            IMapView_HSTRING_HSTRING_HasKey( second, key, &in_second );
++            ok( in_first != in_second, "%d: got %d, %d\n", i, in_first, in_second );
++            WindowsDeleteString( key );
++        }
++    }
++    if (first) IMapView_HSTRING_HSTRING_Release( first );
++    if (second) IMapView_HSTRING_HSTRING_Release( second );
++
++    hr = IIterable_IKeyValuePair_HSTRING_HSTRING_First( iterable, &iterator );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    for (i = 0; i < ARRAY_SIZE(keys); i++)
++    {
++        hr = IIterator_IKeyValuePair_HSTRING_HSTRING_get_HasCurrent( iterator, &ret );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( ret, "got %d\n", ret );
++        hr = IIterator_IKeyValuePair_HSTRING_HSTRING_get_Current( iterator, &pair );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        check_interface( pair, &IID_IKeyValuePair_HSTRING_HSTRING, TRUE );
++        IKeyValuePair_HSTRING_HSTRING_get_Key( pair, &key );
++        check_string( key, keys[i] );
++        IKeyValuePair_HSTRING_HSTRING_get_Value( pair, &value );
++        check_string( value, values[i] );
++        IKeyValuePair_HSTRING_HSTRING_Release( pair );
++        hr = IIterator_IKeyValuePair_HSTRING_HSTRING_MoveNext( iterator, &ret );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( ret == (i < 2), "got %d\n", ret );
++    }
++    IIterator_IKeyValuePair_HSTRING_HSTRING_Release( iterator );
++
++    hr = IIterable_IKeyValuePair_HSTRING_HSTRING_First( iterable, &iterator );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    size = 0xdeadbeef;
++    hr = IIterator_IKeyValuePair_HSTRING_HSTRING_GetMany( iterator, 2, pairs, &size );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( size == 2, "got %u\n", size );
++    for (i = 0; i < 2; i++) IKeyValuePair_HSTRING_HSTRING_Release( pairs[i] );
++    size = 0xdeadbeef;
++    hr = IIterator_IKeyValuePair_HSTRING_HSTRING_GetMany( iterator, 4, pairs, &size );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( size == 1, "got %u\n", size );
++    if (size == 1)
++    {
++        IKeyValuePair_HSTRING_HSTRING_get_Key( pairs[0], &key );
++        check_string( key, L"c" );
++        IKeyValuePair_HSTRING_HSTRING_Release( pairs[0] );
++    }
++
++    /* changes of the map make its views and iterators invalid */
++    WindowsCreateString( L"b", 1, &key );
++    WindowsCreateString( L"2", 1, &value );
++    ret = FALSE;
++    hr = IMap_HSTRING_HSTRING_Insert( map, key, value, &ret );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( ret, "got %d\n", ret );
++    WindowsDeleteString( value );
++    ok( handler.count == 4, "got %u\n", handler.count );
++    ok( handler.change == CollectionChange_ItemChanged, "got %d\n", handler.change );
++    hr = IMap_HSTRING_HSTRING_Lookup( map, key, &value );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_string( value, L"2" );
++    hr = IIterator_IKeyValuePair_HSTRING_HSTRING_get_Current( iterator, &pair );
++    ok( hr == E_CHANGED_STATE, "got %#lx\n", hr );
++    IIterator_IKeyValuePair_HSTRING_HSTRING_Release( iterator );
++    IMapView_HSTRING_HSTRING_Release( view );
++
++    hr = IMap_HSTRING_HSTRING_Remove( map, key );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( handler.count == 5, "got %u\n", handler.count );
++    ok( handler.change == CollectionChange_ItemRemoved, "got %d\n", handler.change );
++    ok( !wcscmp( handler.key, L"b" ), "got %s\n", debugstr_w( handler.key ) );
++    WindowsDeleteString( key );
++
++    hr = IMap_HSTRING_HSTRING_Clear( map );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( handler.count == 6, "got %u\n", handler.count );
++    ok( handler.change == CollectionChange_Reset, "got %d\n", handler.change );
++    ok( !handler.key[0], "got %s\n", debugstr_w( handler.key ) );
++    IMap_HSTRING_HSTRING_get_Size( map, &size );
++    ok( !size, "got %u\n", size );
++
++    IIterable_IKeyValuePair_HSTRING_HSTRING_Release( iterable );
++    IMap_HSTRING_HSTRING_Release( map );
++    IObservableMap_HSTRING_HSTRING_Release( observable );
++    ok( handler.ref == 1, "got %lu\n", handler.ref );
++
++    RoUninitialize();
++}
++
+ START_TEST(wintypes)
+ {
+     IsWow64Process(GetCurrentProcess(), &is_wow64);
+@@ -1967,5 +2263,6 @@ START_TEST(wintypes)
+     test_RoParseTypeName();
+     test_RoResolveNamespace();
+     test_IPropertySet();
++    test_StringMap();
+     test_DataWriter();
+ }
+diff --git a/include/windows.foundation.collections.idl b/include/windows.foundation.collections.idl
+index 2a8fd55b..631a1c7d 100644
+--- a/include/windows.foundation.collections.idl
++++ b/include/windows.foundation.collections.idl
+@@ -168,7 +168,7 @@ cpp_quote("#endif")
+             ]
+             interface IMapChangedEventArgs<T> : IInspectable
+             {
+-                [propget] HRESULT CollectionChanged([out, retval] Windows.Foundation.Collections.CollectionChange *value);
++                [propget] HRESULT CollectionChange([out, retval] Windows.Foundation.Collections.CollectionChange *value);
+                 [propget] HRESULT Key([out, retval] T *key);
+             }
+ 
+diff --git a/include/windows.foundation.idl b/include/windows.foundation.idl
+index 7fbb454d..c4ef35eb 100644
+--- a/include/windows.foundation.idl
++++ b/include/windows.foundation.idl
+@@ -31,6 +31,7 @@ namespace Windows.Foundation.Collections {
+     interface IPropertySet;
+ 
+     runtimeclass PropertySet;
++    runtimeclass StringMap;
+ 
+     declare {
+         interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING>;
+@@ -40,11 +41,13 @@ namespace Windows.Foundation.Collections {
+         interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING> *>;
+         interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *> *>;
+         interface Windows.Foundation.Collections.IMapChangedEventArgs<HSTRING>;
++        interface Windows.Foundation.Collections.MapChangedEventHandler<HSTRING, HSTRING>;
+         interface Windows.Foundation.Collections.MapChangedEventHandler<HSTRING, IInspectable *>;
+         interface Windows.Foundation.Collections.IMap<HSTRING, HSTRING>;
+         interface Windows.Foundation.Collections.IMap<HSTRING, IInspectable *>;
+         interface Windows.Foundation.Collections.IMapView<HSTRING, HSTRING>;
+         interface Windows.Foundation.Collections.IMapView<HSTRING, IInspectable *>;
++        interface Windows.Foundation.Collections.IObservableMap<HSTRING, HSTRING>;
+         interface Windows.Foundation.Collections.IObservableMap<HSTRING, IInspectable *>;
+     }
+ 
+@@ -73,6 +76,18 @@ namespace Windows.Foundation.Collections {
+         interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *> *>;
+     }
+ 
++    [
++        activatable(Windows.Foundation.FoundationContract, 1.0),
++        contract(Windows.Foundation.FoundationContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass StringMap
++    {
++        [default] interface Windows.Foundation.Collections.IMap<HSTRING, HSTRING>;
++        interface Windows.Foundation.Collections.IObservableMap<HSTRING, HSTRING>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING> *>;
++    }
++
+     [
+         activatable(Windows.Foundation.FoundationContract, 1.0),
+         contract(Windows.Foundation.FoundationContract, 1.0),
+-- 
+2.43.0
+

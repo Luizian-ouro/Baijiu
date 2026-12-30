@@ -1,0 +1,577 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 18:34:22 +0000
+Subject: [PATCH] ntdll: Don't copy the memory of a process that starts another
+ one.
+
+A process was created by two calls of fork(), and each of them copies the page tables of the parent and
+makes it copy each page that it writes to later. That's 60 ms for a program that uses 500 MB. Now the new
+process shares the memory until it runs the loader, like with vfork(). It must not change any memory
+until then, so arguments and environment get prepared in advance.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/loader.c       | 198 ++++++++++++++++++++++++---------
+ dlls/ntdll/unix/process.c      | 175 +++++++++++++++++++++--------
+ dlls/ntdll/unix/unix_private.h |  24 +++-
+ 3 files changed, 296 insertions(+), 101 deletions(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index d670875a..e9a055ae 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -555,79 +555,171 @@ char *get_alternate_wineloader( WORD machine )
+ }
+ 
+ 
+-static void preloader_exec( char **argv, WORD machine )
++/* add a way to run the loader, with and without the preloader */
++static void add_loader( struct loader_exec *exec, char *loader, WORD machine )
+ {
++    char *preloader = NULL;
++
+ #ifdef HAVE_WINE_PRELOADER
+ #if !defined(__arm__) && !defined(__aarch64__)
+-    const char *p;
++    char *p;
+ 
+     if (machine == IMAGE_FILE_MACHINE_AMD64
+-        && ((p = remove_tail( argv[1], "x86_64-unix/wine" )) || (p = remove_tail( argv[1], "i386-unix/wine64" ))))
++        && ((p = remove_tail( loader, "x86_64-unix/wine" )) || (p = remove_tail( loader, "i386-unix/wine64" ))))
+     {
+         /* there is no i386-unix directory in a build that runs 32-bit code through wow64 */
+-        char *orig = argv[1];
++        char *orig = loader;
+ 
+-        asprintf( &argv[0], "%si386-unix/wine64-preloader", p );
+-        asprintf( &argv[1], "%si386-unix/wine64", p );
+-        if (access( argv[1], X_OK ))
++        asprintf( &preloader, "%si386-unix/wine64-preloader", p );
++        asprintf( &loader, "%si386-unix/wine64", p );
++        if (access( loader, X_OK ))
+         {
+-            free( argv[1] );
+-            argv[1] = orig;
+-            asprintf( &argv[0], "%s-preloader", argv[1] );
++            free( preloader );
++            free( loader );
++            loader = orig;
++            asprintf( &preloader, "%s-preloader", loader );
+         }
++        else free( orig );
++        free( p );
+     }
+     else
+ #endif
+-        asprintf( &argv[0], "%s-preloader", argv[1] );
++        asprintf( &preloader, "%s-preloader", loader );
++#endif
++    exec->loaders[exec->count] = loader;
++    exec->preloaders[exec->count++] = preloader;
++}
+ 
+-#ifdef __APPLE__
++
++/***********************************************************************
++ *           unset_loader_env
++ */
++static void unset_loader_env( struct loader_exec *exec, const char *name )
++{
++    size_t len = strlen( name );
++    char **src, **dst;
++
++    for (src = dst = exec->env; *src; src++)
++        if (strncmp( *src, name, len ) || (*src)[len] != '=') *dst++ = *src;
++    *dst = NULL;
++}
++
++
++/***********************************************************************
++ *           set_loader_env
++ *
++ * Set a variable for the new process only. There may be LOADER_EXEC_ENV_COUNT of them.
++ * The string (NAME=value) must exist until the loader has been started.
++ */
++void set_loader_env( struct loader_exec *exec, char *str )
++{
++    size_t len = strchr( str, '=' ) + 1 - str;
++    char **env;
++
++    for (env = exec->env; *env; env++)
+     {
+-        posix_spawnattr_t attr;
+-        posix_spawnattr_init( &attr );
+-        posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC | _POSIX_SPAWN_DISABLE_ASLR );
+-        posix_spawn( NULL, argv[0], NULL, &attr, argv, *_NSGetEnviron() );
+-        posix_spawnattr_destroy( &attr );
++        if (strncmp( *env, str, len )) continue;
++        *env = str;
++        return;
+     }
+-#endif
+-    execv( argv[0], argv );
+-    free( argv[0] );
+-#endif
+-    execv( argv[1], argv + 1 );
++    env[0] = str;
++    env[1] = NULL;
+ }
+ 
+-/* exec the appropriate wine loader for the specified machine */
+-static NTSTATUS loader_exec( char **argv, WORD machine )
++
++/***********************************************************************
++ *           init_loader_exec
++ *
++ * Everything that needs memory gets done here already, for the process that calls run_loader() may
++ * share its memory with us.
++ * argv[0] and argv[1] must be reserved for the preloader and loader respectively.
++ */
++static void init_loader_exec( struct loader_exec *exec, char **argv, WORD machine )
+ {
+     static char noexec[] = "WINELOADERNOEXEC=1";
++    char *loader;
++    size_t count = 0;
+ 
+-    putenv( noexec );
++    memset( exec, 0, sizeof(*exec) );
++    exec->argv = argv;
+ 
+-    if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv, machine );
++    while (environ[count]) count++;
++    exec->env = malloc( (count + LOADER_EXEC_ENV_COUNT + 1) * sizeof(*exec->env) );
++    memcpy( exec->env, environ, count * sizeof(*exec->env) );
++    exec->env[count] = NULL;
++    set_loader_env( exec, noexec );
+ 
+-    argv[1] = strdup( wineloader );
+-    preloader_exec( argv, machine );
+-    return STATUS_INVALID_IMAGE_FORMAT;
++    if ((loader = get_alternate_wineloader( machine ))) add_loader( exec, loader, machine );
++    add_loader( exec, strdup( wineloader ), machine );
++}
++
++
++/***********************************************************************
++ *           run_loader
++ *
++ * This may be called after vfork(), so it must not change anything outside of exec.
++ */
++void run_loader( struct loader_exec *exec )
++{
++    char **argv = exec->argv;
++    unsigned int i;
++
++    for (i = 0; i < exec->count; i++)
++    {
++        argv[1] = exec->loaders[i];
++        if ((argv[0] = exec->preloaders[i]))
++        {
++#ifdef __APPLE__
++            posix_spawnattr_t attr;
++            posix_spawnattr_init( &attr );
++            posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC | _POSIX_SPAWN_DISABLE_ASLR );
++            posix_spawn( NULL, argv[0], NULL, &attr, argv, exec->env );
++            posix_spawnattr_destroy( &attr );
++#endif
++            execve( argv[0], argv, exec->env );
++        }
++        execve( argv[1], argv + 1, exec->env );
++    }
++}
++
++
++/***********************************************************************
++ *           free_loader_exec
++ */
++void free_loader_exec( struct loader_exec *exec )
++{
++    unsigned int i;
++
++    for (i = 0; i < exec->count; i++)
++    {
++        free( exec->preloaders[i] );
++        free( exec->loaders[i] );
++    }
++    free( exec->env );
++    free( exec->ld_preload );
++    free( exec->saved_ld_preload );
+ }
+ 
+ 
+ /***********************************************************************
+- *           exec_wineloader
++ *           prepare_wineloader
+  *
++ * Prepare the start of the loader for a new process.
+  * argv[0] and argv[1] must be reserved for the preloader and loader respectively.
+  */
+-NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info )
++void prepare_wineloader( struct loader_exec *exec, char **argv, int socketfd, const struct pe_image_info *pe_info )
+ {
+     WORD machine = pe_info->machine;
+     ULONGLONG res_start = pe_info->base;
+     ULONGLONG res_end = pe_info->base + pe_info->map_size;
+     const char *ld_preload = getenv( "LD_PRELOAD" );
+-    char preloader_reserve[64], socket_env[64];
+ 
+     if (pe_info->wine_fakedll) res_start = res_end = 0;
+     if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady)
+         machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+ 
+-    unsetenv( "WINE_LD_PRELOAD" );
++    init_loader_exec( exec, argv, machine );
++    unset_loader_env( exec, "WINE_LD_PRELOAD" );
+ 
+     /* HACK: Unset LD_PRELOAD before executing explorer.exe to disable buggy gameoverlayrenderer.so */
+     if (ld_preload && argv[2] && !strcmp( argv[2], "C:\\windows\\system32\\explorer.exe" ) &&
+@@ -635,15 +727,14 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info
+     {
+         static char const gorso[] = "gameoverlayrenderer.so";
+         static int gorso_len = sizeof(gorso) - 1;
+-        int len = strlen( ld_preload );
+-        char *next, *tmp, *env = malloc( sizeof("LD_PRELOAD=") + len );
++        char *next, *tmp;
+ 
+-        setenv( "EXPLORER_LD_PRELOAD", ld_preload, 1 );
+-        if (!env) return STATUS_NO_MEMORY;
+-        strcpy( env, "LD_PRELOAD=" );
+-        strcat( env, ld_preload );
++        asprintf( &exec->saved_ld_preload, "EXPLORER_LD_PRELOAD=%s", ld_preload );
++        asprintf( &exec->ld_preload, "LD_PRELOAD=%s", ld_preload );
++        set_loader_env( exec, exec->saved_ld_preload );
++        set_loader_env( exec, exec->ld_preload );
+ 
+-        tmp = env + 11;
++        tmp = exec->ld_preload + 11;
+         do
+         {
+             if (!(next = strchr( tmp, ':' ))) next = tmp + strlen( tmp );
+@@ -656,23 +747,18 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info
+             else tmp = next + 1;
+         }
+         while (*next);
+-
+-        putenv( env );
+-        ld_preload = NULL;
++    }
++    else if (ld_preload)
++    {
++        asprintf( &exec->saved_ld_preload, "WINE_LD_PRELOAD=%s", ld_preload );
++        set_loader_env( exec, exec->saved_ld_preload );
+     }
+ 
+-    if (ld_preload) setenv( "WINE_LD_PRELOAD", ld_preload, 1 );
+-
+-    signal( SIGPIPE, SIG_DFL );
+-
+-    snprintf( socket_env, sizeof(socket_env), "WINESERVERSOCKET=%u", socketfd );
+-    snprintf( preloader_reserve, sizeof(preloader_reserve), "WINEPRELOADRESERVE=%x%08x-%x%08x",
++    snprintf( exec->socket_env, sizeof(exec->socket_env), "WINESERVERSOCKET=%u", socketfd );
++    snprintf( exec->reserve_env, sizeof(exec->reserve_env), "WINEPRELOADRESERVE=%x%08x-%x%08x",
+              (UINT)(res_start >> 32), (UINT)res_start, (UINT)(res_end >> 32), (UINT)res_end );
+-
+-    putenv( preloader_reserve );
+-    putenv( socket_env );
+-
+-    return loader_exec( argv, machine );
++    set_loader_env( exec, exec->reserve_env );
++    set_loader_env( exec, exec->socket_env );
+ }
+ 
+ 
+@@ -2854,6 +2940,7 @@ static int pre_exec(void)
+ static void reexec_loader( int argc, char *argv[], char *extra_arg )
+ {
+     WORD machine = current_machine;
++    struct loader_exec exec;
+     char **new_argv;
+ 
+     /* have to exec if we have a preloader, or an argument, or if we are the initial wrapper */
+@@ -2874,7 +2961,8 @@ static void reexec_loader( int argc, char *argv[], char *extra_arg )
+     /* default to 32-bit loader to support 32-bit prefixes */
+     if (machine == IMAGE_FILE_MACHINE_AMD64) machine = IMAGE_FILE_MACHINE_I386;
+ 
+-    loader_exec( new_argv, machine );
++    init_loader_exec( &exec, new_argv, machine );
++    run_loader( &exec );
+     fatal_error( "could not exec the wine loader\n" );
+ }
+ 
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index eeeb6921..1ab23bfa 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -27,6 +27,10 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <pthread.h>
++#ifdef __linux__
++# include <sched.h>
++#endif
+ #include <signal.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -81,10 +85,10 @@ ULONG process_cookie = 0xdeadbeef;
+ 
+ static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
+ {
+-    char **argv, *arg, *src, *dst;
++    char **argv, *arg, *src, *dst, *str;
+     int argc, in_quotes = 0, bcount = 0, len = cmdline->Length / sizeof(WCHAR);
+ 
+-    if (!(src = malloc( len * 3 + 1 ))) return NULL;
++    if (!(src = str = malloc( len * 3 + 1 ))) return NULL;
+     len = ntdll_wcstoumbs( cmdline->Buffer, len, src, len * 3, FALSE );
+     src[len++] = 0;
+ 
+@@ -142,6 +146,7 @@ static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
+     *dst = 0;
+     argv[argc++] = arg;
+     argv[argc] = NULL;
++    free( str );
+     return argv;
+ }
+ 
+@@ -480,69 +485,146 @@ static BOOL is_unix_console_handle( HANDLE handle )
+ 
+ 
+ /***********************************************************************
+- *           spawn_process
++ *           set_driver_host_env
++ *
++ * Processes for kernel drivers keep the addresses free that programs use, see virtual.c
+  */
+-/* Processes for kernel drivers keep the addresses free that programs use, see virtual.c */
+-static void set_driver_host_env( const RTL_USER_PROCESS_PARAMETERS *params, const struct pe_image_info *pe_info )
++static void set_driver_host_env( const RTL_USER_PROCESS_PARAMETERS *params, const struct pe_image_info *pe_info,
++                                 struct loader_exec *exec )
+ {
++    static char env64[] = "WINEDRIVERHOST=64", env32[] = "WINEDRIVERHOST=32";
+     static const WCHAR nameW[] = {'\\','w','i','n','e','d','e','v','i','c','e','.','e','x','e'};
+     const UNICODE_STRING *path = &params->ImagePathName;
+     unsigned int len = path->Length / sizeof(WCHAR);
+ 
+     if (!is_win64 || !(pe_info->wine_builtin || pe_info->wine_fakedll) || len < ARRAY_SIZE(nameW)) return;
+     if (wcsnicmp( path->Buffer + len - ARRAY_SIZE(nameW), nameW, ARRAY_SIZE(nameW) )) return;
+-    setenv( "WINEDRIVERHOST", is_machine_64bit( pe_info->machine ) ? "64" : "32", 1 );
++    set_loader_env( exec, is_machine_64bit( pe_info->machine ) ? env64 : env32 );
+ }
+ 
++
++struct spawn_info
++{
++    struct loader_exec exec;
++    BOOL               detach;        /* not in the same session as the parent */
++    int                stdin_fd;
++    int                stdout_fd;
++    int                unixdir;
++    const char        *winedebug;
++    sigset_t           sigset;
++    void              *stack;         /* stack for the new process, NULL if it has its own memory */
++};
++
++#define SPAWN_STACK_SIZE 0x8000
++
++/***********************************************************************
++ *           exec_new_process
++ *
++ * Start the loader in the new process. This may share the memory of its parent.
++ */
++static int exec_new_process( void *arg )
++{
++    struct spawn_info *info = arg;
++
++    if (info->detach)
++    {
++        setsid();
++        set_stdio_fd( -1, -1 );  /* close stdin and stdout */
++        detach_stderr( info->winedebug );
++    }
++    else set_stdio_fd( info->stdin_fd, info->stdout_fd );
++
++    if (info->stdin_fd != -1 && info->stdin_fd != 0) close( info->stdin_fd );
++    if (info->stdout_fd != -1 && info->stdout_fd != 1) close( info->stdout_fd );
++
++    if (info->unixdir != -1)
++    {
++        fchdir( info->unixdir );
++        close( info->unixdir );
++    }
++
++    if (info->stack)
++    {
++        struct sigaction act;
++        int i;
++
++        /* our handlers must not run here once signals aren't blocked any more */
++        for (i = 1; i < NSIG; i++)
++        {
++            if (sigaction( i, NULL, &act ) || act.sa_handler == SIG_IGN || act.sa_handler == SIG_DFL) continue;
++            signal( i, SIG_DFL );
++        }
++    }
++    signal( SIGPIPE, SIG_DFL );
++    pthread_sigmask( SIG_SETMASK, &info->sigset, NULL );
++
++    run_loader( &info->exec );
++    _exit(1);
++}
++
++/***********************************************************************
++ *           create_child
++ *
++ * Create a child process. Copying the memory of a large process takes a long time, so on Linux the child
++ * shares it until it runs another program or exits, and we have to wait for that.
++ */
++static pid_t create_child( int (*func)(void *), struct spawn_info *info, unsigned int index )
++{
++    pid_t pid;
++
++#ifdef __linux__
++    if (info->stack)
++        return clone( func, (char *)info->stack + (index + 1) * SPAWN_STACK_SIZE,
++                      CLONE_VM | CLONE_VFORK | SIGCHLD, info );
++#endif
++    if (!(pid = fork())) _exit( func( info ));
++    return pid;
++}
++
++/* the process in between makes sure that nobody has to wait for the new one */
++static int create_grandchild( void *arg )
++{
++    _exit( create_child( exec_new_process, arg, 1 ) == -1 );
++}
++
++/***********************************************************************
++ *           spawn_process
++ */
+ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
+                                int unixdir, char *winedebug, const struct pe_image_info *pe_info )
+ {
+     NTSTATUS status = STATUS_SUCCESS;
+-    int stdin_fd = -1, stdout_fd = -1;
+-    pid_t pid;
++    struct spawn_info info = { .stdin_fd = -1, .stdout_fd = -1, .unixdir = unixdir, .winedebug = winedebug };
++    sigset_t sigset;
+     char **argv;
++    pid_t pid;
+ 
+-    if (wine_server_handle_to_fd( params->hStdInput, FILE_READ_DATA, &stdin_fd, NULL ) &&
++    if (!(argv = build_argv( &params->CommandLine, 2 ))) return STATUS_NO_MEMORY;
++
++    if (wine_server_handle_to_fd( params->hStdInput, FILE_READ_DATA, &info.stdin_fd, NULL ) &&
+         isatty(0) && is_unix_console_handle( params->hStdInput ))
+-        stdin_fd = 0;
++        info.stdin_fd = 0;
+ 
+-    if (wine_server_handle_to_fd( params->hStdOutput, FILE_WRITE_DATA, &stdout_fd, NULL ) &&
++    if (wine_server_handle_to_fd( params->hStdOutput, FILE_WRITE_DATA, &info.stdout_fd, NULL ) &&
+         isatty(1) && is_unix_console_handle( params->hStdOutput ))
+-        stdout_fd = 1;
+-
+-    if (!(pid = fork()))  /* child */
+-    {
+-        if (!(pid = fork()))  /* grandchild */
+-        {
+-            if ((peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
+-                params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
+-                params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW ||
+-                params->ConsoleHandle == NULL)
+-            {
+-                setsid();
+-                set_stdio_fd( -1, -1 );  /* close stdin and stdout */
+-                detach_stderr( winedebug );
+-            }
+-            else set_stdio_fd( stdin_fd, stdout_fd );
++        info.stdout_fd = 1;
+ 
+-            if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
+-            if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
++    info.detach = ((peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
++                   params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
++                   params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW ||
++                   params->ConsoleHandle == NULL);
+ 
+-            if (winedebug) putenv( winedebug );
+-            if (unixdir != -1)
+-            {
+-                fchdir( unixdir );
+-                close( unixdir );
+-            }
+-            argv = build_argv( &params->CommandLine, 2 );
+-            set_driver_host_env( params, pe_info );
++    prepare_wineloader( &info.exec, argv, socketfd, pe_info );
++    if (winedebug) set_loader_env( &info.exec, winedebug );
++    set_driver_host_env( params, pe_info, &info.exec );
+ 
+-            exec_wineloader( argv, socketfd, pe_info );
+-            _exit(1);
+-        }
+-
+-        _exit(pid == -1);
+-    }
++#ifdef __linux__
++    info.stack = malloc( 2 * SPAWN_STACK_SIZE );
++#endif
++    sigfillset( &sigset );
++    pthread_sigmask( SIG_BLOCK, &sigset, &info.sigset );
++    pid = create_child( create_grandchild, &info, 0 );
++    pthread_sigmask( SIG_SETMASK, &info.sigset, NULL );
+ 
+     if (pid != -1)
+     {
+@@ -554,8 +636,11 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+     }
+     else status = STATUS_NO_MEMORY;
+ 
+-    if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
+-    if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
++    if (info.stdin_fd != -1 && info.stdin_fd != 0) close( info.stdin_fd );
++    if (info.stdout_fd != -1 && info.stdout_fd != 1) close( info.stdout_fd );
++    free( info.stack );
++    free_loader_exec( &info.exec );
++    free( argv );
+     return status;
+ }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index c4b9185a..5ba9a901 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -249,7 +249,29 @@ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_
+                                   const RTL_USER_PROCESS_PARAMETERS *params,
+                                   const struct pe_image_info *pe_info, DWORD *info_size );
+ extern char *get_alternate_wineloader( WORD machine );
+-extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info );
++
++/* the variables that get set for a new process: WINELOADERNOEXEC, WINEPRELOADRESERVE, WINESERVERSOCKET,
++ * WINE_LD_PRELOAD or EXPLORER_LD_PRELOAD and LD_PRELOAD, WINEDEBUG, WINEDRIVERHOST */
++#define LOADER_EXEC_ENV_COUNT 7
++
++struct loader_exec
++{
++    char       **argv;
++    char       **env;
++    unsigned int count;          /* number of loaders to try */
++    char        *preloaders[2];
++    char        *loaders[2];
++    char        *ld_preload;
++    char        *saved_ld_preload;
++    char         socket_env[64];
++    char         reserve_env[64];
++};
++
++extern void prepare_wineloader( struct loader_exec *exec, char **argv, int socketfd,
++                                const struct pe_image_info *pe_info );
++extern void set_loader_env( struct loader_exec *exec, char *str );
++extern void run_loader( struct loader_exec *exec );
++extern void free_loader_exec( struct loader_exec *exec );
+ extern NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
+                               SECTION_IMAGE_INFORMATION *info, void **module, SIZE_T *size,
+                               ULONG_PTR limit_low, ULONG_PTR limit_high, off_t offset );
+-- 
+2.43.0
+

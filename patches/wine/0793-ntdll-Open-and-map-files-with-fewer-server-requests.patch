@@ -1,0 +1,1373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 18:14:28 +0000
+Subject: [PATCH] ntdll: Open and map files with fewer server requests.
+
+A program that starts loads some dozen builtin libraries, and each of them took
+twelve requests: create the file, create the section, query it (twice), get the
+fd, map, and close everything again. Add a request that opens a file and creates
+the section in one go, let the reply bring along the information and the fd that
+are necessary to map it, and let map_image_view close the section again.
+
+The server now also sends the fd and the information along with handles from
+create_mapping and open_mapping, and the fd with those from create_file if the
+access rights are good for more than changing the file's security or deleting it.
+They are kept only until the handle gets closed, like it was for fds before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/file.c         |   6 +
+ dlls/ntdll/unix/loader.c       |  45 ++---
+ dlls/ntdll/unix/server.c       |  34 ++++
+ dlls/ntdll/unix/sync.c         |  18 ++
+ dlls/ntdll/unix/unix_private.h |  16 +-
+ dlls/ntdll/unix/virtual.c      | 316 +++++++++++++++++++++++++--------
+ server/fd.c                    |  10 ++
+ server/file.c                  |  20 +++
+ server/file.h                  |   2 +
+ server/mapping.c               | 253 ++++++++++++++++----------
+ server/protocol.def            |  60 ++++++-
+ server/trace.c                 |  13 ++
+ tools/make_requests            |   4 +-
+ 13 files changed, 586 insertions(+), 211 deletions(-)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 680fb605..c1b3772d 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5582,12 +5582,15 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
+                          OBJECT_ATTRIBUTES *attr, ULONG attributes, ULONG sharing, ULONG disposition,
+                          ULONG options, void *ea_buffer, ULONG ea_length )
+ {
++    const ACCESS_MASK no_fd_access = DELETE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | SYNCHRONIZE;
+     struct object_attributes *objattr;
+     unsigned int status;
++    sigset_t sigset;
+     data_size_t len;
+ 
+     if ((status = alloc_object_attributes( attr, &objattr, &len ))) return status;
+ 
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+     SERVER_START_REQ( create_file )
+     {
+         req->access     = access;
+@@ -5595,12 +5598,15 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
+         req->create     = disposition;
+         req->options    = options;
+         req->attrs      = attributes;
++        req->want_fd    = !!(access & ~no_fd_access);
+         wine_server_add_data( req, objattr, len );
+         wine_server_add_data( req, unix_name, strlen(unix_name) );
+         status = wine_server_call( req );
+         *handle = wine_server_ptr_handle( reply->handle );
++        server_add_new_fd( *handle, &reply->fd );
+     }
+     SERVER_END_REQ;
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+     free( objattr );
+     return status;
+ }
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index af612908..6b704e06 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1627,34 +1627,16 @@ static inline char *prepend_build_dir_path( char *ptr, const char *ext, const ch
+  *
+  * Open a file for a new dll. Helper for open_builtin_pe_file.
+  */
+-static NTSTATUS open_dll_file( const char *name, OBJECT_ATTRIBUTES *attr, HANDLE *mapping )
++static NTSTATUS open_dll_file( const char *name, OBJECT_ATTRIBUTES *attr, HANDLE *mapping,
++                               struct pe_mapping_info **info )
+ {
+-    LARGE_INTEGER size;
+     NTSTATUS status;
+-    HANDLE handle;
+ 
+     /* most libraries are looked for in several directories */
+-    if (access( name, F_OK ) && (errno == ENOENT || errno == ENOTDIR)) return STATUS_DLL_NOT_FOUND;
++    if (access( name, F_OK )) return STATUS_DLL_NOT_FOUND;
+ 
+-    if ((status = open_unix_file( &handle, name, GENERIC_READ | SYNCHRONIZE, attr, 0,
+-                                  FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
+-                                  FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0 )))
+-    {
+-        if (status != STATUS_OBJECT_PATH_NOT_FOUND && status != STATUS_OBJECT_NAME_NOT_FOUND)
+-        {
+-            /* if the file exists but failed to open, report the error */
+-            struct stat st;
+-            if (!stat( name, &st )) return status;
+-        }
+-        /* otherwise continue searching */
+-        return STATUS_DLL_NOT_FOUND;
+-    }
+-
+-    size.QuadPart = 0;
+-    status = NtCreateSection( mapping, STANDARD_RIGHTS_REQUIRED | SECTION_QUERY |
+-                              SECTION_MAP_READ | SECTION_MAP_EXECUTE,
+-                              NULL, &size, PAGE_EXECUTE_READ, SEC_IMAGE, handle );
+-    NtClose( handle );
++    status = open_image_mapping( name, attr, mapping, info );
++    if (status == STATUS_OBJECT_PATH_NOT_FOUND || status == STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_DLL_NOT_FOUND;
+     return status;
+ }
+ 
+@@ -1667,17 +1649,14 @@ static NTSTATUS open_builtin_pe_file( const char *name, OBJECT_ATTRIBUTES *attr,
+                                       ULONG_PTR limit_low, ULONG_PTR limit_high,
+                                       WORD machine, BOOL prefer_native, off_t offset )
+ {
++    struct pe_mapping_info *pe_mapping;
+     NTSTATUS status;
+     HANDLE mapping;
+ 
+     *module = NULL;
+-    status = open_dll_file( name, attr, &mapping );
+-    if (!status)
+-    {
+-        status = virtual_map_builtin_module( mapping, module, size, image_info,
+-                                             limit_low, limit_high, machine, prefer_native, offset );
+-        NtClose( mapping );
+-    }
++    status = open_dll_file( name, attr, &mapping, &pe_mapping );
++    if (!status) status = virtual_map_builtin_module( mapping, pe_mapping, module, size, image_info,
++                                                      limit_low, limit_high, machine, prefer_native, offset );
+     return status;
+ }
+ 
+@@ -1990,6 +1969,7 @@ BOOL is_system_dir_path( const UNICODE_STRING *path, WORD *machine )
+ static NTSTATUS open_main_image( UNICODE_STRING *nt_name, void **module, SECTION_IMAGE_INFORMATION *info,
+                                  enum loadorder loadorder, USHORT machine )
+ {
++    struct pe_mapping_info *pe_mapping = NULL;
+     OBJECT_ATTRIBUTES attr;
+     SIZE_T size = 0;
+     char *unix_name;
+@@ -2013,16 +1993,15 @@ static NTSTATUS open_main_image( UNICODE_STRING *nt_name, void **module, SECTION
+                                   NULL, NULL, PAGE_EXECUTE_READ, SEC_IMAGE, handle );
+         NtClose( handle );
+     }
+-    else status = open_dll_file( unix_name, &attr, &mapping );
++    else status = open_dll_file( unix_name, &attr, &mapping, &pe_mapping );
+     if (!status)
+     {
+-        status = virtual_map_module( mapping, module, &size, info, 0, 0, machine );
++        status = virtual_map_module( mapping, pe_mapping, module, &size, info, 0, 0, machine );
+         if (status == STATUS_IMAGE_MACHINE_TYPE_MISMATCH && info->ComPlusNativeReady)
+         {
+             info->Machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+             status = STATUS_SUCCESS;
+         }
+-        NtClose( mapping );
+     }
+     else if (status == STATUS_INVALID_IMAGE_NOT_MZ && loadorder != LO_NATIVE && unix_name)
+     {
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 99819d96..0be8d920 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1406,6 +1406,38 @@ done:
+ }
+ 
+ 
++/***********************************************************************
++ *           server_add_new_fd
++ *
++ * Put the fd that the server may have sent along with a new handle into the cache.
++ * The caller must hold fd_cache_mutex since before the request.
++ */
++void server_add_new_fd( HANDLE handle, const struct handle_fd *info )
++{
++    obj_handle_t fd_handle;
++    int fd;
++
++    if (info->type == FD_TYPE_INVALID) return;
++    if ((fd = wine_server_receive_fd( &fd_handle )) == -1) return;
++    assert( wine_server_ptr_handle(fd_handle) == handle );
++    if (!add_fd_to_cache( handle, fd, info->type, info->access, info->options )) close( fd );
++}
++
++
++/***********************************************************************
++ *           server_forget_handle
++ *
++ * Remove a handle from the cache that is about to be closed along with another request.
++ * It must be one that no other thread knows of.
++ */
++void server_forget_handle( HANDLE handle )
++{
++    int fd = remove_fd_from_cache( handle );
++
++    if (fd != -1) close( fd );
++}
++
++
+ /***********************************************************************
+  *           wine_server_fd_to_handle
+  */
+@@ -2096,6 +2128,7 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+         fd = remove_fd_from_cache( source );
+         close_inproc_sync( source );
+         remove_registry_handle( source );
++        remove_new_mapping( source );
+     }
+ 
+     SERVER_START_REQ( dup_handle )
+@@ -2169,6 +2202,7 @@ NTSTATUS close_object( HANDLE handle )
+     fd = remove_fd_from_cache( handle );
+     close_inproc_sync( handle );
+     remove_registry_handle( handle );
++    remove_new_mapping( handle );
+ 
+     SERVER_START_REQ( close_handle )
+     {
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 1de3c703..30e096a7 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -3736,6 +3736,8 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
+     HANDLE section_file = 0;
+     data_size_t len;
+     struct object_attributes *objattr;
++    struct pe_mapping_info *pe_info = NULL;
++    sigset_t sigset;
+ 
+     *handle = 0;
+ 
+@@ -3765,6 +3767,9 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
+ 
+     for (;;)
+     {
++        if (sec_flags & SEC_IMAGE) pe_info = alloc_pe_mapping_info( NEW_MAPPING_INFO_SIZE );
++
++        server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+         SERVER_START_REQ( create_mapping )
+         {
+             req->access      = access;
+@@ -3773,10 +3778,14 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
+             req->file_access = file_access;
+             req->size        = size ? size->QuadPart : 0;
+             wine_server_add_data( req, objattr, len );
++            if (pe_info) wine_server_set_reply( req, &pe_info->image, NEW_MAPPING_INFO_SIZE );
+             ret = wine_server_call( req );
+             *handle = wine_server_ptr_handle( reply->handle );
++            server_add_new_fd( *handle, &reply->fd );
++            add_new_mapping( *handle, &reply->info, pe_info );
+         }
+         SERVER_END_REQ;
++        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+ 
+         /* it may be a file of a driver */
+         if (ret != STATUS_OBJECT_TYPE_MISMATCH || section_file || !file) break;
+@@ -3806,11 +3815,16 @@ NTSTATUS WINAPI NtCreateSectionEx( HANDLE *handle, ACCESS_MASK access, const OBJ
+  */
+ NTSTATUS WINAPI NtOpenSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
+ {
++    struct pe_mapping_info *pe_info;
+     unsigned int ret;
++    sigset_t sigset;
+ 
+     *handle = 0;
+     if ((ret = validate_open_object_attributes( attr ))) return ret;
+ 
++    pe_info = alloc_pe_mapping_info( NEW_MAPPING_INFO_SIZE );
++
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+     SERVER_START_REQ( open_mapping )
+     {
+         req->access     = access;
+@@ -3818,10 +3832,14 @@ NTSTATUS WINAPI NtOpenSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_
+         req->rootdir    = wine_server_obj_handle( attr->RootDirectory );
+         if (attr->ObjectName)
+             wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
++        if (pe_info) wine_server_set_reply( req, &pe_info->image, NEW_MAPPING_INFO_SIZE );
+         ret = wine_server_call( req );
+         *handle = wine_server_ptr_handle( reply->handle );
++        server_add_new_fd( *handle, &reply->fd );
++        add_new_mapping( *handle, &reply->info, pe_info );
+     }
+     SERVER_END_REQ;
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+     return ret;
+ }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 9592e16d..c045b3b7 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -277,6 +277,8 @@ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_ca
+ extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                                int *needs_close, enum server_fd_type *type, unsigned int *options );
+ extern void server_set_unix_fd_option( HANDLE handle, unsigned int option, BOOL value );
++extern void server_add_new_fd( HANDLE handle, const struct handle_fd *info );
++extern void server_forget_handle( HANDLE handle );
+ extern int wine_server_receive_fd( obj_handle_t *handle );
+ extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
+ extern size_t server_init_process(void);
+@@ -323,12 +325,18 @@ extern void *anon_mmap_alloc( size_t size, int prot );
+ extern void virtual_init(void);
+ extern ULONG_PTR get_system_affinity_mask(void);
+ extern void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
+-extern NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size,
+-                                            SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low,
++extern NTSTATUS open_image_mapping( const char *unix_name, const OBJECT_ATTRIBUTES *attr, HANDLE *mapping,
++                                    struct pe_mapping_info **info );
++extern NTSTATUS virtual_map_builtin_module( HANDLE mapping, struct pe_mapping_info *pe_mapping, void **module,
++                                            SIZE_T *size, SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low,
+                                             ULONG_PTR limit_high, WORD machine, BOOL prefer_native, off_t offset );
+-extern NTSTATUS virtual_map_module( HANDLE mapping, void **module, SIZE_T *size,
+-                                    SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low,
++extern NTSTATUS virtual_map_module( HANDLE mapping, struct pe_mapping_info *pe_mapping, void **module,
++                                    SIZE_T *size, SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low,
+                                     ULONG_PTR limit_high, USHORT machine );
++#define NEW_MAPPING_INFO_SIZE 4096  /* large enough for most images */
++extern struct pe_mapping_info *alloc_pe_mapping_info( SIZE_T size );
++extern void add_new_mapping( HANDLE handle, const struct mapping_info *info, struct pe_mapping_info *pe_info );
++extern void remove_new_mapping( HANDLE handle );
+ extern NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_name,
+                                              struct pe_image_info *info, void *so_handle );
+ extern NTSTATUS virtual_relocate_module( void *module );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index afba4346..7d41fa2e 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3575,64 +3575,224 @@ static void free_pe_mapping_info( struct pe_mapping_info *info )
+ }
+ 
+ 
++/***********************************************************************
++ *             alloc_pe_mapping_info
++ *
++ * Allocate a structure with space for a server reply of the given size.
++ */
++struct pe_mapping_info *alloc_pe_mapping_info( SIZE_T size )
++{
++    struct pe_mapping_info *info = malloc( offsetof(struct pe_mapping_info, image) + size );
++
++    if (info) info->shared_file = 0;
++    return info;
++}
++
++
++/***********************************************************************
++ *             set_pe_mapping_info
++ *
++ * Set the pointers after a reply of the server has been stored.
++ */
++static void set_pe_mapping_info( struct pe_mapping_info *info, const struct mapping_info *reply )
++{
++    assert( reply->total >= sizeof(info->image) + reply->ver_len + reply->name_len );
++    info->version_len     = reply->ver_len;
++    info->version_res     = &info->image + 1;
++    info->nt_name.Length  = info->nt_name.MaximumLength = reply->name_len;
++    info->nt_name.Buffer  = (WCHAR *)((char *)info->version_res + info->version_len);
++    info->exp_name.Buffer = (char *)info->nt_name.Buffer + info->nt_name.Length;
++    info->exp_name.Length = reply->total - sizeof(info->image) - info->version_len - info->nt_name.Length;
++    info->exp_name.MaximumLength = info->exp_name.Length;
++}
++
++
++/* Programs usually map a section right after they have opened or created it. The server sends the information
++ * that's necessary for that along with the handle, and it's kept until the next one or until the handle gets
++ * closed. This is protected by fd_cache_mutex. */
++static struct
++{
++    HANDLE                  handle;
++    struct mapping_info     info;
++    struct pe_mapping_info *pe_info;
++} new_mapping;
++
++/***********************************************************************
++ *             add_new_mapping
++ *
++ * Remember the information about a new section handle. It takes over pe_info.
++ * The caller must hold fd_cache_mutex.
++ */
++void add_new_mapping( HANDLE handle, const struct mapping_info *info, struct pe_mapping_info *pe_info )
++{
++    BOOL is_image = !!(info->flags & SEC_IMAGE);
++
++    if (new_mapping.pe_info) free( new_mapping.pe_info );
++    new_mapping.pe_info = NULL;
++    if (handle && info->size && (!is_image || (pe_info && info->total <= NEW_MAPPING_INFO_SIZE)))
++    {
++        new_mapping.handle = handle;
++        new_mapping.info   = *info;
++        if (is_image)
++        {
++            new_mapping.pe_info = pe_info;
++            pe_info = NULL;
++        }
++    }
++    else new_mapping.handle = 0;
++    free( pe_info );
++}
++
++
++/***********************************************************************
++ *             remove_new_mapping
++ *
++ * Forget a handle before it's closed. The caller must hold fd_cache_mutex.
++ */
++void remove_new_mapping( HANDLE handle )
++{
++    if (new_mapping.handle != handle) return;
++    free( new_mapping.pe_info );
++    new_mapping.pe_info = NULL;
++    new_mapping.handle = 0;
++}
++
++
++/***********************************************************************
++ *             get_new_mapping_info
++ *
++ * Get the information about a section if it's still known from when the handle was made.
++ */
++static BOOL get_new_mapping_info( HANDLE handle, ACCESS_MASK access, struct mapping_info *info,
++                                  struct pe_mapping_info **info_ret )
++{
++    struct pe_mapping_info *pe_info = NULL;
++    sigset_t sigset;
++    BOOL ret = FALSE;
++
++    if (!handle || __atomic_load_n( &new_mapping.handle, __ATOMIC_RELAXED ) != handle) return FALSE;
++
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++    if (new_mapping.handle == handle && (new_mapping.info.access & access) == access)
++    {
++        *info = new_mapping.info;
++        if (!new_mapping.pe_info) ret = TRUE;
++        else if ((pe_info = alloc_pe_mapping_info( info->total )))
++        {
++            memcpy( &pe_info->image, &new_mapping.pe_info->image, info->total );
++            ret = TRUE;
++        }
++    }
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    if (pe_info) set_pe_mapping_info( pe_info, info );
++    *info_ret = pe_info;
++    return ret;
++}
++
++
+ /***********************************************************************
+  *             get_mapping_info
+  *
+  * Get the information about a section; info_ret is NULL if it isn't an image.
+  */
+-static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigned int *sec_flags,
+-                                      mem_size_t *full_size, struct pe_mapping_info **info_ret )
++static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, struct mapping_info *info,
++                                      struct pe_mapping_info **info_ret )
+ {
+-    struct pe_mapping_info *info;
+-    SIZE_T total, size = 4096;
++    struct pe_mapping_info *pe_info;
++    SIZE_T size = NEW_MAPPING_INFO_SIZE;
+     unsigned int status;
+ 
+     *info_ret = NULL;
++    if (get_new_mapping_info( handle, access, info, info_ret )) goto done;
++
+     for (;;)
+     {
+-        if (!(info = malloc( offsetof(struct pe_mapping_info, image) + size ))) return STATUS_NO_MEMORY;
++        if (!(pe_info = alloc_pe_mapping_info( size ))) return STATUS_NO_MEMORY;
+ 
+         SERVER_START_REQ( get_mapping_info )
+         {
+             req->handle = wine_server_obj_handle( handle );
+             req->access = access;
+-            wine_server_set_reply( req, &info->image, size );
++            wine_server_set_reply( req, &pe_info->image, size );
+             status = wine_server_call( req );
+-            *sec_flags   = reply->flags;
+-            *full_size   = reply->size;
+-            total        = reply->total;
+-            info->nt_name.Length = info->nt_name.MaximumLength = reply->name_len;
+-            info->version_len = reply->ver_len;
+-            info->shared_file = wine_server_ptr_handle( reply->shared_file );
+-            if (reply->driver) has_driver_sections = TRUE;
++            *info = reply->info;
++            pe_info->shared_file = wine_server_ptr_handle( reply->shared_file );
+         }
+         SERVER_END_REQ;
+         if (status)
+         {
+-            free( info );
++            free( pe_info );
+             return status;
+         }
+-        if (total <= size) break;
+-        free_pe_mapping_info( info );
+-        size = total;
++        if (info->total <= size) break;
++        free_pe_mapping_info( pe_info );
++        size = info->total;
+     }
+ 
+-    if (total)
++    if (info->total)
+     {
+-        assert( total >= sizeof(info->image) + info->version_len + info->nt_name.Length );
+-        info->version_res     = &info->image + 1;
+-        info->nt_name.Buffer  = (WCHAR *)((char *)info->version_res + info->version_len);
+-        info->exp_name.Buffer = (char *)info->nt_name.Buffer + info->nt_name.Length;
+-        info->exp_name.Length = total - sizeof(info->image) - info->version_len - info->nt_name.Length;
+-        info->exp_name.MaximumLength = info->exp_name.Length;
+-        *info_ret = info;
++        set_pe_mapping_info( pe_info, info );
++        *info_ret = pe_info;
+     }
+-    else free_pe_mapping_info( info );
++    else free_pe_mapping_info( pe_info );
+ 
++done:
++    if (info->driver) has_driver_sections = TRUE;
+     return STATUS_SUCCESS;
+ }
+ 
+ 
++/***********************************************************************
++ *             open_image_mapping
++ *
++ * Open a file by its Unix name and create a section for its image.
++ */
++NTSTATUS open_image_mapping( const char *unix_name, const OBJECT_ATTRIBUTES *attr, HANDLE *mapping,
++                             struct pe_mapping_info **info_ret )
++{
++    struct object_attributes *objattr;
++    struct pe_mapping_info *pe_info;
++    struct mapping_info info;
++    unsigned int status;
++    sigset_t sigset;
++    data_size_t len;
++
++    *mapping = 0;
++    *info_ret = NULL;
++    if ((status = alloc_object_attributes( attr, &objattr, &len ))) return status;
++    if (!(pe_info = alloc_pe_mapping_info( NEW_MAPPING_INFO_SIZE )))
++    {
++        free( objattr );
++        return STATUS_NO_MEMORY;
++    }
++
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++    SERVER_START_REQ( open_image_mapping )
++    {
++        wine_server_add_data( req, objattr, len );
++        wine_server_add_data( req, unix_name, strlen(unix_name) );
++        wine_server_set_reply( req, &pe_info->image, NEW_MAPPING_INFO_SIZE );
++        status = wine_server_call( req );
++        *mapping = wine_server_ptr_handle( reply->handle );
++        info = reply->info;
++        server_add_new_fd( *mapping, &reply->fd );
++    }
++    SERVER_END_REQ;
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    free( objattr );
++
++    if (!status && info.size && info.total <= NEW_MAPPING_INFO_SIZE)
++    {
++        set_pe_mapping_info( pe_info, &info );
++        *info_ret = pe_info;
++        return STATUS_SUCCESS;
++    }
++    free( pe_info );
++    if (!status && (status = get_mapping_info( *mapping, SECTION_MAP_READ, &info, info_ret ))) NtClose( *mapping );
++    return status;
++}
++
++
+ /***********************************************************************
+  *             map_image_view
+  *
+@@ -3707,7 +3867,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+  *
+  * Map a PE image section into memory.
+  */
+-static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size_ptr,
++static NTSTATUS virtual_map_image( HANDLE mapping, BOOL *close_mapping, void **addr_ptr, SIZE_T *size_ptr,
+                                    ULONG_PTR limit_low, ULONG_PTR limit_high, ULONG alloc_type,
+                                    USHORT machine, struct pe_mapping_info *pe_mapping,
+                                    BOOL is_builtin, off_t offset )
+@@ -3761,6 +3921,7 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+         }
+ 
+         image_info->base = wine_server_client_ptr( view->base );
++        if (close_mapping && *close_mapping) server_forget_handle( mapping );
+         SERVER_START_REQ( map_image_view )
+         {
+             req->mapping = wine_server_obj_handle( mapping );
+@@ -3769,9 +3930,11 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+             req->entry   = image_info->entry_point;
+             req->machine = image_info->machine;
+             req->offset  = offset;
++            req->close   = close_mapping && *close_mapping;
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
++        if (close_mapping) *close_mapping = FALSE;
+     }
+     if (NT_SUCCESS(status))
+     {
+@@ -3801,6 +3964,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+                                          ULONG alloc_type, ULONG protect, USHORT machine )
+ {
+     unsigned int res;
++    struct mapping_info mapping_info;
+     mem_size_t full_size;
+     ACCESS_MASK access;
+     SIZE_T size;
+@@ -3834,8 +3998,9 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+         return STATUS_INVALID_PAGE_PROTECTION;
+     }
+ 
+-    res = get_mapping_info( handle, access, &sec_flags, &full_size, &pe_mapping );
+-    if (res) return res;
++    if ((res = get_mapping_info( handle, access, &mapping_info, &pe_mapping ))) return res;
++    sec_flags = mapping_info.flags;
++    full_size = mapping_info.size;
+ 
+     offset.QuadPart = offset_ptr ? offset_ptr->QuadPart : 0;
+ 
+@@ -3853,7 +4018,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+         res = load_builtin( pe_mapping, machine, &info, addr_ptr, size_ptr,
+                             limit_low, limit_high, offset.QuadPart );
+         if (res == STATUS_IMAGE_ALREADY_LOADED)
+-            res = virtual_map_image( handle, addr_ptr, size_ptr, limit_low, limit_high,
++            res = virtual_map_image( handle, NULL, addr_ptr, size_ptr, limit_low, limit_high,
+                                      alloc_type, machine, pe_mapping, FALSE, offset.QuadPart );
+         free_pe_mapping_info( pe_mapping );
+         if (NtCurrentTeb64()) NtCurrentTeb64()->Tib.ArbitraryUserPointer = prev;
+@@ -4106,21 +4271,16 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
+ 
+ /***********************************************************************
+  *           virtual_map_builtin_module
++ *
++ * This closes the mapping and frees its information.
+  */
+-NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size,
+-                                     SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low,
++NTSTATUS virtual_map_builtin_module( HANDLE mapping, struct pe_mapping_info *pe_mapping, void **module,
++                                     SIZE_T *size, SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low,
+                                      ULONG_PTR limit_high, WORD machine, BOOL prefer_native, off_t offset )
+ {
+-    mem_size_t full_size;
+-    unsigned int sec_flags;
+-    struct pe_mapping_info *pe_mapping;
++    BOOL close_mapping = TRUE;
+     NTSTATUS status;
+ 
+-    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping )))
+-        return status;
+-
+-    if (!pe_mapping) return STATUS_INVALID_PARAMETER;
+-
+     *module = NULL;
+     *size = 0;
+ 
+@@ -4138,31 +4298,44 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
+     }
+     else
+     {
+-        status = virtual_map_image( mapping, module, size, limit_low, limit_high, 0,
++        status = virtual_map_image( mapping, &close_mapping, module, size, limit_low, limit_high, 0,
+                                     machine, pe_mapping, TRUE, offset );
+         virtual_fill_image_information( &pe_mapping->image, info );
+     }
+ 
+     free_pe_mapping_info( pe_mapping );
++    if (close_mapping) NtClose( mapping );
+     return status;
+ }
+ 
+ 
+ /***********************************************************************
+  *           virtual_map_module
++ *
++ * This closes the mapping and frees its information, which can be NULL if it isn't known yet.
+  */
+-NTSTATUS virtual_map_module( HANDLE mapping, void **module, SIZE_T *size, SECTION_IMAGE_INFORMATION *info,
+-                             ULONG_PTR limit_low, ULONG_PTR limit_high, USHORT machine )
++NTSTATUS virtual_map_module( HANDLE mapping, struct pe_mapping_info *pe_mapping, void **module, SIZE_T *size,
++                             SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low, ULONG_PTR limit_high,
++                             USHORT machine )
+ {
++    struct mapping_info mapping_info;
++    BOOL close_mapping = TRUE;
+     unsigned int status;
+-    mem_size_t full_size;
+-    unsigned int sec_flags;
+-    struct pe_mapping_info *pe_mapping;
+ 
+-    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping )))
+-        return status;
++    if (!pe_mapping)
++    {
++        sigset_t sigset;
+ 
+-    if (!pe_mapping) return STATUS_INVALID_PARAMETER;
++        status = get_mapping_info( mapping, SECTION_MAP_READ, &mapping_info, &pe_mapping );
++        if (!pe_mapping)
++        {
++            NtClose( mapping );
++            return status ? status : STATUS_INVALID_PARAMETER;
++        }
++        server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++        remove_new_mapping( mapping );
++        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    }
+ 
+     *module = NULL;
+     *size = 0;
+@@ -4171,11 +4344,12 @@ NTSTATUS virtual_map_module( HANDLE mapping, void **module, SIZE_T *size, SECTIO
+     status = load_builtin( pe_mapping, machine, info, module, size, limit_low, limit_high, 0 );
+     if (status == STATUS_IMAGE_ALREADY_LOADED)
+     {
+-        status = virtual_map_image( mapping, module, size, limit_low, limit_high, 0,
++        status = virtual_map_image( mapping, &close_mapping, module, size, limit_low, limit_high, 0,
+                                     machine, pe_mapping, FALSE, 0 );
+         virtual_fill_image_information( &pe_mapping->image, info );
+     }
+     free_pe_mapping_info( pe_mapping );
++    if (close_mapping) NtClose( mapping );
+     return status;
+ }
+ 
+@@ -7176,7 +7350,8 @@ NTSTATUS WINAPI NtQuerySection( HANDLE handle, SECTION_INFORMATION_CLASS class,
+                                 SIZE_T size, SIZE_T *ret_size )
+ {
+     unsigned int status;
+-    struct pe_image_info image_info;
++    struct mapping_info mapping_info;
++    struct pe_mapping_info *pe_mapping;
+ 
+     switch (class)
+     {
+@@ -7192,32 +7367,25 @@ NTSTATUS WINAPI NtQuerySection( HANDLE handle, SECTION_INFORMATION_CLASS class,
+     }
+     if (!ptr) return STATUS_ACCESS_VIOLATION;
+ 
+-    SERVER_START_REQ( get_mapping_info )
++    if ((status = get_mapping_info( handle, SECTION_QUERY, &mapping_info, &pe_mapping ))) return status;
++
++    if (class == SectionBasicInformation)
+     {
+-        req->handle = wine_server_obj_handle( handle );
+-        req->access = SECTION_QUERY;
+-        wine_server_set_reply( req, &image_info, sizeof(image_info) );
+-        if (!(status = wine_server_call( req )))
+-        {
+-            if (class == SectionBasicInformation)
+-            {
+-                SECTION_BASIC_INFORMATION *info = ptr;
+-                info->Attributes    = reply->flags;
+-                info->BaseAddress   = NULL;
+-                info->Size.QuadPart = reply->size;
+-                if (ret_size) *ret_size = sizeof(*info);
+-            }
+-            else if (reply->flags & SEC_IMAGE)
+-            {
+-                SECTION_IMAGE_INFORMATION *info = ptr;
+-                virtual_fill_image_information( &image_info, info );
+-                if (ret_size) *ret_size = sizeof(*info);
+-            }
+-            else status = STATUS_SECTION_NOT_IMAGE;
+-        }
++        SECTION_BASIC_INFORMATION *info = ptr;
++        info->Attributes    = mapping_info.flags;
++        info->BaseAddress   = NULL;
++        info->Size.QuadPart = mapping_info.size;
++        if (ret_size) *ret_size = sizeof(*info);
+     }
+-    SERVER_END_REQ;
++    else if (pe_mapping)
++    {
++        SECTION_IMAGE_INFORMATION *info = ptr;
++        virtual_fill_image_information( &pe_mapping->image, info );
++        if (ret_size) *ret_size = sizeof(*info);
++    }
++    else status = STATUS_SECTION_NOT_IMAGE;
+ 
++    if (pe_mapping) free_pe_mapping_info( pe_mapping );
+     return status;
+ }
+ 
+diff --git a/server/fd.c b/server/fd.c
+index 73865712..5a26dece 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3531,6 +3531,16 @@ DECL_HANDLER(get_handle_unix_name)
+     }
+ }
+ 
++/* send the fd of a new handle right away, as most clients would ask for it next */
++void send_new_handle_fd( obj_handle_t handle, struct fd *fd, struct handle_fd *info )
++{
++    if (!handle || fd->unix_fd == -1 || !fd->cacheable) return;
++    if (send_client_fd( current->process, fd->unix_fd, handle )) return;
++    info->type    = fd->fd_ops->get_fd_type( fd );
++    info->access  = get_handle_access( current->process, handle );
++    info->options = fd->options;
++}
++
+ /* get a Unix fd to access a file */
+ DECL_HANDLER(get_handle_fd)
+ {
+diff --git a/server/file.c b/server/file.c
+index 5d569420..a320914d 100644
+--- a/server/file.c
++++ b/server/file.c
+@@ -862,6 +862,19 @@ int get_file_unix_fd( struct file *file )
+     return get_unix_fd( file->fd );
+ }
+ 
++/* open a file that only gets mapped as an image */
++struct file *open_image_file( const char *name, data_size_t len, struct unicode_str nt_name )
++{
++    struct object *obj = create_file( NULL, name, len, nt_name, GENERIC_READ | SYNCHRONIZE,
++                                      FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
++                                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, 0, NULL );
++
++    if (!obj || obj->ops == &file_ops) return (struct file *)obj;
++    release_object( obj );
++    set_error( STATUS_INVALID_FILE_FOR_SECTION );
++    return NULL;
++}
++
+ /* create a file */
+ DECL_HANDLER(create_file)
+ {
+@@ -895,6 +908,13 @@ DECL_HANDLER(create_file)
+             reply->handle = alloc_handle( current->process, file, req->access, objattr->attributes );
+         else
+             reply->handle = alloc_handle_no_access_check( current->process, file, req->access, objattr->attributes );
++        if (req->want_fd && reply->handle)
++        {
++            struct fd *fd = get_obj_fd( file );
++
++            send_new_handle_fd( reply->handle, fd, &reply->fd );
++            release_object( fd );
++        }
+         release_object( file );
+     }
+     if (root_fd) release_object( root_fd );
+diff --git a/server/file.h b/server/file.h
+index e83d9a27..a1faedc1 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -110,6 +110,7 @@ extern void unlock_fd( struct fd *fd, file_pos_t offset, file_pos_t count );
+ extern void wait_fd_lock( struct fd *fd, struct async *async, file_pos_t start, file_pos_t count, int shared );
+ extern void allow_fd_caching( struct fd *fd );
+ extern int is_fd_cacheable( struct fd *fd );
++extern void send_new_handle_fd( obj_handle_t handle, struct fd *fd, struct handle_fd *info );
+ extern void set_unix_pipe_mode( obj_handle_t handle, int nonblocking );
+ extern void set_fd_signaled( struct fd *fd, int signaled );
+ extern char *dup_fd_name( struct fd *root, const char *name ) __WINE_DEALLOC(free) __WINE_MALLOC;
+@@ -172,6 +173,7 @@ extern const char *get_timeout_str( timeout_t timeout );
+ 
+ extern struct file *get_file_obj( struct process *process, obj_handle_t handle,
+                                   unsigned int access );
++extern struct file *open_image_file( const char *name, data_size_t len, struct unicode_str nt_name );
+ extern int get_file_unix_fd( struct file *file );
+ extern struct file *create_file_for_fd( int fd, unsigned int access, unsigned int sharing );
+ extern struct file *create_file_for_fd_obj( struct fd *fd, unsigned int access, unsigned int sharing );
+diff --git a/server/mapping.c b/server/mapping.c
+index a06be963..944dc0ff 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1197,16 +1197,10 @@ static unsigned int get_mapping_flags( obj_handle_t handle, unsigned int flags )
+ }
+ 
+ 
+-static struct mapping *create_mapping( struct object *root, const struct unicode_str *name,
+-                                       unsigned int attr, mem_size_t size, unsigned int flags,
+-                                       obj_handle_t handle, unsigned int file_access,
+-                                       const struct security_descriptor *sd )
++static struct mapping *alloc_mapping( struct object *root, const struct unicode_str *name, unsigned int attr,
++                                      mem_size_t size, const struct security_descriptor *sd )
+ {
+     struct mapping *mapping;
+-    struct file *file;
+-    struct fd *fd;
+-    int unix_fd;
+-    struct stat st;
+ 
+     if (!(mapping = create_named_object( root, &mapping_ops, name, attr, sd )))
+         return NULL;
+@@ -1222,60 +1216,79 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
+     mapping->exp_len     = 0;
+     mapping->ver_res     = NULL;
+     mapping->ver_len     = 0;
++    return mapping;
++}
++
++/* set the file that a new mapping is for */
++static int set_mapping_file( struct mapping *mapping, struct file *file, unsigned int flags, unsigned int file_access )
++{
++    const unsigned int sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
++    unsigned int mapping_access = FILE_MAPPING_ACCESS;
++    struct fd *fd = get_obj_fd( (struct object *)file );
++    struct stat st;
++    int unix_fd;
++
++    /* file sharing rules for mappings are different so we use magic the access rights */
++    if (flags & SEC_IMAGE) mapping_access |= FILE_MAPPING_IMAGE;
++    else if (file_access & FILE_WRITE_DATA) mapping_access |= FILE_MAPPING_WRITE;
++
++    if (!(mapping->fd = get_fd_object_for_mapping( fd, mapping_access, sharing )))
++    {
++        mapping->fd = dup_fd_object( fd, mapping_access, sharing, FILE_SYNCHRONOUS_IO_NONALERT );
++        if (mapping->fd) set_fd_user( mapping->fd, &mapping_fd_ops, NULL );
++    }
++    release_object( fd );
++    if (!mapping->fd) return 0;
++
++    if ((unix_fd = get_unix_fd( mapping->fd )) == -1) return 0;
++    if (fstat( unix_fd, &st ) == -1)
++    {
++        file_set_error();
++        return 0;
++    }
++    if (flags & SEC_IMAGE)
++    {
++        unsigned int err = get_image_params( mapping, st.st_size, unix_fd );
++        if (err) set_error( err );
++        return !err;
++    }
++    if (!mapping->size)
++    {
++        if ((mapping->size = st.st_size)) return 1;
++        set_error( STATUS_MAPPED_FILE_SIZE_ZERO );
++        return 0;
++    }
++    if (st.st_size >= mapping->size) return 1;
++    if (!(file_access & FILE_WRITE_DATA) || mapping->size >> 54 /* ntfs limit */)
++    {
++        set_error( STATUS_SECTION_TOO_BIG );
++        return 0;
++    }
++    return grow_file( unix_fd, mapping->size );
++}
++
++static struct mapping *create_mapping( struct object *root, const struct unicode_str *name,
++                                       unsigned int attr, mem_size_t size, unsigned int flags,
++                                       obj_handle_t handle, unsigned int file_access,
++                                       const struct security_descriptor *sd )
++{
++    struct mapping *mapping;
++    struct file *file;
++    int unix_fd;
++
++    if (!(mapping = alloc_mapping( root, name, attr, size, sd ))) return NULL;
++    if (get_error() == STATUS_OBJECT_NAME_EXISTS) return mapping;
+ 
+     if (!(mapping->flags = get_mapping_flags( handle, flags ))) goto error;
+ 
+     if (handle)
+     {
+-        const unsigned int sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+-        unsigned int mapping_access = FILE_MAPPING_ACCESS;
++        int ret;
+ 
+         if (!(file = get_file_obj( current->process, handle, file_access ))) goto error;
+-        fd = get_obj_fd( (struct object *)file );
+-
+-        /* file sharing rules for mappings are different so we use magic the access rights */
+-        if (flags & SEC_IMAGE) mapping_access |= FILE_MAPPING_IMAGE;
+-        else if (file_access & FILE_WRITE_DATA) mapping_access |= FILE_MAPPING_WRITE;
+-
+-        if (!(mapping->fd = get_fd_object_for_mapping( fd, mapping_access, sharing )))
+-        {
+-            mapping->fd = dup_fd_object( fd, mapping_access, sharing, FILE_SYNCHRONOUS_IO_NONALERT );
+-            if (mapping->fd) set_fd_user( mapping->fd, &mapping_fd_ops, NULL );
+-        }
++        ret = set_mapping_file( mapping, file, flags, file_access );
+         release_object( file );
+-        release_object( fd );
+-        if (!mapping->fd) goto error;
+-
+-        if ((unix_fd = get_unix_fd( mapping->fd )) == -1) goto error;
+-        if (fstat( unix_fd, &st ) == -1)
+-        {
+-            file_set_error();
+-            goto error;
+-        }
+-        if (flags & SEC_IMAGE)
+-        {
+-            unsigned int err = get_image_params( mapping, st.st_size, unix_fd );
+-            if (!err) return mapping;
+-            set_error( err );
+-            goto error;
+-        }
+-        if (!mapping->size)
+-        {
+-            if (!(mapping->size = st.st_size))
+-            {
+-                set_error( STATUS_MAPPED_FILE_SIZE_ZERO );
+-                goto error;
+-            }
+-        }
+-        else if (st.st_size < mapping->size)
+-        {
+-            if (!(file_access & FILE_WRITE_DATA) || mapping->size >> 54 /* ntfs limit */)
+-            {
+-                set_error( STATUS_SECTION_TOO_BIG );
+-                goto error;
+-            }
+-            if (!grow_file( unix_fd, mapping->size )) goto error;
+-        }
++        if (!ret) goto error;
+     }
+     else  /* Anonymous mapping (no associated file) */
+     {
+@@ -1677,6 +1690,57 @@ struct object *create_user_data_mapping( struct object *root, const struct unico
+     return &mapping->obj;
+ }
+ 
++static void get_mapping_info( struct mapping *mapping, struct mapping_info *info )
++{
++    struct unicode_str name = { NULL, 0 };
++    data_size_t size;
++    void *data;
++
++    info->size    = mapping->size;
++    info->flags   = mapping->flags;
++    info->driver  = mapping->fd && get_fd_section( mapping->fd );
++
++    if (!(mapping->flags & SEC_IMAGE)) return;
++
++    if (mapping->fd) get_nt_name( mapping->fd, &name );
++    size = info->total = sizeof(struct pe_image_info) + mapping->ver_len + name.len + mapping->exp_len;
++    if (size > get_reply_max_size()) size = sizeof(struct pe_image_info) + mapping->ver_len + name.len;
++    if (size > get_reply_max_size()) size = sizeof(struct pe_image_info) + mapping->ver_len;
++    if (size > get_reply_max_size()) size = min( sizeof(struct pe_image_info), get_reply_max_size() );
++    if ((data = set_reply_data_size( size )))
++    {
++        data = mem_append( data, &mapping->image, min( sizeof(struct pe_image_info), size ));
++        if (size >= sizeof(struct pe_image_info) + mapping->ver_len)
++        {
++            data = mem_append( data, mapping->ver_res, mapping->ver_len );
++            info->ver_len = mapping->ver_len;
++        }
++        if (size >= sizeof(struct pe_image_info) + mapping->ver_len + name.len)
++        {
++            data = mem_append( data, name.str, name.len );
++            info->name_len = name.len;
++        }
++        if (size == info->total) mem_append( data, mapping->exp_name, mapping->exp_len );
++    }
++}
++
++/* return what is needed to map a new handle, which is what most clients do next */
++static void get_new_mapping_info( struct mapping *mapping, obj_handle_t handle, struct mapping_info *info,
++                                  struct handle_fd *fd )
++{
++    if (!handle) return;
++
++    /* the size can change, or it needs another handle */
++    if (mapping != session_mapping && !mapping->shared)
++    {
++        get_mapping_info( mapping, info );
++        info->access = get_handle_access( current->process, handle );
++    }
++    /* placeholders usually get replaced by a file of the installation */
++    if (mapping->fd && !((mapping->flags & SEC_IMAGE) && (mapping->image.wine_builtin || mapping->image.wine_fakedll)))
++        send_new_handle_fd( handle, mapping->fd, fd );
++}
++
+ /* create a file mapping */
+ DECL_HANDLER(create_mapping)
+ {
+@@ -1696,6 +1760,7 @@ DECL_HANDLER(create_mapping)
+         else
+             reply->handle = alloc_handle_no_access_check( current->process, &mapping->obj,
+                                                           req->access, objattr->attributes );
++        get_new_mapping_info( mapping, reply->handle, &reply->info, &reply->fd );
+         release_object( mapping );
+     }
+ 
+@@ -1706,49 +1771,59 @@ DECL_HANDLER(create_mapping)
+ DECL_HANDLER(open_mapping)
+ {
+     struct unicode_str name = get_req_unicode_str();
++    struct mapping *mapping;
+ 
+-    reply->handle = open_object( current->process, req->rootdir, req->access,
+-                                 &mapping_ops, &name, req->attributes );
++    if (!(reply->handle = open_object( current->process, req->rootdir, req->access,
++                                       &mapping_ops, &name, req->attributes ))) return;
++    if ((mapping = get_mapping_obj( current->process, reply->handle, 0 )))
++    {
++        get_new_mapping_info( mapping, reply->handle, &reply->info, &reply->fd );
++        release_object( mapping );
++    }
+ }
+ 
+-/* get a mapping information */
+-DECL_HANDLER(get_mapping_info)
++/* open a file by its Unix name and create an image mapping for it */
++DECL_HANDLER(open_image_mapping)
+ {
++    const struct unicode_str no_name = { NULL, 0 };
++    const struct security_descriptor *sd;
++    const struct object_attributes *objattr;
++    struct unicode_str nt_name;
+     struct mapping *mapping;
++    struct file *file;
++    data_size_t len;
++    const char *name;
+ 
+-    if (!(mapping = get_mapping_obj( current->process, req->handle, req->access ))) return;
+-
+-    reply->size    = mapping->size;
+-    reply->flags   = mapping->flags;
+-    reply->driver  = mapping->fd && get_fd_section( mapping->fd );
++    if (!(objattr = get_req_object_attributes( &sd, &nt_name, NULL ))) return;
++    name = get_req_data_after_objattr( objattr, &len );
++    if (!(file = open_image_file( name, len, nt_name ))) return;
+ 
+-    if (mapping->flags & SEC_IMAGE)
++    if ((mapping = alloc_mapping( NULL, &no_name, 0, 0, NULL )))
+     {
+-        struct unicode_str name = { NULL, 0 };
+-        data_size_t size;
+-        void *data;
+-
+-        if (mapping->fd) get_nt_name( mapping->fd, &name );
+-        size = reply->total = sizeof(struct pe_image_info) + mapping->ver_len + name.len + mapping->exp_len;
+-        if (size > get_reply_max_size()) size = sizeof(struct pe_image_info) + mapping->ver_len + name.len;
+-        if (size > get_reply_max_size()) size = sizeof(struct pe_image_info) + mapping->ver_len;
+-        if (size > get_reply_max_size()) size = min( sizeof(struct pe_image_info), get_reply_max_size() );
+-        if ((data = set_reply_data_size( size )))
++        mapping->flags = SEC_FILE | SEC_IMAGE;
++        if (set_mapping_file( mapping, file, SEC_IMAGE, FILE_READ_DATA ))
+         {
+-            data = mem_append( data, &mapping->image, min( sizeof(struct pe_image_info), size ));
+-            if (size >= sizeof(struct pe_image_info) + mapping->ver_len)
+-            {
+-                data = mem_append( data, mapping->ver_res, mapping->ver_len );
+-                reply->ver_len = mapping->ver_len;
+-            }
+-            if (size >= sizeof(struct pe_image_info) + mapping->ver_len + name.len)
++            reply->handle = alloc_handle_no_access_check( current->process, &mapping->obj, STANDARD_RIGHTS_REQUIRED |
++                                                          SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE, 0 );
++            if (reply->handle)
+             {
+-                data = mem_append( data, name.str, name.len );
+-                reply->name_len = name.len;
++                if (!mapping->shared) get_mapping_info( mapping, &reply->info );
++                send_new_handle_fd( reply->handle, mapping->fd, &reply->fd );
+             }
+-            if (size == reply->total) mem_append( data, mapping->exp_name, mapping->exp_len );
+         }
++        release_object( mapping );
+     }
++    release_object( file );
++}
++
++/* get a mapping information */
++DECL_HANDLER(get_mapping_info)
++{
++    struct mapping *mapping;
++
++    if (!(mapping = get_mapping_obj( current->process, req->handle, req->access ))) return;
++
++    get_mapping_info( mapping, &reply->info );
+ 
+     if (!(req->access & (SECTION_MAP_READ | SECTION_MAP_WRITE)))  /* query only */
+     {
+@@ -1826,15 +1901,11 @@ DECL_HANDLER(map_image_view)
+     struct mapping *mapping;
+     struct memory_view *view;
+ 
+-    if (!is_valid_view_addr( current->process, req->base, req->size ))
+-    {
+-        set_error( STATUS_INVALID_PARAMETER );
+-        return;
+-    }
+-
+     if (!(mapping = get_mapping_obj( current->process, req->mapping, SECTION_MAP_READ ))) return;
++    if (req->close) close_handle( current->process, req->mapping );
+ 
+-    if (!(mapping->flags & SEC_IMAGE) || req->size > mapping->image.map_size)
++    if (!is_valid_view_addr( current->process, req->base, req->size ) ||
++        !(mapping->flags & SEC_IMAGE) || req->size > mapping->image.map_size)
+     {
+         set_error( STATUS_INVALID_PARAMETER );
+         goto done;
+diff --git a/server/protocol.def b/server/protocol.def
+index 771ec0d6..2fad12bb 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1684,6 +1684,14 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
+ @END
+ 
+ 
++/* information about the fd of a new handle, which is sent along with it to save a get_handle_fd request */
++struct handle_fd
++{
++    int          type;          /* file type, FD_TYPE_INVALID if it hasn't been sent */
++    unsigned int access;        /* file access rights */
++    unsigned int options;       /* file open options */
++};
++
+ /* Create a file */
+ @REQ(create_file)
+     unsigned int access;        /* wanted access rights */
+@@ -1691,10 +1699,12 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
+     int          create;        /* file create action */
+     unsigned int options;       /* file options */
+     unsigned int attrs;         /* file attributes for creation */
++    int          want_fd;       /* send the fd, too, if it can be cached */
+     VARARG(objattr,object_attributes); /* object attributes */
+     VARARG(filename,string);    /* file name */
+ @REPLY
+     obj_handle_t handle;        /* handle to the file */
++    struct handle_fd fd;        /* the fd that has been sent */
+ @END
+ 
+ 
+@@ -2181,6 +2191,17 @@ enum net_answer_type
+ @END
+ 
+ 
++struct mapping_info
++{
++    mem_size_t   size;          /* mapping size */
++    unsigned int flags;         /* SEC_* flags */
++    data_size_t  name_len;      /* length of file name  */
++    data_size_t  ver_len;       /* length of version resource  */
++    data_size_t  total;         /* total required buffer size in bytes */
++    int          driver;        /* does the file belong to a driver? */
++    unsigned int access;        /* granted access rights, for new handles */
++};
++
+ /* Create a file mapping */
+ @REQ(create_mapping)
+     unsigned int access;        /* wanted access rights */
+@@ -2191,6 +2212,12 @@ enum net_answer_type
+     VARARG(objattr,object_attributes); /* object attributes */
+ @REPLY
+     obj_handle_t handle;        /* handle to the mapping */
++    struct handle_fd fd;        /* the fd that has been sent */
++    struct mapping_info info;   /* mapping information, with a size of 0 if there is none */
++    VARARG(image,pe_image_info);/* the same information for SEC_IMAGE mappings as from get_mapping_info */
++    VARARG(version,bytes,info.ver_len);
++    VARARG(name,unicode_str,info.name_len);
++    VARARG(exp_name,string);
+ @END
+ 
+ 
+@@ -2202,6 +2229,27 @@ enum net_answer_type
+     VARARG(name,unicode_str);   /* object name */
+ @REPLY
+     obj_handle_t handle;        /* handle to the mapping */
++    struct handle_fd fd;        /* the fd that has been sent */
++    struct mapping_info info;   /* mapping information, with a size of 0 if there is none */
++    VARARG(image,pe_image_info);/* the same information for SEC_IMAGE mappings as from get_mapping_info */
++    VARARG(version,bytes,info.ver_len);
++    VARARG(name,unicode_str,info.name_len);
++    VARARG(exp_name,string);
++@END
++
++
++/* Open a file by its Unix name and create an image mapping for it */
++@REQ(open_image_mapping)
++    VARARG(objattr,object_attributes); /* object attributes, for the NT name */
++    VARARG(filename,string);    /* Unix name */
++@REPLY
++    obj_handle_t handle;        /* handle to the mapping */
++    struct handle_fd fd;        /* the fd that has been sent */
++    struct mapping_info info;   /* mapping information, with a size of 0 if there is none */
++    VARARG(image,pe_image_info);/* the same information for SEC_IMAGE mappings as from get_mapping_info */
++    VARARG(version,bytes,info.ver_len);
++    VARARG(name,unicode_str,info.name_len);
++    VARARG(exp_name,string);
+ @END
+ 
+ 
+@@ -2210,16 +2258,11 @@ enum net_answer_type
+     obj_handle_t handle;        /* handle to the mapping */
+     unsigned int access;        /* wanted access rights */
+ @REPLY
+-    mem_size_t   size;          /* mapping size */
+-    unsigned int flags;         /* SEC_* flags */
+     obj_handle_t shared_file;   /* shared mapping file handle */
+-    data_size_t  name_len;      /* length of file name  */
+-    data_size_t  ver_len;       /* length of version resource  */
+-    data_size_t  total;         /* total required buffer size in bytes */
+-    int          driver;        /* does the file belong to a driver? */
++    struct mapping_info info;   /* mapping information */
+     VARARG(image,pe_image_info);/* image info for SEC_IMAGE mappings */
+-    VARARG(version,bytes,ver_len);/* version resource for SEC_IMAGE mappings */
+-    VARARG(name,unicode_str,name_len);  /* filename for SEC_IMAGE mappings */
++    VARARG(version,bytes,info.ver_len);/* version resource for SEC_IMAGE mappings */
++    VARARG(name,unicode_str,info.name_len);  /* filename for SEC_IMAGE mappings */
+     VARARG(exp_name,string);    /* exported name for SEC_IMAGE mappings */
+ @END
+ 
+@@ -2259,6 +2302,7 @@ enum net_answer_type
+     mem_size_t   offset;        /* offset into the image */
+     unsigned int entry;         /* entry point in mapped view */
+     unsigned short machine;     /* machine in the mapped view */
++    unsigned short close;       /* close the mapping handle, too? */
+ @END
+ 
+ 
+diff --git a/server/trace.c b/server/trace.c
+index 02724191..e4c78896 100644
+--- a/server/trace.c
++++ b/server/trace.c
+@@ -504,6 +504,19 @@ static void dump_hw_input( const char *prefix, const union hw_input *input )
+     }
+ }
+ 
++static void dump_handle_fd( const char *prefix, const struct handle_fd *fd )
++{
++    fprintf( stderr, "%s{type=%d,access=%08x,options=%08x}", prefix, fd->type, fd->access, fd->options );
++}
++
++static void dump_mapping_info( const char *prefix, const struct mapping_info *info )
++{
++    fprintf( stderr, "%s{", prefix );
++    dump_uint64( "size=", &info->size );
++    fprintf( stderr, ",flags=%08x,name_len=%u,ver_len=%u,total=%u,driver=%d,access=%08x}",
++             info->flags, info->name_len, info->ver_len, info->total, info->driver, info->access );
++}
++
+ static void dump_obj_locator( const char *prefix, const struct obj_locator *locator )
+ {
+     fprintf( stderr, "%s{", prefix );
+diff --git a/tools/make_requests b/tools/make_requests
+index bde21618..4914f913 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -48,6 +48,7 @@ my %formats =
+     "union debug_event_data"   => [ 160, 8 ],
+     "struct filesystem_event"  => [ 12, 4 ],
+     "struct generic_map"       => [ 16, 4 ],
++    "struct handle_fd"         => [ 12, 4 ],
+     "struct handle_info"       => [ 32, 8 ],
+     "union hw_input"           => [ 40, 8 ],
+     "union irp_params"         => [ 32, 8 ],
+@@ -57,6 +58,7 @@ my %formats =
+     "union message_data"       => [ 48, 8 ],
+     "struct object_attributes" => [ 16, 4 ],
+     "struct object_type_info"  => [ 44, 4 ],
++    "struct mapping_info"      => [ 32, 8 ],
+     "struct obj_locator"       => [ 16, 8 ],
+     "struct pe_image_info"     => [ 96, 8 ],
+     "struct process_info"      => [ 40, 8 ],
+@@ -254,7 +256,7 @@ sub PARSE_REQUESTS()
+                 next;
+             }
+ 
+-            if (/^\s*VARARG\((\w+),(\w+),(\w+)\)/)
++            if (/^\s*VARARG\((\w+),(\w+),([\w.]+)\)/)
+             {
+                 $var = $1;
+                 $type = "dump_varargs_$2( \"%s\", min( cur_size, req->" . $3 . " ))";
+-- 
+2.43.0
+

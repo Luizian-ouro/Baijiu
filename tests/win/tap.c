@@ -710,6 +710,33 @@ static DWORD command(char *output, DWORD size, const char *format, ...)
 	CHECK(!code, "%lu %s", code, out); \
 } while (0)
 
+/* some VPN clients set these in the registry, others with SetInterfaceDnsSettings() */
+static void test_search_list(void)
+{
+	IP_ADAPTER_ADDRESSES *list, *ptr;
+	IP_ADAPTER_DNS_SUFFIX *suffix;
+	ULONG size = 0x10000;
+	char path[200], out[8192];
+
+	snprintf(path, sizeof(path), "System\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\%s", guid_str);
+	CHECK(!RegSetKeyValueA(HKEY_LOCAL_MACHINE, path, "SearchList", REG_SZ, "one.lsw.test,two.lsw.test", 26));
+	list = malloc(size);
+	CHECK(!GetAdaptersAddresses(AF_UNSPEC, 0, NULL, list, &size));
+	for (ptr = list; ptr && ptr->Luid.Value != luid.Value; ptr = ptr->Next)
+		CHECK(!ptr->FirstDnsSuffix, "%s", ptr->AdapterName);
+	CHECK(ptr != NULL);
+	if (ptr) {
+		CHECK(!wcscmp(ptr->DnsSuffix, L"lsw.example"), "%ls", ptr->DnsSuffix);
+		suffix = ptr->FirstDnsSuffix;
+		CHECK(suffix && !wcscmp(suffix->String, L"one.lsw.test"));
+		CHECK(suffix && suffix->Next && !wcscmp(suffix->Next->String, L"two.lsw.test") && !suffix->Next->Next);
+	}
+	free(list);
+	RUN_OK("ipconfig /all");
+	CHECK(strstr(out, " one.lsw.test\r\n") && strstr(out, " two.lsw.test\r\n"), "%s", out);
+	CHECK(!RegDeleteKeyValueA(HKEY_LOCAL_MACHINE, path, "SearchList"));
+}
+
 static BOOL has_dns_server(const char *addr)
 {
 	char value[128] = "", path[160];
@@ -935,6 +962,7 @@ int main(int argc, char **argv)
 	start_network();
 	if (has_dhcp) {
 		RUN(test_dhcp);
+		RUN(test_search_list);
 	} else {
 		RUN(test_static_address);
 		if (!neo_event) {

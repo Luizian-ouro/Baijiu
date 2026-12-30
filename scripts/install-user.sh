@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install Wine, DXVK, vkd3d-proton, the driver framework, the .NET and HTML
+# Install Wine, DXVK, vkd3d-proton, dxvk-nvapi, the driver framework, the .NET and HTML
 # packages and fonts to $LSW_ROOT (/opt/lsw).
 set -e
 . "$(dirname "$0")/versions.sh"
@@ -52,6 +52,15 @@ for arch in x86_64 i386; do
 		[ -f "$f" ] || continue
 		cp "$f" "$root/lib/wine/dxvk/$arch-windows/"
 		builtin "$root/lib/wine/dxvk/$arch-windows/${f##*/}"
+	done
+done
+
+# not like these, because only programs on machines with an NVIDIA card may find
+# them: the lsw command makes links in the prefix
+for arch in x86_64 i386; do
+	mkdir -p "$root/lib/wine/nvapi/$arch-windows"
+	for f in "$OBJ/d3d/dxvk-nvapi-$arch"/out/bin/*.dll; do
+		[ ! -f "$f" ] || install -m 644 "$f" "$root/lib/wine/nvapi/$arch-windows/"
 	done
 done
 

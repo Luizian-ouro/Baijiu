@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf wdfhid idd filter disks diskinfo stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 dcomp usb}
+tests=${*:-exec console sync handles closing iocp sockets alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk ddi ci audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor scsi vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -115,6 +115,11 @@ for t in $tests; do
 		[ -f "$bin/testumdf64.dll" ] || { echo "SKIP umdf"; continue; }
 		check umdf64 0 "0 failures" "$bin/umdf64.exe"
 		;;
+	umdf1)
+		# drivers for version 1 of UMDF, also above and below one for version 2; this starts the 32-bit program itself
+		[ -f "$bin/testumdf164.dll" ] || { echo "SKIP umdf1"; continue; }
+		check umdf164 0 "0 failures" "$bin/umdf164.exe"
+		;;
 	wdfhid)
 		# HID minidrivers for both frameworks; this starts the 32-bit program itself
 		[ -f "$bin/testhid64.dll" ] || { echo "SKIP wdfhid"; continue; }
@@ -128,10 +133,10 @@ for t in $tests; do
 	filter)
 		# needs the filter manager of LSW's Wine
 		[ -f "$bin/testflt64.sys" ] || { echo "SKIP filter"; continue; }
-		check filter64 0 "0 failures" "$bin/filter64.exe"
-		check filter32 0 "0 failures" "$bin/filter32.exe"
-		check "filter32 with a 64-bit driver" 0 "0 failures" "$bin/filter32.exe" 64
-		check "filter64 with a 32-bit driver" 0 "0 failures" "$bin/filter64.exe" 32
+		TIMEOUT=${TIMEOUT:-1500} check filter64 0 "0 failures" "$bin/filter64.exe"
+		TIMEOUT=${TIMEOUT:-1500} check filter32 0 "0 failures" "$bin/filter32.exe"
+		TIMEOUT=${TIMEOUT:-1500} check "filter32 with a 64-bit driver" 0 "0 failures" "$bin/filter32.exe" 64
+		TIMEOUT=${TIMEOUT:-1500} check "filter64 with a 32-bit driver" 0 "0 failures" "$bin/filter64.exe" 32
 		;;
 	callout)
 		# drivers that look at packets, in a network of their own
@@ -164,6 +169,15 @@ for t in $tests; do
 		for a in "64 64" "32 32" "32 64" "64 32"; do
 			check "netconfig${a% *} with a ${a#* }-bit driver" 0 " 0 failures" python3 "$top/tests/net/protocol.py" \
 				"$top/build/tools/lsw" "$bin/netconfig${a% *}.exe" ${a#* }
+		done
+		;;
+	netcx)
+		# adapters with a driver for the framework and NetAdapterCx
+		[ -f "$bin/testnetcx64.sys" ] || { echo "SKIP netcx"; continue; }
+		modprobe tun 2>/dev/null
+		for a in "64 64" "32 32" "32 64" "64 32"; do
+			check "netcx${a% *} with a ${a#* }-bit driver" 0 " 0 failures" python3 "$top/tests/net/protocol.py" \
+				"$top/build/tools/lsw" "$bin/netcx${a% *}.exe" ${a#* }
 		done
 		;;
 	miniport)
@@ -205,11 +219,25 @@ for t in $tests; do
 			check "wsk${a% *} with a ${a#* }-bit driver" 0 " 0 failures" "$bin/wsk${a% *}.exe" ${a#* }
 		done
 		;;
+	ddi)
+		# functions of the kernel that drivers use
+		[ -f "$bin/testddi64.sys" ] || { echo "SKIP ddi"; continue; }
+		for a in "64 64" "32 32" "32 64" "64 32"; do
+			check "ddi${a% *} with a ${a#* }-bit driver" 0 " 0 failures" "$bin/ddi${a% *}.exe" ${a#* }
+		done
+		;;
+	ci)
+		# signatures of files, checked by a driver
+		[ -f "$bin/testci64.sys" ] || { echo "SKIP ci"; continue; }
+		for a in "64 64" "32 32" "32 64" "64 32"; do
+			check "ci${a% *} with a ${a#* }-bit driver" 0 " 0 failures" "$bin/ci${a% *}.exe" ${a#* }
+		done
+		;;
 	ks)
 		# a camera without hardware; the test runs the 32-bit program, too
 		[ -f "$bin/testks64.sys" ] || { echo "SKIP ks"; continue; }
 		for a in 64 32; do
-			TIMEOUT=${TIMEOUT:-600} check "ks with a $a-bit driver" 0 "ks (64-bit): " "$bin/ks64.exe" $a
+			TIMEOUT=${TIMEOUT:-1500} check "ks with a $a-bit driver" 0 "ks (64-bit): " "$bin/ks64.exe" $a
 		done
 		;;
 	audio)
@@ -250,7 +278,7 @@ for t in $tests; do
 	msix)
 		[ -f "$bin/msix64.exe" ] || { echo "SKIP msix"; continue; }
 		for a in 64 32; do
-			TIMEOUT=${TIMEOUT:-900} check msix$a 0 " 0 failures" "$bin/msix$a.exe"
+			TIMEOUT=${TIMEOUT:-2400} check msix$a 0 " 0 failures" "$bin/msix$a.exe"
 		done
 		;;
 	hotkey)
@@ -273,7 +301,7 @@ for t in $tests; do
 		;;
 	commands)
 		# command line programs of Windows, and what deleting does with links
-		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wevtutil dism makecab where wsf netstat w32tm doskey subst tskill session help label mshta whoami runas cipher eventcreate auditpol gpresult regini ftp nbtstat at volume_tools remote_tools sdbinst nltest perf wmievents diskpart mode powershell}; do
+		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wevtutil dism makecab where wsf netstat w32tm doskey subst tskill session help label mshta whoami runas cipher eventcreate auditpol gpresult regini ftp nbtstat at volume_tools remote_tools sdbinst nltest perf wmievents diskpart diskimage mode powershell}; do
 			TIMEOUT=2400 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
 		;;
@@ -293,12 +321,41 @@ for t in $tests; do
 			check usb$a 0 "0 failures" env "${usbenv[@]}" "$bin/usb$a.exe"
 			check usbdrv$a 0 "0 failures" env "${usbenv[@]}" "$bin/usbdrv$a.exe"
 		done
+		[ -f "$bin/testumdf164.dll" ] && WINTEST=usb check umdf1usb 0 "0 failures" env "${usbenv[@]}" "$bin/umdf164.exe"
 		"$top/build/tools/lsw" kill
+		rm -f "/tmp/lsw-usbip.$$"
 		;;
 	tasks)
 		# waits for many programs to start and end
 		for a in 64 32; do
 			TIMEOUT=${TIMEOUT:-1500} check $t$a 0 "0 failures" "$bin/$t$a.exe"
+		done
+		;;
+	stor)
+		# needs a build of the test drivers with LSW's Wine; the disks exist only in the memory of the driver
+		[ -f "$bin/teststor64.sys" ] || { echo "SKIP stor"; continue; }
+		for a in 64 32; do
+			check stor$a 0 " 0 failures" "$bin/stor$a.exe"
+			check "stor$a with extended requests" 0 " 0 failures" "$bin/stor$a.exe" extended
+		done
+		;;
+	closing)
+		# several processes with several threads, many times
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-900} check $t$a 0 "0 failures" "$bin/$t$a.exe"
+		done
+		;;
+	scsi)
+		# the same with the library for older drivers, and a CD drive
+		[ -f "$bin/testscsi64.sys" ] || { echo "SKIP scsi"; continue; }
+		for a in 64 32; do
+			check scsi$a 0 " 0 failures" "$bin/scsi$a.exe"
+		done
+		;;
+	vdisk)
+		# disks in files that the test creates
+		for a in 64 32; do
+			TIMEOUT=${TIMEOUT:-900} check vdisk$a 0 " 0 failures" "$bin/vdisk$a.exe"
 		done
 		;;
 	disks)

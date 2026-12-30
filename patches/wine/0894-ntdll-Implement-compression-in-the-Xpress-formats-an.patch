@@ -1,0 +1,2348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 05:20:37 +0000
+Subject: [PATCH] ntdll: Implement compression in the Xpress formats and other
+ missing functions.
+
+RtlCompressBuffer() really compresses with LZNT1 now, and it and the functions
+for decompression know COMPRESSION_FORMAT_XPRESS and
+COMPRESSION_FORMAT_XPRESS_HUFF, as described in Microsoft's open specification
+[MS-XCA].
+
+Also RtlAcquirePrivilege(), RtlSelfRelativeToAbsoluteSD2(), functions for MAC
+addresses as text, the configuration of features and others.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/Makefile.in              |   1 +
+ dlls/ntdll/compress.c               | 725 ++++++++++++++++++++++++++++
+ dlls/ntdll/heap.c                   |   9 +
+ dlls/ntdll/loader.c                 |  17 +
+ dlls/ntdll/misc.c                   | 125 +++++
+ dlls/ntdll/ntdll.spec               |  37 +-
+ dlls/ntdll/ntdll_misc.h             |  12 +
+ dlls/ntdll/path.c                   |  11 +
+ dlls/ntdll/process.c                |  16 +
+ dlls/ntdll/rtl.c                    | 214 ++++++--
+ dlls/ntdll/sec.c                    | 149 ++++++
+ dlls/ntdll/tests/rtl.c              | 481 +++++++++++++++++-
+ dlls/ntdll/thread.c                 |  24 +
+ dlls/ntdll/unwind.c                 |  15 +
+ dlls/ntoskrnl.exe/ntoskrnl.exe.spec |   1 +
+ include/ip2string.h                 |   8 +
+ include/netiodef.h                  |  25 +
+ include/winternl.h                  |   2 +
+ 18 files changed, 1826 insertions(+), 46 deletions(-)
+ create mode 100644 dlls/ntdll/compress.c
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index 90ef94cd..b4f2678b 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -15,6 +15,7 @@ SOURCES = \
+ 	actctx.c \
+ 	alpc.c \
+ 	atom.c \
++	compress.c \
+ 	crypt.c \
+ 	debugbuffer.c \
+ 	env.c \
+diff --git a/dlls/ntdll/compress.c b/dlls/ntdll/compress.c
+new file mode 100644
+index 00000000..291d435c
+--- /dev/null
++++ b/dlls/ntdll/compress.c
+@@ -0,0 +1,725 @@
++/*
++ * Compression of buffers: Xpress, Xpress with Huffman codes and LZNT1
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * The formats are the ones of Microsoft's open specification [MS-XCA].
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <string.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winternl.h"
++#include "ntdll_misc.h"
++#include "ddk/ntifs.h"
++
++#define MIN_MATCH     3
++#define HASH_BITS     15
++#define WINDOW_SIZE   0x10000
++
++/* finds what was already there: a list of the positions with the same hash */
++struct matcher
++{
++    const UCHAR *src;
++    ULONG        size;
++    ULONG        steps;              /* how many positions to look at */
++    ULONG        next;               /* first position that isn't in the lists yet */
++    ULONG        head[1 << HASH_BITS];  /* positions are stored plus 1 */
++    ULONG        prev[WINDOW_SIZE];
++};
++
++static struct matcher *create_matcher( const UCHAR *src, ULONG size, USHORT format )
++{
++    struct matcher *m = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*m) );
++
++    if (!m) return NULL;
++    m->src   = src;
++    m->size  = size;
++    m->steps = (format & COMPRESSION_ENGINE_MAXIMUM) ? 256 : 16;
++    m->next  = 0;
++    memset( m->head, 0, sizeof(m->head) );
++    return m;
++}
++
++static ULONG hash_position( const UCHAR *p )
++{
++    return ((p[0] | (p[1] << 8) | (p[2] << 16)) * 0x9e3779b1u) >> (32 - HASH_BITS);
++}
++
++static void add_positions( struct matcher *m, ULONG end )
++{
++    ULONG hash;
++
++    for ( ; m->next < end && m->size - m->next >= MIN_MATCH; m->next++)
++    {
++        hash = hash_position( m->src + m->next );
++        m->prev[m->next % WINDOW_SIZE] = m->head[hash];
++        m->head[hash] = m->next + 1;
++    }
++}
++
++/* returns the length, 0 if there is nothing */
++static ULONG find_match( struct matcher *m, ULONG pos, ULONG first, ULONG max_len, ULONG *offset )
++{
++    const UCHAR *cur = m->src + pos;
++    ULONG steps = m->steps, best = 0, len, entry;
++
++    if (max_len < MIN_MATCH) return 0;
++    add_positions( m, pos );
++
++    for (entry = m->head[hash_position( cur )]; entry && steps--; entry = m->prev[(entry - 1) % WINDOW_SIZE])
++    {
++        const UCHAR *old = m->src + entry - 1;
++
++        if (entry - 1 < first || entry - 1 >= pos) break;
++        if (best && old[best] != cur[best]) continue;
++        for (len = 0; len < max_len && old[len] == cur[len]; len++) /* nothing */;
++        if (len <= best) continue;
++        best = len;
++        *offset = cur - old;
++        if (best == max_len) break;
++    }
++    return best < MIN_MATCH ? 0 : best;
++}
++
++struct output
++{
++    UCHAR *start, *pos, *end;
++};
++
++static UCHAR *reserve( struct output *out, ULONG count )
++{
++    UCHAR *ret = out->pos;
++
++    if (out->end - out->pos < count) return NULL;
++    out->pos += count;
++    return ret;
++}
++
++static BOOL put_byte( struct output *out, UCHAR val )
++{
++    UCHAR *p = reserve( out, 1 );
++
++    if (p) *p = val;
++    return !!p;
++}
++
++static BOOL put_word( struct output *out, USHORT val )
++{
++    UCHAR *p = reserve( out, 2 );
++
++    if (p) memcpy( p, &val, sizeof(val) );
++    return !!p;
++}
++
++static BOOL put_ulong( struct output *out, ULONG val )
++{
++    UCHAR *p = reserve( out, 4 );
++
++    if (p) memcpy( p, &val, sizeof(val) );
++    return !!p;
++}
++
++/* the part of a length that has no place in the code itself */
++static BOOL put_long_length( struct output *out, ULONG rest, ULONG len )
++{
++    if (rest < 255) return put_byte( out, rest );
++    if (!put_byte( out, 255 )) return FALSE;
++    if (len <= 0xffff) return put_word( out, len );
++    return put_word( out, 0 ) && put_ulong( out, len );
++}
++
++
++/***********************************************************************
++ * LZNT1
++ */
++
++NTSTATUS lznt1_compress( USHORT format, const UCHAR *src, ULONG src_size, UCHAR *dst, ULONG dst_size,
++                         ULONG *final_size )
++{
++    struct output out = { dst, dst, dst + dst_size };
++    ULONG chunk, pos, end, len, offset = 0, bits, i, used, any = 0;
++    struct matcher *m;
++    UCHAR *header, data[0x1000 + 0x200 + 2];
++    USHORT val;
++
++    if (!(m = create_matcher( src, src_size, format ))) return STATUS_NO_MEMORY;
++
++    for (chunk = 0; chunk < src_size; chunk = end)
++    {
++        end = chunk + min( 0x1000, src_size - chunk );
++        for (pos = chunk, used = 0; pos < end && used < end - chunk; )
++        {
++            UCHAR *flags = &data[used++];
++
++            for (i = *flags = 0; i < 8 && pos < end; i++)
++            {
++                for (bits = 12; bits > 4; bits--) if ((1 << (bits - 1)) < pos - chunk) break;
++
++                len = find_match( m, pos, chunk, min( end - pos, (0xffff >> bits) + MIN_MATCH ), &offset );
++                if (len)
++                {
++                    val = ((offset - 1) << (16 - bits)) | (len - MIN_MATCH);
++                    memcpy( data + used, &val, sizeof(val) );
++                    used += sizeof(val);
++                    *flags |= 1 << i;
++                }
++                else data[used++] = src[pos];
++
++                for (len = max( len, 1 ); len; len--) any |= src[pos++];
++            }
++        }
++
++        if (pos < end || used >= end - chunk)  /* it doesn't get smaller */
++        {
++            while (pos < end) any |= src[pos++];
++            used = end - chunk;
++            val = 0x3000;
++        }
++        else val = 0xb000;
++
++        if (!(header = reserve( &out, sizeof(val) + used )))
++        {
++            RtlFreeHeap( GetProcessHeap(), 0, m );
++            return STATUS_BUFFER_TOO_SMALL;
++        }
++        memcpy( header + sizeof(val), val == 0x3000 ? src + chunk : data, used );
++        val |= used - 1;
++        memcpy( header, &val, sizeof(val) );
++    }
++
++    RtlFreeHeap( GetProcessHeap(), 0, m );
++    if (final_size) *final_size = out.pos - out.start;
++    return any || !src_size ? STATUS_SUCCESS : STATUS_BUFFER_ALL_ZEROS;
++}
++
++
++/***********************************************************************
++ * Xpress: bytes and references to earlier ones, with 32 flags in front of each 32 of them
++ */
++
++NTSTATUS xpress_compress( USHORT format, const UCHAR *src, ULONG src_size, UCHAR *dst, ULONG dst_size,
++                          ULONG *final_size )
++{
++    struct output out = { dst, dst, dst + dst_size };
++    ULONG pos = 0, flags = 0, count = 0, len, offset = 0;
++    UCHAR *flags_pos, *half = NULL;
++    struct matcher *m;
++    BOOL ok = TRUE;
++
++    if (!(flags_pos = reserve( &out, sizeof(flags) ))) return STATUS_BUFFER_TOO_SMALL;
++    if (!(m = create_matcher( src, src_size, format ))) return STATUS_NO_MEMORY;
++
++    while (ok && pos < src_size)
++    {
++        len = find_match( m, pos, pos > 0x2000 ? pos - 0x2000 : 0, src_size - pos, &offset );
++        flags <<= 1;
++        if (len)
++        {
++            ULONG rest = len - MIN_MATCH;
++
++            flags |= 1;
++            ok = put_word( &out, ((offset - 1) << 3) | min( rest, 7 ));
++            if (ok && rest >= 7)
++            {
++                rest -= 7;
++                if (half)  /* the other half of the byte is still free */
++                {
++                    *half |= min( rest, 15 ) << 4;
++                    half = NULL;
++                }
++                else if ((half = reserve( &out, 1 ))) *half = min( rest, 15 );
++                else ok = FALSE;
++                if (ok && rest >= 15) ok = put_long_length( &out, rest - 15, len - MIN_MATCH );
++            }
++            pos += len;
++        }
++        else ok = put_byte( &out, src[pos++] );
++
++        if (ok && ++count == 32)
++        {
++            memcpy( flags_pos, &flags, sizeof(flags) );
++            count = flags = 0;
++            if (!(flags_pos = reserve( &out, sizeof(flags) ))) ok = FALSE;
++        }
++    }
++    RtlFreeHeap( GetProcessHeap(), 0, m );
++    if (!ok) return STATUS_BUFFER_TOO_SMALL;
++
++    flags = count ? (flags << (32 - count)) | ((1u << (32 - count)) - 1) : ~0u;
++    memcpy( flags_pos, &flags, sizeof(flags) );
++    if (final_size) *final_size = out.pos - out.start;
++    return STATUS_SUCCESS;
++}
++
++/* bytes may be written over and over again, so that memcpy() can't do it */
++static BOOL copy_match( UCHAR *dst, UCHAR **pos, UCHAR *end, ULONG offset, ULONG len, BOOL *full )
++{
++    UCHAR *cur = *pos;
++
++    if (offset > cur - dst) return FALSE;
++    if (len > end - cur)
++    {
++        len = end - cur;
++        *full = TRUE;
++    }
++    while (len--)
++    {
++        *cur = *(cur - offset);
++        cur++;
++    }
++    *pos = cur;
++    return TRUE;
++}
++
++NTSTATUS xpress_decompress( UCHAR *dst, ULONG dst_size, const UCHAR *src, ULONG src_size, ULONG *final_size )
++{
++    const UCHAR *src_end = src + src_size, *half = NULL;
++    UCHAR *pos = dst, *end = dst + dst_size;
++    ULONG flags = 0, count = 0, len, val32;
++    BOOL full = FALSE;
++    USHORT val;
++
++    while (!full)
++    {
++        if (!count)
++        {
++            if (src_end - src < sizeof(flags)) return STATUS_BAD_COMPRESSION_BUFFER;
++            memcpy( &flags, src, sizeof(flags) );
++            src += sizeof(flags);
++            count = 32;
++        }
++        count--;
++
++        if (!(flags & (1u << count)))
++        {
++            if (src == src_end || pos == end) return STATUS_BAD_COMPRESSION_BUFFER;
++            *pos++ = *src++;
++            continue;
++        }
++
++        if (src == src_end) break;
++        if (src_end - src < sizeof(val)) return STATUS_BAD_COMPRESSION_BUFFER;
++        memcpy( &val, src, sizeof(val) );
++        src += sizeof(val);
++        len = val % 8;
++        if (len == 7)
++        {
++            if (half)
++            {
++                len = *half >> 4;
++                half = NULL;
++            }
++            else
++            {
++                if (src == src_end) return STATUS_BAD_COMPRESSION_BUFFER;
++                half = src++;
++                len = *half & 15;
++            }
++            if (len == 15)
++            {
++                if (src == src_end) return STATUS_BAD_COMPRESSION_BUFFER;
++                len = *src++;
++                if (len == 255)
++                {
++                    USHORT len16;
++
++                    if (src_end - src < sizeof(len16)) return STATUS_BAD_COMPRESSION_BUFFER;
++                    memcpy( &len16, src, sizeof(len16) );
++                    src += sizeof(len16);
++                    if (!(len = len16))
++                    {
++                        if (src_end - src < sizeof(val32)) return STATUS_BAD_COMPRESSION_BUFFER;
++                        memcpy( &val32, src, sizeof(val32) );
++                        src += sizeof(val32);
++                        len = val32;
++                    }
++                    if (len < 15 + 7) return STATUS_BAD_COMPRESSION_BUFFER;
++                    len -= 15 + 7;
++                }
++                len += 15;
++            }
++            len += 7;
++        }
++        if (len > ~0u - MIN_MATCH || !copy_match( dst, &pos, end, (val >> 3) + 1, len + MIN_MATCH, &full ))
++            return STATUS_BAD_COMPRESSION_BUFFER;
++    }
++
++    if (full) return STATUS_BAD_COMPRESSION_BUFFER;
++    if (final_size) *final_size = pos - dst;
++    return STATUS_SUCCESS;
++}
++
++
++/***********************************************************************
++ * Xpress with Huffman codes: each 64 KB have their own ones. The symbols are the bytes and,
++ * from 256 on, references with a length and the number of bits of their offset.
++ */
++
++#define SYMBOLS        512
++#define CHUNK_SIZE     0x10000
++#define MAX_CODE_LEN   15
++#define END_SYMBOL     256
++
++struct huffman_node
++{
++    ULONG  count;
++    USHORT parent;
++    USHORT symbol;
++};
++
++struct huffman_encoder
++{
++    struct output out;
++    UCHAR        *word1, *word2;     /* where the next two words go */
++    ULONG         word;
++    int           free;
++    ULONG         items;
++    ULONG         counts[SYMBOLS];
++    UCHAR         lengths[SYMBOLS];
++    USHORT        codes[SYMBOLS];
++    struct huffman_node nodes[2 * SYMBOLS];
++    struct { USHORT offset, len; } item[CHUNK_SIZE];  /* the symbol itself if the offset is 0, the length minus 3 */
++};
++
++static ULONG high_bit( ULONG val )
++{
++    ULONG ret = 0;
++
++    while (val >>= 1) ret++;
++    return ret;
++}
++
++static USHORT get_match_symbol( ULONG offset, ULONG len )
++{
++    return 256 + min( len, 15 ) + 16 * high_bit( offset );
++}
++
++static void sort_nodes( struct huffman_node *nodes, ULONG count )
++{
++    ULONG gap, i, j;
++
++    for (gap = count / 2; gap; gap /= 2)
++    {
++        for (i = gap; i < count; i++)
++        {
++            struct huffman_node node = nodes[i];
++
++            for (j = i; j >= gap; j -= gap)
++            {
++                if (nodes[j - gap].count < node.count) break;
++                if (nodes[j - gap].count == node.count && nodes[j - gap].symbol < node.symbol) break;
++                nodes[j] = nodes[j - gap];
++            }
++            nodes[j] = node;
++        }
++    }
++}
++
++/* gives all symbols that are used a code of up to 15 bits */
++static void create_codes( struct huffman_encoder *enc )
++{
++    struct huffman_node *nodes = enc->nodes;
++    ULONG i, leaf, node, count, total, len, code, max_len;
++
++    memset( enc->lengths, 0, sizeof(enc->lengths) );
++    for (;;)
++    {
++        for (i = count = 0; i < SYMBOLS; i++)
++        {
++            if (!enc->counts[i]) continue;
++            nodes[count].count = enc->counts[i];
++            nodes[count++].symbol = i;
++        }
++        if (count == 1)  /* a table with only one code isn't valid */
++        {
++            enc->counts[nodes[0].symbol ? 0 : 1] = 1;
++            continue;
++        }
++        sort_nodes( nodes, count );
++
++        /* always put the two smallest ones together, the new ones are sorted already */
++        for (total = count, leaf = 0, node = count; total < 2 * count - 1; total++)
++        {
++            nodes[total].count = 0;
++            for (i = 0; i < 2; i++)
++            {
++                ULONG child = leaf < count && (node == total || nodes[leaf].count <= nodes[node].count) ? leaf++ : node++;
++
++                nodes[total].count += nodes[child].count;
++                nodes[child].parent = total;
++            }
++        }
++
++        /* use the counts for the lengths now */
++        nodes[total - 1].count = max_len = 0;
++        for (i = total - 1; i--; )
++        {
++            nodes[i].count = nodes[nodes[i].parent].count + 1;
++            max_len = max( max_len, nodes[i].count );
++        }
++        if (max_len <= MAX_CODE_LEN) break;
++        for (i = 0; i < SYMBOLS; i++) enc->counts[i] = (enc->counts[i] + 1) / 2;
++    }
++    for (i = 0; i < count; i++) enc->lengths[nodes[i].symbol] = nodes[i].count;
++
++    for (len = 1, code = 0; len <= MAX_CODE_LEN; len++, code <<= 1)
++        for (i = 0; i < SYMBOLS; i++) if (enc->lengths[i] == len) enc->codes[i] = code++;
++}
++
++static BOOL put_bits( struct huffman_encoder *enc, ULONG count, ULONG bits )
++{
++    USHORT word;
++
++    if (count <= enc->free)
++    {
++        enc->free -= count;
++        enc->word = (enc->word << count) | bits;
++        return TRUE;
++    }
++    word = (enc->word << enc->free) | (bits >> (count - enc->free));
++    memcpy( enc->word1, &word, sizeof(word) );
++    enc->word1 = enc->word2;
++    enc->free += 16 - count;
++    enc->word = bits;
++    return !!(enc->word2 = reserve( &enc->out, sizeof(word) ));
++}
++
++static BOOL encode_chunk( struct huffman_encoder *enc, BOOL last )
++{
++    ULONG i, symbol, bits;
++    USHORT word;
++    UCHAR *table;
++
++    if (last) enc->counts[END_SYMBOL]++;
++    create_codes( enc );
++
++    if (!(table = reserve( &enc->out, SYMBOLS / 2 ))) return FALSE;
++    for (i = 0; i < SYMBOLS / 2; i++) table[i] = enc->lengths[2 * i] | (enc->lengths[2 * i + 1] << 4);
++
++    enc->word = 0;
++    enc->free = 16;
++    if (!(enc->word1 = reserve( &enc->out, sizeof(word) ))) return FALSE;
++    if (!(enc->word2 = reserve( &enc->out, sizeof(word) ))) return FALSE;
++
++    for (i = 0; i < enc->items; i++)
++    {
++        ULONG offset = enc->item[i].offset, len = enc->item[i].len;
++
++        symbol = offset ? get_match_symbol( offset, len ) : len;
++        if (!put_bits( enc, enc->lengths[symbol], enc->codes[symbol] )) return FALSE;
++        if (!offset) continue;
++        if (len >= 15 && !put_long_length( &enc->out, len - 15, len )) return FALSE;
++        bits = high_bit( offset );
++        if (!put_bits( enc, bits, offset - (1 << bits) )) return FALSE;
++    }
++    if (last && !put_bits( enc, enc->lengths[END_SYMBOL], enc->codes[END_SYMBOL] )) return FALSE;
++
++    word = enc->word << enc->free;
++    memcpy( enc->word1, &word, sizeof(word) );
++    memset( enc->word2, 0, sizeof(word) );
++    return TRUE;
++}
++
++NTSTATUS xpress_huff_compress( USHORT format, const UCHAR *src, ULONG src_size, UCHAR *dst, ULONG dst_size,
++                               ULONG *final_size )
++{
++    struct huffman_encoder *enc;
++    struct matcher *m;
++    ULONG pos = 0, end, len, offset = 0;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    enc = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*enc) );
++    m = create_matcher( src, src_size, format );
++    if (!enc || !m) status = STATUS_NO_MEMORY;
++    else
++    {
++        enc->out.start = enc->out.pos = dst;
++        enc->out.end = dst + dst_size;
++    }
++
++    while (!status && pos < src_size)
++    {
++        end = pos + min( CHUNK_SIZE, src_size - pos );
++        memset( enc->counts, 0, sizeof(enc->counts) );
++        for (enc->items = 0; pos < end; enc->items++)
++        {
++            len = find_match( m, pos, pos > 0xffff ? pos - 0xffff : 0, end - pos, &offset );
++            if (len)
++            {
++                enc->item[enc->items].offset = offset;
++                enc->item[enc->items].len = len - MIN_MATCH;
++                enc->counts[get_match_symbol( offset, len - MIN_MATCH )]++;
++                pos += len;
++            }
++            else
++            {
++                enc->item[enc->items].offset = 0;
++                enc->item[enc->items].len = src[pos];
++                enc->counts[src[pos++]]++;
++            }
++        }
++        if (!encode_chunk( enc, end == src_size )) status = STATUS_BUFFER_TOO_SMALL;
++    }
++
++    if (!status && final_size) *final_size = enc->out.pos - dst;
++    RtlFreeHeap( GetProcessHeap(), 0, enc );
++    RtlFreeHeap( GetProcessHeap(), 0, m );
++    return status;
++}
++
++struct huffman_decoder
++{
++    const UCHAR *src, *end;
++    ULONG        bits;
++    int          extra;
++    ULONG        missing;            /* words that would be behind the end */
++    UCHAR        lengths[SYMBOLS];
++    USHORT       table[1 << MAX_CODE_LEN];
++};
++
++static ULONG read_bits_word( struct huffman_decoder *dec )
++{
++    USHORT word;
++
++    if (dec->end - dec->src < sizeof(word))
++    {
++        dec->src = dec->end;
++        dec->missing++;
++        return 0;
++    }
++    memcpy( &word, dec->src, sizeof(word) );
++    dec->src += sizeof(word);
++    return word;
++}
++
++static void skip_bits( struct huffman_decoder *dec, ULONG count )
++{
++    dec->bits <<= count;
++    if ((dec->extra -= count) >= 0) return;
++    dec->bits |= read_bits_word( dec ) << -dec->extra;
++    dec->extra += 16;
++}
++
++static BOOL read_table( struct huffman_decoder *dec )
++{
++    ULONG i, len, pos = 0, count;
++
++    for (i = 0; i < SYMBOLS / 2; i++, dec->src++)
++    {
++        dec->lengths[2 * i] = *dec->src & 15;
++        dec->lengths[2 * i + 1] = *dec->src >> 4;
++    }
++    for (len = 1; len <= MAX_CODE_LEN; len++)
++    {
++        for (i = 0; i < SYMBOLS; i++)
++        {
++            if (dec->lengths[i] != len) continue;
++            count = 1 << (MAX_CODE_LEN - len);
++            if (count > ARRAY_SIZE(dec->table) - pos) return FALSE;
++            while (count--) dec->table[pos++] = i;
++        }
++    }
++    return pos == ARRAY_SIZE(dec->table);
++}
++
++NTSTATUS xpress_huff_decompress( UCHAR *dst, ULONG dst_size, const UCHAR *src, ULONG src_size, ULONG *final_size )
++{
++    UCHAR *pos = dst, *end = dst + dst_size, *stop = NULL, *chunk;
++    struct huffman_decoder *dec;
++    BOOL done = !dst_size, full = FALSE;
++    ULONG symbol, len, bits, offset;
++    NTSTATUS status = STATUS_BAD_COMPRESSION_BUFFER;
++
++    if (!(dec = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*dec) ))) return STATUS_NO_MEMORY;
++    dec->src = src;
++    dec->end = src + src_size;
++    dec->missing = 0;
++
++    while (!done)
++    {
++        if (dec->end - dec->src < SYMBOLS / 2)
++        {
++            /* the size of what comes out may be unknown */
++            if (pos == dst) goto failed;
++            break;
++        }
++        if (!read_table( dec )) goto failed;
++        dec->bits = read_bits_word( dec ) << 16;
++        dec->bits |= read_bits_word( dec );
++        dec->extra = 16;
++
++        for (chunk = pos; !done && pos - chunk < CHUNK_SIZE; done = pos == end)
++        {
++            symbol = dec->table[dec->bits >> (32 - MAX_CODE_LEN)];
++            skip_bits( dec, dec->lengths[symbol] );
++            if (dec->missing > 1) goto failed;
++
++            if (symbol < 256)
++            {
++                *pos++ = symbol;
++                continue;
++            }
++            /* The symbol for the end is also a match of three bytes, only the size of the
++             * data tells which it is. If that wasn't given it's what fits. */
++            if (symbol == END_SYMBOL && dec->src == dec->end && !dec->bits && !stop) stop = pos;
++
++            len = symbol % 16;
++            bits = (symbol - 256) / 16;
++            if (len == 15)
++            {
++                if (dec->src == dec->end) goto failed;
++                len = *dec->src++;
++                if (len == 255)
++                {
++                    USHORT len16;
++
++                    if (dec->end - dec->src < sizeof(len16)) goto failed;
++                    memcpy( &len16, dec->src, sizeof(len16) );
++                    dec->src += sizeof(len16);
++                    if (!(len = len16))
++                    {
++                        if (dec->end - dec->src < sizeof(len)) goto failed;
++                        memcpy( &len, dec->src, sizeof(len) );
++                        dec->src += sizeof(len);
++                    }
++                    if (len < 15) goto failed;
++                    len -= 15;
++                }
++                len += 15;
++            }
++            offset = 1 << bits;
++            if (bits) offset += dec->bits >> (32 - bits);
++            skip_bits( dec, bits );
++            if (len > ~0u - MIN_MATCH || !copy_match( dst, &pos, end, offset, len + MIN_MATCH, &full )) goto failed;
++            if (full) goto failed;
++        }
++    }
++    if (final_size) *final_size = pos - dst;
++    status = STATUS_SUCCESS;
++
++failed:
++    if (status && stop)
++    {
++        if (final_size) *final_size = stop - dst;
++        status = STATUS_SUCCESS;
++    }
++    RtlFreeHeap( GetProcessHeap(), 0, dec );
++    return status;
++}
+diff --git a/dlls/ntdll/heap.c b/dlls/ntdll/heap.c
+index 1e99799d..a005aa9e 100644
+--- a/dlls/ntdll/heap.c
++++ b/dlls/ntdll/heap.c
+@@ -2761,3 +2761,12 @@ BOOLEAN WINAPI RtlSetUserFlagsHeap( HANDLE handle, ULONG flags, void *ptr, ULONG
+ 
+     return ret;
+ }
++
++
++/***********************************************************************
++ *           RtlFlushHeaps    (NTDLL.@)
++ */
++void WINAPI RtlFlushHeaps(void)
++{
++    TRACE( "\n" );
++}
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 43abb1bd..de64dd88 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -5290,6 +5290,23 @@ NTSTATUS WINAPI ApiSetQueryApiSetPresenceEx( const UNICODE_STRING *name, BOOLEAN
+ }
+ 
+ 
++/*********************************************************************
++ *           RtlIsApiSetImplemented   (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlIsApiSetImplemented( const char *name )
++{
++    UNICODE_STRING str;
++    BOOLEAN present;
++    NTSTATUS status;
++
++    if (!RtlCreateUnicodeStringFromAsciiz( &str, name )) return STATUS_NO_MEMORY;
++    status = ApiSetQueryApiSetPresence( &str, &present );
++    RtlFreeUnicodeString( &str );
++    if (!status && !present) status = STATUS_APISET_NOT_PRESENT;
++    return status;
++}
++
++
+ /******************************************************************
+  *		DllMain   (NTDLL.@)
+  */
+diff --git a/dlls/ntdll/misc.c b/dlls/ntdll/misc.c
+index eb9ef6ec..16f964cd 100644
+--- a/dlls/ntdll/misc.c
++++ b/dlls/ntdll/misc.c
+@@ -24,6 +24,7 @@
+ #include "ntstatus.h"
+ #include "wine/debug.h"
+ #include "ntdll_misc.h"
++#include "ddk/wdm.h"
+ #include "wmistr.h"
+ #include "evntrace.h"
+ #include "evntprov.h"
+@@ -557,3 +558,127 @@ NTSTATUS WINAPI RtlUnsubscribeWnfStateChangeNotification( void *subscription )
+     TRACE( "%p\n", subscription );
+     return STATUS_SUCCESS;
+ }
++
++
++/***********************************************************************
++ *           NtUpdateWnfStateData  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtUpdateWnfStateData( const WNF_STATE_NAME *name, const void *buffer, ULONG size, const GUID *type,
++                                      const void *scope, ULONG stamp, ULONG check_stamp )
++{
++    TRACE( "%08lx%08lx %p %lu %s %p %lu %lu\n", name->data[1], name->data[0], buffer, size, debugstr_guid(type),
++           scope, stamp, check_stamp );
++    return STATUS_SUCCESS;  /* nobody gets it */
++}
++
++/***********************************************************************
++ *           RtlPublishWnfStateData  (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlPublishWnfStateData( WNF_STATE_NAME name, const GUID *type, const void *buffer, ULONG size,
++                                        const void *scope )
++{
++    return NtUpdateWnfStateData( &name, buffer, size, type, scope, 0, 0 );
++}
++
++/***********************************************************************
++ *           RtlQueryFeatureConfiguration  (NTDLL.@)
++ *
++ * The configuration of Windows' own features, none of them has got one.
++ */
++NTSTATUS WINAPI RtlQueryFeatureConfiguration( ULONG id, ULONG type, ULONGLONG *stamp, void *config )
++{
++    TRACE( "%lu %lu %p %p\n", id, type, stamp, config );
++    if (stamp) *stamp = 0;
++    return STATUS_NOT_FOUND;
++}
++
++/***********************************************************************
++ *           RtlQueryAllFeatureConfigurations  (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlQueryAllFeatureConfigurations( ULONG type, ULONGLONG *stamp, void *configs, SIZE_T *count )
++{
++    TRACE( "%lu %p %p %p\n", type, stamp, configs, count );
++    if (stamp) *stamp = 0;
++    *count = 0;
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           RtlQueryFeatureConfigurationChangeStamp  (NTDLL.@)
++ */
++ULONGLONG WINAPI RtlQueryFeatureConfigurationChangeStamp(void)
++{
++    return 0;
++}
++
++/***********************************************************************
++ *           RtlRegisterFeatureConfigurationChangeNotification  (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlRegisterFeatureConfigurationChangeNotification( void *callback, void *context, ULONGLONG *stamp,
++                                                                   HANDLE *handle )
++{
++    static ULONG dummy;
++
++    TRACE( "%p %p %p %p\n", callback, context, stamp, handle );
++    *handle = (HANDLE)&dummy;
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           RtlUnregisterFeatureConfigurationChangeNotification  (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlUnregisterFeatureConfigurationChangeNotification( HANDLE handle )
++{
++    TRACE( "%p\n", handle );
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           RtlNotifyFeatureUsage  (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlNotifyFeatureUsage( void *report )
++{
++    TRACE( "%p\n", report );
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           RtlIsMultiSessionSku  (NTDLL.@)
++ */
++BOOLEAN WINAPI RtlIsMultiSessionSku(void)
++{
++    return FALSE;
++}
++
++/***********************************************************************
++ *           RtlIsStateSeparationEnabled  (NTDLL.@)
++ */
++BOOLEAN WINAPI RtlIsStateSeparationEnabled(void)
++{
++    return FALSE;
++}
++
++/***********************************************************************
++ *           RtlOsDeploymentState  (NTDLL.@)
++ */
++ULONG WINAPI RtlOsDeploymentState( ULONG flags )
++{
++    return 1;  /* OS_DEPLOYMENT_STANDARD */
++}
++
++/***********************************************************************
++ *           RtlGetNtSystemRoot  (NTDLL.@)
++ */
++WCHAR * WINAPI RtlGetNtSystemRoot(void)
++{
++    return (WCHAR *)user_shared_data->NtSystemRoot;
++}
++
++/***********************************************************************
++ *           RtlQueryElevationFlags  (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlQueryElevationFlags( ULONG *flags )
++{
++    *flags = 0;  /* nobody is asked before a program gets the rights of an administrator */
++    return STATUS_SUCCESS;
++}
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 8b205f88..e15b843e 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -25,7 +25,7 @@
+ @ stub CsrClientSendMessage
+ @ stub CsrClientThreadConnect
+ @ stub CsrFreeCaptureBuffer
+-# @ stub CsrGetProcessId
++@ stdcall CsrGetProcessId()
+ @ stub CsrIdentifyAlertableThread
+ @ stub CsrNewThread
+ @ stub CsrProbeForRead
+@@ -477,6 +477,7 @@
+ @ stdcall -syscall NtUnlockVirtualMemory(long ptr ptr long)
+ @ stdcall -syscall=0x002a NtUnmapViewOfSection(long ptr)
+ @ stdcall -syscall NtUnmapViewOfSectionEx(long ptr long)
++@ stdcall NtUpdateWnfStateData(ptr ptr long ptr ptr long long)
+ # @ stub NtVdmControl
+ @ stdcall -syscall NtWaitForAlertByThreadId(ptr ptr)
+ @ stdcall -syscall NtWaitForDebugEvent(long long ptr ptr)
+@@ -511,6 +512,7 @@
+ @ stub RtlAbortRXact
+ @ stdcall RtlAbsoluteToSelfRelativeSD(ptr ptr ptr)
+ @ stdcall RtlAcquirePebLock()
++@ stdcall RtlAcquirePrivilege(ptr long long ptr)
+ @ stdcall RtlAcquireResourceExclusive(ptr long)
+ @ stdcall RtlAcquireResourceShared(ptr long)
+ @ stdcall RtlAcquireSRWLockExclusive(ptr)
+@@ -648,8 +650,10 @@
+ @ stdcall RtlDecodePointer(ptr)
+ @ stdcall RtlDecodeSystemPointer(ptr) RtlDecodePointer
+ @ stdcall RtlDecompressBuffer(long ptr long ptr long ptr)
++@ stdcall RtlDecompressBufferEx(long ptr long ptr long ptr ptr)
+ @ stdcall RtlDecompressFragment(long ptr long ptr long long ptr ptr)
+ @ stdcall RtlDefaultNpAcl(ptr)
++@ stdcall RtlDelayExecution(long ptr)
+ @ stdcall RtlDelete(ptr)
+ @ stdcall RtlDeleteAce(ptr long)
+ @ stdcall RtlDeleteAtomFromAtomTable(ptr long)
+@@ -683,6 +687,7 @@
+ # @ stub RtlDnsHostNameToComputerName
+ @ stdcall RtlDoesFileExists_U(wstr)
+ # @ stub RtlDosApplyFileIsolationRedirection_Ustr
++@ stdcall RtlDosLongPathNameToNtPathName_U_WithStatus(wstr ptr ptr ptr)
+ @ stdcall RtlDosPathNameToNtPathName_U(wstr ptr ptr ptr)
+ @ stdcall RtlDosPathNameToNtPathName_U_WithStatus(wstr ptr ptr ptr)
+ @ stdcall RtlDosPathNameToRelativeNtPathName_U(wstr ptr ptr ptr)
+@@ -716,6 +721,10 @@
+ @ stdcall RtlEqualString(ptr ptr long)
+ @ stdcall RtlEqualUnicodeString(ptr ptr long)
+ @ stdcall RtlEraseUnicodeString(ptr)
++@ stdcall RtlEthernetAddressToStringA(ptr ptr)
++@ stdcall RtlEthernetAddressToStringW(ptr ptr)
++@ stdcall RtlEthernetStringToAddressA(str ptr ptr)
++@ stdcall RtlEthernetStringToAddressW(wstr ptr ptr)
+ @ stdcall RtlExitUserProcess(long)
+ @ stdcall RtlExitUserThread(long)
+ @ stdcall RtlExpandEnvironmentStrings(ptr wstr long ptr long ptr)
+@@ -753,6 +762,7 @@
+ @ stdcall RtlFlsFree(long)
+ @ stdcall RtlFlsGetValue(long ptr)
+ @ stdcall RtlFlsSetValue(long ptr)
++@ stdcall RtlFlushHeaps()
+ @ stub RtlFlushPropertySet
+ # @ stub RtlFlushSecureMemoryCache
+ @ stdcall RtlFormatCurrentUserKeyPath(ptr)
+@@ -793,6 +803,7 @@
+ @ stdcall RtlGetFrame()
+ @ stdcall RtlGetFullPathName_U(wstr long ptr ptr)
+ @ stdcall RtlGetFullPathName_UEx(wstr long ptr ptr ptr)
++@ stdcall -arch=x86_64 RtlGetFunctionTableListHead()
+ @ stdcall RtlGetGroupSecurityDescriptor(ptr ptr ptr)
+ @ stdcall RtlGetLastNtStatus()
+ @ stdcall RtlGetLastWin32Error()
+@@ -805,6 +816,7 @@
+ # @ stub RtlGetNextRange
+ @ stdcall RtlGetNtGlobalFlags()
+ @ stdcall RtlGetNtProductType(ptr)
++@ stdcall RtlGetNtSystemRoot()
+ @ stdcall RtlGetNtVersionNumbers(ptr ptr ptr)
+ @ stdcall RtlGetOwnerSecurityDescriptor(ptr ptr ptr)
+ @ stdcall RtlGetProductInfo(long long long long ptr)
+@@ -899,6 +911,7 @@
+ @ stdcall RtlIpv6StringToAddressExW(wstr ptr ptr ptr)
+ @ stdcall RtlIpv6StringToAddressW(wstr ptr ptr)
+ @ stdcall RtlIsActivationContextActive(ptr)
++@ stdcall RtlIsApiSetImplemented(str)
+ @ stdcall RtlIsCriticalSectionLocked(ptr)
+ @ stdcall RtlIsCriticalSectionLockedByThread(ptr)
+ @ stdcall RtlIsCurrentProcess(long)
+@@ -907,10 +920,12 @@
+ @ stdcall -arch=x86_64 -norelay RtlIsEcCode(ptr)
+ @ stdcall RtlIsGenericTableEmpty(ptr)
+ @ stdcall RtlIsGenericTableEmptyAvl(ptr)
++@ stdcall RtlIsMultiSessionSku()
+ @ stdcall RtlIsNameLegalDOS8Dot3(ptr ptr ptr)
+ @ stdcall RtlIsNormalizedString(long wstr long ptr)
+ @ stdcall RtlIsProcessorFeaturePresent(long)
+ # @ stub RtlIsRangeAvailable
++@ stdcall RtlIsStateSeparationEnabled()
+ @ stdcall RtlIsTextUnicode(ptr long ptr)
+ # @ stub RtlIsThreadWithinLoaderCallout
+ @ stdcall RtlIsValidHandle(ptr ptr)
+@@ -961,6 +976,7 @@
+ @ stdcall RtlNewSecurityObjectWithMultipleInheritance(ptr ptr ptr ptr long long long long ptr)
+ @ stdcall RtlNormalizeProcessParams(ptr)
+ @ stdcall RtlNormalizeString(long wstr long ptr ptr)
++@ stdcall RtlNotifyFeatureUsage(ptr)
+ # @ stub RtlNtPathNameToDosPathName
+ @ stdcall RtlNtStatusToDosError(long)
+ @ stdcall RtlNtStatusToDosErrorNoTeb(long)
+@@ -973,6 +989,7 @@
+ @ stdcall RtlOemToUnicodeN(ptr long ptr ptr long)
+ @ stdcall -arch=win64 RtlOpenCrossProcessEmulatorWorkConnection(long ptr ptr)
+ @ stdcall RtlOpenCurrentUser(long ptr)
++@ stdcall RtlOsDeploymentState(long)
+ @ stdcall RtlPcToFileHeader(ptr ptr)
+ @ stdcall RtlPinAtomInAtomTable(ptr long)
+ @ stdcall RtlPopFrame(ptr)
+@@ -981,13 +998,18 @@
+ @ stdcall RtlProcessFlsData(ptr long)
+ @ stub RtlPropertySetNameToGuid
+ @ stub RtlProtectHeap
++@ stdcall RtlPublishWnfStateData(int64 ptr ptr long ptr)
+ @ stdcall RtlPushFrame(ptr)
+ @ stdcall RtlQueryActivationContextApplicationSettings(long ptr wstr wstr ptr long ptr)
++@ stdcall RtlQueryAllFeatureConfigurations(long ptr ptr ptr)
+ @ stdcall RtlQueryAtomInAtomTable(ptr long ptr ptr ptr ptr)
+ @ stdcall RtlQueryDepthSList(ptr)
+ @ stdcall RtlQueryDynamicTimeZoneInformation(ptr)
++@ stdcall RtlQueryElevationFlags(ptr)
+ @ stdcall RtlQueryEnvironmentVariable_U(ptr ptr ptr)
+ @ stdcall RtlQueryEnvironmentVariable(ptr ptr long ptr long ptr)
++@ stdcall RtlQueryFeatureConfiguration(long long ptr ptr)
++@ stdcall -ret64 RtlQueryFeatureConfigurationChangeStamp()
+ @ stdcall RtlQueryHeapInformation(long long ptr long ptr)
+ @ stdcall RtlQueryInformationAcl(ptr ptr long long)
+ @ stdcall RtlQueryInformationActivationContext(long long ptr long ptr long ptr)
+@@ -1008,6 +1030,7 @@
+ @ stdcall RtlQueryRegistryValuesEx(long ptr ptr ptr ptr) RtlQueryRegistryValues
+ @ stdcall RtlQuerySecurityObject(ptr long ptr long ptr)
+ @ stub RtlQueryTagHeap
++@ stdcall RtlQueryThreadPlaceholderCompatibilityMode()
+ @ stdcall RtlQueryTimeZoneInformation(ptr)
+ @ stdcall RtlQueryUnbiasedInterruptTime(ptr)
+ @ stub RtlQueueApcWow64Thread
+@@ -1023,12 +1046,14 @@
+ @ stub RtlReadOutOfProcessMemoryStream
+ @ stdcall RtlRealPredecessor(ptr)
+ @ stdcall RtlRealSuccessor(ptr)
++@ stdcall RtlRegisterFeatureConfigurationChangeNotification(ptr ptr ptr ptr)
+ @ stub RtlRegisterSecureMemoryCacheCallback
+ @ stdcall RtlRegisterWait(ptr ptr ptr ptr long long)
+ @ stdcall RtlReleaseActivationContext(ptr)
+ @ stub RtlReleaseMemoryStream
+ @ stdcall RtlReleasePath(ptr)
+ @ stdcall RtlReleasePebLock()
++@ stdcall RtlReleasePrivilege(ptr)
+ @ stdcall RtlReleaseRelativeName(ptr)
+ @ stdcall RtlReleaseResource(ptr)
+ @ stdcall RtlReleaseSRWLockExclusive(ptr)
+@@ -1051,7 +1076,7 @@
+ @ stdcall RtlSecondsSince1970ToTime(long ptr)
+ @ stdcall RtlSecondsSince1980ToTime(long ptr)
+ # @ stub RtlSeekMemoryStream
+-# @ stub RtlSelfRelativeToAbsoluteSD2
++@ stdcall RtlSelfRelativeToAbsoluteSD2(ptr ptr)
+ @ stdcall RtlSelfRelativeToAbsoluteSD(ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr)
+ @ stdcall RtlSetAllBits(ptr)
+ # @ stub RtlSetAttributesSecurityDescriptor
+@@ -1072,7 +1097,8 @@
+ @ stdcall RtlSetLastWin32ErrorAndNtStatusFromNtStatus(long)
+ # @ stub RtlSetMemoryStreamSize
+ @ stdcall RtlSetOwnerSecurityDescriptor(ptr ptr long)
+-# @ stub RtlSetProcessIsCritical
++@ stdcall RtlSetProcessIsCritical(long ptr long)
++@ stdcall RtlSetProcessPlaceholderCompatibilityMode(long)
+ @ stdcall RtlSetProcessPreferredUILanguages(long ptr ptr)
+ @ stub RtlSetProperties
+ @ stub RtlSetPropertyClassId
+@@ -1084,7 +1110,8 @@
+ @ stdcall RtlSetSecurityObject(long ptr ptr ptr ptr)
+ @ stdcall RtlSetSecurityObjectEx(long ptr ptr long ptr ptr)
+ @ stdcall RtlSetThreadErrorMode(long ptr)
+-# @ stub RtlSetThreadIsCritical
++@ stdcall RtlSetThreadIsCritical(long ptr long)
++@ stdcall RtlSetThreadPlaceholderCompatibilityMode(long)
+ @ stdcall RtlSetThreadPreferredUILanguages(long ptr ptr)
+ # @ stub RtlSetThreadPoolStartFunc
+ @ stdcall RtlSetTimeZoneInformation(ptr)
+@@ -1143,6 +1170,7 @@
+ @ stdcall RtlUniform(ptr)
+ # @ stub RtlUnlockBootStatusData
+ @ stdcall RtlUnlockHeap(long)
++@ stdcall RtlUnregisterFeatureConfigurationChangeNotification(long)
+ @ stdcall RtlUnsubscribeWnfStateChangeNotification(ptr)
+ # @ stub RtlUnlockMemoryStreamRegion
+ @ stdcall -norelay RtlUnwind(ptr ptr ptr ptr)
+@@ -1600,6 +1628,7 @@
+ @ stdcall -private ZwUnmapViewOfSection(long ptr) NtUnmapViewOfSection
+ @ stdcall -private ZwUnmapViewOfSectionEx(long ptr long) NtUnmapViewOfSectionEx
+ # @ stub ZwVdmControl
++@ stdcall -private ZwUpdateWnfStateData(ptr ptr long ptr ptr long long) NtUpdateWnfStateData
+ @ stdcall -private ZwWaitForAlertByThreadId(ptr ptr) NtWaitForAlertByThreadId
+ @ stdcall -private ZwWaitForDebugEvent(long long ptr ptr) NtWaitForDebugEvent
+ @ stdcall -private ZwWaitForKeyedEvent(long ptr long ptr) NtWaitForKeyedEvent
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 29cc0ee3..36a9b132 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -93,6 +93,18 @@ extern BOOL actctx_get_package( const WCHAR **publisher, const WCHAR **name, con
+ extern WCHAR *package_init( const WCHAR *image );
+ extern NTSTATUS loader_set_package_path( WCHAR *path );
+ extern void locale_init(void);
++
++/* compress.c */
++extern NTSTATUS lznt1_compress( USHORT format, const UCHAR *src, ULONG src_size, UCHAR *dst, ULONG dst_size,
++                                ULONG *final_size );
++extern NTSTATUS xpress_compress( USHORT format, const UCHAR *src, ULONG src_size, UCHAR *dst, ULONG dst_size,
++                                 ULONG *final_size );
++extern NTSTATUS xpress_decompress( UCHAR *dst, ULONG dst_size, const UCHAR *src, ULONG src_size, ULONG *final_size );
++extern NTSTATUS xpress_huff_compress( USHORT format, const UCHAR *src, ULONG src_size, UCHAR *dst, ULONG dst_size,
++                                      ULONG *final_size );
++extern NTSTATUS xpress_huff_decompress( UCHAR *dst, ULONG dst_size, const UCHAR *src, ULONG src_size,
++                                        ULONG *final_size );
++
+ extern void init_user_process_params(void);
+ extern ULONG get_resource_lcids( LANGID *langs, ULONG size, LCID lcid );
+ 
+diff --git a/dlls/ntdll/path.c b/dlls/ntdll/path.c
+index 969d205c..66d133f4 100644
+--- a/dlls/ntdll/path.c
++++ b/dlls/ntdll/path.c
+@@ -1287,3 +1287,14 @@ NTSTATUS WINAPI RtlSetCurrentDirectory_U(const UNICODE_STRING* dir)
+     release_current_directory( old_ref );
+     return nts;
+ }
++
++
++/******************************************************************
++ *		RtlDosLongPathNameToNtPathName_U_WithStatus (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlDosLongPathNameToNtPathName_U_WithStatus( const WCHAR *dos_path, UNICODE_STRING *ntpath,
++                                                             WCHAR **file_part, CURDIR *cd )
++{
++    /* long paths are always allowed */
++    return RtlDosPathNameToNtPathName_U_WithStatus( dos_path, ntpath, file_part, cd );
++}
+diff --git a/dlls/ntdll/process.c b/dlls/ntdll/process.c
+index 8ccd5aee..c24724cd 100644
+--- a/dlls/ntdll/process.c
++++ b/dlls/ntdll/process.c
+@@ -753,3 +753,19 @@ NTSTATUS WINAPI DbgUiIssueRemoteBreakin( HANDLE process )
+     if (!status) NtClose( handle );
+     return status;
+ }
++
++
++/***********************************************************************
++ *           RtlSetProcessIsCritical  (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlSetProcessIsCritical( BOOLEAN new, BOOLEAN *old, BOOLEAN check )
++{
++    ULONG value = new, old_value;
++
++    if (old) *old = FALSE;
++    if (check && !(NtCurrentTeb()->Peb->NtGlobalFlag & FLG_ENABLE_SYSTEM_CRIT_BREAKS)) return STATUS_UNSUCCESSFUL;
++    if (old && !NtQueryInformationProcess( GetCurrentProcess(), ProcessBreakOnTermination, &old_value,
++                                           sizeof(old_value), NULL ))
++        *old = !!old_value;
++    return NtSetInformationProcess( GetCurrentProcess(), ProcessBreakOnTermination, &value, sizeof(value) );
++}
+diff --git a/dlls/ntdll/rtl.c b/dlls/ntdll/rtl.c
+index 6e3fce8a..ad108462 100644
+--- a/dlls/ntdll/rtl.c
++++ b/dlls/ntdll/rtl.c
+@@ -37,6 +37,10 @@
+ #include "wine/exception.h"
+ #include "ntdll_misc.h"
+ #include "ddk/ntifs.h"
++#include "in6addr.h"
++#include "inaddr.h"
++#include "netiodef.h"
++#include "ip2string.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
+ WINE_DECLARE_DEBUG_CHANNEL(debugstr);
+@@ -1081,21 +1085,27 @@ PVOID WINAPI RtlDecodePointer( PVOID ptr )
+ NTSTATUS WINAPI RtlGetCompressionWorkSpaceSize(USHORT format, PULONG compress_workspace,
+                                                PULONG decompress_workspace)
+ {
+-    FIXME("0x%04x, %p, %p: semi-stub\n", format, compress_workspace, decompress_workspace);
++    TRACE("0x%04x, %p, %p\n", format, compress_workspace, decompress_workspace);
+ 
+     switch (format & COMPRESSION_FORMAT_MASK)
+     {
+         case COMPRESSION_FORMAT_LZNT1:
+             if (compress_workspace)
+             {
+-                /* FIXME: The current implementation of RtlCompressBuffer does not use a
+-                 * workspace buffer, but Windows applications might expect a nonzero value. */
++                /* RtlCompressBuffer allocates what it needs itself, but Windows applications
++                 * might expect a nonzero value. */
+                 *compress_workspace = 16;
+             }
+             if (decompress_workspace)
+                 *decompress_workspace = 0x1000;
+             return STATUS_SUCCESS;
+ 
++        case COMPRESSION_FORMAT_XPRESS:
++        case COMPRESSION_FORMAT_XPRESS_HUFF:
++            if (compress_workspace) *compress_workspace = 16;
++            if (decompress_workspace) *decompress_workspace = 16;
++            return STATUS_SUCCESS;
++
+         case COMPRESSION_FORMAT_NONE:
+         case COMPRESSION_FORMAT_DEFAULT:
+             return STATUS_INVALID_PARAMETER;
+@@ -1106,37 +1116,6 @@ NTSTATUS WINAPI RtlGetCompressionWorkSpaceSize(USHORT format, PULONG compress_wo
+     }
+ }
+ 
+-/* compress data using LZNT1, currently only a stub */
+-static NTSTATUS lznt1_compress(UCHAR *src, ULONG src_size, UCHAR *dst, ULONG dst_size,
+-                               ULONG chunk_size, ULONG *final_size, UCHAR *workspace)
+-{
+-    UCHAR *src_cur = src, *src_end = src + src_size;
+-    UCHAR *dst_cur = dst, *dst_end = dst + dst_size;
+-    ULONG block_size;
+-
+-    while (src_cur < src_end)
+-    {
+-        /* determine size of current chunk */
+-        block_size = min(0x1000, src_end - src_cur);
+-        if (dst_cur + sizeof(WORD) + block_size > dst_end)
+-            return STATUS_BUFFER_TOO_SMALL;
+-
+-        /* write (uncompressed) chunk header */
+-        *(WORD *)dst_cur = 0x3000 | (block_size - 1);
+-        dst_cur += sizeof(WORD);
+-
+-        /* write chunk content */
+-        memcpy(dst_cur, src_cur, block_size);
+-        dst_cur += block_size;
+-        src_cur += block_size;
+-    }
+-
+-    if (final_size)
+-        *final_size = dst_cur - dst;
+-
+-    return STATUS_SUCCESS;
+-}
+-
+ /******************************************************************************
+  *  RtlCompressBuffer		[NTDLL.@]
+  */
+@@ -1144,14 +1123,22 @@ NTSTATUS WINAPI RtlCompressBuffer(USHORT format, PUCHAR uncompressed, ULONG unco
+                                   PUCHAR compressed, ULONG compressed_size, ULONG chunk_size,
+                                   PULONG final_size, PVOID workspace)
+ {
+-    FIXME("0x%04x, %p, %lu, %p, %lu, %lu, %p, %p: semi-stub\n", format, uncompressed,
++    TRACE("0x%04x, %p, %lu, %p, %lu, %lu, %p, %p\n", format, uncompressed,
+           uncompressed_size, compressed, compressed_size, chunk_size, final_size, workspace);
+ 
+     switch (format & COMPRESSION_FORMAT_MASK)
+     {
+         case COMPRESSION_FORMAT_LZNT1:
+-            return lznt1_compress(uncompressed, uncompressed_size, compressed,
+-                                  compressed_size, chunk_size, final_size, workspace);
++            return lznt1_compress(format, uncompressed, uncompressed_size, compressed,
++                                  compressed_size, final_size);
++
++        case COMPRESSION_FORMAT_XPRESS:
++            return xpress_compress(format, uncompressed, uncompressed_size, compressed,
++                                   compressed_size, final_size);
++
++        case COMPRESSION_FORMAT_XPRESS_HUFF:
++            return xpress_huff_compress(format, uncompressed, uncompressed_size, compressed,
++                                        compressed_size, final_size);
+ 
+         case COMPRESSION_FORMAT_NONE:
+         case COMPRESSION_FORMAT_DEFAULT:
+@@ -1376,10 +1363,153 @@ NTSTATUS WINAPI RtlDecompressBuffer(USHORT format, PUCHAR uncompressed, ULONG un
+     TRACE("0x%04x, %p, %lu, %p, %lu, %p\n", format, uncompressed,
+         uncompressed_size, compressed, compressed_size, final_size);
+ 
++    if ((format & COMPRESSION_FORMAT_MASK) == COMPRESSION_FORMAT_XPRESS)
++        return xpress_decompress(uncompressed, uncompressed_size, compressed, compressed_size, final_size);
++
+     return RtlDecompressFragment(format, uncompressed, uncompressed_size,
+                                  compressed, compressed_size, 0, final_size, NULL);
+ }
+ 
++/******************************************************************************
++ *  RtlDecompressBufferEx		[NTDLL.@]
++ */
++NTSTATUS WINAPI RtlDecompressBufferEx(USHORT format, PUCHAR uncompressed, ULONG uncompressed_size,
++                                      PUCHAR compressed, ULONG compressed_size, PULONG final_size,
++                                      PVOID workspace)
++{
++    TRACE("0x%04x, %p, %lu, %p, %lu, %p, %p\n", format, uncompressed,
++        uncompressed_size, compressed, compressed_size, final_size, workspace);
++
++    if ((format & COMPRESSION_FORMAT_MASK) == COMPRESSION_FORMAT_XPRESS_HUFF)
++        return xpress_huff_decompress(uncompressed, uncompressed_size, compressed, compressed_size, final_size);
++
++    return RtlDecompressBuffer(format, uncompressed, uncompressed_size, compressed, compressed_size, final_size);
++}
++
++static char set_placeholder_mode( char *ptr, char mode )
++{
++    char old = *ptr;
++
++    if (mode < 0 || mode > 2) return -1;  /* PHCM_ERROR_INVALID_PARAMETER */
++    *ptr = mode;
++    return old;
++}
++
++/******************************************************************************
++ *  RtlQueryThreadPlaceholderCompatibilityMode		[NTDLL.@]
++ */
++char WINAPI RtlQueryThreadPlaceholderCompatibilityMode(void)
++{
++    return NtCurrentTeb()->PlaceholderCompatibilityMode;
++}
++
++/******************************************************************************
++ *  RtlSetProcessPlaceholderCompatibilityMode		[NTDLL.@]
++ *
++ * It only says whether programs see that a file is stored somewhere else.
++ */
++char WINAPI RtlSetProcessPlaceholderCompatibilityMode(char mode)
++{
++    TRACE("%d\n", mode);
++    return set_placeholder_mode( &NtCurrentTeb()->Peb->PlaceholderCompatibilityMode, mode );
++}
++
++/******************************************************************************
++ *  RtlSetThreadPlaceholderCompatibilityMode		[NTDLL.@]
++ */
++char WINAPI RtlSetThreadPlaceholderCompatibilityMode(char mode)
++{
++    TRACE("%d\n", mode);
++    return set_placeholder_mode( &NtCurrentTeb()->PlaceholderCompatibilityMode, mode );
++}
++
++/* bytes of a MAC address, returns the end */
++static const WCHAR *parse_ethernet_address( const WCHAR *str, DL_EUI48 *addr )
++{
++    WCHAR separator = 0;
++    int i, digits, val;
++
++    for (i = 0; i < 6; i++)
++    {
++        for (digits = val = 0; digits < 2; digits++, str++)
++        {
++            if (*str >= '0' && *str <= '9') val = val * 16 + *str - '0';
++            else if (*str >= 'a' && *str <= 'f') val = val * 16 + *str - 'a' + 10;
++            else if (*str >= 'A' && *str <= 'F') val = val * 16 + *str - 'A' + 10;
++            else break;
++        }
++        if (!digits) return NULL;
++        ((BYTE *)addr)[i] = val;
++        if (i == 5) break;
++        if (*str != '-' && *str != ':') return NULL;
++        if (separator && *str != separator) return NULL;
++        separator = *str++;
++    }
++    return str;
++}
++
++/******************************************************************************
++ *  RtlEthernetStringToAddressW		[NTDLL.@]
++ */
++NTSTATUS WINAPI RtlEthernetStringToAddressW(const WCHAR *str, const WCHAR **terminator, DL_EUI48 *addr)
++{
++    const WCHAR *end;
++
++    TRACE("%s, %p, %p\n", debugstr_w(str), terminator, addr);
++
++    if (!str || !terminator || !addr) return STATUS_INVALID_PARAMETER;
++    end = parse_ethernet_address( str, addr );
++    *terminator = end ? end : str;
++    return end ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
++}
++
++/******************************************************************************
++ *  RtlEthernetStringToAddressA		[NTDLL.@]
++ */
++NTSTATUS WINAPI RtlEthernetStringToAddressA(const char *str, const char **terminator, DL_EUI48 *addr)
++{
++    WCHAR buffer[24];
++    const WCHAR *end;
++    int i;
++
++    TRACE("%s, %p, %p\n", debugstr_a(str), terminator, addr);
++
++    if (!str || !terminator || !addr) return STATUS_INVALID_PARAMETER;
++    for (i = 0; i < ARRAY_SIZE(buffer) - 1 && str[i]; i++) buffer[i] = (unsigned char)str[i];
++    buffer[i] = 0;
++    end = parse_ethernet_address( buffer, addr );
++    *terminator = str + (end ? end - buffer : 0);
++    return end ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
++}
++
++/******************************************************************************
++ *  RtlEthernetAddressToStringW		[NTDLL.@]
++ */
++WCHAR * WINAPI RtlEthernetAddressToStringW(const DL_EUI48 *addr, WCHAR *str)
++{
++    const BYTE *p = (const BYTE *)addr;
++
++    return str + swprintf( str, 18, L"%02X-%02X-%02X-%02X-%02X-%02X", p[0], p[1], p[2], p[3], p[4], p[5] );
++}
++
++/******************************************************************************
++ *  RtlEthernetAddressToStringA		[NTDLL.@]
++ */
++char * WINAPI RtlEthernetAddressToStringA(const DL_EUI48 *addr, char *str)
++{
++    const BYTE *p = (const BYTE *)addr;
++
++    return str + sprintf( str, "%02X-%02X-%02X-%02X-%02X-%02X", p[0], p[1], p[2], p[3], p[4], p[5] );
++}
++
++/******************************************************************************
++ *  CsrGetProcessId		[NTDLL.@]
++ */
++HANDLE WINAPI CsrGetProcessId(void)
++{
++    return 0;  /* there is no such process */
++}
++
+ /******************************************************************************
+  * RtlGetCurrentTransaction [NTDLL.@]
+  */
+@@ -2061,8 +2191,7 @@ NTSTATUS WINAPI RtlQueryPackageIdentity(HANDLE token, WCHAR *fullname, SIZE_T *f
+  */
+ char WINAPI RtlQueryProcessPlaceholderCompatibilityMode(void)
+ {
+-    FIXME("stub\n");
+-    return PHCM_APPLICATION_DEFAULT;
++    return NtCurrentTeb()->Peb->PlaceholderCompatibilityMode;
+ }
+ 
+ /*********************************************************************
+@@ -2070,9 +2199,12 @@ char WINAPI RtlQueryProcessPlaceholderCompatibilityMode(void)
+  */
+ void WINAPI RtlGetDeviceFamilyInfoEnum(ULONGLONG *version, DWORD *family, DWORD *form)
+ {
+-    FIXME("%p %p %p: stub\n", version, family, form);
++    PEB *peb = NtCurrentTeb()->Peb;
++
++    TRACE("%p %p %p\n", version, family, form);
+ 
+-    if (version) *version = 0;
++    if (version) *version = ((ULONGLONG)peb->OSMajorVersion << 48) | ((ULONGLONG)peb->OSMinorVersion << 32) |
++                            ((ULONGLONG)peb->OSBuildNumber << 16);
+     if (family) *family = DEVICEFAMILYINFOENUM_DESKTOP;
+     if (form) *form = DEVICEFAMILYDEVICEFORM_UNKNOWN;
+ }
+diff --git a/dlls/ntdll/sec.c b/dlls/ntdll/sec.c
+index c1440cbe..feb29973 100644
+--- a/dlls/ntdll/sec.c
++++ b/dlls/ntdll/sec.c
+@@ -2686,3 +2686,152 @@ NTSTATUS WINAPI RtlDeriveCapabilitySidsFromName( UNICODE_STRING *cap_name, PSID
+ 
+     return STATUS_SUCCESS;
+ }
++
++
++/**************************************************************************
++ *                 RtlSelfRelativeToAbsoluteSD2 [NTDLL.@]
++ *
++ * The same in the buffer of the descriptor itself, which has to be large enough.
++ */
++NTSTATUS WINAPI RtlSelfRelativeToAbsoluteSD2( PSECURITY_DESCRIPTOR descr, ULONG *size )
++{
++    SECURITY_DESCRIPTOR_RELATIVE *rel = descr;
++    SECURITY_DESCRIPTOR *abs = descr;
++    ULONG len, offsets[4], i, extra = 0;
++    void *ptrs[4];
++
++    if (!descr || !size) return STATUS_INVALID_PARAMETER;
++    if (rel->Revision != SECURITY_DESCRIPTOR_REVISION) return STATUS_UNKNOWN_REVISION;
++    if (!(rel->Control & SE_SELF_RELATIVE)) return STATUS_BAD_DESCRIPTOR_FORMAT;
++
++    offsets[0] = rel->Owner;
++    offsets[1] = rel->Group;
++    offsets[2] = (rel->Control & SE_SACL_PRESENT) ? rel->Sacl : 0;
++    offsets[3] = (rel->Control & SE_DACL_PRESENT) ? rel->Dacl : 0;
++
++    /* the header is larger in a 64-bit program */
++    len = RtlLengthSecurityDescriptor( descr );
++    for (i = 0; i < ARRAY_SIZE(offsets); i++)
++        if (offsets[i] && offsets[i] < sizeof(*abs)) extra = (sizeof(*abs) - sizeof(*rel) + 7) & ~7;
++    if (*size < max( len + extra, sizeof(*abs) ))
++    {
++        *size = max( len + extra, sizeof(*abs) );
++        return STATUS_BUFFER_TOO_SMALL;
++    }
++    if (extra) memmove( (char *)(rel + 1) + extra, rel + 1, len - sizeof(*rel) );
++
++    for (i = 0; i < ARRAY_SIZE(offsets); i++) ptrs[i] = offsets[i] ? (char *)descr + offsets[i] + extra : NULL;
++    abs->Owner = ptrs[0];
++    abs->Group = ptrs[1];
++    abs->Sacl  = ptrs[2];
++    abs->Dacl  = ptrs[3];
++    abs->Control &= ~SE_SELF_RELATIVE;
++    return STATUS_SUCCESS;
++}
++
++#define RTL_ACQUIRE_PRIVILEGE_REVERT  0x1
++#define RTL_ACQUIRE_PRIVILEGE_PROCESS 0x2
++
++struct acquired_privileges
++{
++    HANDLE            token;       /* the one with the new privileges */
++    HANDLE            old_token;   /* what the thread had before */
++    BOOL              thread;      /* the token has to be taken away from the thread */
++    TOKEN_PRIVILEGES *old;
++};
++
++static NTSTATUS create_thread_token( struct acquired_privileges *state, ULONG flags )
++{
++    SECURITY_QUALITY_OF_SERVICE qos = { sizeof(qos), SecurityDelegation };
++    OBJECT_ATTRIBUTES attr;
++    HANDLE thread = 0, process;
++    NTSTATUS status;
++
++    status = NtOpenThreadToken( GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY | TOKEN_IMPERSONATE,
++                                TRUE, &thread );
++    if (!status)
++    {
++        if (!(flags & RTL_ACQUIRE_PRIVILEGE_REVERT))
++        {
++            state->token = thread;
++            return STATUS_SUCCESS;
++        }
++        state->old_token = thread;
++    }
++    else if (status != STATUS_NO_TOKEN) return status;
++
++    /* a copy, so that the other threads don't get the privileges */
++    if ((status = NtOpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE, &process ))) return status;
++    InitializeObjectAttributes( &attr, NULL, 0, 0, NULL );
++    attr.SecurityQualityOfService = &qos;
++    status = NtDuplicateToken( process, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY | TOKEN_IMPERSONATE, &attr, FALSE,
++                               TokenImpersonation, &state->token );
++    NtClose( process );
++    if (status) return status;
++    status = NtSetInformationThread( GetCurrentThread(), ThreadImpersonationToken, &state->token, sizeof(HANDLE) );
++    state->thread = !status;
++    return status;
++}
++
++/**************************************************************************
++ *                 RtlReleasePrivilege [NTDLL.@]
++ */
++void WINAPI RtlReleasePrivilege( void *ptr )
++{
++    struct acquired_privileges *state = ptr;
++
++    TRACE( "%p\n", ptr );
++
++    if (!state) return;
++    if (state->thread)
++        NtSetInformationThread( GetCurrentThread(), ThreadImpersonationToken, &state->old_token, sizeof(HANDLE) );
++    else if (state->old)
++        NtAdjustPrivilegesToken( state->token, FALSE, state->old, 0, NULL, NULL );
++    if (state->token) NtClose( state->token );
++    if (state->old_token) NtClose( state->old_token );
++    RtlFreeHeap( GetProcessHeap(), 0, state->old );
++    RtlFreeHeap( GetProcessHeap(), 0, state );
++}
++
++/**************************************************************************
++ *                 RtlAcquirePrivilege [NTDLL.@]
++ */
++NTSTATUS WINAPI RtlAcquirePrivilege( ULONG *privileges, ULONG count, ULONG flags, void **ret )
++{
++    ULONG i, size = offsetof( TOKEN_PRIVILEGES, Privileges[count] );
++    struct acquired_privileges *state;
++    TOKEN_PRIVILEGES *privs;
++    NTSTATUS status;
++
++    TRACE( "%p %lu %#lx %p\n", privileges, count, flags, ret );
++
++    *ret = NULL;
++    if (flags & ~(RTL_ACQUIRE_PRIVILEGE_REVERT | RTL_ACQUIRE_PRIVILEGE_PROCESS)) return STATUS_INVALID_PARAMETER;
++    if ((flags & RTL_ACQUIRE_PRIVILEGE_REVERT) && (flags & RTL_ACQUIRE_PRIVILEGE_PROCESS)) return STATUS_INVALID_PARAMETER;
++
++    if (!(state = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state) ))) return STATUS_NO_MEMORY;
++    state->old = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, size );
++    privs = RtlAllocateHeap( GetProcessHeap(), 0, size );
++    if (!state->old || !privs) status = STATUS_NO_MEMORY;
++    else if (flags & RTL_ACQUIRE_PRIVILEGE_PROCESS)
++        status = NtOpenProcessToken( GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &state->token );
++    else
++        status = create_thread_token( state, flags );
++
++    if (!status)
++    {
++        privs->PrivilegeCount = count;
++        for (i = 0; i < count; i++)
++        {
++            privs->Privileges[i].Luid.LowPart = privileges[i];
++            privs->Privileges[i].Luid.HighPart = 0;
++            privs->Privileges[i].Attributes = SE_PRIVILEGE_ENABLED;
++        }
++        status = NtAdjustPrivilegesToken( state->token, FALSE, privs, size, state->old, &size );
++        if (status == STATUS_NOT_ALL_ASSIGNED) status = STATUS_PRIVILEGE_NOT_HELD;
++    }
++    RtlFreeHeap( GetProcessHeap(), 0, privs );
++    if (status) RtlReleasePrivilege( state );
++    else *ret = state;
++    return status;
++}
+diff --git a/dlls/ntdll/tests/rtl.c b/dlls/ntdll/tests/rtl.c
+index 421d7e6a..c9193993 100644
+--- a/dlls/ntdll/tests/rtl.c
++++ b/dlls/ntdll/tests/rtl.c
+@@ -89,6 +89,22 @@ __ASM_STDCALL_FUNC( wrap_fastcall_func1, 8,
+ 
+ 
+ /* Function ptrs for ntdll calls */
++static NTSTATUS  (WINAPI *pRtlDecompressBufferEx)(USHORT,PUCHAR,ULONG,PUCHAR,ULONG,PULONG,PVOID);
++static NTSTATUS  (WINAPI *pRtlAcquirePrivilege)(ULONG *,ULONG,ULONG,void **);
++static void      (WINAPI *pRtlReleasePrivilege)(void *);
++static NTSTATUS  (WINAPI *pRtlSelfRelativeToAbsoluteSD2)(PSECURITY_DESCRIPTOR,ULONG *);
++static NTSTATUS  (WINAPI *pRtlSetProcessIsCritical)(BOOLEAN,BOOLEAN *,BOOLEAN);
++static NTSTATUS  (WINAPI *pRtlSetThreadIsCritical)(BOOLEAN,BOOLEAN *,BOOLEAN);
++static NTSTATUS  (WINAPI *pRtlIsApiSetImplemented)(const char *);
++static char *    (WINAPI *pRtlEthernetAddressToStringA)(const void *,char *);
++static WCHAR *   (WINAPI *pRtlEthernetAddressToStringW)(const void *,WCHAR *);
++static NTSTATUS  (WINAPI *pRtlEthernetStringToAddressA)(const char *,const char **,void *);
++static NTSTATUS  (WINAPI *pRtlEthernetStringToAddressW)(const WCHAR *,const WCHAR **,void *);
++static char      (WINAPI *pRtlQueryProcessPlaceholderCompatibilityMode)(void);
++static char      (WINAPI *pRtlSetProcessPlaceholderCompatibilityMode)(char);
++static char      (WINAPI *pRtlQueryThreadPlaceholderCompatibilityMode)(void);
++static char      (WINAPI *pRtlSetThreadPlaceholderCompatibilityMode)(char);
++static NTSTATUS  (WINAPI *pRtlDelayExecution)(BOOLEAN,const LARGE_INTEGER *);
+ static HMODULE hntdll = 0;
+ static PRTL_SPLAY_LINKS (WINAPI *pRtlDelete)(PRTL_SPLAY_LINKS);
+ static void      (WINAPI  *pRtlDeleteNoSplay)(PRTL_SPLAY_LINKS, PRTL_SPLAY_LINKS *);
+@@ -164,6 +180,22 @@ static void InitFunctionPtrs(void)
+     hntdll = LoadLibraryA("ntdll.dll");
+     ok(hntdll != 0, "LoadLibrary failed\n");
+     if (hntdll) {
++        pRtlDecompressBufferEx = (void *)GetProcAddress(hntdll, "RtlDecompressBufferEx");
++        pRtlAcquirePrivilege = (void *)GetProcAddress(hntdll, "RtlAcquirePrivilege");
++        pRtlReleasePrivilege = (void *)GetProcAddress(hntdll, "RtlReleasePrivilege");
++        pRtlSelfRelativeToAbsoluteSD2 = (void *)GetProcAddress(hntdll, "RtlSelfRelativeToAbsoluteSD2");
++        pRtlSetProcessIsCritical = (void *)GetProcAddress(hntdll, "RtlSetProcessIsCritical");
++        pRtlSetThreadIsCritical = (void *)GetProcAddress(hntdll, "RtlSetThreadIsCritical");
++        pRtlIsApiSetImplemented = (void *)GetProcAddress(hntdll, "RtlIsApiSetImplemented");
++        pRtlEthernetAddressToStringA = (void *)GetProcAddress(hntdll, "RtlEthernetAddressToStringA");
++        pRtlEthernetAddressToStringW = (void *)GetProcAddress(hntdll, "RtlEthernetAddressToStringW");
++        pRtlEthernetStringToAddressA = (void *)GetProcAddress(hntdll, "RtlEthernetStringToAddressA");
++        pRtlEthernetStringToAddressW = (void *)GetProcAddress(hntdll, "RtlEthernetStringToAddressW");
++        pRtlQueryProcessPlaceholderCompatibilityMode = (void *)GetProcAddress(hntdll, "RtlQueryProcessPlaceholderCompatibilityMode");
++        pRtlSetProcessPlaceholderCompatibilityMode = (void *)GetProcAddress(hntdll, "RtlSetProcessPlaceholderCompatibilityMode");
++        pRtlQueryThreadPlaceholderCompatibilityMode = (void *)GetProcAddress(hntdll, "RtlQueryThreadPlaceholderCompatibilityMode");
++        pRtlSetThreadPlaceholderCompatibilityMode = (void *)GetProcAddress(hntdll, "RtlSetThreadPlaceholderCompatibilityMode");
++        pRtlDelayExecution = (void *)GetProcAddress(hntdll, "RtlDelayExecution");
+         pRtlDelete = (void *)GetProcAddress(hntdll, "RtlDelete");
+         pRtlDeleteElementGenericTable = (void *)GetProcAddress(hntdll, "RtlDeleteElementGenericTable");
+         pRtlDeleteNoSplay = (void *)GetProcAddress(hntdll, "RtlDeleteNoSplay");
+@@ -2438,7 +2470,6 @@ static void test_RtlCompressBuffer(void)
+                                buf1, sizeof(buf1), 4096, &final_size, workspace);
+     ok(status == STATUS_SUCCESS, "got wrong status 0x%08lx\n", status);
+     ok((*(WORD *)buf1 & 0x7000) == 0x3000, "no chunk signature found %04x\n", *(WORD *)buf1);
+-    todo_wine
+     ok(final_size < sizeof(test_buffer), "got wrong final_size %lu\n", final_size);
+ 
+     /* test decompression */
+@@ -5539,6 +5570,448 @@ static void test_pointer_encoding(void)
+     ok( v == expected, "got %p, expected %p.\n", v, expected );
+ }
+ 
++static void fill_compress_buffer( UCHAR *buffer, ULONG size, int type )
++{
++    ULONG i, seed = 0x1234;
++
++    for (i = 0; i < size; i++)
++    {
++        seed = seed * 1103515245 + 12345;
++        switch (type)
++        {
++        case 0: buffer[i] = 0; break;                                       /* one value */
++        case 1: buffer[i] = seed >> 16; break;                              /* can't be compressed */
++        case 2: buffer[i] = "The quick brown fox"[(i / 3 + i / 1000) % 19]; break;
++        case 3: buffer[i] = (i / 0x8000) & 1 ? seed >> 16 : i / 100 + 1; break; /* a mixture */
++        case 4: buffer[i] = (seed >> 16) & (seed >> 20) & (seed >> 24) & 0x3f; break; /* some values are rare */
++        case 5: buffer[i] = i < 0x7000 ? seed >> 16 : buffer[i - 0x7000]; break;  /* far away */
++        }
++    }
++}
++
++static void test_compression_formats(void)
++{
++    static const USHORT formats[] = { COMPRESSION_FORMAT_LZNT1, COMPRESSION_FORMAT_XPRESS, COMPRESSION_FORMAT_XPRESS_HUFF };
++    static const ULONG sizes[] = { 1, 2, 3, 4, 31, 32, 33, 100, 255, 300, 4095, 4096, 4097, 0x8000, 0xffff, 0x10000,
++                                   0x10001, 0x10003, 0x20000, 0x34567 };
++    /* the examples of the specification */
++    static const UCHAR xpress1[] = "\x3f\0\0\0abcdefghijklmnopqrstuvwxyz";
++    static const UCHAR xpress2[] = { 0xff, 0xff, 0xff, 0x1f, 'a', 'b', 'c', 0x17, 0x00, 0x0f, 0xff, 0x26, 0x01 };
++    static const UCHAR huff1[] = { 0xd8, 0x52, 0x3e, 0xd7, 0x94, 0x11, 0x5b, 0xe9, 0x19, 0x5f,
++                                   0xf9, 0xd6, 0x7c, 0xdf, 0x8d, 0x04, 0, 0, 0, 0 };
++    static const UCHAR huff2[] = { 0xa8, 0xdc, 0x00, 0x00, 0xff, 0x26, 0x01 };
++    ULONG size, i, j, type, engine, compress_size, fragment_size, final, count;
++    UCHAR *src, *dst, *back, *expect, *workspace;
++    NTSTATUS status;
++
++    if (!pRtlDecompressBufferEx)
++    {
++        win_skip( "RtlDecompressBufferEx is missing\n" );
++        return;
++    }
++
++    src = malloc( 0x40000 );
++    dst = malloc( 0x80000 );
++    back = malloc( 0x40100 );
++    expect = calloc( 1, 0x1000 );
++    workspace = malloc( 0x200000 );
++
++    for (i = 0; i < ARRAY_SIZE(formats); i++)
++    {
++        winetest_push_context( "format %u", formats[i] );
++        compress_size = fragment_size = 0;
++        status = RtlGetCompressionWorkSpaceSize( formats[i], &compress_size, &fragment_size );
++        ok( !status, "got %#lx\n", status );
++        ok( compress_size, "got no size\n" );
++        ok( compress_size <= 0x200000 && fragment_size <= 0x200000, "got %#lx, %#lx\n", compress_size, fragment_size );
++        winetest_pop_context();
++    }
++
++    for (i = 0; i < 26; i++) src[i] = 'a' + i;
++    for (i = 0; i < 300; i++) src[100 + i] = 'a' + i % 3;
++
++    final = 0;
++    status = RtlCompressBuffer( COMPRESSION_FORMAT_XPRESS, src, 26, dst, 0x1000, 4096, &final, workspace );
++    ok( !status, "got %#lx\n", status );
++    ok( final == sizeof(xpress1) - 1, "got %lu\n", final );
++    ok( !memcmp( dst, xpress1, final ), "wrong data\n" );
++    status = RtlCompressBuffer( COMPRESSION_FORMAT_XPRESS, src + 100, 300, dst, 0x1000, 4096, &final, workspace );
++    ok( !status, "got %#lx\n", status );
++    ok( final == sizeof(xpress2), "got %lu\n", final );
++    ok( !memcmp( dst, xpress2, final ), "wrong data\n" );
++
++    memset( expect, 0, 0x1000 );
++    expect['a' / 2] = 0x50;
++    memset( expect + 'b' / 2, 0x55, 10 );
++    expect['v' / 2] = 0x45;
++    expect['x' / 2] = 0x44;
++    expect['z' / 2] = 0x04;
++    expect[128] = 0x04;
++    memcpy( expect + 256, huff1, sizeof(huff1) );
++    status = RtlCompressBuffer( COMPRESSION_FORMAT_XPRESS_HUFF, src, 26, dst, 0x1000, 4096, &final, workspace );
++    ok( !status, "got %#lx\n", status );
++    ok( final == 256 + sizeof(huff1), "got %lu\n", final );
++    ok( !memcmp( dst, expect, final ), "wrong data\n" );
++    memset( back, 0xcc, 0x100 );
++    status = pRtlDecompressBufferEx( COMPRESSION_FORMAT_XPRESS_HUFF, back, 26, expect, 256 + sizeof(huff1), &final, workspace );
++    ok( !status, "got %#lx\n", status );
++    ok( final == 26, "got %lu\n", final );
++    ok( !memcmp( back, src, 26 ), "wrong data\n" );
++    ok( back[26] == 0xcc, "too much was written\n" );
++
++    memset( expect, 0, 0x1000 );
++    expect['a' / 2] = 0x30;
++    expect['b' / 2] = 0x23;
++    expect[128] = 0x02;
++    expect[143] = 0x20;
++    memcpy( expect + 256, huff2, sizeof(huff2) );
++    status = RtlCompressBuffer( COMPRESSION_FORMAT_XPRESS_HUFF, src + 100, 300, dst, 0x1000, 4096, &final, workspace );
++    ok( !status, "got %#lx\n", status );
++    ok( final == 256 + sizeof(huff2), "got %lu\n", final );
++    ok( !memcmp( dst, expect, final ), "wrong data\n" );
++    status = pRtlDecompressBufferEx( COMPRESSION_FORMAT_XPRESS_HUFF, back, 300, expect, 256 + sizeof(huff2), &final, workspace );
++    ok( !status, "got %#lx\n", status );
++    ok( final == 300, "got %lu\n", final );
++    ok( !memcmp( back, src + 100, 300 ), "wrong data\n" );
++
++    for (i = 0; i < ARRAY_SIZE(formats); i++)
++    {
++        for (type = 0; type < 6; type++)
++        {
++            fill_compress_buffer( src, 0x40000, type );
++            for (j = 0; j < ARRAY_SIZE(sizes); j++)
++            {
++                size = sizes[j];
++                for (engine = 0; engine <= COMPRESSION_ENGINE_MAXIMUM; engine += COMPRESSION_ENGINE_MAXIMUM)
++                {
++                    winetest_push_context( "format %u, data %lu, size %#lx, engine %#lx", formats[i], type, size, engine );
++                    final = 0xdeadbeef;
++                    status = RtlCompressBuffer( formats[i] | engine, src, size, dst, 0x80000, 4096, &final, workspace );
++                    ok( !status || (!type && status == STATUS_BUFFER_ALL_ZEROS), "got %#lx\n", status );
++                    ok( final < 0x80000, "got %#lx\n", final );
++                    if (size >= 0x8000 && (!type || type == 2 || type == 4))
++                        ok( final < size, "wasn't compressed, got %#lx\n", final );
++                    compress_size = final;
++
++                    /* too small */
++                    if (size >= 100)
++                    {
++                        status = RtlCompressBuffer( formats[i] | engine, src, size, back, compress_size / 2, 4096, &final,
++                                                    workspace );
++                        ok( status == STATUS_BUFFER_TOO_SMALL, "got %#lx\n", status );
++                    }
++
++                    memset( back, 0xcc, size + 0x100 );
++                    final = 0xdeadbeef;
++                    status = pRtlDecompressBufferEx( formats[i], back, size, dst, compress_size, &final, workspace );
++                    ok( !status, "got %#lx\n", status );
++                    ok( final == size, "got %#lx\n", final );
++                    ok( !memcmp( back, src, size ), "wrong data\n" );
++                    ok( back[size] == 0xcc, "too much was written\n" );
++
++                    if (formats[i] != COMPRESSION_FORMAT_XPRESS_HUFF)
++                    {
++                        final = 0xdeadbeef;
++                        status = RtlDecompressBuffer( formats[i], back, size + 0x100, dst, compress_size, &final );
++                        ok( !status, "got %#lx\n", status );
++                        ok( final == size, "got %#lx\n", final );
++                    }
++                    if (formats[i] == COMPRESSION_FORMAT_XPRESS && size >= 100)
++                    {
++                        status = RtlDecompressBuffer( formats[i], back, size / 2, dst, compress_size, &final );
++                        ok( status == STATUS_BAD_COMPRESSION_BUFFER, "got %#lx\n", status );
++                    }
++                    winetest_pop_context();
++                }
++            }
++        }
++    }
++
++    /* data that makes no sense must not do any harm */
++    fill_compress_buffer( src, 0x40000, 3 );
++    for (i = 0; i < ARRAY_SIZE(formats); i++)
++    {
++        status = RtlCompressBuffer( formats[i], src, 0x8000, dst, 0x80000, 4096, &compress_size, workspace );
++        ok( !status, "got %#lx\n", status );
++        for (j = count = 0; j < 500; j++)
++        {
++            ULONG pos = (j * 0x9e3779b1u) % compress_size;
++            UCHAR old = dst[pos];
++
++            dst[pos] ^= 1 << (j % 8);
++            back[0x8000] = 0xcc;
++            status = pRtlDecompressBufferEx( formats[i], back, 0x8000, dst, compress_size - j % 7, &final, workspace );
++            if (status) count++;
++            ok( !status || status == STATUS_BAD_COMPRESSION_BUFFER, "got %#lx\n", status );
++            ok( back[0x8000] == 0xcc, "too much was written\n" );
++            dst[pos] = old;
++        }
++        trace( "format %u: %lu of 500 refused\n", formats[i], count );
++    }
++
++    free( src );
++    free( dst );
++    free( back );
++    free( expect );
++    free( workspace );
++}
++
++static void test_ethernet_address(void)
++{
++    static const struct
++    {
++        const char *str;
++        int len;
++        UCHAR addr[6];
++    }
++    tests[] =
++    {
++        { "00-15-5D-0a-Ff-01", 17, { 0x00, 0x15, 0x5d, 0x0a, 0xff, 0x01 }},
++        { "00:15:5D:0a:Ff:01 x", 17, { 0x00, 0x15, 0x5d, 0x0a, 0xff, 0x01 }},
++        { "00-15-5D-0a-Ff" },
++        { "00-15-5D-0a-Ff-" },
++        { "" },
++        { "hello" },
++    };
++    const WCHAR *endW;
++    const char *end;
++    WCHAR strW[32], *retW;
++    char str[32], *ret;
++    UCHAR addr[6];
++    NTSTATUS status;
++    ULONG i;
++
++    if (!pRtlEthernetStringToAddressA)
++    {
++        win_skip( "RtlEthernetStringToAddressA is missing\n" );
++        return;
++    }
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context( "%s", tests[i].str );
++        RtlMultiByteToUnicodeN( strW, sizeof(strW), NULL, tests[i].str, strlen(tests[i].str) + 1 );
++        memset( addr, 0xcc, sizeof(addr) );
++        status = pRtlEthernetStringToAddressA( tests[i].str, &end, addr );
++        ok( status == (tests[i].len ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER), "got %#lx\n", status );
++        if (tests[i].len)
++        {
++            ok( end == tests[i].str + tests[i].len, "got %Id\n", end - tests[i].str );
++            ok( !memcmp( addr, tests[i].addr, sizeof(addr) ), "wrong address\n" );
++        }
++        memset( addr, 0xcc, sizeof(addr) );
++        status = pRtlEthernetStringToAddressW( strW, &endW, addr );
++        ok( status == (tests[i].len ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER), "got %#lx\n", status );
++        if (tests[i].len)
++        {
++            ok( endW == strW + tests[i].len, "got %Id\n", endW - strW );
++            ok( !memcmp( addr, tests[i].addr, sizeof(addr) ), "wrong address\n" );
++        }
++        winetest_pop_context();
++    }
++
++    memset( str, 0x55, sizeof(str) );
++    ret = pRtlEthernetAddressToStringA( tests[0].addr, str );
++    ok( ret == str + 17, "got %p, %p\n", str, ret );
++    ok( !memcmp( str, "00-15-5D-0A-FF-01", 18 ), "got %s\n", debugstr_an( str, 18 ));
++    ok( str[18] == 0x55, "too much was written\n" );
++    memset( strW, 0x55, sizeof(strW) );
++    retW = pRtlEthernetAddressToStringW( tests[0].addr, strW );
++    ok( retW == strW + 17, "got %p, %p\n", strW, retW );
++    ok( !memcmp( strW, L"00-15-5D-0A-FF-01", 18 * sizeof(WCHAR) ), "got %s\n", debugstr_wn( strW, 18 ));
++    ok( strW[18] == 0x5555, "too much was written\n" );
++}
++
++static void test_placeholder_mode(void)
++{
++    char mode;
++
++    if (!pRtlSetThreadPlaceholderCompatibilityMode)
++    {
++        win_skip( "RtlSetThreadPlaceholderCompatibilityMode is missing\n" );
++        return;
++    }
++
++    mode = pRtlQueryThreadPlaceholderCompatibilityMode();
++    ok( !mode, "got %d\n", mode );
++    mode = pRtlSetThreadPlaceholderCompatibilityMode( 2 );
++    ok( !mode, "got %d\n", mode );
++    mode = pRtlSetThreadPlaceholderCompatibilityMode( 100 );
++    ok( mode == -1, "got %d\n", mode );
++    mode = pRtlQueryThreadPlaceholderCompatibilityMode();
++    ok( mode == 2, "got %d\n", mode );
++    mode = pRtlSetThreadPlaceholderCompatibilityMode( 0 );
++    ok( mode == 2, "got %d\n", mode );
++
++    mode = pRtlQueryProcessPlaceholderCompatibilityMode();
++    pRtlSetProcessPlaceholderCompatibilityMode( 1 );
++    ok( pRtlQueryProcessPlaceholderCompatibilityMode() == 1, "got %d\n", pRtlQueryProcessPlaceholderCompatibilityMode() );
++    pRtlSetProcessPlaceholderCompatibilityMode( mode );
++}
++
++static BOOL has_privilege( HANDLE token, ULONG privilege )
++{
++    PRIVILEGE_SET set = { 1, PRIVILEGE_SET_ALL_NECESSARY, {{{ privilege }}} };
++    BOOLEAN ret = FALSE;
++
++    NtPrivilegeCheck( token, &set, &ret );
++    return ret;
++}
++
++static void test_acquire_privilege(void)
++{
++    ULONG privilege = 8 /* SE_TAKE_OWNERSHIP_PRIVILEGE */, bad[] = { 8, 100 };
++    HANDLE token, process;
++    NTSTATUS status;
++    BOOL before;
++    void *state;
++
++    if (!pRtlAcquirePrivilege)
++    {
++        win_skip( "RtlAcquirePrivilege is missing\n" );
++        return;
++    }
++
++    status = NtOpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token );
++    ok( status == STATUS_NO_TOKEN, "got %#lx\n", status );
++    status = NtOpenProcessToken( GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &process );
++    ok( !status, "got %#lx\n", status );
++
++    state = (void *)0xdeadbeef;
++    status = pRtlAcquirePrivilege( &privilege, 1, 0, &state );
++    ok( !status || status == STATUS_PRIVILEGE_NOT_HELD, "got %#lx\n", status );
++    if (!status)
++    {
++        status = NtOpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token );
++        ok( !status, "got %#lx\n", status );
++        ok( has_privilege( token, privilege ), "privilege is missing\n" );
++        NtClose( token );
++        pRtlReleasePrivilege( state );
++        status = NtOpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token );
++        ok( status == STATUS_NO_TOKEN, "got %#lx\n", status );
++    }
++    else skip( "no rights for it\n" );
++
++    status = pRtlAcquirePrivilege( bad, 2, 0, &state );
++    ok( !!status, "succeeded\n" );
++    ok( !state, "got %p\n", state );
++    status = NtOpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token );
++    ok( status == STATUS_NO_TOKEN, "got %#lx\n", status );
++
++    status = pRtlAcquirePrivilege( &privilege, 1, 4, &state );
++    ok( status == STATUS_INVALID_PARAMETER, "got %#lx\n", status );
++    NtClose( process );
++
++    /* for the whole process */
++    status = NtOpenProcessToken( GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &process );
++    ok( !status, "got %#lx\n", status );
++    if (!pRtlAcquirePrivilege( &privilege, 1, 2, &state ))
++    {
++        TOKEN_PRIVILEGES *privs = malloc( 0x1000 );
++        ULONG i, size;
++
++        status = NtQueryInformationToken( process, TokenPrivileges, privs, 0x1000, &size );
++        ok( !status, "got %#lx\n", status );
++        for (i = 0; i < privs->PrivilegeCount; i++) if (privs->Privileges[i].Luid.LowPart == privilege) break;
++        ok( i < privs->PrivilegeCount && (privs->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED), "not enabled\n" );
++        pRtlReleasePrivilege( state );
++        before = NtOpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ) == STATUS_NO_TOKEN;
++        ok( before, "thread has got a token\n" );
++        free( privs );
++    }
++    NtClose( process );
++}
++
++static void test_self_relative_to_absolute2(void)
++{
++    SID_IDENTIFIER_AUTHORITY nt = { SECURITY_NT_AUTHORITY };
++    SECURITY_DESCRIPTOR abs, *desc;
++    char buffer[512], acl_buffer[128];
++    ACL *acl = (ACL *)acl_buffer, *dacl;
++    BOOLEAN present, defaulted;
++    PSID owner, group;
++    NTSTATUS status;
++    ULONG size, len;
++
++    if (!pRtlSelfRelativeToAbsoluteSD2)
++    {
++        win_skip( "RtlSelfRelativeToAbsoluteSD2 is missing\n" );
++        return;
++    }
++
++    RtlAllocateAndInitializeSid( &nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &owner );
++    RtlCreateAcl( acl, sizeof(acl_buffer), ACL_REVISION );
++    RtlAddAccessAllowedAce( acl, ACL_REVISION, GENERIC_ALL, owner );
++    RtlCreateSecurityDescriptor( &abs, SECURITY_DESCRIPTOR_REVISION );
++    RtlSetOwnerSecurityDescriptor( &abs, owner, FALSE );
++    RtlSetGroupSecurityDescriptor( &abs, owner, FALSE );
++    RtlSetDaclSecurityDescriptor( &abs, TRUE, acl, FALSE );
++    len = 256;
++    status = RtlAbsoluteToSelfRelativeSD( &abs, (SECURITY_DESCRIPTOR *)buffer, &len );
++    ok( !status, "got %#lx\n", status );
++    desc = (SECURITY_DESCRIPTOR *)buffer;
++    ok( desc->Control & SE_SELF_RELATIVE, "got %#x\n", desc->Control );
++
++    size = 1;
++    status = pRtlSelfRelativeToAbsoluteSD2( desc, &size );
++    ok( status == STATUS_BUFFER_TOO_SMALL, "got %#lx\n", status );
++    ok( size >= RtlLengthSecurityDescriptor( desc ) && size <= 512, "got %lu\n", size );
++    status = pRtlSelfRelativeToAbsoluteSD2( desc, &size );
++    ok( !status, "got %#lx\n", status );
++    ok( !(desc->Control & SE_SELF_RELATIVE), "got %#x\n", desc->Control );
++    status = RtlValidSecurityDescriptor( desc );
++    ok( status, "not valid\n" );
++    status = RtlGetOwnerSecurityDescriptor( desc, &group, &defaulted );
++    ok( !status && RtlEqualSid( owner, group ), "got %#lx\n", status );
++    status = RtlGetGroupSecurityDescriptor( desc, &group, &defaulted );
++    ok( !status && RtlEqualSid( owner, group ), "got %#lx\n", status );
++    status = RtlGetDaclSecurityDescriptor( desc, &present, &dacl, &defaulted );
++    ok( !status && present && dacl, "got %#lx\n", status );
++    ok( (char *)dacl > buffer && (char *)dacl < buffer + sizeof(buffer), "got %p\n", dacl );
++    ok( !memcmp( dacl, acl, dacl->AclSize < sizeof(ACL) + 8 ? dacl->AclSize : sizeof(ACL) + 8 ) || dacl->AclSize != acl->AclSize,
++        "wrong ACL\n" );
++    ok( dacl->AceCount == 1, "got %u\n", dacl->AceCount );
++
++    status = pRtlSelfRelativeToAbsoluteSD2( desc, &size );
++    ok( status == STATUS_BAD_DESCRIPTOR_FORMAT, "got %#lx\n", status );
++    RtlFreeSid( owner );
++}
++
++static void test_critical(void)
++{
++    LARGE_INTEGER timeout = { .QuadPart = -10000 };
++    NTSTATUS status;
++    BOOLEAN old;
++
++    if (pRtlSetProcessIsCritical)
++    {
++        old = TRUE;
++        status = pRtlSetProcessIsCritical( FALSE, &old, FALSE );
++        ok( !status || status == STATUS_PRIVILEGE_NOT_HELD, "got %#lx\n", status );
++        ok( !old, "got %d\n", old );
++        old = TRUE;
++        status = pRtlSetProcessIsCritical( TRUE, &old, TRUE );
++        ok( status == STATUS_UNSUCCESSFUL, "got %#lx\n", status );
++        ok( !old, "got %d\n", old );
++        status = pRtlSetThreadIsCritical( FALSE, NULL, FALSE );
++        ok( !status || status == STATUS_PRIVILEGE_NOT_HELD, "got %#lx\n", status );
++    }
++    else win_skip( "RtlSetProcessIsCritical is missing\n" );
++
++    if (pRtlDelayExecution)
++    {
++        status = pRtlDelayExecution( FALSE, &timeout );
++        ok( !status, "got %#lx\n", status );
++    }
++    if (pRtlIsApiSetImplemented)
++    {
++        status = pRtlIsApiSetImplemented( "api-ms-win-core-file-l1-1-0" );
++        ok( !status, "got %#lx\n", status );
++        status = pRtlIsApiSetImplemented( "api-ms-win-core-nothing-l1-1-0" );
++        ok( !!status, "succeeded\n" );
++    }
++}
++
+ START_TEST(rtl)
+ {
+     InitFunctionPtrs();
+@@ -5610,4 +6083,10 @@ START_TEST(rtl)
+     test_RtlCreateServiceSid();
+     test_RtlDeriveCapabilitySidsFromName();
+     test_pointer_encoding();
++    test_compression_formats();
++    test_ethernet_address();
++    test_placeholder_mode();
++    test_acquire_privilege();
++    test_self_relative_to_absolute2();
++    test_critical();
+ }
+diff --git a/dlls/ntdll/thread.c b/dlls/ntdll/thread.c
+index 0869b3b4..e46ea6a8 100644
+--- a/dlls/ntdll/thread.c
++++ b/dlls/ntdll/thread.c
+@@ -748,3 +748,27 @@ void WINAPI DECLSPEC_HOTPATCH RtlProcessFlsData( void *teb_fls_data, ULONG flags
+         RtlFreeHeap( GetProcessHeap(), 0, fls );
+     }
+ }
++
++
++/***********************************************************************
++ *           RtlSetThreadIsCritical  (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlSetThreadIsCritical( BOOLEAN new, BOOLEAN *old, BOOLEAN check )
++{
++    ULONG value = new;
++
++    TRACE( "%d %p %d\n", new, old, check );
++
++    if (old) *old = FALSE;
++    if (check && !(NtCurrentTeb()->Peb->NtGlobalFlag & FLG_ENABLE_SYSTEM_CRIT_BREAKS)) return STATUS_UNSUCCESSFUL;
++    return NtSetInformationThread( GetCurrentThread(), ThreadBreakOnTermination, &value, sizeof(value) );
++}
++
++
++/***********************************************************************
++ *           RtlDelayExecution  (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeout )
++{
++    return NtDelayExecution( alertable, timeout );
++}
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+index ef65f2b4..dad32306 100644
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -2495,3 +2495,18 @@ void unregister_module_exception_directory( void *module )
+ }
+ 
+ #endif  /* !__i386__ */
++
++
++#ifdef __x86_64__
++/**********************************************************************
++ *              RtlGetFunctionTableListHead   (NTDLL.@)
++ *
++ * It's for debuggers. Tables that a program added aren't in the list.
++ */
++LIST_ENTRY * WINAPI RtlGetFunctionTableListHead(void)
++{
++    static LIST_ENTRY head = { &head, &head };
++
++    return &head;
++}
++#endif
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 29eef474..a0fa3b4a 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1423,6 +1423,7 @@
+ @ stdcall RtlCreateUserThread(long ptr long ptr long long ptr ptr ptr ptr)
+ @ stdcall RtlCustomCPToUnicodeN(ptr ptr long ptr str long)
+ @ stdcall RtlDecompressBuffer(long ptr long ptr long ptr)
++@ stdcall RtlDecompressBufferEx(long ptr long ptr long ptr ptr)
+ @ stub RtlDecompressChunks
+ @ stdcall RtlDecompressFragment(long ptr long ptr long long ptr ptr)
+ @ stdcall RtlDelete(ptr)
+diff --git a/include/ip2string.h b/include/ip2string.h
+index 95a84159..d6b244e1 100644
+--- a/include/ip2string.h
++++ b/include/ip2string.h
+@@ -48,6 +48,14 @@ NTSYSAPI NTSTATUS WINAPI RtlIpv6StringToAddressExA(const char *str, IN6_ADDR *ad
+ NTSYSAPI NTSTATUS WINAPI RtlIpv6StringToAddressExW(const WCHAR *str, IN6_ADDR *address, ULONG *scope, USHORT *port);
+ #define RtlIpv6StringToAddressEx WINELIB_NAME_AW(RtlIpv6StringToAddressEx)
+ 
++union _DL_EUI48;
++NTSYSAPI char * WINAPI RtlEthernetAddressToStringA(const union _DL_EUI48 *address, char *str);
++NTSYSAPI WCHAR * WINAPI RtlEthernetAddressToStringW(const union _DL_EUI48 *address, WCHAR *str);
++#define RtlEthernetAddressToString WINELIB_NAME_AW(RtlEthernetAddressToString)
++NTSYSAPI NTSTATUS WINAPI RtlEthernetStringToAddressA(const char *str, const char **terminator, union _DL_EUI48 *address);
++NTSYSAPI NTSTATUS WINAPI RtlEthernetStringToAddressW(const WCHAR *str, const WCHAR **terminator, union _DL_EUI48 *address);
++#define RtlEthernetStringToAddress WINELIB_NAME_AW(RtlEthernetStringToAddress)
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/include/netiodef.h b/include/netiodef.h
+index 0d0d316b..b340d0fe 100644
+--- a/include/netiodef.h
++++ b/include/netiodef.h
+@@ -19,6 +19,31 @@
+ #ifndef __WINE_NETIODEF_H
+ #define __WINE_NETIODEF_H
+ 
++typedef union _DL_OUI
++{
++    UCHAR Byte[3];
++    struct
++    {
++        UCHAR Group : 1;
++        UCHAR Local : 1;
++    };
++} DL_OUI, *PDL_OUI;
++
++typedef union _DL_EI48
++{
++    UCHAR Byte[3];
++} DL_EI48, *PDL_EI48;
++
++typedef union _DL_EUI48
++{
++    UCHAR Byte[sizeof(DL_OUI) + sizeof(DL_EI48)];
++    struct
++    {
++        DL_OUI Oui;
++        DL_EI48 Ei48;
++    };
++} DL_EUI48, *PDL_EUI48;
++
+ typedef enum _NPI_MODULEID_TYPE
+ {
+     MIT_GUID = 1,
+diff --git a/include/winternl.h b/include/winternl.h
+index add38368..81fe621f 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -5474,6 +5474,7 @@ NTSYSAPI PRTL_USER_PROCESS_PARAMETERS WINAPI RtlDeNormalizeProcessParams(RTL_USE
+ NTSYSAPI void      WINAPI RtlDeactivateActivationContext(DWORD,ULONG_PTR);
+ NTSYSAPI PVOID     WINAPI RtlDecodePointer(PVOID);
+ NTSYSAPI NTSTATUS  WINAPI RtlDecompressBuffer(USHORT,PUCHAR,ULONG,PUCHAR,ULONG,PULONG);
++NTSYSAPI NTSTATUS  WINAPI RtlDecompressBufferEx(USHORT,PUCHAR,ULONG,PUCHAR,ULONG,PULONG,PVOID);
+ NTSYSAPI NTSTATUS  WINAPI RtlDecompressFragment(USHORT,PUCHAR,ULONG,PUCHAR,ULONG,ULONG,PULONG,PVOID);
+ NTSYSAPI NTSTATUS  WINAPI RtlDefaultNpAcl(PACL*);
+ NTSYSAPI NTSTATUS  WINAPI RtlDeleteAce(PACL,DWORD);
+@@ -5724,6 +5725,7 @@ NTSYSAPI void      WINAPI RtlRestoreLastWin32Error(DWORD);
+ NTSYSAPI void      WINAPI RtlSecondsSince1970ToTime(DWORD,LARGE_INTEGER *);
+ NTSYSAPI void      WINAPI RtlSecondsSince1980ToTime(DWORD,LARGE_INTEGER *);
+ NTSYSAPI NTSTATUS  WINAPI RtlSelfRelativeToAbsoluteSD(PSECURITY_DESCRIPTOR,PSECURITY_DESCRIPTOR,PDWORD,PACL,PDWORD,PACL,PDWORD,PSID,PDWORD,PSID,PDWORD);
++NTSYSAPI NTSTATUS  WINAPI RtlSelfRelativeToAbsoluteSD2(PSECURITY_DESCRIPTOR,PULONG);
+ NTSYSAPI void      WINAPI RtlSetAllBits(PRTL_BITMAP);
+ NTSYSAPI void      WINAPI RtlSetBits(PRTL_BITMAP,ULONG,ULONG);
+ NTSYSAPI NTSTATUS  WINAPI RtlSetControlSecurityDescriptor(PSECURITY_DESCRIPTOR,SECURITY_DESCRIPTOR_CONTROL,SECURITY_DESCRIPTOR_CONTROL);
+-- 
+2.43.0
+

@@ -1,0 +1,1055 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 11:39:18 +0000
+Subject: [PATCH] windowscodecs: Read the properties of photos.
+
+GetMetadataByName() takes names like System.Photo.DateTaken. Where they are
+in a file, and which place comes first, is documented for each property.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/windowscodecs/Makefile.in         |   1 +
+ dlls/windowscodecs/metadataquery.c     |   4 +
+ dlls/windowscodecs/photopolicy.c       | 430 +++++++++++++++++++++++++
+ dlls/windowscodecs/policies.h          | 284 ++++++++++++++++
+ dlls/windowscodecs/tests/metadata.c    | 248 ++++++++++++++
+ dlls/windowscodecs/wincodecs_private.h |   1 +
+ 6 files changed, 968 insertions(+)
+ create mode 100644 dlls/windowscodecs/photopolicy.c
+ create mode 100644 dlls/windowscodecs/policies.h
+
+diff --git a/dlls/windowscodecs/Makefile.in b/dlls/windowscodecs/Makefile.in
+index 761544d2..c3892933 100644
+--- a/dlls/windowscodecs/Makefile.in
++++ b/dlls/windowscodecs/Makefile.in
+@@ -27,6 +27,7 @@ SOURCES = \
+ 	metadatahandler.c \
+ 	metadataquery.c \
+ 	palette.c \
++	photopolicy.c \
+ 	pixel.c \
+ 	pngformat.c \
+ 	propertybag.c \
+diff --git a/dlls/windowscodecs/metadataquery.c b/dlls/windowscodecs/metadataquery.c
+index 39a788e1..773e57d6 100644
+--- a/dlls/windowscodecs/metadataquery.c
++++ b/dlls/windowscodecs/metadataquery.c
+@@ -704,6 +704,10 @@ static HRESULT WINAPI query_handler_GetMetadataByName(IWICMetadataQueryWriter *i
+ 
+     TRACE("(%p,%s,%p)\n", iface, wine_dbgstr_w(query), value);
+ 
++    /* A property of the system, which can be in different places. */
++    if (query && !wcsnicmp(query, L"System.", 7))
++        return get_policy_value((IWICMetadataQueryReader *)iface, query, value);
++
+     if (SUCCEEDED(hr = parse_query(handler, query, &parser)))
+     {
+         last = parser.last;
+diff --git a/dlls/windowscodecs/photopolicy.c b/dlls/windowscodecs/photopolicy.c
+new file mode 100644
+index 00000000..589b3ddd
+--- /dev/null
++++ b/dlls/windowscodecs/photopolicy.c
+@@ -0,0 +1,430 @@
++/*
++ * Photo metadata policies: properties of the system in the metadata of pictures
++ *
++ * Copyright 2026 the LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#define COBJMACROS
++
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "objbase.h"
++#include "propvarutil.h"
++
++#include "wincodecs_private.h"
++
++#include "wine/debug.h"
++
++#include "policies.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wincodecs);
++
++static int __cdecl compare_policy( const void *name, const void *policy )
++{
++    return wcsicmp( name, ((const struct policy *)policy)->name );
++}
++
++/* bytes without a type, or with one that says nothing */
++static BOOL get_bytes( const PROPVARIANT *value, const BYTE **data, ULONG *size )
++{
++    switch (value->vt)
++    {
++    case VT_BLOB:
++        *data = value->blob.pBlobData;
++        *size = value->blob.cbSize;
++        return TRUE;
++    case VT_VECTOR | VT_UI1:
++        *data = value->caub.pElems;
++        *size = value->caub.cElems;
++        return TRUE;
++    case VT_UI1:
++        *data = &value->bVal;
++        *size = 1;
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++static WCHAR *get_ansi_string( const char *str, ULONG size )
++{
++    UINT len = MultiByteToWideChar( CP_ACP, 0, str, size, NULL, 0 );
++    WCHAR *ret;
++
++    if (!(ret = CoTaskMemAlloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++    MultiByteToWideChar( CP_ACP, 0, str, size, ret, len );
++    ret[len] = 0;
++    return ret;
++}
++
++static WCHAR *get_unicode_string( const BYTE *data, ULONG size, BOOL big_endian )
++{
++    ULONG i, len = size / sizeof(WCHAR);
++    WCHAR *ret;
++
++    if (!(ret = CoTaskMemAlloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++    memcpy( ret, data, len * sizeof(WCHAR) );
++    ret[len] = 0;
++    if (big_endian) for (i = 0; i < len; i++) ret[i] = RtlUshortByteSwap( ret[i] );
++    return ret;
++}
++
++/* Exif puts the name of the character set before some strings */
++static WCHAR *get_exif_string( const BYTE *data, ULONG size )
++{
++    static const BYTE unknown[8];
++    ULONG i, zeros = 0;
++
++    if (size >= 8)
++    {
++        if (!memcmp( data, "ASCII\0\0", 8 ) || !memcmp( data, "JIS\0\0\0\0", 8 ) || !memcmp( data, unknown, 8 ))
++            return get_ansi_string( (const char *)data + 8, size - 8 );
++        if (!memcmp( data, "UNICODE", 8 ))
++        {
++            /* the byte order is that of the file, but not all programs know that */
++            for (i = 8; i + 1 < size; i += 2) zeros += !data[i] - !data[i + 1];
++            return get_unicode_string( data + 8, size - 8, (LONG)zeros > 0 );
++        }
++    }
++    return get_ansi_string( (const char *)data, size );
++}
++
++static HRESULT get_string( const WCHAR *path, const PROPVARIANT *value, WCHAR **ret )
++{
++    const BYTE *data;
++    ULONG size;
++    WCHAR *end;
++    HRESULT hr = S_OK;
++
++    if (get_bytes( value, &data, &size ))
++    {
++        /* those of Microsoft, 40091 to 40095 */
++        if (wcsstr( path, L"{ushort=4009" )) *ret = get_unicode_string( data, size, FALSE );
++        else if (size == 4) *ret = get_ansi_string( (const char *)data, size );  /* the version */
++        else *ret = get_exif_string( data, size );
++        if (!*ret) hr = E_OUTOFMEMORY;
++    }
++    else if (value->vt == VT_LPSTR)
++    {
++        if (!(*ret = get_ansi_string( value->pszVal, strlen( value->pszVal )))) hr = E_OUTOFMEMORY;
++    }
++    else hr = PropVariantToStringAlloc( value, ret );
++    if (FAILED(hr)) return hr;
++
++    /* cameras fill the rest with spaces */
++    for (end = *ret + wcslen( *ret ); end > *ret && end[-1] == ' '; end--) end[-1] = 0;
++    if (**ret) return S_OK;
++    CoTaskMemFree( *ret );
++    return WINCODEC_ERR_PROPERTYNOTFOUND;
++}
++
++static HRESULT get_double( const PROPVARIANT *value, double *ret )
++{
++    switch (value->vt)
++    {
++    case VT_UI8: /* two numbers that are a fraction */
++        if (!value->uhVal.HighPart) return WINCODEC_ERR_PROPERTYNOTFOUND;
++        *ret = (double)value->uhVal.LowPart / value->uhVal.HighPart;
++        return S_OK;
++    case VT_I8:
++        if (!value->hVal.HighPart) return WINCODEC_ERR_PROPERTYNOTFOUND;
++        *ret = (double)(LONG)value->hVal.LowPart / value->hVal.HighPart;
++        return S_OK;
++    default:
++        return PropVariantToDouble( value, ret );
++    }
++}
++
++static HRESULT get_double_vector( const PROPVARIANT *value, PROPVARIANT *ret )
++{
++    ULONG i, count = PropVariantGetElementCount( value );
++    PROPVARIANT elem;
++    double *elems;
++    HRESULT hr = S_OK;
++
++    if (!count) return WINCODEC_ERR_PROPERTYNOTFOUND;
++    if (!(elems = CoTaskMemAlloc( count * sizeof(*elems) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < count && SUCCEEDED(hr); i++)
++    {
++        if (FAILED(hr = InitPropVariantFromPropVariantVectorElem( value, i, &elem ))) break;
++        /* seconds can be 0/0 */
++        if (get_double( &elem, &elems[i] ) == WINCODEC_ERR_PROPERTYNOTFOUND)
++        {
++            elems[i] = 0;
++            if (!i) hr = WINCODEC_ERR_PROPERTYNOTFOUND;
++        }
++        PropVariantClear( &elem );
++    }
++    if (FAILED(hr))
++    {
++        CoTaskMemFree( elems );
++        return hr;
++    }
++    ret->vt = VT_VECTOR | VT_R8;
++    ret->cadbl.cElems = count;
++    ret->cadbl.pElems = elems;
++    return S_OK;
++}
++
++/* names and tags */
++static HRESULT get_string_list( const WCHAR *path, const PROPVARIANT *value, PROPVARIANT *ret )
++{
++    WCHAR *str, *ptr, *end, *next;
++    ULONG count = 1;
++    HRESULT hr;
++
++    if (value->vt == (VT_VECTOR | VT_LPWSTR)) return PropVariantCopy( ret, value );
++    if (FAILED(hr = get_string( path, value, &str ))) return hr;
++
++    for (ptr = str; *ptr; ptr++) if (*ptr == ';') count++;
++    if ((ret->calpwstr.pElems = CoTaskMemAlloc( count * sizeof(WCHAR *) )))
++    {
++        ret->vt = VT_VECTOR | VT_LPWSTR;
++        ret->calpwstr.cElems = 0;
++        for (ptr = str; ptr && SUCCEEDED(hr); ptr = next)
++        {
++            if ((next = wcschr( ptr, ';' ))) *next++ = 0;
++            while (*ptr == ' ') ptr++;
++            for (end = ptr + wcslen( ptr ); end > ptr && end[-1] == ' '; end--) end[-1] = 0;
++            if (!*ptr) continue;
++            if (!(end = CoTaskMemAlloc( (wcslen( ptr ) + 1) * sizeof(WCHAR) ))) hr = E_OUTOFMEMORY;
++            else ret->calpwstr.pElems[ret->calpwstr.cElems++] = wcscpy( end, ptr );
++        }
++        if (SUCCEEDED(hr) && !ret->calpwstr.cElems) hr = WINCODEC_ERR_PROPERTYNOTFOUND;
++        if (FAILED(hr)) PropVariantClear( ret );
++    }
++    else hr = E_OUTOFMEMORY;
++    CoTaskMemFree( str );
++    return hr;
++}
++
++/* "2024:05:31 12:34:56" of Exif, or "2024-05-31T12:34:56.78+02:00" of XMP, which can end early */
++static BOOL parse_date( const WCHAR *str, FILETIME *ret )
++{
++    int fields[6] = { 0, 1, 1 }, i, digits, sign = 0, offset = 0;
++    ULARGE_INTEGER time;
++    SYSTEMTIME st, utc;
++
++    for (i = 0; i < 6; i++)
++    {
++        for (digits = 0; digits < (i ? 2 : 4) && *str >= '0' && *str <= '9'; digits++)
++        {
++            if (!digits) fields[i] = 0;
++            fields[i] = fields[i] * 10 + *str++ - '0';
++        }
++        if (!digits) return FALSE;
++        if (!*str || (*str != ':' && *str != '-' && *str != ' ' && *str != 'T') || (i > 2 && *str != ':')) break;
++        if (i < 5) str++;
++    }
++    if (i < 2 && *str) return FALSE;
++
++    memset( &st, 0, sizeof(st) );
++    st.wYear   = fields[0];
++    st.wMonth  = fields[1];
++    st.wDay    = fields[2];
++    st.wHour   = fields[3];
++    st.wMinute = fields[4];
++    st.wSecond = fields[5];
++
++    if (*str == '.') while (*++str >= '0' && *str <= '9') ;
++    if (*str == 'Z') return SystemTimeToFileTime( &st, ret );
++    if (*str == '+') sign = 1;
++    else if (*str == '-') sign = -1;
++    if (sign)
++    {
++        if (swscanf( str + 1, L"%d:%d", &fields[0], &fields[1] ) == 2) offset = fields[0] * 60 + fields[1];
++        if (!SystemTimeToFileTime( &st, ret )) return FALSE;
++        time.LowPart = ret->dwLowDateTime;
++        time.HighPart = ret->dwHighDateTime;
++        time.QuadPart -= (LONGLONG)sign * offset * 60 * 10000000;
++        ret->dwLowDateTime = time.LowPart;
++        ret->dwHighDateTime = time.HighPart;
++        return TRUE;
++    }
++    return TzSpecificLocalTimeToSystemTime( NULL, &st, &utc ) && SystemTimeToFileTime( &utc, ret );
++}
++
++static HRESULT get_date( const WCHAR *path, const PROPVARIANT *value, FILETIME *ret )
++{
++    WCHAR *str;
++    HRESULT hr;
++
++    if (FAILED(hr = get_string( path, value, &str ))) return hr;
++    if (!parse_date( str, ret )) hr = WINCODEC_ERR_PROPERTYNOTFOUND;
++    CoTaskMemFree( str );
++    return hr;
++}
++
++/* GPS receivers have the date and the time in two values, both in UTC */
++static HRESULT get_gps_date( IWICMetadataQueryReader *reader, const WCHAR *path, const PROPVARIANT *value, FILETIME *ret )
++{
++    PROPVARIANT time, vector;
++    ULARGE_INTEGER total;
++    SYSTEMTIME st = { 0 };
++    WCHAR name[64], *str;
++    int y, m, d;
++    HRESULT hr;
++
++    if (!wcsstr( path, L"/gps/" ) || wcslen( path ) >= ARRAY_SIZE(name)) return get_date( path, value, ret );
++
++    if (FAILED(hr = get_string( path, value, &str ))) return hr;
++    if (swscanf( str, L"%d:%d:%d", &y, &m, &d ) == 3 || swscanf( str, L"%d-%d-%d", &y, &m, &d ) == 3)
++    {
++        st.wYear = y;
++        st.wMonth = m;
++        st.wDay = d;
++    }
++    CoTaskMemFree( str );
++    if (!SystemTimeToFileTime( &st, ret )) return WINCODEC_ERR_PROPERTYNOTFOUND;
++
++    wcscpy( name, path );
++    wcscpy( wcsrchr( name, '=' ), L"=7}" );
++    PropVariantInit( &time );
++    PropVariantInit( &vector );
++    if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName( reader, name, &time )) &&
++        SUCCEEDED(get_double_vector( &time, &vector )) && vector.cadbl.cElems == 3)
++    {
++        const double *elems = vector.cadbl.pElems;
++
++        if (elems[0] >= 0 && elems[0] < 24 && elems[1] >= 0 && elems[1] < 60 && elems[2] >= 0 && elems[2] < 61)
++        {
++            total.LowPart = ret->dwLowDateTime;
++            total.HighPart = ret->dwHighDateTime;
++            total.QuadPart += (elems[0] * 3600 + elems[1] * 60 + elems[2]) * 10000000;
++            ret->dwLowDateTime = total.LowPart;
++            ret->dwHighDateTime = total.HighPart;
++        }
++    }
++    PropVariantClear( &vector );
++    PropVariantClear( &time );
++    return S_OK;
++}
++
++/* converts what's in the file to the type of the property */
++static HRESULT convert_value( IWICMetadataQueryReader *reader, const struct policy *policy, const WCHAR *path,
++                              const PROPVARIANT *value, PROPVARIANT *ret )
++{
++    PROPVARIANT elem;
++    const BYTE *data;
++    ULONG size;
++    HRESULT hr;
++
++    PropVariantInit( ret );
++    switch (policy->type)
++    {
++    case VT_LPWSTR:
++        if (SUCCEEDED(hr = get_string( path, value, &ret->pwszVal ))) ret->vt = VT_LPWSTR;
++        return hr;
++
++    case VT_VECTOR | VT_LPWSTR:
++        return get_string_list( path, value, ret );
++
++    case VT_R8:
++        if (SUCCEEDED(hr = get_double( value, &ret->dblVal ))) ret->vt = VT_R8;
++        return hr;
++
++    case VT_VECTOR | VT_R8:
++        return get_double_vector( value, ret );
++
++    case VT_FILETIME:
++        if (!wcscmp( policy->name, L"System.GPS.Date" )) hr = get_gps_date( reader, path, value, &ret->filetime );
++        else hr = get_date( path, value, &ret->filetime );
++        if (SUCCEEDED(hr)) ret->vt = VT_FILETIME;
++        return hr;
++
++    case VT_VECTOR | VT_UI1:
++        if (!get_bytes( value, &data, &size )) return WINCODEC_ERR_PROPERTYNOTFOUND;
++        if (!(ret->caub.pElems = CoTaskMemAlloc( max( size, 1 ) ))) return E_OUTOFMEMORY;
++        memcpy( ret->caub.pElems, data, size );
++        ret->caub.cElems = size;
++        ret->vt = VT_VECTOR | VT_UI1;
++        return S_OK;
++
++    default:
++        /* ISOSpeedRatings can have more than one value */
++        if (value->vt & VT_VECTOR)
++        {
++            if (FAILED(hr = InitPropVariantFromPropVariantVectorElem( value, 0, &elem ))) return hr;
++            hr = PropVariantChangeType( ret, &elem, 0, policy->type );
++            PropVariantClear( &elem );
++            return hr;
++        }
++        return PropVariantChangeType( ret, value, 0, policy->type );
++    }
++}
++
++/* Reads a property of the system. A name that ends in ".Proxy" stands for the value as it is in the file. */
++HRESULT get_policy_value( IWICMetadataQueryReader *reader, const WCHAR *name, PROPVARIANT *ret )
++{
++    static const WCHAR proxy[] = L".Proxy";
++    const WCHAR *paths = NULL, *next;
++    const struct policy *policy;
++    size_t len = wcslen( name );
++    WCHAR buffer[128];
++    BOOL raw = FALSE;
++    PROPVARIANT value, converted;
++    GUID format;
++    HRESULT hr;
++
++    if (len >= ARRAY_SIZE(buffer)) return WINCODEC_ERR_INVALIDQUERYREQUEST;
++    if (len > ARRAY_SIZE(proxy) && !wcsicmp( name + len - ARRAY_SIZE(proxy) + 1, proxy ))
++    {
++        raw = TRUE;
++        len -= ARRAY_SIZE(proxy) - 1;
++    }
++    memcpy( buffer, name, len * sizeof(WCHAR) );
++    buffer[len] = 0;
++
++    if (!(policy = bsearch( buffer, policies, ARRAY_SIZE(policies), sizeof(*policies), compare_policy )))
++        return WINCODEC_ERR_PROPERTYNOTFOUND;
++
++    if (FAILED(hr = IWICMetadataQueryReader_GetContainerFormat( reader, &format ))) return hr;
++    if (IsEqualGUID( &format, &GUID_ContainerFormatJpeg )) paths = policy->jpeg;
++    else if (IsEqualGUID( &format, &GUID_ContainerFormatTiff )) paths = policy->tiff;
++    else if (IsEqualGUID( &format, &GUID_ContainerFormatPng )) paths = policy->png;
++
++    for (; paths; paths = next)
++    {
++        if ((next = wcschr( paths, '|' ))) len = next++ - paths;
++        else len = wcslen( paths );
++        if (len >= ARRAY_SIZE(buffer)) continue;
++        memcpy( buffer, paths, len * sizeof(WCHAR) );
++        buffer[len] = 0;
++
++        PropVariantInit( &value );
++        if (FAILED(IWICMetadataQueryReader_GetMetadataByName( reader, buffer, &value ))) continue;
++        TRACE( "%s: %s is %s\n", debugstr_w(policy->name), debugstr_w(buffer), wine_dbgstr_variant( (VARIANT *)&value ));
++        if (raw)
++        {
++            if (ret) *ret = value;
++            else PropVariantClear( &value );
++            return S_OK;
++        }
++        hr = convert_value( reader, policy, buffer, &value, &converted );
++        PropVariantClear( &value );
++        if (FAILED(hr)) continue;
++        if (ret) *ret = converted;
++        else PropVariantClear( &converted );
++        return S_OK;
++    }
++    return WINCODEC_ERR_PROPERTYNOTFOUND;
++}
+diff --git a/dlls/windowscodecs/policies.h b/dlls/windowscodecs/policies.h
+new file mode 100644
+index 00000000..15a574da
+--- /dev/null
++++ b/dlls/windowscodecs/policies.h
+@@ -0,0 +1,284 @@
++/*
++ * Where the photo metadata policies find the system's properties
++ *
++ * Copyright 2026 the LSW project
++ *
++ * Names, types and paths as they are documented in
++ * https://learn.microsoft.com/en-us/windows/win32/wic/photo-metadata-policies
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* sorted by name; paths are separated by | */
++static const struct policy
++{
++    const WCHAR *name;
++    VARTYPE      type;
++    const WCHAR *jpeg;
++    const WCHAR *tiff;
++    const WCHAR *png;
++} policies[] =
++{
++    { L"System.ApplicationName", VT_LPWSTR,
++      L"/app1/ifd/{ushort=305}|/app13/irb/8bimiptc/iptc/Originating Program|/xmp/xmp:CreatorTool|/xmp/xmp:creatortool|/xmp/tiff:Software|/xmp/tiff:software",
++      L"/ifd/{ushort=305}|/ifd/iptc/Originating Program|/ifd/xmp/xmp:CreatorTool|/ifd/xmp/xmp:creatortool|/ifd/xmp/tiff:Software|/ifd/xmp/tiff:software|/ifd/irb/8bimiptc/iptc/Originating Program" },
++    { L"System.Author", VT_VECTOR | VT_LPWSTR,
++      L"/app1/ifd/{ushort=315}|/app13/irb/8bimiptc/iptc/by-line|/xmp/<xmpseq>dc:creator|/app1/ifd/{ushort=40093}|/xmp/tiff:artist",
++      L"/ifd/{ushort=315}|/ifd/iptc/by-line|/ifd/xmp/<xmpseq>dc:creator|/ifd/{ushort=40093}|/ifd/irb/8bimiptc/iptc/by-line|/ifd/xmp/tiff:artist" },
++    { L"System.Comment", VT_LPWSTR,
++      L"/app1/ifd/{ushort=40092}|/app1/ifd/{ushort=37510}|/xmp/<xmpalt>exif:UserComment",
++      L"/ifd/{ushort=40092}|/ifd/{ushort=37510}|/ifd/xmp/<xmpalt>exif:UserComment" },
++    { L"System.Copyright", VT_LPWSTR,
++      L"/app1/ifd/{ushort=33432}|/app13/irb/8bimiptc/iptc/copyright notice|/xmp/<xmpalt>dc:rights|/xmp/dc:rights",
++      L"/ifd/{ushort=33432}|/ifd/iptc/copyright notice|/ifd/xmp/<xmpalt>dc:rights|/ifd/xmp/dc:rights|/ifd/irb/8bimiptc/iptc/copyright notice" },
++    { L"System.DateAcquired", VT_FILETIME,
++      L"/xmp/MicrosoftPhoto:DateAcquired",
++      L"/ifd/xmp/MicrosoftPhoto:DateAcquired" },
++    { L"System.GPS.Altitude", VT_R8,
++      L"/app1/ifd/gps/{ushort=6}|/xmp/exif:GPSAltitude",
++      L"/ifd/gps/{ushort=6}|/ifd/xmp/exif:GPSAltitude" },
++    { L"System.GPS.AltitudeRef", VT_UI1,
++      L"/app1/ifd/gps/{ushort=5}|/xmp/exif:GPSAltitudeRef",
++      L"/ifd/gps/{ushort=5}|/ifd/xmp/exif:GPSAltitudeRef" },
++    { L"System.GPS.AreaInformation", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=28}|/xmp/exif:GPSAreaInformation",
++      L"/ifd/gps/{ushort=28}|/ifd/xmp/exif:GPSAreaInformation" },
++    { L"System.GPS.Date", VT_FILETIME,
++      L"/app1/ifd/gps/{ushort=29}|/xmp/exif:GPSTimeStamp",
++      L"/ifd/gps/{ushort=29}|/ifd/xmp/exif:GPSTimeStamp" },
++    { L"System.GPS.DestBearing", VT_R8,
++      L"/app1/ifd/gps/{ushort=24}|/xmp/exif:GPSDestBearing",
++      L"/ifd/gps/{ushort=24}|/ifd/xmp/exif:GPSDestBearing" },
++    { L"System.GPS.DestBearingRef", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=23}|/xmp/exif:GPSDestBearingRef",
++      L"/ifd/gps/{ushort=23}|/ifd/xmp/exif:GPSDestBearingRef" },
++    { L"System.GPS.DestDistance", VT_R8,
++      L"/app1/ifd/gps/{ushort=26}|/xmp/exif:GPSDestDistance",
++      L"/ifd/gps/{ushort=26}|/ifd/xmp/exif:GPSDestDistance" },
++    { L"System.GPS.DestDistanceRef", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=25}|/xmp/exif:GPSDestDistanceRef",
++      L"/ifd/gps/{ushort=25}|/ifd/xmp/exif:GPSDestDistanceRef" },
++    { L"System.GPS.DestLatitude", VT_VECTOR | VT_R8,
++      L"/app1/ifd/gps/{ushort=20}|/xmp/exif:GPSDestLatitude",
++      L"/ifd/gps/{ushort=20}|/ifd/xmp/exif:GPSDestLatitude" },
++    { L"System.GPS.DestLatitudeRef", VT_LPWSTR,
++      L"/xmp/exif:GPSDestLatitudeRef|/app1/ifd/gps/{ushort=19}",
++      L"/ifd/xmp/exif:GPSDestLatitudeRef|/ifd/gps/{ushort=19}" },
++    { L"System.GPS.DestLongitude", VT_VECTOR | VT_R8,
++      L"/app1/ifd/gps/{ushort=22}|/xmp/exif:GPSDestLongitude",
++      L"/ifd/gps/{ushort=22}|/ifd/xmp/exif:GPSDestLongitude" },
++    { L"System.GPS.DestLongitudeRef", VT_LPWSTR,
++      L"/xmp/exif:GPSDestLongitudeRef|/app1/ifd/gps/{ushort=21}",
++      L"/ifd/xmp/exif:GPSDestLongitudeRef|/ifd/gps/{ushort=21}" },
++    { L"System.GPS.Differential", VT_UI2,
++      L"/app1/ifd/gps/{ushort=30}|/xmp/exif:GPSDifferential",
++      L"/ifd/gps/{ushort=30}|/ifd/xmp/exif:GPSDifferential" },
++    { L"System.GPS.DOP", VT_R8,
++      L"/xmp/exif:GPSDOP|/app1/ifd/gps/{ushort=11}",
++      L"/ifd/xmp/exif:GPSDop|/ifd/gps/{ushort=11}" },
++    { L"System.GPS.ImgDirection", VT_R8,
++      L"/app1/ifd/gps/{ushort=17}|/xmp/exif:GPSImgDirection",
++      L"/ifd/gps/{ushort=17}|/ifd/xmp/exif:GPSImgDirection" },
++    { L"System.GPS.ImgDirectionRef", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=16}|/xmp/exif:GPSImgDirectionRef",
++      L"/ifd/gps/{ushort=16}|/ifd/xmp/exif:GPSImgDirectionRef" },
++    { L"System.GPS.Latitude", VT_VECTOR | VT_R8,
++      L"/app1/ifd/gps/{ushort=2}|/xmp/exif:GPSLatitude",
++      L"/ifd/gps/{ushort=2}|/ifd/xmp/exif:GPSLatitude" },
++    { L"System.GPS.LatitudeRef", VT_LPWSTR,
++      L"/xmp/exif:GPSLatitudeRef|/app1/ifd/gps/{ushort=1}",
++      L"/ifd/xmp/exif:GPSLatitudeRef|/ifd/gps/{ushort=1}" },
++    { L"System.GPS.Longitude", VT_VECTOR | VT_R8,
++      L"/app1/ifd/gps/{ushort=4}|/xmp/exif:GPSLongitude",
++      L"/ifd/gps/{ushort=4}|/ifd/xmp/exif:GPSLongitude" },
++    { L"System.GPS.LongitudeRef", VT_LPWSTR,
++      L"/xmp/exif:GPSLongitudeRef|/app1/ifd/gps/{ushort=3}",
++      L"/ifd/xmp/exif:GPSLongitudeRef|/ifd/gps/{ushort=3}" },
++    { L"System.GPS.MapDatum", VT_LPWSTR,
++      L"/xmp/exif:GPSMapDatum|/app1/ifd/gps/{ushort=18}",
++      L"/ifd/xmp/exif:GPSMapDatum|/ifd/gps/{ushort=18}" },
++    { L"System.GPS.MeasureMode", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=10}|/xmp/exif:GPSMeasureMode",
++      L"/ifd/gps/{ushort=10}|/ifd/xmp/exif:GPSMeasureMode" },
++    { L"System.GPS.ProcessingMethod", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=27}|/xmp/exif:GPSProcessingMethod",
++      L"/ifd/xmp/exif:GPSProcessingMethod|/ifd/gps/{ushort=27}" },
++    { L"System.GPS.Satellites", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=8}|/xmp/exif:GPSSatellites",
++      L"/ifd/gps/{ushort=8}|/ifd/xmp/exif:GPSSatellites" },
++    { L"System.GPS.Speed", VT_R8,
++      L"/app1/ifd/gps/{ushort=13}|/xmp/exif:GPSSpeed",
++      L"/ifd/gps/{ushort=13}|/ifd/xmp/exif:GPSSpeed" },
++    { L"System.GPS.SpeedRef", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=12}|/xmp/exif:GPSSpeedRef",
++      L"/ifd/gps/{ushort=12}|/ifd/xmp/exif:GPSSpeedRef" },
++    { L"System.GPS.Status", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=9}|/xmp/exif:GPSStatus",
++      L"/ifd/gps/{ushort=9}|/ifd/xmp/exif:GPSStatus" },
++    { L"System.GPS.Track", VT_R8,
++      L"/app1/ifd/gps/{ushort=15}|/xmp/exif:GPSTrack",
++      L"/ifd/gps/{ushort=15}|/ifd/xmp/exif:GPSTrack" },
++    { L"System.GPS.TrackRef", VT_LPWSTR,
++      L"/app1/ifd/gps/{ushort=14}|/xmp/exif:GPSTrackRef",
++      L"/ifd/gps/{ushort=14}|/ifd/xmp/exif:GPSTrackRef" },
++    { L"System.GPS.VersionID", VT_VECTOR | VT_UI1,
++      L"/app1/ifd/gps/{ushort=0}|/xmp/exif:GPSVersionID",
++      L"/ifd/gps/{ushort=0}|/ifd/xmp/exif:GPSVersionID" },
++    { L"System.Image.ColorSpace", VT_UI2,
++      L"/app1/ifd/exif/{ushort=40961}|/xmp/exif:ColorSpace",
++      L"/ifd/exif/{ushort=40961}|/ifd/xmp/exif:ColorSpace" },
++    { L"System.Image.CompressedBitsPerPixel", VT_R8,
++      L"/app1/ifd/exif/{ushort=37122}|/xmp/exif:CompressedBitsPerPixel",
++      L"/ifd/exif/{ushort=37122}|/ifd/xmp/exif:CompressedBitsPerPixel" },
++    { L"System.Image.Compression", VT_UI2,
++      L"/app1/ifd/{ushort=259}|/xmp/tiff:Compression",
++      L"/ifd/{ushort=259}|/ifd/xmp/tiff:Compression" },
++    { L"System.Image.HorizontalResolution", VT_R8,
++      L"/app1/ifd/{ushort=282}|/xmp/tiff:XResolution",
++      L"/ifd/{ushort=282}|/ifd/exif/{ushort=282}|/ifd/xmp/tiff:XResolution" },
++    { L"System.Image.ImageID", VT_LPWSTR,
++      L"/app1/ifd/exif/{ushort=42016}|/xmp/exif:ImageUniqueID",
++      L"/ifd/exif/{ushort=42016}|/ifd/xmp/exif:ImageUniqueID" },
++    { L"System.Image.ResolutionUnit", VT_I2,
++      L"/app1/ifd/{ushort=296}|/xmp/tiff:ResolutionUnit",
++      L"/ifd/{ushort=296}|/ifd/xmp/tiff:ResolutionUnit" },
++    { L"System.Image.VerticalResolution", VT_R8,
++      L"/app1/ifd/{ushort=283}|/xmp/tiff:YResolution",
++      L"/ifd/{ushort=283}|/ifd/exif/{ushort=283}|/ifd/xmp/tiff:YResolution" },
++    { L"System.Keywords", VT_VECTOR | VT_LPWSTR,
++      L"/xmp/<xmpbag>dc:subject|/app13/irb/8bimiptc/iptc/keywords|/app1/ifd/{ushort=18247}|/app1/ifd/{ushort=40094}",
++      L"/ifd/xmp/<xmpbag>dc:subject|/ifd/iptc/keywords|/ifd/{ushort=18247}|/ifd/{ushort=40094}|/ifd/irb/8bimiptc/iptc/keywords" },
++    { L"System.Photo.Aperture", VT_R8,
++      L"/app1/ifd/exif/{ushort=37378}|/xmp/exif:ApertureValue",
++      L"/ifd/exif/{ushort=37378}|/ifd/xmp/exif:ApertureValue" },
++    { L"System.Photo.Brightness", VT_R8,
++      L"/app1/ifd/exif/{ushort=37379}|/xmp/exif:BrightnessValue",
++      L"/ifd/exif/{ushort=37379}|/ifd/xmp/exif:BrightnessValue" },
++    { L"System.Photo.CameraManufacturer", VT_LPWSTR,
++      L"/app1/ifd/{ushort=271}|/xmp/tiff:Make|/xmp/tiff:make",
++      L"/ifd/{ushort=271}|/ifd/xmp/tiff:Make|/ifd/xmp/tiff:make" },
++    { L"System.Photo.CameraModel", VT_LPWSTR,
++      L"/app1/ifd/{ushort=272}|/xmp/tiff:Model|/xmp/tiff:model",
++      L"/ifd/{ushort=272}|/ifd/xmp/tiff:Model|/ifd/xmp/tiff:model" },
++    { L"System.Photo.CameraSerialNumber", VT_LPWSTR,
++      L"/xmp/MicrosoftPhoto:CameraSerialNumber",
++      L"/ifd/xmp/MicrosoftPhoto:CameraSerialNumber" },
++    { L"System.Photo.Contrast", VT_UI4,
++      L"/app1/ifd/exif/{ushort=41992}|/xmp/exif:Contrast",
++      L"/ifd/exif/{ushort=41992}|/ifd/xmp/exif:Contrast" },
++    { L"System.Photo.DateTaken", VT_FILETIME,
++      L"/app1/ifd/exif/{ushort=36867}|/app13/irb/8bimiptc/iptc/date created|/xmp/xmp:CreateDate|/app1/ifd/exif/{ushort=36868}|/xmp/exif:DateTimeOriginal",
++      L"/ifd/exif/{ushort=36867}|/ifd/iptc/date created|/ifd/xmp/xmp:CreateDate|/ifd/exif/{ushort=36868}|/ifd/irb/8bimiptc/iptc/date created|/ifd/xmp/exif:DateTimeOriginal",
++      L"/[*]tEXt/Creation Time" },
++    { L"System.Photo.DigitalZoom", VT_R8,
++      L"/app1/ifd/exif/{ushort=41988}|/xmp/exif:DigitalZoomRatio",
++      L"/ifd/exif/{ushort=41988}|/ifd/xmp/exif:DigitalZoomRatio" },
++    { L"System.Photo.EXIFVersion", VT_LPWSTR,
++      L"/app1/ifd/exif/{ushort=36864}|/xmp/exif:ExifVersion",
++      L"/ifd/exif/{ushort=36864}|/ifd/xmp/exif:ExifVersion" },
++    { L"System.Photo.ExposureBias", VT_R8,
++      L"/app1/ifd/exif/{ushort=37380}|/xmp/exif:ExposureBiasValue",
++      L"/ifd/exif/{ushort=37380}|/ifd/xmp/exif:ExposureBiasValue" },
++    { L"System.Photo.ExposureTime", VT_R8,
++      L"/app1/ifd/exif/{ushort=33434}|/xmp/exif:ExposureTime",
++      L"/ifd/exif/{ushort=33434}|/ifd/xmp/exif:ExposureTime" },
++    { L"System.Photo.Flash", VT_UI2,
++      L"/app1/ifd/exif/{ushort=37385}|/xmp/<xmpstruct>exif:Flash",
++      L"/ifd/exif/{ushort=37385}|/ifd/xmp/<xmpstruct>exif:Flash" },
++    { L"System.Photo.FlashEnergy", VT_R8,
++      L"/app1/ifd/exif/{ushort=41483}|/xmp/exif:FlashEnergy",
++      L"/ifd/exif/{ushort=41483}|/ifd/xmp/exif:FlashEnergy" },
++    { L"System.Photo.FlashManufacturer", VT_LPWSTR,
++      L"/xmp/MicrosoftPhoto:FlashManufacturer",
++      L"/ifd/xmp/MicrosoftPhoto:FlashManufacturer" },
++    { L"System.Photo.FlashModel", VT_LPWSTR,
++      L"/xmp/MicrosoftPhoto:FlashModel",
++      L"/ifd/xmp/MicrosoftPhoto:FlashModel" },
++    { L"System.Photo.FNumber", VT_R8,
++      L"/app1/ifd/exif/{ushort=33437}|/xmp/exif:FNumber",
++      L"/ifd/exif/{ushort=33437}|/ifd/xmp/exif:FNumber" },
++    { L"System.Photo.FocalLength", VT_R8,
++      L"/app1/ifd/exif/{ushort=37386}|/xmp/exif:FocalLength",
++      L"/ifd/exif/{ushort=37386}|/ifd/xmp/exif:FocalLength" },
++    { L"System.Photo.FocalLengthInFilm", VT_UI4,
++      L"/app1/ifd/exif/{ushort=41989}|/xmp/exif:FocalLengthIn35mmFilm",
++      L"/ifd/exif/{ushort=41989}|/ifd/xmp/exif:FocalLengthIn35mmFilm" },
++    { L"System.Photo.ISOSpeed", VT_UI2,
++      L"/app1/ifd/exif/{ushort=34855}|/xmp/<xmpseq>exif:ISOSpeedRatings|/xmp/exif:ISOSpeed",
++      L"/ifd/exif/{ushort=34855}|/ifd/xmp/<xmpseq>exif:ISOSpeedRatings|/ifd/xmp/exif:ISOSpeed" },
++    { L"System.Photo.LensManufacturer", VT_LPWSTR,
++      L"/xmp/MicrosoftPhoto:LensManufacturer",
++      L"/ifd/xmp/MicrosoftPhoto:LensManufacturer" },
++    { L"System.Photo.LensModel", VT_LPWSTR,
++      L"/xmp/MicrosoftPhoto:LensModel",
++      L"/ifd/xmp/MicrosoftPhoto:LensModel" },
++    { L"System.Photo.LightSource", VT_UI4,
++      L"/app1/ifd/exif/{ushort=37384}|/xmp/exif:LightSource",
++      L"/ifd/exif/{ushort=37384}|/ifd/xmp/exif:LightSource" },
++    { L"System.Photo.MakerNote", VT_VECTOR | VT_UI1,
++      L"/app1/ifd/exif/{ushort=37500}",
++      L"/ifd/exif/{ushort=37500}" },
++    { L"System.Photo.MaxAperture", VT_R8,
++      L"/app1/ifd/exif/{ushort=37381}|/xmp/exif:MaxApertureValue",
++      L"/ifd/exif/{ushort=37381}|/ifd/xmp/exif:MaxApertureValue" },
++    { L"System.Photo.MeteringMode", VT_UI2,
++      L"/app1/ifd/exif/{ushort=37383}|/xmp/exif:MeteringMode",
++      L"/ifd/exif/{ushort=37383}|/ifd/xmp/exif:MeteringMode" },
++    { L"System.Photo.Orientation", VT_UI2,
++      L"/app1/ifd/{ushort=274}|/xmp/tiff:Orientation",
++      L"/ifd/{ushort=274}|/ifd/xmp/tiff:Orientation" },
++    { L"System.Photo.PeopleNames", VT_VECTOR | VT_LPWSTR,
++      L"/xmp/<xmpstruct>MP:RegionInfo/<xmpbag>MPRI:Regions",
++      L"/ifd/xmp/<xmpstruct>MP:RegionInfo/<xmpbag>MPRI:Regions" },
++    { L"System.Photo.PhotometricInterpretation", VT_UI2,
++      L"/app1/ifd/{ushort=262}|/xmp/tiff:PhotometricInterpretation",
++      L"/ifd/{ushort=262}|/ifd/xmp/tiff:PhotometricInterpretation" },
++    { L"System.Photo.ProgramMode", VT_UI4,
++      L"/app1/ifd/exif/{ushort=34850}|/xmp/exif:ExposureProgram|/xmp/exif:ProgramMode",
++      L"/ifd/exif/{ushort=34850}|/ifd/xmp/exif:ExposureProgram|/ifd/xmp/exif:ProgramMode" },
++    { L"System.Photo.RelatedSoundFile", VT_LPWSTR,
++      L"/app1/ifd/exif/{ushort=40964}|/xmp/exif:RelatedSoundFile",
++      L"/ifd/exif/{ushort=40964}|/ifd/xmp/exif:RelatedSoundFile" },
++    { L"System.Photo.Saturation", VT_UI4,
++      L"/app1/ifd/exif/{ushort=41993}|/xmp/exif:Saturation",
++      L"/ifd/exif/{ushort=41993}|/ifd/xmp/exif:Saturation" },
++    { L"System.Photo.Sharpness", VT_UI4,
++      L"/app1/ifd/exif/{ushort=41994}|/xmp/exif:Sharpness",
++      L"/ifd/exif/{ushort=41994}|/ifd/xmp/exif:Sharpness" },
++    { L"System.Photo.ShutterSpeed", VT_R8,
++      L"/app1/ifd/exif/{ushort=37377}|/xmp/exif:ShutterSpeedValue",
++      L"/ifd/exif/{ushort=37377}|/ifd/xmp/exif:ShutterSpeedValue" },
++    { L"System.Photo.SubjectDistance", VT_R8,
++      L"/app1/ifd/exif/{ushort=37382}|/xmp/exif:SubjectDistance",
++      L"/ifd/exif/{ushort=37382}|/ifd/xmp/exif:SubjectDistance" },
++    { L"System.Photo.TranscodedForSync", VT_BOOL,
++      L"/app1/ifd/{ushort=18248}|/xmp/MicrosoftPhoto:TranscodedForSync",
++      L"/ifd/{ushort=18248}|/ifd/xmp/MicrosoftPhoto:TranscodedForSync" },
++    { L"System.Photo.WhiteBalance", VT_UI4,
++      L"/app1/ifd/exif/{ushort=41987}|/xmp/exif:WhiteBalance",
++      L"/ifd/exif/{ushort=41987}|/ifd/xmp/exif:WhiteBalance" },
++    { L"System.Rating", VT_UI4,
++      L"/app1/ifd/{ushort=18249}|/xmp/MicrosoftPhoto:Rating",
++      L"/ifd/{ushort=18249}|/ifd/xmp/MicrosoftPhoto:Rating" },
++    { L"System.SimpleRating", VT_UI4,
++      L"/app1/ifd/{ushort=18246}|/xmp/xmp:Rating",
++      L"/ifd/{ushort=18246}|/ifd/xmp/xmp:Rating" },
++    { L"System.Subject", VT_LPWSTR,
++      L"/app1/ifd/{ushort=40095}|/app1/ifd/{ushort=270}",
++      L"/ifd/{ushort=40095}|/ifd/{ushort=270}" },
++    { L"System.Title", VT_LPWSTR,
++      L"/app1/ifd/{ushort=40091}|/xmp/<xmpalt>dc:title|/xmp/dc:title|/app1/ifd/exif/{ushort=37510}|/app1/ifd/{ushort=270}|/app13/irb/8bimiptc/iptc/caption|/xmp/<xmpalt>dc:description|/xmp/dc:description|/xmp/<xmpalt>exif:UserComment",
++      L"/ifd/{ushort=40091}|/ifd/xmp/<xmpalt>dc:title|/ifd/xmp/dc:title|/ifd/exif/{ushort=37510}|/ifd/{ushort=270}|/ifd/iptc/caption|/ifd/xmp/<xmpalt>dc:description|/ifd/xmp/dc:description|/ifd/irb/8bimiptc/iptc/caption|/ifd/xmp/<xmpalt>exif:UserComment" },
++};
+diff --git a/dlls/windowscodecs/tests/metadata.c b/dlls/windowscodecs/tests/metadata.c
+index 3d17e2c5..fd1f5daf 100644
+--- a/dlls/windowscodecs/tests/metadata.c
++++ b/dlls/windowscodecs/tests/metadata.c
+@@ -7044,6 +7044,253 @@ static void test_CreateQueryReaderFromBlockReader(void)
+     IWICComponentFactory_Release(factory);
+ }
+ 
++struct exif_field
++{
++    USHORT tag;
++    USHORT type;
++    ULONG count;
++    const void *data;
++};
++
++/* Writes a directory at the given offset, and its data behind it. */
++static ULONG write_exif_directory(BYTE *base, ULONG offset, const struct exif_field *fields, unsigned int count)
++{
++    static const BYTE sizes[] = { 0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8 };
++    ULONG data = offset + 2 + count * 12 + 4;
++    unsigned int i;
++
++    *(USHORT *)(base + offset) = count;
++    offset += 2;
++    for (i = 0; i < count; ++i, offset += 12)
++    {
++        ULONG size = sizes[fields[i].type] * fields[i].count;
++
++        *(USHORT *)(base + offset) = fields[i].tag;
++        *(USHORT *)(base + offset + 2) = fields[i].type;
++        *(ULONG *)(base + offset + 4) = fields[i].count;
++        if (size <= 4)
++        {
++            memcpy(base + offset + 8, fields[i].data, size);
++        }
++        else
++        {
++            *(ULONG *)(base + offset + 8) = data;
++            memcpy(base + data, fields[i].data, size);
++            data += (size + 1) & ~1;
++        }
++    }
++    return data;
++}
++
++static void test_photo_policies(void)
++{
++    static const USHORT orientation = 6, rating = 4, iso[] = { 200, 0 }, metering = 5;
++    static const ULONG exposure[] = { 1, 250 }, fnumber[] = { 28, 10 }, altitude[] = { 345, 10 };
++    static const ULONG zero[] = { 0, 0 };
++    static const LONG bias[] = { -1, 3 };
++    static const ULONG latitude[] = { 52, 1, 30, 1, 1234, 100 }, gps_time[] = { 10, 1, 11, 1, 25, 2 };
++    static const BYTE gps_version[] = { 2, 2, 0, 0 }, below = 1;
++    ULONG exif_offset = 512, gps_offset = 1024;
++    const struct exif_field ifd[] =
++    {
++        { 271, 2, 13, "LSW Camera  " },
++        { 272, 2, 1, "" },
++        { 274, 3, 1, &orientation },
++        { 315, 2, 21, "A. Author; B. Author" },
++        { 18246, 3, 1, &rating },
++        { 34665, 4, 1, &exif_offset },
++        { 34853, 4, 1, &gps_offset },
++        { 40091, 1, 12, L"T\x00eftle" },
++        { 40094, 1, 26, L"one;two two;" },
++    };
++    const struct exif_field exif[] =
++    {
++        { 33434, 5, 1, exposure },
++        { 33437, 5, 1, fnumber },
++        { 34855, 3, 2, iso },
++        { 36864, 7, 4, "0230" },
++        { 36867, 2, 20, "2024:05:31 12:34:56" },
++        { 37380, 10, 1, bias },
++        { 37383, 3, 1, &metering },
++        { 37386, 5, 1, zero },
++        { 37500, 7, 6, "maker!" },
++    };
++    const struct exif_field gps[] =
++    {
++        { 0, 1, 4, gps_version },
++        { 1, 2, 2, "S" },
++        { 2, 5, 3, latitude },
++        { 5, 1, 1, &below },
++        { 6, 5, 1, altitude },
++        { 7, 5, 3, gps_time },
++        { 27, 7, 11, "ASCII\0\0\0GPS" },
++        { 29, 2, 11, "2024:05:31" },
++    };
++    static const struct
++    {
++        const WCHAR *name;
++        VARTYPE vt;
++        const WCHAR *str;
++        double number;
++    }
++    tests[] =
++    {
++        { L"System.Photo.CameraManufacturer", VT_LPWSTR, L"LSW Camera" },
++        { L"system.photo.cameramanufacturer", VT_LPWSTR, L"LSW Camera" },
++        { L"System.Photo.Orientation", VT_UI2, NULL, 6 },
++        { L"System.SimpleRating", VT_UI4, NULL, 4 },
++        { L"System.Title", VT_LPWSTR, L"T\x00eftle" },
++        { L"System.Photo.ExposureTime", VT_R8, NULL, 0.004 },
++        { L"System.Photo.FNumber", VT_R8, NULL, 2.8 },
++        { L"System.Photo.ISOSpeed", VT_UI2, NULL, 200 },
++        { L"System.Photo.EXIFVersion", VT_LPWSTR, L"0230" },
++        { L"System.Photo.ExposureBias", VT_R8, NULL, -1.0 / 3 },
++        { L"System.Photo.MeteringMode", VT_UI2, NULL, 5 },
++        { L"System.GPS.LatitudeRef", VT_LPWSTR, L"S" },
++        { L"System.GPS.AltitudeRef", VT_UI1, NULL, 1 },
++        { L"System.GPS.Altitude", VT_R8, NULL, 34.5 },
++        { L"System.GPS.ProcessingMethod", VT_LPWSTR, L"GPS" },
++    };
++    static const WCHAR *missing[] =
++    {
++        L"System.Photo.CameraModel", /* empty */
++        L"System.Photo.FocalLength", /* 0/0 */
++        L"System.Photo.LensModel",
++        L"System.Comment",
++        L"System.ItemName",
++        L"System.LSW",
++    };
++    BYTE buffer[1536 + 6] = "Exif\0\0II*\0\x08";
++    IWICMetadataQueryWriter *query_writer;
++    IWICComponentFactory *factory;
++    IWICMetadataReader *reader;
++    PROPVARIANT value;
++    SYSTEMTIME st, utc;
++    unsigned int i;
++    FILETIME ft;
++    double number;
++    ULONG end;
++    HRESULT hr;
++
++    end = write_exif_directory(buffer + 6, 8, ifd, ARRAY_SIZE(ifd));
++    ok(end <= exif_offset, "Unexpected end %lu.\n", end);
++    end = write_exif_directory(buffer + 6, exif_offset, exif, ARRAY_SIZE(exif));
++    ok(end <= gps_offset, "Unexpected end %lu.\n", end);
++    end = write_exif_directory(buffer + 6, gps_offset, gps, ARRAY_SIZE(gps));
++    ok(end <= sizeof(buffer) - 6, "Unexpected end %lu.\n", end);
++
++    hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
++            &IID_IWICComponentFactory, (void **)&factory);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = CoCreateInstance(&CLSID_WICApp1MetadataReader, NULL, CLSCTX_INPROC_SERVER,
++            &IID_IWICMetadataReader, (void **)&reader);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    load_stream(reader, (const char *)buffer, sizeof(buffer), 0);
++    hr = create_query_writer_from_metadata_reader(factory, reader, &GUID_ContainerFormatJpeg, &query_writer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    for (i = 0; i < ARRAY_SIZE(tests); ++i)
++    {
++        winetest_push_context("%s", debugstr_w(tests[i].name));
++
++        PropVariantInit(&value);
++        hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, tests[i].name, &value);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++        ok(value.vt == tests[i].vt, "Unexpected type %u.\n", value.vt);
++        if (value.vt == VT_LPWSTR)
++        {
++            ok(!wcscmp(value.pwszVal, tests[i].str), "Unexpected string %s.\n", debugstr_w(value.pwszVal));
++        }
++        else
++        {
++            hr = PropVariantToDouble(&value, &number);
++            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++            ok(fabs(number - tests[i].number) < 1e-10, "Unexpected value %.16e.\n", number);
++        }
++        PropVariantClear(&value);
++
++        hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, tests[i].name, NULL);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++        winetest_pop_context();
++    }
++
++    for (i = 0; i < ARRAY_SIZE(missing); ++i)
++    {
++        PropVariantInit(&value);
++        hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, missing[i], &value);
++        ok(hr == WINCODEC_ERR_PROPERTYNOTFOUND, "%s: Unexpected hr %#lx.\n", debugstr_w(missing[i]), hr);
++        ok(value.vt == VT_EMPTY, "%s: Unexpected type %u.\n", debugstr_w(missing[i]), value.vt);
++    }
++
++    /* the value as it is in the file */
++    PropVariantInit(&value);
++    hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, L"System.Photo.ExposureTime.Proxy", &value);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(value.vt == VT_UI8, "Unexpected type %u.\n", value.vt);
++    ok(value.uhVal.LowPart == 1 && value.uhVal.HighPart == 250, "Unexpected value %lu/%lu.\n",
++            value.uhVal.LowPart, value.uhVal.HighPart);
++
++    /* lists */
++    PropVariantInit(&value);
++    hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, L"System.Author", &value);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(value.vt == (VT_VECTOR | VT_LPWSTR), "Unexpected type %u.\n", value.vt);
++    ok(value.calpwstr.cElems == 2, "Unexpected count %lu.\n", value.calpwstr.cElems);
++    ok(!wcscmp(value.calpwstr.pElems[0], L"A. Author"), "Unexpected name %s.\n", debugstr_w(value.calpwstr.pElems[0]));
++    ok(!wcscmp(value.calpwstr.pElems[1], L"B. Author"), "Unexpected name %s.\n", debugstr_w(value.calpwstr.pElems[1]));
++    PropVariantClear(&value);
++    hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, L"System.Keywords", &value);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(value.vt == (VT_VECTOR | VT_LPWSTR), "Unexpected type %u.\n", value.vt);
++    ok(value.calpwstr.cElems == 2, "Unexpected count %lu.\n", value.calpwstr.cElems);
++    ok(!wcscmp(value.calpwstr.pElems[1], L"two two"), "Unexpected tag %s.\n", debugstr_w(value.calpwstr.pElems[1]));
++    PropVariantClear(&value);
++    hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, L"System.GPS.Latitude", &value);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(value.vt == (VT_VECTOR | VT_R8), "Unexpected type %u.\n", value.vt);
++    ok(value.cadbl.cElems == 3, "Unexpected count %lu.\n", value.cadbl.cElems);
++    ok(value.cadbl.pElems[0] == 52 && value.cadbl.pElems[1] == 30 && value.cadbl.pElems[2] == 12.34,
++            "Unexpected values %f, %f, %f.\n", value.cadbl.pElems[0], value.cadbl.pElems[1], value.cadbl.pElems[2]);
++    PropVariantClear(&value);
++    hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, L"System.GPS.VersionID", &value);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(value.vt == (VT_VECTOR | VT_UI1), "Unexpected type %u.\n", value.vt);
++    ok(value.caub.cElems == 4 && !memcmp(value.caub.pElems, gps_version, 4), "Unexpected version.\n");
++    PropVariantClear(&value);
++    hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, L"System.Photo.MakerNote", &value);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(value.vt == (VT_VECTOR | VT_UI1), "Unexpected type %u.\n", value.vt);
++    ok(value.caub.cElems == 6 && !memcmp(value.caub.pElems, "maker!", 6), "Unexpected data.\n");
++    PropVariantClear(&value);
++
++    /* the camera has local time, GPS has UTC */
++    hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, L"System.Photo.DateTaken", &value);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(value.vt == VT_FILETIME, "Unexpected type %u.\n", value.vt);
++    memset(&st, 0, sizeof(st));
++    st.wYear = 2024;
++    st.wMonth = 5;
++    st.wDay = 31;
++    st.wHour = 12;
++    st.wMinute = 34;
++    st.wSecond = 56;
++    TzSpecificLocalTimeToSystemTime(NULL, &st, &utc);
++    SystemTimeToFileTime(&utc, &ft);
++    ok(!CompareFileTime(&value.filetime, &ft), "Unexpected time.\n");
++    hr = IWICMetadataQueryWriter_GetMetadataByName(query_writer, L"System.GPS.Date", &value);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(value.vt == VT_FILETIME, "Unexpected type %u.\n", value.vt);
++    FileTimeToSystemTime(&value.filetime, &st);
++    ok(st.wYear == 2024 && st.wMonth == 5 && st.wDay == 31 && st.wHour == 10 && st.wMinute == 11
++            && st.wSecond == 12 && st.wMilliseconds == 500, "Unexpected time %u-%u-%u %u:%u:%u.%u.\n",
++            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
++
++    IWICMetadataQueryWriter_Release(query_writer);
++    IWICMetadataReader_Release(reader);
++    IWICComponentFactory_Release(factory);
++}
++
+ START_TEST(metadata)
+ {
+     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+@@ -7073,6 +7320,7 @@ START_TEST(metadata)
+     test_metadata_GIF_comment();
+     test_metadata_query_writer();
+     test_metadata_App1();
++    test_photo_policies();
+     test_metadata_App0();
+     test_CreateMetadataWriterFromReader();
+     test_CreateMetadataWriter();
+diff --git a/dlls/windowscodecs/wincodecs_private.h b/dlls/windowscodecs/wincodecs_private.h
+index 9b5a7c8d..66e659f7 100644
+--- a/dlls/windowscodecs/wincodecs_private.h
++++ b/dlls/windowscodecs/wincodecs_private.h
+@@ -463,6 +463,7 @@ HRESULT create_metadata_reader(REFGUID format, const GUID *vendor, DWORD options
+         IWICMetadataReader **reader);
+ HRESULT create_metadata_writer(REFGUID format, const GUID *vendor, DWORD options,
+         IWICMetadataWriter **writer);
++HRESULT get_policy_value(IWICMetadataQueryReader *reader, const WCHAR *name, PROPVARIANT *value);
+ HRESULT create_metadata_query_writer_from_reader(IWICMetadataQueryReader *query_reader, const GUID *vendor,
+         IWICMetadataQueryWriter **query_writer);
+ HRESULT create_metadata_writer_from_reader(IWICMetadataReader *reader, const GUID *vendor,
+-- 
+2.43.0
+

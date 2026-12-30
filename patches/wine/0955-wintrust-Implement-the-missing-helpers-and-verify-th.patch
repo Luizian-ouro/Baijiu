@@ -1,0 +1,671 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 09:03:40 +0000
+Subject: [PATCH] wintrust: Implement the missing helpers and verify the digest
+ of PE files.
+
+CryptSIPVerifyIndirectData was a stub that always failed. It now shares the
+code of the software publishing provider; other file types still fail.
+WintrustGetDefaultForUsage reads what WintrustAddDefaultForUsage has written.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/wintrust/crypt.c          |  32 ++++++++-
+ dlls/wintrust/register.c       | 123 +++++++++++++++++++++++++++++++++
+ dlls/wintrust/softpub.c        |  38 +++++-----
+ dlls/wintrust/tests/register.c |  40 +++++++++++
+ dlls/wintrust/tests/softpub.c  |  63 +++++++++++++++++
+ dlls/wintrust/wintrust.spec    |  12 ++--
+ dlls/wintrust/wintrust_main.c  |  96 +++++++++++++++++++++++++
+ dlls/wintrust/wintrust_priv.h  |   2 +
+ include/softpub.h              |   8 +++
+ include/wintrust.h             |  17 +++++
+ 10 files changed, 405 insertions(+), 26 deletions(-)
+
+diff --git a/dlls/wintrust/crypt.c b/dlls/wintrust/crypt.c
+index 284a76f0..2380b3e8 100644
+--- a/dlls/wintrust/crypt.c
++++ b/dlls/wintrust/crypt.c
+@@ -33,6 +33,7 @@
+ #include "imagehlp.h"
+ #include "winternl.h"
+ 
++#include "wintrust_priv.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wintrust);
+@@ -1781,7 +1782,32 @@ BOOL WINAPI CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO* pSubjectInfo,
+ BOOL WINAPI CryptSIPVerifyIndirectData(SIP_SUBJECTINFO* pSubjectInfo,
+                                        SIP_INDIRECT_DATA* pIndirectData)
+ {
+-    FIXME("(%p %p) stub\n", pSubjectInfo, pIndirectData);
+- 
+-    return FALSE;
++    HANDLE file;
++    DWORD err;
++
++    TRACE("(%p %p)\n", pSubjectInfo, pIndirectData);
++
++    if (!pSubjectInfo || !pIndirectData)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (!((ULONG_PTR)pIndirectData->Data.pszObjId >> 16) ||
++        strcmp(pIndirectData->Data.pszObjId, SPC_PE_IMAGE_DATA_OBJID))
++    {
++        FIXME("unsupported object %s\n", debugstr_a(pIndirectData->Data.pszObjId));
++        SetLastError(ERROR_NOT_SUPPORTED);
++        return FALSE;
++    }
++
++    file = pSubjectInfo->hFile;
++    if (!file || file == INVALID_HANDLE_VALUE)
++    {
++        file = CreateFileW(pSubjectInfo->pwsFileName, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
++        if (file == INVALID_HANDLE_VALUE) return FALSE;
++    }
++    err = SOFTPUB_VerifyPEDigest(file, 0, pIndirectData->DigestAlgorithm.pszObjId, &pIndirectData->Digest);
++    if (file != pSubjectInfo->hFile) CloseHandle(file);
++    if (err) SetLastError(err);
++    return !err;
+ }
+diff --git a/dlls/wintrust/register.c b/dlls/wintrust/register.c
+index 49b8ce06..8d2af933 100644
+--- a/dlls/wintrust/register.c
++++ b/dlls/wintrust/register.c
+@@ -22,6 +22,7 @@
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "winternl.h"
+ #include "winerror.h"
+ #include "winuser.h"
+ #include "winreg.h"
+@@ -791,6 +792,128 @@ BOOL WINAPI WintrustAddDefaultForUsage(const char *pszUsageOID,
+     return TRUE;
+ }
+ 
++/***********************************************************************
++ *              WintrustGetDefaultForUsage (WINTRUST.@)
++ */
++BOOL WINAPI WintrustGetDefaultForUsage(DWORD action, const char *oid, CRYPT_PROVIDER_DEFUSAGE *usage)
++{
++    WCHAR key_name[MAX_PATH], dll[MAX_PATH], guid[39];
++    char func_name[MAX_PATH];
++    PFN_ALLOCANDFILLDEFUSAGE func;
++    const char *value;
++    BOOL ret = TRUE;
++    UNICODE_STRING str;
++    HMODULE module;
++    DWORD size;
++    LONG err;
++    HKEY key;
++
++    TRACE("(%lu %s %p)\n", action, debugstr_a(oid), usage);
++
++    if ((action != DWACTION_ALLOCANDFILL && action != DWACTION_FREE) || !oid || !usage
++            || usage->cbStruct != sizeof(*usage))
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++
++    if (swprintf(key_name, ARRAY_SIZE(key_name), L"%sUsages\\%hs", Trust, oid) < 0)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if ((err = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_name, 0, KEY_READ, &key)))
++    {
++        SetLastError(err);
++        return FALSE;
++    }
++
++    if (action == DWACTION_ALLOCANDFILL)
++    {
++        usage->pDefPolicyCallbackData = NULL;
++        usage->pDefSIPClientData = NULL;
++        size = sizeof(guid);
++        err = RegGetValueW(key, NULL, DefaultId, RRF_RT_REG_SZ, NULL, guid, &size);
++        if (!err)
++        {
++            RtlInitUnicodeString(&str, guid);
++            if (RtlGUIDFromString(&str, &usage->gActionID)) err = ERROR_INVALID_DATA;
++        }
++        if (err)
++        {
++            RegCloseKey(key);
++            SetLastError(err);
++            return FALSE;
++        }
++    }
++
++    /* the functions are optional */
++    value = action == DWACTION_ALLOCANDFILL ? "CallbackAllocFunction" : "CallbackFreeFunction";
++    size = sizeof(func_name);
++    if (!RegGetValueA(key, NULL, value, RRF_RT_REG_SZ, NULL, func_name, &size))
++    {
++        size = sizeof(dll);
++        ret = FALSE;
++        if ((err = RegGetValueW(key, NULL, Dll, RRF_RT_REG_SZ, NULL, dll, &size))) SetLastError(err);
++        /* the module stays loaded, as with the other functions of a provider */
++        else if ((module = LoadLibraryW(dll)) && (func = (void *)GetProcAddress(module, func_name)))
++            ret = func(oid, usage);
++        else WARN("%s of %s not found\n", debugstr_a(func_name), debugstr_w(dll));
++    }
++    RegCloseKey(key);
++
++    if (action == DWACTION_FREE)
++    {
++        usage->pDefPolicyCallbackData = NULL;
++        usage->pDefSIPClientData = NULL;
++    }
++    return ret;
++}
++
++/***********************************************************************
++ *              SoftpubLoadDefUsageCallData (WINTRUST.@)
++ *
++ * The data for the policy provider of HTTPS.
++ */
++BOOL WINAPI SoftpubLoadDefUsageCallData(const char *oid, CRYPT_PROVIDER_DEFUSAGE *usage)
++{
++    HTTPSPolicyCallbackData *data;
++
++    TRACE("(%s %p)\n", debugstr_a(oid), usage);
++
++    if (!oid || !usage)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (!(data = calloc(1, sizeof(*data))))
++    {
++        SetLastError(ERROR_OUTOFMEMORY);
++        return FALSE;
++    }
++    data->cbStruct = sizeof(*data);
++    data->dwAuthType = strcmp(oid, szOID_PKIX_KP_CLIENT_AUTH) ? AUTHTYPE_SERVER : AUTHTYPE_CLIENT;
++    usage->pDefPolicyCallbackData = data;
++    return TRUE;
++}
++
++/***********************************************************************
++ *              SoftpubFreeDefUsageCallData (WINTRUST.@)
++ */
++BOOL WINAPI SoftpubFreeDefUsageCallData(const char *oid, CRYPT_PROVIDER_DEFUSAGE *usage)
++{
++    TRACE("(%s %p)\n", debugstr_a(oid), usage);
++
++    if (!usage)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    free(usage->pDefPolicyCallbackData);
++    usage->pDefPolicyCallbackData = NULL;
++    return TRUE;
++}
++
+ static FARPROC WINTRUST_ReadProviderFromReg(WCHAR *GuidString, const WCHAR *FunctionType)
+ {
+     WCHAR ProvKey[MAX_PATH], DllName[MAX_PATH];
+diff --git a/dlls/wintrust/softpub.c b/dlls/wintrust/softpub.c
+index 6b728ee8..29ec2ad8 100644
+--- a/dlls/wintrust/softpub.c
++++ b/dlls/wintrust/softpub.c
+@@ -307,24 +307,16 @@ static BOOL SOFTPUB_HashPEFile(HANDLE file, HCRYPTHASH hash)
+     return TRUE;
+ }
+ 
+-static DWORD SOFTPUB_VerifyImageHash(CRYPT_PROVIDER_DATA *data, HANDLE file)
++/* Compares the digest of a PE file with the one of its signature. */
++DWORD SOFTPUB_VerifyPEDigest(HANDLE file, HCRYPTPROV prov, const char *digest_oid, const CRYPT_HASH_BLOB *digest)
+ {
+-    SPC_INDIRECT_DATA_CONTENT *indirect = (SPC_INDIRECT_DATA_CONTENT *)data->pPDSip->psIndirectData;
+     DWORD err, hash_size, length;
+-    BYTE *hash_data;
++    BYTE *hash_data = NULL;
+     BOOL release_prov = FALSE;
+-    HCRYPTPROV prov = data->hProv;
+     HCRYPTHASH hash = 0;
+     ALG_ID algID;
+ 
+-    if (((ULONG_PTR)indirect->Data.pszObjId >> 16) == 0 ||
+-        strcmp(indirect->Data.pszObjId, SPC_PE_IMAGE_DATA_OBJID))
+-    {
+-        FIXME("Cannot verify hash for pszObjId=%s\n", debugstr_a(indirect->Data.pszObjId));
+-        return ERROR_SUCCESS;
+-    }
+-
+-    if (!(algID = CertOIDToAlgId(indirect->DigestAlgorithm.pszObjId)))
++    if (!(algID = CertOIDToAlgId(digest_oid)))
+         return TRUST_E_SYSTEM_ERROR; /* FIXME */
+ 
+     if (!prov)
+@@ -353,7 +345,7 @@ static DWORD SOFTPUB_VerifyImageHash(CRYPT_PROVIDER_DATA *data, HANDLE file)
+         goto done;
+     }
+ 
+-    if (!(hash_data = data->psPfns->pfnAlloc(hash_size)))
++    if (!(hash_data = malloc(hash_size)))
+     {
+         err = ERROR_OUTOFMEMORY;
+         goto done;
+@@ -362,15 +354,13 @@ static DWORD SOFTPUB_VerifyImageHash(CRYPT_PROVIDER_DATA *data, HANDLE file)
+     if (!CryptGetHashParam(hash, HP_HASHVAL, hash_data, &hash_size, 0))
+     {
+         err = GetLastError();
+-        data->psPfns->pfnFree(hash_data);
+         goto done;
+     }
+ 
+-    err = (hash_size == indirect->Digest.cbData &&
+-           !memcmp(hash_data, indirect->Digest.pbData, hash_size)) ? S_OK : TRUST_E_BAD_DIGEST;
+-    data->psPfns->pfnFree(hash_data);
++    err = (hash_size == digest->cbData && !memcmp(hash_data, digest->pbData, hash_size)) ? S_OK : TRUST_E_BAD_DIGEST;
+ 
+ done:
++    free(hash_data);
+     if (hash)
+         CryptDestroyHash(hash);
+     if (release_prov)
+@@ -378,6 +368,20 @@ done:
+     return err;
+ }
+ 
++static DWORD SOFTPUB_VerifyImageHash(CRYPT_PROVIDER_DATA *data, HANDLE file)
++{
++    SPC_INDIRECT_DATA_CONTENT *indirect = (SPC_INDIRECT_DATA_CONTENT *)data->pPDSip->psIndirectData;
++
++    if (((ULONG_PTR)indirect->Data.pszObjId >> 16) == 0 ||
++        strcmp(indirect->Data.pszObjId, SPC_PE_IMAGE_DATA_OBJID))
++    {
++        FIXME("Cannot verify hash for pszObjId=%s\n", debugstr_a(indirect->Data.pszObjId));
++        return ERROR_SUCCESS;
++    }
++
++    return SOFTPUB_VerifyPEDigest(file, data->hProv, indirect->DigestAlgorithm.pszObjId, &indirect->Digest);
++}
++
+ 
+ static DWORD SOFTPUB_CreateStoreFromMessage(CRYPT_PROVIDER_DATA *data)
+ {
+diff --git a/dlls/wintrust/tests/register.c b/dlls/wintrust/tests/register.c
+index bf4746d9..c260f388 100644
+--- a/dlls/wintrust/tests/register.c
++++ b/dlls/wintrust/tests/register.c
+@@ -221,6 +221,45 @@ static void test_AddDefaultForUsage(void)
+         "Expected ERROR_INVALID_PARAMETER, got %lu.\n", GetLastError());
+ }
+ 
++static void test_GetDefaultForUsage(void)
++{
++    static GUID https_v2 = HTTPSPROV_ACTION;
++    CRYPT_PROVIDER_DEFUSAGE usage;
++    HTTPSPolicyCallbackData *data;
++    BOOL ret;
++
++    memset(&usage, 0, sizeof(usage));
++    SetLastError(0xdeadbeef);
++    ret = WintrustGetDefaultForUsage(DWACTION_ALLOCANDFILL, szOID_PKIX_KP_SERVER_AUTH, &usage);
++    ok(!ret, "Expected failure.\n");
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "Got error %lu.\n", GetLastError());
++    usage.cbStruct = sizeof(usage);
++    ret = WintrustGetDefaultForUsage(0, szOID_PKIX_KP_SERVER_AUTH, &usage);
++    ok(!ret, "Expected failure.\n");
++    ret = WintrustGetDefaultForUsage(DWACTION_ALLOCANDFILL, NULL, &usage);
++    ok(!ret, "Expected failure.\n");
++    ret = WintrustGetDefaultForUsage(DWACTION_ALLOCANDFILL, "1.2.3.4.5.6", &usage);
++    ok(!ret, "Expected failure.\n");
++
++    ret = WintrustGetDefaultForUsage(DWACTION_ALLOCANDFILL, szOID_PKIX_KP_SERVER_AUTH, &usage);
++    ok(ret, "Got error %lu.\n", GetLastError());
++    ok(IsEqualGUID(&usage.gActionID, &https_v2), "Got %s.\n", wine_dbgstr_guid(&usage.gActionID));
++    data = usage.pDefPolicyCallbackData;
++    ok(data != NULL, "Got no data.\n");
++    ok(data->cbStruct >= sizeof(*data), "Got size %lu.\n", data->cbStruct);
++    ok(data->dwAuthType == AUTHTYPE_SERVER, "Got type %lu.\n", data->dwAuthType);
++    ret = WintrustGetDefaultForUsage(DWACTION_FREE, szOID_PKIX_KP_SERVER_AUTH, &usage);
++    ok(ret, "Got error %lu.\n", GetLastError());
++
++    ret = WintrustGetDefaultForUsage(DWACTION_ALLOCANDFILL, szOID_PKIX_KP_CLIENT_AUTH, &usage);
++    ok(ret, "Got error %lu.\n", GetLastError());
++    data = usage.pDefPolicyCallbackData;
++    ok(data != NULL, "Got no data.\n");
++    ok(data->dwAuthType == AUTHTYPE_CLIENT, "Got type %lu.\n", data->dwAuthType);
++    ret = WintrustGetDefaultForUsage(DWACTION_FREE, szOID_PKIX_KP_CLIENT_AUTH, &usage);
++    ok(ret, "Got error %lu.\n", GetLastError());
++}
++
+ static void test_LoadFunctionPointers(void)
+ {
+     BOOL ret;
+@@ -313,6 +352,7 @@ START_TEST(register)
+ 
+     test_AddRem_ActionID();
+     test_AddDefaultForUsage();
++    test_GetDefaultForUsage();
+     test_LoadFunctionPointers();
+     test_RegPolicyFlags();
+ }
+diff --git a/dlls/wintrust/tests/softpub.c b/dlls/wintrust/tests/softpub.c
+index 407b74ac..a9e9b278 100644
+--- a/dlls/wintrust/tests/softpub.c
++++ b/dlls/wintrust/tests/softpub.c
+@@ -1739,6 +1739,67 @@ static void test_wintrust_digest(void)
+     }
+ }
+ 
++static void test_WTHelperGetFileHash(void)
++{
++    BYTE hash[64], changed[4] = { 1, 2, 3, 4 };
++    WCHAR path[MAX_PATH];
++    DWORD size, written;
++    HANDLE file;
++    ALG_ID alg;
++    LONG ret;
++
++    file = create_temp_file(path);
++    WriteFile(file, SelfSignedFile32, sizeof(SelfSignedFile32), &written, NULL);
++    CloseHandle(file);
++
++    size = 0;
++    ret = WTHelperGetFileHash(path, 0, NULL, NULL, &size, NULL);
++    ok(!ret, "Got %#lx.\n", ret);
++    ok(size == 20, "Got size %lu.\n", size);
++    size = 1;
++    ret = WTHelperGetFileHash(path, 0, NULL, hash, &size, NULL);
++    ok(ret == ERROR_MORE_DATA, "Got %#lx.\n", ret);
++    size = sizeof(hash);
++    alg = 0;
++    ret = WTHelperGetFileHash(path, 0, NULL, hash, &size, &alg);
++    ok(!ret, "Got %#lx.\n", ret);
++    ok(size == 20, "Got size %lu.\n", size);
++    ok(alg == CALG_SHA1, "Got algorithm %#x.\n", alg);
++
++    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
++    SetFilePointer(file, 19, NULL, FILE_BEGIN);
++    WriteFile(file, changed, sizeof(changed), &written, NULL);
++    CloseHandle(file);
++    ret = WTHelperGetFileHash(path, 0, NULL, hash, &size, &alg);
++    ok(ret == TRUST_E_BAD_DIGEST, "Got %#lx.\n", ret);
++
++    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
++    WriteFile(file, SelfSignedFile32, sizeof(IMAGE_DOS_HEADER) + sizeof(IMAGE_NT_HEADERS32) * 2, &written, NULL);
++    CloseHandle(file);
++    ret = WTHelperGetFileHash(path, 0, NULL, hash, &size, &alg);
++    ok(ret == TRUST_E_NOSIGNATURE, "Got %#lx.\n", ret);
++    DeleteFileW(path);
++    ret = WTHelperGetFileHash(path, 0, NULL, hash, &size, &alg);
++    ok(ret, "Got %#lx.\n", ret);
++}
++
++static void test_WTHelperCertIsSelfSigned(void)
++{
++    BYTE name1[] = { 0x30,0x0f,0x31,0x0d,0x30,0x0b,0x06,0x03,0x55,0x04,0x03,0x13,0x04,'W','i','n','e' };
++    BYTE name2[] = { 0x30,0x0f,0x31,0x0d,0x30,0x0b,0x06,0x03,0x55,0x04,0x03,0x13,0x04,'T','e','s','t' };
++    CERT_INFO info = {0};
++    BOOL ret;
++
++    info.Issuer.pbData = name1;
++    info.Issuer.cbData = sizeof(name1);
++    info.Subject = info.Issuer;
++    ret = WTHelperCertIsSelfSigned(X509_ASN_ENCODING, &info);
++    ok(ret, "Expected TRUE.\n");
++    info.Subject.pbData = name2;
++    ret = WTHelperCertIsSelfSigned(X509_ASN_ENCODING, &info);
++    ok(!ret, "Expected FALSE.\n");
++}
++
+ static void test_get_known_usages(void)
+ {
+     BOOL ret;
+@@ -1962,6 +2023,8 @@ START_TEST(softpub)
+     test_wintrust();
+     test_wintrust_digest();
+     test_get_known_usages();
++    test_WTHelperGetFileHash();
++    test_WTHelperCertIsSelfSigned();
+     test_WTHelperGetProvCertFromChain();
+     test_multiple_signatures();
+     test_pe_image_hash();
+diff --git a/dlls/wintrust/wintrust.spec b/dlls/wintrust/wintrust.spec
+index 79e9bd32..124e7ae4 100644
+--- a/dlls/wintrust/wintrust.spec
++++ b/dlls/wintrust/wintrust.spec
+@@ -66,7 +66,7 @@
+ @ stub OfficeCleanupPolicy
+ @ stub OfficeInitializePolicy
+ @ stdcall OpenPersonalTrustDBDialog(ptr)
+-#@ stub OpenPersonalTrustDBDialogEx
++@ stdcall OpenPersonalTrustDBDialogEx(ptr long ptr)
+ @ stdcall SoftpubAuthenticode(ptr)
+ @ stdcall SoftpubCheckCert(ptr long long long)
+ @ stdcall SoftpubCleanup(ptr)
+@@ -74,9 +74,9 @@
+ @ stdcall SoftpubDllRegisterServer()
+ @ stdcall SoftpubDllUnregisterServer()
+ @ stub SoftpubDumpStructure
+-@ stub SoftpubFreeDefUsageCallData
++@ stdcall SoftpubFreeDefUsageCallData(str ptr)
+ @ stdcall SoftpubInitialize(ptr)
+-@ stub SoftpubLoadDefUsageCallData
++@ stdcall SoftpubLoadDefUsageCallData(str ptr)
+ @ stdcall SoftpubLoadMessage(ptr)
+ @ stdcall SoftpubLoadSignature(ptr)
+ #@ stub SrpCheckSmartlockerEAandProcessToken
+@@ -90,11 +90,11 @@
+ #@ stub WTGetSignatureInfo
+ @ stdcall WTHelperCertCheckValidSignature(ptr)
+ @ stub WTHelperCertFindIssuerCertificate
+-@ stub WTHelperCertIsSelfSigned
++@ stdcall WTHelperCertIsSelfSigned(long ptr)
+ @ stub WTHelperCheckCertUsage
+ @ stub WTHelperGetAgencyInfo
+ @ stdcall WTHelperGetFileHandle(ptr)
+-#@ stub WTHelperGetFileHash
++@ stdcall WTHelperGetFileHash(wstr long ptr ptr ptr ptr)
+ @ stdcall WTHelperGetFileName(ptr)
+ @ stdcall WTHelperGetKnownUsages(long ptr)
+ @ stdcall WTHelperGetProvCertFromChain(ptr long)
+@@ -144,7 +144,7 @@
+ @ stdcall WintrustAddActionID(ptr long ptr)
+ @ stdcall WintrustAddDefaultForUsage(str ptr)
+ @ stdcall WintrustCertificateTrust(ptr)
+-@ stub WintrustGetDefaultForUsage
++@ stdcall WintrustGetDefaultForUsage(long str ptr)
+ @ stdcall WintrustGetRegPolicyFlags(ptr)
+ @ stdcall WintrustLoadFunctionPointers(ptr ptr)
+ @ stdcall WintrustRemoveActionID(ptr)
+diff --git a/dlls/wintrust/wintrust_main.c b/dlls/wintrust/wintrust_main.c
+index a9b1587e..ff107369 100644
+--- a/dlls/wintrust/wintrust_main.c
++++ b/dlls/wintrust/wintrust_main.c
+@@ -1114,17 +1114,113 @@ BOOL WINAPI WINTRUST_AddPrivData(CRYPT_PROVIDER_DATA *data,
+  *  TRUE if the dialog could be opened, FALSE if not.
+  */
+ BOOL WINAPI OpenPersonalTrustDBDialog(HWND hwnd)
++{
++    return OpenPersonalTrustDBDialogEx(hwnd, 0, NULL);
++}
++
++/***********************************************************************
++ *		OpenPersonalTrustDBDialogEx (WINTRUST.@)
++ */
++BOOL WINAPI OpenPersonalTrustDBDialogEx(HWND hwnd, DWORD flags, void **reserved)
+ {
+     CRYPTUI_CERT_MGR_STRUCT uiCertMgr;
+ 
++    TRACE("(%p, %#lx, %p)\n", hwnd, flags, reserved);
++
++    if (reserved)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
+     uiCertMgr.dwSize = sizeof(uiCertMgr);
+     uiCertMgr.hwndParent = hwnd;
+     uiCertMgr.dwFlags = CRYPTUI_CERT_MGR_PUBLISHER_TAB;
++    if (flags & WT_TRUSTDBDIALOG_ONLY_PUB_TAB_FLAG) uiCertMgr.dwFlags |= CRYPTUI_CERT_MGR_SINGLE_TAB_FLAG;
+     uiCertMgr.pwszTitle = NULL;
+     uiCertMgr.pszInitUsageOID = NULL;
+     return CryptUIDlgCertMgr(&uiCertMgr);
+ }
+ 
++/***********************************************************************
++ *		WTHelperCertIsSelfSigned (WINTRUST.@)
++ */
++BOOL WINAPI WTHelperCertIsSelfSigned(DWORD encoding, CERT_INFO *info)
++{
++    TRACE("(%#lx, %p)\n", encoding, info);
++
++    if (!info) return FALSE;
++    return CertCompareCertificateName(encoding, &info->Issuer, &info->Subject);
++}
++
++/***********************************************************************
++ *		WTHelperGetFileHash (WINTRUST.@)
++ *
++ * Returns the hash in the signature of a file, if the file still has it.
++ */
++LONG WINAPI WTHelperGetFileHash(const WCHAR *filename, DWORD flags, void **reserved, BYTE *hash, DWORD *hash_len, ALG_ID *alg)
++{
++    SPC_INDIRECT_DATA_CONTENT *indirect = NULL;
++    SIP_DISPATCH_INFO sip = {.cbSize = sizeof(sip)};
++    SIP_SUBJECTINFO info = {.cbSize = sizeof(info)};
++    DWORD size, encoding, digest_len;
++    BYTE *msg_data = NULL, *content = NULL;
++    HCRYPTMSG msg = NULL;
++    HANDLE file;
++    GUID guid;
++    LONG ret;
++
++    TRACE("(%s, %#lx, %p, %p, %p, %p)\n", debugstr_w(filename), flags, reserved, hash, hash_len, alg);
++
++    if (!filename || (hash && !hash_len)) return ERROR_INVALID_PARAMETER;
++    if (hash_len && !hash) *hash_len = 0;
++
++    file = CreateFileW(filename, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
++    if (file == INVALID_HANDLE_VALUE) return GetLastError();
++
++    ret = TRUST_E_SUBJECT_FORM_UNKNOWN;
++    if (!CryptSIPRetrieveSubjectGuid(filename, file, &guid) || !CryptSIPLoad(&guid, 0, &sip)) goto done;
++
++    ret = TRUST_E_NOSIGNATURE;
++    info.pgSubjectType = &guid;
++    info.hFile = file;
++    info.pwsFileName = info.pwsDisplayName = filename;
++    if (!sip.pfGet(&info, &encoding, 0, &size, NULL)) goto done;
++    if (!(msg_data = malloc(size)) || !sip.pfGet(&info, &encoding, 0, &size, msg_data)) goto done;
++
++    ret = TRUST_E_BAD_DIGEST;
++    if (!(msg = CryptMsgOpenToDecode(encoding, 0, 0, 0, NULL, NULL)) || !CryptMsgUpdate(msg, msg_data, size, TRUE)) goto done;
++    if (!CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, NULL, &size) || !(content = malloc(size))) goto done;
++    if (!CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, content, &size)) goto done;
++    if (!CryptDecodeObjectEx(encoding, SPC_INDIRECT_DATA_CONTENT_STRUCT, content, size, CRYPT_DECODE_ALLOC_FLAG, NULL,
++            &indirect, &size)) goto done;
++
++    info.DigestAlgorithm = indirect->DigestAlgorithm;
++    info.dwEncodingType = encoding;
++    if (!sip.pfVerify(&info, (SIP_INDIRECT_DATA *)indirect))
++    {
++        if (!(ret = GetLastError())) ret = TRUST_E_BAD_DIGEST;
++        goto done;
++    }
++
++    digest_len = indirect->Digest.cbData;
++    if (alg) *alg = CertOIDToAlgId(indirect->DigestAlgorithm.pszObjId);
++    ret = ERROR_SUCCESS;
++    if (hash)
++    {
++        if (*hash_len < digest_len) ret = ERROR_MORE_DATA;
++        else memcpy(hash, indirect->Digest.pbData, digest_len);
++    }
++    if (hash_len) *hash_len = digest_len;
++
++done:
++    LocalFree(indirect);
++    if (msg) CryptMsgClose(msg);
++    free(content);
++    free(msg_data);
++    CloseHandle(file);
++    return ret;
++}
++
+ /***********************************************************************
+  *		WTHelperCertCheckValidSignature
+  */
+diff --git a/dlls/wintrust/wintrust_priv.h b/dlls/wintrust/wintrust_priv.h
+index 1e2e7a70..de6b7a22 100644
+--- a/dlls/wintrust/wintrust_priv.h
++++ b/dlls/wintrust/wintrust_priv.h
+@@ -25,4 +25,6 @@ BOOL WINAPI WINTRUST_AddCert(CRYPT_PROVIDER_DATA *data, DWORD idxSigner,
+  BOOL fCounterSigner, DWORD idxCounterSigner, PCCERT_CONTEXT pCert2Add);
+ BOOL WINAPI WINTRUST_AddPrivData(CRYPT_PROVIDER_DATA *data, CRYPT_PROVIDER_PRIVDATA *pPrivData2Add);
+ 
++DWORD SOFTPUB_VerifyPEDigest(HANDLE file, HCRYPTPROV prov, const char *digest_oid, const CRYPT_HASH_BLOB *digest);
++
+ #endif /* ndef __WINTRUST_PRIV_H__ */
+diff --git a/include/softpub.h b/include/softpub.h
+index ed10d8fd..f9607b64 100644
+--- a/include/softpub.h
++++ b/include/softpub.h
+@@ -196,4 +196,12 @@ typedef struct DRIVER_VER_INFO_
+     DWORD                 dwBuildNumberHigh;
+ } DRIVER_VER_INFO, *PDRIVER_VER_INFO;
+ 
++#define WT_TRUSTDBDIALOG_NO_UI_FLAG            0x00000001
++#define WT_TRUSTDBDIALOG_ONLY_PUB_TAB_FLAG     0x00000002
++#define WT_TRUSTDBDIALOG_WRITE_LEGACY_REG_FLAG 0x00000100
++#define WT_TRUSTDBDIALOG_WRITE_IEAK_STORE_FLAG 0x00000200
++
++BOOL WINAPI OpenPersonalTrustDBDialog(HWND);
++BOOL WINAPI OpenPersonalTrustDBDialogEx(HWND,DWORD,void**);
++
+ #endif /* __WINE_SOFTPUB_H */
+diff --git a/include/wintrust.h b/include/wintrust.h
+index 5964f134..a2fe77a0 100644
+--- a/include/wintrust.h
++++ b/include/wintrust.h
+@@ -182,6 +182,20 @@ typedef struct _CRYPT_REGISTER_ACTIONID
+     CRYPT_TRUST_REG_ENTRY sCleanupProvider;
+ } CRYPT_REGISTER_ACTIONID, *PCRYPT_REGISTER_ACTIONID;
+ 
++typedef struct _CRYPT_PROVIDER_DEFUSAGE
++{
++    DWORD cbStruct;
++    GUID  gActionID;
++    void *pDefPolicyCallbackData;
++    void *pDefSIPClientData;
++} CRYPT_PROVIDER_DEFUSAGE, *PCRYPT_PROVIDER_DEFUSAGE;
++
++typedef BOOL (WINAPI *PFN_ALLOCANDFILLDEFUSAGE)(const char *oid, CRYPT_PROVIDER_DEFUSAGE *usage);
++typedef BOOL (WINAPI *PFN_FREEDEFUSAGE)(const char *oid, CRYPT_PROVIDER_DEFUSAGE *usage);
++
++#define DWACTION_ALLOCANDFILL 1
++#define DWACTION_FREE         2
++
+ typedef struct _CRYPT_PROVIDER_REGDEFUSAGE
+ {
+     DWORD cbStruct;
+@@ -462,11 +476,14 @@ BOOL      WINAPI WintrustAddActionID(GUID*,DWORD,CRYPT_REGISTER_ACTIONID*);
+ BOOL      WINAPI WintrustRemoveActionID(GUID*);
+ BOOL      WINAPI WintrustLoadFunctionPointers(GUID*,CRYPT_PROVIDER_FUNCTIONS*);
+ BOOL      WINAPI WintrustAddDefaultForUsage(const char*,CRYPT_PROVIDER_REGDEFUSAGE*);
++BOOL      WINAPI WintrustGetDefaultForUsage(DWORD,const char*,CRYPT_PROVIDER_DEFUSAGE*);
+ void      WINAPI WintrustGetRegPolicyFlags(DWORD*);
+ BOOL      WINAPI WintrustSetRegPolicyFlags(DWORD);
+ LONG      WINAPI WinVerifyTrust(HWND,GUID*,LPVOID);
+ HRESULT   WINAPI WinVerifyTrustEx(HWND,GUID*,WINTRUST_DATA*);
+ 
++BOOL      WINAPI WTHelperCertIsSelfSigned(DWORD,CERT_INFO*);
++LONG      WINAPI WTHelperGetFileHash(const WCHAR*,DWORD,void**,BYTE*,DWORD*,ALG_ID*);
+ CRYPT_PROVIDER_CERT * WINAPI WTHelperGetProvCertFromChain(
+  CRYPT_PROVIDER_SGNR *pSgnr, DWORD idxCert);
+ CRYPT_PROVIDER_SGNR * WINAPI WTHelperGetProvSignerFromChain(
+-- 
+2.43.0
+

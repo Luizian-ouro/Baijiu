@@ -1,0 +1,2859 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 10:36:46 +0000
+Subject: [PATCH] sechost: Implement the sessions and consumers of event
+ tracing.
+
+StartTrace(), ControlTrace(), EnableTraceEx2(), QueryAllTraces(), EnumerateTraceGuidsEx() and so on,
+and OpenTrace() and ProcessTrace() for sessions and log files. The format of the files is our own
+one, as only the structures of single events are documented. Buffers that a dead writer has left
+are used again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/sechost/Makefile.in      |   4 +-
+ dlls/sechost/sechost.spec     |  10 +-
+ dlls/sechost/trace.c          | 749 ++++++++++++++++++++++++---
+ dlls/sechost/trace_consumer.c | 926 ++++++++++++++++++++++++++++++++++
+ dlls/sechost/trace_log.c      | 875 ++++++++++++++++++++++++++++++++
+ dlls/sechost/trace_private.h  | 123 +++++
+ 6 files changed, 2603 insertions(+), 84 deletions(-)
+ create mode 100644 dlls/sechost/trace_consumer.c
+ create mode 100644 dlls/sechost/trace_log.c
+ create mode 100644 dlls/sechost/trace_private.h
+
+diff --git a/dlls/sechost/Makefile.in b/dlls/sechost/Makefile.in
+index ec1eb100..6014e673 100644
+--- a/dlls/sechost/Makefile.in
++++ b/dlls/sechost/Makefile.in
+@@ -8,4 +8,6 @@ SOURCES = \
+ 	security.c \
+ 	service.c \
+ 	svcctl.idl \
+-	trace.c
++	trace.c \
++	trace_consumer.c \
++	trace_log.c
+diff --git a/dlls/sechost/sechost.spec b/dlls/sechost/sechost.spec
+index fbfbb934..e2083041 100644
+--- a/dlls/sechost/sechost.spec
++++ b/dlls/sechost/sechost.spec
+@@ -89,7 +89,7 @@
+ @ stdcall EnumDependentServicesW(long long ptr long ptr ptr)
+ @ stdcall EnumServicesStatusExW(long long long long ptr long ptr ptr ptr wstr)
+ @ stub EnumerateIdentityProviders
+-@ stdcall EnumerateTraceGuidsEx(long ptr long ptr long ptr) advapi32.EnumerateTraceGuidsEx
++@ stdcall EnumerateTraceGuidsEx(long ptr long ptr long ptr)
+ @ stub EtwQueryRealtimeConsumer
+ @ stdcall EventAccessControl(ptr long ptr long long)
+ @ stdcall EventAccessQuery(ptr ptr ptr)
+@@ -187,13 +187,13 @@
+ @ stdcall RegisterServiceCtrlHandlerW(wstr ptr)
+ @ stdcall RegisterTraceGuidsA(ptr ptr ptr long ptr str str ptr) advapi32.RegisterTraceGuidsA
+ @ stub ReleaseIdentityProviderEnumContext
+-@ stub RemoveTraceCallback
++@ stdcall RemoveTraceCallback(ptr)
+ @ stub RpcClientCapabilityCheck
+ @ stub SetLocalRpcServerInterfaceSecurity
+ @ stub SetLocalRpcServerProtseqSecurity
+ @ stdcall SetServiceObjectSecurity(long long ptr)
+ @ stdcall SetServiceStatus(long ptr)
+-@ stub SetTraceCallback
++@ stdcall SetTraceCallback(ptr ptr)
+ @ stdcall StartServiceA(long long ptr)
+ @ stdcall StartServiceCtrlDispatcherA(ptr)
+ @ stdcall StartServiceCtrlDispatcherW(ptr)
+@@ -208,3 +208,7 @@
+ @ stdcall UpdateTraceA(int64 str ptr)
+ @ stdcall UpdateTraceW(int64 wstr ptr)
+ @ stub WaitServiceState
++
++# internal functions for event tracing
++@ cdecl -ret64 __wine_open_trace(ptr wstr wstr long)
++@ cdecl __wine_etw_logger(ptr)
+diff --git a/dlls/sechost/trace.c b/dlls/sechost/trace.c
+index b13066e8..39ae66ff 100644
+--- a/dlls/sechost/trace.c
++++ b/dlls/sechost/trace.c
+@@ -20,28 +20,435 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include <stdarg.h>
+-#include "windef.h"
+-#include "winbase.h"
+-#include "winreg.h"
+-#include "winnls.h"
+-#include "wmistr.h"
+-#define _WMI_SOURCE_
+-#include "evntrace.h"
+-#include "evntcons.h"
++#include <stdlib.h>
++#include <wchar.h>
+ 
++#include "trace_private.h"
++#include "winreg.h"
++#include "rpc.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(eventlog);
+ 
++static WCHAR *strdupAW( const char *str )
++{
++    WCHAR *ret = NULL;
++    int len;
++
++    if (!str) return NULL;
++    len = MultiByteToWideChar( CP_ACP, 0, str, -1, NULL, 0 );
++    if ((ret = malloc( len * sizeof(WCHAR) ))) MultiByteToWideChar( CP_ACP, 0, str, -1, ret, len );
++    return ret;
++}
++
++static const GUID null_guid;
++
++/* the kernel logger has a name and a GUID that belong together */
++static BOOL is_system_name( const WCHAR *name )
++{
++    return name && !wcsicmp( name, KERNEL_LOGGER_NAMEW );
++}
++
++/* space for a name that follows the properties */
++static ULONG get_name_space( const EVENT_TRACE_PROPERTIES *props, ULONG offset, ULONG other )
++{
++    return (other > offset ? min( other, props->Wnode.BufferSize ) : props->Wnode.BufferSize) - offset;
++}
++
++static ULONG check_properties( const EVENT_TRACE_PROPERTIES *props )
++{
++    ULONG size = sizeof(*props);
++
++    if (!props) return ERROR_INVALID_PARAMETER;
++    if (props->Wnode.Flags & WNODE_FLAG_VERSIONED_PROPERTIES) size = sizeof(EVENT_TRACE_PROPERTIES_V2);
++    if (props->Wnode.BufferSize < size) return ERROR_BAD_LENGTH;
++    if (props->LoggerNameOffset && (props->LoggerNameOffset < size || props->LoggerNameOffset >= props->Wnode.BufferSize))
++        return ERROR_INVALID_PARAMETER;
++    if (props->LogFileNameOffset && (props->LogFileNameOffset < size || props->LogFileNameOffset >= props->Wnode.BufferSize))
++        return ERROR_INVALID_PARAMETER;
++    return ERROR_SUCCESS;
++}
++
++/* leaves what is there if the name doesn't fit */
++static BOOL put_name( EVENT_TRACE_PROPERTIES *props, ULONG offset, ULONG other, const WCHAR *name, BOOL ansi )
++{
++    char *dst = (char *)props + offset;
++    ULONG size, len;
++
++    if (!offset) return TRUE;
++    size = get_name_space( props, offset, other );
++    if (!name) name = L"";
++    if (ansi)
++    {
++        if (WideCharToMultiByte( CP_ACP, 0, name, -1, NULL, 0, NULL, NULL ) > size) return FALSE;
++        WideCharToMultiByte( CP_ACP, 0, name, -1, dst, size, NULL, NULL );
++        return TRUE;
++    }
++    len = (wcslen( name ) + 1) * sizeof(WCHAR);
++    if (len > size) return FALSE;
++    memcpy( dst, name, len );
++    return TRUE;
++}
++
++/* reads the name of a log file, which is allocated */
++static ULONG get_file_name( const EVENT_TRACE_PROPERTIES *props, BOOL ansi, WCHAR **ret )
++{
++    const char *src = (const char *)props + props->LogFileNameOffset;
++    ULONG size, len;
++    WCHAR *name;
++
++    *ret = NULL;
++    if (!props->LogFileNameOffset) return ERROR_SUCCESS;
++    size = get_name_space( props, props->LogFileNameOffset, props->LoggerNameOffset );
++    if (ansi)
++    {
++        if (strnlen( src, size ) == size) return ERROR_BAD_LENGTH;
++        if (!*src) return ERROR_SUCCESS;
++        if (!(name = strdupAW( src ))) return ERROR_NOT_ENOUGH_MEMORY;
++    }
++    else
++    {
++        size /= sizeof(WCHAR);
++        if (wcsnlen( (const WCHAR *)src, size ) == size) return ERROR_BAD_LENGTH;
++        if (!*(const WCHAR *)src) return ERROR_SUCCESS;
++        if (!(name = wcsdup( (const WCHAR *)src ))) return ERROR_NOT_ENOUGH_MEMORY;
++    }
++    len = GetFullPathNameW( name, 0, NULL, NULL );
++    if (len && len <= ETW_MAX_NAME && (*ret = malloc( len * sizeof(WCHAR) ))) GetFullPathNameW( name, len, *ret, NULL );
++    free( name );
++    if (*ret) return ERROR_SUCCESS;
++    return len ? ERROR_BAD_LENGTH : ERROR_BAD_PATHNAME;
++}
++
++static void update_info( struct trace_session *session )
++{
++    const struct etw_session_data *data = session->view.data;
++    struct etw_session_info *info = &session->conn.info;
++    ULONG i, used = min( ReadNoFence( &data->buffers_used ), session->view.buffer_count );
++
++    info->events_lost            = ReadNoFence( &data->events_lost );
++    info->buffers_written        = ReadNoFence( &data->buffers_written );
++    info->log_buffers_lost       = ReadNoFence( &data->log_buffers_lost );
++    info->real_time_buffers_lost = ReadNoFence( &data->real_time_lost );
++    info->mode                   = ReadNoFence( &data->mode );
++    info->flush_timer            = ReadNoFence( &data->flush_timer );
++    info->buffer_count = max( used, info->min_buffers );
++    info->free_buffers = info->buffer_count;
++    for (i = 0; i < used; i++) if (ReadNoFence64( &data->buffers[i].state )) info->free_buffers--;
++}
++
++static ULONG put_properties( struct trace_session *session, EVENT_TRACE_PROPERTIES *props, BOOL ansi )
++{
++    const struct etw_session_info *info = &session->conn.info;
++    BOOL ret;
++
++    update_info( session );
++    props->Wnode.HistoricalContext = info->handle;
++    props->Wnode.Guid          = info->guid;
++    props->Wnode.ClientContext = info->clock;
++    props->Wnode.Flags        |= WNODE_FLAG_TRACED_GUID;
++    props->BufferSize          = info->buffer_size;
++    props->MinimumBuffers      = info->min_buffers;
++    props->MaximumBuffers      = info->max_buffers;
++    props->MaximumFileSize     = info->max_file_size;
++    props->LogFileMode         = info->mode;
++    props->FlushTimer          = (info->mode & EVENT_TRACE_USE_MS_FLUSH_TIMER) ? info->flush_timer : info->flush_timer / 1000;
++    props->EnableFlags         = info->enable_flags;
++    props->AgeLimit            = info->age_limit;
++    props->NumberOfBuffers     = info->buffer_count;
++    props->FreeBuffers         = info->free_buffers;
++    props->EventsLost          = info->events_lost;
++    props->BuffersWritten      = info->buffers_written;
++    props->LogBuffersLost      = info->log_buffers_lost;
++    props->RealTimeBuffersLost = info->real_time_buffers_lost;
++    props->LoggerThreadId      = ULongToHandle( info->logger_thread );
++    ret = put_name( props, props->LoggerNameOffset, props->LogFileNameOffset, session->name, ansi );
++    if (!put_name( props, props->LogFileNameOffset, props->LoggerNameOffset, session->file, ansi )) ret = FALSE;
++    return ret ? ERROR_SUCCESS : ERROR_MORE_DATA;
++}
++
++/* the sizes are only what a program would like to have */
++static void get_buffer_sizes( const EVENT_TRACE_PROPERTIES *props, struct etw_session_info *info )
++{
++    ULONG limit, processors = min( GetActiveProcessorCount( ALL_PROCESSOR_GROUPS ), ETW_MAX_SLOTS );
++
++    if (props->LogFileMode & EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING) processors = 1;
++    info->buffer_size = props->BufferSize ? min( max( props->BufferSize, 4 ), 16384 ) : 64;
++    limit = min( ETW_MAX_SECTION_SIZE / 1024 / info->buffer_size, ETW_MAX_BUFFERS );
++    if (2 * processors > limit) processors = max( limit / 2, 1 );
++    info->processors = processors;
++    info->min_buffers = min( max( props->MinimumBuffers, 2 * processors ), limit );
++    info->max_buffers = props->MaximumBuffers;
++    if (info->max_buffers < info->min_buffers) info->max_buffers = info->min_buffers + 20;
++    if (props->LogFileMode & EVENT_TRACE_BUFFERING_MODE) info->max_buffers = info->min_buffers;
++    info->max_buffers = min( info->max_buffers, limit );
++}
++
++static ULONG get_flush_timer( const EVENT_TRACE_PROPERTIES *props, ULONG mode )
++{
++    if (mode & EVENT_TRACE_USE_MS_FLUSH_TIMER) return min( props->FlushTimer, 0x7fffffff );
++    return min( props->FlushTimer, 0x7fffffff / 1000 ) * 1000;
++}
++
++static ULONG start_session( const WCHAR *name, const struct etw_session_info *info, struct trace_session *session )
++{
++    ULONG len = wcslen( name ) * sizeof(WCHAR), size = sizeof(struct etw_connection) + ETW_ROUND( len ), ret;
++    struct etw_session_info *params;
++    struct etw_connection *conn;
++
++    params = calloc( 1, sizeof(*params) + ETW_ROUND( len ));
++    conn = malloc( size );
++    if (params && conn)
++    {
++        *params = *info;
++        params->name_len = len;
++        memcpy( params + 1, name, len );
++        ret = trace_control( ETW_START_SESSION, params, sizeof(*params) + ETW_ROUND( len ), conn, size );
++        if (!ret) ret = trace_init_session( session, conn );
++    }
++    else ret = ERROR_NOT_ENOUGH_MEMORY;
++    free( params );
++    free( conn );
++    return ret;
++}
++
++static ULONG start_trace( TRACEHANDLE *handle, const WCHAR *name, EVENT_TRACE_PROPERTIES *props, BOOL ansi )
++{
++    static const ULONG system_flags = EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_IMAGE_LOAD |
++                                      EVENT_TRACE_FLAG_NO_SYSCONFIG;
++    struct trace_session session = {{0}};
++    struct etw_session_info info = {0};
++    BOOL system;
++    WCHAR *file = NULL;
++    ULONG ret;
++
++    if (!handle || !name || !props) return ERROR_INVALID_PARAMETER;
++    *handle = 0;
++    if ((ret = check_properties( props ))) return ret;
++    if (!*name || wcslen( name ) > ETW_MAX_NAME) return ERROR_INVALID_PARAMETER;
++    if (props->LoggerNameOffset && !put_name( props, props->LoggerNameOffset, props->LogFileNameOffset, name, ansi ))
++        return ERROR_BAD_LENGTH;
++    system = is_system_name( name );
++    if (!system && IsEqualGUID( &props->Wnode.Guid, &SystemTraceControlGuid )) return ERROR_INVALID_PARAMETER;
++    if ((ret = get_file_name( props, ansi, &file ))) return ret;
++    if ((ret = trace_check_file_mode( props->LogFileMode, props->MaximumFileSize, file ))) goto done;
++    if (!file && !(props->LogFileMode & (EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_BUFFERING_MODE)))
++    {
++        ret = ERROR_BAD_PATHNAME;
++        goto done;
++    }
++
++    get_buffer_sizes( props, &info );
++    info.guid = props->Wnode.Guid;
++    if (system) info.guid = SystemTraceControlGuid;
++    else if (IsEqualGUID( &info.guid, &null_guid ) || (props->LogFileMode & EVENT_TRACE_PRIVATE_LOGGER_MODE))
++    {
++        /* for private sessions it's the provider, and there can be more than one of them */
++        if ((ret = UuidCreate( &info.guid ))) goto done;
++    }
++    if ((system || (props->LogFileMode & EVENT_TRACE_SYSTEM_LOGGER_MODE)))
++    {
++        if (props->EnableFlags & ~system_flags)
++        {
++            FIXME( "no events for system providers %#lx\n", props->EnableFlags & ~system_flags );
++            ret = ERROR_NOT_SUPPORTED;
++            goto done;
++        }
++        info.enable_flags = props->EnableFlags;
++    }
++    info.clock         = props->Wnode.ClientContext == 2 ? 2 : 1;
++    info.max_file_size = props->MaximumFileSize;
++    info.mode          = props->LogFileMode;
++    info.flush_timer   = get_flush_timer( props, info.mode );
++    info.age_limit     = props->AgeLimit;
++    info.private       = (info.mode & EVENT_TRACE_PRIVATE_LOGGER_MODE) && (info.mode & EVENT_TRACE_PRIVATE_IN_PROC);
++    info.start_time    = trace_get_time( 2 );
++    info.start_counter = info.clock == 2 ? info.start_time : trace_get_time( info.clock );
++
++    if ((ret = start_session( name, &info, &session ))) goto done;
++    if (file && !(info.mode & EVENT_TRACE_BUFFERING_MODE))
++    {
++        ret = trace_create_log( &session, file );
++        if (!ret && (!session.conn.service || info.private)) ret = trace_start_logger( session.conn.info.handle );
++        if (ret)
++        {
++            trace_control( ETW_STOP_SESSION, &session.conn.handle, sizeof(session.conn.handle), NULL, 0 );
++            goto done;
++        }
++    }
++    *handle = session.conn.info.handle;
++    put_properties( &session, props, ansi );
++
++done:
++    trace_disconnect( &session );
++    free( file );
++    return ret;
++}
++
++/******************************************************************************
++ *     StartTraceA   (sechost.@)
++ */
++ULONG WINAPI StartTraceA( TRACEHANDLE *handle, const char *session, EVENT_TRACE_PROPERTIES *properties )
++{
++    WCHAR *name = strdupAW( session );
++    ULONG ret;
++
++    TRACE( "(%p, %s, %p)\n", handle, debugstr_a(session), properties );
++
++    ret = start_trace( handle, name, properties, TRUE );
++    free( name );
++    return ret;
++}
++
++/******************************************************************************
++ *     StartTraceW   (sechost.@)
++ */
++ULONG WINAPI StartTraceW( TRACEHANDLE *handle, const WCHAR *session, EVENT_TRACE_PROPERTIES *properties )
++{
++    TRACE( "(%p, %s, %p)\n", handle, debugstr_w(session), properties );
++
++    return start_trace( handle, session, properties, FALSE );
++}
++
++static ULONG update_session( struct trace_session *session, ULONG mask, ULONG timer, ULONG mode, ULONG flags )
++{
++    struct etw_update_params params = { .handle = session->conn.handle, .mask = mask, .flush_timer = timer,
++                                        .mode = mode, .enable_flags = flags };
++
++    return trace_control( ETW_UPDATE_SESSION, &params, sizeof(params), NULL, 0 );
++}
++
++static ULONG stop_session( struct trace_session *session )
++{
++    ULONG ret;
++
++    ret = trace_control( ETW_STOP_SESSION, &session->conn.handle, sizeof(session->conn.handle), NULL, 0 );
++    if (ret == ERROR_WMI_INSTANCE_NOT_FOUND) return ERROR_ACTIVE_CONNECTIONS;
++    /* the file has to be complete when this returns */
++    if (!ret && session->file) trace_write_log( session, TRACE_LOG_FLUSH | TRACE_LOG_FINISH );
++    return ret;
++}
++
++static ULONG flush_session( struct trace_session *session, const WCHAR *file )
++{
++    ULONG64 handle = session->conn.info.handle;
++
++    if (ReadNoFence( &session->view.data->mode ) & EVENT_TRACE_BUFFERING_MODE)
++        return file ? trace_write_snapshot( session, file ) : ERROR_BAD_PATHNAME;
++    if (session->file) trace_write_log( session, TRACE_LOG_FLUSH );
++    else trace_close_buffers( session );
++    return trace_control( ETW_SIGNAL_SESSION, &handle, sizeof(handle), NULL, 0 );
++}
++
++static ULONG update_trace( struct trace_session *session, const EVENT_TRACE_PROPERTIES *props, const WCHAR *file )
++{
++    ULONG mode = ReadNoFence( &session->view.data->mode ), ret;
++
++    if (file)
++    {
++        if (session->file && !wcsicmp( session->file, file )) return ERROR_BAD_PATHNAME;
++        if (mode & EVENT_TRACE_BUFFERING_MODE)
++        {
++            if ((ret = trace_write_snapshot( session, file ))) return ret;
++        }
++        else
++        {
++            if ((ret = trace_check_file_mode( mode, session->conn.info.max_file_size, file ))) return ret;
++            if ((ret = trace_replace_log( session, file ))) return ret;
++            if (!session->conn.service || session->conn.info.private)
++            {
++                ret = trace_start_logger( session->conn.info.handle );
++                if (ret && ret != ERROR_SHARING_VIOLATION) return ret;
++            }
++        }
++    }
++    if (props->FlushTimer && (ret = update_session( session, ETW_UPDATE_TIMER, get_flush_timer( props, mode ), 0, 0 ))) return ret;
++    if (!(mode & (EVENT_TRACE_BUFFERING_MODE | EVENT_TRACE_PRIVATE_LOGGER_MODE)))
++    {
++        ULONG new_mode = (mode & ~EVENT_TRACE_REAL_TIME_MODE) | (props->LogFileMode & EVENT_TRACE_REAL_TIME_MODE);
++
++        /* the events of a session without a file have to go somewhere */
++        if (!session->file) new_mode |= EVENT_TRACE_REAL_TIME_MODE;
++        if (new_mode != mode && (ret = update_session( session, ETW_UPDATE_MODE, 0, new_mode, 0 ))) return ret;
++    }
++    if (props->MaximumBuffers && props->MaximumBuffers != session->conn.info.max_buffers)
++        FIXME( "the number of buffers stays at %lu\n", session->conn.info.max_buffers );
++    return ERROR_SUCCESS;
++}
++
++static ULONG convert_to_realtime( struct trace_session *session )
++{
++    static const ULONG file_modes = EVENT_TRACE_FILE_MODE_SEQUENTIAL | EVENT_TRACE_FILE_MODE_CIRCULAR | EVENT_TRACE_FILE_MODE_APPEND |
++                                    EVENT_TRACE_FILE_MODE_NEWFILE | EVENT_TRACE_FILE_MODE_PREALLOCATE;
++    ULONG mode = ReadNoFence( &session->view.data->mode ), ret;
++
++    if (!session->file || (mode & EVENT_TRACE_PRIVATE_LOGGER_MODE)) return ERROR_INVALID_PARAMETER;
++    ret = update_session( session, ETW_UPDATE_MODE, 0, (mode & ~file_modes) | EVENT_TRACE_REAL_TIME_MODE, 0 );
++    if (!ret) trace_write_log( session, TRACE_LOG_FLUSH | TRACE_LOG_FINISH );
++    return ret;
++}
++
++static ULONG control_trace( TRACEHANDLE handle, const WCHAR *name, EVENT_TRACE_PROPERTIES *props, ULONG control, BOOL ansi )
++{
++    struct trace_session session;
++    WCHAR *file = NULL;
++    ULONG ret, status;
++
++    if ((ret = check_properties( props ))) return ret;
++    if ((!name || !*name) && (!handle || handle == INVALID_PROCESSTRACE_HANDLE)) return ERROR_INVALID_PARAMETER;
++    if (name && *name && !is_system_name( name ) && IsEqualGUID( &props->Wnode.Guid, &SystemTraceControlGuid ))
++        return ERROR_INVALID_PARAMETER;
++    if (control > EVENT_TRACE_CONTROL_CONVERT_TO_REALTIME) return ERROR_INVALID_PARAMETER;
++    if ((control == EVENT_TRACE_CONTROL_UPDATE || control == EVENT_TRACE_CONTROL_FLUSH) &&
++        (ret = get_file_name( props, ansi, &file ))) return ret;
++
++    if (!(ret = trace_connect( handle, name, ETW_ROLE_CONTROLLER, &session )))
++    {
++        switch (control)
++        {
++        case EVENT_TRACE_CONTROL_QUERY:
++            break;
++        case EVENT_TRACE_CONTROL_STOP:
++            ret = stop_session( &session );
++            break;
++        case EVENT_TRACE_CONTROL_UPDATE:
++            ret = update_trace( &session, props, file );
++            break;
++        case EVENT_TRACE_CONTROL_FLUSH:
++            ret = flush_session( &session, file );
++            break;
++        case EVENT_TRACE_CONTROL_INCREMENT_FILE:
++            ret = trace_next_file( &session );
++            break;
++        case EVENT_TRACE_CONTROL_CONVERT_TO_REALTIME:
++            ret = convert_to_realtime( &session );
++            break;
++        }
++        if (!ret)
++        {
++            status = put_properties( &session, props, ansi );
++            if (status) ret = status;
++        }
++        trace_disconnect( &session );
++    }
++    free( file );
++    return ret;
++}
++
+ /******************************************************************************
+  *     ControlTraceA   (sechost.@)
+  */
+ ULONG WINAPI ControlTraceA( TRACEHANDLE handle, const char *session,
+                             EVENT_TRACE_PROPERTIES *properties, ULONG control )
+ {
+-    FIXME("(%s, %s, %p, %ld) stub\n", wine_dbgstr_longlong(handle), debugstr_a(session), properties, control);
+-    return ERROR_SUCCESS;
++    WCHAR *name = strdupAW( session );
++    ULONG ret;
++
++    TRACE( "(%s, %s, %p, %ld)\n", wine_dbgstr_longlong(handle), debugstr_a(session), properties, control );
++
++    ret = control_trace( handle, name, properties, control, TRUE );
++    free( name );
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -50,22 +457,44 @@ ULONG WINAPI ControlTraceA( TRACEHANDLE handle, const char *session,
+ ULONG WINAPI ControlTraceW( TRACEHANDLE handle, const WCHAR *session,
+                             EVENT_TRACE_PROPERTIES *properties, ULONG control )
+ {
+-    FIXME("(%s, %s, %p, %ld) stub\n", wine_dbgstr_longlong(handle), debugstr_w(session), properties, control);
+-    return ERROR_SUCCESS;
++    TRACE( "(%s, %s, %p, %ld)\n", wine_dbgstr_longlong(handle), debugstr_w(session), properties, control );
++
++    return control_trace( handle, session, properties, control, FALSE );
+ }
+ 
+ /******************************************************************************
+- *     EnableTraceEx2   (sechost.@)
++ *     StopTraceW   (sechost.@)
+  */
+-ULONG WINAPI EnableTraceEx2( TRACEHANDLE handle, const GUID *provider, ULONG control, UCHAR level,
+-                             ULONGLONG match_any, ULONGLONG match_all, ULONG timeout,
+-                             ENABLE_TRACE_PARAMETERS *params )
++ULONG WINAPI StopTraceW( TRACEHANDLE handle, const WCHAR *session, EVENT_TRACE_PROPERTIES *properties )
+ {
+-    FIXME("(%s, %s, %lu, %u, %s, %s, %lu, %p): stub\n", wine_dbgstr_longlong(handle),
+-          debugstr_guid(provider), control, level, wine_dbgstr_longlong(match_any),
+-          wine_dbgstr_longlong(match_all), timeout, params);
++    TRACE( "(%s, %s, %p)\n", wine_dbgstr_longlong(handle), debugstr_w(session), properties );
+ 
+-    return ERROR_SUCCESS;
++    return control_trace( handle, session, properties, EVENT_TRACE_CONTROL_STOP, FALSE );
++}
++
++static ULONG query_all_traces( EVENT_TRACE_PROPERTIES **properties, ULONG count, ULONG *ret_count, BOOL ansi )
++{
++    ULONG64 handles[ETW_MAX_SESSIONS];
++    struct trace_session session;
++    ULONG i, size, found = 0, ret, status;
++
++    if (!properties || !count || !ret_count) return ERROR_INVALID_PARAMETER;
++    status = NtTraceControl( ETW_QUERY_SESSIONS, NULL, 0, handles, sizeof(handles), &size );
++    if (status) return RtlNtStatusToDosError( status );
++    for (i = 0; i < size / sizeof(handles[0]); i++)
++    {
++        if ((ret = trace_connect( handles[i], NULL, ETW_ROLE_CONTROLLER, &session )))
++        {
++            if (ret == ERROR_WMI_INSTANCE_NOT_FOUND) continue;  /* it has just ended */
++            return ret;
++        }
++        if (!session.conn.info.private && found++ < count && !(ret = check_properties( properties[found - 1] )))
++            put_properties( &session, properties[found - 1], ansi );
++        trace_disconnect( &session );
++        if (ret) return ret;
++    }
++    *ret_count = found;
++    return found > count ? ERROR_MORE_DATA : ERROR_SUCCESS;
+ }
+ 
+ /******************************************************************************
+@@ -73,10 +502,9 @@ ULONG WINAPI EnableTraceEx2( TRACEHANDLE handle, const GUID *provider, ULONG con
+  */
+ ULONG WINAPI QueryAllTracesA( EVENT_TRACE_PROPERTIES **properties, ULONG count, ULONG *ret_count )
+ {
+-    FIXME("(%p, %ld, %p) stub\n", properties, count, ret_count);
++    TRACE( "(%p, %ld, %p)\n", properties, count, ret_count );
+ 
+-    if (ret_count) *ret_count = 0;
+-    return ERROR_SUCCESS;
++    return query_all_traces( properties, count, ret_count, TRUE );
+ }
+ 
+ /******************************************************************************
+@@ -84,69 +512,203 @@ ULONG WINAPI QueryAllTracesA( EVENT_TRACE_PROPERTIES **properties, ULONG count,
+  */
+ ULONG WINAPI QueryAllTracesW( EVENT_TRACE_PROPERTIES **properties, ULONG count, ULONG *ret_count )
+ {
+-    FIXME("(%p, %ld, %p) stub\n", properties, count, ret_count);
++    TRACE( "(%p, %ld, %p)\n", properties, count, ret_count );
+ 
+-    if (ret_count) *ret_count = 0;
+-    return ERROR_SUCCESS;
++    return query_all_traces( properties, count, ret_count, FALSE );
+ }
+ 
+-/******************************************************************************
+- *     StartTraceA   (sechost.@)
+- */
+-ULONG WINAPI StartTraceA( TRACEHANDLE *handle, const char *session, EVENT_TRACE_PROPERTIES *properties )
++/* checks the filters and adds up what they need in a request */
++static ULONG check_filters( const EVENT_FILTER_DESCRIPTOR *filters, ULONG count, ULONG *size )
+ {
+-    FIXME("(%p, %s, %p) stub\n", handle, debugstr_a(session), properties);
+-    if (handle) *handle = 0xcafe4242;
++    ULONG i, j;
++
++    *size = 0;
++    if (count > MAX_EVENT_FILTERS_COUNT || (count && !filters)) return ERROR_INVALID_PARAMETER;
++    for (i = 0; i < count; i++)
++    {
++        for (j = 0; j < i; j++) if (filters[j].Type == filters[i].Type) return ERROR_INVALID_PARAMETER;
++        if (filters[i].Size && !filters[i].Ptr) return ERROR_INVALID_PARAMETER;
++        switch (filters[i].Type)
++        {
++        case EVENT_FILTER_TYPE_NONE:
++        case EVENT_FILTER_TYPE_SCHEMATIZED:
++        case EVENT_FILTER_TYPE_SYSTEM_FLAGS:
++        case EVENT_FILTER_TYPE_TRACEHANDLE:
++        case EVENT_FILTER_TYPE_PID:
++        case EVENT_FILTER_TYPE_EXECUTABLE_NAME:
++        case EVENT_FILTER_TYPE_EVENT_ID:
++        case EVENT_FILTER_TYPE_STACKWALK:
++        case ETW_FILTER_TYPE_CHANNELS:
++            break;
++        default:
++            FIXME( "filter type %#lx isn't supported\n", filters[i].Type );
++            return ERROR_NOT_SUPPORTED;
++        }
++        if (filters[i].Size > MAX_EVENT_FILTER_DATA_SIZE) return ERROR_INVALID_PARAMETER;
++        *size += sizeof(struct etw_filter) + ETW_ROUND( filters[i].Size );
++    }
+     return ERROR_SUCCESS;
+ }
+ 
+ /******************************************************************************
+- *     StartTraceW   (sechost.@)
++ *     EnableTraceEx2   (sechost.@)
+  */
+-ULONG WINAPI StartTraceW( TRACEHANDLE *handle, const WCHAR *session, EVENT_TRACE_PROPERTIES *properties )
++ULONG WINAPI EnableTraceEx2( TRACEHANDLE handle, const GUID *provider, ULONG control, UCHAR level,
++                             ULONGLONG match_any, ULONGLONG match_all, ULONG timeout,
++                             ENABLE_TRACE_PARAMETERS *params )
+ {
+-    FIXME("(%p, %s, %p) stub\n", handle, debugstr_w(session), properties);
+-    if (handle) *handle = 0xcafe4242;
+-    return ERROR_SUCCESS;
++    const EVENT_FILTER_DESCRIPTOR *filters = NULL;
++    struct etw_enable_params *request;
++    ULONG i, ret, size, event, count = 0;
++    BYTE *ptr;
++
++    TRACE( "(%s, %s, %lu, %u, %s, %s, %lu, %p)\n", wine_dbgstr_longlong(handle),
++           debugstr_guid(provider), control, level, wine_dbgstr_longlong(match_any),
++           wine_dbgstr_longlong(match_all), timeout, params );
++
++    if (!provider || !handle || handle == INVALID_PROCESSTRACE_HANDLE) return ERROR_INVALID_PARAMETER;
++    if (control > EVENT_CONTROL_CODE_CAPTURE_STATE) return ERROR_INVALID_PARAMETER;
++    if (params)
++    {
++        filters = params->EnableFilterDesc;
++        switch (params->Version)
++        {
++        case ENABLE_TRACE_PARAMETERS_VERSION:
++            count = filters ? 1 : 0;
++            break;
++        case ENABLE_TRACE_PARAMETERS_VERSION_2:
++            count = params->FilterDescCount;
++            break;
++        default:
++            return ERROR_INVALID_PARAMETER;
++        }
++    }
++    if ((ret = check_filters( filters, count, &size ))) return ret;
++    if (!(request = calloc( 1, sizeof(*request) + size ))) return ERROR_NOT_ENOUGH_MEMORY;
++    request->session = handle;
++    request->any = match_any;
++    request->all = match_all;
++    request->provider = *provider;
++    request->code = control;
++    request->level = level;
++    request->wait = !!timeout;
++    if (params)
++    {
++        request->property = params->EnableProperty;
++        request->source = params->SourceId;
++    }
++    request->filter_count = count;
++    ptr = (BYTE *)(request + 1);
++    for (i = 0; i < count; i++)
++    {
++        struct etw_filter *filter = (struct etw_filter *)ptr;
++
++        filter->type = filters[i].Type;
++        filter->size = filters[i].Size;
++        memcpy( filter + 1, (const void *)(ULONG_PTR)filters[i].Ptr, filters[i].Size );
++        ptr += sizeof(*filter) + ETW_ROUND( filters[i].Size );
++    }
++    ret = trace_control( ETW_ENABLE_PROVIDER, request, sizeof(*request) + size, &event, sizeof(event) );
++    free( request );
++    if (!ret && event)
++    {
++        if (WaitForSingleObject( LongToHandle( event ), timeout ) == WAIT_TIMEOUT) ret = ERROR_TIMEOUT;
++        CloseHandle( LongToHandle( event ));
++    }
++    return ret;
+ }
+ 
+-/******************************************************************************
+- *     StopTraceW   (sechost.@)
+- */
+-ULONG WINAPI StopTraceW( TRACEHANDLE handle, const WCHAR *session, EVENT_TRACE_PROPERTIES *properties )
++/* like NtTraceControl, but with the errors that functions with a size have */
++static ULONG query( ULONG code, const void *in, ULONG in_size, void *out, ULONG out_size, ULONG *ret_size )
+ {
+-    FIXME("(%s, %s, %p) stub\n", wine_dbgstr_longlong(handle), debugstr_w(session), properties);
+-    return ERROR_SUCCESS;
++    NTSTATUS status = NtTraceControl( code, (void *)in, in_size, out, out_size, ret_size );
++
++    if (status == STATUS_BUFFER_TOO_SMALL) return ERROR_INSUFFICIENT_BUFFER;
++    return status ? RtlNtStatusToDosError( status ) : ERROR_SUCCESS;
+ }
+ 
+-/******************************************************************************
+- *     OpenTraceW   (sechost.@)
+- */
+-TRACEHANDLE WINAPI OpenTraceW( EVENT_TRACE_LOGFILEW *logfile )
++static BOOL is_provider_in_process( const GUID *guid, ULONG pid )
+ {
+-    static int once;
++    struct etw_group_params params = { .guid = *guid };
++    TRACE_PROVIDER_INSTANCE_INFO *instance;
++    TRACE_GUID_INFO *info = NULL, *tmp;
++    ULONG i, ret, size = 1024;
++    BOOL found = FALSE;
+ 
+-    if (!once++) FIXME("%p: stub\n", logfile);
+-    SetLastError(ERROR_ACCESS_DENIED);
+-    return INVALID_PROCESSTRACE_HANDLE;
++    do
++    {
++        if (!(tmp = realloc( info, size ))) break;
++        info = tmp;
++        ret = query( ETW_QUERY_PROVIDER, &params, sizeof(params), info, size, &size );
++    } while (ret == ERROR_INSUFFICIENT_BUFFER);
++    if (tmp && !ret)
++    {
++        instance = (TRACE_PROVIDER_INSTANCE_INFO *)(info + 1);
++        for (i = 0; i < info->InstanceCount && !found; i++)
++        {
++            found = instance->Pid == pid && !(instance->Flags & TRACE_PROVIDER_FLAG_PRE_ENABLE);
++            instance = (TRACE_PROVIDER_INSTANCE_INFO *)((char *)instance + instance->NextOffset);
++        }
++    }
++    free( info );
++    return found;
+ }
+ 
+-/******************************************************************************
+- *     ProcessTrace   (sechost.@)
+- */
+-ULONG WINAPI ProcessTrace( TRACEHANDLE *handles, ULONG count, FILETIME *start_time, FILETIME *end_time )
++static ULONG query_process_providers( ULONG pid, GUID *out, ULONG out_size, ULONG *ret_size )
+ {
+-    FIXME("%p %lu %p %p: stub\n", handles, count, start_time, end_time);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    ULONG i, ret, size = 1024, count = 0;
++    GUID *guids = NULL, *tmp;
++
++    do
++    {
++        if (!(tmp = realloc( guids, size )))
++        {
++            free( guids );
++            return ERROR_NOT_ENOUGH_MEMORY;
++        }
++        guids = tmp;
++        ret = query( ETW_QUERY_PROVIDERS, NULL, 0, guids, size, &size );
++    } while (ret == ERROR_INSUFFICIENT_BUFFER);
++    for (i = 0; !ret && i < size / sizeof(*guids); i++)
++    {
++        if (!is_provider_in_process( &guids[i], pid )) continue;
++        if (++count <= out_size / sizeof(*out)) out[count - 1] = guids[i];
++    }
++    free( guids );
++    if (ret) return ret;
++    *ret_size = count * sizeof(*out);
++    return *ret_size > out_size ? ERROR_INSUFFICIENT_BUFFER : ERROR_SUCCESS;
+ }
+ 
+ /******************************************************************************
+- *     CloseTrace   (sechost.@)
++ *     EnumerateTraceGuidsEx   (sechost.@)
+  */
+-ULONG WINAPI CloseTrace( TRACEHANDLE handle )
++ULONG WINAPI EnumerateTraceGuidsEx( TRACE_QUERY_INFO_CLASS class, void *in, ULONG in_size,
++                                    void *out, ULONG out_size, ULONG *ret_size )
+ {
+-    FIXME("%s: stub\n", wine_dbgstr_longlong(handle));
+-    return ERROR_INVALID_HANDLE;
++    struct etw_group_params params = {0};
++
++    TRACE( "%d %p %lu %p %lu %p\n", class, in, in_size, out, out_size, ret_size );
++
++    if (!ret_size || (out_size && !out)) return ERROR_INVALID_PARAMETER;
++    *ret_size = 0;
++    switch (class)
++    {
++    case TraceGuidQueryList:
++        return query( ETW_QUERY_PROVIDERS, NULL, 0, out, out_size, ret_size );
++    case TraceGuidQueryInfo:
++    case TraceGroupQueryInfo:
++        if (!in || in_size != sizeof(GUID)) return ERROR_INVALID_PARAMETER;
++        memcpy( &params.guid, in, sizeof(GUID) );
++        params.group = class == TraceGroupQueryInfo;
++        return query( ETW_QUERY_PROVIDER, &params, sizeof(params), out, out_size, ret_size );
++    case TraceGuidQueryProcess:
++        if (in_size && (!in || in_size != sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
++        return query_process_providers( in_size ? *(ULONG *)in : GetCurrentProcessId(), out, out_size, ret_size );
++    default:
++        FIXME( "class %d isn't supported\n", class );
++        return ERROR_NOT_SUPPORTED;
++    }
+ }
+ 
+ /******************************************************************************
+@@ -154,33 +716,60 @@ ULONG WINAPI CloseTrace( TRACEHANDLE handle )
+  */
+ ULONG WINAPI TraceSetInformation( TRACEHANDLE handle, TRACE_INFO_CLASS class, void *info, ULONG len )
+ {
+-    FIXME("%s %d %p %ld: stub\n", wine_dbgstr_longlong(handle), class, info, len);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
+-}
++    struct trace_session session;
++    ULONG ret;
+ 
+-/******************************************************************************
+- *     TraceQueryInformation   (sechost.@)
+- */
+-ULONG WINAPI TraceQueryInformation( TRACEHANDLE handle, TRACE_INFO_CLASS class, void *info, ULONG len, ULONG *ret_len )
+-{
+-    FIXME( "%s %d %p %lu %p: no events are traced\n", wine_dbgstr_longlong(handle), class, info, len, ret_len );
++    TRACE( "%s %d %p %ld\n", wine_dbgstr_longlong(handle), class, info, len );
+ 
+-    if (!info || !len) return ERROR_INVALID_PARAMETER;
++    if (class >= MaxTraceSetInfoClass || (len && !info)) return ERROR_INVALID_PARAMETER;
++    if ((ret = trace_connect( handle, NULL, ETW_ROLE_CONTROLLER, &session ))) return ret;
++    trace_disconnect( &session );
++    FIXME( "class %d isn't supported\n", class );
+     return ERROR_NOT_SUPPORTED;
+ }
+ 
+ /******************************************************************************
+- *     QueryTraceProcessingHandle   (sechost.@)
++ *     TraceQueryInformation   (sechost.@)
+  */
+-ULONG WINAPI QueryTraceProcessingHandle( TRACEHANDLE handle, ETW_PROCESS_HANDLE_INFO_TYPE class, void *in, ULONG in_size,
+-                                         void *out, ULONG out_size, ULONG *ret_size )
++ULONG WINAPI TraceQueryInformation( TRACEHANDLE handle, TRACE_QUERY_INFO_CLASS class, void *info, ULONG len, ULONG *ret_len )
+ {
+-    TRACE( "%s %d %p %lu %p %lu %p\n", wine_dbgstr_longlong(handle), class, in, in_size, out, out_size, ret_size );
++    struct trace_session session;
++    TRACE_VERSION_INFO version = {1};
++    ULONG ret, value, size = 0;
++    const void *data = NULL;
+ 
+-    if (!ret_size || class < EtwQueryPartitionInformation || class >= EtwQueryProcessHandleInfoMax)
+-        return ERROR_INVALID_PARAMETER;
+-    *ret_size = 0;
+-    return ERROR_INVALID_HANDLE; /* OpenTrace() never gives one */
++    TRACE( "%s %d %p %ld %p\n", wine_dbgstr_longlong(handle), class, info, len, ret_len );
++
++    if (class >= MaxTraceSetInfoClass || (len && !info)) return ERROR_INVALID_PARAMETER;
++    switch (class)
++    {
++    case TraceVersionInfo:
++        data = &version;
++        size = sizeof(version);
++        break;
++    case TraceMaxLoggersQuery:
++        value = ETW_MAX_SESSIONS;
++        data = &value;
++        size = sizeof(value);
++        break;
++    default:
++        if ((ret = trace_connect( handle, NULL, ETW_ROLE_CONTROLLER, &session ))) return ret;
++        value = session.conn.info.enable_flags;
++        trace_disconnect( &session );
++        if (class == TraceSystemTraceEnableFlagsInfo)
++        {
++            data = &value;
++            size = sizeof(value);
++            break;
++        }
++        if (class == TraceStackTracingInfo) break;  /* there's never one */
++        FIXME( "class %d isn't supported\n", class );
++        return ERROR_NOT_SUPPORTED;
++    }
++    if (ret_len) *ret_len = size;
++    if (len < size) return ERROR_BAD_LENGTH;
++    memcpy( info, data, size );
++    return ERROR_SUCCESS;
+ }
+ 
+ /******************************************************************************
+diff --git a/dlls/sechost/trace_consumer.c b/dlls/sechost/trace_consumer.c
+new file mode 100644
+index 00000000..76050a6d
+--- /dev/null
++++ b/dlls/sechost/trace_consumer.c
+@@ -0,0 +1,926 @@
++/*
++ * Event tracing: consumers of events
++ *
++ * Copyright 2026 The LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "trace_private.h"
++#include "wine/debug.h"
++#include "wine/exception.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(eventlog);
++
++#define MAX_TRACES  1024   /* that a process has open */
++
++/* where a buffer of a log file is */
++struct block_info
++{
++    ULONG64 pos;
++    ULONG   size;
++    ULONG64 number;
++    LONG64  first_time;
++};
++
++/* a buffer that isn't completely processed yet */
++struct buffer
++{
++    struct list         entry;
++    struct trace       *trace;
++    const BYTE         *data;
++    ULONG               size;
++    ULONG               pos;     /* of the next event */
++    LONG64              time;    /* of the next event, always as system time */
++    BOOL                old;     /* all its events are due */
++};
++
++/* what OpenTrace has opened */
++struct trace
++{
++    ULONG64               handle;
++    BOOL                  processing;
++    BOOL                  closed;
++    BOOL                  ansi;
++    EVENT_TRACE_LOGFILEW  logfile;      /* for the buffer callback */
++    WCHAR                *logger_name;
++    WCHAR                *file_name;
++    char                 *logger_nameA;
++    char                 *file_nameA;
++    ULONG                 clock;
++    ULONG                 session_id;
++    LONG64                start_time;
++    LONG64                start_counter;
++    HANDLE                close_event;
++
++    /* a log file */
++    HANDLE                file;
++    struct trace_file_header header;
++    struct block_info    *blocks;
++    ULONG                 block_count;
++    ULONG                 next_block;
++
++    /* a session */
++    struct trace_session  session;
++    ULONG                *buffers;
++    LONG64               *states;
++
++    EVENT_HEADER_EXTENDED_DATA_ITEM *items;
++    ULONG                 item_count;
++};
++
++static struct trace *traces[MAX_TRACES];
++static ULONG trace_generation;
++
++struct class_callback
++{
++    struct list     entry;
++    GUID            guid;
++    PEVENT_CALLBACK callback;
++};
++
++static struct list class_callbacks = LIST_INIT( class_callbacks );
++
++static CRITICAL_SECTION traces_section;
++static CRITICAL_SECTION_DEBUG traces_section_debug =
++{
++    0, 0, &traces_section,
++    { &traces_section_debug.ProcessLocksList, &traces_section_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": traces_section") }
++};
++static CRITICAL_SECTION traces_section = { &traces_section_debug, -1, 0, 0, 0, 0 };
++
++static struct trace *get_trace( TRACEHANDLE handle )
++{
++    ULONG index = (handle & 0xffff) - 1;
++
++    if (index >= MAX_TRACES || !traces[index] || traces[index]->handle != handle) return NULL;
++    return traces[index];
++}
++
++static void free_trace( struct trace *trace )
++{
++    if (trace->file) CloseHandle( trace->file );
++    if (trace->close_event) CloseHandle( trace->close_event );
++    trace_disconnect( &trace->session );
++    free( trace->logger_name );
++    free( trace->file_name );
++    free( trace->logger_nameA );
++    free( trace->file_nameA );
++    free( trace->blocks );
++    free( trace->buffers );
++    free( trace->states );
++    free( trace->items );
++    free( trace );
++}
++
++static LONG64 to_system_time( const struct trace *trace, LONG64 time )
++{
++    LONG64 diff;
++
++    if (trace->clock == 2) return time;
++    diff = time - trace->start_counter;
++    if (trace->header.frequency != 10000000 && trace->header.frequency > 0)
++        diff = (LONG64)((double)diff * 10000000 / trace->header.frequency);
++    return trace->start_time + diff;
++}
++
++static BOOL read_file( HANDLE file, ULONG64 pos, void *data, ULONG size )
++{
++    OVERLAPPED ov = {0};
++    DWORD count;
++
++    ov.Offset = pos;
++    ov.OffsetHigh = pos >> 32;
++    return ReadFile( file, data, size, &count, &ov ) && count == size;
++}
++
++static int __cdecl compare_blocks( const void *a, const void *b )
++{
++    const struct block_info *block1 = a, *block2 = b;
++
++    if (block1->first_time != block2->first_time) return block1->first_time < block2->first_time ? -1 : 1;
++    if (block1->number != block2->number) return block1->number < block2->number ? -1 : 1;
++    return 0;
++}
++
++/* Looks where the blocks of a file are. A session that is still running may add more, and there's no end if nobody
++ * could complete the file. */
++static ULONG find_blocks( struct trace *trace )
++{
++    const struct trace_file_header *header = &trace->header;
++    ULONG64 pos = header->header_size, number;
++    ULONG capacity = 0;
++    LARGE_INTEGER size;
++    struct trace_block block;
++    void *tmp;
++
++    if (!GetFileSizeEx( trace->file, &size )) return GetLastError();
++    for (number = 0; !header->slot_count || number < header->slot_count; number++)
++    {
++        if (header->slot_count) pos = header->header_size + number * header->slot_size;
++        if (pos + sizeof(block) > size.QuadPart || !read_file( trace->file, pos, &block, sizeof(block) )) break;
++        if (block.magic != TRACE_BLOCK_MAGIC || block.size < sizeof(block) || block.size - sizeof(block) > header->buffer_size ||
++            pos + block.size > size.QuadPart) break;
++        if (trace->block_count == capacity)
++        {
++            capacity = max( 64, capacity * 2 );
++            if (!(tmp = realloc( trace->blocks, capacity * sizeof(*trace->blocks) ))) return ERROR_NOT_ENOUGH_MEMORY;
++            trace->blocks = tmp;
++        }
++        trace->blocks[trace->block_count].pos = pos;
++        trace->blocks[trace->block_count].size = block.size;
++        trace->blocks[trace->block_count].number = block.number;
++        trace->blocks[trace->block_count++].first_time = block.first_time;
++        pos += block.size;
++    }
++    if (trace->block_count) qsort( trace->blocks, trace->block_count, sizeof(*trace->blocks), compare_blocks );
++    return ERROR_SUCCESS;
++}
++
++static ULONG open_file( struct trace *trace, const WCHAR *name )
++{
++    struct trace_file_header *header = &trace->header;
++    ULONG ret, size;
++    WCHAR *names;
++
++    trace->file = CreateFileW( name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                               OPEN_EXISTING, 0, 0 );
++    if (trace->file == INVALID_HANDLE_VALUE)
++    {
++        trace->file = 0;
++        return GetLastError();
++    }
++    if (!read_file( trace->file, 0, header, sizeof(*header) ) || header->magic != TRACE_FILE_MAGIC)
++    {
++        FIXME( "%s doesn't have our format\n", debugstr_w(name) );
++        return ERROR_FILE_CORRUPT;
++    }
++    if (header->name_len > ETW_MAX_NAME + 1 || !header->name_len || header->file_len > ETW_MAX_NAME + 20 || !header->file_len ||
++        !header->buffer_size || header->buffer_size > 16384 * 1024 ||
++        (header->slot_count && header->slot_size < sizeof(struct trace_block))) return ERROR_FILE_CORRUPT;
++    size = (header->name_len + header->file_len) * sizeof(WCHAR);
++    if (!(names = malloc( size ))) return ERROR_NOT_ENOUGH_MEMORY;
++    if (!read_file( trace->file, sizeof(*header), names, size ) || names[header->name_len - 1] ||
++        names[header->name_len + header->file_len - 1])
++    {
++        free( names );
++        return ERROR_FILE_CORRUPT;
++    }
++    trace->logger_name = wcsdup( names );
++    trace->file_name = wcsdup( names + header->name_len );
++    free( names );
++    if (!trace->logger_name || !trace->file_name) return ERROR_NOT_ENOUGH_MEMORY;
++    if ((ret = find_blocks( trace ))) return ret;
++    if (!header->end_time)
++    {
++        ULONG i;
++
++        /* nobody has completed the header */
++        header->buffers_written = trace->block_count;
++        for (i = 0; i < trace->block_count; i++) header->end_time = max( header->end_time, trace->blocks[i].first_time );
++        trace->clock = header->clock;
++        trace->start_time = header->start_time;
++        trace->start_counter = header->start_counter;
++        if (trace->block_count) header->end_time = to_system_time( trace, header->end_time );
++    }
++    trace->session_id = header->session;
++    return ERROR_SUCCESS;
++}
++
++static ULONG open_session( struct trace *trace, const WCHAR *name )
++{
++    ULONG ret, count;
++
++    if ((ret = trace_connect( 0, name, ETW_ROLE_CONSUMER, &trace->session ))) return ret;
++    trace_init_header( &trace->session.conn.info, &trace->header );
++    trace->header.buffers_written = trace->session.conn.info.buffers_written;
++    trace->header.events_lost = trace->session.conn.info.events_lost;
++    count = trace->session.view.buffer_count;
++    trace->buffers = malloc( count * sizeof(*trace->buffers) );
++    trace->states = malloc( count * sizeof(*trace->states) );
++    trace->logger_name = wcsdup( trace->session.name );
++    if (trace->session.file) trace->file_name = wcsdup( trace->session.file );
++    if (!trace->buffers || !trace->states || !trace->logger_name) return ERROR_NOT_ENOUGH_MEMORY;
++    trace->session_id = ETW_HANDLE_ID( trace->session.conn.info.handle );
++    return ERROR_SUCCESS;
++}
++
++static char *strdupWA( const WCHAR *str )
++{
++    char *ret = NULL;
++    int len;
++
++    if (!str) return NULL;
++    len = WideCharToMultiByte( CP_ACP, 0, str, -1, NULL, 0, NULL, NULL );
++    if ((ret = malloc( len ))) WideCharToMultiByte( CP_ACP, 0, str, -1, ret, len, NULL, NULL );
++    return ret;
++}
++
++static void fill_logfile_header( const struct trace *trace, TRACE_LOGFILE_HEADER *header )
++{
++    const struct trace_file_header *info = &trace->header;
++
++    header->BufferSize         = info->buffer_size;
++    header->Version            = info->version;
++    header->ProviderVersion    = info->build;
++    header->NumberOfProcessors = info->processors;
++    header->EndTime.QuadPart   = info->end_time;
++    header->TimerResolution    = info->timer_resolution;
++    header->MaximumFileSize    = info->max_file_size;
++    header->LogFileMode        = info->mode;
++    header->BuffersWritten     = info->buffers_written;
++    header->StartBuffers       = 1;
++    header->PointerSize        = info->pointer_size;
++    header->EventsLost         = info->events_lost;
++    header->CpuSpeedInMHz      = info->cpu_speed;
++    header->LoggerName         = trace->ansi ? (WCHAR *)trace->logger_nameA : trace->logger_name;
++    header->LogFileName        = trace->ansi ? (WCHAR *)trace->file_nameA : trace->file_name;
++    header->TimeZone           = info->time_zone;
++    header->BootTime.QuadPart  = info->boot_time;
++    header->PerfFreq.QuadPart  = info->frequency;
++    header->StartTime.QuadPart = info->start_time;
++    header->ReservedFlags      = info->clock;
++    header->BuffersLost        = info->buffers_lost;
++}
++
++/******************************************************************************
++ *     __wine_open_trace   (sechost.@)
++ *
++ * The structure for the A function only differs in the names, which are always W here. The buffer callback gets what
++ * the program expects.
++ */
++TRACEHANDLE CDECL __wine_open_trace( EVENT_TRACE_LOGFILEW *logfile, const WCHAR *file, const WCHAR *session, BOOL ansi )
++{
++    struct trace *trace;
++    ULONG i, ret;
++
++    if (!logfile || (file && session) || (session && !(logfile->ProcessTraceMode & PROCESS_TRACE_MODE_REAL_TIME)))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return INVALID_PROCESSTRACE_HANDLE;
++    }
++    if (!(file && *file) && !(session && *session))
++    {
++        SetLastError( ERROR_BAD_PATHNAME );
++        return INVALID_PROCESSTRACE_HANDLE;
++    }
++    if (!(trace = calloc( 1, sizeof(*trace) ))) ret = ERROR_NOT_ENOUGH_MEMORY;
++    else
++    {
++        trace->ansi = ansi;
++        if (!(trace->close_event = CreateEventW( NULL, TRUE, FALSE, NULL ))) ret = GetLastError();
++        else ret = session ? open_session( trace, session ) : open_file( trace, file );
++    }
++    if (!ret && ansi)
++    {
++        trace->logger_nameA = strdupWA( trace->logger_name );
++        trace->file_nameA = strdupWA( trace->file_name );
++    }
++    if (!ret)
++    {
++        trace->clock = trace->header.clock;
++        trace->start_time = trace->header.start_time;
++        trace->start_counter = trace->header.start_counter;
++
++        logfile->CurrentTime = trace_get_time( 2 );
++        logfile->BuffersRead = 0;
++        logfile->BufferSize = trace->header.buffer_size;
++        logfile->Filled = 0;
++        logfile->EventsLost = 0;
++        logfile->IsKernelTrace = IsEqualGUID( &trace->header.guid, &SystemTraceControlGuid );
++        fill_logfile_header( trace, &logfile->LogfileHeader );
++        trace->logfile = *logfile;
++        trace->logfile.LoggerName = session ? logfile->LogfileHeader.LoggerName : NULL;
++        trace->logfile.LogFileName = session ? NULL : logfile->LogfileHeader.LogFileName;
++
++        EnterCriticalSection( &traces_section );
++        for (i = 0; i < MAX_TRACES && traces[i]; i++) /* nothing */;
++        if (i < MAX_TRACES)
++        {
++            trace->handle = i + 1 + ((ULONG64)(++trace_generation & 0x7fff) << 16);
++            traces[i] = trace;
++        }
++        else ret = ERROR_NO_SYSTEM_RESOURCES;
++        LeaveCriticalSection( &traces_section );
++    }
++    if (!ret) return trace->handle;
++    if (trace) free_trace( trace );
++    SetLastError( ret );
++    return INVALID_PROCESSTRACE_HANDLE;
++}
++
++/******************************************************************************
++ *     OpenTraceW   (sechost.@)
++ */
++TRACEHANDLE WINAPI OpenTraceW( EVENT_TRACE_LOGFILEW *logfile )
++{
++    if (logfile) TRACE( "%s %s %#lx\n", debugstr_w(logfile->LogFileName), debugstr_w(logfile->LoggerName),
++                        logfile->ProcessTraceMode );
++
++    return __wine_open_trace( logfile, logfile ? logfile->LogFileName : NULL, logfile ? logfile->LoggerName : NULL, FALSE );
++}
++
++/******************************************************************************
++ *     CloseTrace   (sechost.@)
++ */
++ULONG WINAPI CloseTrace( TRACEHANDLE handle )
++{
++    struct trace *trace;
++    ULONG ret = ERROR_SUCCESS;
++
++    TRACE( "%s\n", wine_dbgstr_longlong(handle) );
++
++    EnterCriticalSection( &traces_section );
++    if (!(trace = get_trace( handle ))) ret = ERROR_INVALID_HANDLE;
++    else
++    {
++        traces[(handle & 0xffff) - 1] = NULL;
++        if (trace->processing)
++        {
++            trace->closed = TRUE;
++            SetEvent( trace->close_event );
++            trace = NULL;
++            ret = ERROR_CTX_CLOSE_PENDING;
++        }
++    }
++    LeaveCriticalSection( &traces_section );
++    if (!ret) free_trace( trace );
++    return ret;
++}
++
++
++/* delivering events */
++
++struct processing
++{
++    struct trace **traces;
++    ULONG          count;
++    struct list    buffers;
++    LONG64         start_time;
++    LONG64         end_time;
++};
++
++static void call_event_callback( PEVENT_CALLBACK callback, EVENT_TRACE *event )
++{
++    if (callback) callback( event );
++}
++
++static PEVENT_CALLBACK get_class_callback( const GUID *guid )
++{
++    struct class_callback *callback;
++    PEVENT_CALLBACK ret = NULL;
++
++    if (list_empty( &class_callbacks )) return NULL;
++    EnterCriticalSection( &traces_section );
++    LIST_FOR_EACH_ENTRY( callback, &class_callbacks, struct class_callback, entry )
++    {
++        if (!IsEqualGUID( &callback->guid, guid )) continue;
++        ret = callback->callback;
++        break;
++    }
++    LeaveCriticalSection( &traces_section );
++    return ret;
++}
++
++/* the old form of an event */
++static void get_event_trace( const EVENT_RECORD *record, EVENT_TRACE *event )
++{
++    const EVENT_HEADER *header = &record->EventHeader;
++    ULONG i;
++
++    memset( event, 0, sizeof(*event) );
++    event->Header.Size          = min( sizeof(event->Header) + record->UserDataLength, 0xffff );
++    event->Header.HeaderType    = header->HeaderType;
++    event->Header.Class.Type    = header->EventDescriptor.Opcode;
++    event->Header.Class.Level   = header->EventDescriptor.Level;
++    event->Header.Class.Version = header->EventDescriptor.Version;
++    if (header->Flags & EVENT_HEADER_FLAG_TRACE_MESSAGE) event->Header.Version = header->EventDescriptor.Id;
++    event->Header.ThreadId      = header->ThreadId;
++    event->Header.ProcessId     = header->ProcessId;
++    event->Header.TimeStamp     = header->TimeStamp;
++    event->Header.Guid          = header->ProviderId;
++    event->Header.ProcessorTime = header->ProcessorTime;
++    event->MofData              = record->UserData;
++    event->MofLength            = record->UserDataLength;
++    event->BufferContext        = record->BufferContext;
++    for (i = 0; i < record->ExtendedDataCount; i++)
++    {
++        const EVENT_EXTENDED_ITEM_INSTANCE *instance = (void *)(ULONG_PTR)record->ExtendedData[i].DataPtr;
++
++        if (record->ExtendedData[i].ExtType != EVENT_HEADER_EXT_TYPE_INSTANCE_INFO) continue;
++        event->InstanceId = instance->InstanceId;
++        event->ParentInstanceId = instance->ParentInstanceId;
++        event->ParentGuid = instance->ParentGuid;
++    }
++}
++
++static ULONG deliver_record( struct trace *trace, EVENT_RECORD *record )
++{
++    EVENT_TRACE_LOGFILEW *logfile = &trace->logfile;
++    ULONG ret = ERROR_SUCCESS;
++    EVENT_TRACE event;
++
++    get_event_trace( record, &logfile->CurrentEvent );
++    __TRY
++    {
++        if (!(logfile->ProcessTraceMode & PROCESS_TRACE_MODE_EVENT_RECORD))
++        {
++            event = logfile->CurrentEvent;
++            call_event_callback( logfile->EventCallback, &event );
++            if (record->EventHeader.Flags & EVENT_HEADER_FLAG_CLASSIC_HEADER)
++                call_event_callback( get_class_callback( &event.Header.Guid ), &event );
++        }
++        else if (logfile->EventRecordCallback) logfile->EventRecordCallback( record );
++    }
++    __EXCEPT_ALL
++    {
++        WARN( "exception %#lx in the callback\n", GetExceptionCode() );
++        ret = ERROR_NOACCESS;
++    }
++    __ENDTRY
++    return ret;
++}
++
++/* The next event of the buffer, NULL at the end. What a program has written can be anything. */
++static const struct etw_event *get_event( const struct buffer *buffer )
++{
++    const struct etw_event *event = (const struct etw_event *)(buffer->data + buffer->pos);
++    ULONG left = buffer->size - buffer->pos, size, i;
++    const struct etw_item *item;
++
++    if (left < sizeof(*event) || event->size < sizeof(*event) || event->size > left || (event->size & 7)) return NULL;
++    left = event->size - sizeof(*event);
++    item = (const struct etw_item *)(event + 1);
++    for (i = 0; i < event->items; i++)
++    {
++        if (left < sizeof(*item) || left - sizeof(*item) < ETW_ROUND( item->size )) return NULL;
++        size = sizeof(*item) + ETW_ROUND( item->size );
++        item = (const struct etw_item *)((const BYTE *)item + size);
++        left -= size;
++    }
++    return left < event->data_size ? NULL : event;
++}
++
++static BOOL get_buffer_time( struct buffer *buffer )
++{
++    const struct etw_event *event = get_event( buffer );
++
++    if (!event) return FALSE;
++    buffer->time = to_system_time( buffer->trace, event->header.TimeStamp.QuadPart );
++    return TRUE;
++}
++
++static ULONG deliver_event( struct trace *trace, const struct etw_event *event, LONG64 time )
++{
++    const struct etw_item *item = (const struct etw_item *)(event + 1);
++    EVENT_RECORD record;
++    ULONG i;
++
++    if (event->items > trace->item_count)
++    {
++        free( trace->items );
++        trace->item_count = 0;
++        if (!(trace->items = malloc( event->items * sizeof(*trace->items) ))) return ERROR_NOT_ENOUGH_MEMORY;
++        trace->item_count = event->items;
++    }
++    record.EventHeader = event->header;
++    if (!(trace->logfile.ProcessTraceMode & PROCESS_TRACE_MODE_RAW_TIMESTAMP)) record.EventHeader.TimeStamp.QuadPart = time;
++    if (trace->header.processors > 256)
++    {
++        record.EventHeader.Flags |= EVENT_HEADER_FLAG_PROCESSOR_INDEX;
++        record.BufferContext.ProcessorIndex = event->processor;
++    }
++    else
++    {
++        record.BufferContext.ProcessorNumber = event->processor;
++        record.BufferContext.Alignment = 8;
++    }
++    record.BufferContext.LoggerId = trace->session_id;
++    for (i = 0; i < event->items; i++)
++    {
++        memset( &trace->items[i], 0, sizeof(trace->items[i]) );
++        trace->items[i].ExtType  = item->type;
++        trace->items[i].Linkage  = i + 1 < event->items;
++        trace->items[i].DataSize = item->size;
++        trace->items[i].DataPtr  = (ULONG_PTR)(item + 1);
++        item = (const struct etw_item *)((const BYTE *)(item + 1) + ETW_ROUND( item->size ));
++    }
++    record.ExtendedDataCount = event->items;
++    record.ExtendedData      = event->items ? trace->items : NULL;
++    record.UserDataLength    = event->data_size;
++    record.UserData          = event->data_size ? (void *)item : NULL;
++    record.UserContext       = trace->logfile.Context;
++    return deliver_record( trace, &record );
++}
++
++/* the first event of each log file describes the file */
++static ULONG deliver_header( struct trace *trace, const struct processing *processing )
++{
++    ULONG name_size = (wcslen( trace->logger_name ) + 1) * sizeof(WCHAR), size;
++    ULONG file_size = (wcslen( trace->file_name ) + 1) * sizeof(WCHAR), ret;
++    TRACE_LOGFILE_HEADER header;
++    EVENT_RECORD record = {0};
++    BYTE *data;
++
++    if (trace->start_time < processing->start_time || trace->start_time > processing->end_time) return ERROR_SUCCESS;
++    size = trace->header.pointer_size == 8 ? sizeof(TRACE_LOGFILE_HEADER64) : sizeof(TRACE_LOGFILE_HEADER32);
++    if (!(data = malloc( size + name_size + file_size ))) return ERROR_NOT_ENOUGH_MEMORY;
++    fill_logfile_header( trace, &header );
++    memcpy( data, &header, offsetof( TRACE_LOGFILE_HEADER, LoggerName ));
++    if (trace->header.pointer_size == 8)
++    {
++        TRACE_LOGFILE_HEADER64 *header64 = (TRACE_LOGFILE_HEADER64 *)data;
++        header64->LoggerName = header64->LogFileName = 0;
++        memcpy( &header64->TimeZone, &header.TimeZone, sizeof(header) - offsetof( TRACE_LOGFILE_HEADER, TimeZone ));
++    }
++    else
++    {
++        TRACE_LOGFILE_HEADER32 *header32 = (TRACE_LOGFILE_HEADER32 *)data;
++        header32->LoggerName = header32->LogFileName = 0;
++        memcpy( &header32->TimeZone, &header.TimeZone, sizeof(header) - offsetof( TRACE_LOGFILE_HEADER, TimeZone ));
++    }
++    memcpy( data + size, trace->logger_name, name_size );
++    memcpy( data + size + name_size, trace->file_name, file_size );
++
++    record.EventHeader.Size = min( sizeof(record.EventHeader) + size + name_size + file_size, 0xffff );
++    record.EventHeader.Flags = EVENT_HEADER_FLAG_CLASSIC_HEADER |
++                               (trace->header.pointer_size == 8 ? EVENT_HEADER_FLAG_64_BIT_HEADER : EVENT_HEADER_FLAG_32_BIT_HEADER);
++    record.EventHeader.TimeStamp.QuadPart = (trace->logfile.ProcessTraceMode & PROCESS_TRACE_MODE_RAW_TIMESTAMP) ?
++                                            trace->start_counter : trace->start_time;
++    record.EventHeader.ProviderId = EventTraceGuid;
++    record.EventHeader.EventDescriptor.Version = 2;
++    record.BufferContext.LoggerId = trace->session_id;
++    record.BufferContext.Alignment = 8;
++    record.UserData = data;
++    record.UserDataLength = size + name_size + file_size;
++    record.UserContext = trace->logfile.Context;
++    ret = deliver_record( trace, &record );
++    free( data );
++    return ret;
++}
++
++static ULONG finish_buffer( struct buffer *buffer )
++{
++    EVENT_TRACE_LOGFILEW *logfile = &buffer->trace->logfile;
++    ULONG ret = ERROR_SUCCESS;
++
++    logfile->BuffersRead++;
++    logfile->Filled = buffer->size;
++    logfile->CurrentTime = trace_get_time( 2 );
++    if (buffer->trace->session.view.data)
++        logfile->EventsLost = logfile->LogfileHeader.EventsLost = ReadNoFence( &buffer->trace->session.view.data->events_lost );
++    list_remove( &buffer->entry );
++    if (logfile->BufferCallback)
++    {
++        __TRY
++        {
++            if (!logfile->BufferCallback( logfile )) ret = ERROR_CANCELLED;
++        }
++        __EXCEPT_ALL
++        {
++            WARN( "exception %#lx in the callback\n", GetExceptionCode() );
++            ret = ERROR_NOACCESS;
++        }
++        __ENDTRY
++    }
++    free( buffer );
++    return ret;
++}
++
++/* the size is the one of the events that follow the header */
++static ULONG add_buffer( struct processing *processing, struct trace *trace, struct buffer *buffer, ULONG header_size, ULONG size )
++{
++    buffer->trace = trace;
++    buffer->data  = (const BYTE *)(buffer + 1) + header_size;
++    buffer->size  = size;
++    buffer->pos   = 0;
++    buffer->old   = FALSE;
++    list_add_tail( &processing->buffers, &buffer->entry );
++    return get_buffer_time( buffer ) ? ERROR_SUCCESS : finish_buffer( buffer );
++}
++
++static struct buffer *get_first_buffer( const struct processing *processing )
++{
++    struct buffer *buffer, *ret = NULL;
++
++    LIST_FOR_EACH_ENTRY( buffer, &processing->buffers, struct buffer, entry )
++        if (!ret || buffer->time < ret->time) ret = buffer;
++    return ret;
++}
++
++static ULONG deliver_first_event( const struct processing *processing, struct buffer *buffer )
++{
++    const struct etw_event *event = get_event( buffer );
++    ULONG ret = ERROR_SUCCESS;
++
++    if (buffer->time >= processing->start_time && buffer->time <= processing->end_time)
++        ret = deliver_event( buffer->trace, event, buffer->time );
++    buffer->pos += event->size;
++    if (!ret && !get_buffer_time( buffer )) ret = finish_buffer( buffer );
++    return ret;
++}
++
++static ULONG load_block( struct processing *processing, struct trace *trace )
++{
++    const struct block_info *info = &trace->blocks[trace->next_block++];
++    struct trace_block *block;
++    struct buffer *buffer;
++
++    if (!(buffer = malloc( sizeof(*buffer) + info->size ))) return ERROR_NOT_ENOUGH_MEMORY;
++    block = (struct trace_block *)(buffer + 1);
++    /* a circular file may have got another block there */
++    if (!read_file( trace->file, info->pos, block, info->size ) || block->magic != TRACE_BLOCK_MAGIC || block->size != info->size)
++    {
++        free( buffer );
++        return ERROR_SUCCESS;
++    }
++    return add_buffer( processing, trace, buffer, sizeof(*block), info->size - sizeof(*block) );
++}
++
++static ULONG process_files( struct processing *processing )
++{
++    struct buffer *buffer;
++    ULONG i, ret;
++
++    for (i = 0; i < processing->count; i++)
++    {
++        processing->traces[i]->next_block = 0;
++        if ((ret = deliver_header( processing->traces[i], processing ))) return ret;
++    }
++    for (;;)
++    {
++        BOOL more = FALSE;
++
++        /* all buffers that begin before the next event */
++        buffer = get_first_buffer( processing );
++        for (i = 0; i < processing->count; i++)
++        {
++            struct trace *trace = processing->traces[i];
++
++            if (trace->closed) continue;
++            while (trace->next_block < trace->block_count)
++            {
++                if (buffer && to_system_time( trace, trace->blocks[trace->next_block].first_time ) > buffer->time) break;
++                if ((ret = load_block( processing, trace ))) return ret;
++                buffer = get_first_buffer( processing );
++                more = TRUE;
++            }
++        }
++        if (!buffer)
++        {
++            if (more) continue;
++            return ERROR_SUCCESS;
++        }
++        if ((ret = deliver_first_event( processing, buffer ))) return ret;
++    }
++}
++
++/* takes everything that is in the buffers of a session */
++static ULONG collect_buffers( struct processing *processing, struct trace *trace )
++{
++    struct trace_session *session = &trace->session;
++    struct etw_session_data *data = session->view.data;
++    struct buffer *buffer;
++    ULONG i, count, size, ret;
++
++    trace_close_buffers( session );
++    count = trace_get_buffers( session, session->conn.consumer, trace->buffers, trace->states );
++    for (i = 0; i < count; i++)
++    {
++        size = min( trace->states[i] & ETW_BUFFER_USED, session->view.buffer_size );
++        if (!(buffer = malloc( sizeof(*buffer) + sizeof(struct trace_block) + size )))
++        {
++            InterlockedIncrement( &data->real_time_lost );
++            etw_finish_buffer( data, &data->buffers[trace->buffers[i]], trace->states[i], session->conn.consumer );
++            continue;
++        }
++        size = trace_copy_buffer( session, trace->buffers[i], trace->states[i], (struct trace_block *)(buffer + 1) );
++        etw_finish_buffer( data, &data->buffers[trace->buffers[i]], trace->states[i], session->conn.consumer );
++        if ((ret = add_buffer( processing, trace, buffer, sizeof(struct trace_block), size ))) return ret;
++    }
++    trace_recover_buffers( session );
++    return ERROR_SUCCESS;
++}
++
++/* Everybody who writes events takes the time first and then the space for them. So after all buffers have been closed,
++ * later events can only have a later time than the one from before that, and all others can be delivered in order. */
++static ULONG process_session( struct processing *processing, struct trace *trace )
++{
++    struct etw_session_data *data = trace->session.view.data;
++    HANDLE handles[2] = { LongToHandle( trace->session.conn.event ), trace->close_event };
++    struct buffer *buffer;
++    ULONG timer, ret;
++    BOOL last;
++    LONG64 now;
++
++    if (ReadAcquire( &data->stopped )) return ERROR_WMI_INSTANCE_NOT_FOUND;
++    for (;;)
++    {
++        if (!(timer = ReadNoFence( &data->flush_timer ))) timer = 1000;
++        last = ReadAcquire( &data->stopped );
++        if (!last && WaitForMultipleObjects( 2, handles, FALSE, timer ) == WAIT_OBJECT_0 + 1) last = TRUE;
++        if (ReadAcquire( &data->stopped )) last = TRUE;
++
++        LIST_FOR_EACH_ENTRY( buffer, &processing->buffers, struct buffer, entry ) buffer->old = TRUE;
++        now = to_system_time( trace, trace_get_time( trace->clock ));
++        if ((ret = collect_buffers( processing, trace ))) return ret;
++        while ((buffer = get_first_buffer( processing )))
++        {
++            if (buffer->time > now && !buffer->old && !last) break;
++            if ((ret = deliver_first_event( processing, buffer ))) return ret;
++        }
++        if (last) return ERROR_SUCCESS;
++    }
++}
++
++/******************************************************************************
++ *     ProcessTrace   (sechost.@)
++ */
++ULONG WINAPI ProcessTrace( TRACEHANDLE *handles, ULONG count, FILETIME *start_time, FILETIME *end_time )
++{
++    struct processing processing = { .count = count, .buffers = LIST_INIT( processing.buffers ), .end_time = MAXLONGLONG };
++    struct trace *list[MAXIMUM_WAIT_OBJECTS];
++    struct buffer *buffer, *next;
++    ULONG i, ret = ERROR_SUCCESS, real_time = 0;
++
++    TRACE( "%p %lu %p %p\n", handles, count, start_time, end_time );
++
++    if (!handles) return ERROR_INVALID_PARAMETER;
++    if (!count || count > ARRAY_SIZE( list )) return ERROR_BAD_LENGTH;
++    if (start_time) processing.start_time = ((LONG64)start_time->dwHighDateTime << 32) | start_time->dwLowDateTime;
++    if (end_time) processing.end_time = ((LONG64)end_time->dwHighDateTime << 32) | end_time->dwLowDateTime;
++    if (processing.end_time < processing.start_time) return ERROR_INVALID_TIME;
++    processing.traces = list;
++
++    EnterCriticalSection( &traces_section );
++    for (i = 0; i < count && !ret; i++)
++    {
++        if (!(list[i] = get_trace( handles[i] ))) ret = ERROR_INVALID_HANDLE;
++        else if (list[i]->processing) ret = ERROR_BUSY;
++        else if (list[i]->session.view.data) real_time++;
++    }
++    if (!ret && real_time && count > 1) ret = ERROR_INVALID_PARAMETER;
++    if (!ret) for (i = 0; i < count; i++) list[i]->processing = TRUE;
++    LeaveCriticalSection( &traces_section );
++    if (ret) return ret;
++
++    ret = real_time ? process_session( &processing, list[0] ) : process_files( &processing );
++
++    LIST_FOR_EACH_ENTRY_SAFE( buffer, next, &processing.buffers, struct buffer, entry )
++    {
++        list_remove( &buffer->entry );
++        free( buffer );
++    }
++    for (i = 0; i < count; i++)
++    {
++        BOOL closed;
++
++        EnterCriticalSection( &traces_section );
++        list[i]->processing = FALSE;
++        closed = list[i]->closed;
++        LeaveCriticalSection( &traces_section );
++        if (closed) free_trace( list[i] );
++    }
++    TRACE( "returning %lu\n", ret );
++    return ret;
++}
++
++/******************************************************************************
++ *     QueryTraceProcessingHandle   (sechost.@)
++ */
++ULONG WINAPI QueryTraceProcessingHandle( TRACEHANDLE handle, ETW_PROCESS_HANDLE_INFO_TYPE type, void *in, ULONG in_size,
++                                         void *out, ULONG out_size, ULONG *ret_size )
++{
++    struct trace *trace;
++    ULONG ret = ERROR_SUCCESS;
++
++    TRACE( "%s %d %p %lu %p %lu %p\n", wine_dbgstr_longlong(handle), type, in, in_size, out, out_size, ret_size );
++
++    if (!ret_size) return ERROR_INVALID_PARAMETER;
++    *ret_size = 0;
++    EnterCriticalSection( &traces_section );
++    if (!(trace = get_trace( handle ))) ret = ERROR_INVALID_HANDLE;
++    else if (type == EtwQueryPartitionInformation)
++    {
++        /* all zero without virtual machines */
++        *ret_size = sizeof(ETW_TRACE_PARTITION_INFORMATION);
++        if (out_size < *ret_size) ret = ERROR_INSUFFICIENT_BUFFER;
++        else if (!out) ret = ERROR_INVALID_PARAMETER;
++        else memset( out, 0, *ret_size );
++    }
++    else if (type != EtwQueryLogFileHeader)
++    {
++        FIXME( "type %d isn't supported\n", type );
++        ret = ERROR_NOT_SUPPORTED;
++    }
++    else
++    {
++        *ret_size = sizeof(TRACE_LOGFILE_HEADER);
++        if (out_size < *ret_size) ret = ERROR_INSUFFICIENT_BUFFER;
++        else if (!out) ret = ERROR_INVALID_PARAMETER;
++        else fill_logfile_header( trace, out );
++    }
++    LeaveCriticalSection( &traces_section );
++    return ret;
++}
++
++/******************************************************************************
++ *     SetTraceCallback   (sechost.@)
++ */
++ULONG WINAPI SetTraceCallback( const GUID *guid, PEVENT_CALLBACK func )
++{
++    struct class_callback *callback;
++
++    TRACE( "%s %p\n", debugstr_guid(guid), func );
++
++    if (!guid || !func) return ERROR_INVALID_PARAMETER;
++    RemoveTraceCallback( guid );
++    if (!(callback = malloc( sizeof(*callback) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    callback->guid = *guid;
++    callback->callback = func;
++    EnterCriticalSection( &traces_section );
++    list_add_head( &class_callbacks, &callback->entry );
++    LeaveCriticalSection( &traces_section );
++    return ERROR_SUCCESS;
++}
++
++/******************************************************************************
++ *     RemoveTraceCallback   (sechost.@)
++ */
++ULONG WINAPI RemoveTraceCallback( const GUID *guid )
++{
++    struct class_callback *callback;
++    ULONG ret = ERROR_WMI_GUID_NOT_FOUND;
++
++    TRACE( "%s\n", debugstr_guid(guid) );
++
++    if (!guid) return ERROR_INVALID_PARAMETER;
++    EnterCriticalSection( &traces_section );
++    LIST_FOR_EACH_ENTRY( callback, &class_callbacks, struct class_callback, entry )
++    {
++        if (!IsEqualGUID( &callback->guid, guid )) continue;
++        list_remove( &callback->entry );
++        free( callback );
++        ret = ERROR_SUCCESS;
++        break;
++    }
++    LeaveCriticalSection( &traces_section );
++    return ret;
++}
+diff --git a/dlls/sechost/trace_log.c b/dlls/sechost/trace_log.c
+new file mode 100644
+index 00000000..e8e29d8d
+--- /dev/null
++++ b/dlls/sechost/trace_log.c
+@@ -0,0 +1,875 @@
++/*
++ * Event tracing: buffers of sessions, and log files
++ *
++ * Copyright 2026 The LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "initguid.h"
++#include "trace_private.h"
++#include "winreg.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(eventlog);
++
++static ULONG get_error( NTSTATUS status )
++{
++    return status ? RtlNtStatusToDosError( status ) : ERROR_SUCCESS;
++}
++
++ULONG trace_control( ULONG code, const void *in, ULONG in_size, void *out, ULONG out_size )
++{
++    ULONG size;
++
++    return get_error( NtTraceControl( code, (void *)in, in_size, out, out_size, &size ));
++}
++
++LONG64 trace_get_time( ULONG clock )
++{
++    LARGE_INTEGER time;
++    FILETIME ft;
++
++    if (clock == 2)
++    {
++        GetSystemTimePreciseAsFileTime( &ft );
++        time.LowPart = ft.dwLowDateTime;
++        time.HighPart = ft.dwHighDateTime;
++    }
++    else QueryPerformanceCounter( &time );
++    return time.QuadPart;
++}
++
++static WCHAR *copy_name( const void *data, ULONG len )
++{
++    WCHAR *ret = malloc( len + sizeof(WCHAR) );
++
++    if (!ret) return NULL;
++    memcpy( ret, data, len );
++    ret[len / sizeof(WCHAR)] = 0;
++    return ret;
++}
++
++/* takes what the server has returned, the names follow */
++ULONG trace_init_session( struct trace_session *session, struct etw_connection *conn )
++{
++    const char *names = (const char *)(conn + 1);
++    void *ptr;
++
++    session->conn = *conn;
++    session->name = copy_name( names, conn->info.name_len );
++    session->file = conn->info.file_len ? copy_name( names + ETW_ROUND( conn->info.name_len ), conn->info.file_len ) : NULL;
++    ptr = MapViewOfFile( LongToHandle( conn->section ), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0 );
++    CloseHandle( LongToHandle( conn->section ));
++    session->conn.section = 0;
++    session->view.data         = ptr;
++    session->view.data_offset  = conn->data_offset;
++    session->view.buffer_size  = conn->info.buffer_size * 1024;
++    session->view.buffer_count = conn->info.max_buffers;
++    session->view.slot_count   = conn->slot_count;
++    session->view.clock        = conn->info.clock;
++    session->view.mode         = conn->info.mode;
++    if (!session->name || !ptr || (conn->info.file_len && !session->file))
++    {
++        trace_disconnect( session );
++        return ERROR_NOT_ENOUGH_MEMORY;
++    }
++    return ERROR_SUCCESS;
++}
++
++void trace_disconnect( struct trace_session *session )
++{
++    if (session->view.data) UnmapViewOfFile( session->view.data );
++    if (session->conn.event) CloseHandle( LongToHandle( session->conn.event ));
++    if (session->conn.mutex) CloseHandle( LongToHandle( session->conn.mutex ));
++    if (session->conn.handle) CloseHandle( LongToHandle( session->conn.handle ));
++    free( session->name );
++    free( session->file );
++    memset( session, 0, sizeof(*session) );
++}
++
++ULONG trace_connect( ULONG64 handle, const WCHAR *name, ULONG role, struct trace_session *session )
++{
++    union
++    {
++        struct etw_connection conn;
++        BYTE                  data[sizeof(struct etw_connection) + 2 * ETW_MAX_NAME * sizeof(WCHAR)];
++    } *reply;
++    ULONG len = name ? wcslen( name ) * sizeof(WCHAR) : 0, ret;
++    struct etw_open_params *params;
++
++    memset( session, 0, sizeof(*session) );
++    if (len > ETW_MAX_NAME * sizeof(WCHAR)) return ERROR_INVALID_PARAMETER;
++    params = calloc( 1, sizeof(*params) + len );
++    reply = malloc( sizeof(*reply) );
++    if (params && reply)
++    {
++        params->session = handle;
++        params->role = role;
++        memcpy( params + 1, name, len );
++        ret = trace_control( ETW_OPEN_SESSION, params, sizeof(*params) + len, reply, sizeof(*reply) );
++        if (!ret) ret = trace_init_session( session, &reply->conn );
++    }
++    else ret = ERROR_NOT_ENOUGH_MEMORY;
++    free( params );
++    free( reply );
++    return ret;
++}
++
++
++/* reading buffers */
++
++/* closes all buffers with events, so that the consumers can read them */
++ULONG trace_close_buffers( struct trace_session *session )
++{
++    struct etw_session_data *data = session->view.data;
++    ULONG i, count = 0, used = min( ReadAcquire( &data->buffers_used ), session->view.buffer_count );
++
++    for (i = 0; i < used; i++)
++    {
++        LONG64 state = ReadAcquire64( &data->buffers[i].state );
++
++        if ((state & ETW_BUFFER_USED) && etw_close_buffer( &data->buffers[i], state )) count++;
++    }
++    return count;
++}
++
++/* finds the closed buffers that the consumer hasn't read yet, the oldest one first */
++ULONG trace_get_buffers( struct trace_session *session, ULONG consumer, ULONG *buffers, LONG64 *states )
++{
++    struct etw_session_data *data = session->view.data;
++    ULONG i, j, count = 0, used = min( ReadAcquire( &data->buffers_used ), session->view.buffer_count );
++
++    for (i = 0; i < used; i++)
++    {
++        LONG64 state = ReadAcquire64( &data->buffers[i].state );
++
++        if (!(state & ETW_BUFFER_CLOSED) || (consumer && etw_is_buffer_done( &data->buffers[i], state, consumer ))) continue;
++        for (j = count++; j && etw_ticket( states[j - 1] ) > etw_ticket( state ); j--)
++        {
++            buffers[j] = buffers[j - 1];
++            states[j] = states[j - 1];
++        }
++        buffers[j] = i;
++        states[j] = state;
++    }
++    return count;
++}
++
++static BOOL thread_exists( ULONG id )
++{
++    HANDLE thread;
++    DWORD ret;
++
++    if (!id) return TRUE;  /* the server */
++    if (!(thread = OpenThread( SYNCHRONIZE, FALSE, id ))) return GetLastError() != ERROR_INVALID_PARAMETER;
++    ret = WaitForSingleObject( thread, 0 );
++    CloseHandle( thread );
++    return ret == WAIT_TIMEOUT;
++}
++
++/* gives up an event if its writer is gone */
++static BOOL check_writer( struct etw_session_data *data, struct etw_event *event, ULONG ticket )
++{
++    if (thread_exists( ReadNoFence( (LONG *)&event->header.ThreadId ))) return FALSE;
++    /* it may just have been completed, or the thread has not noticed yet that it was terminated */
++    Sleep( 10 );
++    if (ReadAcquire( &event->state ) != ~ticket) return FALSE;
++    event->flags = ETW_EVENT_VOID;
++    if (InterlockedCompareExchange( &event->state, ticket, ~ticket ) == ~ticket) InterlockedIncrement( &data->events_lost );
++    return TRUE;
++}
++
++/* Tells whether there's an event that isn't complete. *known is set if its writer is, too. */
++static BOOL has_incomplete_event( struct trace_session *session, ULONG index, LONG64 state, BOOL *known )
++{
++    ULONG ticket = etw_ticket( state ), used = min( state & ETW_BUFFER_USED, session->view.buffer_size );
++    ULONG pos = 0, event_state, size;
++
++    *known = FALSE;
++    while (used - pos >= sizeof(struct etw_event))
++    {
++        struct etw_event *event = (struct etw_event *)(etw_buffer_data( &session->view, index ) + pos);
++
++        event_state = ReadAcquire( &event->state );
++        if (event_state == ~ticket && !check_writer( session->view.data, event, ticket ))
++        {
++            *known = TRUE;
++            return TRUE;
++        }
++        if (event_state != ticket && event_state != ~ticket) return TRUE;
++        size = ReadNoFence( (const LONG *)&event->size );
++        if (size < sizeof(*event) || (size & 7) || size > used - pos) return TRUE;
++        pos += size;
++    }
++    return FALSE;
++}
++
++/* Finds the buffers that nobody uses because a writer didn't finish what it did there. They can be used again when
++ * that thread is gone, or some time later if it's unknown: the few instructions before a writer leaves its id
++ * don't take 10 seconds, even if it isn't dead. Returns TRUE if there are some that have to be looked at later. */
++BOOL trace_recover_buffers( struct trace_session *session )
++{
++    struct etw_session_data *data = session->view.data;
++    ULONG i, j, used = min( ReadAcquire( &data->buffers_used ), session->view.buffer_count );
++    BOOL ret = FALSE, known;
++
++    for (i = 0; i < used; i++)
++    {
++        struct etw_buffer *buffer = &data->buffers[i];
++        LONG64 state = ReadAcquire64( &buffer->state ), suspect;
++
++        if (state & ETW_BUFFER_BROKEN)
++        {
++            if (!has_incomplete_event( session, i, state, &known ))
++            {
++                if (InterlockedCompareExchange64( &buffer->state, state & ~(LONG64)ETW_BUFFER_BROKEN, state ) == state)
++                    etw_free_buffer( data, buffer, state & ~(LONG64)ETW_BUFFER_BROKEN );
++                continue;
++            }
++            ret = TRUE;
++            if (known) continue;
++        }
++        else
++        {
++            /* one that was taken, but never given to a processor */
++            if (!state || (ULONG)state) continue;
++            for (j = 0; j < session->view.slot_count; j++) if (ReadNoFence( &data->slots[j] ) == i + 1) break;
++            if (j < session->view.slot_count) continue;
++            ret = TRUE;
++        }
++        suspect = ReadAcquire64( &buffer->suspect );
++        if (etw_ticket( suspect ) != etw_ticket( state ))
++        {
++            InterlockedCompareExchange64( &buffer->suspect, (state & ~(LONG64)0xffffffff) | GetTickCount(), suspect );
++            continue;
++        }
++        if (GetTickCount() - (ULONG)suspect < 10000) continue;
++        TRACE( "buffer %lu can be used again\n", i );
++        if (!(state & ETW_BUFFER_BROKEN)) InterlockedCompareExchange64( &buffer->state, 0, state );
++        else if (InterlockedCompareExchange64( &buffer->state, state & ~(LONG64)ETW_BUFFER_BROKEN, state ) == state)
++            etw_free_buffer( data, buffer, state & ~(LONG64)ETW_BUFFER_BROKEN );
++    }
++    return ret;
++}
++
++/* Copies the events of a closed buffer. There may be threads that still write there; if one doesn't get done within
++ * a second then the buffer isn't used again for now. Returns the size of the events. */
++ULONG trace_copy_buffer( struct trace_session *session, ULONG index, LONG64 state, struct trace_block *block )
++{
++    struct etw_session_data *data = session->view.data;
++    struct etw_buffer *buffer = &data->buffers[index];
++    BYTE *src = etw_buffer_data( &session->view, index );
++    ULONG ticket = etw_ticket( state ), used = min( state & ETW_BUFFER_USED, session->view.buffer_size );
++    ULONG pos = 0, size = 0, tries = 0, start = GetTickCount();
++    BOOL broken = !!(state & ETW_BUFFER_BROKEN);
++    BYTE *dst = (BYTE *)(block + 1);
++
++    memset( block, 0, sizeof(*block) );
++    block->magic = TRACE_BLOCK_MAGIC;
++    block->number = ticket;
++    while (used - pos >= sizeof(struct etw_event))
++    {
++        struct etw_event *event = (struct etw_event *)(src + pos);
++        struct etw_event *copy = (struct etw_event *)(dst + size);
++        ULONG event_state, event_size;
++
++        while ((event_state = ReadAcquire( &event->state )) != ticket && !broken)
++        {
++            if (event_state == ~ticket && tries >= 10 && check_writer( data, event, ticket )) continue;
++            if (GetTickCount() - start > 1000)
++            {
++                WARN( "buffer %lu has an event that was never completed\n", index );
++                InterlockedOr64( &buffer->state, ETW_BUFFER_BROKEN );
++                InterlockedIncrement( &data->events_lost );
++                broken = TRUE;
++            }
++            else Sleep( tries++ < 10 ? 0 : 1 );
++        }
++        event_size = ReadNoFence( (const LONG *)&event->size );
++        if ((event_state != ticket && event_state != ~ticket) || event_size < sizeof(*event) ||
++            (event_size & 7) || event_size > used - pos)
++        {
++            /* the writer died before it could say how much space it has taken, so look for the next event */
++            pos += 8;
++            continue;
++        }
++        pos += event_size;
++        if (event_state != ticket || (event->flags & ETW_EVENT_VOID)) continue;
++
++        memcpy( copy, event, event_size );
++        copy->size = event_size;
++        if (!block->count++) block->first_time = block->last_time = copy->header.TimeStamp.QuadPart;
++        block->first_time = min( block->first_time, copy->header.TimeStamp.QuadPart );
++        block->last_time = max( block->last_time, copy->header.TimeStamp.QuadPart );
++        block->processor = copy->processor;
++        size += event_size;
++    }
++    /* the oldest buffer can have been used again in the meantime, if the session isn't one with consumers */
++    if (etw_ticket( ReadAcquire64( &buffer->state )) != ticket) return 0;
++    block->size = sizeof(*block) + size;
++    return size;
++}
++
++
++/* log files */
++
++static BOOL write_at( HANDLE file, ULONG64 pos, const void *data, ULONG size )
++{
++    OVERLAPPED ov = {0};
++    DWORD written;
++
++    ov.Offset = pos;
++    ov.OffsetHigh = pos >> 32;
++    if (!WriteFile( file, data, size, &written, &ov )) return FALSE;
++    if (written == size) return TRUE;
++    SetLastError( ERROR_DISK_FULL );
++    return FALSE;
++}
++
++static BOOL read_at( HANDLE file, ULONG64 pos, void *data, ULONG size )
++{
++    OVERLAPPED ov = {0};
++    DWORD count;
++
++    ov.Offset = pos;
++    ov.OffsetHigh = pos >> 32;
++    return ReadFile( file, data, size, &count, &ov ) && count == size;
++}
++
++void trace_init_header( const struct etw_session_info *info, struct trace_file_header *header )
++{
++    static const WCHAR cpuW[] = L"Hardware\\Description\\System\\CentralProcessor\\0";
++    SYSTEM_TIMEOFDAY_INFORMATION time;
++    RTL_OSVERSIONINFOEXW version = { sizeof(version) };
++    LARGE_INTEGER frequency;
++    DWORD size, adjustment, increment;
++    BOOL disabled, wow64;
++
++    memset( header, 0, sizeof(*header) );
++    header->magic = TRACE_FILE_MAGIC;
++    header->clock = info->clock;
++    header->guid = info->guid;
++    header->start_time = info->start_time;
++    header->start_counter = info->start_counter;
++    header->buffer_size = info->buffer_size * 1024;
++    header->processors = GetActiveProcessorCount( ALL_PROCESSOR_GROUPS );
++    header->max_file_size = info->max_file_size;
++    header->mode = info->mode;
++    header->session = ETW_HANDLE_ID( info->handle );
++    header->pointer_size = (sizeof(void *) == 8 || (IsWow64Process( GetCurrentProcess(), &wow64 ) && wow64)) ? 8 : 4;
++    GetTimeZoneInformation( &header->time_zone );
++    if (!NtQuerySystemInformation( SystemTimeOfDayInformation, &time, sizeof(time), NULL ))
++        header->boot_time = time.BootTime.QuadPart;
++    QueryPerformanceFrequency( &frequency );
++    header->frequency = frequency.QuadPart;
++    if (GetSystemTimeAdjustment( &adjustment, &increment, &disabled )) header->timer_resolution = increment;
++    size = sizeof(header->cpu_speed);
++    RegGetValueW( HKEY_LOCAL_MACHINE, cpuW, L"~MHz", RRF_RT_REG_DWORD, NULL, &header->cpu_speed, &size );
++    RtlGetVersion( &version );
++    header->version = version.dwMajorVersion | (version.dwMinorVersion << 8);
++    header->build = version.dwBuildNumber;
++}
++
++/* puts a number into a name with something like %d */
++static WCHAR *format_path( const WCHAR *pattern, ULONG number )
++{
++    const WCHAR *p = pattern, *end;
++    ULONG width = 0, len;
++    WCHAR *ret;
++
++    while ((p = wcschr( p, '%' )))
++    {
++        for (end = p + 1, width = 0; *end >= '0' && *end <= '9' && width < 100; end++) width = width * 10 + *end - '0';
++        if (*end == 'd' || *end == 'u') break;
++        p++;
++    }
++    if (!p) return NULL;
++    len = wcslen( pattern ) + max( width, 10 ) + 1;
++    if (!(ret = malloc( len * sizeof(WCHAR) ))) return NULL;
++    swprintf( ret, len, p[1] == '0' ? L"%.*s%0*u%s" : L"%.*s%*u%s", (int)(p - pattern), pattern, (int)width, number, end + 1 );
++    return ret;
++}
++
++/* the modes for files that don't go together, or that need a size */
++ULONG trace_check_file_mode( ULONG mode, ULONG max_size, const WCHAR *file )
++{
++    static const ULONG modes[] = { EVENT_TRACE_FILE_MODE_SEQUENTIAL, EVENT_TRACE_FILE_MODE_CIRCULAR,
++                                   EVENT_TRACE_FILE_MODE_NEWFILE, EVENT_TRACE_BUFFERING_MODE };
++    ULONG i, count = 0;
++    WCHAR *path;
++
++    for (i = 0; i < ARRAY_SIZE(modes); i++) if (mode & modes[i]) count++;
++    if (count > 1) return ERROR_INVALID_PARAMETER;
++    if ((mode & EVENT_TRACE_FILE_MODE_APPEND) &&
++        (mode & (EVENT_TRACE_FILE_MODE_CIRCULAR | EVENT_TRACE_FILE_MODE_NEWFILE | EVENT_TRACE_REAL_TIME_MODE |
++                 EVENT_TRACE_PRIVATE_LOGGER_MODE | EVENT_TRACE_BUFFERING_MODE))) return ERROR_INVALID_PARAMETER;
++    if ((mode & EVENT_TRACE_BUFFERING_MODE) && (mode & EVENT_TRACE_REAL_TIME_MODE)) return ERROR_INVALID_PARAMETER;
++    if ((mode & EVENT_TRACE_PRIVATE_LOGGER_MODE) &&
++        (mode & (EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_FILE_MODE_NEWFILE | EVENT_TRACE_FILE_MODE_PREALLOCATE)))
++        return ERROR_INVALID_PARAMETER;
++    if ((mode & EVENT_TRACE_USE_GLOBAL_SEQUENCE) && (mode & EVENT_TRACE_USE_LOCAL_SEQUENCE)) return ERROR_INVALID_PARAMETER;
++    if (!max_size && (mode & (EVENT_TRACE_FILE_MODE_CIRCULAR | EVENT_TRACE_FILE_MODE_NEWFILE | EVENT_TRACE_FILE_MODE_PREALLOCATE)))
++        return ERROR_INVALID_PARAMETER;
++    if (file && (mode & EVENT_TRACE_FILE_MODE_NEWFILE))
++    {
++        if (!(path = format_path( file, 1 ))) return ERROR_INVALID_PARAMETER;
++        free( path );
++    }
++    return ERROR_SUCCESS;
++}
++
++/* Creates a log file, or opens one that events are appended to. The pattern is the name that the session has for it. */
++static ULONG create_file( struct trace_session *session, const WCHAR *path, const WCHAR *pattern, ULONG mode, ULONG number,
++                          HANDLE *ret )
++{
++    const struct etw_session_info *info = &session->conn.info;
++    ULONG name_len = wcslen( session->name ) + 1, file_len = wcslen( path ) + 1, pattern_len = wcslen( pattern ) + 1;
++    ULONG size, err;
++    ULONG64 max_size = etw_max_file_size( info->max_file_size, mode );
++    struct trace_file_header *header, old;
++    HANDLE file;
++
++    file = CreateFileW( path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
++                        (mode & EVENT_TRACE_FILE_MODE_APPEND) ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0 );
++    if (file == INVALID_HANDLE_VALUE)
++    {
++        err = GetLastError();
++        return err == ERROR_SHARING_VIOLATION ? ERROR_BAD_PATHNAME : err;
++    }
++
++    if ((mode & EVENT_TRACE_FILE_MODE_APPEND) && GetFileSize( file, NULL ))
++    {
++        *ret = file;
++        if (read_at( file, 0, &old, sizeof(old) ) && old.magic == TRACE_FILE_MAGIC && !old.slot_count &&
++            old.buffer_size == session->view.buffer_size && old.clock == info->clock) return ERROR_SUCCESS;
++        CloseHandle( file );
++        return ERROR_INVALID_PARAMETER;
++    }
++
++    size = (sizeof(*header) + (name_len + file_len + pattern_len) * sizeof(WCHAR) + 7) & ~7;
++    if (!(header = calloc( 1, size )))
++    {
++        CloseHandle( file );
++        return ERROR_NOT_ENOUGH_MEMORY;
++    }
++    trace_init_header( info, header );
++    if (number > 1)
++    {
++        header->start_counter = trace_get_time( info->clock );
++        header->start_time = trace_get_time( 2 );
++    }
++    header->mode = mode;
++    header->header_size = size;
++    header->end = size;
++    header->file_number = number;
++    header->name_len = name_len;
++    header->file_len = file_len;
++    header->pattern_len = pattern_len;
++    memcpy( header + 1, session->name, name_len * sizeof(WCHAR) );
++    memcpy( (WCHAR *)(header + 1) + name_len, path, file_len * sizeof(WCHAR) );
++    memcpy( (WCHAR *)(header + 1) + name_len + file_len, pattern, pattern_len * sizeof(WCHAR) );
++    if (mode & EVENT_TRACE_FILE_MODE_CIRCULAR)
++    {
++        header->slot_size = sizeof(struct trace_block) + session->view.buffer_size;
++        header->slot_count = max_size > size ? (max_size - size) / header->slot_size : 0;
++        if (!header->slot_count) header->slot_count = 1;
++    }
++
++    err = write_at( file, 0, header, size ) ? ERROR_SUCCESS : GetLastError();
++    if (!err && (mode & EVENT_TRACE_FILE_MODE_PREALLOCATE))
++    {
++        FILE_END_OF_FILE_INFO eof = { .EndOfFile.QuadPart = max_size };
++
++        if (max_size > size && !SetFileInformationByHandle( file, FileEndOfFileInfo, &eof, sizeof(eof) ))
++            err = GetLastError();
++    }
++    free( header );
++    if (err)
++    {
++        CloseHandle( file );
++        DeleteFileW( path );
++    }
++    else *ret = file;
++    return err;
++}
++
++/* gives the file to the server, from where everybody gets it who writes there */
++static ULONG set_file( struct trace_session *session, HANDLE file, const WCHAR *pattern )
++{
++    ULONG len = wcslen( pattern ) * sizeof(WCHAR), ret;
++    struct etw_update_params *params;
++
++    if (!(params = calloc( 1, sizeof(*params) + len ))) return ERROR_NOT_ENOUGH_MEMORY;
++    params->handle = session->conn.handle;
++    params->mask = ETW_UPDATE_FILE;
++    params->file = HandleToULong( file );
++    memcpy( params + 1, pattern, len );
++    ret = trace_control( ETW_UPDATE_SESSION, params, sizeof(*params) + len, NULL, 0 );
++    free( params );
++    return ret;
++}
++
++ULONG trace_create_log( struct trace_session *session, const WCHAR *path )
++{
++    ULONG ret, mode = ReadNoFence( &session->view.data->mode );
++    WCHAR *name = NULL;
++    HANDLE file;
++
++    if ((mode & EVENT_TRACE_FILE_MODE_NEWFILE) && !(name = format_path( path, 1 ))) return ERROR_INVALID_PARAMETER;
++    if (!(ret = create_file( session, name ? name : path, path, mode, 1, &file )))
++    {
++        ret = set_file( session, file, path );
++        CloseHandle( file );
++        if (ret && !(mode & EVENT_TRACE_FILE_MODE_APPEND)) DeleteFileW( name ? name : path );
++    }
++    if (!ret)
++    {
++        free( session->file );
++        session->file = wcsdup( path );
++        session->conn.info.file_len = wcslen( path ) * sizeof(WCHAR);
++    }
++    free( name );
++    return ret;
++}
++
++static void finish_file( struct trace_session *session, HANDLE file, struct trace_file_header *header )
++{
++    header->end_time = trace_get_time( 2 );
++    write_at( file, 0, header, sizeof(*header) );
++    if (!header->slot_count)
++    {
++        FILE_END_OF_FILE_INFO eof = { .EndOfFile.QuadPart = header->end };
++        SetFileInformationByHandle( file, FileEndOfFileInfo, &eof, sizeof(eof) );
++    }
++}
++
++/* continues in a new file, for EVENT_TRACE_FILE_MODE_NEWFILE */
++static ULONG switch_file( struct trace_session *session, HANDLE *file, struct trace_file_header *header )
++{
++    WCHAR *path, *pattern;
++    HANDLE next;
++    ULONG ret, size = header->pattern_len * sizeof(WCHAR);
++
++    if (!size || size > (ETW_MAX_NAME + 1) * sizeof(WCHAR) || !(pattern = malloc( size ))) return ERROR_INVALID_DATA;
++    if (!read_at( *file, sizeof(*header) + (header->name_len + header->file_len) * sizeof(WCHAR), pattern, size ) ||
++        pattern[header->pattern_len - 1] || !(path = format_path( pattern, header->file_number + 1 )))
++    {
++        free( pattern );
++        return ERROR_INVALID_DATA;
++    }
++    if (!(ret = create_file( session, path, pattern, header->mode, header->file_number + 1, &next )) &&
++        (ret = set_file( session, next, pattern ))) CloseHandle( next );
++    free( path );
++    free( pattern );
++    if (ret) return ret;
++    finish_file( session, *file, header );
++    CloseHandle( *file );
++    *file = next;
++    return read_at( next, 0, header, sizeof(*header) ) ? ERROR_SUCCESS : GetLastError();
++}
++
++static ULONG write_block( struct trace_session *session, HANDLE *file, struct trace_file_header *header,
++                          struct trace_block *block )
++{
++    ULONG64 max_size = etw_max_file_size( header->max_file_size, header->mode ), pos;
++    ULONG ret;
++
++    if (header->flags & TRACE_FILE_FULL) return ERROR_HANDLE_DISK_FULL;
++    if (!header->slot_count && max_size && header->end + block->size > max_size)
++    {
++        if (!(header->mode & EVENT_TRACE_FILE_MODE_NEWFILE))
++        {
++            header->flags |= TRACE_FILE_FULL;
++            return ERROR_HANDLE_DISK_FULL;
++        }
++        /* a block that is bigger than a file gets one nevertheless */
++        if (header->blocks && (ret = switch_file( session, file, header ))) return ret;
++    }
++    if (header->slot_count) pos = header->header_size + (header->blocks % header->slot_count) * header->slot_size;
++    else pos = header->end;
++    block->number = header->blocks;
++    if (!write_at( *file, pos, block, block->size )) return GetLastError();
++    header->blocks++;
++    header->end = pos + block->size;
++    header->buffers_written++;
++    return ERROR_SUCCESS;
++}
++
++static HANDLE get_log_file( struct trace_session *session, struct trace_file_header *header )
++{
++    ULONG file;
++
++    if (trace_control( ETW_GET_LOG_FILE, &session->conn.handle, sizeof(session->conn.handle), &file, sizeof(file) )) return 0;
++    if (read_at( LongToHandle( file ), 0, header, sizeof(*header) ) && header->magic == TRACE_FILE_MAGIC)
++        return LongToHandle( file );
++    ERR( "the log file has no header any more\n" );
++    CloseHandle( LongToHandle( file ));
++    return 0;
++}
++
++/* Writes the closed buffers to the log file. The service does that, but also somebody who wants to be sure that events
++ * are in the file. Everything about the file is in its header, so that they can take turns. */
++ULONG trace_write_log( struct trace_session *session, ULONG flags )
++{
++    struct etw_session_data *data = session->view.data;
++    HANDLE mutex = LongToHandle( session->conn.mutex ), file = 0;
++    struct trace_file_header header;
++    struct trace_block *block;
++    ULONG i, count, *buffers, ret = ERROR_SUCCESS, err;
++    LONG64 *states;
++
++    block = malloc( sizeof(*block) + session->view.buffer_size );
++    buffers = malloc( session->view.buffer_count * sizeof(*buffers) );
++    states = malloc( session->view.buffer_count * sizeof(*states) );
++    if (!block || !buffers || !states)
++    {
++        ret = ERROR_NOT_ENOUGH_MEMORY;
++        goto done;
++    }
++
++    WaitForSingleObject( mutex, INFINITE );
++    if (ReadAcquire( &data->finished ) || !(file = get_log_file( session, &header )))
++    {
++        ReleaseMutex( mutex );
++        ret = ERROR_WMI_INSTANCE_NOT_FOUND;
++        goto done;
++    }
++    if (flags & TRACE_LOG_FLUSH) trace_close_buffers( session );
++    count = trace_get_buffers( session, ETW_CONSUMER_LOG, buffers, states );
++    for (i = 0; i < count; i++)
++    {
++        if (trace_copy_buffer( session, buffers[i], states[i], block ))
++        {
++            if ((err = write_block( session, &file, &header, block )))
++            {
++                InterlockedIncrement( &data->log_buffers_lost );
++                ret = err;
++            }
++            else InterlockedIncrement( &data->buffers_written );
++        }
++        etw_finish_buffer( data, &data->buffers[buffers[i]], states[i], ETW_CONSUMER_LOG );
++    }
++    session->has_suspects = trace_recover_buffers( session );
++    header.events_lost = ReadNoFence( &data->events_lost );
++    header.buffers_lost = ReadNoFence( &data->log_buffers_lost );
++    if (flags & TRACE_LOG_FINISH) finish_file( session, file, &header );
++    else if (count) write_at( file, 0, &header, sizeof(header) );
++    CloseHandle( file );
++    if (flags & TRACE_LOG_FINISH)
++        trace_control( ETW_FINISH_LOG, &session->conn.handle, sizeof(session->conn.handle), NULL, 0 );
++    ReleaseMutex( mutex );
++
++done:
++    free( block );
++    free( buffers );
++    free( states );
++    return ret;
++}
++
++/* replaces the log file, or adds one to a session that had none */
++ULONG trace_replace_log( struct trace_session *session, const WCHAR *path )
++{
++    HANDLE mutex = LongToHandle( session->conn.mutex ), file;
++    struct trace_file_header header;
++    ULONG ret;
++
++    WaitForSingleObject( mutex, INFINITE );
++    trace_write_log( session, TRACE_LOG_FLUSH );
++    file = get_log_file( session, &header );
++    if (!(ret = trace_create_log( session, path )) && file) finish_file( session, file, &header );
++    if (file) CloseHandle( file );
++    ReleaseMutex( mutex );
++    return ret;
++}
++
++/* starts the next file of a session that has more than one */
++ULONG trace_next_file( struct trace_session *session )
++{
++    HANDLE mutex = LongToHandle( session->conn.mutex ), file;
++    struct trace_file_header header;
++    ULONG ret;
++
++    if ((ret = trace_write_log( session, TRACE_LOG_FLUSH ))) return ret;
++    WaitForSingleObject( mutex, INFINITE );
++    if ((file = get_log_file( session, &header )))
++    {
++        if (header.mode & EVENT_TRACE_FILE_MODE_NEWFILE) ret = switch_file( session, &file, &header );
++        else ret = ERROR_INVALID_PARAMETER;
++        CloseHandle( file );
++    }
++    else ret = ERROR_INVALID_PARAMETER;
++    ReleaseMutex( mutex );
++    return ret;
++}
++
++/* writes a file with what is in the buffers of a session that has only them */
++ULONG trace_write_snapshot( struct trace_session *session, const WCHAR *path )
++{
++    ULONG mode = ReadNoFence( &session->view.data->mode ) & ~EVENT_TRACE_BUFFERING_MODE;
++    ULONG i, count, *buffers, ret;
++    struct trace_file_header header;
++    struct trace_block *block;
++    LONG64 *states;
++    HANDLE file;
++
++    block = malloc( sizeof(*block) + session->view.buffer_size );
++    buffers = malloc( session->view.buffer_count * sizeof(*buffers) );
++    states = malloc( session->view.buffer_count * sizeof(*states) );
++    if (!block || !buffers || !states) ret = ERROR_NOT_ENOUGH_MEMORY;
++    else if (!(ret = create_file( session, path, path, mode, 1, &file )))
++    {
++        if (!read_at( file, 0, &header, sizeof(header) )) ret = GetLastError();
++        header.max_file_size = 0;
++        trace_close_buffers( session );
++        count = trace_get_buffers( session, 0, buffers, states );
++        for (i = 0; i < count && !ret; i++)
++        {
++            if (!trace_copy_buffer( session, buffers[i], states[i], block )) continue;
++            if (!(ret = write_block( session, &file, &header, block ))) InterlockedIncrement( &session->view.data->buffers_written );
++        }
++        header.events_lost = ReadNoFence( &session->view.data->events_lost );
++        finish_file( session, file, &header );
++        CloseHandle( file );
++    }
++    free( block );
++    free( buffers );
++    free( states );
++    return ret;
++}
++
++
++/* writing in the background */
++
++static void run_logger( struct trace_session *session )
++{
++    struct etw_update_params params = { .handle = session->conn.handle, .mask = ETW_UPDATE_THREAD };
++    struct etw_session_data *data = session->view.data;
++    ULONG last_flush = GetTickCount(), elapsed, timer, wait, flags, ret;
++
++    TRACE( "session %s\n", debugstr_w( session->name ));
++
++    trace_control( ETW_UPDATE_SESSION, &params, sizeof(params), NULL, 0 );
++    for (;;)
++    {
++        /* a real time consumer closes buffers without telling anybody */
++        wait = ((ReadNoFence( &data->mode ) & EVENT_TRACE_REAL_TIME_MODE) || session->has_suspects) ? 1000 : INFINITE;
++        if ((timer = ReadNoFence( &data->flush_timer )))
++        {
++            elapsed = GetTickCount() - last_flush;
++            wait = min( wait, elapsed < timer ? timer - elapsed : 0 );
++        }
++        if (!ReadAcquire( &data->stopped )) WaitForSingleObject( LongToHandle( session->conn.event ), wait );
++
++        flags = 0;
++        if (ReadAcquire( &data->stopped )) flags = TRACE_LOG_FLUSH | TRACE_LOG_FINISH;
++        else if (timer && GetTickCount() - last_flush >= timer)
++        {
++            flags = TRACE_LOG_FLUSH;
++            last_flush = GetTickCount();
++        }
++        ret = trace_write_log( session, flags );
++        if ((flags & TRACE_LOG_FINISH) || ret == ERROR_WMI_INSTANCE_NOT_FOUND) break;
++        if (ret)
++        {
++            WARN( "stopping session %s, error %lu\n", debugstr_w( session->name ), ret );
++            trace_control( ETW_STOP_SESSION, &session->conn.handle, sizeof(session->conn.handle), NULL, 0 );
++        }
++    }
++    TRACE( "session %s done\n", debugstr_w( session->name ));
++}
++
++static DWORD CALLBACK logger_thread( void *arg )
++{
++    struct trace_session *session = arg;
++
++    run_logger( session );
++    trace_disconnect( session );
++    free( session );
++    return 0;
++}
++
++static DWORD CALLBACK process_logger_thread( void *arg )
++{
++    HMODULE module;
++
++    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                        (const WCHAR *)process_logger_thread, &module );
++    logger_thread( arg );
++    FreeLibraryAndExitThread( module, 0 );
++}
++
++/* writes the log file in this process, for private sessions, or if the service isn't there */
++ULONG trace_start_logger( ULONG64 handle )
++{
++    struct trace_session *session;
++    HMODULE module;
++    HANDLE thread;
++    ULONG ret;
++
++    if (!(session = malloc( sizeof(*session) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    if ((ret = trace_connect( handle, NULL, ETW_ROLE_LOGGER, session )))
++    {
++        free( session );
++        return ret;
++    }
++    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)process_logger_thread, &module );
++    if ((thread = CreateThread( NULL, 0, process_logger_thread, session, 0, NULL )))
++    {
++        CloseHandle( thread );
++        return ERROR_SUCCESS;
++    }
++    ret = GetLastError();
++    FreeLibrary( module );
++    trace_disconnect( session );
++    free( session );
++    return ret;
++}
++
++/******************************************************************************
++ *     __wine_etw_logger   (sechost.@)
++ *
++ * Writes the log files of all sessions until the event is set. Only the service for the event log calls this.
++ */
++ULONG CDECL __wine_etw_logger( HANDLE stop_event )
++{
++    struct trace_session *session;
++    ULONG event, ret;
++    HANDLE handles[2], thread;
++
++    if ((ret = trace_control( ETW_REGISTER_LOGGER, NULL, 0, &event, sizeof(event) ))) return ret;
++    handles[0] = stop_event;
++    handles[1] = LongToHandle( event );
++    while (WaitForMultipleObjects( 2, handles, FALSE, INFINITE ) == WAIT_OBJECT_0 + 1)
++    {
++        for (;;)
++        {
++            if (!(session = malloc( sizeof(*session) ))) break;
++            if (trace_connect( 0, NULL, ETW_ROLE_LOGGER, session )) break;
++            if (!(thread = CreateThread( NULL, 0, logger_thread, session, 0, NULL )))
++            {
++                trace_disconnect( session );
++                break;
++            }
++            CloseHandle( thread );
++        }
++        free( session );
++    }
++    CloseHandle( handles[1] );
++    return ERROR_SUCCESS;
++}
+diff --git a/dlls/sechost/trace_private.h b/dlls/sechost/trace_private.h
+new file mode 100644
+index 00000000..227aca3a
+--- /dev/null
++++ b/dlls/sechost/trace_private.h
+@@ -0,0 +1,123 @@
++/*
++ * Event tracing: sessions and log files
++ *
++ * Copyright 2026 The LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __SECHOST_TRACE_PRIVATE_H
++#define __SECHOST_TRACE_PRIVATE_H
++
++#include <stdarg.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winternl.h"
++#include "wmistr.h"
++#define _WMI_SOURCE_
++#include "evntrace.h"
++#include "evntcons.h"
++#include "wine/etw.h"
++
++/* a connection to a session */
++struct trace_session
++{
++    struct etw_connection conn;
++    struct etw_view       view;
++    WCHAR                *name;
++    WCHAR                *file;
++    BOOL                  has_suspects;  /* buffers that a dead writer may have left */
++};
++
++/* The format of our log files. The names of the session and of the file follow the header, and then blocks with the
++ * events of one buffer each. The events look like in the buffers. */
++
++#define TRACE_FILE_MAGIC    0x4c54455753570001ull
++#define TRACE_BLOCK_MAGIC   0x4b4c4254
++
++#define TRACE_FILE_FULL     0x01   /* the size limit is reached */
++
++struct trace_file_header
++{
++    ULONG64 magic;
++    ULONG   header_size;      /* everything before the first block */
++    ULONG   flags;
++    ULONG   slot_size;        /* each block has this much space, or only what it needs if this is 0 */
++    ULONG   slot_count;       /* number of blocks in a circular file */
++    ULONG64 blocks;           /* number of blocks that were written */
++    ULONG64 end;              /* of the last block, if it's not a circular file */
++    ULONG   file_number;      /* for EVENT_TRACE_FILE_MODE_NEWFILE */
++    ULONG   clock;
++    GUID    guid;             /* of the session */
++    LONG64  start_time;
++    LONG64  start_counter;    /* what the clock showed at that time */
++    LONG64  end_time;
++    LONG64  boot_time;
++    LONG64  frequency;        /* of the performance counter */
++    ULONG   buffer_size;      /* in bytes */
++    ULONG   processors;
++    ULONG   version;
++    ULONG   build;
++    ULONG   timer_resolution;
++    ULONG   cpu_speed;
++    ULONG   max_file_size;
++    ULONG   mode;
++    ULONG   buffers_written;
++    ULONG   buffers_lost;
++    ULONG   events_lost;
++    ULONG   pointer_size;
++    ULONG   session;          /* number of the session */
++    ULONG   name_len;         /* in characters, with the 0 */
++    ULONG   file_len;
++    ULONG   pattern_len;      /* and the name with %d */
++    TIME_ZONE_INFORMATION time_zone;
++};
++
++struct trace_block
++{
++    ULONG   magic;
++    ULONG   size;             /* with this header */
++    ULONG64 number;
++    LONG64  first_time;       /* as the clock of the session has it */
++    LONG64  last_time;
++    ULONG   count;
++    ULONG   processor;
++};
++
++#define TRACE_LOG_FLUSH     0x01   /* also what is in buffers that aren't full */
++#define TRACE_LOG_FINISH    0x02   /* complete the file */
++
++extern ULONG trace_control( ULONG code, const void *in, ULONG in_size, void *out, ULONG out_size );
++extern ULONG trace_connect( ULONG64 handle, const WCHAR *name, ULONG role, struct trace_session *session );
++extern ULONG trace_init_session( struct trace_session *session, struct etw_connection *conn );
++extern void trace_disconnect( struct trace_session *session );
++extern LONG64 trace_get_time( ULONG clock );
++extern ULONG trace_close_buffers( struct trace_session *session );
++extern ULONG trace_get_buffers( struct trace_session *session, ULONG consumer, ULONG *buffers, LONG64 *states );
++extern BOOL trace_recover_buffers( struct trace_session *session );
++extern ULONG trace_copy_buffer( struct trace_session *session, ULONG index, LONG64 state, struct trace_block *block );
++extern void trace_init_header( const struct etw_session_info *info, struct trace_file_header *header );
++extern ULONG trace_check_file_mode( ULONG mode, ULONG max_size, const WCHAR *file );
++extern ULONG trace_create_log( struct trace_session *session, const WCHAR *path );
++extern ULONG trace_replace_log( struct trace_session *session, const WCHAR *path );
++extern ULONG trace_write_log( struct trace_session *session, ULONG flags );
++extern ULONG trace_write_snapshot( struct trace_session *session, const WCHAR *path );
++extern ULONG trace_next_file( struct trace_session *session );
++extern ULONG trace_start_logger( ULONG64 handle );
++
++#endif /* __SECHOST_TRACE_PRIVATE_H */
+-- 
+2.43.0
+

@@ -1,0 +1,920 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 16:11:11 +0000
+Subject: [PATCH] netio.sys: Implement the Network Module Registrar, also for
+ Winsock Kernel.
+
+Drivers find each other's interfaces through NmrRegisterClient() and
+NmrRegisterProvider(), which were stubs. The functions of Winsock Kernel are
+there for clients of the registrar, too, which is the older of its two
+documented ways.
+
+WskDeregister() forgot the client before it waited for what had been
+captured, so that WskReleaseProviderNPI() of another thread couldn't give it
+back any more, and the wait didn't end.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/netio.sys/Makefile.in    |   1 +
+ dlls/netio.sys/netio.sys.spec |  18 +-
+ dlls/netio.sys/nmr.c          | 462 ++++++++++++++++++++++++++++++++++
+ dlls/netio.sys/private.h      |   3 +
+ dlls/netio.sys/wsk.c          | 181 +++++++++++--
+ include/Makefile.in           |   1 +
+ include/ddk/netioddk.h        |  88 +++++++
+ 7 files changed, 718 insertions(+), 36 deletions(-)
+ create mode 100644 dlls/netio.sys/nmr.c
+ create mode 100644 include/ddk/netioddk.h
+
+diff --git a/dlls/netio.sys/Makefile.in b/dlls/netio.sys/Makefile.in
+index cea173b5..a8088e77 100644
+--- a/dlls/netio.sys/Makefile.in
++++ b/dlls/netio.sys/Makefile.in
+@@ -8,5 +8,6 @@ EXTRADLLFLAGS = -Wl,--subsystem,native
+ SOURCES = \
+ 	netio.c \
+ 	netio.sys.spec \
++	nmr.c \
+ 	unixlib.c \
+ 	wsk.c
+diff --git a/dlls/netio.sys/netio.sys.spec b/dlls/netio.sys/netio.sys.spec
+index ca04f5cd..99506ac1 100644
+--- a/dlls/netio.sys/netio.sys.spec
++++ b/dlls/netio.sys/netio.sys.spec
+@@ -236,15 +236,15 @@
+ @ stub NetioUpdateNetBufferListContext
+ @ stub NetioValidateNetBuffer
+ @ stub NetioValidateNetBufferList
+-@ stub NmrClientAttachProvider
+-@ stub NmrClientDetachProviderComplete
+-@ stub NmrDeregisterClient
+-@ stub NmrDeregisterProvider
+-@ stub NmrProviderDetachClientComplete
+-@ stub NmrRegisterClient
+-@ stub NmrRegisterProvider
+-@ stub NmrWaitForClientDeregisterComplete
+-@ stub NmrWaitForProviderDeregisterComplete
++@ stdcall NmrClientAttachProvider(ptr ptr ptr ptr ptr)
++@ stdcall NmrClientDetachProviderComplete(ptr)
++@ stdcall NmrDeregisterClient(ptr)
++@ stdcall NmrDeregisterProvider(ptr)
++@ stdcall NmrProviderDetachClientComplete(ptr)
++@ stdcall NmrRegisterClient(ptr ptr ptr)
++@ stdcall NmrRegisterProvider(ptr ptr ptr)
++@ stdcall NmrWaitForClientDeregisterComplete(ptr)
++@ stdcall NmrWaitForProviderDeregisterComplete(ptr)
+ @ stdcall NotifyIpInterfaceChange(long ptr ptr long ptr) netio_NotifyIpInterfaceChange
+ @ stdcall NotifyRouteChange2(long ptr ptr long ptr) netio_NotifyRouteChange2
+ @ stub NotifyStableUnicastIpAddressTable
+diff --git a/dlls/netio.sys/nmr.c b/dlls/netio.sys/nmr.c
+new file mode 100644
+index 00000000..27b1c80e
+--- /dev/null
++++ b/dlls/netio.sys/nmr.c
+@@ -0,0 +1,462 @@
++/*
++ * The Network Module Registrar, which brings clients and providers of an interface together
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A binding connects a client with a provider that has the same interface.  First the client is asked, which then asks
++ * the provider through NmrClientAttachProvider().  They are detached when one of them is deregistered, and both may take
++ * their time for that.  No function of a driver is called while nmr_cs is held. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/wdm.h"
++#include "wine/debug.h"
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(netio);
++
++/* one of these is NULL */
++struct callbacks
++{
++    const NPI_CLIENT_CHARACTERISTICS   *client;
++    const NPI_PROVIDER_CHARACTERISTICS *provider;
++};
++
++struct registration
++{
++    struct list      entry;          /* in clients or providers */
++    struct callbacks callbacks;
++    const NPIID     *id;
++    void            *context;
++    struct list      bindings;
++    ULONG            refs;           /* the registration itself and the bindings */
++    ULONG            waiting;        /* threads that wait for the end of it */
++    BOOL             deregistered;
++    KEVENT           done;           /* deregistered and without references */
++};
++
++/* what a client or a provider has to do with a binding */
++struct side
++{
++    struct registration *registration;
++    struct list          entry;      /* in the bindings of the registration */
++    void                *context;
++    BOOL                 attached;
++    BOOL                 detaching;  /* and not done with that */
++};
++
++struct binding
++{
++    struct side client, provider;
++    BOOL        busy;                /* being attached or detached */
++};
++
++static struct list clients = LIST_INIT( clients );
++static struct list providers = LIST_INIT( providers );
++
++static CRITICAL_SECTION nmr_cs;
++static CRITICAL_SECTION_DEBUG nmr_cs_debug =
++{
++    0, 0, &nmr_cs,
++    { &nmr_cs_debug.ProcessLocksList, &nmr_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": nmr_cs") }
++};
++static CRITICAL_SECTION nmr_cs = { &nmr_cs_debug, -1, 0, 0, 0, 0 };
++
++/* nmr_cs is held */
++static void release_registration( struct registration *registration )
++{
++    if (!--registration->refs) KeSetEvent( &registration->done, IO_NO_INCREMENT, FALSE );
++}
++
++/* nmr_cs is held */
++static void unlink_binding( struct binding *binding )
++{
++    list_remove( &binding->client.entry );
++    list_remove( &binding->provider.entry );
++    release_registration( binding->client.registration );
++    release_registration( binding->provider.registration );
++}
++
++/* One side has nothing to do with the binding any more.  If that's true for the other one too, the binding is gone
++ * afterwards. */
++static void detach_complete( struct binding *binding, struct side *side )
++{
++    const NPI_CLIENT_CHARACTERISTICS *client = binding->client.registration->callbacks.client;
++    const NPI_PROVIDER_CHARACTERISTICS *provider = binding->provider.registration->callbacks.provider;
++    BOOL done;
++
++    EnterCriticalSection( &nmr_cs );
++    if (!side->detaching)
++    {
++        ERR( "binding %p isn't being detached\n", binding );
++        LeaveCriticalSection( &nmr_cs );
++        return;
++    }
++    side->detaching = FALSE;
++    done = !binding->client.detaching && !binding->provider.detaching;
++    LeaveCriticalSection( &nmr_cs );
++    if (!done) return;
++
++    TRACE( "binding %p\n", binding );
++    if (binding->client.attached && client->ClientCleanupBindingContext)
++        client->ClientCleanupBindingContext( binding->client.context );
++    if (binding->provider.attached && provider->ProviderCleanupBindingContext)
++        provider->ProviderCleanupBindingContext( binding->provider.context );
++
++    EnterCriticalSection( &nmr_cs );
++    unlink_binding( binding );
++    LeaveCriticalSection( &nmr_cs );
++    free( binding );
++}
++
++static void detach_client( struct binding *binding )
++{
++    const NPI_CLIENT_CHARACTERISTICS *client = binding->client.registration->callbacks.client;
++
++    /* after STATUS_PENDING the binding may be gone */
++    if (client->ClientDetachProvider( binding->client.context ) != STATUS_PENDING)
++        detach_complete( binding, &binding->client );
++}
++
++static void detach_provider( struct binding *binding )
++{
++    const NPI_PROVIDER_CHARACTERISTICS *provider = binding->provider.registration->callbacks.provider;
++
++    if (provider->ProviderDetachClient( binding->provider.context ) != STATUS_PENDING)
++        detach_complete( binding, &binding->provider );
++}
++
++/* nmr_cs is held; the callbacks have to be called afterwards */
++static void start_detaching( struct binding *binding )
++{
++    binding->busy = TRUE;
++    binding->client.detaching = binding->client.attached;
++    binding->provider.detaching = binding->provider.attached;
++}
++
++static void attach( struct binding *binding )
++{
++    struct registration *client = binding->client.registration, *provider = binding->provider.registration;
++    NTSTATUS status = STATUS_NOINTERFACE;
++    BOOL gone;
++
++    EnterCriticalSection( &nmr_cs );
++    gone = client->deregistered || provider->deregistered;
++    LeaveCriticalSection( &nmr_cs );
++
++    if (!gone)
++    {
++        TRACE( "binding %p, client %p, provider %p\n", binding, client, provider );
++        status = client->callbacks.client->ClientAttachProvider( binding, client->context,
++                (NPI_REGISTRATION_INSTANCE *)&provider->callbacks.provider->ProviderRegistrationInstance );
++        TRACE( "binding %p, status %#lx\n", binding, status );
++    }
++
++    EnterCriticalSection( &nmr_cs );
++    if (!binding->provider.attached)
++    {
++        unlink_binding( binding );
++        LeaveCriticalSection( &nmr_cs );
++        free( binding );
++        return;
++    }
++    /* a client that fails nevertheless has no context any more */
++    binding->client.attached = NT_SUCCESS( status );
++    gone = !binding->client.attached || client->deregistered || provider->deregistered;
++    if (gone) start_detaching( binding );
++    else binding->busy = FALSE;
++    status = binding->client.attached;
++    LeaveCriticalSection( &nmr_cs );
++
++    if (!gone) return;
++    if (status) detach_client( binding );
++    detach_provider( binding );
++}
++
++static NTSTATUS add_registration( struct callbacks callbacks, const NPIID *id, void *context, HANDLE *handle )
++{
++    struct registration *registration, *other;
++    struct binding **bindings = NULL;
++    unsigned int count = 0, max = 0, i;
++
++    if (!(registration = calloc( 1, sizeof(*registration) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    registration->callbacks = callbacks;
++    registration->id = id;
++    registration->context = context;
++    registration->refs = 1;
++    list_init( &registration->bindings );
++    KeInitializeEvent( &registration->done, NotificationEvent, FALSE );
++
++    EnterCriticalSection( &nmr_cs );
++    LIST_FOR_EACH_ENTRY( other, callbacks.client ? &providers : &clients, struct registration, entry )
++        if (!other->deregistered && IsEqualGUID( other->id, id )) max++;
++    if (max && (bindings = calloc( max, sizeof(*bindings) )))
++        while (count < max && (bindings[count] = calloc( 1, sizeof(**bindings) ))) count++;
++    if (count < max)
++    {
++        LeaveCriticalSection( &nmr_cs );
++        while (count) free( bindings[--count] );
++        free( bindings );
++        free( registration );
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    i = 0;
++    LIST_FOR_EACH_ENTRY( other, callbacks.client ? &providers : &clients, struct registration, entry )
++    {
++        struct binding *binding;
++
++        if (other->deregistered || !IsEqualGUID( other->id, id )) continue;
++        binding = bindings[i++];
++        binding->busy = TRUE;
++        binding->client.registration = callbacks.client ? registration : other;
++        binding->provider.registration = callbacks.client ? other : registration;
++        list_add_tail( &binding->client.registration->bindings, &binding->client.entry );
++        list_add_tail( &binding->provider.registration->bindings, &binding->provider.entry );
++        registration->refs++;
++        other->refs++;
++    }
++    list_add_tail( callbacks.client ? &clients : &providers, &registration->entry );
++    /* the callbacks may want to know it already */
++    *handle = registration;
++    LeaveCriticalSection( &nmr_cs );
++
++    /* one that comes in the meantime has found this registration */
++    for (i = 0; i < count; i++) attach( bindings[i] );
++    free( bindings );
++    return STATUS_SUCCESS;
++}
++
++/* nmr_cs is held */
++static struct registration *find_registration( struct list *list, HANDLE handle )
++{
++    struct registration *registration;
++
++    LIST_FOR_EACH_ENTRY( registration, list, struct registration, entry )
++        if (registration == handle) return registration;
++    return NULL;
++}
++
++/* nmr_cs is held */
++static struct binding *find_attached( struct registration *registration )
++{
++    struct list *ptr;
++
++    LIST_FOR_EACH( ptr, &registration->bindings )
++    {
++        struct binding *binding = registration->callbacks.client ? LIST_ENTRY( ptr, struct binding, client.entry )
++                                                                 : LIST_ENTRY( ptr, struct binding, provider.entry );
++
++        /* add_registration() takes care of the ones that are being attached */
++        if (!binding->busy) return binding;
++    }
++    return NULL;
++}
++
++static NTSTATUS deregister( struct list *list, HANDLE handle )
++{
++    struct registration *registration;
++    struct binding *binding;
++
++    EnterCriticalSection( &nmr_cs );
++    if (!(registration = find_registration( list, handle )) || registration->deregistered)
++    {
++        LeaveCriticalSection( &nmr_cs );
++        return STATUS_INVALID_PARAMETER;
++    }
++    registration->deregistered = TRUE;
++    while ((binding = find_attached( registration )))
++    {
++        start_detaching( binding );
++        LeaveCriticalSection( &nmr_cs );
++        if (list == &clients)
++        {
++            detach_client( binding );
++            detach_provider( binding );
++        }
++        else
++        {
++            detach_provider( binding );
++            detach_client( binding );
++        }
++        EnterCriticalSection( &nmr_cs );
++    }
++    release_registration( registration );
++    LeaveCriticalSection( &nmr_cs );
++    return STATUS_PENDING;
++}
++
++static NTSTATUS wait_deregistered( struct list *list, HANDLE handle )
++{
++    struct registration *registration;
++    BOOL last;
++
++    EnterCriticalSection( &nmr_cs );
++    if (!(registration = find_registration( list, handle )) || !registration->deregistered)
++    {
++        LeaveCriticalSection( &nmr_cs );
++        return STATUS_INVALID_PARAMETER;
++    }
++    registration->waiting++;
++    LeaveCriticalSection( &nmr_cs );
++
++    KeWaitForSingleObject( &registration->done, Executive, KernelMode, FALSE, NULL );
++
++    EnterCriticalSection( &nmr_cs );
++    if ((last = !--registration->waiting)) list_remove( &registration->entry );
++    LeaveCriticalSection( &nmr_cs );
++    if (last) free( registration );
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           NmrRegisterClient   (NETIO.SYS.@)
++ */
++NTSTATUS WINAPI NmrRegisterClient( NPI_CLIENT_CHARACTERISTICS *characteristics, void *context, HANDLE *handle )
++{
++    struct callbacks callbacks = { .client = characteristics };
++
++    TRACE( "characteristics %p, context %p, handle %p\n", characteristics, context, handle );
++
++    if (!characteristics || !handle || !characteristics->ClientAttachProvider ||
++        !characteristics->ClientDetachProvider || !characteristics->ClientRegistrationInstance.NpiId)
++        return STATUS_INVALID_PARAMETER;
++    register_wsk_provider();
++    return add_registration( callbacks, characteristics->ClientRegistrationInstance.NpiId, context, handle );
++}
++
++/***********************************************************************
++ *           NmrRegisterProvider   (NETIO.SYS.@)
++ */
++NTSTATUS WINAPI NmrRegisterProvider( NPI_PROVIDER_CHARACTERISTICS *characteristics, void *context, HANDLE *handle )
++{
++    struct callbacks callbacks = { .provider = characteristics };
++
++    TRACE( "characteristics %p, context %p, handle %p\n", characteristics, context, handle );
++
++    if (!characteristics || !handle || !characteristics->ProviderAttachClient ||
++        !characteristics->ProviderDetachClient || !characteristics->ProviderRegistrationInstance.NpiId)
++        return STATUS_INVALID_PARAMETER;
++    return add_registration( callbacks, characteristics->ProviderRegistrationInstance.NpiId, context, handle );
++}
++
++/***********************************************************************
++ *           NmrClientAttachProvider   (NETIO.SYS.@)
++ */
++NTSTATUS WINAPI NmrClientAttachProvider( HANDLE handle, void *client_context, const void *client_dispatch,
++                                         void **provider_context, const void **provider_dispatch )
++{
++    struct binding *binding = handle;
++    struct registration *client, *provider;
++    const void *dispatch = NULL;
++    void *context = NULL;
++    NTSTATUS status;
++
++    TRACE( "binding %p, client_context %p, client_dispatch %p, provider_context %p, provider_dispatch %p\n", binding,
++           client_context, client_dispatch, provider_context, provider_dispatch );
++
++    if (!binding || !provider_context || !provider_dispatch || !binding->busy || binding->provider.attached)
++        return STATUS_INVALID_PARAMETER;
++    client = binding->client.registration;
++    provider = binding->provider.registration;
++
++    status = provider->callbacks.provider->ProviderAttachClient( binding, provider->context,
++            (NPI_REGISTRATION_INSTANCE *)&client->callbacks.client->ClientRegistrationInstance, client_context,
++            client_dispatch, &context, &dispatch );
++    if (!NT_SUCCESS( status )) return status;
++
++    binding->client.context = client_context;
++    binding->provider.context = context;
++    binding->provider.attached = TRUE;
++    *provider_context = context;
++    *provider_dispatch = dispatch;
++    return status;
++}
++
++/***********************************************************************
++ *           NmrClientDetachProviderComplete   (NETIO.SYS.@)
++ */
++void WINAPI NmrClientDetachProviderComplete( HANDLE handle )
++{
++    struct binding *binding = handle;
++
++    TRACE( "binding %p\n", binding );
++
++    detach_complete( binding, &binding->client );
++}
++
++/***********************************************************************
++ *           NmrProviderDetachClientComplete   (NETIO.SYS.@)
++ */
++void WINAPI NmrProviderDetachClientComplete( HANDLE handle )
++{
++    struct binding *binding = handle;
++
++    TRACE( "binding %p\n", binding );
++
++    detach_complete( binding, &binding->provider );
++}
++
++/***********************************************************************
++ *           NmrDeregisterClient   (NETIO.SYS.@)
++ */
++NTSTATUS WINAPI NmrDeregisterClient( HANDLE handle )
++{
++    TRACE( "handle %p\n", handle );
++
++    return deregister( &clients, handle );
++}
++
++/***********************************************************************
++ *           NmrDeregisterProvider   (NETIO.SYS.@)
++ */
++NTSTATUS WINAPI NmrDeregisterProvider( HANDLE handle )
++{
++    TRACE( "handle %p\n", handle );
++
++    return deregister( &providers, handle );
++}
++
++/***********************************************************************
++ *           NmrWaitForClientDeregisterComplete   (NETIO.SYS.@)
++ */
++NTSTATUS WINAPI NmrWaitForClientDeregisterComplete( HANDLE handle )
++{
++    TRACE( "handle %p\n", handle );
++
++    return wait_deregistered( &clients, handle );
++}
++
++/***********************************************************************
++ *           NmrWaitForProviderDeregisterComplete   (NETIO.SYS.@)
++ */
++NTSTATUS WINAPI NmrWaitForProviderDeregisterComplete( HANDLE handle )
++{
++    TRACE( "handle %p\n", handle );
++
++    return wait_deregistered( &providers, handle );
++}
+diff --git a/dlls/netio.sys/private.h b/dlls/netio.sys/private.h
+index 5db82d23..e2afeb06 100644
+--- a/dlls/netio.sys/private.h
++++ b/dlls/netio.sys/private.h
+@@ -29,6 +29,7 @@
+ #include "ws2tcpip.h"
+ #include "iphlpapi.h"
+ #include "netioapi.h"
++#include "ddk/netioddk.h"
+ #include "ddk/wsk.h"
+ #include "wine/list.h"
+ 
+@@ -41,4 +42,6 @@ NTSTATUS start_system_thread( void (WINAPI *func)( void *arg ), void *arg );
+ 
+ extern const WSK_PROVIDER_DISPATCH wsk_dispatch;
+ 
++void register_wsk_provider(void);
++
+ #endif /* __WINE_NETIO_PRIVATE_H */
+diff --git a/dlls/netio.sys/wsk.c b/dlls/netio.sys/wsk.c
+index e0bb954d..774dfc71 100644
+--- a/dlls/netio.sys/wsk.c
++++ b/dlls/netio.sys/wsk.c
+@@ -58,6 +58,8 @@ struct _WSK_CLIENT
+     void            *context;
+     LONG             refs;            /* the registration, captured providers, sockets and running requests */
+     KEVENT           idle;            /* no reference is left */
++    HANDLE           binding;         /* of the Network Module Registrar */
++    BOOL             deregistered;    /* registration_cs */
+     ULONG            static_events;
+     CRITICAL_SECTION cs;
+     struct list      changes;         /* requests for WSK_TRANSPORT_LIST_CHANGE */
+@@ -406,7 +408,11 @@ static struct wsk_request *create_request( struct wsk_socket *socket, enum reque
+ 
+ static void release_client( struct _WSK_CLIENT *client )
+ {
+-    if (!InterlockedDecrement( &client->refs )) KeSetEvent( &client->idle, IO_NO_INCREMENT, FALSE );
++    HANDLE binding = client->binding;
++
++    if (InterlockedDecrement( &client->refs )) return;
++    if (binding) NmrProviderDetachClientComplete( binding );
++    else KeSetEvent( &client->idle, IO_NO_INCREMENT, FALSE );
+ }
+ 
+ static void free_connection( struct connection *connection, BOOL abort )
+@@ -3105,6 +3111,56 @@ const WSK_PROVIDER_DISPATCH wsk_dispatch =
+     wsk_get_name_info,
+ };
+ 
++static const WSK_PROVIDER_CHARACTERISTICS wsk_characteristics = { MAKE_WSK_VERSION(1, 0), MAKE_WSK_VERSION(1, 0) };
++
++static BOOL is_supported( const WSK_CLIENT_DISPATCH *dispatch )
++{
++    if (WSK_MAJOR_VERSION( dispatch->Version ) == 1) return TRUE;
++    WARN( "version %#x is not supported\n", dispatch->Version );
++    return FALSE;
++}
++
++static struct _WSK_CLIENT *create_client( const WSK_CLIENT_DISPATCH *dispatch, void *context )
++{
++    struct _WSK_CLIENT *client;
++
++    if (!(client = calloc( 1, sizeof(*client) ))) return NULL;
++    client->dispatch = dispatch;
++    client->context = context;
++    client->refs = 1;
++    list_init( &client->changes );
++    InitializeCriticalSection( &client->cs );
++    KeInitializeEvent( &client->idle, NotificationEvent, FALSE );
++    return client;
++}
++
++static void free_client( struct _WSK_CLIENT *client )
++{
++    DeleteCriticalSection( &client->cs );
++    free( client );
++}
++
++/* These requests would never end. */
++static void cancel_changes( struct _WSK_CLIENT *client )
++{
++    struct list done = LIST_INIT( done );
++
++    EnterCriticalSection( &client->cs );
++    finish_requests( &client->changes, STATUS_CANCELLED, &done );
++    LeaveCriticalSection( &client->cs );
++    complete_requests( &done );
++}
++
++/* Drivers may use a registration while it ends, and also afterwards. */
++static CRITICAL_SECTION registration_cs;
++static CRITICAL_SECTION_DEBUG registration_cs_debug =
++{
++    0, 0, &registration_cs,
++    { &registration_cs_debug.ProcessLocksList, &registration_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": registration_cs") }
++};
++static CRITICAL_SECTION registration_cs = { &registration_cs_debug, -1, 0, 0, 0, 0 };
++
+ /***********************************************************************
+  *           WskRegister   (NETIO.SYS.@)
+  */
+@@ -3115,13 +3171,7 @@ NTSTATUS WINAPI WskRegister( WSK_CLIENT_NPI *npi, WSK_REGISTRATION *registration
+     TRACE( "npi %p, registration %p\n", npi, registration );
+ 
+     if (!npi || !npi->Dispatch || !registration) return STATUS_INVALID_PARAMETER;
+-    if (!(client = calloc( 1, sizeof(*client) ))) return STATUS_INSUFFICIENT_RESOURCES;
+-    client->dispatch = npi->Dispatch;
+-    client->context = npi->ClientContext;
+-    client->refs = 1;
+-    list_init( &client->changes );
+-    InitializeCriticalSection( &client->cs );
+-    KeInitializeEvent( &client->idle, NotificationEvent, FALSE );
++    if (!(client = create_client( npi->Dispatch, npi->ClientContext ))) return STATUS_INSUFFICIENT_RESOURCES;
+     registration->ReservedRegistrationContext = client;
+     return STATUS_SUCCESS;
+ }
+@@ -3131,25 +3181,30 @@ NTSTATUS WINAPI WskRegister( WSK_CLIENT_NPI *npi, WSK_REGISTRATION *registration
+  */
+ void WINAPI WskDeregister( WSK_REGISTRATION *registration )
+ {
+-    struct _WSK_CLIENT *client = registration->ReservedRegistrationContext;
+-    struct list done = LIST_INIT( done );
++    struct _WSK_CLIENT *client;
+ 
+     TRACE( "registration %p\n", registration );
+ 
++    EnterCriticalSection( &registration_cs );
++    if ((client = registration->ReservedRegistrationContext))
++    {
++        if (client->deregistered) client = NULL;
++        else client->deregistered = TRUE;
++    }
++    LeaveCriticalSection( &registration_cs );
+     if (!client) return;
+-    registration->ReservedRegistrationContext = NULL;
+ 
+-    EnterCriticalSection( &client->cs );
+-    finish_requests( &client->changes, STATUS_CANCELLED, &done );
+-    LeaveCriticalSection( &client->cs );
+-    complete_requests( &done );
++    cancel_changes( client );
+ 
+     /* the functions of the driver may go away afterwards */
+     release_client( client );
+     if (!KeReadStateEvent( &client->idle )) TRACE( "waiting for %ld references\n", client->refs );
+     KeWaitForSingleObject( &client->idle, Executive, KernelMode, FALSE, NULL );
+-    DeleteCriticalSection( &client->cs );
+-    free( client );
++
++    EnterCriticalSection( &registration_cs );
++    registration->ReservedRegistrationContext = NULL;
++    LeaveCriticalSection( &registration_cs );
++    free_client( client );
+ }
+ 
+ /***********************************************************************
+@@ -3157,20 +3212,24 @@ void WINAPI WskDeregister( WSK_REGISTRATION *registration )
+  */
+ NTSTATUS WINAPI WskCaptureProviderNPI( WSK_REGISTRATION *registration, ULONG timeout, WSK_PROVIDER_NPI *npi )
+ {
+-    struct _WSK_CLIENT *client = registration->ReservedRegistrationContext;
++    NTSTATUS status = STATUS_SUCCESS;
++    struct _WSK_CLIENT *client;
+ 
+     TRACE( "registration %p, timeout %lu, npi %p\n", registration, timeout, npi );
+ 
+-    if (!client) return STATUS_INVALID_DEVICE_STATE;
+-    if (WSK_MAJOR_VERSION( client->dispatch->Version ) != 1)
++    EnterCriticalSection( &registration_cs );
++    client = registration->ReservedRegistrationContext;
++    if (!client || client->deregistered) status = STATUS_DEVICE_NOT_READY;
++    else if (!is_supported( client->dispatch )) status = STATUS_NOINTERFACE;
++    else InterlockedIncrement( &client->refs );
++    LeaveCriticalSection( &registration_cs );
++
++    if (!status)
+     {
+-        WARN( "version %#x is not supported\n", client->dispatch->Version );
+-        return STATUS_NOINTERFACE;
++        npi->Client = client;
++        npi->Dispatch = &wsk_dispatch;
+     }
+-    InterlockedIncrement( &client->refs );
+-    npi->Client = client;
+-    npi->Dispatch = &wsk_dispatch;
+-    return STATUS_SUCCESS;
++    return status;
+ }
+ 
+ /***********************************************************************
+@@ -3180,6 +3239,7 @@ void WINAPI WskReleaseProviderNPI( WSK_REGISTRATION *registration )
+ {
+     TRACE( "registration %p\n", registration );
+ 
++    /* the reference that is given back keeps it */
+     if (registration->ReservedRegistrationContext) release_client( registration->ReservedRegistrationContext );
+ }
+ 
+@@ -3191,6 +3251,73 @@ NTSTATUS WINAPI WskQueryProviderCharacteristics( WSK_REGISTRATION *registration,
+ {
+     TRACE( "registration %p, characteristics %p\n", registration, characteristics );
+ 
+-    characteristics->LowestVersion = characteristics->HighestVersion = MAKE_WSK_VERSION(1, 0);
++    *characteristics = wsk_characteristics;
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           the provider that clients of the Network Module Registrar find
++ */
++
++static NTSTATUS WINAPI attach_client( HANDLE binding, void *context, NPI_REGISTRATION_INSTANCE *instance,
++                                      void *client_context, const void *client_dispatch, void **provider_context,
++                                      const void **provider_dispatch )
++{
++    struct _WSK_CLIENT *client;
++
++    TRACE( "binding %p, client_context %p, client_dispatch %p\n", binding, client_context, client_dispatch );
++
++    if (!client_dispatch) return STATUS_INVALID_PARAMETER;
++    if (!is_supported( client_dispatch )) return STATUS_NOINTERFACE;
++    if (!(client = create_client( client_dispatch, client_context ))) return STATUS_INSUFFICIENT_RESOURCES;
++    client->binding = binding;
++    *provider_context = client;
++    *provider_dispatch = &wsk_dispatch;
+     return STATUS_SUCCESS;
+ }
++
++static NTSTATUS WINAPI detach_client( void *context )
++{
++    struct _WSK_CLIENT *client = context;
++
++    TRACE( "client %p, %ld references\n", client, client->refs );
++
++    cancel_changes( client );
++    /* the last socket or request ends it, which may be right now */
++    release_client( client );
++    return STATUS_PENDING;
++}
++
++static void WINAPI cleanup_client( void *context )
++{
++    free_client( context );
++}
++
++static const GUID wsk_interface_id =
++    { 0x2227e803, 0x8d8b, 0x11d4, { 0xab, 0xad, 0x00, 0x90, 0x27, 0x71, 0x9e, 0x09 } };
++/* {bb4be5bf-0ffd-46f0-9ab8-3b7a9f8c5d6a}, which only has to be different from others */
++static const NPI_MODULEID wsk_module_id =
++    { sizeof(NPI_MODULEID), MIT_GUID, { { 0xbb4be5bf, 0x0ffd, 0x46f0, { 0x9a, 0xb8, 0x3b, 0x7a, 0x9f, 0x8c, 0x5d, 0x6a } } } };
++
++static NPI_PROVIDER_CHARACTERISTICS wsk_provider =
++{
++    0, sizeof(wsk_provider),
++    attach_client,
++    detach_client,
++    cleanup_client,
++    { 0, sizeof(NPI_REGISTRATION_INSTANCE), &wsk_interface_id, &wsk_module_id, 0, &wsk_characteristics },
++};
++
++static BOOL WINAPI register_provider( INIT_ONCE *once, void *param, void **context )
++{
++    static HANDLE handle;
++
++    return !NmrRegisterProvider( &wsk_provider, NULL, &handle );
++}
++
++void register_wsk_provider(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++
++    InitOnceExecuteOnce( &once, register_provider, NULL, NULL );
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 2772e64d..377180dd 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -227,6 +227,7 @@ SOURCES = \
+ 	ddk/mountdev.h \
+ 	ddk/mountmgr.h \
+ 	ddk/ndis.h \
++	ddk/netioddk.h \
+ 	ddk/ntddcdvd.h \
+ 	ddk/ntddk.h \
+ 	ddk/ntddser.h \
+diff --git a/include/ddk/netioddk.h b/include/ddk/netioddk.h
+new file mode 100644
+index 00000000..87eb1fca
+--- /dev/null
++++ b/include/ddk/netioddk.h
+@@ -0,0 +1,88 @@
++/*
++ * The Network Module Registrar
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_NETIODDK_H
++#define __WINE_NETIODDK_H
++
++#include <guiddef.h>
++#include <netiodef.h>
++
++typedef GUID NPIID;
++typedef const NPIID *PNPIID;
++
++typedef struct _NPI_REGISTRATION_INSTANCE
++{
++    USHORT Version;
++    USHORT Size;
++    PNPIID NpiId;
++    PNPI_MODULEID ModuleId;
++    ULONG Number;
++    const void *NpiSpecificCharacteristics;
++} NPI_REGISTRATION_INSTANCE, *PNPI_REGISTRATION_INSTANCE;
++
++typedef NTSTATUS (NTAPI NPI_CLIENT_ATTACH_PROVIDER_FN)(HANDLE binding, void *client_context,
++        NPI_REGISTRATION_INSTANCE *provider_instance);
++typedef NPI_CLIENT_ATTACH_PROVIDER_FN *PNPI_CLIENT_ATTACH_PROVIDER_FN;
++typedef NTSTATUS (NTAPI NPI_CLIENT_DETACH_PROVIDER_FN)(void *client_binding_context);
++typedef NPI_CLIENT_DETACH_PROVIDER_FN *PNPI_CLIENT_DETACH_PROVIDER_FN;
++typedef void (NTAPI NPI_CLIENT_CLEANUP_BINDING_CONTEXT_FN)(void *client_binding_context);
++typedef NPI_CLIENT_CLEANUP_BINDING_CONTEXT_FN *PNPI_CLIENT_CLEANUP_BINDING_CONTEXT_FN;
++
++typedef struct _NPI_CLIENT_CHARACTERISTICS
++{
++    USHORT Version;
++    USHORT Length;
++    PNPI_CLIENT_ATTACH_PROVIDER_FN ClientAttachProvider;
++    PNPI_CLIENT_DETACH_PROVIDER_FN ClientDetachProvider;
++    PNPI_CLIENT_CLEANUP_BINDING_CONTEXT_FN ClientCleanupBindingContext;
++    NPI_REGISTRATION_INSTANCE ClientRegistrationInstance;
++} NPI_CLIENT_CHARACTERISTICS, *PNPI_CLIENT_CHARACTERISTICS;
++
++typedef NTSTATUS (NTAPI NPI_PROVIDER_ATTACH_CLIENT_FN)(HANDLE binding, void *provider_context,
++        NPI_REGISTRATION_INSTANCE *client_instance, void *client_binding_context, const void *client_dispatch,
++        void **provider_binding_context, const void **provider_dispatch);
++typedef NPI_PROVIDER_ATTACH_CLIENT_FN *PNPI_PROVIDER_ATTACH_CLIENT_FN;
++typedef NTSTATUS (NTAPI NPI_PROVIDER_DETACH_CLIENT_FN)(void *provider_binding_context);
++typedef NPI_PROVIDER_DETACH_CLIENT_FN *PNPI_PROVIDER_DETACH_CLIENT_FN;
++typedef void (NTAPI NPI_PROVIDER_CLEANUP_BINDING_CONTEXT_FN)(void *provider_binding_context);
++typedef NPI_PROVIDER_CLEANUP_BINDING_CONTEXT_FN *PNPI_PROVIDER_CLEANUP_BINDING_CONTEXT_FN;
++
++typedef struct _NPI_PROVIDER_CHARACTERISTICS
++{
++    USHORT Version;
++    USHORT Length;
++    PNPI_PROVIDER_ATTACH_CLIENT_FN ProviderAttachClient;
++    PNPI_PROVIDER_DETACH_CLIENT_FN ProviderDetachClient;
++    PNPI_PROVIDER_CLEANUP_BINDING_CONTEXT_FN ProviderCleanupBindingContext;
++    NPI_REGISTRATION_INSTANCE ProviderRegistrationInstance;
++} NPI_PROVIDER_CHARACTERISTICS, *PNPI_PROVIDER_CHARACTERISTICS;
++
++NTSTATUS NTAPI NmrClientAttachProvider(HANDLE binding, void *client_binding_context, const void *client_dispatch,
++        void **provider_binding_context, const void **provider_dispatch);
++void NTAPI NmrClientDetachProviderComplete(HANDLE binding);
++NTSTATUS NTAPI NmrDeregisterClient(HANDLE client);
++NTSTATUS NTAPI NmrDeregisterProvider(HANDLE provider);
++void NTAPI NmrProviderDetachClientComplete(HANDLE binding);
++NTSTATUS NTAPI NmrRegisterClient(NPI_CLIENT_CHARACTERISTICS *characteristics, void *context, HANDLE *client);
++NTSTATUS NTAPI NmrRegisterProvider(NPI_PROVIDER_CHARACTERISTICS *characteristics, void *context, HANDLE *provider);
++NTSTATUS NTAPI NmrWaitForClientDeregisterComplete(HANDLE client);
++NTSTATUS NTAPI NmrWaitForProviderDeregisterComplete(HANDLE provider);
++
++#endif /* __WINE_NETIODDK_H */
+-- 
+2.43.0
+

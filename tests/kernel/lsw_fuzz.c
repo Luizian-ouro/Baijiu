@@ -115,7 +115,7 @@ static void create(struct rng *r)
 	struct ntsync_mutex_args mutex = { val(r), val(r) };
 	struct ntsync_event_args event = { val(r), val(r) };
 
-	struct lsw_channel_args channel = { rnd(r) };
+	struct lsw_channel_args channel = { rnd(r), .table = val(r) };
 
 	switch (rnd(r) % 11) {
 	case 10: replace(r, ioctl(dev.fd, LSW_IOC_CREATE_TIMER, &event.manual)); break;
@@ -231,6 +231,51 @@ static uint64_t bad(struct rng *r, void *ptr)
 	return rnd(r) % 64 ? (uintptr_t)ptr : rnd(r);
 }
 
+static void do_handle(struct rng *r)
+{
+	struct lsw_handle_close_args close_args = { rnd(r) % 8, -1 };
+	struct lsw_handle_count_args count = { val(r) };
+	struct lsw_closed closed[LSW_MAX_CLOSED];
+	struct lsw_handle_id id;
+	struct lsw_handle_args h;
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		int fd = pick(r);
+
+		h = (struct lsw_handle_args){
+			.table = val(r), .index = rnd(r) % 16 ? rnd(r) % 8 : val(r), .fd = -1,
+			.type = rnd(r) % 64 ? 1 + rnd(r) % 3 : val(r), .count = val(r), .param = val(r),
+		};
+		id = (struct lsw_handle_id){ h.table, h.index };
+		switch (rnd(r) % 16) {
+		case 0: ioctl(fd, LSW_IOC_SERVER_CREATE_TABLE); break;
+		case 1:
+			if (rnd(r) % 8 == 0)
+				ioctl(fd, LSW_IOC_SERVER_DESTROY_TABLE, (unsigned long)val(r));
+			break;
+		case 2: ioctl(fd, LSW_IOC_SERVER_TAKE_HANDLE, bad(r, &h)); break;
+		case 3: ioctl(fd, LSW_IOC_SERVER_TAKE_NEXT_HANDLE, bad(r, &h)); break;
+		case 4: ioctl(fd, LSW_IOC_SERVER_RESERVE_HANDLE, bad(r, &id)); break;
+		case 5: ioctl(fd, LSW_IOC_SERVER_FREE_HANDLE, bad(r, &id)); break;
+		case 6: ioctl(fd, LSW_IOC_SERVER_COUNT_HANDLES, bad(r, &count)); break;
+		case 7: case 8: case 9: ioctl(fd, LSW_IOC_CREATE_HANDLE, bad(r, &h)); break;
+		case 10: ioctl(fd, LSW_IOC_SERVER_KEEP_HANDLE, bad(r, &id)); break;
+		case 11: ioctl(fd, LSW_IOC_SERVER_KEEP_HANDLES); break;
+		case 12: case 13: ioctl(fd, LSW_IOC_SERVER_GET_CLOSED, bad(r, closed)); break;
+		default:
+			if (rnd(r) % 4 == 0)	/* the one whose number we take is gone */
+				close_args.fd = __atomic_exchange_n(&fds[rnd(r) % NFDS], -1,
+								    __ATOMIC_RELAXED);
+			if (ioctl(fd, LSW_IOC_CLOSE_HANDLE, bad(r, &close_args)) && close_args.fd >= 0)
+				close(close_args.fd);
+			close_args.fd = -1;
+			break;
+		}
+		replace(r, h.fd);
+	}
+}
+
 static void do_call(struct rng *r)
 {
 	static __thread uint8_t buf[LSW_CALL_MAX_SIZE], out[LSW_CALL_MAX_SIZE];
@@ -238,14 +283,18 @@ static void do_call(struct rng *r)
 	struct lsw_call_args call = {
 		.request = bad(r, buf), .vecs = bad(r, vec), .reply = bad(r, out),
 		.reply_data = bad(r, out + 64), .reply_max = rnd(r) % 4 ? rnd(r) % 64 : val(r),
-		.count = rnd(r) % 16 ? rnd(r) % 4 : val(r), .flags = rnd(r) % 16 ? rnd(r) % 2 : val(r),
+		.count = rnd(r) % 16 ? rnd(r) % 4 : val(r), .flags = rnd(r) % 16 ? rnd(r) % 8 : val(r),
+		.fd = -1,
 		.sigmask = rnd(r) % 4 ? 0 : rnd(r) & ~(1ull << (SIGALRM - 1)),
 	};
+	struct lsw_closed closed[LSW_MAX_CLOSED];
 	struct lsw_serve_args serve = {
+		.closed = bad(r, closed), .late = rnd(r) % 8,
 		.reply = bad(r, buf), .reply_data = bad(r, buf), .request = bad(r, out),
 		.timeout = rnd(r) % 2000000,
 		.reply_size = rnd(r) % 16 ? rnd(r) % 2000 : val(r),
 		.request_max = rnd(r) % 64 ? sizeof(out) : val(r),
+		.reply_fd = rnd(r) % 2 ? 0 : pick(r) + 1,
 	};
 	struct epoll_event event = { .events = EPOLLIN | EPOLLOUT };
 	int fd = pick(r), i;
@@ -266,12 +315,22 @@ static void do_call(struct rng *r)
 			vec[i].base = bad(r, buf);
 			vec[i].size = rnd(r) % 16 ? rnd(r) % 300 : val(r);
 		}
+		if (call.flags & LSW_CALL_CLOSE) {
+			call.close = rnd(r) % 16 ? rnd(r) % 8 : val(r);
+			if (rnd(r) % 16)
+				call.flags &= ~LSW_CALL_FD;
+		}
 		ioctl(fd, LSW_IOC_CALL, bad(r, &call));
+		if (!(call.flags & LSW_CALL_CLOSE))
+			replace(r, call.fd);
 		break;
 	default:
 		for (i = 0; i < 64; i++) {
-			if (ioctl(fd, LSW_IOC_SERVER_SERVE, &serve) && errno != EFAULT)
+			if (ioctl(fd, rnd(r) % 16 ? LSW_IOC_SERVER_SERVE : LSW_IOC_SERVER_SERVE0, &serve) &&
+			    errno != EFAULT && errno != EOPNOTSUPP)
 				break;
+			serve.late = rnd(r) % 4 ? rnd(r) % 8 : val(r);
+			serve.reply_fd = rnd(r) % 2 ? 0 : pick(r) + 1;
 			if (rnd(r) % 16 == 0)
 				serve.id = rnd(r) % 8;
 		}
@@ -316,10 +375,11 @@ static void *thread(void *arg)
 	for (i = 0; ; i++) {
 		if (!(i & 63) && time(NULL) >= end)
 			return NULL;
-		switch (rnd(&r) % 25) {
+		switch (rnd(&r) % 28) {
 		case 22: case 23: do_timer(&r); break;
 		case 24: { uint32_t owner = rnd(&r) % 8; ioctl(dev.fd, LSW_IOC_ABANDON, &owner); break; }
 		case 16 ... 21: do_call(&r); break;
+		case 25 ... 27: do_handle(&r); break;
 		case 0: case 1: create(&r); break;
 		case 2: send_fd(pick(&r)); break;
 		case 3 ... 6: do_wait(&r); break;

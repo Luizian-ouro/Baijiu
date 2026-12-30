@@ -136,7 +136,7 @@ export PATH=$tmp_bin:$LSW_ROOT/bin:$bin:$PATH
 # ---- the prefixes ---------------------------------------------------
 
 check_status "no prefixes yet" 0 "$lsw" list
-check "and the list is empty" test -z "$("$lsw" list)"
+check "the default prefix is there from the start" sh -c '"$1" list | grep -q "^\* default"' sh "$lsw"
 check_status "create" 0 "$lsw" create work --winver 10
 check_status "the same name again is refused" 2 "$lsw" create work
 check_status "a name with a space" 1 "$lsw" create "bad name"

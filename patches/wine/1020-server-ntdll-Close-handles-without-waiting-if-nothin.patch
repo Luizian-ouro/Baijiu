@@ -1,0 +1,1035 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 09:25:17 +0000
+Subject: [PATCH] server, ntdll: Close handles without waiting if nothing can
+ notice it.
+
+Closing handles is a sixth to two fifths of the requests of most programs, and
+nearly always nobody needs the answer. With lsw.ko, the server can now name a
+handle along with the reply to the request that has made it. When the process
+closes such a handle, the module writes that down for the server and
+NtClose returns at once.
+
+Whoever gets to know that the handle has been closed has to find it so. So the
+module hands over the closed handles together with the next request, whichever
+process and thread it is from, and the server closes them before it looks
+at the request. It asks for them again when a file descriptor that it waits for
+is ready, because that may be the consequence of a close, too. It wakes up for
+its clock 60 times a second at the latest.
+
+That covers all that goes through the server. The server names only handles for
+which there is nothing else: events, semaphores, mutexes, threads, processes,
+tokens, directories and links of the object manager, registry keys, sections, and
+files and directories that have been opened only for reading. Not
+
+ - files that can be written to: whoever starts or opens the file next, maybe
+   without asking the server, would get ETXTBSY, or not the data on a network
+   file system;
+ - files that the last close may delete, and files with locks, as
+   NtQueryAttributesFile() and Linux programs look for themselves;
+ - devices, pipes, sockets, consoles, ports, jobs, debug objects: their
+   closing has effects on the other side;
+ - completion ports, timers and wait packets, whose waits are done by the module;
+ - directories that are watched, and files on removable media;
+ - keys of application hives, where the last one unloads the file;
+ - all files, while there are file system filters.
+
+It takes a handle back if one of these becomes true later on, or if it gets
+protected from being closed. A second NtClose() of the same handle, and one that
+the server hasn't named, is a request as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/server.c       | 30 +++++++----
+ dlls/ntdll/unix/sync.c         |  6 +++
+ dlls/ntdll/unix/unix_private.h |  1 +
+ include/wine/lsw.h             | 46 +++++++++++++++-
+ server/async.c                 |  3 ++
+ server/change.c                |  9 ++++
+ server/channel.c               | 96 ++++++++++++++++++++++++++++++++--
+ server/device.c                | 11 +++-
+ server/fd.c                    | 30 +++++++++++
+ server/file.c                  | 10 ++++
+ server/file.h                  |  5 ++
+ server/handle.c                | 74 +++++++++++++++++++++++++-
+ server/handle.h                |  4 ++
+ server/hive.c                  | 18 +++++--
+ server/inproc_sync.c           | 11 ++++
+ server/mapping.c               |  9 ++++
+ server/object.h                |  1 +
+ server/registry.c              |  9 ++++
+ server/registry.h              |  1 +
+ server/request.h               |  9 +++-
+ 20 files changed, 359 insertions(+), 24 deletions(-)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 8d5939c1..fa85bbf6 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -353,8 +353,9 @@ static inline BOOL use_channel( const struct __server_request_info *req )
+  *           channel_call
+  *
+  * Send a request and wait for the reply, with some signals blocked if there is a mask.
++ * If the request closes a handle and nobody can notice when, there is nothing to wait for.
+  */
+-static unsigned int channel_call( struct __server_request_info *req, const sigset_t *mask )
++static unsigned int channel_call( struct __server_request_info *req, const sigset_t *mask, HANDLE closed )
+ {
+     struct ntdll_thread_data *data = ntdll_get_thread_data();
+     struct lsw_call_args args;
+@@ -370,13 +371,21 @@ static unsigned int channel_call( struct __server_request_info *req, const sigse
+     args.fd         = LSW_NO_FD;
+     args.sigmask    = 0;
+     if (mask) memcpy( &args.sigmask, mask, sizeof(args.sigmask) );
+-    if (has_lsw_call_fds()) args.flags |= LSW_CALL_FD;
++    if ((UINT_PTR)closed >> 2 && (UINT_PTR)closed >> 2 < LSW_MAX_LATE && has_late_handles())
++    {
++        args.flags |= LSW_CALL_CLOSE;
++        args.close = (UINT_PTR)closed >> 2;
++    }
++    else if (has_lsw_call_fds()) args.flags |= LSW_CALL_FD;
+ 
+     ret = ioctl( data->channel_fd, LSW_IOC_CALL, &args );
+-    data->received_fd = args.fd;
++    if (args.flags & LSW_CALL_FD) data->received_fd = args.fd;
+ 
+     switch (ret)
+     {
++    case LSW_CALL_CLOSED:
++        memset( &req->u.reply, 0, sizeof(req->u.reply) );
++        return STATUS_SUCCESS;
+     case 0:
+         return req->u.reply.reply_header.error;
+     case LSW_CALL_DATA_FAULT:
+@@ -420,7 +429,7 @@ static void init_channel(void)
+ #else
+ 
+ static inline BOOL use_channel( const struct __server_request_info *req ) { return FALSE; }
+-static unsigned int channel_call( struct __server_request_info *req, const sigset_t *mask ) { return 0; }
++static unsigned int channel_call( struct __server_request_info *req, const sigset_t *mask, HANDLE closed ) { return 0; }
+ static void init_channel(void) { }
+ 
+ #endif
+@@ -429,9 +438,10 @@ static void init_channel(void) { }
+ /***********************************************************************
+  *           server_call
+  *
+- * Perform a server call, with some signals blocked if there is a mask.
++ * Perform a server call, with some signals blocked if there is a mask. If it is close_handle, the
++ * handle is an argument, too.
+  */
+-static unsigned int server_call( struct __server_request_info *req, const sigset_t *mask )
++static unsigned int server_call( struct __server_request_info *req, const sigset_t *mask, HANDLE closed )
+ {
+     struct ntdll_thread_data *data = ntdll_get_thread_data();
+     sigset_t old_set;
+@@ -444,7 +454,7 @@ static unsigned int server_call( struct __server_request_info *req, const sigset
+     FTRACE_BLOCK_START("req %s", req->name)
+     TRACE_(client)("%s start\n", req->name);
+     if (use_channel( req ))
+-        ret = channel_call( req, mask );
++        ret = channel_call( req, mask, closed );
+     else
+     {
+         if (mask) pthread_sigmask( SIG_BLOCK, mask, &old_set );
+@@ -465,7 +475,7 @@ static unsigned int server_call( struct __server_request_info *req, const sigset
+  */
+ unsigned int server_call_unlocked( void *req_ptr )
+ {
+-    return server_call( req_ptr, NULL );
++    return server_call( req_ptr, NULL, 0 );
+ }
+ 
+ 
+@@ -476,7 +486,7 @@ unsigned int server_call_unlocked( void *req_ptr )
+  */
+ unsigned int CDECL wine_server_call( void *req_ptr )
+ {
+-    return server_call( req_ptr, &server_block_set );
++    return server_call( req_ptr, &server_block_set, 0 );
+ }
+ 
+ 
+@@ -2326,7 +2336,7 @@ NTSTATUS close_object( HANDLE handle )
+     SERVER_START_REQ( close_handle )
+     {
+         req->handle = wine_server_obj_handle( handle );
+-        ret = wine_server_call( req );
++        ret = server_call( (struct __server_request_info *)req, NULL, handle );  /* signals are blocked */
+         wait = wine_server_ptr_handle( reply->wait );
+     }
+     SERVER_END_REQ;
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 1ebc7f17..620f705a 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -364,6 +364,12 @@ BOOL has_lsw_call_fds(void)
+     return !!(lsw_features & LSW_FEAT_CALL_FDS);
+ }
+ 
++/* does the server tell which handles can be closed without waiting for it? */
++BOOL has_late_handles(void)
++{
++    return !!(lsw_features & LSW_FEAT_LATE_CLOSE);
++}
++
+ /* everything about an object that doesn't change */
+ struct lsw_object
+ {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 82d90404..8f4dfb1b 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -312,6 +312,7 @@ extern int get_inproc_alert_fd(void);
+ extern BOOL has_lsw_calls(void);
+ extern BOOL has_lsw_bind(void);
+ extern BOOL has_lsw_call_fds(void);
++extern BOOL has_late_handles(void);
+ extern unsigned int server_wait_for_object( HANDLE handle, BOOL alertable, const LARGE_INTEGER *timeout );
+ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_call *call,
+                                               union apc_result *result );
+diff --git a/include/wine/lsw.h b/include/wine/lsw.h
+index 12ebadda..0bd45b17 100644
+--- a/include/wine/lsw.h
++++ b/include/wine/lsw.h
+@@ -81,6 +81,7 @@ struct ntsync_wait_args {
+ #define LSW_FEAT_BIND		(1u << 8)	/* LSW_IOC_BIND */
+ #define LSW_FEAT_CALL_FDS	(1u << 9)	/* files that come with replies */
+ #define LSW_FEAT_HANDLES	(1u << 10)	/* LSW_IOC_CREATE_HANDLE */
++#define LSW_FEAT_LATE_CLOSE	(1u << 11)	/* LSW_CALL_CLOSE */
+ 
+ struct lsw_version_args {
+ 	__u32 abi;
+@@ -281,6 +282,7 @@ struct lsw_call_vec {
+ 
+ #define LSW_CALL_SIGMASK	0x1		/* block signals in the meantime */
+ #define LSW_CALL_FD		0x2		/* there is a place for a file */
++#define LSW_CALL_CLOSE		0x4		/* closes a handle, not together with LSW_CALL_FD */
+ 
+ #define LSW_NO_FD		(-1)
+ #define LSW_FD_LOST		(-2)	/* too many files are open, for example */
+@@ -293,12 +295,17 @@ struct lsw_call_args {
+ 	__u32 reply_max;	/* size of reply_data; the rest is dropped */
+ 	__u32 count;
+ 	__u32 flags;
+-	__s32 fd;		/* with LSW_CALL_FD; set only if there is a file */
++	union {
++		__s32 fd;	/* with LSW_CALL_FD; set only if there is a file */
++		__u32 close;	/* with LSW_CALL_CLOSE: number of the handle */
++	};
+ 	__u64 sigmask;		/* with LSW_CALL_SIGMASK */
+ };
+ 
+ /* LSW_IOC_CALL returns this if only reply_data could not be written to */
+ #define LSW_CALL_DATA_FAULT	1
++/* and this if it was enough to take note of the handle to close; there is no reply */
++#define LSW_CALL_CLOSED		2
+ 
+ struct lsw_channel_args {
+ 	__u64 cookie;		/* comes with each request */
+@@ -322,6 +329,38 @@ struct lsw_serve_args {
+ 	__u32 id;		/* the channel to reply to, or 0; out: that of the request */
+ 	__u32 event;		/* out: LSW_SERVE_* */
+ 	__u32 reply_fd;		/* a file for the caller, plus 1; or 0 */
++	/* the rest exists with LSW_FEAT_LATE_CLOSE only */
++	__u64 closed;		/* struct lsw_closed[LSW_MAX_CLOSED] */
++	__u32 closed_count;	/* out */
++	__u32 late;		/* number of a handle to be closed late, or 0 */
++};
++#define LSW_SERVE_ARGS_SIZE0	64		/* without LSW_FEAT_LATE_CLOSE */
++
++/*
++ * Closing handles without waiting for the server (LSW_FEAT_LATE_CLOSE).
++ *
++ * Often nobody can tell whether a handle has been closed already or is going to
++ * be before the server does anything else.  The server knows for which ones
++ * that is so, and names them with the reply that brings them to the client, by
++ * a number below LSW_MAX_LATE.  Only a process with a table of handles can have
++ * such.  When a request to close one is made with LSW_CALL_CLOSE and its number,
++ * LSW_IOC_CALL returns LSW_CALL_CLOSED at once.  For other handles, it is a
++ * request like all others.
++ *
++ * What has been closed comes with everything that LSW_IOC_SERVER_SERVE returns,
++ * and has been closed before that request was made.  When the server has been
++ * told about its other file, and has looked what is ready there, it has to use
++ * LSW_IOC_SERVER_GET_CLOSED before it does anything about it, because it may
++ * have happened after a handle was closed.  LSW_IOC_SERVER_KEEP_HANDLE is for
++ * when the server changes its mind.  Handles that have been closed before are
++ * returned by the next LSW_IOC_SERVER_GET_CLOSED then.
++ */
++#define LSW_MAX_LATE		0x4000
++#define LSW_MAX_CLOSED		128
++
++struct lsw_closed {
++	__u32 table;
++	__u32 handle;		/* its number */
+ };
+ 
+ /*
+@@ -408,6 +447,11 @@ struct lsw_handle_count_args {
+ #define LSW_IOC_SERVER_RESERVE_HANDLE	_IOW (LSW_IOC_MAGIC, 0x40, struct lsw_handle_id)
+ #define LSW_IOC_SERVER_FREE_HANDLE	_IOW (LSW_IOC_MAGIC, 0x41, struct lsw_handle_id)
+ #define LSW_IOC_SERVER_COUNT_HANDLES	_IOWR(LSW_IOC_MAGIC, 0x42, struct lsw_handle_count_args)
++/* takes struct lsw_closed[LSW_MAX_CLOSED], returns how many of them have been set */
++#define LSW_IOC_SERVER_GET_CLOSED	_IO  (LSW_IOC_MAGIC, 0x43)
++#define LSW_IOC_SERVER_KEEP_HANDLE	_IOW (LSW_IOC_MAGIC, 0x44, struct lsw_handle_id)
++#define LSW_IOC_SERVER_KEEP_HANDLES	_IO  (LSW_IOC_MAGIC, 0x45)	/* of all tables */
++#define LSW_IOC_SERVER_SERVE0		_IOC(_IOC_READ | _IOC_WRITE, LSW_IOC_MAGIC, 0x30, LSW_SERVE_ARGS_SIZE0)
+ 
+ /* on a channel */
+ #define LSW_IOC_CALL			_IOW (LSW_IOC_MAGIC, 0x38, struct lsw_call_args)
+diff --git a/server/async.c b/server/async.c
+index f637897d..eb9a4b67 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -345,6 +345,9 @@ struct async *create_async( struct fd *fd, struct thread *thread, const struct a
+     if (data->event && !(event = get_event_obj( thread->process, data->event, EVENT_MODIFY_STATE )))
+         return NULL;
+ 
++    /* closing the file or key can end it */
++    if (thread == current) disable_late_close( thread->process, data->handle );
++
+     if (!(async = alloc_object( &async_ops )))
+     {
+         if (event) release_object( event );
+diff --git a/server/change.c b/server/change.c
+index 2308c587..0fcba8f1 100644
+--- a/server/change.c
++++ b/server/change.c
+@@ -377,6 +377,15 @@ static int dir_close_handle( struct object *obj, struct process *process, obj_ha
+     return 1;  /* ok to close */
+ }
+ 
++/* can the process close a new handle for this file without waiting for us? */
++int can_close_dir_late( struct object *obj )
++{
++    struct dir *dir = (struct dir *)obj;
++
++    return obj->ops == &dir_ops && !dir->filter && list_empty( &dir->kernel_object ) &&
++           can_close_fd_late( dir->fd );
++}
++
+ static void dir_destroy( struct object *obj )
+ {
+     struct change_record *record;
+diff --git a/server/channel.c b/server/channel.c
+index c6a043e3..2ec77639 100644
+--- a/server/channel.c
++++ b/server/channel.c
+@@ -58,6 +58,12 @@
+ 
+ static int server_fd = -1;
+ 
++/* The processes that have a table for their own handles, by the number of the table. */
++static struct process **table_users;
++static unsigned int nb_table_users;
++
++static obj_handle_t late_handle;  /* that the current thread can close without waiting for us */
++
+ /* the reply to the last request, it goes out with the next wait */
+ static struct
+ {
+@@ -69,6 +75,7 @@ static struct
+     obj_handle_t         handle;    /* that the fd belongs to */
+     struct object       *fd_owner;  /* keeps the fd open, NULL if it is ours */
+     struct process      *process;   /* that gets the fd */
++    unsigned int         late;      /* number of a handle for LSW_CALL_CLOSE */
+ } pending = { .fd = -1 };
+ 
+ C_ASSERT( sizeof(union generic_request) == LSW_CALL_HEADER );
+@@ -130,6 +137,7 @@ void send_channel_reply( const union generic_reply *reply )
+     pending.reply = *reply;
+     pending.data  = current->reply_data;
+     pending.size  = current->reply_size;
++    pending.late  = late_handle >> 2;
+     current->reply_data = NULL;
+ }
+ 
+@@ -141,6 +149,55 @@ void close_channel( struct thread *thread )
+     thread->channel = 0;
+ }
+ 
++/* Close the handles that clients have left to us.  Whoever knows that they are closed must find it so, which
++ * makes this the first thing to do before everything that may have been caused by one of them. */
++static void close_handles( const struct lsw_closed *closed, unsigned int count )
++{
++    unsigned int i;
++
++    for (i = 0; i < count; i++)
++        if (closed[i].table < nb_table_users && table_users[closed[i].table])
++            close_late_handle( table_users[closed[i].table], closed[i].handle << 2 );
++}
++
++void close_late_handles(void)
++{
++    struct lsw_closed closed[LSW_MAX_CLOSED];
++    int count;
++
++    if (server_fd == -1 || !has_late_handles()) return;
++    if ((count = ioctl( server_fd, LSW_IOC_SERVER_GET_CLOSED, closed )) > 0) close_handles( closed, count );
++}
++
++int can_be_late( obj_handle_t handle )
++{
++    return has_late_handles() && handle < LSW_MAX_LATE << 2;
++}
++
++/* the current thread gets to know this handle with the reply to its request */
++void offer_late_handle( obj_handle_t handle )
++{
++    late_handle = handle;
++}
++
++/* the client has to wait for us when it closes this handle; it may have closed it already */
++void keep_late_handle( struct process *process, obj_handle_t handle )
++{
++    struct lsw_handle_id args = { .table = process->client_table, .index = handle >> 2 };
++
++    if (pending.late == args.index) pending.late = 0;
++    if (late_handle == handle && current && process == current->process) late_handle = 0;
++    else if (args.table && ioctl( server_fd, LSW_IOC_SERVER_KEEP_HANDLE, &args ) == -1) close_late_handles();
++}
++
++/* the same for all handles that there are */
++void keep_all_late_handles(void)
++{
++    late_handle = 0;
++    pending.late = 0;
++    if (server_fd != -1 && has_late_handles()) ioctl( server_fd, LSW_IOC_SERVER_KEEP_HANDLES );
++}
++
+ /* wait for a request and handle it; returns whether there is something to do for the epoll fd */
+ int serve_channels( const struct timespec *timeout )
+ {
+@@ -149,6 +206,8 @@ int serve_channels( const struct timespec *timeout )
+         union generic_request req;
+         char                  data[LSW_CALL_MAX_SIZE];
+     } buffer;
++    static struct lsw_closed closed[LSW_MAX_CLOSED];
++    const unsigned int request = has_late_handles() ? LSW_IOC_SERVER_SERVE : LSW_IOC_SERVER_SERVE0;
+     struct lsw_serve_args args;
+     struct thread *thread;
+     int ret;
+@@ -163,6 +222,8 @@ int serve_channels( const struct timespec *timeout )
+         args.reply_size  = pending.size;
+         args.request     = (uintptr_t)&buffer;
+         args.request_max = sizeof(buffer);
++        args.closed      = (uintptr_t)closed;
++        args.late        = pending.late;
+         args.timeout     = timeout ? timeout->tv_sec * (__u64)1000000000 + timeout->tv_nsec : ~(__u64)0;
+         if (pending.fd != -1)
+         {
+@@ -171,7 +232,7 @@ int serve_channels( const struct timespec *timeout )
+             if (!pending.fd_owner || pending.fd_owner->refcount == 1) args.timeout = 0;
+         }
+ 
+-        ret = ioctl( server_fd, LSW_IOC_SERVER_SERVE, &args );
++        ret = ioctl( server_fd, request, &args );
+         if (ret != -1 || errno != EOPNOTSUPP || pending.fd == -1) break;
+ 
+         /* it isn't a file that can go this way; this may end the process, and with it the reply */
+@@ -189,6 +250,7 @@ int serve_channels( const struct timespec *timeout )
+     set_current_time();
+     if (ret == -1) return 0;
+ 
++    close_handles( closed, args.closed_count );
+     if (args.event == LSW_SERVE_POLL) return 1;
+     if (args.event != LSW_SERVE_REQUEST) return 0;
+ 
+@@ -200,22 +262,41 @@ int serve_channels( const struct timespec *timeout )
+         fatal_protocol_error( thread, "bad size %u of request %d\n",
+                               args.request_size, thread->req.request_header.req );
+     else
++    {
++        late_handle = 0;
+         call_channel_request( thread, buffer.data + sizeof(buffer.req) );
++    }
+     release_object( thread );
+     return 0;
+ }
+ 
+-unsigned int create_client_table(void)
++unsigned int create_client_table( struct process *process )
+ {
+     int id;
+ 
+     if (server_fd == -1 || !has_lsw_handles()) return 0;
+-    if ((id = ioctl( server_fd, LSW_IOC_SERVER_CREATE_TABLE )) > 0) return id;
+-    return 0;
++    if ((id = ioctl( server_fd, LSW_IOC_SERVER_CREATE_TABLE )) <= 0) return 0;
++    if (id >= nb_table_users)
++    {
++        unsigned int count = max( id + 1, nb_table_users * 2 );
++        struct process **users = realloc( table_users, count * sizeof(*users) );
++
++        if (!users)
++        {
++            ioctl( server_fd, LSW_IOC_SERVER_DESTROY_TABLE, (unsigned long)id );
++            return 0;
++        }
++        memset( users + nb_table_users, 0, (count - nb_table_users) * sizeof(*users) );
++        table_users = users;
++        nb_table_users = count;
++    }
++    table_users[id] = process;
++    return id;
+ }
+ 
+ void destroy_client_table( unsigned int table )
+ {
++    table_users[table] = NULL;
+     ioctl( server_fd, LSW_IOC_SERVER_DESTROY_TABLE, (unsigned long)table );
+ }
+ 
+@@ -314,8 +395,13 @@ int has_channels(void) { return 0; }
+ int add_channel_fd( int fd, struct object *owner, obj_handle_t handle ) { return 0; }
+ void send_channel_reply( const union generic_reply *reply ) { }
+ void close_channel( struct thread *thread ) { }
++void close_late_handles(void) { }
++int can_be_late( obj_handle_t handle ) { return 0; }
++void offer_late_handle( obj_handle_t handle ) { }
++void keep_late_handle( struct process *process, obj_handle_t handle ) { }
++void keep_all_late_handles(void) { }
+ int serve_channels( const struct timespec *timeout ) { return 1; }
+-unsigned int create_client_table(void) { return 0; }
++unsigned int create_client_table( struct process *process ) { return 0; }
+ void destroy_client_table( unsigned int table ) { }
+ struct object *take_client_object( unsigned int table, int *index, int next, unsigned int *access ) { return NULL; }
+ int reserve_client_handle( unsigned int table, int index ) { return 0; }
+diff --git a/server/device.c b/server/device.c
+index c4247991..6d4d2e1f 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -1259,12 +1259,21 @@ static void set_notify_mask( struct device_manager *manager, unsigned int mask )
+     manager->notify_mask = mask;
+ }
+ 
++int has_file_filters(void)
++{
++    return !list_empty( &filter_managers );
++}
++
+ /* let all programs know which file operations are of interest */
+ static void set_filter_mask( struct device_manager *manager, unsigned __int64 mask )
+ {
+     unsigned __int64 *shared, masks[2] = { 0, 0 };
+ 
+-    if (mask && !manager->filter_mask) list_add_tail( &filter_managers, &manager->filter_entry );
++    if (mask && !manager->filter_mask)
++    {
++        if (!has_file_filters()) keep_all_late_handles();
++        list_add_tail( &filter_managers, &manager->filter_entry );
++    }
+     if (!mask && manager->filter_mask) list_remove( &manager->filter_entry );
+     manager->filter_mask = mask;
+ 
+diff --git a/server/fd.c b/server/fd.c
+index e36eab5b..93f27cc6 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -649,6 +649,8 @@ static inline void main_loop_epoll(void)
+             pollfd[user].revents = events[i].events;
+         }
+ 
++        if (ret > 0) close_late_handles();
++
+         /* read events from the pollfd array, as set_fd_events may modify them */
+         for (i = 0; i < ret; i++)
+         {
+@@ -2312,6 +2314,12 @@ static int is_profile_link( const char *name )
+     return ret;
+ }
+ 
++/* the file will be deleted by the last one that is closed */
++static void delete_on_last_close( struct fd *fd )
++{
++    if (list_head( &fd->inode->open ) != list_tail( &fd->inode->open )) keep_all_late_handles();
++}
++
+ /* open() wrapper that returns a struct fd with no fd user set */
+ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
+                     int flags, mode_t *mode, unsigned int access,
+@@ -2499,6 +2507,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+ 
+         fd->closed->disp_flags = (options & FILE_DELETE_ON_CLOSE) ?
+             FILE_DISPOSITION_DELETE : 0;
++        if (options & FILE_DELETE_ON_CLOSE) delete_on_last_close( fd );
+         if (flags & O_TRUNC)
+         {
+             if (S_ISDIR(st.st_mode))
+@@ -2628,6 +2637,26 @@ int is_fd_removable( struct fd *fd )
+     return (fd->inode && fd->inode->device->removable && !fd->section);
+ }
+ 
++/* can a process close a new handle for this file without waiting for us? */
++/* That's for what nobody can notice who doesn't ask us, which many system calls of the clients don't.  A file
++ * that is open for writing can't be started as a program, and the next one is in a hurry to read what is new.
++ * The last one that is closed takes the file with it if it is to be deleted. */
++int can_close_fd_late( struct fd *fd )
++{
++    struct fd *other;
++    int flags;
++
++    /* everything but files and directories may have somebody at the other end, and media can be ejected */
++    if (!fd->inode || fd->inode->device->removable || fd->section || (fd->access & DELETE)) return 0;
++    if (!list_empty( &fd->locks ) || !list_empty( &fd->inode->closed )) return 0;
++    if (async_queued( &fd->read_q ) || async_queued( &fd->write_q ) || async_queued( &fd->wait_q )) return 0;
++    if (has_file_filters()) return 0;
++    LIST_FOR_EACH_ENTRY( other, &fd->inode->open, struct fd, inode_entry )
++        if (other->closed->disp_flags & FILE_DISPOSITION_DELETE) return 0;
++
++    return (flags = fcntl( fd->unix_fd, F_GETFL )) != -1 && (flags & O_ACCMODE) == O_RDONLY;
++}
++
+ /* the file holds the contents of a file of a driver, which is told when it's not used any more */
+ void set_fd_section( struct fd *fd, struct object *section, WCHAR *nt_name, data_size_t len )
+ {
+@@ -3360,6 +3389,7 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
+     fd->closed->disp_flags =
+         (flags & (FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS)) |
+         ((fd->options & FILE_DELETE_ON_CLOSE) ? FILE_DISPOSITION_DELETE : 0);
++    if (fd->closed->disp_flags & FILE_DISPOSITION_DELETE) delete_on_last_close( fd );
+ }
+ 
+ /* check if name is another hard link to the file, and not another way to write the same name */
+diff --git a/server/file.c b/server/file.c
+index 3b180401..69acde78 100644
+--- a/server/file.c
++++ b/server/file.c
+@@ -862,6 +862,15 @@ int get_file_unix_fd( struct file *file )
+     return get_unix_fd( file->fd );
+ }
+ 
++/* can the process close a new handle for this file without waiting for us? */
++int can_close_file_late( struct object *obj )
++{
++    struct file *file = (struct file *)obj;
++
++    if (obj->ops != &file_ops) return can_close_dir_late( obj );
++    return list_empty( &file->kernel_object ) && can_close_fd_late( file->fd );
++}
++
+ /* open a file that only gets mapped */
+ struct file *open_file_for_mapping( const char *name, data_size_t len, struct unicode_str nt_name )
+ {
+@@ -944,6 +953,7 @@ DECL_HANDLER(lock_file)
+ {
+     struct file *file;
+ 
++    disable_late_close( current->process, req->handle );  /* it takes the locks away */
+     if ((file = get_file_obj( current->process, req->handle, 0 )))
+     {
+         reply->handle = lock_fd( file->fd, req->offset, req->count, req->shared, req->wait );
+diff --git a/server/file.h b/server/file.h
+index 8e1d3c11..443db38b 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -101,6 +101,7 @@ extern client_ptr_t get_fd_map_address( struct fd *fd );
+ extern void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t size );
+ extern int is_same_file_fd( struct fd *fd1, struct fd *fd2 );
+ extern int is_fd_removable( struct fd *fd );
++extern int can_close_fd_late( struct fd *fd );
+ extern void set_fd_section( struct fd *fd, struct object *section, WCHAR *nt_name, data_size_t len );
+ extern struct object *get_fd_section( struct fd *fd );
+ extern int check_fd_events( struct fd *fd, int events );
+@@ -177,6 +178,7 @@ extern struct file *get_file_obj( struct process *process, obj_handle_t handle,
+                                   unsigned int access );
+ extern struct file *open_file_for_mapping( const char *name, data_size_t len, struct unicode_str nt_name );
+ extern int get_file_unix_fd( struct file *file );
++extern int can_close_file_late( struct object *obj );
+ extern struct file *create_file_for_fd( int fd, unsigned int access, unsigned int sharing );
+ extern struct file *create_file_for_fd_obj( struct fd *fd, unsigned int access, unsigned int sharing );
+ extern struct file *create_section_file( struct fd *fd, unsigned int access, struct object *section,
+@@ -194,6 +196,7 @@ extern struct security_descriptor *get_file_sd( struct object *obj, struct fd *f
+ 
+ struct memory_view;
+ 
++extern int can_close_mapping_late( struct object *obj );
+ extern void init_memory(void);
+ extern int create_temp_file( file_pos_t size );
+ extern int grow_file( int unix_fd, file_pos_t new_size );
+@@ -248,6 +251,7 @@ extern struct object *create_console_device( struct object *root, const struct u
+ extern struct object *create_socket_device( struct object *root, const struct unicode_str *name,
+                                               unsigned int attr, const struct security_descriptor *sd );
+ extern int is_driver_device( struct object *obj );
++extern int has_file_filters(void);
+ extern obj_handle_t *close_wait_handle;
+ extern int check_driver_device_access( struct object *obj, const struct unicode_str *name, unsigned int attributes,
+                                        unsigned int *access );
+@@ -287,6 +291,7 @@ struct dir_cache_entry
+ extern void release_dir_cache_entry( struct dir_cache_entry *client );
+ extern void do_change_notify( int unix_fd );
+ extern void sigio_callback(void);
++extern int can_close_dir_late( struct object *obj );
+ extern struct object *create_dir_obj( struct fd *fd, unsigned int access, mode_t mode,
+                                       const struct security_descriptor *sd );
+ extern struct dir *get_dir_obj( struct process *process, obj_handle_t handle, unsigned int access );
+diff --git a/server/handle.c b/server/handle.c
+index 865cf3b0..18bbb2a1 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -44,6 +44,7 @@ struct handle_entry
+ {
+     struct object *ptr;       /* object */
+     unsigned int   access;    /* access rights */
++    unsigned int   late;      /* the process can close it without waiting for us */
+ };
+ 
+ struct handle_table
+@@ -224,6 +225,30 @@ static void handle_table_destroy( struct object *obj )
+     free( table->entries );
+ }
+ 
++/* Is there nothing that could tell, without a request to us, when a handle for this object gets closed? */
++/* Requests don't matter, because all handles that have been closed before them are closed first. */
++static int can_close_late( struct object *obj )
++{
++    const struct type_descr *type = obj->ops->type;
++
++    if (type == &file_type) return can_close_file_late( obj );
++    if (type == &key_type) return can_close_key_late( obj );
++    if (type == &mapping_type) return can_close_mapping_late( obj );
++    if (obj->ops->close_handle != no_close_handle) return 0;
++    return type == &event_type || type == &mutex_type || type == &semaphore_type ||
++           type == &keyed_event_type || type == &thread_type || type == &process_type ||
++           type == &token_type || type == &directory_type || type == &symlink_type;
++}
++
++/* let the process that a new handle is for close it without waiting for us, if that is possible */
++static void allow_late_close( struct process *process, struct handle_entry *entry, obj_handle_t handle )
++{
++    if (!process->client_table || !current || process != current->process) return;
++    if (!can_be_late( handle ) || !can_close_late( entry->ptr )) return;
++    entry->late = 1;
++    offer_late_handle( handle );
++}
++
+ /* add an object that comes from the client's table */
+ static struct handle_entry *add_client_handle( struct process *process, int index, struct object *obj,
+                                                unsigned int access )
+@@ -237,6 +262,7 @@ static struct handle_entry *add_client_handle( struct process *process, int inde
+     assert( !entry->ptr );
+     entry->ptr    = grab_object_for_handle( obj );
+     entry->access = access & obj->ops->type->valid_access;  /* it can be anything */
++    entry->late   = 0;
+     return entry;
+ }
+ 
+@@ -251,6 +277,8 @@ static struct handle_entry *take_client_handle( struct process *process, int *in
+     if (!(obj = take_client_object( process->client_table, index, next, &access ))) return NULL;
+     if (!(entry = add_client_handle( process, *index, obj, access )))
+         free_client_handle( process->client_table, *index );
++    else
++        allow_late_close( process, entry, local_index_to_handle( *index ));
+     release_object( obj );
+     return entry;
+ }
+@@ -286,7 +314,7 @@ unsigned int get_client_handle_table( struct process *process )
+         table->flag = LOCAL_HANDLE;
+         process->local_handles = table;
+     }
+-    if (!(id = create_client_table())) return 0;
++    if (!(id = create_client_table( process ))) return 0;
+     for (i = 0; i <= table->last; i++)  /* these have been inherited */
+     {
+         if (!table->entries[i].ptr || reserve_client_handle( id, i )) continue;
+@@ -401,6 +429,7 @@ static obj_handle_t alloc_entry( struct handle_table *table, void *obj, unsigned
+     table->free = i + 1;
+     entry->ptr    = grab_object_for_handle( obj );
+     entry->access = access;
++    entry->late   = 0;
+     return index_to_handle(i) | table->flag;
+ }
+ 
+@@ -409,6 +438,7 @@ static obj_handle_t alloc_handle_entry( struct process *process, void *ptr,
+                                         unsigned int access, unsigned int attr )
+ {
+     struct object *obj = ptr;
++    obj_handle_t handle;
+ 
+     assert( !(access & RESERVED_ALL) );
+     if (attr & OBJ_INHERIT) access |= RESERVED_INHERIT;
+@@ -417,7 +447,9 @@ static obj_handle_t alloc_handle_entry( struct process *process, void *ptr,
+         set_error( STATUS_PROCESS_IS_TERMINATING );
+         return 0;
+     }
+-    return alloc_entry( process->handles, obj, access );
++    if ((handle = alloc_entry( process->handles, obj, access )))
++        allow_late_close( process, process->handles->entries + handle_to_index( handle ), handle );
++    return handle;
+ }
+ 
+ /* allocate a handle for an object, incrementing its refcount */
+@@ -538,6 +570,7 @@ static void inherit_handle( struct process *parent, const struct handle_table *p
+     if (dst[index].ptr) return;
+     grab_object_for_handle( src->ptr );
+     dst[index] = *src;
++    dst[index].late = 0;
+     table->last = max( table->last, index );
+ }
+ 
+@@ -579,6 +612,7 @@ static struct handle_table *copy_table( struct process *process, struct process
+             for (i = 0; i <= table->last; i++, ptr++)
+             {
+                 if (!ptr->ptr) continue;
++                ptr->late = 0;
+                 if (ptr->access & RESERVED_INHERIT) grab_object_for_handle( ptr->ptr );
+                 else ptr->ptr = NULL; /* don't inherit this entry */
+             }
+@@ -611,6 +645,12 @@ unsigned int close_handle( struct process *process, obj_handle_t handle )
+     int index;
+ 
+     if (!(entry = get_handle( process, handle ))) return STATUS_INVALID_HANDLE;
++    if (entry->late)
++    {
++        keep_late_handle( process, handle );
++        if (!(entry = get_handle( process, handle ))) return STATUS_INVALID_HANDLE;
++        entry->late = 0;
++    }
+     if (entry->access & RESERVED_CLOSE_PROTECT) return STATUS_HANDLE_NOT_CLOSABLE;
+     obj = entry->ptr;
+     if (!obj->ops->close_handle( obj, process, handle )) return STATUS_HANDLE_NOT_CLOSABLE;
+@@ -625,6 +665,17 @@ unsigned int close_handle( struct process *process, obj_handle_t handle )
+     return STATUS_SUCCESS;
+ }
+ 
++/* close a handle that the process doesn't have any more */
++void close_late_handle( struct process *process, obj_handle_t handle )
++{
++    struct handle_entry *entry = get_handle( process, handle );
++
++    if (!entry || !entry->late) return;
++    if (debug_level) fprintf( stderr, "%04x: *close late* handle=%04x\n", get_process_id( process ), handle );
++    entry->late = 0;
++    close_handle( process, handle );
++}
++
+ /* retrieve the object corresponding to one of the magic pseudo-handles */
+ static inline struct object *get_magic_handle( obj_handle_t handle )
+ {
+@@ -646,6 +697,24 @@ static inline struct object *get_magic_handle( obj_handle_t handle )
+     }
+ }
+ 
++/* From now on, something happens when the handle is closed for which the client has to wait. */
++/* The handle may not be valid any more after this. */
++void disable_late_close( struct process *process, obj_handle_t handle )
++{
++    struct handle_entry *entry;
++
++    if (!process->client_table || !has_late_handles() || get_magic_handle( handle )) return;
++    if (!(entry = get_handle( process, handle ))) return;
++    if (entry->late)
++    {
++        keep_late_handle( process, handle );
++        if ((entry = get_handle( process, handle ))) entry->late = 0;
++    }
++    /* there is no way to find the others that this object may have; those of a key don't matter */
++    if (entry && entry->ptr->handle_count > 1 && entry->ptr->ops->type != &key_type &&
++        can_close_late( entry->ptr )) keep_all_late_handles();
++}
++
+ /* retrieve the object corresponding to a handle, incrementing its refcount */
+ struct object *get_handle_obj( struct process *process, obj_handle_t handle,
+                                unsigned int access, const struct object_ops *ops )
+@@ -756,6 +825,7 @@ static int set_handle_flags( struct process *process, obj_handle_t handle,
+         if (mask) set_error( STATUS_ACCESS_DENIED );
+         return 0;
+     }
++    if (mask & HANDLE_FLAG_PROTECT_FROM_CLOSE) disable_late_close( process, handle );
+     if (!(entry = get_handle( process, handle )))
+     {
+         set_error( STATUS_INVALID_HANDLE );
+diff --git a/server/handle.h b/server/handle.h
+index b61bc0ea..63941316 100644
+--- a/server/handle.h
++++ b/server/handle.h
+@@ -26,6 +26,7 @@
+ #include "wine/server_protocol.h"
+ 
+ struct process;
++struct object;
+ struct object_ops;
+ struct type_descr;
+ struct namespace;
+@@ -41,6 +42,9 @@ extern obj_handle_t alloc_handle_no_access_check( struct process *process, void
+                                                   unsigned int access, unsigned int attr );
+ extern void use_kernel_handles( struct process *process );
+ extern unsigned int close_handle( struct process *process, obj_handle_t handle );
++extern void close_late_handle( struct process *process, obj_handle_t handle );
++extern void disable_late_close( struct process *process, obj_handle_t handle );
++extern int can_close_key_late( struct object *obj );
+ extern struct object *get_handle_obj( struct process *process, obj_handle_t handle,
+                                       unsigned int access, const struct object_ops *ops );
+ extern int is_kernel_process( struct process *process );
+diff --git a/server/hive.c b/server/hive.c
+index 58fefa3b..d11debc4 100644
+--- a/server/hive.c
++++ b/server/hive.c
+@@ -1181,14 +1181,23 @@ static int unload_hive( struct hive *hive, int force )
+     return 1;
+ }
+ 
+-/* called before a handle gets closed; some hives go away with the last one */
++/* does the key belong to a hive that goes away with the last handle? */
++int is_temporary_hive( struct key *key )
++{
++    struct hive *hive;
++
++    if (key->shm->flags & KEY_DELETED) return 0;
++    if (!(hive = get_key_hive( key )) || hive->filename) return 0;
++    return (hive->flags & REG_APP_HIVE) || hive->unload_event;
++}
++
++/* called before a handle gets closed */
+ void check_hive_handles( struct key *key )
+ {
+     struct hive *hive;
+ 
+-    if (key->shm->flags & KEY_DELETED) return;
+-    if (!(hive = get_key_hive( key )) || hive->filename) return;
+-    if (!(hive->flags & REG_APP_HIVE) && !hive->unload_event) return;
++    if (!is_temporary_hive( key )) return;
++    hive = get_key_hive( key );
+     if (count_handles( hive->key, 2 ) > 1) return;
+     unload_hive( hive, 1 );
+ }
+@@ -1510,6 +1519,7 @@ DECL_HANDLER(unload_registry)
+                 if (hive->unload_event) release_object( hive->unload_event );
+                 hive->unload_event = (struct event *)grab_object( event );
+                 reset_event( event );
++                keep_all_late_handles();
+                 set_error( STATUS_PENDING );
+             }
+         }
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index 4c9ecfe5..6da33b9a 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -135,6 +135,12 @@ int has_lsw_call_fds(void)
+     return !!(lsw_features & LSW_FEAT_CALL_FDS);
+ }
+ 
++/* can clients close handles without waiting for us? */
++int has_late_handles(void)
++{
++    return !!(lsw_features & LSW_FEAT_LATE_CLOSE);
++}
++
+ struct inproc_sync
+ {
+     struct object          obj;  /* object header */
+@@ -589,6 +595,11 @@ int has_lsw_call_fds(void)
+     return 0;
+ }
+ 
++int has_late_handles(void)
++{
++    return 0;
++}
++
+ int has_lsw_handles(void)
+ {
+     return 0;
+diff --git a/server/mapping.c b/server/mapping.c
+index a42f97c0..fe46b3ee 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1470,6 +1470,15 @@ static struct fd *mapping_get_fd( struct object *obj )
+     return (struct fd *)grab_object( mapping->fd );
+ }
+ 
++/* can the process close a new handle for this section without waiting for us? */
++int can_close_mapping_late( struct object *obj )
++{
++    struct mapping *mapping = (struct mapping *)obj;
++
++    if (!list_empty( &mapping->kernel_object )) return 0;
++    return !(mapping->flags & SEC_FILE) || (mapping->fd && can_close_fd_late( mapping->fd ));
++}
++
+ static struct list *mapping_get_kernel_obj_list( struct object *obj )
+ {
+     struct mapping *mapping = (struct mapping *)obj;
+diff --git a/server/object.h b/server/object.h
+index d1806a29..4f70b41c 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -253,6 +253,7 @@ extern int get_inproc_device_fd(void);
+ extern int create_lsw_server(void);
+ extern int has_lsw_call_fds(void);
+ extern int has_lsw_handles(void);
++extern int has_late_handles(void);
+ extern int get_inproc_sync_fd( struct inproc_sync *sync );
+ extern int inproc_event_state( struct object *obj );
+ extern struct inproc_sync *create_inproc_timer_sync( int manual );
+diff --git a/server/registry.c b/server/registry.c
+index b37dec9b..e6eb0b3c 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -1256,6 +1256,14 @@ static int key_close_handle( struct object *obj, struct process *process, obj_ha
+     return 1;  /* ok to close */
+ }
+ 
++/* can the process close a new handle for this key without waiting for us? */
++int can_close_key_late( struct object *obj )
++{
++    struct key *real = get_real_key( (struct key *)obj );
++
++    return !real || !is_temporary_hive( real );
++}
++
+ static void key_destroy( struct object *obj )
+ {
+     struct list *ptr;
+@@ -3520,6 +3528,7 @@ DECL_HANDLER(set_registry_notification)
+     struct notify *notify;
+     struct notify_wait *wait;
+ 
++    disable_late_close( current->process, req->async.handle );
+     if (!(key = get_notify_key( req->async.handle ))) return;
+     if (req->second && !(second = get_notify_key( req->second ))) goto done;
+     if (!(wait = mem_alloc( sizeof(*wait) ))) goto done;
+diff --git a/server/registry.h b/server/registry.h
+index 36ee5b54..56491c18 100644
+--- a/server/registry.h
++++ b/server/registry.h
+@@ -230,6 +230,7 @@ extern void begin_hive_changes( struct hive *hive );
+ extern void end_hive_changes(void);
+ extern int load_prefix_hive( const char *filename, struct key *key );
+ extern void init_app_hives( struct key *key );
++extern int is_temporary_hive( struct key *key );
+ extern void check_hive_handles( struct key *key );
+ extern void record_change( struct key *key, enum registry_change change, const struct unicode_str *name,
+                            unsigned int type, const void *data, data_size_t len );
+diff --git a/server/request.h b/server/request.h
+index 7117f3e4..eeb8dced 100644
+--- a/server/request.h
++++ b/server/request.h
+@@ -65,14 +65,21 @@ extern int serve_channels( const struct timespec *timeout );
+ extern int add_channel_fd( int fd, struct object *owner, obj_handle_t handle );
+ extern void send_channel_reply( const union generic_reply *reply );
+ extern void close_channel( struct thread *thread );
++extern void close_late_handles(void);
+ 
+ /* tables for the handles of clients, functions return 0 if they fail */
+-extern unsigned int create_client_table(void);
++extern unsigned int create_client_table( struct process *process );
+ extern void destroy_client_table( unsigned int table );
+ extern struct object *take_client_object( unsigned int table, int *index, int next, unsigned int *access );
+ extern int reserve_client_handle( unsigned int table, int index );
+ extern void free_client_handle( unsigned int table, int index );
+ extern unsigned int count_client_handles( unsigned int table, const struct type_descr *type );
++
++/* handles that clients can close without waiting for us */
++extern int can_be_late( obj_handle_t handle );
++extern void offer_late_handle( obj_handle_t handle );
++extern void keep_late_handle( struct process *process, obj_handle_t handle );
++extern void keep_all_late_handles(void);
+ extern timeout_t monotonic_counter(void);
+ extern void open_master_socket(void);
+ extern void close_master_socket( timeout_t timeout );
+-- 
+2.43.0
+

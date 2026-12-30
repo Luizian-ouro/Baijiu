@@ -1,0 +1,1827 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 09:41:29 +0000
+Subject: [PATCH] ntdsapi: Implement the functions for names, let the others
+ fail.
+
+The functions that take service principal names and distinguished names
+apart or put them together, those for mangled names and for credentials
+don't need a domain controller. All others fail like on a computer that
+isn't a member of a domain, instead of ending the program.
+
+wlanapi: The functions for an interface fail with ERROR_NOT_FOUND, since
+the list of interfaces is empty. WlanReasonCodeToString returns a text.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdsapi/Makefile.in     |   6 +-
+ dlls/ntdsapi/names.c         | 760 +++++++++++++++++++++++++++++++++++
+ dlls/ntdsapi/ntdsapi.c       |  15 -
+ dlls/ntdsapi/ntdsapi.spec    | 162 ++++----
+ dlls/ntdsapi/stubs.c         | 137 +++++++
+ dlls/ntdsapi/tests/ntdsapi.c | 214 ++++++++++
+ dlls/wlanapi/Makefile.in     |   1 +
+ dlls/wlanapi/iface.c         | 129 ++++++
+ dlls/wlanapi/main.c          |  25 ++
+ dlls/wlanapi/tests/wlanapi.c |  35 ++
+ dlls/wlanapi/wlanapi.spec    |  70 ++--
+ include/ntdsapi.h            |  48 +++
+ include/wlanapi.h            |   5 +
+ 13 files changed, 1487 insertions(+), 120 deletions(-)
+ create mode 100644 dlls/ntdsapi/names.c
+ create mode 100644 dlls/ntdsapi/stubs.c
+ create mode 100644 dlls/wlanapi/iface.c
+
+diff --git a/dlls/ntdsapi/Makefile.in b/dlls/ntdsapi/Makefile.in
+index e12827ac..50a75390 100644
+--- a/dlls/ntdsapi/Makefile.in
++++ b/dlls/ntdsapi/Makefile.in
+@@ -1,8 +1,10 @@
+ MODULE    = ntdsapi.dll
+ IMPORTLIB = ntdsapi
+-IMPORTS   = user32
++IMPORTS   = rpcrt4 user32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+ SOURCES = \
+-	ntdsapi.c
++	names.c \
++	ntdsapi.c \
++	stubs.c
+diff --git a/dlls/ntdsapi/names.c b/dlls/ntdsapi/names.c
+new file mode 100644
+index 00000000..bfe39895
+--- /dev/null
++++ b/dlls/ntdsapi/names.c
+@@ -0,0 +1,760 @@
++/*
++ * Service principal names, distinguished names and credentials
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "winnls.h"
++#include "rpc.h"
++#include "ntdsapi.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntdsapi);
++
++static WCHAR *strnAtoW( const char *str, DWORD len, DWORD *lenW )
++{
++    WCHAR *ret;
++
++    *lenW = MultiByteToWideChar( CP_ACP, 0, str, len, NULL, 0 );
++    if ((ret = malloc( (*lenW + 1) * sizeof(WCHAR) )))
++    {
++        MultiByteToWideChar( CP_ACP, 0, str, len, ret, *lenW );
++        ret[*lenW] = 0;
++    }
++    return ret;
++}
++
++/* returns FALSE without enough memory */
++static BOOL strAtoW( const char *str, WCHAR **ret )
++{
++    DWORD len;
++
++    *ret = NULL;
++    return !str || (*ret = strnAtoW( str, strlen(str), &len ));
++}
++
++/* copies a part of a name with a terminating null character, size is the size of the buffer */
++static BOOL copy_part( const WCHAR *str, DWORD len, DWORD *size, void *buf, BOOL ansi )
++{
++    DWORD count, avail;
++
++    if (!size || !*size || !buf) return TRUE;
++    avail = *size;
++    count = ansi ? WideCharToMultiByte( CP_ACP, 0, str, len, NULL, 0, NULL, NULL ) : len;
++    *size = count + 1;
++    if (avail <= count) return FALSE;
++
++    if (ansi)
++    {
++        WideCharToMultiByte( CP_ACP, 0, str, len, buf, count, NULL, NULL );
++        ((char *)buf)[count] = 0;
++    }
++    else
++    {
++        memcpy( buf, str, len * sizeof(WCHAR) );
++        ((WCHAR *)buf)[len] = 0;
++    }
++    return TRUE;
++}
++
++static DWORD crack_spn( const WCHAR *spn, DWORD *class_size, void *class, DWORD *service_size, void *service,
++                        DWORD *instance_size, void *instance, USHORT *port, BOOL ansi )
++{
++    const WCHAR *inst, *inst_end, *serv, *serv_end, *p;
++    DWORD number = 0;
++    BOOL ret;
++
++    /* class/instance[:port][/service] */
++    if (!(p = wcschr( spn, '/' )) || p == spn) return ERROR_INVALID_PARAMETER;
++    inst = p + 1;
++    if (!(inst_end = wcschr( inst, '/' ))) inst_end = inst + wcslen( inst );
++    serv = *inst_end ? inst_end + 1 : NULL;
++    serv_end = serv ? serv + wcslen( serv ) : NULL;
++    if (serv && (serv == serv_end || wcschr( serv, '/' ))) return ERROR_INVALID_PARAMETER;
++
++    for (p = inst; p < inst_end && *p != ':'; p++) ;
++    if (p < inst_end)
++    {
++        const WCHAR *digit;
++
++        if (p + 1 == inst_end) return ERROR_INVALID_PARAMETER;
++        for (digit = p + 1; digit < inst_end; digit++)
++        {
++            if (*digit < '0' || *digit > '9') return ERROR_INVALID_PARAMETER;
++            if ((number = number * 10 + *digit - '0') > 0xffff) return ERROR_INVALID_PARAMETER;
++        }
++        inst_end = p;
++    }
++    if (inst == inst_end) return ERROR_INVALID_PARAMETER;
++    if (!serv)
++    {
++        serv = inst;
++        serv_end = inst_end;
++    }
++
++    ret = copy_part( spn, inst - 1 - spn, class_size, class, ansi );
++    ret &= copy_part( serv, serv_end - serv, service_size, service, ansi );
++    ret &= copy_part( inst, inst_end - inst, instance_size, instance, ansi );
++    if (port) *port = number;
++    return ret ? ERROR_SUCCESS : ERROR_BUFFER_OVERFLOW;
++}
++
++/***********************************************************************
++ *             DsCrackSpnW (NTDSAPI.@)
++ */
++DWORD WINAPI DsCrackSpnW( const WCHAR *spn, DWORD *class_size, WCHAR *class, DWORD *service_size, WCHAR *service,
++                          DWORD *instance_size, WCHAR *instance, USHORT *port )
++{
++    TRACE( "(%s, %p, %p, %p, %p, %p, %p, %p)\n", debugstr_w(spn), class_size, class, service_size, service,
++           instance_size, instance, port );
++
++    if (!spn) return ERROR_INVALID_PARAMETER;
++    return crack_spn( spn, class_size, class, service_size, service, instance_size, instance, port, FALSE );
++}
++
++/***********************************************************************
++ *             DsCrackSpnA (NTDSAPI.@)
++ */
++DWORD WINAPI DsCrackSpnA( const char *spn, DWORD *class_size, char *class, DWORD *service_size, char *service,
++                          DWORD *instance_size, char *instance, USHORT *port )
++{
++    WCHAR *spnW;
++    DWORD ret;
++
++    TRACE( "(%s, %p, %p, %p, %p, %p, %p, %p)\n", debugstr_a(spn), class_size, class, service_size, service,
++           instance_size, instance, port );
++
++    if (!spn) return ERROR_INVALID_PARAMETER;
++    if (!strAtoW( spn, &spnW )) return ERROR_NOT_ENOUGH_MEMORY;
++    ret = crack_spn( spnW, class_size, class, service_size, service, instance_size, instance, port, TRUE );
++    free( spnW );
++    return ret;
++}
++
++/***********************************************************************
++ *             DsClientMakeSpnForTargetServerA (NTDSAPI.@)
++ */
++DWORD WINAPI DsClientMakeSpnForTargetServerA( const char *class, const char *name, DWORD *size, char *spn )
++{
++    DWORD len;
++
++    TRACE( "(%s, %s, %p, %p)\n", debugstr_a(class), debugstr_a(name), size, spn );
++
++    if (!class || !name || !size) return ERROR_INVALID_PARAMETER;
++    len = strlen(class) + 1 + strlen(name) + 1;
++    if (*size < len)
++    {
++        *size = len;
++        return ERROR_BUFFER_OVERFLOW;
++    }
++    *size = len;
++    strcpy( spn, class );
++    strcat( spn, "/" );
++    strcat( spn, name );
++    return ERROR_SUCCESS;
++}
++
++static void free_spn_array( DWORD count, void **spn )
++{
++    if (!spn) return;
++    while (count) free( spn[--count] );
++    free( spn );
++}
++
++/***********************************************************************
++ *             DsFreeSpnArrayW (NTDSAPI.@)
++ */
++void WINAPI DsFreeSpnArrayW( DWORD count, WCHAR **spn )
++{
++    TRACE( "(%lu, %p)\n", count, spn );
++
++    free_spn_array( count, (void **)spn );
++}
++
++/***********************************************************************
++ *             DsFreeSpnArrayA (NTDSAPI.@)
++ */
++void WINAPI DsFreeSpnArrayA( DWORD count, char **spn )
++{
++    TRACE( "(%lu, %p)\n", count, spn );
++
++    free_spn_array( count, (void **)spn );
++}
++
++/***********************************************************************
++ *             DsGetSpnW (NTDSAPI.@)
++ */
++DWORD WINAPI DsGetSpnW( DS_SPN_NAME_TYPE type, const WCHAR *class, const WCHAR *service, USHORT port,
++                        USHORT count, const WCHAR **instances, const USHORT *ports, DWORD *spn_count, WCHAR ***ret_spn )
++{
++    BOOL host = type == DS_SPN_DNS_HOST || type == DS_SPN_DN_HOST || type == DS_SPN_NB_HOST;
++    WCHAR *computer = NULL, **spn = NULL;
++    const WCHAR *name;
++    DWORD i, size, ret;
++
++    TRACE( "(%d, %s, %s, %u, %u, %p, %p, %p, %p)\n", type, debugstr_w(class), debugstr_w(service), port, count,
++           instances, ports, spn_count, ret_spn );
++
++    if (!spn_count || !ret_spn) return ERROR_INVALID_PARAMETER;
++    *spn_count = 0;
++    *ret_spn = NULL;
++    if (type > DS_SPN_SERVICE || !class || !*class || wcschr( class, '/' )) return ERROR_INVALID_PARAMETER;
++    if (host ? service != NULL : (!service || !*service)) return ERROR_INVALID_PARAMETER;
++    if (count && !instances) return ERROR_INVALID_PARAMETER;
++    /* the computer has no distinguished name */
++    if (type == DS_SPN_DN_HOST && !count) return ERROR_NO_SUCH_DOMAIN;
++
++    if (!count)
++    {
++        COMPUTER_NAME_FORMAT format = type == DS_SPN_NB_HOST || type == DS_SPN_NB_DOMAIN ?
++                                      ComputerNameNetBIOS : ComputerNameDnsFullyQualified;
++        size = 0;
++        GetComputerNameExW( format, NULL, &size );
++        if (!(computer = malloc( (size + 1) * sizeof(WCHAR) ))) return ERROR_NOT_ENOUGH_MEMORY;
++        if (!GetComputerNameExW( format, computer, &size ))
++        {
++            ret = GetLastError();
++            goto done;
++        }
++    }
++
++    ret = ERROR_NOT_ENOUGH_MEMORY;
++    if (!(spn = calloc( max( count, 1 ), sizeof(*spn) ))) goto done;
++    for (i = 0; i < max( count, 1 ); i++)
++    {
++        USHORT p = !count ? port : ports ? ports[i] : 0;
++
++        name = count ? instances[i] : computer;
++        if (!name || !*name || wcschr( name, '/' ))
++        {
++            ret = ERROR_INVALID_PARAMETER;
++            goto done;
++        }
++        size = 0;
++        if (host) ret = DsMakeSpnW( class, name, NULL, p, NULL, &size, NULL );
++        else ret = DsMakeSpnW( class, service, name, p, NULL, &size, NULL );
++        if (ret != ERROR_BUFFER_OVERFLOW) goto done;
++        if (!(spn[i] = malloc( size * sizeof(WCHAR) )))
++        {
++            ret = ERROR_NOT_ENOUGH_MEMORY;
++            goto done;
++        }
++        if (host) ret = DsMakeSpnW( class, name, NULL, p, NULL, &size, spn[i] );
++        else ret = DsMakeSpnW( class, service, name, p, NULL, &size, spn[i] );
++        if (ret) goto done;
++    }
++    *spn_count = max( count, 1 );
++    *ret_spn = spn;
++    spn = NULL;
++
++done:
++    free( computer );
++    free_spn_array( max( count, 1 ), (void **)spn );
++    return ret;
++}
++
++/***********************************************************************
++ *             DsGetSpnA (NTDSAPI.@)
++ */
++DWORD WINAPI DsGetSpnA( DS_SPN_NAME_TYPE type, const char *class, const char *service, USHORT port,
++                        USHORT count, const char **instances, const USHORT *ports, DWORD *spn_count, char ***ret_spn )
++{
++    WCHAR *classW = NULL, *serviceW = NULL, **instancesW = NULL, **spnW = NULL;
++    DWORD i, size, countW = 0, ret = ERROR_NOT_ENOUGH_MEMORY;
++    char **spn = NULL;
++
++    TRACE( "(%d, %s, %s, %u, %u, %p, %p, %p, %p)\n", type, debugstr_a(class), debugstr_a(service), port, count,
++           instances, ports, spn_count, ret_spn );
++
++    if (!spn_count || !ret_spn) return ERROR_INVALID_PARAMETER;
++    *spn_count = 0;
++    *ret_spn = NULL;
++    if (count && !instances) return ERROR_INVALID_PARAMETER;
++
++    if (!strAtoW( class, &classW ) || !strAtoW( service, &serviceW )) goto done;
++    if (count)
++    {
++        if (!(instancesW = calloc( count, sizeof(*instancesW) ))) goto done;
++        for (i = 0; i < count; i++) if (!strAtoW( instances[i], &instancesW[i] )) goto done;
++    }
++    if ((ret = DsGetSpnW( type, classW, serviceW, port, count, (const WCHAR **)instancesW, ports, &countW, &spnW )))
++        goto done;
++
++    ret = ERROR_NOT_ENOUGH_MEMORY;
++    if (!(spn = calloc( countW, sizeof(*spn) ))) goto done;
++    for (i = 0; i < countW; i++)
++    {
++        size = WideCharToMultiByte( CP_ACP, 0, spnW[i], -1, NULL, 0, NULL, NULL );
++        if (!(spn[i] = malloc( size ))) goto done;
++        WideCharToMultiByte( CP_ACP, 0, spnW[i], -1, spn[i], size, NULL, NULL );
++    }
++    *spn_count = countW;
++    *ret_spn = spn;
++    spn = NULL;
++    ret = ERROR_SUCCESS;
++
++done:
++    free_spn_array( countW, (void **)spn );
++    free_spn_array( countW, (void **)spnW );
++    if (instancesW) free_spn_array( count, (void **)instancesW );
++    free( serviceW );
++    free( classW );
++    return ret;
++}
++
++/* Values in distinguished names, RFC 2253 */
++
++static BOOL is_special( WCHAR ch )
++{
++    return ch && wcschr( L",=+<>#;\"\\", ch );
++}
++
++static int hex_digit( WCHAR ch )
++{
++    if (ch >= '0' && ch <= '9') return ch - '0';
++    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
++    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
++    return -1;
++}
++
++/* returns the length of the quoted value */
++static DWORD quote_value( const WCHAR *str, DWORD len, WCHAR *out )
++{
++    BOOL quote = FALSE;
++    DWORD i, count = 0;
++
++    for (i = 0; i < len; i++)
++        if (is_special( str[i] ) || str[i] == '\n' || str[i] == '\r') quote = TRUE;
++    if (len && (str[0] == ' ' || str[len - 1] == ' ')) quote = TRUE;
++    if (!quote)
++    {
++        if (out) memcpy( out, str, len * sizeof(WCHAR) );
++        return len;
++    }
++
++    if (out) out[count] = '"';
++    count++;
++    for (i = 0; i < len; i++)
++    {
++        if (str[i] == '"' || str[i] == '\\')
++        {
++            if (out) out[count] = '\\';
++            count++;
++        }
++        if (out) out[count] = str[i];
++        count++;
++    }
++    if (out) out[count] = '"';
++    return count + 1;
++}
++
++/* returns the length of the unquoted value, ~0u if the value is wrong */
++static DWORD unquote_value( const WCHAR *str, DWORD len, WCHAR *out )
++{
++    DWORD i = 0, count = 0;
++    BOOL quoted;
++
++    while (i < len && str[i] == ' ') i++;
++    if (i == len) return 0;
++
++    if (str[i] == '#')  /* the bytes of a BER value */
++    {
++        if (++i == len || (len - i) % 2) return ~0u;
++        for (; i < len; i += 2)
++        {
++            if (hex_digit( str[i] ) < 0 || hex_digit( str[i + 1] ) < 0) return ~0u;
++            if (out) out[count] = hex_digit( str[i] ) * 16 + hex_digit( str[i + 1] );
++            count++;
++        }
++        return count;
++    }
++
++    if ((quoted = str[i] == '"')) i++;
++    for (; i < len; i++)
++    {
++        WCHAR ch = str[i];
++
++        if (quoted && ch == '"') break;
++        if (ch == '\\')
++        {
++            if (++i == len) return ~0u;
++            ch = str[i];
++            if (i + 1 < len && hex_digit( ch ) >= 0 && hex_digit( str[i + 1] ) >= 0)
++                ch = hex_digit( ch ) * 16 + hex_digit( str[++i] );
++            else if (!quoted && !is_special( ch ) && ch != ' ') return ~0u;
++        }
++        else if (!quoted && is_special( ch )) return ~0u;
++        if (out) out[count] = ch;
++        count++;
++    }
++    if (quoted)
++    {
++        if (i++ == len) return ~0u;
++        while (i < len && str[i] == ' ') i++;
++        if (i < len) return ~0u;
++    }
++    return count;
++}
++
++/***********************************************************************
++ *             DsQuoteRdnValueW (NTDSAPI.@)
++ */
++DWORD WINAPI DsQuoteRdnValueW( DWORD len, const WCHAR *value, DWORD *size, WCHAR *quoted )
++{
++    DWORD needed, avail;
++
++    TRACE( "(%s, %p, %p)\n", debugstr_wn(value, len), size, quoted );
++
++    if ((!value && len) || !size) return ERROR_INVALID_PARAMETER;
++    needed = quote_value( value, len, NULL );
++    avail = quoted ? *size : 0;
++    *size = needed;
++    if (!quoted && !needed) return ERROR_SUCCESS;
++    if (avail < needed) return ERROR_BUFFER_OVERFLOW;
++    quote_value( value, len, quoted );
++    return ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *             DsUnquoteRdnValueW (NTDSAPI.@)
++ */
++DWORD WINAPI DsUnquoteRdnValueW( DWORD len, const WCHAR *quoted, DWORD *size, WCHAR *value )
++{
++    DWORD needed, avail;
++
++    TRACE( "(%s, %p, %p)\n", debugstr_wn(quoted, len), size, value );
++
++    if ((!quoted && len) || !size) return ERROR_INVALID_PARAMETER;
++    if ((needed = unquote_value( quoted, len, NULL )) == ~0u) return ERROR_INVALID_PARAMETER;
++    avail = value ? *size : 0;
++    *size = needed;
++    if (avail < needed) return ERROR_BUFFER_OVERFLOW;
++    if (needed) unquote_value( quoted, len, value );
++    return ERROR_SUCCESS;
++}
++
++static DWORD convert_value( DWORD (WINAPI *func)( DWORD, const WCHAR *, DWORD *, WCHAR * ),
++                            DWORD len, const char *str, DWORD *size, char *out )
++{
++    DWORD ret, lenW, sizeW = 0, needed, avail;
++    WCHAR *strW, *outW = NULL;
++
++    if ((!str && len) || !size) return ERROR_INVALID_PARAMETER;
++    if (!(strW = strnAtoW( str, len, &lenW ))) return ERROR_NOT_ENOUGH_MEMORY;
++    ret = func( lenW, strW, &sizeW, NULL );
++    if (ret == ERROR_BUFFER_OVERFLOW)
++    {
++        if ((outW = malloc( sizeW * sizeof(WCHAR) ))) ret = func( lenW, strW, &sizeW, outW );
++        else ret = ERROR_NOT_ENOUGH_MEMORY;
++    }
++    if (!ret)
++    {
++        needed = sizeW ? WideCharToMultiByte( CP_ACP, 0, outW, sizeW, NULL, 0, NULL, NULL ) : 0;
++        avail = out ? *size : 0;
++        *size = needed;
++        if (avail < needed) ret = ERROR_BUFFER_OVERFLOW;
++        else if (needed) WideCharToMultiByte( CP_ACP, 0, outW, sizeW, out, needed, NULL, NULL );
++    }
++    free( outW );
++    free( strW );
++    return ret;
++}
++
++/***********************************************************************
++ *             DsQuoteRdnValueA (NTDSAPI.@)
++ */
++DWORD WINAPI DsQuoteRdnValueA( DWORD len, const char *value, DWORD *size, char *quoted )
++{
++    TRACE( "(%s, %p, %p)\n", debugstr_an(value, len), size, quoted );
++
++    return convert_value( DsQuoteRdnValueW, len, value, size, quoted );
++}
++
++/***********************************************************************
++ *             DsUnquoteRdnValueA (NTDSAPI.@)
++ */
++DWORD WINAPI DsUnquoteRdnValueA( DWORD len, const char *quoted, DWORD *size, char *value )
++{
++    TRACE( "(%s, %p, %p)\n", debugstr_an(quoted, len), size, value );
++
++    return convert_value( DsUnquoteRdnValueW, len, quoted, size, value );
++}
++
++/***********************************************************************
++ *             DsGetRdnW (NTDSAPI.@)
++ */
++DWORD WINAPI DsGetRdnW( const WCHAR **dn, DWORD *dn_len, const WCHAR **key, DWORD *key_len,
++                        const WCHAR **value, DWORD *value_len )
++{
++    const WCHAR *p, *end, *key_start, *key_end, *val_start, *val_end;
++    BOOL quoted = FALSE;
++
++    if (!dn || !*dn || !dn_len || !key || !key_len || !value || !value_len) return ERROR_INVALID_PARAMETER;
++
++    TRACE( "(%s)\n", debugstr_wn(*dn, *dn_len) );
++
++    p = *dn;
++    end = p + *dn_len;
++    /* the rest that an earlier call returned starts with the separator */
++    while (p < end && *p == ' ') p++;
++    if (p < end && (*p == ',' || *p == ';')) p++;
++    while (p < end && *p == ' ') p++;
++    if (p == end)
++    {
++        *dn = end;
++        *dn_len = *key_len = *value_len = 0;
++        return ERROR_SUCCESS;
++    }
++
++    key_start = p;
++    while (p < end && *p != '=') if (wcschr( L",;+\"\\<>#", *p++ )) return ERROR_DS_NAME_UNPARSEABLE;
++    if (p == end) return ERROR_DS_NAME_UNPARSEABLE;
++    key_end = p++;
++    while (key_end > key_start && key_end[-1] == ' ') key_end--;
++    if (key_end == key_start) return ERROR_DS_NAME_UNPARSEABLE;
++
++    while (p < end && *p == ' ') p++;
++    for (val_start = val_end = p; p < end; p++)
++    {
++        if (*p == '"') quoted = !quoted;
++        else if (*p == '\\')
++        {
++            if (++p == end) return ERROR_DS_NAME_UNPARSEABLE;
++        }
++        else if (!quoted && (*p == ',' || *p == ';')) break;
++        else if (!quoted && *p == ' ') continue;  /* spaces at the end don't count */
++        val_end = p + 1;
++    }
++    if (quoted || val_start == val_end) return ERROR_DS_NAME_UNPARSEABLE;
++
++    *key = key_start;
++    *key_len = key_end - key_start;
++    *value = val_start;
++    *value_len = val_end - val_start;
++    *dn = p;
++    *dn_len = end - p;
++    return ERROR_SUCCESS;
++}
++
++/* The directory service renames deleted objects to "name<LF>DEL:guid", and to
++ * "name<LF>CNF:guid" if there is another object with the same name. */
++
++/***********************************************************************
++ *             DsCrackUnquotedMangledRdnW (NTDSAPI.@)
++ */
++BOOL WINAPI DsCrackUnquotedMangledRdnW( const WCHAR *rdn, DWORD len, GUID *guid, DS_MANGLE_FOR *type )
++{
++    DS_MANGLE_FOR found;
++    WCHAR buffer[37];
++    DWORD i;
++    GUID id;
++
++    TRACE( "(%s, %p, %p)\n", debugstr_wn(rdn, len), guid, type );
++
++    if (!rdn) return FALSE;
++    for (i = 0; i < len && rdn[i] != '\n'; i++) ;
++    if (len - i < 5 + 36) return FALSE;
++    if (!wcsncmp( rdn + i, L"\nDEL:", 5 )) found = DS_MANGLE_OBJECT_RDN_FOR_DELETION;
++    else if (!wcsncmp( rdn + i, L"\nCNF:", 5 )) found = DS_MANGLE_OBJECT_RDN_FOR_NAME_CONFLICT;
++    else return FALSE;
++
++    memcpy( buffer, rdn + i + 5, 36 * sizeof(WCHAR) );
++    buffer[36] = 0;
++    if (UuidFromStringW( buffer, &id )) return FALSE;
++    if (guid) *guid = id;
++    if (type) *type = found;
++    return TRUE;
++}
++
++/***********************************************************************
++ *             DsCrackUnquotedMangledRdnA (NTDSAPI.@)
++ */
++BOOL WINAPI DsCrackUnquotedMangledRdnA( const char *rdn, DWORD len, GUID *guid, DS_MANGLE_FOR *type )
++{
++    WCHAR *rdnW;
++    DWORD lenW;
++    BOOL ret;
++
++    if (!rdn || !(rdnW = strnAtoW( rdn, len, &lenW ))) return FALSE;
++    ret = DsCrackUnquotedMangledRdnW( rdnW, lenW, guid, type );
++    free( rdnW );
++    return ret;
++}
++
++/***********************************************************************
++ *             DsIsMangledRdnValueW (NTDSAPI.@)
++ */
++BOOL WINAPI DsIsMangledRdnValueW( const WCHAR *value, DWORD len, DS_MANGLE_FOR wanted )
++{
++    DS_MANGLE_FOR type;
++    WCHAR *unquoted;
++    DWORD count;
++    BOOL ret;
++
++    TRACE( "(%s, %d)\n", debugstr_wn(value, len), wanted );
++
++    if (!value) return FALSE;
++    /* quoted values are allowed, too */
++    if ((count = unquote_value( value, len, NULL )) == ~0u)
++        ret = DsCrackUnquotedMangledRdnW( value, len, NULL, &type );
++    else
++    {
++        if (!(unquoted = malloc( (count + 1) * sizeof(WCHAR) ))) return FALSE;
++        unquote_value( value, len, unquoted );
++        ret = DsCrackUnquotedMangledRdnW( unquoted, count, NULL, &type );
++        free( unquoted );
++    }
++    return ret && (type == wanted || wanted == DS_MANGLE_UNKNOWN);
++}
++
++/***********************************************************************
++ *             DsIsMangledRdnValueA (NTDSAPI.@)
++ */
++BOOL WINAPI DsIsMangledRdnValueA( const char *value, DWORD len, DS_MANGLE_FOR wanted )
++{
++    WCHAR *valueW;
++    DWORD lenW;
++    BOOL ret;
++
++    if (!value || !(valueW = strnAtoW( value, len, &lenW ))) return FALSE;
++    ret = DsIsMangledRdnValueW( valueW, lenW, wanted );
++    free( valueW );
++    return ret;
++}
++
++/***********************************************************************
++ *             DsIsMangledDnW (NTDSAPI.@)
++ */
++BOOL WINAPI DsIsMangledDnW( const WCHAR *dn, DS_MANGLE_FOR wanted )
++{
++    DWORD len, key_len, value_len;
++    const WCHAR *key, *value;
++
++    TRACE( "(%s, %d)\n", debugstr_w(dn), wanted );
++
++    if (!dn) return FALSE;
++    len = wcslen( dn );
++    if (DsGetRdnW( &dn, &len, &key, &key_len, &value, &value_len ) || !key_len) return FALSE;
++    return DsIsMangledRdnValueW( value, value_len, wanted );
++}
++
++/***********************************************************************
++ *             DsIsMangledDnA (NTDSAPI.@)
++ */
++BOOL WINAPI DsIsMangledDnA( const char *dn, DS_MANGLE_FOR wanted )
++{
++    WCHAR *dnW;
++    BOOL ret;
++
++    if (!dn || !strAtoW( dn, &dnW )) return FALSE;
++    ret = DsIsMangledDnW( dnW, wanted );
++    free( dnW );
++    return ret;
++}
++
++/***********************************************************************
++ *             DsMakePasswordCredentialsW (NTDSAPI.@)
++ */
++DWORD WINAPI DsMakePasswordCredentialsW( const WCHAR *user, const WCHAR *domain, const WCHAR *password, HANDLE *ret )
++{
++    SEC_WINNT_AUTH_IDENTITY_W *id;
++    SIZE_T user_len, domain_len, password_len;
++    WCHAR *p;
++
++    TRACE( "(%s, %s, password, %p)\n", debugstr_w(user), debugstr_w(domain), ret );
++
++    if (!ret) return ERROR_INVALID_PARAMETER;
++    *ret = NULL;
++    if (!user && !domain && !password) return ERROR_SUCCESS;  /* the credentials of the user */
++    if (!user) return ERROR_INVALID_PARAMETER;
++
++    user_len = wcslen( user );
++    domain_len = domain ? wcslen( domain ) : 0;
++    password_len = password ? wcslen( password ) : 0;
++    if (!(id = malloc( sizeof(*id) + (user_len + domain_len + password_len + 3) * sizeof(WCHAR) )))
++        return ERROR_NOT_ENOUGH_MEMORY;
++
++    p = (WCHAR *)(id + 1);
++    id->User = memcpy( p, user, (user_len + 1) * sizeof(WCHAR) );
++    id->UserLength = user_len;
++    p += user_len + 1;
++    id->Domain = memcpy( p, domain ? domain : L"", (domain_len + 1) * sizeof(WCHAR) );
++    id->DomainLength = domain_len;
++    p += domain_len + 1;
++    id->Password = memcpy( p, password ? password : L"", (password_len + 1) * sizeof(WCHAR) );
++    id->PasswordLength = password_len;
++    id->Flags = SEC_WINNT_AUTH_IDENTITY_UNICODE;
++    *ret = id;
++    return ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *             DsMakePasswordCredentialsA (NTDSAPI.@)
++ */
++DWORD WINAPI DsMakePasswordCredentialsA( const char *user, const char *domain, const char *password, HANDLE *handle )
++{
++    WCHAR *userW = NULL, *domainW = NULL, *passwordW = NULL;
++    DWORD ret = ERROR_NOT_ENOUGH_MEMORY;
++
++    if (strAtoW( user, &userW ) && strAtoW( domain, &domainW ) && strAtoW( password, &passwordW ))
++        ret = DsMakePasswordCredentialsW( userW, domainW, passwordW, handle );
++    if (passwordW) SecureZeroMemory( passwordW, wcslen( passwordW ) * sizeof(WCHAR) );
++    free( passwordW );
++    free( domainW );
++    free( userW );
++    return ret;
++}
++
++/***********************************************************************
++ *             DsFreePasswordCredentials (NTDSAPI.@)
++ */
++void WINAPI DsFreePasswordCredentials( HANDLE handle )
++{
++    SEC_WINNT_AUTH_IDENTITY_W *id = handle;
++
++    TRACE( "(%p)\n", handle );
++
++    if (!id) return;
++    SecureZeroMemory( id->Password, id->PasswordLength * sizeof(WCHAR) );
++    free( id );
++}
++
++/***********************************************************************
++ *             DsUnBindW (NTDSAPI.@)
++ */
++DWORD WINAPI DsUnBindW( HANDLE *handle )
++{
++    TRACE( "(%p)\n", handle );
++
++    if (!handle) return ERROR_INVALID_PARAMETER;
++    /* documented: always works. DsBind never returns a handle. */
++    *handle = NULL;
++    return ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *             DsUnBindA (NTDSAPI.@)
++ */
++DWORD WINAPI DsUnBindA( HANDLE *handle )
++{
++    return DsUnBindW( handle );
++}
+diff --git a/dlls/ntdsapi/ntdsapi.c b/dlls/ntdsapi/ntdsapi.c
+index be8689f5..b76ffdcc 100644
+--- a/dlls/ntdsapi/ntdsapi.c
++++ b/dlls/ntdsapi/ntdsapi.c
+@@ -214,21 +214,6 @@ DWORD WINAPI DsMakeSpnA(LPCSTR svc_class, LPCSTR svc_name,
+     return ret;
+ }
+ 
+-/***********************************************************************
+- *             DsMakeSpnA (NTDSAPI.@)
+- */
+-DWORD WINAPI DsGetSpnA(DS_SPN_NAME_TYPE ServType, LPCSTR Servlass, LPCSTR ServName,
+-                       USHORT InstPort, USHORT nInstanceNames,
+-                       LPCSTR *pInstanceNames, const USHORT *pInstancePorts,
+-                       DWORD *pSpn, LPSTR **pszSpn)
+-{
+-    FIXME("(%d,%s,%s,%d,%d,%p,%p,%p,%p): stub!\n", ServType,
+-            debugstr_a(Servlass), debugstr_a(ServName), InstPort,
+-            nInstanceNames, pInstanceNames, pInstancePorts, pSpn, pszSpn);
+-
+-    return ERROR_CALL_NOT_IMPLEMENTED;
+-}
+-
+ /***********************************************************************
+  *             DsServerRegisterSpnA (NTDSAPI.@)
+  */
+diff --git a/dlls/ntdsapi/ntdsapi.spec b/dlls/ntdsapi/ntdsapi.spec
+index bc7827d2..0ef36663 100644
+--- a/dlls/ntdsapi/ntdsapi.spec
++++ b/dlls/ntdsapi/ntdsapi.spec
+@@ -1,93 +1,103 @@
+-@ stub DsAddSidHistoryA
+-@ stub DsAddSidHistoryW
++@ stdcall DsAddSidHistoryA(ptr long str str str ptr str str)
++@ stdcall DsAddSidHistoryW(ptr long wstr wstr wstr ptr wstr wstr)
+ @ stdcall DsBindA(str str ptr)
++@ stdcall DsBindByInstanceA(ptr ptr ptr ptr ptr ptr long ptr)
++@ stdcall DsBindByInstanceW(ptr ptr ptr ptr ptr ptr long ptr)
++@ stdcall DsBindingSetTimeout(ptr long)
++@ stdcall DsBindToISTGA(str ptr)
++@ stdcall DsBindToISTGW(wstr ptr)
+ @ stdcall DsBindW(wstr wstr ptr)
+-@ stub DsBindWithCredA
+-@ stub DsBindWithCredW
+-@ stub DsBindWithSpnA
+-@ stub DsBindWithSpnW
+-@ stub DsClientMakeSpnForTargetServerA
++@ stdcall DsBindWithCredA(str str ptr ptr)
++@ stdcall DsBindWithCredW(wstr wstr ptr ptr)
++@ stdcall DsBindWithSpnA(str str ptr str ptr)
++@ stdcall DsBindWithSpnExA(str str ptr str long ptr)
++@ stdcall DsBindWithSpnExW(wstr wstr ptr wstr long ptr)
++@ stdcall DsBindWithSpnW(wstr wstr ptr wstr ptr)
++@ stdcall DsClientMakeSpnForTargetServerA(str str ptr ptr)
+ @ stdcall DsClientMakeSpnForTargetServerW(wstr wstr ptr ptr)
+ @ stdcall DsCrackNamesA(ptr long long long long ptr ptr)
+ @ stdcall DsCrackNamesW(ptr long long long long ptr ptr)
+ @ stub DsCrackSpn2A
+ @ stub DsCrackSpn2W
+ @ stub DsCrackSpn3W
+-@ stub DsCrackSpnA
+-@ stub DsCrackSpnW
+-@ stub DsCrackUnquotedMangledRdnA
+-@ stub DsCrackUnquotedMangledRdnW
+-@ stub DsFreeDomainControllerInfoA
+-@ stub DsFreeDomainControllerInfoW
+-@ stub DsFreeNameResultA
+-@ stub DsFreeNameResultW
+-@ stub DsFreePasswordCredentials
+-@ stub DsFreeSchemaGuidMapA
+-@ stub DsFreeSchemaGuidMapW
+-@ stub DsFreeSpnArrayA
+-@ stub DsFreeSpnArrayW
+-@ stub DsGetDomainControllerInfoA
+-@ stub DsGetDomainControllerInfoW
+-@ stub DsGetRdnW
++@ stdcall DsCrackSpnA(str ptr ptr ptr ptr ptr ptr ptr)
++@ stdcall DsCrackSpnW(wstr ptr ptr ptr ptr ptr ptr ptr)
++@ stdcall DsCrackUnquotedMangledRdnA(str long ptr ptr)
++@ stdcall DsCrackUnquotedMangledRdnW(wstr long ptr ptr)
++@ stdcall DsFreeDomainControllerInfoA(long long ptr)
++@ stdcall DsFreeDomainControllerInfoW(long long ptr)
++@ stdcall DsFreeNameResultA(ptr)
++@ stdcall DsFreeNameResultW(ptr)
++@ stdcall DsFreePasswordCredentials(ptr)
++@ stdcall DsFreeSchemaGuidMapA(ptr)
++@ stdcall DsFreeSchemaGuidMapW(ptr)
++@ stdcall DsFreeSpnArrayA(long ptr)
++@ stdcall DsFreeSpnArrayW(long ptr)
++@ stdcall DsGetDomainControllerInfoA(ptr str long ptr ptr)
++@ stdcall DsGetDomainControllerInfoW(ptr wstr long ptr ptr)
++@ stdcall DsGetRdnW(ptr ptr ptr ptr ptr ptr)
+ @ stdcall DsGetSpnA(long str str long long ptr ptr ptr ptr)
+-@ stub DsGetSpnW
+-@ stub DsInheritSecurityIdentityA
+-@ stub DsInheritSecurityIdentityW
+-@ stub DsIsMangledDnA
+-@ stub DsIsMangledDnW
+-@ stub DsIsMangledRdnValueA
+-@ stub DsIsMangledRdnValueW
+-@ stub DsListDomainsInSiteA
+-@ stub DsListDomainsInSiteW
+-@ stub DsListInfoForServerA
+-@ stub DsListInfoForServerW
+-@ stub DsListRolesA
+-@ stub DsListRolesW
+-@ stub DsListServersForDomainInSiteA
+-@ stub DsListServersForDomainInSiteW
+-@ stub DsListServersInSiteA
+-@ stub DsListServersInSiteW
+-@ stub DsListSitesA
+-@ stub DsListSitesW
++@ stdcall DsGetSpnW(long wstr wstr long long ptr ptr ptr ptr)
++@ stdcall DsInheritSecurityIdentityA(ptr long str str)
++@ stdcall DsInheritSecurityIdentityW(ptr long wstr wstr)
++@ stdcall DsIsMangledDnA(str long)
++@ stdcall DsIsMangledDnW(wstr long)
++@ stdcall DsIsMangledRdnValueA(str long long)
++@ stdcall DsIsMangledRdnValueW(wstr long long)
++@ stdcall DsListDomainsInSiteA(ptr str ptr)
++@ stdcall DsListDomainsInSiteW(ptr wstr ptr)
++@ stdcall DsListInfoForServerA(ptr str ptr)
++@ stdcall DsListInfoForServerW(ptr wstr ptr)
++@ stdcall DsListRolesA(ptr ptr)
++@ stdcall DsListRolesW(ptr ptr)
++@ stdcall DsListServersForDomainInSiteA(ptr str str ptr)
++@ stdcall DsListServersForDomainInSiteW(ptr wstr wstr ptr)
++@ stdcall DsListServersInSiteA(ptr str ptr)
++@ stdcall DsListServersInSiteW(ptr wstr ptr)
++@ stdcall DsListSitesA(ptr ptr)
++@ stdcall DsListSitesW(ptr ptr)
+ @ stub DsLogEntry
+-@ stub DsMakePasswordCredentialsA
+-@ stub DsMakePasswordCredentialsW
++@ stdcall DsMakePasswordCredentialsA(str str str ptr)
++@ stdcall DsMakePasswordCredentialsW(wstr wstr wstr ptr)
+ @ stdcall DsMakeSpnA(str str str long str ptr ptr)
+ @ stdcall DsMakeSpnW(wstr wstr wstr long wstr ptr ptr)
+-@ stub DsMapSchemaGuidsA
+-@ stub DsMapSchemaGuidsW
+-@ stub DsQuoteRdnValueA
+-@ stub DsQuoteRdnValueW
+-@ stub DsRemoveDsDomainA
+-@ stub DsRemoveDsDomainW
+-@ stub DsRemoveDsServerA
+-@ stub DsRemoveDsServerW
+-@ stub DsReplicaAddA
+-@ stub DsReplicaAddW
+-@ stub DsReplicaConsistencyCheck
+-@ stub DsReplicaDelA
+-@ stub DsReplicaDelW
+-@ stub DsReplicaFreeInfo
+-@ stub DsReplicaGetInfo2W
+-@ stub DsReplicaGetInfoW
+-@ stub DsReplicaModifyA
+-@ stub DsReplicaModifyW
+-@ stub DsReplicaSyncA
+-@ stub DsReplicaSyncAllA
+-@ stub DsReplicaSyncAllW
+-@ stub DsReplicaSyncW
+-@ stub DsReplicaUpdateRefsA
+-@ stub DsReplicaUpdateRefsW
+-@ stub DsReplicaVerifyObjectsA
+-@ stub DsReplicaVerifyObjectsW
++@ stdcall DsMapSchemaGuidsA(ptr long ptr ptr)
++@ stdcall DsMapSchemaGuidsW(ptr long ptr ptr)
++@ stdcall DsQuerySitesByCostA(ptr ptr ptr long long ptr)
++@ stdcall DsQuerySitesByCostW(ptr ptr ptr long long ptr)
++@ stdcall DsQuerySitesFree(ptr)
++@ stdcall DsQuoteRdnValueA(long ptr ptr ptr)
++@ stdcall DsQuoteRdnValueW(long ptr ptr ptr)
++@ stdcall DsRemoveDsDomainA(ptr ptr)
++@ stdcall DsRemoveDsDomainW(ptr ptr)
++@ stdcall DsRemoveDsServerA(ptr ptr ptr ptr long)
++@ stdcall DsRemoveDsServerW(ptr ptr ptr ptr long)
++@ stdcall DsReplicaAddA(ptr str str str str ptr long)
++@ stdcall DsReplicaAddW(ptr wstr wstr wstr wstr ptr long)
++@ stdcall DsReplicaConsistencyCheck(ptr long long)
++@ stdcall DsReplicaDelA(ptr str str long)
++@ stdcall DsReplicaDelW(ptr wstr wstr long)
++@ stdcall DsReplicaFreeInfo(long ptr)
++@ stdcall DsReplicaGetInfo2W(ptr long wstr ptr wstr wstr long long ptr)
++@ stdcall DsReplicaGetInfoW(ptr long wstr ptr ptr)
++@ stdcall DsReplicaModifyA(ptr str ptr str str ptr long long long)
++@ stdcall DsReplicaModifyW(ptr wstr ptr wstr wstr ptr long long long)
++@ stdcall DsReplicaSyncA(ptr str ptr long)
++@ stdcall DsReplicaSyncAllA(ptr str long ptr ptr ptr)
++@ stdcall DsReplicaSyncAllW(ptr wstr long ptr ptr ptr)
++@ stdcall DsReplicaSyncW(ptr wstr ptr long)
++@ stdcall DsReplicaUpdateRefsA(ptr str str ptr long)
++@ stdcall DsReplicaUpdateRefsW(ptr wstr wstr ptr long)
++@ stdcall DsReplicaVerifyObjectsA(ptr str ptr long)
++@ stdcall DsReplicaVerifyObjectsW(ptr wstr ptr long)
+ @ stdcall DsServerRegisterSpnA(long str str)
+ @ stdcall DsServerRegisterSpnW(long wstr wstr)
+-@ stub DsUnBindA
+-@ stub DsUnBindW
+-@ stub DsUnquoteRdnValueA
+-@ stub DsUnquoteRdnValueW
+-@ stub DsWriteAccountSpnA
+-@ stub DsWriteAccountSpnW
++@ stdcall DsUnBindA(ptr)
++@ stdcall DsUnBindW(ptr)
++@ stdcall DsUnquoteRdnValueA(long ptr ptr ptr)
++@ stdcall DsUnquoteRdnValueW(long ptr ptr ptr)
++@ stdcall DsWriteAccountSpnA(ptr long str long ptr)
++@ stdcall DsWriteAccountSpnW(ptr long wstr long ptr)
+ @ stub DsaopBind
+ @ stub DsaopBindWithCred
+ @ stub DsaopBindWithSpn
+diff --git a/dlls/ntdsapi/stubs.c b/dlls/ntdsapi/stubs.c
+new file mode 100644
+index 00000000..6f4a2b69
+--- /dev/null
++++ b/dlls/ntdsapi/stubs.c
+@@ -0,0 +1,137 @@
++/*
++ * Functions that ask a domain controller
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#include <stdarg.h>
++#include "windef.h"
++#include "winbase.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntdsapi);
++
++/* The computer isn't a member of a domain: DsBind fails, so there are no valid
++ * handles for these functions, and nothing that they returned to free. */
++
++/* functions that return an error code */
++#define FAIL( name, params, error ) \
++    DWORD WINAPI name params { WARN( "there is no domain controller\n" ); return error; }
++/* functions that return nothing, there is nothing to do */
++#define NOTHING( name, params ) \
++    void WINAPI name params { TRACE( "\n" ); }
++
++FAIL( DsAddSidHistoryA, (void *hDS, DWORD Flags, void *SrcDomain, void *SrcPrincipal, void *SrcDomainController,
++                         void *SrcDomainCreds, void *DstDomain, void *DstPrincipal), ERROR_INVALID_HANDLE )
++FAIL( DsAddSidHistoryW, (void *hDS, DWORD Flags, void *SrcDomain, void *SrcPrincipal, void *SrcDomainController,
++                         void *SrcDomainCreds, void *DstDomain, void *DstPrincipal), ERROR_INVALID_HANDLE )
++FAIL( DsBindByInstanceA, (void *ServerName, void *Annotation, void *InstanceGuid, void *DnsDomainName,
++                          void *AuthIdentity, void *ServicePrincipalName, DWORD BindFlags, void *phDS),
++                          ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindByInstanceW, (void *ServerName, void *Annotation, void *InstanceGuid, void *DnsDomainName,
++                          void *AuthIdentity, void *ServicePrincipalName, DWORD BindFlags, void *phDS),
++                          ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindToISTGA, (void *SiteName, void *phDS), ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindToISTGW, (void *SiteName, void *phDS), ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindWithCredA, (void *DomainControllerName, void *DnsDomainName, void *AuthIdentity, void *phDS),
++                        ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindWithCredW, (void *DomainControllerName, void *DnsDomainName, void *AuthIdentity, void *phDS),
++                        ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindWithSpnA, (void *DomainControllerName, void *DnsDomainName, void *AuthIdentity,
++                       void *ServicePrincipalName, void *phDS), ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindWithSpnExA, (void *DomainControllerName, void *DnsDomainName, void *AuthIdentity,
++                         void *ServicePrincipalName, DWORD BindFlags, void *phDS), ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindWithSpnExW, (void *DomainControllerName, void *DnsDomainName, void *AuthIdentity,
++                         void *ServicePrincipalName, DWORD BindFlags, void *phDS), ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindWithSpnW, (void *DomainControllerName, void *DnsDomainName, void *AuthIdentity,
++                       void *ServicePrincipalName, void *phDS), ERROR_NO_SUCH_DOMAIN )
++FAIL( DsBindingSetTimeout, (void *hDS, DWORD cTimeoutSecs), ERROR_INVALID_HANDLE )
++NOTHING( DsFreeDomainControllerInfoA, (DWORD InfoLevel, DWORD cInfo, void *pInfo) )
++NOTHING( DsFreeDomainControllerInfoW, (DWORD InfoLevel, DWORD cInfo, void *pInfo) )
++NOTHING( DsFreeNameResultA, (void *pResult) )
++NOTHING( DsFreeNameResultW, (void *pResult) )
++NOTHING( DsFreeSchemaGuidMapA, (void *pGuidMap) )
++NOTHING( DsFreeSchemaGuidMapW, (void *pGuidMap) )
++FAIL( DsGetDomainControllerInfoA, (void *hDs, void *DomainName, DWORD InfoLevel, void *pcOut, void *ppInfo),
++                                   ERROR_INVALID_HANDLE )
++FAIL( DsGetDomainControllerInfoW, (void *hDs, void *DomainName, DWORD InfoLevel, void *pcOut, void *ppInfo),
++                                   ERROR_INVALID_HANDLE )
++FAIL( DsInheritSecurityIdentityA, (void *hDS, DWORD Flags, void *SrcPrincipal, void *DstPrincipal),
++                                   ERROR_INVALID_HANDLE )
++FAIL( DsInheritSecurityIdentityW, (void *hDS, DWORD Flags, void *SrcPrincipal, void *DstPrincipal),
++                                   ERROR_INVALID_HANDLE )
++FAIL( DsListDomainsInSiteA, (void *hDs, void *site, void *ppDomains), ERROR_INVALID_HANDLE )
++FAIL( DsListDomainsInSiteW, (void *hDs, void *site, void *ppDomains), ERROR_INVALID_HANDLE )
++FAIL( DsListInfoForServerA, (void *hDs, void *server, void *ppInfo), ERROR_INVALID_HANDLE )
++FAIL( DsListInfoForServerW, (void *hDs, void *server, void *ppInfo), ERROR_INVALID_HANDLE )
++FAIL( DsListRolesA, (void *hDs, void *ppRoles), ERROR_INVALID_HANDLE )
++FAIL( DsListRolesW, (void *hDs, void *ppRoles), ERROR_INVALID_HANDLE )
++FAIL( DsListServersForDomainInSiteA, (void *hDs, void *domain, void *site, void *ppServers), ERROR_INVALID_HANDLE )
++FAIL( DsListServersForDomainInSiteW, (void *hDs, void *domain, void *site, void *ppServers), ERROR_INVALID_HANDLE )
++FAIL( DsListServersInSiteA, (void *hDs, void *site, void *ppServers), ERROR_INVALID_HANDLE )
++FAIL( DsListServersInSiteW, (void *hDs, void *site, void *ppServers), ERROR_INVALID_HANDLE )
++FAIL( DsListSitesA, (void *hDs, void *ppSites), ERROR_INVALID_HANDLE )
++FAIL( DsListSitesW, (void *hDs, void *ppSites), ERROR_INVALID_HANDLE )
++FAIL( DsMapSchemaGuidsA, (void *hDs, DWORD cGuids, void *rGuids, void *ppGuidMap), ERROR_INVALID_HANDLE )
++FAIL( DsMapSchemaGuidsW, (void *hDs, DWORD cGuids, void *rGuids, void *ppGuidMap), ERROR_INVALID_HANDLE )
++FAIL( DsQuerySitesByCostA, (void *hDS, void *pwszFromSite, void *rgwszToSites, DWORD cToSites, DWORD dwFlags,
++                            void *prgSiteInfo), ERROR_INVALID_HANDLE )
++FAIL( DsQuerySitesByCostW, (void *hDS, void *pwszFromSite, void *rgwszToSites, DWORD cToSites, DWORD dwFlags,
++                            void *prgSiteInfo), ERROR_INVALID_HANDLE )
++NOTHING( DsQuerySitesFree, (void *rgSiteInfo) )
++FAIL( DsRemoveDsDomainA, (void *hDs, void *DomainDN), ERROR_INVALID_HANDLE )
++FAIL( DsRemoveDsDomainW, (void *hDs, void *DomainDN), ERROR_INVALID_HANDLE )
++FAIL( DsRemoveDsServerA, (void *hDs, void *ServerDN, void *DomainDN, void *fLastDcInDomain, DWORD fCommit),
++                          ERROR_INVALID_HANDLE )
++FAIL( DsRemoveDsServerW, (void *hDs, void *ServerDN, void *DomainDN, void *fLastDcInDomain, DWORD fCommit),
++                          ERROR_INVALID_HANDLE )
++FAIL( DsReplicaAddA, (void *hDS, void *NameContext, void *SourceDsaDn, void *TransportDn, void *SourceDsaAddress,
++                      void *pSchedule, DWORD Options), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaAddW, (void *hDS, void *NameContext, void *SourceDsaDn, void *TransportDn, void *SourceDsaAddress,
++                      void *pSchedule, DWORD Options), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaConsistencyCheck, (void *hDS, DWORD TaskID, DWORD dwFlags), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaDelA, (void *hDS, void *NameContext, void *DsaSrc, DWORD Options), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaDelW, (void *hDS, void *NameContext, void *DsaSrc, DWORD Options), ERROR_INVALID_HANDLE )
++NOTHING( DsReplicaFreeInfo, (DWORD InfoType, void *pInfo) )
++FAIL( DsReplicaGetInfo2W, (void *hDS, DWORD InfoType, void *pszObject, void *puuidForSourceDsaObjGuid,
++                           void *pszAttributeName, void *pszValue, DWORD dwFlags, DWORD dwEnumerationContext,
++                           void *ppInfo), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaGetInfoW, (void *hDS, DWORD InfoType, void *pszObject, void *puuidForSourceDsaObjGuid,
++                          void *ppInfo), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaModifyA, (void *hDS, void *NameContext, void *pUuidSourceDsa, void *TransportDn,
++                         void *SourceDsaAddress, void *pSchedule, DWORD ReplicaFlags, DWORD ModifyFields,
++                         DWORD Options), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaModifyW, (void *hDS, void *NameContext, void *pUuidSourceDsa, void *TransportDn,
++                         void *SourceDsaAddress, void *pSchedule, DWORD ReplicaFlags, DWORD ModifyFields,
++                         DWORD Options), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaSyncA, (void *hDS, void *NameContext, void *pUuidDsaSrc, DWORD Options), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaSyncAllA, (void *hDS, void *pszNameContext, DWORD ulFlags, void *arg4, void *pCallbackData,
++                          void *pErrors), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaSyncAllW, (void *hDS, void *pszNameContext, DWORD ulFlags, void *arg4, void *pCallbackData,
++                          void *pErrors), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaSyncW, (void *hDS, void *NameContext, void *pUuidDsaSrc, DWORD Options), ERROR_INVALID_HANDLE )
++FAIL( DsReplicaUpdateRefsA, (void *hDS, void *NameContext, void *DsaDest, void *pUuidDsaDest, DWORD Options),
++                             ERROR_INVALID_HANDLE )
++FAIL( DsReplicaUpdateRefsW, (void *hDS, void *NameContext, void *DsaDest, void *pUuidDsaDest, DWORD Options),
++                             ERROR_INVALID_HANDLE )
++FAIL( DsReplicaVerifyObjectsA, (void *hDS, void *NameContext, void *pUuidDsaSrc, DWORD ulOptions),
++                                ERROR_INVALID_HANDLE )
++FAIL( DsReplicaVerifyObjectsW, (void *hDS, void *NameContext, void *pUuidDsaSrc, DWORD ulOptions),
++                                ERROR_INVALID_HANDLE )
++FAIL( DsWriteAccountSpnA, (void *hDS, DWORD Operation, void *pszAccount, DWORD cSpn, void *rpszSpn),
++                           ERROR_INVALID_HANDLE )
++FAIL( DsWriteAccountSpnW, (void *hDS, DWORD Operation, void *pszAccount, DWORD cSpn, void *rpszSpn),
++                           ERROR_INVALID_HANDLE )
+diff --git a/dlls/ntdsapi/tests/ntdsapi.c b/dlls/ntdsapi/tests/ntdsapi.c
+index d2a59345..56de6f93 100644
+--- a/dlls/ntdsapi/tests/ntdsapi.c
++++ b/dlls/ntdsapi/tests/ntdsapi.c
+@@ -178,8 +178,222 @@ static void test_DsClientMakeSpnForTargetServer(void)
+     ok( !lstrcmpW( buf, resultW ), "wrong data\n" );
+ }
+ 
++static void test_DsCrackSpn(void)
++{
++    WCHAR class[32], service[64], instance[64];
++    DWORD ret, len1, len2, len3;
++    char buf[32];
++    USHORT port;
++
++    len1 = ARRAY_SIZE(class); len2 = ARRAY_SIZE(service); len3 = ARRAY_SIZE(instance);
++    ret = DsCrackSpnW( L"http/host.example.com:8080/service", &len1, class, &len2, service, &len3, instance, &port );
++    ok( !ret, "got %lu\n", ret );
++    ok( len1 == 5 && !wcscmp( class, L"http" ), "got %lu, %s\n", len1, debugstr_w(class) );
++    ok( len2 == 8 && !wcscmp( service, L"service" ), "got %lu, %s\n", len2, debugstr_w(service) );
++    ok( len3 == 17 && !wcscmp( instance, L"host.example.com" ), "got %lu, %s\n", len3, debugstr_w(instance) );
++    ok( port == 8080, "got %u\n", port );
++
++    len2 = ARRAY_SIZE(service);
++    port = 1;
++    ret = DsCrackSpnW( L"ldap/server", NULL, NULL, &len2, service, NULL, NULL, &port );
++    ok( !ret, "got %lu\n", ret );
++    ok( len2 == 7 && !wcscmp( service, L"server" ), "got %lu, %s\n", len2, debugstr_w(service) );
++    ok( !port, "got %u\n", port );
++
++    len1 = 1;
++    ret = DsCrackSpnW( L"ldap/server", &len1, class, NULL, NULL, NULL, NULL, NULL );
++    ok( ret == ERROR_BUFFER_OVERFLOW, "got %lu\n", ret );
++    ok( len1 == 5, "got %lu\n", len1 );
++    ret = DsCrackSpnW( L"ldap", NULL, NULL, NULL, NULL, NULL, NULL, NULL );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++    ret = DsCrackSpnW( L"ldap/server:x", NULL, NULL, NULL, NULL, NULL, NULL, NULL );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++
++    len1 = sizeof(buf);
++    ret = DsCrackSpnA( "http/host:80", NULL, NULL, NULL, NULL, &len1, buf, &port );
++    ok( !ret, "got %lu\n", ret );
++    ok( len1 == 5 && !strcmp( buf, "host" ), "got %lu, %s\n", len1, debugstr_a(buf) );
++    ok( port == 80, "got %u\n", port );
++}
++
++static void test_DsGetSpn(void)
++{
++    static const WCHAR *hosts[] = { L"a.example.com", L"b.example.com" };
++    static const USHORT ports[] = { 81, 82 };
++    DWORD ret, count;
++    WCHAR **spn;
++    char **spnA;
++
++    ret = DsGetSpnW( DS_SPN_DNS_HOST, L"http", NULL, 0, 2, hosts, ports, &count, &spn );
++    ok( !ret, "got %lu\n", ret );
++    ok( count == 2, "got %lu\n", count );
++    ok( !wcscmp( spn[0], L"http/a.example.com:81" ), "got %s\n", debugstr_w(spn[0]) );
++    ok( !wcscmp( spn[1], L"http/b.example.com:82" ), "got %s\n", debugstr_w(spn[1]) );
++    DsFreeSpnArrayW( count, spn );
++
++    ret = DsGetSpnW( DS_SPN_SERVICE, L"ldap", L"example.com", 0, 1, hosts, NULL, &count, &spn );
++    ok( !ret, "got %lu\n", ret );
++    ok( count == 1, "got %lu\n", count );
++    ok( !wcscmp( spn[0], L"ldap/a.example.com/example.com" ), "got %s\n", debugstr_w(spn[0]) );
++    DsFreeSpnArrayW( count, spn );
++
++    ret = DsGetSpnA( DS_SPN_NB_HOST, "http", NULL, 8080, 0, NULL, NULL, &count, &spnA );
++    ok( !ret, "got %lu\n", ret );
++    ok( count == 1, "got %lu\n", count );
++    ok( !strncmp( spnA[0], "http/", 5 ) && strstr( spnA[0], ":8080" ), "got %s\n", debugstr_a(spnA[0]) );
++    DsFreeSpnArrayA( count, spnA );
++}
++
++static void test_rdn_values(void)
++{
++    static const struct { const WCHAR *value, *quoted; } tests[] =
++    {
++        { L"name", L"name" },
++        { L"last,first", L"\"last,first\"" },
++        { L"a\"b\\c", L"\"a\\\"b\\\\c\"" },
++        { L" space", L"\" space\"" },
++        { L"a=b", L"\"a=b\"" },
++    };
++    static const struct { const WCHAR *quoted, *value; } unquote[] =
++    {
++        { L"  \"a,b\"  ", L"a,b" },
++        { L"  a b", L"a b" },
++        { L"a\\,b", L"a,b" },
++        { L"a\\41b", L"aAb" },
++        { L"#4142", L"AB" },
++        { L"a,b" },
++        { L"a\\xb" },
++        { L"\"a" },
++        { L"#414" },
++    };
++    WCHAR buf[64];
++    DWORD i, ret, len;
++    char bufA[16];
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context( "%s", debugstr_w(tests[i].value) );
++        len = 0;
++        ret = DsQuoteRdnValueW( wcslen( tests[i].value ), tests[i].value, &len, NULL );
++        ok( ret == ERROR_BUFFER_OVERFLOW, "got %lu\n", ret );
++        ok( len == wcslen( tests[i].quoted ), "got %lu\n", len );
++        len = ARRAY_SIZE(buf);
++        ret = DsQuoteRdnValueW( wcslen( tests[i].value ), tests[i].value, &len, buf );
++        ok( !ret, "got %lu\n", ret );
++        ok( len == wcslen( tests[i].quoted ) && !wcsncmp( buf, tests[i].quoted, len ), "got %s\n", debugstr_wn(buf, len) );
++        len = ARRAY_SIZE(buf);
++        ret = DsUnquoteRdnValueW( wcslen( tests[i].quoted ), tests[i].quoted, &len, buf );
++        ok( !ret, "got %lu\n", ret );
++        ok( len == wcslen( tests[i].value ) && !wcsncmp( buf, tests[i].value, len ), "got %s\n", debugstr_wn(buf, len) );
++        winetest_pop_context();
++    }
++    for (i = 0; i < ARRAY_SIZE(unquote); i++)
++    {
++        winetest_push_context( "%s", debugstr_w(unquote[i].quoted) );
++        len = ARRAY_SIZE(buf);
++        ret = DsUnquoteRdnValueW( wcslen( unquote[i].quoted ), unquote[i].quoted, &len, buf );
++        if (!unquote[i].value) ok( ret, "worked\n" );
++        else
++        {
++            ok( !ret, "got %lu\n", ret );
++            ok( len == wcslen( unquote[i].value ) && !wcsncmp( buf, unquote[i].value, len ), "got %s\n", debugstr_wn(buf, len) );
++        }
++        winetest_pop_context();
++    }
++    len = sizeof(bufA);
++    ret = DsQuoteRdnValueA( 3, "a,b", &len, bufA );
++    ok( !ret, "got %lu\n", ret );
++    ok( len == 5 && !memcmp( bufA, "\"a,b\"", 5 ), "got %s\n", debugstr_an(bufA, len) );
++    len = 2;
++    ret = DsUnquoteRdnValueA( 5, "\"a,b\"", &len, bufA );
++    ok( ret == ERROR_BUFFER_OVERFLOW, "got %lu\n", ret );
++    ok( len == 3, "got %lu\n", len );
++}
++
++static void test_DsGetRdn(void)
++{
++    const WCHAR *dn = L"CN=\"last, first\" , ou = a\\,b;dc=com", *key, *value;
++    DWORD ret, len = wcslen( dn ), key_len, value_len;
++
++    ret = DsGetRdnW( &dn, &len, &key, &key_len, &value, &value_len );
++    ok( !ret, "got %lu\n", ret );
++    ok( key_len == 2 && !wcsncmp( key, L"CN", 2 ), "got %s\n", debugstr_wn(key, key_len) );
++    ok( value_len == 13 && !wcsncmp( value, L"\"last, first\"", 13 ), "got %s\n", debugstr_wn(value, value_len) );
++    ok( *dn == ',' && len == wcslen( dn ), "got %s, %lu\n", debugstr_w(dn), len );
++    ret = DsGetRdnW( &dn, &len, &key, &key_len, &value, &value_len );
++    ok( !ret, "got %lu\n", ret );
++    ok( key_len == 2 && !wcsncmp( key, L"ou", 2 ), "got %s\n", debugstr_wn(key, key_len) );
++    ok( value_len == 4 && !wcsncmp( value, L"a\\,b", 4 ), "got %s\n", debugstr_wn(value, value_len) );
++    ret = DsGetRdnW( &dn, &len, &key, &key_len, &value, &value_len );
++    ok( !ret, "got %lu\n", ret );
++    ok( value_len == 3 && !wcsncmp( value, L"com", 3 ), "got %s\n", debugstr_wn(value, value_len) );
++    ok( !len, "got %lu\n", len );
++    ret = DsGetRdnW( &dn, &len, &key, &key_len, &value, &value_len );
++    ok( !ret, "got %lu\n", ret );
++    ok( !key_len, "got %lu\n", key_len );
++
++    dn = L"nothing";
++    len = wcslen( dn );
++    ret = DsGetRdnW( &dn, &len, &key, &key_len, &value, &value_len );
++    ok( ret, "worked\n" );
++}
++
++static void test_mangled_names(void)
++{
++    static const WCHAR deleted[] = L"name\nDEL:01020304-0506-0708-090a-0b0c0d0e0f10";
++    static const GUID expect = { 0x01020304, 0x0506, 0x0708, { 9, 10, 11, 12, 13, 14, 15, 16 } };
++    DS_MANGLE_FOR type;
++    GUID guid;
++    BOOL ret;
++
++    ret = DsCrackUnquotedMangledRdnW( deleted, wcslen( deleted ), &guid, &type );
++    ok( ret, "failed\n" );
++    ok( IsEqualGUID( &guid, &expect ), "got %s\n", debugstr_guid(&guid) );
++    ok( type == DS_MANGLE_OBJECT_RDN_FOR_DELETION, "got %d\n", type );
++    ok( !DsCrackUnquotedMangledRdnW( L"name", 4, NULL, NULL ), "worked\n" );
++    ok( DsIsMangledRdnValueW( deleted, wcslen( deleted ), DS_MANGLE_OBJECT_RDN_FOR_DELETION ), "failed\n" );
++    ok( !DsIsMangledRdnValueW( deleted, wcslen( deleted ), DS_MANGLE_OBJECT_RDN_FOR_NAME_CONFLICT ), "worked\n" );
++    ok( DsIsMangledDnW( L"CN=name\\0ACNF:01020304-0506-0708-090a-0b0c0d0e0f10,DC=com", DS_MANGLE_OBJECT_RDN_FOR_NAME_CONFLICT ),
++        "failed\n" );
++    ok( DsIsMangledDnA( "CN=name\\0ADEL:01020304-0506-0708-090a-0b0c0d0e0f10,DC=com", DS_MANGLE_OBJECT_RDN_FOR_DELETION ),
++        "failed\n" );
++    ok( !DsIsMangledDnA( "CN=name,DC=com", DS_MANGLE_OBJECT_RDN_FOR_DELETION ), "worked\n" );
++}
++
++static void test_credentials(void)
++{
++    SEC_WINNT_AUTH_IDENTITY_W *id;
++    HANDLE handle, ds = (HANDLE)0xdeadbeef;
++    DWORD ret;
++
++    handle = (HANDLE)0xdeadbeef;
++    ret = DsMakePasswordCredentialsW( NULL, NULL, NULL, &handle );
++    ok( !ret, "got %lu\n", ret );
++    ok( !handle, "got %p\n", handle );
++    DsFreePasswordCredentials( handle );
++    ret = DsMakePasswordCredentialsW( NULL, L"domain", L"password", &handle );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++    ret = DsMakePasswordCredentialsA( "user", "domain", "password", &handle );
++    ok( !ret, "got %lu\n", ret );
++    ok( handle != NULL, "no handle\n" );
++    id = handle;
++    ok( id->UserLength == 4 && !wcscmp( (WCHAR *)id->User, L"user" ), "wrong user\n" );
++    ok( id->Flags & SEC_WINNT_AUTH_IDENTITY_UNICODE, "wrong flags\n" );
++    ret = DsBindW( NULL, NULL, &ds );
++    if (!ret) DsUnBindW( &ds );
++    DsFreePasswordCredentials( handle );
++    ret = DsUnBindW( NULL );
++    ok( ret, "worked\n" );
++}
++
+ START_TEST( ntdsapi )
+ {
++    test_DsCrackSpn();
++    test_DsGetSpn();
++    test_rdn_values();
++    test_DsGetRdn();
++    test_mangled_names();
++    test_credentials();
+     test_DsMakeSpn();
+     test_DsClientMakeSpnForTargetServer();
+ }
+diff --git a/dlls/wlanapi/Makefile.in b/dlls/wlanapi/Makefile.in
+index bd2bf87d..97f86e9f 100644
+--- a/dlls/wlanapi/Makefile.in
++++ b/dlls/wlanapi/Makefile.in
+@@ -4,4 +4,5 @@ IMPORTLIB = wlanapi
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+ SOURCES = \
++	iface.c \
+ 	main.c
+diff --git a/dlls/wlanapi/iface.c b/dlls/wlanapi/iface.c
+new file mode 100644
+index 00000000..7de0c7f7
+--- /dev/null
++++ b/dlls/wlanapi/iface.c
+@@ -0,0 +1,129 @@
++/*
++ * Functions for wireless interfaces, without any of them
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#include <stdarg.h>
++#include "windef.h"
++#include "winbase.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wlanapi);
++
++extern DWORD check_handle( HANDLE handle );
++
++/* WlanEnumInterfaces returns an empty list, so there is no interface with the
++ * GUID that the caller passes */
++#define IFACE( name, params ) \
++    DWORD WINAPI name params \
++    { \
++        DWORD ret = check_handle( hClientHandle ); \
++        WARN( "there are no wireless interfaces\n" ); \
++        return ret ? ret : ERROR_NOT_FOUND; \
++    }
++/* functions that don't need an interface */
++#define CHECK( name, params, error ) \
++    DWORD WINAPI name params \
++    { \
++        DWORD ret = check_handle( hClientHandle ); \
++        WARN( "there are no wireless interfaces\n" ); \
++        return ret ? ret : error; \
++    }
++/* the hosted network is an access point on a wireless interface */
++#define HOSTED( name, params ) \
++    DWORD WINAPI name params \
++    { \
++        DWORD ret = check_handle( hClientHandle ); \
++        WARN( "there are no wireless interfaces\n" ); \
++        if (ret) return ret; \
++        if (pFailReason) *(DWORD *)pFailReason = 12; /* wlan_hosted_network_reason_interface_unavailable */ \
++        return ERROR_INVALID_STATE; \
++    }
++/* Wi-Fi Direct */
++#define FAIL( name, params, error ) \
++    DWORD WINAPI name params { WARN( "there are no wireless interfaces\n" ); return error; }
++
++FAIL( WFDCancelOpenSession, (void *hSessionHandle), ERROR_INVALID_HANDLE )
++FAIL( WFDCloseHandle, (void *hClientHandle), ERROR_INVALID_HANDLE )
++FAIL( WFDCloseSession, (void *hSessionHandle), ERROR_INVALID_HANDLE )
++FAIL( WFDOpenHandle, (DWORD dwClientVersion, void *pdwNegotiatedVersion, void *phClientHandle),
++                      ERROR_SERVICE_NOT_ACTIVE )
++FAIL( WFDOpenLegacySession, (void *hClientHandle, void *pLegacyMacAddress, void *phSessionHandle,
++                             void *pGuidSessionInterface), ERROR_INVALID_HANDLE )
++FAIL( WFDStartOpenSession, (void *hClientHandle, void *pDeviceAddress, void *pvContext, void *pfnCallback,
++                            void *phSessionHandle), ERROR_INVALID_HANDLE )
++FAIL( WFDUpdateDeviceVisibility, (void *pDeviceAddress), ERROR_SERVICE_NOT_ACTIVE )
++IFACE( WlanConnect, (void *hClientHandle, void *pInterfaceGuid, void *pConnectionParameters, void *pReserved) )
++IFACE( WlanDeleteProfile, (void *hClientHandle, void *pInterfaceGuid, void *strProfileName, void *pReserved) )
++IFACE( WlanDisconnect, (void *hClientHandle, void *pInterfaceGuid, void *pReserved) )
++CHECK( WlanExtractPsdIEDataList, (void *hClientHandle, DWORD dwIeDataSize, void *pRawIeData, void *strFormat,
++                                  void *pReserved, void *ppPsdIEDataList), ERROR_NOT_SUPPORTED )
++CHECK( WlanGetFilterList, (void *hClientHandle, DWORD wlanFilterListType, void *pReserved, void *ppNetworkList),
++                           ERROR_NOT_SUPPORTED )
++IFACE( WlanGetInterfaceCapability, (void *hClientHandle, void *pInterfaceGuid, void *pReserved, void *ppCapability) )
++IFACE( WlanGetNetworkBssList, (void *hClientHandle, void *pInterfaceGuid, void *pDot11Ssid, DWORD dot11BssType,
++                               DWORD bSecurityEnabled, void *pReserved, void *ppWlanBssList) )
++IFACE( WlanGetProfile, (void *hClientHandle, void *pInterfaceGuid, void *strProfileName, void *pReserved,
++                        void *pstrProfileXml, void *pdwFlags, void *pdwGrantedAccess) )
++IFACE( WlanGetProfileCustomUserData, (void *hClientHandle, void *pInterfaceGuid, void *strProfileName,
++                                      void *pReserved, void *pdwDataSize, void *ppData) )
++IFACE( WlanGetProfileList, (void *hClientHandle, void *pInterfaceGuid, void *pReserved, void *ppProfileList) )
++CHECK( WlanGetSecuritySettings, (void *hClientHandle, DWORD SecurableObject, void *pValueType,
++                                 void *pstrCurrentSDDL, void *pdwGrantedAccess), ERROR_NOT_SUPPORTED )
++HOSTED( WlanHostedNetworkForceStart, (void *hClientHandle, void *pFailReason, void *pvReserved) )
++HOSTED( WlanHostedNetworkForceStop, (void *hClientHandle, void *pFailReason, void *pvReserved) )
++HOSTED( WlanHostedNetworkInitSettings, (void *hClientHandle, void *pFailReason, void *pvReserved) )
++HOSTED( WlanHostedNetworkRefreshSecuritySettings, (void *hClientHandle, void *pFailReason, void *pvReserved) )
++HOSTED( WlanHostedNetworkSetProperty, (void *hClientHandle, DWORD OpCode, DWORD dwDataSize, void *pvData,
++                                       void *pFailReason, void *pvReserved) )
++HOSTED( WlanHostedNetworkSetSecondaryKey, (void *hClientHandle, DWORD dwKeyLength, void *pucKeyData,
++                                           DWORD bIsPassPhrase, DWORD bPersistent, void *pFailReason,
++                                           void *pvReserved) )
++HOSTED( WlanHostedNetworkStartUsing, (void *hClientHandle, void *pFailReason, void *pvReserved) )
++HOSTED( WlanHostedNetworkStopUsing, (void *hClientHandle, void *pFailReason, void *pvReserved) )
++IFACE( WlanIhvControl, (void *hClientHandle, void *pInterfaceGuid, DWORD Type, DWORD dwInBufferSize,
++                        void *pInBuffer, DWORD dwOutBufferSize, void *pOutBuffer, void *pdwBytesReturned) )
++CHECK( WlanQueryAutoConfigParameter, (void *hClientHandle, DWORD OpCode, void *pReserved, void *pdwDataSize,
++                                      void *ppData, void *pWlanOpcodeValueType), ERROR_NOT_SUPPORTED )
++CHECK( WlanRegisterVirtualStationNotification, (void *hClientHandle, DWORD bRegister, void *pReserved),
++                                                ERROR_INVALID_STATE )
++IFACE( WlanRenameProfile, (void *hClientHandle, void *pInterfaceGuid, void *strOldProfileName,
++                           void *strNewProfileName, void *pReserved) )
++IFACE( WlanSaveTemporaryProfile, (void *hClientHandle, void *pInterfaceGuid, void *strProfileName,
++                                  void *strAllUserProfileSecurity, DWORD dwFlags, DWORD bOverWrite, void *pReserved) )
++CHECK( WlanSetAutoConfigParameter, (void *hClientHandle, DWORD OpCode, DWORD dwDataSize, void *pData,
++                                    void *pReserved), ERROR_NOT_SUPPORTED )
++CHECK( WlanSetFilterList, (void *hClientHandle, DWORD wlanFilterListType, void *pNetworkList, void *pReserved),
++                           ERROR_NOT_SUPPORTED )
++IFACE( WlanSetInterface, (void *hClientHandle, void *pInterfaceGuid, DWORD OpCode, DWORD dwDataSize, void *pData,
++                          void *pReserved) )
++IFACE( WlanSetProfile, (void *hClientHandle, void *pInterfaceGuid, DWORD dwFlags, void *strProfileXml,
++                        void *strAllUserProfileSecurity, DWORD bOverwrite, void *pReserved, void *pdwReasonCode) )
++IFACE( WlanSetProfileCustomUserData, (void *hClientHandle, void *pInterfaceGuid, void *strProfileName,
++                                      DWORD dwDataSize, void *pData, void *pReserved) )
++IFACE( WlanSetProfileEapUserData, (void *hClientHandle, void *pInterfaceGuid, void *strProfileName, DWORD eapType,
++                                   DWORD dwFlags, DWORD dwEapUserDataSize, void *pbEapUserData, void *pReserved) )
++IFACE( WlanSetProfileEapXmlUserData, (void *hClientHandle, void *pInterfaceGuid, void *strProfileName,
++                                      DWORD dwFlags, void *strEapXmlUserData, void *pReserved) )
++IFACE( WlanSetProfileList, (void *hClientHandle, void *pInterfaceGuid, DWORD dwItems, void *strProfileNames,
++                            void *pReserved) )
++IFACE( WlanSetProfilePosition, (void *hClientHandle, void *pInterfaceGuid, void *strProfileName, DWORD dwPosition,
++                                void *pReserved) )
++CHECK( WlanSetPsdIEDataList, (void *hClientHandle, void *strFormat, void *pPsdIEDataList, void *pReserved),
++                              ERROR_NOT_SUPPORTED )
++CHECK( WlanSetSecuritySettings, (void *hClientHandle, DWORD SecurableObject, void *strModifiedSDDL),
++                                 ERROR_NOT_SUPPORTED )
+diff --git a/dlls/wlanapi/main.c b/dlls/wlanapi/main.c
+index c3712662..b64fb36f 100644
+--- a/dlls/wlanapi/main.c
++++ b/dlls/wlanapi/main.c
+@@ -27,6 +27,8 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdio.h>
++#include <wchar.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -53,6 +55,12 @@ static struct wine_wlan* handle_index(HANDLE handle)
+     return NULL;
+ }
+ 
++DWORD check_handle(HANDLE handle)
++{
++    if (!handle) return ERROR_INVALID_PARAMETER;
++    return handle_index(handle) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
++}
++
+ static HANDLE handle_new(struct wine_wlan **entry)
+ {
+     ULONG_PTR i;
+@@ -225,3 +233,20 @@ void *WINAPI WlanAllocateMemory(DWORD size)
+ 
+     return ret;
+ }
++
++DWORD WINAPI WlanReasonCodeToString(DWORD code, DWORD size, WCHAR *buffer, void *reserved)
++{
++    WCHAR text[64];
++
++    TRACE("(%#lx, %lu, %p, %p)\n", code, size, buffer, reserved);
++
++    if (!size || !buffer || reserved)
++        return ERROR_INVALID_PARAMETER;
++
++    if (code == WLAN_REASON_CODE_SUCCESS)
++        wcscpy(text, L"The operation succeeds.");
++    else
++        swprintf(text, ARRAY_SIZE(text), L"The wireless operation failed (reason code %#lx).", code);
++    lstrcpynW(buffer, text, size);
++    return ERROR_SUCCESS;
++}
+diff --git a/dlls/wlanapi/tests/wlanapi.c b/dlls/wlanapi/tests/wlanapi.c
+index 5c26e6d8..0546118c 100644
+--- a/dlls/wlanapi/tests/wlanapi.c
++++ b/dlls/wlanapi/tests/wlanapi.c
+@@ -182,6 +182,40 @@ static void test_WlanEnumInterfaces(void)
+     ok(ret == 0, "Expected 0, got %ld\n", ret);
+ }
+ 
++static void test_no_interface(void)
++{
++    static const GUID guid = { 0x12345678 };
++    WCHAR text[128], small[8];
++    DWORD ret, version, reason;
++    HANDLE handle;
++
++    ret = WlanReasonCodeToString( WLAN_REASON_CODE_SUCCESS, ARRAY_SIZE(text), text, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ok( *text, "no text\n" );
++    ret = WlanReasonCodeToString( 0x28001, ARRAY_SIZE(small), small, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ok( wcslen( small ) == 7, "got %s\n", debugstr_w(small) );
++    ret = WlanReasonCodeToString( 0, 0, text, NULL );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++
++    ret = WlanDisconnect( NULL, &guid, NULL );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++    ret = WlanOpenHandle( 2, NULL, &version, &handle );
++    if (ret)
++    {
++        skip( "no wireless service, error %lu\n", ret );
++        return;
++    }
++    ret = WlanDisconnect( handle, &guid, NULL );
++    ok( ret == ERROR_NOT_FOUND || ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++    ret = WlanHostedNetworkForceStop( handle, &reason, NULL );
++    ok( ret == ERROR_INVALID_STATE || !ret, "got %lu\n", ret );
++    ret = WlanCloseHandle( handle, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ret = WlanDisconnect( handle, &guid, NULL );
++    ok( ret == ERROR_INVALID_HANDLE, "got %lu\n", ret );
++}
++
+ START_TEST(wlanapi)
+ {
+   HANDLE handle;
+@@ -198,4 +232,5 @@ START_TEST(wlanapi)
+   test_WlanOpenHandle();
+   test_WlanAllocateFreeMemory();
+   test_WlanEnumInterfaces();
++    test_no_interface();
+ }
+diff --git a/dlls/wlanapi/wlanapi.spec b/dlls/wlanapi/wlanapi.spec
+index 45d83c80..a38088c0 100644
+--- a/dlls/wlanapi/wlanapi.spec
++++ b/dlls/wlanapi/wlanapi.spec
+@@ -1,39 +1,55 @@
++@ stdcall WFDCancelOpenSession(ptr)
++@ stdcall WFDCloseHandle(ptr)
++@ stdcall WFDCloseSession(ptr)
++@ stdcall WFDOpenHandle(long ptr ptr)
++@ stdcall WFDOpenLegacySession(ptr ptr ptr ptr)
++@ stdcall WFDStartOpenSession(ptr ptr ptr ptr ptr)
++@ stdcall WFDUpdateDeviceVisibility(ptr)
+ @ stdcall WlanAllocateMemory(long)
+ @ stdcall WlanCloseHandle(ptr ptr)
+-@ stub WlanConnect
+-@ stub WlanDeleteProfile
+-@ stub WlanDisconnect
++@ stdcall WlanConnect(ptr ptr ptr ptr)
++@ stdcall WlanDeleteProfile(ptr ptr wstr ptr)
++@ stdcall WlanDisconnect(ptr ptr ptr)
+ @ stdcall WlanEnumInterfaces(long ptr ptr)
+-@ stub WlanExtractPsdIEDataList
++@ stdcall WlanExtractPsdIEDataList(ptr long ptr wstr ptr ptr)
+ @ stdcall WlanFreeMemory(ptr)
+ @ stdcall WlanGetAvailableNetworkList(ptr ptr long ptr ptr)
+-@ stub WlanGetFilterList
+-@ stub WlanGetInterfaceCapability
+-@ stub WlanGetNetworkBssList
+-@ stub WlanGetProfile
+-@ stub WlanGetProfileCustomUserData
+-@ stub WlanGetProfileList
+-@ stub WlanGetSecuritySettings
++@ stdcall WlanGetFilterList(ptr long ptr ptr)
++@ stdcall WlanGetInterfaceCapability(ptr ptr ptr ptr)
++@ stdcall WlanGetNetworkBssList(ptr ptr ptr long long ptr ptr)
++@ stdcall WlanGetProfile(ptr ptr wstr ptr ptr ptr ptr)
++@ stdcall WlanGetProfileCustomUserData(ptr ptr wstr ptr ptr ptr)
++@ stdcall WlanGetProfileList(ptr ptr ptr ptr)
++@ stdcall WlanGetSecuritySettings(ptr long ptr ptr ptr)
++@ stdcall WlanHostedNetworkForceStart(ptr ptr ptr)
++@ stdcall WlanHostedNetworkForceStop(ptr ptr ptr)
++@ stdcall WlanHostedNetworkInitSettings(ptr ptr ptr)
+ @ stdcall WlanHostedNetworkQueryProperty(ptr long ptr ptr ptr ptr)
+ @ stdcall WlanHostedNetworkQuerySecondaryKey(ptr ptr ptr ptr ptr ptr ptr)
+ @ stdcall WlanHostedNetworkQueryStatus(ptr ptr ptr)
+-@ stub WlanIhvControl
++@ stdcall WlanHostedNetworkRefreshSecuritySettings(ptr ptr ptr)
++@ stdcall WlanHostedNetworkSetProperty(ptr long long ptr ptr ptr)
++@ stdcall WlanHostedNetworkSetSecondaryKey(ptr long ptr long long ptr ptr)
++@ stdcall WlanHostedNetworkStartUsing(ptr ptr ptr)
++@ stdcall WlanHostedNetworkStopUsing(ptr ptr ptr)
++@ stdcall WlanIhvControl(ptr ptr long long ptr long ptr ptr)
+ @ stdcall WlanOpenHandle(long ptr ptr ptr)
+-@ stub WlanQueryAutoConfigParameter
++@ stdcall WlanQueryAutoConfigParameter(ptr long ptr ptr ptr ptr)
+ @ stdcall WlanQueryInterface(ptr ptr long ptr ptr ptr ptr)
+-@ stub WlanReasonCodeToString
++@ stdcall WlanReasonCodeToString(long long ptr ptr)
+ @ stdcall WlanRegisterNotification(ptr long long ptr ptr ptr ptr)
+-@ stub WlanRenameProfile
+-@ stub WlanSaveTemporaryProfile
++@ stdcall WlanRegisterVirtualStationNotification(ptr long ptr)
++@ stdcall WlanRenameProfile(ptr ptr wstr wstr ptr)
++@ stdcall WlanSaveTemporaryProfile(ptr ptr wstr wstr long long ptr)
+ @ stdcall WlanScan(ptr ptr ptr ptr ptr)
+-@ stub WlanSetAutoConfigParameter
+-@ stub WlanSetFilterList
+-@ stub WlanSetInterface
+-@ stub WlanSetProfile
+-@ stub WlanSetProfileCustomUserData
+-@ stub WlanSetProfileEapUserData
+-@ stub WlanSetProfileEapXmlUserData
+-@ stub WlanSetProfileList
+-@ stub WlanSetProfilePosition
+-@ stub WlanSetPsdIEDataList
+-@ stub WlanSetSecuritySettings
++@ stdcall WlanSetAutoConfigParameter(ptr long long ptr ptr)
++@ stdcall WlanSetFilterList(ptr long ptr ptr)
++@ stdcall WlanSetInterface(ptr ptr long long ptr ptr)
++@ stdcall WlanSetProfile(ptr ptr long wstr wstr long ptr ptr)
++@ stdcall WlanSetProfileCustomUserData(ptr ptr wstr long ptr ptr)
++@ stdcall WlanSetProfileEapUserData(ptr ptr wstr long long long ptr ptr)
++@ stdcall WlanSetProfileEapXmlUserData(ptr ptr wstr long wstr ptr)
++@ stdcall WlanSetProfileList(ptr ptr long ptr ptr)
++@ stdcall WlanSetProfilePosition(ptr ptr wstr long ptr)
++@ stdcall WlanSetPsdIEDataList(ptr wstr ptr ptr)
++@ stdcall WlanSetSecuritySettings(ptr long wstr)
+diff --git a/include/ntdsapi.h b/include/ntdsapi.h
+index 099c2057..ef05b8fc 100644
+--- a/include/ntdsapi.h
++++ b/include/ntdsapi.h
+@@ -25,6 +25,9 @@
+ extern "C" {
+ #endif
+ 
++DWORD WINAPI DsBindA(LPCSTR,LPCSTR,HANDLE*);
++DWORD WINAPI DsBindW(LPCWSTR,LPCWSTR,HANDLE*);
++#define DsBind WINELIB_NAME_AW(DsBind)
+ DWORD WINAPI DsClientMakeSpnForTargetServerA(LPCSTR, LPCSTR, DWORD*, LPSTR);
+ DWORD WINAPI DsClientMakeSpnForTargetServerW(LPCWSTR, LPCWSTR, DWORD*, LPWSTR);
+ #define DsClientMakeSpnForTargetServer WINELIB_NAME_AW(DsClientMakeSpnForTargetServer)
+@@ -74,6 +77,13 @@ typedef enum
+     DS_SPN_DELETE_SPN_OP  = 2
+ } DS_SPN_WRITE_OP;
+ 
++typedef enum _DS_MANGLE_FOR
++{
++    DS_MANGLE_UNKNOWN                        = 0,
++    DS_MANGLE_OBJECT_RDN_FOR_DELETION        = 1,
++    DS_MANGLE_OBJECT_RDN_FOR_NAME_CONFLICT   = 2
++} DS_MANGLE_FOR;
++
+ typedef struct
+ {
+     DWORD status;
+@@ -106,6 +116,44 @@ typedef struct
+ DECL_WINELIB_TYPE_AW(DS_NAME_RESULT)
+ DECL_WINELIB_TYPE_AW(PDS_NAME_RESULT)
+ 
++DWORD WINAPI DsBindA(LPCSTR,LPCSTR,HANDLE*);
++DWORD WINAPI DsBindW(LPCWSTR,LPCWSTR,HANDLE*);
++#define DsBind WINELIB_NAME_AW(DsBind)
++DWORD WINAPI DsClientMakeSpnForTargetServerA(LPCSTR,LPCSTR,DWORD*,LPSTR);
++DWORD WINAPI DsClientMakeSpnForTargetServerW(LPCWSTR,LPCWSTR,DWORD*,LPWSTR);
++#define DsClientMakeSpnForTargetServer WINELIB_NAME_AW(DsClientMakeSpnForTargetServer)
++DWORD WINAPI DsCrackSpnA(LPCSTR,DWORD*,LPSTR,DWORD*,LPSTR,DWORD*,LPSTR,USHORT*);
++DWORD WINAPI DsCrackSpnW(LPCWSTR,DWORD*,LPWSTR,DWORD*,LPWSTR,DWORD*,LPWSTR,USHORT*);
++#define DsCrackSpn WINELIB_NAME_AW(DsCrackSpn)
++BOOL WINAPI DsCrackUnquotedMangledRdnA(LPCSTR,DWORD,GUID*,DS_MANGLE_FOR*);
++BOOL WINAPI DsCrackUnquotedMangledRdnW(LPCWSTR,DWORD,GUID*,DS_MANGLE_FOR*);
++#define DsCrackUnquotedMangledRdn WINELIB_NAME_AW(DsCrackUnquotedMangledRdn)
++VOID WINAPI DsFreePasswordCredentials(HANDLE);
++VOID WINAPI DsFreeSpnArrayA(DWORD,LPSTR*);
++VOID WINAPI DsFreeSpnArrayW(DWORD,LPWSTR*);
++#define DsFreeSpnArray WINELIB_NAME_AW(DsFreeSpnArray)
++DWORD WINAPI DsGetRdnW(const WCHAR**,DWORD*,const WCHAR**,DWORD*,const WCHAR**,DWORD*);
++BOOL WINAPI DsIsMangledDnA(LPCSTR,DS_MANGLE_FOR);
++BOOL WINAPI DsIsMangledDnW(LPCWSTR,DS_MANGLE_FOR);
++#define DsIsMangledDn WINELIB_NAME_AW(DsIsMangledDn)
++BOOL WINAPI DsIsMangledRdnValueA(LPCSTR,DWORD,DS_MANGLE_FOR);
++BOOL WINAPI DsIsMangledRdnValueW(LPCWSTR,DWORD,DS_MANGLE_FOR);
++#define DsIsMangledRdnValue WINELIB_NAME_AW(DsIsMangledRdnValue)
++DWORD WINAPI DsMakePasswordCredentialsA(LPCSTR,LPCSTR,LPCSTR,HANDLE*);
++DWORD WINAPI DsMakePasswordCredentialsW(LPCWSTR,LPCWSTR,LPCWSTR,HANDLE*);
++#define DsMakePasswordCredentials WINELIB_NAME_AW(DsMakePasswordCredentials)
++DWORD WINAPI DsQuoteRdnValueA(DWORD,LPCSTR,DWORD*,LPSTR);
++DWORD WINAPI DsQuoteRdnValueW(DWORD,LPCWSTR,DWORD*,LPWSTR);
++#define DsQuoteRdnValue WINELIB_NAME_AW(DsQuoteRdnValue)
++DWORD WINAPI DsUnBindA(HANDLE*);
++DWORD WINAPI DsUnBindW(HANDLE*);
++#define DsUnBind WINELIB_NAME_AW(DsUnBind)
++DWORD WINAPI DsUnquoteRdnValueA(DWORD,LPCSTR,DWORD*,LPSTR);
++DWORD WINAPI DsUnquoteRdnValueW(DWORD,LPCWSTR,DWORD*,LPWSTR);
++#define DsUnquoteRdnValue WINELIB_NAME_AW(DsUnquoteRdnValue)
++DWORD WINAPI DsGetSpnA(DS_SPN_NAME_TYPE,LPCSTR,LPCSTR,USHORT,USHORT,LPCSTR*,const USHORT*,DWORD*,LPSTR**);
++DWORD WINAPI DsGetSpnW(DS_SPN_NAME_TYPE,LPCWSTR,LPCWSTR,USHORT,USHORT,LPCWSTR*,const USHORT*,DWORD*,LPWSTR**);
++#define DsGetSpn WINELIB_NAME_AW(DsGetSpn)
+ DWORD WINAPI DsCrackNamesA(HANDLE handle, DS_NAME_FLAGS flags, DS_NAME_FORMAT offered, DS_NAME_FORMAT desired, DWORD num, const CHAR **names, PDS_NAME_RESULTA *result);
+ DWORD WINAPI DsCrackNamesW(HANDLE handle, DS_NAME_FLAGS flags, DS_NAME_FORMAT offered, DS_NAME_FORMAT desired, DWORD num, const WCHAR **names, PDS_NAME_RESULTW *result);
+ #define DsCrackNames WINELIB_NAME_AW(DsCrackNames)
+diff --git a/include/wlanapi.h b/include/wlanapi.h
+index 5150ff09..32233984 100644
+--- a/include/wlanapi.h
++++ b/include/wlanapi.h
+@@ -78,6 +78,8 @@ typedef enum _DOT11_BSS_TYPE
+     dot11_BSS_type_any = 0x03
+ } DOT11_BSS_TYPE, *PDOT11_BSS_TYPE;
+ 
++#define WLAN_REASON_CODE_SUCCESS 0
++
+ typedef DWORD WLAN_REASON_CODE, *PWLAN_REASON_CODE, WLAN_SIGNAL_QUALITY;
+ 
+ typedef enum _DOT11_AUTH_ALGORITHM
+@@ -249,6 +251,9 @@ DWORD WINAPI WlanEnumInterfaces(HANDLE, void *, WLAN_INTERFACE_INFO_LIST **);
+ DWORD WINAPI WlanOpenHandle(DWORD, void *, DWORD *, HANDLE *);
+ void WINAPI WlanFreeMemory(void *);
+ void *WINAPI WlanAllocateMemory(DWORD) __WINE_ALLOC_SIZE(1) __WINE_DEALLOC(WlanFreeMemory) __WINE_MALLOC;
++DWORD WINAPI WlanReasonCodeToString(DWORD,DWORD,WCHAR*,void*);
++DWORD WINAPI WlanDisconnect(HANDLE,const GUID*,void*);
++DWORD WINAPI WlanHostedNetworkForceStop(HANDLE,DWORD*,void*);
+ DWORD WINAPI WlanScan(HANDLE, const GUID *, const DOT11_SSID *, const WLAN_RAW_DATA *, void *);
+ DWORD WINAPI WlanRegisterNotification(HANDLE, DWORD, BOOL, WLAN_NOTIFICATION_CALLBACK, void *, void *, DWORD *);
+ DWORD WINAPI WlanGetAvailableNetworkList(HANDLE, const GUID *, DWORD, void *, WLAN_AVAILABLE_NETWORK_LIST **);
+-- 
+2.43.0
+

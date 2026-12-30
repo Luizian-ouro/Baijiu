@@ -2,6 +2,7 @@
 /* Functions that programs import and that Wine did not have. */
 #pragma GCC diagnostic ignored "-Warray-bounds"	/* mingw's NtCurrentTeb() */
 #define _WIN32_WINNT 0x0a00
+#define COBJMACROS
 #include <winsock2.h>
 #include <ws2ipdef.h>
 #include <windows.h>
@@ -859,10 +860,316 @@ static void test_top_down(void)
 		VirtualFree(ptr[i], 0, MEM_RELEASE);
 }
 
+static struct {
+	HWINEVENTHOOK hook;
+	HANDLE ready, stop;
+	HANDLE thread;
+	BOOL removed, again;
+	int calls, inner;
+} event_hook;
+
+static void CALLBACK event_proc(HWINEVENTHOOK hook, DWORD event, HWND win, LONG object, LONG child, DWORD thread,
+				DWORD time)
+{
+	if (child != 1234)
+		return;
+	if (event_hook.calls++)
+		return;
+	/* the thread removes the hook that runs here, and ends */
+	SetEvent(event_hook.stop);
+	ok(!WaitForSingleObject(event_hook.thread, 10000), "the thread did not end");
+	/* threads that start using windows now have nothing to do with it */
+	NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, win, OBJID_CLIENT, 1234);
+	event_hook.inner = event_hook.calls;
+}
+
+static DWORD CALLBACK event_thread(void *arg)
+{
+	event_hook.hook = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, GetModuleHandleW(NULL),
+					  event_proc, GetCurrentProcessId(), 0, WINEVENT_INCONTEXT);
+	SetEvent(event_hook.ready);
+	WaitForSingleObject(event_hook.stop, 10000);
+	event_hook.removed = UnhookWinEvent(event_hook.hook);
+	event_hook.again = UnhookWinEvent(event_hook.hook);
+	return 0;
+}
+
+/* A hook whose owner removes it and exits while another thread runs it. */
+static void test_event_hook(void)
+{
+	HWND win = CreateWindowW(L"Static", L"", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		memset(&event_hook, 0, sizeof(event_hook));
+		event_hook.ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+		event_hook.stop = CreateEventW(NULL, FALSE, FALSE, NULL);
+		event_hook.thread = CreateThread(NULL, 0, event_thread, NULL, 0, NULL);
+		WaitForSingleObject(event_hook.ready, 10000);
+		ok(!!event_hook.hook, "no hook, error %lu", GetLastError());
+		NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, win, OBJID_CLIENT, 1234);
+		ok(event_hook.calls == 1 && event_hook.inner == 1, "the hook ran %d times, %d inside", event_hook.calls,
+		   event_hook.inner);
+		ok(event_hook.removed && !event_hook.again, "removing it returned %d, then %d", event_hook.removed,
+		   event_hook.again);
+		NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, win, OBJID_CLIENT, 1234);
+		ok(event_hook.calls == 1, "the hook still runs");
+		CloseHandle(event_hook.thread);
+		CloseHandle(event_hook.ready);
+		CloseHandle(event_hook.stop);
+	}
+	DestroyWindow(win);
+}
+
+/* the name of the desktop that has the input, empty if there is none */
+static const char *input_desktop(void)
+{
+	static char name[100];
+	HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+	DWORD size;
+
+	name[0] = 0;
+	if (desktop) {
+		GetUserObjectInformationA(desktop, UOI_NAME, name, sizeof(name), &size);
+		CloseDesktop(desktop);
+	}
+	return name;
+}
+
+/* A desktop is closed after its last window; whoever still has a handle of it, like the services, doesn't matter. */
+static void test_input_desktop(const char *self)
+{
+	STARTUPINFOA si = { sizeof(si) };
+	PROCESS_INFORMATION pi;
+	char cmd[MAX_PATH + 50], old[100];
+	HDESK desktop;
+	DWORD code;
+	int i;
+
+	strcpy(old, input_desktop());
+	ok(old[0], "no input desktop, error %lu", GetLastError());
+	desktop = CreateDesktopA("LswClosing", NULL, NULL, 0, GENERIC_ALL, NULL);
+	ok(!!desktop, "no desktop, error %lu", GetLastError());
+	ok(SwitchDesktop(desktop), "error %lu", GetLastError());
+	ok(!strcmp(input_desktop(), "LswClosing"), "the input desktop is %s", input_desktop());
+
+	si.lpDesktop = (char *)"WinSta0\\LswClosing";
+	sprintf(cmd, "\"%s\" window on it", self);
+	ok(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "error %lu", GetLastError());
+	WaitForSingleObject(pi.hProcess, 150000);
+	GetExitCodeProcess(pi.hProcess, &code);
+	ok(code == 43, "the program returned %lu", code);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+
+	for (i = 0; i < 300 && strcmp(input_desktop(), old); i++)
+		Sleep(100);
+	ok(!strcmp(input_desktop(), old), "the input desktop is '%s', not %s", input_desktop(), old);
+	CloseDesktop(desktop);
+}
+
+/* Exceptions of timer procedures disappear, unless the program doesn't want that. */
+static void CALLBACK failing_timer(HWND win, UINT msg, UINT_PTR id, DWORD time)
+{
+	KillTimer(win, id);
+	RaiseException(0xe0001234, 0, 0, NULL);
+}
+
+static LONG WINAPI last_filter(EXCEPTION_POINTERS *ptrs)
+{
+	ExitProcess(ptrs->ExceptionRecord->ExceptionCode == 0xe0001234 ? 44 : 1);
+}
+
+static int run_failing_timer(BOOL suppress)
+{
+	MSG msg;
+
+	SetUnhandledExceptionFilter(last_filter);
+	if (!suppress && !SetUserObjectInformationW(GetCurrentProcess(), 7 /* UOI_TIMERPROC_EXCEPTION_SUPPRESSION */,
+						    &suppress, sizeof(suppress)))
+		return 2;
+	SetTimer(NULL, 0, 10, failing_timer);
+	if (!GetMessageW(&msg, NULL, WM_TIMER, WM_TIMER))
+		return 3;
+	DispatchMessageW(&msg);
+	return 45;
+}
+
+static void test_object_information(const char *self)
+{
+	HDESK desktop = GetThreadDesktop(GetCurrentThreadId()), other;
+	STARTUPINFOA si = { sizeof(si) };
+	PROCESS_INFORMATION pi;
+	char cmd[MAX_PATH + 50];
+	DWORD value, size, i;
+	BOOL suppress = TRUE;
+
+	value = size = 0;
+	ok(GetUserObjectInformationW(desktop, 6 /* UOI_IO */, &value, sizeof(value), &size), "error %lu", GetLastError());
+	ok(value == 1 && size == sizeof(value), "got %lu, size %lu", value, size);
+	other = CreateDesktopA("LswOther", NULL, NULL, 0, GENERIC_ALL, NULL);
+	value = 2;
+	ok(GetUserObjectInformationW(other, 6, &value, sizeof(value), &size) && !value, "got %lu", value);
+	value = 0;
+	ok(GetUserObjectInformationW(other, 5 /* UOI_HEAPSIZE */, &value, sizeof(value), &size) && value, "got %lu", value);
+	ok(!GetUserObjectInformationW(GetProcessWindowStation(), 5, &value, sizeof(value), &size), "it has a heap");
+	ok(!GetUserObjectInformationW(other, 6, &value, 2, &size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+	   size == sizeof(value), "error %lu, size %lu", GetLastError(), size);
+	CloseDesktop(other);
+	ok(SetUserObjectInformationA(GetCurrentProcess(), 7, &suppress, sizeof(suppress)), "error %lu", GetLastError());
+	ok(!SetUserObjectInformationW(NULL, 7, &suppress, sizeof(suppress)) && GetLastError() == ERROR_INVALID_HANDLE,
+	   "error %lu", GetLastError());
+
+	for (i = 0; i < 2; i++) {
+		sprintf(cmd, "\"%s\" a timer that %s and more", self, i ? "suppresses" : "fails");
+		ok(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "error %lu", GetLastError());
+		WaitForSingleObject(pi.hProcess, 60000);
+		GetExitCodeProcess(pi.hProcess, &value);
+		ok(value == 44 + i, "%lu: the program returned %lu", i, value);
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+	}
+}
+
+/* What shows a desktop is for all programs. If it is started by a program in a job, the job must not wait for it. */
+static void test_desktop_job(char *self)
+{
+	JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = { 0 };
+	STARTUPINFOA si = { .cb = sizeof(si), .lpDesktop = (char *)"job test" };
+	HDESK desktop = CreateDesktopA("job test", NULL, NULL, 0, GENERIC_ALL, NULL);
+	HANDLE job = CreateJobObjectA(NULL, NULL);
+	PROCESS_INFORMATION pi;
+	char cmd[MAX_PATH + 30];
+	DWORD code = 0;
+
+	ok(desktop && job, "error %lu", GetLastError());
+	snprintf(cmd, sizeof(cmd), "\"%s\" desktop job test", self);
+	ok(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi),
+	   "error %lu", GetLastError());
+	ok(AssignProcessToJobObject(job, pi.hProcess), "error %lu", GetLastError());
+	ResumeThread(pi.hThread);
+	ok(!WaitForSingleObject(pi.hProcess, 60000), "the program still runs");
+	GetExitCodeProcess(pi.hProcess, &code);
+	ok(code == 43, "exit code %lu", code);
+	ok(QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL),
+	   "error %lu", GetLastError());
+	ok(info.TotalProcesses == 1 && !info.ActiveProcesses, "%lu processes in the job, %lu run",
+	   info.TotalProcesses, info.ActiveProcesses);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	CloseHandle(job);
+	CloseDesktop(desktop);
+}
+
+static int show_window(void)
+{
+	HWND win = CreateWindowA("Static", "", WS_VISIBLE | WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+	int i;
+
+	for (i = 0; i < 10; i++) {
+		MSG msg;
+
+		while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+			DispatchMessageA(&msg);
+		Sleep(50);
+	}
+	return win && GetAncestor(win, GA_PARENT) == GetDesktopWindow() && DestroyWindow(win) ? 43 : 1;
+}
+
+/* COM forgets the classes of a program that was killed. */
+static const GUID test_class = { 0x6c5e2d1a, 0x3b1c, 0x4d0e, { 0x9a, 0x51, 0x4c, 0x53, 0x57, 0x01, 0x02, 0x03 } };
+
+static HRESULT WINAPI factory_QueryInterface(IClassFactory *iface, REFIID iid, void **out)
+{
+	if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IClassFactory)) {
+		*out = iface;
+		return S_OK;
+	}
+	*out = NULL;
+	return E_NOINTERFACE;
+}
+
+static ULONG WINAPI factory_AddRef(IClassFactory *iface)
+{
+	return 2;
+}
+
+static ULONG WINAPI factory_Release(IClassFactory *iface)
+{
+	return 1;
+}
+
+static HRESULT WINAPI factory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID iid, void **out)
+{
+	*out = NULL;
+	return E_NOTIMPL;
+}
+
+static HRESULT WINAPI factory_LockServer(IClassFactory *iface, BOOL lock)
+{
+	return S_OK;
+}
+
+static IClassFactoryVtbl factory_vtbl = {
+	factory_QueryInterface, factory_AddRef, factory_Release, factory_CreateInstance, factory_LockServer,
+};
+static IClassFactory factory = { &factory_vtbl };
+
+static int com_server(void)
+{
+	HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "lsw com server");
+	DWORD cookie;
+
+	if (CoInitializeEx(NULL, COINIT_MULTITHREADED) ||
+	    CoRegisterClassObject(&test_class, (IUnknown *)&factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &cookie))
+		return 1;
+	SetEvent(ready);
+	Sleep(60000);
+	return 0;
+}
+
+static void test_com_server(const char *self)
+{
+	HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "lsw com server");
+	PROCESS_INFORMATION pi[2];
+	STARTUPINFOA si = { sizeof(si) };
+	char cmd[MAX_PATH + 50];
+	IClassFactory *object;
+	HRESULT hr;
+	int i;
+
+	CoInitializeEx(NULL, COINIT_MULTITHREADED);
+	sprintf(cmd, "\"%s\" com server for a test", self);
+	for (i = 0; i < 2; i++) {
+		ok(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi[i]), "error %lu", GetLastError());
+		ok(!WaitForSingleObject(ready, 60000), "no server");
+	}
+	for (i = 0; i < 2; i++) {
+		hr = CoGetClassObject(&test_class, CLSCTX_LOCAL_SERVER, NULL, &IID_IClassFactory, (void **)&object);
+		ok(hr == S_OK, "with %d servers: %#lx", 2 - i, hr);
+		if (hr == S_OK)
+			IClassFactory_Release(object);
+		TerminateProcess(pi[i].hProcess, 0);
+		WaitForSingleObject(pi[i].hProcess, 10000);
+		CloseHandle(pi[i].hProcess);
+		CloseHandle(pi[i].hThread);
+	}
+	hr = CoGetClassObject(&test_class, CLSCTX_LOCAL_SERVER, NULL, &IID_IClassFactory, (void **)&object);
+	ok(hr == REGDB_E_CLASSNOTREG, "without servers: %#lx", hr);
+	CoUninitialize();
+	CloseHandle(ready);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 2)
 		return 42;
+	if (argc == 4)
+		return show_window();
+	if (argc == 6)
+		return com_server();
+	if (argc == 7)
+		return run_failing_timer(!strcmp(argv[4], "suppresses"));
 	if (argc == 3) {
 		void (__cdecl *watson)(const WCHAR *, const WCHAR *, const WCHAR *, unsigned int, uintptr_t) =
 			(void *)GetProcAddress(LoadLibraryA(argv[2]), "_invoke_watson");
@@ -884,6 +1191,11 @@ int main(int argc, char **argv)
 	test_catalog();
 	test_uniscribe();
 	test_touch();
+	test_event_hook();
+	test_input_desktop(argv[0]);
+	test_desktop_job(argv[0]);
+	test_com_server(argv[0]);
+	test_object_information(argv[0]);
 	printf("%d-bit: %d checks, %d failures\n", (int)sizeof(void *) * 8, checks, failures);
 	return !!failures;
 }

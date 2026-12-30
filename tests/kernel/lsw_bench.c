@@ -87,26 +87,63 @@ static void *contend(void *arg)
 	return NULL;
 }
 
+enum file_way { NO_FILE, FILE_IN_SOCKET, FILE_IN_REPLY };
+
+static void send_file(int sock, int fd)
+{
+	char buf[CMSG_SPACE(sizeof(int))] = { 0 }, c = 0;
+	struct iovec iov = { &c, 1 };
+	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
+			      .msg_control = buf, .msg_controllen = sizeof(buf) };
+	struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+
+	cmsg->cmsg_level = SOL_SOCKET;
+	cmsg->cmsg_type = SCM_RIGHTS;
+	cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
+	sendmsg(sock, &msg, 0);
+}
+
+static int recv_file(int sock)
+{
+	char buf[CMSG_SPACE(sizeof(int))], c;
+	struct iovec iov = { &c, 1 };
+	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
+			      .msg_control = buf, .msg_controllen = sizeof(buf) };
+	int fd = -1;
+
+	if (recvmsg(sock, &msg, MSG_CMSG_CLOEXEC) == 1 && CMSG_FIRSTHDR(&msg))
+		memcpy(&fd, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof(fd));
+	return fd;
+}
+
 /*
  * A request to a server process and its reply, 64 bytes each, as Wine does it
- * with pipes, and with a channel.
+ * with pipes, and with a channel.  With files, one comes back and gets closed.
  */
-static void bench_calls(long n)
+static void bench_calls(long n, enum file_way way)
 {
+	static const char *const names[] = {
+		"call to a server, channel", "same, with a file in a socket",
+		"same, with a file in the reply",
+	};
 	static uint8_t buf[LSW_CALL_MAX_SIZE];
 	struct lsw_call_args call = {
 		.request = (uintptr_t)buf, .reply = (uintptr_t)buf,
-		.flags = LSW_CALL_SIGMASK, .sigmask = 1ull << (SIGUSR1 - 1),
+		.flags = LSW_CALL_SIGMASK | (way == FILE_IN_REPLY ? LSW_CALL_FD : 0),
+		.sigmask = 1ull << (SIGUSR1 - 1),
 	};
 	struct lsw_channel_args chan = { 0 };
-	int req[2], rep[2], epoll = epoll_create1(0), srv = -1, fd = -1, channels;
+	int req[2], rep[2], epoll = epoll_create1(0), srv = -1, fd = -1, channels, sock[2];
+	int file = open("/proc/self/exe", O_RDONLY);
 	struct epoll_event event = { .events = EPOLLIN };
 	sigset_t set, old;
 	uint64_t t0;
 	pid_t pid;
 	long i;
 
-	if (pipe(req) || pipe(rep) || epoll_ctl(epoll, EPOLL_CTL_ADD, req[0], &event))
+	if (pipe(req) || pipe(rep) || epoll_ctl(epoll, EPOLL_CTL_ADD, req[0], &event) ||
+	    socketpair(AF_UNIX, SOCK_STREAM, 0, sock))
 		return;
 	channels = dev.features & LSW_FEAT_CALLS;
 	if (channels) {
@@ -125,6 +162,11 @@ static void bench_calls(long n)
 		for (;;) {
 			if (channels) {
 				ioctl(srv, LSW_IOC_SERVER_SERVE, &args);
+				if (args.event == LSW_SERVE_REQUEST) {
+					if (way == FILE_IN_SOCKET)
+						send_file(sock[0], file);
+					args.reply_fd = way == FILE_IN_REPLY ? file + 1 : 0;
+				}
 				if (args.event != LSW_SERVE_POLL)
 					continue;
 			}
@@ -148,10 +190,13 @@ static void bench_calls(long n)
 		report("call to a server, pipes", t0, n);
 	} else {
 		t0 = lsw_now();
-		for (i = 0; i < n; i++)
+		for (i = 0; i < n; i++) {
 			if (ioctl(fd, LSW_IOC_CALL, &call))
 				break;
-		report("call to a server, channel", t0, n);
+			if (way && close(way == FILE_IN_SOCKET ? recv_file(sock[1]) : call.fd))
+				break;
+		}
+		report(names[way], t0, n);
 	}
 	if (i < n)
 		perror("call");
@@ -159,10 +204,40 @@ static void bench_calls(long n)
 	waitpid(pid, NULL, 0);
 	close(fd);
 	close(epoll);
+	close(file);
 	for (i = 0; i < 2; i++) {
 		close(req[i]);
 		close(rep[i]);
+		close(sock[i]);
 	}
+}
+
+/* An object that only its process knows; with the server, that is two calls and the way of the file. */
+static void bench_handles(long n)
+{
+	struct lsw_channel_args chan = { 0 };
+	struct lsw_handle_args args = { .type = LSW_OBJ_EVENT };
+	struct lsw_handle_close_args end;
+	int srv = ioctl(dev.fd, LSW_IOC_CREATE_SERVER), fd;
+	uint64_t t0;
+	long i;
+
+	chan.table = ioctl(srv, LSW_IOC_SERVER_CREATE_TABLE);
+	fd = ioctl(srv, LSW_IOC_SERVER_CREATE_CHANNEL, &chan);
+	t0 = lsw_now();
+	for (i = 0; i < n; i++) {
+		if (ioctl(fd, LSW_IOC_CREATE_HANDLE, &args))
+			break;
+		end.index = args.index;
+		end.fd = args.fd;
+		if (ioctl(fd, LSW_IOC_CLOSE_HANDLE, &end))
+			break;
+	}
+	report("create and close an event, no server", t0, n);
+	if (i < n)
+		perror("handle");
+	close(fd);
+	close(srv);
 }
 
 int main(int argc, char **argv)
@@ -184,12 +259,18 @@ int main(int argc, char **argv)
 	}
 
 	n = 20000 * scale;
-	bench_calls(n);
+	bench_calls(n, NO_FILE);
+	if (dev.features & LSW_FEAT_CALL_FDS) {
+		bench_calls(n, FILE_IN_SOCKET);
+		bench_calls(n, FILE_IN_REPLY);
+	}
+	if (dev.features & LSW_FEAT_HANDLES)
+		bench_handles(n);
 	if (dev.features & LSW_FEAT_CALLS) {
 		uint32_t features = dev.features;
 
 		dev.features = 0;
-		bench_calls(n);
+		bench_calls(n, NO_FILE);
 		dev.features = features;
 	}
 

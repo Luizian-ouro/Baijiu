@@ -1,0 +1,2975 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 10:16:53 +0000
+Subject: [PATCH] msv1_0: Implement the NTLM protocol.
+
+It was left to Samba's ntlm_auth, and without it, there was no NTLM at all.
+That program is only used when it's installed, for the credentials of the
+user who is logged on, and for checking the passwords of others.
+
+Programs of the same prefix recognize each other's user without a password.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/msv1_0/Makefile.in |    4 +-
+ dlls/msv1_0/local.c     |  189 ++++++
+ dlls/msv1_0/main.c      | 1349 +++++++++++++++++++--------------------
+ dlls/msv1_0/message.c   |  681 ++++++++++++++++++++
+ dlls/msv1_0/ntlm.h      |  147 +++++
+ dlls/msv1_0/unixlib.c   |   19 +-
+ dlls/msv1_0/unixlib.h   |   59 +-
+ include/sspi.h          |    7 +
+ 8 files changed, 1715 insertions(+), 740 deletions(-)
+ create mode 100644 dlls/msv1_0/local.c
+ create mode 100644 dlls/msv1_0/message.c
+ create mode 100644 dlls/msv1_0/ntlm.h
+
+diff --git a/dlls/msv1_0/Makefile.in b/dlls/msv1_0/Makefile.in
+index d0d82d16..c765d607 100644
+--- a/dlls/msv1_0/Makefile.in
++++ b/dlls/msv1_0/Makefile.in
+@@ -1,7 +1,9 @@
+ MODULE    = msv1_0.dll
+ UNIXLIB   = msv1_0.so
+-IMPORTS   = netapi32 advapi32
++IMPORTS   = advapi32
+ 
+ SOURCES = \
++	local.c \
+ 	main.c \
++	message.c \
+ 	unixlib.c
+diff --git a/dlls/msv1_0/local.c b/dlls/msv1_0/local.c
+new file mode 100644
+index 00000000..71f295b4
+--- /dev/null
++++ b/dlls/msv1_0/local.c
+@@ -0,0 +1,189 @@
++/*
++ * Authentication of the users who are logged on, on the same computer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "sspi.h"
++#include "ntsecapi.h"
++
++#include "wine/debug.h"
++#include "unixlib.h"
++#include "ntlm.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntlm);
++
++/* The structure of MsvAvSingleHost: what a client tells a server on the same computer. */
++struct single_host_data
++{
++    DWORD size;
++    DWORD reserved;
++    DWORD pid;
++    DWORD tid;
++    BYTE  machine_id[32];
++};
++C_ASSERT( sizeof(struct single_host_data) == 48 );
++
++/*
++ * We don't know the user's password. In its place, there's a secret that all processes of this prefix can
++ * calculate and nobody else, and that changes whenever the prefix is started: with it, a server on this computer
++ * recognizes the user, while one on another computer finds that the password is wrong.
++ */
++static void get_secret( const char *purpose, BYTE secret[32] )
++{
++    memset( secret, 0, 32 );
++    memcpy( secret, purpose, strlen( purpose ) );
++    RtlEncryptMemory( secret, 32, RTL_ENCRYPT_OPTION_CROSS_PROCESS );
++}
++
++void get_logon_hash( const WCHAR *user, const WCHAR *domain, BYTE hash[16] )
++{
++    struct hmac_md5_ctx ctx;
++    BYTE secret[32];
++    WCHAR ch;
++
++    get_secret( "logon", secret );
++    hmac_md5_init( &ctx, (char *)secret, sizeof(secret) );
++    do
++    {
++        ch = RtlUpcaseUnicodeChar( *user );
++        hmac_md5_update( &ctx, (char *)&ch, sizeof(ch) );
++    } while (*user++);
++    do
++    {
++        ch = RtlUpcaseUnicodeChar( *domain );
++        hmac_md5_update( &ctx, (char *)&ch, sizeof(ch) );
++    } while (*domain++);
++    hmac_md5_final( &ctx, (char *)hash );
++    SecureZeroMemory( secret, sizeof(secret) );
++}
++
++/* A server puts this into its challenge, so that a client of the same prefix knows who it is. */
++void get_server_tag( const BYTE challenge[8], BYTE tag[8] )
++{
++    struct hmac_md5_ctx ctx;
++    BYTE secret[32], hash[16];
++
++    get_secret( "server", secret );
++    hmac_md5_init( &ctx, (char *)secret, sizeof(secret) );
++    hmac_md5_update( &ctx, (char *)challenge, 8 );
++    hmac_md5_final( &ctx, (char *)hash );
++    memcpy( tag, hash, 8 );
++}
++
++BOOL get_token_names( HANDLE token, WCHAR **user, WCHAR **domain )
++{
++    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
++    WCHAR name[256], authority[256];
++    DWORD size, name_len = ARRAY_SIZE(name), authority_len = ARRAY_SIZE(authority);
++    SID_NAME_USE use;
++
++    if (!GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &size ) ||
++        !LookupAccountSidW( NULL, ((TOKEN_USER *)buffer)->User.Sid, name, &name_len, authority, &authority_len, &use ))
++        return FALSE;
++    if (!(*user = wcsdup( name ))) return FALSE;
++    if ((*domain = wcsdup( authority ))) return TRUE;
++    free( *user );
++    return FALSE;
++}
++
++BOOL get_own_names( WCHAR **user, WCHAR **domain )
++{
++    return get_token_names( GetCurrentThreadEffectiveToken(), user, domain );
++}
++
++void get_single_host_data( BYTE data[48] )
++{
++    struct single_host_data *host = (struct single_host_data *)data;
++
++    host->size = sizeof(*host);
++    host->reserved = 0;
++    host->pid = GetCurrentProcessId();
++    host->tid = GetCurrentThreadId();
++    get_secret( "machine", host->machine_id );
++}
++
++static HANDLE duplicate_token( HANDLE token, const WCHAR *user, const WCHAR *domain, SECURITY_IMPERSONATION_LEVEL level )
++{
++    WCHAR *token_user, *token_domain;
++    HANDLE ret = 0;
++
++    if (!get_token_names( token, &token_user, &token_domain )) return 0;
++    if (!wcsicmp( user, token_user ) && !wcsicmp( domain, token_domain ) &&
++        !DuplicateTokenEx( token, MAXIMUM_ALLOWED, NULL, level, TokenImpersonation, &ret )) ret = 0;
++    free( token_user );
++    free( token_domain );
++    return ret;
++}
++
++/* The token of the client, from its thread or process if that still exists. The user has been authenticated, but
++ * the rest of what the message says is only believed when it leads to a token of this user. */
++HANDLE open_client_token( const BYTE *data, const WCHAR *user, const WCHAR *domain, SECURITY_IMPERSONATION_LEVEL level )
++{
++    const struct single_host_data *host = (const struct single_host_data *)data;
++    HANDLE process, thread, token, ret = 0;
++    BYTE machine_id[32];
++
++    get_secret( "machine", machine_id );
++    if (host && host->size == sizeof(*host) && !memcmp( host->machine_id, machine_id, sizeof(machine_id) ))
++    {
++        if ((thread = OpenThread( THREAD_QUERY_INFORMATION, FALSE, host->tid )))
++        {
++            if (GetProcessIdOfThread( thread ) == host->pid &&
++                OpenThreadToken( thread, TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token ))
++            {
++                ret = duplicate_token( token, user, domain, level );
++                CloseHandle( token );
++            }
++            CloseHandle( thread );
++        }
++        if (!ret && (process = OpenProcess( PROCESS_QUERY_INFORMATION, FALSE, host->pid )))
++        {
++            if (OpenProcessToken( process, TOKEN_QUERY | TOKEN_DUPLICATE, &token ))
++            {
++                ret = duplicate_token( token, user, domain, level );
++                CloseHandle( token );
++            }
++            CloseHandle( process );
++        }
++    }
++    if (!ret && OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token ))
++    {
++        ret = duplicate_token( token, user, domain, level );
++        CloseHandle( token );
++    }
++    if (!ret) WARN( "no token for %s\\%s\n", debugstr_w(domain), debugstr_w(user) );
++    return ret;
++}
++
++HANDLE open_anonymous_token(void)
++{
++    HANDLE token, previous;
++
++    if (!OpenThreadToken( GetCurrentThread(), TOKEN_IMPERSONATE, TRUE, &previous )) previous = 0;
++    if (!ImpersonateAnonymousToken( GetCurrentThread() ) ||
++        !OpenThreadToken( GetCurrentThread(), TOKEN_ALL_ACCESS, TRUE, &token )) token = 0;
++    SetThreadToken( NULL, previous );
++    if (previous) CloseHandle( previous );
++    return token;
++}
+diff --git a/dlls/msv1_0/main.c b/dlls/msv1_0/main.c
+index 37b564ae..c964eb62 100644
+--- a/dlls/msv1_0/main.c
++++ b/dlls/msv1_0/main.c
+@@ -31,35 +31,43 @@
+ #include "rpc.h"
+ #include "wincred.h"
+ #include "wincrypt.h"
+-#include "lmwksta.h"
+-#include "lmapibuf.h"
+-#include "lmerr.h"
+ 
+ #include "wine/debug.h"
+ #include "unixlib.h"
++#include "ntlm.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntlm);
+ 
+ static ULONG ntlm_package_id;
+ static LSA_DISPATCH_TABLE lsa_dispatch;
+ 
+-static void ntlm_cleanup( struct ntlm_ctx *ctx )
++enum sign_direction
+ {
+-    WINE_UNIX_CALL( unix_cleanup, ctx );
++    SIGN_SEND,
++    SIGN_RECV,
++};
++
++static void ntlm_cleanup( struct ntlm_helper *helper )
++{
++    WINE_UNIX_CALL( unix_cleanup, helper );
+ }
+ 
+-static NTSTATUS ntlm_chat( struct ntlm_ctx *ctx, char *buf, unsigned int buflen, unsigned int *retlen )
++static NTSTATUS ntlm_chat( struct ntlm_helper *helper, char *buf, unsigned int buflen, unsigned int *retlen )
+ {
+-    struct chat_params params = { ctx, buf, buflen, retlen };
++    struct chat_params params = { helper, buf, buflen, retlen };
+ 
+     return WINE_UNIX_CALL( unix_chat, &params );
+ }
+ 
+-static NTSTATUS ntlm_fork( struct ntlm_ctx *ctx, char **argv )
++static NTSTATUS ntlm_fork( struct ntlm_helper *helper, char **argv )
+ {
+-    struct fork_params params = { ctx, argv };
++    struct fork_params params = { helper, argv };
++    NTSTATUS status;
+ 
+-    return WINE_UNIX_CALL( unix_fork, &params );
++    helper->mode = MODE_CLIENT;
++    helper->pipe_in = helper->pipe_out = -1;
++    if ((status = WINE_UNIX_CALL( unix_fork, &params ))) ntlm_cleanup( helper );
++    return status;
+ }
+ 
+ #define NTLM_CAPS \
+@@ -74,8 +82,6 @@ static NTSTATUS ntlm_fork( struct ntlm_ctx *ctx, char **argv )
+     | SECPKG_FLAG_LOGON  \
+     | SECPKG_FLAG_RESTRICTED_TOKENS )
+ 
+-#define NTLM_MAX_BUF 1904
+-
+ static const SecPkgInfoW ntlm_package_info =
+ {
+     NTLM_CAPS,
+@@ -134,34 +140,51 @@ static NTSTATUS NTAPI ntlm_SpGetInfo( SecPkgInfoW *info )
+     return STATUS_SUCCESS;
+ }
+ 
+-static char *get_username_arg( const WCHAR *user, int user_len )
++static WCHAR *strndupW( const WCHAR *str, unsigned int len )
+ {
+-    static const char arg[] = "--username=";
+-    int len = sizeof(arg);
+-    char *ret;
++    WCHAR *ret;
+ 
+-    len += WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, user, user_len, NULL, 0, NULL, NULL );
+-    if (!(ret = malloc( len ))) return NULL;
+-    memcpy( ret, arg, sizeof(arg) - 1 );
+-    WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, user, user_len, ret + sizeof(arg) - 1,
+-                         len - sizeof(arg) + 1, NULL, NULL );
+-    ret[len - 1] = 0;
++    if (!(ret = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++    if (len) memcpy( ret, str, len * sizeof(WCHAR) );
++    ret[len] = 0;
+     return ret;
+ }
+ 
+-static char *get_domain_arg( const WCHAR *domain, int domain_len )
++static void free_cred( struct ntlm_cred *cred )
+ {
+-    static const char arg[] = "--domain=";
+-    int len = sizeof(arg);
+-    char *ret;
++    free( cred->user );
++    free( cred->domain );
++    if (cred->password) SecureZeroMemory( cred->password, wcslen( cred->password ) * sizeof(WCHAR) );
++    free( cred->password );
++    cred->user = cred->domain = cred->password = NULL;
++}
+ 
+-    len += WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, domain, domain_len, NULL, 0, NULL, NULL );
+-    if (!(ret = malloc( len ))) return NULL;
+-    memcpy( ret, arg, sizeof(arg) - 1 );
+-    WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, domain, domain_len, ret + sizeof(arg) - 1,
+-                         len - sizeof(arg) + 1, NULL, NULL );
+-    ret[len - 1] = 0;
+-    return ret;
++static BOOL set_cred( struct ntlm_cred *cred, const WCHAR *user, unsigned int user_len, const WCHAR *domain,
++                      unsigned int domain_len, const WCHAR *password, unsigned int password_len )
++{
++    const WCHAR *p;
++
++    if (!domain_len && user_len && (p = wmemchr( user, '\\', user_len )))
++    {
++        domain = user;
++        domain_len = p - user;
++        user_len -= domain_len + 1;
++        user = p + 1;
++    }
++    cred->user = strndupW( user, user_len );
++    cred->domain = strndupW( domain, domain_len );
++    cred->password = strndupW( password, password_len );
++    cred->anonymous = !user_len && !password_len;
++    if (cred->user && cred->domain && cred->password) return TRUE;
++    free_cred( cred );
++    return FALSE;
++}
++
++static void set_expiry( TimeStamp *expiry )
++{
++    if (!expiry) return;
++    expiry->LowPart = ~0u;
++    expiry->HighPart = 0x7fffffff;
+ }
+ 
+ #define WINE_NO_CACHED_CREDENTIALS 0x10000000
+@@ -169,109 +192,57 @@ static NTSTATUS NTAPI ntlm_SpAcquireCredentialsHandle( UNICODE_STRING *principal
+                                                        void *auth_data, void *get_key_fn, void *get_key_arg,
+                                                        LSA_SEC_HANDLE *handle, TimeStamp *expiry )
+ {
+-    SECURITY_STATUS status = SEC_E_INSUFFICIENT_MEMORY;
+-    struct ntlm_cred *cred = NULL;
+-    WCHAR *domain = NULL, *user = NULL, *password = NULL;
+-    SEC_WINNT_AUTH_IDENTITY_W *id = NULL;
++    const SEC_WINNT_AUTH_IDENTITY_W *id = auth_data;
++    struct ntlm_cred *cred;
+ 
+     TRACE( "%s, %#lx, %p, %p, %p, %p, %p, %p\n", debugstr_us(principal), cred_use, logon_id, auth_data,
+-           get_key_fn, get_key_arg, cred, expiry );
++           get_key_fn, get_key_arg, handle, expiry );
+ 
+-    cred_use &= ~SECPKG_CRED_RESERVED;
+-    switch (cred_use)
++    if (!(cred = calloc( 1, sizeof(*cred) ))) return SEC_E_INSUFFICIENT_MEMORY;
++    cred->no_cached_credentials = !!(cred_use & WINE_NO_CACHED_CREDENTIALS);
++    switch (cred_use & ~(SECPKG_CRED_RESERVED | WINE_NO_CACHED_CREDENTIALS))
+     {
+     case SECPKG_CRED_INBOUND:
+-        if (!(cred = malloc( sizeof(*cred) ))) return SEC_E_INSUFFICIENT_MEMORY;
+-        cred->mode         = MODE_SERVER;
+-        cred->username_arg = NULL;
+-        cred->domain_arg   = NULL;
+-        cred->password     = NULL;
+-        cred->password_len = 0;
+-        cred->no_cached_credentials = 0;
+-
+-        *handle = (LSA_SEC_HANDLE)cred;
+-        status = SEC_E_OK;
++        cred->mode = MODE_SERVER;
+         break;
+ 
+     case SECPKG_CRED_BOTH:
+-        /* fall through */
+-    case SECPKG_CRED_OUTBOUND:
+-        if (!(cred = malloc( sizeof(*cred) ))) return SEC_E_INSUFFICIENT_MEMORY;
+-
+-        cred->mode         = cred_use == SECPKG_CRED_OUTBOUND ? MODE_CLIENT : MODE_BOTH;
+-        cred->username_arg = NULL;
+-        cred->domain_arg   = NULL;
+-        cred->password     = NULL;
+-        cred->password_len = 0;
+-        cred->no_cached_credentials = (cred_use & WINE_NO_CACHED_CREDENTIALS);
+-
+-        if ((id = auth_data))
+-        {
+-            int domain_len = 0, user_len = 0, password_len = 0;
+-            if (id->Flags & SEC_WINNT_AUTH_IDENTITY_ANSI)
+-            {
+-                if (id->DomainLength)
+-                {
+-                    domain_len = MultiByteToWideChar( CP_ACP, 0, (char *)id->Domain, id->DomainLength, NULL, 0 );
+-                    if (!(domain = malloc( sizeof(WCHAR) * domain_len ))) goto done;
+-                    MultiByteToWideChar( CP_ACP, 0, (char *)id->Domain, id->DomainLength, domain, domain_len );
+-                }
+-                if (id->UserLength)
+-               {
+-                    user_len = MultiByteToWideChar( CP_ACP, 0, (char *)id->User, id->UserLength, NULL, 0 );
+-                    if (!(user = malloc( sizeof(WCHAR) * user_len ))) goto done;
+-                    MultiByteToWideChar( CP_ACP, 0, (char *)id->User, id->UserLength, user, user_len );
+-                }
+-                if (id->PasswordLength)
+-                {
+-                    password_len = MultiByteToWideChar( CP_ACP, 0,(char *)id->Password, id->PasswordLength, NULL, 0 );
+-                    if (!(password = malloc( sizeof(WCHAR) * password_len ))) goto done;
+-                    MultiByteToWideChar( CP_ACP, 0, (char *)id->Password, id->PasswordLength, password, password_len );
+-                }
+-            }
+-            else
+-            {
+-                domain = id->Domain;
+-                domain_len = id->DomainLength;
+-                user = id->User;
+-                user_len = id->UserLength;
+-                password = id->Password;
+-                password_len = id->PasswordLength;
+-            }
+-
+-            TRACE( "username is %s\n", debugstr_wn(user, user_len) );
+-            TRACE( "domain name is %s\n", debugstr_wn(domain, domain_len) );
+-
+-            cred->username_arg = get_username_arg( user, user_len );
+-            cred->domain_arg   = get_domain_arg( domain, domain_len );
+-            if (password_len)
+-            {
+-                cred->password_len = WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, password, password_len,
+-                                                          NULL, 0, NULL, NULL );
+-                if (!(cred->password = malloc( cred->password_len ))) goto done;
+-                WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, password, password_len, cred->password,
+-                                     cred->password_len, NULL, NULL );
+-            }
+-        }
++        cred->mode = MODE_BOTH;
++        break;
+ 
+-        *handle = (LSA_SEC_HANDLE)cred;
+-        status = SEC_E_OK;
++    case SECPKG_CRED_OUTBOUND:
++        cred->mode = MODE_CLIENT;
+         break;
+ 
+     default:
+-        status = SEC_E_UNKNOWN_CREDENTIALS;
+-        break;
++        free( cred );
++        return SEC_E_UNKNOWN_CREDENTIALS;
+     }
+ 
+-done:
+-    if (id && (id->Flags & SEC_WINNT_AUTH_IDENTITY_ANSI))
++    /* secur32 has made the strings Unicode; empty ones are for anonymous connections */
++    if (cred->mode == MODE_SERVER || !id || (!id->User && !id->Password))
+     {
+-        free( domain );
+-        free( user );
+-        free( password );
++        if (!get_own_names( &cred->user, &cred->domain ))
++        {
++            free( cred );
++            return SEC_E_NO_CREDENTIALS;
++        }
++        cred->anonymous = !wcscmp( cred->user, L"ANONYMOUS LOGON" );
+     }
+-    if (status != SEC_E_OK) free( cred );
+-    return status;
++    else
++    {
++        TRACE( "username is %s\n", debugstr_wn(id->User, id->UserLength) );
++        TRACE( "domain name is %s\n", debugstr_wn(id->Domain, id->DomainLength) );
++        if (!set_cred( cred, id->User, id->UserLength, id->Domain, id->DomainLength, id->Password, id->PasswordLength ))
++        {
++            free( cred );
++            return SEC_E_INSUFFICIENT_MEMORY;
++        }
++    }
++
++    set_expiry( expiry );
++    *handle = (LSA_SEC_HANDLE)cred;
++    return SEC_E_OK;
+ }
+ 
+ static NTSTATUS NTAPI ntlm_SpFreeCredentialsHandle( LSA_SEC_HANDLE handle )
+@@ -283,14 +254,42 @@ static NTSTATUS NTAPI ntlm_SpFreeCredentialsHandle( LSA_SEC_HANDLE handle )
+     if (!cred) return SEC_E_OK;
+ 
+     cred->mode = MODE_INVALID;
+-    if (cred->password) memset( cred->password, 0, cred->password_len );
+-    free( cred->password );
+-    free( cred->username_arg );
+-    free( cred->domain_arg );
++    free_cred( cred );
+     free( cred );
+     return SEC_E_OK;
+ }
+ 
++/* the name in the form that programs get, freed with FreeContextBuffer() */
++static WCHAR *get_full_name( const WCHAR *user, const WCHAR *domain )
++{
++    SIZE_T size = (wcslen( domain ) + 1 + wcslen( user ) + 1) * sizeof(WCHAR);
++    WCHAR *ret;
++
++    if (!(ret = RtlAllocateHeap( GetProcessHeap(), 0, size ))) return NULL;
++    wcscpy( ret, domain );
++    if (*domain) wcscat( ret, L"\\" );
++    wcscat( ret, user );
++    return ret;
++}
++
++static NTSTATUS NTAPI ntlm_SpQueryCredentialsAttributes( LSA_SEC_HANDLE handle, ULONG attr, void *buf )
++{
++    struct ntlm_cred *cred = (struct ntlm_cred *)handle;
++
++    TRACE( "%#Ix, %lu, %p\n", handle, attr, buf );
++
++    if (!cred) return SEC_E_INVALID_HANDLE;
++    if (attr == SECPKG_CRED_ATTR_NAMES)
++    {
++        SecPkgCredentials_NamesW *names = buf;
++
++        names->sUserName = get_full_name( cred->user, cred->domain );
++        return names->sUserName ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
++    }
++    FIXME( "unknown attribute %lu\n", attr );
++    return SEC_E_UNSUPPORTED_FUNCTION;
++}
++
+ static BOOL get_cached_credential( const UNICODE_STRING *target, CREDENTIALW **cred )
+ {
+     const WCHAR *ptr, *host;
+@@ -443,40 +442,22 @@ void WINAPI MD4Init( struct md4_ctx * );
+ void WINAPI MD4Update( struct md4_ctx *, const char *, unsigned int );
+ void WINAPI MD4Final( struct md4_ctx * );
+ 
+-static void create_ntlm1_session_key( const char *secret, unsigned int len, char *session_key )
++void md4_hash( const void *data, ULONG len, BYTE hash[16] )
+ {
+     struct md4_ctx ctx;
+-    char hash[16];
+ 
+     MD4Init( &ctx );
+-    MD4Update( &ctx, secret, len );
++    MD4Update( &ctx, data, len );
+     MD4Final( &ctx );
+     memcpy( hash, ctx.digest, 16 );
+-
+-    MD4Init( &ctx );
+-    MD4Update( &ctx, hash, 16 );
+-    MD4Final( &ctx );
+-    memcpy( session_key, ctx.digest, 16 );
+ }
+ 
+-struct md5_ctx
+-{
+-    unsigned int i[2];
+-    unsigned int buf[4];
+-    unsigned char in[64];
+-    unsigned char digest[16];
+-};
+-
+-void WINAPI MD5Init( struct md5_ctx * );
+-void WINAPI MD5Update( struct md5_ctx *, const char *, unsigned int );
+-void WINAPI MD5Final( struct md5_ctx * );
+-
+-static void calc_ntlm2_subkey( const char *session_key, const char *magic, char *subkey )
++static void calc_ntlm2_subkey( const char *session_key, unsigned int len, const char *magic, char *subkey )
+ {
+     struct md5_ctx ctx;
+ 
+     MD5Init( &ctx );
+-    MD5Update( &ctx, session_key, 16 );
++    MD5Update( &ctx, session_key, len );
+     MD5Update( &ctx, magic, strlen(magic) + 1 );
+     MD5Final( &ctx );
+     memcpy( subkey, ctx.digest, 16 );
+@@ -489,19 +470,21 @@ static const char server_to_client_seal_constant[] = "session key to server-to-c
+ 
+ static void create_ntlm2_subkeys( struct ntlm_ctx *ctx )
+ {
++    unsigned int seal_len = ctx->flags & FLAG_NEGOTIATE_128 ? 16 : ctx->flags & FLAG_NEGOTIATE_56 ? 7 : 5;
++
+     if (ctx->mode == MODE_CLIENT)
+     {
+-        calc_ntlm2_subkey( ctx->session_key, client_to_server_sign_constant, ctx->crypt.ntlm2.send_sign_key );
+-        calc_ntlm2_subkey( ctx->session_key, client_to_server_seal_constant, ctx->crypt.ntlm2.send_seal_key );
+-        calc_ntlm2_subkey( ctx->session_key, server_to_client_sign_constant, ctx->crypt.ntlm2.recv_sign_key );
+-        calc_ntlm2_subkey( ctx->session_key, server_to_client_seal_constant, ctx->crypt.ntlm2.recv_seal_key );
++        calc_ntlm2_subkey( ctx->session_key, 16, client_to_server_sign_constant, ctx->crypt.ntlm2.send_sign_key );
++        calc_ntlm2_subkey( ctx->session_key, seal_len, client_to_server_seal_constant, ctx->crypt.ntlm2.send_seal_key );
++        calc_ntlm2_subkey( ctx->session_key, 16, server_to_client_sign_constant, ctx->crypt.ntlm2.recv_sign_key );
++        calc_ntlm2_subkey( ctx->session_key, seal_len, server_to_client_seal_constant, ctx->crypt.ntlm2.recv_seal_key );
+     }
+     else
+     {
+-        calc_ntlm2_subkey( ctx->session_key, server_to_client_sign_constant, ctx->crypt.ntlm2.send_sign_key );
+-        calc_ntlm2_subkey( ctx->session_key, server_to_client_seal_constant, ctx->crypt.ntlm2.send_seal_key );
+-        calc_ntlm2_subkey( ctx->session_key, client_to_server_sign_constant, ctx->crypt.ntlm2.recv_sign_key );
+-        calc_ntlm2_subkey( ctx->session_key, client_to_server_seal_constant, ctx->crypt.ntlm2.recv_seal_key );
++        calc_ntlm2_subkey( ctx->session_key, 16, server_to_client_sign_constant, ctx->crypt.ntlm2.send_sign_key );
++        calc_ntlm2_subkey( ctx->session_key, seal_len, server_to_client_seal_constant, ctx->crypt.ntlm2.send_seal_key );
++        calc_ntlm2_subkey( ctx->session_key, 16, client_to_server_sign_constant, ctx->crypt.ntlm2.recv_sign_key );
++        calc_ntlm2_subkey( ctx->session_key, seal_len, client_to_server_seal_constant, ctx->crypt.ntlm2.recv_seal_key );
+     }
+ }
+ 
+@@ -547,528 +530,515 @@ static void arc4_process( struct arc4_info *info, char *buf, unsigned int len )
+     info->y = y;
+ }
+ 
+-static int get_buffer_index( SecBufferDesc *desc, ULONG type )
++void arc4_crypt( const BYTE *key, BYTE *data, ULONG len )
+ {
+-    int idx;
+-    for (idx = 0; idx < desc->cBuffers; idx++)
+-    {
+-        if (desc->pBuffers[idx].BufferType == type) return idx;
+-    }
+-    return -1;
++    struct arc4_info info;
++
++    arc4_init( &info, (const char *)key, 16 );
++    arc4_process( &info, (char *)data, len );
++    SecureZeroMemory( &info, sizeof(info) );
+ }
+ 
+-static NTSTATUS NTAPI ntlm_SpInitLsaModeContext( LSA_SEC_HANDLE cred_handle, LSA_SEC_HANDLE ctx_handle,
+-                                                 UNICODE_STRING *target, ULONG ctx_req, ULONG data_rep,
+-                                                 SecBufferDesc *input, LSA_SEC_HANDLE *new_ctx_handle,
+-                                                 SecBufferDesc *output, ULONG *ctx_attr, TimeStamp *expiry,
+-                                                 BOOLEAN *mapped_ctx, SecBuffer *ctx_data )
++void hmac_md5_init( struct hmac_md5_ctx *ctx, const char *key, unsigned int key_len )
+ {
+-    NTSTATUS status = SEC_E_INSUFFICIENT_MEMORY;
+-    struct ntlm_ctx *ctx = NULL;
+-    char *buf, *bin, *want_flags = NULL, *username = NULL, *domain = NULL, *password = NULL;
+-    unsigned int len, bin_len;
+-    int idx;
++    char inner_padding[64], tmp_key[16];
++    unsigned int i;
+ 
+-    TRACE( "%#Ix, %#Ix, %s, %#lx, %lu, %p, %p, %p, %p, %p, %p, %p\n", cred_handle, ctx_handle, debugstr_us(target),
+-           ctx_req, data_rep, input, new_ctx_handle, output, ctx_attr, expiry, mapped_ctx, ctx_data );
++    if (key_len > 64)
++    {
++        struct md5_ctx tmp_ctx;
+ 
+-    /* when communicating with the client there can be the following reply packets:
+-     * YR <base64 blob>         should be sent to the server
+-     * PW                       should be sent back to helper with base64 encoded password
+-     * AF <base64 blob>         client is done, blob should be sent to server with KK prefixed
+-     * GF <string list>         a string list of negotiated flags
+-     * GK <base64 blob>         base64 encoded session key
+-     * BH <char reason>         something broke
+-     *
+-     * The squid cache size is 2010 chars and that's what ntlm_auth uses */
++        MD5Init( &tmp_ctx );
++        MD5Update( &tmp_ctx, key, key_len );
++        MD5Final( &tmp_ctx );
++        memcpy( tmp_key, tmp_ctx.digest, 16 );
+ 
+-    if (!(buf = malloc( NTLM_MAX_BUF * 3 + 64 ))) return SEC_E_INSUFFICIENT_MEMORY;
+-    if (!(bin = malloc( NTLM_MAX_BUF ))) goto done;
++        key = tmp_key;
++        key_len = 16;
++    }
+ 
+-    if (!ctx_handle && !input)
++    memset( inner_padding, 0, 64 );
++    memset( ctx->outer_padding, 0, 64 );
++    memcpy( inner_padding, key, key_len );
++    memcpy( ctx->outer_padding, key, key_len );
++
++    for (i = 0; i < 64; i++)
+     {
+-        char *argv[5];
+-        int password_len = 0;
+-        struct ntlm_cred *cred = (struct ntlm_cred *)cred_handle;
++        inner_padding[i] ^= 0x36;
++        ctx->outer_padding[i] ^= 0x5c;
++    }
+ 
+-        if (!cred || !(cred->mode & MODE_CLIENT))
+-        {
+-            status = SEC_E_INVALID_HANDLE;
+-            goto done;
+-        }
++    MD5Init( &ctx->ctx );
++    MD5Update( &ctx->ctx, inner_padding, 64 );
++}
+ 
+-        argv[0] = (char *)"ntlm_auth";
+-        argv[1] = (char *)"--helper-protocol=ntlmssp-client-1";
+-        if (!cred->username_arg && !cred->domain_arg)
+-        {
+-            WKSTA_USER_INFO_1 *ui = NULL;
+-            NET_API_STATUS ret;
+-            CREDENTIALW *cached;
++void hmac_md5_update( struct hmac_md5_ctx *ctx, const char *buf, unsigned int len )
++{
++    MD5Update( &ctx->ctx, buf, len );
++}
+ 
+-            if (get_cached_credential( target, &cached ))
+-            {
+-                WCHAR *p;
+-                if ((p = wcschr( cached->UserName, '\\' )))
+-                {
+-                    if (!(domain = get_domain_arg( cached->UserName, p - cached->UserName ))) goto done;
+-                    p++;
+-                }
+-                else
+-                {
+-                    if (!(domain = get_domain_arg( NULL, 0 ))) goto done;
+-                    p = cached->UserName;
+-                }
+-                if (!(username = get_username_arg( p, -1 ))) goto done;
++void hmac_md5_final( struct hmac_md5_ctx *ctx, char *digest )
++{
++    struct md5_ctx outer_ctx;
++    char inner_digest[16];
+ 
+-                if (cached->CredentialBlobSize)
+-                {
+-                    password_len = WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, (WCHAR *)cached->CredentialBlob,
+-                                                        cached->CredentialBlobSize / sizeof(WCHAR), NULL, 0, NULL, NULL );
+-                    if (!(password = malloc( password_len ))) goto done;
+-                    WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, (WCHAR *)cached->CredentialBlob,
+-                                         cached->CredentialBlobSize / sizeof(WCHAR), password, password_len, NULL, NULL );
+-                }
+-                CredFree( cached );
++    MD5Final( &ctx->ctx );
++    memcpy( inner_digest, ctx->ctx.digest, 16 );
+ 
+-                argv[2] = username;
+-                argv[3] = domain;
+-                argv[4] = NULL;
+-            }
+-            else
+-            {
+-                ret = NetWkstaUserGetInfo( NULL, 1, (BYTE **)&ui );
+-                if (ret != NERR_Success || !ui || cred->no_cached_credentials)
+-                {
+-                    status = SEC_E_NO_CREDENTIALS;
+-                    goto done;
+-                }
+-                if (!(username = get_username_arg( ui->wkui1_username, -1 ))) goto done;
+-                NetApiBufferFree( ui );
+-                TRACE("using cached credentials\n");
++    MD5Init( &outer_ctx );
++    MD5Update( &outer_ctx, ctx->outer_padding, 64 );
++    MD5Update( &outer_ctx, inner_digest, 16 );
++    MD5Final( &outer_ctx );
+ 
+-                argv[2] = username;
+-                argv[3] = (char *)"--use-cached-creds";
+-                argv[4] = NULL;
+-            }
+-        }
++    memcpy( digest, outer_ctx.digest, 16 );
++}
++
++static int get_buffer_index( SecBufferDesc *desc, ULONG type )
++{
++    int idx;
++    for (idx = 0; idx < desc->cBuffers; idx++)
++    {
++        if ((desc->pBuffers[idx].BufferType & ~SECBUFFER_ATTRMASK) == type) return idx;
++    }
++    return -1;
++}
++
++/* The keys for messages, once the session key is known. */
++static void complete_context( struct ntlm_ctx *ctx )
++{
++    char key[16];
++
++    memcpy( key, ctx->session_key, sizeof(key) );
++    if (!(ctx->flags & FLAG_NEGOTIATE_NTLM2) && (ctx->flags & FLAG_NEGOTIATE_LM_KEY))
++    {
++        /* the key that old servers weaken */
++        if (ctx->flags & FLAG_NEGOTIATE_56) key[7] = 0xa0;
+         else
+         {
+-            argv[2] = cred->username_arg;
+-            argv[3] = cred->domain_arg;
+-            argv[4] = NULL;
++            key[5] = 0xe5;
++            key[6] = 0x38;
++            key[7] = 0xb0;
+         }
++        arc4_init( &ctx->crypt.ntlm.arc4info, key, 8 );
++    }
++    else arc4_init( &ctx->crypt.ntlm.arc4info, key, 16 );
++    ctx->crypt.ntlm.seq_no = 0;
++    create_ntlm2_subkeys( ctx );
++    arc4_init( &ctx->crypt.ntlm2.send_arc4info, ctx->crypt.ntlm2.send_seal_key, 16 );
++    arc4_init( &ctx->crypt.ntlm2.recv_arc4info, ctx->crypt.ntlm2.recv_seal_key, 16 );
++    ctx->crypt.ntlm2.send_seq_no = 0;
++    ctx->crypt.ntlm2.recv_seq_no = 0;
++    ctx->complete = TRUE;
++    SecureZeroMemory( key, sizeof(key) );
++}
+ 
+-        if (!(ctx = calloc( 1, sizeof(*ctx) ))) goto done;
++static void free_context( struct ntlm_ctx *ctx )
++{
++    if (ctx->use_helper) ntlm_cleanup( &ctx->helper );
++    free_message_state( ctx );
++    SecureZeroMemory( ctx, sizeof(*ctx) );
++    free( ctx );
++}
+ 
+-        if ((status = ntlm_fork( ctx, argv )) != SEC_E_OK) goto done;
+-        status = SEC_E_INSUFFICIENT_MEMORY;
++static char *get_helper_arg( const char *name, const WCHAR *str )
++{
++    unsigned int len = WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, str, -1, NULL, 0, NULL, NULL );
++    char *ret;
+ 
+-        ctx->mode = MODE_CLIENT;
+-        memset( ctx->session_key, 0, sizeof(ctx->session_key) );
++    if (!(ret = malloc( strlen( name ) + len ))) return NULL;
++    strcpy( ret, name );
++    WideCharToMultiByte( CP_UNIXCP, WC_NO_BEST_FIT_CHARS, str, -1, ret + strlen( name ), len, NULL, NULL );
++    return ret;
++}
+ 
+-        /* generate the dummy session key = MD4(MD4(password))*/
+-        if (password || cred->password)
++/* A computer that belongs to a domain may have Samba, whose winbind knows the user's password and can prove it
++ * to other computers. It gets the first message. */
++static BOOL start_helper( struct ntlm_ctx *ctx, ULONG req )
++{
++    char *buf, *argv[] = { (char *)"ntlm_auth", (char *)"--helper-protocol=ntlmssp-client-1", NULL,
++                                      (char *)"--use-cached-creds", NULL };
++    unsigned int len;
++    BOOL ret = FALSE;
++
++    argv[2] = get_helper_arg( "--username=", ctx->cred.user );
++    buf = malloc( NTLM_MAX_BUF * 3 + 64 );
++    if (argv[2] && buf)
++    {
++        if (!ntlm_fork( &ctx->helper, argv ))
+         {
+-            WCHAR *passwordW;
+-            len = MultiByteToWideChar( CP_ACP, 0, password ? password : cred->password,
+-                                       password ? password_len : cred->password_len, NULL, 0 );
+-            if (!(passwordW = malloc( len * sizeof(WCHAR) ))) goto done;
+-            MultiByteToWideChar( CP_ACP, 0, password ? password : cred->password,
+-                                 password ? password_len : cred->password_len, passwordW, len );
+-
+-            create_ntlm1_session_key( (const char *)passwordW, len * sizeof(WCHAR), ctx->session_key );
+-            free( passwordW );
+-        }
++            /* when communicating with the client there can be the following reply packets:
++             * YR <base64 blob>         should be sent to the server
++             * PW                       should be sent back to helper with base64 encoded password
++             * AF <base64 blob>         client is done, blob should be sent to server with KK prefixed
++             * GF <string list>         a string list of negotiated flags
++             * GK <base64 blob>         base64 encoded session key
++             * BH <char reason>         something broke
++             *
++             * The squid cache size is 2010 chars and that's what ntlm_auth uses */
+ 
+-        /* allocate space for a maximum string of
+-         * "SF NTLMSSP_FEATURE_SIGN NTLMSSP_FEATURE_SEAL NTLMSSP_FEATURE_SESSION_KEY"
+-         */
+-        if (!(want_flags = malloc( 73 ))) goto done;
+-        strcpy( want_flags, "SF" );
+-        if (ctx_req & ISC_REQ_CONFIDENTIALITY) strcat( want_flags, " NTLMSSP_FEATURE_SEAL" );
+-        if ((ctx_req & ISC_REQ_INTEGRITY) || (ctx_req & ISC_REQ_REPLAY_DETECT) ||
+-            (ctx_req & ISC_REQ_SEQUENCE_DETECT)) strcat( want_flags, " NTLMSSP_FEATURE_SIGN" );
+-
+-        if (ctx_req & ISC_REQ_CONNECTION) ctx->attrs |= ISC_RET_CONNECTION;
+-        if (ctx_req & ISC_REQ_EXTENDED_ERROR) ctx->attrs |= ISC_RET_EXTENDED_ERROR;
+-        if (ctx_req & ISC_REQ_MUTUAL_AUTH) ctx->attrs |= ISC_RET_MUTUAL_AUTH;
+-        if (ctx_req & ISC_REQ_USE_DCE_STYLE) ctx->attrs |= ISC_RET_USED_DCE_STYLE;
+-        if (ctx_req & ISC_REQ_DELEGATE) ctx->attrs |= ISC_RET_DELEGATE;
+-        if (ctx_req & ISC_REQ_STREAM) FIXME( "ISC_REQ_STREAM\n" );
+-
+-        /* use cached credentials if no password was given, fall back to an empty password on failure */
+-        if (!password && !cred->password)
+-        {
+             strcpy( buf, "OK" );
+-            if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
+-
+-            /* if the helper replied with "PW" using cached credentials failed */
+-            if (!strncmp( buf, "PW", 2 ))
++            if (!ntlm_chat( &ctx->helper, buf, NTLM_MAX_BUF, &len ) && strncmp( buf, "PW", 2 ))
+             {
+-                TRACE( "using cached credentials failed\n" );
+-                strcpy( buf, "PW AA==" );
++                strcpy( buf, "SF" );
++                if (req & ISC_REQ_CONFIDENTIALITY) strcat( buf, " NTLMSSP_FEATURE_SEAL" );
++                if (req & (ISC_REQ_CONFIDENTIALITY | ISC_REQ_INTEGRITY | ISC_REQ_REPLAY_DETECT | ISC_REQ_SEQUENCE_DETECT))
++                    strcat( buf, " NTLMSSP_FEATURE_SIGN" );
++                if (!buf[2] || !ntlm_chat( &ctx->helper, buf, NTLM_MAX_BUF, &len ))
++                {
++                    strcpy( buf, "YR" );
++                    if (!ntlm_chat( &ctx->helper, buf, NTLM_MAX_BUF, &len ) && !strncmp( buf, "YR ", 3 ) &&
++                        (ctx->negotiate.data = malloc( len )))
++                    {
++                        ctx->negotiate.len = decode_base64( buf + 3, len - 3, (char *)ctx->negotiate.data );
++                        ret = ctx->negotiate.len >= 16;
++                    }
++                }
+             }
+-            else strcpy( buf, "OK" ); /* just do a noop on the next run */
++            if (!ret) ntlm_cleanup( &ctx->helper );
+         }
+-        else
+-        {
+-            strcpy( buf, "PW " );
+-            encode_base64( password ? password : cred->password, password ? password_len : cred->password_len, buf + 3 );
+-        }
+-
+-        TRACE( "sending to ntlm_auth: %s\n", debugstr_a(buf) );
+-        if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
+-        TRACE( "ntlm_auth returned %s\n", debugstr_a(buf) );
+-
+-        if (strlen( want_flags ) > 2)
+-        {
+-            TRACE( "want flags are %s\n", debugstr_a(want_flags) );
+-            strcpy( buf, want_flags );
+-            if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
+-            if (!strncmp( buf, "BH", 2 )) ERR( "ntlm_auth doesn't understand new command set\n" );
+-        }
+-
+-        strcpy( buf, "YR" );
+-        if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
+-        TRACE( "ntlm_auth returned %s\n", buf );
+-        if (strncmp( buf, "YR ", 3 ))
+-        {
+-            status = SEC_E_INTERNAL_ERROR;
+-            goto done;
+-        }
+-        bin_len = decode_base64( buf + 3, len - 3, bin );
+-
+-        *new_ctx_handle = (LSA_SEC_HANDLE)ctx;
+-        status = SEC_I_CONTINUE_NEEDED;
+     }
+-    else /* !ctx_handle && !input */
++    if (ret)
+     {
+-        if (!input || ((idx = get_buffer_index( input, SECBUFFER_TOKEN )) == -1))
+-        {
+-            status = SEC_E_INVALID_TOKEN;
+-            goto done;
+-        }
++        TRACE( "using the credentials of ntlm_auth\n" );
++        memcpy( &ctx->flags, ctx->negotiate.data + 12, sizeof(ctx->flags) );
++    }
++    else
++    {
++        free( ctx->negotiate.data );
++        ctx->negotiate.data = NULL;
++    }
++    free( argv[2] );
++    free( buf );
++    return ret;
++}
+ 
+-        ctx = (struct ntlm_ctx *)ctx_handle;
+-        if (!ctx || ctx->mode != MODE_CLIENT)
+-        {
+-            status = SEC_E_INVALID_HANDLE;
+-            goto done;
+-        }
++/* The third message from the helper. */
++static NTSTATUS get_helper_response( struct ntlm_ctx *ctx, const struct blob *challenge, struct blob *msg )
++{
++    unsigned int len;
++    NTSTATUS status;
++    char *buf;
+ 
+-        if (!input->pBuffers[idx].pvBuffer || input->pBuffers[idx].cbBuffer > NTLM_MAX_BUF)
++    if (challenge->len > NTLM_MAX_BUF) return SEC_E_INVALID_TOKEN;
++    if (!ctx->user) ctx->user = wcsdup( ctx->cred.user );
++    if (!ctx->domain) ctx->domain = wcsdup( ctx->cred.domain );
++    if (!ctx->user || !ctx->domain) return SEC_E_INSUFFICIENT_MEMORY;
++    if (!(buf = malloc( NTLM_MAX_BUF * 3 + 64 ))) return SEC_E_INSUFFICIENT_MEMORY;
++    strcpy( buf, "TT " );
++    encode_base64( (char *)challenge->data, challenge->len, buf + 3 );
++    if (!(status = ntlm_chat( &ctx->helper, buf, NTLM_MAX_BUF * 3, &len )))
++    {
++        if (strncmp( buf, "KK ", 3 ) && strncmp( buf, "AF ", 3 )) status = SEC_E_INVALID_TOKEN;
++        else if (!(msg->data = malloc( len ))) status = SEC_E_INSUFFICIENT_MEMORY;
++        else msg->len = decode_base64( buf + 3, len - 3, (char *)msg->data );
++    }
++    if (!status)
++    {
++        strcpy( buf, "GF" );
++        status = ntlm_chat( &ctx->helper, buf, NTLM_MAX_BUF, &len );
++        if (status || len < 3 || sscanf( buf + 3, "%x", &ctx->flags ) != 1) ctx->flags = 0;
++    }
++    if (!status)
++    {
++        strcpy( buf, "GK" );
++        status = ntlm_chat( &ctx->helper, buf, NTLM_MAX_BUF, &len );
++        if (!status && !strncmp( buf, "GK ", 3 ) && len == 3 + 24)
+         {
+-            status = SEC_E_INVALID_TOKEN;
+-            goto done;
++            char key[18];
++            if (decode_base64( buf + 3, len - 3, key ) == 16) memcpy( ctx->session_key, key, 16 );
+         }
+-        bin_len = input->pBuffers[idx].cbBuffer;
+-        memcpy( bin, input->pBuffers[idx].pvBuffer, bin_len );
++    }
++    SecureZeroMemory( buf, NTLM_MAX_BUF * 3 + 64 );
++    free( buf );
++    if (status)
++    {
++        free( msg->data );
++        msg->data = NULL;
++    }
++    return status;
++}
+ 
+-        strcpy( buf, "TT " );
+-        encode_base64( bin, bin_len, buf + 3 );
+-        TRACE( "server sent: %s\n", debugstr_a(buf) );
++static char *get_helper_hex_arg( const char *name, const BYTE *data, ULONG len )
++{
++    ULONG i, pos = strlen( name );
++    char *ret;
+ 
+-        if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len ))) goto done;
+-        TRACE( "ntlm_auth returned: %s\n", debugstr_a(buf) );
++    if (!(ret = malloc( pos + len * 2 + 1 ))) return NULL;
++    strcpy( ret, name );
++    for (i = 0; i < len; i++) sprintf( ret + pos + i * 2, "%02X", data[i] );
++    return ret;
++}
+ 
+-        if (strncmp( buf, "KK ", 3 ) && strncmp( buf, "AF ", 3 ))
++/* Only a domain controller knows the passwords of other users, and Samba can ask it. */
++NTSTATUS check_with_helper( const WCHAR *user, const WCHAR *domain, const WCHAR *workstation, const BYTE challenge[8],
++                            const struct blob *lm, const struct blob *nt, BYTE key[16] )
++{
++    char *argv[9] = {0}, buf[256] = {0};
++    NTSTATUS status = SEC_E_LOGON_DENIED;
++    struct ntlm_helper helper = {0};
++    unsigned int i, len, val, argc = 0;
++
++    if (nt->len < 24) return SEC_E_LOGON_DENIED;
++    argv[argc++] = strdup( "ntlm_auth" );
++    argv[argc++] = strdup( "--request-nt-key" );
++    argv[argc++] = get_helper_arg( "--username=", user );
++    if (*domain) argv[argc++] = get_helper_arg( "--domain=", domain );
++    if (*workstation) argv[argc++] = get_helper_arg( "--workstation=", workstation );
++    argv[argc++] = get_helper_hex_arg( "--challenge=", challenge, 8 );
++    argv[argc++] = get_helper_hex_arg( "--nt-response=", nt->data, nt->len );
++    if (lm->len == 24) argv[argc++] = get_helper_hex_arg( "--lm-response=", lm->data, lm->len );
++    for (i = 0; i < argc; i++) if (!argv[i]) status = SEC_E_INSUFFICIENT_MEMORY;
++
++    if (status == SEC_E_LOGON_DENIED)
++    {
++        if (ntlm_fork( &helper, argv ))
++            WARN( "only Samba's ntlm_auth can check the password of %s\\%s\n", debugstr_w(domain), debugstr_w(user) );
++        else
+         {
+-            status = SEC_E_INVALID_TOKEN;
+-            goto done;
++            if (!ntlm_chat( &helper, buf, sizeof(buf) - 1, &len ) && len == 8 + 32 && !strncmp( buf, "NT_KEY: ", 8 ))
++            {
++                for (i = 0; i < 16 && sscanf( buf + 8 + i * 2, "%2x", &val ) == 1; i++) key[i] = val;
++                if (i == 16) status = SEC_E_OK;
++            }
++            else TRACE( "ntlm_auth refused %s\\%s: %s\n", debugstr_w(domain), debugstr_w(user), debugstr_a(buf) );
++            ntlm_cleanup( &helper );
+         }
+-        bin_len = decode_base64( buf + 3, len - 3, bin );
+-
+-        *new_ctx_handle = (LSA_SEC_HANDLE)ctx;
+-        status = SEC_E_OK;
+     }
++    for (i = 0; i < argc; i++) free( argv[i] );
++    SecureZeroMemory( buf, sizeof(buf) );
++    return status;
++}
+ 
+-    if (!output || ((idx = get_buffer_index( output, SECBUFFER_TOKEN )) == -1))
+-    {
+-        if (!ctx_handle && !input) *new_ctx_handle = 0;
+-        status = SEC_E_BUFFER_TOO_SMALL;
+-        goto done;
+-    }
++static NTSTATUS write_token( SecBufferDesc *output, const struct blob *msg, BOOL allocate )
++{
++    SecBuffer *buf;
++    int idx;
+ 
+-    if (ctx_req & ISC_REQ_ALLOCATE_MEMORY)
++    if (!output || (idx = get_buffer_index( output, SECBUFFER_TOKEN )) == -1) return SEC_E_BUFFER_TOO_SMALL;
++    buf = &output->pBuffers[idx];
++    if (allocate && !msg->len) buf->pvBuffer = NULL;
++    else if (allocate)
+     {
+         /* freed with secur32.FreeContextBuffer */
+-        if (!(output->pBuffers[idx].pvBuffer = RtlAllocateHeap( GetProcessHeap(), 0, bin_len )))
+-        {
+-            status = SEC_E_INSUFFICIENT_MEMORY;
+-            goto done;
+-        }
+-        output->pBuffers[idx].cbBuffer = bin_len;
++        if (!(buf->pvBuffer = RtlAllocateHeap( GetProcessHeap(), 0, msg->len ))) return SEC_E_INSUFFICIENT_MEMORY;
+     }
+-    else if (output->pBuffers[idx].cbBuffer < bin_len)
++    else if (msg->len)
+     {
+-        if (!ctx_handle && !input) *new_ctx_handle = 0;
+-        status = SEC_E_BUFFER_TOO_SMALL;
+-        goto done;
+-    }
+-
+-    if (!output->pBuffers[idx].pvBuffer)
+-    {
+-        if (!ctx_handle && !input) *new_ctx_handle = 0;
+-        status = SEC_E_INTERNAL_ERROR;
+-        goto done;
++        if (buf->cbBuffer < msg->len) return SEC_E_BUFFER_TOO_SMALL;
++        if (!buf->pvBuffer) return SEC_E_INTERNAL_ERROR;
+     }
++    if (msg->len) memcpy( buf->pvBuffer, msg->data, msg->len );
++    buf->cbBuffer = msg->len;
++    return SEC_E_OK;
++}
+ 
+-    output->pBuffers[idx].cbBuffer = bin_len;
+-    memcpy( output->pBuffers[idx].pvBuffer, bin, bin_len );
+-    if (status == SEC_E_OK)
+-    {
+-        strcpy( buf, "GF" );
+-        if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
+-        if (len < 3) ctx->flags = 0;
+-        else sscanf( buf + 3, "%x", &ctx->flags );
++static BOOL read_buffer( SecBufferDesc *input, ULONG type, struct blob *blob )
++{
++    int idx;
+ 
+-        strcpy( buf, "GK" );
+-        if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
++    blob->data = NULL;
++    blob->len = 0;
++    if (!input || (idx = get_buffer_index( input, type )) == -1) return FALSE;
++    if (!(blob->data = input->pBuffers[idx].pvBuffer)) return FALSE;
++    blob->len = input->pBuffers[idx].cbBuffer;
++    return TRUE;
++}
+ 
+-        if (!strncmp( buf, "BH", 2 )) TRACE( "no key negotiated\n" );
+-        else if (!strncmp( buf, "GK ", 3 ))
+-        {
+-            bin_len = decode_base64( buf + 3, len - 3, bin );
+-            TRACE( "session key is %s\n", debugstr_a(buf + 3) );
+-            memcpy( ctx->session_key, bin, bin_len );
+-        }
++static unsigned int get_client_attrs( const struct ntlm_ctx *ctx, ULONG req )
++{
++    unsigned int attrs = req & (ISC_REQ_CONNECTION | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_IDENTIFY);
+ 
+-        arc4_init( &ctx->crypt.ntlm.arc4info, ctx->session_key, 16 );
+-        ctx->crypt.ntlm.seq_no = 0;
+-        create_ntlm2_subkeys( ctx );
+-        arc4_init( &ctx->crypt.ntlm2.send_arc4info, ctx->crypt.ntlm2.send_seal_key, 16 );
+-        arc4_init( &ctx->crypt.ntlm2.recv_arc4info, ctx->crypt.ntlm2.recv_seal_key, 16 );
+-        ctx->crypt.ntlm2.send_seq_no = 0;
+-        ctx->crypt.ntlm2.recv_seq_no = 0;
+-    }
++    C_ASSERT( ISC_REQ_CONNECTION == ISC_RET_CONNECTION && ISC_REQ_ALLOCATE_MEMORY == ISC_RET_ALLOCATED_MEMORY &&
++              ISC_REQ_CONFIDENTIALITY == ISC_RET_CONFIDENTIALITY && ISC_REQ_INTEGRITY == ISC_RET_INTEGRITY &&
++              ISC_REQ_REPLAY_DETECT == ISC_RET_REPLAY_DETECT && ISC_REQ_SEQUENCE_DETECT == ISC_RET_SEQUENCE_DETECT &&
++              ISC_REQ_IDENTIFY == ISC_RET_IDENTIFY );
+ 
+-done:
+-    if (status != SEC_E_OK && status != SEC_I_CONTINUE_NEEDED && !ctx_handle && !input)
++    if (!ctx->complete)
+     {
+-        ntlm_cleanup( ctx );
+-        free( ctx );
++        attrs |= req & (ISC_REQ_INTEGRITY | ISC_REQ_REPLAY_DETECT | ISC_REQ_SEQUENCE_DETECT | ISC_REQ_CONFIDENTIALITY);
++        if (req & ISC_REQ_CONFIDENTIALITY) attrs |= ISC_RET_INTEGRITY;
++        return attrs;
+     }
+-    free( username );
+-    free( domain );
+-    free( password );
+-    free( buf );
+-    free( bin );
+-    free( want_flags );
+-
+-    TRACE( "returning %#lx\n", status );
+-    return status;
++    if (ctx->flags & FLAG_NEGOTIATE_SIGN) attrs |= ISC_RET_INTEGRITY | ISC_RET_REPLAY_DETECT | ISC_RET_SEQUENCE_DETECT;
++    if (ctx->flags & FLAG_NEGOTIATE_SEAL) attrs |= ISC_RET_CONFIDENTIALITY;
++    if (ctx->flags & FLAG_NEGOTIATE_IDENTIFY) attrs |= ISC_RET_IDENTIFY;
++    if (ctx->req & ISC_REQ_MUTUAL_AUTH) attrs |= ISC_RET_MUTUAL_AUTH;
++    if (ctx->anonymous) attrs |= ISC_RET_NULL_SESSION;
++    return attrs;
+ }
+ 
+-static NTSTATUS NTAPI ntlm_SpAcceptLsaModeContext( LSA_SEC_HANDLE cred_handle, LSA_SEC_HANDLE ctx_handle,
+-                                                   SecBufferDesc *input, ULONG ctx_req, ULONG data_rep,
+-                                                   LSA_SEC_HANDLE *new_ctx_handle, SecBufferDesc *output,
+-                                                   ULONG *ctx_attr, TimeStamp *expiry, BOOLEAN *mapped_ctx,
+-                                                   SecBuffer *ctx_data )
++static NTSTATUS NTAPI ntlm_SpInitLsaModeContext( LSA_SEC_HANDLE cred_handle, LSA_SEC_HANDLE ctx_handle,
++                                                 UNICODE_STRING *target, ULONG ctx_req, ULONG data_rep,
++                                                 SecBufferDesc *input, LSA_SEC_HANDLE *new_ctx_handle,
++                                                 SecBufferDesc *output, ULONG *ctx_attr, TimeStamp *expiry,
++                                                 BOOLEAN *mapped_ctx, SecBuffer *ctx_data )
+ {
+-    NTSTATUS status = SEC_E_INSUFFICIENT_MEMORY;
+-    struct ntlm_ctx *ctx = NULL;
+-    char *buf, *bin, *want_flags = NULL;
+-    unsigned int len, bin_len;
++    struct blob token, bindings, msg = {0};
++    struct ntlm_ctx *ctx;
++    WCHAR *target_name = NULL;
++    NTSTATUS status;
+ 
+-    TRACE( "%#Ix, %#Ix, %#lx, %lu, %p, %p, %p, %p, %p, %p, %p\n", cred_handle, ctx_handle, ctx_req, data_rep, input,
+-           new_ctx_handle, output, ctx_attr, expiry, mapped_ctx, ctx_data );
+-    if (ctx_req) FIXME( "ignoring flags %#lx\n", ctx_req );
++    TRACE( "%#Ix, %#Ix, %s, %#lx, %lu, %p, %p, %p, %p, %p, %p, %p\n", cred_handle, ctx_handle, debugstr_us(target),
++           ctx_req, data_rep, input, new_ctx_handle, output, ctx_attr, expiry, mapped_ctx, ctx_data );
+ 
+-    if (!(buf = malloc( NTLM_MAX_BUF * 3 + 64 ))) return SEC_E_INSUFFICIENT_MEMORY;
+-    if (!(bin = malloc( NTLM_MAX_BUF ))) goto done;
++    if (ctx_req & ISC_REQ_DATAGRAM)
++    {
++        FIXME( "datagrams are not supported\n" );
++        return SEC_E_UNSUPPORTED_FUNCTION;
++    }
+ 
+     if (!ctx_handle)
+     {
+         struct ntlm_cred *cred = (struct ntlm_cred *)cred_handle;
+-        char *argv[3];
+-
+-        if (!cred || !(cred->mode & MODE_SERVER))
+-        {
+-            status = SEC_E_INVALID_HANDLE;
+-            goto done;
+-        }
+-
+-        if (!input || input->cBuffers < 1)
+-        {
+-            status = SEC_E_INCOMPLETE_MESSAGE;
+-            goto done;
+-        }
++        CREDENTIALW *cached;
++        BOOL ret = TRUE;
+ 
+-        if (input->pBuffers[0].cbBuffer > NTLM_MAX_BUF)
+-        {
+-            status = SEC_E_INVALID_TOKEN;
+-            goto done;
+-        }
+-        else bin_len = input->pBuffers[0].cbBuffer;
+-
+-        if (!(ctx = calloc( 1, sizeof(*ctx) ))) goto done;
+-
+-        argv[0] = (char *)"ntlm_auth";
+-        argv[1] = (char *)"--helper-protocol=squid-2.5-ntlmssp";
+-        argv[2] = NULL;
+-        if ((status = ntlm_fork( ctx, argv )) != SEC_E_OK) goto done;
+-        ctx->mode = MODE_SERVER;
++        if (!cred || !(cred->mode & MODE_CLIENT)) return SEC_E_INVALID_HANDLE;
++        if (!(ctx = calloc( 1, sizeof(*ctx) ))) return SEC_E_INSUFFICIENT_MEMORY;
++        ctx->mode = MODE_CLIENT;
++        ctx->req = ctx_req;
+ 
+-        if (!(want_flags = malloc( 73 )))
+-        {
+-            status = SEC_E_INSUFFICIENT_MEMORY;
+-            goto done;
+-        }
+-        strcpy( want_flags, "SF" );
+-        if (ctx_req & ASC_REQ_CONFIDENTIALITY) strcat( want_flags, " NTLMSSP_FEATURE_SEAL" );
+-        if (ctx_req & ASC_REQ_CONNECTION)
++        if (!cred->password && !cred->anonymous && get_cached_credential( target, &cached ))
+         {
+-            strcat( want_flags, " NTLMSSP_FEATURE_SESSION_KEY" );
+-            ctx->attrs |= ASC_RET_CONNECTION;
++            TRACE( "using the stored credentials of %s\n", debugstr_w(cached->UserName) );
++            ret = set_cred( &ctx->cred, cached->UserName, wcslen( cached->UserName ), NULL, 0,
++                            (WCHAR *)cached->CredentialBlob, cached->CredentialBlobSize / sizeof(WCHAR) );
++            CredFree( cached );
+         }
+-        if (ctx_req & ASC_REQ_INTEGRITY) strcat( want_flags, " NTLMSSP_FEATURE_SIGN" );
+-        if (ctx_req & ASC_REQ_ALLOCATE_MEMORY) FIXME( "ASC_REQ_ALLOCATE_MEMORY\n" );
+-        if (ctx_req & ASC_REQ_EXTENDED_ERROR) FIXME( "ASC_REQ_EXTENDED_ERROR\n" );
+-        if (ctx_req & ASC_REQ_MUTUAL_AUTH) FIXME( "ASC_REQ_MUTUAL_AUTH\n" );
+-        if (ctx_req & ASC_REQ_REPLAY_DETECT) FIXME( "ASC_REQ_REPLAY_DETECT\n" );
+-        if (ctx_req & ASC_REQ_SEQUENCE_DETECT) FIXME( "ASC_REQ_SEQUENCE_DETECT\n" );
+-        if (ctx_req & ASC_REQ_STREAM) FIXME( "ASC_REQ_STREAM\n" );
+-
+-        if (strlen( want_flags ) > 3)
+-        {
+-            TRACE( "want flags are %s\n", debugstr_a(want_flags) );
+-            strcpy( buf, want_flags );
+-            if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
+-            if (!strncmp( buf, "BH", 2 )) ERR( "ntlm_auth doesn't understand new command set\n" );
+-        }
+-
+-        memcpy( bin, input->pBuffers[0].pvBuffer, bin_len );
+-        strcpy( buf, "YR " );
+-        encode_base64( bin, bin_len, buf + 3 );
+-
+-        if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
+-        TRACE( "ntlm_auth returned %s\n", buf );
+-        if (strncmp( buf, "TT ", 3))
++        else
+         {
+-            status = SEC_E_INTERNAL_ERROR;
+-            goto done;
++            ctx->cred.anonymous = cred->anonymous;
++            ctx->cred.user = wcsdup( cred->user );
++            ctx->cred.domain = wcsdup( cred->domain );
++            if (cred->password) ctx->cred.password = wcsdup( cred->password );
++            if (!ctx->cred.user || !ctx->cred.domain || (cred->password && !ctx->cred.password)) ret = FALSE;
++            else if (!cred->password && !cred->anonymous && !cred->no_cached_credentials)
++                ctx->use_helper = start_helper( ctx, ctx_req );
+         }
+-        bin_len = decode_base64( buf + 3, len - 3, bin );
+ 
+-        if (!output || output->cBuffers < 1)
++        if (!ret) status = SEC_E_INSUFFICIENT_MEMORY;
++        else if (ctx->use_helper) status = SEC_E_OK;
++        else status = create_negotiate_message( ctx, ctx_req );
++        if (!status) status = write_token( output, &ctx->negotiate, !!(ctx_req & ISC_REQ_ALLOCATE_MEMORY) );
++        if (status)
+         {
+-            status = SEC_E_INSUFFICIENT_MEMORY;
+-            goto done;
++            free_context( ctx );
++            return status;
+         }
+-        output->pBuffers[0].cbBuffer = bin_len;
+-        output->pBuffers[0].BufferType = SECBUFFER_DATA;
+-        memcpy( output->pBuffers[0].pvBuffer, bin, bin_len );
+-
+-        *new_ctx_handle = (LSA_SEC_HANDLE)ctx;
+         status = SEC_I_CONTINUE_NEEDED;
+     }
+     else
+     {
+-        if (!input || input->cBuffers < 1)
+-        {
+-            status = SEC_E_INCOMPLETE_MESSAGE;
+-            goto done;
+-        }
+-
+         ctx = (struct ntlm_ctx *)ctx_handle;
+-        if (!ctx || ctx->mode != MODE_SERVER)
+-        {
+-            status = SEC_E_INVALID_HANDLE;
+-            goto done;
+-        }
++        if (ctx->mode != MODE_CLIENT) return SEC_E_INVALID_HANDLE;
++        if (ctx->complete) return SEC_E_OUT_OF_SEQUENCE;
++        if (!read_buffer( input, SECBUFFER_TOKEN, &token )) return SEC_E_INVALID_TOKEN;
++        read_buffer( input, SECBUFFER_CHANNEL_BINDINGS, &bindings );
+ 
+-        if (input->pBuffers[0].cbBuffer > NTLM_MAX_BUF)
++        if (ctx->use_helper && !is_own_server( &token )) status = get_helper_response( ctx, &token, &msg );
++        else
+         {
+-            status = SEC_E_INVALID_TOKEN;
+-            goto done;
++            if (target && !(target_name = strndupW( target->Buffer, target->Length / sizeof(WCHAR) )))
++                return SEC_E_INSUFFICIENT_MEMORY;
++            status = create_authenticate_message( ctx, &token, target_name, &bindings, &msg );
++            free( target_name );
+         }
+-        else bin_len = input->pBuffers[0].cbBuffer;
+-        memcpy( bin, input->pBuffers[0].pvBuffer, bin_len );
++        if (!status) status = write_token( output, &msg, !!(ctx_req & ISC_REQ_ALLOCATE_MEMORY) );
++        free( msg.data );
++        if (status) return status;
++        complete_context( ctx );
++    }
+ 
+-        strcpy( buf, "KK " );
+-        encode_base64( bin, bin_len, buf + 3 );
++    ctx->attrs = get_client_attrs( ctx, ctx_req );
++    if (ctx_attr) *ctx_attr = ctx->attrs;
++    set_expiry( expiry );
++    *new_ctx_handle = (LSA_SEC_HANDLE)ctx;
++    TRACE( "returning %#lx, attributes %#x\n", status, ctx->attrs );
++    return status;
++}
+ 
+-        TRACE( "client sent %s\n", debugstr_a(buf) );
+-        if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
+-        TRACE( "ntlm_auth returned %s\n", debugstr_a(buf) );
++static unsigned int get_server_attrs( const struct ntlm_ctx *ctx, ULONG req )
++{
++    unsigned int attrs = req & (ASC_REQ_CONNECTION | ASC_REQ_ALLOCATE_MEMORY);
++
++    C_ASSERT( ASC_REQ_CONNECTION == ASC_RET_CONNECTION && ASC_REQ_ALLOCATE_MEMORY == ASC_RET_ALLOCATED_MEMORY &&
++              ASC_REQ_INTEGRITY == ASC_RET_INTEGRITY );
++
++    if (ctx->flags & FLAG_NEGOTIATE_SIGN) attrs |= ASC_RET_REPLAY_DETECT | ASC_RET_SEQUENCE_DETECT;
++    if (ctx->flags & FLAG_NEGOTIATE_SEAL) attrs |= ASC_RET_CONFIDENTIALITY;
++    if (!ctx->complete) return attrs | (req & ASC_REQ_INTEGRITY);
++    if (ctx->flags & FLAG_NEGOTIATE_SIGN) attrs |= ASC_RET_INTEGRITY;
++    if (ctx->flags & FLAG_NEGOTIATE_IDENTIFY) attrs |= ASC_RET_IDENTIFY;
++    if (ctx->anonymous) attrs |= ASC_RET_NULL_SESSION;
++    return attrs;
++}
+ 
+-        /* At this point, we get a NA if the user didn't authenticate, but a BH if ntlm_auth could not
+-         * connect to winbindd. Apart from running Wine as root, there is no way to fix this for now,
+-         * so just handle this as a failed login. */
+-        if (strncmp( buf, "AF ", 3 ))
+-        {
+-            if (!strncmp( buf, "NA ", 3 ))
+-            {
+-                status = SEC_E_LOGON_DENIED;
+-                goto done;
+-            }
+-            else
+-            {
+-                const char err_v3[] = "BH NT_STATUS_ACCESS_DENIED";
+-                const char err_v4[] = "BH NT_STATUS_UNSUCCESSFUL";
++static NTSTATUS NTAPI ntlm_SpAcceptLsaModeContext( LSA_SEC_HANDLE cred_handle, LSA_SEC_HANDLE ctx_handle,
++                                                   SecBufferDesc *input, ULONG ctx_req, ULONG data_rep,
++                                                   LSA_SEC_HANDLE *new_ctx_handle, SecBufferDesc *output,
++                                                   ULONG *ctx_attr, TimeStamp *expiry, BOOLEAN *mapped_ctx,
++                                                   SecBuffer *ctx_data )
++{
++    struct blob token, bindings, empty = {0};
++    BOOL allocate = !!(ctx_req & ASC_REQ_ALLOCATE_MEMORY);
++    struct ntlm_ctx *ctx;
++    NTSTATUS status;
+ 
+-                if ((len >= strlen(err_v3) && !strncmp( buf, err_v3, strlen(err_v3) )) ||
+-                    (len >= strlen(err_v4) && !strncmp( buf, err_v4, strlen(err_v4) )))
+-                {
+-                    TRACE( "connection to winbindd failed\n" );
+-                    status = SEC_E_LOGON_DENIED;
+-                }
+-                else status = SEC_E_INTERNAL_ERROR;
+-                goto done;
+-            }
+-        }
+-        output->pBuffers[0].cbBuffer = 0;
++    TRACE( "%#Ix, %#Ix, %#lx, %lu, %p, %p, %p, %p, %p, %p, %p\n", cred_handle, ctx_handle, ctx_req, data_rep, input,
++           new_ctx_handle, output, ctx_attr, expiry, mapped_ctx, ctx_data );
+ 
+-        strcpy( buf, "GF" );
+-        if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
+-        if (len < 3) ctx->flags = 0;
+-        else sscanf( buf + 3, "%x", &ctx->flags );
++    if (ctx_req & ASC_REQ_DATAGRAM)
++    {
++        FIXME( "datagrams are not supported\n" );
++        return SEC_E_UNSUPPORTED_FUNCTION;
++    }
+ 
+-        strcpy( buf, "GK" );
+-        if ((status = ntlm_chat( ctx, buf, NTLM_MAX_BUF, &len )) != SEC_E_OK) goto done;
++    if (!ctx_handle)
++    {
++        struct ntlm_cred *cred = (struct ntlm_cred *)cred_handle;
+ 
+-        if (!strncmp( buf, "BH", 2 )) TRACE( "no key negotiated\n" );
+-        else if (!strncmp( buf, "GK ", 3 ))
++        if (!cred || !(cred->mode & MODE_SERVER)) return SEC_E_INVALID_HANDLE;
++        if (!input || !input->cBuffers) return SEC_E_INCOMPLETE_MESSAGE;
++        if (!read_buffer( input, SECBUFFER_TOKEN, &token )) return SEC_E_INVALID_TOKEN;
++        if (!(ctx = calloc( 1, sizeof(*ctx) ))) return SEC_E_INSUFFICIENT_MEMORY;
++        ctx->mode = MODE_SERVER;
++        if (!(status = create_challenge_message( ctx, &token ))) status = write_token( output, &ctx->challenge, allocate );
++        if (status)
+         {
+-            bin_len = decode_base64( buf + 3, len - 3, bin );
+-            TRACE( "session key is %s\n", debugstr_a(buf + 3) );
+-            memcpy( ctx->session_key, bin, bin_len );
++            free_context( ctx );
++            return status;
+         }
+-
+-        if (len < 3) memset( ctx->session_key, 0 , 16 );
+-        else
+-        {
+-            if (!strncmp( buf, "BH ", 3 ))
+-            {
+-                TRACE( "helper sent %s\n", debugstr_a(buf + 3) );
+-                /*FIXME: generate dummy session key = MD4(MD4(password))*/
+-                memset( ctx->session_key, 0 , 16 );
+-            }
+-            else if (!strncmp( buf, "GK ", 3 ))
+-            {
+-                bin_len = decode_base64( buf + 3, len - 3, bin );
+-                TRACE( "session key is %s\n", debugstr_a(buf + 3) );
+-                memcpy( ctx->session_key, bin, 16 );
+-            }
+-        }
+-        arc4_init( &ctx->crypt.ntlm.arc4info, ctx->session_key, 16 );
+-        ctx->crypt.ntlm.seq_no = 0;
+-
+-        *new_ctx_handle = (LSA_SEC_HANDLE)ctx;
+-        status = SEC_E_OK;
++        status = SEC_I_CONTINUE_NEEDED;
+     }
+-
+-done:
+-    if (status != SEC_E_OK && status != SEC_I_CONTINUE_NEEDED && !ctx_handle)
++    else
+     {
+-        ntlm_cleanup( ctx );
+-        free( ctx );
++        ctx = (struct ntlm_ctx *)ctx_handle;
++        if (ctx->mode != MODE_SERVER) return SEC_E_INVALID_HANDLE;
++        if (ctx->complete || ctx->user) return SEC_E_OUT_OF_SEQUENCE;
++        if (!input || !input->cBuffers) return SEC_E_INCOMPLETE_MESSAGE;
++        if (!read_buffer( input, SECBUFFER_TOKEN, &token )) return SEC_E_INVALID_TOKEN;
++        read_buffer( input, SECBUFFER_CHANNEL_BINDINGS, &bindings );
++
++        status = check_authenticate_message( ctx, &token, &bindings, !(ctx_req & ASC_REQ_ALLOW_MISSING_BINDINGS) );
++        if (!status && ctx->anonymous && !(ctx_req & ASC_REQ_ALLOW_NULL_SESSION))
++        {
++            WARN( "refusing an anonymous client\n" );
++            status = SEC_E_LOGON_DENIED;
++        }
++        if (status)
++        {
++            TRACE( "returning %#lx\n", status );
++            return status;
++        }
++        if (output) write_token( output, &empty, allocate );
++        complete_context( ctx );
+     }
+-    free( buf );
+-    free( bin );
+-    free( want_flags );
+ 
+-    TRACE( "returning %#lx\n", status );
++    ctx->attrs = get_server_attrs( ctx, ctx_req );
++    if (ctx_attr) *ctx_attr = ctx->attrs;
++    set_expiry( expiry );
++    *new_ctx_handle = (LSA_SEC_HANDLE)ctx;
++    TRACE( "returning %#lx, attributes %#x\n", status, ctx->attrs );
+     return status;
+ }
+ 
+@@ -1079,8 +1049,7 @@ static NTSTATUS NTAPI ntlm_SpDeleteContext( LSA_SEC_HANDLE handle )
+     TRACE( "%#Ix\n", handle );
+ 
+     if (!ctx) return SEC_E_INVALID_HANDLE;
+-    ntlm_cleanup( ctx );
+-    free( ctx );
++    free_context( ctx );
+     return SEC_E_OK;
+ }
+ 
+@@ -1102,35 +1071,100 @@ static SecPkgInfoW *build_package_info( const SecPkgInfoW *info )
+     return ret;
+ }
+ 
++static WCHAR *heap_strdupW( const WCHAR *str )
++{
++    SIZE_T size = (wcslen( str ) + 1) * sizeof(WCHAR);
++    WCHAR *ret;
++
++    if ((ret = RtlAllocateHeap( GetProcessHeap(), 0, size ))) memcpy( ret, str, size );
++    return ret;
++}
++
++static WCHAR *get_context_name( const struct ntlm_ctx *ctx )
++{
++    if (ctx->anonymous) return get_full_name( L"ANONYMOUS LOGON", L"NT AUTHORITY" );
++    return get_full_name( ctx->user, ctx->domain );
++}
++
+ static NTSTATUS NTAPI ntlm_SpQueryContextAttributes( LSA_SEC_HANDLE handle, ULONG attr, void *buf )
+ {
++    struct ntlm_ctx *ctx = (struct ntlm_ctx *)handle;
++
+     TRACE( "%#Ix, %lu, %p\n", handle, attr, buf );
+ 
+-    if (!handle) return SEC_E_INVALID_HANDLE;
++    if (!ctx) return SEC_E_INVALID_HANDLE;
+ 
+     switch (attr)
+     {
+-#define X(x) case (x) : FIXME(#x" stub\n"); break
+-    X(SECPKG_ATTR_ACCESS_TOKEN);
+-    X(SECPKG_ATTR_AUTHORITY);
+-    X(SECPKG_ATTR_DCE_INFO);
+-    X(SECPKG_ATTR_LIFESPAN);
+-    X(SECPKG_ATTR_NAMES);
+-    X(SECPKG_ATTR_NATIVE_NAMES);
+-    X(SECPKG_ATTR_PACKAGE_INFO);
+-    X(SECPKG_ATTR_PASSWORD_EXPIRY);
+-    X(SECPKG_ATTR_STREAM_SIZES);
+-    X(SECPKG_ATTR_TARGET_INFORMATION);
+-    case SECPKG_ATTR_FLAGS:
++    case SECPKG_ATTR_NAMES:
+     {
+-        SecPkgContext_Flags *flags = (SecPkgContext_Flags *)buf;
+-        struct ntlm_ctx *ctx = (struct ntlm_ctx *)handle;
++        SecPkgContext_NamesW *names = buf;
+ 
+-        flags->Flags = 0;
+-        if (ctx->flags & FLAG_NEGOTIATE_SIGN) flags->Flags |= ISC_RET_INTEGRITY;
+-        if (ctx->flags & FLAG_NEGOTIATE_SEAL) flags->Flags |= ISC_RET_CONFIDENTIALITY;
++        if (!ctx->user) return SEC_E_INVALID_HANDLE;
++        return (names->sUserName = get_context_name( ctx )) ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
++    }
++    case SECPKG_ATTR_NATIVE_NAMES:
++    {
++        SecPkgContext_NativeNamesW *names = buf;
++
++        if (!ctx->user) return SEC_E_INVALID_HANDLE;
++        if (!(names->sClientName = get_context_name( ctx ))) return SEC_E_INSUFFICIENT_MEMORY;
++        if ((names->sServerName = heap_strdupW( ctx->target ? ctx->target : L"" ))) return SEC_E_OK;
++        RtlFreeHeap( GetProcessHeap(), 0, names->sClientName );
++        return SEC_E_INSUFFICIENT_MEMORY;
++    }
++    case SECPKG_ATTR_DCE_INFO:
++    {
++        SecPkgContext_DceInfo *info = buf;
++
++        if (!ctx->user) return SEC_E_INVALID_HANDLE;
++        info->AuthzSvc = RPC_C_AUTHZ_NAME;
++        return (info->pPac = get_context_name( ctx )) ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
++    }
++    case SECPKG_ATTR_LIFESPAN:
++    {
++        SecPkgContext_Lifespan *lifespan = buf;
++
++        lifespan->tsStart.LowPart = lifespan->tsStart.HighPart = 0;
++        set_expiry( &lifespan->tsExpiry );
++        return SEC_E_OK;
++    }
++    case SECPKG_ATTR_PASSWORD_EXPIRY:
++        set_expiry( &((SecPkgContext_PasswordExpiry *)buf)->tsPasswordExpires );
++        return SEC_E_OK;
++
++    case SECPKG_ATTR_USER_FLAGS:
++        ((SecPkgContext_UserFlags *)buf)->UserFlags = 0;
++        return SEC_E_OK;
++
++    case SECPKG_ATTR_ACCESS_TOKEN:
++        if (!ctx->token) return SEC_E_NO_IMPERSONATION;
++        ((SecPkgContext_AccessToken *)buf)->AccessToken = ctx->token;
++        return SEC_E_OK;
++
++    case SECPKG_ATTR_CLIENT_SPECIFIED_TARGET:
++    {
++        SecPkgContext_ClientSpecifiedTarget *target = buf;
++
++        if (ctx->mode != MODE_SERVER || !ctx->complete) return SEC_E_INVALID_HANDLE;
++        target->sTargetName = heap_strdupW( ctx->target ? ctx->target : L"" );
++        return target->sTargetName ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
++    }
++    case SECPKG_ATTR_FLAGS:
++        ((SecPkgContext_Flags *)buf)->Flags = ctx->attrs;
++        return SEC_E_OK;
++
++    case SECPKG_ATTR_PACKAGE_INFO:
++    {
++        SecPkgContext_PackageInfoW *info = buf;
++        if (!(info->PackageInfo = build_package_info( &ntlm_package_info ))) return SEC_E_INSUFFICIENT_MEMORY;
+         return SEC_E_OK;
+     }
++    case SECPKG_ATTR_AUTHORITY:
++    case SECPKG_ATTR_STREAM_SIZES:
++    case SECPKG_ATTR_TARGET_INFORMATION:
++        return SEC_E_UNSUPPORTED_FUNCTION;
++
+     case SECPKG_ATTR_SIZES:
+     {
+         SecPkgContext_Sizes *sizes = (SecPkgContext_Sizes *)buf;
+@@ -1149,7 +1183,6 @@ static NTSTATUS NTAPI ntlm_SpQueryContextAttributes( LSA_SEC_HANDLE handle, ULON
+     }
+     case SECPKG_ATTR_SESSION_KEY:
+     {
+-        struct ntlm_ctx *ctx = (struct ntlm_ctx *)handle;
+         SecPkgContext_SessionKey *key = (SecPkgContext_SessionKey *)buf;
+         unsigned char *session_key;
+ 
+@@ -1162,12 +1195,11 @@ static NTSTATUS NTAPI ntlm_SpQueryContextAttributes( LSA_SEC_HANDLE handle, ULON
+     }
+     case SECPKG_ATTR_KEY_INFO:
+     {
+-        struct ntlm_ctx *ctx = (struct ntlm_ctx *)handle;
+         SecPkgContext_KeyInfoW *info = (SecPkgContext_KeyInfoW *)buf;
+         SEC_WCHAR *signature_alg;
+         ULONG signature_size, signature_algid;
+ 
+-        if (ctx->flags & FLAG_NEGOTIATE_KEY_EXCHANGE)
++        if (ctx->flags & FLAG_NEGOTIATE_NTLM2)
+         {
+             signature_alg = (SEC_WCHAR *)L"HMAC-MD5";
+             signature_size = sizeof(L"HMAC-MD5");
+@@ -1196,7 +1228,6 @@ static NTSTATUS NTAPI ntlm_SpQueryContextAttributes( LSA_SEC_HANDLE handle, ULON
+         info->EncryptAlgorithm = CALG_RC4;
+         return SEC_E_OK;
+     }
+-#undef X
+     default:
+         FIXME( "unknown attribute %lu\n", attr );
+         break;
+@@ -1220,7 +1251,7 @@ static SECPKG_FUNCTION_TABLE ntlm_table =
+     ntlm_SpGetInfo,
+     NULL, /* AcceptCredentials */
+     ntlm_SpAcquireCredentialsHandle,
+-    NULL, /* SpQueryCredentialsAttributes */
++    ntlm_SpQueryCredentialsAttributes,
+     ntlm_SpFreeCredentialsHandle,
+     NULL, /* SaveCredentials */
+     NULL, /* GetCredentials */
+@@ -1262,64 +1293,18 @@ static NTSTATUS NTAPI ntlm_SpInstanceInit( ULONG version, SECPKG_DLL_FUNCTIONS *
+     return STATUS_SUCCESS;
+ }
+ 
+-struct hmac_md5_ctx
++static BOOL is_data( const SecBuffer *buf )
+ {
+-    struct md5_ctx ctx;
+-    char outer_padding[64];
+-};
+-
+-static void hmac_md5_init( struct hmac_md5_ctx *ctx, const char *key, unsigned int key_len )
+-{
+-    char inner_padding[64], tmp_key[16];
+-    unsigned int i;
+-
+-    if (key_len > 64)
+-    {
+-        struct md5_ctx tmp_ctx;
+-
+-        MD5Init( &tmp_ctx );
+-        MD5Update( &tmp_ctx, key, key_len );
+-        MD5Final( &tmp_ctx );
+-        memcpy( tmp_key, tmp_ctx.digest, 16 );
+-
+-        key = tmp_key;
+-        key_len = 16;
+-    }
+-
+-    memset( inner_padding, 0, 64 );
+-    memset( ctx->outer_padding, 0, 64 );
+-    memcpy( inner_padding, key, key_len );
+-    memcpy( ctx->outer_padding, key, key_len );
+-
+-    for (i = 0; i < 64; i++)
+-    {
+-        inner_padding[i] ^= 0x36;
+-        ctx->outer_padding[i] ^= 0x5c;
+-    }
+-
+-    MD5Init( &ctx->ctx );
+-    MD5Update( &ctx->ctx, inner_padding, 64 );
++    return (buf->BufferType & ~SECBUFFER_ATTRMASK) == SECBUFFER_DATA;
+ }
+ 
+-static void hmac_md5_update( struct hmac_md5_ctx *ctx, const char *buf, unsigned int len )
++static void crypt_data( struct arc4_info *info, SecBufferDesc *msg )
+ {
+-    MD5Update( &ctx->ctx, buf, len );
+-}
+-
+-static void hmac_md5_final( struct hmac_md5_ctx *ctx, char *digest )
+-{
+-    struct md5_ctx outer_ctx;
+-    char inner_digest[16];
+-
+-    MD5Final( &ctx->ctx );
+-    memcpy( inner_digest, ctx->ctx.digest, 16 );
+-
+-    MD5Init( &outer_ctx );
+-    MD5Update( &outer_ctx, ctx->outer_padding, 64 );
+-    MD5Update( &outer_ctx, inner_digest, 16 );
+-    MD5Final( &outer_ctx );
++    unsigned int i;
+ 
+-    memcpy( digest, outer_ctx.digest, 16 );
++    for (i = 0; i < msg->cBuffers; i++)
++        if (msg->pBuffers[i].BufferType == SECBUFFER_DATA)
++            arc4_process( info, msg->pBuffers[i].pvBuffer, msg->pBuffers[i].cbBuffer );
+ }
+ 
+ static SECURITY_STATUS create_signature( struct ntlm_ctx *ctx, unsigned int flags, SecBufferDesc *msg,
+@@ -1357,7 +1342,7 @@ static SECURITY_STATUS create_signature( struct ntlm_ctx *ctx, unsigned int flag
+         hmac_md5_update( &hmac_md5, seq_no, 4 );
+         for (i = 0; i < msg->cBuffers; ++i)
+         {
+-            if (msg->pBuffers[i].BufferType & SECBUFFER_DATA)
++            if (is_data( &msg->pBuffers[i] ))
+                 hmac_md5_update( &hmac_md5, msg->pBuffers[i].pvBuffer, msg->pBuffers[i].cbBuffer );
+         }
+         hmac_md5_final( &hmac_md5, digest );
+@@ -1387,7 +1372,7 @@ static SECURITY_STATUS create_signature( struct ntlm_ctx *ctx, unsigned int flag
+ 
+         for (i = 0; i < msg->cBuffers; ++i)
+         {
+-            if (msg->pBuffers[i].BufferType & SECBUFFER_DATA)
++            if (is_data( &msg->pBuffers[i] ))
+                 crc = RtlComputeCrc32( crc, msg->pBuffers[i].pvBuffer, msg->pBuffers[i].cbBuffer );
+         }
+ 
+@@ -1454,7 +1439,9 @@ static NTSTATUS verify_signature( struct ntlm_ctx *ctx, unsigned int flags, SecB
+ 
+     for (i = 0; i < msg->cBuffers; i++)
+     {
+-        if (msg->pBuffers[i].BufferType == SECBUFFER_TOKEN || msg->pBuffers[i].BufferType == SECBUFFER_STREAM)
++        ULONG type = msg->pBuffers[i].BufferType & ~SECBUFFER_ATTRMASK;
++
++        if (type == SECBUFFER_TOKEN || type == SECBUFFER_STREAM)
+         {
+             buf[i].BufferType = SECBUFFER_TOKEN;
+             buf[i].cbBuffer   = 16;
+@@ -1471,7 +1458,10 @@ static NTSTATUS verify_signature( struct ntlm_ctx *ctx, unsigned int flags, SecB
+ 
+     if ((status = create_signature( ctx, flags, &desc, &buf[sig_idx], SIGN_RECV, TRUE )) == SEC_E_OK)
+     {
+-        if (memcmp( (char *)buf[sig_idx].pvBuffer + 8, (char *)sig_buf->pvBuffer + 8, 8 ))
++        /* the older signatures have four random bytes, and dummy ones only have a version */
++        unsigned int start = flags & FLAG_NEGOTIATE_NTLM2 && flags & FLAG_NEGOTIATE_SIGN ? 0 : 8;
++
++        if (memcmp( (char *)buf[sig_idx].pvBuffer + start, (char *)sig_buf->pvBuffer + start, 16 - start ))
+             status = SEC_E_MESSAGE_ALTERED;
+     }
+ 
+@@ -1497,8 +1487,8 @@ static NTSTATUS NTAPI ntlm_SpVerifySignature( LSA_SEC_HANDLE handle, SecBufferDe
+ 
+ static NTSTATUS NTAPI ntlm_SpSealMessage( LSA_SEC_HANDLE handle, ULONG qop, SecBufferDesc *msg, ULONG msg_seq_no )
+ {
+-    int token_idx, data_idx;
+     struct ntlm_ctx *ctx;
++    int token_idx;
+ 
+     TRACE( "%#Ix, %#lx, %p %lu\n", handle, qop, msg, msg_seq_no );
+     if (qop) FIXME( "ignoring quality of protection %#lx\n", qop );
+@@ -1508,7 +1498,7 @@ static NTSTATUS NTAPI ntlm_SpSealMessage( LSA_SEC_HANDLE handle, ULONG qop, SecB
+ 
+     if (!msg || !msg->pBuffers || msg->cBuffers < 2 ||
+         (token_idx = get_buffer_index( msg, SECBUFFER_TOKEN )) == -1 ||
+-        (data_idx = get_buffer_index( msg, SECBUFFER_DATA )) == -1) return SEC_E_INVALID_TOKEN;
++        get_buffer_index( msg, SECBUFFER_DATA ) == -1) return SEC_E_INVALID_TOKEN;
+ 
+     if (msg->pBuffers[token_idx].cbBuffer < 16) return SEC_E_BUFFER_TOO_SMALL;
+ 
+@@ -1517,8 +1507,7 @@ static NTSTATUS NTAPI ntlm_SpSealMessage( LSA_SEC_HANDLE handle, ULONG qop, SecB
+     {
+         create_signature( ctx, ctx->flags, msg, &msg->pBuffers[token_idx], SIGN_SEND, FALSE );
+ 
+-        arc4_process( &ctx->crypt.ntlm2.send_arc4info, msg->pBuffers[data_idx].pvBuffer,
+-                      msg->pBuffers[data_idx].cbBuffer );
++        crypt_data( &ctx->crypt.ntlm2.send_arc4info, msg );
+         if (ctx->flags & FLAG_NEGOTIATE_KEY_EXCHANGE)
+             arc4_process( &ctx->crypt.ntlm2.send_arc4info, (char *)msg->pBuffers[token_idx].pvBuffer + 4, 8 );
+     }
+@@ -1528,7 +1517,7 @@ static NTSTATUS NTAPI ntlm_SpSealMessage( LSA_SEC_HANDLE handle, ULONG qop, SecB
+ 
+         create_signature( ctx, ctx->flags | FLAG_NEGOTIATE_SIGN, msg, &msg->pBuffers[token_idx], SIGN_SEND, FALSE );
+ 
+-        arc4_process( &ctx->crypt.ntlm.arc4info, msg->pBuffers[data_idx].pvBuffer, msg->pBuffers[data_idx].cbBuffer );
++        crypt_data( &ctx->crypt.ntlm.arc4info, msg );
+         arc4_process( &ctx->crypt.ntlm.arc4info, sig + 4, 12 );
+ 
+         if (ctx->flags & FLAG_NEGOTIATE_ALWAYS_SIGN || !ctx->flags) memset( sig + 4, 0, 4 );
+@@ -1576,17 +1565,27 @@ static NTSTATUS NTAPI ntlm_SpUnsealMessage( LSA_SEC_HANDLE handle, SecBufferDesc
+ 
+     ctx = (struct ntlm_ctx *)handle;
+     if (ctx->flags & FLAG_NEGOTIATE_NTLM2 && ctx->flags & FLAG_NEGOTIATE_SEAL)
+-        arc4_process( &ctx->crypt.ntlm2.recv_arc4info, msg->pBuffers[data_idx].pvBuffer,
+-                      msg->pBuffers[data_idx].cbBuffer );
++        crypt_data( &ctx->crypt.ntlm2.recv_arc4info, msg );
+     else
+-        arc4_process( &ctx->crypt.ntlm.arc4info, msg->pBuffers[data_idx].pvBuffer,
+-                      msg->pBuffers[data_idx].cbBuffer);
++        crypt_data( &ctx->crypt.ntlm.arc4info, msg );
+ 
+     /* make sure we use a session key for the signature check, SealMessage always does that,
+        even in the dummy case */
+     return verify_signature( ctx, ctx->flags | FLAG_NEGOTIATE_SIGN, msg, &token_buf );
+ }
+ 
++static NTSTATUS NTAPI ntlm_SpGetContextToken( LSA_SEC_HANDLE handle, HANDLE *token )
++{
++    struct ntlm_ctx *ctx = (struct ntlm_ctx *)handle;
++
++    TRACE( "%#Ix, %p\n", handle, token );
++
++    if (!ctx || ctx->mode != MODE_SERVER || !ctx->complete) return SEC_E_INVALID_HANDLE;
++    if (!ctx->token) return SEC_E_NO_IMPERSONATION;
++    *token = ctx->token;
++    return SEC_E_OK;
++}
++
+ static SECPKG_USER_FUNCTION_TABLE ntlm_user_table =
+ {
+     ntlm_SpInstanceInit,
+@@ -1595,7 +1594,7 @@ static SECPKG_USER_FUNCTION_TABLE ntlm_user_table =
+     ntlm_SpVerifySignature,
+     ntlm_SpSealMessage,
+     ntlm_SpUnsealMessage,
+-    NULL, /* SpGetContextToken */
++    ntlm_SpGetContextToken,
+     NULL, /* SpQueryContextAttributes */
+     NULL, /* SpCompleteAuthToken */
+     NULL, /* SpDeleteContext */
+diff --git a/dlls/msv1_0/message.c b/dlls/msv1_0/message.c
+new file mode 100644
+index 00000000..68023abb
+--- /dev/null
++++ b/dlls/msv1_0/message.c
+@@ -0,0 +1,681 @@
++/*
++ * NTLM messages, as described in Microsoft's MS-NLMP
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winternl.h"
++#include "sspi.h"
++#include "ntsecapi.h"
++
++#include "wine/debug.h"
++#include "unixlib.h"
++#include "ntlm.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntlm);
++
++/* types of messages */
++#define NTLM_NEGOTIATE    1
++#define NTLM_CHALLENGE    2
++#define NTLM_AUTHENTICATE 3
++
++/* pairs of the information about the target */
++#define AV_EOL              0
++#define AV_COMPUTER         1
++#define AV_DOMAIN           2
++#define AV_DNS_COMPUTER     3
++#define AV_DNS_DOMAIN       4
++#define AV_FLAGS            6
++#define AV_TIMESTAMP        7
++#define AV_SINGLE_HOST      8
++#define AV_TARGET_NAME      9
++#define AV_CHANNEL_BINDINGS 10
++
++#define AV_FLAG_MIC 2
++
++/* offsets in the messages */
++#define NEGOTIATE_FLAGS     12
++#define NEGOTIATE_SIZE      40
++#define CHALLENGE_TARGET    12
++#define CHALLENGE_FLAGS     20
++#define CHALLENGE_CHALLENGE 24
++#define CHALLENGE_TAG       32
++#define CHALLENGE_INFO      40
++#define CHALLENGE_VERSION   48
++#define CHALLENGE_SIZE      56
++#define AUTH_LM_RESPONSE    12
++#define AUTH_NT_RESPONSE    20
++#define AUTH_DOMAIN         28
++#define AUTH_USER           36
++#define AUTH_WORKSTATION    44
++#define AUTH_SESSION_KEY    52
++#define AUTH_FLAGS          60
++#define AUTH_VERSION        64
++#define AUTH_MIC            72
++#define AUTH_SIZE           88
++
++/* offsets in the NTLMv2 response */
++#define NTV2_TIMESTAMP 24
++#define NTV2_CHALLENGE 32
++#define NTV2_PAIRS     44
++
++static const char signature[8] = "NTLMSSP";
++
++static USHORT get_ushort( const BYTE *ptr )
++{
++    return ptr[0] | ptr[1] << 8;
++}
++
++static ULONG get_ulong( const BYTE *ptr )
++{
++    return ptr[0] | ptr[1] << 8 | ptr[2] << 16 | (ULONG)ptr[3] << 24;
++}
++
++static void put_ushort( BYTE *ptr, USHORT val )
++{
++    ptr[0] = val;
++    ptr[1] = val >> 8;
++}
++
++static void put_ulong( BYTE *ptr, ULONG val )
++{
++    put_ushort( ptr, val );
++    put_ushort( ptr + 2, val >> 16 );
++}
++
++static BOOL is_message( const struct blob *msg, ULONG type, ULONG min_size )
++{
++    return msg->len >= min_size && !memcmp( msg->data, signature, sizeof(signature) ) && get_ulong( msg->data + 8 ) == type;
++}
++
++static BOOL get_field( const struct blob *msg, ULONG pos, struct blob *field )
++{
++    ULONG offset = get_ulong( msg->data + pos + 4 );
++
++    field->len = get_ushort( msg->data + pos );
++    field->data = msg->data + offset;
++    if (!field->len) return TRUE;
++    return offset <= msg->len && field->len <= msg->len - offset;
++}
++
++static void put_field( struct blob *msg, ULONG pos, const void *data, ULONG len )
++{
++    put_ushort( msg->data + pos, len );
++    put_ushort( msg->data + pos + 2, len );
++    put_ulong( msg->data + pos + 4, msg->len );
++    if (len) memcpy( msg->data + msg->len, data, len );
++    msg->len += len;
++}
++
++static void put_header( struct blob *msg, ULONG type, ULONG size )
++{
++    memset( msg->data, 0, size );
++    memcpy( msg->data, signature, sizeof(signature) );
++    put_ulong( msg->data + 8, type );
++    msg->len = size;
++}
++
++static void put_version( BYTE *ptr )
++{
++    RTL_OSVERSIONINFOEXW version = {.dwOSVersionInfoSize = sizeof(version)};
++
++    RtlGetVersion( &version );
++    ptr[0] = version.dwMajorVersion;
++    ptr[1] = version.dwMinorVersion;
++    put_ushort( ptr + 2, version.dwBuildNumber );
++    ptr[7] = 15; /* revision of NTLM */
++}
++
++static BOOL copy_blob( struct blob *dst, const struct blob *src )
++{
++    if (!(dst->data = malloc( max( src->len, 1 ) ))) return FALSE;
++    memcpy( dst->data, src->data, src->len );
++    dst->len = src->len;
++    return TRUE;
++}
++
++static WCHAR *get_string( const struct blob *str, BOOL unicode )
++{
++    ULONG len = unicode ? str->len / sizeof(WCHAR) : str->len;
++    WCHAR *ret;
++
++    if (!(ret = calloc( len + 1, sizeof(WCHAR) ))) return NULL;
++    if (unicode) memcpy( ret, str->data, len * sizeof(WCHAR) );
++    else MultiByteToWideChar( CP_OEMCP, 0, (const char *)str->data, len, ret, len );
++    return ret;
++}
++
++/* the string in the character set of the messages */
++static BOOL put_string( struct blob *msg, ULONG pos, const WCHAR *str, BOOL unicode )
++{
++    ULONG len;
++    char *buf;
++
++    if (unicode)
++    {
++        put_field( msg, pos, str, wcslen( str ) * sizeof(WCHAR) );
++        return TRUE;
++    }
++    len = WideCharToMultiByte( CP_OEMCP, 0, str, -1, NULL, 0, NULL, NULL );
++    if (!(buf = malloc( len ))) return FALSE;
++    WideCharToMultiByte( CP_OEMCP, 0, str, -1, buf, len, NULL, NULL );
++    put_field( msg, pos, buf, len - 1 );
++    free( buf );
++    return TRUE;
++}
++
++static const BYTE *find_pair( const struct blob *pairs, USHORT id, ULONG *size )
++{
++    ULONG pos = 0, len;
++
++    while (pos + 4 <= pairs->len && get_ushort( pairs->data + pos ) != AV_EOL)
++    {
++        len = get_ushort( pairs->data + pos + 2 );
++        if (len > pairs->len - pos - 4) break;
++        if (get_ushort( pairs->data + pos ) == id)
++        {
++            *size = len;
++            return pairs->data + pos + 4;
++        }
++        pos += 4 + len;
++    }
++    return NULL;
++}
++
++/* the length of the pairs without the one that ends them, or ~0u if they are damaged */
++static ULONG get_pairs_length( const struct blob *pairs )
++{
++    ULONG pos = 0;
++
++    while (pos + 4 <= pairs->len)
++    {
++        if (get_ushort( pairs->data + pos ) == AV_EOL) return pos;
++        pos += 4 + get_ushort( pairs->data + pos + 2 );
++    }
++    return pairs->len ? ~0u : 0;
++}
++
++static void put_pair( struct blob *pairs, USHORT id, const void *data, ULONG len )
++{
++    put_ushort( pairs->data + pairs->len, id );
++    put_ushort( pairs->data + pairs->len + 2, len );
++    if (len) memcpy( pairs->data + pairs->len + 4, data, len );
++    pairs->len += 4 + len;
++}
++
++static void hmac_md5( const BYTE *key, const void *data, ULONG len, const void *data2, ULONG len2, BYTE digest[16] )
++{
++    struct hmac_md5_ctx ctx;
++
++    hmac_md5_init( &ctx, (const char *)key, 16 );
++    hmac_md5_update( &ctx, data, len );
++    if (len2) hmac_md5_update( &ctx, data2, len2 );
++    hmac_md5_final( &ctx, (char *)digest );
++}
++
++/* the key for responses of NTLMv2 (NTOWFv2) */
++static BOOL get_response_key( const BYTE hash[16], const WCHAR *user, const WCHAR *domain, BYTE key[16] )
++{
++    ULONG i, len = wcslen( user );
++    WCHAR *upper;
++
++    if (!(upper = malloc( (len + 1) * sizeof(WCHAR) ))) return FALSE;
++    for (i = 0; i <= len; i++) upper[i] = RtlUpcaseUnicodeChar( user[i] );
++    hmac_md5( hash, upper, len * sizeof(WCHAR), domain, wcslen( domain ) * sizeof(WCHAR), key );
++    free( upper );
++    return TRUE;
++}
++
++/* the code that protects all three messages */
++static void get_mic( const struct ntlm_ctx *ctx, const struct blob *msg, BYTE mic[16] )
++{
++    static const BYTE zero[16];
++    struct hmac_md5_ctx hmac;
++
++    hmac_md5_init( &hmac, ctx->session_key, 16 );
++    hmac_md5_update( &hmac, (char *)ctx->negotiate.data, ctx->negotiate.len );
++    hmac_md5_update( &hmac, (char *)ctx->challenge.data, ctx->challenge.len );
++    hmac_md5_update( &hmac, (char *)msg->data, AUTH_MIC );
++    hmac_md5_update( &hmac, (char *)zero, sizeof(zero) );
++    hmac_md5_update( &hmac, (char *)msg->data + AUTH_MIC + 16, msg->len - AUTH_MIC - 16 );
++    hmac_md5_final( &hmac, (char *)mic );
++}
++
++static BOOL is_zero( const BYTE *data, ULONG len )
++{
++    while (len--) if (*data++) return FALSE;
++    return TRUE;
++}
++
++static void get_bindings_hash( const struct blob *bindings, BYTE hash[16] )
++{
++    SEC_CHANNEL_BINDINGS header;
++    struct md5_ctx md5;
++    BYTE buffer[20];
++
++    memset( hash, 0, 16 );
++    if (!bindings || !bindings->data || bindings->len < sizeof(header)) return;
++    memcpy( &header, bindings->data, sizeof(header) );
++    if (header.dwInitiatorOffset > bindings->len || header.cbInitiatorLength > bindings->len - header.dwInitiatorOffset ||
++        header.dwAcceptorOffset > bindings->len || header.cbAcceptorLength > bindings->len - header.dwAcceptorOffset ||
++        header.dwApplicationDataOffset > bindings->len ||
++        header.cbApplicationDataLength > bindings->len - header.dwApplicationDataOffset)
++    {
++        WARN( "invalid channel bindings\n" );
++        return;
++    }
++
++    /* the structure gss_channel_bindings_struct of RFC 2744, without its pointers */
++    MD5Init( &md5 );
++    put_ulong( buffer, header.dwInitiatorAddrType );
++    put_ulong( buffer + 4, header.cbInitiatorLength );
++    MD5Update( &md5, (char *)buffer, 8 );
++    MD5Update( &md5, (char *)bindings->data + header.dwInitiatorOffset, header.cbInitiatorLength );
++    put_ulong( buffer, header.dwAcceptorAddrType );
++    put_ulong( buffer + 4, header.cbAcceptorLength );
++    MD5Update( &md5, (char *)buffer, 8 );
++    MD5Update( &md5, (char *)bindings->data + header.dwAcceptorOffset, header.cbAcceptorLength );
++    put_ulong( buffer, header.cbApplicationDataLength );
++    MD5Update( &md5, (char *)buffer, 4 );
++    MD5Update( &md5, (char *)bindings->data + header.dwApplicationDataOffset, header.cbApplicationDataLength );
++    MD5Final( &md5 );
++    memcpy( hash, md5.digest, 16 );
++}
++
++void free_message_state( struct ntlm_ctx *ctx )
++{
++    free( ctx->negotiate.data );
++    free( ctx->challenge.data );
++    free( ctx->user );
++    free( ctx->domain );
++    free( ctx->target );
++    free( ctx->cred.user );
++    free( ctx->cred.domain );
++    if (ctx->cred.password) SecureZeroMemory( ctx->cred.password, wcslen( ctx->cred.password ) * sizeof(WCHAR) );
++    free( ctx->cred.password );
++    if (ctx->token) CloseHandle( ctx->token );
++}
++
++BOOL is_own_server( const struct blob *challenge )
++{
++    BYTE tag[8];
++
++    if (!is_message( challenge, NTLM_CHALLENGE, CHALLENGE_TAG + sizeof(tag) )) return FALSE;
++    get_server_tag( challenge->data + CHALLENGE_CHALLENGE, tag );
++    return !memcmp( tag, challenge->data + CHALLENGE_TAG, sizeof(tag) );
++}
++
++/* the first message, from the client */
++NTSTATUS create_negotiate_message( struct ntlm_ctx *ctx, ULONG req )
++{
++    struct blob *msg = &ctx->negotiate;
++
++    ctx->flags = FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_OEM | FLAG_REQUEST_TARGET | FLAG_NEGOTIATE_NTLM |
++                 FLAG_NEGOTIATE_ALWAYS_SIGN | FLAG_NEGOTIATE_NTLM2 | FLAG_NEGOTIATE_VERSION | FLAG_NEGOTIATE_128 |
++                 FLAG_NEGOTIATE_56;
++    if (req & (ISC_REQ_INTEGRITY | ISC_REQ_REPLAY_DETECT | ISC_REQ_SEQUENCE_DETECT | ISC_REQ_CONFIDENTIALITY))
++        ctx->flags |= FLAG_NEGOTIATE_SIGN | FLAG_NEGOTIATE_KEY_EXCHANGE | FLAG_NEGOTIATE_LM_KEY;
++    if (req & ISC_REQ_CONFIDENTIALITY) ctx->flags |= FLAG_NEGOTIATE_SEAL;
++    if (req & ISC_REQ_IDENTIFY) ctx->flags |= FLAG_NEGOTIATE_IDENTIFY;
++
++    if (!(msg->data = malloc( NEGOTIATE_SIZE ))) return SEC_E_INSUFFICIENT_MEMORY;
++    put_header( msg, NTLM_NEGOTIATE, NEGOTIATE_SIZE );
++    put_ulong( msg->data + NEGOTIATE_FLAGS, ctx->flags );
++    put_version( msg->data + 32 );
++    return SEC_E_OK;
++}
++
++/* the information about the target in our response: what the server sent, and what we add */
++static NTSTATUS create_pairs( const struct blob *info, const WCHAR *target, const struct blob *bindings, BOOL mic,
++                              struct blob *pairs )
++{
++    ULONG len = get_pairs_length( info ), target_len = target ? wcslen( target ) * sizeof(WCHAR) : 0, size;
++    const BYTE *old_flags;
++    BYTE hash[16], host[48], flags[4];
++
++    if (len == ~0u) return SEC_E_INVALID_TOKEN;
++    if (target_len > 1024) target_len = 1024;
++    if (!(pairs->data = malloc( len + 4 + sizeof(flags) + 4 + sizeof(host) + 4 + sizeof(hash) + 4 + target_len + 4 )))
++        return SEC_E_INSUFFICIENT_MEMORY;
++    pairs->len = 0;
++    if (len) memcpy( pairs->data, info->data, len );
++    pairs->len = len;
++
++    if (len)
++    {
++        old_flags = find_pair( info, AV_FLAGS, &size );
++        if (old_flags && size == 4)
++            put_ulong( pairs->data + (old_flags - info->data), get_ulong( old_flags ) | (mic ? AV_FLAG_MIC : 0) );
++        else if (mic)
++        {
++            put_ulong( flags, AV_FLAG_MIC );
++            put_pair( pairs, AV_FLAGS, flags, sizeof(flags) );
++        }
++        get_single_host_data( host );
++        put_pair( pairs, AV_SINGLE_HOST, host, sizeof(host) );
++        get_bindings_hash( bindings, hash );
++        put_pair( pairs, AV_CHANNEL_BINDINGS, hash, sizeof(hash) );
++        put_pair( pairs, AV_TARGET_NAME, target, target_len );
++    }
++    put_pair( pairs, AV_EOL, NULL, 0 );
++    return SEC_E_OK;
++}
++
++/* the third message, from the client */
++NTSTATUS create_authenticate_message( struct ntlm_ctx *ctx, const struct blob *challenge, const WCHAR *target,
++                                      const struct blob *bindings, struct blob *msg )
++{
++    WCHAR workstation[MAX_COMPUTERNAME_LENGTH + 1] = {0};
++    BYTE hash[16], key[16], base_key[16] = {0}, lm[24] = {0}, exchange[16], client_challenge[8];
++    const WCHAR *user = ctx->cred.user, *domain = ctx->cred.domain;
++    struct blob pairs = {0}, info = {0}, nt = {0};
++    BOOL unicode, mic = FALSE;
++    NTSTATUS status = SEC_E_INSUFFICIENT_MEMORY;
++    DWORD size = ARRAY_SIZE(workstation);
++    const BYTE *timestamp;
++    ULONG flags, len;
++    FILETIME now;
++
++    if (!is_message( challenge, NTLM_CHALLENGE, 32 )) return SEC_E_INVALID_TOKEN;
++    flags = get_ulong( challenge->data + CHALLENGE_FLAGS );
++    memcpy( ctx->server_challenge, challenge->data + CHALLENGE_CHALLENGE, 8 );
++    if ((flags & FLAG_NEGOTIATE_TARGET_INFO) && challenge->len >= CHALLENGE_VERSION &&
++        !get_field( challenge, CHALLENGE_INFO, &info )) return SEC_E_INVALID_TOKEN;
++
++    /* what both want; servers may leave out the features that we asked for */
++    unicode = flags & FLAG_NEGOTIATE_UNICODE;
++    ctx->flags &= flags | FLAG_NEGOTIATE_VERSION;
++    if (unicode) ctx->flags &= ~FLAG_NEGOTIATE_OEM;
++    if (ctx->flags & FLAG_NEGOTIATE_NTLM2) ctx->flags &= ~FLAG_NEGOTIATE_LM_KEY;
++    ctx->flags |= flags & (FLAG_NEGOTIATE_TARGET_INFO | FLAG_REQUEST_TARGET);
++
++    /* the caller may try again if the buffer was too small */
++    free( ctx->challenge.data );
++    free( ctx->target );
++    free( ctx->user );
++    free( ctx->domain );
++    ctx->target = ctx->user = ctx->domain = NULL;
++    if (!copy_blob( &ctx->challenge, challenge )) goto done;
++    if (target && !(ctx->target = wcsdup( target ))) goto done;
++
++    if ((ctx->anonymous = ctx->cred.anonymous))
++    {
++        ctx->flags |= FLAG_NEGOTIATE_ANONYMOUS;
++        user = domain = L"";
++    }
++    else
++    {
++        if (!ctx->cred.password) get_logon_hash( user, domain, hash );
++        else md4_hash( ctx->cred.password, wcslen( ctx->cred.password ) * sizeof(WCHAR), hash );
++
++        timestamp = find_pair( &info, AV_TIMESTAMP, &len );
++        if (timestamp && len != 8) timestamp = NULL;
++        mic = timestamp != NULL;
++        if ((status = create_pairs( &info, target, bindings, mic, &pairs ))) goto done;
++
++        status = SEC_E_INSUFFICIENT_MEMORY;
++        if (!get_response_key( hash, user, domain, key )) goto done;
++        nt.len = NTV2_PAIRS + pairs.len + 4;
++        if (!(nt.data = calloc( 1, nt.len ))) goto done;
++        nt.data[16] = nt.data[17] = 1; /* version of the response */
++        GetSystemTimeAsFileTime( &now );
++        if (timestamp) memcpy( nt.data + NTV2_TIMESTAMP, timestamp, 8 );
++        else
++        {
++            put_ulong( nt.data + NTV2_TIMESTAMP, now.dwLowDateTime );
++            put_ulong( nt.data + NTV2_TIMESTAMP + 4, now.dwHighDateTime );
++        }
++        RtlGenRandom( client_challenge, sizeof(client_challenge) );
++        memcpy( nt.data + NTV2_CHALLENGE, client_challenge, sizeof(client_challenge) );
++        memcpy( nt.data + NTV2_PAIRS, pairs.data, pairs.len );
++        hmac_md5( key, ctx->server_challenge, 8, nt.data + 16, nt.len - 16, nt.data );
++        hmac_md5( key, nt.data, 16, NULL, 0, base_key );
++        if (!timestamp)
++        {
++            hmac_md5( key, ctx->server_challenge, 8, client_challenge, 8, lm );
++            memcpy( lm + 16, client_challenge, 8 );
++        }
++    }
++
++    if (ctx->flags & FLAG_NEGOTIATE_KEY_EXCHANGE)
++    {
++        RtlGenRandom( ctx->session_key, sizeof(ctx->session_key) );
++        memcpy( exchange, ctx->session_key, sizeof(exchange) );
++        arc4_crypt( base_key, exchange, sizeof(exchange) );
++    }
++    else memcpy( ctx->session_key, base_key, sizeof(ctx->session_key) );
++
++    GetComputerNameW( workstation, &size );
++    status = SEC_E_INSUFFICIENT_MEMORY;
++    if (!(msg->data = malloc( AUTH_SIZE + (wcslen( user ) + wcslen( domain ) + size) * 3 + 3 + sizeof(lm) + nt.len + sizeof(exchange) )))
++        goto done;
++    put_header( msg, NTLM_AUTHENTICATE, AUTH_SIZE );
++    put_ulong( msg->data + AUTH_FLAGS, ctx->flags );
++    put_version( msg->data + AUTH_VERSION );
++    if (!put_string( msg, AUTH_DOMAIN, domain, unicode ) || !put_string( msg, AUTH_USER, user, unicode ) ||
++        !put_string( msg, AUTH_WORKSTATION, workstation, unicode ))
++    {
++        free( msg->data );
++        msg->data = NULL;
++        goto done;
++    }
++    put_field( msg, AUTH_LM_RESPONSE, lm, ctx->anonymous ? 1 : sizeof(lm) );
++    put_field( msg, AUTH_NT_RESPONSE, nt.data, nt.len );
++    put_field( msg, AUTH_SESSION_KEY, exchange, ctx->flags & FLAG_NEGOTIATE_KEY_EXCHANGE ? sizeof(exchange) : 0 );
++    if (mic) get_mic( ctx, msg, msg->data + AUTH_MIC );
++
++    if (!(ctx->user = wcsdup( user )) || !(ctx->domain = wcsdup( domain )))
++    {
++        free( msg->data );
++        msg->data = NULL;
++        goto done;
++    }
++    TRACE( "%s\\%s, flags %#x\n", debugstr_w(domain), debugstr_w(user), ctx->flags );
++    status = SEC_E_OK;
++
++done:
++    SecureZeroMemory( hash, sizeof(hash) );
++    SecureZeroMemory( key, sizeof(key) );
++    SecureZeroMemory( base_key, sizeof(base_key) );
++    free( pairs.data );
++    free( nt.data );
++    return status;
++}
++
++/* the second message, from the server */
++NTSTATUS create_challenge_message( struct ntlm_ctx *ctx, const struct blob *negotiate )
++{
++    static const struct { USHORT id; COMPUTER_NAME_FORMAT format; } names[] =
++    {
++        { AV_DOMAIN,       ComputerNameNetBIOS },
++        { AV_COMPUTER,     ComputerNameNetBIOS },
++        { AV_DNS_DOMAIN,   ComputerNameDnsFullyQualified },
++        { AV_DNS_COMPUTER, ComputerNameDnsFullyQualified },
++    };
++    WCHAR name[256], computer[MAX_COMPUTERNAME_LENGTH + 1] = {0};
++    struct blob pairs = {0}, *msg = &ctx->challenge;
++    BYTE timestamp[8];
++    ULONG i, flags;
++    FILETIME now;
++    DWORD size;
++
++    if (!is_message( negotiate, NTLM_NEGOTIATE, 16 )) return SEC_E_INVALID_TOKEN;
++    flags = get_ulong( negotiate->data + NEGOTIATE_FLAGS );
++    if (!(flags & (FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_OEM))) return SEC_E_INVALID_TOKEN;
++    if (!copy_blob( &ctx->negotiate, negotiate )) return SEC_E_INSUFFICIENT_MEMORY;
++
++    flags &= FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_OEM | FLAG_REQUEST_TARGET | FLAG_NEGOTIATE_SIGN | FLAG_NEGOTIATE_SEAL |
++             FLAG_NEGOTIATE_LM_KEY | FLAG_NEGOTIATE_NTLM | FLAG_NEGOTIATE_ALWAYS_SIGN | FLAG_NEGOTIATE_NTLM2 |
++             FLAG_NEGOTIATE_IDENTIFY | FLAG_NEGOTIATE_VERSION | FLAG_NEGOTIATE_128 | FLAG_NEGOTIATE_KEY_EXCHANGE |
++             FLAG_NEGOTIATE_56;
++    if (flags & FLAG_NEGOTIATE_UNICODE) flags &= ~FLAG_NEGOTIATE_OEM;
++    if (flags & FLAG_NEGOTIATE_NTLM2) flags &= ~FLAG_NEGOTIATE_LM_KEY;
++    if (flags & FLAG_REQUEST_TARGET) flags |= FLAG_TARGET_TYPE_SERVER;
++    flags |= FLAG_NEGOTIATE_NTLM | FLAG_NEGOTIATE_TARGET_INFO;
++    ctx->flags = flags;
++
++    size = ARRAY_SIZE(computer);
++    GetComputerNameW( computer, &size );
++    if (!(pairs.data = malloc( ARRAY_SIZE(names) * (4 + sizeof(name)) + 4 + sizeof(timestamp) + 4 )))
++        return SEC_E_INSUFFICIENT_MEMORY;
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        size = ARRAY_SIZE(name);
++        if (GetComputerNameExW( names[i].format, name, &size )) put_pair( &pairs, names[i].id, name, size * sizeof(WCHAR) );
++    }
++    GetSystemTimeAsFileTime( &now );
++    put_ulong( timestamp, now.dwLowDateTime );
++    put_ulong( timestamp + 4, now.dwHighDateTime );
++    put_pair( &pairs, AV_TIMESTAMP, timestamp, sizeof(timestamp) );
++    put_pair( &pairs, AV_EOL, NULL, 0 );
++
++    if (!(msg->data = malloc( CHALLENGE_SIZE + sizeof(computer) * 2 + pairs.len )))
++    {
++        free( pairs.data );
++        return SEC_E_INSUFFICIENT_MEMORY;
++    }
++    put_header( msg, NTLM_CHALLENGE, CHALLENGE_SIZE );
++    put_ulong( msg->data + CHALLENGE_FLAGS, flags );
++    RtlGenRandom( ctx->server_challenge, sizeof(ctx->server_challenge) );
++    memcpy( msg->data + CHALLENGE_CHALLENGE, ctx->server_challenge, sizeof(ctx->server_challenge) );
++    get_server_tag( ctx->server_challenge, msg->data + CHALLENGE_TAG );
++    if (flags & FLAG_NEGOTIATE_VERSION) put_version( msg->data + CHALLENGE_VERSION );
++    put_string( msg, CHALLENGE_TARGET, flags & FLAG_REQUEST_TARGET ? computer : L"", flags & FLAG_NEGOTIATE_UNICODE );
++    put_field( msg, CHALLENGE_INFO, pairs.data, pairs.len );
++    free( pairs.data );
++    return SEC_E_OK;
++}
++
++/* The response of a user who is logged on. */
++static BOOL check_local_user( const struct ntlm_ctx *ctx, const struct blob *nt, BYTE base_key[16] )
++{
++    BYTE hash[16], key[16], proof[16];
++
++    if (nt->len < NTV2_PAIRS) return FALSE;
++    get_logon_hash( ctx->user, ctx->domain, hash );
++    if (!get_response_key( hash, ctx->user, ctx->domain, key )) return FALSE;
++    hmac_md5( key, ctx->server_challenge, 8, nt->data + 16, nt->len - 16, proof );
++    if (memcmp( proof, nt->data, sizeof(proof) )) return FALSE;
++    hmac_md5( key, proof, sizeof(proof), NULL, 0, base_key );
++    return TRUE;
++}
++
++/* the third message, on the server */
++NTSTATUS check_authenticate_message( struct ntlm_ctx *ctx, const struct blob *msg, const struct blob *bindings,
++                                     BOOL bindings_required )
++{
++    struct blob lm, nt, user, domain, workstation, session_key, pairs = {0};
++    BYTE base_key[16] = {0}, hash[16], mic[16], challenge[8];
++    BOOL unicode = !!(ctx->flags & FLAG_NEGOTIATE_UNICODE);
++    WCHAR *workstation_name;
++    const BYTE *data;
++    NTSTATUS status;
++    ULONG size;
++
++    if (!is_message( msg, NTLM_AUTHENTICATE, AUTH_FLAGS + 4 ) || !get_field( msg, AUTH_LM_RESPONSE, &lm ) ||
++        !get_field( msg, AUTH_NT_RESPONSE, &nt ) || !get_field( msg, AUTH_USER, &user ) ||
++        !get_field( msg, AUTH_DOMAIN, &domain ) || !get_field( msg, AUTH_WORKSTATION, &workstation ) ||
++        !get_field( msg, AUTH_SESSION_KEY, &session_key )) return SEC_E_INVALID_TOKEN;
++
++    ctx->flags &= get_ulong( msg->data + AUTH_FLAGS ) | FLAG_NEGOTIATE_TARGET_INFO | FLAG_TARGET_TYPE_SERVER;
++    if (!(ctx->user = get_string( &user, unicode )) || !(ctx->domain = get_string( &domain, unicode )))
++        return SEC_E_INSUFFICIENT_MEMORY;
++    TRACE( "%s\\%s, flags %#x\n", debugstr_w(ctx->domain), debugstr_w(ctx->user), ctx->flags );
++
++    if (!user.len && !nt.len && lm.len <= 1)
++    {
++        ctx->anonymous = TRUE;
++        ctx->token = open_anonymous_token();
++    }
++    else if (check_local_user( ctx, &nt, base_key ))
++    {
++        pairs.data = nt.data + NTV2_PAIRS;
++        pairs.len = nt.len - NTV2_PAIRS;
++        data = find_pair( &pairs, AV_SINGLE_HOST, &size );
++        ctx->token = open_client_token( data && size == 48 ? data : NULL, ctx->user, ctx->domain,
++                                        ctx->flags & FLAG_NEGOTIATE_IDENTIFY ? SecurityIdentification : SecurityImpersonation );
++    }
++    else
++    {
++        memcpy( challenge, ctx->server_challenge, sizeof(challenge) );
++        if (nt.len == 24 && lm.len == 24 && (ctx->flags & FLAG_NEGOTIATE_NTLM2))
++        {
++            /* NTLMv1 with a challenge of the client */
++            struct md5_ctx md5;
++
++            MD5Init( &md5 );
++            MD5Update( &md5, (char *)ctx->server_challenge, 8 );
++            MD5Update( &md5, (char *)lm.data, 8 );
++            MD5Final( &md5 );
++            memcpy( challenge, md5.digest, sizeof(challenge) );
++        }
++        if (!(workstation_name = get_string( &workstation, unicode ))) return SEC_E_INSUFFICIENT_MEMORY;
++        status = check_with_helper( ctx->user, ctx->domain, workstation_name, challenge, &lm, &nt, base_key );
++        free( workstation_name );
++        if (status) return status;
++        if (nt.len >= NTV2_PAIRS)
++        {
++            pairs.data = nt.data + NTV2_PAIRS;
++            pairs.len = nt.len - NTV2_PAIRS;
++        }
++        else if (nt.len == 24 && lm.len == 24 && (ctx->flags & FLAG_NEGOTIATE_NTLM2))
++            hmac_md5( base_key, ctx->server_challenge, 8, lm.data, 8, base_key );
++    }
++
++    if (ctx->flags & FLAG_NEGOTIATE_KEY_EXCHANGE)
++    {
++        if (session_key.len != 16) return SEC_E_INVALID_TOKEN;
++        memcpy( ctx->session_key, session_key.data, 16 );
++        arc4_crypt( base_key, (BYTE *)ctx->session_key, 16 );
++    }
++    else memcpy( ctx->session_key, base_key, 16 );
++    SecureZeroMemory( base_key, sizeof(base_key) );
++
++    if ((data = find_pair( &pairs, AV_FLAGS, &size )) && size == 4 && (get_ulong( data ) & AV_FLAG_MIC))
++    {
++        if (msg->len < AUTH_SIZE) return SEC_E_INVALID_TOKEN;
++        get_mic( ctx, msg, mic );
++        if (memcmp( mic, msg->data + AUTH_MIC, sizeof(mic) ))
++        {
++            WARN( "wrong MIC\n" );
++            return SEC_E_MESSAGE_ALTERED;
++        }
++    }
++
++    get_bindings_hash( bindings, hash );
++    if (!is_zero( hash, sizeof(hash) ))
++    {
++        data = find_pair( &pairs, AV_CHANNEL_BINDINGS, &size );
++        if (data && size == sizeof(hash) && !is_zero( data, size ))
++        {
++            if (memcmp( data, hash, sizeof(hash) )) return SEC_E_BAD_BINDINGS;
++        }
++        else if (bindings_required) return SEC_E_BAD_BINDINGS;
++    }
++    if ((data = find_pair( &pairs, AV_TARGET_NAME, &size )))
++    {
++        struct blob target = { (BYTE *)data, size };
++        ctx->target = get_string( &target, TRUE );
++    }
++    return SEC_E_OK;
++}
+diff --git a/dlls/msv1_0/ntlm.h b/dlls/msv1_0/ntlm.h
+new file mode 100644
+index 00000000..f287ab6d
+--- /dev/null
++++ b/dlls/msv1_0/ntlm.h
+@@ -0,0 +1,147 @@
++/*
++ * NTLM messages
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define NTLM_MAX_BUF 2888
++
++#define FLAG_NEGOTIATE_UNICODE      0x00000001
++#define FLAG_NEGOTIATE_OEM          0x00000002
++#define FLAG_REQUEST_TARGET         0x00000004
++#define FLAG_NEGOTIATE_SIGN         0x00000010
++#define FLAG_NEGOTIATE_SEAL         0x00000020
++#define FLAG_NEGOTIATE_LM_KEY       0x00000080
++#define FLAG_NEGOTIATE_NTLM         0x00000200
++#define FLAG_NEGOTIATE_ANONYMOUS    0x00000800
++#define FLAG_NEGOTIATE_ALWAYS_SIGN  0x00008000
++#define FLAG_TARGET_TYPE_SERVER     0x00020000
++#define FLAG_NEGOTIATE_NTLM2        0x00080000
++#define FLAG_NEGOTIATE_IDENTIFY     0x00100000
++#define FLAG_NEGOTIATE_TARGET_INFO  0x00800000
++#define FLAG_NEGOTIATE_VERSION      0x02000000
++#define FLAG_NEGOTIATE_128          0x20000000
++#define FLAG_NEGOTIATE_KEY_EXCHANGE 0x40000000
++#define FLAG_NEGOTIATE_56           0x80000000
++
++struct md5_ctx
++{
++    unsigned int i[2];
++    unsigned int buf[4];
++    unsigned char in[64];
++    unsigned char digest[16];
++};
++
++struct hmac_md5_ctx
++{
++    struct md5_ctx ctx;
++    char outer_padding[64];
++};
++
++void WINAPI MD5Init( struct md5_ctx * );
++void WINAPI MD5Update( struct md5_ctx *, const char *, unsigned int );
++void WINAPI MD5Final( struct md5_ctx * );
++
++/* a message or a part of one */
++struct blob
++{
++    BYTE *data;
++    ULONG len;
++};
++
++struct ntlm_cred
++{
++    enum mode mode;
++    WCHAR    *user;
++    WCHAR    *domain;
++    WCHAR    *password;     /* NULL for the user who is logged on */
++    BOOL      anonymous;
++    BOOL      no_cached_credentials;
++};
++
++struct arc4_info
++{
++    char x;
++    char y;
++    char state[256];
++};
++
++struct ntlm_ctx
++{
++    struct ntlm_helper helper;
++    BOOL          use_helper;   /* ntlm_auth creates our messages */
++    BOOL          complete;
++    BOOL          anonymous;
++    enum mode     mode;
++    unsigned int  req;          /* what the caller asked for */
++    unsigned int  attrs;        /* returned to the caller */
++    unsigned int  flags;        /* negotiated */
++    char          session_key[16];
++    BYTE          server_challenge[8];
++    struct blob   negotiate;    /* the first two messages, which the third one protects */
++    struct blob   challenge;
++    WCHAR        *user;
++    WCHAR        *domain;
++    WCHAR        *target;
++    struct ntlm_cred cred;      /* copy of the credentials for the third message */
++    HANDLE        token;        /* the client's, on the server */
++    struct
++    {
++        struct
++        {
++            unsigned int seq_no;
++            struct arc4_info arc4info;
++        } ntlm;
++        struct
++        {
++            char send_sign_key[16];
++            char send_seal_key[16];
++            char recv_sign_key[16];
++            char recv_seal_key[16];
++            unsigned int send_seq_no;
++            unsigned int recv_seq_no;
++            struct arc4_info send_arc4info;
++            struct arc4_info recv_arc4info;
++        } ntlm2;
++    } crypt;
++};
++
++/* main.c */
++void arc4_crypt( const BYTE *key, BYTE *data, ULONG len );
++void hmac_md5_init( struct hmac_md5_ctx *ctx, const char *key, unsigned int key_len );
++void hmac_md5_update( struct hmac_md5_ctx *ctx, const char *buf, unsigned int len );
++void hmac_md5_final( struct hmac_md5_ctx *ctx, char *digest );
++void md4_hash( const void *data, ULONG len, BYTE hash[16] );
++NTSTATUS check_with_helper( const WCHAR *user, const WCHAR *domain, const WCHAR *workstation, const BYTE challenge[8],
++                            const struct blob *lm, const struct blob *nt, BYTE key[16] );
++
++/* message.c */
++NTSTATUS create_negotiate_message( struct ntlm_ctx *ctx, ULONG req );
++NTSTATUS create_authenticate_message( struct ntlm_ctx *ctx, const struct blob *challenge, const WCHAR *target,
++                                      const struct blob *bindings, struct blob *msg );
++NTSTATUS create_challenge_message( struct ntlm_ctx *ctx, const struct blob *negotiate );
++NTSTATUS check_authenticate_message( struct ntlm_ctx *ctx, const struct blob *msg, const struct blob *bindings,
++                                     BOOL bindings_required );
++BOOL is_own_server( const struct blob *challenge );
++void free_message_state( struct ntlm_ctx *ctx );
++
++/* local.c */
++BOOL get_token_names( HANDLE token, WCHAR **user, WCHAR **domain );
++BOOL get_own_names( WCHAR **user, WCHAR **domain );
++void get_logon_hash( const WCHAR *user, const WCHAR *domain, BYTE hash[16] );
++void get_server_tag( const BYTE challenge[8], BYTE tag[8] );
++void get_single_host_data( BYTE data[48] );
++HANDLE open_client_token( const BYTE *data, const WCHAR *user, const WCHAR *domain, SECURITY_IMPERSONATION_LEVEL level );
++HANDLE open_anonymous_token(void);
+diff --git a/dlls/msv1_0/unixlib.c b/dlls/msv1_0/unixlib.c
+index e2b3fcaf..3d681500 100644
+--- a/dlls/msv1_0/unixlib.c
++++ b/dlls/msv1_0/unixlib.c
+@@ -58,7 +58,7 @@ struct com_buf
+     unsigned int offset;
+ };
+ 
+-static SECURITY_STATUS read_line( struct ntlm_ctx *ctx, unsigned int *offset )
++static SECURITY_STATUS read_line( struct ntlm_helper *ctx, unsigned int *offset )
+ {
+     char *newline;
+     struct com_buf *com_buf = (struct com_buf *)(ULONG_PTR)ctx->com_buf;
+@@ -105,13 +105,16 @@ static SECURITY_STATUS read_line( struct ntlm_ctx *ctx, unsigned int *offset )
+ static NTSTATUS ntlm_chat( void *args )
+ {
+     const struct chat_params *params = args;
+-    struct ntlm_ctx *ctx = params->ctx;
++    struct ntlm_helper *ctx = params->ctx;
+     struct com_buf *com_buf;
+     SECURITY_STATUS status = SEC_E_OK;
+     unsigned int offset;
+ 
+-    write( ctx->pipe_out, params->buf, strlen(params->buf) );
+-    write( ctx->pipe_out, "\n", 1 );
++    if (params->buf[0])
++    {
++        write( ctx->pipe_out, params->buf, strlen(params->buf) );
++        write( ctx->pipe_out, "\n", 1 );
++    }
+ 
+     if ((status = read_line( ctx, &offset )) != SEC_E_OK) return status;
+     com_buf = (struct com_buf *)(ULONG_PTR)ctx->com_buf;
+@@ -135,7 +138,7 @@ static NTSTATUS ntlm_chat( void *args )
+ 
+ static NTSTATUS ntlm_cleanup( void *args )
+ {
+-    struct ntlm_ctx *ctx = args;
++    struct ntlm_helper *ctx = args;
+     struct com_buf *com_buf = (struct com_buf *)(ULONG_PTR)ctx->com_buf;
+ 
+     if (!ctx || (ctx->mode != MODE_CLIENT && ctx->mode != MODE_SERVER)) return STATUS_INVALID_HANDLE;
+@@ -161,7 +164,7 @@ static NTSTATUS ntlm_cleanup( void *args )
+ static NTSTATUS ntlm_fork( void *args )
+ {
+     const struct fork_params *params = args;
+-    struct ntlm_ctx *ctx = params->ctx;
++    struct ntlm_helper *ctx = params->ctx;
+     posix_spawn_file_actions_t file_actions;
+     int pipe_in[2], pipe_out[2], err;
+     NTSTATUS status = STATUS_SUCCESS;
+@@ -202,9 +205,7 @@ static NTSTATUS ntlm_fork( void *args )
+     {
+         ctx->pid = -1;
+         write( pipe_in[1], "BH\n", 3 );
+-        WARN_(ntlm)( "Can't start ntlm_auth (%s). "
+-                        "Usually you can find it in the winbind package of your distribution.\n",
+-                        strerror(err) );
++        TRACE_(ntlm)( "can't start ntlm_auth (%s)\n", strerror(err) );
+         status = STATUS_UNSUCCESSFUL;
+     }
+ 
+diff --git a/dlls/msv1_0/unixlib.h b/dlls/msv1_0/unixlib.h
+index bfa94972..a6001b09 100644
+--- a/dlls/msv1_0/unixlib.h
++++ b/dlls/msv1_0/unixlib.h
+@@ -21,12 +21,6 @@
+ 
+ #include "wine/unixlib.h"
+ 
+-enum sign_direction
+-{
+-    SIGN_SEND,
+-    SIGN_RECV,
+-};
+-
+ enum mode
+ {
+     MODE_INVALID = 0,
+@@ -35,66 +29,21 @@ enum mode
+     MODE_BOTH    = 0x0003
+ };
+ 
+-struct ntlm_cred
+-{
+-    enum mode mode;
+-    char     *username_arg;
+-    char     *domain_arg;
+-    char     *password;
+-    int       password_len;
+-    int       no_cached_credentials; /* don't try to use cached Samba credentials */
+-};
+-
+-struct arc4_info
+-{
+-    char x;
+-    char y;
+-    char state[256];
+-};
+-
+-#define FLAG_NEGOTIATE_SIGN         0x00000010
+-#define FLAG_NEGOTIATE_SEAL         0x00000020
+-#define FLAG_NEGOTIATE_ALWAYS_SIGN  0x00008000
+-#define FLAG_NEGOTIATE_NTLM2        0x00080000
+-#define FLAG_NEGOTIATE_KEY_EXCHANGE 0x40000000
+-
+ typedef UINT64 com_buf_ptr;
+ 
+-struct ntlm_ctx
++/* a running ntlm_auth of Samba; same layout on 32 and 64 bits */
++struct ntlm_helper
+ {
+     enum mode    mode;
+     int          pid;
+-    unsigned int attrs;
+     int          pipe_in;
+     int          pipe_out;
+-    char         session_key[16];
+-    unsigned int flags;
+     com_buf_ptr  com_buf;
+-    struct
+-    {
+-        struct
+-        {
+-            unsigned int seq_no;
+-            struct arc4_info arc4info;
+-        } ntlm;
+-        struct
+-        {
+-            char send_sign_key[16];
+-            char send_seal_key[16];
+-            char recv_sign_key[16];
+-            char recv_seal_key[16];
+-            unsigned int send_seq_no;
+-            unsigned int recv_seq_no;
+-            struct arc4_info send_arc4info;
+-            struct arc4_info recv_arc4info;
+-        } ntlm2;
+-    } crypt;
+ };
+ 
+-
+ struct chat_params
+ {
+-    struct ntlm_ctx *ctx;
++    struct ntlm_helper *ctx;
+     char *buf;
+     unsigned int buflen;
+     unsigned int *retlen;
+@@ -102,7 +51,7 @@ struct chat_params
+ 
+ struct fork_params
+ {
+-    struct ntlm_ctx *ctx;
++    struct ntlm_helper *ctx;
+     char **argv;
+ };
+ 
+diff --git a/include/sspi.h b/include/sspi.h
+index 32279406..e2082927 100644
+--- a/include/sspi.h
++++ b/include/sspi.h
+@@ -552,6 +552,8 @@ typedef SECURITY_STATUS (SEC_ENTRY *ACCEPT_SECURITY_CONTEXT_FN)(PCredHandle,
+ #define ASC_REQ_ALLOW_CONTEXT_REPLAY   0x00400000
+ #define ASC_REQ_FRAGMENT_TO_FIT        0x00800000
+ #define ASC_REQ_FRAGMENT_NO_TOKEN      0x01000000
++#define ASC_REQ_PROXY_BINDINGS         0x04000000
++#define ASC_REQ_ALLOW_MISSING_BINDINGS 0x10000000
+ 
+ #define ASC_RET_DELEGATE               0x00000001
+ #define ASC_RET_MUTUAL_AUTH            0x00000002
+@@ -844,6 +846,11 @@ typedef struct _SecPkgContext_AuthzID
+     char  *AuthzID;
+ } SecPkgContext_AuthzID, *PSecPkgContext_AuthzID;
+ 
++typedef struct _SecPkgContext_ClientSpecifiedTarget
++{
++    SEC_WCHAR *sTargetName;
++} SecPkgContext_ClientSpecifiedTarget, *PSecPkgContext_ClientSpecifiedTarget;
++
+ typedef struct _SecPkgContext_Target
+ {
+     ULONG  TargetLength;
+-- 
+2.43.0
+

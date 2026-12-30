@@ -1,0 +1,1894 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 16:28:16 +0000
+Subject: [PATCH] ntoskrnl: Implement the functions for partition tables.
+
+Move what disk.sys knows about partition tables to where drivers for
+disks can use it: IoReadPartitionTable(Ex), IoWritePartitionTable(Ex),
+IoSetPartitionInformation(Ex), IoCreateDisk, IoReadDiskSignature and
+HalExamineMBR.  IoVerifyPartitionTable is new; it can restore one copy
+of a GPT from the other one.  IoSetSystemPartition fails, because we
+don't start from any partition.
+
+disk.sys uses these functions, as on Windows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/disk.sys/disk.h                 |    6 +-
+ dlls/disk.sys/ioctl.c                |    2 +-
+ dlls/disk.sys/main.c                 |    2 +-
+ dlls/disk.sys/table.c                |  574 +--------------
+ dlls/disk.sys/volume.c               |    2 +-
+ dlls/hal/hal.spec                    |    6 +-
+ dlls/ntoskrnl.exe/Makefile.in        |    1 +
+ dlls/ntoskrnl.exe/disk.c             | 1004 ++++++++++++++++++++++++++
+ dlls/ntoskrnl.exe/ntoskrnl.exe.spec  |   22 +-
+ dlls/ntoskrnl.exe/ntoskrnl_private.h |    2 +
+ include/ddk/ntddk.h                  |   35 +
+ 11 files changed, 1099 insertions(+), 557 deletions(-)
+ create mode 100644 dlls/ntoskrnl.exe/disk.c
+
+diff --git a/dlls/disk.sys/disk.h b/dlls/disk.sys/disk.h
+index 14d2baee..43cbdef0 100644
+--- a/dlls/disk.sys/disk.h
++++ b/dlls/disk.sys/disk.h
+@@ -36,6 +36,7 @@
+ #include "ntddscsi.h"
+ #include "ddk/wdm.h"
+ #include "ddk/ntifs.h"
++#include "ddk/ntddk.h"
+ #include "ddk/storport.h"
+ #define WINE_MOUNTMGR_EXTENSIONS
+ #include "ddk/mountdev.h"
+@@ -164,10 +165,9 @@ extern NTSTATUS port_ioctl( struct disk *disk, ULONG code, void *in, ULONG in_si
+ 
+ /* table.c */
+ extern DRIVE_LAYOUT_INFORMATION_EX *read_layout( struct disk *disk );
+-extern NTSTATUS write_layout( struct disk *disk, const DRIVE_LAYOUT_INFORMATION_EX *layout );
+-extern NTSTATUS create_layout( struct disk *disk, const CREATE_DISK *params );
++extern NTSTATUS write_layout( struct disk *disk, DRIVE_LAYOUT_INFORMATION_EX *layout );
++extern NTSTATUS create_layout( struct disk *disk, CREATE_DISK *params );
+ extern NTSTATUS delete_layout( struct disk *disk );
+-extern BOOL is_recognized_type( BYTE type );
+ 
+ /* volume.c */
+ extern void update_volumes( struct disk *disk );
+diff --git a/dlls/disk.sys/ioctl.c b/dlls/disk.sys/ioctl.c
+index 85f72e38..bd4bd185 100644
+--- a/dlls/disk.sys/ioctl.c
++++ b/dlls/disk.sys/ioctl.c
+@@ -270,7 +270,7 @@ static void layout_changed( struct disk *disk )
+ 
+ static NTSTATUS set_layout( struct disk *disk, IRP *irp )
+ {
+-    const DRIVE_LAYOUT_INFORMATION_EX *layout = irp->AssociatedIrp.SystemBuffer;
++    DRIVE_LAYOUT_INFORMATION_EX *layout = irp->AssociatedIrp.SystemBuffer;
+     ULONG size = input_length( irp );
+     NTSTATUS status;
+ 
+diff --git a/dlls/disk.sys/main.c b/dlls/disk.sys/main.c
+index b5d5e871..a7af37ed 100644
+--- a/dlls/disk.sys/main.c
++++ b/dlls/disk.sys/main.c
+@@ -462,7 +462,7 @@ static void remove_disk( struct disk *disk )
+     if (disk->directory) NtClose( disk->directory );
+     RtlFreeUnicodeString( &disk->interface_name );
+     RtlFreeUnicodeString( &disk->name );
+-    free( disk->layout );
++    if (disk->layout) ExFreePool( disk->layout );
+     free( disk );
+ }
+ 
+diff --git a/dlls/disk.sys/table.c b/dlls/disk.sys/table.c
+index 52d322b3..c8d878c8 100644
+--- a/dlls/disk.sys/table.c
++++ b/dlls/disk.sys/table.c
+@@ -18,577 +18,77 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-/* There are two kinds: the old one is a list of four in the first sector, with a chain of more of them if one of
+- * the partitions is an extended one.  The new one (GPT) has got a header and a list, both of them twice, and names
+- * and GUIDs for everything.  In memory we have what programs get and give. */
++/* The kernel knows how partition tables look; this is what it leaves to the driver of the disk. */
+ 
+ #include "disk.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(disk);
+ 
+-#define GPT_ENTRIES    128
+-#define GPT_ENTRY_SIZE 128
+-#define MAX_LOGICAL    128
+-
+-#include "pshpack1.h"
+-
+-struct mbr_entry
+-{
+-    BYTE  active;
+-    BYTE  chs_start[3];
+-    BYTE  type;
+-    BYTE  chs_end[3];
+-    ULONG start;
+-    ULONG size;
+-};
+-
+-struct mbr
+-{
+-    BYTE             code[440];
+-    ULONG            signature;
+-    USHORT           reserved;
+-    struct mbr_entry entries[4];
+-    USHORT           magic;
+-};
+-
+-struct gpt_header
+-{
+-    char   magic[8];
+-    ULONG  revision;
+-    ULONG  size;
+-    ULONG  crc;
+-    ULONG  reserved;
+-    UINT64 lba;
+-    UINT64 other_lba;
+-    UINT64 first_usable;
+-    UINT64 last_usable;
+-    GUID   id;
+-    UINT64 entries_lba;
+-    ULONG  entries_count;
+-    ULONG  entry_size;
+-    ULONG  entries_crc;
+-};
+-
+-struct gpt_entry
+-{
+-    GUID   type;
+-    GUID   id;
+-    UINT64 first;
+-    UINT64 last;
+-    UINT64 attributes;
+-    WCHAR  name[36];
+-};
+-
+-#include "poppack.h"
+-
+-C_ASSERT( sizeof(struct mbr) == 512 );
+-C_ASSERT( sizeof(struct gpt_header) == 92 );
+-C_ASSERT( sizeof(struct gpt_entry) == GPT_ENTRY_SIZE );
+-
+-#define MBR_MAGIC    0xaa55
+-#define TYPE_GPT     0xee
+-#define GPT_REVISION 0x10000
+-
+-static const GUID no_guid;
+-
+-static BOOL is_extended( BYTE type )
+-{
+-    return type == PARTITION_EXTENDED || type == PARTITION_XINT13_EXTENDED;
+-}
+-
+-/* those that get a drive letter */
+-BOOL is_recognized_type( BYTE type )
+-{
+-    switch (type)
+-    {
+-    case PARTITION_FAT_12:
+-    case PARTITION_FAT_16:
+-    case PARTITION_HUGE:
+-    case PARTITION_IFS:
+-    case PARTITION_FAT32:
+-    case PARTITION_FAT32_XINT13:
+-    case PARTITION_XINT13:
+-        return TRUE;
+-    }
+-    return FALSE;
+-}
+-
+ static DRIVE_LAYOUT_INFORMATION_EX *alloc_layout( PARTITION_STYLE style, ULONG count )
+ {
+     DRIVE_LAYOUT_INFORMATION_EX *layout;
+-    ULONG i;
+ 
+-    if (!(layout = calloc( 1, max( sizeof(*layout), offsetof( DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry[count] ))))) return NULL;
++    if (!(layout = ExAllocatePool( NonPagedPool, sizeof(*layout) ))) return NULL;
++    memset( layout, 0, sizeof(*layout) );
+     layout->PartitionStyle = style;
+     layout->PartitionCount = count;
+-    for (i = 0; i < count; i++) layout->PartitionEntry[i].PartitionStyle = style;
+     return layout;
+ }
+ 
+-/***********************************************************************
+- * the old kind
+- */
+-
+-static BOOL is_valid_entry( const struct disk *disk, const struct mbr_entry *entry )
+-{
+-    if (entry->active & 0x7f) return FALSE;
+-    return !entry->type || !entry->size || (UINT64)entry->start * disk->sector_size < disk->size;
+-}
+-
+-static BOOL is_valid_mbr( const struct disk *disk, const struct mbr *mbr )
+-{
+-    unsigned int i;
+-
+-    if (mbr->magic != MBR_MAGIC) return FALSE;
+-    for (i = 0; i < 4; i++) if (!is_valid_entry( disk, &mbr->entries[i] )) return FALSE;
+-    return TRUE;
+-}
+-
+-static BOOL is_empty_mbr( const struct mbr *mbr )
+-{
+-    unsigned int i;
+-
+-    for (i = 0; i < 4; i++) if (mbr->entries[i].type) return FALSE;
+-    return TRUE;
+-}
+-
+-/* a file system that starts right at the beginning, or 0 */
+-static BYTE get_boot_sector_type( const struct disk *disk, const struct mbr *mbr )
+-{
+-    const BYTE *sector = (const BYTE *)mbr;
+-    ULONG bytes = sector[11] | (sector[12] << 8);
+-
+-    if (mbr->magic != MBR_MAGIC) return 0;
+-    if (sector[0] != 0xeb && sector[0] != 0xe9) return 0;
+-    if (!memcmp( sector + 3, "EXFAT   ", 8 )) return PARTITION_IFS;
+-    if (bytes != disk->sector_size || !sector[13] || (sector[13] & (sector[13] - 1))) return 0;
+-    if (!memcmp( sector + 3, "NTFS    ", 8 )) return PARTITION_IFS;
+-    if (!(sector[14] | sector[15]) || !sector[16] || sector[21] < 0xf0) return 0;
+-    if (!(sector[22] | sector[23])) return PARTITION_FAT32_XINT13;
+-    return PARTITION_HUGE;
+-}
+-
+-static void parse_mbr_entry( const struct disk *disk, const struct mbr_entry *entry, ULONG signature, UINT64 base,
+-                             ULONG *number, PARTITION_INFORMATION_EX *info )
+-{
+-    if (!entry->type || !entry->size) return;
+-    info->StartingOffset.QuadPart  = (base + entry->start) * disk->sector_size;
+-    info->PartitionLength.QuadPart = (UINT64)entry->size * disk->sector_size;
+-    if (!is_extended( entry->type )) info->PartitionNumber = ++*number;
+-    info->Mbr.PartitionId.Data1 = signature;
+-    memcpy( info->Mbr.PartitionId.Data4, &info->StartingOffset, sizeof(info->Mbr.PartitionId.Data4) );
+-    info->Mbr.PartitionType       = entry->type;
+-    info->Mbr.BootIndicator       = !!(entry->active & 0x80);
+-    info->Mbr.RecognizedPartition = is_recognized_type( entry->type );
+-    info->Mbr.HiddenSectors       = entry->start;
+-}
+-
+-static DRIVE_LAYOUT_INFORMATION_EX *read_mbr( struct disk *disk, const struct mbr *mbr )
+-{
+-    DRIVE_LAYOUT_INFORMATION_EX *layout;
+-    UINT64 extended = 0, pos = 0;
+-    ULONG i, number = 0, group;
+-    struct mbr *sector;
+-
+-    if (!(layout = alloc_layout( PARTITION_STYLE_MBR, 4 + 4 * MAX_LOGICAL ))) return NULL;
+-    layout->Mbr.Signature = mbr->signature;
+-    layout->PartitionCount = 4;
+-    for (i = 0; i < 4; i++)
+-    {
+-        parse_mbr_entry( disk, &mbr->entries[i], mbr->signature, 0, &number, &layout->PartitionEntry[i] );
+-        if (is_extended( mbr->entries[i].type ) && !extended) extended = pos = mbr->entries[i].start;
+-    }
+-    if (!extended || !(sector = malloc( disk->sector_size ))) return layout;
+-
+-    for (group = 1; group <= MAX_LOGICAL; group++)
+-    {
+-        PARTITION_INFORMATION_EX *entries = &layout->PartitionEntry[group * 4];
+-
+-        if (disk_io( disk, pos * disk->sector_size, sector, disk->sector_size, FALSE )) break;
+-        if (sector->magic != MBR_MAGIC) break;
+-        layout->PartitionCount += 4;
+-        parse_mbr_entry( disk, &sector->entries[0], mbr->signature, pos, &number, &entries[0] );
+-        parse_mbr_entry( disk, &sector->entries[1], mbr->signature, extended, &number, &entries[1] );
+-        if (!is_extended( sector->entries[1].type ) || !sector->entries[1].start) break;
+-        pos = extended + sector->entries[1].start;
+-    }
+-    free( sector );
+-    return layout;
+-}
+-
+-static void set_chs( BYTE *chs, UINT64 lba )
+-{
+-    UINT64 cylinder = lba / (255 * 63);
+-
+-    if (cylinder > 1023)
+-    {
+-        chs[0] = 254;
+-        chs[1] = chs[2] = 0xff;
+-        return;
+-    }
+-    chs[0] = lba / 63 % 255;
+-    chs[1] = (lba % 63 + 1) | ((cylinder >> 2) & 0xc0);
+-    chs[2] = cylinder;
+-}
+-
+-static BOOL set_mbr_entry( const struct disk *disk, struct mbr_entry *entry, const PARTITION_INFORMATION_EX *info, UINT64 base )
+-{
+-    UINT64 start = info->StartingOffset.QuadPart / disk->sector_size;
+-    UINT64 size = info->PartitionLength.QuadPart / disk->sector_size;
+-
+-    memset( entry, 0, sizeof(*entry) );
+-    if (info->Mbr.PartitionType == PARTITION_ENTRY_UNUSED) return TRUE;
+-    if (info->StartingOffset.QuadPart % disk->sector_size || info->PartitionLength.QuadPart % disk->sector_size) return FALSE;
+-    if (start < base || start - base > 0xffffffff || size > 0xffffffff) return FALSE;
+-    if (info->StartingOffset.QuadPart > disk->size || info->PartitionLength.QuadPart > disk->size - info->StartingOffset.QuadPart)
+-        return FALSE;
+-    entry->active = info->Mbr.BootIndicator ? 0x80 : 0;
+-    entry->type   = info->Mbr.PartitionType;
+-    entry->start  = start - base;
+-    entry->size   = size;
+-    set_chs( entry->chs_start, start );
+-    set_chs( entry->chs_end, start + max( size, 1 ) - 1 );
+-    return TRUE;
+-}
+-
+-static BOOL has_extended_partition( const DRIVE_LAYOUT_INFORMATION_EX *layout, UINT64 start )
+-{
+-    ULONG i;
+-
+-    if (!layout || layout->PartitionStyle != PARTITION_STYLE_MBR) return FALSE;
+-    for (i = 0; i < min( layout->PartitionCount, 4 ); i++)
+-        if (is_extended( layout->PartitionEntry[i].Mbr.PartitionType ) &&
+-            layout->PartitionEntry[i].StartingOffset.QuadPart == start) return TRUE;
+-    return FALSE;
+-}
+-
+-static NTSTATUS write_mbr( struct disk *disk, const DRIVE_LAYOUT_INFORMATION_EX *layout )
+-{
+-    static const PARTITION_INFORMATION_EX unused;
+-    ULONG group, groups = max( (layout->PartitionCount + 3) / 4, 1 ), i;
+-    UINT64 extended = 0, pos = 0, next;
+-    struct mbr *sectors;
+-    UINT64 *positions;
+-    NTSTATUS status = STATUS_NO_MEMORY;
+-
+-    if (groups > MAX_LOGICAL + 1) return STATUS_INVALID_PARAMETER;
+-    positions = calloc( groups, sizeof(*positions) );
+-    sectors = calloc( groups, disk->sector_size );
+-    if (!positions || !sectors) goto done;
+-
+-    /* first look whether all of it makes sense */
+-    for (group = 0; group < groups; group++)
+-    {
+-        struct mbr *sector = (struct mbr *)((char *)sectors + group * disk->sector_size);
+-
+-        positions[group] = pos;
+-        if ((status = disk_io( disk, pos * disk->sector_size, sector, disk->sector_size, FALSE ))) goto done;
+-        if (group) memset( sector, 0, disk->sector_size );
+-        else
+-        {
+-            if (get_boot_sector_type( disk, sector )) memset( sector->code, 0, sizeof(sector->code) );
+-            sector->signature = layout->Mbr.Signature;
+-        }
+-        sector->magic = MBR_MAGIC;
+-        next = 0;
+-        for (i = 0; i < 4; i++)
+-        {
+-            const PARTITION_INFORMATION_EX *info = group * 4 + i < layout->PartitionCount
+-                                                   ? &layout->PartitionEntry[group * 4 + i] : &unused;
+-            BOOL link = is_extended( info->Mbr.PartitionType );
+-
+-            if (!set_mbr_entry( disk, &sector->entries[i], info, !group ? 0 : link ? extended : pos ))
+-            {
+-                status = STATUS_INVALID_PARAMETER;
+-                goto done;
+-            }
+-            if (link && !next) next = info->StartingOffset.QuadPart / disk->sector_size;
+-        }
+-        if (!group) extended = next;
+-        if (!(pos = next)) break;
+-    }
+-    groups = min( groups, group + 1 );
+-    for (group = 0; group < groups && !status; group++)
+-        status = disk_io( disk, positions[group] * disk->sector_size, (char *)sectors + group * disk->sector_size,
+-                          disk->sector_size, TRUE );
+-    /* there may be something at the start of a new extended partition */
+-    if (!status && pos && groups == 1 && !has_extended_partition( disk->layout, pos * disk->sector_size ))
+-    {
+-        memset( sectors, 0, disk->sector_size );
+-        sectors->magic = MBR_MAGIC;
+-        status = disk_io( disk, pos * disk->sector_size, sectors, disk->sector_size, TRUE );
+-    }
+-
+-done:
+-    free( sectors );
+-    free( positions );
+-    return status;
+-}
+-
+-/***********************************************************************
+- * the new kind
+- */
+-
+-static BOOL read_gpt_header( struct disk *disk, UINT64 lba, struct gpt_header *header, BYTE **entries )
+-{
+-    ULONG size, crc;
+-    BYTE *sector;
+-    BOOL ret = FALSE;
+-
+-    if (!(sector = malloc( disk->sector_size ))) return FALSE;
+-    if (!disk_io( disk, lba * disk->sector_size, sector, disk->sector_size, FALSE ) && !memcmp( sector, "EFI PART", 8 ))
+-    {
+-        *header = *(struct gpt_header *)sector;
+-        crc = header->crc;
+-        ((struct gpt_header *)sector)->crc = 0;
+-        ret = header->size >= sizeof(*header) && header->size <= disk->sector_size && header->lba == lba &&
+-              RtlComputeCrc32( 0, sector, header->size ) == crc;
+-    }
+-    free( sector );
+-    if (!ret) return FALSE;
+-
+-    if (header->entry_size < sizeof(struct gpt_entry) || header->entry_size > 4096 || !header->entries_count ||
+-        header->entries_count > 1024) return FALSE;
+-    size = header->entries_count * header->entry_size;
+-    size = (size + disk->sector_size - 1) / disk->sector_size * disk->sector_size;
+-    if (!(*entries = malloc( size ))) return FALSE;
+-    if (!disk_io( disk, header->entries_lba * disk->sector_size, *entries, size, FALSE ) &&
+-        RtlComputeCrc32( 0, *entries, header->entries_count * header->entry_size ) == header->entries_crc) return TRUE;
+-    free( *entries );
+-    return FALSE;
+-}
+-
+-static DRIVE_LAYOUT_INFORMATION_EX *read_gpt( struct disk *disk )
++/* Returns something for every disk that has a medium.  Must be freed with ExFreePool(). */
++DRIVE_LAYOUT_INFORMATION_EX *read_layout( struct disk *disk )
+ {
+-    UINT64 last = disk->size / disk->sector_size - 1;
+     DRIVE_LAYOUT_INFORMATION_EX *layout;
+-    struct gpt_header header;
+-    ULONG i, count = 0;
+-    BYTE *entries;
+-
+-    if (!read_gpt_header( disk, 1, &header, &entries ))
+-    {
+-        WARN( "the partition table of disk %lu is damaged\n", disk->number );
+-        if (!read_gpt_header( disk, last, &header, &entries )) return NULL;
+-    }
+-    if ((layout = alloc_layout( PARTITION_STYLE_GPT, header.entries_count )))
+-    {
+-        layout->Gpt.DiskId                       = header.id;
+-        layout->Gpt.StartingUsableOffset.QuadPart = header.first_usable * disk->sector_size;
+-        layout->Gpt.UsableLength.QuadPart        = (header.last_usable + 1 - header.first_usable) * disk->sector_size;
+-        layout->Gpt.MaxPartitionCount            = header.entries_count;
+-        for (i = 0; i < header.entries_count; i++)
+-        {
+-            const struct gpt_entry *entry = (struct gpt_entry *)(entries + i * header.entry_size);
+-            PARTITION_INFORMATION_EX *info = &layout->PartitionEntry[count];
+-
+-            if (IsEqualGUID( &entry->type, &no_guid ) || entry->last < entry->first || entry->last > last) continue;
+-            info->StartingOffset.QuadPart  = entry->first * disk->sector_size;
+-            info->PartitionLength.QuadPart = (entry->last + 1 - entry->first) * disk->sector_size;
+-            info->PartitionNumber   = ++count;
+-            info->Gpt.PartitionType = entry->type;
+-            info->Gpt.PartitionId   = entry->id;
+-            info->Gpt.Attributes    = entry->attributes;
+-            memcpy( info->Gpt.Name, entry->name, sizeof(entry->name) );
+-        }
+-        layout->PartitionCount = count;
+-    }
+-    free( entries );
+-    return layout;
+-}
+-
+-static NTSTATUS write_gpt( struct disk *disk, const GUID *id, const DRIVE_LAYOUT_INFORMATION_EX *layout )
+-{
+-    ULONG entries_size = GPT_ENTRIES * GPT_ENTRY_SIZE, entries_sectors, i, count = 0;
+-    UINT64 last = disk->size / disk->sector_size - 1;
+-    struct gpt_header header = { "EFI PART", GPT_REVISION, sizeof(header) };
+-    struct gpt_entry *entries;
+-    struct mbr *mbr;
+-    BYTE *buffer;
+     NTSTATUS status;
+ 
+-    entries_sectors = max( (entries_size + disk->sector_size - 1) / disk->sector_size, 1 );
+-    if (last < 2 * entries_sectors + 4) return STATUS_INVALID_PARAMETER;
+-    header.first_usable  = 2 + entries_sectors;
+-    header.last_usable   = last - 1 - entries_sectors;
+-    header.id            = *id;
+-    header.entries_count = GPT_ENTRIES;
+-    header.entry_size    = GPT_ENTRY_SIZE;
+-
+-    if (!(buffer = calloc( 1 + entries_sectors, disk->sector_size ))) return STATUS_NO_MEMORY;
+-    entries = (struct gpt_entry *)(buffer + disk->sector_size);
+-    for (i = 0; layout && i < layout->PartitionCount; i++)
+-    {
+-        const PARTITION_INFORMATION_EX *info = &layout->PartitionEntry[i];
+-        struct gpt_entry *entry = &entries[count];
+-        UINT64 first = info->StartingOffset.QuadPart / disk->sector_size, size = info->PartitionLength.QuadPart / disk->sector_size;
+-
+-        if (IsEqualGUID( &info->Gpt.PartitionType, &no_guid )) continue;
+-        if (count == GPT_ENTRIES || info->StartingOffset.QuadPart % disk->sector_size ||
+-            info->PartitionLength.QuadPart % disk->sector_size || !size || first < header.first_usable ||
+-            first > header.last_usable || size > header.last_usable + 1 - first)
+-        {
+-            WARN( "entry %lu is not possible: %s, length %s\n", i, wine_dbgstr_longlong( info->StartingOffset.QuadPart ),
+-                  wine_dbgstr_longlong( info->PartitionLength.QuadPart ));
+-            free( buffer );
+-            return STATUS_INVALID_PARAMETER;
+-        }
+-        count++;
+-        entry->type       = info->Gpt.PartitionType;
+-        entry->id         = info->Gpt.PartitionId;
+-        entry->first      = first;
+-        entry->last       = first + size - 1;
+-        entry->attributes = info->Gpt.Attributes;
+-        memcpy( entry->name, info->Gpt.Name, sizeof(entry->name) );
+-    }
+-    header.entries_crc = RtlComputeCrc32( 0, (BYTE *)entries, entries_size );
+-
+-    /* the second one first, so that one of them is always good */
+-    header.lba         = last;
+-    header.other_lba   = 1;
+-    header.entries_lba = last - entries_sectors;
+-    header.crc         = 0;
+-    header.crc         = RtlComputeCrc32( 0, (BYTE *)&header, sizeof(header) );
+-    if ((status = disk_io( disk, header.entries_lba * disk->sector_size, entries, entries_sectors * disk->sector_size, TRUE )))
+-        goto done;
+-    memcpy( buffer, &header, sizeof(header) );
+-    if ((status = disk_io( disk, last * disk->sector_size, buffer, disk->sector_size, TRUE ))) goto done;
+-
+-    header.lba         = 1;
+-    header.other_lba   = last;
+-    header.entries_lba = 2;
+-    header.crc         = 0;
+-    header.crc         = RtlComputeCrc32( 0, (BYTE *)&header, sizeof(header) );
+-    memcpy( buffer, &header, sizeof(header) );
+-    if ((status = disk_io( disk, disk->sector_size, buffer, (1 + entries_sectors) * disk->sector_size, TRUE ))) goto done;
+-
+-    /* for those that only know the old kind the disk is full */
+-    mbr = (struct mbr *)buffer;
+-    if ((status = disk_io( disk, 0, mbr, disk->sector_size, FALSE ))) goto done;
+-    mbr->signature = 0;
+-    memset( mbr->entries, 0, sizeof(mbr->entries) );
+-    mbr->entries[0].type  = TYPE_GPT;
+-    mbr->entries[0].start = 1;
+-    mbr->entries[0].size  = min( last, 0xffffffff );
+-    set_chs( mbr->entries[0].chs_start, 1 );
+-    set_chs( mbr->entries[0].chs_end, last );
+-    mbr->magic = MBR_MAGIC;
+-    status = disk_io( disk, 0, mbr, disk->sector_size, TRUE );
+-
+-done:
+-    free( buffer );
+-    return status;
+-}
+-
+-/* remove what would make it a disk of the new kind again */
+-static NTSTATUS clear_gpt( struct disk *disk )
+-{
+-    UINT64 positions[2] = { disk->sector_size, disk->size - disk->sector_size };
+-    NTSTATUS status = STATUS_SUCCESS;
+-    BYTE *sector;
+-    ULONG i;
+-
+-    if (!(sector = malloc( disk->sector_size ))) return STATUS_NO_MEMORY;
+-    for (i = 0; i < 2 && !status; i++)
++    disk->has_table = FALSE;
++    if (!disk->sector_size) return NULL;
++    if (!(status = IoReadPartitionTableEx( disk->device, &layout )))
+     {
+-        if ((status = disk_io( disk, positions[i], sector, disk->sector_size, FALSE ))) break;
+-        if (memcmp( sector, "EFI PART", 8 )) continue;
+-        memset( sector, 0, disk->sector_size );
+-        status = disk_io( disk, positions[i], sector, disk->sector_size, TRUE );
++        /* a single partition that starts right at the beginning is a file system without a table */
++        disk->has_table = layout->PartitionStyle == PARTITION_STYLE_GPT || layout->PartitionCount != 1;
+     }
+-    free( sector );
+-    return status;
+-}
+-
+-/***********************************************************************
+- * both
+- */
+-
+-/* returns something for every disk that has a medium */
+-DRIVE_LAYOUT_INFORMATION_EX *read_layout( struct disk *disk )
+-{
+-    DRIVE_LAYOUT_INFORMATION_EX *layout = NULL;
+-    struct mbr *mbr;
+-    unsigned int i;
+-    BYTE type;
+-
+-    disk->has_table = FALSE;
+-    if (!disk->sector_size || !(mbr = malloc( disk->sector_size ))) return NULL;
+-    if (!disk_io( disk, 0, mbr, disk->sector_size, FALSE ))
++    /* an empty stick can also be formatted without any partitions */
++    else if (status == STATUS_UNSUCCESSFUL && disk->removable)
+     {
+-        type = get_boot_sector_type( disk, mbr );
+-        if (is_valid_mbr( disk, mbr ) && (!type || !is_empty_mbr( mbr )))
+-        {
+-            for (i = 0; i < 4; i++) if (mbr->entries[i].type == TYPE_GPT) break;
+-            if (i < 4) layout = read_gpt( disk );
+-            else layout = read_mbr( disk, mbr );
+-            disk->has_table = !!layout;
+-        }
+-        /* an empty stick can also be formatted without any partitions */
+-        else if ((type || disk->removable) && (layout = alloc_layout( PARTITION_STYLE_MBR, 1 )))
+-        {
+-            layout->PartitionEntry[0].PartitionLength.QuadPart = disk->size;
+-            layout->PartitionEntry[0].PartitionNumber          = 1;
+-            layout->PartitionEntry[0].Mbr.PartitionType        = type ? type : PARTITION_HUGE;
+-            layout->PartitionEntry[0].Mbr.RecognizedPartition  = TRUE;
+-        }
++        if (!(layout = alloc_layout( PARTITION_STYLE_MBR, 1 ))) return NULL;
++        layout->PartitionEntry[0].PartitionStyle           = PARTITION_STYLE_MBR;
++        layout->PartitionEntry[0].PartitionLength.QuadPart = disk->size;
++        layout->PartitionEntry[0].PartitionNumber          = 1;
++        layout->PartitionEntry[0].Mbr.PartitionType        = PARTITION_HUGE;
++        layout->PartitionEntry[0].Mbr.RecognizedPartition  = TRUE;
+     }
+-    free( mbr );
+-    if (!layout) layout = alloc_layout( PARTITION_STYLE_RAW, 0 );
++    else layout = alloc_layout( PARTITION_STYLE_RAW, 0 );
+     if (layout) TRACE( "disk %lu: style %lu, %lu entries\n", disk->number, layout->PartitionStyle, layout->PartitionCount );
+     return layout;
+ }
+ 
+-NTSTATUS write_layout( struct disk *disk, const DRIVE_LAYOUT_INFORMATION_EX *layout )
++NTSTATUS write_layout( struct disk *disk, DRIVE_LAYOUT_INFORMATION_EX *layout )
+ {
++    CREATE_DISK params = { layout->PartitionStyle };
++    NTSTATUS status;
++
++    if (layout->PartitionStyle != PARTITION_STYLE_MBR && layout->PartitionStyle != PARTITION_STYLE_GPT)
++        return STATUS_INVALID_PARAMETER;
+     /* IOCTL_DISK_CREATE_DISK is for that */
+     if (disk->has_table && disk->layout->PartitionStyle != layout->PartitionStyle) return STATUS_INVALID_PARAMETER;
+-    switch (layout->PartitionStyle)
+-    {
+-    case PARTITION_STYLE_MBR:
+-        return write_mbr( disk, layout );
+-    case PARTITION_STYLE_GPT:
+-        return write_gpt( disk, &layout->Gpt.DiskId, layout );
+-    default:
+-        return STATUS_INVALID_PARAMETER;
+-    }
++    status = IoWritePartitionTableEx( disk->device, layout );
++    if (status != STATUS_UNSUCCESSFUL || disk->has_table) return status;
++
++    /* there is no table yet */
++    if (layout->PartitionStyle == PARTITION_STYLE_GPT) params.Gpt.DiskId = layout->Gpt.DiskId;
++    else params.Mbr.Signature = layout->Mbr.Signature;
++    if ((status = IoCreateDisk( disk->device, &params ))) return status;
++    if ((status = IoWritePartitionTableEx( disk->device, layout ))) IoCreateDisk( disk->device, NULL );
++    return status;
+ }
+ 
+-NTSTATUS create_layout( struct disk *disk, const CREATE_DISK *params )
++NTSTATUS create_layout( struct disk *disk, CREATE_DISK *params )
+ {
+-    DRIVE_LAYOUT_INFORMATION_EX layout = {0};
+-    NTSTATUS status;
+-
+-    switch (params->PartitionStyle)
+-    {
+-    case PARTITION_STYLE_MBR:
+-        if ((status = clear_gpt( disk ))) return status;
+-        layout.PartitionStyle = PARTITION_STYLE_MBR;
+-        layout.Mbr.Signature  = params->Mbr.Signature;
+-        return write_mbr( disk, &layout );
+-    case PARTITION_STYLE_GPT:
+-        return write_gpt( disk, &params->Gpt.DiskId, NULL );
+-    case PARTITION_STYLE_RAW:
+-        return delete_layout( disk );
+-    default:
+-        return STATUS_INVALID_PARAMETER;
+-    }
++    return IoCreateDisk( disk->device, params );
+ }
+ 
+ NTSTATUS delete_layout( struct disk *disk )
+ {
+-    struct mbr *mbr;
+-    NTSTATUS status;
+-
+-    if ((status = clear_gpt( disk ))) return status;
+-    if (!(mbr = malloc( disk->sector_size ))) return STATUS_NO_MEMORY;
+-    if (!(status = disk_io( disk, 0, mbr, disk->sector_size, FALSE )))
+-    {
+-        mbr->signature = 0;
+-        memset( mbr->entries, 0, sizeof(mbr->entries) );
+-        mbr->magic = 0;
+-        status = disk_io( disk, 0, mbr, disk->sector_size, TRUE );
+-    }
+-    free( mbr );
+-    return status;
++    return IoCreateDisk( disk->device, NULL );
+ }
+diff --git a/dlls/disk.sys/volume.c b/dlls/disk.sys/volume.c
+index 80f1c46a..43bc3d99 100644
+--- a/dlls/disk.sys/volume.c
++++ b/dlls/disk.sys/volume.c
+@@ -162,7 +162,7 @@ void update_volumes( struct disk *disk )
+ void refresh_disk( struct disk *disk )
+ {
+     lock_disk( disk );
+-    free( disk->layout );
++    if (disk->layout) ExFreePool( disk->layout );
+     disk->layout = read_layout( disk );
+     update_volumes( disk );
+     unlock_disk( disk );
+diff --git a/dlls/hal/hal.spec b/dlls/hal/hal.spec
+index eb04ecf0..e78b225d 100644
+--- a/dlls/hal/hal.spec
++++ b/dlls/hal/hal.spec
+@@ -64,9 +64,9 @@
+ @ stub IoFreeAdapterChannel
+ @ stub IoFreeMapRegisters
+ @ stub IoMapTransfer
+-@ stub IoReadPartitionTable
+-@ stub IoSetPartitionInformation
+-@ stub IoWritePartitionTable
++@ stdcall -fastcall IoReadPartitionTable(ptr long long ptr) ntoskrnl.exe.IoReadPartitionTable
++@ stdcall -fastcall IoSetPartitionInformation(ptr long long long) ntoskrnl.exe.IoSetPartitionInformation
++@ stdcall -fastcall IoWritePartitionTable(ptr long long long ptr) ntoskrnl.exe.IoWritePartitionTable
+ @ stub KdComPortInUse
+ @ stdcall -arch=i386 KeAcquireSpinLock(ptr ptr)
+ @ stub KeFlushWriteBuffer
+diff --git a/dlls/ntoskrnl.exe/Makefile.in b/dlls/ntoskrnl.exe/Makefile.in
+index 5da26e05..5b5cbb59 100644
+--- a/dlls/ntoskrnl.exe/Makefile.in
++++ b/dlls/ntoskrnl.exe/Makefile.in
+@@ -7,6 +7,7 @@ DELAYIMPORTS = rpcrt4 setupapi
+ SOURCES = \
+ 	cache.c \
+ 	debug.c \
++	disk.c \
+ 	file.c \
+ 	fsreq.c \
+ 	fsrtl.c \
+diff --git a/dlls/ntoskrnl.exe/disk.c b/dlls/ntoskrnl.exe/disk.c
+new file mode 100644
+index 00000000..0515800f
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/disk.c
+@@ -0,0 +1,1004 @@
++/*
++ * Partition tables
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* There are two kinds: the old one is a list of four in the first sector, with a chain of more of them if one of
++ * the partitions is an extended one.  The new one (GPT) has got a header and a list, both of them twice, and names
++ * and GUIDs for everything.  In memory we have what programs get and give. */
++
++#include "ntoskrnl_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
++
++#define GPT_ENTRIES    128
++#define GPT_ENTRY_SIZE 128
++#define MAX_LOGICAL    128
++
++#include "pshpack1.h"
++
++struct mbr_entry
++{
++    BYTE  active;
++    BYTE  chs_start[3];
++    BYTE  type;
++    BYTE  chs_end[3];
++    ULONG start;
++    ULONG size;
++};
++
++struct mbr
++{
++    BYTE             code[440];
++    ULONG            signature;
++    USHORT           reserved;
++    struct mbr_entry entries[4];
++    USHORT           magic;
++};
++
++struct gpt_header
++{
++    char   magic[8];
++    ULONG  revision;
++    ULONG  size;
++    ULONG  crc;
++    ULONG  reserved;
++    UINT64 lba;
++    UINT64 other_lba;
++    UINT64 first_usable;
++    UINT64 last_usable;
++    GUID   id;
++    UINT64 entries_lba;
++    ULONG  entries_count;
++    ULONG  entry_size;
++    ULONG  entries_crc;
++};
++
++struct gpt_entry
++{
++    GUID   type;
++    GUID   id;
++    UINT64 first;
++    UINT64 last;
++    UINT64 attributes;
++    WCHAR  name[36];
++};
++
++#include "poppack.h"
++
++C_ASSERT( sizeof(struct mbr) == 512 );
++C_ASSERT( sizeof(struct gpt_header) == 92 );
++C_ASSERT( sizeof(struct gpt_entry) == GPT_ENTRY_SIZE );
++
++#define MBR_MAGIC    0xaa55
++#define TYPE_GPT     0xee
++#define GPT_REVISION 0x10000
++#define DISK_TAG     0x6b736944  /* Disk */
++
++static const GUID no_guid;
++
++struct disk
++{
++    DEVICE_OBJECT *device;
++    ULONG          sector_size;
++    UINT64         size;
++};
++
++static NTSTATUS get_disk( DEVICE_OBJECT *device, struct disk *disk )
++{
++    GET_LENGTH_INFORMATION length;
++    DISK_GEOMETRY geometry;
++    NTSTATUS status;
++
++    if ((status = FsRtlIssueDeviceIoControl( device, IOCTL_DISK_GET_DRIVE_GEOMETRY, SL_OVERRIDE_VERIFY_VOLUME, NULL, 0,
++                                             &geometry, sizeof(geometry), NULL ))) return status;
++    if ((status = FsRtlIssueDeviceIoControl( device, IOCTL_DISK_GET_LENGTH_INFO, SL_OVERRIDE_VERIFY_VOLUME, NULL, 0,
++                                             &length, sizeof(length), NULL ))) return status;
++    disk->device      = device;
++    disk->sector_size = geometry.BytesPerSector;
++    disk->size        = length.Length.QuadPart;
++    if (disk->sector_size < 512 || disk->sector_size > 0x10000 || (disk->sector_size & (disk->sector_size - 1)) ||
++        disk->size < disk->sector_size)
++    {
++        WARN( "impossible: %lu bytes per sector, size %s\n", disk->sector_size, wine_dbgstr_longlong( disk->size ));
++        return STATUS_DEVICE_NOT_READY;
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS disk_io( const struct disk *disk, UINT64 pos, void *data, ULONG length, BOOL write )
++{
++    LARGE_INTEGER offset = { .QuadPart = pos };
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    KEVENT event;
++    IRP *irp;
++
++    if (pos > disk->size || length > disk->size - pos) return STATUS_NONEXISTENT_SECTOR;
++    KeInitializeEvent( &event, NotificationEvent, FALSE );
++    if (!(irp = IoBuildSynchronousFsdRequest( write ? IRP_MJ_WRITE : IRP_MJ_READ, disk->device, data, length, &offset, &event, &io )))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    /* the driver may ask because the medium is another one */
++    IoGetNextIrpStackLocation( irp )->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
++    if ((status = IoCallDriver( disk->device, irp )) == STATUS_PENDING)
++    {
++        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
++        status = io.Status;
++    }
++    if (status) WARN( "%s at %s: status %#lx\n", write ? "write" : "read", wine_dbgstr_longlong( pos ), status );
++    return NT_SUCCESS(status) ? STATUS_SUCCESS : status;
++}
++
++static BOOL is_extended( BYTE type )
++{
++    return type == PARTITION_EXTENDED || type == PARTITION_XINT13_EXTENDED;
++}
++
++/* those that get a drive letter */
++static BOOL is_recognized_type( BYTE type )
++{
++    switch (type)
++    {
++    case PARTITION_FAT_12:
++    case PARTITION_FAT_16:
++    case PARTITION_HUGE:
++    case PARTITION_IFS:
++    case PARTITION_FAT32:
++    case PARTITION_FAT32_XINT13:
++    case PARTITION_XINT13:
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static DRIVE_LAYOUT_INFORMATION_EX *alloc_layout( PARTITION_STYLE style, ULONG count )
++{
++    SIZE_T size = max( sizeof(DRIVE_LAYOUT_INFORMATION_EX), offsetof( DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry[count] ));
++    DRIVE_LAYOUT_INFORMATION_EX *layout;
++    ULONG i;
++
++    /* drivers free it */
++    if (!(layout = ExAllocatePoolWithTag( NonPagedPool, size, DISK_TAG ))) return NULL;
++    memset( layout, 0, size );
++    layout->PartitionStyle = style;
++    layout->PartitionCount = count;
++    for (i = 0; i < count; i++) layout->PartitionEntry[i].PartitionStyle = style;
++    return layout;
++}
++
++/***********************************************************************
++ * the old kind
++ */
++
++static BOOL is_valid_entry( const struct disk *disk, const struct mbr_entry *entry )
++{
++    if (entry->active & 0x7f) return FALSE;
++    return !entry->type || !entry->size || (UINT64)entry->start * disk->sector_size < disk->size;
++}
++
++static BOOL is_valid_mbr( const struct disk *disk, const struct mbr *mbr )
++{
++    unsigned int i;
++
++    if (mbr->magic != MBR_MAGIC) return FALSE;
++    for (i = 0; i < 4; i++) if (!is_valid_entry( disk, &mbr->entries[i] )) return FALSE;
++    return TRUE;
++}
++
++static BOOL is_empty_mbr( const struct mbr *mbr )
++{
++    unsigned int i;
++
++    for (i = 0; i < 4; i++) if (mbr->entries[i].type) return FALSE;
++    return TRUE;
++}
++
++/* a file system that starts right at the beginning, or 0 */
++static BYTE get_boot_sector_type( const struct disk *disk, const struct mbr *mbr )
++{
++    const BYTE *sector = (const BYTE *)mbr;
++    ULONG bytes = sector[11] | (sector[12] << 8);
++
++    if (mbr->magic != MBR_MAGIC) return 0;
++    if (sector[0] != 0xeb && sector[0] != 0xe9) return 0;
++    if (!memcmp( sector + 3, "EXFAT   ", 8 )) return PARTITION_IFS;
++    if (bytes != disk->sector_size || !sector[13] || (sector[13] & (sector[13] - 1))) return 0;
++    if (!memcmp( sector + 3, "NTFS    ", 8 )) return PARTITION_IFS;
++    if (!(sector[14] | sector[15]) || !sector[16] || sector[21] < 0xf0) return 0;
++    if (!(sector[22] | sector[23])) return PARTITION_FAT32_XINT13;
++    return PARTITION_HUGE;
++}
++
++static void parse_mbr_entry( const struct disk *disk, const struct mbr_entry *entry, ULONG signature, UINT64 base,
++                             ULONG *number, PARTITION_INFORMATION_EX *info )
++{
++    if (!entry->type || !entry->size) return;
++    info->StartingOffset.QuadPart  = (base + entry->start) * disk->sector_size;
++    info->PartitionLength.QuadPart = (UINT64)entry->size * disk->sector_size;
++    if (!is_extended( entry->type )) info->PartitionNumber = ++*number;
++    info->Mbr.PartitionId.Data1 = signature;
++    memcpy( info->Mbr.PartitionId.Data4, &info->StartingOffset, sizeof(info->Mbr.PartitionId.Data4) );
++    info->Mbr.PartitionType       = entry->type;
++    info->Mbr.BootIndicator       = !!(entry->active & 0x80);
++    info->Mbr.RecognizedPartition = is_recognized_type( entry->type );
++    info->Mbr.HiddenSectors       = entry->start;
++}
++
++static DRIVE_LAYOUT_INFORMATION_EX *read_mbr( const struct disk *disk, const struct mbr *mbr )
++{
++    DRIVE_LAYOUT_INFORMATION_EX *layout;
++    UINT64 extended = 0, pos = 0;
++    ULONG i, number = 0, group;
++    struct mbr *sector;
++
++    if (!(layout = alloc_layout( PARTITION_STYLE_MBR, 4 + 4 * MAX_LOGICAL ))) return NULL;
++    layout->Mbr.Signature = mbr->signature;
++    layout->PartitionCount = 4;
++    for (i = 0; i < 4; i++)
++    {
++        parse_mbr_entry( disk, &mbr->entries[i], mbr->signature, 0, &number, &layout->PartitionEntry[i] );
++        if (is_extended( mbr->entries[i].type ) && !extended) extended = pos = mbr->entries[i].start;
++    }
++    if (!extended || !(sector = malloc( disk->sector_size ))) return layout;
++
++    for (group = 1; group <= MAX_LOGICAL; group++)
++    {
++        PARTITION_INFORMATION_EX *entries = &layout->PartitionEntry[group * 4];
++
++        if (disk_io( disk, pos * disk->sector_size, sector, disk->sector_size, FALSE )) break;
++        if (sector->magic != MBR_MAGIC) break;
++        layout->PartitionCount += 4;
++        parse_mbr_entry( disk, &sector->entries[0], mbr->signature, pos, &number, &entries[0] );
++        parse_mbr_entry( disk, &sector->entries[1], mbr->signature, extended, &number, &entries[1] );
++        if (!is_extended( sector->entries[1].type ) || !sector->entries[1].start) break;
++        pos = extended + sector->entries[1].start;
++    }
++    free( sector );
++    return layout;
++}
++
++static void set_chs( BYTE *chs, UINT64 lba )
++{
++    UINT64 cylinder = lba / (255 * 63);
++
++    if (cylinder > 1023)
++    {
++        chs[0] = 254;
++        chs[1] = chs[2] = 0xff;
++        return;
++    }
++    chs[0] = lba / 63 % 255;
++    chs[1] = (lba % 63 + 1) | ((cylinder >> 2) & 0xc0);
++    chs[2] = cylinder;
++}
++
++static BOOL set_mbr_entry( const struct disk *disk, struct mbr_entry *entry, const PARTITION_INFORMATION_EX *info, UINT64 base )
++{
++    UINT64 start = info->StartingOffset.QuadPart / disk->sector_size;
++    UINT64 size = info->PartitionLength.QuadPart / disk->sector_size;
++
++    memset( entry, 0, sizeof(*entry) );
++    if (info->Mbr.PartitionType == PARTITION_ENTRY_UNUSED) return TRUE;
++    if (info->StartingOffset.QuadPart % disk->sector_size || info->PartitionLength.QuadPart % disk->sector_size) return FALSE;
++    if (start < base || start - base > 0xffffffff || size > 0xffffffff) return FALSE;
++    if (info->StartingOffset.QuadPart > disk->size || info->PartitionLength.QuadPart > disk->size - info->StartingOffset.QuadPart)
++        return FALSE;
++    entry->active = info->Mbr.BootIndicator ? 0x80 : 0;
++    entry->type   = info->Mbr.PartitionType;
++    entry->start  = start - base;
++    entry->size   = size;
++    set_chs( entry->chs_start, start );
++    set_chs( entry->chs_end, start + max( size, 1 ) - 1 );
++    return TRUE;
++}
++
++static BOOL has_extended_partition( const struct mbr *mbr, UINT64 start )
++{
++    ULONG i;
++
++    if (mbr->magic != MBR_MAGIC) return FALSE;
++    for (i = 0; i < 4; i++) if (is_extended( mbr->entries[i].type ) && mbr->entries[i].start == start) return TRUE;
++    return FALSE;
++}
++
++/* without create there must be a table already */
++static NTSTATUS write_mbr( const struct disk *disk, const DRIVE_LAYOUT_INFORMATION_EX *layout, BOOL create )
++{
++    static const PARTITION_INFORMATION_EX unused;
++    ULONG group, groups = max( (layout->PartitionCount + 3) / 4, 1 ), i;
++    UINT64 extended = 0, pos = 0, next;
++    struct mbr *sectors, old = {0};
++    UINT64 *positions;
++    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
++
++    if (groups > MAX_LOGICAL + 1) return STATUS_INVALID_PARAMETER;
++    positions = calloc( groups, sizeof(*positions) );
++    sectors = calloc( groups, disk->sector_size );
++    if (!positions || !sectors) goto done;
++
++    /* first look whether all of it makes sense */
++    for (group = 0; group < groups; group++)
++    {
++        struct mbr *sector = (struct mbr *)((char *)sectors + group * disk->sector_size);
++
++        positions[group] = pos;
++        if ((status = disk_io( disk, pos * disk->sector_size, sector, disk->sector_size, FALSE ))) goto done;
++        if (group) memset( sector, 0, disk->sector_size );
++        else
++        {
++            old = *sector;
++            if (get_boot_sector_type( disk, sector )) memset( sector->code, 0, sizeof(sector->code) );
++            sector->signature = layout->Mbr.Signature;
++        }
++        sector->magic = MBR_MAGIC;
++        next = 0;
++        for (i = 0; i < 4; i++)
++        {
++            const PARTITION_INFORMATION_EX *info = group * 4 + i < layout->PartitionCount
++                                                   ? &layout->PartitionEntry[group * 4 + i] : &unused;
++            BOOL link = is_extended( info->Mbr.PartitionType );
++
++            if (!set_mbr_entry( disk, &sector->entries[i], info, !group ? 0 : link ? extended : pos ))
++            {
++                status = STATUS_INVALID_PARAMETER;
++                goto done;
++            }
++            if (link && !next) next = info->StartingOffset.QuadPart / disk->sector_size;
++        }
++        if (!group) extended = next;
++        if (!(pos = next)) break;
++    }
++    if (!create && old.magic != MBR_MAGIC)
++    {
++        status = STATUS_UNSUCCESSFUL;
++        goto done;
++    }
++    groups = min( groups, group + 1 );
++    for (group = 0; group < groups && !status; group++)
++        status = disk_io( disk, positions[group] * disk->sector_size, (char *)sectors + group * disk->sector_size,
++                          disk->sector_size, TRUE );
++    /* there may be something at the start of a new extended partition */
++    if (!status && pos && groups == 1 && !has_extended_partition( &old, pos ))
++    {
++        memset( sectors, 0, disk->sector_size );
++        sectors->magic = MBR_MAGIC;
++        status = disk_io( disk, pos * disk->sector_size, sectors, disk->sector_size, TRUE );
++    }
++
++done:
++    free( sectors );
++    free( positions );
++    return status;
++}
++
++/***********************************************************************
++ * the new kind
++ */
++
++static BOOL read_gpt_header( const struct disk *disk, UINT64 lba, struct gpt_header *header, BYTE **entries )
++{
++    ULONG size, crc;
++    BYTE *sector;
++    BOOL ret = FALSE;
++
++    if (!(sector = malloc( disk->sector_size ))) return FALSE;
++    if (!disk_io( disk, lba * disk->sector_size, sector, disk->sector_size, FALSE ) && !memcmp( sector, "EFI PART", 8 ))
++    {
++        *header = *(struct gpt_header *)sector;
++        crc = header->crc;
++        ((struct gpt_header *)sector)->crc = 0;
++        ret = header->size >= sizeof(*header) && header->size <= disk->sector_size && header->lba == lba &&
++              RtlComputeCrc32( 0, sector, header->size ) == crc;
++    }
++    free( sector );
++    if (!ret) return FALSE;
++
++    if (header->entry_size < sizeof(struct gpt_entry) || header->entry_size > 4096 || !header->entries_count ||
++        header->entries_count > 1024) return FALSE;
++    size = header->entries_count * header->entry_size;
++    size = (size + disk->sector_size - 1) / disk->sector_size * disk->sector_size;
++    if (!(*entries = malloc( size ))) return FALSE;
++    if (!disk_io( disk, header->entries_lba * disk->sector_size, *entries, size, FALSE ) &&
++        RtlComputeCrc32( 0, *entries, header->entries_count * header->entry_size ) == header->entries_crc) return TRUE;
++    free( *entries );
++    return FALSE;
++}
++
++static DRIVE_LAYOUT_INFORMATION_EX *read_gpt( const struct disk *disk )
++{
++    UINT64 last = disk->size / disk->sector_size - 1;
++    DRIVE_LAYOUT_INFORMATION_EX *layout;
++    struct gpt_header header;
++    ULONG i, count = 0;
++    BYTE *entries;
++
++    if (!read_gpt_header( disk, 1, &header, &entries ))
++    {
++        WARN( "the partition table of device %p is damaged\n", disk->device );
++        if (!read_gpt_header( disk, last, &header, &entries )) return NULL;
++    }
++    if ((layout = alloc_layout( PARTITION_STYLE_GPT, header.entries_count )))
++    {
++        layout->Gpt.DiskId                       = header.id;
++        layout->Gpt.StartingUsableOffset.QuadPart = header.first_usable * disk->sector_size;
++        layout->Gpt.UsableLength.QuadPart        = (header.last_usable + 1 - header.first_usable) * disk->sector_size;
++        layout->Gpt.MaxPartitionCount            = header.entries_count;
++        for (i = 0; i < header.entries_count; i++)
++        {
++            const struct gpt_entry *entry = (struct gpt_entry *)(entries + i * header.entry_size);
++            PARTITION_INFORMATION_EX *info = &layout->PartitionEntry[count];
++
++            if (IsEqualGUID( &entry->type, &no_guid ) || entry->last < entry->first || entry->last > last) continue;
++            info->StartingOffset.QuadPart  = entry->first * disk->sector_size;
++            info->PartitionLength.QuadPart = (entry->last + 1 - entry->first) * disk->sector_size;
++            info->PartitionNumber   = ++count;
++            info->Gpt.PartitionType = entry->type;
++            info->Gpt.PartitionId   = entry->id;
++            info->Gpt.Attributes    = entry->attributes;
++            memcpy( info->Gpt.Name, entry->name, sizeof(entry->name) );
++        }
++        layout->PartitionCount = count;
++    }
++    free( entries );
++    return layout;
++}
++
++static BOOL is_gpt( const struct mbr *mbr )
++{
++    unsigned int i;
++
++    for (i = 0; i < 4; i++) if (mbr->entries[i].type == TYPE_GPT) return TRUE;
++    return FALSE;
++}
++
++/* without create there must be a table already */
++static NTSTATUS write_gpt( const struct disk *disk, const GUID *id, const DRIVE_LAYOUT_INFORMATION_EX *layout, BOOL create )
++{
++    ULONG entries_size = GPT_ENTRIES * GPT_ENTRY_SIZE, entries_sectors, i, count = 0;
++    UINT64 last = disk->size / disk->sector_size - 1;
++    struct gpt_header header = { "EFI PART", GPT_REVISION, sizeof(header) };
++    struct gpt_entry *entries;
++    struct mbr *mbr, old;
++    BYTE *buffer;
++    NTSTATUS status;
++
++    entries_sectors = max( (entries_size + disk->sector_size - 1) / disk->sector_size, 1 );
++    if (last < 2 * entries_sectors + 4) return STATUS_INVALID_PARAMETER;
++    header.first_usable  = 2 + entries_sectors;
++    header.last_usable   = last - 1 - entries_sectors;
++    header.id            = *id;
++    header.entries_count = GPT_ENTRIES;
++    header.entry_size    = GPT_ENTRY_SIZE;
++
++    if (!(buffer = calloc( 1 + entries_sectors, disk->sector_size ))) return STATUS_INSUFFICIENT_RESOURCES;
++    entries = (struct gpt_entry *)(buffer + disk->sector_size);
++    for (i = 0; layout && i < layout->PartitionCount; i++)
++    {
++        const PARTITION_INFORMATION_EX *info = &layout->PartitionEntry[i];
++        struct gpt_entry *entry = &entries[count];
++        UINT64 first = info->StartingOffset.QuadPart / disk->sector_size, size = info->PartitionLength.QuadPart / disk->sector_size;
++
++        if (IsEqualGUID( &info->Gpt.PartitionType, &no_guid )) continue;
++        if (count == GPT_ENTRIES || info->StartingOffset.QuadPart % disk->sector_size ||
++            info->PartitionLength.QuadPart % disk->sector_size || !size || first < header.first_usable ||
++            first > header.last_usable || size > header.last_usable + 1 - first)
++        {
++            WARN( "entry %lu is not possible: %s, length %s\n", i, wine_dbgstr_longlong( info->StartingOffset.QuadPart ),
++                  wine_dbgstr_longlong( info->PartitionLength.QuadPart ));
++            free( buffer );
++            return STATUS_INVALID_PARAMETER;
++        }
++        count++;
++        entry->type       = info->Gpt.PartitionType;
++        entry->id         = info->Gpt.PartitionId;
++        entry->first      = first;
++        entry->last       = first + size - 1;
++        entry->attributes = info->Gpt.Attributes;
++        memcpy( entry->name, info->Gpt.Name, sizeof(entry->name) );
++    }
++    if (!create)
++    {
++        if ((status = disk_io( disk, 0, buffer, disk->sector_size, FALSE ))) goto done;
++        old = *(struct mbr *)buffer;
++        memset( buffer, 0, disk->sector_size );
++        if (old.magic != MBR_MAGIC || !is_gpt( &old ))
++        {
++            status = STATUS_UNSUCCESSFUL;
++            goto done;
++        }
++    }
++    header.entries_crc = RtlComputeCrc32( 0, (BYTE *)entries, entries_size );
++
++    /* the second one first, so that one of them is always good */
++    header.lba         = last;
++    header.other_lba   = 1;
++    header.entries_lba = last - entries_sectors;
++    header.crc         = 0;
++    header.crc         = RtlComputeCrc32( 0, (BYTE *)&header, sizeof(header) );
++    if ((status = disk_io( disk, header.entries_lba * disk->sector_size, entries, entries_sectors * disk->sector_size, TRUE )))
++        goto done;
++    memcpy( buffer, &header, sizeof(header) );
++    if ((status = disk_io( disk, last * disk->sector_size, buffer, disk->sector_size, TRUE ))) goto done;
++
++    header.lba         = 1;
++    header.other_lba   = last;
++    header.entries_lba = 2;
++    header.crc         = 0;
++    header.crc         = RtlComputeCrc32( 0, (BYTE *)&header, sizeof(header) );
++    memcpy( buffer, &header, sizeof(header) );
++    if ((status = disk_io( disk, disk->sector_size, buffer, (1 + entries_sectors) * disk->sector_size, TRUE ))) goto done;
++
++    /* for those that only know the old kind the disk is full */
++    mbr = (struct mbr *)buffer;
++    if ((status = disk_io( disk, 0, mbr, disk->sector_size, FALSE ))) goto done;
++    mbr->signature = 0;
++    memset( mbr->entries, 0, sizeof(mbr->entries) );
++    mbr->entries[0].type  = TYPE_GPT;
++    mbr->entries[0].start = 1;
++    mbr->entries[0].size  = min( last, 0xffffffff );
++    set_chs( mbr->entries[0].chs_start, 1 );
++    set_chs( mbr->entries[0].chs_end, last );
++    mbr->magic = MBR_MAGIC;
++    status = disk_io( disk, 0, mbr, disk->sector_size, TRUE );
++
++done:
++    free( buffer );
++    return status;
++}
++
++/* remove what would make it a disk of the new kind again */
++static NTSTATUS clear_gpt( const struct disk *disk )
++{
++    UINT64 positions[2] = { disk->sector_size, disk->size - disk->sector_size };
++    NTSTATUS status = STATUS_SUCCESS;
++    BYTE *sector;
++    ULONG i;
++
++    if (!(sector = malloc( disk->sector_size ))) return STATUS_INSUFFICIENT_RESOURCES;
++    for (i = 0; i < 2 && !status; i++)
++    {
++        if ((status = disk_io( disk, positions[i], sector, disk->sector_size, FALSE ))) break;
++        if (memcmp( sector, "EFI PART", 8 )) continue;
++        memset( sector, 0, disk->sector_size );
++        status = disk_io( disk, positions[i], sector, disk->sector_size, TRUE );
++    }
++    free( sector );
++    return status;
++}
++
++static NTSTATUS write_gpt_copy( const struct disk *disk, const struct gpt_header *good, const BYTE *entries, BOOL first )
++{
++    ULONG size = good->entries_count * good->entry_size, sectors = (size + disk->sector_size - 1) / disk->sector_size;
++    UINT64 last = disk->size / disk->sector_size - 1;
++    struct gpt_header *header;
++    NTSTATUS status;
++    BYTE *buffer;
++
++    if (!(buffer = calloc( 1 + sectors, disk->sector_size ))) return STATUS_INSUFFICIENT_RESOURCES;
++    header  = (struct gpt_header *)buffer;
++    *header = *good;
++    header->size        = sizeof(*header);
++    header->lba         = first ? 1 : last;
++    header->other_lba   = first ? last : 1;
++    header->entries_lba = first ? 2 : last - sectors;
++    header->crc         = 0;
++    header->crc         = RtlComputeCrc32( 0, buffer, sizeof(*header) );
++    memcpy( buffer + disk->sector_size, entries, size );
++    if (!first && header->last_usable >= header->entries_lba) status = STATUS_DISK_CORRUPT_ERROR;
++    else if (first && header->first_usable < 2 + sectors) status = STATUS_DISK_CORRUPT_ERROR;
++    else if (!(status = disk_io( disk, header->entries_lba * disk->sector_size, buffer + disk->sector_size,
++                                 sectors * disk->sector_size, TRUE )))
++        status = disk_io( disk, header->lba * disk->sector_size, buffer, disk->sector_size, TRUE );
++    free( buffer );
++    return status;
++}
++
++static NTSTATUS verify_gpt( const struct disk *disk, BOOL fix )
++{
++    struct gpt_header first, second;
++    BYTE *first_entries = NULL, *second_entries = NULL;
++    UINT64 last = disk->size / disk->sector_size - 1;
++    NTSTATUS status;
++    BOOL valid[2];
++
++    valid[0] = read_gpt_header( disk, 1, &first, &first_entries );
++    valid[1] = read_gpt_header( disk, last, &second, &second_entries );
++    if (!valid[0] && !valid[1]) return STATUS_DISK_CORRUPT_ERROR;
++    if (valid[0] && valid[1] && IsEqualGUID( &first.id, &second.id ) && first.first_usable == second.first_usable &&
++        first.last_usable == second.last_usable && first.entries_count == second.entries_count &&
++        first.entry_size == second.entry_size && first.entries_crc == second.entries_crc)
++        status = STATUS_SUCCESS;
++    else if (!fix) status = STATUS_DISK_CORRUPT_ERROR;
++    else if (valid[0]) status = write_gpt_copy( disk, &first, first_entries, FALSE );
++    else status = write_gpt_copy( disk, &second, second_entries, TRUE );
++    if (valid[0]) free( first_entries );
++    if (valid[1]) free( second_entries );
++    return status;
++}
++
++/***********************************************************************
++ * both
++ */
++
++static NTSTATUS read_first_sector( const struct disk *disk, struct mbr **mbr )
++{
++    NTSTATUS status;
++
++    if (!(*mbr = malloc( disk->sector_size ))) return STATUS_INSUFFICIENT_RESOURCES;
++    if (!(status = disk_io( disk, 0, *mbr, disk->sector_size, FALSE ))) return STATUS_SUCCESS;
++    free( *mbr );
++    return status;
++}
++
++/* a disk can also have a file system without any partitions */
++static BOOL has_table( const struct disk *disk, const struct mbr *mbr )
++{
++    return is_valid_mbr( disk, mbr ) && (!get_boot_sector_type( disk, mbr ) || !is_empty_mbr( mbr ));
++}
++
++/***********************************************************************
++ *           IoReadPartitionTableEx   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoReadPartitionTableEx( DEVICE_OBJECT *device, DRIVE_LAYOUT_INFORMATION_EX **ret )
++{
++    DRIVE_LAYOUT_INFORMATION_EX *layout = NULL;
++    struct disk disk;
++    struct mbr *mbr;
++    NTSTATUS status;
++    BYTE type;
++
++    TRACE( "%p %p\n", device, ret );
++
++    *ret = NULL;
++    if ((status = get_disk( device, &disk ))) return status;
++    if ((status = read_first_sector( &disk, &mbr ))) return status;
++    status = STATUS_UNSUCCESSFUL;
++    if (has_table( &disk, mbr ))
++    {
++        layout = is_gpt( mbr ) ? read_gpt( &disk ) : read_mbr( &disk, mbr );
++        status = STATUS_DISK_CORRUPT_ERROR;
++    }
++    else if ((type = get_boot_sector_type( &disk, mbr )) && (layout = alloc_layout( PARTITION_STYLE_MBR, 1 )))
++    {
++        layout->PartitionEntry[0].PartitionLength.QuadPart = disk.size;
++        layout->PartitionEntry[0].PartitionNumber          = 1;
++        layout->PartitionEntry[0].Mbr.PartitionType        = type;
++        layout->PartitionEntry[0].Mbr.RecognizedPartition  = TRUE;
++    }
++    free( mbr );
++    if (!layout) return status;
++    TRACE( "style %lu, %lu entries\n", layout->PartitionStyle, layout->PartitionCount );
++    *ret = layout;
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           IoWritePartitionTableEx   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoWritePartitionTableEx( DEVICE_OBJECT *device, DRIVE_LAYOUT_INFORMATION_EX *layout )
++{
++    struct disk disk;
++    NTSTATUS status;
++
++    TRACE( "%p %p\n", device, layout );
++
++    if (layout->PartitionStyle != PARTITION_STYLE_MBR && layout->PartitionStyle != PARTITION_STYLE_GPT) return STATUS_NOT_SUPPORTED;
++    if ((status = get_disk( device, &disk ))) return status;
++    if (layout->PartitionStyle == PARTITION_STYLE_MBR) return write_mbr( &disk, layout, FALSE );
++    return write_gpt( &disk, &layout->Gpt.DiskId, layout, FALSE );
++}
++
++/***********************************************************************
++ *           IoCreateDisk   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoCreateDisk( DEVICE_OBJECT *device, CREATE_DISK *params )
++{
++    DRIVE_LAYOUT_INFORMATION_EX layout = {0};
++    struct disk disk;
++    struct mbr *mbr;
++    NTSTATUS status;
++
++    TRACE( "%p %p\n", device, params );
++
++    if ((status = get_disk( device, &disk ))) return status;
++    switch (params ? params->PartitionStyle : PARTITION_STYLE_RAW)
++    {
++    case PARTITION_STYLE_MBR:
++        if ((status = clear_gpt( &disk ))) return status;
++        layout.PartitionStyle = PARTITION_STYLE_MBR;
++        layout.Mbr.Signature  = params->Mbr.Signature;
++        return write_mbr( &disk, &layout, TRUE );
++
++    case PARTITION_STYLE_GPT:
++        return write_gpt( &disk, &params->Gpt.DiskId, NULL, TRUE );
++
++    case PARTITION_STYLE_RAW:
++        if ((status = clear_gpt( &disk ))) return status;
++        if ((status = read_first_sector( &disk, &mbr ))) return status;
++        mbr->signature = 0;
++        memset( mbr->entries, 0, sizeof(mbr->entries) );
++        mbr->magic = 0;
++        status = disk_io( &disk, 0, mbr, disk.sector_size, TRUE );
++        free( mbr );
++        return status;
++
++    default:
++        return STATUS_INVALID_PARAMETER;
++    }
++}
++
++/* only the type changes, wherever the entry is */
++static NTSTATUS set_mbr_type( const struct disk *disk, struct mbr *mbr, ULONG number, BYTE type )
++{
++    UINT64 extended = 0, pos = 0;
++    struct mbr *sector = mbr;
++    ULONG group, i;
++
++    for (group = 0; number && group <= MAX_LOGICAL; group++)
++    {
++        for (i = 0; i < (group ? 2 : 4); i++)
++        {
++            if (!sector->entries[i].type || !sector->entries[i].size || is_extended( sector->entries[i].type )) continue;
++            if (--number) continue;
++            sector->entries[i].type = type;
++            return disk_io( disk, pos * disk->sector_size, sector, disk->sector_size, TRUE );
++        }
++        if (!group)
++        {
++            for (i = 0; i < 4 && !is_extended( sector->entries[i].type ); i++) {}
++            if (i == 4) break;
++            extended = pos = sector->entries[i].start;
++        }
++        else
++        {
++            if (!is_extended( sector->entries[1].type ) || !sector->entries[1].start) break;
++            pos = extended + sector->entries[1].start;
++        }
++        if (!pos || disk_io( disk, pos * disk->sector_size, sector, disk->sector_size, FALSE )) break;
++        if (sector->magic != MBR_MAGIC) break;
++    }
++    return STATUS_INVALID_PARAMETER;
++}
++
++static NTSTATUS set_gpt_entry( const struct disk *disk, ULONG number, const SET_PARTITION_INFORMATION_GPT *info )
++{
++    DRIVE_LAYOUT_INFORMATION_EX *layout;
++    NTSTATUS status = STATUS_INVALID_PARAMETER;
++
++    if (!(layout = read_gpt( disk ))) return STATUS_DISK_CORRUPT_ERROR;
++    if (number && number <= layout->PartitionCount)
++    {
++        layout->PartitionEntry[number - 1].Gpt = *info;
++        status = write_gpt( disk, &layout->Gpt.DiskId, layout, FALSE );
++    }
++    ExFreePool( layout );
++    return status;
++}
++
++/***********************************************************************
++ *           IoSetPartitionInformationEx   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoSetPartitionInformationEx( DEVICE_OBJECT *device, ULONG number, SET_PARTITION_INFORMATION_EX *info )
++{
++    struct disk disk;
++    struct mbr *mbr;
++    NTSTATUS status;
++
++    TRACE( "%p %lu %p\n", device, number, info );
++
++    if ((status = get_disk( device, &disk ))) return status;
++    if ((status = read_first_sector( &disk, &mbr ))) return status;
++    if (!has_table( &disk, mbr )) status = STATUS_UNSUCCESSFUL;
++    else if (is_gpt( mbr ))
++        status = info->PartitionStyle == PARTITION_STYLE_GPT ? set_gpt_entry( &disk, number, &info->Gpt ) : STATUS_INVALID_PARAMETER;
++    else
++        status = info->PartitionStyle == PARTITION_STYLE_MBR ? set_mbr_type( &disk, mbr, number, info->Mbr.PartitionType )
++                                                             : STATUS_INVALID_PARAMETER;
++    free( mbr );
++    return status;
++}
++
++/***********************************************************************
++ *           IoVerifyPartitionTable   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoVerifyPartitionTable( DEVICE_OBJECT *device, BOOLEAN fix )
++{
++    UINT64 extended = 0, pos = 0;
++    struct disk disk;
++    struct mbr *mbr;
++    NTSTATUS status;
++    ULONG group, i;
++
++    TRACE( "%p %u\n", device, fix );
++
++    if ((status = get_disk( device, &disk ))) return status;
++    if ((status = read_first_sector( &disk, &mbr ))) return status;
++    if (!has_table( &disk, mbr )) status = STATUS_DISK_CORRUPT_ERROR;
++    else if (is_gpt( mbr )) status = verify_gpt( &disk, fix );
++    else
++    {
++        /* nothing tells what a wrong entry should have been */
++        for (i = 0; i < 4; i++) if (is_extended( mbr->entries[i].type ) && !extended) extended = pos = mbr->entries[i].start;
++        for (group = 1; pos && !status && group <= MAX_LOGICAL; group++)
++        {
++            if (pos >= disk.size / disk.sector_size) status = STATUS_DISK_CORRUPT_ERROR;
++            else if (!(status = disk_io( &disk, pos * disk.sector_size, mbr, disk.sector_size, FALSE )) &&
++                     !is_valid_mbr( &disk, mbr )) status = STATUS_DISK_CORRUPT_ERROR;
++            pos = is_extended( mbr->entries[1].type ) && mbr->entries[1].start ? extended + mbr->entries[1].start : 0;
++        }
++        if (pos && !status) status = STATUS_DISK_CORRUPT_ERROR;  /* it goes round in circles */
++    }
++    free( mbr );
++    return status;
++}
++
++/***********************************************************************
++ *           IoReadDiskSignature   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoReadDiskSignature( DEVICE_OBJECT *device, ULONG sector_size, DISK_SIGNATURE *signature )
++{
++    struct gpt_header header;
++    struct disk disk;
++    struct mbr *mbr;
++    NTSTATUS status;
++    BYTE *entries;
++    ULONG i;
++
++    TRACE( "%p %lu %p\n", device, sector_size, signature );
++
++    memset( signature, 0, sizeof(*signature) );
++    if ((status = get_disk( device, &disk ))) return status;
++    if ((status = read_first_sector( &disk, &mbr ))) return status;
++    if (mbr->magic != MBR_MAGIC) status = STATUS_DISK_CORRUPT_ERROR;
++    else if (is_gpt( mbr ))
++    {
++        signature->PartitionStyle = PARTITION_STYLE_GPT;
++        if (read_gpt_header( &disk, 1, &header, &entries ) ||
++            read_gpt_header( &disk, disk.size / disk.sector_size - 1, &header, &entries ))
++        {
++            signature->Gpt.DiskId = header.id;
++            free( entries );
++        }
++        else status = STATUS_DISK_CORRUPT_ERROR;
++    }
++    else
++    {
++        signature->PartitionStyle = PARTITION_STYLE_MBR;
++        signature->Mbr.Signature  = mbr->signature;
++        /* together with it the sum of the sector is 0 */
++        for (i = 0; i < sizeof(*mbr) / sizeof(ULONG); i++) signature->Mbr.CheckSum -= ((ULONG *)mbr)[i];
++    }
++    free( mbr );
++    return status;
++}
++
++/***********************************************************************
++ *           IoReadPartitionTable   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( IoReadPartitionTable, 16 )
++NTSTATUS FASTCALL IoReadPartitionTable( DEVICE_OBJECT *device, ULONG sector_size, BOOLEAN recognized,
++                                      DRIVE_LAYOUT_INFORMATION **ret )
++{
++    DRIVE_LAYOUT_INFORMATION_EX *layout;
++    DRIVE_LAYOUT_INFORMATION *old;
++    NTSTATUS status;
++    ULONG i;
++
++    TRACE( "%p %lu %u %p\n", device, sector_size, recognized, ret );
++
++    *ret = NULL;
++    if ((status = IoReadPartitionTableEx( device, &layout ))) return status;
++    if (layout->PartitionStyle != PARTITION_STYLE_MBR) status = STATUS_UNSUCCESSFUL;
++    else if ((old = ExAllocatePoolWithTag( NonPagedPool, offsetof( DRIVE_LAYOUT_INFORMATION,
++                                           PartitionEntry[max( layout->PartitionCount, 1 )] ), DISK_TAG )))
++    {
++        memset( old, 0, sizeof(*old) );
++        old->Signature = layout->Mbr.Signature;
++        for (i = 0; i < layout->PartitionCount; i++)
++        {
++            const PARTITION_INFORMATION_EX *info = &layout->PartitionEntry[i];
++            PARTITION_INFORMATION *entry = &old->PartitionEntry[old->PartitionCount];
++
++            if (recognized && !info->Mbr.RecognizedPartition) continue;
++            memset( entry, 0, sizeof(*entry) );
++            entry->StartingOffset      = info->StartingOffset;
++            entry->PartitionLength     = info->PartitionLength;
++            entry->HiddenSectors       = info->Mbr.HiddenSectors;
++            entry->PartitionNumber     = info->PartitionNumber;
++            entry->PartitionType       = info->Mbr.PartitionType;
++            entry->BootIndicator       = info->Mbr.BootIndicator;
++            entry->RecognizedPartition = info->Mbr.RecognizedPartition;
++            old->PartitionCount++;
++        }
++        *ret = old;
++    }
++    else status = STATUS_INSUFFICIENT_RESOURCES;
++    ExFreePool( layout );
++    return status;
++}
++
++/***********************************************************************
++ *           IoSetPartitionInformation   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( IoSetPartitionInformation, 16 )
++NTSTATUS FASTCALL IoSetPartitionInformation( DEVICE_OBJECT *device, ULONG sector_size, ULONG number, ULONG type )
++{
++    SET_PARTITION_INFORMATION_EX info = { PARTITION_STYLE_MBR };
++
++    info.Mbr.PartitionType = type;
++    return IoSetPartitionInformationEx( device, number, &info );
++}
++
++/***********************************************************************
++ *           IoWritePartitionTable   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( IoWritePartitionTable, 20 )
++NTSTATUS FASTCALL IoWritePartitionTable( DEVICE_OBJECT *device, ULONG sector_size, ULONG sectors_per_track, ULONG heads,
++                                       DRIVE_LAYOUT_INFORMATION *old )
++{
++    DRIVE_LAYOUT_INFORMATION_EX *layout;
++    NTSTATUS status;
++    ULONG i;
++
++    TRACE( "%p %lu %lu %lu %p\n", device, sector_size, sectors_per_track, heads, old );
++
++    if (old->PartitionCount > 4 * (MAX_LOGICAL + 1)) return STATUS_INVALID_PARAMETER;
++    if (!(layout = alloc_layout( PARTITION_STYLE_MBR, old->PartitionCount ))) return STATUS_INSUFFICIENT_RESOURCES;
++    layout->Mbr.Signature = old->Signature;
++    for (i = 0; i < old->PartitionCount; i++)
++    {
++        PARTITION_INFORMATION_EX *info = &layout->PartitionEntry[i];
++
++        info->StartingOffset    = old->PartitionEntry[i].StartingOffset;
++        info->PartitionLength   = old->PartitionEntry[i].PartitionLength;
++        info->Mbr.PartitionType = old->PartitionEntry[i].PartitionType;
++        info->Mbr.BootIndicator = old->PartitionEntry[i].BootIndicator;
++    }
++    status = IoWritePartitionTableEx( device, layout );
++    ExFreePool( layout );
++    return status;
++}
++
++/***********************************************************************
++ *           HalExamineMBR   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( HalExamineMBR, 16 )
++void FASTCALL HalExamineMBR( DEVICE_OBJECT *device, ULONG sector_size, ULONG type, void **buffer )
++{
++    struct disk disk;
++    struct mbr *mbr;
++
++    TRACE( "%p %lu %#lx %p\n", device, sector_size, type, buffer );
++
++    *buffer = NULL;
++    if (get_disk( device, &disk ) || read_first_sector( &disk, &mbr )) return;
++    if (mbr->magic == MBR_MAGIC && mbr->entries[0].type == type &&
++        (*buffer = ExAllocatePoolWithTag( NonPagedPool, disk.sector_size, DISK_TAG )))
++        memcpy( *buffer, mbr, disk.sector_size );
++    free( mbr );
++}
++
++/***********************************************************************
++ *           IoSetSystemPartition   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoSetSystemPartition( UNICODE_STRING *name )
++{
++    /* no partition has a boot loader that starts us */
++    WARN( "%s\n", debugstr_us(name) );
++    return STATUS_NOT_SUPPORTED;
++}
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 5a18c8a1..f08112d2 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -43,7 +43,7 @@
+ @ stdcall -arch=win64 ExpInterlockedPopEntrySList(ptr) RtlInterlockedPopEntrySList
+ @ stdcall -arch=win64 ExpInterlockedPushEntrySList(ptr ptr) RtlInterlockedPushEntrySList
+ @ stdcall -fastcall ExWaitForRundownProtectionReleaseCacheAware(ptr) ExWaitForRundownProtectionRelease
+-@ stub HalExamineMBR
++@ stdcall -fastcall HalExamineMBR(ptr long long ptr)
+ @ stdcall -arch=!i386 InitializeSListHead(ptr) RtlInitializeSListHead
+ @ stdcall -fastcall InterlockedCompareExchange(ptr long long) NTOSKRNL_InterlockedCompareExchange
+ @ stdcall -fastcall InterlockedDecrement(ptr) NTOSKRNL_InterlockedDecrement
+@@ -55,9 +55,9 @@
+ @ stdcall -arch=win64 ExQueryDepthSList(ptr) RtlQueryDepthSList
+ @ stub IoAssignDriveLetters
+ @ stdcall -fastcall IoGetPagingIoPriority(ptr)
+-@ stub IoReadPartitionTable
+-@ stub IoSetPartitionInformation
+-@ stub IoWritePartitionTable
++@ stdcall -fastcall IoReadPartitionTable(ptr long long ptr)
++@ stdcall -fastcall IoSetPartitionInformation(ptr long long long)
++@ stdcall -fastcall IoWritePartitionTable(ptr long long long ptr)
+ @ stdcall -fastcall IofCallDriver(ptr ptr)
+ @ stdcall -fastcall IofCompleteRequest(ptr long)
+ @ stdcall -arch=!i386 KeAcquireInStackQueuedSpinLock(ptr ptr)
+@@ -521,7 +521,7 @@
+ @ stub IoCreateController
+ @ stdcall IoCreateDevice(ptr long ptr long long long ptr)
+ @ stdcall IoCreateDeviceSecure(ptr long ptr long long long ptr ptr ptr)
+-@ stub IoCreateDisk
++@ stdcall IoCreateDisk(ptr ptr)
+ @ stdcall IoCreateDriver(ptr ptr)
+ @ stdcall IoCreateFileEx(ptr long ptr ptr ptr long long long long ptr long long ptr long ptr)
+ @ stdcall IoCreateFile(ptr long ptr ptr ptr long long long long ptr long long ptr long)
+@@ -633,9 +633,9 @@
+ @ stdcall IoQueueWorkItemEx(ptr ptr long ptr)
+ @ stdcall IoRaiseHardError(ptr ptr ptr)
+ @ stdcall IoRaiseInformationalHardError(long ptr ptr)
+-@ stub IoReadDiskSignature
++@ stdcall IoReadDiskSignature(ptr long ptr)
+ @ stub IoReadOperationCount
+-@ stub IoReadPartitionTableEx
++@ stdcall IoReadPartitionTableEx(ptr ptr)
+ @ stub IoReadTransferCount
+ @ stdcall IoRegisterBootDriverCallback(ptr ptr)
+ @ stdcall IoRegisterBootDriverReinitialization(ptr ptr ptr)
+@@ -677,11 +677,11 @@
+ @ stub IoSetIoCompletion
+ @ stdcall IoSetIoPriorityHint(ptr long)
+ @ stdcall IoSetMasterIrpStatus(ptr long)
+-@ stub IoSetPartitionInformationEx
++@ stdcall IoSetPartitionInformationEx(ptr long ptr)
+ @ stdcall IoSetShareAccess(long long ptr ptr)
+ @ stdcall IoSetShareAccessEx(long long ptr ptr ptr)
+ @ stdcall IoSetStartIoAttributes(ptr long long)
+-@ stub IoSetSystemPartition
++@ stdcall IoSetSystemPartition(ptr)
+ @ stdcall IoSetThreadHardErrorMode(long)
+ @ stdcall IoSetTopLevelIrp(ptr)
+ @ stdcall IoSizeofWorkItem()
+@@ -705,7 +705,7 @@
+ @ stdcall IoUnregisterShutdownNotification(ptr)
+ @ stdcall IoUpdateShareAccess(ptr ptr)
+ @ stdcall IoValidateDeviceIoControlAccess(ptr long)
+-@ stub IoVerifyPartitionTable
++@ stdcall IoVerifyPartitionTable(ptr long)
+ @ stdcall IoVerifyVolume(ptr long)
+ @ stdcall IoVolumeDeviceToDosName(ptr ptr)
+ @ stdcall IoVolumeDeviceToGuid(ptr ptr)
+@@ -729,7 +729,7 @@
+ @ stdcall IoWMIDeviceObjectToProviderId(ptr)
+ @ stdcall IoWriteErrorLogEntry(ptr)
+ @ stub IoWriteOperationCount
+-@ stub IoWritePartitionTableEx
++@ stdcall IoWritePartitionTableEx(ptr ptr)
+ @ stub IoWriteTransferCount
+ @ stdcall KdChangeOption(long long ptr long ptr ptr)
+ @ extern KdDebuggerEnabled
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 70acda12..28143426 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -187,6 +187,8 @@ BOOLEAN WINAPI KeIsAttachedProcess(void);
+ void WINAPI KeLeaveGuardedRegion(void);
+ KIRQL WINAPI KeRaiseIrqlToDpcLevel(void);
+ void WINAPI KeFlushQueuedDpcs(void);
++NTSTATUS WINAPI FsRtlIssueDeviceIoControl( DEVICE_OBJECT *device, ULONG code, UCHAR flags, void *in, ULONG in_size,
++                                           void *out, ULONG out_size, ULONG_PTR *ret_size );
+ NTSTATUS WINAPI FsRtlNormalizeNtstatus( NTSTATUS status, NTSTATUS generic );
+ void WINAPI SeCaptureSubjectContext( SECURITY_SUBJECT_CONTEXT *context );
+ ULONG get_token_flags( PACCESS_TOKEN token );
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+index 511ece1f..1f78c071 100644
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -362,6 +362,41 @@ void      WINAPI RtlCopyString(STRING*,const STRING*);
+ PRTL_SPLAY_LINKS WINAPI RtlDelete(PRTL_SPLAY_LINKS);
+ BOOLEAN   WINAPI RtlDeleteElementGenericTable(PRTL_GENERIC_TABLE,PVOID);
+ void      WINAPI RtlDeleteNoSplay(PRTL_SPLAY_LINKS,PRTL_SPLAY_LINKS *);
++struct _CREATE_DISK;
++struct _DRIVE_LAYOUT_INFORMATION;
++struct _DRIVE_LAYOUT_INFORMATION_EX;
++struct _SET_PARTITION_INFORMATION_EX;
++
++typedef struct _DISK_SIGNATURE
++{
++    ULONG PartitionStyle;
++    union
++    {
++        struct
++        {
++            ULONG Signature;
++            ULONG CheckSum;
++        } Mbr;
++        struct
++        {
++            GUID DiskId;
++        } Gpt;
++    } DUMMYUNIONNAME;
++} DISK_SIGNATURE, *PDISK_SIGNATURE;
++
++#ifndef WINE_UNIX_LIB
++void    FASTCALL HalExamineMBR(DEVICE_OBJECT*,ULONG,ULONG,void**);
++NTSTATUS FASTCALL IoReadPartitionTable(DEVICE_OBJECT*,ULONG,BOOLEAN,struct _DRIVE_LAYOUT_INFORMATION**);
++NTSTATUS FASTCALL IoSetPartitionInformation(DEVICE_OBJECT*,ULONG,ULONG,ULONG);
++NTSTATUS FASTCALL IoWritePartitionTable(DEVICE_OBJECT*,ULONG,ULONG,ULONG,struct _DRIVE_LAYOUT_INFORMATION*);
++#endif
++NTSTATUS  WINAPI IoCreateDisk(DEVICE_OBJECT*,struct _CREATE_DISK*);
++NTSTATUS  WINAPI IoReadDiskSignature(DEVICE_OBJECT*,ULONG,DISK_SIGNATURE*);
++NTSTATUS  WINAPI IoReadPartitionTableEx(DEVICE_OBJECT*,struct _DRIVE_LAYOUT_INFORMATION_EX**);
++NTSTATUS  WINAPI IoSetPartitionInformationEx(DEVICE_OBJECT*,ULONG,struct _SET_PARTITION_INFORMATION_EX*);
++NTSTATUS  WINAPI IoSetSystemPartition(UNICODE_STRING*);
++NTSTATUS  WINAPI IoVerifyPartitionTable(DEVICE_OBJECT*,BOOLEAN);
++NTSTATUS  WINAPI IoWritePartitionTableEx(DEVICE_OBJECT*,struct _DRIVE_LAYOUT_INFORMATION_EX*);
+ void *    WINAPI RtlEnumerateGenericTable(PRTL_GENERIC_TABLE,BOOLEAN);
+ void *    WINAPI RtlEnumerateGenericTableWithoutSplaying(PRTL_GENERIC_TABLE,PVOID*);
+ void *    WINAPI RtlEnumerateGenericTableWithoutSplayingAvl(PRTL_AVL_TABLE,PVOID*);
+-- 
+2.43.0
+

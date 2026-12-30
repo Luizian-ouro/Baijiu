@@ -105,6 +105,18 @@ compiled out (`kernel/lsw_sync.c:132-136`): the module wakes the thread with no 
 scheduler decides where it runs. Waking the other processor is most of what a
 request costs; [BENCHMARKS.md](BENCHMARKS.md) has numbers, and says what has not been measured yet.
 
+Some replies come with a file: opening a file, a mapping or a registry hive, or the first use of an object.
+Such a file descriptor used to go through a Unix socket, which takes a `sendmsg()` of the server and a
+`recvmsg()` of the thread in addition to the request. Now the server names the file along with its reply
+(`reply_fd` of `LSW_IOC_SERVER_SERVE`), and the module installs it in the thread that gets the reply, so
+the whole request is still one system call on each side. The descriptor appears only there, with
+`O_CLOEXEC`, and only when nothing else can go wrong any more; if the thread is killed, or there is no
+space for another file descriptor, the file is closed. The module passes on regular files, directories,
+pipes, Internet sockets and its own objects. Everything else could itself hold other files, among them the
+channel that it is in, and nobody would ever close that circle, so the server sends the rest through the
+socket as before. It does the same with a module that can't do this, and a program that doesn't ask for
+files gets them through the socket, too.
+
 The pipes still exist. A thread uses them until it has its channel and for requests of more than 65472
 bytes of data, which is all that a request or a reply can hold: `LSW_CALL_MAX_SIZE` is 64 KiB and its
 64-byte header is part of that. Their end is how the server learns that a thread is gone.
@@ -115,6 +127,31 @@ notices that with its next request, but those that wait for an object don't make
 gets a channel binds its process to it (`LSW_IOC_BIND`), and the module ends all bound processes when the
 last file descriptor of the server is closed. Without the module, the first thread that notices ends the
 whole process; a process whose threads all wait in `ntsync` stays until somebody ends it.
+
+## Handles without the server (`kernel/lsw_handle.c`)
+
+Most events, semaphores and mutexes have no name and are never used by anybody but the process that made
+them; Python, for example, makes one or two semaphores for every file that it opens. Such an object needs no request:
+the process has a table in the module, which `wineserver` has made for it, and creates and closes objects there through its channel
+(`LSW_IOC_CREATE_HANDLE`, `LSW_IOC_CLOSE_HANDLE`). These handles have values from 0x8000 to 0xfffc, which the server
+leaves out in processes that have such a table, and if there are more than 8192 of them, from 0x04008000 on, beyond all handles of the server. They begin
+that low because programs expect small numbers, and because `SystemHandleInformation` only has space for 16 bits.
+
+The server learns of an object when it is asked about its handle, because somebody duplicates it, queries it, wants to
+pass it on to a child, uses it from another process or waits for it together with things that only the server knows. It
+doesn't find the handle in its own table then, and takes it out of the one of the module (`LSW_IOC_SERVER_TAKE_HANDLE`), with its file, its
+type and its access rights. From then on it is a handle like all others; only the number stays
+reserved in the module until the handle is closed. A process that closes such a handle gets told to ask the server.
+So all the rules about handles are still in one place, and only the usual life of an object, from its creation to `CloseHandle()`, passes the
+server by. Whoever wants to see all handles (`NtQuerySystemInformation()`) makes the server take all of them;
+to count them (`NtQueryObject()`, `GetProcessHandleCount()`), it asks the module for the numbers.
+
+The process ends, and the server removes the table; mutexes that a thread still owns are abandoned by the module as
+before. Objects with a name, with a security descriptor, for children (`OBJ_INHERIT`) or with generic access rights go to the server
+from the start, and so does everything in processes that run drivers. The table refers to at most 16 million handles, and every entry counts for
+the limit of the user (`max_user_mb`). Each object has a file descriptor in its process, but if more than half of
+those that a process may have are in use, `ntdll` closes them again and gets one from the server when it needs it, so that a program with very many
+events can still open files.
 
 ## Raw system calls (`kernel/lsw_syscall.c`)
 
@@ -141,10 +178,10 @@ missing and Wine uses seccomp.
 
 ## Wine (`patches/wine`)
 
-The 774 patch files apply to the Proton branch named in `scripts/versions.sh` and are 36 MB in all.
+The 1154 patch files apply to the Proton branch named in `scripts/versions.sh`.
 Most of them are small; 12 MB is the twenty patches that take the fixes of Wine 12.0-rc3, and two carry
 the design: 0001, with which `ntdll` keeps synchronization objects in `/dev/lsw`, and 0221, through
-which the server takes its requests.  Of the last two, 0773 is what `net.allow_l2` turns into, and 0774
+which the server takes its requests.  Of the last two, 1153 is what `net.allow_l2` turns into, and 1154
 spells out the names of four privileges that `icacls` looks up, because the macros that it used are
 narrow strings where the PE build does not define `UNICODE`, which clang refuses and gcc would only
 warn about. `wineserver` opens `/dev/lsw` and still creates all objects,
@@ -178,6 +215,79 @@ errors that Wine 12.0-rc3 has as well are fixed: the first call of a function in
 lost its floating-point arguments, and the name of a sound device that isn't there any more grew with
 each start of a program.
 
+### Fewer requests
+
+Most of the time that a small program needs is spent on starting it, and most of that on requests to `wineserver`. What they are saved with:
+
+* **Things that belong together come together.** The reply to a request that makes a handle for a file or a section brings the file
+  descriptor along, and for a section also what is necessary to map it. `open_image_mapping` opens a DLL and makes its section in one go. An fd that nobody uses
+  costs 2 to 3 microseconds, a request much more.
+* **The volume of a file** (`get_mountmgr_fs_info()` in `ntdll/unix/file.c`) used to be a question to the mount manager, which is a driver in another
+  process, for each `GetFileInformationByHandle()`. `ntdll` keeps the answers. `mountmgr.sys` counts changes of drives and volumes in
+  `KUSER_SHARED_DATA.DismountCount`, which each process can read; the file with a volume's label is looked at each time.
+* **Names in directories** (`find_file_in_dir()`): a name that isn't there as it is written may be there in another case, so a file that doesn't exist
+  means reading its whole directory. From the second time on, `ntdll` keeps the names, and compares the time stamps of the directory each time.
+  Only for local file systems, whose time stamps can be relied on, and only if the last change is more than 3 seconds ago, so that the next one must get
+  another time stamp.
+* **New processes** share the memory of the one that starts them until they run the loader, as with `vfork()`. Everything that needs memory
+  (arguments, environment, paths) is prepared before, because the child must not change any. `fork()` copies the page tables: 60 milliseconds for a
+  program that uses 500 MB.
+* **Sockets that are ready need no request.** A program used to ask the server twice for each `send()` and `recv()`:
+  whether it may do it, and to tell the result, even if the data fitted into the buffer of the system or was there
+  already. Now the server says in memory, which programs can read but not write (`include/wine/fd_shm.h`), whether
+  anything is in the way of sending or receiving on a TCP or UDP socket: an operation that waits already, whichever
+  process has started it, `shutdown()`, a reset connection, `AcceptEx()` that wants the first data, a firewall rule or
+  a driver. It changes that before it replies to the request that is the reason. If nothing is in the way, `ntdll`
+  sends or receives at once, and asks only if there is no room or no data, that is, if the operation has to wait. Then
+  it does what the server would do at the end, in the same order: I/O status block, completion port, event. The module
+  isn't needed for that, but without it `ntdll` can't signal events or queue packets to ports itself: operations with
+  an event (`OVERLAPPED.hEvent`) go through the server as before (fsync, which can change events, is the exception),
+  and those for a port need one request instead of two. With the module both need none. What still takes one request
+  in any case: a completion routine (user APC), reporting `FD_READ` or `FD_WRITE` again to a program that has asked
+  for these events, and the first operation on each socket, which resets the socket's own state. UDP sockets are
+  always handled by the server while there are rules in the filtering platform (WFP), because each datagram has to be
+  checked, and so are connections whose data goes through a driver. `LSW_NO_SOCKET_CACHE=1` in the environment of a
+  program turns all this off, for comparison.
+  What can be different from before:
+  * If one thread receives and the server sees the data at the same time, `FD_READ` can be reported although the data
+    is gone. Windows allows that, and programs have to expect `WSAEWOULDBLOCK` there.
+  * If a program closes a socket in one thread while another one sends or receives on it, and the end of the operation
+    needs a request (see above), its completion can get lost, though the data has been sent or received.
+  * All programs of a prefix can read the completion keys of each other's sockets. They belong to the same user, who
+    can read the memory of these programs anyway.
+* **Handles are closed without waiting for the server**, if nobody can notice it. Closing was a sixth to two fifths of the
+  requests of most programs. The server names such a handle to the module along with the reply that has made it. `NtClose()`
+  then only leaves a note in the module and returns. The module gives these notes to the server together with the next request,
+  whichever process and thread it comes from, and the server closes the handles before it looks at the request. It asks for the
+  notes again when a file descriptor that it waits for is ready, because somebody may have written to a pipe after the close. So
+  whoever learns through the server that a handle has been closed finds it closed. At the latest, that happens with the server's
+  clock, after 16 ms.
+  The server decides for each handle, and the answer is no unless the kind is known to be harmless: events, semaphores,
+  mutexes, threads, processes, tokens, directories and links of the object manager, registry keys, sections, and files and directories
+  that have been opened only for reading. Never for:
+  * files that can be written to: whoever opens or starts the file next, perhaps without the server, would get `ETXTBSY`, or on a
+    network file system not the data;
+  * files that go away with the last handle, or were opened with `DELETE` access, and files with locks: `NtQueryAttributesFile()`
+    and Linux programs look at the disk themselves;
+  * devices, pipes, sockets, consoles, mailslots, ports, jobs and debug objects: the other side notices the end;
+  * completion ports, timers and wait packets, on which the module itself lets threads wait;
+  * directories that are watched, files on removable media, keys of hives that are unloaded with the last handle;
+  * all files while there is a file system filter, and all handles of processes that run drivers.
+
+  If one of these becomes true later, or the handle gets protected from being closed, the server takes the permission back.
+  This needs the module; without it, closing is a request as before.
+* **DLLs of the system directory need fewer requests.** There are two files for most of them, a placeholder in the prefix and the
+  one of the installation. The server remembers which one belongs to which, and sends the second one along with a section of the first. The
+  program uses it only if it would have opened the same file itself. A known DLL takes two requests and a close that doesn't wait, instead of
+  four requests, the others one less than before. The server keeps up to 256 of these files open.
+* **The first child of each window** is in the shared memory of the session. `winex11` needs it for every frame that a game shows.
+* **Things that few programs need** are done when they are needed: loading fonts, the names of the time zone.
+
+File system filters still see everything: if there are any, information by name opens the file.
+
+What can be different from before: a Linux program that looks into `/proc`, or an unmount, can find a file that a Windows program has had open for
+reading still open up to 16 ms after it has been closed.
+
 ### Libraries that programs bring with them
 
 A program finds a library in its own directory before those of Windows. Proton nevertheless uses its own
@@ -189,6 +299,37 @@ or one without that resource, is used. `ntdll` gets the resource from the server
 description of the image. Exceptions are the libraries that talk to a driver of Windows and have a
 counterpart here: AMD AGS, ADL, CUDA, OpenCL, the Vulkan loader and `wpcap.dll`. What
 `WINEDLLOVERRIDES` or `winecfg` say goes first, as before.
+
+### Files of a Windows that the user has (`tools/winsetup.c`)
+
+`lsw windows-setup` reads an installation medium (`iso.c`, `wim.c`, `decompress.c`) or an installed Windows (`winsource.c`) and
+copies fonts and libraries into the prefix. Everything in these files is seen as hostile: sizes and offsets are checked against
+the file, the SHA-1 hash of each file in an image is compared, links are not followed, and names can't lead out of a directory.
+
+`winfiles.h` is the list of what can be taken, with reasons. The core of Windows can't: `ntdll`, `kernel32`, `user32`, COM, the
+libraries for network, sound, graphics and drivers talk to the kernel or to services of Windows through interfaces that are not
+documented and change with each version, and some of ours have a part for Linux. Of the others, those are taken by default
+that are missing here or are mostly stubs, and that only calculate.
+
+`winpe.c` reads what a library imports. Each function has to be there, in our libraries, in those that are set up or in
+others of the same Windows, which are then taken too; forwards and the names of API sets are followed. If a function is
+missing that is only loaded when it's needed, the library is left out as well, unless the user names it. Functions that are only
+stubs here are recognized by their code and mentioned.
+
+The files are unpacked and checked before anything in the prefix is changed. From then on `windows-files/run` in the prefix has a journal, the
+old files and copies of the registry. Each library is loaded and registered with `regsvr32`; if one fails, it is put back
+together with what depends on it, the registry becomes what it was, and the others are registered again. In the end, the
+difference between both states of the registry is written to `windows-files/state` for `--remove`, which only undoes
+what still is as it was set up. A run that was interrupted, even with `kill -9`, is undone by the next `lsw`.
+
+In the prefix, libraries that we have too get an entry `native,builtin` in `HKCU\Software\Wine\DllOverrides`. This is an exception
+to the section above: programs then also load their own copy of such a library, even if it is from Microsoft, as they do
+on Windows. Libraries that we don't have need no entry.
+
+An update of the prefix by a new version of LSW doesn't touch files that aren't from Wine, but registers our classes and leaves
+out those of the libraries that were replaced. So before the next program runs, the launcher lets the update happen and registers the
+libraries of Windows once more. `--remove` after such an update lets Wine update the prefix again, since our libraries that come back
+are those of the older version.
 
 ### Pipes of the shell
 
@@ -258,6 +399,26 @@ search path. `CreateProcess()` reads it and starts what it points to.
 
 The settings of `ApplicationData` are in the registry
 (`HKCU\...\AppModel\SystemAppData\<family>\ApplicationData`), not in a file `settings.dat` as on Windows. A value's type is 0x5f5e100 plus that of the Windows Runtime.
+
+### Accounts of services (`programs/services`, `server/token.c`)
+
+Wine has one user, and runs all services as this one. Programs notice: a service that finds itself without
+the rights of `SYSTEM` starts itself again to get them, WireGuard refuses to work, and one that looks for its settings in
+the profile of the system finds those of the user. So:
+
+* `services.exe` creates a token for the account that a service is configured for (`LogonUserExExW()`), with the
+  groups that mark services, and with one of the service itself if it has a type for its SID, and starts the program with it. The services that
+  come with LSW keep the token of the user, whose files and settings many of them work with. A command
+  interpreter, a script host or `svchost.exe` with a foreign library counts as a foreign service.
+* These tokens belong to session 0, and the user is in session 1. Session 0 has its own `\BaseNamedObjects` and window station.
+  Interactive services get session 1. `WTSQueryUserToken()` gives `SYSTEM` the token of the user; with it, or
+  with its own token moved to session 1, a service starts programs on the desktop.
+* `HKEY_USERS\S-1-5-18`, `S-1-5-19` and `S-1-5-20` are links to `.Default`, and `HKEY_CURRENT_USER` of a service leads there. The
+  settings of Wine itself (`Software\Wine`) remain those of the user.
+* The profiles are where Windows has them, `system32\config\systemprofile` and
+  `ServiceProfiles`, and are created when a service first needs them.
+
+For Linux, all of them are the user who started LSW. The accounts are there for compatibility, not for protection.
 
 ### Hotkeys
 
@@ -345,6 +506,128 @@ The keys `CLSID`, `Interface`, `DirectShow`, `Media Type` and `MediaFoundation` 
 user come from `wine.inf`, as those of the machine. In a user's registry without them, 32-bit programs that open
 `HKEY_CURRENT_USER\Software\Classes\CLSID` get the one of 64-bit programs, and their classes aren't found.
 
+### Stored keys (`ncrypt.dll`)
+
+A CNG key with a name is a file in `%APPDATA%\Microsoft\Crypto\Keys`, or in
+`%ProgramData%\Microsoft\Crypto\Keys` for keys of the machine. Its name is a
+hash of the key's name and the machine's GUID. The private part goes through
+`CryptProtectData()`, which hides it but is no protection against other programs
+of the user. The file only grants access to its owner (the SID "owner rights"),
+because the server gives everything that the user's own SID may do to the Unix
+group as well. A changed key is written to a new file that replaces the old one,
+so that other processes never see half of it.
+
+### Event tracing (`server/etw.c`, `ntdll/etw.c`, `sechost`)
+
+The server keeps the names and settings of sessions and who wants what from which provider. Events never
+go through it. Each session has a section with buffers; writers reserve room in them with atomic operations,
+without a lock and without waiting. If there is no free buffer, the event is counted as lost, because it's
+better to lose one than to block a program. Consumers read the same section.
+
+Every provider has a number in a section that all programs can read. It is 0 while no session wants its events,
+so an unused provider costs one read of memory. When the number changes, the program asks the server for
+the details. Callbacks of providers run on a thread that the server has the process create.
+
+A thread can be killed while it writes an event. Readers recognize what it has left unfinished, and reuse
+the buffer. The `EventLog` service writes the log files, so a session goes on without the program that has started it,
+as on Windows. The format of the files is our own.
+
+`tdh` finds the description of an event in three places: in the resource of a provider that is installed
+(below `WINEVT\Publishers` in the registry; `wevtapi` reads the same resource, see `wine/evtmanifest.h`),
+in a manifest that the program has loaded, or in the event itself (TraceLogging). It keeps the parsed
+manifests until the registry changes.
+
+The channels of the event log are filled by a session of the `EventLog` service. It exists only if a
+publisher with an enabled channel is installed, and asks publishers only for the events of these channels (a
+private filter in `wine/etw.h`). The records keep the documented form of the old event log; what it has no
+room for follows behind the data (`wine/evtrecord.h`), and `wevtapi` makes the XML from it.
+
+The events of the kernel logger (processes, threads, images) come from the wineserver itself, which writes
+into the buffers of the sessions like any other program. That way killed processes get their end events too,
+and without such a session it costs one comparison.
+
+### Database engine (`esent.dll`)
+
+`dlls/esent` is an implementation of its own, in C. From Microsoft's published source (MIT license) it only has the names and descriptions
+of the errors.
+
+* Database files are those of Windows 10: the header and its copy, both kinds of checksums, prefix compression, space trees, the catalog
+  and its copy, and long values with the three kinds of compression. Text in keys is what `LCMapStringEx()` makes of it, and an index
+  remembers the language and version it was made with, as on Windows.
+* The log isn't in the format of Windows. There is one file, `<base>.log`, or `<base>lsw.log` if a log of Windows has that name, which is
+  left alone. After each checkpoint the first change of a page puts the whole page in the log, later ones only what has changed, so a page that
+  was only written in part does no harm. A checkpoint writes all pages, makes a new log and renames it over the old one. The log is deleted
+  when the program closes the engine properly.
+* A commit returns when the log is on the disk, unless the program asks for less. The lock of the instance is free while a commit waits
+  for the disk, so sessions share a write.
+* What a transaction sees comes from a store of old versions in memory. Old values, records and entries of indexes stay until no transaction
+  needs them.
+
+### WMI (`wbemprox.dll`, `wbemdisp.dll`, `wmiutils.dll`)
+
+`wbemprox` answers queries in the calling program, there's no service and no provider. `builtin.c` fills tables when a
+query needs them, `schema.c` describes all classes (properties, types, keys, base classes) whether something fills them
+or not, `perf.c` makes the performance classes from the counters of the registry. `wql.y` parses queries.
+
+- Whoever sets `WBEM_FLAG_RETURN_IMMEDIATELY` doesn't wait for a query, so its errors come from the enumerator. Scripts
+  set it by default; that's why a query for an unknown class fails in the line with `For Each`.
+- `wbemdisp` puts the objects for scripts on top. All of them get `IDispatch` from the type library through the macros of
+  `dispatch.h`, tell their class to `TypeName()`, and turn error codes of WMI into exceptions with a source and a text.
+- Asynchronous calls come from other threads. `sink.c` posts them to a hidden window of the thread that made the sink, so
+  a script gets its events while it waits.
+- `wmiutils` parses paths. The key list of a path is a view of it: `path.Keys.Add` changes the path.
+
+### Mail from scripts (`cdosys.dll`)
+
+A message is a tree of parts (`struct part`: headers as they'd be in the message, decoded content or children).
+`mime.c` reads and writes them, `bodypart.c` and `message.c` put the documented interfaces on top and change the
+tree when a program adds bodies, attachments or related parts, `fields.c` is ADO's `Fields` over a table of
+callbacks (header fields, configuration), `html.c` loads what a page refers to, `smtp.c` is the client. Header
+values are cleaned when they are written, so no program can add headers or SMTP commands with a line break in a
+subject or an address. Every interface has its own `IUnknown`: .NET keeps one object for each, and
+`$message.DataSource.OpenObject(…)` in PowerShell would otherwise look for the method in the message.
+
+## Images of discs (`imapi2fs.dll`, `imapi2.dll`)
+
+`item.c` keeps the tree that a script builds, `content.c` what a file consists of (a path, a stream or memory; nothing is read before it is needed, unless `StageFiles` is set),
+`image.c` a log of changes, so that a failed `AddTree()` or `RollbackToChangePoint()` can undo them. `result.c` asks the writers (`iso9660.c`, `udf.c`, `boot.c`) twice: they first
+reserve blocks and then write descriptors and directories to memory. The result is a list of pieces, and the stream that the script reads puts them together, so an image of any size
+needs little memory. The file systems share the contents of the files. UDF 2.50 gets a metadata partition, with a second copy if asked for.
+
+### HTTP clients (`winhttp.dll`, `wininet.dll`)
+
+`winhttp.dll` has one pool of connections for all sessions of a process. A connection is only used again if it fits in all of this:
+
+* the server that it leads to, which behind a proxy isn't the one it is made to (`is_connected_to_server()`): a tunnel belongs to a server
+  and a proxy;
+* how strictly the certificate was checked, and the certificate of the client (`is_checked_connection()`, `is_connection_allowed()`);
+* who has logged in. NTLM and Negotiate log somebody in for a connection, not for a request, so the connection remembers the session
+  and the name, for the server and for the proxy.
+
+A request has a server and a proxy of its own; a redirect changes only them, not the connect handle. `is_other_server` notes that a
+redirect has led to another server or from HTTPS to HTTP: from then on, the login isn't used, and headers that were made from it are taken out.
+
+The `CONNECT` request for a tunnel is built separately (`build_connect_request()`) and has only what is for the proxy. Its answer never gets
+into the response, and bytes that come before the tunnel is there are thrown away: whoever sits between the program and the proxy
+could have sent them.
+
+### HTTP servers (`http.sys`)
+
+`httpapi.dll` passes everything on to the driver `http.sys`, which has one
+thread for all sockets. The driver owns the connections; a program only
+gets requests from its queue. For HTTPS the driver uses `schannel`. It
+finds a certificate like Windows does, below
+`HKLM\System\CurrentControlSet\Services\HTTP\Parameters`:
+`SslSniBindingInfo\host:port` first, then `SslBindingInfo\address:port`,
+then `0.0.0.0:port`. If the certificate of a binding can't be used, no more
+general one takes its place. The keys belong to the computer
+(`CRYPT_MACHINE_KEYSET`), and can be those of the old providers or of CNG.
+If a key must not be exported, `schannel` reads its container or file
+itself.
+
+Nobody can check passwords of Windows in LSW, so the driver never reports
+a client as authenticated.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel
@@ -378,6 +661,9 @@ them. LSW adds:
   begins to wait, another thread goes on with the next requests, and the first one reports the result once the driver returns.
   Only closing a file is different: a program can count on the driver having finished when `CloseHandle()` returns, so
   later requests for the same device wait for that. File system drivers get each request in a thread of its own.
+* **Threads of drivers.** Many drivers let a thread set an event as the last thing it does and wait for that while they are
+  unloaded. The thread still has a few instructions of the driver ahead of it then. On Windows that nearly always goes well.
+  Here the code stays until the driver's threads have ended, for a second at most.
 * **Interrupt levels, DPCs, APCs** and the locks that depend on them, as far as they make
   sense for threads that the Linux scheduler can preempt at any time.
 * **Privileged instructions** are emulated if they have a meaning here, such as reading
@@ -390,6 +676,10 @@ them. LSW adds:
   (`hw=sensors` or `hw=full`). Without it, port reads return all ones, as if there was
   nothing at that port, and so does device memory; MSRs read as zero and writes are dropped.
   Drivers seldom check for errors here, because on Windows there are none.
+* **Functions that can't work here** fail, as their documentation allows, instead of ending the
+  driver: memory for registers and callbacks for crash dumps (`MmAllocateMdlForIoSpace()`,
+  `KeInitializeCrashDumpHeader()` ...), IOMMUs, `MmProtectDriverSection()`, `IoSetSystemPartition()`.
+  Entropy from a driver is accepted, but doesn't count: the random numbers are those of Linux.
 
 The security of devices: the server checks the security descriptor of a device when it's opened, for `FILE_DEVICE_SECURE_OPEN` also for names below
 the device. Services count as SYSTEM for this. The flag is only noticed if it's given to `IoCreateDevice()`, not if a driver
@@ -434,6 +724,36 @@ because `WUDFRd.sys` has made copies.
 
 A driver only gets as far in impersonating a program as both the program (`SECURITY_SQOS_PRESENT`) and the `.inf` file
 (`UmdfImpersonationLevel`) allow.
+
+### Drivers for UMDF 1 (`wudfx.dll`)
+
+Version 1 of the user-mode framework looks quite different: a driver is a COM class, whose CLSID is in the `.inf` file (`DriverCLSID`), and gets
+and implements COM interfaces. But behind the interfaces are the same queues, requests, I/O targets and memory objects. So `wudfx.dll` is a layer
+above `wudfx02000.dll`, and each object of version 1 is the context of an object of KMDF. Queues, power states, cancellation and the order in which
+objects go away are those of Microsoft's framework. `WUDFRd.sys` looks at `UmdfLibraryVersion` to decide what a driver gets. A stack can have
+drivers for both versions.
+
+What differs from version 2:
+- The input and the output of a buffered request are two buffers, as in the host process of Windows, where the driver gets copies.
+- With the locking constraint `WdfDeviceLevel`, the default, callbacks for queues, files and cancellation of a device don't run at the same time.
+  `wudfx.dll` has its own lock for that; the one of KMDF doesn't cover the same callbacks.
+- Queues with that constraint `None` are really parallel. A driver waits with functions of user mode that `ntoskrnl.exe` doesn't notice, so another
+  thread goes on with the requests before a callback starts. A program that starts an asynchronous request still waits until the callback has returned.
+- USB targets use `winusb.sys`, which the `.inf` file makes a lower filter of the device. `winusb.dll` does the work for programs and for `wudfx.dll`.
+- Drivers may let their USB device sleep while it is idle. `wineusb.sys` reports the devices that can wake up the computer, and accepts the request
+  for that, but never asks the driver to turn the device off: Linux suspends devices by itself.
+- Co-installers that update the framework (`WudfUpdate_*.dll`) aren't called, and may be missing.
+
+Many drivers for UMDF 1 are for smart card readers. Programs use these through `winscard.dll`, which on Windows asks a service. Here `winscard.dll`
+opens the devices with the interface for readers itself (`reader.c`), and named objects tell the other programs about connections, transactions and the
+protocol. That has consequences:
+- If a driver allows only one open file, only one program at a time can use the reader.
+- A program isn't told when another one has reset the card (`SCARD_W_RESET_CARD`).
+- No service always waits for a card. Some drivers, `vpcd` for one, only notice a card while somebody waits, so a program has to be in
+  `SCardGetStatusChange()` when the card arrives; most are.
+
+The documentation lists the methods of the interfaces in alphabetical order. The real order and the IIDs are from the interface definitions that
+Microsoft publishes for the metadata of the WDK (`microsoft/wdkmetadata`).
 
 ### HID minidrivers for the frameworks (`mshidkmdf.sys`, `mshidumdf.sys`)
 
@@ -533,6 +853,15 @@ the reply. The buffers stay where they are; a filter that looks into one gets it
 driver gets the memory of a program. A read or write that a filter wants to see afterwards runs
 with a private status block, and the program is told only when the filter is through.
 
+Two operations can take as long as they like while the program does something else: waiting for changes in a
+directory, and waiting for a lock with an overlapped request. The filter manager does those completely, in a
+thread of its own for each one that waits, and the program gets the result when the filters have seen it. To the
+program it is an operation of the file: events, completion ports, cancelling and the end of the thread or the
+process work as without filters.
+
+What a filter does with files itself (`FltCreateFile()`, `FltReadFile()`, `FltPerformSynchronousIo()` and so on)
+is seen by the instances below the one that it does it for, and not by that one or those above.
+
 If the process with the filters dies, programs carry on without them.
 
 What differs from Windows:
@@ -544,12 +873,17 @@ What differs from Windows:
   because they can't reach their memory.
 * The services that are part of Wine are not filtered. A filter that waited for one of them, while
   that waited for the filter, would never end.
-* When a filter or another driver reads a file or opens one itself, no filter sees that. On Windows,
-  the filters below that one do, and all of them see what other drivers do.
-* Filters can keep the locks of files themselves (`FltProcessFileLock()`). But a program that asks for
-  a lock and doesn't want to wait for it (an overlapped `LockFileEx()`) waits nevertheless.
+* What other drivers do with files (`ZwCreateFile()`, `ZwReadFile()`), no filter sees, also not if a
+  filter does it with a handle from `FltCreateFile()`. The same is true for `FltIsDirectory()`,
+  `FltQueryInformationByName()`, `FltQueryVolumeInformation()`, the functions for quotas, security and
+  extended attributes, files that are opened by their ID, `FltCreateNamedPipeFile()` and
+  `FltCreateMailslotFile()`.
 * A filter that manages oplocks itself (`FltOplockFsctrl()` and its relatives) never grants one.
-  Filters don't see requests for notifications about directories.
+* A program learns some milliseconds later about a change in a directory if a filter wants to see the
+  result. When a directory is closed, the notifications that wait for it end before the filters hear
+  that it is being closed.
+* If a 64-bit and a 32-bit filter both want to see the same notification or the same overlapped lock,
+  only the 64-bit one does.
 * There are no transactions.
 * A program that closes a file doesn't wait for the filters. They hear about it a little later, still
   in the context of the thread that had opened the file.
@@ -656,6 +990,66 @@ What differs from Windows, for all file systems:
   cache.
 * Shares can only come from the 64-bit or the 32-bit drivers, not from both at the same time.
 
+#### Storage adapters (`storport.sys`, `scsiport.sys`, `disk.sys`, `cdrom.sys`)
+
+A miniport is a driver that knows only how to handle SCSI commands. Everything else is in Microsoft's library
+`storport.sys`: it is the driver of the adapter's device for the PnP manager, asks the miniport which units there are,
+makes a device for each, queues the requests, and tells the miniport when something takes too long or goes away. LSW has a
+library with the same functions for *virtual* miniports, those without hardware. The miniport's functions are called as on
+Windows: `HwStorStartIo` with the lock or without it, depending on the synchronization that the miniport wants, and
+completed requests are finished in a DPC, never inside of the miniport's call.
+
+`scsiport.sys` is the same for older drivers: miniports for the library that Windows had before `storport.sys`, which many
+drivers of virtual CD and disk drives use. Both are built from one source; `scsiport.sys` has the older functions and rules on top of
+it. Such a miniport gets one request at a time and asks for the next one, with or without another one for the same unit
+(`NextRequest`, `NextLuRequest`), and all of its functions are called with one lock, the timer's too. Commands with and without a
+tag are never mixed on a unit. When a request takes too long, the miniport is told to reset the bus. If the miniport doesn't
+fetch the sense data of a failed command itself, the library sends it the command for that. Units are found by asking every target,
+and every logical unit of the targets that answer, who they are; `REPORT LUNS` is only for units that say that they know it.
+
+A miniport says with `Parameters\PnpInterface` in its service's registry key that the PnP manager brings its adapters, as on Windows.
+Without that it looks for them when it is loaded, once for each kind of bus, and says itself what it has found; those adapters appear as
+devices `ROOT\<service>\0000` and so on. They have to be removed before the service can be stopped. The settings below
+`Parameters\Device<n>` (`DriverParameter`, `InitiatorTargetId`, `MaximumLogicalUnit`, `DisableTaggedQueuing`, `DisableMultipleRequests`)
+are used as well. `\\.\Scsi<n>:` counts the adapters of both libraries together.
+
+There are no adapters with hardware here either: `ScsiPortGetDeviceBase()` returns nothing, reading a port gives all ones, and a bus has no
+configuration data. A miniport that looks for a real adapter finds none.
+
+`disk.sys` is the driver for units that are disks. It does what `disk.sys`, `partmgr.sys` and `volmgr.sys` do together on
+Windows: `\Device\HarddiskN\DR0` for the whole disk, and a volume `\Device\HarddiskVolumeN` for every partition in the
+table. The volumes are announced to the mount manager, which gives them letters, and the first program that opens a file
+there lets `diskfs.sys` or another file system driver mount them. A disk without a partition table gets no volume, unless
+it's a removable one, as on Windows. The numbers follow those of the disks of Linux, which no driver can write to. When a
+program changes the table, only the volumes of partitions that have changed go away. `cdrom.sys` is the same program for
+CD-ROM drives, which have no partitions.
+
+When a disk goes away, the PnP manager sends the requests about it to the mounted file system first. It writes what it
+still has in memory when the removal is an orderly one, and gives up the volume. For removable media, the file system asks
+the drive at every open whether it still has the same medium.
+
+What `disk.sys` knows about partition tables is in `ntoskrnl.exe` (`disk.c`), so that drivers for disks can use it with
+`IoReadPartitionTableEx()`, `IoWritePartitionTableEx()`, `IoVerifyPartitionTable()` etc. The latter can restore one copy of a
+GPT from the other.
+
+#### Virtual disks (`vhdmp.sys`, `virtdisk.dll`)
+
+`vhdmp.sys` is a virtual miniport for our `storport.sys`, like those of other vendors. `virtdisk.dll` opens its control
+device and passes the image's path; the driver opens the file with the rights of the program, and all further work is done with
+requests to that handle. An attached image is a unit of the adapter: `disk.sys` or `cdrom.sys` find it, look at its
+partitions, and the volumes get letters and file systems as those of any other driver's disk. The driver keeps the formats
+itself: block allocation tables, sector bitmaps for differencing disks, and for VHDX the log, which makes changes to these
+tables survive a crash. Reads and writes are done by a thread of each image, never in the dispatch routine.
+
+When the last handle is closed, an image is detached, unless the program wanted a permanent attachment. The file system
+above has to write everything before, and programs expect to be able to delete or open the file as soon as `CloseHandle()`
+returns. That's why there is `FILE_DEVICE_WAIT_CLOSE`: `NtClose()` of the last handle of a file on such a device waits for
+the driver's `IRP_MJ_CLOSE`. The server gives the program a handle to wait for in the reply to `close_handle`. Other
+devices don't have the flag, as programs could hang there when a driver does.
+
+`diskpart` checks that a disk belongs to `vhdmp.sys` before it changes anything. Nothing else can be written to: the disks
+of Linux have the same kind of names but no driver behind them that writes.
+
 #### Disks of Linux (`mountmgr.sys`)
 
 `sysfs.c` collects what sysfs and the database of udev have, which every user may read, and `harddisk.c`
@@ -688,6 +1082,30 @@ What differs from Windows:
   the keys are closed. The copy of a handle counts as a key of its own.
 * 32-bit callbacks don't see operations of 64-bit programs that have their data beyond 4 GB.
 
+### Signatures and security packages for drivers (`ci.dll`, `ksecdd.sys`)
+
+Some drivers check who has signed a program before they let it do something. The functions for this, `CiCheckSignedFile()`,
+`CiValidateFileObject()` and `CiFreePolicyInfo()`, aren't documented; ours follow what open source drivers expect from them.
+They only report a signature as valid if it is:
+
+* the digest of the file (SHA-1, SHA-256, SHA-384 or SHA-512) is the signed one, and the table of signatures is the end of the
+  file,
+* the signature is right, and so is what it says about its content,
+* the chain of certificates ends in a root that the machine trusts (`LocalMachine\Root`, which includes those of Linux) and is
+  valid for signing code, at the time that a verified time stamp says, otherwise now; and none of the machine's disallowed
+  certificates is in it.
+
+The best of several signatures counts. There are no lists of revoked certificates and no catalogs, so files of Windows that are
+only in a catalog count as not signed. Linux distributions come with the roots for web sites. Some for signing code are missing
+there (e.g. *Sectigo Public Code Signing Root R46*, *GlobalSign Code Signing Root R45*): files with such a signature aren't valid
+until somebody adds the root to `LocalMachine\Root`.
+
+The functions say nothing about the system: there is no Secure Boot here, no code integrity policy, and nothing pretends that
+there was.
+
+`ksecdd.sys` gives drivers the security packages (SSPI) of `secur32.dll`. The contexts belong to the driver host. For accounts and
+SIDs, it asks as the user of the program for which the thread works.
+
 ### Loading drivers without a service
 
 Many tools that bring a driver along write its registry key themselves and call `NtLoadDriver()`.
@@ -695,6 +1113,10 @@ Many tools that bring a driver along write its registry key themselves and call 
 enabled first) and passes the name of the key on to `services.exe`, because that is where it is decided
 which process a driver runs in. The driver becomes an entry in the list of services only when somebody
 creates a service with its name.
+
+`services.exe` waits 10 seconds for a process with drivers (`ServicesPipeTimeout`). A driver that needs longer goes on if it
+shares the process with others: the process reports it when it is loaded, and it can be stopped like any other then. The answers
+of a process come in the order of the commands; the ones that nobody waited for are read before the next command.
 
 ### USB devices (`wineusb.sys`, `usbccgp.sys`, `winusb.sys`)
 
@@ -880,6 +1302,8 @@ IPv4 and IPv6) into a flat list, sorted in the order in which they are evaluated
 looks at it when a program binds a socket, listens, accepts, connects or sends a datagram to a new address, and remembers
 which datagram conversations it has allowed, so that answers get through. When the list changes, connections that are no
 longer allowed stop until they are allowed again. Without filters, all of this is one comparison.
+Programs send and receive on connections that are allowed without asking the server; it tells them in shared memory
+when that ends (see "Fewer requests").
 
 This covers less than on Windows:
 
@@ -892,6 +1316,44 @@ This covers less than on Windows:
   If it is there, it is asked; see "Connections for drivers" below.
 * Linux has already accepted a connection when the filters see it. If they block it, the other side sees a connection that
   is closed at once, and not one that nobody answers.
+
+#### Network drivers for the framework (`netadaptercx.sys`)
+
+Newer network drivers are written for KMDF and its class extension NetAdapterCx: the driver has the device, says what
+its adapter can do, and exchanges packets with the system through rings in memory instead of lists. `wdfldr.sys` loads
+`netadaptercx.sys` when a driver asks for it. It is a driver of its own to both sides:
+
+- To the framework it is a class extension. It adds its data to the driver's devices as contexts, and follows their
+  life with the same functions as a driver would.
+- To `ndis.sys` it is a miniport for NDIS 6.30. An adapter that a client starts is registered there with the client's
+  name, address, speed and registry key. So interfaces of Linux, DHCP, filters, protocols and `nsiproxy.sys` see no difference.
+
+Each adapter has a queue for sending and one for receiving, and each queue a thread that calls the driver's `EvtPacketQueueAdvance` until there
+is nothing left to do, then switches on the driver's notification and waits.
+
+- A frame that is sent is described by fragments that point into the memory of its MDLs. If it has too many parts for the
+  driver, or if the driver wants gaps or an alignment that they do not have, it is copied.
+- For receiving, the buffers belong to the system or to the driver, which then gets each back when the last user is done with it.
+- Optional data for packets and fragments ("extensions") is found by name. Those for virtual addresses, MDLs, checksums and the return context of buffers
+  exist; asking for others fails, or finds nothing.
+
+It is an own implementation. Microsoft publishes its source under the MIT licence, but not the
+headers that it needs from Windows, among them those of the engine for its state machines and of about 30 private functions of Microsoft's `ndis.sys`.
+
+What drivers call has no names, only places in a table. The places in the source without a remark are certain, because ovpn-dco
+calls them and works. The others are marked with `unconfirmed`. A driver that calls an unknown one gets an exception, and the log says so
+(`WINEDEBUG=err+netcx`).
+
+There is no DMA, because an adapter with real hardware needs the module's access to it, and nobody has tried one.
+
+An adapter is in IP's table of interfaces as soon as it is there, not only with its first address (`nsiproxy.sys`): programs like WireGuard for
+Windows wait for that before they configure it. `ndis.sys` also makes devices and registry keys for the interfaces of Linux; it tells them apart by their GUID,
+which ends in "NetDev" in ASCII, and leaves everything else to the adapter's driver and its installation.
+
+#### CNG for drivers
+
+OpenVPN's driver encrypts with CNG at DISPATCH_LEVEL. `cng.sys` passes everything on to `bcrypt.dll` in the driver's process.
+That is a pure Windows library with Microsoft's SymCrypt (`libs/symcrypt` of Wine) in it, so no call leaves the process or goes to Unix code.
 
 #### Packets for drivers (`fwpkclnt.sys`)
 
@@ -1024,7 +1486,13 @@ that the driver has registered for data, connections and ends of connections. Da
 where Linux and the driver allow it.
 
 `netio.sys` has the functions of `iphlpapi.dll` for drivers, too: interfaces, addresses, routes, and notifications
-about them. `WskSendEx` and `WskReceiveEx`, and the registrar that connects drivers with other network modules (NMR), are missing.
+about them. `WskSendEx` and `WskReceiveEx` are missing.
+
+The Network Module Registrar (NMR), also in `netio.sys`, connects network modules with each other: drivers register as a client or
+provider of a programming interface, and each client is attached to each matching provider, no matter which of them comes first.
+Winsock Kernel is such a provider, too, so a driver can use it either with `WskRegister()` or by registering as a client of it. The
+registrar only knows the drivers in its own driver host. Drivers of the same load order group and the same width share one, others don't see
+each other.
 
 What is missing: intermediate drivers and filter drivers for NDIS 5, addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
 network cards need interrupts and DMA, so their drivers don't work at all.
@@ -1035,6 +1503,40 @@ A port that a driver makes, like those of com0com or of USB adapters, needs a nu
 that belong to a device, whether it is there or not, in the registry where Windows has it. When a device of the class "Ports" is
 installed, it gets the first free number, and gives it back when it is removed. `mountmgr.sys`, which gives numbers to the ports
 of Linux (`/dev/ttyS0`, `/dev/ttyUSB0`), leaves out those that are taken.
+
+### Classes of the Windows Runtime
+
+`dlls/appxdeploymentclient` has the parts that all of them need, and other modules take the source files with `PARENTSRC`:
+`object.c` (`IInspectable`, weak references, activation factories, events, simple properties), `result.c` (asynchronous
+operations), `vector.c` and `map.c` (lists), `wait.c`.
+
+Pictures (`Windows.Graphics.Imaging`) are in `windowscodecs.dll`, as a layer over its codecs. An encoder only remembers what it
+gets; the frame is written by `FlushAsync()` or `GoToNextFrameAsync()` in a thread of the pool. `metadatawriter.c` makes the Exif
+segment of a JPEG file from the metadata.
+
+The clipboard (`windows.applicationmodel.datatransfer.dll`) is the normal one: the content of a package is put there as soon as
+the program sets it, and only what a program makes on request waits until somebody asks. The windows for that and for notices
+about changes belong to the thread that has called, if it has a single-threaded apartment. Otherwise each has a thread of its own, so
+that a handler that waits for a lock of the program can't block the clipboard.
+
+`cryptowinrt.dll` leaves all computations to `bcrypt.dll`. What it has itself are the names of the algorithms, the counter modes for
+the derivation of keys (SP 800-108 and SP 800-56A), and a small reader and writer for DER, as `bcrypt.dll` has no functions for PKCS #1,
+PKCS #8 and X.509. `vaultcli.dll` keeps the passwords of a `PasswordVault` as generic credentials of the credential manager
+(`WindowsRuntime:<length>:<resource>/<user>`), so they are as safe as all others that programs keep there, and no safer.
+
+`windows.web.http.dll` sends requests with `winhttp.dll`, in threads of the thread pool. WinHTTP is only used for connections, TLS,
+decompression and logins. Redirects, cookies and the choice between a known length and `chunked` are its own, as programs can look at
+them and change them. A blocked call of WinHTTP can't be ended from outside, so cancelling an operation completes it at once, while the
+thread ends later without anyone noticing. A program that wants to check certificates itself must see them before anything is sent.
+WinHTTP has no such step, so there is a `HEAD /` without any data before the real request, which then uses the same connection.
+
+Programs ask for sensors, vibration motors, Bluetooth and the like at their start. They handle that there are none, but not always that
+the class is missing. So the classes are complete: `GetDefault()` gives NULL, lists are empty, `IsSupported` is FALSE, and watchers for
+Bluetooth stop at once with the error `RadioNotAvailable`. Real functions are behind MIDI (over `winmm.dll`) and the battery.
+
+`ApiInformation` says that members of classes exist only if the class is in the table `complete_types` of `dlls/wintypes/main.c`; the table
+`missing_members` has the exceptions. Classes belong there only if all their members work, because programs leave out what they are told
+is missing.
 
 ### Installing drivers (`setupapi.dll`, `newdev.dll`, `pnputil.exe`)
 
@@ -1099,6 +1601,13 @@ with `D3DCompile()` go through vkd3d's HLSL compiler, which LSW updates to a
 newer version than Proton has. `patches/vkd3d` adds arrays of resources in shader model 5.1 with indices that are
 only known at run time; programs that use wgpu with Direct3D 12 don't start without them.
 
+Games get DLSS and Reflex through NVAPI, the interface of NVIDIA's driver for Windows. dxvk-nvapi provides it on top of
+DXVK and vkd3d-proton. Programs conclude from the files in `system32` which card there is, so its DLLs are not builtin
+ones that every program finds, but in `lib/wine/nvapi`. When the launcher (`tools/nvidia.c`) sees the kernel driver of an
+NVIDIA card, proprietary or not, it makes links to them in the prefix, and to the loader of DLSS (`nvngx.dll`), which is
+part of the proprietary driver (`nvidia/wine` next to `libGLX_nvidia.so.0`), and tells DXVK not to disguise the card as
+one of AMD. Without such a card it removes the links. Files in their places that are not such links stay.
+
 `patches/dxvk` has these changes:
 
 * DXVK gives up on a graphics card that takes longer than five seconds, and most programs crash
@@ -1117,6 +1626,29 @@ only known at run time; programs that use wgpu with Direct3D 12 don't start with
   last image is shown again.
 * A minimized full screen window of Direct3D 9 has no client area. Games look at that to see that they are minimized.
 * DXVK's threads keep their DLL loaded. Programs unload `d3d9.dll` while a device is still there, and then the threads ran into code that was gone.
+* `Present1()` with dirty rectangles, where the swap chain doesn't allow it, is refused before an image is
+  taken. The next `Present()` waited for ever otherwise.
+* While one thread changes to full screen, the thread of the window doesn't wait for it. The change sends
+  messages to the window, and both waited for each other if its procedure used the swap chain.
+* Alt+Enter changes to full screen and back, unless the program refuses it with `MakeWindowAssociation()`.
+  A keyboard hook in the thread of the window does this; it sees real key strokes, not posted messages.
+* `RegisterOcclusionStatusWindow()` and `RegisterOcclusionStatusEvent()`: programs stop drawing when their
+  window is minimized and wait for this notice.
+* `IDXGIFactory1::IsCurrent()`, `GetRestrictToOutput()` and swap chain descriptions that Windows refuses.
+* Shared textures: keyed mutexes with drivers that can't share semaphores, handles with security attributes
+  (which programs need for handles that child processes inherit), and `OpenSharedResourceByName()`.
+* `d3d11.dll` and `dxgi.dll` have the D3DKMT functions of `gdi32.dll`, as on Windows.
+* Desktop duplication (`DuplicateOutput()`, `DuplicateOutput1()`), for remote control and screen recorders. It
+  reads the screen with GDI and compares it with the last image in tiles of 32x32 pixels to find what has
+  changed. There are no move rectangles, the image is always B8G8R8A8, and it is never in system memory.
+  The screen is read once per refresh, but for at most half of the time, and a third as often when nothing has
+  changed for a second. Changes of the display mode end the duplication, as on Windows.
+  On desktops that aren't on the screen it fails with `E_ACCESSDENIED`. Pointers of other processes are
+  returned as an arrow, because Wine keeps the images of cursors in the process that has loaded them.
+* There is a message or event right after `RegisterOcclusionStatusWindow()` or `RegisterOcclusionStatusEvent()`,
+  which some programs wait for before they draw.
+* `d3d11.dll` has the two functions that make devices and surfaces of the Windows Runtime. They are in `graphicscapture.dll`
+  and only use DXGI, so they are the same for DXVK and Wine's Direct3D.
 
 That compositor also puts its shaders together at run time, from functions of a compiled library.
 `d3dcompiler_47.dll` does this now: every call of a function in the graph gets registers of its own,
@@ -1124,3 +1656,30 @@ the resources get the slots that the program asked for, and the inputs and outpu
 Microsoft's linker places them, because the two shaders of a pipeline are linked one by one and
 have to agree. For the 230 functions in the two libraries of that compositor the signatures were
 the same as Microsoft's, and so were the pixels drawn with them (up to rounding).
+
+`patches/vkd3d-proton` has these:
+
+* An empty blob makes an empty pipeline library. Programs pass their cache file, which is empty at first.
+* `OpenExistingHeapFromFileMapping()` keeps the memory mapped as long as the heap exists.
+* Shared handles with a name or security attributes, and `OpenSharedHandleByName()`.
+* The index of the back buffer starts from 0 after `ResizeBuffers()`.
+
+### Screen capture
+
+`Windows.Graphics.Capture` is in `graphicscapture.dll`. Each session has a thread that reads the window with `PrintWindow()` or
+the monitor with `BitBlt()` and compares the picture with the last one in tiles. When something has changed, it makes a new
+texture that has the picture as its initial data. So it never uses the immediate context of the program's device, which other
+threads must not touch.
+
+`PrintWindow()` for windows of other processes copies what the X server has of the window. As X only keeps what is visible,
+`winex11.drv` redirects the window with XComposite when somebody reads it (automatically, so that it stays on the screen), and ends
+that ten seconds after the last reader at the earliest. The program paints what was covered until then, which doesn't raise the window.
+
+Without a monitor, `CreateForMonitor()` gives an item for all displays.
+
+A copy of the screen shows windows with the affinity `WDA_MONITOR` in black, and leaves windows with `WDA_EXCLUDEFROMCAPTURE` out:
+what is behind them is seen. `win32u` finds the areas (`get_protected_windows()`), copies the screen around them, and asks the driver for
+the picture without these windows (`GetScreenImage`). `winex11.drv` goes through the windows of the X server from the lowest to the topmost and
+draws them with XRender, with their opacity and shape. With a compositor it has the contents of all of them. Without one the windows are redirected
+as above, so the first copy after a window was covered can have black parts until the program has painted them. Other drivers don't have the
+function; there such windows are black.

@@ -105,7 +105,8 @@ chmod +x "$work/out/stage2"
 # uses, when it emulates SMAP.
 # With AVX2, threads of Mesa's software renderer fault on addresses that their
 # registers cannot give (QEMU 8.2, with and without LSW).
-accel=tcg,thread=multi cpu=max,smap=off,avx2=off
+# TB_SIZE limits the memory for translated code (MiB, up to 1024 without it).
+accel=tcg,thread=multi${TB_SIZE:+,tb-size=$TB_SIZE} cpu=max,smap=off,avx2=off
 [ -w /dev/kvm ] && accel=kvm cpu=max
 
 set +e

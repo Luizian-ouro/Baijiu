@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 16:14:02 +0000
+Subject: [PATCH] esent: Support making a database smaller.
+
+JetResizeDatabase gives free pages at the end of the file back when
+JET_paramEnableShrinkDatabase allows this. The log is started again before,
+so that a crash can't need the pages anymore.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/esent/cache.c         | 10 ++++++
+ dlls/esent/database.c      | 43 ++++++++++++++++++++---
+ dlls/esent/esent_private.h |  2 ++
+ dlls/esent/params.c        |  1 +
+ dlls/esent/space.c         | 41 ++++++++++++++++++++++
+ dlls/esent/tests/esent.c   | 71 ++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 164 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/esent/cache.c b/dlls/esent/cache.c
+index ca98e93c..d29938b1 100644
+--- a/dlls/esent/cache.c
++++ b/dlls/esent/cache.c
+@@ -615,6 +615,16 @@ void cache_drop_db( struct instance *inst, struct database *db )
+         if (page->db == db) remove_page( cache, page );
+ }
+ 
++/* forget the pages at the end of a file that will be truncated */
++void cache_drop_pages( struct database *db, ULONG first )
++{
++    struct cache *cache = &db->inst->cache;
++    struct page *page, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( page, next, &cache->lru, struct page, lru )
++        if (page->db == db && page->pgno >= first) remove_page( cache, page );
++}
++
+ /* reduce the size of the cache; no pointers to pages may be in use */
+ JET_ERR cache_trim( struct instance *inst )
+ {
+diff --git a/dlls/esent/database.c b/dlls/esent/database.c
+index 464a0733..bf2d2d80 100644
+--- a/dlls/esent/database.c
++++ b/dlls/esent/database.c
+@@ -400,6 +400,36 @@ JET_ERR WINAPI JetGrowDatabase( JET_SESID sesid, JET_DBID dbid, ULONG pages, ULO
+     return JetResizeDatabase( sesid, dbid, pages, actual, JET_bitResizeDatabaseOnlyGrow );
+ }
+ 
++/* give the free pages at the end of a file back to the system */
++static JET_ERR shrink_database( struct session *ses, struct database *db, ULONG last )
++{
++    struct instance *inst = ses->inst;
++    LARGE_INTEGER size;
++    ULONG new_last, gen = inst->log.gen;
++    JET_ERR err;
++
++    /* The pages may still be in use in the state that would be restored after a crash. */
++    if ((err = log_checkpoint( inst ))) return err;
++    if (inst->log.enabled && gen == inst->log.gen) return JET_errSuccess;  /* not possible at the moment */
++    mtr_begin( inst );
++    if ((err = space_shrink( db, last, &new_last )))
++    {
++        mtr_rollback( inst );
++        return err;
++    }
++    if ((err = mtr_commit( inst, NULL, VER_NONE, NULL ))) return err;
++    if (new_last >= db->max_pgno) return JET_errSuccess;
++    if (inst->log.enabled && (err = log_flush( inst, inst->log.base + inst->log.size, FALSE ))) return err;
++
++    TRACE( "%s: removing %lu pages after %lu\n", debugstr_w(db->path), db->max_pgno - new_last, new_last );
++    cache_drop_pages( db, new_last + 1 );
++    db->max_pgno = new_last;
++    size.QuadPart = ((ULONGLONG)new_last + 2) * db->page_size;
++    if (!SetFilePointerEx( db->file, size, NULL, FILE_BEGIN ) || !SetEndOfFile( db->file )) return error_from_win32( GetLastError() );
++    db->dirty_file = TRUE;
++    return JET_errSuccess;
++}
++
+ /***********************************************************************
+  *  JetResizeDatabase (ESENT.@)
+  */
+@@ -417,15 +447,20 @@ JET_ERR WINAPI JetResizeDatabase( JET_SESID sesid, JET_DBID dbid, ULONG target,
+     if ((err = lock_session( sesid, &ses ))) return err;
+     if (!(err = db_from_id( ses, dbid, &db )))
+     {
++        /* the numbers include the two pages of the header */
+         if (db->readonly) err = JET_errDatabaseFileReadOnly;
+-        else if (target > db->max_pgno && !(grbit & JET_bitResizeDatabaseOnlyShrink))
++        else if (target > db->max_pgno + 2 && !(grbit & JET_bitResizeDatabaseOnlyShrink))
+         {
+             mtr_begin( ses->inst );
+-            if ((err = space_grow( db, target - db->max_pgno ))) mtr_rollback( ses->inst );
++            if ((err = space_grow( db, target - db->max_pgno - 2 ))) mtr_rollback( ses->inst );
+             else err = mtr_commit( ses->inst, NULL, VER_NONE, NULL );
+         }
+-        /* the file never gets smaller, JetCompact has to be used for that */
+-        *actual = db->max_pgno;
++        else if (target < db->max_pgno + 2 && !(grbit & JET_bitResizeDatabaseOnlyGrow))
++        {
++            if (!(param_int( ses->inst, JET_paramEnableShrinkDatabase ) & JET_bitShrinkDatabaseOn)) err = JET_errFeatureNotAvailable;
++            else err = shrink_database( ses, db, target > 3 ? target - 2 : 1 );
++        }
++        *actual = db->max_pgno + 2;
+     }
+     return unlock_session( ses, err );
+ }
+diff --git a/dlls/esent/esent_private.h b/dlls/esent/esent_private.h
+index 130d1edf..d19c2160 100644
+--- a/dlls/esent/esent_private.h
++++ b/dlls/esent/esent_private.h
+@@ -316,6 +316,7 @@ void    cache_destroy( struct instance *inst );
+ JET_ERR cache_trim( struct instance *inst );
+ JET_ERR cache_flush_db( struct instance *inst, struct database *db );
+ void    cache_drop_db( struct instance *inst, struct database *db );
++void    cache_drop_pages( struct database *db, ULONG first );
+ JET_ERR page_read( struct database *db, ULONG pgno, BYTE *data );
+ JET_ERR page_get( struct database *db, ULONG pgno, struct page **ret );
+ JET_ERR page_new( struct database *db, ULONG pgno, ULONG objid, ULONG flags, struct page **ret );
+@@ -513,6 +514,7 @@ JET_ERR space_free_tree( struct database *db, ULONG fdp, ULONG objid );
+ JET_ERR space_get_info( struct tree *tree, ULONG *owned, ULONG *avail );
+ JET_ERR space_get_extents( struct tree *tree, BOOL avail, struct extent **ret, UINT *count );
+ JET_ERR space_grow( struct database *db, ULONG pages );
++JET_ERR space_shrink( struct database *db, ULONG last, ULONG *new_last );
+ BOOL    space_open_trees( struct tree *tree, struct tree trees[2], struct split_buffer buffers[2] );
+ JET_ERR space_get_header( struct tree *tree, struct space_header *hdr );
+ 
+diff --git a/dlls/esent/params.c b/dlls/esent/params.c
+index d34e8680..5afab43c 100644
+--- a/dlls/esent/params.c
++++ b/dlls/esent/params.c
+@@ -173,6 +173,7 @@ static const struct
+     [181 /* HungIOThreshold */] = { PARAM_INT, ADV | GLOBAL | GINIT, 11000, 1800000, 30000 },
+     [182 /* HungIOActions */] = { PARAM_INT, ADV | GLOBAL | GINIT, 0, 0xffff, 1 },
+     [JET_paramMinDataForXpress] = { PARAM_INT, ADV | GLOBAL | GINIT, 0, MAX_INT, 1024 },
++    [JET_paramEnableShrinkDatabase] = { PARAM_INT, INIT, 0, 0xffff, JET_bitShrinkDatabaseOff },
+     [JET_paramProcessFriendlyName] = { PARAM_STR, GLOBAL | GINIT, 0, 64, 0, L"" },
+     [JET_paramDurableCommitCallback] = { PARAM_PTR, ADV | INIT, 0, ANY, 0 },
+     [JET_paramEnableSqm] = { PARAM_INT, INIT, 0, 2, 0 },
+diff --git a/dlls/esent/space.c b/dlls/esent/space.c
+index 885d47f8..1e0a6d1e 100644
+--- a/dlls/esent/space.c
++++ b/dlls/esent/space.c
+@@ -768,6 +768,47 @@ JET_ERR space_get_info( struct tree *tree, ULONG *owned, ULONG *avail )
+     return JET_errSuccess;
+ }
+ 
++/* Take free pages at the end of a database away from it, last is the page that should become the last one.
++ * The file has to be truncated afterwards. */
++JET_ERR space_shrink( struct database *db, ULONG last, ULONG *new_last )
++{
++    struct space_header hdr;
++    struct extent *owned = NULL, *avail = NULL;
++    UINT i, j, owned_count, avail_count;
++    struct tree oe, ae;
++    ULONG count;
++    JET_ERR err;
++
++    *new_last = db->max_pgno;
++    if ((err = space_get_header( db->root, &hdr ))) return err;
++    init_space_tree( &oe, db->root, hdr.space );
++    init_space_tree( &ae, db->root, hdr.space + 1 );
++    begin_space( db );
++    if (!(err = fill_reserve( db->root, &oe )) && !(err = fill_reserve( db->root, &ae )) &&
++        !(err = space_get_extents( db->root, FALSE, &owned, &owned_count )) &&
++        !(err = space_get_extents( db->root, TRUE, &avail, &avail_count )))
++    {
++        for (i = owned_count, j = avail_count; i && j && !err; i--, j--)
++        {
++            struct extent *ext = &owned[i - 1], *hole = &avail[j - 1];
++
++            *new_last = ext->last;
++            if (hole->last != ext->last || ext->last <= last) break;
++            count = min( min( ext->count, hole->count ), ext->last - last );
++            *new_last = ext->last - count;
++            if ((err = change_extent( &ae, hole->last, 0 ))) break;
++            if (count < hole->count && (err = insert_extent( &ae, hole->last - count, hole->count - count ))) break;
++            if ((err = change_extent( &oe, ext->last, 0 ))) break;
++            if (count == ext->count) continue;
++            err = insert_extent( &oe, ext->last - count, ext->count - count );
++            break;
++        }
++    }
++    free( owned );
++    free( avail );
++    return end_space( db, err );
++}
++
+ /* add space to a database */
+ JET_ERR space_grow( struct database *db, ULONG pages )
+ {
+diff --git a/dlls/esent/tests/esent.c b/dlls/esent/tests/esent.c
+index 79e463ef..dda68363 100644
+--- a/dlls/esent/tests/esent.c
++++ b/dlls/esent/tests/esent.c
+@@ -1998,6 +1998,76 @@ static void test_compact(void)
+     free( copy );
+ }
+ 
++static void test_resize(void)
++{
++    ULONG size, disk, count, i;
++    WIN32_FILE_ATTRIBUTE_DATA attr;
++    JET_INSTANCE inst;
++    JET_SESID ses;
++    JET_DBID db;
++    JET_ERR err;
++
++    for (i = 0; i < 2; i++)
++    {
++        winetest_push_context( "%lu", i );
++        open_db( L"resize", TRUE, &inst, &ses, &db );
++        create_records( ses, db, L"first", 0, 100 );
++        ok_err( JetGetDatabaseInfoW( ses, db, &size, sizeof(size), JET_DbInfoFilesize ), JET_errSuccess );
++        ok( size == 258, "got size %lu\n", size );
++        ok_err( JetResizeDatabase( ses, db, 0, &count, JET_bitResizeDatabaseOnlyGrow | JET_bitResizeDatabaseOnlyShrink ), JET_errInvalidGrbit );
++        ok_err( JetResizeDatabase( ses, db, 2000, &count, JET_bitResizeDatabaseOnlyShrink ), JET_errSuccess );
++        ok( count == size, "got %lu pages\n", count );
++        ok_err( JetResizeDatabase( ses, db, 2000, &count, 0 ), JET_errSuccess );
++        ok( count >= 2000, "got %lu pages\n", count );
++        ok_err( JetGetDatabaseInfoW( ses, db, &size, sizeof(size), JET_DbInfoFilesize ), JET_errSuccess );
++        ok( size == count, "got size %lu\n", size );
++        ok_err( JetResizeDatabase( ses, db, 0, &count, JET_bitResizeDatabaseOnlyGrow ), JET_errSuccess );
++        ok( count == size, "got %lu pages\n", count );
++        ok_err( JetResizeDatabase( ses, db, 0, &count, 0 ), JET_errFeatureNotAvailable );
++        create_records( ses, db, L"second", 0, 2000 );
++        ok_err( JetDeleteTableW( ses, db, L"second" ), JET_errSuccess );
++        create_records( ses, db, L"third", 0, 100 );
++        close_db( inst, ses );
++
++        inst = 0;
++        ok_err( JetCreateInstanceW( &inst, L"shrink" ), JET_errSuccess );
++        ok_err( JetSetSystemParameterW( &inst, 0, JET_paramSystemPath, 0, dir ), JET_errSuccess );
++        ok_err( JetSetSystemParameterW( &inst, 0, JET_paramLogFilePath, 0, dir ), JET_errSuccess );
++        ok_err( JetSetSystemParameterW( &inst, 0, JET_paramTempPath, 0, dir ), JET_errSuccess );
++        ok_err( JetSetSystemParameterW( &inst, 0, JET_paramEnableShrinkDatabase, JET_bitShrinkDatabaseOn, NULL ), JET_errSuccess );
++        if (i) ok_err( JetSetSystemParameterW( &inst, 0, JET_paramRecovery, 0, L"off" ), JET_errSuccess );
++        ok_err( JetInit( &inst ), JET_errSuccess );
++        ok_err( JetBeginSessionW( inst, &ses, NULL, NULL ), JET_errSuccess );
++        ok_err( JetAttachDatabaseW( ses, db_path, 0 ), JET_errSuccess );
++        ok_err( JetOpenDatabaseW( ses, db_path, NULL, &db, 0 ), JET_errSuccess );
++        ok_err( JetResizeDatabase( ses, db, 0, &count, 0 ), JET_errSuccess );
++        ok( count < 1000, "got %lu pages\n", count );
++        ok_err( JetGetDatabaseInfoW( ses, db, &disk, sizeof(disk), JET_DbInfoFilesizeOnDisk ), JET_errSuccess );
++        ok( disk == count, "got %lu pages, expected %lu\n", disk, count );
++        check_records( ses, db, L"first", 1, 100 );
++        create_records( ses, db, L"second", 0, 1000 );
++        check_records( ses, db, L"second", 1, 1000 );
++        check_records( ses, db, L"third", 1, 100 );
++        ok_err( JetDeleteTableW( ses, db, L"second" ), JET_errSuccess );
++        ok_err( JetResizeDatabase( ses, db, 0, &count, JET_bitResizeDatabaseOnlyShrink ), JET_errSuccess );
++        ok( count < 1000, "got %lu pages\n", count );
++        ok_err( JetCloseDatabase( ses, db, 0 ), JET_errSuccess );
++        ok_err( JetDetachDatabaseW( ses, db_path ), JET_errSuccess );
++        check_database( ses, db_path );
++        ok( GetFileAttributesExW( db_path, GetFileExInfoStandard, &attr ), "got error %lu\n", GetLastError() );
++        ok( attr.nFileSizeLow == count * 4096, "got %lu bytes, %lu pages\n", attr.nFileSizeLow, count );
++        ok_err( JetAttachDatabaseW( ses, db_path, 0 ), JET_errSuccess );
++        ok_err( JetOpenDatabaseW( ses, db_path, NULL, &db, 0 ), JET_errSuccess );
++        check_records( ses, db, L"first", 1, 100 );
++        check_records( ses, db, L"third", 1, 100 );
++        err = JetCloseDatabase( ses, db, 0 );
++        ok_err( err, JET_errSuccess );
++        close_db( inst, ses );
++        delete_files( dir );
++        winetest_pop_context();
++    }
++}
++
+ static void copy_backup_file( JET_INSTANCE inst, const WCHAR *src, const WCHAR *dst, UINT block )
+ {
+     ULONG low = 0xdead, high = 0xdead, size, total = 0, written;
+@@ -2295,6 +2365,7 @@ START_TEST(esent)
+     test_temp_tables();
+     test_info();
+     test_compact();
++    test_resize();
+     test_backup();
+     test_snapshots();
+     test_esentutl();
+-- 
+2.43.0
+

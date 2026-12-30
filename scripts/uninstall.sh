@@ -35,6 +35,7 @@ for d in "$DESTDIR$PREFIX"/*; do
 done
 rmdir "$DESTDIR$PREFIX" 2>/dev/null || true
 
+rm -rf "$DESTDIR/usr/share/steam/compatibilitytools.d/lsw"
 rm -f "$DESTDIR/usr/bin/lsw" "$DESTDIR/usr/bin/lsw-session" \
 	"$DESTDIR/usr/lib/modules-load.d/lsw.conf" \
 	"$DESTDIR/usr/share/applications/lsw.desktop" \

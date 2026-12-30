@@ -1,0 +1,2316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 09:15:37 +0000
+Subject: [PATCH] rstrtmgr: Implement the Restart Manager.
+
+All functions were stubs that claimed success, so installers believed that
+nobody used their files, and that programs had been closed. Resources are
+stored in a volatile registry key, where a second installer can join. Users
+of a file are found by their open handles and loaded modules. A shutdown
+follows the documented phases; nothing is stopped if a restart of the system
+would be needed, or if a program refuses.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                         |    1 +
+ dlls/rstrtmgr/Makefile.in            |    3 +
+ dlls/rstrtmgr/main.c                 | 1485 +++++++++++++++++++++++++-
+ dlls/rstrtmgr/rstrtmgr.spec          |    6 +-
+ dlls/rstrtmgr/tests/Makefile.in      |    5 +
+ dlls/rstrtmgr/tests/restartmanager.c |  613 +++++++++++
+ include/restartmanager.h             |   47 +
+ 7 files changed, 2113 insertions(+), 47 deletions(-)
+ create mode 100644 dlls/rstrtmgr/tests/Makefile.in
+ create mode 100644 dlls/rstrtmgr/tests/restartmanager.c
+
+diff --git a/configure.ac b/configure.ac
+index 33b3442d..3187695a 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3257,6 +3257,7 @@ WINE_CONFIG_MAKEFILE(dlls/rsabase)
+ WINE_CONFIG_MAKEFILE(dlls/rsaenh)
+ WINE_CONFIG_MAKEFILE(dlls/rsaenh/tests)
+ WINE_CONFIG_MAKEFILE(dlls/rstrtmgr)
++WINE_CONFIG_MAKEFILE(dlls/rstrtmgr/tests)
+ WINE_CONFIG_MAKEFILE(dlls/rtscom)
+ WINE_CONFIG_MAKEFILE(dlls/rtutils)
+ WINE_CONFIG_MAKEFILE(dlls/rtworkq)
+diff --git a/dlls/rstrtmgr/Makefile.in b/dlls/rstrtmgr/Makefile.in
+index b7f6ad8a..37fdd233 100644
+--- a/dlls/rstrtmgr/Makefile.in
++++ b/dlls/rstrtmgr/Makefile.in
+@@ -1,4 +1,7 @@
+ MODULE    = rstrtmgr.dll
++IMPORTLIB = rstrtmgr
++IMPORTS   = advapi32
++DELAYIMPORTS = user32 version
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/rstrtmgr/main.c b/dlls/rstrtmgr/main.c
+index 238bcc20..5ae56d13 100644
+--- a/dlls/rstrtmgr/main.c
++++ b/dlls/rstrtmgr/main.c
+@@ -17,29 +17,407 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
++#include "winternl.h"
++#include "winreg.h"
++#include "winsvc.h"
++#include "winuser.h"
++#include "wincon.h"
++#include "winver.h"
++#include "tlhelp32.h"
++#include "ntsecapi.h"
+ #include "wine/debug.h"
+ 
+ #include "restartmanager.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(rstrtmgr);
+ 
++/* The resources of a session are stored in the registry, where other installers that join it can find them. */
++#define SESSIONS_KEY L"Software\\Microsoft\\RestartManager"
++#define MAX_SESSIONS 64
++
++#define APP_TIMEOUT     30000
++#define SERVICE_TIMEOUT 20000
++
++struct filter
++{
++    struct filter    *next;
++    RM_FILTER_ACTION  action;
++    RM_FILTER_TRIGGER trigger;
++    RM_UNIQUE_PROCESS process;
++    WCHAR             name[1];
++};
++
++struct app
++{
++    RM_PROCESS_INFO info;
++    WCHAR           path[MAX_PATH];
++    WCHAR          *cmdline;     /* for restarting it */
++    HANDLE          process;     /* during a shutdown */
++    BOOL            asked;
++    HWND           *windows;
++    UINT            window_count;
++};
++
++struct app_list
++{
++    struct app *apps;
++    UINT        count, size;
++};
++
++struct session
++{
++    LONG            refcount;
++    BOOL            primary;
++    DWORD           index;       /* number of the registry key */
++    WCHAR           key[CCH_RM_SESSION_KEY + 1];
++    HANDLE          cancel;
++    BOOL            shut_down;
++    struct filter  *filters;
++    struct app_list history;     /* what RmShutdown has dealt with */
++};
++
++static struct session *sessions[2 * MAX_SESSIONS];
++
++static CRITICAL_SECTION session_cs;
++static CRITICAL_SECTION_DEBUG session_cs_debug =
++{
++    0, 0, &session_cs,
++    { &session_cs_debug.ProcessLocksList, &session_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": session_cs") }
++};
++static CRITICAL_SECTION session_cs = { &session_cs_debug, -1, 0, 0, 0, 0 };
++
++static void free_app_list( struct app_list *list )
++{
++    UINT i;
++
++    for (i = 0; i < list->count; i++)
++    {
++        free( list->apps[i].cmdline );
++        free( list->apps[i].windows );
++        if (list->apps[i].process) CloseHandle( list->apps[i].process );
++    }
++    free( list->apps );
++    memset( list, 0, sizeof(*list) );
++}
++
++static struct app *add_app( struct app_list *list )
++{
++    struct app *apps;
++
++    if (list->count == list->size)
++    {
++        UINT size = max( 16, list->size * 2 );
++        if (!(apps = realloc( list->apps, size * sizeof(*apps) ))) return NULL;
++        list->apps = apps;
++        list->size = size;
++    }
++    memset( &list->apps[list->count], 0, sizeof(*list->apps) );
++    return &list->apps[list->count++];
++}
++
++static void release_session( struct session *session )
++{
++    struct filter *filter;
++
++    if (InterlockedDecrement( &session->refcount )) return;
++    while ((filter = session->filters))
++    {
++        session->filters = filter->next;
++        free( filter );
++    }
++    free_app_list( &session->history );
++    if (session->cancel) CloseHandle( session->cancel );
++    free( session );
++}
++
++static struct session *get_session( DWORD handle )
++{
++    struct session *session = NULL;
++
++    EnterCriticalSection( &session_cs );
++    if (handle < ARRAY_SIZE( sessions ) && (session = sessions[handle])) InterlockedIncrement( &session->refcount );
++    LeaveCriticalSection( &session_cs );
++    return session;
++}
++
++static DWORD get_primary_session( DWORD handle, struct session **session )
++{
++    if (!(*session = get_session( handle ))) return ERROR_INVALID_HANDLE;
++    if ((*session)->primary) return ERROR_SUCCESS;
++    release_session( *session );
++    return ERROR_SESSION_CREDENTIAL_CONFLICT;
++}
++
++static DWORD add_session( BOOL primary, DWORD index, const WCHAR *key, DWORD *handle )
++{
++    struct session *session;
++    DWORD i;
++
++    if (!(session = calloc( 1, sizeof(*session) ))) return ERROR_OUTOFMEMORY;
++    session->refcount = 1;
++    session->primary = primary;
++    session->index = index;
++    wcscpy( session->key, key );
++    if (!(session->cancel = CreateEventW( NULL, TRUE, FALSE, NULL )))
++    {
++        free( session );
++        return ERROR_OUTOFMEMORY;
++    }
++
++    EnterCriticalSection( &session_cs );
++    for (i = 0; i < ARRAY_SIZE( sessions ); i++) if (!sessions[i]) break;
++    if (i < ARRAY_SIZE( sessions )) sessions[i] = session;
++    LeaveCriticalSection( &session_cs );
++    if (i == ARRAY_SIZE( sessions ))
++    {
++        release_session( session );
++        return ERROR_MAX_SESSIONS_REACHED;
++    }
++    *handle = i;
++    return ERROR_SUCCESS;
++}
++
++static DWORD lock_registry( HANDLE *mutex )
++{
++    DWORD ret;
++
++    if (!(*mutex = CreateMutexW( NULL, FALSE, L"Local\\__wine_restart_manager" ))) return ERROR_WRITE_FAULT;
++    ret = WaitForSingleObject( *mutex, 10000 );
++    if (ret == WAIT_OBJECT_0 || ret == WAIT_ABANDONED) return ERROR_SUCCESS;
++    CloseHandle( *mutex );
++    return ERROR_SEM_TIMEOUT;
++}
++
++static void unlock_registry( HANDLE mutex )
++{
++    ReleaseMutex( mutex );
++    CloseHandle( mutex );
++}
++
++/* opens the key if it belongs to the session */
++static DWORD open_session_key( DWORD index, const WCHAR *session_key, HKEY *key )
++{
++    WCHAR name[64], value[CCH_RM_SESSION_KEY + 1];
++    DWORD size = sizeof(value);
++
++    swprintf( name, ARRAY_SIZE(name), SESSIONS_KEY L"\\Session%04lu", index );
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, name, 0, KEY_ALL_ACCESS, key )) return ERROR_INVALID_HANDLE;
++    if (!RegGetValueW( *key, NULL, L"SessionKey", RRF_RT_REG_SZ, NULL, value, &size ) && !wcsicmp( value, session_key ))
++        return ERROR_SUCCESS;
++    RegCloseKey( *key );
++    return ERROR_INVALID_HANDLE;
++}
++
++static void *get_value( HKEY key, const WCHAR *name, DWORD *size )
++{
++    void *data;
++
++    *size = 0;
++    if (RegQueryValueExW( key, name, NULL, NULL, NULL, size ) || !*size) return NULL;
++    if (!(data = calloc( 1, *size + 2 * sizeof(WCHAR) ))) return NULL;
++    if (!RegQueryValueExW( key, name, NULL, NULL, data, size )) return data;
++    free( data );
++    *size = 0;
++    return NULL;
++}
++
++static BOOL get_start_time( HANDLE process, FILETIME *start )
++{
++    FILETIME exit, kernel, user;
++    return GetProcessTimes( process, start, &exit, &kernel, &user );
++}
++
++/* opens a process if it's still the same one */
++static HANDLE open_process( const RM_UNIQUE_PROCESS *id, DWORD access )
++{
++    HANDLE process = OpenProcess( access | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id->dwProcessId );
++    FILETIME start;
++
++    if (!process) return NULL;
++    if (get_start_time( process, &start ) && !CompareFileTime( &start, &id->ProcessStartTime ) &&
++        WaitForSingleObject( process, 0 ) == WAIT_TIMEOUT)
++        return process;
++    CloseHandle( process );
++    SetLastError( ERROR_INVALID_PARAMETER );
++    return NULL;
++}
++
+ /***********************************************************************
+- * RmGetList (rstrtmgr.@)
++ * RmStartSession (rstrtmgr.@)
+  *
+- * Retrieve the list of all applications and services using resources registered with the Restart Manager session
++ * Start a new Restart Manager session
+  */
+-DWORD WINAPI RmGetList(DWORD dwSessionHandle, UINT *pnProcInfoNeeded, UINT *pnProcInfo,
+-                                      RM_PROCESS_INFO *rgAffectedApps[], LPDWORD lpdwRebootReasons)
+-{
+-    FIXME("%ld, %p, %p, %p, %p stub!\n", dwSessionHandle, pnProcInfoNeeded, pnProcInfo, rgAffectedApps, lpdwRebootReasons);
+-    if (pnProcInfoNeeded)
+-        *pnProcInfoNeeded = 0;
+-    if (pnProcInfo)
+-        *pnProcInfo = 0;
+-    return ERROR_SUCCESS;
++DWORD WINAPI RmStartSession( DWORD *handle, DWORD flags, WCHAR session_key[] )
++{
++    RM_UNIQUE_PROCESS owner, self;
++    HANDLE mutex, process;
++    BYTE random[RM_SESSION_KEY_LEN];
++    WCHAR name[64];
++    DWORD i, size, disposition, ret;
++    HKEY key;
++
++    TRACE( "%p, %#lx, %p\n", handle, flags, session_key );
++
++    if (!handle || !session_key) return ERROR_BAD_ARGUMENTS;
++    if (flags) WARN( "unknown flags %#lx\n", flags );
++
++    if (!RtlGenRandom( random, sizeof(random) )) return ERROR_OUTOFMEMORY;
++    for (i = 0; i < sizeof(random); i++) swprintf( session_key + 2 * i, 3, L"%02x", random[i] );
++    memset( &self, 0, sizeof(self) );
++    self.dwProcessId = GetCurrentProcessId();
++    get_start_time( GetCurrentProcess(), &self.ProcessStartTime );
++
++    if ((ret = lock_registry( &mutex ))) return ret;
++    ret = ERROR_MAX_SESSIONS_REACHED;
++    for (i = 0; i < MAX_SESSIONS; i++)
++    {
++        swprintf( name, ARRAY_SIZE(name), SESSIONS_KEY L"\\Session%04lu", i );
++        if (RegCreateKeyExW( HKEY_CURRENT_USER, name, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &key, &disposition ))
++        {
++            ret = ERROR_WRITE_FAULT;
++            break;
++        }
++        if (disposition == REG_OPENED_EXISTING_KEY)
++        {
++            size = sizeof(owner);
++            if (!RegQueryValueExW( key, L"Owner", NULL, NULL, (BYTE *)&owner, &size ) && size == sizeof(owner) &&
++                ((process = open_process( &owner, 0 )) || GetLastError() == ERROR_ACCESS_DENIED))
++            {
++                if (process) CloseHandle( process );
++                RegCloseKey( key );
++                continue;
++            }
++            /* left behind by a process that has crashed */
++            RegDeleteTreeW( key, NULL );
++        }
++        if (RegSetValueExW( key, L"Owner", 0, REG_BINARY, (BYTE *)&self, sizeof(self) ) ||
++            RegSetValueExW( key, L"SessionKey", 0, REG_SZ, (BYTE *)session_key, (CCH_RM_SESSION_KEY + 1) * sizeof(WCHAR) ))
++            ret = ERROR_WRITE_FAULT;
++        else
++            ret = add_session( TRUE, i, session_key, handle );
++        RegCloseKey( key );
++        if (ret) RegDeleteKeyW( HKEY_CURRENT_USER, name );
++        break;
++    }
++    unlock_registry( mutex );
++    TRACE( "returning %lu, handle %lu\n", ret, ret ? ~0u : *handle );
++    return ret;
++}
++
++/***********************************************************************
++ * RmJoinSession (rstrtmgr.@)
++ */
++DWORD WINAPI RmJoinSession( DWORD *handle, const WCHAR session_key[] )
++{
++    HANDLE mutex;
++    DWORD i, ret;
++    HKEY key;
++
++    TRACE( "%p, %s\n", handle, debugstr_w(session_key) );
++
++    if (!handle || !session_key) return ERROR_BAD_ARGUMENTS;
++    if (wcslen( session_key ) != CCH_RM_SESSION_KEY) return ERROR_SESSION_CREDENTIAL_CONFLICT;
++
++    if ((ret = lock_registry( &mutex ))) return ret;
++    ret = ERROR_SESSION_CREDENTIAL_CONFLICT;
++    for (i = 0; i < MAX_SESSIONS; i++)
++    {
++        if (open_session_key( i, session_key, &key )) continue;
++        RegCloseKey( key );
++        ret = add_session( FALSE, i, session_key, handle );
++        break;
++    }
++    unlock_registry( mutex );
++    return ret;
++}
++
++/***********************************************************************
++ * RmEndSession (rstrtmgr.@)
++ */
++DWORD WINAPI RmEndSession( DWORD handle )
++{
++    struct session *session = NULL;
++    WCHAR name[64];
++    HANDLE mutex;
++    DWORD ret;
++    HKEY key;
++
++    TRACE( "%lu\n", handle );
++
++    EnterCriticalSection( &session_cs );
++    if (handle < ARRAY_SIZE( sessions ))
++    {
++        session = sessions[handle];
++        sessions[handle] = NULL;
++    }
++    LeaveCriticalSection( &session_cs );
++    if (!session) return ERROR_INVALID_HANDLE;
++
++    SetEvent( session->cancel );
++    if (session->primary && !(ret = lock_registry( &mutex )))
++    {
++        if (!open_session_key( session->index, session->key, &key ))
++        {
++            RegCloseKey( key );
++            swprintf( name, ARRAY_SIZE(name), SESSIONS_KEY L"\\Session%04lu", session->index );
++            if (RegDeleteKeyW( HKEY_CURRENT_USER, name )) ret = ERROR_WRITE_FAULT;
++        }
++        unlock_registry( mutex );
++    }
++    else ret = ERROR_SUCCESS;
++    release_session( session );
++    return ret;
++}
++
++static DWORD append_strings( HKEY key, const WCHAR *name, UINT count, const WCHAR **strings, BOOL files )
++{
++    DWORD size, pos, len, ret = ERROR_SUCCESS;
++    WCHAR *data, *new_data, path[MAX_PATH], *full;
++    const WCHAR *str;
++    UINT i;
++
++    if (!count) return ERROR_SUCCESS;
++    data = get_value( key, name, &size );
++    pos = size / sizeof(WCHAR);
++    if (pos) pos--; /* the last terminator */
++    for (i = 0; i < count; i++)
++    {
++        full = NULL;
++        str = strings[i];
++        if (files && (len = GetFullPathNameW( str, ARRAY_SIZE(path), path, NULL )))
++        {
++            if (len < ARRAY_SIZE(path)) str = path;
++            else if ((full = malloc( len * sizeof(WCHAR) )) && GetFullPathNameW( strings[i], len, full, NULL )) str = full;
++        }
++        len = wcslen( str ) + 1;
++        if (len > 1)
++        {
++            if (!(new_data = realloc( data, (pos + len + 1) * sizeof(WCHAR) )))
++            {
++                free( full );
++                free( data );
++                return ERROR_OUTOFMEMORY;
++            }
++            data = new_data;
++            memcpy( data + pos, str, len * sizeof(WCHAR) );
++            pos += len;
++        }
++        free( full );
++    }
++    if (pos)
++    {
++        data[pos++] = 0;
++        if (RegSetValueExW( key, name, 0, REG_MULTI_SZ, (BYTE *)data, pos * sizeof(WCHAR) )) ret = ERROR_WRITE_FAULT;
++    }
++    free( data );
++    return ret;
+ }
+ 
+ /***********************************************************************
+@@ -47,73 +425,1092 @@ DWORD WINAPI RmGetList(DWORD dwSessionHandle, UINT *pnProcInfoNeeded, UINT *pnPr
+  *
+  * Register resources for a Restart Manager session
+  */
+-DWORD WINAPI RmRegisterResources(DWORD dwSessionHandle, UINT nFiles, LPCWSTR rgsFilenames[],
+-                                                     UINT nApplications, RM_UNIQUE_PROCESS *rgApplications,
+-                                                     UINT nServices, LPCWSTR rgsServiceNames[])
++DWORD WINAPI RmRegisterResources( DWORD handle, UINT file_count, const WCHAR *files[], UINT app_count,
++                                  RM_UNIQUE_PROCESS apps[], UINT service_count, const WCHAR *services[] )
+ {
+-    FIXME("%ld, %d, %p, %d, %p, %d, %p stub!\n", dwSessionHandle, nFiles, rgsFilenames,
+-              nApplications, rgApplications, nServices, rgsServiceNames);
+-    return ERROR_SUCCESS;
++    struct session *session;
++    RM_UNIQUE_PROCESS *data, *new_data;
++    HANDLE mutex;
++    DWORD size, ret;
++    HKEY key;
++    UINT i;
++
++    TRACE( "%lu, %u, %p, %u, %p, %u, %p\n", handle, file_count, files, app_count, apps, service_count, services );
++
++    if ((file_count && !files) || (app_count && !apps) || (service_count && !services)) return ERROR_BAD_ARGUMENTS;
++    for (i = 0; i < file_count; i++) if (!files[i]) return ERROR_BAD_ARGUMENTS;
++    for (i = 0; i < service_count; i++) if (!services[i]) return ERROR_BAD_ARGUMENTS;
++
++    if (!(session = get_session( handle ))) return ERROR_INVALID_HANDLE;
++    if ((ret = lock_registry( &mutex )))
++    {
++        release_session( session );
++        return ret;
++    }
++    if (!(ret = open_session_key( session->index, session->key, &key )))
++    {
++        ret = append_strings( key, L"RegFiles0000", file_count, files, TRUE );
++        if (!ret) ret = append_strings( key, L"RegSvcs0000", service_count, services, FALSE );
++        if (!ret && app_count)
++        {
++            data = get_value( key, L"RegProcs0000", &size );
++            if ((new_data = realloc( data, size + app_count * sizeof(*apps) )))
++            {
++                data = new_data;
++                memcpy( (BYTE *)data + size, apps, app_count * sizeof(*apps) );
++                if (RegSetValueExW( key, L"RegProcs0000", 0, REG_BINARY, (BYTE *)data, size + app_count * sizeof(*apps) ))
++                    ret = ERROR_WRITE_FAULT;
++            }
++            else ret = ERROR_OUTOFMEMORY;
++            free( data );
++        }
++        RegCloseKey( key );
++    }
++    unlock_registry( mutex );
++    release_session( session );
++    return ret;
+ }
+ 
+ /***********************************************************************
+- * RmStartSession (rstrtmgr.@)
+- *
+- * Start a new Restart Manager session
++ *  Looking for the processes that use the resources
+  */
+-DWORD WINAPI RmStartSession(DWORD *sessionhandle, DWORD flags, WCHAR sessionkey[])
++
++struct file_id
++{
++    ULONGLONG    index;
++    DWORD        volume;
++    const WCHAR *name;    /* without the directory */
++};
++
++struct search
++{
++    struct file_id *files;
++    UINT            file_count;
++    HANDLE          any_file;
++    DWORD          *pids;
++    UINT            pid_count, pid_size;
++};
++
++static BOOL has_pid( const struct search *search, DWORD pid )
+ {
+-    FIXME("%p, %ld, %p stub!\n", sessionhandle, flags, sessionkey);
+-    if (sessionhandle)
+-        *sessionhandle = 0xdeadbeef;
++    UINT i;
++
++    for (i = 0; i < search->pid_count; i++) if (search->pids[i] == pid) return TRUE;
++    return FALSE;
++}
++
++static BOOL add_pid( struct search *search, DWORD pid )
++{
++    DWORD *pids;
++
++    if (has_pid( search, pid )) return TRUE;
++    if (search->pid_count == search->pid_size)
++    {
++        UINT size = max( 32, search->pid_size * 2 );
++        if (!(pids = realloc( search->pids, size * sizeof(*pids) ))) return FALSE;
++        search->pids = pids;
++        search->pid_size = size;
++    }
++    search->pids[search->pid_count++] = pid;
++    return TRUE;
++}
++
++static BOOL is_searched_file( const struct search *search, HANDLE file )
++{
++    BY_HANDLE_FILE_INFORMATION info;
++    ULONGLONG index;
++    UINT i;
++
++    if (!GetFileInformationByHandle( file, &info )) return FALSE;
++    index = (ULONGLONG)info.nFileIndexHigh << 32 | info.nFileIndexLow;
++    for (i = 0; i < search->file_count; i++)
++        if (search->files[i].index == index && search->files[i].volume == info.dwVolumeSerialNumber) return TRUE;
++    return FALSE;
++}
++
++static HANDLE open_file_id( const WCHAR *path )
++{
++    return CreateFileW( path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
++}
++
++static DWORD find_open_handles( struct search *search )
++{
++    SYSTEM_HANDLE_INFORMATION_EX *info = NULL, *new_info;
++    ULONG size = 0x10000, needed;
++    USHORT type = 0;
++    DWORD pid = 0;
++    HANDLE process = NULL, handle;
++    NTSTATUS status;
++    ULONG_PTR i;
++
++    do
++    {
++        if (!(new_info = realloc( info, size )))
++        {
++            free( info );
++            return ERROR_OUTOFMEMORY;
++        }
++        info = new_info;
++        needed = 0;
++        status = NtQuerySystemInformation( SystemExtendedHandleInformation, info, size, &needed );
++        size = max( size * 2, needed + 0x1000 );
++    } while (status == STATUS_INFO_LENGTH_MISMATCH && size < 0x10000000);
++    if (status)
++    {
++        free( info );
++        return RtlNtStatusToDosError( status );
++    }
++
++    for (i = 0; i < info->NumberOfHandles; i++)
++    {
++        if (info->Handles[i].UniqueProcessId != GetCurrentProcessId() ||
++            info->Handles[i].HandleValue != HandleToUlong( search->any_file )) continue;
++        type = info->Handles[i].ObjectTypeIndex;
++        break;
++    }
++
++    for (i = 0; i < info->NumberOfHandles; i++)
++    {
++        const SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX *entry = &info->Handles[i];
++
++        if (entry->ObjectTypeIndex != type || has_pid( search, entry->UniqueProcessId )) continue;
++        if (entry->UniqueProcessId == GetCurrentProcessId() && entry->HandleValue == HandleToUlong( search->any_file )) continue;
++        if (entry->UniqueProcessId != pid)
++        {
++            if (process) CloseHandle( process );
++            pid = entry->UniqueProcessId;
++            process = OpenProcess( PROCESS_DUP_HANDLE, FALSE, pid );
++        }
++        if (!process) continue;
++        if (!DuplicateHandle( process, ULongToHandle( entry->HandleValue ), GetCurrentProcess(), &handle,
++                              FILE_READ_ATTRIBUTES, FALSE, 0 )) continue;
++        if (GetFileType( handle ) == FILE_TYPE_DISK && is_searched_file( search, handle )) add_pid( search, pid );
++        CloseHandle( handle );
++    }
++    if (process) CloseHandle( process );
++    free( info );
+     return ERROR_SUCCESS;
+ }
+ 
++static BOOL is_searched_module( const struct search *search, const WCHAR *path )
++{
++    const WCHAR *name = wcsrchr( path, '\\' );
++    HANDLE file;
++    BOOL ret;
++    UINT i;
++
++    name = name ? name + 1 : path;
++    for (i = 0; i < search->file_count; i++) if (!wcsicmp( search->files[i].name, name )) break;
++    if (i == search->file_count) return FALSE;
++    if ((file = open_file_id( path )) == INVALID_HANDLE_VALUE) return FALSE;
++    ret = is_searched_file( search, file );
++    CloseHandle( file );
++    return ret;
++}
++
++#ifndef _WIN64
++/* the other functions don't show the modules of 64-bit processes to 32-bit ones */
++static BOOL uses_searched_module64( const struct search *search, DWORD pid )
++{
++    struct
++    {
++        ULONG64 reserved1, peb, reserved2[2], pid, parent;
++    } info;
++    struct { USHORT len, max; ULONG pad; ULONG64 buffer; } str;
++    ULONG64 ldr, head, entry;
++    WCHAR path[MAX_PATH];
++    BOOL ret = FALSE;
++    HANDLE process;
++    void *cookie;
++    UINT count;
++
++    if (!(process = OpenProcess( PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid ))) return FALSE;
++    if (NtWow64QueryInformationProcess64( process, ProcessBasicInformation, &info, sizeof(info), NULL )) goto done;
++    if (NtWow64ReadVirtualMemory64( process, info.peb + 0x18 /* LdrData */, &ldr, sizeof(ldr), NULL )) goto done;
++    head = ldr + 0x10; /* InLoadOrderModuleList */
++    if (NtWow64ReadVirtualMemory64( process, head, &entry, sizeof(entry), NULL )) goto done;
++    Wow64DisableWow64FsRedirection( &cookie );
++    for (count = 0; !ret && entry && entry != head && count < 10000; count++)
++    {
++        if (NtWow64ReadVirtualMemory64( process, entry + 0x48 /* FullDllName */, &str, sizeof(str), NULL )) break;
++        if (str.len < sizeof(path) && !NtWow64ReadVirtualMemory64( process, str.buffer, path, str.len, NULL ))
++        {
++            path[str.len / sizeof(WCHAR)] = 0;
++            ret = is_searched_module( search, path );
++        }
++        if (NtWow64ReadVirtualMemory64( process, entry, &entry, sizeof(entry), NULL )) break;
++    }
++    Wow64RevertWow64FsRedirection( cookie );
++done:
++    CloseHandle( process );
++    return ret;
++}
++#endif
++
++static BOOL uses_searched_module( const struct search *search, DWORD pid )
++{
++    MODULEENTRY32W entry = {.dwSize = sizeof(entry)};
++    BOOL ret = FALSE;
++    HANDLE snapshot;
++
++    snapshot = CreateToolhelp32Snapshot( TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid );
++    if (snapshot == INVALID_HANDLE_VALUE)
++    {
++#ifndef _WIN64
++        return uses_searched_module64( search, pid );
++#else
++        return FALSE;
++#endif
++    }
++    if (Module32FirstW( snapshot, &entry ))
++    {
++        do ret = is_searched_module( search, entry.szExePath );
++        while (!ret && Module32NextW( snapshot, &entry ));
++    }
++    CloseHandle( snapshot );
++    return ret;
++}
++
++static void find_modules( struct search *search )
++{
++    PROCESSENTRY32W entry = {.dwSize = sizeof(entry)};
++    HANDLE snapshot = CreateToolhelp32Snapshot( TH32CS_SNAPPROCESS, 0 );
++
++    if (snapshot == INVALID_HANDLE_VALUE) return;
++    if (Process32FirstW( snapshot, &entry ))
++    {
++        do
++        {
++            if (entry.th32ProcessID && !has_pid( search, entry.th32ProcessID ) &&
++                uses_searched_module( search, entry.th32ProcessID )) add_pid( search, entry.th32ProcessID );
++        } while (Process32NextW( snapshot, &entry ));
++    }
++    CloseHandle( snapshot );
++}
++
++static DWORD find_file_users( struct search *search, const WCHAR *files )
++{
++    BY_HANDLE_FILE_INFORMATION info;
++    const WCHAR *path, *name;
++    DWORD ret = ERROR_SUCCESS;
++    UINT count = 0;
++    HANDLE file;
++
++    for (path = files; path && *path; path += wcslen( path ) + 1) count++;
++    if (!count) return ERROR_SUCCESS;
++    if (!(search->files = calloc( count, sizeof(*search->files) ))) return ERROR_OUTOFMEMORY;
++
++    for (path = files; *path; path += wcslen( path ) + 1)
++    {
++        /* what doesn't exist isn't in use */
++        if ((file = open_file_id( path )) == INVALID_HANDLE_VALUE) continue;
++        if (!GetFileInformationByHandle( file, &info ))
++        {
++            CloseHandle( file );
++            continue;
++        }
++        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
++        {
++            CloseHandle( file );
++            ret = ERROR_ACCESS_DENIED;
++            break;
++        }
++        name = wcsrchr( path, '\\' );
++        search->files[search->file_count].name = name ? name + 1 : path;
++        search->files[search->file_count].index = (ULONGLONG)info.nFileIndexHigh << 32 | info.nFileIndexLow;
++        search->files[search->file_count++].volume = info.dwVolumeSerialNumber;
++        if (search->any_file) CloseHandle( file );
++        else search->any_file = file; /* one handle stays open to learn the type of file objects */
++    }
++    if (!ret && search->file_count)
++    {
++        ret = find_open_handles( search );
++        find_modules( search );
++    }
++    if (search->any_file) CloseHandle( search->any_file );
++    free( search->files );
++    return ret;
++}
++
++struct window_search
++{
++    DWORD pid;
++    BOOL  main;
++    HWND  windows[256];
++    UINT  count;
++};
++
++static BOOL CALLBACK enum_windows_proc( HWND hwnd, LPARAM lparam )
++{
++    struct window_search *search = (struct window_search *)lparam;
++    DWORD pid;
++
++    if (!GetWindowThreadProcessId( hwnd, &pid ) || pid != search->pid) return TRUE;
++    if (IsWindowVisible( hwnd ) && !GetWindow( hwnd, GW_OWNER )) search->main = TRUE;
++    if (search->count < ARRAY_SIZE( search->windows )) search->windows[search->count++] = hwnd;
++    return TRUE;
++}
++
++static BOOL is_console_program( const WCHAR *path )
++{
++    IMAGE_DOS_HEADER dos;
++    IMAGE_NT_HEADERS32 nt; /* the subsystem is at the same place in both types */
++    BOOL ret = FALSE;
++    HANDLE file;
++    DWORD size;
++
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    if (ReadFile( file, &dos, sizeof(dos), &size, NULL ) && size == sizeof(dos) && dos.e_magic == IMAGE_DOS_SIGNATURE &&
++        SetFilePointer( file, dos.e_lfanew, NULL, FILE_BEGIN ) == dos.e_lfanew &&
++        ReadFile( file, &nt, sizeof(nt), &size, NULL ) && size == sizeof(nt) && nt.Signature == IMAGE_NT_SIGNATURE)
++        ret = nt.OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI;
++    CloseHandle( file );
++    return ret;
++}
++
++/* The prefix doesn't work without these. The desktop belongs to explorer.exe. */
++static BOOL is_critical_program( const WCHAR *path )
++{
++    static const WCHAR * const names[] =
++    {
++        L"csrss.exe", L"explorer.exe", L"lsass.exe", L"rpcss.exe", L"services.exe", L"smss.exe",
++        L"wineboot.exe", L"winedevice.exe", L"wininit.exe", L"winlogon.exe",
++    };
++    const WCHAR *name = wcsrchr( path, '\\' );
++    WCHAR dir[MAX_PATH];
++    UINT i, len;
++
++    if (!name) return FALSE;
++    len = GetWindowsDirectoryW( dir, ARRAY_SIZE(dir) );
++    if (wcsnicmp( path, dir, len ) || path[len] != '\\') return FALSE;
++    for (i = 0; i < ARRAY_SIZE(names); i++) if (!wcsicmp( name + 1, names[i] )) return TRUE;
++    return FALSE;
++}
++
++static void get_app_name( const WCHAR *path, WCHAR *name )
++{
++    const WCHAR *file = wcsrchr( path, '\\' );
++    struct { WORD language, codepage; } *lang;
++    WCHAR block[64], *desc;
++    DWORD size, handle;
++    void *info;
++    UINT len;
++
++    lstrcpynW( name, file ? file + 1 : path, CCH_RM_MAX_APP_NAME + 1 );
++    if (!(size = GetFileVersionInfoSizeW( path, &handle )) || !(info = malloc( size ))) return;
++    if (GetFileVersionInfoW( path, 0, size, info ) &&
++        VerQueryValueW( info, L"\\VarFileInfo\\Translation", (void **)&lang, &len ) && len >= sizeof(*lang))
++    {
++        swprintf( block, ARRAY_SIZE(block), L"\\StringFileInfo\\%04x%04x\\FileDescription", lang->language, lang->codepage );
++        if (VerQueryValueW( info, block, (void **)&desc, &len ) && len && *desc)
++            lstrcpynW( name, desc, CCH_RM_MAX_APP_NAME + 1 );
++    }
++    free( info );
++}
++
++/* fills in everything except what belongs to a service */
++static BOOL init_app( struct app *app, DWORD pid, DWORD owner, BOOL service, DWORD *reasons )
++{
++    struct window_search windows = {.pid = pid};
++    DWORD size, flags, session;
++    HANDLE process;
++
++    app->info.Process.dwProcessId = pid;
++    app->info.AppStatus = RmStatusRunning;
++    app->info.TSSessionID = RM_INVALID_TS_SESSION;
++    if (ProcessIdToSessionId( pid, &session )) app->info.TSSessionID = session;
++
++    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid )))
++    {
++        if (GetLastError() != ERROR_ACCESS_DENIED) return FALSE; /* it's gone */
++        app->info.ApplicationType = RmCritical;
++        *reasons |= RmRebootReasonPermissionDenied;
++        return TRUE;
++    }
++    if (WaitForSingleObject( process, 0 ) != WAIT_TIMEOUT)
++    {
++        CloseHandle( process );
++        return FALSE;
++    }
++    get_start_time( process, &app->info.Process.ProcessStartTime );
++    size = ARRAY_SIZE( app->path );
++    if (!QueryFullProcessImageNameW( process, 0, app->path, &size )) app->path[0] = 0;
++    get_app_name( app->path, app->info.strAppName );
++
++    if (is_critical_program( app->path ))
++    {
++        app->info.ApplicationType = RmCritical;
++        *reasons |= service ? RmRebootReasonCriticalService : RmRebootReasonCriticalProcess;
++    }
++    else if (pid == GetCurrentProcessId() || pid == owner)
++    {
++        app->info.ApplicationType = RmCritical;
++        *reasons |= RmRebootReasonDetectedSelf;
++    }
++    else if (service)
++    {
++        app->info.ApplicationType = RmService;
++        app->info.bRestartable = TRUE;
++    }
++    else
++    {
++        HANDLE terminate = OpenProcess( PROCESS_TERMINATE, FALSE, pid );
++
++        if (terminate) CloseHandle( terminate );
++        else if (GetLastError() == ERROR_ACCESS_DENIED) *reasons |= RmRebootReasonPermissionDenied;
++        if (ProcessIdToSessionId( GetCurrentProcessId(), &session ) && session != app->info.TSSessionID)
++            *reasons |= RmRebootReasonSessionMismatch;
++
++        EnumWindows( enum_windows_proc, (LPARAM)&windows );
++        if (windows.main) app->info.ApplicationType = RmMainWindow;
++        else if (is_console_program( app->path )) app->info.ApplicationType = RmConsole;
++        else if (windows.count) app->info.ApplicationType = RmOtherWindow;
++        else app->info.ApplicationType = RmUnknownApp;
++
++        size = 0;
++        if (SUCCEEDED(GetApplicationRestartSettings( process, NULL, &size, &flags )) && size &&
++            (app->cmdline = malloc( size * sizeof(WCHAR) )))
++        {
++            if (SUCCEEDED(GetApplicationRestartSettings( process, app->cmdline, &size, &flags )) &&
++                !(flags & RESTART_NO_PATCH))
++                app->info.bRestartable = TRUE;
++            else
++            {
++                free( app->cmdline );
++                app->cmdline = NULL;
++            }
++        }
++    }
++    CloseHandle( process );
++    return TRUE;
++}
++
++static BOOL is_registered_service( const WCHAR *services, const WCHAR *name )
++{
++    for (; services && *services; services += wcslen( services ) + 1) if (!wcsicmp( services, name )) return TRUE;
++    return FALSE;
++}
++
++static struct app *find_app( const struct app_list *list, const RM_PROCESS_INFO *info )
++{
++    UINT i;
++
++    for (i = 0; i < list->count; i++)
++        if (!memcmp( &list->apps[i].info.Process, &info->Process, sizeof(info->Process) ) &&
++            !wcsicmp( list->apps[i].info.strServiceShortName, info->strServiceShortName )) return &list->apps[i];
++    return NULL;
++}
++
++static DWORD add_services( struct search *search, const WCHAR *registered, DWORD owner, struct app_list *list, DWORD *reasons )
++{
++    ENUM_SERVICE_STATUS_PROCESSW *services = NULL;
++    DWORD size = 0, count = 0, i, ret = ERROR_SUCCESS;
++    SC_HANDLE manager;
++    struct app *app;
++
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE ))) return ERROR_SUCCESS;
++    EnumServicesStatusExW( manager, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, NULL, 0, &size, &count, NULL, NULL );
++    size += 0x1000; /* there may be a new one */
++    if ((services = malloc( size )) &&
++        EnumServicesStatusExW( manager, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, (BYTE *)services, size,
++                               &size, &count, NULL, NULL ))
++    {
++        /* all processes first, because a registered service may share its process with others */
++        for (i = 0; i < count; i++)
++            if (is_registered_service( registered, services[i].lpServiceName ) &&
++                services[i].ServiceStatusProcess.dwProcessId)
++                add_pid( search, services[i].ServiceStatusProcess.dwProcessId );
++        for (i = 0; i < count; i++)
++        {
++            DWORD pid = services[i].ServiceStatusProcess.dwProcessId;
++
++            if (!pid || !has_pid( search, pid )) continue;
++            if (!(app = add_app( list )))
++            {
++                ret = ERROR_OUTOFMEMORY;
++                break;
++            }
++            if (!init_app( app, pid, owner, TRUE, reasons ))
++            {
++                list->count--;
++                continue;
++            }
++            lstrcpynW( app->info.strAppName, services[i].lpDisplayName, ARRAY_SIZE(app->info.strAppName) );
++            lstrcpynW( app->info.strServiceShortName, services[i].lpServiceName, ARRAY_SIZE(app->info.strServiceShortName) );
++        }
++    }
++    free( services );
++    CloseServiceHandle( manager );
++    return ret;
++}
++
++/* finds everything that uses the resources now */
++static DWORD get_apps( struct session *session, struct app_list *list, DWORD *reasons )
++{
++    RM_UNIQUE_PROCESS *processes, owner = {0};
++    WCHAR *files, *services;
++    struct search search = {0};
++    DWORD ret, size, count, i;
++    struct app *app, *old;
++    HANDLE mutex, process;
++    HKEY key;
++    UINT j;
++
++    *reasons = RmRebootReasonNone;
++    if ((ret = lock_registry( &mutex ))) return ret;
++    if ((ret = open_session_key( session->index, session->key, &key )))
++    {
++        unlock_registry( mutex );
++        return ret;
++    }
++    size = sizeof(owner);
++    RegQueryValueExW( key, L"Owner", NULL, NULL, (BYTE *)&owner, &size );
++    files = get_value( key, L"RegFiles0000", &size );
++    services = get_value( key, L"RegSvcs0000", &size );
++    processes = get_value( key, L"RegProcs0000", &size );
++    count = size / sizeof(*processes);
++    RegCloseKey( key );
++    unlock_registry( mutex );
++
++    if (!(ret = find_file_users( &search, files )))
++    {
++        for (i = 0; i < count; i++)
++        {
++            if (!(process = open_process( &processes[i], 0 ))) continue;
++            add_pid( &search, processes[i].dwProcessId );
++            CloseHandle( process );
++        }
++        if (search.pid_count || services) ret = add_services( &search, services, owner.dwProcessId, list, reasons );
++    }
++    count = list->count;
++    for (i = 0; !ret && i < search.pid_count; i++)
++    {
++        for (j = 0; j < count; j++) if (list->apps[j].info.Process.dwProcessId == search.pids[i]) break;
++        if (j < count) continue; /* a service */
++        if (!(app = add_app( list ))) ret = ERROR_OUTOFMEMORY;
++        else if (!init_app( app, search.pids[i], owner.dwProcessId, FALSE, reasons )) list->count--;
++    }
++    if (!ret)
++    {
++        /* and what has happened to it before */
++        for (j = 0; j < list->count; j++)
++            if ((old = find_app( &session->history, &list->apps[j].info ))) list->apps[j].info.AppStatus = old->info.AppStatus;
++    }
++    else free_app_list( list );
++
++    free( search.pids );
++    free( files );
++    free( services );
++    free( processes );
++    return ret;
++}
++
+ /***********************************************************************
+- * RmRestart (rstrtmgr.@)
++ * RmGetList (rstrtmgr.@)
++ *
++ * Retrieve the list of all applications and services using resources registered with the Restart Manager session
+  */
+-DWORD WINAPI RmRestart(DWORD handle, DWORD flags, RM_WRITE_STATUS_CALLBACK status)
++DWORD WINAPI RmGetList( DWORD handle, UINT *needed, UINT *count, RM_PROCESS_INFO apps[], DWORD *reasons )
+ {
+-    FIXME("%lu, 0x%08lx, %p stub!\n", handle, flags, status);
+-    return ERROR_SUCCESS;
++    struct app_list list = {0};
++    struct session *session;
++    struct app *app;
++    DWORD ret;
++    UINT i;
++
++    TRACE( "%lu, %p, %p, %p, %p\n", handle, needed, count, apps, reasons );
++
++    if (!needed || !count || !reasons || (*count && !apps)) return ERROR_BAD_ARGUMENTS;
++    if (!(session = get_session( handle ))) return ERROR_INVALID_HANDLE;
++
++    if (!(ret = get_apps( session, &list, reasons )))
++    {
++        /* those that have been stopped stay in the list, for their status */
++        for (i = 0; i < session->history.count; i++)
++        {
++            if (!(session->history.apps[i].info.AppStatus & RmStatusStopped)) continue;
++            if (find_app( &list, &session->history.apps[i].info )) continue;
++            if (!(app = add_app( &list ))) break;
++            app->info = session->history.apps[i].info;
++        }
++        *needed = list.count;
++        if (*count < list.count) ret = ERROR_MORE_DATA;
++        else
++        {
++            for (i = 0; i < list.count; i++) apps[i] = list.apps[i].info;
++            *count = list.count;
++        }
++    }
++    TRACE( "returning %lu, %u processes, reasons %#lx\n", ret, list.count, *reasons );
++    free_app_list( &list );
++    release_session( session );
++    return ret;
+ }
+ 
+ /***********************************************************************
+- * RmEndSession (rstrtmgr.@)
++ *  Shutting down
+  */
+-DWORD WINAPI RmEndSession(DWORD handle)
++
++static struct filter *find_filter( struct session *session, const WCHAR *module, const RM_UNIQUE_PROCESS *process,
++                                   const WCHAR *service )
+ {
+-    FIXME("%lu stub!\n", handle);
+-    return ERROR_SUCCESS;
++    struct filter *filter;
++
++    for (filter = session->filters; filter; filter = filter->next)
++    {
++        if (module && filter->trigger == RmFilterTriggerFile && !wcsicmp( filter->name, module )) break;
++        if (process && filter->trigger == RmFilterTriggerProcess && !memcmp( &filter->process, process, sizeof(*process) )) break;
++        if (service && filter->trigger == RmFilterTriggerService && !wcsicmp( filter->name, service )) break;
++    }
++    return filter;
++}
++
++static BOOL is_masked( struct session *session, const struct app *app, RM_FILTER_ACTION action )
++{
++    const WCHAR *service = app->info.strServiceShortName;
++    struct filter *filter;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &session_cs );
++    if (service[0]) filter = find_filter( session, NULL, NULL, service );
++    else if (!(filter = find_filter( session, NULL, &app->info.Process, NULL )))
++        filter = find_filter( session, app->path, NULL, NULL );
++    /* what isn't shut down can't be restarted either */
++    if (filter) ret = filter->action == action;
++    LeaveCriticalSection( &session_cs );
++    return ret;
++}
++
++static BOOL stop_service( const struct app *app, HANDLE cancel, BOOL force )
++{
++    SERVICE_STATUS_PROCESS status;
++    SC_HANDLE manager, service;
++    DWORD size, start = GetTickCount();
++    BOOL ret = FALSE;
++
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return FALSE;
++    if ((service = OpenServiceW( manager, app->info.strServiceShortName, SERVICE_STOP | SERVICE_QUERY_STATUS )))
++    {
++        if (ControlService( service, SERVICE_CONTROL_STOP, (SERVICE_STATUS *)&status ) ||
++            GetLastError() == ERROR_SERVICE_NOT_ACTIVE || GetLastError() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
++        {
++            while (QueryServiceStatusEx( service, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof(status), &size ) &&
++                   !(ret = status.dwCurrentState == SERVICE_STOPPED))
++            {
++                if (GetTickCount() - start > SERVICE_TIMEOUT) break;
++                if (!WaitForSingleObject( cancel, 100 )) break;
++            }
++        }
++        CloseServiceHandle( service );
++    }
++    CloseServiceHandle( manager );
++    /* its process may be busy a bit longer */
++    if (ret) WaitForSingleObject( app->process, 2000 );
++    else if (force && WaitForSingleObject( cancel, 0 )) ret = TerminateProcess( app->process, 1 );
++    return ret;
++}
++
++static void find_windows( struct app *app )
++{
++    struct window_search search = {.pid = app->info.Process.dwProcessId};
++
++    EnumWindows( enum_windows_proc, (LPARAM)&search );
++    if (search.count && (app->windows = malloc( search.count * sizeof(HWND) )))
++    {
++        memcpy( app->windows, search.windows, search.count * sizeof(HWND) );
++        app->window_count = search.count;
++    }
++}
++
++/* returns FALSE if a window doesn't agree */
++static BOOL query_windows( const struct app *app )
++{
++    DWORD_PTR result;
++    UINT i;
++
++    for (i = 0; i < app->window_count; i++)
++        if (SendMessageTimeoutW( app->windows[i], WM_QUERYENDSESSION, 0, ENDSESSION_CLOSEAPP, SMTO_ABORTIFHUNG,
++                                 5000, &result ) && !result) return FALSE;
++    return TRUE; /* also if they don't respond, or are gone */
++}
++
++static void end_windows( const struct app *app, BOOL end )
++{
++    DWORD_PTR result;
++    UINT i;
++
++    for (i = 0; i < app->window_count; i++)
++        SendMessageTimeoutW( app->windows[i], WM_ENDSESSION, end, ENDSESSION_CLOSEAPP, SMTO_ABORTIFHUNG, 5000, &result );
++}
++
++static BOOL send_ctrl_c( DWORD pid )
++{
++    BOOL ret;
++    DWORD id;
++
++    /* we would have to give up our own console */
++    if (GetConsoleProcessList( &id, 1 )) return FALSE;
++    if (!AttachConsole( pid )) return FALSE;
++    SetConsoleCtrlHandler( NULL, TRUE );
++    ret = GenerateConsoleCtrlEvent( CTRL_C_EVENT, 0 );
++    Sleep( 100 ); /* until our own handler has run */
++    FreeConsole();
++    SetConsoleCtrlHandler( NULL, FALSE );
++    return ret;
++}
++
++static void report( RM_WRITE_STATUS_CALLBACK callback, UINT percent )
++{
++    if (callback) callback( percent );
+ }
+ 
+ /***********************************************************************
+  * RmShutdown (rstrtmgr.@)
+  */
+-DWORD WINAPI RmShutdown(DWORD handle, ULONG flags, RM_WRITE_STATUS_CALLBACK status)
++DWORD WINAPI RmShutdown( DWORD handle, ULONG flags, RM_WRITE_STATUS_CALLBACK callback )
+ {
+-    FIXME("%lu, 0x%08lx, %p stub!\n", handle, flags, status);
++    struct app_list list = {0};
++    struct session *session;
++    struct app *app, *old;
++    DWORD ret, reasons, start, elapsed, wait;
++    HANDLE handles[2];
++    UINT i, j;
++
++    TRACE( "%lu, %#lx, %p\n", handle, flags, callback );
++
++    if (flags & ~(RmForceShutdown | RmShutdownOnlyRegistered)) return ERROR_BAD_ARGUMENTS;
++    if ((ret = get_primary_session( handle, &session ))) return ret;
++
++    ResetEvent( session->cancel );
++    session->shut_down = TRUE;
++    report( callback, 0 );
++    if ((ret = get_apps( session, &list, &reasons ))) goto done;
++
++    if (reasons)
++    {
++        WARN( "can't be done, reasons %#lx\n", reasons );
++        ret = ERROR_FAIL_NOACTION_REBOOT;
++        goto done;
++    }
++    if (flags & RmShutdownOnlyRegistered)
++    {
++        for (i = 0; i < list.count; i++)
++        {
++            if (list.apps[i].info.bRestartable) continue;
++            WARN( "%s can't be restarted\n", debugstr_w(list.apps[i].path) );
++            ret = ERROR_FAIL_NOACTION_REBOOT;
++            goto done;
++        }
++    }
++
++    /* nothing is shut down if one of them doesn't agree */
++    for (i = 0; i < list.count; i++)
++    {
++        app = &list.apps[i];
++        app->info.AppStatus &= ~(RmStatusErrorOnStop | RmStatusShutdownMasked);
++        if (is_masked( session, app, RmNoShutdown ))
++        {
++            app->info.AppStatus |= RmStatusShutdownMasked;
++            continue;
++        }
++        if (!(app->process = open_process( &app->info.Process, PROCESS_TERMINATE )))
++        {
++            if (GetLastError() == ERROR_ACCESS_DENIED) app->info.AppStatus |= RmStatusErrorOnStop;
++            else app->info.AppStatus = RmStatusStoppedOther;
++            continue;
++        }
++        if (app->info.strServiceShortName[0]) continue;
++        find_windows( app );
++        TRACE( "asking %s, type %u, %u windows\n", debugstr_w(app->path), app->info.ApplicationType, app->window_count );
++        if (query_windows( app )) continue;
++        TRACE( "%s doesn't agree\n", debugstr_w(app->path) );
++        if (flags & RmForceShutdown) continue;
++        app->info.AppStatus |= RmStatusErrorOnStop;
++        for (;;)
++        {
++            end_windows( &list.apps[i], FALSE );
++            if (!i--) break;
++        }
++        goto update;
++    }
++    report( callback, 20 );
++
++    /* now they have to go, wait for all processes together */
++    start = GetTickCount();
++    for (i = 0; i < list.count; i++)
++    {
++        app = &list.apps[i];
++        if (!WaitForSingleObject( session->cancel, 0 )) break;
++        if (!app->process) continue;
++        if (app->info.strServiceShortName[0])
++        {
++            if (stop_service( app, session->cancel, !!(flags & RmForceShutdown) )) app->info.AppStatus = RmStatusStopped;
++            else app->info.AppStatus |= RmStatusErrorOnStop;
++        }
++        else if (app->window_count)
++        {
++            end_windows( app, TRUE );
++            app->asked = TRUE;
++        }
++        else if (app->info.ApplicationType == RmConsole && send_ctrl_c( app->info.Process.dwProcessId )) app->asked = TRUE;
++        else if (!(flags & RmForceShutdown)) app->info.AppStatus |= RmStatusErrorOnStop;
++        report( callback, 20 + 30 * (i + 1) / list.count );
++    }
++
++    handles[0] = session->cancel;
++    for (i = 0; i < list.count; i++)
++    {
++        app = &list.apps[i];
++        if (!app->process || (app->info.AppStatus & (RmStatusStopped | RmStatusErrorOnStop))) continue;
++        handles[1] = app->process;
++        if (app->window_count && (wait = WaitForMultipleObjects( 2, handles, FALSE, 1000 )) == WAIT_TIMEOUT)
++        {
++            for (j = 0; j < app->window_count; j++)
++                if (!GetWindow( app->windows[j], GW_OWNER )) PostMessageW( app->windows[j], WM_CLOSE, 0, 0 );
++        }
++        elapsed = GetTickCount() - start;
++        wait = WaitForMultipleObjects( 2, handles, FALSE, app->asked && elapsed < APP_TIMEOUT ? APP_TIMEOUT - elapsed : 0 );
++        if (wait == WAIT_OBJECT_0) break;
++        if (wait == WAIT_TIMEOUT && (flags & RmForceShutdown))
++        {
++            WARN( "terminating %s\n", debugstr_w(app->path) );
++            if (TerminateProcess( app->process, 1 )) wait = WaitForSingleObject( app->process, 5000 ) ? WAIT_TIMEOUT : WAIT_OBJECT_0 + 1;
++        }
++        if (wait == WAIT_OBJECT_0 + 1) app->info.AppStatus = RmStatusStopped;
++        else app->info.AppStatus |= RmStatusErrorOnStop;
++        report( callback, 50 + 50 * (i + 1) / list.count );
++    }
++
++update:
++    if (!WaitForSingleObject( session->cancel, 0 )) ret = ERROR_CANCELLED;
++    for (i = 0; i < list.count; i++)
++    {
++        app = &list.apps[i];
++        if (!ret && (app->info.AppStatus & RmStatusErrorOnStop)) ret = ERROR_FAIL_SHUTDOWN;
++        if (app->process) CloseHandle( app->process );
++        app->process = NULL;
++        free( app->windows );
++        app->windows = NULL;
++        if ((old = find_app( &session->history, &app->info ))) free( old->cmdline );
++        else if (!(old = add_app( &session->history ))) continue;
++        *old = *app;
++        app->cmdline = NULL;
++    }
++    report( callback, 100 );
++
++done:
++    TRACE( "returning %lu\n", ret );
++    free_app_list( &list );
++    release_session( session );
++    return ret;
++}
++
++static BOOL restart_service( const WCHAR *name )
++{
++    SC_HANDLE manager, service;
++    BOOL ret = FALSE;
++
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return FALSE;
++    if ((service = OpenServiceW( manager, name, SERVICE_START )))
++    {
++        ret = StartServiceW( service, 0, NULL ) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
++        CloseServiceHandle( service );
++    }
++    CloseServiceHandle( manager );
++    return ret;
++}
++
++static BOOL restart_app( const struct app *app )
++{
++    PROCESS_INFORMATION info;
++    STARTUPINFOW startup = {.cb = sizeof(startup)};
++    WCHAR *cmdline;
++    BOOL ret;
++
++    if (!(cmdline = malloc( (wcslen( app->path ) + wcslen( app->cmdline ) + 4) * sizeof(WCHAR) ))) return FALSE;
++    wcscpy( cmdline, L"\"" );
++    wcscat( cmdline, app->path );
++    wcscat( cmdline, L"\" " );
++    wcscat( cmdline, app->cmdline );
++    ret = CreateProcessW( app->path, cmdline, NULL, NULL, FALSE,
++                          app->info.ApplicationType == RmConsole ? CREATE_NEW_CONSOLE : 0, NULL, NULL, &startup, &info );
++    free( cmdline );
++    if (!ret) return FALSE;
++    CloseHandle( info.hThread );
++    CloseHandle( info.hProcess );
++    return TRUE;
++}
++
++/***********************************************************************
++ * RmRestart (rstrtmgr.@)
++ */
++DWORD WINAPI RmRestart( DWORD handle, DWORD flags, RM_WRITE_STATUS_CALLBACK callback )
++{
++    struct session *session;
++    struct app *app;
++    DWORD ret;
++    BOOL ok;
++    UINT i;
++
++    TRACE( "%lu, %#lx, %p\n", handle, flags, callback );
++
++    if ((ret = get_primary_session( handle, &session ))) return ret;
++    if (!session->shut_down)
++    {
++        release_session( session );
++        return ERROR_REQUEST_OUT_OF_SEQUENCE;
++    }
++
++    ResetEvent( session->cancel );
++    report( callback, 0 );
++    for (i = 0; i < session->history.count; i++)
++    {
++        app = &session->history.apps[i];
++        if (!WaitForSingleObject( session->cancel, 0 ))
++        {
++            ret = ERROR_CANCELLED;
++            break;
++        }
++        if (!(app->info.AppStatus & RmStatusStopped) || (app->info.AppStatus & RmStatusRestarted)) continue;
++        if (!app->info.bRestartable) continue;
++        app->info.AppStatus &= ~(RmStatusErrorOnRestart | RmStatusRestartMasked);
++        if (is_masked( session, app, RmNoRestart ))
++        {
++            app->info.AppStatus |= RmStatusRestartMasked;
++            continue;
++        }
++        if (app->info.strServiceShortName[0]) ok = restart_service( app->info.strServiceShortName );
++        else ok = restart_app( app );
++        app->info.AppStatus |= ok ? RmStatusRestarted : RmStatusErrorOnRestart;
++        if (!ok) ret = ERROR_FAIL_RESTART;
++        report( callback, 100 * (i + 1) / session->history.count );
++    }
++    if (!ret) report( callback, 100 );
++    release_session( session );
++    return ret;
++}
++
++/***********************************************************************
++ * RmCancelCurrentTask (rstrtmgr.@)
++ */
++DWORD WINAPI RmCancelCurrentTask( DWORD handle )
++{
++    struct session *session;
++    DWORD ret;
++
++    TRACE( "%lu\n", handle );
++
++    if ((ret = get_primary_session( handle, &session ))) return ret;
++    SetEvent( session->cancel );
++    release_session( session );
+     return ERROR_SUCCESS;
+ }
+ 
+ /***********************************************************************
+  * RmAddFilter (rstrtmgr.@)
+  */
+-DWORD WINAPI RmAddFilter(DWORD handle, LPCWSTR moduleName, RM_UNIQUE_PROCESS *process,
+-                         LPCWSTR serviceShortName, RM_FILTER_ACTION filter)
++DWORD WINAPI RmAddFilter( DWORD handle, const WCHAR *module, RM_UNIQUE_PROCESS *process, const WCHAR *service,
++                          RM_FILTER_ACTION action )
+ {
+-    FIXME("%lu, %s %p %s 0x%08x stub!\n", handle, debugstr_w(moduleName), process,
+-        debugstr_w(serviceShortName), filter);
+-    return ERROR_SUCCESS;
++    const WCHAR *name = module ? module : service ? service : L"";
++    struct session *session;
++    struct filter *filter;
++    DWORD ret;
++
++    TRACE( "%lu, %s, %p, %s, %#x\n", handle, debugstr_w(module), process, debugstr_w(service), action );
++
++    if (!!module + !!process + !!service != 1) return ERROR_BAD_ARGUMENTS;
++    if (action != RmNoRestart && action != RmNoShutdown) return ERROR_BAD_ARGUMENTS;
++    if ((ret = get_primary_session( handle, &session ))) return ret;
++
++    EnterCriticalSection( &session_cs );
++    if ((filter = find_filter( session, module, process, service ))) filter->action = action;
++    else if ((filter = calloc( 1, FIELD_OFFSET( struct filter, name[wcslen( name ) + 1] ))))
++    {
++        filter->action = action;
++        filter->trigger = module ? RmFilterTriggerFile : process ? RmFilterTriggerProcess : RmFilterTriggerService;
++        if (process) filter->process = *process;
++        wcscpy( filter->name, name );
++        filter->next = session->filters;
++        session->filters = filter;
++    }
++    else ret = ERROR_OUTOFMEMORY;
++    LeaveCriticalSection( &session_cs );
++    release_session( session );
++    return ret;
+ }
+ 
+ /***********************************************************************
+  * RmRemoveFilter (rstrtmgr.@)
+  */
+-DWORD WINAPI RmRemoveFilter(DWORD handle, LPCWSTR moduleName, RM_UNIQUE_PROCESS *process,
+-                            LPCWSTR serviceShortName)
++DWORD WINAPI RmRemoveFilter( DWORD handle, const WCHAR *module, RM_UNIQUE_PROCESS *process, const WCHAR *service )
+ {
+-    FIXME("%lu, %s %p %s stub!\n", handle, debugstr_w(moduleName), process,
+-        debugstr_w(serviceShortName));
+-    return ERROR_SUCCESS;
++    struct filter *filter, **ptr;
++    struct session *session;
++    DWORD ret;
++
++    TRACE( "%lu, %s, %p, %s\n", handle, debugstr_w(module), process, debugstr_w(service) );
++
++    if (!!module + !!process + !!service != 1) return ERROR_BAD_ARGUMENTS;
++    if ((ret = get_primary_session( handle, &session ))) return ret;
++
++    EnterCriticalSection( &session_cs );
++    if ((filter = find_filter( session, module, process, service )))
++    {
++        for (ptr = &session->filters; *ptr != filter; ptr = &(*ptr)->next) ;
++        *ptr = filter->next;
++        free( filter );
++    }
++    else ret = ERROR_FILE_NOT_FOUND;
++    LeaveCriticalSection( &session_cs );
++    release_session( session );
++    return ret;
++}
++
++/***********************************************************************
++ * RmGetFilterList (rstrtmgr.@)
++ */
++DWORD WINAPI RmGetFilterList( DWORD handle, BYTE *buffer, DWORD size, DWORD *needed )
++{
++    struct session *session;
++    struct filter *filter;
++    RM_FILTER_INFO *info;
++    DWORD ret, total = 0, len, entry_size;
++    WCHAR *name;
++
++    TRACE( "%lu, %p, %lu, %p\n", handle, buffer, size, needed );
++
++    if (size && !buffer) return ERROR_BAD_ARGUMENTS;
++    if ((ret = get_primary_session( handle, &session ))) return ret;
++
++    EnterCriticalSection( &session_cs );
++#define ENTRY_SIZE(filter) ((sizeof(RM_FILTER_INFO) + (wcslen( (filter)->name ) + 1) * sizeof(WCHAR) + 7) & ~7)
++    for (filter = session->filters; filter; filter = filter->next) total += ENTRY_SIZE( filter );
++    if (needed) *needed = total;
++    if (!needed || size < total) ret = ERROR_MORE_DATA;
++    else for (filter = session->filters; filter; filter = filter->next)
++    {
++        entry_size = ENTRY_SIZE( filter );
++        info = (RM_FILTER_INFO *)buffer;
++        memset( info, 0, sizeof(*info) );
++        info->FilterAction = filter->action;
++        info->FilterTrigger = filter->trigger;
++        info->cbNextOffset = filter->next ? entry_size : 0;
++        if (filter->trigger == RmFilterTriggerProcess) info->Process = filter->process;
++        else
++        {
++            len = (wcslen( filter->name ) + 1) * sizeof(WCHAR);
++            name = (WCHAR *)(info + 1);
++            memcpy( name, filter->name, len );
++            if (filter->trigger == RmFilterTriggerFile) info->strFilename = name;
++            else info->strServiceShortName = name;
++        }
++        buffer += entry_size;
++    }
++#undef ENTRY_SIZE
++    LeaveCriticalSection( &session_cs );
++    release_session( session );
++    return ret;
+ }
+diff --git a/dlls/rstrtmgr/rstrtmgr.spec b/dlls/rstrtmgr/rstrtmgr.spec
+index fed3b26a..1072cf5e 100644
+--- a/dlls/rstrtmgr/rstrtmgr.spec
++++ b/dlls/rstrtmgr/rstrtmgr.spec
+@@ -1,9 +1,9 @@
+ @ stdcall RmAddFilter(long wstr ptr wstr long)
+-@ stub RmCancelCurrentTask
++@ stdcall RmCancelCurrentTask(long)
+ @ stdcall RmEndSession(long)
+-@ stub RmGetFilterList
++@ stdcall RmGetFilterList(long ptr long ptr)
+ @ stdcall RmGetList(long ptr ptr ptr ptr)
+-@ stub RmJoinSession
++@ stdcall RmJoinSession(ptr wstr)
+ @ stdcall RmRegisterResources(long long ptr long ptr long ptr)
+ @ stdcall RmRemoveFilter(long wstr ptr wstr)
+ @ stub RmReserveHeap
+diff --git a/dlls/rstrtmgr/tests/Makefile.in b/dlls/rstrtmgr/tests/Makefile.in
+new file mode 100644
+index 00000000..664a76ee
+--- /dev/null
++++ b/dlls/rstrtmgr/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = rstrtmgr.dll
++IMPORTS   = rstrtmgr user32 advapi32
++
++SOURCES = \
++	restartmanager.c
+diff --git a/dlls/rstrtmgr/tests/restartmanager.c b/dlls/rstrtmgr/tests/restartmanager.c
+new file mode 100644
+index 00000000..4cc3acfa
+--- /dev/null
++++ b/dlls/rstrtmgr/tests/restartmanager.c
+@@ -0,0 +1,613 @@
++/*
++ * Restart Manager tests
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winuser.h"
++#include "winsvc.h"
++#include "restartmanager.h"
++
++#include "wine/test.h"
++
++static char **test_argv;
++static WCHAR test_file[MAX_PATH];
++static const WCHAR service_name[] = L"WineRmTestService";
++
++/* what the child processes do */
++
++static BOOL veto, ends;
++
++static LRESULT CALLBACK child_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
++{
++    if (msg == WM_QUERYENDSESSION && (lp & ENDSESSION_CLOSEAPP) && veto) return FALSE;
++    if (msg == WM_CLOSE && veto) return 0;
++    if (msg == WM_ENDSESSION && wp && ends) PostQuitMessage( 0 );
++    if (msg == WM_DESTROY) PostQuitMessage( 0 );
++    return DefWindowProcA( hwnd, msg, wp, lp );
++}
++
++static HANDLE open_test_file( const char *name )
++{
++    return CreateFileA( name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
++}
++
++static void child_process( const char *mode, const char *name )
++{
++    HANDLE ready = OpenEventA( EVENT_MODIFY_STATE, FALSE, "wine_rm_test_ready" );
++    HANDLE file = open_test_file( name );
++    MSG msg;
++
++    if (!strcmp( mode, "window" ) || !strcmp( mode, "ends" ) || !strcmp( mode, "veto" ))
++    {
++        WNDCLASSA cls = {.lpfnWndProc = child_window_proc, .lpszClassName = "wine_rm_test"};
++
++        veto = !strcmp( mode, "veto" );
++        ends = !strcmp( mode, "ends" );
++        RegisterClassA( &cls );
++        CreateWindowA( "wine_rm_test", "test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 100, 100, NULL, NULL, NULL, NULL );
++        SetEvent( ready );
++        SetTimer( NULL, 0, 60000, NULL );
++        while (GetMessageA( &msg, NULL, 0, 0 ) && msg.message != WM_TIMER) DispatchMessageA( &msg );
++    }
++    else
++    {
++        SetEvent( ready );
++        Sleep( 60000 );
++    }
++    CloseHandle( file );
++}
++
++static SERVICE_STATUS_HANDLE service_handle;
++static HANDLE service_stop;
++static char *service_file;
++
++static void set_service_state( DWORD state )
++{
++    SERVICE_STATUS status = {SERVICE_WIN32_OWN_PROCESS, state, SERVICE_ACCEPT_STOP};
++    SetServiceStatus( service_handle, &status );
++}
++
++static DWORD WINAPI service_control( DWORD control, DWORD type, void *data, void *context )
++{
++    if (control == SERVICE_CONTROL_STOP) SetEvent( service_stop );
++    return NO_ERROR;
++}
++
++static void WINAPI service_main( DWORD argc, WCHAR **argv )
++{
++    HANDLE file = open_test_file( service_file );
++
++    service_handle = RegisterServiceCtrlHandlerExW( service_name, service_control, NULL );
++    set_service_state( SERVICE_RUNNING );
++    WaitForSingleObject( service_stop, 60000 );
++    CloseHandle( file );
++    set_service_state( SERVICE_STOPPED );
++}
++
++static void service_process( char *name )
++{
++    SERVICE_TABLE_ENTRYW table[] = {{(WCHAR *)service_name, service_main}, {NULL}};
++
++    service_file = name;
++    service_stop = CreateEventW( NULL, TRUE, FALSE, NULL );
++    StartServiceCtrlDispatcherW( table );
++}
++
++/* the parent */
++
++static BOOL start_child( const char *exe, const char *mode, DWORD flags, PROCESS_INFORMATION *info )
++{
++    HANDLE ready = CreateEventA( NULL, FALSE, FALSE, "wine_rm_test_ready" );
++    STARTUPINFOA startup = {.cb = sizeof(startup)};
++    char cmdline[3 * MAX_PATH];
++    DWORD ret;
++
++    sprintf( cmdline, "\"%s\" restartmanager %s \"%ls\"", exe, mode, test_file );
++    ret = CreateProcessA( exe, cmdline, NULL, NULL, FALSE, flags, NULL, NULL, &startup, info );
++    ok( ret, "got error %lu\n", GetLastError() );
++    if (ret)
++    {
++        ret = WaitForSingleObject( ready, 20000 );
++        ok( !ret, "got %lu\n", ret );
++    }
++    CloseHandle( ready );
++    return !ret;
++}
++
++static void end_child( PROCESS_INFORMATION *info, BOOL running )
++{
++    DWORD ret = WaitForSingleObject( info->hProcess, running ? 0 : 5000 );
++
++    ok( ret == (running ? WAIT_TIMEOUT : WAIT_OBJECT_0), "got %lu\n", ret );
++    if (ret) TerminateProcess( info->hProcess, 0 );
++    WaitForSingleObject( info->hProcess, 5000 );
++    CloseHandle( info->hProcess );
++    CloseHandle( info->hThread );
++}
++
++static DWORD start_session( const WCHAR *file )
++{
++    WCHAR key[CCH_RM_SESSION_KEY + 1];
++    DWORD ret, session = ~0u;
++
++    ret = RmStartSession( &session, 0, key );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmRegisterResources( session, 1, &file, 0, NULL, 0, NULL );
++    ok( !ret, "got %lu\n", ret );
++    return session;
++}
++
++static void test_sessions(void)
++{
++    WCHAR key[CCH_RM_SESSION_KEY + 1], key2[CCH_RM_SESSION_KEY + 1], dir[MAX_PATH];
++    const WCHAR *names[1];
++    DWORD ret, session, session2, joined, reasons;
++    RM_PROCESS_INFO info[4];
++    UINT needed, count, i;
++
++    ret = RmStartSession( NULL, 0, key );
++    ok( ret == ERROR_BAD_ARGUMENTS, "got %lu\n", ret );
++    ret = RmStartSession( &session, 0, NULL );
++    ok( ret == ERROR_BAD_ARGUMENTS, "got %lu\n", ret );
++    ret = RmEndSession( 0xdeadbeef );
++    ok( ret == ERROR_INVALID_HANDLE, "got %lu\n", ret );
++    count = 0;
++    ret = RmGetList( 0xdeadbeef, &needed, &count, NULL, &reasons );
++    ok( ret == ERROR_INVALID_HANDLE, "got %lu\n", ret );
++
++    ret = RmStartSession( &session, 0, key );
++    ok( !ret, "got %lu\n", ret );
++    ok( wcslen( key ) == CCH_RM_SESSION_KEY, "got %s\n", debugstr_w(key) );
++    ret = RmStartSession( &session2, 0, key2 );
++    ok( !ret, "got %lu\n", ret );
++    ok( session != session2, "got %lu twice\n", session );
++    ok( wcscmp( key, key2 ), "got the same key\n" );
++    ret = RmEndSession( session2 );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmEndSession( session2 );
++    ok( ret == ERROR_INVALID_HANDLE, "got %lu\n", ret );
++    ret = RmJoinSession( &joined, key2 );
++    ok( ret == ERROR_SESSION_CREDENTIAL_CONFLICT, "got %lu\n", ret );
++
++    needed = count = 0xdead;
++    ret = RmGetList( session, NULL, &count, info, &reasons );
++    ok( ret == ERROR_BAD_ARGUMENTS, "got %lu\n", ret );
++    ret = RmGetList( session, &needed, &count, NULL, &reasons );
++    ok( ret == ERROR_BAD_ARGUMENTS, "got %lu\n", ret );
++    count = ARRAY_SIZE(info);
++    reasons = 0xdeadbeef;
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( !ret, "got %lu\n", ret );
++    ok( !needed && !count, "got %u, %u\n", needed, count );
++    ok( reasons == RmRebootReasonNone, "got %#lx\n", reasons );
++    ret = RmRestart( session, 0, NULL );
++    ok( ret == ERROR_REQUEST_OUT_OF_SEQUENCE, "got %lu\n", ret );
++    ret = RmRegisterResources( session, 1, NULL, 0, NULL, 0, NULL );
++    ok( ret == ERROR_BAD_ARGUMENTS, "got %lu\n", ret );
++    ret = RmCancelCurrentTask( session );
++    ok( !ret, "got %lu\n", ret );
++
++    /* a second installer */
++    ret = RmJoinSession( NULL, key );
++    ok( ret == ERROR_BAD_ARGUMENTS, "got %lu\n", ret );
++    ret = RmJoinSession( &joined, key );
++    ok( !ret, "got %lu\n", ret );
++    ok( joined != session, "got the same handle\n" );
++    names[0] = test_file;
++    ret = RmRegisterResources( joined, 1, names, 0, NULL, 0, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmShutdown( joined, 0, NULL );
++    ok( ret == ERROR_SESSION_CREDENTIAL_CONFLICT, "got %lu\n", ret );
++    ret = RmAddFilter( joined, test_file, NULL, NULL, RmNoRestart );
++    ok( ret == ERROR_SESSION_CREDENTIAL_CONFLICT, "got %lu\n", ret );
++    ret = RmEndSession( joined );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmJoinSession( &joined, key );
++    ok( !ret, "got %lu\n", ret );
++
++    GetTempPathW( ARRAY_SIZE(dir), dir );
++    names[0] = dir;
++    ret = RmRegisterResources( session, 1, names, 0, NULL, 0, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( ret == ERROR_ACCESS_DENIED, "got %lu\n", ret );
++    ret = RmEndSession( session );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmGetList( joined, &needed, &count, info, &reasons );
++    ok( ret == ERROR_INVALID_HANDLE, "got %lu\n", ret );
++    ret = RmEndSession( joined );
++    ok( !ret, "got %lu\n", ret );
++
++    for (i = 0; i < 70; i++) if ((ret = RmStartSession( &session, 0, key ))) break;
++    ok( ret == ERROR_MAX_SESSIONS_REACHED, "got %lu\n", ret );
++    ok( i > 32 && i <= 64, "got %u sessions\n", i );
++    while (i--) RmEndSession( i );
++    ret = RmStartSession( &session, 0, key );
++    ok( !ret, "got %lu\n", ret );
++    RmEndSession( session );
++}
++
++static void test_filters(void)
++{
++    DWORD ret, session = start_session( test_file ), size;
++    RM_UNIQUE_PROCESS process = {1234, {5, 6}};
++    RM_FILTER_INFO *info;
++    BYTE buffer[1024];
++
++    ret = RmAddFilter( session, NULL, NULL, NULL, RmNoRestart );
++    ok( ret == ERROR_BAD_ARGUMENTS, "got %lu\n", ret );
++    ret = RmAddFilter( session, test_file, &process, NULL, RmNoRestart );
++    ok( ret == ERROR_BAD_ARGUMENTS, "got %lu\n", ret );
++    ret = RmAddFilter( session, test_file, NULL, NULL, RmInvalidFilterAction );
++    ok( ret == ERROR_BAD_ARGUMENTS, "got %lu\n", ret );
++    ret = RmGetFilterList( session, buffer, sizeof(buffer), &size );
++    ok( !ret, "got %lu\n", ret );
++    ok( !size, "got %lu\n", size );
++
++    ret = RmAddFilter( session, L"c:\\test.exe", NULL, NULL, RmNoRestart );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmAddFilter( session, L"C:\\Test.exe", NULL, NULL, RmNoShutdown );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmAddFilter( session, NULL, &process, NULL, RmNoRestart );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmGetFilterList( session, NULL, 0, &size );
++    ok( ret == ERROR_MORE_DATA, "got %lu\n", ret );
++    ok( size > 2 * sizeof(*info) && size < sizeof(buffer), "got %lu\n", size );
++    ret = RmGetFilterList( session, buffer, size, &size );
++    ok( !ret, "got %lu\n", ret );
++    info = (RM_FILTER_INFO *)buffer;
++    if (info->FilterTrigger == RmFilterTriggerProcess)
++    {
++        ok( info->FilterAction == RmNoRestart, "got %#x\n", info->FilterAction );
++        ok( !memcmp( &info->Process, &process, sizeof(process) ), "wrong process\n" );
++        ok( info->cbNextOffset, "no next one\n" );
++        info = (RM_FILTER_INFO *)(buffer + info->cbNextOffset);
++    }
++    ok( info->FilterTrigger == RmFilterTriggerFile, "got %#x\n", info->FilterTrigger );
++    ok( info->FilterAction == RmNoShutdown, "got %#x\n", info->FilterAction );
++    ok( !wcsicmp( info->strFilename, L"c:\\test.exe" ), "got %s\n", debugstr_w(info->strFilename) );
++
++    ret = RmRemoveFilter( session, NULL, &process, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmRemoveFilter( session, NULL, &process, NULL );
++    ok( ret == ERROR_FILE_NOT_FOUND || ret == ERROR_INVALID_FUNCTION, "got %lu\n", ret );
++    ret = RmRemoveFilter( session, L"c:\\test.exe", NULL, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmGetFilterList( session, buffer, sizeof(buffer), &size );
++    ok( !ret, "got %lu\n", ret );
++    ok( !size, "got %lu\n", size );
++    RmEndSession( session );
++}
++
++static void test_self(void)
++{
++    DWORD ret, session = start_session( test_file ), reasons;
++    RM_PROCESS_INFO info[4];
++    UINT needed, count;
++    HANDLE file;
++
++    count = ARRAY_SIZE(info);
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( !ret, "got %lu\n", ret );
++    ok( !needed && !count, "got %u, %u\n", needed, count );
++
++    file = CreateFileW( test_file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
++    count = 0;
++    ret = RmGetList( session, &needed, &count, NULL, &reasons );
++    ok( ret == ERROR_MORE_DATA, "got %lu\n", ret );
++    ok( needed == 1, "got %u\n", needed );
++    count = ARRAY_SIZE(info);
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( !ret, "got %lu\n", ret );
++    ok( needed == 1 && count == 1, "got %u, %u\n", needed, count );
++    ok( info[0].Process.dwProcessId == GetCurrentProcessId(), "got %#lx\n", info[0].Process.dwProcessId );
++    ok( reasons == RmRebootReasonDetectedSelf, "got %#lx\n", reasons );
++    ok( info[0].ApplicationType == RmCritical, "got %u\n", info[0].ApplicationType );
++    ok( !info[0].bRestartable, "got %d\n", info[0].bRestartable );
++    ret = RmShutdown( session, RmForceShutdown, NULL );
++    ok( ret == ERROR_FAIL_NOACTION_REBOOT, "got %lu\n", ret );
++    CloseHandle( file );
++    RmEndSession( session );
++}
++
++static UINT last_percent;
++
++static void CDECL status_callback( UINT percent )
++{
++    ok( percent >= last_percent && percent <= 100, "got %u after %u\n", percent, last_percent );
++    last_percent = percent;
++}
++
++static void test_shutdown(void)
++{
++    FILETIME start, exit, kernel, user;
++    PROCESS_INFORMATION child, child2;
++    RM_PROCESS_INFO info[4];
++    DWORD ret, session, reasons;
++    RM_UNIQUE_PROCESS process;
++    UINT needed, count, i;
++
++    if (!start_child( test_argv[0], "window", 0, &child )) return;
++    GetProcessTimes( child.hProcess, &start, &exit, &kernel, &user );
++    session = start_session( test_file );
++    count = ARRAY_SIZE(info);
++    memset( info, 0xcc, sizeof(info) );
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( !ret, "got %lu\n", ret );
++    ok( needed == 1 && count == 1, "got %u, %u\n", needed, count );
++    ok( reasons == RmRebootReasonNone, "got %#lx\n", reasons );
++    ok( info[0].Process.dwProcessId == child.dwProcessId, "got %#lx\n", info[0].Process.dwProcessId );
++    ok( !CompareFileTime( &info[0].Process.ProcessStartTime, &start ), "wrong time\n" );
++    ok( info[0].strAppName[0], "no name\n" );
++    ok( !info[0].strServiceShortName[0], "got %s\n", debugstr_w(info[0].strServiceShortName) );
++    ok( info[0].ApplicationType == RmMainWindow, "got %u\n", info[0].ApplicationType );
++    ok( info[0].AppStatus == RmStatusRunning, "got %#lx\n", info[0].AppStatus );
++    ok( info[0].TSSessionID != RM_INVALID_TS_SESSION, "got no session\n" );
++    ok( !info[0].bRestartable, "got %d\n", info[0].bRestartable );
++    process = info[0].Process;
++
++    ret = RmShutdown( session, RmShutdownOnlyRegistered, NULL );
++    ok( ret == ERROR_FAIL_NOACTION_REBOOT, "got %lu\n", ret );
++    ret = RmAddFilter( session, NULL, &process, NULL, RmNoShutdown );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmShutdown( session, 0, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ret = WaitForSingleObject( child.hProcess, 0 );
++    ok( ret == WAIT_TIMEOUT, "got %lu\n", ret );
++    count = ARRAY_SIZE(info);
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( !ret && count == 1, "got %lu, %u\n", ret, count );
++    ok( info[0].AppStatus == (RmStatusRunning | RmStatusShutdownMasked), "got %#lx\n", info[0].AppStatus );
++    ret = RmRemoveFilter( session, NULL, &process, NULL );
++    ok( !ret, "got %lu\n", ret );
++
++    last_percent = 0;
++    ret = RmShutdown( session, 0, status_callback );
++    ok( !ret, "got %lu\n", ret );
++    ok( last_percent == 100, "got %u\n", last_percent );
++    end_child( &child, FALSE );
++    count = ARRAY_SIZE(info);
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( !ret && count == 1, "got %lu, %u\n", ret, count );
++    ok( info[0].AppStatus == RmStatusStopped, "got %#lx\n", info[0].AppStatus );
++    ok( !memcmp( &info[0].Process, &process, sizeof(process) ), "wrong process\n" );
++    ret = RmRestart( session, 0, NULL );
++    ok( !ret, "got %lu\n", ret );
++    RmEndSession( session );
++
++    /* nothing happens if one of them doesn't agree */
++    if (!start_child( test_argv[0], "ends", 0, &child )) return;
++    if (!start_child( test_argv[0], "veto", 0, &child2 )) return;
++    session = start_session( test_file );
++    ret = RmShutdown( session, 0, NULL );
++    ok( ret == ERROR_FAIL_SHUTDOWN, "got %lu\n", ret );
++    count = ARRAY_SIZE(info);
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( !ret && count == 2, "got %lu, %u\n", ret, count );
++    for (i = 0; i < count; i++)
++    {
++        if (info[i].Process.dwProcessId == child.dwProcessId)
++            ok( info[i].AppStatus == RmStatusRunning, "got %#lx\n", info[i].AppStatus );
++        else
++            ok( info[i].AppStatus == (RmStatusRunning | RmStatusErrorOnStop), "got %#lx\n", info[i].AppStatus );
++    }
++    if (winetest_interactive)
++    {
++        /* this takes 30 seconds */
++        ret = RmShutdown( session, RmForceShutdown, NULL );
++        ok( !ret, "got %lu\n", ret );
++        end_child( &child, FALSE );
++        end_child( &child2, FALSE );
++    }
++    else
++    {
++        ret = RmRegisterResources( session, 0, NULL, 0, NULL, 0, NULL );
++        ok( !ret, "got %lu\n", ret );
++        end_child( &child2, TRUE );
++        ret = RmShutdown( session, 0, NULL );
++        ok( !ret, "got %lu\n", ret );
++        end_child( &child, FALSE );
++    }
++    RmEndSession( session );
++
++    /* one without a window can only be terminated */
++    if (!start_child( test_argv[0], "nothing", DETACHED_PROCESS, &child )) return;
++    session = start_session( test_file );
++    ret = RmShutdown( session, 0, NULL );
++    ok( ret == ERROR_FAIL_SHUTDOWN, "got %lu\n", ret );
++    ret = WaitForSingleObject( child.hProcess, 0 );
++    ok( ret == WAIT_TIMEOUT, "got %lu\n", ret );
++    ret = RmShutdown( session, RmForceShutdown, NULL );
++    ok( !ret, "got %lu\n", ret );
++    end_child( &child, FALSE );
++    RmEndSession( session );
++}
++
++static void test_program_file(void)
++{
++    char dir[MAX_PATH], copy[MAX_PATH];
++    WCHAR copyW[MAX_PATH], sysdir[MAX_PATH];
++    STARTUPINFOW startup = {.cb = sizeof(startup)};
++    PROCESS_INFORMATION child;
++    RM_PROCESS_INFO info[4];
++    DWORD ret, session, reasons;
++    UINT needed, count;
++    BOOL is_wow64;
++    void *cookie;
++
++    GetTempPathA( ARRAY_SIZE(dir), dir );
++    sprintf( copy, "%srmcopy.exe", dir );
++    MultiByteToWideChar( CP_ACP, 0, copy, -1, copyW, ARRAY_SIZE(copyW) );
++    ret = CopyFileA( test_argv[0], copy, FALSE );
++    ok( ret, "got error %lu\n", GetLastError() );
++    if (!start_child( copy, "nothing", DETACHED_PROCESS, &child )) return;
++    session = start_session( copyW );
++    count = ARRAY_SIZE(info);
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( !ret, "got %lu\n", ret );
++    ok( needed == 1 && count == 1, "got %u, %u\n", needed, count );
++    ok( info[0].Process.dwProcessId == child.dwProcessId, "got %#lx\n", info[0].Process.dwProcessId );
++    ok( info[0].ApplicationType == RmConsole, "got %u\n", info[0].ApplicationType );
++    ok( !wcscmp( info[0].strAppName, L"rmcopy.exe" ), "got %s\n", debugstr_w(info[0].strAppName) );
++    RmEndSession( session );
++    end_child( &child, TRUE );
++
++    /* a 64-bit program */
++    if (IsWow64Process( GetCurrentProcess(), &is_wow64 ) && is_wow64)
++    {
++        GetSystemDirectoryW( sysdir, ARRAY_SIZE(sysdir) );
++        wcscat( sysdir, L"\\notepad.exe" );
++        Wow64DisableWow64FsRedirection( &cookie );
++        ret = CopyFileW( sysdir, copyW, FALSE );
++        Wow64RevertWow64FsRedirection( cookie );
++        ok( ret, "got error %lu\n", GetLastError() );
++        ret = CreateProcessW( copyW, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child );
++        ok( ret, "got error %lu\n", GetLastError() );
++        if (ret)
++        {
++            WaitForInputIdle( child.hProcess, 10000 );
++            session = start_session( copyW );
++            count = ARRAY_SIZE(info);
++            ret = RmGetList( session, &needed, &count, info, &reasons );
++            ok( !ret, "got %lu\n", ret );
++            ok( needed == 1 && count == 1, "got %u, %u\n", needed, count );
++            ok( info[0].Process.dwProcessId == child.dwProcessId, "got %#lx\n", info[0].Process.dwProcessId );
++            RmEndSession( session );
++            end_child( &child, TRUE );
++        }
++    }
++    ret = DeleteFileA( copy );
++    ok( ret, "got error %lu\n", GetLastError() );
++}
++
++static DWORD get_service_state( SC_HANDLE service )
++{
++    SERVICE_STATUS status = {0};
++    QueryServiceStatus( service, &status );
++    return status.dwCurrentState;
++}
++
++static void test_service(void)
++{
++    SC_HANDLE manager, service;
++    WCHAR cmdline[3 * MAX_PATH];
++    RM_PROCESS_INFO info[4];
++    DWORD ret, session, reasons;
++    const WCHAR *names[1] = {service_name};
++    WCHAR key[CCH_RM_SESSION_KEY + 1];
++    UINT needed, count, i, pass;
++
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_ALL_ACCESS )))
++    {
++        skip( "can't create services, error %lu\n", GetLastError() );
++        return;
++    }
++    swprintf( cmdline, ARRAY_SIZE(cmdline), L"\"%hs\" restartmanager service \"%s\"", test_argv[0], test_file );
++    service = CreateServiceW( manager, service_name, L"Wine test service", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
++                              SERVICE_DEMAND_START, SERVICE_ERROR_IGNORE, cmdline, NULL, NULL, NULL, NULL, NULL );
++    ok( service != NULL, "got error %lu\n", GetLastError() );
++    if (!service) goto done;
++    ret = StartServiceW( service, 0, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    for (i = 0; i < 100 && get_service_state( service ) != SERVICE_RUNNING; i++) Sleep( 100 );
++    ok( get_service_state( service ) == SERVICE_RUNNING, "got %lu\n", get_service_state( service ) );
++
++    /* found by its file, and by its name */
++    for (pass = 0; pass < 2; pass++)
++    {
++        if (!pass) session = start_session( test_file );
++        else
++        {
++            ret = RmStartSession( &session, 0, key );
++            ok( !ret, "got %lu\n", ret );
++            ret = RmRegisterResources( session, 0, NULL, 0, NULL, 1, names );
++            ok( !ret, "got %lu\n", ret );
++        }
++        count = ARRAY_SIZE(info);
++        ret = RmGetList( session, &needed, &count, info, &reasons );
++        ok( !ret, "got %lu\n", ret );
++        ok( needed == 1 && count == 1, "got %u, %u\n", needed, count );
++        ok( reasons == RmRebootReasonNone, "got %#lx\n", reasons );
++        ok( info[0].ApplicationType == RmService, "got %u\n", info[0].ApplicationType );
++        ok( !wcscmp( info[0].strServiceShortName, service_name ), "got %s\n", debugstr_w(info[0].strServiceShortName) );
++        ok( !wcscmp( info[0].strAppName, L"Wine test service" ), "got %s\n", debugstr_w(info[0].strAppName) );
++        ok( info[0].bRestartable, "got %d\n", info[0].bRestartable );
++
++        ret = RmShutdown( session, 0, NULL );
++        ok( !ret, "got %lu\n", ret );
++        ok( get_service_state( service ) == SERVICE_STOPPED, "got %lu\n", get_service_state( service ) );
++        ret = RmRestart( session, 0, NULL );
++        ok( !ret, "got %lu\n", ret );
++        for (i = 0; i < 100 && get_service_state( service ) != SERVICE_RUNNING; i++) Sleep( 100 );
++        ok( get_service_state( service ) == SERVICE_RUNNING, "got %lu\n", get_service_state( service ) );
++        RmEndSession( session );
++    }
++
++    /* and one that shall not be restarted */
++    session = start_session( test_file );
++    ret = RmAddFilter( session, NULL, NULL, service_name, RmNoRestart );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmShutdown( session, 0, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ret = RmRestart( session, 0, NULL );
++    ok( !ret, "got %lu\n", ret );
++    ok( get_service_state( service ) == SERVICE_STOPPED, "got %lu\n", get_service_state( service ) );
++    count = ARRAY_SIZE(info);
++    ret = RmGetList( session, &needed, &count, info, &reasons );
++    ok( !ret && count == 1, "got %lu, %u\n", ret, count );
++    ok( info[0].AppStatus == (RmStatusStopped | RmStatusRestartMasked), "got %#lx\n", info[0].AppStatus );
++    RmEndSession( session );
++
++    DeleteService( service );
++    CloseServiceHandle( service );
++done:
++    CloseServiceHandle( manager );
++}
++
++START_TEST(restartmanager)
++{
++    WCHAR dir[MAX_PATH];
++    int argc = winetest_get_mainargs( &test_argv );
++    HANDLE file;
++
++    if (argc >= 4)
++    {
++        if (!strcmp( test_argv[2], "service" )) service_process( test_argv[3] );
++        else child_process( test_argv[2], test_argv[3] );
++        return;
++    }
++
++    GetTempPathW( ARRAY_SIZE(dir), dir );
++    GetTempFileNameW( dir, L"rmt", 0, test_file );
++    file = CreateFileW( test_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++
++    test_sessions();
++    test_filters();
++    test_self();
++    test_shutdown();
++    test_program_file();
++    test_service();
++
++    DeleteFileW( test_file );
++}
+diff --git a/include/restartmanager.h b/include/restartmanager.h
+index ca5f9be7..84e7d715 100644
+--- a/include/restartmanager.h
++++ b/include/restartmanager.h
+@@ -40,6 +40,30 @@ typedef enum  {
+     RmCritical = 1000
+ } RM_APP_TYPE;
+ 
++typedef enum _RM_APP_STATUS {
++    RmStatusUnknown        = 0x0000,
++    RmStatusRunning        = 0x0001,
++    RmStatusStopped        = 0x0002,
++    RmStatusStoppedOther   = 0x0004,
++    RmStatusRestarted      = 0x0008,
++    RmStatusErrorOnStop    = 0x0010,
++    RmStatusErrorOnRestart = 0x0020,
++    RmStatusShutdownMasked = 0x0040,
++    RmStatusRestartMasked  = 0x0080
++} RM_APP_STATUS;
++
++typedef enum _RM_SHUTDOWN_TYPE {
++    RmForceShutdown          = 0x0001,
++    RmShutdownOnlyRegistered = 0x0010
++} RM_SHUTDOWN_TYPE;
++
++typedef enum _RM_FILTER_TRIGGER {
++    RmFilterTriggerInvalid = 0,
++    RmFilterTriggerFile,
++    RmFilterTriggerProcess,
++    RmFilterTriggerService
++} RM_FILTER_TRIGGER;
++
+ typedef enum _RM_REBOOT_REASON {
+     RmRebootReasonNone             = 0x0000,
+     RmRebootReasonPermissionDenied = 0x0001,
+@@ -70,8 +94,31 @@ typedef struct {
+     BOOL bRestartable;
+ } RM_PROCESS_INFO, *PRM_PROCESS_INFO;
+ 
++typedef struct _RM_FILTER_INFO {
++    RM_FILTER_ACTION FilterAction;
++    RM_FILTER_TRIGGER FilterTrigger;
++    DWORD cbNextOffset;
++    __C89_NAMELESS union {
++        LPWSTR strFilename;
++        RM_UNIQUE_PROCESS Process;
++        LPWSTR strServiceShortName;
++    } __C89_NAMELESSUNIONNAME;
++} RM_FILTER_INFO, *PRM_FILTER_INFO;
++
+ typedef void (CDECL *RM_WRITE_STATUS_CALLBACK)(UINT);
+ 
++DWORD WINAPI RmAddFilter(DWORD,LPCWSTR,RM_UNIQUE_PROCESS*,LPCWSTR,RM_FILTER_ACTION);
++DWORD WINAPI RmCancelCurrentTask(DWORD);
++DWORD WINAPI RmEndSession(DWORD);
++DWORD WINAPI RmGetFilterList(DWORD,PBYTE,DWORD,LPDWORD);
++DWORD WINAPI RmGetList(DWORD,UINT*,UINT*,RM_PROCESS_INFO[],LPDWORD);
++DWORD WINAPI RmJoinSession(DWORD*,const WCHAR[]);
++DWORD WINAPI RmRegisterResources(DWORD,UINT,LPCWSTR[],UINT,RM_UNIQUE_PROCESS[],UINT,LPCWSTR[]);
++DWORD WINAPI RmRemoveFilter(DWORD,LPCWSTR,RM_UNIQUE_PROCESS*,LPCWSTR);
++DWORD WINAPI RmRestart(DWORD,DWORD,RM_WRITE_STATUS_CALLBACK);
++DWORD WINAPI RmShutdown(DWORD,ULONG,RM_WRITE_STATUS_CALLBACK);
++DWORD WINAPI RmStartSession(DWORD*,DWORD,WCHAR[]);
++
+ #ifdef __cplusplus
+ }
+ #endif
+-- 
+2.43.0
+

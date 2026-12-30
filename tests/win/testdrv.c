@@ -1039,6 +1039,47 @@ static void NTAPI owned_thread(void *context)
 	/* returning ends the thread */
 }
 
+/* a filter for a device of another process stays when the file is closed that it was found with */
+static void test_foreign_device(void)
+{
+	UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\Nsi");
+	DEVICE_OBJECT *foreign, *above, *lower;
+	FILE_OBJECT *file;
+	void *blocks[128];
+	NTSTATUS status;
+	int i, round;
+
+	for (round = 0; round < 2; round++) {
+		status = IoGetDeviceObjectPointer(&name, FILE_READ_ATTRIBUTES, &file, &foreign);
+		CHECK(!status);
+		if (status)
+			return;
+		CHECK(!IoCreateDevice(device->DriverObject, 0, NULL, foreign->DeviceType, 0, FALSE, &above));
+		lower = IoAttachDeviceToDeviceStack(above, foreign);
+		CHECK(lower == foreign);
+		if (round)
+			ObReferenceObject(foreign);
+		ObDereferenceObject(file);
+		for (i = 0; i < ARRAYSIZE(blocks); i++) {
+			blocks[i] = ExAllocatePoolWithTag(NonPagedPool, 256 + i * 16, 'tseT');
+			if (blocks[i])
+				RtlFillMemory(blocks[i], 256 + i * 16, 0xcc);
+		}
+		CHECK(foreign->Type == IO_TYPE_DEVICE && foreign->AttachedDevice == above);
+		CHECK(IoGetAttachedDevice(foreign) == above);
+		for (i = 0; i < ARRAYSIZE(blocks); i++)
+			if (blocks[i])
+				ExFreePoolWithTag(blocks[i], 'tseT');
+		if (foreign->AttachedDevice == above)
+			IoDetachDevice(foreign);
+		if (round) {
+			CHECK(foreign->Type == IO_TYPE_DEVICE && !foreign->AttachedDevice);
+			ObDereferenceObject(foreign);
+		}
+		IoDeleteDevice(above);
+	}
+}
+
 static void test_newest_system(void)
 {
 	FN(NTSTATUS, MmAdvanceMdl, (MDL *, ULONG));
@@ -1268,6 +1309,7 @@ static void NTAPI self_test(void *context)
 	test_newer_system();
 	test_files();
 	test_newest_system();
+	test_foreign_device();
 	test_debug_print();
 	KeSetEvent(context, IO_NO_INCREMENT, FALSE);
 	PsTerminateSystemThread(STATUS_SUCCESS);
@@ -2200,9 +2242,24 @@ static BOOLEAN create_named_event(void)
 	return TRUE;
 }
 
+/* many drivers do it like this, but usually the thread is faster */
+static void NTAPI slow_thread(void *context)
+{
+	KeSetEvent(&done, 0, FALSE);
+	KeStallExecutionProcessor(50000);
+	PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
 /* a driver that takes its time and doesn't expect to be started twice */
 static void NTAPI twin_unload(DRIVER_OBJECT *driver)
 {
+	HANDLE handle;
+
+	KeInitializeEvent(&done, NotificationEvent, FALSE);
+	if (!PsCreateSystemThread(&handle, THREAD_ALL_ACCESS, NULL, NULL, NULL, slow_thread, NULL)) {
+		KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
+		ZwClose(handle);
+	}
 	IoDeleteDevice(device);
 }
 

@@ -45,10 +45,14 @@ static KEVENT queue_event, thread_done;
 static UINT64 seen[64];		/* flows, to know what comes first */
 static ULONG seen_count;
 
-static void failed(NTSTATUS status)
+static void failed_at(NTSTATUS status, ULONG line, ULONG stream_flags)
 {
-	InterlockedCompareExchange(&state.last_error, status, 0);
+	if (InterlockedCompareExchange(&state.last_error, status, 0))
+		return;
+	state.line = line;
+	state.stream_flags = stream_flags;
 }
+#define failed(status) failed_at(status, __LINE__, 0)
 
 /* is it the first time? */
 static BOOLEAN is_new(UINT64 flow, UINT32 direction)
@@ -113,7 +117,7 @@ static void inject_text(const char *data, UINT64 flow, UINT32 callout, UINT16 la
 			return;
 		FwpsFreeNetBufferList0(text->list);
 	}
-	failed(status);
+	failed_at(status, __LINE__, flags);
 	IoFreeMdl(text->mdl);
 	ExFreePoolWithTag(text, TAG);
 }
@@ -140,8 +144,11 @@ static void do_work(struct work *work)
 		if (status && work->list)
 			FwpsDiscardClonedStreamData0(work->list, 0, FALSE);
 	}
+	/* when the program has closed its socket in the meantime, nobody wants to know that the other side is done */
+	if (status == STATUS_NOT_FOUND && !work->size && (work->stream_flags & FWPS_STREAM_FLAG_RECEIVE_DISCONNECT))
+		status = STATUS_SUCCESS;
 	if (status)
-		failed(status);
+		failed_at(status, __LINE__, work->stream_flags);
 	ExFreePoolWithTag(work, TAG);
 }
 

@@ -2,7 +2,8 @@
 /*
  * The part that Microsoft's linker puts in front of a driver for the framework
  * (WdfDriverEntry.lib): it binds the driver to the framework.  The driver has
- * its DriverEntry, as usual.
+ * its DriverEntry, as usual.  Those that need an extension of the framework
+ * define CLASS_BIND_INFO, a pointer to what they say about it.
  */
 #include <ntifs.h>
 #include <ntddk.h>
@@ -32,6 +33,8 @@ typedef struct {
 
 NTSTATUS NTAPI WdfVersionBind(DRIVER_OBJECT *, UNICODE_STRING *, BIND_INFO *, WDF_DRIVER_GLOBALS **);
 NTSTATUS NTAPI WdfVersionUnbind(UNICODE_STRING *, BIND_INFO *, WDF_DRIVER_GLOBALS *);
+NTSTATUS NTAPI WdfVersionBindClass(BIND_INFO *, WDF_DRIVER_GLOBALS *, void *);
+void NTAPI WdfVersionUnbindClass(BIND_INFO *, WDF_DRIVER_GLOBALS *, void *);
 NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path);
 
 const WDFFUNC *WdfFunctions;
@@ -56,11 +59,19 @@ static WCHAR registry_path_buffer[260];
 static UNICODE_STRING registry_path = { 0, sizeof(registry_path_buffer), registry_path_buffer };
 static PDRIVER_UNLOAD driver_unload;
 
+static void unbind(void)
+{
+#ifdef CLASS_BIND_INFO
+	WdfVersionUnbindClass(&bind_info, WdfDriverGlobals, CLASS_BIND_INFO);
+#endif
+	WdfVersionUnbind(&registry_path, &bind_info, WdfDriverGlobals);
+}
+
 static void NTAPI wdf_unload(DRIVER_OBJECT *driver)
 {
 	if (driver_unload)
 		driver_unload(driver);
-	WdfVersionUnbind(&registry_path, &bind_info, WdfDriverGlobals);
+	unbind();
 }
 
 NTSTATUS NTAPI WdfDriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
@@ -71,9 +82,16 @@ NTSTATUS NTAPI WdfDriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 	status = WdfVersionBind(driver, &registry_path, &bind_info, &WdfDriverGlobals);
 	if (status)
 		return status;
-	status = DriverEntry(driver, path);
+#ifdef CLASS_BIND_INFO
+	status = WdfVersionBindClass(&bind_info, WdfDriverGlobals, CLASS_BIND_INFO);
 	if (!NT_SUCCESS(status)) {
 		WdfVersionUnbind(&registry_path, &bind_info, WdfDriverGlobals);
+		return status;
+	}
+#endif
+	status = DriverEntry(driver, path);
+	if (!NT_SUCCESS(status)) {
+		unbind();
 		return status;
 	}
 	if (WdfDriverGlobals->DisplaceDriverUnload) {

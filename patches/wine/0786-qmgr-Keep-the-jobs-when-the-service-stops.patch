@@ -1,0 +1,568 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 20:32:29 +0000
+Subject: [PATCH] qmgr: Keep the jobs when the service stops.
+
+Windows stores the jobs of BITS until a program completes or cancels them.
+Programs start a job, end, and look for it later.  The service now writes
+each job to the registry when it changes, except for the credentials, and
+starts by itself as long as jobs are waiting or running.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/qmgr/Makefile.in |   3 +-
+ dlls/qmgr/job.c       |  11 +-
+ dlls/qmgr/qmgr.c      |   8 +-
+ dlls/qmgr/qmgr.h      |   6 +
+ dlls/qmgr/service.c   |   1 +
+ dlls/qmgr/store.c     | 410 ++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 436 insertions(+), 3 deletions(-)
+ create mode 100644 dlls/qmgr/store.c
+
+diff --git a/dlls/qmgr/Makefile.in b/dlls/qmgr/Makefile.in
+index 6ff7af03..924da676 100644
+--- a/dlls/qmgr/Makefile.in
++++ b/dlls/qmgr/Makefile.in
+@@ -12,4 +12,5 @@ SOURCES = \
+ 	qmgr.c \
+ 	qmgr_local.idl \
+ 	rsrc.rc \
+-	service.c
++	service.c \
++	store.c
+diff --git a/dlls/qmgr/job.c b/dlls/qmgr/job.c
+index 6145fe68..88acb039 100644
+--- a/dlls/qmgr/job.c
++++ b/dlls/qmgr/job.c
+@@ -64,6 +64,8 @@ static BOOL stop_job(BackgroundCopyJobImpl *job, BG_JOB_STATE state)
+     LeaveCriticalSection(&globalMgr.cs);
+ 
+     if (active) WaitForSingleObject(job->done, INFINITE);
++    if (is_job_done(job)) forget_job(job);
++    else save_job(job);
+     return TRUE;
+ }
+ 
+@@ -313,8 +315,12 @@ static ULONG WINAPI BackgroundCopyJob_AddRef(IBackgroundCopyJob4 *iface)
+ static ULONG WINAPI BackgroundCopyJob_Release(IBackgroundCopyJob4 *iface)
+ {
+     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+-    ULONG i, j, ref = InterlockedDecrement(&job->ref);
++    ULONG i, j, ref;
+ 
++    /* This is when a program is done with its changes; the others are of the list and of each file. */
++    if (job->ref == 2 + job->jobProgress.FilesTotal) save_job(job);
++
++    ref = InterlockedDecrement(&job->ref);
+     TRACE("%p, refcount %ld.\n", iface, ref);
+ 
+     if (!ref)
+@@ -342,6 +348,7 @@ static ULONG WINAPI BackgroundCopyJob_Release(IBackgroundCopyJob4 *iface)
+         CloseHandle(job->wait);
+         CloseHandle(job->cancel);
+         CloseHandle(job->done);
++        free(job->saved);
+         free(job);
+     }
+ 
+@@ -1446,6 +1453,8 @@ HRESULT BackgroundCopyJobConstructor(LPCWSTR displayName, BG_JOB_TYPE type, GUID
+     This->wait   = CreateEventW(NULL, FALSE, FALSE, NULL);
+     This->cancel = CreateEventW(NULL, FALSE, FALSE, NULL);
+     This->done   = CreateEventW(NULL, FALSE, FALSE, NULL);
++    This->saved  = NULL;
++    This->saved_size = 0;
+ 
+     *job = This;
+ 
+diff --git a/dlls/qmgr/qmgr.c b/dlls/qmgr/qmgr.c
+index 0c5c0e29..a0aab0c2 100644
+--- a/dlls/qmgr/qmgr.c
++++ b/dlls/qmgr/qmgr.c
+@@ -218,6 +218,7 @@ DWORD WINAPI fileTransfer(void *param)
+     {
+         BackgroundCopyJobImpl *job, *jobCur, *next = NULL;
+         ULONGLONG now, retry_time = ~(ULONGLONG)0;
++        BOOL busy;
+ 
+         /* Note that other threads may add files to the job list, but only
+            this thread ever deletes them so we don't need to worry about jobs
+@@ -245,10 +246,14 @@ DWORD WINAPI fileTransfer(void *param)
+ 
+         LeaveCriticalSection(&qmgr->cs);
+ 
++        if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) break;
++        busy = next || retry_time != ~(ULONGLONG)0;
++        set_auto_start(busy);
++
+         if (next)
+         {
+-            if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) break;
+             processJob(next);
++            save_job(next);
+         }
+         else if (WaitForMultipleObjects(2, events, FALSE, retry_time == ~(ULONGLONG)0 ? INFINITE
+                                         : min(retry_time - now, 0x7fffffff)) == WAIT_OBJECT_0) break;
+@@ -260,6 +265,7 @@ DWORD WINAPI fileTransfer(void *param)
+ 
+         LIST_FOR_EACH_ENTRY_SAFE(job, jobCur, &qmgr->jobs, BackgroundCopyJobImpl, entryFromQmgr)
+         {
++            save_job(job);
+             list_remove(&job->entryFromQmgr);
+             IBackgroundCopyJob4_Release(&job->IBackgroundCopyJob4_iface);
+         }
+diff --git a/dlls/qmgr/qmgr.h b/dlls/qmgr/qmgr.h
+index d68ebd90..1e9c53eb 100644
+--- a/dlls/qmgr/qmgr.h
++++ b/dlls/qmgr/qmgr.h
+@@ -81,6 +81,8 @@ typedef struct
+     HANDLE wait;
+     HANDLE cancel;
+     HANDLE done;
++    BYTE  *saved;               /* what is in the registry */
++    DWORD  saved_size;
+ } BackgroundCopyJobImpl;
+ 
+ /* Background copy file vtbl and related data */
+@@ -131,6 +133,10 @@ void set_job_error(BackgroundCopyJobImpl *job, BG_ERROR_CONTEXT context, HRESULT
+ void notify_job_modification(BackgroundCopyJobImpl *job);
+ void notify_file_transferred(BackgroundCopyJobImpl *job, BackgroundCopyFileImpl *file);
+ WCHAR *get_error_description(HRESULT hr, DWORD langid);
++void load_jobs(void);
++void save_job(BackgroundCopyJobImpl *job);
++void forget_job(BackgroundCopyJobImpl *job);
++void set_auto_start(BOOL enable);
+ 
+ static inline BOOL is_job_done(const BackgroundCopyJobImpl *job)
+ {
+diff --git a/dlls/qmgr/service.c b/dlls/qmgr/service.c
+index 635e134d..aca2bcd2 100644
+--- a/dlls/qmgr/service.c
++++ b/dlls/qmgr/service.c
+@@ -121,6 +121,7 @@ ServiceMain(DWORD dwArgc, LPWSTR *lpszArgv)
+     }
+ 
+     UpdateStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
++    load_jobs();
+     if (!StartCount()) {
+         ERR("failed starting service thread\n");
+         UpdateStatus(SERVICE_STOPPED, NO_ERROR, 0);
+diff --git a/dlls/qmgr/store.c b/dlls/qmgr/store.c
+new file mode 100644
+index 00000000..d246df33
+--- /dev/null
++++ b/dlls/qmgr/store.c
+@@ -0,0 +1,410 @@
++/*
++ * Background Copy Jobs that outlive the service
++ *
++ * Copyright 2026 LSW
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * There is one value per job in the registry, so that it is either the old or
++ * the new one, whatever happens to the service. Credentials are not stored, as
++ * they would be readable there: a job that needs them fails until it gets them
++ * again.
++ */
++
++#include <stdarg.h>
++
++#include "qmgr.h"
++#include "winsvc.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(qmgr);
++
++#define STORE_KEY L"Software\\Wine\\BITS"
++#define STORE_VERSION 1
++
++struct buffer
++{
++    BYTE *data;
++    DWORD size, pos;
++    BOOL failed;
++};
++
++static void put(struct buffer *buffer, const void *data, DWORD size)
++{
++    BYTE *new;
++
++    if (buffer->failed) return;
++    if (size > buffer->size - buffer->pos)
++    {
++        DWORD new_size = max(buffer->size * 2, buffer->pos + size + 256);
++
++        if (!(new = realloc(buffer->data, new_size)))
++        {
++            buffer->failed = TRUE;
++            return;
++        }
++        buffer->data = new;
++        buffer->size = new_size;
++    }
++    memcpy(buffer->data + buffer->pos, data, size);
++    buffer->pos += size;
++}
++
++static void put_dword(struct buffer *buffer, DWORD value)
++{
++    put(buffer, &value, sizeof(value));
++}
++
++/* the length is 0 for NULL, and includes the terminating null for others */
++static void put_string(struct buffer *buffer, const WCHAR *str)
++{
++    DWORD len = str ? wcslen(str) + 1 : 0;
++
++    put_dword(buffer, len);
++    put(buffer, str, len * sizeof(WCHAR));
++}
++
++static void get(struct buffer *buffer, void *data, DWORD size)
++{
++    if (buffer->failed || size > buffer->size - buffer->pos)
++    {
++        buffer->failed = TRUE;
++        memset(data, 0, size);
++        return;
++    }
++    memcpy(data, buffer->data + buffer->pos, size);
++    buffer->pos += size;
++}
++
++static DWORD get_dword(struct buffer *buffer)
++{
++    DWORD value;
++
++    get(buffer, &value, sizeof(value));
++    return value;
++}
++
++static WCHAR *get_string(struct buffer *buffer)
++{
++    DWORD len = get_dword(buffer);
++    WCHAR *str;
++
++    if (!len) return NULL;
++    if (buffer->failed || len > (buffer->size - buffer->pos) / sizeof(WCHAR) || !(str = malloc(len * sizeof(WCHAR))))
++    {
++        buffer->failed = TRUE;
++        return NULL;
++    }
++    get(buffer, str, len * sizeof(WCHAR));
++    str[len - 1] = 0;
++    return str;
++}
++
++static ULONGLONG get_system_time(void)
++{
++    FILETIME time;
++
++    GetSystemTimeAsFileTime(&time);
++    return ((ULONGLONG)time.dwHighDateTime << 32) | time.dwLowDateTime;
++}
++
++/* Tick counts mean nothing to the next service. */
++static ULONGLONG time_from_ticks(ULONGLONG ticks)
++{
++    if (!ticks) return 0;
++    return get_system_time() + (LONGLONG)(ticks - GetTickCount64()) * 10000;
++}
++
++static ULONGLONG ticks_from_time(ULONGLONG time)
++{
++    LONGLONG ticks;
++
++    if (!time) return 0;
++    ticks = GetTickCount64() + (LONGLONG)(time - get_system_time()) / 10000;
++    return max(ticks, 1);
++}
++
++static HKEY open_store(void)
++{
++    static HKEY store;
++    HKEY key;
++    LSTATUS ret;
++
++    if (store) return store;
++    if ((ret = RegCreateKeyExW(HKEY_LOCAL_MACHINE, STORE_KEY, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL)))
++    {
++        ERR("couldn't open the jobs, error %ld\n", ret);
++        return NULL;
++    }
++    if (InterlockedCompareExchangePointer((void **)&store, key, NULL)) RegCloseKey(key);
++    return store;
++}
++
++static void write_job(BackgroundCopyJobImpl *job, struct buffer *buffer)
++{
++    BackgroundCopyFileImpl *file;
++    BG_JOB_STATE state = job->state;
++    ULONGLONG retry_time = 0;
++    DWORD i = 0, count = 0, error_file = ~0u;
++
++    if (state == BG_JOB_STATE_CONNECTING || state == BG_JOB_STATE_TRANSFERRING) state = BG_JOB_STATE_QUEUED;
++    /* a minute more or less doesn't make a difference to store it again */
++    if (state == BG_JOB_STATE_TRANSIENT_ERROR) retry_time = time_from_ticks(job->retry_time) / 600000000 * 600000000;
++
++    LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
++    {
++        if (&file->IBackgroundCopyFile2_iface == job->error.file) error_file = count;
++        count++;
++    }
++
++    put_dword(buffer, STORE_VERSION);
++    put_dword(buffer, job->type);
++    put_string(buffer, job->displayName);
++    put_string(buffer, job->description);
++    put_dword(buffer, state);
++    put_dword(buffer, job->notify_flags);
++    put_string(buffer, job->notify_program);
++    put_string(buffer, job->notify_params);
++    put_dword(buffer, job->priority);
++    put(buffer, &job->times, sizeof(job->times));
++    put_dword(buffer, job->proxy_usage);
++    put_string(buffer, job->proxy_list);
++    put_string(buffer, job->proxy_bypass_list);
++    put_dword(buffer, job->acl_flags);
++    put_dword(buffer, job->peer_caching_flags);
++    put_dword(buffer, job->retry_delay);
++    put_dword(buffer, job->no_progress_timeout);
++    put_dword(buffer, job->max_download_time);
++    put_dword(buffer, job->error_count);
++    put(buffer, &retry_time, sizeof(retry_time));
++    put_string(buffer, job->http_options.headers);
++    put_dword(buffer, job->http_options.flags);
++    put_dword(buffer, job->error.context);
++    put_dword(buffer, job->error.code);
++    put_dword(buffer, error_file);
++    put_dword(buffer, count);
++    LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
++    {
++        if (i++ == count) break;
++        put_string(buffer, file->info.RemoteName);
++        put_string(buffer, file->info.LocalName);
++        put_string(buffer, file->fileProgress.Completed ? file->tempFileName : NULL);
++        put(buffer, &file->fileProgress.BytesTotal, sizeof(file->fileProgress.BytesTotal));
++    }
++}
++
++/* Store the job if it has changed since the last time. */
++void save_job(BackgroundCopyJobImpl *job)
++{
++    struct buffer buffer = {0};
++    WCHAR name[39];
++    LSTATUS ret;
++    HKEY key;
++
++    if (!(key = open_store())) return;
++    StringFromGUID2(&job->jobId, name, ARRAY_SIZE(name));
++
++    EnterCriticalSection(&job->cs);
++    if (!is_job_done(job))
++    {
++        write_job(job, &buffer);
++        if (buffer.failed || (buffer.pos == job->saved_size && !memcmp(buffer.data, job->saved, buffer.pos)))
++        {
++            free(buffer.data);
++        }
++        else if ((ret = RegSetValueExW(key, name, 0, REG_BINARY, buffer.data, buffer.pos)))
++        {
++            ERR("couldn't store job %s, error %ld\n", debugstr_w(name), ret);
++            free(buffer.data);
++        }
++        else
++        {
++            free(job->saved);
++            job->saved = buffer.data;
++            job->saved_size = buffer.pos;
++        }
++    }
++    LeaveCriticalSection(&job->cs);
++}
++
++/* The job has been completed or cancelled. */
++void forget_job(BackgroundCopyJobImpl *job)
++{
++    WCHAR name[39];
++    HKEY key;
++
++    if (!(key = open_store())) return;
++    StringFromGUID2(&job->jobId, name, ARRAY_SIZE(name));
++
++    EnterCriticalSection(&job->cs);
++    RegDeleteValueW(key, name);
++    LeaveCriticalSection(&job->cs);
++}
++
++static void read_files(BackgroundCopyJobImpl *job, struct buffer *buffer)
++{
++    DWORD i, error_file = get_dword(buffer), count = get_dword(buffer);
++
++    for (i = 0; i < count && !buffer->failed; i++)
++    {
++        WCHAR *remote = get_string(buffer), *local = get_string(buffer), *temp = get_string(buffer);
++        BackgroundCopyFileImpl *file;
++        UINT64 size;
++
++        get(buffer, &size, sizeof(size));
++        if (!buffer->failed && remote && local && SUCCEEDED(BackgroundCopyFileConstructor(job, remote, local, &file)))
++        {
++            list_add_tail(&job->files, &file->entryFromJob);
++            job->jobProgress.FilesTotal++;
++            file->fileProgress.BytesTotal = size;
++            if (temp && wcslen(temp) < ARRAY_SIZE(file->tempFileName) && GetFileAttributesW(temp) != INVALID_FILE_ATTRIBUTES)
++            {
++                wcscpy(file->tempFileName, temp);
++                file->fileProgress.Completed = TRUE;
++                file->fileProgress.BytesTransferred = size;
++                job->jobProgress.BytesTransferred += size;
++                job->jobProgress.FilesTransferred++;
++            }
++            if (size == BG_SIZE_UNKNOWN) job->jobProgress.BytesTotal = BG_SIZE_UNKNOWN;
++            else if (job->jobProgress.BytesTotal != BG_SIZE_UNKNOWN) job->jobProgress.BytesTotal += size;
++            if (i == error_file)
++            {
++                job->error.file = &file->IBackgroundCopyFile2_iface;
++                IBackgroundCopyFile2_AddRef(job->error.file);
++            }
++        }
++        else buffer->failed = TRUE;
++        free(remote);
++        free(local);
++        free(temp);
++    }
++}
++
++static BackgroundCopyJobImpl *read_job(const GUID *id, struct buffer *buffer)
++{
++    BackgroundCopyJobImpl *job;
++    BackgroundCopyFileImpl *file, *next;
++    BG_JOB_TYPE type;
++    WCHAR *name;
++    ULONGLONG retry_time;
++    HRESULT hr;
++    GUID guid;
++
++    if (get_dword(buffer) != STORE_VERSION) return NULL;
++    type = get_dword(buffer);
++    if (!(name = get_string(buffer))) return NULL;
++    hr = BackgroundCopyJobConstructor(name, type, &guid, &job);
++    free(name);
++    if (FAILED(hr)) return NULL;
++
++    job->jobId = *id;
++    job->description = get_string(buffer);
++    job->state = get_dword(buffer);
++    job->notify_flags = get_dword(buffer);
++    job->notify_program = get_string(buffer);
++    job->notify_params = get_string(buffer);
++    job->priority = get_dword(buffer);
++    get(buffer, &job->times, sizeof(job->times));
++    job->proxy_usage = get_dword(buffer);
++    job->proxy_list = get_string(buffer);
++    job->proxy_bypass_list = get_string(buffer);
++    job->acl_flags = get_dword(buffer);
++    job->peer_caching_flags = get_dword(buffer);
++    job->retry_delay = get_dword(buffer);
++    job->no_progress_timeout = get_dword(buffer);
++    job->max_download_time = get_dword(buffer);
++    job->error_count = get_dword(buffer);
++    get(buffer, &retry_time, sizeof(retry_time));
++    job->retry_time = ticks_from_time(retry_time);
++    job->http_options.headers = get_string(buffer);
++    job->http_options.flags = get_dword(buffer);
++    job->error.context = get_dword(buffer);
++    job->error.code = get_dword(buffer);
++    read_files(job, buffer);
++
++    /* somebody may have deleted what was transferred */
++    if (job->state == BG_JOB_STATE_TRANSFERRED && job->jobProgress.FilesTransferred != job->jobProgress.FilesTotal)
++        job->state = BG_JOB_STATE_QUEUED;
++    if (!buffer->failed) return job;
++
++    if (job->error.file) IBackgroundCopyFile2_Release(job->error.file);
++    LIST_FOR_EACH_ENTRY_SAFE(file, next, &job->files, BackgroundCopyFileImpl, entryFromJob)
++    {
++        list_remove(&file->entryFromJob);
++        IBackgroundCopyFile2_Release(&file->IBackgroundCopyFile2_iface);
++    }
++    IBackgroundCopyJob4_Release(&job->IBackgroundCopyJob4_iface);
++    return NULL;
++}
++
++/* Read the jobs of the last service, before anybody can ask for them. */
++void load_jobs(void)
++{
++    DWORD index, name_len, type, count = 0, max_size = 0;
++    BackgroundCopyJobImpl *job, *other;
++    struct buffer buffer = {0};
++    WCHAR name[39];
++    LSTATUS ret;
++    GUID id;
++    HKEY key;
++
++    if (!(key = open_store())) return;
++    if (RegQueryInfoKeyW(key, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, &max_size, NULL, NULL) || !count) return;
++    if (!(buffer.data = malloc(max_size))) return;
++
++    for (index = 0; index < count; index++)
++    {
++        name_len = ARRAY_SIZE(name);
++        buffer.size = max_size;
++        buffer.pos = 0;
++        buffer.failed = FALSE;
++        ret = RegEnumValueW(key, index, name, &name_len, NULL, &type, buffer.data, &buffer.size);
++        if (ret == ERROR_NO_MORE_ITEMS) break;
++        if (ret || type != REG_BINARY || FAILED(CLSIDFromString(name, &id)) || !(job = read_job(&id, &buffer)))
++        {
++            WARN("ignoring value %lu, error %ld\n", index, ret);
++            continue;
++        }
++        TRACE("%s: %s, state %d, %lu files\n", debugstr_guid(&id), debugstr_w(job->displayName), job->state,
++              job->jobProgress.FilesTotal);
++
++        /* the newest is the first */
++        LIST_FOR_EACH_ENTRY(other, &globalMgr.jobs, BackgroundCopyJobImpl, entryFromQmgr)
++            if (CompareFileTime(&other->times.CreationTime, &job->times.CreationTime) <= 0) break;
++        list_add_before(&other->entryFromQmgr, &job->entryFromQmgr);
++    }
++    free(buffer.data);
++}
++
++/* The service starts with the system as long as it has something to do. */
++void set_auto_start(BOOL enable)
++{
++    static BOOL enabled = -1;
++    SC_HANDLE manager, service;
++
++    if (enabled == enable) return;
++    enabled = enable;
++    if (!(manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT))) return;
++    if ((service = OpenServiceW(manager, L"BITS", SERVICE_CHANGE_CONFIG)))
++    {
++        if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE, enable ? SERVICE_AUTO_START : SERVICE_DEMAND_START,
++                                  SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL))
++            WARN("couldn't change the start type, error %lu\n", GetLastError());
++        CloseServiceHandle(service);
++    }
++    CloseServiceHandle(manager);
++}
+-- 
+2.43.0
+

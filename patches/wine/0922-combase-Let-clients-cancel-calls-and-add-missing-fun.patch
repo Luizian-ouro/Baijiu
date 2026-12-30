@@ -1,0 +1,1357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 06:52:46 +0000
+Subject: [PATCH] combase: Let clients cancel calls, and add missing functions.
+
+A call gets its own copy of the message when it can end before the server is done, either
+because cancellation is enabled or because a message filter may give it up. The latter used
+to leave the server with a message on the stack of a function that had already returned.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/combase/combase.c         | 311 +++++++++++++++++++++++++++++++++
+ dlls/combase/combase.spec      |  22 +--
+ dlls/combase/combase_private.h |   5 +
+ dlls/combase/marshal.c         | 164 +++++++++++++++++
+ dlls/combase/rpc.c             | 199 ++++++++++++++++++++-
+ dlls/ole32/ole32.spec          |  13 +-
+ dlls/ole32/tests/marshal.c     | 280 +++++++++++++++++++++++++++++
+ include/combaseapi.h           |  16 ++
+ include/objbase.h              |  10 ++
+ 9 files changed, 1001 insertions(+), 19 deletions(-)
+
+diff --git a/dlls/combase/combase.c b/dlls/combase/combase.c
+index 8c5cd48d..c6ec2381 100644
+--- a/dlls/combase/combase.c
++++ b/dlls/combase/combase.c
+@@ -24,6 +24,7 @@
+ #include "comsvcs.h"
+ #include "ctxtcall.h"
+ #include "oleauto.h"
++#include "sddl.h"
+ #include "dde.h"
+ #include "winternl.h"
+ 
+@@ -3383,6 +3384,313 @@ HRESULT WINAPI CoEnableCallCancellation(void *reserved)
+     return S_OK;
+ }
+ 
++/* Objects that cancel the pending calls of a thread, the innermost one comes first. */
++struct cancel_entry
++{
++    struct list entry;
++    DWORD       tid;
++    IUnknown   *object;
++    const void *owner;   /* the call it belongs to, or NULL if the application has set it */
++};
++
++static struct list cancel_objects = LIST_INIT(cancel_objects);
++static SRWLOCK cancel_lock = SRWLOCK_INIT;
++
++static struct cancel_entry *find_cancel_object(DWORD tid)
++{
++    struct cancel_entry *cur;
++
++    LIST_FOR_EACH_ENTRY(cur, &cancel_objects, struct cancel_entry, entry)
++        if (cur->tid == tid) return cur;
++    return NULL;
++}
++
++HRESULT push_cancel_object(IUnknown *object, const void *owner)
++{
++    struct cancel_entry *entry;
++    struct tlsdata *tlsdata;
++    HRESULT hr;
++
++    if (FAILED(hr = com_get_tlsdata(&tlsdata))) return hr;
++    if (!(entry = malloc(sizeof(*entry)))) return E_OUTOFMEMORY;
++    entry->tid = GetCurrentThreadId();
++    entry->object = object;
++    entry->owner = owner;
++    IUnknown_AddRef(object);
++    tlsdata->cancel_object = object;
++    AcquireSRWLockExclusive(&cancel_lock);
++    list_add_head(&cancel_objects, &entry->entry);
++    ReleaseSRWLockExclusive(&cancel_lock);
++    return S_OK;
++}
++
++BOOL pop_cancel_object(const void *owner)
++{
++    struct cancel_entry *cur, *found = NULL, *next = NULL;
++    struct tlsdata *tlsdata = NtCurrentTeb()->ReservedForOle;
++    DWORD tid = GetCurrentThreadId();
++
++    AcquireSRWLockExclusive(&cancel_lock);
++    LIST_FOR_EACH_ENTRY(cur, &cancel_objects, struct cancel_entry, entry)
++    {
++        if (cur->tid != tid) continue;
++        if (!found && cur->owner == owner) found = cur;
++        else if (!next) next = cur;
++    }
++    if (found) list_remove(&found->entry);
++    ReleaseSRWLockExclusive(&cancel_lock);
++    if (!found) return FALSE;
++    if (tlsdata) tlsdata->cancel_object = next ? next->object : NULL;
++    IUnknown_Release(found->object);
++    free(found);
++    return TRUE;
++}
++
++/***********************************************************************
++ *           CoSetCancelObject    (combase.@)
++ */
++HRESULT WINAPI CoSetCancelObject(IUnknown *object)
++{
++    ICancelMethodCalls *cancel;
++    HRESULT hr;
++
++    TRACE("%p\n", object);
++
++    if (!object)
++    {
++        pop_cancel_object(NULL);
++        return S_OK;
++    }
++    if (FAILED(IUnknown_QueryInterface(object, &IID_ICancelMethodCalls, (void **)&cancel))) return E_NOINTERFACE;
++    hr = push_cancel_object((IUnknown *)cancel, NULL);
++    ICancelMethodCalls_Release(cancel);
++    return hr;
++}
++
++/***********************************************************************
++ *           CoGetCancelObject    (combase.@)
++ */
++HRESULT WINAPI CoGetCancelObject(DWORD tid, REFIID riid, void **obj)
++{
++    struct cancel_entry *entry;
++    IUnknown *object = NULL;
++    HRESULT hr;
++
++    TRACE("%#lx, %s, %p\n", tid, debugstr_guid(riid), obj);
++
++    if (!obj) return E_INVALIDARG;
++    *obj = NULL;
++    AcquireSRWLockShared(&cancel_lock);
++    if ((entry = find_cancel_object(tid ? tid : GetCurrentThreadId())))
++    {
++        object = entry->object;
++        IUnknown_AddRef(object);
++    }
++    ReleaseSRWLockShared(&cancel_lock);
++    if (!object) return E_NOINTERFACE;
++    hr = IUnknown_QueryInterface(object, riid, obj);
++    IUnknown_Release(object);
++    return hr;
++}
++
++/***********************************************************************
++ *           CoCancelCall    (combase.@)
++ */
++HRESULT WINAPI CoCancelCall(DWORD tid, ULONG timeout)
++{
++    ICancelMethodCalls *cancel;
++    struct tlsdata *tlsdata;
++    HRESULT hr;
++
++    TRACE("%#lx, %lu\n", tid, timeout);
++
++    if (FAILED(hr = CoGetCancelObject(tid, &IID_ICancelMethodCalls, (void **)&cancel)))
++    {
++        /* whether other threads have enabled it isn't known */
++        if (tid && tid != GetCurrentThreadId()) return hr;
++        if (SUCCEEDED(com_get_tlsdata(&tlsdata)) && !tlsdata->cancelcount) return CO_E_CANCEL_DISABLED;
++        return hr;
++    }
++    hr = ICancelMethodCalls_Cancel(cancel, timeout);
++    ICancelMethodCalls_Release(cancel);
++    return hr;
++}
++
++/***********************************************************************
++ *           CoTestCancel    (combase.@)
++ */
++HRESULT WINAPI CoTestCancel(void)
++{
++    ICancelMethodCalls *cancel;
++    struct tlsdata *tlsdata;
++    HRESULT hr;
++
++    TRACE("\n");
++
++    if (FAILED(hr = com_get_tlsdata(&tlsdata))) return hr;
++    if (tlsdata->call_state)
++    {
++        if (FAILED(hr = CoGetCallContext(&IID_ICancelMethodCalls, (void **)&cancel))) return hr;
++        hr = ICancelMethodCalls_TestCancel(cancel);
++        ICancelMethodCalls_Release(cancel);
++        return hr;
++    }
++    if (!tlsdata->server_canceled) return RPC_E_CALL_COMPLETE;
++    return *tlsdata->server_canceled ? RPC_E_CALL_CANCELED : RPC_S_CALLPENDING;
++}
++
++/***********************************************************************
++ *           CoDisconnectContext    (combase.@)
++ */
++HRESULT WINAPI CoDisconnectContext(DWORD timeout)
++{
++    struct apartment *apt;
++
++    TRACE("%lu\n", timeout);
++
++    if (!(apt = apartment_get_current_or_mta())) return CO_E_NOTINITIALIZED;
++    apartment_release(apt);
++    /* there are only default contexts, and they can't be disconnected */
++    return CO_E_NOT_SUPPORTED;
++}
++
++/***********************************************************************
++ *           CoGetStdMarshalEx    (combase.@)
++ */
++HRESULT WINAPI CoGetStdMarshalEx(IUnknown *outer, DWORD flags, IUnknown **inner)
++{
++    TRACE("%p, %#lx, %p\n", outer, flags, inner);
++
++    if (!inner) return E_INVALIDARG;
++    *inner = NULL;
++    if (!outer || (flags != SMEXF_SERVER && flags != SMEXF_HANDLER)) return E_INVALIDARG;
++    if (flags == SMEXF_HANDLER)
++    {
++        FIXME("handlers on the client side aren't supported.\n");
++        return E_NOTIMPL;
++    }
++    return create_std_marshal_server(outer, inner);
++}
++
++/***********************************************************************
++ *           CoAllowUnmarshalerCLSID    (combase.@)
++ */
++HRESULT WINAPI CoAllowUnmarshalerCLSID(REFCLSID clsid)
++{
++    TRACE("%s\n", debugstr_guid(clsid));
++
++    /* no policy forbids any of them */
++    return S_OK;
++}
++
++/***********************************************************************
++ *           CoQueryAuthenticationServices    (combase.@)
++ */
++HRESULT WINAPI CoQueryAuthenticationServices(DWORD *count, SOLE_AUTHENTICATION_SERVICE **services)
++{
++    TRACE("%p, %p\n", count, services);
++
++    if (!count || !services) return E_INVALIDARG;
++    *count = 0;
++    if (!(*services = CoTaskMemAlloc(sizeof(**services)))) return E_OUTOFMEMORY;
++    /* that's the default package */
++    (*services)[0].dwAuthnSvc = RPC_C_AUTHN_WINNT;
++    (*services)[0].dwAuthzSvc = RPC_C_AUTHZ_NONE;
++    (*services)[0].pPrincipalName = NULL;
++    (*services)[0].hr = S_OK;
++    *count = 1;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           CoInvalidateRemoteMachineBindings    (combase.@)
++ */
++HRESULT WINAPI CoInvalidateRemoteMachineBindings(LPOLESTR machine)
++{
++    TRACE("%s\n", debugstr_w(machine));
++
++    if (!machine) return E_INVALIDARG;
++    return CO_S_MACHINENAMENOTFOUND; /* no bindings are cached */
++}
++
++/***********************************************************************
++ *           CoGetSystemSecurityPermissions    (combase.@)
++ */
++HRESULT WINAPI CoGetSystemSecurityPermissions(COMSD type, PSECURITY_DESCRIPTOR *sd)
++{
++    static const struct
++    {
++        const WCHAR *value;
++        const WCHAR *sddl;
++    }
++    info[] =
++    {
++        { L"DefaultLaunchPermission",    L"O:BAG:BAD:(A;;CCDCLCSWRP;;;SY)(A;;CCDCLCSWRP;;;BA)(A;;CCDCLCSWRP;;;IU)" },
++        { L"DefaultAccessPermission",    L"O:BAG:BAD:(A;;CCDCLC;;;PS)(A;;CCDC;;;SY)(A;;CCDCLC;;;BA)" },
++        { L"MachineLaunchRestriction",   L"O:BAG:BAD:(A;;CCDCSW;;;WD)(A;;CCDCLCSWRP;;;BA)(A;;CCDCLCSWRP;;;S-1-5-32-559)" },
++        { L"MachineAccessRestriction",   L"O:BAG:BAD:(A;;CCDCLC;;;WD)(A;;CCDCLC;;;S-1-5-32-559)" },
++    };
++    DWORD size = 0;
++    LSTATUS err;
++
++    TRACE("%d, %p\n", type, sd);
++
++    if (!sd || type < SD_LAUNCHPERMISSIONS || type > SD_ACCESSRESTRICTIONS) return E_INVALIDARG;
++    *sd = NULL;
++
++    err = RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Ole", info[type].value, RRF_RT_REG_BINARY,
++                       NULL, NULL, &size);
++    if (!err && size)
++    {
++        if (!(*sd = LocalAlloc(0, size))) return E_OUTOFMEMORY;
++        err = RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Ole", info[type].value, RRF_RT_REG_BINARY,
++                           NULL, *sd, &size);
++        if (!err && size >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) && IsValidSecurityDescriptor(*sd)) return S_OK;
++        LocalFree(*sd);
++        *sd = NULL;
++    }
++    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(info[type].sddl, SDDL_REVISION_1, sd, NULL))
++        return HRESULT_FROM_WIN32(GetLastError());
++    return S_OK;
++}
++
++/***********************************************************************
++ *           CoSetMessageDispatcher    (combase.@)
++ */
++HRESULT WINAPI CoSetMessageDispatcher(IUnknown *dispatcher)
++{
++    struct tlsdata *tlsdata;
++    HRESULT hr;
++
++    TRACE("%p\n", dispatcher);
++
++    if (FAILED(hr = com_get_tlsdata(&tlsdata))) return hr;
++    if (!tlsdata->apt) return CO_E_NOTINITIALIZED;
++    if (dispatcher) IUnknown_AddRef(dispatcher);
++    if (tlsdata->message_dispatcher) IUnknown_Release(tlsdata->message_dispatcher);
++    tlsdata->message_dispatcher = dispatcher;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           CoHandlePriorityEventsFromMessagePump    (combase.@)
++ */
++void WINAPI CoHandlePriorityEventsFromMessagePump(void)
++{
++    struct tlsdata *tlsdata = NtCurrentTeb()->ReservedForOle;
++    MSG msg;
++
++    TRACE("\n");
++
++    /* calls into the apartment have priority over other messages */
++    if (!tlsdata || !tlsdata->apt || tlsdata->apt->multi_threaded || !tlsdata->apt->win) return;
++    while (PeekMessageW(&msg, tlsdata->apt->win, 0, 0, PM_REMOVE | PM_NOYIELD))
++    {
++        TranslateMessage(&msg);
++        DispatchMessageW(&msg);
++    }
++}
++
+ /***********************************************************************
+  *           CoGetCallerTID    (combase.@)
+  */
+@@ -3478,6 +3786,9 @@ static void com_cleanup_tlsdata(void)
+         IErrorInfo_Release(tlsdata->errorinfo);
+     if (tlsdata->state)
+         IUnknown_Release(tlsdata->state);
++    if (tlsdata->message_dispatcher)
++        IUnknown_Release(tlsdata->message_dispatcher);
++    while (tlsdata->cancel_object && pop_cancel_object(NULL)) /* nothing */;
+ 
+     LIST_FOR_EACH_ENTRY_SAFE(cursor, cursor2, &tlsdata->spies, struct init_spy, entry)
+     {
+diff --git a/dlls/combase/combase.spec b/dlls/combase/combase.spec
+index 89fdc58f..2d72e24b 100644
+--- a/dlls/combase/combase.spec
++++ b/dlls/combase/combase.spec
+@@ -1,4 +1,6 @@
+ @ stub ObjectStublessClient3
++@ stdcall CoHandlePriorityEventsFromMessagePump()
++@ stdcall CoSetMessageDispatcher(ptr)
+ @ stub ObjectStublessClient4
+ @ stub ObjectStublessClient5
+ @ stub ObjectStublessClient6
+@@ -74,8 +76,8 @@
+ @ stdcall CleanupTlsOleState(ptr)
+ @ stub ClearCleanupFlag
+ @ stdcall CoAddRefServerProcess()
+-@ stub CoAllowUnmarshalerCLSID
+-@ stub CoCancelCall
++@ stdcall CoAllowUnmarshalerCLSID(ptr)
++@ stdcall CoCancelCall(long long)
+ @ stdcall CoCopyProxy(ptr ptr)
+ @ stdcall CoCreateErrorInfo(ptr) CreateErrorInfo
+ @ stdcall CoCreateFreeThreadedMarshaler(ptr ptr)
+@@ -88,7 +90,7 @@
+ @ stdcall CoDecodeProxy(long int64 ptr)
+ @ stdcall CoDecrementMTAUsage(ptr)
+ @ stdcall CoDisableCallCancellation(ptr)
+-@ stub CoDisconnectContext
++@ stdcall CoDisconnectContext(long)
+ @ stdcall CoDisconnectObject(ptr long)
+ @ stdcall CoEnableCallCancellation(ptr)
+ @ stdcall CoFileTimeNow(ptr)
+@@ -100,7 +102,7 @@
+ @ stdcall CoGetCallContext(ptr ptr)
+ @ stdcall CoGetCallState(long ptr)
+ @ stdcall CoGetCallerTID(ptr)
+-@ stub CoGetCancelObject
++@ stdcall CoGetCancelObject(long ptr ptr)
+ @ stdcall CoGetClassObject(ptr long ptr ptr ptr)
+ @ stub CoGetClassVersion
+ @ stdcall CoGetContextToken(ptr)
+@@ -118,15 +120,15 @@
+ @ stdcall CoGetPSClsid(ptr ptr)
+ @ stub CoGetProcessIdentifier
+ @ stdcall CoGetStandardMarshal(ptr ptr long ptr long ptr)
+-@ stub CoGetStdMarshalEx
+-@ stub CoGetSystemSecurityPermissions
++@ stdcall CoGetStdMarshalEx(ptr long ptr)
++@ stdcall CoGetSystemSecurityPermissions(long ptr)
+ @ stdcall CoGetTreatAsClass(ptr ptr)
+ @ stdcall CoImpersonateClient()
+ @ stdcall CoIncrementMTAUsage(ptr)
+ @ stdcall CoInitializeEx(ptr long)
+ @ stdcall CoInitializeSecurity(ptr long ptr ptr long long ptr long ptr)
+ @ stdcall CoInitializeWOW(long long)
+-@ stub CoInvalidateRemoteMachineBindings
++@ stdcall CoInvalidateRemoteMachineBindings(wstr)
+ @ stdcall CoIsHandlerConnected(ptr)
+ @ stdcall CoIsOle1Class(ptr)
+ @ stdcall CoLockObjectExternal(ptr long long)
+@@ -135,7 +137,7 @@
+ @ stdcall CoMarshalInterface(ptr ptr ptr long ptr long)
+ @ stub CoPopServiceDomain
+ @ stub CoPushServiceDomain
+-@ stub CoQueryAuthenticationServices
++@ stdcall CoQueryAuthenticationServices(ptr ptr)
+ @ stdcall CoQueryClientBlanket(ptr ptr ptr ptr ptr ptr ptr)
+ @ stdcall CoQueryProxyBlanket(ptr ptr ptr ptr ptr ptr ptr ptr)
+ @ stub CoReactivateObject
+@@ -156,7 +158,7 @@
+ @ stdcall CoRevokeClassObject(long)
+ @ stdcall CoRevokeInitializeSpy(int64)
+ @ stdcall CoRevokeMallocSpy()
+-@ stub CoSetCancelObject
++@ stdcall CoSetCancelObject(ptr)
+ @ stdcall CoSetErrorInfo(long ptr) SetErrorInfo
+ @ stdcall CoSetProxyBlanket(ptr long long ptr long long ptr long)
+ @ stdcall CoSuspendClassObjects()
+@@ -164,7 +166,7 @@
+ @ stdcall CoTaskMemAlloc(long)
+ @ stdcall CoTaskMemFree(ptr)
+ @ stdcall CoTaskMemRealloc(ptr long)
+-@ stub CoTestCancel
++@ stdcall CoTestCancel()
+ @ stdcall CoTreatAsClass(ptr ptr)
+ @ stdcall CoUninitialize()
+ @ stub CoUnloadingWOW
+diff --git a/dlls/combase/combase_private.h b/dlls/combase/combase_private.h
+index 76393650..e9fa09a6 100644
+--- a/dlls/combase/combase_private.h
++++ b/dlls/combase/combase_private.h
+@@ -92,6 +92,8 @@ struct tlsdata
+     struct list       spies;         /* Spies installed with CoRegisterInitializeSpy */
+     DWORD             spies_lock;
+     DWORD             cancelcount;
++    LONG             *server_canceled; /* set while a call is executed, tells if the client has canceled it */
++    IUnknown         *message_dispatcher; /* set by CoSetMessageDispatcher */
+     CO_MTA_USAGE_COOKIE implicit_mta_cookie; /* mta referenced by roapi from sta thread */
+ };
+ 
+@@ -161,6 +163,9 @@ HRESULT enter_apartment(struct tlsdata *data, DWORD model);
+ void leave_apartment(struct tlsdata *data);
+ void apartment_release(struct apartment *apt);
+ struct apartment * apartment_get_current_or_mta(void);
++HRESULT push_cancel_object(IUnknown *object, const void *owner);
++BOOL pop_cancel_object(const void *owner);
++HRESULT create_std_marshal_server(IUnknown *outer, IUnknown **inner);
+ HRESULT apartment_increment_mta_usage(CO_MTA_USAGE_COOKIE *cookie);
+ void apartment_decrement_mta_usage(CO_MTA_USAGE_COOKIE cookie);
+ HRESULT ensure_mta(void);
+diff --git a/dlls/combase/marshal.c b/dlls/combase/marshal.c
+index 28b5b62e..afdf6056 100644
+--- a/dlls/combase/marshal.c
++++ b/dlls/combase/marshal.c
+@@ -2254,6 +2254,170 @@ HRESULT WINAPI InternalCoStdMarshalObject(REFIID riid, DWORD dest_context, void
+     return StdMarshalImpl_Construct(riid, dest_context, dest_context_data, ppvObject);
+ }
+ 
++/* A standard marshaler that is part of another object. */
++struct std_marshal_server
++{
++    IUnknown  IUnknown_inner;
++    IMarshal  IMarshal_iface;
++    LONG      refs;
++    IUnknown *outer;
++};
++
++static struct std_marshal_server *server_from_inner(IUnknown *iface)
++{
++    return CONTAINING_RECORD(iface, struct std_marshal_server, IUnknown_inner);
++}
++
++static struct std_marshal_server *server_from_IMarshal(IMarshal *iface)
++{
++    return CONTAINING_RECORD(iface, struct std_marshal_server, IMarshal_iface);
++}
++
++static HRESULT WINAPI std_marshal_inner_QueryInterface(IUnknown *iface, REFIID riid, void **obj)
++{
++    struct std_marshal_server *server = server_from_inner(iface);
++
++    if (IsEqualIID(riid, &IID_IUnknown)) *obj = &server->IUnknown_inner;
++    else if (IsEqualIID(riid, &IID_IMarshal)) *obj = &server->IMarshal_iface;
++    else
++    {
++        *obj = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef((IUnknown *)*obj);
++    return S_OK;
++}
++
++static ULONG WINAPI std_marshal_inner_AddRef(IUnknown *iface)
++{
++    return InterlockedIncrement(&server_from_inner(iface)->refs);
++}
++
++static ULONG WINAPI std_marshal_inner_Release(IUnknown *iface)
++{
++    struct std_marshal_server *server = server_from_inner(iface);
++    ULONG refs = InterlockedDecrement(&server->refs);
++
++    if (!refs) free(server);
++    return refs;
++}
++
++static const IUnknownVtbl std_marshal_inner_vtbl =
++{
++    std_marshal_inner_QueryInterface,
++    std_marshal_inner_AddRef,
++    std_marshal_inner_Release,
++};
++
++static HRESULT WINAPI std_marshal_server_QueryInterface(IMarshal *iface, REFIID riid, void **obj)
++{
++    return IUnknown_QueryInterface(server_from_IMarshal(iface)->outer, riid, obj);
++}
++
++static ULONG WINAPI std_marshal_server_AddRef(IMarshal *iface)
++{
++    return IUnknown_AddRef(server_from_IMarshal(iface)->outer);
++}
++
++static ULONG WINAPI std_marshal_server_Release(IMarshal *iface)
++{
++    return IUnknown_Release(server_from_IMarshal(iface)->outer);
++}
++
++static HRESULT WINAPI std_marshal_server_GetUnmarshalClass(IMarshal *iface, REFIID riid, void *pv,
++        DWORD dest_context, void *dest_context_data, DWORD mshlflags, CLSID *clsid)
++{
++    *clsid = CLSID_StdMarshal;
++    return S_OK;
++}
++
++static HRESULT WINAPI std_marshal_server_GetMarshalSizeMax(IMarshal *iface, REFIID riid, void *pv,
++        DWORD dest_context, void *dest_context_data, DWORD mshlflags, DWORD *size)
++{
++    *size = sizeof(STDOBJREF);
++    return S_OK;
++}
++
++static HRESULT WINAPI std_marshal_server_MarshalInterface(IMarshal *iface, IStream *stream, REFIID riid, void *pv,
++        DWORD dest_context, void *dest_context_data, DWORD mshlflags)
++{
++    IMarshal *marshal;
++    HRESULT hr;
++
++    if (FAILED(hr = StdMarshalImpl_Construct(&IID_IMarshal, dest_context, dest_context_data, (void **)&marshal)))
++        return hr;
++    hr = IMarshal_MarshalInterface(marshal, stream, riid, pv ? pv : server_from_IMarshal(iface)->outer,
++                                   dest_context, dest_context_data, mshlflags);
++    IMarshal_Release(marshal);
++    return hr;
++}
++
++static HRESULT WINAPI std_marshal_server_UnmarshalInterface(IMarshal *iface, IStream *stream, REFIID riid, void **obj)
++{
++    IMarshal *marshal;
++    HRESULT hr;
++
++    if (FAILED(hr = StdMarshalImpl_Construct(&IID_IMarshal, 0, NULL, (void **)&marshal))) return hr;
++    hr = IMarshal_UnmarshalInterface(marshal, stream, riid, obj);
++    IMarshal_Release(marshal);
++    return hr;
++}
++
++static HRESULT WINAPI std_marshal_server_ReleaseMarshalData(IMarshal *iface, IStream *stream)
++{
++    IMarshal *marshal;
++    HRESULT hr;
++
++    if (FAILED(hr = StdMarshalImpl_Construct(&IID_IMarshal, 0, NULL, (void **)&marshal))) return hr;
++    hr = IMarshal_ReleaseMarshalData(marshal, stream);
++    IMarshal_Release(marshal);
++    return hr;
++}
++
++static HRESULT WINAPI std_marshal_server_DisconnectObject(IMarshal *iface, DWORD reserved)
++{
++    struct std_marshal_server *server = server_from_IMarshal(iface);
++    struct stub_manager *manager;
++    struct apartment *apt;
++
++    if (!(apt = apartment_get_current_or_mta())) return CO_E_NOTINITIALIZED;
++    if ((manager = get_stub_manager_from_object(apt, server->outer, FALSE)))
++    {
++        stub_manager_disconnect(manager);
++        /* Release stub manager twice, to remove the apartment reference. */
++        stub_manager_int_release(manager);
++        stub_manager_int_release(manager);
++    }
++    apartment_release(apt);
++    return S_OK;
++}
++
++static const IMarshalVtbl std_marshal_server_vtbl =
++{
++    std_marshal_server_QueryInterface,
++    std_marshal_server_AddRef,
++    std_marshal_server_Release,
++    std_marshal_server_GetUnmarshalClass,
++    std_marshal_server_GetMarshalSizeMax,
++    std_marshal_server_MarshalInterface,
++    std_marshal_server_UnmarshalInterface,
++    std_marshal_server_ReleaseMarshalData,
++    std_marshal_server_DisconnectObject,
++};
++
++HRESULT create_std_marshal_server(IUnknown *outer, IUnknown **inner)
++{
++    struct std_marshal_server *server;
++
++    if (!(server = malloc(sizeof(*server)))) return E_OUTOFMEMORY;
++    server->IUnknown_inner.lpVtbl = &std_marshal_inner_vtbl;
++    server->IMarshal_iface.lpVtbl = &std_marshal_server_vtbl;
++    server->refs = 1;
++    server->outer = outer; /* the outer object holds this one, not the other way round */
++    *inner = &server->IUnknown_inner;
++    return S_OK;
++}
++
+ /***********************************************************************
+  *            CoGetStandardMarshal        (combase.@)
+  */
+diff --git a/dlls/combase/rpc.c b/dlls/combase/rpc.c
+index 754b685e..9323a9f0 100644
+--- a/dlls/combase/rpc.c
++++ b/dlls/combase/rpc.c
+@@ -110,6 +110,22 @@ struct dispatch_params
+     BOOL               bypass_rpcrt; /* bypass RPC runtime? */
+     RPC_STATUS         status; /* status (out) */
+     HRESULT            hr; /* hresult (out) */
++    struct client_call *call; /* call that can be canceled, or NULL */
++};
++
++/* An outgoing call that the client may give up while the server still works on it. */
++struct client_call
++{
++    ICancelMethodCalls ICancelMethodCalls_iface;
++    LONG               refs;
++    IRpcChannelBuffer *chan;         /* client channel, it owns the binding */
++    HANDLE             cancel_event;
++    LONG               canceled;     /* has the client asked to cancel the call? */
++    LONG               complete;     /* has the server finished it? */
++    LONG               abandoned;    /* nobody waits for it any longer, so the buffers belong to the call */
++    ULONG              timeout;      /* seconds to wait for the server after a cancellation */
++    RPC_MESSAGE        msg;
++    struct dispatch_params params;
+ };
+ 
+ struct message_state
+@@ -1351,6 +1367,129 @@ static HRESULT WINAPI ServerRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
+ }
+ 
+ /* this thread runs an outgoing RPC */
++static inline struct client_call *impl_from_ICancelMethodCalls(ICancelMethodCalls *iface)
++{
++    return CONTAINING_RECORD(iface, struct client_call, ICancelMethodCalls_iface);
++}
++
++static HRESULT WINAPI client_call_QueryInterface(ICancelMethodCalls *iface, REFIID riid, void **obj)
++{
++    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ICancelMethodCalls))
++    {
++        *obj = iface;
++        ICancelMethodCalls_AddRef(iface);
++        return S_OK;
++    }
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI client_call_AddRef(ICancelMethodCalls *iface)
++{
++    struct client_call *call = impl_from_ICancelMethodCalls(iface);
++    return InterlockedIncrement(&call->refs);
++}
++
++static ULONG WINAPI client_call_Release(ICancelMethodCalls *iface)
++{
++    struct client_call *call = impl_from_ICancelMethodCalls(iface);
++    ULONG refs = InterlockedDecrement(&call->refs);
++
++    if (!refs)
++    {
++        if (call->abandoned)
++        {
++            if (call->params.bypass_rpcrt) free(call->msg.Buffer);
++            else I_RpcFreeBuffer(&call->msg);
++            free(call->msg.RpcInterfaceInformation);
++            if (call->params.stub) IRpcStubBuffer_Release(call->params.stub);
++            if (call->params.chan) IRpcChannelBuffer_Release(call->params.chan);
++            CloseHandle(call->params.handle);
++        }
++        IRpcChannelBuffer_Release(call->chan);
++        CloseHandle(call->cancel_event);
++        free(call);
++    }
++    return refs;
++}
++
++static HRESULT WINAPI client_call_Cancel(ICancelMethodCalls *iface, ULONG seconds)
++{
++    struct client_call *call = impl_from_ICancelMethodCalls(iface);
++
++    TRACE("%p, %lu\n", iface, seconds);
++
++    if (call->complete) return RPC_E_CALL_COMPLETE;
++    if (InterlockedExchange(&call->canceled, TRUE)) return RPC_E_CALL_CANCELED;
++    call->timeout = seconds;
++    SetEvent(call->cancel_event);
++    return S_OK;
++}
++
++static HRESULT WINAPI client_call_TestCancel(ICancelMethodCalls *iface)
++{
++    struct client_call *call = impl_from_ICancelMethodCalls(iface);
++
++    if (call->canceled) return RPC_E_CALL_CANCELED;
++    return call->complete ? RPC_E_CALL_COMPLETE : RPC_S_CALLPENDING;
++}
++
++static const ICancelMethodCallsVtbl client_call_vtbl =
++{
++    client_call_QueryInterface,
++    client_call_AddRef,
++    client_call_Release,
++    client_call_Cancel,
++    client_call_TestCancel,
++};
++
++/* The call gets its own copy of the message, because the one of the caller is gone if it gives up. */
++static struct client_call *create_client_call(IRpcChannelBuffer *chan, struct message_state *state, RPC_MESSAGE *msg)
++{
++    struct client_call *call;
++
++    if (!(call = calloc(1, sizeof(*call)))) return NULL;
++    if (!(call->cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL)))
++    {
++        free(call);
++        return NULL;
++    }
++    call->ICancelMethodCalls_iface.lpVtbl = &client_call_vtbl;
++    call->refs = 2; /* one for the client and one for the thread that does it */
++    call->chan = chan;
++    IRpcChannelBuffer_AddRef(chan);
++    call->msg = *msg;
++    call->params = state->params;
++    call->params.msg = (RPCOLEMESSAGE *)&call->msg;
++    call->params.call = call;
++    return call;
++}
++
++/* Must not touch the parameters after signaling, except for calls that hold a reference. */
++static void signal_call_done(struct dispatch_params *params)
++{
++    struct client_call *call = params->call;
++
++    if (call) InterlockedExchange(&call->complete, TRUE);
++    if (params->handle) SetEvent(params->handle);
++    if (call) ICancelMethodCalls_Release(&call->ICancelMethodCalls_iface);
++}
++
++static HRESULT wait_client_call(struct client_call *call)
++{
++    HANDLE handles[2] = { call->params.handle, call->cancel_event };
++    DWORD index;
++    HRESULT hr;
++
++    hr = CoWaitForMultipleHandles(0, INFINITE, 2, handles, &index);
++    if (hr != S_OK || index != 1) return hr;
++
++    TRACE("call %p was canceled, timeout %lu\n", call, call->timeout);
++    hr = CoWaitForMultipleHandles(0, call->timeout >= INFINITE / 1000 ? INFINITE : call->timeout * 1000,
++                                  1, handles, &index);
++    return hr == RPC_S_CALLPENDING ? RPC_E_CALL_CANCELED : hr;
++}
++
+ static DWORD WINAPI rpc_sendreceive_thread(LPVOID param)
+ {
+     struct dispatch_params *data = param;
+@@ -1361,7 +1500,7 @@ static DWORD WINAPI rpc_sendreceive_thread(LPVOID param)
+ 
+     TRACE("completed with status %#lx\n", data->status);
+ 
+-    SetEvent(data->handle);
++    signal_call_done(data);
+ 
+     return 0;
+ }
+@@ -1388,6 +1527,8 @@ static HRESULT WINAPI ClientRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
+     WIRE_ORPC_EXTENT *first_wire_orpc_extent = NULL;
+     HRESULT hrFault = S_OK;
+     struct apartment *apt = apartment_get_current_or_mta();
++    struct dispatch_params *params;
++    struct client_call *call = NULL;
+     struct tlsdata *tlsdata;
+ 
+     TRACE("%p, iMethod %ld\n", olemsg, olemsg->iMethod);
+@@ -1431,15 +1572,22 @@ static HRESULT WINAPI ClientRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
+      * a thread to process the RPC when this function is called indirectly
+      * from DllMain */
+ 
+-    message_state->params.msg = olemsg;
++    params = &message_state->params;
++    params->msg = olemsg;
++
++    /* these are the calls that can end before the server is done */
++    if ((tlsdata->cancelcount || (!apt->multi_threaded && apt->filter)) &&
++        (call = create_client_call(iface, message_state, msg)))
++        params = &call->params;
++
+     if (message_state->params.bypass_rpcrt)
+     {
+         TRACE("Calling apartment thread %#lx...\n", message_state->target_tid);
+ 
+         msg->ProcNum &= ~RPC_FLAGS_VALID_BIT;
++        if (call) call->msg.ProcNum = msg->ProcNum;
+ 
+-        if (!PostMessageW(message_state->target_hwnd, DM_EXECUTERPC, 0,
+-                          (LPARAM)&message_state->params))
++        if (!PostMessageW(message_state->target_hwnd, DM_EXECUTERPC, 0, (LPARAM)params))
+         {
+             ERR("PostMessage failed with error %lu\n", GetLastError());
+ 
+@@ -1457,7 +1605,7 @@ static HRESULT WINAPI ClientRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
+          * and re-enter this STA from an incoming server thread will
+          * deadlock. InstallShield is an example of that.
+          */
+-        if (!QueueUserWorkItem(rpc_sendreceive_thread, &message_state->params, WT_EXECUTEDEFAULT))
++        if (!QueueUserWorkItem(rpc_sendreceive_thread, params, WT_EXECUTEDEFAULT))
+         {
+             ERR("QueueUserWorkItem failed with error %lu\n", GetLastError());
+             hr = E_UNEXPECTED;
+@@ -1471,11 +1619,40 @@ static HRESULT WINAPI ClientRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
+         if (WaitForSingleObject(message_state->params.handle, 0))
+         {
+             tlsdata->pending_call_count_client++;
+-            hr = CoWaitForMultipleHandles(0, INFINITE, 1, &message_state->params.handle, &index);
++            if (call)
++            {
++                if (tlsdata->cancelcount) push_cancel_object((IUnknown *)&call->ICancelMethodCalls_iface, call);
++                hr = wait_client_call(call);
++                if (tlsdata->cancelcount) pop_cancel_object(call);
++                if (FAILED(hr)) InterlockedExchange(&call->abandoned, TRUE);
++            }
++            else hr = CoWaitForMultipleHandles(0, INFINITE, 1, &message_state->params.handle, &index);
+             tlsdata->pending_call_count_client--;
+         }
+     }
+-    ClientRpcChannelBuffer_ReleaseEventHandle(This, message_state->params.handle);
++    else if (call) client_call_Release(&call->ICancelMethodCalls_iface); /* it was never started */
++
++    if (call && call->abandoned)
++    {
++        WARN("giving up call %p, hr %#lx\n", call, hr);
++        msg->Buffer = NULL;
++        msg->RpcInterfaceInformation = NULL;
++        message_state->params.stub = NULL;
++        message_state->params.chan = NULL;
++        message_state->params.bypass_rpcrt = TRUE; /* there's nothing to free */
++        message_state->params.status = RPC_S_OK;
++    }
++    else
++    {
++        if (call)
++        {
++            *msg = call->msg;
++            message_state->params.status = call->params.status;
++            message_state->params.hr = call->params.hr;
++        }
++        ClientRpcChannelBuffer_ReleaseEventHandle(This, message_state->params.handle);
++    }
++    if (call) ICancelMethodCalls_Release(&call->ICancelMethodCalls_iface);
+ 
+     /* for WM shortcut, faults are returned in params->hr */
+     if (hr == S_OK)
+@@ -1891,6 +2068,8 @@ static HRESULT unmarshal_ORPCTHAT(RPC_MESSAGE *msg, ORPCTHAT *orpcthat,
+ 
+ void rpc_execute_call(struct dispatch_params *params)
+ {
++    static LONG never_canceled; /* the RPC runtime doesn't tell */
++    LONG *old_server_canceled;
+     struct message_state *message_state = NULL;
+     RPC_MESSAGE *msg = (RPC_MESSAGE *)params->msg;
+     char *original_buffer = msg->Buffer;
+@@ -1993,7 +2172,10 @@ void rpc_execute_call(struct dispatch_params *params)
+     old_causality_id = tlsdata->causality_id;
+     tlsdata->causality_id = orpcthis.cid;
+     tlsdata->pending_call_count_server++;
++    old_server_canceled = tlsdata->server_canceled;
++    tlsdata->server_canceled = params->call ? &params->call->canceled : &never_canceled;
+     params->hr = IRpcStubBuffer_Invoke(params->stub, params->msg, params->chan);
++    tlsdata->server_canceled = old_server_canceled;
+     tlsdata->pending_call_count_server--;
+     tlsdata->causality_id = old_causality_id;
+ 
+@@ -2009,7 +2191,7 @@ exit_reset_state:
+ 
+ exit:
+     free(message_state);
+-    if (params->handle) SetEvent(params->handle);
++    signal_call_done(params);
+ }
+ 
+ static void __RPC_STUB dispatch_rpc(RPC_MESSAGE *msg)
+@@ -2046,6 +2228,7 @@ static void __RPC_STUB dispatch_rpc(RPC_MESSAGE *msg)
+     params->hr = S_OK;
+     params->handle = NULL;
+     params->bypass_rpcrt = FALSE;
++    params->call = NULL;
+ 
+     /* Note: this is the important difference between STAs and MTAs - we
+      * always execute RPCs to STAs in the thread that originally created the
+diff --git a/dlls/ole32/ole32.spec b/dlls/ole32/ole32.spec
+index 1db01418..6040be0e 100644
+--- a/dlls/ole32/ole32.spec
++++ b/dlls/ole32/ole32.spec
+@@ -8,7 +8,9 @@
+ @ stdcall CLSIDFromString(wstr ptr) combase.CLSIDFromString
+ @ stdcall CoAddRefServerProcess() combase.CoAddRefServerProcess
+ @ stdcall CoAllowSetForegroundWindow(ptr ptr)
++@ stdcall CoAllowUnmarshalerCLSID(ptr) combase.CoAllowUnmarshalerCLSID
+ @ stdcall CoBuildVersion()
++@ stdcall CoCancelCall(long long) combase.CoCancelCall
+ @ stdcall CoCopyProxy(ptr ptr) combase.CoCopyProxy
+ @ stdcall CoCreateFreeThreadedMarshaler(ptr ptr) combase.CoCreateFreeThreadedMarshaler
+ @ stdcall CoCreateGuid(ptr) combase.CoCreateGuid
+@@ -17,6 +19,7 @@
+ @ stdcall CoCreateInstanceFromApp(ptr ptr long ptr long ptr) combase.CoCreateInstanceFromApp
+ @ stdcall CoDecrementMTAUsage(ptr) combase.CoDecrementMTAUsage
+ @ stdcall CoDisableCallCancellation(ptr) combase.CoDisableCallCancellation
++@ stdcall CoDisconnectContext(long) combase.CoDisconnectContext
+ @ stdcall CoDisconnectObject(ptr long) combase.CoDisconnectObject
+ @ stdcall CoDosDateTimeToFileTime(long long ptr) kernel32.DosDateTimeToFileTime
+ @ stdcall CoEnableCallCancellation(ptr) combase.CoEnableCallCancellation
+@@ -31,6 +34,7 @@
+ @ stdcall CoGetCallContext(ptr ptr) combase.CoGetCallContext
+ @ stdcall CoGetCallState(long ptr) combase.CoGetCallState
+ @ stdcall CoGetCallerTID(ptr) combase.CoGetCallerTID
++@ stdcall CoGetCancelObject(long ptr ptr) combase.CoGetCancelObject
+ @ stdcall CoGetClassObject(ptr long ptr ptr ptr) combase.CoGetClassObject
+ @ stdcall CoGetContextToken(ptr) combase.CoGetContextToken
+ @ stdcall CoGetCurrentLogicalThreadId(ptr) combase.CoGetCurrentLogicalThreadId
+@@ -46,14 +50,18 @@
+ @ stdcall CoGetPSClsid(ptr ptr) combase.CoGetPSClsid
+ @ stdcall CoGetStandardMarshal(ptr ptr long ptr long ptr) combase.CoGetStandardMarshal
+ @ stdcall CoGetState(ptr)
++@ stdcall CoGetStdMarshalEx(ptr long ptr) combase.CoGetStdMarshalEx
++@ stdcall CoGetSystemSecurityPermissions(long ptr) combase.CoGetSystemSecurityPermissions
+ @ stub CoGetTIDFromIPID
+ @ stdcall CoGetTreatAsClass(ptr ptr) combase.CoGetTreatAsClass
++@ stdcall CoHandlePriorityEventsFromMessagePump() combase.CoHandlePriorityEventsFromMessagePump
+ @ stdcall CoImpersonateClient() combase.CoImpersonateClient
+ @ stdcall CoIncrementMTAUsage(ptr) combase.CoIncrementMTAUsage
+ @ stdcall CoInitialize(ptr)
+ @ stdcall CoInitializeEx(ptr long) combase.CoInitializeEx
+ @ stdcall CoInitializeSecurity(ptr long ptr ptr long long ptr long ptr) combase.CoInitializeSecurity
+ @ stdcall CoInitializeWOW(long long) combase.CoInitializeWOW
++@ stdcall CoInvalidateRemoteMachineBindings(wstr) combase.CoInvalidateRemoteMachineBindings
+ @ stdcall CoIsHandlerConnected(ptr) combase.CoIsHandlerConnected
+ @ stdcall CoIsOle1Class(ptr) combase.CoIsOle1Class
+ @ stdcall CoLoadLibrary(wstr long)
+@@ -61,7 +69,7 @@
+ @ stdcall CoMarshalHresult(ptr long) combase.CoMarshalHresult
+ @ stdcall CoMarshalInterThreadInterfaceInStream(ptr ptr ptr) combase.CoMarshalInterThreadInterfaceInStream
+ @ stdcall CoMarshalInterface(ptr ptr ptr long ptr long) combase.CoMarshalInterface
+-@ stub CoQueryAuthenticationServices
++@ stdcall CoQueryAuthenticationServices(ptr ptr) combase.CoQueryAuthenticationServices
+ @ stdcall CoQueryClientBlanket(ptr ptr ptr ptr ptr ptr ptr) combase.CoQueryClientBlanket
+ @ stdcall CoQueryProxyBlanket(ptr ptr ptr ptr ptr ptr ptr ptr) combase.CoQueryProxyBlanket
+ @ stub CoQueryReleaseObject
+@@ -81,6 +89,8 @@
+ @ stdcall CoRevokeClassObject(long) combase.CoRevokeClassObject
+ @ stdcall CoRevokeInitializeSpy(int64) combase.CoRevokeInitializeSpy
+ @ stdcall CoRevokeMallocSpy() combase.CoRevokeMallocSpy
++@ stdcall CoSetCancelObject(ptr) combase.CoSetCancelObject
++@ stdcall CoSetMessageDispatcher(ptr) combase.CoSetMessageDispatcher
+ @ stdcall CoSetProxyBlanket(ptr long long ptr long long ptr long) combase.CoSetProxyBlanket
+ @ stdcall CoSetState(ptr)
+ @ stdcall CoSuspendClassObjects() combase.CoSuspendClassObjects
+@@ -88,6 +98,7 @@
+ @ stdcall CoTaskMemAlloc(long) combase.CoTaskMemAlloc
+ @ stdcall CoTaskMemFree(ptr) combase.CoTaskMemFree
+ @ stdcall CoTaskMemRealloc(ptr long) combase.CoTaskMemRealloc
++@ stdcall CoTestCancel() combase.CoTestCancel
+ @ stdcall CoTreatAsClass(ptr ptr) combase.CoTreatAsClass
+ @ stdcall CoUninitialize() combase.CoUninitialize
+ @ stub CoUnloadingWOW
+diff --git a/dlls/ole32/tests/marshal.c b/dlls/ole32/tests/marshal.c
+index 0e13c9d5..d08a02e7 100644
+--- a/dlls/ole32/tests/marshal.c
++++ b/dlls/ole32/tests/marshal.c
+@@ -4881,6 +4881,283 @@ static void test_mta_creation_thread_change_apartment(void)
+     CoUninitialize();
+ }
+ 
++static HANDLE slow_event;
++static LONG slow_result, slow_first;
++
++static HRESULT WINAPI SlowFactory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID riid, void **obj)
++{
++    unsigned int i;
++    HRESULT hr;
++
++    *obj = NULL;
++    slow_first = hr = CoTestCancel();
++    SetEvent(slow_event); /* the call has arrived */
++    for (i = 0; i < 100 && hr == RPC_S_CALLPENDING; i++)
++    {
++        Sleep(50);
++        hr = CoTestCancel();
++    }
++    slow_result = hr;
++    SetEvent(slow_event);
++    return E_ABORT;
++}
++
++static HRESULT WINAPI SlowFactory_LockServer(IClassFactory *iface, BOOL lock)
++{
++    return S_OK;
++}
++
++static const IClassFactoryVtbl SlowFactory_Vtbl =
++{
++    Test_IClassFactory_QueryInterface,
++    Test_IClassFactory_AddRef,
++    Test_IClassFactory_Release,
++    SlowFactory_CreateInstance,
++    SlowFactory_LockServer
++};
++
++static IClassFactory SlowFactory = { &SlowFactory_Vtbl };
++
++static DWORD CALLBACK cancel_thread(void *arg)
++{
++    DWORD tid = PtrToUlong(arg);
++    ICancelMethodCalls *cancel;
++    HRESULT hr;
++
++    ok(!WaitForSingleObject(slow_event, 5000), "no call\n");
++    hr = CoGetCancelObject(tid, &IID_ICancelMethodCalls, (void **)&cancel);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = ICancelMethodCalls_TestCancel(cancel);
++    ok(hr == RPC_S_CALLPENDING, "got %#lx\n", hr);
++    hr = CoCancelCall(tid, 0);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ICancelMethodCalls_Release(cancel);
++    return 0;
++}
++
++static HRESULT WINAPI test_cancel_QueryInterface(ICancelMethodCalls *iface, REFIID riid, void **obj)
++{
++    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ICancelMethodCalls))
++    {
++        *obj = iface;
++        ICancelMethodCalls_AddRef(iface);
++        return S_OK;
++    }
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static LONG test_cancel_refs = 1, test_cancel_count;
++
++static ULONG WINAPI test_cancel_AddRef(ICancelMethodCalls *iface)
++{
++    return InterlockedIncrement(&test_cancel_refs);
++}
++
++static ULONG WINAPI test_cancel_Release(ICancelMethodCalls *iface)
++{
++    return InterlockedDecrement(&test_cancel_refs);
++}
++
++static HRESULT WINAPI test_cancel_Cancel(ICancelMethodCalls *iface, ULONG seconds)
++{
++    ok(seconds == 3, "got %lu\n", seconds);
++    test_cancel_count++;
++    return S_OK;
++}
++
++static HRESULT WINAPI test_cancel_TestCancel(ICancelMethodCalls *iface)
++{
++    return RPC_S_CALLPENDING;
++}
++
++static const ICancelMethodCallsVtbl test_cancel_vtbl =
++{
++    test_cancel_QueryInterface,
++    test_cancel_AddRef,
++    test_cancel_Release,
++    test_cancel_Cancel,
++    test_cancel_TestCancel,
++};
++
++static void test_cancel_call(void)
++{
++    ICancelMethodCalls cancel_object = { &test_cancel_vtbl };
++    IUnknown *proxy = (IUnknown *)0xdeadbeef;
++    HANDLE thread, canceler;
++    ICancelMethodCalls *cancel;
++    IClassFactory *cf;
++    IStream *stream;
++    DWORD tid;
++    HRESULT hr;
++
++    cancel = (ICancelMethodCalls *)0xdeadbeef;
++    hr = CoGetCancelObject(0, &IID_ICancelMethodCalls, (void **)&cancel);
++    ok(hr == E_NOINTERFACE, "got %#lx\n", hr);
++    ok(!cancel, "got %p\n", cancel);
++    hr = CoTestCancel();
++    ok(hr == RPC_E_CALL_COMPLETE, "got %#lx\n", hr);
++
++    hr = CoSetCancelObject((IUnknown *)&Test_ClassFactory);
++    ok(hr == E_NOINTERFACE, "got %#lx\n", hr);
++    hr = CoSetCancelObject((IUnknown *)&cancel_object);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(test_cancel_refs == 2, "got %ld references\n", test_cancel_refs);
++    hr = CoGetCancelObject(0, &IID_ICancelMethodCalls, (void **)&cancel);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(cancel == &cancel_object, "got %p\n", cancel);
++    ICancelMethodCalls_Release(cancel);
++    hr = CoCancelCall(0, 3);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(test_cancel_count == 1, "got %ld calls\n", test_cancel_count);
++    hr = CoSetCancelObject(NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(test_cancel_refs == 1, "got %ld references\n", test_cancel_refs);
++
++    slow_event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    tid = start_host_object(stream, &IID_IClassFactory, (IUnknown *)&SlowFactory, MSHLFLAGS_NORMAL, &thread);
++    IStream_Seek(stream, ullZero, STREAM_SEEK_SET, NULL);
++    hr = CoUnmarshalInterface(stream, &IID_IClassFactory, (void **)&cf);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    IStream_Release(stream);
++
++    hr = CoEnableCallCancellation(NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    canceler = CreateThread(NULL, 0, cancel_thread, ULongToPtr(GetCurrentThreadId()), 0, NULL);
++    hr = IClassFactory_CreateInstance(cf, NULL, &IID_IUnknown, (void **)&proxy);
++    ok(hr == RPC_E_CALL_CANCELED, "got %#lx\n", hr);
++    ok(!proxy, "got %p\n", proxy);
++    ok(!WaitForSingleObject(canceler, 5000), "thread is still running\n");
++    CloseHandle(canceler);
++    hr = CoCancelCall(0, 0);
++    ok(hr == E_NOINTERFACE, "got %#lx\n", hr);
++
++    /* the server goes on and finds out */
++    ok(!WaitForSingleObject(slow_event, 6000), "the call is still running\n");
++    ok(slow_first == RPC_S_CALLPENDING, "got %#lx\n", slow_first);
++    ok(slow_result == RPC_E_CALL_CANCELED, "got %#lx\n", slow_result);
++    hr = CoDisableCallCancellation(NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = CoCancelCall(0, 0);
++    ok(hr == CO_E_CANCEL_DISABLED, "got %#lx\n", hr);
++
++    IClassFactory_Release(cf);
++    end_host_object(tid, thread);
++    CloseHandle(slow_event);
++}
++
++struct aggregate
++{
++    IUnknown IUnknown_iface;
++    IUnknown *inner;
++    LONG refs;
++};
++
++static HRESULT WINAPI aggregate_QueryInterface(IUnknown *iface, REFIID riid, void **obj)
++{
++    struct aggregate *aggregate = CONTAINING_RECORD(iface, struct aggregate, IUnknown_iface);
++
++    if (IsEqualIID(riid, &IID_IUnknown))
++    {
++        *obj = iface;
++        IUnknown_AddRef(iface);
++        return S_OK;
++    }
++    if (IsEqualIID(riid, &IID_IMarshal)) return IUnknown_QueryInterface(aggregate->inner, riid, obj);
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI aggregate_AddRef(IUnknown *iface)
++{
++    return InterlockedIncrement(&CONTAINING_RECORD(iface, struct aggregate, IUnknown_iface)->refs);
++}
++
++static ULONG WINAPI aggregate_Release(IUnknown *iface)
++{
++    return InterlockedDecrement(&CONTAINING_RECORD(iface, struct aggregate, IUnknown_iface)->refs);
++}
++
++static const IUnknownVtbl aggregate_vtbl =
++{
++    aggregate_QueryInterface,
++    aggregate_AddRef,
++    aggregate_Release,
++};
++
++static void test_CoGetStdMarshalEx(void)
++{
++    struct aggregate aggregate = { { &aggregate_vtbl }, NULL, 1 };
++    IMarshal *marshal;
++    IStream *stream;
++    IUnknown *unk;
++    CLSID clsid;
++    HRESULT hr;
++
++    hr = CoGetStdMarshalEx(&aggregate.IUnknown_iface, SMEXF_SERVER, &aggregate.inner);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IUnknown_QueryInterface(&aggregate.IUnknown_iface, &IID_IMarshal, (void **)&marshal);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(aggregate.refs == 2, "got %ld references\n", aggregate.refs);
++    hr = IMarshal_GetUnmarshalClass(marshal, &IID_IUnknown, &aggregate.IUnknown_iface, MSHCTX_INPROC, NULL,
++                                    MSHLFLAGS_NORMAL, &clsid);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(IsEqualGUID(&clsid, &CLSID_StdMarshal), "got %s\n", wine_dbgstr_guid(&clsid));
++    IMarshal_Release(marshal);
++    ok(aggregate.refs == 1, "got %ld references\n", aggregate.refs);
++
++    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = CoMarshalInterface(stream, &IID_IUnknown, &aggregate.IUnknown_iface, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(aggregate.refs > 1, "got %ld references\n", aggregate.refs);
++    IStream_Seek(stream, ullZero, STREAM_SEEK_SET, NULL);
++    hr = CoUnmarshalInterface(stream, &IID_IUnknown, (void **)&unk);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(unk == &aggregate.IUnknown_iface, "got %p\n", unk);
++    IUnknown_Release(unk);
++    IStream_Release(stream);
++    ok(aggregate.refs == 1, "got %ld references\n", aggregate.refs);
++    ok(!IUnknown_Release(aggregate.inner), "still has references\n");
++}
++
++static void test_system_security(void)
++{
++    SOLE_AUTHENTICATION_SERVICE *services;
++    PSECURITY_DESCRIPTOR sd;
++    BOOL ret, present, defaulted;
++    DWORD count;
++    HRESULT hr;
++    ACL *acl;
++    int i;
++
++    for (i = SD_LAUNCHPERMISSIONS; i <= SD_ACCESSRESTRICTIONS; i++)
++    {
++        winetest_push_context("%d", i);
++        hr = CoGetSystemSecurityPermissions(i, &sd);
++        ok(hr == S_OK, "got %#lx\n", hr);
++        ok(IsValidSecurityDescriptor(sd), "invalid\n");
++        ret = GetSecurityDescriptorDacl(sd, &present, &acl, &defaulted);
++        ok(ret && present && acl && acl->AceCount, "got %d, %d, %p\n", ret, present, acl);
++        LocalFree(sd);
++        winetest_pop_context();
++    }
++    hr = CoGetSystemSecurityPermissions(4, &sd);
++    ok(hr == E_INVALIDARG, "got %#lx\n", hr);
++
++    count = 0;
++    hr = CoQueryAuthenticationServices(&count, &services);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(count, "no services\n");
++    CoTaskMemFree(services);
++    hr = CoInvalidateRemoteMachineBindings(NULL);
++    ok(hr == E_INVALIDARG, "got %#lx\n", hr);
++    hr = CoDisconnectContext(0);
++    ok(hr == CO_E_NOT_SUPPORTED, "got %#lx\n", hr);
++}
++
+ START_TEST(marshal)
+ {
+     HMODULE hOle32 = GetModuleHandleA("ole32");
+@@ -4952,6 +5229,9 @@ START_TEST(marshal)
+     test_hresult_marshaling();
+     test_proxy_used_in_wrong_thread();
+     test_message_filter();
++    test_cancel_call();
++    test_CoGetStdMarshalEx();
++    test_system_security();
+     test_bad_marshal_stream();
+     test_proxy_interfaces();
+     test_stubbuffer(&IID_IClassFactory);
+diff --git a/include/combaseapi.h b/include/combaseapi.h
+index 60c96458..4da64498 100644
+--- a/include/combaseapi.h
++++ b/include/combaseapi.h
+@@ -54,6 +54,22 @@ enum AgileReferenceOptions
+     AGILEREFERENCE_DELAYEDMARSHAL
+ };
+ 
++typedef enum tagSTDMSHLFLAGS
++{
++    SMEXF_SERVER  = 0x01,
++    SMEXF_HANDLER = 0x02
++} STDMSHLFLAGS;
++
++HRESULT WINAPI CoAllowUnmarshalerCLSID(REFCLSID clsid);
++HRESULT WINAPI CoCancelCall(DWORD tid, ULONG timeout);
++HRESULT WINAPI CoDisconnectContext(DWORD timeout);
++HRESULT WINAPI CoGetCancelObject(DWORD tid, REFIID riid, void **obj);
++HRESULT WINAPI CoGetStdMarshalEx(IUnknown *outer, DWORD flags, IUnknown **inner);
++HRESULT WINAPI CoInvalidateRemoteMachineBindings(LPOLESTR machine);
++HRESULT WINAPI CoQueryAuthenticationServices(DWORD *count, SOLE_AUTHENTICATION_SERVICE **services);
++HRESULT WINAPI CoSetCancelObject(IUnknown *object);
++HRESULT WINAPI CoTestCancel(void);
++
+ HRESULT WINAPI CoDecodeProxy(DWORD client_pid, UINT64 proxy_addr, ServerInformation *server_info);
+ HRESULT WINAPI CoRegisterActivationFilter(IActivationFilter *filter);
+ HRESULT WINAPI RoGetAgileReference(enum AgileReferenceOptions options, REFIID riid, IUnknown *obj, IAgileReference **agile_reference);
+diff --git a/include/objbase.h b/include/objbase.h
+index 7f7763e8..51496e8c 100644
+--- a/include/objbase.h
++++ b/include/objbase.h
+@@ -430,6 +430,16 @@ WINOLE32API HRESULT WINAPI StringFromIID(REFIID riid, LPOLESTR*);
+ /*****************************************************************************
+  *	COM Server dll - exports
+  */
++typedef enum tagCOMSD
++{
++    SD_LAUNCHPERMISSIONS,
++    SD_ACCESSPERMISSIONS,
++    SD_LAUNCHRESTRICTIONS,
++    SD_ACCESSRESTRICTIONS
++} COMSD;
++
++HRESULT WINAPI CoGetSystemSecurityPermissions(COMSD type, PSECURITY_DESCRIPTOR *sd);
++HRESULT WINAPI CoInstall(IBindCtx *ctx, DWORD flags, uCLSSPEC *spec, QUERYCONTEXT *query, LPWSTR code_base);
+ HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID * ppv);
+ HRESULT WINAPI DllCanUnloadNow(void);
+ 
+-- 
+2.43.0
+

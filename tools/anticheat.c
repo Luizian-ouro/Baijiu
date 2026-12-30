@@ -33,35 +33,39 @@ static char *check(const struct anticheat *ac, char *dir)
 	return NULL;
 }
 
-/* @library is a directory that contains "steamapps" */
-static char *search_library(const struct anticheat *ac, const char *library)
+static int visit_directory(char *path, steam_visitor visit, void *arg)
 {
-	char *common = format("%s/steamapps/common", library), *found = NULL;
-	DIR *dir = opendir(common);
+	DIR *dir = opendir(path);
 	struct dirent *e;
+	char *name;
+	int ret = 0;
 
-	while (dir && !found && (e = readdir(dir)))
-		if (strcasestr(e->d_name, ac->steam_name) && strcasestr(e->d_name, "runtime"))
-			found = check(ac, format("%s/%s", common, e->d_name));
+	while (dir && !ret && (e = readdir(dir))) {
+		if (e->d_name[0] == '.')
+			continue;
+		name = format("%s/%s", path, e->d_name);
+		ret = visit(name, e->d_name, arg);
+		free(name);
+	}
 	if (dir)
 		closedir(dir);
-	free(common);
-	return found;
+	free(path);
+	return ret;
 }
 
 /*
  * Steam lists its libraries in libraryfolders.vdf, one line each:
  *	"path"		"/mnt/games/SteamLibrary"
  */
-static char *search_steam(const struct anticheat *ac, const char *steam)
+static int visit_steam(const char *steam, steam_visitor visit, void *arg)
 {
-	char *name = format("%s/steamapps/libraryfolders.vdf", steam);
-	char *found = search_library(ac, steam), *line = NULL, *p, *to;
-	FILE *f = found ? NULL : fopen(name, "re");
+	char *name = format("%s/steamapps/libraryfolders.vdf", steam), *line = NULL, *p, *to;
+	int ret = visit_directory(format("%s/steamapps/common", steam), visit, arg);
+	FILE *f = ret ? NULL : fopen(name, "re");
 	size_t size = 0;
 
 	free(name);
-	while (f && !found && getline(&line, &size, f) > 0) {
+	while (f && !ret && getline(&line, &size, f) > 0) {
 		p = line + strspn(line, " \t");
 		if (strncmp(p, "\"path\"", 6))
 			continue;
@@ -75,16 +79,15 @@ static char *search_steam(const struct anticheat *ac, const char *steam)
 			*to++ = *p;
 		}
 		*to = 0;
-		found = search_library(ac, name);
+		ret = visit_directory(format("%s/steamapps/common", name), visit, arg);
 	}
 	free(line);
 	if (f)
 		fclose(f);
-	return found;
+	return ret ? ret : visit_directory(format("%s/compatibilitytools.d", steam), visit, arg);
 }
 
-/* Returns the directory of a runtime, or NULL if it is not installed. */
-char *find_anticheat(const struct anticheat *ac)
+int visit_steam_apps(steam_visitor visit, void *arg)
 {
 	static const char *const steam[] = {
 		".steam/steam", ".steam/root", ".local/share/Steam",
@@ -92,6 +95,36 @@ char *find_anticheat(const struct anticheat *ac)
 		".var/app/com.valvesoftware.Steam/data/Steam",
 		"snap/steam/common/.local/share/Steam",
 	};
+	const char *home = getenv("HOME");
+	size_t i;
+	char *dir;
+	int ret = 0;
+
+	for (i = 0; home && *home == '/' && !ret && i < sizeof(steam) / sizeof(*steam); i++) {
+		dir = format("%s/%s", home, steam[i]);
+		ret = visit_steam(dir, visit, arg);
+		free(dir);
+	}
+	return ret ? ret : visit_directory(format("/usr/share/steam/compatibilitytools.d"), visit, arg);
+}
+
+struct search {
+	const struct anticheat *ac;
+	char *found;
+};
+
+static int look_at_runtime(const char *dir, const char *name, void *arg)
+{
+	struct search *search = arg;
+
+	if (strcasestr(name, search->ac->steam_name) && strcasestr(name, "runtime"))
+		search->found = check(search->ac, format("%s", dir));
+	return search->found != NULL;
+}
+
+/* Returns the directory of a runtime, or NULL if it is not installed. */
+char *find_anticheat(const struct anticheat *ac)
+{
 	/* these launchers keep copies of their own */
 	static const char *const other[] = {
 		".local/share/lutris/runtime",
@@ -99,7 +132,7 @@ char *find_anticheat(const struct anticheat *ac)
 		".var/app/com.heroicgameslauncher.hgl/config/heroic/tools/runtimes",
 	};
 	const char *home = getenv(ac->variable);
-	char *found = NULL, *dir;
+	struct search search = { ac, NULL };
 	size_t i;
 
 	if (home)
@@ -107,12 +140,8 @@ char *find_anticheat(const struct anticheat *ac)
 	home = getenv("HOME");
 	if (!home || *home != '/')
 		return NULL;
-	for (i = 0; !found && i < sizeof(steam) / sizeof(*steam); i++) {
-		dir = format("%s/%s", home, steam[i]);
-		found = search_steam(ac, dir);
-		free(dir);
-	}
-	for (i = 0; !found && i < sizeof(other) / sizeof(*other); i++)
-		found = check(ac, format("%s/%s/%s", home, other[i], ac->other_name));
-	return found;
+	visit_steam_apps(look_at_runtime, &search);
+	for (i = 0; !search.found && i < sizeof(other) / sizeof(*other); i++)
+		search.found = check(ac, format("%s/%s/%s", home, other[i], ac->other_name));
+	return search.found;
 }

@@ -51,7 +51,6 @@
 
 static const char *root;
 
-static const char *prefix_path(void);
 static void set_wine_env(const char *prefix);
 static void install_unix_exe(const char *prefix);
 static char *try_dos_path(const char *path);
@@ -82,7 +81,7 @@ char *format(const char *fmt, ...)
 
 /* mkdir -p, and -1 when the last part cannot be made: a report about the
  * prefix has to work even where there is no room for it. */
-static int make_dirs(const char *path)
+static int make_dirs_try(const char *path)
 {
 	char *copy = format("%s", path), *p;
 	int ret = 0;
@@ -100,6 +99,13 @@ static int make_dirs(const char *path)
 	}
 	free(copy);
 	return ret;
+}
+
+/* For the callers that cannot go on without it, which is most of them. */
+void make_dirs(const char *path)
+{
+	if (make_dirs_try(path))
+		die("cannot create %s: %s", path, strerror(errno));
 }
 
 /*
@@ -149,14 +155,22 @@ static void ensure_layout(void)
 	char *data = data_home(), *prefixes = format("%s/prefixes", data), *legacy = format("%s/prefix", data);
 	struct stat st;
 
-	if (make_dirs(data) && stat(data, &st))
+	if (make_dirs_try(data) && stat(data, &st))
 		return;		/* nothing can be made here; callers cope with that */
-	if (!lstat(prefixes, &st))
-		return;
-	if (stat(prefixes, &st))
-		make_dirs(prefixes);
-	if (!lstat(legacy, &st) && S_ISDIR(st.st_mode))
+	if (stat(prefixes, &st)) {
+		make_dirs_try(prefixes);
+		/* the default one exists from the start, so that both of its names work */
+		make_dirs_try(format("%s/default", prefixes));
+	}
+	/*
+	 * The name that an older installation used is the prefix that is called
+	 * "default", whichever of the two came first, so that neither old scripts
+	 * nor new ones have to know about the other.
+	 */
+	if (!lstat(legacy, &st))
 		symlink(legacy, format("%s/default", prefixes));
+	else
+		symlink(format("%s/default", prefixes), legacy);
 }
 
 /* Letters, digits, '.' and '-' after the first letter or digit. */
@@ -457,7 +471,7 @@ static void make_parent(const char *path)
 		return;
 	}
 	*slash = 0;
-	make_dirs(copy);	/* the file that is opened next says if it did not work */
+	make_dirs_try(copy);	/* the file that is opened next says if it did not work */
 	free(copy);
 }
 
@@ -543,7 +557,12 @@ static int config_command(int argc, char **argv)
 	return USAGE_ERROR;
 }
 
-static const char *prefix_path(void)
+const char *lsw_root(void)
+{
+	return root;
+}
+
+const char *prefix_path(void)
 {
 	const char *p;
 	const char *name;
@@ -587,7 +606,7 @@ static void fix_locale(void)
 }
 
 /* Which DLLs come from Wine (b) and which from the program (n), as in Proton. */
-static void set_overrides(void)
+static void set_overrides(const char *nvidia)
 {
 	const char *user = getenv("WINEDLLOVERRIDES");
 	int mono = !access(format("%s/share/wine/mono", root), F_OK);
@@ -595,8 +614,8 @@ static void set_overrides(void)
 
 	/* what comes last wins */
 	setenv("WINEDLLOVERRIDES",
-	       format("%s%s%s;%s;%s;%s",
-		      mono ? "" : "mscoree=;", gecko ? "" : "mshtml=;",
+	       format("%s%s%s%s;%s;%s;%s",
+		      mono ? "" : "mscoree=;", gecko ? "" : "mshtml=;", nvidia,
 		      /* its client for Linux, if there is one */
 		      "beclient,beclient_x64=b,n",
 		      /* the installer of .NET 3.5 cannot work */
@@ -706,14 +725,13 @@ static void setup_lswenv(void)
 	}
 }
 
-static void setup_environment(void)
+static void setup_environment(const char *nvidia)
 {
 	const char *prefix = prefix_path();
 	struct anticheat *ac;
 	char *dir;
 
-	if (make_dirs(prefix))
-		die("cannot create %s: %s", prefix, strerror(errno));
+	make_dirs(prefix);
 	set_wine_env(prefix);
 
 	for (ac = anticheats; ac->name; ac++)
@@ -725,7 +743,7 @@ static void setup_environment(void)
 	setenv("DXVK_LOG_LEVEL", "none", 0);
 	setenv("VKD3D_DEBUG", "none", 0);
 	setenv("VKD3D_SHADER_DEBUG", "none", 0);
-	set_overrides();
+	set_overrides(nvidia);
 	setup_winepath();
 	setup_lswenv();
 	/*
@@ -784,7 +802,7 @@ static void session_client_add(void)
 	fputs("lsw: no session, running standalone\n", stderr);
 }
 
-static void __attribute__((noreturn)) exec_wine(char **args)
+void exec_wine(char **args)
 {
 	char *wine = format("%s/bin/wine", root);
 	char **argv;
@@ -792,15 +810,33 @@ static void __attribute__((noreturn)) exec_wine(char **args)
 
 	for (n = 0; args[n]; n++)
 		;
-	argv = calloc(n + 2, sizeof(*argv));
+	argv = calloc(n + 3, sizeof(*argv));
 	if (!argv)
 		die("out of memory");
-	argv[0] = wine;
-	memcpy(argv + 1, args, n * sizeof(*argv));
-	setup_environment();
+	memcpy(argv + 2, args, n * sizeof(*argv));
+	refresh_windows_files();
+	setup_environment(setup_nvidia(prefix_path()));
 	session_client_add();
-	execv(wine, argv);
+
+	/* What bin/wine does for a program, without loading all of ntdll.so for it. */
+	argv[0] = format("%s/lib/wine/x86_64-unix/wine-preloader", root);
+	argv[1] = format("%s/lib/wine/x86_64-unix/wine", root);
+	if (n && args[0][0] != '-' && !access(argv[1], X_OK)) {
+		setenv("WINELOADERNOEXEC", "1", 1);
+		execv(argv[0], argv);
+		unsetenv("WINELOADERNOEXEC");
+	}
+
+	argv[1] = wine;
+	execv(wine, argv + 1);
 	die("cannot run %s: %s", wine, strerror(errno));
+}
+
+void exec_wineserver(const char *option)
+{
+	setup_environment("");
+	execl(format("%s/bin/wineserver", root), "wineserver", option, (char *)NULL);
+	die("cannot run wineserver: %s", strerror(errno));
 }
 
 struct pe {
@@ -924,6 +960,10 @@ static int status(void)
 	       "wined3d (DXVK is not installed)" : "DXVK, vkd3d-proton");
 	printf("prefix:   %s%s\n", prefix_path(),
 	       stat(format("%s/drive_c", prefix_path()), &st) ? " (will be created)" : "");
+	if ((dir = windows_files_summary()))
+		printf("windows:  %s\n", dir);
+	if ((dir = nvidia_summary()))
+		printf("nvidia:   %s\n", dir);
 	/* see lsw-net.c */
 	printf("network:  drivers can%s add adapters%s\n", net_admin() ? "" : "not",
 	       net_admin() ? "" : " (see README.md)");
@@ -933,6 +973,9 @@ static int status(void)
 		       dir ? format("%s runtime in %s", ac->name, dir) :
 		       format("no %s runtime (steam://install/%u)", ac->name, ac->steam_app));
 	}
+	dir = find_proton();
+	printf("%-9s %s\n", "", dir ? format("bridge to Steam of %s", dir) :
+	       "no Proton, whose bridge to Steam is needed (steam://install/1493710)");
 	fd = open("/dev/lsw", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		printf("module:   no /dev/lsw: %s\n", strerror(errno));
@@ -1387,7 +1430,7 @@ static int create_command(const char *name, const char *winver)
 	}
 	ensure_layout();
 	dir = prefix_dir(name);
-	if (make_dirs(dir)) {
+	if (make_dirs_try(dir)) {
 		fprintf(stderr, "lsw: cannot create %s: %s\n", dir, strerror(errno));
 		return ENVIRONMENT;
 	}
@@ -1479,7 +1522,7 @@ static int import_command(const char *file, const char *name, const char *winver
 	}
 	ensure_layout();
 	dir = prefix_dir(name);
-	if (make_dirs(dir)) {
+	if (make_dirs_try(dir)) {
 		fprintf(stderr, "lsw: cannot create %s: %s\n", dir, strerror(errno));
 		return ENVIRONMENT;
 	}
@@ -2701,6 +2744,9 @@ static void usage(FILE *out)
 		"       lsw status              what is installed and in use\n"
 		"       lsw wine arguments...   run Wine tools in the prefix, e.g. lsw wine winecfg\n"
 		"       lsw kill                end everything running in the prefix\n"
+		"       lsw steam install       let Steam run games with LSW\n"
+		"       lsw windows-setup medium.iso\n"
+		"                               take fonts and libraries of a Windows that you have\n"
 		"\n"
 		"the prefixes:\n"
 		"  lsw list                         the prefixes, and whether their session runs\n"
@@ -2729,7 +2775,9 @@ static void usage(FILE *out)
 		"  LSW_DISABLE=1    do not use the kernel module\n"
 		"  LSW_WINED3D=1    Direct3D through OpenGL (wined3d) instead of Vulkan\n"
 		"  LSW_SESSION=0    do not join the session of the prefix\n"
-		"  LSW_SECTION_KEY  a setting of the configuration file, e.g. LSW_NET_ALLOW_L2=0\n");
+		"  LSW_SECTION_KEY  a setting of the configuration file, e.g. LSW_NET_ALLOW_L2=0\n"
+		"  LSW_NVAPI=0|1    hide NVIDIA's interface for DLSS from a program, or show it\n"
+		"                   although there is no such card\n");
 }
 
 /* packages of applications, which are opened with their installer */
@@ -2886,11 +2934,14 @@ int main(int argc, char **argv)
 			die("what should wine run?");
 		exec_wine(argv + 2);
 	}
-	if (!strcmp(cmd, "kill")) {
-		setup_environment();
-		execl(format("%s/bin/wineserver", root), "wineserver", "-k", (char *)NULL);
-		die("cannot run wineserver: %s", strerror(errno));
-	}
+	if (!strcmp(cmd, "kill"))
+		exec_wineserver("-k");
+	if (!strcmp(cmd, "proton"))
+		return steam_proton(argv + 2);
+	if (!strcmp(cmd, "steam"))
+		return steam_command(argv + 2);
+	if (!strcmp(cmd, "windows-setup"))
+		return windows_setup(argv + 2);
 	if (cmd[0] == '-') {
 		usage(stderr);
 		return 2;

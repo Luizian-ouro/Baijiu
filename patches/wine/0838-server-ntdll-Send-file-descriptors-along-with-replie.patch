@@ -1,0 +1,713 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Tue, 29 Dec 2026 23:09:13 +0000
+Subject: [PATCH] server, ntdll: Send file descriptors along with replies, if
+ lsw.ko can.
+
+Opening a file took a call through the channel, and in addition the server
+had to send the file descriptor through its socket and the client to fetch it
+from there. With LSW_FEAT_CALL_FDS, the server names the file when it makes
+the reply, and it is open in the client when the call returns.
+
+The socket remains for what the module refuses, such as Unix sockets and
+devices, for requests that go through the pipes, and for older modules.
+
+The object that owns the file descriptor is kept until the reply has been
+sent, because timeouts may run before that.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/registry.c     |  4 +-
+ dlls/ntdll/unix/registry_shm.c |  4 +-
+ dlls/ntdll/unix/server.c       | 60 +++++++++++++++++++++---------
+ dlls/ntdll/unix/sync.c         | 14 ++++---
+ dlls/ntdll/unix/unix_private.h |  4 +-
+ dlls/ntdll/unix/virtual.c      |  1 +
+ include/wine/lsw.h             | 16 +++++++-
+ server/channel.c               | 68 ++++++++++++++++++++++++++++------
+ server/fd.c                    |  4 +-
+ server/hive.c                  |  2 +-
+ server/inproc_sync.c           | 36 ++++++++++++------
+ server/object.h                |  1 +
+ server/registry.c              |  2 +-
+ server/request.c               | 12 ++++++
+ server/request.h               |  2 +
+ server/thread.c                |  2 +-
+ 16 files changed, 170 insertions(+), 62 deletions(-)
+
+diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
+index 6cce8763..9ad7176a 100644
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -849,7 +849,6 @@ NTSTATUS WINAPI NtNotifyChangeKey( HANDLE key, HANDLE event, PIO_APC_ROUTINE apc
+ 
+ NTSTATUS flush_key( HANDLE key )
+ {
+-    obj_handle_t token;
+     unsigned int i, ret;
+     sigset_t sigset;
+     int fd;
+@@ -867,8 +866,7 @@ NTSTATUS flush_key( HANDLE key )
+             req->index = i;
+             if (!(ret = wine_server_call( req )) && reply->token)
+             {
+-                fd = wine_server_receive_fd( &token );
+-                assert( token == reply->token );
++                fd = wine_server_receive_fd( reply->token );
+             }
+         }
+         SERVER_END_REQ;
+diff --git a/dlls/ntdll/unix/registry_shm.c b/dlls/ntdll/unix/registry_shm.c
+index 7164d754..3440e64d 100644
+--- a/dlls/ntdll/unix/registry_shm.c
++++ b/dlls/ntdll/unix/registry_shm.c
+@@ -117,7 +117,6 @@ void remove_registry_handle( HANDLE handle )
+ /* the caller must hold fd_cache_mutex */
+ static void map_registry(void)
+ {
+-    obj_handle_t token;
+     unsigned int size = 0;
+     int fd = -1;
+     void *ptr;
+@@ -129,8 +128,7 @@ static void map_registry(void)
+             if (!wine_server_call( req ))
+             {
+                 size = reply->size;
+-                fd = wine_server_receive_fd( &token );
+-                assert( token == reply->token );
++                fd = wine_server_receive_fd( reply->token );
+             }
+         }
+         SERVER_END_REQ;
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index da95188d..2013d198 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -355,7 +355,9 @@ static inline BOOL use_channel( const struct __server_request_info *req )
+  */
+ static unsigned int channel_call( struct __server_request_info *req, const sigset_t *mask )
+ {
++    struct ntdll_thread_data *data = ntdll_get_thread_data();
+     struct lsw_call_args args;
++    int ret;
+ 
+     args.request    = (uintptr_t)&req->u.req;
+     args.vecs       = (uintptr_t)req->data;
+@@ -364,11 +366,15 @@ static unsigned int channel_call( struct __server_request_info *req, const sigse
+     args.reply_data = (uintptr_t)req->reply_data;
+     args.reply_max  = req->u.req.request_header.reply_size;
+     args.flags      = mask ? LSW_CALL_SIGMASK : 0;
+-    args.pad        = 0;
++    args.fd         = LSW_NO_FD;
+     args.sigmask    = 0;
+     if (mask) memcpy( &args.sigmask, mask, sizeof(args.sigmask) );
++    if (has_lsw_call_fds()) args.flags |= LSW_CALL_FD;
++
++    ret = ioctl( data->channel_fd, LSW_IOC_CALL, &args );
++    data->received_fd = args.fd;
+ 
+-    switch (ioctl( ntdll_get_thread_data()->channel_fd, LSW_IOC_CALL, &args ))
++    switch (ret)
+     {
+     case 0:
+         return req->u.reply.reply_header.error;
+@@ -389,7 +395,6 @@ static unsigned int channel_call( struct __server_request_info *req, const sigse
+  */
+ static void init_channel(void)
+ {
+-    obj_handle_t handle;
+     sigset_t sigset;
+     int fd = -1;
+ 
+@@ -400,8 +405,7 @@ static void init_channel(void)
+     {
+         if (!server_call_unlocked( req ))
+         {
+-            fd = wine_server_receive_fd( &handle );
+-            assert( handle == reply->handle );
++            fd = wine_server_receive_fd( reply->handle );
+         }
+     }
+     SERVER_END_REQ;
+@@ -428,9 +432,14 @@ static void init_channel(void) { }
+  */
+ static unsigned int server_call( struct __server_request_info *req, const sigset_t *mask )
+ {
++    struct ntdll_thread_data *data = ntdll_get_thread_data();
+     sigset_t old_set;
+     unsigned int ret;
+ 
++    /* nobody has asked for the one of the last reply */
++    if (data->received_fd >= 0) close( data->received_fd );
++    data->received_fd = -1;
++
+     FTRACE_BLOCK_START("req %s", req->name)
+     TRACE_(client)("%s start\n", req->name);
+     if (use_channel( req ))
+@@ -1159,11 +1168,11 @@ void CDECL wine_server_send_fd( int fd )
+ 
+ 
+ /***********************************************************************
+- *           receive_fd
++ *           receive_socket_fd
+  *
+- * Receive a file descriptor passed from the server.
++ * Receive a file descriptor that the server has passed through the socket.
+  */
+-int wine_server_receive_fd( obj_handle_t *handle )
++static int receive_socket_fd( obj_handle_t *handle )
+ {
+     struct iovec vec;
+     struct msghdr msghdr;
+@@ -1210,6 +1219,27 @@ int wine_server_receive_fd( obj_handle_t *handle )
+ }
+ 
+ 
++/***********************************************************************
++ *           wine_server_receive_fd
++ *
++ * Get the file descriptor that belongs to the last reply, for a handle or something else that the reply
++ * contains.  Returns -1 if there are too many already.
++ * The caller must hold fd_cache_mutex since before the request.
++ */
++int wine_server_receive_fd( obj_handle_t handle )
++{
++    struct ntdll_thread_data *data = ntdll_get_thread_data();
++    int fd = data->received_fd;
++    obj_handle_t fd_handle;
++
++    data->received_fd = -1;
++    if (fd != -1) return max( fd, -1 );  /* it came along with the reply */
++    fd = receive_socket_fd( &fd_handle );
++    assert( fd_handle == handle );
++    return fd;
++}
++
++
+ /***********************************************************************/
+ /* fd cache support */
+ 
+@@ -1354,7 +1384,6 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                         int *needs_close, enum server_fd_type *type, unsigned int *options )
+ {
+     sigset_t sigset;
+-    obj_handle_t fd_handle;
+     int ret, fd = -1;
+     unsigned int access = 0;
+ 
+@@ -1377,9 +1406,8 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                 if (type) *type = reply->type;
+                 if (options) *options = reply->options;
+                 access = reply->access;
+-                if ((fd = wine_server_receive_fd( &fd_handle )) != -1)
++                if ((fd = wine_server_receive_fd( wine_server_obj_handle( handle ))) != -1)
+                 {
+-                    assert( wine_server_ptr_handle(fd_handle) == handle );
+                     *needs_close = (!reply->cacheable ||
+                                     !add_fd_to_cache( handle, fd, reply->type,
+                                                       reply->access, reply->options ));
+@@ -1414,12 +1442,10 @@ done:
+  */
+ void server_add_new_fd( HANDLE handle, const struct handle_fd *info )
+ {
+-    obj_handle_t fd_handle;
+     int fd;
+ 
+     if (info->type == FD_TYPE_INVALID) return;
+-    if ((fd = wine_server_receive_fd( &fd_handle )) == -1) return;
+-    assert( wine_server_ptr_handle(fd_handle) == handle );
++    if ((fd = wine_server_receive_fd( wine_server_obj_handle( handle ))) == -1) return;
+     if (!add_fd_to_cache( handle, fd, info->type, info->access, info->options )) close( fd );
+ }
+ 
+@@ -1869,7 +1895,7 @@ size_t server_init_process(void)
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+ 
+     /* receive the first thread request fd on the main socket */
+-    data->request_fd = wine_server_receive_fd( &version );
++    data->request_fd = receive_socket_fd( &version );
+ 
+ #ifdef SO_PASSCRED
+     /* now that we hopefully received the server_pid, disable SO_PASSCRED */
+@@ -1914,7 +1940,6 @@ size_t server_init_process(void)
+         wine_server_set_reply( req, supported_machines, sizeof(supported_machines) );
+         if (!(ret = wine_server_call( req )))
+         {
+-            obj_handle_t handle;
+             pid               = reply->pid;
+             tid               = reply->tid;
+             peb->SessionId    = reply->session_id;
+@@ -1929,8 +1954,7 @@ size_t server_init_process(void)
+             }
+             else if (reply->inproc_device)
+             {
+-                init_inproc_sync( wine_server_receive_fd( &handle ));
+-                assert( handle == reply->inproc_device );
++                init_inproc_sync( wine_server_receive_fd( reply->inproc_device ));
+             }
+         }
+     }
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 30e096a7..71dba080 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -358,6 +358,12 @@ BOOL has_lsw_bind(void)
+     return !!(lsw_features & LSW_FEAT_BIND);
+ }
+ 
++/* can replies of the server bring an fd along? */
++BOOL has_lsw_call_fds(void)
++{
++    return !!(lsw_features & LSW_FEAT_CALL_FDS);
++}
++
+ /* everything about an object that doesn't change */
+ struct lsw_object
+ {
+@@ -1142,10 +1148,8 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync
+         req->handle = wine_server_obj_handle( handle );
+         if (!(ret = wine_server_call( req )))
+         {
+-            obj_handle_t fd_handle;
+             sync->refcount = 1;
+-            sync->fd = wine_server_receive_fd( &fd_handle );
+-            assert( wine_server_ptr_handle(fd_handle) == handle );
++            sync->fd = wine_server_receive_fd( wine_server_obj_handle( handle ));
+             sync->access = reply->access;
+             sync->type = reply->type;
+             sync->closed = 0;
+@@ -1385,7 +1389,6 @@ static NTSTATUS inproc_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *inf
+ int get_inproc_alert_fd(void)
+ {
+     struct ntdll_thread_data *data = ntdll_get_thread_data();
+-    obj_handle_t token;
+     sigset_t sigset;
+     int fd;
+ 
+@@ -1402,8 +1405,7 @@ int get_inproc_alert_fd(void)
+                 {
+                     struct lsw_object alert = {0};
+ 
+-                    data->alert_fd = fd = wine_server_receive_fd( &token );
+-                    assert( token == reply->handle );
++                    data->alert_fd = fd = wine_server_receive_fd( reply->handle );
+                     get_lsw_object( fd, &alert );
+                     data->alert_slot = alert.slot;
+                 }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 5ba9a901..2ce6bf71 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -108,6 +108,7 @@ struct ntdll_thread_data
+     int                       request_fd;    /* fd for sending server requests */
+     int                       reply_fd;      /* fd for receiving server replies */
+     int                       channel_fd;    /* fd for both, if there is an LSW module */
++    int                       received_fd;   /* fd that came with the last reply */
+     int                       wait_fd[2];    /* fd for sleeping server requests */
+     int                       alert_fd;      /* inproc sync fd for user apc alerts */
+     BOOL                      allow_writes;  /* ThreadAllowWrites flags */
+@@ -293,6 +294,7 @@ extern unsigned int server_wait( const union select_op *select_op, data_size_t s
+ extern int get_inproc_alert_fd(void);
+ extern BOOL has_lsw_calls(void);
+ extern BOOL has_lsw_bind(void);
++extern BOOL has_lsw_call_fds(void);
+ extern unsigned int server_wait_for_object( HANDLE handle, BOOL alertable, const LARGE_INTEGER *timeout );
+ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_call *call,
+                                               union apc_result *result );
+@@ -301,7 +303,7 @@ extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *u
+ extern void server_set_unix_fd_option( HANDLE handle, unsigned int option, BOOL value );
+ extern void server_add_new_fd( HANDLE handle, const struct handle_fd *info );
+ extern void server_forget_handle( HANDLE handle );
+-extern int wine_server_receive_fd( obj_handle_t *handle );
++extern int wine_server_receive_fd( obj_handle_t handle );
+ extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
+ extern size_t server_init_process(void);
+ extern void server_init_process_done(void);
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 22f77ab8..0225eba7 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4579,6 +4579,7 @@ static TEB *init_teb( void *ptr, BOOL is_wow )
+     thread_data->request_fd = -1;
+     thread_data->reply_fd   = -1;
+     thread_data->channel_fd = -1;
++    thread_data->received_fd = -1;
+     thread_data->wait_fd[0] = -1;
+     thread_data->wait_fd[1] = -1;
+     thread_data->alert_fd   = -1;
+diff --git a/include/wine/lsw.h b/include/wine/lsw.h
+index 9742911e..681beec9 100644
+--- a/include/wine/lsw.h
++++ b/include/wine/lsw.h
+@@ -79,6 +79,7 @@ struct ntsync_wait_args {
+ #define LSW_FEAT_TIMERS		(1u << 6)	/* waitable timers */
+ #define LSW_FEAT_ABANDON	(1u << 7)	/* LSW_IOC_ABANDON */
+ #define LSW_FEAT_BIND		(1u << 8)	/* LSW_IOC_BIND */
++#define LSW_FEAT_CALL_FDS	(1u << 9)	/* files that come with replies */
+ 
+ struct lsw_version_args {
+ 	__u32 abi;
+@@ -259,6 +260,13 @@ struct lsw_syscall_desc {
+  * away.  A process that can't do anything without it uses LSW_IOC_BIND
+  * (LSW_FEAT_BIND) on one of its channels: it gets a SIGKILL then, unless the
+  * server has destroyed this channel before.
++ *
++ * A reply can bring a file along (LSW_FEAT_CALL_FDS), which is then open in the
++ * calling process, with close-on-exec set.  Both sides have to want that: the
++ * caller sets LSW_CALL_FD, and the server names the file.  -EOPNOTSUPP tells
++ * the server, before anything has been sent, that this caller doesn't, or that
++ * it is not a regular file, directory, pipe, internet socket or object of this
++ * module.  It has to use its socket then, as for everything else.
+  */
+ #define LSW_CALL_HEADER		64
+ #define LSW_CALL_MAX_SIZE	0x10000		/* of request or reply, with the header */
+@@ -271,6 +279,10 @@ struct lsw_call_vec {
+ };
+ 
+ #define LSW_CALL_SIGMASK	0x1		/* block signals in the meantime */
++#define LSW_CALL_FD		0x2		/* there is a place for a file */
++
++#define LSW_NO_FD		(-1)
++#define LSW_FD_LOST		(-2)	/* too many files are open, for example */
+ 
+ struct lsw_call_args {
+ 	__u64 request;		/* LSW_CALL_HEADER bytes */
+@@ -280,7 +292,7 @@ struct lsw_call_args {
+ 	__u32 reply_max;	/* size of reply_data; the rest is dropped */
+ 	__u32 count;
+ 	__u32 flags;
+-	__u32 pad;
++	__s32 fd;		/* with LSW_CALL_FD; set only if there is a file */
+ 	__u64 sigmask;		/* with LSW_CALL_SIGMASK */
+ };
+ 
+@@ -308,7 +320,7 @@ struct lsw_serve_args {
+ 	__u32 request_size;	/* out, with the header */
+ 	__u32 id;		/* the channel to reply to, or 0; out: that of the request */
+ 	__u32 event;		/* out: LSW_SERVE_* */
+-	__u32 pad;
++	__u32 reply_fd;		/* a file for the caller, plus 1; or 0 */
+ };
+ 
+ #define LSW_IOC_MAGIC	0xF7
+diff --git a/server/channel.c b/server/channel.c
+index 20115fe2..3647690a 100644
+--- a/server/channel.c
++++ b/server/channel.c
+@@ -22,6 +22,7 @@
+ 
+ #include <assert.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -60,11 +61,15 @@ static int server_fd = -1;
+ /* the reply to the last request, it goes out with the next wait */
+ static struct
+ {
+-    unsigned int         id;    /* channel, 0 if there is no reply */
++    unsigned int         id;        /* channel, 0 if there is no reply */
+     union generic_reply  reply;
+     void                *data;
+     data_size_t          size;
+-} pending;
++    int                  fd;        /* goes along with it, -1 for none */
++    obj_handle_t         handle;    /* that the fd belongs to */
++    struct object       *fd_owner;  /* keeps the fd open, NULL if it is ours */
++    struct process      *process;   /* that gets the fd */
++} pending = { .fd = -1 };
+ 
+ C_ASSERT( sizeof(union generic_request) == LSW_CALL_HEADER );
+ C_ASSERT( sizeof(union generic_reply) == LSW_CALL_HEADER );
+@@ -87,8 +92,31 @@ int has_channels(void)
+     return server_fd != -1;
+ }
+ 
++static void free_pending_fd(void)
++{
++    if (pending.fd == -1) return;
++    if (pending.fd_owner) release_object( pending.fd_owner );
++    else close( pending.fd );
++    pending.fd = -1;
++    pending.fd_owner = NULL;
++}
++
++/* Let an fd go to the current thread together with the reply to its request.  It must not be closed before
++ * owner is destroyed; without an owner, it gets duplicated. */
++int add_channel_fd( int fd, struct object *owner, obj_handle_t handle )
++{
++    if (!has_lsw_call_fds() || pending.fd != -1) return 0;
++    if (!owner && (fd = fcntl( fd, F_DUPFD_CLOEXEC, 0 )) == -1) return 0;
++    pending.fd       = fd;
++    pending.fd_owner = owner ? grab_object( owner ) : NULL;
++    pending.handle   = handle;
++    pending.process  = current->process;
++    return 1;
++}
++
+ static void free_pending_reply(void)
+ {
++    free_pending_fd();
+     free( pending.data );
+     pending.data = NULL;
+     pending.id = 0;
+@@ -125,16 +153,31 @@ int serve_channels( const struct timespec *timeout )
+     struct thread *thread;
+     int ret;
+ 
+-    memset( &args, 0, sizeof(args) );
+-    args.id          = pending.id;
+-    args.reply       = (uintptr_t)&pending.reply;
+-    args.reply_data  = (uintptr_t)pending.data;
+-    args.reply_size  = pending.size;
+-    args.request     = (uintptr_t)&buffer;
+-    args.request_max = sizeof(buffer);
+-    args.timeout     = timeout ? timeout->tv_sec * (__u64)1000000000 + timeout->tv_nsec : ~(__u64)0;
+-
+-    ret = ioctl( server_fd, LSW_IOC_SERVER_SERVE, &args );
++    if (!pending.id) free_pending_fd();  /* the thread has been killed by its request */
++    for (;;)
++    {
++        memset( &args, 0, sizeof(args) );
++        args.id          = pending.id;
++        args.reply       = (uintptr_t)&pending.reply;
++        args.reply_data  = (uintptr_t)pending.data;
++        args.reply_size  = pending.size;
++        args.request     = (uintptr_t)&buffer;
++        args.request_max = sizeof(buffer);
++        args.timeout     = timeout ? timeout->tv_sec * (__u64)1000000000 + timeout->tv_nsec : ~(__u64)0;
++        if (pending.fd != -1)
++        {
++            args.reply_fd = pending.fd + 1;
++            /* nobody else needs it any more, so don't keep it open while there is nothing to do */
++            if (!pending.fd_owner || pending.fd_owner->refcount == 1) args.timeout = 0;
++        }
++
++        ret = ioctl( server_fd, LSW_IOC_SERVER_SERVE, &args );
++        if (ret != -1 || errno != EOPNOTSUPP || pending.fd == -1) break;
++
++        /* it isn't a file that can go this way; this may end the process, and with it the reply */
++        send_client_fd( pending.process, pending.fd, pending.handle );
++        free_pending_fd();
++    }
+     if (ret == -1 && errno != EINTR)
+     {
+         /* most likely there is no memory for this reply; the thread can't go on without it */
+@@ -192,6 +235,7 @@ DECL_HANDLER(get_channel_fd)
+ #else  /* __linux__ */
+ 
+ int has_channels(void) { return 0; }
++int add_channel_fd( int fd, struct object *owner, obj_handle_t handle ) { return 0; }
+ void send_channel_reply( const union generic_reply *reply ) { }
+ void close_channel( struct thread *thread ) { }
+ int serve_channels( const struct timespec *timeout ) { return 1; }
+diff --git a/server/fd.c b/server/fd.c
+index f6ae0c0f..e56cb8c2 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3617,7 +3617,7 @@ DECL_HANDLER(get_handle_unix_name)
+ void send_new_handle_fd( obj_handle_t handle, struct fd *fd, struct handle_fd *info )
+ {
+     if (!handle || fd->unix_fd == -1 || !fd->cacheable) return;
+-    if (send_client_fd( current->process, fd->unix_fd, handle )) return;
++    if (send_reply_fd( fd->unix_fd, &fd->obj, handle )) return;
+     info->type    = fd->fd_ops->get_fd_type( fd );
+     info->access  = get_handle_access( current->process, handle );
+     info->options = fd->options;
+@@ -3637,7 +3637,7 @@ DECL_HANDLER(get_handle_fd)
+             reply->type = fd->fd_ops->get_fd_type( fd );
+             reply->options = fd->options;
+             reply->access = get_handle_access( current->process, req->handle );
+-            send_client_fd( current->process, unix_fd, req->handle );
++            send_reply_fd( unix_fd, &fd->obj, req->handle );
+         }
+         release_object( fd );
+     }
+diff --git a/server/hive.c b/server/hive.c
+index b781c63e..58fefa3b 100644
+--- a/server/hive.c
++++ b/server/hive.c
+@@ -1392,7 +1392,7 @@ DECL_HANDLER(flush_key)
+         return;
+     }
+     reply->token = get_thread_id( current ) | 1;  /* arbitrary token */
+-    send_client_fd( current->process, fd, reply->token );
++    send_reply_fd( fd, NULL, reply->token );
+     close( fd );
+ }
+ 
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index c6e158a5..63f2e740 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -123,6 +123,12 @@ int create_lsw_server(void)
+     return ioctl( fd, LSW_IOC_CREATE_SERVER );
+ }
+ 
++/* can an fd be sent with a reply? */
++int has_lsw_call_fds(void)
++{
++    return !!(lsw_features & LSW_FEAT_CALL_FDS);
++}
++
+ struct inproc_sync
+ {
+     struct object          obj;  /* object header */
+@@ -516,21 +522,21 @@ void abandon_inproc_mutexes( thread_id_t tid )
+     }
+ }
+ 
+-static int get_obj_inproc_sync( struct object *obj, int *type )
++/* returns NULL if there is none; the caller has to release it */
++static struct object *get_obj_inproc_sync( struct object *obj, int *type, int *fd )
+ {
+     struct object *sync;
+-    int fd = -1;
+ 
+-    if (!(sync = get_obj_sync( obj ))) return -1;
++    if (!(sync = get_obj_sync( obj ))) return NULL;
+     if (sync->ops == &inproc_sync_ops)
+     {
+         struct inproc_sync *inproc = (struct inproc_sync *)sync;
+         *type = inproc->type;
+-        fd = inproc->fd;
++        *fd = inproc->fd;
++        return sync;
+     }
+-
+     release_object( sync );
+-    return fd;
++    return NULL;
+ }
+ 
+ #else /* NTSYNC_IOC_EVENT_READ */
+@@ -545,6 +551,11 @@ int create_lsw_server(void)
+     return -1;
+ }
+ 
++int has_lsw_call_fds(void)
++{
++    return 0;
++}
++
+ int get_inproc_sync_fd( struct inproc_sync *sync )
+ {
+     return -1;
+@@ -628,25 +639,26 @@ void abandon_inproc_mutexes( thread_id_t tid )
+ {
+ }
+ 
+-static int get_obj_inproc_sync( struct object *obj, int *type )
++static struct object *get_obj_inproc_sync( struct object *obj, int *type, int *fd )
+ {
+-    return -1;
++    return NULL;
+ }
+ 
+ #endif /* NTSYNC_IOC_EVENT_READ */
+ 
+ DECL_HANDLER(get_inproc_sync_fd)
+ {
+-    struct object *obj;
+-    int fd;
++    struct object *obj, *sync;
++    int fd = -1;
+ 
+     if (!(obj = get_handle_obj( current->process, req->handle, 0, NULL ))) return;
+ 
+     reply->access = get_handle_access( current->process, req->handle );
+ 
+-    if ((fd = get_obj_inproc_sync( obj, &reply->type )) < 0) set_error( STATUS_NOT_IMPLEMENTED );
++    if (!(sync = get_obj_inproc_sync( obj, &reply->type, &fd )) || fd < 0) set_error( STATUS_NOT_IMPLEMENTED );
+     else if (do_fsync()) reply->fsync_shm_idx = fsync_grab_shm_idx( fd );
+-    else send_client_fd( current->process, fd, req->handle );
++    else send_reply_fd( fd, sync, req->handle );
+ 
++    if (sync) release_object( sync );
+     release_object( obj );
+ }
+diff --git a/server/object.h b/server/object.h
+index 0d1ebae7..6d369f1e 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -250,6 +250,7 @@ extern void abandon_d3dkmt_mutexes( struct thread *thread );
+ struct inproc_sync;
+ extern int get_inproc_device_fd(void);
+ extern int create_lsw_server(void);
++extern int has_lsw_call_fds(void);
+ extern int get_inproc_sync_fd( struct inproc_sync *sync );
+ extern int inproc_event_state( struct object *obj );
+ extern struct inproc_sync *create_inproc_timer_sync( int manual );
+diff --git a/server/registry.c b/server/registry.c
+index 2dbbf328..b37dec9b 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -3244,7 +3244,7 @@ DECL_HANDLER(get_registry_shm)
+ {
+     reply->token = get_thread_id( current ) | 1;  /* arbitrary token */
+     reply->size = REGISTRY_SHM_MAX_SIZE;
+-    send_client_fd( current->process, registry_client_fd, reply->token );
++    send_reply_fd( registry_client_fd, NULL, reply->token );
+ }
+ 
+ /* get the place of a key in shared memory */
+diff --git a/server/request.c b/server/request.c
+index 4abcf8ab..6698ab2f 100644
+--- a/server/request.c
++++ b/server/request.c
+@@ -529,6 +529,18 @@ int send_client_fd( struct process *process, int fd, obj_handle_t handle )
+     return -1;
+ }
+ 
++/* send an fd that belongs to the reply to the current request; owner is the object that keeps it open,
++ * or NULL if there is none that does */
++int send_reply_fd( int fd, struct object *owner, obj_handle_t handle )
++{
++    if (current->in_channel && add_channel_fd( fd, owner, handle ))
++    {
++        if (debug_level) fprintf( stderr, "%04x: *fd* %04x -> %d\n", current->id, handle, fd );
++        return 0;
++    }
++    return send_client_fd( current->process, fd, handle );
++}
++
+ /* return a monotonic time counter */
+ timeout_t monotonic_counter(void)
+ {
+diff --git a/server/request.h b/server/request.h
+index c97c1c08..49cb624c 100644
+--- a/server/request.h
++++ b/server/request.h
+@@ -52,6 +52,7 @@ extern const struct object_attributes *get_req_object_attributes( const struct s
+ extern const void *get_req_data_after_objattr( const struct object_attributes *attr, data_size_t *len );
+ extern int receive_fd( struct process *process );
+ extern int send_client_fd( struct process *process, int fd, obj_handle_t handle );
++extern int send_reply_fd( int fd, struct object *owner, obj_handle_t handle );
+ extern void read_request( struct thread *thread );
+ extern void write_reply( struct thread *thread );
+ extern void call_channel_request( struct thread *thread, void *data );
+@@ -61,6 +62,7 @@ extern void call_channel_request( struct thread *thread, void *data );
+ struct timespec;
+ extern int has_channels(void);
+ extern int serve_channels( const struct timespec *timeout );
++extern int add_channel_fd( int fd, struct object *owner, obj_handle_t handle );
+ extern void send_channel_reply( const union generic_reply *reply );
+ extern void close_channel( struct thread *thread );
+ extern timeout_t monotonic_counter(void);
+diff --git a/server/thread.c b/server/thread.c
+index a85f2e27..c5fee9a0 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -2556,6 +2556,6 @@ DECL_HANDLER(get_inproc_alert_fd)
+     else
+     {
+         reply->handle = get_thread_id( current ) | 1; /* arbitrary token */
+-        send_client_fd( current->process, fd, reply->handle );
++        send_reply_fd( fd, (struct object *)current->alert_sync, reply->handle );
+     }
+ }
+-- 
+2.43.0
+

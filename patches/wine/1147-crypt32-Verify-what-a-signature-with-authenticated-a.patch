@@ -1,0 +1,662 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 17:46:13 +0000
+Subject: [PATCH] crypt32: Verify what a signature with authenticated
+ attributes covers.
+
+With authenticated attributes, the signature of a PKCS #7 message covers
+only these, and one of them is the digest of the content. Nothing compared
+it with the content: a message whose content had been replaced was
+verified, and WinVerifyTrust() accepted a file that had been given the
+signature of another one with its digest changed. Fail with
+CRYPT_E_HASH_VALUE if the digests differ and with
+CRYPT_E_AUTH_ATTR_MISSING if there is none. As RFC 2315 says, only the
+value of the content is hashed, without its tag and length.
+
+Also what is needed to verify time stamps:
+
+- Implement CryptMsgVerifyCountersignatureEncoded(Ex).
+- The attribute certificates in the time stamps of Microsoft were skipped
+  as certificates, but then taken for certificate revocation lists, so that
+  opening the message as a store failed. A skipped item before another one
+  was also decoded in place of that one.
+- Accept fractions of a second with any number of digits. One or two digits
+  failed, or were taken for milliseconds.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/crypt32/decode.c       |  29 +++--
+ dlls/crypt32/msg.c          | 201 +++++++++++++++++++++++++++++++----
+ dlls/crypt32/tests/encode.c |   7 ++
+ dlls/crypt32/tests/msg.c    | 206 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 404 insertions(+), 39 deletions(-)
+
+diff --git a/dlls/crypt32/decode.c b/dlls/crypt32/decode.c
+index 1c6d15f8..a3024e38 100644
+--- a/dlls/crypt32/decode.c
++++ b/dlls/crypt32/decode.c
+@@ -606,6 +606,7 @@ struct AsnArrayDescriptor
+ 
+ struct AsnArrayItemSize
+ {
++    DWORD offset;
+     DWORD encodedLen;
+     DWORD size;
+ };
+@@ -689,6 +690,7 @@ static BOOL CRYPT_AsnDecodeArray(const struct AsnArrayDescriptor *arrayDesc,
+                             /* Ignore an item that failed to decode but the decoder doesn't want to fail the whole process */
+                             if (!size)
+                             {
++                                decoded += itemEncoded;
+                                 ptr += itemEncoded;
+                                 continue;
+                             }
+@@ -709,6 +711,7 @@ static BOOL CRYPT_AsnDecodeArray(const struct AsnArrayDescriptor *arrayDesc,
+                             if (itemSizes)
+                             {
+                                 decoded += itemDecoded;
++                                itemSizes[cItems - 1].offset = ptr - pbEncoded;
+                                 itemSizes[cItems - 1].encodedLen = itemEncoded;
+                                 itemSizes[cItems - 1].size = size;
+                                 bytesNeeded += size;
+@@ -731,7 +734,6 @@ static BOOL CRYPT_AsnDecodeArray(const struct AsnArrayDescriptor *arrayDesc,
+                 {
+                     DWORD i, *pcItems;
+                     BYTE *nextData;
+-                    const BYTE *ptr;
+                     void *rgItems;
+ 
+                     if (dwFlags & CRYPT_DECODE_ALLOC_FLAG)
+@@ -750,25 +752,20 @@ static BOOL CRYPT_AsnDecodeArray(const struct AsnArrayDescriptor *arrayDesc,
+                         rgItems = *(void **)((BYTE *)pcItems -
+                          arrayDesc->countOffset + arrayDesc->arrayOffset);
+                     nextData = (BYTE *)rgItems + cItems * arrayDesc->itemSize;
+-                    for (i = 0, ptr = pbEncoded + 1 + lenBytes; ret &&
+-                     i < cItems && ptr - pbEncoded - 1 - lenBytes <
+-                     dataLen; i++)
++                    for (i = 0; ret && i < cItems; i++)
+                     {
+                         DWORD itemDecoded;
+ 
+                         if (arrayDesc->hasPointer)
+                             *(BYTE **)((BYTE *)rgItems + i * arrayDesc->itemSize
+                              + arrayDesc->pointerOffset) = nextData;
+-                        ret = arrayDesc->decodeFunc(ptr,
++                        ret = arrayDesc->decodeFunc(pbEncoded + itemSizes[i].offset,
+                          itemSizes[i].encodedLen,
+                          dwFlags & ~CRYPT_DECODE_ALLOC_FLAG,
+                          (BYTE *)rgItems + i * arrayDesc->itemSize,
+                          &itemSizes[i].size, &itemDecoded);
+                         if (ret)
+-                        {
+                             nextData += itemSizes[i].size - arrayDesc->itemSize;
+-                            ptr += itemDecoded;
+-                        }
+                     }
+                     if (!ret && (dwFlags & CRYPT_DECODE_ALLOC_FLAG))
+                         CRYPT_FreeSpace(pDecodePara, pvStructInfo);
+@@ -5055,14 +5052,14 @@ static BOOL CRYPT_AsnDecodeGeneralizedTime(const BYTE *pbEncoded,
+                     if (ret && len > 0 && (*pbEncoded == '.' ||
+                      *pbEncoded == ','))
+                     {
+-                        BYTE digits;
+-
+-                        pbEncoded++;
+-                        len--;
+-                        /* workaround macro weirdness */
+-                        digits = min(len, 3);
+-                        CRYPT_TIME_GET_DIGITS(pbEncoded, len, digits,
+-                         sysTime.wMilliseconds);
++                        WORD unit = 100;
++
++                        /* any number of digits */
++                        for (pbEncoded++, len--; len && *pbEncoded >= '0' && *pbEncoded <= '9'; pbEncoded++, len--)
++                        {
++                            sysTime.wMilliseconds += (*pbEncoded - '0') * unit;
++                            unit /= 10;
++                        }
+                     }
+                     if (ret)
+                         ret = CRYPT_AsnDecodeTimeZone(pbEncoded, len,
+diff --git a/dlls/crypt32/msg.c b/dlls/crypt32/msg.c
+index fe800742..f0b20a76 100644
+--- a/dlls/crypt32/msg.c
++++ b/dlls/crypt32/msg.c
+@@ -1373,6 +1373,18 @@ static BOOL CSignedEncodeMsg_GetParam(HCRYPTMSG hCryptMsg, DWORD dwParamType,
+     return ret;
+ }
+ 
++/* the hash of the content is without the tag and the length of its encoding */
++static void skip_tag_and_length(CRYPT_DATA_BLOB *content)
++{
++    DWORD skip = 2;
++
++    if (content->cbData < 2) return;
++    if (content->pbData[1] & 0x80) skip += content->pbData[1] & 0x7f;
++    if (skip > content->cbData) return;
++    content->pbData += skip;
++    content->cbData -= skip;
++}
++
+ static BOOL CSignedEncodeMsg_Update(HCRYPTMSG hCryptMsg, const BYTE *pbData,
+  DWORD cbData, BOOL fFinal)
+ {
+@@ -1408,8 +1420,14 @@ static BOOL CSignedEncodeMsg_Update(HCRYPTMSG hCryptMsg, const BYTE *pbData,
+             else
+                 ret = TRUE;
+             if (ret)
+-                ret = CSignedMsgData_Update(&msg->msg_data, pbData, cbData,
+-                 fFinal, Sign);
++            {
++                CRYPT_DATA_BLOB content = msg->data;
++
++                if (msg->innerOID && strcmp(msg->innerOID, szOID_RSA_data))
++                    skip_tag_and_length(&content);
++                ret = CSignedMsgData_Update(&msg->msg_data, content.pbData,
++                 content.cbData, fFinal, Sign);
++            }
+             msg->base.state = MsgStateFinalized;
+         }
+     }
+@@ -2496,8 +2514,14 @@ static BOOL CDecodeMsg_FinalizeSignedContent(CDecodeMsg *msg,
+                 }
+             }
+             else
++            {
++                CRYPT_DATA_BLOB blob = *content;
++
++                if (!(msg->base.open_flags & CMSG_DETACHED_FLAG))
++                    skip_tag_and_length(&blob);
+                 ret = CSignedMsgData_Update(&msg->u.signed_data,
+-                 content->pbData, content->cbData, TRUE, Verify);
++                 blob.pbData, blob.cbData, TRUE, Verify);
++            }
+         }
+     }
+     return ret;
+@@ -3423,7 +3447,7 @@ static BOOL CDecodeHashMsg_VerifyHash(CDecodeMsg *msg)
+     return ret;
+ }
+ 
+-static BOOL cng_verify_msg_signature(CMSG_CMS_SIGNER_INFO *signer, HCRYPTHASH hash, CERT_PUBLIC_KEY_INFO *key_info)
++static BOOL cng_verify_msg_signature(CRYPT_DATA_BLOB *signature, HCRYPTHASH hash, CERT_PUBLIC_KEY_INFO *key_info)
+ {
+     BYTE *hash_value, *sig_value = NULL;
+     DWORD hash_len, sig_len;
+@@ -3433,8 +3457,8 @@ static BOOL cng_verify_msg_signature(CMSG_CMS_SIGNER_INFO *signer, HCRYPTHASH ha
+ 
+     if (!CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, key_info, 0, NULL, &key)) return FALSE;
+     if (!extract_hash(hash, &hash_value, &hash_len)) goto done;
+-    if (!cng_prepare_signature(key_info->Algorithm.pszObjId, signer->EncryptedHash.pbData,
+-            signer->EncryptedHash.cbData, &sig_value, &sig_len)) goto done;
++    if (!cng_prepare_signature(key_info->Algorithm.pszObjId, signature->pbData, signature->cbData,
++            &sig_value, &sig_len)) goto done;
+     status = BCryptVerifySignature(key, NULL, hash_value, hash_len, sig_value, sig_len, 0);
+     if (status)
+     {
+@@ -3449,32 +3473,23 @@ done:
+     return ret;
+ }
+ 
+-static BOOL CDecodeSignedMsg_VerifySignatureWithKey(CDecodeMsg *msg,
+- HCRYPTPROV prov, DWORD signerIndex, PCERT_PUBLIC_KEY_INFO keyInfo)
++static BOOL verify_hash_signature(HCRYPTPROV prov, HCRYPTHASH hash,
++ CRYPT_DATA_BLOB *signature, CERT_PUBLIC_KEY_INFO *keyInfo)
+ {
+-    HCRYPTHASH hash;
+     HCRYPTKEY key;
+     BOOL ret;
+     ALG_ID alg_id = 0;
+ 
+-    if (msg->u.signed_data.info->rgSignerInfo[signerIndex].AuthAttrs.cAttr)
+-        hash = msg->u.signed_data.signerHandles[signerIndex].authAttrHash;
+-    else
+-        hash = msg->u.signed_data.signerHandles[signerIndex].contentHash;
+-
+     if (keyInfo->Algorithm.pszObjId) alg_id = CertOIDToAlgId(keyInfo->Algorithm.pszObjId);
+     if (alg_id == CALG_OID_INFO_PARAMETERS || alg_id == CALG_OID_INFO_CNG_ONLY)
+-        return cng_verify_msg_signature(&msg->u.signed_data.info->rgSignerInfo[signerIndex], hash, keyInfo);
++        return cng_verify_msg_signature(signature, hash, keyInfo);
+ 
+-    if (!prov)
+-        prov = msg->crypt_prov;
+     ret = CryptImportPublicKeyInfo(prov, X509_ASN_ENCODING, keyInfo, &key);
+     if (ret)
+     {
+         CRYPT_HASH_BLOB reversedHash;
+ 
+-        ret = CRYPT_ConstructBlob(&reversedHash,
+-         &msg->u.signed_data.info->rgSignerInfo[signerIndex].EncryptedHash);
++        ret = CRYPT_ConstructBlob(&reversedHash, signature);
+         if (ret)
+         {
+             CRYPT_ReverseBytes(&reversedHash);
+@@ -3487,6 +3502,56 @@ static BOOL CDecodeSignedMsg_VerifySignatureWithKey(CDecodeMsg *msg,
+     return ret;
+ }
+ 
++/* With authenticated attributes, the signature is only about them.  What ties
++ * them to the content is the hash of the content that one of them contains.
++ */
++static BOOL verify_message_digest(const CRYPT_ATTRIBUTES *attrs, HCRYPTHASH hash)
++{
++    CRYPT_ATTRIBUTE *attr = CertFindAttribute(szOID_RSA_messageDigest,
++     attrs->cAttr, attrs->rgAttr);
++    CRYPT_DATA_BLOB *digest;
++    DWORD size, len;
++    BYTE *value;
++    BOOL ret;
++
++    if (!attr || attr->cValue != 1)
++    {
++        SetLastError(CRYPT_E_AUTH_ATTR_MISSING);
++        return FALSE;
++    }
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OCTET_STRING,
++     attr->rgValue[0].pbData, attr->rgValue[0].cbData, CRYPT_DECODE_ALLOC_FLAG,
++     NULL, &digest, &size))
++        return FALSE;
++    if ((ret = extract_hash(hash, &value, &len)))
++    {
++        if (len != digest->cbData || memcmp(value, digest->pbData, len))
++        {
++            SetLastError(CRYPT_E_HASH_VALUE);
++            ret = FALSE;
++        }
++        CryptMemFree(value);
++    }
++    LocalFree(digest);
++    return ret;
++}
++
++static BOOL CDecodeSignedMsg_VerifySignatureWithKey(CDecodeMsg *msg,
++ HCRYPTPROV prov, DWORD signerIndex, PCERT_PUBLIC_KEY_INFO keyInfo)
++{
++    CMSG_CMS_SIGNER_INFO *signer = &msg->u.signed_data.info->rgSignerInfo[signerIndex];
++    CSignerHandles *handles = &msg->u.signed_data.signerHandles[signerIndex];
++    HCRYPTHASH hash = handles->contentHash;
++
++    if (signer->AuthAttrs.cAttr)
++    {
++        if (!verify_message_digest(&signer->AuthAttrs, hash)) return FALSE;
++        hash = handles->authAttrHash;
++    }
++    return verify_hash_signature(prov ? prov : msg->crypt_prov, hash,
++     &signer->EncryptedHash, keyInfo);
++}
++
+ static BOOL CDecodeSignedMsg_VerifySignature(CDecodeMsg *msg, PCERT_INFO info)
+ {
+     BOOL ret = FALSE;
+@@ -4036,15 +4101,70 @@ BOOL WINAPI CryptMsgGetAndVerifySigner(HCRYPTMSG hCryptMsg, DWORD cSignerStore,
+     return ret;
+ }
+ 
++static BOOL verify_countersignature(HCRYPTPROV prov, const CMSG_SIGNER_INFO *signer,
++ const CMSG_SIGNER_INFO *counter, CERT_PUBLIC_KEY_INFO *keyInfo)
++{
++    ALG_ID algID = CertOIDToAlgId(counter->HashAlgorithm.pszObjId);
++    HCRYPTHASH hash, attrHash = 0;
++    CRYPT_DATA_BLOB signature = counter->EncryptedHash;
++    BOOL ret;
++
++    if (!prov && !(prov = I_CryptGetDefaultCryptProv(algID))) return FALSE;
++    if (!CryptCreateHash(prov, algID, 0, 0, &hash)) return FALSE;
++    /* the content is the signature that it confirms */
++    ret = CryptHashData(hash, signer->EncryptedHash.pbData,
++     signer->EncryptedHash.cbData, 0);
++    if (ret && counter->AuthAttrs.cAttr)
++    {
++        BYTE *encoded;
++        DWORD size;
++
++        ret = verify_message_digest(&counter->AuthAttrs, hash)
++         && CryptCreateHash(prov, algID, 0, 0, &attrHash)
++         && CRYPT_AsnEncodePKCSAttributesUnsorted(&counter->AuthAttrs, &encoded, &size);
++        if (ret)
++        {
++            ret = CryptHashData(attrHash, encoded, size, 0);
++            LocalFree(encoded);
++        }
++    }
++    if (ret)
++        ret = verify_hash_signature(prov, attrHash ? attrHash : hash, &signature, keyInfo);
++    if (attrHash) CryptDestroyHash(attrHash);
++    CryptDestroyHash(hash);
++    return ret;
++}
++
+ BOOL WINAPI CryptMsgVerifyCountersignatureEncoded(HCRYPTPROV_LEGACY hCryptProv,
+  DWORD dwEncodingType, BYTE *pbSignerInfo, DWORD cbSignerInfo,
+  PBYTE pbSignerInfoCountersignature, DWORD cbSignerInfoCountersignature,
+  CERT_INFO *pciCountersigner)
+ {
+-    FIXME("(%08Ix, %08lx, %p, %ld, %p, %ld, %p): stub\n", hCryptProv,
++    CMSG_SIGNER_INFO *counter;
++    DWORD size;
++    BOOL ret;
++
++    TRACE("(%08Ix, %08lx, %p, %ld, %p, %ld, %p)\n", hCryptProv,
+      dwEncodingType, pbSignerInfo, cbSignerInfo, pbSignerInfoCountersignature,
+      cbSignerInfoCountersignature, pciCountersigner);
+-    return FALSE;
++
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS7_SIGNER_INFO,
++     pbSignerInfoCountersignature, cbSignerInfoCountersignature,
++     CRYPT_DECODE_ALLOC_FLAG, NULL, &counter, &size))
++        return FALSE;
++    ret = CertCompareCertificateName(X509_ASN_ENCODING, &counter->Issuer,
++     &pciCountersigner->Issuer) && CertCompareIntegerBlob(
++     &counter->SerialNumber, &pciCountersigner->SerialNumber);
++    LocalFree(counter);
++    if (!ret)
++    {
++        SetLastError(CRYPT_E_SIGNER_NOT_FOUND);
++        return FALSE;
++    }
++    return CryptMsgVerifyCountersignatureEncodedEx(hCryptProv, dwEncodingType,
++     pbSignerInfo, cbSignerInfo, pbSignerInfoCountersignature,
++     cbSignerInfoCountersignature, CMSG_VERIFY_SIGNER_PUBKEY,
++     &pciCountersigner->SubjectPublicKeyInfo, 0, NULL);
+ }
+ 
+ BOOL WINAPI CryptMsgVerifyCountersignatureEncodedEx(HCRYPTPROV_LEGACY hCryptProv,
+@@ -4052,10 +4172,45 @@ BOOL WINAPI CryptMsgVerifyCountersignatureEncodedEx(HCRYPTPROV_LEGACY hCryptProv
+  PBYTE pbSignerInfoCountersignature, DWORD cbSignerInfoCountersignature,
+  DWORD dwSignerType, void *pvSigner, DWORD dwFlags, void *pvReserved)
+ {
+-    FIXME("(%08Ix, %08lx, %p, %ld, %p, %ld, %ld, %p, %08lx, %p): stub\n", hCryptProv,
++    CMSG_SIGNER_INFO *signer, *counter;
++    CERT_PUBLIC_KEY_INFO *keyInfo;
++    DWORD size;
++    BOOL ret;
++
++    TRACE("(%08Ix, %08lx, %p, %ld, %p, %ld, %ld, %p, %08lx, %p)\n", hCryptProv,
+      dwEncodingType, pbSignerInfo, cbSignerInfo, pbSignerInfoCountersignature,
+      cbSignerInfoCountersignature, dwSignerType, pvSigner, dwFlags, pvReserved);
+-    return FALSE;
++
++    switch (dwSignerType)
++    {
++    case CMSG_VERIFY_SIGNER_PUBKEY:
++        keyInfo = pvSigner;
++        break;
++    case CMSG_VERIFY_SIGNER_CERT:
++        keyInfo = &((const CERT_CONTEXT *)pvSigner)->pCertInfo->SubjectPublicKeyInfo;
++        break;
++    case CMSG_VERIFY_SIGNER_CHAIN:
++        keyInfo = &((const CERT_CHAIN_CONTEXT *)pvSigner)->rgpChain[0]->rgpElement[0]->pCertContext->pCertInfo->SubjectPublicKeyInfo;
++        break;
++    default:
++        FIXME("unimplemented for signer type %ld\n", dwSignerType);
++        SetLastError(E_INVALIDARG);
++        return FALSE;
++    }
++
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS7_SIGNER_INFO,
++     pbSignerInfo, cbSignerInfo, CRYPT_DECODE_ALLOC_FLAG, NULL, &signer, &size))
++        return FALSE;
++    ret = CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS7_SIGNER_INFO,
++     pbSignerInfoCountersignature, cbSignerInfoCountersignature,
++     CRYPT_DECODE_ALLOC_FLAG, NULL, &counter, &size);
++    if (ret)
++    {
++        ret = verify_countersignature(hCryptProv, signer, counter, keyInfo);
++        LocalFree(counter);
++    }
++    LocalFree(signer);
++    return ret;
+ }
+ 
+ BOOL WINAPI CryptMsgEncodeAndSignCTL(DWORD dwMsgEncodingType,
+diff --git a/dlls/crypt32/tests/encode.c b/dlls/crypt32/tests/encode.c
+index 2d714f71..429fdb7e 100644
+--- a/dlls/crypt32/tests/encode.c
++++ b/dlls/crypt32/tests/encode.c
+@@ -589,6 +589,11 @@ static const BYTE bin37[] = {
+ static const BYTE bin38[] = {
+     0x18,0x08, '2','1','4','5','0','6','0','6'};
+ 
++static const BYTE time_fraction1[] = {
++    0x18,0x12,'2','1','4','5','0','6','0','6','1','6','1','0','0','0','.','2','5','Z' };
++static const BYTE time_fraction2[] = {
++    0x18,0x16,'2','1','4','5','0','6','0','6','1','6','1','0','0','0','.','2','5','0','9','9','9','Z' };
++
+ static void test_decodeFiletime(DWORD dwEncoding)
+ {
+     static const struct encodedFiletime otherTimes[] = {
+@@ -604,6 +609,8 @@ static void test_decodeFiletime(DWORD dwEncoding)
+      { { 2045, 6, 1, 6, 15, 10, 0, 0 },   bin32 },
+      { { 2045, 6, 1, 6, 17, 10, 0, 0 },   bin33 },
+      { { 2045, 6, 1, 6, 15, 10, 0, 0 },   bin34 },
++     { { 2145, 6, 1, 6, 16, 10, 0, 250 }, time_fraction1 },
++     { { 2145, 6, 1, 6, 16, 10, 0, 250 }, time_fraction2 },
+     };
+     /* An oddball case that succeeds in Windows, but doesn't seem correct
+      { { 2145, 6, 1, 2, 11, 31, 0, 0 },   "\x18" "\x13" "21450606161000-9999" },
+diff --git a/dlls/crypt32/tests/msg.c b/dlls/crypt32/tests/msg.c
+index 6b987f84..edc93ca0 100644
+--- a/dlls/crypt32/tests/msg.c
++++ b/dlls/crypt32/tests/msg.c
+@@ -4052,6 +4052,209 @@ static void test_verify_unsorted_authenticated_attributes(void)
+     CryptMsgClose(msg);
+ }
+ 
++/* The signature is only about the attributes.  One of them has the hash of the
++ * content, which has to be compared.
++ */
++static void test_verify_changed_content(void)
++{
++    BYTE data[sizeof(msgWithUnsortedAuthAttrs)], certBlob[2000];
++    CMSG_CTRL_VERIFY_SIGNATURE_EX_PARA para = { sizeof(para) };
++    PCCERT_CONTEXT cert;
++    HCRYPTMSG msg;
++    DWORD size;
++    BOOL ret;
++
++    memcpy(data, msgWithUnsortedAuthAttrs, sizeof(data));
++    ok(!memcmp(data + 58, "wine crypt32", 12), "wrong offset\n");
++    data[58] = 'W';
++
++    msg = CryptMsgOpenToDecode(PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL);
++    ok(msg != NULL, "CryptMsgOpenToDecode failed: %08lx\n", GetLastError());
++    ret = CryptMsgUpdate(msg, data, sizeof(data), TRUE);
++    ok(ret, "CryptMsgUpdate failed: %08lx\n", GetLastError());
++    size = sizeof(certBlob);
++    ret = CryptMsgGetParam(msg, CMSG_CERT_PARAM, 0, certBlob, &size);
++    ok(ret, "CMSG_CERT_PARAM failed: %08lx\n", GetLastError());
++    cert = CertCreateCertificateContext(X509_ASN_ENCODING, certBlob, size);
++    ok(cert != NULL, "CertCreateCertificateContext failed: %08lx\n",
++     GetLastError());
++
++    SetLastError(0xdeadbeef);
++    ret = CryptMsgControl(msg, 0, CMSG_CTRL_VERIFY_SIGNATURE,
++     cert->pCertInfo);
++    ok(!ret && GetLastError() == CRYPT_E_HASH_VALUE,
++     "got %d, error %08lx\n", ret, GetLastError());
++    para.dwSignerType = CMSG_VERIFY_SIGNER_CERT;
++    para.pvSigner = (void *)cert;
++    SetLastError(0xdeadbeef);
++    ret = CryptMsgControl(msg, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &para);
++    ok(!ret && GetLastError() == CRYPT_E_HASH_VALUE,
++     "got %d, error %08lx\n", ret, GetLastError());
++
++    CertFreeCertificateContext(cert);
++    CryptMsgClose(msg);
++}
++
++static const BYTE countersignedInfo[] = {
++ 0x30,0x57,0x02,0x01,0x01,0x30,0x16,0x30,0x11,0x31,0x0f,0x30,
++ 0x0d,0x06,0x03,0x55,0x04,0x03,0x0c,0x06,0x73,0x69,0x67,0x6e,
++ 0x65,0x72,0x02,0x01,0x05,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,
++ 0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x30,0x09,0x06,0x07,
++ 0x2a,0x86,0x48,0xce,0x3d,0x02,0x01,0x04,0x20,0xe2,0xab,0x2c,
++ 0x85,0xdf,0x2c,0xd1,0xeb,0x35,0x43,0xc1,0x00,0x1c,0x55,0xa4,
++ 0x2b,0x7f,0xcd,0xc6,0xa8,0xd2,0x0a,0x4b,0x52,0x1b,0x57,0x4e,
++ 0xb1,0x4f,0xef,0x25,0xe9,
++};
++static const BYTE countersignature[] = {
++ 0x30,0x81,0xcb,0x02,0x01,0x01,0x30,0x17,0x30,0x12,0x31,0x10,
++ 0x30,0x0e,0x06,0x03,0x55,0x04,0x03,0x0c,0x07,0x63,0x6f,0x75,
++ 0x6e,0x74,0x65,0x72,0x02,0x01,0x06,0x30,0x0d,0x06,0x09,0x60,
++ 0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0xa0,0x4b,
++ 0x30,0x18,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x09,
++ 0x03,0x31,0x0b,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,
++ 0x07,0x01,0x30,0x2f,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,
++ 0x01,0x09,0x04,0x31,0x22,0x04,0x20,0xa0,0x7a,0xdb,0xed,0x3a,
++ 0x23,0xb3,0x37,0x39,0xe3,0xe2,0xfa,0x32,0x28,0x73,0x5f,0xd8,
++ 0xd2,0xef,0x91,0x10,0xda,0x14,0x62,0xf6,0x97,0x3e,0x7a,0xbb,
++ 0x39,0x00,0xd2,0x30,0x09,0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,
++ 0x02,0x01,0x04,0x46,0x30,0x44,0x02,0x20,0x48,0x9d,0x68,0x93,
++ 0x23,0xf1,0x4d,0xb0,0x0e,0xb5,0x1d,0xd8,0x5c,0xcd,0xcb,0xe2,
++ 0x57,0x49,0xf6,0xa6,0xfe,0x72,0xa0,0x3f,0x63,0xeb,0x07,0x05,
++ 0x50,0x71,0x66,0x02,0x02,0x20,0x03,0x2a,0xc1,0x2b,0x03,0x1a,
++ 0x93,0xa6,0x38,0xe7,0xcd,0xc6,0xf9,0xdf,0x6d,0x44,0x46,0x2a,
++ 0x6b,0x70,0xae,0x2b,0x1d,0xdf,0xc3,0x52,0xf8,0x95,0x28,0x43,
++ 0x27,0x9d,
++};
++static const BYTE countersignerKey[] = {
++ 0x30,0x59,0x30,0x13,0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,0x02,
++ 0x01,0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07,0x03,
++ 0x42,0x00,0x04,0xc3,0xa8,0x91,0xee,0x70,0xb1,0x13,0xe8,0x1d,
++ 0x55,0xde,0x8a,0x5b,0xea,0xdb,0xb6,0x61,0x34,0xb4,0x1f,0xd1,
++ 0xbc,0x64,0x04,0xd0,0x2c,0xb1,0xb7,0xb7,0x56,0x40,0x4c,0xbc,
++ 0x4d,0x9a,0x13,0x71,0x80,0x1c,0xb3,0x8f,0xa3,0xd7,0x89,0xfe,
++ 0x81,0x2a,0x94,0x8b,0xc1,0x0e,0xfb,0xf1,0x0c,0x49,0x6c,0x1d,
++ 0x07,0x17,0xa7,0xe6,0x0f,0xfa,0xac,
++};
++static const BYTE countersignerName[] = {
++ 0x30,0x12,0x31,0x10,0x30,0x0e,0x06,0x03,0x55,0x04,0x03,0x0c,
++ 0x07,0x63,0x6f,0x75,0x6e,0x74,0x65,0x72,
++};
++
++static void test_verify_countersignature(void)
++{
++    static const DWORD encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
++    BYTE signer[sizeof(countersignedInfo)], counter[sizeof(countersignature)];
++    BYTE serial = 6;
++    CERT_PUBLIC_KEY_INFO *key;
++    CERT_INFO info = { 0 };
++    DWORD size;
++    BOOL ret;
++
++    memcpy(signer, countersignedInfo, sizeof(signer));
++    memcpy(counter, countersignature, sizeof(counter));
++    ret = CryptDecodeObjectEx(encoding, X509_PUBLIC_KEY_INFO, countersignerKey,
++     sizeof(countersignerKey), CRYPT_DECODE_ALLOC_FLAG, NULL, &key, &size);
++    ok(ret, "CryptDecodeObjectEx failed: %08lx\n", GetLastError());
++
++    ret = CryptMsgVerifyCountersignatureEncodedEx(0, encoding, signer,
++     sizeof(signer), counter, sizeof(counter), CMSG_VERIFY_SIGNER_PUBKEY, key,
++     0, NULL);
++    ok(ret, "CryptMsgVerifyCountersignatureEncodedEx failed: %08lx\n",
++     GetLastError());
++
++    info.Issuer.pbData = (BYTE *)countersignerName;
++    info.Issuer.cbData = sizeof(countersignerName);
++    info.SerialNumber.pbData = &serial;
++    info.SerialNumber.cbData = 1;
++    info.SubjectPublicKeyInfo = *key;
++    ret = CryptMsgVerifyCountersignatureEncoded(0, encoding, signer,
++     sizeof(signer), counter, sizeof(counter), &info);
++    ok(ret, "CryptMsgVerifyCountersignatureEncoded failed: %08lx\n",
++     GetLastError());
++    serial = 7;
++    ret = CryptMsgVerifyCountersignatureEncoded(0, encoding, signer,
++     sizeof(signer), counter, sizeof(counter), &info);
++    ok(!ret, "expected failure\n");
++
++    /* for another signature */
++    signer[sizeof(signer) - 1] ^= 1;
++    SetLastError(0xdeadbeef);
++    ret = CryptMsgVerifyCountersignatureEncodedEx(0, encoding, signer,
++     sizeof(signer), counter, sizeof(counter), CMSG_VERIFY_SIGNER_PUBKEY, key,
++     0, NULL);
++    ok(!ret && GetLastError() == CRYPT_E_HASH_VALUE,
++     "got %d, error %08lx\n", ret, GetLastError());
++    signer[sizeof(signer) - 1] ^= 1;
++    counter[sizeof(counter) - 1] ^= 1;
++    ret = CryptMsgVerifyCountersignatureEncodedEx(0, encoding, signer,
++     sizeof(signer), counter, sizeof(counter), CMSG_VERIFY_SIGNER_PUBKEY, key,
++     0, NULL);
++    ok(!ret, "expected failure\n");
++    LocalFree(key);
++}
++
++/* attribute certificates among the certificates, as in Microsoft's time stamps */
++static void test_attribute_certificates(void)
++{
++    static const BYTE attribute_cert[] = { 0xa1,0x03,0x02,0x01,0x01 };
++    const BYTE *content = signedWithCertWithValidPubKeyContent;
++    const DWORD cert_offset = 66, cert_size = 0xd2;
++    BYTE data[sizeof(signedWithCertWithValidPubKeyContent) + 2 * sizeof(attribute_cert)], *ptr;
++    DWORD i, before, after, extra, value, size;
++    HCRYPTMSG msg;
++    BOOL ret;
++
++    ok(!memcmp(content + cert_offset - 3, "\xa0\x81\xd2\x30\x81\xcf", 6), "wrong offset\n");
++
++    for (i = 0; i < 4; i++)
++    {
++        winetest_push_context("%lu", i);
++        before = (i & 1) ? sizeof(attribute_cert) : 0;
++        after = (i & 2) ? sizeof(attribute_cert) : 0;
++        extra = before + after;
++
++        ptr = data;
++        memcpy(ptr, content, cert_offset);
++        ptr += cert_offset;
++        memcpy(ptr, attribute_cert, before);
++        ptr += before;
++        memcpy(ptr, content + cert_offset, cert_size);
++        ptr += cert_size;
++        memcpy(ptr, attribute_cert, after);
++        ptr += after;
++        memcpy(ptr, content + cert_offset + cert_size,
++         sizeof(signedWithCertWithValidPubKeyContent) - cert_offset - cert_size);
++        data[3] += extra;
++        data[18] += extra;
++        data[22] += extra;
++        data[cert_offset - 1] += extra;
++
++        msg = CryptMsgOpenToDecode(PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL);
++        ret = CryptMsgUpdate(msg, data,
++         sizeof(signedWithCertWithValidPubKeyContent) + extra, TRUE);
++        ok(ret, "CryptMsgUpdate failed: %08lx\n", GetLastError());
++
++        size = sizeof(value);
++        value = 0xdeadbeef;
++        ret = CryptMsgGetParam(msg, CMSG_CERT_COUNT_PARAM, 0, &value, &size);
++        ok(ret, "CryptMsgGetParam failed: %08lx\n", GetLastError());
++        ok(value == 1, "Expected 1 cert, got %ld\n", value);
++        check_param("cert", msg, CMSG_CERT_PARAM, content + cert_offset, cert_size);
++        size = sizeof(value);
++        value = 0xdeadbeef;
++        ret = CryptMsgGetParam(msg, CMSG_CRL_COUNT_PARAM, 0, &value, &size);
++        ok(ret, "CryptMsgGetParam failed: %08lx\n", GetLastError());
++        ok(value == 0, "Expected 0 CRLs, got %ld\n", value);
++        size = sizeof(value);
++        value = 0xdeadbeef;
++        ret = CryptMsgGetParam(msg, CMSG_SIGNER_COUNT_PARAM, 0, &value, &size);
++        ok(ret, "CryptMsgGetParam failed: %08lx\n", GetLastError());
++        ok(value == 1, "Expected 1 signer, got %ld\n", value);
++        CryptMsgClose(msg);
++        winetest_pop_context();
++    }
++}
++
+ START_TEST(msg)
+ {
+     /* Basic parameter checking tests */
+@@ -4071,4 +4274,7 @@ START_TEST(msg)
+     test_msg_get_and_verify_signer();
+     test_verify_ecc_signature();
+     test_verify_unsorted_authenticated_attributes();
++    test_verify_changed_content();
++    test_verify_countersignature();
++    test_attribute_certificates();
+ }
+-- 
+2.43.0
+

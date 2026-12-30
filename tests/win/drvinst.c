@@ -684,8 +684,19 @@ static void test_pnputil(void)
 	CHECK(count("Added driver packages:  1"));
 	CHECK(get_name(first), "%s", output);
 	CHECK((n = find(&bus_interface, paths, 4)) == 0, "%d", n);
-	CHECK(!(ret = pnputil("-a \"%s\"", infs[1])) && count("Already exists"), "%lu", ret);
+	CHECK(!(ret = pnputil("/add-driver \"%s\"", infs[1])) && count("Already exists"), "%lu", ret);
 	CHECK(get_name(text) && !strcmp(first, text));
+
+	/* the commands of Windows 7 have an output of their own, which programs read */
+	CHECK(!(ret = pnputil("-a \"%s\"", infs[1])), "%lu", ret);
+	sprintf(text, "Published name :            %s\r\n", first);
+	CHECK(count(text) == 1 && count("Processing inf :            drvinst1.inf\r\n") == 1 &&
+	      count("Number successfully imported: 1\r\n") == 1, "%s", output);
+	CHECK(!pnputil("-e") && count(text) == 1 && !count("Original Name") &&
+	      count("Driver date and version :   12/21/2026 1.2.3.4\r\n") == 1, "%s", output);
+	CHECK(count("Published name :") == count("Class :") && count("Class :") == count("Signer name :"), "%s", output);
+	CHECK((ret = pnputil("-a no-such.inf")) == ERROR_FILE_NOT_FOUND && count("Number successfully imported: 0"), "%lu", ret);
+	CHECK((ret = pnputil("-d no-such.inf")) && count("Deleting the driver package failed : "), "%lu", ret);
 	CHECK(!pnputil("/enum-drivers /class LswTest /files"));
 	CHECK(count("Published Name:") == 1 && count(first) == 1 && count("drvinst1.inf") == 2 &&
 	      count(SERVICE ".sys") == 1 && count("12/21/2026 1.2.3.4") == 1, "%s", output);
@@ -750,7 +761,7 @@ static void test_pnputil(void)
 	CHECK(!pnputil("/enum-devices /instanceid %s", id) && count(first) == 1, "%s", output);
 	CHECK(!strcmp(description(), "LSW test driver 1"), "%s", description());
 	CHECK(starts() == 1);
-	CHECK(!pnputil("-e") && !count("drvinst2.inf") && count("drvinst1.inf") == 1);
+	CHECK(!pnputil("/enum-drivers") && !count("drvinst2.inf") && count("drvinst1.inf") == 1);
 	SetLastError(0);
 	CHECK(!pDiUninstallDriverA(NULL, infs[1], 0x100, NULL) && GetLastError() == ERROR_INVALID_FLAGS);
 	CHECK(pDiUninstallDriverA(NULL, infs[1], 0, NULL));

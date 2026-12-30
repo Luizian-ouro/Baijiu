@@ -1,0 +1,2209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 08:12:11 +0000
+Subject: [PATCH] credui: Implement the ANSI functions, command line prompts
+ and buffers.
+
+Programs that ask for credentials with CredUIPromptForWindowsCredentials
+got ERROR_CALL_NOT_IMPLEMENTED: it shows our dialog now and packs the result
+into an authentication buffer. The single sign-on functions store something
+instead of claiming to. Generic credentials get the name as it was entered,
+the CREDUI_FLAGS_PERSIST flag works, and a second unconfirmed credential
+doesn't damage the list anymore.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/credui/Makefile.in        |   4 +-
+ dlls/credui/auth_buffer.c      | 440 +++++++++++++++++++++++
+ dlls/credui/cmdline.c          | 203 +++++++++++
+ dlls/credui/credui.rc          |   4 +
+ dlls/credui/credui.spec        |  18 +-
+ dlls/credui/credui_main.c      | 629 ++++++++++++++++++++++++++++-----
+ dlls/credui/credui_private.h   |  23 ++
+ dlls/credui/credui_resources.h |   4 +
+ dlls/credui/tests/Makefile.in  |   2 +-
+ dlls/credui/tests/credui.c     | 483 +++++++++++++++++++++++++
+ include/sspi.h                 |  31 ++
+ include/wincred.h              |  21 ++
+ 12 files changed, 1758 insertions(+), 104 deletions(-)
+ create mode 100644 dlls/credui/auth_buffer.c
+ create mode 100644 dlls/credui/cmdline.c
+ create mode 100644 dlls/credui/credui_private.h
+
+diff --git a/dlls/credui/Makefile.in b/dlls/credui/Makefile.in
+index 29614f70..6fa22422 100644
+--- a/dlls/credui/Makefile.in
++++ b/dlls/credui/Makefile.in
+@@ -1,11 +1,13 @@
+ EXTRADEFS = -D_CREDUI_
+ MODULE    = credui.dll
+ IMPORTLIB = credui
+-IMPORTS   = comctl32 user32 advapi32
++IMPORTS   = comctl32 user32 advapi32 ole32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+ SOURCES = \
++	auth_buffer.c \
+ 	banner.svg \
++	cmdline.c \
+ 	credui.rc \
+ 	credui_main.c
+diff --git a/dlls/credui/auth_buffer.c b/dlls/credui/auth_buffer.c
+new file mode 100644
+index 00000000..b51cf116
+--- /dev/null
++++ b/dlls/credui/auth_buffer.c
+@@ -0,0 +1,440 @@
++/*
++ * Authentication buffers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "wincred.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(credui);
++
++/* A buffer is a KERB_INTERACTIVE_LOGON structure, or a CREDENTIALW for generic credentials. Pointers are replaced by
++ * offsets. The structures are the ones of the program's architecture, unless a 32-bit structure is asked for. */
++
++#define KERB_INTERACTIVE_LOGON_TYPE        2
++#define KERB_WORKSTATION_UNLOCK_LOGON_TYPE 7
++
++struct layout
++{
++    DWORD pointer;              /* size of a pointer */
++    DWORD logon_size;           /* KERB_INTERACTIVE_LOGON */
++    DWORD logon_strings;        /* offset of domain, name, password */
++    DWORD cred_size;            /* CREDENTIALW */
++    DWORD cred_blob_size;
++    DWORD cred_blob;
++    DWORD cred_persist;
++    DWORD cred_name;
++};
++
++static const struct layout layout32 = { 4, 28, 4, 52, 24, 28, 32, 48 };
++static const struct layout layout64 = { 8, 56, 8, 80, 32, 40, 48, 72 };
++
++#ifdef _WIN64
++static const struct layout *native_layout = &layout64;
++#else
++static const struct layout *native_layout = &layout32;
++#endif
++
++static void put_dword( BYTE *buffer, DWORD offset, DWORD value )
++{
++    memcpy( buffer + offset, &value, sizeof(value) );
++}
++
++static DWORD get_dword( const BYTE *buffer, DWORD offset )
++{
++    DWORD value;
++    memcpy( &value, buffer + offset, sizeof(value) );
++    return value;
++}
++
++/* put a UNICODE_STRING into the structure, and its characters behind that */
++static void put_string( BYTE *buffer, const struct layout *layout, DWORD index, const WCHAR *str, DWORD len, DWORD *pos )
++{
++    DWORD offset = layout->logon_strings + index * 2 * layout->pointer;
++    USHORT size = len * sizeof(WCHAR);
++
++    memcpy( buffer + offset, &size, sizeof(size) );
++    memcpy( buffer + offset + sizeof(size), &size, sizeof(size) );
++    put_dword( buffer, offset + layout->pointer, *pos );
++    memcpy( buffer + *pos, str, size );
++    *pos += size;
++}
++
++static BOOL get_string( const BYTE *buffer, DWORD size, const struct layout *layout, DWORD index, const WCHAR **str, DWORD *len )
++{
++    DWORD offset = layout->logon_strings + index * 2 * layout->pointer, start;
++    USHORT bytes;
++
++    memcpy( &bytes, buffer + offset, sizeof(bytes) );
++    start = get_dword( buffer, offset + layout->pointer );
++    if (layout->pointer == 8 && get_dword( buffer, offset + 12 )) return FALSE;
++    if (start > size || (bytes && (start < layout->logon_size || size - start < bytes || (start | bytes) & 1))) return FALSE;
++    *str = (const WCHAR *)(buffer + start);
++    *len = bytes / sizeof(WCHAR);
++    return TRUE;
++}
++
++static BOOL get_logon_strings( const BYTE *buffer, DWORD size, const struct layout *layout, const WCHAR *strings[3], DWORD lens[3] )
++{
++    DWORD i;
++
++    if (size < layout->logon_size) return FALSE;
++    for (i = 0; i < 3; i++) if (!get_string( buffer, size, layout, i, &strings[i], &lens[i] )) return FALSE;
++    return TRUE;
++}
++
++static BOOL get_generic_strings( const BYTE *buffer, DWORD size, const struct layout *layout, const WCHAR *strings[3], DWORD lens[3] )
++{
++    DWORD name, blob, blob_size;
++
++    if (size < layout->cred_size) return FALSE;
++    name = get_dword( buffer, layout->cred_name );
++    blob = get_dword( buffer, layout->cred_blob );
++    blob_size = get_dword( buffer, layout->cred_blob_size );
++    if (layout->pointer == 8 && (get_dword( buffer, layout->cred_name + 4 ) || get_dword( buffer, layout->cred_blob + 4 ))) return FALSE;
++    if (name < layout->cred_size || name >= size || blob < layout->cred_size || blob > size || size - blob < blob_size ||
++        ((name | blob | blob_size) & 1)) return FALSE;
++    strings[0] = NULL;
++    lens[0] = 0;
++    strings[1] = (const WCHAR *)(buffer + name);
++    lens[1] = wcsnlen( strings[1], (size - name) / sizeof(WCHAR) );
++    strings[2] = (const WCHAR *)(buffer + blob);
++    lens[2] = blob_size / sizeof(WCHAR);
++    return TRUE;
++}
++
++/* try the layout of the program first, then the other one; an empty result can mean that it was the wrong one */
++static BOOL find_logon_strings( const BYTE *buffer, DWORD size, const WCHAR *strings[3], DWORD lens[3] )
++{
++    const struct layout *other_layout = native_layout == &layout64 ? &layout32 : &layout64;
++    const WCHAR *other_strings[3];
++    DWORD other_lens[3];
++    BOOL ret;
++
++    if ((ret = get_logon_strings( buffer, size, native_layout, strings, lens )) && (lens[0] || lens[1] || lens[2])) return TRUE;
++    if (!get_logon_strings( buffer, size, other_layout, other_strings, other_lens )) return ret;
++    if (!other_lens[0] && !other_lens[1] && !other_lens[2] && size != other_layout->logon_size) return ret;
++    memcpy( strings, other_strings, sizeof(other_strings) );
++    memcpy( lens, other_lens, sizeof(other_lens) );
++    return TRUE;
++}
++
++/* encrypt or decrypt a password; the result has to be freed */
++static WCHAR *protect_password( const WCHAR *password, DWORD len, DWORD *ret_len )
++{
++    CRED_PROTECTION_TYPE type;
++    DWORD size = 0;
++    WCHAR *ret;
++
++    if (!CredProtectW( FALSE, (WCHAR *)password, len, NULL, &size, &type ) && GetLastError() != ERROR_INSUFFICIENT_BUFFER) return NULL;
++    if (!(ret = malloc( size * sizeof(WCHAR) )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return NULL;
++    }
++    if (!CredProtectW( FALSE, (WCHAR *)password, len, ret, &size, &type ))
++    {
++        free( ret );
++        return NULL;
++    }
++    *ret_len = wcsnlen( ret, size );
++    return ret;
++}
++
++static WCHAR *unprotect_password( const WCHAR *password, DWORD len, DWORD *ret_len )
++{
++    CRED_PROTECTION_TYPE type;
++    DWORD size = len + 1;
++    WCHAR *str, *ret;
++
++    if (!(str = malloc( size * sizeof(WCHAR) )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return NULL;
++    }
++    memcpy( str, password, len * sizeof(WCHAR) );
++    str[len] = 0;
++    *ret_len = len;
++    if (!CredIsProtectedW( str, &type ) || type == CredUnprotected) return str;
++
++    size = 0;
++    ret = NULL;
++    if (CredUnprotectW( FALSE, str, len + 1, NULL, &size ) || GetLastError() == ERROR_INSUFFICIENT_BUFFER)
++    {
++        if (!(ret = malloc( (size + 1) * sizeof(WCHAR) ))) SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        else if (!CredUnprotectW( FALSE, str, len + 1, ret, &size ))
++        {
++            free( ret );
++            ret = NULL;
++        }
++        else
++        {
++            ret[size] = 0;
++            *ret_len = wcslen( ret );
++        }
++    }
++    free( str );
++    return ret;
++}
++
++static void free_password( WCHAR *password, DWORD len )
++{
++    DWORD error = GetLastError();
++
++    if (password) SecureZeroMemory( password, len * sizeof(WCHAR) );
++    free( password );
++    SetLastError( error );
++}
++
++/******************************************************************************
++ * CredPackAuthenticationBufferW [CREDUI.@]
++ */
++BOOL WINAPI CredPackAuthenticationBufferW( DWORD flags, WCHAR *username, WCHAR *password, BYTE *buf, DWORD *size )
++{
++    const struct layout *layout = flags & CRED_PACK_WOW_BUFFER ? &layout32 : native_layout;
++    DWORD user_len, domain_len = 0, password_len, needed, pos;
++    const WCHAR *domain = NULL, *user = username, *ptr;
++    WCHAR *protected = NULL;
++    BOOL ret;
++
++    TRACE( "(%08lx, %s, %p, %p, %p)\n", flags, debugstr_w(username), password, buf, size );
++
++    if (!username || !password || !size || (!buf && *size) ||
++        (flags & ~(CRED_PACK_PROTECTED_CREDENTIALS | CRED_PACK_WOW_BUFFER | CRED_PACK_GENERIC_CREDENTIALS | CRED_PACK_ID_PROVIDER_CREDENTIALS)))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (flags & CRED_PACK_ID_PROVIDER_CREDENTIALS)
++    {
++        FIXME( "online identities aren't supported\n" );
++        SetLastError( ERROR_NOT_SUPPORTED );
++        return FALSE;
++    }
++    if (!(flags & CRED_PACK_GENERIC_CREDENTIALS) && (ptr = wcschr( username, '\\' )))
++    {
++        domain = username;
++        domain_len = ptr - username;
++        user = ptr + 1;
++    }
++    user_len = wcslen( user );
++    password_len = wcslen( password );
++    if (domain_len > CREDUI_MAX_DOMAIN_TARGET_LENGTH || user_len > CREDUI_MAX_USERNAME_LENGTH || password_len > CREDUI_MAX_PASSWORD_LENGTH)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (flags & CRED_PACK_PROTECTED_CREDENTIALS)
++    {
++        if (!(protected = protect_password( password, password_len + 1, &password_len ))) return FALSE;
++        password = protected;
++    }
++
++    if (flags & CRED_PACK_GENERIC_CREDENTIALS) needed = layout->cred_size + (user_len + 1 + password_len) * sizeof(WCHAR);
++    else needed = layout->logon_size + (domain_len + user_len + password_len) * sizeof(WCHAR);
++
++    if ((ret = *size >= needed))
++    {
++        if (flags & CRED_PACK_GENERIC_CREDENTIALS)
++        {
++            memset( buf, 0, layout->cred_size );
++            pos = layout->cred_size;
++            put_dword( buf, FIELD_OFFSET( CREDENTIALW, Type ), CRED_TYPE_GENERIC );
++            put_dword( buf, layout->cred_persist, CRED_PERSIST_ENTERPRISE );
++            put_dword( buf, layout->cred_name, pos );
++            memcpy( buf + pos, user, (user_len + 1) * sizeof(WCHAR) );
++            pos += (user_len + 1) * sizeof(WCHAR);
++            put_dword( buf, layout->cred_blob_size, password_len * sizeof(WCHAR) );
++            put_dword( buf, layout->cred_blob, pos );
++            memcpy( buf + pos, password, password_len * sizeof(WCHAR) );
++        }
++        else
++        {
++            memset( buf, 0, layout->logon_size );
++            pos = layout->logon_size;
++            put_dword( buf, 0, KERB_INTERACTIVE_LOGON_TYPE );
++            put_string( buf, layout, 0, domain, domain_len, &pos );
++            put_string( buf, layout, 1, user, user_len, &pos );
++            put_string( buf, layout, 2, password, password_len, &pos );
++        }
++    }
++    *size = needed;
++    free_password( protected, password_len );
++    if (!ret) SetLastError( ERROR_INSUFFICIENT_BUFFER );
++    return ret;
++}
++
++/******************************************************************************
++ * CredPackAuthenticationBufferA [CREDUI.@]
++ */
++BOOL WINAPI CredPackAuthenticationBufferA( DWORD flags, char *username, char *password, BYTE *buf, DWORD *size )
++{
++    WCHAR *usernameW, *passwordW;
++    DWORD len, password_len;
++    BOOL ret;
++
++    TRACE( "(%08lx, %s, %p, %p, %p)\n", flags, debugstr_a(username), password, buf, size );
++
++    if (!username || !password)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    len = MultiByteToWideChar( CP_ACP, 0, username, -1, NULL, 0 );
++    password_len = MultiByteToWideChar( CP_ACP, 0, password, -1, NULL, 0 );
++    usernameW = malloc( len * sizeof(WCHAR) );
++    passwordW = malloc( password_len * sizeof(WCHAR) );
++    if (!usernameW || !passwordW)
++    {
++        free( usernameW );
++        free( passwordW );
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return FALSE;
++    }
++    MultiByteToWideChar( CP_ACP, 0, username, -1, usernameW, len );
++    MultiByteToWideChar( CP_ACP, 0, password, -1, passwordW, password_len );
++    ret = CredPackAuthenticationBufferW( flags, usernameW, passwordW, buf, size );
++    free_password( passwordW, password_len );
++    free( usernameW );
++    return ret;
++}
++
++/******************************************************************************
++ * CredUnPackAuthenticationBufferW [CREDUI.@]
++ *
++ * The domain is part of the user name.
++ */
++BOOL WINAPI CredUnPackAuthenticationBufferW( DWORD flags, void *buf, DWORD size, WCHAR *username, DWORD *len_username,
++                                             WCHAR *domain, DWORD *len_domain, WCHAR *password, DWORD *len_password )
++{
++    const struct layout *other_layout = native_layout == &layout64 ? &layout32 : &layout64;
++    DWORD type, lens[3], user_needed, domain_needed = 1, password_needed;
++    WCHAR *plain = NULL;
++    const WCHAR *strings[3];
++    BOOL ret;
++
++    TRACE( "(%08lx, %p, %lu, %p, %p, %p, %p, %p, %p)\n", flags, buf, size, username, len_username,
++           domain, len_domain, password, len_password );
++
++    if (!buf || (flags & ~CRED_PACK_PROTECTED_CREDENTIALS) || (username && !len_username) || (domain && !len_domain) ||
++        (password && !len_password))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    type = size >= 2 * sizeof(DWORD) ? get_dword( buf, 0 ) : ~0u;
++    if (type == KERB_INTERACTIVE_LOGON_TYPE || type == KERB_WORKSTATION_UNLOCK_LOGON_TYPE)
++        ret = find_logon_strings( buf, size, strings, lens );
++    else if (!type && get_dword( buf, FIELD_OFFSET( CREDENTIALW, Type )) == CRED_TYPE_GENERIC)
++        ret = get_generic_strings( buf, size, native_layout, strings, lens ) || get_generic_strings( buf, size, other_layout, strings, lens );
++    else
++    {
++        FIXME( "unknown type %#lx\n", type );
++        SetLastError( ERROR_NOT_SUPPORTED );
++        return FALSE;
++    }
++    if (!ret)
++    {
++        SetLastError( ERROR_INVALID_DATA );
++        return FALSE;
++    }
++    if (flags & CRED_PACK_PROTECTED_CREDENTIALS)
++    {
++        if (!(plain = unprotect_password( strings[2], lens[2], &lens[2] ))) return FALSE;
++        strings[2] = plain;
++    }
++
++    user_needed = lens[1] + 1 + (lens[0] ? lens[0] + 1 : 0);
++    password_needed = lens[2] + 1;
++    ret = (!len_username || *len_username >= user_needed) && (!len_domain || *len_domain >= domain_needed) &&
++          (!len_password || *len_password >= password_needed);
++    if (ret)
++    {
++        if (username)
++        {
++            if (lens[0])
++            {
++                memcpy( username, strings[0], lens[0] * sizeof(WCHAR) );
++                username += lens[0];
++                *username++ = '\\';
++            }
++            memcpy( username, strings[1], lens[1] * sizeof(WCHAR) );
++            username[lens[1]] = 0;
++        }
++        if (domain) domain[0] = 0;
++        if (password)
++        {
++            memcpy( password, strings[2], lens[2] * sizeof(WCHAR) );
++            password[lens[2]] = 0;
++        }
++    }
++    if (len_username) *len_username = user_needed;
++    if (len_domain) *len_domain = domain_needed;
++    if (len_password) *len_password = password_needed;
++    free_password( plain, lens[2] );
++    if (!ret) SetLastError( ERROR_INSUFFICIENT_BUFFER );
++    return ret;
++}
++
++/******************************************************************************
++ * CredUnPackAuthenticationBufferA [CREDUI.@]
++ */
++BOOL WINAPI CredUnPackAuthenticationBufferA( DWORD flags, void *buf, DWORD size, char *username, DWORD *len_username,
++                                             char *domain, DWORD *len_domain, char *password, DWORD *len_password )
++{
++    DWORD user_len = 0, password_len = 0, user_needed, password_needed;
++    WCHAR *usernameW, *passwordW;
++    BOOL ret = FALSE;
++
++    TRACE( "(%08lx, %p, %lu, %p, %p, %p, %p, %p, %p)\n", flags, buf, size, username, len_username,
++           domain, len_domain, password, len_password );
++
++    if ((username && !len_username) || (domain && !len_domain) || (password && !len_password))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!CredUnPackAuthenticationBufferW( flags, buf, size, NULL, &user_len, NULL, NULL, NULL, &password_len ) &&
++        GetLastError() != ERROR_INSUFFICIENT_BUFFER) return FALSE;
++    usernameW = malloc( user_len * sizeof(WCHAR) );
++    passwordW = malloc( password_len * sizeof(WCHAR) );
++    if (!usernameW || !passwordW) SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++    else if (CredUnPackAuthenticationBufferW( flags, buf, size, usernameW, &user_len, NULL, NULL, passwordW, &password_len ))
++    {
++        user_needed = WideCharToMultiByte( CP_ACP, 0, usernameW, -1, NULL, 0, NULL, NULL );
++        password_needed = WideCharToMultiByte( CP_ACP, 0, passwordW, -1, NULL, 0, NULL, NULL );
++        if ((ret = (!len_username || *len_username >= user_needed) && (!len_domain || *len_domain) &&
++                   (!len_password || *len_password >= password_needed)))
++        {
++            if (username) WideCharToMultiByte( CP_ACP, 0, usernameW, -1, username, user_needed, NULL, NULL );
++            if (domain) domain[0] = 0;
++            if (password) WideCharToMultiByte( CP_ACP, 0, passwordW, -1, password, password_needed, NULL, NULL );
++        }
++        else SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        if (len_username) *len_username = user_needed;
++        if (len_domain) *len_domain = 1;
++        if (len_password) *len_password = password_needed;
++    }
++    free_password( passwordW, passwordW ? password_len : 0 );
++    free( usernameW );
++    return ret;
++}
+diff --git a/dlls/credui/cmdline.c b/dlls/credui/cmdline.c
+new file mode 100644
+index 00000000..090a3ab2
+--- /dev/null
++++ b/dlls/credui/cmdline.c
+@@ -0,0 +1,203 @@
++/*
++ * Prompts for credentials on the command line
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "wincon.h"
++#include "winuser.h"
++#include "wincred.h"
++#include "credui_private.h"
++#include "credui_resources.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(credui);
++
++static void write_text( const WCHAR *text )
++{
++    HANDLE handle = GetStdHandle( STD_OUTPUT_HANDLE );
++    DWORD len = wcslen( text ), mode, count;
++    char *str;
++
++    if (GetConsoleMode( handle, &mode )) WriteConsoleW( handle, text, len, &count, NULL );
++    else
++    {
++        count = WideCharToMultiByte( GetOEMCP(), 0, text, len, NULL, 0, NULL, NULL );
++        if (!(str = malloc( count ))) return;
++        WideCharToMultiByte( GetOEMCP(), 0, text, len, str, count, NULL, NULL );
++        WriteFile( handle, str, count, &count, NULL );
++        free( str );
++    }
++}
++
++static void write_message( UINT id, const WCHAR *arg1, const WCHAR *arg2 )
++{
++    DWORD_PTR args[] = { (DWORD_PTR)arg1, (DWORD_PTR)arg2 };
++    WCHAR format[256], *text;
++
++    if (!LoadStringW( hinstCredUI, id, format, ARRAY_SIZE(format) )) return;
++    if (!FormatMessageW( FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_ARGUMENT_ARRAY,
++                         format, 0, 0, (WCHAR *)&text, 0, (va_list *)args )) return;
++    write_text( text );
++    LocalFree( text );
++}
++
++/* read a line from the console, or from whatever the standard input is; characters that don't fit are left out */
++static DWORD read_line( WCHAR *buffer, DWORD size, BOOL echo )
++{
++    HANDLE handle = GetStdHandle( STD_INPUT_HANDLE );
++    DWORD len = 0, mode, count, ret = ERROR_SUCCESS;
++    char line[2048], ch;
++    WCHAR wch;
++
++    if (GetConsoleMode( handle, &mode ))
++    {
++        SetConsoleMode( handle, (mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_ECHO_INPUT) &
++                                ~(echo ? 0 : ENABLE_ECHO_INPUT) );
++        for (;;)
++        {
++            /* the count is zero after Ctrl+C */
++            if (!ReadConsoleW( handle, &wch, 1, &count, NULL ) || !count)
++            {
++                ret = ERROR_CANCELLED;
++                break;
++            }
++            if (wch == '\n') break;
++            if (wch != '\r' && len + 1 < size) buffer[len++] = wch;
++        }
++        SetConsoleMode( handle, mode );
++        if (!echo) write_text( L"\r\n" );
++    }
++    else
++    {
++        BOOL any = FALSE;
++
++        while (ReadFile( handle, &ch, 1, &count, NULL ) && count)
++        {
++            any = TRUE;
++            if (ch == '\n') break;
++            if (ch != '\r' && len < sizeof(line)) line[len++] = ch;
++        }
++        if (!any) ret = ERROR_CANCELLED;
++        if (len && !(count = MultiByteToWideChar( GetOEMCP(), 0, line, len, buffer, size - 1 ))) ret = ERROR_INVALID_PARAMETER;
++        else if (len) len = count;
++        SecureZeroMemory( line, sizeof(line) );
++    }
++    buffer[ret ? 0 : len] = 0;
++    return ret;
++}
++
++/* is this DOMAIN\user, user@domain or a plain name? */
++static BOOL is_valid_username( const WCHAR *username )
++{
++    const WCHAR *ptr = wcschr( username, '\\' );
++
++    if (!*username || wcspbrk( username, L"\"/[]:;|=,+*?<>" )) return FALSE;
++    if (ptr) return ptr != username && ptr[1] && !wcschr( ptr + 1, '\\' );
++    if ((ptr = wcsrchr( username, '@' ))) return ptr != username && ptr[1];
++    return TRUE;
++}
++
++/******************************************************************************
++ * CredUICmdLinePromptForCredentialsW [CREDUI.@]
++ */
++DWORD WINAPI CredUICmdLinePromptForCredentialsW( const WCHAR *target, CtxtHandle *reserved, DWORD error, WCHAR *username,
++                                                 ULONG username_len, WCHAR *password, ULONG password_len, BOOL *save,
++                                                 DWORD flags )
++{
++    static const DWORD certificates = CREDUI_FLAGS_REQUIRE_SMARTCARD | CREDUI_FLAGS_REQUIRE_CERTIFICATE |
++                                      CREDUI_FLAGS_EXCLUDE_CERTIFICATES;
++    WCHAR user[CREDUI_MAX_USERNAME_LENGTH + 1], answer[16], *pass;
++    BOOL generic = flags & CREDUI_FLAGS_GENERIC_CREDENTIALS, ask_save, store;
++    BOOL check_name = !generic || (flags & (CREDUI_FLAGS_COMPLETE_USERNAME | CREDUI_FLAGS_VALIDATE_USERNAME));
++    DWORD ret, len;
++
++    TRACE( "(%s, %p, %lu, %s, %lu, %p, %lu, %p, %#lx)\n", debugstr_w(target), reserved, error,
++           debugstr_w(username), username_len, password, password_len, save, flags );
++
++    if (((flags & CREDUI_FLAGS_ALWAYS_SHOW_UI) && !generic) ||
++        ((flags & CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX) && !(flags & CREDUI_FLAGS_DO_NOT_PERSIST)) ||
++        (generic && (flags & CREDUI_FLAGS_USERNAME_TARGET_CREDENTIALS)) ||
++        ((flags & certificates) & ((flags & certificates) - 1)))
++        return ERROR_INVALID_FLAGS;
++    if (!target || !*target || reserved || !username || !username_len || !password || !password_len ||
++        ((flags & CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX) && !save) ||
++        wcslen( target ) > (generic ? CREDUI_MAX_GENERIC_TARGET_LENGTH : CREDUI_MAX_DOMAIN_TARGET_LENGTH))
++        return ERROR_INVALID_PARAMETER;
++    if (flags & (CREDUI_FLAGS_REQUIRE_SMARTCARD | CREDUI_FLAGS_REQUIRE_CERTIFICATE))
++    {
++        FIXME( "certificates and smart cards aren't supported\n" );
++        return ERROR_NOT_SUPPORTED;
++    }
++
++    if (!(flags & (CREDUI_FLAGS_ALWAYS_SHOW_UI | CREDUI_FLAGS_INCORRECT_PASSWORD)) && !error &&
++        find_existing_credential( target, username, username_len, password, password_len ))
++        return ERROR_SUCCESS;
++
++    if (!(pass = malloc( (CREDUI_MAX_PASSWORD_LENGTH + 1) * sizeof(WCHAR) ))) return ERROR_NOT_ENOUGH_MEMORY;
++
++    if (*username && wcslen( username ) < ARRAY_SIZE(user)) wcscpy( user, username );
++    else
++    {
++        do
++        {
++            write_message( IDS_CMDLINE_USERNAME, target, NULL );
++            if ((ret = read_line( user, ARRAY_SIZE(user), TRUE ))) goto done;
++        } while (!*user || (check_name && !is_valid_username( user )));
++    }
++    write_message( IDS_CMDLINE_PASSWORD, user, target );
++    if ((ret = read_line( pass, CREDUI_MAX_PASSWORD_LENGTH + 1, FALSE ))) goto done;
++
++    /* the target is the domain of a plain name */
++    len = wcslen( user );
++    if ((!generic || (flags & CREDUI_FLAGS_COMPLETE_USERNAME)) && !(flags & CREDUI_FLAGS_USERNAME_TARGET_CREDENTIALS) &&
++        !wcspbrk( user, L"\\@" ) && wcslen( target ) + 1 + len < ARRAY_SIZE(user))
++    {
++        DWORD target_len = wcslen( target );
++
++        memmove( user + target_len + 1, user, (len + 1) * sizeof(WCHAR) );
++        memcpy( user, target, target_len * sizeof(WCHAR) );
++        user[target_len] = '\\';
++    }
++
++    ask_save = (flags & CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX) || !(flags & (CREDUI_FLAGS_PERSIST | CREDUI_FLAGS_DO_NOT_PERSIST));
++    store = (flags & CREDUI_FLAGS_PERSIST) != 0;
++    if (ask_save)
++    {
++        WCHAR yes[8] = L"y";
++
++        LoadStringW( hinstCredUI, IDS_CMDLINE_YES, yes, ARRAY_SIZE(yes) );
++        write_message( IDS_CMDLINE_SAVE, NULL, NULL );
++        if ((ret = read_line( answer, ARRAY_SIZE(answer), TRUE ))) goto done;
++        store = !wcsnicmp( answer, yes, wcslen( yes ) );
++        if (save) *save = store;
++    }
++
++    lstrcpynW( username, user, username_len );
++    lstrcpynW( password, pass, password_len );
++    if (store && !(flags & CREDUI_FLAGS_DO_NOT_PERSIST)) ret = store_credentials( target, user, pass, flags );
++
++done:
++    SecureZeroMemory( pass, (CREDUI_MAX_PASSWORD_LENGTH + 1) * sizeof(WCHAR) );
++    free( pass );
++    return ret;
++}
+diff --git a/dlls/credui/credui.rc b/dlls/credui/credui.rc
+index ddb76e7f..fd85040c 100644
+--- a/dlls/credui/credui.rc
++++ b/dlls/credui/credui.rc
+@@ -32,6 +32,10 @@ STRINGTABLE
+     IDS_INCORRECTPASSWORD       "Make sure that your user name\nand password are correct."
+     IDS_CAPSLOCKONTITLE "Caps Lock is On"
+     IDS_CAPSLOCKON      "Having Caps Lock on may cause you to enter your password incorrectly.\n\nPress the Caps Lock key on your keyboard to turn off Caps Lock before\nentering your password."
++    IDS_CMDLINE_USERNAME "Enter the user name for '%1': "
++    IDS_CMDLINE_PASSWORD "Enter the password for '%1' to connect to '%2': "
++    IDS_CMDLINE_SAVE    "Do you want to save this password (y/n)? "
++    IDS_CMDLINE_YES     "#msgctxt#the beginning of the answer yes#y"
+ }
+ 
+ IDD_CREDDIALOG DIALOG  0, 0, 213, 149
+diff --git a/dlls/credui/credui.spec b/dlls/credui/credui.spec
+index 474d2ee7..313d6502 100644
+--- a/dlls/credui/credui.spec
++++ b/dlls/credui/credui.spec
+@@ -1,21 +1,29 @@
+ @ stdcall CredPackAuthenticationBufferW(long wstr ptr ptr ptr)
+-@ stub CredUICmdLinePromptForCredentialsA
+-@ stub CredUICmdLinePromptForCredentialsW
+-@ stub CredUIConfirmCredentialsA
++@ stdcall CredPackAuthenticationBufferA(long str str ptr ptr)
++@ stdcall CredUICmdLinePromptForCredentialsA(str ptr long ptr long ptr long ptr long)
++@ stdcall CredUICmdLinePromptForCredentialsW(wstr ptr long ptr long ptr long ptr long)
++@ stdcall CredUIConfirmCredentialsA(str long)
+ @ stdcall CredUIConfirmCredentialsW(wstr long)
+ @ stdcall CredUIInitControls()
+-@ stub CredUIParseUserNameA
++@ stdcall CredUIParseUserNameA(str ptr long ptr long)
+ @ stdcall CredUIParseUserNameW(wstr ptr long ptr long)
+-@ stub CredUIPromptForCredentialsA
++@ stdcall CredUIPromptForCredentialsA(ptr str ptr long ptr long ptr long ptr long)
+ @ stdcall CredUIPromptForCredentialsW(ptr wstr ptr long ptr long ptr long ptr long)
++@ stdcall CredUIPromptForWindowsCredentialsA(ptr long ptr ptr long ptr ptr ptr long)
+ @ stdcall CredUIPromptForWindowsCredentialsW(ptr long ptr ptr long ptr ptr ptr long)
+ @ stdcall CredUIReadSSOCredA(str ptr)
+ @ stdcall CredUIReadSSOCredW(wstr ptr)
+ @ stdcall CredUIStoreSSOCredA(str str str long)
+ @ stdcall CredUIStoreSSOCredW(wstr wstr wstr long)
++@ stdcall CredUnPackAuthenticationBufferA(long ptr long ptr ptr ptr ptr ptr ptr)
+ @ stdcall CredUnPackAuthenticationBufferW(long ptr long ptr ptr ptr ptr ptr ptr)
+ @ stdcall -private DllCanUnloadNow()
+ @ stub DllGetClassObject
+ @ stdcall -private DllRegisterServer()
+ @ stdcall -private DllUnregisterServer()
++@ stdcall SspiGetCredUIContext(ptr ptr ptr ptr ptr)
++@ stdcall SspiIsPromptingNeeded(long)
++@ stdcall SspiPromptForCredentialsA(str ptr long str ptr ptr ptr long)
+ @ stdcall SspiPromptForCredentialsW(wstr ptr long wstr ptr ptr ptr long)
++@ stdcall SspiUnmarshalCredUIContext(ptr long ptr)
++@ stdcall SspiUpdateCredentials(ptr ptr long ptr)
+diff --git a/dlls/credui/credui_main.c b/dlls/credui/credui_main.c
+index 221965f6..1ca1092c 100644
+--- a/dlls/credui/credui_main.c
++++ b/dlls/credui/credui_main.c
+@@ -19,16 +19,22 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
++#include "winternl.h"
+ #include "winnt.h"
+ #include "winuser.h"
+ #include "wincred.h"
++#include "objbase.h"
+ #include "rpc.h"
+ #include "sspi.h"
+ #include "commctrl.h"
+ 
++#include "credui_private.h"
+ #include "credui_resources.h"
+ 
+ #include "wine/debug.h"
+@@ -50,7 +56,7 @@ struct pending_credentials
+     BOOL generic;
+ };
+ 
+-static HINSTANCE hinstCredUI;
++HINSTANCE hinstCredUI;
+ 
+ static struct list pending_credentials_list = LIST_INIT(pending_credentials_list);
+ 
+@@ -137,6 +143,8 @@ struct cred_dialog_params
+     ULONG ulPasswordMaxChars;
+     BOOL fSave;
+     DWORD dwFlags;
++    DWORD dwWindowsFlags;           /* CREDUIWIN_*, if fWindows is set */
++    BOOL fWindows;
+     HWND hwndBalloonTip;
+     BOOL fBalloonTipActive;
+ };
+@@ -376,7 +384,7 @@ static BOOL CredDialogInit(HWND hwndDlg, struct cred_dialog_params *params)
+ 
+     SetWindowLongPtrW(hwndDlg, DWLP_USER, (LONG_PTR)params);
+ 
+-    if (params->hbmBanner)
++    if (params->hbmBanner && !params->fWindows)
+         SendMessageW(GetDlgItem(hwndDlg, IDB_BANNER), STM_SETIMAGE,
+                      IMAGE_BITMAP, (LPARAM)params->hbmBanner);
+ 
+@@ -393,7 +401,10 @@ static BOOL CredDialogInit(HWND hwndDlg, struct cred_dialog_params *params)
+     SetWindowTextW(hwndUsername, params->pszUsername);
+     SetWindowTextW(hwndPassword, params->pszPassword);
+ 
+-    CredDialogFillUsernameCombo(hwndUsername, params);
++    if (!params->fWindows)
++        CredDialogFillUsernameCombo(hwndUsername, params);
++    else if (params->dwWindowsFlags & CREDUIWIN_IN_CRED_ONLY)
++        EnableWindow(hwndUsername, FALSE);
+ 
+     if (params->pszUsername[0])
+     {
+@@ -451,7 +462,9 @@ static void CredDialogCommandOk(HWND hwndDlg, struct cred_dialog_params *params)
+         return;
+     }
+ 
+-    if (!wcschr(user, '\\') && !wcschr(user, '@'))
++    if (!wcschr(user, '\\') && !wcschr(user, '@') &&
++        (!(params->dwFlags & CREDUI_FLAGS_GENERIC_CREDENTIALS) ||
++         (params->dwFlags & CREDUI_FLAGS_COMPLETE_USERNAME)))
+     {
+         ULONG len_target = lstrlenW(params->pszTargetName);
+         memcpy(params->pszUsername, params->pszTargetName,
+@@ -554,8 +567,8 @@ static INT_PTR CALLBACK CredDialogProc(HWND hwndDlg, UINT uMsg, WPARAM wParam,
+     }
+ }
+ 
+-static BOOL find_existing_credential(const WCHAR *target, WCHAR *username, ULONG len_username,
+-                                     WCHAR *password, ULONG len_password)
++BOOL find_existing_credential(const WCHAR *target, WCHAR *username, ULONG len_username,
++                              WCHAR *password, ULONG len_password)
+ {
+     DWORD count, i;
+     CREDENTIALW **credentials;
+@@ -587,6 +600,58 @@ static BOOL find_existing_credential(const WCHAR *target, WCHAR *username, ULONG
+     return FALSE;
+ }
+ 
++/* save credentials that the user has entered, or keep them until they are confirmed */
++DWORD store_credentials(const WCHAR *pszTargetName, const WCHAR *pszUsername,
++                        const WCHAR *pszPassword, DWORD dwFlags)
++{
++    DWORD result = ERROR_SUCCESS;
++
++    if (dwFlags & CREDUI_FLAGS_EXPECT_CONFIRMATION)
++    {
++        BOOL found = FALSE;
++        struct pending_credentials *entry;
++        int len;
++
++        EnterCriticalSection(&csPendingCredentials);
++
++        /* find existing pending credentials for the same target and overwrite */
++        /* FIXME: is this correct? */
++        LIST_FOR_EACH_ENTRY(entry, &pending_credentials_list, struct pending_credentials, entry)
++            if (!lstrcmpW(pszTargetName, entry->pszTargetName))
++            {
++                found = TRUE;
++                HeapFree(GetProcessHeap(), 0, entry->pszUsername);
++                SecureZeroMemory(entry->pszPassword, lstrlenW(entry->pszPassword) * sizeof(WCHAR));
++                HeapFree(GetProcessHeap(), 0, entry->pszPassword);
++                break;
++            }
++
++        if (!found)
++        {
++            entry = HeapAlloc(GetProcessHeap(), 0, sizeof(*entry));
++            len = lstrlenW(pszTargetName);
++            entry->pszTargetName = HeapAlloc(GetProcessHeap(), 0, (len + 1)*sizeof(WCHAR));
++            memcpy(entry->pszTargetName, pszTargetName, (len + 1)*sizeof(WCHAR));
++            list_add_tail(&pending_credentials_list, &entry->entry);
++        }
++
++        len = lstrlenW(pszUsername);
++        entry->pszUsername = HeapAlloc(GetProcessHeap(), 0, (len + 1)*sizeof(WCHAR));
++        memcpy(entry->pszUsername, pszUsername, (len + 1)*sizeof(WCHAR));
++        len = lstrlenW(pszPassword);
++        entry->pszPassword = HeapAlloc(GetProcessHeap(), 0, (len + 1)*sizeof(WCHAR));
++        memcpy(entry->pszPassword, pszPassword, (len + 1)*sizeof(WCHAR));
++        entry->generic = (dwFlags & CREDUI_FLAGS_GENERIC_CREDENTIALS) != 0;
++
++        LeaveCriticalSection(&csPendingCredentials);
++    }
++    else if (!(dwFlags & CREDUI_FLAGS_DO_NOT_PERSIST))
++        result = save_credentials(pszTargetName, pszUsername, pszPassword,
++                                  (dwFlags & CREDUI_FLAGS_GENERIC_CREDENTIALS) != 0);
++
++    return result;
++}
++
+ /******************************************************************************
+  *           CredUIPromptForCredentialsW [CREDUI.@]
+  */
+@@ -611,7 +676,7 @@ DWORD WINAPI CredUIPromptForCredentialsW(PCREDUI_INFOW pUIInfo,
+     if ((dwFlags & (CREDUI_FLAGS_ALWAYS_SHOW_UI|CREDUI_FLAGS_GENERIC_CREDENTIALS)) == CREDUI_FLAGS_ALWAYS_SHOW_UI)
+         return ERROR_INVALID_FLAGS;
+ 
+-    if (!pszTargetName)
++    if (!pszTargetName || !*pszTargetName || !pszUsername || !pszPassword)
+         return ERROR_INVALID_PARAMETER;
+ 
+     if ((dwFlags & CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX) && !pfSave)
+@@ -643,6 +708,8 @@ DWORD WINAPI CredUIPromptForCredentialsW(PCREDUI_INFOW pUIInfo,
+     params.dwFlags = dwFlags;
+     params.hwndBalloonTip = NULL;
+     params.fBalloonTipActive = FALSE;
++    params.fWindows = FALSE;
++    params.dwWindowsFlags = 0;
+ 
+     ret = DialogBoxParamW(hinstCredUI, MAKEINTRESOURCEW(IDD_CREDDIALOG),
+                           pUIInfo ? pUIInfo->hwndParent : NULL,
+@@ -656,53 +723,14 @@ DWORD WINAPI CredUIPromptForCredentialsW(PCREDUI_INFOW pUIInfo,
+         return ERROR_CANCELLED;
+     }
+ 
+-    if (pfSave)
++    /* without the check box the caller's value isn't touched */
++    if (dwFlags & CREDUI_FLAGS_PERSIST)
++        params.fSave = TRUE;
++    else if (pfSave && (dwFlags & CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX || !(dwFlags & CREDUI_FLAGS_DO_NOT_PERSIST)))
+         *pfSave = params.fSave;
+ 
+-    if (params.fSave)
+-    {
+-        if (dwFlags & CREDUI_FLAGS_EXPECT_CONFIRMATION)
+-        {
+-            BOOL found = FALSE;
+-            struct pending_credentials *entry;
+-            int len;
+-
+-            EnterCriticalSection(&csPendingCredentials);
+-
+-            /* find existing pending credentials for the same target and overwrite */
+-            /* FIXME: is this correct? */
+-            LIST_FOR_EACH_ENTRY(entry, &pending_credentials_list, struct pending_credentials, entry)
+-                if (!lstrcmpW(pszTargetName, entry->pszTargetName))
+-                {
+-                    found = TRUE;
+-                    HeapFree(GetProcessHeap(), 0, entry->pszUsername);
+-                    SecureZeroMemory(entry->pszPassword, lstrlenW(entry->pszPassword) * sizeof(WCHAR));
+-                    HeapFree(GetProcessHeap(), 0, entry->pszPassword);
+-                }
+-
+-            if (!found)
+-            {
+-                entry = HeapAlloc(GetProcessHeap(), 0, sizeof(*entry));
+-                len = lstrlenW(pszTargetName);
+-                entry->pszTargetName = HeapAlloc(GetProcessHeap(), 0, (len + 1)*sizeof(WCHAR));
+-                memcpy(entry->pszTargetName, pszTargetName, (len + 1)*sizeof(WCHAR));
+-                list_add_tail(&pending_credentials_list, &entry->entry);
+-            }
+-
+-            len = lstrlenW(params.pszUsername);
+-            entry->pszUsername = HeapAlloc(GetProcessHeap(), 0, (len + 1)*sizeof(WCHAR));
+-            memcpy(entry->pszUsername, params.pszUsername, (len + 1)*sizeof(WCHAR));
+-            len = lstrlenW(params.pszPassword);
+-            entry->pszPassword = HeapAlloc(GetProcessHeap(), 0, (len + 1)*sizeof(WCHAR));
+-            memcpy(entry->pszPassword, params.pszPassword, (len + 1)*sizeof(WCHAR));
+-            entry->generic = (dwFlags & CREDUI_FLAGS_GENERIC_CREDENTIALS) != 0;
+-
+-            LeaveCriticalSection(&csPendingCredentials);
+-        }
+-        else if (!(dwFlags & CREDUI_FLAGS_DO_NOT_PERSIST))
+-            result = save_credentials(pszTargetName, pszUsername, pszPassword,
+-                                      (dwFlags & CREDUI_FLAGS_GENERIC_CREDENTIALS) != 0);
+-    }
++    if (params.fSave && !(dwFlags & CREDUI_FLAGS_DO_NOT_PERSIST))
++        result = store_credentials(pszTargetName, pszUsername, pszPassword, dwFlags);
+ 
+     return result;
+ }
+@@ -803,15 +831,30 @@ DWORD WINAPI CredUIParseUserNameW(PCWSTR pszUserName, PWSTR pszUser,
+     return ERROR_SUCCESS;
+ }
+ 
+-/******************************************************************************
+- *           CredUIStoreSSOCredA [CREDUI.@]
+- */
+-DWORD WINAPI CredUIStoreSSOCredA(PCSTR pszRealm, PCSTR pszUsername,
+-                                 PCSTR pszPassword, BOOL bPersist)
++static WCHAR *strdup_AW( const char *str )
+ {
+-    FIXME("(%s, %s, %p, %d)\n", debugstr_a(pszRealm), debugstr_a(pszUsername),
+-          pszPassword, bPersist);
+-    return ERROR_SUCCESS;
++    WCHAR *ret;
++    DWORD len;
++
++    if (!str) return NULL;
++    len = MultiByteToWideChar( CP_ACP, 0, str, -1, NULL, 0 );
++    if ((ret = malloc( len * sizeof(WCHAR) ))) MultiByteToWideChar( CP_ACP, 0, str, -1, ret, len );
++    return ret;
++}
++
++/* name of the generic credential for a single sign-on realm; has to be freed */
++static WCHAR *get_sso_target( const WCHAR *realm )
++{
++    static const WCHAR prefix[] = L"SSO:";
++    WCHAR *ret;
++
++    if (!realm) realm = L"";
++    if ((ret = malloc( sizeof(prefix) + wcslen( realm ) * sizeof(WCHAR) )))
++    {
++        wcscpy( ret, prefix );
++        wcscat( ret, realm );
++    }
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -820,20 +863,46 @@ DWORD WINAPI CredUIStoreSSOCredA(PCSTR pszRealm, PCSTR pszUsername,
+ DWORD WINAPI CredUIStoreSSOCredW(PCWSTR pszRealm, PCWSTR pszUsername,
+                                  PCWSTR pszPassword, BOOL bPersist)
+ {
+-    FIXME("(%s, %s, %p, %d)\n", debugstr_w(pszRealm), debugstr_w(pszUsername),
++    CREDENTIALW cred = {0};
++    DWORD ret = ERROR_SUCCESS;
++
++    TRACE("(%s, %s, %p, %d)\n", debugstr_w(pszRealm), debugstr_w(pszUsername),
+           pszPassword, bPersist);
+-    return ERROR_SUCCESS;
++
++    if (!pszUsername || !pszPassword)
++        return ERROR_INVALID_PARAMETER;
++    if (!(cred.TargetName = get_sso_target(pszRealm)))
++        return ERROR_NOT_ENOUGH_MEMORY;
++    cred.Type = CRED_TYPE_GENERIC;
++    cred.CredentialBlobSize = lstrlenW(pszPassword) * sizeof(WCHAR);
++    cred.CredentialBlob = (BYTE *)pszPassword;
++    cred.Persist = bPersist ? CRED_PERSIST_LOCAL_MACHINE : CRED_PERSIST_SESSION;
++    cred.UserName = (WCHAR *)pszUsername;
++    if (!CredWriteW(&cred, 0))
++        ret = GetLastError();
++    free(cred.TargetName);
++    return ret;
+ }
+ 
+ /******************************************************************************
+- *           CredUIReadSSOCredA [CREDUI.@]
++ *           CredUIStoreSSOCredA [CREDUI.@]
+  */
+-DWORD WINAPI CredUIReadSSOCredA(PCSTR pszRealm, PSTR *ppszUsername)
++DWORD WINAPI CredUIStoreSSOCredA(PCSTR pszRealm, PCSTR pszUsername,
++                                 PCSTR pszPassword, BOOL bPersist)
+ {
+-    FIXME("(%s, %p)\n", debugstr_a(pszRealm), ppszUsername);
+-    if (ppszUsername)
+-        *ppszUsername = NULL;
+-    return ERROR_NOT_FOUND;
++    WCHAR *realm = strdup_AW(pszRealm), *username = strdup_AW(pszUsername), *password = strdup_AW(pszPassword);
++    DWORD ret;
++
++    if ((pszRealm && !realm) || (pszUsername && !username) || (pszPassword && !password))
++        ret = ERROR_NOT_ENOUGH_MEMORY;
++    else
++        ret = CredUIStoreSSOCredW(realm, username, password, bPersist);
++    if (password)
++        SecureZeroMemory(password, lstrlenW(password) * sizeof(WCHAR));
++    free(password);
++    free(username);
++    free(realm);
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -841,10 +910,61 @@ DWORD WINAPI CredUIReadSSOCredA(PCSTR pszRealm, PSTR *ppszUsername)
+  */
+ DWORD WINAPI CredUIReadSSOCredW(PCWSTR pszRealm, PWSTR *ppszUsername)
+ {
+-    FIXME("(%s, %p)\n", debugstr_w(pszRealm), ppszUsername);
+-    if (ppszUsername)
+-        *ppszUsername = NULL;
+-    return ERROR_NOT_FOUND;
++    CREDENTIALW *cred;
++    WCHAR *target;
++    DWORD ret;
++
++    TRACE("(%s, %p)\n", debugstr_w(pszRealm), ppszUsername);
++
++    if (!ppszUsername)
++        return ERROR_INVALID_PARAMETER;
++    *ppszUsername = NULL;
++    if (!(target = get_sso_target(pszRealm)))
++        return ERROR_NOT_ENOUGH_MEMORY;
++    if (CredReadW(target, CRED_TYPE_GENERIC, 0, &cred))
++    {
++        const WCHAR *username = cred->UserName ? cred->UserName : L"";
++
++        if ((*ppszUsername = LocalAlloc(LMEM_FIXED, (lstrlenW(username) + 1) * sizeof(WCHAR))))
++        {
++            lstrcpyW(*ppszUsername, username);
++            ret = ERROR_SUCCESS;
++        }
++        else ret = ERROR_NOT_ENOUGH_MEMORY;
++        CredFree(cred);
++    }
++    else ret = GetLastError();
++    free(target);
++    return ret;
++}
++
++/******************************************************************************
++ *           CredUIReadSSOCredA [CREDUI.@]
++ */
++DWORD WINAPI CredUIReadSSOCredA(PCSTR pszRealm, PSTR *ppszUsername)
++{
++    WCHAR *realm = strdup_AW(pszRealm), *username;
++    DWORD ret, len;
++
++    if (!ppszUsername)
++    {
++        free(realm);
++        return ERROR_INVALID_PARAMETER;
++    }
++    *ppszUsername = NULL;
++    if (pszRealm && !realm)
++        return ERROR_NOT_ENOUGH_MEMORY;
++    if (!(ret = CredUIReadSSOCredW(realm, &username)))
++    {
++        len = WideCharToMultiByte(CP_ACP, 0, username, -1, NULL, 0, NULL, NULL);
++        if ((*ppszUsername = LocalAlloc(LMEM_FIXED, len)))
++            WideCharToMultiByte(CP_ACP, 0, username, -1, *ppszUsername, len, NULL, NULL);
++        else
++            ret = ERROR_NOT_ENOUGH_MEMORY;
++        LocalFree(username);
++    }
++    free(realm);
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -852,10 +972,254 @@ DWORD WINAPI CredUIReadSSOCredW(PCWSTR pszRealm, PWSTR *ppszUsername)
+  */
+ BOOL WINAPI CredUIInitControls(void)
+ {
+-    FIXME("() stub\n");
++    /* DllMain has done that */
++    TRACE("()\n");
++    return TRUE;
++}
++
++/* convert the texts of a CREDUI_INFOA */
++static BOOL get_info_AW( const CREDUI_INFOA *info, CREDUI_INFOW *infoW )
++{
++    memset( infoW, 0, sizeof(*infoW) );
++    if (!info) return TRUE;
++    infoW->cbSize = info->cbSize == sizeof(*info) ? sizeof(*infoW) : 0;
++    infoW->hwndParent = info->hwndParent;
++    infoW->hbmBanner = info->hbmBanner;
++    if (info->pszMessageText && !(infoW->pszMessageText = strdup_AW( info->pszMessageText ))) return FALSE;
++    if (info->pszCaptionText && !(infoW->pszCaptionText = strdup_AW( info->pszCaptionText ))) return FALSE;
+     return TRUE;
+ }
+ 
++static void free_info( CREDUI_INFOW *info )
++{
++    free( (WCHAR *)info->pszMessageText );
++    free( (WCHAR *)info->pszCaptionText );
++}
++
++/* call a prompt function that takes Unicode strings */
++static DWORD prompt_AW( const CREDUI_INFOA *info, const char *target, DWORD error, char *username, ULONG username_len,
++                        char *password, ULONG password_len, BOOL *save, DWORD flags, BOOL console )
++{
++    WCHAR *targetW, *usernameW, *passwordW;
++    CREDUI_INFOW infoW;
++    DWORD ret;
++
++    if (!target || !username || !password) return ERROR_INVALID_PARAMETER;
++
++    targetW = strdup_AW( target );
++    usernameW = calloc( CREDUI_MAX_USERNAME_LENGTH + 1, sizeof(WCHAR) );
++    passwordW = calloc( CREDUI_MAX_PASSWORD_LENGTH + 1, sizeof(WCHAR) );
++    if (!get_info_AW( info, &infoW ) || !targetW || !usernameW || !passwordW) ret = ERROR_NOT_ENOUGH_MEMORY;
++    else if ((username_len && !MultiByteToWideChar( CP_ACP, 0, username, -1, usernameW, CREDUI_MAX_USERNAME_LENGTH + 1 )) ||
++             (password_len && !MultiByteToWideChar( CP_ACP, 0, password, -1, passwordW, CREDUI_MAX_PASSWORD_LENGTH + 1 )))
++        ret = ERROR_INVALID_PARAMETER;
++    else
++    {
++        username_len = min( username_len, CREDUI_MAX_USERNAME_LENGTH + 1 );
++        password_len = min( password_len, CREDUI_MAX_PASSWORD_LENGTH + 1 );
++        if (console) ret = CredUICmdLinePromptForCredentialsW( targetW, NULL, error, usernameW, username_len, passwordW,
++                                                               password_len, save, flags );
++        else ret = CredUIPromptForCredentialsW( info ? &infoW : NULL, targetW, NULL, error, usernameW, username_len, passwordW,
++                                                password_len, save, flags );
++        if (!ret)
++        {
++            if (username_len && !WideCharToMultiByte( CP_ACP, 0, usernameW, -1, username, username_len, NULL, NULL ))
++                username[username_len - 1] = 0;
++            if (password_len && !WideCharToMultiByte( CP_ACP, 0, passwordW, -1, password, password_len, NULL, NULL ))
++                password[password_len - 1] = 0;
++        }
++    }
++    if (passwordW) SecureZeroMemory( passwordW, (CREDUI_MAX_PASSWORD_LENGTH + 1) * sizeof(WCHAR) );
++    free( passwordW );
++    free( usernameW );
++    free( targetW );
++    free_info( &infoW );
++    return ret;
++}
++
++/******************************************************************************
++ * CredUIPromptForCredentialsA [CREDUI.@]
++ */
++DWORD WINAPI CredUIPromptForCredentialsA( CREDUI_INFOA *info, const char *target, CtxtHandle *reserved, DWORD error,
++                                          char *username, ULONG username_len, char *password, ULONG password_len,
++                                          BOOL *save, DWORD flags )
++{
++    TRACE( "(%p, %s, %p, %lu, %s, %lu, %p, %lu, %p, %#lx)\n", info, debugstr_a(target), reserved, error,
++           debugstr_a(username), username_len, password, password_len, save, flags );
++
++    if ((flags & (CREDUI_FLAGS_ALWAYS_SHOW_UI | CREDUI_FLAGS_GENERIC_CREDENTIALS)) == CREDUI_FLAGS_ALWAYS_SHOW_UI)
++        return ERROR_INVALID_FLAGS;
++    return prompt_AW( info, target, error, username, username_len, password, password_len, save, flags, FALSE );
++}
++
++/******************************************************************************
++ * CredUICmdLinePromptForCredentialsA [CREDUI.@]
++ */
++DWORD WINAPI CredUICmdLinePromptForCredentialsA( const char *target, CtxtHandle *reserved, DWORD error, char *username,
++                                                 ULONG username_len, char *password, ULONG password_len, BOOL *save,
++                                                 DWORD flags )
++{
++    TRACE( "(%s, %p, %lu, %s, %lu, %p, %lu, %p, %#lx)\n", debugstr_a(target), reserved, error,
++           debugstr_a(username), username_len, password, password_len, save, flags );
++
++    return prompt_AW( NULL, target, error, username, username_len, password, password_len, save, flags, TRUE );
++}
++
++/******************************************************************************
++ * CredUIConfirmCredentialsA [CREDUI.@]
++ */
++DWORD WINAPI CredUIConfirmCredentialsA( const char *target, BOOL confirm )
++{
++    WCHAR *targetW = strdup_AW( target );
++    DWORD ret;
++
++    if (target && !targetW) return ERROR_NOT_ENOUGH_MEMORY;
++    ret = CredUIConfirmCredentialsW( targetW, confirm );
++    free( targetW );
++    return ret;
++}
++
++/******************************************************************************
++ * CredUIParseUserNameA [CREDUI.@]
++ */
++DWORD WINAPI CredUIParseUserNameA( const char *username, char *user, ULONG user_len, char *domain, ULONG domain_len )
++{
++    WCHAR *usernameW, *userW, *domainW;
++    DWORD ret, len;
++
++    TRACE( "(%s, %p, %lu, %p, %lu)\n", debugstr_a(username), user, user_len, domain, domain_len );
++
++    if (!username || !user || !user_len || !domain || !domain_len) return ERROR_INVALID_PARAMETER;
++
++    usernameW = strdup_AW( username );
++    len = usernameW ? wcslen( usernameW ) + 1 : 0;
++    userW = malloc( len * sizeof(WCHAR) );
++    domainW = malloc( len * sizeof(WCHAR) );
++    if (!usernameW || !userW || !domainW) ret = ERROR_NOT_ENOUGH_MEMORY;
++    else if (!(ret = CredUIParseUserNameW( usernameW, userW, len, domainW, len )))
++    {
++        if (WideCharToMultiByte( CP_ACP, 0, userW, -1, NULL, 0, NULL, NULL ) > user_len ||
++            WideCharToMultiByte( CP_ACP, 0, domainW, -1, NULL, 0, NULL, NULL ) > domain_len) ret = ERROR_INSUFFICIENT_BUFFER;
++        else
++        {
++            WideCharToMultiByte( CP_ACP, 0, userW, -1, user, user_len, NULL, NULL );
++            WideCharToMultiByte( CP_ACP, 0, domainW, -1, domain, domain_len, NULL, NULL );
++        }
++    }
++    free( usernameW );
++    free( userW );
++    free( domainW );
++    return ret;
++}
++
++/******************************************************************************
++ * CredUIPromptForWindowsCredentialsA [CREDUI.@]
++ */
++DWORD WINAPI CredUIPromptForWindowsCredentialsA( CREDUI_INFOA *info, DWORD error, ULONG *package, const void *in_buf,
++                                                 ULONG in_buf_size, void **out_buf, ULONG *out_buf_size, BOOL *save,
++                                                 DWORD flags )
++{
++    CREDUI_INFOW infoW;
++    DWORD ret;
++
++    if (!get_info_AW( info, &infoW )) ret = ERROR_NOT_ENOUGH_MEMORY;
++    else ret = CredUIPromptForWindowsCredentialsW( info ? &infoW : NULL, error, package, in_buf, in_buf_size, out_buf,
++                                                   out_buf_size, save, flags );
++    free_info( &infoW );
++    return ret;
++}
++
++/******************************************************************************
++ * SspiPromptForCredentialsA [CREDUI.@]
++ */
++ULONG SEC_ENTRY SspiPromptForCredentialsA( const char *target, void *info, ULONG error, const char *package,
++                                           PSEC_WINNT_AUTH_IDENTITY_OPAQUE input_id,
++                                           PSEC_WINNT_AUTH_IDENTITY_OPAQUE *output_id, BOOL *save, ULONG flags )
++{
++    WCHAR *targetW = strdup_AW( target ), *packageW = strdup_AW( package );
++    CREDUI_INFOW infoW;
++    ULONG ret;
++
++    if (!get_info_AW( info, &infoW ) || (target && !targetW) || (package && !packageW)) ret = ERROR_NOT_ENOUGH_MEMORY;
++    else ret = SspiPromptForCredentialsW( targetW, info ? &infoW : NULL, error, packageW, input_id, output_id, save, flags );
++    free_info( &infoW );
++    free( targetW );
++    free( packageW );
++    return ret;
++}
++
++/******************************************************************************
++ * SspiIsPromptingNeeded [CREDUI.@]
++ *
++ * Errors that other credentials can help against.
++ */
++BOOLEAN SEC_ENTRY SspiIsPromptingNeeded( ULONG error )
++{
++    TRACE( "(%#lx)\n", error );
++
++    switch ((LONG)error)
++    {
++    case SEC_E_LOGON_DENIED:
++    case SEC_E_NO_CREDENTIALS:
++    case SEC_E_UNKNOWN_CREDENTIALS:
++    case ERROR_LOGON_FAILURE:
++    case ERROR_NO_SUCH_USER:
++    case ERROR_WRONG_PASSWORD:
++    case ERROR_INVALID_PASSWORD:
++    case ERROR_PASSWORD_EXPIRED:
++    case ERROR_PASSWORD_MUST_CHANGE:
++    case ERROR_NO_SUCH_LOGON_SESSION:
++    case ERROR_DOWNGRADE_DETECTED:
++    case __HRESULT_FROM_WIN32( ERROR_LOGON_FAILURE ):
++    case __HRESULT_FROM_WIN32( ERROR_PASSWORD_EXPIRED ):
++    case __HRESULT_FROM_WIN32( ERROR_PASSWORD_MUST_CHANGE ):
++    case STATUS_LOGON_FAILURE:
++    case STATUS_NO_SUCH_USER:
++    case STATUS_WRONG_PASSWORD:
++    case STATUS_PASSWORD_EXPIRED:
++    case STATUS_PASSWORD_MUST_CHANGE:
++    case STATUS_NO_SUCH_LOGON_SESSION:
++    case STATUS_DOWNGRADE_DETECTED:
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/******************************************************************************
++ * SspiUnmarshalCredUIContext [CREDUI.@]
++ *
++ * This and the next two functions are for credential providers. We don't load any, so there are no contexts.
++ */
++SECURITY_STATUS SEC_ENTRY SspiUnmarshalCredUIContext( UCHAR *data, ULONG size, PSEC_WINNT_CREDUI_CONTEXT *context )
++{
++    FIXME( "(%p, %lu, %p): no credential providers\n", data, size, context );
++
++    if (!data || size < sizeof(CREDUIWIN_MARSHALED_CONTEXT) || !context) return SEC_E_INVALID_PARAMETER;
++    *context = NULL;
++    return SEC_E_UNSUPPORTED_FUNCTION;
++}
++
++/******************************************************************************
++ * SspiGetCredUIContext [CREDUI.@]
++ */
++SECURITY_STATUS SEC_ENTRY SspiGetCredUIContext( HANDLE context, GUID *type, LUID *logon_id,
++                                                PSEC_WINNT_CREDUI_CONTEXT_VECTOR *contexts, HANDLE *token )
++{
++    WARN( "(%p, %s, %p, %p, %p)\n", context, debugstr_guid(type), logon_id, contexts, token );
++    if (contexts) *contexts = NULL;
++    if (token) *token = NULL;
++    return SEC_E_INVALID_HANDLE;
++}
++
++/******************************************************************************
++ * SspiUpdateCredentials [CREDUI.@]
++ */
++SECURITY_STATUS SEC_ENTRY SspiUpdateCredentials( HANDLE context, GUID *type, ULONG size, UCHAR *data )
++{
++    WARN( "(%p, %s, %lu, %p)\n", context, debugstr_guid(type), size, data );
++    return SEC_E_INVALID_HANDLE;
++}
++
+ /******************************************************************************
+  * SspiPromptForCredentialsW [CREDUI.@]
+  */
+@@ -873,7 +1237,7 @@ ULONG SEC_ENTRY SspiPromptForCredentialsW( PCWSTR target, void *info,
+     CREDUI_INFOW *cred_info = info;
+     SEC_WINNT_AUTH_IDENTITY_W *id = input_id;
+ 
+-    FIXME( "(%s, %p, %lu, %s, %p, %p, %p, %lx) stub\n", debugstr_w(target), info,
++    TRACE( "(%s, %p, %lu, %s, %p, %p, %p, %lx)\n", debugstr_w(target), info,
+            error, debugstr_w(package), input_id, output_id, save, sspi_flags );
+ 
+     if (!target) return ERROR_INVALID_PARAMETER;
+@@ -892,7 +1256,17 @@ ULONG SEC_ENTRY SspiPromptForCredentialsW( PCWSTR target, void *info,
+     if (!(sspi_flags & SSPIPFC_NO_CHECKBOX))
+         flags |= CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX;
+ 
++    if (wcsicmp( package, L"Basic" ))
++        flags |= CREDUI_FLAGS_COMPLETE_USERNAME;
++
+     if (!id) find_existing_credential( target, username, len_username, password, len_password );
++    else if (id->Flags & SEC_WINNT_AUTH_IDENTITY_ANSI)
++    {
++        SEC_WINNT_AUTH_IDENTITY_A *idA = input_id;
++
++        if (idA->User) MultiByteToWideChar( CP_ACP, 0, (char *)idA->User, idA->UserLength, username, len_username - 1 );
++        if (idA->Password) MultiByteToWideChar( CP_ACP, 0, (char *)idA->Password, idA->PasswordLength, password, len_password - 1 );
++    }
+     else
+     {
+         if (id->User && id->UserLength > 0 && id->UserLength <= CREDUI_MAX_USERNAME_LENGTH)
+@@ -952,7 +1326,7 @@ ULONG SEC_ENTRY SspiPromptForCredentialsW( PCWSTR target, void *info,
+         memcpy( ptr, password, (len_password + 1) * sizeof(WCHAR) );
+         id->Password       = ptr;
+         id->PasswordLength = len_password;
+-        id->Flags          = 0;
++        id->Flags          = SEC_WINNT_AUTH_IDENTITY_UNICODE;
+ 
+         *output_id = id;
+     }
+@@ -962,34 +1336,95 @@ ULONG SEC_ENTRY SspiPromptForCredentialsW( PCWSTR target, void *info,
+ 
+ /******************************************************************************
+  * CredUIPromptForWindowsCredentialsW [CREDUI.@]
++ *
++ * There are no credential providers: it's always a name and a password.
+  */
+ DWORD WINAPI CredUIPromptForWindowsCredentialsW( CREDUI_INFOW *info, DWORD error, ULONG *package,
+                                                  const void *in_buf, ULONG in_buf_size, void **out_buf,
+                                                  ULONG *out_buf_size, BOOL *save, DWORD flags )
+ {
+-    FIXME( "(%p, %lu, %p, %p, %lu, %p, %p, %p, %08lx) stub\n", info, error, package, in_buf, in_buf_size,
++    static const DWORD valid_flags = CREDUIWIN_GENERIC | CREDUIWIN_CHECKBOX | CREDUIWIN_AUTHPACKAGE_ONLY |
++                                     CREDUIWIN_IN_CRED_ONLY | CREDUIWIN_ENUMERATE_ADMINS |
++                                     CREDUIWIN_ENUMERATE_CURRENT_USER | CREDUIWIN_SECURE_PROMPT |
++                                     CREDUIWIN_PREPROMPTING | CREDUIWIN_PACK_32_WOW;
++    WCHAR username[CREDUI_MAX_USERNAME_LENGTH + 1] = {0}, password[CREDUI_MAX_PASSWORD_LENGTH + 1] = {0};
++    WCHAR computer[MAX_COMPUTERNAME_LENGTH + 1] = {0}, message[512];
++    DWORD len_username = ARRAY_SIZE(username), len_password = ARRAY_SIZE(password), size, pack_flags = 0;
++    struct cred_dialog_params params = {0};
++    void *buffer = NULL;
++    INT_PTR ret;
++
++    TRACE( "(%p, %lu, %p, %p, %lu, %p, %p, %p, %08lx)\n", info, error, package, in_buf, in_buf_size,
+            out_buf, out_buf_size, save, flags );
+-    return ERROR_CALL_NOT_IMPLEMENTED;
+-}
+ 
+-/******************************************************************************
+- * CredPackAuthenticationBufferW [CREDUI.@]
+- */
+-BOOL  WINAPI CredPackAuthenticationBufferW( DWORD flags, WCHAR *username, WCHAR *password, BYTE *buf,
+-                                            DWORD *size )
+-{
+-    FIXME( "(%08lx, %s, %p, %p, %p) stub\n", flags, debugstr_w(username), password, buf, size );
+-    return ERROR_CALL_NOT_IMPLEMENTED;
+-}
++    if (!package || !out_buf || !out_buf_size || (!in_buf && in_buf_size) ||
++        (info && info->cbSize != sizeof(*info)) || ((flags & CREDUIWIN_CHECKBOX) && !save))
++        return ERROR_INVALID_PARAMETER;
++    if ((flags & ~valid_flags) ||
++        ((flags & CREDUIWIN_GENERIC) && (flags & (CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_ENUMERATE_CURRENT_USER))) ||
++        ((flags & CREDUIWIN_IN_CRED_ONLY) && !in_buf))
++        return ERROR_INVALID_FLAGS;
++    *out_buf = NULL;
++    *out_buf_size = 0;
+ 
+-/******************************************************************************
+- * CredUnPackAuthenticationBufferW [CREDUI.@]
+- */
+-BOOL  WINAPI CredUnPackAuthenticationBufferW( DWORD flags, void *buf, DWORD size, WCHAR *username,
+-                                              DWORD *len_username, WCHAR *domain, DWORD *len_domain,
+-                                              WCHAR *password, DWORD *len_password )
+-{
+-    FIXME( "(%08lx, %p, %lu, %p, %p, %p, %p, %p, %p) stub\n", flags, buf, size, username, len_username,
+-           domain, len_domain, password, len_password );
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    size = ARRAY_SIZE(computer);
++    GetComputerNameW( computer, &size );
++    if (in_buf)
++    {
++        if (!CredUnPackAuthenticationBufferW( CRED_PACK_PROTECTED_CREDENTIALS, (void *)in_buf, in_buf_size, username,
++                                              &len_username, NULL, NULL, password, &len_password ))
++        {
++            WARN( "can't use the input, error %lu\n", GetLastError() );
++            username[0] = password[0] = 0;
++            if (flags & CREDUIWIN_IN_CRED_ONLY) return ERROR_INVALID_PARAMETER;
++        }
++    }
++    else if (flags & (CREDUIWIN_ENUMERATE_CURRENT_USER | CREDUIWIN_ENUMERATE_ADMINS))
++        GetUserNameW( username, &len_username );
++
++    if (info)
++    {
++        params.pszMessageText = info->pszMessageText;
++        params.pszCaptionText = info->pszCaptionText;
++    }
++    if (error && FormatMessageW( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error, 0,
++                                 message, ARRAY_SIZE(message), NULL ) && !params.pszMessageText)
++        params.pszMessageText = message;
++    params.pszTargetName = computer;
++    params.pszUsername = username;
++    params.ulUsernameMaxChars = ARRAY_SIZE(username);
++    params.pszPassword = password;
++    params.ulPasswordMaxChars = ARRAY_SIZE(password);
++    params.fSave = (flags & CREDUIWIN_CHECKBOX) && *save;
++    params.dwFlags = CREDUI_FLAGS_DO_NOT_PERSIST;
++    if (flags & CREDUIWIN_CHECKBOX) params.dwFlags |= CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX;
++    if (flags & CREDUIWIN_GENERIC) params.dwFlags |= CREDUI_FLAGS_GENERIC_CREDENTIALS;
++    params.fWindows = TRUE;
++    params.dwWindowsFlags = flags;
++
++    ret = DialogBoxParamW( hinstCredUI, MAKEINTRESOURCEW(IDD_CREDDIALOG), info ? info->hwndParent : NULL,
++                           CredDialogProc, (LPARAM)&params );
++    if (ret == IDOK)
++    {
++        if (flags & CREDUIWIN_GENERIC) pack_flags |= CRED_PACK_GENERIC_CREDENTIALS;
++        if (flags & CREDUIWIN_PACK_32_WOW) pack_flags |= CRED_PACK_WOW_BUFFER;
++        size = 0;
++        CredPackAuthenticationBufferW( pack_flags, username, password, NULL, &size );
++        if (!(buffer = CoTaskMemAlloc( size ))) error = ERROR_NOT_ENOUGH_MEMORY;
++        else if (!CredPackAuthenticationBufferW( pack_flags, username, password, buffer, &size ))
++        {
++            error = GetLastError();
++            CoTaskMemFree( buffer );
++        }
++        else
++        {
++            error = ERROR_SUCCESS;
++            *out_buf = buffer;
++            *out_buf_size = size;
++            if (flags & CREDUIWIN_CHECKBOX) *save = params.fSave;
++        }
++    }
++    else error = ret == IDCANCEL ? ERROR_CANCELLED : GetLastError();
++    SecureZeroMemory( password, sizeof(password) );
++    return error;
+ }
+diff --git a/dlls/credui/credui_private.h b/dlls/credui/credui_private.h
+new file mode 100644
+index 00000000..a71fe596
+--- /dev/null
++++ b/dlls/credui/credui_private.h
+@@ -0,0 +1,23 @@
++/*
++ * Private definitions of credui
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++extern HINSTANCE hinstCredUI;
++
++extern BOOL find_existing_credential( const WCHAR *target, WCHAR *username, ULONG len_username,
++                                      WCHAR *password, ULONG len_password );
++extern DWORD store_credentials( const WCHAR *target, const WCHAR *username, const WCHAR *password, DWORD flags );
+diff --git a/dlls/credui/credui_resources.h b/dlls/credui/credui_resources.h
+index 0a6ab72b..1e672088 100644
+--- a/dlls/credui/credui_resources.h
++++ b/dlls/credui/credui_resources.h
+@@ -33,3 +33,7 @@
+ #define IDS_INCORRECTPASSWORD       303
+ #define IDS_CAPSLOCKON      304
+ #define IDS_CAPSLOCKONTITLE 305
++#define IDS_CMDLINE_USERNAME 306
++#define IDS_CMDLINE_PASSWORD 307
++#define IDS_CMDLINE_SAVE    308
++#define IDS_CMDLINE_YES     309
+diff --git a/dlls/credui/tests/Makefile.in b/dlls/credui/tests/Makefile.in
+index bafe18aa..00dfeaea 100644
+--- a/dlls/credui/tests/Makefile.in
++++ b/dlls/credui/tests/Makefile.in
+@@ -1,5 +1,5 @@
+ TESTDLL   = credui.dll
+-IMPORTS   = credui
++IMPORTS   = credui advapi32 user32 ole32
+ 
+ SOURCES = \
+ 	credui.c
+diff --git a/dlls/credui/tests/credui.c b/dlls/credui/tests/credui.c
+index 715ae35b..3c7d36ee 100644
+--- a/dlls/credui/tests/credui.c
++++ b/dlls/credui/tests/credui.c
+@@ -22,6 +22,10 @@
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "wincon.h"
++#include "winuser.h"
++#include "objbase.h"
++#include "rpc.h"
+ #include "wincred.h"
+ #include "sspi.h"
+ 
+@@ -188,6 +192,479 @@ static void test_SspiPromptForCredentials(void)
+     }
+ }
+ 
++static void test_auth_buffer(void)
++{
++    static WCHAR user[] = L"DOMAIN\\Some User", password[] = L"p\x00e4ssword", empty[] = L"";
++    static char userA[] = "DOMAIN\\Some User", passwordA[] = "password";
++    static const DWORD all_flags[] = { 0, CRED_PACK_PROTECTED_CREDENTIALS, CRED_PACK_WOW_BUFFER, CRED_PACK_GENERIC_CREDENTIALS,
++                                       CRED_PACK_GENERIC_CREDENTIALS | CRED_PACK_PROTECTED_CREDENTIALS,
++                                       CRED_PACK_GENERIC_CREDENTIALS | CRED_PACK_WOW_BUFFER };
++    WCHAR out_user[64], out_domain[64], out_password[64];
++    char out_userA[64], out_domainA[64], out_passwordA[64];
++    DWORD size, needed, user_len, domain_len, password_len, i;
++    BYTE buffer[2048];
++    BOOL ret;
++
++    for (i = 0; i < ARRAY_SIZE(all_flags); i++)
++    {
++        winetest_push_context( "flags %#lx", all_flags[i] );
++        needed = 0;
++        SetLastError( 0xdeadbeef );
++        ret = CredPackAuthenticationBufferW( all_flags[i], user, password, NULL, &needed );
++        ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d %lu\n", ret, GetLastError() );
++        ok( needed > 24 && needed < sizeof(buffer), "got %lu\n", needed );
++        size = needed - 1;
++        SetLastError( 0xdeadbeef );
++        ret = CredPackAuthenticationBufferW( all_flags[i], user, password, buffer, &size );
++        ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d %lu\n", ret, GetLastError() );
++        size = needed;
++        ret = CredPackAuthenticationBufferW( all_flags[i], user, password, buffer, &size );
++        ok( ret, "got error %lu\n", GetLastError() );
++        ok( size <= needed, "got %lu\n", size );
++        if (!(all_flags[i] & CRED_PACK_GENERIC_CREDENTIALS))
++        {
++            ok( *(DWORD *)buffer == 2 /* KerbInteractiveLogon */, "got %#lx\n", *(DWORD *)buffer );
++            if (all_flags[i] & CRED_PACK_WOW_BUFFER)
++                ok( ((USHORT *)buffer)[6] == 9 * sizeof(WCHAR), "got length %u\n", ((USHORT *)buffer)[6] );
++        }
++
++        user_len = domain_len = password_len = 0;
++        SetLastError( 0xdeadbeef );
++        ret = CredUnPackAuthenticationBufferW( all_flags[i] & CRED_PACK_PROTECTED_CREDENTIALS, buffer, size, NULL, &user_len,
++                                               NULL, &domain_len, NULL, &password_len );
++        ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d %lu\n", ret, GetLastError() );
++
++        user_len = domain_len = password_len = 64;
++        out_user[0] = out_password[0] = 0;
++        out_domain[0] = 'x';
++        ret = CredUnPackAuthenticationBufferW( all_flags[i] & CRED_PACK_PROTECTED_CREDENTIALS, buffer, size, out_user, &user_len,
++                                               out_domain, &domain_len, out_password, &password_len );
++        ok( ret, "got error %lu\n", GetLastError() );
++        ok( !wcscmp( out_user, user ), "got %s\n", wine_dbgstr_w(out_user) );
++        ok( !out_domain[0], "got %s\n", wine_dbgstr_w(out_domain) );
++        ok( !wcscmp( out_password, password ), "got %s\n", wine_dbgstr_w(out_password) );
++        ok( user_len == wcslen( user ) + 1, "got %lu\n", user_len );
++        ok( password_len == wcslen( password ) + 1, "got %lu\n", password_len );
++        winetest_pop_context();
++    }
++
++    /* damaged buffers */
++    size = sizeof(buffer);
++    ret = CredPackAuthenticationBufferW( 0, user, password, buffer, &size );
++    ok( ret, "got error %lu\n", GetLastError() );
++    user_len = password_len = 64;
++    for (i = 0; i < size; i += 7)
++    {
++        ret = CredUnPackAuthenticationBufferW( 0, buffer, i, out_user, &user_len, NULL, NULL, out_password, &password_len );
++        ok( !ret, "size %lu succeeded\n", i );
++    }
++    SetLastError( 0xdeadbeef );
++    ret = CredPackAuthenticationBufferW( 0, NULL, password, buffer, &size );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d %lu\n", ret, GetLastError() );
++
++    size = sizeof(buffer);
++    ret = CredPackAuthenticationBufferW( 0, empty, empty, buffer, &size );
++    ok( ret, "got error %lu\n", GetLastError() );
++    user_len = password_len = 64;
++    ret = CredUnPackAuthenticationBufferW( 0, buffer, size, out_user, &user_len, NULL, NULL, out_password, &password_len );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !out_user[0] && !out_password[0], "got %s %s\n", wine_dbgstr_w(out_user), wine_dbgstr_w(out_password) );
++
++    size = sizeof(buffer);
++    ret = CredPackAuthenticationBufferW( CRED_PACK_WOW_BUFFER, empty, empty, buffer, &size );
++    ok( ret, "got error %lu\n", GetLastError() );
++    user_len = password_len = 64;
++    ret = CredUnPackAuthenticationBufferW( 0, buffer, size, out_user, &user_len, NULL, NULL, out_password, &password_len );
++    ok( ret, "got error %lu\n", GetLastError() );
++
++    size = 0;
++    ret = CredPackAuthenticationBufferA( 0, userA, passwordA, NULL, &size );
++    ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d %lu\n", ret, GetLastError() );
++    ret = CredPackAuthenticationBufferA( 0, userA, passwordA, buffer, &size );
++    ok( ret, "got error %lu\n", GetLastError() );
++    user_len = domain_len = password_len = 64;
++    ret = CredUnPackAuthenticationBufferA( 0, buffer, size, out_userA, &user_len, out_domainA, &domain_len, out_passwordA, &password_len );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !strcmp( out_userA, userA ), "got %s\n", out_userA );
++    ok( !strcmp( out_passwordA, passwordA ), "got %s\n", out_passwordA );
++    user_len = domain_len = password_len = 4;
++    SetLastError( 0xdeadbeef );
++    ret = CredUnPackAuthenticationBufferA( 0, buffer, size, out_userA, &user_len, out_domainA, &domain_len, out_passwordA, &password_len );
++    ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d %lu\n", ret, GetLastError() );
++    ok( user_len == strlen( userA ) + 1 && password_len == strlen( passwordA ) + 1, "got %lu, %lu\n", user_len, password_len );
++}
++
++static void test_CredUIParseUserName(void)
++{
++    static const struct { const char *name, *user, *domain; DWORD error; } tests[] =
++    {
++        { "user", "user", "" },
++        { "domain\\user", "user", "domain" },
++        { "user@domain.com", "user", "domain.com" },
++        { "a very long name\\user", NULL, NULL, ERROR_INSUFFICIENT_BUFFER },
++    };
++    char user[12], domain[12];
++    DWORD ret, i;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        ret = CredUIParseUserNameA( tests[i].name, user, ARRAY_SIZE(user), domain, ARRAY_SIZE(domain) );
++        ok( ret == tests[i].error, "%s: got %lu\n", tests[i].name, ret );
++        if (ret) continue;
++        ok( !strcmp( user, tests[i].user ), "%s: got %s\n", tests[i].name, user );
++        ok( !strcmp( domain, tests[i].domain ), "%s: got %s\n", tests[i].name, domain );
++    }
++    ret = CredUIParseUserNameA( NULL, user, ARRAY_SIZE(user), domain, ARRAY_SIZE(domain) );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++}
++
++static void test_sso(void)
++{
++    DWORD (WINAPI *pCredUIReadSSOCredA)(const char *, char **);
++    WCHAR *name;
++    char *nameA;
++    DWORD ret;
++
++    pCredUIReadSSOCredA = (void *)GetProcAddress( GetModuleHandleA( "credui.dll" ), "CredUIReadSSOCredA" );
++
++    name = (WCHAR *)0xdeadbeef;
++    ret = CredUIReadSSOCredW( L"winetest realm", &name );
++    ok( ret == ERROR_NOT_FOUND, "got %lu\n", ret );
++    ok( !name, "got %p\n", name );
++    ret = CredUIStoreSSOCredW( L"winetest realm", L"sso user", L"secret", FALSE );
++    ok( !ret, "got %lu\n", ret );
++    ret = CredUIReadSSOCredW( L"winetest realm", &name );
++    ok( !ret, "got %lu\n", ret );
++    ok( !wcscmp( name, L"sso user" ), "got %s\n", wine_dbgstr_w(name) );
++    LocalFree( name );
++    ret = pCredUIReadSSOCredA( "winetest realm", &nameA );
++    ok( !ret, "got %lu\n", ret );
++    ok( !strcmp( nameA, "sso user" ), "got %s\n", nameA );
++    LocalFree( nameA );
++    CredDeleteW( L"SSO:winetest realm", CRED_TYPE_GENERIC, 0 );
++}
++
++struct dialog
++{
++    const WCHAR *title, *user, *password;
++    const WCHAR *old_user;
++    BOOL save, cancel;
++    DWORD check_state;           /* bit 0: visible, bit 1: checked */
++};
++
++/* fill in the dialog like a user */
++static DWORD WINAPI dialog_thread( void *arg )
++{
++    struct dialog *params = arg;
++    WCHAR text[256];
++    HWND hwnd = 0;
++    int i;
++
++    for (i = 0; i < 500 && !(hwnd = FindWindowW( NULL, params->title )); i++) Sleep( 20 );
++    ok( hwnd != 0, "no window %s\n", wine_dbgstr_w(params->title) );
++    if (!hwnd) return 0;
++    for (i = 0; i < 100 && !IsWindowVisible( hwnd ); i++) Sleep( 20 );
++    GetDlgItemTextW( hwnd, 101, text, ARRAY_SIZE(text) );
++    if (params->old_user) ok( !wcscmp( text, params->old_user ), "got %s\n", wine_dbgstr_w(text) );
++    if (params->user) SetDlgItemTextW( hwnd, 101, params->user );
++    if (params->password) SetDlgItemTextW( hwnd, 102, params->password );
++    params->check_state = 0;
++    if (IsWindowVisible( GetDlgItem( hwnd, 104 ) )) params->check_state |= 1;
++    if (IsDlgButtonChecked( hwnd, 104 )) params->check_state |= 2;
++    CheckDlgButton( hwnd, 104, params->save ? BST_CHECKED : BST_UNCHECKED );
++    SendMessageW( hwnd, WM_COMMAND, params->cancel ? IDCANCEL : IDOK, 0 );
++    return 0;
++}
++
++static HANDLE start_dialog_thread( struct dialog *params )
++{
++    return CreateThread( NULL, 0, dialog_thread, params, 0, NULL );
++}
++
++static void wait_dialog_thread( HANDLE thread )
++{
++    DWORD ret = WaitForSingleObject( thread, 20000 );
++    ok( !ret, "got %lu\n", ret );
++    CloseHandle( thread );
++}
++
++static void test_dialogs(void)
++{
++    SEC_WINNT_AUTH_IDENTITY_W *id;
++    struct dialog dialog;
++    CREDUI_INFOW info = { sizeof(info) };
++    CREDUI_INFOA infoA = { sizeof(infoA) };
++    WCHAR user[256], password[256];
++    char userA[256], passwordA[256];
++    DWORD ret, package = 0, user_len, password_len;
++    CREDENTIALW *cred;
++    HANDLE thread;
++    ULONG size;
++    void *buffer;
++    BOOL save;
++
++    info.pszCaptionText = L"credui winetest";
++    infoA.pszCaptionText = "credui winetest";
++
++    /* domain credentials get the target as the domain */
++    memset( &dialog, 0, sizeof(dialog) );
++    dialog.title = info.pszCaptionText;
++    dialog.user = L"user";
++    dialog.password = L"password";
++    dialog.save = TRUE;
++    user[0] = password[0] = 0;
++    save = TRUE;
++    thread = start_dialog_thread( &dialog );
++    ret = CredUIPromptForCredentialsW( &info, L"winetesttarget", NULL, 0, user, ARRAY_SIZE(user), password, ARRAY_SIZE(password),
++                                       &save, CREDUI_FLAGS_DO_NOT_PERSIST );
++    wait_dialog_thread( thread );
++    ok( !ret, "got %lu\n", ret );
++    ok( !wcscmp( user, L"winetesttarget\\user" ), "got %s\n", wine_dbgstr_w(user) );
++    ok( !wcscmp( password, L"password" ), "got %s\n", wine_dbgstr_w(password) );
++    ok( save == TRUE, "got %d\n", save );
++    ok( !dialog.check_state, "got %lu\n", dialog.check_state );
++
++    /* generic ones don't */
++    userA[0] = passwordA[0] = 0;
++    save = TRUE;
++    dialog.save = FALSE;
++    thread = start_dialog_thread( &dialog );
++    ret = CredUIPromptForCredentialsA( &infoA, "winetesttarget", NULL, 0, userA, ARRAY_SIZE(userA), passwordA, ARRAY_SIZE(passwordA),
++                                       &save, CREDUI_FLAGS_DO_NOT_PERSIST | CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX | CREDUI_FLAGS_GENERIC_CREDENTIALS );
++    wait_dialog_thread( thread );
++    ok( !ret, "got %lu\n", ret );
++    ok( !strcmp( userA, "user" ), "got %s\n", userA );
++    ok( !strcmp( passwordA, "password" ), "got %s\n", passwordA );
++    ok( save == FALSE, "got %d\n", save );
++    ok( dialog.check_state == 3, "got %lu\n", dialog.check_state );
++    ok( !CredReadW( L"winetesttarget", CRED_TYPE_GENERIC, 0, &cred ), "credential was stored\n" );
++
++    /* saved without a question, after confirmation */
++    user[0] = password[0] = 0;
++    save = FALSE;
++    thread = start_dialog_thread( &dialog );
++    ret = CredUIPromptForCredentialsW( &info, L"winetesttarget", NULL, 0, user, ARRAY_SIZE(user), password, ARRAY_SIZE(password),
++                                       &save, CREDUI_FLAGS_PERSIST | CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_EXPECT_CONFIRMATION );
++    wait_dialog_thread( thread );
++    ok( !ret, "got %lu\n", ret );
++    ok( save == FALSE, "got %d\n", save );
++    ok( !CredReadW( L"winetesttarget", CRED_TYPE_GENERIC, 0, &cred ), "credential was stored\n" );
++    ret = CredUIConfirmCredentialsA( "winetesttarget", TRUE );
++    ok( !ret, "got %lu\n", ret );
++    ret = CredUIConfirmCredentialsA( "winetesttarget", TRUE );
++    ok( ret == ERROR_NOT_FOUND, "got %lu\n", ret );
++    ret = CredReadW( L"winetesttarget", CRED_TYPE_GENERIC, 0, &cred );
++    ok( ret, "got error %lu\n", GetLastError() );
++    if (ret)
++    {
++        ok( !wcscmp( cred->UserName, L"user" ), "got %s\n", wine_dbgstr_w(cred->UserName) );
++        CredFree( cred );
++    }
++    /* now there's no dialog */
++    userA[0] = passwordA[0] = 0;
++    ret = CredUIPromptForCredentialsA( &infoA, "winetesttarget", NULL, 0, userA, ARRAY_SIZE(userA), passwordA, ARRAY_SIZE(passwordA),
++                                       NULL, CREDUI_FLAGS_GENERIC_CREDENTIALS );
++    ok( !ret, "got %lu\n", ret );
++    ok( !strcmp( userA, "user" ) && !strcmp( passwordA, "password" ), "got %s, %s\n", userA, passwordA );
++    CredDeleteW( L"winetesttarget", CRED_TYPE_GENERIC, 0 );
++
++    /* the newer function */
++    ret = CredUIPromptForWindowsCredentialsW( &info, 0, NULL, NULL, 0, &buffer, &size, NULL, 0 );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++    ret = CredUIPromptForWindowsCredentialsW( &info, 0, &package, NULL, 0, &buffer, &size, NULL, 0x80000000 );
++    ok( ret == ERROR_INVALID_FLAGS, "got %lu\n", ret );
++    save = TRUE;
++    thread = start_dialog_thread( &dialog );
++    buffer = NULL;
++    size = 0;
++    ret = CredUIPromptForWindowsCredentialsW( &info, ERROR_LOGON_FAILURE, &package, NULL, 0, &buffer, &size, &save,
++                                              CREDUIWIN_GENERIC | CREDUIWIN_CHECKBOX );
++    wait_dialog_thread( thread );
++    ok( !ret, "got %lu\n", ret );
++    ok( buffer && size, "got %p, %lu\n", buffer, size );
++    ok( save == FALSE, "got %d\n", save );
++    ok( dialog.check_state == 3, "got %lu\n", dialog.check_state );
++    user_len = ARRAY_SIZE(user);
++    password_len = ARRAY_SIZE(password);
++    ret = CredUnPackAuthenticationBufferW( 0, buffer, size, user, &user_len, NULL, NULL, password, &password_len );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !wcscmp( user, L"user" ), "got %s\n", wine_dbgstr_w(user) );
++    ok( !wcscmp( password, L"password" ), "got %s\n", wine_dbgstr_w(password) );
++
++    /* with the result as the input */
++    dialog.old_user = L"user";
++    dialog.user = L"domain\\other";
++    thread = start_dialog_thread( &dialog );
++    ret = CredUIPromptForWindowsCredentialsA( &infoA, 0, &package, buffer, size, &buffer, &size, NULL, 0 );
++    wait_dialog_thread( thread );
++    ok( !ret, "got %lu\n", ret );
++    ok( !dialog.check_state, "got %lu\n", dialog.check_state );
++    user_len = ARRAY_SIZE(user);
++    password_len = ARRAY_SIZE(password);
++    ret = CredUnPackAuthenticationBufferW( 0, buffer, size, user, &user_len, NULL, NULL, password, &password_len );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !wcscmp( user, L"domain\\other" ), "got %s\n", wine_dbgstr_w(user) );
++    CoTaskMemFree( buffer );
++
++    dialog.old_user = NULL;
++    dialog.cancel = TRUE;
++    buffer = (void *)0xdeadbeef;
++    thread = start_dialog_thread( &dialog );
++    ret = CredUIPromptForWindowsCredentialsW( &info, 0, &package, NULL, 0, &buffer, &size, NULL, CREDUIWIN_GENERIC );
++    wait_dialog_thread( thread );
++    ok( ret == ERROR_CANCELLED, "got %lu\n", ret );
++    ok( !buffer && !size, "got %p, %lu\n", buffer, size );
++
++    dialog.cancel = FALSE;
++    id = NULL;
++    save = FALSE;
++    thread = start_dialog_thread( &dialog );
++    ret = SspiPromptForCredentialsA( "winetesttarget", &infoA, 0, "Negotiate", NULL, (void **)&id, &save, SSPIPFC_CREDPROV_DO_NOT_SAVE );
++    wait_dialog_thread( thread );
++    ok( !ret, "got %lu\n", ret );
++    ok( id != NULL, "no identity\n" );
++    if (id)
++    {
++        ok( !wcscmp( id->Domain, L"domain" ), "got %s\n", wine_dbgstr_w(id->Domain) );
++        ok( !wcscmp( id->User, L"other" ), "got %s\n", wine_dbgstr_w(id->User) );
++        if (pSspiFreeAuthIdentity) pSspiFreeAuthIdentity( id );
++    }
++}
++
++/* run the command line prompt with redirected input */
++static DWORD prompt_cmdline( const char *input, const WCHAR *target, WCHAR *user, WCHAR *password, BOOL *save, DWORD flags, char *output )
++{
++    HANDLE in_read, in_write, out_read, out_write, old_in = GetStdHandle( STD_INPUT_HANDLE ), old_out = GetStdHandle( STD_OUTPUT_HANDLE );
++    DWORD ret, count;
++
++    CreatePipe( &in_read, &in_write, NULL, 4096 );
++    CreatePipe( &out_read, &out_write, NULL, 4096 );
++    WriteFile( in_write, input, strlen( input ), &count, NULL );
++    CloseHandle( in_write );
++    SetStdHandle( STD_INPUT_HANDLE, in_read );
++    SetStdHandle( STD_OUTPUT_HANDLE, out_write );
++    ret = CredUICmdLinePromptForCredentialsW( target, NULL, 0, user, 256, password, 256, save, flags );
++    SetStdHandle( STD_INPUT_HANDLE, old_in );
++    SetStdHandle( STD_OUTPUT_HANDLE, old_out );
++    CloseHandle( in_read );
++    CloseHandle( out_write );
++    if (!ReadFile( out_read, output, 1023, &count, NULL )) count = 0;
++    output[count] = 0;
++    CloseHandle( out_read );
++    return ret;
++}
++
++static void test_cmdline(void)
++{
++    WCHAR user[256], password[256];
++    char userA[256], passwordA[256], output[1024];
++    CREDENTIALW *cred;
++    INPUT_RECORD rec[2];
++    HANDLE console;
++    DWORD ret, count;
++    const char *p;
++    BOOL save;
++
++    user[0] = password[0] = 0;
++    save = FALSE;
++    ret = prompt_cmdline( "user\r\npass word\r\ny\r\n", L"winetesttarget", user, password, &save,
++                          CREDUI_FLAGS_DO_NOT_PERSIST | CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX, output );
++    ok( !ret, "got %lu\n", ret );
++    ok( !wcscmp( user, L"winetesttarget\\user" ), "got %s\n", wine_dbgstr_w(user) );
++    ok( !wcscmp( password, L"pass word" ), "got %s\n", wine_dbgstr_w(password) );
++    ok( save == TRUE, "got %d\n", save );
++    ok( strstr( output, "winetesttarget" ) != NULL, "got %s\n", output );
++    ok( strstr( output, "pass word" ) == NULL, "got %s\n", output );
++
++    /* only the password; the names are checked */
++    wcscpy( user, L"domain\\given" );
++    password[0] = 0;
++    ret = prompt_cmdline( "secret\n", L"winetesttarget", user, password, NULL, CREDUI_FLAGS_DO_NOT_PERSIST, output );
++    ok( !ret, "got %lu\n", ret );
++    ok( !wcscmp( user, L"domain\\given" ), "got %s\n", wine_dbgstr_w(user) );
++    ok( !wcscmp( password, L"secret" ), "got %s\n", wine_dbgstr_w(password) );
++    user[0] = password[0] = 0;
++    ret = prompt_cmdline( "\n\\\nuser@domain\nsecret", L"winetesttarget", user, password, NULL, CREDUI_FLAGS_DO_NOT_PERSIST, output );
++    ok( !ret, "got %lu\n", ret );
++    ok( !wcscmp( user, L"user@domain" ), "got %s\n", wine_dbgstr_w(user) );
++
++    /* storing */
++    user[0] = password[0] = 0;
++    save = TRUE;
++    ret = prompt_cmdline( "user\nsecret\nn\n", L"winetesttarget", user, password, &save, CREDUI_FLAGS_GENERIC_CREDENTIALS, output );
++    ok( !ret, "got %lu\n", ret );
++    ok( save == FALSE, "got %d\n", save );
++    ok( !CredReadW( L"winetesttarget", CRED_TYPE_GENERIC, 0, &cred ), "credential was stored\n" );
++    user[0] = password[0] = 0;
++    ret = prompt_cmdline( "user\nsecret\ny\n", L"winetesttarget", user, password, &save, CREDUI_FLAGS_GENERIC_CREDENTIALS, output );
++    ok( !ret, "got %lu\n", ret );
++    ok( save == TRUE, "got %d\n", save );
++    ok( !wcscmp( user, L"user" ), "got %s\n", wine_dbgstr_w(user) );
++    user[0] = password[0] = 0;
++    ret = prompt_cmdline( "", L"winetesttarget", user, password, &save, CREDUI_FLAGS_GENERIC_CREDENTIALS, output );
++    ok( !ret, "got %lu\n", ret );
++    ok( !wcscmp( password, L"secret" ), "got %s\n", wine_dbgstr_w(password) );
++    CredDeleteW( L"winetesttarget", CRED_TYPE_GENERIC, 0 );
++
++    user[0] = password[0] = 0;
++    ret = prompt_cmdline( "", L"winetesttarget", user, password, &save, CREDUI_FLAGS_GENERIC_CREDENTIALS, output );
++    ok( ret == ERROR_CANCELLED, "got %lu\n", ret );
++
++    ret = CredUICmdLinePromptForCredentialsW( L"winetesttarget", NULL, 0, user, 256, password, 256, NULL, CREDUI_FLAGS_ALWAYS_SHOW_UI );
++    ok( ret == ERROR_INVALID_FLAGS, "got %lu\n", ret );
++    ret = CredUICmdLinePromptForCredentialsA( NULL, NULL, 0, userA, 256, passwordA, 256, NULL, CREDUI_FLAGS_DO_NOT_PERSIST );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++
++    /* with a real console */
++    console = CreateFileW( L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
++    if (console == INVALID_HANDLE_VALUE && AllocConsole())
++        console = CreateFileW( L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
++    if (console == INVALID_HANDLE_VALUE)
++    {
++        skip( "no console\n" );
++        return;
++    }
++    memset( rec, 0, sizeof(rec) );
++    rec[0].EventType = rec[1].EventType = KEY_EVENT;
++    rec[0].Event.KeyEvent.bKeyDown = TRUE;
++    rec[0].Event.KeyEvent.wRepeatCount = rec[1].Event.KeyEvent.wRepeatCount = 1;
++    for (p = "me\rgeheim\r"; *p; p++)
++    {
++        rec[0].Event.KeyEvent.uChar.UnicodeChar = rec[1].Event.KeyEvent.uChar.UnicodeChar = *p;
++        rec[0].Event.KeyEvent.wVirtualKeyCode = rec[1].Event.KeyEvent.wVirtualKeyCode = *p == '\r' ? VK_RETURN : VkKeyScanA( *p ) & 0xff;
++        WriteConsoleInputW( console, rec, 2, &count );
++    }
++    {
++        HANDLE old_in = GetStdHandle( STD_INPUT_HANDLE );
++        SetStdHandle( STD_INPUT_HANDLE, console );
++        userA[0] = passwordA[0] = 0;
++        ret = CredUICmdLinePromptForCredentialsA( "winetesttarget", NULL, 0, userA, 256, passwordA, 256, NULL,
++                                                  CREDUI_FLAGS_DO_NOT_PERSIST | CREDUI_FLAGS_GENERIC_CREDENTIALS );
++        ok( !ret, "got %lu\n", ret );
++        ok( !strcmp( userA, "me" ), "got %s\n", userA );
++        ok( !strcmp( passwordA, "geheim" ), "got %s\n", passwordA );
++        SetStdHandle( STD_INPUT_HANDLE, old_in );
++    }
++    CloseHandle( console );
++}
++
++static void test_sspi_context(void)
++{
++    SEC_WINNT_CREDUI_CONTEXT *context = (void *)0xdeadbeef;
++    UCHAR data[4] = {0};
++    SECURITY_STATUS status;
++
++    status = SspiUnmarshalCredUIContext( data, sizeof(data), &context );
++    ok( status < 0, "got %#lx\n", status );
++    status = SspiUpdateCredentials( NULL, NULL, 0, NULL );
++    ok( status < 0, "got %#lx\n", status );
++
++    ok( SspiIsPromptingNeeded( SEC_E_LOGON_DENIED ), "got FALSE\n" );
++    ok( SspiIsPromptingNeeded( SEC_E_NO_CREDENTIALS ), "got FALSE\n" );
++    ok( !SspiIsPromptingNeeded( SEC_E_OK ), "got TRUE\n" );
++    ok( !SspiIsPromptingNeeded( SEC_E_INVALID_TOKEN ), "got TRUE\n" );
++}
++
+ START_TEST(credui)
+ {
+     HMODULE hcredui = GetModuleHandleA( "credui.dll" ), hsecur32 = LoadLibraryA( "secur32.dll" );
+@@ -202,6 +679,12 @@ START_TEST(credui)
+ 
+     test_CredUIPromptForCredentials();
+     test_SspiPromptForCredentials();
++    test_auth_buffer();
++    test_CredUIParseUserName();
++    test_sso();
++    test_dialogs();
++    test_cmdline();
++    test_sspi_context();
+ 
+     FreeLibrary( hsecur32 );
+ }
+diff --git a/include/sspi.h b/include/sspi.h
+index fc17e69d..3a08e0dd 100644
+--- a/include/sspi.h
++++ b/include/sspi.h
+@@ -149,6 +149,37 @@ typedef struct _SEC_WINNT_AUTH_IDENTITY_EX2 {
+ 
+ typedef void *PSEC_WINNT_AUTH_IDENTITY_OPAQUE;
+ 
++typedef struct _SEC_WINNT_CREDUI_CONTEXT_VECTOR
++{
++    ULONG  CredUIContextArrayOffset;
++    USHORT CredUIContextCount;
++} SEC_WINNT_CREDUI_CONTEXT_VECTOR, *PSEC_WINNT_CREDUI_CONTEXT_VECTOR;
++
++typedef struct _CREDUIWIN_MARSHALED_CONTEXT
++{
++    GUID   StructureType;
++    USHORT cbHeaderLength;
++    LUID   LogonId;
++    GUID   MarshaledDataType;
++    ULONG  MarshaledDataOffset;
++    USHORT MarshaledDataLength;
++} CREDUIWIN_MARSHALED_CONTEXT, *PCREDUIWIN_MARSHALED_CONTEXT;
++
++typedef struct _SEC_WINNT_CREDUI_CONTEXT
++{
++    USHORT                          cbHeaderLength;
++    HANDLE                          CredUIContextHandle;
++    void                           *UIInfo;
++    ULONG                           dwAuthError;
++    PSEC_WINNT_AUTH_IDENTITY_OPAQUE pInputAuthIdentity;
++    struct _UNICODE_STRING         *TargetName;
++} SEC_WINNT_CREDUI_CONTEXT, *PSEC_WINNT_CREDUI_CONTEXT;
++
++SECURITY_STATUS SEC_ENTRY SspiGetCredUIContext(HANDLE,GUID *,LUID *,PSEC_WINNT_CREDUI_CONTEXT_VECTOR *,HANDLE *);
++BOOLEAN SEC_ENTRY SspiIsPromptingNeeded(ULONG);
++SECURITY_STATUS SEC_ENTRY SspiUnmarshalCredUIContext(PUCHAR,ULONG,PSEC_WINNT_CREDUI_CONTEXT *);
++SECURITY_STATUS SEC_ENTRY SspiUpdateCredentials(HANDLE,GUID *,ULONG,PUCHAR);
++
+ SECURITY_STATUS SEC_ENTRY SspiEncodeAuthIdentityAsStrings(
+     PSEC_WINNT_AUTH_IDENTITY_OPAQUE, PCWSTR *, PCWSTR *, PCWSTR *);
+ 
+diff --git a/include/wincred.h b/include/wincred.h
+index af5f18e0..43b779f0 100644
+--- a/include/wincred.h
++++ b/include/wincred.h
+@@ -248,6 +248,21 @@ typedef struct _BINARY_BLOB_CREDENTIAL_INFO
+ #define CREDUI_FLAGS_USERNAME_TARGET_CREDENTIALS    0x00080000
+ #define CREDUI_FLAGS_KEEP_USERNAME                  0x00100000
+ 
++#define CREDUIWIN_GENERIC                0x00000001
++#define CREDUIWIN_CHECKBOX               0x00000002
++#define CREDUIWIN_AUTHPACKAGE_ONLY       0x00000010
++#define CREDUIWIN_IN_CRED_ONLY           0x00000020
++#define CREDUIWIN_ENUMERATE_ADMINS       0x00000100
++#define CREDUIWIN_ENUMERATE_CURRENT_USER 0x00000200
++#define CREDUIWIN_SECURE_PROMPT          0x00001000
++#define CREDUIWIN_PREPROMPTING           0x00002000
++#define CREDUIWIN_PACK_32_WOW            0x10000000
++
++#define CRED_PACK_PROTECTED_CREDENTIALS   0x00000001
++#define CRED_PACK_WOW_BUFFER              0x00000002
++#define CRED_PACK_GENERIC_CREDENTIALS     0x00000004
++#define CRED_PACK_ID_PROVIDER_CREDENTIALS 0x00000008
++
+ /* flags for CredWrite and CredWriteDomainCredentials */
+ #define CRED_PRESERVE_CREDENTIAL_BLOB               0x00000001
+ 
+@@ -315,8 +330,12 @@ WINADVAPI BOOL  WINAPI CredWriteDomainCredentialsA(PCREDENTIAL_TARGET_INFORMATIO
+ WINADVAPI BOOL  WINAPI CredWriteDomainCredentialsW(PCREDENTIAL_TARGET_INFORMATIONW,PCREDENTIALW,DWORD);
+ #define                CredWriteDomainCredentials WINELIB_NAME_AW(CredWriteDomainCredentials)
+ 
++CREDUIAPI BOOL  WINAPI CredPackAuthenticationBufferA(DWORD,LPSTR,LPSTR,PBYTE,DWORD *);
+ CREDUIAPI BOOL  WINAPI CredPackAuthenticationBufferW(DWORD,LPWSTR,LPWSTR,PBYTE,DWORD *);
++#define                CredPackAuthenticationBuffer WINELIB_NAME_AW(CredPackAuthenticationBuffer)
++CREDUIAPI BOOL  WINAPI CredUnPackAuthenticationBufferA(DWORD,PVOID,DWORD,LPSTR,DWORD *,LPSTR,DWORD *,LPSTR,DWORD *);
+ CREDUIAPI BOOL  WINAPI CredUnPackAuthenticationBufferW(DWORD,PVOID,DWORD,LPWSTR,DWORD *,LPWSTR,DWORD *,LPWSTR,DWORD *);
++#define                CredUnPackAuthenticationBuffer WINELIB_NAME_AW(CredUnPackAuthenticationBuffer)
+ CREDUIAPI DWORD WINAPI CredUICmdLinePromptForCredentialsW(PCWSTR,PCtxtHandle,DWORD,PWSTR,ULONG,PWSTR,ULONG,PBOOL,DWORD);
+ CREDUIAPI DWORD WINAPI CredUICmdLinePromptForCredentialsA(PCSTR,PCtxtHandle,DWORD,PSTR,ULONG,PSTR,ULONG,PBOOL,DWORD);
+ #define                CredUICmdLinePromptForCredentials WINELIB_NAME_AW(CredUICmdLinePromptForCredentials)
+@@ -329,6 +348,8 @@ CREDUIAPI DWORD WINAPI CredUIParseUserNameA(PCSTR,PSTR,ULONG,PSTR,ULONG);
+ CREDUIAPI DWORD WINAPI CredUIPromptForCredentialsW(PCREDUI_INFOW,PCWSTR,PCtxtHandle,DWORD,PWSTR,ULONG,PWSTR,ULONG,PBOOL,DWORD);
+ CREDUIAPI DWORD WINAPI CredUIPromptForCredentialsA(PCREDUI_INFOA,PCSTR,PCtxtHandle,DWORD,PSTR,ULONG,PSTR,ULONG,PBOOL,DWORD);
+ #define                CredUIPromptForCredentials WINELIB_NAME_AW(CredUIPromptForCredentials)
++CREDUIAPI DWORD WINAPI CredUIPromptForWindowsCredentialsA(PCREDUI_INFOA,DWORD,ULONG *,LPCVOID,ULONG,LPVOID *, ULONG *, BOOL *,
++                                                          DWORD);
+ CREDUIAPI DWORD WINAPI CredUIPromptForWindowsCredentialsW(PCREDUI_INFOW,DWORD,ULONG *,LPCVOID,ULONG,LPVOID *, ULONG *, BOOL *,
+                                                 DWORD);
+ CREDUIAPI DWORD WINAPI CredUIStoreSSOCredW(PCWSTR,PCWSTR,PCWSTR,BOOL);
+-- 
+2.43.0
+

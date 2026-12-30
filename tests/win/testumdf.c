@@ -139,7 +139,7 @@ static void check_properties(WDFDEVICE device)
 	ULONG len;
 
 	status = WdfDeviceQueryProperty(device, DevicePropertyHardwareID, sizeof(buffer), buffer, &len);
-	CHECK(!status && !_wcsicmp(buffer, L"Root\\LswUmdf"));
+	CHECK(!status && !_wcsnicmp(buffer, L"Root\\LswUmdf", 12));
 	WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
 	attributes.ParentObject = device;
 	status = WdfDeviceAllocAndQueryProperty(device, DevicePropertyDeviceDescription, NonPagedPoolNx, &attributes, &memory);

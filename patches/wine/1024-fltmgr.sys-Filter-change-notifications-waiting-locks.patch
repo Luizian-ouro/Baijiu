@@ -1,0 +1,2288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 11:09:16 +0000
+Subject: [PATCH] fltmgr.sys: Filter change notifications, waiting locks and
+ the I/O of filters.
+
+File system filters didn't see requests for notifications about directories.
+A program that asked for a lock with an overlapped request had to wait
+until it got it if a filter was interested in locks. And what a filter did with files
+itself was seen by no other filter, while on Windows those below it see that.
+
+The first two are operations that may take as long as they like, during which
+the program goes on. ntdll now has all of such an operation done by the filter
+manager, with a new request, ioctl_for_file: an ioctl for the device of
+the filter manager, whose async belongs to the file. So the result, the event, the
+completion port, cancelling and the end of the thread work as for any other
+operation of the file, after the filters have seen the result. When the last
+handle of a program is closed, the server cancels the operation, and says so
+with it, because notifications end with STATUS_NOTIFY_CLEANUP then. They do
+now without filters, too, instead of STATUS_HANDLES_CLOSED.
+
+FltReadFile(), FltCreateFile() and the others that work for an instance now call
+the callbacks of the instances below it first. Operations that wait are
+handed over with FLTFL_POST_OPERATION_DRAINING when an instance is detached,
+and an instance cannot get a callback any more after its teardown.
+
+This also fixes that the filter manager took handles of any type for files,
+because the variable with the type of file objects was never set, and a
+leak for each operation that no filter wanted to see.
+
+Changes the protocol: a new request at the end, and a member of irp_params that
+was padding before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/fltmgr.sys/context.c           |   1 +
+ dlls/fltmgr.sys/file.c              | 299 +++++++++------
+ dlls/fltmgr.sys/fltmgr_private.h    |  43 ++-
+ dlls/fltmgr.sys/main.c              |  24 +-
+ dlls/fltmgr.sys/operation.c         | 563 ++++++++++++++++++++++++++--
+ dlls/ntdll/unix/file.c              |  75 +++-
+ dlls/ntdll/unix/filter.c            |  65 ++++
+ dlls/ntdll/unix/unix_private.h      |  16 +
+ dlls/ntoskrnl.exe/file.c            |   9 +-
+ dlls/ntoskrnl.exe/ntoskrnl.c        |  19 +-
+ dlls/ntoskrnl.exe/ntoskrnl.exe.spec |   4 +-
+ include/wine/file_filter.h          |  16 +-
+ server/async.c                      |  19 +-
+ server/change.c                     |   2 +
+ server/device.c                     |  75 +++-
+ server/fd.c                         |  24 ++
+ server/file.h                       |   6 +
+ server/handle.c                     |   4 +
+ server/protocol.def                 |  14 +-
+ 19 files changed, 1090 insertions(+), 188 deletions(-)
+
+diff --git a/dlls/fltmgr.sys/context.c b/dlls/fltmgr.sys/context.c
+index 3f996139..f5d703c3 100644
+--- a/dlls/fltmgr.sys/context.c
++++ b/dlls/fltmgr.sys/context.c
+@@ -742,6 +742,7 @@ static void free_file( struct file *file )
+     release_object( file->volume );
+     if (file->thread) ObDereferenceObject( file->thread );
+     if (file->dir_handle) ZwClose( file->dir_handle );
++    release_object( file->opener );
+     free( file->dir_position );
+     free( file );
+ }
+diff --git a/dlls/fltmgr.sys/file.c b/dlls/fltmgr.sys/file.c
+index 85b9b40b..eb444483 100644
+--- a/dlls/fltmgr.sys/file.c
++++ b/dlls/fltmgr.sys/file.c
+@@ -21,7 +21,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(fltmgr);
+ 
+-/* What filters do themselves doesn't pass any filters: ntdll doesn't ask in the processes of drivers. */
++/* What drivers do with the functions of the system doesn't pass any filters: ntdll doesn't ask in their processes.
++ * The functions here show it to the filters below the one that calls them, see perform_filtered_io(). */
+ 
+ /* get the NT path of a file */
+ WCHAR *get_file_path( struct file *file )
+@@ -76,9 +77,40 @@ void *get_buffer( void *buffer, MDL *mdl )
+     return mdl ? MmGetSystemAddressForMdlSafe( mdl, NormalPagePriority ) : buffer;
+ }
+ 
++static void set_waiting( struct operation *op, BOOL waiting )
++{
++    EnterCriticalSection( &fltmgr_cs );
++    op->waiting = waiting;
++    LeaveCriticalSection( &fltmgr_cs );
++}
++
++/* Wait until the host system has finished an operation, or until nobody wants to have the result any longer. */
++static NTSTATUS wait_io( struct operation *op, HANDLE handle, HANDLE event, IO_STATUS_BLOCK *io )
++{
++    IO_STATUS_BLOCK cancel_io;
++    void *objs[2];
++
++    become_async( op );
++    if (ObReferenceObjectByHandle( event, SYNCHRONIZE, event_object_type, KernelMode, &objs[0], NULL ))
++    {
++        ZwWaitForSingleObject( event, FALSE, NULL );
++        return io->Status;
++    }
++    objs[1] = &op->cancel_event;
++    set_waiting( op, TRUE );
++    if (KeWaitForMultipleObjects( 2, objs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL ) == STATUS_WAIT_1)
++    {
++        ZwCancelIoFileEx( handle, io, &cancel_io );
++        KeWaitForSingleObject( objs[0], Executive, KernelMode, FALSE, NULL );
++    }
++    set_waiting( op, FALSE );
++    ObDereferenceObject( objs[0] );
++    return io->Status;
++}
++
+ /* Read or write.  The buffer may belong to the program, which the host system cannot reach. */
+-static NTSTATUS read_write( HANDLE handle, HANDLE event, IO_STATUS_BLOCK *io, void *buffer, ULONG size,
+-                            LARGE_INTEGER *offset, ULONG key, BOOL write )
++static NTSTATUS read_write( struct operation *op, HANDLE handle, HANDLE event, IO_STATUS_BLOCK *io,
++                            void *buffer, ULONG size, LARGE_INTEGER *offset, ULONG key, BOOL write )
+ {
+     NTSTATUS status;
+     void *copy;
+@@ -87,13 +119,7 @@ static NTSTATUS read_write( HANDLE handle, HANDLE event, IO_STATUS_BLOCK *io, vo
+     if (write) memcpy( copy, buffer, size );
+     if (write) status = ZwWriteFile( handle, event, NULL, NULL, io, copy, size, offset, key ? &key : NULL );
+     else status = NtReadFile( handle, event, NULL, NULL, io, copy, size, offset, key ? &key : NULL );
+-    if (status == STATUS_PENDING)
+-    {
+-        KeLeaveCriticalRegion();
+-        ZwWaitForSingleObject( event, FALSE, NULL );
+-        KeEnterCriticalRegion();
+-        status = io->Status;
+-    }
++    if (status == STATUS_PENDING) status = wait_io( op, handle, event, io );
+     if (!write && !NT_ERROR( status )) memcpy( buffer, copy, min( size, io->Information ));
+     free( copy );
+     return status;
+@@ -103,13 +129,20 @@ static ACCESS_MASK get_access( const FLT_IO_PARAMETER_BLOCK *iopb )
+ {
+     switch (iopb->MajorFunction)
+     {
+-    case IRP_MJ_READ:              return FILE_READ_DATA;
+-    case IRP_MJ_WRITE:             return FILE_WRITE_DATA;
+-    case IRP_MJ_FLUSH_BUFFERS:     return FILE_WRITE_DATA;
+-    default:                       return MAXIMUM_ALLOWED;
++    case IRP_MJ_READ:                     return FILE_READ_DATA;
++    case IRP_MJ_WRITE:                    return FILE_WRITE_DATA;
++    case IRP_MJ_FLUSH_BUFFERS:            return FILE_WRITE_DATA;
++    case IRP_MJ_DIRECTORY_CONTROL:        return FILE_LIST_DIRECTORY;
++    case IRP_MJ_QUERY_VOLUME_INFORMATION: return FILE_READ_ATTRIBUTES;
++    default:                              return MAXIMUM_ALLOWED;
+     }
+ }
+ 
++BOOL is_rename_class( FILE_INFORMATION_CLASS class )
++{
++    return class == FileRenameInformation || class == FileRenameInformationEx;
++}
++
+ /***********************************************************************
+  *           update_dir_position
+  *
+@@ -235,8 +268,10 @@ static NTSTATUS get_dir_handle( FILE_OBJECT *object, BOOL restart, HANDLE *ret )
+  */
+ void perform_io( PFLT_CALLBACK_DATA data )
+ {
+-    FLT_IO_PARAMETER_BLOCK *iopb = data->Iopb;
+-    FLT_PARAMETERS *params = &iopb->Parameters;
++    struct operation *op = operation_from_data( data );
++    const FLT_IO_PARAMETER_BLOCK *iopb = data->Iopb;
++    const FLT_PARAMETERS *params = &iopb->Parameters;
++    BOOL dir_query = iopb->MajorFunction == IRP_MJ_DIRECTORY_CONTROL && iopb->MinorFunction == IRP_MN_QUERY_DIRECTORY;
+     HANDLE handle = 0, dir, event = 0;
+     IO_STATUS_BLOCK io;
+     LARGE_INTEGER offset;
+@@ -244,9 +279,9 @@ void perform_io( PFLT_CALLBACK_DATA data )
+     ULONG code, key;
+     void *in, *out;
+ 
+-    io.Status = STATUS_SUCCESS;
++    io.Status = STATUS_CANCELLED;  /* it is not always written if a request that waits is canceled */
+     io.Information = 0;
+-    if (iopb->MajorFunction != IRP_MJ_DIRECTORY_CONTROL &&
++    if ((!dir_query || op->own_position) &&
+         (status = open_file( iopb->TargetFileObject, get_access( iopb ), &handle )))
+         goto done;
+     if ((status = ZwCreateEvent( &event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE )))
+@@ -257,7 +292,7 @@ void perform_io( PFLT_CALLBACK_DATA data )
+     case IRP_MJ_READ:
+     case IRP_MJ_WRITE:
+         offset = params->Read.ByteOffset;
+-        status = read_write( handle, event, &io, get_buffer( params->Read.ReadBuffer, params->Read.MdlAddress ),
++        status = read_write( op, handle, event, &io, get_buffer( params->Read.ReadBuffer, params->Read.MdlAddress ),
+                              params->Read.Length, &offset, params->Read.Key, iopb->MajorFunction == IRP_MJ_WRITE );
+         break;
+     case IRP_MJ_QUERY_INFORMATION:
+@@ -269,6 +304,8 @@ void perform_io( PFLT_CALLBACK_DATA data )
+         status = NtSetInformationFile( handle, &io, params->SetFileInformation.InfoBuffer,
+                                        params->SetFileInformation.Length,
+                                        params->SetFileInformation.FileInformationClass );
++        if (!NT_ERROR( status ) && op->file && is_rename_class( params->SetFileInformation.FileInformationClass ))
++            update_file_path( op->file );
+         break;
+     case IRP_MJ_QUERY_VOLUME_INFORMATION:
+         status = NtQueryVolumeInformationFile( handle, &io, params->QueryVolumeInformation.VolumeBuffer,
+@@ -279,12 +316,33 @@ void perform_io( PFLT_CALLBACK_DATA data )
+         status = NtFlushBuffersFile( handle, &io );
+         break;
+     case IRP_MJ_DIRECTORY_CONTROL:
+-        if (iopb->MinorFunction != IRP_MN_QUERY_DIRECTORY)
++        if (iopb->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY)
++        {
++            ULONG size = params->DirectoryControl.NotifyDirectory.Length;
++
++            if (!(out = malloc( size + 1 )))
++            {
++                status = STATUS_NO_MEMORY;
++                break;
++            }
++            status = NtNotifyChangeDirectoryFile( handle, event, NULL, NULL, &io, size ? out : NULL, size,
++                                                  params->DirectoryControl.NotifyDirectory.CompletionFilter,
++                                                  !!(iopb->OperationFlags & SL_WATCH_TREE) );
++            if (status == STATUS_PENDING) status = wait_io( op, handle, event, &io );
++            if (!NT_ERROR( status ) && io.Information &&
++                !copy_user_data( get_buffer( params->DirectoryControl.NotifyDirectory.DirectoryBuffer,
++                                             params->DirectoryControl.NotifyDirectory.MdlAddress ),
++                                 out, min( size, io.Information ))) status = STATUS_ACCESS_VIOLATION;
++            free( out );
++            break;
++        }
++        if (!dir_query)
+         {
+             status = STATUS_INVALID_DEVICE_REQUEST;
+             break;
+         }
+-        if ((status = get_dir_handle( iopb->TargetFileObject, !!(iopb->OperationFlags & SL_RESTART_SCAN), &dir ))) break;
++        if (op->own_position) dir = handle;
++        else if ((status = get_dir_handle( iopb->TargetFileObject, !!(iopb->OperationFlags & SL_RESTART_SCAN), &dir ))) break;
+         if (!(out = malloc( params->DirectoryControl.QueryDirectory.Length + 1 )))
+         {
+             status = STATUS_NO_MEMORY;
+@@ -330,11 +388,7 @@ void perform_io( PFLT_CALLBACK_DATA data )
+         status = STATUS_NOT_SUPPORTED;
+         break;
+     }
+-    if (status == STATUS_PENDING)
+-    {
+-        ZwWaitForSingleObject( event, FALSE, NULL );
+-        status = io.Status;
+-    }
++    if (status == STATUS_PENDING) status = wait_io( op, handle, event, &io );
+ 
+ done:
+     TRACE( "operation %#x: %lx, %Iu bytes\n", iopb->MajorFunction, status, io.Information );
+@@ -393,6 +447,8 @@ void WINAPI FltReuseCallbackData( PFLT_CALLBACK_DATA data )
+     data->Iopb->OperationFlags = 0;
+     data->IoStatus.Status      = STATUS_SUCCESS;
+     data->IoStatus.Information = 0;
++    operation_from_data( data )->canceled = FALSE;
++    KeClearEvent( &operation_from_data( data )->cancel_event );
+ }
+ 
+ /***********************************************************************
+@@ -400,7 +456,7 @@ void WINAPI FltReuseCallbackData( PFLT_CALLBACK_DATA data )
+  */
+ void WINAPI FltPerformSynchronousIo( PFLT_CALLBACK_DATA data )
+ {
+-    perform_io( data );
++    perform_filtered_io( data, data->Iopb->TargetInstance, FLTFL_CALLBACK_DATA_GENERATED_IO );
+ }
+ 
+ /***********************************************************************
+@@ -409,7 +465,7 @@ void WINAPI FltPerformSynchronousIo( PFLT_CALLBACK_DATA data )
+ void WINAPI FltReissueSynchronousIo( PFLT_INSTANCE instance, PFLT_CALLBACK_DATA data )
+ {
+     data->Flags |= FLTFL_CALLBACK_DATA_REISSUED_IO;
+-    perform_io( data );
++    perform_filtered_io( data, instance, FLTFL_CALLBACK_DATA_REISSUED_IO );
+     data->Flags &= ~(FLTFL_CALLBACK_DATA_REISSUED_IO | FLTFL_CALLBACK_DATA_DIRTY);
+ }
+ 
+@@ -427,7 +483,7 @@ static void WINAPI async_io_work( void *arg )
+     PFLT_INSTANCE instance = grab_object( copy.data->Iopb->TargetInstance );
+ 
+     free( io );
+-    perform_io( copy.data );
++    perform_filtered_io( copy.data, instance, FLTFL_CALLBACK_DATA_GENERATED_IO );
+     copy.callback( copy.data, copy.context );
+     remove_filter_thread( instance->filter );
+     release_object( instance );
+@@ -493,7 +549,7 @@ static NTSTATUS do_read_write( PFLT_INSTANCE instance, FILE_OBJECT *object, LARG
+         ZwClose( handle );
+         handle = 0;
+     }
+-    perform_io( data );
++    perform_filtered_io( data, instance, FLTFL_CALLBACK_DATA_GENERATED_IO );
+     status = data->IoStatus.Status;
+     if (!NT_ERROR( status ))
+     {
+@@ -551,23 +607,38 @@ NTSTATUS WINAPI FltWriteFileEx( PFLT_INSTANCE instance, PFILE_OBJECT object, LAR
+     return do_read_write( instance, object, offset, size, buffer, mdl, flags, ret_size, key ? *key : 0, callback, context, TRUE );
+ }
+ 
++/* Let the filters below an instance see what it asks for.  The operation is gone afterwards. */
++static NTSTATUS perform_generated_io( PFLT_INSTANCE instance, struct operation *op, ULONG *ret_size )
++{
++    NTSTATUS status;
++
++    op->data.Flags         = FLTFL_CALLBACK_DATA_IRP_OPERATION | FLTFL_CALLBACK_DATA_GENERATED_IO;
++    op->data.RequestorMode = KernelMode;
++    op->thread             = PsGetCurrentThread();
++    *(PETHREAD *)&op->data.Thread = op->thread;
++    ObReferenceObject( op->thread );
++    perform_filtered_io( &op->data, instance, FLTFL_CALLBACK_DATA_GENERATED_IO );
++    status = op->data.IoStatus.Status;
++    if (ret_size && !NT_ERROR( status )) *ret_size = op->data.IoStatus.Information;
++    release_operation( op );
++    return status;
++}
++
+ /***********************************************************************
+  *           FltQueryInformationFile   (FLTMGR.@)
+  */
+ NTSTATUS WINAPI FltQueryInformationFile( PFLT_INSTANCE instance, PFILE_OBJECT object, void *buffer, ULONG size,
+                                          FILE_INFORMATION_CLASS class, PULONG ret_size )
+ {
+-    IO_STATUS_BLOCK io;
+-    NTSTATUS status;
+-    HANDLE handle;
++    struct operation *op;
+ 
+     if (ret_size) *ret_size = 0;
+-    if ((status = open_file( object, FILE_READ_ATTRIBUTES, &handle ))) return status;
+-    io.Information = 0;
+-    status = NtQueryInformationFile( handle, &io, buffer, size, class );
+-    if (ret_size && !NT_ERROR( status )) *ret_size = io.Information;
+-    ZwClose( handle );
+-    return status;
++    if (!(op = alloc_operation( object ))) return STATUS_INSUFFICIENT_RESOURCES;
++    op->iopb.MajorFunction = IRP_MJ_QUERY_INFORMATION;
++    op->iopb.Parameters.QueryFileInformation.Length               = size;
++    op->iopb.Parameters.QueryFileInformation.FileInformationClass = class;
++    op->iopb.Parameters.QueryFileInformation.InfoBuffer           = buffer;
++    return perform_generated_io( instance, op, ret_size );
+ }
+ 
+ /***********************************************************************
+@@ -576,14 +647,16 @@ NTSTATUS WINAPI FltQueryInformationFile( PFLT_INSTANCE instance, PFILE_OBJECT ob
+ NTSTATUS WINAPI FltSetInformationFile( PFLT_INSTANCE instance, PFILE_OBJECT object, void *buffer, ULONG size,
+                                        FILE_INFORMATION_CLASS class )
+ {
+-    IO_STATUS_BLOCK io;
+-    NTSTATUS status;
+-    HANDLE handle;
++    struct operation *op;
+ 
+-    if ((status = open_file( object, MAXIMUM_ALLOWED, &handle ))) return status;
+-    status = NtSetInformationFile( handle, &io, buffer, size, class );
+-    ZwClose( handle );
+-    return status;
++    if (!(op = alloc_operation( object ))) return STATUS_INSUFFICIENT_RESOURCES;
++    op->iopb.MajorFunction = IRP_MJ_SET_INFORMATION;
++    op->iopb.Parameters.SetFileInformation.Length               = size;
++    op->iopb.Parameters.SetFileInformation.FileInformationClass = class;
++    op->iopb.Parameters.SetFileInformation.InfoBuffer           = buffer;
++    if ((class == FileRenameInformation || class == FileLinkInformation) && size >= sizeof(FILE_RENAME_INFORMATION))
++        op->iopb.Parameters.SetFileInformation.ReplaceIfExists = ((FILE_RENAME_INFORMATION *)buffer)->ReplaceIfExists;
++    return perform_generated_io( instance, op, NULL );
+ }
+ 
+ /***********************************************************************
+@@ -593,17 +666,19 @@ NTSTATUS WINAPI FltQueryDirectoryFile( PFLT_INSTANCE instance, PFILE_OBJECT obje
+                                        FILE_INFORMATION_CLASS class, BOOLEAN single, PUNICODE_STRING name, BOOLEAN restart,
+                                        PULONG ret_size )
+ {
+-    IO_STATUS_BLOCK io;
+-    NTSTATUS status;
+-    HANDLE handle;
++    struct operation *op;
+ 
+     if (ret_size) *ret_size = 0;
+-    if ((status = open_file( object, FILE_LIST_DIRECTORY, &handle ))) return status;
+-    io.Information = 0;
+-    status = NtQueryDirectoryFile( handle, 0, NULL, NULL, &io, buffer, size, class, single, name, restart );
+-    if (ret_size && !NT_ERROR( status )) *ret_size = io.Information;
+-    ZwClose( handle );
+-    return status;
++    if (!(op = alloc_operation( object ))) return STATUS_INSUFFICIENT_RESOURCES;
++    op->own_position        = TRUE;
++    op->iopb.MajorFunction  = IRP_MJ_DIRECTORY_CONTROL;
++    op->iopb.MinorFunction  = IRP_MN_QUERY_DIRECTORY;
++    op->iopb.OperationFlags = (single ? SL_RETURN_SINGLE_ENTRY : 0) | (restart ? SL_RESTART_SCAN : 0);
++    op->iopb.Parameters.DirectoryControl.QueryDirectory.Length               = size;
++    op->iopb.Parameters.DirectoryControl.QueryDirectory.FileName             = name;
++    op->iopb.Parameters.DirectoryControl.QueryDirectory.FileInformationClass = class;
++    op->iopb.Parameters.DirectoryControl.QueryDirectory.DirectoryBuffer      = buffer;
++    return perform_generated_io( instance, op, ret_size );
+ }
+ 
+ /***********************************************************************
+@@ -674,17 +749,15 @@ NTSTATUS WINAPI FltSetQuotaInformationFile( PFLT_INSTANCE instance, PFILE_OBJECT
+ NTSTATUS WINAPI FltQueryVolumeInformationFile( PFLT_INSTANCE instance, PFILE_OBJECT object, void *buffer, ULONG size,
+                                                FS_INFORMATION_CLASS class, PULONG ret_size )
+ {
+-    IO_STATUS_BLOCK io;
+-    NTSTATUS status;
+-    HANDLE handle;
++    struct operation *op;
+ 
+     if (ret_size) *ret_size = 0;
+-    if ((status = open_file( object, FILE_READ_ATTRIBUTES, &handle ))) return status;
+-    io.Information = 0;
+-    status = NtQueryVolumeInformationFile( handle, &io, buffer, size, class );
+-    if (ret_size && !NT_ERROR( status )) *ret_size = io.Information;
+-    ZwClose( handle );
+-    return status;
++    if (!(op = alloc_operation( object ))) return STATUS_INSUFFICIENT_RESOURCES;
++    op->iopb.MajorFunction = IRP_MJ_QUERY_VOLUME_INFORMATION;
++    op->iopb.Parameters.QueryVolumeInformation.Length             = size;
++    op->iopb.Parameters.QueryVolumeInformation.FsInformationClass = class;
++    op->iopb.Parameters.QueryVolumeInformation.VolumeBuffer       = buffer;
++    return perform_generated_io( instance, op, ret_size );
+ }
+ 
+ static NTSTATUS open_root( PFLT_INSTANCE instance, HANDLE *handle )
+@@ -748,18 +821,15 @@ NTSTATUS WINAPI FltFlushBuffers2( PFLT_INSTANCE instance, PFILE_OBJECT object, U
+  */
+ NTSTATUS WINAPI FltFlushBuffers( PFLT_INSTANCE instance, PFILE_OBJECT object )
+ {
+-    IO_STATUS_BLOCK io;
+-    NTSTATUS status;
+-    HANDLE handle;
++    struct operation *op;
+ 
+-    if ((status = open_file( object, FILE_WRITE_DATA, &handle ))) return status;
+-    status = NtFlushBuffersFile( handle, &io );
+-    ZwClose( handle );
+-    return status;
++    if (!(op = alloc_operation( object ))) return STATUS_INSUFFICIENT_RESOURCES;
++    op->iopb.MajorFunction = IRP_MJ_FLUSH_BUFFERS;
++    return perform_generated_io( instance, op, NULL );
+ }
+ 
+-static NTSTATUS control_file( FILE_OBJECT *object, ULONG code, void *in, ULONG in_size, void *out, ULONG out_size,
+-                              ULONG *ret_size, BOOL fs )
++static NTSTATUS control_file( PFLT_INSTANCE instance, FILE_OBJECT *object, ULONG code, void *in, ULONG in_size,
++                              void *out, ULONG out_size, ULONG *ret_size, BOOL fs )
+ {
+     PFLT_CALLBACK_DATA data;
+     struct operation *op;
+@@ -787,12 +857,10 @@ static NTSTATUS control_file( FILE_OBJECT *object, ULONG code, void *in, ULONG i
+         release_operation( op );
+         return STATUS_INSUFFICIENT_RESOURCES;
+     }
+-    perform_io( data );
+-    if (!NT_ERROR( (status = data->IoStatus.Status) ))
+-    {
+-        if (op->system_buffer) memcpy( out, op->system_buffer, min( out_size, data->IoStatus.Information ));
+-        if (ret_size) *ret_size = data->IoStatus.Information;
+-    }
++    InterlockedIncrement( &op->ref );  /* for the results */
++    status = perform_generated_io( instance, op, ret_size );
++    if (!NT_ERROR( status ) && op->system_buffer)
++        memcpy( out, op->system_buffer, min( out_size, data->IoStatus.Information ));
+     release_operation( op );
+     return status;
+ }
+@@ -803,7 +871,7 @@ static NTSTATUS control_file( FILE_OBJECT *object, ULONG code, void *in, ULONG i
+ NTSTATUS WINAPI FltFsControlFile( PFLT_INSTANCE instance, PFILE_OBJECT object, ULONG code, void *in, ULONG in_size,
+                                   void *out, ULONG out_size, PULONG ret_size )
+ {
+-    return control_file( object, code, in, in_size, out, out_size, ret_size, TRUE );
++    return control_file( instance, object, code, in, in_size, out, out_size, ret_size, TRUE );
+ }
+ 
+ /***********************************************************************
+@@ -812,7 +880,7 @@ NTSTATUS WINAPI FltFsControlFile( PFLT_INSTANCE instance, PFILE_OBJECT object, U
+ NTSTATUS WINAPI FltDeviceIoControlFile( PFLT_INSTANCE instance, PFILE_OBJECT object, ULONG code, void *in, ULONG in_size,
+                                         void *out, ULONG out_size, PULONG ret_size )
+ {
+-    return control_file( object, code, in, in_size, out, out_size, ret_size, FALSE );
++    return control_file( instance, object, code, in, in_size, out, out_size, ret_size, FALSE );
+ }
+ 
+ /***********************************************************************
+@@ -895,7 +963,7 @@ NTSTATUS WINAPI FltTagFile( PFLT_INSTANCE instance, PFILE_OBJECT object, ULONG t
+     buffer->ReparseDataLength = size;
+     if (guid) buffer->ReparseGuid = *guid;
+     memcpy( (char *)buffer + header, data, size );
+-    status = control_file( object, FSCTL_SET_REPARSE_POINT, buffer, header + size, NULL, 0, NULL, TRUE );
++    status = control_file( instance, object, FSCTL_SET_REPARSE_POINT, buffer, header + size, NULL, 0, NULL, TRUE );
+     free( buffer );
+     return status;
+ }
+@@ -913,7 +981,7 @@ NTSTATUS WINAPI FltTagFileEx( PFLT_INSTANCE instance, PFILE_OBJECT object, ULONG
+     if (flags & ~REPARSE_DATA_EX_FLAG_GIVEN_TAG_OR_NONE) return STATUS_INVALID_PARAMETER;
+     if (old_tag || flags)
+     {
+-        status = control_file( object, FSCTL_GET_REPARSE_POINT, NULL, 0, buffer, sizeof(buffer), NULL, TRUE );
++        status = control_file( instance, object, FSCTL_GET_REPARSE_POINT, NULL, 0, buffer, sizeof(buffer), NULL, TRUE );
+         if (status == STATUS_NOT_A_REPARSE_POINT)
+         {
+             if (!(flags & REPARSE_DATA_EX_FLAG_GIVEN_TAG_OR_NONE)) return status;
+@@ -937,7 +1005,7 @@ NTSTATUS WINAPI FltUntagFile( PFLT_INSTANCE instance, PFILE_OBJECT object, ULONG
+     REPARSE_GUID_DATA_BUFFER buffer = { .ReparseTag = tag };
+ 
+     if (guid) buffer.ReparseGuid = *guid;
+-    return control_file( object, FSCTL_DELETE_REPARSE_POINT, &buffer,
++    return control_file( instance, object, FSCTL_DELETE_REPARSE_POINT, &buffer,
+                          guid ? offsetof( REPARSE_GUID_DATA_BUFFER, GenericReparseBuffer )
+                               : offsetof( REPARSE_GUID_DATA_BUFFER, ReparseGuid ), NULL, 0, NULL, TRUE );
+ }
+@@ -1051,6 +1119,31 @@ BOOLEAN WINAPI FltFastIoMdlWriteComplete( PFLT_INSTANCE instance, PFILE_OBJECT o
+     return FALSE;
+ }
+ 
++/* open a file without asking other filters */
++NTSTATUS open_new_file( const struct create_params *params, HANDLE *handle, IO_STATUS_BLOCK *io )
++{
++    OBJECT_ATTRIBUTES dir_attr = *params->attr;
++    UNICODE_STRING dir = *params->attr->ObjectName;
++    FILE_NETWORK_OPEN_INFORMATION info;
++    ULONG len, exists;
++    NTSTATUS status;
++
++    if (!(params->flags & IO_OPEN_TARGET_DIRECTORY))
++        return IoCreateFileEx( handle, params->access, params->attr, io, params->alloc_size, params->attributes,
++                               params->sharing, params->disposition, params->options, params->ea_buffer,
++                               params->ea_length, CreateFileTypeNone, NULL, params->flags, params->context );
++
++    /* the directory of the file, and tell whether the file exists */
++    exists = NtQueryFullAttributesFile( params->attr, &info ) ? FILE_DOES_NOT_EXIST : FILE_EXISTS;
++    for (len = dir.Length / sizeof(WCHAR); len && dir.Buffer[len - 1] != '\\'; len--) ;
++    dir.Length = len * sizeof(WCHAR);
++    dir_attr.ObjectName = &dir;
++    status = ZwCreateFile( handle, params->access, &dir_attr, io, NULL, 0, params->sharing, FILE_OPEN,
++                           params->options & ~FILE_NON_DIRECTORY_FILE, NULL, 0 );
++    if (!NT_ERROR( status )) io->Information = exists;
++    return status;
++}
++
+ /***********************************************************************
+  *           FltCreateFileEx2   (FLTMGR.@)
+  */
+@@ -1059,39 +1152,25 @@ NTSTATUS WINAPI FltCreateFileEx2( PFLT_FILTER filter, PFLT_INSTANCE instance, HA
+                                   ULONG attributes, ULONG sharing, ULONG disposition, ULONG options, void *ea_buffer,
+                                   ULONG ea_length, ULONG flags, void *context )
+ {
+-    OBJECT_ATTRIBUTES dir_attr;
+-    UNICODE_STRING dir;
++    struct create_params params = { access, attr, alloc_size, attributes, sharing, disposition, options, ea_buffer,
++                                    ea_length, flags, context };
+     NTSTATUS status;
+ 
+     TRACE( "%s, access %lx, options %lx, flags %lx\n", debugstr_us(attr->ObjectName), access, options, flags );
+ 
+     if (object) *object = NULL;
+-    if (flags & IO_OPEN_TARGET_DIRECTORY)
+-    {
+-        /* the directory of the file, and tell whether the file exists */
+-        FILE_NETWORK_OPEN_INFORMATION info;
+-        ULONG len;
+-
+-        status = NtQueryFullAttributesFile( attr, &info );
+-        dir_attr = *attr;
+-        dir      = *attr->ObjectName;
+-        for (len = dir.Length / sizeof(WCHAR); len && dir.Buffer[len - 1] != '\\'; len--) ;
+-        dir.Length = len * sizeof(WCHAR);
+-        dir_attr.ObjectName = &dir;
+-        flags = status ? FILE_DOES_NOT_EXIST : FILE_EXISTS;
+-        options &= ~FILE_NON_DIRECTORY_FILE;
+-        status = ZwCreateFile( handle, access, &dir_attr, io, NULL, 0, sharing, FILE_OPEN, options, NULL, 0 );
+-        if (!NT_ERROR( status )) io->Information = flags;
+-    }
+-    else status = IoCreateFileEx( handle, access, attr, io, alloc_size, attributes, sharing, disposition, options,
+-                                  ea_buffer, ea_length, CreateFileTypeNone, NULL, flags, context );
+-    if (NT_ERROR( status ) || !object) return status;
+-    if (ObReferenceObjectByHandle( *handle, 0, file_object_type, KernelMode, (void **)object, NULL ))
++    if (!create_filtered_file( instance, &params, handle, object, io, &status ))
+     {
+-        ZwClose( *handle );
+-        *handle = 0;
+-        return STATUS_UNSUCCESSFUL;
++        status = open_new_file( &params, handle, io );
++        if (!NT_ERROR( status ) && object &&
++            ObReferenceObjectByHandle( *handle, 0, file_object_type, KernelMode, (void **)object, NULL ))
++        {
++            ZwClose( *handle );
++            *handle = 0;
++            return STATUS_UNSUCCESSFUL;
++        }
+     }
++    if (NT_ERROR( status ) || !object || !*object) return status;
+     (*object)->ReadAccess  = !!(access & (FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL));
+     (*object)->WriteAccess = !!(access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL));
+     return status;
+diff --git a/dlls/fltmgr.sys/fltmgr_private.h b/dlls/fltmgr.sys/fltmgr_private.h
+index dff7bb73..69d88897 100644
+--- a/dlls/fltmgr.sys/fltmgr_private.h
++++ b/dlls/fltmgr.sys/fltmgr_private.h
+@@ -138,6 +138,7 @@ struct file
+     ULONG                priority;      /* IO_PRIORITY_HINT + 1 */
+     struct dir_position *dir_position;
+     HANDLE               dir_handle;    /* with the position of directory queries, once a driver has done one */
++    PFLT_INSTANCE        opener;        /* the filter that has opened it, only the ones below know about it */
+     struct list          close_entry;   /* while it is being closed */
+ };
+ 
+@@ -165,13 +166,16 @@ struct operation
+     FLT_IO_PARAMETER_BLOCK      iopb;
+     FLT_IO_PARAMETER_BLOCK      orig;           /* what the program has asked for */
+     LONG                        ref;
+-    struct list                 entry;          /* between the callbacks before and after it */
++    struct list                 entry;          /* from the first callback before it to the ones after it */
++    BOOL                        listed;
+     UINT64                      cookie;
+     FILE_OBJECT                *owner;          /* connection to the program */
+     PETHREAD                    thread;
+     struct file                *file;
+     FILE_OBJECT                *target;         /* the directory where a renamed file or a link goes */
+-    PFLT_INSTANCE               generated;      /* made by FltAllocateCallbackData() for this one */
++    PFLT_INSTANCE               generated;      /* a request of this one, for those below it */
++    struct operation           *child;          /* does what this one has asked for */
++    struct work                *work;           /* of a program that need not wait for the end */
+     BOOL                        post;           /* it is done, the callbacks for that are running */
+     struct callback            *callbacks;      /* that are to be called afterwards */
+     unsigned int                count;
+@@ -191,6 +195,10 @@ struct operation
+     struct operation_mdl       *mdls;           /* to be freed at the end */
+     PFLT_COMPLETE_CANCELED_CALLBACK cancel;
+     BOOL                        canceled;       /* the program doesn't wait for it any longer */
++    BOOL                        closed;         /* because it has closed the file */
++    BOOL                        waiting;        /* for the host system, see wait_io() */
++    BOOL                        own_position;   /* a directory query with the position of the file object */
++    KEVENT                      cancel_event;   /* signaled when it is canceled */
+     struct request             *request;        /* that has to be canceled, see lock.c */
+     PFLT_CALLBACK_DATA_QUEUE    queue;          /* where a driver holds it back */
+     ECP_LIST                   *ecps;           /* parameters for a new file */
+@@ -216,9 +224,25 @@ static inline void ObReferenceObject( void *obj )
+     ObfReferenceObject( obj );
+ }
+ 
++/* parameters of FltCreateFileEx2() */
++struct create_params
++{
++    ACCESS_MASK        access;
++    OBJECT_ATTRIBUTES *attr;
++    LARGE_INTEGER     *alloc_size;
++    ULONG              attributes;
++    ULONG              sharing;
++    ULONG              disposition;
++    ULONG              options;
++    void              *ea_buffer;
++    ULONG              ea_length;
++    ULONG              flags;
++    IO_DRIVER_CREATE_CONTEXT *context;
++};
++
+ /* main.c */
+ extern DRIVER_OBJECT *fltmgr_driver;
+-extern POBJECT_TYPE file_object_type;
++extern POBJECT_TYPE file_object_type, event_object_type;
+ extern CRITICAL_SECTION fltmgr_cs;
+ extern struct list filters, volumes;
+ void *grab_object( void *obj );
+@@ -226,6 +250,7 @@ void release_object( void *obj );
+ void add_filter_thread( PFLT_FILTER filter );
+ void remove_filter_thread( PFLT_FILTER filter );
+ void wait_for_zero( LONG *count );
++int compare_altitudes( const WCHAR *a, const WCHAR *b );
+ PFLT_VOLUME get_path_volume( const WCHAR *path, ULONG len, ULONG *rest );
+ void init_related_objects( FLT_RELATED_OBJECTS *objs, PFLT_INSTANCE instance, FILE_OBJECT *file );
+ 
+@@ -247,8 +272,10 @@ void end_client_request( struct client *client );
+ /* file.c */
+ WCHAR *get_file_path( struct file *file );
+ NTSTATUS open_file( FILE_OBJECT *object, ACCESS_MASK access, HANDLE *handle );
++NTSTATUS open_new_file( const struct create_params *params, HANDLE *handle, IO_STATUS_BLOCK *io );
+ BOOL copy_user_data( void *dst, const void *src, SIZE_T size );
+ void perform_io( PFLT_CALLBACK_DATA data );
++BOOL is_rename_class( FILE_INFORMATION_CLASS class );
+ void update_dir_position( struct operation *op );
+ void *get_buffer( void *buffer, MDL *mdl );
+ NTSTATUS decode_parameters( FLT_IO_PARAMETER_BLOCK *iopb, MDL ***mdl, void ***buffer, ULONG **size, LOCK_OPERATION *access );
+@@ -258,7 +285,13 @@ struct operation *alloc_operation( FILE_OBJECT *object );
+ void release_operation( struct operation *op );
+ MDL *find_locked_mdl( const struct operation *op, const void *buffer );
+ BOOL add_mdl( struct operation *op, MDL *mdl, void *locked );
+-NTSTATUS queue_file_op( IRP *irp, ULONG code );
++NTSTATUS queue_file_op( IRP *irp );
++NTSTATUS run_file_op( IRP *irp );
++void become_async( struct operation *op );
++BOOL is_seen_below( const struct operation *op );
++void perform_filtered_io( PFLT_CALLBACK_DATA data, PFLT_INSTANCE instance, ULONG flags );
++BOOL create_filtered_file( PFLT_INSTANCE instance, struct create_params *params, HANDLE *handle, FILE_OBJECT **object,
++                           IO_STATUS_BLOCK *io, NTSTATUS *status );
+ void drain_operations( FILE_OBJECT *owner, PFLT_INSTANCE instance );
+ void run_close_callbacks( struct file *file );
+ 
+@@ -271,6 +304,7 @@ NTSTATUS WINAPI port_ioctl( DEVICE_OBJECT *device, IRP *irp );
+ void close_filter_ports( PFLT_FILTER filter );
+ 
+ /* ntoskrnl.exe */
++NTSTATUS WINAPI ZwCancelIoFileEx( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *cancel_io );
+ BOOLEAN WINAPI PsIsThreadTerminating( PETHREAD thread );
+ const GUID * WINAPI IoSetActivityIdThread( const GUID *id );
+ void WINAPI FsRtlInitExtraCreateParameterLookasideList( void *lookaside, ULONG flags, SIZE_T size, ULONG tag );
+@@ -289,6 +323,7 @@ ULONG WINAPI PsGetProcessSessionId( PEPROCESS process );
+ void * WINAPI PsGetProcessWow64Process( PEPROCESS process );
+ void WINAPI ExQueueWorkItem( WORK_QUEUE_ITEM *item, WORK_QUEUE_TYPE type );
+ NTSTATUS CDECL __wine_attach_file_object( FILE_OBJECT *file, HANDLE handle );
++void CDECL __wine_leave_request_loop(void);
+ void CDECL __wine_call_for_thread( PETHREAD thread, void (CDECL *func)( void * ), void *arg );
+ FILE_OBJECT * CDECL __wine_create_file_object( const UNICODE_STRING *name, const WCHAR *path );
+ NTSTATUS CDECL __wine_set_file_filter( UINT64 mask, BOOL (CDECL *closed)( FILE_OBJECT *, PETHREAD ) );
+diff --git a/dlls/fltmgr.sys/main.c b/dlls/fltmgr.sys/main.c
+index c7a20548..3cabf0ba 100644
+--- a/dlls/fltmgr.sys/main.c
++++ b/dlls/fltmgr.sys/main.c
+@@ -28,7 +28,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(fltmgr);
+  * a process, and are attached to the volumes in the order of their altitude. */
+ 
+ DRIVER_OBJECT *fltmgr_driver;
+-POBJECT_TYPE file_object_type;
++POBJECT_TYPE file_object_type, event_object_type;
+ 
+ static CRITICAL_SECTION_DEBUG fltmgr_cs_debug;
+ CRITICAL_SECTION fltmgr_cs = { &fltmgr_cs_debug, -1, 0, 0, 0, 0 };
+@@ -49,7 +49,7 @@ static NTSTATUS init_fltmgr(void);
+ 
+ void *grab_object( void *obj )
+ {
+-    InterlockedIncrement( &((struct object *)obj)->ref );
++    if (obj) InterlockedIncrement( &((struct object *)obj)->ref );
+     return obj;
+ }
+ 
+@@ -124,7 +124,7 @@ static BOOL copy_string( WCHAR *dst, ULONG count, const UNICODE_STRING *src )
+ 
+ 
+ /* Altitudes are decimal numbers of any length. */
+-static int compare_altitudes( const WCHAR *a, const WCHAR *b )
++int compare_altitudes( const WCHAR *a, const WCHAR *b )
+ {
+     size_t len_a, len_b;
+     int ret;
+@@ -558,6 +558,8 @@ static NTSTATUS detach_instance( PFLT_INSTANCE instance, ULONG reason )
+     LeaveCriticalSection( &fltmgr_cs );
+     drain_operations( NULL, instance );
+     wait_for_zero( &instance->active );
++    drain_operations( NULL, instance );  /* a callback that was running may have asked for the other one */
++    wait_for_zero( &instance->active );
+     if (filter->reg.InstanceTeardownCompleteCallback) filter->reg.InstanceTeardownCompleteCallback( &objs, reason );
+ 
+     EnterCriticalSection( &fltmgr_cs );
+@@ -1776,7 +1778,11 @@ static NTSTATUS WINAPI fltmgr_ioctl( DEVICE_OBJECT *device, IRP *irp )
+     case IOCTL_FILE_FILTER_PRE:
+     case IOCTL_FILE_FILTER_POST:
+         if (in_size < sizeof(struct file_filter_op) || out_size < sizeof(struct file_filter_reply)) break;
+-        return queue_file_op( irp, code );
++        return queue_file_op( irp );
++
++    case IOCTL_FILE_FILTER_RUN:
++        if (in_size < sizeof(struct file_filter_op)) break;
++        return run_file_op( irp );
+ 
+     case IOCTL_FILTER_QUERY:
+         if (in_size < sizeof(struct filter_query_params) || out_size < sizeof(reply)) break;
+@@ -1835,6 +1841,14 @@ static NTSTATUS WINAPI fltmgr_close( DEVICE_OBJECT *device, IRP *irp )
+     return complete_irp( irp, STATUS_SUCCESS );
+ }
+ 
++static POBJECT_TYPE get_object_type( const WCHAR *name )
++{
++    UNICODE_STRING str;
++
++    RtlInitUnicodeString( &str, name );
++    return *(POBJECT_TYPE *)MmGetSystemRoutineAddress( &str );
++}
++
+ static NTSTATUS WINAPI fltmgr_init( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+ {
+     DEVICE_OBJECT *device;
+@@ -1845,6 +1859,8 @@ static NTSTATUS WINAPI fltmgr_init( DRIVER_OBJECT *driver, UNICODE_STRING *path
+     driver->MajorFunction[IRP_MJ_CLEANUP]        = fltmgr_cleanup;
+     driver->MajorFunction[IRP_MJ_CLOSE]          = fltmgr_close;
+     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = fltmgr_ioctl;
++    file_object_type  = get_object_type( L"IoFileObjectType" );
++    event_object_type = get_object_type( L"ExEventObjectType" );
+     fltmgr_driver = driver;
+     /* threads can still be on the way out of here when the last filter is gone */
+     GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+diff --git a/dlls/fltmgr.sys/operation.c b/dlls/fltmgr.sys/operation.c
+index b0d9bff9..74579855 100644
+--- a/dlls/fltmgr.sys/operation.c
++++ b/dlls/fltmgr.sys/operation.c
+@@ -22,7 +22,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(fltmgr);
+ 
+-/* operations of programs between the callbacks before and after them */
++/* operations that have callbacks to be called afterwards, or that programs work on */
+ static struct list pending = LIST_INIT( pending );
+ static UINT64 next_cookie;
+ 
+@@ -54,6 +54,7 @@ struct operation *alloc_operation( FILE_OBJECT *object )
+     *(PFLT_IO_PARAMETER_BLOCK *)&op->data.Iopb = &op->iopb;
+     op->iopb.TargetFileObject = object;
+     KeInitializeEvent( &op->event, SynchronizationEvent, FALSE );
++    KeInitializeEvent( &op->cancel_event, NotificationEvent, FALSE );
+     if (object) op->file = get_file( object, TRUE );
+     return op;
+ }
+@@ -78,6 +79,14 @@ BOOL add_mdl( struct operation *op, MDL *mdl, void *locked )
+     return TRUE;
+ }
+ 
++static BOOL is_operation_mdl( const struct operation *op, const struct operation_mdl *mdl )
++{
++    const struct operation_mdl *entry;
++
++    for (entry = op->mdls; entry; entry = entry->next) if (entry == mdl) return TRUE;
++    return FALSE;
++}
++
+ MDL *find_locked_mdl( const struct operation *op, const void *buffer )
+ {
+     const struct operation_mdl *entry;
+@@ -117,10 +126,22 @@ void release_operation( struct operation *op )
+ static BOOL cancel_operation( struct operation *op )
+ {
+     PFLT_COMPLETE_CANCELED_CALLBACK callback;
++    struct operation *child;
++    BOOL ret;
+ 
+     TRACE( "%p\n", op );
+-    InterlockedExchange( (LONG *)&op->canceled, TRUE );
+-    if (!(callback = InterlockedExchangePointer( (void **)&op->cancel, NULL ))) return FALSE;
++    EnterCriticalSection( &fltmgr_cs );
++    op->canceled = TRUE;
++    ret = op->waiting;
++    if ((child = op->child)) InterlockedIncrement( &child->ref );
++    LeaveCriticalSection( &fltmgr_cs );
++    KeSetEvent( &op->cancel_event, IO_NO_INCREMENT, FALSE );
++    if (child)
++    {
++        if (cancel_operation( child )) ret = TRUE;
++        release_operation( child );
++    }
++    if (!(callback = InterlockedExchangePointer( (void **)&op->cancel, NULL ))) return ret;
+     callback( &op->data );
+     return TRUE;
+ }
+@@ -145,6 +166,28 @@ static const FLT_OPERATION_REGISTRATION *get_registration( PFLT_FILTER filter, c
+     return NULL;
+ }
+ 
++/* What a filter does itself is only seen by the ones below it.  fltmgr_cs must be held. */
++static const FLT_OPERATION_REGISTRATION *get_instance_registration( PFLT_INSTANCE instance, const struct operation *op )
++{
++    if (!instance->attached || instance->detaching || instance->filter->unloading) return NULL;
++    if (op->generated && compare_altitudes( instance->altitude, op->generated->altitude ) >= 0) return NULL;
++    return get_registration( instance->filter, op );
++}
++
++/* Is there another filter that wants to see what a filter does? */
++BOOL is_seen_below( const struct operation *op )
++{
++    PFLT_INSTANCE instance;
++    BOOL ret = FALSE;
++
++    if (!op->file) return FALSE;
++    EnterCriticalSection( &fltmgr_cs );
++    LIST_FOR_EACH_ENTRY( instance, &op->file->volume->instances, struct _FLT_INSTANCE, entry )
++        if ((ret = !!get_instance_registration( instance, op ))) break;
++    LeaveCriticalSection( &fltmgr_cs );
++    return ret;
++}
++
+ /* The instances that will see an operation.  They don't go away before remove_instance_thread(). */
+ static unsigned int get_instances( const struct operation *op, struct callback **ret )
+ {
+@@ -160,8 +203,7 @@ static unsigned int get_instances( const struct operation *op, struct callback *
+     {
+         LIST_FOR_EACH_ENTRY( instance, &volume->instances, struct _FLT_INSTANCE, entry )
+         {
+-            if (!instance->attached || instance->detaching || instance->filter->unloading) continue;
+-            if (!(reg = get_registration( instance->filter, op ))) continue;
++            if (!(reg = get_instance_registration( instance, op ))) continue;
+             list[count].instance = grab_object( instance );
+             list[count].reg      = reg;
+             list[count].context  = NULL;
+@@ -170,6 +212,11 @@ static unsigned int get_instances( const struct operation *op, struct callback *
+         }
+     }
+     LeaveCriticalSection( &fltmgr_cs );
++    if (!count)
++    {
++        free( list );
++        list = NULL;
++    }
+     *ret = list;
+     return count;
+ }
+@@ -235,8 +282,25 @@ static void restore_parameters( struct operation *op, const FLT_IO_PARAMETER_BLO
+     *mdl = find_locked_mdl( op, *buffer );
+ }
+ 
++/* An instance that goes away gets its callbacks for operations in this list, see drain_operations(). */
++static void link_operation( struct operation *op )
++{
++    EnterCriticalSection( &fltmgr_cs );
++    if (!op->listed) list_add_tail( &pending, &op->entry );
++    op->listed = TRUE;
++    LeaveCriticalSection( &fltmgr_cs );
++}
++
++static void unlink_operation( struct operation *op )
++{
++    EnterCriticalSection( &fltmgr_cs );
++    if (op->listed) list_remove( &op->entry );
++    op->listed = FALSE;
++    LeaveCriticalSection( &fltmgr_cs );
++}
++
+ /* Call the filters before an operation, from the top to the bottom.  Returns TRUE if one of them
+- * has completed it. */
++ * has completed it.  In any case, either call_post_callbacks() or unlink_operation() has to follow. */
+ static BOOL call_pre_callbacks( struct operation *op, unsigned int *changes )
+ {
+     struct callback *list;
+@@ -248,6 +312,7 @@ static BOOL call_pre_callbacks( struct operation *op, unsigned int *changes )
+ 
+     if (!(count = get_instances( op, &list ))) return FALSE;
+     op->callbacks = malloc( count * sizeof(*op->callbacks) );
++    link_operation( op );
+ 
+     for (i = 0; i < count; i++)
+     {
+@@ -270,6 +335,7 @@ static BOOL call_pre_callbacks( struct operation *op, unsigned int *changes )
+             status = list[i].reg->PreOperation( &op->data, &objs, &context );
+             if (status == FLT_PREOP_PENDING)
+             {
++                become_async( op );
+                 KeWaitForSingleObject( &op->event, Executive, KernelMode, FALSE, NULL );
+                 status  = op->pre_status;
+                 context = op->pre_context;
+@@ -290,16 +356,17 @@ static BOOL call_pre_callbacks( struct operation *op, unsigned int *changes )
+             }
+         }
+         else list[i].iopb = op->iopb;
+-        remove_instance_thread( instance );
+ 
+         if (status == FLT_PREOP_COMPLETE) completed = TRUE;
+         else if (list[i].reg->PostOperation && status != FLT_PREOP_SUCCESS_NO_CALLBACK)
+         {
+-            op->callbacks[op->count]         = list[i];
+-            op->callbacks[op->count].context = context;
+-            op->count++;
+-            continue;
++            list[i].context = context;
++            EnterCriticalSection( &fltmgr_cs );
++            op->callbacks[op->count++] = list[i];
++            LeaveCriticalSection( &fltmgr_cs );
++            grab_object( instance );
+         }
++        remove_instance_thread( instance );
+         release_object( instance );
+     }
+     free( list );
+@@ -329,7 +396,10 @@ static void call_post_callback( struct operation *op, struct callback *callback,
+     init_related_objects( &objs, instance, op->iopb.TargetFileObject );
+     status = callback->reg->PostOperation( &op->data, &objs, callback->context, flags );
+     if (status == FLT_POSTOP_MORE_PROCESSING_REQUIRED)
++    {
++        become_async( op );
+         KeWaitForSingleObject( &op->event, Executive, KernelMode, FALSE, NULL );
++    }
+     op->current = NULL;
+     remove_instance_thread( instance );
+     release_object( instance );
+@@ -347,9 +417,46 @@ static void call_post_callbacks( struct operation *op, FLT_POST_OPERATION_FLAGS
+     if (flags & FLTFL_POST_OPERATION_DRAINING) op->data.Flags |= FLTFL_CALLBACK_DATA_DRAINING_IO;
+     for (i = op->count; i > 0; i--)
+         if (take_callback( op, i - 1, &callback )) call_post_callback( op, &callback, flags );
++    unlink_operation( op );
+     op->iopb = op->orig;
+ }
+ 
++/* An instance goes away.  Other filters or the host system may be working on the operation, so the filter gets a
++ * copy of what it has seen before. */
++static void call_draining_callback( struct operation *op, struct callback *callback )
++{
++    struct operation *copy;
++    struct operation_mdl *mdl;
++
++    if (!(copy = malloc( sizeof(*copy) )))
++    {
++        remove_instance_thread( callback->instance );
++        release_object( callback->instance );
++        return;
++    }
++    memcpy( copy, op, sizeof(*copy) );
++    *(PFLT_IO_PARAMETER_BLOCK *)&copy->data.Iopb = &copy->iopb;
++    copy->ref     = 1;
++    copy->listed  = FALSE;
++    copy->work    = NULL;
++    copy->child   = NULL;
++    copy->request = NULL;
++    copy->cancel  = NULL;
++    copy->post    = TRUE;
++    copy->data.Flags |= FLTFL_CALLBACK_DATA_POST_OPERATION | FLTFL_CALLBACK_DATA_DRAINING_IO;
++    KeInitializeEvent( &copy->event, SynchronizationEvent, FALSE );
++    KeInitializeEvent( &copy->cancel_event, NotificationEvent, FALSE );
++    call_post_callback( copy, callback, FLTFL_POST_OPERATION_DRAINING );
++    /* what the callback has locked */
++    while ((mdl = copy->mdls) && !is_operation_mdl( op, mdl ))
++    {
++        copy->mdls = mdl->next;
++        IoFreeMdl( mdl->mdl );
++        free( mdl );
++    }
++    free( copy );
++}
++
+ /* A program is gone (if instance is NULL), or an instance: the operations that have been started
+  * will not get their callbacks at the end in the usual way. */
+ void drain_operations( FILE_OBJECT *owner, PFLT_INSTANCE instance )
+@@ -368,7 +475,7 @@ void drain_operations( FILE_OBJECT *owner, PFLT_INSTANCE instance )
+             if (!instance)
+             {
+                 if (op->owner != owner) continue;
+-                list_remove( &op->entry );
++                op->owner = NULL;
+                 found = TRUE;
+                 break;
+             }
+@@ -382,11 +489,7 @@ void drain_operations( FILE_OBJECT *owner, PFLT_INSTANCE instance )
+         if (!found) return;
+ 
+         TRACE( "operation %#x\n", op->iopb.MajorFunction );
+-        if (instance)
+-        {
+-            op->data.Flags |= FLTFL_CALLBACK_DATA_POST_OPERATION | FLTFL_CALLBACK_DATA_DRAINING_IO;
+-            call_post_callback( op, &callback, FLTFL_POST_OPERATION_DRAINING );
+-        }
++        if (instance) call_draining_callback( op, &callback );
+         else call_post_callbacks( op, FLTFL_POST_OPERATION_DRAINING );
+         release_operation( op );
+     } while (found);
+@@ -403,6 +506,7 @@ static void CDECL do_close_callbacks( void *arg )
+     {
+         if (!(op = alloc_operation( file->object ))) return;
+         set_thread( op, file->thread );
++        op->generated           = grab_object( file->opener );
+         op->data.Flags          = FLTFL_CALLBACK_DATA_IRP_OPERATION;
+         op->data.RequestorMode  = UserMode;
+         op->iopb.MajorFunction  = majors[i];
+@@ -436,7 +540,12 @@ struct work
+     struct client    *client;
+     struct operation *op;           /* while filters may hold it back */
+     BOOL              canceled;
++    BOOL              closed;       /* because the program has closed the file */
+     KEVENT            event;        /* cancel_file_op() has finished */
++    LONG              ref;          /* these are for run_file_op() */
++    LONG              async;        /* the program doesn't wait any longer */
++    KEVENT            decided;      /* it's known whether it has to, or the operation has finished */
++    IO_STATUS_BLOCK   io;
+ };
+ 
+ static void init_create( struct operation *op, const struct file_filter_op *params )
+@@ -602,6 +711,13 @@ static BOOL init_params( struct operation *op, const struct file_filter_op *para
+         break;
+ 
+     case IRP_MJ_DIRECTORY_CONTROL:
++        if (params->minor == IRP_MN_NOTIFY_CHANGE_DIRECTORY)
++        {
++            flt->DirectoryControl.NotifyDirectory.Length           = params->u.notify.length;
++            flt->DirectoryControl.NotifyDirectory.CompletionFilter = params->u.notify.filter;
++            flt->DirectoryControl.NotifyDirectory.DirectoryBuffer  = (void *)(ULONG_PTR)params->u.notify.buffer;
++            break;
++        }
+         flt->DirectoryControl.QueryDirectory.Length               = params->u.info.length;
+         flt->DirectoryControl.QueryDirectory.FileInformationClass = params->u.info.info_class;
+         flt->DirectoryControl.QueryDirectory.DirectoryBuffer      = (void *)(ULONG_PTR)params->u.info.buffer;
+@@ -686,8 +802,7 @@ static void put_results( struct operation *op )
+ static BOOL is_rename( const struct operation *op )
+ {
+     return op->iopb.MajorFunction == IRP_MJ_SET_INFORMATION &&
+-           (op->iopb.Parameters.SetFileInformation.FileInformationClass == FileRenameInformation ||
+-            op->iopb.Parameters.SetFileInformation.FileInformationClass == FileRenameInformationEx);
++           is_rename_class( op->iopb.Parameters.SetFileInformation.FileInformationClass );
+ }
+ 
+ /* does a driver have the position in the directory? */
+@@ -746,7 +861,12 @@ static void WINAPI cancel_file_op( DEVICE_OBJECT *device, IRP *irp )
+ 
+     EnterCriticalSection( &fltmgr_cs );
+     work->canceled = TRUE;
+-    if ((op = work->op)) InterlockedIncrement( &op->ref );
++    work->closed   = !!(irp->Flags & IRP_FILE_CLOSED);
++    if ((op = work->op))
++    {
++        InterlockedIncrement( &op->ref );
++        op->closed = work->closed;
++    }
+     LeaveCriticalSection( &fltmgr_cs );
+     if (op)
+     {
+@@ -761,7 +881,12 @@ static void set_work_operation( struct work *work, struct operation *op )
+ {
+     EnterCriticalSection( &fltmgr_cs );
+     work->op = op;
+-    if (op && work->canceled) op->canceled = TRUE;
++    if (op && work->canceled)
++    {
++        op->canceled = TRUE;
++        op->closed   = work->closed;
++        KeSetEvent( &op->cancel_event, IO_NO_INCREMENT, FALSE );
++    }
+     LeaveCriticalSection( &fltmgr_cs );
+ }
+ 
+@@ -844,10 +969,10 @@ static ULONG_PTR start_operation( struct work *work, struct file_filter_op *para
+     }
+     if (create || op->count || is_rename( op ))
+     {
+-        op->owner = owner;
++        link_operation( op );
+         EnterCriticalSection( &fltmgr_cs );
++        op->owner  = owner;
+         op->cookie = reply->cookie = ++next_cookie;
+-        list_add_tail( &pending, &op->entry );
+         LeaveCriticalSection( &fltmgr_cs );
+         if (create) return ret;  /* keep the file object */
+         op = NULL;
+@@ -864,7 +989,11 @@ done:
+             release_file( file );
+         }
+     }
+-    if (op) release_operation( op );
++    if (op)
++    {
++        unlink_operation( op );
++        release_operation( op );
++    }
+     ObDereferenceObject( object );
+     return ret;
+ }
+@@ -880,8 +1009,8 @@ static ULONG_PTR end_operation( struct file_filter_op *params, FILE_OBJECT *owne
+     EnterCriticalSection( &fltmgr_cs );
+     LIST_FOR_EACH_ENTRY( op, &pending, struct operation, entry )
+     {
+-        if (op->cookie != params->cookie || op->owner != owner) continue;
+-        list_remove( &op->entry );
++        if (op->owner != owner || op->cookie != params->cookie) continue;
++        op->owner = NULL;  /* it's ours now, see drain_operations() */
+         found = op;
+         break;
+     }
+@@ -946,25 +1075,16 @@ static void WINAPI file_op_work( void *arg )
+     IoCompleteRequest( irp, IO_NO_INCREMENT );
+ }
+ 
+-/* Drivers can take their time, and other programs should not wait for that. */
+-NTSTATUS queue_file_op( IRP *irp, ULONG code )
++static struct work *start_work( IRP *irp )
+ {
+     struct work *work;
+ 
+-    if (!(work = malloc( sizeof(*work) )))
+-    {
+-        irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+-        IoCompleteRequest( irp, IO_NO_INCREMENT );
+-        return STATUS_INSUFFICIENT_RESOURCES;
+-    }
++    if (!(work = calloc( 1, sizeof(*work) ))) return NULL;
+     work->irp      = irp;
+     work->thread   = irp->Tail.Overlay.Thread;
+-    work->op       = NULL;
+-    work->canceled = FALSE;
+     KeInitializeEvent( &work->event, NotificationEvent, FALSE );
+     work->client   = grab_client( work->thread );
+     ObReferenceObject( work->thread );
+-    IoMarkIrpPending( irp );
+     irp->Tail.Overlay.DriverContext[0] = work;
+     IoSetCancelRoutine( irp, cancel_file_op );
+     if (irp->Cancel && IoSetCancelRoutine( irp, NULL ))
+@@ -972,12 +1092,379 @@ NTSTATUS queue_file_op( IRP *irp, ULONG code )
+         work->canceled = TRUE;
+         KeSetEvent( &work->event, IO_NO_INCREMENT, FALSE );
+     }
++    return work;
++}
++
++/* Drivers can take their time, and other programs should not wait for that. */
++NTSTATUS queue_file_op( IRP *irp )
++{
++    struct work *work;
++
++    if (!(work = start_work( irp )))
++    {
++        irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
++        IoCompleteRequest( irp, IO_NO_INCREMENT );
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    IoMarkIrpPending( irp );
+     ExInitializeWorkItem( &work->item, file_op_work, work );
+     ExQueueWorkItem( &work->item, CriticalWorkQueue );
+     return STATUS_PENDING;
+ }
+ 
+ 
++/* Operations that may not end soon */
++
++static void release_work( struct work *work )
++{
++    if (!InterlockedDecrement( &work->ref )) free( work );
++}
++
++/* The program can go on with something else now, unless it has opened the file for synchronous operations. */
++void become_async( struct operation *op )
++{
++    struct work *work = op->work;
++
++    if (!work || InterlockedExchange( &work->async, TRUE )) return;
++    TRACE( "%p\n", op );
++    IoMarkIrpPending( work->irp );
++    end_client_request( work->client );
++    KeSetEvent( &work->decided, IO_NO_INCREMENT, FALSE );
++}
++
++static void CDECL run_operation( void *arg )
++{
++    struct work *work = arg;
++    const struct file_filter_op *params = work->irp->AssociatedIrp.SystemBuffer;
++    unsigned int changes;
++    struct operation *op;
++    FILE_OBJECT *object;
++    BOOL completed;
++
++    work->io.Status = STATUS_FILE_FILTER_CONTINUE;
++    /* without the access that it needs, the program gets the error in the usual way */
++    if (ObReferenceObjectByHandle( (HANDLE)(ULONG_PTR)params->handle,
++                                   params->major == IRP_MJ_DIRECTORY_CONTROL ? FILE_LIST_DIRECTORY : 0, file_object_type,
++                                   UserMode, (void **)&object, NULL )) return;
++    if ((op = alloc_operation( object )) && op->file)
++    {
++        set_thread( op, work->thread );
++        op->work = work;
++        if (init_params( op, params ))
++        {
++            set_work_operation( work, op );
++            completed = call_pre_callbacks( op, &changes );
++            if (completed || op->count || changes || work->async)
++            {
++                if (!completed)
++                {
++                    perform_io( &op->data );
++                    /* that's how a file system ends them when the directory is closed */
++                    if (op->closed && op->data.IoStatus.Status == STATUS_CANCELLED && params->major == IRP_MJ_DIRECTORY_CONTROL)
++                        op->data.IoStatus.Status = STATUS_NOTIFY_CLEANUP;
++                }
++                call_post_callbacks( op, 0 );
++                work->io = op->data.IoStatus;
++            }
++            else unlink_operation( op );
++            set_work_operation( work, NULL );
++        }
++    }
++    if (op) release_operation( op );
++    ObDereferenceObject( object );
++}
++
++static void WINAPI run_thread( void *arg )
++{
++    struct work *work = arg;
++    IRP *irp = work->irp;
++
++    begin_client_request( work->client );
++    __wine_call_for_thread( work->thread, run_operation, work );
++    if (!work->async) end_client_request( work->client );
++    if (!IoSetCancelRoutine( irp, NULL )) KeWaitForSingleObject( &work->event, Executive, KernelMode, FALSE, NULL );
++    ObDereferenceObject( work->thread );
++    if (work->async)
++    {
++        irp->IoStatus = work->io;
++        IoCompleteRequest( irp, IO_NO_INCREMENT );
++    }
++    else KeSetEvent( &work->decided, IO_NO_INCREMENT, FALSE );
++    release_work( work );
++}
++
++/* Do all of an operation for a program.  It gets the result at once if there is one, like from a file system.  There
++ * can be any number of operations that wait for something, so they don't get a thread that others need. */
++NTSTATUS run_file_op( IRP *irp )
++{
++    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
++    struct work *work;
++    HANDLE thread;
++
++    if ((work = start_work( irp )))
++    {
++        work->ref = 2;
++        KeInitializeEvent( &work->decided, NotificationEvent, FALSE );
++        if (!(status = PsCreateSystemThread( &thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, run_thread, work )))
++        {
++            ZwClose( thread );
++            __wine_leave_request_loop();
++            KeWaitForSingleObject( &work->decided, Executive, KernelMode, FALSE, NULL );
++            if (work->async) status = STATUS_PENDING;
++            else irp->IoStatus = work->io;
++            release_work( work );
++            if (status == STATUS_PENDING) return status;
++            status = irp->IoStatus.Status;
++        }
++        else
++        {
++            begin_client_request( work->client );
++            end_client_request( work->client );
++            if (!IoSetCancelRoutine( irp, NULL ))
++                KeWaitForSingleObject( &work->event, Executive, KernelMode, FALSE, NULL );
++            ObDereferenceObject( work->thread );
++            free( work );
++        }
++    }
++    if (status == STATUS_INSUFFICIENT_RESOURCES) irp->IoStatus.Information = 0;
++    irp->IoStatus.Status = status;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return status;
++}
++
++
++/* What filters do themselves */
++
++/* The filters below the one that does it see it like an operation of a program. */
++void perform_filtered_io( PFLT_CALLBACK_DATA data, PFLT_INSTANCE instance, ULONG flags )
++{
++    struct operation *op = operation_from_data( data ), *child;
++    unsigned int changes;
++
++    if (!instance || !(child = alloc_operation( op->iopb.TargetFileObject )))
++    {
++        perform_io( data );
++        return;
++    }
++    child->iopb               = op->iopb;
++    child->generated          = grab_object( instance );
++    child->own_position       = op->own_position;
++    child->work               = op->work;
++    child->priority           = op->priority;
++    child->has_activity       = op->has_activity;
++    child->activity           = op->activity;
++    child->data.RequestorMode = op->data.RequestorMode;
++    child->data.Flags         = (op->data.Flags & (FLTFL_CALLBACK_DATA_IRP_OPERATION | FLTFL_CALLBACK_DATA_FAST_IO_OPERATION |
++                                                   FLTFL_CALLBACK_DATA_FS_FILTER_OPERATION |
++                                                   FLTFL_CALLBACK_DATA_SYSTEM_BUFFER)) | flags;
++    set_thread( child, op->thread );
++    if (!is_seen_below( child ))
++    {
++        release_operation( child );
++        perform_io( data );
++        return;
++    }
++
++    EnterCriticalSection( &fltmgr_cs );
++    op->child = child;
++    child->canceled = op->canceled;
++    LeaveCriticalSection( &fltmgr_cs );
++    if (child->canceled) KeSetEvent( &child->cancel_event, IO_NO_INCREMENT, FALSE );
++
++    if (!call_pre_callbacks( child, &changes )) perform_io( &child->data );
++    call_post_callbacks( child, 0 );
++    data->IoStatus = child->data.IoStatus;
++
++    EnterCriticalSection( &fltmgr_cs );
++    op->child = NULL;
++    LeaveCriticalSection( &fltmgr_cs );
++    release_operation( child );
++}
++
++/* get the whole path of a file that a filter wants to open */
++static WCHAR *get_new_path( const OBJECT_ATTRIBUTES *attr, ULONG *len )
++{
++    OBJECT_NAME_INFORMATION *info = NULL;
++    ULONG root = 0, size;
++    WCHAR *path;
++
++    if (attr->RootDirectory)
++    {
++        NtQueryObject( attr->RootDirectory, ObjectNameInformation, NULL, 0, &size );
++        if (!(info = malloc( size + sizeof(*info) ))) return NULL;
++        if (NtQueryObject( attr->RootDirectory, ObjectNameInformation, info, size + sizeof(*info), NULL ))
++        {
++            free( info );
++            return NULL;
++        }
++        root = info->Name.Length / sizeof(WCHAR);
++    }
++    *len = attr->ObjectName->Length / sizeof(WCHAR);
++    if ((path = malloc( (root + 1 + *len) * sizeof(WCHAR) )))
++    {
++        if (root) memcpy( path, info->Name.Buffer, info->Name.Length );
++        if (root && *len && path[root - 1] != '\\') path[root++] = '\\';
++        memcpy( path + root, attr->ObjectName->Buffer, *len * sizeof(WCHAR) );
++        *len += root;
++    }
++    free( info );
++    return path;
++}
++
++/* Open a file for a filter.  Returns STATUS_REPARSE if another one has given it a new name. */
++static NTSTATUS create_file_below( PFLT_INSTANCE instance, PFLT_VOLUME volume, const WCHAR *path, ULONG len,
++                                   const struct create_params *params, HANDLE *handle, FILE_OBJECT **ret,
++                                   IO_STATUS_BLOCK *io, UNICODE_STRING *new_name )
++{
++    struct file_filter_op filter_op = { .major = IRP_MJ_CREATE };
++    PETHREAD thread = PsGetCurrentThread();
++    struct create_params new = *params;
++    struct operation *op = NULL;
++    FILE_OBJECT *object;
++    UNICODE_STRING name;
++    struct file *file;
++    unsigned int changes;
++    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
++    ECP_LIST *ecps = NULL;
++    FLT_PARAMETERS *flt;
++
++    RtlMapGenericMask( &new.access, IoGetFileObjectGenericMapping() );
++    filter_op.u.create.access     = new.access;
++    filter_op.u.create.options    = (params->options & 0xffffff) | (params->disposition << 24);
++    filter_op.u.create.attributes = params->attributes;
++    filter_op.u.create.sharing    = params->sharing;
++    if (params->flags & IO_OPEN_TARGET_DIRECTORY) filter_op.flags |= SL_OPEN_TARGET_DIRECTORY;
++    if (params->flags & IO_FORCE_ACCESS_CHECK) filter_op.flags |= SL_FORCE_ACCESS_CHECK;
++    if (params->context && params->context->Size > offsetof( IO_DRIVER_CREATE_CONTEXT, ExtraCreateParameter ))
++        ecps = params->context->ExtraCreateParameter;
++
++    name.Buffer = (WCHAR *)path;
++    name.Length = name.MaximumLength = len * sizeof(WCHAR);
++    *handle = 0;
++    if (!(object = __wine_create_file_object( &name, volume->name ))) return status;
++    init_file_object( object, &filter_op );
++    if (!len) object->Flags |= FO_VOLUME_OPEN;
++    if (!(file = add_file( object, volume, path, len, thread )) || !(op = alloc_operation( object ))) goto done;
++    file->opener  = grab_object( instance );
++    op->generated = grab_object( instance );
++    set_thread( op, thread );
++    init_params( op, &filter_op );
++    op->ecps               = ecps;
++    if (params->alloc_size) op->iopb.Parameters.Create.AllocationSize = *params->alloc_size;
++    op->iopb.Parameters.Create.EaBuffer = params->ea_buffer;
++    op->iopb.Parameters.Create.EaLength = params->ea_length;
++    op->data.Flags        |= FLTFL_CALLBACK_DATA_GENERATED_IO;
++    op->data.RequestorMode = (params->flags & IO_FORCE_ACCESS_CHECK) ? UserMode : KernelMode;
++
++    io->Information = 0;
++    if (!call_pre_callbacks( op, &changes ))
++    {
++        flt = &op->iopb.Parameters;
++        new.access      = flt->Create.SecurityContext->DesiredAccess;
++        new.options     = flt->Create.Options & 0xffffff;
++        new.disposition = flt->Create.Options >> 24;
++        new.attributes  = flt->Create.FileAttributes;
++        new.sharing     = flt->Create.ShareAccess;
++        status = open_new_file( &new, handle, io );
++        op->data.IoStatus.Status      = status;
++        op->data.IoStatus.Information = NT_ERROR( status ) ? 0 : io->Information;
++        if (NT_ERROR( status )) *handle = 0;
++        else if (!__wine_attach_file_object( object, *handle ))
++        {
++            object->Flags |= FO_HANDLE_CREATED | FO_FILE_OPEN;
++            if (op->iopb.OperationFlags & SL_OPEN_TARGET_DIRECTORY) update_file_path( file );
++            find_stream( file );
++        }
++    }
++    call_post_callbacks( op, 0 );
++    status          = op->data.IoStatus.Status;
++    io->Status      = status;
++    io->Information = op->data.IoStatus.Information;
++    if (op->ecps == ecps) op->ecps = NULL;  /* it belongs to the caller */
++
++    if (status == STATUS_REPARSE)
++    {
++        TRACE( "-> %s\n", debugstr_us(&object->FileName) );
++        if ((new_name->Buffer = malloc( object->FileName.Length + sizeof(WCHAR) )))
++        {
++            memcpy( new_name->Buffer, object->FileName.Buffer, object->FileName.Length );
++            new_name->Length = new_name->MaximumLength = object->FileName.Length;
++        }
++        else status = STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++done:
++    if (op) release_operation( op );
++    if (*handle && (NT_ERROR( status ) || status == STATUS_REPARSE))
++    {
++        ZwClose( *handle );
++        *handle = 0;
++    }
++    else if (!*handle && !NT_ERROR( status ) && status != STATUS_REPARSE) status = STATUS_UNSUCCESSFUL;
++    if (file)
++    {
++        if (!(object->Flags & FO_HANDLE_CREATED)) remove_file( file );
++        release_file( file );
++    }
++    if (status || !ret) ObDereferenceObject( object );
++    else *ret = object;
++    return status;
++}
++
++/* Returns FALSE if there are no filters for the file. */
++BOOL create_filtered_file( PFLT_INSTANCE instance, struct create_params *params, HANDLE *handle, FILE_OBJECT **object,
++                           IO_STATUS_BLOCK *io, NTSTATUS *status )
++{
++    UNICODE_STRING new_name = {0};
++    OBJECT_ATTRIBUTES attr;
++    unsigned int count = 0;
++    PFLT_VOLUME volume;
++    ULONG len, rest;
++    WCHAR *path;
++    BOOL ret;
++
++    if (params->options & FILE_OPEN_BY_FILE_ID) return FALSE;
++    if (!(path = get_new_path( params->attr, &len ))) return FALSE;
++    for (;;)
++    {
++        if ((ret = (volume = get_path_volume( path, len, &rest )) != NULL))
++        {
++            EnterCriticalSection( &fltmgr_cs );
++            ret = !list_empty( &volume->instances );
++            LeaveCriticalSection( &fltmgr_cs );
++        }
++        if (ret) *status = create_file_below( instance, volume, path + rest, len - rest, params, handle, object, io, &new_name );
++        else if (count) *status = open_new_file( params, handle, io );
++        release_object( volume );
++        if (!ret || *status != STATUS_REPARSE) break;
++        if (++count > 32)
++        {
++            io->Status = *status = STATUS_REPARSE_POINT_NOT_RESOLVED;
++            free( new_name.Buffer );
++            break;
++        }
++        free( path );
++        path = new_name.Buffer;
++        len  = new_name.Length / sizeof(WCHAR);
++        attr = *params->attr;
++        attr.RootDirectory = 0;
++        attr.ObjectName    = &new_name;
++        params->attr = &attr;
++    }
++    free( path );
++    if (ret || !count) return ret;
++    /* it is on a volume without filters now */
++    if (object && !NT_ERROR( *status ) &&
++        ObReferenceObjectByHandle( *handle, 0, file_object_type, KernelMode, (void **)object, NULL ))
++    {
++        ZwClose( *handle );
++        *handle = 0;
++        *status = STATUS_UNSUCCESSFUL;
++    }
++    return TRUE;
++}
++
++
+ /***********************************************************************
+  *           FltCompletePendedPreOperation   (FLTMGR.@)
+  */
+@@ -1106,7 +1593,7 @@ BOOLEAN WINAPI FltIsOperationSynchronous( PFLT_CALLBACK_DATA data )
+  */
+ NTSTATUS WINAPI FltRequestOperationStatusCallback( PFLT_CALLBACK_DATA data, PFLT_GET_OPERATION_STATUS_CALLBACK callback, void *context )
+ {
+-    /* what the file system has returned at first; nothing here stays pending */
++    /* what the file system has returned at first, i.e. whether it's STATUS_PENDING */
+     return STATUS_NOT_SUPPORTED;
+ }
+ 
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index d0742d9b..06a10600 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -7539,6 +7539,7 @@ struct async_irp
+     struct async_fileio io;
+     void               *buffer;   /* buffer for output */
+     ULONG               size;     /* size of buffer */
++    BOOL                notify;   /* for file_ioctl_completion() */
+ };
+ 
+ static struct async_fileio *fileio_freelist;
+@@ -7831,6 +7832,60 @@ NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, PV
+     return status;
+ }
+ 
++static BOOL file_ioctl_completion( void *user, ULONG_PTR *info, unsigned int *status )
++{
++    struct async_irp *async = user;
++
++    if (*status == STATUS_FILE_DELETED)
++    {
++        /* The driver is gone.  There may have been changes that nobody has told us about. */
++        *status = async->notify ? STATUS_NOTIFY_ENUM_DIR : STATUS_CANCELLED;
++        *info   = 0;
++    }
++    release_fileio( &async->io );
++    return TRUE;
++}
++
++/* Let the filter manager do an operation for a file, whose result comes in the same way as from the file itself.
++ * If the device cannot be used, sent is FALSE. */
++NTSTATUS server_ioctl_for_file( HANDLE device, HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
++                                IO_STATUS_BLOCK *io, UINT code, const void *in_buffer, UINT in_size, BOOL notify, BOOL *sent )
++{
++    struct async_irp *async;
++    unsigned int status;
++    HANDLE wait_handle;
++    ULONG options;
++
++    *sent = TRUE;
++    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), file_ioctl_completion, handle )))
++        return STATUS_NO_MEMORY;
++    async->buffer = NULL;
++    async->size   = 0;
++    async->notify = notify;
++
++    SERVER_START_REQ( ioctl_for_file )
++    {
++        req->device = wine_server_obj_handle( device );
++        req->code   = code;
++        req->async  = server_async( handle, &async->io, event, apc, apc_context, iosb_client_ptr(io) );
++        wine_server_add_data( req, in_buffer, in_size );
++        status      = virtual_locked_server_call( req );
++        wait_handle = wine_server_ptr_handle( reply->wait );
++        options     = reply->options;
++        if (is_async_complete( wait_handle, status )) set_sync_iosb( io, status, 0, options );
++    }
++    SERVER_END_REQ;
++
++    if (status != STATUS_PENDING) free( async );
++    if (status == STATUS_INVALID_DEVICE_REQUEST && !wait_handle) *sent = FALSE;
++    if (wait_handle)
++    {
++        status = wait_async( wait_handle, options & FILE_SYNCHRONOUS_IO_ALERT );
++        if (status == STATUS_FILE_DELETED) *sent = FALSE;
++    }
++    return status;
++}
++
+ 
+ /***********************************************************************
+  *           driver_file_request
+@@ -10263,22 +10318,12 @@ static BOOL read_changes_apc( void *user, ULONG_PTR *info, unsigned int *status
+     return TRUE;
+ }
+ 
+-#define FILE_NOTIFY_ALL        (  \
+- FILE_NOTIFY_CHANGE_FILE_NAME   | \
+- FILE_NOTIFY_CHANGE_DIR_NAME    | \
+- FILE_NOTIFY_CHANGE_ATTRIBUTES  | \
+- FILE_NOTIFY_CHANGE_SIZE        | \
+- FILE_NOTIFY_CHANGE_LAST_WRITE  | \
+- FILE_NOTIFY_CHANGE_LAST_ACCESS | \
+- FILE_NOTIFY_CHANGE_CREATION    | \
+- FILE_NOTIFY_CHANGE_SECURITY   )
+-
+-/******************************************************************************
+- *              NtNotifyChangeDirectoryFile   (NTDLL.@)
++/******************************************************************
++ *           notify_change_directory_file  (see NtNotifyChangeDirectoryFile in filter.c)
+  */
+-NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
+-                                             void *apc_context, IO_STATUS_BLOCK *iosb, void *buffer,
+-                                             ULONG buffer_size, ULONG filter, BOOLEAN subtree )
++NTSTATUS notify_change_directory_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
++                                       IO_STATUS_BLOCK *iosb, void *buffer, ULONG buffer_size,
++                                       ULONG filter, BOOLEAN subtree )
+ {
+     struct async_fileio_read_changes *fileio;
+     unsigned int status;
+diff --git a/dlls/ntdll/unix/filter.c b/dlls/ntdll/unix/filter.c
+index 26c26fae..6b084512 100644
+--- a/dlls/ntdll/unix/filter.c
++++ b/dlls/ntdll/unix/filter.c
+@@ -298,6 +298,35 @@ static void filter_file_op_done( struct file_filter_op *op, const UINT64 cookies
+     }
+ }
+ 
++/***********************************************************************
++ *           filter_long_op
++ *
++ * An operation that may not end soon.  The filter manager does all of it, so that the program can go on with something
++ * else and gets the result when the filters have seen it.  Returns FALSE if the filters have nothing to do with it.
++ */
++static BOOL filter_long_op( struct file_filter_request *request, HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
++                            void *apc_user, IO_STATUS_BLOCK *io, NTSTATUS *status )
++{
++    BOOL sent, notify = request->op.minor == IRP_MN_NOTIFY_CHANGE_DIRECTORY;
++    int i, host, retry;
++    HANDLE device;
++
++    for (i = 0; i < 2; i++)
++    {
++        host = get_host_order( i, 0 );
++        if (!is_op_wanted( host, &request->op ) || (host == 1 && !is_wow64())) continue;
++        if (!(device = devices[host].handle) && !(device = get_filter_device( &devices[host], 0 ))) continue;
++        for (retry = 0; retry < 2; retry++)
++        {
++            *status = server_ioctl_for_file( device, handle, event, apc, apc_user, io, IOCTL_FILE_FILTER_RUN,
++                                             &request->op, sizeof(request->op), notify, &sent );
++            if (sent && *status != STATUS_FILE_FILTER_CONTINUE) return TRUE;
++            if (sent || !(device = get_filter_device( &devices[host], device ))) break;
++        }
++    }
++    return FALSE;
++}
++
+ /***********************************************************************
+  *           filter_create_file
+  *
+@@ -801,6 +830,33 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+ }
+ 
+ 
++/******************************************************************************
++ *              NtNotifyChangeDirectoryFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                                             IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                                             ULONG filter, BOOLEAN subtree )
++{
++    struct file_filter_request request;
++    NTSTATUS status;
++
++    if (is_file_op_filtered( IRP_MJ_DIRECTORY_CONTROL ) && filter && !(filter & ~FILE_NOTIFY_ALL) &&
++        start_file_op( &request, IRP_MJ_DIRECTORY_CONTROL, handle ) &&
++        check_file_access( handle, FILE_LIST_DIRECTORY, NULL, NULL ) &&
++        virtual_check_buffer_for_write( io, sizeof(*io) ) &&
++        (!buffer || virtual_check_buffer_for_write( buffer, length )))
++    {
++        request.op.minor           = IRP_MN_NOTIFY_CHANGE_DIRECTORY;
++        request.op.flags           = subtree ? SL_WATCH_TREE : 0;
++        request.op.u.notify.buffer = (ULONG_PTR)buffer;
++        request.op.u.notify.length = buffer ? length : 0;
++        request.op.u.notify.filter = filter;
++        if (filter_long_op( &request, handle, event, apc, apc_user, io, &status )) return status;
++    }
++    return notify_change_directory_file( handle, event, apc, apc_user, io, buffer, length, filter, subtree );
++}
++
++
+ /******************************************************************************
+  *              NtQueryVolumeInformationFile   (NTDLL.@)
+  */
+@@ -863,6 +919,8 @@ NTSTATUS WINAPI NtLockFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
+                             ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive )
+ {
+     struct file_filter_request request;
++    unsigned int options;
++    NTSTATUS ret;
+ 
+     if (!is_file_op_filtered( IRP_MJ_LOCK_CONTROL ) || !start_file_op( &request, IRP_MJ_LOCK_CONTROL, handle ))
+         return lock_file( handle, event, apc, apc_user, io, offset, count, key, dont_wait, exclusive );
+@@ -873,6 +931,13 @@ NTSTATUS WINAPI NtLockFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
+     request.op.u.lock.key       = key ? *key : 0;
+     request.op.u.lock.wait      = !dont_wait;
+     request.op.u.lock.exclusive = exclusive;
++    if (!dont_wait && check_file_access( handle, 0, &options, NULL ) &&
++        !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) &&
++        virtual_check_buffer_for_write( io, sizeof(*io) ))
++    {
++        if (filter_long_op( &request, handle, event, apc, apc_user, io, &ret )) return ret;
++        return lock_file( handle, event, apc, apc_user, io, offset, count, key, dont_wait, exclusive );
++    }
+     FILTERED_FILE_OP( request, lock_file( handle, event, apc, apc_user, io, offset, count, key,
+                                           dont_wait, exclusive ), event, apc, apc_user );
+ }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index fd9fc747..a0a20020 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -483,6 +483,9 @@ extern NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MA
+ extern NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, PVOID apc_context,
+                                    IO_STATUS_BLOCK *io, UINT code, const void *in_buffer, UINT in_size,
+                                    PVOID out_buffer, UINT out_size );
++extern NTSTATUS server_ioctl_for_file( HANDLE device, HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
++                                       IO_STATUS_BLOCK *io, UINT code, const void *in_buffer, UINT in_size,
++                                       BOOL notify, BOOL *sent );
+ extern NTSTATUS get_device_info( int fd, struct _FILE_FS_DEVICE_INFORMATION *info );
+ extern void init_files(void);
+ 
+@@ -519,6 +522,19 @@ extern NTSTATUS lock_file( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void*
+                            LARGE_INTEGER *count, ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive );
+ extern NTSTATUS unlock_file( HANDLE handle, IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
+                              LARGE_INTEGER *count, ULONG *key );
++#define FILE_NOTIFY_ALL        (  \
++ FILE_NOTIFY_CHANGE_FILE_NAME   | \
++ FILE_NOTIFY_CHANGE_DIR_NAME    | \
++ FILE_NOTIFY_CHANGE_ATTRIBUTES  | \
++ FILE_NOTIFY_CHANGE_SIZE        | \
++ FILE_NOTIFY_CHANGE_LAST_WRITE  | \
++ FILE_NOTIFY_CHANGE_LAST_ACCESS | \
++ FILE_NOTIFY_CHANGE_CREATION    | \
++ FILE_NOTIFY_CHANGE_SECURITY   )
++
++extern NTSTATUS notify_change_directory_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
++                                              IO_STATUS_BLOCK *iosb, void *buffer, ULONG buffer_size,
++                                              ULONG filter, BOOLEAN subtree );
+ 
+ struct file_filter_op;
+ extern NTSTATUS open_target_directory( HANDLE *handle, HANDLE root, UNICODE_STRING *name, UNICODE_STRING *new_name );
+diff --git a/dlls/ntoskrnl.exe/file.c b/dlls/ntoskrnl.exe/file.c
+index 4e5cf52f..a5c00771 100644
+--- a/dlls/ntoskrnl.exe/file.c
++++ b/dlls/ntoskrnl.exe/file.c
+@@ -1546,13 +1546,14 @@ FILE_OBJECT * CDECL __wine_create_file_object( const UNICODE_STRING *name, const
+     return file;
+ }
+ 
+-/* it is open now; the handle belongs to the program that we work for */
++/* it is open now; the handle belongs to the program that we work for, or to us */
+ NTSTATUS CDECL __wine_attach_file_object( FILE_OBJECT *file, HANDLE handle )
+ {
+     NTSTATUS status;
+-    HANDLE copy;
++    HANDLE copy = handle;
+ 
+-    if ((status = get_client_handle( handle, 0, &copy ))) return status;
++    if (is_client_context() && !((ULONG_PTR)handle & 0x80000000) && (status = get_client_handle( handle, 0, &copy )))
++        return status;
+     SERVER_START_REQ( set_kernel_object_ptr )
+     {
+         req->manager  = wine_server_obj_handle( get_device_manager() );
+@@ -1572,7 +1573,7 @@ NTSTATUS CDECL __wine_attach_file_object( FILE_OBJECT *file, HANDLE handle )
+         }
+         SERVER_END_REQ;
+     }
+-    NtClose( copy );
++    if (copy != handle) NtClose( copy );
+     return status;
+ }
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 3f45fab0..2433622b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -32,6 +32,7 @@
+ #include "wine/driver_service.h"
+ #include "wine/server.h"
+ #include "wine/svcctl.h"
++#include "wine/file_filter.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+@@ -1267,6 +1268,7 @@ static NTSTATUS dispatch_cancel( struct dispatch_context *context )
+     if (!irp) return STATUS_SUCCESS;
+ 
+     init_driver_thread();
++    if (context->params.cancel.closed) irp->Flags |= IRP_FILE_CLOSED;
+     IoCancelIrp( irp );
+ 
+     EnterCriticalSection( &irp_completion_cs );
+@@ -1736,13 +1738,11 @@ BOOL in_request_loop(void)
+     return context->device && !is_builtin_driver( IoGetAttachedDevice( context->device )->DriverObject );
+ }
+ 
+-/* the driver is going to wait for something */
+-void leave_request_loop(void)
++/* let another thread get the next requests, while this one works on what it has got */
++static void detach_request( struct dispatch_context *context )
+ {
+-    struct dispatch_context *context = request_loop.context;
+     struct irp_data *irp_data;
+ 
+-    if (!in_request_loop()) return;
+     if (!request_loop.spares && !start_request_loop_thread()) return;
+     if (!(irp_data = context->irp_data))
+     {
+@@ -1767,14 +1767,21 @@ void leave_request_loop(void)
+     WakeConditionVariable( &request_loop_cv );
+ }
+ 
++/* the driver is going to wait for something */
++void leave_request_loop(void)
++{
++    if (in_request_loop()) detach_request( request_loop.context );
++}
++
+ /***********************************************************************
+  *           __wine_leave_request_loop   (NTOSKRNL.EXE.@)
+  *
+- * For drivers that can wait with functions of user mode, where we don't see it.
++ * The same for drivers that can wait with functions of user mode, where we don't see it,
++ * and for our own drivers.
+  */
+ void CDECL __wine_leave_request_loop(void)
+ {
+-    leave_request_loop();
++    if (request_loop.thread == GetCurrentThreadId() && request_loop.context) detach_request( request_loop.context );
+ }
+ 
+ static DWORD WINAPI request_loop_thread( void *arg )
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 2da584e0..5a18c8a1 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1806,7 +1806,7 @@
+ @ stdcall -private ZwAllocateVirtualMemory(long ptr long ptr long long)
+ @ stdcall -private ZwAssignProcessToJobObject(long long) NtAssignProcessToJobObject
+ @ stdcall -private ZwCancelIoFile(long ptr) NtCancelIoFile
+-@ stdcall -private ZwCancelIoFileEx(long ptr ptr) NtCancelIoFileEx
++@ stdcall ZwCancelIoFileEx(long ptr ptr) NtCancelIoFileEx
+ @ stdcall -private ZwCancelTimer(long ptr) NtCancelTimer
+ @ stdcall -private ZwClearEvent(long) NtClearEvent
+ @ stdcall ZwClose(long)
+@@ -2122,7 +2122,7 @@
+ @ cdecl wine_enumerate_root_devices(wstr)
+ @ cdecl __wine_hw_access(long int64 long long ptr)
+ @ cdecl _vscwprintf(wstr ptr)
+-# for wudfrd.sys
++# for wudfrd.sys, and __wine_leave_request_loop() for fltmgr.sys
+ @ cdecl __wine_close_driver_file(ptr)
+ @ cdecl __wine_create_driver_file(ptr)
+ @ cdecl __wine_get_impersonation_level(ptr)
+diff --git a/include/wine/file_filter.h b/include/wine/file_filter.h
+index 9f94cd5e..4ab9e5c0 100644
+--- a/include/wine/file_filter.h
++++ b/include/wine/file_filter.h
+@@ -33,9 +33,17 @@
+ #define FILE_FILTER_DEVICE_64 L"\\Device\\FltMgrOperation64"
+ #define FILE_FILTER_DEVICE_32 L"\\Device\\FltMgrOperation32"
+ 
+-/* a request before (IOCTL_FILE_FILTER_PRE) and after (IOCTL_FILE_FILTER_POST) an operation */
++/* a request before (IOCTL_FILE_FILTER_PRE) and after (IOCTL_FILE_FILTER_POST) an operation, or one for all of it
++ * (IOCTL_FILE_FILTER_RUN), if it can take long and the program doesn't want to wait */
+ #define IOCTL_FILE_FILTER_PRE  CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe00, METHOD_BUFFERED, FILE_ANY_ACCESS )
+ #define IOCTL_FILE_FILTER_POST CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe01, METHOD_BUFFERED, FILE_ANY_ACCESS )
++#define IOCTL_FILE_FILTER_RUN  CTL_CODE( FILE_DEVICE_FILE_SYSTEM, 0xe02, METHOD_BUFFERED, FILE_ANY_ACCESS )
++
++/* in the flags of such an IRP when it is canceled: because the program has closed the file */
++#define IRP_FILE_CLOSED 0x10000000
++
++/* the result of IOCTL_FILE_FILTER_RUN if no filter is interested, and the program should do it itself */
++#define STATUS_FILE_FILTER_CONTINUE STATUS_FLT_NO_HANDLER_DEFINED
+ 
+ struct file_filter_op
+ {
+@@ -73,6 +81,12 @@ struct file_filter_op
+             UINT64       target;        /* the directory where a renamed file or a link goes */
+         } info;
+         struct
++        {
++            UINT64       buffer;
++            unsigned int length;
++            unsigned int filter;        /* FILE_NOTIFY_CHANGE_* */
++        } notify;
++        struct
+         {
+             UINT64       in_buffer;
+             UINT64       out_buffer;
+diff --git a/server/async.c b/server/async.c
+index eb9a4b67..479fb9ce 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -139,6 +139,7 @@ struct async
+     struct completion   *completion;      /* completion associated with fd */
+     apc_param_t          comp_key;        /* completion key associated with fd */
+     unsigned int         comp_flags;      /* completion flags */
++    struct irp_call     *file_irp;        /* call of a driver that does this instead of the file, see queue_file_ioctl() */
+     async_completion_callback completion_callback; /* callback to be called on completion */
+     void                *completion_callback_private; /* argument to completion_callback */
+     struct async_cancel *async_cancel;    /* cancel object if async is being canceled */
+@@ -374,6 +375,7 @@ struct async *create_async( struct fd *fd, struct thread *thread, const struct a
+     async->is_system     = 0;
+     async->completion    = fd ? fd_get_completion( fd, &async->comp_key ) : NULL;
+     async->comp_flags    = 0;
++    async->file_irp      = NULL;
+     async->completion_callback = NULL;
+     async->completion_callback_private = NULL;
+     async->async_cancel = NULL;
+@@ -741,7 +743,21 @@ int async_waiting( struct async_queue *queue )
+ static void cancel_async( struct async *async )
+ {
+     async->canceled = 1;
+-    fd_cancel_async( async->fd, async );
++    if (async->file_irp) cancel_file_irp( async->file_irp );
++    else fd_cancel_async( async->fd, async );
++}
++
++/* the operation is done by a driver, or no longer */
++void async_set_file_irp( struct async *async, struct irp_call *irp )
++{
++    async->file_irp = irp;
++}
++
++/* The operation ends because the last handle of its file has been closed.  A thread that waits for the file
++ * cannot find it again after it has been interrupted by the APC with the result, so end the wait before. */
++void async_file_closed( struct async *async )
++{
++    if (async->fd && !async->event && !async->is_system) set_fd_signaled( async->fd, 1 );
+ }
+ 
+ static struct async *find_async_from_user( struct process *process, client_ptr_t user )
+@@ -906,6 +922,7 @@ void async_wake_up( struct async_queue *queue, unsigned int status )
+     LIST_FOR_EACH_SAFE( ptr, next, &queue->queue )
+     {
+         struct async *async = LIST_ENTRY( ptr, struct async, queue_entry );
++        if (async->file_irp) continue;  /* it doesn't wait for the file */
+         async_terminate( async, status );
+         if (status == STATUS_ALERTED) break;  /* only wake up the first one */
+     }
+diff --git a/server/change.c b/server/change.c
+index 0fcba8f1..390e372e 100644
+--- a/server/change.c
++++ b/server/change.c
+@@ -404,6 +404,8 @@ static void dir_destroy( struct object *obj )
+     while ((record = get_first_change_record( dir ))) free( record );
+ 
+     release_dir_cache_entry( &dir->client );
++    /* not when the last handle is closed: somebody who still waits for the directory would have to start again */
++    fd_async_wake_up( dir->fd, ASYNC_TYPE_WAIT, STATUS_NOTIFY_CLEANUP );
+     release_object( dir->fd );
+ 
+     if (inotify_fd && list_empty( &change_list ))
+diff --git a/server/device.c b/server/device.c
+index 6d4d2e1f..80605269 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -55,9 +55,12 @@ struct irp_call
+     struct thread         *thread;        /* thread that queued the irp */
+     struct async          *async;         /* pending async op */
+     struct async          *canceled_async; /* async op that this call cancels */
++    struct list            other_entry;   /* entry in list of irps for the operations of other files */
++    struct object         *other_file;    /* the file that the operation is for, if it is not ours */
+     union irp_params       params;        /* irp parameters */
+     struct iosb           *iosb;          /* I/O status block */
+     int                    canceled;      /* the call was canceled */
++    int                    closed;        /* because nobody has the file open any more */
+     struct object         *sync;          /* signaled when a create call has finished */
+     unsigned int           status;        /* the result of it */
+     data_size_t            result;
+@@ -122,6 +125,7 @@ struct device_manager
+ 
+ static struct list notify_managers = LIST_INIT( notify_managers );
+ static struct list filter_managers = LIST_INIT( filter_managers );
++static struct list other_file_irps = LIST_INIT( other_file_irps );
+ static unsigned int registry_filter_indexes;  /* registry_index of all managers */
+ static unsigned int registry_filter_mask;     /* those with callbacks at the moment */
+ 
+@@ -494,9 +498,11 @@ static struct irp_call *create_irp( struct device_file *file, const union irp_pa
+         irp->thread   = NULL;
+         irp->async    = NULL;
+         irp->canceled_async = NULL;
++        irp->other_file = NULL;
+         irp->params   = *params;
+         irp->iosb     = NULL;
+         irp->canceled = 0;
++        irp->closed   = 0;
+         irp->sync     = NULL;
+         irp->status   = STATUS_PENDING;
+         irp->result   = 0;
+@@ -653,6 +659,7 @@ static void set_irp_result( struct irp_call *irp, unsigned int status,
+                             const void *out_data, data_size_t out_size, data_size_t result )
+ {
+     struct device_file *file = irp->file;
++    struct object *other_file = irp->other_file;
+ 
+     if (!file) return;  /* already finished */
+ 
+@@ -670,6 +677,13 @@ static void set_irp_result( struct irp_call *irp, unsigned int status,
+     if (irp->async)
+     {
+         out_size = min( irp->iosb->out_size, out_size );
++        if (other_file)
++        {
++            async_set_file_irp( irp->async, NULL );
++            if (irp->closed) async_file_closed( irp->async );
++            list_remove( &irp->other_entry );
++            irp->other_file = NULL;
++        }
+         async_request_complete_alloc( irp->async, status, result, out_size, out_data );
+         release_object( irp->async );
+         irp->async = NULL;
+@@ -678,6 +692,7 @@ static void set_irp_result( struct irp_call *irp, unsigned int status,
+     release_object( irp );  /* no longer on the device queue */
+     finish_device( file->device );
+     release_object( file );
++    if (other_file) release_object( other_file );
+ }
+ 
+ 
+@@ -1131,8 +1146,9 @@ static void cancel_irp_call( struct irp_call *irp )
+     if (!irp->user_ptr || !irp->file || !irp->file->device->manager) return;
+ 
+     memset( &params, 0, sizeof(params) );
+-    params.cancel.type = IRP_CALL_CANCEL;
+-    params.cancel.irp  = irp->user_ptr;
++    params.cancel.type   = IRP_CALL_CANCEL;
++    params.cancel.closed = irp->closed;
++    params.cancel.irp    = irp->user_ptr;
+ 
+     if ((cancel_irp = create_irp( NULL, &params, NULL )))
+     {
+@@ -1162,6 +1178,61 @@ static void device_file_cancel_async( struct fd *fd, struct async *async )
+     }
+ }
+ 
++/* The filter manager does an operation for a file.  The async belongs to that file, so that the program gets the
++ * result like that of any other operation, and can cancel it. */
++void queue_file_ioctl( struct object *device, struct fd *fd, ioctl_code_t code, struct async *async )
++{
++    struct device_file *file = (struct device_file *)device;
++    union irp_params params;
++    struct irp_call *irp;
++
++    /* only METHOD_BUFFERED */
++    if (!is_driver_file( device ) || !file->created || !file->device->manager->filter_mask || (code & 3))
++    {
++        set_error( STATUS_INVALID_DEVICE_REQUEST );
++        return;
++    }
++    memset( &params, 0, sizeof(params) );
++    params.ioctl.type = IRP_CALL_IOCTL;
++    params.ioctl.code = code;
++    if (!(irp = create_irp( file, &params, async ))) return;
++
++    fd_queue_async( fd, async, ASYNC_TYPE_WAIT );
++    irp->async = (struct async *)grab_object( async );
++    /* if it went away before the driver has finished, the program would get another result */
++    irp->other_file = grab_object( get_fd_user( fd ));
++    list_add_tail( &other_file_irps, &irp->other_entry );
++    async_set_file_irp( async, irp );
++    add_irp_to_queue( file->device->manager, irp, current );
++    release_object( irp );
++    async_set_unknown_status( async );
++}
++
++void cancel_file_irp( struct irp_call *irp )
++{
++    if (!irp->canceled) cancel_irp_call( irp );
++}
++
++/* A process is going to close a handle for a file.  If only the filter manager has another one, nobody will be there
++ * for the results of what it does for the file. */
++void file_handle_closed( struct object *obj, struct process *process )
++{
++    struct irp_call *irp, *next;
++    struct process *host;
++    unsigned int count;
++
++    LIST_FOR_EACH_ENTRY_SAFE( irp, next, &other_file_irps, struct irp_call, other_entry )
++    {
++        if (irp->other_file != obj || irp->canceled) continue;
++        if (!(host = get_process_from_id( irp->file->device->manager->pid ))) continue;
++        count = host == process ? 0 : 1 + get_obj_handle_count( host, obj );
++        release_object( host );
++        if (obj->handle_count != count) return;
++        irp->closed = 1;
++        cancel_irp_call( irp );
++    }
++}
++
+ static struct device *create_device( struct object *root, const struct unicode_str *name,
+                                      struct device_manager *manager, int secure_open, int wait_close )
+ {
+diff --git a/server/fd.c b/server/fd.c
+index 93f27cc6..7f6f9c92 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3923,6 +3923,30 @@ DECL_HANDLER(ioctl)
+     release_object( fd );
+ }
+ 
++/* let the filter manager do an operation for a file */
++DECL_HANDLER(ioctl_for_file)
++{
++    struct object *device;
++    struct async *async;
++    struct fd *fd;
++
++    user_buffer_ptrs[0] = user_buffer_ptrs[1] = 0;
++    if (!(fd = get_handle_fd_obj( current->process, req->async.handle, 0 ))) return;
++    if ((async = create_request_async( fd, fd->comp_flags, &req->async, 0 )))
++    {
++        if ((device = get_handle_obj( current->process, req->device, FILE_READ_DATA | FILE_WRITE_DATA, NULL )))
++        {
++            queue_file_ioctl( device, fd, req->code, async );
++            release_object( device );
++        }
++        else set_error( STATUS_INVALID_DEVICE_REQUEST );  /* the file is right */
++        reply->wait = async_handoff( async, NULL, 0 );
++        reply->options = fd->options;
++        release_object( async );
++    }
++    release_object( fd );
++}
++
+ /* create / reschedule an async I/O */
+ DECL_HANDLER(register_async)
+ {
+diff --git a/server/file.h b/server/file.h
+index 789d9030..c2c24555 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -28,6 +28,7 @@
+ struct fd;
+ struct mapping;
+ struct async_queue;
++struct irp_call;
+ struct completion;
+ struct reserve;
+ 
+@@ -253,6 +254,9 @@ extern struct object *create_socket_device( struct object *root, const struct un
+                                               unsigned int attr, const struct security_descriptor *sd );
+ extern int is_driver_device( struct object *obj );
+ extern int has_file_filters(void);
++extern void queue_file_ioctl( struct object *device, struct fd *fd, ioctl_code_t code, struct async *async );
++extern void cancel_file_irp( struct irp_call *irp );
++extern void file_handle_closed( struct object *obj, struct process *process );
+ extern obj_handle_t *close_wait_handle;
+ extern int check_driver_device_access( struct object *obj, const struct unicode_str *name, unsigned int attributes,
+                                        unsigned int *access );
+@@ -345,6 +349,8 @@ extern void fd_copy_completion( struct fd *src, struct fd *dst );
+ extern struct iosb *async_get_iosb( struct async *async );
+ extern struct thread *async_get_thread( struct async *async );
+ extern void async_set_cancel_pending( struct async *async );
++extern void async_set_file_irp( struct async *async, struct irp_call *irp );
++extern void async_file_closed( struct async *async );
+ extern void async_cancel_handled( struct async *async );
+ extern struct async *find_pending_async( struct async_queue *queue );
+ extern void cancel_terminating_process_asyncs( struct process *process );
+diff --git a/server/handle.c b/server/handle.c
+index 18bbb2a1..18f3d864 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -218,7 +218,10 @@ static void handle_table_destroy( struct object *obj )
+         if (obj)
+         {
+             if (table->process)
++            {
++                if (obj->ops->type == &file_type) file_handle_closed( obj, table->process );
+                 obj->ops->close_handle( obj, table->process, index_to_handle(i) );
++            }
+             release_object_from_handle( obj );
+         }
+     }
+@@ -653,6 +656,7 @@ unsigned int close_handle( struct process *process, obj_handle_t handle )
+     }
+     if (entry->access & RESERVED_CLOSE_PROTECT) return STATUS_HANDLE_NOT_CLOSABLE;
+     obj = entry->ptr;
++    if (obj->ops->type == &file_type) file_handle_closed( obj, process );
+     if (!obj->ops->close_handle( obj, process, handle )) return STATUS_HANDLE_NOT_CLOSABLE;
+ 
+     table = get_table( process, handle, &index );
+diff --git a/server/protocol.def b/server/protocol.def
+index 2883f935..0185f622 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -887,7 +887,7 @@ union irp_params
+     struct
+     {
+         enum irp_type    type;      /* IRP_CALL_CANCEL */
+-        int              __pad;
++        int              closed;    /* because the file has been closed */
+         client_ptr_t     irp;       /* identifier of the canceled irp */
+     } cancel;
+     struct
+@@ -5421,3 +5421,15 @@ enum fsync_type
+     data_size_t  total;         /* size that the reply has or needs */
+     VARARG(out,bytes);          /* depends on the code */
+ @END
++
++
++/* Let a file system filter do an operation of a file.  Everything that depends on the end of it is that of the file. */
++@REQ(ioctl_for_file)
++    obj_handle_t     device;    /* handle to the device of the filter manager */
++    ioctl_code_t     code;      /* control code for that device */
++    struct async_data async;    /* async I/O parameters, with the handle to the file */
++    VARARG(in_data,bytes);      /* input data of the control code */
++@REPLY
++    obj_handle_t     wait;      /* handle to wait on */
++    unsigned int     options;   /* options of the file */
++@END
+-- 
+2.43.0
+
