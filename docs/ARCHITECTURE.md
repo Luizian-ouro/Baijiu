@@ -1385,6 +1385,19 @@ that belong to a device, whether it is there or not, in the registry where Windo
 installed, it gets the first free number, and gives it back when it is removed. `mountmgr.sys`, which gives numbers to the ports
 of Linux (`/dev/ttyS0`, `/dev/ttyUSB0`), leaves out those that are taken.
 
+### Classes of the Windows Runtime
+
+`dlls/appxdeploymentclient` has the parts that all of them need, and other modules take the source files with `PARENTSRC`:
+`object.c` (`IInspectable`, weak references, activation factories, events, simple properties), `result.c` (asynchronous
+operations), `vector.c` and `map.c` (lists), `wait.c`.
+
+Pictures (`Windows.Graphics.Imaging`) are in `windowscodecs.dll`, as a layer over its codecs. An encoder only remembers what it
+gets; the frame is written by `FlushAsync()` or `GoToNextFrameAsync()` in a thread of the pool. `metadatawriter.c` makes the Exif
+segment of a JPEG file from the metadata.
+
+`ApiInformation` says that members of classes exist only if the class is in the table `complete_types` of `dlls/wintypes/main.c`.
+Classes that are finished belong there, because programs leave out what they are told is missing.
+
 ### Installing drivers (`setupapi.dll`, `newdev.dll`, `pnputil.exe`)
 
 A driver package goes into the driver store (`C:\windows\system32\driverstore`), from where
@@ -1494,6 +1507,8 @@ one of AMD. Without such a card it removes the links. Files in their places that
   returned as an arrow, because Wine keeps the images of cursors in the process that has loaded them.
 * There is a message or event right after `RegisterOcclusionStatusWindow()` or `RegisterOcclusionStatusEvent()`,
   which some programs wait for before they draw.
+* `d3d11.dll` has the two functions that make devices and surfaces of the Windows Runtime. They are in `graphicscapture.dll`
+  and only use DXGI, so they are the same for DXVK and Wine's Direct3D.
 
 That compositor also puts its shaders together at run time, from functions of a compiled library.
 `d3dcompiler_47.dll` does this now: every call of a function in the graph gets registers of its own,
@@ -1508,3 +1523,14 @@ the same as Microsoft's, and so were the pixels drawn with them (up to rounding)
 * `OpenExistingHeapFromFileMapping()` keeps the memory mapped as long as the heap exists.
 * Shared handles with a name or security attributes, and `OpenSharedHandleByName()`.
 * The index of the back buffer starts from 0 after `ResizeBuffers()`.
+
+### Screen capture
+
+`Windows.Graphics.Capture` is in `graphicscapture.dll`. Each session has a thread that reads the window with `PrintWindow()` or
+the monitor with `BitBlt()` and compares the picture with the last one in tiles. When something has changed, it makes a new
+texture that has the picture as its initial data. So it never uses the immediate context of the program's device, which other
+threads must not touch.
+
+`PrintWindow()` for windows of other processes copies what the X server has of the window. As X only keeps what is visible,
+`winex11.drv` redirects the window with XComposite when somebody reads it (automatically, so that it stays on the screen), and ends
+that ten seconds after the last reader at the earliest. The program paints what was covered until then, which doesn't raise the window.
