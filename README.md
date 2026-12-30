@@ -60,7 +60,7 @@ sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoc
 ## Installing
 
 ```
-make fetch           # Wine, DXVK, vkd3d-proton and Microsoft's driver framework, at fixed versions
+make fetch           # Wine, DXVK, vkd3d-proton, dxvk-nvapi and Microsoft's driver framework, at fixed versions
 make                 # takes about an hour
 sudo make install    # to /opt/lsw, /usr/bin/lsw and DKMS
 lsw status
@@ -88,6 +88,7 @@ says. These variables turn things off when looking for the cause of a problem:
 | `LSW_DISABLE=1` | do not use the module |
 | `LSW_PIPES=1` | use the module, but not for requests to `wineserver` |
 | `LSW_WINED3D=1` | Direct3D on OpenGL (Wine's) instead of Vulkan |
+| `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 
 ### Parts of Windows that are not included
@@ -311,7 +312,7 @@ access to a process protects it from other Windows programs only, not from Linux
 
 The kernel module is GPL-2.0. The launcher, scripts, tests and Wine patches are
 LGPL-2.1-or-later, like Wine. DXVK is under the zlib license, vkd3d-proton under
-LGPL-2.1, Microsoft's driver framework under the MIT license (`kmdf/LICENSE.MIT`), and the fonts, which are the
+LGPL-2.1, dxvk-nvapi and Microsoft's driver framework (`kmdf/LICENSE.MIT`) under the MIT license, and the fonts, which are the
 Liberation fonts under the names that Windows uses, under the SIL Open Font License, and the icons of the
 Uno Platform under the Apache License 2.0. The list of games in `tools/steam-games.h` comes from Proton, under a BSD
 license.

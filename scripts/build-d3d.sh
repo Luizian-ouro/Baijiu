@@ -1,6 +1,7 @@
 #!/bin/sh
-# Build DXVK (Direct3D 8-11 on Vulkan) and vkd3d-proton (Direct3D 12 on Vulkan)
-# for both architectures.  Needs a finished Wine build for its tools.
+# Build DXVK (Direct3D 8-11 on Vulkan), vkd3d-proton (Direct3D 12 on Vulkan) and
+# dxvk-nvapi (NVIDIA's extensions to them) for both architectures.  Needs a
+# finished Wine build for its tools.
 set -e
 . "$(dirname "$0")/versions.sh"
 wine=$OBJ/wine
@@ -40,7 +41,7 @@ cross_file x86_64 x86_64 -m64 > "$OBJ/d3d/x86_64.txt"
 cross_file i686 x86 -m32 > "$OBJ/d3d/i386.txt"
 
 for arch in x86_64 i386; do
-	for proj in dxvk vkd3d-proton; do
+	for proj in dxvk vkd3d-proton dxvk-nvapi; do
 		dir=$OBJ/d3d/$proj-$arch
 		[ -f "$dir/build.ninja" ] ||
 			meson setup --cross-file "$OBJ/d3d/$arch.txt" --buildtype release --strip \

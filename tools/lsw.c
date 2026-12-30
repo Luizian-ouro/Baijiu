@@ -134,7 +134,7 @@ static void fix_locale(void)
 }
 
 /* Which DLLs come from Wine (b) and which from the program (n), as in Proton. */
-static void set_overrides(void)
+static void set_overrides(const char *nvidia)
 {
 	const char *user = getenv("WINEDLLOVERRIDES");
 	int mono = !access(format("%s/share/wine/mono", root), F_OK);
@@ -142,8 +142,8 @@ static void set_overrides(void)
 
 	/* what comes last wins */
 	setenv("WINEDLLOVERRIDES",
-	       format("%s%s%s;%s;%s;%s",
-		      mono ? "" : "mscoree=;", gecko ? "" : "mshtml=;",
+	       format("%s%s%s%s;%s;%s;%s",
+		      mono ? "" : "mscoree=;", gecko ? "" : "mshtml=;", nvidia,
 		      /* its client for Linux, if there is one */
 		      "beclient,beclient_x64=b,n",
 		      /* the installer of .NET 3.5 cannot work */
@@ -153,7 +153,7 @@ static void set_overrides(void)
 		      user ? user : ""), 1);
 }
 
-static void setup_environment(void)
+static void setup_environment(const char *nvidia)
 {
 	const char *prefix = prefix_path();
 	struct anticheat *ac;
@@ -176,7 +176,7 @@ static void setup_environment(void)
 	setenv("DXVK_LOG_LEVEL", "none", 0);
 	setenv("VKD3D_DEBUG", "none", 0);
 	setenv("VKD3D_SHADER_DEBUG", "none", 0);
-	set_overrides();
+	set_overrides(nvidia);
 }
 
 void exec_wine(char **args)
@@ -192,7 +192,7 @@ void exec_wine(char **args)
 		die("out of memory");
 	memcpy(argv + 2, args, n * sizeof(*argv));
 	refresh_windows_files();
-	setup_environment();
+	setup_environment(setup_nvidia(prefix_path()));
 
 	/* What bin/wine does for a program, without loading all of ntdll.so for it. */
 	argv[0] = format("%s/lib/wine/x86_64-unix/wine-preloader", root);
@@ -210,7 +210,7 @@ void exec_wine(char **args)
 
 void exec_wineserver(const char *option)
 {
-	setup_environment();
+	setup_environment("");
 	execl(format("%s/bin/wineserver", root), "wineserver", option, (char *)NULL);
 	die("cannot run wineserver: %s", strerror(errno));
 }
@@ -328,6 +328,8 @@ static int status(void)
 	       stat(format("%s/drive_c", prefix_path()), &st) ? " (will be created)" : "");
 	if ((dir = windows_files_summary()))
 		printf("windows:  %s\n", dir);
+	if ((dir = nvidia_summary()))
+		printf("nvidia:   %s\n", dir);
 	/* see lsw-net.c */
 	printf("network:  drivers can%s add adapters%s\n", net_admin() ? "" : "not",
 	       net_admin() ? "" : " (see README.md)");
@@ -389,7 +391,9 @@ static void usage(FILE *out)
 		"  LSW_PREFIX       directory with the Windows environment\n"
 		"                   (default ~/.local/share/lsw/prefix)\n"
 		"  LSW_DISABLE=1    do not use the kernel module\n"
-		"  LSW_WINED3D=1    Direct3D through OpenGL (wined3d) instead of Vulkan\n");
+		"  LSW_WINED3D=1    Direct3D through OpenGL (wined3d) instead of Vulkan\n"
+		"  LSW_NVAPI=0|1    hide NVIDIA's interface for DLSS from a program, or show it\n"
+		"                   although there is no such card\n");
 }
 
 /* packages of applications, which are opened with their installer */

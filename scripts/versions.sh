@@ -15,6 +15,10 @@ DXVK_REV=83247ae03db742faee609d31619a86dcdbfe0a3e		# v3.2.1
 VKD3D_URL=https://github.com/HansKristian-Work/vkd3d-proton.git
 VKD3D_REV=16ff748bd71a8662ac993fdf66f79370357608c4		# v3.2
 
+# NVIDIA's NVAPI on top of the two, which DLSS and Reflex need
+NVAPI_URL=https://github.com/jp7677/dxvk-nvapi.git
+NVAPI_REV=158df97a071dc8b9cdba6a8feceb5c90bc27bd6f		# v0.9.3
+
 # the Kernel-Mode Driver Framework, 1.33
 KMDF_URL=https://github.com/microsoft/Windows-Driver-Frameworks.git
 KMDF_REV=b6191d9543441329154da32f7ab9bdd97228dd3c

@@ -26,6 +26,9 @@ int windows_setup(char **args);
 void refresh_windows_files(void);
 char *windows_files_summary(void);
 
+const char *setup_nvidia(const char *prefix);
+char *nvidia_summary(void);
+
 const char *lsw_root(void);
 const char *prefix_path(void);
 char *format(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

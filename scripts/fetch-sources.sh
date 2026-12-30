@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check out Proton's Wine, DXVK, vkd3d-proton and the driver framework at the
+# Check out Proton's Wine, DXVK, vkd3d-proton, dxvk-nvapi and the driver framework at the
 # versions LSW is tested with, and apply our patches.
 set -e
 force=$1
@@ -33,7 +33,7 @@ if [ -z "$LSW_NO_ADDONS" ]; then
 	fetch "$ICONS_RAW/$ICONS" "$ICONS_SHA"
 	fetch "$ICONS_RAW/LICENSE.md" "$ICONS_LICENSE_SHA" LICENSE.uno-fonts
 fi
-for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV"; do
+for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV" "dxvk-nvapi $NVAPI_URL $NVAPI_REV"; do
 	# shellcheck disable=SC2086
 	set -- $p
 	checkout "$@"

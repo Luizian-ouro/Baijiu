@@ -276,6 +276,8 @@ static const struct option {
 	{ "hidevggpu",		"PROTON_HIDE_VANGOGH_GPU",	"WINE_HIDE_VANGOGH_GPU", "1", NULL },
 	{ "hideintelgpu",	"PROTON_HIDE_INTEL_GPU",	"WINE_HIDE_INTEL_GPU", "1", NULL },
 	{ "hideapu",		"PROTON_HIDE_APU",		"WINE_HIDE_APU", "1", NULL },
+	{ "forcenvapi",		"PROTON_FORCE_NVAPI",		"LSW_NVAPI", "1", NULL },
+	{ "disablenvapi",	"PROTON_DISABLE_NVAPI",		"LSW_NVAPI", "0", NULL },
 	{ "heapdelayfree",	"PROTON_HEAP_DELAY_FREE",	"WINE_HEAP_DELAY_FREE", "1", NULL },
 	{ "heapzeromemory",	"PROTON_HEAP_ZERO_MEMORY",	"WINE_HEAP_ZERO_MEMORY", "1", NULL },
 	{ "heaptopdown",	NULL,				"WINE_HEAP_TOP_DOWN", "1", NULL },

@@ -1211,6 +1211,13 @@ with `D3DCompile()` go through vkd3d's HLSL compiler, which LSW updates to a
 newer version than Proton has. `patches/vkd3d` adds arrays of resources in shader model 5.1 with indices that are
 only known at run time; programs that use wgpu with Direct3D 12 don't start without them.
 
+Games get DLSS and Reflex through NVAPI, the interface of NVIDIA's driver for Windows. dxvk-nvapi provides it on top of
+DXVK and vkd3d-proton. Programs conclude from the files in `system32` which card there is, so its DLLs are not builtin
+ones that every program finds, but in `lib/wine/nvapi`. When the launcher (`tools/nvidia.c`) sees the kernel driver of an
+NVIDIA card, proprietary or not, it makes links to them in the prefix, and to the loader of DLSS (`nvngx.dll`), which is
+part of the proprietary driver (`nvidia/wine` next to `libGLX_nvidia.so.0`), and tells DXVK not to disguise the card as
+one of AMD. Without such a card it removes the links. Files in their places that are not such links stay.
+
 `patches/dxvk` has these changes:
 
 * DXVK gives up on a graphics card that takes longer than five seconds, and most programs crash
