@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 15:41:11 +0000
+Subject: [PATCH] esent: Delete records or inform the application when a
+ counter becomes 0.
+
+For JET_bitColumnDeleteOnZero and JET_bitColumnFinalize.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/esent/esent_private.h |  4 ++
+ dlls/esent/log.c           |  1 +
+ dlls/esent/main.c          |  3 ++
+ dlls/esent/update.c        | 81 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 89 insertions(+)
+
+diff --git a/dlls/esent/esent_private.h b/dlls/esent/esent_private.h
+index 80caf145..1c968012 100644
+--- a/dlls/esent/esent_private.h
++++ b/dlls/esent/esent_private.h
+@@ -696,6 +696,7 @@ struct session
+     JET_API_PTR       trx_context;
+     struct list       vers;             /* oldest first */
+     struct list       cursors;
++    struct list       escrow;           /* updated records that may have to be deleted after the commit */
+     UINT              opens[MAX_DBS];
+     JET_GRBIT         commit_grbit;
+     JET_OPERATIONCONTEXT operation;
+@@ -1072,6 +1073,9 @@ JET_ERR rec_set_value( const struct table *table, const struct column *col, BYTE
+ UINT    rec_max_size( UINT page_size );
+ void    pad_fixed( const struct column *col, BYTE *data, UINT len );
+ 
++/* update.c */
++void    escrow_finish( struct session *ses, BOOL commit );
++
+ /* lv.c */
+ UINT    lv_chunk_size( UINT page_size );
+ UINT    lv_intrinsic_max( const struct table *table );
+diff --git a/dlls/esent/log.c b/dlls/esent/log.c
+index 24602290..f9e889cb 100644
+--- a/dlls/esent/log.c
++++ b/dlls/esent/log.c
+@@ -545,6 +545,7 @@ static JET_ERR redo_log( struct instance *inst, ULONGLONG file_size )
+                 ses->level = 1;
+                 list_init( &ses->vers );
+                 list_init( &ses->cursors );
++                list_init( &ses->escrow );
+                 list_add_tail( &inst->sessions, &ses->entry );
+             }
+             log->last_trx = max( log->last_trx, rec.trxid );
+diff --git a/dlls/esent/main.c b/dlls/esent/main.c
+index 0a09f3a6..a14f31d4 100644
+--- a/dlls/esent/main.c
++++ b/dlls/esent/main.c
+@@ -392,6 +392,7 @@ JET_ERR session_create( struct instance *inst, struct session **ret )
+     ses->commit_grbit = param_int( inst, JET_paramCommitDefault );
+     list_init( &ses->vers );
+     list_init( &ses->cursors );
++    list_init( &ses->escrow );
+     if (!(ses->handle = alloc_handle( HANDLE_SESSION, ses, inst )))
+     {
+         free( ses );
+@@ -415,6 +416,7 @@ JET_ERR session_rollback( struct session *ses, JET_GRBIT grbit )
+         if ((err = trx_rollback( ses, 0 ))) return err;
+     }
+     while (ses->level && (grbit & JET_bitRollbackAll));
++    if (!ses->level) escrow_finish( ses, FALSE );
+     return JET_errSuccess;
+ }
+ 
+@@ -425,6 +427,7 @@ JET_ERR session_commit( struct session *ses, JET_GRBIT grbit )
+     if (ses->inst->fatal) return JET_errInstanceUnavailable;
+     if ((err = trx_commit( ses, grbit | ses->commit_grbit ))) return err;
+     cursors_commit( ses );
++    if (!ses->level) escrow_finish( ses, TRUE );
+     return JET_errSuccess;
+ }
+ 
+diff --git a/dlls/esent/update.c b/dlls/esent/update.c
+index 2467a163..19d20df4 100644
+--- a/dlls/esent/update.c
++++ b/dlls/esent/update.c
+@@ -1188,6 +1188,86 @@ JET_ERR WINAPI JetGetLock( JET_SESID sesid, JET_TABLEID tableid, JET_GRBIT grbit
+     return unlock_session( ses, err );
+ }
+ 
++/* a record that is deleted (or whose owner is informed) when its counter is 0 */
++struct escrow_record
++{
++    struct list  entry;
++    UINT         dbid;
++    ULONG        objid;
++    JET_COLUMNID column;
++    UINT         key_len;
++    BYTE         key[1];
++};
++
++static JET_ERR add_escrow_record( struct cursor *cursor, const struct column *col )
++{
++    struct escrow_record *rec;
++
++    if (!(rec = malloc( offsetof( struct escrow_record, key[cursor->cur.key_len] )))) return JET_errOutOfMemory;
++    rec->dbid = cursor->table->db->id;
++    rec->objid = cursor->table->objid;
++    rec->column = col->id;
++    rec->key_len = cursor->cur.key_len;
++    memcpy( rec->key, cursor->cur.key, rec->key_len );
++    list_add_tail( &cursor->ses->escrow, &rec->entry );
++    return JET_errSuccess;
++}
++
++static JET_ERR finish_escrow_record( struct cursor *cursor, JET_COLUMNID id )
++{
++    static const BYTE zero[8];
++    const struct column *col;
++    struct value value;
++    const BYTE *rec;
++    UINT len;
++    JET_ERR err;
++
++    if (!(col = table_get_column( cursor->ses, cursor->table, id ))) return JET_errSuccess;
++    if ((err = cursor_get_record( cursor, &rec, &len ))) return err;
++    if ((err = rec_get_value( cursor->table, col, rec, len, 1, &value ))) return err;
++    if (value.null || value.len > sizeof(zero) || memcmp( value.data, zero, value.len )) return JET_errSuccess;
++    /* when another transaction still uses the counter, it's its turn */
++    if ((err = ver_lock( cursor->ses, &cursor->cur ))) return err;
++    if (col->flags & COL_FINALIZE && (err = run_callbacks( cursor, JET_cbtypFinalize, NULL, NULL ))) return err;
++    if (col->flags & COL_DELETE_ON_ZERO) return delete_record( cursor, FALSE );
++    return JET_errSuccess;
++}
++
++/* The outermost transaction has ended. Nobody learns about errors here, the record just stays. */
++void escrow_finish( struct session *ses, BOOL commit )
++{
++    struct escrow_record *rec, *next;
++    struct list records;
++
++    if (list_empty( &ses->escrow )) return;
++    list_init( &records );
++    list_move_tail( &records, &ses->escrow );
++    LIST_FOR_EACH_ENTRY_SAFE( rec, next, &records, struct escrow_record, entry )
++    {
++        struct database *db = ses->inst->dbs[rec->dbid];
++        struct cursor *cursor;
++        struct table *table;
++        JET_ERR err = JET_errSuccess;
++
++        list_remove( &rec->entry );
++        if (commit && db) LIST_FOR_EACH_ENTRY( table, &db->tables, struct table, entry )
++        {
++            if (table->objid != rec->objid || table->deleted) continue;
++            if ((err = cursor_open( ses, table, 0, &cursor ))) break;
++            if (!(err = trx_begin( ses, TRX_INTERNAL )))
++            {
++                if (!(err = cursor_goto( cursor, rec->key, rec->key_len, 0 ))) err = finish_escrow_record( cursor, rec->column );
++                if (err) trx_rollback( ses, 0 );
++                else err = trx_commit( ses, JET_bitCommitLazyFlush );
++            }
++            cursor_close( cursor );
++            break;
++        }
++        if (err) TRACE( "can't delete the record, error %ld\n", err );
++        free( rec );
++    }
++}
++
+ static JET_ERR escrow_update( struct cursor *cursor, JET_COLUMNID id, const void *data, ULONG size, void *old, ULONG old_size, ULONG *actual )
+ {
+     struct session *ses = cursor->ses;
+@@ -1228,6 +1308,7 @@ static JET_ERR escrow_update( struct cursor *cursor, JET_COLUMNID id, const void
+     if ((err = dir_delta( ses, &cursor->cur, value.data - rec, size, delta, prev ))) return err;
+     if (old && old_size) memcpy( old, prev, size );
+     if (actual) *actual = size;
++    if (col->flags & (COL_FINALIZE | COL_DELETE_ON_ZERO) && !cursor->table->db->temp) return add_escrow_record( cursor, col );
+     return JET_errSuccess;
+ }
+ 
+-- 
+2.43.0
+

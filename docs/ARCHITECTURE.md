@@ -1390,7 +1390,13 @@ that the driver has registered for data, connections and ends of connections. Da
 where Linux and the driver allow it.
 
 `netio.sys` has the functions of `iphlpapi.dll` for drivers, too: interfaces, addresses, routes, and notifications
-about them. `WskSendEx` and `WskReceiveEx`, and the registrar that connects drivers with other network modules (NMR), are missing.
+about them. `WskSendEx` and `WskReceiveEx` are missing.
+
+The Network Module Registrar (NMR), also in `netio.sys`, connects network modules with each other: drivers register as a client or
+provider of a programming interface, and each client is attached to each matching provider, no matter which of them comes first.
+Winsock Kernel is such a provider, too, so a driver can use it either with `WskRegister()` or by registering as a client of it. The
+registrar only knows the drivers in its own driver host. Drivers of the same load order group and the same width share one, others don't see
+each other.
 
 What is missing: intermediate drivers and filter drivers for NDIS 5, addresses that an adapter gives itself (169.254.x.x), and IPv6 addresses that are kept when the adapter is started again. Adapters of
 network cards need interrupts and DMA, so their drivers don't work at all.
@@ -1416,6 +1422,11 @@ The clipboard (`windows.applicationmodel.datatransfer.dll`) is the normal one: t
 the program sets it, and only what a program makes on request waits until somebody asks. The windows for that and for notices
 about changes belong to the thread that has called, if it has a single-threaded apartment. Otherwise each has a thread of its own, so
 that a handler that waits for a lock of the program can't block the clipboard.
+
+`cryptowinrt.dll` leaves all computations to `bcrypt.dll`. What it has itself are the names of the algorithms, the counter modes for
+the derivation of keys (SP 800-108 and SP 800-56A), and a small reader and writer for DER, as `bcrypt.dll` has no functions for PKCS #1,
+PKCS #8 and X.509. `vaultcli.dll` keeps the passwords of a `PasswordVault` as generic credentials of the credential manager
+(`WindowsRuntime:<length>:<resource>/<user>`), so they are as safe as all others that programs keep there, and no safer.
 
 `ApiInformation` says that members of classes exist only if the class is in the table `complete_types` of `dlls/wintypes/main.c`.
 Classes that are finished belong there, because programs leave out what they are told is missing.

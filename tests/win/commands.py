@@ -3351,6 +3351,8 @@ def test_wmievents(d):
         For Each e In wmi.ExecQuery("SELECT * FROM Win32_NTLogEvent WHERE Logfile = 'Application' AND RecordNumber = " & o.RecordNumber)
           WScript.Echo e.InsertionStrings(0), Len(e.TimeGenerated), IsNull(e.CategoryString), IsNull(e.Data)
         Next
+        Set fso = CreateObject("Scripting.FileSystemObject")
+        If fso.FileExists("c:\\evbak.evt") Then fso.DeleteFile "c:\\evbak.evt" ' of a run that failed
         For Each f In wmi.ExecQuery("SELECT * FROM Win32_NTEventlogFile WHERE LogfileName = 'Application'")
           WScript.Echo f.FileName, f.Extension, f.NumberOfRecords > 0, f.FileSize > 0
           WScript.Echo f.BackupEventlog("c:\\evbak.evt"), f.BackupEventlog("c:\\evbak.evt")
@@ -3361,7 +3363,7 @@ def test_wmievents(d):
           WScript.Echo f.MaxFileSize, f.OverwriteOutDated, f.OverWritePolicy
           f.MaxFileSize = size : f.OverwriteOutDated = days : f.Put_
         Next
-        CreateObject("Scripting.FileSystemObject").DeleteFile "c:\\evbak.evt"
+        fso.DeleteFile "c:\\evbak.evt"
         ''', r'Application WSH 2 Warning 2 disk is nearly full\ndisk is nearly full 25 -1 -1\n'
              r'Application evtx -1 -1\n0 183\n2097152 7 OutDated\n')
 

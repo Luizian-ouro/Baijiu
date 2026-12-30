@@ -103,6 +103,12 @@ CONSOLE += wsk
 TARGETS += $(foreach a,32 64,$(O)/wsk$(a).exe $(O)/testwsk$(a).sys)
 endif
 
+# functions of the kernel, many of which mingw-w64 doesn't know
+ifneq ($(and $(wildcard $(WINESRC)/include/ddk/netioddk.h),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += ddi
+TARGETS += $(foreach a,32 64,$(O)/ddi$(a).exe $(O)/testddi$(a).sys)
+endif
+
 # drivers of audio devices need a library that mingw-w64 has only the header of
 ifneq ($(and $(wildcard $(WINESRC)/dlls/portcls.sys/port.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += audio
@@ -381,6 +387,21 @@ $(O)/testwsk32.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,i386)
 $(O)/testwsk64.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,x86_64)
 	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,netio,x86_64) -lntoskrnl -lhal -lgcc
+
+$(O)/include/netioddk.h $(O)/include/netiodef.h: $(O)/include/%.h:
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/include/netioddk.h: $(WINESRC)/include/ddk/netioddk.h
+$(O)/include/netiodef.h: $(WINESRC)/include/netiodef.h
+$(O)/ddi32.exe $(O)/ddi64.exe: testddi.h
+TESTDDI_SRC = testddi.c ddinmr.c
+TESTDDI_DEPS = $(TESTDDI_SRC) testddi.h $(wildcard wskcompat/*.h) $(addprefix $(O)/include/,wsk.h netioddk.h netiodef.h)
+$(O)/testddi32.sys: $(TESTDDI_DEPS) $(call WINELIB,netio,i386)
+	$(CC32) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ \
+		$(TESTDDI_SRC) $(call WINELIB,netio,i386) -lntoskrnl -lhal -lgcc
+$(O)/testddi64.sys: $(TESTDDI_DEPS) $(call WINELIB,netio,x86_64)
+	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ \
+		$(TESTDDI_SRC) $(call WINELIB,netio,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/stor32.exe $(O)/stor64.exe: teststor.h isoimage.h
 $(O)/vdisk32.exe $(O)/vdisk64.exe: isoimage.h
