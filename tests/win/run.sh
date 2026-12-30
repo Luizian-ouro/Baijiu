@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf wdfhid idd filter disks diskinfo stor vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
+tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf wdfhid idd filter disks diskinfo stor vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -164,6 +164,15 @@ for t in $tests; do
 		for a in "64 64" "32 32" "32 64" "64 32"; do
 			check "netconfig${a% *} with a ${a#* }-bit driver" 0 " 0 failures" python3 "$top/tests/net/protocol.py" \
 				"$top/build/tools/lsw" "$bin/netconfig${a% *}.exe" ${a#* }
+		done
+		;;
+	netcx)
+		# adapters with a driver for the framework and NetAdapterCx
+		[ -f "$bin/testnetcx64.sys" ] || { echo "SKIP netcx"; continue; }
+		modprobe tun 2>/dev/null
+		for a in "64 64" "32 32" "32 64" "64 32"; do
+			check "netcx${a% *} with a ${a#* }-bit driver" 0 " 0 failures" python3 "$top/tests/net/protocol.py" \
+				"$top/build/tools/lsw" "$bin/netcx${a% *}.exe" ${a#* }
 		done
 		;;
 	miniport)

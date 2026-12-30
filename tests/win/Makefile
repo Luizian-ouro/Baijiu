@@ -81,6 +81,11 @@ ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/miniport5.c),$(wildcard $(WINEO
 CONSOLE += miniport
 TARGETS += $(foreach a,32 64,$(O)/miniport$(a).exe $(O)/testmini$(a).sys)
 endif
+# and with drivers for the framework
+ifneq ($(and $(WDFDRIVERS),$(wildcard $(WINESRC)/dlls/netadaptercx.sys/main.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += netcx
+TARGETS += $(foreach a,32 64,$(O)/netcx$(a).exe $(O)/testnetcx$(a).sys)
+endif
 # drivers that are both a protocol and an adapter
 ifneq ($(and $(wildcard $(WINESRC)/dlls/ndis.sys/intermediate.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += netmux
@@ -140,6 +145,7 @@ idd_LIBS = -lsetupapi -lnewdev -ladvapi32 -lgdi32 -ldxguid
 wdfpnp_LIBS = -lsetupapi -lnewdev -lcfgmgr32
 drvinst_LIBS = -lsetupapi -lnewdev
 miniport_LIBS = -lsetupapi -lnewdev -liphlpapi -lws2_32 -lole32
+netcx_LIBS = $(miniport_LIBS)
 driver_LIBS = -lntdll -lpsapi -lsetupapi
 alpc_LIBS = -ladvapi32
 services_LIBS = -lwtsapi32 -luserenv -ladvapi32
@@ -324,6 +330,10 @@ $(O)/netconfig32.exe $(O)/netconfig64.exe: testlwf.h testpass.h testprot.h testn
 $(O)/testprot32.sys $(O)/testprot64.sys: testprot.h
 $(O)/testlwf32.sys $(O)/testlwf64.sys: testlwf.h
 $(O)/miniport32.exe $(O)/miniport64.exe $(O)/testmini32.sys $(O)/testmini64.sys: testmini.h
+$(O)/netcx32.exe $(O)/netcx64.exe $(O)/testnetcx32.sys $(O)/testnetcx64.sys: testnetcx.h testdrv.h
+$(O)/miniport32.exe $(O)/miniport64.exe $(O)/netcx32.exe $(O)/netcx64.exe: adapter.h
+$(O)/testmini32.sys $(O)/testmini64.sys $(O)/testnetcx32.sys $(O)/testnetcx64.sys: echonet.h
+$(O)/testnetcx32.sys $(O)/testnetcx64.sys: netcxddi.h
 $(O)/netmux32.exe $(O)/netmux64.exe: testmux.h testprot.h farend.h
 $(O)/testmux32.sys $(O)/testmux64.sys: testmux.h
 $(O)/testpass32.sys $(O)/testpass64.sys: testpass.h
@@ -417,9 +427,9 @@ WDFFLAGS = $(WDFWARN) -DKMDF_VERSION_MAJOR=1 -DKMDF_VERSION_MINOR=$(KMDF_VERSION
 	-isystem $(KMDF)/src/publicinc/wdf/kmdf/1.$(KMDF_VERSION) \
 	-shared -nostdlib -s -Wl,--subsystem,native -Wl,--image-base,0x10000 -Wl,--entry,
 WDFLIBS = $(patsubst %,$(KMDF)/$(1)/lib%.a,wdfldr ntoskrnl hal) -lgcc
-$(WDFDRIVERS:%=$(O)/%32.sys) $(O)/testhid32.sys: $(O)/%32.sys: %.c testwdf.h wdfentry.h | $(O)
+$(WDFDRIVERS:%=$(O)/%32.sys) $(O)/testhid32.sys $(O)/testnetcx32.sys: $(O)/%32.sys: %.c testwdf.h wdfentry.h | $(O)
 	$(CC32) $(CFLAGS) -mrtd $(WDFFLAGS)_WdfDriverEntry -isystem /usr/i686-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,i386)
-$(WDFDRIVERS:%=$(O)/%64.sys) $(O)/testhid64.sys: $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
+$(WDFDRIVERS:%=$(O)/%64.sys) $(O)/testhid64.sys $(O)/testnetcx64.sys: $(O)/%64.sys: %.c testwdf.h wdfentry.h | $(O)
 	$(CC64) $(CFLAGS) $(WDFFLAGS)WdfDriverEntry -isystem /usr/x86_64-w64-mingw32/include/ddk -o $@ $< $(call WDFLIBS,x86_64)
 
 # the driver says itself which version it wants
