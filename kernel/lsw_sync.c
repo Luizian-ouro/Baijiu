@@ -1037,6 +1037,11 @@ static int do_wait(struct lsw_inst *inst, struct lsw_waiter *w, u32 total,
 
 static const struct file_operations lsw_obj_fops;
 
+bool lsw_is_obj(struct file *file)
+{
+	return file->f_op == &lsw_obj_fops;
+}
+
 static struct lsw_obj *get_obj(struct lsw_inst *inst, int fd)
 {
 	struct file *file = fget(fd);

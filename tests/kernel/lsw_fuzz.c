@@ -238,7 +238,8 @@ static void do_call(struct rng *r)
 	struct lsw_call_args call = {
 		.request = bad(r, buf), .vecs = bad(r, vec), .reply = bad(r, out),
 		.reply_data = bad(r, out + 64), .reply_max = rnd(r) % 4 ? rnd(r) % 64 : val(r),
-		.count = rnd(r) % 16 ? rnd(r) % 4 : val(r), .flags = rnd(r) % 16 ? rnd(r) % 2 : val(r),
+		.count = rnd(r) % 16 ? rnd(r) % 4 : val(r), .flags = rnd(r) % 16 ? rnd(r) % 4 : val(r),
+		.fd = -1,
 		.sigmask = rnd(r) % 4 ? 0 : rnd(r) & ~(1ull << (SIGALRM - 1)),
 	};
 	struct lsw_serve_args serve = {
@@ -246,6 +247,7 @@ static void do_call(struct rng *r)
 		.timeout = rnd(r) % 2000000,
 		.reply_size = rnd(r) % 16 ? rnd(r) % 2000 : val(r),
 		.request_max = rnd(r) % 64 ? sizeof(out) : val(r),
+		.reply_fd = rnd(r) % 2 ? 0 : pick(r) + 1,
 	};
 	struct epoll_event event = { .events = EPOLLIN | EPOLLOUT };
 	int fd = pick(r), i;
@@ -267,11 +269,13 @@ static void do_call(struct rng *r)
 			vec[i].size = rnd(r) % 16 ? rnd(r) % 300 : val(r);
 		}
 		ioctl(fd, LSW_IOC_CALL, bad(r, &call));
+		replace(r, call.fd);
 		break;
 	default:
 		for (i = 0; i < 64; i++) {
-			if (ioctl(fd, LSW_IOC_SERVER_SERVE, &serve) && errno != EFAULT)
+			if (ioctl(fd, LSW_IOC_SERVER_SERVE, &serve) && errno != EFAULT && errno != EOPNOTSUPP)
 				break;
+			serve.reply_fd = rnd(r) % 2 ? 0 : pick(r) + 1;
 			if (rnd(r) % 16 == 0)
 				serve.id = rnd(r) % 8;
 		}

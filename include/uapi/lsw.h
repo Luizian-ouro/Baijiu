@@ -79,6 +79,7 @@ struct ntsync_wait_args {
 #define LSW_FEAT_TIMERS		(1u << 6)	/* waitable timers */
 #define LSW_FEAT_ABANDON	(1u << 7)	/* LSW_IOC_ABANDON */
 #define LSW_FEAT_BIND		(1u << 8)	/* LSW_IOC_BIND */
+#define LSW_FEAT_CALL_FDS	(1u << 9)	/* files that come with replies */
 
 struct lsw_version_args {
 	__u32 abi;
@@ -259,6 +260,13 @@ struct lsw_syscall_desc {
  * away.  A process that can't do anything without it uses LSW_IOC_BIND
  * (LSW_FEAT_BIND) on one of its channels: it gets a SIGKILL then, unless the
  * server has destroyed this channel before.
+ *
+ * A reply can bring a file along (LSW_FEAT_CALL_FDS), which is then open in the
+ * calling process, with close-on-exec set.  Both sides have to want that: the
+ * caller sets LSW_CALL_FD, and the server names the file.  -EOPNOTSUPP tells
+ * the server, before anything has been sent, that this caller doesn't, or that
+ * it is not a regular file, directory, pipe, internet socket or object of this
+ * module.  It has to use its socket then, as for everything else.
  */
 #define LSW_CALL_HEADER		64
 #define LSW_CALL_MAX_SIZE	0x10000		/* of request or reply, with the header */
@@ -271,6 +279,10 @@ struct lsw_call_vec {
 };
 
 #define LSW_CALL_SIGMASK	0x1		/* block signals in the meantime */
+#define LSW_CALL_FD		0x2		/* there is a place for a file */
+
+#define LSW_NO_FD		(-1)
+#define LSW_FD_LOST		(-2)	/* too many files are open, for example */
 
 struct lsw_call_args {
 	__u64 request;		/* LSW_CALL_HEADER bytes */
@@ -280,7 +292,7 @@ struct lsw_call_args {
 	__u32 reply_max;	/* size of reply_data; the rest is dropped */
 	__u32 count;
 	__u32 flags;
-	__u32 pad;
+	__s32 fd;		/* with LSW_CALL_FD; set only if there is a file */
 	__u64 sigmask;		/* with LSW_CALL_SIGMASK */
 };
 
@@ -308,7 +320,7 @@ struct lsw_serve_args {
 	__u32 request_size;	/* out, with the header */
 	__u32 id;		/* the channel to reply to, or 0; out: that of the request */
 	__u32 event;		/* out: LSW_SERVE_* */
-	__u32 pad;
+	__u32 reply_fd;		/* a file for the caller, plus 1; or 0 */
 };
 
 #define LSW_IOC_MAGIC	0xF7

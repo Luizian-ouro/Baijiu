@@ -273,7 +273,7 @@ static long lsw_get_version(void __user *argp)
 		.features = LSW_FEAT_ARENA | LSW_FEAT_PORTS | LSW_FEAT_SIGNAL_WAIT |
 			    LSW_FEAT_WAIT_PACKETS | LSW_FEAT_CALLS |
 			    LSW_FEAT_TIMERS | LSW_FEAT_ABANDON |
-			    LSW_FEAT_BIND,
+			    LSW_FEAT_BIND | LSW_FEAT_CALL_FDS,
 		.arena_size = (u64)LSW_ARENA_PAGES * PAGE_SIZE,
 	};
 

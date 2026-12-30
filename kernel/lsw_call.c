@@ -16,11 +16,17 @@
  *
  * All changes are made with srv->lock held, except those to REPLIED: only the
  * server can end the state SERVED, and serve_lock admits one thread of it.
+ *
+ * A file that comes with a reply is open in the channel until the caller takes
+ * it.  If it never does, the channel being closed ends that, so nobody can hide
+ * more files here than there are open channels.
  */
 #include <linux/anon_inodes.h>
 #include <linux/file.h>
 #include <linux/freezer.h>
 #include <linux/hrtimer.h>
+#include <linux/magic.h>
+#include <linux/net.h>
 #include <linux/poll.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -73,10 +79,12 @@ struct lsw_channel {
 	bool dead;			/* the server doesn't want it any more */
 	bool closed;			/* and here it is the client */
 	bool masked;			/* sigmask has to be restored */
+	bool wants_file;		/* the caller has a place for one */
 	u32 id;
 	u64 cookie;
 	struct task_struct *task;	/* whose call it is, unless IDLE */
 	struct pid *process;		/* that ends with the server, or NULL */
+	struct file *file;		/* comes with the reply, or NULL */
 	sigset_t sigmask;
 	u32 size;			/* of the request or reply */
 	u32 max_size;			/* that buffer has space for */
@@ -188,7 +196,18 @@ static int copy_request(struct lsw_channel *ch, const struct lsw_call_args *args
 	return 0;
 }
 
-static int copy_reply(struct lsw_channel *ch, const struct lsw_call_args *args)
+/* The last step, because it can't be undone. */
+static int open_file(struct lsw_channel *ch, s32 __user *ufd)
+{
+	int fd = receive_fd(ch->file, ufd, O_CLOEXEC);
+
+	if (fd >= 0)
+		return 0;
+	return put_user(LSW_FD_LOST, ufd);
+}
+
+static int copy_reply(struct lsw_channel *ch, const struct lsw_call_args *args,
+		      struct lsw_call_args __user *uargs)
 {
 	u32 size = min(ch->size - LSW_CALL_HEADER, args->reply_max);
 
@@ -197,12 +216,16 @@ static int copy_reply(struct lsw_channel *ch, const struct lsw_call_args *args)
 	if (size && copy_to_user(u64_to_user_ptr(args->reply_data),
 				 ch->buffer + LSW_CALL_HEADER, size))
 		return LSW_CALL_DATA_FAULT;
+	/* these may be other arguments than those the call was made with */
+	if (ch->file && args->flags & LSW_CALL_FD)
+		return open_file(ch, &uargs->fd);
 	return 0;
 }
 
 static void channel_idle(struct lsw_channel *ch)
 {
 	struct task_struct *task = ch->task;
+	struct file *file;
 
 	if (ch->masked) {
 		ch->masked = false;
@@ -215,8 +238,12 @@ static void channel_idle(struct lsw_channel *ch)
 		list_del_init(&ch->node);
 	ch->task = NULL;
 	ch->state = CH_IDLE;
+	file = ch->file;
+	ch->file = NULL;
 	spin_unlock(&ch->srv->lock);
 	put_task_struct(task);
+	if (file)
+		fput(file);
 }
 
 static int wait_for_reply(struct lsw_channel *ch)
@@ -258,7 +285,8 @@ static long lsw_call(struct lsw_channel *ch, void __user *argp)
 
 	if (copy_from_user(&args, argp, sizeof(args)))
 		return -EFAULT;
-	if (args.count > LSW_CALL_MAX_VECS || args.flags & ~LSW_CALL_SIGMASK)
+	if (args.count > LSW_CALL_MAX_VECS ||
+	    args.flags & ~(LSW_CALL_SIGMASK | LSW_CALL_FD))
 		return -EINVAL;
 
 	spin_lock(&srv->lock);
@@ -272,6 +300,7 @@ static long lsw_call(struct lsw_channel *ch, void __user *argp)
 	} else {
 		ch->state = CH_COPYING;
 		ch->task = get_task_struct(current);
+		ch->wants_file = args.flags & LSW_CALL_FD;
 	}
 	spin_unlock(&srv->lock);
 	if (ret)
@@ -308,7 +337,7 @@ static long lsw_call(struct lsw_channel *ch, void __user *argp)
 	if (ret == -ERESTARTNOINTR)
 		return ret;
 	if (!ret)
-		ret = copy_reply(ch, &args);
+		ret = copy_reply(ch, &args, argp);
 done:
 	channel_idle(ch);
 	return ret;
@@ -345,9 +374,16 @@ static long channel_ioctl(struct file *file, unsigned int cmd, unsigned long par
 static int channel_release(struct inode *inode, struct file *file)
 {
 	struct lsw_channel *ch = file->private_data;
+	struct file *unused;
 
 	/* A request that was made is served, as if it were in a pipe. */
+	spin_lock(&ch->srv->lock);
 	WRITE_ONCE(ch->closed, true);
+	unused = ch->file;
+	ch->file = NULL;
+	spin_unlock(&ch->srv->lock);
+	if (unused)
+		fput(unused);
 	kref_put(&ch->ref, channel_free);
 	return 0;
 }
@@ -432,9 +468,58 @@ static long destroy_channel(struct lsw_server *srv, unsigned long id)
 
 /* ---- the server --------------------------------------------------- */
 
+static bool is_anon_inode(struct file *file)
+{
+	return file_inode(file)->i_sb->s_magic == ANON_INODE_FS_MAGIC;
+}
+
+/*
+ * A caller may be stuck or gone, and its channel keeps the file open meanwhile.
+ * So this must not be a file that can hold others, which may include the very
+ * channel, or its server: they would keep each other open forever.  Local
+ * sockets can, and have a garbage collector that doesn't know about us.
+ */
+static bool can_pass_file(struct file *file)
+{
+	struct socket *sock;
+	int family;
+
+	if (is_anon_inode(file))
+		return lsw_is_obj(file);
+	switch (file_inode(file)->i_mode & S_IFMT) {
+	case S_IFREG:
+	case S_IFDIR:
+	case S_IFIFO:
+		return true;
+	case S_IFSOCK:
+		sock = sock_from_file(file);
+		if (!sock)
+			return false;
+		family = READ_ONCE(sock->ops)->family;
+		return family == PF_INET || family == PF_INET6;
+	default:
+		return false;
+	}
+}
+
+static int get_reply_file(struct lsw_channel *ch, u32 reply_fd, struct file **ret)
+{
+	struct file *file = fget_raw(reply_fd - 1);
+
+	if (!file)
+		return -EBADF;
+	if (!ch->wants_file || !can_pass_file(file)) {
+		fput(file);
+		return -EOPNOTSUPP;
+	}
+	*ret = file;
+	return 0;
+}
+
 static int server_reply(struct lsw_server *srv, const struct lsw_serve_args *args)
 {
 	struct lsw_channel *ch = xa_load(&srv->channels, args->id);
+	struct file *file = NULL;
 	struct task_struct *task;
 	int ret;
 
@@ -443,17 +528,31 @@ static int server_reply(struct lsw_server *srv, const struct lsw_serve_args *arg
 		return 0;
 	if (args->reply_size > LSW_CALL_MAX_SIZE - LSW_CALL_HEADER)
 		return -EMSGSIZE;
+	if (args->reply_fd) {
+		ret = get_reply_file(ch, args->reply_fd, &file);
+		if (ret)
+			return ret;
+	}
 	/* not the server's fault if the user has too much */
 	ret = reserve_buffer(ch, LSW_CALL_HEADER + args->reply_size, true);
 	if (ret)
-		return ret;
+		goto err_file;
+	ret = -EFAULT;
 	if (copy_from_user(ch->buffer, u64_to_user_ptr(args->reply), LSW_CALL_HEADER) ||
 	    (args->reply_size &&
 	     copy_from_user(ch->buffer + LSW_CALL_HEADER,
 			    u64_to_user_ptr(args->reply_data), args->reply_size)))
-		return -EFAULT;
+		goto err_file;
 	ch->size = LSW_CALL_HEADER + args->reply_size;
 
+	if (file) {
+		spin_lock(&srv->lock);
+		if (!ch->closed)
+			swap(ch->file, file);
+		spin_unlock(&srv->lock);
+		if (file)
+			fput(file);
+	}
 	task = get_task_struct(ch->task);
 	smp_store_release(&ch->state, CH_REPLIED);	/* pairs with wait_for_reply() */
 	/*
@@ -463,6 +562,11 @@ static int server_reply(struct lsw_server *srv, const struct lsw_serve_args *arg
 	lsw_wake_task(task, task_cpu(task) == raw_smp_processor_id() &&
 			    list_empty_careful(&srv->pending));
 	return 0;
+
+err_file:
+	if (file)
+		fput(file);
+	return ret;
 }
 
 /* Pass the next request to the server; returns 0 if there is none. */
@@ -617,7 +721,7 @@ static void server_unpoll(struct lsw_server *srv)
  */
 static bool is_epoll(struct file *file)
 {
-	return !strcmp(file_inode(file)->i_sb->s_type->name, "anon_inodefs") &&
+	return is_anon_inode(file) &&
 	       !strcmp(file->f_path.dentry->d_name.name, "[eventpoll]") &&
 	       file_can_poll(file);
 }

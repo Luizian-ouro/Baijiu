@@ -121,6 +121,7 @@ long lsw_abandon(struct lsw_inst *inst, void __user *argp);
 long lsw_ntsync_wait(struct lsw_inst *inst, void __user *argp, bool all);
 long lsw_wait(struct lsw_inst *inst, void __user *argp);
 void lsw_wake_task(struct task_struct *task, bool sync);
+bool lsw_is_obj(struct file *file);
 
 /* lsw_call.c */
 long lsw_create_server(void);

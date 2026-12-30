@@ -4,12 +4,15 @@
  */
 #define _GNU_SOURCE
 #include <poll.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include "../../lib/lsw_client.h"
@@ -18,7 +21,7 @@
 #define MS 1000000ull
 #define DATA_MAX (LSW_CALL_MAX_SIZE - LSW_CALL_HEADER)
 
-enum op { OP_ECHO, OP_SUM, OP_WAIT, OP_QUIT, OP_DESTROY, OP_CREATE };
+enum op { OP_ECHO, OP_SUM, OP_WAIT, OP_QUIT, OP_DESTROY, OP_CREATE, OP_FILE };
 
 struct message {
 	uint32_t op;
@@ -64,6 +67,7 @@ struct server {
 	pthread_t thread;
 	volatile long requests, polls, nothing, errors;
 	volatile int release;	/* ends OP_WAIT */
+	volatile int refused;	/* why a file couldn't be sent */
 };
 
 static int channel(struct server *srv, uint64_t cookie)
@@ -89,9 +93,16 @@ static void *serve(void *arg)
 		struct epoll_event event;
 
 		if (ioctl(srv->fd, LSW_IOC_SERVER_SERVE, &args)) {
-			srv->errors++;
-			break;
+			if (!args.reply_fd) {
+				srv->errors++;
+				break;
+			}
+			/* the reply is still to be made, now without the file */
+			srv->refused = errno;
+			args.reply_fd = 0;
+			continue;
 		}
+		args.reply_fd = 0;
 		if (args.event == LSW_SERVE_NOTHING) {
 			srv->nothing++;
 			continue;
@@ -113,6 +124,12 @@ static void *serve(void *arg)
 		case OP_WAIT:
 			while (!srv->release)
 				sleep_ms(1);
+			break;
+		case OP_FILE:
+			while (msg->want && !srv->release)
+				sleep_ms(1);
+			args.reply_fd = msg->value + 1;
+			args.reply_size = 8;
 			break;
 		case OP_ECHO:
 			memcpy(data, request + sizeof(*msg), msg->size);
@@ -262,7 +279,7 @@ TEST_F(call, arguments)
 	EXPECT_EQ(-1, ioctl(self->fd, LSW_IOC_CALL, &args));
 	EXPECT_EQ(EINVAL, errno);
 	args.count = 1;
-	args.flags = 2;
+	args.flags = 4;
 	EXPECT_EQ(-1, ioctl(self->fd, LSW_IOC_CALL, &args));
 	EXPECT_EQ(EINVAL, errno);
 	args.flags = 0;
@@ -429,6 +446,261 @@ TEST_F(call, signals)
 	EXPECT_EQ(0, call(self->fd, &msg, NULL, 0, NULL, 0));
 	EXPECT_EQ(2, self->srv.requests);
 }
+
+/* ---- files that come with replies --------------------------------- */
+
+static int count_fds(void)
+{
+	DIR *dir = opendir("/proc/self/fd");
+	int n = 0;
+
+	while (readdir(dir))
+		n++;
+	closedir(dir);
+	return n;
+}
+
+/* Ask for a file of the server; what became of it is in args->fd. */
+static int call_file(int ch, int fd, struct lsw_call_args *args)
+{
+	static __thread uint64_t data;
+	struct message msg = { .op = OP_FILE, .client = 1, .value = fd };
+
+	*args = (struct lsw_call_args){
+		.request = (uintptr_t)&msg, .reply = (uintptr_t)&msg,
+		.reply_data = (uintptr_t)&data, .reply_max = sizeof(data),
+		.flags = LSW_CALL_FD, .fd = LSW_NO_FD,
+	};
+	return ioctl(ch, LSW_IOC_CALL, args) ? -errno : 0;
+}
+
+static int same_file(int fd1, int fd2)
+{
+	struct stat st1, st2;
+
+	return !fstat(fd1, &st1) && !fstat(fd2, &st2) &&
+	       st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino;
+}
+
+/* Whether nobody has the other end of a pipe open (any more). */
+static int hung_up(int fd, int ms)
+{
+	struct pollfd pfd = { .fd = fd };
+
+	return poll(&pfd, 1, ms) == 1 && pfd.revents & POLLHUP;
+}
+
+TEST_F(call, files)
+{
+	struct ntsync_sem_args sem = { .count = 1, .max = 2 };
+	struct lsw_call_args args;
+	int fds[5], refused[7], pair[2], i, n;
+	uint32_t prev = 1;
+
+	ASSERT_TRUE(dev.features & LSW_FEAT_CALL_FDS);
+	fds[0] = open("/tmp", O_TMPFILE | O_RDWR, 0600);
+	fds[1] = open("/", O_RDONLY | O_DIRECTORY);
+	fds[2] = socket(AF_INET, SOCK_DGRAM, 0);
+	ASSERT_EQ(0, pipe(pair));
+	fds[3] = pair[0];
+	fds[4] = ioctl(dev.fd, NTSYNC_IOC_CREATE_SEM, &sem);
+	n = count_fds();
+	for (i = 0; i < 5; i++) {
+		ASSERT_LE(0, fds[i]);
+		ASSERT_EQ(0, call_file(self->fd, fds[i], &args));
+		ASSERT_LE(0, args.fd);
+		EXPECT_NE(fds[i], args.fd);
+		EXPECT_EQ(FD_CLOEXEC, fcntl(args.fd, F_GETFD));
+		EXPECT_TRUE(same_file(fds[i], args.fd));
+		EXPECT_EQ(n + 1, count_fds());
+		if (!i) {	/* and it is not only the same inode */
+			EXPECT_EQ(5, write(fds[0], "12345", 5));
+			EXPECT_EQ(5, lseek(args.fd, 0, SEEK_CUR));
+		}
+		if (i == 4) {
+			EXPECT_EQ(0, ioctl(args.fd, NTSYNC_IOC_SEM_RELEASE, &prev));
+			EXPECT_EQ(1, prev);
+		}
+		close(args.fd);
+	}
+	EXPECT_EQ(0, self->srv.refused);
+
+	/* a caller that knows nothing about it */
+	ASSERT_EQ(0, call_file(self->fd, fds[0], &args));
+	close(args.fd);
+	args.flags = 0;
+	args.fd = 12345;
+	{
+		struct message msg = { .op = OP_FILE, .client = 1, .value = fds[0] };
+
+		args.request = args.reply = (uintptr_t)&msg;
+		EXPECT_EQ(0, ioctl(self->fd, LSW_IOC_CALL, &args));
+	}
+	EXPECT_EQ(12345, args.fd);
+	EXPECT_EQ(EOPNOTSUPP, self->srv.refused);
+
+	/* files that can keep others open, and with them the server or channel */
+	refused[0] = self->srv.fd;
+	refused[1] = self->fd;
+	refused[2] = self->srv.epoll;
+	refused[3] = eventfd(0, 0);
+	refused[4] = dev.fd;
+	refused[5] = open("/dev/null", O_RDWR);
+	refused[6] = socket(AF_UNIX, SOCK_DGRAM, 0);
+	for (i = 0; i < 7; i++) {
+		self->srv.refused = 0;
+		EXPECT_EQ(0, call_file(self->fd, refused[i], &args));
+		EXPECT_EQ(LSW_NO_FD, args.fd);
+		EXPECT_EQ(EOPNOTSUPP, self->srv.refused);
+	}
+	EXPECT_EQ(0, call_file(self->fd, 12345, &args));
+	EXPECT_EQ(LSW_NO_FD, args.fd);
+	EXPECT_EQ(EBADF, self->srv.refused);
+	EXPECT_EQ(n + 3, count_fds());
+	for (i = 0; i < 5; i++)
+		close(fds[i]);
+	close(pair[1]);
+	close(refused[3]);
+	close(refused[5]);
+	close(refused[6]);
+}
+
+/* If the caller doesn't get the file, nobody has it. */
+TEST_F(call, lost_files)
+{
+	struct lsw_call_args *args = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+					  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct message msg = { .op = OP_FILE, .client = 1 };
+	struct rlimit limit, old;
+	int fds[2], n, i;
+
+	for (i = 0; i < 4; i++) {
+		ASSERT_EQ(0, pipe(fds));
+		n = count_fds();
+		msg = (struct message){ .op = OP_FILE, .client = 1, .value = fds[1] };
+		*args = (struct lsw_call_args){
+			.request = (uintptr_t)&msg, .reply = (uintptr_t)&msg,
+			.flags = LSW_CALL_FD, .fd = LSW_NO_FD,
+		};
+		switch (i) {
+		case 0:		/* no space in the table */
+			ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &old));
+			limit = (struct rlimit){ 3, old.rlim_max };
+			ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &limit));
+			EXPECT_EQ(0, ioctl(self->fd, LSW_IOC_CALL, args));
+			ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &old));
+			EXPECT_EQ(LSW_FD_LOST, args->fd);
+			break;
+		case 1:		/* the number can't be written */
+			ASSERT_EQ(0, mprotect(args, 4096, PROT_READ));
+			EXPECT_EQ(-1, ioctl(self->fd, LSW_IOC_CALL, args));
+			EXPECT_EQ(EFAULT, errno);
+			ASSERT_EQ(0, mprotect(args, 4096, PROT_READ | PROT_WRITE));
+			EXPECT_EQ(LSW_NO_FD, args->fd);
+			break;
+		case 2:		/* neither can the data */
+			args->reply_data = 8;
+			args->reply_max = 8;
+			EXPECT_EQ(LSW_CALL_DATA_FAULT, ioctl(self->fd, LSW_IOC_CALL, args));
+			EXPECT_EQ(LSW_NO_FD, args->fd);
+			break;
+		case 3:		/* nor the header */
+			args->reply = 8;
+			EXPECT_EQ(-1, ioctl(self->fd, LSW_IOC_CALL, args));
+			EXPECT_EQ(EFAULT, errno);
+			EXPECT_EQ(LSW_NO_FD, args->fd);
+			break;
+		}
+		EXPECT_EQ(n, count_fds());
+		EXPECT_FALSE(hung_up(fds[0], 0));
+		close(fds[1]);
+		EXPECT_TRUE(hung_up(fds[0], 1000));
+		close(fds[0]);
+	}
+	EXPECT_EQ(0, self->srv.refused);
+	munmap(args, 4096);
+}
+
+static void sleep_forever(int sig)
+{
+	char c = 0;
+
+	if (write(STDOUT_FILENO, &c, 1) == 1)
+		for (;;)
+			pause();
+}
+
+TEST_F(call, files_of_other_processes)
+{
+	struct sigaction sa = { .sa_handler = sleep_forever };
+	struct message msg = { .op = OP_FILE, .client = 1, .want = 1 };
+	struct lsw_call_args args = {
+		.request = (uintptr_t)&msg, .reply = (uintptr_t)&msg,
+		.flags = LSW_CALL_FD, .fd = LSW_NO_FD,
+	};
+	int fds[2], ready[2], ch, n, i, status;
+	pid_t pid;
+	char c;
+
+	for (i = 0; i < 3; i++) {
+		ASSERT_EQ(0, pipe(fds));
+		ASSERT_EQ(0, pipe(ready));
+		ch = new_channel(self->fd, 1);
+		ASSERT_LE(0, ch);
+		msg.value = fds[1];
+		self->srv.release = 0;
+		self->srv.requests = 0;
+		pid = fork();
+		if (!pid) {
+			dup2(ready[1], STDOUT_FILENO);
+			sigaction(SIGUSR2, &sa, NULL);
+			close(fds[1]);		/* most likely this is the one to come */
+			close(ready[1]);
+			_exit(ioctl(ch, LSW_IOC_CALL, &args) || args.fd < 0 ||
+			      write(args.fd, "x", 1) != 1);
+		}
+		close(ch);
+		close(ready[1]);
+		while (!self->srv.requests)
+			sleep_ms(1);
+		sleep_ms(20);
+		n = count_fds();
+		switch (i) {
+		case 0:		/* it gets it, and we don't */
+			self->srv.release = 1;
+			ASSERT_EQ(pid, waitpid(pid, &status, 0));
+			EXPECT_EQ(0, status);
+			EXPECT_EQ(n, count_fds());
+			EXPECT_EQ(1, read(fds[0], &c, 1));
+			EXPECT_EQ('x', c);
+			close(fds[1]);
+			break;
+		case 1:		/* it is dead before there is a reply */
+			kill(pid, SIGKILL);
+			ASSERT_EQ(pid, waitpid(pid, &status, 0));
+			self->srv.release = 1;
+			sleep_ms(20);
+			close(fds[1]);
+			break;
+		case 2:		/* the reply is there, but it is busy with a signal */
+			kill(pid, SIGUSR2);
+			EXPECT_EQ(1, read(ready[0], &c, 1));
+			self->srv.release = 1;
+			sleep_ms(50);
+			close(fds[1]);
+			EXPECT_FALSE(hung_up(fds[0], 50));
+			kill(pid, SIGKILL);
+			ASSERT_EQ(pid, waitpid(pid, &status, 0));
+			break;
+		}
+		EXPECT_TRUE(hung_up(fds[0], 1000));
+		EXPECT_EQ(0, self->srv.refused);
+		close(fds[0]);
+		close(ready[0]);
+	}
+}
+
+/* ---- processes ---------------------------------------------------- */
 
 TEST_F(call, stop_and_continue)
 {

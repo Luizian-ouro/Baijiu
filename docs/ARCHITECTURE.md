@@ -101,6 +101,18 @@ way back: the two then run one after the other with warm caches, and no sleeping
 woken. `SignalObjectAndWait()` does the same. Waking the other processor is most of what a
 request costs; [BENCHMARKS.md](BENCHMARKS.md) has numbers, and says what has not been measured yet.
 
+Some replies come with a file: opening a file, a mapping or a registry hive, or the first use of an object.
+Such a file descriptor used to go through a Unix socket, which takes a `sendmsg()` of the server and a
+`recvmsg()` of the thread in addition to the request. Now the server names the file along with its reply
+(`reply_fd` of `LSW_IOC_SERVER_SERVE`), and the module installs it in the thread that gets the reply, so
+the whole request is still one system call on each side. The descriptor appears only there, with
+`O_CLOEXEC`, and only when nothing else can go wrong any more; if the thread is killed, or there is no
+space for another file descriptor, the file is closed. The module passes on regular files, directories,
+pipes, Internet sockets and its own objects. Everything else could itself hold other files, among them the
+channel that it is in, and nobody would ever close that circle, so the server sends the rest through the
+socket as before. It does the same with a module that can't do this, and a program that doesn't ask for
+files gets them through the socket, too.
+
 The pipes still exist. A thread uses them until it has its channel and for requests of more than 64 KB,
 and their end is how the server learns that a thread is gone. `LSW_PIPES=1` in the environment of
 `wineserver` turns the channels off, for comparison.
