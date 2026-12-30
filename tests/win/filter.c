@@ -1333,6 +1333,7 @@ int main(int argc, char **argv)
 	HANDLE token;
 	TOKEN_PRIVILEGES privilege = { 1 };
 	int bits = sizeof(void *) * 8, driver_bits = argc > 1 && atoi(argv[1]) ? atoi(argv[1]) : bits;
+	int repeat = argc > 2 ? atoi(argv[2]) : 0;	/* only what many threads do, so many times */
 
 	if (argc > 2 && !strcmp(argv[1], "wait"))
 		return wait_for_file(argv[2]);
@@ -1358,7 +1359,14 @@ int main(int argc, char **argv)
 			return run_times();
 		CHECK(CreateDirectoryA(dir, NULL));
 		RUN(test_load);
-		if (port) {
+		if (port && repeat) {
+			while (repeat--) {
+				if (see_everything && repeat % 5 == 4)
+					RUN(test_cancel);
+				RUN(test_threads);
+			}
+			CHECK(FilterUnload(FILTER) == S_OK);
+		} else if (port) {
 			RUN(test_messages);
 			RUN(test_information);
 			RUN(test_kernel_io);
