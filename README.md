@@ -13,15 +13,16 @@ $ ./library.dll ExportedFunction arguments
 *[A video of two minutes](docs/demo/lsw-demo.mp4), of LSW, which this is a fork of: the module, programs,
 a driver, Direct3D 9, 11 and 12. [How it was recorded](docs/demo/README.md)*
 
-Baijiu is a fork of [LSW](https://github.com/simonsickle/LSW), and the engine is LSW's, with its names:
-the module is `lsw.ko`, the command is `lsw`, the Wine patches are the same series. What this fork adds
-is the other half of what WSL is, the part that manages a distribution rather than runs one program:
-a prefix that stays up and is looked after, a command line for it, the two directions of interop, and
-a way to install, update and roll it back.
+Baijiu began as a fork of [LSW](https://github.com/simonsickle/LSW), and the engine is LSW's, with its
+names: the module is `lsw.ko`, the command is `lsw`, the Wine patches are the same series. It goes its
+own way from there — it does not follow upstream and nothing here is sent back — and what it adds is the
+other half of what WSL is, the part that manages a distribution rather than runs one program: a prefix
+that stays up and is looked after, a command line for it, the two directions of interop, and a way to
+install, update and roll it back.
 
-The fork follows upstream `main`; its own additions to the Wine series are the last two patches,
-`1153` for `net.allow_l2` and `1154` for a build that clang accepts. Everything under `docs/` still
-says LSW where it describes the engine, which is the point: it is the same engine.
+Its own additions to the Wine series are the last two patches, `1153` for `net.allow_l2` and `1154` for
+a build that clang accepts. Everything under `docs/` still says LSW where it describes the engine, which
+is the point: it is the same engine, and LSW's licence and copyright notices stay as they are.
 
 The engine, LSW, is WSL turned around. A kernel module, `lsw.ko`, gives Windows code
 the kernel services it expects, underneath the Windows user space that Valve's Proton
@@ -417,3 +418,6 @@ LGPL-2.1, dxvk-nvapi, Microsoft's driver framework (`kmdf/LICENSE.MIT`) and Micr
 Liberation fonts under the names that Windows uses, under the SIL Open Font License, and the icons of the
 Uno Platform under the Apache License 2.0. The list of games in `tools/steam-games.h` comes from Proton, under a BSD
 license. Wine's header `mi.h` is that of mingw-w64, in the public domain.
+
+Baijiu is a derivative of LSW under the same terms, with LSW's copyright notices kept and the changes
+of this fork recorded in its git history, which is what GPL-2.0 and LGPL-2.1 ask for.
