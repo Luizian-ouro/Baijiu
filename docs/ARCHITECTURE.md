@@ -508,6 +508,28 @@ because `WUDFRd.sys` has made copies.
 A driver only gets as far in impersonating a program as both the program (`SECURITY_SQOS_PRESENT`) and the `.inf` file
 (`UmdfImpersonationLevel`) allow.
 
+### Drivers for UMDF 1 (`wudfx.dll`)
+
+Version 1 of the user-mode framework looks quite different: a driver is a COM class, whose CLSID is in the `.inf` file (`DriverCLSID`), and gets
+and implements COM interfaces. But behind the interfaces are the same queues, requests, I/O targets and memory objects. So `wudfx.dll` is a layer
+above `wudfx02000.dll`, and each object of version 1 is the context of an object of KMDF. Queues, power states, cancellation and the order in which
+objects go away are those of Microsoft's framework. `WUDFRd.sys` looks at `UmdfLibraryVersion` to decide what a driver gets. A stack can have
+drivers for both versions.
+
+What differs from version 2:
+- The input and the output of a buffered request are two buffers, as in the host process of Windows, where the driver gets copies.
+- With the locking constraint `WdfDeviceLevel`, the default, callbacks for queues, files and cancellation of a device don't run at the same time.
+  `wudfx.dll` has its own lock for that; the one of KMDF doesn't cover the same callbacks.
+- Queues with that constraint `None` are really parallel. A driver waits with functions of user mode that `ntoskrnl.exe` doesn't notice, so another
+  thread goes on with the requests before a callback starts. A program that starts an asynchronous request still waits until the callback has returned.
+- USB targets use `winusb.sys`, which the `.inf` file makes a lower filter of the device. `winusb.dll` does the work for programs and for `wudfx.dll`.
+- Drivers may let their USB device sleep while it is idle. `wineusb.sys` reports the devices that can wake up the computer, and accepts the request
+  for that, but never asks the driver to turn the device off: Linux suspends devices by itself.
+- Co-installers that update the framework (`WudfUpdate_*.dll`) aren't called, and may be missing.
+
+The documentation lists the methods of the interfaces in alphabetical order. The real order and the IIDs are from the interface definitions that
+Microsoft publishes for the metadata of the WDK (`microsoft/wdkmetadata`).
+
 ### HID minidrivers for the frameworks (`mshidkmdf.sys`, `mshidumdf.sys`)
 
 A driver for a virtual or unusual HID device normally registers itself with `hidclass.sys`, which then takes over its driver object. The frameworks
@@ -1004,6 +1026,44 @@ This covers less than on Windows:
   If it is there, it is asked; see "Connections for drivers" below.
 * Linux has already accepted a connection when the filters see it. If they block it, the other side sees a connection that
   is closed at once, and not one that nobody answers.
+
+#### Network drivers for the framework (`netadaptercx.sys`)
+
+Newer network drivers are written for KMDF and its class extension NetAdapterCx: the driver has the device, says what
+its adapter can do, and exchanges packets with the system through rings in memory instead of lists. `wdfldr.sys` loads
+`netadaptercx.sys` when a driver asks for it. It is a driver of its own to both sides:
+
+- To the framework it is a class extension. It adds its data to the driver's devices as contexts, and follows their
+  life with the same functions as a driver would.
+- To `ndis.sys` it is a miniport for NDIS 6.30. An adapter that a client starts is registered there with the client's
+  name, address, speed and registry key. So interfaces of Linux, DHCP, filters, protocols and `nsiproxy.sys` see no difference.
+
+Each adapter has a queue for sending and one for receiving, and each queue a thread that calls the driver's `EvtPacketQueueAdvance` until there
+is nothing left to do, then switches on the driver's notification and waits.
+
+- A frame that is sent is described by fragments that point into the memory of its MDLs. If it has too many parts for the
+  driver, or if the driver wants gaps or an alignment that they do not have, it is copied.
+- For receiving, the buffers belong to the system or to the driver, which then gets each back when the last user is done with it.
+- Optional data for packets and fragments ("extensions") is found by name. Those for virtual addresses, MDLs, checksums and the return context of buffers
+  exist; asking for others fails, or finds nothing.
+
+It is an own implementation. Microsoft publishes its source under the MIT licence, but not the
+headers that it needs from Windows, among them those of the engine for its state machines and of about 30 private functions of Microsoft's `ndis.sys`.
+
+What drivers call has no names, only places in a table. The places in the source without a remark are certain, because ovpn-dco
+calls them and works. The others are marked with `unconfirmed`. A driver that calls an unknown one gets an exception, and the log says so
+(`WINEDEBUG=err+netcx`).
+
+There is no DMA, because an adapter with real hardware needs the module's access to it, and nobody has tried one.
+
+An adapter is in IP's table of interfaces as soon as it is there, not only with its first address (`nsiproxy.sys`): programs like WireGuard for
+Windows wait for that before they configure it. `ndis.sys` also makes devices and registry keys for the interfaces of Linux; it tells them apart by their GUID,
+which ends in "NetDev" in ASCII, and leaves everything else to the adapter's driver and its installation.
+
+#### CNG for drivers
+
+OpenVPN's driver encrypts with CNG at DISPATCH_LEVEL. `cng.sys` passes everything on to `bcrypt.dll` in the driver's process, which uses GnuTLS.
+A key keeps its cipher from message to message, because making it again takes longer than the encryption of a packet.
 
 #### Packets for drivers (`fwpkclnt.sys`)
 

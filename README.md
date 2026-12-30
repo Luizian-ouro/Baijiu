@@ -149,7 +149,7 @@ Drivers that are written for Microsoft's Kernel-Mode Driver Framework (KMDF), as
 ones are, run on that framework itself: Microsoft has published its source, and LSW builds
 it. Drivers for plug and play devices work too, with `.inf` files, the driver store, and
 buses that have devices of their own. `lsw pnputil` lists, adds and removes drivers, and
-restarts devices. Drivers for version 2 of the User-Mode Driver Framework (UMDF) run on the same
+restarts devices. Drivers for versions 1 and 2 of the User-Mode Driver Framework (UMDF) run on the same
 framework. Setup programs for drivers have to be 64-bit, as on 64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games, and
 HidHide can hide controllers from them. PawnIO, which programs for monitoring hardware use today, installs
 and runs its signed modules; see below for the access to the hardware.
@@ -165,7 +165,7 @@ others are built, install with their own setup programs, and their drives, folde
 work in all Windows programs, `net use` included. Linux programs don't see them.
 
 Network drivers work without a network card of their own: virtual adapters of VPN clients, also of those from the time of
-Windows XP, protocols that capture and send
+Windows XP and the current ones for Microsoft's NetAdapterCx, protocols that capture and send
 frames, as WinPcap does, and filters between an adapter and everything that uses it. They are installed as on Windows, from `.inf` files,
 by setup programs or with `lsw netcfg`.
 
@@ -189,7 +189,8 @@ and every Windows program that they run, can then read and change the traffic of
 want**, as anybody can who installs a VPN client or a packet filter. They can't change the interfaces that Linux has
 itself. Name servers that a VPN brings along are used where systemd-resolved is in charge of them.
 
-WireGuard's own driver works, too, with its encryption and its sockets in the driver as on Windows. (On Linux, the WireGuard
+WireGuard for Windows and its own driver work, too, with the encryption and the sockets in the driver as on Windows, and so does OpenVPN's
+for data channel offload, which is several times as fast as OpenVPN with TAP. (On Linux, the WireGuard
 that Linux has is faster; this is for programs that bring theirs along.)
 
 The same right lets drivers look at packets: WinDivert, and programs that are built on it such as GoodbyeDPI, can read, block,

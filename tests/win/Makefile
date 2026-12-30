@@ -2,7 +2,7 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
-CONSOLE = console driver sync iocp alpc winrt mui container syscalls bench filebench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dxgi duplication dcomp transparent display d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks vdisk diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
+CONSOLE = console driver sync handles iocp alpc winrt mui container syscalls bench filebench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dxgi duplication dcomp transparent display d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks vdisk diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
 TARGETS = $(foreach a,32 64,$(CONSOLE:%=$(O)/%$(a).exe) $(O)/testdll$(a).dll $(O)/testdrv$(a).sys $(O)/testreg$(a).sys $(O)/testdisk$(a).sys $(O)/testinput$(a).sys $(O)/testusb$(a).sys)
@@ -127,6 +127,12 @@ CONSOLE += stor
 TARGETS += $(foreach a,32 64,$(O)/stor$(a).exe $(O)/teststor$(a).sys $(O)/teststorx$(a).sys)
 endif
 
+# version 1 of UMDF, whose interfaces mingw-w64 doesn't have
+ifneq ($(and $(wildcard $(WINESRC)/dlls/wudfx/device.c),$(wildcard $(WINEOBJ)/Makefile)),)
+CONSOLE += umdf1
+TARGETS += $(foreach a,32 64,$(O)/umdf1$(a).exe $(O)/testumdf1$(a).dll)
+endif
+
 # notifications need the headers that Wine's build makes
 ifneq ($(and $(wildcard $(WINESRC)/dlls/wpnapps/toast.c),$(wildcard $(WINEOBJ)/Makefile)),)
 CONSOLE += toast
@@ -138,6 +144,7 @@ endif
 
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 umdf_LIBS = -lsetupapi -lnewdev -lcfgmgr32 -ladvapi32
+umdf1_LIBS = $(umdf_LIBS)
 wdfhid_LIBS = -lsetupapi -lnewdev -lhid -ladvapi32
 msix_LIBS = -loleaut32 -lshlwapi -lcrypt32 -ladvapi32 -lruntimeobject
 ks_LIBS = -lsetupapi -lnewdev -lksuser -lksguid -ladvapi32 -lstrmiids -lole32 -loleaut32 -luuid
@@ -153,6 +160,7 @@ winrt_LIBS = -loleaut32
 container_LIBS = -ladvapi32
 api_LIBS = -ladvapi32 -lgdi32 -lusp10
 registry_LIBS = -lntdll
+handles_LIBS = -lntdll -ladvapi32
 regstore_LIBS = -lntdll
 reghive_LIBS = -lntdll -ladvapi32
 offreg_LIBS = -ladvapi32
@@ -331,7 +339,7 @@ $(O)/testprot32.sys $(O)/testprot64.sys: testprot.h
 $(O)/testlwf32.sys $(O)/testlwf64.sys: testlwf.h
 $(O)/miniport32.exe $(O)/miniport64.exe $(O)/testmini32.sys $(O)/testmini64.sys: testmini.h
 $(O)/netcx32.exe $(O)/netcx64.exe $(O)/testnetcx32.sys $(O)/testnetcx64.sys: testnetcx.h testdrv.h
-$(O)/miniport32.exe $(O)/miniport64.exe $(O)/netcx32.exe $(O)/netcx64.exe: adapter.h
+$(O)/miniport32.exe $(O)/miniport64.exe $(O)/netcx32.exe $(O)/netcx64.exe: adapter.h testlwf.h
 $(O)/testmini32.sys $(O)/testmini64.sys $(O)/testnetcx32.sys $(O)/testnetcx64.sys: echonet.h
 $(O)/testnetcx32.sys $(O)/testnetcx64.sys: netcxddi.h
 $(O)/testnetcx32.sys: $(O)/libcng32.a
@@ -453,6 +461,13 @@ $(O)/testidd64.dll: testidd.c testidd.h testumdf.h testdrv.h umdfentry.h | $(O)
 
 $(foreach a,32 64,$(O)/d3d8$(a).exe $(O)/d3d9$(a).exe): d3dtest.h
 $(O)/umdf32.exe $(O)/umdf64.exe: testumdf.h testdrv.h
+$(O)/umdf132.exe $(O)/umdf164.exe: testumdf1.h testumdf.h testdrv.h
+
+$(O)/include/wudf/wudfddi.h $(O)/include/wudf/wudfusb.h: $(O)/include/wudf/%.h: $(WINEOBJ)/include/%.h
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/testumdf1%.dll: testumdf1.c testumdf1.def testumdf1.h testumdf.h testdrv.h ../usb/device.h $(O)/include/wudf/wudfddi.h $(O)/include/wudf/wudfusb.h | $(O)
+	$(CC$*) $(CFLAGS) -I$(O)/include/wudf -shared -static -s -o $@ $< testumdf1.def -Wl,--kill-at -Wl,--enable-stdcall-fixup -lwinusb -lws2_32 -lole32 -luuid -ladvapi32
 $(O)/idd32.exe $(O)/idd64.exe: testidd.h testdrv.h
 $(foreach a,32 64,$(O)/wdfhid$(a).exe $(O)/testhid$(a).dll $(O)/testhid$(a).sys): testhid.h
 $(O)/d3d1132.exe $(O)/d3d1164.exe: linklib.h

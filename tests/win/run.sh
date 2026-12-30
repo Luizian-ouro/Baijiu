@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf wdfhid idd filter disks diskinfo stor vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
+tests=${*:-exec console sync handles iocp alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -114,6 +114,11 @@ for t in $tests; do
 		# needs the driver framework, too; this starts the 32-bit program itself
 		[ -f "$bin/testumdf64.dll" ] || { echo "SKIP umdf"; continue; }
 		check umdf64 0 "0 failures" "$bin/umdf64.exe"
+		;;
+	umdf1)
+		# drivers for version 1 of UMDF, also above and below one for version 2; this starts the 32-bit program itself
+		[ -f "$bin/testumdf164.dll" ] || { echo "SKIP umdf1"; continue; }
+		check umdf164 0 "0 failures" "$bin/umdf164.exe"
 		;;
 	wdfhid)
 		# HID minidrivers for both frameworks; this starts the 32-bit program itself
@@ -302,6 +307,7 @@ for t in $tests; do
 			check usb$a 0 "0 failures" env "${usbenv[@]}" "$bin/usb$a.exe"
 			check usbdrv$a 0 "0 failures" env "${usbenv[@]}" "$bin/usbdrv$a.exe"
 		done
+		[ -f "$bin/testumdf164.dll" ] && WINTEST=usb check umdf1usb 0 "0 failures" env "${usbenv[@]}" "$bin/umdf164.exe"
 		"$top/build/tools/lsw" kill
 		;;
 	tasks)
