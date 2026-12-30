@@ -314,7 +314,7 @@ access to a process protects it from other Windows programs only, not from Linux
 The kernel module is GPL-2.0. The launcher, scripts, tests and Wine patches are
 LGPL-2.1-or-later, like Wine. DXVK is under the zlib license, vkd3d-proton under
 LGPL-2.1, dxvk-nvapi, Microsoft's driver framework (`kmdf/LICENSE.MIT`) and Microsoft's library SymCrypt in Wine
-(`libs/symcrypt`) under the MIT license, and the fonts, which are the
+(`libs/symcrypt`) and the texts of the errors of `esent.dll` under the MIT license, and the fonts, which are the
 Liberation fonts under the names that Windows uses, under the SIL Open Font License, and the icons of the
 Uno Platform under the Apache License 2.0. The list of games in `tools/steam-games.h` comes from Proton, under a BSD
 license.

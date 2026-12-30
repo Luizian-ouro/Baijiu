@@ -536,6 +536,23 @@ The events of the kernel logger (processes, threads, images) come from the wines
 into the buffers of the sessions like any other program. That way killed processes get their end events too,
 and without such a session it costs one comparison.
 
+### Database engine (`esent.dll`)
+
+`dlls/esent` is an implementation of its own, in C. From Microsoft's published source (MIT license) it only has the names and descriptions
+of the errors.
+
+* Database files are those of Windows 10: the header and its copy, both kinds of checksums, prefix compression, space trees, the catalog
+  and its copy, and long values with the three kinds of compression. Text in keys is what `LCMapStringEx()` makes of it, and an index
+  remembers the language and version it was made with, as on Windows.
+* The log isn't in the format of Windows. There is one file, `<base>.log`, or `<base>lsw.log` if a log of Windows has that name, which is
+  left alone. After each checkpoint the first change of a page puts the whole page in the log, later ones only what has changed, so a page that
+  was only written in part does no harm. A checkpoint writes all pages, makes a new log and renames it over the old one. The log is deleted
+  when the program closes the engine properly.
+* A commit returns when the log is on the disk, unless the program asks for less. The lock of the instance is free while a commit waits
+  for the disk, so sessions share a write.
+* What a transaction sees comes from a store of old versions in memory. Old values, records and entries of indexes stay until no transaction
+  needs them.
+
 ### HTTP servers (`http.sys`)
 
 `httpapi.dll` passes everything on to the driver `http.sys`, which has one
