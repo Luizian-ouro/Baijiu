@@ -3378,9 +3378,15 @@ def test_diskpart(d):
     script(0, r'differencing.*Is Child +: Yes\nParent Filename: .*a disk\.vhdx\n.*was merged.*made smaller.*Virtual size +: +200 MB',
            f'create vdisk file="{child}" parent="{image}"', 'detail vdisk', 'merge vdisk depth=1', f'select vdisk file="{image}"',
            'compact vdisk', 'expand vdisk maximum=200', 'detail vdisk')
-    script(4, r'protected', f'select vdisk file="{image}"', 'attach vdisk', 'clean', 'convert gpt', 'create partition efi',
-           'delete partition', 'list disk')
-    script(0, r'was detached', f'select vdisk file="{image}"', 'detach vdisk')
+    # an attached disk stays for as long as the prefix runs, which without a program is only a few seconds
+    keeper = subprocess.Popen([lsw, 'waitfor', '/t', '600', 'nothing'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        script(4, r'protected', f'select vdisk file="{image}"', 'attach vdisk', 'clean', 'convert gpt', 'create partition efi',
+               'delete partition', 'list disk')
+        script(0, r'was detached', f'select vdisk file="{image}"', 'detach vdisk')
+    finally:
+        keeper.terminate()
+        keeper.wait()
     script(4, r'No virtual disk is selected', 'attach vdisk')
     script(5, r'not valid', f'create vdisk file="{image}"')
     script(4, r'^((?!was created).)*$', f'create vdisk file="{image}" maximum=10')
@@ -3581,6 +3587,9 @@ def test_powershell(d):
     expect(0, 'enc\n2\n', 'powershell', '-enc', text)
     expect(9, 'yes 1\nafter\n', 'powershell', '-NoProfile', '-', stdin=b'$a = 1\r\nif ($a) {\r\n  "yes $a"\r\n}\r\n"after"\r\nexit 9\r\n"never"\r\n')
     expect(0, 'plain\n', 'powershell', stdin=b"'plain'\n")
+
+    # with a real interface it is tested by tests/net/openvpn_tls.py
+    ps(0, rx('There is no network interface 4711'), "Set-DnsClient -InterfaceIndex 4711 -ConnectionSpecificSuffix 'a.test'; 'x'")
 
     # nothing of a script is run if there is something in it that needs the real one
     for script in ("Add-Type -TypeDefinition 'class X {}'", '$x = New-Object System.Net.Sockets.TcpClient', 'Get-Unknown -Name x',

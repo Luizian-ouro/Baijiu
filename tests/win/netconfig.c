@@ -757,6 +757,46 @@ static void test_adapters(void)
 	tell("remove %s", name);
 }
 
+static BOOL wait_interface(const GUID *id, BOOL there)
+{
+	NET_LUID luid;
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		if ((ConvertInterfaceGuidToLuid(id, &luid) == NO_ERROR) == there)
+			return TRUE;
+		Sleep(50);
+	}
+	return FALSE;
+}
+
+/* the interface of a driver whose process has just gone: what the installation of the adapter left has to stay */
+static void test_leftover(void)
+{
+	static const GUID id = { 0x4c535754, 0x1234, 0x4321, { 0x80, 1, 2, 3, 4, 5, 6, 7 } };
+	static const WCHAR network[] = L"System\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+	WCHAR guid[50], path[200], name[20] = L"";
+	DWORD size = sizeof(name);
+
+	StringFromGUID2(&id, guid, 50);
+	swprintf(path, 200, L"%ls\\%ls", network, guid);
+	wcscat(path, L"\\Connection");
+	CHECK(!RegSetKeyValueW(HKEY_LOCAL_MACHINE, path, L"Name", REG_SZ, L"lsw test", 18));
+	CHECK(atoi(tell("add lsw97 LSW:%ls:6:0:0:other:test", guid)));
+	CHECK(wait_interface(&id, TRUE));
+	Sleep(500);
+	CHECK(!RegGetValueW(HKEY_LOCAL_MACHINE, path, L"Name", RRF_RT_REG_SZ, NULL, name, &size) && !wcscmp(name, L"lsw test"),
+	      "%ls", name);
+	tell("remove lsw97");
+	CHECK(wait_interface(&id, FALSE));
+	Sleep(500);
+	size = sizeof(name);
+	CHECK(!RegGetValueW(HKEY_LOCAL_MACHINE, path, L"Name", RRF_RT_REG_SZ, NULL, name, &size) && !wcscmp(name, L"lsw test"),
+	      "%ls", name);
+	swprintf(path, 200, L"%ls\\%ls", network, guid);
+	RegDeleteTreeW(HKEY_LOCAL_MACHINE, path);
+}
+
 static void test_missing(void)
 {
 	INetCfgComponent *component = (void *)1;
@@ -1802,7 +1842,7 @@ int main(int argc, char **argv)
 		const char *name;
 		void (*func)(void);
 	} tests[] = {
-		TEST(test_objects), TEST(test_adapters), TEST(test_missing), TEST(test_filter), TEST(test_protocol), TEST(test_reconfigure),
+		TEST(test_objects), TEST(test_adapters), TEST(test_leftover), TEST(test_missing), TEST(test_filter), TEST(test_protocol), TEST(test_reconfigure),
 		TEST(test_refused), TEST(test_old_filter),
 		TEST(test_upper), TEST(test_refusal), TEST(test_order), TEST(test_references), TEST(test_update),
 		TEST(test_command), TEST(test_removal), TEST(test_before_restart),

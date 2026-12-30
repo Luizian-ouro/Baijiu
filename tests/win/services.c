@@ -141,14 +141,14 @@ static void write_identity( const WCHAR *kind )
     add_text( L"end", kind );
 }
 
-static void run_as( HANDLE token, const WCHAR *kind )
+static void run_as( HANDLE token, const WCHAR *kind, BOOL with_desktop )
 {
     WCHAR desktop[] = L"winsta0\\default", path[MAX_PATH], command[3 * MAX_PATH];
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi;
     void *env = NULL;
 
-    si.lpDesktop = desktop;
+    if (with_desktop) si.lpDesktop = desktop;
     GetModuleFileNameW( NULL, path, MAX_PATH );
     swprintf( command, ARRAYSIZE(command), L"\"%ls\" whoami \"%ls\" %ls", path, log_path, kind );
     if (!CreateEnvironmentBlock( &env, token, FALSE )) add_number( L"environment", GetLastError() );
@@ -173,7 +173,8 @@ static void start_programs( void )
 
     if (WTSQueryUserToken( session, &token ))
     {
-        run_as( token, L"user" );
+        run_as( token, L"user", TRUE );
+        run_as( token, L"default", FALSE );
         CloseHandle( token );
     }
     else add_number( L"token", GetLastError() );
@@ -184,7 +185,7 @@ static void start_programs( void )
     if (DuplicateTokenEx( token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &copy ))
     {
         if (!SetTokenInformation( copy, TokenSessionId, &session, sizeof(session) )) add_number( L"set", GetLastError() );
-        run_as( copy, L"desktop" );
+        run_as( copy, L"desktop", TRUE );
         CloseHandle( copy );
     }
     CloseHandle( token );
@@ -663,6 +664,8 @@ static void test_account( const WCHAR *path, const WCHAR *account, DWORD type, c
         CHECK( !strncmp( get_entry( log, "user", "sid" ), "S-1-5-21-", 9 ), "%ls: %s", account, get_entry( log, "user", "sid" ) );
         CHECK( !strcmp( get_entry( log, "user", "session" ), "1" ), "%ls: %s", account, get_entry( log, "user", "session" ) );
         CHECK( !strcmp( get_entry( log, "user", "station" ), "user" ), "%ls: %s", account, get_entry( log, "user", "station" ) );
+        /* the desktop of services isn't there in the session of the user */
+        CHECK( !strcmp( get_entry( log, "default", "station" ), "user" ), "%ls: %s", account, get_entry( log, "default", "station" ) );
         CHECK( has_value( HKEY_CURRENT_USER, key, L"user" ), "%ls: no value", account );
         CHECK( !strcmp( get_entry( log, "desktop", "name" ), name ), "%ls: %s", account, get_entry( log, "desktop", "name" ) );
         CHECK( !strcmp( get_entry( log, "desktop", "sid" ), sid ), "%ls: %s", account, get_entry( log, "desktop", "sid" ) );

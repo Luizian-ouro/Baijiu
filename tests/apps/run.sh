@@ -43,8 +43,10 @@ d2e397cc4d33d65c6493dff83b9335bc341a3af31caafceef83f717fdab37448 lhm.zip https:/
 b9c29ae25b5af80fda0f67b54411d74bac686e84e9ac17f7b266ed9aa20f0e65 openvpn2010.exe https://swupdate.openvpn.net/community/releases/openvpn-2.1.4-install.exe
 02e1013ee8d548edc3fbafab672977ea8c677cf1f0b57018652fcf2a2411cbfb tapwindows2013.exe https://swupdate.openvpn.net/community/releases/tap-windows-9.9.2_3.exe
 19bca902826ef0dc9a6cf849297ce43ba8b2844bdb913c37230308d3274c953c openvpn26.msi https://swupdate.openvpn.net/community/releases/OpenVPN-2.6.14-I001-amd64.msi
+77b20c83628280422ca04d8979ff61e5871592283231b258eec63afd1e8f3bc3 openvpn27.msi https://swupdate.openvpn.net/community/releases/OpenVPN-2.7.10-I001-amd64.msi
 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
 772c0b1463d8d2212716f43f06f4594d880dea4f735165bd68e388fc41b81605 wireguard.zip https://download.wireguard.com/wireguard-nt/wireguard-nt-0.10.1.zip
+7bfed60ad61b785c914b38b61555a975488e1d3ec472dbfb2fcdf498fca75242 wireguard.msi https://download.wireguard.com/windows-client/wireguard-amd64-1.1.1.msi
 6e5d4359865277430d4ae88c73fb7e648a0ed8e81aea5002478179cfcb0bb0e1 com0com.zip https://downloads.sourceforge.net/project/com0com/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip
 fa33e25f9a46c61e4e0cd83362c51c3d2a45c6fe4091aad7507e240e40f1a520 scream.zip https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip
 673b0ecc23634d85213ba46e309bfb788ac83fcc14e4976773b324592401303a winbtrfs.zip https://github.com/maharmstone/btrfs/releases/download/v1.9/btrfs-1.9.zip
@@ -127,7 +129,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap openvpn openvpnmsi vlan wintun wireguard com0com scream winbtrfs ext2fsd}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap openvpn openvpnmsi vlan wintun wireguard wireguardmsi com0com scream winbtrfs ext2fsd}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -346,27 +348,32 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 			"$0" reg query "HKLM\\System\\CurrentControlSet\\Enum\\Root\\NET" > /dev/null 2>&1 || { echo gone; exit; }; sleep 2; done' "$top/build/tools/lsw"
 		;;
 	openvpnmsi)
-		# a current one, with drivers for TAP and Wintun, a service and a GUI
-		cp "$apps/openvpn26.msi" .
+		# current ones, with drivers for TAP and data channel offload (and Wintun in 2.6), a service and a GUI
+		cp "$apps/openvpn26.msi" "$apps/openvpn27.msi" .
 		modprobe tun 2>/dev/null
 		drive=${LSW_PREFIX:-$HOME/.local/share/lsw/prefix}/drive_c
-		for i in 1 2; do
-			check "OpenVPN 2.6 setup" "" "$top/build/tools/lsw" msiexec /i "$(win "$work/openvpn26.msi")" /qn
-			check "adapters of OpenVPN" "OpenVPN Data Channel Offload,OpenVPN TAP-Windows6,OpenVPN Wintun," \
+		last=
+		for v in 2.6 2.6 2.7; do
+			msi=$(win "$work/openvpn2${v#2.}.msi")
+			adapters="OpenVPN Data Channel Offload,OpenVPN TAP-Windows6,"
+			[ $v != 2.6 ] || adapters=$adapters"OpenVPN Wintun,"
+			check "OpenVPN $v setup" "" "$top/build/tools/lsw" msiexec /i "$msi" /qn
+			check "adapters of OpenVPN" "$adapters" \
 				sh -c '"$0" "$1" list | tr -d "\r" | cut -f 2 | sort | tr "\n" ,' \
 				"$top/build/tools/lsw" "$drive/Program Files/OpenVPN/bin/tapctl.exe"
-			if [ $i = 1 ]; then
+			if [ "$last" != $v ]; then
 				for a in 64 32; do
-					check "TAP adapter of OpenVPN 2.6 $a-bit" ", 0 failures" "$top/build/win/tap$a.exe"
+					check "TAP adapter of OpenVPN $v $a-bit" ", 0 failures" "$top/build/win/tap$a.exe"
 				done
 				# needs OpenVPN for Linux as the other end
 				if command -v openvpn > /dev/null; then
-					check "OpenVPN with TLS, service and GUI" ", 0 failures" python3 "$top/tests/net/openvpn_tls.py" \
+					check "OpenVPN $v with TLS, service and GUI" ", 0 failures" python3 "$top/tests/net/openvpn_tls.py" \
 						"$top/build/tools/lsw" 'C:\Program Files\OpenVPN\bin' "$(command -v openvpn)"
 				fi
 			fi
-			check "OpenVPN 2.6 removal" "" "$top/build/tools/lsw" msiexec /x "$(win "$work/openvpn26.msi")" /qn
-			check "OpenVPN 2.6 is gone" "gone" sh -c '"$0" reg query "HKLM\\System\\CurrentControlSet\\Enum\\Root\\NET" \
+			last=$v
+			check "OpenVPN $v removal" "" "$top/build/tools/lsw" msiexec /x "$msi" /qn
+			check "OpenVPN $v is gone" "gone" sh -c '"$0" reg query "HKLM\\System\\CurrentControlSet\\Enum\\Root\\NET" \
 				> /dev/null 2>&1 || [ -e "$1" ] || echo gone' "$top/build/tools/lsw" "$drive/Program Files/OpenVPN/bin/openvpn.exe"
 		done
 		;;
@@ -407,6 +414,18 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 					"$top/build/win/wireguard${a% *}.exe" "$(win "$work/wireguard/wireguard-nt/bin/${a#* }/wireguard.dll")"
 			done
 		done
+		;;
+	wireguardmsi)
+		# WireGuard for Windows itself, with a tunnel as a service and one from its window
+		cp "$apps/wireguard.msi" .
+		modprobe tun 2>/dev/null
+		msi=$(win "$work/wireguard.msi")
+		check "WireGuard setup" "" "$top/build/tools/lsw" msiexec /i "$msi" /qn DO_NOT_LAUNCH=1
+		check "WireGuard for Windows" ", 0 failures" python3 "$top/tests/net/wireguard_app.py" \
+			"$top/build/tools/lsw" 'C:\Program Files\WireGuard'
+		check "WireGuard removal" "" "$top/build/tools/lsw" msiexec /x "$msi" /qn
+		check "WireGuard is gone" "gone" sh -c '[ -e "$1" ] || "$0" sc query WireGuardManager > /dev/null || echo gone' \
+			"$top/build/tools/lsw" "${LSW_PREFIX:-$HOME/.local/share/lsw/prefix}/drive_c/Program Files/WireGuard/wireguard.exe"
 		;;
 	com0com)
 		# pairs of serial ports that are connected with each other

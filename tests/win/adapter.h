@@ -17,6 +17,7 @@
 #include <setupapi.h>
 #include <newdev.h>
 #include "wintest.h"
+#include "testlwf.h"
 
 #define OWN "10.213.20.2"
 #define PEER "10.213.20.1"
@@ -319,4 +320,161 @@ static void test_ping(void)
 		CHECK(((ICMP_ECHO_REPLY *)reply)->DataSize == i, "%d", ((ICMP_ECHO_REPLY *)reply)->DataSize);
 	}
 	IcmpCloseHandle(icmp);
+}
+
+/* --- a filter above the adapter, which must be one for Ethernet --- */
+
+static HANDLE filter;
+static SC_HANDLE filter_service;
+static char filter_path[MAX_PATH];
+
+static BOOL call_filter(DWORD code, void *in, DWORD in_size, void *out, DWORD out_size)
+{
+	DWORD size;
+
+	return DeviceIoControl(filter, code, in, in_size, out, out_size, &size, NULL) && size == out_size;
+}
+
+/* drivers of the same group are in the same process */
+static BOOL start_filter(const char *group)
+{
+	SC_HANDLE manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+	char source[MAX_PATH];
+
+	GetModuleFileNameA(NULL, source, sizeof(source));
+	sprintf(strrchr(source, '\\') + 1, TESTLWF_NAME "%d.sys", driver_bits);
+	GetTempPathA(sizeof(filter_path), filter_path);
+	strcat(filter_path, TESTLWF_NAME ".sys");
+	CHECK(CopyFileA(source, filter_path, FALSE), "%s", filter_path);
+	filter_service = CreateServiceA(manager, TESTLWF_NAME, TESTLWF_NAME, SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+					SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, filter_path, group, NULL, NULL, NULL, NULL);
+	CHECK(filter_service != NULL);
+	CHECK(StartServiceA(filter_service, 0, NULL));
+	filter = CreateFileA("\\\\.\\" TESTLWF_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(filter != INVALID_HANDLE_VALUE);
+	CloseServiceHandle(manager);
+	return filter != INVALID_HANDLE_VALUE;
+}
+
+static void stop_filter(void)
+{
+	SERVICE_STATUS status;
+	int i;
+
+	CloseHandle(filter);
+	CHECK(ControlService(filter_service, SERVICE_CONTROL_STOP, &status));
+	for (i = 0; i < 200 && QueryServiceStatus(filter_service, &status) && status.dwCurrentState != SERVICE_STOPPED; i++)
+		Sleep(50);
+	CHECK(status.dwCurrentState == SERVICE_STOPPED, "%lu", status.dwCurrentState);
+	CHECK(DeleteService(filter_service));
+	CloseServiceHandle(filter_service);
+	CHECK(DeleteFileA(filter_path));
+}
+
+/* returns the number of what the filter has above the adapter, or -1 */
+static int find_module(struct module_info *info)
+{
+	static struct module_info modules[MAX_MODULES];
+	double end = seconds() + 10;
+	int i;
+
+	do {
+		CHECK(call_filter(IOCTL_LWF_MODULES, NULL, 0, modules, sizeof(modules)));
+		for (i = 0; i < MAX_MODULES; i++) {
+			if (!modules[i].running || modules[i].base_index != if_index)
+				continue;
+			*info = modules[i];
+			return i;
+		}
+		Sleep(20);
+	} while (seconds() < end);
+	return -1;
+}
+
+static void set_rule(ULONG module, BOOL outgoing, ULONG action, USHORT port, UCHAR value)
+{
+	struct lwf_rule rule = { module, outgoing, action, port, value };
+
+	CHECK(call_filter(IOCTL_LWF_RULE, &rule, sizeof(rule), NULL, 0));
+}
+
+/* what comes back for some letters, or nothing */
+static const char *ask(SOCKET s)
+{
+	static char data[100];
+	int len;
+
+	send(s, "letters", 7, 0);
+	len = recv(s, data, sizeof(data) - 1, 0);
+	data[max(len, 0)] = 0;
+	return data;
+}
+
+static void test_filter(void)
+{
+	static struct lwf_oid req;
+	struct sockaddr_in addr;
+	struct module_info before, after;
+	MIB_IF_ROW2 row = { .InterfaceLuid = luid };
+	int i, number, size = sizeof(addr);
+	DWORD timeout = 300;
+	const char *text;
+	USHORT port;
+	SOCKET s;
+
+	for (i = 0; i < 2; i++) {
+		if (!start_filter(i ? "NDIS" : NULL))
+			return;
+		number = find_module(&before);
+		CHECK(number >= 0);
+		if (number < 0) {
+			stop_filter();
+			continue;
+		}
+		CHECK(!GetIfEntry2(&row));
+		CHECK(before.media == NdisMedium802_3 && before.physical == NdisPhysicalMedium802_3, "%lu %lu", before.media,
+		      before.physical);
+		CHECK(before.mac_length == 6 && !memcmp(before.mac, row.PhysicalAddress, 6));
+		CHECK(before.mtu == row.Mtu, "%lu %lu", before.mtu, row.Mtu);
+		CHECK(before.xmit_speed == row.TransmitLinkSpeed, "%llu %llu", before.xmit_speed, row.TransmitLinkSpeed);
+
+		CHECK(wait_echo(10));
+		run_traffic();
+		find_module(&after);
+		CHECK(after.frames[0] - before.frames[0] >= THREADS * 1600, "%lu", after.frames[0] - before.frames[0]);
+		CHECK(after.frames[1] - before.frames[1] >= THREADS * 1600, "%lu", after.frames[1] - before.frames[1]);
+
+		s = open_socket();
+		setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&timeout, sizeof(timeout));
+		getsockname(s, (struct sockaddr *)&addr, &size);
+		port = ntohs(addr.sin_port);
+		text = ask(s);
+		CHECK(!strcmp(text, "LETTERS"), "%s", text);
+		set_rule(number, TRUE, RULE_CHANGE, port, 'x');
+		text = ask(s);
+		CHECK(!strcmp(text, "LETTERX"), "%s", text);
+		set_rule(number, FALSE, RULE_CHANGE, port, '!');
+		text = ask(s);
+		CHECK(!strcmp(text, "LETTER!"), "%s", text);
+		set_rule(number, TRUE, RULE_PASS, port, 0);
+		set_rule(number, FALSE, RULE_DROP, port, 0);
+		text = ask(s);
+		CHECK(!*text, "%s", text);
+		set_rule(number, FALSE, RULE_PASS, port, 0);
+		text = ask(s);
+		CHECK(!strcmp(text, "LETTERS"), "%s", text);
+		closesocket(s);
+
+		memset(&req, 0, sizeof(req));
+		req.module = number;
+		req.type = NdisRequestQueryInformation;
+		req.oid = OID_802_3_CURRENT_ADDRESS;
+		req.length = 6;
+		CHECK(call_filter(IOCTL_LWF_OID, &req, sizeof(req), &req, sizeof(req)));
+		CHECK(!req.status && req.done == 6 && !memcmp(req.data, row.PhysicalAddress, 6), "%lx %lu", req.status, req.done);
+		find_module(&after);
+		CHECK(!after.bad, "%lu: %s", after.bad, after.bad_text);
+		stop_filter();
+		CHECK(wait_echo(10));
+	}
 }

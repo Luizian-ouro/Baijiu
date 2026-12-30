@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""OpenVPN of today against OpenVPN for Linux: a TLS tunnel over the TAP driver, one over Wintun that the GUI
-starts with the help of OpenVPN's service, and some whose packets only pass through the driver for data channel
-offload (ovpn-dco), which encrypts them itself.
+"""OpenVPN 2.6 or 2.7 against OpenVPN for Linux: a TLS tunnel over the TAP driver, one that the GUI starts with the
+help of OpenVPN's service (over Wintun with 2.6), and some whose packets only pass through the driver for data
+channel offload (ovpn-dco), which encrypts them itself.
 
 usage: openvpn_tls.py lsw directory-of-openvpn.exe linux-openvpn [tap|gui|udp|tcp|chacha|ping...]
 
 Needs root, openssl and an installed OpenVPN in the prefix.  The server runs in a network namespace of its own; all
 that comes out of it is the encrypted connection.
 """
-import fcntl, hashlib, os, shutil, socket, struct, subprocess, sys, tempfile, threading, time
+import fcntl, hashlib, os, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 
 if len(sys.argv) < 4:
 	sys.exit(__doc__)
@@ -260,9 +260,14 @@ def start_client(server, *options):
 		return subprocess.Popen([lsw, directory + "\\openvpn.exe", "--config", "Z:" + work.replace("/", "\\") + "\\client.ovpn"],
 			stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), path
 
+def version_of(*args):
+	r = subprocess.run([*args, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+	found = re.search(rb"OpenVPN (\d+)\.(\d+)", r.stdout)
+	return tuple(int(n) for n in found.groups()) if found else (2, 6)
+
 def test_tap():
 	server = Server()
-	client, log = start_client(server, "windows-driver tap-windows6")
+	client, log = start_client(server, "disable-dco", "windows-driver tap-windows6")
 	test_tunnel("TAP", client, log, "tap-windows6 device")
 	end_client("TAP", client, "openvpn.exe")
 	server.end()
@@ -274,18 +279,23 @@ def test_gui():
 	for name in "config", "log":
 		os.makedirs(os.path.join(user, "OpenVPN", name), exist_ok=True)
 	path = os.path.join(user, "OpenVPN", "config", "lswtest.ovpn")
+	name, driver = "GUI, service and Wintun", "windows-driver wintun"
+	lines = "Ring buffers registered via service", "DNS domain set using service"
+	if version >= (2, 7):
+		name, driver = "GUI, service and offload", ""
+		lines = "ovpn-dco device", "DNS domains set using service"
 	with open(path, "w") as f:
-		f.write(config(server, "windows-driver wintun"))
+		f.write(config(server, driver))
 	os.chmod(path, 0o600)
 	path = os.path.join(user, "OpenVPN", "log", "lswtest.log")
 	open(path, "w").close()
 	# it asks before it ends if there is a connection
 	client = subprocess.Popen([lsw, directory + "\\openvpn-gui.exe", "--connect", "lswtest.ovpn"], stdin=subprocess.DEVNULL,
 		stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-	test_tunnel("GUI, service and Wintun", client, path, "Ring buffers registered via service", "DNS domain set using service")
-	end_client("GUI, service and Wintun", client, "openvpn-gui.exe")
-	for name in "config/lswtest.ovpn", "log/lswtest.log":
-		os.remove(os.path.join(user, "OpenVPN", name))
+	test_tunnel(name, client, path, *lines)
+	end_client(name, client, "openvpn-gui.exe")
+	for file in "config/lswtest.ovpn", "log/lswtest.log":
+		os.remove(os.path.join(user, "OpenVPN", file))
 	server.end()
 
 def test_offload(name, tcp, cipher, reneg):
@@ -305,6 +315,8 @@ def test_offload(name, tcp, cipher, reneg):
 		count = read(log).count("Control Channel: TLS")
 		check(count >= 3, "%s: %d keys" % (name, count))
 		check("Restart" not in read(log), name + ": it has started again", read(log)[-1500:])
+	if version >= (2, 7) and version_of(linux) >= (2, 7):
+		check("aead-epoch" in read(log), name + ": no keys for epochs", read(log)[-1500:])
 	end_client(name, client, "openvpn.exe")
 	server.end()
 
@@ -325,6 +337,7 @@ def test_ping():
 	end_client(name, client, "openvpn.exe")
 	server.end()
 
+version = version_of(lsw, directory + "\\openvpn.exe")
 try:
 	for test in tests:
 		if test == "tap":

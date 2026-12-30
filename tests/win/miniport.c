@@ -98,15 +98,55 @@ static void tell_driver(DWORD code, ULONG value)
 
 /* --- the tests --- */
 
+static NET_LUID added[8];
+static LONG added_count;
+
+static void CALLBACK interface_change(void *context, MIB_IPINTERFACE_ROW *row, MIB_NOTIFICATION_TYPE type)
+{
+	LONG i;
+
+	if (type == MibAddInstance && (i = InterlockedIncrement(&added_count) - 1) < 8)
+		added[i] = row->InterfaceLuid;
+}
+
+/* programs configure an adapter when IP has got to know it (WireGuard for Windows waits for that) */
+static void test_unconfigured(HANDLE change)
+{
+	MIB_IPINTERFACE_ROW row = { .Family = AF_INET, .InterfaceLuid = luid };
+	MIB_IPINTERFACE_TABLE *table;
+	ULONG i, count = 0;
+	int wait;
+
+	for (wait = 0; wait < 50; wait++) {
+		for (i = 0; i < 8 && added[i].Value != luid.Value; i++)
+			;
+		if (i < 8)
+			break;
+		Sleep(100);
+	}
+	CHECK(wait < 50, "%ld added", added_count);
+	CHECK(!CancelMibChangeNotify2(change));
+	CHECK(!GetIpInterfaceEntry(&row));
+	CHECK(row.InterfaceIndex == if_index && row.NlMtu == 1500, "%lu %lu", row.InterfaceIndex, row.NlMtu);
+	CHECK(!GetIpInterfaceTable(AF_INET, &table));
+	for (i = 0; i < table->NumEntries; i++)
+		count += table->Table[i].InterfaceLuid.Value == luid.Value;
+	CHECK(count == 1, "%lu", count);
+	FreeMibTable(table);
+}
+
 static void test_install(void)
 {
 	ULONG before = 0, after = 0;
+	HANDLE change = NULL;
 	char text[sizeof(inf) + 20];
 
 	remove_leftovers();
 	RegDeleteTreeA(HKEY_LOCAL_MACHINE, MINI_KEY);
 	snprintf(text, sizeof(text), inf, mode, mode);
+	CHECK(!NotifyIpInterfaceChange(AF_INET, interface_change, NULL, FALSE, &change));
 	install_adapter(text);
+	test_unconfigured(change);
 	/* programs ask for the size, and don't expect that the first address changes it */
 	CHECK(GetAdaptersInfo(NULL, &before) == ERROR_BUFFER_OVERFLOW && before);
 	set_address(&luid, OWN);
@@ -341,6 +381,7 @@ int main(int argc, char **argv)
 		RUN(test_traffic);
 		RUN(test_ping);
 		RUN(test_groups);
+		RUN(test_filter);
 		RUN(test_connection);
 		RUN(test_reset);
 		RUN(test_restart);

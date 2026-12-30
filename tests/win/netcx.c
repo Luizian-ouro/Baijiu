@@ -393,8 +393,10 @@ int main(int argc, char **argv)
 		RUN(test_sizes);
 		RUN(test_traffic);
 		RUN(test_ping);
-		if (mode == MODE_ETHERNET)
+		if (mode == MODE_ETHERNET) {
 			RUN(test_groups);
+			RUN(test_filter);
+		}
 		RUN(test_changes);
 		RUN(test_restart);
 		RUN(test_remove);

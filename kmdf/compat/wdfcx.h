@@ -3,8 +3,8 @@
  *
  * The declarations follow from how the framework uses them.  The order of the
  * callbacks for power policy events, and of the ones that were added after 1.29,
- * is not known: no class extension of Microsoft's is supported here, and others
- * do not exist.
+ * is not known: no class extension of Microsoft's is supported here, and the
+ * ones of our own (iddcx.dll, netadaptercx.sys) don't use them.
  */
 #ifndef KMDF_COMPAT_WDFCX_H
 #define KMDF_COMPAT_WDFCX_H

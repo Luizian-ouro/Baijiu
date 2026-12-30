@@ -96,6 +96,9 @@ def handle(run, there, line):
         capture.make_veth(there, args[0], args[0] + "x")
         run(lambda: capture.link_up(args[0] + "x"))
         capture.link_up(args[0])
+        if len(args) > 1:
+            capture.netlink(16, 0, struct.pack("=BxHiII", 0, 0, socket.if_nametoindex(args[0]), 0, 0),
+                            [(20, args[1].encode() + b"\0")])  # IFLA_IFALIAS
         return "%d" % socket.if_nametoindex(args[0])
     if command == "echo":
         run(lambda: capture.add_address(args[1], args[0], 24))
