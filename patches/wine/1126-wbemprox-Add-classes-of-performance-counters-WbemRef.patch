@@ -1,0 +1,2109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 18:33:08 +0000
+Subject: [PATCH] wbemprox: Add classes of performance counters, WbemRefresher
+ and IWbemObjectAccess.
+
+Win32_PerfRawData_* and Win32_PerfFormattedData_* are made from the performance
+data in the registry, so they exist for all services that have counters.
+Monitoring programs read them again and again with a refresher.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/wbemprox/Makefile.in        |   4 +
+ dlls/wbemprox/class.c            | 268 +++++++++-
+ dlls/wbemprox/main.c             |   5 +
+ dlls/wbemprox/perf.c             | 843 +++++++++++++++++++++++++++++++
+ dlls/wbemprox/qualifier.c        |  24 +-
+ dlls/wbemprox/refresher.c        | 611 ++++++++++++++++++++++
+ dlls/wbemprox/schema.c           |  30 +-
+ dlls/wbemprox/services.c         |   8 +
+ dlls/wbemprox/table.c            |  12 +
+ dlls/wbemprox/wbemprox.idl       |   7 +
+ dlls/wbemprox/wbemprox_private.h |  19 +
+ 11 files changed, 1823 insertions(+), 8 deletions(-)
+ create mode 100644 dlls/wbemprox/perf.c
+ create mode 100644 dlls/wbemprox/refresher.c
+
+diff --git a/dlls/wbemprox/Makefile.in b/dlls/wbemprox/Makefile.in
+index ef3741e1..cc59b227 100644
+--- a/dlls/wbemprox/Makefile.in
++++ b/dlls/wbemprox/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = wbemprox.dll
++PARENTSRC = ../pdh
+ IMPORTS   = winspool version iphlpapi setupapi oleaut32 ole32 advapi32 user32 gdi32 ws2_32
+ DELAYIMPORTS = mpr msi shell32 virtdisk
+ 
+@@ -12,9 +13,12 @@ SOURCES = \
+ 	instance.c \
+ 	main.c \
+ 	netconfig.c \
++	perf.c \
++	perfdata.c \
+ 	process.c \
+ 	qualifier.c \
+ 	query.c \
++	refresher.c \
+ 	reg.c \
+ 	schema.c \
+ 	security.c \
+diff --git a/dlls/wbemprox/class.c b/dlls/wbemprox/class.c
+index f260c2e3..58c71f40 100644
+--- a/dlls/wbemprox/class.c
++++ b/dlls/wbemprox/class.c
+@@ -440,6 +440,7 @@ struct class_object
+     LONG refs;
+     WCHAR *name;
+     IEnumWbemClassObject *iter;
++    IEnumWbemClassObject *old_iter; /* another thread may still read the values from before a refresh */
+     LONG flags;
+     UINT index;
+     UINT index_method;
+@@ -471,6 +472,7 @@ static ULONG WINAPI class_object_Release(
+     {
+         TRACE("destroying %p\n", co);
+         if (co->iter) IEnumWbemClassObject_Release( co->iter );
++        if (co->old_iter) IEnumWbemClassObject_Release( co->old_iter );
+         destroy_record( co->record );
+         free( co->order );
+         free( co->name );
+@@ -489,6 +491,7 @@ static HRESULT WINAPI class_object_QueryInterface(
+     TRACE("%p, %s, %p\n", co, debugstr_guid( riid ), ppvObject );
+ 
+     if ( IsEqualGUID( riid, &IID_IWbemClassObject ) ||
++         IsEqualGUID( riid, &IID_IWbemObjectAccess ) ||
+          IsEqualGUID( riid, &IID_IUnknown ) )
+     {
+         *ppvObject = &co->IWbemClassObject_iface;
+@@ -1953,8 +1956,239 @@ static HRESULT WINAPI class_object_GetMethodOrigin(
+     return *pstrClassName ? S_OK : E_OUTOFMEMORY;
+ }
+ 
+-static const IWbemClassObjectVtbl class_object_vtbl =
++/* the interface has the methods of IWbemClassObject too, so it's the same one */
++static inline struct class_object *impl_from_IWbemObjectAccess( IWbemObjectAccess *iface )
+ {
++    return CONTAINING_RECORD( (IWbemClassObject *)iface, struct class_object, IWbemClassObject_iface );
++}
++
++/* handles are numbers of columns, they are the same for all objects of a class */
++static HRESULT get_handle_column( const struct class_object *co, LONG handle, const struct table **table, UINT *column )
++{
++    if (!(*table = get_object_table( co ))) return WBEM_E_INVALID_PARAMETER;
++    *column = handle - 1;
++    if (*column >= (*table)->num_cols || is_method( *table, *column )) return WBEM_E_INVALID_PARAMETER;
++    return S_OK;
++}
++
++/* strings still belong to the object */
++static HRESULT get_handle_value( const struct class_object *co, LONG handle, LONGLONG *val, CIMTYPE *type )
++{
++    const struct table *table;
++    const struct view *view;
++    UINT column;
++    HRESULT hr;
++
++    if ((hr = get_handle_column( co, handle, &table, &column )) != S_OK) return hr;
++    *type = table->columns[column].type & COL_TYPE_MASK;
++    if (*type == CIM_OBJECT || (*type & CIM_FLAG_ARRAY)) return WBEM_E_INVALID_PARAMETER;
++    *val = 0;
++    if (co->record)
++    {
++        if (co->record->fields[column].is_null) return WBEM_S_FALSE;
++        *val = co->record->fields[column].u.ival;
++        return S_OK;
++    }
++    view = get_object_view( co );
++    if (co->index >= view->result_count || column >= table->num_cols - table->num_extra ||
++        !is_result_prop( view, table->columns[column].name )) return WBEM_S_FALSE;
++    if ((hr = get_value( table, view->result[co->index], column, val )) != S_OK) return hr;
++    if (!*val && to_vartype( *type ) == VT_BSTR && *type != CIM_SINT64 && *type != CIM_UINT64) return WBEM_S_FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI object_access_GetPropertyHandle( IWbemObjectAccess *iface, const WCHAR *name, CIMTYPE *type,
++                                                       LONG *handle )
++{
++    struct class_object *co = impl_from_IWbemObjectAccess( iface );
++    struct table *table = get_object_table( co );
++    UINT column;
++
++    TRACE( "%p, %s, %p, %p\n", iface, debugstr_w(name), type, handle );
++
++    if (!name || !handle) return WBEM_E_INVALID_PARAMETER;
++    if (!table || get_column_index( table, name, &column ) != S_OK || is_method( table, column )) return WBEM_E_NOT_FOUND;
++    if ((table->columns[column].type & COL_TYPE_MASK) == CIM_OBJECT || (table->columns[column].type & CIM_FLAG_ARRAY))
++        return WBEM_E_NOT_SUPPORTED;
++    if (type) *type = table->columns[column].type & COL_TYPE_MASK;
++    *handle = column + 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI object_access_WritePropertyValue( IWbemObjectAccess *iface, LONG handle, LONG size, const BYTE *data )
++{
++    struct class_object *co = impl_from_IWbemObjectAccess( iface );
++    const struct table *table;
++    LONGLONG val = 0;
++    CIMTYPE type;
++    VARIANT var;
++    WCHAR *str;
++    UINT column;
++    HRESULT hr;
++
++    TRACE( "%p, %#lx, %ld, %p\n", iface, handle, size, data );
++
++    if (!data) return WBEM_E_INVALID_PARAMETER;
++    if ((hr = get_handle_column( co, handle, &table, &column )) != S_OK) return hr;
++    type = table->columns[column].type & COL_TYPE_MASK;
++    switch (type)
++    {
++    case CIM_STRING:
++    case CIM_DATETIME:
++    case CIM_REFERENCE:
++        if (size < (LONG)sizeof(WCHAR) || size % sizeof(WCHAR)) return WBEM_E_INVALID_PARAMETER;
++        if (!(str = SysAllocStringLen( NULL, size / sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++        memcpy( str, data, size );
++        V_VT( &var ) = VT_BSTR;
++        V_BSTR( &var ) = SysAllocString( str );
++        SysFreeString( str );
++        break;
++    default:
++        if (size != (type == CIM_BOOLEAN ? sizeof(VARIANT_BOOL) : get_type_size( type ))) return WBEM_E_INVALID_PARAMETER;
++        memcpy( &val, data, size );
++        if (type == CIM_SINT64 || type == CIM_UINT64)
++        {
++            V_VT( &var ) = type == CIM_SINT64 ? VT_I8 : VT_UI8;
++            V_I8( &var ) = val;
++        }
++        else set_variant( to_vartype( type ), val, NULL, &var );
++        break;
++    }
++    hr = IWbemClassObject_Put( &co->IWbemClassObject_iface, table->columns[column].name, 0, &var, 0 );
++    VariantClear( &var );
++    return hr;
++}
++
++static HRESULT WINAPI object_access_ReadPropertyValue( IWbemObjectAccess *iface, LONG handle, LONG size, LONG *read,
++                                                       BYTE *data )
++{
++    struct class_object *co = impl_from_IWbemObjectAccess( iface );
++    VARIANT_BOOL boolean;
++    const void *src;
++    LONGLONG val;
++    CIMTYPE type;
++    HRESULT hr;
++    LONG len;
++
++    TRACE( "%p, %#lx, %ld, %p, %p\n", iface, handle, size, read, data );
++
++    if (!read) return WBEM_E_INVALID_PARAMETER;
++    *read = 0;
++    if ((hr = get_handle_value( co, handle, &val, &type )) != S_OK) return hr;
++    switch (type)
++    {
++    case CIM_STRING:
++    case CIM_DATETIME:
++    case CIM_REFERENCE:
++        src = (const WCHAR *)(INT_PTR)val;
++        len = (wcslen( src ) + 1) * sizeof(WCHAR);
++        break;
++    case CIM_BOOLEAN:
++        boolean = val ? VARIANT_TRUE : VARIANT_FALSE;
++        src = &boolean;
++        len = sizeof(boolean);
++        break;
++    default:
++        src = &val;
++        len = get_type_size( type );
++        break;
++    }
++    *read = len;
++    if (size < len || !data) return WBEM_E_BUFFER_TOO_SMALL;
++    memcpy( data, src, len );
++    return S_OK;
++}
++
++static HRESULT WINAPI object_access_ReadDWORD( IWbemObjectAccess *iface, LONG handle, DWORD *data )
++{
++    struct class_object *co = impl_from_IWbemObjectAccess( iface );
++    LONGLONG val;
++    CIMTYPE type;
++    HRESULT hr;
++
++    TRACE( "%p, %#lx, %p\n", iface, handle, data );
++
++    if (!data) return WBEM_E_INVALID_PARAMETER;
++    if (FAILED(hr = get_handle_value( co, handle, &val, &type ))) return hr;
++    /* programs read counters with 64 bits this way too, they get the lower half */
++    if (to_vartype( type ) == VT_BSTR && type != CIM_SINT64 && type != CIM_UINT64) return WBEM_E_INVALID_PARAMETER;
++    *data = val;
++    return hr;
++}
++
++static HRESULT WINAPI object_access_WriteDWORD( IWbemObjectAccess *iface, LONG handle, DWORD data )
++{
++    return IWbemObjectAccess_WritePropertyValue( iface, handle, sizeof(data), (BYTE *)&data );
++}
++
++static HRESULT WINAPI object_access_ReadQWORD( IWbemObjectAccess *iface, LONG handle, unsigned __int64 *data )
++{
++    struct class_object *co = impl_from_IWbemObjectAccess( iface );
++    LONGLONG val;
++    CIMTYPE type;
++    HRESULT hr;
++
++    TRACE( "%p, %#lx, %p\n", iface, handle, data );
++
++    if (!data) return WBEM_E_INVALID_PARAMETER;
++    if (FAILED(hr = get_handle_value( co, handle, &val, &type ))) return hr;
++    if (to_vartype( type ) == VT_BSTR && type != CIM_SINT64 && type != CIM_UINT64) return WBEM_E_INVALID_PARAMETER;
++    *data = val;
++    return hr;
++}
++
++static HRESULT WINAPI object_access_WriteQWORD( IWbemObjectAccess *iface, LONG handle, unsigned __int64 data )
++{
++    return IWbemObjectAccess_WritePropertyValue( iface, handle, sizeof(data), (BYTE *)&data );
++}
++
++static HRESULT WINAPI object_access_GetPropertyInfoByHandle( IWbemObjectAccess *iface, LONG handle, BSTR *name,
++                                                             CIMTYPE *type )
++{
++    struct class_object *co = impl_from_IWbemObjectAccess( iface );
++    const struct table *table;
++    UINT column;
++    HRESULT hr;
++
++    TRACE( "%p, %#lx, %p, %p\n", iface, handle, name, type );
++
++    if ((hr = get_handle_column( co, handle, &table, &column )) != S_OK) return hr;
++    if (type) *type = table->columns[column].type & COL_TYPE_MASK;
++    if (name && !(*name = SysAllocString( table->columns[column].name ))) return E_OUTOFMEMORY;
++    return S_OK;
++}
++
++static HRESULT WINAPI object_access_Lock( IWbemObjectAccess *iface, LONG flags )
++{
++    TRACE( "%p, %#lx\n", iface, flags );
++    lock_refresh();
++    return S_OK;
++}
++
++static HRESULT WINAPI object_access_Unlock( IWbemObjectAccess *iface, LONG flags )
++{
++    TRACE( "%p, %#lx\n", iface, flags );
++    unlock_refresh();
++    return S_OK;
++}
++
++static const struct
++{
++    IWbemClassObjectVtbl object;
++    HRESULT (WINAPI *GetPropertyHandle)( IWbemObjectAccess *, const WCHAR *, CIMTYPE *, LONG * );
++    HRESULT (WINAPI *WritePropertyValue)( IWbemObjectAccess *, LONG, LONG, const BYTE * );
++    HRESULT (WINAPI *ReadPropertyValue)( IWbemObjectAccess *, LONG, LONG, LONG *, BYTE * );
++    HRESULT (WINAPI *ReadDWORD)( IWbemObjectAccess *, LONG, DWORD * );
++    HRESULT (WINAPI *WriteDWORD)( IWbemObjectAccess *, LONG, DWORD );
++    HRESULT (WINAPI *ReadQWORD)( IWbemObjectAccess *, LONG, unsigned __int64 * );
++    HRESULT (WINAPI *WriteQWORD)( IWbemObjectAccess *, LONG, unsigned __int64 );
++    HRESULT (WINAPI *GetPropertyInfoByHandle)( IWbemObjectAccess *, LONG, BSTR *, CIMTYPE * );
++    HRESULT (WINAPI *Lock)( IWbemObjectAccess *, LONG );
++    HRESULT (WINAPI *Unlock)( IWbemObjectAccess *, LONG );
++}
++class_object_vtbl =
++{
++    {
+     class_object_QueryInterface,
+     class_object_AddRef,
+     class_object_Release,
+@@ -1982,14 +2216,42 @@ static const IWbemClassObjectVtbl class_object_vtbl =
+     class_object_EndMethodEnumeration,
+     class_object_GetMethodQualifierSet,
+     class_object_GetMethodOrigin
++    },
++    object_access_GetPropertyHandle,
++    object_access_WritePropertyValue,
++    object_access_ReadPropertyValue,
++    object_access_ReadDWORD,
++    object_access_WriteDWORD,
++    object_access_ReadQWORD,
++    object_access_WriteQWORD,
++    object_access_GetPropertyInfoByHandle,
++    object_access_Lock,
++    object_access_Unlock
+ };
+ 
++C_ASSERT( sizeof(class_object_vtbl) == sizeof(IWbemObjectAccessVtbl) );
++
++/* gives an object the values of another one, which gets the old ones */
++void move_class_object( IWbemClassObject *iface, IWbemClassObject *other )
++{
++    struct class_object *dst = impl_from_IWbemClassObject( iface ), *src = impl_from_IWbemClassObject( other );
++    IEnumWbemClassObject *iter = dst->old_iter;
++    struct record *record = dst->record;
++
++    dst->old_iter = dst->iter;
++    dst->index = src->index;
++    dst->iter = src->iter;
++    dst->record = src->record;
++    src->iter = iter;
++    src->record = record;
++}
++
+ HRESULT get_object_row( IWbemClassObject *iface, const struct table **table, UINT *row )
+ {
+     struct class_object *co = impl_from_IWbemClassObject( iface );
+     const struct view *view;
+ 
+-    if (co->IWbemClassObject_iface.lpVtbl != &class_object_vtbl || co->record || !co->iter) return WBEM_E_NOT_FOUND;
++    if (co->IWbemClassObject_iface.lpVtbl != &class_object_vtbl.object || co->record || !co->iter) return WBEM_E_NOT_FOUND;
+     view = impl_from_IEnumWbemClassObject( co->iter )->query->view;
+     if (view->type != VIEW_TYPE_SELECT || co->index >= view->result_count) return WBEM_E_NOT_FOUND;
+     *table = get_view_table( view, co->index );
+@@ -2006,7 +2268,7 @@ HRESULT create_class_object( enum wbm_namespace ns, const WCHAR *name, IEnumWbem
+ 
+     if (!(co = calloc( 1, sizeof(*co) ))) return E_OUTOFMEMORY;
+ 
+-    co->IWbemClassObject_iface.lpVtbl = &class_object_vtbl;
++    co->IWbemClassObject_iface.lpVtbl = &class_object_vtbl.object;
+     co->refs  = 1;
+     if (!name) co->name = NULL;
+     else if (!(co->name = wcsdup( name )))
+diff --git a/dlls/wbemprox/main.c b/dlls/wbemprox/main.c
+index 97f859b0..c8502626 100644
+--- a/dlls/wbemprox/main.c
++++ b/dlls/wbemprox/main.c
+@@ -103,6 +103,7 @@ static const struct IClassFactoryVtbl wbemprox_cf_vtbl =
+ 
+ static wbemprox_cf wbem_locator_cf = { { &wbemprox_cf_vtbl }, WbemLocator_create };
+ static wbemprox_cf wbem_context_cf = { { &wbemprox_cf_vtbl }, WbemContext_create };
++static wbemprox_cf wbem_refresher_cf = { { &wbemprox_cf_vtbl }, WbemRefresher_create };
+ 
+ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
+ {
+@@ -137,6 +138,10 @@ HRESULT WINAPI DllGetClassObject( REFCLSID rclsid, REFIID iid, LPVOID *ppv )
+     {
+        cf = &wbem_context_cf.IClassFactory_iface;
+     }
++    else if (IsEqualGUID( rclsid, &CLSID_WbemRefresher ))
++    {
++       cf = &wbem_refresher_cf.IClassFactory_iface;
++    }
+     if (!cf) return CLASS_E_CLASSNOTAVAILABLE;
+     return IClassFactory_QueryInterface( cf, iid, ppv );
+ }
+diff --git a/dlls/wbemprox/perf.c b/dlls/wbemprox/perf.c
+new file mode 100644
+index 00000000..f46864ec
+--- /dev/null
++++ b/dlls/wbemprox/perf.c
+@@ -0,0 +1,843 @@
++/*
++ * Performance classes: Win32_PerfRawData_* and Win32_PerfFormattedData_*
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* There are two classes for each object of the performance data in the registry: one with the counters as they
++ * are, and one with the values that Performance Monitor shows. Reading the data and calculating the values is
++ * done by the code of pdh.dll. */
++
++#define COBJMACROS
++
++#include "pdh_private.h"
++#include "objbase.h"
++#include "wbemcli.h"
++#include "wbemprox_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wbemprox);
++
++#define RAW_PREFIX       L"Win32_PerfRawData_"
++#define FORMATTED_PREFIX L"Win32_PerfFormattedData_"
++
++struct perf_property
++{
++    WCHAR *name;            /* NULL if there is no property for the counter */
++    DWORD  title;
++    DWORD  help;
++    DWORD  type;
++    LONG   scale;
++    BOOL   is_base;         /* belongs to the previous counter, only in the raw class */
++    BOOL   is_default;
++};
++
++struct perf_object
++{
++    DWORD                 index;
++    DWORD                 help;
++    DWORD                 parent;   /* object that the parents of the instances are in */
++    BOOL                  has_instances;
++    WCHAR                *service;
++    struct perf_property *props;
++    DWORD                 count;
++    struct class_def      raw, formatted;
++    /* the last samples, for the formatted values */
++    PERF_DATA_BLOCK      *samples[2];
++    ULONGLONG             times[2];
++    struct perf_object   *next;
++};
++
++static CRITICAL_SECTION perf_cs;
++static CRITICAL_SECTION_DEBUG perf_cs_debug =
++{
++    0, 0, &perf_cs, { &perf_cs_debug.ProcessLocksList, &perf_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": perf_cs") }
++};
++static CRITICAL_SECTION perf_cs = { &perf_cs_debug, -1, 0, 0, 0, 0 };
++
++/* objects are only added, the others may be in use */
++static struct perf_object *perf_objects;
++
++/* the way of the original to make identifiers */
++static WCHAR *make_identifier( const WCHAR *prefix, const WCHAR *service, const WCHAR *name, const WCHAR *suffix )
++{
++    WCHAR *ret, *ptr;
++    UINT i, size = wcslen( prefix ) + wcslen( service ) + wcslen( suffix ) + 2;
++
++    for (i = 0; name[i]; i++) size += name[i] == '%' ? 7 : name[i] == '#' ? 6 : 3;
++    if (!(ret = malloc( size * sizeof(WCHAR) ))) return NULL;
++    wcscpy( ret, prefix );
++    ptr = ret + wcslen( ret );
++    for (i = 0; service[i]; i++) if (service[i] < 0x80 && iswalnum( service[i] )) *ptr++ = service[i];
++    if (*service) *ptr++ = '_';
++    for (i = 0; name[i]; i++)
++    {
++        const WCHAR *word = NULL;
++
++        if (name[i] == '%') word = L"Percent";
++        else if (name[i] == '#') word = L"Number";
++        else if (name[i] == '/') word = L"Per";
++        else if (name[i] == '&') word = L"And";
++        else if (name[i] == '_' || (name[i] < 0x80 && iswalnum( name[i] ))) *ptr++ = name[i];
++        if (!word) continue;
++        wcscpy( ptr, word );
++        ptr += wcslen( ptr );
++    }
++    wcscpy( ptr, suffix );
++    return ret;
++}
++
++struct perf_service
++{
++    WCHAR               *name;
++    WCHAR               *objects;
++    DWORD                first;     /* of the counters if there is no list of objects */
++    DWORD                last;
++    struct perf_service *next;
++};
++
++static struct perf_service *load_services(void)
++{
++    struct perf_service *ret = NULL, *service;
++    WCHAR name[256], path[300], objects[1024];
++    HKEY root, key;
++    DWORD i, len, size;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services", 0, KEY_READ, &root )) return NULL;
++    for (i = 0; ; i++)
++    {
++        len = ARRAY_SIZE(name);
++        if (RegEnumKeyExW( root, i, name, &len, NULL, NULL, NULL, NULL )) break;
++        swprintf( path, ARRAY_SIZE(path), L"%s\\Performance", name );
++        if (RegOpenKeyExW( root, path, 0, KEY_READ, &key )) continue;
++        if ((service = calloc( 1, sizeof(*service) )))
++        {
++            service->name = wcsdup( name );
++            size = sizeof(objects);
++            if (!RegGetValueW( key, NULL, L"Object List", RRF_RT_REG_SZ, NULL, objects, &size ))
++                service->objects = wcsdup( objects );
++            size = sizeof(DWORD);
++            RegGetValueW( key, NULL, L"First Counter", RRF_RT_DWORD, NULL, &service->first, &size );
++            size = sizeof(DWORD);
++            RegGetValueW( key, NULL, L"Last Counter", RRF_RT_DWORD, NULL, &service->last, &size );
++            service->next = ret;
++            ret = service;
++        }
++        RegCloseKey( key );
++    }
++    RegCloseKey( root );
++    return ret;
++}
++
++static void free_services( struct perf_service *service )
++{
++    struct perf_service *next;
++
++    for (; service; service = next)
++    {
++        next = service->next;
++        free( service->name );
++        free( service->objects );
++        free( service );
++    }
++}
++
++static const WCHAR *find_service( const struct perf_service *service, DWORD object )
++{
++    WCHAR *ptr, *end;
++
++    /* it is one of the counters that don't come from a DLL there */
++    if (!wcscmp( get_perf_name( object ), L"Processor Information" )) return L"Counters";
++    for (; service; service = service->next)
++    {
++        if (!service->name) continue;
++        if (service->first && object >= service->first && object <= service->last) return service->name;
++        for (ptr = service->objects; ptr && *ptr; ptr = end)
++        {
++            if (wcstoul( ptr, &end, 10 ) == object && end != ptr) return service->name;
++            if (end == ptr) end++;
++        }
++    }
++    return L"Counters";
++}
++
++static CIMTYPE get_counter_cimtype( DWORD type )
++{
++    if ((type & 0x300) == PERF_SIZE_LARGE) return CIM_UINT64;
++    if ((type & 0x300) == PERF_SIZE_DWORD) return CIM_UINT32;
++    return CIM_EMPTY;
++}
++
++static BOOL is_base_type( DWORD type )
++{
++    return (type & 0xc00) == PERF_TYPE_COUNTER && (type & 0x70000) == PERF_COUNTER_BASE;
++}
++
++static const PERF_COUNTER_DEFINITION *next_definition( const PERF_OBJECT_TYPE *obj, const PERF_COUNTER_DEFINITION *def )
++{
++    if (def) def = (const PERF_COUNTER_DEFINITION *)((const char *)def + def->ByteLength);
++    else def = (const PERF_COUNTER_DEFINITION *)((const char *)obj + obj->HeaderLength);
++    if (!def->ByteLength || (const char *)def >= (const char *)obj + obj->DefinitionLength) return NULL;
++    return def;
++}
++
++static BOOL is_property( const struct perf_object *object, const WCHAR *name )
++{
++    DWORD i;
++
++    for (i = 0; i < object->count; i++)
++        if (object->props[i].name && !wcsicmp( object->props[i].name, name )) return TRUE;
++    return FALSE;
++}
++
++/* in the form that the other classes are defined in */
++static BOOL init_class_def( struct class_def *def, const struct perf_object *object, const WCHAR *prefix,
++                            const WCHAR *superclass )
++{
++    UINT i, j, len, size = 32;
++    char *props;
++
++    if (!(def->name = make_identifier( prefix, object->service, get_perf_name( object->index ), L"" ))) return FALSE;
++    def->superclass = superclass;
++    def->flags = object->has_instances ? 0 : CLASS_SINGLETON;
++    for (i = 0; i < object->count; i++) if (object->props[i].name) size += wcslen( object->props[i].name ) + 8;
++    if (!(props = malloc( size ))) return FALSE;
++    len = sprintf( props, "string %sName", object->has_instances ? "*" : "" );
++    for (i = 0; i < object->count; i++)
++    {
++        const struct perf_property *prop = &object->props[i];
++
++        if (!prop->name || (def == &object->formatted && prop->is_base)) continue;
++        len += sprintf( props + len, ",uint%u ", get_counter_cimtype( prop->type ) == CIM_UINT64 ? 64 : 32 );
++        for (j = 0; prop->name[j]; j++) props[len++] = prop->name[j];
++        props[len] = 0;
++    }
++    def->props = props;
++    return TRUE;
++}
++
++static void free_object( struct perf_object *object )
++{
++    DWORD i;
++
++    for (i = 0; i < object->count; i++) free( object->props[i].name );
++    free( object->props );
++    free( object->service );
++    free( (void *)object->raw.name );
++    free( (void *)object->raw.props );
++    free( (void *)object->formatted.name );
++    free( (void *)object->formatted.props );
++    free( object );
++}
++
++static struct perf_object *create_object( const PERF_OBJECT_TYPE *obj, const WCHAR *service )
++{
++    const PERF_COUNTER_DEFINITION *def = NULL;
++    const PERF_INSTANCE_DEFINITION *inst;
++    struct perf_object *object;
++    const WCHAR *name = NULL;
++    WCHAR *id;
++    DWORD i;
++
++    if (!(object = calloc( 1, sizeof(*object) ))) return NULL;
++    object->index = obj->ObjectNameTitleIndex;
++    object->help = obj->ObjectHelpTitleIndex;
++    object->has_instances = obj->NumInstances != PERF_NO_INSTANCES;
++    if (obj->NumInstances > 0)
++    {
++        inst = (const PERF_INSTANCE_DEFINITION *)((const char *)obj + obj->DefinitionLength);
++        object->parent = inst->ParentObjectTitleIndex;
++    }
++    if (!(object->service = wcsdup( service ))) goto error;
++    if (!(object->props = calloc( max( obj->NumCounters, 1 ), sizeof(*object->props) ))) goto error;
++
++    for (i = 0; i < obj->NumCounters && (def = next_definition( obj, def )); i++)
++    {
++        struct perf_property *prop = &object->props[i];
++
++        object->count++;
++        prop->title = def->CounterNameTitleIndex;
++        prop->help = def->CounterHelpTitleIndex;
++        prop->type = def->CounterType;
++        prop->scale = def->DefaultScale;
++        prop->is_base = is_base_type( def->CounterType );
++        prop->is_default = i == obj->DefaultCounter;
++        if (get_counter_cimtype( def->CounterType ) == CIM_EMPTY) continue;
++        /* the name of a base may be missing */
++        if (!prop->is_base) name = get_perf_name( def->CounterNameTitleIndex );
++        if (!name || !*name) continue;
++        if (!(id = make_identifier( L"", L"", name, prop->is_base ? L"_Base" : L"" ))) goto error;
++        if (*id && !is_property( object, id )) prop->name = id;
++        else free( id );
++    }
++    if (init_class_def( &object->raw, object, RAW_PREFIX, L"Win32_PerfRawData" ) &&
++        init_class_def( &object->formatted, object, FORMATTED_PREFIX, L"Win32_PerfFormattedData" )) return object;
++
++error:
++    free_object( object );
++    return NULL;
++}
++
++/* must be called with perf_cs held */
++static struct perf_object *find_object( const WCHAR *class, BOOL *formatted )
++{
++    struct perf_object *object;
++
++    for (object = perf_objects; object; object = object->next)
++    {
++        if ((*formatted = !wcsicmp( object->formatted.name, class )) || !wcsicmp( object->raw.name, class )) return object;
++    }
++    return NULL;
++}
++
++/* must be called with perf_cs held */
++static void load_objects(void)
++{
++    static ULONGLONG last_time;
++    const PERF_OBJECT_TYPE *obj = NULL;
++    struct perf_object *object, **end;
++    struct perf_service *services;
++    PERF_DATA_BLOCK *data;
++    const WCHAR *name;
++    BOOL formatted;
++
++    /* programs may ask again and again for something that isn't there */
++    if (last_time && GetTickCount64() - last_time < 5000) return;
++    if (!(data = query_perf_data( L"Global" ))) return;
++    services = load_services();
++    while ((obj = next_perf_object( data, obj )))
++    {
++        for (end = &perf_objects; *end; end = &(*end)->next)
++            if ((*end)->index == obj->ObjectNameTitleIndex) break;
++        if (*end) continue;
++        if (!(name = get_perf_name( obj->ObjectNameTitleIndex )) || !*name) continue;
++        if (!(object = create_object( obj, find_service( services, obj->ObjectNameTitleIndex ) ))) continue;
++        if (find_object( object->raw.name, &formatted )) free_object( object );
++        else
++        {
++            TRACE( "%s: %s\n", debugstr_w(object->formatted.name), debugstr_a(object->formatted.props) );
++            *end = object;
++        }
++    }
++    free_services( services );
++    free( data );
++    last_time = GetTickCount64();
++}
++
++static BOOL is_perf_name( const WCHAR *class )
++{
++    return !wcsnicmp( class, RAW_PREFIX, ARRAY_SIZE(RAW_PREFIX) - 1 ) ||
++           !wcsnicmp( class, FORMATTED_PREFIX, ARRAY_SIZE(FORMATTED_PREFIX) - 1 );
++}
++
++static struct perf_object *get_perf_object( const WCHAR *class, BOOL *formatted )
++{
++    struct perf_object *object;
++
++    if (!is_perf_name( class )) return NULL;
++    EnterCriticalSection( &perf_cs );
++    if (!(object = find_object( class, formatted )))
++    {
++        load_objects();
++        object = find_object( class, formatted );
++    }
++    LeaveCriticalSection( &perf_cs );
++    return object;
++}
++
++const struct class_def *get_perf_class_def( const WCHAR *class )
++{
++    struct perf_object *object;
++    BOOL formatted;
++
++    if (!(object = get_perf_object( class, &formatted ))) return NULL;
++    return formatted ? &object->formatted : &object->raw;
++}
++
++/* returns whether there is another class, "index" is 0 for the first one */
++const WCHAR *get_perf_class_name( UINT index )
++{
++    struct perf_object *object;
++    UINT i;
++
++    EnterCriticalSection( &perf_cs );
++    if (!index) load_objects();
++    for (i = 0, object = perf_objects; object && i < index / 2; i++) object = object->next;
++    LeaveCriticalSection( &perf_cs );
++    if (!object) return NULL;
++    return index & 1 ? object->raw.name : object->formatted.name;
++}
++
++/***********************************************************************
++ * Instances
++ */
++
++#define MIN_SAMPLE_AGE  100     /* milliseconds, shorter ones don't tell much as times are counted in ticks */
++#define MAX_SAMPLE_AGE  60000
++#define SAMPLE_INTERVAL 250
++
++static PERF_DATA_BLOCK *query_object( const struct perf_object *object )
++{
++    WCHAR query[24];
++
++    if (object->parent && object->parent != object->index)
++        swprintf( query, ARRAY_SIZE(query), L"%u %u", object->index, object->parent );
++    else
++        swprintf( query, ARRAY_SIZE(query), L"%u", object->index );
++    return query_perf_data( query );
++}
++
++static PERF_DATA_BLOCK *dup_data( const PERF_DATA_BLOCK *data )
++{
++    PERF_DATA_BLOCK *ret;
++
++    if (!data || !(ret = malloc( data->TotalByteLength ))) return NULL;
++    memcpy( ret, data, data->TotalByteLength );
++    return ret;
++}
++
++static BOOL is_formatted_data( const struct perf_object *object, const PERF_DATA_BLOCK *data )
++{
++    const PERF_OBJECT_TYPE *obj = find_perf_object( data, object->index );
++    return obj && obj->NumCounters == object->count;
++}
++
++/* Gets a new sample and an older one. The values are those of the time since the last query then, as programs
++ * that poll them expect. Must be called with perf_cs held, may leave it for a moment. */
++static BOOL get_samples( struct perf_object *object, PERF_DATA_BLOCK **old, PERF_DATA_BLOCK **new )
++{
++    ULONGLONG now;
++    UINT i;
++
++    *old = NULL;
++    for (;;)
++    {
++        now = GetTickCount64();
++        if (!(*new = query_object( object ))) return FALSE;
++        if (!is_formatted_data( object, *new ))
++        {
++            free( *new );
++            return FALSE;
++        }
++        for (i = 0; i < ARRAY_SIZE(object->samples); i++)
++        {
++            if (!object->samples[i] || now - object->times[i] < MIN_SAMPLE_AGE ||
++                now - object->times[i] > MAX_SAMPLE_AGE) continue;
++            if (!(*old = dup_data( object->samples[i] )))
++            {
++                free( *new );
++                return FALSE;
++            }
++            break;
++        }
++        if (!object->samples[0] || now - object->times[0] >= MIN_SAMPLE_AGE)
++        {
++            free( object->samples[1] );
++            object->samples[1] = object->samples[0];
++            object->times[1] = object->times[0];
++            object->samples[0] = dup_data( *new );
++            object->times[0] = now;
++        }
++        if (*old) return TRUE;
++        free( *new );
++
++        LeaveCriticalSection( &perf_cs );
++        Sleep( SAMPLE_INTERVAL );
++        EnterCriticalSection( &perf_cs );
++    }
++}
++
++static WCHAR *get_instance_id( const struct perf_instance *instance )
++{
++    WCHAR *ret;
++    UINT len = wcslen( instance->name ) + (instance->parent ? wcslen( instance->parent ) : 0) + 16;
++
++    if (!(ret = malloc( len * sizeof(WCHAR) ))) return NULL;
++    swprintf( ret, len, L"%s%s%s", instance->parent ? instance->parent : L"", instance->parent ? L"/" : L"",
++              instance->name );
++    if (instance->index) swprintf( ret + wcslen( ret ), 12, L"#%u", instance->index );
++    return ret;
++}
++
++static const struct perf_instance *find_instance( const struct perf_instance *instances, DWORD count,
++                                                  const struct perf_instance *instance )
++{
++    DWORD i;
++
++    for (i = 0; i < count; i++)
++    {
++        if (instances[i].index != instance->index || wcsicmp( instances[i].name, instance->name )) continue;
++        if (!instances[i].parent != !instance->parent) continue;
++        if (instance->parent && wcsicmp( instances[i].parent, instance->parent )) continue;
++        return &instances[i];
++    }
++    return NULL;
++}
++
++static ULONGLONG get_formatted_value( const PERF_DATA_BLOCK *old, const PERF_OBJECT_TYPE *old_obj,
++                                      const PERF_COUNTER_BLOCK *old_block, const PERF_DATA_BLOCK *new,
++                                      const PERF_OBJECT_TYPE *new_obj, const PERF_COUNTER_BLOCK *new_block,
++                                      const PERF_COUNTER_DEFINITION *def )
++{
++    PDH_RAW_COUNTER old_raw, new_raw;
++    PDH_FMT_COUNTERVALUE value;
++
++    get_raw_value( new, new_obj, def, new_block, &new_raw );
++    if (old_block) get_raw_value( old, old_obj, def, old_block, &old_raw );
++    if (calculate_value( def->CounterType, PDH_FMT_LARGE | PDH_FMT_NOSCALE, get_time_base( new, new_obj, def->CounterType ),
++                         0, old_block ? &old_raw : NULL, &new_raw, &value )) return 0;
++    return value.largeValue;
++}
++
++static ULONGLONG get_data( const PERF_COUNTER_DEFINITION *def, const PERF_COUNTER_BLOCK *block )
++{
++    const char *ptr = (const char *)block + def->CounterOffset;
++
++    if (get_counter_cimtype( def->CounterType ) == CIM_UINT64) return *(const UNALIGNED ULONGLONG *)ptr;
++    return *(const UNALIGNED DWORD *)ptr;
++}
++
++static BOOL fill_row( struct table *table, UINT row, const struct perf_object *object, BOOL formatted,
++                      const PERF_DATA_BLOCK *old, const PERF_OBJECT_TYPE *old_obj, const struct perf_instance *old_inst,
++                      const PERF_DATA_BLOCK *new, const PERF_OBJECT_TYPE *new_obj, const struct perf_instance *inst )
++{
++    const PERF_COUNTER_DEFINITION *def = NULL;
++    ULONGLONG times[6] = { 0 }, value;
++    UINT i, column = 0;
++    WCHAR *name = NULL;
++
++    if (object->has_instances && !(name = get_instance_id( inst ))) return FALSE;
++    set_value( table, row, column++, (INT_PTR)name, CIM_STRING );
++
++    if (!formatted)
++    {
++        times[0] = new_obj->PerfFreq.QuadPart;
++        times[1] = new->PerfFreq.QuadPart;
++        times[2] = 10000000;
++        times[3] = new_obj->PerfTime.QuadPart;
++        times[4] = new->PerfTime.QuadPart;
++        times[5] = new->PerfTime100nSec.QuadPart;
++    }
++    for (i = 0; i < ARRAY_SIZE(times); i++) set_value( table, row, column++, times[i], CIM_UINT64 );
++
++    for (i = 0; i < object->count && (def = next_definition( new_obj, def )); i++)
++    {
++        if (!object->props[i].name || (formatted && object->props[i].is_base)) continue;
++        if (formatted) value = get_formatted_value( old, old_obj, old_inst ? old_inst->block : NULL, new, new_obj,
++                                                    inst->block, def );
++        else value = get_data( def, inst->block );
++        set_value( table, row, column++, value, get_counter_cimtype( def->CounterType ) );
++    }
++    return TRUE;
++}
++
++static enum fill_status fill_perf( struct table *table, const struct expr *cond )
++{
++    PERF_DATA_BLOCK *old = NULL, *new = NULL;
++    const PERF_OBJECT_TYPE *old_obj = NULL, *new_obj;
++    struct perf_instance *old_inst = NULL, *instances = NULL;
++    enum fill_status status = FILL_STATUS_FAILED;
++    DWORD i, old_count = 0, count = 0;
++    struct perf_object *object;
++    BOOL formatted;
++
++    if (!(object = get_perf_object( table->name, &formatted ))) return FILL_STATUS_FAILED;
++
++    EnterCriticalSection( &perf_cs );
++    if (formatted)
++    {
++        if (!get_samples( object, &old, &new )) new = NULL;
++    }
++    else if ((new = query_object( object )) && !is_formatted_data( object, new ))
++    {
++        free( new );
++        new = NULL;
++    }
++    LeaveCriticalSection( &perf_cs );
++    if (!new) return FILL_STATUS_FAILED;
++
++    new_obj = find_perf_object( new, object->index );
++    if (!(instances = get_perf_instances( new, new_obj, &count ))) goto done;
++    if (old)
++    {
++        old_obj = find_perf_object( old, object->index );
++        if (!(old_inst = get_perf_instances( old, old_obj, &old_count ))) goto done;
++    }
++    if (!(table->data = calloc( max( count, 1 ), get_row_size( table ) ))) goto done;
++    table->num_rows_allocated = max( count, 1 );
++    for (i = 0; i < count; i++)
++    {
++        if (!fill_row( table, i, object, formatted, old, old_obj, find_instance( old_inst, old_count, &instances[i] ),
++                       new, new_obj, &instances[i] )) goto done;
++        table->num_rows++;
++    }
++    status = FILL_STATUS_UNFILTERED;
++
++done:
++    free( old_inst );
++    free( instances );
++    free( old );
++    free( new );
++    return status;
++}
++
++/* the times are the same in all classes */
++static const WCHAR * const time_names[] =
++{
++    L"Frequency_Object",
++    L"Frequency_PerfTime",
++    L"Frequency_Sys100NS",
++    L"Timestamp_Object",
++    L"Timestamp_PerfTime",
++    L"Timestamp_Sys100NS",
++};
++
++static BOOL add_column( struct table *table, const WCHAR *name, UINT type )
++{
++    struct column *column = (struct column *)&table->columns[table->num_cols];
++
++    if (!(column->name = wcsdup( name ))) return FALSE;
++    column->type = type;
++    table->num_cols++;
++    return TRUE;
++}
++
++BOOL init_perf_table( const WCHAR *class, struct table *table )
++{
++    struct perf_object *object;
++    BOOL formatted;
++    UINT i;
++
++    if (!(object = get_perf_object( class, &formatted ))) return FALSE;
++    if (!(table->name = wcsdup( formatted ? object->formatted.name : object->raw.name ))) return FALSE;
++    if (!(table->columns = calloc( object->count + ARRAY_SIZE(time_names) + 1, sizeof(*table->columns) ))) return FALSE;
++    if (!add_column( table, L"Name", CIM_STRING | COL_FLAG_DYNAMIC | (object->has_instances ? COL_FLAG_KEY : 0) ))
++        return FALSE;
++    for (i = 0; i < ARRAY_SIZE(time_names); i++)
++        if (!add_column( table, time_names[i], CIM_UINT64 )) return FALSE;
++    for (i = 0; i < object->count; i++)
++    {
++        if (!object->props[i].name || (formatted && object->props[i].is_base)) continue;
++        if (!add_column( table, object->props[i].name, get_counter_cimtype( object->props[i].type ) )) return FALSE;
++    }
++    table->fill = fill_perf;
++    return TRUE;
++}
++
++/***********************************************************************
++ * Qualifiers
++ */
++
++static const struct
++{
++    DWORD        type;
++    const WCHAR *name;
++}
++counter_types[] =
++{
++#define X(type) { type, L###type }
++    X(PERF_100NSEC_MULTI_TIMER),
++    X(PERF_100NSEC_MULTI_TIMER_INV),
++    X(PERF_100NSEC_TIMER),
++    X(PERF_100NSEC_TIMER_INV),
++    X(PERF_AVERAGE_BASE),
++    X(PERF_AVERAGE_BULK),
++    X(PERF_AVERAGE_TIMER),
++    X(PERF_COUNTER_100NS_QUEUELEN_TYPE),
++    X(PERF_COUNTER_BULK_COUNT),
++    X(PERF_COUNTER_COUNTER),
++    X(PERF_COUNTER_DELTA),
++    X(PERF_COUNTER_LARGE_DELTA),
++    X(PERF_COUNTER_LARGE_QUEUELEN_TYPE),
++    X(PERF_COUNTER_LARGE_RAWCOUNT),
++    X(PERF_COUNTER_LARGE_RAWCOUNT_HEX),
++    X(PERF_COUNTER_MULTI_BASE),
++    X(PERF_COUNTER_MULTI_TIMER),
++    X(PERF_COUNTER_MULTI_TIMER_INV),
++    X(PERF_COUNTER_OBJ_TIME_QUEUELEN_TYPE),
++    X(PERF_COUNTER_QUEUELEN_TYPE),
++    X(PERF_COUNTER_RAWCOUNT),
++    X(PERF_COUNTER_RAWCOUNT_HEX),
++    X(PERF_COUNTER_TIMER),
++    X(PERF_COUNTER_TIMER_INV),
++    X(PERF_ELAPSED_TIME),
++    X(PERF_LARGE_RAW_BASE),
++    X(PERF_LARGE_RAW_FRACTION),
++    X(PERF_OBJ_TIME_TIMER),
++    X(PERF_PRECISION_100NS_TIMER),
++    X(PERF_PRECISION_OBJECT_TIMER),
++    X(PERF_PRECISION_SYSTEM_TIMER),
++    X(PERF_RAW_BASE),
++    X(PERF_RAW_FRACTION),
++    X(PERF_SAMPLE_COUNTER),
++    X(PERF_SAMPLE_FRACTION),
++#undef X
++};
++
++static const WCHAR *get_type_name( DWORD type )
++{
++    UINT i;
++    for (i = 0; i < ARRAY_SIZE(counter_types); i++) if (counter_types[i].type == type) return counter_types[i].name;
++    return NULL;
++}
++
++/* the qualifiers of a class or a property, "index" counts from 0 */
++BOOL get_perf_qualifier( const WCHAR *class, const WCHAR *property, UINT index, struct perf_qualifier *ret )
++{
++    const struct perf_property *prop = NULL;
++    struct perf_object *object;
++    BOOL formatted;
++    UINT i;
++
++    memset( ret, 0, sizeof(*ret) );
++    if (!(object = get_perf_object( class, &formatted ))) return FALSE;
++    ret->type = VT_I4;
++    if (!property)
++    {
++        switch (index)
++        {
++        case 0:
++            ret->name = L"Description";
++            ret->type = VT_BSTR;
++            ret->str = get_perf_help( object->help );
++            return TRUE;
++        case 1:
++            ret->name = L"DetailLevel";
++            ret->val = 100;
++            return TRUE;
++        case 2:
++            ret->name = L"DisplayName";
++            ret->type = VT_BSTR;
++            ret->str = get_perf_name( object->index );
++            return TRUE;
++        case 3:
++            ret->name = L"GenericPerfCtr";
++            ret->type = VT_BOOL;
++            return TRUE;
++        case 4:
++            ret->name = L"HelpIndex";
++            ret->val = object->help;
++            return TRUE;
++        case 5:
++            ret->name = L"HiPerf";
++            ret->type = VT_BOOL;
++            return TRUE;
++        case 6:
++            ret->name = L"PerfIndex";
++            ret->val = object->index;
++            return TRUE;
++        case 7:
++            ret->name = L"RegistryKey";
++            ret->type = VT_BSTR;
++            ret->str = object->service;
++            return TRUE;
++        }
++        if (!formatted) return FALSE;
++        switch (index)
++        {
++        case 8:
++            ret->name = L"AutoCook";
++            ret->val = 1;
++            return TRUE;
++        case 9:
++            ret->name = L"AutoCook_RawClass";
++            ret->type = VT_BSTR;
++            ret->str = object->raw.name;
++            return TRUE;
++        case 10:
++            ret->name = L"Cooked";
++            ret->type = VT_BOOL;
++            return TRUE;
++        }
++        return FALSE;
++    }
++
++    for (i = 0; i < object->count; i++)
++        if (object->props[i].name && !wcsicmp( object->props[i].name, property )) break;
++    if (i == object->count) return FALSE;
++    prop = &object->props[i];
++    switch (index)
++    {
++    case 0:
++        ret->name = L"CounterType";
++        ret->val = prop->type;
++        return TRUE;
++    case 1:
++        ret->name = L"Description";
++        ret->type = VT_BSTR;
++        ret->str = get_perf_help( prop->help );
++        return TRUE;
++    case 2:
++        ret->name = L"DisplayName";
++        ret->type = VT_BSTR;
++        ret->str = get_perf_name( prop->title );
++        return TRUE;
++    case 3:
++        ret->name = L"HelpIndex";
++        ret->val = prop->help;
++        return TRUE;
++    case 4:
++        ret->name = L"PerfIndex";
++        ret->val = prop->title;
++        return TRUE;
++    case 5:
++        ret->name = L"DefaultScale";
++        ret->val = prop->scale;
++        return TRUE;
++    case 6:
++        ret->name = L"PerfDetail";
++        ret->val = 100;
++        return TRUE;
++    }
++    if (!formatted)
++    {
++        if (index != 7 || !prop->is_default) return FALSE;
++        ret->name = L"PerfDefault";
++        ret->type = VT_BOOL;
++        return TRUE;
++    }
++    switch (index)
++    {
++    case 7:
++        ret->name = L"CookingType";
++        ret->type = VT_BSTR;
++        ret->str = get_type_name( prop->type );
++        return TRUE;
++    case 8:
++        ret->name = L"Counter";
++        ret->type = VT_BSTR;
++        ret->str = prop->name;
++        return TRUE;
++    case 9:
++        ret->name = L"PerfTimeStamp";
++        ret->type = VT_BSTR;
++        ret->str = time_names[prop->type & PERF_OBJECT_TIMER ? 3 : prop->type & PERF_TIMER_100NS ? 5 : 4];
++        return TRUE;
++    case 10:
++        ret->name = L"PerfTimeFreq";
++        ret->type = VT_BSTR;
++        ret->str = time_names[prop->type & PERF_OBJECT_TIMER ? 0 : prop->type & PERF_TIMER_100NS ? 2 : 1];
++        return TRUE;
++    case 11:
++        if (i + 1 == object->count || !prop[1].is_base) return FALSE;
++        ret->name = L"Base";
++        ret->type = VT_BSTR;
++        ret->str = prop[1].name;
++        return TRUE;
++    }
++    return FALSE;
++}
+diff --git a/dlls/wbemprox/qualifier.c b/dlls/wbemprox/qualifier.c
+index 5fdc671b..aaef6d42 100644
+--- a/dlls/wbemprox/qualifier.c
++++ b/dlls/wbemprox/qualifier.c
+@@ -41,7 +41,7 @@ struct qualifier_set
+ {
+     IWbemQualifierSet IWbemQualifierSet_iface;
+     LONG refs;
+-    struct qualifier qualifiers[8];
++    struct qualifier qualifiers[20];
+     UINT count;
+     UINT index;
+     LONG flags;
+@@ -304,19 +304,38 @@ static void add_string( struct qualifier_set *set, const WCHAR *name, const char
+     V_BSTR( value ) = ret;
+ }
+ 
++static void add_perf_qualifiers( struct qualifier_set *set, enum wbm_namespace ns, const WCHAR *class,
++                                 const WCHAR *property )
++{
++    struct perf_qualifier perf;
++    VARIANT *value;
++    UINT i;
++
++    if (ns != WBEMPROX_NAMESPACE_CIMV2) return;
++    for (i = 0; get_perf_qualifier( class, property, i, &perf ); i++)
++    {
++        if (perf.type == VT_BOOL) add_bool( set, perf.name, FLAVOR_INSTANCE );
++        else if (perf.type == VT_I4) add_int( set, perf.name, perf.val, FLAVOR_INSTANCE );
++        else if (perf.str && (value = add_qualifier( set, perf.name, FLAVOR_INSTANCE )) &&
++                 (V_BSTR( value ) = SysAllocString( perf.str ))) V_VT( value ) = VT_BSTR;
++    }
++}
++
+ static void add_class_qualifiers( struct qualifier_set *set, enum wbm_namespace ns, const struct table *table )
+ {
+-    static const char provider[] = "CIMWin32";
+     const struct class_def *def = get_class_def( ns, table->name );
++    const char *provider = "CIMWin32";
+ 
+     if (def && (def->flags & CLASS_ABSTRACT)) add_bool( set, L"abstract", 0 );
+     if (def && (def->flags & CLASS_ASSOCIATION)) add_bool( set, L"Association", FLAVOR_FIXED );
+     if (def && (def->flags & CLASS_SINGLETON)) add_bool( set, L"singleton", FLAVOR_FIXED );
+     if ((table->flags & TABLE_FLAG_SIGNATURE) || (def && (def->flags & CLASS_ABSTRACT)) ||
+         !wcsncmp( table->name, L"__", 2 )) return;
++    if (ns == WBEMPROX_NAMESPACE_CIMV2 && get_perf_class_def( table->name )) provider = "WbemPerfV2";
+     add_bool( set, L"dynamic", FLAVOR_INSTANCE );
+     add_int( set, L"Locale", 1033, FLAVOR_INSTANCE );
+     add_string( set, L"provider", provider, strlen( provider ), FLAVOR_INSTANCE );
++    add_perf_qualifiers( set, ns, table->name, NULL );
+ }
+ 
+ static const WCHAR *get_param_string( const struct table *params, UINT row, const WCHAR *name )
+@@ -401,6 +420,7 @@ static void add_property_qualifiers( struct qualifier_set *set, enum wbm_namespa
+     if (table->columns[column].type & COL_FLAG_KEY) add_bool( set, L"key", FLAVOR_FIXED );
+     if (wcsncmp( table->name, L"__", 2 )) add_bool( set, L"read", FLAVOR_FIXED );
+     if (prop.flags & PROPERTY_WRITE) add_bool( set, L"write", FLAVOR_FIXED );
++    add_perf_qualifiers( set, ns, table->name, name );
+ }
+ 
+ /* of a class, or one of its properties or methods */
+diff --git a/dlls/wbemprox/refresher.c b/dlls/wbemprox/refresher.c
+new file mode 100644
+index 00000000..09cc868a
+--- /dev/null
++++ b/dlls/wbemprox/refresher.c
+@@ -0,0 +1,611 @@
++/*
++ * WbemRefresher: objects and enumerations that can be brought up to date
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "wbemcli.h"
++
++#include "wine/debug.h"
++#include "wbemprox_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wbemprox);
++
++/* held while objects are changed, IWbemObjectAccess::Lock takes it too */
++static CRITICAL_SECTION refresh_cs;
++static CRITICAL_SECTION_DEBUG refresh_cs_debug =
++{
++    0, 0, &refresh_cs, { &refresh_cs_debug.ProcessLocksList, &refresh_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": refresh_cs") }
++};
++static CRITICAL_SECTION refresh_cs = { &refresh_cs_debug, -1, 0, 0, 0, 0 };
++
++void lock_refresh(void)
++{
++    EnterCriticalSection( &refresh_cs );
++}
++
++void unlock_refresh(void)
++{
++    LeaveCriticalSection( &refresh_cs );
++}
++
++/***********************************************************************
++ * Enumerations
++ */
++
++struct hiperf_enum
++{
++    IWbemHiPerfEnum IWbemHiPerfEnum_iface;
++    LONG refs;
++    enum wbm_namespace ns;
++    WCHAR *query;
++    IWbemObjectAccess **objects;
++    LONG *ids;
++    ULONG count;
++};
++
++static inline struct hiperf_enum *impl_from_IWbemHiPerfEnum( IWbemHiPerfEnum *iface )
++{
++    return CONTAINING_RECORD( iface, struct hiperf_enum, IWbemHiPerfEnum_iface );
++}
++
++static HRESULT WINAPI hiperf_enum_QueryInterface( IWbemHiPerfEnum *iface, REFIID riid, void **obj )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid( riid ), obj );
++
++    if (IsEqualGUID( riid, &IID_IWbemHiPerfEnum ) || IsEqualGUID( riid, &IID_IUnknown ))
++    {
++        *obj = iface;
++        IWbemHiPerfEnum_AddRef( iface );
++        return S_OK;
++    }
++    FIXME( "interface %s not implemented\n", debugstr_guid( riid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI hiperf_enum_AddRef( IWbemHiPerfEnum *iface )
++{
++    struct hiperf_enum *he = impl_from_IWbemHiPerfEnum( iface );
++    return InterlockedIncrement( &he->refs );
++}
++
++static void free_objects( IWbemObjectAccess **objects, LONG *ids, ULONG count )
++{
++    while (count) IWbemObjectAccess_Release( objects[--count] );
++    free( objects );
++    free( ids );
++}
++
++static ULONG WINAPI hiperf_enum_Release( IWbemHiPerfEnum *iface )
++{
++    struct hiperf_enum *he = impl_from_IWbemHiPerfEnum( iface );
++    LONG refs = InterlockedDecrement( &he->refs );
++
++    if (!refs)
++    {
++        free_objects( he->objects, he->ids, he->count );
++        free( he->query );
++        free( he );
++    }
++    return refs;
++}
++
++static HRESULT WINAPI hiperf_enum_AddObjects( IWbemHiPerfEnum *iface, LONG flags, ULONG count, LONG *ids,
++                                              IWbemObjectAccess **objects )
++{
++    struct hiperf_enum *he = impl_from_IWbemHiPerfEnum( iface );
++    IWbemObjectAccess **new_objects;
++    HRESULT hr = E_OUTOFMEMORY;
++    LONG *new_ids;
++    ULONG i;
++
++    TRACE( "%p, %#lx, %lu, %p, %p\n", iface, flags, count, ids, objects );
++
++    if (flags || (count && (!ids || !objects))) return WBEM_E_INVALID_PARAMETER;
++    lock_refresh();
++    if (!(new_objects = realloc( he->objects, (he->count + count + 1) * sizeof(*new_objects) ))) goto done;
++    he->objects = new_objects;
++    if (!(new_ids = realloc( he->ids, (he->count + count + 1) * sizeof(*new_ids) ))) goto done;
++    he->ids = new_ids;
++    for (i = 0; i < count; i++)
++    {
++        IWbemObjectAccess_AddRef( objects[i] );
++        he->objects[he->count] = objects[i];
++        he->ids[he->count++] = ids[i];
++    }
++    hr = WBEM_S_NO_ERROR;
++
++done:
++    unlock_refresh();
++    return hr;
++}
++
++static HRESULT WINAPI hiperf_enum_RemoveObjects( IWbemHiPerfEnum *iface, LONG flags, ULONG count, LONG *ids )
++{
++    struct hiperf_enum *he = impl_from_IWbemHiPerfEnum( iface );
++    HRESULT hr = WBEM_S_NO_ERROR;
++    ULONG i, j;
++
++    TRACE( "%p, %#lx, %lu, %p\n", iface, flags, count, ids );
++
++    if (flags || (count && !ids)) return WBEM_E_INVALID_PARAMETER;
++    lock_refresh();
++    for (i = 0; i < count; i++)
++    {
++        for (j = 0; j < he->count; j++) if (he->ids[j] == ids[i]) break;
++        if (j == he->count)
++        {
++            hr = WBEM_E_NOT_FOUND;
++            continue;
++        }
++        IWbemObjectAccess_Release( he->objects[j] );
++        he->count--;
++        memmove( he->objects + j, he->objects + j + 1, (he->count - j) * sizeof(*he->objects) );
++        memmove( he->ids + j, he->ids + j + 1, (he->count - j) * sizeof(*he->ids) );
++    }
++    unlock_refresh();
++    return hr;
++}
++
++static HRESULT WINAPI hiperf_enum_GetObjects( IWbemHiPerfEnum *iface, LONG flags, ULONG count,
++                                              IWbemObjectAccess **objects, ULONG *returned )
++{
++    struct hiperf_enum *he = impl_from_IWbemHiPerfEnum( iface );
++    HRESULT hr = WBEM_S_NO_ERROR;
++    ULONG i;
++
++    TRACE( "%p, %#lx, %lu, %p, %p\n", iface, flags, count, objects, returned );
++
++    if (flags || !returned || (count && !objects)) return WBEM_E_INVALID_PARAMETER;
++    lock_refresh();
++    *returned = he->count;
++    if (count < he->count) hr = WBEM_E_BUFFER_TOO_SMALL;
++    else for (i = 0; i < he->count; i++)
++    {
++        IWbemObjectAccess_AddRef( he->objects[i] );
++        objects[i] = he->objects[i];
++    }
++    unlock_refresh();
++    return hr;
++}
++
++static HRESULT WINAPI hiperf_enum_RemoveAll( IWbemHiPerfEnum *iface, LONG flags )
++{
++    struct hiperf_enum *he = impl_from_IWbemHiPerfEnum( iface );
++
++    TRACE( "%p, %#lx\n", iface, flags );
++
++    if (flags) return WBEM_E_INVALID_PARAMETER;
++    lock_refresh();
++    while (he->count) IWbemObjectAccess_Release( he->objects[--he->count] );
++    unlock_refresh();
++    return WBEM_S_NO_ERROR;
++}
++
++static const IWbemHiPerfEnumVtbl hiperf_enum_vtbl =
++{
++    hiperf_enum_QueryInterface,
++    hiperf_enum_AddRef,
++    hiperf_enum_Release,
++    hiperf_enum_AddObjects,
++    hiperf_enum_RemoveObjects,
++    hiperf_enum_GetObjects,
++    hiperf_enum_RemoveAll
++};
++
++static HRESULT create_hiperf_enum( enum wbm_namespace ns, const WCHAR *class, struct hiperf_enum **ret )
++{
++    struct hiperf_enum *he;
++    UINT len = wcslen( class ) + ARRAY_SIZE(L"SELECT * FROM ");
++
++    if (!(he = calloc( 1, sizeof(*he) ))) return E_OUTOFMEMORY;
++    if (!(he->query = malloc( len * sizeof(WCHAR) )))
++    {
++        free( he );
++        return E_OUTOFMEMORY;
++    }
++    swprintf( he->query, len, L"SELECT * FROM %s", class );
++    he->IWbemHiPerfEnum_iface.lpVtbl = &hiperf_enum_vtbl;
++    he->refs = 1;
++    he->ns = ns;
++    *ret = he;
++    return S_OK;
++}
++
++/* the instances are new objects, so users may keep those from before */
++static HRESULT refresh_enum( struct hiperf_enum *he )
++{
++    IWbemObjectAccess **objects = NULL, **tmp, **old_objects;
++    ULONG count = 0, max = 0, old_count, returned, i;
++    IEnumWbemClassObject *iter;
++    IWbemClassObject *obj;
++    LONG *ids, *old_ids;
++    HRESULT hr;
++
++    if ((hr = exec_query( he->ns, he->query, QUERY_SYNC, &iter )) != S_OK) return hr;
++    while ((hr = IEnumWbemClassObject_Next( iter, WBEM_INFINITE, 1, &obj, &returned )) == S_OK)
++    {
++        if (count == max)
++        {
++            max = max( 32, max * 2 );
++            if (!(tmp = realloc( objects, max * sizeof(*objects) )))
++            {
++                IWbemClassObject_Release( obj );
++                hr = E_OUTOFMEMORY;
++                break;
++            }
++            objects = tmp;
++        }
++        hr = IWbemClassObject_QueryInterface( obj, &IID_IWbemObjectAccess, (void **)&objects[count] );
++        IWbemClassObject_Release( obj );
++        if (hr != S_OK) break;
++        count++;
++    }
++    IEnumWbemClassObject_Release( iter );
++    if (SUCCEEDED(hr) && !(ids = malloc( max( count, 1 ) * sizeof(*ids) ))) hr = E_OUTOFMEMORY;
++    if (FAILED(hr))
++    {
++        free_objects( objects, NULL, count );
++        return hr;
++    }
++    for (i = 0; i < count; i++) ids[i] = i;
++
++    lock_refresh();
++    old_objects = he->objects;
++    old_ids = he->ids;
++    old_count = he->count;
++    he->objects = objects;
++    he->ids = ids;
++    he->count = count;
++    unlock_refresh();
++    free_objects( old_objects, old_ids, old_count );
++    return S_OK;
++}
++
++/***********************************************************************
++ * WbemRefresher
++ */
++
++struct refresh_item
++{
++    LONG id;
++    struct hiperf_enum *he;         /* one of these */
++    IWbemRefresher *refresher;
++    IWbemClassObject *object;
++    enum wbm_namespace ns;
++    WCHAR *path;                    /* of the object */
++};
++
++struct refresher
++{
++    IWbemRefresher IWbemRefresher_iface;
++    IWbemConfigureRefresher IWbemConfigureRefresher_iface;
++    LONG refs;
++    CRITICAL_SECTION cs;
++    struct refresh_item *items;
++    UINT count;
++    UINT max;
++    LONG last_id;
++};
++
++static inline struct refresher *impl_from_IWbemRefresher( IWbemRefresher *iface )
++{
++    return CONTAINING_RECORD( iface, struct refresher, IWbemRefresher_iface );
++}
++
++static inline struct refresher *impl_from_IWbemConfigureRefresher( IWbemConfigureRefresher *iface )
++{
++    return CONTAINING_RECORD( iface, struct refresher, IWbemConfigureRefresher_iface );
++}
++
++static void free_item( struct refresh_item *item )
++{
++    if (item->he) IWbemHiPerfEnum_Release( &item->he->IWbemHiPerfEnum_iface );
++    if (item->refresher) IWbemRefresher_Release( item->refresher );
++    if (item->object) IWbemClassObject_Release( item->object );
++    free( item->path );
++}
++
++static HRESULT WINAPI refresher_QueryInterface( IWbemRefresher *iface, REFIID riid, void **obj )
++{
++    struct refresher *refresher = impl_from_IWbemRefresher( iface );
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid( riid ), obj );
++
++    if (IsEqualGUID( riid, &IID_IWbemRefresher ) || IsEqualGUID( riid, &IID_IUnknown ))
++        *obj = &refresher->IWbemRefresher_iface;
++    else if (IsEqualGUID( riid, &IID_IWbemConfigureRefresher ))
++        *obj = &refresher->IWbemConfigureRefresher_iface;
++    else
++    {
++        FIXME( "interface %s not implemented\n", debugstr_guid( riid ) );
++        *obj = NULL;
++        return E_NOINTERFACE;
++    }
++    IWbemRefresher_AddRef( iface );
++    return S_OK;
++}
++
++static ULONG WINAPI refresher_AddRef( IWbemRefresher *iface )
++{
++    struct refresher *refresher = impl_from_IWbemRefresher( iface );
++    return InterlockedIncrement( &refresher->refs );
++}
++
++static ULONG WINAPI refresher_Release( IWbemRefresher *iface )
++{
++    struct refresher *refresher = impl_from_IWbemRefresher( iface );
++    LONG refs = InterlockedDecrement( &refresher->refs );
++
++    if (!refs)
++    {
++        while (refresher->count) free_item( &refresher->items[--refresher->count] );
++        free( refresher->items );
++        DeleteCriticalSection( &refresher->cs );
++        free( refresher );
++    }
++    return refs;
++}
++
++static HRESULT WINAPI refresher_Refresh( IWbemRefresher *iface, LONG flags )
++{
++    struct refresher *refresher = impl_from_IWbemRefresher( iface );
++    HRESULT hr, ret = WBEM_S_NO_ERROR;
++    UINT i;
++
++    TRACE( "%p, %#lx\n", iface, flags );
++
++    if (flags & ~WBEM_FLAG_REFRESH_NO_AUTO_RECONNECT) return WBEM_E_INVALID_PARAMETER;
++    if (!TryEnterCriticalSection( &refresher->cs )) return WBEM_E_REFRESHER_BUSY;
++    for (i = 0; i < refresher->count; i++)
++    {
++        struct refresh_item *item = &refresher->items[i];
++
++        if (item->he) hr = refresh_enum( item->he );
++        else if (item->refresher) hr = IWbemRefresher_Refresh( item->refresher, flags );
++        else
++        {
++            IWbemClassObject *obj;
++
++            if ((hr = get_object( item->ns, item->path, &obj )) == S_OK)
++            {
++                lock_refresh();
++                move_class_object( item->object, obj );
++                unlock_refresh();
++                IWbemClassObject_Release( obj );
++            }
++            else if (hr == WBEM_E_NOT_FOUND) hr = S_OK; /* it keeps the last values */
++        }
++        if (FAILED(hr)) ret = hr;
++    }
++    LeaveCriticalSection( &refresher->cs );
++    return ret;
++}
++
++static const IWbemRefresherVtbl refresher_vtbl =
++{
++    refresher_QueryInterface,
++    refresher_AddRef,
++    refresher_Release,
++    refresher_Refresh
++};
++
++static HRESULT WINAPI configure_QueryInterface( IWbemConfigureRefresher *iface, REFIID riid, void **obj )
++{
++    struct refresher *refresher = impl_from_IWbemConfigureRefresher( iface );
++    return IWbemRefresher_QueryInterface( &refresher->IWbemRefresher_iface, riid, obj );
++}
++
++static ULONG WINAPI configure_AddRef( IWbemConfigureRefresher *iface )
++{
++    struct refresher *refresher = impl_from_IWbemConfigureRefresher( iface );
++    return IWbemRefresher_AddRef( &refresher->IWbemRefresher_iface );
++}
++
++static ULONG WINAPI configure_Release( IWbemConfigureRefresher *iface )
++{
++    struct refresher *refresher = impl_from_IWbemConfigureRefresher( iface );
++    return IWbemRefresher_Release( &refresher->IWbemRefresher_iface );
++}
++
++/* takes over what the item has */
++static HRESULT add_item( struct refresher *refresher, struct refresh_item *item, LONG *id )
++{
++    struct refresh_item *tmp;
++    HRESULT hr = E_OUTOFMEMORY;
++
++    EnterCriticalSection( &refresher->cs );
++    if (refresher->count == refresher->max)
++    {
++        UINT max = max( 8, refresher->max * 2 );
++        if (!(tmp = realloc( refresher->items, max * sizeof(*tmp) ))) goto done;
++        refresher->items = tmp;
++        refresher->max = max;
++    }
++    item->id = ++refresher->last_id;
++    refresher->items[refresher->count++] = *item;
++    if (id) *id = item->id;
++    hr = WBEM_S_NO_ERROR;
++
++done:
++    LeaveCriticalSection( &refresher->cs );
++    if (hr != WBEM_S_NO_ERROR) free_item( item );
++    return hr;
++}
++
++static HRESULT add_object( struct refresher *refresher, IWbemServices *services, const WCHAR *path,
++                           IWbemClassObject **ret, LONG *id )
++{
++    struct refresh_item item = { 0 };
++    VARIANT genus;
++    HRESULT hr;
++
++    if (!get_services_namespace( services, &item.ns )) return WBEM_E_INVALID_PARAMETER;
++    if ((hr = get_object( item.ns, path, &item.object )) != S_OK) return hr;
++    if (IWbemClassObject_Get( item.object, L"__GENUS", 0, &genus, NULL, NULL ) == S_OK && V_VT( &genus ) == VT_I4 &&
++        V_I4( &genus ) == WBEM_GENUS_CLASS)
++    {
++        IWbemClassObject_Release( item.object );
++        return WBEM_E_INVALID_OPERATION;
++    }
++    if (!(item.path = wcsdup( path )))
++    {
++        IWbemClassObject_Release( item.object );
++        return E_OUTOFMEMORY;
++    }
++    *ret = item.object;
++    IWbemClassObject_AddRef( *ret );
++    if ((hr = add_item( refresher, &item, id )) != S_OK)
++    {
++        IWbemClassObject_Release( *ret );
++        *ret = NULL;
++    }
++    return hr;
++}
++
++static HRESULT WINAPI configure_AddObjectByPath( IWbemConfigureRefresher *iface, IWbemServices *services,
++                                                 const WCHAR *path, LONG flags, IWbemContext *context,
++                                                 IWbemClassObject **object, LONG *id )
++{
++    TRACE( "%p, %p, %s, %#lx, %p, %p, %p\n", iface, services, debugstr_w(path), flags, context, object, id );
++
++    if (!services || !path || !*path || !object || (flags & ~WBEM_FLAG_USE_AMENDED_QUALIFIERS))
++        return WBEM_E_INVALID_PARAMETER;
++    *object = NULL;
++    return add_object( impl_from_IWbemConfigureRefresher( iface ), services, path, object, id );
++}
++
++static HRESULT WINAPI configure_AddObjectByTemplate( IWbemConfigureRefresher *iface, IWbemServices *services,
++                                                     IWbemClassObject *template, LONG flags, IWbemContext *context,
++                                                     IWbemClassObject **object, LONG *id )
++{
++    VARIANT path;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %p, %#lx, %p, %p, %p\n", iface, services, template, flags, context, object, id );
++
++    if (!services || !template || !object || (flags & ~WBEM_FLAG_USE_AMENDED_QUALIFIERS))
++        return WBEM_E_INVALID_PARAMETER;
++    *object = NULL;
++    if ((hr = IWbemClassObject_Get( template, L"__RELPATH", 0, &path, NULL, NULL )) != S_OK) return hr;
++    if (V_VT( &path ) != VT_BSTR) hr = WBEM_E_INVALID_OBJECT;
++    else hr = add_object( impl_from_IWbemConfigureRefresher( iface ), services, V_BSTR( &path ), object, id );
++    VariantClear( &path );
++    return hr;
++}
++
++static HRESULT WINAPI configure_AddRefresher( IWbemConfigureRefresher *iface, IWbemRefresher *child, LONG flags, LONG *id )
++{
++    struct refresher *refresher = impl_from_IWbemConfigureRefresher( iface );
++    struct refresh_item item = { 0 };
++
++    TRACE( "%p, %p, %#lx, %p\n", iface, child, flags, id );
++
++    if (!child || flags || child == &refresher->IWbemRefresher_iface) return WBEM_E_INVALID_PARAMETER;
++    IWbemRefresher_AddRef( child );
++    item.refresher = child;
++    return add_item( refresher, &item, id );
++}
++
++static HRESULT WINAPI configure_Remove( IWbemConfigureRefresher *iface, LONG id, LONG flags )
++{
++    struct refresher *refresher = impl_from_IWbemConfigureRefresher( iface );
++    struct refresh_item item;
++    UINT i;
++
++    TRACE( "%p, %ld, %#lx\n", iface, id, flags );
++
++    if (flags & ~WBEM_FLAG_REFRESH_NO_AUTO_RECONNECT) return WBEM_E_INVALID_PARAMETER;
++    EnterCriticalSection( &refresher->cs );
++    for (i = 0; i < refresher->count; i++) if (refresher->items[i].id == id) break;
++    if (i == refresher->count)
++    {
++        LeaveCriticalSection( &refresher->cs );
++        return WBEM_S_FALSE;
++    }
++    item = refresher->items[i];
++    refresher->count--;
++    memmove( refresher->items + i, refresher->items + i + 1, (refresher->count - i) * sizeof(item) );
++    LeaveCriticalSection( &refresher->cs );
++    free_item( &item );
++    return WBEM_S_NO_ERROR;
++}
++
++static HRESULT WINAPI configure_AddEnum( IWbemConfigureRefresher *iface, IWbemServices *services, const WCHAR *class,
++                                         LONG flags, IWbemContext *context, IWbemHiPerfEnum **ret, LONG *id )
++{
++    struct refresher *refresher = impl_from_IWbemConfigureRefresher( iface );
++    struct refresh_item item = { 0 };
++    struct table *table;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %s, %#lx, %p, %p, %p\n", iface, services, debugstr_w(class), flags, context, ret, id );
++
++    if (!services || !class || !*class || !ret || (flags & ~WBEM_FLAG_USE_AMENDED_QUALIFIERS))
++        return WBEM_E_INVALID_PARAMETER;
++    *ret = NULL;
++    if (!get_services_namespace( services, &item.ns )) return WBEM_E_INVALID_PARAMETER;
++    if (!(table = create_table( item.ns, class ))) return WBEM_E_INVALID_CLASS;
++    release_table( table );
++    if ((hr = create_hiperf_enum( item.ns, class, &item.he )) != S_OK) return hr;
++    *ret = &item.he->IWbemHiPerfEnum_iface;
++    IWbemHiPerfEnum_AddRef( *ret );
++    if ((hr = add_item( refresher, &item, id )) != S_OK)
++    {
++        IWbemHiPerfEnum_Release( *ret );
++        *ret = NULL;
++    }
++    return hr;
++}
++
++static const IWbemConfigureRefresherVtbl configure_vtbl =
++{
++    configure_QueryInterface,
++    configure_AddRef,
++    configure_Release,
++    configure_AddObjectByPath,
++    configure_AddObjectByTemplate,
++    configure_AddRefresher,
++    configure_Remove,
++    configure_AddEnum
++};
++
++HRESULT WbemRefresher_create( void **obj, REFIID riid )
++{
++    struct refresher *refresher;
++    HRESULT hr;
++
++    if (!(refresher = calloc( 1, sizeof(*refresher) ))) return E_OUTOFMEMORY;
++    refresher->IWbemRefresher_iface.lpVtbl = &refresher_vtbl;
++    refresher->IWbemConfigureRefresher_iface.lpVtbl = &configure_vtbl;
++    refresher->refs = 1;
++    InitializeCriticalSectionEx( &refresher->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    refresher->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": refresher.cs");
++
++    hr = IWbemRefresher_QueryInterface( &refresher->IWbemRefresher_iface, riid, obj );
++    IWbemRefresher_Release( &refresher->IWbemRefresher_iface );
++    return hr;
++}
+diff --git a/dlls/wbemprox/schema.c b/dlls/wbemprox/schema.c
+index d9a9af02..76a43664 100644
+--- a/dlls/wbemprox/schema.c
++++ b/dlls/wbemprox/schema.c
+@@ -1704,7 +1704,7 @@ static int __cdecl compare_class( const void *key, const void *elem )
+ /* Only the classes of ROOT\CIMV2 and a few others are known. System classes are the same in all namespaces. */
+ const struct class_def *get_class_def( enum wbm_namespace ns, const WCHAR *name )
+ {
+-    const struct class_def *classes = cimv2_classes;
++    const struct class_def *classes = cimv2_classes, *def;
+     UINT count = ARRAY_SIZE(cimv2_classes);
+ 
+     if (!name) return NULL;
+@@ -1716,6 +1716,7 @@ const struct class_def *get_class_def( enum wbm_namespace ns, const WCHAR *name
+             count = ARRAY_SIZE(storage_classes);
+         }
+         else if (ns != WBEMPROX_NAMESPACE_CIMV2) return NULL;
++        else if (!wcsnicmp( name, L"Win32_Perf", 10 ) && (def = get_perf_class_def( name ))) return def;
+     }
+     return bsearch( name, classes, count, sizeof(*classes), compare_class );
+ }
+@@ -1946,11 +1947,17 @@ static BOOL is_class_wanted( enum wbm_namespace ns, const WCHAR *name, const WCH
+ }
+ 
+ /* The names of classes, of all or those with a superclass. They stay valid. */
++/* the performance classes are only looked for if they are needed, as that takes some time */
++static BOOL is_perf_superclass( const WCHAR *class )
++{
++    return !wcsnicmp( class, L"Win32_Perf", 10 ) || !wcsicmp( class, L"CIM_StatisticalInformation" );
++}
++
+ HRESULT get_class_names( enum wbm_namespace ns, const WCHAR *superclass, BOOL deep, const WCHAR ***names, UINT *count )
+ {
+     const struct class_def *classes = cimv2_classes;
+     UINT i, max = 0, num_classes = ARRAY_SIZE(cimv2_classes), num_tables;
+-    const WCHAR **tables;
++    const WCHAR **tables, *name;
+ 
+     *names = NULL;
+     *count = 0;
+@@ -1967,6 +1974,12 @@ HRESULT get_class_names( enum wbm_namespace ns, const WCHAR *superclass, BOOL de
+                 !add_name( storage_classes[i].name, names, count, &max )) goto error;
+     }
+ 
++    if (ns == WBEMPROX_NAMESPACE_CIMV2 && (!superclass || is_perf_superclass( superclass )))
++    {
++        for (i = 0; (name = get_perf_class_name( i )); i++)
++            if (is_class_wanted( ns, name, superclass, deep ) && !add_name( name, names, count, &max )) goto error;
++    }
++
+     if (!(tables = get_table_names( ns, &num_tables ))) goto error;
+     for (i = 0; i < num_tables; i++)
+     {
+@@ -1990,10 +2003,21 @@ error:
+ HRESULT get_instance_classes( enum wbm_namespace ns, const WCHAR *class, const WCHAR ***names, UINT *count )
+ {
+     UINT i, j, num_tables, max = 0;
+-    const WCHAR **tables, *super;
++    const WCHAR **tables, *super, *name;
+ 
+     *names = NULL;
+     *count = 0;
++    if (ns == WBEMPROX_NAMESPACE_CIMV2 && is_perf_superclass( class ))
++    {
++        for (i = 0; (name = get_perf_class_name( i )); i++)
++        {
++            if (is_derived_from( ns, name, class ) && !add_name( name, names, count, &max ))
++            {
++                free( *names );
++                return E_OUTOFMEMORY;
++            }
++        }
++    }
+     if (!(tables = get_table_names( ns, &num_tables ))) return E_OUTOFMEMORY;
+     for (i = 0; i < num_tables; i++)
+     {
+diff --git a/dlls/wbemprox/services.c b/dlls/wbemprox/services.c
+index 9faab3cc..7fc98c37 100644
+--- a/dlls/wbemprox/services.c
++++ b/dlls/wbemprox/services.c
+@@ -1535,3 +1535,11 @@ HRESULT WbemContext_create( void **obj, REFIID riid )
+     TRACE("returning iface %p\n", *obj);
+     return S_OK;
+ }
++
++
++BOOL get_services_namespace( IWbemServices *iface, enum wbm_namespace *ns )
++{
++    if (iface->lpVtbl != &wbem_services_vtbl) return FALSE;
++    *ns = impl_from_IWbemServices( iface )->ns;
++    return *ns != WBEMPROX_NAMESPACE_LAST;
++}
+diff --git a/dlls/wbemprox/table.c b/dlls/wbemprox/table.c
+index fbe65f4c..2874e68a 100644
+--- a/dlls/wbemprox/table.c
++++ b/dlls/wbemprox/table.c
+@@ -468,12 +468,24 @@ static struct table *dup_table( enum wbm_namespace ns, const struct table *src )
+ }
+ 
+ /* a class that has no instances here */
++static struct table *create_perf_table( enum wbm_namespace ns, const WCHAR *name )
++{
++    struct table *table;
++
++    if (!(table = alloc_table())) return NULL;
++    table->ns = ns;
++    if (init_perf_table( name, table ) && add_class_columns( ns, table )) return table;
++    free_table( table );
++    return NULL;
++}
++
+ static struct table *create_class_table( enum wbm_namespace ns, const WCHAR *name )
+ {
+     const struct class_def *def;
+     struct table *table;
+ 
+     if (!(def = get_class_def( ns, name ))) return NULL;
++    if (ns == WBEMPROX_NAMESPACE_CIMV2 && get_perf_class_def( name )) return create_perf_table( ns, name );
+     if (!(table = alloc_table())) return NULL;
+     table->ns = ns;
+     table->flags = TABLE_FLAG_CLASS;
+diff --git a/dlls/wbemprox/wbemprox.idl b/dlls/wbemprox/wbemprox.idl
+index 32fee800..f255804a 100644
+--- a/dlls/wbemprox/wbemprox.idl
++++ b/dlls/wbemprox/wbemprox.idl
+@@ -34,6 +34,13 @@ coclass WbemLocator { interface IWbemLocator; }
+ ]
+ coclass WbemContext { interface IWbemContext; }
+ 
++[
++    helpstring("WBEM Refresher"),
++    threading(both),
++    uuid(c71566f2-561e-11d1-ad87-00c04fd8fdff)
++]
++coclass WbemRefresher { interface IWbemRefresher; }
++
+ [
+     helpstring("WBEM Administrative Locator"),
+     threading(both),
+diff --git a/dlls/wbemprox/wbemprox_private.h b/dlls/wbemprox/wbemprox_private.h
+index e8c04920..3a39624a 100644
+--- a/dlls/wbemprox/wbemprox_private.h
++++ b/dlls/wbemprox/wbemprox_private.h
+@@ -267,6 +267,10 @@ void destroy_array( struct array *, CIMTYPE );
+ BOOL is_result_prop( const struct view *, const WCHAR * );
+ HRESULT get_object( enum wbm_namespace, const WCHAR *, IWbemClassObject ** );
+ HRESULT get_object_row( IWbemClassObject *, const struct table **, UINT * );
++BOOL get_services_namespace( IWbemServices *, enum wbm_namespace * );
++void move_class_object( IWbemClassObject *, IWbemClassObject * );
++void lock_refresh( void );
++void unlock_refresh( void );
+ HRESULT put_instance( IWbemClassObject *, LONG );
+ HRESULT delete_instance( IWbemClassObject * );
+ HRESULT exec_event_query( enum wbm_namespace, const WCHAR *, IEnumWbemClassObject ** );
+@@ -327,6 +331,20 @@ HRESULT create_signature( enum wbm_namespace ns, const WCHAR *, const WCHAR *, e
+                           IWbemClassObject ** );
+ HRESULT create_retval( const WCHAR *, const WCHAR *, UINT, IWbemClassObject ** );
+ 
++/* perf.c */
++struct perf_qualifier
++{
++    const WCHAR *name;
++    VARTYPE      type;
++    INT          val;
++    const WCHAR *str;       /* a string if there is one */
++};
++
++const struct class_def *get_perf_class_def( const WCHAR *class );
++const WCHAR *get_perf_class_name( UINT index );
++BOOL get_perf_qualifier( const WCHAR *class, const WCHAR *property, UINT index, struct perf_qualifier *ret );
++BOOL init_perf_table( const WCHAR *class, struct table *table );
++
+ struct disk_partition
+ {
+     DWORD        number;
+@@ -385,6 +403,7 @@ BOOL get_drive_partition( WCHAR letter, DWORD *disk, DWORD *partition );
+ HRESULT WbemLocator_create(LPVOID *, REFIID);
+ HRESULT WbemServices_create(const WCHAR *, IWbemContext *, LPVOID *);
+ HRESULT WbemContext_create(void **, REFIID);
++HRESULT WbemRefresher_create(void **, REFIID);
+ HRESULT create_class_object(enum wbm_namespace ns, const WCHAR *, IEnumWbemClassObject *, UINT,
+                             struct record *, IWbemClassObject **);
+ HRESULT EnumWbemClassObject_create(struct query *, LPVOID *);
+-- 
+2.43.0
+

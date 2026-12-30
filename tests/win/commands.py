@@ -2512,6 +2512,41 @@ def test_cipher(d):
     check(sorted(os.listdir(d)) == ['a.txt', 'b.dat', 'sub'], 'cipher left files: %s' % os.listdir(d))
 
 
+def test_wmiperf(d):
+    script = r"""
+Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+For Each c In Array("PerfOS_Processor", "PerfOS_Memory", "PerfOS_System", "PerfProc_Process", "PerfDisk_LogicalDisk", "PerfOS_PagingFile")
+    WScript.Echo c, wmi.ExecQuery("SELECT * FROM Win32_PerfRawData_" & c).Count > 0, wmi.ExecQuery("SELECT * FROM Win32_PerfFormattedData_" & c).Count > 0
+Next
+For Each p In wmi.ExecQuery("SELECT * FROM Win32_PerfFormattedData_PerfOS_Memory")
+    WScript.Echo p.AvailableBytes > 1000000, p.AvailableMBytes > 0, Abs(p.AvailableBytes / 1048576 - p.AvailableMBytes) < 2
+Next
+Set own = CreateObject("Scripting.Dictionary")
+For Each p In wmi.ExecQuery("SELECT * FROM Win32_PerfFormattedData_PerfProc_Process WHERE IDProcess<>0")
+    own(p.IDProcess) = p.Name
+Next
+For Each p In wmi.ExecQuery("SELECT * FROM Win32_Process WHERE Name='cscript.exe'")
+    WScript.Echo own.Exists(p.ProcessId), own(p.ProcessId)
+Next
+busy = 0
+Set raw = wmi.ExecQuery("SELECT * FROM Win32_PerfRawData_PerfProc_Process WHERE Name='cscript'")
+For Each p In raw: first = CDbl(p.PercentProcessorTime): since = CDbl(p.Timestamp_Sys100NS): Next
+start = Timer
+Do While Timer - start < 1 And Timer >= start: busy = busy + 1: Loop
+For Each p In wmi.ExecQuery("SELECT * FROM Win32_PerfRawData_PerfProc_Process WHERE Name='cscript'")
+    WScript.Echo CDbl(p.PercentProcessorTime) > first, CDbl(p.Timestamp_Sys100NS) - since > 5000000, p.Frequency_Sys100NS
+Next
+"""
+    write(d + '/test.vbs', script.replace('\n', '\r\n'))
+    ret, out = run('cscript', '//nologo', windows(d) + '\\test.vbs')
+    names = ['PerfOS_Processor', 'PerfOS_Memory', 'PerfOS_System', 'PerfProc_Process', 'PerfDisk_LogicalDisk', 'PerfOS_PagingFile']
+    lines = out.split('\n')
+    check(ret == 0 and lines[:6] == [x + ' -1 -1' for x in names], 'the classes are %r' % out)
+    check(lines[6:7] == ['-1 -1 -1'], 'the memory is %r' % lines[6:7])
+    check(lines[7:8] == ['-1 cscript'], 'the program is %r' % lines[7:8])
+    check(lines[8:9] == ['-1 -1 10000000'], 'the processor time is %r' % lines[8:])
+
+
 def test_wevtutil(d):
     guid = '{1c95126e-7eea-49a9-a3fe-a378b03ddb4d}'
     write(d + '/test.man', '''<?xml version="1.0" encoding="UTF-8"?>
@@ -4131,7 +4166,7 @@ def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
                              'tar', 'comp', 'replace', 'compact', 'mountvol', 'cmdkey', 'system', 'sfc', 'query', 'bitsadmin', 'ping', 'nslookup',
-                             'bcdedit', 'wmic', 'wmiscripts', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
+                             'bcdedit', 'wmic', 'wmiscripts', 'wmiperf', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
                              'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet']
