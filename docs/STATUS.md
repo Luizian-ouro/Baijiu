@@ -185,8 +185,8 @@ These don't work:
   file editor of PowerToys 0.87 looks right, with its title bar, dialogs, buttons, icons and menus with their shadows.
   The keyboard and the mouse work.
 * SyncTrayzor 1.1: Wine's Mono fails to read its settings.
-* PowerToys 0.87.1 runs, with its settings, the editor of FancyZones and Color Picker. Text Extractor ends with an error, because the text
-  recognition of Windows isn't there. Find My Mouse and Mouse Highlighter show nothing: they draw with parts of the compositor that are missing.
+* PowerToys 0.87.1 runs, with its settings, the editor of FancyZones and Color Picker. Text Extractor can't read anything, because the text
+  recognition of Windows isn't there; programs hear that it has no languages. Find My Mouse and Mouse Highlighter show nothing: they draw with parts of the compositor that are missing.
   Whether Always On Top and PowerToys Run do what they should hasn't been checked, only that they run.
 
 3D programs, without the module and with the software renderer: SuperTuxKart 1.4 with its Direct3D 9 renderer
