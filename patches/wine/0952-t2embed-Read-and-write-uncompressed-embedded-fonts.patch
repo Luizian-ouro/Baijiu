@@ -1,0 +1,1391 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 08:51:32 +0000
+Subject: [PATCH] t2embed: Read and write uncompressed embedded fonts.
+
+The format is the one that Microsoft submitted to the W3C. Subsets and
+compressed fonts fail with E_API_NOTIMPL and E_ERRORDECOMPRESSINGFONTDATA.
+Also adds TTCharToUnicode and TTEnableEmbeddingForFacename; the validation
+tests return E_API_NOTIMPL, as they do since Windows Vista.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/t2embed/main.c          | 832 +++++++++++++++++++++++++++++++++--
+ dlls/t2embed/t2embed.spec    |  28 +-
+ dlls/t2embed/tests/t2embed.c | 290 ++++++++++++
+ include/t2embapi.h           |  97 +++-
+ 4 files changed, 1203 insertions(+), 44 deletions(-)
+
+diff --git a/dlls/t2embed/main.c b/dlls/t2embed/main.c
+index c4ceec13..36cf562b 100644
+--- a/dlls/t2embed/main.c
++++ b/dlls/t2embed/main.c
+@@ -18,9 +18,12 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "winnls.h"
+ #include "wingdi.h"
+ #include "winreg.h"
+ #include "t2embapi.h"
+@@ -28,18 +31,353 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(t2embed);
+ 
+-LONG WINAPI TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
+-                               ULONG *pulPrivStatus, ULONG ulPrivs,
+-                               ULONG *pulStatus, READEMBEDPROC lpfnReadFromStream,
+-                               LPVOID lpvReadStream, LPWSTR szWinFamilyName,
+-                               LPSTR szMacFamilyName, TTLOADINFO *pTTLoadInfo)
++#define MAKE_TAG(a, b, c, d) ((BYTE)(a) | (BYTE)(b) << 8 | (BYTE)(c) << 16 | (DWORD)(BYTE)(d) << 24)
++
++/* The format is described in "Embedded OpenType (EOT) File Format", a submission by Microsoft to the W3C
++ * (https://www.w3.org/submissions/EOT/). Fonts are written uncompressed, and compressed ones can't be read. */
++
++#include "pshpack1.h"
++struct eot_header
+ {
+-    FIXME("%p, %#lx, %p, %lu, %p, %p, %p, %s, %s, %p stub\n", phFontReference,
+-          ulFlags, pulPrivStatus, ulPrivs, pulStatus, lpfnReadFromStream,
+-          lpvReadStream, debugstr_w(szWinFamilyName), szMacFamilyName,
+-          pTTLoadInfo);
++    UINT32 eot_size;
++    UINT32 font_size;
++    UINT32 version;
++    UINT32 flags;
++    BYTE   panose[10];
++    BYTE   charset;
++    BYTE   italic;
++    UINT32 weight;
++    UINT16 type;
++    UINT16 magic;
++    UINT32 unicode_range[4];
++    UINT32 codepage_range[2];
++    UINT32 checksum_adjustment;
++    UINT32 reserved[4];
++};
+ 
+-    return E_API_NOTIMPL;
++struct sfnt_header
++{
++    BYTE version[4];
++    BYTE count[2];
++    BYTE search[6];
++};
++
++struct sfnt_table
++{
++    BYTE tag[4];
++    BYTE checksum[4];
++    BYTE offset[4];
++    BYTE size[4];
++};
++#include "poppack.h"
++
++#define EOT_MAGIC        0x504c
++#define EOT_XOR_KEY      0x50
++#define MAX_FONT_SIZE    (256 * 1024 * 1024)
++
++enum { EOT_FAMILY, EOT_STYLE, EOT_VERSION, EOT_FULL_NAME, EOT_ROOT, EOT_STRINGS };
++
++struct eot
++{
++    struct eot_header header;
++    WCHAR *strings[EOT_STRINGS];
++    UINT16 sizes[EOT_STRINGS];
++};
++
++struct embedded_font
++{
++    UINT32 magic;
++    HANDLE file;
++    DWORD flags;
++    WCHAR name[LF_FACESIZE];
++    WCHAR path[MAX_PATH];
++};
++
++#define EMBEDDED_FONT_MAGIC 0x54324546
++
++static UINT16 get_be16(const BYTE *ptr)
++{
++    return ptr[0] << 8 | ptr[1];
++}
++
++static UINT32 get_be32(const BYTE *ptr)
++{
++    return (UINT32)get_be16(ptr) << 16 | get_be16(ptr + 2);
++}
++
++static void put_be16(BYTE *ptr, UINT16 value)
++{
++    ptr[0] = value >> 8;
++    ptr[1] = value;
++}
++
++static void put_be32(BYTE *ptr, UINT32 value)
++{
++    put_be16(ptr, value >> 16);
++    put_be16(ptr + 2, value);
++}
++
++static struct sfnt_table *get_table(const BYTE *font, UINT32 size, const char *tag)
++{
++    struct sfnt_table *table = (struct sfnt_table *)(font + sizeof(struct sfnt_header));
++    unsigned int i, count;
++
++    if (size < sizeof(struct sfnt_header)) return NULL;
++    count = get_be16(((struct sfnt_header *)font)->count);
++    if ((size - sizeof(struct sfnt_header)) / sizeof(*table) < count) return NULL;
++    for (i = 0; i < count; ++i, ++table)
++    {
++        if (memcmp(table->tag, tag, 4)) continue;
++        if (get_be32(table->offset) > size || get_be32(table->size) > size - get_be32(table->offset)) return NULL;
++        return table;
++    }
++    return NULL;
++}
++
++static const BYTE *get_table_data(const BYTE *font, UINT32 size, const char *tag, UINT32 min_size, UINT32 *table_size)
++{
++    struct sfnt_table *table = get_table(font, size, tag);
++
++    if (!table || get_be32(table->size) < min_size) return NULL;
++    if (table_size) *table_size = get_be32(table->size);
++    return font + get_be32(table->offset);
++}
++
++static UINT32 get_checksum(const BYTE *data, UINT32 size)
++{
++    UINT32 sum = 0, i;
++
++    for (i = 0; i + 4 <= size; i += 4) sum += get_be32(data + i);
++    for (; i < size; ++i) sum += data[i] << (24 - 8 * (i % 4));
++    return sum;
++}
++
++static void update_font_checksum(BYTE *font, UINT32 size)
++{
++    BYTE *head = (BYTE *)get_table_data(font, size, "head", 54, NULL);
++
++    if (!head) return;
++    memset(head + 8, 0, 4);
++    put_be32(head + 8, 0xb1b0afba - get_checksum(font, size));
++}
++
++/* makes a file for one font of a collection, optionally with another name table */
++static BYTE *copy_font(const BYTE *data, UINT32 size, UINT32 offset, const BYTE *name, UINT32 name_size, UINT32 *ret_size)
++{
++    const struct sfnt_table *table;
++    struct sfnt_table *new_table;
++    unsigned int i, count;
++    UINT32 pos, len, src;
++    const BYTE *ptr;
++    UINT64 total;
++    BYTE *font;
++
++    if (offset > size || size - offset < sizeof(struct sfnt_header)) return NULL;
++    count = get_be16(((const struct sfnt_header *)(data + offset))->count);
++    if ((size - offset - sizeof(struct sfnt_header)) / sizeof(*table) < count) return NULL;
++    table = (const struct sfnt_table *)(data + offset + sizeof(struct sfnt_header));
++
++    total = pos = sizeof(struct sfnt_header) + count * sizeof(*table);
++    for (i = 0; i < count; ++i)
++    {
++        src = get_be32(table[i].offset);
++        len = get_be32(table[i].size);
++        if (src > size || len > size - src) return NULL;
++        if (name && !memcmp(table[i].tag, "name", 4)) len = name_size;
++        total += ((UINT64)len + 3) & ~3;
++    }
++    if (total > MAX_FONT_SIZE || !(font = calloc(1, total))) return NULL;
++
++    memcpy(font, data + offset, pos);
++    new_table = (struct sfnt_table *)(font + sizeof(struct sfnt_header));
++    for (i = 0; i < count; ++i)
++    {
++        ptr = data + get_be32(table[i].offset);
++        len = get_be32(table[i].size);
++        if (name && !memcmp(table[i].tag, "name", 4))
++        {
++            ptr = name;
++            len = name_size;
++        }
++        memcpy(font + pos, ptr, len);
++        put_be32(new_table[i].offset, pos);
++        put_be32(new_table[i].size, len);
++        if (ptr == name) put_be32(new_table[i].checksum, get_checksum(font + pos, len));
++        pos += (len + 3) & ~3;
++    }
++    update_font_checksum(font, total);
++    *ret_size = total;
++    return font;
++}
++
++/* returns a string of the name table in the format of EOT files, preferably the English one */
++static WCHAR *get_font_name(const BYTE *font, UINT32 size, unsigned int id, UINT16 *ret_size)
++{
++    unsigned int i, count, storage, offset, len, best_offset = 0, best_len = 0, best = 0, score;
++    const BYTE *name, *record;
++    UINT32 name_size;
++    WCHAR *ret;
++
++    *ret_size = 0;
++    if (!(name = get_table_data(font, size, "name", 6, &name_size))) return NULL;
++    count = get_be16(name + 2);
++    storage = get_be16(name + 4);
++    if ((name_size - 6) / 12 < count) return NULL;
++
++    for (i = 0, record = name + 6; i < count; ++i, record += 12)
++    {
++        if (get_be16(record) != 3 || get_be16(record + 2) > 1 || get_be16(record + 6) != id) continue;
++        len = get_be16(record + 8);
++        offset = storage + get_be16(record + 10);
++        if (offset > name_size || len > name_size - offset) continue;
++        score = get_be16(record + 4) == 0x409 ? 3 : (get_be16(record + 4) & 0x3ff) == 9 ? 2 : 1;
++        if (score <= best) continue;
++        best = score;
++        best_offset = offset;
++        best_len = len & ~1;
++    }
++    if (!best_len || !(ret = malloc(best_len + sizeof(WCHAR)))) return NULL;
++    for (i = 0; i < best_len / 2; ++i) ret[i] = get_be16(name + best_offset + 2 * i);
++    ret[i] = 0;
++    *ret_size = best_len;
++    return ret;
++}
++
++static ULONG get_privileges(UINT16 type)
++{
++    if (!(type & 0xf)) return EMBED_INSTALLABLE;
++    if (type & LICENSE_EDITABLE) return EMBED_EDITABLE;
++    if (type & LICENSE_PREVIEWPRINT) return EMBED_PREVIEWPRINT;
++    if (type & LICENSE_NOEMBEDDING) return EMBED_NOEMBEDDING;
++    return EMBED_INSTALLABLE;
++}
++
++static void free_eot(struct eot *eot)
++{
++    unsigned int i;
++
++    for (i = 0; i < EOT_STRINGS; ++i) free(eot->strings[i]);
++}
++
++static LONG embed_font(const BYTE *font, UINT32 size, ULONG flags, BYTE charset, ULONG *privileges, ULONG *status,
++        WRITEEMBEDPROC write_proc, void *stream, const TTEMBEDINFO *info)
++{
++    static const BYTE name_ids[] = { 1, 2, 5, 4 };
++    const BYTE *os2, *head;
++    LONG ret = E_NONE;
++    UINT32 i, pos, len;
++    struct eot eot;
++    BYTE *data;
++
++    if (!(head = get_table_data(font, size, "head", 54, NULL))) return E_FONTDATAINVALID;
++    if (!(os2 = get_table_data(font, size, "OS/2", 68, &len))) return E_NOOS2;
++
++    memset(&eot, 0, sizeof(eot));
++    eot.header.type = get_be16(os2 + 8);
++    *privileges = get_privileges(eot.header.type);
++    if (*privileges == EMBED_NOEMBEDDING) return E_FONTNOTEMBEDDABLE;
++
++    for (i = 0; i < ARRAY_SIZE(name_ids); ++i)
++        eot.strings[i] = get_font_name(font, size, name_ids[i], &eot.sizes[i]);
++    if (info && info->pusRootStr && info->usRootStrSize)
++    {
++        eot.sizes[EOT_ROOT] = info->usRootStrSize & ~1;
++        if ((eot.strings[EOT_ROOT] = malloc(eot.sizes[EOT_ROOT])))
++            memcpy(eot.strings[EOT_ROOT], info->pusRootStr, eot.sizes[EOT_ROOT]);
++        else
++            ret = E_NOFREEMEMORY;
++    }
++
++    pos = sizeof(eot.header);
++    for (i = 0; i < EOT_STRINGS; ++i) pos += 4 + eot.sizes[i];
++
++    if (!ret && !(data = malloc(pos + size))) ret = E_NOFREEMEMORY;
++    if (ret)
++    {
++        free_eot(&eot);
++        return ret;
++    }
++
++    eot.header.eot_size = pos + size;
++    eot.header.font_size = size;
++    eot.header.version = 0x00020001;
++    eot.header.flags = flags & (TTEMBED_WEBOBJECT | TTEMBED_XORENCRYPTDATA);
++    memcpy(eot.header.panose, os2 + 32, sizeof(eot.header.panose));
++    eot.header.charset = charset;
++    eot.header.italic = get_be16(os2 + 62) & 1;
++    eot.header.weight = get_be16(os2 + 4);
++    eot.header.magic = EOT_MAGIC;
++    for (i = 0; i < 4; ++i) eot.header.unicode_range[i] = get_be32(os2 + 42 + 4 * i);
++    if (len >= 86)
++        for (i = 0; i < 2; ++i) eot.header.codepage_range[i] = get_be32(os2 + 78 + 4 * i);
++    eot.header.checksum_adjustment = get_be32(head + 8);
++
++    memcpy(data, &eot.header, sizeof(eot.header));
++    pos = sizeof(eot.header);
++    for (i = 0; i < EOT_STRINGS; ++i)
++    {
++        memset(data + pos, 0, 2);
++        memcpy(data + pos + 2, &eot.sizes[i], 2);
++        if (eot.sizes[i]) memcpy(data + pos + 4, eot.strings[i], eot.sizes[i]);
++        pos += 4 + eot.sizes[i];
++    }
++    memcpy(data + pos, font, size);
++    if (flags & TTEMBED_XORENCRYPTDATA)
++        for (i = 0; i < size; ++i) data[pos + i] ^= EOT_XOR_KEY;
++
++    if (write_proc(stream, data, pos + size) != pos + size) ret = E_SAVETOSTREAMFAILED;
++    else if (status) *status = 0;
++
++    free(data);
++    free_eot(&eot);
++    return ret;
++}
++
++static LONG check_embed_params(ULONG flags, ULONG charset, const ULONG *privileges, const ULONG *status,
++        WRITEEMBEDPROC write_proc)
++{
++    if (charset != CHARSET_UNICODE && charset != CHARSET_SYMBOL && charset != CHARSET_GLYPHIDX) return E_CHARSETINVALID;
++    if (!privileges) return E_PRIVSTATUSINVALID;
++    if (!status) return E_STATUSINVALID;
++    if (!write_proc) return E_STREAMINVALID;
++    if (flags & (TTEMBED_SUBSET | TTEMBED_TTCOMPRESSED | TTEMBED_EMBEDEUDC))
++    {
++        FIXME("Subsets, compression and end user defined characters are not supported, flags %#lx.\n", flags);
++        return E_API_NOTIMPL;
++    }
++    return E_NONE;
++}
++
++static LONG embed_font_from_dc(HDC hdc, ULONG flags, ULONG charset, ULONG *privileges, ULONG *status,
++        WRITEEMBEDPROC write_proc, void *stream, const TTEMBEDINFO *info)
++{
++    static const DWORD ttc_tag = MAKE_TAG('t','t','c','f');
++    DWORD size, ttc_size;
++    BYTE *data, *font;
++    UINT32 font_size;
++    LONG ret;
++
++    if (!hdc || GetObjectType(hdc) == 0) return E_HDCINVALID;
++    if ((ret = check_embed_params(flags, charset, privileges, status, write_proc))) return ret;
++
++    if (!(size = GetFontData(hdc, 0, 0, NULL, 0)) || size == GDI_ERROR) return E_NOTATRUETYPEFONT;
++    ttc_size = GetFontData(hdc, ttc_tag, 0, NULL, 0);
++    if (ttc_size == GDI_ERROR || ttc_size < size) ttc_size = 0;
++
++    if (!(data = malloc(max(size, ttc_size)))) return E_NOFREEMEMORY;
++    if (GetFontData(hdc, ttc_size ? ttc_tag : 0, 0, data, max(size, ttc_size)) == GDI_ERROR)
++        ret = E_ERRORACCESSINGFONTDATA;
++    else if (ttc_size)
++    {
++        if ((font = copy_font(data, ttc_size, ttc_size - size, NULL, 0, &font_size)))
++            ret = embed_font(font, font_size, flags, GetTextCharset(hdc), privileges, status, write_proc, stream, info);
++        else
++            ret = E_ERRORACCESSINGFONTDATA;
++        free(font);
++    }
++    else ret = embed_font(data, size, flags, GetTextCharset(hdc), privileges, status, write_proc, stream, info);
++    free(data);
++    return ret;
+ }
+ 
+ LONG WINAPI TTEmbedFont(HDC hDC, ULONG ulFlags, ULONG ulCharSet, ULONG *pulPrivStatus,
+@@ -47,12 +385,442 @@ LONG WINAPI TTEmbedFont(HDC hDC, ULONG ulFlags, ULONG ulCharSet, ULONG *pulPrivS
+                          USHORT *pusCharCodeSet, USHORT usCharCodeCount, USHORT usLanguage,
+                          TTEMBEDINFO *pTTEmbedInfo)
+ {
+-    FIXME("%p, %#lx, %lu, %p, %p, %p, %p, %p, %u, %u, %p stub\n", hDC,
++    TRACE("%p, %#lx, %lu, %p, %p, %p, %p, %p, %u, %u, %p\n", hDC,
++          ulFlags, ulCharSet, pulPrivStatus, pulStatus, lpfnWriteToStream,
++          lpvWriteStream, pusCharCodeSet, usCharCodeCount, usLanguage,
++          pTTEmbedInfo);
++
++    return embed_font_from_dc(hDC, ulFlags, ulCharSet, pulPrivStatus, pulStatus, lpfnWriteToStream, lpvWriteStream, pTTEmbedInfo);
++}
++
++LONG WINAPI TTEmbedFontEx(HDC hDC, ULONG ulFlags, ULONG ulCharSet, ULONG *pulPrivStatus,
++                          ULONG *pulStatus, WRITEEMBEDPROC lpfnWriteToStream, LPVOID lpvWriteStream,
++                          ULONG *pulCharCodeSet, USHORT usCharCodeCount, USHORT usLanguage,
++                          TTEMBEDINFO *pTTEmbedInfo)
++{
++    TRACE("%p, %#lx, %lu, %p, %p, %p, %p, %p, %u, %u, %p\n", hDC,
++          ulFlags, ulCharSet, pulPrivStatus, pulStatus, lpfnWriteToStream,
++          lpvWriteStream, pulCharCodeSet, usCharCodeCount, usLanguage,
++          pTTEmbedInfo);
++
++    return embed_font_from_dc(hDC, ulFlags, ulCharSet, pulPrivStatus, pulStatus, lpfnWriteToStream, lpvWriteStream, pTTEmbedInfo);
++}
++
++LONG WINAPI TTEmbedFontFromFileA(HDC hDC, LPCSTR szFontFileName, USHORT usTTCIndex, ULONG ulFlags, ULONG ulCharSet,
++                                 ULONG *pulPrivStatus, ULONG *pulStatus, WRITEEMBEDPROC lpfnWriteToStream,
++                                 LPVOID lpvWriteStream, USHORT *pusCharCodeSet, USHORT usCharCodeCount,
++                                 USHORT usLanguage, TTEMBEDINFO *pTTEmbedInfo)
++{
++    BYTE *data = NULL, *font = NULL;
++    UINT32 offset = 0, font_size;
++    LARGE_INTEGER size;
++    HANDLE file;
++    DWORD len;
++    LONG ret;
++
++    TRACE("%p, %s, %u, %#lx, %lu, %p, %p, %p, %p, %p, %u, %u, %p\n", hDC, debugstr_a(szFontFileName), usTTCIndex,
+           ulFlags, ulCharSet, pulPrivStatus, pulStatus, lpfnWriteToStream,
+           lpvWriteStream, pusCharCodeSet, usCharCodeCount, usLanguage,
+           pTTEmbedInfo);
+ 
+-    return E_API_NOTIMPL;
++    if (!szFontFileName) return E_FILE_NOT_FOUND;
++    if ((ret = check_embed_params(ulFlags, ulCharSet, pulPrivStatus, pulStatus, lpfnWriteToStream))) return ret;
++
++    file = CreateFileA(szFontFileName, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, 0);
++    if (file == INVALID_HANDLE_VALUE) return E_FILE_NOT_FOUND;
++
++    if (!GetFileSizeEx(file, &size) || size.QuadPart > MAX_FONT_SIZE) ret = E_ERRORREADINGFONTDATA;
++    else if (!(data = malloc(max(size.LowPart, 1)))) ret = E_NOFREEMEMORY;
++    else if (!ReadFile(file, data, size.LowPart, &len, NULL) || len != size.LowPart) ret = E_ERRORREADINGFONTDATA;
++    CloseHandle(file);
++
++    if (!ret && len >= 12 && !memcmp(data, "ttcf", 4))
++    {
++        if (usTTCIndex >= get_be32(data + 8) || (len - 12) / 4 <= usTTCIndex) ret = E_TTC_INDEX_OUT_OF_RANGE;
++        else offset = get_be32(data + 12 + 4 * usTTCIndex);
++    }
++    else if (!ret && usTTCIndex) ret = E_TTC_INDEX_OUT_OF_RANGE;
++
++    if (!ret && !(font = copy_font(data, len, offset, NULL, 0, &font_size))) ret = E_NOTATRUETYPEFONT;
++    if (!ret)
++        ret = embed_font(offset ? font : data, offset ? font_size : len, ulFlags,
++                ulCharSet == CHARSET_SYMBOL ? SYMBOL_CHARSET : DEFAULT_CHARSET, pulPrivStatus, pulStatus,
++                lpfnWriteToStream, lpvWriteStream, pTTEmbedInfo);
++    free(font);
++    free(data);
++    return ret;
++}
++
++static BOOL read_stream(READEMBEDPROC proc, void *stream, void *buffer, UINT32 size)
++{
++    ULONG len;
++
++    while (size)
++    {
++        if (!(len = proc(stream, buffer, size)) || len > size) return FALSE;
++        buffer = (BYTE *)buffer + len;
++        size -= len;
++    }
++    return TRUE;
++}
++
++static BOOL skip_stream(READEMBEDPROC proc, void *stream, UINT32 size)
++{
++    BYTE buffer[1024];
++    UINT32 len;
++
++    for (; size; size -= len)
++    {
++        len = min(size, sizeof(buffer));
++        if (!read_stream(proc, stream, buffer, len)) return FALSE;
++    }
++    return TRUE;
++}
++
++/* the root strings are the beginnings of allowed addresses, each with a null character at the end */
++static BOOL check_root_string(const struct eot *eot, const TTLOADINFO *info)
++{
++    const WCHAR *root = eot->strings[EOT_ROOT], *end = root + eot->sizes[EOT_ROOT] / sizeof(WCHAR);
++    UINT32 len, url_len;
++
++    if (!info || !info->pusRefStr || root == end || !*root) return TRUE;
++    url_len = info->usRefStrSize / sizeof(WCHAR);
++    for (; root < end && *root; root += len + 1)
++    {
++        len = wcsnlen(root, end - root);
++        if (len <= url_len && CompareStringOrdinal(root, len, (const WCHAR *)info->pusRefStr, len, TRUE) == CSTR_EQUAL)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static LONG read_eot(READEMBEDPROC proc, void *stream, ULONG privileges, const TTLOADINFO *info, struct eot *eot,
++        ULONG *priv_status, ULONG *status)
++{
++    static const DWORD supported_versions[] = { 0x00010000, 0x00020001, 0x00020002 };
++    UINT16 lengths[2], type;
++    UINT32 i, value;
++
++    memset(eot, 0, sizeof(*eot));
++    if (!read_stream(proc, stream, &eot->header, sizeof(eot->header))) return E_READFROMSTREAMFAILED;
++    for (i = 0; i < ARRAY_SIZE(supported_versions); ++i)
++        if (eot->header.version == supported_versions[i]) break;
++    if (i == ARRAY_SIZE(supported_versions) || eot->header.magic != EOT_MAGIC || eot->header.font_size > MAX_FONT_SIZE
++            || eot->header.eot_size < eot->header.font_size)
++        return E_FONTDATAINVALID;
++
++    for (i = 0; i < (eot->header.version == 0x00010000 ? EOT_ROOT : EOT_STRINGS); ++i)
++    {
++        if (!read_stream(proc, stream, lengths, sizeof(lengths))) return E_READFROMSTREAMFAILED;
++        if (lengths[1] % sizeof(WCHAR)) return E_FONTDATAINVALID;
++        if (!(eot->strings[i] = calloc(1, lengths[1] + sizeof(WCHAR)))) return E_NOFREEMEMORY;
++        if (!read_stream(proc, stream, eot->strings[i], lengths[1])) return E_READFROMSTREAMFAILED;
++        eot->sizes[i] = lengths[1];
++    }
++    if (eot->header.version == 0x00020002)
++    {
++        /* checksum of the root string, code page, signature, flags and data of end user defined characters */
++        if (!skip_stream(proc, stream, 2 * sizeof(UINT32)) || !read_stream(proc, stream, lengths, sizeof(lengths))
++                || !skip_stream(proc, stream, lengths[1] + sizeof(UINT32)) || !read_stream(proc, stream, &value, sizeof(value))
++                || value > MAX_FONT_SIZE || !skip_stream(proc, stream, value))
++            return E_READFROMSTREAMFAILED;
++    }
++
++    if (!check_root_string(eot, info)) return E_SUBSTRING_TEST_FAIL;
++
++    type = eot->header.type;
++    if (privileges & ~(LICENSE_NOEMBEDDING | LICENSE_PREVIEWPRINT | LICENSE_EDITABLE)) return E_PRIVSINVALID;
++    *priv_status = get_privileges(type);
++    /* the program can only restrict the use further; the order of the numbers is the one of the rights, but for the last */
++    if (privileges && *priv_status != EMBED_NOEMBEDDING)
++    {
++        ULONG restriction = get_privileges(privileges);
++        if (restriction == EMBED_NOEMBEDDING || restriction < *priv_status) *priv_status = restriction;
++    }
++    *status = eot->header.flags & TTEMBED_SUBSET ? TTLOAD_FONT_SUBSETTED : 0;
++    return *priv_status == EMBED_NOEMBEDDING ? E_FONTNOTEMBEDDABLE : E_NONE;
++}
++
++LONG WINAPI TTGetEmbeddedFontInfo(ULONG ulFlags, ULONG *pulPrivStatus, ULONG ulPrivs, ULONG *pulStatus,
++                                  READEMBEDPROC lpfnReadFromStream, LPVOID lpvReadStream, TTLOADINFO *pTTLoadInfo)
++{
++    struct eot eot;
++    LONG ret;
++
++    TRACE("%#lx, %p, %#lx, %p, %p, %p, %p\n", ulFlags, pulPrivStatus, ulPrivs, pulStatus, lpfnReadFromStream,
++          lpvReadStream, pTTLoadInfo);
++
++    if (!pulPrivStatus) return E_PRIVSTATUSINVALID;
++    if (!pulStatus) return E_STATUSINVALID;
++    if (!lpfnReadFromStream) return E_STREAMINVALID;
++
++    ret = read_eot(lpfnReadFromStream, lpvReadStream, ulPrivs, pTTLoadInfo, &eot, pulPrivStatus, pulStatus);
++    free_eot(&eot);
++    return ret;
++}
++
++/* a new name table with the names given by the program */
++static BYTE *create_name_table(const struct eot *eot, const WCHAR *family, const char *mac_family, UINT32 *ret_size)
++{
++    const WCHAR *style = eot->strings[EOT_STYLE] && *eot->strings[EOT_STYLE] ? eot->strings[EOT_STYLE] : L"Regular";
++    static const BYTE ids[] = { 1, 2, 3, 4, 6 };
++    UINT32 i, j, count = 2 * ARRAY_SIZE(ids), pos = 0, len, storage = 6 + 12 * count;
++    WCHAR full[2 * LF_FACESIZE], names[ARRAY_SIZE(ids)][2 * LF_FACESIZE];
++    char mac_names[ARRAY_SIZE(ids)][2 * LF_FACESIZE];
++    BYTE *table, *record;
++
++    wcscpy(full, family);
++    if (wcsicmp(style, L"Regular") && wcslen(style) < LF_FACESIZE)
++    {
++        wcscat(full, L" ");
++        wcscat(full, style);
++    }
++    wcscpy(names[0], family);
++    lstrcpynW(names[1], style, ARRAY_SIZE(names[1]));
++    wcscpy(names[2], full);
++    wcscpy(names[3], full);
++    for (i = j = 0; full[i]; ++i) if (full[i] > ' ' && full[i] < 0x7f && !wcschr(L"[](){}<>/%", full[i])) names[4][j++] = full[i];
++    names[4][j] = 0;
++    for (i = 0; i < ARRAY_SIZE(ids); ++i)
++        WideCharToMultiByte(CP_MACCP, 0, names[i], -1, mac_names[i], sizeof(mac_names[i]), NULL, NULL);
++    lstrcpynA(mac_names[0], mac_family, LF_FACESIZE);
++
++    if (!(table = calloc(1, storage + sizeof(names) + sizeof(mac_names)))) return NULL;
++    put_be16(table + 2, count);
++    put_be16(table + 4, storage);
++    for (i = 0, record = table + 6; i < count; ++i, record += 12)
++    {
++        const unsigned int idx = i % ARRAY_SIZE(ids);
++
++        if (i < ARRAY_SIZE(ids)) /* Macintosh, Roman, English */
++        {
++            put_be16(record, 1);
++            len = strlen(mac_names[idx]);
++            memcpy(table + storage + pos, mac_names[idx], len);
++        }
++        else /* Windows, Unicode or symbols, English */
++        {
++            put_be16(record, 3);
++            put_be16(record + 2, eot->header.charset == SYMBOL_CHARSET ? 0 : 1);
++            put_be16(record + 4, 0x409);
++            len = wcslen(names[idx]) * sizeof(WCHAR);
++            for (j = 0; names[idx][j]; ++j) put_be16(table + storage + pos + 2 * j, names[idx][j]);
++        }
++        put_be16(record + 6, ids[idx]);
++        put_be16(record + 8, len);
++        put_be16(record + 10, pos);
++        pos += len;
++    }
++    *ret_size = storage + pos;
++    return table;
++}
++
++struct find_font_params
++{
++    const struct eot *eot;
++    HDC hdc;
++    LONG result;
++};
++
++static int CALLBACK find_font_proc(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM lparam)
++{
++    struct find_font_params *params = (struct find_font_params *)lparam;
++    HFONT font, old;
++    BYTE value[4];
++
++    if (type != TRUETYPE_FONTTYPE || !tm->tmItalic != !params->eot->header.italic) return 1;
++
++    params->result = E_FONTNAMEALREADYEXISTS;
++    if (!(font = CreateFontIndirectW(lf))) return 1;
++    old = SelectObject(params->hdc, font);
++    if (GetFontData(params->hdc, MAKE_TAG('h','e','a','d'), 8, value, sizeof(value)) == sizeof(value)
++            && get_be32(value) == params->eot->header.checksum_adjustment)
++        params->result = E_FONTALREADYEXISTS;
++    SelectObject(params->hdc, old);
++    DeleteObject(font);
++    return params->result != E_FONTALREADYEXISTS;
++}
++
++static LONG find_installed_font(const struct eot *eot)
++{
++    struct find_font_params params = { .eot = eot, .result = E_NONE };
++    LOGFONTW lf = { .lfCharSet = DEFAULT_CHARSET };
++
++    if (!(params.hdc = CreateCompatibleDC(0))) return E_ERRORGETTINGDC;
++    lstrcpynW(lf.lfFaceName, eot->strings[EOT_FAMILY], LF_FACESIZE);
++    EnumFontFamiliesExW(params.hdc, &lf, find_font_proc, (LPARAM)&params, 0);
++    DeleteDC(params.hdc);
++    return params.result;
++}
++
++/* The file has to exist as long as the font is loaded. It vanishes at the end of the process at the latest. */
++static LONG install_font(struct embedded_font *ref, const BYTE *data, UINT32 size, BOOL private)
++{
++    WCHAR dir[MAX_PATH];
++    DWORD len;
++
++    if (!GetTempPathW(ARRAY_SIZE(dir), dir) || !GetTempFileNameW(dir, L"t2f", 0, ref->path)) return E_COULDNTCREATETEMPFILE;
++    ref->file = CreateFileW(ref->path, GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++            CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, 0);
++    if (ref->file == INVALID_HANDLE_VALUE)
++    {
++        DeleteFileW(ref->path);
++        return E_COULDNTCREATETEMPFILE;
++    }
++    ref->flags = FR_PRIVATE | (private ? FR_NOT_ENUM : 0);
++    if (!WriteFile(ref->file, data, size, &len, NULL) || len != size)
++    {
++        CloseHandle(ref->file);
++        return E_FONTFILECREATEFAILED;
++    }
++    if (!AddFontResourceExW(ref->path, ref->flags, NULL))
++    {
++        CloseHandle(ref->file);
++        return E_FONTINSTALLFAILED;
++    }
++    ref->magic = EMBEDDED_FONT_MAGIC;
++    return E_NONE;
++}
++
++LONG WINAPI TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
++                               ULONG *pulPrivStatus, ULONG ulPrivs,
++                               ULONG *pulStatus, READEMBEDPROC lpfnReadFromStream,
++                               LPVOID lpvReadStream, LPWSTR szWinFamilyName,
++                               LPSTR szMacFamilyName, TTLOADINFO *pTTLoadInfo)
++{
++    BYTE *data = NULL, *name, *font;
++    struct embedded_font *ref = NULL;
++    UINT32 size, i, name_size;
++    struct eot eot;
++    LONG ret;
++
++    TRACE("%p, %#lx, %p, %#lx, %p, %p, %p, %s, %s, %p\n", phFontReference,
++          ulFlags, pulPrivStatus, ulPrivs, pulStatus, lpfnReadFromStream,
++          lpvReadStream, debugstr_w(szWinFamilyName), debugstr_a(szMacFamilyName),
++          pTTLoadInfo);
++
++    if (!phFontReference) return E_FONTREFERENCEINVALID;
++    *phFontReference = NULL;
++    if (!pulPrivStatus) return E_PRIVSTATUSINVALID;
++    if (!pulStatus) return E_STATUSINVALID;
++    if (!lpfnReadFromStream) return E_STREAMINVALID;
++    if (!szWinFamilyName != !szMacFamilyName) return E_NAMECHANGEFAILED;
++    if (szWinFamilyName && (!*szWinFamilyName || wcslen(szWinFamilyName) >= LF_FACESIZE)) return E_FACENAMEINVALID;
++
++    if ((ret = read_eot(lpfnReadFromStream, lpvReadStream, ulPrivs, pTTLoadInfo, &eot, pulPrivStatus, pulStatus))) goto done;
++    if (!szWinFamilyName && (!eot.strings[EOT_FAMILY] || !*eot.strings[EOT_FAMILY]))
++    {
++        ret = E_FONTDATAINVALID;
++        goto done;
++    }
++    if (eot.header.flags & TTEMBED_TTCOMPRESSED)
++    {
++        FIXME("Compressed fonts are not supported.\n");
++        ret = E_ERRORDECOMPRESSINGFONTDATA;
++        goto done;
++    }
++    if (!szWinFamilyName && (ret = find_installed_font(&eot))) goto done;
++
++    size = eot.header.font_size;
++    ret = E_NOFREEMEMORY;
++    if (!(ref = calloc(1, sizeof(*ref))) || !(data = malloc(max(size, 1)))) goto done;
++    ret = E_READFROMSTREAMFAILED;
++    if (!read_stream(lpfnReadFromStream, lpvReadStream, data, size)) goto done;
++    if (eot.header.flags & TTEMBED_XORENCRYPTDATA)
++        for (i = 0; i < size; ++i) data[i] ^= EOT_XOR_KEY;
++
++    ret = E_FONTDATAINVALID;
++    if (!get_table(data, size, "head") || !get_table(data, size, "name")) goto done;
++    if (szWinFamilyName)
++    {
++        ret = E_NAMECHANGEFAILED;
++        if (!(name = create_name_table(&eot, szWinFamilyName, szMacFamilyName, &name_size))) goto done;
++        font = copy_font(data, size, 0, name, name_size, &size);
++        free(name);
++        if (!font) goto done;
++        free(data);
++        data = font;
++    }
++    lstrcpynW(ref->name, szWinFamilyName ? szWinFamilyName : eot.strings[EOT_FAMILY], ARRAY_SIZE(ref->name));
++
++    if ((ret = install_font(ref, data, size, !!(ulFlags & TTLOAD_PRIVATE)))) goto done;
++    *phFontReference = ref;
++    ref = NULL;
++
++done:
++    free(ref);
++    free(data);
++    free_eot(&eot);
++    return ret;
++}
++
++LONG WINAPI TTDeleteEmbeddedFont(HANDLE hFontReference, ULONG flags, ULONG *status)
++{
++    struct embedded_font *font = hFontReference;
++
++    TRACE("%p, %#lx, %p\n", hFontReference, flags, status);
++
++    if (!font || font->magic != EMBEDDED_FONT_MAGIC) return E_FONTREFERENCEINVALID;
++    if (!(flags & TTDELETE_DONTREMOVEFONT))
++    {
++        RemoveFontResourceExW(font->path, font->flags, NULL);
++        CloseHandle(font->file);
++    }
++    font->magic = 0;
++    free(font);
++    if (status) *status = 0;
++    return E_NONE;
++}
++
++LONG WINAPI TTGetNewFontName(HANDLE *phFontReference, LPWSTR wzWinFamilyName, LONG cchMaxWinName,
++                             LPSTR szMacFamilyName, LONG cchMaxMacName)
++{
++    struct embedded_font *font;
++
++    TRACE("%p, %p, %ld, %p, %ld\n", phFontReference, wzWinFamilyName, cchMaxWinName, szMacFamilyName, cchMaxMacName);
++
++    if (!phFontReference || !(font = *phFontReference) || font->magic != EMBEDDED_FONT_MAGIC) return E_FONTREFERENCEINVALID;
++    if (!wzWinFamilyName || cchMaxWinName < LF_FACESIZE) return E_INPUTPARAMINVALID;
++    lstrcpynW(wzWinFamilyName, font->name, cchMaxWinName);
++    return E_NONE;
++}
++
++LONG WINAPI TTCharToUnicode(HDC hDC, UCHAR *pucCharCodes, ULONG ulCharCodeSize, USHORT *pusShortCodes,
++                            ULONG ulShortCodeSize, ULONG ulFlags)
++{
++    CHARSETINFO info;
++    ULONG i;
++    UINT cp;
++
++    TRACE("%p, %p, %lu, %p, %lu, %#lx\n", hDC, pucCharCodes, ulCharCodeSize, pusShortCodes, ulShortCodeSize, ulFlags);
++
++    if (!hDC) return E_HDCINVALID;
++    if (!pucCharCodes || !ulCharCodeSize) return E_CHARCODESETINVALID;
++    if (!pusShortCodes || ulShortCodeSize < ulCharCodeSize) return E_CHARCODECOUNTINVALID;
++
++    if (GetTextCharset(hDC) == SYMBOL_CHARSET)
++    {
++        for (i = 0; i < ulCharCodeSize; ++i) pusShortCodes[i] = 0xf000 + pucCharCodes[i];
++        return E_NONE;
++    }
++
++    cp = TranslateCharsetInfo(ULongToPtr(GetTextCharset(hDC)), &info, TCI_SRCCHARSET) ? info.ciACP : CP_ACP;
++    for (i = 0; i < ulCharCodeSize; ++i)
++        if (!MultiByteToWideChar(cp, 0, (const char *)&pucCharCodes[i], 1, (WCHAR *)&pusShortCodes[i], 1))
++            return E_ERRORUNICODECONVERSION;
++    return E_NONE;
++}
++
++LONG WINAPI TTRunValidationTests(HDC hDC, TTVALIDATIONTESTSPARAMS *pTestParam)
++{
++    TRACE("%p, %p\n", hDC, pTestParam);
++    return E_API_NOTIMPL; /* as in Windows since Vista */
++}
++
++LONG WINAPI TTRunValidationTestsEx(HDC hDC, TTVALIDATIONTESTSPARAMSEX *pTestParam)
++{
++    TRACE("%p, %p\n", hDC, pTestParam);
++    return E_API_NOTIMPL; /* as in Windows since Vista */
+ }
+ 
+ LONG WINAPI TTGetEmbeddingType(HDC hDC, ULONG *status)
+@@ -72,20 +840,8 @@ LONG WINAPI TTGetEmbeddingType(HDC hDC, ULONG *status)
+     if (!status)
+         return E_PERMISSIONSINVALID;
+ 
+-    otm.otmfsType = (fsType = otm.otmfsType) & 0xf;
+-    if (otm.otmfsType == LICENSE_INSTALLABLE)
+-        *status = EMBED_INSTALLABLE;
+-    else if (otm.otmfsType & LICENSE_EDITABLE)
+-        *status = EMBED_EDITABLE;
+-    else if (otm.otmfsType & LICENSE_PREVIEWPRINT)
+-        *status = EMBED_PREVIEWPRINT;
+-    else if (otm.otmfsType & LICENSE_NOEMBEDDING)
+-        *status = EMBED_NOEMBEDDING;
+-    else
+-    {
+-        WARN("unrecognized flags, %#x\n", otm.otmfsType);
+-        *status = EMBED_INSTALLABLE;
+-    }
++    fsType = otm.otmfsType;
++    *status = get_privileges(fsType);
+ 
+     TRACE("fsType 0x%04x, status %lu\n", fsType, *status);
+     return E_NONE;
+@@ -161,8 +917,26 @@ LONG WINAPI TTIsEmbeddingEnabled(HDC hDC, BOOL *enabled)
+     return ret;
+ }
+ 
+-LONG WINAPI TTDeleteEmbeddedFont(HANDLE hFontReference, ULONG flags, ULONG *status)
++LONG WINAPI TTEnableEmbeddingForFacename(LPCSTR facename, BOOL enable)
+ {
+-    FIXME("%p, %#lx, %p stub\n", hFontReference, flags, status);
+-    return E_API_NOTIMPL;
++    DWORD value = 0;
++    HKEY hkey;
++    LONG ret;
++
++    TRACE("(%s %d)\n", debugstr_a(facename), enable);
++
++    if (!facename || !*facename || strlen(facename) >= LF_FACESIZE)
++        return E_FACENAMEINVALID;
++
++    /* the list contains the fonts that must not be embedded */
++    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Shared Tools\\t2embed", 0, NULL, 0,
++            KEY_SET_VALUE, NULL, &hkey, NULL))
++        return E_ERRORACCESSINGEXCLUDELIST;
++
++    if (!enable)
++        ret = RegSetValueExA(hkey, facename, 0, REG_DWORD, (const BYTE *)&value, sizeof(value));
++    else if ((ret = RegDeleteValueA(hkey, facename)) == ERROR_FILE_NOT_FOUND)
++        ret = ERROR_SUCCESS;
++    RegCloseKey(hkey);
++    return ret ? E_ERRORACCESSINGEXCLUDELIST : E_NONE;
+ }
+diff --git a/dlls/t2embed/t2embed.spec b/dlls/t2embed/t2embed.spec
+index 5375feed..6bcbf9d4 100644
+--- a/dlls/t2embed/t2embed.spec
++++ b/dlls/t2embed/t2embed.spec
+@@ -1,25 +1,25 @@
+-@ stub TTCharToUnicode
++@ stdcall TTCharToUnicode(long ptr long ptr long long)
+ @ stdcall TTDeleteEmbeddedFont(long long ptr)
+ @ stdcall TTEmbedFont(long long long ptr ptr ptr ptr ptr long long ptr)
+-@ stub TTEmbedFontFromFileA
+-@ stub TTEnableEmbeddingForFacename
+-@ stub TTGetEmbeddedFontInfo
++@ stdcall TTEmbedFontFromFileA(long str long long long ptr ptr ptr ptr ptr long long ptr)
++@ stdcall TTEnableEmbeddingForFacename(str long)
++@ stdcall TTGetEmbeddedFontInfo(long ptr long ptr ptr ptr ptr)
+ @ stdcall TTGetEmbeddingType(long ptr)
+ @ stdcall TTIsEmbeddingEnabled(long ptr)
+ @ stdcall TTIsEmbeddingEnabledForFacename(str ptr)
+ @ stdcall TTLoadEmbeddedFont(ptr long ptr long ptr ptr ptr wstr str ptr)
+-@ stub TTRunValidationTests
+-@ stub _TTCharToUnicode@24
+-@ stub _TTDeleteEmbeddedFont@12
++@ stdcall TTRunValidationTests(long ptr)
++@ stdcall _TTCharToUnicode@24(long ptr long ptr long long) TTCharToUnicode
++@ stdcall _TTDeleteEmbeddedFont@12(long long ptr) TTDeleteEmbeddedFont
+ @ stdcall _TTEmbedFont@44(long long long ptr ptr ptr ptr ptr long long ptr) TTEmbedFont
+-@ stub _TTEmbedFontFromFileA@52
+-@ stub _TTEnableEmbeddingForFacename@8
+-@ stub _TTGetEmbeddedFontInfo@28
++@ stdcall _TTEmbedFontFromFileA@52(long str long long long ptr ptr ptr ptr ptr long long ptr) TTEmbedFontFromFileA
++@ stdcall _TTEnableEmbeddingForFacename@8(str long) TTEnableEmbeddingForFacename
++@ stdcall _TTGetEmbeddedFontInfo@28(long ptr long ptr ptr ptr ptr) TTGetEmbeddedFontInfo
+ @ stdcall _TTGetEmbeddingType@8(long ptr) TTGetEmbeddingType
+ @ stdcall _TTIsEmbeddingEnabled@8(long ptr) TTIsEmbeddingEnabled
+ @ stdcall _TTIsEmbeddingEnabledForFacename@8(str ptr) TTIsEmbeddingEnabledForFacename
+ @ stdcall _TTLoadEmbeddedFont@40(ptr long ptr long ptr ptr ptr wstr str ptr) TTLoadEmbeddedFont
+-@ stub _TTRunValidationTests@8
+-@ stub TTEmbedFontEx
+-@ stub TTRunValidationTestsEx
+-@ stub TTGetNewFontName
++@ stdcall _TTRunValidationTests@8(long ptr) TTRunValidationTests
++@ stdcall TTEmbedFontEx(long long long ptr ptr ptr ptr ptr long long ptr)
++@ stdcall TTRunValidationTestsEx(long ptr)
++@ stdcall TTGetNewFontName(ptr ptr long ptr long)
+diff --git a/dlls/t2embed/tests/t2embed.c b/dlls/t2embed/tests/t2embed.c
+index aa4e1ca2..9f7f328e 100644
+--- a/dlls/t2embed/tests/t2embed.c
++++ b/dlls/t2embed/tests/t2embed.c
+@@ -17,12 +17,16 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winnls.h"
+ #include "wingdi.h"
+ #include "winuser.h"
++#include "winternl.h"
+ #include "t2embapi.h"
+ #include "wine/test.h"
+ 
+@@ -201,9 +205,295 @@ static void test_TTIsEmbeddingEnabled(void)
+     DeleteDC(hdc);
+ }
+ 
++struct stream
++{
++    BYTE *data;
++    ULONG size, pos;
++};
++
++static ULONG WINAPIV write_proc(void *context, void *data, ULONG size)
++{
++    struct stream *stream = context;
++
++    stream->data = realloc(stream->data, stream->size + size);
++    memcpy(stream->data + stream->size, data, size);
++    stream->size += size;
++    return size;
++}
++
++static ULONG WINAPIV read_proc(void *context, void *data, ULONG size)
++{
++    struct stream *stream = context;
++
++    size = min(size, stream->size - stream->pos);
++    memcpy(data, stream->data + stream->pos, size);
++    stream->pos += size;
++    return size;
++}
++
++static ULONG WINAPIV fail_proc(void *context, void *data, ULONG size)
++{
++    return 0;
++}
++
++static void test_embedding(void)
++{
++    static WCHAR root[] = L"http://www.winehq.org/\0", good_url[] = L"http://www.winehq.org/a/b.html", bad_url[] = L"http://example.org/";
++    static WCHAR new_name[] = L"Wine Embedded Test";
++    static char new_mac_name[] = "Wine Embedded Test";
++    ULONG privileges, status, size, head[14], checksum;
++    struct stream stream = {0};
++    TTEMBEDINFO embed_info;
++    HFONT old_font, hfont;
++    TTLOADINFO load_info;
++    WCHAR name[LF_FACESIZE];
++    LOGFONTW logfont;
++    HANDLE font;
++    USHORT *pos;
++    BYTE *data;
++    LONG ret;
++    HDC hdc;
++
++    hdc = CreateCompatibleDC(0);
++    memset(&logfont, 0, sizeof(logfont));
++    logfont.lfHeight = 12;
++    logfont.lfWeight = FW_NORMAL;
++    wcscpy(logfont.lfFaceName, L"Tahoma");
++    hfont = CreateFontIndirectW(&logfont);
++    old_font = SelectObject(hdc, hfont);
++    size = GetFontData(hdc, 0, 0, NULL, 0);
++    ok(size != GDI_ERROR && size, "GetFontData failed.\n");
++    data = malloc(size);
++    GetFontData(hdc, 0, 0, data, size);
++    GetFontData(hdc, 0x64616568, 0, head, sizeof(head));
++
++    privileges = status = 0xdeadbeef;
++    ret = TTEmbedFont(NULL, TTEMBED_RAW, CHARSET_UNICODE, &privileges, &status, write_proc, &stream, NULL, 0, 0, NULL);
++    ok(ret == E_HDCINVALID, "Unexpected retval %#lx.\n", ret);
++    ret = TTEmbedFont(hdc, TTEMBED_RAW, 17, &privileges, &status, write_proc, &stream, NULL, 0, 0, NULL);
++    ok(ret == E_CHARSETINVALID, "Unexpected retval %#lx.\n", ret);
++    ret = TTEmbedFont(hdc, TTEMBED_RAW, CHARSET_UNICODE, &privileges, &status, fail_proc, &stream, NULL, 0, 0, NULL);
++    ok(ret == E_SAVETOSTREAMFAILED, "Unexpected retval %#lx.\n", ret);
++    ok(!stream.size, "Got %lu.\n", stream.size);
++
++    privileges = status = 0xdeadbeef;
++    ret = TTEmbedFont(hdc, TTEMBED_RAW, CHARSET_UNICODE, &privileges, &status, write_proc, &stream, NULL, 0, 0, NULL);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ok(privileges >= EMBED_PREVIEWPRINT && privileges <= EMBED_INSTALLABLE, "Got %lu.\n", privileges);
++    ok(!status, "Got %#lx.\n", status);
++    ok(stream.size > size, "Got %lu, font %lu.\n", stream.size, size);
++    ok(*(ULONG *)stream.data == stream.size, "Got %lu.\n", *(ULONG *)stream.data);
++    ok(((ULONG *)stream.data)[1] == size, "Got %lu.\n", ((ULONG *)stream.data)[1]);
++    ok(*(USHORT *)(stream.data + 34) == 0x504c, "Got %#x.\n", *(USHORT *)(stream.data + 34));
++    checksum = *(ULONG *)(stream.data + 60);
++    ok(checksum == RtlUlongByteSwap(head[2]), "Got %#lx, %#lx.\n", checksum, head[2]);
++    pos = (USHORT *)(stream.data + 80);
++    ok(pos[0] == 0, "Got %u.\n", pos[0]);
++    ok(pos[1] == wcslen(L"Tahoma") * sizeof(WCHAR), "Got %u.\n", pos[1]);
++    ok(!memcmp(pos + 2, L"Tahoma", pos[1]), "Got %s.\n", debugstr_wn((WCHAR *)(pos + 2), pos[1] / sizeof(WCHAR)));
++    ok(!memcmp(stream.data + stream.size - size, data, size), "The data of the font differs.\n");
++
++    status = 0xdeadbeef;
++    ret = TTGetEmbeddedFontInfo(0, &privileges, LICENSE_DEFAULT, &status, read_proc, &stream, NULL);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ok(!status, "Got %#lx.\n", status);
++    ok(privileges >= EMBED_PREVIEWPRINT && privileges <= EMBED_INSTALLABLE, "Got %lu.\n", privileges);
++    stream.pos = 0;
++    ret = TTGetEmbeddedFontInfo(0, &privileges, LICENSE_PREVIEWPRINT, &status, read_proc, &stream, NULL);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ok(privileges == EMBED_PREVIEWPRINT, "Got %lu.\n", privileges);
++    ret = TTGetEmbeddedFontInfo(0, &privileges, LICENSE_DEFAULT, &status, fail_proc, &stream, NULL);
++    ok(ret == E_READFROMSTREAMFAILED, "Unexpected retval %#lx.\n", ret);
++
++    /* the font is installed already */
++    stream.pos = 0;
++    font = (HANDLE)0xdeadbeef;
++    ret = TTLoadEmbeddedFont(&font, TTLOAD_PRIVATE, &privileges, LICENSE_DEFAULT, &status, read_proc, &stream, NULL, NULL, NULL);
++    ok(ret == E_FONTALREADYEXISTS, "Unexpected retval %#lx.\n", ret);
++    ok(!font, "Got %p.\n", font);
++
++    /* with another name */
++    stream.pos = 0;
++    ret = TTLoadEmbeddedFont(&font, TTLOAD_PRIVATE, &privileges, LICENSE_DEFAULT, &status, read_proc, &stream,
++            new_name, new_mac_name, NULL);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ok(font != NULL, "Got %p.\n", font);
++    ok(stream.pos == stream.size, "Got %lu, size %lu.\n", stream.pos, stream.size);
++    ret = TTGetNewFontName(&font, name, ARRAY_SIZE(name), NULL, 0);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ok(!wcscmp(name, new_name), "Got %s.\n", debugstr_w(name));
++
++    wcscpy(logfont.lfFaceName, new_name);
++    DeleteObject(SelectObject(hdc, CreateFontIndirectW(&logfont)));
++    GetTextFaceW(hdc, ARRAY_SIZE(name), name);
++    ok(!wcscmp(name, new_name), "Got %s.\n", debugstr_w(name));
++    /* a changed font can be embedded as well */
++    free(stream.data);
++    memset(&stream, 0, sizeof(stream));
++    embed_info.usStructSize = sizeof(embed_info);
++    embed_info.usRootStrSize = sizeof(root);
++    embed_info.pusRootStr = root;
++    ret = TTEmbedFontEx(hdc, TTEMBED_XORENCRYPTDATA, CHARSET_UNICODE, &privileges, &status, write_proc, &stream, NULL, 0, 0, &embed_info);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ok(!memcmp(stream.data + 84, new_name, sizeof(new_name) - sizeof(WCHAR)), "Got %s.\n", debugstr_w((WCHAR *)(stream.data + 84)));
++    DeleteObject(SelectObject(hdc, GetStockObject(SYSTEM_FONT)));
++
++    ret = TTDeleteEmbeddedFont(font, 0, &status);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ret = TTDeleteEmbeddedFont(NULL, 0, &status);
++    ok(ret == E_FONTREFERENCEINVALID, "Unexpected retval %#lx.\n", ret);
++    logfont.lfHeight = 23; /* not one that was used before */
++    hfont = CreateFontIndirectW(&logfont);
++    SelectObject(hdc, hfont);
++    GetTextFaceW(hdc, ARRAY_SIZE(name), name);
++    ok(wcscmp(name, new_name), "Got %s.\n", debugstr_w(name));
++    DeleteObject(SelectObject(hdc, GetStockObject(SYSTEM_FONT)));
++
++    /* only for some addresses */
++    load_info.usStructSize = sizeof(load_info);
++    load_info.usRefStrSize = sizeof(bad_url);
++    load_info.pusRefStr = bad_url;
++    ret = TTLoadEmbeddedFont(&font, TTLOAD_PRIVATE, &privileges, LICENSE_DEFAULT, &status, read_proc, &stream, NULL, NULL, &load_info);
++    ok(ret != E_NONE, "Unexpected retval %#lx.\n", ret);
++    stream.pos = 0;
++    load_info.usRefStrSize = sizeof(good_url);
++    load_info.pusRefStr = good_url;
++    ret = TTLoadEmbeddedFont(&font, TTLOAD_PRIVATE, &privileges, LICENSE_DEFAULT, &status, read_proc, &stream, NULL, NULL, &load_info);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    logfont.lfHeight = 24;
++    hfont = CreateFontIndirectW(&logfont);
++    SelectObject(hdc, hfont);
++    GetTextFaceW(hdc, ARRAY_SIZE(name), name);
++    ok(!wcscmp(name, new_name), "Got %s.\n", debugstr_w(name));
++    DeleteObject(SelectObject(hdc, GetStockObject(SYSTEM_FONT)));
++    ret = TTDeleteEmbeddedFont(font, 0, &status);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++
++    /* damaged data */
++    stream.pos = 0;
++    stream.size -= size / 2;
++    ret = TTLoadEmbeddedFont(&font, TTLOAD_PRIVATE, &privileges, LICENSE_DEFAULT, &status, read_proc, &stream, NULL, NULL, NULL);
++    ok(ret == E_READFROMSTREAMFAILED, "Unexpected retval %#lx.\n", ret);
++    stream.pos = 0;
++    *(USHORT *)(stream.data + 34) = 0;
++    ret = TTLoadEmbeddedFont(&font, TTLOAD_PRIVATE, &privileges, LICENSE_DEFAULT, &status, read_proc, &stream, NULL, NULL, NULL);
++    ok(ret != E_NONE, "Unexpected retval %#lx.\n", ret);
++
++    free(stream.data);
++    free(data);
++    SelectObject(hdc, old_font);
++    DeleteDC(hdc);
++}
++
++static void test_TTEmbedFontFromFileA(void)
++{
++    char path[MAX_PATH], temp[MAX_PATH];
++    ULONG privileges, status, size;
++    struct stream stream = {0};
++    HANDLE file;
++    BYTE *data;
++    LONG ret;
++    HDC hdc;
++
++    hdc = CreateCompatibleDC(0);
++    GetTempPathA(ARRAY_SIZE(temp), temp);
++    GetTempFileNameA(temp, "t2e", 0, path);
++    ret = TTEmbedFontFromFileA(hdc, path, 0, TTEMBED_RAW, CHARSET_UNICODE, &privileges, &status, write_proc, &stream, NULL, 0, 0, NULL);
++    ok(ret != E_NONE, "Unexpected retval %#lx.\n", ret);
++
++    SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
++    size = GetFontData(hdc, 0, 0, NULL, 0);
++    if (size != GDI_ERROR && size)
++    {
++        data = malloc(size);
++        GetFontData(hdc, 0, 0, data, size);
++        file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0);
++        WriteFile(file, data, size, &status, NULL);
++        CloseHandle(file);
++
++        ret = TTEmbedFontFromFileA(hdc, path, 0, TTEMBED_RAW, CHARSET_UNICODE, &privileges, &status, write_proc, &stream, NULL, 0, 0, NULL);
++        ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++        ok(stream.size > size, "Got %lu, font %lu.\n", stream.size, size);
++        ok(!memcmp(stream.data + stream.size - size, data, size), "The data of the font differs.\n");
++        ret = TTEmbedFontFromFileA(hdc, path, 1, TTEMBED_RAW, CHARSET_UNICODE, &privileges, &status, write_proc, &stream, NULL, 0, 0, NULL);
++        ok(ret == E_TTC_INDEX_OUT_OF_RANGE, "Unexpected retval %#lx.\n", ret);
++        free(data);
++    }
++    free(stream.data);
++    DeleteFileA(path);
++    ret = TTEmbedFontFromFileA(hdc, path, 0, TTEMBED_RAW, CHARSET_UNICODE, &privileges, &status, write_proc, &stream, NULL, 0, 0, NULL);
++    ok(ret == E_FILE_NOT_FOUND, "Unexpected retval %#lx.\n", ret);
++    DeleteDC(hdc);
++}
++
++static void test_TTCharToUnicode(void)
++{
++    UCHAR chars[] = { 'A', 0xe4, 0x80 };
++    USHORT codes[3];
++    LOGFONTW logfont = { .lfCharSet = ANSI_CHARSET };
++    LONG ret;
++    HDC hdc;
++
++    hdc = CreateCompatibleDC(0);
++    wcscpy(logfont.lfFaceName, L"Tahoma");
++    SelectObject(hdc, CreateFontIndirectW(&logfont));
++    ret = TTCharToUnicode(hdc, chars, 3, codes, 3, 0);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ok(codes[0] == 'A' && codes[1] == 0xe4 && codes[2] == 0x20ac, "Got %#x, %#x, %#x.\n", codes[0], codes[1], codes[2]);
++    wcscpy(logfont.lfFaceName, L"Symbol");
++    logfont.lfCharSet = SYMBOL_CHARSET;
++    DeleteObject(SelectObject(hdc, CreateFontIndirectW(&logfont)));
++    if (GetTextCharset(hdc) == SYMBOL_CHARSET)
++    {
++        ret = TTCharToUnicode(hdc, chars, 3, codes, 3, 0);
++        ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++        ok(codes[0] == 0xf041 && codes[1] == 0xf0e4 && codes[2] == 0xf080, "Got %#x, %#x, %#x.\n", codes[0], codes[1], codes[2]);
++    }
++    DeleteObject(SelectObject(hdc, GetStockObject(SYSTEM_FONT)));
++    ret = TTCharToUnicode(NULL, chars, 3, codes, 3, 0);
++    ok(ret == E_HDCINVALID, "Unexpected retval %#lx.\n", ret);
++    ret = TTCharToUnicode(hdc, NULL, 3, codes, 3, 0);
++    ok(ret != E_NONE, "Unexpected retval %#lx.\n", ret);
++    ret = TTRunValidationTests(hdc, NULL);
++    ok(ret == E_API_NOTIMPL, "Unexpected retval %#lx.\n", ret);
++    ret = TTRunValidationTestsEx(hdc, NULL);
++    ok(ret == E_API_NOTIMPL, "Unexpected retval %#lx.\n", ret);
++    DeleteDC(hdc);
++}
++
++static void test_TTEnableEmbeddingForFacename(void)
++{
++    BOOL enabled;
++    LONG ret;
++
++    ret = TTEnableEmbeddingForFacename(NULL, FALSE);
++    ok(ret == E_FACENAMEINVALID, "Unexpected retval %#lx.\n", ret);
++    ret = TTEnableEmbeddingForFacename("Wine Test Font", FALSE);
++    if (ret == E_ERRORACCESSINGEXCLUDELIST)
++    {
++        skip("Not enough rights to change the list.\n");
++        return;
++    }
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ret = TTIsEmbeddingEnabledForFacename("wine test font", &enabled);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ok(!enabled, "Got %d.\n", enabled);
++    ret = TTEnableEmbeddingForFacename("Wine Test Font", TRUE);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ret = TTIsEmbeddingEnabledForFacename("Wine Test Font", &enabled);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++    ok(enabled, "Got %d.\n", enabled);
++    ret = TTEnableEmbeddingForFacename("Wine Test Font", TRUE);
++    ok(ret == E_NONE, "Unexpected retval %#lx.\n", ret);
++}
++
+ START_TEST(t2embed)
+ {
+     test_TTGetEmbeddingType();
+     test_TTIsEmbeddingEnabledForFacename();
+     test_TTIsEmbeddingEnabled();
++    test_embedding();
++    test_TTEmbedFontFromFileA();
++    test_TTCharToUnicode();
++    test_TTEnableEmbeddingForFacename();
+ }
+diff --git a/include/t2embapi.h b/include/t2embapi.h
+index 38d69007..5787f2f7 100644
+--- a/include/t2embapi.h
++++ b/include/t2embapi.h
+@@ -34,19 +34,82 @@ extern "C" {
+ #define LICENSE_PREVIEWPRINT  0x0004
+ #define LICENSE_EDITABLE      0x0008
+ 
+-#define TTLOAD_PRIVATE  0x0001
++#define TTLOAD_PRIVATE             0x0001
++#define TTLOAD_EUDC_OVERWRITE      0x0002
++#define TTLOAD_EUDC_SET            0x0004
++
++#define TTLOAD_FONT_SUBSETTED      0x0001
++#define TTLOAD_FONT_IN_SYSSTARTUP  0x0002
++
++#define TTDELETE_DONTREMOVEFONT    0x0001
++
++#define TTEMBED_RAW                       0x00000000
++#define TTEMBED_SUBSET                    0x00000001
++#define TTEMBED_TTCOMPRESSED              0x00000004
++#define TTEMBED_FAILIFVARIATIONSIMULATED  0x00000010
++#define TTEMBED_EMBEDEUDC                 0x00000020
++#define TTEMBED_VALIDATIONTESTS           0x00000040
++#define TTEMBED_WEBOBJECT                 0x00000080
++#define TTEMBED_XORENCRYPTDATA            0x10000000
+ 
+ /* Possible return values. */
+ #define E_NONE                              __MSABI_LONG(0x0000)
+ #define E_API_NOTIMPL                       __MSABI_LONG(0x0001)
++#define E_CHARCODECOUNTINVALID              __MSABI_LONG(0x0002)
++#define E_CHARCODESETINVALID                __MSABI_LONG(0x0003)
++#define E_DEVICETRUETYPEFONT                __MSABI_LONG(0x0004)
+ #define E_HDCINVALID                        __MSABI_LONG(0x0006)
+ #define E_NOFREEMEMORY                      __MSABI_LONG(0x0007)
++#define E_FONTREFERENCEINVALID              __MSABI_LONG(0x0008)
+ #define E_NOTATRUETYPEFONT                  __MSABI_LONG(0x000a)
+ #define E_ERRORACCESSINGFONTDATA            __MSABI_LONG(0x000c)
+ #define E_ERRORACCESSINGFACENAME            __MSABI_LONG(0x000d)
++#define E_ERRORUNICODECONVERSION            __MSABI_LONG(0x0011)
++#define E_ERRORCONVERTINGCHARS              __MSABI_LONG(0x0012)
++#define E_EXCEPTION                         __MSABI_LONG(0x0013)
++#define E_RESERVEDPARAMNOTNULL              __MSABI_LONG(0x0014)
++#define E_CHARSETINVALID                    __MSABI_LONG(0x0015)
++#define E_FILE_NOT_FOUND                    __MSABI_LONG(0x0017)
++#define E_TTC_INDEX_OUT_OF_RANGE            __MSABI_LONG(0x0018)
++#define E_INPUTPARAMINVALID                 __MSABI_LONG(0x0019)
++#define E_ERRORCOMPRESSINGFONTDATA          __MSABI_LONG(0x0100)
++#define E_FONTDATAINVALID                   __MSABI_LONG(0x0102)
++#define E_NAMECHANGEFAILED                  __MSABI_LONG(0x0103)
++#define E_FONTNOTEMBEDDABLE                 __MSABI_LONG(0x0104)
++#define E_PRIVSINVALID                      __MSABI_LONG(0x0105)
++#define E_SUBSETTINGFAILED                  __MSABI_LONG(0x0106)
++#define E_READFROMSTREAMFAILED              __MSABI_LONG(0x0107)
++#define E_SAVETOSTREAMFAILED                __MSABI_LONG(0x0108)
++#define E_NOOS2                             __MSABI_LONG(0x0109)
++#define E_T2NOFREEMEMORY                    __MSABI_LONG(0x010a)
++#define E_ERRORREADINGFONTDATA              __MSABI_LONG(0x010b)
++#define E_FLAGSINVALID                      __MSABI_LONG(0x010c)
++#define E_ERRORCREATINGFONTFILE             __MSABI_LONG(0x010d)
++#define E_FONTALREADYEXISTS                 __MSABI_LONG(0x010e)
++#define E_FONTNAMEALREADYEXISTS             __MSABI_LONG(0x010f)
++#define E_FONTINSTALLFAILED                 __MSABI_LONG(0x0110)
++#define E_ERRORDECOMPRESSINGFONTDATA        __MSABI_LONG(0x0111)
++#define E_ERRORACCESSINGEXCLUDELIST         __MSABI_LONG(0x0112)
+ #define E_FACENAMEINVALID                   __MSABI_LONG(0x0113)
++#define E_STREAMINVALID                     __MSABI_LONG(0x0114)
++#define E_STATUSINVALID                     __MSABI_LONG(0x0115)
++#define E_PRIVSTATUSINVALID                 __MSABI_LONG(0x0116)
+ #define E_PERMISSIONSINVALID                __MSABI_LONG(0x0117)
+ #define E_PBENABLEDINVALID                  __MSABI_LONG(0x0118)
++#define E_SUBSETTINGEXCEPTION               __MSABI_LONG(0x0119)
++#define E_SUBSTRING_TEST_FAIL               __MSABI_LONG(0x011a)
++#define E_FONTVARIATIONSIMULATED            __MSABI_LONG(0x011b)
++#define E_FONTFAMILYNAMENOTINFULL           __MSABI_LONG(0x011d)
++#define E_ADDFONTFAILED                     __MSABI_LONG(0x0200)
++#define E_COULDNTCREATETEMPFILE             __MSABI_LONG(0x0201)
++#define E_FONTFILECREATEFAILED              __MSABI_LONG(0x0203)
++#define E_WINDOWSAPI                        __MSABI_LONG(0x0204)
++#define E_FONTFILENOTFOUND                  __MSABI_LONG(0x0205)
++#define E_RESOURCEFILECREATEFAILED          __MSABI_LONG(0x0206)
++#define E_ERROREXPANDINGFONTDATA            __MSABI_LONG(0x0207)
++#define E_ERRORGETTINGDC                    __MSABI_LONG(0x0208)
++#define E_EXCEPTIONINDECOMPRESSION          __MSABI_LONG(0x0209)
++#define E_EXCEPTIONINCOMPRESSION            __MSABI_LONG(0x020a)
+ 
+ typedef ULONG (WINAPIV * READEMBEDPROC)(void*,void*,ULONG);
+ typedef ULONG (WINAPIV * WRITEEMBEDPROC)(void*,void*,ULONG);
+@@ -65,8 +128,40 @@ typedef struct
+     unsigned short *pusRootStr;
+ } TTEMBEDINFO;
+ 
++typedef struct _TTVALIDATIONTESTSPARAMS
++{
++    ULONG   ulStructSize;
++    LONG    lTestFromSize;
++    LONG    lTestToSize;
++    ULONG   ulCharSet;
++    USHORT  usReserved1;
++    USHORT  usCharCodeCount;
++    USHORT *pusCharCodeSet;
++} TTVALIDATIONTESTSPARAMS;
++
++typedef struct _TTVALIDATIONTESTSPARAMSEX
++{
++    ULONG   ulStructSize;
++    LONG    lTestFromSize;
++    LONG    lTestToSize;
++    ULONG   ulCharSet;
++    USHORT  usReserved1;
++    USHORT  usCharCodeCount;
++    ULONG  *pulCharCodeSet;
++} TTVALIDATIONTESTSPARAMSEX;
++
+ LONG WINAPI TTLoadEmbeddedFont(HANDLE*,ULONG,ULONG*,ULONG,ULONG*,READEMBEDPROC,
+                                LPVOID,LPWSTR,LPSTR,TTLOADINFO*);
++LONG WINAPI TTCharToUnicode(HDC,UCHAR*,ULONG,USHORT*,ULONG,ULONG);
++LONG WINAPI TTEmbedFont(HDC,ULONG,ULONG,ULONG*,ULONG*,WRITEEMBEDPROC,LPVOID,USHORT*,USHORT,USHORT,TTEMBEDINFO*);
++LONG WINAPI TTEmbedFontEx(HDC,ULONG,ULONG,ULONG*,ULONG*,WRITEEMBEDPROC,LPVOID,ULONG*,USHORT,USHORT,TTEMBEDINFO*);
++LONG WINAPI TTEmbedFontFromFileA(HDC,LPCSTR,USHORT,ULONG,ULONG,ULONG*,ULONG*,WRITEEMBEDPROC,LPVOID,
++                                 USHORT*,USHORT,USHORT,TTEMBEDINFO*);
++LONG WINAPI TTEnableEmbeddingForFacename(LPCSTR,BOOL);
++LONG WINAPI TTGetEmbeddedFontInfo(ULONG,ULONG*,ULONG,ULONG*,READEMBEDPROC,LPVOID,TTLOADINFO*);
++LONG WINAPI TTGetNewFontName(HANDLE*,LPWSTR,LONG,LPSTR,LONG);
++LONG WINAPI TTRunValidationTests(HDC,TTVALIDATIONTESTSPARAMS*);
++LONG WINAPI TTRunValidationTestsEx(HDC,TTVALIDATIONTESTSPARAMSEX*);
+ LONG WINAPI TTDeleteEmbeddedFont(HANDLE,ULONG,ULONG*);
+ 
+ /* embedding privileges */
+-- 
+2.43.0
+
