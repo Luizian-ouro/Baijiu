@@ -148,7 +148,7 @@ been run on the machine that LSW is developed on:
   Braille characters, so fine graphs are empty boxes.
 * For developers and servers: Bun 1.1 and Deno 2.1 (files, child processes, an HTTP server), uv 0.5, GitHub's `gh` 2.64,
   Hugo 0.140 (builds a site), yt-dlp 2024.12 (without a download), w64devkit 2.0 (compiles C++ with GCC, debugs it with GDB, `make`), Zig 0.13
-  (compiles its own language, and C for 32-bit Windows), nginx 1.27 (with several requests at a time, new settings while it runs), Redis 7.4 (built with MSYS2; also saves in the background, which needs `fork()`),
+  (compiles its own language, and C for 32-bit Windows), nginx 1.27 (with several requests at a time, two worker processes, new settings while it runs), Redis 7.4 (built with MSYS2; also saves in the background, which needs `fork()`),
   MariaDB 11.4 (installed as a service, with several clients, over TCP and a named pipe),
   PostgreSQL 16.6 (makes its cluster, runs from the command line and as a service, `pgbench` and `pg_dump`),
   Python 3.12 with its own setup program (a virtual environment, `pip`, removing it again), Thonny (typing, saving and running a script).
