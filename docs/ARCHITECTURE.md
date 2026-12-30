@@ -553,6 +553,30 @@ of the errors.
 * What a transaction sees comes from a store of old versions in memory. Old values, records and entries of indexes stay until no transaction
   needs them.
 
+### WMI (`wbemprox.dll`, `wbemdisp.dll`, `wmiutils.dll`)
+
+`wbemprox` answers queries in the calling program, there's no service and no provider. `builtin.c` fills tables when a
+query needs them, `schema.c` describes all classes (properties, types, keys, base classes) whether something fills them
+or not, `perf.c` makes the performance classes from the counters of the registry. `wql.y` parses queries.
+
+- Whoever sets `WBEM_FLAG_RETURN_IMMEDIATELY` doesn't wait for a query, so its errors come from the enumerator. Scripts
+  set it by default; that's why a query for an unknown class fails in the line with `For Each`.
+- `wbemdisp` puts the objects for scripts on top. All of them get `IDispatch` from the type library through the macros of
+  `dispatch.h`, tell their class to `TypeName()`, and turn error codes of WMI into exceptions with a source and a text.
+- Asynchronous calls come from other threads. `sink.c` posts them to a hidden window of the thread that made the sink, so
+  a script gets its events while it waits.
+- `wmiutils` parses paths. The key list of a path is a view of it: `path.Keys.Add` changes the path.
+
+### Mail from scripts (`cdosys.dll`)
+
+A message is a tree of parts (`struct part`: headers as they'd be in the message, decoded content or children).
+`mime.c` reads and writes them, `bodypart.c` and `message.c` put the documented interfaces on top and change the
+tree when a program adds bodies, attachments or related parts, `fields.c` is ADO's `Fields` over a table of
+callbacks (header fields, configuration), `html.c` loads what a page refers to, `smtp.c` is the client. Header
+values are cleaned when they are written, so no program can add headers or SMTP commands with a line break in a
+subject or an address. Every interface has its own `IUnknown`: .NET keeps one object for each, and
+`$message.DataSource.OpenObject(…)` in PowerShell would otherwise look for the method in the message.
+
 ### HTTP clients (`winhttp.dll`, `wininet.dll`)
 
 `winhttp.dll` has one pool of connections for all sessions of a process. A connection is only used again if it fits in all of this:

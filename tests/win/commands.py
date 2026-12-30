@@ -7,6 +7,8 @@ usage: commands.py <lsw> [test...]
 LSW_TESTS is the directory with fileop64.exe and fileop32.exe.
 """
 import base64
+import email
+import email.policy
 import faulthandler
 import fcntl
 import fnmatch
@@ -3882,7 +3884,9 @@ class HttpPeer:
                         tunnel = name
                     continue
                 status, extra, text = self.answer(self, number, tunnel or headers.get('host'), line, headers)
-                s.sendall(f'HTTP/1.1 {status}\r\n{extra}Content-Type: text/plain\r\nContent-Length: {len(text)}\r\n\r\n{text}'.encode())
+                if 'Content-Type:' not in extra:
+                    extra += 'Content-Type: text/plain\r\n'
+                s.sendall(f'HTTP/1.1 {status}\r\n{extra}Content-Length: {len(text.encode())}\r\n\r\n{text}'.encode())
         except OSError:
             pass
         finally:
@@ -4171,6 +4175,428 @@ def test_winhttp(d):
         peer.listener.close()
 
 
+class SmtpPeer:
+    """A mail server. It notes every message as a dictionary: the commands, the sender, the recipients, the data."""
+    def __init__(self, context=None, tls=None, auth='LOGIN PLAIN NTLM', refuse=()):
+        self.context, self.tls, self.auth, self.refuse = context, tls, auth, refuse
+        self.log = []
+        self.lock = threading.Lock()
+        self.listener = socket.create_server(('127.0.0.1', 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        while True:
+            try:
+                s, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(s,), daemon=True).start()
+
+    def serve(self, s):
+        mail = {'commands': [], 'user': None, 'secure': False, 'from': None, 'to': [], 'data': None}
+        with self.lock:
+            self.log.append(mail)
+
+        def say(*lines):
+            for i, line in enumerate(lines):
+                s.sendall((line[:3] + ('-' if i < len(lines) - 1 else ' ') + line[4:] + '\r\n').encode())
+
+        def ask(text):
+            say('334 ' + base64.b64encode(text).decode())
+            return base64.b64decode(f.readline())
+
+        try:
+            s.settimeout(60)
+            if self.tls == 'implicit':
+                s = self.context.wrap_socket(s, server_side=True)
+                mail['secure'] = True
+            f = s.makefile('rb')
+            say('220 lsw.test ready')
+            while True:
+                line = f.readline()
+                if not line:
+                    return
+                check(line.endswith(b'\r\n'), 'a command ends with %r' % line)
+                line = line.decode().rstrip()
+                mail['commands'].append(line)
+                verb, _, rest = line.partition(' ')
+                if verb == 'EHLO':
+                    say('250 lsw.test', '250 8BITMIME', '250 DSN', *(['250 STARTTLS'] if self.tls == 'start' and not mail['secure'] else []),
+                        *(['250 AUTH ' + self.auth] if self.auth else []), '250 SIZE')
+                elif verb == 'STARTTLS' and self.tls == 'start':
+                    say('220 go ahead')
+                    s = self.context.wrap_socket(s, server_side=True)
+                    f = s.makefile('rb')
+                    mail['secure'] = True
+                elif verb == 'AUTH':
+                    kind, _, first = rest.partition(' ')
+                    if kind == 'LOGIN':
+                        mail['user'] = (ask(b'Username:').decode(), ask(b'Password:').decode())
+                    elif kind == 'PLAIN':
+                        mail['user'] = tuple(base64.b64decode(first).decode().split('\0')[1:])
+                    elif kind == 'NTLM':
+                        check(base64.b64decode(first)[:12] == b'NTLMSSP\0\1\0\0\0', 'NTLM started with %r' % first)
+                        answer = ask(b'NTLMSSP\0' + struct.pack('<IHHII', 2, 8, 8, 56, 0xe2898205) + b'8bytes!!' + bytes(8) +
+                                     struct.pack('<HHI', 20, 20, 64) + bytes(8) + 'TEST'.encode('utf-16-le') +
+                                     struct.pack('<HH8s', 2, 8, 'TEST'.encode('utf-16-le')) + struct.pack('<HHI', 0, 0, 0))
+                        size, _, pos = struct.unpack_from('<HHI', answer, 28)
+                        user = answer[pos:pos + size].decode('utf-16-le')
+                        size, _, pos = struct.unpack_from('<HHI', answer, 36)
+                        mail['user'] = (user, answer[pos:pos + size].decode('utf-16-le'))
+                    if mail['user'] and mail['user'][0] == 'nobody':
+                        say('535 5.7.8 who is that?')
+                    else:
+                        say('235 welcome')
+                elif verb in ('MAIL', 'RCPT'):
+                    address = re.match(r'(FROM|TO):<([^<>]*)>', rest).group(2)
+                    if address in self.refuse:
+                        say('550 5.1.1 not ' + address)
+                        continue
+                    if verb == 'MAIL':
+                        mail['from'] = address
+                    else:
+                        mail['to'].append(address)
+                    say('250 fine')
+                elif verb == 'DATA':
+                    say('354 go ahead')
+                    data = []
+                    while True:
+                        line = f.readline()
+                        check(line.endswith(b'\r\n') and b'\r' not in line[:-2], 'a line of the message ends with %r' % line[-10:])
+                        check(len(line) <= 1000, 'a line of the message has %d characters' % len(line))
+                        if line == b'.\r\n' or not line:
+                            break
+                        check(not line.startswith(b'.') or line.startswith(b'..'), 'a line of the message is %r' % line)
+                        data.append(line[1:] if line.startswith(b'.') else line)
+                    mail['data'] = b''.join(data)
+                    if b'\nSubject: spam' in mail['data']:
+                        say('554 5.7.1 we do not want this')
+                    else:
+                        say('250 queued')
+                elif verb == 'QUIT':
+                    say('221 bye')
+                    return
+                else:
+                    say('502 what?')
+        except OSError as e:
+            mail['commands'].append(repr(e))
+        finally:
+            s.close()
+
+    def take(self):
+        with self.lock:
+            log, self.log = self.log, []
+        return log
+
+
+def test_mail(d):
+    """Messages that scripts make with CDO"""
+    schemas = 'http://schemas.microsoft.com/cdo/configuration/'
+    start = f'''
+        Function Message(server, port)
+            Dim m, f
+            Set m = CreateObject("CDO.Message")
+            Set f = m.Configuration.Fields
+            f("{schemas}sendusing") = 2
+            f("{schemas}smtpserver") = server
+            f("{schemas}smtpserverport") = port
+            f("{schemas}smtpconnectiontimeout") = 10
+            f.Update
+            m.From = "LSW <lsw@example.com>"
+            m.To = "to@example.com"
+            Set Message = m
+        End Function
+        Sub Configure(m, name, value)
+            m.Configuration.Fields.Item("{schemas}" & name) = value
+            m.Configuration.Fields.Update
+        End Sub
+        Sub Send(m)
+            On Error Resume Next
+            m.Send
+            If Err.Number Then WScript.Echo Hex(Err.Number), Err.Source, Err.Description Else WScript.Echo "sent"
+        End Sub
+        '''
+
+    def script(name, code):
+        # the byte order mark makes it Unicode
+        write(f'{d}/{name}.vbs', (start + code).encode('utf-16'))
+        ret, text = run('cscript', '//nologo', f'{windows(d)}\\{name}.vbs')
+        check(ret == 0, '%s.vbs returned %d and wrote %r' % (name, ret, text))
+        return text.split('\n')[:-1]
+
+    def got(lines, *want):
+        check(lines == list(want), 'the program got %r instead of %r' % (lines, list(want)))
+
+    def same(value, want, what):
+        check(value == want, '%s is %r instead of %r' % (what, value, want))
+
+    def message(mail):
+        m = email.message_from_bytes(mail['data'], policy=email.policy.SMTP)
+        for part in m.walk():
+            check(not part.defects, 'the message has defects: %r' % part.defects)
+        return m
+
+    def form(part):
+        return [part.get_content_type(), *map(form, part.iter_parts())] if part.is_multipart() else part.get_content_type()
+
+    server = SmtpPeer(refuse=('nosender@example.com', 'norcpt@example.com'))
+    # a simple text with everything that needs care
+    text = 'Eins\n.zwei\r\n..\r\n.\r\nFrom vier\r\n' + 'lang ' * 400 + 'x' * 1500 + ' \r\nletzte = Zeile\t\r\n'
+    vbtext = ' & '.join({'\n': 'vbLf', '\r': 'vbCr', '\t': 'vbTab'}.get(x) or '"%s"' % x for x in re.findall('[\r\n\t]|[^\r\n\t]+', text))
+    lines = script('text', f'''
+        Set m = Message("127.0.0.1", {server.port})
+        m.Subject = "Gr\u00fc\u00dfe" & vbCrLf & "Bcc: evil@example.com" & vbCrLf & vbCrLf & "evil"
+        m.To = """M\u00fcller, J\u00f6rg"" <joerg@example.com>; Bob <bob@example.com>, plain@example.com"
+        m.CC = "cc@example.com (Carla \u010capek)"
+        m.BCC = "hidden@example.com"
+        m.ReplyTo = "reply@example.com"
+        m.TextBody = {vbtext}
+        m.Fields("urn:schemas:mailheader:X-Test") = "a" & vbLf & "X-Evil: 1"
+        m.Fields("urn:schemas:httpmail:importance") = 2
+        m.Fields.Update
+        m.DSNOptions = 14
+        Send m
+        WScript.Echo m.Fields("urn:schemas:mailheader:message-id") <> "", Abs(DateDiff("s", m.SentOn, Now)) < 100
+    ''')
+    got(lines, 'sent', '-1 -1')
+    mail, = server.take()
+    m = message(mail)
+    same(mail['from'], 'lsw@example.com', 'the sender')
+    same(mail['to'], ['joerg@example.com', 'bob@example.com', 'plain@example.com', 'cc@example.com', 'hidden@example.com'], 'the list of recipients')
+    check(all(x.endswith(' NOTIFY=SUCCESS,FAILURE,DELAY') for x in mail['commands'] if x.startswith('RCPT')), 'the commands are %r' % mail['commands'])
+    same([(x.display_name, x.addr_spec) for x in m['To'].addresses],
+         [('M\u00fcller, J\u00f6rg', 'joerg@example.com'), ('Bob', 'bob@example.com'), ('', 'plain@example.com')], 'To')
+    same(m['Cc'].addresses[0].display_name, 'Carla \u010capek', 'the name in Cc')
+    same(m['Subject'], 'Gr\u00fc\u00dfe Bcc: evil@example.com evil', 'the subject')
+    same(m['X-Test'], 'a X-Evil: 1', 'X-Test')
+    same(m['Importance'], 'high', 'the importance')
+    same(m['Reply-To'], 'reply@example.com', 'Reply-To')
+    check(b'hidden' not in mail['data'] and m['Bcc'] is None and m['X-Evil'] is None, 'the headers are %r' % m.items())
+    check(m['Message-ID'].endswith('@example.com>') and m['Date'].datetime, 'the headers are %r' % m.items())
+    same(form(m), 'text/plain', 'the form')
+    same(m.get_payload(decode=True).decode(m.get_content_charset()), re.sub('\r?\n', '\r\n', text), 'the text')
+
+    # HTML with pictures and attachments
+    picture, zipped = os.urandom(5000), os.urandom(100000)
+    write(d + '/\u00e4 b.png', picture)
+    write(d + '/x.zip', zipped)
+    write(d + '/note.txt', b'one\ntwo\r\n\xe4')
+    http = HttpPeer(lambda peer, number, host, line, headers: ('200 OK', '', 'from the net') if '/f/n%20m.txt' in line else ('404 No', '', 'no'))
+    lines = script('html', f'''
+        Set m = Message("127.0.0.1", {server.port})
+        m.Subject = "HTML"
+        m.HTMLBody = "<html><body><p>H\u00e4llo &amp; <b>W\u20aclt</b><br><img src=""cid:pic""></p></body></html>"
+        Set p = m.AddRelatedBodyPart("{windows(d)}\\\u00e4 b.png", "pic", 0)
+        WScript.Echo p.ContentMediaType, p.Fields("urn:schemas:mailheader:content-id")
+        Set p = m.AddAttachment("{windows(d)}\\x.zip")
+        WScript.Echo p.FileName, p.ContentTransferEncoding
+        m.AddAttachment "file:///Z:{d}/note.txt"
+        m.AddAttachment "http://127.0.0.1:{http.port}/f/n%20m.txt?x"
+        WScript.Echo m.Attachments.Count, m.BodyPart.BodyParts.Count, m.TextBody
+        For Each p In m.Attachments
+            WScript.Echo p.FileName
+        Next
+        On Error Resume Next
+        m.AddAttachment "{windows(d)}\\missing"
+        WScript.Echo Hex(Err.Number)
+        Err.Clear
+        m.AddAttachment "note.txt"
+        WScript.Echo Hex(Err.Number)
+        Err.Clear
+        m.AddAttachment "http://127.0.0.1:{http.port}/missing"
+        WScript.Echo Hex(Err.Number)
+        Send m
+    ''')
+    got(lines, 'image/png <pic>', 'x.zip base64', '3 4 H\u00e4llo & W?lt', 'x.zip', 'note.txt', 'n m.txt', '80070002', '800C000D', '80040218', 'sent')
+    mail, = server.take()
+    m = message(mail)
+    same(form(m), ['multipart/mixed', ['multipart/related', ['multipart/alternative', 'text/plain', 'text/html'], 'image/png'],
+                   m.get_payload(1).get_content_type(), 'text/plain', 'text/plain'], 'the form')
+    same(m.get_body(('plain',)).get_content(), 'H\u00e4llo & W\u20aclt', 'the text')
+    same(m.get_body(('html',)).get_content(), '<html><body><p>H\u00e4llo &amp; <b>W\u20aclt</b><br><img src="cid:pic"></p></body></html>', 'the HTML text')
+    part = m.get_payload(0).get_payload(1)
+    same((part['Content-ID'], part.get_content_disposition(), part.get_payload(decode=True) == picture), ('<pic>', 'inline', True), 'the picture')
+    parts = m.get_payload()[1:]
+    same([x.get_filename() for x in parts], ['x.zip', 'note.txt', 'n m.txt'], 'the list of files')
+    check([x.get_payload(decode=True) for x in parts] == [zipped, b'one\ntwo\r\n\xe4', b'from the net'], 'the files are different')
+
+    # names that aren't ASCII, embedded messages, other character sets, saving and loading
+    lines = script('more', f'''
+        Set m = Message("127.0.0.1", {server.port})
+        m.Subject = "\u041f\u0440\u0438\u0432\u0435\u0442"
+        m.BodyPart.Charset = "koi8-r"
+        m.TextBody = "\u041f\u0440\u0438\u0432\u0435\u0442"
+        m.AddAttachment "{windows(d)}\\\u00e4 b.png"
+        Set s = m.GetStream
+        s.SaveToFile "{windows(d)}\\out.eml", 2
+        Set o = Message("127.0.0.1", {server.port})
+        o.DataSource.OpenObject s, "_Stream"
+        WScript.Echo o.Subject = m.Subject, o.TextBody = m.TextBody, o.Attachments.Count, AscW(o.Attachments(1).FileName), o.AutoGenerateTextBody
+        o.Attachments(1).SaveToFile "{windows(d)}\\copy.png"
+        Set e = Message("127.0.0.1", {server.port})
+        e.TextBody = "outside"
+        Set p = e.BodyPart.AddBodyPart
+        p.DataSource.OpenObject m, "IMessage"
+        WScript.Echo p.ContentMediaType
+        Set o = CreateObject("CDO.Message")
+        o.DataSource.OpenObject p, "IBodyPart"
+        WScript.Echo o.Subject = m.Subject, o.Attachments.Count
+        Send m
+        Send e
+        Set r = m.Reply
+        WScript.Echo r.To, r.Subject = "RE: " & m.Subject, InStr(r.TextBody, "-----Original Message-----") > 0, InStr(r.TextBody, m.TextBody) > 0
+    ''')
+    got(lines, '-1 -1 1 228 0', 'message/rfc822', '-1 1', 'sent', 'sent', '"LSW" <lsw@example.com> -1 -1 -1')
+    mails = server.take()
+    m = message(mails[0])
+    same((m['Subject'], m.get_payload(0).get_content_charset(), m.get_body(('plain',)).get_content()),
+         ('\u041f\u0440\u0438\u0432\u0435\u0442', 'koi8-r', '\u041f\u0440\u0438\u0432\u0435\u0442'), 'the Russian message')
+    same(m.get_payload(1).get_filename(), '\u00e4 b.png', 'the file name')
+    with open(d + '/out.eml', 'rb') as f:
+        same(email.message_from_binary_file(f, policy=email.policy.SMTP)['Subject'], m['Subject'], 'the subject in the file')
+    with open(d + '/copy.png', 'rb') as f:
+        check(f.read() == picture, 'the saved attachment is different')
+    m = message(mails[1])
+    same(form(m)[:2] + [m.get_payload(1).get_content_type()], ['multipart/mixed', 'text/plain', 'message/rfc822'], 'the form')
+    same(m.get_payload(1).get_content()['Subject'], '\u041f\u0440\u0438\u0432\u0435\u0442', 'the subject of the message inside')
+
+    # what goes wrong
+    lines = script('errors', f'''
+        Set m = CreateObject("CDO.Message")
+        Send m
+        Configure m, "sendusing", 2
+        Send m
+        m.To = "a@example.com"
+        Send m
+        m.From = "nosender@example.com"
+        Send m
+        Configure m, "smtpserver", "127.0.0.1"
+        Configure m, "smtpserverport", 1
+        Send m
+        Configure m, "smtpserverport", {server.port}
+        Send m
+        m.From = "x@example.com"
+        m.To = "a@example.com, norcpt@example.com"
+        Send m
+        m.To = "a@example.com"
+        m.Subject = "spam"
+        Send m
+        Configure m, "sendusing", 1
+        Send m
+    ''')
+    got(lines, '80040220 CDO.Message.1 The "SendUsing" configuration value is invalid.',
+        '8004020C CDO.Message.1 At least one recipient is required, but none were found.',
+        '8004020D CDO.Message.1 At least one of the From or Sender fields is required, and neither was found.',
+        '8004020A CDO.Message.1 The SMTP server name is required, and was not found in the configuration source.',
+        '80040213 CDO.Message.1 The transport failed to connect to the server.',
+        '8004020E CDO.Message.1 The server rejected the sender address. The server response was: 550 5.1.1 not nosender@example.com',
+        '8004020F CDO.Message.1 The server rejected one or more recipient addresses. The server response was: 550 5.1.1 not norcpt@example.com',
+        '80040211 CDO.Message.1 The message could not be sent to the SMTP server. The transport error code was 0x800ccc6f. The server response was 554 5.7.1 we do not want this',
+        '80040222 CDO.Message.1 The pickup directory path is required and was not specified.')
+    server.take()
+
+    # a directory for the mail service
+    os.mkdir(d + '/pickup')
+    lines = script('pickup', f'''
+        Set m = Message("", 0)
+        Configure m, "sendusing", 1
+        Configure m, "smtpserverpickupdirectory", "{windows(d)}\\pickup"
+        m.BCC = "hidden@example.com"
+        m.Subject = "pickup"
+        m.TextBody = "text"
+        Send m
+        Set l = CreateObject("CDO.DropDirectory").GetMessages("{windows(d)}\\pickup")
+        WScript.Echo l.Count, l(1).Subject, l(1).TextBody
+    ''')
+    got(lines, 'sent', '1 pickup text', '')
+    names = os.listdir(d + '/pickup')
+    check(len(names) == 1 and names[0].endswith('.eml'), 'the directory has %r' % names)
+    with open(d + '/pickup/' + names[0], 'rb') as f:
+        data = f.read()
+    check(data.startswith(b'x-sender: lsw@example.com\r\nx-receiver: to@example.com\r\nx-receiver: hidden@example.com\r\n') and data.count(b'hidden') == 1,
+          'the file is %r' % data)
+
+    # names and passwords
+    lines = script('login', f'''
+        Set m = Message("127.0.0.1", {server.port})
+        m.TextBody = "text"
+        Configure m, "smtpauthenticate", 1
+        Configure m, "sendusername", "j\u00f6rg"
+        Configure m, "sendpassword", "geh\u20acim"
+        Send m
+        Configure m, "smtpauthenticate", 2
+        Configure m, "sendusername", "DOMAIN\\j\u00f6rg"
+        Send m
+        Configure m, "smtpauthenticate", 1
+        Configure m, "sendusername", "nobody"
+        Send m
+    ''')
+    got(lines, 'sent', 'sent', '80040217 CDO.Message.1 The message could not be sent to the SMTP server. The transport error code was 0x80040217. '
+        'The server response was 535 5.7.8 who is that?')
+    same([x['user'] for x in server.take()], [('j\u00f6rg', 'geh\u20acim'), ('DOMAIN', 'j\u00f6rg'), ('nobody', 'geh\u20acim')], 'the list of users')
+
+    # with TLS; without a certificate that is known, or when the server doesn't have it, nothing gets sent
+    if not shutil.which('openssl'):
+        print('mail: openssl is missing')
+        return
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=lsw mail test',
+                    '-addext', 'subjectAltName=DNS:localhost', '-keyout', d + '/key', '-out', d + '/crt'], check=True, stderr=subprocess.DEVNULL)
+    digest = subprocess.run(['openssl', 'x509', '-in', d + '/crt', '-noout', '-fingerprint', '-sha1'], check=True, stdout=subprocess.PIPE).stdout
+    digest = digest.decode().strip().split('=')[1].replace(':', '').lower()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(d + '/crt', d + '/key')
+    implicit, starttls = SmtpPeer(context, 'implicit'), SmtpPeer(context, 'start')
+    code = f'''
+        For Each server In Array("localhost", "127.0.0.1")
+            For Each port In Array({implicit.port}, {starttls.port}, {server.port})
+                Set m = Message(server, port)
+                m.TextBody = String(100000, "t")
+                Configure m, "smtpusessl", True
+                Configure m, "smtpauthenticate", 1
+                Configure m, "sendusername", "user"
+                Configure m, "sendpassword", "secret"
+                Send m
+            Next
+        Next
+    '''
+    failed = '80040213 CDO.Message.1 The transport failed to connect to the server.'
+    got(script('tls', code), *[failed] * 6)
+    check(all(x['data'] is None and x['user'] is None for x in implicit.take() + starttls.take() + server.take()), 'something was sent')
+    expect(0, None, 'certutil', '-addstore', 'Root', windows(d) + '\\crt')
+    got(script('tls', code), 'sent', 'sent', *[failed] * 4)
+    expect(0, None, 'certutil', '-delstore', 'Root', digest)
+    for peer in implicit, starttls:
+        mails = [x for x in peer.take() if x['data']]
+        check(len(mails) == 1 and mails[0]['secure'] and mails[0]['user'] == ('user', 'secret'), 'the server got %r' % [x['commands'] for x in mails])
+        if mails:
+            check(message(mails[0]).get_content().rstrip() == 't' * 100000, 'the text is different')
+    check(all(x['data'] is None and x['user'] is None for x in server.take()), 'something was sent')
+
+    # a page with what belongs to it
+    page = '<html><head><meta charset="utf-8"><link rel="stylesheet" href="s.css"></head><body background="/b.png"><img src=p/a.gif>\u20ac' \
+           '<img src="p/a.gif"><img src="file:///etc/passwd"><iframe src="f.html"></iframe><img src="data:x"></body></html>'
+    files = {'/d/page.html': page, '/d/s.css': 'b {}', '/b.png': 'back', '/d/p/a.gif': 'gif', '/d/f.html': '<img src=g.png>', '/d/g.png': 'inner'}
+    http.answer = lambda peer, number, host, line, headers: \
+        ('200 OK', 'Content-Type: text/html\r\n' if '.html' in line else '', files.get(line.split()[1], 'none'))
+    http.take()
+    for name, data in files.items():
+        write(d + '/site' + name, data)
+    code = f'''
+        Set m = CreateObject("CDO.Message")
+        m.CreateMHTMLBody "%s", %d
+        m.GetStream.SaveToFile "{windows(d)}\\page.mht", 2
+    '''
+    web = f'http://127.0.0.1:{http.port}'
+    for name, base, flags, want in (('web', web, 0, ['/d/s.css', '/b.png', '/d/p/a.gif', '/d/f.html', '/d/g.png']), ('some', web, 1 | 4, ['/d/s.css']),
+                                    ('file', 'file:///Z:' + d + '/site', 31, [])):
+        script(name, code % (base + '/d/page.html', flags))
+        with open(d + '/page.mht', 'rb') as f:
+            m = email.message_from_binary_file(f, policy=email.policy.SMTP)
+        same(m.get_body(('html',)).get_content(), page, 'the page')
+        same([(x['Content-Location']) for x in m.walk() if x['Content-Location']], [base + x for x in ['/d/page.html'] + want], 'the list of parts')
+
+
 def test_wininet(d):
     """What a proxy gets to know from WinINet when it opens a tunnel, and what it can do with it"""
     if not shutil.which('openssl'):
@@ -4256,7 +4682,7 @@ def main():
                              'bcdedit', 'wmic', 'wmiscripts', 'wmiobjects', 'wmiperf', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet']
+                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail']
     for name in names:
         test = globals()['test_' + name]
         before = failures
