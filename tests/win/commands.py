@@ -1767,6 +1767,93 @@ wscript.echo CreateObject("Scripting.FileSystemObject").FileExists("file.txt")
         check(f.read().strip() == 'some value', 'environment of the process')
 
 
+def test_wmiobjects(d):
+    script = r'''
+on error resume next
+sub check(name)
+  if err.number <> 0 then wscript.echo name & ": " & hex(err.number) & " " & err.source: err.clear
+end sub
+set wmi = GetObject("winmgmts:{impersonationLevel=impersonate,(Debug, !Shutdown)}!\\.\root\cimv2")
+wscript.echo typename(wmi), wmi.Security_.ImpersonationLevel, wmi.Security_.Privileges.Count
+for each p in wmi.Security_.Privileges: wscript.echo p.Name, p.IsEnabled: next
+set disk = wmi.Get("Win32_LogicalDisk='C:'")
+wscript.echo typename(disk), disk.Path_.RelPath, disk.Path_.Class, disk.Path_.IsClass, disk.Path_.Keys("DeviceID").Value
+wscript.echo disk.Path_.DisplayName = "WINMGMTS:{authenticationLevel=pktPrivacy,impersonationLevel=impersonate," _
+    & "(Debug,!Shutdown)}!" & disk.Path_.Path
+wscript.echo join(disk.Derivation_, " ")
+wscript.echo disk.Properties_("DeviceID").Qualifiers_("key").Value, disk.Properties_("DeviceID").Origin, _
+    disk.SystemProperties_("__RELPATH").Value & "."
+for each m in wmi.Get("Win32_Process").Methods_
+  line = line & m.Name & "("
+  if not m.InParameters is nothing then for each p in m.InParameters.Properties_: line = line & p.Name & " ": next
+  line = line & ") "
+next
+wscript.echo line
+wscript.echo disk.CompareTo_(disk.Clone_), disk.CompareTo_(wmi.Get("Win32_LogicalDisk"))
+check "ready"
+
+wmi.Get "Win32_Nothing": check "Get"
+set last = CreateObject("WbemScripting.SWbemLastError")
+wscript.echo last.Operation, last.ParameterInfo
+set items = wmi.ExecQuery("select * from Win32_Nothing"): check "ExecQuery"
+wscript.echo items.Count: check "Count"
+for each x in items: next: check "for each"
+wscript.echo wmi.InstancesOf("Win32_LogicalDisk")("Win32_LogicalDisk='C:'").DeviceID
+GetObject "winmgmts:root\nothing": check "GetObject"
+GetObject "winmgmts:{impersonationLevel=nothing}": check "GetObject"
+
+set path = CreateObject("WbemScripting.SWbemObjectPath")
+path.Server = "dingle": path.Namespace = "root/default": path.Class = "ho"
+path.Keys.Add "one", 10: path.Keys.Add "two", "a""b"
+wscript.echo path.Path, path.Keys.Count, path.ParentNamespace
+
+set context = CreateObject("WbemScripting.SWbemNamedValueSet")
+context.Add "IncludeQualifiers", true: context.Add "PathLevel", 3
+set xml = CreateObject("Microsoft.XMLDOM"): xml.async = false
+wscript.echo xml.loadXML(disk.GetText_(2, , context)), xml.documentElement.nodeName, _
+    xml.selectSingleNode("//PROPERTY[@NAME='DeviceID']/VALUE").text
+wscript.echo xml.loadXML(wmi.Get("Win32_Process").GetText_(1, , context)), xml.selectNodes("//METHOD").length > 3
+
+dim calls, done
+set sink = wscript.CreateObject("WbemScripting.SWbemSink", "sink_")
+sub sink_OnObjectReady(obj, ctx): wscript.echo "ready", obj.Path_.RelPath: end sub
+sub sink_OnObjectPut(path, ctx): wscript.echo "put", path.RelPath: end sub
+sub sink_OnCompleted(result, obj, ctx): wscript.echo "completed", hex(result): done = done + 1: end sub
+sub wait(name)
+  check name
+  calls = calls + 1
+  do while done < calls: wscript.sleep 20: loop
+end sub
+wmi.GetAsync sink, "Win32_LogicalDisk='C:'": wait "GetAsync"
+wmi.ExecQueryAsync sink, "select * from Win32_Nothing": wait "ExecQueryAsync"
+wmi.SubclassesOfAsync sink, "CIM_OperatingSystem": wait "SubclassesOfAsync"
+set var = wmi.Get("Win32_Environment").SpawnInstance_
+var.Name = "LSWTEST": var.UserName = "<SYSTEM>": var.VariableValue = "1"
+var.PutAsync_ sink: wait "PutAsync_"
+for each x in wmi.ExecQuery("select * from Win32_Environment where Name='LSWTEST'"): x.DeleteAsync_ sink: wait "DeleteAsync_": next
+wscript.echo wmi.ExecQuery("select * from Win32_Environment where Name='LSWTEST'").Count
+
+set refresher = CreateObject("WbemScripting.SWbemRefresher")
+set cpus = refresher.AddEnum(wmi, "Win32_PerfFormattedData_PerfOS_Processor").ObjectSet
+set system = refresher.Add(wmi, "Win32_PerfFormattedData_PerfOS_System=@").Object
+refresher.Refresh
+wscript.echo cpus.Count > 1, system.Processes > 0, refresher.Count
+check "end"
+'''
+    write(d + '/test.vbs', script.replace('\n', '\r\n'))
+    expect(0, 'SWbemServicesEx 3 2\nSeDebugPrivilege -1\nSeShutdownPrivilege 0\n'
+              'SWbemObjectEx Win32_LogicalDisk.DeviceID="C:" Win32_LogicalDisk 0 C:\n-1\n'
+              'CIM_LogicalDisk CIM_StorageExtent CIM_LogicalDevice CIM_LogicalElement CIM_ManagedSystemElement\n'
+              '-1 CIM_LogicalDevice Win32_LogicalDisk.DeviceID="C:".\n'
+              'Create(CommandLine CurrentDirectory ProcessStartupInformation ) GetOwner() GetOwnerSid() SetPriority(Priority ) Terminate(Reason ) \n'
+              '-1 0\nGet: 80041002 SWbemServicesEx\nGetObject Win32_Nothing\nCount: 80041010 SWbemObjectSet\nfor each: 80041010 \nC:\n'
+              'GetObject: 8004100E \nGetObject: 800401E4 \n'
+              '\\\\dingle\\root\\default:ho.one=10,two="a\\"b" 2 root\n-1 VALUE.OBJECTWITHPATH C:\n-1 -1\n'
+              'ready Win32_LogicalDisk.DeviceID="C:"\ncompleted 0\ncompleted 80041010\nready Win32_OperatingSystem\ncompleted 0\n'
+              'put Win32_Environment.Name="LSWTEST",UserName="<SYSTEM>"\ncompleted 0\ncompleted 0\n0\n-1 -1 2\n',
+           'cscript', '//nologo', windows(d + '/test.vbs'), cwd=d)
+
+
 def test_dism(d):
     expect(0, rx(r'^No component store corruption detected\.\nThe operation completed successfully\.\n$'), 'dism', '/online', '/cleanup-image', '/checkhealth')
     expect(0, rx(r'^The operation completed successfully\.\n$'), 'dism', '/Online', '/Cleanup-Image', '/RestoreHealth', '/NoRestart')
@@ -4166,7 +4253,7 @@ def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
                              'tar', 'comp', 'replace', 'compact', 'mountvol', 'cmdkey', 'system', 'sfc', 'query', 'bitsadmin', 'ping', 'nslookup',
-                             'bcdedit', 'wmic', 'wmiscripts', 'wmiperf', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
+                             'bcdedit', 'wmic', 'wmiscripts', 'wmiobjects', 'wmiperf', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
                              'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet']

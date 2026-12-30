@@ -1,0 +1,1883 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 18:47:17 +0000
+Subject: [PATCH] wmiutils: Rewrite the path parser and implement key lists and
+ scopes.
+
+Values of keys may contain slashes, colons and commas, as in
+CIM_DataFile.Name='C:\\Windows\\a,b.txt'. The parser took the slashes for
+those of a namespace, and read beyond the end of paths like "Class.Key".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/wmiutils/path.c            | 1183 ++++++++++++++++++++++---------
+ dlls/wmiutils/tests/Makefile.in |    2 +-
+ dlls/wmiutils/tests/path.c      |  320 ++++++++-
+ include/wmiutils.idl            |    6 +
+ 4 files changed, 1155 insertions(+), 356 deletions(-)
+
+diff --git a/dlls/wmiutils/path.c b/dlls/wmiutils/path.c
+index 819edf47..68d1196b 100644
+--- a/dlls/wmiutils/path.c
++++ b/dlls/wmiutils/path.c
+@@ -40,10 +40,10 @@ struct keylist
+ 
+ struct key
+ {
+-    WCHAR *name;
+-    int    len_name;
+-    WCHAR *value;
+-    int    len_value;
++    WCHAR  *name;   /* empty for a key whose name wasn't given */
++    CIMTYPE type;   /* CIM_STRING, CIM_REFERENCE, CIM_DATETIME, CIM_BOOLEAN or a type for integers */
++    WCHAR  *value;  /* text without quotes and escapes */
++    ULONGLONG number;
+ };
+ 
+ struct path
+@@ -63,6 +63,7 @@ struct path
+     int              len_class;
+     struct key      *keys;
+     unsigned int     num_keys;
++    BOOL             singleton;
+     ULONGLONG        flags;
+ };
+ 
+@@ -120,6 +121,200 @@ static HRESULT WINAPI keylist_QueryInterface(
+     return S_OK;
+ }
+ 
++static BOOL is_text_type( CIMTYPE type )
++{
++    return type == CIM_STRING || type == CIM_REFERENCE || type == CIM_DATETIME;
++}
++
++static BOOL is_signed_type( CIMTYPE type )
++{
++    return type == CIM_SINT8 || type == CIM_SINT16 || type == CIM_SINT32 || type == CIM_SINT64;
++}
++
++/* returns the number of bytes, 0 for text */
++static UINT get_type_size( CIMTYPE type )
++{
++    switch (type)
++    {
++    case CIM_SINT8:
++    case CIM_UINT8:   return 1;
++    case CIM_SINT16:
++    case CIM_UINT16:
++    case CIM_CHAR16:
++    case CIM_BOOLEAN: return 2;
++    case CIM_SINT32:
++    case CIM_UINT32:  return 4;
++    case CIM_SINT64:
++    case CIM_UINT64:  return 8;
++    default:          return 0;
++    }
++}
++
++static void free_key( struct key *key )
++{
++    free( key->name );
++    free( key->value );
++}
++
++static void free_keys( struct key *keys, unsigned int count )
++{
++    unsigned int i;
++
++    for (i = 0; i < count; i++) free_key( &keys[i] );
++    free( keys );
++}
++
++static HRESULT add_key( struct path *path, const struct key *key )
++{
++    struct key *keys;
++
++    if (!(keys = realloc( path->keys, (path->num_keys + 1) * sizeof(*keys) ))) return WBEM_E_OUT_OF_MEMORY;
++    path->keys = keys;
++    path->keys[path->num_keys++] = *key;
++    return S_OK;
++}
++
++static void remove_key( struct path *path, unsigned int index )
++{
++    free_key( &path->keys[index] );
++    path->num_keys--;
++    memmove( &path->keys[index], &path->keys[index + 1], (path->num_keys - index) * sizeof(*path->keys) );
++}
++
++static void remove_all_keys( struct path *path )
++{
++    free_keys( path->keys, path->num_keys );
++    path->keys = NULL;
++    path->num_keys = 0;
++    path->singleton = FALSE;
++}
++
++static int find_key( const struct path *path, const WCHAR *name )
++{
++    unsigned int i;
++
++    for (i = 0; i < path->num_keys; i++) if (!wcsicmp( path->keys[i].name, name )) return i;
++    return -1;
++}
++
++/* Takes over the key. One without a name can only be alone. */
++static HRESULT set_key( struct path *path, struct key *key )
++{
++    HRESULT hr;
++    int i;
++
++    if (!key->name[0] || (path->num_keys && !path->keys[0].name[0])) remove_all_keys( path );
++    path->singleton = FALSE;
++    if ((i = find_key( path, key->name )) >= 0)
++    {
++        free_key( &path->keys[i] );
++        path->keys[i] = *key;
++        return S_OK;
++    }
++    if ((hr = add_key( path, key )) != S_OK) free_key( key );
++    return hr;
++}
++
++/* Writes the text if there is a buffer, always returns the number of characters. */
++static UINT print_key_value( const struct key *key, BOOL quotes, WCHAR *buffer )
++{
++    const WCHAR *p;
++    WCHAR number[32];
++    UINT len = 0;
++
++    if (is_text_type( key->type ))
++    {
++        if (!quotes)
++        {
++            len = lstrlenW( key->value );
++            if (buffer) memcpy( buffer, key->value, len * sizeof(WCHAR) );
++            return len;
++        }
++        if (buffer) buffer[len] = '"';
++        len++;
++        for (p = key->value; *p; p++)
++        {
++            if (*p == '\\' || *p == '"')
++            {
++                if (buffer) buffer[len] = '\\';
++                len++;
++            }
++            if (buffer) buffer[len] = *p;
++            len++;
++        }
++        if (buffer) buffer[len] = '"';
++        return len + 1;
++    }
++    if (key->type == CIM_BOOLEAN) lstrcpyW( number, key->number ? L"TRUE" : L"FALSE" );
++    else if (is_signed_type( key->type )) swprintf( number, ARRAY_SIZE(number), L"%I64d", key->number );
++    else swprintf( number, ARRAY_SIZE(number), L"%I64u", key->number );
++    len = lstrlenW( number );
++    if (buffer) memcpy( buffer, number, len * sizeof(WCHAR) );
++    return len;
++}
++
++/* name="value",name2=3 or "value" or @ */
++static UINT print_keys( const struct path *path, BOOL quotes, WCHAR *buffer )
++{
++    UINT i, len = 0;
++
++    if (path->singleton)
++    {
++        if (buffer) buffer[0] = '@';
++        return 1;
++    }
++    for (i = 0; i < path->num_keys; i++)
++    {
++        const struct key *key = &path->keys[i];
++        UINT len_name = lstrlenW( key->name );
++
++        if (i)
++        {
++            if (buffer) buffer[len] = ',';
++            len++;
++        }
++        if (len_name)
++        {
++            if (buffer)
++            {
++                memcpy( buffer + len, key->name, len_name * sizeof(WCHAR) );
++                buffer[len + len_name] = '=';
++            }
++            len += len_name + 1;
++        }
++        len += print_key_value( key, quotes, buffer ? buffer + len : NULL );
++    }
++    return len;
++}
++
++static ULONGLONG get_key_info( const struct path *path )
++{
++    ULONGLONG info = 0;
++    unsigned int i;
++
++    if (path->singleton) return WBEMPATH_INFO_CONTAINS_SINGLETON | WBEMPATH_INFO_IS_SINGLETON;
++    if (path->num_keys > 1) info |= WBEMPATH_INFO_IS_COMPOUND;
++    for (i = 0; i < path->num_keys; i++)
++    {
++        if (!path->keys[i].name[0]) info |= WBEMPATH_INFO_HAS_IMPLIED_KEY;
++        if (path->keys[i].type == CIM_REFERENCE) info |= WBEMPATH_INFO_HAS_V2_REF_PATHS;
++    }
++    return info;
++}
++
++/* The callers ask with an empty buffer for the size first. */
++static HRESULT copy_text( const WCHAR *text, ULONG *size, WCHAR *buffer )
++{
++    ULONG len = lstrlenW( text ) + 1;
++    HRESULT hr = S_OK;
++
++    if (!size) return buffer ? WBEM_E_INVALID_PARAMETER : S_OK;
++    if (buffer && *size >= len) memcpy( buffer, text, len * sizeof(WCHAR) );
++    else if (buffer && *size) hr = WBEM_E_BUFFER_TOO_SMALL;
++    *size = len;
++    return hr;
++}
++
+ static HRESULT WINAPI keylist_GetCount(
+     IWbemPathKeyList *iface,
+     ULONG *puKeyCount )
+@@ -146,8 +341,45 @@ static HRESULT WINAPI keylist_SetKey(
+     ULONG uCimType,
+     LPVOID pKeyVal )
+ {
+-    FIXME("%p, %s, %#lx, %lu, %p\n", iface, debugstr_w(wszName), uFlags, uCimType, pKeyVal);
+-    return E_NOTIMPL;
++    struct keylist *keylist = impl_from_IWbemPathKeyList( iface );
++    struct path *parent = impl_from_IWbemPath( keylist->parent );
++    struct key key = { .type = uCimType };
++    HRESULT hr;
++
++    TRACE("%p, %s, %#lx, %lu, %p\n", iface, debugstr_w(wszName), uFlags, uCimType, pKeyVal);
++
++    if (uFlags || !pKeyVal) return WBEM_E_INVALID_PARAMETER;
++
++    switch (uCimType)
++    {
++    case CIM_SINT8:   key.number = *(signed char *)pKeyVal; break;
++    case CIM_UINT8:   key.number = *(BYTE *)pKeyVal; break;
++    case CIM_SINT16:  key.number = *(SHORT *)pKeyVal; break;
++    case CIM_UINT16:
++    case CIM_CHAR16:  key.number = *(USHORT *)pKeyVal; break;
++    case CIM_BOOLEAN: key.number = !!*(VARIANT_BOOL *)pKeyVal; break;
++    case CIM_SINT32:  key.number = *(LONG *)pKeyVal; break;
++    case CIM_UINT32:  key.number = *(ULONG *)pKeyVal; break;
++    case CIM_SINT64:
++    case CIM_UINT64:  key.number = *(ULONGLONG *)pKeyVal; break;
++    case CIM_STRING:
++    case CIM_DATETIME:
++    case CIM_REFERENCE:
++        if (!(key.value = wcsdup( pKeyVal ))) return WBEM_E_OUT_OF_MEMORY;
++        break;
++    default:
++        return WBEM_E_INVALID_PARAMETER;
++    }
++    if (!(key.name = wcsdup( wszName ? wszName : L"" )))
++    {
++        free( key.value );
++        return WBEM_E_OUT_OF_MEMORY;
++    }
++
++    EnterCriticalSection( &parent->cs );
++    hr = set_key( parent, &key );
++    LeaveCriticalSection( &parent->cs );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI keylist_SetKey2(
+@@ -157,8 +389,45 @@ static HRESULT WINAPI keylist_SetKey2(
+     ULONG uCimType,
+     VARIANT *pKeyVal )
+ {
+-    FIXME("%p, %s, %#lx, %lu, %p\n", iface, debugstr_w(wszName), uFlags, uCimType, pKeyVal);
+-    return E_NOTIMPL;
++    VARTYPE vartype;
++    VARIANT value;
++    HRESULT hr;
++
++    TRACE("%p, %s, %#lx, %lu, %s\n", iface, debugstr_w(wszName), uFlags, uCimType, debugstr_variant(pKeyVal));
++
++    if (uFlags || !pKeyVal) return WBEM_E_INVALID_PARAMETER;
++
++    switch (uCimType)
++    {
++    case CIM_SINT8:   vartype = VT_I1; break;
++    case CIM_UINT8:   vartype = VT_UI1; break;
++    case CIM_SINT16:  vartype = VT_I2; break;
++    case CIM_UINT16:
++    case CIM_CHAR16:  vartype = VT_UI2; break;
++    case CIM_BOOLEAN: vartype = VT_BOOL; break;
++    case CIM_SINT32:  vartype = VT_I4; break;
++    case CIM_UINT32:  vartype = VT_UI4; break;
++    case CIM_SINT64:  vartype = VT_I8; break;
++    case CIM_UINT64:  vartype = VT_UI8; break;
++    case CIM_STRING:
++    case CIM_DATETIME:
++    case CIM_REFERENCE: vartype = VT_BSTR; break;
++    default: return WBEM_E_INVALID_PARAMETER;
++    }
++
++    VariantInit( &value );
++    /* unsigned numbers are often stored in signed ones of the same size */
++    if (V_VT( pKeyVal ) == VT_I4 && vartype == VT_UI4)
++    {
++        value = *pKeyVal;
++        hr = S_OK;
++    }
++    else hr = VariantChangeType( &value, pKeyVal, 0, vartype );
++    if (hr != S_OK) return WBEM_E_INVALID_PARAMETER;
++    if (vartype == VT_BSTR) hr = IWbemPathKeyList_SetKey( iface, wszName, 0, uCimType, V_BSTR( &value ) ? V_BSTR( &value ) : (void *)L"" );
++    else hr = IWbemPathKeyList_SetKey( iface, wszName, 0, uCimType, &V_UI8( &value ) );
++    VariantClear( &value );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI keylist_GetKey(
+@@ -171,9 +440,40 @@ static HRESULT WINAPI keylist_GetKey(
+     LPVOID pKeyVal,
+     ULONG *puApparentCimType )
+ {
+-    FIXME("%p, %lu, %#lx, %p, %p, %p, %p, %p\n", iface, uKeyIx, uFlags, puNameBufSize,
++    struct keylist *keylist = impl_from_IWbemPathKeyList( iface );
++    struct path *parent = impl_from_IWbemPath( keylist->parent );
++    const struct key *key;
++    HRESULT hr;
++
++    TRACE("%p, %lu, %#lx, %p, %p, %p, %p, %p\n", iface, uKeyIx, uFlags, puNameBufSize,
+           pszKeyName, puKeyValBufSize, pKeyVal, puApparentCimType);
+-    return E_NOTIMPL;
++
++    if (uFlags) return WBEM_E_INVALID_PARAMETER;
++
++    EnterCriticalSection( &parent->cs );
++
++    if (uKeyIx >= parent->num_keys)
++    {
++        LeaveCriticalSection( &parent->cs );
++        return WBEM_E_INVALID_PARAMETER;
++    }
++    key = &parent->keys[uKeyIx];
++    if (puApparentCimType) *puApparentCimType = key->type;
++    hr = copy_text( key->name, puNameBufSize, pszKeyName );
++    if (hr == S_OK && is_text_type( key->type )) hr = copy_text( key->value, puKeyValBufSize, pKeyVal );
++    else if (hr == S_OK)
++    {
++        UINT size = get_type_size( key->type );
++        VARIANT_BOOL value = key->number ? VARIANT_TRUE : VARIANT_FALSE;
++
++        if (pKeyVal && (!puKeyValBufSize || *puKeyValBufSize >= size))
++            memcpy( pKeyVal, key->type == CIM_BOOLEAN ? (void *)&value : (void *)&key->number, size );
++        else if (pKeyVal && *puKeyValBufSize) hr = WBEM_E_BUFFER_TOO_SMALL;
++        if (puKeyValBufSize) *puKeyValBufSize = size;
++    }
++
++    LeaveCriticalSection( &parent->cs );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI keylist_GetKey2(
+@@ -185,9 +485,63 @@ static HRESULT WINAPI keylist_GetKey2(
+     VARIANT *pKeyValue,
+     ULONG *puApparentCimType )
+ {
+-    FIXME("%p, %lu, %#lx, %p, %p, %p, %p\n", iface, uKeyIx, uFlags, puNameBufSize,
++    struct keylist *keylist = impl_from_IWbemPathKeyList( iface );
++    struct path *parent = impl_from_IWbemPath( keylist->parent );
++    const struct key *key;
++    WCHAR number[32];
++    HRESULT hr;
++
++    TRACE("%p, %lu, %#lx, %p, %p, %p, %p\n", iface, uKeyIx, uFlags, puNameBufSize,
+           pszKeyName, pKeyValue, puApparentCimType);
+-    return E_NOTIMPL;
++
++    if (uFlags) return WBEM_E_INVALID_PARAMETER;
++
++    EnterCriticalSection( &parent->cs );
++
++    if (uKeyIx >= parent->num_keys)
++    {
++        LeaveCriticalSection( &parent->cs );
++        return WBEM_E_INVALID_PARAMETER;
++    }
++    key = &parent->keys[uKeyIx];
++    if (puApparentCimType) *puApparentCimType = key->type;
++    hr = copy_text( key->name, puNameBufSize, pszKeyName );
++    if (hr == S_OK && pKeyValue)
++    {
++        /* the same types as for properties */
++        switch (key->type)
++        {
++        case CIM_BOOLEAN:
++            V_VT( pKeyValue ) = VT_BOOL;
++            V_BOOL( pKeyValue ) = key->number ? VARIANT_TRUE : VARIANT_FALSE;
++            break;
++        case CIM_UINT8:
++            V_VT( pKeyValue ) = VT_UI1;
++            V_UI1( pKeyValue ) = key->number;
++            break;
++        case CIM_SINT8:
++        case CIM_SINT16:
++            V_VT( pKeyValue ) = VT_I2;
++            V_I2( pKeyValue ) = key->number;
++            break;
++        case CIM_UINT16:
++        case CIM_CHAR16:
++        case CIM_SINT32:
++        case CIM_UINT32:
++            V_VT( pKeyValue ) = VT_I4;
++            V_I4( pKeyValue ) = key->number;
++            break;
++        default:
++            if (!is_text_type( key->type )) number[print_key_value( key, FALSE, number )] = 0;
++            V_VT( pKeyValue ) = VT_BSTR;
++            V_BSTR( pKeyValue ) = SysAllocString( is_text_type( key->type ) ? key->value : number );
++            if (!V_BSTR( pKeyValue )) hr = WBEM_E_OUT_OF_MEMORY;
++            break;
++        }
++    }
++
++    LeaveCriticalSection( &parent->cs );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI keylist_RemoveKey(
+@@ -195,20 +549,18 @@ static HRESULT WINAPI keylist_RemoveKey(
+     LPCWSTR wszName,
+     ULONG uFlags )
+ {
+-    FIXME("%p, %s, %#lx\n", iface, debugstr_w(wszName), uFlags);
+-    return E_NOTIMPL;
+-}
++    struct keylist *keylist = impl_from_IWbemPathKeyList( iface );
++    struct path *parent = impl_from_IWbemPath( keylist->parent );
++    int i;
+ 
+-static void free_keys( struct key *keys, unsigned int count )
+-{
+-    unsigned int i;
++    TRACE("%p, %s, %#lx\n", iface, debugstr_w(wszName), uFlags);
+ 
+-    for (i = 0; i < count; i++)
+-    {
+-        free( keys[i].name );
+-        free( keys[i].value );
+-    }
+-    free( keys );
++    if (uFlags) return WBEM_E_INVALID_PARAMETER;
++
++    EnterCriticalSection( &parent->cs );
++    if ((i = find_key( parent, wszName ? wszName : L"" )) >= 0) remove_key( parent, i );
++    LeaveCriticalSection( &parent->cs );
++    return i >= 0 ? S_OK : WBEM_E_NOT_FOUND;
+ }
+ 
+ static HRESULT WINAPI keylist_RemoveAllKeys(
+@@ -223,11 +575,7 @@ static HRESULT WINAPI keylist_RemoveAllKeys(
+     if (uFlags) return WBEM_E_INVALID_PARAMETER;
+ 
+     EnterCriticalSection( &parent->cs );
+-
+-    free_keys( parent->keys, parent->num_keys );
+-    parent->num_keys = 0;
+-    parent->keys = NULL;
+-
++    remove_all_keys( parent );
+     LeaveCriticalSection( &parent->cs );
+     return S_OK;
+ }
+@@ -236,8 +584,16 @@ static HRESULT WINAPI keylist_MakeSingleton(
+     IWbemPathKeyList *iface,
+     boolean bSet )
+ {
+-    FIXME("%p, %d\n", iface, bSet);
+-    return E_NOTIMPL;
++    struct keylist *keylist = impl_from_IWbemPathKeyList( iface );
++    struct path *parent = impl_from_IWbemPath( keylist->parent );
++
++    TRACE("%p, %d\n", iface, bSet);
++
++    EnterCriticalSection( &parent->cs );
++    if (bSet) remove_all_keys( parent );
++    parent->singleton = !!bSet;
++    LeaveCriticalSection( &parent->cs );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI keylist_GetInfo(
+@@ -245,8 +601,17 @@ static HRESULT WINAPI keylist_GetInfo(
+     ULONG uRequestedInfo,
+     ULONGLONG *puResponse )
+ {
+-    FIXME("%p, %lu, %p\n", iface, uRequestedInfo, puResponse);
+-    return E_NOTIMPL;
++    struct keylist *keylist = impl_from_IWbemPathKeyList( iface );
++    struct path *parent = impl_from_IWbemPath( keylist->parent );
++
++    TRACE("%p, %lu, %p\n", iface, uRequestedInfo, puResponse);
++
++    if (uRequestedInfo || !puResponse) return WBEM_E_INVALID_PARAMETER;
++
++    EnterCriticalSection( &parent->cs );
++    *puResponse = get_key_info( parent );
++    LeaveCriticalSection( &parent->cs );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI keylist_GetText(
+@@ -255,8 +620,28 @@ static HRESULT WINAPI keylist_GetText(
+     ULONG *puBuffLength,
+     LPWSTR pszText )
+ {
+-    FIXME("%p, %#lx, %p, %p\n", iface, lFlags, puBuffLength, pszText);
+-    return E_NOTIMPL;
++    struct keylist *keylist = impl_from_IWbemPathKeyList( iface );
++    struct path *parent = impl_from_IWbemPath( keylist->parent );
++    BOOL quotes = !!(lFlags & WBEMPATH_QUOTEDTEXT);
++    HRESULT hr = WBEM_E_OUT_OF_MEMORY;
++    WCHAR *text;
++    UINT len;
++
++    TRACE("%p, %#lx, %p, %p\n", iface, lFlags, puBuffLength, pszText);
++
++    if (!puBuffLength || (lFlags & ~(WBEMPATH_TEXT | WBEMPATH_QUOTEDTEXT))) return WBEM_E_INVALID_PARAMETER;
++
++    EnterCriticalSection( &parent->cs );
++    len = print_keys( parent, quotes, NULL );
++    if ((text = malloc( (len + 1) * sizeof(WCHAR) )))
++    {
++        print_keys( parent, quotes, text );
++        text[len] = 0;
++        hr = copy_text( text, puBuffLength, pszText );
++        free( text );
++    }
++    LeaveCriticalSection( &parent->cs );
++    return hr;
+ }
+ 
+ static const struct IWbemPathKeyListVtbl keylist_vtbl =
+@@ -308,6 +693,7 @@ static void init_path( struct path *path )
+     path->len_class      = 0;
+     path->keys           = NULL;
+     path->num_keys       = 0;
++    path->singleton      = FALSE;
+     path->flags          = 0;
+ }
+ 
+@@ -376,146 +762,211 @@ static HRESULT WINAPI path_QueryInterface(
+     return S_OK;
+ }
+ 
+-static HRESULT parse_key( struct key *key, const WCHAR *str, unsigned int *ret_len )
++static WCHAR *copy_part( const WCHAR *str, UINT len )
+ {
+-    const WCHAR *p, *q;
+-    unsigned int len;
++    WCHAR *ret;
+ 
+-    p = q = str;
+-    while (*q && *q != '=')
+-    {
+-        if (*q == ',' || iswspace( *q )) return WBEM_E_INVALID_PARAMETER;
+-        q++;
+-    }
+-    len = q - p;
+-    if (!(key->name = malloc( (len + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+-    memcpy( key->name, p, len * sizeof(WCHAR) );
+-    key->name[len] = 0;
+-    key->len_name = len;
+-
+-    p = ++q;
+-    if (!*p || *p == ',' || iswspace( *p )) return WBEM_E_INVALID_PARAMETER;
+-
+-    while (*q && *q != ',') q++;
+-    len = q - p;
+-    if (!(key->value = malloc( (len + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+-    memcpy( key->value, p, len * sizeof(WCHAR) );
+-    key->value[len] = 0;
+-    key->len_value = len;
+-
+-    *ret_len = q - str;
+-    if (*q == ',') (*ret_len)++;
+-    return S_OK;
++    if (!(ret = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++    memcpy( ret, str, len * sizeof(WCHAR) );
++    ret[len] = 0;
++    return ret;
+ }
+ 
+-static HRESULT parse_text( struct path *path, ULONG mode, const WCHAR *text )
++static BOOL is_name_char( WCHAR ch )
+ {
+-    HRESULT hr = E_OUTOFMEMORY;
+-    const WCHAR *p, *q;
+-    unsigned int i, len;
++    return ch && ch != '=' && ch != ',' && ch != '.' && ch != ':' && ch != '"' && ch != '\'' && ch != '\\' && ch != '/' &&
++           !iswspace( ch );
++}
+ 
+-    p = q = text;
+-    if ((p[0] == '\\' && p[1] == '\\') || (p[0] == '/' && p[1] == '/'))
++static HRESULT parse_number( const WCHAR **str, struct key *key )
++{
++    const WCHAR *p = *str;
++    BOOL negative = *p == '-';
++    UINT base = 10, count = 0;
++    ULONGLONG number = 0;
++
++    if (*p == '-' || *p == '+') p++;
++    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+     {
++        base = 16;
+         p += 2;
+-        q = p;
+-        while (*q && *q != '\\' && *q != '/') q++;
+-        len = q - p;
+-        if (!(path->server = malloc( (len + 1) * sizeof(WCHAR) ))) goto done;
+-        memcpy( path->server, p, len * sizeof(WCHAR) );
+-        path->server[len] = 0;
+-        path->len_server = len;
+-        path->flags |= WBEMPATH_INFO_PATH_HAD_SERVER;
+     }
+-    p = q;
+-    if (wcschr( p, '\\' ) || wcschr( p, '/' ))
++    for (;; p++, count++)
+     {
+-        if (*q != '\\' && *q != '/' && *q != ':')
+-        {
+-            path->num_namespaces = 1;
+-            q++;
+-        }
+-        while (*q && *q != ':')
+-        {
+-            if (*q == '\\' || *q == '/') path->num_namespaces++;
+-            q++;
+-        }
++        UINT digit;
++
++        if (*p >= '0' && *p <= '9') digit = *p - '0';
++        else if (base == 16 && *p >= 'a' && *p <= 'f') digit = *p - 'a' + 10;
++        else if (base == 16 && *p >= 'A' && *p <= 'F') digit = *p - 'A' + 10;
++        else break;
++        if (number > (~(ULONGLONG)0 - digit) / base) return WBEM_E_INVALID_PARAMETER;
++        number = number * base + digit;
+     }
+-    if (path->num_namespaces)
++    if (!count) return WBEM_E_INVALID_PARAMETER;
++    if (negative)
+     {
+-        if (!(path->namespaces = calloc( path->num_namespaces, sizeof(WCHAR *) ))) goto done;
+-        if (!(path->len_namespaces = malloc( path->num_namespaces * sizeof(int) ))) goto done;
++        if (number > (ULONGLONG)1 << 63) return WBEM_E_INVALID_PARAMETER;
++        number = -number;
++        key->type = (LONGLONG)number >= MINLONG ? CIM_SINT32 : CIM_SINT64;
++    }
++    else if (number <= MAXLONG) key->type = CIM_SINT32;
++    else if (number <= MAXDWORD) key->type = CIM_UINT32;
++    else key->type = number <= MAXLONGLONG ? CIM_SINT64 : CIM_UINT64;
++    key->number = number;
++    *str = p;
++    return S_OK;
++}
+ 
+-        i = 0;
+-        q = p;
+-        if (*q && *q != '\\' && *q != '/' && *q != ':')
++/* "value", 'value', a number, TRUE or FALSE */
++static HRESULT parse_value( const WCHAR **str, struct key *key )
++{
++    const WCHAR *p = *str;
++
++    if (*p == '"' || *p == '\'')
++    {
++        WCHAR *dst, quote = *p++;
++
++        if (!(key->value = dst = malloc( (lstrlenW( p ) + 1) * sizeof(WCHAR) ))) return WBEM_E_OUT_OF_MEMORY;
++        while (*p && *p != quote)
+         {
+-            p = q;
+-            while (*p && *p != '\\' && *p != '/' && *p != ':') p++;
+-            len = p - q;
+-            if (!(path->namespaces[i] = malloc( (len + 1) * sizeof(WCHAR) ))) goto done;
+-            memcpy( path->namespaces[i], q, len * sizeof(WCHAR) );
+-            path->namespaces[i][len] = 0;
+-            path->len_namespaces[i] = len;
+-            q = p;
+-            i++;
++            if (*p == '\\' && (p[1] == '\\' || p[1] == '"' || p[1] == '\'')) p++;
++            *dst++ = *p++;
+         }
+-        while (*q && *q != ':')
++        *dst = 0;
++        if (*p != quote)
+         {
+-            if (*q == '\\' || *q == '/')
+-            {
+-                p = q + 1;
+-                while (*p && *p != '\\' && *p != '/' && *p != ':') p++;
+-                len = p - q - 1;
+-                if (!(path->namespaces[i] = malloc( (len + 1) * sizeof(WCHAR) ))) goto done;
+-                memcpy( path->namespaces[i], q + 1, len * sizeof(WCHAR) );
+-                path->namespaces[i][len] = 0;
+-                path->len_namespaces[i] = len;
+-                i++;
+-            }
+-            q++;
++            free( key->value );
++            key->value = NULL;
++            return WBEM_E_INVALID_PARAMETER;
+         }
++        key->type = CIM_STRING;
++        *str = p + 1;
++        return S_OK;
+     }
+-    if (*q == ':') q++;
+-    p = q;
+-    while (*q && *q != '.' && *q != '=') q++;
+-    len = q - p;
+-    if (!(path->class = malloc( (len + 1) * sizeof(WCHAR) ))) goto done;
+-    memcpy( path->class, p, len * sizeof(WCHAR) );
+-    path->class[len] = 0;
+-    path->len_class = len;
+-
+-    if (*q == '.')
++    if (!wcsnicmp( p, L"TRUE", 4 ) && !is_name_char( p[4] ))
+     {
+-        p = ++q;
+-        path->num_keys++;
+-        while (*q)
++        key->type = CIM_BOOLEAN;
++        key->number = 1;
++        *str = p + 4;
++        return S_OK;
++    }
++    if (!wcsnicmp( p, L"FALSE", 5 ) && !is_name_char( p[5] ))
++    {
++        key->type = CIM_BOOLEAN;
++        *str = p + 5;
++        return S_OK;
++    }
++    return parse_number( str, key );
++}
++
++/* .Name="value",Name2=3 or ="value" or =@ */
++static HRESULT parse_keys( struct path *path, const WCHAR *str )
++{
++    HRESULT hr;
++
++    if (*str == '=' && str[1] == '@' && !str[2])
++    {
++        path->singleton = TRUE;
++        return S_OK;
++    }
++    do
++    {
++        BOOL named = *str++ != '=';
++        const WCHAR *start = str;
++        struct key key = { 0 };
++
++        if (named)
+         {
+-            if (*q == ',') path->num_keys++;
+-            q++;
++            while (is_name_char( *str )) str++;
++            if (str == start || *str != '=') return WBEM_E_INVALID_PARAMETER;
+         }
+-        if (!(path->keys = calloc( path->num_keys, sizeof(struct key) ))) goto done;
+-        i = 0;
+-        q = p;
+-        while (*q)
++        if (!(key.name = copy_part( start, str - start ))) return WBEM_E_OUT_OF_MEMORY;
++        if (named) str++;
++        if ((hr = parse_value( &str, &key )) == S_OK) hr = add_key( path, &key );
++        if (hr != S_OK)
+         {
+-            if (i >= path->num_keys) break;
+-            hr = parse_key( &path->keys[i], q, &len );
+-            if (hr != S_OK) goto done;
+-            q += len;
+-            i++;
++            free_key( &key );
++            return hr;
+         }
+-    }
+-    else if (*q == '=')
++        if (!named) break;
++    } while (*str == ',');
++
++    return *str ? WBEM_E_INVALID_PARAMETER : S_OK;
++}
++
++/* Class, Class="value", Class.Name="value" or Class=@ */
++static HRESULT parse_class( struct path *path, const WCHAR *str )
++{
++    const WCHAR *p = str;
++
++    while (is_name_char( *p )) p++;
++    if (p == str || (*p && *p != '.' && *p != '=')) return WBEM_E_INVALID_PARAMETER;
++    if (!(path->class = copy_part( str, p - str ))) return WBEM_E_OUT_OF_MEMORY;
++    path->len_class = p - str;
++    return *p ? parse_keys( path, p ) : S_OK;
++}
++
++static HRESULT add_namespace( struct path *path, const WCHAR *name, UINT len )
++{
++    WCHAR **names;
++    int *lens;
++
++    if (!(names = realloc( path->namespaces, (path->num_namespaces + 1) * sizeof(*names) ))) return WBEM_E_OUT_OF_MEMORY;
++    path->namespaces = names;
++    if (!(lens = realloc( path->len_namespaces, (path->num_namespaces + 1) * sizeof(*lens) ))) return WBEM_E_OUT_OF_MEMORY;
++    path->len_namespaces = lens;
++    if (!(names[path->num_namespaces] = copy_part( name, len ))) return WBEM_E_OUT_OF_MEMORY;
++    lens[path->num_namespaces++] = len;
++    return S_OK;
++}
++
++static inline BOOL is_slash( WCHAR ch )
++{
++    return ch == '\\' || ch == '/';
++}
++
++/* \\\\server\\namespace\\namespace:class.key="value" */
++static HRESULT parse_text( struct path *path, ULONG mode, const WCHAR *text )
++{
++    const ULONG accept = WBEMPATH_CREATE_ACCEPT_RELATIVE | WBEMPATH_CREATE_ACCEPT_ABSOLUTE | WBEMPATH_CREATE_ACCEPT_ALL;
++    const WCHAR *p = text, *end;
++    BOOL absolute, is_namespace;
++    HRESULT hr = S_OK;
++
++    absolute = is_slash( p[0] ) && p[0] == p[1];
++    if (!(mode & accept)) return WBEM_E_INVALID_PARAMETER;
++    if (!absolute && !(mode & (WBEMPATH_CREATE_ACCEPT_RELATIVE | WBEMPATH_CREATE_ACCEPT_ALL))) return WBEM_E_INVALID_PARAMETER;
++
++    if (absolute)
+     {
+-        path->num_keys = 1;
+-        if (!(path->keys = calloc( path->num_keys, sizeof(struct key) ))) goto done;
+-        hr = parse_key( &path->keys[0], q, &len );
+-        if (hr != S_OK) goto done;
++        for (end = p += 2; *end && !is_slash( *end ); end++) {}
++        if (!(path->server = copy_part( p, end - p ))) return WBEM_E_OUT_OF_MEMORY;
++        path->len_server = end - p;
++        path->flags |= WBEMPATH_INFO_PATH_HAD_SERVER;
++        p = end;
+     }
+-    hr = S_OK;
+ 
+-done:
++    /* slashes and colons in the values of keys don't count */
++    for (end = p; *end && *end != ':' && *end != '=' && *end != '"' && *end != '\''; end++) {}
++    is_namespace = absolute || *end == ':';
++    if (!is_namespace && !*end)
++    {
++        const WCHAR *slash = p;
++
++        while (*slash && !is_slash( *slash )) slash++;
++        is_namespace = *slash || (mode & WBEMPATH_TREAT_SINGLE_IDENT_AS_NS);
++    }
++    if (is_namespace)
++    {
++        while (*p && *p != ':' && hr == S_OK)
++        {
++            for (end = p; *end && *end != ':' && !is_slash( *end ); end++) {}
++            if (end != p) hr = add_namespace( path, p, end - p );
++            p = is_slash( *end ) ? end + 1 : end;
++        }
++        if (*p == ':') p++;
++    }
++    if (hr == S_OK && *p) hr = parse_class( path, p );
+     if (hr != S_OK) clear_path( path );
+     else path->flags |= WBEMPATH_INFO_CIM_COMPLIANT | WBEMPATH_INFO_V2_COMPLIANT;
+     return hr;
+@@ -537,7 +988,11 @@ static HRESULT WINAPI path_SetText(
+     EnterCriticalSection( &path->cs );
+ 
+     clear_path( path );
+-    if (!pszPath[0]) goto done;
++    if (!pszPath[0])
++    {
++        if (!(uMode & WBEMPATH_CREATE_ACCEPT_ALL)) hr = WBEM_E_INVALID_PARAMETER;
++        goto done;
++    }
+     if ((hr = parse_text( path, uMode, pszPath )) != S_OK) goto done;
+ 
+     len = lstrlenW( pszPath );
+@@ -599,190 +1054,81 @@ static WCHAR *build_server( struct path *path, int *len )
+     return ret;
+ }
+ 
++/* Returns what follows the class. */
+ static WCHAR *build_keylist( struct path *path, int *len )
+ {
+     WCHAR *ret, *p;
+-    unsigned int i;
+ 
+     *len = 0;
+-    for (i = 0; i < path->num_keys; i++)
+-    {
+-        if (i > 0) *len += 1;
+-        *len += path->keys[i].len_name + path->keys[i].len_value + 1;
+-    }
++    if (!path->num_keys && !path->singleton) return calloc( 1, sizeof(WCHAR) );
++
++    *len = 1 + print_keys( path, TRUE, NULL );
+     if (!(p = ret = malloc( (*len + 1) * sizeof(WCHAR) ))) return NULL;
+-    for (i = 0; i < path->num_keys; i++)
+-    {
+-        if (i > 0) *p++ = ',';
+-        memcpy( p, path->keys[i].name, path->keys[i].len_name * sizeof(WCHAR) );
+-        p += path->keys[i].len_name;
+-        *p++ = '=';
+-        memcpy( p, path->keys[i].value, path->keys[i].len_value * sizeof(WCHAR) );
+-        p += path->keys[i].len_value;
+-    }
+-    *p = 0;
++    *p++ = (path->singleton || !path->keys[0].name[0]) ? '=' : '.';
++    print_keys( path, TRUE, p );
++    ret[*len] = 0;
+     return ret;
+ }
+ 
+ static WCHAR *build_path( struct path *path, LONG flags, int *len )
+ {
++    int len_server = 0, len_namespace = 0, len_keylist = 0;
++    WCHAR *server = NULL, *namespace = NULL, *keylist = NULL, *ret = NULL, *p;
++    BOOL with_server = FALSE, with_namespace = TRUE, with_class = TRUE;
++
+     *len = 0;
+     switch (flags)
+     {
+     case 0:
+-    {
+-        int len_namespace, len_keylist;
+-        WCHAR *ret, *namespace = build_namespace( path, &len_namespace, FALSE );
+-        WCHAR *keylist = build_keylist( path, &len_keylist );
+-
+-        if (!namespace || !keylist)
+-        {
+-            free( namespace );
+-            free( keylist );
+-            return NULL;
+-        }
+-        *len = len_namespace;
+-        if (path->len_class)
+-        {
+-            *len += path->len_class + 1;
+-            if (path->num_keys) *len += len_keylist + 1;
+-        }
+-        if (!(ret = malloc( (*len + 1) * sizeof(WCHAR) )))
+-        {
+-            free( namespace );
+-            free( keylist );
+-            return NULL;
+-        }
+-        lstrcpyW( ret, namespace );
+-        if (path->len_class)
+-        {
+-            unsigned int offset = len_namespace + path->len_class + 1;
+-
+-            ret[len_namespace] = ':';
+-            lstrcpyW( ret + len_namespace + 1, path->class );
+-            if (path->num_keys)
+-            {
+-                if (*keylist != '=') ret[offset++] = '.';
+-                lstrcpyW( ret + offset, keylist );
+-            }
+-        }
+-        free( namespace );
+-        free( keylist );
+-        return ret;
+-
+-    }
++        break;
+     case WBEMPATH_GET_RELATIVE_ONLY:
+-    {
+-        int len_keylist;
+-        WCHAR *ret, *keylist;
+-
+-        if (!path->len_class) return NULL;
+-        if (!(keylist = build_keylist( path, &len_keylist ))) return NULL;
+-
+-        *len = path->len_class;
+-        if (path->num_keys) *len += len_keylist + 1;
+-        if (!(ret = malloc( (*len + 1) * sizeof(WCHAR) )))
+-        {
+-            free( keylist );
+-            return NULL;
+-        }
+-        lstrcpyW( ret, path->class );
+-        if (path->num_keys)
+-        {
+-            unsigned int offset = path->len_class;
+-
+-            if (*keylist != '=') ret[offset++] = '.';
+-            lstrcpyW( ret + offset, keylist );
+-        }
+-        free( keylist );
+-        return ret;
+-    }
++        with_namespace = FALSE;
++        break;
+     case WBEMPATH_GET_SERVER_TOO:
+-    {
+-        int len_namespace, len_server, len_keylist;
+-        WCHAR *p, *ret, *namespace = build_namespace( path, &len_namespace, TRUE );
+-        WCHAR *server = build_server( path, &len_server );
+-        WCHAR *keylist = build_keylist( path, &len_keylist );
+-
+-        if (!namespace || !server || !keylist)
+-        {
+-            free( namespace );
+-            free( server );
+-            free( keylist );
+-            return NULL;
+-        }
+-        *len = len_namespace + len_server;
+-        if (path->len_class)
+-        {
+-            *len += path->len_class + 1;
+-            if (path->num_keys) *len += len_keylist + 1;
+-        }
+-        if (!(p = ret = malloc( (*len + 1) * sizeof(WCHAR) )))
+-        {
+-            free( namespace );
+-            free( server );
+-            free( keylist );
+-            return NULL;
+-        }
+-        lstrcpyW( p, server );
+-        p += len_server;
+-        lstrcpyW( p, namespace );
+-        p += len_namespace;
+-        if (path->len_class)
+-        {
+-            *p++ = ':';
+-            lstrcpyW( p, path->class );
+-            if (path->num_keys)
+-            {
+-                unsigned int offset = path->len_class;
+-
+-                if (*keylist != '=') p[offset++] = '.';
+-                lstrcpyW( p + offset, keylist );
+-            }
+-        }
+-        free( namespace );
+-        free( server );
+-        free( keylist );
+-        return ret;
+-    }
++        with_server = TRUE;
++        break;
+     case WBEMPATH_GET_SERVER_AND_NAMESPACE_ONLY:
+-    {
+-        int len_namespace, len_server;
+-        WCHAR *p, *ret, *namespace = build_namespace( path, &len_namespace, TRUE );
+-        WCHAR *server = build_server( path, &len_server );
+-
+-        if (!namespace || !server)
+-        {
+-            free( namespace );
+-            free( server );
+-            return NULL;
+-        }
+-        *len = len_namespace + len_server;
+-        if (!(p = ret = malloc( (*len + 1) * sizeof(WCHAR) )))
+-        {
+-            free( namespace );
+-            free( server );
+-            return NULL;
+-        }
+-        lstrcpyW( p, server );
+-        p += len_server;
+-        lstrcpyW( p, namespace );
+-        free( namespace );
+-        free( server );
+-        return ret;
+-    }
++        with_server = TRUE;
++        with_class = FALSE;
++        break;
+     case WBEMPATH_GET_NAMESPACE_ONLY:
+-        return build_namespace( path, len, FALSE );
+-
++        with_class = FALSE;
++        break;
+     case WBEMPATH_GET_ORIGINAL:
+         if (!path->len_text) return NULL;
+         *len = path->len_text;
+         return wcsdup( path->text );
+-
+     default:
+         ERR( "unhandled flags %#lx\n", flags );
+         return NULL;
+     }
++    if (!path->class) with_class = FALSE;
++    if (!path->server && !path->num_namespaces && !path->class) return NULL;
++
++    if (with_server && !(server = build_server( path, &len_server ))) goto done;
++    if (with_namespace && !(namespace = build_namespace( path, &len_namespace, with_server ))) goto done;
++    if (with_class && !(keylist = build_keylist( path, &len_keylist ))) goto done;
++
++    *len = len_server + len_namespace;
++    if (with_class) *len += with_namespace + path->len_class + len_keylist;
++    if (!(p = ret = malloc( (*len + 1) * sizeof(WCHAR) ))) goto done;
++    *p = 0;
++    if (with_server) lstrcpyW( p, server );
++    p += len_server;
++    if (with_namespace) lstrcpyW( p, namespace );
++    p += len_namespace;
++    if (with_class)
++    {
++        if (with_namespace) *p++ = ':';
++        lstrcpyW( p, path->class );
++        lstrcpyW( p + path->len_class, keylist );
++    }
++
++done:
++    free( server );
++    free( namespace );
++    free( keylist );
++    return ret;
+ }
+ 
+ static HRESULT WINAPI path_GetText(
+@@ -805,6 +1151,7 @@ static HRESULT WINAPI path_GetText(
+     str = build_path( path, lFlags, &len );
+     if (*puBufferLength < len + 1)
+     {
++        if (pszText && *puBufferLength) hr = WBEM_E_BUFFER_TOO_SMALL;
+         *puBufferLength = len + 1;
+         goto done;
+     }
+@@ -836,8 +1183,6 @@ static HRESULT WINAPI path_GetInfo(
+ 
+     if (info || !response) return WBEM_E_INVALID_PARAMETER;
+ 
+-    FIXME("some flags are not implemented\n");
+-
+     EnterCriticalSection( &path->cs );
+ 
+     *response = path->flags;
+@@ -851,13 +1196,8 @@ static HRESULT WINAPI path_GetInfo(
+     else
+     {
+         *response |= WBEMPATH_INFO_HAS_SUBSCOPES;
+-        if (path->num_keys)
+-        {
+-            unsigned int i;
+-            for (i = 0; i < path->num_keys; i++)
+-                if (!path->keys[i].name[0]) *response |= WBEMPATH_INFO_HAS_IMPLIED_KEY;
+-            *response |= WBEMPATH_INFO_IS_INST_REF;
+-        }
++        if (path->num_keys || path->singleton)
++            *response |= WBEMPATH_INFO_IS_INST_REF | get_key_info( path );
+         else
+             *response |= WBEMPATH_INFO_IS_CLASS_REF;
+     }
+@@ -1079,12 +1419,21 @@ static HRESULT WINAPI path_RemoveAllNamespaces(
+     return S_OK;
+ }
+ 
++/* There can only be one, which is the class with its keys. */
+ static HRESULT WINAPI path_GetScopeCount(
+     IWbemPath *iface,
+     ULONG *puCount)
+ {
+-    FIXME("%p, %p\n", iface, puCount);
+-    return E_NOTIMPL;
++    struct path *path = impl_from_IWbemPath( iface );
++
++    TRACE("%p, %p\n", iface, puCount);
++
++    if (!puCount) return WBEM_E_INVALID_PARAMETER;
++
++    EnterCriticalSection( &path->cs );
++    *puCount = path->class ? 1 : 0;
++    LeaveCriticalSection( &path->cs );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI path_SetScope(
+@@ -1092,8 +1441,10 @@ static HRESULT WINAPI path_SetScope(
+     ULONG uIndex,
+     LPWSTR pszClass)
+ {
+-    FIXME("%p, %lu, %s\n", iface, uIndex, debugstr_w(pszClass));
+-    return E_NOTIMPL;
++    TRACE("%p, %lu, %s\n", iface, uIndex, debugstr_w(pszClass));
++
++    if (uIndex) return WBEM_E_INVALID_PARAMETER;
++    return IWbemPath_SetClassName( iface, pszClass );
+ }
+ 
+ static HRESULT WINAPI path_SetScopeFromText(
+@@ -1101,8 +1452,31 @@ static HRESULT WINAPI path_SetScopeFromText(
+     ULONG uIndex,
+     LPWSTR pszText)
+ {
+-    FIXME("%p, %lu, %s\n", iface, uIndex, debugstr_w(pszText));
+-    return E_NOTIMPL;
++    struct path *path = impl_from_IWbemPath( iface ), scope;
++    HRESULT hr;
++
++    TRACE("%p, %lu, %s\n", iface, uIndex, debugstr_w(pszText));
++
++    if (uIndex || !pszText) return WBEM_E_INVALID_PARAMETER;
++
++    init_path( &scope );
++    if ((hr = parse_class( &scope, pszText )) != S_OK)
++    {
++        clear_path( &scope );
++        return hr;
++    }
++
++    EnterCriticalSection( &path->cs );
++    remove_all_keys( path );
++    free( path->class );
++    path->class = scope.class;
++    path->len_class = scope.len_class;
++    path->keys = scope.keys;
++    path->num_keys = scope.num_keys;
++    path->singleton = scope.singleton;
++    path->flags |= WBEMPATH_INFO_V2_COMPLIANT | WBEMPATH_INFO_CIM_COMPLIANT;
++    LeaveCriticalSection( &path->cs );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI path_GetScope(
+@@ -1112,8 +1486,19 @@ static HRESULT WINAPI path_GetScope(
+     LPWSTR pszClass,
+     IWbemPathKeyList **pKeyList)
+ {
+-    FIXME("%p, %lu, %p, %p, %p\n", iface, uIndex, puClassNameBufSize, pszClass, pKeyList);
+-    return E_NOTIMPL;
++    struct path *path = impl_from_IWbemPath( iface );
++    HRESULT hr;
++
++    TRACE("%p, %lu, %p, %p, %p\n", iface, uIndex, puClassNameBufSize, pszClass, pKeyList);
++
++    if (uIndex) return WBEM_E_INVALID_PARAMETER;
++
++    EnterCriticalSection( &path->cs );
++    if (!path->class) hr = WBEM_E_INVALID_PARAMETER;
++    else hr = copy_text( path->class, puClassNameBufSize, pszClass );
++    if (hr == S_OK && pKeyList) hr = WbemPathKeyList_create( iface, (void **)pKeyList );
++    LeaveCriticalSection( &path->cs );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI path_GetScopeAsText(
+@@ -1122,23 +1507,61 @@ static HRESULT WINAPI path_GetScopeAsText(
+     ULONG *puTextBufSize,
+     LPWSTR pszText)
+ {
+-    FIXME("%p, %lu, %p, %p\n", iface, uIndex, puTextBufSize, pszText);
+-    return E_NOTIMPL;
++    struct path *path = impl_from_IWbemPath( iface );
++    HRESULT hr = WBEM_E_INVALID_PARAMETER;
++    WCHAR *text;
++    int len;
++
++    TRACE("%p, %lu, %p, %p\n", iface, uIndex, puTextBufSize, pszText);
++
++    if (uIndex || !puTextBufSize) return WBEM_E_INVALID_PARAMETER;
++
++    EnterCriticalSection( &path->cs );
++    if (path->class)
++    {
++        if (!(text = build_path( path, WBEMPATH_GET_RELATIVE_ONLY, &len ))) hr = WBEM_E_OUT_OF_MEMORY;
++        else hr = copy_text( text, puTextBufSize, pszText );
++        free( text );
++    }
++    LeaveCriticalSection( &path->cs );
++    return hr;
++}
++
++static void delete_class( struct path *path )
++{
++    remove_all_keys( path );
++    free( path->class );
++    path->class = NULL;
++    path->len_class = 0;
+ }
+ 
+ static HRESULT WINAPI path_RemoveScope(
+     IWbemPath *iface,
+     ULONG uIndex)
+ {
+-    FIXME("%p, %lu\n", iface, uIndex);
+-    return E_NOTIMPL;
++    struct path *path = impl_from_IWbemPath( iface );
++    HRESULT hr = S_OK;
++
++    TRACE("%p, %lu\n", iface, uIndex);
++
++    EnterCriticalSection( &path->cs );
++    if (uIndex || !path->class) hr = WBEM_E_INVALID_PARAMETER;
++    else delete_class( path );
++    LeaveCriticalSection( &path->cs );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI path_RemoveAllScopes(
+     IWbemPath *iface)
+ {
+-    FIXME("%p\n", iface);
+-    return E_NOTIMPL;
++    struct path *path = impl_from_IWbemPath( iface );
++
++    TRACE("%p\n", iface);
++
++    EnterCriticalSection( &path->cs );
++    delete_class( path );
++    LeaveCriticalSection( &path->cs );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI path_SetClassName(
+@@ -1216,25 +1639,52 @@ static HRESULT WINAPI path_CreateClassPart(
+     LONG lFlags,
+     LPCWSTR Name)
+ {
+-    FIXME("%p, %#lx, %s\n", iface, lFlags, debugstr_w(Name));
+-    return E_NOTIMPL;
++    struct path *path = impl_from_IWbemPath( iface );
++    HRESULT hr;
++
++    TRACE("%p, %#lx, %s\n", iface, lFlags, debugstr_w(Name));
++
++    if (lFlags || !Name) return WBEM_E_INVALID_PARAMETER;
++
++    EnterCriticalSection( &path->cs );
++    if ((hr = IWbemPath_SetClassName( iface, Name )) == S_OK) remove_all_keys( path );
++    LeaveCriticalSection( &path->cs );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI path_DeleteClassPart(
+     IWbemPath *iface,
+     LONG lFlags)
+ {
+-    FIXME("%p, %#lx\n", iface, lFlags);
+-    return E_NOTIMPL;
++    TRACE("%p, %#lx\n", iface, lFlags);
++
++    if (lFlags) return WBEM_E_INVALID_PARAMETER;
++    return IWbemPath_RemoveAllScopes( iface );
+ }
+ 
+-static BOOL WINAPI path_IsRelative(
+-    IWbemPath *iface,
+-    LPWSTR wszMachine,
+-    LPWSTR wszNamespace)
++static BOOL is_local_server( const struct path *path, const WCHAR *machine )
++{
++    if (!path->server || !path->server[0] || !wcscmp( path->server, L"." )) return TRUE;
++    return machine && !wcsicmp( path->server, machine );
++}
++
++/* Tells whether the path is in the namespace, or below it if that is allowed. */
++static BOOL is_in_namespace( const struct path *path, const WCHAR *name, BOOL below )
+ {
+-    FIXME("%p, %s, %s\n", iface, debugstr_w(wszMachine), debugstr_w(wszNamespace));
+-    return FALSE;
++    unsigned int i;
++
++    for (i = 0; i < path->num_namespaces; i++)
++    {
++        UINT len;
++
++        while (is_slash( *name )) name++;
++        if (!*name) return below;
++        for (len = 0; name[len] && !is_slash( name[len] ); len++) {}
++        if (len != path->len_namespaces[i] || wcsnicmp( path->namespaces[i], name, len )) return FALSE;
++        name += len;
++    }
++    while (is_slash( *name )) name++;
++    return !*name;
+ }
+ 
+ static BOOL WINAPI path_IsRelativeOrChild(
+@@ -1243,24 +1693,65 @@ static BOOL WINAPI path_IsRelativeOrChild(
+     LPWSTR wszNamespace,
+     LONG lFlags)
+ {
+-    FIXME("%p, %s, %s, %#lx\n", iface, debugstr_w(wszMachine), debugstr_w(wszNamespace), lFlags);
+-    return FALSE;
++    struct path *path = impl_from_IWbemPath( iface );
++    BOOL ret;
++
++    TRACE("%p, %s, %s, %#lx\n", iface, debugstr_w(wszMachine), debugstr_w(wszNamespace), lFlags);
++
++    if (lFlags || !wszMachine || !wszNamespace) return FALSE;
++
++    EnterCriticalSection( &path->cs );
++    ret = is_local_server( path, wszMachine ) && (!path->num_namespaces || is_in_namespace( path, wszNamespace, TRUE ));
++    LeaveCriticalSection( &path->cs );
++    return ret;
++}
++
++static BOOL WINAPI path_IsRelative(
++    IWbemPath *iface,
++    LPWSTR wszMachine,
++    LPWSTR wszNamespace)
++{
++    struct path *path = impl_from_IWbemPath( iface );
++    BOOL ret;
++
++    TRACE("%p, %s, %s\n", iface, debugstr_w(wszMachine), debugstr_w(wszNamespace));
++
++    if (!wszMachine || !wszNamespace) return FALSE;
++
++    EnterCriticalSection( &path->cs );
++    ret = is_local_server( path, wszMachine ) && (!path->num_namespaces || is_in_namespace( path, wszNamespace, FALSE ));
++    LeaveCriticalSection( &path->cs );
++    return ret;
+ }
+ 
+ static BOOL WINAPI path_IsLocal(
+     IWbemPath *iface,
+     LPCWSTR wszMachine)
+ {
+-    FIXME("%p, %s\n", iface, debugstr_w(wszMachine));
+-    return FALSE;
++    struct path *path = impl_from_IWbemPath( iface );
++    BOOL ret;
++
++    TRACE("%p, %s\n", iface, debugstr_w(wszMachine));
++
++    EnterCriticalSection( &path->cs );
++    ret = is_local_server( path, wszMachine );
++    LeaveCriticalSection( &path->cs );
++    return ret;
+ }
+ 
+ static BOOL WINAPI path_IsSameClassName(
+     IWbemPath *iface,
+     LPCWSTR wszClass)
+ {
+-    FIXME("%p, %s\n", iface, debugstr_w(wszClass));
+-    return FALSE;
++    struct path *path = impl_from_IWbemPath( iface );
++    BOOL ret;
++
++    TRACE("%p, %s\n", iface, debugstr_w(wszClass));
++
++    EnterCriticalSection( &path->cs );
++    ret = path->class && wszClass && !wcsicmp( path->class, wszClass );
++    LeaveCriticalSection( &path->cs );
++    return ret;
+ }
+ 
+ static const struct IWbemPathVtbl path_vtbl =
+diff --git a/dlls/wmiutils/tests/Makefile.in b/dlls/wmiutils/tests/Makefile.in
+index 685a695a..5588d602 100644
+--- a/dlls/wmiutils/tests/Makefile.in
++++ b/dlls/wmiutils/tests/Makefile.in
+@@ -1,5 +1,5 @@
+ TESTDLL   = wmiutils.dll
+-IMPORTS   = ole32 uuid
++IMPORTS   = oleaut32 ole32 uuid
+ 
+ SOURCES = \
+ 	path.c
+diff --git a/dlls/wmiutils/tests/path.c b/dlls/wmiutils/tests/path.c
+index 2c641dbf..15ac2ccf 100644
+--- a/dlls/wmiutils/tests/path.c
++++ b/dlls/wmiutils/tests/path.c
+@@ -70,7 +70,6 @@ static void test_IWbemPath_SetText(void)
+         const WCHAR *path;
+         ULONG        mode;
+         HRESULT      ret;
+-        BOOL         todo;
+     } test[] =
+     {
+         { path1, 0, WBEM_E_INVALID_PARAMETER },
+@@ -89,15 +88,15 @@ static void test_IWbemPath_SetText(void)
+         { path7, WBEMPATH_CREATE_ACCEPT_RELATIVE, S_OK },
+         { path7, WBEMPATH_CREATE_ACCEPT_ABSOLUTE, S_OK },
+         { path7, WBEMPATH_CREATE_ACCEPT_ALL, S_OK },
+-        { path7, WBEMPATH_TREAT_SINGLE_IDENT_AS_NS, WBEM_E_INVALID_PARAMETER, TRUE },
++        { path7, WBEMPATH_TREAT_SINGLE_IDENT_AS_NS, WBEM_E_INVALID_PARAMETER },
+         { path7, WBEMPATH_TREAT_SINGLE_IDENT_AS_NS + 1, S_OK },
+         { path8, WBEMPATH_CREATE_ACCEPT_RELATIVE, S_OK },
+-        { path8, WBEMPATH_CREATE_ACCEPT_ABSOLUTE, WBEM_E_INVALID_PARAMETER, TRUE },
++        { path8, WBEMPATH_CREATE_ACCEPT_ABSOLUTE, WBEM_E_INVALID_PARAMETER },
+         { path8, WBEMPATH_CREATE_ACCEPT_ALL, S_OK },
+-        { path8, WBEMPATH_TREAT_SINGLE_IDENT_AS_NS, WBEM_E_INVALID_PARAMETER, TRUE },
++        { path8, WBEMPATH_TREAT_SINGLE_IDENT_AS_NS, WBEM_E_INVALID_PARAMETER },
+         { path8, WBEMPATH_TREAT_SINGLE_IDENT_AS_NS + 1, S_OK },
+         { path9, WBEMPATH_CREATE_ACCEPT_ABSOLUTE, S_OK },
+-        { path10, WBEMPATH_CREATE_ACCEPT_ABSOLUTE, WBEM_E_INVALID_PARAMETER, TRUE },
++        { path10, WBEMPATH_CREATE_ACCEPT_ABSOLUTE, WBEM_E_INVALID_PARAMETER },
+         { path11, WBEMPATH_CREATE_ACCEPT_ABSOLUTE, S_OK },
+         { path15, WBEMPATH_CREATE_ACCEPT_ALL, S_OK }
+     };
+@@ -116,8 +115,7 @@ static void test_IWbemPath_SetText(void)
+     for (i = 0; i < ARRAY_SIZE(test); i++)
+     {
+         hr = IWbemPath_SetText( path, test[i].mode, test[i].path );
+-        todo_wine_if (test[i].todo)
+-            ok( hr == test[i].ret, "%u got %#lx\n", i, hr );
++        ok( hr == test[i].ret, "%u got %#lx\n", i, hr );
+ 
+         if (test[i].ret == S_OK)
+         {
+@@ -183,8 +181,8 @@ static void test_IWbemPath_GetText(void)
+     memset( buf, 0x55, sizeof(buf) );
+     hr = IWbemPath_GetText( path, WBEMPATH_GET_SERVER_TOO, &len, buf );
+     ok( hr == S_OK, "got %#lx\n", hr );
+-    todo_wine ok( !buf[0], "unexpected buffer contents %s\n", wine_dbgstr_w(buf) );
+-    todo_wine ok( len == 1, "unexpected length %lu\n", len );
++    ok( !buf[0], "unexpected buffer contents %s\n", wine_dbgstr_w(buf) );
++    ok( len == 1, "unexpected length %lu\n", len );
+ 
+     hr = IWbemPath_SetText( path, WBEMPATH_CREATE_ACCEPT_ALL, path8 );
+     ok( hr == S_OK, "got %#lx\n", hr );
+@@ -854,6 +852,307 @@ static void test_IWbemPath_marshal(void)
+     IWbemPath_Release( path );
+ }
+ 
++static void test_paths(void)
++{
++    static const struct
++    {
++        const WCHAR *path;
++        ULONG mode;
++        HRESULT hr;
++        const WCHAR *text;     /* with server and namespace */
++        const WCHAR *relative;
++        const WCHAR *class;
++        ULONG namespaces;
++        ULONG keys;
++        ULONGLONG info;
++    }
++    tests[] =
++    {
++        /* slashes, colons and commas in the values of keys */
++        { L"CIM_DataFile.Name='C:\\\\Windows\\\\a,b.txt'", WBEMPATH_CREATE_ACCEPT_ALL, S_OK,
++          L"\\\\.:CIM_DataFile.Name=\"C:\\\\Windows\\\\a,b.txt\"", L"CIM_DataFile.Name=\"C:\\\\Windows\\\\a,b.txt\"", L"CIM_DataFile", 0, 1,
++          WBEMPATH_INFO_ANON_LOCAL_MACHINE | WBEMPATH_INFO_IS_INST_REF },
++        { L"root\\cimv2:CIM_DataFile='C:\\\\x'", WBEMPATH_CREATE_ACCEPT_ALL, S_OK,
++          L"\\\\.\\root\\cimv2:CIM_DataFile=\"C:\\\\x\"", L"CIM_DataFile=\"C:\\\\x\"", L"CIM_DataFile", 2, 1,
++          WBEMPATH_INFO_ANON_LOCAL_MACHINE | WBEMPATH_INFO_IS_INST_REF | WBEMPATH_INFO_HAS_IMPLIED_KEY },
++        { L"//server/root/cimv2:A.b=\"x\\\"y=,.\",c=-5,d=0x1F,e=TRUE", WBEMPATH_CREATE_ACCEPT_ALL, S_OK,
++          L"\\\\server\\root\\cimv2:A.b=\"x\\\"y=,.\",c=-5,d=31,e=TRUE", L"A.b=\"x\\\"y=,.\",c=-5,d=31,e=TRUE", L"A", 2, 4,
++          WBEMPATH_INFO_HAS_MACHINE_NAME | WBEMPATH_INFO_IS_INST_REF | WBEMPATH_INFO_IS_COMPOUND | WBEMPATH_INFO_PATH_HAD_SERVER },
++        { L":Win32_OperatingSystem=@", WBEMPATH_CREATE_ACCEPT_ALL, S_OK,
++          L"\\\\.:Win32_OperatingSystem=@", L"Win32_OperatingSystem=@", L"Win32_OperatingSystem", 0, 0,
++          WBEMPATH_INFO_ANON_LOCAL_MACHINE | WBEMPATH_INFO_IS_INST_REF | WBEMPATH_INFO_CONTAINS_SINGLETON |
++          WBEMPATH_INFO_IS_SINGLETON },
++        { L"root", WBEMPATH_CREATE_ACCEPT_ALL | WBEMPATH_TREAT_SINGLE_IDENT_AS_NS, S_OK, L"\\\\.\\root", L"", NULL, 1, 0,
++          WBEMPATH_INFO_ANON_LOCAL_MACHINE | WBEMPATH_INFO_SERVER_NAMESPACE_ONLY },
++        { L"root", WBEMPATH_CREATE_ACCEPT_ALL, S_OK, L"\\\\.:root", L"root", L"root", 0, 0,
++          WBEMPATH_INFO_ANON_LOCAL_MACHINE | WBEMPATH_INFO_IS_CLASS_REF },
++        { L"A.b", WBEMPATH_CREATE_ACCEPT_ALL, WBEM_E_INVALID_PARAMETER },
++        { L"A.", WBEMPATH_CREATE_ACCEPT_ALL, WBEM_E_INVALID_PARAMETER },
++        { L"A.b=1,", WBEMPATH_CREATE_ACCEPT_ALL, WBEM_E_INVALID_PARAMETER },
++        { L"A.b=\"x", WBEMPATH_CREATE_ACCEPT_ALL, WBEM_E_INVALID_PARAMETER },
++        { L"A.b=\"x\"y", WBEMPATH_CREATE_ACCEPT_ALL, WBEM_E_INVALID_PARAMETER },
++        { L"A.=1", WBEMPATH_CREATE_ACCEPT_ALL, WBEM_E_INVALID_PARAMETER },
++        { L"A=", WBEMPATH_CREATE_ACCEPT_ALL, WBEM_E_INVALID_PARAMETER },
++        { L"..", WBEMPATH_CREATE_ACCEPT_ALL, WBEM_E_INVALID_PARAMETER },
++    };
++    const ULONGLONG mask = WBEMPATH_INFO_V1_COMPLIANT | WBEMPATH_INFO_V2_COMPLIANT | WBEMPATH_INFO_CIM_COMPLIANT |
++                           WBEMPATH_INFO_HAS_SUBSCOPES;
++    IWbemPathKeyList *keys;
++    ULONG len, count, i;
++    ULONGLONG info;
++    IWbemPath *path;
++    WCHAR buf[128];
++    HRESULT hr;
++
++    if (!(path = create_path())) return;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context( "%s", wine_dbgstr_w(tests[i].path) );
++
++        hr = IWbemPath_SetText( path, tests[i].mode, tests[i].path );
++        ok( hr == tests[i].hr, "got %#lx\n", hr );
++        if (tests[i].hr != S_OK)
++        {
++            winetest_pop_context();
++            continue;
++        }
++
++        len = ARRAY_SIZE(buf);
++        hr = IWbemPath_GetText( path, WBEMPATH_GET_SERVER_TOO, &len, buf );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( !lstrcmpW( buf, tests[i].text ), "got %s\n", wine_dbgstr_w(buf) );
++
++        buf[0] = 0;
++        len = ARRAY_SIZE(buf);
++        hr = IWbemPath_GetText( path, WBEMPATH_GET_RELATIVE_ONLY, &len, buf );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( !lstrcmpW( buf, tests[i].relative ), "got %s\n", wine_dbgstr_w(buf) );
++
++        count = 0xdeadbeef;
++        hr = IWbemPath_GetNamespaceCount( path, &count );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( count == tests[i].namespaces, "got %lu\n", count );
++
++        info = 0;
++        hr = IWbemPath_GetInfo( path, 0, &info );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( (info & ~mask) == tests[i].info, "got %s\n", wine_dbgstr_longlong(info & ~mask) );
++
++        count = 0xdeadbeef;
++        hr = IWbemPath_GetScopeCount( path, &count );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( count == (tests[i].class ? 1 : 0), "got %lu\n", count );
++
++        len = ARRAY_SIZE(buf);
++        hr = IWbemPath_GetClassName( path, &len, buf );
++        keys = NULL;
++        if (tests[i].class)
++        {
++            ok( hr == S_OK, "got %#lx\n", hr );
++            ok( !lstrcmpW( buf, tests[i].class ), "got %s\n", wine_dbgstr_w(buf) );
++            hr = IWbemPath_GetKeyList( path, &keys );
++            ok( hr == S_OK, "got %#lx\n", hr );
++            count = 0xdeadbeef;
++            hr = IWbemPathKeyList_GetCount( keys, &count );
++            ok( hr == S_OK, "got %#lx\n", hr );
++            ok( count == tests[i].keys, "got %lu\n", count );
++            IWbemPathKeyList_Release( keys );
++        }
++        else
++        {
++            ok( hr == WBEM_E_INVALID_OBJECT_PATH, "got %#lx\n", hr );
++            hr = IWbemPath_GetKeyList( path, &keys );
++            ok( hr == WBEM_E_INVALID_PARAMETER, "got %#lx\n", hr );
++        }
++        winetest_pop_context();
++    }
++    IWbemPath_Release( path );
++}
++
++static void check_keys( IWbemPathKeyList *keys, const WCHAR *quoted, const WCHAR *plain, int line )
++{
++    WCHAR buf[128];
++    ULONG len = 0;
++    HRESULT hr;
++
++    hr = IWbemPathKeyList_GetText( keys, WBEMPATH_QUOTEDTEXT, &len, NULL );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( len == lstrlenW( quoted ) + 1, "got %lu\n", len );
++    len = ARRAY_SIZE(buf);
++    hr = IWbemPathKeyList_GetText( keys, WBEMPATH_QUOTEDTEXT, &len, buf );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( !lstrcmpW( buf, quoted ), "got %s\n", wine_dbgstr_w(buf) );
++    len = ARRAY_SIZE(buf);
++    hr = IWbemPathKeyList_GetText( keys, 0, &len, buf );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( !lstrcmpW( buf, plain ), "got %s\n", wine_dbgstr_w(buf) );
++}
++#define CHECK_KEYS(a,b,c) check_keys(a,b,c,__LINE__)
++
++static void test_IWbemPathKeyList(void)
++{
++    ULONG name_len, value_len, type, count;
++    WCHAR name[32], value[32];
++    IWbemPathKeyList *keys;
++    ULONGLONG info, number;
++    IWbemPath *path;
++    VARIANT var;
++    LONG value32;
++    HRESULT hr;
++
++    if (!(path = create_path())) return;
++
++    hr = IWbemPath_CreateClassPart( path, 0, L"Win32_Test" );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IWbemPath_GetKeyList( path, &keys );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    CHECK_KEYS( keys, L"", L"" );
++
++    hr = IWbemPathKeyList_SetKey( keys, L"Name", 0, CIM_STRING, (void *)L"a\\b" );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    CHECK_KEYS( keys, L"Name=\"a\\\\b\"", L"Name=a\\b" );
++    value32 = 3;
++    hr = IWbemPathKeyList_SetKey( keys, L"Number", 0, CIM_SINT32, &value32 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    V_VT( &var ) = VT_BOOL;
++    V_BOOL( &var ) = VARIANT_TRUE;
++    hr = IWbemPathKeyList_SetKey2( keys, L"Flag", 0, CIM_BOOLEAN, &var );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    CHECK_KEYS( keys, L"Name=\"a\\\\b\",Number=3,Flag=TRUE", L"Name=a\\b,Number=3,Flag=TRUE" );
++    hr = IWbemPathKeyList_SetKey( keys, L"NAME", 0, CIM_STRING, (void *)L"c" );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    count = 0;
++    hr = IWbemPathKeyList_GetCount( keys, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( count == 3, "got %lu\n", count );
++    info = 0;
++    hr = IWbemPathKeyList_GetInfo( keys, 0, &info );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( info == WBEMPATH_INFO_IS_COMPOUND, "got %s\n", wine_dbgstr_longlong(info) );
++
++    /* the sizes only */
++    name_len = value_len = 0;
++    type = 0xdeadbeef;
++    hr = IWbemPathKeyList_GetKey( keys, 0, 0, &name_len, NULL, &value_len, NULL, &type );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( name_len == 5, "got %lu\n", name_len );
++    ok( value_len == 2, "got %lu\n", value_len );
++    ok( type == CIM_STRING, "got %lu\n", type );
++    name_len = ARRAY_SIZE(name);
++    value_len = ARRAY_SIZE(value);
++    hr = IWbemPathKeyList_GetKey( keys, 0, 0, &name_len, name, &value_len, value, &type );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !lstrcmpiW( name, L"Name" ), "got %s\n", wine_dbgstr_w(name) );
++    ok( !lstrcmpW( value, L"c" ), "got %s\n", wine_dbgstr_w(value) );
++    name_len = ARRAY_SIZE(name);
++    value_len = sizeof(number);
++    number = 0;
++    hr = IWbemPathKeyList_GetKey( keys, 1, 0, &name_len, name, &value_len, &number, &type );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( type == CIM_SINT32, "got %lu\n", type );
++    ok( number == 3, "got %s\n", wine_dbgstr_longlong(number) );
++    name_len = ARRAY_SIZE(name);
++    V_VT( &var ) = VT_EMPTY;
++    hr = IWbemPathKeyList_GetKey2( keys, 1, 0, &name_len, name, &var, &type );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !lstrcmpW( name, L"Number" ), "got %s\n", wine_dbgstr_w(name) );
++    ok( V_VT( &var ) == VT_I4 && V_I4( &var ) == 3, "got %s\n", wine_dbgstr_variant(&var) );
++    hr = IWbemPathKeyList_GetKey2( keys, 0, 0, NULL, NULL, &var, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( V_VT( &var ) == VT_BSTR && !lstrcmpW( V_BSTR( &var ), L"c" ), "got %s\n", wine_dbgstr_variant(&var) );
++    VariantClear( &var );
++    hr = IWbemPathKeyList_GetKey( keys, 3, 0, NULL, NULL, NULL, NULL, &type );
++    ok( hr == WBEM_E_INVALID_PARAMETER, "got %#lx\n", hr );
++
++    hr = IWbemPathKeyList_RemoveKey( keys, L"number", 0 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IWbemPathKeyList_RemoveKey( keys, L"number", 0 );
++    ok( FAILED( hr ), "got %#lx\n", hr );
++
++    /* a key without a name replaces all others */
++    hr = IWbemPathKeyList_SetKey( keys, NULL, 0, CIM_STRING, (void *)L"d" );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    CHECK_KEYS( keys, L"\"d\"", L"d" );
++    info = 0;
++    hr = IWbemPathKeyList_GetInfo( keys, 0, &info );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( info == WBEMPATH_INFO_HAS_IMPLIED_KEY, "got %s\n", wine_dbgstr_longlong(info) );
++
++    hr = IWbemPathKeyList_MakeSingleton( keys, TRUE );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    name_len = ARRAY_SIZE(name);
++    hr = IWbemPath_GetText( path, WBEMPATH_GET_RELATIVE_ONLY, &name_len, name );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !lstrcmpW( name, L"Win32_Test=@" ), "got %s\n", wine_dbgstr_w(name) );
++    hr = IWbemPathKeyList_MakeSingleton( keys, FALSE );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    name_len = ARRAY_SIZE(name);
++    hr = IWbemPath_GetText( path, WBEMPATH_GET_RELATIVE_ONLY, &name_len, name );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !lstrcmpW( name, L"Win32_Test" ), "got %s\n", wine_dbgstr_w(name) );
++    IWbemPathKeyList_Release( keys );
++
++    /* scopes */
++    lstrcpyW( value, L"Other.Id=7" );
++    hr = IWbemPath_SetScopeFromText( path, 0, value );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    name_len = ARRAY_SIZE(name);
++    keys = NULL;
++    hr = IWbemPath_GetScope( path, 0, &name_len, name, &keys );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !lstrcmpW( name, L"Other" ), "got %s\n", wine_dbgstr_w(name) );
++    CHECK_KEYS( keys, L"Id=7", L"Id=7" );
++    IWbemPathKeyList_Release( keys );
++    name_len = ARRAY_SIZE(name);
++    hr = IWbemPath_GetScopeAsText( path, 0, &name_len, name );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !lstrcmpW( name, L"Other.Id=7" ), "got %s\n", wine_dbgstr_w(name) );
++    hr = IWbemPath_GetScope( path, 1, &name_len, name, &keys );
++    ok( FAILED( hr ), "got %#lx\n", hr );
++    ok( IWbemPath_IsSameClassName( path, L"OTHER" ), "got FALSE\n" );
++    ok( !IWbemPath_IsSameClassName( path, L"Another" ), "got TRUE\n" );
++    hr = IWbemPath_RemoveScope( path, 0 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    count = 1;
++    hr = IWbemPath_GetScopeCount( path, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !count, "got %lu\n", count );
++    ok( !IWbemPath_IsSameClassName( path, L"Other" ), "got TRUE\n" );
++
++    IWbemPath_Release( path );
++}
++
++static void test_IWbemPath_IsRelative(void)
++{
++    static WCHAR computer[] = L"computer", root[] = L"root", cimv2[] = L"root\\CIMV2", ms[] = L"root\\cimv2\\ms";
++    IWbemPath *path;
++    HRESULT hr;
++
++    if (!(path = create_path())) return;
++
++    hr = IWbemPath_SetText( path, WBEMPATH_CREATE_ACCEPT_ALL, L"\\\\.\\root\\cimv2:Win32_Test" );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( IWbemPath_IsLocal( path, computer ), "got FALSE\n" );
++    ok( IWbemPath_IsRelative( path, computer, cimv2 ), "got FALSE\n" );
++    ok( !IWbemPath_IsRelative( path, computer, root ), "got TRUE\n" );
++    ok( !IWbemPath_IsRelative( path, computer, ms ), "got TRUE\n" );
++    ok( IWbemPath_IsRelativeOrChild( path, computer, cimv2, 0 ), "got FALSE\n" );
++    ok( IWbemPath_IsRelativeOrChild( path, computer, root, 0 ), "got FALSE\n" );
++    ok( !IWbemPath_IsRelativeOrChild( path, computer, ms, 0 ), "got TRUE\n" );
++
++    hr = IWbemPath_SetServer( path, L"other" );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !IWbemPath_IsLocal( path, computer ), "got TRUE\n" );
++    ok( !IWbemPath_IsRelative( path, computer, cimv2 ), "got TRUE\n" );
++    hr = IWbemPath_SetServer( path, L"COMPUTER" );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( IWbemPath_IsLocal( path, computer ), "got FALSE\n" );
++    ok( IWbemPath_IsRelative( path, computer, cimv2 ), "got FALSE\n" );
++
++    IWbemPath_Release( path );
++}
++
+ START_TEST (path)
+ {
+     CoInitialize( NULL );
+@@ -870,6 +1169,9 @@ START_TEST (path)
+     test_IWbemPath_RemoveNamespaceAt();
+     test_IWbemPath_SetNamespaceAt();
+     test_IWbemPath_marshal();
++    test_paths();
++    test_IWbemPathKeyList();
++    test_IWbemPath_IsRelative();
+ 
+     CoUninitialize();
+ }
+diff --git a/include/wmiutils.idl b/include/wmiutils.idl
+index 5753c97d..3851f943 100644
+--- a/include/wmiutils.idl
++++ b/include/wmiutils.idl
+@@ -61,6 +61,12 @@ typedef [v1_enum] enum tag_WBEM_GET_TEXT_FLAGS
+     WBEMPATH_GET_ORIGINAL                   = 0x20
+ } tag_WBEM_GET_TEXT_FLAGS;
+ 
++typedef [v1_enum] enum tag_WBEM_GET_KEY_FLAGS
++{
++    WBEMPATH_TEXT       = 0x1,
++    WBEMPATH_QUOTEDTEXT = 0x2
++} tag_WBEM_GET_KEY_FLAGS;
++
+ [
+     local,
+     object,
+-- 
+2.43.0
+
