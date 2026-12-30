@@ -1,0 +1,4108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 11:04:28 +0000
+Subject: [PATCH] windows.storage: Implement FileIO, PathIO, stream references,
+ copies and transactions.
+
+Streams in memory can be cloned, and give views at a position.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/appxdeploymentclient/result.c     | 100 ++-
+ dlls/appxdeploymentclient/vector.h     |  12 +
+ dlls/appxdeploymentclient/wait.c       | 135 ++++
+ dlls/shcore/Makefile.in                |   3 +-
+ dlls/shcore/streams.c                  | 105 ---
+ dlls/windows.storage/Makefile.in       |   6 +-
+ dlls/windows.storage/classes.idl       |   3 +
+ dlls/windows.storage/fileio.c          | 938 +++++++++++++++++++++++++
+ dlls/windows.storage/item.c            | 331 ++++++++-
+ dlls/windows.storage/main.c            |   6 +
+ dlls/windows.storage/private.h         |  19 +
+ dlls/windows.storage/reference.c       | 764 ++++++++++++++++++++
+ dlls/windows.storage/streams.c         | 172 +++--
+ dlls/windows.storage/tests/Makefile.in |   1 +
+ dlls/windows.storage/tests/files.c     | 876 +++++++++++++++++++++++
+ include/winbase.h                      |   1 +
+ include/windows.storage.idl            |  73 ++
+ 17 files changed, 3361 insertions(+), 184 deletions(-)
+ create mode 100644 dlls/appxdeploymentclient/wait.c
+ create mode 100644 dlls/windows.storage/fileio.c
+ create mode 100644 dlls/windows.storage/reference.c
+ create mode 100644 dlls/windows.storage/tests/files.c
+
+diff --git a/dlls/appxdeploymentclient/result.c b/dlls/appxdeploymentclient/result.c
+index 493aa55c..337288da 100644
+--- a/dlls/appxdeploymentclient/result.c
++++ b/dlls/appxdeploymentclient/result.c
+@@ -35,8 +35,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(appx);
+ 
+-/* What is quick enough is done at once; it's an asynchronous operation only by its interface. The interfaces for all types
+- * of results have the same layout, apart from the parameter of GetResults(). */
++/* What is quick enough is done at once; it's an asynchronous operation only by its interface. Anything else runs in a thread
++ * of the pool. The interfaces for all types of results have the same layout, apart from the parameter of GetResults(). */
+ 
+ struct operation
+ {
+@@ -45,9 +45,13 @@ struct operation
+     LONG                          ref;
+     const GUID                   *iid;
+     enum result_type              type;
++    SRWLOCK                       lock;
++    AsyncStatus                   status;
+     HRESULT                       hr;
+     UINT64                        value;
+-    LONG                          completed_set;
++    result_callback               callback;
++    void                         *context;
++    BOOL                          completed_set;
+     IAsyncOperationCompletedHandler_IInspectable *completed;
+     IUnknown                     *progress;
+ };
+@@ -123,13 +127,22 @@ static HRESULT WINAPI operation_put_Completed( IAsyncOperation_IInspectable *ifa
+                                                IAsyncOperationCompletedHandler_IInspectable *handler )
+ {
+     struct operation *impl = impl_from_IAsyncOperation_IInspectable( iface );
++    AsyncStatus status;
+ 
+     TRACE( "iface %p, handler %p.\n", iface, handler );
+ 
+-    if (InterlockedExchange( &impl->completed_set, TRUE )) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
+-    if (!(impl->completed = handler)) return S_OK;
+-    IAsyncOperationCompletedHandler_IInspectable_AddRef( handler );
+-    IAsyncOperationCompletedHandler_IInspectable_Invoke( handler, iface, FAILED(impl->hr) ? Error : Completed );
++    AcquireSRWLockExclusive( &impl->lock );
++    if (impl->completed_set)
++    {
++        ReleaseSRWLockExclusive( &impl->lock );
++        return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    }
++    impl->completed_set = TRUE;
++    if ((impl->completed = handler)) IAsyncOperationCompletedHandler_IInspectable_AddRef( handler );
++    status = impl->status;
++    ReleaseSRWLockExclusive( &impl->lock );
++
++    if (handler && status != Started) IAsyncOperationCompletedHandler_IInspectable_Invoke( handler, iface, status );
+     return S_OK;
+ }
+ 
+@@ -138,7 +151,9 @@ static HRESULT WINAPI operation_get_Completed( IAsyncOperation_IInspectable *ifa
+ {
+     struct operation *impl = impl_from_IAsyncOperation_IInspectable( iface );
+ 
++    AcquireSRWLockShared( &impl->lock );
+     if ((*handler = impl->completed)) IAsyncOperationCompletedHandler_IInspectable_AddRef( *handler );
++    ReleaseSRWLockShared( &impl->lock );
+     return S_OK;
+ }
+ 
+@@ -146,6 +161,7 @@ static HRESULT WINAPI operation_GetResults( IAsyncOperation_IInspectable *iface,
+ {
+     struct operation *impl = impl_from_IAsyncOperation_IInspectable( iface );
+ 
++    if (ReadAcquire( (LONG *)&impl->status ) == Started) return E_ILLEGAL_METHOD_CALL;
+     if (FAILED(impl->hr)) return impl->hr;
+     switch (impl->type)
+     {
+@@ -184,7 +200,7 @@ static const IAsyncOperation_IInspectableVtbl operation_vtbl =
+     operation_GetResults,
+ };
+ 
+-/* All has been done when a handler for the progress can be set, so that it is never called. */
++/* The progress isn't reported. */
+ static HRESULT WINAPI operation_put_Progress( IAsyncOperation_IInspectable *iface, IUnknown *handler )
+ {
+     struct operation *impl = impl_from_IAsyncOperation_IInspectable( iface );
+@@ -277,13 +293,15 @@ static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
+ 
+ static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
+ {
+-    *status = FAILED(impl_from_IAsyncInfo( iface )->hr) ? Error : Completed;
++    *status = ReadAcquire( (LONG *)&impl_from_IAsyncInfo( iface )->status );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *hr )
+ {
+-    *hr = impl_from_IAsyncInfo( iface )->hr;
++    struct operation *impl = impl_from_IAsyncInfo( iface );
++
++    *hr = ReadAcquire( (LONG *)&impl->status ) == Started ? S_OK : impl->hr;
+     return S_OK;
+ }
+ 
+@@ -294,7 +312,7 @@ static HRESULT WINAPI info_Cancel( IAsyncInfo *iface )
+ 
+ static HRESULT WINAPI info_Close( IAsyncInfo *iface )
+ {
+-    return S_OK;
++    return ReadAcquire( (LONG *)&impl_from_IAsyncInfo( iface )->status ) == Started ? E_ILLEGAL_STATE_CHANGE : S_OK;
+ }
+ 
+ static const IAsyncInfoVtbl info_vtbl =
+@@ -330,12 +348,12 @@ HRESULT result_create( const GUID *iid, enum result_type type, HRESULT hr, UINT6
+     impl->iid = iid;
+     impl->type = type;
+     impl->hr = FAILED(hr) ? hr : S_OK;
++    impl->status = FAILED(hr) ? Error : Completed;
+     impl->value = value;
+     *operation = &impl->IAsyncOperation_IInspectable_iface;
+     return S_OK;
+ }
+ 
+-
+ HRESULT result_create_with_progress( const GUID *iid, enum result_type type, HRESULT hr, UINT64 value, void **operation )
+ {
+     if (FAILED(hr = result_create( iid, type, hr, value, operation ))) return hr;
+@@ -343,3 +361,61 @@ HRESULT result_create_with_progress( const GUID *iid, enum result_type type, HRE
+         (const IAsyncOperation_IInspectableVtbl *)&operation_progress_vtbl;
+     return S_OK;
+ }
++
++static void CALLBACK operation_run( TP_CALLBACK_INSTANCE *instance, void *context )
++{
++    IAsyncOperationCompletedHandler_IInspectable *handler;
++    struct operation *impl = context;
++    HRESULT hr, init;
++    UINT64 value = 0;
++
++    CallbackMayRunLong( instance );
++    init = CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    hr = impl->callback( impl->context, &value );
++
++    AcquireSRWLockExclusive( &impl->lock );
++    impl->hr = FAILED(hr) ? hr : S_OK;
++    impl->value = value;
++    WriteRelease( (LONG *)&impl->status, FAILED(hr) ? Error : Completed );
++    if ((handler = impl->completed)) IAsyncOperationCompletedHandler_IInspectable_AddRef( handler );
++    ReleaseSRWLockExclusive( &impl->lock );
++
++    if (handler)
++    {
++        IAsyncOperationCompletedHandler_IInspectable_Invoke( handler, &impl->IAsyncOperation_IInspectable_iface,
++                                                             FAILED(hr) ? Error : Completed );
++        IAsyncOperationCompletedHandler_IInspectable_Release( handler );
++    }
++    IAsyncOperation_IInspectable_Release( &impl->IAsyncOperation_IInspectable_iface );
++    if (SUCCEEDED(init)) CoUninitialize();
++}
++
++HRESULT result_create_async( const GUID *iid, enum result_type type, BOOL progress, result_callback callback, void *context,
++                             void **operation )
++{
++    struct operation *impl;
++    UINT64 value = 0;
++    HRESULT hr;
++
++    if (progress) hr = result_create_with_progress( iid, type, S_OK, 0, operation );
++    else hr = result_create( iid, type, S_OK, 0, operation );
++    if (FAILED(hr))
++    {
++        /* the context has to be freed */
++        callback( context, &value );
++        free_value( type, value );
++        return hr;
++    }
++    impl = impl_from_IAsyncOperation_IInspectable( *operation );
++    impl->status = Started;
++    impl->callback = callback;
++    impl->context = context;
++    IAsyncOperation_IInspectable_AddRef( &impl->IAsyncOperation_IInspectable_iface );
++    if (!TrySubmitThreadpoolCallback( operation_run, impl, NULL ))
++    {
++        IAsyncOperation_IInspectable_Release( &impl->IAsyncOperation_IInspectable_iface );
++        impl->hr = callback( context, &impl->value );
++        impl->status = FAILED(impl->hr) ? Error : Completed;
++    }
++    return S_OK;
++}
+diff --git a/dlls/appxdeploymentclient/vector.h b/dlls/appxdeploymentclient/vector.h
+index 48627748..000123de 100644
+--- a/dlls/appxdeploymentclient/vector.h
++++ b/dlls/appxdeploymentclient/vector.h
+@@ -53,4 +53,16 @@ extern HRESULT result_create( const GUID *iid, enum result_type type, HRESULT hr
+ /* the same for IAsyncOperationWithProgress and IAsyncActionWithProgress */
+ extern HRESULT result_create_with_progress( const GUID *iid, enum result_type type, HRESULT hr, UINT64 value, void **operation );
+ 
++/* The callback is called from another thread, and has to free the context. */
++typedef HRESULT (*result_callback)( void *context, UINT64 *value );
++extern HRESULT result_create_async( const GUID *iid, enum result_type type, BOOL progress, result_callback callback, void *context,
++                                    void **operation );
++
++/* wait.c */
++
++/* waiter_create() returns a handler that is to be given to put_Completed(), and waiter_wait() gets the result of that.
++ * It returns the error of the operation, and frees the handler. */
++extern IAsyncOperationCompletedHandler_boolean *waiter_create( const GUID *iid );
++extern HRESULT waiter_wait( IAsyncOperationCompletedHandler_boolean *iface, HRESULT hr, IUnknown *operation );
++
+ #endif
+diff --git a/dlls/appxdeploymentclient/wait.c b/dlls/appxdeploymentclient/wait.c
+new file mode 100644
+index 00000000..a5b4b448
+--- /dev/null
++++ b/dlls/appxdeploymentclient/wait.c
+@@ -0,0 +1,135 @@
++/*
++ * Waiting for asynchronous operations
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "activation.h"
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#include "vector.h"
++
++/* Waits for the end of an operation, whatever its type is: the handlers of all of them look the same. */
++struct waiter
++{
++    IAsyncOperationCompletedHandler_boolean IAsyncOperationCompletedHandler_boolean_iface;
++    LONG        ref;
++    const GUID *iid;
++    HANDLE      event;
++};
++
++static inline struct waiter *impl_from_handler( IAsyncOperationCompletedHandler_boolean *iface )
++{
++    return CONTAINING_RECORD( iface, struct waiter, IAsyncOperationCompletedHandler_boolean_iface );
++}
++
++static HRESULT WINAPI waiter_QueryInterface( IAsyncOperationCompletedHandler_boolean *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl_from_handler( iface )->iid ))
++    {
++        IAsyncOperationCompletedHandler_boolean_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI waiter_AddRef( IAsyncOperationCompletedHandler_boolean *iface )
++{
++    return InterlockedIncrement( &impl_from_handler( iface )->ref );
++}
++
++static ULONG WINAPI waiter_Release( IAsyncOperationCompletedHandler_boolean *iface )
++{
++    struct waiter *impl = impl_from_handler( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        CloseHandle( impl->event );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI waiter_Invoke( IAsyncOperationCompletedHandler_boolean *iface, IAsyncOperation_boolean *operation, AsyncStatus status )
++{
++    SetEvent( impl_from_handler( iface )->event );
++    return S_OK;
++}
++
++static const IAsyncOperationCompletedHandler_booleanVtbl waiter_vtbl =
++{
++    waiter_QueryInterface,
++    waiter_AddRef,
++    waiter_Release,
++    /* IAsyncOperationCompletedHandler<boolean> methods */
++    waiter_Invoke,
++};
++
++IAsyncOperationCompletedHandler_boolean *waiter_create( const GUID *iid )
++{
++    struct waiter *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->IAsyncOperationCompletedHandler_boolean_iface.lpVtbl = &waiter_vtbl;
++    impl->ref = 1;
++    impl->iid = iid;
++    if (!(impl->event = CreateEventW( NULL, TRUE, FALSE, NULL )))
++    {
++        free( impl );
++        return NULL;
++    }
++    return &impl->IAsyncOperationCompletedHandler_boolean_iface;
++}
++
++HRESULT waiter_wait( IAsyncOperationCompletedHandler_boolean *iface, HRESULT hr, IUnknown *operation )
++{
++    struct waiter *impl = impl_from_handler( iface );
++    IAsyncInfo *info;
++    DWORD index;
++
++    if (SUCCEEDED(hr))
++    {
++        /* Calls from other apartments have to get through, as the operation may need them. */
++        hr = WaitForSingleObject( impl->event, 0 ) ? CoWaitForMultipleHandles( COWAIT_DEFAULT, INFINITE, 1, &impl->event, &index ) : S_OK;
++        if (FAILED(hr))
++        {
++            WaitForSingleObject( impl->event, INFINITE );
++            hr = S_OK;
++        }
++        if (SUCCEEDED(IUnknown_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info )))
++        {
++            AsyncStatus status = Completed;
++            HRESULT error = S_OK;
++
++            IAsyncInfo_get_Status( info, &status );
++            if (status == Error) hr = SUCCEEDED(IAsyncInfo_get_ErrorCode( info, &error )) && FAILED(error) ? error : E_FAIL;
++            else if (status == Canceled) hr = E_ABORT;
++            IAsyncInfo_Release( info );
++        }
++    }
++    IAsyncOperationCompletedHandler_boolean_Release( iface );
++    return hr;
++}
+diff --git a/dlls/shcore/Makefile.in b/dlls/shcore/Makefile.in
+index 0d7a70bd..8b36b0b6 100644
+--- a/dlls/shcore/Makefile.in
++++ b/dlls/shcore/Makefile.in
+@@ -7,4 +7,5 @@ PARENTSRC = ../appxdeploymentclient
+ SOURCES = \
+ 	main.c \
+ 	result.c \
+-	streams.c
++	streams.c \
++	wait.c
+diff --git a/dlls/shcore/streams.c b/dlls/shcore/streams.c
+index dbdf17c1..aedcba33 100644
+--- a/dlls/shcore/streams.c
++++ b/dlls/shcore/streams.c
+@@ -789,111 +789,6 @@ static struct buffer *buffer_create( UINT32 capacity )
+     return impl;
+ }
+ 
+-/* Waits for the end of an operation, whatever its type is: the handlers of all of them look the same. */
+-struct waiter
+-{
+-    IAsyncOperationCompletedHandler_boolean IAsyncOperationCompletedHandler_boolean_iface;
+-    LONG        ref;
+-    const GUID *iid;
+-    HANDLE      event;
+-};
+-
+-static inline struct waiter *impl_from_handler( IAsyncOperationCompletedHandler_boolean *iface )
+-{
+-    return CONTAINING_RECORD( iface, struct waiter, IAsyncOperationCompletedHandler_boolean_iface );
+-}
+-
+-static HRESULT WINAPI waiter_QueryInterface( IAsyncOperationCompletedHandler_boolean *iface, REFIID iid, void **out )
+-{
+-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl_from_handler( iface )->iid ))
+-    {
+-        IAsyncOperationCompletedHandler_boolean_AddRef( iface );
+-        *out = iface;
+-        return S_OK;
+-    }
+-    *out = NULL;
+-    return E_NOINTERFACE;
+-}
+-
+-static ULONG WINAPI waiter_AddRef( IAsyncOperationCompletedHandler_boolean *iface )
+-{
+-    return InterlockedIncrement( &impl_from_handler( iface )->ref );
+-}
+-
+-static ULONG WINAPI waiter_Release( IAsyncOperationCompletedHandler_boolean *iface )
+-{
+-    struct waiter *impl = impl_from_handler( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
+-
+-    if (!ref)
+-    {
+-        CloseHandle( impl->event );
+-        free( impl );
+-    }
+-    return ref;
+-}
+-
+-static HRESULT WINAPI waiter_Invoke( IAsyncOperationCompletedHandler_boolean *iface, IAsyncOperation_boolean *operation, AsyncStatus status )
+-{
+-    SetEvent( impl_from_handler( iface )->event );
+-    return S_OK;
+-}
+-
+-static const IAsyncOperationCompletedHandler_booleanVtbl waiter_vtbl =
+-{
+-    waiter_QueryInterface,
+-    waiter_AddRef,
+-    waiter_Release,
+-    /* IAsyncOperationCompletedHandler<boolean> methods */
+-    waiter_Invoke,
+-};
+-
+-static IAsyncOperationCompletedHandler_boolean *waiter_create( const GUID *iid )
+-{
+-    struct waiter *impl;
+-
+-    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+-    impl->IAsyncOperationCompletedHandler_boolean_iface.lpVtbl = &waiter_vtbl;
+-    impl->ref = 1;
+-    impl->iid = iid;
+-    if (!(impl->event = CreateEventW( NULL, TRUE, FALSE, NULL )))
+-    {
+-        free( impl );
+-        return NULL;
+-    }
+-    return &impl->IAsyncOperationCompletedHandler_boolean_iface;
+-}
+-
+-static HRESULT waiter_wait( IAsyncOperationCompletedHandler_boolean *iface, HRESULT hr, IUnknown *operation )
+-{
+-    struct waiter *impl = impl_from_handler( iface );
+-    IAsyncInfo *info;
+-    DWORD index;
+-
+-    if (SUCCEEDED(hr))
+-    {
+-        /* Calls from other apartments have to get through, as the operation may need them. */
+-        hr = WaitForSingleObject( impl->event, 0 ) ? CoWaitForMultipleHandles( COWAIT_DEFAULT, INFINITE, 1, &impl->event, &index ) : S_OK;
+-        if (FAILED(hr))
+-        {
+-            WaitForSingleObject( impl->event, INFINITE );
+-            hr = S_OK;
+-        }
+-        if (SUCCEEDED(IUnknown_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info )))
+-        {
+-            AsyncStatus status = Completed;
+-            HRESULT error = S_OK;
+-
+-            IAsyncInfo_get_Status( info, &status );
+-            if (status == Error) hr = SUCCEEDED(IAsyncInfo_get_ErrorCode( info, &error )) && FAILED(error) ? error : E_FAIL;
+-            else if (status == Canceled) hr = E_ABORT;
+-            IAsyncInfo_Release( info );
+-        }
+-    }
+-    IAsyncOperationCompletedHandler_boolean_Release( iface );
+-    return hr;
+-}
+-
+ /* An IStream on top of a random access stream */
+ struct com_stream
+ {
+diff --git a/dlls/windows.storage/Makefile.in b/dlls/windows.storage/Makefile.in
+index fe66516b..df7a8176 100644
+--- a/dlls/windows.storage/Makefile.in
++++ b/dlls/windows.storage/Makefile.in
+@@ -1,13 +1,17 @@
+ MODULE    = windows.storage.dll
+ IMPORTS   = shlwapi shell32 shcore advapi32 combase kernelbase
++DELAYIMPORTS = urlmon
+ PARENTSRC = ../appxdeploymentclient
+ 
+ SOURCES = \
+ 	async.c \
+ 	async_private.idl \
+ 	classes.idl \
++	fileio.c \
+ 	item.c \
+ 	main.c \
++	reference.c \
+ 	result.c \
+ 	streams.c \
+-	vector.c
++	vector.c \
++	wait.c
+diff --git a/dlls/windows.storage/classes.idl b/dlls/windows.storage/classes.idl
+index ea96382c..4c3bb937 100644
+--- a/dlls/windows.storage/classes.idl
++++ b/dlls/windows.storage/classes.idl
+@@ -30,11 +30,14 @@ import "windows.system.idl";
+ import "windows.storage.idl";
+ 
+ namespace Windows.Storage {
++    runtimeclass FileIO;
++    runtimeclass PathIO;
+     runtimeclass StorageFile;
+     runtimeclass StorageFolder;
+ }
+ 
+ namespace Windows.Storage.Streams {
++    runtimeclass RandomAccessStream;
+     runtimeclass RandomAccessStreamReference;
+     runtimeclass InMemoryRandomAccessStream;
+ }
+diff --git a/dlls/windows.storage/fileio.c b/dlls/windows.storage/fileio.c
+new file mode 100644
+index 00000000..1d412862
+--- /dev/null
++++ b/dlls/windows.storage/fileio.c
+@@ -0,0 +1,938 @@
++/*
++ * Windows.Storage.FileIO and PathIO
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "vector.h"
++
++#include "roapi.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(storage);
++
++/* The files are read and written at once; the operations have ended when they are returned. */
++
++/* Text in files. UTF-16 is always written with a byte order mark, UTF-8 never. When reading, a mark takes precedence over
++ * the default, but not over what the program asked for. */
++
++enum encoding
++{
++    ENCODING_UTF8 = UnicodeEncoding_Utf8,
++    ENCODING_UTF16LE = UnicodeEncoding_Utf16LE,
++    ENCODING_UTF16BE = UnicodeEncoding_Utf16BE,
++    ENCODING_DEFAULT,
++};
++
++static const BYTE bom_utf8[] = { 0xef, 0xbb, 0xbf }, bom_utf16le[] = { 0xff, 0xfe }, bom_utf16be[] = { 0xfe, 0xff };
++
++static HRESULT get_storage_file_path( IStorageFile *file, WCHAR **path )
++{
++    IStorageItem *item;
++    HSTRING str = NULL;
++    HRESULT hr;
++
++    *path = NULL;
++    if (!file) return E_POINTER;
++    if (FAILED(hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item ))) return hr;
++    if (SUCCEEDED(hr = IStorageItem_get_Path( item, &str )))
++    {
++        if (!(*path = wcsdup( WindowsGetStringRawBuffer( str, NULL ) ))) hr = E_OUTOFMEMORY;
++        WindowsDeleteString( str );
++    }
++    IStorageItem_Release( item );
++    return hr;
++}
++
++/* There are two more bytes than the size says, which are zero. */
++static HRESULT read_file( const WCHAR *path, BYTE **data, UINT32 *size )
++{
++    LARGE_INTEGER file_size;
++    HRESULT hr = S_OK;
++    HANDLE file;
++    DWORD read;
++
++    *data = NULL;
++    *size = 0;
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
++    if (!GetFileSizeEx( file, &file_size )) hr = HRESULT_FROM_WIN32( GetLastError() );
++    else if (file_size.QuadPart > MAXLONG - sizeof(WCHAR)) hr = E_OUTOFMEMORY;
++    else if (!(*data = calloc( 1, file_size.QuadPart + sizeof(WCHAR) ))) hr = E_OUTOFMEMORY;
++    else if (!ReadFile( file, *data, file_size.QuadPart, &read, NULL )) hr = HRESULT_FROM_WIN32( GetLastError() );
++    else *size = read;
++    CloseHandle( file );
++    if (FAILED(hr))
++    {
++        free( *data );
++        *data = NULL;
++    }
++    return hr;
++}
++
++static HRESULT write_all( HANDLE file, const void *data, UINT32 size )
++{
++    DWORD written;
++
++    if (!size) return S_OK;
++    if (!WriteFile( file, data, size, &written, NULL )) return HRESULT_FROM_WIN32( GetLastError() );
++    return written == size ? S_OK : HRESULT_FROM_WIN32( ERROR_DISK_FULL );
++}
++
++static HRESULT open_for_writing( const WCHAR *path, HANDLE *file )
++{
++    *file = CreateFileW( path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0 );
++    return *file == INVALID_HANDLE_VALUE ? HRESULT_FROM_WIN32( GetLastError() ) : S_OK;
++}
++
++static HRESULT write_file( const WCHAR *path, const void *data, UINT32 size )
++{
++    HANDLE file;
++    HRESULT hr;
++
++    if (FAILED(hr = open_for_writing( path, &file ))) return hr;
++    if (SUCCEEDED(hr = write_all( file, data, size )) && !SetEndOfFile( file )) hr = HRESULT_FROM_WIN32( GetLastError() );
++    CloseHandle( file );
++    return hr;
++}
++
++static enum encoding detect_encoding( const BYTE *data, UINT32 size )
++{
++    if (size >= sizeof(bom_utf16le) && !memcmp( data, bom_utf16le, sizeof(bom_utf16le) )) return ENCODING_UTF16LE;
++    if (size >= sizeof(bom_utf16be) && !memcmp( data, bom_utf16be, sizeof(bom_utf16be) )) return ENCODING_UTF16BE;
++    return ENCODING_UTF8;
++}
++
++static HRESULT decode_text( const BYTE *data, UINT32 size, enum encoding encoding, WCHAR **text, UINT32 *len )
++{
++    UINT32 i;
++
++    *text = NULL;
++    *len = 0;
++    if (encoding == ENCODING_DEFAULT) encoding = detect_encoding( data, size );
++    if (encoding == ENCODING_UTF8)
++    {
++        if (size >= sizeof(bom_utf8) && !memcmp( data, bom_utf8, sizeof(bom_utf8) ))
++        {
++            data += sizeof(bom_utf8);
++            size -= sizeof(bom_utf8);
++        }
++        if (size && !(*len = MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, size, NULL, 0 )))
++            return HRESULT_FROM_WIN32( GetLastError() );
++        if (!(*text = malloc( (*len + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++        MultiByteToWideChar( CP_UTF8, 0, (const char *)data, size, *text, *len );
++    }
++    else
++    {
++        if (detect_encoding( data, size ) == encoding)
++        {
++            data += sizeof(bom_utf16le);
++            size -= sizeof(bom_utf16le);
++        }
++        if (size % sizeof(WCHAR)) return HRESULT_FROM_WIN32( ERROR_NO_UNICODE_TRANSLATION );
++        *len = size / sizeof(WCHAR);
++        if (!(*text = malloc( (*len + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++        memcpy( *text, data, size );
++        if (encoding == ENCODING_UTF16BE) for (i = 0; i < *len; i++) (*text)[i] = _byteswap_ushort( (*text)[i] );
++    }
++    (*text)[*len] = 0;
++    return S_OK;
++}
++
++static HRESULT read_text( const WCHAR *path, enum encoding encoding, WCHAR **text, UINT32 *len )
++{
++    UINT32 size;
++    HRESULT hr;
++    BYTE *data;
++
++    *text = NULL;
++    if (FAILED(hr = read_file( path, &data, &size ))) return hr;
++    hr = decode_text( data, size, encoding, text, len );
++    free( data );
++    return hr;
++}
++
++static HRESULT write_text( const WCHAR *path, const WCHAR *text, UINT32 len, enum encoding encoding, BOOL append )
++{
++    LARGE_INTEGER size = {{0}}, zero = {{0}};
++    BYTE start[2], *data = NULL;
++    HRESULT hr = S_OK;
++    HANDLE file;
++    DWORD count;
++    UINT32 i;
++
++    if (FAILED(hr = open_for_writing( path, &file ))) return hr;
++    if (append && !GetFileSizeEx( file, &size )) hr = HRESULT_FROM_WIN32( GetLastError() );
++    if (SUCCEEDED(hr) && encoding == ENCODING_DEFAULT)
++    {
++        /* keep the encoding of what is there */
++        encoding = ENCODING_UTF8;
++        if (size.QuadPart && ReadFile( file, start, sizeof(start), &count, NULL )) encoding = detect_encoding( start, count );
++    }
++    if (SUCCEEDED(hr) && !SetFilePointerEx( file, zero, NULL, append ? FILE_END : FILE_BEGIN ))
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++    if (SUCCEEDED(hr) && !size.QuadPart)
++    {
++        if (encoding == ENCODING_UTF16LE) hr = write_all( file, bom_utf16le, sizeof(bom_utf16le) );
++        else if (encoding == ENCODING_UTF16BE) hr = write_all( file, bom_utf16be, sizeof(bom_utf16be) );
++    }
++    if (SUCCEEDED(hr) && len)
++    {
++        if (encoding == ENCODING_UTF8)
++        {
++            count = WideCharToMultiByte( CP_UTF8, 0, text, len, NULL, 0, NULL, NULL );
++            if (!(data = malloc( count ))) hr = E_OUTOFMEMORY;
++            else WideCharToMultiByte( CP_UTF8, 0, text, len, (char *)data, count, NULL, NULL );
++        }
++        else
++        {
++            count = len * sizeof(WCHAR);
++            if (!(data = malloc( count ))) hr = E_OUTOFMEMORY;
++            else if (encoding == ENCODING_UTF16LE) memcpy( data, text, count );
++            else for (i = 0; i < len; i++) ((WCHAR *)data)[i] = _byteswap_ushort( text[i] );
++        }
++        if (SUCCEEDED(hr)) hr = write_all( file, data, count );
++        free( data );
++    }
++    if (SUCCEEDED(hr) && !SetEndOfFile( file )) hr = HRESULT_FROM_WIN32( GetLastError() );
++    CloseHandle( file );
++    return hr;
++}
++
++/* Every line ends with CR LF. */
++static HRESULT write_lines( const WCHAR *path, IIterable_HSTRING *lines, enum encoding encoding, BOOL append )
++{
++    UINT32 len, size = 0, capacity = 0;
++    WCHAR *text = NULL, *new_text;
++    IIterator_HSTRING *iterator;
++    boolean valid = FALSE;
++    const WCHAR *str;
++    HSTRING line;
++    HRESULT hr;
++
++    if (!lines) return E_POINTER;
++    if (FAILED(hr = IIterable_HSTRING_First( lines, &iterator ))) return hr;
++    for (hr = IIterator_HSTRING_get_HasCurrent( iterator, &valid ); SUCCEEDED(hr) && valid;
++         hr = IIterator_HSTRING_MoveNext( iterator, &valid ))
++    {
++        line = NULL;
++        if (FAILED(hr = IIterator_HSTRING_get_Current( iterator, &line ))) break;
++        str = WindowsGetStringRawBuffer( line, &len );
++        if (len > MAXLONG / 4 - size)
++        {
++            hr = E_OUTOFMEMORY;
++        }
++        else if (size + len + 2 > capacity)
++        {
++            capacity = max( size + len + 2, capacity * 2 );
++            if (!(new_text = realloc( text, capacity * sizeof(WCHAR) ))) hr = E_OUTOFMEMORY;
++            else text = new_text;
++        }
++        if (SUCCEEDED(hr))
++        {
++            memcpy( text + size, str, len * sizeof(WCHAR) );
++            size += len;
++            text[size++] = '\r';
++            text[size++] = '\n';
++        }
++        WindowsDeleteString( line );
++        if (FAILED(hr)) break;
++    }
++    IIterator_HSTRING_Release( iterator );
++    if (SUCCEEDED(hr)) hr = write_text( path, text, size, encoding, append );
++    free( text );
++    return hr;
++}
++
++static HRESULT read_lines( const WCHAR *path, enum encoding encoding, IInspectable **lines )
++{
++    static const struct vector_iids iids =
++        { &IID_IVector_HSTRING, &IID_IVectorView_HSTRING, &IID_IIterable_HSTRING, &IID_IIterator_HSTRING };
++    WCHAR *text, *line, *end;
++    HSTRING str;
++    UINT32 len;
++    HRESULT hr;
++
++    *lines = NULL;
++    if (FAILED(hr = read_text( path, encoding, &text, &len ))) return hr;
++    if (SUCCEEDED(hr = vector_create( &iids, TRUE, lines )))
++    {
++        for (line = text; line < text + len; line = end)
++        {
++            for (end = line; end < text + len && *end != '\r' && *end != '\n'; end++) ;
++            if (FAILED(hr = WindowsCreateString( line, end - line, &str ))) break;
++            hr = vector_append( *lines, str );
++            WindowsDeleteString( str );
++            if (FAILED(hr)) break;
++            if (end < text + len) end += end[0] == '\r' && end[1] == '\n' ? 2 : 1;
++        }
++        if (FAILED(hr))
++        {
++            IInspectable_Release( *lines );
++            *lines = NULL;
++        }
++    }
++    free( text );
++    return hr;
++}
++
++static HRESULT get_buffer_data( IBuffer *buffer, BYTE **data )
++{
++    IBufferByteAccess *access;
++    HRESULT hr;
++
++    if (FAILED(hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access ))) return hr;
++    hr = IBufferByteAccess_Buffer( access, data );
++    IBufferByteAccess_Release( access );
++    return hr;
++}
++
++static HRESULT read_buffer( const WCHAR *path, IBuffer **buffer )
++{
++    IBufferFactory *factory;
++    HSTRING_HEADER header;
++    BYTE *data, *dst;
++    HSTRING str;
++    UINT32 size;
++    HRESULT hr;
++
++    *buffer = NULL;
++    if (FAILED(hr = read_file( path, &data, &size ))) return hr;
++    WindowsCreateStringReference( RuntimeClass_Windows_Storage_Streams_Buffer,
++                                  ARRAY_SIZE(RuntimeClass_Windows_Storage_Streams_Buffer) - 1, &header, &str );
++    if (SUCCEEDED(hr = RoGetActivationFactory( str, &IID_IBufferFactory, (void **)&factory )))
++    {
++        if (SUCCEEDED(hr = IBufferFactory_Create( factory, size, buffer )))
++        {
++            if (SUCCEEDED(hr = get_buffer_data( *buffer, &dst )))
++            {
++                if (size) memcpy( dst, data, size );
++                hr = IBuffer_put_Length( *buffer, size );
++            }
++            if (FAILED(hr))
++            {
++                IBuffer_Release( *buffer );
++                *buffer = NULL;
++            }
++        }
++        IBufferFactory_Release( factory );
++    }
++    free( data );
++    return hr;
++}
++
++static HRESULT write_buffer( const WCHAR *path, IBuffer *buffer )
++{
++    UINT32 size;
++    HRESULT hr;
++    BYTE *data;
++
++    if (!buffer) return E_POINTER;
++    if (FAILED(hr = IBuffer_get_Length( buffer, &size ))) return hr;
++    if (FAILED(hr = get_buffer_data( buffer, &data ))) return hr;
++    return write_file( path, data, size );
++}
++
++/* The functions below get the result of looking up the path, and free it. */
++
++static HRESULT action_result( HRESULT hr, WCHAR *path, IAsyncAction **operation )
++{
++    free( path );
++    return result_create( &IID_IAsyncAction, RESULT_NONE, hr, 0, (void **)operation );
++}
++
++static HRESULT start_read_text( HRESULT hr, WCHAR *path, enum encoding encoding, IAsyncOperation_HSTRING **operation )
++{
++    WCHAR *text = NULL;
++    HSTRING str = NULL;
++    UINT32 len;
++
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = read_text( path, encoding, &text, &len ))) hr = WindowsCreateString( text, len, &str );
++    free( text );
++    free( path );
++    return result_create( &IID_IAsyncOperation_HSTRING, RESULT_STRING, hr, (ULONG_PTR)str, (void **)operation );
++}
++
++static HRESULT start_write_text( HRESULT hr, WCHAR *path, HSTRING contents, enum encoding encoding, BOOL append,
++                                 IAsyncAction **operation )
++{
++    UINT32 len;
++    const WCHAR *text = WindowsGetStringRawBuffer( contents, &len );
++
++    if (SUCCEEDED(hr)) hr = write_text( path, text, len, encoding, append );
++    return action_result( hr, path, operation );
++}
++
++static HRESULT start_read_lines( HRESULT hr, WCHAR *path, enum encoding encoding, IAsyncOperation_IVector_HSTRING **operation )
++{
++    IInspectable *lines = NULL;
++
++    if (SUCCEEDED(hr)) hr = read_lines( path, encoding, &lines );
++    free( path );
++    return result_create( &IID_IAsyncOperation_IVector_HSTRING, RESULT_OBJECT, hr, (ULONG_PTR)lines, (void **)operation );
++}
++
++static HRESULT start_write_lines( HRESULT hr, WCHAR *path, IIterable_HSTRING *lines, enum encoding encoding, BOOL append,
++                                  IAsyncAction **operation )
++{
++    if (SUCCEEDED(hr)) hr = write_lines( path, lines, encoding, append );
++    return action_result( hr, path, operation );
++}
++
++static HRESULT start_read_buffer( HRESULT hr, WCHAR *path, IAsyncOperation_IBuffer **operation )
++{
++    IBuffer *buffer = NULL;
++
++    if (SUCCEEDED(hr)) hr = read_buffer( path, &buffer );
++    free( path );
++    return result_create( &IID_IAsyncOperation_IBuffer, RESULT_OBJECT, hr, (ULONG_PTR)buffer, (void **)operation );
++}
++
++static BOOL is_valid_encoding( UnicodeEncoding encoding )
++{
++    return encoding == UnicodeEncoding_Utf8 || encoding == UnicodeEncoding_Utf16LE || encoding == UnicodeEncoding_Utf16BE;
++}
++
++struct io_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IFileIOStatics     IFileIOStatics_iface;
++    IPathIOStatics     IPathIOStatics_iface;
++};
++
++static struct io_statics file_io_statics, path_io_statics;
++
++static inline struct io_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct io_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct io_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (impl == &file_io_statics && IsEqualGUID( iid, &IID_IFileIOStatics )) *out = &impl->IFileIOStatics_iface;
++    else if (impl == &path_io_statics && IsEqualGUID( iid, &IID_IPathIOStatics )) *out = &impl->IPathIOStatics_iface;
++    else
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( file_io, IFileIOStatics, struct io_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI file_io_ReadTextAsync( IFileIOStatics *iface, IStorageFile *file, IAsyncOperation_HSTRING **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, operation %p.\n", iface, file, operation );
++
++    hr = get_storage_file_path( file, &path );
++    return start_read_text( hr, path, ENCODING_DEFAULT, operation );
++}
++
++static HRESULT WINAPI file_io_ReadTextWithEncodingAsync( IFileIOStatics *iface, IStorageFile *file, UnicodeEncoding encoding,
++                                                         IAsyncOperation_HSTRING **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, encoding %d, operation %p.\n", iface, file, encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_storage_file_path( file, &path );
++    return start_read_text( hr, path, (enum encoding)encoding, operation );
++}
++
++static HRESULT WINAPI file_io_WriteTextAsync( IFileIOStatics *iface, IStorageFile *file, HSTRING contents,
++                                              IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, contents %s, operation %p.\n", iface, file, debugstr_hstring( contents ), operation );
++
++    hr = get_storage_file_path( file, &path );
++    return start_write_text( hr, path, contents, ENCODING_DEFAULT, FALSE, operation );
++}
++
++static HRESULT WINAPI file_io_WriteTextWithEncodingAsync( IFileIOStatics *iface, IStorageFile *file, HSTRING contents, UnicodeEncoding encoding,
++                                                          IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, contents %s, encoding %d, operation %p.\n", iface, file, debugstr_hstring( contents ), encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_storage_file_path( file, &path );
++    return start_write_text( hr, path, contents, (enum encoding)encoding, FALSE, operation );
++}
++
++static HRESULT WINAPI file_io_AppendTextAsync( IFileIOStatics *iface, IStorageFile *file, HSTRING contents,
++                                               IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, contents %s, operation %p.\n", iface, file, debugstr_hstring( contents ), operation );
++
++    hr = get_storage_file_path( file, &path );
++    return start_write_text( hr, path, contents, ENCODING_DEFAULT, TRUE, operation );
++}
++
++static HRESULT WINAPI file_io_AppendTextWithEncodingAsync( IFileIOStatics *iface, IStorageFile *file, HSTRING contents, UnicodeEncoding encoding,
++                                                           IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, contents %s, encoding %d, operation %p.\n", iface, file, debugstr_hstring( contents ), encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_storage_file_path( file, &path );
++    return start_write_text( hr, path, contents, (enum encoding)encoding, TRUE, operation );
++}
++
++static HRESULT WINAPI file_io_ReadLinesAsync( IFileIOStatics *iface, IStorageFile *file,
++                                              IAsyncOperation_IVector_HSTRING **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, operation %p.\n", iface, file, operation );
++
++    hr = get_storage_file_path( file, &path );
++    return start_read_lines( hr, path, ENCODING_DEFAULT, operation );
++}
++
++static HRESULT WINAPI file_io_ReadLinesWithEncodingAsync( IFileIOStatics *iface, IStorageFile *file, UnicodeEncoding encoding,
++                                                          IAsyncOperation_IVector_HSTRING **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, encoding %d, operation %p.\n", iface, file, encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_storage_file_path( file, &path );
++    return start_read_lines( hr, path, (enum encoding)encoding, operation );
++}
++
++static HRESULT WINAPI file_io_WriteLinesAsync( IFileIOStatics *iface, IStorageFile *file, IIterable_HSTRING *lines,
++                                               IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, lines %p, operation %p.\n", iface, file, lines, operation );
++
++    hr = get_storage_file_path( file, &path );
++    return start_write_lines( hr, path, lines, ENCODING_DEFAULT, FALSE, operation );
++}
++
++static HRESULT WINAPI file_io_WriteLinesWithEncodingAsync( IFileIOStatics *iface, IStorageFile *file, IIterable_HSTRING *lines, UnicodeEncoding encoding,
++                                                           IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, lines %p, encoding %d, operation %p.\n", iface, file, lines, encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_storage_file_path( file, &path );
++    return start_write_lines( hr, path, lines, (enum encoding)encoding, FALSE, operation );
++}
++
++static HRESULT WINAPI file_io_AppendLinesAsync( IFileIOStatics *iface, IStorageFile *file, IIterable_HSTRING *lines,
++                                                IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, lines %p, operation %p.\n", iface, file, lines, operation );
++
++    hr = get_storage_file_path( file, &path );
++    return start_write_lines( hr, path, lines, ENCODING_DEFAULT, TRUE, operation );
++}
++
++static HRESULT WINAPI file_io_AppendLinesWithEncodingAsync( IFileIOStatics *iface, IStorageFile *file, IIterable_HSTRING *lines, UnicodeEncoding encoding,
++                                                            IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, lines %p, encoding %d, operation %p.\n", iface, file, lines, encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_storage_file_path( file, &path );
++    return start_write_lines( hr, path, lines, (enum encoding)encoding, TRUE, operation );
++}
++
++static HRESULT WINAPI file_io_ReadBufferAsync( IFileIOStatics *iface, IStorageFile *file, IAsyncOperation_IBuffer **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, operation %p.\n", iface, file, operation );
++
++    hr = get_storage_file_path( file, &path );
++    return start_read_buffer( hr, path, operation );
++}
++
++static HRESULT WINAPI file_io_WriteBufferAsync( IFileIOStatics *iface, IStorageFile *file, IBuffer *buffer,
++                                                IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, buffer %p, operation %p.\n", iface, file, buffer, operation );
++
++    hr = get_storage_file_path( file, &path );
++    return action_result( FAILED(hr) ? hr : write_buffer( path, buffer ), path, operation );
++}
++
++static HRESULT WINAPI file_io_WriteBytesAsync( IFileIOStatics *iface, IStorageFile *file, UINT32 size, BYTE *buffer,
++                                               IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p, size %u, buffer %p, operation %p.\n", iface, file, size, buffer, operation );
++
++    hr = get_storage_file_path( file, &path );
++    return action_result( FAILED(hr) ? hr : write_file( path, buffer, size ), path, operation );
++}
++
++static const IFileIOStaticsVtbl file_io_vtbl =
++{
++    file_io_QueryInterface,
++    file_io_AddRef,
++    file_io_Release,
++    /* IInspectable methods */
++    file_io_GetIids,
++    file_io_GetRuntimeClassName,
++    file_io_GetTrustLevel,
++    /* IFileIOStatics methods */
++    file_io_ReadTextAsync,
++    file_io_ReadTextWithEncodingAsync,
++    file_io_WriteTextAsync,
++    file_io_WriteTextWithEncodingAsync,
++    file_io_AppendTextAsync,
++    file_io_AppendTextWithEncodingAsync,
++    file_io_ReadLinesAsync,
++    file_io_ReadLinesWithEncodingAsync,
++    file_io_WriteLinesAsync,
++    file_io_WriteLinesWithEncodingAsync,
++    file_io_AppendLinesAsync,
++    file_io_AppendLinesWithEncodingAsync,
++    file_io_ReadBufferAsync,
++    file_io_WriteBufferAsync,
++    file_io_WriteBytesAsync,
++};
++
++DEFINE_IINSPECTABLE( path_io, IPathIOStatics, struct io_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI path_io_ReadTextAsync( IPathIOStatics *iface, HSTRING name, IAsyncOperation_HSTRING **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, operation %p.\n", iface, debugstr_hstring( name ), operation );
++
++    hr = get_file_path( name, &path );
++    return start_read_text( hr, path, ENCODING_DEFAULT, operation );
++}
++
++static HRESULT WINAPI path_io_ReadTextWithEncodingAsync( IPathIOStatics *iface, HSTRING name, UnicodeEncoding encoding,
++                                                         IAsyncOperation_HSTRING **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, encoding %d, operation %p.\n", iface, debugstr_hstring( name ), encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_file_path( name, &path );
++    return start_read_text( hr, path, (enum encoding)encoding, operation );
++}
++
++static HRESULT WINAPI path_io_WriteTextAsync( IPathIOStatics *iface, HSTRING name, HSTRING contents, IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, contents %s, operation %p.\n", iface, debugstr_hstring( name ), debugstr_hstring( contents ), operation );
++
++    hr = get_file_path( name, &path );
++    return start_write_text( hr, path, contents, ENCODING_DEFAULT, FALSE, operation );
++}
++
++static HRESULT WINAPI path_io_WriteTextWithEncodingAsync( IPathIOStatics *iface, HSTRING name, HSTRING contents, UnicodeEncoding encoding,
++                                                          IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, contents %s, encoding %d, operation %p.\n", iface, debugstr_hstring( name ), debugstr_hstring( contents ), encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_file_path( name, &path );
++    return start_write_text( hr, path, contents, (enum encoding)encoding, FALSE, operation );
++}
++
++static HRESULT WINAPI path_io_AppendTextAsync( IPathIOStatics *iface, HSTRING name, HSTRING contents, IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, contents %s, operation %p.\n", iface, debugstr_hstring( name ), debugstr_hstring( contents ), operation );
++
++    hr = get_file_path( name, &path );
++    return start_write_text( hr, path, contents, ENCODING_DEFAULT, TRUE, operation );
++}
++
++static HRESULT WINAPI path_io_AppendTextWithEncodingAsync( IPathIOStatics *iface, HSTRING name, HSTRING contents, UnicodeEncoding encoding,
++                                                           IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, contents %s, encoding %d, operation %p.\n", iface, debugstr_hstring( name ), debugstr_hstring( contents ), encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_file_path( name, &path );
++    return start_write_text( hr, path, contents, (enum encoding)encoding, TRUE, operation );
++}
++
++static HRESULT WINAPI path_io_ReadLinesAsync( IPathIOStatics *iface, HSTRING name, IAsyncOperation_IVector_HSTRING **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, operation %p.\n", iface, debugstr_hstring( name ), operation );
++
++    hr = get_file_path( name, &path );
++    return start_read_lines( hr, path, ENCODING_DEFAULT, operation );
++}
++
++static HRESULT WINAPI path_io_ReadLinesWithEncodingAsync( IPathIOStatics *iface, HSTRING name, UnicodeEncoding encoding,
++                                                          IAsyncOperation_IVector_HSTRING **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, encoding %d, operation %p.\n", iface, debugstr_hstring( name ), encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_file_path( name, &path );
++    return start_read_lines( hr, path, (enum encoding)encoding, operation );
++}
++
++static HRESULT WINAPI path_io_WriteLinesAsync( IPathIOStatics *iface, HSTRING name, IIterable_HSTRING *lines,
++                                               IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, lines %p, operation %p.\n", iface, debugstr_hstring( name ), lines, operation );
++
++    hr = get_file_path( name, &path );
++    return start_write_lines( hr, path, lines, ENCODING_DEFAULT, FALSE, operation );
++}
++
++static HRESULT WINAPI path_io_WriteLinesWithEncodingAsync( IPathIOStatics *iface, HSTRING name, IIterable_HSTRING *lines, UnicodeEncoding encoding,
++                                                           IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, lines %p, encoding %d, operation %p.\n", iface, debugstr_hstring( name ), lines, encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_file_path( name, &path );
++    return start_write_lines( hr, path, lines, (enum encoding)encoding, FALSE, operation );
++}
++
++static HRESULT WINAPI path_io_AppendLinesAsync( IPathIOStatics *iface, HSTRING name, IIterable_HSTRING *lines,
++                                                IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, lines %p, operation %p.\n", iface, debugstr_hstring( name ), lines, operation );
++
++    hr = get_file_path( name, &path );
++    return start_write_lines( hr, path, lines, ENCODING_DEFAULT, TRUE, operation );
++}
++
++static HRESULT WINAPI path_io_AppendLinesWithEncodingAsync( IPathIOStatics *iface, HSTRING name, IIterable_HSTRING *lines, UnicodeEncoding encoding,
++                                                            IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, lines %p, encoding %d, operation %p.\n", iface, debugstr_hstring( name ), lines, encoding, operation );
++
++    *operation = NULL;
++    if (!is_valid_encoding( encoding )) return E_INVALIDARG;
++    hr = get_file_path( name, &path );
++    return start_write_lines( hr, path, lines, (enum encoding)encoding, TRUE, operation );
++}
++
++static HRESULT WINAPI path_io_ReadBufferAsync( IPathIOStatics *iface, HSTRING name, IAsyncOperation_IBuffer **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, operation %p.\n", iface, debugstr_hstring( name ), operation );
++
++    hr = get_file_path( name, &path );
++    return start_read_buffer( hr, path, operation );
++}
++
++static HRESULT WINAPI path_io_WriteBufferAsync( IPathIOStatics *iface, HSTRING name, IBuffer *buffer, IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, buffer %p, operation %p.\n", iface, debugstr_hstring( name ), buffer, operation );
++
++    hr = get_file_path( name, &path );
++    return action_result( FAILED(hr) ? hr : write_buffer( path, buffer ), path, operation );
++}
++
++static HRESULT WINAPI path_io_WriteBytesAsync( IPathIOStatics *iface, HSTRING name, UINT32 size, BYTE *buffer,
++                                               IAsyncAction **operation )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, size %u, buffer %p, operation %p.\n", iface, debugstr_hstring( name ), size, buffer, operation );
++
++    hr = get_file_path( name, &path );
++    return action_result( FAILED(hr) ? hr : write_file( path, buffer, size ), path, operation );
++}
++
++static const IPathIOStaticsVtbl path_io_vtbl =
++{
++    path_io_QueryInterface,
++    path_io_AddRef,
++    path_io_Release,
++    /* IInspectable methods */
++    path_io_GetIids,
++    path_io_GetRuntimeClassName,
++    path_io_GetTrustLevel,
++    /* IPathIOStatics methods */
++    path_io_ReadTextAsync,
++    path_io_ReadTextWithEncodingAsync,
++    path_io_WriteTextAsync,
++    path_io_WriteTextWithEncodingAsync,
++    path_io_AppendTextAsync,
++    path_io_AppendTextWithEncodingAsync,
++    path_io_ReadLinesAsync,
++    path_io_ReadLinesWithEncodingAsync,
++    path_io_WriteLinesAsync,
++    path_io_WriteLinesWithEncodingAsync,
++    path_io_AppendLinesAsync,
++    path_io_AppendLinesWithEncodingAsync,
++    path_io_ReadBufferAsync,
++    path_io_WriteBufferAsync,
++    path_io_WriteBytesAsync,
++};
++
++static struct io_statics file_io_statics =
++{
++    {&factory_vtbl},
++    {&file_io_vtbl},
++    {&path_io_vtbl},
++};
++
++static struct io_statics path_io_statics =
++{
++    {&factory_vtbl},
++    {&file_io_vtbl},
++    {&path_io_vtbl},
++};
++
++IActivationFactory *file_io_factory = &file_io_statics.IActivationFactory_iface;
++IActivationFactory *path_io_factory = &path_io_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.storage/item.c b/dlls/windows.storage/item.c
+index cae2cf8e..3a7cef8f 100644
+--- a/dlls/windows.storage/item.c
++++ b/dlls/windows.storage/item.c
+@@ -21,6 +21,8 @@
+ #include "private.h"
+ #include "vector.h"
+ 
++#include "roapi.h"
++
+ #include "appmodel.h"
+ #include "pathcch.h"
+ #include "shcore.h"
+@@ -39,6 +41,8 @@ struct item
+     IStorageFile    IStorageFile_iface;
+     IStorageItem    IStorageItem_iface;
+     IStorageItem2   IStorageItem2_iface;
++    IRandomAccessStreamReference IRandomAccessStreamReference_iface;
++    IInputStreamReference IInputStreamReference_iface;
+     LONG            ref;
+     BOOL            folder;
+     WCHAR          *path;
+@@ -255,6 +259,8 @@ static HRESULT WINAPI item_QueryInterface( IStorageItem *iface, REFIID iid, void
+     else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolder )) *out = &impl->IStorageFolder_iface;
+     else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolder2 )) *out = &impl->IStorageFolder2_iface;
+     else if (!impl->folder && IsEqualGUID( iid, &IID_IStorageFile )) *out = &impl->IStorageFile_iface;
++    else if (!impl->folder && IsEqualGUID( iid, &IID_IRandomAccessStreamReference )) *out = &impl->IRandomAccessStreamReference_iface;
++    else if (!impl->folder && IsEqualGUID( iid, &IID_IInputStreamReference )) *out = &impl->IInputStreamReference_iface;
+     else
+     {
+         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+@@ -703,9 +709,9 @@ static HRESULT WINAPI file_get_FileType( IStorageFile *iface, HSTRING *value )
+     return WindowsCreateString( ext, wcslen( ext ), value );
+ }
+ 
+-static HRESULT WINAPI file_get_ContentType( IStorageFile *iface, HSTRING *value )
++HRESULT get_file_content_type( const WCHAR *path, HSTRING *value )
+ {
+-    const WCHAR *ext = PathFindExtensionW( impl_from_IStorageFile( iface )->path );
++    const WCHAR *ext = PathFindExtensionW( path );
+     DWORD size = 256 * sizeof(WCHAR);
+     WCHAR type[256];
+ 
+@@ -714,31 +720,238 @@ static HRESULT WINAPI file_get_ContentType( IStorageFile *iface, HSTRING *value
+     return WindowsCreateString( type, wcslen( type ), value );
+ }
+ 
+-static HRESULT WINAPI file_OpenAsync( IStorageFile *iface, FileAccessMode mode, IAsyncOperation_IRandomAccessStream **operation )
++static HRESULT WINAPI file_get_ContentType( IStorageFile *iface, HSTRING *value )
++{
++    return get_file_content_type( impl_from_IStorageFile( iface )->path, value );
++}
++
++HRESULT open_file_stream( const WCHAR *path, DWORD mode, IRandomAccessStream **result )
+ {
+-    struct item *impl = impl_from_IStorageFile( iface );
+-    IRandomAccessStream *result = NULL;
+     IStream *stream;
+     HRESULT hr;
+ 
+-    TRACE( "iface %p, mode %d, operation %p.\n", iface, mode, operation );
+-
+-    hr = SHCreateStreamOnFileEx( impl->path, mode == FileAccessMode_ReadWrite ? STGM_READWRITE | STGM_SHARE_EXCLUSIVE :
+-                                 STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, NULL, &stream );
++    *result = NULL;
++    hr = SHCreateStreamOnFileEx( path, mode, 0, FALSE, NULL, &stream );
+     if (SUCCEEDED(hr))
+     {
+-        hr = CreateRandomAccessStreamOverStream( stream, BSOS_DEFAULT, &IID_IRandomAccessStream, (void **)&result );
++        hr = CreateRandomAccessStreamOverStream( stream, BSOS_DEFAULT, &IID_IRandomAccessStream, (void **)result );
+         IStream_Release( stream );
+     }
++    return hr;
++}
++
++static HRESULT WINAPI file_OpenAsync( IStorageFile *iface, FileAccessMode mode, IAsyncOperation_IRandomAccessStream **operation )
++{
++    struct item *impl = impl_from_IStorageFile( iface );
++    IRandomAccessStream *result;
++    HRESULT hr;
++
++    TRACE( "iface %p, mode %d, operation %p.\n", iface, mode, operation );
++
++    hr = open_file_stream( impl->path, mode == FileAccessMode_ReadWrite ? STGM_READWRITE | STGM_SHARE_EXCLUSIVE :
++                           STGM_READ | STGM_SHARE_DENY_WRITE, &result );
+     return result_create( &IID_IAsyncOperation_IRandomAccessStream, RESULT_OBJECT, hr, (ULONG_PTR)result, (void **)operation );
+ }
+ 
+-static HRESULT WINAPI file_OpenTransactedWriteAsync( IStorageFile *iface, IAsyncOperation_StorageStreamTransaction **operation )
++/* The stream writes to a copy of the file, whose contents replace the file with every commit. */
++struct transaction
++{
++    IStorageStreamTransaction IStorageStreamTransaction_iface;
++    IClosable                 IClosable_iface;
++    LONG                      ref;
++    WCHAR                    *path;
++    WCHAR                     temp[MAX_PATH];
++    IRandomAccessStream      *stream;
++};
++
++static inline struct transaction *impl_from_IStorageStreamTransaction( IStorageStreamTransaction *iface )
++{
++    return CONTAINING_RECORD( iface, struct transaction, IStorageStreamTransaction_iface );
++}
++
++static HRESULT WINAPI transaction_QueryInterface( IStorageStreamTransaction *iface, REFIID iid, void **out )
++{
++    struct transaction *impl = impl_from_IStorageStreamTransaction( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IStorageStreamTransaction ))
++        *out = &impl->IStorageStreamTransaction_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI transaction_AddRef( IStorageStreamTransaction *iface )
++{
++    return InterlockedIncrement( &impl_from_IStorageStreamTransaction( iface )->ref );
++}
++
++static ULONG WINAPI transaction_Release( IStorageStreamTransaction *iface )
++{
++    struct transaction *impl = impl_from_IStorageStreamTransaction( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IClosable_Close( &impl->IClosable_iface );
++        free( impl->path );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI transaction_GetIids( IStorageStreamTransaction *iface, ULONG *iid_count, IID **iids )
+ {
+-    FIXME( "iface %p, operation %p stub!\n", iface, operation );
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+     return E_NOTIMPL;
+ }
+ 
++static HRESULT WINAPI transaction_GetRuntimeClassName( IStorageStreamTransaction *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_Storage_StorageStreamTransaction,
++                                ARRAY_SIZE(RuntimeClass_Windows_Storage_StorageStreamTransaction) - 1, class_name );
++}
++
++static HRESULT WINAPI transaction_GetTrustLevel( IStorageStreamTransaction *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI transaction_get_Stream( IStorageStreamTransaction *iface, IRandomAccessStream **value )
++{
++    struct transaction *impl = impl_from_IStorageStreamTransaction( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!(*value = impl->stream)) return RO_E_CLOSED;
++    IRandomAccessStream_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI transaction_CommitAsync( IStorageStreamTransaction *iface, IAsyncAction **operation )
++{
++    struct transaction *impl = impl_from_IStorageStreamTransaction( iface );
++    WCHAR *dir, temp[MAX_PATH];
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (!impl->stream) hr = RO_E_CLOSED;
++    else if (!(dir = wcsdup( impl->path ))) hr = E_OUTOFMEMORY;
++    else
++    {
++        PathRemoveFileSpecW( dir );
++        if (!GetTempFileNameW( dir, L"tmp", 0, temp )) hr = HRESULT_FROM_WIN32( GetLastError() );
++        else if (!CopyFileW( impl->temp, temp, FALSE ) ||
++                 !MoveFileExW( temp, impl->path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH ))
++        {
++            hr = HRESULT_FROM_WIN32( GetLastError() );
++            DeleteFileW( temp );
++        }
++        free( dir );
++    }
++    return get_action_result( hr, operation );
++}
++
++static const IStorageStreamTransactionVtbl transaction_vtbl =
++{
++    transaction_QueryInterface,
++    transaction_AddRef,
++    transaction_Release,
++    /* IInspectable methods */
++    transaction_GetIids,
++    transaction_GetRuntimeClassName,
++    transaction_GetTrustLevel,
++    /* IStorageStreamTransaction methods */
++    transaction_get_Stream,
++    transaction_CommitAsync,
++};
++
++DEFINE_IINSPECTABLE( transaction_closable, IClosable, struct transaction, IStorageStreamTransaction_iface )
++
++static HRESULT WINAPI transaction_closable_Close( IClosable *iface )
++{
++    struct transaction *impl = impl_from_IClosable( iface );
++    IRandomAccessStream *stream = InterlockedExchangePointer( (void **)&impl->stream, NULL );
++    IClosable *closable;
++
++    TRACE( "iface %p.\n", iface );
++
++    if (!stream) return S_OK;
++    if (SUCCEEDED(IRandomAccessStream_QueryInterface( stream, &IID_IClosable, (void **)&closable )))
++    {
++        IClosable_Close( closable );
++        IClosable_Release( closable );
++    }
++    IRandomAccessStream_Release( stream );
++    DeleteFileW( impl->temp );
++    return S_OK;
++}
++
++static const IClosableVtbl transaction_closable_vtbl =
++{
++    transaction_closable_QueryInterface,
++    transaction_closable_AddRef,
++    transaction_closable_Release,
++    /* IInspectable methods */
++    transaction_closable_GetIids,
++    transaction_closable_GetRuntimeClassName,
++    transaction_closable_GetTrustLevel,
++    /* IClosable methods */
++    transaction_closable_Close,
++};
++
++static HRESULT transaction_create( const WCHAR *path, struct transaction **ret )
++{
++    struct transaction *impl;
++    WCHAR dir[MAX_PATH];
++    HRESULT hr;
++
++    *ret = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IStorageStreamTransaction_iface.lpVtbl = &transaction_vtbl;
++    impl->IClosable_iface.lpVtbl = &transaction_closable_vtbl;
++    impl->ref = 1;
++    if (!(impl->path = wcsdup( path ))) hr = E_OUTOFMEMORY;
++    else if (!GetTempPathW( ARRAY_SIZE(dir), dir ) || !GetTempFileNameW( dir, L"tmp", 0, impl->temp ))
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++    else if (!CopyFileW( path, impl->temp, FALSE ))
++    {
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        DeleteFileW( impl->temp );
++    }
++    else
++    {
++        SetFileAttributesW( impl->temp, FILE_ATTRIBUTE_NORMAL );
++        /* it's copied while it is open */
++        if (FAILED(hr = open_file_stream( impl->temp, STGM_READWRITE | STGM_SHARE_DENY_NONE, &impl->stream )))
++            DeleteFileW( impl->temp );
++    }
++    if (FAILED(hr)) IStorageStreamTransaction_Release( &impl->IStorageStreamTransaction_iface );
++    else *ret = impl;
++    return hr;
++}
++
++static HRESULT WINAPI file_OpenTransactedWriteAsync( IStorageFile *iface, IAsyncOperation_StorageStreamTransaction **operation )
++{
++    struct item *impl = impl_from_IStorageFile( iface );
++    struct transaction *transaction;
++    HRESULT hr;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    hr = transaction_create( impl->path, &transaction );
++    return result_create( &IID_IAsyncOperation_StorageStreamTransaction, RESULT_OBJECT, hr,
++                          transaction ? (ULONG_PTR)&transaction->IStorageStreamTransaction_iface : 0, (void **)operation );
++}
++
+ static HRESULT copy_or_move( struct item *item, IStorageFolder *folder, const WCHAR *name, NameCollisionOption option, BOOL copy,
+                              struct item **ret )
+ {
+@@ -866,6 +1079,69 @@ static const struct IStorageFileVtbl file_vtbl =
+     file_MoveAndReplaceAsync,
+ };
+ 
++DEFINE_IINSPECTABLE( file_reference, IRandomAccessStreamReference, struct item, IStorageItem_iface )
++
++static HRESULT WINAPI file_reference_OpenReadAsync( IRandomAccessStreamReference *iface,
++                                                    IAsyncOperation_IRandomAccessStreamWithContentType **operation )
++{
++    struct item *impl = impl_from_IRandomAccessStreamReference( iface );
++    IRandomAccessStream *stream;
++    HSTRING type = NULL;
++    HRESULT hr;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (SUCCEEDED(hr = open_file_stream( impl->path, STGM_READ | STGM_SHARE_DENY_WRITE, &stream ))) get_file_content_type( impl->path, &type );
++    hr = open_read_operation( hr, stream, type, operation );
++    if (stream) IRandomAccessStream_Release( stream );
++    return hr;
++}
++
++static const IRandomAccessStreamReferenceVtbl file_reference_vtbl =
++{
++    file_reference_QueryInterface,
++    file_reference_AddRef,
++    file_reference_Release,
++    /* IInspectable methods */
++    file_reference_GetIids,
++    file_reference_GetRuntimeClassName,
++    file_reference_GetTrustLevel,
++    /* IRandomAccessStreamReference methods */
++    file_reference_OpenReadAsync,
++};
++
++DEFINE_IINSPECTABLE( file_input_reference, IInputStreamReference, struct item, IStorageItem_iface )
++
++static HRESULT WINAPI file_input_reference_OpenSequentialReadAsync( IInputStreamReference *iface, IAsyncOperation_IInputStream **operation )
++{
++    struct item *impl = impl_from_IInputStreamReference( iface );
++    IRandomAccessStream *stream;
++    IInputStream *input = NULL;
++    HRESULT hr;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (SUCCEEDED(hr = open_file_stream( impl->path, STGM_READ | STGM_SHARE_DENY_WRITE, &stream )))
++    {
++        hr = IRandomAccessStream_QueryInterface( stream, &IID_IInputStream, (void **)&input );
++        IRandomAccessStream_Release( stream );
++    }
++    return result_create( &IID_IAsyncOperation_IInputStream, RESULT_OBJECT, hr, (ULONG_PTR)input, (void **)operation );
++}
++
++static const IInputStreamReferenceVtbl file_input_reference_vtbl =
++{
++    file_input_reference_QueryInterface,
++    file_input_reference_AddRef,
++    file_input_reference_Release,
++    /* IInspectable methods */
++    file_input_reference_GetIids,
++    file_input_reference_GetRuntimeClassName,
++    file_input_reference_GetTrustLevel,
++    /* IInputStreamReference methods */
++    file_input_reference_OpenSequentialReadAsync,
++};
++
+ /* The path has to be an absolute one of something that exists. */
+ static HRESULT item_create( const WCHAR *path, struct item **item )
+ {
+@@ -890,6 +1166,8 @@ static HRESULT item_create( const WCHAR *path, struct item **item )
+     impl->IStorageFile_iface.lpVtbl = &file_vtbl;
+     impl->IStorageItem_iface.lpVtbl = &item_vtbl;
+     impl->IStorageItem2_iface.lpVtbl = &item2_vtbl;
++    impl->IRandomAccessStreamReference_iface.lpVtbl = &file_reference_vtbl;
++    impl->IInputStreamReference_iface.lpVtbl = &file_input_reference_vtbl;
+     impl->ref = 1;
+     impl->folder = !!(attr & FILE_ATTRIBUTE_DIRECTORY);
+     *item = impl;
+@@ -897,7 +1175,7 @@ static HRESULT item_create( const WCHAR *path, struct item **item )
+ }
+ 
+ /* ms-appx:///<path> is a file of the package, ms-appdata:///local/<path> one of the data of the application. */
+-static HRESULT get_application_path( IUriRuntimeClass *uri, WCHAR **ret )
++HRESULT get_application_path( IUriRuntimeClass *uri, WCHAR **ret )
+ {
+     static const struct
+     {
+@@ -964,6 +1242,33 @@ done:
+     return hr;
+ }
+ 
++HRESULT get_file_path( HSTRING str, WCHAR **path )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( str, NULL );
++    IUriRuntimeClassFactory *factory;
++    IUriRuntimeClass *uri;
++    HRESULT hr;
++
++    *path = NULL;
++    if (wcsstr( name, L"://" ))
++    {
++        HSTRING_HEADER header;
++        HSTRING class_name;
++
++        WindowsCreateStringReference( RuntimeClass_Windows_Foundation_Uri, ARRAY_SIZE(RuntimeClass_Windows_Foundation_Uri) - 1,
++                                      &header, &class_name );
++        if (FAILED(hr = RoGetActivationFactory( class_name, &IID_IUriRuntimeClassFactory, (void **)&factory ))) return hr;
++        hr = IUriRuntimeClassFactory_CreateUri( factory, str, &uri );
++        IUriRuntimeClassFactory_Release( factory );
++        if (FAILED(hr)) return hr;
++        hr = get_application_path( uri, path );
++        IUriRuntimeClass_Release( uri );
++        return hr;
++    }
++    if (PathIsRelativeW( name ) || wcschr( name, '/' )) return E_INVALIDARG;
++    return (*path = wcsdup( name )) ? S_OK : E_OUTOFMEMORY;
++}
++
+ struct item_statics
+ {
+     IActivationFactory    IActivationFactory_iface;
+diff --git a/dlls/windows.storage/main.c b/dlls/windows.storage/main.c
+index 613d2104..91b6c194 100644
+--- a/dlls/windows.storage/main.c
++++ b/dlls/windows.storage/main.c
+@@ -36,6 +36,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+ 
+     *factory = NULL;
+ 
++    if (!wcscmp( buffer, RuntimeClass_Windows_Storage_FileIO ))
++        IActivationFactory_QueryInterface( file_io_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_Storage_PathIO ))
++        IActivationFactory_QueryInterface( path_io_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_Storage_Streams_RandomAccessStream ))
++        IActivationFactory_QueryInterface( random_access_stream_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Storage_Streams_RandomAccessStreamReference ))
+         IActivationFactory_QueryInterface( random_access_stream_reference_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Storage_Streams_InMemoryRandomAccessStream ))
+diff --git a/dlls/windows.storage/private.h b/dlls/windows.storage/private.h
+index e06b0152..d925292b 100644
+--- a/dlls/windows.storage/private.h
++++ b/dlls/windows.storage/private.h
+@@ -48,6 +48,25 @@ HRESULT async_operation_buffer_uint32_create( IUnknown *invoker, IUnknown *param
+ HRESULT async_operation_uint32_uint32_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+         IAsyncOperationWithProgress_UINT32_UINT32 **out );
+ 
++/* item.c */
++/* with STGM flags */
++HRESULT open_file_stream( const WCHAR *path, DWORD mode, IRandomAccessStream **stream );
++HRESULT get_file_content_type( const WCHAR *path, HSTRING *type );
++/* accepts absolute paths and the addresses of files in or of the package */
++HRESULT get_file_path( HSTRING str, WCHAR **path );
++HRESULT get_application_path( IUriRuntimeClass *uri, WCHAR **path );
++
++/* reference.c */
++/* takes over the type */
++HRESULT open_read_operation( HRESULT hr, IRandomAccessStream *stream, HSTRING type,
++                             IAsyncOperation_IRandomAccessStreamWithContentType **operation );
++/* of a file, a stream or an address */
++HRESULT stream_reference_create( IStorageFile *file, IRandomAccessStream *stream, IUriRuntimeClass *uri,
++                                 IRandomAccessStreamReference **reference );
++
++extern IActivationFactory *file_io_factory;
++extern IActivationFactory *path_io_factory;
++extern IActivationFactory *random_access_stream_factory;
+ extern IActivationFactory *random_access_stream_reference_factory;
+ extern IActivationFactory *memory_stream_activation_factory;
+ extern IActivationFactory *storage_folder_factory;
+diff --git a/dlls/windows.storage/reference.c b/dlls/windows.storage/reference.c
+new file mode 100644
+index 00000000..d5ada8ed
+--- /dev/null
++++ b/dlls/windows.storage/reference.c
+@@ -0,0 +1,764 @@
++/*
++ * References to streams, and copying between streams
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "vector.h"
++
++#include "roapi.h"
++#include "shcore.h"
++#include "urlmon.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(storage);
++
++/* A stream that knows the type of its contents */
++struct typed_stream
++{
++    IRandomAccessStreamWithContentType IRandomAccessStreamWithContentType_iface;
++    IContentTypeProvider               IContentTypeProvider_iface;
++    IRandomAccessStream                IRandomAccessStream_iface;
++    IInputStream                       IInputStream_iface;
++    IOutputStream                      IOutputStream_iface;
++    IClosable                          IClosable_iface;
++    LONG                               ref;
++    HSTRING                            type;
++    IRandomAccessStream               *stream;
++    IInputStream                      *input;
++    IOutputStream                     *output;
++};
++
++static inline struct typed_stream *impl_from_IRandomAccessStreamWithContentType( IRandomAccessStreamWithContentType *iface )
++{
++    return CONTAINING_RECORD( iface, struct typed_stream, IRandomAccessStreamWithContentType_iface );
++}
++
++static HRESULT WINAPI typed_stream_QueryInterface( IRandomAccessStreamWithContentType *iface, REFIID iid, void **out )
++{
++    struct typed_stream *impl = impl_from_IRandomAccessStreamWithContentType( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IRandomAccessStreamWithContentType ))
++        *out = &impl->IRandomAccessStreamWithContentType_iface;
++    else if (IsEqualGUID( iid, &IID_IContentTypeProvider )) *out = &impl->IContentTypeProvider_iface;
++    else if (IsEqualGUID( iid, &IID_IRandomAccessStream )) *out = &impl->IRandomAccessStream_iface;
++    else if (IsEqualGUID( iid, &IID_IInputStream )) *out = &impl->IInputStream_iface;
++    else if (IsEqualGUID( iid, &IID_IOutputStream )) *out = &impl->IOutputStream_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
++    else
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI typed_stream_AddRef( IRandomAccessStreamWithContentType *iface )
++{
++    return InterlockedIncrement( &impl_from_IRandomAccessStreamWithContentType( iface )->ref );
++}
++
++static ULONG WINAPI typed_stream_Release( IRandomAccessStreamWithContentType *iface )
++{
++    struct typed_stream *impl = impl_from_IRandomAccessStreamWithContentType( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->input) IInputStream_Release( impl->input );
++        if (impl->output) IOutputStream_Release( impl->output );
++        IRandomAccessStream_Release( impl->stream );
++        WindowsDeleteString( impl->type );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI typed_stream_GetIids( IRandomAccessStreamWithContentType *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI typed_stream_GetRuntimeClassName( IRandomAccessStreamWithContentType *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.Storage.Streams.IRandomAccessStreamWithContentType";
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
++}
++
++static HRESULT WINAPI typed_stream_GetTrustLevel( IRandomAccessStreamWithContentType *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static const IRandomAccessStreamWithContentTypeVtbl typed_stream_vtbl =
++{
++    typed_stream_QueryInterface,
++    typed_stream_AddRef,
++    typed_stream_Release,
++    /* IInspectable methods */
++    typed_stream_GetIids,
++    typed_stream_GetRuntimeClassName,
++    typed_stream_GetTrustLevel,
++};
++
++DEFINE_IINSPECTABLE( content_type, IContentTypeProvider, struct typed_stream, IRandomAccessStreamWithContentType_iface )
++
++static HRESULT WINAPI content_type_get_ContentType( IContentTypeProvider *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl_from_IContentTypeProvider( iface )->type, value );
++}
++
++static const IContentTypeProviderVtbl content_type_vtbl =
++{
++    content_type_QueryInterface,
++    content_type_AddRef,
++    content_type_Release,
++    /* IInspectable methods */
++    content_type_GetIids,
++    content_type_GetRuntimeClassName,
++    content_type_GetTrustLevel,
++    /* IContentTypeProvider methods */
++    content_type_get_ContentType,
++};
++
++DEFINE_IINSPECTABLE( random_access, IRandomAccessStream, struct typed_stream, IRandomAccessStreamWithContentType_iface )
++
++static HRESULT WINAPI random_access_get_Size( IRandomAccessStream *iface, UINT64 *value )
++{
++    return IRandomAccessStream_get_Size( impl_from_IRandomAccessStream( iface )->stream, value );
++}
++
++static HRESULT WINAPI random_access_put_Size( IRandomAccessStream *iface, UINT64 value )
++{
++    return IRandomAccessStream_put_Size( impl_from_IRandomAccessStream( iface )->stream, value );
++}
++
++static HRESULT WINAPI random_access_GetInputStreamAt( IRandomAccessStream *iface, UINT64 position, IInputStream **stream )
++{
++    return IRandomAccessStream_GetInputStreamAt( impl_from_IRandomAccessStream( iface )->stream, position, stream );
++}
++
++static HRESULT WINAPI random_access_GetOutputStreamAt( IRandomAccessStream *iface, UINT64 position, IOutputStream **stream )
++{
++    return IRandomAccessStream_GetOutputStreamAt( impl_from_IRandomAccessStream( iface )->stream, position, stream );
++}
++
++static HRESULT WINAPI random_access_get_Position( IRandomAccessStream *iface, UINT64 *value )
++{
++    return IRandomAccessStream_get_Position( impl_from_IRandomAccessStream( iface )->stream, value );
++}
++
++static HRESULT WINAPI random_access_Seek( IRandomAccessStream *iface, UINT64 position )
++{
++    return IRandomAccessStream_Seek( impl_from_IRandomAccessStream( iface )->stream, position );
++}
++
++static HRESULT WINAPI random_access_CloneStream( IRandomAccessStream *iface, IRandomAccessStream **stream )
++{
++    return IRandomAccessStream_CloneStream( impl_from_IRandomAccessStream( iface )->stream, stream );
++}
++
++static HRESULT WINAPI random_access_get_CanRead( IRandomAccessStream *iface, boolean *value )
++{
++    return IRandomAccessStream_get_CanRead( impl_from_IRandomAccessStream( iface )->stream, value );
++}
++
++/* What OpenReadAsync() returns can only be read. */
++static HRESULT WINAPI random_access_get_CanWrite( IRandomAccessStream *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static const IRandomAccessStreamVtbl random_access_vtbl =
++{
++    random_access_QueryInterface,
++    random_access_AddRef,
++    random_access_Release,
++    /* IInspectable methods */
++    random_access_GetIids,
++    random_access_GetRuntimeClassName,
++    random_access_GetTrustLevel,
++    /* IRandomAccessStream methods */
++    random_access_get_Size,
++    random_access_put_Size,
++    random_access_GetInputStreamAt,
++    random_access_GetOutputStreamAt,
++    random_access_get_Position,
++    random_access_Seek,
++    random_access_CloneStream,
++    random_access_get_CanRead,
++    random_access_get_CanWrite,
++};
++
++DEFINE_IINSPECTABLE( input, IInputStream, struct typed_stream, IRandomAccessStreamWithContentType_iface )
++
++static HRESULT WINAPI input_ReadAsync( IInputStream *iface, IBuffer *buffer, UINT32 count, InputStreamOptions options,
++                                       IAsyncOperationWithProgress_IBuffer_UINT32 **operation )
++{
++    return IInputStream_ReadAsync( impl_from_IInputStream( iface )->input, buffer, count, options, operation );
++}
++
++static const IInputStreamVtbl input_vtbl =
++{
++    input_QueryInterface,
++    input_AddRef,
++    input_Release,
++    /* IInspectable methods */
++    input_GetIids,
++    input_GetRuntimeClassName,
++    input_GetTrustLevel,
++    /* IInputStream methods */
++    input_ReadAsync,
++};
++
++DEFINE_IINSPECTABLE( output, IOutputStream, struct typed_stream, IRandomAccessStreamWithContentType_iface )
++
++static HRESULT WINAPI output_WriteAsync( IOutputStream *iface, IBuffer *buffer, IAsyncOperationWithProgress_UINT32_UINT32 **operation )
++{
++    TRACE( "iface %p, buffer %p, operation %p.\n", iface, buffer, operation );
++    *operation = NULL;
++    return E_ACCESSDENIED;
++}
++
++static HRESULT WINAPI output_FlushAsync( IOutputStream *iface, IAsyncOperation_boolean **operation )
++{
++    return IOutputStream_FlushAsync( impl_from_IOutputStream( iface )->output, operation );
++}
++
++static const IOutputStreamVtbl output_vtbl =
++{
++    output_QueryInterface,
++    output_AddRef,
++    output_Release,
++    /* IInspectable methods */
++    output_GetIids,
++    output_GetRuntimeClassName,
++    output_GetTrustLevel,
++    /* IOutputStream methods */
++    output_WriteAsync,
++    output_FlushAsync,
++};
++
++DEFINE_IINSPECTABLE( closable, IClosable, struct typed_stream, IRandomAccessStreamWithContentType_iface )
++
++static HRESULT close_object( void *object )
++{
++    IClosable *closable;
++    HRESULT hr;
++
++    if (FAILED(hr = IUnknown_QueryInterface( (IUnknown *)object, &IID_IClosable, (void **)&closable ))) return hr;
++    hr = IClosable_Close( closable );
++    IClosable_Release( closable );
++    return hr;
++}
++
++static HRESULT WINAPI closable_Close( IClosable *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return close_object( impl_from_IClosable( iface )->stream );
++}
++
++static const IClosableVtbl closable_vtbl =
++{
++    closable_QueryInterface,
++    closable_AddRef,
++    closable_Release,
++    /* IInspectable methods */
++    closable_GetIids,
++    closable_GetRuntimeClassName,
++    closable_GetTrustLevel,
++    /* IClosable methods */
++    closable_Close,
++};
++
++/* takes over the type */
++static HRESULT typed_stream_create( IRandomAccessStream *stream, HSTRING type, IRandomAccessStreamWithContentType **out )
++{
++    struct typed_stream *impl;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        WindowsDeleteString( type );
++        return E_OUTOFMEMORY;
++    }
++    impl->IRandomAccessStreamWithContentType_iface.lpVtbl = &typed_stream_vtbl;
++    impl->IContentTypeProvider_iface.lpVtbl = &content_type_vtbl;
++    impl->IRandomAccessStream_iface.lpVtbl = &random_access_vtbl;
++    impl->IInputStream_iface.lpVtbl = &input_vtbl;
++    impl->IOutputStream_iface.lpVtbl = &output_vtbl;
++    impl->IClosable_iface.lpVtbl = &closable_vtbl;
++    impl->ref = 1;
++    impl->type = type;
++    IRandomAccessStream_AddRef( (impl->stream = stream) );
++    if (FAILED(hr = IRandomAccessStream_QueryInterface( stream, &IID_IInputStream, (void **)&impl->input )) ||
++        FAILED(hr = IRandomAccessStream_QueryInterface( stream, &IID_IOutputStream, (void **)&impl->output )))
++    {
++        IRandomAccessStreamWithContentType_Release( &impl->IRandomAccessStreamWithContentType_iface );
++        return hr;
++    }
++    *out = &impl->IRandomAccessStreamWithContentType_iface;
++    return S_OK;
++}
++
++HRESULT open_read_operation( HRESULT hr, IRandomAccessStream *stream, HSTRING type,
++                             IAsyncOperation_IRandomAccessStreamWithContentType **operation )
++{
++    IRandomAccessStreamWithContentType *result = NULL;
++
++    if (SUCCEEDED(hr)) hr = typed_stream_create( stream, type, &result );
++    else WindowsDeleteString( type );
++    return result_create( &IID_IAsyncOperation_IRandomAccessStreamWithContentType, RESULT_OBJECT, hr, (ULONG_PTR)result,
++                          (void **)operation );
++}
++
++struct stream_reference
++{
++    IRandomAccessStreamReference IRandomAccessStreamReference_iface;
++    LONG                         ref;
++    IStorageFile                *file;
++    IRandomAccessStream         *stream;
++    IUriRuntimeClass            *uri;
++};
++
++static inline struct stream_reference *impl_from_IRandomAccessStreamReference( IRandomAccessStreamReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct stream_reference, IRandomAccessStreamReference_iface );
++}
++
++static HRESULT WINAPI reference_QueryInterface( IRandomAccessStreamReference *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IRandomAccessStreamReference ))
++    {
++        IRandomAccessStreamReference_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI reference_AddRef( IRandomAccessStreamReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IRandomAccessStreamReference( iface )->ref );
++}
++
++static ULONG WINAPI reference_Release( IRandomAccessStreamReference *iface )
++{
++    struct stream_reference *impl = impl_from_IRandomAccessStreamReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->file) IStorageFile_Release( impl->file );
++        if (impl->stream) IRandomAccessStream_Release( impl->stream );
++        if (impl->uri) IUriRuntimeClass_Release( impl->uri );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI reference_GetIids( IRandomAccessStreamReference *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI reference_GetRuntimeClassName( IRandomAccessStreamReference *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_Storage_Streams_RandomAccessStreamReference,
++                                ARRAY_SIZE(RuntimeClass_Windows_Storage_Streams_RandomAccessStreamReference) - 1, class_name );
++}
++
++static HRESULT WINAPI reference_GetTrustLevel( IRandomAccessStreamReference *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT download( const WCHAR *url, IRandomAccessStream **stream )
++{
++    IStream *data;
++    HRESULT hr;
++
++    *stream = NULL;
++    if (FAILED(hr = URLOpenBlockingStreamW( NULL, url, &data, 0, NULL ))) return hr;
++    hr = CreateRandomAccessStreamOverStream( data, BSOS_DEFAULT, &IID_IRandomAccessStream, (void **)stream );
++    IStream_Release( data );
++    return hr;
++}
++
++static HRESULT open_uri( void *context, UINT64 *value )
++{
++    IRandomAccessStreamWithContentType *result = NULL;
++    IUriRuntimeClass *uri = context;
++    HSTRING str = NULL, type = NULL;
++    IRandomAccessStream *stream = NULL;
++    WCHAR *path = NULL;
++    HRESULT hr;
++
++    if (SUCCEEDED(hr = get_application_path( uri, &path )))
++    {
++        if (SUCCEEDED(hr = open_file_stream( path, STGM_READ | STGM_SHARE_DENY_WRITE, &stream ))) get_file_content_type( path, &type );
++        free( path );
++    }
++    else if (SUCCEEDED(hr = IUriRuntimeClass_get_SchemeName( uri, &str )))
++    {
++        const WCHAR *scheme = WindowsGetStringRawBuffer( str, NULL );
++
++        if (wcsicmp( scheme, L"http" ) && wcsicmp( scheme, L"https" )) hr = E_INVALIDARG;
++        WindowsDeleteString( str );
++        str = NULL;
++        if (SUCCEEDED(hr) && SUCCEEDED(hr = IUriRuntimeClass_get_AbsoluteUri( uri, &str )))
++        {
++            const WCHAR *url = WindowsGetStringRawBuffer( str, NULL );
++            WCHAR *mime = NULL;
++
++            if (SUCCEEDED(hr = download( url, &stream )) &&
++                SUCCEEDED(FindMimeFromData( NULL, url, NULL, 0, NULL, 0, &mime, 0 )))
++            {
++                WindowsCreateString( mime, wcslen( mime ), &type );
++                CoTaskMemFree( mime );
++            }
++            WindowsDeleteString( str );
++        }
++    }
++    if (stream)
++    {
++        hr = typed_stream_create( stream, type, &result );
++        IRandomAccessStream_Release( stream );
++    }
++    IUriRuntimeClass_Release( uri );
++    *value = (ULONG_PTR)result;
++    return hr;
++}
++
++static HRESULT WINAPI reference_OpenReadAsync( IRandomAccessStreamReference *iface,
++                                               IAsyncOperation_IRandomAccessStreamWithContentType **operation )
++{
++    struct stream_reference *impl = impl_from_IRandomAccessStreamReference( iface );
++    IRandomAccessStreamReference *reference;
++    IContentTypeProvider *provider;
++    IRandomAccessStream *stream;
++    HSTRING type = NULL;
++    HRESULT hr;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    *operation = NULL;
++    if (impl->file)
++    {
++        if (FAILED(hr = IStorageFile_QueryInterface( impl->file, &IID_IRandomAccessStreamReference, (void **)&reference ))) return hr;
++        hr = IRandomAccessStreamReference_OpenReadAsync( reference, operation );
++        IRandomAccessStreamReference_Release( reference );
++        return hr;
++    }
++    if (impl->uri)
++    {
++        IUriRuntimeClass_AddRef( impl->uri );
++        return result_create_async( &IID_IAsyncOperation_IRandomAccessStreamWithContentType, RESULT_OBJECT, FALSE, open_uri,
++                                    impl->uri, (void **)operation );
++    }
++
++    if (SUCCEEDED(IRandomAccessStream_QueryInterface( impl->stream, &IID_IContentTypeProvider, (void **)&provider )))
++    {
++        IContentTypeProvider_get_ContentType( provider, &type );
++        IContentTypeProvider_Release( provider );
++    }
++    hr = IRandomAccessStream_CloneStream( impl->stream, &stream );
++    if (FAILED(hr)) stream = NULL;
++    hr = open_read_operation( hr, stream, type, operation );
++    if (stream) IRandomAccessStream_Release( stream );
++    return hr;
++}
++
++static const IRandomAccessStreamReferenceVtbl reference_vtbl =
++{
++    reference_QueryInterface,
++    reference_AddRef,
++    reference_Release,
++    /* IInspectable methods */
++    reference_GetIids,
++    reference_GetRuntimeClassName,
++    reference_GetTrustLevel,
++    /* IRandomAccessStreamReference methods */
++    reference_OpenReadAsync,
++};
++
++HRESULT stream_reference_create( IStorageFile *file, IRandomAccessStream *stream, IUriRuntimeClass *uri,
++                                 IRandomAccessStreamReference **reference )
++{
++    struct stream_reference *impl;
++
++    *reference = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IRandomAccessStreamReference_iface.lpVtbl = &reference_vtbl;
++    impl->ref = 1;
++    if ((impl->file = file)) IStorageFile_AddRef( file );
++    if ((impl->stream = stream)) IRandomAccessStream_AddRef( stream );
++    if ((impl->uri = uri)) IUriRuntimeClass_AddRef( uri );
++    *reference = &impl->IRandomAccessStreamReference_iface;
++    return S_OK;
++}
++
++/*
++ * RandomAccessStream
++ */
++
++struct copy
++{
++    IInputStream  *source;
++    IOutputStream *dest;
++    UINT64         count;
++    BOOL           close;
++};
++
++static HRESULT create_buffer( UINT32 size, IBuffer **buffer )
++{
++    IBufferFactory *factory;
++    HSTRING_HEADER header;
++    HSTRING str;
++    HRESULT hr;
++
++    *buffer = NULL;
++    WindowsCreateStringReference( RuntimeClass_Windows_Storage_Streams_Buffer,
++                                  ARRAY_SIZE(RuntimeClass_Windows_Storage_Streams_Buffer) - 1, &header, &str );
++    if (FAILED(hr = RoGetActivationFactory( str, &IID_IBufferFactory, (void **)&factory ))) return hr;
++    hr = IBufferFactory_Create( factory, size, buffer );
++    IBufferFactory_Release( factory );
++    return hr;
++}
++
++static HRESULT read_stream( IInputStream *stream, IBuffer *buffer, UINT32 count, IBuffer **result )
++{
++    IAsyncOperationWithProgress_IBuffer_UINT32 *operation;
++    IAsyncOperationCompletedHandler_boolean *waiter;
++    HRESULT hr;
++
++    *result = NULL;
++    if (!(waiter = waiter_create( &IID_IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT32 ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = IInputStream_ReadAsync( stream, buffer, count, InputStreamOptions_Partial, &operation )))
++        return waiter_wait( waiter, hr, NULL );
++    hr = IAsyncOperationWithProgress_IBuffer_UINT32_put_Completed( operation, (void *)waiter );
++    hr = waiter_wait( waiter, hr, (IUnknown *)operation );
++    if (SUCCEEDED(hr)) hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( operation, result );
++    IAsyncOperationWithProgress_IBuffer_UINT32_Release( operation );
++    return hr;
++}
++
++static HRESULT write_stream( IOutputStream *stream, IBuffer *buffer, UINT32 *written )
++{
++    IAsyncOperationWithProgress_UINT32_UINT32 *operation;
++    IAsyncOperationCompletedHandler_boolean *waiter;
++    HRESULT hr;
++
++    *written = 0;
++    if (!(waiter = waiter_create( &IID_IAsyncOperationWithProgressCompletedHandler_UINT32_UINT32 ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = IOutputStream_WriteAsync( stream, buffer, &operation ))) return waiter_wait( waiter, hr, NULL );
++    hr = IAsyncOperationWithProgress_UINT32_UINT32_put_Completed( operation, (void *)waiter );
++    hr = waiter_wait( waiter, hr, (IUnknown *)operation );
++    if (SUCCEEDED(hr)) hr = IAsyncOperationWithProgress_UINT32_UINT32_GetResults( operation, written );
++    IAsyncOperationWithProgress_UINT32_UINT32_Release( operation );
++    return hr;
++}
++
++static HRESULT copy_stream( void *context, UINT64 *value )
++{
++    struct copy *copy = context;
++    IBuffer *buffer, *result;
++    UINT32 length, written;
++    HRESULT hr;
++
++    if (SUCCEEDED(hr = create_buffer( 0x10000, &buffer )))
++    {
++        while (*value < copy->count)
++        {
++            if (FAILED(hr = read_stream( copy->source, buffer, min( copy->count - *value, 0x10000 ), &result )) || !result) break;
++            length = written = 0;
++            hr = IBuffer_get_Length( result, &length );
++            if (SUCCEEDED(hr) && length) hr = write_stream( copy->dest, result, &written );
++            IBuffer_Release( result );
++            *value += written;
++            if (FAILED(hr) || !length) break;
++            if (written < length)
++            {
++                hr = HRESULT_FROM_WIN32( ERROR_WRITE_FAULT );
++                break;
++            }
++        }
++        IBuffer_Release( buffer );
++    }
++    if (copy->close)
++    {
++        close_object( copy->source );
++        close_object( copy->dest );
++    }
++    IInputStream_Release( copy->source );
++    IOutputStream_Release( copy->dest );
++    free( copy );
++    return hr;
++}
++
++static HRESULT start_copy( IInputStream *source, IOutputStream *dest, UINT64 count, BOOL close,
++                           IAsyncOperationWithProgress_UINT64_UINT64 **operation )
++{
++    struct copy *copy;
++
++    *operation = NULL;
++    if (!source || !dest) return E_POINTER;
++    if (!(copy = malloc( sizeof(*copy) ))) return E_OUTOFMEMORY;
++    IInputStream_AddRef( (copy->source = source) );
++    IOutputStream_AddRef( (copy->dest = dest) );
++    copy->count = count;
++    copy->close = close;
++    return result_create_async( &IID_IAsyncOperationWithProgress_UINT64_UINT64, RESULT_UINT64, TRUE, copy_stream, copy,
++                                (void **)operation );
++}
++
++struct stream_statics
++{
++    IActivationFactory         IActivationFactory_iface;
++    IRandomAccessStreamStatics IRandomAccessStreamStatics_iface;
++};
++
++static inline struct stream_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct stream_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct stream_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IRandomAccessStreamStatics )) *out = &impl->IRandomAccessStreamStatics_iface;
++    else
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IRandomAccessStreamStatics, struct stream_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_CopyAsync( IRandomAccessStreamStatics *iface, IInputStream *source, IOutputStream *dest,
++                                         IAsyncOperationWithProgress_UINT64_UINT64 **operation )
++{
++    TRACE( "iface %p, source %p, dest %p, operation %p.\n", iface, source, dest, operation );
++    return start_copy( source, dest, ~(UINT64)0, FALSE, operation );
++}
++
++static HRESULT WINAPI statics_CopySizeAsync( IRandomAccessStreamStatics *iface, IInputStream *source, IOutputStream *dest,
++                                             UINT64 count, IAsyncOperationWithProgress_UINT64_UINT64 **operation )
++{
++    TRACE( "iface %p, source %p, dest %p, count %I64u, operation %p.\n", iface, source, dest, count, operation );
++    return start_copy( source, dest, count, FALSE, operation );
++}
++
++static HRESULT WINAPI statics_CopyAndCloseAsync( IRandomAccessStreamStatics *iface, IInputStream *source, IOutputStream *dest,
++                                                 IAsyncOperationWithProgress_UINT64_UINT64 **operation )
++{
++    TRACE( "iface %p, source %p, dest %p, operation %p.\n", iface, source, dest, operation );
++    return start_copy( source, dest, ~(UINT64)0, TRUE, operation );
++}
++
++static const IRandomAccessStreamStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* IRandomAccessStreamStatics methods */
++    statics_CopyAsync,
++    statics_CopySizeAsync,
++    statics_CopyAndCloseAsync,
++};
++
++static struct stream_statics stream_statics =
++{
++    {&factory_vtbl},
++    {&statics_vtbl},
++};
++
++IActivationFactory *random_access_stream_factory = &stream_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.storage/streams.c b/dlls/windows.storage/streams.c
+index b5d0eefc..f9be64b9 100644
+--- a/dlls/windows.storage/streams.c
++++ b/dlls/windows.storage/streams.c
+@@ -20,6 +20,7 @@
+ 
+ #include <assert.h>
+ #include "private.h"
++#include "vector.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(storage);
+ 
+@@ -121,26 +122,32 @@ DEFINE_IINSPECTABLE( random_access_stream_reference_statics, IRandomAccessStream
+ static HRESULT WINAPI random_access_stream_reference_statics_CreateFromFile( IRandomAccessStreamReferenceStatics *iface, IStorageFile *file,
+                                                                              IRandomAccessStreamReference **stream_reference )
+ {
+-    FIXME( "iface %p, file %p, stream_reference %p stub!\n", iface, file, stream_reference );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, file %p, stream_reference %p.\n", iface, file, stream_reference );
++
++    *stream_reference = NULL;
++    if (!file) return E_POINTER;
++    return stream_reference_create( file, NULL, NULL, stream_reference );
+ }
+ 
+ static HRESULT WINAPI random_access_stream_reference_statics_CreateFromUri( IRandomAccessStreamReferenceStatics *iface, IUriRuntimeClass *uri,
+                                                                             IRandomAccessStreamReference **stream_reference )
+ {
+-    FIXME( "iface %p, uri %p, stream_reference %p stub!\n", iface, uri, stream_reference );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, uri %p, stream_reference %p.\n", iface, uri, stream_reference );
++
++    *stream_reference = NULL;
++    if (!uri) return E_POINTER;
++    return stream_reference_create( NULL, NULL, uri, stream_reference );
+ }
+ 
+ static HRESULT WINAPI random_access_stream_reference_statics_CreateFromStream( IRandomAccessStreamReferenceStatics *iface, IRandomAccessStream *stream,
+                                                                                IRandomAccessStreamReference **stream_reference )
+ {
+-    FIXME( "iface %p, stream %p, stream_reference %p stub!\n", iface, stream, stream_reference );
++    TRACE( "iface %p, stream %p, stream_reference %p.\n", iface, stream, stream_reference );
+ 
+     *stream_reference = NULL;
+ 
+     if (!stream) return E_POINTER;
+-    return E_NOTIMPL;
++    return stream_reference_create( NULL, stream, NULL, stream_reference );
+ }
+ 
+ static const struct IRandomAccessStreamReferenceStaticsVtbl random_access_stream_reference_statics_vtbl =
+@@ -171,6 +178,16 @@ IActivationFactory *random_access_stream_reference_factory = &random_access_stre
+  * InMemoryRandomAccessStream
+  */
+ 
++/* what clones and views of a stream share */
++struct memory_data
++{
++    LONG ref;
++    CRITICAL_SECTION cs;
++    BYTE *buffer;
++    size_t capacity;
++    size_t size;
++};
++
+ struct memory_stream
+ {
+     IRandomAccessStream IRandomAccessStream_iface;
+@@ -179,13 +196,22 @@ struct memory_stream
+     IClosable IClosable_iface;
+     LONG ref;
+ 
+-    BYTE *buffer;
+-    size_t capacity;
+-    size_t size;
++    struct memory_data *data;
+     size_t pos;
++    BOOL input;
++    BOOL output;
+     BOOL closed;
+ };
+ 
++static void memory_data_release( struct memory_data *data )
++{
++    if (InterlockedDecrement( &data->ref )) return;
++    data->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection( &data->cs );
++    free( data->buffer );
++    free( data );
++}
++
+ static void memory_stream_read( struct memory_stream *impl, IBuffer *buffer, UINT32 count )
+ {
+     IBufferByteAccess *access;
+@@ -195,13 +221,15 @@ static void memory_stream_read( struct memory_stream *impl, IBuffer *buffer, UIN
+     IBufferByteAccess_Buffer( access, &data );
+     IBufferByteAccess_Release( access );
+ 
+-    count = (impl->size >= impl->pos) ? min( count, impl->size - impl->pos ) : 0;
+-    memcpy( data, &impl->buffer[impl->pos], count );
++    EnterCriticalSection( &impl->data->cs );
++    count = (impl->data->size >= impl->pos) ? min( count, impl->data->size - impl->pos ) : 0;
++    if (count) memcpy( data, &impl->data->buffer[impl->pos], count );
+     impl->pos += count;
++    LeaveCriticalSection( &impl->data->cs );
+     IBuffer_put_Length( buffer, count );
+ }
+ 
+-static HRESULT memory_stream_require_capacity( struct memory_stream *impl, size_t capacity )
++static HRESULT memory_stream_require_capacity( struct memory_data *impl, size_t capacity )
+ {
+     BYTE *new_buffer;
+ 
+@@ -236,15 +264,19 @@ static HRESULT WINAPI memory_stream_random_access_QueryInterface( IRandomAccessS
+ 
+     if (IsEqualGUID( iid, &IID_IUnknown )
+             || IsEqualGUID( iid, &IID_IInspectable )
+-            || IsEqualGUID( iid, &IID_IRandomAccessStream ))
++            || IsEqualGUID( iid, &IID_IAgileObject ))
++    {
++        *out = iface;
++    }
++    else if (impl->input && impl->output && IsEqualGUID( iid, &IID_IRandomAccessStream ))
+     {
+         *out = iface;
+     }
+-    else if (IsEqualGUID( iid, &IID_IInputStream ))
++    else if (impl->input && IsEqualGUID( iid, &IID_IInputStream ))
+     {
+         *out = &impl->IInputStream_iface;
+     }
+-    else if (IsEqualGUID( iid, &IID_IOutputStream ))
++    else if (impl->output && IsEqualGUID( iid, &IID_IOutputStream ))
+     {
+         *out = &impl->IOutputStream_iface;
+     }
+@@ -279,7 +311,10 @@ static ULONG WINAPI memory_stream_random_access_Release( IRandomAccessStream *if
+     TRACE( "iface %p, ref %lu.\n", iface, ref );
+ 
+     if (!ref)
+-        free( impl->buffer );
++    {
++        memory_data_release( impl->data );
++        free( impl );
++    }
+ 
+     return ref;
+ }
+@@ -314,7 +349,7 @@ static HRESULT WINAPI memory_stream_random_access_get_Size( IRandomAccessStream
+         return RO_E_CLOSED;
+     }
+ 
+-    *value = impl->size;
++    *value = impl->data->size;
+     return S_OK;
+ }
+ 
+@@ -329,29 +364,45 @@ static HRESULT WINAPI memory_stream_random_access_put_Size( IRandomAccessStream
+         return RO_E_CLOSED;
+ 
+     /* Native truncates the size to 32 bits, which is not replicated here if size_t is 64 bits. */
+-    if (FAILED(hr = memory_stream_require_capacity( impl, value )))
+-        return hr;
+-
+-    impl->size = value;
+-    return S_OK;
++    EnterCriticalSection( &impl->data->cs );
++    if (SUCCEEDED(hr = memory_stream_require_capacity( impl->data, value )))
++        impl->data->size = value;
++    LeaveCriticalSection( &impl->data->cs );
++    return hr;
+ }
+ 
++static HRESULT memory_stream_create( struct memory_data *data, size_t pos, struct memory_stream **out );
++
+ static HRESULT WINAPI memory_stream_random_access_GetInputStreamAt( IRandomAccessStream *iface, UINT64 position,
+         IInputStream **stream )
+ {
+-    FIXME( "iface %p, position %I64u, stream %p stub!\n", iface, position, stream );
++    struct memory_stream *impl = impl_from_IRandomAccessStream( iface ), *view;
++    HRESULT hr;
++
++    TRACE( "iface %p, position %I64u, stream %p.\n", iface, position, stream );
+ 
+     *stream = NULL;
+-    return E_NOTIMPL;
++    if (impl->closed) return RO_E_CLOSED;
++    if (FAILED(hr = memory_stream_create( impl->data, position, &view ))) return hr;
++    view->output = FALSE;
++    *stream = &view->IInputStream_iface;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI memory_stream_random_access_GetOutputStreamAt( IRandomAccessStream *iface, UINT64 position,
+         IOutputStream **stream )
+ {
+-    FIXME( "iface %p, position %I64u, stream %p stub!\n", iface, position, stream );
++    struct memory_stream *impl = impl_from_IRandomAccessStream( iface ), *view;
++    HRESULT hr;
++
++    TRACE( "iface %p, position %I64u, stream %p.\n", iface, position, stream );
+ 
+     *stream = NULL;
+-    return E_NOTIMPL;
++    if (impl->closed) return RO_E_CLOSED;
++    if (FAILED(hr = memory_stream_create( impl->data, position, &view ))) return hr;
++    view->input = FALSE;
++    *stream = &view->IOutputStream_iface;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI memory_stream_random_access_get_Position( IRandomAccessStream *iface, UINT64 *value )
+@@ -379,10 +430,16 @@ static HRESULT WINAPI memory_stream_random_access_Seek( IRandomAccessStream *ifa
+ 
+ static HRESULT WINAPI memory_stream_random_access_CloneStream( IRandomAccessStream *iface, IRandomAccessStream **stream )
+ {
+-    FIXME( "iface %p, stream %p stub!\n", iface, stream );
++    struct memory_stream *impl = impl_from_IRandomAccessStream( iface ), *clone;
++    HRESULT hr;
++
++    TRACE( "iface %p, stream %p.\n", iface, stream );
+ 
+     *stream = NULL;
+-    return E_NOTIMPL;
++    if (impl->closed) return RO_E_CLOSED;
++    if (FAILED(hr = memory_stream_create( impl->data, 0, &clone ))) return hr;
++    *stream = &clone->IRandomAccessStream_iface;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI memory_stream_random_access_get_CanRead( IRandomAccessStream *iface, BOOLEAN *value )
+@@ -640,16 +697,19 @@ static HRESULT memory_stream_output_async( IUnknown *invoker, IUnknown *param, P
+     if (capacity < impl->pos || capacity < length)
+         return HRESULT_FROM_WIN32( ERROR_DISK_FULL );
+ 
+-    if (FAILED(hr = memory_stream_require_capacity( impl, capacity )))
+-        return hr;
+-
+     IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
+     IBufferByteAccess_Buffer( access, &data );
+     IBufferByteAccess_Release( access );
+ 
+-    memcpy( &impl->buffer[impl->pos], data, length );
+-    impl->pos += length;
+-    impl->size = max( impl->size, impl->pos );
++    EnterCriticalSection( &impl->data->cs );
++    if (SUCCEEDED(hr = memory_stream_require_capacity( impl->data, capacity )))
++    {
++        memcpy( &impl->data->buffer[impl->pos], data, length );
++        impl->pos += length;
++        impl->data->size = max( impl->data->size, impl->pos );
++    }
++    LeaveCriticalSection( &impl->data->cs );
++    if (FAILED(hr)) return hr;
+ 
+     result->vt = VT_UI4;
+     result->ulVal = length;
+@@ -679,14 +739,14 @@ static HRESULT WINAPI memory_stream_output_FlushAsync( IOutputStream *iface, IAs
+ {
+     struct memory_stream *impl = impl_from_IOutputStream( iface );
+ 
+-    FIXME( "iface %p, operation %p stub!\n", iface, operation );
++    TRACE( "iface %p, operation %p.\n", iface, operation );
+ 
+     *operation = NULL;
+ 
+     if (impl->closed)
+         return RO_E_CLOSED;
+ 
+-    return E_NOTIMPL;
++    return result_create( &IID_IAsyncOperation_boolean, RESULT_BOOL, S_OK, TRUE, (void **)operation );
+ }
+ 
+ static const struct IOutputStreamVtbl memory_stream_output_vtbl =
+@@ -704,17 +764,30 @@ static const struct IOutputStreamVtbl memory_stream_output_vtbl =
+     memory_stream_output_FlushAsync,
+ };
+ 
+-static HRESULT memory_stream_create( IRandomAccessStream **out )
++/* data is that of an existing stream, or NULL for a new one */
++static HRESULT memory_stream_create( struct memory_data *data, size_t pos, struct memory_stream **out )
+ {
+     struct memory_stream *impl;
+ 
+-    TRACE( "out %p.\n", out );
++    TRACE( "data %p, pos %Iu, out %p.\n", data, pos, out );
+ 
+-    if (!(impl = calloc( 1, sizeof(*impl) )))
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (data) InterlockedIncrement( &data->ref );
++    else
+     {
+-        *out = NULL;
+-        return E_OUTOFMEMORY;
++        if (!(data = calloc( 1, sizeof(*data) )))
++        {
++            free( impl );
++            return E_OUTOFMEMORY;
++        }
++        data->ref = 1;
++        InitializeCriticalSectionEx( &data->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++        data->cs.DebugInfo->Spare[0] = (DWORD_PTR)( __FILE__ ": memory_data.cs" );
+     }
++    impl->data = data;
++    impl->pos = pos;
++    impl->input = impl->output = TRUE;
+ 
+     impl->ref = 1;
+     impl->IRandomAccessStream_iface.lpVtbl = &memory_stream_random_access_vtbl;
+@@ -722,7 +795,7 @@ static HRESULT memory_stream_create( IRandomAccessStream **out )
+     impl->IOutputStream_iface.lpVtbl = &memory_stream_output_vtbl;
+     impl->IClosable_iface.lpVtbl = &memory_stream_closable_vtbl;
+ 
+-    *out = &impl->IRandomAccessStream_iface;
++    *out = impl;
+     return S_OK;
+ }
+ 
+@@ -797,22 +870,17 @@ static HRESULT STDMETHODCALLTYPE memory_stream_activation_factory_GetTrustLevel(
+ static HRESULT STDMETHODCALLTYPE memory_stream_activation_factory_ActivateInstance( IActivationFactory *iface,
+         IInspectable **instance )
+ {
+-    IRandomAccessStream *out;
++    struct memory_stream *stream;
+     HRESULT hr;
+ 
+     TRACE( "iface %p, instance %p.\n", iface, instance );
+ 
+     *instance = NULL;
+ 
+-    if (SUCCEEDED(hr = memory_stream_create( &out )))
+-    {
+-        hr = IRandomAccessStream_QueryInterface( out, &IID_IInspectable, (void **)instance );
+-        IRandomAccessStream_Release( out );
+-        if (SUCCEEDED(hr))
+-            TRACE( "created InMemoryRandomAccessStream %p.\n", *instance );
+-    }
+-
+-    return hr;
++    if (FAILED(hr = memory_stream_create( NULL, 0, &stream ))) return hr;
++    *instance = (IInspectable *)&stream->IRandomAccessStream_iface;
++    TRACE( "created InMemoryRandomAccessStream %p.\n", *instance );
++    return S_OK;
+ }
+ 
+ static const struct IActivationFactoryVtbl memory_stream_activation_factory_vtbl =
+diff --git a/dlls/windows.storage/tests/Makefile.in b/dlls/windows.storage/tests/Makefile.in
+index 467fd076..a24919b8 100644
+--- a/dlls/windows.storage/tests/Makefile.in
++++ b/dlls/windows.storage/tests/Makefile.in
+@@ -2,4 +2,5 @@ TESTDLL = windows.storage.dll
+ IMPORTS = combase
+ 
+ SOURCES = \
++	files.c \
+ 	storage.c
+diff --git a/dlls/windows.storage/tests/files.c b/dlls/windows.storage/tests/files.c
+new file mode 100644
+index 00000000..5e4fbe00
+--- /dev/null
++++ b/dlls/windows.storage/tests/files.c
+@@ -0,0 +1,876 @@
++/*
++ * Tests for streams and the contents of files
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "winstring.h"
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_Storage
++#define WIDL_using_Windows_Storage_Streams
++#include "windows.storage.streams.h"
++#include "robuffer.h"
++
++/* the identifiers of the headers above are defined in storage.c */
++#include "initguid.h"
++#include "windows.storage.h"
++
++#include "wine/test.h"
++
++#define check_hr( hr, expect ) check_hr_( __LINE__, hr, expect )
++static void check_hr_( unsigned int line, HRESULT hr, HRESULT expect )
++{
++    ok_(__FILE__, line)( hr == expect, "got %#lx, expected %#lx\n", hr, expect );
++}
++
++static HRESULT get_factory( const WCHAR *name, const IID *iid, void **factory )
++{
++    HSTRING str;
++    HRESULT hr;
++
++    WindowsCreateString( name, wcslen( name ), &str );
++    hr = RoGetActivationFactory( str, iid, factory );
++    WindowsDeleteString( str );
++    return hr;
++}
++
++static HRESULT create_object( const WCHAR *name, const IID *iid, void **object )
++{
++    IInspectable *inspectable;
++    HSTRING str;
++    HRESULT hr;
++
++    *object = NULL;
++    WindowsCreateString( name, wcslen( name ), &str );
++    hr = RoActivateInstance( str, &inspectable );
++    WindowsDeleteString( str );
++    if (FAILED(hr)) return hr;
++    hr = IInspectable_QueryInterface( inspectable, iid, object );
++    IInspectable_Release( inspectable );
++    return hr;
++}
++
++#define wait_for( operation, status ) wait_for_( __LINE__, operation, status )
++static void wait_for_( unsigned int line, void *operation, AsyncStatus expect )
++{
++    AsyncStatus status = Started;
++    IAsyncInfo *info;
++    unsigned int i;
++    HRESULT hr;
++
++    hr = IUnknown_QueryInterface( (IUnknown *)operation, &IID_IAsyncInfo, (void **)&info );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    for (i = 0; i < 500 && status == Started; i++)
++    {
++        if (i) Sleep( 10 );
++        hr = IAsyncInfo_get_Status( info, &status );
++        ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    }
++    ok_(__FILE__, line)( status == expect, "got status %d\n", status );
++    IAsyncInfo_Release( info );
++}
++
++#define check_buffer( buffer, data, size ) check_buffer_( __LINE__, buffer, data, size )
++static void check_buffer_( unsigned int line, IBuffer *buffer, const void *expect, UINT32 expect_size )
++{
++    IBufferByteAccess *access;
++    UINT32 i, size = 0;
++    BYTE *data = NULL;
++    HRESULT hr;
++
++    hr = IBuffer_get_Length( buffer, &size );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( size == expect_size, "got size %u, expected %u\n", size, expect_size );
++    hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    hr = IBufferByteAccess_Buffer( access, &data );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    for (i = 0; i < min( size, expect_size ); i++) if (data[i] != ((const BYTE *)expect)[i]) break;
++    ok_(__FILE__, line)( i == min( size, expect_size ), "%u: got %#x, expected %#x\n", i, data[i], ((const BYTE *)expect)[i] );
++    IBufferByteAccess_Release( access );
++}
++
++static HSTRING create_string( const WCHAR *str )
++{
++    HSTRING ret = NULL;
++    HRESULT hr;
++
++    hr = WindowsCreateString( str, wcslen( str ), &ret );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    return ret;
++}
++
++static IBuffer *create_buffer( const void *data, UINT32 size, UINT32 capacity )
++{
++    IBufferByteAccess *access;
++    IBufferFactory *factory;
++    IBuffer *buffer = NULL;
++    BYTE *dst;
++    HRESULT hr;
++
++    hr = get_factory( L"Windows.Storage.Streams.Buffer", &IID_IBufferFactory, (void **)&factory );
++    check_hr( hr, S_OK );
++    hr = IBufferFactory_Create( factory, capacity, &buffer );
++    check_hr( hr, S_OK );
++    IBufferFactory_Release( factory );
++    hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
++    check_hr( hr, S_OK );
++    hr = IBufferByteAccess_Buffer( access, &dst );
++    check_hr( hr, S_OK );
++    if (size) memcpy( dst, data, size );
++    IBufferByteAccess_Release( access );
++    hr = IBuffer_put_Length( buffer, size );
++    check_hr( hr, S_OK );
++    return buffer;
++}
++
++#define stream_write( stream, data, size ) stream_write_( __LINE__, stream, data, size )
++static void stream_write_( unsigned int line, void *stream, const void *data, UINT32 size )
++{
++    IAsyncOperationWithProgress_UINT32_UINT32 *operation;
++    IBuffer *buffer = create_buffer( data, size, size );
++    IOutputStream *output;
++    UINT32 written = 0;
++    HRESULT hr;
++
++    hr = IUnknown_QueryInterface( (IUnknown *)stream, &IID_IOutputStream, (void **)&output );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    hr = IOutputStream_WriteAsync( output, buffer, &operation );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    wait_for_( line, operation, Completed );
++    hr = IAsyncOperationWithProgress_UINT32_UINT32_GetResults( operation, &written );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( written == size, "got %u\n", written );
++    IAsyncOperationWithProgress_UINT32_UINT32_Release( operation );
++    IOutputStream_Release( output );
++    IBuffer_Release( buffer );
++}
++
++#define check_read( stream, count, data, size ) check_read_( __LINE__, stream, count, data, size )
++static void check_read_( unsigned int line, void *stream, UINT32 count, const void *data, UINT32 size )
++{
++    IAsyncOperationWithProgress_IBuffer_UINT32 *operation;
++    IBuffer *buffer = create_buffer( NULL, 0, count ), *result = NULL;
++    IInputStream *input;
++    HRESULT hr;
++
++    hr = IUnknown_QueryInterface( (IUnknown *)stream, &IID_IInputStream, (void **)&input );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    hr = IInputStream_ReadAsync( input, buffer, count, InputStreamOptions_None, &operation );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    wait_for_( line, operation, Completed );
++    hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( operation, &result );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    check_buffer_( line, result, data, size );
++    IBuffer_Release( result );
++    IAsyncOperationWithProgress_IBuffer_UINT32_Release( operation );
++    IInputStream_Release( input );
++    IBuffer_Release( buffer );
++}
++
++static UINT64 get_size( IRandomAccessStream *stream )
++{
++    UINT64 size = ~0;
++    HRESULT hr = IRandomAccessStream_get_Size( stream, &size );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    return size;
++}
++
++static UINT64 get_position( IRandomAccessStream *stream )
++{
++    UINT64 position = ~0;
++    HRESULT hr = IRandomAccessStream_get_Position( stream, &position );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    return position;
++}
++
++static IRandomAccessStream *create_memory_stream(void)
++{
++    IRandomAccessStream *stream = NULL;
++    HRESULT hr;
++
++    hr = create_object( L"Windows.Storage.Streams.InMemoryRandomAccessStream", &IID_IRandomAccessStream, (void **)&stream );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    return stream;
++}
++
++static void close_object( void *object )
++{
++    IClosable *closable;
++    HRESULT hr;
++
++    hr = IUnknown_QueryInterface( (IUnknown *)object, &IID_IClosable, (void **)&closable );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IClosable_Close( closable );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    IClosable_Release( closable );
++}
++
++/* streams in memory that share their contents */
++static void test_memory_views(void)
++{
++    static const BYTE bytes[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
++    static const BYTE changed[] = { 0, 1, 2, 3, 4, 0xa0, 0xa1, 0xa2, 0xa3 };
++    IRandomAccessStream *stream, *clone;
++    IAsyncOperation_boolean *flush;
++    IOutputStream *output;
++    IInputStream *input;
++    boolean result;
++    IUnknown *unk;
++    HRESULT hr;
++
++    stream = create_memory_stream();
++    stream_write( stream, bytes, sizeof(bytes) );
++    ok( get_size( stream ) == 8, "got %I64u\n", get_size( stream ) );
++    ok( get_position( stream ) == 8, "got %I64u\n", get_position( stream ) );
++
++    hr = IRandomAccessStream_CloneStream( stream, &clone );
++    check_hr( hr, S_OK );
++    ok( clone != stream, "got the same stream\n" );
++    ok( get_position( clone ) == 0, "got %I64u\n", get_position( clone ) );
++    ok( get_size( clone ) == 8, "got %I64u\n", get_size( clone ) );
++
++    hr = IRandomAccessStream_GetInputStreamAt( stream, 6, &input );
++    check_hr( hr, S_OK );
++    hr = IInputStream_QueryInterface( input, &IID_IRandomAccessStream, (void **)&unk );
++    check_hr( hr, E_NOINTERFACE );
++    hr = IInputStream_QueryInterface( input, &IID_IOutputStream, (void **)&unk );
++    check_hr( hr, E_NOINTERFACE );
++    check_read( input, 100, bytes + 6, 2 );
++    ok( get_position( stream ) == 8, "got %I64u\n", get_position( stream ) );
++    IInputStream_Release( input );
++
++    hr = IRandomAccessStream_GetOutputStreamAt( stream, 5, &output );
++    check_hr( hr, S_OK );
++    hr = IOutputStream_QueryInterface( output, &IID_IInputStream, (void **)&unk );
++    check_hr( hr, E_NOINTERFACE );
++    stream_write( output, changed + 5, 4 );
++    hr = IOutputStream_FlushAsync( output, &flush );
++    check_hr( hr, S_OK );
++    wait_for( flush, Completed );
++    result = FALSE;
++    hr = IAsyncOperation_boolean_GetResults( flush, &result );
++    check_hr( hr, S_OK );
++    ok( result, "got %d\n", result );
++    IAsyncOperation_boolean_Release( flush );
++    IOutputStream_Release( output );
++
++    ok( get_size( stream ) == 9, "got %I64u\n", get_size( stream ) );
++    ok( get_size( clone ) == 9, "got %I64u\n", get_size( clone ) );
++    close_object( stream );
++    IRandomAccessStream_Release( stream );
++    check_read( clone, 100, changed, sizeof(changed) );
++    ok( get_position( clone ) == 9, "got %I64u\n", get_position( clone ) );
++    hr = IRandomAccessStream_put_Size( clone, 2 );
++    check_hr( hr, S_OK );
++    hr = IRandomAccessStream_Seek( clone, 0 );
++    check_hr( hr, S_OK );
++    check_read( clone, 100, bytes, 2 );
++    ok( !IRandomAccessStream_Release( clone ), "the clone still exists\n" );
++}
++
++struct copied_handler
++{
++    IAsyncOperationWithProgressCompletedHandler_UINT64_UINT64 iface;
++    LONG ref;
++    LONG count;
++    AsyncStatus status;
++    UINT64 result;
++    HANDLE event;
++};
++
++static HRESULT WINAPI copied_QueryInterface( IAsyncOperationWithProgressCompletedHandler_UINT64_UINT64 *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAsyncOperationWithProgressCompletedHandler_UINT64_UINT64 ))
++    {
++        IAsyncOperationWithProgressCompletedHandler_UINT64_UINT64_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI copied_AddRef( IAsyncOperationWithProgressCompletedHandler_UINT64_UINT64 *iface )
++{
++    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct copied_handler, iface )->ref );
++}
++
++static ULONG WINAPI copied_Release( IAsyncOperationWithProgressCompletedHandler_UINT64_UINT64 *iface )
++{
++    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct copied_handler, iface )->ref );
++}
++
++static HRESULT WINAPI copied_Invoke( IAsyncOperationWithProgressCompletedHandler_UINT64_UINT64 *iface,
++                                     IAsyncOperationWithProgress_UINT64_UINT64 *operation, AsyncStatus status )
++{
++    struct copied_handler *handler = CONTAINING_RECORD( iface, struct copied_handler, iface );
++    HRESULT hr;
++
++    InterlockedIncrement( &handler->count );
++    handler->status = status;
++    hr = IAsyncOperationWithProgress_UINT64_UINT64_GetResults( operation, &handler->result );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    SetEvent( handler->event );
++    return S_OK;
++}
++
++static const IAsyncOperationWithProgressCompletedHandler_UINT64_UINT64Vtbl copied_vtbl =
++{
++    copied_QueryInterface,
++    copied_AddRef,
++    copied_Release,
++    copied_Invoke,
++};
++
++static void test_copy(void)
++{
++    struct copied_handler handler = {{&copied_vtbl}, 1};
++    IAsyncOperationWithProgress_UINT64_UINT64 *operation;
++    IRandomAccessStreamStatics *statics;
++    IRandomAccessStream *source, *dest;
++    IOutputStream *output;
++    IInputStream *input;
++    UINT32 size = 200000, i;
++    UINT64 count, pos;
++    BYTE *data;
++    HRESULT hr;
++    DWORD ret;
++
++    hr = get_factory( L"Windows.Storage.Streams.RandomAccessStream", &IID_IRandomAccessStreamStatics, (void **)&statics );
++    check_hr( hr, S_OK );
++
++    data = malloc( size );
++    for (i = 0; i < size; i++) data[i] = i % 251;
++    source = create_memory_stream();
++    dest = create_memory_stream();
++    stream_write( source, data, size );
++    hr = IRandomAccessStream_GetInputStreamAt( source, 0, &input );
++    check_hr( hr, S_OK );
++    hr = IRandomAccessStream_QueryInterface( dest, &IID_IOutputStream, (void **)&output );
++    check_hr( hr, S_OK );
++
++    hr = IRandomAccessStreamStatics_CopyAsync( statics, NULL, output, &operation );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = IRandomAccessStreamStatics_CopyAsync( statics, input, NULL, &operation );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++
++    hr = IRandomAccessStreamStatics_CopySizeAsync( statics, input, output, 5, &operation );
++    check_hr( hr, S_OK );
++    wait_for( operation, Completed );
++    count = 0;
++    hr = IAsyncOperationWithProgress_UINT64_UINT64_GetResults( operation, &count );
++    check_hr( hr, S_OK );
++    ok( count == 5, "got %I64u\n", count );
++    IAsyncOperationWithProgress_UINT64_UINT64_Release( operation );
++    ok( get_size( dest ) == 5, "got %I64u\n", get_size( dest ) );
++
++    /* the rest */
++    handler.event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    hr = IRandomAccessStreamStatics_CopyAsync( statics, input, output, &operation );
++    check_hr( hr, S_OK );
++    hr = IAsyncOperationWithProgress_UINT64_UINT64_put_Completed( operation, &handler.iface );
++    check_hr( hr, S_OK );
++    ret = WaitForSingleObject( handler.event, 5000 );
++    ok( !ret, "got %lu\n", ret );
++    ok( handler.count == 1, "got %ld calls\n", handler.count );
++    ok( handler.status == Completed, "got status %d\n", handler.status );
++    ok( handler.result == size - 5, "got %I64u\n", handler.result );
++    IAsyncOperationWithProgress_UINT64_UINT64_Release( operation );
++    CloseHandle( handler.event );
++    ok( get_size( dest ) == size, "got %I64u\n", get_size( dest ) );
++    hr = IRandomAccessStream_Seek( dest, 0 );
++    check_hr( hr, S_OK );
++    check_read( dest, size, data, size );
++
++    /* there's nothing left */
++    hr = IRandomAccessStreamStatics_CopyAndCloseAsync( statics, input, output, &operation );
++    check_hr( hr, S_OK );
++    wait_for( operation, Completed );
++    count = 0xdeadbeef;
++    hr = IAsyncOperationWithProgress_UINT64_UINT64_GetResults( operation, &count );
++    check_hr( hr, S_OK );
++    ok( !count, "got %I64u\n", count );
++    IAsyncOperationWithProgress_UINT64_UINT64_Release( operation );
++    hr = IRandomAccessStream_get_Position( dest, &pos );
++    check_hr( hr, RO_E_CLOSED );
++
++    /* the streams are closed now */
++    hr = IRandomAccessStreamStatics_CopyAsync( statics, input, output, &operation );
++    check_hr( hr, S_OK );
++    wait_for( operation, Error );
++    hr = IAsyncOperationWithProgress_UINT64_UINT64_GetResults( operation, &count );
++    check_hr( hr, RO_E_CLOSED );
++    IAsyncOperationWithProgress_UINT64_UINT64_Release( operation );
++
++    IInputStream_Release( input );
++    IOutputStream_Release( output );
++    IRandomAccessStream_Release( source );
++    IRandomAccessStream_Release( dest );
++    IRandomAccessStreamStatics_Release( statics );
++    free( data );
++}
++
++static WCHAR test_dir[MAX_PATH], test_path[MAX_PATH];
++
++#define write_test_file( data, size ) write_test_file_( __LINE__, data, size )
++static void write_test_file_( unsigned int line, const void *data, DWORD size )
++{
++    HANDLE file = CreateFileW( test_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
++    DWORD count = 0;
++    BOOL ret;
++
++    ok_(__FILE__, line)( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ret = WriteFile( file, data, size, &count, NULL );
++    ok_(__FILE__, line)( ret && count == size, "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++}
++
++#define check_test_file( data, size ) check_test_file_( __LINE__, data, size )
++static void check_test_file_( unsigned int line, const void *data, DWORD size )
++{
++    HANDLE file = CreateFileW( test_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
++    BYTE buffer[256];
++    DWORD count = 0;
++    BOOL ret;
++
++    ok_(__FILE__, line)( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ret = ReadFile( file, buffer, sizeof(buffer), &count, NULL );
++    ok_(__FILE__, line)( ret, "got error %lu\n", GetLastError() );
++    ok_(__FILE__, line)( count == size && !memcmp( buffer, data, min( count, size ) ), "got %lu bytes: %s\n", count,
++                         debugstr_an( (char *)buffer, count ) );
++    CloseHandle( file );
++}
++
++static IStorageFile *get_test_file(void)
++{
++    IAsyncOperation_StorageFile *operation;
++    IStorageFileStatics *statics;
++    IStorageFile *file = NULL;
++    HSTRING path;
++    HRESULT hr;
++
++    hr = get_factory( L"Windows.Storage.StorageFile", &IID_IStorageFileStatics, (void **)&statics );
++    check_hr( hr, S_OK );
++    path = create_string( test_path );
++    hr = IStorageFileStatics_GetFileFromPathAsync( statics, path, &operation );
++    check_hr( hr, S_OK );
++    wait_for( operation, Completed );
++    hr = IAsyncOperation_StorageFile_GetResults( operation, &file );
++    check_hr( hr, S_OK );
++    IAsyncOperation_StorageFile_Release( operation );
++    WindowsDeleteString( path );
++    IStorageFileStatics_Release( statics );
++    return file;
++}
++
++#define check_typed_stream( operation, type, data, size ) check_typed_stream_( __LINE__, operation, type, data, size )
++static void check_typed_stream_( unsigned int line, IAsyncOperation_IRandomAccessStreamWithContentType *operation,
++                                 const WCHAR *type, const void *data, UINT32 size )
++{
++    IRandomAccessStreamWithContentType *typed = NULL;
++    IContentTypeProvider *provider;
++    IRandomAccessStream *stream;
++    HSTRING str = NULL;
++    HRESULT hr;
++
++    wait_for_( line, operation, Completed );
++    hr = IAsyncOperation_IRandomAccessStreamWithContentType_GetResults( operation, &typed );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    IAsyncOperation_IRandomAccessStreamWithContentType_Release( operation );
++    if (!typed) return;
++
++    hr = IRandomAccessStreamWithContentType_QueryInterface( typed, &IID_IContentTypeProvider, (void **)&provider );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    hr = IContentTypeProvider_get_ContentType( provider, &str );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), type ), "got %s\n",
++                         debugstr_w(WindowsGetStringRawBuffer( str, NULL )) );
++    WindowsDeleteString( str );
++    IContentTypeProvider_Release( provider );
++
++    hr = IRandomAccessStreamWithContentType_QueryInterface( typed, &IID_IRandomAccessStream, (void **)&stream );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( get_size( stream ) == size, "got %I64u\n", get_size( stream ) );
++    check_read_( line, stream, 100, data, size );
++    IRandomAccessStream_Release( stream );
++    IRandomAccessStreamWithContentType_Release( typed );
++}
++
++static void test_references(void)
++{
++    IAsyncOperation_IRandomAccessStreamWithContentType *operation;
++    IAsyncOperation_IInputStream *input_operation;
++    IRandomAccessStreamReferenceStatics *statics;
++    IRandomAccessStreamReference *reference;
++    IInputStreamReference *input_reference;
++    IUriRuntimeClassFactory *uri_factory;
++    IRandomAccessStream *stream;
++    IUriRuntimeClass *uri;
++    IInputStream *input;
++    IStorageFile *file;
++    HSTRING str;
++    HRESULT hr;
++
++    hr = get_factory( L"Windows.Storage.Streams.RandomAccessStreamReference", &IID_IRandomAccessStreamReferenceStatics,
++                      (void **)&statics );
++    check_hr( hr, S_OK );
++
++    stream = create_memory_stream();
++    stream_write( stream, "abc", 3 );
++    hr = IRandomAccessStreamReferenceStatics_CreateFromStream( statics, stream, &reference );
++    check_hr( hr, S_OK );
++    /* the reference gets its own position */
++    hr = IRandomAccessStreamReference_OpenReadAsync( reference, &operation );
++    check_hr( hr, S_OK );
++    check_typed_stream( operation, L"", "abc", 3 );
++    hr = IRandomAccessStreamReference_OpenReadAsync( reference, &operation );
++    check_hr( hr, S_OK );
++    check_typed_stream( operation, L"", "abc", 3 );
++    IRandomAccessStreamReference_Release( reference );
++    IRandomAccessStream_Release( stream );
++
++    hr = IRandomAccessStreamReferenceStatics_CreateFromFile( statics, NULL, &reference );
++    check_hr( hr, E_POINTER );
++    write_test_file( "file", 4 );
++    file = get_test_file();
++    hr = IRandomAccessStreamReferenceStatics_CreateFromFile( statics, file, &reference );
++    check_hr( hr, S_OK );
++    hr = IRandomAccessStreamReference_OpenReadAsync( reference, &operation );
++    check_hr( hr, S_OK );
++    check_typed_stream( operation, L"text/plain", "file", 4 );
++    IRandomAccessStreamReference_Release( reference );
++
++    /* files are references themselves */
++    hr = IStorageFile_QueryInterface( file, &IID_IRandomAccessStreamReference, (void **)&reference );
++    check_hr( hr, S_OK );
++    hr = IRandomAccessStreamReference_OpenReadAsync( reference, &operation );
++    check_hr( hr, S_OK );
++    check_typed_stream( operation, L"text/plain", "file", 4 );
++    IRandomAccessStreamReference_Release( reference );
++    hr = IStorageFile_QueryInterface( file, &IID_IInputStreamReference, (void **)&input_reference );
++    check_hr( hr, S_OK );
++    hr = IInputStreamReference_OpenSequentialReadAsync( input_reference, &input_operation );
++    check_hr( hr, S_OK );
++    wait_for( input_operation, Completed );
++    hr = IAsyncOperation_IInputStream_GetResults( input_operation, &input );
++    check_hr( hr, S_OK );
++    check_read( input, 100, "file", 4 );
++    IInputStream_Release( input );
++    IAsyncOperation_IInputStream_Release( input_operation );
++    IInputStreamReference_Release( input_reference );
++
++    /* when the file is gone */
++    DeleteFileW( test_path );
++    hr = IStorageFile_QueryInterface( file, &IID_IRandomAccessStreamReference, (void **)&reference );
++    check_hr( hr, S_OK );
++    hr = IRandomAccessStreamReference_OpenReadAsync( reference, &operation );
++    check_hr( hr, S_OK );
++    wait_for( operation, Error );
++    IAsyncOperation_IRandomAccessStreamWithContentType_Release( operation );
++    IRandomAccessStreamReference_Release( reference );
++    IStorageFile_Release( file );
++
++    hr = get_factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory, (void **)&uri_factory );
++    check_hr( hr, S_OK );
++    str = create_string( L"unknown://address/" );
++    hr = IUriRuntimeClassFactory_CreateUri( uri_factory, str, &uri );
++    check_hr( hr, S_OK );
++    WindowsDeleteString( str );
++    IUriRuntimeClassFactory_Release( uri_factory );
++    hr = IRandomAccessStreamReferenceStatics_CreateFromUri( statics, uri, &reference );
++    ok( hr == S_OK || hr == E_INVALIDARG, "got %#lx\n", hr );
++    if (hr == S_OK)
++    {
++        hr = IRandomAccessStreamReference_OpenReadAsync( reference, &operation );
++        check_hr( hr, S_OK );
++        wait_for( operation, Error );
++        IAsyncOperation_IRandomAccessStreamWithContentType_Release( operation );
++        IRandomAccessStreamReference_Release( reference );
++    }
++    IUriRuntimeClass_Release( uri );
++    IRandomAccessStreamReferenceStatics_Release( statics );
++}
++
++static void test_transaction(void)
++{
++    IAsyncOperation_StorageStreamTransaction *operation;
++    IStorageStreamTransaction *transaction;
++    IRandomAccessStream *stream, *stream2;
++    IStorageFile *file;
++    IAsyncAction *action;
++    HRESULT hr;
++
++    write_test_file( "before", 6 );
++    file = get_test_file();
++    hr = IStorageFile_OpenTransactedWriteAsync( file, &operation );
++    check_hr( hr, S_OK );
++    wait_for( operation, Completed );
++    hr = IAsyncOperation_StorageStreamTransaction_GetResults( operation, &transaction );
++    check_hr( hr, S_OK );
++    IAsyncOperation_StorageStreamTransaction_Release( operation );
++    hr = IStorageStreamTransaction_get_Stream( transaction, &stream );
++    check_hr( hr, S_OK );
++    ok( get_size( stream ) == 6, "got %I64u\n", get_size( stream ) );
++    stream_write( stream, "after", 5 );
++    check_test_file( "before", 6 );
++    hr = IStorageStreamTransaction_CommitAsync( transaction, &action );
++    check_hr( hr, S_OK );
++    wait_for( action, Completed );
++    IAsyncAction_Release( action );
++    check_test_file( "aftere", 6 );
++
++    /* what isn't committed is lost */
++    hr = IRandomAccessStream_put_Size( stream, 0 );
++    check_hr( hr, S_OK );
++    check_test_file( "aftere", 6 );
++    close_object( transaction );
++    hr = IStorageStreamTransaction_get_Stream( transaction, &stream2 );
++    check_hr( hr, RO_E_CLOSED );
++    IRandomAccessStream_Release( stream );
++    IStorageStreamTransaction_Release( transaction );
++    check_test_file( "aftere", 6 );
++    IStorageFile_Release( file );
++    DeleteFileW( test_path );
++}
++
++#define check_action( hr, action ) check_action_( __LINE__, hr, action )
++static void check_action_( unsigned int line, HRESULT hr, IAsyncAction *action )
++{
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    if (FAILED(hr)) return;
++    wait_for_( line, action, Completed );
++    hr = IAsyncAction_GetResults( action );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    IAsyncAction_Release( action );
++}
++
++#define check_text( hr, operation, text ) check_text_( __LINE__, hr, operation, text )
++static void check_text_( unsigned int line, HRESULT hr, IAsyncOperation_HSTRING *operation, const WCHAR *text )
++{
++    HSTRING str = NULL;
++
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    if (FAILED(hr)) return;
++    wait_for_( line, operation, Completed );
++    hr = IAsyncOperation_HSTRING_GetResults( operation, &str );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), text ), "got %s\n",
++                         debugstr_w(WindowsGetStringRawBuffer( str, NULL )) );
++    WindowsDeleteString( str );
++    IAsyncOperation_HSTRING_Release( operation );
++}
++
++static void test_FileIO(void)
++{
++    static const BYTE utf8[] = { 'a', 0xc3, 0xa4 }, utf8_bom[] = { 0xef, 0xbb, 0xbf, 'a', 0xc3, 0xa4 };
++    static const BYTE utf16le[] = { 0xff, 0xfe, 'a', 0, 0xe4, 0 }, utf16be[] = { 0xfe, 0xff, 0, 'a', 0, 0xe4 };
++    static const BYTE utf16le_twice[] = { 0xff, 0xfe, 'a', 0, 0xe4, 0, 'a', 0, 0xe4, 0 };
++    static const BYTE invalid[] = { 'a', 0xff };
++    static const WCHAR *lines[] = { L"one", L"", L"three", L"four" };
++    IAsyncOperation_IVector_HSTRING *lines_operation;
++    IAsyncOperation_IBuffer *buffer_operation;
++    IAsyncOperation_HSTRING *text_operation;
++    IVector_HSTRING *vector;
++    IIterable_HSTRING *iterable;
++    IBuffer *buffer, *buffer2;
++    IFileIOStatics *statics;
++    IAsyncAction *action;
++    IStorageFile *file;
++    UINT32 i, count;
++    HSTRING text, str;
++    HRESULT hr;
++
++    hr = get_factory( L"Windows.Storage.FileIO", &IID_IFileIOStatics, (void **)&statics );
++    check_hr( hr, S_OK );
++    write_test_file( utf8, sizeof(utf8) );
++    file = get_test_file();
++    text = create_string( L"a\x00e4" );
++
++    hr = IFileIOStatics_ReadTextAsync( statics, file, &text_operation );
++    check_text( hr, text_operation, L"a\x00e4" );
++    write_test_file( utf8_bom, sizeof(utf8_bom) );
++    hr = IFileIOStatics_ReadTextAsync( statics, file, &text_operation );
++    check_text( hr, text_operation, L"a\x00e4" );
++    write_test_file( utf16le, sizeof(utf16le) );
++    hr = IFileIOStatics_ReadTextAsync( statics, file, &text_operation );
++    check_text( hr, text_operation, L"a\x00e4" );
++    hr = IFileIOStatics_ReadTextWithEncodingAsync( statics, file, UnicodeEncoding_Utf16LE, &text_operation );
++    check_text( hr, text_operation, L"a\x00e4" );
++    write_test_file( utf16be, sizeof(utf16be) );
++    hr = IFileIOStatics_ReadTextAsync( statics, file, &text_operation );
++    check_text( hr, text_operation, L"a\x00e4" );
++    write_test_file( utf16le + 2, sizeof(utf16le) - 2 );
++    hr = IFileIOStatics_ReadTextWithEncodingAsync( statics, file, UnicodeEncoding_Utf16LE, &text_operation );
++    check_text( hr, text_operation, L"a\x00e4" );
++    write_test_file( "", 0 );
++    hr = IFileIOStatics_ReadTextAsync( statics, file, &text_operation );
++    check_text( hr, text_operation, L"" );
++    write_test_file( invalid, sizeof(invalid) );
++    hr = IFileIOStatics_ReadTextAsync( statics, file, &text_operation );
++    check_hr( hr, S_OK );
++    wait_for( text_operation, Error );
++    hr = IAsyncOperation_HSTRING_GetResults( text_operation, &str );
++    check_hr( hr, HRESULT_FROM_WIN32(ERROR_NO_UNICODE_TRANSLATION) );
++    IAsyncOperation_HSTRING_Release( text_operation );
++
++    hr = IFileIOStatics_WriteTextAsync( statics, file, text, &action );
++    check_action( hr, action );
++    check_test_file( utf8, sizeof(utf8) );
++    hr = IFileIOStatics_WriteTextWithEncodingAsync( statics, file, text, UnicodeEncoding_Utf16BE, &action );
++    check_action( hr, action );
++    check_test_file( utf16be, sizeof(utf16be) );
++    hr = IFileIOStatics_WriteTextWithEncodingAsync( statics, file, text, UnicodeEncoding_Utf16LE, &action );
++    check_action( hr, action );
++    check_test_file( utf16le, sizeof(utf16le) );
++    hr = IFileIOStatics_AppendTextWithEncodingAsync( statics, file, text, UnicodeEncoding_Utf16LE, &action );
++    check_action( hr, action );
++    check_test_file( utf16le_twice, sizeof(utf16le_twice) );
++    hr = IFileIOStatics_WriteTextAsync( statics, file, NULL, &action );
++    check_action( hr, action );
++    check_test_file( "", 0 );
++    hr = IFileIOStatics_AppendTextAsync( statics, file, text, &action );
++    check_action( hr, action );
++    check_test_file( utf8, sizeof(utf8) );
++    WindowsDeleteString( text );
++
++    write_test_file( "one\r\n\r\nthree\nfour", 17 );
++    hr = IFileIOStatics_ReadLinesAsync( statics, file, &lines_operation );
++    check_hr( hr, S_OK );
++    wait_for( lines_operation, Completed );
++    hr = IAsyncOperation_IVector_HSTRING_GetResults( lines_operation, &vector );
++    check_hr( hr, S_OK );
++    IAsyncOperation_IVector_HSTRING_Release( lines_operation );
++    count = 0;
++    hr = IVector_HSTRING_get_Size( vector, &count );
++    check_hr( hr, S_OK );
++    ok( count == ARRAY_SIZE(lines), "got %u\n", count );
++    for (i = 0; i < min( count, ARRAY_SIZE(lines) ); i++)
++    {
++        hr = IVector_HSTRING_GetAt( vector, i, &str );
++        check_hr( hr, S_OK );
++        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), lines[i] ), "%u: got %s\n", i,
++            debugstr_w(WindowsGetStringRawBuffer( str, NULL )) );
++        WindowsDeleteString( str );
++    }
++    hr = IVector_HSTRING_QueryInterface( vector, &IID_IIterable_HSTRING, (void **)&iterable );
++    check_hr( hr, S_OK );
++    IVector_HSTRING_Release( vector );
++    hr = IFileIOStatics_WriteLinesAsync( statics, file, iterable, &action );
++    check_action( hr, action );
++    check_test_file( "one\r\n\r\nthree\r\nfour\r\n", 20 );
++    write_test_file( "zero\r\n", 6 );
++    hr = IFileIOStatics_AppendLinesAsync( statics, file, iterable, &action );
++    check_action( hr, action );
++    check_test_file( "zero\r\none\r\n\r\nthree\r\nfour\r\n", 26 );
++    IIterable_HSTRING_Release( iterable );
++
++    hr = IFileIOStatics_ReadBufferAsync( statics, file, &buffer_operation );
++    check_hr( hr, S_OK );
++    wait_for( buffer_operation, Completed );
++    hr = IAsyncOperation_IBuffer_GetResults( buffer_operation, &buffer );
++    check_hr( hr, S_OK );
++    IAsyncOperation_IBuffer_Release( buffer_operation );
++    check_buffer( buffer, "zero\r\none\r\n\r\nthree\r\nfour\r\n", 26 );
++    IBuffer_Release( buffer );
++    buffer2 = create_buffer( "ab", 2, 10 );
++    hr = IFileIOStatics_WriteBufferAsync( statics, file, buffer2, &action );
++    check_action( hr, action );
++    check_test_file( "ab", 2 );
++    IBuffer_Release( buffer2 );
++    hr = IFileIOStatics_WriteBytesAsync( statics, file, 3, (BYTE *)"xyz", &action );
++    check_action( hr, action );
++    check_test_file( "xyz", 3 );
++
++    DeleteFileW( test_path );
++    hr = IFileIOStatics_WriteBytesAsync( statics, file, 3, (BYTE *)"xyz", &action );
++    check_hr( hr, S_OK );
++    wait_for( action, Error );
++    hr = IAsyncAction_GetResults( action );
++    check_hr( hr, HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) );
++    IAsyncAction_Release( action );
++    IStorageFile_Release( file );
++    IFileIOStatics_Release( statics );
++}
++
++static void test_PathIO(void)
++{
++    IAsyncOperation_HSTRING *text_operation;
++    IPathIOStatics *statics;
++    HSTRING path, text;
++    IAsyncAction *action;
++    HRESULT hr;
++
++    hr = get_factory( L"Windows.Storage.PathIO", &IID_IPathIOStatics, (void **)&statics );
++    check_hr( hr, S_OK );
++    write_test_file( "old", 3 );
++    path = create_string( test_path );
++    text = create_string( L"new text" );
++    hr = IPathIOStatics_ReadTextAsync( statics, path, &text_operation );
++    check_text( hr, text_operation, L"old" );
++    hr = IPathIOStatics_WriteTextAsync( statics, path, text, &action );
++    check_action( hr, action );
++    check_test_file( "new text", 8 );
++    WindowsDeleteString( path );
++
++    path = create_string( L"relative.txt" );
++    hr = IPathIOStatics_WriteTextAsync( statics, path, text, &action );
++    ok( hr == S_OK || hr == E_INVALIDARG, "got %#lx\n", hr );
++    if (hr == S_OK)
++    {
++        wait_for( action, Error );
++        IAsyncAction_Release( action );
++    }
++    WindowsDeleteString( path );
++    WindowsDeleteString( text );
++    IPathIOStatics_Release( statics );
++    DeleteFileW( test_path );
++}
++
++START_TEST(files)
++{
++    IActivationFactory *factory;
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    check_hr( hr, S_OK );
++    hr = get_factory( L"Windows.Storage.FileIO", &IID_IActivationFactory, (void **)&factory );
++    if (hr == REGDB_E_CLASSNOTREG)
++        win_skip( "FileIO isn't there\n" );
++    else
++    {
++        check_hr( hr, S_OK );
++        IActivationFactory_Release( factory );
++        GetTempPathW( ARRAY_SIZE(test_dir), test_dir );
++        swprintf( test_path, ARRAY_SIZE(test_path), L"%swinetest%04x.txt", test_dir, GetCurrentProcessId() );
++
++        test_memory_views();
++        test_copy();
++        test_references();
++        test_transaction();
++        test_FileIO();
++        test_PathIO();
++    }
++    RoUninitialize();
++}
+diff --git a/include/winbase.h b/include/winbase.h
+index 69f5d428..cbd72e1a 100644
+--- a/include/winbase.h
++++ b/include/winbase.h
+@@ -1657,6 +1657,7 @@ WINBASEAPI BOOL        WINAPI BuildCommDCBW(LPCWSTR,LPDCB);
+ WINBASEAPI BOOL        WINAPI BuildCommDCBAndTimeoutsA(LPCSTR,LPDCB,LPCOMMTIMEOUTS);
+ WINBASEAPI BOOL        WINAPI BuildCommDCBAndTimeoutsW(LPCWSTR,LPDCB,LPCOMMTIMEOUTS);
+ #define                       BuildCommDCBAndTimeouts WINELIB_NAME_AW(BuildCommDCBAndTimeouts)
++WINBASEAPI BOOL        WINAPI CallbackMayRunLong(PTP_CALLBACK_INSTANCE);
+ WINBASEAPI BOOL        WINAPI CallNamedPipeA(LPCSTR,LPVOID,DWORD,LPVOID,DWORD,LPDWORD,DWORD);
+ WINBASEAPI BOOL        WINAPI CallNamedPipeW(LPCWSTR,LPVOID,DWORD,LPVOID,DWORD,LPDWORD,DWORD);
+ #define                       CallNamedPipe WINELIB_NAME_AW(CallNamedPipe)
+diff --git a/include/windows.storage.idl b/include/windows.storage.idl
+index 3580726f..8cb432cf 100644
+--- a/include/windows.storage.idl
++++ b/include/windows.storage.idl
+@@ -57,6 +57,7 @@ namespace Windows.Storage {
+     interface IApplicationDataContainer;
+     interface IApplicationDataStatics;
+     interface IApplicationDataStatics2;
++    interface IFileIOStatics;
+     interface IKnownFoldersCameraRollStatics;
+     interface IKnownFoldersPlaylistsStatics;
+     interface IKnownFoldersSavedPicturesStatics;
+@@ -64,6 +65,7 @@ namespace Windows.Storage {
+     interface IKnownFoldersStatics2;
+     interface IKnownFoldersStatics3;
+     interface IKnownFoldersStatics4;
++    interface IPathIOStatics;
+     interface ISetVersionDeferral;
+     interface ISetVersionRequest;
+     interface IStorageFileStatics;
+@@ -79,7 +81,9 @@ namespace Windows.Storage {
+     runtimeclass ApplicationData;
+     runtimeclass ApplicationDataCompositeValue;
+     runtimeclass ApplicationDataContainer;
++    runtimeclass FileIO;
+     runtimeclass KnownFolders;
++    runtimeclass PathIO;
+     runtimeclass SetVersionDeferral;
+     runtimeclass SetVersionRequest;
+     runtimeclass StorageFolder;
+@@ -88,6 +92,8 @@ namespace Windows.Storage {
+     runtimeclass StreamedFileDataRequest;
+ 
+     declare {
++        interface Windows.Foundation.Collections.IVector<HSTRING>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVector<HSTRING> *>;
+         interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *>;
+         interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *> *>;
+         interface Windows.Foundation.Collections.IMap<HSTRING, IInspectable *>;
+@@ -125,6 +131,7 @@ namespace Windows.Storage {
+         interface Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFile *>;
+         interface Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFolder *>;
+         interface Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVector<HSTRING> *>;
+ #endif
+     }
+ 
+@@ -558,6 +565,54 @@ namespace Windows.Storage {
+         HRESULT MoveAndReplaceAsync([in] Windows.Storage.IStorageFile *file, [out, retval] Windows.Foundation.IAsyncAction **operation);
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Storage.FileIO),
++        uuid(887411eb-7f54-4732-a5f0-5e43e3b8c2f5)
++    ]
++    interface IFileIOStatics : IInspectable
++    {
++        [overload("ReadTextAsync")] HRESULT ReadTextAsync([in] Windows.Storage.IStorageFile *file, [out, retval] Windows.Foundation.IAsyncOperation<HSTRING> **operation);
++        [overload("ReadTextAsync")] HRESULT ReadTextWithEncodingAsync([in] Windows.Storage.IStorageFile *file, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncOperation<HSTRING> **operation);
++        [overload("WriteTextAsync")] HRESULT WriteTextAsync([in] Windows.Storage.IStorageFile *file, [in] HSTRING contents, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("WriteTextAsync")] HRESULT WriteTextWithEncodingAsync([in] Windows.Storage.IStorageFile *file, [in] HSTRING contents, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("AppendTextAsync")] HRESULT AppendTextAsync([in] Windows.Storage.IStorageFile *file, [in] HSTRING contents, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("AppendTextAsync")] HRESULT AppendTextWithEncodingAsync([in] Windows.Storage.IStorageFile *file, [in] HSTRING contents, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("ReadLinesAsync")] HRESULT ReadLinesAsync([in] Windows.Storage.IStorageFile *file, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVector<HSTRING> *> **operation);
++        [overload("ReadLinesAsync")] HRESULT ReadLinesWithEncodingAsync([in] Windows.Storage.IStorageFile *file, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVector<HSTRING> *> **operation);
++        [overload("WriteLinesAsync")] HRESULT WriteLinesAsync([in] Windows.Storage.IStorageFile *file, [in] Windows.Foundation.Collections.IIterable<HSTRING> *lines, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("WriteLinesAsync")] HRESULT WriteLinesWithEncodingAsync([in] Windows.Storage.IStorageFile *file, [in] Windows.Foundation.Collections.IIterable<HSTRING> *lines, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("AppendLinesAsync")] HRESULT AppendLinesAsync([in] Windows.Storage.IStorageFile *file, [in] Windows.Foundation.Collections.IIterable<HSTRING> *lines, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("AppendLinesAsync")] HRESULT AppendLinesWithEncodingAsync([in] Windows.Storage.IStorageFile *file, [in] Windows.Foundation.Collections.IIterable<HSTRING> *lines, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        HRESULT ReadBufferAsync([in] Windows.Storage.IStorageFile *file, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IBuffer *> **operation);
++        HRESULT WriteBufferAsync([in] Windows.Storage.IStorageFile *file, [in] Windows.Storage.Streams.IBuffer *buffer, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        HRESULT WriteBytesAsync([in] Windows.Storage.IStorageFile *file, [in] UINT32 buffer_size, [in, size_is(buffer_size)] BYTE *buffer, [out, retval] Windows.Foundation.IAsyncAction **operation);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Storage.PathIO),
++        uuid(0f2f3758-8ec7-4381-922b-8f6c07d288f3)
++    ]
++    interface IPathIOStatics : IInspectable
++    {
++        [overload("ReadTextAsync")] HRESULT ReadTextAsync([in] HSTRING path, [out, retval] Windows.Foundation.IAsyncOperation<HSTRING> **operation);
++        [overload("ReadTextAsync")] HRESULT ReadTextWithEncodingAsync([in] HSTRING path, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncOperation<HSTRING> **operation);
++        [overload("WriteTextAsync")] HRESULT WriteTextAsync([in] HSTRING path, [in] HSTRING contents, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("WriteTextAsync")] HRESULT WriteTextWithEncodingAsync([in] HSTRING path, [in] HSTRING contents, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("AppendTextAsync")] HRESULT AppendTextAsync([in] HSTRING path, [in] HSTRING contents, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("AppendTextAsync")] HRESULT AppendTextWithEncodingAsync([in] HSTRING path, [in] HSTRING contents, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("ReadLinesAsync")] HRESULT ReadLinesAsync([in] HSTRING path, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVector<HSTRING> *> **operation);
++        [overload("ReadLinesAsync")] HRESULT ReadLinesWithEncodingAsync([in] HSTRING path, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVector<HSTRING> *> **operation);
++        [overload("WriteLinesAsync")] HRESULT WriteLinesAsync([in] HSTRING path, [in] Windows.Foundation.Collections.IIterable<HSTRING> *lines, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("WriteLinesAsync")] HRESULT WriteLinesWithEncodingAsync([in] HSTRING path, [in] Windows.Foundation.Collections.IIterable<HSTRING> *lines, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("AppendLinesAsync")] HRESULT AppendLinesAsync([in] HSTRING path, [in] Windows.Foundation.Collections.IIterable<HSTRING> *lines, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        [overload("AppendLinesAsync")] HRESULT AppendLinesWithEncodingAsync([in] HSTRING path, [in] Windows.Foundation.Collections.IIterable<HSTRING> *lines, [in] Windows.Storage.Streams.UnicodeEncoding encoding, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        HRESULT ReadBufferAsync([in] HSTRING path, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IBuffer *> **operation);
++        HRESULT WriteBufferAsync([in] HSTRING path, [in] Windows.Storage.Streams.IBuffer *buffer, [out, retval] Windows.Foundation.IAsyncAction **operation);
++        HRESULT WriteBytesAsync([in] HSTRING path, [in] UINT32 buffer_size, [in, size_is(buffer_size)] BYTE *buffer, [out, retval] Windows.Foundation.IAsyncAction **operation);
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.Storage.StorageFile),
+@@ -754,6 +809,24 @@ namespace Windows.Storage {
+     }
+ 
+ #ifndef _WINDOWS_APPLICATIONDATA
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Storage.IFileIOStatics, Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass FileIO
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Storage.IPathIOStatics, Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass PathIO
++    {
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         marshaling_behavior(agile),
+-- 
+2.43.0
+
