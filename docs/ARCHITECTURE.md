@@ -1619,3 +1619,12 @@ threads must not touch.
 `PrintWindow()` for windows of other processes copies what the X server has of the window. As X only keeps what is visible,
 `winex11.drv` redirects the window with XComposite when somebody reads it (automatically, so that it stays on the screen), and ends
 that ten seconds after the last reader at the earliest. The program paints what was covered until then, which doesn't raise the window.
+
+Without a monitor, `CreateForMonitor()` gives an item for all displays.
+
+A copy of the screen shows windows with the affinity `WDA_MONITOR` in black, and leaves windows with `WDA_EXCLUDEFROMCAPTURE` out:
+what is behind them is seen. `win32u` finds the areas (`get_protected_windows()`), copies the screen around them, and asks the driver for
+the picture without these windows (`GetScreenImage`). `winex11.drv` goes through the windows of the X server from the lowest to the topmost and
+draws them with XRender, with their opacity and shape. With a compositor it has the contents of all of them. Without one the windows are redirected
+as above, so the first copy after a window was covered can have black parts until the program has painted them. Other drivers don't have the
+function; there such windows are black.

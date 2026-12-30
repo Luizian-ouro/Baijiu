@@ -163,6 +163,9 @@ been run on the machine that LSW is developed on:
   Apache OpenOffice 4.1 (32-bit, its MSI with a choice of features, but without the runtime of Microsoft that it brings along: Writer with
   tables and spelling, Calc with formulas, a script that drives it through COM, removing it again).
   KeePassXC makes, locks and opens databases. Moonlight 6.1 (Qt 6; its main page and settings).
+  TrafficMonitor 1.85 (needs `mfc140u.dll` of Microsoft's runtime), CrystalDiskMark 8.0 (its window; nothing was measured), HexChat 2.16 (its list of
+  networks), Tiled 1.11, Driver Store Explorer 0.11 (lists the packages in the driver store; on Wine's Mono it only starts with its `ObjectListView.dll` beside it,
+  which is inside of the program, because Mono looks for it too early).
 * Extensions of the Explorer: 7-Zip 24.09, Notepad++ 8.7 and TortoiseGit 2.17 with their entries in context menus. TortoiseGit shows
   its page in a file's properties, the log, and commits, with a portable Git; its program for differences needs
   `HKCU\Software\TortoiseGitMerge`, `UseRibbons` = 0, because the ribbon of Windows is missing. Marks on icons aren't shown.
@@ -195,6 +198,8 @@ been run on the machine that LSW is developed on:
   mpv 0.39 (9 and 11), RetroArch 1.19 with the game Mr.Boom (9, 10, 11 and 12) and Ruffle, a player for Flash films (12, 64-bit). With changes to full screen
   and back, resizing, minimizing and Alt+Tab. The 32-bit version of Ruffle stops with Direct3D 12, because of a mistake in its library wgpu; it works with Vulkan.
   The picture of RetroArch is stretched with Direct3D 9 when it changes to full screen while it runs.
+  ShaderGlass 1.1 (11) lays the look of an old screen over the desktop, about 50 times a second. Its window only appears when it has
+  a position to remember (`Remember Position`, `X`, `Y`, `W` and `H` in `HKCU\Software\ShaderGlass`), because it starts with values that it never set.
 
 These don't work:
 
@@ -206,6 +211,7 @@ These don't work:
   file editor of PowerToys 0.87 looks right, with its title bar, dialogs, buttons, icons and menus with their shadows.
   The keyboard and the mouse work.
 * SyncTrayzor 1.1: Wine's Mono fails to read its settings.
+* CapFrameX 1.7 ends while it starts, on Wine's Mono. It has parts that mix .NET with native code, which Mono hardly supports.
 * PowerToys 0.87.1 runs, with its settings, the editor of FancyZones and Color Picker. Text Extractor can't read anything, because the text
   recognition of Windows isn't there; programs hear that it has no languages. Find My Mouse and Mouse Highlighter show nothing: they draw with parts of the compositor that are missing.
   Whether Always On Top and PowerToys Run do what they should hasn't been checked, only that they run.
