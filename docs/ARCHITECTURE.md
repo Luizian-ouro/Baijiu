@@ -445,6 +445,17 @@ The keys `CLSID`, `Interface`, `DirectShow`, `Media Type` and `MediaFoundation` 
 user come from `wine.inf`, as those of the machine. In a user's registry without them, 32-bit programs that open
 `HKEY_CURRENT_USER\Software\Classes\CLSID` get the one of 64-bit programs, and their classes aren't found.
 
+### Stored keys (`ncrypt.dll`)
+
+A CNG key with a name is a file in `%APPDATA%\Microsoft\Crypto\Keys`, or in
+`%ProgramData%\Microsoft\Crypto\Keys` for keys of the machine. Its name is a
+hash of the key's name and the machine's GUID. The private part goes through
+`CryptProtectData()`, which hides it but is no protection against other programs
+of the user. The file only grants access to its owner (the SID "owner rights"),
+because the server gives everything that the user's own SID may do to the Unix
+group as well. A changed key is written to a new file that replaces the old one,
+so that other processes never see half of it.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel
@@ -1095,8 +1106,8 @@ which ends in "NetDev" in ASCII, and leaves everything else to the adapter's dri
 
 #### CNG for drivers
 
-OpenVPN's driver encrypts with CNG at DISPATCH_LEVEL. `cng.sys` passes everything on to `bcrypt.dll` in the driver's process, which uses GnuTLS.
-A key keeps its cipher from message to message, because making it again takes longer than the encryption of a packet.
+OpenVPN's driver encrypts with CNG at DISPATCH_LEVEL. `cng.sys` passes everything on to `bcrypt.dll` in the driver's process.
+That is a pure Windows library with Microsoft's SymCrypt (`libs/symcrypt` of Wine) in it, so no call leaves the process or goes to Unix code.
 
 #### Packets for drivers (`fwpkclnt.sys`)
 
