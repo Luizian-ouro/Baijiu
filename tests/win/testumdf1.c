@@ -12,6 +12,7 @@
 #include <winternl.h>
 #include <ntstatus.h>
 #include <winioctl.h>
+#include <winsmcrd.h>
 #include <setupapi.h>
 #include <devpropdef.h>
 #include <initguid.h>
@@ -27,7 +28,8 @@
 /* the framework looks at it before it calls the driver */
 const UMDF_VERSION_DATA Microsoft_WDF_UMDF_Version = { 1, UMDF_VERSION_NUMBER_MINOR, 0 };
 
-static const GUID interface_guid = UMDF_INTERFACE, event_guid = UMDF_EVENT;
+static const GUID interface_guid = UMDF_INTERFACE, event_guid = UMDF_EVENT, remote_guid = UMDF1_REMOTE;
+static const GUID reader_guid = UMDF1_READER;
 static const GUID driver_clsid = UMDF1_DRIVER, filter_clsid = UMDF1_FILTER, usb_clsid = UMDF1_USB;
 static const DEVPROPKEY device_property = { UMDF_PROPERTIES, 2 }, interface_property = { UMDF_PROPERTIES, 3 };
 
@@ -49,11 +51,11 @@ static void check(struct report *report, int ok, int line, const char *what, HRE
 enum callback {
 	DRIVER_ENTRY, CLASS_FACTORY,
 	/* of a device */
-	PNP, HARDWARE, SELF_MANAGED, FILE_CLEANUP, FILE_CLOSE, REMOTE_INTERFACES,
+	PNP, HARDWARE, SELF_MANAGED, FILE_CLEANUP, FILE_CLOSE, REMOTE_INTERFACES, WAKE_FROM_S0,
 	/* of a queue */
 	ON_CREATE, ON_READ, ON_WRITE, ON_IOCTL, ON_DEFAULT, IO_STOP, IO_RESUME, CANCELED_ON_QUEUE, STATE_CHANGE,
 	/* of others */
-	CLEANUP, CANCEL, COMPLETION, IMPERSONATE, REMOTE_REMOVAL, TARGET_REMOVAL,
+	CLEANUP, CANCEL, COMPLETION, IMPERSONATE, REMOTE_EVENT, REMOTE_REMOVAL,
 	READER_COMPLETED, READERS_FAILED,
 	CALLBACKS
 };
@@ -152,7 +154,7 @@ struct device {
 	IWDFDevice3 *device;		/* without a reference, it goes with the device */
 	IWDFIoQueue *parked, *others;
 	IWDFWorkItem *item;
-	IWDFIoRequest *later, *cancelable;
+	IWDFIoRequest *later, *cancelable, *held, *insertion;
 	ULONG delay;
 	BOOL late_queue;		/* the default queue comes when the device is started */
 	LONG running, most;
@@ -162,6 +164,9 @@ struct device {
 	struct umdf_state state;
 	struct umdf1_seen seen;
 	struct umdf1_params params;
+	IWDFRemoteTarget *remote_target;
+	struct umdf1_remotes remotes;
+	ULONG card_inserted, card_state, card_protocol;
 };
 
 struct file {
@@ -579,11 +584,69 @@ static void check_device(struct report *report, IWDFDriver *driver, IWDFDevice3 
 	CHECK(registers[3] == 9);
 }
 
+static HANDLE interrupt_handled;
+static IWDFInterrupt *the_interrupt;
+
+static BOOLEAN WINAPI on_isr(IWDFInterrupt *interrupt, ULONG message, ULONG reserved)
+{
+	return FALSE;
+}
+
+static void WINAPI on_interrupt_work(IWDFInterrupt *interrupt, IWDFObject *object)
+{
+	/* it's for the device */
+	if (interrupt == the_interrupt && object == (IWDFObject *)IWDFInterrupt_GetDevice(interrupt))
+		SetEvent(interrupt_handled);
+}
+
+/* The device has none, so it never comes, but everything else is there. */
+static void check_interrupt(struct report *report, IWDFDevice3 *device)
+{
+	WUDF_INTERRUPT_CONFIG config = { sizeof(config) };
+	WDF_INTERRUPT_INFO info = { sizeof(info) };
+	IWDFInterrupt *interrupt = NULL;
+	HRESULT hr;
+
+	hr = IWDFDevice3_CreateInterrupt(device, &config, &interrupt);
+	CHECK(FAILED(hr) && !interrupt);
+	config.OnInterruptIsr = on_isr;
+	config.OnInterruptWorkItem = on_interrupt_work;
+	config.AutomaticSerialization = TRUE;
+	hr = IWDFDevice3_CreateInterrupt(device, &config, &interrupt);
+	CHECK(hr == S_OK && interrupt);
+	if (hr)
+		return;
+	CHECK(IWDFInterrupt_GetDevice(interrupt) == device);
+	info.Vector = 1;
+	IWDFInterrupt_GetInfo(interrupt, &info);
+	CHECK(!info.Vector && !info.MessageSignaled);
+	IWDFInterrupt_SetPolicy(interrupt, WdfIrqPolicyAllCloseProcessors, WdfIrqPriorityHigh, 0);
+	IWDFInterrupt_AcquireInterruptLock(interrupt);
+	IWDFInterrupt_ReleaseInterruptLock(interrupt);
+	CHECK(IWDFInterrupt_TryToAcquireInterruptLock(interrupt));
+	IWDFInterrupt_ReleaseInterruptLock(interrupt);
+
+	interrupt_handled = CreateEventA(NULL, FALSE, FALSE, NULL);
+	the_interrupt = interrupt;
+	CHECK(IWDFInterrupt_QueueWorkItemForIsr(interrupt));
+	CHECK(!WaitForSingleObject(interrupt_handled, 5000));
+	CloseHandle(interrupt_handled);
+	/* it stays with the device */
+	IWDFInterrupt_Release(interrupt);
+}
+
 /***** requests *****/
+
+struct thread {
+	struct device *context;
+	IWDFIoRequest *request;
+	WCHAR path[200];
+};
 
 static void start_thread(LPTHREAD_START_ROUTINE function, struct device *context, IWDFIoRequest *request);
 static DWORD WINAPI check_targets(void *arg);
 static DWORD WINAPI pass_on(void *arg);
+static DWORD WINAPI change_remote(void *arg);
 
 static WCHAR *get_file_name(IWDFFile *file)
 {
@@ -641,9 +704,13 @@ static void WINAPI on_cancel(IRequestCallbackCancel *iface, IWDFIoRequest *reque
 {
 	struct device *context = get_callbacks(iface)->data;
 
-	context->seen.canceled++;
-	if (InterlockedExchangePointer((void **)&context->cancelable, NULL))
+	if (InterlockedCompareExchangePointer((void **)&context->insertion, NULL, request) == request) {
 		IWDFIoRequest_Release(request);
+	} else {
+		context->seen.canceled++;
+		if (InterlockedExchangePointer((void **)&context->cancelable, NULL))
+			IWDFIoRequest_Release(request);
+	}
 	IWDFIoRequest_Complete(request, HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED));
 }
 
@@ -758,6 +825,70 @@ static void check_queues(struct report *report, IWDFDevice3 *device, IWDFIoReque
 	IWDFIoQueue_Release(second);
 	callbacks_Release(get_unknown(callbacks));
 	callbacks_Release(get_unknown(reads));
+}
+
+static HRESULT smart_card(struct device *context, ULONG code, const UCHAR *in, SIZE_T in_size, UCHAR *out, SIZE_T out_size,
+			  SIZE_T *size)
+{
+	static const UCHAR atr[] = { UMDF1_ATR };
+	const void *value = NULL;
+	ULONG param = 0;
+	SIZE_T i;
+
+	if (in_size >= 4)
+		memcpy(&param, in, 4);
+	switch (code) {
+	case IOCTL_SMARTCARD_GET_ATTRIBUTE:
+		if (param == SCARD_ATTR_VENDOR_NAME)
+			value = UMDF1_READER_VENDOR, *size = strlen(value);
+		else if (param == SCARD_ATTR_VENDOR_IFD_TYPE)
+			value = UMDF1_READER_TYPE, *size = strlen(value);
+		else if (param == SCARD_ATTR_ATR_STRING && context->card_state >= SCARD_NEGOTIABLE)
+			value = atr, *size = sizeof(atr);
+		break;
+	case IOCTL_SMARTCARD_GET_STATE:
+		if (!context->card_state)
+			context->card_state = SCARD_ABSENT;
+		value = &context->card_state, *size = 4;
+		break;
+	case IOCTL_SMARTCARD_POWER:
+		if (!context->card_inserted)
+			return HRESULT_FROM_WIN32(ERROR_NO_MEDIA_IN_DRIVE);
+		context->card_state = param == SCARD_POWER_DOWN ? SCARD_SWALLOWED : SCARD_NEGOTIABLE;
+		if (param == SCARD_POWER_DOWN)
+			return S_OK;
+		value = atr, *size = sizeof(atr);
+		break;
+	case IOCTL_SMARTCARD_SET_PROTOCOL:
+		if (context->card_state != SCARD_NEGOTIABLE)
+			return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+		if (!(param & SCARD_PROTOCOL_Tx))
+			break;
+		context->card_state = SCARD_SPECIFIC;
+		context->card_protocol = param & SCARD_PROTOCOL_T1 ? SCARD_PROTOCOL_T1 : SCARD_PROTOCOL_T0;
+		value = &context->card_protocol, *size = 4;
+		break;
+	case IOCTL_SMARTCARD_TRANSMIT:
+		if (context->card_state <= SCARD_ABSENT)
+			return HRESULT_FROM_WIN32(ERROR_NO_MEDIA_IN_DRIVE);
+		if (context->card_state != SCARD_SPECIFIC || param != context->card_protocol || in_size < sizeof(SCARD_IO_REQUEST))
+			return HRESULT_FROM_WIN32(ERROR_IO_DEVICE);
+		if (out_size < in_size + 2)
+			return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+		/* the card sends everything back, without the header in the reverse order */
+		for (i = 0; i < in_size; i++)
+			out[i] = i < sizeof(SCARD_IO_REQUEST) ? in[i] : in[in_size - 1 - i + sizeof(SCARD_IO_REQUEST)];
+		out[in_size] = 0x90;
+		out[in_size + 1] = 0;
+		*size = in_size + 2;
+		return S_OK;
+	}
+	if (!value)
+		return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+	if (out_size < *size)
+		return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+	memcpy(out, value, *size);
+	return S_OK;
 }
 
 static HRESULT device_control(struct device *context, IWDFIoQueue *queue, IWDFIoRequest *request, ULONG code,
@@ -908,6 +1039,14 @@ static HRESULT device_control(struct device *context, IWDFIoQueue *queue, IWDFIo
 		IWDFIoRequest_MarkCancelable(request, (IRequestCallbackCancel *)&callbacks->ifaces[CANCEL]);
 		callbacks_Release(get_unknown(callbacks));
 		break;
+	case IOCTL_UMDF1_HOLD:
+		context->held = request;
+		*pending = TRUE;
+		break;
+	case IOCTL_UMDF1_REMOTE:
+		start_thread(change_remote, context, request);
+		*pending = TRUE;
+		break;
 	case IOCTL_UMDF1_UNMARK:
 		if (!(next = InterlockedExchangePointer((void **)&context->cancelable, NULL))) {
 			hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
@@ -941,7 +1080,36 @@ static HRESULT device_control(struct device *context, IWDFIoQueue *queue, IWDFIo
 		*size = sizeof(context->params);
 		hr = IWDFMemory_CopyFromBuffer(out_memory, 0, &context->params, sizeof(context->params));
 		break;
+	case IOCTL_UMDF1_CARD:
+		/* as real drivers do, it only looks at the card when somebody waits for one */
+		context->card_inserted = *(ULONG *)in;
+		context->card_state = SCARD_ABSENT;
+		if (!context->card_inserted || !(next = InterlockedExchangePointer((void **)&context->insertion, NULL)))
+			break;
+		context->card_state = SCARD_SWALLOWED;
+		if (!IWDFIoRequest_UnmarkCancelable(next))
+			IWDFIoRequest_Complete(next, S_OK);
+		IWDFIoRequest_Release(next);
+		break;
+	case IOCTL_SMARTCARD_IS_PRESENT:
+		if (context->card_inserted)
+			break;
+		callbacks = create_callbacks(HAS(CANCEL), context, NULL);
+		IWDFIoRequest_AddRef(request);
+		if (InterlockedCompareExchangePointer((void **)&context->insertion, request, NULL)) {
+			IWDFIoRequest_Release(request);
+			hr = HRESULT_FROM_WIN32(ERROR_BUSY);
+		} else {
+			*pending = TRUE;
+			IWDFIoRequest_MarkCancelable(request, (IRequestCallbackCancel *)&callbacks->ifaces[CANCEL]);
+		}
+		callbacks_Release(get_unknown(callbacks));
+		break;
 	default:
+		if (code >> 16 == FILE_DEVICE_SMARTCARD) {
+			hr = smart_card(context, code, in, in_size, out, out_size, size);
+			break;
+		}
 		hr = HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION);
 	}
 done:
@@ -963,6 +1131,17 @@ static void WINAPI on_ioctl(IQueueCallbackDeviceIoControl *iface, IWDFIoQueue *q
 	if (!pending)
 		IWDFIoRequest_CompleteWithInformation(request, hr, hr == S_OK || code == IOCTL_UMDF1_ERROR ? size : 0);
 }
+
+static void WINAPI on_io_stop(IQueueCallbackIoStop *iface, IWDFIoQueue *queue, IWDFIoRequest *request, ULONG flags)
+{
+	struct device *context = get_callbacks(iface)->data;
+
+	log_event(request == context->held && flags == WdfRequestStopActionSuspend ? 'I' : '!');
+	if (request == context->held)
+		IWDFIoRequest_Complete(request, HRESULT_FROM_WIN32(ERROR_RETRY));
+}
+
+static struct IQueueCallbackIoStopVtbl io_stop_vtbl = { IUNKNOWN_METHODS, on_io_stop };
 
 static struct IQueueCallbackDeviceIoControlVtbl ioctl_vtbl = { IUNKNOWN_METHODS, on_ioctl };
 
@@ -1467,6 +1646,161 @@ done:
 	end_test(&test);
 }
 
+/***** interfaces of others; the other is the device itself *****/
+
+static void WINAPI on_remote_event(IRemoteInterfaceCallbackEvent *iface, IWDFRemoteInterface *remote, REFGUID event, BYTE *data,
+				   DWORD size, DWORD name_offset)
+{
+	struct device *context = get_callbacks(iface)->data;
+	struct report *report = &context->remotes.report;
+	HRESULT hr = S_OK;
+
+	CHECK(IsEqualGUID(event, &event_guid));
+	CHECK(size == 5 && !memcmp(data, "event", 5) && name_offset == (DWORD)-1);
+	InterlockedIncrement((LONG *)&context->remotes.events);
+}
+
+static struct IRemoteInterfaceCallbackEventVtbl remote_event_vtbl = { IUNKNOWN_METHODS, on_remote_event };
+
+static void WINAPI on_remote_removal(IRemoteInterfaceCallbackRemoval *iface, IWDFRemoteInterface *remote)
+{
+	struct device *context = get_callbacks(iface)->data;
+	struct report *report = &context->remotes.report;
+	HRESULT hr;
+
+	hr = IWDFRemoteTarget_Close(context->remote_target);
+	CHECK(hr == S_OK);
+	hr = IWDFRemoteTarget_DeleteWdfObject(context->remote_target);
+	CHECK(hr == S_OK);
+	hr = IWDFRemoteInterface_DeleteWdfObject(remote);
+	CHECK(hr == S_OK);
+	InterlockedIncrement((LONG *)&context->remotes.removals);
+}
+
+static struct IRemoteInterfaceCallbackRemovalVtbl remote_removal_vtbl = { IUNKNOWN_METHODS, on_remote_removal };
+
+static void WINAPI on_remote_cleanup(IObjectCleanup *iface, IWDFObject *object)
+{
+	struct device *context = get_callbacks(iface)->data;
+
+	InterlockedIncrement((LONG *)&context->remotes.cleanups);
+}
+
+static struct IObjectCleanupVtbl remote_cleanup_vtbl = { IUNKNOWN_METHODS, on_remote_cleanup };
+
+static void WINAPI on_remote_arrival(IPnpCallbackRemoteInterfaceNotification *iface, IWDFRemoteInterfaceInitialize *init)
+{
+	UMDF_IO_TARGET_OPEN_PARAMS params = { FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, 0 };
+	struct device *context = get_callbacks(iface)->data;
+	struct report *report = &context->remotes.report;
+	struct callbacks *callbacks;
+	IWDFRemoteInterface *remote;
+	IWDFRemoteTarget *target;
+	struct target_test test;
+	IWDFDriver *driver;
+	struct umdf_file *file;
+	WCHAR link[200];
+	DWORD length;
+	HRESULT hr;
+	GUID guid;
+
+	IWDFRemoteInterfaceInitialize_GetInterfaceGuid(init, &guid);
+	hr = S_OK;
+	CHECK(IsEqualGUID(&guid, &remote_guid));
+	length = 2;
+	hr = IWDFRemoteInterfaceInitialize_RetrieveSymbolicLink(init, link, &length);
+	CHECK(hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && length > 60 && length < 200);
+	hr = IWDFRemoteInterfaceInitialize_RetrieveSymbolicLink(init, link, &length);
+	CHECK(hr == S_OK && wcslen(link) == length - 1 && !wcsnicmp(link, L"\\\\?\\ROOT#LSWUMDF1#", 18) && wcsstr(link, L"#{3b5a52a1"));
+
+	callbacks = create_callbacks(HAS(REMOTE_EVENT) | HAS(REMOTE_REMOVAL) | HAS(CLEANUP), context, NULL);
+	callbacks->ifaces[CLEANUP].vtbl = &remote_cleanup_vtbl;
+	hr = IWDFDevice3_CreateRemoteInterface(context->device, init, get_unknown(callbacks), &remote);
+	CHECK(hr == S_OK);
+	callbacks_Release(get_unknown(callbacks));
+	if (hr)
+		return;
+
+	IWDFDevice3_GetDriver(context->device, &driver);
+	begin_test(&test, driver, context->device, report);
+	hr = IWDFDevice3_CreateRemoteTarget(context->device, NULL, NULL, &target);
+	CHECK(hr == S_OK);
+	hr = IWDFRemoteTarget_OpenRemoteInterface(target, remote, L"below", GENERIC_READ | GENERIC_WRITE, &params);
+	CHECK(hr == S_OK && IWDFRemoteTarget_GetState(target) == WdfIoTargetStarted);
+	if (!hr) {
+		IWDFMemory *memory = NULL;
+
+		hr = IWDFDriver_CreateWdfMemory(driver, sizeof(*file), NULL, (IWDFObject *)test.request, &memory);
+		CHECK(hr == S_OK);
+		file = IWDFMemory_GetDataBuffer(memory, NULL);
+		test.target = (IWDFIoTarget *)target;
+		hr = ioctl(&test, IOCTL_UMDF_FILE, NULL, memory);
+		CHECK(hr == S_OK);
+		hr = send_and_wait(&test, 0, 0);
+		CHECK(hr == S_OK && test.completion.information == sizeof(*file) && !wcscmp(file->name, L"\\below"));
+		IWDFMemory_Release(memory);
+	}
+	context->remote_target = target;
+	IWDFRemoteTarget_Release(target);
+	IWDFRemoteInterface_Release(remote);
+	end_test(&test);
+	IWDFDriver_Release(driver);
+	InterlockedIncrement((LONG *)&context->remotes.arrivals);
+}
+
+static struct IPnpCallbackRemoteInterfaceNotificationVtbl remote_arrival_vtbl = { IUNKNOWN_METHODS, on_remote_arrival };
+
+/* not in a callback of the device, as on_remote_arrival() waits for others */
+static DWORD WINAPI change_remote(void *arg)
+{
+	struct thread *thread = arg;
+	struct device *context = thread->context;
+	struct report *report = &context->remotes.report;
+	BOOL first = !context->remotes.arrivals;
+	IWDFMemory *memory;
+	ULONG what;
+	HRESULT hr;
+
+	memcpy(&what, thread->path, sizeof(what));
+	switch (what) {
+	case UMDF1_REMOTE_LOOK:
+		break;
+	case UMDF1_REMOTE_ENABLE:
+		if (first) {
+			hr = IWDFDevice3_CreateDeviceInterface(context->device, &remote_guid, NULL);
+			CHECK(hr == S_OK);
+		}
+		if (first && !context->late_queue) {
+			hr = IWDFDevice3_RegisterRemoteInterfaceNotification(context->device, &remote_guid, TRUE);
+			CHECK(hr == S_OK);
+		}
+		/* the framework only does it for those that exist when the device starts */
+		hr = IWDFDevice3_AssignDeviceInterfaceState(context->device, &remote_guid, NULL, TRUE);
+		CHECK(hr == S_OK);
+		if (first && context->late_queue) {
+			/* it's there already */
+			hr = IWDFDevice3_RegisterRemoteInterfaceNotification(context->device, &remote_guid, TRUE);
+			CHECK(hr == S_OK);
+		}
+		break;
+	case UMDF1_REMOTE_POST:
+		hr = IWDFDevice3_PostEvent(context->device, &event_guid, WdfEventBroadcast, (BYTE *)"event", 5);
+		CHECK(hr == S_OK);
+		break;
+	case UMDF1_REMOTE_DISABLE:
+		hr = IWDFDevice3_AssignDeviceInterfaceState(context->device, &remote_guid, NULL, FALSE);
+		CHECK(hr == S_OK);
+		break;
+	}
+	IWDFIoRequest_GetOutputMemory(thread->request, &memory);
+	hr = IWDFMemory_CopyFromBuffer(memory, 0, &context->remotes, sizeof(context->remotes));
+	IWDFMemory_Release(memory);
+	IWDFIoRequest_CompleteWithInformation(thread->request, hr, sizeof(context->remotes));
+	IWDFIoRequest_Release(thread->request);
+	free(thread);
+	return 0;
+}
+
 /* a file has more requests */
 static void check_file(struct report *report, IWDFDriver *driver, IWDFDevice3 *device)
 {
@@ -1610,12 +1944,6 @@ done:
 	CloseHandle(server);
 	end_test(&test);
 }
-
-struct thread {
-	struct device *context;
-	IWDFIoRequest *request;
-	WCHAR path[200];
-};
 
 static DWORD WINAPI check_targets(void *arg)
 {
@@ -1839,6 +2167,8 @@ struct usb {
 	HRESULT failure;
 	IWDFMemory *kept;
 	UCHAR data[64];
+	struct umdf1_power power;
+	BOOL can_wake;			/* "CanWake" in the device's key of the registry */
 };
 
 #define READER_HEADER 8
@@ -2042,9 +2372,11 @@ static HRESULT WINAPI usb_on_prepare_hardware(IPnpCallbackHardware *iface, IWDFD
 	/* the device can wake up the computer */
 	if ((hr = IWDFDevice_QueryInterface(device, &IID_IWDFDevice2, (void **)&device2)))
 		return hr;
-	hr = IWDFDevice2_AssignS0IdleSettings(device2, IdleUsbSelectiveSuspend, PowerDeviceMaximum, 100,
-					      IdleDoNotAllowUserControl, WdfTrue);
-	CHECK(hr == S_OK);
+	if (!usb->can_wake) {
+		hr = IWDFDevice2_AssignS0IdleSettings(device2, IdleUsbSelectiveSuspend, PowerDeviceMaximum, 100,
+						      IdleDoNotAllowUserControl, WdfTrue);
+		CHECK(hr == S_OK);
+	}
 	hr = IWDFDevice2_AssignSxWakeSettings(device2, PowerDeviceMaximum, WakeDoNotAllowUserControl, WdfTrue);
 	CHECK(hr == S_OK);
 	IWDFDevice2_Release(device2);
@@ -2075,6 +2407,8 @@ static HRESULT WINAPI usb_on_d0_entry(IPnpCallback *iface, IWDFDevice *device, W
 {
 	struct usb *usb = get_callbacks(iface)->data;
 
+	usb->power.entries++;
+	usb->power.state = previous;
 	set_reader(usb, usb->interrupt, TRUE);
 	return S_OK;
 }
@@ -2083,6 +2417,8 @@ static HRESULT WINAPI usb_on_d0_exit(IPnpCallback *iface, IWDFDevice *device, WD
 {
 	struct usb *usb = get_callbacks(iface)->data;
 
+	usb->power.exits++;
+	usb->power.state = next;
 	set_reader(usb, usb->interrupt, FALSE);
 	log_event('X');
 	return S_OK;
@@ -2091,6 +2427,64 @@ static HRESULT WINAPI usb_on_d0_exit(IPnpCallback *iface, IWDFDevice *device, WD
 static struct IPnpCallbackVtbl usb_pnp_vtbl = {
 	IUNKNOWN_METHODS, usb_on_d0_entry, usb_on_d0_exit, on_surprise_removal, on_query, on_query
 };
+
+static HRESULT WINAPI usb_on_arm(IPowerPolicyCallbackWakeFromS0 *iface, IWDFDevice *device)
+{
+	((struct usb *)get_callbacks(iface)->data)->power.armed++;
+	return S_OK;
+}
+
+static void WINAPI usb_on_disarm(IPowerPolicyCallbackWakeFromS0 *iface, IWDFDevice *device)
+{
+	((struct usb *)get_callbacks(iface)->data)->power.disarmed++;
+}
+
+static void WINAPI usb_on_wake(IPowerPolicyCallbackWakeFromS0 *iface, IWDFDevice *device)
+{
+	((struct usb *)get_callbacks(iface)->data)->power.woken++;
+}
+
+static struct IPowerPolicyCallbackWakeFromS0Vtbl wake_from_s0_vtbl = {
+	IUNKNOWN_METHODS, usb_on_arm, usb_on_disarm, usb_on_wake
+};
+
+/* not in a callback of the queue, which may run before the device is up again */
+static DWORD WINAPI usb_change_idle(void *arg)
+{
+	struct thread *thread = arg;
+	struct usb *usb = (struct usb *)thread->context;
+	IWDFDevice2 *device;
+	IWDFMemory *memory;
+	HRESULT hr = S_OK;
+	ULONG what;
+
+	IWDFDevice_QueryInterface(usb->device, &IID_IWDFDevice2, (void **)&device);
+	memcpy(&what, thread->path, sizeof(what));
+	switch (what) {
+	case UMDF1_IDLE_LOOK:
+		break;
+	case UMDF1_IDLE_SLEEP:
+		hr = IWDFDevice2_AssignS0IdleSettings(device, IdleCanWakeFromS0, PowerDeviceD2, 100, IdleDoNotAllowUserControl,
+						      WdfTrue);
+		break;
+	case UMDF1_IDLE_STAY_AWAKE:
+		hr = IWDFDevice2_StopIdle(device, TRUE);
+		break;
+	case UMDF1_IDLE_SLEEP_AGAIN:
+		IWDFDevice2_ResumeIdle(device);
+		break;
+	}
+	IWDFDevice2_Release(device);
+	if (!hr) {
+		IWDFIoRequest_GetOutputMemory(thread->request, &memory);
+		hr = IWDFMemory_CopyFromBuffer(memory, 0, &usb->power, sizeof(usb->power));
+		IWDFMemory_Release(memory);
+	}
+	IWDFIoRequest_CompleteWithInformation(thread->request, hr, sizeof(usb->power));
+	IWDFIoRequest_Release(thread->request);
+	free(thread);
+	return 0;
+}
 
 /* returns the status */
 static HRESULT usb_control(struct target_test *test, struct usb *usb, UCHAR type, UCHAR request, USHORT value, IWDFMemory *memory,
@@ -2379,6 +2773,8 @@ static void WINAPI usb_on_ioctl(IQueueCallbackDeviceIoControl *iface, IWDFIoQueu
 
 	if (code == IOCTL_UMDF1_USB)
 		start_thread(check_usb, callbacks->data, request);
+	else if (code == IOCTL_UMDF1_POWER)
+		start_thread(usb_change_idle, callbacks->data, request);
 	else
 		IWDFIoRequest_Complete(request, HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION));
 }
@@ -2442,14 +2838,17 @@ static void destroy_usb(void *data)
 static HRESULT add_usb_device(IWDFDriver *driver, IWDFDeviceInitialize *init)
 {
 	struct usb *usb = calloc(1, sizeof(*usb));
+	WDF_PROPERTY_STORE_DISPOSITION disposition;
 	struct callbacks *callbacks;
+	IWDFNamedPropertyStore *store;
 	IWDFIoQueue *queue;
+	PROPVARIANT value;
 	HRESULT hr;
 
 	usb->driver = driver;
 	usb->event = CreateEventA(NULL, TRUE, FALSE, NULL);
-	callbacks = create_callbacks(HAS(PNP) | HAS(HARDWARE) | HAS(ON_READ) | HAS(ON_WRITE) | HAS(ON_IOCTL) | HAS(COMPLETION) |
-				     HAS(CLEANUP) | HAS(READER_COMPLETED) | HAS(READERS_FAILED), usb, destroy_usb);
+	callbacks = create_callbacks(HAS(PNP) | HAS(HARDWARE) | HAS(WAKE_FROM_S0) | HAS(ON_READ) | HAS(ON_WRITE) | HAS(ON_IOCTL) |
+				     HAS(COMPLETION) | HAS(CLEANUP) | HAS(READER_COMPLETED) | HAS(READERS_FAILED), usb, destroy_usb);
 	callbacks->ifaces[PNP].vtbl = &usb_pnp_vtbl;
 	callbacks->ifaces[HARDWARE].vtbl = &usb_hardware_vtbl;
 	callbacks->ifaces[ON_READ].vtbl = &usb_read_vtbl;
@@ -2462,6 +2861,11 @@ static HRESULT add_usb_device(IWDFDriver *driver, IWDFDeviceInitialize *init)
 
 	IWDFDeviceInitialize_SetLockingConstraint(init, WdfDeviceLevel);
 	IWDFDeviceInitialize_SetPowerPolicyOwnership(init, TRUE);
+	if (!IWDFDeviceInitialize_RetrieveDevicePropertyStore(init, WDF_PROPERTY_STORE_HARDWARE_KEY_ROOT, WdfPropertyStoreNormal,
+							      &store, &disposition)) {
+		usb->can_wake = !IWDFNamedPropertyStore_GetNamedValue(store, L"CanWake", &value);
+		IWDFNamedPropertyStore_Release(store);
+	}
 	hr = IWDFDriver_CreateDevice(driver, init, get_unknown(callbacks), &usb->device);
 	if (!hr) {
 		hr = IWDFDevice_CreateIoQueue(usb->device, get_unknown(callbacks), TRUE, WdfIoQueueDispatchParallel, TRUE, FALSE,
@@ -2480,7 +2884,7 @@ static HRESULT add_usb_device(IWDFDriver *driver, IWDFDeviceInitialize *init)
 
 static HRESULT create_default_queue(struct device *context)
 {
-	struct callbacks *callbacks = create_callbacks(HAS(ON_CREATE) | HAS(ON_IOCTL), context, NULL);
+	struct callbacks *callbacks = create_callbacks(HAS(ON_CREATE) | HAS(ON_IOCTL) | HAS(IO_STOP), context, NULL);
 	IWDFIoQueue *queue, *second = (IWDFIoQueue *)1;
 	HRESULT hr;
 
@@ -2554,8 +2958,8 @@ static HRESULT add_device(IWDFDriver *driver, IWDFDeviceInitialize *init)
 
 	context->state.size = sizeof(context->state);
 	context->state.pid = GetCurrentProcessId();
-	callbacks = create_callbacks(HAS(PNP) | HAS(HARDWARE) | HAS(SELF_MANAGED) | HAS(FILE_CLEANUP) | HAS(FILE_CLOSE), context,
-				     destroy_device);
+	callbacks = create_callbacks(HAS(PNP) | HAS(HARDWARE) | HAS(SELF_MANAGED) | HAS(FILE_CLEANUP) | HAS(FILE_CLOSE) |
+				     HAS(REMOTE_INTERFACES), context, destroy_device);
 
 	check_driver(report, driver);
 	hr = IWDFDeviceInitialize_RetrieveDeviceInstanceId(init, id, &length);
@@ -2586,12 +2990,14 @@ static HRESULT add_device(IWDFDriver *driver, IWDFDeviceInitialize *init)
 	IWDFDevice_AssignContext(device, NULL, context);
 
 	if ((hr = create_queues(context, callbacks)) || (hr = IWDFDevice3_CreateDeviceInterface(device, &interface_guid, NULL)) ||
+	    (hr = IWDFDevice3_CreateDeviceInterface(device, &reader_guid, NULL)) ||
 	    (hr = IWDFDevice3_CreateSymbolicLink(device, UMDF_LINK)))
 		return hr;
 	check_device(report, driver, context->device);
 	check_objects(report, driver, context->device);
 	check_stores(report, context->device);
 	check_sockets(report);
+	check_interrupt(report, context->device);
 	return S_OK;
 }
 
@@ -2659,16 +3065,21 @@ static const struct interface_info interfaces[CALLBACKS] = {
 	[SELF_MANAGED]		= { &IID_IPnpCallbackSelfManagedIo, &self_managed_vtbl },
 	[FILE_CLEANUP]		= { &IID_IFileCallbackCleanup, &file_cleanup_vtbl },
 	[FILE_CLOSE]		= { &IID_IFileCallbackClose, &file_close_vtbl },
+	[REMOTE_INTERFACES]	= { &IID_IPnpCallbackRemoteInterfaceNotification, &remote_arrival_vtbl },
+	[WAKE_FROM_S0]		= { &IID_IPowerPolicyCallbackWakeFromS0, &wake_from_s0_vtbl },
 	[ON_CREATE]		= { &IID_IQueueCallbackCreate, &create_vtbl },
 	[ON_READ]		= { &IID_IQueueCallbackRead, &read_vtbl },
 	[ON_WRITE]		= { &IID_IQueueCallbackWrite, &write_vtbl },
 	[ON_IOCTL]		= { &IID_IQueueCallbackDeviceIoControl, &ioctl_vtbl },
 	[ON_DEFAULT]		= { &IID_IQueueCallbackDefaultIoHandler, &default_vtbl },
+	[IO_STOP]		= { &IID_IQueueCallbackIoStop, &io_stop_vtbl },
 	[CANCELED_ON_QUEUE]	= { &IID_IQueueCallbackIoCanceledOnQueue, &canceled_vtbl },
 	[STATE_CHANGE]		= { &IID_IQueueCallbackStateChange, &state_change_vtbl },
 	[CLEANUP]		= { &IID_IObjectCleanup, &cleanup_vtbl },
 	[CANCEL]		= { &IID_IRequestCallbackCancel, &cancel_vtbl },
 	[COMPLETION]		= { &IID_IRequestCallbackRequestCompletion, &completion_vtbl },
+	[REMOTE_EVENT]		= { &IID_IRemoteInterfaceCallbackEvent, &remote_event_vtbl },
+	[REMOTE_REMOVAL]	= { &IID_IRemoteInterfaceCallbackRemoval, &remote_removal_vtbl },
 	[IMPERSONATE]		= { &IID_IImpersonateCallback, &impersonate_vtbl },
 	[READER_COMPLETED]	= { &IID_IUsbTargetPipeContinuousReaderCallbackReadComplete, &reader_vtbl },
 	[READERS_FAILED]	= { &IID_IUsbTargetPipeContinuousReaderCallbackReadersFailed, &reader_failure_vtbl },

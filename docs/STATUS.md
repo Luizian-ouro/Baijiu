@@ -71,6 +71,7 @@ without a graphics card and without hardware virtualization, so:
 | Drivers for Microsoft's framework (KMDF) | works | own drivers for versions 1.15 to 1.33 of the framework, 32-bit and 64-bit, and ViGEmBus 1.22 (64-bit), on 7.0 |
 | Drivers for UMDF 2 | works for versions 2.0 to 2.33; IddCx is the only class extension | own driver, 64-bit, with 64-bit and 32-bit programs, without the module |
 | Drivers for UMDF 1 | work for versions 1.0 to 1.11 (`WUDFx.dll`), also mixed with drivers for UMDF 2 in one stack; for USB devices, too. Written but not tested: interrupts, registers of the hardware, callbacks for saving power | own drivers, 64-bit, with 64-bit and 32-bit programs (about 1700 checks, `tests/win/testumdf1.c`). Built from their source and tried by hand: five of Microsoft's samples, among them a serial port and one for a USB board that was emulated, and the smart card reader of vsmartcard (BixVReader). No driver that a manufacturer distributes has been tried. All without the module |
+| Smart card readers with a driver for Windows | programs see them through `winscard.dll`, next to those of `pcscd`, which isn't needed for them. If a driver allows only one open file, one program at a time can use the reader | own driver, and the driver `vpcd` of vsmartcard with an emulated card, without the module; no real reader |
 | HID minidrivers for KMDF and UMDF 2 | work, below `mshidkmdf.sys` and `mshidumdf.sys` | own driver for both, with 64-bit and 32-bit programs, and DsHidMini 1.1 and 2.0 (UMDF) with an emulated controller; without the module |
 | Indirect display drivers (IddCx) | monitors are displays with the driver's modes and EDID, windows can be there, and the driver gets the frames at the refresh rate; no cursor and no wallpaper, and not on virtual desktops | own driver, with 64-bit and 32-bit programs; Virtual Display Driver, virtual-display-rs; IddSampleDriver, where only one of five monitors gets more than one frame; without the module |
 | Plug and play drivers, installing drivers, `pnputil` | works for virtual devices and USB devices. Drivers are told about devices of others that come and go, and can report devices that they find themselves | own bus driver with devices behind it, installed from `.inf` files, an emulated USB device, and ViGEmBus and HidHide with their own installers, on 7.0 |
@@ -251,6 +252,9 @@ Later changes to Wine were compared without the module. `advapi32:security` has 
 without them, `ntdll:file` 6, `iphlpapi` 66, `dxgi:dxgi` 34. `user32:input` went from 4 failures to none,
 `win32u:win32u` (x86-64) from 5 to none. Because the fonts of Windows are replaced by others, `gdi32:font` has 370
 failures and `gdiplus:font` 4. `mfplat:mfplat` crashes with this version of Wine, with or without LSW.
+
+Proton had switched most of the DirectDraw tests off. All of `ddraw1`, `ddraw2`, `ddraw4` and `ddraw7` run again (about 112,000 checks,
+32-bit and 64-bit), with one failure in each, about the size of a window, for which the test itself says that it depends on the window manager.
 
 The tests for the device tree in `cfgmgr32:cfgmgr32` are new and have not been run on Windows.
 

@@ -552,6 +552,14 @@ What differs from version 2:
   for that, but never asks the driver to turn the device off: Linux suspends devices by itself.
 - Co-installers that update the framework (`WudfUpdate_*.dll`) aren't called, and may be missing.
 
+Many drivers for UMDF 1 are for smart card readers. Programs use these through `winscard.dll`, which on Windows asks a service. Here `winscard.dll`
+opens the devices with the interface for readers itself (`reader.c`), and named objects tell the other programs about connections, transactions and the
+protocol. That has consequences:
+- If a driver allows only one open file, only one program at a time can use the reader.
+- A program isn't told when another one has reset the card (`SCARD_W_RESET_CARD`).
+- No service always waits for a card. Some drivers, `vpcd` for one, only notice a card while somebody waits, so a program has to be in
+  `SCardGetStatusChange()` when the card arrives; most are.
+
 The documentation lists the methods of the interfaces in alphabetical order. The real order and the IIDs are from the interface definitions that
 Microsoft publishes for the metadata of the WDK (`microsoft/wdkmetadata`).
 

@@ -11,6 +11,7 @@
  */
 #include "wintest.h"
 #include <winioctl.h>
+#include <winscard.h>
 #include <initguid.h>
 #include <setupapi.h>
 #include <newdev.h>
@@ -468,13 +469,287 @@ static void test_device(void)
 	CloseHandle(dev);
 }
 
-/* the same in a 32-bit program */
-static void test_32bit(void)
+static BOOL wait_for_remotes(HANDLE dev, struct umdf1_remotes *remotes, ULONG arrivals, ULONG events, ULONG cleanups)
+{
+	ULONG what = UMDF1_REMOTE_LOOK;
+	int i;
+
+	for (i = 0; i < 50; i++) {
+		if (!control(dev, IOCTL_UMDF1_REMOTE, &what, sizeof(what), remotes, sizeof(*remotes), sizeof(*remotes)))
+			return FALSE;
+		if (remotes->arrivals == arrivals && remotes->events == events && remotes->cleanups == cleanups)
+			return remotes->removals == cleanups;
+		Sleep(100);
+	}
+	return FALSE;
+}
+
+/* the driver looks for an interface that comes, goes, and comes again */
+static void test_remote_interface(void)
+{
+	static ULONG enable = UMDF1_REMOTE_ENABLE, post = UMDF1_REMOTE_POST, disable = UMDF1_REMOTE_DISABLE;
+	HANDLE dev = open_file("", 0);
+	struct umdf1_remotes remotes;
+	int i;
+
+	CHECK(dev != INVALID_HANDLE_VALUE);
+	for (i = 0; i < 2; i++) {
+		CHECK(control(dev, IOCTL_UMDF1_REMOTE, &enable, 4, &remotes, sizeof(remotes), sizeof(remotes)));
+		CHECK(wait_for_remotes(dev, &remotes, i + 1, i, i), "%lu %lu %lu", remotes.arrivals, remotes.events,
+		      remotes.cleanups);
+		CHECK(control(dev, IOCTL_UMDF1_REMOTE, &post, 4, &remotes, sizeof(remotes), sizeof(remotes)));
+		CHECK(wait_for_remotes(dev, &remotes, i + 1, i + 1, i), "%lu %lu %lu", remotes.arrivals, remotes.events,
+		      remotes.cleanups);
+		CHECK(control(dev, IOCTL_UMDF1_REMOTE, &disable, 4, &remotes, sizeof(remotes), sizeof(remotes)));
+		CHECK(wait_for_remotes(dev, &remotes, i + 1, i + 1, i + 1), "%lu %lu %lu", remotes.arrivals, remotes.events,
+		      remotes.cleanups);
+	}
+	add_report("driver", &remotes.report);
+	CHECK(remotes.report.checks > 40, "%lu", remotes.report.checks);
+	CloseHandle(dev);
+}
+
+static SCARDCONTEXT scard;
+static SCARDHANDLE direct;
+
+static DWORD WINAPI insert_card(void *present)
+{
+	ULONG value = present != NULL;
+	DWORD size;
+
+	Sleep(300);
+	CHECK(!SCardControl(direct, IOCTL_UMDF1_CARD, &value, sizeof(value), NULL, 0, &size));
+	return 0;
+}
+
+static DWORD WINAPI cancel_wait(void *unused)
+{
+	Sleep(300);
+	CHECK(!SCardCancel(scard));
+	return 0;
+}
+
+static LONG wait_for_card(SCARD_READERSTATEA *state, DWORD timeout, LPTHREAD_START_ROUTINE proc, void *context)
+{
+	HANDLE thread = proc ? CreateThread(NULL, 0, proc, context, 0, NULL) : NULL;
+	LONG ret = SCardGetStatusChangeA(scard, timeout, state, 1);
+
+	if (thread) {
+		CHECK(!WaitForSingleObject(thread, 10000));
+		CloseHandle(thread);
+	}
+	return ret;
+}
+
+static LONG transmit(SCARDHANDLE card, DWORD protocol, DWORD size)
+{
+	static const BYTE command[] = { 0, 0xa4, 4, 0, 2, 0x3f, 0 };
+	SCARD_IO_REQUEST request = { protocol, sizeof(request) };
+	BYTE answer[sizeof(command) + 2];
+	LONG ret;
+	DWORD i;
+
+	memset(answer, 0xcc, sizeof(answer));
+	ret = SCardTransmit(card, &request, command, sizeof(command), NULL, answer, &size);
+	if (ret)
+		return ret;
+	CHECK(size == sizeof(answer), "%lu", size);
+	for (i = 0; i < sizeof(command) && answer[i] == command[sizeof(command) - 1 - i]; i++);
+	CHECK(i == sizeof(command) && answer[i] == 0x90 && !answer[i + 1], "%lu", i);
+	return 0;
+}
+
+static DWORD WINAPI transmit_later(void *card)
+{
+	return transmit(*(SCARDHANDLE *)card, SCARD_PROTOCOL_T1, 100);
+}
+
+/* the same card in two programs */
+static void share_card(const char *name)
+{
+	DWORD protocol = 0;
+	SCARDHANDLE card;
+	LONG ret;
+
+	CHECK(!SCardEstablishContext(SCARD_SCOPE_USER, NULL, NULL, &scard));
+	ret = SCardConnectA(scard, name, SCARD_SHARE_EXCLUSIVE, SCARD_PROTOCOL_Tx, &card, &protocol);
+	CHECK(ret == SCARD_E_SHARING_VIOLATION, "%#lx", ret);
+	ret = SCardConnectA(scard, name, SCARD_SHARE_SHARED, SCARD_PROTOCOL_T0, &card, &protocol);
+	CHECK(ret == SCARD_E_PROTO_MISMATCH, "%#lx", ret);
+	ret = SCardConnectA(scard, name, SCARD_SHARE_SHARED, SCARD_PROTOCOL_Tx, &card, &protocol);
+	CHECK(!ret && protocol == SCARD_PROTOCOL_T1, "%#lx, protocol %lu", ret, protocol);
+	ret = transmit(card, SCARD_PROTOCOL_T1, 100);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(!SCardDisconnect(card, SCARD_LEAVE_CARD));
+	CHECK(!SCardReleaseContext(scard));
+}
+
+static void start_program(const char *exe, const char *args)
 {
 	PROCESS_INFORMATION process;
 	STARTUPINFOA startup = { sizeof(startup) };
-	char exe[MAX_PATH], command[1000];
+	char command[1000];
 	DWORD ret = ~0u;
+
+	snprintf(command, sizeof(command), "\"%s\" %s", exe, args);
+	CHECK(CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process));
+	CHECK(!WaitForSingleObject(process.hProcess, 60000));
+	CHECK(GetExitCodeProcess(process.hProcess, &ret) && !ret, "%lu", ret);
+	CloseHandle(process.hProcess);
+	CloseHandle(process.hThread);
+}
+
+/* The function driver says that it has a smart card reader, which programs use through winscard.dll. */
+static void test_smart_card(void)
+{
+	static const char expected[] = UMDF1_READER_VENDOR " " UMDF1_READER_TYPE " ";
+	static const BYTE card_atr[] = { UMDF1_ATR };
+	char names[1000], *name, text[100], exe[MAX_PATH];
+	DWORD size, protocol, status, atr_size;
+	SCARD_READERSTATEA state = { 0 };
+	SCARDHANDLE card, other;
+	HANDLE thread;
+	BYTE atr[36];
+	LONG ret;
+
+	ret = SCardEstablishContext(SCARD_SCOPE_USER, NULL, NULL, &scard);
+	CHECK(!ret, "%#lx", ret);
+	if (ret)
+		return;
+	CHECK(!SCardIsValidContext(scard));
+	size = sizeof(names);
+	names[0] = 0;
+	ret = SCardListReadersA(scard, NULL, names, &size);
+	CHECK(!ret, "%#lx", ret);
+	for (name = names; *name && strncmp(name, expected, strlen(expected)); name += strlen(name) + 1);
+	CHECK(*name);
+	if (!*name) {
+		SCardReleaseContext(scard);
+		return;
+	}
+
+	/* without a card */
+	state.szReader = name;
+	ret = wait_for_card(&state, INFINITE, NULL, NULL);
+	CHECK(!ret && state.dwEventState == (SCARD_STATE_CHANGED | SCARD_STATE_EMPTY), "%#lx, %#lx", ret, state.dwEventState);
+	state.dwCurrentState = SCARD_STATE_EMPTY;
+	ret = wait_for_card(&state, 300, NULL, NULL);
+	CHECK(ret == SCARD_E_TIMEOUT, "%#lx", ret);
+	ret = wait_for_card(&state, 20000, cancel_wait, NULL);
+	CHECK(ret == SCARD_E_CANCELLED, "%#lx", ret);
+	ret = SCardConnectA(scard, name, SCARD_SHARE_SHARED, SCARD_PROTOCOL_Tx, &card, &protocol);
+	CHECK(ret == SCARD_E_NO_SMARTCARD, "%#lx", ret);
+	ret = SCardConnectA(scard, "LSW No Such Reader 0", SCARD_SHARE_SHARED, SCARD_PROTOCOL_Tx, &card, &protocol);
+	CHECK(ret == SCARD_E_UNKNOWN_READER, "%#lx", ret);
+
+	ret = SCardConnectA(scard, name, SCARD_SHARE_DIRECT, 0, &direct, &protocol);
+	CHECK(!ret && !protocol, "%#lx, protocol %lu", ret, protocol);
+	state.dwCurrentState = SCARD_STATE_EMPTY | SCARD_STATE_EXCLUSIVE | SCARD_STATE_INUSE;
+	ret = wait_for_card(&state, 20000, insert_card, (void *)1);
+	CHECK(!ret && state.dwEventState & SCARD_STATE_CHANGED && state.dwEventState & SCARD_STATE_PRESENT &&
+	      !(state.dwEventState & SCARD_STATE_EMPTY), "%#lx, %#lx", ret, state.dwEventState);
+	ret = SCardConnectA(scard, name, SCARD_SHARE_SHARED, SCARD_PROTOCOL_Tx, &card, &protocol);
+	CHECK(ret == SCARD_E_SHARING_VIOLATION, "%#lx", ret);
+	CHECK(!SCardDisconnect(direct, SCARD_LEAVE_CARD));
+
+	/* the reader gives the card power when nobody uses it, to get to know it */
+	state.dwCurrentState = SCARD_STATE_UNAWARE;
+	ret = wait_for_card(&state, INFINITE, NULL, NULL);
+	CHECK(!ret && state.dwEventState == (SCARD_STATE_CHANGED | SCARD_STATE_PRESENT), "%#lx, %#lx", ret, state.dwEventState);
+	CHECK(state.cbAtr == sizeof(card_atr) && !memcmp(state.rgbAtr, card_atr, sizeof(card_atr)), "%lu", state.cbAtr);
+
+	ret = SCardConnectA(scard, name, SCARD_SHARE_SHARED, SCARD_PROTOCOL_RAW, &card, &protocol);
+	CHECK(ret == SCARD_E_PROTO_MISMATCH, "%#lx", ret);
+	ret = SCardConnectA(scard, name, SCARD_SHARE_SHARED, SCARD_PROTOCOL_Tx, &card, &protocol);
+	CHECK(!ret && protocol == SCARD_PROTOCOL_T1, "%#lx, protocol %lu", ret, protocol);
+	ret = SCardConnectA(scard, name, SCARD_SHARE_EXCLUSIVE, SCARD_PROTOCOL_Tx, &other, &protocol);
+	CHECK(ret == SCARD_E_SHARING_VIOLATION, "%#lx", ret);
+	ret = SCardConnectA(scard, name, SCARD_SHARE_SHARED, SCARD_PROTOCOL_T0, &other, &protocol);
+	CHECK(ret == SCARD_E_PROTO_MISMATCH, "%#lx", ret);
+	ret = SCardConnectA(scard, name, SCARD_SHARE_SHARED, SCARD_PROTOCOL_Tx, &other, &protocol);
+	CHECK(!ret && protocol == SCARD_PROTOCOL_T1, "%#lx, protocol %lu", ret, protocol);
+	state.dwCurrentState = SCARD_STATE_PRESENT;
+	ret = wait_for_card(&state, 0, NULL, NULL);
+	CHECK(!ret && state.dwEventState == (SCARD_STATE_CHANGED | SCARD_STATE_PRESENT | SCARD_STATE_INUSE), "%#lx, %#lx", ret,
+	      state.dwEventState);
+
+	size = sizeof(text);
+	atr_size = sizeof(atr);
+	ret = SCardStatusA(card, text, &size, &status, &protocol, atr, &atr_size);
+	CHECK(!ret && !strcmp(text, name) && size == strlen(name) + 2, "%#lx, %s, %lu", ret, text, size);
+	CHECK(status == SCARD_SPECIFIC && protocol == SCARD_PROTOCOL_T1, "%lu, protocol %lu", status, protocol);
+	CHECK(atr_size == sizeof(card_atr) && !memcmp(atr, card_atr, sizeof(card_atr)), "%lu", atr_size);
+
+	ret = transmit(card, SCARD_PROTOCOL_T1, 100);
+	CHECK(!ret, "%#lx", ret);
+	ret = transmit(card, SCARD_PROTOCOL_T1, 9);
+	CHECK(!ret, "%#lx", ret);
+	ret = transmit(card, SCARD_PROTOCOL_T1, 5);
+	CHECK(ret == SCARD_E_INSUFFICIENT_BUFFER, "%#lx", ret);
+
+	/* another program gets the card as it is */
+	GetModuleFileNameA(NULL, exe, sizeof(exe));
+	snprintf(text, sizeof(text), "card \"%s\"", name);
+	fflush(stdout);
+	start_program(exe, text);
+	ret = transmit(card, SCARD_PROTOCOL_T1, 100);
+	CHECK(!ret, "%#lx", ret);
+
+	/* others have to wait for the end of a transaction */
+	CHECK(!SCardBeginTransaction(card));
+	CHECK((thread = CreateThread(NULL, 0, transmit_later, &other, 0, NULL)) != NULL);
+	CHECK(WaitForSingleObject(thread, 300) == WAIT_TIMEOUT);
+	ret = transmit(card, SCARD_PROTOCOL_T1, 100);
+	CHECK(!ret, "%#lx", ret);
+	CHECK(!SCardEndTransaction(card, SCARD_LEAVE_CARD));
+	CHECK(!WaitForSingleObject(thread, 10000));
+	CHECK(GetExitCodeThread(thread, &status) && !status, "%#lx", status);
+	CloseHandle(thread);
+	ret = SCardEndTransaction(card, SCARD_LEAVE_CARD);
+	CHECK(ret == SCARD_E_NOT_TRANSACTED, "%#lx", ret);
+	CHECK(!SCardBeginTransaction(card));
+	CHECK(!SCardEndTransaction(card, SCARD_RESET_CARD));
+	ret = transmit(other, SCARD_PROTOCOL_T1, 100);
+	CHECK(!ret, "%#lx", ret);
+
+	size = sizeof(text);
+	ret = SCardGetAttrib(card, SCARD_ATTR_VENDOR_IFD_TYPE, (BYTE *)text, &size);
+	CHECK(!ret && size == strlen(UMDF1_READER_TYPE) && !memcmp(text, UMDF1_READER_TYPE, size), "%#lx, %lu", ret, size);
+	size = 2;
+	ret = SCardGetAttrib(card, SCARD_ATTR_ATR_STRING, (BYTE *)text, &size);
+	CHECK(ret == SCARD_E_INSUFFICIENT_BUFFER, "%#lx", ret);
+	size = sizeof(text);
+	ret = SCardGetAttrib(card, SCARD_ATTR_DEVICE_FRIENDLY_NAME_A, (BYTE *)text, &size);
+	CHECK(!ret && size == strlen(name) + 1 && !strcmp(text, name), "%#lx, %lu", ret, size);
+	size = sizeof(text);
+	ret = SCardGetAttrib(card, SCARD_ATTR_CHANNEL_ID, (BYTE *)text, &size);
+	CHECK(ret == SCARD_E_UNSUPPORTED_FEATURE, "%#lx", ret);
+
+	CHECK(!SCardDisconnect(other, SCARD_LEAVE_CARD));
+	ret = SCardReconnect(card, SCARD_SHARE_EXCLUSIVE, SCARD_PROTOCOL_T0, SCARD_RESET_CARD, &protocol);
+	CHECK(!ret && protocol == SCARD_PROTOCOL_T0, "%#lx, protocol %lu", ret, protocol);
+	ret = transmit(card, SCARD_PROTOCOL_T0, 100);
+	CHECK(!ret, "%#lx", ret);
+	ret = SCardConnectA(scard, name, SCARD_SHARE_SHARED, SCARD_PROTOCOL_Tx, &other, &protocol);
+	CHECK(ret == SCARD_E_SHARING_VIOLATION, "%#lx", ret);
+
+	/* taken out while it is used */
+	direct = card;
+	insert_card(NULL);
+	ret = transmit(card, SCARD_PROTOCOL_T0, 100);
+	CHECK(ret == SCARD_W_REMOVED_CARD, "%#lx", ret);
+	size = sizeof(text);
+	atr_size = sizeof(atr);
+	ret = SCardStatusA(card, text, &size, &status, &protocol, atr, &atr_size);
+	CHECK(ret == SCARD_W_REMOVED_CARD, "%#lx", ret);
+	CHECK(!SCardDisconnect(card, SCARD_RESET_CARD));
+	CHECK(!SCardReleaseContext(scard));
+}
+
+/* the same in a 32-bit program */
+static void test_32bit(void)
+{
+	char exe[MAX_PATH], args[300];
 
 	GetModuleFileNameA(NULL, exe, sizeof(exe));
 	strcpy(strrchr(exe, '\\') + 1, "umdf132.exe");
@@ -482,12 +757,8 @@ static void test_32bit(void)
 		printf("there is no umdf132.exe\n");
 		return;
 	}
-	snprintf(command, sizeof(command), "\"%s\" client %s %d", exe, device_path, (int)(package - packages));
-	CHECK(CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process));
-	CHECK(!WaitForSingleObject(process.hProcess, 60000));
-	CHECK(GetExitCodeProcess(process.hProcess, &ret) && !ret, "%lu", ret);
-	CloseHandle(process.hProcess);
-	CloseHandle(process.hThread);
+	snprintf(args, sizeof(args), "client %s %d", device_path, (int)(package - packages));
+	start_program(exe, args);
 }
 
 /***** installation *****/
@@ -616,7 +887,7 @@ static const char *wait_for_events(char last)
  * that is closed. */
 static void test_removal(HDEVINFO set, SP_DEVINFO_DATA *device, int in_use)
 {
-	OVERLAPPED ov = { 0 };
+	OVERLAPPED ov = { 0 }, held = { 0 };
 	const char *events;
 	HANDLE dev;
 	HKEY key;
@@ -630,15 +901,21 @@ static void test_removal(HDEVINFO set, SP_DEVINFO_DATA *device, int in_use)
 		ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
 		CHECK(!DeviceIoControl(dev, IOCTL_UMDF_PARK, NULL, 0, NULL, 0, NULL, &ov) &&
 		      GetLastError() == ERROR_IO_PENDING);
+		/* and another one that the driver doesn't end by itself */
+		held.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+		CHECK(!DeviceIoControl(dev, IOCTL_UMDF1_HOLD, NULL, 0, NULL, 0, NULL, &held) &&
+		      GetLastError() == ERROR_IO_PENDING);
 		CHECK(SetupDiCallClassInstaller(DIF_REMOVE, set, device));
 		CHECK(!ended(dev, &ov, 0));
+		CHECK(!ended(dev, &held, 0) && GetLastError() == ERROR_RETRY);
 		CHECK(open_file("", 0) == INVALID_HANDLE_VALUE);
 		events = wait_for_events('R');
-		CHECK(!strcmp(events, "SXR"), "%s", events);
+		CHECK(!strcmp(events, "SIXR"), "%s", events);
 		CloseHandle(dev);
 		CloseHandle(ov.hEvent);
+		CloseHandle(held.hEvent);
 		events = wait_for_events('D');
-		CHECK(!strncmp(events, "SXRCLD", 6), "%s", events);
+		CHECK(!strncmp(events, "SIXRCLD", 7), "%s", events);
 	} else {
 		CHECK(SetupDiCallClassInstaller(DIF_REMOVE, set, device));
 		events = wait_for_events('D');
@@ -753,6 +1030,8 @@ static void test_package(void)
 		test_restart(device.DevInst);
 		test_device();
 		test_32bit();
+		if (package->version == 1)
+			test_remote_interface(), test_smart_card();
 		CHECK((dev = open_file("", 0)) != INVALID_HANDLE_VALUE);
 		CHECK(get_state(dev));
 		add_report("driver", &state.report);
@@ -806,8 +1085,6 @@ static const char usb_inf[] =
 	"CopyFiles=Files\n"
 	"[Install.NT.HW]\n"
 	"AddReg=DeviceReg\n"
-	"[DeviceReg]\n"
-	"HKR,,LowerFilters,0x00010008,WinUsb\n"
 	"[Install.NT.Services]\n"
 	"AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall\n"
 	"AddService=WinUsb,0x000001f8,WinUsb_ServiceInstall\n"
@@ -870,7 +1147,46 @@ static BOOL find_usb(SP_DEVINFO_DATA *device, DWORD flags)
 	return ret;
 }
 
-static void test_usb_device(void)
+static BOOL change_idle(HANDLE dev, ULONG what, struct umdf1_power *power, OVERLAPPED *ov)
+{
+	return start(dev, IOCTL_UMDF1_POWER, &what, sizeof(what), power, sizeof(*power), ov) && ended(dev, ov, sizeof(*power));
+}
+
+/* a device that has nothing to do sleeps, armed to wake up the computer */
+static void test_idle(DEVINST node)
+{
+	OVERLAPPED ov = { .hEvent = CreateEventA(NULL, TRUE, FALSE, NULL) };
+	struct umdf1_power power;
+	HANDLE dev;
+
+	/* the driver's own files on the devices below don't count */
+	CHECK(!disable_device(node, 0));
+	CHECK(!wait_for(0) && problem_of(node) == CM_PROB_DISABLED, "%lu", problem_of(node));
+	CHECK(!enable_device(node, 0));
+	CHECK(wait_for(1) == 1 && !problem_of(node), "%lu", problem_of(node));
+
+	CHECK((dev = open_file("", FILE_FLAG_OVERLAPPED)) != INVALID_HANDLE_VALUE);
+	CHECK(change_idle(dev, UMDF1_IDLE_SLEEP, &power, &ov));
+	CHECK(power.entries == 1 && !power.exits && power.state == UMDF1_D3_FINAL && !power.armed, "%lu %lu %lu %lu",
+	      power.entries, power.exits, power.state, power.armed);
+	Sleep(500);
+	CHECK(change_idle(dev, UMDF1_IDLE_STAY_AWAKE, &power, &ov));
+	CHECK(power.entries == 2 && power.exits == 1 && power.state == UMDF1_D2, "%lu %lu %lu", power.entries,
+	      power.exits, power.state);
+	CHECK(power.armed == 1 && power.disarmed == 1 && !power.woken, "%lu %lu %lu", power.armed, power.disarmed, power.woken);
+	Sleep(500);
+	CHECK(change_idle(dev, UMDF1_IDLE_SLEEP_AGAIN, &power, &ov) && power.exits == 1, "%lu", power.exits);
+	Sleep(500);
+	CHECK(change_idle(dev, UMDF1_IDLE_LOOK, &power, &ov));
+	CHECK(power.entries == 3 && power.exits == 2 && power.armed == 2 && power.disarmed == 2 && !power.woken,
+	      "%lu %lu %lu %lu %lu", power.entries, power.exits, power.armed, power.disarmed, power.woken);
+	CloseHandle(dev);
+	CloseHandle(ov.hEvent);
+	CHECK(plug("stop"));
+	CHECK(!wait_for(0));
+}
+
+static void test_usb_device(DEVINST node)
 {
 	UCHAR data[3000], in[3000];
 	struct report report;
@@ -883,6 +1199,8 @@ static void test_usb_device(void)
 
 	CHECK((dev = open_file("", FILE_FLAG_OVERLAPPED)) != INVALID_HANDLE_VALUE);
 	ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+	/* the driver is asked and agrees, but then the device stays */
+	CHECK(disable_device(node, 0) != CR_SUCCESS);
 	memset(&report, 0, sizeof(report));
 	CHECK(start(dev, IOCTL_UMDF1_USB, NULL, 0, &report, sizeof(report), &ov) && ended(dev, &ov, sizeof(report)));
 	add_report("USB driver", &report);
@@ -923,7 +1241,7 @@ static void test_usb_device(void)
 	RegDeleteKeyA(HKEY_LOCAL_MACHINE, UMDF_EVENTS);
 }
 
-static void test_usb(void)
+static void test_usb(BOOL can_wake)
 {
 	SP_DEVINFO_DATA device;
 	char path[MAX_PATH], dir[MAX_PATH], inf[MAX_PATH] = "";
@@ -944,7 +1262,8 @@ static void test_usb(void)
 	CHECK(f != NULL);
 	if (!f)
 		return;
-	fputs(usb_inf, f);
+	fprintf(f, "%s[DeviceReg]\nHKR,,LowerFilters,0x00010008,WinUsb\n%s", usb_inf,
+		can_wake ? "HKR,,CanWake,0x00010001,1\n" : "");
 	fclose(f);
 	GetFullPathNameA("lswumdf1usb.inf", sizeof(path), path, NULL);
 
@@ -957,8 +1276,10 @@ static void test_usb(void)
 	CHECK(UpdateDriverForPlugAndPlayDevicesA(NULL, USB_ID, path, INSTALLFLAG_FORCE, &reboot));
 	CHECK((n = wait_for(1)) == 1, "%d, problem %lu", n, problem_of(device.DevInst));
 	check_bus(device.DevInst, "9d7debbc");
-	if (n == 1)
-		test_usb_device();
+	if (n == 1 && can_wake)
+		test_idle(device.DevInst);
+	else if (n == 1)
+		test_usb_device(device.DevInst);
 	else
 		CHECK(plug("stop"));
 
@@ -987,7 +1308,13 @@ int main(int argc, char **argv)
 		snprintf(device_path, sizeof(device_path), "%s", argv[2]);
 		package = &packages[atoi(argv[3])];
 		test_device();
+		if (package->version == 1)
+			test_smart_card();
 		return finish("umdf1 client");
+	}
+	if (argc > 2 && !strcmp(argv[1], "card")) {
+		share_card(argv[2]);
+		return finish("umdf1 card");
 	}
 	if (IsWow64Process(GetCurrentProcess(), &wow64) && wow64) {
 		printf("umdf164.exe installs the driver, and starts this program for the 32-bit part\n");
@@ -1016,7 +1343,8 @@ int main(int argc, char **argv)
 			printf("SKIP usb, LSW_USB_DEVICE isn't set\n");
 		} else {
 			before = failures;
-			test_usb();
+			test_usb(FALSE);
+			test_usb(TRUE);
 			printf("%-4s usb\n", failures == before ? "ok" : "FAIL");
 		}
 	}

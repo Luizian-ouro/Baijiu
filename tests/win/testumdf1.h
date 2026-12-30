@@ -16,6 +16,17 @@
 #define IOCTL_UMDF1_PASS_ON	TESTDRV_CTL(109, METHOD_BUFFERED)	/* in: path to pass this request on to, out: its name there */
 #define IOCTL_UMDF1_USB		TESTDRV_CTL(108, METHOD_BUFFERED)	/* in: nothing for the tests, or a size to read; out: struct report */
 
+#define IOCTL_UMDF1_REMOTE	TESTDRV_CTL(110, METHOD_BUFFERED)	/* in: enum umdf1_remote, out: struct umdf1_remotes */
+#define IOCTL_UMDF1_HOLD	TESTDRV_CTL(111, METHOD_BUFFERED)	/* until the queue is stopped, which fails it */
+#define IOCTL_UMDF1_POWER	TESTDRV_CTL(112, METHOD_BUFFERED)	/* in: enum umdf1_idle, out: struct umdf1_power */
+
+/* The devices are smart card readers, too; the ATR of the card offers T=0 and T=1. */
+#define IOCTL_UMDF1_CARD	TESTDRV_CTL(113, METHOD_BUFFERED)	/* in: ULONG, whether there is a card */
+#define UMDF1_READER		{ 0x50dd5230, 0xba8a, 0x11d1, { 0xbf, 0x5d, 0x00, 0x00, 0xf8, 0x05, 0xf5, 0x30 } }
+#define UMDF1_READER_VENDOR	"LSW"
+#define UMDF1_READER_TYPE	"Test Reader"
+#define UMDF1_ATR		0x3b, 0x82, 0x80, 0x01, 'L', 'S', 0x1c
+
 /* tells whether the co-installer has been called */
 #define UMDF1_KEY "Software\\LswUmdf1"
 
@@ -44,6 +55,30 @@ struct umdf1_params {
 	ULONGLONG write_offset;
 	ULONG is_32bit, pid, initiator;
 	ULONG mode, from_driver, io_type;
+};
+
+/* An interface of the device that the driver itself watches as if it were of another one. */
+#define UMDF1_REMOTE	UMDF_GUID(0x24)
+
+enum umdf1_remote {
+	UMDF1_REMOTE_LOOK, UMDF1_REMOTE_ENABLE, UMDF1_REMOTE_POST, UMDF1_REMOTE_DISABLE
+};
+
+struct umdf1_remotes {
+	struct report report;
+	ULONG arrivals, events, removals, cleanups;
+};
+
+/* the USB driver */
+enum umdf1_idle {
+	UMDF1_IDLE_LOOK, UMDF1_IDLE_SLEEP, UMDF1_IDLE_STAY_AWAKE, UMDF1_IDLE_SLEEP_AGAIN
+};
+
+struct umdf1_power {
+	ULONG entries, exits, state;	/* OnD0Entry, OnD0Exit, what the last of them has got: */
+#define UMDF1_D2	3
+#define UMDF1_D3_FINAL	5
+	ULONG armed, disarmed, woken;
 };
 
 #endif

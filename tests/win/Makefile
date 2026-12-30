@@ -144,7 +144,7 @@ endif
 
 LIBS = -lole32 -luuid -lshell32 -lws2_32
 umdf_LIBS = -lsetupapi -lnewdev -lcfgmgr32 -ladvapi32
-umdf1_LIBS = $(umdf_LIBS)
+umdf1_LIBS = $(umdf_LIBS) -lwinscard
 wdfhid_LIBS = -lsetupapi -lnewdev -lhid -ladvapi32
 msix_LIBS = -loleaut32 -lshlwapi -lcrypt32 -ladvapi32 -lruntimeobject
 ks_LIBS = -lsetupapi -lnewdev -lksuser -lksguid -ladvapi32 -lstrmiids -lole32 -loleaut32 -luuid
