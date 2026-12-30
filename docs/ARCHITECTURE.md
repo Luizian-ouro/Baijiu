@@ -214,6 +214,37 @@ description of the image. Exceptions are the libraries that talk to a driver of 
 counterpart here: AMD AGS, ADL, CUDA, OpenCL, the Vulkan loader and `wpcap.dll`. What
 `WINEDLLOVERRIDES` or `winecfg` say goes first, as before.
 
+### Files of a Windows that the user has (`tools/winsetup.c`)
+
+`lsw windows-setup` reads an installation medium (`iso.c`, `wim.c`, `decompress.c`) or an installed Windows (`winsource.c`) and
+copies fonts and libraries into the prefix. Everything in these files is seen as hostile: sizes and offsets are checked against
+the file, the SHA-1 hash of each file in an image is compared, links are not followed, and names can't lead out of a directory.
+
+`winfiles.h` is the list of what can be taken, with reasons. The core of Windows can't: `ntdll`, `kernel32`, `user32`, COM, the
+libraries for network, sound, graphics and drivers talk to the kernel or to services of Windows through interfaces that are not
+documented and change with each version, and some of ours have a part for Linux. Of the others, those are taken by default
+that are missing here or are mostly stubs, and that only calculate.
+
+`winpe.c` reads what a library imports. Each function has to be there, in our libraries, in those that are set up or in
+others of the same Windows, which are then taken too; forwards and the names of API sets are followed. If a function is
+missing that is only loaded when it's needed, the library is left out as well, unless the user names it. Functions that are only
+stubs here are recognized by their code and mentioned.
+
+The files are unpacked and checked before anything in the prefix is changed. From then on `windows-files/run` in the prefix has a journal, the
+old files and copies of the registry. Each library is loaded and registered with `regsvr32`; if one fails, it is put back
+together with what depends on it, the registry becomes what it was, and the others are registered again. In the end, the
+difference between both states of the registry is written to `windows-files/state` for `--remove`, which only undoes
+what still is as it was set up. A run that was interrupted, even with `kill -9`, is undone by the next `lsw`.
+
+In the prefix, libraries that we have too get an entry `native,builtin` in `HKCU\Software\Wine\DllOverrides`. This is an exception
+to the section above: programs then also load their own copy of such a library, even if it is from Microsoft, as they do
+on Windows. Libraries that we don't have need no entry.
+
+An update of the prefix by a new version of LSW doesn't touch files that aren't from Wine, but registers our classes and leaves
+out those of the libraries that were replaced. So before the next program runs, the launcher lets the update happen and registers the
+libraries of Windows once more. `--remove` after such an update lets Wine update the prefix again, since our libraries that come back
+are those of the older version.
+
 ### Pipes of the shell
 
 In `ls | lsw program.exe | less`, the program gets a pipe of Linux as its input and one as its output. Wine reads from

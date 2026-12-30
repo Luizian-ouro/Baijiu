@@ -22,6 +22,12 @@ int steam_proton(char **args);
 int steam_command(char **args);
 char *find_proton(void);
 
+int windows_setup(char **args);
+void refresh_windows_files(void);
+char *windows_files_summary(void);
+
+const char *lsw_root(void);
+const char *prefix_path(void);
 char *format(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void make_dirs(const char *path);
 void exec_wine(char **args) __attribute__((noreturn));

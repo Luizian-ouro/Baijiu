@@ -5,11 +5,18 @@
     mkimage.py wim out.wim directory [xpress] [parts=N] [NAME=VALUE...]
     mkimage.py udf out.iso directory [scattered]
     mkimage.py sample out.esd|out.wim
+    mkimage.py dll out.dll [x64|x86|arm64|arm64x] [program] [wine] [NAME=VALUE...]
+    mkimage.py font out.ttf name...
 
 A directory becomes the only image of the .wim; the values, such as ARCH=9 or
 EDITIONID=Professional, go to its description.  "images=Home,Pro" makes several
 images with the same files.  "sample" writes an archive that was made with
 wimlib from text and a small program: LZMS in a solid resource or LZX.
+
+The values of a DLL are lists with commas: exports=a,b=other.c,#5,stub:d has two
+functions, a forward to other.dll, a function without a name and a stub as in Wine;
+imports=a.dll:f+#3,b.dll and delayed=... are what it needs; text=... makes files
+different.  A font has only a name, or several of them for a collection.
 """
 import base64
 import hashlib
@@ -295,6 +302,128 @@ def make_udf(files, scattered=False):
     return bytes(image)
 
 
+# ---- DLLs and fonts ----
+
+def make_dll(options):
+    """One section with all: lists, names and functions that return 1"""
+    values = dict(o.split("=", 1) for o in options if "=" in o)
+    machine = {"x86": 0x14c, "arm64": 0xaa64}.get(next((o for o in options if o in ("x86", "arm64")), ""), 0x8664)
+    wide = machine != 0x14c
+    base, start = 0x10000000, 0x1000
+    body = bytearray()
+
+    def add(data, align=8):
+        body.extend(bytes(-len(body) % align))
+        body.extend(data)
+        return start + len(body) - len(data)
+
+    def text(value):
+        return add(value.encode() + b"\0", 2)
+
+    name = text(values.get("name", "test.dll"))
+    text(values.get("text", ""))
+    function = add(bytes.fromhex("b801000000c3" if wide else "b801000000c20c00"), 16)
+    plain = add(bytes.fromhex("31c0c3"), 16)
+
+    def stub(symbol):
+        symbol = text(symbol)
+        at = add(bytes(32), 16)
+        if wide:
+            code = bytes.fromhex("4883ec28488d0d") + struct.pack("<i", name - at - 11)
+            code += bytes.fromhex("488d15") + struct.pack("<i", symbol - at - 18) + b"\xe8" + struct.pack("<i", plain - at - 23)
+        else:
+            code = bytes.fromhex("83ec0cc7442404") + struct.pack("<I", base + symbol)
+            code += bytes.fromhex("c70424") + struct.pack("<I", base + name) + b"\xe8" + struct.pack("<i", plain - at - 23)
+        body[at - start:at - start + len(code)] = code
+        return at
+
+    # exports: ordinals from 1 on, those without a name where they belong
+    exports, names = {}, {}
+    entries = [e for e in values.get("exports", "").split(",") if e]
+    count = max([len(entries)] + [int(e[1:]) for e in entries if e[0] == "#"])
+    free = 1
+    for e in entries:
+        if e[0] == "#":
+            exports[int(e[1:])] = plain
+            continue
+        while "#%d" % free in entries:
+            free += 1
+        symbol, _, target = e.partition("=")
+        symbol = symbol.replace("stub:", "")
+        exports[free] = ("forward", target) if target else stub(symbol) if e.startswith("stub:") else plain
+        names[symbol] = free
+        free += 1
+    count = max([0] + list(exports))
+    directory = (0, 0)
+    if exports:
+        order = sorted(names, key=lambda n: n.encode())
+        pointers = [text(n) for n in order]
+        ordinals = add(b"".join(struct.pack("<H", names[n] - 1) for n in order))
+        pointers = add(struct.pack("<%dI" % len(order), *pointers), 4)
+        table = add(bytes(4 * count), 4)
+        where = add(struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, name, 1, count, len(order), table, pointers, ordinals), 4)
+        for number, target in exports.items():
+            if isinstance(target, tuple):
+                target = text(target[1])
+            body[table - start + 4 * number - 4:table - start + 4 * number] = struct.pack("<I", target)
+        directory = (where, start + len(body) - where)
+
+    def functions(symbols):
+        out = []
+        for f in symbols:
+            if f[0] == "#":
+                out.append((1 << (63 if wide else 31)) | int(f[1:]))
+            else:
+                out.append(add(struct.pack("<H", 0) + f.encode() + b"\0", 2))
+        return struct.pack("<%d%s" % (len(out) + 1, "Q" if wide else "I"), *out, 0)
+
+    lists = {}
+    for kind in "imports", "delayed":
+        entries = []
+        for e in [e for e in values.get(kind, "").split(",") if e]:
+            dll, _, symbols = e.partition(":")
+            data = functions([f for f in symbols.split("+") if f])
+            lookup, used, dll = add(data), add(data), text(dll)
+            entries.append(struct.pack("<5I", lookup, 0, 0, dll, used) if kind == "imports" else
+                           struct.pack("<8I", 1, dll, plain, used, lookup, 0, 0, 0))
+        size = 20 if kind == "imports" else 32
+        lists[kind] = (add(b"".join(entries) + bytes(size), 4), size * (len(entries) + 1)) if entries else (0, 0)
+    config = (0, 0)
+    if "arm64x" in options:
+        config = (add(struct.pack("<I", 0x140) + bytes(196) + struct.pack("<Q", base + start) + bytes(0x70)), 0x140)
+
+    raw = len(body) + -len(body) % 512
+    directories = [(0, 0)] * 16
+    directories[0], directories[1], directories[10], directories[13] = directory, lists["imports"], config, lists["delayed"]
+    optional = struct.pack("<HBBIIIII", 0x20b if wide else 0x10b, 14, 0, raw, 0, 0,
+                           0 if "program" in options else function, start)
+    optional += struct.pack("<Q", base) if wide else struct.pack("<II", start, base)
+    optional += struct.pack("<IIHHHHHHIIIIHH", 0x1000, 512, 6, 0, 0, 0, 6, 0, 0,
+                            start + len(body) + -len(body) % 0x1000, 512, 0, 2, 0x100)
+    optional += struct.pack("<4Q" if wide else "<4I", 0x100000, 0x1000, 0x100000, 0x1000)
+    optional += struct.pack("<II", 0, 16) + b"".join(struct.pack("<II", *d) for d in directories)
+    mark = b"Wine builtin DLL" if "wine" in options else bytes(16)
+    out = b"MZ" + bytes(58) + struct.pack("<I", 128) + mark + bytes(48)
+    out += b"PE\0\0" + struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, len(optional),
+                                   (2 if "program" in options else 0x2002) | (0x20 if wide else 0x100))
+    out += optional + struct.pack("<8sIIIIIIHHI", b".all", len(body), start, raw, 512, 0, 0, 0, 0, 0xe0000060)
+    return out + bytes(512 - len(out)) + body + bytes(raw - len(body))
+
+
+def make_font(names):
+    def face(name, at):
+        name = name.encode("utf-16-be")
+        table = struct.pack(">HHH6H", 0, 1, 18, 3, 1, 0x409, 4, len(name), 0) + name
+        return struct.pack(">4s4H4s3I", b"\0\1\0\0", 1, 16, 0, 0, b"name", 0, at + 28, len(table)) + table
+    if len(names) == 1:
+        return face(names[0], 0)
+    out, places = b"", []
+    for name in names:
+        places.append(12 + 4 * len(names) + len(out))
+        out += face(name, places[-1])
+    return struct.pack(">4sII%dI" % len(names), b"ttcf", 0x10000, len(names), *places) + out
+
+
 def main():
     kind, output = sys.argv[1:3]
     if kind == "sample":
@@ -303,6 +432,10 @@ def main():
             data = base64.b64decode(f.read())
         with open(output, "wb") as f:
             f.write(data)
+        return
+    if kind in ("dll", "font"):
+        with open(output, "wb") as f:
+            f.write(make_dll(sys.argv[3:]) if kind == "dll" else make_font(sys.argv[3:]))
         return
     files = tree(sys.argv[3])
     options = sys.argv[4:]

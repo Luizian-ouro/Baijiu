@@ -84,7 +84,12 @@ void make_dirs(const char *path)
 	free(copy);
 }
 
-static const char *prefix_path(void)
+const char *lsw_root(void)
+{
+	return root;
+}
+
+const char *prefix_path(void)
 {
 	const char *p;
 
@@ -186,6 +191,7 @@ void exec_wine(char **args)
 	if (!argv)
 		die("out of memory");
 	memcpy(argv + 2, args, n * sizeof(*argv));
+	refresh_windows_files();
 	setup_environment();
 
 	/* What bin/wine does for a program, without loading all of ntdll.so for it. */
@@ -320,6 +326,8 @@ static int status(void)
 	       "wined3d (DXVK is not installed)" : "DXVK, vkd3d-proton");
 	printf("prefix:   %s%s\n", prefix_path(),
 	       stat(format("%s/drive_c", prefix_path()), &st) ? " (will be created)" : "");
+	if ((dir = windows_files_summary()))
+		printf("windows:  %s\n", dir);
 	/* see lsw-net.c */
 	printf("network:  drivers can%s add adapters%s\n", net_admin() ? "" : "not",
 	       net_admin() ? "" : " (see README.md)");
@@ -374,6 +382,8 @@ static void usage(FILE *out)
 		"       lsw wine arguments...   run Wine tools in the prefix, e.g. lsw wine winecfg\n"
 		"       lsw kill                end everything running in the prefix\n"
 		"       lsw steam install       let Steam run games with LSW\n"
+		"       lsw windows-setup medium.iso\n"
+		"                               take fonts and libraries of a Windows that you have\n"
 		"\n"
 		"environment:\n"
 		"  LSW_PREFIX       directory with the Windows environment\n"
@@ -437,6 +447,8 @@ int main(int argc, char **argv)
 		return steam_proton(argv + 2);
 	if (!strcmp(cmd, "steam"))
 		return steam_command(argv + 2);
+	if (!strcmp(cmd, "windows-setup"))
+		return windows_setup(argv + 2);
 	if (cmd[0] == '-') {
 		usage(stderr);
 		return 2;

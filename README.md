@@ -101,9 +101,36 @@ commands. Once it is installed in the prefix, `powershell` runs it, also for the
 lsw msiexec /i PowerShell-7.4.6-win-x64.msi /qn      # from https://github.com/PowerShell/PowerShell/releases
 ```
 
+Some programs need libraries that Windows has always had ...") and its example:
+
 Some programs need libraries that Windows has always had but that only Microsoft may give away: the runtime of Visual
-Basic 6 (`msvbvm60.dll`) and the first MFC (`mfc42.dll`). [Winetricks](https://github.com/Winetricks/winetricks) gets them from
-Microsoft, if you agree to their licences, and it works with LSW:
+Basic 6 (`msvbvm60.dll`) and the first MFC (`mfc42.dll`), or the fonts of Windows. If you have an installation medium of
+Windows 7 or later, or an installed Windows, LSW can take them from there:
+
+```sh
+lsw windows-setup --dry-run Win10_22H2_x64.iso       # only shows what it would do
+lsw windows-setup Win10_22H2_x64.iso
+lsw windows-setup /mnt/windows visualbasic gdiplus   # an installed Windows, and only these groups
+```
+
+It reads the `.iso` itself, without mounting it, and also `install.wim`, `install.esd` and `install.swm`. You need a license
+of Windows that covers this use; LSW neither downloads anything nor accepts a license for you. Only 64-bit and 32-bit
+Windows for x86 processors can be used, not the one for ARM64.
+
+By default it takes the fonts, color profiles, the instruments of DirectMusic, the first MFC, the runtime of Visual Basic 6,
+`msxml3` and `msxml6`, `d3dcompiler_47`, `esent`, `uiribbon` and `msdelta`. `lsw windows-setup --list` shows what else there
+is, and what stays that of LSW and why. A library is only taken if all functions that it needs are there, and only stays if it
+can be loaded and registered; you are told what was left out. In the prefix these libraries are then preferred to those of LSW, and,
+as on Windows, a program's own copy of such a library is preferred to both.
+
+`lsw windows-setup --status` shows what is set up, and `lsw windows-setup --remove` puts back what was there before. New
+versions of LSW leave these files as they are. Each prefix has its own; for the one of a game of Steam, set `LSW_PREFIX`.
+
+**This has not been tried with files of a real Windows yet**, only with images and libraries made for its tests. So look at what
+`--dry-run` says, and remove the files again if a program works worse with them.
+
+Without such a medium, [Winetricks](https://github.com/Winetricks/winetricks) gets some of these libraries from Microsoft, if you
+agree to their licences, and it works with LSW:
 
 ```sh
 lsw kill
