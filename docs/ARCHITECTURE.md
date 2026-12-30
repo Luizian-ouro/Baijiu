@@ -499,6 +499,11 @@ as on Windows. The format of the files is our own.
 in a manifest that the program has loaded, or in the event itself (TraceLogging). It keeps the parsed
 manifests until the registry changes.
 
+The channels of the event log are filled by a session of the `EventLog` service. It exists only if a
+publisher with an enabled channel is installed, and asks publishers only for the events of these channels (a
+private filter in `wine/etw.h`). The records keep the documented form of the old event log; what it has no
+room for follows behind the data (`wine/evtrecord.h`), and `wevtapi` makes the XML from it.
+
 ### HTTP servers (`http.sys`)
 
 `httpapi.dll` passes everything on to the driver `http.sys`, which has one
