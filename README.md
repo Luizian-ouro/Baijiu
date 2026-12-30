@@ -101,8 +101,6 @@ commands. Once it is installed in the prefix, `powershell` runs it, also for the
 lsw msiexec /i PowerShell-7.4.6-win-x64.msi /qn      # from https://github.com/PowerShell/PowerShell/releases
 ```
 
-Some programs need libraries that Windows has always had ...") and its example:
-
 Some programs need libraries that Windows has always had but that only Microsoft may give away: the runtime of Visual
 Basic 6 (`msvbvm60.dll`) and the first MFC (`mfc42.dll`), or the fonts of Windows. If you have an installation medium of
 Windows 7 or later, or an installed Windows, LSW can take them from there:
