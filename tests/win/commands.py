@@ -1657,8 +1657,8 @@ def test_wmic(d):
     wmic(rx(r'^Caption +Version +\n\S.* +10\.0\.\d+ +\n\n$'), 'wmic os get version, caption')
     wmic(rx(r'^\n\nCaption=\S.*\nVersion=10\.0\.\d+\n\n\n\n$'), 'wmic os get version,caption /value')
     wmic(rx(r'^\n\nCaption=\S.*\n\n\n\n$'), 'wmic os get caption /format:list')
-    wmic(rx(r'^\nNode,Caption\n\w+,\S.*\n$'), 'wmic os get caption /format:csv')
-    wmic(rx(r'^\nNode,Caption\n\w+,\S.*\n$'), 'wmic os get caption /format:"%SystemRoot%\\System32\\wbem\\en-US\\csv"')
+    wmic(rx(r'^\nNode,Caption\n[\w-]+,\S.*\n$'), 'wmic os get caption /format:csv')
+    wmic(rx(r'^\nNode,Caption\n[\w-]+,\S.*\n$'), 'wmic os get caption /format:"%SystemRoot%\\System32\\wbem\\en-US\\csv"')
     wmic(rx(r'^\n\nPrimary=TRUE\n'), 'wmic path Win32_OperatingSystem get Primary /value')
     result, out = run('wmic', 'os', 'get', 'caption')
     check(out.endswith('  \r\n\r\n'), 'line ends: %r' % out)
@@ -1679,7 +1679,7 @@ def test_wmic(d):
     write(d + '/dir/some file.txt', b'x' * 1234)
     path = windows(d + '/dir/some file.txt').replace('\\', '\\\\')
     wmic('FileSize  \n1234      \n\n', 'wmic datafile where name="%s" get FileSize' % path)
-    wmic(rx(r'Deleting instance \\\\\w+\\ROOT\\CIMV2:CIM_DataFile\.Name="Z:\\\\.*some file\.txt"\nInstance deletion successful\.\n'),
+    wmic(rx(r'Deleting instance \\\\[\w-]+\\ROOT\\CIMV2:CIM_DataFile\.Name="Z:\\\\.*some file\.txt"\nInstance deletion successful\.\n'),
          'wmic datafile where name="%s" delete' % path)
     check(not os.path.exists(d + '/dir/some file.txt'), 'the file is still there')
 
@@ -1689,7 +1689,7 @@ def test_wmic(d):
     pid = re.search(r'ProcessId = (\d+)', out)
     pid = pid.group(1) if pid else '0'
     wmic('\n\nCommandLine=cmd /c ping -n 60 127.0.0.1 >nul\n\n\n\n', 'wmic process %s get CommandLine /value' % pid)
-    wmic(rx(r'^Executing \(\\\\\w+\\ROOT\\CIMV2:Win32_Process\.Handle="%s"\)->setpriority\(\)\n(.*\n)*\tReturnValue = 0;\n' % pid),
+    wmic(rx(r'^Executing \(\\\\[\w-]+\\ROOT\\CIMV2:Win32_Process\.Handle="%s"\)->setpriority\(\)\n(.*\n)*\tReturnValue = 0;\n' % pid),
          'wmic process where processid=%s call setpriority "below normal"' % pid)
     wmic('Priority  \n6         \n\n', 'wmic process where ProcessId="%s" get Priority' % pid)
     wmic(rx(r'^Executing .*->terminate\(\)\n(.*\n)*\tReturnValue = 0;\n'), 'wmic process where "ProcessId=%s" call terminate' % pid)
