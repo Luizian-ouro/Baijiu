@@ -92,7 +92,7 @@ for command in frames capture divert; do
 	check_status "$command is refused with 0" 13 env LSW_NET_ALLOW_L2=0 "$net" "$command"
 	check "and says why" sh -c '
 		LSW_NET_ALLOW_L2=0 "$1" "$2" 2>&1 |
-			grep -qx "lsw-net: layer 2 is disabled for this prefix"' sh "$net" "$command"
+			grep -qx "bju-net: layer 2 is disabled for this prefix"' sh "$net" "$command"
 done
 for command in frames capture divert; do
 	check "$command without the variable is not refused" sh -c '

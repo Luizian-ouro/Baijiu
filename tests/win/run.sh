@@ -10,6 +10,8 @@
 top=$(cd "$(dirname "$0")/../.." && pwd)
 bin=$top/build/win
 export HOME=${HOME:-/root}
+# the build tree's launcher does not know where this machine installed Wine
+export LSW_ROOT=${LSW_ROOT:-/opt/lsw/current}
 [ "$STOCK" ] && export LSW_DISABLE=1
 status=0
 . "$top/tests/desktop.sh"
