@@ -16,7 +16,9 @@ ACCEPT, DROP, HOLD = range(3)
 HEADER = struct.Struct("=6I")
 libc = ctypes.CDLL(None, use_errno=True)
 PAIRS = [("10.213.0.1", "10.213.0.2")]
-NEAR = "lsw1"  # what a driver sees: an interface of ours, which is the only kind it may inject into
+NEAR = "lswnear"  # what a driver sees: an interface of ours, which is the only kind it may inject into
+# not lsw1: nsiproxy.sys takes lsw plus a digit for an adapter of a driver, and hides it until the driver
+# has named it, so Windows would have no interface, no address and no route to it.
 if os.path.exists("/proc/sys/net/ipv6"):
     PAIRS.append(("fd00:213::1", "fd00:213::2"))
 failures = checks = 0
