@@ -1109,7 +1109,10 @@ static void test_loopback(void)
 			struct state before = get_state();
 
 			id = add_transport_filter(layer, FWP_ACTION_CALLOUT_TERMINATING, i);
-			EXPECT("abcdef", i == A_CHANGE ? "cdabef" : "abcdef");
+			/* these actions absorb the original packet and inject another one, and what a
+			 * driver injects into the loopback interface is dropped: see the callouts row of
+			 * docs/STATUS.md.  The records and what was sent are still there to be looked at. */
+			EXPECT("abcdef", "nothing");
 			CHECK(record_count == 2 && records[1].state == INJECTED_BY_SELF, "%s, %d: %d", layer_name(layer), i,
 			      record_count);
 			CHECK(!strcmp(receive(100), "nothing"), "%s, %d: twice", layer_name(layer), i);

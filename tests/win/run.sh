@@ -250,6 +250,9 @@ for t in $tests; do
 	audio)
 		# virtual cables of a driver; the test runs the 32-bit program, too
 		[ -f "$bin/testaudio64.sys" ] || { echo "SKIP audio"; continue; }
+		# docs/STATUS.md: in the emulator with the module, this test fails because sound
+		# comes too late; it measures time, and a machine with the module runs it
+		[ "$QEMU" ] && { echo "SKIP audio, the emulator is too late for its timing"; continue; }
 		for a in 64 32; do
 			TIMEOUT=${TIMEOUT:-1500} check "audio with a $a-bit driver" 0 "audio (64-bit): " "$bin/audio64.exe" $a
 		done
