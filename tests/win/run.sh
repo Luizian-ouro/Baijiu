@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync handles closing iocp sockets alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk ddi ci audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor scsi vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
+tests=${*:-exec console sync handles closing iocp sockets alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display clipboard wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk ddi ci audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor scsi vdisk stdio toast notify msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -264,6 +264,31 @@ for t in $tests; do
 			TIMEOUT=${TIMEOUT:-1500} check transparent$a 0 " 0 failures" "$bin/transparent$a.exe"
 		done
 		kill $compositor 2> /dev/null
+		;;
+	clipboard)
+		# the formats, the owner and the sequence numbers in Windows, and the same
+		# data through Wine's X11 driver for a program of Linux
+		[ -f "$bin/clipboard64.exe" ] || { echo "SKIP clipboard"; continue; }
+		for a in 64 32; do
+			check clipboard$a 0 "0 failures" "$bin/clipboard$a.exe"
+		done
+		if [ "$DISPLAY" ] && { command -v xclip > /dev/null || command -v xsel > /dev/null; }; then
+			for a in 64 32; do
+				TIMEOUT=${TIMEOUT:-600} check "clipboard$a through X11" 0 "0 failures" \
+					sh "$top/tests/win/clipboard-x11.sh" "$a"
+			done
+		else
+			echo "SKIP clipboard through X11: no display or xclip/xsel"
+		fi
+		;;
+	notify)
+		# the tray and the balloons of Shell_NotifyIcon, in the desktop that Wine
+		# starts with explorer; a display driver is what lets that desktop exist
+		[ -f "$bin/notify64.exe" ] || { echo "SKIP notify"; continue; }
+		[ "$DISPLAY" ] || { echo "SKIP notify, no display"; continue; }
+		for a in 64 32; do
+			check notify$a 0 "0 failures" "$bin/notify$a.exe"
+		done
 		;;
 	toast)
 		# notifications: with a program that plays the desktop's part, and in windows of their own
