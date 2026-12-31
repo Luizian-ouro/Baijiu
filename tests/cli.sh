@@ -221,6 +221,22 @@ check_status "disable" 0 "$lsw" session disable
 check "systemctl was asked" grep -q "systemctl --user enable lsw-session@work" "$LSW_TEST_LOG"
 rm -rf "$XDG_RUNTIME_DIR/systemd"
 
+# ---- the services ---------------------------------------------------
+
+check_status "list asks sc for all services" 0 "$lsw" service list
+check "the arguments of list" grep -q "^wine sc query type= service state= all$" "$LSW_TEST_LOG"
+check_status "start" 0 "$lsw" service start Spooler
+check "it runs sc start" grep -q "^wine sc start Spooler$" "$LSW_TEST_LOG"
+check_status "stop" 0 "$lsw" service stop Spooler
+check "it runs sc stop" grep -q "^wine sc stop Spooler$" "$LSW_TEST_LOG"
+check_status "query" 0 "$lsw" service query Spooler
+check "it runs sc query" grep -q "^wine sc query Spooler$" "$LSW_TEST_LOG"
+check_status "config keeps its arguments" 0 "$lsw" service config Spooler start= demand
+check "it runs sc config" grep -q "^wine sc config Spooler start= demand$" "$LSW_TEST_LOG"
+check_status "no subcommand" 1 "$lsw" service
+check_status "an unknown one" 1 "$lsw" service nope
+check_status "start without a name" 1 "$lsw" service start
+
 # ---- export and import ----------------------------------------------
 
 check_status "export" 0 "$lsw" export work "$tmp/work.tar.zst"

@@ -124,6 +124,8 @@ Run programs directly, or with `lsw`:
 lsw program.exe arguments     the same as ./program.exe arguments
 lsw cmd                       a program that comes with Windows
 lsw wine winecfg              Wine's own tools: winecfg, regedit, msiexec, wineboot ...
+lsw service list              the services of the prefix, and their state
+lsw service start Spooler     also stop NAME, query NAME, config NAME ...
 lsw status                    what is installed, and whether it is in use
 lsw kill                      end all Windows programs in the prefix
 ```

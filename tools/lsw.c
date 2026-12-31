@@ -2743,6 +2743,8 @@ static void usage(FILE *out)
 		"       lsw library.dll entry-point [arguments]\n"
 		"       lsw status              what is installed and in use\n"
 		"       lsw wine arguments...   run Wine tools in the prefix, e.g. lsw wine winecfg\n"
+		"       lsw service list|start NAME|stop NAME|query NAME\n"
+		"                               the services of the prefix, through sc\n"
 		"       lsw kill                end everything running in the prefix\n"
 		"       lsw steam install       let Steam run games with LSW\n"
 		"       lsw windows-setup medium.iso\n"
@@ -2791,6 +2793,31 @@ static int is_package(const char *name)
 		if (!strcasecmp(extension, extensions[i]))
 			return 1;
 	return 0;
+}
+
+/* The services of the prefix, through Wine's sc; their state is Windows' own. */
+static int service_command(int argc, char **argv)
+{
+	char **args;
+	int i;
+
+	if (argc >= 1 && !strcmp(argv[0], "list")) {
+		char *list[] = { "sc", "query", "type=", "service", "state=", "all", NULL };
+
+		exec_wine(list);
+	}
+	if (argc < 2 || (strcmp(argv[0], "start") && strcmp(argv[0], "stop") &&
+			 strcmp(argv[0], "query") && strcmp(argv[0], "config"))) {
+		fprintf(stderr, "lsw: usage: lsw service list|start NAME|stop NAME|query NAME|config NAME ...\n");
+		return USAGE_ERROR;
+	}
+	args = calloc(argc + 2, sizeof(*args));
+	if (!args)
+		die("out of memory");
+	args[0] = "sc";
+	for (i = 0; i < argc; i++)
+		args[i + 1] = argv[i];
+	exec_wine(args);
 }
 
 int main(int argc, char **argv)
@@ -2929,6 +2956,8 @@ int main(int argc, char **argv)
 			return USAGE_ERROR;
 		return doctor_command(0);
 	}
+	if (!strcmp(cmd, "service"))
+		return service_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "wine")) {
 		if (argc < 3)
 			die("what should wine run?");
