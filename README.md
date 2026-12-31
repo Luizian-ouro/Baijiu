@@ -199,6 +199,10 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 
+`LSW_DEVICE` moves the device node that `lsw status`, `lsw version` and `lsw doctor` open; it is
+`/dev/lsw` unless set. The test suites point it at a node that is not there, so their result does
+not depend on whether the module is loaded on the machine.
+
 ### Parts of Windows that are not included
 
 Windows PowerShell has no free implementation. On its own, `powershell` runs only simple scripts, like those of setup
