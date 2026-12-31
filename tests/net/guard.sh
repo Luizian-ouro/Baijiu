@@ -149,7 +149,7 @@ check "no other route" sh -c '"$1" net status | grep -q "dev wlan0" && exit 1
 check "the name server" sh -c '"$1" net status | grep -q "192.168.1.1"' sh "$lsw"
 check "the resolver" sh -c '"$1" net status | grep -q "^  resolver: systemd-resolved"' sh "$lsw"
 check "the helper" sh -c '"$1" net status | grep -q "lsw-net helpers"' sh "$lsw"
-check "the usage of something else" sh -c '"$1" net nonsense; test $? = 1' sh "$lsw"
+check "net stop is Windows' own" sh -c '"$1" net stop BITS; test $? = 0' sh "$lsw"
 
 # ---- with Wine -------------------------------------------------------
 

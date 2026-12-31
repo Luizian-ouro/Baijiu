@@ -3365,7 +3365,8 @@ int main(int argc, char **argv)
 			return USAGE_ERROR;
 		return update_command(0, NULL);
 	}
-	if (!strcmp(cmd, "net"))
+	/* only "net status" is ours; net.exe and its stop/start are Windows' */
+	if (!strcmp(cmd, "net") && argc > 2 && !strcmp(argv[2], "status"))
 		return net_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "usb"))
 		return usb_command(argc - 2, argv + 2);
