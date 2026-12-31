@@ -74,7 +74,7 @@ def pattern(size, tag):
 def handle(run, there, line):
     command, *args = line.split()
     if command == "addresses":
-        return "%s %s" % (hardware_address("near").hex(), run(lambda: hardware_address("far")).hex())
+        return "%s %s" % (hardware_address(capture.NEAR).hex(), run(lambda: hardware_address("far")).hex())
     if command == "send":
         kind, to, size, tag = int(args[0], 16), bytes.fromhex(args[1]), int(args[2]), int(args[3])
         header = to + FAR_SOCKET.getsockname()[4]
