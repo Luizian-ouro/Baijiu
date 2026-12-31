@@ -299,6 +299,51 @@ static int wait_for(pid_t pid, int timeout_ms, const char *what)
 	}
 }
 
+/* like spawn, with the standard files on /dev/null */
+static pid_t spawn_quiet(char *const argv[])
+{
+	pid_t pid = fork();
+
+	if (pid < 0)
+		return -1;
+	if (!pid) {
+		int null = open("/dev/null", O_RDWR);
+
+		if (null >= 0) {
+			dup2(null, 0);
+			dup2(null, 1);
+			dup2(null, 2);
+			if (null > 2)
+				close(null);
+		}
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	return pid;
+}
+
+/* like wait_for, but 1 if it ended well and 0 if not, without failing us */
+static int wait_quiet(pid_t pid, int timeout_ms)
+{
+	uint64_t end = now_ms() + timeout_ms;
+	int status = 0;
+
+	for (;;) {
+		pid_t ret = waitpid(pid, &status, WNOHANG);
+
+		if (ret == pid)
+			return WIFEXITED(status) && !WEXITSTATUS(status);
+		if (ret < 0 && errno != EINTR)
+			return 0;
+		if (now_ms() >= end) {
+			kill(pid, SIGKILL);
+			waitpid(pid, &status, 0);
+			return 0;
+		}
+		usleep(10 * 1000);
+	}
+}
+
 /* A program that comes with the prefix, such as wineboot; 3 if it fails. */
 static void run(int timeout_ms, const char *what, char *const argv[])
 {
@@ -331,25 +376,196 @@ static void prepare_prefix(void)
 		fail(3, "wineboot -u did not create %s", drive_c);
 }
 
+/* A file of /proc, which says that its size is zero: read up to a limit. */
+static char *read_proc_file(pid_t pid, const char *name, size_t *size)
+{
+	char *path = aprintf("/proc/%u/%s", (unsigned)pid, name), *buf;
+	ssize_t got;
+	int fd;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	free(path);
+	if (fd < 0)
+		return NULL;
+	buf = malloc(256 * 1024);
+	if (!buf) {
+		close(fd);
+		return NULL;
+	}
+	got = read(fd, buf, 256 * 1024 - 1);
+	close(fd);
+	if (got < 0) {
+		free(buf);
+		return NULL;
+	}
+	buf[got] = 0;
+	if (size)
+		*size = got;
+	return buf;
+}
+
+/* whether the arguments of a process (NUL separated) contain one */
+static int argv_has(const char *args, size_t size, const char *wanted)
+{
+	size_t i = 0;
+
+	while (i < size) {
+		size_t len = strlen(args + i);
+
+		if (!strcmp(args + i, wanted))
+			return 1;
+		i += len + 1;
+	}
+	return 0;
+}
+
+/* whether the prefix has a wineserver that stays, made with -p */
+static int server_is_persistent(void)
+{
+	DIR *dir = opendir("/proc");
+	struct dirent *entry;
+	int found = 0;
+
+	if (!dir)
+		return 0;
+	while (!found && (entry = readdir(dir))) {
+		char *args, *env;
+		size_t args_size, env_size;
+		pid_t pid;
+
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			continue;
+		pid = atoi(entry->d_name);
+		if (pid == getpid())
+			continue;
+		args = read_proc_file(pid, "cmdline", &args_size);
+		if (!args)
+			continue;
+		env = read_proc_file(pid, "environ", &env_size);
+		if (env && env_size &&
+		    memmem(env, env_size, env_prefix, strlen(env_prefix) + 1) &&
+		    strstr(args, "wineserver") && argv_has(args, args_size, "-p"))
+			found = 1;
+		free(env);
+		free(args);
+	}
+	closedir(dir);
+	return found;
+}
+
 static void start_wineserver(void)
 {
-	char *argv[] = { aprintf("%s/bin/wineserver", root), "-p", NULL };
-	pid_t pid = spawn(argv);
-	int status;
+	int attempt;
 
-	if (pid < 0)
-		fail(3, "cannot run wineserver: %s", strerror(errno));
-	/* it goes into the background itself when it has made its socket */
-	status = wait_for(pid, 60 * 1000, "wineserver -p");
-	if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status))
-		note("wineserver -p exited with %d; is there a server already?", WEXITSTATUS(status));
+	for (attempt = 0; attempt < 100; attempt++) {
+		char *argv[3] = { aprintf("%s/bin/wineserver", root), "-p", NULL };
+		pid_t pid;
+		int status;
+
+		/* one of ours already, or one of an earlier session that stays */
+		if (server_is_persistent())
+			break;
+		pid = spawn(argv);
+		free(argv[0]);
+		if (pid < 0)
+			fail(3, "cannot run wineserver: %s", strerror(errno));
+		/* it goes into the background itself when it has made its socket */
+		status = wait_for(pid, 60 * 1000, "wineserver -p");
+		if (status != -1 && WIFEXITED(status) && !WEXITSTATUS(status))
+			break;	/* a server that stays, without a client */
+		/* another one is there.  The one that wineboot leaves goes away with
+		 * it, within a few seconds; a persistent one is caught above. */
+		usleep(100 * 1000);
+	}
+	if (attempt == 100)
+		note("wineserver -p did not stay; services.exe may not survive");
+}
+
+/* whether argv[0] of a process (NUL separated) is @name */
+static int argv0_is(const char *args, size_t size, const char *name)
+{
+	size_t len = 0, n = strlen(name);
+
+	while (len < size && args[len])
+		len++;
+	return len >= n && !strcasecmp(args + len - n, name);
+}
+
+/* the pid of a services.exe of this prefix, or 0; wineboot starts it detached */
+static pid_t find_services(void)
+{
+	DIR *dir = opendir("/proc");
+	struct dirent *entry;
+	pid_t found = 0;
+
+	if (!dir)
+		return 0;
+	while (!found && (entry = readdir(dir))) {
+		char *args, *env;
+		size_t args_size, env_size;
+		pid_t pid;
+
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			continue;
+		pid = atoi(entry->d_name);
+		if (pid == getpid())
+			continue;
+		args = read_proc_file(pid, "cmdline", &args_size);
+		if (!args)
+			continue;
+		env = read_proc_file(pid, "environ", &env_size);
+		if (argv0_is(args, args_size, "services.exe") && env && env_size &&
+		    memmem(env, env_size, env_prefix, strlen(env_prefix) + 1))
+			found = pid;
+		free(env);
+		free(args);
+	}
+	closedir(dir);
+	return found;
+}
+
+/* A client that asks for the Task Scheduler before the service manager serves
+ * gets SCHED_E_SERVICE_NOT_RUNNING, as a launcher did.  Wait until a client can
+ * ask, which also starts the scheduler; clients of the socket wait meanwhile. */
+static void wait_for_scheduler(void)
+{
+	int attempt;
+
+	for (attempt = 0; attempt < 60; attempt++) {
+		char *argv[] = { aprintf("%s/bin/wine", root), "schtasks", "/query", NULL };
+		pid_t pid = spawn_quiet(argv);
+
+		free(argv[0]);
+		if (pid < 0)
+			break;
+		if (wait_quiet(pid, 30 * 1000))
+			return;
+		usleep(500 * 1000);
+	}
+	note("the Task Scheduler did not answer; scheduled tasks wait for a program");
 }
 
 static pid_t start_services(void)
 {
-	char *argv[] = { aprintf("%s/bin/wine", root), "C:\\windows\\system32\\services.exe", NULL };
-	pid_t pid = spawn(argv);
+	char *argv[] = { aprintf("%s/bin/wine", root), "cmd", "/c", "exit", NULL };
+	pid_t pid, found;
 
+	/* On a server that has not run wineboot, this first client starts it, and
+	 * wineboot starts services.exe and waits until they are ready.  Where that
+	 * has happened already, this does nothing and services starts directly. */
+	pid = spawn_quiet(argv);
+	free(argv[0]);
+	if (pid > 0)
+		wait_quiet(pid, 120 * 1000);
+
+	if ((found = find_services()))
+		return found;
+
+	argv[0] = aprintf("%s/bin/wine", root);
+	argv[1] = "C:\\windows\\system32\\services.exe";
+	argv[2] = NULL;
+	pid = spawn(argv);
+	free(argv[0]);
 	if (pid < 0)
 		note("cannot run services.exe: %s", strerror(errno));
 	return pid;
@@ -363,14 +579,15 @@ static void stop_services(void)
 		return;
 	kill(services_pid, SIGTERM);
 	for (end = now_ms() + KILL_MS; now_ms() < end; ) {
-		if (waitpid(services_pid, NULL, WNOHANG) == services_pid) {
+		waitpid(services_pid, NULL, WNOHANG);
+		if (kill(services_pid, 0) < 0 && errno == ESRCH) {
 			services_pid = 0;
 			return;
 		}
 		usleep(10 * 1000);
 	}
 	kill(services_pid, SIGKILL);
-	waitpid(services_pid, NULL, 0);
+	waitpid(services_pid, NULL, WNOHANG);
 	services_pid = 0;
 }
 
@@ -384,6 +601,19 @@ static void stop_wineserver(void)
 	wait_for(pid, KILL_MS, "wineserver -k");
 }
 
+static void services_gone(void)
+{
+	services_pid = 0;
+	if (services_restarts >= RESTART_MAX) {
+		note("services.exe has stopped %d times, not starting it again",
+		     services_restarts);
+		return;
+	}
+	services_restarts++;
+	restart_at = now_ms() + RESTART_MS;
+	note("services.exe stopped, starting it again in %d ms", RESTART_MS);
+}
+
 static void reap(void)
 {
 	int status;
@@ -392,16 +622,11 @@ static void reap(void)
 	while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
 		if (pid != services_pid)
 			continue;
-		services_pid = 0;
-		if (services_restarts >= RESTART_MAX) {
-			note("services.exe has stopped %d times, not starting it again",
-			     services_restarts);
-			continue;
-		}
-		services_restarts++;
-		restart_at = now_ms() + RESTART_MS;
-		note("services.exe stopped, starting it again in %d ms", RESTART_MS);
+		services_gone();
 	}
+	/* the one that wineboot started is not our child, so waitpid cannot see it */
+	if (services_pid && kill(services_pid, 0) < 0 && errno == ESRCH)
+		services_gone();
 }
 
 /* ---- clients ------------------------------------------------------- */
@@ -571,35 +796,19 @@ static int prefix_in_use(void)
 	if (!dir)
 		return 0;
 	while (!busy && (entry = readdir(dir))) {
+		char *buf;
+		size_t size;
 		pid_t pid;
-		char *path, *buf;
-		struct stat st;
-		int fd;
 
 		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
 			continue;
 		pid = atoi(entry->d_name);
-		if (pid == getpid())
+		if (pid == getpid() || is_ours(pid))
 			continue;
-		path = aprintf("/proc/%u/environ", pid);
-		fd = open(path, O_RDONLY | O_CLOEXEC);
-		free(path);
-		if (fd < 0)
-			continue;
-		if (fstat(fd, &st) || (size_t)st.st_size > 1 << 20) {
-			close(fd);
-			continue;
-		}
-		buf = malloc(st.st_size + 1);
-		if (buf) {
-			ssize_t size = read(fd, buf, st.st_size);
-
-			if (size > 0 &&
-			    memmem(buf, size, env_prefix, strlen(env_prefix) + 1) && !is_ours(pid))
-				busy = 1;
-		}
+		buf = read_proc_file(pid, "environ", &size);
+		if (buf && size && memmem(buf, size, env_prefix, strlen(env_prefix) + 1))
+			busy = 1;
 		free(buf);
-		close(fd);
 	}
 	closedir(dir);
 	return busy;
@@ -887,6 +1096,8 @@ int main(int argc, char **argv)
 	note("keeping %s up; socket %s", prefix, socket_path);
 	start_wineserver();
 	services_pid = start_services();
+	if (services_pid > 0)
+		wait_for_scheduler();
 	last_add = now_ms();
 
 	for (;;) {
