@@ -73,7 +73,7 @@ if PATH="$t/fakebin:$PATH" env -u XDG_DATA_HOME -u XDG_CONFIG_HOME "$out/baijiu-
 	--prefix "$t/data2/baijiu" --bin "$t/bin2" >"$t/install2.log" 2>&1; then
 	check "the session unit is named for lsw" test -f "$HOME/.config/systemd/user/lsw-session@.service"
 	check "and starts the installed session" grep -q \
-		"ExecStart=$t/data2/baijiu/current/bin/lsw-session --prefix $HOME/.local/share/lsw/prefixes/%i" \
+		"ExecStart=$t/data2/baijiu/current/bin/bju-session --prefix $HOME/.local/share/lsw/prefixes/%i" \
 		"$HOME/.config/systemd/user/lsw-session@.service"
 else
 	echo "FAIL install with the session"

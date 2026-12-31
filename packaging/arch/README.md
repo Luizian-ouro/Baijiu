@@ -6,8 +6,9 @@ Two packages from one build:
 makepkg -si
 ```
 
-`baijiu` installs `/opt/lsw/<version>` and `current`, `/usr/bin/lsw` and
-`lsw-session`, the desktop file and the Steam compatibility tool, with Wine,
+`baijiu` installs `/opt/lsw/<version>` and `current`, `/usr/bin/bju` and
+`bju-session` (with `lsw` and `lsw-session` as links to them), the desktop file
+and the Steam compatibility tool, with Wine,
 DXVK/vkd3d-proton/dxvk-nvapi, KMDF, mono/gecko and the fonts.  It runs
 programs without the module, through ntsync or wineserver.
 
@@ -33,7 +34,7 @@ executable as files and the kernel paths are used.
 
 ## Notes
 
-- `lsw update` and `scripts/uninstall.sh` are for source installations; with
+- `bju update` and `scripts/uninstall.sh` are for source installations; with
   these packages, use `pacman`.
 - `lsw-net` gets no capabilities from the package.  The administrator can add
   them (`cap_net_admin,cap_net_raw,cap_bpf`) for a group, as the README says.

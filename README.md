@@ -30,7 +30,9 @@ in QEMU, `make install`, and the portable bundle. [Start it by hand](https://git
 when a change needs the emulator before the next night.*
 
 Baijiu began as a fork of [LSW](https://github.com/simonsickle/LSW), and the engine is LSW's, with its
-names: the module is `lsw.ko`, the command is `lsw`, the Wine patches are the same series. It goes its
+names: the module is `lsw.ko`, the `/dev/lsw` device and `LSW_*` variables are the same, and the Wine
+patches are the same series. The command is `bju`; `lsw` stays as a link to it, so older scripts and
+the module's loader keep working. It goes its
 own way from there — it does not follow upstream and nothing here is sent back — and what it adds is the
 other half of what WSL is, the part that manages a distribution rather than runs one program: a prefix
 that stays up and is looked after, a command line for it, the two directions of interop, and a way to
@@ -63,18 +65,18 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
 * **a session per prefix**, `lsw-session`: `wineserver` and `services.exe` stay up without a program,
   and the Task Scheduler is started with them, so services, tray icons, COM servers and scheduled
   tasks outlive the program that started them
-* **prefixes like distributions**: `lsw list`, `lsw create`, `lsw default`, `lsw export`,
-  `lsw import`, `lsw remove`, and a configuration in INI files, read as CLI > environment >
+* **prefixes like distributions**: `bju list`, `bju create`, `bju default`, `bju export`,
+  `bju import`, `bju remove`, and a configuration in INI files, read as CLI > environment >
   the prefix's file > the user's file
 * **interop both ways**: `unix.exe` in the prefix runs Linux programs from a Windows command prompt,
   and Windows programs find the directories of Linux on their `PATH` as `Z:`, start in the directory
   of the shell, and see the variables that `LSWENV` names
-* **the drives, named from both sides**: `lsw mounts` and `lsw path --windows|--linux`
+* **the drives, named from both sides**: `bju mounts` and `bju path --windows|--linux`
 * **network guardrails**: `net.allow_l2 = false` keeps a prefix's drivers from the frames of the
-  adapters, and `lsw net status` says what is there
-* **a lifecycle**: `/opt/lsw/<version>` with `current` as a link, `lsw update [--check|--version]`,
+  adapters, and `bju net status` says what is there
+* **a lifecycle**: `/opt/lsw/<version>` with `current` as a link, `bju update [--check|--version]`,
   tarballs whose SHA-256 is checked before they are unpacked, and `uninstall.sh --force`
-* **diagnosis**: `lsw doctor`, twelve checks with `--json`, `lsw version` with the pins, and `lsw trace` for the prefix's processes, driver hosts and kernel messages
+* **diagnosis**: `bju doctor`, twelve checks with `--json`, `bju version` with the pins, and `bju trace` for the prefix's processes, driver hosts and kernel messages
 * **two things the engine had only on paper**: `max_user_mb` covers reply buffers now and is exact,
   and `lsw-net` refuses to put a packet on an interface that LSW did not make
 * **CI**, and [docs/PARITY.md](docs/PARITY.md): every capability of WSL next to what this fork does,
@@ -122,14 +124,14 @@ make fetch           # Wine, DXVK, vkd3d-proton, dxvk-nvapi and Microsoft's driv
                      # submodules
 make                 # takes about an hour
 sudo make install    # to /opt/lsw/<version>, /usr/bin/lsw and DKMS
-lsw status
+bju status
 ```
 
 Each version has a directory of its own, `/opt/lsw/<version>`, and `/opt/lsw/current` is a link to the
 one in use; `/usr/bin/lsw` follows that link. An install that fails leaves the previous version live.
-`lsw update` builds the pinned version into a staging directory, moves it into place, runs `wineboot -u`
+`bju update` builds the pinned version into a staging directory, moves it into place, runs `wineboot -u`
 in the prefixes that no session is using, and removes the version that nothing uses any more;
-`lsw update --check` says whether what is installed is what the sources pin, `lsw update --version <v>`
+`bju update --check` says whether what is installed is what the sources pin, `bju update --version <v>`
 switches to another version that is installed. `sudo make uninstall` removes all of them.
 
 To install without root, for one user, build the tree and run `scripts/package-portable.sh`: it
@@ -139,16 +141,16 @@ module.
 
 ## Using it
 
-Run programs directly, or with `lsw`:
+Run programs directly, or with `bju` (`lsw` is a link to it, and works the same):
 
 ```
-lsw program.exe arguments     the same as ./program.exe arguments
-lsw cmd                       a program that comes with Windows
-lsw wine winecfg              Wine's own tools: winecfg, regedit, msiexec, wineboot ...
-lsw service list              the services of the prefix, and their state
-lsw service start Spooler     also stop NAME, query NAME, config NAME ...
-lsw status                    what is installed, and whether it is in use
-lsw kill                      end all Windows programs in the prefix
+bju program.exe arguments     the same as ./program.exe arguments
+bju cmd                       a program that comes with Windows
+bju wine winecfg              Wine's own tools: winecfg, regedit, msiexec, wineboot ...
+bju service list              the services of the prefix, and their state
+bju service start Spooler     also stop NAME, query NAME, config NAME ...
+bju status                    what is installed, and whether it is in use
+bju kill                      end all Windows programs in the prefix
 ```
 
 Programs find their `C:` drive in a prefix: `~/.local/share/lsw/prefixes/default` at first, or
@@ -156,24 +158,24 @@ Programs find their `C:` drive in a prefix: `~/.local/share/lsw/prefixes/default
 as there can be more than one distribution in WSL:
 
 ```
-lsw list                                the prefixes, and whether their session runs
-lsw create work --winver 10             a new one, with Windows 10 in it
-lsw default work                        the one that "lsw program.exe" uses
-lsw export work work.tar.zst            a copy to another machine
-lsw import work.tar.zst here            and back again
-lsw export work - | lsw import - here   the same through a pipe, e.g. over ssh
-lsw remove work                         when it is not needed any more
-lsw session start                       services and scheduled tasks stay up
-lsw config list                         get and set: lsw config set net.allow_l2 false
+bju list                                the prefixes, and whether their session runs
+bju create work --winver 10             a new one, with Windows 10 in it
+bju default work                        the one that "bju program.exe" uses
+bju export work work.tar.zst            a copy to another machine
+bju import work.tar.zst here            and back again
+bju export work - | bju import - here   the same through a pipe, e.g. over ssh
+bju remove work                         when it is not needed any more
+bju session start                       services and scheduled tasks stay up
+bju config list                         get and set: bju config set net.allow_l2 false
                                         session.boot_command runs at session start
-lsw net status                          interfaces, routes, name servers, helpers
-lsw mounts                              the drives, from both sides
-lsw path --linux 'C:\windows'           the same file, named for the other side
-lsw doctor                              what works and what does not
-lsw trace                               the processes, driver hosts and kernel messages
-lsw trace --channels +relay -- app.exe  run a program with those WINEDEBUG channels
-lsw usb list [HOST]                     devices attached here, or those that HOST exports
-lsw usb attach HOST BUSID               bring in a device that usbipd exports there
+bju net status                          interfaces, routes, name servers, helpers
+bju mounts                              the drives, from both sides
+bju path --linux 'C:\windows'           the same file, named for the other side
+bju doctor                              what works and what does not
+bju trace                               the processes, driver hosts and kernel messages
+bju trace --channels +relay -- app.exe  run a program with those WINEDEBUG channels
+bju usb list [HOST]                     devices attached here, or those that HOST exports
+bju usb attach HOST BUSID               bring in a device that usbipd exports there
 ```
 
 `LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
@@ -181,10 +183,10 @@ lsw usb attach HOST BUSID               bring in a device that usbipd exports th
 The two sides see each other's programs: a Windows command prompt has `unix`, which runs a Linux
 program and gives back its exit status (`unix -p` turns `Z:\path` into `/path`), and Windows
 programs find the directories of Linux at the end of their `PATH`, as the `Z:` drive, unless
-`lsw config set interop.append_linux_path false` says otherwise. `LSWENV=name,other/p` passes
+`bju config set interop.append_linux_path false` says otherwise. `LSWENV=name,other/p` passes
 variables of Linux on to Windows programs; with `/p` the value becomes a `Z:` path.
 
-The network can be narrowed down: `lsw config set net.allow_l2 false` keeps the drivers of the
+The network can be narrowed down: `bju config set net.allow_l2 false` keeps the drivers of the
 prefix from seeing the frames of the adapters, which are what protocol drivers, filters and
 packet filters work on. Registering one fails with "access denied", and `lsw-net` refuses to make
 or watch such an interface. Programs of the prefix keep their sockets, which is what Wine uses for
@@ -201,7 +203,7 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 
-`LSW_DEVICE` moves the device node that `lsw status`, `lsw version` and `lsw doctor` open; it is
+`LSW_DEVICE` moves the device node that `bju status`, `bju version` and `bju doctor` open; it is
 `/dev/lsw` unless set. The test suites point it at a node that is not there, so their result does
 not depend on whether the module is loaded on the machine.
 
@@ -213,7 +215,7 @@ ignored as a whole; `WINEDEBUG=fixme+powershell` shows what it needs. PowerShell
 commands. Once it is installed in the prefix, `powershell` runs it, also for the scripts and setup programs that call it:
 
 ```
-lsw msiexec /i PowerShell-7.4.6-win-x64.msi /qn      # from https://github.com/PowerShell/PowerShell/releases
+bju msiexec /i PowerShell-7.4.6-win-x64.msi /qn      # from https://github.com/PowerShell/PowerShell/releases
 ```
 
 Some programs need libraries that Windows has always had but that only Microsoft may give away: the runtime of Visual
@@ -221,9 +223,9 @@ Basic 6 (`msvbvm60.dll`) and the first MFC (`mfc42.dll`), or the fonts of Window
 Windows 7 or later, or an installed Windows, LSW can take them from there:
 
 ```sh
-lsw windows-setup --dry-run Win10_22H2_x64.iso       # only shows what it would do
-lsw windows-setup Win10_22H2_x64.iso
-lsw windows-setup /mnt/windows visualbasic gdiplus   # an installed Windows, and only these groups
+bju windows-setup --dry-run Win10_22H2_x64.iso       # only shows what it would do
+bju windows-setup Win10_22H2_x64.iso
+bju windows-setup /mnt/windows visualbasic gdiplus   # an installed Windows, and only these groups
 ```
 
 It reads the `.iso` itself, without mounting it, and also `install.wim`, `install.esd` and `install.swm`. You need a license
@@ -231,12 +233,12 @@ of Windows that covers this use; LSW neither downloads anything nor accepts a li
 Windows for x86 processors can be used, not the one for ARM64.
 
 By default it takes the fonts, color profiles, the instruments of DirectMusic, the first MFC, the runtime of Visual Basic 6,
-`msxml3` and `msxml6`, `d3dcompiler_47`, `esent`, `uiribbon` and `msdelta`. `lsw windows-setup --list` shows what else there
+`msxml3` and `msxml6`, `d3dcompiler_47`, `esent`, `uiribbon` and `msdelta`. `bju windows-setup --list` shows what else there
 is, and what stays that of LSW and why. A library is only taken if all functions that it needs are there, and only stays if it
 can be loaded and registered; you are told what was left out. In the prefix these libraries are then preferred to those of LSW, and,
 as on Windows, a program's own copy of such a library is preferred to both.
 
-`lsw windows-setup --status` shows what is set up, and `lsw windows-setup --remove` puts back what was there before. New
+`bju windows-setup --status` shows what is set up, and `bju windows-setup --remove` puts back what was there before. New
 versions of LSW leave these files as they are. Each prefix has its own; for the one of a game of Steam, set `LSW_PREFIX`.
 
 **This has not been tried with files of a real Windows yet**, only with images and libraries made for its tests. So look at what
@@ -246,7 +248,7 @@ Without such a medium, [Winetricks](https://github.com/Winetricks/winetricks) ge
 agree to their licences, and it works with LSW:
 
 ```sh
-lsw kill
+bju kill
 WINE=/opt/lsw/bin/wine WINESERVER=/opt/lsw/bin/wineserver WINEPREFIX=~/.local/share/lsw/prefixes/default winetricks vb6run mfc42
 ```
 
@@ -262,7 +264,7 @@ programs that call it, and is told about new processes, threads, images and hand
 Drivers that are written for Microsoft's Kernel-Mode Driver Framework (KMDF), as most newer
 ones are, run on that framework itself: Microsoft has published its source, and LSW builds
 it. Drivers for plug and play devices work too, with `.inf` files, the driver store, and
-buses that have devices of their own. `lsw pnputil` lists, adds and removes drivers, and
+buses that have devices of their own. `bju pnputil` lists, adds and removes drivers, and
 restarts devices. Drivers for versions 1 and 2 of the User-Mode Driver Framework (UMDF) run on the same
 framework. Setup programs for drivers have to be 64-bit, as on 64-bit Windows. Virtual game controllers of ViGEmBus, for example, show up in games, and
 HidHide can hide controllers from them. PawnIO, which programs for monitoring hardware use today, installs
@@ -281,7 +283,7 @@ work in all Windows programs, `net use` included. Linux programs don't see them.
 Network drivers work without a network card of their own: virtual adapters of VPN clients, also of those from the time of
 Windows XP and the current ones for Microsoft's NetAdapterCx, protocols that capture and send
 frames, as WinPcap does, and filters between an adapter and everything that uses it. They are installed as on Windows, from `.inf` files,
-by setup programs or with `lsw netcfg`.
+by setup programs or with `bju netcfg`.
 
 Scripts and setup programs often run the small command line programs of Windows. LSW brings along more of them than
 Wine does, such as `robocopy`, `curl`, `icacls`, `certutil`, `wmic`, `schtasks` and `powercfg`; see [docs/STATUS.md](docs/STATUS.md) for what is missing.
@@ -353,13 +355,13 @@ host bridge, or a port or memory that a device which may write to RAM owns, is r
 not permitted" (`kernel/lsw_hw.c:194-199`).
 
 ```sh
-echo 'options lsw hw=sensors' | sudo tee /etc/modprobe.d/lsw.conf
+echo 'options bju hw=sensors' | sudo tee /etc/modprobe.d/lsw.conf
 # only root can open the device, unless you say otherwise; this is for a group "lsw-hw"
 sudo groupadd -f lsw-hw && sudo usermod -aG lsw-hw "$USER"
 echo 'KERNEL=="lsw-hw", GROUP="lsw-hw", MODE="0660"' | sudo tee /etc/udev/rules.d/70-lsw.rules
 ```
 
-It takes effect when you start the machine again; `lsw status` shows whether it did.
+It takes effect when you start the machine again; `bju status` shows whether it did.
 
 Another parameter, `max_user_mb=`, limits how much memory of the kernel one user can occupy through
 `/dev/lsw`, for example with messages that no program collects, or events that it never closes (1 KB each). The default is an eighth of
@@ -385,13 +387,13 @@ own metadata cache, need parts of the Windows kernel that LSW does not have yet.
 
 `make install` registers LSW as a compatibility tool of Steam. Restart Steam, then choose
 LSW in the properties of a game, under Compatibility. If LSW was installed in another way,
-`lsw steam install` does this for one user. Lutris and Heroic can run the tool, too: it is
+`bju steam install` does this for one user. Lutris and Heroic can run the tool, too: it is
 `/usr/share/steam/compatibilitytools.d/lsw/proton` and takes the same arguments and
 variables as Proton's (`PROTON_LOG=1`, `PROTON_USE_WINED3D=1`, ...).
 
 Games talk to the Steam client through a library of Proton that LSW cannot contain, as it
 is under the license of the Steamworks SDK. So LSW takes it from an installed Proton 10 or
-later; install "Proton Experimental" in Steam if there is none. `lsw steam` tells which one
+later; install "Proton Experimental" in Steam if there is none. `bju steam` tells which one
 it uses, and `LSW_PROTON=<directory>` chooses another. Without one, games run without Steam.
 
 A game's prefix is in Steam's `compatdata`, where Proton has it. To switch between the two,
@@ -406,7 +408,7 @@ program through Proton's library to a stand-in for the client.
 
 EasyAntiCheat and BattlEye have clients for Linux. Steam distributes them as "Proton
 EasyAntiCheat Runtime" and "Proton BattlEye Runtime"; LSW finds them in the libraries of
-Steam, Lutris and Heroic, and `lsw status` shows whether it did. They work in the games
+Steam, Lutris and Heroic, and `bju status` shows whether it did. They work in the games
 whose developers have enabled them, and in no others. Most of these games have to be
 started by Steam, see above.
 
@@ -427,10 +429,10 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
 | `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session, `service`, `trace`, `usb` |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals |
-| `tests/path.sh` | `lsw mounts` and `lsw path`, both directions and round trips |
-| `tests/net/guard.sh` | `net.allow_l2`, and `lsw net status` |
+| `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
+| `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
-| `tests/install.sh` | two versions, `current`, `lsw update --check`, uninstall (in the emulator) |
+| `tests/install.sh` | two versions, `current`, `bju update --check`, uninstall (in the emulator) |
 
 ## Security
 

@@ -35,10 +35,10 @@ The tarball contains:
 
 ```
 baijiu-<version>/
-	bin/            Wine, wineboot, wineserver, lsw, lsw-session, baijiu
+	bin/            Wine, wineboot, wineserver, bju, lsw-session, baijiu
 	lib/wine/       the builtin DLLs, DXVK/vkd3d-proton if they were built
 	share/wine/     fonts, nls, wine.inf, mono and gecko
-	share/lsw/      versions.sh, so `lsw version` says what it is
+	share/lsw/      versions.sh, so `bju version` says what it is
 	LICENSES/
 	install.sh      per-user install and uninstall
 	baijiu.desktop.in, lsw-session@.service.in
@@ -61,7 +61,7 @@ That copies the tree to `~/.local/share/baijiu/<version>`, points
 wrapper, installs `baijiu.desktop` with the `.exe` MIME types and makes it the
 handler for them, and installs and enables a `systemd --user` unit
 `lsw-session@default` that keeps the default prefix up.  The unit has the name
-`lsw` itself uses, so `baijiu session start` finds it.  Options:
+`bju` itself uses, so `baijiu session start` finds it.  Options:
 `--prefix DIR`, `--bin DIR`, `--no-desktop`, `--no-session`.
 
 Use it as the command, or from the file manager:
@@ -91,9 +91,9 @@ bundle falls back to Wine's OpenGL.  `unix.exe`, for running Linux programs
 from a Windows shell, is built by `make test-programs` (`tests/win`), not by
 `make`; a bundle without that step leaves it out.
 
-`lsw status` exits 1 and `lsw doctor` exits 2 when the kernel module is not
+`bju status` exits 1 and `bju doctor` exits 2 when the kernel module is not
 loaded, which is normal for a bundle; they are diagnostic, not a failed
-install.  `lsw session start` needs the prefix to exist: `baijiu create
+install.  `bju session start` needs the prefix to exist: `baijiu create
 default` makes it, and the enabled user unit also makes it at login.
 
 ### What the bundle does not do
@@ -105,7 +105,7 @@ default` makes it, and the enabled user unit also makes it at login.
   module.
 * **Direct3D.**  A bundle built without `make d3d` has no DXVK or vkd3d-proton,
   so Direct3D goes through Wine's OpenGL.
-* **`lsw update`.**  It builds from a source tree; a bundle is updated by
+* **`bju update`.**  It builds from a source tree; a bundle is updated by
   unpacking a newer one and running its `install.sh`.
 
 ### Uninstalling
@@ -130,4 +130,4 @@ memory.
 A bundle carries `LICENSES/`: Baijiu's GPL-2.0 and LGPL-2.1, Wine's
 LGPL-2.1-or-later, DXVK's zlib, vkd3d-proton, dxvk-nvapi, Microsoft's driver
 framework, and the font licences.  Microsoft's own DLLs are not included; they
-are taken from a user's Windows medium with `lsw windows-setup`.
+are taken from a user's Windows medium with `bju windows-setup`.

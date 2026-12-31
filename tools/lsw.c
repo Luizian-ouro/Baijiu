@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 /*
- * lsw - run Windows programs and DLLs
+ * bju - run Windows programs and DLLs
  *
  * lsw.ko starts this for every PE file that is executed, as
  *
- *	lsw --exe path args...
- *	lsw --dll path args...
+ *	bju --exe path args...
+ *	bju --dll path args...
  *
- * and people can call it directly as "lsw program.exe args...".  It picks the
+ * and people can call it directly as "bju program.exe args...".  It picks the
  * prefix, sets up the environment and replaces itself with the Wine loader, so
  * no process is left in between.
  */
@@ -59,7 +59,7 @@ static void __attribute__((noreturn, format(printf, 1, 2))) die(const char *fmt,
 {
 	va_list ap;
 
-	fputs("lsw: ", stderr);
+	fputs("bju: ", stderr);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
@@ -518,12 +518,12 @@ static int config_command(int argc, char **argv)
 		const char *value;
 
 		if (!split_config_key(argv[1], &section, &key)) {
-			fprintf(stderr, "lsw: %s is not a key: section.name\n", argv[1]);
+			fprintf(stderr, "bju: %s is not a key: section.name\n", argv[1]);
 			return USAGE_ERROR;
 		}
 		value = config_prefix_value(section, key, config_default(section, key));
 		if (!value) {
-			fprintf(stderr, "lsw: there is no %s\n", argv[1]);
+			fprintf(stderr, "bju: there is no %s\n", argv[1]);
 			return NOT_FOUND;
 		}
 		printf("%s\n", value);
@@ -534,26 +534,26 @@ static int config_command(int argc, char **argv)
 		char *section, *key, *path;
 
 		if (!split_config_key(argv[1], &section, &key)) {
-			fprintf(stderr, "lsw: %s is not a key: section.name\n", argv[1]);
+			fprintf(stderr, "bju: %s is not a key: section.name\n", argv[1]);
 			return USAGE_ERROR;
 		}
 		path = in_prefix ? prefix_config_path(prefix_path()) : user_config_path();
 		if (!path) {
-			fprintf(stderr, "lsw: neither XDG_CONFIG_HOME nor HOME is set\n");
+			fprintf(stderr, "bju: neither XDG_CONFIG_HOME nor HOME is set\n");
 			return ENVIRONMENT;
 		}
 		make_parent(path);
 		ini_read(&ini, path);
 		ini_set(&ini, section, key, argv[2]);
 		if (ini_write(&ini, path)) {
-			fprintf(stderr, "lsw: cannot write %s: %s\n", path, strerror(errno));
+			fprintf(stderr, "bju: cannot write %s: %s\n", path, strerror(errno));
 			return ENVIRONMENT;
 		}
 		return OK;
 	}
-	fprintf(stderr, "lsw: usage: lsw config [--prefix] get section.key\n"
-			"                  lsw config [--prefix] set section.key value\n"
-			"                  lsw config list\n");
+	fprintf(stderr, "bju: usage: bju config [--prefix] get section.key\n"
+			"                  bju config [--prefix] set section.key value\n"
+			"                  bju config list\n");
 	return USAGE_ERROR;
 }
 
@@ -799,7 +799,7 @@ static void session_client_add(void)
 		return;
 	}
 	close(fd);
-	fputs("lsw: no session, running standalone\n", stderr);
+	fputs("bju: no session, running standalone\n", stderr);
 }
 
 void exec_wine(char **args)
@@ -948,7 +948,7 @@ static const char *device_path(void)
 /* Windows' network drivers need lsw-net to be allowed to make interfaces */
 static int net_admin(void)
 {
-	const char *path = format("%s/bin/lsw-net", root);
+	const char *path = format("%s/bin/bju-net", root);
 
 	return !access(path, X_OK) && (!geteuid() || getxattr(path, "security.capability", NULL, 0) > 0);
 }
@@ -961,7 +961,7 @@ static int status(void)
 	char buf[PATH_MAX], *dir;
 	int fd, ok = 1;
 
-	printf("lsw %s\n", LSW_VERSION);
+	printf("bju %s\n", LSW_VERSION);
 	printf("wine:     %s/bin/wine%s\n", root,
 	       access(format("%s/bin/wine", root), X_OK) ? " (missing)" : "");
 	printf("d3d:      %s\n", access(format("%s/lib/wine/dxvk", root), F_OK) ?
@@ -1421,7 +1421,7 @@ static int list_command(void)
 	const char *default_name = default_prefix_name();
 
 	if (!d) {
-		fprintf(stderr, "lsw: no prefixes yet: %s\n", dir);
+		fprintf(stderr, "bju: no prefixes yet: %s\n", dir);
 		return NOT_FOUND;
 	}
 	while ((entry = readdir(d))) {
@@ -1448,30 +1448,30 @@ static int create_command(const char *name, const char *winver)
 	char *dir;
 
 	if (!valid_prefix_name(name)) {
-		fprintf(stderr, "lsw: %s is not a name for a prefix\n", name);
+		fprintf(stderr, "bju: %s is not a name for a prefix\n", name);
 		return USAGE_ERROR;
 	}
 	if (prefix_exists(name)) {
-		fprintf(stderr, "lsw: %s exists already\n", prefix_dir(name));
+		fprintf(stderr, "bju: %s exists already\n", prefix_dir(name));
 		return NOT_FOUND;
 	}
 	if (winver && !windows_version(winver)) {
-		fprintf(stderr, "lsw: --winver is 7, 8, 10 or 11\n");
+		fprintf(stderr, "bju: --winver is 7, 8, 10 or 11\n");
 		return USAGE_ERROR;
 	}
 	ensure_layout();
 	dir = prefix_dir(name);
 	if (make_dirs_try(dir)) {
-		fprintf(stderr, "lsw: cannot create %s: %s\n", dir, strerror(errno));
+		fprintf(stderr, "bju: cannot create %s: %s\n", dir, strerror(errno));
 		return ENVIRONMENT;
 	}
 	set_wine_env(dir);
 	if (run_wineboot()) {
-		fprintf(stderr, "lsw: wineboot -u failed in %s\n", dir);
+		fprintf(stderr, "bju: wineboot -u failed in %s\n", dir);
 		return ENVIRONMENT;
 	}
 	if (winver && set_windows_version(windows_version(winver))) {
-		fprintf(stderr, "lsw: cannot set the Windows version of %s\n", dir);
+		fprintf(stderr, "bju: cannot set the Windows version of %s\n", dir);
 		return ENVIRONMENT;
 	}
 	printf("%s\n", dir);
@@ -1483,21 +1483,21 @@ static int remove_command(const char *name, int force)
 	char *dir;
 
 	if (!valid_prefix_name(name)) {
-		fprintf(stderr, "lsw: %s is not a name for a prefix\n", name);
+		fprintf(stderr, "bju: %s is not a name for a prefix\n", name);
 		return USAGE_ERROR;
 	}
 	if (!prefix_exists(name)) {
-		fprintf(stderr, "lsw: there is no %s\n", name);
+		fprintf(stderr, "bju: there is no %s\n", name);
 		return NOT_FOUND;
 	}
 	if (!force && !strcmp(name, default_prefix_name())) {
-		fprintf(stderr, "lsw: %s is the default prefix; --force removes it anyway\n", name);
+		fprintf(stderr, "bju: %s is the default prefix; --force removes it anyway\n", name);
 		return NOT_FOUND;
 	}
 	dir = prefix_dir(name);
 	session_stop(dir);
 	if (remove_tree(dir)) {
-		fprintf(stderr, "lsw: cannot remove %s: %s\n", dir, strerror(errno));
+		fprintf(stderr, "bju: cannot remove %s: %s\n", dir, strerror(errno));
 		return ENVIRONMENT;
 	}
 	return OK;
@@ -1510,7 +1510,7 @@ static int export_command(const char *name, const char *file)
 	char *argv[] = { "tar", "--zstd", "-cf", NULL, "-C", NULL, ".", NULL };
 
 	if (!valid_prefix_name(name) || !prefix_exists(name)) {
-		fprintf(stderr, "lsw: there is no %s\n", name);
+		fprintf(stderr, "bju: there is no %s\n", name);
 		return NOT_FOUND;
 	}
 	dir = prefix_dir(name);
@@ -1520,7 +1520,7 @@ static int export_command(const char *name, const char *file)
 	argv[5] = dir;
 	/* the links of dosdevices are stored as links, so what they point to is not in it */
 	if (run_tool(argv)) {
-		fprintf(stderr, "lsw: tar failed; is the file writable and zstd there?\n");
+		fprintf(stderr, "bju: tar failed; is the file writable and zstd there?\n");
 		if (tmp) {
 			unlink(tmp);
 			free(tmp);
@@ -1528,7 +1528,7 @@ static int export_command(const char *name, const char *file)
 		return ENVIRONMENT;
 	}
 	if (!stream && rename(tmp, file)) {
-		fprintf(stderr, "lsw: cannot rename %s: %s\n", tmp, strerror(errno));
+		fprintf(stderr, "bju: cannot rename %s: %s\n", tmp, strerror(errno));
 		unlink(tmp);
 		free(tmp);
 		return ENVIRONMENT;
@@ -1544,30 +1544,30 @@ static int import_command(const char *file, const char *name, const char *winver
 	char *argv[] = { "tar", "--zstd", "-xf", stream ? "-" : (char *)file, "-C", NULL, NULL };
 
 	if (!valid_prefix_name(name)) {
-		fprintf(stderr, "lsw: %s is not a name for a prefix\n", name);
+		fprintf(stderr, "bju: %s is not a name for a prefix\n", name);
 		return USAGE_ERROR;
 	}
 	if (winver && !windows_version(winver)) {
-		fprintf(stderr, "lsw: --winver is 7, 8, 10 or 11\n");
+		fprintf(stderr, "bju: --winver is 7, 8, 10 or 11\n");
 		return USAGE_ERROR;
 	}
 	if (!stream && access(file, R_OK)) {
-		fprintf(stderr, "lsw: %s: %s\n", file, strerror(errno));
+		fprintf(stderr, "bju: %s: %s\n", file, strerror(errno));
 		return NOT_FOUND;
 	}
 	if (prefix_exists(name)) {
-		fprintf(stderr, "lsw: %s exists already\n", prefix_dir(name));
+		fprintf(stderr, "bju: %s exists already\n", prefix_dir(name));
 		return NOT_FOUND;
 	}
 	ensure_layout();
 	dir = prefix_dir(name);
 	if (make_dirs_try(dir)) {
-		fprintf(stderr, "lsw: cannot create %s: %s\n", dir, strerror(errno));
+		fprintf(stderr, "bju: cannot create %s: %s\n", dir, strerror(errno));
 		return ENVIRONMENT;
 	}
 	argv[5] = dir;
 	if (run_tool(argv)) {
-		fprintf(stderr, "lsw: cannot unpack %s\n", file);
+		fprintf(stderr, "bju: cannot unpack %s\n", file);
 		remove_tree(dir);
 		return ENVIRONMENT;
 	}
@@ -1576,11 +1576,11 @@ static int import_command(const char *file, const char *name, const char *winver
 	remove_tree(devices);
 	set_wine_env(dir);
 	if (run_wineboot()) {
-		fprintf(stderr, "lsw: wineboot -u failed in %s\n", dir);
+		fprintf(stderr, "bju: wineboot -u failed in %s\n", dir);
 		return ENVIRONMENT;
 	}
 	if (winver && set_windows_version(windows_version(winver))) {
-		fprintf(stderr, "lsw: cannot set the Windows version of %s\n", dir);
+		fprintf(stderr, "bju: cannot set the Windows version of %s\n", dir);
 		return ENVIRONMENT;
 	}
 	return OK;
@@ -1732,7 +1732,7 @@ static int path_command(int argc, char **argv)
 		to_linux = 1;
 	if (to_linux < 0) {
 		if (argc != 1) {
-			fprintf(stderr, "lsw: usage: lsw path [--windows|--linux] path\n");
+			fprintf(stderr, "bju: usage: bju path [--windows|--linux] path\n");
 			return USAGE_ERROR;
 		}
 		/* what it looks like decides */
@@ -1744,7 +1744,7 @@ static int path_command(int argc, char **argv)
 	if (to_linux) {
 		ret = linux_path(prefix, path);
 		if (!ret) {
-			fprintf(stderr, "lsw: %s is not a Windows path on a drive of %s, or not there\n",
+			fprintf(stderr, "bju: %s is not a Windows path on a drive of %s, or not there\n",
 				path, prefix);
 			return NOT_FOUND;
 		}
@@ -1753,7 +1753,7 @@ static int path_command(int argc, char **argv)
 
 		ret = windows_path(prefix, path, &letter);
 		if (!ret) {
-			fprintf(stderr, "lsw: %s is not there\n", path);
+			fprintf(stderr, "bju: %s is not there\n", path);
 			return NOT_FOUND;
 		}
 	}
@@ -1892,7 +1892,7 @@ static void net_helpers(void)
 				for (i = 0; i < size; i++)
 					if (!cmdline[i])
 						cmdline[i] = ' ';
-				ours = strstr(cmdline, "lsw-net") != NULL;
+				ours = strstr(cmdline, "lsw-net") != NULL || strstr(cmdline, "bju-net") != NULL;
 				if (ours)
 					printf("  %s %s\n", entry->d_name, cmdline);
 				found += ours;
@@ -1907,7 +1907,7 @@ static void net_helpers(void)
 static int net_command(int argc, char **argv)
 {
 	if (argc != 1 || strcmp(argv[0], "status")) {
-		fprintf(stderr, "lsw: usage: lsw net status\n");
+		fprintf(stderr, "bju: usage: bju net status\n");
 		return USAGE_ERROR;
 	}
 	printf("interfaces:\n");
@@ -1947,11 +1947,11 @@ static int vhci_ready(const char *file, const char *doing, const char *command)
 	int ret = OK;
 
 	if (access(dir, F_OK)) {
-		fprintf(stderr, "lsw: the kernel module vhci-hcd is not loaded; "
+		fprintf(stderr, "bju: the kernel module vhci-hcd is not loaded; "
 			"load it first: sudo modprobe vhci-hcd\n");
 		ret = ENVIRONMENT;
 	} else if (path && access(path, W_OK)) {
-		fprintf(stderr, "lsw: %s needs root: sudo %s\n", doing, command);
+		fprintf(stderr, "bju: %s needs root: sudo %s\n", doing, command);
 		ret = ENVIRONMENT;
 	}
 	free(path);
@@ -1962,14 +1962,14 @@ static int vhci_ready(const char *file, const char *doing, const char *command)
 static void usb_usage(void)
 {
 	fprintf(stderr,
-		"lsw: usage: lsw usb list [HOST]\n"
-		"           lsw usb attach HOST BUSID\n"
-		"           lsw usb detach PORT\n"
-		"lsw: HOST: export the device with usbipd (usbipd-win on Windows):\n"
-		"lsw:   sudo modprobe usbip-host; sudo usbipd -D; usbip list -l;\n"
-		"lsw:   sudo usbip bind -b BUSID.  Here: sudo modprobe vhci-hcd, then run\n"
-		"lsw:   attach as root.  usbip has no authentication, so use a trusted\n"
-		"lsw:   network or a tunnel.\n");
+		"bju: usage: bju usb list [HOST]\n"
+		"           bju usb attach HOST BUSID\n"
+		"           bju usb detach PORT\n"
+		"bju: HOST: export the device with usbipd (usbipd-win on Windows):\n"
+		"bju:   sudo modprobe usbip-host; sudo usbipd -D; usbip list -l;\n"
+		"bju:   sudo usbip bind -b BUSID.  Here: sudo modprobe vhci-hcd, then run\n"
+		"bju:   attach as root.  usbip has no authentication, so use a trusted\n"
+		"bju:   network or a tunnel.\n");
 }
 
 static int usb_command(int argc, char **argv)
@@ -1987,7 +1987,7 @@ static int usb_command(int argc, char **argv)
 	}
 	usbip = find_in_path("usbip");
 	if (!usbip) {
-		fprintf(stderr, "lsw: usbip is not installed; install the usbip package "
+		fprintf(stderr, "bju: usbip is not installed; install the usbip package "
 			"of your distribution\n");
 		return ENVIRONMENT;
 	}
@@ -1996,7 +1996,7 @@ static int usb_command(int argc, char **argv)
 		if (argc == 2) {
 			/* the devices that HOST offers, before attach */
 			if (run_tool((char *[]){ usbip, "list", "-r", argv[1], NULL })) {
-				fprintf(stderr, "lsw: usbip could not list the devices of %s; "
+				fprintf(stderr, "bju: usbip could not list the devices of %s; "
 					"is usbipd running there?\n", argv[1]);
 				ret = ENVIRONMENT;
 			} else {
@@ -2006,7 +2006,7 @@ static int usb_command(int argc, char **argv)
 			/* what is attached here now, with its ports */
 			ret = vhci_ready(NULL, NULL, NULL);
 			if (!ret && run_tool((char *[]){ usbip, "port", NULL })) {
-				fprintf(stderr, "lsw: usbip port failed; is the module "
+				fprintf(stderr, "bju: usbip port failed; is the module "
 					"vhci-hcd there?\n");
 				ret = ENVIRONMENT;
 			}
@@ -2016,7 +2016,7 @@ static int usb_command(int argc, char **argv)
 	}
 
 	if (!strcmp(argv[0], "attach")) {
-		char *command = format("lsw usb attach %s %s", argv[1], argv[2]);
+		char *command = format("bju usb attach %s %s", argv[1], argv[2]);
 
 		ret = vhci_ready("attach", "attaching a device", command);
 		free(command);
@@ -2025,7 +2025,7 @@ static int usb_command(int argc, char **argv)
 			return ret;
 		}
 		if (run_tool((char *[]){ usbip, "attach", "-r", argv[1], "-b", argv[2], NULL })) {
-			fprintf(stderr, "lsw: usbip attach failed; is %s exported on %s? "
+			fprintf(stderr, "bju: usbip attach failed; is %s exported on %s? "
 				"see: usbip list -r %s\n", argv[2], argv[1], argv[1]);
 			free(usbip);
 			return NOT_FOUND;
@@ -2037,7 +2037,7 @@ static int usb_command(int argc, char **argv)
 
 	/* detach */
 	{
-		char *command = format("lsw usb detach %s", argv[1]);
+		char *command = format("bju usb detach %s", argv[1]);
 
 		ret = vhci_ready("detach", "detaching a device", command);
 		free(command);
@@ -2046,8 +2046,8 @@ static int usb_command(int argc, char **argv)
 			return ret;
 		}
 		if (run_tool((char *[]){ usbip, "detach", "-p", argv[1], NULL })) {
-			fprintf(stderr, "lsw: usbip detach failed; is port %s attached? "
-				"see: lsw usb list\n", argv[1]);
+			fprintf(stderr, "bju: usbip detach failed; is port %s attached? "
+				"see: bju usb list\n", argv[1]);
 			free(usbip);
 			return NOT_FOUND;
 		}
@@ -2162,6 +2162,8 @@ static int point_current(const char *prefix, const char *version)
 	if (slash && !strcmp(slash, "/current"))
 		*slash = 0;
 	if (!strcmp(prefix, default_prefix)) {
+		ret |= symlink_to(format("%s/bju", bin), "/usr/bin/bju");
+		ret |= symlink_to(format("%s/bju-session", bin), "/usr/bin/bju-session");
 		ret |= symlink_to(format("%s/lsw", bin), "/usr/bin/lsw");
 		ret |= symlink_to(format("%s/lsw-session", bin), "/usr/bin/lsw-session");
 	}
@@ -2273,7 +2275,7 @@ static int update_build(const char *source, const char *version, const char *wan
 	int ret = ENVIRONMENT;
 
 	if (geteuid()) {
-		fprintf(stderr, "lsw: updating %s needs root\n", prefix);
+		fprintf(stderr, "bju: updating %s needs root\n", prefix);
 		free(prefix);
 		return ENVIRONMENT;
 	}
@@ -2285,28 +2287,28 @@ static int update_build(const char *source, const char *version, const char *wan
 	snprintf(jobs, sizeof(jobs), "-j%d", (int)sysconf(_SC_NPROCESSORS_ONLN));
 	scripts = format("%s/scripts", source);
 	if (run_tool((char *[]){ "make", "-C", (char *)source, jobs, "all", NULL })) {
-		fprintf(stderr, "lsw: the build failed; %s is still the one in use\n",
+		fprintf(stderr, "bju: the build failed; %s is still the one in use\n",
 			old ? old : "nothing");
 		goto out;
 	}
 	if (run_tool((char *[]){ format("%s/install-user.sh", scripts), NULL }) ||
 	    run_tool((char *[]){ format("%s/install-module.sh", scripts), NULL })) {
-		fprintf(stderr, "lsw: the install failed; %s is still the one in use\n",
+		fprintf(stderr, "bju: the install failed; %s is still the one in use\n",
 			old ? old : "nothing");
 		goto out;
 	}
 	if (access(built, F_OK)) {
-		fprintf(stderr, "lsw: %s was not made\n", built);
+		fprintf(stderr, "bju: %s was not made\n", built);
 		goto out;
 	}
 	/* from here on it is in place, and last comes what says so */
 	remove_tree(target);
 	if (rename(built, target)) {
-		fprintf(stderr, "lsw: cannot move %s into place: %s\n", built, strerror(errno));
+		fprintf(stderr, "bju: cannot move %s into place: %s\n", built, strerror(errno));
 		goto out;
 	}
 	if (point_current(prefix, version)) {
-		fprintf(stderr, "lsw: cannot point %s/current at %s: %s\n", prefix, version,
+		fprintf(stderr, "bju: cannot point %s/current at %s: %s\n", prefix, version,
 			strerror(errno));
 		goto out;
 	}
@@ -2362,7 +2364,7 @@ static int update_command(int check, const char *wanted)
 
 		free(dir);
 		if (!have && (!version || strcmp(version, wanted))) {
-			fprintf(stderr, "lsw: %s is not installed and the source tree is %s\n",
+			fprintf(stderr, "bju: %s is not installed and the source tree is %s\n",
 				wanted, version ? version : "not there");
 			free(version);
 			free(installed);
@@ -2374,7 +2376,7 @@ static int update_command(int check, const char *wanted)
 		if (have) {
 			/* switching to one that is there: a rollback, or back again */
 			if (point_current(prefix, version)) {
-				fprintf(stderr, "lsw: cannot point %s/current at %s\n", prefix, version);
+				fprintf(stderr, "bju: cannot point %s/current at %s\n", prefix, version);
 				free(version);
 				free(installed);
 				free(pinned);
@@ -2395,7 +2397,7 @@ static int update_command(int check, const char *wanted)
 		free(version);
 	}
 	if (!source || !pinned) {
-		fprintf(stderr, "lsw: no source tree to build from; set LSW_SOURCE\n");
+		fprintf(stderr, "bju: no source tree to build from; set LSW_SOURCE\n");
 		free(installed);
 		free(source);
 		free(prefix);
@@ -2420,11 +2422,11 @@ static int session_command(int argc, char **argv)
 	uint64_t clients;
 
 	if (!what) {
-		fprintf(stderr, "lsw: usage: lsw session start|stop|status|enable|disable [name]\n");
+		fprintf(stderr, "bju: usage: bju session start|stop|status|enable|disable [name]\n");
 		return USAGE_ERROR;
 	}
 	if (!valid_prefix_name(name)) {
-		fprintf(stderr, "lsw: %s is not a name for a prefix\n", name);
+		fprintf(stderr, "bju: %s is not a name for a prefix\n", name);
 		return USAGE_ERROR;
 	}
 	service = format("lsw-session@%s", name);
@@ -2438,12 +2440,12 @@ static int session_command(int argc, char **argv)
 	}
 	if (!strcmp(what, "start")) {
 		if (!prefix_exists(name)) {
-			fprintf(stderr, "lsw: there is no %s\n", name);
+			fprintf(stderr, "bju: there is no %s\n", name);
 			return NOT_FOUND;
 		}
 		if (have_systemd()) {
 			if (run_tool((char *[]){ "systemctl", "--user", "start", service, NULL })) {
-				fprintf(stderr, "lsw: systemctl could not start %s\n", service);
+				fprintf(stderr, "bju: systemctl could not start %s\n", service);
 				return ENVIRONMENT;
 			}
 		} else {
@@ -2453,7 +2455,7 @@ static int session_command(int argc, char **argv)
 								"--foreground", NULL });
 
 			if (status) {
-				fprintf(stderr, "lsw: lsw-session failed for %s\n", dir);
+				fprintf(stderr, "bju: lsw-session failed for %s\n", dir);
 				return ENVIRONMENT;
 			}
 		}
@@ -2462,7 +2464,7 @@ static int session_command(int argc, char **argv)
 				return OK;
 			usleep(100 * 1000);
 		}
-		fprintf(stderr, "lsw: the session of %s did not answer\n", name);
+		fprintf(stderr, "bju: the session of %s did not answer\n", name);
 		return ENVIRONMENT;
 	}
 	if (!strcmp(what, "stop")) {
@@ -2480,16 +2482,16 @@ static int session_command(int argc, char **argv)
 	}
 	if (!strcmp(what, "enable") || !strcmp(what, "disable")) {
 		if (!have_systemd()) {
-			fprintf(stderr, "lsw: there is no systemd here to %s a session in\n", what);
+			fprintf(stderr, "bju: there is no systemd here to %s a session in\n", what);
 			return NOT_FOUND;
 		}
 		if (run_tool((char *[]){ "systemctl", "--user", (char *)what, service, NULL })) {
-			fprintf(stderr, "lsw: systemctl could not %s %s\n", what, service);
+			fprintf(stderr, "bju: systemctl could not %s %s\n", what, service);
 			return ENVIRONMENT;
 		}
 		return OK;
 	}
-	fprintf(stderr, "lsw: usage: lsw session start|stop|status|enable|disable [name]\n");
+	fprintf(stderr, "bju: usage: bju session start|stop|status|enable|disable [name]\n");
 	return USAGE_ERROR;
 }
 
@@ -2540,7 +2542,7 @@ static int check_module(char *detail, size_t size)
 	if (!ok) {
 		size_t len = strlen(detail);
 
-		snprintf(detail + len, size - len, "; this lsw wants abi %u", LSW_ABI_VERSION);
+		snprintf(detail + len, size - len, "; this bju wants abi %u", LSW_ABI_VERSION);
 	}
 	return ok ? CHECK_OK : CHECK_FAIL;
 }
@@ -2618,7 +2620,7 @@ static int check_hw(char *detail, size_t size)
 
 static int check_net(char *detail, size_t size)
 {
-	char *path = format("%s/bin/lsw-net", root), *caps;
+	char *path = format("%s/bin/bju-net", root), *caps;
 	struct stat st;
 	int status;
 
@@ -2628,7 +2630,7 @@ static int check_net(char *detail, size_t size)
 	}
 	caps = capture_tool((char *[]){ "getcap", path, NULL }, &status);
 	if (caps && status == 0 && strstr(caps, "cap_net_admin")) {
-		snprintf(detail, size, "lsw-net has the capabilities it needs");
+		snprintf(detail, size, "bju-net has the capabilities it needs");
 		free(caps);
 		return CHECK_OK;
 	}
@@ -2639,11 +2641,11 @@ static int check_net(char *detail, size_t size)
 
 		for (int i = 0; i < count; i++)
 			if (groups[i] == st.st_gid) {
-				snprintf(detail, size, "lsw-net belongs to our group");
+				snprintf(detail, size, "bju-net belongs to our group");
 				return CHECK_OK;
 			}
 	}
-	snprintf(detail, size, "lsw-net lacks cap_net_admin and is not in one of our groups");
+	snprintf(detail, size, "bju-net lacks cap_net_admin and is not in one of our groups");
 	return CHECK_WARN;
 }
 
@@ -2714,7 +2716,7 @@ static int check_prefix(char *detail, size_t size)
 		snprintf(detail, size, "%s has no readable system.reg", prefix);
 		return CHECK_FAIL;
 	}
-	snprintf(detail, size, "%s is not there yet; lsw create makes it", prefix);
+	snprintf(detail, size, "%s is not there yet; bju create makes it", prefix);
 	return CHECK_WARN;
 }
 
@@ -2726,7 +2728,7 @@ static int check_session(char *detail, size_t size)
 		snprintf(detail, size, "running, %llu clients", (unsigned long long)clients);
 		return CHECK_OK;
 	}
-	snprintf(detail, size, "no session; lsw session start keeps services and tasks up");
+	snprintf(detail, size, "no session; bju session start keeps services and tasks up");
 	return CHECK_WARN;
 }
 
@@ -2779,7 +2781,7 @@ static int check_dmesg(char *detail, size_t size)
 			return CHECK_FAIL;
 		}
 	free(text);
-	snprintf(detail, size, "no error of lsw since boot");
+	snprintf(detail, size, "no error of bju since boot");
 	return CHECK_OK;
 }
 
@@ -2889,7 +2891,7 @@ static int version_command(void)
 	char *windows;
 	int fd;
 
-	printf("lsw %s\n", LSW_VERSION);
+	printf("bju %s\n", LSW_VERSION);
 	fd = open(device_path(), O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		printf("module:   no %s: %s\n", device_path(), strerror(errno));
@@ -2918,46 +2920,46 @@ static int version_command(void)
 static void usage(FILE *out)
 {
 	fprintf(out,
-		"usage: lsw program.exe [arguments]\n"
-		"       lsw name [arguments]    a program that comes with Windows, e.g. lsw cmd\n"
-		"       lsw library.dll entry-point [arguments]\n"
-		"       lsw status              what is installed and in use\n"
-		"       lsw wine arguments...   run Wine tools in the prefix, e.g. lsw wine winecfg\n"
-		"       lsw service list|start NAME|stop NAME|query NAME\n"
+		"usage: bju program.exe [arguments]\n"
+		"       bju name [arguments]    a program that comes with Windows, e.g. bju cmd\n"
+		"       bju library.dll entry-point [arguments]\n"
+		"       bju status              what is installed and in use\n"
+		"       bju wine arguments...   run Wine tools in the prefix, e.g. bju wine winecfg\n"
+		"       bju service list|start NAME|stop NAME|query NAME\n"
 		"                               the services of the prefix, through sc\n"
-		"       lsw trace [--json] [--channels LIST] [-- PROGRAM ...]\n"
+		"       bju trace [--json] [--channels LIST] [-- PROGRAM ...]\n"
 		"                               processes, driver hosts and kernel messages; with --,\n"
 		"                               run PROGRAM with those WINEDEBUG channels\n"
-		"       lsw usb list [HOST]     the devices attached from another machine, or\n"
+		"       bju usb list [HOST]     the devices attached from another machine, or\n"
 		"                               those that HOST exports with usbipd\n"
-		"       lsw usb attach HOST BUSID\n"
-		"       lsw usb detach PORT\n"
-		"       lsw kill                end everything running in the prefix\n"
-		"       lsw steam install       let Steam run games with LSW\n"
-		"       lsw windows-setup medium.iso\n"
+		"       bju usb attach HOST BUSID\n"
+		"       bju usb detach PORT\n"
+		"       bju kill                end everything running in the prefix\n"
+		"       bju steam install       let Steam run games with LSW\n"
+		"       bju windows-setup medium.iso\n"
 		"                               take fonts and libraries of a Windows that you have\n"
 		"\n"
 		"the prefixes:\n"
-		"  lsw list                         the prefixes, and whether their session runs\n"
-		"  lsw create NAME [--winver 7|8|10|11]\n"
-		"  lsw remove NAME [--force]        and everything in it\n"
-		"  lsw default [NAME]               which prefix a program runs in\n"
-		"  lsw export NAME FILE|-           a compressed copy, with tar --zstd; - is stdout\n"
-		"  lsw import FILE|- NAME [--winver 7|8|10|11]\n"
+		"  bju list                         the prefixes, and whether their session runs\n"
+		"  bju create NAME [--winver 7|8|10|11]\n"
+		"  bju remove NAME [--force]        and everything in it\n"
+		"  bju default [NAME]               which prefix a program runs in\n"
+		"  bju export NAME FILE|-           a compressed copy, with tar --zstd; - is stdout\n"
+		"  bju import FILE|- NAME [--winver 7|8|10|11]\n"
 		"                                   from a file, or from stdin with -\n"
-		"  lsw session start|stop|status|enable|disable [NAME]\n"
+		"  bju session start|stop|status|enable|disable [NAME]\n"
 		"                                   services and scheduled tasks stay up\n"
-		"  lsw net status                   the interfaces, routes, name servers and helpers\n"
-		"  lsw mounts                       the drives of the prefix, here and in Windows\n"
-		"  lsw path [--windows|--linux] PATH\n"
+		"  bju net status                   the interfaces, routes, name servers and helpers\n"
+		"  bju mounts                       the drives of the prefix, here and in Windows\n"
+		"  bju path [--windows|--linux] PATH\n"
 		"                                   the same file, named for the other side\n"
 		"\n"
 		"the installation:\n"
-		"  lsw config get section.name      also: set [--prefix] section.name value\n"
-		"  lsw doctor [--json]              what works and what does not\n"
-		"  lsw update [--check|--version V] build and use the pinned version, or\n"
+		"  bju config get section.name      also: set [--prefix] section.name value\n"
+		"  bju doctor [--json]              what works and what does not\n"
+		"  bju update [--check|--version V] build and use the pinned version, or\n"
 		"                                   another one that is installed\n"
-		"  lsw version                      what is installed and in use\n"
+		"  bju version                      what is installed and in use\n"
 		"\n"
 		"environment:\n"
 		"  LSW_PREFIX       directory with the Windows environment, which overrides\n"
@@ -2996,7 +2998,7 @@ static int service_command(int argc, char **argv)
 	}
 	if (argc < 2 || (strcmp(argv[0], "start") && strcmp(argv[0], "stop") &&
 			 strcmp(argv[0], "query") && strcmp(argv[0], "config"))) {
-		fprintf(stderr, "lsw: usage: lsw service list|start NAME|stop NAME|query NAME|config NAME ...\n");
+		fprintf(stderr, "bju: usage: bju service list|start NAME|stop NAME|query NAME|config NAME ...\n");
 		return USAGE_ERROR;
 	}
 	args = calloc(argc + 2, sizeof(*args));
@@ -3220,7 +3222,7 @@ static int trace_command(int argc, char **argv)
 			printf("  %d %-8s %s\n", procs[i].pid, procs[i].kind, procs[i].command);
 		if (!count)
 			printf("  (none)\n");
-		printf("kernel messages for lsw:\n");
+		printf("kernel messages for bju:\n");
 		if (status == 0)
 			trace_messages(dmesg, 0);
 		else
@@ -3257,7 +3259,7 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (!strcmp(cmd, "--version")) {
-		puts("lsw " LSW_VERSION);
+		puts("bju " LSW_VERSION);
 		return 0;
 	}
 	if (!strcmp(cmd, "status"))
@@ -3310,7 +3312,7 @@ int main(int argc, char **argv)
 		if (argc > 3 || !valid_prefix_name(argv[2]))
 			return USAGE_ERROR;
 		if (!prefix_exists(argv[2])) {
-			fprintf(stderr, "lsw: there is no %s\n", argv[2]);
+			fprintf(stderr, "bju: there is no %s\n", argv[2]);
 			return NOT_FOUND;
 		}
 		return config_command(3, (char *[]){ "set", "general.default_prefix", argv[2] });

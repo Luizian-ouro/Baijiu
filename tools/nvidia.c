@@ -171,7 +171,7 @@ const char *setup_nvidia(const char *prefix)
 	return "";
 }
 
-/* for "lsw status" */
+/* for "bju status" */
 char *nvidia_summary(void)
 {
 	char *ngx;

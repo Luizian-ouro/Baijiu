@@ -26,6 +26,8 @@ point_current() {
 	[ -d "$DESTDIR$PREFIX/$version/bin" ] || return 0
 	mkdir -p "$DESTDIR/usr/bin"
 	ln -sfn "$version" "$DESTDIR$PREFIX/current"
+	ln -sfn "$PREFIX/current/bin/bju" "$DESTDIR/usr/bin/bju"
+	ln -sfn "$PREFIX/current/bin/bju-session" "$DESTDIR/usr/bin/bju-session"
 	ln -sfn "$PREFIX/current/bin/lsw" "$DESTDIR/usr/bin/lsw"
 	ln -sfn "$PREFIX/current/bin/lsw-session" "$DESTDIR/usr/bin/lsw-session"
 }

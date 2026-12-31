@@ -90,7 +90,7 @@ struct address {
 
 int usage(void)
 {
-	fprintf(stderr, "lsw-net is started by the network drivers of LSW, with an interface\n");
+	fprintf(stderr, "bju-net is started by the network drivers of LSW, with an interface\n");
 	return EINVAL;
 }
 
@@ -606,7 +606,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[1], commands[i].name)) {
 			if ((!strcmp(argv[1], "frames") || !strcmp(argv[1], "capture") ||
 			     !strcmp(argv[1], "divert")) && !layer2_allowed()) {
-				fprintf(stderr, "lsw-net: layer 2 is disabled for this prefix\n");
+				fprintf(stderr, "bju-net: layer 2 is disabled for this prefix\n");
 				return EACCES;
 			}
 			return commands[i].func(argc - 2, argv + 2);

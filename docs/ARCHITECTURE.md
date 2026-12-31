@@ -29,7 +29,7 @@ scripts. Everything else with an `MZ` header (DOS programs, EFI applications,
 kernel images, drivers, ARM code) is left alone, which a `binfmt_misc` rule cannot
 do.
 
-`lsw` (`tools/lsw.c`) selects the prefix, sets up the environment and replaces
+`bju` (`tools/lsw.c`) selects the prefix, sets up the environment and replaces
 itself with Wine's loader, so no process stays in between and signals and exit
 codes work. DLLs run through `rundll32` of the right bitness: `./x.dll Entry args`.
 
@@ -302,7 +302,7 @@ counterpart here: AMD AGS, ADL, CUDA, OpenCL, the Vulkan loader and `wpcap.dll`.
 
 ### Files of a Windows that the user has (`tools/winsetup.c`)
 
-`lsw windows-setup` reads an installation medium (`iso.c`, `wim.c`, `decompress.c`) or an installed Windows (`winsource.c`) and
+`bju windows-setup` reads an installation medium (`iso.c`, `wim.c`, `decompress.c`) or an installed Windows (`winsource.c`) and
 copies fonts and libraries into the prefix. Everything in these files is seen as hostile: sizes and offsets are checked against
 the file, the SHA-1 hash of each file in an image is compared, links are not followed, and names can't lead out of a directory.
 
@@ -320,7 +320,7 @@ The files are unpacked and checked before anything in the prefix is changed. Fro
 old files and copies of the registry. Each library is loaded and registered with `regsvr32`; if one fails, it is put back
 together with what depends on it, the registry becomes what it was, and the others are registered again. In the end, the
 difference between both states of the registry is written to `windows-files/state` for `--remove`, which only undoes
-what still is as it was set up. A run that was interrupted, even with `kill -9`, is undone by the next `lsw`.
+what still is as it was set up. A run that was interrupted, even with `kill -9`, is undone by the next `bju`.
 
 In the prefix, libraries that we have too get an entry `native,builtin` in `HKCU\Software\Wine\DllOverrides`. This is an exception
 to the section above: programs then also load their own copy of such a library, even if it is from Microsoft, as they do
@@ -333,7 +333,7 @@ are those of the older version.
 
 ### Pipes of the shell
 
-In `ls | lsw program.exe | less`, the program gets a pipe of Linux as its input and one as its output. Wine reads from
+In `ls | bju program.exe | less`, the program gets a pipe of Linux as its input and one as its output. Wine reads from
 and writes to them directly, but programs do more with pipes: they look what is there without taking it, wait until something
 comes, ask how much room there is, or switch a pipe to a mode that never waits. Upstream Wine says that these are pipes, but these
 functions fail; Proton says that they are character devices, and then programs believe that they talk to a person. Python, for example,
@@ -1548,7 +1548,7 @@ the newest one. When a driver is removed, its devices get the next best one.
 An INF file can have different drivers for different versions of Windows
 (`%Maker%=Models,NTamd64.6.1,NTamd64.10.0...17763`). `setupapi.dll` compares all parts, the
 architecture, version, product type, suite and build, with the Windows version of the prefix. A package
-that needs a newer Windows than that finds no device; `lsw winecfg` can change the version.
+that needs a newer Windows than that finds no device; `bju winecfg` can change the version.
 
 Devices can be given another driver, disabled, enabled, restarted, removed and looked for again while the
 system runs. Those that have no parent, like most virtual ones, belong to a service that is started

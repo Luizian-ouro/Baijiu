@@ -321,7 +321,7 @@ check "and it says where to look" sh -c 'LSW_USB_VHCI=$2 "$1" usb attach goodhos
 check_status "detach" 0 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb detach 00
 check "the arguments of detach" grep -q "^usbip detach -p 00$" "$LSW_TEST_LOG"
 check_status "a port that is not attached" 2 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb detach 99
-check "and it points at the list" sh -c 'LSW_USB_VHCI=$2 "$1" usb detach 99 2>&1 | grep -q "see: lsw usb list"' sh "$lsw" "$tmp/vhci"
+check "and it points at the list" sh -c 'LSW_USB_VHCI=$2 "$1" usb detach 99 2>&1 | grep -q "see: bju usb list"' sh "$lsw" "$tmp/vhci"
 
 # the checks before usbip runs, so that nothing can fail silently
 check_status "usb without the tool" 3 env PATH="$tmp/empty" LSW_USB_VHCI="$tmp/vhci" "$lsw" usb attach goodhost 1-1
@@ -337,7 +337,7 @@ if [ "$(id -u)" = 0 ]; then
 	echo "SKIP usb attach without root: running as root"
 else
 	check_status "attach without root" 3 env LSW_USB_VHCI="$tmp/vhci-ro" "$lsw" usb attach goodhost 1-1
-	check "and it names the command" sh -c 'LSW_USB_VHCI=$2 "$1" usb attach goodhost 1-1 2>&1 | grep -q "sudo lsw usb attach goodhost 1-1"' sh "$lsw" "$tmp/vhci-ro"
+	check "and it names the command" sh -c 'LSW_USB_VHCI=$2 "$1" usb attach goodhost 1-1 2>&1 | grep -q "sudo bju usb attach goodhost 1-1"' sh "$lsw" "$tmp/vhci-ro"
 fi
 
 # and the usage names the other side

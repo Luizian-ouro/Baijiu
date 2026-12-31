@@ -7,7 +7,7 @@
  *
  *	proton <verb> <program> <arguments>
  *
- * "lsw steam install" makes such a directory, whose program calls "lsw proton".
+ * "bju steam install" makes such a directory, whose program calls "bju proton".
  * Lutris and Heroic start games in the same way.
  *
  * Games talk to Steam through steamclient.dll. The bridge between that and
@@ -132,7 +132,7 @@ static void make_link(const char *target, const char *name)
 	new = format("%s.%d", name, (int)getpid());
 	unlink(new);
 	if (symlink(target, new) || rename(new, name)) {
-		fprintf(stderr, "lsw: cannot create %s: %s\n", name, strerror(errno));
+		fprintf(stderr, "bju: cannot create %s: %s\n", name, strerror(errno));
 		unlink(new);
 	}
 	free(new);
@@ -188,7 +188,7 @@ static void copy_file(const char *from, const char *to)
 	times[0] = st.st_atim;
 	times[1] = st.st_mtim;
 	if (out < 0 || n < 0 || futimens(out, times) || rename(new, to)) {
-		fprintf(stderr, "lsw: cannot copy %s: %s\n", from, strerror(errno));
+		fprintf(stderr, "bju: cannot copy %s: %s\n", from, strerror(errno));
 		unlink(new);
 	}
 	if (out >= 0)
@@ -428,7 +428,7 @@ static void wait_for_others(void)
 		waitpid(pid, NULL, 0);
 }
 
-/* lsw proton <verb> program arguments... */
+/* bju proton <verb> program arguments... */
 int steam_proton(char **args)
 {
 	const char *data = getenv("STEAM_COMPAT_DATA_PATH"), *game = getenv("SteamGameId");
@@ -437,11 +437,11 @@ int steam_proton(char **args)
 	int n;
 
 	if (!data || !*data) {
-		fprintf(stderr, "lsw: STEAM_COMPAT_DATA_PATH is not set\n");
+		fprintf(stderr, "bju: STEAM_COMPAT_DATA_PATH is not set\n");
 		return 1;
 	}
 	if (!verb || (strcmp(verb, "destroyprefix") && !args[1])) {
-		fprintf(stderr, "usage: lsw proton run|waitforexitandrun|runinprefix|getcompatpath|getnativepath <program or path>\n");
+		fprintf(stderr, "usage: bju proton run|waitforexitandrun|runinprefix|getcompatpath|getnativepath <program or path>\n");
 		return 1;
 	}
 	if (!strcmp(verb, "destroyprefix"))
@@ -474,7 +474,7 @@ int steam_proton(char **args)
 	memcpy(argv + 1, args + 1, (n - 1) * sizeof(*argv));
 	add_arguments(argv, n);
 	if (strcmp(verb, "run") && strcmp(verb, "waitforexitandrun")) {
-		fprintf(stderr, "lsw: unknown verb %s\n", verb);
+		fprintf(stderr, "bju: unknown verb %s\n", verb);
 		return 1;
 	}
 
@@ -485,7 +485,7 @@ int steam_proton(char **args)
 	copy_client(prefix);
 	if (!set_bridge(data)) {
 		/* many games run without Steam, but its features are missing */
-		fprintf(stderr, "lsw: no Proton is installed, whose bridge to Steam games need; see steam://install/1493710\n");
+		fprintf(stderr, "bju: no Proton is installed, whose bridge to Steam games need; see steam://install/1493710\n");
 		exec_wine(argv + 1);
 	}
 	/* this registers Steam in the prefix, and waits for the game */
@@ -502,7 +502,7 @@ static int write_file(const char *dir, const char *name, mode_t mode, const char
 
 	ok = fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && !fchmod(fd, mode);
 	if (!ok)
-		fprintf(stderr, "lsw: cannot write %s: %s\n", path, strerror(errno));
+		fprintf(stderr, "bju: cannot write %s: %s\n", path, strerror(errno));
 	if (fd >= 0)
 		close(fd);
 	free(path);
@@ -551,7 +551,7 @@ static int install_tool(const char *dir, const char *command)
 	return 0;
 }
 
-/* lsw steam install [directory [command]] */
+/* bju steam install [directory [command]] */
 int steam_command(char **args)
 {
 	const char *home = getenv("HOME"), *dir = args[0] ? args[1] : NULL;
@@ -568,11 +568,11 @@ int steam_command(char **args)
 				return install_tool(format("%s/compatibilitytools.d", path), NULL);
 			free(path);
 		}
-		fprintf(stderr, "lsw: there is no Steam in the home directory\n");
+		fprintf(stderr, "bju: there is no Steam in the home directory\n");
 		return 1;
 	}
 	if (args[0]) {
-		fprintf(stderr, "usage: lsw steam [install [directory]]\n");
+		fprintf(stderr, "usage: bju steam [install [directory]]\n");
 		return 2;
 	}
 	proton = find_proton();

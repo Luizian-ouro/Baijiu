@@ -687,7 +687,7 @@ static void write_setting(const char *family, const char *interface, const char 
 	if (fd == -1)
 		return;
 	if (write(fd, value, strlen(value)) == -1)
-		fprintf(stderr, "lsw-net: can't set %s: %s\n", path, strerror(errno));
+		fprintf(stderr, "bju-net: can't set %s: %s\n", path, strerror(errno));
 	close(fd);
 }
 
@@ -757,7 +757,7 @@ static int is_lsw(unsigned int index)
 		return 1;
 	if (!name[0])
 		snprintf(name, sizeof(name), "%u", index);
-	fprintf(stderr, "lsw-net: refusing to inject into %s\n", name);
+	fprintf(stderr, "bju-net: refusing to inject into %s\n", name);
 	return 0;
 }
 
@@ -789,7 +789,7 @@ static struct tun *open_tun(unsigned int target)
 		int err = redirect(tun->index, target);
 
 		if (err) {
-			fprintf(stderr, "lsw-net: packets for interface %u come from another one: %s\n", target, strerror(err));
+			fprintf(stderr, "bju-net: packets for interface %u come from another one: %s\n", target, strerror(err));
 			tun->index = 0;
 		}
 	}
@@ -882,7 +882,7 @@ static void receive_packet(int hook, unsigned int index, const uint8_t *data, un
 	if (tun != &tuns[0])
 		expect(data, size);
 	if (write(tun->fd, data, size) == -1 && errno != EAGAIN)
-		fprintf(stderr, "lsw-net: can't deliver a packet: %s\n", strerror(errno));
+		fprintf(stderr, "bju-net: can't deliver a packet: %s\n", strerror(errno));
 }
 
 static void inject(int hook, unsigned int in_index, unsigned int out_index, const uint8_t *data, unsigned int size)

@@ -88,7 +88,7 @@ static char *aprintf(const char *fmt, ...)
 
 	va_start(ap, fmt);
 	if (vasprintf(&s, fmt, ap) < 0) {
-		fputs("lsw-session: out of memory\n", stderr);
+		fputs("bju-session: out of memory\n", stderr);
 		exit(3);
 	}
 	va_end(ap);
@@ -99,7 +99,7 @@ static void __attribute__((noreturn, format(printf, 2, 3))) fail(int status, con
 {
 	va_list ap;
 
-	fputs("lsw-session: ", stderr);
+	fputs("bju-session: ", stderr);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
@@ -113,7 +113,7 @@ static void note(const char *fmt, ...)
 {
 	va_list ap;
 
-	fputs("lsw-session: ", stderr);
+	fputs("bju-session: ", stderr);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);

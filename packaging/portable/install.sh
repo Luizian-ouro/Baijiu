@@ -71,7 +71,7 @@ if [ "$uninstall" = 1 ]; then
 	exit 0
 fi
 
-[ -x "$here/bin/lsw" ] || { echo "$0: $here/bin/lsw is missing; unpack the bundle completely" >&2; exit 2; }
+[ -x "$here/bin/bju" ] || { echo "$0: $here/bin/bju is missing; unpack the bundle completely" >&2; exit 2; }
 [ -x "$here/bin/baijiu" ] || { echo "$0: $here/bin/baijiu is missing" >&2; exit 2; }
 
 mkdir -p "$prefix" "$bindir"
@@ -102,14 +102,14 @@ if [ "$session" = 1 ] && command -v systemctl >/dev/null 2>&1; then
 	mkdir -p "$unitdir"
 	prefixes=${XDG_DATA_HOME:-$HOME/.local/share}/lsw/prefixes
 	sed -e "s|@ROOT@|$prefix/current|g" \
-	    -e "s|@EXEC@|$prefix/current/bin/lsw-session|g" \
+	    -e "s|@EXEC@|$prefix/current/bin/bju-session|g" \
 	    -e "s|@PREFIXES@|$prefixes|g" \
 		"$here/lsw-session@.service.in" > "$unitdir/$unit"
 	if systemctl --user daemon-reload >/dev/null 2>&1 &&
 	   systemctl --user enable lsw-session@default >/dev/null 2>&1; then
 		echo "a session will start with your login (systemctl --user status lsw-session@default)"
 	else
-		echo "could not enable the user unit; run: $prefix/current/bin/lsw-session --prefix ~/.local/share/lsw/prefixes/default --idle-timeout 600 --foreground &"
+		echo "could not enable the user unit; run: $prefix/current/bin/bju-session --prefix ~/.local/share/lsw/prefixes/default --idle-timeout 600 --foreground &"
 	fi
 fi
 

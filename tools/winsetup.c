@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 /*
- * lsw windows-setup - take files of a Windows that the user has into the prefix
+ * bju windows-setup - take files of a Windows that the user has into the prefix
  *
  * The core of Windows can't run here, because it talks to its kernel through
  * interfaces that change with each version.  Libraries above it can, and fonts are
@@ -144,7 +144,7 @@ static int __attribute__((format(printf, 1, 2))) complain(const char *fmt, ...)
 	va_list ap;
 
 	fflush(stdout);
-	fputs("lsw: ", stderr);
+	fputs("bju: ", stderr);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
@@ -527,7 +527,7 @@ static int choose(char **names)
 			continue;
 		name = format("%s%s", *names, strchr(*names, '.') ? "" : ".dll");
 		if (strpbrk(name, "/\\*?[ +") || !*names[0]) {
-			failed = complain("%s is neither a group nor the name of a file, see lsw windows-setup --list", *names);
+			failed = complain("%s is neither a group nor the name of a file, see bju windows-setup --list", *names);
 		} else if ((why = forbidden(name))) {
 			failed = complain("%s always stays that of LSW: it %s", name, why);
 		} else {
@@ -1189,7 +1189,7 @@ static int wait_until_idle(int seconds)
 	code = run(NULL, "-w", seconds);
 	if (code == RUN_INTERRUPTED)
 		return complain("interrupted");
-	return code || !run(NULL, "-k0", 10) ? complain("programs are running in the prefix; \"lsw kill\" ends them") : 0;
+	return code || !run(NULL, "-k0", 10) ? complain("programs are running in the prefix; \"bju kill\" ends them") : 0;
 }
 
 /* creates the prefix, or lets a new version of LSW update it */
@@ -2275,7 +2275,7 @@ out:
 	at_work = 0;
 }
 
-/* a few words for "lsw status", or NULL */
+/* a few words for "bju status", or NULL */
 char *windows_files_summary(void)
 {
 	char *text = NULL;
@@ -2285,7 +2285,7 @@ char *windows_files_summary(void)
 	if (read_state() < 0)
 		return format("their list in the prefix is damaged");
 	if (state.count)
-		text = format("%zu files of %s, see lsw windows-setup --status", state.count, state.windows);
+		text = format("%zu files of %s, see bju windows-setup --status", state.count, state.windows);
 	return text;
 }
 
@@ -2369,13 +2369,13 @@ static int install(const char *path, const char *edition, char **names, int dry_
 		ignore_signals();
 		printf("Putting back what was changed.\n");
 		if (read_state() < 0 || roll_back())
-			complain("this can be tried again with lsw windows-setup --remove");
+			complain("this can be tried again with bju windows-setup --remove");
 		return failed;
 	}
 	remove_tree(dir);
 	for (i = count = 0; i < item_count; i++)
 		count += !items[i].problem && items[i].kind != TEXTS;
-	printf("%u files are set up; \"lsw windows-setup --remove\" puts back what was there before.\n", count);
+	printf("%u files are set up; \"bju windows-setup --remove\" puts back what was there before.\n", count);
 	for (i = 0; i < item_count; i++)
 		before -= items[i].problem && items[i].kind != TEXTS;
 	if (before)
@@ -2385,7 +2385,7 @@ static int install(const char *path, const char *edition, char **names, int dry_
 
 static int usage(void)
 {
-	fputs("usage: lsw windows-setup [options] medium [group or file...]\n"
+	fputs("usage: bju windows-setup [options] medium [group or file...]\n"
 	      "\n"
 	      "Sets up fonts and libraries of a Windows that you have in the prefix.  The medium is an .iso, a\n"
 	      "drive with it, a file install.wim, .esd or .swm, or a directory with an installed Windows.\n"

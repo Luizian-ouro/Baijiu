@@ -15,13 +15,15 @@ sed "s/@VERSION@/$version/" "$top/packaging/dkms.conf.in" > "$src/dkms.conf"
 # building into a staging directory -- so that they are the ones of the version
 # that is in use, whichever that is.
 make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="${LSW_TARGET:-$PREFIX}/current" LSW_VERSION="$version"
-install -D -m 755 "$OBJ/tools/lsw" "$bindir/lsw"
-install -D -m 755 "$OBJ/tools/lsw-session" "$bindir/lsw-session"
+install -D -m 755 "$OBJ/tools/bju" "$bindir/bju"
+install -D -m 755 "$OBJ/tools/bju-session" "$bindir/bju-session"
+ln -sfn bju "$bindir/lsw"
+ln -sfn bju-session "$bindir/lsw-session"
 install -D -m 644 "$top/packaging/lsw-session@.service" "$DESTDIR/usr/lib/systemd/user/lsw-session@.service"
 install -D -m 644 "$top/packaging/modules-load.conf" "$DESTDIR/usr/lib/modules-load.d/lsw.conf"
-install -D -m 644 "$top/packaging/lsw.desktop" "$DESTDIR/usr/share/applications/lsw.desktop"
+install -D -m 644 "$top/packaging/bju.desktop" "$DESTDIR/usr/share/applications/bju.desktop"
 # Steam looks there for compatibility tools
-env -u LSW_ROOT "$OBJ/tools/lsw" steam install "$DESTDIR/usr/share/steam/compatibilitytools.d" /usr/bin/lsw >/dev/null
+env -u LSW_ROOT "$OBJ/tools/bju" steam install "$DESTDIR/usr/share/steam/compatibilitytools.d" /usr/bin/bju >/dev/null
 
 # when building a package, that is all; its scripts do the rest
 if [ -n "$DESTDIR" ]; then

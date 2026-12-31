@@ -22,17 +22,18 @@ install_versioned make -C "$OBJ/wine" install-lib ${STRIP:+INSTALL_PROGRAM_FLAGS
 # Network drivers need it to make their adapters.  Users in the group NET_GROUP
 # can do so then, and with that change where the traffic of this machine goes.
 # A new version is for the same group as the old one.
-make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="$PREFIX" "$OBJ/tools/lsw-net" >/dev/null
-if [ -z "$NET_GROUP" ] && [ -n "$(getcap "$root/bin/lsw-net" 2>/dev/null)" ]; then
-	NET_GROUP=$(stat -c %G "$root/bin/lsw-net")
+make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="$PREFIX" "$OBJ/tools/bju-net" >/dev/null
+if [ -z "$NET_GROUP" ] && [ -n "$(getcap "$root/bin/bju-net" 2>/dev/null)" ]; then
+	NET_GROUP=$(stat -c %G "$root/bin/bju-net")
 fi
-rm -f "$root/bin/lsw-net"
-install -m 755 "$OBJ/tools/lsw-net" "$root/bin/lsw-net"
+rm -f "$root/bin/bju-net"
+install -m 755 "$OBJ/tools/bju-net" "$root/bin/bju-net"
 if [ -n "$NET_GROUP" ]; then
-	chown "root:$NET_GROUP" "$root/bin/lsw-net"
-	chmod 750 "$root/bin/lsw-net"
-	setcap cap_net_admin,cap_net_raw,cap_bpf+ep "$root/bin/lsw-net"
+	chown "root:$NET_GROUP" "$root/bin/bju-net"
+	chmod 750 "$root/bin/bju-net"
+	setcap cap_net_admin,cap_net_raw,cap_bpf+ep "$root/bin/bju-net"
 fi
+ln -sfn bju-net "$root/bin/lsw-net"
 
 # the command that runs a Linux program from a Windows shell
 for arch in 32 64; do

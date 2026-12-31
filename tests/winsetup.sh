@@ -206,7 +206,7 @@ says "says so" "none of its editions is for x86 processors"
 before=$(contents)
 touch prefix/running
 run 1 "programs are running" win.iso
-says "how to end them" '"lsw kill" ends them'
+says "how to end them" '"bju kill" ends them'
 rm prefix/running
 [ "$(contents)" = "$before" ]
 result "and nothing has changed" $? "$(diff <(echo "$before") <(contents))"
