@@ -13,6 +13,22 @@ $ ./library.dll ExportedFunction arguments
 *[A video of two minutes](docs/demo/lsw-demo.mp4), of LSW, which this is a fork of: the module, programs,
 a driver, Direct3D 9, 11 and 12. [How it was recorded](docs/demo/README.md)*
 
+<p align="center">
+  <a href="https://github.com/Luizian-ouro/Baijiu/actions/workflows/ci.yml?query=event%3Aschedule">
+    <img alt="nightly" src="https://img.shields.io/github/actions/workflow/status/Luizian-ouro/Baijiu/ci.yml?branch=main&event=schedule&label=nightly&style=for-the-badge&logo=linux&logoColor=white">
+  </a>
+  <a href="https://github.com/Luizian-ouro/Baijiu/actions/workflows/ci.yml?query=event%3Aworkflow_dispatch">
+    <img alt="nightly, started by hand" src="https://img.shields.io/github/actions/workflow/status/Luizian-ouro/Baijiu/ci.yml?branch=main&event=workflow_dispatch&label=manual%20nightly&style=for-the-badge">
+  </a>
+  <a href="https://github.com/Luizian-ouro/Baijiu/actions/workflows/ci.yml">
+    <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Luizian-ouro/Baijiu/ci.yml?branch=main&label=CI&style=for-the-badge">
+  </a>
+</p>
+
+*The nightly runs at 03:00 UTC: the kernel module and its tests, the Windows suite and the session test
+in QEMU, `make install`, and the portable bundle. [Start it by hand](https://github.com/Luizian-ouro/Baijiu/actions/workflows/ci.yml)
+when a change needs the emulator before the next night.*
+
 Baijiu began as a fork of [LSW](https://github.com/simonsickle/LSW), and the engine is LSW's, with its
 names: the module is `lsw.ko`, the command is `lsw`, the Wine patches are the same series. It goes its
 own way from there — it does not follow upstream and nothing here is sent back — and what it adds is the
@@ -115,6 +131,11 @@ one in use; `/usr/bin/lsw` follows that link. An install that fails leaves the p
 in the prefixes that no session is using, and removes the version that nothing uses any more;
 `lsw update --check` says whether what is installed is what the sources pin, `lsw update --version <v>`
 switches to another version that is installed. `sudo make uninstall` removes all of them.
+
+To install without root, for one user, build the tree and run `scripts/package-portable.sh`: it
+writes a relocatable tarball that is unpacked under `~/.local/share/baijiu` and needs no system
+paths. `docs/PACKAGING.md` describes what it contains and what it cannot do without the kernel
+module.
 
 ## Using it
 
