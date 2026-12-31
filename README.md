@@ -74,7 +74,7 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
   adapters, and `lsw net status` says what is there
 * **a lifecycle**: `/opt/lsw/<version>` with `current` as a link, `lsw update [--check|--version]`,
   tarballs whose SHA-256 is checked before they are unpacked, and `uninstall.sh --force`
-* **diagnosis**: `lsw doctor`, twelve checks with `--json`, and `lsw version` with the pins
+* **diagnosis**: `lsw doctor`, twelve checks with `--json`, `lsw version` with the pins, and `lsw trace` for the prefix's processes, driver hosts and kernel messages
 * **two things the engine had only on paper**: `max_user_mb` covers reply buffers now and is exact,
   and `lsw-net` refuses to put a packet on an interface that LSW did not make
 * **CI**, and [docs/PARITY.md](docs/PARITY.md): every capability of WSL next to what this fork does,
@@ -168,6 +168,8 @@ lsw net status                          interfaces, routes, name servers, helper
 lsw mounts                              the drives, from both sides
 lsw path --linux 'C:\windows'           the same file, named for the other side
 lsw doctor                              what works and what does not
+lsw trace                               the processes, driver hosts and kernel messages
+lsw trace --channels +relay -- app.exe  run a program with those WINEDEBUG channels
 ```
 
 `LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
@@ -415,7 +417,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session, `service`, `trace` |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, signals |
 | `tests/path.sh` | `lsw mounts` and `lsw path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `lsw net status` |

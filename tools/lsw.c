@@ -2745,6 +2745,9 @@ static void usage(FILE *out)
 		"       lsw wine arguments...   run Wine tools in the prefix, e.g. lsw wine winecfg\n"
 		"       lsw service list|start NAME|stop NAME|query NAME\n"
 		"                               the services of the prefix, through sc\n"
+		"       lsw trace [--json] [--channels LIST] [-- PROGRAM ...]\n"
+		"                               processes, driver hosts and kernel messages; with --,\n"
+		"                               run PROGRAM with those WINEDEBUG channels\n"
 		"       lsw kill                end everything running in the prefix\n"
 		"       lsw steam install       let Steam run games with LSW\n"
 		"       lsw windows-setup medium.iso\n"
@@ -2818,6 +2821,229 @@ static int service_command(int argc, char **argv)
 	for (i = 0; i < argc; i++)
 		args[i + 1] = argv[i];
 	exec_wine(args);
+}
+
+/* ---- tracing ------------------------------------------------------- */
+
+struct traced {
+	int pid;
+	const char *kind;
+	char command[4096];
+};
+
+static ssize_t read_proc_file(int pid, const char *name, char *buf, size_t size)
+{
+	char *path = format("/proc/%d/%s", pid, name);
+	ssize_t got;
+	int fd;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	free(path);
+	if (fd < 0)
+		return -1;
+	got = read(fd, buf, size - 1);
+	close(fd);
+	if (got < 0)
+		return -1;
+	buf[got] = 0;
+	return got;
+}
+
+static void json_string(FILE *out, const char *text)
+{
+	fputc('"', out);
+	for (; *text; text++) {
+		unsigned char c = *text;
+
+		if (c == '"' || c == '\\')
+			fprintf(out, "\\%c", c);
+		else if (c == '\n')
+			fputs("\\n", out);
+		else if (c == '\t')
+			fputs("\\t", out);
+		else if (c < 0x20)
+			fprintf(out, "\\u%04x", c);
+		else
+			fputc(c, out);
+	}
+	fputc('"', out);
+}
+
+/* a driver host is winedevice.exe; the service manager and its hosts follow */
+static const char *process_kind(const char *cmdline)
+{
+	static char name[128];
+	size_t i = 0;
+
+	while (cmdline[i] && cmdline[i] != ' ' && i < sizeof(name) - 1) {
+		name[i] = cmdline[i];
+		i++;
+	}
+	name[i] = 0;
+	{
+		const char *base = strrchr(name, '\\'), *slash = strrchr(name, '/');
+
+		if (slash && (!base || slash > base))
+			base = slash;
+		if (base)
+			memmove(name, base + 1, strlen(base + 1) + 1);
+	}
+	if (!strcasecmp(name, "winedevice.exe"))
+		return "driver";
+	if (!strcasecmp(name, "services.exe") || !strcasecmp(name, "svchost.exe") ||
+	    !strcasecmp(name, "rpcss.exe") || !strcasecmp(name, "plugplay.exe"))
+		return "services";
+	if (!strcasecmp(name, "explorer.exe") || !strcasecmp(name, "winlogon.exe"))
+		return "shell";
+	return "program";
+}
+
+static int trace_processes(const char *prefix, struct traced *out, int max)
+{
+	DIR *dir = opendir("/proc");
+	struct dirent *entry;
+	char *want = format("WINEPREFIX=%s", prefix);
+	int count = 0;
+
+	if (!dir) {
+		free(want);
+		return 0;
+	}
+	while ((entry = readdir(dir)) && count < max) {
+		char *env, *cmd;
+		ssize_t env_size, cmd_size;
+		int pid;
+
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			continue;
+		pid = atoi(entry->d_name);
+		if (pid == getpid())
+			continue;
+		env = malloc(256 * 1024);
+		if (!env)
+			break;
+		env_size = read_proc_file(pid, "environ", env, 256 * 1024);
+		if (env_size > 0 && memmem(env, env_size, want, strlen(want) + 1)) {
+			cmd = malloc(4096);
+			if (cmd) {
+				cmd_size = read_proc_file(pid, "cmdline", cmd, 4096);
+				if (cmd_size > 0) {
+					ssize_t i;
+
+					for (i = 0; i < cmd_size; i++)
+						if (!cmd[i])
+							cmd[i] = ' ';
+					out[count].pid = pid;
+					out[count].kind = process_kind(cmd);
+					snprintf(out[count].command, sizeof(out[count].command), "%s", cmd);
+					count++;
+				}
+				free(cmd);
+			}
+		}
+		free(env);
+	}
+	closedir(dir);
+	free(want);
+	return count;
+}
+
+static void trace_messages(const char *text, int json)
+{
+	char *copy = strdup(text ? text : ""), *line, *save = NULL;
+	int any = 0, first = 1;
+
+	if (json)
+		fputs("[", stdout);
+	for (line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+		if (!strstr(line, "lsw") && !strstr(line, "LSW"))
+			continue;
+		any = 1;
+		if (json) {
+			if (!first)
+				fputc(',', stdout);
+			json_string(stdout, line);
+			first = 0;
+		} else {
+			printf("  %s\n", line);
+		}
+	}
+	if (json)
+		fputs("]", stdout);
+	else if (!any)
+		printf("  (none)\n");
+	free(copy);
+}
+
+/* What the prefix is doing, or a program with the tracing channels. */
+static int trace_command(int argc, char **argv)
+{
+	const char *prefix = prefix_path(), *channels = NULL;
+	struct traced *procs;
+	char *dmesg;
+	int json = 0, status = 0, count, i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--json")) {
+			json = 1;
+		} else if (!strcmp(argv[i], "--channels") && i + 1 < argc) {
+			channels = argv[++i];
+		} else if (!strcmp(argv[i], "--")) {
+			if (i + 1 >= argc)
+				return USAGE_ERROR;
+			if (channels)
+				setenv("WINEDEBUG", channels, 1);
+			else if (!getenv("WINEDEBUG"))
+				setenv("WINEDEBUG", "+err,+warn,+fixme", 1);
+			exec_wine(argv + i + 1);
+		} else {
+			return USAGE_ERROR;
+		}
+	}
+	if (channels)
+		return USAGE_ERROR;
+
+	procs = calloc(64, sizeof(*procs));
+	if (!procs)
+		die("out of memory");
+	count = trace_processes(prefix, procs, 64);
+	dmesg = capture_tool((char *[]){ "dmesg", "--level=err,warn", NULL }, &status);
+
+	if (json) {
+		printf("{\"prefix\":");
+		json_string(stdout, prefix);
+		printf(",\"module\":%s,\"processes\":[",
+		       access("/dev/lsw", F_OK) == 0 ? "true" : "false");
+		for (i = 0; i < count; i++) {
+			if (i)
+				fputc(',', stdout);
+			printf("{\"pid\":%d,\"kind\":", procs[i].pid);
+			json_string(stdout, procs[i].kind);
+			printf(",\"command\":");
+			json_string(stdout, procs[i].command);
+			fputc('}', stdout);
+		}
+		printf("],\"messages\":");
+		trace_messages(status == 0 ? dmesg : "", 1);
+		printf("}\n");
+	} else {
+		printf("prefix:   %s\n", prefix);
+		printf("module:   %s\n", access("/dev/lsw", F_OK) == 0 ? "/dev/lsw" :
+		       "no /dev/lsw; programs run with ntsync or wineserver");
+		printf("processes:\n");
+		for (i = 0; i < count; i++)
+			printf("  %d %-8s %s\n", procs[i].pid, procs[i].kind, procs[i].command);
+		if (!count)
+			printf("  (none)\n");
+		printf("kernel messages for lsw:\n");
+		if (status == 0)
+			trace_messages(dmesg, 0);
+		else
+			printf("  (dmesg is not readable)\n");
+	}
+	free(dmesg);
+	free(procs);
+	return OK;
 }
 
 int main(int argc, char **argv)
@@ -2958,6 +3184,8 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(cmd, "service"))
 		return service_command(argc - 2, argv + 2);
+	if (!strcmp(cmd, "trace"))
+		return trace_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "wine")) {
 		if (argc < 3)
 			die("what should wine run?");

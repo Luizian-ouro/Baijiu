@@ -74,6 +74,7 @@ export LSW_TEST_LOG=$tmp/log
 mkdir -p "$tmp_bin" "$XDG_RUNTIME_DIR" "$LSW_ROOT/bin" "$LSW_ROOT/share/lsw"
 cp "$top/scripts/versions.sh" "$LSW_ROOT/share/lsw/versions.sh"
 : > "$LSW_TEST_LOG"
+: > "$LSW_TEST_LOG.env"
 
 # a prefix, as wineboot makes one
 cat > "$LSW_ROOT/bin/wineboot" <<'EOF'
@@ -88,6 +89,7 @@ EOF
 cat > "$LSW_ROOT/bin/wine" <<'EOF'
 #!/bin/sh
 echo "wine $*" >> "$LSW_TEST_LOG"
+[ -n "$WINEDEBUG" ] && echo "$WINEDEBUG" >> "$LSW_TEST_LOG.env"
 case $1 in
 *services.exe) exec sleep 1000 ;;
 esac
@@ -236,6 +238,29 @@ check "it runs sc config" grep -q "^wine sc config Spooler start= demand$" "$LSW
 check_status "no subcommand" 1 "$lsw" service
 check_status "an unknown one" 1 "$lsw" service nope
 check_status "start without a name" 1 "$lsw" service start
+
+# ---- tracing --------------------------------------------------------
+
+check_status "trace" 0 "$lsw" trace
+check "trace names the prefix" sh -c '"$1" trace | grep -q "^prefix:"' sh "$lsw"
+check_status "trace --json" 0 "$lsw" trace --json
+check "the JSON has a prefix" sh -c '"$1" trace --json | grep -q "\"prefix\":"' sh "$lsw"
+check "the JSON is one line" test "$("$lsw" trace --json | wc -l)" = 1
+check_status "channels need a program" 1 "$lsw" trace --channels +relay
+check_status "an argument that is not one" 1 "$lsw" trace nope
+check_status "a program with channels" 0 "$lsw" trace --channels +relay -- cmd
+check "the channels reach wine" grep -q '^+relay$' "$LSW_TEST_LOG.env"
+
+# a process that belongs to a prefix is listed with what it is
+pref=$tmp/trace-prefix
+mkdir -p "$pref"
+WINEPREFIX=$pref bash -c 'exec -a "C:\windows\system32\winedevice.exe" sleep 5' &
+trace_pid=$!
+sleep 0.2
+check "a driver host is listed" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -q "driver .*winedevice.exe"' sh "$pref" "$lsw"
+check "and it is in the JSON" sh -c 'LSW_PREFIX=$1 "$2" trace --json | grep -q "\"kind\":\"driver\""' sh "$pref" "$lsw"
+kill "$trace_pid" 2>/dev/null
+wait "$trace_pid" 2>/dev/null
 
 # ---- export and import ----------------------------------------------
 
