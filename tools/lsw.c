@@ -1793,10 +1793,11 @@ static void net_routes(void)
 	free(out);
 }
 
-/* And the name servers that the resolver uses. */
+/* And the name servers that the resolver uses, and who applies them. */
 static void net_dns(void)
 {
-	char *out = capture_tool((char *[]){ "resolvectl", "dns", NULL }, NULL);
+	int status = -1;
+	char *out = capture_tool((char *[]){ "resolvectl", "dns", NULL }, &status);
 	char *save = NULL, *line = strtok_r(out, "\n", &save);
 	int found = 0;
 
@@ -1813,6 +1814,10 @@ static void net_dns(void)
 	}
 	if (!found)
 		printf("  (none)\n");
+	if (status == 0)
+		printf("  resolver: systemd-resolved; name servers that drivers set are applied\n");
+	else
+		printf("  resolver: Linux's own; name servers that drivers set are shown, not used\n");
 	free(out);
 }
 

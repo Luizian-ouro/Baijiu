@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync handles closing iocp sockets alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display clipboard wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk ddi ci audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor scsi vdisk stdio toast notify msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
+tests=${*:-exec console sync handles closing iocp sockets loopback alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display clipboard wic api times propsys listgroup tasks files unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk ddi ci audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor scsi vdisk stdio toast notify msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -289,6 +289,41 @@ for t in $tests; do
 		for a in 64 32; do
 			check notify$a 0 "0 failures" "$bin/notify$a.exe"
 		done
+		;;
+	loopback)
+		# the loopback interface is Linux's: a server of one side answers the
+		# other at 127.0.0.1, without forwarding
+		[ -f "$bin/loopback64.exe" ] || { echo "SKIP loopback"; continue; }
+		command -v python3 > /dev/null || { echo "SKIP loopback, no python3"; continue; }
+		portfile=/tmp/lsw-loopback.$$
+		rm -f "$portfile"
+		"$bin/loopback64.exe" server "$portfile" >/dev/null 2>&1 &
+		win_pid=$!
+		for i in $(seq 100); do [ -s "$portfile" ] && break; sleep 0.1; done
+		if [ -s "$portfile" ]; then
+			check "a Windows server from Linux" 0 "loopback ok" \
+				python3 "$top/tests/win/loopback.py" client "$(cat "$portfile")"
+		else
+			echo "FAIL a Windows server from Linux (no port)"; status=1
+		fi
+		kill "$win_pid" 2> /dev/null
+		wait "$win_pid" 2> /dev/null
+		rm -f "$portfile"
+		python3 "$top/tests/win/loopback.py" server "$portfile" 2 >/dev/null 2>&1 &
+		lin_pid=$!
+		for i in $(seq 100); do [ -s "$portfile" ] && break; sleep 0.1; done
+		if [ -s "$portfile" ]; then
+			port=$(cat "$portfile")
+			for a in 64 32; do
+				check "a Linux server from Windows ($a-bit)" 0 "loopback ok" \
+					"$bin/loopback$a.exe" client "$port"
+			done
+		else
+			echo "FAIL a Linux server from Windows (no port)"; status=1
+		fi
+		kill "$lin_pid" 2> /dev/null
+		wait "$lin_pid" 2> /dev/null
+		rm -f "$portfile"
 		;;
 	toast)
 		# notifications: with a program that plays the desktop's part, and in windows of their own

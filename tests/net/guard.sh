@@ -144,6 +144,7 @@ check "the route of lsw" sh -c '"$1" net status | grep -q "dev lsw0 proto 76"' s
 check "no other route" sh -c '"$1" net status | grep -q "dev wlan0" && exit 1
 	exit 0' sh "$lsw"
 check "the name server" sh -c '"$1" net status | grep -q "192.168.1.1"' sh "$lsw"
+check "the resolver" sh -c '"$1" net status | grep -q "^  resolver: systemd-resolved"' sh "$lsw"
 check "the helper" sh -c '"$1" net status | grep -q "lsw-net helpers"' sh "$lsw"
 check "the usage of something else" sh -c '"$1" net nonsense; test $? = 1' sh "$lsw"
 
