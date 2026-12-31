@@ -46,13 +46,13 @@ done
 
 apps=${XDG_DATA_HOME:-$HOME/.local/share}/applications
 unitdir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
-unit=baijiu-session@.service
+unit=lsw-session@.service
 desktop_file=$apps/baijiu.desktop
 mimes="application/x-ms-dos-executable application/x-msdownload application/vnd.microsoft.portable-executable"
 
 if [ "$uninstall" = 1 ]; then
 	if command -v systemctl >/dev/null 2>&1; then
-		systemctl --user disable --now baijiu-session@default >/dev/null 2>&1 || true
+		systemctl --user disable --now lsw-session@default >/dev/null 2>&1 || true
 	fi
 	rm -f "$unitdir/$unit" "$desktop_file"
 	if [ -L "$bindir/baijiu" ] &&
@@ -100,11 +100,14 @@ fi
 
 if [ "$session" = 1 ] && command -v systemctl >/dev/null 2>&1; then
 	mkdir -p "$unitdir"
-	sed -e "s|@ROOT@|$prefix/current|g" -e "s|@EXEC@|$prefix/current/bin/lsw-session|g" \
-		"$here/baijiu-session@.service.in" > "$unitdir/$unit"
+	prefixes=${XDG_DATA_HOME:-$HOME/.local/share}/lsw/prefixes
+	sed -e "s|@ROOT@|$prefix/current|g" \
+	    -e "s|@EXEC@|$prefix/current/bin/lsw-session|g" \
+	    -e "s|@PREFIXES@|$prefixes|g" \
+		"$here/lsw-session@.service.in" > "$unitdir/$unit"
 	if systemctl --user daemon-reload >/dev/null 2>&1 &&
-	   systemctl --user enable baijiu-session@default >/dev/null 2>&1; then
-		echo "a session will start with your login (systemctl --user status baijiu-session@default)"
+	   systemctl --user enable lsw-session@default >/dev/null 2>&1; then
+		echo "a session will start with your login (systemctl --user status lsw-session@default)"
 	else
 		echo "could not enable the user unit; run: $prefix/current/bin/lsw-session --prefix ~/.local/share/lsw/prefixes/default --idle-timeout 600 --foreground &"
 	fi

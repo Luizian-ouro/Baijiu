@@ -39,7 +39,7 @@ baijiu-<version>/
 	share/lsw/      versions.sh, so `lsw version` says what it is
 	LICENSES/
 	install.sh      per-user install and uninstall
-	baijiu.desktop.in, baijiu-session@.service.in
+	baijiu.desktop.in, lsw-session@.service.in
 	README
 ```
 
@@ -58,7 +58,8 @@ That copies the tree to `~/.local/share/baijiu/<version>`, points
 `~/.local/share/baijiu/current` at it, links `~/.local/bin/baijiu` to the
 wrapper, installs `baijiu.desktop` with the `.exe` MIME types and makes it the
 handler for them, and installs and enables a `systemd --user` unit
-`baijiu-session@default` that keeps the default prefix up.  Options:
+`lsw-session@default` that keeps the default prefix up.  The unit has the name
+`lsw` itself uses, so `baijiu session start` finds it.  Options:
 `--prefix DIR`, `--bin DIR`, `--no-desktop`, `--no-session`.
 
 Use it as the command, or from the file manager:
@@ -73,6 +74,25 @@ baijiu status
 Prefixes are the same as a system installation's:
 `~/.local/share/lsw/prefixes/<name>`, and `LSW_PREFIX`/`WINEPREFIX` choose one
 per program.
+
+### Compatibility
+
+The bundle is relocatable, but it is not distribution-neutral: Wine's Unix
+modules link the libraries of the machine that built it (`glibc`, `libxml2`,
+`libicuuc`, `libpulsecommon`, and so on).  A bundle built on Arch/CachyOS runs
+on systems with those sonames; for a wider audience, build it on the oldest
+distribution you support or in a container.  This is why the release is
+`x86_64` only and names no distribution.
+
+Direct3D needs the DXVK/vkd3d-proton that the build had; without `make d3d` a
+bundle falls back to Wine's OpenGL.  `unix.exe`, for running Linux programs
+from a Windows shell, is built by `make test-programs` (`tests/win`), not by
+`make`; a bundle without that step leaves it out.
+
+`lsw status` exits 1 and `lsw doctor` exits 2 when the kernel module is not
+loaded, which is normal for a bundle; they are diagnostic, not a failed
+install.  `lsw session start` needs the prefix to exist: `baijiu create
+default` makes it, and the enabled user unit also makes it at login.
 
 ### What the bundle does not do
 

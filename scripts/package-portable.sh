@@ -55,13 +55,19 @@ rm -rf "$work"
 mkdir -p "$work"
 cp -a "$tree/." "$work/"
 rmdir "$work/opt" 2>/dev/null || true	# left by install_versioned
+# an empty dxvk/ or nvapi/ makes lsw status say that they are there
+for d in dxvk nvapi; do
+	[ -d "$work/lib/wine/$d" ] && find "$work/lib/wine/$d" -depth -type d -empty -delete
+done
+[ -f "$work/share/lsw/unix64.exe" ] ||
+	echo "note: unix.exe is not in this tree; build tests/win before staging to include it" >&2
 
 install -m 755 "$top/packaging/portable/baijiu" "$work/bin/baijiu"
 sed "s|@VERSION@|$version|g" "$top/packaging/portable/install.sh" > "$work/install.sh"
 chmod 755 "$work/install.sh"
 install -m 644 "$top/packaging/portable/baijiu.desktop.in" "$work/baijiu.desktop.in"
-install -m 644 "$top/packaging/portable/baijiu-session@.service.in" "$work/baijiu-session@.service.in"
-sed "s|@VERSION@|$version|g" "$top/packaging/portable/README" > "$work/README"
+install -m 644 "$top/packaging/portable/lsw-session@.service.in" "$work/lsw-session@.service.in"
+sed -e "s|@VERSION@|$version|g" -e "s|@HOST@|$(uname -srm)|g" "$top/packaging/portable/README" > "$work/README"
 
 mkdir -p "$work/LICENSES"
 for pair in \
@@ -80,6 +86,24 @@ done
 for f in "$work"/share/wine/fonts/LICENSE.*; do
 	[ -f "$f" ] && cp "$f" "$work/LICENSES/${f##*/}"
 done
+
+# what the LGPLs ask for: where each piece came from, and where the pins are
+{
+	echo "Baijiu $version"
+	echo "Wine:          $WINE_URL $WINE_REV"
+	echo "DXVK:          $DXVK_URL $DXVK_REV"
+	echo "vkd3d-proton:  $VKD3D_URL $VKD3D_REV"
+	echo "dxvk-nvapi:    $NVAPI_URL $NVAPI_REV"
+	echo "KMDF:          $KMDF_URL $KMDF_REV"
+	echo "wine-mono:     $WINEHQ/$MONO"
+	echo "wine-gecko:    $WINEHQ/$GECKO32 and $WINEHQ/$GECKO64"
+	echo "ICU:           $PROTON_RAW/$ICU32 and $PROTON_RAW/$ICU64"
+	echo "Liberation:    $LIBERATION"
+	echo "Uno icons:     $ICONS_RAW/$ICONS"
+	echo
+	echo "The SHA-256 of each tarball and the revision of each clone are in"
+	echo "share/lsw/versions.sh; the Wine patches are in the source repository."
+} > "$work/LICENSES/SOURCES.txt"
 
 rm -rf "$out/baijiu-$version"
 mv "$work" "$out/baijiu-$version"

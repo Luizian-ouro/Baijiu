@@ -50,6 +50,7 @@ check "the launcher is there" test -x "$out/baijiu-$version/bin/baijiu"
 check "and install.sh" test -x "$out/baijiu-$version/install.sh"
 check "and Wine" test -x "$out/baijiu-$version/bin/wine"
 check "and the licences" test -f "$out/baijiu-$version/LICENSES/Wine-LGPL-2.1"
+check "and the sources list" test -f "$out/baijiu-$version/LICENSES/SOURCES.txt"
 
 export HOME=$t/home
 mkdir -p "$HOME"
@@ -63,6 +64,22 @@ check "the version is in place" test -d "$t/data/baijiu/$version"
 check "the command is a link into it" test "$(readlink "$t/bin/baijiu")" = "$t/data/baijiu/current/bin/baijiu"
 check "the desktop file runs the command" grep -q "Exec=$t/data/baijiu/current/bin/baijiu %f" \
 	"$HOME/.local/share/applications/baijiu.desktop"
+
+# the session unit must have the name lsw looks for, and the install's prefixes
+mkdir -p "$t/fakebin"
+printf '#!/bin/sh\nexit 0\n' > "$t/fakebin/systemctl"
+chmod +x "$t/fakebin/systemctl"
+if PATH="$t/fakebin:$PATH" env -u XDG_DATA_HOME -u XDG_CONFIG_HOME "$out/baijiu-$version/install.sh" \
+	--prefix "$t/data2/baijiu" --bin "$t/bin2" >"$t/install2.log" 2>&1; then
+	check "the session unit is named for lsw" test -f "$HOME/.config/systemd/user/lsw-session@.service"
+	check "and starts the installed session" grep -q \
+		"ExecStart=$t/data2/baijiu/current/bin/lsw-session --prefix $HOME/.local/share/lsw/prefixes/%i" \
+		"$HOME/.config/systemd/user/lsw-session@.service"
+else
+	echo "FAIL install with the session"
+	tail -n 10 "$t/install2.log" | sed 's/^/     /'
+	status=1
+fi
 
 if HOME=$HOME WINEPREFIX=$t/prefix timeout 180 "$t/bin/baijiu" wine cmd /c exit >"$t/run.log" 2>&1; then
 	echo "PASS a program runs through the installed command"
