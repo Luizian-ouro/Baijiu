@@ -2162,10 +2162,19 @@ static int point_current(const char *prefix, const char *version)
 	if (slash && !strcmp(slash, "/current"))
 		*slash = 0;
 	if (!strcmp(prefix, default_prefix)) {
-		ret |= symlink_to(format("%s/bju", bin), "/usr/bin/bju");
-		ret |= symlink_to(format("%s/bju-session", bin), "/usr/bin/bju-session");
-		ret |= symlink_to(format("%s/lsw", bin), "/usr/bin/lsw");
-		ret |= symlink_to(format("%s/lsw-session", bin), "/usr/bin/lsw-session");
+		char *bju = format("%s/bju", bin), *bjus = format("%s/bju-session", bin);
+		char *lsw = format("%s/lsw", bin), *lsws = format("%s/lsw-session", bin);
+		int have_bju = !access(bju, X_OK);
+
+		/* an older version has only lsw: point the new names at it */
+		ret |= symlink_to(have_bju ? bju : lsw, "/usr/bin/bju");
+		ret |= symlink_to(have_bju ? bjus : lsws, "/usr/bin/bju-session");
+		ret |= symlink_to(lsw, "/usr/bin/lsw");
+		ret |= symlink_to(lsws, "/usr/bin/lsw-session");
+		free(bju);
+		free(bjus);
+		free(lsw);
+		free(lsws);
 	}
 	free(default_prefix);
 	free(current);
@@ -2450,12 +2459,12 @@ static int session_command(int argc, char **argv)
 			}
 		} else {
 			const char *idle = config_prefix_value("session", "idle_timeout", "600");
-			int status = spawn_detached((char *[]){ "lsw-session", "--prefix", dir,
+			int status = spawn_detached((char *[]){ "bju-session", "--prefix", dir,
 								"--idle-timeout", (char *)idle,
 								"--foreground", NULL });
 
 			if (status) {
-				fprintf(stderr, "bju: lsw-session failed for %s\n", dir);
+				fprintf(stderr, "bju: bju-session failed for %s\n", dir);
 				return ENVIRONMENT;
 			}
 		}

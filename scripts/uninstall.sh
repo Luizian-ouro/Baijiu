@@ -15,11 +15,12 @@ case $1 in
 *) echo "usage: uninstall.sh [--force]" >&2; exit 1 ;;
 esac
 
-if [ -z "$force" ] && pgrep -x lsw-session >/dev/null 2>&1; then
+if [ -z "$force" ] && { pgrep -x bju-session >/dev/null 2>&1 || pgrep -x lsw-session >/dev/null 2>&1; }; then
 	echo "a session of a prefix is running; use --force to end it" >&2
 	exit 2
 fi
 if [ -n "$force" ]; then
+	pkill -x bju-session 2>/dev/null || true
 	pkill -x lsw-session 2>/dev/null || true
 fi
 

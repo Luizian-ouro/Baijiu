@@ -23,8 +23,13 @@ install_versioned make -C "$OBJ/wine" install-lib ${STRIP:+INSTALL_PROGRAM_FLAGS
 # can do so then, and with that change where the traffic of this machine goes.
 # A new version is for the same group as the old one.
 make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="$PREFIX" "$OBJ/tools/bju-net" >/dev/null
-if [ -z "$NET_GROUP" ] && [ -n "$(getcap "$root/bin/bju-net" 2>/dev/null)" ]; then
-	NET_GROUP=$(stat -c %G "$root/bin/bju-net")
+current_net=$DESTDIR${LSW_TARGET:-$PREFIX}/current/bin/bju-net
+if [ -z "$NET_GROUP" ]; then
+	if [ -n "$(getcap "$root/bin/bju-net" 2>/dev/null)" ]; then
+		NET_GROUP=$(stat -c %G "$root/bin/bju-net")
+	elif [ -n "$(getcap "$current_net" 2>/dev/null)" ]; then
+		NET_GROUP=$(stat -c %G "$current_net")
+	fi
 fi
 rm -f "$root/bin/bju-net"
 install -m 755 "$OBJ/tools/bju-net" "$root/bin/bju-net"

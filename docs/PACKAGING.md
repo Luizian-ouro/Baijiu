@@ -16,7 +16,7 @@ for Arch that splits `baijiu` and `baijiu-dkms`, with the module through DKMS;
 a Debian or RPM package would reuse the same staged install, which the
 repository already carries: `scripts/install-user.sh`,
 `scripts/install-module.sh`, `packaging/dkms.conf.in`,
-`packaging/lsw.desktop` and `packaging/lsw-session@.service`.
+`packaging/bju.desktop` and `packaging/lsw-session@.service`.
 
 ## The portable bundle
 
@@ -35,7 +35,7 @@ The tarball contains:
 
 ```
 baijiu-<version>/
-	bin/            Wine, wineboot, wineserver, bju, lsw-session, baijiu
+	bin/            Wine, wineboot, wineserver, bju, bju-session, baijiu (and the lsw links)
 	lib/wine/       the builtin DLLs, DXVK/vkd3d-proton if they were built
 	share/wine/     fonts, nls, wine.inf, mono and gecko
 	share/lsw/      versions.sh, so `bju version` says what it is

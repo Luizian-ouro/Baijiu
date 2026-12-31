@@ -31,10 +31,15 @@ reload() {
 load
 
 check() {	# name expected-status expected-output command...
-	local name=$1 want=$2 text=$3 out rc start=$SECONDS
+	local name=$1 want=$2 text=$3 out rc start=$SECONDS f
 	shift 3
-	out=$(timeout "${TIMEOUT:-300}" "$@" 2>&1 < <(echo hello))
+	# a temp file, not a command substitution: a grandchild that keeps the pipe
+	# open would otherwise defeat the timeout and eat the whole QEMU window
+	f=$(mktemp)
+	timeout -k 30 "${TIMEOUT:-300}" "$@" >"$f" 2>&1 < <(echo hello)
 	rc=$?
+	out=$(<"$f")
+	rm -f "$f"
 	out=${out//$'\r'/}
 	if [ $rc = "$want" ] && [[ $out == *"$text"* ]]; then
 		echo "PASS $name ($((SECONDS - start)) s)"
@@ -288,6 +293,7 @@ for t in $tests; do
 		# starts with explorer; a display driver is what lets that desktop exist
 		[ -f "$bin/notify64.exe" ] || { echo "SKIP notify"; continue; }
 		[ "$DISPLAY" ] || { echo "SKIP notify, no display"; continue; }
+		desktop
 		for a in 64 32; do
 			check notify$a 0 "0 failures" "$bin/notify$a.exe"
 		done
@@ -301,7 +307,7 @@ for t in $tests; do
 		rm -f "$portfile"
 		"$bin/loopback64.exe" server "$portfile" >/dev/null 2>&1 &
 		win_pid=$!
-		for i in $(seq 100); do [ -s "$portfile" ] && break; sleep 0.1; done
+		for i in $(seq 300); do [ -s "$portfile" ] && break; sleep 1; done
 		if [ -s "$portfile" ]; then
 			check "a Windows server from Linux" 0 "loopback ok" \
 				python3 "$top/tests/win/loopback.py" client "$(cat "$portfile")"
@@ -313,7 +319,7 @@ for t in $tests; do
 		rm -f "$portfile"
 		python3 "$top/tests/win/loopback.py" server "$portfile" 2 >/dev/null 2>&1 &
 		lin_pid=$!
-		for i in $(seq 100); do [ -s "$portfile" ] && break; sleep 0.1; done
+		for i in $(seq 300); do [ -s "$portfile" ] && break; sleep 1; done
 		if [ -s "$portfile" ]; then
 			port=$(cat "$portfile")
 			for a in 64 32; do
@@ -330,9 +336,15 @@ for t in $tests; do
 	toast)
 		# notifications: with a program that plays the desktop's part, and in windows of their own
 		[ -f "$bin/toast64.exe" ] || { echo "SKIP toast"; continue; }
+		if [ -x "$bin/notifyd" ] && command -v dbus-run-session > /dev/null; then
+			for a in 64 32; do
+				check "toast$a with a notification service" 0 " 0 failures" dbus-run-session -- \
+					sh -c '"$1/notifyd" & sleep 2; "$1/$2.exe" service; rc=$?; kill $!; exit $rc' sh "$bin" toast$a
+			done
+		else
+			echo "SKIP toast with a notification service: no notifyd or dbus-run-session"
+		fi
 		for a in 64 32; do
-			check "toast$a with a notification service" 0 " 0 failures" dbus-run-session -- \
-				sh -c '"$1/notifyd" & sleep 2; "$1/$2.exe" service; rc=$?; kill $!; exit $rc' sh "$bin" toast$a
 			check "toast$a without one" 0 " 0 failures" env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
 				"$bin/toast$a.exe" popup
 		done

@@ -43,7 +43,7 @@ fi
 
 tree=
 for d in "$stage" "$stage/opt/lsw/current" "$stage$PREFIX/current" "$stage$PREFIX/$version"; do
-	if [ -x "$d/bin/bju" ] || [ -x "$d/bin/lsw" ]; then
+	if [ -x "$d/bin/bju" ]; then
 		tree=$d
 		break
 	fi

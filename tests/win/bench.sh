@@ -4,6 +4,7 @@
 top=$(cd "$(dirname "$0")/../.." && pwd)
 lsw=$top/build/tools/lsw
 export HOME=${HOME:-/root}
+export LSW_ROOT=${LSW_ROOT:-/opt/lsw/current}
 insmod "$top/build/module/$(uname -r)/kernel/lsw.ko" loader="$lsw" || exit 1
 modprobe ntsync 2>/dev/null
 chmod 666 /dev/lsw /dev/ntsync 2>/dev/null

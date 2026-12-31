@@ -115,7 +115,7 @@ time.sleep(0.5)
 
 with open(log) as f:
     lines = f.read().splitlines()
-check(lines.count("lsw-net: refusing to inject into lo") == 2, "the refusal is reported: %s" % lines)
+check(lines.count("bju-net: refusing to inject into lo") == 2, "the refusal is reported: %s" % lines)
 check(counters("lo") == before, "the counters of lo did not move: %s %s" % (before, counters("lo")))
 
 # an interface that doesn't exist any more is refused as well, by its number
@@ -124,7 +124,7 @@ helper.inject(IN, udp("127.0.0.1", "127.0.0.1", 1234, 5678, b"gone"), missing)
 time.sleep(0.3)
 with open(log) as f:
     lines = f.read().splitlines()
-check(lines.count("lsw-net: refusing to inject into %d" % missing) == 1, "a number without a name: %s" % lines)
+check(lines.count("bju-net: refusing to inject into %d" % missing) == 1, "a number without a name: %s" % lines)
 
 helper.close()
 with open(log) as f:

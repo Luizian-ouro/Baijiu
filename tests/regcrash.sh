@@ -6,7 +6,7 @@
 exe=$1
 rounds=${2:-10}
 lsw=${LSW:-lsw}
-prefix=${LSW_PREFIX:-$HOME/.lsw}
+prefix=${LSW_PREFIX:-${WINEPREFIX:-$HOME/.local/share/lsw/prefixes/default}}
 dir=$(mktemp -d)
 failed=0
 bound=$("$lsw" status 2>/dev/null | grep "bound processes")

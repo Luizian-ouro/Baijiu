@@ -24,6 +24,7 @@ kernel_cc_args() {	# kernel-release
 point_current() {
 	[ "$LSW_STAGED" = 1 ] && return 0	# lsw update points it after the move
 	[ -d "$DESTDIR$PREFIX/$version/bin" ] || return 0
+	[ -x "$DESTDIR$PREFIX/$version/bin/bju" ] || [ -x "$DESTDIR$PREFIX/$version/bin/lsw" ] || return 0
 	mkdir -p "$DESTDIR/usr/bin"
 	ln -sfn "$version" "$DESTDIR$PREFIX/current"
 	ln -sfn "$PREFIX/current/bin/bju" "$DESTDIR/usr/bin/bju"
@@ -49,6 +50,7 @@ install_versioned() {	# command...
 			fi
 		done
 		rm -rf "$dir$PREFIX"
+		rmdir "$dir/opt" 2>/dev/null || true
 	fi
 }
 

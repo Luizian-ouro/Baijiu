@@ -59,7 +59,7 @@ as_user() { su -s /bin/bash - winuser -c "$1"; }
 check "64-bit program" as_user './args64.exe one two; [ $? = 42 ]'
 check "32-bit program" as_user './args32.exe one two; [ $? = 42 ]'
 check "DLL" as_user './testdll64.dll Entry x | grep "dll 64-bit"'
-check "uses the module" as_user './args64.exe 2>&1 | grep "lsw: up and running" || lsw status | grep -i "in use"'
+check "uses the module" as_user 'WINEDEBUG=+sync ./args64.exe 2>&1 | grep -q "lsw: up and running"'
 check "default prefix" as_user 'test -d ~/.local/share/lsw/prefix/drive_c/windows'
 as_user 'lsw kill'
 sleep 2

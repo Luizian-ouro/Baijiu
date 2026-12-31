@@ -84,12 +84,12 @@ printf '%q ' "$@" > "$work/out/command"
 cat > "$work/out/stage2" <<STAGE2
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export HOME=/root TERM=dumb QEMU=1 LSW_TOP=$top LSW_OUT=/run/lsw-out/files
+export HOME=/root TERM=dumb QEMU=1 LSW_TOP=${top@Q} LSW_OUT=/run/lsw-out/files
 mkdir -p \$LSW_OUT
 [ -d /sys/kernel/tracing ] && mount -t tracefs t /sys/kernel/tracing 2>/dev/null
 hostname lsw-test
 ulimit -n 65536
-cd $PWD
+cd ${PWD@Q}
 bash /run/lsw-out/command < /dev/null
 echo \$? > /run/lsw-out/status
 dmesg > /run/lsw-out/dmesg
@@ -117,7 +117,7 @@ timeout --foreground "$timeout" qemu-system-x86_64 \
 	-virtfs local,path=/,mount_tag=hostroot,security_model=none,readonly=on,multidevs=remap \
 	-virtfs local,path="$work/out",mount_tag=out,security_model=none,multidevs=remap \
 	$QEMU_ARGS -kernel "$image" -initrd "$work/initrd" \
-	-append "console=ttyS0 loglevel=4 panic=-1 oops=panic sysrq_always_enabled mitigations=${MITIGATIONS:-auto} ${APPEND:-}" \
+	-append "console=ttyS0 loglevel=4 panic=1 oops=panic sysrq_always_enabled mitigations=${MITIGATIONS:-auto} ${APPEND:-}" \
 	< /dev/null | stdbuf -o0 tr -d '\r'
 qemu=${PIPESTATUS[0]}
 
@@ -127,6 +127,7 @@ qemu=${PIPESTATUS[0]}
 # Vulnerability advisories at boot are not a kernel bug: the Azure runners'
 # kernel prints, for example, "Speculative Return Stack Overflow: WARNING: See
 # https://kernel.org/doc/html/latest/admin-guide/hw-vuln/srso.html".
+[ -f "$work/out/dmesg" ] || { echo "run.sh: the guest left no dmesg" >&2; exit 125; }
 if grep -E 'BUG:|WARNING:|Oops|general protection|INFO: (possible|task|rcu|lockdep|trying)|KASAN|refcount_t|unreferenced' \
 	"$work/out/dmesg" |
    grep -vF 'WARNING: See https://kernel.org/doc/html/latest/admin-guide/hw-vuln/'; then

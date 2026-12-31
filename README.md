@@ -78,7 +78,7 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
   tarballs whose SHA-256 is checked before they are unpacked, and `uninstall.sh --force`
 * **diagnosis**: `bju doctor`, twelve checks with `--json`, `bju version` with the pins, and `bju trace` for the prefix's processes, driver hosts and kernel messages
 * **two things the engine had only on paper**: `max_user_mb` covers reply buffers now and is exact,
-  and `lsw-net` refuses to put a packet on an interface that LSW did not make
+  and `bju-net` refuses to put a packet on an interface that LSW did not make
 * **CI**, and [docs/PARITY.md](docs/PARITY.md): every capability of WSL next to what this fork does,
   with the test that pins it and the gap where there is none
 
@@ -123,12 +123,12 @@ make fetch           # Wine, DXVK, vkd3d-proton, dxvk-nvapi and Microsoft's driv
                      # SHA-256 is in scripts/versions.sh, the others are clones because they have
                      # submodules
 make                 # takes about an hour
-sudo make install    # to /opt/lsw/<version>, /usr/bin/lsw and DKMS
+sudo make install    # to /opt/lsw/<version>, /usr/bin/bju (and /usr/bin/lsw) and DKMS
 bju status
 ```
 
 Each version has a directory of its own, `/opt/lsw/<version>`, and `/opt/lsw/current` is a link to the
-one in use; `/usr/bin/lsw` follows that link. An install that fails leaves the previous version live.
+one in use; `/usr/bin/bju` and `/usr/bin/lsw` follow that link. An install that fails leaves the previous version live.
 `bju update` builds the pinned version into a staging directory, moves it into place, runs `wineboot -u`
 in the prefixes that no session is using, and removes the version that nothing uses any more;
 `bju update --check` says whether what is installed is what the sources pin, `bju update --version <v>`
@@ -188,7 +188,7 @@ variables of Linux on to Windows programs; with `/p` the value becomes a `Z:` pa
 
 The network can be narrowed down: `bju config set net.allow_l2 false` keeps the drivers of the
 prefix from seeing the frames of the adapters, which are what protocol drivers, filters and
-packet filters work on. Registering one fails with "access denied", and `lsw-net` refuses to make
+packet filters work on. Registering one fails with "access denied", and `bju-net` refuses to make
 or watch such an interface. Programs of the prefix keep their sockets, which is what Wine uses for
 them anyway.
 
@@ -249,7 +249,7 @@ agree to their licences, and it works with LSW:
 
 ```sh
 bju kill
-WINE=/opt/lsw/bin/wine WINESERVER=/opt/lsw/bin/wineserver WINEPREFIX=~/.local/share/lsw/prefixes/default winetricks vb6run mfc42
+WINE=/opt/lsw/current/bin/wine WINESERVER=/opt/lsw/current/bin/wineserver WINEPREFIX=~/.local/share/lsw/prefixes/default winetricks vb6run mfc42
 ```
 
 ## Kernel drivers
@@ -296,8 +296,8 @@ programs included, like one for Linux. The administrator has to allow it, for th
 
 ```sh
 sudo groupadd -f lsw-net && sudo usermod -aG lsw-net "$USER"      # and log in again
-sudo chown root:lsw-net /opt/lsw/bin/lsw-net && sudo chmod 750 /opt/lsw/bin/lsw-net
-sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep /opt/lsw/bin/lsw-net
+sudo chown root:lsw-net /opt/lsw/current/bin/bju-net && sudo chmod 750 /opt/lsw/current/bin/bju-net
+sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep /opt/lsw/current/bin/bju-net
 ```
 
 `sudo make install NET_GROUP=lsw-net` does the last two, and later versions keep it. **Members of the group,
@@ -355,7 +355,7 @@ host bridge, or a port or memory that a device which may write to RAM owns, is r
 not permitted" (`kernel/lsw_hw.c:194-199`).
 
 ```sh
-echo 'options bju hw=sensors' | sudo tee /etc/modprobe.d/lsw.conf
+echo 'options lsw hw=sensors' | sudo tee /etc/modprobe.d/lsw.conf
 # only root can open the device, unless you say otherwise; this is for a group "lsw-hw"
 sudo groupadd -f lsw-hw && sudo usermod -aG lsw-hw "$USER"
 echo 'KERNEL=="lsw-hw", GROUP="lsw-hw", MODE="0660"' | sudo tee /etc/udev/rules.d/70-lsw.rules

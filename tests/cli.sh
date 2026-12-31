@@ -103,7 +103,7 @@ cat > "$LSW_ROOT/bin/wineserver" <<'EOF'
 echo "wineserver $*" >> "$LSW_TEST_LOG"
 exit 0
 EOF
-cat > "$LSW_ROOT/bin/lsw-net" <<'EOF'
+cat > "$LSW_ROOT/bin/bju-net" <<'EOF'
 #!/bin/sh
 exit 0
 EOF

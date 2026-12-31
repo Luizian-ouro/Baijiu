@@ -5,6 +5,9 @@
 # make check      run the tests in a virtual machine, on the installed kernel $(KVER)
 KVER ?= $(shell uname -r)
 export KVER
+# the Windows suite in QEMU: WIN_TESTS limits the names, WIN_TIMEOUT the window
+WIN_TESTS ?=
+WIN_TIMEOUT ?= 1800
 
 all: module tools wine d3d kmdf
 
@@ -40,6 +43,6 @@ check: module tools test-programs
 	tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
 	QEMU_ARGS="-machine q35 -device intel-iommu" \
 		tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
-	tests/qemu/run.sh -k $(KVER) -t 1800 -- tests/win/run.sh
+	tests/qemu/run.sh -k $(KVER) -t $(WIN_TIMEOUT) -- tests/win/run.sh $(WIN_TESTS)
 
 .PHONY: all fetch module tools wine d3d kmdf install uninstall test-programs check

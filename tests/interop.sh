@@ -111,9 +111,9 @@ check "and the 32-bit one" test "$(cat "$LSW_PREFIX/drive_c/windows/syswow64/uni
 
 # ---- with Wine -------------------------------------------------------
 
-if /opt/lsw/bin/wine --version 2>/dev/null | grep -q '^wine-'; then
-	unset LSW_PREFIX HOME LSW_ROOT
-	if "$lsw" create live >/dev/null 2>&1 && [ -d "$LSW_DATA/live" ] || [ -d "$tmp/data/lsw/prefixes/live" ]; then
+if ${LSW_WINE:-/opt/lsw/current/bin/wine} --version 2>/dev/null | grep -q '^wine-'; then
+	unset LSW_PREFIX LSW_ROOT
+	if "$lsw" create live >/dev/null 2>&1 && [ -d "$HOME/.local/share/lsw/prefixes/live" ]; then
 		check "unix /bin/echo hi" sh -c '"$1" cmd /c unix /bin/echo hi | grep -qx hi' sh "$lsw"
 		check "the exit status of the program" sh -c '"$1" cmd /c unix /bin/false; test $? = 1' sh "$lsw"
 		check "Z: mapped with -p" sh -c '"$1" cmd /c unix -p /bin/echo Z:\\tmp\\x | grep -qx /tmp/x' sh "$lsw"

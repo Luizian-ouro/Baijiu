@@ -1096,7 +1096,7 @@ static int handle_ready(int fd)
 static void usage(FILE *out)
 {
 	fprintf(out,
-		"usage: lsw-session --prefix DIR [--idle-timeout SECONDS] [--foreground]\n"
+		"usage: bju-session --prefix DIR [--idle-timeout SECONDS] [--foreground]\n"
 		"\n"
 		"  --prefix DIR         the prefix to keep up\n"
 		"  --idle-timeout N     end after N seconds in which nothing used it,\n"

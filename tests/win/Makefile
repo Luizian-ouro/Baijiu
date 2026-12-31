@@ -25,7 +25,7 @@ TARGETS += $(foreach d,testumdf testhid testidd,$(O)/$(d)32.dll $(O)/$(d)64.dll)
 endif
 
 # file system filters need the header and the libraries of the filter manager in LSW's Wine
-WINESRC ?= $(or $(LSW_SRC),../../src)/proton-wine
+WINESRC ?= $(or $(LSW_SRC),../../src)/wine
 WINEOBJ ?= $(or $(LSW_OBJ),../../build)/wine
 FLTMGR = $(WINEOBJ)/dlls/fltmgr.sys/$(1)-windows/libfltmgr.a
 FLTLIB = $(WINEOBJ)/dlls/fltlib/$(1)-windows/libfltlib.a

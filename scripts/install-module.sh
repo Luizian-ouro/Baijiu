@@ -14,16 +14,27 @@ sed "s/@VERSION@/$version/" "$top/packaging/dkms.conf.in" > "$src/dkms.conf"
 # The commands follow LSW_TARGET/current -- $PREFIX/current unless an update is
 # building into a staging directory -- so that they are the ones of the version
 # that is in use, whichever that is.
+# the root and the version are compiled in, and make cannot see that they changed
+rm -f "$OBJ/tools/bju" "$OBJ/tools/bju-session" "$OBJ/tools/lsw" "$OBJ/tools/lsw-session"
 make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="${LSW_TARGET:-$PREFIX}/current" LSW_VERSION="$version"
 install -D -m 755 "$OBJ/tools/bju" "$bindir/bju"
 install -D -m 755 "$OBJ/tools/bju-session" "$bindir/bju-session"
 ln -sfn bju "$bindir/lsw"
 ln -sfn bju-session "$bindir/lsw-session"
+# an update runs the old launcher, which made only the lsw links
+if [ -n "$LSW_TARGET" ]; then
+	mkdir -p "$DESTDIR/usr/bin"
+	ln -sfn "$PREFIX/current/bin/bju" "$DESTDIR/usr/bin/bju"
+	ln -sfn "$PREFIX/current/bin/bju-session" "$DESTDIR/usr/bin/bju-session"
+	ln -sfn "$PREFIX/current/bin/lsw" "$DESTDIR/usr/bin/lsw"
+	ln -sfn "$PREFIX/current/bin/lsw-session" "$DESTDIR/usr/bin/lsw-session"
+fi
 install -D -m 644 "$top/packaging/lsw-session@.service" "$DESTDIR/usr/lib/systemd/user/lsw-session@.service"
 install -D -m 644 "$top/packaging/modules-load.conf" "$DESTDIR/usr/lib/modules-load.d/lsw.conf"
 install -D -m 644 "$top/packaging/bju.desktop" "$DESTDIR/usr/share/applications/bju.desktop"
 # Steam looks there for compatibility tools
 env -u LSW_ROOT "$OBJ/tools/bju" steam install "$DESTDIR/usr/share/steam/compatibilitytools.d" /usr/bin/bju >/dev/null
+chmod 755 "$DESTDIR/usr/share/steam/compatibilitytools.d/lsw" 2>/dev/null || true
 
 # when building a package, that is all; its scripts do the rest
 if [ -n "$DESTDIR" ]; then

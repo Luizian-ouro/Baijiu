@@ -3,7 +3,7 @@
 # for scripts that still say lsw.
 CFLAGS ?= -O2 -g
 O ?= ../build/tools
-LSW_ROOT ?= /opt/lsw
+LSW_ROOT ?= /opt/lsw/current
 LSW_VERSION ?= $(shell git describe --always --dirty --tags 2>/dev/null || echo unknown)
 
 all: $(O)/bju $(O)/bju-net $(O)/bju-session $(O)/lsw $(O)/lsw-net $(O)/lsw-session

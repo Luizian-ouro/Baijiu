@@ -126,7 +126,10 @@ for i in $(seq 100); do
 	[ -S "$XDG_RUNTIME_DIR/lsw/prefix.sock" ] && break
 	sleep 0.05
 done
-sleep 0.2
+for i in $(seq 100); do
+	[ -f "$LSW_ENV_OUT.serve" ] && break
+	sleep 0.05
+done
 check "the session passed it to wineserver" sh -c 'grep -qx "LSW_NET_ALLOW_L2=0" "$1.serve"' sh "$LSW_ENV_OUT"
 check "and the prefix's setting is not the user's" "$lsw" config set net.allow_l2 true
 kill "${pids[-1]}" 2>/dev/null
@@ -150,8 +153,8 @@ check "the usage of something else" sh -c '"$1" net nonsense; test $? = 1' sh "$
 
 # ---- with Wine -------------------------------------------------------
 
-if /opt/lsw/bin/wine --version 2>/dev/null | grep -q '^wine-'; then
-	unset LSW_PREFIX HOME LSW_ROOT LSW_ENV_OUT
+if ${LSW_WINE:-/opt/lsw/current/bin/wine} --version 2>/dev/null | grep -q '^wine-'; then
+	unset LSW_PREFIX LSW_ROOT LSW_ENV_OUT
 	check "a prefix for Wine" "$lsw" create nettest
 	check "the configuration" "$lsw" config set --prefix net.allow_l2 false
 	check "a protocol driver cannot register" sh -c '
@@ -161,7 +164,7 @@ if /opt/lsw/bin/wine --version 2>/dev/null | grep -q '^wine-'; then
 		"$1" cmd /c netcfg -c p -i testprot' sh "$lsw"
 	"$lsw" remove nettest --force >/dev/null 2>&1
 else
-	echo "SKIP the checks with Wine: no wine in /opt/lsw (make install-user)"
+	echo "SKIP the checks with Wine: no wine in /opt/lsw/current (make install-user)"
 	ran=0
 fi
 
