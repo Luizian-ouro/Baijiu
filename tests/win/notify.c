@@ -91,7 +91,7 @@ static void fill(NOTIFYICONDATAW *nid)
 static BOOL CALLBACK find_balloon_callback(HWND hwnd, LPARAM lp)
 {
 	WCHAR cls[64], owner_class[64];
-	HWND owner, parent;
+	HWND owner;
 
 	if (!IsWindowVisible(hwnd))
 		return TRUE;
@@ -99,10 +99,9 @@ static BOOL CALLBACK find_balloon_callback(HWND hwnd, LPARAM lp)
 		return TRUE;
 	if (!(owner = GetWindow(hwnd, GW_OWNER)))
 		return TRUE;
+	/* The balloon is a tooltip of the tray icon's window. That window used to be a child of
+	 * Shell_TrayWnd, and in this Wine it is a top level one of its own. */
 	if (!GetClassNameW(owner, owner_class, 64) || wcscmp(owner_class, ICON_CLASS))
-		return TRUE;
-	parent = GetParent(owner);
-	if (!parent || !GetClassNameW(parent, cls, 64) || wcscmp(cls, TRAY_CLASS))
 		return TRUE;
 	*(HWND *)lp = hwnd;
 	return FALSE;
