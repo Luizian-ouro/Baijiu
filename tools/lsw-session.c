@@ -814,6 +814,46 @@ static int prefix_in_use(void)
 	return busy;
 }
 
+/* whether a directory holds a regular file, at any depth (task folders nest) */
+static int has_file(const char *dir, int depth)
+{
+	DIR *d;
+	struct dirent *entry;
+	int found = 0;
+
+	if (depth > 8 || !(d = opendir(dir)))
+		return 0;
+	while (!found && (entry = readdir(d))) {
+		char *path;
+		struct stat st;
+
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+			continue;
+		path = aprintf("%s/%s", dir, entry->d_name);
+		if (!lstat(path, &st)) {
+			if (S_ISREG(st.st_mode))
+				found = 1;
+			else if (S_ISDIR(st.st_mode))
+				found = has_file(path, depth + 1);
+		}
+		free(path);
+	}
+	closedir(d);
+	return found;
+}
+
+/* The prefix has tasks for its Task Scheduler, as XML under
+ * C:\windows\system32\tasks.  It is not idle then: this session is what keeps
+ * the scheduler alive to run them. */
+static int prefix_has_tasks(void)
+{
+	char *dir = aprintf("%s/drive_c/windows/system32/tasks", prefix);
+	int found = has_file(dir, 0);
+
+	free(dir);
+	return found;
+}
+
 static int idle_expired(void)
 {
 	if (!idle_timeout || nr_clients || nr_added)
@@ -824,6 +864,8 @@ static int idle_expired(void)
 		last_add = now_ms();
 		return 0;
 	}
+	if (prefix_has_tasks())
+		return 0;
 	return 1;
 }
 

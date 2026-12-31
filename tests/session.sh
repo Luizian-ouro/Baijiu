@@ -245,6 +245,27 @@ wait "$pid"
 check "with 0" test $? = 0
 check "and the socket is gone" test ! -e "$sock"
 
+# a task of the Task Scheduler keeps the prefix up
+taskdir=$LSW_PREFIX/drive_c/windows/system32/tasks/LswTest
+mkdir -p "$taskdir"
+printf '<Task version="1.2"/>\n' > "$taskdir/session"
+start 1
+check "a session with a task" test -S "$sock"
+sleep 2
+check "a task keeps it up" kill -0 "$pid"
+stop "$pid"
+wait "$pid"
+check "and stops with the session" test $? = 0
+rm -rf "$LSW_PREFIX/drive_c/windows/system32/tasks/LswTest"
+start 1
+for i in $(seq 60); do
+	kill -0 "$pid" 2>/dev/null || break
+	sleep 0.05
+done
+check "without a task the idle timeout ends it" test "$(kill -0 "$pid" 2>/dev/null; echo $?)" = 1
+wait "$pid"
+check "with 0 after the task is gone" test $? = 0
+
 check "the signal ends it" sh -c '"$1" --prefix "$2" --foreground >/dev/null 2>&1 & p=$!;
 	for i in $(seq 100); do [ -S "$3" ] && break; sleep 0.05; done;
 	kill $p; wait $p; [ $? = 0 ] && [ ! -e "$3" ]' sh "$session" "$LSW_PREFIX" "$sock"

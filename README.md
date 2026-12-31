@@ -416,7 +416,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
 | `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session |
-| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, signals |
+| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals |
 | `tests/path.sh` | `lsw mounts` and `lsw path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `lsw net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
