@@ -38,7 +38,13 @@ install_versioned() {	# command...
 	"$@" DESTDIR="$dir"
 	if [ -d "$dir$PREFIX/current" ]; then
 		for f in "$dir$PREFIX/current"/*; do
-			[ -e "$f" ] && mv "$f" "$dir/"
+			[ -e "$f" ] || continue
+			# the version has a share/ already (versions.sh); merge, don't move over it
+			if [ -d "$f" ] && [ -d "$dir/${f##*/}" ]; then
+				cp -a "$f/." "$dir/${f##*/}/"
+			else
+				mv "$f" "$dir/"
+			fi
 		done
 		rm -rf "$dir$PREFIX"
 	fi
