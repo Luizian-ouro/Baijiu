@@ -586,7 +586,8 @@ static int run_child(enum how how, HANDLE handle)
 	DWORD code = 99;
 
 	GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
-	swprintf(line, ARRAYSIZE(line), L"\"%ls\" child %d %u", path, how, HandleToUlong(handle));
+	/* shared handles are pointer-sized in 64-bit processes, not 32-bit kernel handles */
+	swprintf(line, ARRAYSIZE(line), L"\"%ls\" child %d %llu", path, how, (unsigned long long)(ULONG_PTR)handle);
 	if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &info, &process))
 		return -1;
 	if (WaitForSingleObject(process.hProcess, 15000) == WAIT_TIMEOUT)
@@ -802,7 +803,7 @@ int main(int argc, char **argv)
 	ID3D11Device_Release(device);
 
 	if (argc > 3 && !strcmp(argv[1], "child"))
-		return child(atoi(argv[2]), UlongToHandle(strtoul(argv[3], NULL, 10)));
+		return child(atoi(argv[2]), (HANDLE)(ULONG_PTR)strtoull(argv[3], NULL, 10));
 
 	RegisterClassW(&class);
 	open_window();
