@@ -124,8 +124,12 @@ qemu=${PIPESTATUS[0]}
 [ -n "$export_dir" ] && mkdir -p "$export_dir" && cp -r "$work/out/files/." "$export_dir/" 2>/dev/null
 [ "$qemu" = 124 ] && { echo "run.sh: timeout" >&2; exit 124; }
 [ -f "$work/out/status" ] || { echo "run.sh: guest died" >&2; exit 125; }
+# Vulnerability advisories at boot are not a kernel bug: the Azure runners'
+# kernel prints, for example, "Speculative Return Stack Overflow: WARNING: See
+# https://kernel.org/doc/html/latest/admin-guide/hw-vuln/srso.html".
 if grep -E 'BUG:|WARNING:|Oops|general protection|INFO: (possible|task|rcu|lockdep|trying)|KASAN|refcount_t|unreferenced' \
-	"$work/out/dmesg"; then
+	"$work/out/dmesg" |
+   grep -vF 'WARNING: See https://kernel.org/doc/html/latest/admin-guide/hw-vuln/'; then
 	cat "$work/out/dmesg"
 	echo "run.sh: kernel complained" >&2
 	exit 126
