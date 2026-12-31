@@ -71,6 +71,9 @@ export XDG_CONFIG_HOME=$tmp/config
 export XDG_RUNTIME_DIR=$tmp/run
 export LSW_ROOT=$tmp/lsw
 export LSW_TEST_LOG=$tmp/log
+# a device node that is not there, so that doctor and status see no module even
+# on a machine that has one loaded
+export LSW_DEVICE=$tmp/dev/lsw
 mkdir -p "$tmp_bin" "$XDG_RUNTIME_DIR" "$LSW_ROOT/bin" "$LSW_ROOT/share/lsw"
 cp "$top/scripts/versions.sh" "$LSW_ROOT/share/lsw/versions.sh"
 : > "$LSW_TEST_LOG"
@@ -230,7 +233,7 @@ check "doctor names every check" sh -c '
 	printf "%s\n" kernel module ftrace dkms hw net vulkan fonts prefix session wineserver dmesg | sort > "$2/want"
 	diff -u "$2/want" "$2/got"' sh "$lsw" "$tmp"
 check "doctor finds what works" sh -c '"$1" doctor | grep -qx "ok   vulkan: Vulkan 1.3"' sh "$lsw"
-check "and what does not" sh -c '"$1" doctor | grep -q "^fail module: no /dev/lsw"' sh "$lsw"
+check "and what does not" sh -c '"$1" doctor | grep -qF "fail module: no $2:"' sh "$lsw" "$LSW_DEVICE"
 check_status "doctor --json" 2 "$lsw" doctor --json
 check "the JSON has every check" test "$("$lsw" doctor --json | grep -o '"name"' | wc -l)" = 12
 check "the JSON is one line" test "$("$lsw" doctor --json | wc -l)" = 1

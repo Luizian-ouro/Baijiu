@@ -937,6 +937,14 @@ static int module_param(const char *name, char *buf, size_t size)
 	return 1;
 }
 
+/* The device node of the module; LSW_DEVICE points the tests at one that is not there. */
+static const char *device_path(void)
+{
+	const char *path = getenv("LSW_DEVICE");
+
+	return path && *path ? path : "/dev/lsw";
+}
+
 /* Windows' network drivers need lsw-net to be allowed to make interfaces */
 static int net_admin(void)
 {
@@ -976,14 +984,14 @@ static int status(void)
 	dir = find_proton();
 	printf("%-9s %s\n", "", dir ? format("bridge to Steam of %s", dir) :
 	       "no Proton, whose bridge to Steam is needed (steam://install/1493710)");
-	fd = open("/dev/lsw", O_RDWR | O_CLOEXEC);
+	fd = open(device_path(), O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
-		printf("module:   no /dev/lsw: %s\n", strerror(errno));
+		printf("module:   no %s: %s\n", device_path(), strerror(errno));
 		printf("          programs run anyway, with ntsync or wineserver instead\n");
 		return 1;
 	}
 	if (ioctl(fd, LSW_IOC_VERSION, &args)) {
-		printf("module:   /dev/lsw does not answer: %s\n", strerror(errno));
+		printf("module:   %s does not answer: %s\n", device_path(), strerror(errno));
 		return 1;
 	}
 	printf("module:   abi %u%s%s%s%s%s%s\n", args.abi,
@@ -2501,14 +2509,14 @@ static int check_kernel(char *detail, size_t size)
 static int check_module(char *detail, size_t size)
 {
 	struct lsw_version_args args = { 0 };
-	int fd = open("/dev/lsw", O_RDWR | O_CLOEXEC), ok;
+	int fd = open(device_path(), O_RDWR | O_CLOEXEC), ok;
 
 	if (fd < 0) {
-		snprintf(detail, size, "no /dev/lsw: %s", strerror(errno));
+		snprintf(detail, size, "no %s: %s", device_path(), strerror(errno));
 		return CHECK_FAIL;
 	}
 	if (ioctl(fd, LSW_IOC_VERSION, &args)) {
-		snprintf(detail, size, "/dev/lsw does not answer: %s", strerror(errno));
+		snprintf(detail, size, "%s does not answer: %s", device_path(), strerror(errno));
 		close(fd);
 		return CHECK_FAIL;
 	}
@@ -2874,11 +2882,11 @@ static int version_command(void)
 	int fd;
 
 	printf("lsw %s\n", LSW_VERSION);
-	fd = open("/dev/lsw", O_RDWR | O_CLOEXEC);
+	fd = open(device_path(), O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
-		printf("module:   no /dev/lsw: %s\n", strerror(errno));
+		printf("module:   no %s: %s\n", device_path(), strerror(errno));
 	} else if (ioctl(fd, LSW_IOC_VERSION, &args)) {
-		printf("module:   /dev/lsw does not answer: %s\n", strerror(errno));
+		printf("module:   %s does not answer: %s\n", device_path(), strerror(errno));
 		close(fd);
 	} else {
 		printf("module:   abi %u%s%s%s%s%s%s\n", args.abi,
