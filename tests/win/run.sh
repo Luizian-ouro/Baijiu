@@ -330,6 +330,22 @@ for t in $tests; do
 		for a in 64 32; do
 			TIMEOUT=${TIMEOUT:-1500} check $t$a 0 "0 failures" "$bin/$t$a.exe"
 		done
+		# and once with only the session up, which the program above hides
+		if [ "$QEMU" ] && [ -x "$top/build/tools/lsw-session" ]; then
+			gap_start=$SECONDS
+			gap_out=$(timeout "${TIMEOUT:-900}" "$top/tests/win/tasks-session.sh" 2>&1)
+			gap_rc=$?
+			case $gap_rc in
+			0) echo "PASS tasks session ($((SECONDS - gap_start)) s)" ;;
+			2) echo "SKIP tasks session: $(head -n 1 <<<"$gap_out")" ;;
+			*) echo "FAIL tasks session (status $gap_rc, $((SECONDS - gap_start)) s)"
+			   echo "$gap_out" | tail -n 60 | sed 's/^/     /'
+			   status=1 ;;
+			esac
+			[ "$VERBOSE" ] && echo "$gap_out" | sed 's/^/     /'
+		else
+			echo "SKIP tasks session, needs the emulator and lsw-session"
+		fi
 		;;
 	stor)
 		# needs a build of the test drivers with LSW's Wine; the disks exist only in the memory of the driver

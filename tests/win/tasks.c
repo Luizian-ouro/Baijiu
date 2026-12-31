@@ -895,6 +895,10 @@ static void test_schtasks(void)
 	CHECK(code == 0 && !wcsncmp(text, L"<?xml", 5) && wcsstr(text, L"<WeeksInterval>2</WeeksInterval>") &&
 	      wcsstr(text, L"<Monday") && wcsstr(text, L"<Friday") && !wcsstr(text, L"<Sunday") && wcsstr(text, L"T23:45:00<"),
 	      "%lu %ls", code, text);
+	/* as on Windows, and why a task of schtasks stays Ready on a laptop: the
+	 * engine refuses to start it on batteries before it reaches any action */
+	CHECK(wcsstr(text, L"<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>") != NULL,
+	      "%lu %ls", code, text);
 	code = schtasks(L"/query " NAME L"/fo csv /nh", text, 8192);
 	CHECK(code == 0 && !wcsncmp(text, L"\"\\LswTest\\from schtasks\",\"", 26) && wcsstr(text, L",\"Ready\"\r\n"),
 	      "%lu %ls", code, text);
@@ -935,6 +939,86 @@ static void test_schtasks(void)
 	CHECK(code == (DWORD)E_FAIL, "%lx %ls", code, text);
 }
 
+/* The session alone: a task at a time must run after this program is gone.
+ * tests/win/tasks-session.sh starts lsw-session with no program, runs this
+ * mode, and waits for the output file.  The battery condition is off in the
+ * XML like in every task here; with the default of schtasks, the engine would
+ * keep the task Ready on a laptop and never run it, which is not what this
+ * test is about. */
+static void test_session_create(void)
+{
+	struct options warm = { .code = 0, .args = L"session-warm" };
+	struct options opt = { .code = 0, .args = L"session" };
+	WCHAR start[32], triggers[512], buf[2048];
+	IRegisteredTask *task;
+	IRunningTask *running;
+	HRESULT hr;
+	double begin;
+	int offset, lines;
+
+	/* what this machine needs to start a program, as test_run measures it */
+	hr = register_task(L"session warm", &warm, &task);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!task)
+		return;
+	running = NULL;
+	begin = seconds();
+	hr = IRegisteredTask_Run(task, none, &running);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (running)
+		IRunningTask_Release(running);
+	lines = wait_lines(1, 20, buf, 2048);
+	CHECK(lines == 1, "%d", lines);
+	slow = 1 + seconds() - begin;
+	remove_task(L"session warm", task);
+
+	offset = (int)(10 * slow);
+	if (offset < 10)
+		offset = 10;
+	if (offset > 120)
+		offset = 120;	/* bounded, even on a very slow machine */
+	local_time(start, offset);
+	swprintf(triggers, 512, L"<TimeTrigger><StartBoundary>%ls</StartBoundary></TimeTrigger>", start);
+	opt.triggers = triggers;
+	hr = register_task(L"session", &opt, &task);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!task)
+		return;
+	CHECK(!read_output(buf, 2048), "%ls", buf);
+	printf("session: slow=%.2f offset=%d\n", slow, offset);
+	fflush(stdout);
+	IRegisteredTask_Release(task);
+	/* the task and the folder stay: the shell checks them after it fired */
+}
+
+static void test_session_check(void)
+{
+	IRegisteredTask *task;
+	LONG result;
+	DATE date;
+	BSTR str;
+	WCHAR buf[2048];
+	HRESULT hr;
+	int lines;
+
+	str = SysAllocString(L"session");
+	hr = ITaskFolder_GetTask(folder, str, &task);
+	SysFreeString(str);
+	CHECK(hr == S_OK, "%#lx", hr);
+	if (!task)
+		return;
+	lines = read_output(buf, 2048);
+	CHECK(lines == 1, "%d lines: %ls", lines, buf);
+	CHECK(wcsstr(buf, L"[session]") != NULL, "%ls", buf);
+	/* the file comes before the engine has reaped the instance */
+	CHECK(wait_state(task, TASK_STATE_READY, 60) == TASK_STATE_READY, "still runs");
+	hr = IRegisteredTask_get_LastTaskResult(task, &result);
+	CHECK(hr == S_OK && result == 0, "%#lx %ld", hr, result);
+	hr = IRegisteredTask_get_NextRunTime(task, &date);
+	CHECK(hr == S_OK && !date, "%#lx %f", hr, date);
+	remove_task(L"session", task);
+}
+
 int wmain(int argc, WCHAR **argv)
 {
 	ITaskFolder *root;
@@ -947,6 +1031,9 @@ int wmain(int argc, WCHAR **argv)
 	GetModuleFileNameW(NULL, self, MAX_PATH);
 	GetTempPathW(MAX_PATH, out);
 	wcscat(out, L"lsw tasks.txt");
+	/* the shell names the file that the task appends to, in Windows form */
+	if (argc > 2 && (!wcscmp(argv[1], L"session-create") || !wcscmp(argv[1], L"session-check")))
+		lstrcpynW(out, argv[2], MAX_PATH);
 	CoInitializeEx(NULL, COINIT_MULTITHREADED);
 	hr = CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&service);
 	CHECK(hr == S_OK, "%#lx", hr);
@@ -964,7 +1051,19 @@ int wmain(int argc, WCHAR **argv)
 	if (hr != S_OK)
 		return finish("tasks");
 
-	if (argc > 1 && !wcscmp(argv[1], L"slow")) {
+	if (argc > 1 && !wcscmp(argv[1], L"session-create")) {
+		test_session_create();
+		ITaskFolder_Release(folder);
+		ITaskFolder_Release(root);
+		ITaskService_Release(service);
+		SysFreeString(str);
+		CoUninitialize();
+		/* no DeleteFolder and no DeleteFile: the task must survive us */
+		return finish("tasks session-create");
+	}
+	if (argc > 1 && !wcscmp(argv[1], L"session-check"))
+		test_session_check();
+	else if (argc > 1 && !wcscmp(argv[1], L"slow")) {
 		RUN(test_repeat);
 	} else {
 		RUN(test_run);
