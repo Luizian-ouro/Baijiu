@@ -11,8 +11,10 @@ questions.
   through DKMS, so `./program.exe` is executable as a file and the module's
   waits are there.  It needs root and the kernel headers.
 
-The first is implemented here.  The second is the next step (Arch first); the
-repository already carries what it needs: `scripts/install-user.sh`,
+The first is implemented here.  The second is in `packaging/arch`: a PKGBUILD
+for Arch that splits `baijiu` and `baijiu-dkms`, with the module through DKMS;
+a Debian or RPM package would reuse the same staged install, which the
+repository already carries: `scripts/install-user.sh`,
 `scripts/install-module.sh`, `packaging/dkms.conf.in`,
 `packaging/lsw.desktop` and `packaging/lsw-session@.service`.
 
