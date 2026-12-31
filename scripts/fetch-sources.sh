@@ -15,6 +15,13 @@ force=$1
 me=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$SRC/dl"
 
+# The Wine patches are applied with git am, which makes commits; a CI runner
+# has no identity of its own.  An identity that the caller set is kept.
+export GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-lsw}
+export GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-lsw@localhost}
+export GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-lsw}
+export GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-lsw@localhost}
+
 # A download that is not what was pinned stops everything, with both digests.
 verify() {	# file sha256
 	got=$(sha256sum "$1" | cut -d' ' -f1)
