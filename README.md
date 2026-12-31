@@ -45,7 +45,8 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
 ### What the fork adds
 
 * **a session per prefix**, `lsw-session`: `wineserver` and `services.exe` stay up without a program,
-  so services, tray icons, COM servers and scheduled tasks outlive the program that started them
+  and the Task Scheduler is started with them, so services, tray icons, COM servers and scheduled
+  tasks outlive the program that started them
 * **prefixes like distributions**: `lsw list`, `lsw create`, `lsw default`, `lsw export`,
   `lsw import`, `lsw remove`, and a configuration in INI files, read as CLI > environment >
   the prefix's file > the user's file

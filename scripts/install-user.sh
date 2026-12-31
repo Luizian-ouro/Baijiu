@@ -73,6 +73,7 @@ done
 for p in "x86_64 ${ICU64##*/}" "i386 ${ICU32##*/}"; do
 	dir=$root/lib/wine/${p% *}-windows
 	[ -f "$SRC/dl/${p#* }" ] || continue
+	mkdir -p "$dir"
 	for f in $(tar -tf "$SRC/dl/${p#* }"); do
 		tar -xf "$SRC/dl/${p#* }" -C "$dir" --no-same-owner "$f"
 		builtin "$dir/$f"
