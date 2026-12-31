@@ -170,6 +170,8 @@ lsw path --linux 'C:\windows'           the same file, named for the other side
 lsw doctor                              what works and what does not
 lsw trace                               the processes, driver hosts and kernel messages
 lsw trace --channels +relay -- app.exe  run a program with those WINEDEBUG channels
+lsw usb list [HOST]                     devices attached here, or those that HOST exports
+lsw usb attach HOST BUSID               bring in a device that usbipd exports there
 ```
 
 `LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
@@ -417,7 +419,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session, `service`, `trace` |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session, `service`, `trace`, `usb` |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals |
 | `tests/path.sh` | `lsw mounts` and `lsw path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `lsw net status` |
