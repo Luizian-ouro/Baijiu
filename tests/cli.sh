@@ -131,6 +131,38 @@ cat > "$tmp_bin/systemctl" <<'EOF'
 echo "systemctl $*" >> "$LSW_TEST_LOG"
 exit 0
 EOF
+# the USB/IP tool, with one host and one device that are there and one of each that are not
+cat > "$tmp_bin/usbip" <<'EOF'
+#!/bin/sh
+echo "usbip $*" >> "$LSW_TEST_LOG"
+case "$*" in
+"port")
+	echo "Imported USB devices"
+	echo "Port 00: <Port in Use> at High Speed(480Mbps)"
+	exit 0 ;;
+"list -r goodhost")
+	echo "Exportable USB devices"
+	echo " - 1-1: Example device"
+	exit 0 ;;
+"list -r badhost")
+	echo "usbip: error: unable to connect to badhost"
+	exit 1 ;;
+"attach -r goodhost -b 1-1")
+	exit 0 ;;
+"attach -r goodhost -b 9-9")
+	echo "usbip: error: device 9-9 is not exported"
+	exit 1 ;;
+"detach -p 00")
+	echo "usbip: info: Port 00 is now detached"
+	exit 0 ;;
+"detach -p 99")
+	echo "usbip: error: there is no port 99"
+	exit 1 ;;
+*)
+	echo "usbip: error: unexpected arguments: $*"
+	exit 1 ;;
+esac
+EOF
 printf '%s\n' "$(cat "$top/VERSION")" > "$LSW_ROOT/share/lsw/version"
 chmod 755 "$LSW_ROOT/bin/"* "$tmp_bin/"*
 export PATH=$tmp_bin:$LSW_ROOT/bin:$bin:$PATH
@@ -261,6 +293,56 @@ check "a driver host is listed" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -q "drive
 check "and it is in the JSON" sh -c 'LSW_PREFIX=$1 "$2" trace --json | grep -q "\"kind\":\"driver\""' sh "$pref" "$lsw"
 kill "$trace_pid" 2>/dev/null
 wait "$trace_pid" 2>/dev/null
+# ---- the devices of another machine ---------------------------------
+
+# vhci-hcd is not loaded and usbip is not run for real; a directory that looks
+# like the controller and a fake usbip stand in, so that the arguments and the
+# errors can be checked without root or a device.
+mkdir -p "$tmp/vhci" "$tmp/empty"
+: > "$tmp/vhci/attach"
+: > "$tmp/vhci/detach"
+
+check_status "usb list of what is attached" 0 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb list
+check "it asks usbip for the ports" grep -q "^usbip port$" "$LSW_TEST_LOG"
+check_status "usb list of a host" 0 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb list goodhost
+check "it asks usbip for that host's devices" grep -q "^usbip list -r goodhost$" "$LSW_TEST_LOG"
+check_status "a host that does not answer" 3 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb list badhost
+check "and it asks about usbipd" sh -c 'LSW_USB_VHCI=$2 "$1" usb list badhost 2>&1 | grep -q "is usbipd running"' sh "$lsw" "$tmp/vhci"
+
+check_status "attach" 0 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb attach goodhost 1-1
+check "the arguments of attach" grep -q "^usbip attach -r goodhost -b 1-1$" "$LSW_TEST_LOG"
+check "attach says what it did" sh -c 'LSW_USB_VHCI=$2 "$1" usb attach goodhost 1-1 | grep -q "attached 1-1 from goodhost"' sh "$lsw" "$tmp/vhci"
+check_status "a device that is not exported" 2 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb attach goodhost 9-9
+check "and it says where to look" sh -c 'LSW_USB_VHCI=$2 "$1" usb attach goodhost 9-9 2>&1 | grep -q "is 9-9 exported on goodhost"' sh "$lsw" "$tmp/vhci"
+
+check_status "detach" 0 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb detach 00
+check "the arguments of detach" grep -q "^usbip detach -p 00$" "$LSW_TEST_LOG"
+check_status "a port that is not attached" 2 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb detach 99
+check "and it points at the list" sh -c 'LSW_USB_VHCI=$2 "$1" usb detach 99 2>&1 | grep -q "see: lsw usb list"' sh "$lsw" "$tmp/vhci"
+
+# the checks before usbip runs, so that nothing can fail silently
+check_status "usb without the tool" 3 env PATH="$tmp/empty" LSW_USB_VHCI="$tmp/vhci" "$lsw" usb attach goodhost 1-1
+check "and it says what to install" sh -c 'PATH=$2 LSW_USB_VHCI=$3 "$1" usb list 2>&1 | grep -q "usbip is not installed"' sh "$lsw" "$tmp/empty" "$tmp/vhci"
+check_status "without vhci-hcd" 3 env LSW_USB_VHCI="$tmp/nope" "$lsw" usb list
+check "and it says to load the module" sh -c 'LSW_USB_VHCI=$2 "$1" usb attach goodhost 1-1 2>&1 | grep -q "sudo modprobe vhci-hcd"' sh "$lsw" "$tmp/nope"
+
+# as root every file is writable, so this path can only be seen from a user
+mkdir -p "$tmp/vhci-ro"
+: > "$tmp/vhci-ro/attach"
+chmod 0444 "$tmp/vhci-ro/attach"
+if [ "$(id -u)" = 0 ]; then
+	echo "SKIP usb attach without root: running as root"
+else
+	check_status "attach without root" 3 env LSW_USB_VHCI="$tmp/vhci-ro" "$lsw" usb attach goodhost 1-1
+	check "and it names the command" sh -c 'LSW_USB_VHCI=$2 "$1" usb attach goodhost 1-1 2>&1 | grep -q "sudo lsw usb attach goodhost 1-1"' sh "$lsw" "$tmp/vhci-ro"
+fi
+
+# and the usage names the other side
+check_status "no usb subcommand" 1 "$lsw" usb
+check_status "an unknown usb subcommand" 1 "$lsw" usb nope
+check_status "attach without a busid" 1 "$lsw" usb attach goodhost
+check_status "detach without a port" 1 "$lsw" usb detach
+check "the usage explains the export side" sh -c '"$1" usb 2>&1 | grep -q "usbipd -D"' sh "$lsw"
 
 # ---- export and import ----------------------------------------------
 

@@ -1028,6 +1028,29 @@ static int run_tool(char *const argv[])
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* The path of a program in PATH, or NULL.  A test can put a fake usbip there. */
+static char *find_in_path(const char *name)
+{
+	const char *path = getenv("PATH");
+	char *copy, *dir, *save, *found = NULL;
+
+	if (!path || !*path)
+		path = "/usr/local/bin:/usr/bin:/bin";
+	copy = format("%s", path);
+	for (dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
+		char *candidate = format("%s/%s", *dir ? dir : ".", name);
+		struct stat st;
+
+		if (!stat(candidate, &st) && S_ISREG(st.st_mode) && !access(candidate, X_OK)) {
+			found = candidate;
+			break;
+		}
+		free(candidate);
+	}
+	free(copy);
+	return found;
+}
+
 /* Start a program that outlives us: no terminal, no pipes, a session of its own. */
 static int spawn_detached(char *const argv[])
 {
@@ -1880,6 +1903,142 @@ static int net_command(int argc, char **argv)
 	printf("helpers:\n");
 	net_helpers();
 	return OK;
+}
+
+/* ---- USB devices of another machine --------------------------------- */
+
+/*
+ * usbip moves a device of another machine here: the kernel module vhci-hcd is
+ * a virtual host controller, and a device on it is a real /dev/bus/usb device,
+ * so udev and wineusb.sys see it like any other.  The other machine exports it
+ * with usbipd and usbip bind.  There is no server of ours: usbip has no
+ * authentication, so the export side belongs on a trusted network or a tunnel.
+ */
+
+/* The first controller of vhci-hcd.  LSW_USB_VHCI names another one, or the
+ * directory that the tests make. */
+static char *vhci_dir(void)
+{
+	const char *dir = getenv("LSW_USB_VHCI");
+
+	return format("%s", dir && *dir ? dir : "/sys/devices/platform/vhci_hcd.0");
+}
+
+/* Say what is missing about the controller, and whether this user may use it. */
+static int vhci_ready(const char *file, const char *doing, const char *command)
+{
+	char *dir = vhci_dir(), *path = file ? format("%s/%s", dir, file) : NULL;
+	int ret = OK;
+
+	if (access(dir, F_OK)) {
+		fprintf(stderr, "lsw: the kernel module vhci-hcd is not loaded; "
+			"load it first: sudo modprobe vhci-hcd\n");
+		ret = ENVIRONMENT;
+	} else if (path && access(path, W_OK)) {
+		fprintf(stderr, "lsw: %s needs root: sudo %s\n", doing, command);
+		ret = ENVIRONMENT;
+	}
+	free(path);
+	free(dir);
+	return ret;
+}
+
+static void usb_usage(void)
+{
+	fprintf(stderr,
+		"lsw: usage: lsw usb list [HOST]\n"
+		"           lsw usb attach HOST BUSID\n"
+		"           lsw usb detach PORT\n"
+		"lsw: HOST: export the device with usbipd (usbipd-win on Windows):\n"
+		"lsw:   sudo modprobe usbip-host; sudo usbipd -D; usbip list -l;\n"
+		"lsw:   sudo usbip bind -b BUSID.  Here: sudo modprobe vhci-hcd, then run\n"
+		"lsw:   attach as root.  usbip has no authentication, so use a trusted\n"
+		"lsw:   network or a tunnel.\n");
+}
+
+static int usb_command(int argc, char **argv)
+{
+	char *usbip;
+	int ret;
+
+	if (argc < 1 ||
+	    (!strcmp(argv[0], "list") && argc > 2) ||
+	    (!strcmp(argv[0], "attach") && argc != 3) ||
+	    (!strcmp(argv[0], "detach") && argc != 2) ||
+	    (strcmp(argv[0], "list") && strcmp(argv[0], "attach") && strcmp(argv[0], "detach"))) {
+		usb_usage();
+		return USAGE_ERROR;
+	}
+	usbip = find_in_path("usbip");
+	if (!usbip) {
+		fprintf(stderr, "lsw: usbip is not installed; install the usbip package "
+			"of your distribution\n");
+		return ENVIRONMENT;
+	}
+
+	if (!strcmp(argv[0], "list")) {
+		if (argc == 2) {
+			/* the devices that HOST offers, before attach */
+			if (run_tool((char *[]){ usbip, "list", "-r", argv[1], NULL })) {
+				fprintf(stderr, "lsw: usbip could not list the devices of %s; "
+					"is usbipd running there?\n", argv[1]);
+				ret = ENVIRONMENT;
+			} else {
+				ret = OK;
+			}
+		} else {
+			/* what is attached here now, with its ports */
+			ret = vhci_ready(NULL, NULL, NULL);
+			if (!ret && run_tool((char *[]){ usbip, "port", NULL })) {
+				fprintf(stderr, "lsw: usbip port failed; is the module "
+					"vhci-hcd there?\n");
+				ret = ENVIRONMENT;
+			}
+		}
+		free(usbip);
+		return ret;
+	}
+
+	if (!strcmp(argv[0], "attach")) {
+		char *command = format("lsw usb attach %s %s", argv[1], argv[2]);
+
+		ret = vhci_ready("attach", "attaching a device", command);
+		free(command);
+		if (ret) {
+			free(usbip);
+			return ret;
+		}
+		if (run_tool((char *[]){ usbip, "attach", "-r", argv[1], "-b", argv[2], NULL })) {
+			fprintf(stderr, "lsw: usbip attach failed; is %s exported on %s? "
+				"see: usbip list -r %s\n", argv[2], argv[1], argv[1]);
+			free(usbip);
+			return NOT_FOUND;
+		}
+		printf("attached %s from %s\n", argv[2], argv[1]);
+		free(usbip);
+		return OK;
+	}
+
+	/* detach */
+	{
+		char *command = format("lsw usb detach %s", argv[1]);
+
+		ret = vhci_ready("detach", "detaching a device", command);
+		free(command);
+		if (ret) {
+			free(usbip);
+			return ret;
+		}
+		if (run_tool((char *[]){ usbip, "detach", "-p", argv[1], NULL })) {
+			fprintf(stderr, "lsw: usbip detach failed; is port %s attached? "
+				"see: lsw usb list\n", argv[1]);
+			free(usbip);
+			return NOT_FOUND;
+		}
+		printf("detached port %s\n", argv[1]);
+		free(usbip);
+		return OK;
+	}
 }
 
 /* ---- updating ------------------------------------------------------- */
@@ -2753,6 +2912,10 @@ static void usage(FILE *out)
 		"       lsw trace [--json] [--channels LIST] [-- PROGRAM ...]\n"
 		"                               processes, driver hosts and kernel messages; with --,\n"
 		"                               run PROGRAM with those WINEDEBUG channels\n"
+		"       lsw usb list [HOST]     the devices attached from another machine, or\n"
+		"                               those that HOST exports with usbipd\n"
+		"       lsw usb attach HOST BUSID\n"
+		"       lsw usb detach PORT\n"
 		"       lsw kill                end everything running in the prefix\n"
 		"       lsw steam install       let Steam run games with LSW\n"
 		"       lsw windows-setup medium.iso\n"
@@ -3176,6 +3339,8 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(cmd, "net"))
 		return net_command(argc - 2, argv + 2);
+	if (!strcmp(cmd, "usb"))
+		return usb_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "config"))
 		return config_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "session"))
