@@ -1,0 +1,111 @@
+# Packaging Baijiu
+
+There are two ways to put Baijiu in front of a user, and they answer different
+questions.
+
+* A **portable bundle** is one tarball, unpacked under a user's home, with no
+  root and no system paths.  It runs programs and opens `.exe` files from the
+  file manager, and carries its own Wine.  It cannot install the kernel
+  module.
+* A **system package** installs `/opt/lsw`, the commands and the module
+  through DKMS, so `./program.exe` is executable as a file and the module's
+  waits are there.  It needs root and the kernel headers.
+
+The first is implemented here.  The second is the next step (Arch first); the
+repository already carries what it needs: `scripts/install-user.sh`,
+`scripts/install-module.sh`, `packaging/dkms.conf.in`,
+`packaging/lsw.desktop` and `packaging/lsw-session@.service`.
+
+## The portable bundle
+
+Build a tree first (`make`, or `make wine tools module`), then:
+
+```sh
+scripts/package-portable.sh                       # make install into a staging dir, then bundle
+scripts/package-portable.sh --stage /opt/lsw/current   # from an installed version
+```
+
+The output is `build/bundle/baijiu-<version>/` and, unless `--no-tar` is
+given, `baijiu-<version>-x86_64.tar.zst` with a `.sha256` next to it.  A
+bundle of a full build is about 1.2 GB unpacked and about 380 MB compressed.
+
+The tarball contains:
+
+```
+baijiu-<version>/
+	bin/            Wine, wineboot, wineserver, lsw, lsw-session, baijiu
+	lib/wine/       the builtin DLLs, DXVK/vkd3d-proton if they were built
+	share/wine/     fonts, nls, wine.inf, mono and gecko
+	share/lsw/      versions.sh, so `lsw version` says what it is
+	LICENSES/
+	install.sh      per-user install and uninstall
+	baijiu.desktop.in, baijiu-session@.service.in
+	README
+```
+
+The tree is relocatable: the `bin/baijiu` wrapper derives `LSW_ROOT` from its
+own resolved path, and Wine finds its libraries relative to the loader.
+
+### Installing it for a user
+
+```sh
+tar --zstd -xf baijiu-0.1.0-x86_64.tar.zst
+cd baijiu-0.1.0
+./install.sh
+```
+
+That copies the tree to `~/.local/share/baijiu/<version>`, points
+`~/.local/share/baijiu/current` at it, links `~/.local/bin/baijiu` to the
+wrapper, installs `baijiu.desktop` with the `.exe` MIME types and makes it the
+handler for them, and installs and enables a `systemd --user` unit
+`baijiu-session@default` that keeps the default prefix up.  Options:
+`--prefix DIR`, `--bin DIR`, `--no-desktop`, `--no-session`.
+
+Use it as the command, or from the file manager:
+
+```sh
+baijiu program.exe
+baijiu wine cmd
+baijiu session start
+baijiu status
+```
+
+Prefixes are the same as a system installation's:
+`~/.local/share/lsw/prefixes/<name>`, and `LSW_PREFIX`/`WINEPREFIX` choose one
+per program.
+
+### What the bundle does not do
+
+* **The kernel module.**  Without it, programs run through Wine's own paths,
+  but `./program.exe` is not executable as a file (the bundle has no binfmt
+  handler), and the fast waits and wineserver requests are missing.  Use the
+  command or the file-manager association; install the system package for the
+  module.
+* **Direct3D.**  A bundle built without `make d3d` has no DXVK or vkd3d-proton,
+  so Direct3D goes through Wine's OpenGL.
+* **`lsw update`.**  It builds from a source tree; a bundle is updated by
+  unpacking a newer one and running its `install.sh`.
+
+### Uninstalling
+
+```sh
+~/.local/share/baijiu/current/install.sh --uninstall
+```
+
+This removes that version, the command and the desktop file.  Prefixes and the
+programs in them stay.
+
+### Testing
+
+`tests/package.sh` packages an installed tree, installs it under a temporary
+home, runs `wine cmd /c exit` through the installed command, and uninstalls.
+It needs a built Wine (`LSW_STAGE` selects the tree) and exits 2 without one.
+Run it on a machine with disk, not inside the emulator, whose `/tmp` is
+memory.
+
+## Licences
+
+A bundle carries `LICENSES/`: Baijiu's GPL-2.0 and LGPL-2.1, Wine's
+LGPL-2.1-or-later, DXVK's zlib, vkd3d-proton, dxvk-nvapi, Microsoft's driver
+framework, and the font licences.  Microsoft's own DLLs are not included; they
+are taken from a user's Windows medium with `lsw windows-setup`.

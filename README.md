@@ -116,6 +116,11 @@ in the prefixes that no session is using, and removes the version that nothing u
 `lsw update --check` says whether what is installed is what the sources pin, `lsw update --version <v>`
 switches to another version that is installed. `sudo make uninstall` removes all of them.
 
+To install without root, for one user, build the tree and run `scripts/package-portable.sh`: it
+writes a relocatable tarball that is unpacked under `~/.local/share/baijiu` and needs no system
+paths. `docs/PACKAGING.md` describes what it contains and what it cannot do without the kernel
+module.
+
 ## Using it
 
 Run programs directly, or with `lsw`:
