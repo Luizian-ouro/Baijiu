@@ -358,6 +358,10 @@ check "the Windows version of the copy" grep -q 'reg add HKCU\\Software\\Wine /v
 check_status "import onto a name that is taken" 2 "$lsw" import "$tmp/work.tar.zst" copy
 check_status "import of nothing" 2 "$lsw" import "$tmp/nope.tar.zst" third
 
+check "export to a pipe" bash -c 'set -o pipefail; "$1" export work - | "$1" import - piped --winver 11' bash "$lsw"
+check "the piped copy is there" test -d "$XDG_DATA_HOME/lsw/prefixes/piped/drive_c/windows"
+check "the stream is a zstd tarball" bash -c '"$1" export work - | tar --zstd -tf - | grep -q "dosdevices"' bash "$lsw"
+
 # ---- removing -------------------------------------------------------
 
 check_status "the default prefix is not removed" 2 "$lsw" remove work
@@ -365,6 +369,7 @@ check_status "unless it is forced" 0 "$lsw" remove --force work
 check "it is gone" test ! -e "$XDG_DATA_HOME/lsw/prefixes/work"
 check_status "removing it again" 2 "$lsw" remove work
 check_status "removing the other one" 0 "$lsw" remove copy
+check_status "removing the piped one" 0 "$lsw" remove piped
 
 # ---- what was there before ------------------------------------------
 

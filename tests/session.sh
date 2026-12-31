@@ -270,4 +270,12 @@ check "the signal ends it" sh -c '"$1" --prefix "$2" --foreground >/dev/null 2>&
 	for i in $(seq 100); do [ -S "$3" ] && break; sleep 0.05; done;
 	kill $p; wait $p; [ $? = 0 ] && [ ! -e "$3" ]' sh "$session" "$LSW_PREFIX" "$sock"
 
+# the boot command of the prefix runs when the session starts
+printf '[session]\nboot_command = echo booted\n' > "$LSW_PREFIX/lsw.conf"
+start 600
+check "the boot command runs" wait_for_line '^wine cmd /c echo booted$'
+stop "$pid"
+wait "$pid" 2>/dev/null
+rm -f "$LSW_PREFIX/lsw.conf"
+
 exit $status

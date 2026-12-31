@@ -161,9 +161,11 @@ lsw create work --winver 10             a new one, with Windows 10 in it
 lsw default work                        the one that "lsw program.exe" uses
 lsw export work work.tar.zst            a copy to another machine
 lsw import work.tar.zst here            and back again
+lsw export work - | lsw import - here   the same through a pipe, e.g. over ssh
 lsw remove work                         when it is not needed any more
 lsw session start                       services and scheduled tasks stay up
 lsw config list                         get and set: lsw config set net.allow_l2 false
+                                        session.boot_command runs at session start
 lsw net status                          interfaces, routes, name servers, helpers
 lsw mounts                              the drives, from both sides
 lsw path --linux 'C:\windows'           the same file, named for the other side

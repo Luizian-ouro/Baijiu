@@ -125,7 +125,7 @@ static void note(const char *fmt, ...)
 /* The value of @key in the [@section] of an INI file, or NULL. */
 static const char *config_file_value(const char *path, const char *section, const char *key)
 {
-	static char value[64];
+	static char value[1024];
 	char line[256], *text, *eq, *val;
 	int inside = 0;
 	FILE *f;
@@ -208,6 +208,7 @@ static void setup_layer2(void)
 	free(user);
 }
 
+
 static void setup_environment(void)
 {
 	const char *path = getenv("PATH");
@@ -275,6 +276,34 @@ static pid_t spawn(char *const argv[])
 		_exit(127);
 	}
 	return pid;
+}
+
+/* The Windows command of session.boot_command, run when the session starts. */
+static void run_boot_command(void)
+{
+	char *own = aprintf("%s/lsw.conf", prefix), *user = NULL;
+	const char *config = getenv("XDG_CONFIG_HOME"), *value;
+
+	value = config_file_value(own, "session", "boot_command");
+	if (!value) {
+		if (config && *config == '/')
+			user = aprintf("%s/lsw/config", config);
+		else if (getenv("HOME"))
+			user = aprintf("%s/.config/lsw/config", getenv("HOME"));
+		value = config_file_value(user, "session", "boot_command");
+	}
+	if (value && *value) {
+		char *argv[] = { aprintf("%s/bin/wine", root), "cmd", "/c", (char *)value, NULL };
+		char *wine = argv[0];
+
+		if (spawn(argv) < 0)
+			note("cannot run the boot command: %s", strerror(errno));
+		else
+			note("boot command: %s", value);
+		free(wine);
+	}
+	free(own);
+	free(user);
 }
 
 /* Wait for @pid, and kill it if it takes longer than @timeout_ms. */
@@ -1140,6 +1169,7 @@ int main(int argc, char **argv)
 	services_pid = start_services();
 	if (services_pid > 0)
 		wait_for_scheduler();
+	run_boot_command();
 	last_add = now_ms();
 
 	for (;;) {

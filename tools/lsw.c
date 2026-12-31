@@ -1505,7 +1505,8 @@ static int remove_command(const char *name, int force)
 
 static int export_command(const char *name, const char *file)
 {
-	char *dir, *tmp;
+	char *dir, *tmp = NULL;
+	int stream = !strcmp(file, "-");
 	char *argv[] = { "tar", "--zstd", "-cf", NULL, "-C", NULL, ".", NULL };
 
 	if (!valid_prefix_name(name) || !prefix_exists(name)) {
@@ -1513,27 +1514,34 @@ static int export_command(const char *name, const char *file)
 		return NOT_FOUND;
 	}
 	dir = prefix_dir(name);
-	tmp = format("%s.tmp", file);
-	argv[3] = tmp;
+	if (!stream)
+		tmp = format("%s.tmp", file);
+	argv[3] = stream ? "-" : tmp;
 	argv[5] = dir;
 	/* the links of dosdevices are stored as links, so what they point to is not in it */
 	if (run_tool(argv)) {
 		fprintf(stderr, "lsw: tar failed; is the file writable and zstd there?\n");
-		unlink(tmp);
+		if (tmp) {
+			unlink(tmp);
+			free(tmp);
+		}
 		return ENVIRONMENT;
 	}
-	if (rename(tmp, file)) {
+	if (!stream && rename(tmp, file)) {
 		fprintf(stderr, "lsw: cannot rename %s: %s\n", tmp, strerror(errno));
 		unlink(tmp);
+		free(tmp);
 		return ENVIRONMENT;
 	}
+	free(tmp);
 	return OK;
 }
 
 static int import_command(const char *file, const char *name, const char *winver)
 {
 	char *dir, *devices;
-	char *argv[] = { "tar", "--zstd", "-xf", (char *)file, "-C", NULL, NULL };
+	int stream = !strcmp(file, "-");
+	char *argv[] = { "tar", "--zstd", "-xf", stream ? "-" : (char *)file, "-C", NULL, NULL };
 
 	if (!valid_prefix_name(name)) {
 		fprintf(stderr, "lsw: %s is not a name for a prefix\n", name);
@@ -1543,7 +1551,7 @@ static int import_command(const char *file, const char *name, const char *winver
 		fprintf(stderr, "lsw: --winver is 7, 8, 10 or 11\n");
 		return USAGE_ERROR;
 	}
-	if (access(file, R_OK)) {
+	if (!stream && access(file, R_OK)) {
 		fprintf(stderr, "lsw: %s: %s\n", file, strerror(errno));
 		return NOT_FOUND;
 	}
@@ -2934,8 +2942,9 @@ static void usage(FILE *out)
 		"  lsw create NAME [--winver 7|8|10|11]\n"
 		"  lsw remove NAME [--force]        and everything in it\n"
 		"  lsw default [NAME]               which prefix a program runs in\n"
-		"  lsw export NAME FILE             a compressed copy, with tar --zstd\n"
-		"  lsw import FILE NAME [--winver 7|8|10|11]\n"
+		"  lsw export NAME FILE|-           a compressed copy, with tar --zstd; - is stdout\n"
+		"  lsw import FILE|- NAME [--winver 7|8|10|11]\n"
+		"                                   from a file, or from stdin with -\n"
 		"  lsw session start|stop|status|enable|disable [NAME]\n"
 		"                                   services and scheduled tasks stay up\n"
 		"  lsw net status                   the interfaces, routes, name servers and helpers\n"
