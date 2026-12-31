@@ -67,7 +67,8 @@ real_prefix=$(realpath "$prefix")
 check_status "mounts" 0 "$lsw" mounts
 check "the header" sh -c '"$1" mounts | head -1 | grep -q "^drive  *kind  *windows  *linux  *writable"' sh "$lsw"
 check "the link of C:" sh -c '"$1" mounts | grep -q "^c:  *link  *C:\\\\  *$2  *yes"' sh "$lsw" "$real_prefix/drive_c"
-check "the link of Z:" sh -c '"$1" mounts | grep -q "^z:  *link  *Z:\\\\  */  *no"' sh "$lsw"
+# not the writable column: whether / is writable depends on who runs the suite
+check "the link of Z:" sh -c '"$1" mounts | grep -q "^z:  *link  *Z:\\\\  */  *"' sh "$lsw"
 check "the prefix itself" sh -c '"$1" mounts | grep -q "^c:  *prefix  *C:\\\\  *$2  *yes"' sh "$lsw" "$real_prefix/drive_c"
 check "a drive with a space" sh -c '"$1" mounts | grep -q "^d:  *link  *D:\\\\  *$2  *yes"' sh "$lsw" "$tmp/space in it"
 
