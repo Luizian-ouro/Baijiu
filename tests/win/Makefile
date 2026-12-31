@@ -2,6 +2,9 @@
 # Windows test programs, cross-compiled for i386 and x86-64.
 O ?= ../../build/win
 CFLAGS = -O2 -Wall -Wno-format-zero-length -static-libgcc
+# drivers need the DDK headers of the cross compiler
+DDK32 ?= /usr/i686-w64-mingw32/include/ddk
+DDK64 ?= /usr/x86_64-w64-mingw32/include/ddk
 CONSOLE = console driver sync handles closing iocp sockets loopback alpc winrt mui container syscalls bench filebench args winring0 pawnio vigem registry regstore reghive offreg regnt regtx regcrash regbench hkcr win7 d3d8 d3d9 d3d11 d3d12 dxgi duplication dcomp transparent display clipboard d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim buffer dwm wic api unixsock conpty usb objsec files fsdrive disks vdisk diskinfo propsys listgroup tasks tap swdevice wintun wireguard firewall serial stdio fileop sideload hotkey times services inputfilter usbdrv notify
 # these use headers that C cannot
 CPLUSPLUS = dcomp d2d d2draw d2effect d2builtin d2custom d2list d2stroke fonts uianim
@@ -263,34 +266,34 @@ $(O)/testnotify%.dll: testnotify.c testnotify.h | $(O)
 DRVFLAGS = -Wno-multichar -D_WIN32_WINNT=0x0601 -DNTDDI_VERSION=0x06010000 \
 	-shared -nostdlib -s -Wl,--subsystem,native -Wl,--image-base,0x10000 -Wl,--entry,
 $(O)/testdrv32.sys: testdrv.c testdrv.h testhw.h | $(O)
-	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC32) $(CFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
 $(O)/testdrv64.sys: testdrv.c testdrv.h testhw.h | $(O)
-	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC64) $(CFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
 $(O)/testreg32.sys: testreg.c testreg.h | $(O)
-	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC32) $(CFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
 $(O)/testreg64.sys: testreg.c testreg.h | $(O)
-	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC64) $(CFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
 $(O)/testslow32.sys: testslow.c | $(O)
-	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC32) $(CFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
 $(O)/testslow64.sys: testslow.c | $(O)
-	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC64) $(CFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
 $(O)/testdisk32.sys: testdisk.c | $(O)
-	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC32) $(CFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
 $(O)/testdisk64.sys: testdisk.c | $(O)
-	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC64) $(CFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
 $(O)/testinput32.sys: testinput.c testinput.h | $(O)
-	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC32) $(CFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lntoskrnl -lhal -lgcc
 $(O)/testinput64.sys: testinput.c testinput.h | $(O)
-	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
+	$(CC64) $(CFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< -lntoskrnl -lhal -lgcc
 
 $(O)/testusb32.sys: testusb.c testusb.h | $(O)
-	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lusbd -lntoskrnl -lhal -lgcc
+	$(CC32) $(CFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< -lusbd -lntoskrnl -lhal -lgcc
 $(O)/testusb64.sys: testusb.c testusb.h | $(O)
-	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< -lusbd -lntoskrnl -lhal -lgcc
+	$(CC64) $(CFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< -lusbd -lntoskrnl -lhal -lgcc
 
 $(O)/driver32.exe $(O)/driver64.exe: testdrv.h
 $(O)/disks32.exe $(O)/disks64.exe: packed.h
@@ -309,10 +312,10 @@ $(O)/include/fltkernel.h: $(WINESRC)/include/ddk/fltkernel.h
 	cp $< $@
 FLTFLAGS = -Wno-unknown-pragmas -Wno-attributes -Wno-array-bounds -I$(O)/include
 $(O)/testflt32.sys: testflt.c testflt.h $(O)/include/fltkernel.h $(call FLTMGR,i386)
-	$(CC32) $(CFLAGS) $(FLTFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+	$(CC32) $(CFLAGS) $(FLTFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call FLTMGR,i386) -lntoskrnl -lhal -lgcc
 $(O)/testflt64.sys: testflt.c testflt.h $(O)/include/fltkernel.h $(call FLTMGR,x86_64)
-	$(CC64) $(CFLAGS) $(FLTFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+	$(CC64) $(CFLAGS) $(FLTFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call FLTMGR,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/filter32.exe $(O)/filter64.exe: testflt.h
@@ -357,10 +360,10 @@ $(O)/testwfp32.sys $(O)/testwfp64.sys: testwfp.h
 $(O)/testale32.sys $(O)/testale64.sys: testale.h
 $(O)/teststm32.sys $(O)/teststm64.sys: teststm.h
 $(O)/testwfp32.sys $(O)/testale32.sys $(O)/teststm32.sys: $(O)/%32.sys: %.c $(WFPDRV_DEPS) $(call WFPLIBS,i386)
-	$(CC32) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+	$(CC32) $(CFLAGS) -Iwfpcompat -I$(O)/include -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WFPLIBS,i386) -lntoskrnl -lhal -lgcc
 $(O)/testwfp64.sys $(O)/testale64.sys $(O)/teststm64.sys: $(O)/%64.sys: %.c $(WFPDRV_DEPS) $(call WFPLIBS,x86_64)
-	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WFPLIBS,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/protocol32.exe $(O)/protocol64.exe: testprot.h farend.h
@@ -385,10 +388,10 @@ $(O)/testmux32.sys $(O)/testmux64.sys: testmux.h
 $(O)/testpass32.sys $(O)/testpass64.sys: testpass.h
 NDISDRV_DEPS = wfpcompat/types.h $(O)/include/ndis.h $(O)/include/ntddndis.h
 $(O)/testprot32.sys $(O)/testlwf32.sys $(O)/testmini32.sys $(O)/testmux32.sys $(O)/testpass32.sys: $(O)/%32.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,i386)
-	$(CC32) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+	$(CC32) $(CFLAGS) -Iwfpcompat -I$(O)/include -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WINELIB,ndis,i386) -lntoskrnl -lhal -lgcc
 $(O)/testprot64.sys $(O)/testlwf64.sys $(O)/testmini64.sys $(O)/testmux64.sys $(O)/testpass64.sys: $(O)/%64.sys: %.c $(NDISDRV_DEPS) $(call WINELIB,ndis,x86_64)
-	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+	$(CC64) $(CFLAGS) -Iwfpcompat -I$(O)/include -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,ndis,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/include/wsk.h: $(O)/include/%.h: $(WINESRC)/include/ddk/%.h
@@ -398,10 +401,10 @@ $(O)/wsk32.exe $(O)/wsk64.exe: testwsk.h $(O)/include/wsk.h
 $(O)/wsk32.exe $(O)/wsk64.exe: CFLAGS += -I$(O)/include
 TESTWSK_DEPS = testwsk.c testwsk.h $(wildcard wskcompat/*.h) $(O)/include/wsk.h
 $(O)/testwsk32.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,i386)
-	$(CC32) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+	$(CC32) $(CFLAGS) -Iwskcompat -I$(O)/include -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WINELIB,netio,i386) -lntoskrnl -lhal -lgcc
 $(O)/testwsk64.sys: $(TESTWSK_DEPS) $(call WINELIB,netio,x86_64)
-	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,netio,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/include/netioddk.h $(O)/include/netiodef.h: $(O)/include/%.h:
@@ -414,10 +417,10 @@ TESTDDI_SRC = testddi.c ddidisk.c ddiio.c ddilib.c ddinmr.c ddirtl.c
 TESTDDI_LIBS = $(foreach l,netio hidparse usbd storport ksecdd cng,$(call WINELIB,$(l),$(1))) $(call NTOSLIB,$(1))
 TESTDDI_DEPS = $(TESTDDI_SRC) testddi.h $(wildcard wskcompat/*.h) $(addprefix $(O)/include/,wsk.h netioddk.h netiodef.h)
 $(O)/testddi32.sys: $(TESTDDI_DEPS) $(call TESTDDI_LIBS,i386)
-	$(CC32) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ \
+	$(CC32) $(CFLAGS) -Iwskcompat -I$(O)/include -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ \
 		$(TESTDDI_SRC) $(call TESTDDI_LIBS,i386) -lntoskrnl -lhal -lgcc
 $(O)/testddi64.sys: $(TESTDDI_DEPS) $(call TESTDDI_LIBS,x86_64)
-	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ \
+	$(CC64) $(CFLAGS) -Iwskcompat -I$(O)/include -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ \
 		$(TESTDDI_SRC) $(call TESTDDI_LIBS,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/ci32.exe $(O)/ci64.exe: testci.h
@@ -425,9 +428,9 @@ CILIB = $(WINEOBJ)/dlls/ci/$(1)-windows/libci.a
 $(foreach a,i386 x86_64,$(call CILIB,$(a))):
 	$(MAKE) -C $(WINEOBJ) $(@:$(WINEOBJ)/%=%)
 $(O)/testci32.sys: testci.c testci.h $(call CILIB,i386) | $(O)
-	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< $(call CILIB,i386) -lntoskrnl -lhal -lgcc
+	$(CC32) $(CFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< $(call CILIB,i386) -lntoskrnl -lhal -lgcc
 $(O)/testci64.sys: testci.c testci.h $(call CILIB,x86_64) | $(O)
-	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< $(call CILIB,x86_64) -lntoskrnl -lhal -lgcc
+	$(CC64) $(CFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< $(call CILIB,x86_64) -lntoskrnl -lhal -lgcc
 $(O)/ci/expected.txt: cifiles.py msix.py $(O)/args64.exe
 	python3 cifiles.py $(O)/args64.exe $(@D)
 
@@ -439,37 +442,37 @@ $(O)/include/ddk/storport.h: $(WINESRC)/include/ddk/storport.h
 STORFLAGS = -DWINAPIV=__cdecl -I$(O)/include
 $(O)/teststorx32.sys $(O)/teststorx64.sys: STORFLAGS += -DEXTENDED_REQUESTS=1
 $(O)/teststor32.sys $(O)/teststorx32.sys: teststor.c teststor.h $(O)/include/ddk/storport.h $(call WINELIB,storport,i386) | $(O)
-	$(CC32) $(CFLAGS) $(STORFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+	$(CC32) $(CFLAGS) $(STORFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WINELIB,storport,i386) -lntoskrnl -lhal -lgcc
 $(O)/teststor64.sys $(O)/teststorx64.sys: teststor.c teststor.h $(O)/include/ddk/storport.h $(call WINELIB,storport,x86_64) | $(O)
-	$(CC64) $(CFLAGS) $(STORFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+	$(CC64) $(CFLAGS) $(STORFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,storport,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/scsi32.exe $(O)/scsi64.exe: testscsi.h isoimage.h
 $(O)/testscsi32.sys: testscsi.c testscsi.h $(call WINELIB,scsiport,i386) | $(O)
-	$(CC32) $(CFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+	$(CC32) $(CFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WINELIB,scsiport,i386) -lntoskrnl -lhal -lgcc
 $(O)/testscsi64.sys: testscsi.c testscsi.h $(call WINELIB,scsiport,x86_64) | $(O)
-	$(CC64) $(CFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+	$(CC64) $(CFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,scsiport,x86_64) -lntoskrnl -lhal -lgcc
 
 $(O)/audio32.exe $(O)/audio64.exe: testaudio.h
 # it is in C++, like most drivers of this kind
 AUDIOFLAGS = -Wno-unknown-pragmas -Wno-attributes -fno-exceptions -fno-rtti -fno-threadsafe-statics
 $(O)/testaudio32.sys: testaudio.cpp testaudio.h $(call WINELIB,portcls,i386) | $(O)
-	$(CXX32) $(CFLAGS) $(AUDIOFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+	$(CXX32) $(CFLAGS) $(AUDIOFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WINELIB,portcls,i386) -lksguid -lntoskrnl -lhal -lgcc
 $(O)/testaudio64.sys: testaudio.cpp testaudio.h $(call WINELIB,portcls,x86_64) | $(O)
-	$(CXX64) $(CFLAGS) $(AUDIOFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+	$(CXX64) $(CFLAGS) $(AUDIOFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,portcls,x86_64) -lksguid -lntoskrnl -lhal -lgcc
 
 $(O)/ks32.exe $(O)/ks64.exe: testks.h
 KSFLAGS = -Wno-unknown-pragmas -Wno-attributes -Wno-missing-braces -DNOBITMAP
 $(O)/testks32.sys: testks.c testks.h $(call WINELIB,ks,i386) | $(O)
-	$(CC32) $(CFLAGS) $(KSFLAGS) -I/usr/i686-w64-mingw32/include/ddk $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
+	$(CC32) $(CFLAGS) $(KSFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< \
 		$(call WINELIB,ks,i386) -lksguid -lntoskrnl -lhal -lgcc
 $(O)/testks64.sys: testks.c testks.h $(call WINELIB,ks,x86_64) | $(O)
-	$(CC64) $(CFLAGS) $(KSFLAGS) -I/usr/x86_64-w64-mingw32/include/ddk $(DRVFLAGS)DriverEntry -o $@ $< \
+	$(CC64) $(CFLAGS) $(KSFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< \
 		$(call WINELIB,ks,x86_64) -lksguid -lntoskrnl -lhal -lgcc
 
 # mingw-w64 has no headers for notifications, and its other headers of the Windows Runtime are older
