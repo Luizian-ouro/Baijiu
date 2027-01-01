@@ -7,6 +7,10 @@ usage: openvpn_tls.py lsw directory-of-openvpn.exe linux-openvpn [tap|gui|udp|tc
 
 Needs root, openssl and an installed OpenVPN in the prefix.  The server runs in a network namespace of its own; all
 that comes out of it is the encrypted connection.
+
+Run this in the VM of tests/qemu/run.sh, as root.  OpenVPN sets name servers of its adapter, and the installed bju-net
+that applies them ignores LSW_NET_* under AT_SECURE: on a host without systemd-resolved or openresolv, the helper's
+last resort writes a marked block of the host's /etc/resolv.conf with the servers of the test tunnel.
 """
 import fcntl, hashlib, os, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 

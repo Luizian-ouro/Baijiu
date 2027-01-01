@@ -6,6 +6,10 @@ usage: wireguard_app.py lsw 'C:\\Program Files\\WireGuard' [service|window...]
 
 Needs root and an installed WireGuard in the prefix, and a display and xdotool for the window.  The tunnel is in network
 namespaces of its own.  On a prefix that is used otherwise, it removes a tunnel with the name lswtest.
+
+Run this in the VM of tests/qemu/run.sh, as root.  WireGuard sets name servers of its adapter, and the installed
+bju-net that applies them ignores LSW_NET_* under AT_SECURE: on a host without systemd-resolved or openresolv, the
+helper's last resort writes a marked block of the host's /etc/resolv.conf with the servers of the test tunnel.
 """
 import base64, os, shutil, socket, subprocess, sys, tempfile, threading, time
 import capture, wireguard

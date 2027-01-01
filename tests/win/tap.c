@@ -792,6 +792,11 @@ static void test_commands(void)
 	RUN_OK("netsh interface ip delete address \"%s\" 10.213.8.5", name);
 	CHECK(!get_address("10.213.8.5", 0) && get_address("10.213.7.5", 0));
 
+	/* These name servers go to the installed bju-net, which ignores LSW_NET_* under
+	 * AT_SECURE: run this only in the VM of tests/qemu/run.sh.  On a host without
+	 * systemd-resolved or openresolv, the helper's last resort writes a marked block of
+	 * the host's /etc/resolv.conf with the test servers, and the host then asks
+	 * 10.213.7.1 for names. */
 	RUN_OK("netsh interface ip set dns \"%s\" static 10.213.7.1 register=none validate=no", name);
 	RUN_OK("netsh interface ip add dnsservers name=%lu address=10.213.7.2 validate=no", if_index);
 	CHECK(has_dns_server("10.213.7.1,10.213.7.2"));
