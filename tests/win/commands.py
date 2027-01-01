@@ -4797,6 +4797,59 @@ def test_wininet(d):
                 check(x[3].get('cookie') == 'own=1', 'the cookie is %r' % x[3].get('cookie'))
 
 
+# The server of the pinned Wine ends as soon as no program of the prefix is
+# left, and takes services.exe with it.  The programs that one test runs need
+# it between them: subst, at, wmic, perf and the event tests use the services
+# that go away with it.  tests/win/run.sh runs this program once for each test,
+# so the keeper lives for that test only; the tests that end the session,
+# shutdown and logoff, end their own keeper and no other one.  A keeper around
+# the whole suite would not survive them, which is why there is none.
+KEEPER_TIMEOUT = 3600  # longer than the 2400 s that tests/win/run.sh allows a test
+KEEPER_SETTLE = 2.0  # seconds it must stay up where it cannot be seen running
+
+
+def start_keeper():
+    try:
+        return subprocess.Popen([lsw, 'waitfor', '/t', str(KEEPER_TIMEOUT), 'LswCommandsKeeper'],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        print('failed: cannot start the keeper of the prefix: %s' % e, flush=True)
+        return None
+
+
+def wait_for_keeper(keeper):
+    """Wait, for a bounded time, until the keeper runs the program of the prefix.
+
+    Where the OS shows it, the launcher has become waitfor.exe once it has
+    reached the server; otherwise staying up for KEEPER_SETTLE is enough.
+    False means it died and the test would run without the services it needs.
+    """
+    start = time.monotonic()
+    while time.monotonic() - start < KEEPER_SETTLE:
+        if keeper.poll() is not None:
+            return False
+        try:
+            with open('/proc/%d/comm' % keeper.pid) as f:
+                if f.read().strip() == 'waitfor':
+                    return True
+        except OSError:
+            pass
+        time.sleep(0.1)
+    return keeper.poll() is None
+
+
+def stop_keeper(keeper):
+    """Stop the keeper, whether the test ended the session and took it along or not."""
+    if keeper is None or keeper.poll() is not None:
+        return
+    keeper.terminate()
+    try:
+        keeper.wait(10)
+    except subprocess.TimeoutExpired:
+        keeper.kill()
+        keeper.wait()
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
@@ -4805,14 +4858,34 @@ def main():
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
                              'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail', 'discs']
+    keeper = None
+
+    def on_term(signum, frame):
+        # where it was when the time was up, as faulthandler did before, and
+        # then none of the prefix outlives the test
+        faulthandler.dump_traceback()
+        stop_keeper(keeper)
+        sys.exit(128 + signum)
+    signal.signal(signal.SIGTERM, on_term)
+
     for name in names:
         test = globals()['test_' + name]
         before = failures
-        with tempfile.TemporaryDirectory(prefix='lsw-commands-') as d:
-            if test.__code__.co_argcount:
-                test(d)
-            else:
-                test()
+        keeper = start_keeper()
+        try:
+            if keeper is None:
+                return 1
+            if not wait_for_keeper(keeper):
+                print('failed: the keeper of the prefix exited with status %d, so the services this test needs are not up'
+                      % keeper.returncode, flush=True)
+                return 1
+            with tempfile.TemporaryDirectory(prefix='lsw-commands-') as d:
+                if test.__code__.co_argcount:
+                    test(d)
+                else:
+                    test()
+        finally:
+            stop_keeper(keeper)
         print('%s: %s' % (name, 'failed' if failures > before else 'fine'), flush=True)
     print('commands: %d checks, %d failures' % (checks, failures))
     return min(failures, 100)
