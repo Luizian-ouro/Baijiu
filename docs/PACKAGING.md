@@ -13,10 +13,12 @@ questions.
 
 The first is implemented here.  The second is in `packaging/arch`: a PKGBUILD
 for Arch that splits `baijiu` and `baijiu-dkms`, with the module through DKMS;
-a Debian or RPM package would reuse the same staged install, which the
-repository already carries: `scripts/install-user.sh`,
-`scripts/install-module.sh`, `packaging/dkms.conf.in`,
-`packaging/bju.desktop` and `packaging/lsw-session@.service`.
+the Debian package reuses the same staged install, which the repository
+already carries: `scripts/install-user.sh`, `scripts/install-module.sh`,
+`packaging/dkms.conf.in`, `packaging/bju.desktop` and
+`packaging/lsw-session@.service`.  Both take `DESTDIR`, which is how they
+build into a package without root and without touching the machine they run
+on.
 
 ## The portable bundle
 
@@ -124,6 +126,72 @@ home, runs `wine cmd /c exit` through the installed command, and uninstalls.
 It needs a built Wine (`LSW_STAGE` selects the tree) and exits 2 without one.
 Run it on a machine with disk, not inside the emulator, whose `/tmp` is
 memory.
+
+## Releases
+
+A release is a tag: `v` followed by the version in `VERSION`, so `v0.1.0` for
+this tree.  Pushing it builds every artifact and publishes them as a GitHub
+release; `.github/workflows/release.yml` is what runs, and nothing is published
+by hand.
+
+| file in the release | what it is | built by |
+| --- | --- | --- |
+| `baijiu-0.1.0-x86_64.tar.zst` and its `.sha256` | the portable bundle | the `portable` job of `release.yml` |
+| `baijiu-0.1.0.tar.gz` | the source of that tag | the `source` job, from `scripts/source-tarball.sh` |
+| `baijiu-0.1.0-1-x86_64.pkg.tar.zst`, `baijiu-dkms-0.1.0-1-x86_64.pkg.tar.zst` | the Arch packages | `packaging-arch.yml`, called as a reusable workflow |
+| `baijiu_0.1.0_amd64.deb` | the Debian package, built on Debian 12 | `packaging-debian.yml`, called as a reusable workflow |
+| `SHA256SUMS` | the digest of every file above | the `release` job |
+
+The first job is a guard: a tag that is not `v$(cat VERSION)` stops the run
+before anything is built, and so does a `pkgver` in `packaging/arch/PKGBUILD`
+that is not the version.  The tag and the version are one fact, and a release
+named one and holding the other cannot be taken back.
+
+### The bundle a release carries
+
+The `portable` job builds it from the pinned sources (`make fetch`, then
+`make tools wine d3d kmdf`), so the bundle has DXVK, vkd3d-proton, dxvk-nvapi
+and the driver framework, and the two `unix*.exe` that `make` does not build.
+It installs that build with `make install DESTDIR=<staging>` — the same staged
+install the Arch package uses, so no root and no module: a runner has no
+kernel headers for the kernel it runs, and a bundle cannot load a module
+anyway — and then runs
+
+```sh
+scripts/package-portable.sh --stage <staging>/opt/lsw/current --out dist
+```
+
+Before the tarball becomes an artifact, `tests/package.sh` takes it the way a
+user would: install it under a temporary home, run `wine cmd /c exit` through
+the installed command, uninstall it.  A release whose bundle does not run is
+not a release.
+
+What it is built on decides what it runs on: the job is `ubuntu-24.04`, so the
+bundle carries that distribution's sonames; see Compatibility above.
+
+The source tarball is a `git archive` of the tag with a fixed top-level
+directory, the commit's own timestamps and `gzip -n`, so the same commit gives
+the same bytes.  The job builds it twice and compares them.
+
+### Rehearsing one
+
+`workflow_dispatch` builds all four artifacts, writes `SHA256SUMS` and keeps
+them as the run's `baijiu-release` artifact, and publishes nothing: the
+`dry_run` input is true by default.  A manual run on a tag with `dry_run` set
+to false publishes, the same as pushing the tag.
+
+Re-running a tag that has a release replaces its assets instead of failing, so
+a run that went wrong after the release had been made can be repeated.
+
+### By hand
+
+The two artifacts that need no package manager come from scripts:
+
+```sh
+scripts/package-portable.sh --stage /opt/lsw/current --out build/dist
+scripts/source-tarball.sh --out build/dist         # the tag v0.1.0, else HEAD
+scripts/source-tarball.sh --out build/dist v0.1.0  # a named revision
+```
 
 ## Licences
 
