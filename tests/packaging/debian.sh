@@ -216,17 +216,24 @@ check "the postinst with no readable version still succeeds" \
 # build "no headers", would still read right.
 kroot=$(mktemp -d) || exit 1
 
-dkms_world() {	# root kernels...
-	local root=$1 k
+dkms_world() {	# root cc:kernel...
+	local root=$1 spec k cc
 
 	shift
 	mkdir -p "$root/bin" || return 1
-	for k in "$@"; do
+	for spec in "$@"; do
+		cc=${spec%%:*}
+		k=${spec#*:}
 		mkdir -p "$root/lib/modules/$k/build" || return 1
-		echo 'CONFIG_CC_IS_GCC=y' > "$root/lib/modules/$k/build/.config"
+		case $cc in
+		clang) echo 'CONFIG_CC_IS_CLANG=y' > "$root/lib/modules/$k/build/.config" ;;
+		*) echo 'CONFIG_CC_IS_GCC=y' > "$root/lib/modules/$k/build/.config" ;;
+		esac
 	done
 	printf '#!/bin/sh\necho 0.1.0\n' > "$root/bin/dpkg-query"
-	printf '#!/bin/sh\necho "$*" >> "$LSW_TEST_DKMS_LOG"\nexit ${LSW_TEST_DKMS_STATUS:-0}\n' \
+	# a kernel built with clang is built with LLVM=1 in the environment, and
+	# only that one: dkms is given it, so it says so in the log
+	printf '#!/bin/sh\necho "${LLVM:+LLVM=1 }$*" >> "$LSW_TEST_DKMS_LOG"\nexit ${LSW_TEST_DKMS_STATUS:-0}\n' \
 		> "$root/bin/dkms"
 	printf '#!/bin/sh\necho "$*" >> "$LSW_TEST_MODPROBE_LOG"\n' > "$root/bin/modprobe"
 	printf '#!/bin/sh\necho "$LSW_TEST_KERNEL"\n' > "$root/bin/uname"
@@ -255,28 +262,35 @@ lines_are() {	# file count
 # the installs it asked for, not the remove and add that come with them
 installs_are() {	# file count
 	[ -f "$1" ] || return 1
-	[ "$(grep -c '^install ' "$1")" -eq "$2" ]
+	[ "$(grep -c 'install -m ' "$1")" -eq "$2" ]
 }
 
 status_is() {	# file status
 	[ "$(cat "$1")" = "$2" ]
 }
 
-dkms_world "$kroot" 6.1.0-one 6.2.0-two || exit 1
+one_llvm_install() {	# file
+	[ "$(grep -c 'LLVM=1 install' "$1")" -eq 1 ]
+}
+
+dkms_world "$kroot" gcc:6.1.0-one clang:6.3.0-clang gcc:6.2.0-two || exit 1
 
 dkms_run 6.1.0-one 0
-check "the postinst succeeds with two kernels" status_is "$kroot/rc" 0
-check "it builds for every kernel with headers" installs_are "$kroot/dkms.log" 2
+check "the postinst succeeds with three kernels" status_is "$kroot/rc" 0
+check "it builds for every kernel with headers" installs_are "$kroot/dkms.log" 3
 check "the first of them, for this version and module" grep -qx \
 	'install -m lsw -v 0.1.0 -k 6.1.0-one --force' "$kroot/dkms.log"
 check "and the second, which is not running" grep -qx \
 	'install -m lsw -v 0.1.0 -k 6.2.0-two --force' "$kroot/dkms.log"
+check "the clang kernel is built with LLVM=1" grep -qx \
+	'LLVM=1 install -m lsw -v 0.1.0 -k 6.3.0-clang --force' "$kroot/dkms.log"
+check "and only the clang kernel is" one_llvm_install "$kroot/dkms.log"
 check "it loads the module for the kernel that is running" lines_are "$kroot/modprobe.log" 1
 
 dkms_run 9.9.9-other 0
-check "a module built for another kernel is not loaded here" \
+check "a module built for other kernels is not loaded here" \
 	lines_are "$kroot/modprobe.log" 0
-check "and both kernels are still built for" installs_are "$kroot/dkms.log" 2
+check "and every kernel is still built for" installs_are "$kroot/dkms.log" 3
 
 dkms_run 6.1.0-one 1
 check "a build that fails for every kernel still installs the package" \
