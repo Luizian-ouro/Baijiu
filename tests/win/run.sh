@@ -303,37 +303,48 @@ for t in $tests; do
 		;;
 	loopback)
 		# the loopback interface is Linux's: a server of one side answers the
-		# other at 127.0.0.1, without forwarding
+		# other at 127.0.0.1 and at ::1, without forwarding
 		[ -f "$bin/loopback64.exe" ] || { echo "SKIP loopback"; continue; }
 		command -v python3 > /dev/null || { echo "SKIP loopback, no python3"; continue; }
 		portfile=/tmp/lsw-loopback.$$
-		rm -f "$portfile"
-		"$bin/loopback64.exe" server "$portfile" >/dev/null 2>&1 &
-		win_pid=$!
-		for i in $(seq 300); do [ -s "$portfile" ] && break; sleep 1; done
-		if [ -s "$portfile" ]; then
-			check "a Windows server from Linux" 0 "loopback ok" \
-				python3 "$top/tests/win/loopback.py" client "$(cat "$portfile")"
-		else
-			echo "FAIL a Windows server from Linux (no port)"; status=1
-		fi
-		kill "$win_pid" 2> /dev/null
-		wait "$win_pid" 2> /dev/null
-		rm -f "$portfile"
-		python3 "$top/tests/win/loopback.py" server "$portfile" 2 >/dev/null 2>&1 &
-		lin_pid=$!
-		for i in $(seq 300); do [ -s "$portfile" ] && break; sleep 1; done
-		if [ -s "$portfile" ]; then
-			port=$(cat "$portfile")
+		for address in 127.0.0.1 ::1; do
+			if [ "$address" = ::1 ] &&
+			   ! python3 -c 'import socket; socket.socket(socket.AF_INET6).bind(("::1", 0))' 2>/dev/null; then
+				echo "SKIP loopback at ::1, Linux has no IPv6 loopback"
+				continue
+			fi
 			for a in 64 32; do
-				check "a Linux server from Windows ($a-bit)" 0 "loopback ok" \
-					"$bin/loopback$a.exe" client "$port"
+				[ -f "$bin/loopback$a.exe" ] || { echo "SKIP a Windows server at $address ($a-bit), no loopback$a.exe"; continue; }
+				rm -f "$portfile"
+				"$bin/loopback$a.exe" server "$portfile" "$address" >/dev/null 2>&1 &
+				win_pid=$!
+				for i in $(seq 300); do [ -s "$portfile" ] && break; sleep 1; done
+				if [ -s "$portfile" ]; then
+					check "a Windows server at $address from Linux ($a-bit)" 0 "loopback ok" \
+						python3 "$top/tests/win/loopback.py" client "$(cat "$portfile")" "$address"
+				else
+					echo "FAIL a Windows server at $address from Linux ($a-bit) (no port)"; status=1
+				fi
+				kill "$win_pid" 2> /dev/null
+				wait "$win_pid" 2> /dev/null
 			done
-		else
-			echo "FAIL a Linux server from Windows (no port)"; status=1
-		fi
-		kill "$lin_pid" 2> /dev/null
-		wait "$lin_pid" 2> /dev/null
+			rm -f "$portfile"
+			python3 "$top/tests/win/loopback.py" server "$portfile" 2 "$address" >/dev/null 2>&1 &
+			lin_pid=$!
+			for i in $(seq 300); do [ -s "$portfile" ] && break; sleep 1; done
+			if [ -s "$portfile" ]; then
+				port=$(cat "$portfile")
+				for a in 64 32; do
+					[ -f "$bin/loopback$a.exe" ] || { echo "SKIP a Linux server at $address ($a-bit), no loopback$a.exe"; continue; }
+					check "a Linux server at $address from Windows ($a-bit)" 0 "loopback ok" \
+						"$bin/loopback$a.exe" client "$port" "$address"
+				done
+			else
+				echo "FAIL a Linux server at $address from Windows (no port)"; status=1
+			fi
+			kill "$lin_pid" 2> /dev/null
+			wait "$lin_pid" 2> /dev/null
+		done
 		rm -f "$portfile"
 		;;
 	toast)
