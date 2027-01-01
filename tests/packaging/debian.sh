@@ -338,8 +338,28 @@ check "it can be called by the release" grep -qx '  workflow_call:' "$workflow"
 check "it can be started by hand" grep -qx '  workflow_dispatch:' "$workflow"
 check "a push does not start it" sh -c \
 	"! grep -qE '^(  )?(push|pull_request):' '$workflow'"
-check "it builds in bookworm" grep -q 'container: debian:bookworm' "$workflow"
-check "it uploads baijiu-deb" grep -qE '^ +name: baijiu-deb$' "$workflow"
+# The default that a release gets is workflow_call's, not the one the Actions
+# tab offers: the release passes nothing, and only the caller's block decides
+# what that means.  Read the block and not the first `default: bookworm' in
+# the file, where the workflow_dispatch default also is.
+check "it builds in bookworm when the release calls it" awk '
+	/^  workflow_call:$/ { in_call = 1; next }
+	in_call && /^  [A-Za-z_]+:/ { in_call = 0 }
+	in_call && /^[ \t]+default: bookworm$/ { found = 1 }
+	END { exit !found }' "$workflow"
+check "it can build in noble by hand" grep -q 'options: \[bookworm, noble\]' "$workflow"
+check "the bookworm image is pinned by tag and digest" grep -q \
+	'debian:bookworm-20261218@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6' \
+	"$workflow"
+check "and the noble image too" grep -q \
+	'ubuntu:noble-20261214@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09' \
+	"$workflow"
+# The name the release downloads is what the expression gives bookworm, and a
+# noble run gets the other one.  The two literals somewhere in the file would
+# pass with the ternary the wrong way round, so check the expression itself.
+check "it uploads baijiu-deb for bookworm, another name for noble" grep -qF \
+	"name: \${{ inputs.flavour == 'noble' && 'baijiu-deb-noble' || 'baijiu-deb' }}" \
+	"$workflow"
 check "it fails when there is no .deb" grep -q 'if-no-files-found: error' "$workflow"
 check "it runs the packaging test" grep -q 'tests/packaging/debian.sh' "$workflow"
 check "it fetches the sources" grep -q 'make fetch' "$workflow"
@@ -352,7 +372,10 @@ check "it says how much disk it needs before it starts" grep -q 'the build needs
 # it does not install is a warning, because dpkg-buildpackage will refuse the
 # build over it anyway.
 build_depends=" $(field Build-Depends | tr ',' '\n' | package_of | tr '\n' ' ') "
-installed=" $(workflow_packages | tr '\n' ' ') "
+# A package can be installed by more than one step -- git and ca-certificates
+# before the checkout, meson on either flavour's path -- and the question here
+# is what is installed, so read the packages once each.
+installed=" $(workflow_packages | sort -u | tr '\n' ' ') "
 for p in $installed; do
 	case $p in
 	debhelper|dpkg-dev) continue ;;	# debhelper-compat brings them
@@ -410,6 +433,29 @@ if [ -f "$release" ]; then
 		'uses:[ \t]*\./\.github/workflows/packaging-debian\.yml[ \t]*$' "$release"
 	check "and downloads the artifact baijiu-deb, into a path" \
 		release_downloads_deb "$release"
+	# The flavour is an input with bookworm as its default, so a release that
+	# names none builds the packages it always has; a release that named noble
+	# would publish Ubuntu packages under the bookworm names.  The call is a
+	# job: its keys are at the indentation of `uses:', and the job ends at the
+	# next line that is less indented.  Read all of it, because a `with:'
+	# behind a blank line and a comment is still a `with:'.
+	check "and names no flavour, so it builds the default" awk '
+		{ line[NR] = $0 }
+		/uses:[ \t]*\.\/\.github\/workflows\/packaging-debian\.yml[ \t]*$/ { call = NR }
+		END {
+			if (!call)
+				exit 0	# another check reports the call that is missing
+			indent = match(line[call], /[^ \t]/) - 1
+			for (i = call + 1; i <= NR; i++) {
+				if (line[i] ~ /^[ \t]*(#.*)?$/)
+					continue	# a blank line, or a comment
+				if (match(line[i], /[^ \t]/) - 1 < indent)
+					break	# the next job
+				if (line[i] ~ /^[ \t]*with:[ \t]*$/)
+					exit 1
+			}
+			exit 0
+		}' "$release"
 else
 	echo "SKIP there is no release workflow to check the contract with"
 fi

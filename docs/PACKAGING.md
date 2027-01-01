@@ -147,6 +147,71 @@ Debian machine and not against the runner's own libraries.  Its artifact is
 `baijiu-deb`: the two `.deb` files, their `.buildinfo` and `.changes`, and a
 `SHA256SUMS` of the packages.
 
+### Ubuntu 24.04 (noble)
+
+The same `debian/` builds on Ubuntu 24.04 as well.
+The packaging workflow takes the distribution as an input, bookworm by default,
+and the release calls it without one: a release still builds exactly the
+bookworm packages it always has.  A noble build is a separate artifact,
+`baijiu-deb-noble`, which `release.yml` never downloads, so it is not part of a
+release.  It is also not an Ubuntu archive upload: it is this native package
+built in an `ubuntu:noble` container, with no Debian revision and no upstream
+tarball, and its two `.deb` files have the same names and the same install
+layout as bookworm's.
+
+Run it by hand:
+
+```sh
+gh workflow run packaging-debian.yml --ref main -f flavour=noble
+```
+
+with `main` replaced by whichever branch is carrying the workflow.  Or from
+the Actions tab, *Packaging (Debian)* → *Run workflow* → `flavour:
+noble`.  The job is "the .deb files, in noble", and it runs the same steps as
+the bookworm job: `tests/packaging/debian.sh`, `make fetch`,
+`dpkg-buildpackage -b -us -uc`, the same checks of what is in the two packages,
+and the same `wine --version` smoke test.  Both images are pinned by dated tag
+and multi-arch manifest digest in the workflow.
+
+What differs is the distribution, not this packaging:
+
+* **mingw-w64.**  Noble has mingw-w64 11.0.1 and GCC 13.2.0 where bookworm has
+  mingw-w64 10.0.0 and GCC 12.2.0, but the package names and the `-posix`
+  flavours that `debian/control` and `scripts/build-d3d.sh` ask for are the
+  same.  `pathcch.h` is byte-identical in the two versions and neither defines
+  `PATHCCH_NONE`, so `scripts/build-d3d.sh` adds the same `-DPATHCCH_NONE=0`
+  on both.
+* **Build flags.**  `dh` exports `dpkg-buildflags` into `debian/rules`'s
+  environment.  Ubuntu enables link-time optimisation by default for amd64
+  (`-flto=auto -ffat-lto-objects`), sets `_FORTIFY_SOURCE=3` and adds
+  `-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer`; Debian 12 does none
+  of those.  `scripts/build-wine.sh` uses those `CFLAGS` for Wine's Unix side;
+  `scripts/build-d3d.sh`'s cross file keeps them off the mingw/PE link, as it
+  already does for `LDFLAGS`.
+* **debhelper.**  Noble has 13.14.1 where bookworm has 13.11.4.  Both understand
+  `debhelper-compat (= 13)`, and `dh_strip --no-automatic-dbgsym` is still a
+  documented option there, so `debian/rules` does not change.
+* **DKMS.**  Noble has 3.0.11 where bookworm has 3.0.10.  `baijiu-dkms.postinst`
+  uses only `dkms add`, `dkms install -k` and `dkms remove --all`, which both
+  have; it does not call the version-specific `dkms autoinstall`.
+* **Kernel headers.**  Debian calls the metapackage `linux-headers-amd64`,
+  Ubuntu `linux-headers-generic`.  `baijiu-dkms` recommends the Debian name;
+  apt skips a recommendation it cannot resolve, so the package installs and its
+  `postinst` reports that no kernel has headers, exactly as in a bookworm
+  container.  Changing the recommendation would change the bookworm package's
+  metadata, which this packaging does not do.
+* **Libraries and architecture.**  `dpkg --print-architecture` is amd64 in both
+  images, and neither package declares `Multi-Arch`, so the 32-bit modules stay
+  Wine's PE files and `dh_shlibdeps`'s `-Xlib/wine/i386-unix` exclusion still
+  applies.  `${shlibs:Depends}` is computed inside each image, so the noble
+  package names noble's runtime libraries (for example `libldap2` rather than
+  `libldap-2.5-0`).
+
+The noble job has not run: it is started by hand, and no run of it has
+happened, so the differences above come from the distributions' versions and
+not from a build.  The bookworm release path is unchanged: the release passes
+no flavour, so it gets the default image and the `baijiu-deb` artifact.
+
 The version is one fact in three files — `VERSION`, the first line of
 `debian/changelog`, and `pkgver` in `packaging/arch/PKGBUILD` — and a release
 stops before it builds anything if they disagree.  `debian/rules` refuses a
