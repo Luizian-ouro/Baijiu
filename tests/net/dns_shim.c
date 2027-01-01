@@ -15,6 +15,13 @@
  *
  * LSW_TEST_EXEC_LOG names the file, and LSW_TEST_EXEC_STATUS the exit status
  * of the resolver (0 by default).  It is built and used by tests/net/guard.sh.
+ *
+ * A resolver that fails makes lsw-net apply the name servers through
+ * openresolv's resolvconf and then through a marked block of /etc/resolv.conf.
+ * The caller keeps both in its sandbox with LSW_NET_RESOLVCONF,
+ * LSW_NET_RESOLV_CONF and LSW_NET_STATE_DIR; as a last guard, this shim
+ * refuses to start a resolvconf of the machine, which would rewrite the
+ * machine's /etc/resolv.conf, and logs the attempt.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -31,6 +38,19 @@
 #define FAKE_INDEX	1
 #define FAKE_NAME	"lsw0"
 #define RESOLVER	"/usr/bin/resolvectl"
+
+static int machine_resolvconf(const char *path)
+{
+	static const char *const candidates[] = {
+		"/usr/sbin/resolvconf", "/sbin/resolvconf", "/usr/bin/resolvconf"
+	};
+	unsigned int i;
+
+	for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++)
+		if (!strcmp(path, candidates[i]))
+			return 1;
+	return 0;
+}
 
 static void log_call(const char *path, char *const argv[])
 {
@@ -63,6 +83,11 @@ int execve(const char *path, char *const argv[], char *const envp[])
 		log_call(path, argv);
 		status = getenv("LSW_TEST_EXEC_STATUS");
 		_exit(status ? atoi(status) : 0);
+	}
+	if (machine_resolvconf(path)) {
+		/* the caller should have pointed LSW_NET_RESOLVCONF elsewhere */
+		log_call(path, argv);
+		_exit(1);
 	}
 	if (!real)
 		real = (int (*)(const char *, char *const[], char *const[]))dlsym(RTLD_NEXT, "execve");
