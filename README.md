@@ -25,8 +25,8 @@ a driver, Direct3D 9, 11 and 12. [How it was recorded](docs/demo/README.md)*
   </a>
 </p>
 
-*The nightly runs at 03:00 UTC: the kernel module and its tests, the Windows suite and the session test
-in QEMU, `make install`, and the portable bundle. [Start it by hand](https://github.com/Luizian-ouro/Baijiu/actions/workflows/ci.yml)
+*The nightly runs at 03:00 UTC: the kernel module and its tests, the Windows suite in QEMU, the session
+test, `make install`, and the portable bundle. [Start it by hand](https://github.com/Luizian-ouro/Baijiu/actions/workflows/ci.yml)
 when a change needs the emulator before the next night.*
 
 Baijiu began as a fork of [LSW](https://github.com/simonsickle/LSW), and the engine is LSW's, with its
@@ -38,9 +38,10 @@ other half of what WSL is, the part that manages a distribution rather than runs
 that stays up and is looked after, a command line for it, the two directions of interop, and a way to
 install, update and roll it back.
 
-Its own additions to the Wine series are the last two patches, `1153` for `net.allow_l2` and `1154` for
-a build that clang accepts. Everything under `docs/` still says LSW where it describes the engine, which
-is the point: it is the same engine, and LSW's licence and copyright notices stay as they are.
+Its own additions to the Wine series are the patches from `1153` on, beginning with `1153` for
+`net.allow_l2` and `1154` for a build that clang accepts. Everything under `docs/` still says LSW
+where it describes the engine, which is the point: it is the same engine, and LSW's licence and
+copyright notices stay as they are.
 
 The engine, LSW, is WSL turned around. A kernel module, `lsw.ko`, gives Windows code
 the kernel services it expects, underneath the Windows user space that Valve's Proton
@@ -89,7 +90,9 @@ Proton runs; not every Windows program is among that.
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how it works,
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) what it gains, and
 [docs/PARITY.md](docs/PARITY.md) lines its capabilities up with those of WSL, the
-program it mirrors, and says which test pins each of them.
+program it mirrors, and says which test pins each of them.  Whole applications
+that were run are in [docs/APPLICATIONS.md](docs/APPLICATIONS.md), with the
+commands that ran them.
 
 ## Requirements
 
@@ -99,9 +102,9 @@ program it mirrors, and says which test pins each of them.
   below 6.8 our verification is the build only: the packaging workflow compiles
   the module and checks that DKMS installed it, and does not load it or run a
   program with it on those kernels. The NT system calls that programs make
-  themselves are hooked only from 6.2, which added the ftrace accessors the
-  hook reads the call's argument and moves the instruction pointer with; below
-  that the module reports the feature as missing and Wine uses seccomp.
+  themselves are hooked only from 6.2, which added the ftrace accessors with
+  which the hook reads the call's argument and moves the instruction pointer;
+  below that the module reports the feature as missing and Wine uses seccomp.
 * a Vulkan 1.3 driver for Direct3D
 * fonts for Chinese, Japanese or Korean if programs need them, for example `fonts-noto-cjk`
 * to build: gcc, mingw-w64 for both architectures, meson, ninja, glslang, flex,
@@ -118,6 +121,34 @@ sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoc
 ```
 
 ## Installing
+
+A [release](https://github.com/Luizian-ouro/Baijiu/releases) carries the tree in
+four forms: the Debian 12 pair `baijiu` and `baijiu-dkms`, the Arch split package
+of the same two names, the portable bundle, and the source tarball.  A release
+publishes eleven assets: those ten files — the four packages, the source tarball
+and the portable bundle, the `.buildinfo` and `.changes` of the Debian build, and
+the `.sha256` of each tarball — and a `SHA256SUMS` over them.
+`v0.1.0` is the first release; [docs/PACKAGING.md](docs/PACKAGING.md) describes
+the portable bundle and the Debian package, what each installs and cannot do,
+and [packaging/arch/README.md](packaging/arch/README.md) the Arch package.  The
+packages are not signed, and there are no RPM packages.
+
+```sh
+# Debian 12, bookworm
+sudo apt install ./baijiu_<version>_amd64.deb ./baijiu-dkms_<version>_amd64.deb
+
+# Arch
+sudo pacman -U baijiu-<version>-1-x86_64.pkg.tar.zst baijiu-dkms-<version>-1-x86_64.pkg.tar.zst
+
+# one user, with no root
+tar --zstd -xf baijiu-<version>-x86_64.tar.zst
+cd baijiu-<version> && ./install.sh
+```
+
+The Debian packages are built for Debian 12 and the Arch ones for Arch; the
+bundle is built on Ubuntu 24.04 and carries that distribution's libraries.
+
+To build from a source tree:
 
 ```sh
 git clone https://github.com/Luizian-ouro/Baijiu.git
@@ -141,10 +172,11 @@ in the prefixes that no session is using, and removes the version that nothing u
 `bju update --check` says whether what is installed is what the sources pin, `bju update --version <v>`
 switches to another version that is installed. `sudo make uninstall` removes all of them.
 
-To install without root, for one user, build the tree and run `scripts/package-portable.sh`: it
-writes a relocatable tarball that is unpacked under `~/.local/share/baijiu` and needs no system
-paths. `docs/PACKAGING.md` describes what it contains and what it cannot do without the kernel
-module.
+To install without root, for one user, unpack a release bundle and run its `install.sh`, or build
+the tree and run `scripts/package-portable.sh`: it writes a relocatable tarball that is unpacked
+under `~/.local/share/baijiu` and needs no system paths.  `docs/PACKAGING.md` describes what it
+contains and what it cannot do without the kernel module.  A Debian install is upgraded by apt, an
+Arch install by pacman, and only a source install by `bju update`.
 
 ## Using it
 
@@ -440,6 +472,12 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
 | `tests/install.sh` | two versions, `current`, `bju update --check`, uninstall (in the emulator) |
+| `tests/packaging/debian.sh` | the Debian packaging files and the version in them, `debian/control`, `rules` and the maintainer scripts |
+| `tests/packaging/arch.sh` | `packaging/arch/baijiu-dkms.install`, with a stub `dkms`, `modprobe` and a tree of kernels; the PKGBUILD itself is not run |
+
+Whole applications are not in this table: [docs/APPLICATIONS.md](docs/APPLICATIONS.md) has FFmpeg's
+FATE suite, cross-compiled for Windows, and HandBrake 1.12, each with the commands that ran it.  They
+are periodic and by hand, not part of CI.
 
 ## Security
 

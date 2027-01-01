@@ -52,5 +52,5 @@ and loads it at boot through `/usr/lib/modules-load.d/lsw.conf`.  With it,
   same date so the toolchain is the same on every run, and uploads them as the
   `baijiu-arch` artifact, which a release takes; it installs exactly the
   `makedepends` of the PKGBUILD and runs `makepkg` as a non-root user.  The
-  first end-to-end build is that job's; the PKGBUILD has only been parsed and
-  its sources verified on a development machine without root.
+  first end-to-end build was that job's, and the `v0.1.0` release carries its
+  two packages; the job builds them but does not install them.
