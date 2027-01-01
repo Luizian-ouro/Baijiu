@@ -11,13 +11,14 @@ questions.
   through DKMS, so `./program.exe` is executable as a file and the module's
   waits are there.  It needs root and the kernel headers.
 
-The first is implemented here.  The second is in `packaging/arch`: a PKGBUILD
-for Arch that splits `baijiu` and `baijiu-dkms`, with the module through DKMS;
-the Debian package reuses the same staged install, which the repository
-already carries: `scripts/install-user.sh`, `scripts/install-module.sh`,
+The portable bundle is implemented here.  The system packages are built in
+two places: `packaging/arch` holds a PKGBUILD that splits `baijiu` and
+`baijiu-dkms`, with the module through DKMS, and `debian/` holds the same two
+packages for Debian.  Both build from one staged install, which the repository
+already carries — `scripts/install-user.sh`, `scripts/install-module.sh`,
 `packaging/dkms.conf.in`, `packaging/bju.desktop` and
-`packaging/lsw-session@.service`.  Both take `DESTDIR`, which is how they
-build into a package without root and without touching the machine they run
+`packaging/lsw-session@.service` — and both take `DESTDIR`, which is how they
+build into a package without root and without touching the machine they build
 on.
 
 ## The portable bundle
@@ -127,6 +128,65 @@ It needs a built Wine (`LSW_STAGE` selects the tree) and exits 2 without one.
 Run it on a machine with disk, not inside the emulator, whose `/tmp` is
 memory.
 
+## The Debian package
+
+`debian/` builds the two packages for Debian 12 (bookworm): `baijiu`, the
+userspace tree under `/opt/lsw` with the `bju` commands, the desktop entry,
+the Steam compatibility tool and the licences, and `baijiu-dkms`, the module's
+sources in `/usr/src/lsw-<version>`.  Both come from one staged install that
+`debian/rules` splits by hand, from the repository root:
+
+```sh
+dpkg-buildpackage -b -us -uc
+```
+
+`.github/workflows/packaging-debian.yml` runs that in a `debian:bookworm`
+container on an `ubuntu-24.04` runner, which is what "for Debian 12" means
+here: the packages are built *for* bookworm *in* a bookworm userland, not on a
+Debian machine and not against the runner's own libraries.  Its artifact is
+`baijiu-deb`: the two `.deb` files, their `.buildinfo` and `.changes`, and a
+`SHA256SUMS` of the packages.
+
+The version is one fact in three files — `VERSION`, the first line of
+`debian/changelog`, and `pkgver` in `packaging/arch/PKGBUILD` — and a release
+stops before it builds anything if they disagree.  `debian/rules` refuses a
+`VERSION` that is not the changelog's, `tests/packaging/debian.sh` checks the
+packaging files without building anything (the nightly runs it too), and the
+release's guard checks all three.
+
+The kernel module is not built by the package build: `make install` stops
+after the staging install when `DESTDIR` is set.  `baijiu-dkms` installs the
+sources and its `postinst` registers them with DKMS, which builds `lsw.ko` for
+the running kernel and for each kernel installed later.  The module is
+optional — without headers, or without DKMS, the package still installs and
+programs still run, through Wine's own paths.
+
+`lsw-net` gets no capabilities from the package, as on Arch: a package cannot
+know which group should have them, and members of that group, and every
+Windows program they run, can then read and change the traffic of the machine.
+The administrator sets them once:
+
+```sh
+sudo groupadd -f lsw-net && sudo usermod -aG lsw-net "$USER"   # and log in again
+sudo chown root:lsw-net /opt/lsw/current/bin/bju-net && sudo chmod 750 /opt/lsw/current/bin/bju-net
+sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep /opt/lsw/current/bin/bju-net
+```
+
+An upgrade puts a new binary there without the capabilities, so the last two
+commands are run again; for a source install, `sudo make install
+NET_GROUP=lsw-net` does them.  The command is also in `README.md`, with what
+it allows.
+
+The source format is `3.0 (native)`, so the package version is `VERSION` and
+carries no Debian revision.  A revision for a distribution — `0.1.0-1`, or an
+Ubuntu package from the same tree — needs a non-native format such as
+`3.0 (quilt)`, with an upstream tarball beside it, because a native package
+cannot express one.
+
+`debian/README.source` has the detail: what each package holds, why the build
+fetches the pinned sources instead of shipping them, and what a package cannot
+do.
+
 ## Releases
 
 A release is a tag: `v` followed by the version in `VERSION`, so `v0.1.0` for
@@ -139,14 +199,17 @@ by hand.
 | `baijiu-0.1.0-x86_64.tar.zst` and its `.sha256` | the portable bundle | the `portable` job of `release.yml` |
 | `baijiu-0.1.0.tar.gz` and its `.sha256` | the source of that tag | the `source` job, from `scripts/source-tarball.sh` |
 | `baijiu-0.1.0-1-x86_64.pkg.tar.zst`, `baijiu-dkms-0.1.0-1-x86_64.pkg.tar.zst` | the Arch packages | `packaging-arch.yml`, called as a reusable workflow |
-| `baijiu_0.1.0_amd64.deb`, `baijiu-dkms_0.1.0_amd64.deb`, and the `.buildinfo` and `.changes` of the build | the Debian packages, built on Debian 12 | `packaging-debian.yml`, called as a reusable workflow |
+| `baijiu_0.1.0_amd64.deb`, `baijiu-dkms_0.1.0_amd64.deb`, and the `.buildinfo` and `.changes` of the build | the Debian packages, built for Debian 12 in a bookworm container | `packaging-debian.yml`, called as a reusable workflow |
 | `SHA256SUMS` | the digest of every other file above | the `release` job |
 
 The release job gathers all of them and goes no further unless each is there
 once: a `.deb` of each name, an Arch package of each name, one source tarball,
 one portable bundle, and the two `.sha256` the tarballs carry.  A missing kind
 fails the run with the name of the file it wanted, and so does a file that no
-artifact should carry.
+artifact should carry.  The `.buildinfo` and `.changes` of the Debian build are
+published with the packages; the `SHA256SUMS` that each package workflow writes
+of its own files is not, because the release has one of its own, of every file
+above.
 
 The first job is a guard, and it stops the run before anything is built when
 the facts disagree:
