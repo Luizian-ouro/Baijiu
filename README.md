@@ -178,6 +178,38 @@ under `~/.local/share/baijiu` and needs no system paths.  `docs/PACKAGING.md` de
 contains and what it cannot do without the kernel module.  A Debian install is upgraded by apt, an
 Arch install by pacman, and only a source install by `bju update`.
 
+### In one command
+
+A release can be installed on the machine it runs on, without building it:
+
+```
+bju install --check      # what it found, and what it would run
+bju install              # and then does it
+```
+
+It reads the distribution and its package manager, the architecture, whether the headers of the
+running kernel are there, and whether Secure Boot is on. On Arch and its derivatives it installs
+the release's `baijiu` and `baijiu-dkms` packages with `pacman -U`; on Debian and Ubuntu, the two
+`.deb` files with `apt-get install`; anywhere else, the portable bundle, for one user and without
+the kernel module. Without the headers of the running kernel it installs the userspace and says
+which headers package would give it the module.
+
+The files come from the GitHub release of this command's version, and each is held to its digest
+in the release's `SHA256SUMS` before anything runs. `--from FILE` installs a file you have instead:
+the `SHA256SUMS` or `.sha256` beside it is checked when there is one (a `.sha256` may name the file
+or hold the digest alone), and when there is none it says
+`bju: unverified: there is no SHA256SUMS or .sha256 beside <file>; nothing checks it` on standard
+error. A command that changes the system is printed in full before `sudo` runs it, and the
+package manager asks its own confirmation.
+
+`--check` changes and downloads nothing; with `--from FILE` it holds the file to the sums beside
+it, as the real run would. Its exit status says what it found: 0 an install is possible, 4 already
+installed, 5 a newer version is installed, 6 no headers for this kernel, 7 Secure Boot keeps the
+module out, 8 the module did not load, 1 a usage error, 2 the file is not there or a release this
+machine cannot use, 3 the environment (no `curl` or `wget`, a digest that does not match, or a
+package manager that failed), and 126 the command cannot go on (out of memory, or neither
+`XDG_CACHE_HOME` nor `HOME` is set).
+
 ## Using it
 
 Run programs directly, or with `bju` (`lsw` is a link to it, and works the same):
@@ -466,7 +498,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session, `service`, `trace`, `usb` |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session, `service`, `trace`, `usb`, `install` (with fake package managers) |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |

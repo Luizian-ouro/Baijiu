@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
@@ -1022,9 +1023,12 @@ static int status(void)
 /* Run a program and return its exit status, or -1. */
 static int run_tool(char *const argv[])
 {
-	pid_t pid = fork();
+	pid_t pid;
 	int status;
 
+	/* what this program has said comes before what the program is about to say */
+	fflush(stdout);
+	pid = fork();
 	if (pid < 0)
 		return -1;
 	if (!pid) {
@@ -1093,7 +1097,13 @@ static int spawn_detached(char *const argv[])
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-/* What a program prints, with @status set to its exit status. */
+/*
+ * What a program prints on its standard output, with @status set to its exit
+ * status.  Its standard error is left alone, so that a warning reaches the
+ * user where it belongs; it must never be merged in, or a package manager
+ * that warns on a successful query would have its warning parsed as the
+ * answer.
+ */
 static char *capture_tool(char *const argv[], int *status)
 {
 	char chunk[4096], *text = NULL;
@@ -1114,7 +1124,6 @@ static char *capture_tool(char *const argv[], int *status)
 	}
 	if (!pid) {
 		dup2(fds[1], 1);
-		dup2(fds[1], 2);
 		close(fds[0]);
 		close(fds[1]);
 		execvp(argv[0], argv);
@@ -2747,6 +2756,1226 @@ static int update_command(int check, const char *wanted)
 	}
 }
 
+/* ---- installing ----------------------------------------------------- */
+
+/*
+ * bju install puts a release on the machine it runs on: the package of the
+ * distribution where there is one, through its package manager, and the
+ * portable bundle, for one user and without the module, everywhere else.  The
+ * artifacts come from the GitHub release of this command's version, checked
+ * against its SHA256SUMS, or from a file with --from.
+ *
+ * The codes above say what happened in general; these say what the machine
+ * looks like, so that a script can tell "it is there" from "it is there but
+ * without the module", and that from a version newer than the one asked for.
+ */
+enum {
+	INSTALL_ALREADY = 4,	/* this version is installed, and lsw.ko is loaded */
+	INSTALL_DOWNGRADE = 5,	/* a newer version is installed, and this would go back */
+	INSTALL_HEADERS = 6,	/* installed, but no headers, so lsw.ko was not built */
+	INSTALL_SECUREBOOT = 7,	/* installed, but Secure Boot keeps lsw.ko out */
+	INSTALL_MODULE = 8,	/* installed, but lsw.ko did not load */
+};
+
+enum { ART_NONE, ART_DEB, ART_PKG, ART_BUNDLE, ART_SOURCE };
+
+struct system {
+	char *name;		/* PRETTY_NAME of /etc/os-release */
+	char *machine;		/* uname -m; a fake uname can stand in for it */
+	char *release;		/* uname -r */
+	const char *manager;	/* "pacman", "apt-get", "dnf", "rpm", or NULL */
+	char *headers;		/* the build directory of the running kernel */
+	char *installed;	/* the version of the baijiu package, or of current */
+	int packaged;		/* that version is a package, not a tree of make install */
+	int dkms;		/* the baijiu-dkms package is installed */
+	int module;		/* the device of the module is there */
+	int secureboot;		/* 1 on, 0 off, -1 unknown */
+};
+
+struct artifacts {
+	char *user;		/* the userspace package, or the portable bundle */
+	char *dkms;		/* baijiu-dkms, when there are headers to build it */
+};
+
+/* What /etc/os-release calls the distribution; the quotes are its own. */
+static char *os_name(void)
+{
+	FILE *f = fopen("/etc/os-release", "re");
+	char line[256], *pretty = NULL, *name = NULL;
+
+	if (!f)
+		return format("%s", "Linux");
+	while (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		if (!strncmp(line, "PRETTY_NAME=", 12)) {
+			free(name);
+			name = format("%s", line + 12);
+		} else if (!strncmp(line, "NAME=", 5)) {
+			free(pretty);
+			pretty = format("%s", line + 5);
+		}
+	}
+	fclose(f);
+	if (!name)
+		return pretty ? pretty : format("%s", "Linux");
+	free(pretty);
+	if (*name == '"') {
+		size_t n = strlen(name);
+
+		if (n > 1 && name[n - 1] == '"') {
+			name[n - 1] = 0;
+			memmove(name, name + 1, n - 1);
+		}
+	}
+	return name;
+}
+
+/*
+ * uname is a command, not the call, so that a test can put a fake one first
+ * on PATH and ask what this machine would do there; the release has to be the
+ * kernel's own, so that the headers are looked for in the right place.
+ */
+static char *machine_name(void)
+{
+	char *text;
+	int status;
+
+	text = capture_tool((char *[]){ "uname", "-m", NULL }, &status);
+	if (!text || status != 0) {
+		free(text);
+		return NULL;
+	}
+	text[strcspn(text, "\r\n")] = 0;
+	return text;
+}
+
+static char *kernel_release(void)
+{
+	struct utsname u;
+
+	if (uname(&u))
+		return NULL;
+	return format("%s", u.release);
+}
+
+static int have_tool(const char *name)
+{
+	char *path = find_in_path(name);
+	int have = path != NULL;
+
+	free(path);
+	return have;
+}
+
+/* Which package manager this machine has, if any of those that have packages. */
+static const char *system_manager(void)
+{
+	if (have_tool("pacman"))
+		return "pacman";
+	if (have_tool("apt-get") && have_tool("dpkg-query"))
+		return "apt-get";
+	if (have_tool("dnf"))
+		return "dnf";
+	if (have_tool("rpm"))
+		return "rpm";
+	return NULL;
+}
+
+static const char *modules_dir(void)
+{
+	const char *dir = getenv("LSW_MODULES_DIR");
+
+	return dir && *dir ? dir : "/lib/modules";
+}
+
+/* The build directory of the running kernel, which DKMS compiles against. */
+static char *headers_for(const char *release)
+{
+	char *dir;
+	struct stat st;
+
+	if (!release)
+		return NULL;
+	dir = format("%s/%s/build", modules_dir(), release);
+	if (!stat(dir, &st) && S_ISDIR(st.st_mode))
+		return dir;
+	free(dir);
+	return NULL;
+}
+
+/* The package that would give this machine headers, for the message that says so. */
+static char *headers_package(struct system *sys)
+{
+	if (sys->manager && !strcmp(sys->manager, "pacman") && sys->release) {
+		char *path = format("/usr/lib/modules/%s/pkgbase", sys->release), line[128];
+		FILE *f = fopen(path, "re");
+		char *name = NULL;
+
+		free(path);
+		if (f) {
+			if (fgets(line, sizeof(line), f)) {
+				line[strcspn(line, "\r\n")] = 0;
+				if (*line)
+					name = format("%s-headers", line);
+			}
+			fclose(f);
+		}
+		if (name)
+			return name;
+	}
+	if (sys->manager && !strcmp(sys->manager, "apt-get") && sys->release)
+		return format("linux-headers-%s", sys->release);
+	return format("the headers of %s", sys->release ? sys->release : "the running kernel");
+}
+
+/* mokutil knows; otherwise the EFI variable does, which is four bytes and a value. */
+static int secure_boot_state(void)
+{
+	char *tool = find_in_path("mokutil");
+
+	if (tool) {
+		char *text;
+		int status, on;
+
+		text = capture_tool((char *[]){ tool, "--sb-state", NULL }, &status);
+		free(tool);
+		if (text && status == 0) {
+			on = strstr(text, "enabled") != NULL;
+			free(text);
+			return on;
+		}
+		free(text);
+	}
+	{
+		static const char *const efivar =
+			"/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+		unsigned char value[5];
+		int fd = open(efivar, O_RDONLY | O_CLOEXEC);
+		ssize_t n;
+
+		if (fd < 0)
+			return -1;
+		n = read(fd, value, sizeof(value));
+		close(fd);
+		if (n != (ssize_t)sizeof(value))
+			return -1;
+		return value[4] ? 1 : 0;
+	}
+}
+
+/*
+ * The version of an installed package, without the revision that its package
+ * manager adds: 0.1.0-1 and 0.1.0 are the version 0.1.0.  Only the standard
+ * output is read, and only the part of it that the query promises: pacman -Q
+ * prints "name version", so the answer is the first line that begins with the
+ * package's name; dpkg-query -f=${Version} prints the version alone, on the
+ * first line.
+ */
+static char *package_version(const char *manager, const char *package)
+{
+	char *text = NULL, *version = NULL, *dash;
+	int status = -1;
+
+	if (!strcmp(manager, "pacman")) {
+		size_t n = strlen(package);
+
+		text = capture_tool((char *[]){ "pacman", "-Q", (char *)package, NULL }, &status);
+		if (text && status == 0) {
+			char *line = text;
+
+			while (*line) {
+				char *end = strchr(line, '\n'), *value, *after;
+
+				if (!strncmp(line, package, n) &&
+				    (line[n] == ' ' || line[n] == '\t')) {
+					value = line + n;
+					while (*value == ' ' || *value == '\t')
+						value++;
+					for (after = value; *after &&
+					     !isspace((unsigned char)*after);)
+						after++;
+					if (after > value)
+						version = format("%.*s", (int)(after - value),
+								 value);
+					break;
+				}
+				if (!end)
+					break;
+				line = end + 1;
+			}
+		}
+	} else if (!strcmp(manager, "apt-get")) {
+		text = capture_tool((char *[]){ "dpkg-query", "-W", "-f=${Version}", (char *)package, NULL },
+				    &status);
+		if (text && status == 0 && *text)
+			version = format("%.*s", (int)strcspn(text, "\r\n"), text);
+	}
+	free(text);
+	if (!version)
+		return NULL;
+	dash = strrchr(version, '-');
+	if (dash)
+		*dash = 0;
+	if (!*version) {
+		free(version);
+		return NULL;
+	}
+	return version;
+}
+
+static const char *name_of(const char *path)
+{
+	const char *slash = strrchr(path, '/');
+
+	return slash ? slash + 1 : path;
+}
+
+/* Where the portable bundle keeps its versions, and which one is in use. */
+static char *bundle_version(void)
+{
+	const char *p = getenv("XDG_DATA_HOME");
+	char *base, *link, target[PATH_MAX];
+	ssize_t size;
+
+	if (p && *p == '/')
+		base = format("%s/baijiu", p);
+	else if ((p = getenv("HOME")) && *p == '/')
+		base = format("%s/.local/share/baijiu", p);
+	else
+		return NULL;
+	link = format("%s/current", base);
+	size = readlink(link, target, sizeof(target) - 1);
+	free(link);
+	free(base);
+	if (size <= 0)
+		return NULL;
+	target[size] = 0;
+	return format("%s", name_of(target));
+}
+
+static void detect_system(struct system *sys)
+{
+	memset(sys, 0, sizeof(*sys));
+	sys->name = os_name();
+	sys->machine = machine_name();
+	sys->release = kernel_release();
+	sys->manager = system_manager();
+	sys->headers = headers_for(sys->release);
+	sys->module = !access(device_path(), F_OK);
+	sys->secureboot = secure_boot_state();
+	if (sys->manager && !strcmp(sys->manager, "pacman")) {
+		sys->installed = package_version("pacman", "baijiu");
+		sys->dkms = package_version("pacman", "baijiu-dkms") != NULL;
+	} else if (sys->manager && !strcmp(sys->manager, "apt-get")) {
+		sys->installed = package_version("apt-get", "baijiu");
+		sys->dkms = package_version("apt-get", "baijiu-dkms") != NULL;
+	}
+	sys->packaged = sys->installed != NULL;
+	/* a tree that make install left is an installation too, but not a package */
+	if (!sys->installed)
+		sys->installed = installed_version();
+}
+
+/* A release is digits and dots, as in 0.1.0, and may be written with its v. */
+static int release_version(const char *text)
+{
+	const char *p = text;
+	int digits = 0;
+
+	if (*p == 'v')
+		p++;
+	if (!isdigit((unsigned char)*p))
+		return 0;
+	for (; *p; p++) {
+		if (*p == '.') {
+			if (!digits)
+				return 0;
+			digits = 0;
+		} else if (isdigit((unsigned char)*p)) {
+			digits++;
+		} else {
+			return 0;
+		}
+	}
+	return digits > 0;
+}
+
+/* The release this command is, unless it was built from a tree. */
+static char *running_release(void)
+{
+	if (!release_version(LSW_VERSION))
+		return NULL;
+	return format("%s", LSW_VERSION[0] == 'v' ? LSW_VERSION + 1 : LSW_VERSION);
+}
+
+/* Negative when @a is older, positive when it is newer. */
+static int version_compare(const char *a, const char *b)
+{
+	for (;;) {
+		char *ea, *eb;
+		long na = strtol(a, &ea, 10), nb = strtol(b, &eb, 10);
+
+		if (na != nb)
+			return na < nb ? -1 : 1;
+		a = ea;
+		b = eb;
+		if (*a == '.' && *b == '.') {
+			a++;
+			b++;
+			continue;
+		}
+		if (!*a && !*b)
+			return 0;
+		if (!*a)
+			return -1;
+		if (!*b)
+			return 1;
+		return strcmp(a, b) < 0 ? -1 : 1;
+	}
+}
+
+/* The version in baijiu_0.1.0_amd64.deb, baijiu-0.1.0-1-x86_64.pkg.tar.zst and the like. */
+static char *artifact_version(const char *path)
+{
+	const char *base = name_of(path), *start, *end;
+	char *version;
+
+	if (!strncmp(base, "baijiu-dkms-", 12))
+		start = base + 12;
+	else if (!strncmp(base, "baijiu-dkms_", 12))
+		start = base + 12;
+	else if (!strncmp(base, "baijiu-", 7))
+		start = base + 7;
+	else if (!strncmp(base, "baijiu_", 7))
+		start = base + 7;
+	else
+		return NULL;
+	end = start;
+	while (isalnum((unsigned char)*end) || *end == '.')
+		end++;
+	version = format("%.*s", (int)(end - start), start);
+	if (!*version || !release_version(version)) {
+		free(version);
+		return NULL;
+	}
+	return version;
+}
+
+static int artifact_kind(const char *path)
+{
+	size_t n = strlen(path);
+
+	if (n > 4 && !strcmp(path + n - 4, ".deb"))
+		return ART_DEB;
+	/* before .tar.zst, which is the end of it too */
+	if (n > 12 && !strcmp(path + n - 12, ".pkg.tar.zst"))
+		return ART_PKG;
+	if (n > 8 && !strcmp(path + n - 8, ".tar.zst"))
+		return ART_BUNDLE;
+	if (n > 7 && !strcmp(path + n - 7, ".tar.gz"))
+		return ART_SOURCE;
+	return ART_NONE;
+}
+
+static char *cache_dir(const char *version)
+{
+	const char *p = getenv("XDG_CACHE_HOME");
+
+	if (p && *p == '/')
+		return format("%s/lsw/install/v%s", p, version);
+	if ((p = getenv("HOME")) && *p == '/')
+		return format("%s/.cache/lsw/install/v%s", p, version);
+	die("neither XDG_CACHE_HOME nor HOME is set");
+}
+
+static char *release_url(const char *version, const char *asset)
+{
+	return format("https://github.com/Luizian-ouro/Baijiu/releases/download/v%s/%s",
+		      version, asset);
+}
+
+/*
+ * The first 64 hexadecimal digits of @text, which is how sha256sum prints its
+ * digest; the name of the file follows them, and anything a wrapper printed
+ * around them is not the digest.
+ */
+static int digest_in(const char *text, char out[65])
+{
+	const char *p = text;
+
+	while (*p) {
+		const char *start = p;
+
+		while (isxdigit((unsigned char)*p))
+			p++;
+		if (p - start == 64) {
+			memcpy(out, start, 64);
+			out[64] = 0;
+			return 0;
+		}
+		if (p == start)
+			p++;
+	}
+	return -1;
+}
+
+static int compute_digest(const char *path, char out[65])
+{
+	char *text;
+	int status;
+
+	text = capture_tool((char *[]){ "sha256sum", "--", (char *)path, NULL }, &status);
+	if (!text || status != 0 || digest_in(text, out)) {
+		fprintf(stderr, "bju: sha256sum cannot read %s; coreutils is needed\n", path);
+		free(text);
+		return -1;
+	}
+	free(text);
+	return 0;
+}
+
+static int verified(const char *path, const char *want)
+{
+	char got[65];
+
+	if (compute_digest(path, got))
+		return -1;
+	if (strcasecmp(got, want)) {
+		fflush(stdout);
+		fprintf(stderr, "bju: %s is not the one the release names:\n"
+				"  expected %s\n  got      %s\n", path, want, got);
+		return 1;
+	}
+	printf("check:    %s is the one in SHA256SUMS\n", name_of(path));
+	return 0;
+}
+
+/* Whether @text begins with the 64 hexadecimal digits of a SHA-256 digest. */
+static int is_digest(const char *text)
+{
+	int i;
+
+	for (i = 0; i < 64; i++)
+		if (!isxdigit((unsigned char)text[i]))
+			return 0;
+	return 1;
+}
+
+/*
+ * The one file of a SHA256SUMS whose name matches @pattern, with its digest.
+ * A release has one of each, so two matches are a release that cannot be
+ * trusted to be the one that was asked for.  A .sha256 may hold nothing but
+ * the digest of the one file beside it, without a name.
+ */
+static char *sums_glob(const char *sums, const char *pattern, char digest[65], int *count)
+{
+	size_t sums_len = strlen(sums);
+	int bare = sums_len > 7 && !strcmp(sums + sums_len - 7, ".sha256");
+	FILE *f = fopen(sums, "re");
+	char *line = NULL, *name = NULL;
+	size_t cap = 0;
+
+	*count = 0;
+	if (!f)
+		return NULL;
+	while (getline(&line, &cap, f) > 0) {
+		char *file;
+		size_t len;
+
+		line[strcspn(line, "\r\n")] = 0;
+		len = strlen(line);
+		while (len && (line[len - 1] == ' ' || line[len - 1] == '\t'))
+			line[--len] = 0;
+		if (bare && len == 64 && is_digest(line)) {
+			file = NULL;
+		} else if (len >= 66 && (line[64] == ' ' || line[64] == '\t')) {
+			file = line + 65;
+			if (*file == ' ' || *file == '*')
+				file++;
+			if (fnmatch(pattern, file, FNM_PATHNAME))
+				continue;
+		} else {
+			continue;
+		}
+		(*count)++;
+		if (*count == 1) {
+			memcpy(digest, line, 64);
+			digest[64] = 0;
+			name = format("%s", file ? file : pattern);
+		} else {
+			free(name);
+			name = NULL;
+		}
+	}
+	free(line);
+	fclose(f);
+	return name;
+}
+
+/* Fetch @url to @path, saying so; the file is only kept when it arrived whole. */
+static int fetch(const char *url, const char *path)
+{
+	char *part = format("%s.part", path);
+	char *tool = find_in_path("curl");
+	int ret = -1;
+
+	printf("get:      %s\n", url);
+	fflush(stdout);
+	if (tool) {
+		ret = run_tool((char *[]){ tool, "-fL", "--retry", "2", "-o", part,
+					  (char *)url, NULL });
+	} else if ((tool = find_in_path("wget"))) {
+		ret = run_tool((char *[]){ tool, "-q", "-O", part, (char *)url, NULL });
+	}
+	if (!tool) {
+		fprintf(stderr, "bju: curl or wget is needed to download a release\n");
+		free(part);
+		return -1;
+	}
+	if (ret) {
+		fprintf(stderr, "bju: cannot download %s (status %d)\n", url, ret);
+		unlink(part);
+		free(tool);
+		free(part);
+		return -1;
+	}
+	if (rename(part, path)) {
+		fprintf(stderr, "bju: cannot keep %s: %s\n", path, strerror(errno));
+		unlink(part);
+		free(tool);
+		free(part);
+		return -1;
+	}
+	free(tool);
+	free(part);
+	return 0;
+}
+
+/* The SHA256SUMS or .sha256 that came with a file, if there is one. */
+static char *local_sums(const char *path)
+{
+	char *dir = format("%s", path), *slash = strrchr(dir, '/'), *sums;
+	struct stat st;
+
+	if (slash) {
+		if (slash == dir)
+			dir[1] = 0;	/* the file is in / */
+		else
+			*slash = 0;
+	} else {
+		free(dir);
+		dir = format(".");
+	}
+	sums = format("%s/SHA256SUMS", dir);
+	free(dir);
+	if (!stat(sums, &st))
+		return sums;
+	free(sums);
+	sums = format("%s.sha256", path);
+	if (!stat(sums, &st))
+		return sums;
+	free(sums);
+	return NULL;
+}
+
+/* A file that the caller named: check it against what came beside it, if anything did. */
+static int verify_local(const char *path)
+{
+	char *sums = local_sums(path), digest[65];
+	char *name;
+	int count, ret;
+
+	if (!sums) {
+		fprintf(stderr, "bju: unverified: there is no SHA256SUMS or .sha256 beside %s;"
+				" nothing checks it\n", path);
+		return OK;
+	}
+	name = sums_glob(sums, name_of(path), digest, &count);
+	if (!name) {
+		fprintf(stderr, "bju: %s is not in %s\n", name_of(path), sums);
+		free(sums);
+		return ENVIRONMENT;
+	}
+	free(name);
+	ret = verified(path, digest);
+	free(sums);
+	return ret ? ENVIRONMENT : OK;
+}
+
+/*
+ * Download one artifact of the release and hold it to the digest in its
+ * SHA256SUMS.  NULL means it is not there: *missing says whether the release
+ * lacks it, which is this machine's answer, or whether the download failed.
+ */
+static char *download_asset(const char *dir, const char *sums, const char *version,
+			    const char *pattern, int *missing)
+{
+	char digest[65], *name, *path;
+	int count;
+
+	name = sums_glob(sums, pattern, digest, &count);
+	if (!name) {
+		*missing = count == 0;
+		if (count == 0)
+			fprintf(stderr, "bju: the release of %s has no %s\n", version, pattern);
+		else
+			fprintf(stderr, "bju: the release of %s has %d files that match %s;"
+					" it should have one\n", version, count, pattern);
+		return NULL;
+	}
+	path = format("%s/%s", dir, name);
+	if (!access(path, F_OK)) {
+		char got[65];
+
+		if (!compute_digest(path, got) && !strcasecmp(got, digest)) {
+			printf("have:     %s\n", path);
+			free(name);
+			return path;
+		}
+		printf("bju: the copy of %s is not the one the release names;"
+		       " downloading it again\n", name);
+		unlink(path);
+	}
+	if (fetch(release_url(version, name), path) || verified(path, digest)) {
+		unlink(path);
+		*missing = 0;
+		free(path);
+		free(name);
+		return NULL;
+	}
+	free(name);
+	return path;
+}
+
+static int acquire(const char *version, int kind, const char *from,
+		   int need_user, int need_dkms, struct artifacts *art)
+{
+	char *dir, *sums;
+	int missing = 0;
+
+	if (from) {
+		art->user = format("%s", from);
+		return verify_local(from);
+	}
+	dir = cache_dir(version);
+	if (make_dirs_try(dir)) {
+		fprintf(stderr, "bju: cannot create %s: %s\n", dir, strerror(errno));
+		free(dir);
+		return ENVIRONMENT;
+	}
+	sums = format("%s/SHA256SUMS", dir);
+	if (access(sums, R_OK) && fetch(release_url(version, "SHA256SUMS"), sums)) {
+		free(sums);
+		free(dir);
+		return ENVIRONMENT;
+	}
+	switch (kind) {
+	case ART_PKG:
+		if (need_user)
+			art->user = download_asset(dir, sums, version,
+						   format("baijiu-%s-*-x86_64.pkg.tar.zst", version),
+						   &missing);
+		if (!art->user && need_user)
+			break;
+		if (need_dkms)
+			art->dkms = download_asset(dir, sums, version,
+						   format("baijiu-dkms-%s-*-x86_64.pkg.tar.zst", version),
+						   &missing);
+		break;
+	case ART_DEB:
+		if (need_user)
+			art->user = download_asset(dir, sums, version,
+						   format("baijiu_%s_amd64.deb", version),
+						   &missing);
+		if (!art->user && need_user)
+			break;
+		if (need_dkms)
+			art->dkms = download_asset(dir, sums, version,
+						   format("baijiu-dkms_%s_amd64.deb", version),
+						   &missing);
+		break;
+	case ART_BUNDLE:
+		art->user = download_asset(dir, sums, version,
+					   format("baijiu-%s-x86_64.tar.zst", version),
+					   &missing);
+		break;
+	}
+	free(sums);
+	free(dir);
+	if ((need_user && !art->user) || (need_dkms && !art->dkms))
+		return missing ? NOT_FOUND : ENVIRONMENT;
+	return OK;
+}
+
+/* A command line as a person would type it, for the line that says what runs as root. */
+static char *quote_arg(const char *arg)
+{
+	size_t i, n = 0;
+	char *out, *p;
+
+	for (i = 0; arg[i]; i++)
+		if (!isalnum((unsigned char)arg[i]) && !strchr("_./:=+@%,-", arg[i]))
+			break;
+	if (!arg[0] || !arg[i])
+		return format("%s", arg);
+	for (i = 0; arg[i]; i++)
+		n += arg[i] == '\'' ? 4 : 1;
+	out = calloc(n + 3, 1);
+	if (!out)
+		die("out of memory");
+	p = out;
+	*p++ = '\'';
+	for (i = 0; arg[i]; i++) {
+		if (arg[i] == '\'') {
+			memcpy(p, "'\\''", 4);
+			p += 4;
+		} else {
+			*p++ = arg[i];
+		}
+	}
+	*p = '\'';
+	return out;
+}
+
+static char *command_text(char *const argv[])
+{
+	char *text = format("%s", "");
+	int i;
+
+	for (i = 0; argv[i]; i++) {
+		char *arg = quote_arg(argv[i]), *next = format("%s%s%s", text,
+							       i ? " " : "", arg);
+
+		free(text);
+		free(arg);
+		text = next;
+	}
+	return text;
+}
+
+/*
+ * Run a command that changes the system.  It is printed first, in full, and
+ * sudo's own prompt is the confirmation; bju never asks sudo to run something
+ * that it has not just shown.  A machine without sudo is told what to run.
+ */
+static int run_root(char *const argv[])
+{
+	char *text = command_text(argv), *sudo = NULL;
+	int ret;
+
+	if (geteuid())
+		sudo = find_in_path("sudo");
+	if (geteuid() && !sudo) {
+		fprintf(stderr, "bju: %s needs root, and sudo is not installed; as root, run:\n  %s\n",
+			argv[0], text);
+		free(text);
+		return -1;
+	}
+	printf("root:     %s%s\n", sudo ? "sudo " : "", text);
+	fflush(stdout);
+	if (sudo) {
+		char **args;
+		int n = 0;
+
+		while (argv[n])
+			n++;
+		args = calloc(n + 2, sizeof(*args));
+		if (!args)
+			die("out of memory");
+		args[0] = sudo;
+		memcpy(args + 1, argv, (n + 1) * sizeof(*argv));
+		ret = run_tool(args);
+		free(args);
+		free(sudo);
+	} else {
+		ret = run_tool(argv);
+	}
+	free(text);
+	return ret;
+}
+
+static int install_packages(struct system *sys, const struct artifacts *art)
+{
+	char *argv[5];
+	char *text;
+	int i = 0, ret;
+
+	if (!strcmp(sys->manager, "pacman")) {
+		argv[i++] = "pacman";
+		argv[i++] = "-U";
+	} else {
+		argv[i++] = "apt-get";
+		argv[i++] = "install";
+	}
+	if (art->user)
+		argv[i++] = art->user;
+	if (art->dkms)
+		argv[i++] = art->dkms;
+	argv[i] = NULL;
+	ret = run_root(argv);
+	if (ret) {
+		text = command_text(argv);
+		fprintf(stderr, "bju: %s failed (status %d); the installation is not finished\n",
+			text, ret);
+		free(text);
+		return ENVIRONMENT;
+	}
+	return OK;
+}
+
+/* The bundle installs itself, for this user, with the script that it carries. */
+static int install_bundle(const char *version, const char *bundle)
+{
+	char *dir = cache_dir(version), *top = format("%s/baijiu-%s", dir, version);
+	char *installer = format("%s/install.sh", top);
+	int ret;
+
+	if (make_dirs_try(dir)) {
+		fprintf(stderr, "bju: cannot create %s: %s\n", dir, strerror(errno));
+		free(dir);
+		free(top);
+		free(installer);
+		return ENVIRONMENT;
+	}
+	/* not when the bundle is the one in the cache, which this would delete */
+	if (strncmp(bundle, top, strlen(top)) != 0 ||
+	    (bundle[strlen(top)] && bundle[strlen(top)] != '/'))
+		remove_tree(top);
+	printf("unpack:   %s\n", bundle);
+	if (run_tool((char *[]){ "tar", "--zstd", "-xf", (char *)bundle, "-C", dir, NULL })) {
+		fprintf(stderr, "bju: cannot unpack %s; tar with zstd is needed\n", bundle);
+		free(dir);
+		free(top);
+		free(installer);
+		return ENVIRONMENT;
+	}
+	if (access(installer, X_OK)) {
+		fprintf(stderr, "bju: %s has no install.sh; is it a portable bundle?\n", bundle);
+		free(dir);
+		free(top);
+		free(installer);
+		return ENVIRONMENT;
+	}
+	printf("run:      %s\n", installer);
+	ret = run_tool((char *[]){ installer, NULL });
+	if (ret) {
+		fprintf(stderr, "bju: %s failed (status %d); the bundle is in %s\n",
+			installer, ret, top);
+		free(dir);
+		free(top);
+		free(installer);
+		return ENVIRONMENT;
+	}
+	printf("bju: baijiu %s is installed for this user;"
+	       " the portable bundle has no kernel module\n", version);
+	free(dir);
+	free(top);
+	free(installer);
+	return OK;
+}
+
+static void headers_hint(struct system *sys)
+{
+	char *package = headers_package(sys);
+
+	fprintf(stderr, "  install %s and run bju install again\n", package);
+	free(package);
+}
+
+static void report_state(struct system *sys, const char *version, const char *installed,
+			 int kind, int state)
+{
+	switch (state) {
+	case INSTALL_ALREADY:
+		if (kind == ART_BUNDLE)
+			printf("bju: baijiu %s is already installed for this user\n", version);
+		else
+			printf("bju: baijiu %s is already installed, and lsw.ko is loaded\n",
+			       version);
+		break;
+	case INSTALL_DOWNGRADE:
+		printf("bju: baijiu %s is installed, which is newer than %s\n", installed, version);
+		fprintf(stderr, "  run the command that is installed, or say"
+				" bju install --from FILE with an older release\n");
+		break;
+	case INSTALL_HEADERS:
+		printf("bju: baijiu %s is installed, but lsw.ko is not:"
+		       " there are no headers for %s\n", version,
+		       sys->release ? sys->release : "this kernel");
+		headers_hint(sys);
+		break;
+	case INSTALL_SECUREBOOT:
+		printf("bju: baijiu %s is installed, but lsw.ko did not load:"
+		       " Secure Boot is on\n", version);
+		fprintf(stderr, "  sign lsw.ko for Secure Boot, which DKMS does when MOK keys"
+				" are set up, and enrol\n  the key with mokutil, or turn Secure"
+				" Boot off; see the README's Requirements\n");
+		break;
+	case INSTALL_MODULE:
+		printf("bju: baijiu %s is installed, but lsw.ko did not load\n", version);
+		fprintf(stderr, "  see: bju doctor, and dmesg | tail\n");
+		break;
+	}
+}
+
+/* What --check says before anything is downloaded or changed. */
+static void print_plan(struct system *sys, const char *version, int kind, const char *from,
+		       int need_user, int need_dkms)
+{
+	char *dir = cache_dir(version), *user = NULL, *dkms = NULL;
+
+	if (from) {
+		user = format("%s", from);
+		printf("plan:     %s is here already; nothing is downloaded\n", from);
+	} else {
+		printf("plan:     download v%s and check it against the release's SHA256SUMS\n",
+		       version);
+		if (need_user) {
+			if (kind == ART_PKG)
+				user = format("%s/baijiu-%s-<pkgrel>-x86_64.pkg.tar.zst",
+					      dir, version);
+			else if (kind == ART_DEB)
+				user = format("%s/baijiu_%s_amd64.deb", dir, version);
+			else
+				user = format("%s/baijiu-%s-x86_64.tar.zst", dir, version);
+		}
+		if (need_dkms) {
+			if (kind == ART_PKG)
+				dkms = format("%s/baijiu-dkms-%s-<pkgrel>-x86_64.pkg.tar.zst",
+					      dir, version);
+			else
+				dkms = format("%s/baijiu-dkms_%s_amd64.deb", dir, version);
+		}
+	}
+	if (kind == ART_BUNDLE) {
+		printf("          unpack %s\n", user);
+		printf("          run %s/baijiu-%s/install.sh, for this user and without root\n",
+		       dir, version);
+	} else {
+		printf("          %s%s", geteuid() ? "sudo " : "",
+		       !strcmp(sys->manager, "pacman") ? "pacman -U" : "apt-get install");
+		if (user)
+			printf(" %s", user);
+		if (dkms)
+			printf(" %s", dkms);
+		printf("\n");
+	}
+	free(dir);
+	free(user);
+	free(dkms);
+}
+
+static int install_command(int argc, char **argv)
+{
+	const char *given = NULL, *from = NULL;
+	char resolved[PATH_MAX], *version = NULL, *file_version = NULL, *bundle;
+	struct system sys;
+	struct artifacts art = {0};
+	int check = 0, kind, state, need_user, need_dkms, i, ret;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--check")) {
+			check = 1;
+		} else if (!strcmp(argv[i], "--version") && i + 1 < argc) {
+			given = argv[++i];
+		} else if (!strcmp(argv[i], "--from") && i + 1 < argc) {
+			from = argv[++i];
+		} else {
+			fprintf(stderr, "bju: usage: bju install [--check] [--version V] [--from FILE]\n");
+			return USAGE_ERROR;
+		}
+	}
+	if (given && !release_version(given)) {
+		fprintf(stderr, "bju: %s is not a version, as in 0.1.0 or v0.1.0\n", given);
+		return USAGE_ERROR;
+	}
+	if (from) {
+		if (!realpath(from, resolved)) {
+			fprintf(stderr, "bju: there is no %s: %s\n", from, strerror(errno));
+			return NOT_FOUND;
+		}
+		from = resolved;
+		file_version = artifact_version(from);
+	}
+	if (given)
+		version = format("%s", given[0] == 'v' ? given + 1 : given);
+	else if (file_version)
+		version = format("%s", file_version);
+	else if (!from)
+		version = running_release();
+	if (given && file_version && strcmp(version, file_version)) {
+		fprintf(stderr, "bju: %s is version %s, but --version says %s\n",
+			from, file_version, version);
+		return USAGE_ERROR;
+	}
+
+	detect_system(&sys);
+	bundle = bundle_version();
+
+	/* The file decides what can be installed with it; without one, the manager does. */
+	if (from)
+		kind = artifact_kind(from);
+	else if (sys.manager && !strcmp(sys.manager, "pacman"))
+		kind = ART_PKG;
+	else if (sys.manager && !strcmp(sys.manager, "apt-get"))
+		kind = ART_DEB;
+	else
+		kind = ART_BUNDLE;
+
+	printf("install:  %s\n", version ? format("baijiu %s", version) :
+	       from ? "the file you gave" : "not a release");
+	printf("system:   %s (%s), %s\n", sys.name,
+	       sys.manager ? sys.manager : "no package manager",
+	       sys.machine ? sys.machine : "unknown machine");
+	printf("kernel:   %s, %s\n", sys.release ? sys.release : "unknown",
+	       sys.headers ? "headers present" : "no headers");
+	printf("secure boot: %s\n", sys.secureboot == 1 ? "on" :
+	       sys.secureboot == 0 ? "off" : "unknown");
+	if (kind == ART_BUNDLE) {
+		printf("installed: %s\n", bundle ?
+		       format("%s (the portable bundle)", bundle) : "nothing");
+	} else if (sys.installed) {
+		printf("installed: %s (%s)\n", sys.installed,
+		       sys.dkms ? "baijiu, baijiu-dkms" : "baijiu");
+	} else {
+		printf("installed: %s\n", bundle ?
+		       format("%s (the portable bundle)", bundle) : "nothing");
+	}
+
+	if (!sys.machine || strcmp(sys.machine, "x86_64")) {
+		fprintf(stderr, "bju: the releases are for x86_64, and this machine is %s\n",
+			sys.machine ? sys.machine : "not saying");
+		return NOT_FOUND;
+	}
+	if (kind == ART_NONE) {
+		fprintf(stderr, "bju: %s is not a .deb, a .pkg.tar.zst or a portable .tar.zst\n",
+			from);
+		return NOT_FOUND;
+	}
+	if (kind == ART_SOURCE) {
+		fprintf(stderr, "bju: %s is the source tarball; bju update builds a source tree\n",
+			from);
+		return NOT_FOUND;
+	}
+	if (kind == ART_DEB && (!sys.manager || strcmp(sys.manager, "apt-get"))) {
+		fprintf(stderr, "bju: %s is a Debian package, and this machine installs packages"
+				" with %s\n", from, sys.manager ? sys.manager : "none of ours");
+		return NOT_FOUND;
+	}
+	if (kind == ART_PKG && (!sys.manager || strcmp(sys.manager, "pacman"))) {
+		fprintf(stderr, "bju: %s is an Arch package, and this machine installs packages"
+				" with %s\n", from, sys.manager ? sys.manager : "none of ours");
+		return NOT_FOUND;
+	}
+	if (!version) {
+		if (from)
+			fprintf(stderr, "bju: %s does not say which version it is; add --version\n",
+				from);
+		else
+			fprintf(stderr, "bju: this command is %s, which is not a release;"
+					" say bju install --version V, or --from FILE\n", LSW_VERSION);
+		return USAGE_ERROR;
+	}
+
+	/* What is on the machine, next to the version that was asked for. */
+	state = OK;
+	if (kind == ART_BUNDLE) {
+		if (bundle && !strcmp(bundle, version))
+			state = INSTALL_ALREADY;
+		else if (bundle && version_compare(bundle, version) > 0 && !from)
+			state = INSTALL_DOWNGRADE;
+	} else if (sys.installed) {
+		int cmp = version_compare(sys.installed, version);
+
+		if (!cmp) {
+			/*
+			 * A tree of make install is not the package of that version,
+			 * so the package goes on top of it.
+			 */
+			if (!sys.packaged)
+				state = OK;
+			else if (!sys.headers)
+				state = INSTALL_HEADERS;
+			else if (!sys.dkms)
+				state = OK;	/* the userspace is there; the module is not */
+			else if (!sys.module)
+				state = sys.secureboot == 1 ? INSTALL_SECUREBOOT : INSTALL_MODULE;
+			else
+				state = INSTALL_ALREADY;
+		} else if (cmp > 0 && !from) {
+			state = INSTALL_DOWNGRADE;
+		}
+	}
+
+	/* a tree of make install is no package of this version, so the package goes too */
+	need_user = kind == ART_BUNDLE ||
+		    !(sys.packaged && sys.installed && !strcmp(sys.installed, version));
+	need_dkms = kind != ART_BUNDLE && sys.headers != NULL && !from;
+
+	if (check) {
+		if (state != OK) {
+			report_state(&sys, version,
+				     kind == ART_BUNDLE ? bundle : sys.installed, kind, state);
+			return state;
+		}
+		/*
+		 * A file the caller named is checked here too, read-only, so that 0
+		 * keeps meaning that the install would go through: a file whose
+		 * digest is not the one beside it would stop the real run.
+		 */
+		if (from && (ret = verify_local(from)))
+			return ret;
+		print_plan(&sys, version, kind, from, need_user, need_dkms);
+		if (kind != ART_BUNDLE && !sys.headers) {
+			char *package = headers_package(&sys);
+
+			fprintf(stderr, "note:     no headers for %s, so lsw.ko would not be"
+					" built; install %s first\n",
+				sys.release ? sys.release : "this kernel", package);
+			free(package);
+			return INSTALL_HEADERS;
+		}
+		return OK;
+	}
+	/*
+	 * Without a file, a machine that already has what this would install is
+	 * left alone, and the reason it is not whole is the answer.  A file that
+	 * was named is installed: the caller asked for that one.
+	 */
+	if (state != OK && !from) {
+		report_state(&sys, version, kind == ART_BUNDLE ? bundle : sys.installed, kind, state);
+		return state;
+	}
+
+	ret = acquire(version, kind, from, need_user, need_dkms, &art);
+	if (ret)
+		return ret;
+	if (kind == ART_BUNDLE)
+		return install_bundle(version, art.user);
+	if (install_packages(&sys, &art))
+		return ENVIRONMENT;
+
+	/* What the package manager says it installed is not the question: is lsw.ko there? */
+	if (!sys.headers)
+		state = INSTALL_HEADERS;
+	else if (!access(device_path(), F_OK))
+		state = OK;
+	else if (sys.secureboot == 1)
+		state = INSTALL_SECUREBOOT;
+	else
+		state = INSTALL_MODULE;
+	if (state == OK) {
+		printf("bju: baijiu %s is installed, and lsw.ko is loaded\n", version);
+	} else if (from && state == INSTALL_MODULE && !sys.dkms) {
+		/* one file, and the module is a package of its own */
+		printf("bju: baijiu %s is installed; baijiu-dkms is a package of its own,"
+		       " and it was not installed\n", version);
+	} else {
+		report_state(&sys, version, sys.installed, kind, state);
+	}
+	return state;
+}
+
 static int session_command(int argc, char **argv)
 {
 	const char *what = argc ? argv[0] : NULL;
@@ -3288,6 +4517,9 @@ static void usage(FILE *out)
 		"                                   the same file, named for the other side\n"
 		"\n"
 		"the installation:\n"
+		"  bju install [--check] [--version V] [--from FILE]\n"
+		"                                   install a release here: its distribution's\n"
+		"                                   package, or the portable bundle\n"
 		"  bju config get section.name      also: set [--prefix] section.name value\n"
 		"  bju doctor [--json]              what works and what does not\n"
 		"  bju update [--check|--version V] build and use the pinned version, or\n"
@@ -3680,6 +4912,8 @@ int main(int argc, char **argv)
 		return argc > 2 ? USAGE_ERROR : mounts_command();
 	if (!strcmp(cmd, "path"))
 		return path_command(argc - 2, argv + 2);
+	if (!strcmp(cmd, "install"))
+		return install_command(argc - 2, argv + 2);
 	if (!strcmp(cmd, "update")) {
 		if (argc == 3 && !strcmp(argv[2], "--check"))
 			return update_command(1, NULL);
