@@ -13,9 +13,9 @@ DXVK/vkd3d-proton/dxvk-nvapi, KMDF, mono/gecko and the fonts.  It runs
 programs without the module, through ntsync or wineserver.
 
 `baijiu-dkms` installs `/usr/src/lsw-<version>` and `dkms.conf`, registers the
-module with DKMS, builds it for the running kernel, and loads it at boot
-through `/usr/lib/modules-load.d/lsw.conf`.  With it, `.exe` files are
-executable as files and the kernel paths are used.
+module with DKMS, builds it for every installed kernel whose headers are there,
+and loads it at boot through `/usr/lib/modules-load.d/lsw.conf`.  With it,
+`.exe` files are executable as files and the kernel paths are used.
 
 ## Before building
 
