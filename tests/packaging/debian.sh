@@ -273,18 +273,22 @@ one_llvm_install() {	# file
 	[ "$(grep -c 'LLVM=1 install' "$1")" -eq 1 ]
 }
 
-dkms_world "$kroot" gcc:6.1.0-one clang:6.3.0-clang gcc:6.2.0-two || exit 1
+# The names matter as much as the order they are given in: the postinst walks
+# /lib/modules/*/build, so the kernels come in sort order, and the clang one has
+# to sort between two gcc ones for the kernel after it to prove that the flag
+# was cleared rather than left set.
+dkms_world "$kroot" gcc:6.1.0-one clang:6.2.0-clang gcc:6.3.0-two || exit 1
 
 dkms_run 6.1.0-one 0
 check "the postinst succeeds with three kernels" status_is "$kroot/rc" 0
 check "it builds for every kernel with headers" installs_are "$kroot/dkms.log" 3
 check "the first of them, for this version and module" grep -qx \
 	'install -m lsw -v 0.1.0 -k 6.1.0-one --force' "$kroot/dkms.log"
-check "and the second, which is not running" grep -qx \
-	'install -m lsw -v 0.1.0 -k 6.2.0-two --force' "$kroot/dkms.log"
 check "the clang kernel is built with LLVM=1" grep -qx \
-	'LLVM=1 install -m lsw -v 0.1.0 -k 6.3.0-clang --force' "$kroot/dkms.log"
+	'LLVM=1 install -m lsw -v 0.1.0 -k 6.2.0-clang --force' "$kroot/dkms.log"
 check "and only the clang kernel is" one_llvm_install "$kroot/dkms.log"
+check "the gcc kernel after it is not, and it is not running" grep -qx \
+	'install -m lsw -v 0.1.0 -k 6.3.0-two --force' "$kroot/dkms.log"
 check "it loads the module for the kernel that is running" lines_are "$kroot/modprobe.log" 1
 
 dkms_run 9.9.9-other 0
