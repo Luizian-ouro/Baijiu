@@ -75,6 +75,21 @@ package_of() {
 	sed -e 's/^[ \t]*//' -e 's/[ \t(].*$//' -e 's/=.*$//'
 }
 
+# The lines of one step of the workflow, from its name to the next one: $1 is
+# the name, as it is written after "- name: ".  A step that is not there
+# prints nothing, so the check that reads it fails instead of passing over a
+# step that has been renamed.
+step_body() {	# name
+	awk -v want="$1" '
+		/^[ \t]*- name: / {
+			name = $0
+			sub(/^[ \t]*- name:[ \t]*/, "", name)
+			in_step = (name == want)
+			next
+		}
+		in_step' "$workflow"
+}
+
 # The packages that the workflow installs to build with: the apt-get of the
 # step that does that, and no other.  A later step installs the two .deb files
 # by path and needs no recommends either, and its paths are not packages.
@@ -355,20 +370,43 @@ check "it says how much disk it needs before it starts" grep -q 'the build needs
 check "it installs the package without the headers first" grep -q \
 	'apt-get install -y --no-install-recommends' "$workflow"
 check "and then the headers, on purpose" grep -q \
-	'apt-get install -y linux-headers-amd64' "$workflow"
+	'apt-get install -y linux-headers-amd64/bookworm' "$workflow"
+# The metapackage is each distribution's own, and bookworm's is also in
+# bookworm-backports, for a kernel whose APIs the module's guards are about.
+# Both names and the pin are what the step is, and so is holding the kernel
+# that was installed to the one this build is for.
+check "it takes them from bookworm and not from backports" grep -q \
+	'linux-headers-amd64/bookworm' "$workflow"
+check "and Ubuntu's name for them, for the noble image" grep -q \
+	'apt-get install -y linux-headers-generic' "$workflow"
+check "and it holds the kernel to the version the build is for" grep -qF \
+	'"$want"*)' "$workflow"
 check "and asks dkms whether it built the module" grep -q 'dkms status' "$workflow"
 check "and looks for the module where dkms puts it" grep -q 'updates/dkms/lsw.ko' "$workflow"
-# dkms says only "(bad exit status: 2)" and points at its own log
-check "it prints dkms make.log when the module does not build" grep -q \
-	'/var/lib/dkms/lsw/' "$workflow"
-check "which is in the step summary too" grep -q 'GITHUB_STEP_SUMMARY' "$workflow"
+# dkms says only "(bad exit status: 2)" and points at its own log.  The two
+# checks below read the step that handles the failure, not the whole file: an
+# earlier step that writes to the summary would satisfy a grep of the file
+# while the one that shows make.log had stopped doing it.
+failure_step=$(step_body 'Why the module did not build')
+check "a failing build has a step of its own" test -n "$failure_step"
+check "it prints dkms make.log when the module does not build" sh -c \
+	'case "$1" in *"/var/lib/dkms/lsw/"*) exit 0 ;; esac; exit 1' sh "$failure_step"
+check "and that log is in the step summary too" sh -c \
+	'case "$1" in *GITHUB_STEP_SUMMARY*) exit 0 ;; esac; exit 1' sh "$failure_step"
 
 # The dependencies of the workflow and of debian/control are one list: the
 # workflow installs what the control file builds with, and a Build-Depends that
 # it does not install is a warning, because dpkg-buildpackage will refuse the
 # build over it anyway.
 build_depends=" $(field Build-Depends | tr ',' '\n' | package_of | tr '\n' ' ') "
-installed=" $(workflow_packages | tr '\n' ' ') "
+# workflow_packages() reads one step, by its name.  A step that was renamed
+# would make the list empty, and every check below it vanish, while this
+# script still exited 0, so the step and its list are checked first.
+check "the step that installs the build dependencies is called that" grep -qxE \
+	'[[:space:]]+- name: What the build needs' "$workflow"
+workflow_installs=$(workflow_packages)
+check "and it names the packages that are installed" test -n "$workflow_installs"
+installed=" $(printf '%s\n' "$workflow_installs" | tr '\n' ' ') "
 for p in $installed; do
 	case $p in
 	debhelper|dpkg-dev) continue ;;	# debhelper-compat brings them

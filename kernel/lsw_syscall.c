@@ -31,10 +31,11 @@
 
 /*
  * ftrace_regs_get_argument() and ftrace_regs_set_instruction_pointer() came
- * with 6.2, which is the first kernel whose ftrace passes a callback the
- * registers it may change in this form; the kernels before it report the
- * feature as missing, and Wine uses seccomp there, as it does without ftrace
- * at all.
+ * with 6.2.  6.1's ftrace already hands the callback a struct ftrace_regs,
+ * but there was no accessor to read the call's argument or to move the
+ * instruction pointer with before these two.  The kernels that do not have
+ * them report the feature as missing, and Wine uses seccomp there, as it does
+ * without ftrace at all.
  */
 #if defined(CONFIG_X86_64) && defined(CONFIG_GENERIC_ENTRY) && \
 	defined(CONFIG_DYNAMIC_FTRACE_WITH_ARGS) && \

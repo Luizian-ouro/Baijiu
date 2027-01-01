@@ -95,6 +95,12 @@ program it mirrors, and says which test pins each of them.
 
 * x86-64, Linux 6.8 or later with `CONFIG_FTRACE` and kernel headers. Secure Boot
   needs the module to be signed, which DKMS does if it has been set up to.
+  The module also builds on 6.1 and later, Debian 12's kernel among them, but
+  below 6.8 only the build is verified: it is not loaded, and nothing is run
+  with it, on those kernels. The NT system calls that programs make themselves
+  are hooked only from 6.2, which added the ftrace accessors the hook reads the
+  call's argument and moves the instruction pointer with; below that the module
+  reports the feature as missing and Wine uses seccomp.
 * a Vulkan 1.3 driver for Direct3D
 * fonts for Chinese, Japanese or Korean if programs need them, for example `fonts-noto-cjk`
 * to build: gcc, mingw-w64 for both architectures, meson, ninja, glslang, flex,

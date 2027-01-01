@@ -28,8 +28,7 @@
  * made, no matter by whom, and how the caller got to know about it.
  */
 #include <linux/anon_inodes.h>
-#include <linux/fdtable.h>	/* close_fd(), which open_file() needs before 6.8 */
-#include <linux/file.h>
+#include <linux/file.h>		/* get_unused_fd_flags(), fd_install() */
 #include <linux/freezer.h>
 #include <linux/hrtimer.h>
 #include <linux/magic.h>
@@ -223,16 +222,23 @@ static int open_file(struct lsw_channel *ch, s32 __user *ufd)
 	/* it takes the number from the caller, and gives the file to it */
 	int fd = receive_fd(ch->file, ufd, O_CLOEXEC);
 #else
-	/* 6.8 gave receive_fd the caller's pointer and the fd it may hand
-	 * out; before that it only chooses one, and installs the file there,
-	 * so the number is known after the fact and goes to the caller here.
+	/* Before 6.8 receive_fd() chose a number and installed the file there,
+	 * so the caller was told the number afterwards and a fault closed it.
+	 * That is the wrong order: another thread of the caller can find the
+	 * descriptor between the two, and the close then takes the file away
+	 * from under it.  So the three steps are here, in the order 6.8's
+	 * receive_fd() takes them and lsw_handle.c already installs with: a
+	 * free number, the number to the caller, and the file installed only
+	 * once that write has worked.
 	 */
-	int fd = receive_fd(ch->file, O_CLOEXEC);
+	int fd = get_unused_fd_flags(O_CLOEXEC);
 
 	if (fd >= 0 && put_user(fd, ufd)) {
-		close_fd(fd);
+		put_unused_fd(fd);
 		fd = -EFAULT;
 	}
+	if (fd >= 0)
+		fd_install(fd, get_file(ch->file));
 #endif
 
 	if (fd >= 0)
