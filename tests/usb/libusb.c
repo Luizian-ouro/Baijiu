@@ -10,7 +10,10 @@
  * wineusb.sys wants to read.  Only what wineusb.sys uses is here.
  *
  * LSW_USB_ROOT_DESCRIPTORS=large makes the root hub's descriptors larger than the 512 bytes that
- * wineusb.sys reads first, as those of a device with many interfaces are; see spin.sh.
+ * wineusb.sys reads first, as those of a device with many interfaces are; see spin.sh.  A test
+ * that must not pass without the device writes the name of a file to LSW_USB_EVIDENCE, and every
+ * read of descriptors into a buffer larger than 512 bytes is a line of it: the driver has to ask
+ * again with room for them, or nothing is exercised.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -27,6 +30,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -752,6 +756,95 @@ EXPORT const char *libusb_strerror(int error)
 
 /* sysfs */
 
+/*
+ * What the driver read into a buffer larger than the 512 bytes that it gives first, which is
+ * what a device whose descriptors do not fit makes it do.  A buffer that is too small is read
+ * from, but is not evidence: the driver of a bus may stop there.
+ */
+#define DESCRIPTOR_FDS 16
+static pthread_mutex_t evidence_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+	int fd;
+	dev_t dev;
+	ino_t ino;
+} descriptor_fds[DESCRIPTOR_FDS] = {
+	[0 ... DESCRIPTOR_FDS - 1] = { .fd = -1 },
+};
+
+static void descriptor_fd_add(int fd)
+{
+	struct stat st;
+	unsigned int i;
+	int slot = -1;
+
+	if (fd < 0 || fstat(fd, &st) || !st.st_ino)
+		return;
+	pthread_mutex_lock(&evidence_mutex);
+	for (i = 0; i < DESCRIPTOR_FDS; i++) {
+		if (descriptor_fds[i].fd == fd) {
+			slot = i;
+			break;
+		}
+		if (slot == -1 && descriptor_fds[i].fd == -1)
+			slot = i;
+	}
+	if (slot != -1) {
+		descriptor_fds[slot].fd = fd;
+		descriptor_fds[slot].dev = st.st_dev;
+		descriptor_fds[slot].ino = st.st_ino;
+	}
+	pthread_mutex_unlock(&evidence_mutex);
+}
+
+static void descriptor_fd_remove(int fd)
+{
+	unsigned int i;
+
+	if (fd < 0)
+		return;
+	pthread_mutex_lock(&evidence_mutex);
+	for (i = 0; i < DESCRIPTOR_FDS; i++)
+		if (descriptor_fds[i].fd >= 0 && descriptor_fds[i].fd == fd) {
+			descriptor_fds[i].fd = -1;
+			descriptor_fds[i].dev = 0;
+			descriptor_fds[i].ino = 0;
+		}
+	pthread_mutex_unlock(&evidence_mutex);
+}
+
+static int descriptor_fd_has(int fd)
+{
+	struct stat st;
+	unsigned int i;
+	int found = 0;
+
+	if (fd < 0 || fstat(fd, &st) || !st.st_ino)
+		return 0;
+	pthread_mutex_lock(&evidence_mutex);
+	for (i = 0; i < DESCRIPTOR_FDS; i++)
+		if (descriptor_fds[i].fd >= 0 && descriptor_fds[i].fd == fd &&
+		    descriptor_fds[i].dev == st.st_dev && descriptor_fds[i].ino == st.st_ino)
+			found = 1;
+	pthread_mutex_unlock(&evidence_mutex);
+	return found;
+}
+
+/* the line that spin.sh reads; it says how much was served and how much room was given */
+static void served_descriptors(unsigned int size, ssize_t served)
+{
+	const char *path = getenv("LSW_USB_EVIDENCE");
+	char text[128];
+	int fd, len;
+
+	if (!path || !*path)
+		return;
+	len = snprintf(text, sizeof(text), "descriptors read %zd bytes into %u bytes\n", served, size);
+	if (len <= 0 || (fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644)) == -1)
+		return;
+	(void)!write(fd, text, len);
+	close(fd);
+}
+
 static int open_attribute(const char *path)
 {
 	static const char *const names[] = { "", "manufacturer", "product", "serial" };
@@ -780,10 +873,12 @@ static int open_attribute(const char *path)
 			sprintf(text, "%s\n", device->strings[i]);
 	fd = -1;
 	if ((text[0] || !strcmp(name, "descriptors")) && (fd = memfd_create("sysfs", MFD_CLOEXEC)) != -1) {
-		if (text[0])
+		if (text[0]) {
 			(void)!write(fd, text, strlen(text));
-		else
+		} else {
 			(void)!write(fd, device->descriptors, device->descriptors_size);
+			descriptor_fd_add(fd);
+		}
 		lseek(fd, 0, SEEK_SET);
 	}
 	libusb_unref_device(device);
@@ -812,3 +907,28 @@ EXPORT int name(const char *path, int flags, ...) \
 }
 OPEN(open)
 OPEN(open64)
+
+/* the driver reads the descriptors that open_attribute serves through these two */
+EXPORT ssize_t read(int fd, void *buffer, size_t size)
+{
+	static ssize_t (*next)(int, void *, size_t);
+	ssize_t ret;
+	int watched = size > 512 && descriptor_fd_has(fd);
+
+	if (!next)
+		next = dlsym(RTLD_NEXT, "read");
+	ret = next(fd, buffer, size);
+	if (watched && ret > 0)
+		served_descriptors(size, ret);
+	return ret;
+}
+
+EXPORT int close(int fd)
+{
+	static int (*next)(int);
+
+	descriptor_fd_remove(fd);
+	if (!next)
+		next = dlsym(RTLD_NEXT, "close");
+	return next(fd);
+}
