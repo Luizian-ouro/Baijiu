@@ -75,18 +75,22 @@ package_of() {
 	sed -e 's/^[ \t]*//' -e 's/[ \t(].*$//' -e 's/=.*$//'
 }
 
-# The packages that the workflow installs, from every apt-get of it.
+# The packages that the workflow installs to build with: the apt-get of the
+# step that does that, and no other.  A later step installs the two .deb files
+# by path and needs no recommends either, and its paths are not packages.
 workflow_packages() {
-	awk '/apt-get install -y --no-install-recommends/ {
+	awk '
+		/^[ \t]*- name: / { in_step = ($0 ~ /What the build needs/) }
+		in_step && /apt-get install -y --no-install-recommends/ {
 			on = 1
 			sub(/.*--no-install-recommends/, "")
-		 }
-		 on {
+		}
+		on {
 			cont = sub(/\\[ \t]*$/, "")
 			print
 			if (!cont)
 				on = 0
-		 }' "$workflow" | tr ' ' '\n' | grep -v '^$' | package_of
+		}' "$workflow" | tr ' ' '\n' | grep -v '^$' | package_of
 }
 
 version=$(cat "$top/VERSION")
@@ -346,6 +350,18 @@ check "it fetches the sources" grep -q 'make fetch' "$workflow"
 check "it builds with dpkg-buildpackage" grep -q 'dpkg-buildpackage -b' "$workflow"
 check "the checkout leaves no token in the tree" grep -q 'persist-credentials: false' "$workflow"
 check "it says how much disk it needs before it starts" grep -q 'the build needs about' "$workflow"
+# The module is the half of the package that compiles against the kernel, and
+# the install is tested both ways: without headers and with them.
+check "it installs the package without the headers first" grep -q \
+	'apt-get install -y --no-install-recommends' "$workflow"
+check "and then the headers, on purpose" grep -q \
+	'apt-get install -y linux-headers-amd64' "$workflow"
+check "and asks dkms whether it built the module" grep -q 'dkms status' "$workflow"
+check "and looks for the module where dkms puts it" grep -q 'updates/dkms/lsw.ko' "$workflow"
+# dkms says only "(bad exit status: 2)" and points at its own log
+check "it prints dkms make.log when the module does not build" grep -q \
+	'/var/lib/dkms/lsw/' "$workflow"
+check "which is in the step summary too" grep -q 'GITHUB_STEP_SUMMARY' "$workflow"
 
 # The dependencies of the workflow and of debian/control are one list: the
 # workflow installs what the control file builds with, and a Build-Depends that

@@ -7,6 +7,7 @@
 #include <linux/idr.h>
 #include <linux/kref.h>
 #include <linux/list.h>
+#include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/percpu_counter.h>
 #include <linux/refcount.h>
@@ -19,6 +20,24 @@
 
 #undef pr_fmt
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+/*
+ * vm_flags_mod() and vm_flags_clear() came with the helpers that keep a
+ * mapping's flags behind an accessor in 6.3.  Before that there was nothing
+ * between the caller and the field, and setting it directly was the way.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0)
+static inline void vm_flags_mod(struct vm_area_struct *vma, vm_flags_t add,
+				vm_flags_t del)
+{
+	vma->vm_flags = (vma->vm_flags | add) & ~del;
+}
+
+static inline void vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
+{
+	vma->vm_flags &= ~flags;
+}
+#endif
 
 #define LSW_SLOTS_PER_PAGE	(PAGE_SIZE / sizeof(struct lsw_slot))
 #define LSW_ARENA_PAGES		(1u << 14)	/* 64 MiB, 1M objects */

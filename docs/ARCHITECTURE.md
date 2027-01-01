@@ -173,8 +173,9 @@ not affected.
 Windows.
 
 Because Linux has no interface for this, the module hooks the function that sends
-the signal with ftrace. If the kernel has no ftrace, the feature is reported as
-missing and Wine uses seccomp.
+the signal with ftrace. If the kernel has no ftrace, or is older than 6.2 — the
+first whose ftrace hands a callback registers it may change, which is what the
+hook needs — the feature is reported as missing and Wine uses seccomp.
 
 ## Wine (`patches/wine`)
 

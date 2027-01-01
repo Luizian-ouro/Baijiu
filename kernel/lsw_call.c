@@ -28,6 +28,7 @@
  * made, no matter by whom, and how the caller got to know about it.
  */
 #include <linux/anon_inodes.h>
+#include <linux/fdtable.h>	/* close_fd(), which open_file() needs before 6.8 */
 #include <linux/file.h>
 #include <linux/freezer.h>
 #include <linux/hrtimer.h>
@@ -38,6 +39,7 @@
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 #include <linux/wait.h>
 #include <linux/xarray.h>
 
@@ -217,7 +219,21 @@ static int copy_request(struct lsw_channel *ch, const struct lsw_call_args *args
 /* The last step, because it can't be undone. */
 static int open_file(struct lsw_channel *ch, s32 __user *ufd)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+	/* it takes the number from the caller, and gives the file to it */
 	int fd = receive_fd(ch->file, ufd, O_CLOEXEC);
+#else
+	/* 6.8 gave receive_fd the caller's pointer and the fd it may hand
+	 * out; before that it only chooses one, and installs the file there,
+	 * so the number is known after the fact and goes to the caller here.
+	 */
+	int fd = receive_fd(ch->file, O_CLOEXEC);
+
+	if (fd >= 0 && put_user(fd, ufd)) {
+		close_fd(fd);
+		fd = -EFAULT;
+	}
+#endif
 
 	if (fd >= 0)
 		return 0;
