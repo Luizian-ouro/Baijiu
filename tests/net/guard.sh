@@ -205,6 +205,14 @@ chmod 755 "$tmp/stub-resolvconf"
 export LSW_NET_RESOLVCONF=$tmp/stub-resolvconf
 check "status names openresolv when it is there" sh -c \
 	'"$1" net status | grep -qF "resolver: openresolv (resolvconf), when it may write; systemd-resolved is not running"' sh "$lsw"
+# A resolvectl named by the variable is the path that status runs; the two paths
+# are two files, and telling openresolv from systemd's link is done by comparing
+# them.  A path that the other one overwrote would be compared with itself, and
+# openresolv would never be named while the variable is set.
+export LSW_NET_RESOLVECTL=$tmp/stub/resolvectl
+check "and names it when resolvectl is named by the variable too" sh -c \
+	'"$1" net status | grep -qF "resolver: openresolv (resolvconf), when it may write; systemd-resolved is not running"' sh "$lsw"
+unset LSW_NET_RESOLVECTL
 # and the marked block, if the file may be written
 printf '# the resolver of the test\nnameserver 9.9.9.9\n' > "$tmp/status-resolv.conf"
 export LSW_NET_RESOLVCONF=$tmp/no-resolvconf LSW_NET_RESOLV_CONF=$tmp/status-resolv.conf

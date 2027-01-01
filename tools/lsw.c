@@ -2121,8 +2121,12 @@ static void net_dns_adapters(void)
 
 static void net_dns(void)
 {
-	char tool[PATH_MAX], conf[PATH_MAX], mechanisms[4][32], used[2 * NET_DNS_TEXT];
-	const char *command = net_resolvectl_command(tool, sizeof(tool));
+	char tool[PATH_MAX], command[PATH_MAX], conf[PATH_MAX], mechanisms[4][32];
+	char used[2 * NET_DNS_TEXT];
+	/* the path of the resolvectl that is named, if an override names one, and then the path
+	 * of the resolvconf that is looked for: two buffers, because net_is_openresolv() compares
+	 * the two files, and one that the other overwrote would be compared with itself */
+	const char *resolvectl = net_resolvectl_command(command, sizeof(command));
 	char *out;
 	char *save = NULL, *line;
 	int status = -1, found = 0, count, i, block, owned = 0;
@@ -2132,8 +2136,8 @@ static void net_dns(void)
 		if (!strcmp(mechanisms[i], "resolv.conf"))
 			owned = 1;
 	block = net_resolv_conf_block(conf, sizeof(conf));
-	if (command)
-		out = capture_tool((char *[]){ (char *)command, "dns", NULL }, &status);
+	if (resolvectl)
+		out = capture_tool((char *[]){ (char *)resolvectl, "dns", NULL }, &status);
 	else
 		out = calloc(1, 1);
 	line = strtok_r(out, "\n", &save);
@@ -2157,7 +2161,7 @@ static void net_dns(void)
 		if (used[0]) {
 			printf("  resolver in use: %s; systemd-resolved is not running\n", used);
 		} else if (net_tool_exists("LSW_NET_RESOLVCONF", resolvconf_candidates, tool,
-		                           sizeof(tool)) && net_is_openresolv(tool, command)) {
+		                           sizeof(tool)) && net_is_openresolv(tool, resolvectl)) {
 			printf("  resolver: openresolv (resolvconf), when it may write; "
 			       "systemd-resolved is not running\n");
 		} else if (net_resolv_conf_writable(conf, sizeof(conf))) {
