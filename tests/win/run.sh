@@ -377,7 +377,11 @@ for t in $tests; do
 		done
 		;;
 	commands)
-		# command line programs of Windows, and what deleting does with links
+		# command line programs of Windows, and what deleting does with links.
+		# commands.py keeps a program of the prefix up for each test it runs: the
+		# server ends between invocations otherwise, and the services that subst,
+		# at and wmic rely on end with it.  A keeper for the whole suite does not
+		# survive the tests that end the session, shutdown and logoff.
 		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wevtutil dism makecab where wsf netstat w32tm doskey subst tskill session help label mshta whoami runas cipher eventcreate auditpol gpresult regini ftp nbtstat at volume_tools remote_tools sdbinst nltest perf wmievents diskpart diskimage mode powershell}; do
 			TIMEOUT=2400 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
