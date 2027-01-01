@@ -47,9 +47,10 @@ executable as files and the kernel paths are used.
   a scheduled task later than that has no session.  Use a drop-in
   (`systemctl --user edit lsw-session@...`) rather than editing the package's
   unit.
-- `.github/workflows/packaging-arch.yml` builds both packages in an
-  `archlinux:base-devel` container and uploads them as the `baijiu-arch`
-  artifact, which a release takes; it installs exactly the `makedepends` of the
-  PKGBUILD and runs `makepkg` as a non-root user.  The first end-to-end build
-  is that job's; the PKGBUILD has only been parsed and its sources verified on a
-  development machine without root.
+- `.github/workflows/packaging-arch.yml` builds both packages in a dated
+  `archlinux:base-devel` container, with pacman on the Archive snapshot of the
+  same date so the toolchain is the same on every run, and uploads them as the
+  `baijiu-arch` artifact, which a release takes; it installs exactly the
+  `makedepends` of the PKGBUILD and runs `makepkg` as a non-root user.  The
+  first end-to-end build is that job's; the PKGBUILD has only been parsed and
+  its sources verified on a development machine without root.
