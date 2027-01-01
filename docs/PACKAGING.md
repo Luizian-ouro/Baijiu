@@ -203,13 +203,14 @@ by hand.
 | `SHA256SUMS` | the digest of every other file above | the `release` job |
 
 The release job gathers all of them and goes no further unless each is there
-once: a `.deb` of each name, an Arch package of each name, one source tarball,
-one portable bundle, and the two `.sha256` the tarballs carry.  A missing kind
-fails the run with the name of the file it wanted, and so does a file that no
-artifact should carry.  The `.buildinfo` and `.changes` of the Debian build are
-published with the packages; the `SHA256SUMS` that each package workflow writes
-of its own files is not, because the release has one of its own, of every file
-above.
+once: a `.deb` of each name, the `.buildinfo` and `.changes` of the Debian
+build, an Arch package of each name, one source tarball, one portable bundle,
+and the two `.sha256` the tarballs carry — ten files.  A missing one fails the
+run with the name of the file it wanted, and a file that is none of the ten
+fails it too, so an artifact that grew one, or an asset left behind by an
+earlier run, cannot ride along.  The `SHA256SUMS` the Debian workflow writes
+of its own packages is not published: the release has one of its own, of every
+file.
 
 The first job is a guard, and it stops the run before anything is built when
 the facts disagree:
@@ -229,7 +230,9 @@ It installs that build with `make install DESTDIR=<staging>` — the same staged
 install the Arch and Debian packages use, so no root and no module: a runner
 has no kernel headers for the kernel it runs, and a bundle cannot load a
 module anyway.  Its build dependencies are the Debian package's, down to the
-`-posix` flavours of mingw, so this is the Wine the `.deb` carries too.
+`-posix` flavours of mingw, so both build the same sources with the same
+tools; the bundle links the runner's libraries and the `.deb` bookworm's, so
+they are not the same binaries.
 
 Then it makes the tarball with
 
