@@ -149,7 +149,8 @@ Debian machine and not against the runner's own libraries.  Its artifact is
 
 ### Ubuntu 24.04 (noble)
 
-The same `debian/` builds on Ubuntu 24.04 as well.
+The same `debian/` builds on Ubuntu 24.04 as well, and its packages have been
+built and installed there.
 The packaging workflow takes the distribution as an input, bookworm by default,
 and the release calls it without one: a release still builds exactly the
 bookworm packages it always has.  A noble build is a separate artifact,
@@ -185,7 +186,13 @@ What differs is the distribution, not this packaging:
   environment.  Ubuntu enables link-time optimisation by default for amd64
   (`-flto=auto -ffat-lto-objects`), sets `_FORTIFY_SOURCE=3` and adds
   `-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer`; Debian 12 does none
-  of those.  `scripts/build-wine.sh` uses those `CFLAGS` for Wine's Unix side;
+  of those.  Wine cannot be built with LTO: `loader/preloader.c` defines
+  `_start` in top-level asm, and the optimiser internalises the two C symbols
+  that asm refers to, so the preloader link fails on `thread_data` and
+  `wld_start`.  `debian/rules` sets `DEB_BUILD_MAINT_OPTIONS = optimize=-lto`,
+  as Debian's own Wine package does, which leaves Ubuntu's other hardening
+  flags in place and changes nothing on bookworm, where the feature is off by
+  default.  `scripts/build-wine.sh` uses those `CFLAGS` for Wine's Unix side;
   `scripts/build-d3d.sh`'s cross file keeps them off the mingw/PE link, as it
   already does for `LDFLAGS`.
 * **debhelper.**  Noble has 13.14.1 where bookworm has 13.11.4.  Both understand
@@ -196,10 +203,11 @@ What differs is the distribution, not this packaging:
   have; it does not call the version-specific `dkms autoinstall`.
 * **Kernel headers.**  Debian calls the metapackage `linux-headers-amd64`,
   Ubuntu `linux-headers-generic`.  `baijiu-dkms` recommends the Debian name;
-  apt skips a recommendation it cannot resolve, so the package installs and its
-  `postinst` reports that no kernel has headers, exactly as in a bookworm
-  container.  Changing the recommendation would change the bookworm package's
-  metadata, which this packaging does not do.
+  the workflow installs the `.deb` files with `--no-install-recommends`, so the
+  package installs without headers and its `postinst` reports that no kernel
+  has headers, as in a bookworm container, and the next step installs
+  `linux-headers-generic` on purpose.  Changing the recommendation would change
+  the bookworm package's metadata, which this packaging does not do.
 * **Libraries and architecture.**  `dpkg --print-architecture` is amd64 in both
   images, and neither package declares `Multi-Arch`, so the 32-bit modules stay
   Wine's PE files and `dh_shlibdeps`'s `-Xlib/wine/i386-unix` exclusion still
@@ -207,10 +215,26 @@ What differs is the distribution, not this packaging:
   package names noble's runtime libraries (for example `libldap2` rather than
   `libldap-2.5-0`).
 
-The noble job has not run: it is started by hand, and no run of it has
-happened, so the differences above come from the distributions' versions and
-not from a build.  The bookworm release path is unchanged: the release passes
-no flavour, so it gets the default image and the `baijiu-deb` artifact.
+The noble job has run: run 53210257182, a manual `flavour=noble` dispatch on
+commit 33f21cb, succeeded.  In the pinned `ubuntu:noble-20261214` image it ran
+`tests/packaging/debian.sh`, `make fetch` and `dpkg-buildpackage -b -us -uc`,
+and built the two 0.1.0 packages with Wine's LTO off (no `-flto` in the build,
+while `_FORTIFY_SOURCE=3` and frame pointers remained).  It checked what the
+packages contain, installed both `.deb` files with `--no-install-recommends`
+and no headers -- the `postinst` said so, `bju version` printed `bju 0.1.0`
+and `/opt/lsw/current/bin/wine --version` printed `wine-11.0` -- and then
+installed `linux-headers-generic`, which brought 6.8.0-163-generic.  DKMS
+built and installed `lsw/0.1.0` for that kernel, and `modinfo` and
+`modules.dep` found it in
+`/lib/modules/6.8.0-163-generic/updates/dkms/lsw.ko`.  It uploaded the five
+files of the `baijiu-deb-noble` artifact: the two `.deb` files, `.buildinfo`,
+`.changes` and `SHA256SUMS`.  Every step succeeded except the failure-only
+one that prints `make.log`, which was skipped.
+
+That verifies the build and the install on noble's 6.8 GA kernel, not loading
+the module or running a program with it, which is the same limit as bookworm.
+The bookworm release path is unchanged: the release passes no flavour, so it
+gets the default image and the `baijiu-deb` artifact.
 
 The version is one fact in three files — `VERSION`, the first line of
 `debian/changelog`, and `pkgver` in `packaging/arch/PKGBUILD` — and a release

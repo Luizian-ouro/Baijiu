@@ -365,6 +365,11 @@ rm -rf "$kroot" "$kroot2"
 check "debian/rules is executable" test -x "$debian/rules"
 check "debian/rules refuses a version that is not the changelog's" grep -q \
 	'\$(error VERSION is' "$debian/rules"
+# Ubuntu enables LTO for amd64, which Wine's preloader cannot be linked with;
+# dpkg-buildflags turns it off through the optimize feature, and only that one,
+# so the rest of the hardening flags still apply.
+check "debian/rules turns LTO off without dropping hardening" grep -qE \
+	'^export DEB_BUILD_MAINT_OPTIONS[ \t]*=[ \t]*optimize=-lto$' "$debian/rules"
 check "debian/rules does not run the test suite" grep -q '^override_dh_auto_test:' "$debian/rules"
 check "debian/rules does not build the module here" sh -c \
 	"! grep -qE 'build-module|make module' '$debian/rules'"
