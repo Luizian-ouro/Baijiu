@@ -463,6 +463,26 @@ for t in $tests; do
 			FUZZ=${FUZZ:-30} TIMEOUT=${TIMEOUT:-1500} check $t$a 0 "0 failures" "$bin/$t$a.exe"
 		done
 		;;
+	dcomp)
+		# TEMPORARY: a composition is sometimes not shown; keep what the compositor says
+		[ -z "$have_desktop" ] && { desktop; have_desktop=1; }
+		for a in 64 32; do
+			f=$(mktemp)
+			WINEDEBUG=+err,warn+dcomp,warn+composition,warn+win,warn+d3dkmt,warn+x11drv,warn+xrender \
+				DXVK_LOG_LEVEL=warn timeout -k 30 "${TIMEOUT:-300}" "$bin/dcomp$a.exe" >"$f" 2>&1
+			rc=$?
+			if [ $rc = 0 ]; then
+				echo "PASS dcomp$a"
+			else
+				echo "FAIL dcomp$a (status $rc)"
+				grep -a "dcomp.cpp:" "$f" | head -6 | sed 's/^/     /'
+				echo "     --- the compositor"
+				grep -aE "err:|warn:(dcomp|composition|win|d3dkmt|x11drv|xrender)" "$f" | tail -40 | sed 's/^/     /'
+				status=1
+			fi
+			rm -f "$f"
+		done
+		;;
 	*)
 		if [[ $t == d3d* || $t == dcomp || $t == api ]] && [ -z "$have_desktop" ]; then
 			desktop
