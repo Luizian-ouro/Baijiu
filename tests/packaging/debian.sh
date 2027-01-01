@@ -75,18 +75,55 @@ package_of() {
 	sed -e 's/^[ \t]*//' -e 's/[ \t(].*$//' -e 's/=.*$//'
 }
 
-# The packages that the workflow installs, from every apt-get of it.
+# The lines of one step of the workflow, from its name to the next one: $1 is
+# the name, as it is written after "- name: ".  Any step marker ends the one
+# before it, named or not, so a body never runs into the "- uses:" or "- run:"
+# step that follows.  A step that is not there prints nothing, so the check
+# that reads it fails instead of passing over a step that has been renamed.
+step_body() {	# name
+	awk -v want="$1" '
+		/^[ \t]*- [a-z]+:/ {
+			name = $0
+			sub(/^[ \t]*- name:[ \t]*/, "", name)
+			in_step = (name == want)
+			next
+		}
+		in_step' "$workflow"
+}
+
+# The kernel version that one arm of the headers step holds its build to: $1 is
+# the arm, bookworm or noble, and this prints the want= it sets there.  The
+# arm and the value are checked apart so that a value that matches too much --
+# 6., which takes both 6.1 and 6.12 -- is not read as the one the step is for.
+want_for() {	# arm
+	step_body 'With the headers, DKMS builds and installs the module' | \
+	awk -v arm="$1" '
+		$0 ~ "^[ \t]*" arm "\\)$" { in_arm = 1; next }
+		in_arm && /^[ \t]*;;/ { in_arm = 0 }
+		in_arm && /^[ \t]*want=/ {
+			sub(/^[ \t]*want=[ \t]*/, "")
+			sub(/[ \t]*$/, "")
+			print
+			exit
+		}'
+}
+
+# The packages that the workflow installs to build with: the apt-get of the
+# step that does that, and no other.  A later step installs the two .deb files
+# by path and needs no recommends either, and its paths are not packages.
 workflow_packages() {
-	awk '/apt-get install -y --no-install-recommends/ {
+	awk '
+		/^[ \t]*- name: / { in_step = ($0 ~ /What the build needs/) }
+		in_step && /apt-get install -y --no-install-recommends/ {
 			on = 1
 			sub(/.*--no-install-recommends/, "")
-		 }
-		 on {
+		}
+		on {
 			cont = sub(/\\[ \t]*$/, "")
 			print
 			if (!cont)
 				on = 0
-		 }' "$workflow" | tr ' ' '\n' | grep -v '^$' | package_of
+		}' "$workflow" | tr ' ' '\n' | grep -v '^$' | package_of
 }
 
 version=$(cat "$top/VERSION")
@@ -366,16 +403,60 @@ check "it fetches the sources" grep -q 'make fetch' "$workflow"
 check "it builds with dpkg-buildpackage" grep -q 'dpkg-buildpackage -b' "$workflow"
 check "the checkout leaves no token in the tree" grep -q 'persist-credentials: false' "$workflow"
 check "it says how much disk it needs before it starts" grep -q 'the build needs about' "$workflow"
+# The module is the half of the package that compiles against the kernel, and
+# the install is tested both ways: without headers and with them.
+check "it installs the package without the headers first" grep -q \
+	'apt-get install -y --no-install-recommends' "$workflow"
+check "and then the headers, on purpose" grep -q \
+	'apt-get install -y linux-headers-amd64/bookworm' "$workflow"
+# The metapackage is each distribution's own, and bookworm's is also in
+# bookworm-backports, for a kernel whose APIs the module's guards are about.
+# Both names and the pin are what the step is, and so is holding the kernel
+# that was installed to the one this build is for.
+check "it takes them from bookworm and not from backports" grep -q \
+	'linux-headers-amd64/bookworm' "$workflow"
+check "and Ubuntu's name for them, for the noble image" grep -q \
+	'apt-get install -y linux-headers-generic' "$workflow"
+check "and it holds the kernel to the version the build is for" grep -qF \
+	'"$want"*)' "$workflow"
+# The arms themselves, because the case above proves only that a want= is
+# tested: one set to "." or "6." matches both of the kernels this builds for
+# and would still pass it.
+check "and bookworm's build is held to 6.1" test "$(want_for bookworm)" = 6.1.
+check "and noble's build is held to 6.8" test "$(want_for noble)" = 6.8.
+check "and asks dkms whether it built the module" grep -q 'dkms status' "$workflow"
+check "and looks for the module where dkms puts it" grep -q 'updates/dkms/lsw.ko' "$workflow"
+# dkms says only "(bad exit status: 2)" and points at its own log.  The two
+# checks below read the step that handles the failure, not the whole file: an
+# earlier step that writes to the summary would satisfy a grep of the file
+# while the one that shows make.log had stopped doing it.
+failure_step=$(step_body 'Why the module did not build')
+check "a failing build has a step of its own" test -n "$failure_step"
+# and it is the failure that runs it: without this it would only run on a
+# success, which is when there is no make.log to print.
+check "and it runs only when the build failed" sh -c \
+	'case "$1" in *"if: failure()"*) exit 0 ;; esac; exit 1' sh "$failure_step"
+check "it prints dkms make.log when the module does not build" sh -c \
+	'case "$1" in *"/var/lib/dkms/lsw/"*) exit 0 ;; esac; exit 1' sh "$failure_step"
+check "and that log is in the step summary too" sh -c \
+	'case "$1" in *GITHUB_STEP_SUMMARY*) exit 0 ;; esac; exit 1' sh "$failure_step"
 
 # The dependencies of the workflow and of debian/control are one list: the
 # workflow installs what the control file builds with, and a Build-Depends that
 # it does not install is a warning, because dpkg-buildpackage will refuse the
 # build over it anyway.
 build_depends=" $(field Build-Depends | tr ',' '\n' | package_of | tr '\n' ' ') "
+# workflow_packages() reads one step, by its name.  A step that was renamed
+# would make the list empty, and every check below it vanish, while this
+# script still exited 0, so the step and its list are checked first.
+check "the step that installs the build dependencies is called that" grep -qxE \
+	'[[:space:]]+- name: What the build needs' "$workflow"
+workflow_installs=$(workflow_packages)
+check "and it names the packages that are installed" test -n "$workflow_installs"
 # A package can be installed by more than one step -- git and ca-certificates
 # before the checkout, meson on either flavour's path -- and the question here
 # is what is installed, so read the packages once each.
-installed=" $(workflow_packages | sort -u | tr '\n' ' ') "
+installed=" $(printf '%s\n' "$workflow_installs" | sort -u | tr '\n' ' ') "
 for p in $installed; do
 	case $p in
 	debhelper|dpkg-dev) continue ;;	# debhelper-compat brings them

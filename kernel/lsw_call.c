@@ -28,7 +28,7 @@
  * made, no matter by whom, and how the caller got to know about it.
  */
 #include <linux/anon_inodes.h>
-#include <linux/file.h>
+#include <linux/file.h>		/* get_unused_fd_flags(), fd_install() */
 #include <linux/freezer.h>
 #include <linux/hrtimer.h>
 #include <linux/magic.h>
@@ -38,6 +38,7 @@
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 #include <linux/wait.h>
 #include <linux/xarray.h>
 
@@ -217,7 +218,31 @@ static int copy_request(struct lsw_channel *ch, const struct lsw_call_args *args
 /* The last step, because it can't be undone. */
 static int open_file(struct lsw_channel *ch, s32 __user *ufd)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+	/* it takes the number from the caller, and gives the file to it */
 	int fd = receive_fd(ch->file, ufd, O_CLOEXEC);
+#else
+	/* Before 6.8 receive_fd() chose a number and installed the file there,
+	 * so the caller was told the number afterwards and a fault closed it.
+	 * That is the wrong order: another thread of the caller can find the
+	 * descriptor between the two, and the close then takes the file away
+	 * from under it.  So the steps are here in 6.8's order: a free number,
+	 * the number to the caller, and the file installed only once that write
+	 * has worked.  That is 6.8's order minus security_file_receive() and
+	 * __receive_sock(), which are not exported; on a kernel before 6.8 that
+	 * means the LSM file_receive hook (SELinux, AppArmor, Smack) does not
+	 * run, nor the netprio and net_cls update for a passed socket.
+	 * lsw_handle.c installs this way already.
+	 */
+	int fd = get_unused_fd_flags(O_CLOEXEC);
+
+	if (fd >= 0 && put_user(fd, ufd)) {
+		put_unused_fd(fd);
+		fd = -EFAULT;
+	}
+	if (fd >= 0)
+		fd_install(fd, get_file(ch->file));
+#endif
 
 	if (fd >= 0)
 		return 0;

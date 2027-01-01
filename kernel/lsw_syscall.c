@@ -25,11 +25,21 @@
 #include <linux/sched/task_stack.h>
 #include <linux/syscall_user_dispatch.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 
 #include "lsw.h"
 
+/*
+ * ftrace_regs_get_argument() and ftrace_regs_set_instruction_pointer() came
+ * with 6.2.  6.1's ftrace already hands the callback a struct ftrace_regs,
+ * but there was no accessor to read the call's argument or to move the
+ * instruction pointer with before these two.  The kernels that do not have
+ * them report the feature as missing, and Wine uses seccomp there, as it does
+ * without ftrace at all.
+ */
 #if defined(CONFIG_X86_64) && defined(CONFIG_GENERIC_ENTRY) && \
-	defined(CONFIG_DYNAMIC_FTRACE_WITH_ARGS)
+	defined(CONFIG_DYNAMIC_FTRACE_WITH_ARGS) && \
+	LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
 
 static bool hooked;
 
