@@ -1,0 +1,177 @@
+From 4270af4db2b28082cda4b2d33ca46ac08db3518e Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Fri, 1 Jan 2027 07:20:57 +0000
+Subject: [PATCH] schedsvc: Read the precise clock when the timer wakes.
+
+The Schedule service arms a waitable timer for the next runtime of the jobs.
+The timer expires on the fine clock of the host, but check_task_time() read
+GetSystemTimeAsFileTime(), which is NtQuerySystemTime(), and that selects
+CLOCK_REALTIME_COARSE wherever clock_getres() reports that clock at 1 ms or
+better.  The coarse clock can still show the tick before.
+
+A job of at() is due at the start of a minute.  If the coarse clock was still
+before that minute when the timer woke, the check found nothing due, and
+set_timer() counted the next runtime from another read of the same coarse
+clock.  If that second read had passed the one-time trigger, nothing was left
+to arm and set_timer() cancelled the timer, so the job was dropped without
+ever running; if it had not passed it yet, the trigger was still ahead and the
+timer was armed for a time the fine clock had already passed, so it signalled
+at once and the loop repeated until the coarse tick caught up.  The loss is
+the race between those two coarse reads within one iteration.
+
+Read the precise clock in the check, and count the next runtime from the time
+that the check read instead of reading the clock again.  At the wake the check
+is past the trigger, so the job runs, and the trigger is behind the time the
+next runtime is counted from, so set_timer() cancels the timer rather than
+arming it for a time that has passed.  The first arming and the
+directory-change path have no check behind them, so they still read the clock.
+
+This matters only where NtQuerySystemTime() selects CLOCK_REALTIME_COARSE; a
+kernel whose coarse clock is slower than 1 ms falls back to CLOCK_REALTIME,
+and there the check already reads the same clock as the timer.
+---
+ dlls/schedsvc/atsvc.c            | 37 +++++++++++++++++++++-----------
+ dlls/schedsvc/schedsvc_private.h |  4 ++--
+ dlls/schedsvc/svc_main.c         | 14 ++++++------
+ 3 files changed, 35 insertions(+), 20 deletions(-)
+
+diff --git a/dlls/schedsvc/atsvc.c b/dlls/schedsvc/atsvc.c
+index 1d167448..a6c4d11c 100644
+--- a/dlls/schedsvc/atsvc.c
++++ b/dlls/schedsvc/atsvc.c
+@@ -317,15 +317,22 @@ static BOOL job_get_next_runtime(struct job_t *job, const FILETIME *current_ft,
+     return have_next_rt;
+ }
+ 
+-/* Returns next runtime in UTC */
+-BOOL get_next_runtime(LARGE_INTEGER *rt)
++/* Returns next runtime in UTC, counted from from_ft when it is given: it is the
++ * local time that the check which ran the jobs read, and reading the clock
++ * again here could still be behind that check. */
++BOOL get_next_runtime(const FILETIME *from_ft, LARGE_INTEGER *rt)
+ {
+     FILETIME current_ft, job_rt, next_job_rt;
+     BOOL have_next_rt = FALSE;
+     struct job_t *job;
+ 
+-    GetSystemTimeAsFileTime(&current_ft);
+-    FileTimeToLocalFileTime(&current_ft, &current_ft);
++    if (from_ft)
++        current_ft = *from_ft;
++    else
++    {
++        GetSystemTimeAsFileTime(&current_ft);
++        FileTimeToLocalFileTime(&current_ft, &current_ft);
++    }
+ 
+     EnterCriticalSection(&at_job_list_section);
+ 
+@@ -1199,27 +1206,33 @@ static void run_job(struct job_t *job)
+     update_job_status(job);
+ }
+ 
+-/* runs what had to run since the last call */
+-void check_task_time(void)
++/* runs what had to run since the last call; current_ft receives the local time
++ * that was used, for the next runtime to be counted from */
++void check_task_time(FILETIME *current_ft)
+ {
+     static FILETIME last_ft;
+-    FILETIME current_ft, begin_ft;
++    FILETIME begin_ft;
+     struct job_t *job;
+ 
+-    GetSystemTimeAsFileTime(&current_ft);
+-    FileTimeToLocalFileTime(&current_ft, &current_ft);
++    /* The timer expires when the fine system clock reaches a job's time, but
++     * GetSystemTimeAsFileTime() reads CLOCK_REALTIME_COARSE when that is
++     * accurate enough, and the coarse clock can still show the tick before: the
++     * job does not look due, and the next arming, from a clock that is already
++     * past it, cancels the timer and the job is lost. */
++    GetSystemTimePreciseAsFileTime(current_ft);
++    FileTimeToLocalFileTime(current_ft, current_ft);
+ 
+     /* a job that is late by more than this has been missed */
+-    begin_ft = current_ft;
++    begin_ft = *current_ft;
+     filetime_add_minutes(&begin_ft, -1);
+     if (CompareFileTime(&begin_ft, &last_ft) < 0) begin_ft = last_ft;
+-    last_ft = current_ft;
++    last_ft = *current_ft;
+ 
+     EnterCriticalSection(&at_job_list_section);
+ 
+     LIST_FOR_EACH_ENTRY(job, &at_job_list, struct job_t, entry)
+     {
+-        if (job_runs_at(job, &begin_ft, &current_ft))
++        if (job_runs_at(job, &begin_ft, current_ft))
+         {
+             run_job(job);
+         }
+diff --git a/dlls/schedsvc/schedsvc_private.h b/dlls/schedsvc/schedsvc_private.h
+index fae5d2b3..15d05399 100644
+--- a/dlls/schedsvc/schedsvc_private.h
++++ b/dlls/schedsvc/schedsvc_private.h
+@@ -25,8 +25,8 @@ void remove_job(const WCHAR *name);
+ void check_task_state(void);
+ void add_process_to_queue(HANDLE hproc);
+ void update_process_status(DWORD pid);
+-BOOL get_next_runtime(LARGE_INTEGER *rt);
+-void check_task_time(void);
++BOOL get_next_runtime(const FILETIME *from_ft, LARGE_INTEGER *rt);
++void check_task_time(FILETIME *current_ft);
+ void load_at_tasks(void);
+ void check_missed_task_time(void);
+ 
+diff --git a/dlls/schedsvc/svc_main.c b/dlls/schedsvc/svc_main.c
+index 0b92457d..48776cde 100644
+--- a/dlls/schedsvc/svc_main.c
++++ b/dlls/schedsvc/svc_main.c
+@@ -44,11 +44,11 @@ void add_process_to_queue(HANDLE process)
+         ERR("AssignProcessToJobObject failed\n");
+ }
+ 
+-static void set_timer(HANDLE timer)
++static void set_timer(HANDLE timer, const FILETIME *from_ft)
+ {
+     LARGE_INTEGER period;
+ 
+-    if (get_next_runtime(&period))
++    if (get_next_runtime(from_ft, &period))
+     {
+         if (!SetWaitableTimer(timer, &period, 0, NULL, NULL, FALSE))
+             ERR("SetWaitableTimer failed\n");
+@@ -128,7 +128,7 @@ static DWORD WINAPI tasks_monitor_thread(void *arg)
+     ReadDirectoryChangesW(htasks, &info, sizeof(info), FALSE,
+                           FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                           NULL, &ov, NULL);
+-    set_timer(htimer);
++    set_timer(htimer, NULL);
+ 
+     for (;;)
+     {
+@@ -147,8 +147,10 @@ static DWORD WINAPI tasks_monitor_thread(void *arg)
+         /* Next runtime timer */
+         if (ret == WAIT_OBJECT_0 + 1)
+         {
+-            check_task_time();
+-            set_timer(htimer);
++            FILETIME current_ft;
++
++            check_task_time(&current_ft);
++            set_timer(htimer, &current_ft);
+             continue;
+         }
+ 
+@@ -204,7 +206,7 @@ static DWORD WINAPI tasks_monitor_thread(void *arg)
+         }
+ 
+         check_task_state();
+-        set_timer(htimer);
++        set_timer(htimer, NULL);
+ 
+         memset(&info, 0, sizeof(info));
+         if (!ReadDirectoryChangesW(htasks, &info, sizeof(info), FALSE,
+-- 
+2.98.0
+
