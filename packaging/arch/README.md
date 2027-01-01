@@ -32,10 +32,16 @@ and loads it at boot through `/usr/lib/modules-load.d/lsw.conf`.  With it,
 - `prepare()` fetches DXVK, vkd3d-proton, dxvk-nvapi and their submodules from
   the network.  The archives are declared in `source=()` and verified against
   `versions.sh`; a fully offline build would declare the submodule pins too.
-- Secure Boot: the module must be signed.  Configure DKMS
-  (`/etc/dkms/framework.conf`: `mok_signing_key`, `mok_certificate`) and enroll
-  the key with `mokutil`; otherwise the module does not load, and programs
-  still run without it.
+- Secure Boot: when the kernel configuration has `CONFIG_MODULE_SIG_HASH`, `dkms`
+  signs the module with the key it makes on the machine
+  (`/var/lib/dkms/mok.key`, certificate `mok.pub`), and enrols nothing.  Import
+  the certificate once with `sudo mokutil --import /var/lib/dkms/mok.pub`,
+  choose a password, and confirm the enrolment in MokManager at the next boot;
+  a pair that `/etc/dkms/framework.conf` names is imported instead.  `dkms` does
+  not sign inside a chroot (`try_sign_modules=not_in_chroot` is its default), so
+  an install into an image with `arch-chroot` leaves the module unsigned until
+  it is built again on the machine.  Without the enrolment the module does not
+  load, and programs still run without it; `bju doctor` says which is the case.
 
 ## Notes
 

@@ -200,7 +200,12 @@ What differs is the distribution, not this packaging:
   documented option there, so `debian/rules` does not change.
 * **DKMS.**  Noble has 3.0.11 where bookworm has 3.0.10.  `baijiu-dkms.postinst`
   uses only `dkms add`, `dkms install -k` and `dkms remove --all`, which both
-  have; it does not call the version-specific `dkms autoinstall`.
+  have; it does not call the version-specific `dkms autoinstall`.  At 3.0.10
+  the module is signed with `/var/lib/dkms/mok.key` and nothing is enrolled; at
+  3.0.11 (Ubuntu) dkms uses `/var/lib/shim-signed/mok/MOK.priv` and `MOK.der`,
+  creating them with `update-secureboot-policy` and asking to enrol a newly
+  made key when they are missing; see "Secure Boot and the signature of the
+  module".
 * **Kernel headers.**  Debian calls the metapackage `linux-headers-amd64`,
   Ubuntu `linux-headers-generic`.  `baijiu-dkms` recommends the Debian name;
   the workflow installs the `.deb` files with `--no-install-recommends`, so the
@@ -250,6 +255,66 @@ every installed kernel whose headers are there, and for a kernel installed
 later once its headers are.  The module is optional — a kernel without headers
 gets none, and without DKMS the package still installs and programs still run,
 through Wine's own paths.
+
+### Secure Boot and the signature of the module
+
+Neither package signs anything itself, and neither enrols a key.  DKMS signs
+`lsw.ko` while it builds it, with a key it makes on the machine.  Which key,
+and whether the kernel configuration is consulted first, depends on dkms:
+
+* Debian 12, dkms 3.0.10: `sign_file` comes from `linux-kbuild-6.1`, which
+  `linux-headers-*` depends on, at `/usr/lib/linux-kbuild-6.1/scripts/sign-file`.
+  The key is `/var/lib/dkms/mok.key` and its certificate `mok.pub`, made with
+  `openssl` the first time (dkms does not depend on openssl; a system without it
+  gets "Key file ... can't be generated, modules won't be signed" and an
+  unsigned module).  A failed `sign-file` is not an error to dkms, so the
+  install goes on either way.  It always tries to sign, taking SHA-512 when the
+  kernel configuration has no `CONFIG_MODULE_SIG_HASH`, and has no check whether
+  it runs in a chroot.  The signer is `DKMS module signing key`.
+* Ubuntu 24.04, dkms 3.0.11: it signs only when the kernel configuration has
+  `CONFIG_MODULE_SIG_HASH`, uses `kmodsign`, and takes the key from
+  `/var/lib/shim-signed/mok/MOK.priv` and its certificate `MOK.der`, made by
+  `update-secureboot-policy` with the signer
+  `<hostname> Secure Boot Module Signature key`.  When those files are missing
+  dkms runs `update-secureboot-policy --new-key` and then
+  `update-secureboot-policy --enroll-key`, which prompts for a password for
+  MokManager; when the certificate already exists and is not enrolled, nothing
+  enrols it and the certificate still has to be imported.  There is no chroot
+  check.
+* Arch, dkms 3.5.2: signs only when the kernel configuration has
+  `CONFIG_MODULE_SIG_HASH`, with the same default `/var/lib/dkms/mok.key` and
+  `mok.pub` and signer `DKMS module signing key` as Debian 12, but nothing is
+  signed when dkms thinks it is in a chroot (`try_sign_modules=not_in_chroot`
+  by default, and `running_in_chroot` compares `/proc/1/mountinfo` with its
+  own), which is what `arch-chroot` looks like.  Modules of this kernel are
+  `CONFIG_MODULE_COMPRESS_ZSTD`, so dkms signs `lsw.ko` first and then installs
+  it as `lsw.ko.zst`; the signature is inside the compressed file.
+
+The kernel trusts the signature only through a key it already has: the
+firmware's db, shim's MOK list, or the kernel's own keyring.  The packages enrol
+nothing, so on a machine with Secure Boot on (or with `lockdown=integrity` or
+`module.sig_enforce=1` enforcing signatures) the module stays unloadable until
+the certificate is imported: on Debian 12 and Arch
+`mokutil --import /var/lib/dkms/mok.pub`, on Ubuntu 24.04
+`mokutil --import /var/lib/shim-signed/mok/MOK.der` (or
+`update-secureboot-policy --enroll-key`), a password is chosen, and the
+enrolment is confirmed in MokManager at the next boot.  `mokutil` is not a
+dependency; `bju doctor` names it when the signer is one of DKMS's keys and it
+is missing.  `bju doctor` reports all of this — Secure Boot from the EFI
+variables, the module for the running kernel, its signature and signer through
+`modinfo`, and whether the certificate is enrolled, pending, blocked in dbx or
+MokListX, or in the firmware's db through `mokutil --test-key` (and `--mokx`)
+— and prints the import command, quoting a path that needs it.  Without it the
+module does not load, and programs run through Wine's own paths without
+`/dev/lsw`.  If `/sys/firmware/efi` is missing (a non-EFI boot, or a container
+or mount namespace that hides it), doctor takes Secure Boot as off; `LSW_EFI`,
+`LSW_LOCKDOWN`, `LSW_SIG_ENFORCE`, `LSW_MOK_ROOT` and `LSW_MOK_CERT` point its reads
+elsewhere (`LSW_MOK_ROOT` below the default certificate paths, `LSW_MOK_CERT` at a
+named certificate).
+
+The key is made on the machine and cannot be in the package.  A build container
+is not affected, because the packages build nothing on install and the
+`postinst` runs on the target.
 
 Stock Debian 12 is kernel 6.1, and the module builds there: `vm_flags_mod()`
 and `vm_flags_clear()` have fallbacks below 6.3 and `receive_fd()` below 6.8,

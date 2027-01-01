@@ -77,7 +77,7 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
   adapters, and `bju net status` says what is there
 * **a lifecycle**: `/opt/lsw/<version>` with `current` as a link, `bju update [--check|--version]`,
   tarballs whose SHA-256 is checked before they are unpacked, and `uninstall.sh --force`
-* **diagnosis**: `bju doctor`, twelve checks with `--json`, `bju version` with the pins, and `bju trace` for the prefix's processes, driver hosts and kernel messages
+* **diagnosis**: `bju doctor`, thirteen checks with `--json`, `bju version` with the pins, and `bju trace` for the prefix's processes, driver hosts and kernel messages
 * **two things the engine had only on paper**: `max_user_mb` covers reply buffers now and is exact,
   and `bju-net` refuses to put a packet on an interface that LSW did not make
 * **CI**, and [docs/PARITY.md](docs/PARITY.md): every capability of WSL next to what this fork does,
@@ -96,8 +96,10 @@ commands that ran them.
 
 ## Requirements
 
-* x86-64, Linux 6.8 or later with `CONFIG_FTRACE` and kernel headers. Secure Boot
-  needs the module to be signed, which DKMS does if it has been set up to.
+* x86-64, Linux 6.8 or later with `CONFIG_FTRACE` and kernel headers. With Secure
+  Boot on, the module has to be signed and its key enrolled; the packages sign
+  it, and "Secure Boot" below is the step that enrols the key. Programs run
+  without the module meanwhile.
   The module also builds on 6.1 and later, Debian 12's kernel among them, but
   below 6.8 our verification is the build only: the packaging workflow compiles
   the module and checks that DKMS installed it, and does not load it or run a
@@ -210,6 +212,82 @@ machine cannot use, 3 the environment (no `curl` or `wget`, a digest that does n
 package manager that failed), and 126 the command cannot go on (out of memory, or neither
 `XDG_CACHE_HOME` nor `HOME` is set).
 
+### Secure Boot
+
+With Secure Boot on, the kernel locks itself down (unless `lockdown=none` is on the
+command line), and a locked-down kernel refuses a module whose signature it cannot
+verify. The module is optional: without it programs run through Wine's own paths,
+but `.exe` files are not executable as files and the Windows drivers get no
+`/dev/lsw`.
+
+The packages do not sign anything themselves; `dkms` builds `lsw.ko` and signs it
+with a key that it makes on the machine. Which key, and when it signs, differs
+between the distributions the packages are built for:
+
+* **Debian 12** (dkms 3.0.10) signs with `/var/lib/dkms/mok.key` and its
+  certificate `/var/lib/dkms/mok.pub`, whose signer is `DKMS module signing key`,
+  or the pair that `/etc/dkms/framework.conf` names. It always tries to sign,
+  even when the kernel configuration has no signing settings (it falls back to
+  SHA-512), needs `openssl` to make the key and the `sign-file` that
+  `linux-kbuild` brings with the headers (`openssl` is not a dependency of dkms,
+  so a minimal system without it gets an unsigned module and a warning that says
+  so), and has no check whether it runs in a chroot. A failed `sign-file` is not
+  an error to dkms. It enrols nothing.
+* **Ubuntu 24.04** (dkms 3.0.11) signs only when the kernel configuration has
+  `CONFIG_MODULE_SIG_HASH`, and uses `kmodsign` with
+  `/var/lib/shim-signed/mok/MOK.priv` and `/var/lib/shim-signed/mok/MOK.der`,
+  whose signer is `<hostname> Secure Boot Module Signature key`. When those
+  files are missing it creates them with `update-secureboot-policy --new-key`
+  and calls `update-secureboot-policy --enroll-key`, which asks for a password
+  for MokManager. If the certificate already exists and is not enrolled, nothing
+  enrols it.
+* **Arch** (dkms 3.5.2) signs only when the kernel configuration has
+  `CONFIG_MODULE_SIG_HASH`, with the same `/var/lib/dkms/mok.key`, `mok.pub` and
+  signer as Debian 12, but not inside a chroot (`try_sign_modules=not_in_chroot`
+  by default, and `running_in_chroot` compares `/proc/1/mountinfo` with its own),
+  which is what `arch-chroot` looks like. Arch's kernel compresses modules with
+  zstd, so dkms signs `lsw.ko` first and then installs it as `lsw.ko.zst`; the
+  signature is inside the compressed file. It enrols nothing.
+
+The kernel does not trust the key until it is enrolled, so the module is signed
+and still refused. Without DKMS, `sudo make install` falls back to the kernel's
+`modules_install`, which has no signing key in the headers that distributions ship,
+so it too leaves the module unsigned.
+
+To enrol the key of a package installation, once (`mokutil` is not a dependency;
+install it if it is missing):
+
+```sh
+sudo apt install mokutil              # or: sudo pacman -S mokutil
+# Debian 12 and Arch (dkms key):
+sudo mokutil --import /var/lib/dkms/mok.pub    # it asks for a password
+# Ubuntu 24.04 (shim-signed key):
+sudo mokutil --import /var/lib/shim-signed/mok/MOK.der
+sudo reboot
+```
+
+On Ubuntu, `sudo update-secureboot-policy --enroll-key` imports the same
+certificate and asks for the password. At the next boot, before the system
+starts, the blue MokManager screen appears: *Enroll MOK*, *Continue*, *Yes*, and
+the password. From then on `modprobe lsw` and the module that
+`/usr/lib/modules-load.d/lsw.conf` loads at boot are accepted, and `bju doctor`
+says so. A `framework.conf` that names another key needs that key's certificate
+imported instead. A key that the firmware's own db holds needs no MOK: on Arch,
+`sbctl enroll-keys` puts the machine's keys there, and a module signed with one of
+them loads without this step.
+
+Without the enrolment, `modprobe lsw` fails with "Operation not permitted", and `dmesg` says
+`Lockdown: modprobe: unsigned module loading is restricted; see man kernel_lockdown.7`.
+`bju doctor` reports it as `fail signing` or `warn signing`, with what it found: whether
+Secure Boot is on, whether `lsw.ko` is there, which key signed it, whether the key
+is enrolled, pending, blocked (dbx or MokListX) or in the firmware's db, and what
+to do next. Secure Boot off does not make an unsigned module load when
+`lockdown=integrity` or `module.sig_enforce=1` enforces signatures, and doctor says
+so. If the signer is one of DKMS's keys and `mokutil` is not installed, it names
+`mokutil` as what is missing. In a container or mount namespace without
+`/sys/firmware/efi`, doctor takes Secure Boot as off; point `LSW_EFI` at the host's
+EFI variables to check it.
+
 ## Using it
 
 Run programs directly, or with `bju` (`lsw` is a link to it, and works the same):
@@ -276,7 +354,14 @@ These variables turn things off when looking for the cause of a problem:
 
 `LSW_DEVICE` moves the device node that `bju status`, `bju version` and `bju doctor` open; it is
 `/dev/lsw` unless set. The test suites point it at a node that is not there, so their result does
-not depend on whether the module is loaded on the machine.
+not depend on whether the module is loaded on the machine. `LSW_EFI`, `LSW_MODULES_DIR`,
+`LSW_LOCKDOWN`, `LSW_SIG_ENFORCE`, `LSW_MOK_ROOT` and `LSW_MOK_CERT` do the same for what
+`bju doctor`'s signing check reads: the EFI variables in `/sys/firmware/efi`, the modules in
+`/lib/modules`, the lockdown state in `/sys/kernel/security`, the `module.sig_enforce` parameter in
+`/sys/module/module/parameters` (or `/proc/cmdline` when sysfs is not there), and the certificate
+that DKMS signs with (`/var/lib/dkms/mok.pub`, or `/var/lib/shim-signed/mok/MOK.der` for Ubuntu's
+shim-signed key). `LSW_MOK_ROOT` moves those two default certificate paths under another root,
+while `LSW_MOK_CERT` names the certificate outright.
 
 ### Parts of Windows that are not included
 
@@ -498,7 +583,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor`, the session, `service`, `trace`, `usb`, `install` (with fake package managers) |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace`, `usb`, `install` (with fake package managers) |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
