@@ -1,7 +1,8 @@
 #!/bin/bash
 # The commands of the launcher, against a temporary data directory: the prefixes,
-# the configuration, the session, doctor and version.  Wine is faked, so this
-# needs neither root nor wine, but tar with zstd for export and import.
+# the configuration, the session, doctor, version and installing.  Wine is faked,
+# and so are the package managers, curl, sudo and mokutil, so this needs neither
+# root nor wine nor the network, but tar with zstd for export, import and bundles.
 top=$(cd "$(dirname "$0")/.." && pwd)
 bin=${BIN:-$top/build/tools}
 lsw=$bin/lsw
@@ -370,6 +371,433 @@ check "it is gone" test ! -e "$XDG_DATA_HOME/lsw/prefixes/work"
 check_status "removing it again" 2 "$lsw" remove work
 check_status "removing the other one" 0 "$lsw" remove copy
 check_status "removing the piped one" 0 "$lsw" remove piped
+
+# ---- installing -----------------------------------------------------
+#
+# bju install against fake package managers, a fake curl, a fake sudo and a
+# fake mokutil.  Nothing is downloaded, installed or written outside
+# $tmp/install: each machine is a directory of the programs that answer for
+# it, and PATH is that directory alone, so the machine that runs the test and
+# the package manager it has cannot be seen.
+
+inst=$tmp/install
+mkdir -p "$inst/home" "$inst/dev" "$inst/root" "$inst/dl" "$inst/from" \
+	 "$inst/from-bad" "$inst/from-nosum" "$inst/modules/$(uname -r)/build"
+: > "$inst/modules/$(uname -r)/build/Makefile"
+
+# what every run needs, and the two programs that answer for Secure Boot and root
+install_bin() {	# dir
+	local dir=$1 t
+
+	mkdir -p "$dir"
+	for t in uname sha256sum tar zstd dirname cp ln rm sed mkdir; do
+		ln -sfn "$(command -v "$t")" "$dir/$t"
+	done
+	cat > "$dir/mokutil" <<'EOF'
+#!/bin/sh
+[ "$*" = "--sb-state" ] || exit 1
+if [ "$FAKE_SB" = on ]; then echo "SecureBoot enabled"; else echo "SecureBoot disabled"; fi
+EOF
+	cat > "$dir/sudo" <<'EOF'
+#!/bin/sh
+echo "sudo $*" >> "$LSW_TEST_LOG"
+exec "$@"
+EOF
+	cat > "$dir/curl" <<'EOF'
+#!/bin/sh
+echo "curl $*" >> "$LSW_TEST_LOG"
+out=; url=
+while [ $# -gt 0 ]; do
+	case $1 in
+	-o) out=$2; shift 2 ;;
+	http*) url=$1; shift ;;
+	*) shift ;;
+	esac
+done
+[ -n "$out" ] || exit 2
+src=${url##*/}
+[ -f "$FAKE_RELEASE/$src" ] || { echo "curl: (22) the release has no $src" >&2; exit 22; }
+cp "$FAKE_RELEASE/$src" "$out"
+EOF
+	chmod 755 "$dir/mokutil" "$dir/sudo" "$dir/curl"
+}
+
+install_pacman() {	# dir
+	cat > "$1/pacman" <<'EOF'
+#!/bin/sh
+echo "pacman $*" >> "$LSW_TEST_LOG"
+case $1 in
+-Q)
+	case $2 in
+	baijiu) v=$FAKE_USER ;;
+	baijiu-dkms) v=$FAKE_DKMS ;;
+	*) exit 1 ;;
+	esac
+	[ -n "$v" ] || exit 1
+	echo "$2 $v"
+	exit 0 ;;
+-U)
+	[ "$FAKE_FAIL" = 1 ] && exit 1
+	[ "$FAKE_LOAD" = 1 ] && : > "$LSW_DEVICE"
+	exit 0 ;;
+esac
+exit 1
+EOF
+	chmod 755 "$1/pacman"
+}
+
+install_apt() {	# dir
+	cat > "$1/apt-get" <<'EOF'
+#!/bin/sh
+echo "apt-get $*" >> "$LSW_TEST_LOG"
+[ "$1" = install ] || exit 1
+[ "$FAKE_FAIL" = 1 ] && exit 1
+[ "$FAKE_LOAD" = 1 ] && : > "$LSW_DEVICE"
+exit 0
+EOF
+	cat > "$1/dpkg-query" <<'EOF'
+#!/bin/sh
+echo "dpkg-query $*" >> "$LSW_TEST_LOG"
+for last in "$@"; do :; done
+case $last in
+baijiu) v=$FAKE_USER ;;
+baijiu-dkms) v=$FAKE_DKMS ;;
+*) exit 1 ;;
+esac
+[ -n "$v" ] || exit 1
+echo "$v"
+EOF
+	chmod 755 "$1/apt-get" "$1/dpkg-query"
+}
+
+install_bin "$inst/arch"; install_pacman "$inst/arch"
+install_bin "$inst/deb";  install_apt "$inst/deb"
+install_bin "$inst/none"
+install_bin "$inst/dnf"
+printf '#!/bin/sh\nexit 1\n' > "$inst/dnf/dnf"
+chmod 755 "$inst/dnf/dnf"
+install_bin "$inst/arm"
+rm -f "$inst/arm/uname"
+printf '#!/bin/sh\n[ "$1" = -m ] && { echo aarch64; exit 0; }\nexec %s "$@"\n' \
+	"$(command -v uname)" > "$inst/arm/uname"
+chmod 755 "$inst/arm/uname"
+install_bin "$inst/nosudo"; install_pacman "$inst/nosudo"; rm -f "$inst/nosudo/sudo"
+install_bin "$inst/nofetch"; install_pacman "$inst/nofetch"; rm -f "$inst/nofetch/curl"
+
+# One release, as the release workflow lays it out: the two Arch packages, the
+# two .debs, the portable bundle, and the sums of all of them.
+release=$inst/dl
+printf 'userspace\n' > "$release/baijiu-0.1.0-1-x86_64.pkg.tar.zst"
+printf 'module\n' > "$release/baijiu-dkms-0.1.0-1-x86_64.pkg.tar.zst"
+printf 'userspace\n' > "$release/baijiu_0.1.0_amd64.deb"
+printf 'module\n' > "$release/baijiu-dkms_0.1.0_amd64.deb"
+bundle=$inst/bundle/baijiu-0.1.0
+mkdir -p "$bundle/bin"
+printf '#!/bin/sh\nexit 0\n' > "$bundle/bin/bju"
+printf '#!/bin/sh\nexit 0\n' > "$bundle/bin/baijiu"
+chmod 755 "$bundle/bin/bju" "$bundle/bin/baijiu"
+sed 's|@VERSION@|0.1.0|g' "$top/packaging/portable/install.sh" > "$bundle/install.sh"
+chmod 755 "$bundle/install.sh"
+cp "$top/packaging/portable/baijiu.desktop.in" \
+   "$top/packaging/portable/lsw-session@.service.in" "$bundle/"
+(cd "$inst/bundle" && tar --zstd -cf "$release/baijiu-0.1.0-x86_64.tar.zst" baijiu-0.1.0)
+(cd "$release" && sha256sum baijiu-0.1.0-1-x86_64.pkg.tar.zst \
+	baijiu-dkms-0.1.0-1-x86_64.pkg.tar.zst baijiu_0.1.0_amd64.deb \
+	baijiu-dkms_0.1.0_amd64.deb baijiu-0.1.0-x86_64.tar.zst > SHA256SUMS)
+# a release whose sums are not of its files
+mkdir -p "$inst/dl-bad"
+cp "$release/baijiu-0.1.0-1-x86_64.pkg.tar.zst" "$inst/dl-bad/"
+echo "0000000000000000000000000000000000000000000000000000000000000000  baijiu-0.1.0-1-x86_64.pkg.tar.zst" \
+	> "$inst/dl-bad/SHA256SUMS"
+# the same files, for --from, with the sums that came beside them
+cp "$release/baijiu-0.1.0-1-x86_64.pkg.tar.zst" \
+   "$release/baijiu-dkms_0.1.0_amd64.deb" "$release/baijiu_0.1.0_amd64.deb" \
+   "$release/baijiu-0.1.0-x86_64.tar.zst" "$inst/from/"
+(cd "$inst/from" && sha256sum baijiu-0.1.0-1-x86_64.pkg.tar.zst \
+	baijiu_0.1.0_amd64.deb baijiu-dkms_0.1.0_amd64.deb \
+	baijiu-0.1.0-x86_64.tar.zst > SHA256SUMS)
+cp "$release/baijiu_0.1.0_amd64.deb" "$inst/from/baijiu_0.2.0_amd64.deb"
+: > "$inst/from/baijiu-0.1.0.tar.gz"
+cp "$release/baijiu_0.1.0_amd64.deb" "$inst/from-nosum/"
+cp "$release/baijiu_0.1.0_amd64.deb" "$inst/from-bad/"
+echo "0000000000000000000000000000000000000000000000000000000000000000  baijiu_0.1.0_amd64.deb" \
+	> "$inst/from-bad/SHA256SUMS"
+
+FAKE_RELEASE_DIR=$inst/dl
+FAKE_CACHE=$inst/cache
+FAKE_MODULES=$inst/modules
+FAKE_SB=off
+FAKE_USER=
+FAKE_DKMS=
+FAKE_LOAD=
+FAKE_FAIL=
+
+install_run() {	# machine arguments...
+	local machine=$1
+
+	shift
+	env PATH="$machine" HOME="$inst/home" XDG_CACHE_HOME="$FAKE_CACHE" \
+		XDG_DATA_HOME="$inst/data" XDG_CONFIG_HOME="$inst/config" \
+		LSW_TEST_LOG="$inst/log" LSW_MODULES_DIR="$FAKE_MODULES" \
+		LSW_DEVICE="$inst/dev/lsw" LSW_ROOT="$inst/root" \
+		FAKE_RELEASE="$FAKE_RELEASE_DIR" FAKE_SB="$FAKE_SB" \
+		FAKE_USER="$FAKE_USER" FAKE_DKMS="$FAKE_DKMS" \
+		FAKE_LOAD="$FAKE_LOAD" FAKE_FAIL="$FAKE_FAIL" \
+		"$lsw" install "$@"
+}
+
+install_reset() {
+	: > "$inst/log"
+	rm -f "$inst/dev/lsw"
+}
+
+install_run_status() {	# name status machine arguments...
+	local name=$1 want=$2 machine=$3 out got
+
+	shift 3
+	out=$(install_run "$machine" "$@" 2>&1)
+	got=$?
+	printf '%s\n' "$out" > "$inst/out"
+	if [ "$got" = "$want" ]; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name (status $got, wanted $want)"
+		printf '%s\n' "$out" | tail -n 20 | sed 's/^/     /'
+		status=1
+	fi
+}
+
+said() { grep -qE -- "$1" "$inst/out"; }
+said_not() { ! grep -qE -- "$1" "$inst/out"; }
+ran() { grep -qE -- "$1" "$inst/log"; }
+ran_not() { ! grep -qE -- "$1" "$inst/log"; }
+
+# the arguments, and a build that does not say which release it is
+install_reset
+install_run_status "an argument that is not one" 1 "$inst/arch" --nope
+install_run_status "--version without a version" 1 "$inst/arch" --version
+install_run_status "--from without a file" 1 "$inst/arch" --from
+install_run_status "--version and a file of another version" 1 "$inst/arch" \
+	--version 0.1.0 --from "$inst/from/baijiu_0.2.0_amd64.deb"
+check "the usage names install" sh -c '"$1" --help | grep -q "bju install"' sh "$lsw"
+if "$lsw" --version | awk '{print $2}' | grep -qE '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
+	echo "SKIP install without --version: this build says it is a release"
+else
+	install_run_status "no version, and this bju is not a release" 1 "$inst/arch" --check
+	check "and it says what to do" said 'say bju install --version'
+fi
+
+# ---- what bju install finds -----------------------------------------
+
+install_reset
+install_run_status "Arch, headers, nothing installed" 0 "$inst/arch" --check --version 0.1.0
+check "it found pacman" said '\(pacman\)'
+check "it found the headers" said 'headers present'
+check "it read Secure Boot" said '^secure boot: off'
+check "it names the release" said '^plan:     download v0\.1\.0'
+check "it would run pacman for the userspace" said '(sudo )?pacman -U .*baijiu-0\.1\.0-<pkgrel>-x86_64\.pkg\.tar\.zst'
+check "and for the module" said 'baijiu-dkms-0\.1\.0-<pkgrel>-x86_64\.pkg\.tar\.zst'
+check "a check downloads nothing" ran_not '^curl '
+check "and installs nothing" ran_not '^(sudo )?pacman -U '
+check "and runs nothing as root" ran_not '^sudo '
+check "and writes nothing in the cache" test ! -e "$inst/cache/lsw/install/v0.1.0"
+
+install_reset
+FAKE_MODULES=$inst/nomodules
+install_run_status "Arch without headers" 6 "$inst/arch" --check --version 0.1.0
+check "it says there are none" said '^kernel: .*no headers'
+check "the plan is the userspace only" said '(sudo )?pacman -U .*baijiu-0\.1\.0-<pkgrel>'
+check "the module package is not in it" said_not 'baijiu-dkms'
+check "and it says what would give headers" said 'no headers for .*install .*headers first'
+FAKE_MODULES=$inst/modules
+
+install_reset
+FAKE_USER=0.1.0-1
+FAKE_DKMS=0.1.0-1
+: > "$inst/dev/lsw"
+install_run_status "the same version already there" 4 "$inst/arch" --check --version 0.1.0
+check "it says so, and that the module is loaded" said 'already installed, and lsw\.ko is loaded'
+FAKE_USER=
+FAKE_DKMS=
+
+install_reset
+FAKE_USER=0.2.0-1
+FAKE_DKMS=0.2.0-1
+install_run_status "a newer version is installed" 5 "$inst/arch" --check --version 0.1.0
+check "it will not go back" said 'newer than 0\.1\.0'
+FAKE_USER=
+FAKE_DKMS=
+
+install_reset
+install_run_status "Debian, the two .debs" 0 "$inst/deb" --check --version 0.1.0
+check "it found apt-get" said '\(apt-get\)'
+check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
+
+install_reset
+install_run_status "dnf has no package of ours" 0 "$inst/dnf" --check --version 0.1.0
+check "so the portable bundle" said 'unpack .*baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and its install.sh" said 'run .*/baijiu-0\.1\.0/install\.sh'
+install_run_status "no package manager at all" 0 "$inst/none" --check --version 0.1.0
+check "the same bundle" said 'unpack .*baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "the releases are for x86_64" 2 "$inst/arm" --check --version 0.1.0
+check "and it says so" said 'releases are for x86_64, and this machine is aarch64'
+
+# ---- what it downloads and installs ---------------------------------
+
+install_reset
+FAKE_LOAD=1
+install_run_status "the Arch packages, from the release" 0 "$inst/arch" --version 0.1.0
+check "SHA256SUMS comes from the release" ran "curl .*releases/download/v0\.1\.0/SHA256SUMS"
+check "so does the userspace package" ran "releases/download/v0\.1\.0/baijiu-0\.1\.0-1-x86_64\.pkg\.tar\.zst"
+check "and the module" ran "releases/download/v0\.1\.0/baijiu-dkms-0\.1\.0-1-x86_64\.pkg\.tar\.zst"
+check "the sums were checked" said 'is the one in SHA256SUMS'
+check "pacman ran with both packages" ran "pacman -U $inst/cache/lsw/install/v0\.1\.0/baijiu-0\.1\.0-1-x86_64\.pkg\.tar\.zst $inst/cache/lsw/install/v0\.1\.0/baijiu-dkms-0\.1\.0-1-x86_64\.pkg\.tar\.zst"
+check "the module is loaded" said 'is installed, and lsw\.ko is loaded'
+if [ "$(id -u)" != 0 ]; then
+	check "the command is shown before sudo runs it" ran '^sudo pacman -U '
+	check "and the output says it runs as root" said '^root:     sudo pacman -U '
+fi
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a second install uses the cache" 0 "$inst/arch" --version 0.1.0
+check "nothing is downloaded" ran_not '^curl '
+check "the archives were there" said '^have: '
+FAKE_LOAD=
+
+install_reset
+FAKE_RELEASE_DIR=$inst/dl-bad
+FAKE_CACHE=$inst/cache-bad
+rm -rf "$inst/cache-bad"
+install_run_status "a digest that is not the release's" 3 "$inst/arch" --version 0.1.0
+check "it says the digests differ" said 'is not the one the release names'
+check "and nothing was installed" ran_not 'pacman -U '
+FAKE_RELEASE_DIR=$inst/dl
+FAKE_CACHE=$inst/cache
+
+install_reset
+FAKE_CACHE=$inst/cache-nofetch
+rm -rf "$inst/cache-nofetch"
+install_run_status "no curl or wget" 3 "$inst/nofetch" --version 0.1.0
+check "it says what is needed" said 'curl or wget is needed'
+FAKE_CACHE=$inst/cache
+
+install_reset
+FAKE_FAIL=1
+install_run_status "a package manager that fails" 3 "$inst/arch" --version 0.1.0
+check "the failure is not masked" said 'failed \(status 1\); the installation is not finished'
+FAKE_FAIL=
+
+install_reset
+install_run_status "the module did not load" 8 "$inst/arch" --version 0.1.0
+check "it says so" said 'but lsw\.ko did not load'
+check "and where to look" said 'bju doctor, and dmesg'
+
+install_reset
+FAKE_SB=on
+install_run_status "Secure Boot keeps the module out" 7 "$inst/arch" --version 0.1.0
+check "it names Secure Boot" said 'did not load: Secure Boot is on'
+check "and says to sign and enrol it" said 'enrol'
+FAKE_SB=off
+
+install_reset
+FAKE_USER=0.1.0-1
+FAKE_LOAD=1
+install_run_status "the module package is added to what is there" 0 "$inst/arch" --version 0.1.0
+check "only baijiu-dkms is installed" sh -c 'grep -qxF -- "$1" "$2"' sh \
+	"pacman -U $inst/cache/lsw/install/v0.1.0/baijiu-dkms-0.1.0-1-x86_64.pkg.tar.zst" \
+	"$inst/log"
+check "the userspace is left alone" ran_not "pacman -U .*/baijiu-0\.1\.0-1-x86_64\.pkg\.tar\.zst"
+FAKE_USER=
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "the two .debs, from the release" 0 "$inst/deb" --version 0.1.0
+check "apt-get ran with both .debs" ran "apt-get install $inst/cache/lsw/install/v0\.1\.0/baijiu_0\.1\.0_amd64\.deb $inst/cache/lsw/install/v0\.1\.0/baijiu-dkms_0\.1\.0_amd64\.deb"
+check "the module is loaded" said 'is installed, and lsw\.ko is loaded'
+FAKE_LOAD=
+
+# ---- a file instead of a release ------------------------------------
+
+install_reset
+install_run_status "a file that is the userspace package" 8 "$inst/deb" \
+	--from "$inst/from/baijiu_0.1.0_amd64.deb"
+check "the file was checked" said 'baijiu_0\.1\.0_amd64\.deb is the one in SHA256SUMS'
+check "only the file was installed" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.deb$"
+check "and the module package is named" said 'baijiu-dkms is a package of its own'
+
+install_reset
+FAKE_LOAD=1
+install_run_status "the module package of a local file" 0 "$inst/deb" \
+	--from "$inst/from/baijiu-dkms_0.1.0_amd64.deb"
+check "it installs the one file" ran "apt-get install $inst/from/baijiu-dkms_0\.1\.0_amd64\.deb$"
+FAKE_LOAD=
+
+install_reset
+install_run_status "a local file with a digest that is not its own" 3 "$inst/deb" \
+	--from "$inst/from-bad/baijiu_0.1.0_amd64.deb"
+check "it says the digests differ" said 'is not the one the release names'
+check "nothing is installed" ran_not 'apt-get install'
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a local file with no sums beside it" 0 "$inst/deb" \
+	--from "$inst/from-nosum/baijiu_0.1.0_amd64.deb"
+check "it says it is unverified" said 'no SHA256SUMS or \.sha256 next to'
+FAKE_LOAD=
+
+install_reset
+install_run_status "a .deb on Arch" 2 "$inst/arch" \
+	--from "$inst/from/baijiu_0.1.0_amd64.deb"
+check "it says why" said 'is a Debian package, and this machine installs packages with pacman'
+
+install_run_status "the source tarball is not an install" 2 "$inst/arch" \
+	--from "$inst/from/baijiu-0.1.0.tar.gz"
+check "it points at bju update" said 'bju update builds a source tree'
+
+install_run_status "a file that is not there" 2 "$inst/arch" --from "$inst/from/nope.deb"
+check "it says so" said 'there is no .*nope\.deb'
+
+# ---- the portable bundle -------------------------------------------
+
+rm -rf "$inst/data" "$inst/home"
+mkdir -p "$inst/home"
+install_reset
+install_run_status "the portable bundle, for one user" 0 "$inst/none" --version 0.1.0
+check "the bundle was unpacked" test -d "$inst/cache/lsw/install/v0.1.0/baijiu-0.1.0"
+check "its installer ran" said 'is installed for this user'
+check "and no module came with it" said 'the portable bundle has no kernel module'
+check "current points at the version" sh -c '[ "$(readlink "$1")" = 0.1.0 ]' sh \
+	"$inst/data/baijiu/current"
+check "and the command is there" test -L "$inst/home/.local/bin/baijiu"
+
+install_reset
+install_run_status "the same bundle already installed" 4 "$inst/none" --check --version 0.1.0
+check "it says so, for this user" said 'already installed for this user'
+check "and does not claim a module" said_not 'lsw\.ko is loaded'
+
+rm -rf "$inst/data" "$inst/home"
+mkdir -p "$inst/home"
+install_reset
+install_run_status "a bundle that is a local file" 0 "$inst/none" \
+	--from "$inst/from/baijiu-0.1.0-x86_64.tar.zst"
+check "it was checked against what is beside it" said 'baijiu-0\.1\.0-x86_64\.tar\.zst is the one in SHA256SUMS'
+check "no download was needed" ran_not '^curl '
+check "and its installer ran" said 'is installed for this user'
+
+# the command that needs root is shown, and not run, when sudo is not there
+if [ "$(id -u)" = 0 ]; then
+	echo "SKIP install without sudo: running as root"
+else
+	install_reset
+	install_run_status "without sudo" 3 "$inst/nosudo" \
+		--from "$inst/from/baijiu-0.1.0-1-x86_64.pkg.tar.zst"
+	check "it prints the command that needs root" said 'needs root, and sudo is not installed'
+	check "and does not run it" ran_not 'pacman -U '
+fi
 
 # ---- what was there before ------------------------------------------
 
