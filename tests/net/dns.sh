@@ -444,6 +444,27 @@ check_no_text "the block is gone" 'nameserver 1.1.1.1' "$tmp/resolv.conf"
 check "the file is back to the original" cmp "$tmp/original" "$tmp/resolv.conf"
 check_line "the record switched" 'mechanism=resolvectl' "$tmp/state/if-lsw0"
 
+# ---- a removal reconciles the block as well --------------------------
+#
+# Every change of the resolver reconciles the block, and taking an adapter out
+# through resolvectl or openresolv is one.  A block that appeared after the last
+# apply -- one of an earlier run, before the records were wiped -- would
+# otherwise outlive every removal and stay in front of the name servers left.
+
+reset
+cp "$tmp/resolv.conf" "$tmp/plain.conf"
+resolvectl_ok
+resolvconf_gone
+check_status "an adapter through resolvectl" 0 "$net" dns 10.8.8.8
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.9.9.9\n# END lsw\n' \
+	>> "$tmp/resolv.conf"
+"$bju" net status > "$tmp/status" 2>&1
+check_text "status warns about the block that no adapter owns" \
+	'marked block that no adapter owns' "$tmp/status"
+check_status "removing the adapter takes the block back" 0 "$net" dns
+check_no_text "the server of the earlier run is gone" 'nameserver 10.9.9.9' "$tmp/resolv.conf"
+check "and the file is the plain one again" cmp "$tmp/plain.conf" "$tmp/resolv.conf"
+
 # ---- the failure that an unprivileged helper has ---------------------
 
 if [ "$(id -u)" != 0 ]; then

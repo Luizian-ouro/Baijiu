@@ -1555,6 +1555,7 @@ static int dns_remove(const char *iface, const char *state, const char *conf, in
                       char *note, size_t nnote)
 {
 	char tool[PATH_MAX];
+	int ret;
 
 	note[0] = 0;
 	switch (previous) {
@@ -1563,28 +1564,36 @@ static int dns_remove(const char *iface, const char *state, const char *conf, in
 			snprintf(note, nnote, "resolvectl is gone, so its entry cannot be removed");
 			return ENOENT;
 		}
-		return resolvectl_apply(tool, iface, NULL, 1, note, nnote);
+		ret = resolvectl_apply(tool, iface, NULL, 1, note, nnote);
+		break;
 	case DNS_RESOLVCONF:
 		if (!resolvconf_path(tool, sizeof(tool))) {
 			snprintf(note, nnote, "resolvconf is gone, so its entry cannot be removed");
 			return ENOENT;
 		}
-		return resolvconf_apply(tool, iface, NULL, 1, note, nnote);
+		ret = resolvconf_apply(tool, iface, NULL, 1, note, nnote);
+		break;
 	case DNS_RESOLVFILE:
 		record_delete(state, iface);
 		return direct_recompute(state, conf, note, nnote);
 	default:
-		break;
+		/* Nothing was recorded.  That is what a reboot leaves behind, so taking the
+		 * adapter out again must not fail just because there is no entry of it anywhere:
+		 * the tools are asked anyway, in case an earlier record was lost, but a clear that
+		 * changes nothing is not an error.  The one thing that this program owns and can
+		 * still see is the block, so only a block that is left behind after the attempt
+		 * fails. */
+		if (resolvectl_path(tool, sizeof(tool)))
+			resolvectl_apply(tool, iface, NULL, 1, note, nnote);
+		if (resolvconf_path(tool, sizeof(tool)))
+			resolvconf_apply(tool, iface, NULL, 1, note, nnote);
+		return reconcile_block(state, conf, note, nnote);
 	}
-	/* Nothing was recorded.  That is what a reboot leaves behind, so taking the adapter out
-	 * again must not fail just because there is no entry of it anywhere: the tools are asked
-	 * anyway, in case an earlier record was lost, but a clear that changes nothing is not an
-	 * error.  The one thing that this program owns and can still see is the block, so only a
-	 * block that is left behind after the attempt fails. */
-	if (resolvectl_path(tool, sizeof(tool)))
-		resolvectl_apply(tool, iface, NULL, 1, note, nnote);
-	if (resolvconf_path(tool, sizeof(tool)))
-		resolvconf_apply(tool, iface, NULL, 1, note, nnote);
+	if (ret)
+		return ret;
+	/* The entry of this adapter is out of the hands of the tool that had it, but a block of
+	 * an earlier run is still ours: this changes the resolver file as much as any other
+	 * change, so it reconciles the block too. */
 	return reconcile_block(state, conf, note, nnote);
 }
 
