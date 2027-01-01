@@ -2891,8 +2891,9 @@ static int check_module(char *detail, size_t size)
  * approved in MokManager at the next boot.  Until then modprobe says
  * "Operation not permitted", which does not say why.
  *
- * LSW_EFI, LSW_MODULES_DIR, LSW_LOCKDOWN, LSW_SIG_ENFORCE and LSW_MOK_CERT
- * point these reads at a tree of the tests' own, as LSW_DEVICE does.
+ * LSW_EFI, LSW_MODULES_DIR, LSW_LOCKDOWN, LSW_SIG_ENFORCE, LSW_MOK_ROOT and
+ * LSW_MOK_CERT point these reads at a tree of the tests' own, as LSW_DEVICE
+ * does.
  */
 
 /* The kernel appends this after the ELF of a signed module. */
@@ -3009,12 +3010,53 @@ static int sig_enforced(void)
 	return 0;
 }
 
-/* Control characters become '?' so a detail stays on one line and in JSON. */
+/* How many bytes a valid UTF-8 sequence at s has, or 0 when it is malformed. */
+static int utf8_length(const unsigned char *s)
+{
+	unsigned char c = s[0];
+
+	if (c < 0x80)
+		return 1;
+	if (c >= 0xc2 && c <= 0xdf)
+		return s[1] >= 0x80 && s[1] <= 0xbf ? 2 : 0;
+	if (c >= 0xe0 && c <= 0xef) {
+		if (s[1] < 0x80 || s[1] > 0xbf || s[2] < 0x80 || s[2] > 0xbf)
+			return 0;
+		if ((c == 0xe0 && s[1] < 0xa0) || (c == 0xed && s[1] > 0x9f))
+			return 0;
+		return 3;
+	}
+	if (c >= 0xf0 && c <= 0xf4) {
+		if (s[1] < 0x80 || s[1] > 0xbf || s[2] < 0x80 || s[2] > 0xbf ||
+		    s[3] < 0x80 || s[3] > 0xbf)
+			return 0;
+		if ((c == 0xf0 && s[1] < 0x90) || (c == 0xf4 && s[1] > 0x8f))
+			return 0;
+		return 4;
+	}
+	return 0;
+}
+
+/* Control characters and malformed UTF-8 become '?' so a detail stays on one
+ * line and in JSON. */
 static void sanitize_text(char *text)
 {
-	for (; *text; text++)
-		if ((unsigned char)*text < 0x20 || (unsigned char)*text == 0x7f)
-			*text = '?';
+	unsigned char *read = (unsigned char *)text, *write = (unsigned char *)text;
+	int len;
+
+	while (*read) {
+		if (*read < 0x20 || *read == 0x7f) {
+			*write++ = '?';
+			read++;
+		} else if ((len = utf8_length(read)) > 0) {
+			while (len--)
+				*write++ = *read++;
+		} else {
+			*write++ = '?';
+			read++;
+		}
+	}
+	*write = 0;
 }
 
 /* What modprobe would find, where DKMS (updates/dkms) or make modules_install
@@ -3105,24 +3147,28 @@ static int known_signer(const char *signer)
 
 /* The certificate that DKMS signs with, which is what mokutil can be asked
  * about.  LSW_MOK_CERT names it instead, for the tests and for a key that
- * /etc/dkms/framework.conf moved. */
-static const char *mok_cert(const char *signer)
+ * /etc/dkms/framework.conf moved; LSW_MOK_ROOT puts the default paths under
+ * another root, so the tests can exercise them too. */
+static char *mok_cert(const char *signer)
 {
 	const char *cert = getenv("LSW_MOK_CERT");
+	const char *root = getenv("LSW_MOK_ROOT");
 	static const char ubuntu_suffix[] = " Secure Boot Module Signature key";
 	size_t len;
 
+	if (!root)
+		root = "";
 	if (cert && *cert)
-		return cert;
+		return format("%s", cert);
 	if (!signer)
 		return NULL;
 	if (!strcmp(signer, "DKMS module signing key"))
-		return "/var/lib/dkms/mok.pub";
+		return format("%s/var/lib/dkms/mok.pub", root);
 	len = strlen(signer);
 	if (!strcmp(signer, "Secure Boot Module Signature key") ||
 	    (len > sizeof(ubuntu_suffix) - 1 &&
 	     !strcmp(signer + len - (sizeof(ubuntu_suffix) - 1), ubuntu_suffix)))
-		return "/var/lib/shim-signed/mok/MOK.der";
+		return format("%s/var/lib/shim-signed/mok/MOK.der", root);
 	return NULL;
 }
 
@@ -3194,32 +3240,37 @@ static int mok_output_state(const char *text, int blacklist)
  * would not answer for it. */
 static int key_state(const char *signer)
 {
-	const char *cert = mok_cert(signer);
-	char *text, *tool;
-	int status, state, xstate;
+	char *cert = mok_cert(signer), *text, *tool;
+	int status, state, xstate, ret;
 
-	if (!known_signer(signer) || !cert || access(cert, R_OK))
+	if (!known_signer(signer) || !cert || access(cert, R_OK)) {
+		free(cert);
 		return KEY_UNKNOWN;
+	}
 	tool = find_in_path("mokutil");
-	if (!tool)
+	if (!tool) {
+		free(cert);
 		return KEY_NO_MOKUTIL;
+	}
 	free(tool);
-	text = capture_tool((char *[]){ "mokutil", "--test-key", (char *)cert, NULL }, &status);
+	text = capture_tool((char *[]){ "mokutil", "--test-key", cert, NULL }, &status);
 	state = mok_output_state(text, 0);
 	free(text);
-	text = capture_tool((char *[]){ "mokutil", "--test-key", "--mokx", (char *)cert, NULL }, &status);
+	/* --test-key takes an argument, so --mokx has to precede it (or follow its
+	 * argument): otherwise getopt_long reads --mokx as the certificate path. */
+	text = capture_tool((char *[]){ "mokutil", "--mokx", "--test-key", cert, NULL }, &status);
 	xstate = mok_output_state(text, 1);
 	free(text);
-	if (xstate == KEY_BLOCKED || state == KEY_BLOCKED)
-		return KEY_BLOCKED;
-	return state;
+	ret = xstate == KEY_BLOCKED || state == KEY_BLOCKED ? KEY_BLOCKED : state;
+	free(cert);
+	return ret;
 }
 
 static int check_signing(char *detail, size_t size)
 {
 	struct utsname u;
-	const char *release = uname(&u) ? "this kernel" : u.release, *name, *cert;
-	char *level = lockdown_level(), *path, *signer = NULL, *quoted = NULL;
+	const char *release = uname(&u) ? "this kernel" : u.release, *name;
+	char *level = lockdown_level(), *path, *signer = NULL, *quoted = NULL, *cert;
 	char why[160] = "";
 	int compressed = 0, signature = 0, secure, state = KEY_UNKNOWN, loaded, fd, ret;
 	int enforced = sig_enforced();
@@ -3258,7 +3309,7 @@ static int check_signing(char *detail, size_t size)
 		/* whether the module is signed does not matter on this machine */
 		snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed");
 		ret = CHECK_OK;
-	} else if (secure && level && !locked && !enforced) {
+	} else if (secure && level && !locked && !enforced && signature == 0) {
 		/* the firmware started the kernel locked down unless it says otherwise */
 		snprintf(detail, size,
 			 "Secure Boot is on, but the kernel is not locked down, so an unsigned lsw.ko loads");
@@ -3347,6 +3398,7 @@ static int check_signing(char *detail, size_t size)
 		ret = CHECK_WARN;
 	}
 	free(quoted);
+	free(cert);
 	free(level);
 	free(path);
 	free(signer);

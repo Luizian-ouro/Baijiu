@@ -291,12 +291,13 @@ These variables turn things off when looking for the cause of a problem:
 `LSW_DEVICE` moves the device node that `bju status`, `bju version` and `bju doctor` open; it is
 `/dev/lsw` unless set. The test suites point it at a node that is not there, so their result does
 not depend on whether the module is loaded on the machine. `LSW_EFI`, `LSW_MODULES_DIR`,
-`LSW_LOCKDOWN`, `LSW_SIG_ENFORCE` and `LSW_MOK_CERT` do the same for what `bju doctor`'s signing
-check reads: the EFI variables in `/sys/firmware/efi`, the modules in `/lib/modules`, the lockdown
-state in `/sys/kernel/security`, the `module.sig_enforce` parameter in
+`LSW_LOCKDOWN`, `LSW_SIG_ENFORCE`, `LSW_MOK_ROOT` and `LSW_MOK_CERT` do the same for what
+`bju doctor`'s signing check reads: the EFI variables in `/sys/firmware/efi`, the modules in
+`/lib/modules`, the lockdown state in `/sys/kernel/security`, the `module.sig_enforce` parameter in
 `/sys/module/module/parameters` (or `/proc/cmdline` when sysfs is not there), and the certificate
 that DKMS signs with (`/var/lib/dkms/mok.pub`, or `/var/lib/shim-signed/mok/MOK.der` for Ubuntu's
-shim-signed key).
+shim-signed key). `LSW_MOK_ROOT` moves those two default certificate paths under another root,
+while `LSW_MOK_CERT` names the certificate outright.
 
 ### Parts of Windows that are not included
 

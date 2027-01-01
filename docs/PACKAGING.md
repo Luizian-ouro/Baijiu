@@ -284,7 +284,9 @@ MokListX, or in the firmware's db through `mokutil --test-key` (and `--mokx`)
 module does not load, and programs run through Wine's own paths without
 `/dev/lsw`.  If `/sys/firmware/efi` is missing (a non-EFI boot, or a container
 or mount namespace that hides it), doctor takes Secure Boot as off; `LSW_EFI`,
-`LSW_LOCKDOWN`, `LSW_SIG_ENFORCE` and `LSW_MOK_CERT` point its reads elsewhere.
+`LSW_LOCKDOWN`, `LSW_SIG_ENFORCE`, `LSW_MOK_ROOT` and `LSW_MOK_CERT` point its reads
+elsewhere (`LSW_MOK_ROOT` below the default certificate paths, `LSW_MOK_CERT` at a
+named certificate).
 
 The key is made on the machine and cannot be in the package.  A build container
 is not affected, because the packages build nothing on install and the

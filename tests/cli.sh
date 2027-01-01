@@ -119,18 +119,46 @@ cat > "$tmp_bin/modinfo" <<'EOF'
 printf '%s\n' "${LSW_TEST_SIGNER:-}"
 exit 0
 EOF
-# the questions doctor asks about the signing key, answered from the environment
+# the questions doctor asks about the signing key, answered from the environment;
+# parse options like mokutil's getopt_long: --test-key takes a required argument,
+# and --mokx is a flag that can appear anywhere
 cat > "$tmp_bin/mokutil" <<'EOF'
 #!/bin/sh
-case "$1" in
---test-key)
-	if [ "$2" = "--mokx" ]; then
-		echo "$3 ${LSW_TEST_MOKX:-is not enrolled}"
-	else
-		echo "$2 ${LSW_TEST_ENROLMENT:-is not enrolled}"
-	fi ;;
-*) exit 1 ;;
-esac
+key=
+mokx=0
+while [ $# -gt 0 ]; do
+	case $1 in
+	--test-key)
+		[ $# -ge 2 ] || exit 1
+		key=$2
+		shift 2 ;;
+	--test-key=*)
+		key=${1#--test-key=}
+		shift ;;
+	-t)
+		[ $# -ge 2 ] || exit 1
+		key=$2
+		shift 2 ;;
+	-t?*)
+		key=${1#-t}
+		shift ;;
+	--mokx|-X)
+		mokx=1
+		shift ;;
+	-m|--mok)
+		shift ;;
+	-*)
+		exit 1 ;;
+	*)
+		shift ;;	# positional arguments are left over, as getopt leaves them
+	esac
+done
+[ -n "$key" ] || exit 1
+if [ "$mokx" = 1 ]; then
+	echo "$key ${LSW_TEST_MOKX:-is not enrolled}"
+else
+	echo "$key ${LSW_TEST_ENROLMENT:-is not enrolled}"
+fi
 exit 0
 EOF
 cat > "$tmp_bin/vulkaninfo" <<'EOF'
@@ -267,13 +295,15 @@ check "the JSON is one line" test "$("$lsw" doctor --json | wc -l)" = 1
 # this test says it should.  The kernel is the real one: doctor looks for the
 # module of the kernel that runs.
 export LSW_EFI=$tmp/efi LSW_MODULES_DIR=$tmp/modules LSW_LOCKDOWN=$tmp/lockdown \
-	LSW_SIG_ENFORCE=$tmp/sig_enforce LSW_MOK_CERT=$tmp/mok.pub
+	LSW_SIG_ENFORCE=$tmp/sig_enforce LSW_MOK_ROOT=$tmp/mokroot
+unset LSW_MOK_CERT
 sbvar=$LSW_EFI/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 module=$LSW_MODULES_DIR/$(uname -r)/updates/dkms/lsw.ko
-ubuntu_cert=$tmp/shim-signed/mok/MOK.der
-mkdir -p "$LSW_EFI/efivars" "${module%/*}" "$tmp/empty" "${ubuntu_cert%/*}" \
-	"$tmp/no-mokutil" "$tmp/efi-no-efivars"
-: > "$LSW_MOK_CERT"
+dkms_cert=$LSW_MOK_ROOT/var/lib/dkms/mok.pub
+ubuntu_cert=$LSW_MOK_ROOT/var/lib/shim-signed/mok/MOK.der
+mkdir -p "$LSW_EFI/efivars" "${module%/*}" "$tmp/empty" "${dkms_cert%/*}" \
+	"${ubuntu_cert%/*}" "$tmp/no-mokutil" "$tmp/efi-no-efivars"
+: > "$dkms_cert"
 : > "$ubuntu_cert"
 cp "$tmp_bin/modinfo" "$tmp/no-mokutil/modinfo"
 chmod 755 "$tmp/no-mokutil/modinfo"
@@ -331,18 +361,21 @@ check "an unsigned module is refused, and doctor says why" \
 
 module_file signed
 check "a signed module that is not enrolled names the command" \
-	signing_is warn "not enrolled: sudo mokutil --import $LSW_MOK_CERT, then reboot" \
+	signing_is warn "not enrolled: sudo mokutil --import $dkms_cert, then reboot" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is not enrolled"
+check "the Debian and Arch signer resolves to mok.pub under LSW_MOK_ROOT" \
+	signing_is warn "not enrolled: sudo mokutil --import $dkms_cert, then reboot" \
 	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is not enrolled"
 check "an Ubuntu signer names MOK.der, not the dkms key" \
 	signing_is warn "not enrolled: sudo mokutil --import $ubuntu_cert, then reboot" \
-	LSW_MOK_CERT="$ubuntu_cert" LSW_TEST_SIGNER="workstation Secure Boot Module Signature key" \
+	LSW_TEST_SIGNER="workstation Secure Boot Module Signature key" \
 	LSW_TEST_ENROLMENT="is not enrolled"
 check "a signed module whose key is enrolled is fine" \
 	signing_is ok "whose key is enrolled" \
 	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is already enrolled"
 check "an enrolled Ubuntu key is fine" \
 	signing_is ok "whose key is enrolled" \
-	LSW_MOK_CERT="$ubuntu_cert" LSW_TEST_SIGNER="workstation Secure Boot Module Signature key" \
+	LSW_TEST_SIGNER="workstation Secure Boot Module Signature key" \
 	LSW_TEST_ENROLMENT="is already enrolled"
 check "a key in the firmware db is enrolled" \
 	signing_is ok "whose key is enrolled" \
@@ -365,6 +398,14 @@ check "a key in the MokX revocation list is refused too" \
 	signing_is fail "whose key is blocked (dbx or MokListX)" \
 	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is not enrolled" \
 	LSW_TEST_MOKX="is already in MokListX"
+check "an enrolled key blocked in MokListX is refused" \
+	signing_is fail "whose key is blocked (dbx or MokListX)" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is already enrolled" \
+	LSW_TEST_MOKX="is blocked in MokListX"
+check "an enrolled key with a pending MokX revocation is refused" \
+	signing_is fail "whose key is blocked (dbx or MokListX)" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is already enrolled" \
+	LSW_TEST_MOKX="is already in the enrollment request"
 check "a missing mokutil is named when the signer is known" \
 	signing_is warn "mokutil is not installed" \
 	PATH="$tmp/no-mokutil" LSW_TEST_SIGNER="DKMS module signing key"
@@ -434,6 +475,14 @@ secure_boot 1
 module_file unsigned
 check "a kernel that is not locked down takes an unsigned module" \
 	signing_is warn "the kernel is not locked down, so an unsigned lsw.ko loads"
+module_file signed
+check "a signed module whose key is enrolled is fine without lockdown" \
+	signing_is ok "Secure Boot is on; lsw.ko is signed by \"DKMS module signing key\", whose key is enrolled" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is already enrolled"
+check "a signed module whose key is not enrolled still names the import command without lockdown" \
+	signing_is warn "whose key is not enrolled: sudo mokutil --import $dkms_cert, then reboot" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is not enrolled"
+module_file unsigned
 sig_enforce Y
 check "module.sig_enforce refuses an unsigned module even without lockdown" \
 	signing_is fail "Secure Boot is on and lsw.ko is not signed; modprobe lsw is refused"
@@ -470,6 +519,35 @@ d = json.load(sys.stdin)
 s = [c for c in d[\"checks\"] if c[\"name\"] == \"signing\"][0]
 assert \"bad?key?\" in s[\"detail\"], s[\"detail\"]
 "' sh "$lsw" "$bad_signer"
+
+# malformed UTF-8 cannot be printed in JSON either, while valid non-ASCII stays
+bad_utf8_signer=$(printf 'bad\377key')
+check "malformed UTF-8 in the signer becomes ? in text" sh -c '
+	out=$(LSW_TEST_SIGNER=$2 "$1" doctor)
+	[ "$(printf "%s\n" "$out" | wc -l)" = 13 ] || exit 1
+	printf "%s\n" "$out" | grep -qF "signed by \"bad?key\""
+' sh "$lsw" "$bad_utf8_signer"
+check "malformed UTF-8 in the signer is valid JSON" sh -c '
+	out=$(LSW_TEST_SIGNER=$2 "$1" doctor --json)
+	[ "$(printf "%s\n" "$out" | wc -l)" = 1 ] || exit 1
+	printf "%s\n" "$out" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+s = [c for c in d[\"checks\"] if c[\"name\"] == \"signing\"][0]
+assert \"bad?key\" in s[\"detail\"], s[\"detail\"]
+"
+' sh "$lsw" "$bad_utf8_signer"
+utf8_signer=$(printf 'CN=cl\303\251 \316\224')
+check "valid non-ASCII in the signer is kept in JSON" sh -c '
+	out=$(LSW_TEST_SIGNER=$2 "$1" doctor --json)
+	[ "$(printf "%s\n" "$out" | wc -l)" = 1 ] || exit 1
+	printf "%s\n" "$out" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+s = [c for c in d[\"checks\"] if c[\"name\"] == \"signing\"][0]
+assert \"CN=cl\u00e9 \u0394\" in s[\"detail\"], s[\"detail\"]
+"
+' sh "$lsw" "$utf8_signer"
 
 # ---- the session ----------------------------------------------------
 
