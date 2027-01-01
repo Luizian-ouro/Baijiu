@@ -25,7 +25,9 @@
  *	lsw-net divert INDEX
  *
  * A bypass is for the server at the other end of a VPN, which must stay reachable the way it is now,
- * when a route to everything goes into the VPN.  The name servers are given to systemd-resolved.
+ * when a route to everything goes into the VPN.  The name servers are applied through systemd-resolved
+ * (resolvectl), openresolv (resolvconf), or a marked block of /etc/resolv.conf, in that order; see
+ * the section below.  "bju net status" says which one is in use.
  *
  * The last three want a socket instead of an interface.  One is for drivers that filter packets, see
  * capture.c.  The others send file descriptors back: a packet socket, with which drivers that bind to
@@ -36,8 +38,11 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/capability.h>
 #include <linux/ethtool.h>
 #include <linux/filter.h>
@@ -53,14 +58,18 @@
 #include <linux/sockios.h>
 #include <net/if.h>
 #include <net/if_arp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -450,30 +459,422 @@ static void keep_capability(void)
 		prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_NET_ADMIN, 0, 0);
 }
 
-static int run_resolvectl(char *const *args)
+/* ---- the name servers of the adapters -------------------------------- */
+
+/*
+ * A name server that a driver sets has to be applied by whatever resolves names on this machine.
+ * In this order, the first that works is used:
+ *
+ *	1. systemd-resolved, through resolvectl (the behavior from before);
+ *	2. openresolv, through "resolvconf -a lsw.IF" and "-d lsw.IF";
+ *	3. a marked block in /etc/resolv.conf, if this program may really write it;
+ *	4. nothing: the servers are recorded as not applied, with the reason.
+ *
+ * The helpers are short-lived, so which adapter wants which servers, and which mechanism took
+ * them, is kept in a record per adapter under /run/lsw/<uid>/net-dns (the runtime directory, or
+ * /tmp, when that is not writable).  Removing an adapter recomputes the block of /etc/resolv.conf
+ * from the records that are left: the last one restores the file, and entries of others are never
+ * touched or reordered.
+ *
+ * Interface names and addresses come from drivers.  Both are validated, and the addresses are
+ * rewritten in their canonical form, before any of them is used in an argument or a file name.
+ * The variables that name the tools and the files are read with secure_getenv(), so they are
+ * ignored when this program runs with file capabilities: a setcap binary cannot be pointed at
+ * another program.
+ */
+
+#define DNS_MAX		32
+#define DNS_SERVER	64
+#define DNS_DOMAIN	256
+#define DNS_TEXT	(DNS_MAX * (DNS_SERVER + 1))
+#define DNS_REASON	512
+#define DNS_MARK_BEGIN	"# BEGIN lsw"
+#define DNS_MARK_END	"# END lsw"
+
+struct dns_config {
+	char servers[DNS_MAX][DNS_SERVER];
+	char search[DNS_MAX][DNS_DOMAIN];
+	int nservers, nsearch;
+};
+
+struct dns_record {
+	char mechanism[32];
+	int applied;
+	char servers[DNS_TEXT];
+	char search[DNS_TEXT];
+	char reason[DNS_REASON];
+};
+
+enum dns_mechanism {
+	DNS_NONE,
+	DNS_RESOLVECTL,
+	DNS_RESOLVCONF,
+	DNS_RESOLVFILE,
+};
+
+struct buffer {
+	char *data;
+	size_t len, cap;
+};
+
+static int buffer_append(struct buffer *buf, const char *text)
 {
-	static char *const environment[] = { "PATH=/usr/bin:/bin", NULL };
-	int status;
-	pid_t pid = fork();
+	size_t need, cap;
+	char *data;
 
-	if (pid == -1)
+	if (!text)
+		return 1;
+	need = buf->len + strlen(text) + 1;
+	if (need > buf->cap) {
+		cap = buf->cap ? buf->cap : 256;
+		while (cap < need)
+			cap *= 2;
+		data = realloc(buf->data, cap);
+		if (!data)
+			return 0;
+		buf->data = data;
+		buf->cap = cap;
+	}
+	strcpy(buf->data + buf->len, text);
+	buf->len += strlen(text);
+	return 1;
+}
+
+static void reason_add(char *reason, size_t size, const char *text)
+{
+	size_t len = strlen(reason);
+
+	if (len && len + 2 < size) {
+		reason[len++] = ';';
+		reason[len++] = ' ';
+		reason[len] = 0;
+	}
+	if (len < size - 1 && text && *text)
+		snprintf(reason + len, size - len, "%.*s", (int)(size - len - 1), text);
+}
+
+/* An absolute override is taken as it is even when it is missing, so that a test can say that
+ * there is no tool.  Otherwise the usual places are tried. */
+static int tool_path(const char *variable, const char *const *candidates, char *out, size_t size)
+{
+	const char *override = secure_getenv(variable);
+
+	if (override) {
+		if (override[0] != '/' || strlen(override) >= size)
+			return 0;
+		snprintf(out, size, "%s", override);
+		return !access(out, X_OK);
+	}
+	for (; *candidates; candidates++) {
+		if (!access(*candidates, X_OK)) {
+			snprintf(out, size, "%s", *candidates);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int resolvectl_path(char *out, size_t size)
+{
+	static const char *const candidates[] = { "/usr/bin/resolvectl", "/bin/resolvectl", NULL };
+
+	return tool_path("LSW_NET_RESOLVECTL", candidates, out, size);
+}
+
+static int resolvconf_path(char *out, size_t size)
+{
+	static const char *const candidates[] = {
+		"/usr/sbin/resolvconf", "/sbin/resolvconf", "/usr/bin/resolvconf", NULL
+	};
+
+	return tool_path("LSW_NET_RESOLVCONF", candidates, out, size);
+}
+
+static void resolv_conf_path(char *out, size_t size)
+{
+	const char *override = secure_getenv("LSW_NET_RESOLV_CONF");
+
+	if (override && override[0] == '/' && strlen(override) < size)
+		snprintf(out, size, "%s", override);
+	else
+		snprintf(out, size, "/etc/resolv.conf");
+}
+
+/* mkdir -p; the last directory gets mode, the others 0755 */
+static int make_directories(const char *path, mode_t mode)
+{
+	char copy[PATH_MAX], *slash;
+
+	if (strlen(path) >= sizeof(copy))
+		return ENAMETOOLONG;
+	strcpy(copy, path);
+	for (slash = copy + 1; *slash; slash++)
+		if (*slash == '/') {
+			*slash = 0;
+			if (mkdir(copy, 0755) && errno != EEXIST)
+				return errno;
+			*slash = '/';
+		}
+	if (mkdir(copy, mode) && errno != EEXIST)
 		return errno;
-	if (!pid) {
-		int null = open("/dev/null", O_RDWR);
+	return 0;
+}
 
-		dup2(null, 0);
-		dup2(null, 1);
-		dup2(null, 2);
+static int state_dir(char *out, size_t size)
+{
+	const char *override = secure_getenv("LSW_NET_STATE_DIR"), *runtime;
+	char path[PATH_MAX];
+	struct stat st;
+
+	if (override) {
+		if (override[0] != '/' || strlen(override) >= size)
+			return 0;
+		snprintf(out, size, "%s", override);
+		return !make_directories(out, 0700);
+	}
+	snprintf(path, sizeof(path), "/run/lsw/%u/net-dns", (unsigned)getuid());
+	if (!make_directories(path, 0700)) {
+		snprintf(out, size, "%s", path);
+		return 1;
+	}
+	runtime = secure_getenv("XDG_RUNTIME_DIR");
+	if (runtime && runtime[0] == '/') {
+		snprintf(path, sizeof(path), "%s/lsw/net-dns", runtime);
+		if (!make_directories(path, 0700)) {
+			snprintf(out, size, "%s", path);
+			return 1;
+		}
+	}
+	snprintf(path, sizeof(path), "/tmp/lsw-net-dns-%u", (unsigned)getuid());
+	if (!make_directories(path, 0700) && !lstat(path, &st) && S_ISDIR(st.st_mode) &&
+	    st.st_uid == getuid()) {
+		snprintf(out, size, "%s", path);
+		return 1;
+	}
+	return 0;
+}
+
+static void record_path(const char *state, const char *iface, char *out, size_t size)
+{
+	snprintf(out, size, "%s/if-%s", state, iface);
+}
+
+static void join_list(const char *const list[], int count, char *out, size_t size)
+{
+	struct buffer buf = { 0 };
+	int i;
+
+	for (i = 0; i < count; i++) {
+		if (i)
+			buffer_append(&buf, " ");
+		buffer_append(&buf, list[i]);
+	}
+	snprintf(out, size, "%.*s", size ? (int)(size - 1) : 0, buf.data ? buf.data : "");
+	free(buf.data);
+}
+
+static void join_servers(const struct dns_config *cfg, char *out, size_t size)
+{
+	const char *list[DNS_MAX];
+	int i;
+
+	for (i = 0; i < cfg->nservers; i++)
+		list[i] = cfg->servers[i];
+	join_list(list, cfg->nservers, out, size);
+}
+
+static void join_search(const struct dns_config *cfg, char *out, size_t size)
+{
+	const char *list[DNS_MAX];
+	int i;
+
+	for (i = 0; i < cfg->nsearch; i++)
+		list[i] = cfg->search[i];
+	join_list(list, cfg->nsearch, out, size);
+}
+
+/* A record is replaced atomically, so that another helper never reads half of one. */
+static int record_write(const char *state, const char *iface, const char *mechanism, int applied,
+                        const struct dns_config *cfg, const char *reason)
+{
+	char path[PATH_MAX], *temp, servers[DNS_TEXT], search[DNS_TEXT];
+	int fd, ret = 0;
+
+	if (!state[0])
+		return 0;
+	join_servers(cfg, servers, sizeof(servers));
+	join_search(cfg, search, sizeof(search));
+	record_path(state, iface, path, sizeof(path));
+	if (asprintf(&temp, "%s.%d", path, (int)getpid()) < 0)
+		return ENOMEM;
+	if ((fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)) == -1) {
+		ret = errno;
+		goto out;
+	}
+	if (dprintf(fd, "mechanism=%s\napplied=%d\nservers=%s\nsearch=%s\nreason=%s\n",
+	            mechanism, applied, servers, search, reason) < 0)
+		ret = errno;
+	if (close(fd) && !ret)
+		ret = errno;
+	if (!ret && rename(temp, path))
+		ret = errno;
+out:
+	if (ret)
+		unlink(temp);
+	free(temp);
+	return ret;
+}
+
+static int record_read(const char *state, const char *iface, struct dns_record *record)
+{
+	char path[PATH_MAX], line[4096];
+	FILE *file;
+
+	memset(record, 0, sizeof(*record));
+	if (!state[0])
+		return 0;
+	record_path(state, iface, path, sizeof(path));
+	if (!(file = fopen(path, "re")))
+		return 0;
+	while (fgets(line, sizeof(line), file)) {
+		line[strcspn(line, "\n")] = 0;
+		if (!strncmp(line, "mechanism=", 10))
+			snprintf(record->mechanism, sizeof(record->mechanism), "%.*s",
+			         (int)sizeof(record->mechanism) - 1, line + 10);
+		else if (!strncmp(line, "applied=", 8))
+			record->applied = atoi(line + 8);
+		else if (!strncmp(line, "servers=", 8))
+			snprintf(record->servers, sizeof(record->servers), "%.*s",
+			         (int)sizeof(record->servers) - 1, line + 8);
+		else if (!strncmp(line, "search=", 7))
+			snprintf(record->search, sizeof(record->search), "%.*s",
+			         (int)sizeof(record->search) - 1, line + 7);
+		else if (!strncmp(line, "reason=", 7))
+			snprintf(record->reason, sizeof(record->reason), "%.*s",
+			         (int)sizeof(record->reason) - 1, line + 7);
+	}
+	fclose(file);
+	return record->mechanism[0] != 0;
+}
+
+static void record_delete(const char *state, const char *iface)
+{
+	char path[PATH_MAX];
+
+	if (!state[0])
+		return;
+	record_path(state, iface, path, sizeof(path));
+	unlink(path);
+}
+
+static const char *mechanism_name(int mechanism)
+{
+	switch (mechanism) {
+	case DNS_RESOLVECTL: return "resolvectl";
+	case DNS_RESOLVCONF: return "resolvconf";
+	case DNS_RESOLVFILE: return "resolv.conf";
+	default: return "none";
+	}
+}
+
+static int mechanism_id(const char *name)
+{
+	if (!strcmp(name, "resolvectl"))
+		return DNS_RESOLVECTL;
+	if (!strcmp(name, "resolvconf"))
+		return DNS_RESOLVCONF;
+	if (!strcmp(name, "resolv.conf"))
+		return DNS_RESOLVFILE;
+	return DNS_NONE;
+}
+
+static char *tool_env[3];
+static char tool_env_log[PATH_MAX + 32];
+static int tool_status;
+
+static char *const *tool_environment(void)
+{
+	const char *log = secure_getenv("LSW_NET_TEST_LOG");
+
+	tool_env[0] = "PATH=/usr/bin:/bin";
+	if (log && *log && strlen(log) < PATH_MAX) {
+		snprintf(tool_env_log, sizeof(tool_env_log), "LSW_NET_TEST_LOG=%s", log);
+		tool_env[1] = tool_env_log;
+	} else {
+		tool_env[1] = NULL;
+	}
+	tool_env[2] = NULL;
+	return tool_env;
+}
+
+static int run_tool(const char *path, char *const *args, const char *input)
+{
+	char *const *environment = tool_environment();
+	int pipes[2] = { -1, -1 }, status;
+	pid_t pid;
+
+	if (input && pipe2(pipes, O_CLOEXEC))
+		return errno;
+	pid = fork();
+	if (pid == -1) {
+		if (input) {
+			close(pipes[0]);
+			close(pipes[1]);
+		}
+		return errno;
+	}
+	if (!pid) {
+		int null;
+
+		if (input) {
+			dup2(pipes[0], 0);
+			close(pipes[0]);
+			close(pipes[1]);
+		} else if ((null = open("/dev/null", O_RDONLY | O_CLOEXEC)) != -1) {
+			dup2(null, 0);
+			if (null > 2)
+				close(null);
+		}
+		if ((null = open("/dev/null", O_WRONLY | O_CLOEXEC)) != -1) {
+			dup2(null, 1);
+			dup2(null, 2);
+			if (null > 2)
+				close(null);
+		}
 		close(TUN_FD);
 		keep_capability();
-		execve("/usr/bin/resolvectl", args, environment);
+		execve(path, args, environment);
 		_exit(127);
+	}
+	if (input) {
+		size_t len = strlen(input), done = 0;
+		ssize_t written;
+
+		close(pipes[0]);
+		while (done < len && (written = write(pipes[1], input + done, len - done)) > 0)
+			done += written;
+		close(pipes[1]);
 	}
 	if (waitpid(pid, &status, 0) != pid)
 		return errno;
-	if (WIFEXITED(status) && !WEXITSTATUS(status))
-		return 0;
-	return WIFEXITED(status) && WEXITSTATUS(status) == 127 ? ENOENT : EIO;
+	if (WIFEXITED(status)) {
+		tool_status = WEXITSTATUS(status);
+		if (!tool_status)
+			return 0;
+		return tool_status == 127 ? ENOENT : EIO;
+	}
+	tool_status = -1;
+	return EIO;
+}
+
+static void tool_note(char *note, size_t size, const char *what, int ret)
+{
+	if (ret == ENOENT)
+		snprintf(note, size, "%s could not be started", what);
+	else if (tool_status >= 0)
+		snprintf(note, size, "%s exited with status %d", what, tool_status);
+	else
+		snprintf(note, size, "%s failed", what);
 }
 
 static int is_domain(const char *str)
@@ -482,43 +883,723 @@ static int is_domain(const char *str)
 	       !str[strspn(str, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~")];
 }
 
+static int server_known(const struct dns_config *cfg, const char *server)
+{
+	int i;
+
+	for (i = 0; i < cfg->nservers; i++)
+		if (!strcmp(cfg->servers[i], server))
+			return 1;
+	return 0;
+}
+
+static int search_known(const struct dns_config *cfg, const char *domain)
+{
+	int i;
+
+	for (i = 0; i < cfg->nsearch; i++)
+		if (!strcmp(cfg->search[i], domain))
+			return 1;
+	return 0;
+}
+
+static int parse_dns_arguments(int argc, char **argv, struct dns_config *cfg)
+{
+	int after_search = 0, i;
+
+	memset(cfg, 0, sizeof(*cfg));
+	if (argc > 2 * DNS_MAX)
+		return 0;
+	for (i = 0; i < argc; i++) {
+		struct address addr;
+
+		if (!after_search && !strcmp(argv[i], "search")) {
+			after_search = 1;
+			continue;
+		}
+		if (!after_search) {
+			char text[INET6_ADDRSTRLEN];
+
+			if (cfg->nservers == DNS_MAX || !parse_address(argv[i], &addr, 0) ||
+			    !inet_ntop(addr.family, addr.data, text, sizeof(text)))
+				return 0;
+			if (!server_known(cfg, text))
+				snprintf(cfg->servers[cfg->nservers++], DNS_SERVER, "%s", text);
+		} else {
+			if (cfg->nsearch == DNS_MAX || !is_domain(argv[i]) ||
+			    strlen(argv[i]) >= DNS_DOMAIN)
+				return 0;
+			if (!search_known(cfg, argv[i]))
+				snprintf(cfg->search[cfg->nsearch++], DNS_DOMAIN, "%s", argv[i]);
+		}
+	}
+	return 1;
+}
+
+static int valid_interface_name(const char *name)
+{
+	size_t i, len = strlen(name);
+
+	if (!len || len >= IF_NAMESIZE || strncmp(name, PREFIX, strlen(PREFIX)) ||
+	    strstr(name, ".."))
+		return 0;
+	for (i = 0; i < len; i++)
+		if (!isalnum((unsigned char)name[i]) && name[i] != '_' && name[i] != '-' &&
+		    name[i] != '.')
+			return 0;
+	return 1;
+}
+
+static int dns_interface_name(char *out, size_t size)
+{
+	const char *override = secure_getenv("LSW_NET_IFACE");
+	unsigned int index;
+
+	if (override) {
+		if (!valid_interface_name(override) || strlen(override) >= size)
+			return EINVAL;
+		snprintf(out, size, "%s", override);
+		return 0;
+	}
+	index = get_interface();
+	if (!if_indextoname(index, out) || !valid_interface_name(out))
+		return EINVAL;
+	return 0;
+}
+
+static int resolvectl_apply(const char *path, const char *iface, const struct dns_config *cfg,
+                            int remove, char *note, size_t nnote)
+{
+	char *args[3 + DNS_MAX + 1];
+	int i, n, ret;
+
+	note[0] = 0;
+	n = 0;
+	args[n++] = "resolvectl";
+	args[n++] = "dns";
+	args[n++] = (char *)iface;
+	if (!remove)
+		for (i = 0; i < cfg->nservers; i++)
+			args[n++] = (char *)cfg->servers[i];
+	if (n == 3)
+		args[n++] = "";	/* no longer any */
+	args[n] = NULL;
+	ret = run_tool(path, args, NULL);
+	if (ret) {
+		tool_note(note, nnote, "resolvectl", ret);
+		return ret;
+	}
+
+	n = 0;
+	args[n++] = "resolvectl";
+	args[n++] = "domain";
+	args[n++] = (char *)iface;
+	if (!remove)
+		for (i = 0; i < cfg->nsearch; i++)
+			args[n++] = (char *)cfg->search[i];
+	if (n == 3)
+		args[n++] = "";
+	args[n] = NULL;
+	ret = run_tool(path, args, NULL);
+	if (ret && tool_status >= 0)
+		snprintf(note, nnote, "the name servers are applied, but the search list is not "
+		         "(exit status %d)", tool_status);
+	else if (ret)
+		snprintf(note, nnote, "the name servers are applied, but the search list is not");
+	return 0;
+}
+
+static int resolvconf_apply(const char *path, const char *iface, const struct dns_config *cfg,
+                            int remove, char *note, size_t nnote)
+{
+	char key[IF_NAMESIZE + 8], *args[4];
+	struct buffer input = { 0 };
+	int i, ret, any;
+
+	note[0] = 0;
+	snprintf(key, sizeof(key), "lsw.%s", iface);
+	args[0] = "resolvconf";
+	args[2] = key;
+	args[3] = NULL;
+	if (remove) {
+		args[1] = "-d";
+		ret = run_tool(path, args, NULL);
+	} else {
+		args[1] = "-a";
+		for (i = 0; i < cfg->nservers; i++)
+			if (!buffer_append(&input, "nameserver ") ||
+			    !buffer_append(&input, cfg->servers[i]) ||
+			    !buffer_append(&input, "\n"))
+				goto nomem;
+		any = 0;
+		for (i = 0; i < cfg->nsearch; i++) {
+			/* "~." is a routing domain of systemd, not a search domain */
+			if (cfg->search[i][0] == '~')
+				continue;
+			if (!any && !buffer_append(&input, "search "))
+				goto nomem;
+			else if (any && !buffer_append(&input, " "))
+				goto nomem;
+			if (!buffer_append(&input, cfg->search[i]))
+				goto nomem;
+			any = 1;
+		}
+		if (any && !buffer_append(&input, "\n"))
+			goto nomem;
+		ret = run_tool(path, args, input.data ? input.data : "");
+	}
+	free(input.data);
+	if (ret)
+		tool_note(note, nnote, "resolvconf", ret);
+	return ret;
+
+nomem:
+	free(input.data);
+	return ENOMEM;
+}
+
+static int read_file(const char *path, char **data, size_t *size)
+{
+	struct stat st;
+	size_t done = 0;
+	ssize_t got = 0;
+	int fd, ret = 0;
+
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) == -1)
+		return errno;
+	if (fstat(fd, &st)) {
+		ret = errno;
+		goto out;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		ret = EINVAL;
+		goto out;
+	}
+	if (st.st_size > (1 << 22)) {
+		ret = EFBIG;
+		goto out;
+	}
+	if (!(*data = malloc((size_t)st.st_size + 1))) {
+		ret = ENOMEM;
+		goto out;
+	}
+	while (done < (size_t)st.st_size &&
+	       (got = read(fd, *data + done, (size_t)st.st_size - done)) > 0)
+		done += (size_t)got;
+	if (got < 0) {
+		ret = errno;
+		free(*data);
+		*data = NULL;
+		goto out;
+	}
+	(*data)[done] = 0;
+	*size = done;
+out:
+	close(fd);
+	return ret;
+}
+
+/* Everything from a "BEGIN lsw" line to the next "END lsw" line is ours.  A block without its
+ * end is left alone: refusing to write is better than deleting somebody's entries. */
+static char *strip_block(const char *text, size_t size, size_t *out_size)
+{
+	size_t i = 0, used = 0;
+	char *out = malloc(size + 1);
+	int inside = 0;
+
+	if (!out) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	while (i < size) {
+		size_t start = i, end;
+
+		while (i < size && text[i] != '\n')
+			i++;
+		end = i;
+		if (i < size)
+			end = ++i;
+		if (!inside && !strncmp(text + start, DNS_MARK_BEGIN, strlen(DNS_MARK_BEGIN))) {
+			inside = 1;
+		} else if (inside && !strncmp(text + start, DNS_MARK_END, strlen(DNS_MARK_END))) {
+			inside = 0;
+		} else if (!inside) {
+			memcpy(out + used, text + start, end - start);
+			used += end - start;
+		}
+	}
+	if (inside) {
+		free(out);
+		errno = EINVAL;
+		return NULL;
+	}
+	out[used] = 0;
+	*out_size = used;
+	return out;
+}
+
+static void directory_of(const char *path, char *out, size_t size)
+{
+	char copy[PATH_MAX], *slash;
+
+	snprintf(copy, sizeof(copy), "%s", path);
+	if ((slash = strrchr(copy, '/'))) {
+		*slash = 0;
+		snprintf(out, size, "%s", *copy ? copy : "/");
+	} else {
+		snprintf(out, size, ".");
+	}
+}
+
+static int state_lock(const char *state, int *fd)
+{
+	char path[PATH_MAX];
+
+	snprintf(path, sizeof(path), "%s/lock", state);
+	if ((*fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
+		return errno;
+	if (flock(*fd, LOCK_EX)) {
+		int ret = errno;
+
+		close(*fd);
+		*fd = -1;
+		return ret;
+	}
+	return 0;
+}
+
+static int write_atomic(const char *path, const struct stat *st, const char *data, size_t size,
+                        char *note, size_t nnote)
+{
+	char dir[PATH_MAX], base[NAME_MAX + 1], *temp, *slash, copy[PATH_MAX];
+	size_t done = 0;
+	ssize_t written;
+	int fd, ret = 0;
+
+	snprintf(copy, sizeof(copy), "%.*s", (int)sizeof(copy) - 1, path);
+	if ((slash = strrchr(copy, '/'))) {
+		*slash = 0;
+		snprintf(dir, sizeof(dir), "%.*s", (int)sizeof(dir) - 1, *copy ? copy : "/");
+		snprintf(base, sizeof(base), "%.*s", (int)sizeof(base) - 1, slash + 1);
+	} else {
+		snprintf(dir, sizeof(dir), ".");
+		snprintf(base, sizeof(base), "%.*s", (int)sizeof(base) - 1, copy);
+	}
+	if (asprintf(&temp, "%s/.%s.lsw.XXXXXX", dir, base) < 0)
+		return ENOMEM;
+	if ((fd = mkstemp(temp)) == -1) {
+		ret = errno;
+		snprintf(note, nnote, "cannot write in %.200s: %.200s", dir, strerror(ret));
+		free(temp);
+		return ret;
+	}
+	if (fchmod(fd, st->st_mode & 07777) ||
+	    (geteuid() == 0 && fchown(fd, st->st_uid, st->st_gid))) {
+		ret = errno;
+		snprintf(note, nnote, "cannot set the permissions of %.200s: %.200s", temp,
+		         strerror(ret));
+		goto out;
+	}
+	while (done < size && (written = write(fd, data + done, size - done)) > 0)
+		done += (size_t)written;
+	if (done < size) {
+		ret = errno ? errno : EIO;
+		snprintf(note, nnote, "cannot write %.200s: %.200s", temp, strerror(ret));
+		goto out;
+	}
+	if (fsync(fd) || close(fd)) {
+		fd = -1;
+		ret = errno;
+		snprintf(note, nnote, "cannot write %.200s: %.200s", temp, strerror(ret));
+		goto out;
+	}
+	fd = -1;
+	if (rename(temp, path)) {
+		ret = errno;
+		snprintf(note, nnote, "cannot replace %.200s: %.200s", path, strerror(ret));
+		goto out;
+	}
+	free(temp);
+	return 0;
+out:
+	if (fd != -1)
+		close(fd);
+	unlink(temp);
+	free(temp);
+	return ret;
+}
+
+static void backup_write(const char *state, const char *data, size_t size)
+{
+	char path[PATH_MAX], *temp;
+	size_t done = 0;
+	ssize_t written;
+	int fd;
+
+	snprintf(path, sizeof(path), "%s/resolv.conf.orig", state);
+	if (!access(path, F_OK))
+		return;	/* the first one is the original */
+	if (asprintf(&temp, "%s.%d", path, (int)getpid()) < 0)
+		return;
+	if ((fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)) == -1) {
+		free(temp);
+		return;
+	}
+	while (done < size && (written = write(fd, data + done, size - done)) > 0)
+		done += (size_t)written;
+	if (close(fd) || done < size)
+		unlink(temp);
+	else
+		rename(temp, path);
+	free(temp);
+}
+
+static void backup_remove(const char *state)
+{
+	char path[PATH_MAX];
+
+	snprintf(path, sizeof(path), "%s/resolv.conf.orig", state);
+	unlink(path);
+}
+
+struct direct_entry {
+	char name[IF_NAMESIZE];
+	char servers[DNS_TEXT];
+	char search[DNS_TEXT];
+};
+
+static int direct_compare(const void *a, const void *b)
+{
+	return strcmp(((const struct direct_entry *)a)->name,
+	              ((const struct direct_entry *)b)->name);
+}
+
+/* The adapters whose servers are in the block, in a stable order. */
+static int direct_collect(const char *state, struct direct_entry *entries, int max)
+{
+	DIR *dir;
+	struct dirent *entry;
+	int count = 0;
+
+	if (!(dir = opendir(state)))
+		return 0;
+	while (count < max && (entry = readdir(dir))) {
+		struct dns_record record;
+		const char *iface;
+
+		if (strncmp(entry->d_name, "if-", 3) ||
+		    !valid_interface_name(iface = entry->d_name + 3))
+			continue;
+		if (!record_read(state, iface, &record) ||
+		    strcmp(record.mechanism, mechanism_name(DNS_RESOLVFILE)) || !record.applied)
+			continue;
+		snprintf(entries[count].name, sizeof(entries[count].name), "%s", iface);
+		snprintf(entries[count].servers, sizeof(entries[count].servers), "%s", record.servers);
+		snprintf(entries[count].search, sizeof(entries[count].search), "%s", record.search);
+		count++;
+	}
+	closedir(dir);
+	qsort(entries, count, sizeof(*entries), direct_compare);
+	return count;
+}
+
+static int direct_block(struct direct_entry *entries, int count, struct buffer *out)
+{
+	char servers[DNS_MAX][DNS_SERVER], search[DNS_MAX][DNS_DOMAIN];
+	char text[DNS_TEXT], *token, *save;
+	int nservers = 0, nsearch = 0, i, j;
+
+	for (i = 0; i < count; i++) {
+		snprintf(text, sizeof(text), "%s", entries[i].servers);
+		for (token = strtok_r(text, " ", &save); token; token = strtok_r(NULL, " ", &save)) {
+			for (j = 0; j < nservers && strcmp(servers[j], token); j++);
+			if (j == nservers && nservers < DNS_MAX)
+				snprintf(servers[nservers++], DNS_SERVER, "%s", token);
+		}
+	}
+	for (i = 0; i < count; i++) {
+		snprintf(text, sizeof(text), "%s", entries[i].search);
+		for (token = strtok_r(text, " ", &save); token; token = strtok_r(NULL, " ", &save)) {
+			if (token[0] == '~')	/* a routing domain of systemd */
+				continue;
+			for (j = 0; j < nsearch && strcmp(search[j], token); j++);
+			if (j == nsearch && nsearch < DNS_MAX)
+				snprintf(search[nsearch++], DNS_DOMAIN, "%s", token);
+		}
+	}
+	if (!nservers && !nsearch)
+		return 1;
+	if (!buffer_append(out, DNS_MARK_BEGIN " (managed by bju-net; do not edit)\n"))
+		return 0;
+	for (i = 0; i < nservers; i++)
+		if (!buffer_append(out, "nameserver ") || !buffer_append(out, servers[i]) ||
+		    !buffer_append(out, "\n"))
+			return 0;
+	if (nsearch) {
+		if (!buffer_append(out, "search"))
+			return 0;
+		for (i = 0; i < nsearch; i++)
+			if (!buffer_append(out, " ") || !buffer_append(out, search[i]))
+				return 0;
+		if (!buffer_append(out, "\n"))
+			return 0;
+	}
+	return buffer_append(out, DNS_MARK_END "\n");
+}
+
+/* Rewrites the block from the records; with none left, the rest of the file is the original. */
+static int direct_recompute(const char *state, const char *conf, char *note, size_t nnote)
+{
+	struct direct_entry entries[64];
+	struct buffer content = { 0 }, block = { 0 };
+	char dir[PATH_MAX], *current = NULL, *base = NULL;
+	size_t current_size = 0, base_size = 0;
+	struct stat st;
+	int count, lock = -1, ret = 0;
+
+	note[0] = 0;
+	if (!state[0]) {
+		snprintf(note, nnote, "%.200s: there is no state directory to remember a block", conf);
+		return ENOTSUP;
+	}
+	if ((ret = state_lock(state, &lock))) {
+		snprintf(note, nnote, "cannot lock %.200s: %.200s", state, strerror(ret));
+		return ret;
+	}
+	if (lstat(conf, &st)) {
+		ret = errno;
+		snprintf(note, nnote, "%.200s: %.200s", conf, strerror(ret));
+		goto out;
+	}
+	if (S_ISLNK(st.st_mode)) {
+		snprintf(note, nnote, "%.200s is a symbolic link, which another resolver owns", conf);
+		ret = ENOTSUP;
+		goto out;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		snprintf(note, nnote, "%.200s is not a regular file", conf);
+		ret = ENOTSUP;
+		goto out;
+	}
+	if ((ret = read_file(conf, &current, &current_size))) {
+		snprintf(note, nnote, "%.200s: %.200s", conf, strerror(ret));
+		goto out;
+	}
+	if (!(base = strip_block(current, current_size, &base_size))) {
+		ret = errno ? errno : ENOMEM;
+		if (ret == EINVAL)
+			snprintf(note, nnote, "%.200s has a lsw block without its end, so it is "
+			         "left alone", conf);
+		else
+			snprintf(note, nnote, "%.200s: %.200s", conf, strerror(ret));
+		goto out;
+	}
+	count = direct_collect(state, entries, 64);
+	if (count && !direct_block(entries, count, &block)) {
+		ret = ENOMEM;
+		goto out;
+	}
+	if (!buffer_append(&content, count ? block.data : "") || !buffer_append(&content, base)) {
+		ret = ENOMEM;
+		goto out;
+	}
+	if (content.len == current_size && !memcmp(content.data, current, current_size)) {
+		ret = 0;	/* nothing to write, so no permission is needed either */
+		goto out;
+	}
+	if (access(conf, W_OK)) {
+		snprintf(note, nnote, "%.200s is not writable", conf);
+		ret = EACCES;
+		goto out;
+	}
+	directory_of(conf, dir, sizeof(dir));
+	if (access(dir, W_OK)) {
+		snprintf(note, nnote, "%.200s is not writable", dir);
+		ret = EACCES;
+		goto out;
+	}
+	if ((ret = write_atomic(conf, &st, content.data, content.len, note, nnote)))
+		goto out;
+	if (count)
+		backup_write(state, base, base_size);
+	else
+		backup_remove(state);
+out:
+	if (lock != -1)
+		close(lock);
+	free(content.data);
+	free(block.data);
+	free(base);
+	free(current);
+	return ret;
+}
+
+static int dns_remove(const char *iface, const char *state, const char *conf, int previous,
+                      char *note, size_t nnote)
+{
+	char tool[PATH_MAX];
+	int first = 0, ret;
+
+	note[0] = 0;
+	switch (previous) {
+	case DNS_RESOLVECTL:
+		if (!resolvectl_path(tool, sizeof(tool))) {
+			snprintf(note, nnote, "resolvectl is gone, so its entry cannot be removed");
+			return ENOENT;
+		}
+		return resolvectl_apply(tool, iface, NULL, 1, note, nnote);
+	case DNS_RESOLVCONF:
+		if (!resolvconf_path(tool, sizeof(tool))) {
+			snprintf(note, nnote, "resolvconf is gone, so its entry cannot be removed");
+			return ENOENT;
+		}
+		return resolvconf_apply(tool, iface, NULL, 1, note, nnote);
+	case DNS_RESOLVFILE:
+		record_delete(state, iface);
+		return direct_recompute(state, conf, note, nnote);
+	default:
+		break;
+	}
+	/* nothing was recorded: take it back from all of them, as far as they are here */
+	if (resolvectl_path(tool, sizeof(tool))) {
+		if ((ret = resolvectl_apply(tool, iface, NULL, 1, note, nnote)) && !first)
+			first = ret;
+	}
+	if (resolvconf_path(tool, sizeof(tool))) {
+		if ((ret = resolvconf_apply(tool, iface, NULL, 1, note, nnote)) && !first)
+			first = ret;
+	}
+	if (state[0] && (ret = direct_recompute(state, conf, note, nnote)) && !first)
+		first = ret;
+	return first;
+}
+
+/* The servers and domains of a record, for a removal that failed and has to keep them. */
+static void config_from_record(const struct dns_record *record, struct dns_config *cfg)
+{
+	char text[DNS_TEXT], *token, *save;
+
+	memset(cfg, 0, sizeof(*cfg));
+	snprintf(text, sizeof(text), "%.*s", DNS_TEXT - 1, record->servers);
+	for (token = strtok_r(text, " ", &save); token && cfg->nservers < DNS_MAX;
+	     token = strtok_r(NULL, " ", &save))
+		snprintf(cfg->servers[cfg->nservers++], DNS_SERVER, "%.*s", DNS_SERVER - 1, token);
+	snprintf(text, sizeof(text), "%.*s", DNS_TEXT - 1, record->search);
+	for (token = strtok_r(text, " ", &save); token && cfg->nsearch < DNS_MAX;
+	     token = strtok_r(NULL, " ", &save))
+		snprintf(cfg->search[cfg->nsearch++], DNS_DOMAIN, "%.*s", DNS_DOMAIN - 1, token);
+}
+
 static int set_dns(int argc, char **argv)
 {
-	char name[IF_NAMESIZE], *args[40];
-	unsigned int index = get_interface();
-	struct address addr;
-	int ret, count = 3;
+	char iface[IF_NAMESIZE], state[PATH_MAX], tool[PATH_MAX], conf[PATH_MAX];
+	char note[DNS_REASON], reason[2 * DNS_REASON] = "";
+	struct dns_config cfg;
+	struct dns_record previous;
+	int has_previous, remove, ret, applied = 0, chosen = DNS_NONE, last = ENOTSUP;
 
-	if (!if_indextoname(index, name))
-		return errno;
-	if (argc > 32)
+	if (!parse_dns_arguments(argc, argv, &cfg))
 		return usage();
-	args[0] = "resolvectl";
-	args[2] = name;
+	if (dns_interface_name(iface, sizeof(iface)))
+		return usage();
+	if (!state_dir(state, sizeof(state)))
+		state[0] = 0;
+	resolv_conf_path(conf, sizeof(conf));
+	has_previous = state[0] && record_read(state, iface, &previous);
+	remove = !cfg.nservers && !cfg.nsearch;
 
-	args[1] = "dns";
-	for (; argc && strcmp(argv[0], "search"); argc--, argv++) {
-		if (!parse_address(argv[0], &addr, 0))
-			return usage();
-		args[count++] = argv[0];
-	}
-	if (count == 3)
-		args[count++] = "";	/* no longer any */
-	args[count] = NULL;
-	ret = run_resolvectl(args);
-	if (ret)
+	if (remove) {
+		int previous_mechanism = has_previous ? mechanism_id(previous.mechanism) : DNS_NONE;
+
+		ret = dns_remove(iface, state, conf, previous_mechanism, note, sizeof(note));
+		if (!ret) {
+			record_delete(state, iface);
+		} else if (state[0] && has_previous) {
+			/* they are still there: keep what they were, so that status can say so */
+			struct dns_config old;
+
+			config_from_record(&previous, &old);
+			record_write(state, iface, mechanism_name(previous_mechanism), 0, &old,
+			             note);
+		}
 		return ret;
-
-	args[1] = "domain";
-	for (count = 3; argc > 1; argc--, argv++) {
-		if (!is_domain(argv[1]))
-			return usage();
-		args[count++] = argv[1];
 	}
-	if (count == 3)
-		args[count++] = "";
-	args[count] = NULL;
-	return run_resolvectl(args);
+
+	/* 1. systemd-resolved */
+	if (resolvectl_path(tool, sizeof(tool))) {
+		ret = resolvectl_apply(tool, iface, &cfg, 0, note, sizeof(note));
+		if (!ret) {
+			chosen = DNS_RESOLVECTL;
+			applied = 1;
+		} else {
+			reason_add(reason, sizeof(reason), note);
+			last = ret;
+		}
+	} else {
+		reason_add(reason, sizeof(reason), "resolvectl is not installed");
+	}
+
+	/* 2. openresolv */
+	if (!applied) {
+		if (resolvconf_path(tool, sizeof(tool))) {
+			ret = resolvconf_apply(tool, iface, &cfg, 0, note, sizeof(note));
+			if (!ret) {
+				chosen = DNS_RESOLVCONF;
+				applied = 1;
+			} else {
+				reason_add(reason, sizeof(reason), note);
+				last = ret;
+			}
+		} else {
+			reason_add(reason, sizeof(reason), "resolvconf is not installed");
+		}
+	}
+
+	/* 3. a marked block in /etc/resolv.conf */
+	if (!applied) {
+		if (state[0]) {
+			/* the block is computed from the records, so this adapter has to be in them */
+			record_write(state, iface, mechanism_name(DNS_RESOLVFILE), 1, &cfg, "");
+			ret = direct_recompute(state, conf, note, sizeof(note));
+			if (!ret) {
+				chosen = DNS_RESOLVFILE;
+				applied = 1;
+			} else {
+				reason_add(reason, sizeof(reason), note);
+				last = ret;
+			}
+		} else {
+			reason_add(reason, sizeof(reason),
+			           "there is no state directory for a marked block");
+		}
+	}
+
+	if (applied) {
+		int previous_mechanism = has_previous ? mechanism_id(previous.mechanism) : DNS_NONE;
+
+		if (state[0])
+			record_write(state, iface, mechanism_name(chosen), 1, &cfg, note);
+		if (previous_mechanism && previous_mechanism != chosen) {
+			switch (previous_mechanism) {
+			case DNS_RESOLVECTL:
+				if (resolvectl_path(tool, sizeof(tool)))
+					resolvectl_apply(tool, iface, NULL, 1, note, sizeof(note));
+				break;
+			case DNS_RESOLVCONF:
+				if (resolvconf_path(tool, sizeof(tool)))
+					resolvconf_apply(tool, iface, NULL, 1, note, sizeof(note));
+				break;
+			case DNS_RESOLVFILE:
+				direct_recompute(state, conf, note, sizeof(note));
+				break;
+			}
+		}
+		return 0;
+	}
+
+	if (state[0])
+		record_write(state, iface, mechanism_name(DNS_NONE), 0, &cfg, reason);
+	return last;
 }
 
 int send_files(const int *fds, unsigned int count)
@@ -602,6 +1683,8 @@ int main(int argc, char **argv)
 	};
 	unsigned int i;
 
+	/* a helper may exit before it has read what it was given; see run_tool */
+	signal(SIGPIPE, SIG_IGN);
 	for (i = 0; argc > 1 && i < sizeof(commands) / sizeof(commands[0]); i++)
 		if (!strcmp(argv[1], commands[i].name)) {
 			if ((!strcmp(argv[1], "frames") || !strcmp(argv[1], "capture") ||
