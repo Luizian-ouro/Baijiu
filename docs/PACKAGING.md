@@ -157,9 +157,10 @@ release's guard checks all three.
 The kernel module is not built by the package build: `make install` stops
 after the staging install when `DESTDIR` is set.  `baijiu-dkms` installs the
 sources and its `postinst` registers them with DKMS, which builds `lsw.ko` for
-the running kernel and for each kernel installed later.  The module is
-optional — without headers, or without DKMS, the package still installs and
-programs still run, through Wine's own paths.
+every installed kernel whose headers are there, and for a kernel installed
+later once its headers are.  The module is optional — a kernel without headers
+gets none, and without DKMS the package still installs and programs still run,
+through Wine's own paths.
 
 `lsw-net` gets no capabilities from the package, as on Arch: a package cannot
 know which group should have them, and members of that group, and every
