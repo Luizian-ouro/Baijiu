@@ -1,7 +1,7 @@
 #!/bin/sh
 # The source tarball of a release: a git archive of one commit, with a fixed
 # top-level directory, the commit's own timestamps and no gzip timestamp, so
-# that the same commit makes the same bytes on any machine.
+# that the same commit makes the same bytes with the same git and gzip.
 #
 #   source-tarball.sh [--out DIR] [REF]
 #

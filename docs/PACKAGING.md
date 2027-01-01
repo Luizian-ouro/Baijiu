@@ -137,15 +137,25 @@ by hand.
 | file in the release | what it is | built by |
 | --- | --- | --- |
 | `baijiu-0.1.0-x86_64.tar.zst` and its `.sha256` | the portable bundle | the `portable` job of `release.yml` |
-| `baijiu-0.1.0.tar.gz` | the source of that tag | the `source` job, from `scripts/source-tarball.sh` |
+| `baijiu-0.1.0.tar.gz` and its `.sha256` | the source of that tag | the `source` job, from `scripts/source-tarball.sh` |
 | `baijiu-0.1.0-1-x86_64.pkg.tar.zst`, `baijiu-dkms-0.1.0-1-x86_64.pkg.tar.zst` | the Arch packages | `packaging-arch.yml`, called as a reusable workflow |
-| `baijiu_0.1.0_amd64.deb` | the Debian package, built on Debian 12 | `packaging-debian.yml`, called as a reusable workflow |
-| `SHA256SUMS` | the digest of every file above | the `release` job |
+| `baijiu_0.1.0_amd64.deb`, `baijiu-dkms_0.1.0_amd64.deb`, and the `.buildinfo` and `.changes` of the build | the Debian packages, built on Debian 12 | `packaging-debian.yml`, called as a reusable workflow |
+| `SHA256SUMS` | the digest of every other file above | the `release` job |
 
-The first job is a guard: a tag that is not `v$(cat VERSION)` stops the run
-before anything is built, and so does a `pkgver` in `packaging/arch/PKGBUILD`
-that is not the version.  The tag and the version are one fact, and a release
-named one and holding the other cannot be taken back.
+The release job gathers all of them and goes no further unless each is there
+once: a `.deb` of each name, an Arch package of each name, one source tarball,
+one portable bundle, and the two `.sha256` the tarballs carry.  A missing kind
+fails the run with the name of the file it wanted, and so does a file that no
+artifact should carry.
+
+The first job is a guard, and it stops the run before anything is built when
+the facts disagree:
+
+* the tag must be `v$(cat VERSION)`;
+* `pkgver` in `packaging/arch/PKGBUILD`, and the version on the first line of
+  `debian/changelog`, must be that same version;
+* the tag's commit must be in `main`: a release is cut from what has passed
+  every check, not from a branch that was tagged.
 
 ### The bundle a release carries
 
@@ -153,35 +163,43 @@ The `portable` job builds it from the pinned sources (`make fetch`, then
 `make tools wine d3d kmdf`), so the bundle has DXVK, vkd3d-proton, dxvk-nvapi
 and the driver framework, and the two `unix*.exe` that `make` does not build.
 It installs that build with `make install DESTDIR=<staging>` — the same staged
-install the Arch package uses, so no root and no module: a runner has no
-kernel headers for the kernel it runs, and a bundle cannot load a module
-anyway — and then runs
+install the Arch and Debian packages use, so no root and no module: a runner
+has no kernel headers for the kernel it runs, and a bundle cannot load a
+module anyway.  Its build dependencies are the Debian package's, down to the
+`-posix` flavours of mingw, so this is the Wine the `.deb` carries too.
+
+Then it makes the tarball with
 
 ```sh
 scripts/package-portable.sh --stage <staging>/opt/lsw/current --out dist
 ```
 
-Before the tarball becomes an artifact, `tests/package.sh` takes it the way a
-user would: install it under a temporary home, run `wine cmd /c exit` through
-the installed command, uninstall it.  A release whose bundle does not run is
-not a release.
+and tests the artifact itself rather than the tree it came from: unpack
+`baijiu-0.1.0-x86_64.tar.zst`, install it for a user under a temporary home
+with its own `install.sh`, run `wine cmd /c exit` through the command it
+installed, uninstall it, and check that the version and the command are gone.
+A release whose bundle does not run is not a release.
 
 What it is built on decides what it runs on: the job is `ubuntu-24.04`, so the
 bundle carries that distribution's sonames; see Compatibility above.
 
 The source tarball is a `git archive` of the tag with a fixed top-level
 directory, the commit's own timestamps and `gzip -n`, so the same commit gives
-the same bytes.  The job builds it twice and compares them.
+the same bytes.  The run builds it twice and compares the two, and records the
+git and gzip it used in the run's summary: another git or gzip could order or
+compress differently, and then those versions are what say so.
 
 ### Rehearsing one
 
 `workflow_dispatch` builds all four artifacts, writes `SHA256SUMS` and keeps
 them as the run's `baijiu-release` artifact, and publishes nothing: the
 `dry_run` input is true by default.  A manual run on a tag with `dry_run` set
-to false publishes, the same as pushing the tag.
+to false publishes, the same as pushing the tag.  On a branch, the source
+tarball is of that commit and not of whatever tag `VERSION` happens to name.
 
-Re-running a tag that has a release replaces its assets instead of failing, so
-a run that went wrong after the release had been made can be repeated.
+Re-running a tag that has a release replaces its assets with the run's, and
+deletes any asset the run did not build, instead of failing: a run that went
+wrong after the release had been made can be repeated.
 
 ### By hand
 
