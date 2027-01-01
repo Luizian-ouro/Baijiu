@@ -147,8 +147,13 @@ check "the licences are put where the Arch package puts them" grep -q \
 # they remove and add, and they take it from the package rather than repeat it:
 # a literal would go stale at the first version bump and stop the module being
 # built, silently.
-for s in baijiu-dkms.postinst baijiu-dkms.prerm; do
+for s in baijiu.postinst baijiu.postrm baijiu-dkms.postinst baijiu-dkms.postrm \
+	 baijiu-dkms.prerm; do
 	check "$s is executable" test -x "$debian/$s"
+	check "$s is a POSIX shell script that parses" sh -n "$debian/$s"
+	check "$s ends with #DEBHELPER#" grep -q '^#DEBHELPER#$' "$debian/$s"
+done
+for s in baijiu-dkms.postinst baijiu-dkms.prerm; do
 	check "$s takes the version from the package" grep -q \
 		"dpkg-query -W -f '\${Version}' baijiu-dkms" "$debian/$s"
 	check "$s does not repeat the version" sh -c \
@@ -164,13 +169,45 @@ check "dkms.conf is generated for this version" grep -q '^PACKAGE_VERSION="@VERS
 check "and for the same module" grep -q '^PACKAGE_NAME="lsw"$' "$top/packaging/dkms.conf.in"
 check "the prerm removes the module before the sources go" grep -q \
 	'dkms remove' "$debian/baijiu-dkms.prerm"
-check "the postinst does not fail without headers" grep -q \
-	'there are no headers' "$debian/baijiu-dkms.postinst"
-check "the module is loaded at boot" test -s "$top/packaging/modules-load.conf"
-check "baijiu's postinst is executable" test -x "$debian/baijiu.postinst"
-check "baijiu's postrm is executable" test -x "$debian/baijiu.postrm"
-check "baijiu-dkms's postrm is executable" test -x "$debian/baijiu-dkms.postrm"
+check "the postinst builds for every kernel, not only this one" grep -q \
+	'/lib/modules/\*/build' "$debian/baijiu-dkms.postinst"
+check "the module is loaded at boot, as a bare name" grep -qx 'lsw' \
+	"$top/packaging/modules-load.conf"
 
+# A maintainer script that fails takes the package install with it, and the
+# module is optional: with no dkms to call and no headers to build against, the
+# postinst and the prerm have to say so and still succeed.  They run under a PATH
+# of their own -- a dpkg-query that answers, grep and uname, and no dkms -- so
+# `command -v dkms' fails as it does in a chroot, whatever this machine has.
+with_stub_path() {	# command...
+	local stub rc=0 p
+
+	stub=$(mktemp -d) || return 1
+	printf '#!/bin/sh\necho 0.1.0\n' > "$stub/dpkg-query"
+	printf '#!/bin/sh\necho 6.1.0-lsw-test\n' > "$stub/uname"
+	chmod +x "$stub/dpkg-query" "$stub/uname" || { rm -rf "$stub"; return 1; }
+	for p in grep cat; do
+		p=$(command -v "$p") || continue
+		# an alias is not a file to link to, and these scripts only need the
+		# tools that are really there
+		case $p in
+		/*) ln -s "$p" "$stub/$p" 2>/dev/null ;;
+		esac
+	done
+	PATH=$stub "$@" || rc=$?
+	rm -rf "$stub"
+	return $rc
+}
+check "the postinst installs with no dkms" with_stub_path /bin/sh -e \
+	"$debian/baijiu-dkms.postinst" configure 0.0.0
+check "and with no dkms on a fresh install" with_stub_path /bin/sh -e \
+	"$debian/baijiu-dkms.postinst" configure
+check "the prerm removes with no dkms" with_stub_path /bin/sh -e \
+	"$debian/baijiu-dkms.prerm" remove
+check "and on an upgrade" with_stub_path /bin/sh -e \
+	"$debian/baijiu-dkms.prerm" upgrade 0.0.0
+check "the postinst with no readable version still succeeds" \
+	env PATH=/nonexistent /bin/sh -e "$debian/baijiu-dkms.postinst" configure
 check "debian/rules is executable" test -x "$debian/rules"
 check "debian/rules refuses a version that is not the changelog's" grep -q \
 	'\$(error VERSION is' "$debian/rules"
@@ -191,14 +228,39 @@ check "it runs the packaging test" grep -q 'tests/packaging/debian.sh' "$workflo
 check "it fetches the sources" grep -q 'make fetch' "$workflow"
 check "it builds with dpkg-buildpackage" grep -q 'dpkg-buildpackage -b' "$workflow"
 
-# The dependencies of the workflow and of debian/control are one list.
+# The dependencies of the workflow and of debian/control are one list: the
+# workflow installs what the control file builds with, and a Build-Depends that
+# it does not install is a warning, because dpkg-buildpackage will refuse the
+# build over it anyway.
 build_depends=" $(field Build-Depends | tr ',' ' ') "
-for p in $(workflow_packages); do
+installed=" $(workflow_packages | tr '\n' ' ') "
+for p in $installed; do
 	case $p in
 	debhelper|dpkg-dev) continue ;;	# debhelper-compat brings them
 	esac
 	check "debian/control builds with $p" sh -c \
 		"case \"\$1\" in *\" $p \"*) exit 0 ;; esac; exit 1" sh "$build_depends"
 done
+for p in $(field Build-Depends | tr ',' '\n' | tr -d ' \t' | grep -v '^$'); do
+	case $p in
+	debhelper-compat*) continue ;;	# the workflow installs debhelper
+	esac
+	case $installed in
+	*" $p "*) ;;
+	*) echo "WARN the workflow does not install $p, which debian/control builds with" >&2 ;;
+	esac
+done
+
+# The release is what runs all of this, so it has to name the workflow and the
+# artifact it downloads, or the packages are built and never used.
+release=$top/.github/workflows/release.yml
+if [ -f "$release" ]; then
+	check "the release calls this workflow" grep -q \
+		'\./\.github/workflows/packaging-debian\.yml' "$release"
+	check "and downloads baijiu-deb" sh -c \
+		"grep -B3 \"name: baijiu-deb\" '$release' | grep -q download-artifact"
+else
+	echo "SKIP there is no release workflow to check the contract with"
+fi
 
 exit $status
