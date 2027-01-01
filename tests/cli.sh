@@ -119,11 +119,16 @@ cat > "$tmp_bin/modinfo" <<'EOF'
 printf '%s\n' "${LSW_TEST_SIGNER:-}"
 exit 0
 EOF
-# the question doctor asks about the signing key, answered from the environment
+# the questions doctor asks about the signing key, answered from the environment
 cat > "$tmp_bin/mokutil" <<'EOF'
 #!/bin/sh
 case "$1" in
---test-key) echo "$2 ${LSW_TEST_ENROLMENT:-is not enrolled}" ;;
+--test-key)
+	if [ "$2" = "--mokx" ]; then
+		echo "$3 ${LSW_TEST_MOKX:-is not enrolled}"
+	else
+		echo "$2 ${LSW_TEST_ENROLMENT:-is not enrolled}"
+	fi ;;
 *) exit 1 ;;
 esac
 exit 0
@@ -262,11 +267,16 @@ check "the JSON is one line" test "$("$lsw" doctor --json | wc -l)" = 1
 # this test says it should.  The kernel is the real one: doctor looks for the
 # module of the kernel that runs.
 export LSW_EFI=$tmp/efi LSW_MODULES_DIR=$tmp/modules LSW_LOCKDOWN=$tmp/lockdown \
-	LSW_MOK_CERT=$tmp/mok.pub
+	LSW_SIG_ENFORCE=$tmp/sig_enforce LSW_MOK_CERT=$tmp/mok.pub
 sbvar=$LSW_EFI/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 module=$LSW_MODULES_DIR/$(uname -r)/updates/dkms/lsw.ko
-mkdir -p "$LSW_EFI/efivars" "${module%/*}" "$tmp/empty"
+ubuntu_cert=$tmp/shim-signed/mok/MOK.der
+mkdir -p "$LSW_EFI/efivars" "${module%/*}" "$tmp/empty" "${ubuntu_cert%/*}" \
+	"$tmp/no-mokutil" "$tmp/efi-no-efivars"
 : > "$LSW_MOK_CERT"
+: > "$ubuntu_cert"
+cp "$tmp_bin/modinfo" "$tmp/no-mokutil/modinfo"
+chmod 755 "$tmp/no-mokutil/modinfo"
 
 secure_boot() {	# 1 or 0
 	printf '\006\000\000\000' > "$sbvar"
@@ -277,12 +287,18 @@ lockdown() {	# the level in force, as /sys/kernel/security/lockdown shows it
 	printf '[%s] none integrity confidentiality\n' "$1" > "$LSW_LOCKDOWN"
 }
 
-module_file() {	# signed|unsigned|compressed
-	rm -f "$module" "$module.zst"
+sig_enforce() {	# Y or N, as /sys/module/module/parameters/sig_enforce shows it
+	printf '%s\n' "$1" > "$LSW_SIG_ENFORCE"
+}
+
+module_file() {	# signed|unsigned|compressed|compressed-gz|compressed-xz
+	rm -f "$module" "$module.zst" "$module.gz" "$module.xz"
 	case $1 in
 	signed) printf 'ELF~Module signature appended~\n' > "$module" ;;
 	unsigned) head -c 64 /dev/zero > "$module" ;;
 	compressed) printf 'ELF~Module signature appended~\n' > "$module.zst" ;;
+	compressed-gz) printf 'ELF~Module signature appended~\n' > "$module.gz" ;;
+	compressed-xz) printf 'ELF~Module signature appended~\n' > "$module.xz" ;;
 	esac
 }
 
@@ -298,6 +314,7 @@ signing_is() {	# level text [NAME=VALUE...]
 
 secure_boot 0
 lockdown none
+sig_enforce N
 module_file unsigned
 check "without Secure Boot a signature is not needed" \
 	signing_is ok "Secure Boot is off, so lsw.ko need not be signed"
@@ -316,9 +333,48 @@ module_file signed
 check "a signed module that is not enrolled names the command" \
 	signing_is warn "not enrolled: sudo mokutil --import $LSW_MOK_CERT, then reboot" \
 	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is not enrolled"
+check "an Ubuntu signer names MOK.der, not the dkms key" \
+	signing_is warn "not enrolled: sudo mokutil --import $ubuntu_cert, then reboot" \
+	LSW_MOK_CERT="$ubuntu_cert" LSW_TEST_SIGNER="workstation Secure Boot Module Signature key" \
+	LSW_TEST_ENROLMENT="is not enrolled"
 check "a signed module whose key is enrolled is fine" \
 	signing_is ok "whose key is enrolled" \
 	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is already enrolled"
+check "an enrolled Ubuntu key is fine" \
+	signing_is ok "whose key is enrolled" \
+	LSW_MOK_CERT="$ubuntu_cert" LSW_TEST_SIGNER="workstation Secure Boot Module Signature key" \
+	LSW_TEST_ENROLMENT="is already enrolled"
+check "a key in the firmware db is enrolled" \
+	signing_is ok "whose key is enrolled" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is already in db"
+check "a key in the built-in keyring is enrolled" \
+	signing_is ok "whose key is enrolled" \
+	LSW_TEST_SIGNER="DKMS module signing key" \
+	LSW_TEST_ENROLMENT="is already in the built-in trusted keyring"
+check "a key whose enrolment is pending is said to be pending" \
+	signing_is warn "whose key is pending enrolment: reboot and confirm it in MokManager" \
+	LSW_TEST_SIGNER="DKMS module signing key" \
+	LSW_TEST_ENROLMENT="is already in the enrollment request"
+check "a key blocked in dbx is refused" \
+	signing_is fail "whose key is blocked (dbx or MokListX)" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is blocked in dbx"
+check "a key blocked in MokListX is refused" \
+	signing_is fail "whose key is blocked (dbx or MokListX)" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is blocked in MokListX"
+check "a key in the MokX revocation list is refused too" \
+	signing_is fail "whose key is blocked (dbx or MokListX)" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is not enrolled" \
+	LSW_TEST_MOKX="is already in MokListX"
+check "a missing mokutil is named when the signer is known" \
+	signing_is warn "mokutil is not installed" \
+	PATH="$tmp/no-mokutil" LSW_TEST_SIGNER="DKMS module signing key"
+odd_cert="$tmp/cert dir/MOK.der"
+mkdir -p "${odd_cert%/*}"
+: > "$odd_cert"
+check "the suggested import command quotes a path with a space" \
+	signing_is warn "sudo mokutil --import '$odd_cert', then reboot" \
+	LSW_MOK_CERT="$odd_cert" LSW_TEST_SIGNER="workstation Secure Boot Module Signature key" \
+	LSW_TEST_ENROLMENT="is not enrolled"
 check "another key is not one that bju can look up" \
 	signing_is warn "whether the kernel trusts that key is not visible here" \
 	LSW_TEST_SIGNER="CN=a key of the administrator"
@@ -332,21 +388,56 @@ check "kmod's answer that there is no signer is believed, whatever the file" \
 	signing_is fail "Secure Boot is on and lsw.ko is not signed"
 check "without kmod the inside of a compressed module is not readable" \
 	signing_is warn "cannot see the signature of the compressed lsw.ko" PATH="$tmp/empty"
-rm -f "$module.zst"
+module_file compressed-gz
+check "a .gz module is found and its signature read through kmod" \
+	signing_is ok "whose key is enrolled" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is already enrolled"
+module_file compressed-xz
+check "a .xz module is found and its signature read through kmod" \
+	signing_is ok "whose key is enrolled" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is already enrolled"
+rm -f "$module.zst" "$module.gz" "$module.xz"
 
 # efivarfs that nobody but root reads, and no mokutil to read it instead
 rm -f "$sbvar"
 module_file signed
 check "an unreadable EFI variable is said to be unreadable" \
 	signing_is warn "cannot tell whether Secure Boot is on" PATH="$tmp/empty"
+lockdown none
 check "and without EFI firmware there is no Secure Boot" \
 	signing_is ok "Secure Boot is off" LSW_EFI="$tmp/no-efi"
+check "an EFI directory without efivars cannot tell" \
+	signing_is warn "cannot tell whether Secure Boot is on" LSW_EFI="$tmp/efi-no-efivars"
+
+# Secure Boot off is not enough when lockdown or module.sig_enforce still
+# refuses an unsigned module
+secure_boot 0
+lockdown integrity
+sig_enforce N
+module_file unsigned
+check "Secure Boot off with lockdown integrity still refuses an unsigned module" \
+	signing_is fail "Secure Boot is off, but module signatures are enforced (lockdown=integrity) and lsw.ko is not signed; modprobe lsw is refused"
+lockdown none
+sig_enforce Y
+check "Secure Boot off with module.sig_enforce refuses an unsigned module" \
+	signing_is fail "Secure Boot is off, but module signatures are enforced (module.sig_enforce=1) and lsw.ko is not signed; modprobe lsw is refused"
+lockdown integrity
+sig_enforce N
+module_file signed
+check "Secure Boot off with lockdown integrity checks the signing key" \
+	signing_is warn "Secure Boot is off, but module signatures are enforced (lockdown=integrity); lsw.ko is signed by \"DKMS module signing key\", whose key is not enrolled" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is not enrolled"
+sig_enforce N
+lockdown none
 
 secure_boot 1
-lockdown none
 module_file unsigned
 check "a kernel that is not locked down takes an unsigned module" \
 	signing_is warn "the kernel is not locked down, so an unsigned lsw.ko loads"
+sig_enforce Y
+check "module.sig_enforce refuses an unsigned module even without lockdown" \
+	signing_is fail "Secure Boot is on and lsw.ko is not signed; modprobe lsw is refused"
+sig_enforce N
 
 # a module the kernel has already taken needs no enrolment; /dev/null opens,
 # which is all that doctor asks of the device node
@@ -354,7 +445,31 @@ lockdown integrity
 module_file signed
 check "a module that is loaded was taken, whatever signed it" \
 	signing_is ok "and the kernel took it" \
-	LSW_DEVICE=/dev/null LSW_TEST_SIGNER="DKMS module signing key"
+	LSW_DEVICE=/dev/null LSW_TEST_SIGNER="CN=a key of the administrator"
+
+# an unsigned module does not pass just because the device node is there
+module_file unsigned
+check "an unsigned module is refused even if it looks loaded" \
+	signing_is fail "Secure Boot is on and lsw.ko is not signed; modprobe lsw is refused" \
+	LSW_DEVICE=/dev/null
+
+# a signer with a newline and control characters stays on one line, in text
+# and in JSON
+module_file signed
+bad_signer=$(printf 'bad\nkey\001"\\')
+check "a control character in the signer stays on one line" sh -c '
+	out=$(LSW_TEST_SIGNER=$2 "$1" doctor)
+	[ "$(printf "%s\n" "$out" | wc -l)" = 13 ] || exit 1
+	printf "%s\n" "$out" | grep -qF "signed by \"bad?key?"' sh "$lsw" "$bad_signer"
+check "doctor --json with a control character in the signer is valid JSON" sh -c '
+	out=$(LSW_TEST_SIGNER=$2 "$1" doctor --json)
+	[ "$(printf "%s\n" "$out" | wc -l)" = 1 ] || exit 1
+	printf "%s\n" "$out" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+s = [c for c in d[\"checks\"] if c[\"name\"] == \"signing\"][0]
+assert \"bad?key?\" in s[\"detail\"], s[\"detail\"]
+"' sh "$lsw" "$bad_signer"
 
 # ---- the session ----------------------------------------------------
 

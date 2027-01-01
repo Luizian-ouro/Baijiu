@@ -32,7 +32,8 @@ and loads it at boot through `/usr/lib/modules-load.d/lsw.conf`.  With it,
 - `prepare()` fetches DXVK, vkd3d-proton, dxvk-nvapi and their submodules from
   the network.  The archives are declared in `source=()` and verified against
   `versions.sh`; a fully offline build would declare the submodule pins too.
-- Secure Boot: `dkms` signs the module with the key it makes on the machine
+- Secure Boot: when the kernel configuration has `CONFIG_MODULE_SIG_HASH`, `dkms`
+  signs the module with the key it makes on the machine
   (`/var/lib/dkms/mok.key`, certificate `mok.pub`), and enrols nothing.  Import
   the certificate once with `sudo mokutil --import /var/lib/dkms/mok.pub`,
   choose a password, and confirm the enrolment in MokManager at the next boot;

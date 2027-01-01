@@ -2884,13 +2884,15 @@ static int check_module(char *detail, size_t size)
  * Secure Boot does not test the module itself: with it on, the kernel locks
  * itself down, and a locked-down kernel refuses a module whose signature it
  * cannot verify.  DKMS signs lsw.ko while it builds it, with a key that it
- * makes on the machine (/var/lib/dkms/mok.key, unless /etc/dkms/framework.conf
- * names another), and enrols nothing: the public half has to be imported with
- * mokutil and approved in MokManager at the next boot.  Until then modprobe
- * says "Operation not permitted", which does not say why.
+ * makes on the machine: /var/lib/dkms/mok.key on Debian 12 and Arch, and
+ * /var/lib/shim-signed/mok/MOK.priv on Ubuntu 24.04, where
+ * update-secureboot-policy makes the key and, when it has just made it, asks
+ * to enrol it.  Otherwise the public half has to be imported with mokutil and
+ * approved in MokManager at the next boot.  Until then modprobe says
+ * "Operation not permitted", which does not say why.
  *
- * LSW_EFI, LSW_MODULES_DIR, LSW_LOCKDOWN and LSW_MOK_CERT point these reads at
- * a tree of the tests' own, as LSW_DEVICE does.
+ * LSW_EFI, LSW_MODULES_DIR, LSW_LOCKDOWN, LSW_SIG_ENFORCE and LSW_MOK_CERT
+ * point these reads at a tree of the tests' own, as LSW_DEVICE does.
  */
 
 /* The kernel appends this after the ELF of a signed module. */
@@ -2914,7 +2916,9 @@ static int secure_boot(void)
 	ssize_t n;
 	int fd, state = -1;
 
-	/* without EFI firmware there is nothing that could be secure */
+	/* Without EFI firmware there is nothing that could be secure.  A container
+	 * or mount namespace that hides /sys/firmware/efi looks the same; LSW_EFI
+	 * points at the host's tree when that matters. */
 	if (access(efi_dir(), F_OK)) {
 		free(efivars);
 		return 0;
@@ -2966,6 +2970,53 @@ static char *lockdown_level(void)
 	return format("%s", open + 1);
 }
 
+/* 1 when module.sig_enforce is on, from sysfs or, if that is not mounted,
+ * from the kernel command line. */
+static int sig_enforced(void)
+{
+	const char *env = getenv("LSW_SIG_ENFORCE");
+	const char *path = env && *env ? env : "/sys/module/module/parameters/sig_enforce";
+	char line[4096], *token, *save;
+	FILE *f = fopen(path, "re");
+	int explicit = env && *env;
+
+	if (f) {
+		if (!fgets(line, sizeof(line), f)) {
+			fclose(f);
+			return 0;
+		}
+		fclose(f);
+		return line[0] == 'Y' || line[0] == 'y' || line[0] == '1';
+	}
+	if (explicit)
+		return 0;
+	f = fopen("/proc/cmdline", "re");
+	if (!f)
+		return 0;
+	if (!fgets(line, sizeof(line), f)) {
+		fclose(f);
+		return 0;
+	}
+	fclose(f);
+	for (token = strtok_r(line, " \t\n", &save); token; token = strtok_r(NULL, " \t\n", &save))
+		if (!strncmp(token, "module.sig_enforce=", 19)) {
+			const char *value = token + 19;
+
+			if (!strcmp(value, "1") || !strcasecmp(value, "y") ||
+			    !strcasecmp(value, "yes") || !strcasecmp(value, "true"))
+				return 1;
+		}
+	return 0;
+}
+
+/* Control characters become '?' so a detail stays on one line and in JSON. */
+static void sanitize_text(char *text)
+{
+	for (; *text; text++)
+		if ((unsigned char)*text < 0x20 || (unsigned char)*text == 0x7f)
+			*text = '?';
+}
+
 /* What modprobe would find, where DKMS (updates/dkms) or make modules_install
  * (extra) put it.  1 when it is compressed, which keeps its signature inside. */
 static char *module_path(int *compressed)
@@ -3010,6 +3061,7 @@ static int module_signature(const char *path, int compressed, char **signer)
 		for (end = text + strlen(text); end > text && end[-1] == '\n'; )
 			*--end = 0;
 		if (*text) {
+			sanitize_text(text);
 			*signer = text;
 			return 1;
 		}
@@ -3034,47 +3086,154 @@ static int module_signature(const char *path, int compressed, char **signer)
 	return n == (ssize_t)sizeof(tail) && !memcmp(tail, magic, sizeof(tail));
 }
 
-/* The certificate that DKMS signs with, which is what mokutil can be asked about. */
-static const char *mok_cert(void)
+/* The signer of the key DKMS makes on Debian 12 and Arch, or the one Ubuntu's
+ * update-secureboot-policy makes, whose CN starts with the machine's hostname. */
+static int known_signer(const char *signer)
 {
-	const char *cert = getenv("LSW_MOK_CERT");
+	static const char ubuntu_suffix[] = " Secure Boot Module Signature key";
+	size_t len, suffix = sizeof(ubuntu_suffix) - 1;
 
-	return cert && *cert ? cert : "/var/lib/dkms/mok.pub";
+	if (!signer)
+		return 0;
+	if (!strcmp(signer, "DKMS module signing key"))
+		return 1;
+	if (!strcmp(signer, "Secure Boot Module Signature key"))
+		return 1;
+	len = strlen(signer);
+	return len > suffix && !strcmp(signer + len - suffix, ubuntu_suffix);
 }
 
-/* 1 when that key is one the kernel trusts through shim's list, 0 when it is
- * not in it, -1 when this cannot tell.  A key of another name is in the
- * firmware's db or in a file only its owner knows, and mokutil would not
- * answer for it. */
-static int key_enrolled(const char *signer)
+/* The certificate that DKMS signs with, which is what mokutil can be asked
+ * about.  LSW_MOK_CERT names it instead, for the tests and for a key that
+ * /etc/dkms/framework.conf moved. */
+static const char *mok_cert(const char *signer)
 {
-	char *text;
-	int status;
+	const char *cert = getenv("LSW_MOK_CERT");
+	static const char ubuntu_suffix[] = " Secure Boot Module Signature key";
+	size_t len;
 
-	if (!signer || strcmp(signer, "DKMS module signing key"))
-		return -1;
-	if (access(mok_cert(), R_OK))
-		return -1;
-	text = capture_tool((char *[]){ "mokutil", "--test-key", (char *)mok_cert(), NULL }, &status);
-	if (text && strstr(text, "is already enrolled")) {
-		free(text);
-		return 1;
+	if (cert && *cert)
+		return cert;
+	if (!signer)
+		return NULL;
+	if (!strcmp(signer, "DKMS module signing key"))
+		return "/var/lib/dkms/mok.pub";
+	len = strlen(signer);
+	if (!strcmp(signer, "Secure Boot Module Signature key") ||
+	    (len > sizeof(ubuntu_suffix) - 1 &&
+	     !strcmp(signer + len - (sizeof(ubuntu_suffix) - 1), ubuntu_suffix)))
+		return "/var/lib/shim-signed/mok/MOK.der";
+	return NULL;
+}
+
+/* A shell word for a path: bare when it is plain, single-quoted otherwise. */
+static char *shell_quote(const char *s)
+{
+	const char *p;
+	char *out, *o;
+	size_t len = 3;
+
+	for (p = s; *p; p++)
+		if (!isalnum((unsigned char)*p) && !strchr("_./+-", *p))
+			break;
+	if (!*s || !*p)
+		return format("%s", s);
+	for (p = s; *p; p++)
+		len += *p == '\'' ? 4 : 1;
+	out = calloc(len + 1, 1);
+	if (!out)
+		die("out of memory");
+	o = out;
+	*o++ = '\'';
+	for (p = s; *p; p++) {
+		if (*p == '\'') {
+			memcpy(o, "'\\''", 4);
+			o += 4;
+		} else
+			*o++ = *p;
 	}
-	if (text && strstr(text, "is not enrolled")) {
-		free(text);
-		return 0;
-	}
+	*o++ = '\'';
+	*o = 0;
+	return out;
+}
+
+enum {
+	KEY_UNKNOWN = -1,
+	KEY_NOT_ENROLLED = 0,
+	KEY_ENROLLED = 1,
+	KEY_PENDING = 2,
+	KEY_BLOCKED = 3,
+	KEY_NO_MOKUTIL = 4,
+};
+
+/* What one mokutil --test-key answer says.  A blacklist result is a revocation,
+ * not an enrolment. */
+static int mok_output_state(const char *text, int blacklist)
+{
+	if (!text || !*text)
+		return KEY_UNKNOWN;
+	if (strstr(text, "is blocked in dbx") ||
+	    strstr(text, "is blocked in MokListX") ||
+	    (strstr(text, "CA of ") && strstr(text, " is blocked")) ||
+	    (blacklist && strstr(text, "is already in MokListX")))
+		return KEY_BLOCKED;
+	if (strstr(text, "enrollment request"))
+		return blacklist ? KEY_BLOCKED : KEY_PENDING;
+	if (strstr(text, "is already enrolled") ||
+	    strstr(text, "is already in db") ||
+	    strstr(text, "built-in trusted keyring") ||
+	    strstr(text, "Already in kernel trusted keyring"))
+		return KEY_ENROLLED;
+	if (strstr(text, "is not enrolled"))
+		return KEY_NOT_ENROLLED;
+	return KEY_UNKNOWN;
+}
+
+/* What mokutil says about the key, or why it cannot say.  A key of another
+ * name is in the firmware's db or in a file only its owner knows, and mokutil
+ * would not answer for it. */
+static int key_state(const char *signer)
+{
+	const char *cert = mok_cert(signer);
+	char *text, *tool;
+	int status, state, xstate;
+
+	if (!known_signer(signer) || !cert || access(cert, R_OK))
+		return KEY_UNKNOWN;
+	tool = find_in_path("mokutil");
+	if (!tool)
+		return KEY_NO_MOKUTIL;
+	free(tool);
+	text = capture_tool((char *[]){ "mokutil", "--test-key", (char *)cert, NULL }, &status);
+	state = mok_output_state(text, 0);
 	free(text);
-	return -1;
+	text = capture_tool((char *[]){ "mokutil", "--test-key", "--mokx", (char *)cert, NULL }, &status);
+	xstate = mok_output_state(text, 1);
+	free(text);
+	if (xstate == KEY_BLOCKED || state == KEY_BLOCKED)
+		return KEY_BLOCKED;
+	return state;
 }
 
 static int check_signing(char *detail, size_t size)
 {
 	struct utsname u;
-	const char *release = uname(&u) ? "this kernel" : u.release, *name;
-	char *level = lockdown_level(), *path, *signer = NULL;
-	int compressed = 0, signature = 0, secure, enrolled, loaded, fd, ret;
+	const char *release = uname(&u) ? "this kernel" : u.release, *name, *cert;
+	char *level = lockdown_level(), *path, *signer = NULL, *quoted = NULL;
+	char why[160] = "";
+	int compressed = 0, signature = 0, secure, state = KEY_UNKNOWN, loaded, fd, ret;
+	int enforced = sig_enforced();
+	int locked = level && strcmp(level, "none");
 
+	if (locked || enforced) {
+		size_t len = 0;
+
+		if (locked)
+			len = snprintf(why, sizeof(why), "lockdown=%s", level);
+		if (enforced)
+			snprintf(why + len, sizeof(why) - len, "%smodule.sig_enforce=1",
+				 locked ? ", " : "");
+	}
 	secure = secure_boot();
 	path = module_path(&compressed);
 	fd = open(device_path(), O_RDWR | O_CLOEXEC);
@@ -3084,55 +3243,110 @@ static int check_signing(char *detail, size_t size)
 	if (path)
 		signature = module_signature(path, compressed, &signer);
 	name = signer ? signer : "a key that modinfo does not name";
+	cert = mok_cert(signer);
 
-	if (secure == 0) {
-		/* whether the module is signed does not matter on this machine */
-		if (path) {
-			snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed");
-			ret = CHECK_OK;
-		} else {
-			snprintf(detail, size, "Secure Boot is off, and there is no lsw.ko for %s",
-				 release);
-			ret = CHECK_WARN;
-		}
-	} else if (secure < 0) {
+	if (secure < 0) {
 		snprintf(detail, size, "cannot tell whether Secure Boot is on: no readable EFI variable");
 		ret = CHECK_WARN;
 	} else if (!path) {
-		snprintf(detail, size, "Secure Boot is on, and there is no lsw.ko for %s", release);
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on, and there is no lsw.ko for %s", release);
+		else
+			snprintf(detail, size, "Secure Boot is off, and there is no lsw.ko for %s", release);
 		ret = CHECK_WARN;
-	} else if (level && !strcmp(level, "none")) {
+	} else if (!secure && !locked && !enforced) {
+		/* whether the module is signed does not matter on this machine */
+		snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed");
+		ret = CHECK_OK;
+	} else if (secure && level && !locked && !enforced) {
 		/* the firmware started the kernel locked down unless it says otherwise */
 		snprintf(detail, size,
 			 "Secure Boot is on, but the kernel is not locked down, so an unsigned lsw.ko loads");
 		ret = CHECK_WARN;
 	} else if (signature == 0) {
 		/* the one case that stops the module from loading */
-		snprintf(detail, size, "Secure Boot is on and lsw.ko is not signed; "
-			 "modprobe lsw is refused (see README.md)");
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on and lsw.ko is not signed; "
+				 "modprobe lsw is refused (see README.md)");
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s) "
+				 "and lsw.ko is not signed; modprobe lsw is refused (see README.md)", why);
 		ret = CHECK_FAIL;
 	} else if (signature < 0) {
-		snprintf(detail, size, "Secure Boot is on, and without modinfo bju cannot see the "
-			 "signature of the compressed lsw.ko");
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on, and without modinfo bju cannot see the "
+				 "signature of the compressed lsw.ko");
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s), "
+				 "and without modinfo bju cannot see the signature of the compressed lsw.ko",
+				 why);
 		ret = CHECK_WARN;
 	} else if (loaded) {
 		/* a locked-down kernel took it, so whatever signed it is trusted */
-		snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\" and the kernel took it",
-			 name);
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\" and the kernel took it",
+				 name);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
+				 "lsw.ko is signed by \"%s\" and the kernel took it", why, name);
 		ret = CHECK_OK;
-	} else if ((enrolled = key_enrolled(signer)) > 0) {
-		snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\", whose key is enrolled",
-			 name);
+	} else if ((state = key_state(signer)) == KEY_ENROLLED) {
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\", whose key is enrolled",
+				 name);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
+				 "lsw.ko is signed by \"%s\", whose key is enrolled", why, name);
 		ret = CHECK_OK;
-	} else if (enrolled == 0) {
-		snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\", whose key is not "
-			 "enrolled: sudo mokutil --import %s, then reboot", name, mok_cert());
+	} else if (state == KEY_NOT_ENROLLED) {
+		quoted = shell_quote(cert);
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\", whose key is not "
+				 "enrolled: sudo mokutil --import %s, then reboot", name, quoted);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
+				 "lsw.ko is signed by \"%s\", whose key is not enrolled: "
+				 "sudo mokutil --import %s, then reboot", why, name, quoted);
+		ret = CHECK_WARN;
+	} else if (state == KEY_PENDING) {
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\", whose key is "
+				 "pending enrolment: reboot and confirm it in MokManager", name);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
+				 "lsw.ko is signed by \"%s\", whose key is pending enrolment: "
+				 "reboot and confirm it in MokManager", why, name);
+		ret = CHECK_WARN;
+	} else if (state == KEY_BLOCKED) {
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\", whose key is "
+				 "blocked (dbx or MokListX); the kernel will not take it", name);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
+				 "lsw.ko is signed by \"%s\", whose key is blocked (dbx or MokListX); "
+				 "the kernel will not take it", why, name);
+		ret = CHECK_FAIL;
+	} else if (state == KEY_NO_MOKUTIL) {
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\"; mokutil is not "
+				 "installed, so whether the kernel trusts that key cannot be checked: "
+				 "install mokutil", name);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
+				 "lsw.ko is signed by \"%s\"; mokutil is not installed, so whether the kernel "
+				 "trusts that key cannot be checked: install mokutil", why, name);
 		ret = CHECK_WARN;
 	} else {
-		snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\"; whether the kernel "
-			 "trusts that key is not visible here", name);
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\"; whether the kernel "
+				 "trusts that key is not visible here", name);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
+				 "lsw.ko is signed by \"%s\"; whether the kernel trusts that key is not "
+				 "visible here", why, name);
 		ret = CHECK_WARN;
 	}
+	free(quoted);
 	free(level);
 	free(path);
 	free(signer);
@@ -3377,6 +3591,28 @@ static int check_dmesg(char *detail, size_t size)
 	return CHECK_OK;
 }
 
+static void print_json_text(const char *text)
+{
+	for (; *text; text++) {
+		unsigned char c = (unsigned char)*text;
+
+		switch (c) {
+		case '"': fputs("\\\"", stdout); break;
+		case '\\': fputs("\\\\", stdout); break;
+		case '\b': fputs("\\b", stdout); break;
+		case '\f': fputs("\\f", stdout); break;
+		case '\n': fputs("\\n", stdout); break;
+		case '\r': fputs("\\r", stdout); break;
+		case '\t': fputs("\\t", stdout); break;
+		default:
+			if (c < 0x20)
+				printf("\\u%04x", c);
+			else
+				putchar(c);
+		}
+	}
+}
+
 static int doctor_command(int json)
 {
 	static const struct {
@@ -3409,28 +3645,12 @@ static int doctor_command(int json)
 
 		if (level > worst)
 			worst = level;
+		sanitize_text(detail);
 		if (json) {
-			char *escaped = format("%s", detail), *p;
-
-			for (p = escaped; *p; p++)
-				;
-			/* the details are ours: quotes and backslashes are all that can be in them */
-			{
-				size_t len = strlen(detail), j = 0;
-				char *out = calloc(2 * len + 1, 1);
-
-				if (!out)
-					die("out of memory");
-				for (j = 0; j < len; j++) {
-					if (detail[j] == '"' || detail[j] == '\\')
-						out[strlen(out)] = '\\';
-					out[strlen(out)] = detail[j];
-				}
-				printf("%s{\"name\": \"%s\", \"level\": \"%s\", \"detail\": \"%s\"}",
-				       i ? ", " : "", checks[i].name, levels[level], out);
-				free(out);
-			}
-			free(escaped);
+			printf("%s{\"name\": \"%s\", \"level\": \"%s\", \"detail\": \"",
+			       i ? ", " : "", checks[i].name, levels[level]);
+			print_json_text(detail);
+			fputs("\"}", stdout);
 		} else {
 			printf("%-4s %s: %s\n", levels[level], checks[i].name, detail);
 		}
