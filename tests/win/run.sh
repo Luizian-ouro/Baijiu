@@ -377,10 +377,17 @@ for t in $tests; do
 		done
 		;;
 	commands)
-		# command line programs of Windows, and what deleting does with links
+		# command line programs of Windows, and what deleting does with links.
+		# A program of the prefix of our own keeps wineserver and its services up:
+		# without one the server ends between invocations, and the services that
+		# subst, at and wmic rely on end with it.
+		"$top/build/tools/lsw" waitfor /t 7200 nothing >/dev/null 2>&1 &
+		keeper=$!
 		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wevtutil dism makecab where wsf netstat w32tm doskey subst tskill session help label mshta whoami runas cipher eventcreate auditpol gpresult regini ftp nbtstat at volume_tools remote_tools sdbinst nltest perf wmievents diskpart diskimage mode powershell}; do
 			TIMEOUT=2400 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
+		kill "$keeper" 2>/dev/null || true
+		wait "$keeper" 2>/dev/null || true
 		;;
 	usb)
 		# with devices that a program plugs in over USB/IP, or a libusb that has nothing but them
