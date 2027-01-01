@@ -37,6 +37,7 @@ check: module tools test-programs
 	tests/launcher.sh
 	tests/cli.sh
 	tests/session.sh
+	tests/usb/spin.sh
 	tests/path.sh
 	tests/winimage.sh
 	tests/winsetup.sh
