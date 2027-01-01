@@ -476,8 +476,16 @@ for t in $tests; do
 			else
 				echo "FAIL dcomp$a (status $rc)"
 				grep -a "dcomp.cpp:" "$f" | head -6 | sed 's/^/     /'
-				echo "     --- the compositor"
-				grep -aE "err:|warn:(dcomp|composition|win|d3dkmt|x11drv|xrender)" "$f" | tail -40 | sed 's/^/     /'
+				line=$(grep -an "dcomp.cpp:66: is == color" "$f" | head -1 | cut -d: -f1)
+				echo "     --- what the compositor said before the first failure${line:+ (line $line)}"
+				if [ -n "$line" ]; then
+					first=$((line > 80 ? line - 80 : 1))
+					sed -n "${first},$((line))p" "$f" | grep -aE "err:|warn:|fixme:|dcomp.cpp:66" | tail -40 | sed 's/^/     /'
+				else
+					grep -aE "err:|warn:(dcomp|composition|win|d3dkmt|x11drv|xrender)" "$f" | tail -40 | sed 's/^/     /'
+				fi
+				echo "     --- and at the end"
+				grep -aE "err:|warn:(dcomp|composition|win|d3dkmt|x11drv|xrender)" "$f" | tail -20 | sed 's/^/     /'
 				status=1
 			fi
 			rm -f "$f"
