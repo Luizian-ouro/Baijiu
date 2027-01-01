@@ -112,6 +112,22 @@ cat > "$tmp_bin/dkms" <<'EOF'
 #!/bin/sh
 echo "lsw/$(cat "$LSW_ROOT/share/lsw/version"), $(uname -r), x86_64: installed"
 EOF
+# the key that signed a module, as kmod reports it: nothing when it is unsigned
+cat > "$tmp_bin/modinfo" <<'EOF'
+#!/bin/sh
+[ "$1 $2" = "-F signer" ] || exit 1
+printf '%s\n' "${LSW_TEST_SIGNER:-}"
+exit 0
+EOF
+# the question doctor asks about the signing key, answered from the environment
+cat > "$tmp_bin/mokutil" <<'EOF'
+#!/bin/sh
+case "$1" in
+--test-key) echo "$2 ${LSW_TEST_ENROLMENT:-is not enrolled}" ;;
+*) exit 1 ;;
+esac
+exit 0
+EOF
 cat > "$tmp_bin/vulkaninfo" <<'EOF'
 #!/bin/sh
 echo "Vulkan Instance Version: 1.3.280"
@@ -226,17 +242,119 @@ check_status "back to the user's" 0 "$lsw" config set net.allow_l2 false
 check_status "version" 0 "$lsw" version
 check "version names the pins" sh -c '"$1" version | grep -q "$2"' sh "$lsw" "$(sed -n 's/^WINE_REV=\([^ 	]*\).*/\1/p' "$top/scripts/versions.sh")"
 check_status "doctor fails without the module" 2 "$lsw" doctor
-check "doctor has one line per check" test "$("$lsw" doctor | wc -l)" = 12
+check "doctor has one line per check" test "$("$lsw" doctor | wc -l)" = 13
 check "every line starts with ok, warn or fail" sh -c '"$1" doctor | awk "\$1 != \"ok\" && \$1 != \"warn\" && \$1 != \"fail\" { exit 1 }"' sh "$lsw"
 check "doctor names every check" sh -c '
 	"$1" doctor | sed "s/^[a-z]* *//; s/:.*//" | sort > "$2/got"
-	printf "%s\n" kernel module ftrace dkms hw net vulkan fonts prefix session wineserver dmesg | sort > "$2/want"
+	printf "%s\n" kernel module signing ftrace dkms hw net vulkan fonts prefix session wineserver dmesg | sort > "$2/want"
 	diff -u "$2/want" "$2/got"' sh "$lsw" "$tmp"
 check "doctor finds what works" sh -c '"$1" doctor | grep -qx "ok   vulkan: Vulkan 1.3"' sh "$lsw"
 check "and what does not" sh -c '"$1" doctor | grep -qF "fail module: no $2:"' sh "$lsw" "$LSW_DEVICE"
 check_status "doctor --json" 2 "$lsw" doctor --json
-check "the JSON has every check" test "$("$lsw" doctor --json | grep -o '"name"' | wc -l)" = 12
+check "the JSON has every check" test "$("$lsw" doctor --json | grep -o '"name"' | wc -l)" = 13
 check "the JSON is one line" test "$("$lsw" doctor --json | wc -l)" = 1
+
+# ---- Secure Boot and the signature of the module --------------------
+
+# doctor reads the EFI variables, the tree of modules, the lockdown file and
+# the certificate that DKMS signs with from these, as it reads LSW_DEVICE, so
+# that a machine with Secure Boot on, or with lsw loaded, reports here what
+# this test says it should.  The kernel is the real one: doctor looks for the
+# module of the kernel that runs.
+export LSW_EFI=$tmp/efi LSW_MODULES_DIR=$tmp/modules LSW_LOCKDOWN=$tmp/lockdown \
+	LSW_MOK_CERT=$tmp/mok.pub
+sbvar=$LSW_EFI/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+module=$LSW_MODULES_DIR/$(uname -r)/updates/dkms/lsw.ko
+mkdir -p "$LSW_EFI/efivars" "${module%/*}" "$tmp/empty"
+: > "$LSW_MOK_CERT"
+
+secure_boot() {	# 1 or 0
+	printf '\006\000\000\000' > "$sbvar"
+	printf "\\$(printf '%03o' "$1")" >> "$sbvar"
+}
+
+lockdown() {	# the level in force, as /sys/kernel/security/lockdown shows it
+	printf '[%s] none integrity confidentiality\n' "$1" > "$LSW_LOCKDOWN"
+}
+
+module_file() {	# signed|unsigned|compressed
+	rm -f "$module" "$module.zst"
+	case $1 in
+	signed) printf 'ELF~Module signature appended~\n' > "$module" ;;
+	unsigned) head -c 64 /dev/zero > "$module" ;;
+	compressed) printf 'ELF~Module signature appended~\n' > "$module.zst" ;;
+	esac
+}
+
+# the level of the one check, and what it says; NAME=VALUE pairs go to doctor
+signing_is() {	# level text [NAME=VALUE...]
+	local level=$1 text=$2 out
+
+	shift 2
+	out=$( ( [ $# -eq 0 ] || export "$@"; "$lsw" doctor ) )
+	printf '%s\n' "$out" | sed -n 's/^\([a-z]*\) *signing: .*/\1/p' | grep -qx "$level" &&
+		printf '%s\n' "$out" | grep -qF "$text"
+}
+
+secure_boot 0
+lockdown none
+module_file unsigned
+check "without Secure Boot a signature is not needed" \
+	signing_is ok "Secure Boot is off, so lsw.ko need not be signed"
+
+rm -f "$module"
+check "and a missing module is said, even then" \
+	signing_is warn "Secure Boot is off, and there is no lsw.ko for $(uname -r)"
+
+secure_boot 1
+lockdown integrity
+module_file unsigned
+check "an unsigned module is refused, and doctor says why" \
+	signing_is fail "Secure Boot is on and lsw.ko is not signed; modprobe lsw is refused"
+
+module_file signed
+check "a signed module that is not enrolled names the command" \
+	signing_is warn "not enrolled: sudo mokutil --import $LSW_MOK_CERT, then reboot" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is not enrolled"
+check "a signed module whose key is enrolled is fine" \
+	signing_is ok "whose key is enrolled" \
+	LSW_TEST_SIGNER="DKMS module signing key" LSW_TEST_ENROLMENT="is already enrolled"
+check "another key is not one that bju can look up" \
+	signing_is warn "whether the kernel trusts that key is not visible here" \
+	LSW_TEST_SIGNER="CN=a key of the administrator"
+
+# the trailer and the compression are what is left without kmod
+check "without modinfo the trailer of the module is the evidence" \
+	signing_is warn 'signed by "a key that modinfo does not name"; whether the kernel trusts' \
+	PATH="$tmp/empty"
+module_file compressed
+check "kmod's answer that there is no signer is believed, whatever the file" \
+	signing_is fail "Secure Boot is on and lsw.ko is not signed"
+check "without kmod the inside of a compressed module is not readable" \
+	signing_is warn "cannot see the signature of the compressed lsw.ko" PATH="$tmp/empty"
+rm -f "$module.zst"
+
+# efivarfs that nobody but root reads, and no mokutil to read it instead
+rm -f "$sbvar"
+module_file signed
+check "an unreadable EFI variable is said to be unreadable" \
+	signing_is warn "cannot tell whether Secure Boot is on" PATH="$tmp/empty"
+check "and without EFI firmware there is no Secure Boot" \
+	signing_is ok "Secure Boot is off" LSW_EFI="$tmp/no-efi"
+
+secure_boot 1
+lockdown none
+module_file unsigned
+check "a kernel that is not locked down takes an unsigned module" \
+	signing_is warn "the kernel is not locked down, so an unsigned lsw.ko loads"
+
+# a module the kernel has already taken needs no enrolment; /dev/null opens,
+# which is all that doctor asks of the device node
+lockdown integrity
+module_file signed
+check "a module that is loaded was taken, whatever signed it" \
+	signing_is ok "and the kernel took it" \
+	LSW_DEVICE=/dev/null LSW_TEST_SIGNER="DKMS module signing key"
 
 # ---- the session ----------------------------------------------------
 

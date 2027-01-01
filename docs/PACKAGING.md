@@ -193,7 +193,9 @@ What differs is the distribution, not this packaging:
   documented option there, so `debian/rules` does not change.
 * **DKMS.**  Noble has 3.0.11 where bookworm has 3.0.10.  `baijiu-dkms.postinst`
   uses only `dkms add`, `dkms install -k` and `dkms remove --all`, which both
-  have; it does not call the version-specific `dkms autoinstall`.
+  have; it does not call the version-specific `dkms autoinstall`.  At 3.0.10
+  the module is signed with a key that dkms makes on the machine, and nothing
+  is enrolled; see "Secure Boot and the signature of the module".
 * **Kernel headers.**  Debian calls the metapackage `linux-headers-amd64`,
   Ubuntu `linux-headers-generic`.  `baijiu-dkms` recommends the Debian name;
   apt skips a recommendation it cannot resolve, so the package installs and its
@@ -226,6 +228,41 @@ every installed kernel whose headers are there, and for a kernel installed
 later once its headers are.  The module is optional — a kernel without headers
 gets none, and without DKMS the package still installs and programs still run,
 through Wine's own paths.
+
+### Secure Boot and the signature of the module
+
+Neither package signs anything itself, and neither enrols a key.  DKMS signs
+`lsw.ko` while it builds it, with a key it makes on the machine when the
+kernel's configuration has the signing facility:
+
+* Debian 12, dkms 3.0.10: `sign_file` comes from `linux-kbuild-6.1`, which
+  `linux-headers-*` depends on, at `/usr/lib/linux-kbuild-6.1/scripts/sign-file`.
+  The key is `/var/lib/dkms/mok.key` and its certificate `mok.pub`, made with
+  `openssl` the first time (dkms does not depend on openssl; a system without it
+  gets "Key file ... can't be generated, modules won't be signed" and an
+  unsigned module).  A failed `sign-file` is not an error to dkms, so the
+  install goes on either way.  There is no check whether it runs in a chroot.
+* Arch, dkms 3.5.2: the same default key and certificate, but nothing is signed
+  when dkms thinks it is in a chroot (`try_sign_modules=not_in_chroot` by
+  default, and `running_in_chroot` compares `/proc/1/mountinfo` with its own),
+  which is what `arch-chroot` looks like.  Modules of this kernel are
+  `CONFIG_MODULE_COMPRESS_ZSTD`, so dkms signs `lsw.ko` first and then installs
+  it as `lsw.ko.zst`; the signature is inside the compressed file.
+
+The kernel trusts the signature only through a key it already has: the
+firmware's db, shim's MOK list, or the kernel's own keyring.  DKMS enrols
+nothing, so on a machine with Secure Boot on the module stays unloadable until
+the certificate is imported with `mokutil --import /var/lib/dkms/mok.pub`, a
+password is chosen, and the enrolment is confirmed in MokManager at the next
+boot.  `bju doctor` reports all of this — Secure Boot from the EFI variables,
+the module for the running kernel, its signature and signer through `modinfo`,
+and the enrolment through `mokutil --test-key` when it is there — and prints the
+command.  Without it the module does not load, and programs run through Wine's
+own paths without `/dev/lsw`.
+
+The key is made on the machine and cannot be in the package.  A build container
+is not affected, because the packages build nothing on install and the
+`postinst` runs on the target.
 
 Stock Debian 12 is kernel 6.1, and the module builds there: `vm_flags_mod()`
 and `vm_flags_clear()` have fallbacks below 6.3 and `receive_fd()` below 6.8,
