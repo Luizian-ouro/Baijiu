@@ -169,8 +169,8 @@ check "dkms.conf is generated for this version" grep -q '^PACKAGE_VERSION="@VERS
 check "and for the same module" grep -q '^PACKAGE_NAME="lsw"$' "$top/packaging/dkms.conf.in"
 check "the prerm removes the module before the sources go" grep -q \
 	'dkms remove' "$debian/baijiu-dkms.prerm"
-check "the postinst builds for every kernel, not only this one" grep -q \
-	'/lib/modules/\*/build' "$debian/baijiu-dkms.postinst"
+check "the postinst looks for kernels in /lib/modules" grep -q \
+	'modules=${LSW_MODULES_DIR:-/lib/modules}' "$debian/baijiu-dkms.postinst"
 check "the module is loaded at boot, as a bare name" grep -qx 'lsw' \
 	"$top/packaging/modules-load.conf"
 
@@ -208,6 +208,96 @@ check "and on an upgrade" with_stub_path /bin/sh -e \
 	"$debian/baijiu-dkms.prerm" upgrade 0.0.0
 check "the postinst with no readable version still succeeds" \
 	env PATH=/nonexistent /bin/sh -e "$debian/baijiu-dkms.postinst" configure
+
+# The same, with a dkms that records what it was asked and a tree of kernels of
+# our own (LSW_MODULES_DIR, which dpkg never sets): what the postinst does with
+# several kernels is behaviour, not text, and a change that skipped the one
+# that is not running, or loaded a module it did not build, or called a failed
+# build "no headers", would still read right.
+kroot=$(mktemp -d) || exit 1
+
+dkms_world() {	# root kernels...
+	local root=$1 k
+
+	shift
+	mkdir -p "$root/bin" || return 1
+	for k in "$@"; do
+		mkdir -p "$root/lib/modules/$k/build" || return 1
+		echo 'CONFIG_CC_IS_GCC=y' > "$root/lib/modules/$k/build/.config"
+	done
+	printf '#!/bin/sh\necho 0.1.0\n' > "$root/bin/dpkg-query"
+	printf '#!/bin/sh\necho "$*" >> "$LSW_TEST_DKMS_LOG"\nexit ${LSW_TEST_DKMS_STATUS:-0}\n' \
+		> "$root/bin/dkms"
+	printf '#!/bin/sh\necho "$*" >> "$LSW_TEST_MODPROBE_LOG"\n' > "$root/bin/modprobe"
+	printf '#!/bin/sh\necho "$LSW_TEST_KERNEL"\n' > "$root/bin/uname"
+	chmod +x "$root/bin"/* || return 1
+	command -v grep >/dev/null 2>&1 && cp "$(command -v grep)" "$root/bin/grep"
+	return 0
+}
+
+dkms_run() {	# kernel dkms-status
+	: > "$kroot/dkms.log"
+	: > "$kroot/modprobe.log"
+	PATH=$kroot/bin LSW_MODULES_DIR=$kroot/lib/modules \
+		LSW_TEST_KERNEL=$1 LSW_TEST_DKMS_STATUS=$2 \
+		LSW_TEST_DKMS_LOG=$kroot/dkms.log \
+		LSW_TEST_MODPROBE_LOG=$kroot/modprobe.log \
+		/bin/sh -e "$debian/baijiu-dkms.postinst" configure 0.0.0 \
+		> "$kroot/out" 2>&1
+	echo $? > "$kroot/rc"
+}
+
+lines_are() {	# file count
+	[ -f "$1" ] || return 1
+	[ "$(wc -l < "$1")" -eq "$2" ]
+}
+
+# the installs it asked for, not the remove and add that come with them
+installs_are() {	# file count
+	[ -f "$1" ] || return 1
+	[ "$(grep -c '^install ' "$1")" -eq "$2" ]
+}
+
+status_is() {	# file status
+	[ "$(cat "$1")" = "$2" ]
+}
+
+dkms_world "$kroot" 6.1.0-one 6.2.0-two || exit 1
+
+dkms_run 6.1.0-one 0
+check "the postinst succeeds with two kernels" status_is "$kroot/rc" 0
+check "it builds for every kernel with headers" installs_are "$kroot/dkms.log" 2
+check "the first of them, for this version and module" grep -qx \
+	'install -m lsw -v 0.1.0 -k 6.1.0-one --force' "$kroot/dkms.log"
+check "and the second, which is not running" grep -qx \
+	'install -m lsw -v 0.1.0 -k 6.2.0-two --force' "$kroot/dkms.log"
+check "it loads the module for the kernel that is running" lines_are "$kroot/modprobe.log" 1
+
+dkms_run 9.9.9-other 0
+check "a module built for another kernel is not loaded here" \
+	lines_are "$kroot/modprobe.log" 0
+check "and both kernels are still built for" installs_are "$kroot/dkms.log" 2
+
+dkms_run 6.1.0-one 1
+check "a build that fails for every kernel still installs the package" \
+	status_is "$kroot/rc" 0
+check "and says the build failed, not that there are no headers" grep -q \
+	'could not be built for any kernel' "$kroot/out"
+
+kroot2=$(mktemp -d) || exit 1
+dkms_world "$kroot2" || exit 1
+mkdir -p "$kroot2/lib/modules/6.3.0-nobuild"
+: > "$kroot2/dkms.log"
+: > "$kroot2/never.log"
+PATH=$kroot2/bin LSW_MODULES_DIR=$kroot2/lib/modules LSW_TEST_KERNEL=6.3.0-nobuild \
+	LSW_TEST_DKMS_LOG=$kroot2/dkms.log LSW_TEST_MODPROBE_LOG=$kroot2/never.log \
+	/bin/sh -e "$debian/baijiu-dkms.postinst" configure 0.0.0 \
+	> "$kroot2/out" 2>&1
+check "a kernel without headers is not built for" installs_are "$kroot2/dkms.log" 0
+check "nor loaded" lines_are "$kroot2/never.log" 0
+check "and that is what it says" grep -q 'no headers for any installed kernel' "$kroot2/out"
+
+rm -rf "$kroot" "$kroot2"
 check "debian/rules is executable" test -x "$debian/rules"
 check "debian/rules refuses a version that is not the changelog's" grep -q \
 	'\$(error VERSION is' "$debian/rules"
@@ -227,6 +317,8 @@ check "it fails when there is no .deb" grep -q 'if-no-files-found: error' "$work
 check "it runs the packaging test" grep -q 'tests/packaging/debian.sh' "$workflow"
 check "it fetches the sources" grep -q 'make fetch' "$workflow"
 check "it builds with dpkg-buildpackage" grep -q 'dpkg-buildpackage -b' "$workflow"
+check "the checkout leaves no token in the tree" grep -q 'persist-credentials: false' "$workflow"
+check "it says how much disk it needs before it starts" grep -q 'the build needs about' "$workflow"
 
 # The dependencies of the workflow and of debian/control are one list: the
 # workflow installs what the control file builds with, and a Build-Depends that
@@ -251,14 +343,46 @@ for p in $(field Build-Depends | tr ',' '\n' | tr -d ' \t' | grep -v '^$'); do
 	esac
 done
 
-# The release is what runs all of this, so it has to name the workflow and the
-# artifact it downloads, or the packages are built and never used.
+# The release is what runs all of this, so it has to call the workflow and
+# download the artifact by that name, into a directory: `baijiu-debs' is not
+# the artifact this builds.
 release=$top/.github/workflows/release.yml
+release_downloads_deb() {	# file
+	awk '
+		function report() {
+			gsub(/"/, "", name)
+			gsub(/"/, "", path)
+			if (name == "baijiu-deb" && path != "")
+				found = 1
+		}
+		/^[ \t]*-[ \t]*uses:[ \t]*actions\/download-artifact@/ {
+			if (in_step)
+				report()
+			in_step = 1
+			name = ""
+			path = ""
+			next
+		}
+		in_step && /^[ \t]*-[ \t]/ { report(); in_step = 0; next }
+		in_step && /^[ \t]*name:[ \t]/ {
+			name = $0
+			sub(/^[ \t]*name:[ \t]*/, "", name)
+			next
+		}
+		in_step && /^[ \t]*path:[ \t]/ {
+			path = $0
+			sub(/^[ \t]*path:[ \t]*/, "", path)
+			sub(/[ \t]+$/, "", path)
+			next
+		}
+		END { if (in_step) report(); exit !found }
+	' "$1"
+}
 if [ -f "$release" ]; then
-	check "the release calls this workflow" grep -q \
-		'\./\.github/workflows/packaging-debian\.yml' "$release"
-	check "and downloads baijiu-deb" sh -c \
-		"grep -B3 \"name: baijiu-deb\" '$release' | grep -q download-artifact"
+	check "the release calls this workflow" grep -qE \
+		'uses:[ \t]*\./\.github/workflows/packaging-debian\.yml[ \t]*$' "$release"
+	check "and downloads the artifact baijiu-deb, into a path" \
+		release_downloads_deb "$release"
 else
 	echo "SKIP there is no release workflow to check the contract with"
 fi
