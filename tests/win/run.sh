@@ -480,7 +480,7 @@ for t in $tests; do
 				echo "     --- what the compositor said before the first failure${line:+ (line $line)}"
 				if [ -n "$line" ]; then
 					first=$((line > 80 ? line - 80 : 1))
-					sed -n "${first},$((line))p" "$f" | grep -aE "err:|warn:|fixme:|dcomp.cpp:66" | tail -40 | sed 's/^/     /'
+					sed -n "${first},$((line))p" "$f" | grep -aE "COMPOSER:|dcomp.cpp:66" | tail -80 | sed 's/^/     /'
 				else
 					grep -aE "err:|warn:(dcomp|composition|win|d3dkmt|x11drv|xrender)" "$f" | tail -40 | sed 's/^/     /'
 				fi
