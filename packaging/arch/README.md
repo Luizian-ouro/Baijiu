@@ -19,6 +19,11 @@ executable as files and the kernel paths are used.
 
 ## Before building
 
+- The package builds the `v<pkgver>` tag of this repository, which is what a
+  release publishes, so a source tree without that tag cannot build it as is.
+  To build another revision, set `BJU_PKG_REF` to a source fragment:
+  `BJU_PKG_REF=commit=$(git rev-parse HEAD) makepkg -si`.  CI does this, so a
+  branch builds before its tag exists.
 - Kernel headers for DKMS: `linux-headers`, `linux-lts-headers`,
   `linux-zen-headers`, ... whichever kernels are used.  CachyOS kernels need
   their own headers package.
@@ -42,5 +47,9 @@ executable as files and the kernel paths are used.
   a scheduled task later than that has no session.  Use a drop-in
   (`systemctl --user edit lsw-session@...`) rather than editing the package's
   unit.
-- This PKGBUILD has been checked with `makepkg --printsrcinfo`; it has not
-  been built end to end.  Treat the first `makepkg` as a test.
+- `.github/workflows/packaging-arch.yml` builds both packages in an
+  `archlinux:base-devel` container and uploads them as the `baijiu-arch`
+  artifact, which a release takes; it installs exactly the `makedepends` of the
+  PKGBUILD and runs `makepkg` as a non-root user.  The first end-to-end build
+  is that job's; the PKGBUILD has only been parsed and its sources verified on a
+  development machine without root.
