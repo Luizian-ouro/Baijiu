@@ -1,0 +1,353 @@
+#!/bin/bash
+# The name servers that network drivers set: which mechanism bju-net picks,
+# the arguments it gives it, and what it does when none of them can be used.
+#
+# Nothing here needs root: the tools are faked through LSW_NET_RESOLVECTL,
+# LSW_NET_RESOLVCONF and LSW_NET_RESOLV_CONF, which a setcap bju-net ignores.
+# The adapter comes from LSW_NET_IFACE instead of a tun file descriptor 3.
+top=$(cd "$(dirname "$0")/../.." && pwd)
+bin=${BIN:-$top/build/tools}
+bju=$bin/bju
+net=$bin/bju-net
+status=0
+tmp=$(mktemp -d)
+
+cleanup()
+{
+	chmod -R u+rwX "$tmp" 2>/dev/null
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+check() {	# name command...
+	local name=$1 out
+
+	shift
+	if out=$("$@" 2>&1); then
+		echo "PASS $name"
+	else
+		echo "FAIL $name (status $?)"
+		echo "$out" | tail -n 10 | sed 's/^/     /'
+		status=1
+	fi
+}
+
+check_status() {	# name status command...
+	local name=$1 want=$2 got out
+
+	shift 2
+	out=$("$@" 2>&1)
+	got=$?
+	if [ "$got" = "$want" ]; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name (status $got, wanted $want)"
+		echo "$out" | tail -n 10 | sed 's/^/     /'
+		status=1
+	fi
+}
+
+check_line() {	# name line file
+	local name=$1 line=$2 file=$3
+
+	if grep -qxF -- "$line" "$file" 2>/dev/null; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name (no line '$line' in ${file##*/})"
+		status=1
+	fi
+}
+
+check_text() {	# name text file
+	local name=$1 text=$2 file=$3
+
+	if grep -qF -- "$text" "$file" 2>/dev/null; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name ('$text' is not in ${file##*/})"
+		status=1
+	fi
+}
+
+check_no_text() {	# name text file
+	local name=$1 text=$2 file=$3
+
+	if grep -qF -- "$text" "$file" 2>/dev/null; then
+		echo "FAIL $name ('$text' is in ${file##*/})"
+		status=1
+	else
+		echo "PASS $name"
+	fi
+}
+
+check_count() {	# name count line file
+	local name=$1 want=$2 line=$3 file=$4 got
+
+	got=$(grep -cxF -- "$line" "$file" 2>/dev/null || true)
+	if [ "$got" = "$want" ]; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name ($got lines '$line', wanted $want)"
+		status=1
+	fi
+}
+
+[ -x "$bju" ] && [ -x "$net" ] || { echo "run make tools" >&2; exit 2; }
+
+export LSW_NET_STATE_DIR=$tmp/state
+export LSW_NET_TEST_LOG=$tmp/log
+export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+mkdir -p "$tmp/state"
+
+# The tools say what they were given, and can be told to fail.
+cat > "$tmp/resolvectl" <<'EOF'
+#!/bin/sh
+{
+	echo resolvectl
+	for arg in "$@"; do printf '[%s]\n' "$arg"; done
+} >> "$LSW_NET_TEST_LOG"
+rc=$LSW_NET_TEST_LOG.resolvectl.rc
+if [ "$1" = domain ]; then rc=$LSW_NET_TEST_LOG.domain.rc; fi
+[ ! -f "$rc" ] || exit "$(cat "$rc")"
+exit 0
+EOF
+cat > "$tmp/resolvconf" <<'EOF'
+#!/bin/sh
+{
+	echo resolvconf
+	for arg in "$@"; do printf '[%s]\n' "$arg"; done
+	echo '--input--'
+	cat
+} >> "$LSW_NET_TEST_LOG"
+rc=$LSW_NET_TEST_LOG.resolvconf.rc
+[ ! -f "$rc" ] || exit "$(cat "$rc")"
+exit 0
+EOF
+chmod 755 "$tmp/resolvectl" "$tmp/resolvconf"
+
+reset() {
+	rm -rf "$tmp/state" "$tmp/log" "$tmp/log.resolvectl.rc" "$tmp/log.resolvconf.rc" \
+		"$tmp/log.domain.rc"
+	mkdir -p "$tmp/state"
+	printf '# the resolver of the system\nnameserver 9.9.9.9\noptions edns0\n' \
+		> "$tmp/resolv.conf"
+	export LSW_NET_IFACE=lsw0
+	export LSW_NET_RESOLVECTL=$tmp/resolvectl LSW_NET_RESOLVCONF=$tmp/resolvconf
+}
+
+resolvectl_ok() { export LSW_NET_RESOLVECTL=$tmp/resolvectl; rm -f "$tmp/log.resolvectl.rc"; }
+resolvectl_fail() { export LSW_NET_RESOLVECTL=$tmp/resolvectl; echo 1 > "$tmp/log.resolvectl.rc"; }
+resolvectl_gone() { export LSW_NET_RESOLVECTL=$tmp/no-resolvectl; }
+resolvconf_ok() { export LSW_NET_RESOLVCONF=$tmp/resolvconf; rm -f "$tmp/log.resolvconf.rc"; }
+resolvconf_fail() { export LSW_NET_RESOLVCONF=$tmp/resolvconf; echo 1 > "$tmp/log.resolvconf.rc"; }
+resolvconf_gone() { export LSW_NET_RESOLVCONF=$tmp/no-resolvconf; }
+
+# ---- the first mechanism: systemd-resolved ---------------------------
+
+reset
+resolvectl_ok
+check_status "resolvectl takes IPv4 and IPv6" 0 "$net" dns 1.1.1.1 2001:0db8::1 \
+	search corp.example '~.'
+check_line "the servers are canonical" '[2001:db8::1]' "$tmp/log"
+check_line "the interface" '[lsw0]' "$tmp/log"
+check_line "the command" '[dns]' "$tmp/log"
+check_line "the search list" '[corp.example]' "$tmp/log"
+check_line "the routing domain" '[~.]' "$tmp/log"
+check_line "the domain command" '[domain]' "$tmp/log"
+check_no_text "resolvconf was not needed" 'resolvconf' "$tmp/log"
+check_line "the record names the mechanism" 'mechanism=resolvectl' "$tmp/state/if-lsw0"
+check_line "and says it was applied" 'applied=1' "$tmp/state/if-lsw0"
+check_line "with both servers" 'servers=1.1.1.1 2001:db8::1' "$tmp/state/if-lsw0"
+
+check "net status runs" "$bju" net status
+"$bju" net status > "$tmp/status" 2>&1
+check_text "status names systemd-resolved" 'resolver: systemd-resolved' "$tmp/status"
+check_text "status lists the adapter" 'lsw0: 1.1.1.1 2001:db8::1' "$tmp/status"
+check_text "and the mechanism it used" 'via systemd-resolved (resolvectl)' "$tmp/status"
+
+: > "$tmp/log"
+check_status "a second call is idempotent" 0 "$net" dns 1.1.1.1 2001:0db8::1 \
+	search corp.example '~.'
+check_count "the same command, not more" 1 '[dns]' "$tmp/log"
+check_count "the record has one servers line" 1 'servers=1.1.1.1 2001:db8::1' \
+	"$tmp/state/if-lsw0"
+
+: > "$tmp/log"
+check_status "removal takes them back" 0 "$net" dns
+check_count "an empty list resets both" 2 '[]' "$tmp/log"
+check_line "the dns reset" '[dns]' "$tmp/log"
+check_line "the domain reset" '[domain]' "$tmp/log"
+check "the record is gone" test ! -e "$tmp/state/if-lsw0"
+
+# A search list that could not be applied does not undo the servers, and the
+# note about it stays in the record.
+reset
+resolvectl_ok
+echo 1 > "$tmp/log.domain.rc"
+check_status "the servers apply even when the domains do not" 0 "$net" dns 1.1.1.1 \
+	search corp.example
+check_text "the record keeps the note" 'the search list is not' "$tmp/state/if-lsw0"
+"$bju" net status > "$tmp/status" 2>&1
+check_text "status still calls it applied" 'via systemd-resolved (resolvectl);' "$tmp/status"
+check_text "and gives the note" 'the search list is not' "$tmp/status"
+
+# ---- the second: openresolv ------------------------------------------
+
+reset
+resolvectl_fail
+resolvconf_ok
+check_status "resolvconf applies when resolved is down" 0 "$net" dns 10.0.0.53 \
+	2001:db8::2 search a.example '~.'
+check_line "resolvconf was given the adapter" '[-a]' "$tmp/log"
+check_line "under its own name" '[lsw.lsw0]' "$tmp/log"
+check_line "the IPv4 server" 'nameserver 10.0.0.53' "$tmp/log"
+check_line "the IPv6 server" 'nameserver 2001:db8::2' "$tmp/log"
+check_line "the search list" 'search a.example' "$tmp/log"
+check_no_text "the routing domain is not a search domain" '~.' "$tmp/log"
+check_line "the record names resolvconf" 'mechanism=resolvconf' "$tmp/state/if-lsw0"
+
+export LSW_NET_IFACE=lsw1
+check_status "a second adapter is separate" 0 "$net" dns 192.0.2.53
+check_line "with its own key" '[lsw.lsw1]' "$tmp/log"
+check_line "and its own server" 'nameserver 192.0.2.53' "$tmp/log"
+
+"$bju" net status > "$tmp/status" 2>&1
+check_text "status names openresolv" 'resolver in use: openresolv (resolvconf)' "$tmp/status"
+check_text "and both adapters" 'lsw0: 10.0.0.53 2001:db8::2' "$tmp/status"
+check_text "the second one" 'lsw1: 192.0.2.53' "$tmp/status"
+
+export LSW_NET_IFACE=lsw0
+: > "$tmp/log"
+check_status "removing one adapter" 0 "$net" dns
+check_line "asks resolvconf to delete it" '[-d]' "$tmp/log"
+check_line "with its key" '[lsw.lsw0]' "$tmp/log"
+check "only that record is gone" test ! -e "$tmp/state/if-lsw0"
+check "the other stays" test -e "$tmp/state/if-lsw1"
+
+export LSW_NET_IFACE=lsw1
+check_status "removing the last one" 0 "$net" dns
+check "no records are left" test ! -e "$tmp/state/if-lsw1"
+
+# ---- the third: a marked block in /etc/resolv.conf -------------------
+
+reset
+resolvectl_fail
+resolvconf_fail
+cp "$tmp/resolv.conf" "$tmp/original"
+check_status "the marked block is the last resort" 0 "$net" dns 1.1.1.1 2001:0db8::1 \
+	search corp.example '~.'
+check_line "the block begins" '# BEGIN lsw (managed by bju-net; do not edit)' \
+	"$tmp/resolv.conf"
+check_line "with the IPv4 server" 'nameserver 1.1.1.1' "$tmp/resolv.conf"
+check_line "and the canonical IPv6 one" 'nameserver 2001:db8::1' "$tmp/resolv.conf"
+check_line "and the search list" 'search corp.example' "$tmp/resolv.conf"
+check_no_text "but no routing domain" '~.' "$tmp/resolv.conf"
+check_line "the block ends" '# END lsw' "$tmp/resolv.conf"
+check_line "the original comment is kept" '# the resolver of the system' "$tmp/resolv.conf"
+check "the block comes first" sh -c 'head -n 1 "$1" | grep -qx "^# BEGIN lsw (managed by bju-net; do not edit)$"' \
+	sh "$tmp/resolv.conf"
+check "the original is backed up" cmp "$tmp/original" "$tmp/state/resolv.conf.orig"
+check_line "the record names the block" 'mechanism=resolv.conf' "$tmp/state/if-lsw0"
+
+"$bju" net status > "$tmp/status" 2>&1
+check_text "status says a marked block is in use" 'resolver in use: /etc/resolv.conf (a marked block)' \
+	"$tmp/status"
+check_text "and shows the adapter" 'lsw0: 1.1.1.1 2001:db8::1' "$tmp/status"
+
+export LSW_NET_IFACE=lsw1
+check_status "a second adapter joins the block" 0 "$net" dns 192.0.2.53
+check_line "its server is there" 'nameserver 192.0.2.53' "$tmp/resolv.conf"
+check_count "the original appears once" 1 '# the resolver of the system' "$tmp/resolv.conf"
+check_count "the block appears once" 1 '# BEGIN lsw (managed by bju-net; do not edit)' \
+	"$tmp/resolv.conf"
+
+export LSW_NET_IFACE=lsw0
+: > "$tmp/log"
+check_status "the same set again does not duplicate" 0 "$net" dns 1.1.1.1 2001:0db8::1 \
+	search corp.example '~.'
+check_count "one block" 1 '# BEGIN lsw (managed by bju-net; do not edit)' "$tmp/resolv.conf"
+check_count "one IPv4 server" 1 'nameserver 1.1.1.1' "$tmp/resolv.conf"
+check_count "the original is still once" 1 'options edns0' "$tmp/resolv.conf"
+
+check_status "removing the first adapter" 0 "$net" dns
+check_no_text "drops its server" 'nameserver 1.1.1.1' "$tmp/resolv.conf"
+check_line "the other stays" 'nameserver 192.0.2.53' "$tmp/resolv.conf"
+
+export LSW_NET_IFACE=lsw1
+check_status "removing the last adapter" 0 "$net" dns
+check "the original is restored exactly" cmp "$tmp/original" "$tmp/resolv.conf"
+check "the backup is gone" test ! -e "$tmp/state/resolv.conf.orig"
+
+# ---- what it must not touch ------------------------------------------
+
+reset
+resolvectl_fail
+resolvconf_fail
+printf '# a file of another resolver\nnameserver 9.9.9.9\n' > "$tmp/target"
+cp "$tmp/target" "$tmp/target.orig"
+ln -s "$tmp/target" "$tmp/link.conf"
+export LSW_NET_RESOLV_CONF=$tmp/link.conf
+check_status "a symbolic link is left to its owner" 95 "$net" dns 1.1.1.1
+check "the link is still a link" test -L "$tmp/link.conf"
+check "and the target is untouched" cmp "$tmp/target.orig" "$tmp/target"
+
+export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 1.1.1.1\n' \
+	> "$tmp/resolv.conf"
+cp "$tmp/resolv.conf" "$tmp/damaged"
+check_status "a block without its end is not touched" 22 "$net" dns 8.8.8.8
+check "the damaged file is unchanged" cmp "$tmp/damaged" "$tmp/resolv.conf"
+
+# ---- a mechanism that worked before is taken back when it changes ----
+
+reset
+resolvectl_gone
+resolvconf_gone
+check_status "first through the block" 0 "$net" dns 1.1.1.1
+check_line "the block is there" 'nameserver 1.1.1.1' "$tmp/resolv.conf"
+resolvectl_ok
+check_status "then through resolvectl" 0 "$net" dns 8.8.8.8
+check_no_text "the block is gone" 'nameserver 1.1.1.1' "$tmp/resolv.conf"
+check "the file is back to the original" cmp "$tmp/original" "$tmp/resolv.conf"
+check_line "the record switched" 'mechanism=resolvectl' "$tmp/state/if-lsw0"
+
+# ---- the failure that an unprivileged helper has ---------------------
+
+if [ "$(id -u)" != 0 ]; then
+	reset
+	resolvectl_gone
+	resolvconf_gone
+	mkdir -p "$tmp/read-only"
+	cp "$tmp/resolv.conf" "$tmp/read-only/resolv.conf"
+	chmod 0555 "$tmp/read-only"
+	export LSW_NET_RESOLV_CONF=$tmp/read-only/resolv.conf
+	check_status "an unwritable file is reported" 13 "$net" dns 1.1.1.1
+	check_line "the record says not applied" 'applied=0' "$tmp/state/if-lsw0"
+	check_text "and why" 'not writable' "$tmp/state/if-lsw0"
+	"$bju" net status > "$tmp/status" 2>&1
+	check_text "status agrees" 'lsw0: 1.1.1.1 not applied:' "$tmp/status"
+	check_text "and says nothing can be written" 'cannot be written' "$tmp/status"
+	chmod 0755 "$tmp/read-only"
+	export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+else
+	echo "SKIP the unprivileged failure: running as root"
+fi
+
+# ---- what comes from a driver is sanitized ---------------------------
+
+reset
+resolvectl_ok
+: > "$tmp/log"
+check_status "a path in an interface name is refused" 22 env LSW_NET_IFACE=../evil \
+	"$net" dns 1.1.1.1
+check_status "an interface with a space is refused" 22 env 'LSW_NET_IFACE=lsw 0' \
+	"$net" dns 1.1.1.1
+check_status "an address with a command in it is refused" 22 "$net" dns \
+	"1.1.1.1;touch $tmp/pwn"
+check_status "a domain with a slash is refused" 22 "$net" dns 1.1.1.1 search bad/domain
+check "nothing was executed" test ! -s "$tmp/log"
+check "no file was made" test ! -e "$tmp/pwn"
+check "no record was written" sh -c '! ls "$1"/if-* >/dev/null 2>&1' sh "$tmp/state"
+
+[ "$status" = 0 ] || exit 1
+exit 0

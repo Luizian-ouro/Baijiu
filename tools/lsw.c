@@ -1833,13 +1833,257 @@ static void net_routes(void)
 }
 
 /* And the name servers that the resolver uses, and who applies them. */
+
+#define NET_DNS_TEXT	4096
+
+static const char *const resolvconf_candidates[] = {
+	"/usr/sbin/resolvconf", "/sbin/resolvconf", "/usr/bin/resolvconf", NULL
+};
+
+/* Where lsw-net records what an adapter wants, if any helper has run. */
+static int net_state_dir(char *out, size_t size)
+{
+	const char *value = getenv("LSW_NET_STATE_DIR"), *runtime;
+	char path[PATH_MAX];
+	struct stat st;
+
+	if (value) {
+		if (value[0] != '/' || strlen(value) >= size)
+			return 0;
+		snprintf(out, size, "%s", value);
+		return !stat(out, &st) && S_ISDIR(st.st_mode);
+	}
+	snprintf(path, sizeof(path), "/run/lsw/%u/net-dns", (unsigned)getuid());
+	if (!stat(path, &st) && S_ISDIR(st.st_mode)) {
+		snprintf(out, size, "%s", path);
+		return 1;
+	}
+	runtime = getenv("XDG_RUNTIME_DIR");
+	if (runtime && runtime[0] == '/') {
+		snprintf(path, sizeof(path), "%s/lsw/net-dns", runtime);
+		if (!stat(path, &st) && S_ISDIR(st.st_mode)) {
+			snprintf(out, size, "%s", path);
+			return 1;
+		}
+	}
+	snprintf(path, sizeof(path), "/tmp/lsw-net-dns-%u", (unsigned)getuid());
+	if (!stat(path, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid()) {
+		snprintf(out, size, "%s", path);
+		return 1;
+	}
+	return 0;
+}
+
+/* Like lsw-net, but without creating anything. */
+static int net_tool_exists(const char *variable, const char *const *candidates, char *out,
+                           size_t size)
+{
+	const char *value = getenv(variable);
+
+	if (value) {
+		if (value[0] != '/' || strlen(value) >= size)
+			return 0;
+		snprintf(out, size, "%s", value);
+		return !access(out, X_OK);
+	}
+	for (; *candidates; candidates++)
+		if (!access(*candidates, X_OK)) {
+			snprintf(out, size, "%s", *candidates);
+			return 1;
+		}
+	return 0;
+}
+
+/* The name that net status runs; PATH is used when no override says otherwise. */
+static const char *net_resolvectl_command(char *out, size_t size)
+{
+	const char *value = getenv("LSW_NET_RESOLVECTL");
+
+	if (!value)
+		return "resolvectl";
+	if (value[0] != '/' || strlen(value) >= size || access(value, X_OK))
+		return NULL;
+	snprintf(out, size, "%s", value);
+	return out;
+}
+
+static void net_resolv_conf_path(char *out, size_t size)
+{
+	const char *value = getenv("LSW_NET_RESOLV_CONF");
+
+	if (value && value[0] == '/' && strlen(value) < size)
+		snprintf(out, size, "%s", value);
+	else
+		snprintf(out, size, "/etc/resolv.conf");
+}
+
+/* lsw-net can write a marked block only into a regular file whose directory it may change. */
+static int net_resolv_conf_writable(char *out, size_t size)
+{
+	char copy[PATH_MAX], dir[PATH_MAX], *slash;
+	struct stat st;
+
+	net_resolv_conf_path(out, size);
+	if (lstat(out, &st) || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))
+		return 0;
+	if (access(out, W_OK))
+		return 0;
+	snprintf(copy, sizeof(copy), "%.*s", (int)sizeof(copy) - 1, out);
+	if ((slash = strrchr(copy, '/'))) {
+		*slash = 0;
+		snprintf(dir, sizeof(dir), "%.*s", (int)sizeof(dir) - 1, *copy ? copy : "/");
+	} else {
+		snprintf(dir, sizeof(dir), ".");
+	}
+	return !access(dir, W_OK);
+}
+
+static const char *net_dns_mechanism(const char *name)
+{
+	if (!strcmp(name, "resolvectl"))
+		return "systemd-resolved (resolvectl)";
+	if (!strcmp(name, "resolvconf"))
+		return "openresolv (resolvconf)";
+	if (!strcmp(name, "resolv.conf"))
+		return "/etc/resolv.conf (a marked block)";
+	return name;
+}
+
+static int net_dns_name_compare(const void *a, const void *b)
+{
+	return strcmp(a, b);
+}
+
+/* The mechanisms that the records say are in use, for the resolver line. */
+static void net_dns_used(char *out, size_t size)
+{
+	char state[PATH_MAX], path[PATH_MAX], line[NET_DNS_TEXT];
+	char used[4][32];
+	DIR *dir;
+	struct dirent *entry;
+	int count = 0, i;
+
+	out[0] = 0;
+	if (!net_state_dir(state, sizeof(state)) || !(dir = opendir(state)))
+		return;
+	while ((entry = readdir(dir))) {
+		char mechanism[32] = "";
+		int applied = 0;
+		FILE *file;
+
+		if (strncmp(entry->d_name, "if-", 3))
+			continue;
+		snprintf(path, sizeof(path), "%.*s/%.*s",
+		         (int)sizeof(path) - (int)sizeof(entry->d_name) - 2, state,
+		         (int)sizeof(entry->d_name), entry->d_name);
+		if (!(file = fopen(path, "re")))
+			continue;
+		while (fgets(line, sizeof(line), file)) {
+			line[strcspn(line, "\n")] = 0;
+			if (!strncmp(line, "mechanism=", 10))
+				snprintf(mechanism, sizeof(mechanism), "%.*s",
+				         (int)sizeof(mechanism) - 1, line + 10);
+			else if (!strncmp(line, "applied=", 8))
+				applied = atoi(line + 8);
+		}
+		fclose(file);
+		if (!applied || !mechanism[0])
+			continue;
+		for (i = 0; i < count && strcmp(used[i], mechanism); i++);
+		if (i == count && count < 4)
+			snprintf(used[count++], sizeof(used[0]), "%.*s",
+			         (int)sizeof(used[0]) - 1, mechanism);
+	}
+	closedir(dir);
+	for (i = 0; i < count; i++) {
+		size_t len = strlen(out);
+
+		if (len && len + 2 < size) {
+			out[len++] = ',';
+			out[len++] = ' ';
+			out[len] = 0;
+		}
+		if (len < size - 1)
+			snprintf(out + len, size - len, "%.*s", (int)(size - len - 1),
+			         net_dns_mechanism(used[i]));
+	}
+}
+
+/* One line per adapter that a driver has set name servers on, applied or not. */
+static void net_dns_adapters(void)
+{
+	char state[PATH_MAX], names[64][64];
+	DIR *dir;
+	struct dirent *entry;
+	int count = 0, i, found = 0;
+
+	if (!net_state_dir(state, sizeof(state)) || !(dir = opendir(state))) {
+		printf("  (no adapter has set name servers)\n");
+		return;
+	}
+	while (count < 64 && (entry = readdir(dir)))
+		if (!strncmp(entry->d_name, "if-", 3))
+			snprintf(names[count++], sizeof(names[0]), "%s", entry->d_name + 3);
+	closedir(dir);
+	qsort(names, count, sizeof(names[0]), net_dns_name_compare);
+	for (i = 0; i < count; i++) {
+		char path[PATH_MAX], line[NET_DNS_TEXT], mechanism[32] = "", reason[512] = "";
+		char servers[NET_DNS_TEXT] = "", search[NET_DNS_TEXT] = "";
+		int applied = 0;
+		FILE *file;
+
+		snprintf(path, sizeof(path), "%.*s/if-%.*s",
+		         (int)sizeof(path) - 4 - (int)sizeof(names[0]) - 1, state,
+		         (int)sizeof(names[0]), names[i]);
+		if (!(file = fopen(path, "re")))
+			continue;
+		while (fgets(line, sizeof(line), file)) {
+			line[strcspn(line, "\n")] = 0;
+			if (!strncmp(line, "mechanism=", 10))
+				snprintf(mechanism, sizeof(mechanism), "%.*s",
+				         (int)sizeof(mechanism) - 1, line + 10);
+			else if (!strncmp(line, "applied=", 8))
+				applied = atoi(line + 8);
+			else if (!strncmp(line, "servers=", 8))
+				snprintf(servers, sizeof(servers), "%.*s", (int)sizeof(servers) - 1,
+				         line + 8);
+			else if (!strncmp(line, "search=", 7))
+				snprintf(search, sizeof(search), "%.*s", (int)sizeof(search) - 1,
+				         line + 7);
+			else if (!strncmp(line, "reason=", 7))
+				snprintf(reason, sizeof(reason), "%.*s", (int)sizeof(reason) - 1,
+				         line + 7);
+		}
+		fclose(file);
+		if (!mechanism[0])
+			continue;
+		printf("  %s: %s", names[i], servers[0] ? servers : "(no name servers)");
+		if (search[0])
+			printf(" (search %s)", search);
+		if (applied)
+			printf(" via %s%s%s\n", net_dns_mechanism(mechanism),
+			       reason[0] ? "; " : "", reason[0] ? reason : "");
+		else
+			printf(" not applied%s%s\n", reason[0] ? ": " : "", reason);
+		found = 1;
+	}
+	if (!found)
+		printf("  (no adapter has set name servers)\n");
+}
+
 static void net_dns(void)
 {
-	int status = -1;
-	char *out = capture_tool((char *[]){ "resolvectl", "dns", NULL }, &status);
-	char *save = NULL, *line = strtok_r(out, "\n", &save);
-	int found = 0;
+	char tool[PATH_MAX], conf[PATH_MAX];
+	const char *command = net_resolvectl_command(tool, sizeof(tool));
+	char *out;
+	char *save = NULL, *line;
+	int status = -1, found = 0;
 
+	if (command)
+		out = capture_tool((char *[]){ (char *)command, "dns", NULL }, &status);
+	else
+		out = calloc(1, 1);
+	line = strtok_r(out, "\n", &save);
 	while (line) {
 		char *text = line;
 
@@ -1853,10 +2097,28 @@ static void net_dns(void)
 	}
 	if (!found)
 		printf("  (none)\n");
-	if (status == 0)
+	if (status == 0) {
 		printf("  resolver: systemd-resolved; name servers that drivers set are applied\n");
-	else
-		printf("  resolver: Linux's own; name servers that drivers set are shown, not used\n");
+	} else {
+		char used[2 * NET_DNS_TEXT];
+
+		net_dns_used(used, sizeof(used));
+		if (used[0]) {
+			printf("  resolver in use: %s; systemd-resolved is not running\n", used);
+		} else if (net_tool_exists("LSW_NET_RESOLVCONF", resolvconf_candidates, tool,
+		                           sizeof(tool))) {
+			printf("  resolver: openresolv (resolvconf), when it may write; "
+			       "systemd-resolved is not running\n");
+		} else if (net_resolv_conf_writable(conf, sizeof(conf))) {
+			printf("  resolver: %s (a marked block); systemd-resolved is not running\n",
+			       conf);
+		} else {
+			net_resolv_conf_path(conf, sizeof(conf));
+			printf("  resolver: none: systemd-resolved is not running, resolvconf is not "
+			       "installed, and %s cannot be written\n", conf);
+		}
+	}
+	net_dns_adapters();
 	free(out);
 }
 

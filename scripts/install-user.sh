@@ -22,6 +22,11 @@ install_versioned make -C "$OBJ/wine" install-lib ${STRIP:+INSTALL_PROGRAM_FLAGS
 # Network drivers need it to make their adapters.  Users in the group NET_GROUP
 # can do so then, and with that change where the traffic of this machine goes.
 # A new version is for the same group as the old one.
+#
+# Name servers that such a driver sets go to systemd-resolved or openresolv's
+# resolvconf.  Without either, bju-net writes a marked block of /etc/resolv.conf,
+# which needs a write access that the capabilities do not give: a helper of the
+# group then reports the servers as not applied instead (see bju net status).
 make -C "$top/tools" O="$OBJ/tools" LSW_ROOT="$PREFIX" "$OBJ/tools/bju-net" >/dev/null
 current_net=$DESTDIR${LSW_TARGET:-$PREFIX}/current/bin/bju-net
 if [ -z "$NET_GROUP" ]; then
