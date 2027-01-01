@@ -189,10 +189,10 @@ bju install              # and then does it
 
 It reads the distribution and its package manager, the architecture, whether the headers of the
 running kernel are there, and whether Secure Boot is on. On Arch and its derivatives it installs
-the release's `baijiu` and `baijiu-dkms` packages with `pacman -U`; on Debian and Ubuntu, the two
-`.deb` files with `apt-get install`; anywhere else, the portable bundle, for one user and without
-the kernel module. Without the headers of the running kernel it installs the userspace and says
-which headers package would give it the module.
+the release's `baijiu` and `baijiu-dkms` packages with `pacman -U`; on systems with `apt-get`, the
+release's two Debian 12 `.deb` files with `apt-get install`; anywhere else, the portable bundle,
+for one user and without the kernel module. Without the headers of the running kernel it installs
+the userspace and says which headers package would give it the module.
 
 The files come from the GitHub release of this command's version, and each is held to its digest
 in the release's `SHA256SUMS` before anything runs. `--from FILE` installs a file you have instead:
