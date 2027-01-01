@@ -71,6 +71,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "lsw-net.h"
@@ -473,8 +474,16 @@ static void keep_capability(void)
  * The helpers are short-lived, so which adapter wants which servers, and which mechanism took
  * them, is kept in a record per adapter under /run/lsw/<uid>/net-dns (the runtime directory, or
  * /tmp, when that is not writable).  Removing an adapter recomputes the block of /etc/resolv.conf
- * from the records that are left: the last one restores the file, and entries of others are never
- * touched or reordered.
+ * from the records that are left: the last one restores the file by taking the block out, and
+ * entries of others are never touched or reordered.  The records do not outlive a reboot and the
+ * block does, so every change reconciles it as well; a block that no record owns is one of an
+ * earlier run and is removed instead of being left in front of the name servers just applied.
+ *
+ * Before the block is written the first time, the file without it is copied to
+ * "resolv.conf.orig" in the state directory.  That copy is for an administrator who wants to look
+ * at what was there; nothing reads it back, and it is removed when the last block goes.  Restoring
+ * is done by removing the block from the file, so entries that others added while it was in place
+ * stay where they are.
  *
  * Interface names and addresses come from drivers.  Both are validated, and the addresses are
  * rewritten in their canonical form, before any of them is used in an argument or a file name.
@@ -790,7 +799,30 @@ static int mechanism_id(const char *name)
 
 static char *tool_env[3];
 static char tool_env_log[PATH_MAX + 32];
-static int tool_status;
+static int tool_status, tool_timed_out, tool_timeout_used;
+
+/* A resolver that hangs must not hold the driver: after this many seconds it is killed and the
+ * next mechanism gets its turn.  Nothing here waits for a person, and resolvectl talks to a
+ * daemon over D-Bus, so half a minute is far beyond a slow helper and still bounded. */
+#define TOOL_TIMEOUT 30
+
+/* The bound for a test that cannot wait half a minute.  It is read with secure_getenv(), like
+ * the paths of the tools, so a helper with file capabilities does not take it from a program
+ * of the Windows side. */
+static int tool_timeout(void)
+{
+	const char *value = secure_getenv("LSW_NET_TOOL_TIMEOUT");
+	char *end;
+	long seconds;
+
+	if (!value || !*value || strlen(value) >= 8)
+		return TOOL_TIMEOUT;
+	errno = 0;
+	seconds = strtol(value, &end, 10);
+	if (errno || *end || seconds < 1 || seconds > 3600)
+		return TOOL_TIMEOUT;
+	return (int)seconds;
+}
 
 static char *const *tool_environment(void)
 {
@@ -807,12 +839,51 @@ static char *const *tool_environment(void)
 	return tool_env;
 }
 
+/* A helper is given its input on stdin, and may exit before it has read any of it.  SIGPIPE is
+ * ignored only while the parent writes: the disposition of the child was decided at the fork,
+ * so it stays the default there, and a program that the helper starts does not inherit ours. */
+static void write_input(int fd, const char *input)
+{
+	struct sigaction ignore = { .sa_handler = SIG_IGN }, old;
+	size_t len = strlen(input), done = 0;
+	ssize_t written;
+	int changed = !sigaction(SIGPIPE, &ignore, &old);
+
+	while (done < len && (written = write(fd, input + done, len - done)) > 0)
+		done += written;
+	if (changed)
+		sigaction(SIGPIPE, &old, NULL);
+}
+
+/* Waits for the helper for at most @seconds.  Returns 1 when it exited, 0 when it was killed,
+ * and -1 when the wait itself failed. */
+static int wait_tool(pid_t pid, int *status, int seconds)
+{
+	struct timespec tick = { 0, 50 * 1000 * 1000 };
+	int i;
+
+	for (i = 0; i < seconds * 20; i++) {
+		pid_t done = waitpid(pid, status, WNOHANG);
+
+		if (done == pid)
+			return 1;
+		if (done == -1 && errno != EINTR)
+			return -1;
+		nanosleep(&tick, NULL);	/* interrupted: look again */
+	}
+	kill(pid, SIGKILL);
+	while (waitpid(pid, status, 0) == -1 && errno == EINTR);
+	return 0;
+}
+
 static int run_tool(const char *path, char *const *args, const char *input)
 {
 	char *const *environment = tool_environment();
-	int pipes[2] = { -1, -1 }, status;
+	int pipes[2] = { -1, -1 }, status, waited, timeout = tool_timeout();
 	pid_t pid;
 
+	tool_timed_out = 0;
+	tool_timeout_used = timeout;
 	if (input && pipe2(pipes, O_CLOEXEC))
 		return errno;
 	pid = fork();
@@ -847,16 +918,20 @@ static int run_tool(const char *path, char *const *args, const char *input)
 		_exit(127);
 	}
 	if (input) {
-		size_t len = strlen(input), done = 0;
-		ssize_t written;
-
 		close(pipes[0]);
-		while (done < len && (written = write(pipes[1], input + done, len - done)) > 0)
-			done += written;
+		write_input(pipes[1], input);
 		close(pipes[1]);
 	}
-	if (waitpid(pid, &status, 0) != pid)
+	waited = wait_tool(pid, &status, timeout);
+	if (waited < 0) {
+		tool_status = -1;
 		return errno;
+	}
+	if (!waited) {
+		tool_status = -1;
+		tool_timed_out = 1;
+		return ETIMEDOUT;
+	}
 	if (WIFEXITED(status)) {
 		tool_status = WEXITSTATUS(status);
 		if (!tool_status)
@@ -869,7 +944,9 @@ static int run_tool(const char *path, char *const *args, const char *input)
 
 static void tool_note(char *note, size_t size, const char *what, int ret)
 {
-	if (ret == ENOENT)
+	if (ret == ETIMEDOUT && tool_timed_out)
+		snprintf(note, size, "%s did not finish within %d s", what, tool_timeout_used);
+	else if (ret == ENOENT)
 		snprintf(note, size, "%s could not be started", what);
 	else if (tool_status >= 0)
 		snprintf(note, size, "%s exited with status %d", what, tool_status);
@@ -1136,6 +1213,31 @@ static char *strip_block(const char *text, size_t size, size_t *out_size)
 	out[used] = 0;
 	*out_size = used;
 	return out;
+}
+
+/* Whether the file has a line of the marked block.  It is only ever changed through
+ * direct_recompute(), which proves that the block is one of ours; this is for the decisions
+ * that come before that, where a file with nothing of ours must not count as an error. */
+static int block_present(const char *path)
+{
+	char *text = NULL;
+	size_t size = 0, i = 0;
+	int found = 0;
+
+	if (read_file(path, &text, &size))
+		return 0;
+	while (i < size && !found) {
+		size_t start = i;
+
+		while (i < size && text[i] != '\n')
+			i++;
+		if (!strncmp(text + start, DNS_MARK_BEGIN, strlen(DNS_MARK_BEGIN)))
+			found = 1;
+		if (i < size)
+			i++;
+	}
+	free(text);
+	return found;
 }
 
 static void directory_of(const char *path, char *out, size_t size)
@@ -1434,11 +1536,23 @@ out:
 	return ret;
 }
 
+/* The block outlives the records: they are under /run or /tmp and go away with a reboot, the
+ * block is in a file that does not.  So a change that does not use the block has to take it
+ * back as well, or a block of an earlier run stays in front of the name servers of the
+ * mechanism that was just used.  Returns 0 when there is no block to reconcile, which also
+ * keeps a file of another resolver (a symbolic link, or one that cannot be read) from making
+ * a change fail when nothing of ours is in it. */
+static int reconcile_block(const char *state, const char *conf, char *note, size_t nnote)
+{
+	if (!state[0] || !block_present(conf))
+		return 0;
+	return direct_recompute(state, conf, note, nnote);
+}
+
 static int dns_remove(const char *iface, const char *state, const char *conf, int previous,
                       char *note, size_t nnote)
 {
 	char tool[PATH_MAX];
-	int first = 0, ret;
 
 	note[0] = 0;
 	switch (previous) {
@@ -1460,18 +1574,16 @@ static int dns_remove(const char *iface, const char *state, const char *conf, in
 	default:
 		break;
 	}
-	/* nothing was recorded: take it back from all of them, as far as they are here */
-	if (resolvectl_path(tool, sizeof(tool))) {
-		if ((ret = resolvectl_apply(tool, iface, NULL, 1, note, nnote)) && !first)
-			first = ret;
-	}
-	if (resolvconf_path(tool, sizeof(tool))) {
-		if ((ret = resolvconf_apply(tool, iface, NULL, 1, note, nnote)) && !first)
-			first = ret;
-	}
-	if (state[0] && (ret = direct_recompute(state, conf, note, nnote)) && !first)
-		first = ret;
-	return first;
+	/* Nothing was recorded.  That is what a reboot leaves behind, so taking the adapter out
+	 * again must not fail just because there is no entry of it anywhere: the tools are asked
+	 * anyway, in case an earlier record was lost, but a clear that changes nothing is not an
+	 * error.  The one thing that this program owns and can still see is the block, so only a
+	 * block that is left behind after the attempt fails. */
+	if (resolvectl_path(tool, sizeof(tool)))
+		resolvectl_apply(tool, iface, NULL, 1, note, nnote);
+	if (resolvconf_path(tool, sizeof(tool)))
+		resolvconf_apply(tool, iface, NULL, 1, note, nnote);
+	return reconcile_block(state, conf, note, nnote);
 }
 
 /* The servers and domains of a record, for a removal that failed and has to keep them. */
@@ -1594,11 +1706,29 @@ static int set_dns(int argc, char **argv)
 				break;
 			}
 		}
+		if (state[0] && chosen != DNS_RESOLVFILE) {
+			char rnote[DNS_REASON] = "";
+
+			/* A block of an earlier run may be in the file, from before a reboot that
+			 * took the records with it; it has to go, or its servers stay in front of
+			 * the ones just applied.  If it cannot be taken back, the record says so,
+			 * and "bju net status" shows it. */
+			if (reconcile_block(state, conf, rnote, sizeof(rnote))) {
+				reason_add(note, sizeof(note), rnote);
+				record_write(state, iface, mechanism_name(chosen), 1, &cfg, note);
+			}
+		}
 		return 0;
 	}
 
-	if (state[0])
+	if (state[0]) {
+		char rnote[DNS_REASON];
+
+		/* nothing could be applied: take back a block of an earlier run all the same,
+		 * so that its servers of a dead VPN do not outlive this attempt */
+		reconcile_block(state, conf, rnote, sizeof(rnote));
 		record_write(state, iface, mechanism_name(DNS_NONE), 0, &cfg, reason);
+	}
 	return last;
 }
 
@@ -1683,8 +1813,6 @@ int main(int argc, char **argv)
 	};
 	unsigned int i;
 
-	/* a helper may exit before it has read what it was given; see run_tool */
-	signal(SIGPIPE, SIG_IGN);
 	for (i = 0; argc > 1 && i < sizeof(commands) / sizeof(commands[0]); i++)
 		if (!strcmp(argv[1], commands[i].name)) {
 			if ((!strcmp(argv[1], "frames") || !strcmp(argv[1], "capture") ||

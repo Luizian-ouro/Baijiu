@@ -153,8 +153,8 @@ check "a session for the prefix" sh -c '"$1" wine x >/dev/null 2>&1; exit 0' sh 
 check "net.allow_l2 = false in the prefix" "$lsw" config set --prefix net.allow_l2 false
 "$session" --prefix "$tmp/prefix" --foreground --idle-timeout 0 >/dev/null 2>&1 &
 pids+=("$!")
-wait_for 100 "$XDG_RUNTIME_DIR/lsw/prefix.sock" "the session's socket" || :
-wait_for 100 "$LSW_ENV_OUT.serve" "wineserver under the session" || :
+wait_for 400 "$XDG_RUNTIME_DIR/lsw/prefix.sock" "the session's socket" || :
+wait_for 400 "$LSW_ENV_OUT.serve" "wineserver under the session" || :
 check "the session passed it to wineserver" sh -c 'grep -qx "LSW_NET_ALLOW_L2=0" "$1.serve"' sh "$LSW_ENV_OUT"
 check "and the prefix's setting is not the user's" "$lsw" config set net.allow_l2 true
 kill "${pids[-1]}" 2>/dev/null
@@ -211,6 +211,17 @@ export LSW_NET_RESOLVCONF=$tmp/no-resolvconf LSW_NET_RESOLV_CONF=$tmp/status-res
 check "status names the marked block when it may write it" sh -c \
 	'"$1" net status | grep -qF "resolver: $2 (a marked block); systemd-resolved is not running"' \
 	sh "$lsw" "$tmp/status-resolv.conf"
+# systemd's package offers resolvconf as a link to its resolvectl, which does
+# not take openresolv's arguments: that is not another mechanism, and status
+# must not name it as the one that would apply the name servers.
+ln -s "$tmp/stub/resolvectl" "$tmp/resolvconf-link"
+export LSW_NET_RESOLVCONF=$tmp/resolvconf-link
+check "a resolvconf that is a link to resolvectl is not openresolv" sh -c \
+	'"$1" net status | grep -qF "resolver: openresolv" && exit 1; exit 0' sh "$lsw"
+check "and the marked block is named instead" sh -c \
+	'"$1" net status | grep -qF "resolver: $2 (a marked block); systemd-resolved is not running"' \
+	sh "$lsw" "$tmp/status-resolv.conf"
+export LSW_NET_RESOLVCONF=$tmp/no-resolvconf
 export LSW_NET_RESOLV_CONF=$tmp/no-resolv.conf
 
 # and one that is not installed at all

@@ -253,6 +253,8 @@ check_line "the record names the block" 'mechanism=resolv.conf' "$tmp/state/if-l
 check_text "status says a marked block is in use" 'resolver in use: /etc/resolv.conf (a marked block)' \
 	"$tmp/status"
 check_text "and shows the adapter" 'lsw0: 1.1.1.1 2001:db8::1' "$tmp/status"
+check_no_text "status does not warn while an adapter owns the block" \
+	'marked block that no adapter owns' "$tmp/status"
 
 export LSW_NET_IFACE=lsw1
 check_status "a second adapter joins the block" 0 "$net" dns 192.0.2.53
@@ -277,6 +279,96 @@ export LSW_NET_IFACE=lsw1
 check_status "removing the last adapter" 0 "$net" dns
 check "the original is restored exactly" cmp "$tmp/original" "$tmp/resolv.conf"
 check "the backup is gone" test ! -e "$tmp/state/resolv.conf.orig"
+
+# ---- a block that outlives its records -------------------------------
+#
+# The records are under /run and go away with a reboot; the block is in
+# /etc/resolv.conf and does not.  A change that does not use the block must
+# still take it back, or the servers of a VPN that is no longer there stay
+# in front of the ones that were just applied, and status claims the wrong
+# mechanism.
+
+reset
+cp "$tmp/resolv.conf" "$tmp/original"
+resolvectl_gone
+resolvconf_gone
+check_status "a block is applied" 0 "$net" dns 10.1.1.1
+check_line "and is in the file" 'nameserver 10.1.1.1' "$tmp/resolv.conf"
+rm -rf "$tmp/state"		# as a reboot takes the volatile records
+mkdir -p "$tmp/state"
+resolvectl_ok
+resolvconf_gone
+check_status "then resolvectl applies the servers of the same adapter" 0 "$net" dns 10.2.2.2
+check_no_text "the block of the earlier run is gone" 'nameserver 10.1.1.1' "$tmp/resolv.conf"
+check "the file is the original again" cmp "$tmp/original" "$tmp/resolv.conf"
+"$bju" net status > "$tmp/status" 2>&1
+check_text "status shows the mechanism that is applied now" \
+	'lsw0: 10.2.2.2 via systemd-resolved (resolvectl)' "$tmp/status"
+check_no_text "and no warning about a block" 'marked block that no adapter owns' "$tmp/status"
+
+# A block with no record at all (the state directory was wiped after the
+# block was written) is the same hazard, without a previous record.
+reset
+resolvectl_ok
+resolvconf_gone
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+	>> "$tmp/resolv.conf"
+"$bju" net status > "$tmp/status" 2>&1
+check_text "status warns about a block that no adapter owns" \
+	'marked block that no adapter owns' "$tmp/status"
+check_text "and names the file it is in" "$tmp/resolv.conf" "$tmp/status"
+check_status "an apply through resolvectl takes the stale block back" 0 "$net" dns 10.2.2.2
+check_no_text "the stale server is gone" 'nameserver 10.1.1.1' "$tmp/resolv.conf"
+check "the file is the original again" cmp "$tmp/original" "$tmp/resolv.conf"
+"$bju" net status > "$tmp/status" 2>&1
+check_text "status names the mechanism the record has" \
+	'lsw0: 10.2.2.2 via systemd-resolved (resolvectl)' "$tmp/status"
+check_no_text "and no longer warns" 'marked block that no adapter owns' "$tmp/status"
+
+# ---- a helper that does not finish -----------------------------------
+#
+# A wedged resolver must not hold the driver for ever: the wait is bounded
+# (LSW_NET_TOOL_TIMEOUT lowers the bound for the test), the helper is
+# killed, and the next mechanism gets its turn.
+
+reset
+resolvectl_gone
+resolvconf_gone
+cat > "$tmp/slow-resolvectl" <<'EOF'
+#!/bin/sh
+exec sleep 30
+EOF
+chmod 755 "$tmp/slow-resolvectl"
+export LSW_NET_RESOLVECTL=$tmp/slow-resolvectl
+check_status "a resolver that hangs is given up on" 0 \
+	env LSW_NET_TOOL_TIMEOUT=1 "$net" dns 10.3.3.3
+check_line "and the marked block takes the server" 'nameserver 10.3.3.3' "$tmp/resolv.conf"
+
+reset
+resolvconf_gone
+printf '# another resolver\n' > "$tmp/slow-target"
+ln -s "$tmp/slow-target" "$tmp/slow-link.conf"
+export LSW_NET_RESOLVECTL=$tmp/slow-resolvectl LSW_NET_RESOLV_CONF=$tmp/slow-link.conf
+check_status "a resolver that hangs and no block is an error" 95 \
+	env LSW_NET_TOOL_TIMEOUT=1 "$net" dns 10.3.3.3
+check_text "the record says how long it waited" 'did not finish within 1 s' \
+	"$tmp/state/if-lsw0"
+check "and the link is left alone" test -L "$tmp/slow-link.conf"
+export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
+# ---- a clear that has no record to go by -----------------------------
+#
+# The records are volatile, so an adapter can be removed after they are
+# gone.  Neither tool has an entry of it then, and their refusal of one that
+# is not there is not an error: a clear that changes nothing succeeds.
+
+reset
+resolvectl_fail
+resolvconf_fail
+check_status "a clear without a record succeeds" 0 "$net" dns
+check "and applies nothing" test ! -e "$tmp/state/if-lsw0"
+check_count "the file keeps its server" 1 'nameserver 9.9.9.9' "$tmp/resolv.conf"
+check_no_text "and no block was written" '# BEGIN lsw' "$tmp/resolv.conf"
 
 # ---- what it must not touch ------------------------------------------
 

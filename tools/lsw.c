@@ -1894,6 +1894,28 @@ static int net_tool_exists(const char *variable, const char *const *candidates, 
 	return 0;
 }
 
+/* openresolv's program is called resolvconf.  systemd's package offers the same name as a link
+ * to its resolvectl, which does not take openresolv's arguments: that is the mechanism of the
+ * first line, not a second one, so it must not be named as a fallback that could apply them. */
+static int net_is_openresolv(const char *path, const char *resolvectl)
+{
+	struct stat a, b;
+	char *target, *base;
+	int openresolv = 1;
+
+	if (resolvectl && !stat(path, &a) && !stat(resolvectl, &b) &&
+	    a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+		return 0;
+	if (!(target = realpath(path, NULL)))
+		return 1;
+	base = strrchr(target, '/');
+	base = base ? base + 1 : target;
+	if (!strcmp(base, "resolvectl"))
+		openresolv = 0;
+	free(target);
+	return openresolv;
+}
+
 /* The name that net status runs; PATH is used when no override says otherwise. */
 static const char *net_resolvectl_command(char *out, size_t size)
 {
@@ -1954,18 +1976,16 @@ static int net_dns_name_compare(const void *a, const void *b)
 	return strcmp(a, b);
 }
 
-/* The mechanisms that the records say are in use, for the resolver line. */
-static void net_dns_used(char *out, size_t size)
+/* The mechanisms that the records say are applied, once each, in the order they are met. */
+static int net_dns_record_mechanisms(char used[][32], int max)
 {
 	char state[PATH_MAX], path[PATH_MAX], line[NET_DNS_TEXT];
-	char used[4][32];
 	DIR *dir;
 	struct dirent *entry;
 	int count = 0, i;
 
-	out[0] = 0;
 	if (!net_state_dir(state, sizeof(state)) || !(dir = opendir(state)))
-		return;
+		return 0;
 	while ((entry = readdir(dir))) {
 		char mechanism[32] = "";
 		int applied = 0;
@@ -1990,11 +2010,20 @@ static void net_dns_used(char *out, size_t size)
 		if (!applied || !mechanism[0])
 			continue;
 		for (i = 0; i < count && strcmp(used[i], mechanism); i++);
-		if (i == count && count < 4)
+		if (i == count && count < max)
 			snprintf(used[count++], sizeof(used[0]), "%.*s",
 			         (int)sizeof(used[0]) - 1, mechanism);
 	}
 	closedir(dir);
+	return count;
+}
+
+/* The same list as one phrase, for the resolver line. */
+static void net_dns_used(char *out, size_t size, char used[][32], int count)
+{
+	int i;
+
+	out[0] = 0;
 	for (i = 0; i < count; i++) {
 		size_t len = strlen(out);
 
@@ -2007,6 +2036,25 @@ static void net_dns_used(char *out, size_t size)
 			snprintf(out + len, size - len, "%.*s", (int)(size - len - 1),
 			         net_dns_mechanism(used[i]));
 	}
+}
+
+/* Whether the resolver file has a line of the marked block of lsw-net.  status only reads it:
+ * taking it out takes the privileges of the helper, and "bju net status" is a report. */
+static int net_resolv_conf_block(char *out, size_t size)
+{
+	char line[4096];
+	FILE *file;
+
+	net_resolv_conf_path(out, size);
+	if (!(file = fopen(out, "re")))
+		return 0;
+	while (fgets(line, sizeof(line), file))
+		if (!strncmp(line, "# BEGIN lsw", strlen("# BEGIN lsw"))) {
+			fclose(file);
+			return 1;
+		}
+	fclose(file);
+	return 0;
 }
 
 /* One line per adapter that a driver has set name servers on, applied or not. */
@@ -2073,12 +2121,17 @@ static void net_dns_adapters(void)
 
 static void net_dns(void)
 {
-	char tool[PATH_MAX], conf[PATH_MAX];
+	char tool[PATH_MAX], conf[PATH_MAX], mechanisms[4][32], used[2 * NET_DNS_TEXT];
 	const char *command = net_resolvectl_command(tool, sizeof(tool));
 	char *out;
 	char *save = NULL, *line;
-	int status = -1, found = 0;
+	int status = -1, found = 0, count, i, block, owned = 0;
 
+	count = net_dns_record_mechanisms(mechanisms, 4);
+	for (i = 0; i < count; i++)
+		if (!strcmp(mechanisms[i], "resolv.conf"))
+			owned = 1;
+	block = net_resolv_conf_block(conf, sizeof(conf));
 	if (command)
 		out = capture_tool((char *[]){ (char *)command, "dns", NULL }, &status);
 	else
@@ -2100,13 +2153,11 @@ static void net_dns(void)
 	if (status == 0) {
 		printf("  resolver: systemd-resolved; name servers that drivers set are applied\n");
 	} else {
-		char used[2 * NET_DNS_TEXT];
-
-		net_dns_used(used, sizeof(used));
+		net_dns_used(used, sizeof(used), mechanisms, count);
 		if (used[0]) {
 			printf("  resolver in use: %s; systemd-resolved is not running\n", used);
 		} else if (net_tool_exists("LSW_NET_RESOLVCONF", resolvconf_candidates, tool,
-		                           sizeof(tool))) {
+		                           sizeof(tool)) && net_is_openresolv(tool, command)) {
 			printf("  resolver: openresolv (resolvconf), when it may write; "
 			       "systemd-resolved is not running\n");
 		} else if (net_resolv_conf_writable(conf, sizeof(conf))) {
@@ -2118,6 +2169,12 @@ static void net_dns(void)
 			       "installed, and %s cannot be written\n", conf);
 		}
 	}
+	/* The block outlives the records, which are under /run: one that no record claims is left
+	 * from an earlier run and wins over the name servers above.  The helper removes it on its
+	 * next change; a report does not write the resolver file. */
+	if (block && !owned)
+		printf("  warning: %s has a marked block that no adapter owns; it is left from "
+		       "an earlier run and takes the place of the name servers above\n", conf);
 	net_dns_adapters();
 	free(out);
 }
