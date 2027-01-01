@@ -975,6 +975,10 @@ static void test_buffers( void )
     compare( "second buffer", NULL, 0 );
     write_compare( "text in the second buffer", "second\x1b[4;4Hx" );
     request( REQ_OLDBUF, 0 );
+    /* SetConsoleActiveScreenBuffer returns before the console host has shown the
+     * buffer; a request it answers is queued behind the activation, so the output
+     * of the switch has been written when this returns */
+    request( REQ_OUTMODE, ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING );
     t_puts( &wanted, "\x1b[2J\x1b[Hfirst" );
     compare( "back to the first buffer", NULL, 0 );
 }
