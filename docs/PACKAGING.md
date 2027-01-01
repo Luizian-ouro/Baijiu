@@ -163,14 +163,15 @@ gets none, and without DKMS the package still installs and programs still run,
 through Wine's own paths.
 
 Stock Debian 12 is kernel 6.1, and the module builds there: `vm_flags_mod()`
-and `receive_fd()` have fallbacks below 6.3 and 6.8, and the ftrace accessors
-the system call hook needs are compiled in only from 6.2.  Only the build is
-verified on such a kernel — the packaging workflow compiles the module against
-bookworm's headers and checks that DKMS installed it; it does not load it or
-run a program with it.  One feature is missing there: the hook for the NT
-system calls that programs make themselves needs 6.2 or later, which added
-`ftrace_regs_get_argument()` and `ftrace_regs_set_instruction_pointer()`, so
-below it the module reports the feature as missing and Wine uses seccomp for
+and `vm_flags_clear()` have fallbacks below 6.3 and `receive_fd()` below 6.8,
+and the system call hook needs the ftrace accessors that 6.2 added, so it is
+compiled in only from 6.2.  Only the build is verified on such a kernel — the
+packaging workflow compiles the module against bookworm's headers and checks
+that DKMS installed it; it does not load it or run a program with it.  One
+feature is missing there: the hook for the NT system calls that programs make
+themselves needs 6.2 or later, which added `ftrace_regs_get_argument()` and
+`ftrace_regs_set_instruction_pointer()`, so below it the module reports the
+feature as missing and Wine uses seccomp for
 those calls, as it does without the module.  The 6.8 of the README's
 requirements is the kernel this is built and tested with.
 

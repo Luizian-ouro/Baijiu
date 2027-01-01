@@ -226,10 +226,13 @@ static int open_file(struct lsw_channel *ch, s32 __user *ufd)
 	 * so the caller was told the number afterwards and a fault closed it.
 	 * That is the wrong order: another thread of the caller can find the
 	 * descriptor between the two, and the close then takes the file away
-	 * from under it.  So the three steps are here, in the order 6.8's
-	 * receive_fd() takes them and lsw_handle.c already installs with: a
-	 * free number, the number to the caller, and the file installed only
-	 * once that write has worked.
+	 * from under it.  So the steps are here in 6.8's order: a free number,
+	 * the number to the caller, and the file installed only once that write
+	 * has worked.  That is 6.8's order minus security_file_receive() and
+	 * __receive_sock(), which are not exported; on a kernel before 6.8 that
+	 * means the LSM file_receive hook (SELinux, AppArmor, Smack) does not
+	 * run, nor the netprio and net_cls update for a passed socket.
+	 * lsw_handle.c installs this way already.
 	 */
 	int fd = get_unused_fd_flags(O_CLOEXEC);
 

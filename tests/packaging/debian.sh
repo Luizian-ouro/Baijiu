@@ -76,18 +76,36 @@ package_of() {
 }
 
 # The lines of one step of the workflow, from its name to the next one: $1 is
-# the name, as it is written after "- name: ".  A step that is not there
-# prints nothing, so the check that reads it fails instead of passing over a
-# step that has been renamed.
+# the name, as it is written after "- name: ".  Any step marker ends the one
+# before it, named or not, so a body never runs into the "- uses:" or "- run:"
+# step that follows.  A step that is not there prints nothing, so the check
+# that reads it fails instead of passing over a step that has been renamed.
 step_body() {	# name
 	awk -v want="$1" '
-		/^[ \t]*- name: / {
+		/^[ \t]*- [a-z]+:/ {
 			name = $0
 			sub(/^[ \t]*- name:[ \t]*/, "", name)
 			in_step = (name == want)
 			next
 		}
 		in_step' "$workflow"
+}
+
+# The kernel version that one arm of the headers step holds its build to: $1 is
+# the arm, bookworm or noble, and this prints the want= it sets there.  The
+# arm and the value are checked apart so that a value that matches too much --
+# 6., which takes both 6.1 and 6.12 -- is not read as the one the step is for.
+want_for() {	# arm
+	step_body 'With the headers, DKMS builds and installs the module' | \
+	awk -v arm="$1" '
+		$0 ~ "^[ \t]*" arm "\\)$" { in_arm = 1; next }
+		in_arm && /^[ \t]*;;/ { in_arm = 0 }
+		in_arm && /^[ \t]*want=/ {
+			sub(/^[ \t]*want=[ \t]*/, "")
+			sub(/[ \t]*$/, "")
+			print
+			exit
+		}'
 }
 
 # The packages that the workflow installs to build with: the apt-get of the
@@ -381,6 +399,11 @@ check "and Ubuntu's name for them, for the noble image" grep -q \
 	'apt-get install -y linux-headers-generic' "$workflow"
 check "and it holds the kernel to the version the build is for" grep -qF \
 	'"$want"*)' "$workflow"
+# The arms themselves, because the case above proves only that a want= is
+# tested: one set to "." or "6." matches both of the kernels this builds for
+# and would still pass it.
+check "and bookworm's build is held to 6.1" test "$(want_for bookworm)" = 6.1.
+check "and noble's build is held to 6.8" test "$(want_for noble)" = 6.8.
 check "and asks dkms whether it built the module" grep -q 'dkms status' "$workflow"
 check "and looks for the module where dkms puts it" grep -q 'updates/dkms/lsw.ko' "$workflow"
 # dkms says only "(bad exit status: 2)" and points at its own log.  The two
@@ -389,6 +412,10 @@ check "and looks for the module where dkms puts it" grep -q 'updates/dkms/lsw.ko
 # while the one that shows make.log had stopped doing it.
 failure_step=$(step_body 'Why the module did not build')
 check "a failing build has a step of its own" test -n "$failure_step"
+# and it is the failure that runs it: without this it would only run on a
+# success, which is when there is no make.log to print.
+check "and it runs only when the build failed" sh -c \
+	'case "$1" in *"if: failure()"*) exit 0 ;; esac; exit 1' sh "$failure_step"
 check "it prints dkms make.log when the module does not build" sh -c \
 	'case "$1" in *"/var/lib/dkms/lsw/"*) exit 0 ;; esac; exit 1' sh "$failure_step"
 check "and that log is in the step summary too" sh -c \
