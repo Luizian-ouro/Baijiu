@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "../include/uapi/lsw.h"
+#include "lsw-net-dns.h"
 #include "lsw.h"
 
 #ifndef LSW_VERSION
@@ -2049,7 +2050,7 @@ static int net_resolv_conf_block(char *out, size_t size)
 	if (!(file = fopen(out, "re")))
 		return 0;
 	while (fgets(line, sizeof(line), file))
-		if (!strncmp(line, "# BEGIN lsw", strlen("# BEGIN lsw"))) {
+		if (dns_mark(line, strcspn(line, "\n")) == DNS_BLOCK_BEGIN) {
 			fclose(file);
 			return 1;
 		}

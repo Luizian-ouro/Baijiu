@@ -74,6 +74,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "lsw-net-dns.h"
 #include "lsw-net.h"
 #include "lsw.h"
 
@@ -497,8 +498,6 @@ static void keep_capability(void)
 #define DNS_DOMAIN	256
 #define DNS_TEXT	(DNS_MAX * (DNS_SERVER + 1))
 #define DNS_REASON	512
-#define DNS_MARK_BEGIN	"# BEGIN lsw"
-#define DNS_MARK_END	"# END lsw"
 
 struct dns_config {
 	char servers[DNS_MAX][DNS_SERVER];
@@ -1176,8 +1175,10 @@ out:
 	return ret;
 }
 
-/* Everything from a "BEGIN lsw" line to the next "END lsw" line is ours.  A block without its
- * end is left alone: refusing to write is better than deleting somebody's entries. */
+/* Everything from the begin marker of the block to its end marker is ours; a line is one of
+ * them only when it is exactly one (see lsw-net-dns.h), so a file of another program that has a
+ * line starting with ours keeps everything it has.  A block without its end is left alone:
+ * refusing to write is better than deleting somebody's entries. */
 static char *strip_block(const char *text, size_t size, size_t *out_size)
 {
 	size_t i = 0, used = 0;
@@ -1189,16 +1190,17 @@ static char *strip_block(const char *text, size_t size, size_t *out_size)
 		return NULL;
 	}
 	while (i < size) {
-		size_t start = i, end;
+		size_t start = i, end, line;
 
 		while (i < size && text[i] != '\n')
 			i++;
+		line = i - start;
 		end = i;
 		if (i < size)
 			end = ++i;
-		if (!inside && !strncmp(text + start, DNS_MARK_BEGIN, strlen(DNS_MARK_BEGIN))) {
+		if (!inside && dns_mark(text + start, line) == DNS_BLOCK_BEGIN) {
 			inside = 1;
-		} else if (inside && !strncmp(text + start, DNS_MARK_END, strlen(DNS_MARK_END))) {
+		} else if (inside && dns_mark(text + start, line) == DNS_BLOCK_END) {
 			inside = 0;
 		} else if (!inside) {
 			memcpy(out + used, text + start, end - start);
@@ -1231,7 +1233,7 @@ static int block_present(const char *path)
 
 		while (i < size && text[i] != '\n')
 			i++;
-		if (!strncmp(text + start, DNS_MARK_BEGIN, strlen(DNS_MARK_BEGIN)))
+		if (dns_mark(text + start, i - start) == DNS_BLOCK_BEGIN)
 			found = 1;
 		if (i < size)
 			i++;
@@ -1431,7 +1433,7 @@ static int direct_block(struct direct_entry *entries, int count, struct buffer *
 	}
 	if (!nservers && !nsearch)
 		return 1;
-	if (!buffer_append(out, DNS_MARK_BEGIN " (managed by bju-net; do not edit)\n"))
+	if (!buffer_append(out, DNS_MARK_BEGIN "\n"))
 		return 0;
 	for (i = 0; i < nservers; i++)
 		if (!buffer_append(out, "nameserver ") || !buffer_append(out, servers[i]) ||

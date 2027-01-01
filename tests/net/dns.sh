@@ -325,6 +325,47 @@ check_text "status names the mechanism the record has" \
 	'lsw0: 10.2.2.2 via systemd-resolved (resolvectl)' "$tmp/status"
 check_no_text "and no longer warns" 'marked block that no adapter owns' "$tmp/status"
 
+# ---- lines that only look like the markers of the block ---------------
+#
+# The block is the exact lines that this program writes.  Another program may
+# have a line that starts with one of them ("# BEGIN lsw-something-else"), or
+# one of ours with a blank after it: neither is the beginning of our block, and
+# the entries under them are not ours to delete.  A file whose own lines end in
+# CRLF was saved elsewhere, and that one "\r" is the end of the line, not part
+# of the marker, so a block of ours in such a file is still ours.
+
+reset
+resolvectl_gone
+resolvconf_gone
+printf '# the resolver of another program\n# BEGIN lsw-something-else\nnameserver 10.4.4.4\nsearch corp.example\n# END lsw\n# BEGIN lsw \nnameserver 10.5.5.5\n# END lsw\noptions edns0\n' \
+	> "$tmp/foreign.conf"
+cp "$tmp/foreign.conf" "$tmp/foreign.orig"
+export LSW_NET_RESOLV_CONF=$tmp/foreign.conf
+"$bju" net status > "$tmp/status" 2>&1
+check_no_text "status does not take a block of another program for ours" \
+	'marked block that no adapter owns' "$tmp/status"
+check_status "an apply keeps what another program has in the file" 0 "$net" dns 10.6.6.6
+check_text "its server" 'nameserver 10.4.4.4' "$tmp/foreign.conf"
+check_text "its search list" 'search corp.example' "$tmp/foreign.conf"
+check_text "and the entry under a marker of its own" 'nameserver 10.5.5.5' "$tmp/foreign.conf"
+check_count "the file has one block, and it is ours" 1 \
+	'# BEGIN lsw (managed by bju-net; do not edit)' "$tmp/foreign.conf"
+check_status "a removal does not touch them either" 0 "$net" dns
+check "and the file is its own again, byte for byte" cmp "$tmp/foreign.orig" \
+	"$tmp/foreign.conf"
+
+printf '# the resolver of another program\r\n# BEGIN lsw (managed by bju-net; do not edit)\r\nnameserver 10.7.7.7\r\n# END lsw\r\n' \
+	> "$tmp/foreign.conf"
+check_status "a block whose lines end in CRLF is still a block of ours" 0 "$net" dns 10.6.6.6
+check_no_text "so the server of the earlier run is taken back" 'nameserver 10.7.7.7' \
+	"$tmp/foreign.conf"
+check_count "and it is replaced, not added to" 1 \
+	'# BEGIN lsw (managed by bju-net; do not edit)' "$tmp/foreign.conf"
+check_status "the removal of it leaves the rest" 0 "$net" dns
+check_text "with the line of the other program" '# the resolver of another program' \
+	"$tmp/foreign.conf"
+export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
 # ---- a helper that does not finish -----------------------------------
 #
 # A wedged resolver must not hold the driver for ever: the wait is bounded
