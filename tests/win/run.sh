@@ -318,12 +318,18 @@ for t in $tests; do
 				rm -f "$portfile"
 				"$bin/loopback$a.exe" server "$portfile" "$address" >/dev/null 2>&1 &
 				win_pid=$!
-				for i in $(seq 300); do [ -s "$portfile" ] && break; sleep 1; done
+				# a program of Windows takes a while to start under emulation, but
+				# one that has already exited is not going to write its port
+				for i in $(seq 300); do
+					[ -s "$portfile" ] && break
+					kill -0 "$win_pid" 2> /dev/null || break
+					sleep 1
+				done
 				if [ -s "$portfile" ]; then
 					check "a Windows server at $address from Linux ($a-bit)" 0 "loopback ok" \
 						python3 "$top/tests/win/loopback.py" client "$(cat "$portfile")" "$address"
 				else
-					echo "FAIL a Windows server at $address from Linux ($a-bit) (no port)"; status=1
+					echo "FAIL a Windows server at $address from Linux ($a-bit) (no port after 300 s, or it exited)"; status=1
 				fi
 				kill "$win_pid" 2> /dev/null
 				wait "$win_pid" 2> /dev/null
@@ -331,7 +337,12 @@ for t in $tests; do
 			rm -f "$portfile"
 			python3 "$top/tests/win/loopback.py" server "$portfile" 2 "$address" >/dev/null 2>&1 &
 			lin_pid=$!
-			for i in $(seq 300); do [ -s "$portfile" ] && break; sleep 1; done
+			# the same bound, and a server of Python that has exited is noticed
+			for i in $(seq 300); do
+				[ -s "$portfile" ] && break
+				kill -0 "$lin_pid" 2> /dev/null || break
+				sleep 1
+			done
 			if [ -s "$portfile" ]; then
 				port=$(cat "$portfile")
 				for a in 64 32; do
@@ -340,7 +351,7 @@ for t in $tests; do
 						"$bin/loopback$a.exe" client "$port" "$address"
 				done
 			else
-				echo "FAIL a Linux server at $address from Windows (no port)"; status=1
+				echo "FAIL a Linux server at $address from Windows (no port after 300 s, or it exited)"; status=1
 			fi
 			kill "$lin_pid" 2> /dev/null
 			wait "$lin_pid" 2> /dev/null
