@@ -66,6 +66,15 @@ field_has() {	# field package string
 	field "$1" "$2" | grep -qF -- "$3"
 }
 
+# The package of a dependency, without the version around it: the control file
+# names the least version it builds with -- `meson (>= 1.2.0)` -- and the
+# workflow the one it installs, `meson=1.7.0-1~bpo12+1`.  The two lists are
+# compared by package; dpkg-buildpackage is what checks that the installed
+# version is the one Build-Depends asks for.
+package_of() {
+	sed -e 's/^[ \t]*//' -e 's/[ \t(].*$//' -e 's/=.*$//'
+}
+
 # The packages that the workflow installs, from every apt-get of it.
 workflow_packages() {
 	awk '/apt-get install -y --no-install-recommends/ {
@@ -77,7 +86,7 @@ workflow_packages() {
 			print
 			if (!cont)
 				on = 0
-		 }' "$workflow" | tr ' ' '\n' | grep -v '^$'
+		 }' "$workflow" | tr ' ' '\n' | grep -v '^$' | package_of
 }
 
 version=$(cat "$top/VERSION")
@@ -114,8 +123,8 @@ check "debian/control parses" awk '
 	{
 		n = split($0, line, "\n")
 		for (i = 1; i <= n; i++) {
-			if (line[i] ~ /^[ \t]/)
-				continue
+			if (line[i] ~ /^[ \t]/ || line[i] ~ /^#/)
+				continue	# a continuation, or a comment that the policy allows here
 			if (line[i] !~ /^[A-Za-z][A-Za-z0-9-]*:([ \t].*)?$/)
 				ok = 0
 		}
@@ -342,7 +351,7 @@ check "it says how much disk it needs before it starts" grep -q 'the build needs
 # workflow installs what the control file builds with, and a Build-Depends that
 # it does not install is a warning, because dpkg-buildpackage will refuse the
 # build over it anyway.
-build_depends=" $(field Build-Depends | tr ',' ' ') "
+build_depends=" $(field Build-Depends | tr ',' '\n' | package_of | tr '\n' ' ') "
 installed=" $(workflow_packages | tr '\n' ' ') "
 for p in $installed; do
 	case $p in
@@ -351,7 +360,7 @@ for p in $installed; do
 	check "debian/control builds with $p" sh -c \
 		"case \"\$1\" in *\" $p \"*) exit 0 ;; esac; exit 1" sh "$build_depends"
 done
-for p in $(field Build-Depends | tr ',' '\n' | tr -d ' \t' | grep -v '^$'); do
+for p in $(field Build-Depends | tr ',' '\n' | package_of | grep -v '^$'); do
 	case $p in
 	debhelper-compat*) continue ;;	# the workflow installs debhelper
 	esac
