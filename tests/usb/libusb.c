@@ -8,6 +8,9 @@
  * LSW_USBIP is a socket.  The device connects to it, says 'a', and speaks the USB/IP protocol from then on,
  * as it does with the kernel.  'd' pulls it out.  There is a root hub, too, and the files of sysfs that
  * wineusb.sys wants to read.  Only what wineusb.sys uses is here.
+ *
+ * LSW_USB_ROOT_DESCRIPTORS=large makes the root hub's descriptors larger than the 512 bytes that
+ * wineusb.sys reads first, as those of a device with many interfaces are; see spin.sh.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -108,6 +111,37 @@ static libusb_device root_hub = {
 	.strings = { "", "Linux vhci_hcd", "USB/IP Virtual Host Controller", "lsw" },
 	.send_mutex = PTHREAD_MUTEX_INITIALIZER,
 };
+
+/*
+ * Devices can have more descriptors than the 512 bytes that wineusb.sys reads first, as a camera
+ * with many interfaces does.  LSW_USB_ROOT_DESCRIPTORS=large gives the root hub such a set: 64
+ * interfaces of 9 bytes, 585 bytes of configuration.  The driver of the bus must ask again with a
+ * larger buffer, and must not ask again and again with the same one.
+ */
+#define LARGE_INTERFACES 64
+
+static void make_root_descriptors_large(void)
+{
+	uint8_t *config = root_hub.descriptors + 18, *interface;
+	const char *value = getenv("LSW_USB_ROOT_DESCRIPTORS");
+	unsigned int i, size = 9 + 9 * LARGE_INTERFACES;
+
+	if (!value || strcmp(value, "large"))
+		return;
+	root_hub.descriptors_size = 18 + size;
+	config[2] = size;
+	config[3] = size >> 8;
+	config[4] = LARGE_INTERFACES;	/* bNumInterfaces */
+	memset(config + 9, 0, size - 9);
+	for (i = 0; i < LARGE_INTERFACES; i++) {
+		interface = config + 9 + 9 * i;
+		interface[0] = 9;	/* bLength */
+		interface[1] = 4;	/* USB_INTERFACE_DESCRIPTOR_TYPE */
+		interface[2] = i;	/* bInterfaceNumber */
+		if (!i)
+			interface[5] = 9;	/* the class of a hub */
+	}
+}
 
 static uint64_t now(void)
 {
@@ -460,6 +494,7 @@ EXPORT int libusb_init(libusb_context **ctx)
 	(void)ctx;
 	if (!path || strlen(path) >= sizeof(addr.sun_path))
 		return LIBUSB_ERROR_NOT_SUPPORTED;
+	make_root_descriptors_large();
 	strcpy(addr.sun_path, path);
 	pthread_condattr_init(&attr);
 	pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
