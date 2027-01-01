@@ -26,6 +26,13 @@ cross_file() {
 	[built-in options]
 	c_args = [$args]
 	cpp_args = [$args]
+	# LDFLAGS in the environment are the Linux link's: dpkg-buildflags exports
+	# -Wl,-z,relro, and meson puts it on this cross link, where GNU ld for PE
+	# has no -z.  The link arguments of the Windows build are the projects'
+	# own (meson.build), so none are taken from the environment.  The empty
+	# c_args and cpp_args above do the same for CFLAGS and CPPFLAGS.
+	c_link_args = []
+	cpp_link_args = []
 	[properties]
 	needs_exe_wrapper = true
 	[host_machine]
