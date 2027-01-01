@@ -435,6 +435,7 @@ case $1 in
 	esac
 	[ -n "$v" ] || exit 1
 	echo "$2 $v"
+	if [ "$FAKE_WARN" = 1 ]; then echo "warning: config file modified" >&2; fi
 	exit 0 ;;
 -U)
 	[ "$FAKE_FAIL" = 1 ] && exit 1
@@ -465,7 +466,8 @@ baijiu-dkms) v=$FAKE_DKMS ;;
 *) exit 1 ;;
 esac
 [ -n "$v" ] || exit 1
-echo "$v"
+printf '%s' "$v"
+if [ "$FAKE_WARN" = 1 ]; then echo "warning: config-file modified" >&2; fi
 EOF
 	chmod 755 "$1/apt-get" "$1/dpkg-query"
 }
@@ -483,6 +485,18 @@ printf '#!/bin/sh\n[ "$1" = -m ] && { echo aarch64; exit 0; }\nexec %s "$@"\n' \
 chmod 755 "$inst/arm/uname"
 install_bin "$inst/nosudo"; install_pacman "$inst/nosudo"; rm -f "$inst/nosudo/sudo"
 install_bin "$inst/nofetch"; install_pacman "$inst/nofetch"; rm -f "$inst/nofetch/curl"
+# a machine whose sha256sum warns on stderr, as a wrapper around coreutils might
+install_bin "$inst/warn"; install_apt "$inst/warn"
+rm -f "$inst/warn/sha256sum"
+printf '#!/bin/sh\necho "warning: config-file modified" >&2\nexec %s "$@"\n' \
+	"$(command -v sha256sum)" > "$inst/warn/sha256sum"
+chmod 755 "$inst/warn/sha256sum"
+# and one whose uname does
+install_bin "$inst/warnuname"; install_pacman "$inst/warnuname"
+rm -f "$inst/warnuname/uname"
+printf '#!/bin/sh\necho "warning: config-file modified" >&2\nexec %s "$@"\n' \
+	"$(command -v uname)" > "$inst/warnuname/uname"
+chmod 755 "$inst/warnuname/uname"
 
 # One release, as the release workflow lays it out: the two Arch packages, the
 # two .debs, the portable bundle, and the sums of all of them.
@@ -509,6 +523,13 @@ mkdir -p "$inst/dl-bad"
 cp "$release/baijiu-0.1.0-1-x86_64.pkg.tar.zst" "$inst/dl-bad/"
 echo "0000000000000000000000000000000000000000000000000000000000000000  baijiu-0.1.0-1-x86_64.pkg.tar.zst" \
 	> "$inst/dl-bad/SHA256SUMS"
+# a release whose sums also name a package through a path, which the wildcard
+# that finds the package must not take for a second package of the release
+mkdir -p "$inst/dl-slash"
+cp "$release"/*.zst "$release"/*.deb "$release/SHA256SUMS" "$inst/dl-slash/"
+printf '%s  baijiu-0.1.0-1/../baijiu-0.1.0-1-x86_64.pkg.tar.zst\n' \
+	"$(sha256sum "$release/baijiu-0.1.0-1-x86_64.pkg.tar.zst" | cut -d' ' -f1)" \
+	>> "$inst/dl-slash/SHA256SUMS"
 # the same files, for --from, with the sums that came beside them
 cp "$release/baijiu-0.1.0-1-x86_64.pkg.tar.zst" \
    "$release/baijiu-dkms_0.1.0_amd64.deb" "$release/baijiu_0.1.0_amd64.deb" \
@@ -522,6 +543,11 @@ cp "$release/baijiu_0.1.0_amd64.deb" "$inst/from-nosum/"
 cp "$release/baijiu_0.1.0_amd64.deb" "$inst/from-bad/"
 echo "0000000000000000000000000000000000000000000000000000000000000000  baijiu_0.1.0_amd64.deb" \
 	> "$inst/from-bad/SHA256SUMS"
+# the same file with a .sha256 that holds only the digest, as some publish it
+mkdir -p "$inst/from-bare"
+cp "$release/baijiu_0.1.0_amd64.deb" "$inst/from-bare/"
+(cd "$inst/from-bare" &&
+	sha256sum baijiu_0.1.0_amd64.deb | cut -d' ' -f1 > baijiu_0.1.0_amd64.deb.sha256)
 
 FAKE_RELEASE_DIR=$inst/dl
 FAKE_CACHE=$inst/cache
@@ -531,6 +557,7 @@ FAKE_USER=
 FAKE_DKMS=
 FAKE_LOAD=
 FAKE_FAIL=
+FAKE_WARN=
 
 install_run() {	# machine arguments...
 	local machine=$1
@@ -542,7 +569,7 @@ install_run() {	# machine arguments...
 		LSW_DEVICE="$inst/dev/lsw" LSW_ROOT="$inst/root" \
 		FAKE_RELEASE="$FAKE_RELEASE_DIR" FAKE_SB="$FAKE_SB" \
 		FAKE_USER="$FAKE_USER" FAKE_DKMS="$FAKE_DKMS" \
-		FAKE_LOAD="$FAKE_LOAD" FAKE_FAIL="$FAKE_FAIL" \
+		FAKE_LOAD="$FAKE_LOAD" FAKE_FAIL="$FAKE_FAIL" FAKE_WARN="$FAKE_WARN" \
 		"$lsw" install "$@"
 }
 
@@ -628,6 +655,47 @@ check "it will not go back" said 'newer than 0\.1\.0'
 FAKE_USER=
 FAKE_DKMS=
 
+# a package manager that warns on a successful query: the warning is not the answer
+install_reset
+FAKE_USER=0.1.0-1
+FAKE_DKMS=0.1.0-1
+FAKE_WARN=1
+: > "$inst/dev/lsw"
+install_run_status "a pacman that warns on stderr" 4 "$inst/arch" --check --version 0.1.0
+check "the version is read from its own line" said '^installed: 0\.1\.0 \('
+check "the warning is not taken for the version" said_not 'installed: .*modified'
+FAKE_USER=
+FAKE_DKMS=
+FAKE_WARN=
+
+install_reset
+FAKE_USER=0.1.0-1
+FAKE_DKMS=0.1.0-1
+FAKE_WARN=1
+: > "$inst/dev/lsw"
+install_run_status "a dpkg-query that warns on stderr" 4 "$inst/deb" --check --version 0.1.0
+check "the version is read from its own line" said '^installed: 0\.1\.0 \('
+check "the warning is not taken for the version" said_not 'installed: .*modified'
+FAKE_USER=
+FAKE_DKMS=
+FAKE_WARN=
+
+install_reset
+install_run_status "a uname that warns on stderr" 0 "$inst/warnuname" --check --version 0.1.0
+check "the machine is still x86_64" said '^system: .*x86_64'
+check "the warning is not taken for the machine" said_not 'system: .*modified'
+
+# a tree of make install is installed, but it is not the package of that version
+install_reset
+FAKE_DKMS=0.1.0-1
+: > "$inst/dev/lsw"
+mkdir -p "$inst/root/0.1.0"
+ln -sfn 0.1.0 "$inst/root/current"
+install_run_status "a tree of make install is not the package" 0 "$inst/arch" --check --version 0.1.0
+check "the package would be installed over it" said '(sudo )?pacman -U .*baijiu-0\.1\.0-<pkgrel>-x86_64\.pkg\.tar\.zst'
+FAKE_DKMS=
+rm -rf "$inst/root/0.1.0" "$inst/root/current"
+
 install_reset
 install_run_status "Debian, the two .debs" 0 "$inst/deb" --check --version 0.1.0
 check "it found apt-get" said '\(apt-get\)'
@@ -676,6 +744,20 @@ check "it says the digests differ" said 'is not the one the release names'
 check "and nothing was installed" ran_not 'pacman -U '
 FAKE_RELEASE_DIR=$inst/dl
 FAKE_CACHE=$inst/cache
+
+install_reset
+FAKE_LOAD=1
+FAKE_RELEASE_DIR=$inst/dl-slash
+FAKE_CACHE=$inst/cache-slash
+rm -rf "$inst/cache-slash"
+install_run_status "a name with a path is not a package of the release" 0 "$inst/arch" --version 0.1.0
+check "the package the release names was installed" ran \
+	"pacman -U $inst/cache-slash/lsw/install/v0\.1\.0/baijiu-0\.1\.0-1-x86_64\.pkg\.tar\.zst"
+check "and it was the one in the sums" said 'baijiu-0\.1\.0-1-x86_64\.pkg\.tar\.zst is the one in SHA256SUMS'
+rm -rf "$inst/cache-slash"
+FAKE_RELEASE_DIR=$inst/dl
+FAKE_CACHE=$inst/cache
+FAKE_LOAD=
 
 install_reset
 FAKE_CACHE=$inst/cache-nofetch
@@ -743,10 +825,37 @@ check "it says the digests differ" said 'is not the one the release names'
 check "nothing is installed" ran_not 'apt-get install'
 
 install_reset
+install_run_status "a check of a file with a digest that is not its own" 3 "$inst/deb" \
+	--check --from "$inst/from-bad/baijiu_0.1.0_amd64.deb"
+check "it says the digests differ, as the real run would" said 'is not the one the release names'
+check "and plans nothing" said_not '^plan:'
+
+install_reset
+install_run_status "a check of a file that the sums beside it own" 0 "$inst/deb" \
+	--check --from "$inst/from/baijiu_0.1.0_amd64.deb"
+check "the file was checked" said 'baijiu_0\.1\.0_amd64\.deb is the one in SHA256SUMS'
+check "and nothing ran as root" ran_not '^sudo '
+
+install_reset
 FAKE_LOAD=1
 install_run_status "a local file with no sums beside it" 0 "$inst/deb" \
 	--from "$inst/from-nosum/baijiu_0.1.0_amd64.deb"
-check "it says it is unverified" said 'no SHA256SUMS or \.sha256 next to'
+check "it says it is unverified" said 'bju: unverified: there is no SHA256SUMS or \.sha256 beside'
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a .sha256 that holds only the digest" 0 "$inst/deb" \
+	--from "$inst/from-bare/baijiu_0.1.0_amd64.deb"
+check "the digest was checked" said 'baijiu_0\.1\.0_amd64\.deb is the one in SHA256SUMS'
+check "and the file was installed" ran "apt-get install $inst/from-bare/baijiu_0\.1\.0_amd64\.deb$"
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a sha256sum that warns on stderr" 0 "$inst/warn" \
+	--from "$inst/from/baijiu_0.1.0_amd64.deb"
+check "the digest was still checked" said 'baijiu_0\.1\.0_amd64\.deb is the one in SHA256SUMS'
 FAKE_LOAD=
 
 install_reset

@@ -1097,7 +1097,13 @@ static int spawn_detached(char *const argv[])
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-/* What a program prints, with @status set to its exit status. */
+/*
+ * What a program prints on its standard output, with @status set to its exit
+ * status.  Its standard error is left alone, so that a warning reaches the
+ * user where it belongs; it must never be merged in, or a package manager
+ * that warns on a successful query would have its warning parsed as the
+ * answer.
+ */
 static char *capture_tool(char *const argv[], int *status)
 {
 	char chunk[4096], *text = NULL;
@@ -1118,7 +1124,6 @@ static char *capture_tool(char *const argv[], int *status)
 	}
 	if (!pid) {
 		dup2(fds[1], 1);
-		dup2(fds[1], 2);
 		close(fds[0]);
 		close(fds[1]);
 		execvp(argv[0], argv);
@@ -2960,7 +2965,11 @@ static int secure_boot_state(void)
 
 /*
  * The version of an installed package, without the revision that its package
- * manager adds: 0.1.0-1 and 0.1.0 are the version 0.1.0.
+ * manager adds: 0.1.0-1 and 0.1.0 are the version 0.1.0.  Only the standard
+ * output is read, and only the part of it that the query promises: pacman -Q
+ * prints "name version", so the answer is the first line that begins with the
+ * package's name; dpkg-query -f=${Version} prints the version alone, on the
+ * first line.
  */
 static char *package_version(const char *manager, const char *package)
 {
@@ -2968,23 +2977,42 @@ static char *package_version(const char *manager, const char *package)
 	int status = -1;
 
 	if (!strcmp(manager, "pacman")) {
+		size_t n = strlen(package);
+
 		text = capture_tool((char *[]){ "pacman", "-Q", (char *)package, NULL }, &status);
 		if (text && status == 0) {
-			char *space = strrchr(text, ' ');
+			char *line = text;
 
-			if (space)
-				version = format("%s", space + 1);
+			while (*line) {
+				char *end = strchr(line, '\n'), *value, *after;
+
+				if (!strncmp(line, package, n) &&
+				    (line[n] == ' ' || line[n] == '\t')) {
+					value = line + n;
+					while (*value == ' ' || *value == '\t')
+						value++;
+					for (after = value; *after &&
+					     !isspace((unsigned char)*after);)
+						after++;
+					if (after > value)
+						version = format("%.*s", (int)(after - value),
+								 value);
+					break;
+				}
+				if (!end)
+					break;
+				line = end + 1;
+			}
 		}
 	} else if (!strcmp(manager, "apt-get")) {
 		text = capture_tool((char *[]){ "dpkg-query", "-W", "-f=${Version}", (char *)package, NULL },
 				    &status);
-		if (text && status == 0)
-			version = format("%s", text);
+		if (text && status == 0 && *text)
+			version = format("%.*s", (int)strcspn(text, "\r\n"), text);
 	}
 	free(text);
 	if (!version)
 		return NULL;
-	version[strcspn(version, "\r\n")] = 0;
 	dash = strrchr(version, '-');
 	if (dash)
 		*dash = 0;
@@ -3166,19 +3194,42 @@ static char *release_url(const char *version, const char *asset)
 		      version, asset);
 }
 
+/*
+ * The first 64 hexadecimal digits of @text, which is how sha256sum prints its
+ * digest; the name of the file follows them, and anything a wrapper printed
+ * around them is not the digest.
+ */
+static int digest_in(const char *text, char out[65])
+{
+	const char *p = text;
+
+	while (*p) {
+		const char *start = p;
+
+		while (isxdigit((unsigned char)*p))
+			p++;
+		if (p - start == 64) {
+			memcpy(out, start, 64);
+			out[64] = 0;
+			return 0;
+		}
+		if (p == start)
+			p++;
+	}
+	return -1;
+}
+
 static int compute_digest(const char *path, char out[65])
 {
 	char *text;
 	int status;
 
 	text = capture_tool((char *[]){ "sha256sum", "--", (char *)path, NULL }, &status);
-	if (!text || status != 0 || strlen(text) < 64) {
+	if (!text || status != 0 || digest_in(text, out)) {
 		fprintf(stderr, "bju: sha256sum cannot read %s; coreutils is needed\n", path);
 		free(text);
 		return -1;
 	}
-	memcpy(out, text, 64);
-	out[64] = 0;
 	free(text);
 	return 0;
 }
@@ -3199,13 +3250,27 @@ static int verified(const char *path, const char *want)
 	return 0;
 }
 
+/* Whether @text begins with the 64 hexadecimal digits of a SHA-256 digest. */
+static int is_digest(const char *text)
+{
+	int i;
+
+	for (i = 0; i < 64; i++)
+		if (!isxdigit((unsigned char)text[i]))
+			return 0;
+	return 1;
+}
+
 /*
  * The one file of a SHA256SUMS whose name matches @pattern, with its digest.
  * A release has one of each, so two matches are a release that cannot be
- * trusted to be the one that was asked for.
+ * trusted to be the one that was asked for.  A .sha256 may hold nothing but
+ * the digest of the one file beside it, without a name.
  */
 static char *sums_glob(const char *sums, const char *pattern, char digest[65], int *count)
 {
+	size_t sums_len = strlen(sums);
+	int bare = sums_len > 7 && !strcmp(sums + sums_len - 7, ".sha256");
 	FILE *f = fopen(sums, "re");
 	char *line = NULL, *name = NULL;
 	size_t cap = 0;
@@ -3214,24 +3279,29 @@ static char *sums_glob(const char *sums, const char *pattern, char digest[65], i
 	if (!f)
 		return NULL;
 	while (getline(&line, &cap, f) > 0) {
-		char *at, *file;
+		char *file;
+		size_t len;
 
 		line[strcspn(line, "\r\n")] = 0;
-		if (strlen(line) < 66)
+		len = strlen(line);
+		while (len && (line[len - 1] == ' ' || line[len - 1] == '\t'))
+			line[--len] = 0;
+		if (bare && len == 64 && is_digest(line)) {
+			file = NULL;
+		} else if (len >= 66 && (line[64] == ' ' || line[64] == '\t')) {
+			file = line + 65;
+			if (*file == ' ' || *file == '*')
+				file++;
+			if (fnmatch(pattern, file, FNM_PATHNAME))
+				continue;
+		} else {
 			continue;
-		at = line + 64;
-		if (*at != ' ' && *at != '\t')
-			continue;
-		file = at + 1;
-		if (*file == ' ' || *file == '*')
-			file++;
-		if (fnmatch(pattern, file, 0))
-			continue;
+		}
 		(*count)++;
 		if (*count == 1) {
 			memcpy(digest, line, 64);
 			digest[64] = 0;
-			name = format("%s", file);
+			name = format("%s", file ? file : pattern);
 		} else {
 			free(name);
 			name = NULL;
@@ -3316,8 +3386,8 @@ static int verify_local(const char *path)
 	int count, ret;
 
 	if (!sums) {
-		fprintf(stderr, "bju: there is no SHA256SUMS or .sha256 next to %s;"
-				" installing it as it is\n", path);
+		fprintf(stderr, "bju: unverified: there is no SHA256SUMS or .sha256 beside %s;"
+				" nothing checks it\n", path);
 		return OK;
 	}
 	name = sums_glob(sums, name_of(path), digest, &count);
@@ -3818,7 +3888,13 @@ static int install_command(int argc, char **argv)
 		int cmp = version_compare(sys.installed, version);
 
 		if (!cmp) {
-			if (!sys.headers)
+			/*
+			 * A tree of make install is not the package of that version,
+			 * so the package goes on top of it.
+			 */
+			if (!sys.packaged)
+				state = OK;
+			else if (!sys.headers)
 				state = INSTALL_HEADERS;
 			else if (!sys.dkms)
 				state = OK;	/* the userspace is there; the module is not */
@@ -3842,6 +3918,13 @@ static int install_command(int argc, char **argv)
 				     kind == ART_BUNDLE ? bundle : sys.installed, kind, state);
 			return state;
 		}
+		/*
+		 * A file the caller named is checked here too, read-only, so that 0
+		 * keeps meaning that the install would go through: a file whose
+		 * digest is not the one beside it would stop the real run.
+		 */
+		if (from && (ret = verify_local(from)))
+			return ret;
 		print_plan(&sys, version, kind, from, need_user, need_dkms);
 		if (kind != ART_BUNDLE && !sys.headers) {
 			char *package = headers_package(&sys);

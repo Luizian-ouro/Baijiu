@@ -164,15 +164,19 @@ which headers package would give it the module.
 
 The files come from the GitHub release of this command's version, and each is held to its digest
 in the release's `SHA256SUMS` before anything runs. `--from FILE` installs a file you have instead:
-the `SHA256SUMS` or `.sha256` beside it is checked when there is one, and when there is none the
-command says that it is installing the file unverified. A command that changes the system is
-printed in full before `sudo` runs it, and the package manager asks its own confirmation.
+the `SHA256SUMS` or `.sha256` beside it is checked when there is one (a `.sha256` may name the file
+or hold the digest alone), and when there is none it says
+`bju: unverified: there is no SHA256SUMS or .sha256 beside <file>; nothing checks it` on standard
+error. A command that changes the system is printed in full before `sudo` runs it, and the
+package manager asks its own confirmation.
 
-`--check` changes and downloads nothing. Its exit status says what it found: 0 an install is
-possible, 4 already installed, 5 a newer version is installed, 6 no headers for this kernel, 7
-Secure Boot keeps the module out, 8 the module did not load, 1 a usage error, 2 a release this
-machine cannot use, and 3 the environment (no `curl` or `wget`, a digest that does not match, or a
-package manager that failed).
+`--check` changes and downloads nothing; with `--from FILE` it holds the file to the sums beside
+it, as the real run would. Its exit status says what it found: 0 an install is possible, 4 already
+installed, 5 a newer version is installed, 6 no headers for this kernel, 7 Secure Boot keeps the
+module out, 8 the module did not load, 1 a usage error, 2 the file is not there or a release this
+machine cannot use, 3 the environment (no `curl` or `wget`, a digest that does not match, or a
+package manager that failed), and 126 the command cannot go on (out of memory, or neither
+`XDG_CACHE_HOME` nor `HOME` is set).
 
 ## Using it
 
