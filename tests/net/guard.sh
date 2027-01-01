@@ -1,5 +1,6 @@
 #!/bin/bash
-# net.allow_l2: what a prefix that says no gets.  Without Wine, only the host
+# The network guardrails: what a prefix that says no to layer 2 gets, and what
+# the launcher and the drivers tell the resolver.  Without Wine, only the host
 # side can be tested; the rest says so and exits 2.
 #
 # The "sh -c" parts are POSIX on purpose: the runner's /bin/sh is dash, where a
@@ -77,9 +78,14 @@ export LSW_PREFIX=$tmp/prefix XDG_RUNTIME_DIR=$tmp/run
 printf '#!/bin/sh\nenv > "$LSW_ENV_OUT"\nexit 0\n' > "$LSW_ROOT/bin/wine"
 printf '#!/bin/sh\nenv > "$LSW_ENV_OUT.serve"\nexit 0\n' > "$LSW_ROOT/bin/wineserver"
 chmod 755 "$LSW_ROOT/bin/wine" "$LSW_ROOT/bin/wineserver"
-# and what doctor and net status ask
+# and what doctor and net status ask: an adapter with an IPv4 and an IPv6
+# name server, the way resolvectl prints them
 printf '#!/bin/sh\necho "10.213.0.0/24 dev lsw0 proto 76 scope link"\necho "192.168.1.0/24 dev wlan0 proto kernel scope link"\n' > "$tmp/stub/ip"
-printf '#!/bin/sh\necho "Global: 192.168.1.1"\n' > "$tmp/stub/resolvectl"
+printf '#!/bin/sh
+echo "Global: 192.168.1.1"
+echo "Link 2 (eth0): 192.168.1.1"
+echo "Link 3 (lsw0): 10.213.0.53 2001:db8::53"
+' > "$tmp/stub/resolvectl"
 chmod 755 "$tmp/stub/ip" "$tmp/stub/resolvectl"
 mkdir -p "$tmp/helpers"
 printf '#!/bin/sh\nsleep 1000\n' > "$tmp/helpers/lsw-net"
@@ -146,10 +152,67 @@ check "the sections" sh -c '"$1" net status | grep -qx "interfaces:" && "$1" net
 check "the route of lsw" sh -c '"$1" net status | grep -q "dev lsw0 proto 76"' sh "$lsw"
 check "no other route" sh -c '"$1" net status | grep -q "dev wlan0" && exit 1
 	exit 0' sh "$lsw"
-check "the name server" sh -c '"$1" net status | grep -q "192.168.1.1"' sh "$lsw"
-check "the resolver" sh -c '"$1" net status | grep -q "^  resolver: systemd-resolved"' sh "$lsw"
+check "the global name server" sh -c '"$1" net status | grep -qxF "  Global: 192.168.1.1"' sh "$lsw"
+check "an adapter's IPv4 name server" sh -c '"$1" net status | grep -qxF "  Link 2 (eth0): 192.168.1.1"' sh "$lsw"
+check "an adapter's IPv4 and IPv6 name servers" sh -c \
+	'"$1" net status | grep -qxF "  Link 3 (lsw0): 10.213.0.53 2001:db8::53"' sh "$lsw"
+check "the resolver applies them" sh -c \
+	'"$1" net status | grep -qxF "  resolver: systemd-resolved; name servers that drivers set are applied"' sh "$lsw"
 check "the helper" sh -c '"$1" net status | grep -q "lsw-net helpers"' sh "$lsw"
 check "net stop is Windows' own" sh -c '"$1" net stop BITS; test $? = 0' sh "$lsw"
+
+# a resolver that is there but not running says so, and status then says that
+# the name servers of drivers are only shown
+printf '#!/bin/sh\necho "Failed to get global data: Unit dbus-org.freedesktop.resolve1.service not found." >&2\nexit 1\n' \
+	> "$tmp/stub/resolvectl"
+check "a resolver that is not running is heard" sh -c \
+	'"$1" net status | grep -qF "dbus-org.freedesktop.resolve1.service not found"' sh "$lsw"
+check "and its name servers are not used" sh -c \
+	'"$1" net status | grep -q "resolver: Linux" &&
+	 "$1" net status | grep -q "name servers that drivers set are shown, not used"' sh "$lsw"
+
+# and one that is not installed at all
+mkdir -p "$tmp/stub-noresolv"
+cp "$tmp/stub/ip" "$tmp/stub-noresolv/ip"
+chmod 755 "$tmp/stub-noresolv/ip"
+check "a machine without resolvectl" sh -c 'PATH="$1" "$2" net status' sh "$tmp/stub-noresolv" "$lsw"
+check "says the name servers are not used" sh -c \
+	'PATH="$1" "$2" net status | grep -q "name servers that drivers set are shown, not used"' sh "$tmp/stub-noresolv" "$lsw"
+check "and names none" sh -c \
+	'PATH="$1" "$2" net status | sed -n "/^dns:/,/^helpers:/p" | grep -qx "  (none)"' sh "$tmp/stub-noresolv" "$lsw"
+
+# ---- what lsw-net tells the resolver --------------------------------
+#
+# lsw-net starts the resolver by its absolute path, and naming an interface
+# takes CAP_NET_ADMIN: neither a fake in PATH nor the module can stand in for
+# those.  dns_shim.c answers the interface and writes down the arguments of
+# each start of resolvectl, so these checks need neither systemd-resolved nor
+# root.  Every line of its log is one start: the path and then the arguments.
+resolve=$tmp/resolvectl.log
+if command -v "${CC:-cc}" > /dev/null; then
+	"${CC:-cc}" -shared -fPIC -o "$tmp/dns_shim.so" "$top/tests/net/dns_shim.c" || status=1
+	export LD_PRELOAD=$tmp/dns_shim.so LSW_TEST_EXEC_LOG=$resolve
+	rm -f "$resolve"
+	check_status "the name servers of both families" 0 "$net" dns 10.213.0.53 2001:db8::53 search corp.example
+	check "resolvectl was given them for the adapter" sh -c '
+		grep -qxF "/usr/bin/resolvectl|resolvectl|dns|lsw0|10.213.0.53|2001:db8::53" "$1" &&
+		grep -qxF "/usr/bin/resolvectl|resolvectl|domain|lsw0|corp.example" "$1"' sh "$resolve"
+	rm -f "$resolve"
+	check_status "no name servers and no domains" 0 "$net" dns
+	check "both lists are cleared, not left as they were" sh -c '
+		grep -qxF "/usr/bin/resolvectl|resolvectl|dns|lsw0|" "$1" &&
+		grep -qxF "/usr/bin/resolvectl|resolvectl|domain|lsw0|" "$1"' sh "$resolve"
+	check_status "a name server that is not an address" 22 "$net" dns 10.213.0.53 not.an.address
+	rm -f "$resolve"
+	check_status "a resolver that fails" 5 env LSW_TEST_EXEC_STATUS=1 "$net" dns 10.213.0.53
+	check "and it was tried once" sh -c '
+		[ "$(grep -c . "$1")" = 1 ] &&
+		grep -qxF "/usr/bin/resolvectl|resolvectl|dns|lsw0|10.213.0.53" "$1"' sh "$resolve"
+	check_status "a resolver that is not installed" 2 env LSW_TEST_EXEC_STATUS=127 "$net" dns 10.213.0.53
+	unset LD_PRELOAD LSW_TEST_EXEC_LOG
+else
+	echo "SKIP what lsw-net tells the resolver: no C compiler"
+fi
 
 # ---- with Wine -------------------------------------------------------
 
