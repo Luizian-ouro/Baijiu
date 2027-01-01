@@ -182,7 +182,7 @@ Wine uses seccomp.
 
 ## Wine (`patches/wine`)
 
-The 1159 patch files apply to the Proton branch named in `scripts/versions.sh`.
+The 1160 patch files apply to the Proton branch named in `scripts/versions.sh`.
 Most of them are small; 12 MB is the twenty patches that take the fixes of Wine 12.0-rc3, and two carry
 the design: 0001, with which `ntdll` keeps synchronization objects in `/dev/lsw`, and 0221, through
 which the server takes its requests.  Of those, 1153 is what `net.allow_l2` turns into, and 1154
