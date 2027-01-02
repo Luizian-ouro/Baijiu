@@ -71,15 +71,36 @@ compiler and `nasm`: `x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-g++` and
 `LSW_PREFIX` or `WINEPREFIX` says otherwise) must be able to start a program.
 No `SAMPLES` is needed for the selection above.
 
-A `bju session` keeps the prefix's server up for the whole suite, so the two
-failures should pass under one.  That rerun has not been recorded here: the only
-second pass measured is the `LSW_DISABLE=1` one, which ran all 4,358 tests
-without the module and passed all of them.
+A `bju session` keeps the prefix's server up for the whole suite.  On
+2027-01-02 the two failing tests were run under a session, with a temporary
+prefix and `bju v0.1.3` built from `c8eb0d2`, against a Wine 11.0 tree with the
+`wineusb.sys` descriptor fix (`a03cef7`,
+`patches/wine/1161-wineusb.sys-Read-the-descriptors-of-a-device-again.patch`;
+the installed 0.1.0 tree did not have it), with the `lsw` module at ABI 1
+loaded.  The serial command
 
 ```sh
-bju create default    # if there is no default prefix yet
-bju session start
+make fate-lavf-mxf fate-hlsenc-program
+```
+
+passed both tests in 2.8 s: `tests/data/fate/lavf-mxf.rep` and
+`tests/data/fate/hlsenc-program.rep` both have status `0` (`lavf-mxf:0::`,
+`hlsenc-program:0::`).  The complete 4,358-test suite was not rerun under a
+session; the only complete second pass measured is the `LSW_DISABLE=1` one,
+which ran all 4,358 tests without the module and passed all of them.
+
+For a full run under a session, with an isolated prefix:
+
+```sh
+tmp=$(mktemp -d)
+export HOME=$tmp XDG_DATA_HOME=$tmp/data XDG_CONFIG_HOME=$tmp/config \
+	XDG_CACHE_HOME=$tmp/cache XDG_RUNTIME_DIR=$tmp/run
+mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+bju create fate
+export LSW_PREFIX=$XDG_DATA_HOME/lsw/prefixes/fate
+bju session start fate
 make -k -j"$(nproc)" fate
+bju session stop fate
 ```
 
 With `LSW_DISABLE=1` the same suite runs without the module.
@@ -89,8 +110,8 @@ With `LSW_DISABLE=1` the same suite runs without the module.
 HandBrake 1.12.0.0 (build `d565485a636f021ae0807b0fa9ad765feac35bd3`) runs under
 LSW.  It is a .NET application: `HandBrake.exe` asks for `net10.0` and
 `Microsoft.WindowsDesktop.App`, which is WPF, and the run had the .NET 10
-Desktop Runtime 10.0.16 for x64 installed in the prefix.  This is the program
-starting and running, not a measured encode.
+Desktop Runtime 10.0.16 for x64 installed in the prefix.  The GUI run is the
+program starting and running, not a measured encode.
 
 ```sh
 # the x86_64 Windows GUI build from https://handbrake.fr/downloads.php: unpack
@@ -98,3 +119,32 @@ starting and running, not a measured encode.
 bju windowsdesktop-runtime-10.0.16-win-x64.exe   # if the prefix has no .NET 10
 bju HandBrake.exe                                # from that directory
 ```
+
+A measured encode was run with `HandBrakeCLI.exe` 1.12.0 from the official
+`HandBrakeCLI-1.12.0-win-x86_64.zip` (SHA-256
+`1b2e6b7dbd78e434d681a5171f779358ea0b4b73392fc182804c146bd37af4b7`;
+`HandBrake 1.12.0 (2026122000) - MinGW x86_64`), not the GUI.  The CLI needs no
+.NET runtime.  On 2027-01-02, with `bju v0.1.3` built from `c8eb0d2`, a Wine
+11.0 tree with the `wineusb.sys` descriptor fix (`a03cef7`), the `lsw` module at
+ABI 1 loaded, a temporary prefix and its session running:
+
+```sh
+# 2-second 320x240 30 fps mpeg4/mp2 clip, made by the same ffmpeg.exe build
+bju ffmpeg.exe -hide_banner -loglevel error \
+	-f lavfi -i testsrc2=size=320x240:rate=30 \
+	-f lavfi -i sine=frequency=440:sample_rate=48000 \
+	-t 2 -c:v mpeg4 -q:v 3 -c:a mp2 -b:a 128k -y clip.avi
+bju HandBrakeCLI.exe -i clip.avi -o output.mp4 --preset "Very Fast 480p30"
+```
+
+The clip was 388,586 bytes (SHA-256
+`6fb43826385909bbed3be03a0ea63441257c8f3cf04a85bf54f3a3a3a5cf79b0`).  The
+encode exited 0 in 1.13 s wall, 0.465 s user, 0.154 s system, and wrote 121,258
+bytes (SHA-256
+`5ba59b30023729203704a330e3c57249e9108e81a6670e09e120e9981ce4980d`; a second
+run gave the same encoded stream hashes with a different MP4 file hash, from
+container metadata).  HandBrake's log reports 60 video frames in and out,
+H.264 Main level 3.1 from x264 (77,236 bytes), AAC 48 kHz mono at 156 kbps
+(40,386 bytes) and no decoder errors; `ffprobe.exe` reports H.264 320x240 at
+30 fps, AAC 48 kHz mono, 2.016 s.  This is a short synthetic clip, not a
+real-world encode benchmark.
