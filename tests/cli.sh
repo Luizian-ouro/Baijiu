@@ -705,6 +705,45 @@ assert d["log"]["truncated"] is True, d["log"]
 PY
 check "the trace tail keeps at most 20 lines" python3 "$tmp/check_trace_lines.py" "$pref" "$lsw"
 
+# NUL bytes become '?' and do not hide the lines after them; a complete line at
+# the start of the 8 KiB window is kept
+python3 - "$trace_log" <<'PY'
+import sys
+
+with open(sys.argv[1], "wb") as f:
+    f.write(b"before\nfoo\x00bar\nafter-nul-line\n")
+PY
+cat > "$tmp/check_trace_nul.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw = sys.argv[1:3]
+d = json.loads(subprocess.check_output([lsw, "trace", "--json"],
+				       env=dict(os.environ, LSW_PREFIX=prefix), text=True))
+assert d["log"]["tail"] == ["before", "foo?bar", "after-nul-line"], d["log"]
+PY
+check "NUL bytes are sanitized and later lines are kept" \
+	python3 "$tmp/check_trace_nul.py" "$pref" "$lsw"
+
+python3 - "$trace_log" <<'PY'
+import sys
+
+window = b"BOUNDARY-FIRST\n" + b"x" * (8192 - 15 - 1) + b"\n"
+assert len(window) == 8192
+open(sys.argv[1], "wb").write(b"prefix line\n" + window)
+PY
+cat > "$tmp/check_trace_boundary.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw = sys.argv[1:3]
+d = json.loads(subprocess.check_output([lsw, "trace", "--json"],
+				       env=dict(os.environ, LSW_PREFIX=prefix), text=True))
+tail = d["log"]["tail"]
+assert "BOUNDARY-FIRST" in tail, tail
+assert d["log"]["truncated"] is True, d["log"]
+PY
+check "a line at the 8 KiB window boundary is kept" \
+	python3 "$tmp/check_trace_boundary.py" "$pref" "$lsw"
+
 # a symlinked log and a FIFO are not read, and an unsafe runtime dir is refused
 printf 'VICTIM-SECRET\n' > "$tmp/victim"
 rm -f "$trace_log"
@@ -748,8 +787,9 @@ assert d[\"log\"][\"tail\"] == [], d[\"log\"]
 # driver hosts and their threads: idle, burning CPU, stuck, stopped, capped
 fake_proc=$tmp/proc
 clk=$(getconf CLK_TCK 2>/dev/null || echo 100)
-high=$((clk * 600 * 85 / 100000))
-low=$((clk * 600 * 75 / 100000))
+sample=1000
+high=$((clk * sample * 95 / 100000))
+low=$((clk * sample * 78 / 100000))
 fake_stat() {	# pid comm state utime stime starttime file
 	printf '%s (%s) %s 1 1 1 0 -1 4194304 0 0 0 0 %s %s 0 20 0 1 0 100 %s 1 0\n' \
 		"$1" "$2" "$3" "$4" "$5" "$6" > "$7"
@@ -804,9 +844,9 @@ fake_advance() {
 	fake_stat 42091 winedevice.exe D "$high" 0 2000 "$fake_proc/4209/task/42091/stat"
 }
 fake_idle
-( sleep 0.3; fake_advance ) &
+( sleep 0.5; fake_advance ) &
 spike=$!
-trace_text=$(LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --sample 600 2>&1)
+trace_text=$(LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --sample "$sample" 2>&1)
 wait "$spike"
 check "trace warns of a driver host burning CPU" sh -c 'printf "%s\n" "$1" | grep -q "warning:.*burning CPU"' sh "$trace_text"
 check "and of one stuck in state D" sh -c 'printf "%s\n" "$1" | grep -q "warning:.*stuck (state D)"' sh "$trace_text"
@@ -817,16 +857,16 @@ check "a T-state process is stopped, with its thread line" \
 check "the process warning names its busy thread and the thread line is shown" \
 	sh -c 'printf "%s\n" "$1" | grep -q "warning:.*thread 42041 burning CPU" && printf "%s\n" "$1" | grep -q "thread 42041: state R" && printf "%s\n" "$1" | grep -q "thread 42042: state S"' sh "$trace_text"
 fake_idle
-( sleep 0.3; fake_advance ) &
+( sleep 0.5; fake_advance ) &
 spike=$!
-LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --json --sample 600 > "$tmp/trace_proc.json" 2>&1
+LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --json --sample "$sample" > "$tmp/trace_proc.json" 2>&1
 wait "$spike"
 cat > "$tmp/check_trace_proc.py" <<'PY'
 import json, os, sys
 
 d = json.load(open(sys.argv[1]))
 clk = os.sysconf("SC_CLK_TCK")
-assert d["sample_ms"] == 600, d["sample_ms"]
+assert d["sample_ms"] == 1000, d["sample_ms"]
 procs = {p["pid"]: p for p in d["processes"]}
 idle, busy, stuck = procs[4101], procs[4102], procs[4103]
 assert idle["kind"] == busy["kind"] == stuck["kind"] == "driver"

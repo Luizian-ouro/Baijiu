@@ -5556,12 +5556,12 @@ static void trace_snapshot_eval(struct traced *procs, int count, int sampled,
 
 static void trace_log_read(const char *prefix, struct trace_log *log)
 {
-	char *buf;
+	char *buf, *p, *end;
 	struct stat st;
 	off_t start = 0;
 	ssize_t got;
 	size_t want;
-	int fd, i;
+	int fd, i, at_line_start = 0;
 
 	memset(log, 0, sizeof(*log));
 	log->path = lsw_session_log(prefix);
@@ -5602,26 +5602,42 @@ static void trace_log_read(const char *prefix, struct trace_log *log)
 		close(fd);
 		return;
 	}
-	got = pread(fd, buf, want, start);
+	do
+		got = pread(fd, buf, want, start);
+	while (got < 0 && errno == EINTR);
+	if (start > 0 && got > 0) {
+		char prev;
+		ssize_t n;
+
+		do
+			n = pread(fd, &prev, 1, start - 1);
+		while (n < 0 && errno == EINTR);
+		at_line_start = n == 1 && prev == '\n';
+	}
 	close(fd);
 	if (got <= 0) {
 		free(buf);
 		return;
 	}
+	for (ssize_t b = 0; b < got; b++)
+		if (!buf[b])
+			buf[b] = '?';
 	buf[got] = 0;
 	{
-		char *p = buf, *lines[TRACE_LOG_LINES] = {0};
+		char *lines[TRACE_LOG_LINES] = {0};
 		int line_count = 0;
 
-		if (start > 0) {
-			char *nl = strchr(p, '\n');
+		p = buf;
+		end = buf + got;
+		if (start > 0 && !at_line_start) {
+			char *nl = memchr(p, '\n', (size_t)(end - p));
 
 			if (nl)
 				p = nl + 1;
 		}
-		while (*p) {
-			char *nl = strchr(p, '\n');
-			size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		while (p < end) {
+			char *nl = memchr(p, '\n', (size_t)(end - p));
+			size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
 
 			if (len && p[len - 1] == '\r')
 				len--;

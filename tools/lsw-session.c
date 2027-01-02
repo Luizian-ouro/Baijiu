@@ -174,6 +174,25 @@ static int pread_all(int fd, char *buf, size_t len, off_t off)
 	return 0;
 }
 
+static int pwrite_all(int fd, const char *buf, size_t len, off_t off)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = pwrite(fd, buf + done, len - done, off + (off_t)done);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (!n)
+			return -1;
+		done += (size_t)n;
+	}
+	return 0;
+}
+
 static size_t log_timestamp(char *buf, size_t size)
 {
 	struct timespec ts;
@@ -189,7 +208,7 @@ static size_t log_timestamp(char *buf, size_t size)
 
 static void log_line(const char *text)
 {
-	char head[96], *safe, *line;
+	char head[96], *safe, *line = NULL;
 	int len;
 
 	if (log_fd < 0)
@@ -230,14 +249,20 @@ static void note(const char *fmt, ...)
 }
 
 /* Keep one log of the session: when it passes LOG_MAX, keep the latest
- * complete lines in the last LOG_KEEP bytes behind a marker.  Read the tail
- * before truncating, and only rewrite it if its size is stable while reading,
- * so a writer that is still appending is not cut off. */
+ * complete lines in the last LOG_KEEP bytes behind a marker.  A partial last
+ * line is kept as it is.  If the window has no complete line to start with
+ * (no newline, or the first newline is its last byte), keep the window as a
+ * fragment instead of reducing the log to the marker alone.  The tail is read
+ * before the old file is touched, and only if its size is stable across the
+ * read.  It is written over the start through a non-append descriptor, and
+ * the file is truncated only after that write succeeded, so a failed write
+ * leaves the old tail in place.  A writer that appends between the final size
+ * check and the truncation can lose those bytes: the cap is best-effort. */
 static void bound_log(void)
 {
 	struct stat st, again;
 	char *tail = NULL, *out = NULL;
-	size_t keep, size, off, marker_len;
+	size_t keep = 0, size, off, marker_len, raw_keep, drop = 0;
 	char ts[96];
 	int stable = 0;
 
@@ -250,15 +275,16 @@ static void bound_log(void)
 		}
 		size = (size_t)st.st_size;
 		off = size > LOG_KEEP ? size - LOG_KEEP : 0;
-		keep = size - off;
+		raw_keep = size - off;
 		free(tail);
-		tail = malloc(keep + 1);
+		tail = malloc(raw_keep + 1);
 		if (!tail)
 			return;
-		if (pread_all(log_fd, tail, keep, (off_t)off)) {
+		if (pread_all(log_fd, tail, raw_keep, (off_t)off)) {
 			free(tail);
 			return;
 		}
+		keep = raw_keep;
 		if (off > 0) {
 			char prev;
 			ssize_t n;
@@ -271,13 +297,14 @@ static void bound_log(void)
 				return;
 			}
 			if (prev != '\n') {
-				char *nl = memchr(tail, '\n', keep);
+				char *nl = memchr(tail, '\n', raw_keep);
 
 				if (nl) {
-					size_t skip = (size_t)(nl - tail) + 1;
-
-					memmove(tail, tail + skip, keep - skip);
-					keep -= skip;
+					drop = (size_t)(nl - tail) + 1;
+					if (drop < raw_keep) {
+						memmove(tail, tail + drop, raw_keep - drop);
+						keep = raw_keep - drop;
+					}
 				}
 			}
 		}
@@ -298,21 +325,39 @@ static void bound_log(void)
 	log_timestamp(ts, sizeof(ts));
 	marker_len = (size_t)snprintf(NULL, 0, "%slog truncated, kept its last %zu bytes\n",
 				      ts, keep);
-	out = malloc(marker_len + keep);
+	out = malloc(marker_len + keep + 1);
 	if (!out) {
 		free(tail);
 		return;
 	}
 	snprintf(out, marker_len + 1, "%slog truncated, kept its last %zu bytes\n",
 		 ts, keep);
-	memcpy(out + marker_len, tail, keep);
+	if (keep)
+		memcpy(out + marker_len, tail, keep);
 	free(tail);
-	if (ftruncate(log_fd, 0)) {
-		free(out);
-		return;
+	{
+		const char *base = strrchr(log_path, '/');
+		int rw = openat(session_dir_fd, base ? base + 1 : log_path,
+				O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+
+		if (rw < 0 || fstat(rw, &again) || again.st_dev != st.st_dev ||
+		    again.st_ino != st.st_ino || !S_ISREG(again.st_mode)) {
+			if (rw >= 0)
+				close(rw);
+			free(out);
+			fputs("bju-session: cannot reopen the session log to truncate it\n", stderr);
+			return;
+		}
+		if (pwrite_all(rw, out, marker_len + keep, 0)) {
+			close(rw);
+			free(out);
+			fputs("bju-session: cannot rewrite the truncated session log\n", stderr);
+			return;
+		}
+		if (ftruncate(rw, (off_t)(marker_len + keep)))
+			fputs("bju-session: cannot truncate the session log\n", stderr);
+		close(rw);
 	}
-	if (write_all(log_fd, out, marker_len + keep))
-		fputs("bju-session: cannot write the truncated session log\n", stderr);
 	free(out);
 }
 
@@ -1445,8 +1490,8 @@ static void write_pid_file(void)
 	close(fd);
 }
 
-/* Leave @ready open in the child, so that the parent knows when it listens. */
-static void daemonize(int ready_fd)
+/* Leave @ready_w open in the child, so that the parent knows when it listens. */
+static void daemonize(int ready_r, int ready_w)
 {
 	pid_t pid = fork();
 
@@ -1455,6 +1500,7 @@ static void daemonize(int ready_fd)
 	if (!pid) {
 		int null;
 
+		close(ready_r);
 		setsid();
 		null = open("/dev/null", O_RDWR | O_CLOEXEC);
 		if (null >= 0) {
@@ -1465,12 +1511,18 @@ static void daemonize(int ready_fd)
 		}
 		return;
 	}
+	close(ready_w);
 	/* the parent waits for the child to listen, and leaves with its status */
 	close(listen_fd);
 	{
 		char status;
+		ssize_t n;
 
-		if (read(ready_fd, &status, 1) == 1)
+		do
+			n = read(ready_r, &status, 1);
+		while (n < 0 && errno == EINTR);
+		close(ready_r);
+		if (n == 1)
 			exit(0);
 		waitpid(pid, NULL, 0);
 		exit(3);
@@ -1543,16 +1595,14 @@ int main(int argc, char **argv)
 	acquire_session_lock();
 	check_no_session();
 	open_log();
-	note("session start for %s (pid %d)", prefix, getpid());
-	prepare_prefix();
-	open_socket();
-
 	if (!foreground) {
 		if (pipe2(ready, O_CLOEXEC))
 			fail(3, "cannot make a pipe: %s", strerror(errno));
-		daemonize(ready[0]);
-		close(ready[0]);
+		daemonize(ready[0], ready[1]);
 	}
+	note("session start for %s (pid %d)", prefix, getpid());
+	prepare_prefix();
+	open_socket();
 	write_pid_file();
 	if (ready[1] >= 0) {
 		handle_ready(ready[1]);

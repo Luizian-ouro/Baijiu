@@ -9,6 +9,8 @@ lsw=$bin/lsw
 status=0
 tmp=$(mktemp -d)
 pids=()
+fallback=/tmp/lsw-$(id -u)
+fallback_made=0
 
 cleanup()
 {
@@ -17,6 +19,9 @@ cleanup()
 	for p in "${pids[@]}"; do
 		kill "$p" 2>/dev/null
 	done
+	if [ "$fallback_made" = 1 ]; then
+		rm -rf "$fallback"
+	fi
 	rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -76,16 +81,29 @@ case $1 in
 	fi
 	exec sleep 1000 ;;
 cmd)
-	if [ "$3" = spam ]; then
-		python3 - <<'PY' >&2
+	case $3 in
+	spam|spam-no-newline|spam-last-byte-nl|spam-long-line|spam-partial-last)
+		python3 - "$3" <<'PY' >&2
 import sys
-sys.stderr.write("early-marker\n")
-for i in range(6000):
-    sys.stderr.write("line %05d %s\n" % (i, "z" * 60))
-sys.stderr.write("RECENT-TAIL-LINE\n")
+
+mode = sys.argv[1]
+if mode == "spam":
+    sys.stderr.write("early-marker\n")
+    for i in range(6000):
+        sys.stderr.write("line %05d %s\n" % (i, "z" * 60))
+    sys.stderr.write("RECENT-TAIL-LINE\n")
+elif mode == "spam-no-newline":
+    sys.stderr.write("N" * 300000)
+elif mode == "spam-last-byte-nl":
+    sys.stderr.write("L" * 300000 + "\n")
+elif mode == "spam-long-line":
+    sys.stderr.write("P" * 300000 + "\nAFTER-LONG-LINE\n")
+elif mode == "spam-partial-last":
+    sys.stderr.write("Q" * 300000 + "\nPARTIAL-TAIL")
 PY
-		echo "spam done" >> "$LSW_TEST_LOG"
-	fi
+		echo "$3 done" >> "$LSW_TEST_LOG"
+		;;
+	esac
 	;;
 esac
 exit 0
@@ -174,6 +192,8 @@ check "the session has a log" test -s "$logfile"
 check "the log is private" test "$(stat -c %a "$logfile")" = 600
 check "the log begins with a timestamped session marker" \
 	sh -c 'head -n 1 "$1" | grep -Eq "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z \[lsw-session\] session start"' sh "$logfile"
+check "the session start marker names the session pid" \
+	sh -c 'head -n 1 "$1" | grep -qF "session start for $2 (pid $3)"' sh "$logfile" "$LSW_PREFIX" "$pid"
 check "services.exe start is marked" wait_for_file "$logfile" "services.exe started (pid "
 check "services.exe stdout is captured" wait_for_file "$logfile" '^services-stdout$'
 check "services.exe stderr is captured" wait_for_file "$logfile" '^services-stderr$'
@@ -356,6 +376,8 @@ rm -f "$LSW_PREFIX/winedevice-child"
 printf '[session]\nboot_command = spam\n' > "$LSW_PREFIX/lsw.conf"
 start 600
 check "the writer finished before truncation" wait_for_line '^spam done$'
+# wake the session's poll so it bounds the log now instead of after its 1 s timeout
+ask 1 >/dev/null
 check "large host output is truncated" wait_for_file "$logfile" "log truncated"
 check "large output keeps its recent tail" wait_for_file "$logfile" '^RECENT-TAIL-LINE$'
 check "the log stays bounded" sh -c '[ "$(stat -c %s "$1")" -le 262144 ]' sh "$logfile"
@@ -385,6 +407,49 @@ check "the truncated log keeps the latest complete tail with an exact marker" \
 	python3 "$tmp/check_truncation.py" "$logfile"
 stop "$pid"
 wait "$pid" 2>/dev/null
+
+# edge cases of the 64 KiB window: exact byte counts (this also catches the
+# marker allocation overflow when a window has no complete line)
+cat > "$tmp/check_bound_edge.py" <<'PY'
+import re, sys
+
+mode, path = sys.argv[1:3]
+data = open(path, "rb").read()
+nl = data.index(b"\n") + 1
+marker = data[:nl].decode("utf-8")
+m = re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \[lsw-session\] "
+             r"log truncated, kept its last (\d+) bytes\n$", marker)
+assert m, marker
+n = int(m.group(1))
+tail = data[nl:]
+assert len(tail) == n, (len(tail), n, marker)
+assert len(data) == nl + n, (len(data), nl, n)
+if mode == "spam-no-newline":
+    assert n == 65536, n
+    assert tail == b"N" * 65536, (n, tail[:20], tail[-20:])
+elif mode == "spam-last-byte-nl":
+    assert n == 65536, n
+    assert tail == b"L" * 65535 + b"\n", (n, tail[:20], tail[-20:])
+elif mode == "spam-long-line":
+    assert n == 16, n
+    assert tail == b"AFTER-LONG-LINE\n", tail
+elif mode == "spam-partial-last":
+    assert n == 12, n
+    assert tail == b"PARTIAL-TAIL", tail
+else:
+    raise AssertionError(mode)
+PY
+for mode in spam-no-newline spam-last-byte-nl spam-long-line spam-partial-last; do
+	printf '[session]\nboot_command = %s\n' "$mode" > "$LSW_PREFIX/lsw.conf"
+	start 600
+	check "$mode writer finished" wait_for_line "^$mode done$"
+	ask 1 >/dev/null
+	check "$mode log is truncated" wait_for_file "$logfile" "log truncated"
+	check "$mode keeps the exact documented tail" \
+		python3 "$tmp/check_bound_edge.py" "$mode" "$logfile"
+	stop "$pid"
+	wait "$pid" 2>/dev/null
+done
 rm -f "$LSW_PREFIX/lsw.conf"
 
 # unsafe runtime directories and logs are refused or replaced safely
@@ -522,5 +587,93 @@ check "and is not started a fifth time" \
 	sh -c '[ "$(grep -c "services.exe started (pid " "$1")" = 4 ]' sh "$logfile"
 stop "$pid"
 wait "$pid" 2>/dev/null
+
+# in the background the session start marker names the daemon in the pid file
+"$session" --prefix "$LSW_PREFIX" --idle-timeout 600 </dev/null >/dev/null 2>"$tmp/bg.err" &
+starter=$!
+wait "$starter"
+bg_status=$?
+check "a background start returns 0 once its socket is ready" test "$bg_status" = 0
+daemon=$(cat "$XDG_RUNTIME_DIR/lsw/prefix.pid")
+pids+=("$daemon")
+check "the pid file names a process other than the starter" test "$daemon" != "$starter"
+check "the background start marker names the daemon pid" \
+	sh -c 'head -n 1 "$1" | grep -qF "session start for $2 (pid $3)"' sh "$logfile" "$LSW_PREFIX" "$daemon"
+check "the background session has its socket" test -S "$sock"
+stop "$daemon"
+check "the background session stops" test "$(kill -0 "$daemon" 2>/dev/null; echo $?)" = 1
+
+# the /tmp/lsw-<uid> fallback is validated the same way (only when absent, so
+# a live session of the user outside the tests is never touched)
+if [ -e "$fallback" ] || [ -L "$fallback" ]; then
+	echo "SKIP /tmp fallback checks: $fallback already exists"
+else
+	fallback_made=1
+	btarget=$tmp/fallback-target
+	mkdir -p "$btarget"
+	mkdir "$fallback"
+	chmod 777 "$fallback"
+	check "a /tmp fallback dir with unsafe mode is refused" \
+		sh -c 'timeout 5 env -u XDG_RUNTIME_DIR "$1" --prefix "$2" --foreground >/dev/null 2>&1; [ $? = 3 ]' \
+		sh "$session" "$LSW_PREFIX"
+	check "and no child is created in it" test ! -e "$fallback/lsw"
+	rm -rf "$fallback"
+	ln -s "$btarget" "$fallback"
+	check "a symlinked /tmp fallback dir is refused" \
+		sh -c 'timeout 5 env -u XDG_RUNTIME_DIR "$1" --prefix "$2" --foreground >/dev/null 2>&1; [ $? = 3 ]' \
+		sh "$session" "$LSW_PREFIX"
+	check "and nothing is created through it" test ! -e "$btarget/lsw"
+	rm -f "$fallback"
+	mkdir "$fallback"
+	chmod 700 "$fallback"
+	ln -s "$btarget" "$fallback/lsw"
+	check "a symlinked child of the /tmp fallback is refused" \
+		sh -c 'timeout 5 env -u XDG_RUNTIME_DIR "$1" --prefix "$2" --foreground >/dev/null 2>&1; [ $? = 3 ]' \
+		sh "$session" "$LSW_PREFIX"
+	check "and nothing is created through the child" test ! -e "$btarget/prefix.log"
+	rm -f "$fallback/lsw"
+	mkdir "$fallback/lsw"
+	chmod 755 "$fallback/lsw"
+	check "a /tmp fallback child with wrong mode is refused" \
+		sh -c 'timeout 5 env -u XDG_RUNTIME_DIR "$1" --prefix "$2" --foreground >/dev/null 2>&1; [ $? = 3 ]' \
+		sh "$session" "$LSW_PREFIX"
+	rm -rf "$fallback"
+	env -u XDG_RUNTIME_DIR "$session" --prefix "$LSW_PREFIX" --foreground --idle-timeout 600 \
+		</dev/null >/dev/null 2>"$tmp/fallback.err" &
+	fpid=$!
+	pids+=("$fpid")
+	for i in $(seq 100); do
+		[ -S "$fallback/lsw/prefix.sock" ] && break
+		kill -0 "$fpid" 2>/dev/null || break
+		sleep 0.03
+	done
+	check "the /tmp fallback dir is created private" test "$(stat -c %a "$fallback")" = 700
+	check "the /tmp fallback child is created private" test "$(stat -c %a "$fallback/lsw")" = 700
+	check "the fallback session starts" test -S "$fallback/lsw/prefix.sock"
+	check "the fallback log is private" test "$(stat -c %a "$fallback/lsw/prefix.log")" = 600
+	check "the fallback log has the start marker" \
+		wait_for_file "$fallback/lsw/prefix.log" "session start"
+	cat > "$tmp/check_fallback_log.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw, path = sys.argv[1:4]
+env = dict(os.environ)
+env.pop("XDG_RUNTIME_DIR", None)
+env["LSW_PREFIX"] = prefix
+d = json.loads(subprocess.check_output([lsw, "trace", "--json"], env=env, text=True))
+assert d["log"]["path"] == path, d["log"]
+assert d["log"]["present"] is True and d["log"]["tail"], d["log"]
+PY
+	check "trace reads the fallback log through the checked directory" \
+		python3 "$tmp/check_fallback_log.py" "$LSW_PREFIX" "$lsw" "$fallback/lsw/prefix.log"
+	kill "$fpid"
+	for i in $(seq 100); do
+		kill -0 "$fpid" 2>/dev/null || break
+		sleep 0.03
+	done
+	wait "$fpid" 2>/dev/null
+	check "the fallback session stops" test "$(kill -0 "$fpid" 2>/dev/null; echo $?)" = 1
+	rm -rf "$fallback"
+fi
 
 exit $status
