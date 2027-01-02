@@ -742,6 +742,23 @@ check_status "removing it again" 2 "$lsw" remove work
 check_status "removing the other one" 0 "$lsw" remove copy
 check_status "removing the piped one" 0 "$lsw" remove piped
 
+# ---- net status -----------------------------------------------------
+
+# resolvectl can be there without systemd-resolved running, and says why on
+# standard error; net status reports that as part of its dns section on
+# standard output.
+mkdir -p "$tmp/net-status" "$tmp/net-state"
+printf '#!/bin/sh\necho "Failed to get global data: Unit dbus-org.freedesktop.resolve1.service not found." >&2\nexit 1\n' \
+	> "$tmp/net-status/resolvectl"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/net-status/ip"
+chmod 755 "$tmp/net-status/resolvectl" "$tmp/net-status/ip"
+check "net status reports why resolvectl failed" env PATH="$tmp/net-status:$PATH" \
+	LSW_NET_RESOLVECTL="$tmp/net-status/resolvectl" LSW_NET_STATE_DIR="$tmp/net-state" \
+	LSW_NET_RESOLVCONF="$tmp/no-resolvconf" LSW_NET_RESOLV_CONF="$tmp/no-resolv.conf" \
+	sh -c '"$1" net status >"$2.out" 2>"$2.err" &&
+		grep -qxF "  Failed to get global data: Unit dbus-org.freedesktop.resolve1.service not found." "$2.out" &&
+		! test -s "$2.err"' sh "$lsw" "$tmp/net-status"
+
 # ---- installing -----------------------------------------------------
 #
 # bju install against fake package managers, a fake curl, a fake sudo and a

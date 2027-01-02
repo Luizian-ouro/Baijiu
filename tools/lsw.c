@@ -1162,17 +1162,17 @@ static void capture_drain(int fd, char **text, size_t *size, int *eof)
 }
 
 /*
- * What a program prints on its standard output, with @status set to its exit
- * status.  Its standard error is left alone, so that a warning reaches the
- * user where it belongs; it must never be merged in, or a package manager
- * that warns on a successful query would have its warning parsed as the
- * answer.
+ * What a program prints, with @status set to its exit status.  Without
+ * @merge_stderr its standard error is left alone, so that a warning reaches
+ * the user where it belongs; a parsed query must never merge it in, or a
+ * package manager that warns on a successful query would have its warning
+ * parsed as the answer.
  *
  * A helper that does not finish in time is killed with its process group and
  * reaped, so that a wedged resolver, package manager or firmware tool cannot
  * hold a command for ever.  LSW_TOOL_TIMEOUT lowers the bound for a test.
  */
-static char *capture_tool(char *const argv[], int *status)
+static char *capture_tool_streams(char *const argv[], int *status, int merge_stderr)
 {
 	char *text = NULL;
 	size_t size = 0;
@@ -1196,6 +1196,8 @@ static char *capture_tool(char *const argv[], int *status)
 	if (!pid) {
 		setpgid(0, 0);
 		dup2(fds[1], STDOUT_FILENO);
+		if (merge_stderr)
+			dup2(fds[1], STDERR_FILENO);
 		close(fds[0]);
 		if (fds[1] != STDOUT_FILENO)
 			close(fds[1]);
@@ -1219,7 +1221,9 @@ static char *capture_tool(char *const argv[], int *status)
 				capture_drain(fds[0], &text, &size, &eof);
 				break;
 			}
-			if (done == -1 && errno != EINTR) {
+			if (done == -1 && errno == EINTR)
+				continue;
+			if (done == -1) {
 				child_status = -1;
 				exited = 1;
 				break;
@@ -1262,6 +1266,23 @@ static char *capture_tool(char *const argv[], int *status)
 		die("out of memory");
 	text[size] = 0;
 	return text;
+}
+
+/* A parsed query reads only standard output; warnings stay on standard error. */
+static char *capture_tool(char *const argv[], int *status)
+{
+	return capture_tool_streams(argv, status, 0);
+}
+
+/*
+ * What a program prints on both its standard output and its standard error.
+ * Only a report that quotes the tool's own error text as an answer uses this:
+ * "net status" shows why resolvectl could not answer, and a parsed query must
+ * not, or a warning would become the value.
+ */
+static char *capture_tool_with_stderr(char *const argv[], int *status)
+{
+	return capture_tool_streams(argv, status, 1);
 }
 
 static int remove_tree(const char *path)
@@ -2273,7 +2294,8 @@ static void net_dns(void)
 			owned = 1;
 	block = net_resolv_conf_block(conf, sizeof(conf));
 	if (resolvectl) {
-		out = capture_tool((char *[]){ (char *)resolvectl, "dns", NULL }, &status);
+		out = capture_tool_with_stderr((char *[]){ (char *)resolvectl, "dns", NULL },
+		                               &status);
 		resolvectl_timed_out = capture_timed_out;
 		resolvectl_timeout = capture_timeout_used;
 	} else {
