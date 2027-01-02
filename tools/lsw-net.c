@@ -1902,16 +1902,25 @@ static int scan_state_dir_fd(int dirfd, uid_t owner)
 
 /* A directory that is part of another uid's state path must belong to that uid and not be
  * writable by anyone else.  A mismatch is somebody else's directory, not a state directory to
- * scan; an owned directory with unsafe permissions makes the answer uncertain. */
+ * scan; an owned directory with unsafe permissions, a symbolic link or an open or stat error is
+ * uncertainty, never an absent directory. */
 static int open_state_child(int parent, const char *name, uid_t owner, int *unsafe)
 {
 	struct stat st;
 	int fd;
 
 	*unsafe = 0;
-	if ((fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+	if ((fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1) {
+		if (errno != ENOENT)
+			*unsafe = 1;
 		return -1;
-	if (fstat(fd, &st) || st.st_uid != owner) {
+	}
+	if (fstat(fd, &st)) {
+		close(fd);
+		*unsafe = 1;
+		return -1;
+	}
+	if (st.st_uid != owner) {
 		close(fd);
 		return -1;
 	}
@@ -1923,16 +1932,49 @@ static int open_state_child(int parent, const char *name, uid_t owner, int *unsa
 	return fd;
 }
 
-static int open_scan_base(const char *path, int sticky_tmp)
+/* LSW_NET_SCAN_ROOT relocates the three system roots below for the tests, with the test user
+ * in place of root as their owner; it is ignored by a setcap helper. */
+static const char *scan_root(void)
+{
+	const char *root = secure_getenv("LSW_NET_SCAN_ROOT");
+
+	return root && root[0] == '/' ? root : NULL;
+}
+
+static int scan_base_path(char *out, size_t size, const char *path)
+{
+	const char *root = scan_root();
+
+	if (root) {
+		if ((size_t)snprintf(out, size, "%s%s", root, path) >= size)
+			return 0;
+	} else if ((size_t)snprintf(out, size, "%s", path) >= size) {
+		return 0;
+	}
+	return 1;
+}
+
+static int open_scan_base(const char *path, int sticky_tmp, uid_t owner, int *unsafe)
 {
 	struct stat st;
 	int fd;
 
-	if ((fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+	*unsafe = 0;
+	if ((fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1) {
+		if (errno != ENOENT)
+			*unsafe = 1;
 		return -1;
-	if (fstat(fd, &st) || st.st_uid != 0 || (st.st_mode & S_IWGRP) ||
-	    ((st.st_mode & S_IWOTH) && (!sticky_tmp || !(st.st_mode & S_ISVTX)))) {
+	}
+	if (fstat(fd, &st)) {
 		close(fd);
+		*unsafe = 1;
+		return -1;
+	}
+	if (st.st_uid != owner ||
+	    ((st.st_mode & (S_IWGRP | S_IWOTH)) &&
+	     (!sticky_tmp || !(st.st_mode & S_ISVTX)))) {
+		close(fd);
+		*unsafe = 1;
 		return -1;
 	}
 	return fd;
@@ -1958,12 +2000,16 @@ static int scan_own_state(const char *state)
  * while the adapters are recorded under the uid of the user that started the driver. */
 static int scan_run_lsw(void)
 {
+	char root[PATH_MAX];
 	DIR *dir;
 	struct dirent *entry;
-	int base, fd, result = STATE_NONE;
+	int base, fd, result = STATE_NONE, unsafe = 0;
 
-	if ((base = open_scan_base("/run/lsw", 0)) == -1)
-		return STATE_NONE;
+	if (!scan_base_path(root, sizeof(root), "/run/lsw"))
+		return STATE_UNCERTAIN;
+	base = open_scan_base(root, 0, scan_root() ? geteuid() : 0, &unsafe);
+	if (base == -1)
+		return unsafe ? STATE_UNCERTAIN : STATE_NONE;
 	if ((fd = dup(base)) == -1 || !(dir = fdopendir(fd))) {
 		if (fd != -1)
 			close(fd);
@@ -2011,12 +2057,16 @@ static int scan_run_lsw(void)
 
 static int scan_run_user(void)
 {
+	char root[PATH_MAX];
 	DIR *dir;
 	struct dirent *entry;
-	int base, fd, result = STATE_NONE;
+	int base, fd, result = STATE_NONE, unsafe = 0;
 
-	if ((base = open_scan_base("/run/user", 0)) == -1)
-		return STATE_NONE;
+	if (!scan_base_path(root, sizeof(root), "/run/user"))
+		return STATE_UNCERTAIN;
+	base = open_scan_base(root, 0, scan_root() ? geteuid() : 0, &unsafe);
+	if (base == -1)
+		return unsafe ? STATE_UNCERTAIN : STATE_NONE;
 	if ((fd = dup(base)) == -1 || !(dir = fdopendir(fd))) {
 		if (fd != -1)
 			close(fd);
@@ -2074,12 +2124,16 @@ static int scan_run_user(void)
 static int scan_tmp(void)
 {
 	static const char prefix[] = "lsw-net-dns-";
+	char root[PATH_MAX];
 	DIR *dir;
 	struct dirent *entry;
-	int base, fd, result = STATE_NONE;
+	int base, fd, result = STATE_NONE, unsafe = 0;
 
-	if ((base = open_scan_base("/tmp", 1)) == -1)
-		return STATE_NONE;
+	if (!scan_base_path(root, sizeof(root), "/tmp"))
+		return STATE_UNCERTAIN;
+	base = open_scan_base(root, 1, scan_root() ? geteuid() : 0, &unsafe);
+	if (base == -1)
+		return unsafe ? STATE_UNCERTAIN : STATE_NONE;
 	if ((fd = dup(base)) == -1 || !(dir = fdopendir(fd))) {
 		if (fd != -1)
 			close(fd);

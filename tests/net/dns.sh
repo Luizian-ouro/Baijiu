@@ -135,6 +135,13 @@ reset() {
 	export LSW_NET_RESOLVECTL=$tmp/resolvectl LSW_NET_RESOLVCONF=$tmp/resolvconf
 }
 
+# net status with no resolver tools, bounded, and with its output in $tmp/status.
+run_status() {
+	timeout 5 env LSW_NET_RESOLVECTL=$tmp/no-resolvectl \
+		LSW_NET_RESOLVCONF=$tmp/no-resolvconf "$bju" net status \
+		> "$tmp/status" 2>&1
+}
+
 resolvectl_ok() { export LSW_NET_RESOLVECTL=$tmp/resolvectl; rm -f "$tmp/log.resolvectl.rc"; }
 resolvectl_fail() { export LSW_NET_RESOLVECTL=$tmp/resolvectl; echo 1 > "$tmp/log.resolvectl.rc"; }
 resolvectl_gone() { export LSW_NET_RESOLVECTL=$tmp/no-resolvectl; }
@@ -379,8 +386,11 @@ check_status "an adapter applies through resolvectl" 0 "$net" dns 10.2.2.2
 printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.9.9.9\n# END lsw\n' \
 	>> "$tmp/resolv.conf"
 cp "$tmp/resolv.conf" "$tmp/live.want"
+live_id=$(stat -c '%i:%Y' "$tmp/resolv.conf")
 check_status "the boot reconcile skips while records are live" 0 "$net" dns --reconcile
 check "and leaves the block where it is" cmp "$tmp/live.want" "$tmp/resolv.conf"
+check "and does not replace or touch the file for live records" \
+	test "$(stat -c '%i:%Y' "$tmp/resolv.conf")" = "$live_id"
 
 # a file with no block of ours must not be rewritten, even without records
 reset
@@ -430,6 +440,7 @@ for case in fifo zero huge empty partial mechanism-none writable; do
 	printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
 		>> "$tmp/resolv.conf"
 	cp "$tmp/resolv.conf" "$tmp/unsafe.want"
+	before_id=$(stat -c '%i:%Y' "$tmp/resolv.conf")
 	case $case in
 	fifo) mkfifo "$tmp/state/if-lsw0" ;;
 	zero) ln -s /dev/zero "$tmp/state/if-lsw0" ;;
@@ -450,6 +461,8 @@ for case in fifo zero huge empty partial mechanism-none writable; do
 	elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
 	check "and does not wait for $case state" test "$elapsed_ms" -lt 3000
 	check "and leaves the file alone for $case state" cmp "$tmp/unsafe.want" "$tmp/resolv.conf"
+	check "and does not replace or touch the file for $case state" \
+		test "$(stat -c '%i:%Y' "$tmp/resolv.conf")" = "$before_id"
 done
 
 # The refusal is reported, not silent: an unsafe state file is uncertainty,
@@ -460,6 +473,7 @@ resolvconf_gone
 printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
 	>> "$tmp/resolv.conf"
 cp "$tmp/resolv.conf" "$tmp/unsafe-report.want"
+report_id=$(stat -c '%i:%Y' "$tmp/resolv.conf")
 printf 'mechanism=resolvectl\napplied=1\nservers=1.1.1.1\nsearch=\nreason=\n' \
 	> "$tmp/state/if-lsw0"
 chmod 0666 "$tmp/state/if-lsw0"
@@ -469,6 +483,8 @@ check "the boot reconcile does not trust a writable state record" test "$rc" = 0
 check "and says why it left the block" sh -c '
 	printf "%s\n" "$1" | grep -qF "unreadable, malformed or unsafe"' sh "$out"
 check "and leaves the block alone" cmp "$tmp/unsafe-report.want" "$tmp/resolv.conf"
+check "and does not replace or touch the file for an unsafe record" \
+	test "$(stat -c '%i:%Y' "$tmp/resolv.conf")" = "$report_id"
 
 # A state directory itself that another user can write is also uncertain.
 reset
@@ -477,10 +493,13 @@ resolvconf_gone
 printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
 	>> "$tmp/resolv.conf"
 cp "$tmp/resolv.conf" "$tmp/unsafe-dir.want"
+dir_id=$(stat -c '%i:%Y' "$tmp/resolv.conf")
 chmod 0777 "$tmp/state"
 check_status "the boot reconcile leaves the block for a writable state directory" 0 \
 	timeout 5 "$net" dns --reconcile
 check "and leaves the file alone" cmp "$tmp/unsafe-dir.want" "$tmp/resolv.conf"
+check "and does not replace or touch the file for an unsafe directory" \
+	test "$(stat -c '%i:%Y' "$tmp/resolv.conf")" = "$dir_id"
 chmod 0755 "$tmp/state"
 
 # The resolver file itself must be a regular file of a size it can read, and
@@ -579,15 +598,260 @@ if [ "$(id -u)" = 0 ]; then
 	printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
 		>> "$tmp/resolv.conf"
 	cp "$tmp/resolv.conf" "$tmp/foreign-state.want"
+	foreign_id=$(stat -c '%i:%Y' "$tmp/resolv.conf")
 	printf 'mechanism=resolvectl\napplied=1\nservers=1.1.1.1\nsearch=\nreason=\n' \
 		> "$tmp/state/if-lsw0"
 	chown 65534 "$tmp/state/if-lsw0"
 	check_status "the boot reconcile leaves the block for a foreign-owned record" 0 \
 		timeout 5 "$net" dns --reconcile
 	check "and leaves the file alone" cmp "$tmp/foreign-state.want" "$tmp/resolv.conf"
+	check "and does not replace or touch the file for a foreign-owned record" \
+		test "$(stat -c '%i:%Y' "$tmp/resolv.conf")" = "$foreign_id"
 else
 	echo "SKIP ownership by another user: needs root"
 fi
+
+# ---- bju net status never follows or waits on unsafe files -----------
+#
+# The report reads the same state and resolver files as the helper.  A FIFO
+# must not block it, a link to /dev/zero or an oversized file must not be
+# read for ever, and unsafe or malformed state is reported as untrusted
+# instead of shown as an adapter or a mechanism.
+
+for case in fifo zero huge empty partial writable; do
+	reset
+	case $case in
+	fifo) mkfifo "$tmp/state/if-lsw0" ;;
+	zero) ln -s /dev/zero "$tmp/state/if-lsw0" ;;
+	huge) dd if=/dev/zero of="$tmp/state/if-lsw0" bs=1024 count=64 2>/dev/null
+		chmod 0600 "$tmp/state/if-lsw0" ;;
+	empty) : > "$tmp/state/if-lsw0" ;;
+	partial) printf 'applied=1\nservers=1.1.1.1\n' > "$tmp/state/if-lsw0" ;;
+	writable)
+		printf 'mechanism=resolvectl\napplied=1\nservers=1.1.1.1\nsearch=\nreason=\n' \
+			> "$tmp/state/if-lsw0"
+		chmod 0666 "$tmp/state/if-lsw0" ;;
+	esac
+	start=$(date +%s%N)
+	check_status "net status returns for a $case state record" 0 run_status
+	elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+	check "and returns promptly for a $case state record" test "$elapsed_ms" -lt 3000
+	check_text "status reports the $case state record as untrusted" \
+		'unreadable, malformed or unsafe' "$tmp/status"
+	check_text "and says the mechanism cannot be told for a $case state record" \
+		'resolver in use: cannot be told' "$tmp/status"
+	check_no_text "and does not list a $case state record as an adapter" \
+		'  lsw0:' "$tmp/status"
+done
+
+reset
+printf 'mechanism=resolvectl\napplied=1\nservers=1.1.1.1\nsearch=\nreason=\n' \
+	> "$tmp/state/if-lsw0"
+mv "$tmp/state" "$tmp/state-target"
+ln -s "$tmp/state-target" "$tmp/state"
+start=$(date +%s%N)
+check_status "net status returns for a symlinked state directory" 0 run_status
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "and returns promptly for a symlinked state directory" test "$elapsed_ms" -lt 3000
+check_text "status reports a symlinked state directory as untrusted" \
+	'unreadable, malformed or unsafe' "$tmp/status"
+check_no_text "and does not follow it to its records" '  lsw0:' "$tmp/status"
+rm -f "$tmp/state"
+mv "$tmp/state-target" "$tmp/state"
+
+reset
+printf 'mechanism=resolvectl\napplied=1\nservers=1.1.1.1\nsearch=\nreason=\n' \
+	> "$tmp/state/if-lsw0"
+chmod 0777 "$tmp/state"
+check_status "net status returns for a writable state directory" 0 run_status
+check_text "status reports a writable state directory as untrusted" \
+	'unreadable, malformed or unsafe' "$tmp/status"
+check_no_text "and does not trust its records" '  lsw0:' "$tmp/status"
+
+reset
+printf 'mechanism=resolvectl\napplied=1\nservers=1.1.1.1\nsearch=\nreason=\n' \
+	> "$tmp/state/if-lsw0"
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+	>> "$tmp/resolv.conf"
+chmod 0666 "$tmp/state/if-lsw0"
+check_status "net status reports a block beside untrusted state" 0 run_status
+check_text "status says an untrusted record may own the block" \
+	'whether an adapter owns it cannot be told' "$tmp/status"
+check_no_text "and does not say no adapter owns it" \
+	'marked block that no adapter owns' "$tmp/status"
+
+if [ "$(id -u)" != 0 ]; then
+	reset
+	chmod 000 "$tmp/state"
+	check_status "net status returns for an unreadable state directory" 0 run_status
+	check_text "status reports an unreadable state directory as untrusted" \
+		'unreadable, malformed or unsafe' "$tmp/status"
+	chmod 0755 "$tmp/state"
+else
+	echo "SKIP unreadable state directory: running as root"
+fi
+
+for case in fifo zero huge writable symlink; do
+	reset
+	case $case in
+	fifo)
+		mkfifo "$tmp/resolver-fifo.conf"
+		export LSW_NET_RESOLV_CONF=$tmp/resolver-fifo.conf ;;
+	zero)
+		ln -s /dev/zero "$tmp/resolver-zero.conf"
+		export LSW_NET_RESOLV_CONF=$tmp/resolver-zero.conf ;;
+	huge)
+		truncate -s 4194305 "$tmp/resolver-huge.conf"
+		export LSW_NET_RESOLV_CONF=$tmp/resolver-huge.conf ;;
+	writable)
+		printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+			> "$tmp/resolver-writable.conf"
+		chmod 0666 "$tmp/resolver-writable.conf"
+		export LSW_NET_RESOLV_CONF=$tmp/resolver-writable.conf ;;
+	symlink)
+		printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+			> "$tmp/resolver-target.conf"
+		ln -s "$tmp/resolver-target.conf" "$tmp/resolver-link.conf"
+		export LSW_NET_RESOLV_CONF=$tmp/resolver-link.conf ;;
+	esac
+	start=$(date +%s%N)
+	check_status "net status returns for a $case resolver file" 0 run_status
+	elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+	check "and returns promptly for a $case resolver file" test "$elapsed_ms" -lt 3000
+	check_text "status warns that a $case resolver file cannot be read safely" \
+		'cannot be read as a safe regular file' "$tmp/status"
+	check_no_text "and does not claim the $case block is unowned" \
+		'marked block that no adapter owns' "$tmp/status"
+	check_no_text "and does not offer the $case resolver file for a block" \
+		'resolver: /' "$tmp/status"
+done
+export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
+# ---- cross-uid scan roots and children are uncertain when unsafe -----
+#
+# The boot cleanup reads state trees of other users.  A root or child that
+# is a symbolic link, has unsafe permissions or cannot be opened is not an
+# absent tree: it makes ownership uncertain, so the block stays.  The tests
+# move /run/lsw, /run/user and /tmp under LSW_NET_SCAN_ROOT with the test
+# user in place of root; a setcap helper ignores that variable.
+
+scan_setup() {
+	rm -rf "$tmp/scan" "$tmp/scan-runtime"
+	mkdir -p "$tmp/scan/run/lsw" "$tmp/scan/run/user" "$tmp/scan/tmp" \
+		"$tmp/scan-runtime"
+	chmod 0755 "$tmp/scan/run/lsw" "$tmp/scan/run/user"
+	chmod 1777 "$tmp/scan/tmp"
+	printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+		> "$tmp/scan.conf"
+	cp "$tmp/scan.conf" "$tmp/scan.want"
+	scan_id=$(stat -c '%i:%Y' "$tmp/scan.conf")
+}
+
+run_scan_reconcile() {
+	(
+		unset LSW_NET_STATE_DIR
+		export XDG_RUNTIME_DIR="$tmp/scan-runtime" LSW_NET_SCAN_ROOT="$tmp/scan" \
+			LSW_NET_RESOLVECTL="$tmp/no-resolvectl" \
+			LSW_NET_RESOLVCONF="$tmp/no-resolvconf" \
+			LSW_NET_RESOLV_CONF="$tmp/scan.conf"
+		timeout 5 "$net" dns --reconcile
+	) > "$tmp/scan.out" 2>&1
+}
+
+uid=$(id -u)
+
+scan_setup
+check_status "reconcile removes a block when safe scan bases have no records" 0 \
+	run_scan_reconcile
+check_no_text "and does not report uncertainty for safe empty bases" \
+	'unreadable, malformed or unsafe' "$tmp/scan.out"
+check_no_text "and the block is gone" '# BEGIN lsw' "$tmp/scan.conf"
+
+scan_setup
+mkdir -p "$tmp/scan/run/lsw/$uid/net-dns"
+printf 'mechanism=none\napplied=0\nservers=\nsearch=\nreason=test\n' \
+	> "$tmp/scan/run/lsw/$uid/net-dns/if-lsw0"
+check_status "reconcile skips the block for a valid record in another uid's tree" 0 \
+	run_scan_reconcile
+check "and leaves the block alone" cmp "$tmp/scan.want" "$tmp/scan.conf"
+check "and does not replace or touch the file" \
+	test "$(stat -c '%i:%Y' "$tmp/scan.conf")" = "$scan_id"
+check_no_text "and does not report uncertainty" \
+	'unreadable, malformed or unsafe' "$tmp/scan.out"
+
+for case in lsw-base-link lsw-base-mode user-base-link user-base-mode \
+	tmp-base-mode lsw-child-link lsw-child-file lsw-child-mode \
+	user-child-link user-child-file user-lsw-link user-netdns-file \
+	tmp-child-link tmp-child-file tmp-child-mode; do
+	scan_setup
+	case $case in
+	lsw-base-link)
+		rmdir "$tmp/scan/run/lsw"
+		mkdir "$tmp/scan/run/lsw-real"
+		ln -s "$tmp/scan/run/lsw-real" "$tmp/scan/run/lsw" ;;
+	lsw-base-mode) chmod 0775 "$tmp/scan/run/lsw" ;;
+	user-base-link)
+		rmdir "$tmp/scan/run/user"
+		mkdir "$tmp/scan/run/user-real"
+		ln -s "$tmp/scan/run/user-real" "$tmp/scan/run/user" ;;
+	user-base-mode) chmod 0775 "$tmp/scan/run/user" ;;
+	tmp-base-mode) chmod 0777 "$tmp/scan/tmp" ;;
+	lsw-child-link)
+		mkdir "$tmp/scan/lsw-child-target"
+		ln -s "$tmp/scan/lsw-child-target" "$tmp/scan/run/lsw/$uid" ;;
+	lsw-child-file) : > "$tmp/scan/run/lsw/$uid" ;;
+	lsw-child-mode)
+		mkdir "$tmp/scan/run/lsw/$uid"
+		chmod 0777 "$tmp/scan/run/lsw/$uid" ;;
+	user-child-link)
+		mkdir "$tmp/scan/user-child-target"
+		ln -s "$tmp/scan/user-child-target" "$tmp/scan/run/user/$uid" ;;
+	user-child-file) : > "$tmp/scan/run/user/$uid" ;;
+	user-lsw-link)
+		mkdir "$tmp/scan/run/user/$uid" "$tmp/scan/user-lsw-target"
+		chmod 0755 "$tmp/scan/run/user/$uid"
+		ln -s "$tmp/scan/user-lsw-target" "$tmp/scan/run/user/$uid/lsw" ;;
+	user-netdns-file)
+		mkdir -p "$tmp/scan/run/user/$uid/lsw"
+		: > "$tmp/scan/run/user/$uid/lsw/net-dns" ;;
+	tmp-child-link)
+		mkdir "$tmp/scan/tmp-child-target"
+		ln -s "$tmp/scan/tmp-child-target" "$tmp/scan/tmp/lsw-net-dns-$uid" ;;
+	tmp-child-file) : > "$tmp/scan/tmp/lsw-net-dns-$uid" ;;
+	tmp-child-mode)
+		mkdir "$tmp/scan/tmp/lsw-net-dns-$uid"
+		chmod 0777 "$tmp/scan/tmp/lsw-net-dns-$uid" ;;
+	esac
+	check_status "reconcile leaves the block for $case" 0 run_scan_reconcile
+	check "and leaves the block file alone for $case" cmp "$tmp/scan.want" "$tmp/scan.conf"
+	check "and does not replace or touch the file for $case" \
+		test "$(stat -c '%i:%Y' "$tmp/scan.conf")" = "$scan_id"
+	check "and reports uncertainty for $case" sh -c '
+		grep -qF "unreadable, malformed or unsafe" "$1"' sh "$tmp/scan.out"
+done
+
+if [ "$uid" != 0 ]; then
+	for case in lsw-base-unreadable lsw-child-unreadable user-child-unreadable; do
+		scan_setup
+		case $case in
+		lsw-base-unreadable) chmod 0300 "$tmp/scan/run/lsw" ;;
+		lsw-child-unreadable)
+			mkdir "$tmp/scan/run/lsw/$uid"
+			chmod 000 "$tmp/scan/run/lsw/$uid" ;;
+		user-child-unreadable)
+			mkdir "$tmp/scan/run/user/$uid"
+			chmod 000 "$tmp/scan/run/user/$uid" ;;
+		esac
+		check_status "reconcile leaves the block for $case" 0 run_scan_reconcile
+		check "and leaves the block file alone for $case" cmp "$tmp/scan.want" "$tmp/scan.conf"
+		check "and reports uncertainty for $case" sh -c '
+			grep -qF "unreadable, malformed or unsafe" "$1"' sh "$tmp/scan.out"
+	done
+else
+	echo "SKIP unreadable scan roots: running as root"
+fi
+rm -rf "$tmp/scan" "$tmp/scan-runtime" "$tmp/scan.conf" "$tmp/scan.want" "$tmp/scan.out"
+chmod -R u+rwX "$tmp" 2>/dev/null
 
 # ---- lines that only look like the markers of the block ---------------
 #

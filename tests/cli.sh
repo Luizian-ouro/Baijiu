@@ -409,6 +409,23 @@ module_file unsigned
 check "without Secure Boot a signature is not needed" \
 	signing_is ok "Secure Boot is off, so lsw.ko need not be signed"
 
+mkdir -p "$tmp/hangmodinfo"
+cp "$tmp/sleepy-tool" "$tmp/hangmodinfo/modinfo"
+chmod 755 "$tmp/hangmodinfo/modinfo"
+: > "$tmp/log.hang.pids"
+start=$(date +%s%N)
+check "without Secure Boot a hung modinfo is reported, not hidden" sh -c '
+	out=$(LSW_TOOL_TIMEOUT=1 PATH="$2:$PATH" "$1" doctor 2>&1)
+	[ "$(printf "%s\n" "$out" | wc -l)" = 13 ] &&
+	printf "%s\n" "$out" | grep -qF "ok   signing: Secure Boot is off, so lsw.ko need not be signed (modinfo did not answer within 1 s)"' sh "$lsw" "$tmp/hangmodinfo"
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
+check "the hung modinfo is killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.hang.pids"
+
 rm -f "$module"
 check "and a missing module is said, even then" \
 	signing_is warn "Secure Boot is off, and there is no lsw.ko for $(uname -r)"

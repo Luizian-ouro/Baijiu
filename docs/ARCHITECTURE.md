@@ -1237,13 +1237,18 @@ applies them with `lsw-net`:
   read without following symlinks, blocking on a FIFO or reading an unbounded file; cross-uid state must be a
   regular file of that uid that others cannot write. Any valid `if-*` record (including `mechanism=none`) or any
   unreadable, malformed, non-regular or unsafe state record makes ownership uncertain, and reconcile then leaves the
-  block alone; when it finds one of its blocks, a symbolic link holding it or an incomplete block is refused with a
-  nonzero status that fails the unit. `bju net status` reports the mechanism in use and warns about a block no
-  record owns. Every helper that `bju` captures is bounded by `LSW_TOOL_TIMEOUT` (10 s) and killed with its process
-  group on timeout. `net status` and the `doctor` checks that call a tool report that it did not answer (doctor also
-  in its JSON detail); package-version and `sha256sum` warnings, and `bju trace` on standard error, say so as well,
-  while `trace --json` has no timeout field and internal helpers whose failure already means an unknown value
-  (`uname`, `systemctl --user`, `mokutil --sb-state`) do not add a message.
+  block alone; a cross-uid scan base or child directory that is a symbolic link, cannot be opened or has unsafe
+  ownership or permissions does the same instead of reading as absent (the tests relocate those three roots under
+  `LSW_NET_SCAN_ROOT`, with the test user as owner, which a setcap helper ignores). When it goes on to remove a block
+  and finds no live or uncertain records, a symbolic link holding it or an incomplete block is refused with a
+  nonzero status that fails the unit. `bju net status` reads state and the resolver file with the same checks,
+  without following a symbolic link, blocking on a FIFO or reading an oversized file, and reports unsafe or
+  unreadable state or resolver files as untrusted or unknown; it reports the mechanism in use and warns about a
+  block no record owns. Every helper that `bju` captures is bounded by `LSW_TOOL_TIMEOUT` (10 s) and killed with its
+  process group on timeout. `net status` and the `doctor` checks whose answer depends on a captured tool report that
+  it did not answer (doctor also in its JSON detail); package-version and `sha256sum` warnings, and `bju trace` on
+  standard error, say so as well, while `trace --json` has no timeout field and internal helpers whose failure
+  already means an unknown value (`uname`, `systemctl --user`, `mokutil --sb-state`) do not add a message.
 
 Protocol drivers, such as the ones of WinPcap, bind to network adapters. The adapters that they find are the Ethernet
 interfaces of Linux, whose drivers have nothing to do with Windows. So `ndis.sys` answers what a driver asks of its adapter (the

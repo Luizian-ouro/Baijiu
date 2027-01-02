@@ -20,6 +20,7 @@
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
+#include <net/if.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -1995,38 +1996,321 @@ static const char *const resolvconf_candidates[] = {
 	"/usr/sbin/resolvconf", "/sbin/resolvconf", "/usr/bin/resolvconf", NULL
 };
 
-/* Where lsw-net records what an adapter wants, if any helper has run. */
-static int net_state_dir(char *out, size_t size)
+#define NET_RECORD_MAX	16384
+#define NET_FILE_MAX	(1 << 22)
+
+enum net_record_status {
+	NET_RECORD_MISSING,
+	NET_RECORD_VALID,
+	NET_RECORD_INVALID,
+};
+
+struct net_record {
+	char mechanism[32];
+	int applied;
+	char servers[NET_DNS_TEXT];
+	char search[NET_DNS_TEXT];
+	char reason[512];
+};
+
+struct net_adapter {
+	char name[IF_NAMESIZE];
+	struct net_record record;
+};
+
+enum net_state_status {
+	NET_STATE_NONE,
+	NET_STATE_RECORDS,
+	NET_STATE_UNCERTAIN,
+};
+
+struct net_state_info {
+	enum net_state_status status;
+	int uncertain;
+	int owned;
+	int used_count;
+	char used[4][32];
+	int count;
+	char path[PATH_MAX];
+	char unsafe_path[PATH_MAX];
+	struct net_adapter *adapters;
+};
+
+static int net_valid_iface_name(const char *name)
+{
+	size_t i, len = strlen(name);
+
+	if (!len || len >= IF_NAMESIZE || strncmp(name, PREFIX, strlen(PREFIX)) ||
+	    strstr(name, ".."))
+		return 0;
+	for (i = 0; i < len; i++)
+		if (!isalnum((unsigned char)name[i]) && name[i] != '_' && name[i] != '-' &&
+		    name[i] != '.')
+			return 0;
+	return 1;
+}
+
+/* The same exact record language that lsw-net writes and checks: every key once, a known
+ * mechanism and applied as 0 or 1, and every line ended by a newline. */
+static int net_record_parse(const char *text, size_t size, struct net_record *record)
+{
+	const char *p = text, *end = text + size;
+	unsigned seen = 0;
+
+	memset(record, 0, sizeof(*record));
+	if (!size || text[size - 1] != '\n')
+		return 0;
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		size_t len;
+
+		if (!nl)
+			return 0;
+		len = (size_t)(nl - p);
+		if (!len)
+			return 0;
+		if (len > 10 && !memcmp(p, "mechanism=", 10)) {
+			const char *value = p + 10;
+			size_t vlen = len - 10;
+
+			if (seen & 1)
+				return 0;
+			seen |= 1;
+			if (!((vlen == 4 && !memcmp(value, "none", 4)) ||
+			      (vlen == 10 && !memcmp(value, "resolvectl", 10)) ||
+			      (vlen == 10 && !memcmp(value, "resolvconf", 10)) ||
+			      (vlen == 11 && !memcmp(value, "resolv.conf", 11))))
+				return 0;
+			snprintf(record->mechanism, sizeof(record->mechanism), "%.*s", (int)vlen,
+			         value);
+		} else if (len >= 8 && !memcmp(p, "applied=", 8)) {
+			if (seen & 2)
+				return 0;
+			seen |= 2;
+			if (len != 9 || (p[8] != '0' && p[8] != '1'))
+				return 0;
+			record->applied = p[8] - '0';
+		} else if (len >= 8 && !memcmp(p, "servers=", 8)) {
+			size_t vlen = len - 8, max = sizeof(record->servers) - 1;
+
+			if (seen & 4)
+				return 0;
+			seen |= 4;
+			snprintf(record->servers, sizeof(record->servers), "%.*s",
+			         (int)(vlen < max ? vlen : max), p + 8);
+		} else if (len >= 7 && !memcmp(p, "search=", 7)) {
+			size_t vlen = len - 7, max = sizeof(record->search) - 1;
+
+			if (seen & 8)
+				return 0;
+			seen |= 8;
+			snprintf(record->search, sizeof(record->search), "%.*s",
+			         (int)(vlen < max ? vlen : max), p + 7);
+		} else if (len >= 7 && !memcmp(p, "reason=", 7)) {
+			size_t vlen = len - 7, max = sizeof(record->reason) - 1;
+
+			if (seen & 16)
+				return 0;
+			seen |= 16;
+			snprintf(record->reason, sizeof(record->reason), "%.*s",
+			         (int)(vlen < max ? vlen : max), p + 7);
+		} else {
+			return 0;
+		}
+		p = nl + 1;
+	}
+	return seen == 31;
+}
+
+/* Reads one record without following a symbolic link, blocking on a FIFO or reading an
+ * unbounded file, and only from a regular file of @owner that others cannot write. */
+static enum net_record_status net_record_read_at(int dirfd, const char *name, uid_t owner,
+                                                 struct net_record *record)
+{
+	char *text = NULL;
+	struct stat st;
+	size_t done = 0;
+	ssize_t got;
+	int fd, ret = NET_RECORD_INVALID;
+
+	memset(record, 0, sizeof(*record));
+	fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd == -1)
+		return errno == ENOENT ? NET_RECORD_MISSING : NET_RECORD_INVALID;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+	    st.st_size > NET_RECORD_MAX || st.st_uid != owner || (st.st_mode & 0022)) {
+		close(fd);
+		return NET_RECORD_INVALID;
+	}
+	if (!(text = malloc((size_t)st.st_size + 1))) {
+		close(fd);
+		return NET_RECORD_INVALID;
+	}
+	while (done < (size_t)st.st_size) {
+		got = read(fd, text + done, (size_t)st.st_size - done);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		done += (size_t)got;
+	}
+	close(fd);
+	if (done == (size_t)st.st_size && net_record_parse(text, done, record))
+		ret = NET_RECORD_VALID;
+	free(text);
+	return ret;
+}
+
+static int net_open_state_dir(const char *path, int *out_fd)
+{
+	struct stat st;
+	int fd;
+
+	if ((fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+		return errno == ENOENT ? 0 : -1;
+	if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
+		close(fd);
+		return -1;
+	}
+	*out_fd = fd;
+	return 1;
+}
+
+/* Where lsw-net records what an adapter wants, if any helper has run, opened without following
+ * a symbolic link and only when it is a safe directory of ours.  Returns 1 with an open fd, 0
+ * when none exists, and -1 when the path exists but cannot be trusted. */
+static int net_state_open(char *path, size_t size, int *out_fd)
 {
 	const char *value = getenv("LSW_NET_STATE_DIR"), *runtime;
-	char path[PATH_MAX];
-	struct stat st;
+	char candidate[PATH_MAX];
+	int ret;
 
+	*out_fd = -1;
 	if (value) {
 		if (value[0] != '/' || strlen(value) >= size)
 			return 0;
-		snprintf(out, size, "%s", value);
-		return !stat(out, &st) && S_ISDIR(st.st_mode);
+		snprintf(path, size, "%s", value);
+		return net_open_state_dir(path, out_fd);
 	}
-	snprintf(path, sizeof(path), "/run/lsw/%u/net-dns", (unsigned)getuid());
-	if (!stat(path, &st) && S_ISDIR(st.st_mode)) {
-		snprintf(out, size, "%s", path);
-		return 1;
-	}
+	snprintf(candidate, sizeof(candidate), "/run/lsw/%u/net-dns", (unsigned)getuid());
+	snprintf(path, size, "%s", candidate);
+	if ((ret = net_open_state_dir(candidate, out_fd)))
+		return ret;
 	runtime = getenv("XDG_RUNTIME_DIR");
 	if (runtime && runtime[0] == '/') {
-		snprintf(path, sizeof(path), "%s/lsw/net-dns", runtime);
-		if (!stat(path, &st) && S_ISDIR(st.st_mode)) {
-			snprintf(out, size, "%s", path);
-			return 1;
+		snprintf(candidate, sizeof(candidate), "%s/lsw/net-dns", runtime);
+		snprintf(path, size, "%s", candidate);
+		if ((ret = net_open_state_dir(candidate, out_fd)))
+			return ret;
+	}
+	snprintf(candidate, sizeof(candidate), "/tmp/lsw-net-dns-%u", (unsigned)getuid());
+	snprintf(path, size, "%s", candidate);
+	return net_open_state_dir(candidate, out_fd);
+}
+
+static void net_set_unsafe_path(struct net_state_info *info, const char *name)
+{
+	size_t used = strlen(info->path), len;
+
+	if (used >= sizeof(info->unsafe_path))
+		used = sizeof(info->unsafe_path) - 1;
+	memcpy(info->unsafe_path, info->path, used);
+	if (name && used < sizeof(info->unsafe_path) - 1) {
+		info->unsafe_path[used++] = '/';
+		len = strlen(name);
+		if (len > sizeof(info->unsafe_path) - 1 - used)
+			len = sizeof(info->unsafe_path) - 1 - used;
+		memcpy(info->unsafe_path + used, name, len);
+		used += len;
+	}
+	info->unsafe_path[used] = 0;
+}
+
+static void net_state_scan(struct net_state_info *info)
+{
+	DIR *dir;
+	struct dirent *entry;
+	int fd, ret;
+
+	memset(info, 0, sizeof(*info));
+	ret = net_state_open(info->path, sizeof(info->path), &fd);
+	if (ret == 0) {
+		info->status = NET_STATE_NONE;
+		return;
+	}
+	if (ret < 0) {
+		info->status = NET_STATE_UNCERTAIN;
+		info->uncertain = 1;
+		net_set_unsafe_path(info, NULL);
+		return;
+	}
+	if (!(info->adapters = calloc(64, sizeof(*info->adapters)))) {
+		close(fd);
+		info->status = NET_STATE_UNCERTAIN;
+		info->uncertain = 1;
+		net_set_unsafe_path(info, NULL);
+		return;
+	}
+	if (!(dir = fdopendir(fd))) {
+		close(fd);
+		info->status = NET_STATE_UNCERTAIN;
+		info->uncertain = 1;
+		net_set_unsafe_path(info, NULL);
+		return;
+	}
+	for (;;) {
+		struct net_record record;
+		const char *name;
+		enum net_record_status record_status;
+
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			if (errno) {
+				info->uncertain = 1;
+				net_set_unsafe_path(info, NULL);
+			}
+			break;
+		}
+		name = entry->d_name;
+		if (strncmp(name, "if-", 3))
+			continue;
+		if (!net_valid_iface_name(name + 3)) {
+			info->uncertain = 1;
+			net_set_unsafe_path(info, name);
+			continue;
+		}
+		record_status = net_record_read_at(dirfd(dir), name, geteuid(), &record);
+		if (record_status == NET_RECORD_MISSING)
+			continue;
+		if (record_status == NET_RECORD_INVALID) {
+			info->uncertain = 1;
+			net_set_unsafe_path(info, name);
+			continue;
+		}
+		info->status = NET_STATE_RECORDS;
+		if (record.applied) {
+			int i;
+
+			if (!strcmp(record.mechanism, "resolv.conf"))
+				info->owned = 1;
+			for (i = 0; i < info->used_count; i++)
+				if (!strcmp(info->used[i], record.mechanism))
+					break;
+			if (i == info->used_count && info->used_count < 4)
+				snprintf(info->used[info->used_count++], sizeof(info->used[0]),
+				         "%s", record.mechanism);
+		}
+		if (info->count < 64) {
+			snprintf(info->adapters[info->count].name,
+			         sizeof(info->adapters[info->count].name), "%s", name + 3);
+			info->adapters[info->count].record = record;
+			info->count++;
 		}
 	}
-	snprintf(path, sizeof(path), "/tmp/lsw-net-dns-%u", (unsigned)getuid());
-	if (!stat(path, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid()) {
-		snprintf(out, size, "%s", path);
-		return 1;
-	}
-	return 0;
+	closedir(dir);
+	if (info->uncertain && info->status == NET_STATE_NONE)
+		info->status = NET_STATE_UNCERTAIN;
 }
 
 /* Like lsw-net, but without creating anything. */
@@ -2094,25 +2378,130 @@ static void net_resolv_conf_path(char *out, size_t size)
 		snprintf(out, size, "/etc/resolv.conf");
 }
 
-/* lsw-net can write a marked block only into a regular file whose directory it may change. */
-static int net_resolv_conf_writable(char *out, size_t size)
+static void net_split_path(const char *path, char *dir, size_t dir_size, char *base,
+                           size_t base_size)
 {
-	char copy[PATH_MAX], dir[PATH_MAX], *slash;
-	struct stat st;
+	char copy[PATH_MAX], *slash;
 
-	net_resolv_conf_path(out, size);
-	if (lstat(out, &st) || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))
-		return 0;
-	if (access(out, W_OK))
-		return 0;
-	snprintf(copy, sizeof(copy), "%.*s", (int)sizeof(copy) - 1, out);
+	snprintf(copy, sizeof(copy), "%.*s", (int)sizeof(copy) - 1, path);
 	if ((slash = strrchr(copy, '/'))) {
 		*slash = 0;
-		snprintf(dir, sizeof(dir), "%.*s", (int)sizeof(dir) - 1, *copy ? copy : "/");
+		snprintf(dir, dir_size, "%.*s", (int)dir_size - 1, *copy ? copy : "/");
+		snprintf(base, base_size, "%.*s", (int)base_size - 1, slash + 1);
 	} else {
-		snprintf(dir, sizeof(dir), ".");
+		snprintf(dir, dir_size, ".");
+		snprintf(base, base_size, "%.*s", (int)base_size - 1, copy);
 	}
-	return !access(dir, W_OK);
+}
+
+static int net_dir_is_safe(const struct stat *st)
+{
+	if (st->st_uid != 0 && st->st_uid != geteuid())
+		return 0;
+	if (st->st_mode & S_IWGRP)
+		return 0;
+	if ((st->st_mode & S_IWOTH) && (!(st->st_mode & S_ISVTX) || st->st_uid != 0))
+		return 0;
+	return 1;
+}
+
+static int net_file_is_safe(const struct stat *st)
+{
+	if (st->st_uid != 0 && st->st_uid != geteuid())
+		return 0;
+	if (st->st_mode & (S_IWGRP | S_IWOTH))
+		return 0;
+	return 1;
+}
+
+/* Whether the resolver file has a line of the marked block of lsw-net.  status only reads it:
+ * taking it out takes the privileges of the helper, and "bju net status" is a report.  A FIFO,
+ * device, symbolic link, oversized file or file in an unsafe directory is not read: -1 means
+ * that whether it has a block cannot be told safely. */
+static int net_resolv_conf_block(char *out, size_t size)
+{
+	char dir[PATH_MAX], base[NAME_MAX + 1], *text = NULL;
+	struct stat st, dst;
+	size_t done = 0, i = 0;
+	ssize_t got;
+	int fd, dirfd, ret = 0;
+
+	net_resolv_conf_path(out, size);
+	net_split_path(out, dir, sizeof(dir), base, sizeof(base));
+	if (!base[0])
+		return -1;
+	if ((dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+		return errno == ENOENT ? 0 : -1;
+	if (fstat(dirfd, &dst) || !net_dir_is_safe(&dst)) {
+		close(dirfd);
+		return -1;
+	}
+	fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	close(dirfd);
+	if (fd == -1)
+		return errno == ENOENT ? 0 : -1;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+	    st.st_size > NET_FILE_MAX || !net_file_is_safe(&st)) {
+		close(fd);
+		return -1;
+	}
+	if (!(text = malloc((size_t)st.st_size + 1))) {
+		close(fd);
+		return -1;
+	}
+	while (done < (size_t)st.st_size) {
+		got = read(fd, text + done, (size_t)st.st_size - done);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got < 0) {
+			close(fd);
+			free(text);
+			return -1;
+		}
+		if (got == 0)
+			break;
+		done += (size_t)got;
+	}
+	close(fd);
+	while (i < done) {
+		size_t start = i;
+
+		while (i < done && text[i] != '\n')
+			i++;
+		if (dns_mark(text + start, i - start) == DNS_BLOCK_BEGIN) {
+			ret = 1;
+			break;
+		}
+		if (i < done)
+			i++;
+	}
+	free(text);
+	return ret;
+}
+
+/* lsw-net can write a marked block only into a safe regular file whose safe directory it may
+ * change. */
+static int net_resolv_conf_writable(char *out, size_t size)
+{
+	char dir[PATH_MAX], base[NAME_MAX + 1];
+	struct stat st, dst;
+	int dirfd, ret;
+
+	net_resolv_conf_path(out, size);
+	net_split_path(out, dir, sizeof(dir), base, sizeof(base));
+	if (!base[0])
+		return 0;
+	if ((dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+		return 0;
+	if (fstat(dirfd, &dst) || !net_dir_is_safe(&dst) ||
+	    fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
+	    st.st_size < 0 || st.st_size > NET_FILE_MAX || !net_file_is_safe(&st)) {
+		close(dirfd);
+		return 0;
+	}
+	close(dirfd);
+	ret = !access(out, R_OK | W_OK) && !access(dir, W_OK);
+	return ret;
 }
 
 static const char *net_dns_mechanism(const char *name)
@@ -2124,53 +2513,6 @@ static const char *net_dns_mechanism(const char *name)
 	if (!strcmp(name, "resolv.conf"))
 		return "/etc/resolv.conf (a marked block)";
 	return name;
-}
-
-static int net_dns_name_compare(const void *a, const void *b)
-{
-	return strcmp(a, b);
-}
-
-/* The mechanisms that the records say are applied, once each, in the order they are met. */
-static int net_dns_record_mechanisms(char used[][32], int max)
-{
-	char state[PATH_MAX], path[PATH_MAX], line[NET_DNS_TEXT];
-	DIR *dir;
-	struct dirent *entry;
-	int count = 0, i;
-
-	if (!net_state_dir(state, sizeof(state)) || !(dir = opendir(state)))
-		return 0;
-	while ((entry = readdir(dir))) {
-		char mechanism[32] = "";
-		int applied = 0;
-		FILE *file;
-
-		if (strncmp(entry->d_name, "if-", 3))
-			continue;
-		snprintf(path, sizeof(path), "%.*s/%.*s",
-		         (int)sizeof(path) - (int)sizeof(entry->d_name) - 2, state,
-		         (int)sizeof(entry->d_name), entry->d_name);
-		if (!(file = fopen(path, "re")))
-			continue;
-		while (fgets(line, sizeof(line), file)) {
-			line[strcspn(line, "\n")] = 0;
-			if (!strncmp(line, "mechanism=", 10))
-				snprintf(mechanism, sizeof(mechanism), "%.*s",
-				         (int)sizeof(mechanism) - 1, line + 10);
-			else if (!strncmp(line, "applied=", 8))
-				applied = atoi(line + 8);
-		}
-		fclose(file);
-		if (!applied || !mechanism[0])
-			continue;
-		for (i = 0; i < count && strcmp(used[i], mechanism); i++);
-		if (i == count && count < max)
-			snprintf(used[count++], sizeof(used[0]), "%.*s",
-			         (int)sizeof(used[0]) - 1, mechanism);
-	}
-	closedir(dir);
-	return count;
 }
 
 /* The same list as one phrase, for the resolver line. */
@@ -2193,81 +2535,37 @@ static void net_dns_used(char *out, size_t size, char used[][32], int count)
 	}
 }
 
-/* Whether the resolver file has a line of the marked block of lsw-net.  status only reads it:
- * taking it out takes the privileges of the helper, and "bju net status" is a report. */
-static int net_resolv_conf_block(char *out, size_t size)
+static int net_adapter_compare(const void *a, const void *b)
 {
-	char line[4096];
-	FILE *file;
-
-	net_resolv_conf_path(out, size);
-	if (!(file = fopen(out, "re")))
-		return 0;
-	while (fgets(line, sizeof(line), file))
-		if (dns_mark(line, strcspn(line, "\n")) == DNS_BLOCK_BEGIN) {
-			fclose(file);
-			return 1;
-		}
-	fclose(file);
-	return 0;
+	return strcmp(((const struct net_adapter *)a)->name,
+	              ((const struct net_adapter *)b)->name);
 }
 
 /* One line per adapter that a driver has set name servers on, applied or not. */
-static void net_dns_adapters(void)
+static void net_dns_adapters(struct net_state_info *info)
 {
-	char state[PATH_MAX], names[64][64];
-	DIR *dir;
-	struct dirent *entry;
-	int count = 0, i, found = 0;
+	int i, found = 0;
 
-	if (!net_state_dir(state, sizeof(state)) || !(dir = opendir(state))) {
+	if (!info->count) {
 		printf("  (no adapter has set name servers)\n");
 		return;
 	}
-	while (count < 64 && (entry = readdir(dir)))
-		if (!strncmp(entry->d_name, "if-", 3))
-			snprintf(names[count++], sizeof(names[0]), "%s", entry->d_name + 3);
-	closedir(dir);
-	qsort(names, count, sizeof(names[0]), net_dns_name_compare);
-	for (i = 0; i < count; i++) {
-		char path[PATH_MAX], line[NET_DNS_TEXT], mechanism[32] = "", reason[512] = "";
-		char servers[NET_DNS_TEXT] = "", search[NET_DNS_TEXT] = "";
-		int applied = 0;
-		FILE *file;
+	qsort(info->adapters, info->count, sizeof(*info->adapters), net_adapter_compare);
+	for (i = 0; i < info->count; i++) {
+		struct net_adapter *entry = &info->adapters[i];
+		struct net_record *record = &entry->record;
 
-		snprintf(path, sizeof(path), "%.*s/if-%.*s",
-		         (int)sizeof(path) - 4 - (int)sizeof(names[0]) - 1, state,
-		         (int)sizeof(names[0]), names[i]);
-		if (!(file = fopen(path, "re")))
-			continue;
-		while (fgets(line, sizeof(line), file)) {
-			line[strcspn(line, "\n")] = 0;
-			if (!strncmp(line, "mechanism=", 10))
-				snprintf(mechanism, sizeof(mechanism), "%.*s",
-				         (int)sizeof(mechanism) - 1, line + 10);
-			else if (!strncmp(line, "applied=", 8))
-				applied = atoi(line + 8);
-			else if (!strncmp(line, "servers=", 8))
-				snprintf(servers, sizeof(servers), "%.*s", (int)sizeof(servers) - 1,
-				         line + 8);
-			else if (!strncmp(line, "search=", 7))
-				snprintf(search, sizeof(search), "%.*s", (int)sizeof(search) - 1,
-				         line + 7);
-			else if (!strncmp(line, "reason=", 7))
-				snprintf(reason, sizeof(reason), "%.*s", (int)sizeof(reason) - 1,
-				         line + 7);
-		}
-		fclose(file);
-		if (!mechanism[0])
-			continue;
-		printf("  %s: %s", names[i], servers[0] ? servers : "(no name servers)");
-		if (search[0])
-			printf(" (search %s)", search);
-		if (applied)
-			printf(" via %s%s%s\n", net_dns_mechanism(mechanism),
-			       reason[0] ? "; " : "", reason[0] ? reason : "");
+		printf("  %s: %s", entry->name,
+		       record->servers[0] ? record->servers : "(no name servers)");
+		if (record->search[0])
+			printf(" (search %s)", record->search);
+		if (record->applied)
+			printf(" via %s%s%s\n", net_dns_mechanism(record->mechanism),
+			       record->reason[0] ? "; " : "",
+			       record->reason[0] ? record->reason : "");
 		else
-			printf(" not applied%s%s\n", reason[0] ? ": " : "", reason);
+			printf(" not applied%s%s\n", record->reason[0] ? ": " : "",
+			       record->reason);
 		found = 1;
 	}
 	if (!found)
@@ -2276,22 +2574,19 @@ static void net_dns_adapters(void)
 
 static void net_dns(void)
 {
-	char tool[PATH_MAX], command[PATH_MAX], conf[PATH_MAX], mechanisms[4][32];
-	char used[2 * NET_DNS_TEXT];
+	char tool[PATH_MAX], command[PATH_MAX], conf[PATH_MAX], used[2 * NET_DNS_TEXT];
 	/* the path of the resolvectl that is named, if an override names one, and then the path
 	 * of the resolvconf that is looked for: two buffers, because net_is_openresolv() compares
 	 * the two files, and one that the other overwrote would be compared with itself */
 	const char *resolvectl = net_resolvectl_command(command, sizeof(command));
+	struct net_state_info state;
 	char *out;
 	char *save = NULL, *line;
-	int status = -1, found = 0, count, i, block, owned = 0;
+	int status = -1, found = 0, block = 0;
 	int resolvectl_timed_out = 0, resolvectl_timeout = 0;
 	const char *resolver_state;
 
-	count = net_dns_record_mechanisms(mechanisms, 4);
-	for (i = 0; i < count; i++)
-		if (!strcmp(mechanisms[i], "resolv.conf"))
-			owned = 1;
+	net_state_scan(&state);
 	block = net_resolv_conf_block(conf, sizeof(conf));
 	if (resolvectl) {
 		out = capture_tool_with_stderr((char *[]){ (char *)resolvectl, "dns", NULL },
@@ -2321,9 +2616,12 @@ static void net_dns(void)
 	if (status == 0) {
 		printf("  resolver: systemd-resolved; name servers that drivers set are applied\n");
 	} else {
-		net_dns_used(used, sizeof(used), mechanisms, count);
+		net_dns_used(used, sizeof(used), state.used, state.used_count);
 		if (used[0]) {
 			printf("  resolver in use: %s; systemd-resolved %s\n", used, resolver_state);
+		} else if (state.uncertain) {
+			printf("  resolver in use: cannot be told: a resolver state record or "
+			       "directory is not trusted; systemd-resolved %s\n", resolver_state);
 		} else if (net_tool_exists("LSW_NET_RESOLVCONF", resolvconf_candidates, tool,
 		                           sizeof(tool)) && net_is_openresolv(tool, resolvectl)) {
 			printf("  resolver: openresolv (resolvconf), when it may write; "
@@ -2337,13 +2635,21 @@ static void net_dns(void)
 			       "installed, and %s cannot be written\n", resolver_state, conf);
 		}
 	}
-	/* The block outlives the records, which are under /run: one that no record claims is left
-	 * from an earlier run and wins over the name servers above.  The helper removes it on its
-	 * next change; a report does not write the resolver file. */
-	if (block && !owned)
+	if (state.uncertain)
+		printf("  warning: %s: a resolver state record or directory is unreadable, "
+		       "malformed or unsafe; it is not trusted\n",
+		       state.unsafe_path[0] ? state.unsafe_path : state.path);
+	if (block < 0)
+		printf("  warning: %s cannot be read as a safe regular file; whether it holds a "
+		       "marked block is unknown\n", conf);
+	else if (block > 0 && !state.owned && state.uncertain)
+		printf("  warning: %s has a marked block, but whether an adapter owns it cannot "
+		       "be told while a resolver state record is not trusted\n", conf);
+	else if (block > 0 && !state.owned)
 		printf("  warning: %s has a marked block that no adapter owns; it is left from "
 		       "an earlier run and takes the place of the name servers above\n", conf);
-	net_dns_adapters();
+	net_dns_adapters(&state);
+	free(state.adapters);
 	free(out);
 }
 
@@ -4729,7 +5035,11 @@ static int check_signing(char *detail, size_t size)
 		ret = CHECK_WARN;
 	} else if (!secure && !locked && !enforced) {
 		/* whether the module is signed does not matter on this machine */
-		snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed");
+		if (signature_timeout)
+			snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed "
+				 "(modinfo did not answer within %d s)", signature_timeout);
+		else
+			snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed");
 		ret = CHECK_OK;
 	} else if (signature == -2) {
 		if (secure)

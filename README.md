@@ -351,7 +351,8 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_SESSION=0` | do not join the session of the prefix |
 | `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
 | `LSW_NET_TOOL_TIMEOUT=SECONDS` | the overall deadline (default 30 s) for the resolver helpers (`resolvectl`, `resolvconf`) of one `bju-net dns` change; for tests |
-| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`); `net status` and `doctor` report a timeout in their output; for tests |
+| `LSW_NET_SCAN_ROOT=DIR` | for tests: scan `/run/lsw`, `/run/user` and `/tmp` below `DIR` with the test user as their owner; ignored by a setcap `bju-net` |
+| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`); `net status` and the `doctor` checks whose answer depends on a tool report a timeout in their output; for tests |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 
 `LSW_DEVICE` moves the device node that `bju status`, `bju version` and `bju doctor` open; it is
@@ -465,7 +466,7 @@ itself. Name servers that a VPN brings along are applied through systemd-resolve
 `resolvconf`, or a marked block of `/etc/resolv.conf`; one deadline bounds all the helpers of a change, and
 a helper that does not finish is killed. The marked block is removed when the last adapter goes and at boot
 by `lsw-net-reconcile.service` (or `bju-net dns --reconcile`) when the volatile records did not survive a
-reboot, and leaves files with live records or no block of ours alone. State that is unreadable or malformed is treated as uncertainty, so the block stays; when it finds one of its own blocks, a symbolic link holding it or a block without its end is refused with a nonzero status that fails the unit.
+reboot, and leaves files with live records or no block of ours alone. State that is unreadable or malformed is treated as uncertainty, so the block stays, and a cross-uid state base or directory that is unreadable, a symbolic link or unsafe does too. When it goes on to remove a block with no live or uncertain records, a symbolic link holding one of its own blocks or a block without its end is refused with a nonzero status that fails the unit. `bju net status` reads the same state and resolver files without following a symbolic link, blocking on a FIFO or reading an oversized file, and reports unsafe or unreadable ones as untrusted.
 
 WireGuard for Windows and its own driver work, too, with the encryption and the sockets in the driver as on Windows, and so does OpenVPN's
 for data channel offload, which is several times as fast as OpenVPN with TAP. (On Linux, the WireGuard
