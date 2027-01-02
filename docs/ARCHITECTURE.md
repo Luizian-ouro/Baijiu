@@ -1222,8 +1222,13 @@ applies them with `lsw-net`:
   the server, and adds a route that says so.
 * `ndis.sys` has a DHCP client of its own for Ethernet adapters, because adapters like that of OpenVPN bring a
   DHCP server along that answers nobody but Windows.
-* Name servers go to systemd-resolved, for the interface. If there is a route to everything through the interface, all
-  names are asked there. Without systemd-resolved they are only shown.
+* Name servers go, in order, to systemd-resolved through `resolvectl`, to openresolv through `resolvconf`, or into a
+  marked block of `/etc/resolv.conf` when this program may really write it; if none works, the servers are recorded as
+  not applied with the reason. The records are volatile, under `/run` or `/tmp`; the block is reconciled on every
+  change, and one from an earlier boot is removed on the next adapter DNS change (apply or remove), with
+  `bju net status` warning about it until then. With systemd-resolved, a route to everything through the interface
+  passes `~.` as a routing domain, so all names are asked there. `bju net status` says which mechanism each adapter
+  used, or why none could be.
 
 Protocol drivers, such as the ones of WinPcap, bind to network adapters. The adapters that they find are the Ethernet
 interfaces of Linux, whose drivers have nothing to do with Windows. So `ndis.sys` answers what a driver asks of its adapter (the
