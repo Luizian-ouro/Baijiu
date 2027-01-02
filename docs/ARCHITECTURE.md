@@ -689,6 +689,56 @@ The security of devices: the server checks the security descriptor of a device w
 the device. Services count as SYSTEM for this. The flag is only noticed if it's given to `IoCreateDevice()`, not if a driver
 sets it later. The `Security` value of an `.inf` file isn't applied to physical devices.
 
+### Sessions and what the driver hosts print (`tools/lsw-session.c`, `tools/lsw.c`)
+
+`lsw-session` starts `services.exe` (through `wineboot` or directly) and keeps it up, and Wine
+starts the `winedevice.exe` hosts of the prefix's drivers under it. Their stdout and stderr are
+not discarded: the session opens a private log at `$XDG_RUNTIME_DIR/lsw/<prefix>.log` (or
+`/tmp/lsw-<uid>/lsw/<prefix>.log`) and gives its descriptor to every helper it starts and to
+`services.exe`; the hosts inherit it. `EXEC` still passes the launcher's three descriptors to the
+program and nothing else. The session writes timestamped lines for its own markers: session start
+and stop, `services.exe` start, stop and restart, and when a `winedevice.exe` of the prefix has
+appeared or gone in `/proc`. The runtime directory is validated and created through an `openat`
+walk (`0700`, owned by the user, `O_DIRECTORY|O_NOFOLLOW`; the `/tmp/lsw-<uid>` fallback is checked
+one component at a time). The log is opened with `openat`, `O_NOFOLLOW`, is checked to be a
+regular file of the user, and is `fchmod`ed to `0600`; rotation checks `unlinkat`/`renameat`
+errors and a symlink or FIFO at the log path is removed rather than followed. A per-prefix lock
+acquired before rotation makes a second start exit with status 2 before it can touch the log; the
+lock is taken before the slow `wineboot`, and the socket is opened after it. A background session
+forks before writing the session start marker, so that marker and the pid file name the daemon.
+A new session moves the old log to `.log.1` and replaces any older `.log.1`. While it runs, the
+event loop and blocking helper waits bound a log that passed 256 KiB: the latest complete lines
+within the last 64 KiB are read first (keeping a partial last line), checked for a stable size,
+then written over the start of the file through a non-append descriptor and truncated behind a
+marker that records the retained byte count; if the window has no complete line to start with,
+the 64 KiB window is kept as a fragment. Truncation happens only after the write succeeds, so a
+failed write leaves the old tail in place; a writer appending between the size check and the
+truncation can lose those bytes, and the cap is soft because writers can append again before the
+next check. The log stays in the runtime directory for inspection after the session ends.
+
+`bju trace` reads the same path safely (`openat` from the validated runtime directory, `O_NOFOLLOW`
+and `O_NONBLOCK`, then regular-file and owner checks). It shows the path and the last at most 20
+lines (at most 8 KiB, lines capped at 512 bytes) in text and in its JSON `log` object, sanitizing
+control characters (including NUL bytes) and malformed UTF-8 in both so a huge log, a long line
+or binary output cannot flood the terminal or invalidate JSON. Parsing uses the bytes actually
+read; when the tail starts inside a line it skips to the first newline only if the byte before
+the window is not a newline, so a complete line at the boundary is kept. It also reads
+`/proc/<pid>/stat` and `/proc/<pid>/task/*/stat` of the prefix's processes, including the driver hosts: state, cumulative
+CPU time (converted from clock ticks to `cpu_ms`), and a second sample after 250 ms by default
+when a driver host is live (`--sample MS` from 0 to 60000; `0` disables the window and all
+CPU/state warnings). The elapsed time spans the initial reads, the sleep and the final reads. A
+process or thread whose CPU time over that window is at least 80% is marked busy and gets a
+`burning CPU` warning; `D` (uninterruptible) state is `stuck`, `T` warns `stopped (state T)` and is
+not `stuck`. A process percentage is the sum across its threads and can exceed 100%; the JSON
+carries the CPU/state fields per thread (`tid`, `state`, `cpu_ms`, `cpu_percent`, `busy`, `stuck`,
+`warning`), bounded to 32 threads per process; threads have no `kind`, `command`, `sampled` or
+nested `threads`, and `sampled` tells whether the window ran for the process. Processes and
+threads are identified by pid/tid plus their `starttime`: a process that exits or whose id is
+reused during the window is shown with state `?`, `sampled:false`, zero CPU and no stale warning;
+a thread that exits or is reused is shown with state `?`, zero CPU and no stale warning (threads
+have no `sampled` field). `LSW_PROC_ROOT` replaces `/proc` for both the trace's and the session's
+lookups so the tests can use a fake tree.
+
 ### Microsoft's driver framework (`kmdf/`)
 
 Drivers for the Kernel-Mode Driver Framework contain little more than callbacks; what

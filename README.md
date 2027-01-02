@@ -79,7 +79,7 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
   adapters, and `bju net status` says what is there
 * **a lifecycle**: `/opt/lsw/<version>` with `current` as a link, `bju update [--check|--version]`,
   tarballs whose SHA-256 is checked before they are unpacked, and `uninstall.sh --force`
-* **diagnosis**: `bju doctor`, thirteen checks with `--json`, `bju version` with the pins, and `bju trace` for the prefix's processes, driver hosts and kernel messages
+* **diagnosis**: `bju doctor`, thirteen checks with `--json`, `bju version` with the pins, `bju trace` for the prefix's processes, driver hosts, sampled CPU/thread state, bounded session-log tail and kernel messages, and a per-prefix session log of what `services.exe`/`winedevice.exe` wrote
 * **two things the engine had only on paper**: `max_user_mb` covers reply buffers now and is exact,
   and `bju-net` refuses to put a packet on an interface that LSW did not make
 * **CI**, and [docs/PARITY.md](docs/PARITY.md): every capability of WSL next to what this fork does,
@@ -345,7 +345,8 @@ bju net status                          interfaces, routes, name servers, helper
 bju mounts                              the drives, from both sides
 bju path --linux 'C:\windows'           the same file, named for the other side
 bju doctor                              what works and what does not
-bju trace                               the processes, driver hosts and kernel messages
+bju trace                               processes, driver hosts, their log and CPU state
+bju trace --sample 500 --json           sample driver hosts for 500 ms, as JSON
 bju trace --channels +relay -- app.exe  run a program with those WINEDEBUG channels
 bju usb list [HOST]                     devices attached here, or those that HOST exports
 bju usb attach HOST BUSID               bring in a device that usbipd exports there
@@ -354,6 +355,50 @@ bju usb detach PORT                     detach an attached device
 
 `LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
 
+The session log of a prefix is `$XDG_RUNTIME_DIR/lsw/<prefix>.log` (with
+`/tmp/lsw-<uid>/lsw/<prefix>.log` when `XDG_RUNTIME_DIR` is not set). The runtime directory is
+created and checked to be a private directory of the user (`0700`, not a symlink); with the /tmp
+fallback `/tmp/lsw-<uid>` is checked the same way. The log is a regular file of the user with mode
+`0600`, opened without following symlinks. It holds the stdout and stderr of `services.exe`,
+`winedevice.exe` and the other helpers that `lsw-session` starts, with timestamped markers for
+session start and stop, service start/stop/restart, and driver hosts starting and ending. A
+background session forks before it writes the session start marker, so that marker and the pid
+file name the daemon; a foreground session names itself. A new session moves the old log to
+`.log.1` (replacing an older `.log.1`) and starts a fresh one; a symlink or FIFO at the log path
+is removed instead of followed, and an error rotating `.log.1` (for example a non-empty directory
+there) fails the session before anything is opened. A per-prefix lock held from before rotation
+until exit means a concurrent second start exits with status 2 without touching the log. During a
+session, once a log passes 256 KiB (checked in the event loop and while waiting for helpers) it is
+rewritten to a marker plus the latest complete lines that fit in the last 64 KiB; a partial first
+line is dropped and a partial last line is kept. If the last 64 KiB has no complete line to start
+with (no newline, or its first newline is the window's last byte), the window is kept as a
+fragment rather than leaving only the marker. The tail is read before the old file is modified
+and only if its size is unchanged across the read; the marker states how many bytes were kept.
+The new text is written over the start of the file and the file is truncated only after that
+write succeeds, so a failed write leaves the old tail in place; a writer that appends between the
+size check and the truncation can lose those bytes. The log can grow past 256 KiB again between
+checks (it is a soft cap). The current log and its previous rotation stay in the runtime directory
+for inspection after the session ends.
+
+`bju trace` prints the path and the last at most 20 lines (from the last 8 KiB, each line capped at
+512 bytes) as text or in its `log` JSON object (`path`, `present`, `truncated`, `tail`); a missing
+log is `present:false`, and a symlinked, non-regular, foreign-owned or unreadable log is not
+followed or read. Text shows the same tail with control characters and malformed UTF-8 replaced by
+`?`; JSON escapes quotes, backslashes and control bytes as standard strings. The JSON top-level
+fields are `prefix`, `module`, `sample_ms`, `log`, `processes` and `messages`. For live driver hosts
+it samples `/proc` for 250 ms by default (`--sample MS` from 0 to 60000; `0` disables the sampling
+window and all CPU/state warnings). Per process it reports `pid`, `kind`, `state`, `cpu_ms`,
+`cpu_percent`, `busy`, `stuck`, `sampled`, `warning`, `threads` and `command`; per thread `tid`,
+`state`, `cpu_ms`, `cpu_percent`, `busy`, `stuck` and `warning`. A process or thread burning at
+least 80% CPU is busy with a `burning CPU` warning; `D` is stuck (and warns `stuck (state D)`),
+`T` warns `stopped (state T)` but is not `stuck`. A process percentage is the sum over all its
+threads, so it can exceed 100% on several cores; thread percentages are per thread. Up to 32
+threads per process are listed. Processes and threads are identified by pid/tid and start time:
+a process that exits or is reused during the window is reported with state `?`, `sampled:false`,
+zero CPU time and no warning; a thread that exits or is reused is reported with state `?`, zero
+CPU time and no warning (threads have no `sampled` field). `LSW_PROC_ROOT` points both the
+trace's and the session's `/proc` lookups at another tree, which the tests use with fake driver
+hosts.
 The two sides see each other's programs: a Windows command prompt has `unix`, which runs a Linux
 program and gives back its exit status (`unix -p` turns `Z:\path` into `/path`), and Windows
 programs find the directories of Linux at the end of their `PATH`, as the `Z:` drive, unless
@@ -611,8 +656,8 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace`, `usb`, `install` (with fake package managers) |
-| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers) |
+| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, daemon pid in the start marker, rotation, truncation edge cases, unsafe paths including the /tmp fallback, concurrent starts and service restarts) |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
