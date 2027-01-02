@@ -728,6 +728,76 @@ VERSION="11 (bullseye)"
 VERSION_CODENAME=bullseye
 ID=debian
 EOF
+cat > "$inst/os/debian12-nocodename" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+ID=debian
+EOF
+cat > "$inst/os/debian12-emptycodename" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION_CODENAME=
+ID=debian
+EOF
+cat > "$inst/os/debian13" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 13 (trixie)"
+NAME="Debian GNU/Linux"
+VERSION_ID="13"
+VERSION="13 (trixie)"
+VERSION_CODENAME=trixie
+ID=debian
+EOF
+cat > "$inst/os/debian-sid" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux sid"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION_CODENAME=sid
+ID=debian
+EOF
+cat > "$inst/os/debian-noversion" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_CODENAME=bookworm
+ID=debian
+EOF
+cat > "$inst/os/raspbian12" <<'EOF'
+PRETTY_NAME="Raspbian GNU/Linux 12 (bookworm)"
+NAME="Raspbian GNU/Linux"
+VERSION_ID="12"
+VERSION_CODENAME=bookworm
+ID=raspbian
+ID_LIKE="ubuntu debian"
+EOF
+cat > "$inst/os/debian12-noid" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION_CODENAME=bookworm
+EOF
+cat > "$inst/os/debian12-emptyid" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+ID=
+VERSION_ID="12"
+VERSION_CODENAME=bookworm
+EOF
+cat > "$inst/os/debian12-emptyversion" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+ID=debian
+VERSION_ID=
+VERSION_CODENAME=bookworm
+EOF
+cat > "$inst/os/ubuntu2404-conflict" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION_CODENAME=trixie
+ID=ubuntu
+ID_LIKE=debian
+EOF
 cat > "$inst/os/ubuntu2404" <<'EOF'
 PRETTY_NAME="Ubuntu 24.04.1 LTS"
 NAME="Ubuntu"
@@ -750,6 +820,17 @@ PRETTY_NAME="Mystery Linux 1"
 NAME="Mystery Linux"
 ID=mystery
 VERSION_ID=1
+EOF
+cat > "$inst/os/unknown-noid" <<'EOF'
+PRETTY_NAME="Mystery Linux 1"
+NAME="Mystery Linux"
+EOF
+cat > "$inst/os/unknown-empty" <<'EOF'
+PRETTY_NAME="Mystery Linux 1"
+NAME="Mystery Linux"
+ID=
+VERSION_ID=
+VERSION_CODENAME=
 EOF
 cat > "$inst/os/fedora" <<'EOF'
 PRETTY_NAME="Fedora Linux 41"
@@ -853,9 +934,22 @@ install_bin "$inst/arch"; install_pacman "$inst/arch"; install_os "$inst/arch" c
 install_bin "$inst/archlinux"; install_pacman "$inst/archlinux"; install_os "$inst/archlinux" arch
 install_bin "$inst/deb";  install_apt "$inst/deb"; install_os "$inst/deb" debian12
 install_bin "$inst/deb11"; install_apt "$inst/deb11"; install_os "$inst/deb11" debian11
+install_bin "$inst/deb12nc"; install_apt "$inst/deb12nc"; install_os "$inst/deb12nc" debian12-nocodename
+install_bin "$inst/deb12ec"; install_apt "$inst/deb12ec"; install_os "$inst/deb12ec" debian12-emptycodename
+install_bin "$inst/deb13"; install_apt "$inst/deb13"; install_os "$inst/deb13" debian13
+install_bin "$inst/debsid"; install_apt "$inst/debsid"; install_os "$inst/debsid" debian-sid
+install_bin "$inst/debnov"; install_apt "$inst/debnov"; install_os "$inst/debnov" debian-noversion
+install_bin "$inst/raspbian"; install_apt "$inst/raspbian"; install_os "$inst/raspbian" raspbian12
+install_bin "$inst/debnoid"; install_apt "$inst/debnoid"; install_os "$inst/debnoid" debian12-noid
+install_bin "$inst/debemptyid"; install_apt "$inst/debemptyid"; install_os "$inst/debemptyid" debian12-emptyid
+install_bin "$inst/debemptyver"; install_apt "$inst/debemptyver"; install_os "$inst/debemptyver" debian12-emptyversion
 install_bin "$inst/ubuntu"; install_apt "$inst/ubuntu"; install_os "$inst/ubuntu" ubuntu2404
+install_bin "$inst/ubuntuconflict"; install_apt "$inst/ubuntuconflict"; install_os "$inst/ubuntuconflict" ubuntu2404-conflict
 install_bin "$inst/mint"; install_apt "$inst/mint"; install_os "$inst/mint" linuxmint22
 install_bin "$inst/unknown"; install_apt "$inst/unknown"; install_os "$inst/unknown" unknown
+install_bin "$inst/unknownnoid"; install_apt "$inst/unknownnoid"; install_os "$inst/unknownnoid" unknown-noid
+install_bin "$inst/unknownempty"; install_apt "$inst/unknownempty"; install_os "$inst/unknownempty" unknown-empty
+install_bin "$inst/noosapt"; install_apt "$inst/noosapt"
 install_bin "$inst/none"; install_os "$inst/none" fedora
 install_bin "$inst/noos"
 install_bin "$inst/dnf"; install_os "$inst/dnf" fedora
@@ -1101,8 +1195,64 @@ check "it read the distribution" said '^system: .* \(apt-get\), .*debian 12 \(bo
 check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
 
 install_reset
+install_run_status "Debian 12 without a codename, the two .debs" 0 "$inst/deb12nc" --check --version 0.1.0
+check "it found apt-get" said '\(apt-get\)'
+check "the system line has no empty parentheses" said '^system: .*\(apt-get\), .*debian 12$'
+check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
+check "it does not refuse Debian 12" said_not 'is not Debian 12'
+
+install_reset
+install_run_status "Debian 12 with an empty codename, the two .debs" 0 "$inst/deb12ec" --check --version 0.1.0
+check "an empty codename is absent" said '^system: .*\(apt-get\), .*debian 12$'
+check "it does not print empty parentheses" said_not 'debian 12 \(\)'
+check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
+
+install_reset
 install_run_status "Debian 11 is not Debian 12" 0 "$inst/deb11" --check --version 0.1.0
 check "it says why" said 'Debian GNU/Linux 11 .* \(debian 11\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Debian 13 is not Debian 12" 0 "$inst/deb13" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 13 .* \(debian 13\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "a conflicting codename is not Debian 12" 0 "$inst/debsid" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux sid \(debian 12\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Debian without a VERSION_ID is not Debian 12" 0 "$inst/debnov" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux \(bookworm\) \(debian\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "a derivative claiming Debian 12 is not Debian 12" 0 "$inst/raspbian" --check --version 0.1.0
+check "it names its own id and version" said 'Raspbian GNU/Linux 12 .* \(raspbian 12\) is not Debian 12'
+check "ID_LIKE does not make it Debian" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and offers --from for a matching .deb" said 'bju install --from FILE'
+
+install_reset
+install_run_status "Debian 12 with no ID is not Debian 12" 0 "$inst/debnoid" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Debian 12 with an empty ID is not Debian 12" 0 "$inst/debemptyid" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Debian 12 with an empty VERSION_ID is not Debian 12" 0 "$inst/debemptyver" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) \(debian\) is not Debian 12'
 check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
@@ -1117,6 +1267,13 @@ check "and says the bundle has no module" said 'without the kernel module'
 check "the system line names ubuntu 24.04" said '^system: .*ubuntu 24\.04 \(noble\)'
 
 install_reset
+install_run_status "Ubuntu 24.04 with a conflicting codename is not noble" 0 "$inst/ubuntuconflict" --check --version 0.1.0
+check "it gives the generic refusal" said 'Ubuntu 24\.04\.1 LTS \(ubuntu 24\.04\) is not Debian 12'
+check "it does not name the noble artifact" said_not 'baijiu-deb-noble'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
 install_run_status "an apt derivative is not Debian 12" 0 "$inst/mint" --check --version 0.1.0
 check "it names its own id and version" said 'Linux Mint 22 \(linuxmint 22\) is not Debian 12'
 check "ID_LIKE does not make it Debian" said_not 'baijiu_0\.1\.0_amd64\.deb'
@@ -1126,6 +1283,27 @@ check "and offers --from for a matching .deb" said 'bju install --from FILE'
 install_reset
 install_run_status "an unknown apt distribution is not Debian 12" 0 "$inst/unknown" --check --version 0.1.0
 check "it names its own id and version" said 'Mystery Linux 1 \(mystery 1\) is not Debian 12'
+check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "an apt machine without ID or VERSION_ID is not Debian 12" 0 "$inst/unknownnoid" --check --version 0.1.0
+check "it names it without empty fields" said '^system: +Mystery Linux 1 \(apt-get\), x86_64$'
+check "it gives the generic refusal" said 'Mystery Linux 1 is not Debian 12'
+check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "an apt machine with empty os-release fields is not Debian 12" 0 "$inst/unknownempty" --check --version 0.1.0
+check "it names it without empty fields" said '^system: +Mystery Linux 1 \(apt-get\), x86_64$'
+check "it gives the generic refusal" said 'Mystery Linux 1 is not Debian 12'
+check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "an apt machine with no os-release is not Debian 12" 0 "$inst/noosapt" --check --version 0.1.0
+check "it calls the system Linux" said '^system: +Linux \(apt-get\), x86_64$'
+check "it gives the generic refusal" said 'Linux is not Debian 12'
 check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
@@ -1246,6 +1424,20 @@ check "no .deb was downloaded" ran_not 'releases/download/v0\.1\.0/baijiu.*\.deb
 check "apt-get did not run" ran_not 'apt-get install'
 check "the portable bundle was downloaded" ran 'releases/download/v0\.1\.0/baijiu-0\.1\.0-x86_64\.tar\.zst'
 check "and installed for this user" said 'is installed for this user'
+
+rm -rf "$inst/data" "$inst/home"
+mkdir -p "$inst/home"
+FAKE_CACHE=$inst/cache-noid
+rm -rf "$inst/cache-noid"
+install_reset
+install_run_status "an apt machine with no ID installs the portable bundle, not bookworm .debs" 0 \
+	"$inst/debnoid" --version 0.1.0
+check "it says why the .debs are not used" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12'
+check "no .deb was downloaded" ran_not 'releases/download/v0\.1\.0/baijiu.*\.deb'
+check "apt-get did not run" ran_not 'apt-get install'
+check "the portable bundle was downloaded" ran 'releases/download/v0\.1\.0/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and installed for this user" said 'is installed for this user'
+FAKE_CACHE=$inst/cache
 
 # ---- a file instead of a release ------------------------------------
 

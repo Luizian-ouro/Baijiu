@@ -176,15 +176,18 @@ and multi-arch manifest digest in the workflow.
 
 `bju install` does not put the release's bookworm `.deb` files on Ubuntu 24.04.  It
 reads `/etc/os-release` (or `LSW_OS_RELEASE` when that names another file), sees
-`ID=ubuntu`, `VERSION_ID=24.04`, refuses the Debian 12 packages with a message
-that names the `baijiu-deb-noble` artifact, and falls back to the portable bundle
-for the user.  Install a noble package built by the workflow explicitly with
-`bju install --from FILE`, which checks the `SHA256SUMS` or `.sha256` beside it
-when there is one and prints a note that the automatic choice would not have used
-a `.deb` on this machine.  Other apt-based distributions, whichever Debian or
-Ubuntu release they claim to be, get the same fallback and message rather than
-Debian 12 packages; only `ID=debian` with `VERSION_ID=12` (bookworm) selects the
-release's `.deb` files automatically.
+`ID=ubuntu`, `VERSION_ID=24.04` (with `VERSION_CODENAME` absent or `noble`),
+refuses the Debian 12 packages with a message that names the `baijiu-deb-noble`
+artifact, and falls back to the portable bundle for the user.  Install a noble
+package built by the workflow explicitly with `bju install --from FILE`, which
+checks the `SHA256SUMS` or `.sha256` beside it when there is one and prints a
+note that the automatic choice would not have used a `.deb` on this machine; a
+later plain install still falls back to the bundle.  Other apt-based
+distributions, whichever Debian or Ubuntu release they claim to be, get the same
+fallback and message rather than Debian 12 packages; only `ID=debian` with
+`VERSION_ID=12` and a `VERSION_CODENAME` that is absent or `bookworm` selects the
+release's `.deb` files automatically.  An empty field counts as absent, and a
+conflicting codename is not accepted.
 
 What differs is the distribution, not this packaging:
 

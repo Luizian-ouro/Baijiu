@@ -193,19 +193,25 @@ It reads the distribution from `/etc/os-release` (`ID`, `VERSION_ID`, `VERSION_C
 package manager, the architecture, whether the headers of the running kernel are there, and
 whether Secure Boot is on. On Arch and its derivatives (anything with `pacman`) it installs the
 release's `baijiu` and `baijiu-dkms` packages with `pacman -U`. Only on Debian 12 (`ID=debian`,
-`VERSION_ID=12`, codename `bookworm`) does it install the release's two Debian 12 `.deb` files
-with `apt-get install`; `ID_LIKE` is not enough, and another Debian release is not Debian 12.
+`VERSION_ID=12`, with `VERSION_CODENAME` either absent or `bookworm`) does it install the
+release's two Debian 12 `.deb` files with `apt-get install`; `ID_LIKE` is not enough, a
+conflicting codename is not Debian 12, and another Debian release is not Debian 12. An empty
+field counts as absent.
 
-On Ubuntu 24.04 (noble) it refuses the bookworm `.deb` files, says why, and falls back to the
-portable bundle, for one user and without the kernel module; it names the `baijiu-deb-noble`
-artifact that the packaging workflow builds and `bju install --from FILE` can install. Every
-other apt-based distribution (Ubuntu 22.04, Debian 11 or 13, Linux Mint, an unknown `ID`) also
-falls back to the portable bundle with a message instead of being given Debian 12 packages, and
-takes a matching `.deb` only with `--from FILE`. Anywhere without `pacman` or Debian 12's
-`apt-get` (dnf, rpm, no package manager at all) uses the same portable bundle. A `.deb` given
-with `--from` on a non-Debian 12 machine is installed as named, with a note that the automatic
-choice would not have used it. Without the headers of the running kernel a package install
-installs the userspace and says which headers package would give it the module.
+On Ubuntu 24.04 (noble: `ID=ubuntu`, `VERSION_ID=24.04`, with `VERSION_CODENAME` either absent
+or `noble`) it refuses the bookworm `.deb` files, says why, and falls back to the portable
+bundle, for one user and without the kernel module; it names the `baijiu-deb-noble` artifact
+that the packaging workflow builds and `bju install --from FILE` can install. Every other
+apt-based distribution (Ubuntu 22.04, Debian 11 or 13, a derivative that claims Debian through
+`ID_LIKE`, a machine with missing or empty `ID`/`VERSION_ID` or no os-release at all, Linux
+Mint, an unknown `ID`) also falls back to the portable bundle with a message instead of being
+given Debian 12 packages, and takes a matching `.deb` only with `--from FILE`. Anywhere without
+`pacman` or Debian 12's `apt-get` (dnf, rpm, no package manager at all) uses the same portable
+bundle. A `.deb` given with `--from` on a non-Debian 12 machine is installed as named, with a
+note that the automatic choice would not have used it; that note is for that run only, and a
+later plain `bju install` still falls back to the portable bundle. Without the headers of the
+running kernel a package install installs the userspace and says which headers package would
+give it the module.
 
 The files come from the GitHub release of this command's version, and each is held to its digest
 in the release's `SHA256SUMS` before anything runs. `--from FILE` installs a file you have instead:

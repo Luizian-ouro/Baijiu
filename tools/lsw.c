@@ -2849,6 +2849,18 @@ static char *os_release_path(void)
 	return NULL;
 }
 
+/* A field of os-release: an empty value is as good as absent. */
+static void os_field(char **field, char *value)
+{
+	free(*field);
+	if (*value)
+		*field = value;
+	else {
+		free(value);
+		*field = NULL;
+	}
+}
+
 static void read_os_release(struct system *sys)
 {
 	char line_buf[256];
@@ -2886,23 +2898,17 @@ static void read_os_release(struct system *sys)
 		}
 		value = os_value(raw);
 		if (!strcmp(key, "PRETTY_NAME")) {
-			free(pretty);
-			pretty = value;
+			os_field(&pretty, value);
 		} else if (!strcmp(key, "NAME")) {
-			free(name);
-			name = value;
+			os_field(&name, value);
 		} else if (!strcmp(key, "ID")) {
-			free(sys->id);
-			sys->id = value;
+			os_field(&sys->id, value);
 		} else if (!strcmp(key, "ID_LIKE")) {
-			free(sys->id_like);
-			sys->id_like = value;
+			os_field(&sys->id_like, value);
 		} else if (!strcmp(key, "VERSION_ID")) {
-			free(sys->version);
-			sys->version = value;
+			os_field(&sys->version, value);
 		} else if (!strcmp(key, "VERSION_CODENAME")) {
-			free(sys->codename);
-			sys->codename = value;
+			os_field(&sys->codename, value);
 		} else {
 			free(value);
 		}
