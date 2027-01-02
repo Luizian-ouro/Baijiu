@@ -211,6 +211,18 @@ case "$*" in
 "detach -p 99")
 	echo "usbip: error: there is no port 99"
 	exit 1 ;;
+"bind -b 1-1")
+	echo "usbip: info: bind device on busid 1-1: complete"
+	exit 0 ;;
+"bind -b 9-9")
+	echo "usbip: error: device 9-9 not found"
+	exit 1 ;;
+"unbind -b 1-1")
+	echo "usbip: info: unbind device on busid 1-1: complete"
+	exit 0 ;;
+"unbind -b 9-9")
+	echo "usbip: error: device 9-9 is not bound"
+	exit 1 ;;
 *)
 	echo "usbip: error: unexpected arguments: $*"
 	exit 1 ;;
@@ -1096,9 +1108,11 @@ check "sample 0 disables sampling and its warnings" python3 "$tmp/check_trace_sa
 # vhci-hcd is not loaded and usbip is not run for real; a directory that looks
 # like the controller and a fake usbip stand in, so that the arguments and the
 # errors can be checked without root or a device.
-mkdir -p "$tmp/vhci" "$tmp/empty"
+mkdir -p "$tmp/vhci" "$tmp/usbip-host" "$tmp/empty"
 : > "$tmp/vhci/attach"
 : > "$tmp/vhci/detach"
+: > "$tmp/usbip-host/bind"
+: > "$tmp/usbip-host/unbind"
 
 check_status "usb list of what is attached" 0 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb list
 check "it asks usbip for the ports" grep -q "^usbip port$" "$LSW_TEST_LOG"
@@ -1118,21 +1132,48 @@ check "the arguments of detach" grep -q "^usbip detach -p 00$" "$LSW_TEST_LOG"
 check_status "a port that is not attached" 2 env LSW_USB_VHCI="$tmp/vhci" "$lsw" usb detach 99
 check "and it points at the list" sh -c 'LSW_USB_VHCI=$2 "$1" usb detach 99 2>&1 | grep -q "see: bju usb list"' sh "$lsw" "$tmp/vhci"
 
+check_status "export" 0 env LSW_USB_USBIP_HOST="$tmp/usbip-host" "$lsw" usb export 1-1
+check "the arguments of export" grep -q "^usbip bind -b 1-1$" "$LSW_TEST_LOG"
+check "export says what it did" sh -c 'LSW_USB_USBIP_HOST=$2 "$1" usb export 1-1 | grep -q "^exported 1-1$"' sh "$lsw" "$tmp/usbip-host"
+check_status "a device that is not here" 2 env LSW_USB_USBIP_HOST="$tmp/usbip-host" "$lsw" usb export 9-9
+check "usbip's bind error is shown" sh -c 'LSW_USB_USBIP_HOST=$2 "$1" usb export 9-9 2>&1 | grep -q "device 9-9 not found"' sh "$lsw" "$tmp/usbip-host"
+check "and it says where to look" sh -c 'LSW_USB_USBIP_HOST=$2 "$1" usb export 9-9 2>&1 | grep -q "usbip bind failed.*see: usbip list -l"' sh "$lsw" "$tmp/usbip-host"
+check_status "unexport" 0 env LSW_USB_USBIP_HOST="$tmp/usbip-host" "$lsw" usb unexport 1-1
+check "the arguments of unexport" grep -q "^usbip unbind -b 1-1$" "$LSW_TEST_LOG"
+check "unexport says what it did" sh -c 'LSW_USB_USBIP_HOST=$2 "$1" usb unexport 1-1 | grep -q "^unexported 1-1$"' sh "$lsw" "$tmp/usbip-host"
+check_status "a device that is not exported" 2 env LSW_USB_USBIP_HOST="$tmp/usbip-host" "$lsw" usb unexport 9-9
+check "usbip's unbind error is shown" sh -c 'LSW_USB_USBIP_HOST=$2 "$1" usb unexport 9-9 2>&1 | grep -q "device 9-9 is not bound"' sh "$lsw" "$tmp/usbip-host"
+check "and it says where to look" sh -c 'LSW_USB_USBIP_HOST=$2 "$1" usb unexport 9-9 2>&1 | grep -q "usbip unbind failed.*see: usbip list -l"' sh "$lsw" "$tmp/usbip-host"
+
 # the checks before usbip runs, so that nothing can fail silently
 check_status "usb without the tool" 3 env PATH="$tmp/empty" LSW_USB_VHCI="$tmp/vhci" "$lsw" usb attach goodhost 1-1
 check "and it says what to install" sh -c 'PATH=$2 LSW_USB_VHCI=$3 "$1" usb list 2>&1 | grep -q "usbip is not installed"' sh "$lsw" "$tmp/empty" "$tmp/vhci"
+check_status "export without the tool" 3 env PATH="$tmp/empty" LSW_USB_USBIP_HOST="$tmp/usbip-host" "$lsw" usb export 1-1
+check "and it says what to install for export" sh -c 'PATH=$2 LSW_USB_USBIP_HOST=$3 "$1" usb export 1-1 2>&1 | grep -q "usbip is not installed"' sh "$lsw" "$tmp/empty" "$tmp/usbip-host"
 check_status "without vhci-hcd" 3 env LSW_USB_VHCI="$tmp/nope" "$lsw" usb list
 check "and it says to load the module" sh -c 'LSW_USB_VHCI=$2 "$1" usb attach goodhost 1-1 2>&1 | grep -q "sudo modprobe vhci-hcd"' sh "$lsw" "$tmp/nope"
+check_status "export without usbip-host" 3 env LSW_USB_USBIP_HOST="$tmp/nope" "$lsw" usb export 1-1
+check "and it says to load usbip-host" sh -c 'LSW_USB_USBIP_HOST=$2 "$1" usb export 1-1 2>&1 | grep -q "sudo modprobe usbip-host"' sh "$lsw" "$tmp/nope"
 
 # as root every file is writable, so this path can only be seen from a user
-mkdir -p "$tmp/vhci-ro"
+mkdir -p "$tmp/vhci-ro" "$tmp/usbip-host-ro"
 : > "$tmp/vhci-ro/attach"
-chmod 0444 "$tmp/vhci-ro/attach"
+: > "$tmp/usbip-host-ro/bind"
+: > "$tmp/usbip-host-ro/unbind"
+chmod 0444 "$tmp/vhci-ro/attach" "$tmp/usbip-host-ro/bind" "$tmp/usbip-host-ro/unbind"
 if [ "$(id -u)" = 0 ]; then
 	echo "SKIP usb attach without root: running as root"
 else
 	check_status "attach without root" 3 env LSW_USB_VHCI="$tmp/vhci-ro" "$lsw" usb attach goodhost 1-1
 	check "and it names the command" sh -c 'LSW_USB_VHCI=$2 "$1" usb attach goodhost 1-1 2>&1 | grep -q "sudo bju usb attach goodhost 1-1"' sh "$lsw" "$tmp/vhci-ro"
+fi
+if [ "$(id -u)" = 0 ]; then
+	echo "SKIP usb export without root: running as root"
+else
+	check_status "export without root" 3 env LSW_USB_USBIP_HOST="$tmp/usbip-host-ro" "$lsw" usb export 1-1
+	check "and it names the export command" sh -c 'LSW_USB_USBIP_HOST=$2 "$1" usb export 1-1 2>&1 | grep -q "sudo bju usb export 1-1"' sh "$lsw" "$tmp/usbip-host-ro"
+	check_status "unexport without root" 3 env LSW_USB_USBIP_HOST="$tmp/usbip-host-ro" "$lsw" usb unexport 1-1
+	check "and it names the unexport command" sh -c 'LSW_USB_USBIP_HOST=$2 "$1" usb unexport 1-1 2>&1 | grep -q "sudo bju usb unexport 1-1"' sh "$lsw" "$tmp/usbip-host-ro"
 fi
 
 # and the usage names the other side
@@ -1140,7 +1181,11 @@ check_status "no usb subcommand" 1 "$lsw" usb
 check_status "an unknown usb subcommand" 1 "$lsw" usb nope
 check_status "attach without a busid" 1 "$lsw" usb attach goodhost
 check_status "detach without a port" 1 "$lsw" usb detach
+check_status "export without a busid" 1 "$lsw" usb export
+check_status "unexport without a busid" 1 "$lsw" usb unexport
 check "the usage explains the export side" sh -c '"$1" usb 2>&1 | grep -q "usbipd -D"' sh "$lsw"
+check "the usage names export and unexport" sh -c '"$1" usb 2>&1 | grep -q "bju usb export BUSID"' sh "$lsw"
+check "and unexport" sh -c '"$1" usb 2>&1 | grep -q "bju usb unexport BUSID"' sh "$lsw"
 
 # ---- export and import ----------------------------------------------
 
