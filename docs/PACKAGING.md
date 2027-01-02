@@ -163,9 +163,15 @@ builds `baijiu-deb-noble`.  `release.yml` downloads both and publishes both
 pairs.  It renames the noble files with `.noble` before their extension
 (`baijiu_<version>_amd64.noble.deb`, `baijiu-dkms_<version>_amd64.noble.deb`,
 and likewise `.noble.buildinfo` and `.noble.changes`) because bookworm and
-noble produce packages with the same name and version; the renamed `.deb`
-files remain ordinary Debian archives, and `apt-get install` reads a local
-`.deb`'s control data rather than its file name.  It is not an Ubuntu archive
+noble produce packages with the same name and version; when it renames them it
+also rewrites the filenames inside the noble `.buildinfo` and `.changes`
+(`Checksums-*` and `Files`), so the metadata names the published files.  The
+`.deb` entries keep their digests and sizes; the rewritten `.noble.buildinfo`
+comes first, then the entries for it in `.noble.changes` get the new file's
+digests and size.  This rewrite is in the workflow from the release after
+`v0.1.3`, which predates it.  The renamed `.deb` files remain ordinary Debian
+archives, and `apt-get install` reads a local `.deb`'s control data rather than
+its file name.  It is not an Ubuntu archive
 upload: it is this native package built in an `ubuntu:noble` container, with no
 Debian revision and no upstream tarball.
 
@@ -197,9 +203,10 @@ fallback and a message rather than either distribution's packages; only
 `bookworm` selects the release's bookworm `.deb` files automatically, and
 `ID=ubuntu` with the noble fields above selects the noble ones.  A `.deb` given
 explicitly with `bju install --from FILE` is checked against the `SHA256SUMS` or
-`.sha256` beside it when there is one and installed as named; on a non-Debian 12
-machine `bju install` notes that the automatic choice would not have used that
-file, for that run only.
+`.sha256` beside it when there is one and installed as named; when its flavour
+is not the one the machine would choose automatically (including a machine that
+would fall back to the portable bundle), `bju install` notes that the automatic
+choice would not have used that file, for that run only.
 
 What differs is the distribution, not this packaging:
 
@@ -390,8 +397,8 @@ for this tree.  Pushing it builds every artifact and publishes them as a GitHub
 release; `.github/workflows/release.yml` is what runs, and nothing is published
 by hand.  Releases from `v0.1.3` carry both Debian pairs; `v0.1.0`, `v0.1.1`
 and `v0.1.2` predate the noble packages and carried only the bookworm `.deb`
-files.  A `v0.1.3` release therefore publishes fifteen assets: the fourteen
-payload files below and `SHA256SUMS`.
+files.  A release from `v0.1.3` on therefore publishes fifteen assets: the
+fourteen payload files below and `SHA256SUMS`.
 
 | file in the release | what it is | built by |
 | --- | --- | --- |
