@@ -2789,17 +2789,47 @@ static int vhci_ready(const char *file, const char *doing, const char *command)
 	return ret;
 }
 
+/* Where usbip-host binds local devices.  LSW_USB_USBIP_HOST names another
+ * directory, or the one that the tests make. */
+static char *usbip_host_dir(void)
+{
+	const char *dir = getenv("LSW_USB_USBIP_HOST");
+
+	return format("%s", dir && *dir ? dir : "/sys/bus/usb/drivers/usbip-host");
+}
+
+/* Say what is missing about the export side, and whether this user may use it. */
+static int usbip_host_ready(const char *file, const char *doing, const char *command)
+{
+	char *dir = usbip_host_dir(), *path = format("%s/%s", dir, file);
+	int ret = OK;
+
+	if (access(dir, F_OK) || access(path, F_OK)) {
+		fprintf(stderr, "bju: the kernel module usbip-host is not loaded; "
+			"load it first: sudo modprobe usbip-host\n");
+		ret = ENVIRONMENT;
+	} else if (access(path, W_OK)) {
+		fprintf(stderr, "bju: %s needs root: sudo %s\n", doing, command);
+		ret = ENVIRONMENT;
+	}
+	free(path);
+	free(dir);
+	return ret;
+}
+
 static void usb_usage(void)
 {
 	fprintf(stderr,
 		"bju: usage: bju usb list [HOST]\n"
 		"           bju usb attach HOST BUSID\n"
 		"           bju usb detach PORT\n"
+		"           bju usb export BUSID\n"
+		"           bju usb unexport BUSID\n"
 		"bju: HOST: export the device with usbipd (usbipd-win on Windows):\n"
 		"bju:   sudo modprobe usbip-host; sudo usbipd -D; usbip list -l;\n"
-		"bju:   sudo usbip bind -b BUSID.  Here: sudo modprobe vhci-hcd, then run\n"
-		"bju:   attach as root.  usbip has no authentication, so use a trusted\n"
-		"bju:   network or a tunnel.\n");
+		"bju:   sudo bju usb export BUSID binds it (unexport unbinds it).  Here:\n"
+		"bju:   sudo modprobe vhci-hcd, then run attach as root.  usbip has no\n"
+		"bju:   authentication, so use a trusted network or a tunnel.\n");
 }
 
 static int usb_command(int argc, char **argv)
@@ -2810,8 +2840,11 @@ static int usb_command(int argc, char **argv)
 	if (argc < 1 ||
 	    (!strcmp(argv[0], "list") && argc > 2) ||
 	    (!strcmp(argv[0], "attach") && argc != 3) ||
-	    (!strcmp(argv[0], "detach") && argc != 2) ||
-	    (strcmp(argv[0], "list") && strcmp(argv[0], "attach") && strcmp(argv[0], "detach"))) {
+	    ((!strcmp(argv[0], "detach") || !strcmp(argv[0], "export") ||
+	      !strcmp(argv[0], "unexport")) && argc != 2) ||
+	    (strcmp(argv[0], "list") && strcmp(argv[0], "attach") &&
+	     strcmp(argv[0], "detach") && strcmp(argv[0], "export") &&
+	     strcmp(argv[0], "unexport"))) {
 		usb_usage();
 		return USAGE_ERROR;
 	}
@@ -2861,6 +2894,34 @@ static int usb_command(int argc, char **argv)
 			return NOT_FOUND;
 		}
 		printf("attached %s from %s\n", argv[2], argv[1]);
+		free(usbip);
+		return OK;
+	}
+
+	if (!strcmp(argv[0], "export") || !strcmp(argv[0], "unexport")) {
+		int exporting = !strcmp(argv[0], "export");
+		char *action = exporting ? "bind" : "unbind";
+		char *command = format("bju usb %s %s", argv[0], argv[1]);
+
+		ret = usbip_host_ready(action,
+				       exporting ? "exporting a device" : "unexporting a device",
+				       command);
+		free(command);
+		if (ret) {
+			free(usbip);
+			return ret;
+		}
+		if (run_tool((char *[]){ usbip, action, "-b", argv[1], NULL })) {
+			if (exporting)
+				fprintf(stderr, "bju: usbip bind failed; is %s a device on this "
+					"machine? see: usbip list -l\n", argv[1]);
+			else
+				fprintf(stderr, "bju: usbip unbind failed; is %s exported here? "
+					"see: usbip list -l\n", argv[1]);
+			free(usbip);
+			return NOT_FOUND;
+		}
+		printf("%s %s\n", exporting ? "exported" : "unexported", argv[1]);
 		free(usbip);
 		return OK;
 	}
@@ -3063,6 +3124,126 @@ static int version_in_use(const char *prefix, const char *dir)
 	return used;
 }
 
+static void save_env_value(const char *name, char **value)
+{
+	const char *v = getenv(name);
+
+	*value = v ? format("%s", v) : NULL;
+}
+
+static void restore_env_value(const char *name, char *value)
+{
+	if (value)
+		setenv(name, value, 1);
+	else
+		unsetenv(name);
+	free(value);
+}
+
+/* One wine-<version> line, as Wine prints for --version. */
+static int wine_version_line(const char *text)
+{
+	const char *p = text, *start;
+
+	if (strncmp(p, "wine-", 5))
+		return 0;
+	p += 5;
+	start = p;
+	while (*p && !isspace((unsigned char)*p))
+		p++;
+	if (p == start)
+		return 0;
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	return !*p;
+}
+
+static char *smoke_output(char *text)
+{
+	char *line = trim(text), *end = line;
+
+	while (*end && *end != '\r' && *end != '\n')
+		end++;
+	*end = 0;
+	return *line ? format("printed '%s'", line) : format("printed nothing");
+}
+
+/*
+ * Check that a version tree can run its Wine before it becomes current:
+ * $dir/bin/wine --version has to print one wine-<version> line and exit 0,
+ * within the captured-tool deadline.  It runs with a scratch HOME, TMPDIR and
+ * WINEPREFIX under @prefix, so no user prefix is touched, and removes the
+ * scratch directory afterwards.  Returns NULL on success, or the reason for
+ * the failure.
+ */
+static char *smoke_version(const char *prefix, const char *dir)
+{
+	static const char *const names[] = {
+		"PATH", "HOME", "TMPDIR", "WINEPREFIX", "WINELOADER", "WINESERVER",
+		"WINEDEBUG", "WINEDLLOVERRIDES", "WINEARCH", NULL,
+	};
+	char *saved[9], *wine = format("%s/bin/wine", dir);
+	char *wineserver = format("%s/bin/wineserver", dir);
+	char *scratch = format("%s/.smoke-%u-XXXXXX", prefix, (unsigned)getpid());
+	char *reason = NULL, *out = NULL;
+	struct stat st;
+	int status = -1, timed_out, too_much, timeout_used, i;
+
+	if (stat(wine, &st) || !S_ISREG(st.st_mode) || access(wine, X_OK)) {
+		reason = format("%s/bin/wine is missing or not executable", dir);
+		goto out;
+	}
+	if (!mkdtemp(scratch)) {
+		reason = format("cannot make a scratch prefix in %s: %s", prefix, strerror(errno));
+		goto out;
+	}
+	for (i = 0; names[i]; i++)
+		save_env_value(names[i], &saved[i]);
+	setenv("PATH", format("%s/bin:/usr/local/bin:/usr/bin:/bin", dir), 1);
+	setenv("HOME", scratch, 1);
+	setenv("TMPDIR", scratch, 1);
+	setenv("WINEPREFIX", scratch, 1);
+	setenv("WINELOADER", wine, 1);
+	setenv("WINESERVER", wineserver, 1);
+	setenv("WINEDEBUG", "-all", 1);
+	unsetenv("WINEDLLOVERRIDES");
+	unsetenv("WINEARCH");
+	out = capture_tool((char *[]){ wine, "--version", NULL }, &status);
+	timed_out = capture_timed_out;
+	too_much = capture_too_much;
+	timeout_used = capture_timeout_used;
+	for (i = 0; names[i]; i++)
+		restore_env_value(names[i], saved[i]);
+	if (timed_out)
+		reason = format("%s/bin/wine --version did not answer within %d s", dir, timeout_used);
+	else if (too_much)
+		reason = format("%s/bin/wine --version printed too much output", dir);
+	else if (status != 0)
+		reason = format("%s/bin/wine --version exited with status %d", dir, status);
+	else if (!wine_version_line(out)) {
+		char *said = smoke_output(out);
+
+		reason = format("%s/bin/wine --version %s instead of wine-<version>", dir, said);
+		free(said);
+	}
+out:
+	free(out);
+	if (!access(scratch, F_OK))
+		remove_tree(scratch);
+	free(wine);
+	free(wineserver);
+	free(scratch);
+	return reason;
+}
+
+static int smoke_failed(const char *version, const char *old, char *why)
+{
+	fprintf(stderr, "bju: %s failed its smoke test: %s; %s is still the one in use\n",
+		version, why, old ? old : "nothing");
+	free(why);
+	return ENVIRONMENT;
+}
+
 /* wineboot -u in every prefix whose session is not running. */
 static void refresh_prefixes(void)
 {
@@ -3109,7 +3290,8 @@ static int update_build(const char *source, const char *version, const char *wan
 {
 	char *prefix = install_prefix(), *staging = format("%s/.staging-%u", prefix, (unsigned)getpid());
 	char *built = format("%s/%s", staging, version), *target = format("%s/%s", prefix, version);
-	char *old = installed_version(), *scripts;
+	char *old = installed_version(), *scripts, *why, *backup = NULL;
+	struct stat st;
 	char jobs[16];
 	int ret = ENVIRONMENT;
 
@@ -3140,16 +3322,59 @@ static int update_build(const char *source, const char *version, const char *wan
 		fprintf(stderr, "bju: %s was not made\n", built);
 		goto out;
 	}
+	if ((why = smoke_version(prefix, built))) {
+		ret = smoke_failed(version, old, why);
+		goto out;
+	}
 	/* from here on it is in place, and last comes what says so */
-	remove_tree(target);
+	if (!lstat(target, &st)) {
+		backup = format("%s/.previous-%s-%u", prefix, version, (unsigned)getpid());
+		if (rename(target, backup)) {
+			fprintf(stderr, "bju: cannot move %s aside: %s\n", target,
+				strerror(errno));
+			free(backup);
+			backup = NULL;
+			goto out;
+		}
+	}
 	if (rename(built, target)) {
 		fprintf(stderr, "bju: cannot move %s into place: %s\n", built, strerror(errno));
+		if (backup) {
+			if (rename(backup, target))
+				fprintf(stderr, "bju: cannot put %s back; the previous tree is at %s: %s\n",
+					target, backup, strerror(errno));
+			free(backup);
+			backup = NULL;
+		}
 		goto out;
 	}
 	if (point_current(prefix, version)) {
+		int saved = errno;
+
 		fprintf(stderr, "bju: cannot point %s/current at %s: %s\n", prefix, version,
-			strerror(errno));
+			strerror(saved));
+		/* put the previous tree and link back */
+		remove_tree(target);
+		if (backup) {
+			if (rename(backup, target))
+				fprintf(stderr, "bju: cannot put %s back; the previous tree is at %s: %s\n",
+					target, backup, strerror(errno));
+			free(backup);
+			backup = NULL;
+		}
+		if (old) {
+			if (point_current(prefix, old))
+				fprintf(stderr, "bju: cannot point %s/current back at %s\n",
+					prefix, old);
+		} else {
+			unlink(format("%s/current", prefix));
+		}
 		goto out;
+	}
+	if (backup) {
+		remove_tree(backup);
+		free(backup);
+		backup = NULL;
 	}
 	printf("%s is in use now\n", version);
 	printf("wineboot in the prefixes:\n");
@@ -3176,6 +3401,7 @@ out:
 	free(built);
 	free(target);
 	free(scripts);
+	free(backup);
 	(void)wanted;
 	return ret;
 }
@@ -3197,14 +3423,13 @@ static int update_command(int check, const char *wanted)
 	if (wanted) {
 		char *dir = format("%s/%s", prefix, wanted), *command = format("%s/bin/lsw", dir);
 		int have = !access(command, X_OK);
-
-		free(command);
 		char *version = have ? format("%s", wanted) : (pinned ? format("%s", pinned) : NULL);
 
-		free(dir);
+		free(command);
 		if (!have && (!version || strcmp(version, wanted))) {
 			fprintf(stderr, "bju: %s is not installed and the source tree is %s\n",
 				wanted, version ? version : "not there");
+			free(dir);
 			free(version);
 			free(installed);
 			free(pinned);
@@ -3213,6 +3438,19 @@ static int update_command(int check, const char *wanted)
 			return NOT_FOUND;
 		}
 		if (have) {
+			char *why = smoke_version(prefix, dir);
+
+			free(dir);
+			if (why) {
+				int ret = smoke_failed(version, installed, why);
+
+				free(version);
+				free(installed);
+				free(pinned);
+				free(source);
+				free(prefix);
+				return ret;
+			}
 			/* switching to one that is there: a rollback, or back again */
 			if (point_current(prefix, version)) {
 				fprintf(stderr, "bju: cannot point %s/current at %s\n", prefix, version);
@@ -3233,6 +3471,7 @@ static int update_command(int check, const char *wanted)
 			free(prefix);
 			return OK;
 		}
+		free(dir);
 		free(version);
 	}
 	if (!source || !pinned) {
@@ -3274,7 +3513,12 @@ enum {
 	INSTALL_MODULE = 8,	/* installed, but lsw.ko did not load */
 };
 
-enum { ART_NONE, ART_DEB, ART_PKG, ART_BUNDLE, ART_SOURCE };
+enum { ART_NONE, ART_DEB, ART_DEB_NOBLE, ART_PKG, ART_BUNDLE, ART_SOURCE };
+
+static int is_deb_kind(int kind)
+{
+	return kind == ART_DEB || kind == ART_DEB_NOBLE;
+}
 
 struct system {
 	char *name;		/* PRETTY_NAME of os-release */
@@ -3422,9 +3666,10 @@ static void read_os_release(struct system *sys)
 }
 
 /*
- * The release's Debian packages are built for Debian 12 (bookworm) and no
- * other distribution: ID and VERSION_ID have to say so, and ID_LIKE never
- * does.  A derivative is not Debian 12, and neither is another Debian release.
+ * The release's Debian packages are built for Debian 12 (bookworm) and Ubuntu
+ * 24.04 (noble) and no other distribution: ID and VERSION_ID have to say so,
+ * and ID_LIKE never does.  A derivative is neither, and neither is another
+ * release of either distribution.  Empty fields are absent (os_field).
  */
 static int is_debian12(const struct system *sys)
 {
@@ -3462,26 +3707,17 @@ static char *system_label(const struct system *sys)
 
 /*
  * apt-get is not enough to choose the release's .deb files: they are built in
- * a Debian 12 userland, and another distribution's libraries are not that.
- * Say so before falling back to the portable bundle.
+ * Debian 12 and Ubuntu 24.04, and another distribution's libraries are not
+ * those.  Say so before falling back to the portable bundle.
  */
 static void distro_deb_refusal(const struct system *sys)
 {
 	char *label = system_label(sys);
 
-	if (is_ubuntu_noble(sys)) {
-		fprintf(stderr, "bju: Ubuntu 24.04 (noble) is not Debian 12;"
-				" the release's .deb files are built for Debian 12 only,"
-				" so they are not installed here\n");
-		fprintf(stderr, "  this release has no noble packages; the packaging workflow's"
-				" baijiu-deb-noble artifact holds them, and"
-				" bju install --from FILE installs one\n");
-	} else {
-		fprintf(stderr, "bju: %s is not Debian 12;"
-				" the release's .deb files are built for Debian 12 only,"
-				" so they are not installed here\n", label);
-		fprintf(stderr, "  a matching .deb can be installed with bju install --from FILE\n");
-	}
+	fprintf(stderr, "bju: %s is not Debian 12 (bookworm) or Ubuntu 24.04 (noble);"
+			" the release's .deb files are built for those two only,"
+			" so they are not installed here\n", label);
+	fprintf(stderr, "  a matching .deb can be installed with bju install --from FILE\n");
 	fprintf(stderr, "  falling back to the portable bundle, for this user and"
 			" without the kernel module\n");
 	free(label);
@@ -3858,6 +4094,17 @@ static char *release_url(const char *version, const char *asset)
 }
 
 /*
+ * The release names the bookworm .deb files as the package build does and
+ * gives the noble ones a .noble marker before the extension, since both
+ * builds make packages of the same name and version.
+ */
+static char *deb_asset(const char *version, int dkms, int noble)
+{
+	return format(dkms ? "baijiu-dkms_%s_amd64%s.deb" : "baijiu_%s_amd64%s.deb",
+		      version, noble ? ".noble" : "");
+}
+
+/*
  * The first 64 hexadecimal digits of @text, which is how sha256sum prints its
  * digest; the name of the file follows them, and anything a wrapper printed
  * around them is not the digest.
@@ -4121,6 +4368,7 @@ static int acquire(const char *version, int kind, const char *from,
 {
 	char *dir, *sums;
 	int missing = 0;
+	int noble = kind == ART_DEB_NOBLE;
 
 	if (from) {
 		art->user = format("%s", from);
@@ -4152,15 +4400,16 @@ static int acquire(const char *version, int kind, const char *from,
 						   &missing);
 		break;
 	case ART_DEB:
+	case ART_DEB_NOBLE:
 		if (need_user)
 			art->user = download_asset(dir, sums, version,
-						   format("baijiu_%s_amd64.deb", version),
+						   deb_asset(version, 0, noble),
 						   &missing);
 		if (!art->user && need_user)
 			break;
 		if (need_dkms)
 			art->dkms = download_asset(dir, sums, version,
-						   format("baijiu-dkms_%s_amd64.deb", version),
+						   deb_asset(version, 1, noble),
 						   &missing);
 		break;
 	case ART_BUNDLE:
@@ -4403,17 +4652,24 @@ static void print_plan(struct system *sys, const char *version, int kind, const 
 			if (kind == ART_PKG)
 				user = format("%s/baijiu-%s-<pkgrel>-x86_64.pkg.tar.zst",
 					      dir, version);
-			else if (kind == ART_DEB)
-				user = format("%s/baijiu_%s_amd64.deb", dir, version);
-			else
+			else if (is_deb_kind(kind)) {
+				char *asset = deb_asset(version, 0, kind == ART_DEB_NOBLE);
+
+				user = format("%s/%s", dir, asset);
+				free(asset);
+			} else
 				user = format("%s/baijiu-%s-x86_64.tar.zst", dir, version);
 		}
 		if (need_dkms) {
 			if (kind == ART_PKG)
 				dkms = format("%s/baijiu-dkms-%s-<pkgrel>-x86_64.pkg.tar.zst",
 					      dir, version);
-			else
-				dkms = format("%s/baijiu-dkms_%s_amd64.deb", dir, version);
+			else {
+				char *asset = deb_asset(version, 1, kind == ART_DEB_NOBLE);
+
+				dkms = format("%s/%s", dir, asset);
+				free(asset);
+			}
 		}
 	}
 	if (kind == ART_BUNDLE) {
@@ -4487,7 +4743,8 @@ static int install_command(int argc, char **argv)
 	else if (sys.manager && !strcmp(sys.manager, "pacman"))
 		kind = ART_PKG;
 	else if (sys.manager && !strcmp(sys.manager, "apt-get"))
-		kind = is_debian12(&sys) ? ART_DEB : ART_BUNDLE;
+		kind = is_debian12(&sys) ? ART_DEB :
+		       is_ubuntu_noble(&sys) ? ART_DEB_NOBLE : ART_BUNDLE;
 	else
 		kind = ART_BUNDLE;
 
@@ -4534,7 +4791,7 @@ static int install_command(int argc, char **argv)
 			from);
 		return NOT_FOUND;
 	}
-	if (kind == ART_DEB && (!sys.manager || strcmp(sys.manager, "apt-get"))) {
+	if (is_deb_kind(kind) && (!sys.manager || strcmp(sys.manager, "apt-get"))) {
 		fprintf(stderr, "bju: %s is a Debian package, and this machine installs packages"
 				" with %s\n", from, sys.manager ? sys.manager : "none of ours");
 		return NOT_FOUND;
@@ -4544,7 +4801,7 @@ static int install_command(int argc, char **argv)
 				" with %s\n", from, sys.manager ? sys.manager : "none of ours");
 		return NOT_FOUND;
 	}
-	if (from && kind == ART_DEB && sys.manager && !strcmp(sys.manager, "apt-get") &&
+	if (from && is_deb_kind(kind) && sys.manager && !strcmp(sys.manager, "apt-get") &&
 	    !is_debian12(&sys)) {
 		char *label = system_label(&sys);
 
@@ -5795,6 +6052,8 @@ static void usage(FILE *out)
 		"                               those that HOST exports with usbipd\n"
 		"       bju usb attach HOST BUSID\n"
 		"       bju usb detach PORT\n"
+		"       bju usb export BUSID    bind a local device to usbip-host (root)\n"
+		"       bju usb unexport BUSID  unbind a local device from usbip-host (root)\n"
 		"       bju kill                end everything running in the prefix\n"
 		"       bju steam install       let Steam run games with LSW\n"
 		"       bju windows-setup medium.iso\n"

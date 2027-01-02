@@ -14,8 +14,9 @@ questions.
 The portable bundle is implemented here.  The system packages are built in
 two places: `packaging/arch` holds a PKGBUILD that splits `baijiu` and
 `baijiu-dkms`, with the module through DKMS, and `debian/` holds the same two
-packages for Debian.  Both build from one staged install, which the repository
-already carries — `scripts/install-user.sh`, `scripts/install-module.sh`,
+packages for Debian 12 and Ubuntu 24.04.  Both build from one staged install,
+which the repository already carries — `scripts/install-user.sh`,
+`scripts/install-module.sh`,
 `packaging/dkms.conf.in`, `packaging/bju.desktop`,
 `packaging/lsw-session@.service` and `packaging/lsw-net-reconcile.service` — and
 both take `DESTDIR`, which is how they
@@ -55,8 +56,8 @@ own resolved path, and Wine finds its libraries relative to the loader.
 ### Installing it for a user
 
 ```sh
-tar --zstd -xf baijiu-0.1.2-x86_64.tar.zst
-cd baijiu-0.1.2
+tar --zstd -xf baijiu-<version>-x86_64.tar.zst
+cd baijiu-<version>
 ./install.sh
 ```
 
@@ -131,35 +132,42 @@ memory.
 
 ## The Debian package
 
-`debian/` builds the two packages for Debian 12 (bookworm): `baijiu`, the
-userspace tree under `/opt/lsw` with the `bju` commands, the desktop entry,
-the Steam compatibility tool and the licences, and `baijiu-dkms`, the module's
-sources in `/usr/src/lsw-<version>`.  Both come from one staged install that
-`debian/rules` splits by hand, from the repository root:
+`debian/` builds the two packages for Debian 12 (bookworm) and Ubuntu 24.04
+(noble): `baijiu`, the userspace tree under `/opt/lsw` with the `bju` commands,
+the desktop entry, the Steam compatibility tool and the licences, and
+`baijiu-dkms`, the module's sources in `/usr/src/lsw-<version>`.  Both come
+from one staged install that `debian/rules` splits by hand, from the repository
+root:
 
 ```sh
 dpkg-buildpackage -b -us -uc
 ```
 
 `.github/workflows/packaging-debian.yml` runs that in a `debian:bookworm`
-container on an `ubuntu-24.04` runner, which is what "for Debian 12" means
-here: the packages are built *for* bookworm *in* a bookworm userland, not on a
-Debian machine and not against the runner's own libraries.  Its artifact is
-`baijiu-deb`: the two `.deb` files, their `.buildinfo` and `.changes`, and a
-`SHA256SUMS` of the packages.
+container (the default flavour) or an `ubuntu:noble` container, on an
+`ubuntu-24.04` runner, which is what "for Debian 12" or "for Ubuntu 24.04"
+means here: the packages are built *for* the distribution *in* a userland of
+that distribution, not on a Debian or Ubuntu machine of the runner and not
+against the runner's own libraries.  Its artifact for bookworm is `baijiu-deb`
+and for noble `baijiu-deb-noble`, each holding the two `.deb` files, their
+`.buildinfo` and `.changes`, and a `SHA256SUMS` of the packages.
 
 ### Ubuntu 24.04 (noble)
 
 The same `debian/` builds on Ubuntu 24.04 as well, and its packages have been
 built and installed there.
-The packaging workflow takes the distribution as an input, bookworm by default,
-and the release calls it without one: a release still builds exactly the
-bookworm packages it always has.  A noble build is a separate artifact,
-`baijiu-deb-noble`, which `release.yml` never downloads, so it is not part of a
-release.  It is also not an Ubuntu archive upload: it is this native package
-built in an `ubuntu:noble` container, with no Debian revision and no upstream
-tarball, and its two `.deb` files have the same names and the same install
-layout as bookworm's.
+The packaging workflow takes the distribution as an input, bookworm by default.
+The release calls it twice: once with no flavour, which builds the bookworm
+packages it always has as `baijiu-deb`, and once with `flavour: noble`, which
+builds `baijiu-deb-noble`.  `release.yml` downloads both and publishes both
+pairs.  It renames the noble files with `.noble` before their extension
+(`baijiu_<version>_amd64.noble.deb`, `baijiu-dkms_<version>_amd64.noble.deb`,
+and likewise `.noble.buildinfo` and `.noble.changes`) because bookworm and
+noble produce packages with the same name and version; the renamed `.deb`
+files remain ordinary Debian archives, and `apt-get install` reads a local
+`.deb`'s control data rather than its file name.  It is not an Ubuntu archive
+upload: it is this native package built in an `ubuntu:noble` container, with no
+Debian revision and no upstream tarball.
 
 Run it by hand:
 
@@ -175,20 +183,23 @@ the bookworm job: `tests/packaging/debian.sh`, `make fetch`,
 and the same `wine --version` smoke test.  Both images are pinned by dated tag
 and multi-arch manifest digest in the workflow.
 
-`bju install` does not put the release's bookworm `.deb` files on Ubuntu 24.04.  It
+`bju install` on Ubuntu 24.04 selects the release's noble `.deb` files.  It
 reads `/etc/os-release` (or `LSW_OS_RELEASE` when that names another file), sees
-`ID=ubuntu`, `VERSION_ID=24.04` (with `VERSION_CODENAME` absent or `noble`),
-refuses the Debian 12 packages with a message that names the `baijiu-deb-noble`
-artifact, and falls back to the portable bundle for the user.  Install a noble
-package built by the workflow explicitly with `bju install --from FILE`, which
-checks the `SHA256SUMS` or `.sha256` beside it when there is one and prints a
-note that the automatic choice would not have used a `.deb` on this machine; a
-later plain install still falls back to the bundle.  Other apt-based
-distributions, whichever Debian or Ubuntu release they claim to be, get the same
-fallback and message rather than Debian 12 packages; only `ID=debian` with
-`VERSION_ID=12` and a `VERSION_CODENAME` that is absent or `bookworm` selects the
-release's `.deb` files automatically.  An empty field counts as absent, and a
-conflicting codename is not accepted.
+`ID=ubuntu` with `VERSION_ID=24.04` and a `VERSION_CODENAME` that is absent or
+`noble` (or no `VERSION_ID` and `VERSION_CODENAME=noble`), downloads
+`baijiu_<version>_amd64.noble.deb` and `baijiu-dkms_<version>_amd64.noble.deb`
+from the release, checks both against `SHA256SUMS`, and installs both with
+`apt-get install`.  An empty field counts as absent, and a conflicting codename
+or another Ubuntu release is not noble.  Other apt-based distributions,
+whichever Debian or Ubuntu release they claim to be, get the portable-bundle
+fallback and a message rather than either distribution's packages; only
+`ID=debian` with `VERSION_ID=12` and a `VERSION_CODENAME` that is absent or
+`bookworm` selects the release's bookworm `.deb` files automatically, and
+`ID=ubuntu` with the noble fields above selects the noble ones.  A `.deb` given
+explicitly with `bju install --from FILE` is checked against the `SHA256SUMS` or
+`.sha256` beside it when there is one and installed as named; on a non-Debian 12
+machine `bju install` notes that the automatic choice would not have used that
+file, for that run only.
 
 What differs is the distribution, not this packaging:
 
@@ -254,8 +265,9 @@ one that prints `make.log`, which was skipped.
 
 That verifies the build and the install on noble's 6.8 GA kernel, not loading
 the module or running a program with it, which is the same limit as bookworm.
-The bookworm release path is unchanged: the release passes no flavour, so it
-gets the default image and the `baijiu-deb` artifact.
+The bookworm build is unchanged: its release call passes no flavour, so it gets
+the default image and the `baijiu-deb` artifact.  The release's noble call
+passes `flavour: noble` and gets `baijiu-deb-noble`.
 
 The version is one fact in three files — `VERSION`, the first line of
 `debian/changelog`, and `pkgver` in `packaging/arch/PKGBUILD` — and a release
@@ -373,30 +385,34 @@ do.
 
 ## Releases
 
-A release is a tag: `v` followed by the version in `VERSION`, so `v0.1.2` for
-this tree.  Pushing it builds every artifact and publishes them as a GitHub
+A release is a tag: `v` followed by the version in `VERSION`, so `v<version>`
+for this tree.  Pushing it builds every artifact and publishes them as a GitHub
 release; `.github/workflows/release.yml` is what runs, and nothing is published
-by hand.
+by hand.  Releases from `v0.1.3` carry both Debian pairs; `v0.1.0`, `v0.1.1`
+and `v0.1.2` predate the noble packages and carried only the bookworm `.deb`
+files.
 
 | file in the release | what it is | built by |
 | --- | --- | --- |
-| `baijiu-0.1.2-x86_64.tar.zst` and its `.sha256` | the portable bundle | the `portable` job of `release.yml` |
-| `baijiu-0.1.2.tar.gz` and its `.sha256` | the source of that tag | the `source` job, from `scripts/source-tarball.sh` |
-| `baijiu-0.1.2-1-x86_64.pkg.tar.zst`, `baijiu-dkms-0.1.2-1-x86_64.pkg.tar.zst` | the Arch packages | `packaging-arch.yml`, called as a reusable workflow |
-| `baijiu_0.1.2_amd64.deb`, `baijiu-dkms_0.1.2_amd64.deb`, and the `.buildinfo` and `.changes` of the build | the Debian packages, built for Debian 12 in a bookworm container | `packaging-debian.yml`, called as a reusable workflow |
+| `baijiu-<version>-x86_64.tar.zst` and its `.sha256` | the portable bundle | the `portable` job of `release.yml` |
+| `baijiu-<version>.tar.gz` and its `.sha256` | the source of that tag | the `source` job, from `scripts/source-tarball.sh` |
+| `baijiu-<version>-<pkgrel>-x86_64.pkg.tar.zst`, `baijiu-dkms-<version>-<pkgrel>-x86_64.pkg.tar.zst` | the Arch packages | `packaging-arch.yml`, called as a reusable workflow |
+| `baijiu_<version>_amd64.deb`, `baijiu-dkms_<version>_amd64.deb`, and the `.buildinfo` and `.changes` of the build | the Debian 12 packages, built in a bookworm container | `packaging-debian.yml`, called as a reusable workflow with the default flavour |
+| `baijiu_<version>_amd64.noble.deb`, `baijiu-dkms_<version>_amd64.noble.deb`, and the `.noble.buildinfo` and `.noble.changes` of the build | the Ubuntu 24.04 packages, built in a noble container | `packaging-debian.yml`, called as a reusable workflow with `flavour: noble` |
 | `SHA256SUMS` | the digest of every other file above | the `release` job |
 
 The release job gathers all of them and goes no further unless each is there
-once: a `.deb` of each name, the `.buildinfo` and `.changes` of the Debian
-build, an Arch package of each name, one source tarball, one portable bundle,
-and the two `.sha256` the tarballs carry — ten files.  A missing one fails the
-run with the name of the file it wanted, and a file that is none of the ten
-fails it too, so an artifact that grew one, or an asset left behind by an
-earlier run, cannot ride along.  The `SHA256SUMS` the Debian workflow writes
-of its own packages is not published: the release has one of its own, of every
-file.  The noble packages are not in the release either; `bju install` on
-Ubuntu 24.04 falls back to the portable bundle rather than using the bookworm
-`.deb` files, and a noble `.deb` is installed explicitly with `--from FILE`.
+once: a bookworm and a noble `.deb` of each package name, the `.buildinfo` and
+`.changes` of each Debian build, an Arch package of each name, one source
+tarball, one portable bundle, and the two `.sha256` the tarballs carry —
+fourteen files.  A missing one fails the run with the name of the file it
+wanted, and a file that is none of the fourteen fails it too, so an artifact
+that grew one, or an asset left behind by an earlier run, cannot ride along.
+The `SHA256SUMS` the Debian workflow writes of its own packages is not
+published: the release has one of its own, of every file.  `bju install` on
+Ubuntu 24.04 uses the release's noble `.deb` files; other apt distributions
+that are neither Debian 12 nor Ubuntu 24.04 fall back to the portable bundle,
+and a `.deb` can be installed explicitly with `--from FILE`.
 
 The first job is a guard, and it stops the run before anything is built when
 the facts disagree:
@@ -427,7 +443,7 @@ scripts/package-portable.sh --stage <staging>/opt/lsw/current --out dist
 ```
 
 and tests the artifact itself rather than the tree it came from: unpack
-`baijiu-0.1.2-x86_64.tar.zst`, install it for a user under a temporary home
+`baijiu-<version>-x86_64.tar.zst`, install it for a user under a temporary home
 with its own `install.sh`, run `wine cmd /c exit` through the command it
 installed, uninstall it, and check that the version and the command are gone.
 A release whose bundle does not run is not a release.
@@ -443,7 +459,7 @@ compress differently, and then those versions are what say so.
 
 ### Rehearsing one
 
-`workflow_dispatch` builds all four artifacts, writes `SHA256SUMS` and keeps
+`workflow_dispatch` builds all the artifacts, writes `SHA256SUMS` and keeps
 them as the run's `baijiu-release` artifact, and publishes nothing: the
 `dry_run` input is true by default.  A manual run on a tag with `dry_run` set
 to false publishes, the same as pushing the tag.  On a branch, the source
@@ -459,8 +475,8 @@ The two artifacts that need no package manager come from scripts:
 
 ```sh
 scripts/package-portable.sh --stage /opt/lsw/current --out build/dist
-scripts/source-tarball.sh --out build/dist         # the tag v0.1.2, else HEAD
-scripts/source-tarball.sh --out build/dist v0.1.2  # a named revision
+scripts/source-tarball.sh --out build/dist         # the tag of VERSION, else HEAD
+scripts/source-tarball.sh --out build/dist v0.1.1  # a named revision
 ```
 
 ## Licences

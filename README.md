@@ -127,20 +127,28 @@ sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoc
 ## Installing
 
 A [release](https://github.com/Luizian-ouro/Baijiu/releases) carries the tree in
-four forms: the Debian 12 pair `baijiu` and `baijiu-dkms`, the Arch split package
-of the same two names, the portable bundle, and the source tarball.  A release
-publishes eleven assets: those ten files — the four packages, the source tarball
-and the portable bundle, the `.buildinfo` and `.changes` of the Debian build, and
-the `.sha256` of each tarball — and a `SHA256SUMS` over them.
+five forms: the Debian 12 pair `baijiu` and `baijiu-dkms`, the Ubuntu 24.04 pair
+of the same two names, the Arch split package, the portable bundle, and the
+source tarball.  A release publishes fifteen assets: those fourteen files — the
+four `.deb` packages, the two Arch packages, the source tarball and the portable
+bundle, the `.buildinfo` and `.changes` of each Debian build, and the `.sha256`
+of each tarball — and a `SHA256SUMS` over them.  The noble `.deb` files carry
+`.noble` before their extension in the release (`baijiu_<version>_amd64.noble.deb`
+and `baijiu-dkms_<version>_amd64.noble.deb`), because bookworm and noble build
+packages of the same name and version.
 `v0.1.0` was the first release, `v0.1.1` the second, and `v0.1.2` is the
-current one; [docs/PACKAGING.md](docs/PACKAGING.md) describes the portable
-bundle and the Debian package, what each installs and cannot do, and
+current one; releases from `v0.1.3` carry both Debian pairs.
+[docs/PACKAGING.md](docs/PACKAGING.md) describes the portable bundle and the
+Debian packages, what each installs and cannot do, and
 [packaging/arch/README.md](packaging/arch/README.md) the Arch package.  The
 packages are not signed, and there are no RPM packages.
 
 ```sh
 # Debian 12, bookworm
 sudo apt install ./baijiu_<version>_amd64.deb ./baijiu-dkms_<version>_amd64.deb
+
+# Ubuntu 24.04, noble
+sudo apt install ./baijiu_<version>_amd64.noble.deb ./baijiu-dkms_<version>_amd64.noble.deb
 
 # Arch
 sudo pacman -U baijiu-<version>-1-x86_64.pkg.tar.zst baijiu-dkms-<version>-1-x86_64.pkg.tar.zst
@@ -150,11 +158,12 @@ tar --zstd -xf baijiu-<version>-x86_64.tar.zst
 cd baijiu-<version> && ./install.sh
 ```
 
-The Debian packages are built for Debian 12 and the Arch ones for Arch; the
-bundle is built on Ubuntu 24.04 and carries that distribution's libraries. The
-packaging workflow can also be dispatched with `flavour=noble` to build and
-install-test the same two Debian packages on Ubuntu 24.04 as the
-`baijiu-deb-noble` artifact; it is not part of a release (see
+The Debian packages are built for Debian 12 and Ubuntu 24.04, and the Arch ones
+for Arch; the bundle is built on Ubuntu 24.04 and carries that distribution's
+libraries.  The release calls the packaging workflow twice, once for each
+flavour, and publishes both pairs; the workflow can also be dispatched by hand
+with `flavour=bookworm` or `flavour=noble` to build and install-test one pair as
+its `baijiu-deb` or `baijiu-deb-noble` artifact (see
 [docs/PACKAGING.md](docs/PACKAGING.md)).
 
 To build from a source tree:
@@ -176,10 +185,18 @@ bju status
 
 Each version has a directory of its own, `/opt/lsw/<version>`, and `/opt/lsw/current` is a link to the
 one in use; `/usr/bin/bju` and `/usr/bin/lsw` follow that link. An install that fails leaves the previous version live.
-`bju update` builds the pinned version into a staging directory, moves it into place, runs `wineboot -u`
-in the prefixes that no session is using, and removes the version that nothing uses any more;
-`bju update --check` says whether what is installed is what the sources pin, `bju update --version <v>`
-switches to another version that is installed. `sudo make uninstall` removes all of them.
+`bju update` builds the pinned version into a staging directory and checks it before moving it into
+place: its `bin/wine --version` must exit 0 and print one `wine-...` line within 10 seconds
+(`LSW_TOOL_TIMEOUT`), with a scratch `HOME`, `TMPDIR` and `WINEPREFIX` so no prefix is touched. Only
+then does it swap the tree in, point `current` at it, run `wineboot -u` in the prefixes that no
+session is using, and remove the version that nothing uses any more. If the smoke test or activation
+fails, the previous `current` and its version directory stay, staging is removed, and the command
+prints why and exits nonzero; the same smoke check guards `bju update --version <v>` before it
+switches to an installed version. `bju update --check` says whether what is installed is what the
+sources pin, and `bju update --version <v>` switches to another version that is installed. `sudo make
+uninstall` removes all of them. This covers source updates and switching installed version trees;
+Debian and Arch package upgrades are left to apt and pacman, which have no `bju` smoke test or
+automatic rollback, and a portable bundle is replaced by unpacking a newer one.
 
 To install without root, for one user, unpack a release bundle and run its `install.sh`, or build
 the tree and run `scripts/package-portable.sh`: it writes a relocatable tarball that is unpacked
@@ -199,26 +216,26 @@ bju install              # and then does it
 It reads the distribution from `/etc/os-release` (`ID`, `VERSION_ID`, `VERSION_CODENAME`) and its
 package manager, the architecture, whether the headers of the running kernel are there, and
 whether Secure Boot is on. On Arch and its derivatives (anything with `pacman`) it installs the
-release's `baijiu` and `baijiu-dkms` packages with `pacman -U`. Only on Debian 12 (`ID=debian`,
-`VERSION_ID=12`, with `VERSION_CODENAME` either absent or `bookworm`) does it install the
-release's two Debian 12 `.deb` files with `apt-get install`; `ID_LIKE` is not enough, a
-conflicting codename is not Debian 12, and another Debian release is not Debian 12. An empty
-field counts as absent.
+release's `baijiu` and `baijiu-dkms` packages with `pacman -U`. On Debian 12 (`ID=debian`,
+`VERSION_ID=12`, with `VERSION_CODENAME` either absent or `bookworm`) it installs the release's
+two bookworm `.deb` files with `apt-get install`. On Ubuntu 24.04 (noble: `ID=ubuntu`,
+`VERSION_ID=24.04` with `VERSION_CODENAME` either absent or `noble`, or no `VERSION_ID` with
+`VERSION_CODENAME=noble`) it installs the release's two `.noble.deb` files with `apt-get install`.
+`ID_LIKE` is not enough for either: a conflicting codename, another distribution, or another
+release of Debian or Ubuntu names neither, and an empty field counts as absent.
 
-On Ubuntu 24.04 (noble: `ID=ubuntu`, `VERSION_ID=24.04`, with `VERSION_CODENAME` either absent
-or `noble`) it refuses the bookworm `.deb` files, says why, and falls back to the portable
-bundle, for one user and without the kernel module; it names the `baijiu-deb-noble` artifact
-that the packaging workflow builds and `bju install --from FILE` can install. Every other
-apt-based distribution (Ubuntu 22.04, Debian 11 or 13, a derivative that claims Debian through
-`ID_LIKE`, a machine with missing or empty `ID`/`VERSION_ID` or no os-release at all, Linux
-Mint, an unknown `ID`) also falls back to the portable bundle with a message instead of being
-given Debian 12 packages, and takes a matching `.deb` only with `--from FILE`. Anywhere without
-`pacman` or Debian 12's `apt-get` (dnf, rpm, no package manager at all) uses the same portable
-bundle. A `.deb` given with `--from` on a non-Debian 12 machine is installed as named, with a
-note that the automatic choice would not have used it; that note is for that run only, and a
-later plain `bju install` still falls back to the portable bundle. Without the headers of the
-running kernel a package install installs the userspace and says which headers package would
-give it the module.
+Every other apt-based distribution (Ubuntu 22.04, Debian 11 or 13, a derivative that claims
+Debian through `ID_LIKE`, a machine whose fields do not name either distribution or with no
+os-release at all, Linux Mint, an unknown `ID`) falls back to the portable bundle, for one user
+and without the kernel module, with a message that the release's `.deb` files are built for
+Debian 12 and Ubuntu 24.04 only; it takes a matching `.deb` only with `--from FILE`. Anywhere
+without `pacman` or `apt-get` (dnf, rpm, no package manager at all) uses the same portable
+bundle. A `.deb` given with `--from` on a machine that is not Debian 12 is installed as named,
+with a note that the automatic choice would not have used that file; that note is for that run
+only, and a later plain `bju install` makes its own distribution's choice again (the release's
+bookworm or noble `.deb` files, or the portable bundle). Without the headers of the running
+kernel a package install installs the userspace and says which headers package would give it
+the module.
 
 The files come from the GitHub release of this command's version, and each is held to its digest
 in the release's `SHA256SUMS` before anything runs. `--from FILE` installs a file you have instead:
@@ -229,8 +246,8 @@ error. A command that changes the system is printed in full before `sudo` runs i
 package manager asks its own confirmation.
 
 `--check` changes and downloads nothing; with `--from FILE` it holds the file to the sums beside
-it, as the real run would. Its exit status says what it found: 0 an install is possible (including
-the documented portable-bundle fallback on Ubuntu 24.04 and other non-Debian-12 apt systems), 4
+it, as the real run would. Its exit status says what it found: 0 an install is possible (the
+distribution's packages, or the documented portable-bundle fallback on other apt systems), 4
 already installed, 5 a newer version is installed, 6 no headers for this kernel, 7 Secure Boot
 keeps the module out, 8 the module did not load, 1 a usage error, 2 the file is not there or a
 release this machine cannot use, 3 the environment (no `curl` or `wget`, a digest that does not
@@ -352,6 +369,8 @@ bju trace --channels +relay -- app.exe  run a program with those WINEDEBUG chann
 bju usb list [HOST]                     devices attached here, or those that HOST exports
 bju usb attach HOST BUSID               bring in a device that usbipd exports there
 bju usb detach PORT                     detach an attached device
+bju usb export BUSID                    bind a local device to usbip-host (root; usbipd)
+bju usb unexport BUSID                  unbind a local device from usbip-host (root)
 ```
 
 `LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
@@ -424,7 +443,7 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
 | `LSW_NET_TOOL_TIMEOUT=SECONDS` | the overall deadline (default 30 s) for the resolver helpers (`resolvectl`, `resolvconf`) of one `bju-net dns` change; for tests |
 | `LSW_NET_SCAN_ROOT=DIR` | for tests: scan `/run/lsw`, `/run/user` and `/tmp` below `DIR` with the test user as their owner; ignored by a setcap `bju-net` |
-| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`); their output is capped at 4 MiB and a helper that runs too long or prints too much is killed; `net status` and the `doctor` checks whose answer depends on a tool report a timeout in their output; for tests |
+| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`, the `bju update` smoke test); their output is capped at 4 MiB and a helper that runs too long or prints too much is killed; `net status`, the `doctor` checks whose answer depends on a tool and `bju update` report a timeout in their output; for tests |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 | `LSW_OS_RELEASE=/path/to/os-release` | `bju install` reads this file instead of `/etc/os-release`; for tests that fake a distribution |
 
@@ -665,12 +684,12 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers) |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers), `update --version` smoke and rollback (fake Wine: success, failure, timeout, bad output, missing `bin/wine`) |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, daemon pid in the start marker, rotation, truncation edge cases, unsafe paths including the /tmp fallback, concurrent starts and service restarts) |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
-| `tests/install.sh` | two versions, `current`, `bju update --check`, uninstall (in the emulator) |
+| `tests/install.sh` | two versions, `current`, `bju update --check`, broken-copy rollback, fake source-build smoke and rollback, uninstall (in the emulator) |
 | `tests/packaging/debian.sh` | the Debian packaging files and the version in them, `debian/control`, `rules` and the maintainer scripts |
 | `tests/packaging/arch.sh` | `packaging/arch/baijiu-dkms.install`, with a stub `dkms`, `modprobe` and a tree of kernels; the PKGBUILD itself is not run |
 

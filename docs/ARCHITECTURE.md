@@ -20,6 +20,28 @@ and Proton projects have done, and LSW uses it instead of starting over. The
 second is where an ordinary Linux process has to pretend, and where Proton
 spends time that Windows does not. That is what `lsw.ko` is for.
 
+## Installing and updating (`tools/lsw.c`, `scripts/`)
+
+Each version is a tree in `/opt/lsw/<version>`, and `/opt/lsw/current` is a symlink to the one in
+use; `/usr/bin/bju` and `/usr/bin/lsw` follow that link. `scripts/install-user.sh` installs Wine,
+the launcher, DXVK/vkd3d and the add-ons into a version directory, and `scripts/install-module.sh`
+builds and loads `lsw.ko` through DKMS (or `make modules_install`). `scripts/versions.sh` keeps the
+pins and the install prefix in one place; `LSW_ROOT` selects the build/install prefix and
+`LSW_TARGET`/`LSW_STAGED` let `bju update` install into a staging tree without pointing `current`
+at it.
+
+`bju update` builds a source tree into `<prefix>/.staging-<pid>/<version>`, installs there, and
+checks it with `bin/wine --version` before touching the installed trees: the check runs with a
+scratch `HOME`, `TMPDIR` and `WINEPREFIX` under the prefix, must exit 0 within the captured-tool
+deadline and must print one `wine-...` line, and the scratch directory is removed afterwards.
+On success `bju update` moves an existing tree of the same name aside, moves the staged tree into
+place, points `current`, runs `wineboot -u` in the prefixes that no session is using, and removes
+the previous version when no prefix or process uses it any more; on smoke or activation failure it
+restores the previous tree and `current` and removes staging. `bju update --version <v>` runs the
+same smoke check on an installed version before switching `current` to it, so a broken tree cannot
+replace the working one. Package-manager installs (`bju install` through apt or pacman, or a
+portable bundle) are outside this path and have no automatic rollback in `bju`.
+
 ## Running `.exe` and `.dll` files (`kernel/lsw_binfmt.c`)
 
 The module registers a binary format. When `execve()` meets a file that starts
