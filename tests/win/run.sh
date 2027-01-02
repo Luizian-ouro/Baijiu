@@ -446,8 +446,20 @@ for t in $tests; do
 			   status=1 ;;
 			esac
 			[ "$VERBOSE" ] && echo "$gap_out" | sed 's/^/     /'
+			battery_start=$SECONDS
+			battery_out=$(timeout "${TIMEOUT:-900}" "$top/tests/win/tasks-battery.sh" 2>&1)
+			battery_rc=$?
+			case $battery_rc in
+			0) echo "PASS tasks battery ($((SECONDS - battery_start)) s)" ;;
+			2) echo "SKIP tasks battery: $(head -n 1 <<<"$battery_out")" ;;
+			*) echo "FAIL tasks battery (status $battery_rc, $((SECONDS - battery_start)) s)"
+			   echo "$battery_out" | tail -n 60 | sed 's/^/     /'
+			   status=1 ;;
+			esac
+			[ "$VERBOSE" ] && echo "$battery_out" | sed 's/^/     /'
 		else
 			echo "SKIP tasks session, needs the emulator and lsw-session"
+			echo "SKIP tasks battery, needs the emulator, lsw-session and unshare"
 		fi
 		;;
 	stor)
