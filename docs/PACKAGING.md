@@ -168,8 +168,8 @@ also rewrites the filenames inside the noble `.buildinfo` and `.changes`
 (`Checksums-*` and `Files`), so the metadata names the published files.  The
 `.deb` entries keep their digests and sizes; the rewritten `.noble.buildinfo`
 comes first, then the entries for it in `.noble.changes` get the new file's
-digests and size.  This rewrite is in the workflow from the release after
-`v0.1.3`, which predates it.  The renamed `.deb` files remain ordinary Debian
+digests and size.  This rewrite is in the workflow from `v0.1.4`; `v0.1.3`
+predates it.  The renamed `.deb` files remain ordinary Debian
 archives, and `apt-get install` reads a local `.deb`'s control data rather than
 its file name.  It is not an Ubuntu archive
 upload: it is this native package built in an `ubuntu:noble` container, with no
@@ -381,7 +381,7 @@ NET_GROUP=lsw-net` does them.  The command is also in `README.md`, with what
 it allows.
 
 The source format is `3.0 (native)`, so the package version is `VERSION` and
-carries no Debian revision.  A revision for a distribution — `0.1.3-1`, or an
+carries no Debian revision.  A revision for a distribution — `0.1.4-1`, or an
 Ubuntu package from the same tree — needs a non-native format such as
 `3.0 (quilt)`, with an upstream tarball beside it, because a native package
 cannot express one.

@@ -143,11 +143,14 @@ packages of the same name and version; the `.noble.buildinfo` and `.noble.change
 metadata are rewritten to name the `.noble` files: the `.deb` entries keep their
 digests and sizes, while the `.changes` entry for the rewritten `.noble.buildinfo`
 gets its new digests and size.  `v0.1.0` was the first release, `v0.1.1` the
-second, and `v0.1.3` is the current one; `v0.1.2` and earlier carried only the
+second, and `v0.1.4` is the current one; `v0.1.2` and earlier carried only the
 bookworm `.deb` pair, while releases from `v0.1.3` carry both Debian pairs.  That
-metadata rewrite is in the release workflow from the next release after
-`v0.1.3`; `v0.1.3` predates it.  `v0.1.3` also adds `bju usb export` and
-`unexport`, and smoke-tests `bju update` with the previous tree kept on failure.
+metadata rewrite is in the release workflow from `v0.1.4`; `v0.1.3` predates it.
+`v0.1.3` also adds `bju usb export` and `unexport`, and smoke-tests `bju update`
+with the previous tree kept on failure; `v0.1.4` adds the `bju doctor`
+`watchdog` check, rolls back a failed `wineboot` prefix refresh during
+`bju update`, and runs the X11 and Wayland clipboard interchange tests in the
+emulator.
 [docs/PACKAGING.md](docs/PACKAGING.md) describes the portable bundle and the
 Debian packages, what each installs and cannot do, and
 [packaging/arch/README.md](packaging/arch/README.md) the Arch package.  The
