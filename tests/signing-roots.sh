@@ -301,9 +301,18 @@ check "before the source fetch stops" test "$rc" != 0 -a \
 check "and reports one of one roots" sh -c \
 	'case "$1" in *": 1 of 1 roots"*) exit 0 ;; esac; exit 1' sh "$out"
 
-check "install-user installs the store but not its stamp" sh -c '
-	grep -q "signing-roots\.sst" "$1" &&
-	! grep -q "signing-roots\.sst\.sha256" "$1"' sh "$top/scripts/install-user.sh"
+check "install-user removes old copies, installs the store and licence, but not the stamp" \
+	python3 - "$top/scripts/install-user.sh" <<'EOF'
+import sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+remove = 'rm -f "$root/share/wine/signing-roots.sst" "$root/share/wine/LICENSE.signing-roots"'
+store = '\tinstall -m 644 "$SRC/dl/signing-roots.sst" "$root/share/wine/"'
+licence = '\tinstall -m 644 "$top/scripts/CDLA-Permissive-2.0.txt" "$root/share/wine/LICENSE.signing-roots"'
+for line in (remove, store, licence):
+    assert lines.count(line) == 1, f'missing or duplicate line: {line!r}'
+assert lines.index(remove) < lines.index(store) < lines.index(licence)
+assert not any('signing-roots.sst.sha256' in line for line in lines)
+EOF
 
 # The portable bundle copies the CDLA licence only when the store is there,
 # and its README says so conditionally.
