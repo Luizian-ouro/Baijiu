@@ -192,18 +192,21 @@ one in use; `/usr/bin/bju` and `/usr/bin/lsw` follow that link. An install that 
 place: its `bin/wine --version` must exit 0 and print one `wine-...` line within 10 seconds
 (`LSW_TOOL_TIMEOUT`), with a scratch `HOME`, `TMPDIR` and `WINEPREFIX` so no prefix is touched. Only
 then does it swap the tree in, point `current` at it, run `wineboot -u` in the prefixes that no
-session is using, and, once that succeeds, remove the version that nothing uses any more: no prefix
-under `${XDG_DATA_HOME:-~/.local/share}/lsw/prefixes` (or the legacy prefix, or `LSW_PREFIX`/
-`WINEPREFIX`) links into it through `dosdevices`, and no process runs from or names it. If the smoke
-test, activation or a prefix refresh fails (`wineboot` exits nonzero, cannot be run or is killed),
-the previous `current` and its version directory stay, a newly installed tree is removed or a
-replaced tree of the same version is put back, staging is removed, and the command prints why and
-exits nonzero; prefixes refreshed before the failure keep what `wineboot` did, and a `wineboot`
-warning that exits 0 is not a failure. The same smoke check guards `bju update --version <v>` before
-it switches to an installed version, and a failed prefix refresh switches `current` back. `bju
-update --check` says whether what is installed is what the sources pin, and `bju update --version
-<v>` switches to another version that is installed. `sudo make uninstall` removes all of them. This
-covers source updates and switching installed version trees;
+session is using (each prefix bounded by `LSW_TOOL_TIMEOUT`), and, once that succeeds, remove the
+version that nothing uses any more: no prefix under `${XDG_DATA_HOME:-~/.local/share}/lsw/prefixes`
+(or the legacy prefix, or `LSW_PREFIX`/`WINEPREFIX`) links into it through `dosdevices`, and no
+other process runs from or names it. If the smoke test, activation or a prefix refresh fails
+(`wineboot` exits nonzero, cannot be run, is killed or does not finish within the deadline), the
+previous `current` and its version directory stay, a newly installed tree is removed or a replaced
+tree of the same version is put back, staging is removed, and the command prints why and exits
+nonzero; prefixes refreshed before the failure keep what `wineboot` did, and a `wineboot` warning
+that exits 0 is not a failure. A source update needs root because its install scripts write system
+paths; only switching between installed versions (`bju update --version <v>`) does not. The same
+smoke check guards `bju update --version <v>` before it switches to an installed version, and a
+failed prefix refresh switches `current` back. `bju update --check` says whether what is installed
+is what the sources pin, and `bju update --version <v>` switches to another version that is
+installed. `sudo make uninstall` removes all of them. This covers source updates and switching
+installed version trees;
 Debian and Arch package upgrades are left to apt and pacman, which have no `bju` smoke test or
 automatic rollback, and a portable bundle is replaced by unpacking a newer one.
 
@@ -452,7 +455,8 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
 | `LSW_NET_TOOL_TIMEOUT=SECONDS` | the overall deadline (default 30 s) for the resolver helpers (`resolvectl`, `resolvconf`) of one `bju-net dns` change; for tests |
 | `LSW_NET_SCAN_ROOT=DIR` | for tests: scan `/run/lsw`, `/run/user` and `/tmp` below `DIR` with the test user as their owner; ignored by a setcap `bju-net` |
-| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`, the `bju update` smoke test); their output is capped at 4 MiB and a helper that runs too long or prints too much is killed; `net status`, the `doctor` checks whose answer depends on a tool and `bju update` report a timeout in their output; for tests |
+| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`, the `bju update` smoke test and each `wineboot -u` prefix refresh); their output is capped at 4 MiB and a helper that runs too long or prints too much is killed; `net status`, the `doctor` checks whose answer depends on a tool and `bju update` report a timeout in their output; for tests |
+| `LSW_TEST_UNPRIVILEGED_UPDATE=1` | for tests only: let a non-root `bju update` run against a fake source tree whose install scripts do not touch system paths; a real source update still needs root |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 | `LSW_OS_RELEASE=/path/to/os-release` | `bju install` reads this file instead of `/etc/os-release`; for tests that fake a distribution |
 
@@ -693,7 +697,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers), `update` smoke, refresh and rollback (fake Wine and `wineboot`: success, failure, timeout, bad and extra output, missing `bin/wine`, failed `wineboot` rolling back switches and source builds, warnings kept, old versions kept when a prefix `dosdevices` link or process refers to them) |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers), `update` smoke, refresh and rollback (fake Wine and `wineboot`: success, failure, timeout, kill, bad and extra output, missing `bin/wine`, failed `wineboot` rolling back switches and source builds, warnings kept, the non-root gate, old versions kept when a prefix `dosdevices` link, `WINEPREFIX`, `LSW_PREFIX`, legacy prefix, a process or a mapped file refers to them, including roots with spaces, and removed when the updater itself runs from the old tree) |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, daemon pid in the start marker, rotation, truncation edge cases, unsafe paths including the /tmp fallback, concurrent starts and service restarts) |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |

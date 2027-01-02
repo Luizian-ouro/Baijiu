@@ -1107,8 +1107,8 @@ static int spawn_detached(char *const argv[])
 #define CAPTURE_TIMEOUT 10
 #define CAPTURE_OUTPUT_MAX (1 << 22)
 
-/* Whether the last capture_tool() ran out of time or output, and the time limit. */
-static int capture_timed_out, capture_too_much, capture_timeout_used;
+/* What the last capture_tool() ran into, and the time limit. */
+static int capture_timed_out, capture_too_much, capture_timeout_used, capture_signal;
 
 static int capture_timeout(void)
 {
@@ -1201,6 +1201,7 @@ static char *capture_tool_streams(char *const argv[], int *status, int merge_std
 
 	capture_timed_out = 0;
 	capture_too_much = 0;
+	capture_signal = 0;
 	capture_timeout_used = timeout;
 	if (status)
 		*status = -1;
@@ -1294,6 +1295,9 @@ static char *capture_tool_streams(char *const argv[], int *status, int merge_std
 	if (too_much)
 		fprintf(stderr, "bju: %s printed too much output (limit %d bytes); killed\n",
 		        argv[0], CAPTURE_OUTPUT_MAX);
+	if (!timed_out && !too_much && exited && child_status >= 0 &&
+	    WIFSIGNALED(child_status))
+		capture_signal = WTERMSIG(child_status);
 	if (status)
 		*status = !timed_out && !too_much && exited && WIFEXITED(child_status)
 		          ? WEXITSTATUS(child_status) : -1;
@@ -3186,6 +3190,19 @@ static int prefix_uses_tree(const char *prefix, const char *tree, size_t tree_le
 	return used;
 }
 
+static int path_before_tree(char c)
+{
+	return !c || isspace((unsigned char)c) || c == '=' || c == ':' ||
+	       c == '\'' || c == '"' || c == '(' || c == '[' || c == '{';
+}
+
+static int path_after_tree(char c)
+{
+	return !c || c == '/' || isspace((unsigned char)c) || c == ':' ||
+	       c == '\'' || c == '"' || c == ')' || c == ']' || c == '}' ||
+	       c == ',' || c == ';';
+}
+
 /* Does @text mention @tree as a path?  @text may be NUL-separated (cmdline). */
 static int text_refers_to_tree(const char *text, size_t size, const char *tree, size_t tree_len)
 {
@@ -3199,20 +3216,39 @@ static int text_refers_to_tree(const char *text, size_t size, const char *tree, 
 			return 0;
 		before = hit > text ? hit[-1] : '\0';
 		after = hit + tree_len < end ? hit[tree_len] : '\0';
-		if ((hit == text || before == '\0' || isspace((unsigned char)before) ||
-		     before == '=' || before == ':') &&
-		    (hit + tree_len == end || after == '\0' || after == '/' ||
-		     isspace((unsigned char)after) || after == ':' || after == ')'))
+		if ((hit == text || path_before_tree(before)) &&
+		    (hit + tree_len == end || path_after_tree(after)))
 			return 1;
 		p = hit + 1;
 	}
 	return 0;
 }
 
+/* /proc/pid/maps encodes spaces and other special characters as octal escapes. */
+static void decode_proc_escapes(const char *in, char *out, size_t size)
+{
+	size_t len = 0;
+
+	while (*in && len + 1 < size) {
+		if (in[0] == '\\' && strnlen(in, 4) == 4 &&
+		    in[1] >= '0' && in[1] <= '7' &&
+		    in[2] >= '0' && in[2] <= '7' && in[3] >= '0' && in[3] <= '7') {
+			int value = (in[1] - '0') * 64 + (in[2] - '0') * 8 + (in[3] - '0');
+
+			if (value)
+				out[len++] = (char)value;
+			in += 4;
+		} else {
+			out[len++] = *in++;
+		}
+	}
+	out[len] = 0;
+}
+
 static int process_uses_tree(pid_t pid, const char *tree, size_t tree_len)
 {
 	char *dir = format("/proc/%ld", (long)pid), *path;
-	char exe[PATH_MAX], line[PATH_MAX + 256];
+	char exe[PATH_MAX], line[PATH_MAX + 256], decoded[PATH_MAX + 256];
 	ssize_t size;
 	FILE *f;
 	int used = 0;
@@ -3222,8 +3258,10 @@ static int process_uses_tree(pid_t pid, const char *tree, size_t tree_len)
 	free(path);
 	if (size > 0) {
 		exe[size] = 0;
-		if (path_in_tree(exe, tree, tree_len))
-			return 1;
+		if (path_in_tree(exe, tree, tree_len)) {
+			used = 1;
+			goto out;
+		}
 	}
 	path = format("%s/cmdline", dir);
 	f = fopen(path, "re");
@@ -3231,19 +3269,24 @@ static int process_uses_tree(pid_t pid, const char *tree, size_t tree_len)
 	if (f) {
 		size = fread(line, 1, sizeof(line), f);
 		fclose(f);
-		if (size > 0 && text_refers_to_tree(line, (size_t)size, tree, tree_len))
-			return 1;
+		if (size > 0 && text_refers_to_tree(line, (size_t)size, tree, tree_len)) {
+			used = 1;
+			goto out;
+		}
 	}
 	path = format("%s/maps", dir);
 	f = fopen(path, "re");
 	free(path);
 	if (f) {
-		while (!used && fgets(line, sizeof(line), f))
-			if (strstr(line, tree) &&
-			    text_refers_to_tree(line, strlen(line), tree, tree_len))
+		while (!used && fgets(line, sizeof(line), f)) {
+			decode_proc_escapes(line, decoded, sizeof(decoded));
+			if (strstr(decoded, tree) &&
+			    text_refers_to_tree(decoded, strlen(decoded), tree, tree_len))
 				used = 1;
+		}
 		fclose(f);
 	}
+out:
 	free(dir);
 	return used;
 }
@@ -3305,10 +3348,15 @@ static int version_in_use(const char *dir)
 		d = opendir("/proc");
 		if (d) {
 			while (!used && (entry = readdir(d))) {
+				char *end;
+				long pid;
+
 				if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
 					continue;
-				if (process_uses_tree((pid_t)strtol(entry->d_name, NULL, 10),
-				                      tree, tree_len))
+				pid = strtol(entry->d_name, &end, 10);
+				if (*end || pid == (long)getpid())
+					continue;
+				if (process_uses_tree((pid_t)pid, tree, tree_len))
 					used = 1;
 			}
 			closedir(d);
@@ -3488,41 +3536,44 @@ static int smoke_failed(const char *version, const char *old, char *why)
 }
 
 /*
- * Run wineboot -u in one prefix.  Only its exit status matters: warnings that
- * it prints while exiting 0 are not a failure.
+ * Run wineboot -u in one prefix, bounded by the captured-tool deadline and
+ * killed with its process group if it does not finish.  Only its exit status
+ * matters: warnings that it prints while exiting 0 are not a failure.
  */
 static int refresh_one_prefix(const char *dir)
 {
-	pid_t pid;
-	int status;
+	char *wineboot = format("%s/bin/wineboot", root), *out;
+	int status = -1, timed_out, too_much, timeout_used, signaled;
 
 	set_wine_env(dir);
 	fflush(stdout);
-	pid = fork();
-	if (pid < 0) {
-		fprintf(stderr, "bju: cannot start wineboot in %s: %s\n", dir, strerror(errno));
+	out = capture_tool((char *[]){ wineboot, "-u", NULL }, &status);
+	timed_out = capture_timed_out;
+	too_much = capture_too_much;
+	timeout_used = capture_timeout_used;
+	signaled = capture_signal;
+	if (out && *out) {
+		fputs(out, stdout);
+		fflush(stdout);
+	}
+	free(out);
+	free(wineboot);
+	if (timed_out) {
+		fprintf(stderr, "bju: wineboot -u in %s did not finish within %d s\n",
+			dir, timeout_used);
 		return -1;
 	}
-	if (pid == 0) {
-		char *argv[] = { format("%s/bin/wineboot", root), "-u", NULL };
-
-		execv(argv[0], argv);
-		_exit(127);
-	}
-	while (waitpid(pid, &status, 0) < 0) {
-		if (errno == EINTR)
-			continue;
-		fprintf(stderr, "bju: cannot wait for wineboot in %s: %s\n", dir, strerror(errno));
+	if (too_much) {
+		fprintf(stderr, "bju: wineboot -u in %s printed too much output\n", dir);
 		return -1;
 	}
-	if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+	if (status == 0)
 		return 0;
-	if (WIFEXITED(status))
-		fprintf(stderr, "bju: wineboot -u failed in %s (status %d)\n", dir,
-			WEXITSTATUS(status));
-	else if (WIFSIGNALED(status))
+	if (status >= 0)
+		fprintf(stderr, "bju: wineboot -u failed in %s (status %d)\n", dir, status);
+	else if (signaled)
 		fprintf(stderr, "bju: wineboot -u in %s was killed by signal %d\n", dir,
-			WTERMSIG(status));
+			signaled);
 	else
 		fprintf(stderr, "bju: wineboot -u failed in %s\n", dir);
 	return -1;
@@ -3534,10 +3585,12 @@ static int refresh_one_prefix(const char *dir)
  */
 static int refresh_prefixes(void)
 {
-	DIR *d = opendir(prefixes_home());
+	char *prefixes = prefixes_home();
+	DIR *d = opendir(prefixes);
 	struct dirent *entry;
 	int ret = 0;
 
+	free(prefixes);
 	if (d) {
 		while ((entry = readdir(d))) {
 			char *dir, *drive_c;
@@ -3570,36 +3623,57 @@ static int refresh_prefixes(void)
 	return ret;
 }
 
-static void restore_current(const char *prefix, const char *old)
+static int restore_current(const char *prefix, const char *old)
 {
 	if (old) {
-		if (point_current(prefix, old))
+		if (point_current(prefix, old)) {
 			fprintf(stderr, "bju: cannot point %s/current back at %s\n", prefix, old);
+			return -1;
+		}
 	} else {
 		char *current = format("%s/current", prefix);
+		int ret = 0;
 
-		if (unlink(current) && errno != ENOENT)
+		if (unlink(current) && errno != ENOENT) {
 			fprintf(stderr, "bju: cannot remove %s: %s\n", current, strerror(errno));
+			ret = -1;
+		}
 		free(current);
+		return ret;
 	}
+	return 0;
 }
 
 /* Put the previous version tree and current link back after a failure. */
-static void rollback_build(const char *prefix, const char *target, const char *old,
-                           char **backup)
+static int rollback_build(const char *prefix, const char *target, const char *old,
+                          char **backup)
 {
-	if (remove_tree(target))
+	int ret = 0;
+
+	if (remove_tree(target)) {
 		fprintf(stderr, "bju: cannot remove %s: %s\n", target, strerror(errno));
+		ret = -1;
+	}
 	if (*backup) {
-		if (rename(*backup, target))
+		if (rename(*backup, target)) {
 			fprintf(stderr, "bju: cannot put %s back; the previous tree is at %s: %s\n",
 				target, *backup, strerror(errno));
-		else {
+			ret = -1;
+		} else {
 			free(*backup);
 			*backup = NULL;
 		}
 	}
-	restore_current(prefix, old);
+	if (restore_current(prefix, old))
+		ret = -1;
+	return ret;
+}
+
+static int test_unprivileged_update(void)
+{
+	const char *value = getenv("LSW_TEST_UNPRIVILEGED_UPDATE");
+
+	return value && !strcmp(value, "1");
 }
 
 static int update_build(const char *source, const char *version, const char *wanted)
@@ -3611,8 +3685,9 @@ static int update_build(const char *source, const char *version, const char *wan
 	char jobs[16];
 	int ret = ENVIRONMENT;
 
-	/* a writable install prefix (a test tree or a user tree) needs no root */
-	if (geteuid() && access(prefix, W_OK | X_OK)) {
+	/* scripts/install-module.sh writes system paths, so a real update needs
+	 * root; the hook lets tests exercise fake source trees as a user */
+	if (geteuid() && !test_unprivileged_update()) {
 		fprintf(stderr, "bju: updating %s needs root\n", prefix);
 		free(prefix);
 		return ENVIRONMENT;
@@ -3675,9 +3750,11 @@ static int update_build(const char *source, const char *version, const char *wan
 	}
 	printf("wineboot in the prefixes:\n");
 	if (refresh_prefixes()) {
-		fprintf(stderr, "bju: the prefix refresh failed; %s is still the one in use\n",
-			old ? old : "nothing");
-		rollback_build(prefix, target, old, &backup);
+		if (rollback_build(prefix, target, old, &backup))
+			fprintf(stderr, "bju: the prefix refresh failed; rollback failed\n");
+		else
+			fprintf(stderr, "bju: the prefix refresh failed; %s is still the one in use\n",
+				old ? old : "nothing");
 		goto out;
 	}
 	if (backup) {
@@ -3761,7 +3838,9 @@ static int update_command(int check, const char *wanted)
 			/* switching to one that is there: a rollback, or back again */
 			if (point_current(prefix, version)) {
 				fprintf(stderr, "bju: cannot point %s/current at %s\n", prefix, version);
-				restore_current(prefix, installed);
+				if (restore_current(prefix, installed))
+					fprintf(stderr, "bju: rolling back to %s failed\n",
+						installed ? installed : "nothing");
 				free(version);
 				free(installed);
 				free(pinned);
@@ -3771,9 +3850,11 @@ static int update_command(int check, const char *wanted)
 			}
 			printf("wineboot in the prefixes:\n");
 			if (refresh_prefixes()) {
-				fprintf(stderr, "bju: the prefix refresh failed; %s is still the one in use\n",
-					installed ? installed : "nothing");
-				restore_current(prefix, installed);
+				if (restore_current(prefix, installed))
+					fprintf(stderr, "bju: the prefix refresh failed; rollback failed\n");
+				else
+					fprintf(stderr, "bju: the prefix refresh failed; %s is still the one in use\n",
+						installed ? installed : "nothing");
 				free(version);
 				free(installed);
 				free(pinned);
