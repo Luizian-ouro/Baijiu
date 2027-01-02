@@ -127,20 +127,28 @@ sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoc
 ## Installing
 
 A [release](https://github.com/Luizian-ouro/Baijiu/releases) carries the tree in
-four forms: the Debian 12 pair `baijiu` and `baijiu-dkms`, the Arch split package
-of the same two names, the portable bundle, and the source tarball.  A release
-publishes eleven assets: those ten files — the four packages, the source tarball
-and the portable bundle, the `.buildinfo` and `.changes` of the Debian build, and
-the `.sha256` of each tarball — and a `SHA256SUMS` over them.
-`v0.1.0` was the first release and `v0.1.1` is the current one;
+five forms: the Debian 12 pair `baijiu` and `baijiu-dkms`, the Ubuntu 24.04 pair
+of the same two names, the Arch split package, the portable bundle, and the
+source tarball.  A release publishes fifteen assets: those fourteen files — the
+four `.deb` packages, the two Arch packages, the source tarball and the portable
+bundle, the `.buildinfo` and `.changes` of each Debian build, and the `.sha256`
+of each tarball — and a `SHA256SUMS` over them.  The noble `.deb` files carry
+`.noble` before their extension in the release (`baijiu_<version>_amd64.noble.deb`
+and `baijiu-dkms_<version>_amd64.noble.deb`), because bookworm and noble build
+packages of the same name and version.
+`v0.1.0` was the first release; the latest is the highest `v*` tag, and releases
+from `v0.1.3` carry both Debian pairs.
 [docs/PACKAGING.md](docs/PACKAGING.md) describes the portable bundle and the
-Debian package, what each installs and cannot do, and
+Debian packages, what each installs and cannot do, and
 [packaging/arch/README.md](packaging/arch/README.md) the Arch package.  The
 packages are not signed, and there are no RPM packages.
 
 ```sh
 # Debian 12, bookworm
 sudo apt install ./baijiu_<version>_amd64.deb ./baijiu-dkms_<version>_amd64.deb
+
+# Ubuntu 24.04, noble
+sudo apt install ./baijiu_<version>_amd64.noble.deb ./baijiu-dkms_<version>_amd64.noble.deb
 
 # Arch
 sudo pacman -U baijiu-<version>-1-x86_64.pkg.tar.zst baijiu-dkms-<version>-1-x86_64.pkg.tar.zst
@@ -150,11 +158,12 @@ tar --zstd -xf baijiu-<version>-x86_64.tar.zst
 cd baijiu-<version> && ./install.sh
 ```
 
-The Debian packages are built for Debian 12 and the Arch ones for Arch; the
-bundle is built on Ubuntu 24.04 and carries that distribution's libraries. The
-packaging workflow can also be dispatched with `flavour=noble` to build and
-install-test the same two Debian packages on Ubuntu 24.04 as the
-`baijiu-deb-noble` artifact; it is not part of a release (see
+The Debian packages are built for Debian 12 and Ubuntu 24.04, and the Arch ones
+for Arch; the bundle is built on Ubuntu 24.04 and carries that distribution's
+libraries.  The release calls the packaging workflow twice, once for each
+flavour, and publishes both pairs; the workflow can also be dispatched by hand
+with `flavour=bookworm` or `flavour=noble` to build and install-test one pair as
+its `baijiu-deb` or `baijiu-deb-noble` artifact (see
 [docs/PACKAGING.md](docs/PACKAGING.md)).
 
 To build from a source tree:
@@ -207,26 +216,26 @@ bju install              # and then does it
 It reads the distribution from `/etc/os-release` (`ID`, `VERSION_ID`, `VERSION_CODENAME`) and its
 package manager, the architecture, whether the headers of the running kernel are there, and
 whether Secure Boot is on. On Arch and its derivatives (anything with `pacman`) it installs the
-release's `baijiu` and `baijiu-dkms` packages with `pacman -U`. Only on Debian 12 (`ID=debian`,
-`VERSION_ID=12`, with `VERSION_CODENAME` either absent or `bookworm`) does it install the
-release's two Debian 12 `.deb` files with `apt-get install`; `ID_LIKE` is not enough, a
-conflicting codename is not Debian 12, and another Debian release is not Debian 12. An empty
-field counts as absent.
+release's `baijiu` and `baijiu-dkms` packages with `pacman -U`. On Debian 12 (`ID=debian`,
+`VERSION_ID=12`, with `VERSION_CODENAME` either absent or `bookworm`) it installs the release's
+two bookworm `.deb` files with `apt-get install`. On Ubuntu 24.04 (noble: `ID=ubuntu`,
+`VERSION_ID=24.04` with `VERSION_CODENAME` either absent or `noble`, or no `VERSION_ID` with
+`VERSION_CODENAME=noble`) it installs the release's two `.noble.deb` files with `apt-get install`.
+`ID_LIKE` is not enough for either: a conflicting codename, another distribution, or another
+release of Debian or Ubuntu names neither, and an empty field counts as absent.
 
-On Ubuntu 24.04 (noble: `ID=ubuntu`, `VERSION_ID=24.04`, with `VERSION_CODENAME` either absent
-or `noble`) it refuses the bookworm `.deb` files, says why, and falls back to the portable
-bundle, for one user and without the kernel module; it names the `baijiu-deb-noble` artifact
-that the packaging workflow builds and `bju install --from FILE` can install. Every other
-apt-based distribution (Ubuntu 22.04, Debian 11 or 13, a derivative that claims Debian through
-`ID_LIKE`, a machine with missing or empty `ID`/`VERSION_ID` or no os-release at all, Linux
-Mint, an unknown `ID`) also falls back to the portable bundle with a message instead of being
-given Debian 12 packages, and takes a matching `.deb` only with `--from FILE`. Anywhere without
-`pacman` or Debian 12's `apt-get` (dnf, rpm, no package manager at all) uses the same portable
-bundle. A `.deb` given with `--from` on a non-Debian 12 machine is installed as named, with a
-note that the automatic choice would not have used it; that note is for that run only, and a
-later plain `bju install` still falls back to the portable bundle. Without the headers of the
-running kernel a package install installs the userspace and says which headers package would
-give it the module.
+Every other apt-based distribution (Ubuntu 22.04, Debian 11 or 13, a derivative that claims
+Debian through `ID_LIKE`, a machine whose fields do not name either distribution or with no
+os-release at all, Linux Mint, an unknown `ID`) falls back to the portable bundle, for one user
+and without the kernel module, with a message that the release's `.deb` files are built for
+Debian 12 and Ubuntu 24.04 only; it takes a matching `.deb` only with `--from FILE`. Anywhere
+without `pacman` or `apt-get` (dnf, rpm, no package manager at all) uses the same portable
+bundle. A `.deb` given with `--from` on a machine that is not Debian 12 is installed as named,
+with a note that the automatic choice would not have used that file; that note is for that run
+only, and a later plain `bju install` makes its own distribution's choice again (the release's
+bookworm or noble `.deb` files, or the portable bundle). Without the headers of the running
+kernel a package install installs the userspace and says which headers package would give it
+the module.
 
 The files come from the GitHub release of this command's version, and each is held to its digest
 in the release's `SHA256SUMS` before anything runs. `--from FILE` installs a file you have instead:
@@ -237,8 +246,8 @@ error. A command that changes the system is printed in full before `sudo` runs i
 package manager asks its own confirmation.
 
 `--check` changes and downloads nothing; with `--from FILE` it holds the file to the sums beside
-it, as the real run would. Its exit status says what it found: 0 an install is possible (including
-the documented portable-bundle fallback on Ubuntu 24.04 and other non-Debian-12 apt systems), 4
+it, as the real run would. Its exit status says what it found: 0 an install is possible (the
+distribution's packages, or the documented portable-bundle fallback on other apt systems), 4
 already installed, 5 a newer version is installed, 6 no headers for this kernel, 7 Secure Boot
 keeps the module out, 8 the module did not load, 1 a usage error, 2 the file is not there or a
 release this machine cannot use, 3 the environment (no `curl` or `wget`, a digest that does not

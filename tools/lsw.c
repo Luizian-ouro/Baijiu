@@ -3513,7 +3513,12 @@ enum {
 	INSTALL_MODULE = 8,	/* installed, but lsw.ko did not load */
 };
 
-enum { ART_NONE, ART_DEB, ART_PKG, ART_BUNDLE, ART_SOURCE };
+enum { ART_NONE, ART_DEB, ART_DEB_NOBLE, ART_PKG, ART_BUNDLE, ART_SOURCE };
+
+static int is_deb_kind(int kind)
+{
+	return kind == ART_DEB || kind == ART_DEB_NOBLE;
+}
 
 struct system {
 	char *name;		/* PRETTY_NAME of os-release */
@@ -3661,9 +3666,10 @@ static void read_os_release(struct system *sys)
 }
 
 /*
- * The release's Debian packages are built for Debian 12 (bookworm) and no
- * other distribution: ID and VERSION_ID have to say so, and ID_LIKE never
- * does.  A derivative is not Debian 12, and neither is another Debian release.
+ * The release's Debian packages are built for Debian 12 (bookworm) and Ubuntu
+ * 24.04 (noble) and no other distribution: ID and VERSION_ID have to say so,
+ * and ID_LIKE never does.  A derivative is neither, and neither is another
+ * release of either distribution.  Empty fields are absent (os_field).
  */
 static int is_debian12(const struct system *sys)
 {
@@ -3701,26 +3707,17 @@ static char *system_label(const struct system *sys)
 
 /*
  * apt-get is not enough to choose the release's .deb files: they are built in
- * a Debian 12 userland, and another distribution's libraries are not that.
- * Say so before falling back to the portable bundle.
+ * Debian 12 and Ubuntu 24.04, and another distribution's libraries are not
+ * those.  Say so before falling back to the portable bundle.
  */
 static void distro_deb_refusal(const struct system *sys)
 {
 	char *label = system_label(sys);
 
-	if (is_ubuntu_noble(sys)) {
-		fprintf(stderr, "bju: Ubuntu 24.04 (noble) is not Debian 12;"
-				" the release's .deb files are built for Debian 12 only,"
-				" so they are not installed here\n");
-		fprintf(stderr, "  this release has no noble packages; the packaging workflow's"
-				" baijiu-deb-noble artifact holds them, and"
-				" bju install --from FILE installs one\n");
-	} else {
-		fprintf(stderr, "bju: %s is not Debian 12;"
-				" the release's .deb files are built for Debian 12 only,"
-				" so they are not installed here\n", label);
-		fprintf(stderr, "  a matching .deb can be installed with bju install --from FILE\n");
-	}
+	fprintf(stderr, "bju: %s is not Debian 12 (bookworm) or Ubuntu 24.04 (noble);"
+			" the release's .deb files are built for those two only,"
+			" so they are not installed here\n", label);
+	fprintf(stderr, "  a matching .deb can be installed with bju install --from FILE\n");
 	fprintf(stderr, "  falling back to the portable bundle, for this user and"
 			" without the kernel module\n");
 	free(label);
@@ -4097,6 +4094,17 @@ static char *release_url(const char *version, const char *asset)
 }
 
 /*
+ * The release names the bookworm .deb files as the package build does and
+ * gives the noble ones a .noble marker before the extension, since both
+ * builds make packages of the same name and version.
+ */
+static char *deb_asset(const char *version, int dkms, int noble)
+{
+	return format(dkms ? "baijiu-dkms_%s_amd64%s.deb" : "baijiu_%s_amd64%s.deb",
+		      version, noble ? ".noble" : "");
+}
+
+/*
  * The first 64 hexadecimal digits of @text, which is how sha256sum prints its
  * digest; the name of the file follows them, and anything a wrapper printed
  * around them is not the digest.
@@ -4360,6 +4368,7 @@ static int acquire(const char *version, int kind, const char *from,
 {
 	char *dir, *sums;
 	int missing = 0;
+	int noble = kind == ART_DEB_NOBLE;
 
 	if (from) {
 		art->user = format("%s", from);
@@ -4391,15 +4400,16 @@ static int acquire(const char *version, int kind, const char *from,
 						   &missing);
 		break;
 	case ART_DEB:
+	case ART_DEB_NOBLE:
 		if (need_user)
 			art->user = download_asset(dir, sums, version,
-						   format("baijiu_%s_amd64.deb", version),
+						   deb_asset(version, 0, noble),
 						   &missing);
 		if (!art->user && need_user)
 			break;
 		if (need_dkms)
 			art->dkms = download_asset(dir, sums, version,
-						   format("baijiu-dkms_%s_amd64.deb", version),
+						   deb_asset(version, 1, noble),
 						   &missing);
 		break;
 	case ART_BUNDLE:
@@ -4642,17 +4652,24 @@ static void print_plan(struct system *sys, const char *version, int kind, const 
 			if (kind == ART_PKG)
 				user = format("%s/baijiu-%s-<pkgrel>-x86_64.pkg.tar.zst",
 					      dir, version);
-			else if (kind == ART_DEB)
-				user = format("%s/baijiu_%s_amd64.deb", dir, version);
-			else
+			else if (is_deb_kind(kind)) {
+				char *asset = deb_asset(version, 0, kind == ART_DEB_NOBLE);
+
+				user = format("%s/%s", dir, asset);
+				free(asset);
+			} else
 				user = format("%s/baijiu-%s-x86_64.tar.zst", dir, version);
 		}
 		if (need_dkms) {
 			if (kind == ART_PKG)
 				dkms = format("%s/baijiu-dkms-%s-<pkgrel>-x86_64.pkg.tar.zst",
 					      dir, version);
-			else
-				dkms = format("%s/baijiu-dkms_%s_amd64.deb", dir, version);
+			else {
+				char *asset = deb_asset(version, 1, kind == ART_DEB_NOBLE);
+
+				dkms = format("%s/%s", dir, asset);
+				free(asset);
+			}
 		}
 	}
 	if (kind == ART_BUNDLE) {
@@ -4726,7 +4743,8 @@ static int install_command(int argc, char **argv)
 	else if (sys.manager && !strcmp(sys.manager, "pacman"))
 		kind = ART_PKG;
 	else if (sys.manager && !strcmp(sys.manager, "apt-get"))
-		kind = is_debian12(&sys) ? ART_DEB : ART_BUNDLE;
+		kind = is_debian12(&sys) ? ART_DEB :
+		       is_ubuntu_noble(&sys) ? ART_DEB_NOBLE : ART_BUNDLE;
 	else
 		kind = ART_BUNDLE;
 
@@ -4773,7 +4791,7 @@ static int install_command(int argc, char **argv)
 			from);
 		return NOT_FOUND;
 	}
-	if (kind == ART_DEB && (!sys.manager || strcmp(sys.manager, "apt-get"))) {
+	if (is_deb_kind(kind) && (!sys.manager || strcmp(sys.manager, "apt-get"))) {
 		fprintf(stderr, "bju: %s is a Debian package, and this machine installs packages"
 				" with %s\n", from, sys.manager ? sys.manager : "none of ours");
 		return NOT_FOUND;
@@ -4783,7 +4801,7 @@ static int install_command(int argc, char **argv)
 				" with %s\n", from, sys.manager ? sys.manager : "none of ours");
 		return NOT_FOUND;
 	}
-	if (from && kind == ART_DEB && sys.manager && !strcmp(sys.manager, "apt-get") &&
+	if (from && is_deb_kind(kind) && sys.manager && !strcmp(sys.manager, "apt-get") &&
 	    !is_debian12(&sys)) {
 		char *label = system_label(&sys);
 
