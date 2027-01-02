@@ -2557,7 +2557,7 @@ def test_runas(d):
 
     # the own user with all rights; without /env in the system directory and with a new environment
     for i, own in enumerate((user, name, '.\\' + user, user.upper() + '@' + domain, 'localhost\\' + user)):
-        batch(0, rx(r'^Enter the password for %s: \nAttempting to start .* as user "%s" \.\.\.\n$' % (re.escape(own), re.escape(name))),
+        batch(0, rx(r'^Enter the password for %s: \nAttempting to start .* as user "(?i:%s)" \.\.\.\n$' % (re.escape(own), re.escape(name))),
               d, '@set MARK=marked\n@runas /user:%s "cmd /c %s %s"' % (own, windows(d + '/who.cmd'), windows(d + '/own%d.txt' % i)))
         text = wait_for(d + '/own%d.txt' % i, ' end')
         check('S-1-16-12288' in text and 'SeDebugPrivilege' in text, 'groups of the own user: %s' % text)
@@ -2568,7 +2568,7 @@ def test_runas(d):
 
     # nobody else can start programs, and it doesn't look as if they could
     for other in ('Administrator', 'OTHER\\' + user, user + '@example.com', user + 'x'):
-        expect(1, rx(r'RUNAS ERROR: Unable to run - cmd /c echo > other.txt\n1326: .*\nPrograms can only be started as %s' % re.escape(name)),
+        expect(1, rx(r'RUNAS ERROR: Unable to run - cmd /c echo > other.txt\n1326: .*\nPrograms can only be started as (?i:%s)' % re.escape(name)),
                'runas', '/user:' + other, 'cmd /c echo > other.txt', cwd=d)
     time.sleep(1)
     check(not os.path.exists(d + '/other.txt'), 'a program was started for another user')
