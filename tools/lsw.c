@@ -2907,7 +2907,7 @@ static char *headers_for(const char *release)
 static char *headers_package(struct system *sys)
 {
 	if (sys->manager && !strcmp(sys->manager, "pacman") && sys->release) {
-		char *path = format("/usr/lib/modules/%s/pkgbase", sys->release), line[128];
+		char *path = format("%s/%s/pkgbase", modules_dir(), sys->release), line[128];
 		FILE *f = fopen(path, "re");
 		char *name = NULL;
 

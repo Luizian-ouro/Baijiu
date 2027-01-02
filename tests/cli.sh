@@ -942,11 +942,18 @@ check "and writes nothing in the cache" test ! -e "$inst/cache/lsw/install/v0.1.
 
 install_reset
 FAKE_MODULES=$inst/nomodules
+mkdir -p "$FAKE_MODULES/$(uname -r)"
+printf 'linux-test\n' > "$FAKE_MODULES/$(uname -r)/pkgbase"
 install_run_status "Arch without headers" 6 "$inst/arch" --check --version 0.1.0
 check "it says there are none" said '^kernel: .*no headers'
 check "the plan is the userspace only" said '(sudo )?pacman -U .*baijiu-0\.1\.0-<pkgrel>'
 check "the module package is not in it" said_not 'baijiu-dkms'
-check "and it says what would give headers" said 'no headers for .*install .*headers first'
+check "and it says what would give headers" said 'no headers for .*install linux-test-headers first'
+install_reset
+FAKE_MODULES=$inst/nopkgbase
+mkdir -p "$FAKE_MODULES/$(uname -r)"
+install_run_status "Arch without headers or a package name" 6 "$inst/arch" --check --version 0.1.0
+check "and it says what would give headers" said 'no headers for .*install the headers of .* first'
 FAKE_MODULES=$inst/modules
 
 install_reset
