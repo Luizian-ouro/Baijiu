@@ -2098,6 +2098,154 @@ else
 	check "and does not run it" ran_not 'pacman -U '
 fi
 
+# ---- updating and rollback ------------------------------------------
+
+upd=$tmp/update
+upd_root=$upd/lsw
+upd_out=$upd/out
+upd_log=$upd/log
+upd_envlog=$upd/envlog
+
+update_reset() {
+	rm -rf "$upd"
+	mkdir -p "$upd_root" "$upd/home" "$upd/config" "$upd/run" "$upd/data"
+	: > "$upd_log"
+	: > "$upd_envlog"
+}
+
+update_tree() {	# version kind
+	local dir=$upd_root/$1 kind=${2:-good}
+
+	mkdir -p "$dir/bin" "$dir/share/lsw"
+	printf '%s\n' "$1" > "$dir/VERSION"
+	cat > "$dir/bin/wineboot" <<EOF
+#!/bin/sh
+echo "wineboot \$*" >> "$upd_log"
+exit 0
+EOF
+	printf '#!/bin/sh\nexit 0\n' > "$dir/bin/lsw"
+	if [ "$kind" = missing-wine ]; then
+		chmod 755 "$dir/bin/lsw" "$dir/bin/wineboot"
+		return
+	fi
+	cat > "$dir/bin/wine" <<EOF
+#!/bin/sh
+kind=$kind
+echo "wine $1 \$*" >> "$upd_log"
+echo "WINEPREFIX=\$WINEPREFIX WINELOADER=\$WINELOADER WINESERVER=\$WINESERVER" >> "$upd_envlog"
+echo "current=\$(readlink $upd_root/current 2>/dev/null)" >> "$upd_envlog"
+if [ -n "\$WINEPREFIX" ]; then
+	mkdir -p "\$WINEPREFIX" 2>/dev/null && : > "\$WINEPREFIX/.smoke-touched"
+fi
+if [ "\$1" = --version ]; then
+	case "\$kind" in
+	good) echo "wine-11.0" ;;
+	bad-output) echo "not-wine" ;;
+	fail) echo "wine failed" >&2; exit 1 ;;
+	hang) echo \$\$ > "$upd/hang.pid"; exec sleep 1000 ;;
+	esac
+fi
+exit 0
+EOF
+	chmod 755 "$dir/bin/lsw" "$dir/bin/wineboot" "$dir/bin/wine"
+}
+
+update_run() {	# lsw_root args...
+	local lsw_root=$1
+
+	shift
+	timeout 15 env LSW_ROOT="$lsw_root/current" HOME="$upd/home" \
+		XDG_DATA_HOME="$upd/data" XDG_CONFIG_HOME="$upd/config" \
+		XDG_RUNTIME_DIR="$upd/run" LSW_TEST_LOG="$upd_log" \
+		LSW_DEVICE="$upd/dev/lsw" LSW_TOOL_TIMEOUT="${UPDATE_TOOL_TIMEOUT:-10}" \
+		PATH="/usr/local/bin:/usr/bin:/bin" \
+		"$lsw" update "$@"
+}
+
+update_status() {	# name status pattern command...
+	local name=$1 want=$2 pattern=$3 out got
+
+	shift 3
+	out=$("$@" 2>&1)
+	got=$?
+	printf '%s\n' "$out" > "$upd_out"
+	if [ "$got" = "$want" ] && grep -qE -- "$pattern" "$upd_out"; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name (status $got, wanted $want)"
+		printf '%s\n' "$out" | tail -n 20 | sed 's/^/     /'
+		status=1
+	fi
+}
+
+update_reset
+update_tree 1.0.0 good
+update_tree 1.1.0 good
+ln -s 1.0.0 "$upd_root/current"
+check "switching to an installed version" update_run "$upd_root" --version 1.1.0
+check "current moved" test "$(readlink "$upd_root/current")" = 1.1.0
+check "the new version was smoked before the switch" grep -q '^current=1\.0\.0$' "$upd_envlog"
+check "the smoke test ran the new wine" grep -q '^wine 1\.1\.0 --version$' "$upd_log"
+check "the old version stays after a switch" test -d "$upd_root/1.0.0"
+check "the smoke test used the new tree" grep -qE \
+	"^WINEPREFIX=$upd_root/\.smoke-[^ ]* WINELOADER=$upd_root/1\.1\.0/bin/wine WINESERVER=$upd_root/1\.1\.0/bin/wineserver$" \
+	"$upd_envlog"
+check "the smoke test cleaned its scratch prefix" sh -c \
+	'! find "$1" -maxdepth 1 -name ".smoke-*" | grep .' sh "$upd_root"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+update_tree 1.1.0 fail
+ln -s 1.0.0 "$upd_root/current"
+update_status "a version whose wine --version fails is not activated" 3 \
+	'1\.1\.0 failed its smoke test: .*exited with status 1; 1\.0\.0 is still the one in use' \
+	update_run "$upd_root" --version 1.1.0
+check "current still points at the old version" test "$(readlink "$upd_root/current")" = 1.0.0
+check "the old version tree is kept" test -f "$upd_root/1.0.0/bin/wine"
+check "the failed target tree is left alone" test -f "$upd_root/1.1.0/bin/wine"
+check "the failed smoke did not refresh prefixes" sh -c \
+	'! grep -q "^wineboot " "$1"' sh "$upd_log"
+check "the failed smoke wrote nothing in the prefix" test ! -e "$upd/data/lsw/prefixes/work/.smoke-touched"
+check "the failed smoke used a scratch prefix" grep -q \
+	"WINEPREFIX=$upd_root/\.smoke-" "$upd_envlog"
+check "the failed smoke cleaned its scratch prefix" sh -c \
+	'! find "$1" -maxdepth 1 -name ".smoke-*" | grep .' sh "$upd_root"
+
+update_reset
+update_tree 1.0.0 good
+update_tree 1.1.0 hang
+ln -s 1.0.0 "$upd_root/current"
+UPDATE_TOOL_TIMEOUT=1 update_status "a hanging wine --version times out and is not activated" 3 \
+	'1\.1\.0 failed its smoke test: .*did not answer within 1 s; 1\.0\.0 is still the one in use' \
+	update_run "$upd_root" --version 1.1.0
+check "current still points at the old version after a hang" test "$(readlink "$upd_root/current")" = 1.0.0
+check "the old version tree is kept after a hang" test -f "$upd_root/1.0.0/bin/wine"
+check "the target tree is kept after a hang" test -f "$upd_root/1.1.0/bin/wine"
+check "the hanging wine was killed" sh -c \
+	'test -s "$1" && ! kill -0 "$(cat "$1")" 2>/dev/null' sh "$upd/hang.pid"
+
+update_reset
+update_tree 1.0.0 good
+update_tree 1.1.0 bad-output
+ln -s 1.0.0 "$upd_root/current"
+update_status "a version whose wine prints something else is not activated" 3 \
+	"1\\.1\\.0 failed its smoke test: .*printed 'not-wine' instead of wine-<version>; 1\\.0\\.0 is still the one in use" \
+	update_run "$upd_root" --version 1.1.0
+check "current still points at the old version after bad output" test "$(readlink "$upd_root/current")" = 1.0.0
+check "the old version tree is kept after bad output" test -f "$upd_root/1.0.0/bin/wine"
+
+update_reset
+update_tree 1.0.0 good
+update_tree 1.1.0 missing-wine
+ln -s 1.0.0 "$upd_root/current"
+update_status "a version without bin/wine is not activated" 3 \
+	'1\.1\.0 failed its smoke test: .*bin/wine is missing or not executable; 1\.0\.0 is still the one in use' \
+	update_run "$upd_root" --version 1.1.0
+check "current still points at the old version without bin/wine" test "$(readlink "$upd_root/current")" = 1.0.0
+check "the old version tree is kept without bin/wine" test -f "$upd_root/1.0.0/bin/wine"
+check "the target tree is kept without bin/wine" test -f "$upd_root/1.1.0/bin/lsw"
+
 # ---- what was there before ------------------------------------------
 
 # without the module, status says so and exits 1

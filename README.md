@@ -176,10 +176,18 @@ bju status
 
 Each version has a directory of its own, `/opt/lsw/<version>`, and `/opt/lsw/current` is a link to the
 one in use; `/usr/bin/bju` and `/usr/bin/lsw` follow that link. An install that fails leaves the previous version live.
-`bju update` builds the pinned version into a staging directory, moves it into place, runs `wineboot -u`
-in the prefixes that no session is using, and removes the version that nothing uses any more;
-`bju update --check` says whether what is installed is what the sources pin, `bju update --version <v>`
-switches to another version that is installed. `sudo make uninstall` removes all of them.
+`bju update` builds the pinned version into a staging directory and checks it before moving it into
+place: its `bin/wine --version` must exit 0 and print one `wine-...` line within 10 seconds
+(`LSW_TOOL_TIMEOUT`), with a scratch `HOME`, `TMPDIR` and `WINEPREFIX` so no prefix is touched. Only
+then does it swap the tree in, point `current` at it, run `wineboot -u` in the prefixes that no
+session is using, and remove the version that nothing uses any more. If the smoke test or activation
+fails, the previous `current` and its version directory stay, staging is removed, and the command
+prints why and exits nonzero; the same smoke check guards `bju update --version <v>` before it
+switches to an installed version. `bju update --check` says whether what is installed is what the
+sources pin, and `bju update --version <v>` switches to another version that is installed. `sudo make
+uninstall` removes all of them. This covers source updates and switching installed version trees;
+Debian and Arch package upgrades are left to apt and pacman, which have no `bju` smoke test or
+automatic rollback, and a portable bundle is replaced by unpacking a newer one.
 
 To install without root, for one user, unpack a release bundle and run its `install.sh`, or build
 the tree and run `scripts/package-portable.sh`: it writes a relocatable tarball that is unpacked
@@ -426,7 +434,7 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
 | `LSW_NET_TOOL_TIMEOUT=SECONDS` | the overall deadline (default 30 s) for the resolver helpers (`resolvectl`, `resolvconf`) of one `bju-net dns` change; for tests |
 | `LSW_NET_SCAN_ROOT=DIR` | for tests: scan `/run/lsw`, `/run/user` and `/tmp` below `DIR` with the test user as their owner; ignored by a setcap `bju-net` |
-| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`); their output is capped at 4 MiB and a helper that runs too long or prints too much is killed; `net status` and the `doctor` checks whose answer depends on a tool report a timeout in their output; for tests |
+| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`, the `bju update` smoke test); their output is capped at 4 MiB and a helper that runs too long or prints too much is killed; `net status`, the `doctor` checks whose answer depends on a tool and `bju update` report a timeout in their output; for tests |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 | `LSW_OS_RELEASE=/path/to/os-release` | `bju install` reads this file instead of `/etc/os-release`; for tests that fake a distribution |
 
@@ -667,12 +675,12 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers) |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers), `update --version` smoke and rollback (fake Wine: success, failure, timeout, bad output, missing `bin/wine`) |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, daemon pid in the start marker, rotation, truncation edge cases, unsafe paths including the /tmp fallback, concurrent starts and service restarts) |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
-| `tests/install.sh` | two versions, `current`, `bju update --check`, uninstall (in the emulator) |
+| `tests/install.sh` | two versions, `current`, `bju update --check`, broken-copy rollback, fake source-build smoke and rollback, uninstall (in the emulator) |
 | `tests/packaging/debian.sh` | the Debian packaging files and the version in them, `debian/control`, `rules` and the maintainer scripts |
 | `tests/packaging/arch.sh` | `packaging/arch/baijiu-dkms.install`, with a stub `dkms`, `modprobe` and a tree of kernels; the PKGBUILD itself is not run |
 

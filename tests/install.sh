@@ -46,7 +46,79 @@ check "back to $version" lsw update --version "$version"
 check "current is back" test "$(readlink /opt/lsw/current)" = "$version"
 check "no drift any more" sh -c 'lsw update --check >/dev/null'
 rm -rf /opt/lsw/0.0.2
+
+# a copied version whose wine fails the smoke test must not become current
+cp -a "/opt/lsw/$version" "/opt/lsw/0.0.3"
+printf '#!/bin/sh\nexit 1\n' > "/opt/lsw/0.0.3/bin/wine"
+chmod 755 "/opt/lsw/0.0.3/bin/wine"
+broken_out=$(mktemp)
+check "a broken copy is refused" sh -c \
+	'lsw update --version 0.0.3 >"$1" 2>&1; test $? = 3' sh "$broken_out"
+check "and says why" grep -q \
+	"0\.0\.3 failed its smoke test: .*exited with status 1; $version is still the one in use" \
+	"$broken_out"
+check "current is unchanged after a broken copy" test "$(readlink /opt/lsw/current)" = "$version"
+check "the broken copy is kept" test -f /opt/lsw/0.0.3/bin/lsw
+rm -rf /opt/lsw/0.0.3 "$broken_out"
 unset LSW_SOURCE
+
+# bju update from a fake source tree: a failed smoke keeps the old tree and
+# current, and a good update switches and removes the old version.
+fake_src=$(mktemp -d)
+fake_prefix=$(mktemp -d)
+fake_out=$(mktemp)
+mkdir -p "$fake_src/scripts" "$fake_prefix/1.0.0/bin" \
+	"$fake_prefix/data" "$fake_prefix/run" "$fake_prefix/home"
+printf '9.9.9\n' > "$fake_src/VERSION"
+: > "$fake_src/scripts/versions.sh"
+printf 'all:\n\t@true\n' > "$fake_src/Makefile"
+printf '#!/bin/sh\necho wine-1.0\n' > "$fake_prefix/1.0.0/bin/wine"
+printf '#!/bin/sh\nexit 0\n' > "$fake_prefix/1.0.0/bin/lsw"
+chmod 755 "$fake_prefix/1.0.0/bin/wine" "$fake_prefix/1.0.0/bin/lsw"
+ln -s 1.0.0 "$fake_prefix/current"
+cat > "$fake_src/scripts/install-user.sh" <<'EOF'
+#!/bin/sh
+set -e
+root=$LSW_ROOT/9.9.9
+mkdir -p "$root/bin"
+if [ -n "$FAKE_BROKEN" ]; then
+	printf '#!/bin/sh\necho wine-broken >&2\nexit 1\n' > "$root/bin/wine"
+else
+	printf '#!/bin/sh\necho wine-9.9.9\n' > "$root/bin/wine"
+fi
+printf '#!/bin/sh\nexit 0\n' > "$root/bin/lsw"
+chmod 755 "$root/bin/wine" "$root/bin/lsw"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$fake_src/scripts/install-module.sh"
+chmod 755 "$fake_src/scripts/install-user.sh" "$fake_src/scripts/install-module.sh"
+fake_update() {
+	env FAKE_BROKEN="${FAKE_BROKEN:-}" LSW_SOURCE="$fake_src" \
+		LSW_ROOT="$fake_prefix/current" XDG_DATA_HOME="$fake_prefix/data" \
+		XDG_RUNTIME_DIR="$fake_prefix/run" HOME="$fake_prefix/home" \
+		LSW_TOOL_TIMEOUT=1 lsw update "$@"
+}
+FAKE_BROKEN=1 fake_update >"$fake_out" 2>&1
+got=$?
+check "a source update with a broken smoke is refused" test "$got" = 3
+check "and says why" grep -q \
+	'^bju: 9\.9\.9 failed its smoke test: .*exited with status 1; 1\.0\.0 is still the one in use$' \
+	"$fake_out"
+check "current is unchanged after a failed source update" test \
+	"$(readlink "$fake_prefix/current")" = 1.0.0
+check "the old tree is kept after a failed source update" test \
+	-f "$fake_prefix/1.0.0/bin/wine"
+check "the failed staging is gone" sh -c \
+	'! find "$1" -maxdepth 1 -name ".staging-*" | grep .' sh "$fake_prefix"
+check "the failed version is not in place" test ! -e "$fake_prefix/9.9.9"
+fake_update >"$fake_out" 2>&1
+got=$?
+check "a source update with a good smoke succeeds" test "$got" = 0
+check "current moved to the new source version" test \
+	"$(readlink "$fake_prefix/current")" = 9.9.9
+check "the old version is removed after a good update" test ! -e "$fake_prefix/1.0.0"
+check "no staging is left after a good update" sh -c \
+	'! find "$1" -maxdepth 1 -name ".staging-*" | grep .' sh "$fake_prefix"
+rm -rf "$fake_src" "$fake_prefix" "$fake_out"
 # devtmpfs applies the mode that the module asks for
 check "device for everybody" sh -c '[ "$(stat -c %a /dev/lsw)" = 666 ]'
 lsw status
