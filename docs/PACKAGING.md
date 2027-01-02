@@ -174,6 +174,18 @@ the bookworm job: `tests/packaging/debian.sh`, `make fetch`,
 and the same `wine --version` smoke test.  Both images are pinned by dated tag
 and multi-arch manifest digest in the workflow.
 
+`bju install` does not put the release's bookworm `.deb` files on Ubuntu 24.04.  It
+reads `/etc/os-release` (or `LSW_OS_RELEASE` when that names another file), sees
+`ID=ubuntu`, `VERSION_ID=24.04`, refuses the Debian 12 packages with a message
+that names the `baijiu-deb-noble` artifact, and falls back to the portable bundle
+for the user.  Install a noble package built by the workflow explicitly with
+`bju install --from FILE`, which checks the `SHA256SUMS` or `.sha256` beside it
+when there is one and prints a note that the automatic choice would not have used
+a `.deb` on this machine.  Other apt-based distributions, whichever Debian or
+Ubuntu release they claim to be, get the same fallback and message rather than
+Debian 12 packages; only `ID=debian` with `VERSION_ID=12` (bookworm) selects the
+release's `.deb` files automatically.
+
 What differs is the distribution, not this packaging:
 
 * **mingw-w64.**  Noble has mingw-w64 11.0.1 and GCC 13.2.0 where bookworm has
@@ -378,7 +390,9 @@ run with the name of the file it wanted, and a file that is none of the ten
 fails it too, so an artifact that grew one, or an asset left behind by an
 earlier run, cannot ride along.  The `SHA256SUMS` the Debian workflow writes
 of its own packages is not published: the release has one of its own, of every
-file.
+file.  The noble packages are not in the release either; `bju install` on
+Ubuntu 24.04 falls back to the portable bundle rather than using the bookworm
+`.deb` files, and a noble `.deb` is installed explicitly with `--from FILE`.
 
 The first job is a guard, and it stops the run before anything is built when
 the facts disagree:

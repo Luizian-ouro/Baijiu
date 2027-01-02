@@ -693,8 +693,70 @@ check_status "removing the piped one" 0 "$lsw" remove piped
 
 inst=$tmp/install
 mkdir -p "$inst/home" "$inst/dev" "$inst/root" "$inst/dl" "$inst/from" \
-	 "$inst/from-bad" "$inst/from-nosum" "$inst/modules/$(uname -r)/build"
+	 "$inst/from-bad" "$inst/from-nosum" "$inst/modules/$(uname -r)/build" \
+	 "$inst/os"
 : > "$inst/modules/$(uname -r)/build/Makefile"
+
+# os-release of the machines the install tests pretend to be, so the host's own
+# /etc/os-release never decides what these runs do
+cat > "$inst/os/cachyos" <<'EOF'
+NAME="CachyOS Linux"
+PRETTY_NAME="CachyOS"
+ID=cachyos
+ID_LIKE=arch
+VERSION_ID=rolling
+EOF
+cat > "$inst/os/arch" <<'EOF'
+NAME="Arch Linux"
+PRETTY_NAME="Arch Linux"
+ID=arch
+VERSION_ID=rolling
+EOF
+cat > "$inst/os/debian12" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION="12 (bookworm)"
+VERSION_CODENAME=bookworm
+ID=debian
+EOF
+cat > "$inst/os/debian11" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 11 (bullseye)"
+NAME="Debian GNU/Linux"
+VERSION_ID="11"
+VERSION="11 (bullseye)"
+VERSION_CODENAME=bullseye
+ID=debian
+EOF
+cat > "$inst/os/ubuntu2404" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.1 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+EOF
+cat > "$inst/os/linuxmint22" <<'EOF'
+PRETTY_NAME="Linux Mint 22"
+NAME="Linux Mint"
+VERSION_ID="22"
+VERSION_CODENAME=wilma
+ID=linuxmint
+ID_LIKE="ubuntu debian"
+EOF
+cat > "$inst/os/unknown" <<'EOF'
+PRETTY_NAME="Mystery Linux 1"
+NAME="Mystery Linux"
+ID=mystery
+VERSION_ID=1
+EOF
+cat > "$inst/os/fedora" <<'EOF'
+PRETTY_NAME="Fedora Linux 41"
+NAME="Fedora Linux"
+ID=fedora
+VERSION_ID=41
+EOF
 
 # what every run needs, and the two programs that answer for Secure Boot and root
 install_bin() {	# dir
@@ -783,27 +845,37 @@ EOF
 	chmod 755 "$1/apt-get" "$1/dpkg-query"
 }
 
-install_bin "$inst/arch"; install_pacman "$inst/arch"
-install_bin "$inst/deb";  install_apt "$inst/deb"
-install_bin "$inst/none"
-install_bin "$inst/dnf"
+install_os() {	# dir name
+	cp "$inst/os/$2" "$1/os-release"
+}
+
+install_bin "$inst/arch"; install_pacman "$inst/arch"; install_os "$inst/arch" cachyos
+install_bin "$inst/archlinux"; install_pacman "$inst/archlinux"; install_os "$inst/archlinux" arch
+install_bin "$inst/deb";  install_apt "$inst/deb"; install_os "$inst/deb" debian12
+install_bin "$inst/deb11"; install_apt "$inst/deb11"; install_os "$inst/deb11" debian11
+install_bin "$inst/ubuntu"; install_apt "$inst/ubuntu"; install_os "$inst/ubuntu" ubuntu2404
+install_bin "$inst/mint"; install_apt "$inst/mint"; install_os "$inst/mint" linuxmint22
+install_bin "$inst/unknown"; install_apt "$inst/unknown"; install_os "$inst/unknown" unknown
+install_bin "$inst/none"; install_os "$inst/none" fedora
+install_bin "$inst/noos"
+install_bin "$inst/dnf"; install_os "$inst/dnf" fedora
 printf '#!/bin/sh\nexit 1\n' > "$inst/dnf/dnf"
 chmod 755 "$inst/dnf/dnf"
-install_bin "$inst/arm"
+install_bin "$inst/arm"; install_os "$inst/arm" cachyos
 rm -f "$inst/arm/uname"
 printf '#!/bin/sh\n[ "$1" = -m ] && { echo aarch64; exit 0; }\nexec %s "$@"\n' \
 	"$(command -v uname)" > "$inst/arm/uname"
 chmod 755 "$inst/arm/uname"
-install_bin "$inst/nosudo"; install_pacman "$inst/nosudo"; rm -f "$inst/nosudo/sudo"
-install_bin "$inst/nofetch"; install_pacman "$inst/nofetch"; rm -f "$inst/nofetch/curl"
+install_bin "$inst/nosudo"; install_pacman "$inst/nosudo"; install_os "$inst/nosudo" cachyos; rm -f "$inst/nosudo/sudo"
+install_bin "$inst/nofetch"; install_pacman "$inst/nofetch"; install_os "$inst/nofetch" cachyos; rm -f "$inst/nofetch/curl"
 # a machine whose sha256sum warns on stderr, as a wrapper around coreutils might
-install_bin "$inst/warn"; install_apt "$inst/warn"
+install_bin "$inst/warn"; install_apt "$inst/warn"; install_os "$inst/warn" debian12
 rm -f "$inst/warn/sha256sum"
 printf '#!/bin/sh\necho "warning: config-file modified" >&2\nexec %s "$@"\n' \
 	"$(command -v sha256sum)" > "$inst/warn/sha256sum"
 chmod 755 "$inst/warn/sha256sum"
 # and one whose uname does
-install_bin "$inst/warnuname"; install_pacman "$inst/warnuname"
+install_bin "$inst/warnuname"; install_pacman "$inst/warnuname"; install_os "$inst/warnuname" cachyos
 rm -f "$inst/warnuname/uname"
 printf '#!/bin/sh\necho "warning: config-file modified" >&2\nexec %s "$@"\n' \
 	"$(command -v uname)" > "$inst/warnuname/uname"
@@ -877,6 +949,7 @@ install_run() {	# machine arguments...
 	env PATH="$machine" HOME="$inst/home" XDG_CACHE_HOME="$FAKE_CACHE" \
 		XDG_DATA_HOME="$inst/data" XDG_CONFIG_HOME="$inst/config" \
 		LSW_TEST_LOG="$inst/log" LSW_MODULES_DIR="$FAKE_MODULES" \
+		LSW_OS_RELEASE="$machine/os-release" \
 		LSW_DEVICE="$inst/dev/lsw" LSW_ROOT="$inst/root" \
 		FAKE_RELEASE="$FAKE_RELEASE_DIR" FAKE_SB="$FAKE_SB" \
 		FAKE_USER="$FAKE_USER" FAKE_DKMS="$FAKE_DKMS" \
@@ -928,8 +1001,9 @@ fi
 # ---- what bju install finds -----------------------------------------
 
 install_reset
-install_run_status "Arch, headers, nothing installed" 0 "$inst/arch" --check --version 0.1.0
+install_run_status "Arch derivative, headers, nothing installed" 0 "$inst/arch" --check --version 0.1.0
 check "it found pacman" said '\(pacman\)'
+check "it read the distribution" said '^system: +CachyOS \(pacman\), .*cachyos'
 check "it found the headers" said 'headers present'
 check "it read Secure Boot" said '^secure boot: off'
 check "it names the release" said '^plan:     download v0\.1\.0'
@@ -1015,12 +1089,54 @@ FAKE_DKMS=
 rm -rf "$inst/root/0.1.0" "$inst/root/current"
 
 install_reset
-install_run_status "Debian, the two .debs" 0 "$inst/deb" --check --version 0.1.0
+install_run_status "Arch Linux" 0 "$inst/archlinux" --check --version 0.1.0
+check "it found pacman" said '\(pacman\)'
+check "it read the distribution" said '^system: +Arch Linux \(pacman\), .*arch rolling'
+check "it plans the Arch package" said '(sudo )?pacman -U .*baijiu-0\.1\.0-<pkgrel>-x86_64\.pkg\.tar\.zst'
+
+install_reset
+install_run_status "Debian 12, the two .debs" 0 "$inst/deb" --check --version 0.1.0
 check "it found apt-get" said '\(apt-get\)'
+check "it read the distribution" said '^system: .* \(apt-get\), .*debian 12 \(bookworm\)'
 check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
 
 install_reset
+install_run_status "Debian 11 is not Debian 12" 0 "$inst/deb11" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 11 .* \(debian 11\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Ubuntu 24.04 is not Debian 12" 0 "$inst/ubuntu" --check --version 0.1.0
+check "it says so, as Ubuntu 24.04 (noble)" said 'Ubuntu 24\.04 \(noble\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it names the noble artifact" said 'baijiu-deb-noble'
+check "it offers --from for one" said 'bju install --from FILE'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and says the bundle has no module" said 'without the kernel module'
+check "the system line names ubuntu 24.04" said '^system: .*ubuntu 24\.04 \(noble\)'
+
+install_reset
+install_run_status "an apt derivative is not Debian 12" 0 "$inst/mint" --check --version 0.1.0
+check "it names its own id and version" said 'Linux Mint 22 \(linuxmint 22\) is not Debian 12'
+check "ID_LIKE does not make it Debian" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and offers --from for a matching .deb" said 'bju install --from FILE'
+
+install_reset
+install_run_status "an unknown apt distribution is not Debian 12" 0 "$inst/unknown" --check --version 0.1.0
+check "it names its own id and version" said 'Mystery Linux 1 \(mystery 1\) is not Debian 12'
+check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "no os-release at all" 0 "$inst/noos" --check --version 0.1.0
+check "it calls the system Linux" said '^system: +Linux \(no package manager\)'
+check "and still plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
 install_run_status "dnf has no package of ours" 0 "$inst/dnf" --check --version 0.1.0
+check "it read the distribution" said '^system: .*fedora 41'
 check "so the portable bundle" said 'unpack .*baijiu-0\.1\.0-x86_64\.tar\.zst'
 check "and its install.sh" said 'run .*/baijiu-0\.1\.0/install\.sh'
 install_run_status "no package manager at all" 0 "$inst/none" --check --version 0.1.0
@@ -1120,6 +1236,17 @@ check "apt-get ran with both .debs" ran "apt-get install $inst/cache/lsw/install
 check "the module is loaded" said 'is installed, and lsw\.ko is loaded'
 FAKE_LOAD=
 
+rm -rf "$inst/data" "$inst/home"
+mkdir -p "$inst/home"
+install_reset
+install_run_status "Ubuntu 24.04 installs the portable bundle, not bookworm .debs" 0 \
+	"$inst/ubuntu" --version 0.1.0
+check "it says why the .debs are not used" said 'Ubuntu 24\.04 \(noble\) is not Debian 12'
+check "no .deb was downloaded" ran_not 'releases/download/v0\.1\.0/baijiu.*\.deb'
+check "apt-get did not run" ran_not 'apt-get install'
+check "the portable bundle was downloaded" ran 'releases/download/v0\.1\.0/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and installed for this user" said 'is installed for this user'
+
 # ---- a file instead of a release ------------------------------------
 
 install_reset
@@ -1174,6 +1301,14 @@ FAKE_LOAD=1
 install_run_status "a sha256sum that warns on stderr" 0 "$inst/warn" \
 	--from "$inst/from/baijiu_0.1.0_amd64.deb"
 check "the digest was still checked" said 'baijiu_0\.1\.0_amd64\.deb is the one in SHA256SUMS'
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a .deb named with --from on Ubuntu 24.04 is installed as given" 0 \
+	"$inst/ubuntu" --from "$inst/from/baijiu_0.1.0_amd64.deb"
+check "it notes the machine is not Debian 12" said 'note: Ubuntu 24\.04\.1 LTS \(ubuntu 24\.04\) is not Debian 12'
+check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.deb$"
 FAKE_LOAD=
 
 install_reset
