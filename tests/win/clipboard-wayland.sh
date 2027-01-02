@@ -45,14 +45,24 @@ unset DISPLAY WAYLAND_DISPLAY
 
 cleanup()
 {
-	[ -n "$serve_pid" ] && kill "$serve_pid" 2>/dev/null
-	[ -n "$copy_pid" ] && kill "$copy_pid" 2>/dev/null
+	if [ -n "$serve_pid" ]; then
+		kill "$serve_pid" 2>/dev/null
+		wait "$serve_pid" 2>/dev/null
+	fi
+	if [ -n "$copy_pid" ]; then
+		kill "$copy_pid" 2>/dev/null
+		wait "$copy_pid" 2>/dev/null
+	fi
 	if [ -n "$prefix" ]; then
 		if [ -x "$top/build/tools/lsw" ]; then
 			timeout 30 env LSW_PREFIX="$prefix" HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
 				"$top/build/tools/lsw" kill >/dev/null 2>&1
 		elif [ -x "${LSW_ROOT:-/opt/lsw/current}/bin/wineserver" ]; then
 			timeout 30 env WINEPREFIX="$prefix" "${LSW_ROOT:-/opt/lsw/current}/bin/wineserver" -k \
+				>/dev/null 2>&1
+		fi
+		if [ -x "${LSW_ROOT:-/opt/lsw/current}/bin/wineserver" ]; then
+			timeout 30 env WINEPREFIX="$prefix" "${LSW_ROOT:-/opt/lsw/current}/bin/wineserver" -w \
 				>/dev/null 2>&1
 		fi
 	fi
@@ -99,24 +109,27 @@ wl_get_png()
 	timeout 10 wl-paste --no-newline --type image/png 2>/dev/null
 }
 
-start_text_copy()
-{
-	printf '%s' "$1" | wl-copy --foreground --type "text/plain;charset=utf-8" >/dev/null 2>&1 &
-	copy_pid=$!
-}
-
-start_png_copy()
-{
-	wl-copy --foreground --type image/png < "$1" >/dev/null 2>&1 &
-	copy_pid=$!
-}
-
 stop_copy()
 {
 	[ -n "$copy_pid" ] || return 0
 	kill "$copy_pid" 2>/dev/null
 	wait "$copy_pid" 2>/dev/null
 	copy_pid=
+}
+
+start_text_copy()
+{
+	printf '%s' "$1" > "$tmp/text.in"
+	stop_copy
+	wl-copy --foreground --type "text/plain;charset=utf-8" < "$tmp/text.in" >/dev/null 2>&1 &
+	copy_pid=$!
+}
+
+start_png_copy()
+{
+	stop_copy
+	wl-copy --foreground --type image/png < "$1" >/dev/null 2>&1 &
+	copy_pid=$!
 }
 
 start_serve()

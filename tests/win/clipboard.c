@@ -10,8 +10,10 @@
  *   clipboard64.exe serve-png FILE MS  holds FILE as the PNG format
  *   clipboard64.exe read-png FILE      waits for PNG bytes equal to FILE
  *   clipboard64.exe serve-html FILE MS holds FILE as the HTML Format fragment
- *   clipboard64.exe read-html FILE     waits for that HTML fragment
- *   clipboard64.exe serve-files MS FILE...  holds a CF_HDROP file list
+ *   clipboard64.exe read-html FILE     waits for that HTML fragment, allowing
+ *                                      the trailing newline that winex11.drv
+ *                                      adds when it imports text/html
+ *   clipboard64.exe serve-files FILE... MS  holds a CF_HDROP file list
  *   clipboard64.exe read-files FILE...      waits for that file list
  *
  * The program uses a message-only window, so the checks of the Win32 clipboard
@@ -597,6 +599,18 @@ static int read_data_file(const char *unix_path, UINT format)
 	return 1;
 }
 
+static BOOL html_fragment_matches(const char *fragment, size_t fragment_size,
+				  const char *expected, size_t expected_size)
+{
+	/* winex11.drv's import_text_html() puts "\n<!--EndFragment-->" after the
+	 * X11 payload and includes that newline in the fragment range.  Accept
+	 * exactly that one trailing newline, then compare the payload itself. */
+	if (fragment_size == expected_size + 1 && fragment[expected_size] == '\n')
+		fragment_size--;
+	return fragment_size == expected_size &&
+	       (!expected_size || !memcmp(fragment, expected, expected_size));
+}
+
 static int read_html_file(const char *unix_path)
 {
 	char *expected, *data;
@@ -619,8 +633,7 @@ static int read_html_file(const char *unix_path)
 				if (handle && (data = GlobalLock(handle))) {
 					got = GlobalSize(handle);
 					if (get_html_fragment(data, got, &fragment, &fragment_size) &&
-					    fragment_size == expected_size &&
-					    (!expected_size || !memcmp(fragment, expected, expected_size)))
+					    html_fragment_matches(fragment, fragment_size, expected, expected_size))
 						match = TRUE;
 					GlobalUnlock(handle);
 				}
@@ -668,7 +681,7 @@ static int read_files(int count, char **unix_paths)
 				if (handle) {
 					drop = (HDROP)handle;
 					got = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
-					if (got == count) {
+					if (got == (UINT)count) {
 						match = TRUE;
 						for (i = 0; i < count; i++) {
 							if (!DragQueryFileW(drop, i, buffer, sizeof(buffer) / sizeof(buffer[0])) ||

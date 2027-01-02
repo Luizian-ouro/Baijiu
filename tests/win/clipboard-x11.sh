@@ -6,7 +6,9 @@
 #
 # Text is tested with either xclip or xsel.  PNG, HTML Format and CF_HDROP file
 # lists need xclip (xsel has no target types) and are skipped when only xsel is
-# present.
+# present.  winex11.drv adds a newline before <!--EndFragment--> when it imports
+# text/html, so the program's read-html accepts that one trailing newline; the
+# Windows-to-X11 HTML direction exports the fragment bytes exactly.
 #
 #   clipboard-x11.sh 64|32
 top=$(cd "$(dirname "$0")/../.." && pwd)
@@ -32,10 +34,21 @@ fi
 work=$(mktemp -d /tmp/lsw-clipboard-x11.XXXXXX) || exit 2
 serve_log=$work/serve.log
 
+stop_put()
+{
+	[ -n "$put_pid" ] || return 0
+	kill "$put_pid" 2>/dev/null
+	wait "$put_pid" 2>/dev/null
+	put_pid=
+}
+
 cleanup()
 {
-	[ -n "$serve_pid" ] && kill "$serve_pid" 2>/dev/null
-	[ -n "$put_pid" ] && kill "$put_pid" 2>/dev/null
+	if [ -n "$serve_pid" ]; then
+		kill "$serve_pid" 2>/dev/null
+		wait "$serve_pid" 2>/dev/null
+	fi
+	stop_put
 	[ -n "$work" ] && rm -rf "$work"
 }
 trap cleanup EXIT
@@ -51,13 +64,24 @@ get_text()
 		timeout 10 xsel --clipboard --output 2>/dev/null
 	fi
 }
-put_text()
+# xclip defaults to forking into the background and xsel to daemonizing, so
+# keep both in the foreground and record the PID of the process that actually
+# owns the selection.
+put_text_file()
 {
+	stop_put
 	if [ "$clip" = xclip ]; then
-		xclip -selection clipboard -i
+		xclip -quiet -selection clipboard -i < "$1" >/dev/null 2>&1 &
 	else
-		xsel --clipboard --input
+		xsel --nodetach --clipboard --input < "$1" >/dev/null 2>&1 &
 	fi
+	put_pid=$!
+}
+xclip_put()
+{	# TYPE FILE
+	stop_put
+	xclip -quiet -selection clipboard -t "$1" -i < "$2" >/dev/null 2>&1 &
+	put_pid=$!
 }
 
 xclip_get()
@@ -105,8 +129,8 @@ from_x11="lsw clipboard $arch from X11"
 to_x11="lsw clipboard $arch to X11"
 
 # an X11 client owns the clipboard, and the Windows program reads it
-printf '%s' "$from_x11" | put_text &
-put_pid=$!
+printf '%s' "$from_x11" > "$work/text.in"
+put_text_file "$work/text.in"
 for _ in $(seq 60); do
 	[ "$(get_text)" = "$from_x11" ] && break
 	sleep 1
@@ -120,6 +144,7 @@ if [ "$(get_text)" = "$from_x11" ]; then
 else
 	fail_msg "$clip did not take the clipboard"
 fi
+stop_put
 
 # the Windows program owns it, and the X11 client reads it
 if start_serve serve "$to_x11"; then
@@ -147,8 +172,7 @@ if [ "$clip" = xclip ]; then
 	html='<b>lsw clipboard '$arch' html</b>'
 
 	# PNG: an X11 client owns the clipboard, and the Windows program reads it
-	xclip -selection clipboard -t image/png -i < "$work/image.png" &
-	put_pid=$!
+	xclip_put image/png "$work/image.png"
 	ok=
 	for _ in $(seq 60); do
 		if xclip_get image/png > "$work/out.png" &&
@@ -167,6 +191,7 @@ if [ "$clip" = xclip ]; then
 	else
 		fail_msg "xclip did not take the PNG clipboard"
 	fi
+	stop_put
 
 	# and the other way
 	if start_serve serve-png "$work/image.png"; then
@@ -188,8 +213,8 @@ if [ "$clip" = xclip ]; then
 	fi
 
 	# HTML Format: an X11 client owns text/html, and the Windows program reads it
-	printf '%s' "$html" | xclip -selection clipboard -t text/html -i &
-	put_pid=$!
+	printf '%s' "$html" > "$work/html.in"
+	xclip_put text/html "$work/html.in"
 	ok=
 	for _ in $(seq 60); do
 		if [ "$(xclip_get text/html)" = "$html" ]; then
@@ -207,8 +232,9 @@ if [ "$clip" = xclip ]; then
 	else
 		fail_msg "xclip did not take the text/html clipboard"
 	fi
+	stop_put
 
-	# and the other way
+	# and the other way: Wine's export_text_html sends the fragment exactly
 	if start_serve serve-html "$work/fragment.html"; then
 		got=
 		for _ in $(seq 60); do
@@ -229,8 +255,7 @@ if [ "$clip" = xclip ]; then
 		printf 'file://%s\r\n' "$one"
 		printf 'file://%s\r\n' "$two"
 	} > "$work/uris.in"
-	xclip -selection clipboard -t text/uri-list -i < "$work/uris.in" &
-	put_pid=$!
+	xclip_put text/uri-list "$work/uris.in"
 	ok=
 	for _ in $(seq 60); do
 		if xclip_get text/uri-list > "$work/uris.out" &&
@@ -249,9 +274,11 @@ if [ "$clip" = xclip ]; then
 	else
 		fail_msg "xclip did not take the text/uri-list clipboard"
 	fi
+	stop_put
 
 	# and the other way: Wine's export_hdrop percent-encodes every byte after
-	# the leading slash of the Unix path
+	# the leading slash of the Unix path; start_serve adds the trailing MS of
+	# serve-files FILE... MS
 	if start_serve serve-files "$one" "$two"; then
 		{
 			printf '%s\r\n' "$(uri_encode "$one")"
