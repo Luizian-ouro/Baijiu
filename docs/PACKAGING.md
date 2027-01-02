@@ -491,5 +491,8 @@ scripts/source-tarball.sh --out build/dist v0.1.1  # a named revision
 
 A bundle carries `LICENSES/`: Baijiu's GPL-2.0 and LGPL-2.1, Wine's
 LGPL-2.1-or-later, DXVK's zlib, vkd3d-proton, dxvk-nvapi, Microsoft's driver
-framework, and the font licences.  Microsoft's own DLLs are not included; they
-are taken from a user's Windows medium with `bju windows-setup`.
+framework, the font licences, and — when the bundle includes the signing-roots
+store — `LICENSE.signing-roots` (CDLA-Permissive-2.0).  Microsoft's own DLLs
+are not included; they are taken from a user's Windows medium with
+`bju windows-setup`.  The system packages install the same licence text as
+`/usr/share/licenses/baijiu/LICENSE.signing-roots`.

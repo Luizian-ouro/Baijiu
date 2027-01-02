@@ -43,6 +43,7 @@ check: module tools test-programs
 	tests/session.sh
 	tests/usb/spin.sh
 	tests/path.sh
+	tests/signing-roots.sh
 	tests/winimage.sh
 	tests/winsetup.sh
 	tests/qemu/run.sh -k $(KVER) -m $(QEMU_MEM) -- tests/kernel/run.sh

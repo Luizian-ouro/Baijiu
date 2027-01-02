@@ -110,7 +110,8 @@ class Root:
         out = prop(CERTIFICATE, certificate)
         limited = {n: d for n, d in self.dates.items() if d}
         if limited:
-            # there is only one date for all usages
+            # Wincrypt has one NOT_BEFORE_DATE for all usages: use the earliest,
+            # which is stricter for the later usage when code< and time< differ
             out += prop(NOT_BEFORE_USAGES, usages(limited))
             out += prop(NOT_BEFORE_DATE, filetime(min(limited.values())))
         if self.until:

@@ -189,6 +189,17 @@ check "the commands are not in baijiu-dkms" sh -c \
 	"! grep 'baijiu-dkms/' '$debian/rules' | grep -q 'usr/bin'"
 check "the licences are put where the Arch package puts them" grep -q \
 	'debian/baijiu/usr/share/licenses/baijiu/LICENSE.LGPL-2.1' "$debian/rules"
+check "the Debian package installs the CDLA licence with the others" grep -q \
+	'install -Dm644 scripts/CDLA-Permissive-2.0.txt debian/baijiu/usr/share/licenses/baijiu/LICENSE.signing-roots' \
+	"$debian/rules"
+check "debian/copyright has a CDLA-Permissive-2.0 licence paragraph" grep -q \
+	'^License: CDLA-Permissive-2.0$' "$debian/copyright"
+check "debian/copyright has the CDLA licence text" grep -q \
+	'A Data Recipient may use, modify, and share the Data' "$debian/copyright"
+check "debian/copyright names the packaged licence path" grep -q \
+	'/usr/share/licenses/baijiu/LICENSE.signing-roots' "$debian/copyright"
+check "debian/copyright says where the Wine tree has the signing-roots licence" grep -q \
+	'/opt/lsw/<version>/share/wine/LICENSE.signing-roots' "$debian/copyright"
 check "the boot resolver unit is installed" grep -q \
 	'packaging/lsw-net-reconcile.service.*usr/lib/systemd/system/lsw-net-reconcile.service' \
 	"$top/scripts/install-module.sh"
@@ -420,6 +431,8 @@ check "it fails when there is no .deb" grep -q 'if-no-files-found: error' "$work
 check "it runs the packaging test" grep -q 'tests/packaging/debian.sh' "$workflow"
 check "it fetches the sources" grep -q 'make fetch' "$workflow"
 check "it builds with dpkg-buildpackage" grep -q 'dpkg-buildpackage -b' "$workflow"
+check "it checks the CDLA licence is in the package" grep -q \
+	'usr/share/licenses/baijiu/LICENSE.signing-roots' "$workflow"
 check "the checkout leaves no token in the tree" grep -q 'persist-credentials: false' "$workflow"
 check "it says how much disk it needs before it starts" grep -q 'the build needs about' "$workflow"
 # The module is the half of the package that compiles against the kernel, and
@@ -515,6 +528,11 @@ for field in makedepends depends; do
 			END { exit !found }' "$top/packaging/arch/PKGBUILD"
 	done
 done
+check "the Arch PKGBUILD lists CDLA-Permissive-2.0 in license" grep -qE \
+	'^license=\(.* CDLA-Permissive-2\.0( |\))' "$top/packaging/arch/PKGBUILD"
+check "the Arch PKGBUILD installs the CDLA licence" grep -q \
+	'install -Dm644 scripts/CDLA-Permissive-2.0.txt "$pkgdir/usr/share/licenses/baijiu/LICENSE.signing-roots"' \
+	"$top/packaging/arch/PKGBUILD"
 
 # The release is what runs all of this, so it has to call the workflow for both
 # flavours and download each artifact by its own name, into a directory:

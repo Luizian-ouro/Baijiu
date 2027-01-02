@@ -41,14 +41,16 @@ install, update and roll it back.
 Its own additions to the Wine series are patches `1153` to `1161` (with `1158` unused), beginning
 with `1153` for `net.allow_l2` and `1154`, which spells out the names of four privileges that
 `icacls` looks up instead of the narrow-string macros it used, because the PE build does not define
-`UNICODE` and clang refuses what gcc would only warn about. Patches from `1162` on are standalone
-fixes backported from upstream LSW after the fork point, followed by the `WinVerifyTrust()` chain,
-time stamp and installer checks (`1196` to `1202`). The roots that vouch for signed programs come
+`UNICODE` and clang refuses what gcc would only warn about. Patches `1162` to `1194` are 33
+standalone fixes backported from upstream LSW after the fork point; `1195` to `1201` are the seven
+`WinVerifyTrust()` chain, time stamp and installer checks. Upstream's `netmsg.dll` test in the
+`netapi32` fix and its `sechost` secret forwarding are left out: this tree has no `netmsg.dll`,
+and the forwarding would only reach `advapi32` stubs. The roots that vouch for signed programs come
 from the Common CA Database: `scripts/signing-roots.txt` pins each by its SHA-256 digest,
-`scripts/fetch-sources.sh` builds `src/dl/signing-roots.sst` from the certificates, and
-`scripts/install-user.sh` installs it with its licence. Everything under `docs/` still says LSW
-where it describes the engine, which is the point: it is the same engine, and LSW's licence and
-copyright notices stay as they are.
+`scripts/fetch-sources.sh` builds `src/dl/signing-roots.sst` from the certificates (even with
+`LSW_NO_ADDONS`), and `scripts/install-user.sh` installs it with its licence. Everything under
+`docs/` still says LSW where it describes the engine, which is the point: it is the same engine, and
+LSW's licence and copyright notices stay as they are.
 
 The engine, LSW, is WSL turned around. A kernel module, `lsw.ko`, gives Windows code
 the kernel services it expects, underneath the Windows user space that Valve's Proton
@@ -734,6 +736,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own; the 14-check list; the `watchdog` check with a fake `/proc` for idle, spinning, stuck, stopped, low-CPU, reused and malformed processes and for bad `LSW_WATCHDOG_SAMPLE_MS` values), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers), `update` smoke, refresh and rollback (fake Wine and `wineboot`: success, failure, timeout, kill, bad and extra output, missing `bin/wine`, failed `wineboot` rolling back switches, source builds and replaced same-version trees, warnings kept, the non-root gate, old versions kept when a prefix `dosdevices` link, `WINEPREFIX`, `LSW_PREFIX`, legacy prefix, a process or a mapped file refers to them, including roots with spaces, newlines and argument-list quoting, and removed when the updater itself runs from the old tree) |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, daemon pid in the start marker, rotation, truncation edge cases, bounding during a synchronous `EXEC` wait, failed rewrite/failed truncation rollback with an `LD_PRELOAD` shim when a C compiler is available, unsafe paths including the /tmp fallback, concurrent starts and service restarts) |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
+| `tests/signing-roots.sh` | `scripts/signing-roots.py` building stores, malformed lists, missing hashes and the offline warning of `scripts/fetch-signing-roots.sh` |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
 | `tests/install.sh` | two versions, `current`, `bju update --check`, broken-copy rollback, fake source-build smoke and rollback, `wineboot` failure rollback and warning, uninstall (in the emulator) |
@@ -766,7 +769,9 @@ Uno Platform under the Apache License 2.0. The list of games in `tools/steam-gam
 license. Wine's header `mi.h` is that of mingw-w64, in the public domain. The list of certificate
 authorities that vouch for signed programs (`signing-roots.sst`) comes from the
 [Common CA Database](https://www.ccadb.org) under the Community Data License Agreement – Permissive –
-Version 2.0 (`scripts/CDLA-Permissive-2.0.txt`, installed as `share/wine/LICENSE.signing-roots`).
+Version 2.0 (`scripts/CDLA-Permissive-2.0.txt`). The packages install its text as
+`/usr/share/licenses/baijiu/LICENSE.signing-roots`; `scripts/install-user.sh` installs it as
+`share/wine/LICENSE.signing-roots` together with the store when the store was built.
 
 Baijiu is a derivative of LSW under the same terms, with LSW's copyright notices kept and the changes
 of this fork recorded in its git history, which is what GPL-2.0 and LGPL-2.1 ask for.

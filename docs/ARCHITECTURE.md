@@ -220,14 +220,16 @@ Wine uses seccomp.
 
 ## Wine (`patches/wine`)
 
-The 1201 patch files apply to the Proton branch named in `scripts/versions.sh`.
+The 1200 patch files apply to the Proton branch named in `scripts/versions.sh`.
 Most of them are small; 12 MB is the twenty patches that take the fixes of Wine 12.0-rc3, and two carry
 the design: 0001, with which `ntdll` keeps synchronization objects in `/dev/lsw`, and 0221, through
 which the server takes its requests.  Of those, 1153 is what `net.allow_l2` turns into, and 1154
 spells out the names of four privileges that `icacls` looks up, because the macros that it used are
 narrow strings where the PE build does not define `UNICODE`, which clang refuses and gcc would only
-warn about.  Patches 1162 to 1195 are standalone fixes backported from upstream LSW after the fork
-point (1186 and 1187 are adapted to this tree's context and imports); 1196 to 1202 are the
+warn about.  Patches 1162 to 1194 are the 33 standalone fixes backported from upstream LSW after the
+fork point (1186 and 1187 are adapted to this tree's context and imports; 1184 omits the test of
+`netmsg.dll`, which this tree does not have).  Upstream's `sechost` secret forwarding is left out
+because it only forwards to `advapi32` stubs here.  Patches 1195 to 1201 are the seven
 `WinVerifyTrust()` chain, time stamp and installer checks described below. `wineserver` opens
 `/dev/lsw` and still creates all objects,
 checks access rights and handles names. `ntdll` caches the file descriptor and
@@ -1220,13 +1222,14 @@ SIDs, it asks as the user of the program for which the thread works.
   The time of the file doesn't matter, since everybody can change it.
 
 Linux distributions only ship the roots for web sites. The ones that Windows trusts for signed code are published in the CCADB, a database that Mozilla runs for all browsers and systems.
-`scripts/signing-roots.txt` names them, each with the SHA-256 of the certificate, and `scripts/fetch-sources.sh` downloads the certificates at build time.
+`scripts/signing-roots.txt` names them, each with the SHA-256 of the certificate, and `scripts/fetch-sources.sh` (through `scripts/fetch-signing-roots.sh`) downloads the certificates at build time, even with `LSW_NO_ADDONS=1`; an offline or failed download only warns and leaves the store absent.
 Only what has one of these hashes gets into `share/wine/signing-roots.sst`. So a change on the server can't add a root, at most one is missing, which gives a warning.
-The list and its licence are distributed with LSW (`scripts/signing-roots.txt`, `scripts/CDLA-Permissive-2.0.txt`), and the built store is installed with the licence text as `share/wine/LICENSE.signing-roots`.
+The list and its licence are distributed with LSW (`scripts/signing-roots.txt`, `scripts/CDLA-Permissive-2.0.txt`). The packages install the licence text as `/usr/share/licenses/baijiu/LICENSE.signing-roots`; `scripts/install-user.sh` installs the built store with the licence text as `share/wine/signing-roots.sst` and `share/wine/LICENSE.signing-roots` when the store was built.
 
 These roots are for signed code and time stamps *only*. They aren't in the store "Root", where a program would find them, and `CertGetCertificateChain()` only trusts them if the caller asks for one of these two purposes and for nothing else.
 A web site with a certificate from one of them is refused. Microsoft restricts some roots, and the list has these conditions, too:
 `until=` a date means that only what has a time stamp from before is valid, `code<` a date that only certificates issued before count. The conditions also apply if the distribution has the root as well.
+The serialized store has one `NOT_BEFORE_DATE` property for both usages; when `code<` and `time<` differ, `Root.serialize()` writes the earlier date, which is stricter for the later usage.
 
 Without the file (it wasn't built in, or the server couldn't be reached) only the roots of the distribution count, and crypt32 says so once with a `fixme`. Many signed programs are not trusted then, but nothing is trusted that shouldn't be.
 An own root goes into the store "Root" of the machine or the user, as on Windows.
