@@ -1098,19 +1098,19 @@ static int spawn_detached(char *const argv[])
 }
 
 /*
- * What a program prints on its standard output, with @status set to its exit
- * status.  Its standard error is left alone, so that a warning reaches the
- * user where it belongs; it must never be merged in, or a package manager
- * that warns on a successful query would have its warning parsed as the
- * answer.
+ * What a program prints, with @status set to its exit status.  Without
+ * @merge_stderr its standard error is left alone, so that a warning reaches
+ * the user where it belongs; a parsed query must never merge it in, or a
+ * package manager that warns on a successful query would have its warning
+ * parsed as the answer.
  */
-static char *capture_tool(char *const argv[], int *status)
+static char *capture_tool_streams(char *const argv[], int *status, int merge_stderr)
 {
 	char chunk[4096], *text = NULL;
 	size_t size = 0;
 	ssize_t n;
-	int fds[2];
-	pid_t pid;
+	int fds[2], wait_status;
+	pid_t pid, reaped;
 
 	if (status)
 		*status = -1;
@@ -1124,28 +1124,57 @@ static char *capture_tool(char *const argv[], int *status)
 	}
 	if (!pid) {
 		dup2(fds[1], 1);
+		if (merge_stderr)
+			dup2(fds[1], 2);
 		close(fds[0]);
 		close(fds[1]);
 		execvp(argv[0], argv);
 		_exit(127);
 	}
 	close(fds[1]);
-	while ((n = read(fds[0], chunk, sizeof(chunk))) > 0) {
-		text = realloc(text, size + n + 1);
-		if (!text)
-			die("out of memory");
-		memcpy(text + size, chunk, n);
-		size += n;
+	for (;;) {
+		n = read(fds[0], chunk, sizeof(chunk));
+		if (n > 0) {
+			text = realloc(text, size + n + 1);
+			if (!text)
+				die("out of memory");
+			memcpy(text + size, chunk, n);
+			size += n;
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else {
+			break;
+		}
 	}
 	close(fds[0]);
-	if (waitpid(pid, &fds[0], 0) == pid && status)
-		*status = WIFEXITED(fds[0]) ? WEXITSTATUS(fds[0]) : -1;
+	do
+		reaped = waitpid(pid, &wait_status, 0);
+	while (reaped < 0 && errno == EINTR);
+	if (reaped == pid && status)
+		*status = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : -1;
 	if (!text)
 		text = calloc(1, 1);
 	if (!text)
 		die("out of memory");
 	text[size] = 0;
 	return text;
+}
+
+/* A parsed query reads only standard output; warnings stay on standard error. */
+static char *capture_tool(char *const argv[], int *status)
+{
+	return capture_tool_streams(argv, status, 0);
+}
+
+/*
+ * What a program prints on both its standard output and its standard error.
+ * Only a report that quotes the tool's own error text as an answer uses this:
+ * "net status" shows why resolvectl could not answer, and a parsed query must
+ * not, or a warning would become the value.
+ */
+static char *capture_tool_with_stderr(char *const argv[], int *status)
+{
+	return capture_tool_streams(argv, status, 1);
 }
 
 static int remove_tree(const char *path)
@@ -2147,7 +2176,8 @@ static void net_dns(void)
 			owned = 1;
 	block = net_resolv_conf_block(conf, sizeof(conf));
 	if (resolvectl)
-		out = capture_tool((char *[]){ (char *)resolvectl, "dns", NULL }, &status);
+		out = capture_tool_with_stderr((char *[]){ (char *)resolvectl, "dns", NULL },
+		                               &status);
 	else
 		out = calloc(1, 1);
 	line = strtok_r(out, "\n", &save);
