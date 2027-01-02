@@ -2814,6 +2814,40 @@ wait "$hold_pid" 2>/dev/null
 update_reset
 update_tree 1.0.0 good
 ln -s 1.0.0 "$upd_root/current"
+python3 -c 'import time; time.sleep(120)' "--dirs=/a,$upd_root/1.0.0" &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -e "/proc/$hold_pid/exe" ] && break
+	sleep 0.1
+done
+update_fake_source 2.0.0
+update_status "a version after a comma-separated argument is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the old tree after a comma-separated argument is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+python3 -c 'import time; time.sleep(120)' "--dirs=/a;$upd_root/1.0.0" &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -e "/proc/$hold_pid/exe" ] && break
+	sleep 0.1
+done
+update_fake_source 2.0.0
+update_status "a version after a semicolon-separated argument is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the old tree after a semicolon-separated argument is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
 ext=$upd/winprefix
 mkdir -p "$ext/drive_c" "$ext/dosdevices"
 ln -s "$upd_root/1.0.0" "$ext/dosdevices/d:"
@@ -2867,6 +2901,28 @@ update_fake_source 2.0.0
 update_status "a version with spaces mapped by a process is kept" 0 \
 	'1\.0\.0 stays: something still uses it' build_update_run
 check "the spaced old tree mapped by a process is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+
+update_reset
+upd_root="$upd/root with"$'\n'"newline"
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+printf 'x' > "$upd_root/1.0.0/mapped file"
+LSW_TEST_MAP="$upd_root/1.0.0/mapped file" python3 -c \
+	'import mmap, os, time; f=open(os.environ["LSW_TEST_MAP"], "rb"); m=mmap.mmap(f.fileno(), 1, access=mmap.ACCESS_READ); time.sleep(120)' &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -s "/proc/$hold_pid/maps" ] && grep -qF '\012' "/proc/$hold_pid/maps" && break
+	sleep 0.1
+done
+check "the maps entry escapes the newline in the root" grep -qF '\012' "/proc/$hold_pid/maps"
+update_fake_source 2.0.0
+update_status "a version with a newline in its root mapped by a process is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the newline-rooted old tree mapped by a process is kept" test -d "$upd_root/1.0.0"
 kill "$hold_pid" 2>/dev/null
 wait "$hold_pid" 2>/dev/null
 upd_root=$upd/lsw
@@ -2924,6 +2980,34 @@ check "a failed source-update rollback does not claim the old version is in use"
 	'! grep -q "1\.0\.0 is still the one in use" "$1"' sh "$upd_out"
 check "the old tree remains after a failed source-update rollback" test \
 	-d "$upd_root/1.0.0"
+
+update_reset
+update_tree 1.0.0 good
+update_tree 1.1.0 good
+ln -s 1.0.0 "$upd_root/current"
+if [ "$(id -u)" = 0 ]; then
+	echo "SKIP read-only prefix switch: running as root"
+else
+	# the smoke test can make its scratch directory, then the target's wine
+	# takes away write access before current is switched
+	cat > "$upd_root/1.1.0/bin/wine" <<EOF
+#!/bin/sh
+chmod a-w "$upd_root"
+echo wine-11.0
+EOF
+	chmod 755 "$upd_root/1.1.0/bin/wine"
+	update_status \
+		"a switch in a read-only prefix fails without claiming a rollback failed" 3 \
+		'cannot point .*current at 1\.1\.0: Permission denied' \
+		update_run "$upd_root" --version 1.1.0
+	chmod u+w "$upd_root"
+	check "the read-only switch left current at the old version" test \
+		"$(readlink "$upd_root/current")" = 1.0.0
+	check "the read-only switch did not claim a rollback failed" sh -c \
+		'! grep -q "rolling back" "$1"' sh "$upd_out"
+	check "the read-only switch did not claim the old version is in use" sh -c \
+		'! grep -q "1\.0\.0 is still the one in use" "$1"' sh "$upd_out"
+fi
 
 update_reset
 mkdir -p "$upd/data/lsw/prefixes/work/drive_c"

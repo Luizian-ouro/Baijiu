@@ -43,17 +43,20 @@ when no runtime prefix links into it through `dosdevices` (the prefixes under
 `$XDG_DATA_HOME/lsw/prefixes`, the legacy `prefix`, `LSW_PREFIX` and `WINEPREFIX`) and no other
 process runs from or mentions it; the updater excludes itself from the process scan, so it can
 remove the tree it was started from, and `/proc/pid/maps` octal escapes are decoded for roots
-with spaces. A prefix refresh stops at the first prefix whose `wineboot -u` exits nonzero, cannot
-be started, is killed or times out; warnings printed while it exits 0 are not a failure.
+with spaces or newlines. A prefix refresh stops at the first prefix whose `wineboot -u` exits
+nonzero, cannot be started, is killed or times out; warnings printed while it exits 0 are not a
+failure.
 On smoke, activation or prefix refresh failure it restores the previous tree (or puts a replaced
 tree of the same version back from aside), restores `current` and removes staging, and only says
 the old version is still in use after the rollback succeeds; if the rollback itself fails it says
 so and still exits nonzero. Prefixes refreshed before the failing one keep whatever their
 `wineboot -u` wrote, since prefix updates are not rolled back and `wineboot -u` is idempotent.
 `bju update --version <v>` runs the same smoke check on an installed version before switching
-`current` to it and switches `current` back if the prefix refresh fails, so a broken tree cannot
-replace the working one. Package-manager installs (`bju install` through apt or pacman, or a
-portable bundle) are outside this path and have no automatic rollback in `bju`.
+`current` to it (which needs write access to the install prefix and, for a system install,
+`/usr/bin`; it runs no install scripts) and switches `current` back if the prefix refresh fails,
+so a broken tree cannot replace the working one. Package-manager installs (`bju install` through
+apt or pacman, or a portable bundle) are outside this path and have no automatic rollback in
+`bju`.
 
 ## Running `.exe` and `.dll` files (`kernel/lsw_binfmt.c`)
 

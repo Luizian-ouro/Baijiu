@@ -133,12 +133,18 @@ static char *data_home(void)
 
 static char *prefixes_home(void)
 {
-	return format("%s/prefixes", data_home());
+	char *data = data_home(), *ret = format("%s/prefixes", data);
+
+	free(data);
+	return ret;
 }
 
 static char *prefix_dir(const char *name)
 {
-	return format("%s/%s", prefixes_home(), name);
+	char *prefixes = prefixes_home(), *ret = format("%s/%s", prefixes, name);
+
+	free(prefixes);
+	return ret;
 }
 
 static int prefix_exists(const char *name)
@@ -3045,23 +3051,48 @@ static char *tree_version(const char *dir)
 
 static int symlink_to(const char *what, const char *where)
 {
-	if (!symlink(what, where))
-		return 0;
-	if (errno != EEXIST)
+	char *tmp = format("%s.tmp-%u", where, (unsigned)getpid());
+	int saved;
+
+	/* through a temporary link so that the old one stays if this fails */
+	if (symlink(what, tmp)) {
+		saved = errno;
+		free(tmp);
+		errno = saved;
 		return -1;
-	unlink(where);
-	return symlink(what, where);
+	}
+	if (rename(tmp, where)) {
+		saved = errno;
+		unlink(tmp);
+		free(tmp);
+		errno = saved;
+		return -1;
+	}
+	free(tmp);
+	return 0;
 }
 
-/* Everything of that version is in place: say that it is the one in use. */
+/*
+ * Everything of that version is in place: say that it is the one in use.
+ * Returns 0 on success, -1 if current itself could not be pointed at version
+ * (the previous link is left as it was), and 1 if current moved but a command
+ * link in /usr/bin could not be updated.  errno describes the failure.
+ */
 static int point_current(const char *prefix, const char *version)
 {
 	char *current = format("%s/current", prefix), *bin = format("%s/current/bin", prefix);
 	char *default_prefix = format("%s", LSW_ROOT);
 	char *slash = strrchr(default_prefix, '/');
-	int ret = 0;
+	int ret = 0, saved = 0;
 
-	ret |= symlink_to(version, current);
+	if (symlink_to(version, current)) {
+		saved = errno;
+		free(default_prefix);
+		free(current);
+		free(bin);
+		errno = saved;
+		return -1;
+	}
 	/* the commands are in /usr/bin only where the installation is the one of
 	 * the running launcher; another prefix is a test or a copy */
 	if (slash && !strcmp(slash, "/current"))
@@ -3072,10 +3103,13 @@ static int point_current(const char *prefix, const char *version)
 		int have_bju = !access(bju, X_OK);
 
 		/* an older version has only lsw: point the new names at it */
-		ret |= symlink_to(have_bju ? bju : lsw, "/usr/bin/bju");
-		ret |= symlink_to(have_bju ? bjus : lsws, "/usr/bin/bju-session");
-		ret |= symlink_to(lsw, "/usr/bin/lsw");
-		ret |= symlink_to(lsws, "/usr/bin/lsw-session");
+		if (symlink_to(have_bju ? bju : lsw, "/usr/bin/bju") ||
+		    symlink_to(have_bju ? bjus : lsws, "/usr/bin/bju-session") ||
+		    symlink_to(lsw, "/usr/bin/lsw") ||
+		    symlink_to(lsws, "/usr/bin/lsw-session")) {
+			ret = 1;
+			saved = errno;
+		}
 		free(bju);
 		free(bjus);
 		free(lsw);
@@ -3084,6 +3118,8 @@ static int point_current(const char *prefix, const char *version)
 	free(default_prefix);
 	free(current);
 	free(bin);
+	if (ret)
+		errno = saved;
 	return ret;
 }
 
@@ -3193,7 +3229,8 @@ static int prefix_uses_tree(const char *prefix, const char *tree, size_t tree_le
 static int path_before_tree(char c)
 {
 	return !c || isspace((unsigned char)c) || c == '=' || c == ':' ||
-	       c == '\'' || c == '"' || c == '(' || c == '[' || c == '{';
+	       c == '\'' || c == '"' || c == '(' || c == '[' || c == '{' ||
+	       c == ',' || c == ';';
 }
 
 static int path_after_tree(char c)
@@ -3623,13 +3660,22 @@ static int refresh_prefixes(void)
 	return ret;
 }
 
+/* Put current back at old; a failure to refresh /usr/bin is only a warning
+ * because the commands there go through current. */
 static int restore_current(const char *prefix, const char *old)
 {
 	if (old) {
-		if (point_current(prefix, old)) {
-			fprintf(stderr, "bju: cannot point %s/current back at %s\n", prefix, old);
+		int ret = point_current(prefix, old), saved;
+
+		saved = errno;
+		if (ret < 0) {
+			fprintf(stderr, "bju: cannot point %s/current back at %s: %s\n",
+				prefix, old, strerror(saved));
 			return -1;
 		}
+		if (ret > 0)
+			fprintf(stderr, "bju: %s/current is back at %s, but the commands in /usr/bin were not updated: %s\n",
+				prefix, old, strerror(saved));
 	} else {
 		char *current = format("%s/current", prefix);
 		int ret = 0;
@@ -3646,7 +3692,7 @@ static int restore_current(const char *prefix, const char *old)
 
 /* Put the previous version tree and current link back after a failure. */
 static int rollback_build(const char *prefix, const char *target, const char *old,
-                          char **backup)
+                          char **backup, int restore)
 {
 	int ret = 0;
 
@@ -3664,7 +3710,7 @@ static int rollback_build(const char *prefix, const char *target, const char *ol
 			*backup = NULL;
 		}
 	}
-	if (restore_current(prefix, old))
+	if (restore && restore_current(prefix, old))
 		ret = -1;
 	return ret;
 }
@@ -3690,6 +3736,10 @@ static int update_build(const char *source, const char *version, const char *wan
 	if (geteuid() && !test_unprivileged_update()) {
 		fprintf(stderr, "bju: updating %s needs root\n", prefix);
 		free(prefix);
+		free(staging);
+		free(built);
+		free(target);
+		free(old);
 		return ENVIRONMENT;
 	}
 	printf("building %s in %s\n", version, staging);
@@ -3740,17 +3790,25 @@ static int update_build(const char *source, const char *version, const char *wan
 		}
 		goto out;
 	}
-	if (point_current(prefix, version)) {
-		int saved = errno;
+	{
+		int pointed = point_current(prefix, version), saved;
 
-		fprintf(stderr, "bju: cannot point %s/current at %s: %s\n", prefix, version,
-			strerror(saved));
-		rollback_build(prefix, target, old, &backup);
-		goto out;
+		saved = errno;
+		if (pointed) {
+			if (pointed < 0)
+				fprintf(stderr, "bju: cannot point %s/current at %s: %s\n",
+					prefix, version, strerror(saved));
+			else
+				fprintf(stderr, "bju: cannot update /usr/bin after pointing %s/current at %s: %s\n",
+					prefix, version, strerror(saved));
+			if (rollback_build(prefix, target, old, &backup, pointed > 0))
+				fprintf(stderr, "bju: rollback failed\n");
+			goto out;
+		}
 	}
 	printf("wineboot in the prefixes:\n");
 	if (refresh_prefixes()) {
-		if (rollback_build(prefix, target, old, &backup))
+		if (rollback_build(prefix, target, old, &backup, 1))
 			fprintf(stderr, "bju: the prefix refresh failed; rollback failed\n");
 		else
 			fprintf(stderr, "bju: the prefix refresh failed; %s is still the one in use\n",
@@ -3785,6 +3843,7 @@ out:
 	free(built);
 	free(target);
 	free(scripts);
+	free(old);
 	free(backup);
 	(void)wanted;
 	return ret;
@@ -3836,17 +3895,31 @@ static int update_command(int check, const char *wanted)
 				return ret;
 			}
 			/* switching to one that is there: a rollback, or back again */
-			if (point_current(prefix, version)) {
-				fprintf(stderr, "bju: cannot point %s/current at %s\n", prefix, version);
-				if (restore_current(prefix, installed))
-					fprintf(stderr, "bju: rolling back to %s failed\n",
-						installed ? installed : "nothing");
-				free(version);
-				free(installed);
-				free(pinned);
-				free(source);
-				free(prefix);
-				return ENVIRONMENT;
+			{
+				int pointed = point_current(prefix, version), saved;
+
+				saved = errno;
+				if (pointed) {
+					if (pointed < 0) {
+						fprintf(stderr, "bju: cannot point %s/current at %s: %s\n",
+							prefix, version, strerror(saved));
+					} else {
+						fprintf(stderr, "bju: cannot update /usr/bin after pointing %s/current at %s: %s\n",
+							prefix, version, strerror(saved));
+						if (restore_current(prefix, installed))
+							fprintf(stderr, "bju: rolling back to %s failed\n",
+								installed ? installed : "nothing");
+						else
+							fprintf(stderr, "bju: the switch failed; %s is still the one in use\n",
+								installed ? installed : "nothing");
+					}
+					free(version);
+					free(installed);
+					free(pinned);
+					free(source);
+					free(prefix);
+					return ENVIRONMENT;
+				}
 			}
 			printf("wineboot in the prefixes:\n");
 			if (refresh_prefixes()) {

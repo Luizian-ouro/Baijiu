@@ -201,9 +201,10 @@ previous `current` and its version directory stay, a newly installed tree is rem
 tree of the same version is put back, staging is removed, and the command prints why and exits
 nonzero; prefixes refreshed before the failure keep what `wineboot` did, and a `wineboot` warning
 that exits 0 is not a failure. A source update needs root because its install scripts write system
-paths; only switching between installed versions (`bju update --version <v>`) does not. The same
-smoke check guards `bju update --version <v>` before it switches to an installed version, and a
-failed prefix refresh switches `current` back. `bju update --check` says whether what is installed
+paths. Switching between installed versions (`bju update --version <v>`) runs no install scripts,
+but it still needs write access to `<prefix>/current` and, for a system install, `/usr/bin`. The
+same smoke check guards `bju update --version <v>` before it switches to an installed version, and
+a failed prefix refresh switches `current` back. `bju update --check` says whether what is installed
 is what the sources pin, and `bju update --version <v>` switches to another version that is
 installed. `sudo make uninstall` removes all of them. This covers source updates and switching
 installed version trees;
