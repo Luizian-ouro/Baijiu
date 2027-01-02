@@ -9,6 +9,7 @@ lsw=$bin/lsw
 status=0
 tmp=$(mktemp -d)
 pids=()
+start_env=()
 fallback=/tmp/lsw-$(id -u)
 fallback_made=0
 
@@ -152,7 +153,7 @@ PY
 # command substitution of the caller waits for.
 start() {	# idle timeout
 	: > "$tmp/session.err"
-	"$session" --prefix "$LSW_PREFIX" --foreground --idle-timeout "$1" \
+	env "${start_env[@]}" "$session" --prefix "$LSW_PREFIX" --foreground --idle-timeout "$1" \
 		</dev/null >/dev/null 2>>"$tmp/session.err" &
 	pid=$!
 	pids+=("$pid")
@@ -450,6 +451,195 @@ for mode in spam-no-newline spam-last-byte-nl spam-long-line spam-partial-last; 
 	stop "$pid"
 	wait "$pid" 2>/dev/null
 done
+rm -f "$LSW_PREFIX/lsw.conf"
+
+# The session bounds the log while it waits for a synchronous EXEC program.
+start 600
+check "exec bound session starts" test -S "$sock"
+cat > "$tmp/exec_bound.py" <<'PY'
+import os, socket, struct, sys
+
+MSG = struct.Struct("=B3xIQQQ")
+sock, path = sys.argv[1:3]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+s.settimeout(10)
+s.connect(sock)
+fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+null = os.open("/dev/null", os.O_RDONLY)
+prog = b"python3 -c 'import sys,time; sys.stderr.write(\"exec-spam\" + \"Z\" * 300000 + \"\\n\"); sys.stderr.flush(); time.sleep(2.0)'"
+args = [b"/bin/sh", b"-c", prog]
+payload = b"".join(a + b"\0" for a in args)
+s.sendmsg([MSG.pack(5, 1, 0, len(args), len(payload)) + payload],
+          [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("=3i", null, fd, fd))])
+reply = s.recv(64)
+assert reply, "no reply from EXEC"
+status = MSG.unpack(reply[:32])[2]
+assert status == 0, status
+PY
+python3 "$tmp/exec_bound.py" "$sock" "$logfile" > "$tmp/exec_bound.out" 2>&1 &
+exec_wait=$!
+check "the EXEC test client started" kill -0 "$exec_wait"
+check "the log is bounded during a synchronous EXEC wait" wait_for_file "$logfile" "log truncated"
+check "the EXEC client is still waiting" kill -0 "$exec_wait"
+wait "$exec_wait"
+exec_rc=$?
+check "the bounded EXEC finishes" test "$exec_rc" = 0
+check "the log stays bounded after the EXEC returns" \
+	sh -c '[ "$(stat -c %s "$1")" -le 262144 ] && grep -q "log truncated" "$1"' sh "$logfile"
+stop "$pid"
+wait "$pid" 2>/dev/null
+
+# A rewrite that fails part-way keeps the old log: the log rewrite saves the
+# bytes it will overwrite and restores them when the write or the truncation
+# fails.  An LD_PRELOAD shim fails the rewrite once (after a partial pwrite or
+# at ftruncate) while a trigger file exists; the same inode stays in place.
+cat > "$tmp/logfail.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static ssize_t (*real_pwrite)(int, const void *, size_t, off_t);
+static int (*real_ftruncate)(int, off_t);
+static int write_phase, failed_once;
+
+static int active(void)
+{
+	const char *t = getenv("LSW_TEST_LOG_TRIGGER");
+
+	return t && *t && access(t, F_OK) == 0;
+}
+
+static const char *mode(void)
+{
+	const char *m = getenv("LSW_TEST_LOG_FAIL");
+
+	return m ? m : "";
+}
+
+static void mark_done(void)
+{
+	const char *d = getenv("LSW_TEST_LOG_DONE");
+
+	if (d && *d) {
+		int fd = open(d, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+		if (fd >= 0)
+			close(fd);
+	}
+}
+
+static int new_content(const char *buf, size_t len)
+{
+	static const char marker[] = "log truncated";
+	size_t n = len < 256 ? len : 256;
+
+	return n >= sizeof(marker) - 1 && memmem(buf, n, marker, sizeof(marker) - 1);
+}
+
+ssize_t pwrite(int fd, const void *buf, size_t len, off_t off)
+{
+	if (!real_pwrite)
+		real_pwrite = dlsym(RTLD_NEXT, "pwrite");
+	if (active() && (write_phase == 1 || new_content(buf, len))) {
+		if (!strcmp(mode(), "write")) {
+			if (!failed_once) {
+				if (write_phase == 0 && len > 1) {
+					ssize_t n = real_pwrite(fd, buf, len / 2, off);
+
+					if (n > 0) {
+						write_phase = 1;
+						return n;
+					}
+				} else if (write_phase == 1) {
+					write_phase = 2;
+					failed_once = 1;
+					mark_done();
+					errno = EIO;
+					return -1;
+				}
+			}
+			errno = EIO;
+			return -1;
+		}
+		if (!strcmp(mode(), "truncate")) {
+			if (!failed_once)
+				return real_pwrite(fd, buf, len, off);
+			errno = EIO;
+			return -1;
+		}
+	}
+	return real_pwrite(fd, buf, len, off);
+}
+
+int ftruncate(int fd, off_t len)
+{
+	struct stat st;
+
+	if (!real_ftruncate)
+		real_ftruncate = dlsym(RTLD_NEXT, "ftruncate");
+	if (active() && !strcmp(mode(), "truncate") && !failed_once &&
+	    !fstat(fd, &st) && len < st.st_size) {
+		failed_once = 1;
+		mark_done();
+		errno = EIO;
+		return -1;
+	}
+	return real_ftruncate(fd, len);
+}
+EOF
+if ${CC:-cc} -shared -fPIC -O2 -Wall -o "$tmp/logfail.so" "$tmp/logfail.c" -ldl 2>"$tmp/logfail.cc.err"; then
+	for failmode in write truncate; do
+		printf '[session]\nboot_command = spam\n' > "$LSW_PREFIX/lsw.conf"
+		: > "$LSW_TEST_LOG"
+		trig=$tmp/trig.$failmode
+		donef=$tmp/done.$failmode
+		rm -f "$trig" "$donef"
+		start_env=(LD_PRELOAD="$tmp/logfail.so" LSW_TEST_LOG_FAIL="$failmode" \
+			LSW_TEST_LOG_TRIGGER="$trig" LSW_TEST_LOG_DONE="$donef")
+		start 600
+		check "$failmode failure session starts" test -S "$sock"
+		check "$failmode writer finished" wait_for_line '^spam done$'
+		cp "$logfile" "$tmp/log.before.$failmode"
+		check "$failmode log is over the cap before the rewrite" \
+			sh -c '[ "$(stat -c %s "$1")" -gt 262144 ]' sh "$logfile"
+		: > "$trig"
+		ask 1 >/dev/null
+		if [ "$failmode" = write ]; then
+			want_err="cannot rewrite the truncated session log; restored its old contents"
+		else
+			want_err="cannot truncate the session log; restored its old contents"
+		fi
+		check "$failmode failure is reported after restoring the old log" \
+			wait_for_file "$tmp/session.err" "$want_err"
+		check "$failmode failure was injected once" test -e "$donef"
+		check "$failmode failed rewrite leaves the old log byte for byte" \
+			cmp -s "$logfile" "$tmp/log.before.$failmode"
+		check "$failmode failed rewrite leaves no truncation marker" \
+			sh -c '! grep -q "log truncated" "$1"' sh "$logfile"
+		rm -f "$trig"
+		ask 1 >/dev/null
+		check "$failmode the next rewrite succeeds" \
+			sh -c 'for i in $(seq 100); do
+				if grep -q "log truncated" "$1"; then exit 0; fi
+				sleep 0.02
+			done
+			exit 1' sh "$logfile"
+		check "$failmode log is bounded after the retry" \
+			sh -c '[ "$(stat -c %s "$1")" -le 262144 ]' sh "$logfile"
+		stop "$pid"
+		wait "$pid" 2>/dev/null
+	done
+	start_env=()
+else
+	echo "SKIP log failure injection checks: could not compile the shim"
+	cat "$tmp/logfail.cc.err" >&2
+	start_env=()
+fi
 rm -f "$LSW_PREFIX/lsw.conf"
 
 # unsafe runtime directories and logs are refused or replaced safely

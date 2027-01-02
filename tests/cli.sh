@@ -288,16 +288,16 @@ check_status "back to the user's" 0 "$lsw" config set net.allow_l2 false
 check_status "version" 0 "$lsw" version
 check "version names the pins" sh -c '"$1" version | grep -q "$2"' sh "$lsw" "$(sed -n 's/^WINE_REV=\([^ 	]*\).*/\1/p' "$top/scripts/versions.sh")"
 check_status "doctor fails without the module" 2 "$lsw" doctor
-check "doctor has one line per check" test "$("$lsw" doctor | wc -l)" = 13
+check "doctor has one line per check" test "$("$lsw" doctor | wc -l)" = 14
 check "every line starts with ok, warn or fail" sh -c '"$1" doctor | awk "\$1 != \"ok\" && \$1 != \"warn\" && \$1 != \"fail\" { exit 1 }"' sh "$lsw"
 check "doctor names every check" sh -c '
 	"$1" doctor | sed "s/^[a-z]* *//; s/:.*//" | sort > "$2/got"
-	printf "%s\n" kernel module signing ftrace dkms hw net vulkan fonts prefix session wineserver dmesg | sort > "$2/want"
+	printf "%s\n" kernel module signing ftrace dkms hw net vulkan fonts prefix session wineserver watchdog dmesg | sort > "$2/want"
 	diff -u "$2/want" "$2/got"' sh "$lsw" "$tmp"
 check "doctor finds what works" sh -c '"$1" doctor | grep -qx "ok   vulkan: Vulkan 1.3"' sh "$lsw"
 check "and what does not" sh -c '"$1" doctor | grep -qF "fail module: no $2:"' sh "$lsw" "$LSW_DEVICE"
 check_status "doctor --json" 2 "$lsw" doctor --json
-check "the JSON has every check" test "$("$lsw" doctor --json | grep -o '"name"' | wc -l)" = 13
+check "the JSON has every check" test "$("$lsw" doctor --json | grep -o '"name"' | wc -l)" = 14
 check "the JSON is one line" test "$("$lsw" doctor --json | wc -l)" = 1
 
 # ---- a helper that hangs --------------------------------------------
@@ -342,7 +342,7 @@ elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
 check "doctor returns promptly when dkms hangs" test "$rc" = 2
 check "doctor reports that dkms did not answer" sh -c \
 	'printf "%s\n" "$1" | grep -qF "dkms did not answer within 1 s"' sh "$out"
-check "and still has one line per check" test "$(printf "%s\n" "$out" | wc -l)" = 13
+check "and still has one line per check" test "$(printf "%s\n" "$out" | wc -l)" = 14
 check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
 check "the hung dkms is killed" sh -c '
 	for p in $(cat "$1"); do
@@ -403,7 +403,7 @@ check "and reports that dkms printed too much output" sh -c \
 	'grep -qF "dkms printed too much output" "$1"' sh "$tmp/flood.out"
 check "with a clear error that names the limit" sh -c \
 	'grep -qF "too much output (limit 4194304 bytes)" "$1"' sh "$tmp/flood.err"
-check "and still has one line per check" test "$(printf "%s\n" "$out" | wc -l)" = 13
+check "and still has one line per check" test "$(printf "%s\n" "$out" | wc -l)" = 14
 check "without running out of memory" sh -c \
 	'! grep -qiF "out of memory" "$1" && ! grep -qiF "out of memory" "$2"' \
 	sh "$tmp/flood.out" "$tmp/flood.err"
@@ -506,7 +506,7 @@ chmod 755 "$tmp/hangmodinfo/modinfo"
 start=$(date +%s%N)
 check "without Secure Boot a hung modinfo is reported, not hidden" sh -c '
 	out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 PATH="$2:$PATH" "$1" doctor 2>&1)
-	[ "$(printf "%s\n" "$out" | wc -l)" = 13 ] &&
+	[ "$(printf "%s\n" "$out" | wc -l)" = 14 ] &&
 	printf "%s\n" "$out" | grep -qF "ok   signing: Secure Boot is off, so lsw.ko need not be signed (modinfo did not answer within 1 s)"' sh "$lsw" "$tmp/hangmodinfo"
 elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
 check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
@@ -675,7 +675,7 @@ module_file signed
 bad_signer=$(printf 'bad\nkey\001"\\')
 check "a control character in the signer stays on one line" sh -c '
 	out=$(LSW_TEST_SIGNER=$2 "$1" doctor)
-	[ "$(printf "%s\n" "$out" | wc -l)" = 13 ] || exit 1
+	[ "$(printf "%s\n" "$out" | wc -l)" = 14 ] || exit 1
 	printf "%s\n" "$out" | grep -qF "signed by \"bad?key?"' sh "$lsw" "$bad_signer"
 check "doctor --json with a control character in the signer is valid JSON" sh -c '
 	out=$(LSW_TEST_SIGNER=$2 "$1" doctor --json)
@@ -691,7 +691,7 @@ assert \"bad?key?\" in s[\"detail\"], s[\"detail\"]
 bad_utf8_signer=$(printf 'bad\377key')
 check "malformed UTF-8 in the signer becomes ? in text" sh -c '
 	out=$(LSW_TEST_SIGNER=$2 "$1" doctor)
-	[ "$(printf "%s\n" "$out" | wc -l)" = 13 ] || exit 1
+	[ "$(printf "%s\n" "$out" | wc -l)" = 14 ] || exit 1
 	printf "%s\n" "$out" | grep -qF "signed by \"bad?key\""
 ' sh "$lsw" "$bad_utf8_signer"
 check "malformed UTF-8 in the signer is valid JSON" sh -c '
@@ -1103,6 +1103,131 @@ text = subprocess.check_output([lsw, "trace", "--sample", "0"], env=env, text=Tr
 assert "warning:" not in text and "sample:" not in text, text
 PY
 check "sample 0 disables sampling and its warnings" python3 "$tmp/check_trace_sample0.py" "$pref" "$lsw" "$fake_proc"
+
+# doctor's watchdog check samples the driver hosts of the prefix like trace:
+# no host is immediate and ok, idle hosts sample for 250 ms by default
+# (LSW_WATCHDOG_SAMPLE_MS overrides it), and spinning/stuck/stopped hosts warn
+# with the same thresholds while a non-driver or a reused pid stays quiet.
+diag_proc=$tmp/diag-proc
+mkdir -p "$diag_proc"
+for fp in 7001 7002 7003 7004; do
+	mkdir -p "$diag_proc/$fp/task/$fp"
+	case $fp in
+	7003) wp=/some/other/prefix ;;
+	*) wp=$pref ;;
+	esac
+	if [ "$fp" = 7004 ]; then
+		printf 'C:\\windows\\system32\\program.exe\0' > "$diag_proc/$fp/cmdline"
+	else
+		printf 'C:\\windows\\system32\\winedevice.exe\0' > "$diag_proc/$fp/cmdline"
+	fi
+	printf 'WINEPREFIX=%s\0' "$wp" > "$diag_proc/$fp/environ"
+done
+fake_stat 7001 winedevice.exe S 10 5 1000 "$diag_proc/7001/stat"
+fake_stat 7001 winedevice.exe S 10 5 1000 "$diag_proc/7001/task/7001/stat"
+fake_stat 7002 winedevice.exe R 0 0 1000 "$diag_proc/7002/stat"
+fake_stat 7002 winedevice.exe R 0 0 1000 "$diag_proc/7002/task/7002/stat"
+fake_stat 7003 winedevice.exe D 1000 0 1000 "$diag_proc/7003/stat"
+fake_stat 7003 winedevice.exe D 1000 0 1000 "$diag_proc/7003/task/7003/stat"
+fake_stat 7004 program.exe R 0 0 1000 "$diag_proc/7004/stat"
+fake_stat 7004 program.exe R 0 0 1000 "$diag_proc/7004/task/7004/stat"
+empty_proc=$tmp/empty-proc
+mkdir -p "$empty_proc"
+cat > "$tmp/check_doctor_watchdog.py" <<'PY'
+import json, sys
+
+path, want_level, *need = sys.argv[1:]
+d = json.load(open(path))
+check = [c for c in d["checks"] if c["name"] == "watchdog"][0]
+assert check["level"] == want_level, check
+for text in need:
+    assert text in check["detail"], (text, check["detail"])
+PY
+out=$(LSW_PROC_ROOT=$empty_proc LSW_PREFIX=$pref "$lsw" doctor --json 2>/dev/null || true)
+printf '%s\n' "$out" > "$tmp/doctor_watchdog.json"
+check "doctor's watchdog check is ok with no driver host" \
+	python3 "$tmp/check_doctor_watchdog.py" "$tmp/doctor_watchdog.json" ok "no driver host"
+out=$(LSW_PROC_ROOT=$diag_proc LSW_PREFIX=$pref "$lsw" doctor 2>/dev/null || true)
+check "doctor's watchdog check samples live driver hosts for 250 ms by default" \
+	sh -c 'printf "%s\n" "$1" | grep -qx "ok   watchdog: 2 driver hosts, none spinning or stuck (250 ms sample)"' sh "$out"
+out=$(LSW_PROC_ROOT=$diag_proc LSW_PREFIX=$pref LSW_WATCHDOG_SAMPLE_MS=100 "$lsw" doctor --json 2>/dev/null || true)
+printf '%s\n' "$out" > "$tmp/doctor_watchdog.json"
+check "the watchdog sample is configurable" \
+	python3 "$tmp/check_doctor_watchdog.py" "$tmp/doctor_watchdog.json" ok "2 driver hosts" "100 ms sample"
+for bad in nope -1 60001; do
+	out=$(LSW_PROC_ROOT=$diag_proc LSW_PREFIX=$pref LSW_WATCHDOG_SAMPLE_MS=$bad \
+		"$lsw" doctor --json 2>/dev/null || true)
+	printf '%s\n' "$out" > "$tmp/doctor_watchdog.json"
+	check "a bad watchdog sample ($bad) is reported safely" \
+		python3 "$tmp/check_doctor_watchdog.py" "$tmp/doctor_watchdog.json" warn \
+		"LSW_WATCHDOG_SAMPLE_MS is not a millisecond count"
+done
+out=$(LSW_PROC_ROOT=$diag_proc LSW_PREFIX=$pref LSW_WATCHDOG_SAMPLE_MS=0 "$lsw" doctor --json 2>/dev/null || true)
+printf '%s\n' "$out" > "$tmp/doctor_watchdog.json"
+check "a zero watchdog sample is reported as disabled" \
+	python3 "$tmp/check_doctor_watchdog.py" "$tmp/doctor_watchdog.json" warn \
+	"sampling is disabled"
+
+diag_run=$tmp/diag-run-proc
+mkdir -p "$diag_run"
+for fp in 7101 7102 7103 7104 7105 7106 7107 7108; do
+	mkdir -p "$diag_run/$fp"
+	printf 'C:\\windows\\system32\\winedevice.exe\0' > "$diag_run/$fp/cmdline"
+	printf 'WINEPREFIX=%s\0' "$pref" > "$diag_run/$fp/environ"
+done
+# the three warned hosts above have no task stat, only the process stat;
+# these five have tasks too
+for fp in 7104 7105 7106 7107 7108; do
+	mkdir -p "$diag_run/$fp/task/$fp"
+done
+diag_sample=1000
+diag_high=$((clk * diag_sample * 95 / 100000))
+diag_low=$((clk * diag_sample * 78 / 100000))
+diag_run_idle() {
+	fake_stat 7101 winedevice.exe R 0 0 1000 "$diag_run/7101/stat"
+	fake_stat 7102 winedevice.exe D 0 0 1000 "$diag_run/7102/stat"
+	fake_stat 7103 winedevice.exe T 0 0 1000 "$diag_run/7103/stat"
+	fake_stat 7104 winedevice.exe R 0 0 1000 "$diag_run/7104/stat"
+	fake_stat 7104 winedevice.exe R 0 0 1000 "$diag_run/7104/task/7104/stat"
+	fake_stat 7105 winedevice.exe S 0 0 1000 "$diag_run/7105/stat"
+	fake_stat 7105 winedevice.exe S 0 0 1000 "$diag_run/7105/task/7105/stat"
+	fake_stat 7106 winedevice.exe D 0 0 1000 "$diag_run/7106/stat"
+	fake_stat 7106 winedevice.exe D 0 0 1000 "$diag_run/7106/task/7106/stat"
+	fake_stat 7107 winedevice.exe D 0 0 1000 "$diag_run/7107/stat"
+	fake_stat 7107 winedevice.exe D 0 0 1000 "$diag_run/7107/task/7107/stat"
+	printf 'not a proc stat\n' > "$diag_run/7108/stat"
+	printf 'not a proc stat\n' > "$diag_run/7108/task/7108/stat"
+}
+diag_run_advance() {
+	fake_stat 7101 winedevice.exe R "$diag_high" 0 1000 "$diag_run/7101/stat"
+	fake_stat 7104 winedevice.exe R "$diag_low" 0 1000 "$diag_run/7104/stat"
+	fake_stat 7104 winedevice.exe R "$diag_low" 0 1000 "$diag_run/7104/task/7104/stat"
+	rm -f "$diag_run/7106/stat"
+	rm -f "$diag_run/7106/task/7106/stat"
+	fake_stat 7107 winedevice.exe R "$diag_high" 0 2000 "$diag_run/7107/stat"
+	fake_stat 7107 winedevice.exe R "$diag_high" 0 2000 "$diag_run/7107/task/7107/stat"
+}
+diag_run_idle
+( sleep 0.5; diag_run_advance ) &
+diag_spike=$!
+out=$(LSW_PROC_ROOT=$diag_run LSW_PREFIX=$pref LSW_WATCHDOG_SAMPLE_MS=$diag_sample \
+	"$lsw" doctor --json 2>/dev/null || true)
+wait "$diag_spike"
+printf '%s\n' "$out" > "$tmp/doctor_watchdog.json"
+check "doctor's watchdog check warns of spinning, stuck and stopped driver hosts" \
+	python3 "$tmp/check_doctor_watchdog.py" "$tmp/doctor_watchdog.json" warn \
+	"driver host 7101" "burning CPU" "driver host 7102" "stuck (state D)" \
+	"driver host 7103" "stopped (state T)"
+check "the watchdog detail keeps the 78% host, idle, exited, reused and bad stat quiet" \
+	sh -c '! printf "%s\n" "$1" | grep -q "7104\|7105\|7106\|7107\|7108"' sh "$out"
+diag_run_idle
+( sleep 0.5; diag_run_advance ) &
+diag_spike=$!
+out=$(LSW_PROC_ROOT=$diag_run LSW_PREFIX=$pref LSW_WATCHDOG_SAMPLE_MS=$diag_sample \
+	"$lsw" doctor 2>/dev/null || true)
+wait "$diag_spike"
+check "the watchdog check has readable text output" \
+	sh -c 'printf "%s\n" "$1" | grep -qE "^warn watchdog: .*driver host 7101: .*burning CPU"' sh "$out"
 # ---- the devices of another machine ---------------------------------
 
 # vhci-hcd is not loaded and usbip is not run for real; a directory that looks
