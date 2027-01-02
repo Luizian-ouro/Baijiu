@@ -2789,17 +2789,47 @@ static int vhci_ready(const char *file, const char *doing, const char *command)
 	return ret;
 }
 
+/* Where usbip-host binds local devices.  LSW_USB_USBIP_HOST names another
+ * directory, or the one that the tests make. */
+static char *usbip_host_dir(void)
+{
+	const char *dir = getenv("LSW_USB_USBIP_HOST");
+
+	return format("%s", dir && *dir ? dir : "/sys/bus/usb/drivers/usbip-host");
+}
+
+/* Say what is missing about the export side, and whether this user may use it. */
+static int usbip_host_ready(const char *file, const char *doing, const char *command)
+{
+	char *dir = usbip_host_dir(), *path = format("%s/%s", dir, file);
+	int ret = OK;
+
+	if (access(dir, F_OK) || access(path, F_OK)) {
+		fprintf(stderr, "bju: the kernel module usbip-host is not loaded; "
+			"load it first: sudo modprobe usbip-host\n");
+		ret = ENVIRONMENT;
+	} else if (access(path, W_OK)) {
+		fprintf(stderr, "bju: %s needs root: sudo %s\n", doing, command);
+		ret = ENVIRONMENT;
+	}
+	free(path);
+	free(dir);
+	return ret;
+}
+
 static void usb_usage(void)
 {
 	fprintf(stderr,
 		"bju: usage: bju usb list [HOST]\n"
 		"           bju usb attach HOST BUSID\n"
 		"           bju usb detach PORT\n"
+		"           bju usb export BUSID\n"
+		"           bju usb unexport BUSID\n"
 		"bju: HOST: export the device with usbipd (usbipd-win on Windows):\n"
 		"bju:   sudo modprobe usbip-host; sudo usbipd -D; usbip list -l;\n"
-		"bju:   sudo usbip bind -b BUSID.  Here: sudo modprobe vhci-hcd, then run\n"
-		"bju:   attach as root.  usbip has no authentication, so use a trusted\n"
-		"bju:   network or a tunnel.\n");
+		"bju:   sudo bju usb export BUSID binds it (unexport unbinds it).  Here:\n"
+		"bju:   sudo modprobe vhci-hcd, then run attach as root.  usbip has no\n"
+		"bju:   authentication, so use a trusted network or a tunnel.\n");
 }
 
 static int usb_command(int argc, char **argv)
@@ -2810,8 +2840,11 @@ static int usb_command(int argc, char **argv)
 	if (argc < 1 ||
 	    (!strcmp(argv[0], "list") && argc > 2) ||
 	    (!strcmp(argv[0], "attach") && argc != 3) ||
-	    (!strcmp(argv[0], "detach") && argc != 2) ||
-	    (strcmp(argv[0], "list") && strcmp(argv[0], "attach") && strcmp(argv[0], "detach"))) {
+	    ((!strcmp(argv[0], "detach") || !strcmp(argv[0], "export") ||
+	      !strcmp(argv[0], "unexport")) && argc != 2) ||
+	    (strcmp(argv[0], "list") && strcmp(argv[0], "attach") &&
+	     strcmp(argv[0], "detach") && strcmp(argv[0], "export") &&
+	     strcmp(argv[0], "unexport"))) {
 		usb_usage();
 		return USAGE_ERROR;
 	}
@@ -2861,6 +2894,34 @@ static int usb_command(int argc, char **argv)
 			return NOT_FOUND;
 		}
 		printf("attached %s from %s\n", argv[2], argv[1]);
+		free(usbip);
+		return OK;
+	}
+
+	if (!strcmp(argv[0], "export") || !strcmp(argv[0], "unexport")) {
+		int exporting = !strcmp(argv[0], "export");
+		char *action = exporting ? "bind" : "unbind";
+		char *command = format("bju usb %s %s", argv[0], argv[1]);
+
+		ret = usbip_host_ready(action,
+				       exporting ? "exporting a device" : "unexporting a device",
+				       command);
+		free(command);
+		if (ret) {
+			free(usbip);
+			return ret;
+		}
+		if (run_tool((char *[]){ usbip, action, "-b", argv[1], NULL })) {
+			if (exporting)
+				fprintf(stderr, "bju: usbip bind failed; is %s a device on this "
+					"machine? see: usbip list -l\n", argv[1]);
+			else
+				fprintf(stderr, "bju: usbip unbind failed; is %s exported here? "
+					"see: usbip list -l\n", argv[1]);
+			free(usbip);
+			return NOT_FOUND;
+		}
+		printf("%s %s\n", exporting ? "exported" : "unexported", argv[1]);
 		free(usbip);
 		return OK;
 	}
@@ -5795,6 +5856,8 @@ static void usage(FILE *out)
 		"                               those that HOST exports with usbipd\n"
 		"       bju usb attach HOST BUSID\n"
 		"       bju usb detach PORT\n"
+		"       bju usb export BUSID    bind a local device to usbip-host (root)\n"
+		"       bju usb unexport BUSID  unbind a local device from usbip-host (root)\n"
 		"       bju kill                end everything running in the prefix\n"
 		"       bju steam install       let Steam run games with LSW\n"
 		"       bju windows-setup medium.iso\n"

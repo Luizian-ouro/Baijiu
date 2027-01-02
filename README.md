@@ -352,6 +352,8 @@ bju trace --channels +relay -- app.exe  run a program with those WINEDEBUG chann
 bju usb list [HOST]                     devices attached here, or those that HOST exports
 bju usb attach HOST BUSID               bring in a device that usbipd exports there
 bju usb detach PORT                     detach an attached device
+bju usb export BUSID                    bind a local device to usbip-host (root; usbipd)
+bju usb unexport BUSID                  unbind a local device from usbip-host (root)
 ```
 
 `LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
