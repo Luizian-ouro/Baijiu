@@ -20,6 +20,7 @@
  *	lsw-net bypass add|del ADDRESS
  *	lsw-net neigh add|del ADDRESS MAC
  *	lsw-net dns [ADDRESS...] [search DOMAIN...]
+ *	lsw-net dns --reconcile
  *	lsw-net capture VERSION
  *	lsw-net frames INDEX
  *	lsw-net divert INDEX
@@ -799,10 +800,13 @@ static int mechanism_id(const char *name)
 static char *tool_env[3];
 static char tool_env_log[PATH_MAX + 32];
 static int tool_status, tool_timed_out, tool_timeout_used;
+static long long tool_deadline_ms;
+static int tool_deadline_active;
 
-/* A resolver that hangs must not hold the driver: after this many seconds it is killed and the
- * next mechanism gets its turn.  Nothing here waits for a person, and resolvectl talks to a
- * daemon over D-Bus, so half a minute is far beyond a slow helper and still bounded. */
+/* A resolver that hangs must not hold the driver: one deadline covers the whole change, so the
+ * helpers (resolvectl dns and domain, then openresolv) share it instead of each getting half a
+ * minute of their own.  Nothing here waits for a person, and resolvectl talks to a daemon over
+ * D-Bus, so half a minute is far beyond a slow helper and still bounded. */
 #define TOOL_TIMEOUT 30
 
 /* The bound for a test that cannot wait half a minute.  It is read with secure_getenv(), like
@@ -821,6 +825,35 @@ static int tool_timeout(void)
 	if (errno || *end || seconds < 1 || seconds > 3600)
 		return TOOL_TIMEOUT;
 	return (int)seconds;
+}
+
+static long long monotonic_ms(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* The one deadline of this dns change. */
+static void tool_deadline_begin(void)
+{
+	int timeout = tool_timeout();
+
+	tool_timeout_used = timeout;
+	tool_deadline_ms = monotonic_ms() + (long long)timeout * 1000;
+	tool_deadline_active = 1;
+}
+
+static int tool_remaining_ms(void)
+{
+	long long remaining = tool_deadline_ms - monotonic_ms();
+
+	if (remaining <= 0)
+		return 0;
+	if (remaining > INT_MAX)
+		return INT_MAX;
+	return (int)remaining;
 }
 
 static char *const *tool_environment(void)
@@ -854,22 +887,31 @@ static void write_input(int fd, const char *input)
 		sigaction(SIGPIPE, &old, NULL);
 }
 
-/* Waits for the helper for at most @seconds.  Returns 1 when it exited, 0 when it was killed,
- * and -1 when the wait itself failed. */
-static int wait_tool(pid_t pid, int *status, int seconds)
+/* Waits for the helper for at most @milliseconds.  Returns 1 when it exited, 0 when it was
+ * killed, and -1 when the wait itself failed. */
+static int wait_tool(pid_t pid, int *status, int milliseconds)
 {
-	struct timespec tick = { 0, 50 * 1000 * 1000 };
-	int i;
+	long long deadline = monotonic_ms() + milliseconds;
+	struct timespec tick;
 
-	for (i = 0; i < seconds * 20; i++) {
+	for (;;) {
 		pid_t done = waitpid(pid, status, WNOHANG);
+		long long left;
 
 		if (done == pid)
 			return 1;
 		if (done == -1 && errno != EINTR)
 			return -1;
+		left = deadline - monotonic_ms();
+		if (left <= 0)
+			break;
+		if (left > 50)
+			left = 50;
+		tick.tv_sec = 0;
+		tick.tv_nsec = (long)(left * 1000 * 1000);
 		nanosleep(&tick, NULL);	/* interrupted: look again */
 	}
+	kill(-pid, SIGKILL);
 	kill(pid, SIGKILL);
 	while (waitpid(pid, status, 0) == -1 && errno == EINTR);
 	return 0;
@@ -878,11 +920,17 @@ static int wait_tool(pid_t pid, int *status, int seconds)
 static int run_tool(const char *path, char *const *args, const char *input)
 {
 	char *const *environment = tool_environment();
-	int pipes[2] = { -1, -1 }, status, waited, timeout = tool_timeout();
+	int pipes[2] = { -1, -1 }, status, waited;
 	pid_t pid;
 
 	tool_timed_out = 0;
-	tool_timeout_used = timeout;
+	if (!tool_deadline_active)
+		tool_deadline_begin();
+	if (tool_remaining_ms() <= 0) {
+		tool_status = -1;
+		tool_timed_out = 1;
+		return ETIMEDOUT;
+	}
 	if (input && pipe2(pipes, O_CLOEXEC))
 		return errno;
 	pid = fork();
@@ -896,6 +944,7 @@ static int run_tool(const char *path, char *const *args, const char *input)
 	if (!pid) {
 		int null;
 
+		setpgid(0, 0);
 		if (input) {
 			dup2(pipes[0], 0);
 			close(pipes[0]);
@@ -916,12 +965,13 @@ static int run_tool(const char *path, char *const *args, const char *input)
 		execve(path, args, environment);
 		_exit(127);
 	}
+	setpgid(pid, pid);
 	if (input) {
 		close(pipes[0]);
 		write_input(pipes[1], input);
 		close(pipes[1]);
 	}
-	waited = wait_tool(pid, &status, timeout);
+	waited = wait_tool(pid, &status, tool_remaining_ms());
 	if (waited < 0) {
 		tool_status = -1;
 		return errno;
@@ -1080,6 +1130,9 @@ static int resolvectl_apply(const char *path, const char *iface, const struct dn
 	if (ret && tool_status >= 0)
 		snprintf(note, nnote, "the name servers are applied, but the search list is not "
 		         "(exit status %d)", tool_status);
+	else if (ret == ETIMEDOUT && tool_timed_out)
+		snprintf(note, nnote, "the name servers are applied, but the search list is not "
+		         "(resolvectl did not finish within %d s)", tool_timeout_used);
 	else if (ret)
 		snprintf(note, nnote, "the name servers are applied, but the search list is not");
 	return 0;
@@ -1551,6 +1604,119 @@ static int reconcile_block(const char *state, const char *conf, char *note, size
 	return direct_recompute(state, conf, note, nnote);
 }
 
+/* Whether any adapter has a record in @state.  A valid record is a live owner: the boot
+ * cleanup leaves the block alone and lets the next change of the resolver reconcile it. */
+static int records_present(const char *state)
+{
+	DIR *dir;
+	struct dirent *entry;
+	int found = 0;
+
+	if (!state[0] || !(dir = opendir(state)))
+		return 0;
+	while (!found && (entry = readdir(dir))) {
+		struct dns_record record;
+		const char *iface;
+
+		if (strncmp(entry->d_name, "if-", 3) ||
+		    !valid_interface_name(iface = entry->d_name + 3))
+			continue;
+		if (record_read(state, iface, &record))
+			found = 1;
+	}
+	closedir(dir);
+	return found;
+}
+
+/* A state directory of another uid is as live as our own.  The boot cleanup runs as root,
+ * while the adapters are recorded under the uid of the user that started the driver. */
+static int other_records_under(const char *base, const char *subdir)
+{
+	DIR *dir;
+	struct dirent *entry;
+	int found = 0;
+
+	if (!(dir = opendir(base)))
+		return 0;
+	while (!found && (entry = readdir(dir))) {
+		char path[PATH_MAX];
+
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s/%s", base, entry->d_name, subdir);
+		found = records_present(path);
+	}
+	closedir(dir);
+	return found;
+}
+
+static int tmp_records_present(void)
+{
+	DIR *dir;
+	struct dirent *entry;
+	int found = 0;
+
+	if (!(dir = opendir("/tmp")))
+		return 0;
+	while (!found && (entry = readdir(dir))) {
+		char path[PATH_MAX], *end;
+		struct stat st;
+		unsigned long uid;
+
+		if (strncmp(entry->d_name, "lsw-net-dns-", 12))
+			continue;
+		errno = 0;
+		uid = strtoul(entry->d_name + 12, &end, 10);
+		if (errno || *end || !*end)
+			continue;
+		snprintf(path, sizeof(path), "/tmp/%s", entry->d_name);
+		if (lstat(path, &st) || !S_ISDIR(st.st_mode) || st.st_uid != (uid_t)uid)
+			continue;
+		found = records_present(path);
+	}
+	closedir(dir);
+	return found;
+}
+
+/* Live records anywhere that this program keeps them.  An explicit state directory is the
+ * whole world for a test, as it is for the helper that wrote the block. */
+static int any_records(const char *own)
+{
+	const char *override = secure_getenv("LSW_NET_STATE_DIR");
+
+	if (override)
+		return records_present(own);
+	if (records_present(own))
+		return 1;
+	if (other_records_under("/run/lsw", "net-dns"))
+		return 1;
+	if (other_records_under("/run/user", "lsw/net-dns"))
+		return 1;
+	return tmp_records_present();
+}
+
+/* Boot-time cleanup of a block whose records are gone with /run: it runs from a systemd unit
+ * before any adapter exists.  It removes only exact, complete marker blocks from a regular file
+ * (the security checks of direct_recompute); a file with live records is left alone, and so is
+ * one with nothing of ours in it. */
+static int dns_reconcile(void)
+{
+	char state[PATH_MAX], conf[PATH_MAX], note[DNS_REASON];
+	int ret;
+
+	resolv_conf_path(conf, sizeof(conf));
+	if (!block_present(conf))
+		return 0;
+	if (!state_dir(state, sizeof(state)))
+		state[0] = 0;
+	if (state[0] && any_records(state))
+		return 0;
+	ret = direct_recompute(state, conf, note, sizeof(note));
+	if (ret)
+		fprintf(stderr, "bju-net: %s\n", note);
+	return ret;
+}
+
 static int dns_remove(const char *iface, const char *state, const char *conf, int previous,
                       char *note, size_t nnote)
 {
@@ -1621,10 +1787,13 @@ static int set_dns(int argc, char **argv)
 	struct dns_record previous;
 	int has_previous, remove, ret, applied = 0, chosen = DNS_NONE, last = ENOTSUP;
 
+	if (argc == 1 && !strcmp(argv[0], "--reconcile"))
+		return dns_reconcile();
 	if (!parse_dns_arguments(argc, argv, &cfg))
 		return usage();
 	if (dns_interface_name(iface, sizeof(iface)))
 		return usage();
+	tool_deadline_begin();
 	if (!state_dir(state, sizeof(state)))
 		state[0] = 0;
 	resolv_conf_path(conf, sizeof(conf));

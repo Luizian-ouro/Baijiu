@@ -325,6 +325,96 @@ check_text "status names the mechanism the record has" \
 	'lsw0: 10.2.2.2 via systemd-resolved (resolvectl)' "$tmp/status"
 check_no_text "and no longer warns" 'marked block that no adapter owns' "$tmp/status"
 
+# ---- a boot reconcile of a block whose records are gone ---------------
+#
+# The block outlives a reboot while the records under /run do not.  A boot
+# unit calls "bju-net dns --reconcile": it removes only a complete block of
+# the exact markers from a regular file, leaves live records alone, and never
+# rewrites a file that has nothing of ours in it.
+
+reset
+resolvectl_gone
+resolvconf_gone
+printf '# the resolver of the system\nnameserver 9.9.9.9\noptions edns0\n' > "$tmp/plain.conf"
+cp "$tmp/plain.conf" "$tmp/resolv.conf"
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+	>> "$tmp/resolv.conf"
+rm -rf "$tmp/state"
+mkdir -p "$tmp/state"
+check_status "the boot reconcile removes a stale block without records" 0 \
+	"$net" dns --reconcile
+check "and leaves the rest of the file exactly" cmp "$tmp/plain.conf" "$tmp/resolv.conf"
+
+# another program's markers are not ours, even if they use our words
+reset
+resolvectl_gone
+resolvconf_gone
+printf 'search example\n# BEGIN lsw-something-else\nnameserver 10.4.4.4\n# END lsw\n# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.5.5.5\n# END lsw\noptions edns0\n' \
+	> "$tmp/foreign-boot.conf"
+printf 'search example\n# BEGIN lsw-something-else\nnameserver 10.4.4.4\n# END lsw\noptions edns0\n' \
+	> "$tmp/foreign-boot.want"
+export LSW_NET_RESOLV_CONF=$tmp/foreign-boot.conf
+check_status "the boot reconcile removes only the block of our markers" 0 \
+	"$net" dns --reconcile
+check "and keeps another program's block" cmp "$tmp/foreign-boot.want" \
+	"$tmp/foreign-boot.conf"
+
+# a file with only another program's markers is not rewritten at all
+resolvectl_gone
+resolvconf_gone
+printf '# BEGIN lsw-something-else\nnameserver 10.4.4.4\n# END lsw\n' > "$tmp/foreign-only.conf"
+cp "$tmp/foreign-only.conf" "$tmp/foreign-only.want"
+ino=$(stat -c %i "$tmp/foreign-only.conf")
+export LSW_NET_RESOLV_CONF=$tmp/foreign-only.conf
+check_status "the boot reconcile leaves a file of another program untouched" 0 \
+	"$net" dns --reconcile
+check "not even replaced by a copy" test "$(stat -c %i "$tmp/foreign-only.conf")" = "$ino"
+check "and unchanged byte for byte" cmp "$tmp/foreign-only.want" "$tmp/foreign-only.conf"
+
+# live records mean the adapters of this boot own the block
+reset
+resolvectl_ok
+resolvconf_gone
+check_status "an adapter applies through resolvectl" 0 "$net" dns 10.2.2.2
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.9.9.9\n# END lsw\n' \
+	>> "$tmp/resolv.conf"
+cp "$tmp/resolv.conf" "$tmp/live.want"
+check_status "the boot reconcile skips while records are live" 0 "$net" dns --reconcile
+check "and leaves the block where it is" cmp "$tmp/live.want" "$tmp/resolv.conf"
+
+# a file with no block of ours must not be rewritten, even without records
+reset
+resolvectl_gone
+resolvconf_gone
+printf '# another resolver\nnameserver 9.9.9.9\n' > "$tmp/no-block.conf"
+ino=$(stat -c %i "$tmp/no-block.conf")
+export LSW_NET_RESOLV_CONF=$tmp/no-block.conf
+check_status "the boot reconcile has nothing to do without a block" 0 \
+	"$net" dns --reconcile
+check "so it does not rewrite the file" test "$(stat -c %i "$tmp/no-block.conf")" = "$ino"
+
+reset
+resolvectl_gone
+resolvconf_gone
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+	> "$tmp/boot-target"
+cp "$tmp/boot-target" "$tmp/boot-target.orig"
+ln -s "$tmp/boot-target" "$tmp/boot-link.conf"
+export LSW_NET_RESOLV_CONF=$tmp/boot-link.conf
+check_status "the boot reconcile refuses a symbolic link" 95 \
+	"$net" dns --reconcile
+check "the link is still a link" test -L "$tmp/boot-link.conf"
+check "and its target is untouched" cmp "$tmp/boot-target.orig" "$tmp/boot-target"
+
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n' \
+	> "$tmp/boot-damaged.conf"
+cp "$tmp/boot-damaged.conf" "$tmp/boot-damaged.want"
+export LSW_NET_RESOLV_CONF=$tmp/boot-damaged.conf
+check_status "the boot reconcile refuses an incomplete block" 22 \
+	"$net" dns --reconcile
+check "and leaves the damaged file unchanged" cmp "$tmp/boot-damaged.want" "$tmp/boot-damaged.conf"
+export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
 # ---- lines that only look like the markers of the block ---------------
 #
 # The block is the exact lines that this program writes.  Another program may
@@ -396,6 +486,80 @@ check_text "the record says how long it waited" 'did not finish within 1 s' \
 	"$tmp/state/if-lsw0"
 check "and the link is left alone" test -L "$tmp/slow-link.conf"
 export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
+# ---- one deadline for all the helpers of a change --------------------
+#
+# The wait is for the whole dns change, not for each helper start: a second
+# mechanism or the domain of resolvectl gets only the time that is left.  The
+# helpers are killed with their process group, and the file fallback still
+# runs after the deadline.
+
+reset
+resolvectl_gone
+resolvconf_gone
+cp "$tmp/resolv.conf" "$tmp/original"
+cat > "$tmp/slow-both-resolvectl" <<'EOF'
+#!/bin/sh
+sleep 30 &
+echo $! >> "$LSW_NET_TEST_LOG.slow.pids"
+wait
+EOF
+cat > "$tmp/slow-both-resolvconf" <<'EOF'
+#!/bin/sh
+sleep 30 &
+echo $! >> "$LSW_NET_TEST_LOG.slow.pids"
+wait
+EOF
+chmod 755 "$tmp/slow-both-resolvectl" "$tmp/slow-both-resolvconf"
+: > "$tmp/log.slow.pids"
+start=$(date +%s%N)
+check_status "two hung helpers share one deadline" 0 \
+	env LSW_NET_TOOL_TIMEOUT=2 LSW_NET_RESOLVECTL="$tmp/slow-both-resolvectl" \
+	LSW_NET_RESOLVCONF="$tmp/slow-both-resolvconf" "$net" dns 10.3.3.3
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "the total is near the deadline, not one per helper" test "$elapsed_ms" -lt 3500
+check_line "and the marked block still takes the server" 'nameserver 10.3.3.3' "$tmp/resolv.conf"
+check "the helpers were killed, not left behind" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.slow.pids"
+
+# resolvectl's dns and domain commands share the same deadline: a slow dns
+# succeeds, and the domain that hangs afterwards only gets what is left.
+reset
+resolvectl_gone
+resolvconf_gone
+cat > "$tmp/slow-domain-resolvectl" <<'EOF'
+#!/bin/sh
+if [ "$1" = dns ]; then
+	sleep 1.5
+	exit 0
+fi
+if [ "$1" = domain ]; then
+	sleep 30 &
+	echo $! >> "$LSW_NET_TEST_LOG.domain.pids"
+	wait
+fi
+exit 1
+EOF
+chmod 755 "$tmp/slow-domain-resolvectl"
+: > "$tmp/log.domain.pids"
+start=$(date +%s%N)
+check_status "resolvectl dns and domain share the deadline" 0 \
+	env LSW_NET_TOOL_TIMEOUT=2 LSW_NET_RESOLVECTL="$tmp/slow-domain-resolvectl" \
+	LSW_NET_RESOLVCONF=$tmp/no-resolvconf "$net" dns 10.10.10.10 search example.test
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "and the whole change stays near the deadline" test "$elapsed_ms" -lt 3000
+check_line "the servers were applied through resolvectl" 'mechanism=resolvectl' \
+	"$tmp/state/if-lsw0"
+check_text "the search list note says the domain timed out" \
+	'resolvectl did not finish within 2 s' "$tmp/state/if-lsw0"
+check "the hung domain helper was killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.domain.pids"
 
 # ---- a clear that has no record to go by -----------------------------
 #

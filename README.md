@@ -350,6 +350,8 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_WINED3D=1` | Direct3D on OpenGL (Wine's) instead of Vulkan |
 | `LSW_SESSION=0` | do not join the session of the prefix |
 | `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
+| `LSW_NET_TOOL_TIMEOUT=SECONDS` | the overall deadline (default 30 s) for the resolver helpers (`resolvectl`, `resolvconf`) of one `bju-net dns` change; for tests |
+| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for a helper that `bju net status`, `bju doctor`, package and firmware queries capture; for tests |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 
 `LSW_DEVICE` moves the device node that `bju status`, `bju version` and `bju doctor` open; it is
@@ -459,7 +461,11 @@ sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep /opt/lsw/current/bin/bju-net
 `sudo make install NET_GROUP=lsw-net` does the last two, and later versions keep it. **Members of the group,
 and every Windows program that they run, can then read and change the traffic of this machine and send it where they
 want**, as anybody can who installs a VPN client or a packet filter. They can't change the interfaces that Linux has
-itself. Name servers that a VPN brings along are used where systemd-resolved is in charge of them.
+itself. Name servers that a VPN brings along are applied through systemd-resolved's `resolvectl`, openresolv's
+`resolvconf`, or a marked block of `/etc/resolv.conf`; one deadline bounds all the helpers of a change, and
+a helper that does not finish is killed. The marked block is removed when the last adapter goes and at boot
+by `lsw-net-reconcile.service` (or `bju-net dns --reconcile`) when the volatile records did not survive a
+reboot; it skips files that have live records, symbolic links and incomplete blocks.
 
 WireGuard for Windows and its own driver work, too, with the encryption and the sockets in the driver as on Windows, and so does OpenVPN's
 for data channel offload, which is several times as fast as OpenVPN with TAP. (On Linux, the WireGuard

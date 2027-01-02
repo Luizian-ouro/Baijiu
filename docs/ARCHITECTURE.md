@@ -1222,8 +1222,19 @@ applies them with `lsw-net`:
   the server, and adds a route that says so.
 * `ndis.sys` has a DHCP client of its own for Ethernet adapters, because adapters like that of OpenVPN bring a
   DHCP server along that answers nobody but Windows.
-* Name servers go to systemd-resolved, for the interface. If there is a route to everything through the interface, all
-  names are asked there. Without systemd-resolved they are only shown.
+* Name servers go to systemd-resolved through `resolvectl` (`dns` and `domain`), then openresolv through
+  `resolvconf -a lsw.IF`, then a marked block of `/etc/resolv.conf`. If there is a route to everything through the
+  interface, all names are asked there (`~.`). One monotonic deadline (30 s; `LSW_NET_TOOL_TIMEOUT` lowers it for
+  tests) covers the whole change, so a hotel or VPN resolver that hangs cannot multiply the wait by the number of
+  helper calls; a helper that runs out of time is killed with its process group and the next mechanism is tried.
+* What each adapter wants is recorded under `/run/lsw/<uid>/net-dns` (or the runtime directory or `/tmp` when that
+  is not writable). Every change recomputes the marked block from those records; with none left, the block is removed
+  without touching other entries or reordering the file. The records do not survive a reboot, so the packages install
+  `lsw-net-reconcile.service` in `sysinit.target`, which runs `bju-net dns --reconcile`: it removes only a complete
+  block of the exact markers from a regular file when no live record exists, and refuses symbolic links and damaged
+  blocks. `bju net status` reports the mechanism in use and warns about a block no record owns. Every helper that
+  `bju` captures (for `net status`, `doctor`, package and firmware queries) is bounded by `LSW_TOOL_TIMEOUT` (10 s),
+  killed with its process group on timeout, and reported as not answering in the text and JSON output.
 
 Protocol drivers, such as the ones of WinPcap, bind to network adapters. The adapters that they find are the Ethernet
 interfaces of Linux, whose drivers have nothing to do with Windows. So `ndis.sys` answers what a driver asks of its adapter (the

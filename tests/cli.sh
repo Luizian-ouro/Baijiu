@@ -288,6 +288,65 @@ check_status "doctor --json" 2 "$lsw" doctor --json
 check "the JSON has every check" test "$("$lsw" doctor --json | grep -o '"name"' | wc -l)" = 13
 check "the JSON is one line" test "$("$lsw" doctor --json | wc -l)" = 1
 
+# ---- a helper that hangs --------------------------------------------
+#
+# capture_tool bounds every helper that a report runs; the bound is one
+# LSW_TOOL_TIMEOUT for the test, the helper and its children are killed, and
+# the report says that it did not answer instead of hanging.
+
+mkdir -p "$tmp/hangbin" "$tmp/net-state"
+cat > "$tmp/sleepy-tool" <<'EOF'
+#!/bin/sh
+sleep 30 &
+echo $! >> "$LSW_TEST_LOG.hang.pids"
+wait
+EOF
+chmod 755 "$tmp/sleepy-tool"
+cp "$tmp/sleepy-tool" "$tmp/hangbin/dkms"
+chmod 755 "$tmp/hangbin/dkms"
+printf '# the resolver of the test\nnameserver 9.9.9.9\n' > "$tmp/net-resolv.conf"
+: > "$tmp/log.hang.pids"
+start=$(date +%s%N)
+out=$(env LSW_TOOL_TIMEOUT=1 LSW_NET_RESOLVECTL="$tmp/sleepy-tool" \
+	LSW_NET_STATE_DIR="$tmp/net-state" LSW_NET_RESOLV_CONF="$tmp/net-resolv.conf" \
+	LSW_NET_RESOLVCONF="$tmp/no-resolvconf" "$lsw" net status 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "net status returns when resolvectl hangs" test "$rc" = 0
+check "and says resolvectl did not answer" sh -c \
+	'printf "%s\n" "$1" | grep -qF "resolvectl did not answer within 1 s"' sh "$out"
+check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
+check "the hung resolvectl is killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.hang.pids"
+
+: > "$tmp/log.hang.pids"
+start=$(date +%s%N)
+out=$(env LSW_TOOL_TIMEOUT=1 PATH="$tmp/hangbin:$PATH" "$lsw" doctor 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "doctor returns promptly when dkms hangs" test "$rc" = 2
+check "doctor reports that dkms did not answer" sh -c \
+	'printf "%s\n" "$1" | grep -qF "dkms did not answer within 1 s"' sh "$out"
+check "and still has one line per check" test "$(printf "%s\n" "$out" | wc -l)" = 13
+check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
+check "the hung dkms is killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.hang.pids"
+
+out=$(env LSW_TOOL_TIMEOUT=1 PATH="$tmp/hangbin:$PATH" "$lsw" doctor --json 2>/dev/null)
+check "doctor --json reports the timeout too" sh -c '
+	printf "%s\n" "$1" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+s = [c for c in d[\"checks\"] if c[\"name\"] == \"dkms\"][0]
+assert \"did not answer within 1 s\" in s[\"detail\"], s[\"detail\"]
+"' sh "$out"
+
 # ---- Secure Boot and the signature of the module --------------------
 
 # doctor reads the EFI variables, the tree of modules, the lockdown file and

@@ -20,6 +20,8 @@
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +36,7 @@
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../include/uapi/lsw.h"
@@ -1097,24 +1100,92 @@ static int spawn_detached(char *const argv[])
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+#define CAPTURE_TIMEOUT 10
+
+/* Whether the last capture_tool() ran out of time, and the limit it used. */
+static int capture_timed_out, capture_timeout_used;
+
+static int capture_timeout(void)
+{
+	const char *value = getenv("LSW_TOOL_TIMEOUT");
+	char *end;
+	long seconds;
+
+	if (!value || !*value || strlen(value) >= 8)
+		return CAPTURE_TIMEOUT;
+	errno = 0;
+	seconds = strtol(value, &end, 10);
+	if (errno || *end || seconds < 1 || seconds > 3600)
+		return CAPTURE_TIMEOUT;
+	return (int)seconds;
+}
+
+static long long monotonic_ms(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void capture_append(char **text, size_t *size, const char *chunk, size_t n)
+{
+	char *grown = realloc(*text, *size + n + 1);
+
+	if (!grown)
+		die("out of memory");
+	memcpy(grown + *size, chunk, n);
+	*size += n;
+	grown[*size] = 0;
+	*text = grown;
+}
+
+/* Read what the pipe holds without waiting. */
+static void capture_drain(int fd, char **text, size_t *size, int *eof)
+{
+	char chunk[4096];
+	ssize_t n;
+
+	while (!*eof) {
+		n = read(fd, chunk, sizeof(chunk));
+		if (n > 0)
+			capture_append(text, size, chunk, (size_t)n);
+		else if (!n)
+			*eof = 1;
+		else if (errno == EINTR)
+			continue;
+		else if (errno == EAGAIN || errno == EWOULDBLOCK)
+			break;
+		else
+			*eof = 1;
+	}
+}
+
 /*
  * What a program prints on its standard output, with @status set to its exit
  * status.  Its standard error is left alone, so that a warning reaches the
  * user where it belongs; it must never be merged in, or a package manager
  * that warns on a successful query would have its warning parsed as the
  * answer.
+ *
+ * A helper that does not finish in time is killed with its process group and
+ * reaped, so that a wedged resolver, package manager or firmware tool cannot
+ * hold a command for ever.  LSW_TOOL_TIMEOUT lowers the bound for a test.
  */
 static char *capture_tool(char *const argv[], int *status)
 {
-	char chunk[4096], *text = NULL;
+	char *text = NULL;
 	size_t size = 0;
-	ssize_t n;
-	int fds[2];
+	int fds[2], child_status = -1, timeout = capture_timeout();
+	int exited = 0, eof = 0, timed_out = 0;
+	long long deadline;
 	pid_t pid;
 
+	capture_timed_out = 0;
+	capture_timeout_used = timeout;
 	if (status)
 		*status = -1;
-	if (pipe(fds))
+	if (pipe2(fds, O_CLOEXEC))
 		return NULL;
 	pid = fork();
 	if (pid < 0) {
@@ -1123,23 +1194,68 @@ static char *capture_tool(char *const argv[], int *status)
 		return NULL;
 	}
 	if (!pid) {
-		dup2(fds[1], 1);
+		setpgid(0, 0);
+		dup2(fds[1], STDOUT_FILENO);
 		close(fds[0]);
-		close(fds[1]);
+		if (fds[1] != STDOUT_FILENO)
+			close(fds[1]);
 		execvp(argv[0], argv);
 		_exit(127);
 	}
+	setpgid(pid, pid);
 	close(fds[1]);
-	while ((n = read(fds[0], chunk, sizeof(chunk))) > 0) {
-		text = realloc(text, size + n + 1);
-		if (!text)
-			die("out of memory");
-		memcpy(text + size, chunk, n);
-		size += n;
+	fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+	deadline = monotonic_ms() + (long long)timeout * 1000;
+	for (;;) {
+		long long now, left;
+		int slice;
+
+		capture_drain(fds[0], &text, &size, &eof);
+		if (!exited) {
+			pid_t done = waitpid(pid, &child_status, WNOHANG);
+
+			if (done == pid) {
+				exited = 1;
+				capture_drain(fds[0], &text, &size, &eof);
+				break;
+			}
+			if (done == -1 && errno != EINTR) {
+				child_status = -1;
+				exited = 1;
+				break;
+			}
+		}
+		now = monotonic_ms();
+		if (now >= deadline) {
+			timed_out = 1;
+			break;
+		}
+		left = deadline - now;
+		slice = left > 50 ? 50 : (int)left;
+		if (!eof) {
+			struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
+
+			poll(&pfd, 1, slice);
+		} else {
+			struct timespec tick = { slice / 1000, (slice % 1000) * 1000000L };
+
+			nanosleep(&tick, NULL);
+		}
+	}
+	if (timed_out) {
+		capture_timed_out = 1;
+		kill(-pid, SIGKILL);
+		kill(pid, SIGKILL);
+		while (waitpid(pid, &child_status, 0) == -1 && errno == EINTR);
 	}
 	close(fds[0]);
-	if (waitpid(pid, &fds[0], 0) == pid && status)
-		*status = WIFEXITED(fds[0]) ? WEXITSTATUS(fds[0]) : -1;
+	if (timed_out) {
+		free(text);
+		text = NULL;
+		size = 0;
+	}
+	if (status)
+		*status = exited && WIFEXITED(child_status) ? WEXITSTATUS(child_status) : -1;
 	if (!text)
 		text = calloc(1, 1);
 	if (!text)
@@ -1797,7 +1913,9 @@ static void net_interfaces(void)
 			printf("  %s mtu %s", entry->d_name, mtu);
 			out = capture_tool((char *[]){ "ip", "-o", "addr", "show", "dev",
 						       entry->d_name, NULL }, NULL);
-			{
+			if (capture_timed_out) {
+				printf(" (ip did not answer within %d s)", capture_timeout_used);
+			} else {
 				char *save = NULL, *token = strtok_r(out, " \t\n", &save);
 
 				while (token) {
@@ -1826,9 +1944,15 @@ static void net_interfaces(void)
 static void net_routes(void)
 {
 	char *out = capture_tool((char *[]){ "ip", "-o", "route", "show", NULL }, NULL);
-	char *save = NULL, *line = strtok_r(out, "\n", &save);
+	char *save = NULL, *line;
 	int found = 0;
 
+	if (capture_timed_out) {
+		printf("  (ip did not answer within %d s)\n", capture_timeout_used);
+		free(out);
+		return;
+	}
+	line = strtok_r(out, "\n", &save);
 	while (line) {
 		if (strstr(line, "dev lsw") || strstr(line, "proto 76")) {
 			/* the name of the interface is not part of what a reader of this needs */
@@ -2140,16 +2264,21 @@ static void net_dns(void)
 	char *out;
 	char *save = NULL, *line;
 	int status = -1, found = 0, count, i, block, owned = 0;
+	int resolvectl_timed_out = 0, resolvectl_timeout = 0;
+	const char *resolver_state;
 
 	count = net_dns_record_mechanisms(mechanisms, 4);
 	for (i = 0; i < count; i++)
 		if (!strcmp(mechanisms[i], "resolv.conf"))
 			owned = 1;
 	block = net_resolv_conf_block(conf, sizeof(conf));
-	if (resolvectl)
+	if (resolvectl) {
 		out = capture_tool((char *[]){ (char *)resolvectl, "dns", NULL }, &status);
-	else
+		resolvectl_timed_out = capture_timed_out;
+		resolvectl_timeout = capture_timeout_used;
+	} else {
 		out = calloc(1, 1);
+	}
 	line = strtok_r(out, "\n", &save);
 	while (line) {
 		char *text = line;
@@ -2162,25 +2291,28 @@ static void net_dns(void)
 		}
 		line = strtok_r(NULL, "\n", &save);
 	}
-	if (!found)
+	if (resolvectl_timed_out)
+		printf("  (resolvectl did not answer within %d s)\n", resolvectl_timeout);
+	else if (!found)
 		printf("  (none)\n");
+	resolver_state = resolvectl_timed_out ? "did not answer" : "is not running";
 	if (status == 0) {
 		printf("  resolver: systemd-resolved; name servers that drivers set are applied\n");
 	} else {
 		net_dns_used(used, sizeof(used), mechanisms, count);
 		if (used[0]) {
-			printf("  resolver in use: %s; systemd-resolved is not running\n", used);
+			printf("  resolver in use: %s; systemd-resolved %s\n", used, resolver_state);
 		} else if (net_tool_exists("LSW_NET_RESOLVCONF", resolvconf_candidates, tool,
 		                           sizeof(tool)) && net_is_openresolv(tool, resolvectl)) {
 			printf("  resolver: openresolv (resolvconf), when it may write; "
-			       "systemd-resolved is not running\n");
+			       "systemd-resolved %s\n", resolver_state);
 		} else if (net_resolv_conf_writable(conf, sizeof(conf))) {
-			printf("  resolver: %s (a marked block); systemd-resolved is not running\n",
-			       conf);
+			printf("  resolver: %s (a marked block); systemd-resolved %s\n",
+			       conf, resolver_state);
 		} else {
 			net_resolv_conf_path(conf, sizeof(conf));
-			printf("  resolver: none: systemd-resolved is not running, resolvconf is not "
-			       "installed, and %s cannot be written\n", conf);
+			printf("  resolver: none: systemd-resolved %s, resolvconf is not "
+			       "installed, and %s cannot be written\n", resolver_state, conf);
 		}
 	}
 	/* The block outlives the records, which are under /run: one that no record claims is left
@@ -2980,6 +3112,9 @@ static char *package_version(const char *manager, const char *package)
 		size_t n = strlen(package);
 
 		text = capture_tool((char *[]){ "pacman", "-Q", (char *)package, NULL }, &status);
+		if (capture_timed_out)
+			fprintf(stderr, "bju: pacman did not answer within %d s\n",
+			        capture_timeout_used);
 		if (text && status == 0) {
 			char *line = text;
 
@@ -3007,6 +3142,9 @@ static char *package_version(const char *manager, const char *package)
 	} else if (!strcmp(manager, "apt-get")) {
 		text = capture_tool((char *[]){ "dpkg-query", "-W", "-f=${Version}", (char *)package, NULL },
 				    &status);
+		if (capture_timed_out)
+			fprintf(stderr, "bju: dpkg-query did not answer within %d s\n",
+			        capture_timeout_used);
 		if (text && status == 0 && *text)
 			version = format("%.*s", (int)strcspn(text, "\r\n"), text);
 	}
@@ -3225,6 +3363,12 @@ static int compute_digest(const char *path, char out[65])
 	int status;
 
 	text = capture_tool((char *[]){ "sha256sum", "--", (char *)path, NULL }, &status);
+	if (capture_timed_out) {
+		fprintf(stderr, "bju: sha256sum did not answer within %d s\n",
+		        capture_timeout_used);
+		free(text);
+		return -1;
+	}
 	if (!text || status != 0 || digest_in(text, out)) {
 		fprintf(stderr, "bju: sha256sum cannot read %s; coreutils is needed\n", path);
 		free(text);
@@ -4317,8 +4461,9 @@ static char *module_path(int *compressed)
 }
 
 /* 1 when the module carries a signature, 0 when it does not, -1 when this
- * cannot tell; *signer is the key's name when modinfo knows it. */
-static int module_signature(const char *path, int compressed, char **signer)
+ * cannot tell, -2 when modinfo did not answer; *signer is the key's name when
+ * modinfo knows it. */
+static int module_signature(const char *path, int compressed, char **signer, int *timeout)
 {
 	char magic[] = MODULE_SIG_MAGIC, tail[sizeof(magic) - 1];
 	char *text, *end;
@@ -4326,8 +4471,16 @@ static int module_signature(const char *path, int compressed, char **signer)
 	int fd, status;
 
 	*signer = NULL;
+	if (timeout)
+		*timeout = 0;
 	/* kmod reads the signature of a compressed module as well */
 	text = capture_tool((char *[]){ "modinfo", "-F", "signer", (char *)path, NULL }, &status);
+	if (capture_timed_out) {
+		if (timeout)
+			*timeout = capture_timeout_used;
+		free(text);
+		return -2;
+	}
 	if (text && status == 0) {
 		for (end = text + strlen(text); end > text && end[-1] == '\n'; )
 			*--end = 0;
@@ -4439,6 +4592,7 @@ enum {
 	KEY_PENDING = 2,
 	KEY_BLOCKED = 3,
 	KEY_NO_MOKUTIL = 4,
+	KEY_TIMED_OUT = 5,
 };
 
 /* What one mokutil --test-key answer says.  A blacklist result is a revocation,
@@ -4467,11 +4621,13 @@ static int mok_output_state(const char *text, int blacklist)
 /* What mokutil says about the key, or why it cannot say.  A key of another
  * name is in the firmware's db or in a file only its owner knows, and mokutil
  * would not answer for it. */
-static int key_state(const char *signer)
+static int key_state(const char *signer, int *timeout)
 {
 	char *cert = mok_cert(signer), *text, *tool;
 	int status, state, xstate, ret;
 
+	if (timeout)
+		*timeout = 0;
 	if (!known_signer(signer) || !cert || access(cert, R_OK)) {
 		free(cert);
 		return KEY_UNKNOWN;
@@ -4483,11 +4639,25 @@ static int key_state(const char *signer)
 	}
 	free(tool);
 	text = capture_tool((char *[]){ "mokutil", "--test-key", cert, NULL }, &status);
+	if (capture_timed_out) {
+		if (timeout)
+			*timeout = capture_timeout_used;
+		free(text);
+		free(cert);
+		return KEY_TIMED_OUT;
+	}
 	state = mok_output_state(text, 0);
 	free(text);
 	/* --test-key takes an argument, so --mokx has to precede it (or follow its
 	 * argument): otherwise getopt_long reads --mokx as the certificate path. */
 	text = capture_tool((char *[]){ "mokutil", "--mokx", "--test-key", cert, NULL }, &status);
+	if (capture_timed_out) {
+		if (timeout)
+			*timeout = capture_timeout_used;
+		free(text);
+		free(cert);
+		return KEY_TIMED_OUT;
+	}
 	xstate = mok_output_state(text, 1);
 	free(text);
 	ret = xstate == KEY_BLOCKED || state == KEY_BLOCKED ? KEY_BLOCKED : state;
@@ -4502,6 +4672,7 @@ static int check_signing(char *detail, size_t size)
 	char *level = lockdown_level(), *path, *signer = NULL, *quoted = NULL, *cert;
 	char why[160] = "";
 	int compressed = 0, signature = 0, secure, state = KEY_UNKNOWN, loaded, fd, ret;
+	int signature_timeout = 0, key_timeout = 0;
 	int enforced = sig_enforced();
 	int locked = level && strcmp(level, "none");
 
@@ -4521,7 +4692,7 @@ static int check_signing(char *detail, size_t size)
 	if (loaded)
 		close(fd);
 	if (path)
-		signature = module_signature(path, compressed, &signer);
+		signature = module_signature(path, compressed, &signer, &signature_timeout);
 	name = signer ? signer : "a key that modinfo does not name";
 	cert = mok_cert(signer);
 
@@ -4538,6 +4709,15 @@ static int check_signing(char *detail, size_t size)
 		/* whether the module is signed does not matter on this machine */
 		snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed");
 		ret = CHECK_OK;
+	} else if (signature == -2) {
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on, and modinfo did not answer within %d s "
+				 "about the signature of lsw.ko", signature_timeout);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s), "
+				 "and modinfo did not answer within %d s about lsw.ko",
+				 why, signature_timeout);
+		ret = CHECK_WARN;
 	} else if (secure && level && !locked && !enforced && signature == 0) {
 		/* the firmware started the kernel locked down unless it says otherwise */
 		snprintf(detail, size,
@@ -4570,7 +4750,7 @@ static int check_signing(char *detail, size_t size)
 			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
 				 "lsw.ko is signed by \"%s\" and the kernel took it", why, name);
 		ret = CHECK_OK;
-	} else if ((state = key_state(signer)) == KEY_ENROLLED) {
+	} else if ((state = key_state(signer, &key_timeout)) == KEY_ENROLLED) {
 		if (secure)
 			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\", whose key is enrolled",
 				 name);
@@ -4615,6 +4795,15 @@ static int check_signing(char *detail, size_t size)
 			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
 				 "lsw.ko is signed by \"%s\"; mokutil is not installed, so whether the kernel "
 				 "trusts that key cannot be checked: install mokutil", why, name);
+		ret = CHECK_WARN;
+	} else if (state == KEY_TIMED_OUT) {
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\"; mokutil did not "
+				 "answer within %d s", name, key_timeout);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
+				 "lsw.ko is signed by \"%s\"; mokutil did not answer within %d s",
+				 why, name, key_timeout);
 		ret = CHECK_WARN;
 	} else {
 		if (secure)
@@ -4669,6 +4858,11 @@ static int check_dkms(char *detail, size_t size)
 
 	snprintf(want, sizeof(want), "lsw/%s", LSW_VERSION);
 	text = capture_tool((char *[]){ "dkms", "status", NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "dkms did not answer within %d s", capture_timeout_used);
+		free(text);
+		return CHECK_WARN;
+	}
 	if (!text || status != 0) {
 		free(text);
 		snprintf(detail, size, "dkms is not installed");
@@ -4716,6 +4910,11 @@ static int check_net(char *detail, size_t size)
 		return CHECK_WARN;
 	}
 	caps = capture_tool((char *[]){ "getcap", path, NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "getcap did not answer within %d s", capture_timeout_used);
+		free(caps);
+		return CHECK_WARN;
+	}
 	if (caps && status == 0 && strstr(caps, "cap_net_admin")) {
 		snprintf(detail, size, "bju-net has the capabilities it needs");
 		free(caps);
@@ -4742,6 +4941,11 @@ static int check_vulkan(char *detail, size_t size)
 	int status, major = 0, minor = 0;
 
 	text = capture_tool((char *[]){ "vulkaninfo", "--summary", NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "vulkaninfo did not answer within %d s", capture_timeout_used);
+		free(text);
+		return CHECK_WARN;
+	}
 	if (!text || status != 0) {
 		free(text);
 		snprintf(detail, size, "vulkaninfo is not there or finds no driver");
@@ -4764,6 +4968,11 @@ static int check_fonts(char *detail, size_t size)
 	int status;
 
 	text = capture_tool((char *[]){ "fc-list", ":lang=zh", NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "fc-list did not answer within %d s", capture_timeout_used);
+		free(text);
+		return CHECK_WARN;
+	}
 	if (!text || status != 0) {
 		free(text);
 		snprintf(detail, size, "no fontconfig to ask for a CJK font");
@@ -4856,6 +5065,11 @@ static int check_dmesg(char *detail, size_t size)
 	int status;
 
 	text = capture_tool((char *[]){ "dmesg", "--level=err", NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "dmesg did not answer within %d s", capture_timeout_used);
+		free(text);
+		return CHECK_WARN;
+	}
 	if (!text || status != 0) {
 		free(text);
 		snprintf(detail, size, "cannot read the kernel log");
@@ -5292,6 +5506,8 @@ static int trace_command(int argc, char **argv)
 		die("out of memory");
 	count = trace_processes(prefix, procs, 64);
 	dmesg = capture_tool((char *[]){ "dmesg", "--level=err,warn", NULL }, &status);
+	if (capture_timed_out)
+		fprintf(stderr, "bju: dmesg did not answer within %d s\n", capture_timeout_used);
 
 	if (json) {
 		printf("{\"prefix\":");
