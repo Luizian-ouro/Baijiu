@@ -1241,6 +1241,12 @@ VERSION_ID="12"
 VERSION_CODENAME=
 ID=debian
 EOF
+cat > "$inst/os/debian11-nocodename" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 11"
+NAME="Debian GNU/Linux"
+VERSION_ID="11"
+ID=debian
+EOF
 cat > "$inst/os/debian13" <<'EOF'
 PRETTY_NAME="Debian GNU/Linux 13 (trixie)"
 NAME="Debian GNU/Linux"
@@ -1304,6 +1310,73 @@ NAME="Ubuntu"
 VERSION_ID="24.04"
 VERSION="24.04.1 LTS (Noble Numbat)"
 VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+EOF
+cat > "$inst/os/ubuntu2404-nocodename" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+ID=ubuntu
+ID_LIKE=debian
+EOF
+cat > "$inst/os/ubuntu2404-emptycodename" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION_CODENAME=
+ID=ubuntu
+ID_LIKE=debian
+EOF
+cat > "$inst/os/ubuntu-noble-noversion" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+EOF
+cat > "$inst/os/ubuntu-noble-emptyversion" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID=
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+EOF
+cat > "$inst/os/ubuntu2404-noid" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION_CODENAME=noble
+EOF
+cat > "$inst/os/ubuntu2404-emptyid" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+ID=
+VERSION_ID="24.04"
+VERSION_CODENAME=noble
+EOF
+cat > "$inst/os/ubuntu2404-emptyfields" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+ID=ubuntu
+VERSION_ID=
+VERSION_CODENAME=
+EOF
+cat > "$inst/os/ubuntu-noble-wrongversion" <<'EOF'
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+NAME="Ubuntu"
+VERSION_ID="22.04"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+EOF
+cat > "$inst/os/ubuntu2204" <<'EOF'
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+NAME="Ubuntu"
+VERSION_ID="22.04"
+VERSION="22.04.5 LTS (Jammy Jellyfish)"
+VERSION_CODENAME=jammy
 ID=ubuntu
 ID_LIKE=debian
 EOF
@@ -1434,6 +1507,7 @@ install_bin "$inst/arch"; install_pacman "$inst/arch"; install_os "$inst/arch" c
 install_bin "$inst/archlinux"; install_pacman "$inst/archlinux"; install_os "$inst/archlinux" arch
 install_bin "$inst/deb";  install_apt "$inst/deb"; install_os "$inst/deb" debian12
 install_bin "$inst/deb11"; install_apt "$inst/deb11"; install_os "$inst/deb11" debian11
+install_bin "$inst/deb11nc"; install_apt "$inst/deb11nc"; install_os "$inst/deb11nc" debian11-nocodename
 install_bin "$inst/deb12nc"; install_apt "$inst/deb12nc"; install_os "$inst/deb12nc" debian12-nocodename
 install_bin "$inst/deb12ec"; install_apt "$inst/deb12ec"; install_os "$inst/deb12ec" debian12-emptycodename
 install_bin "$inst/deb13"; install_apt "$inst/deb13"; install_os "$inst/deb13" debian13
@@ -1445,6 +1519,15 @@ install_bin "$inst/debemptyid"; install_apt "$inst/debemptyid"; install_os "$ins
 install_bin "$inst/debemptyver"; install_apt "$inst/debemptyver"; install_os "$inst/debemptyver" debian12-emptyversion
 install_bin "$inst/ubuntu"; install_apt "$inst/ubuntu"; install_os "$inst/ubuntu" ubuntu2404
 install_bin "$inst/ubuntuconflict"; install_apt "$inst/ubuntuconflict"; install_os "$inst/ubuntuconflict" ubuntu2404-conflict
+install_bin "$inst/ubuntunc"; install_apt "$inst/ubuntunc"; install_os "$inst/ubuntunc" ubuntu2404-nocodename
+install_bin "$inst/ubuntuec"; install_apt "$inst/ubuntuec"; install_os "$inst/ubuntuec" ubuntu2404-emptycodename
+install_bin "$inst/ubuntunov"; install_apt "$inst/ubuntunov"; install_os "$inst/ubuntunov" ubuntu-noble-noversion
+install_bin "$inst/ubuntunovec"; install_apt "$inst/ubuntunovec"; install_os "$inst/ubuntunovec" ubuntu-noble-emptyversion
+install_bin "$inst/ubuntunoid"; install_apt "$inst/ubuntunoid"; install_os "$inst/ubuntunoid" ubuntu2404-noid
+install_bin "$inst/ubuntuemptyid"; install_apt "$inst/ubuntuemptyid"; install_os "$inst/ubuntuemptyid" ubuntu2404-emptyid
+install_bin "$inst/ubuntuemptyfields"; install_apt "$inst/ubuntuemptyfields"; install_os "$inst/ubuntuemptyfields" ubuntu2404-emptyfields
+install_bin "$inst/ubuntunoblewrongver"; install_apt "$inst/ubuntunoblewrongver"; install_os "$inst/ubuntunoblewrongver" ubuntu-noble-wrongversion
+install_bin "$inst/ubuntu2204"; install_apt "$inst/ubuntu2204"; install_os "$inst/ubuntu2204" ubuntu2204
 install_bin "$inst/mint"; install_apt "$inst/mint"; install_os "$inst/mint" linuxmint22
 install_bin "$inst/unknown"; install_apt "$inst/unknown"; install_os "$inst/unknown" unknown
 install_bin "$inst/unknownnoid"; install_apt "$inst/unknownnoid"; install_os "$inst/unknownnoid" unknown-noid
@@ -1475,13 +1558,22 @@ printf '#!/bin/sh\necho "warning: config-file modified" >&2\nexec %s "$@"\n' \
 	"$(command -v uname)" > "$inst/warnuname/uname"
 chmod 755 "$inst/warnuname/uname"
 
-# One release, as the release workflow lays it out: the two Arch packages, the
-# two .debs, the portable bundle, and the sums of all of them.
+# One release, as the release workflow lays it out: the Arch packages, the
+# bookworm and noble .debs with their build metadata, the source tarball, the
+# portable bundle, the tarballs' own .sha256 files, and a SHA256SUMS over
+# everything else.  The noble files carry .noble before their extension.
 release=$inst/dl
 printf 'userspace\n' > "$release/baijiu-0.1.0-1-x86_64.pkg.tar.zst"
 printf 'module\n' > "$release/baijiu-dkms-0.1.0-1-x86_64.pkg.tar.zst"
-printf 'userspace\n' > "$release/baijiu_0.1.0_amd64.deb"
-printf 'module\n' > "$release/baijiu-dkms_0.1.0_amd64.deb"
+printf 'bookworm userspace\n' > "$release/baijiu_0.1.0_amd64.deb"
+printf 'bookworm module\n' > "$release/baijiu-dkms_0.1.0_amd64.deb"
+printf 'bookworm buildinfo\n' > "$release/baijiu_0.1.0_amd64.buildinfo"
+printf 'bookworm changes\n' > "$release/baijiu_0.1.0_amd64.changes"
+printf 'noble userspace\n' > "$release/baijiu_0.1.0_amd64.noble.deb"
+printf 'noble module\n' > "$release/baijiu-dkms_0.1.0_amd64.noble.deb"
+printf 'noble buildinfo\n' > "$release/baijiu_0.1.0_amd64.noble.buildinfo"
+printf 'noble changes\n' > "$release/baijiu_0.1.0_amd64.noble.changes"
+printf 'source\n' > "$release/baijiu-0.1.0.tar.gz"
 bundle=$inst/bundle/baijiu-0.1.0
 mkdir -p "$bundle/bin"
 printf '#!/bin/sh\nexit 0\n' > "$bundle/bin/bju"
@@ -1492,9 +1584,27 @@ chmod 755 "$bundle/install.sh"
 cp "$top/packaging/portable/baijiu.desktop.in" \
    "$top/packaging/portable/lsw-session@.service.in" "$bundle/"
 (cd "$inst/bundle" && tar --zstd -cf "$release/baijiu-0.1.0-x86_64.tar.zst" baijiu-0.1.0)
-(cd "$release" && sha256sum baijiu-0.1.0-1-x86_64.pkg.tar.zst \
-	baijiu-dkms-0.1.0-1-x86_64.pkg.tar.zst baijiu_0.1.0_amd64.deb \
-	baijiu-dkms_0.1.0_amd64.deb baijiu-0.1.0-x86_64.tar.zst > SHA256SUMS)
+(cd "$release" &&
+	sha256sum baijiu-0.1.0.tar.gz | cut -d' ' -f1 > baijiu-0.1.0.tar.gz.sha256 &&
+	sha256sum baijiu-0.1.0-x86_64.tar.zst | cut -d' ' -f1 > baijiu-0.1.0-x86_64.tar.zst.sha256 &&
+	find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' |
+	LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
+# a release that carried only the bookworm .deb files: a noble machine must not
+# silently install those instead
+mkdir -p "$inst/dl-bookworm"
+cp "$release/baijiu_0.1.0_amd64.deb" "$release/baijiu-dkms_0.1.0_amd64.deb" \
+   "$inst/dl-bookworm/"
+(cd "$inst/dl-bookworm" && sha256sum baijiu_0.1.0_amd64.deb \
+	baijiu-dkms_0.1.0_amd64.deb > SHA256SUMS)
+# the same release with the noble module's digest wrong
+mkdir -p "$inst/dl-noble-bad"
+cp "$release"/* "$inst/dl-noble-bad/"
+(cd "$inst/dl-noble-bad" &&
+	find . -maxdepth 1 -type f ! -name SHA256SUMS \
+		-printf '%f\n' | LC_ALL=C sort | xargs sha256sum |
+	awk '{ if ($2 == "baijiu-dkms_0.1.0_amd64.noble.deb")
+		$1 = "0000000000000000000000000000000000000000000000000000000000000000";
+		print }' > SHA256SUMS)
 # a release whose sums are not of its files
 mkdir -p "$inst/dl-bad"
 cp "$release/baijiu-0.1.0-1-x86_64.pkg.tar.zst" "$inst/dl-bad/"
@@ -1510,9 +1620,12 @@ printf '%s  baijiu-0.1.0-1/../baijiu-0.1.0-1-x86_64.pkg.tar.zst\n' \
 # the same files, for --from, with the sums that came beside them
 cp "$release/baijiu-0.1.0-1-x86_64.pkg.tar.zst" \
    "$release/baijiu-dkms_0.1.0_amd64.deb" "$release/baijiu_0.1.0_amd64.deb" \
+   "$release/baijiu_0.1.0_amd64.noble.deb" \
+   "$release/baijiu-dkms_0.1.0_amd64.noble.deb" \
    "$release/baijiu-0.1.0-x86_64.tar.zst" "$inst/from/"
 (cd "$inst/from" && sha256sum baijiu-0.1.0-1-x86_64.pkg.tar.zst \
 	baijiu_0.1.0_amd64.deb baijiu-dkms_0.1.0_amd64.deb \
+	baijiu_0.1.0_amd64.noble.deb baijiu-dkms_0.1.0_amd64.noble.deb \
 	baijiu-0.1.0-x86_64.tar.zst > SHA256SUMS)
 cp "$release/baijiu_0.1.0_amd64.deb" "$inst/from/baijiu_0.2.0_amd64.deb"
 : > "$inst/from/baijiu-0.1.0.tar.gz"
@@ -1693,13 +1806,14 @@ install_run_status "Debian 12, the two .debs" 0 "$inst/deb" --check --version 0.
 check "it found apt-get" said '\(apt-get\)'
 check "it read the distribution" said '^system: .* \(apt-get\), .*debian 12 \(bookworm\)'
 check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
+check "the noble .debs are not planned" said_not 'baijiu.*\.noble\.deb'
 
 install_reset
 install_run_status "Debian 12 without a codename, the two .debs" 0 "$inst/deb12nc" --check --version 0.1.0
 check "it found apt-get" said '\(apt-get\)'
 check "the system line has no empty parentheses" said '^system: .*\(apt-get\), .*debian 12$'
 check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
-check "it does not refuse Debian 12" said_not 'is not Debian 12'
+check "it does not refuse Debian 12" said_not 'is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 
 install_reset
 install_run_status "Debian 12 with an empty codename, the two .debs" 0 "$inst/deb12ec" --check --version 0.1.0
@@ -1709,101 +1823,172 @@ check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\
 
 install_reset
 install_run_status "Debian 11 is not Debian 12" 0 "$inst/deb11" --check --version 0.1.0
-check "it says why" said 'Debian GNU/Linux 11 .* \(debian 11\) is not Debian 12'
+check "it says why" said 'Debian GNU/Linux 11 .* \(debian 11\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Debian 11 without a codename is not Debian 12" 0 "$inst/deb11nc" --check --version 0.1.0
+check "the version alone refuses it" said 'Debian GNU/Linux 11 \(debian 11\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "Debian 13 is not Debian 12" 0 "$inst/deb13" --check --version 0.1.0
-check "it says why" said 'Debian GNU/Linux 13 .* \(debian 13\) is not Debian 12'
+check "it says why" said 'Debian GNU/Linux 13 .* \(debian 13\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "a conflicting codename is not Debian 12" 0 "$inst/debsid" --check --version 0.1.0
-check "it says why" said 'Debian GNU/Linux sid \(debian 12\) is not Debian 12'
+check "it says why" said 'Debian GNU/Linux sid \(debian 12\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "Debian without a VERSION_ID is not Debian 12" 0 "$inst/debnov" --check --version 0.1.0
-check "it says why" said 'Debian GNU/Linux \(bookworm\) \(debian\) is not Debian 12'
+check "it says why" said 'Debian GNU/Linux \(bookworm\) \(debian\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "a derivative claiming Debian 12 is not Debian 12" 0 "$inst/raspbian" --check --version 0.1.0
-check "it names its own id and version" said 'Raspbian GNU/Linux 12 .* \(raspbian 12\) is not Debian 12'
+check "it names its own id and version" said 'Raspbian GNU/Linux 12 .* \(raspbian 12\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "ID_LIKE does not make it Debian" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 check "and offers --from for a matching .deb" said 'bju install --from FILE'
 
 install_reset
 install_run_status "Debian 12 with no ID is not Debian 12" 0 "$inst/debnoid" --check --version 0.1.0
-check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12'
+check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "Debian 12 with an empty ID is not Debian 12" 0 "$inst/debemptyid" --check --version 0.1.0
-check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12'
+check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "Debian 12 with an empty VERSION_ID is not Debian 12" 0 "$inst/debemptyver" --check --version 0.1.0
-check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) \(debian\) is not Debian 12'
+check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) \(debian\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
-install_run_status "Ubuntu 24.04 is not Debian 12" 0 "$inst/ubuntu" --check --version 0.1.0
-check "it says so, as Ubuntu 24.04 (noble)" said 'Ubuntu 24\.04 \(noble\) is not Debian 12'
-check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
-check "it names the noble artifact" said 'baijiu-deb-noble'
-check "it offers --from for one" said 'bju install --from FILE'
-check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
-check "and says the bundle has no module" said 'without the kernel module'
-check "the system line names ubuntu 24.04" said '^system: .*ubuntu 24\.04 \(noble\)'
+install_run_status "Ubuntu 24.04, the two noble .debs" 0 "$inst/ubuntu" --check --version 0.1.0
+check "it found apt-get" said '\(apt-get\)'
+check "it read the distribution" said '^system: .*ubuntu 24\.04 \(noble\)'
+check "it names the release" said '^plan:     download v0\.1\.0'
+check "it would install the noble userspace .deb" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.noble\.deb'
+check "and the noble module .deb" said 'baijiu-dkms_0\.1\.0_amd64\.noble\.deb'
+check "the bookworm userspace .deb is not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "nor the bookworm module .deb" said_not 'baijiu-dkms_0\.1\.0_amd64\.deb'
+check "it does not refuse noble" said_not 'is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
+check "it plans no portable bundle" said_not 'unpack .*baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "a check downloads nothing" ran_not '^curl '
+check "and writes nothing in the cache" test ! -e "$inst/cache/lsw/install/v0.1.0"
+
+install_reset
+install_run_status "Ubuntu 24.04 without a codename, the noble .debs" 0 "$inst/ubuntunc" --check --version 0.1.0
+check "a missing codename is absent" said '^system: .*ubuntu 24\.04$'
+check "it would install the noble userspace .deb" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.noble\.deb'
+check "and the noble module .deb" said 'baijiu-dkms_0\.1\.0_amd64\.noble\.deb'
+
+install_reset
+install_run_status "Ubuntu 24.04 with an empty codename, the noble .debs" 0 "$inst/ubuntuec" --check --version 0.1.0
+check "an empty codename is absent" said '^system: .*ubuntu 24\.04$'
+check "it does not print empty parentheses" said_not 'ubuntu 24\.04 \(\)'
+check "it would install the noble userspace .deb" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.noble\.deb'
+check "and the noble module .deb" said 'baijiu-dkms_0\.1\.0_amd64\.noble\.deb'
+
+install_reset
+install_run_status "Ubuntu without a VERSION_ID but noble codename, the noble .debs" 0 "$inst/ubuntunov" --check --version 0.1.0
+check "it read the codename alone" said '^system: .*ubuntu \(noble\)'
+check "it would install the noble userspace .deb" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.noble\.deb'
+check "and the noble module .deb" said 'baijiu-dkms_0\.1\.0_amd64\.noble\.deb'
+
+install_reset
+install_run_status "Ubuntu with an empty VERSION_ID but noble codename, the noble .debs" 0 "$inst/ubuntunovec" --check --version 0.1.0
+check "an empty VERSION_ID is absent" said '^system: .*ubuntu \(noble\)'
+check "it would install the noble userspace .deb" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.noble\.deb'
+check "and the noble module .deb" said 'baijiu-dkms_0\.1\.0_amd64\.noble\.deb'
 
 install_reset
 install_run_status "Ubuntu 24.04 with a conflicting codename is not noble" 0 "$inst/ubuntuconflict" --check --version 0.1.0
-check "it gives the generic refusal" said 'Ubuntu 24\.04\.1 LTS \(ubuntu 24\.04\) is not Debian 12'
-check "it does not name the noble artifact" said_not 'baijiu-deb-noble'
+check "it gives the generic refusal" said 'Ubuntu 24\.04\.1 LTS \(ubuntu 24\.04\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
+check "it plans no noble .deb" said_not 'baijiu.*\.noble\.deb'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and offers --from for a matching .deb" said 'bju install --from FILE'
+
+install_reset
+install_run_status "Ubuntu 24.04 without an ID is not noble" 0 "$inst/ubuntunoid" --check --version 0.1.0
+check "it gives the generic refusal" said 'Ubuntu 24\.04\.1 LTS is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
+check "it plans no noble .deb" said_not 'baijiu.*\.noble\.deb'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Ubuntu 24.04 with an empty ID is not noble" 0 "$inst/ubuntuemptyid" --check --version 0.1.0
+check "an empty ID is absent" said '^system: +Ubuntu 24\.04\.1 LTS \(apt-get\), x86_64$'
+check "it gives the generic refusal" said 'Ubuntu 24\.04\.1 LTS is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
+check "it plans no noble .deb" said_not 'baijiu.*\.noble\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Ubuntu 24.04 with empty version and codename is not noble" 0 "$inst/ubuntuemptyfields" --check --version 0.1.0
+check "it prints no empty fields" said '^system: .*ubuntu$'
+check "it gives the generic refusal" said 'Ubuntu 24\.04\.1 LTS \(ubuntu\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
+check "it plans no noble .deb" said_not 'baijiu.*\.noble\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Ubuntu 22.04 with a noble codename is not noble" 0 "$inst/ubuntunoblewrongver" --check --version 0.1.0
+check "the version has to agree" said 'Ubuntu 22\.04\.5 LTS \(ubuntu 22\.04\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
+check "it plans no noble .deb" said_not 'baijiu.*\.noble\.deb'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Ubuntu 22.04 is not Ubuntu 24.04" 0 "$inst/ubuntu2204" --check --version 0.1.0
+check "it gives the generic refusal" said 'Ubuntu 22\.04\.5 LTS \(ubuntu 22\.04\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
+check "it plans no noble .deb" said_not 'baijiu.*\.noble\.deb'
 check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "an apt derivative is not Debian 12" 0 "$inst/mint" --check --version 0.1.0
-check "it names its own id and version" said 'Linux Mint 22 \(linuxmint 22\) is not Debian 12'
+check "it names its own id and version" said 'Linux Mint 22 \(linuxmint 22\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "ID_LIKE does not make it Debian" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 check "and offers --from for a matching .deb" said 'bju install --from FILE'
 
 install_reset
 install_run_status "an unknown apt distribution is not Debian 12" 0 "$inst/unknown" --check --version 0.1.0
-check "it names its own id and version" said 'Mystery Linux 1 \(mystery 1\) is not Debian 12'
+check "it names its own id and version" said 'Mystery Linux 1 \(mystery 1\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "an apt machine without ID or VERSION_ID is not Debian 12" 0 "$inst/unknownnoid" --check --version 0.1.0
 check "it names it without empty fields" said '^system: +Mystery Linux 1 \(apt-get\), x86_64$'
-check "it gives the generic refusal" said 'Mystery Linux 1 is not Debian 12'
+check "it gives the generic refusal" said 'Mystery Linux 1 is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "an apt machine with empty os-release fields is not Debian 12" 0 "$inst/unknownempty" --check --version 0.1.0
 check "it names it without empty fields" said '^system: +Mystery Linux 1 \(apt-get\), x86_64$'
-check "it gives the generic refusal" said 'Mystery Linux 1 is not Debian 12'
+check "it gives the generic refusal" said 'Mystery Linux 1 is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
 install_reset
 install_run_status "an apt machine with no os-release is not Debian 12" 0 "$inst/noosapt" --check --version 0.1.0
 check "it calls the system Linux" said '^system: +Linux \(apt-get\), x86_64$'
-check "it gives the generic refusal" said 'Linux is not Debian 12'
+check "it gives the generic refusal" said 'Linux is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
 check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
 
@@ -1911,19 +2096,98 @@ install_reset
 FAKE_LOAD=1
 install_run_status "the two .debs, from the release" 0 "$inst/deb" --version 0.1.0
 check "apt-get ran with both .debs" ran "apt-get install $inst/cache/lsw/install/v0\.1\.0/baijiu_0\.1\.0_amd64\.deb $inst/cache/lsw/install/v0\.1\.0/baijiu-dkms_0\.1\.0_amd64\.deb"
+check "the bookworm userspace .deb was downloaded" ran "releases/download/v0\.1\.0/baijiu_0\.1\.0_amd64\.deb"
+check "and the bookworm module .deb" ran "releases/download/v0\.1\.0/baijiu-dkms_0\.1\.0_amd64\.deb"
+check "no noble .deb was downloaded for Debian 12" ran_not "releases/download/v0\.1\.0/.*\.noble\.deb"
 check "the module is loaded" said 'is installed, and lsw\.ko is loaded'
 FAKE_LOAD=
 
+install_reset
+FAKE_LOAD=1
+FAKE_CACHE=$inst/cache-ubuntu
+rm -rf "$FAKE_CACHE"
+install_run_status "Ubuntu 24.04 installs the noble .debs, from the release" 0 "$inst/ubuntu" --version 0.1.0
+check "SHA256SUMS comes from the release" ran "curl .*releases/download/v0\.1\.0/SHA256SUMS"
+check "the noble userspace package is downloaded" ran "releases/download/v0\.1\.0/baijiu_0\.1\.0_amd64\.noble\.deb"
+check "and the noble module package" ran "releases/download/v0\.1\.0/baijiu-dkms_0\.1\.0_amd64\.noble\.deb"
+check "the bookworm userspace .deb is not downloaded" ran_not "releases/download/v0\.1\.0/baijiu_0\.1\.0_amd64\.deb"
+check "nor the bookworm module .deb" ran_not "releases/download/v0\.1\.0/baijiu-dkms_0\.1\.0_amd64\.deb"
+check "the noble userspace digest was checked" said 'baijiu_0\.1\.0_amd64\.noble\.deb is the one in SHA256SUMS'
+check "the noble module digest was checked" said 'baijiu-dkms_0\.1\.0_amd64\.noble\.deb is the one in SHA256SUMS'
+check "apt-get ran with both noble .debs" ran "apt-get install $inst/cache-ubuntu/lsw/install/v0\.1\.0/baijiu_0\.1\.0_amd64\.noble\.deb $inst/cache-ubuntu/lsw/install/v0\.1\.0/baijiu-dkms_0\.1\.0_amd64\.noble\.deb"
+check "the cached files are the noble ones" sh -c 'test -f "$1" && test -f "$2" && test ! -e "$3"' sh \
+	"$inst/cache-ubuntu/lsw/install/v0.1.0/baijiu_0.1.0_amd64.noble.deb" \
+	"$inst/cache-ubuntu/lsw/install/v0.1.0/baijiu-dkms_0.1.0_amd64.noble.deb" \
+	"$inst/cache-ubuntu/lsw/install/v0.1.0/baijiu_0.1.0_amd64.deb"
+check "the module is loaded" said 'is installed, and lsw\.ko is loaded'
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a second noble install uses the cache" 0 "$inst/ubuntu" --version 0.1.0
+check "nothing is downloaded" ran_not '^curl '
+check "the archives were there" said '^have: '
+check "and apt-get got the cached noble .debs" ran "apt-get install $inst/cache-ubuntu/lsw/install/v0\.1\.0/baijiu_0\.1\.0_amd64\.noble\.deb $inst/cache-ubuntu/lsw/install/v0\.1\.0/baijiu-dkms_0\.1\.0_amd64\.noble\.deb"
+FAKE_LOAD=
+
+install_reset
+FAKE_RELEASE_DIR=$inst/dl-noble-bad
+FAKE_CACHE=$inst/cache-noble-bad
+rm -rf "$FAKE_CACHE"
+install_run_status "a noble digest that is not the release's" 3 "$inst/ubuntu" --version 0.1.0
+check "it says the digests differ" said 'is not the one the release names'
+check "and nothing was installed" ran_not 'apt-get install'
+check "and it did not fall back to bookworm" ran_not "releases/download/v0\.1\.0/baijiu_0\.1\.0_amd64\.deb"
+check "nor to the portable bundle" ran_not 'baijiu-0\.1\.0-x86_64\.tar\.zst'
+FAKE_RELEASE_DIR=$inst/dl
+FAKE_CACHE=$inst/cache
+
+install_reset
+FAKE_RELEASE_DIR=$inst/dl-bookworm
+FAKE_CACHE=$inst/cache-noble-missing
+rm -rf "$FAKE_CACHE"
+install_run_status "Ubuntu 24.04 without noble assets does not fall back to bookworm" 2 "$inst/ubuntu" --version 0.1.0
+check "it names the missing noble package" said 'the release of 0\.1\.0 has no baijiu_0\.1\.0_amd64\.noble\.deb'
+check "the bookworm .deb is not downloaded" ran_not "releases/download/v0\.1\.0/baijiu_0\.1\.0_amd64\.deb"
+check "nor is the bundle" ran_not 'baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and apt-get did not run" ran_not 'apt-get install'
+FAKE_RELEASE_DIR=$inst/dl
+FAKE_CACHE=$inst/cache
+
+install_reset
+FAKE_LOAD=1
+FAKE_CACHE=$inst/cache-noble-nh
+rm -rf "$FAKE_CACHE"
+FAKE_MODULES=$inst/noble-nomodules
+mkdir -p "$FAKE_MODULES/$(uname -r)"
+install_run_status "Ubuntu 24.04 without headers plans the userspace only" 6 "$inst/ubuntu" --check --version 0.1.0
+check "the plan has the noble userspace .deb" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.noble\.deb'
+check "the module package is not in it" said_not 'baijiu-dkms_0\.1\.0_amd64\.noble\.deb'
+check "and it says what would give headers" said 'no headers for .*install linux-headers-.* first'
+install_reset
+install_run_status "Ubuntu 24.04 installation without headers" 6 "$inst/ubuntu" --version 0.1.0
+check "only the userspace noble .deb is installed" ran "apt-get install $inst/cache-noble-nh/lsw/install/v0\.1\.0/baijiu_0\.1\.0_amd64\.noble\.deb$"
+check "the module package is not installed" ran_not 'apt-get install .*baijiu-dkms'
+check "it says the module was not built" said 'no headers'
+FAKE_MODULES=$inst/modules
+FAKE_CACHE=$inst/cache
+FAKE_LOAD=
+
+install_reset
+FAKE_CACHE=$inst/cache-ubuntu
+FAKE_SB=on
+install_run_status "Secure Boot keeps the noble module out" 7 "$inst/ubuntu" --version 0.1.0
+check "it names Secure Boot" said 'did not load: Secure Boot is on'
+check "it installed the noble .debs" ran 'apt-get install .*\.noble\.deb'
+FAKE_SB=off
+install_reset
+install_run_status "the noble module did not load" 8 "$inst/ubuntu" --version 0.1.0
+check "it says so" said 'but lsw\.ko did not load'
+check "and says where to look" said 'bju doctor, and dmesg'
+FAKE_CACHE=$inst/cache
+
 rm -rf "$inst/data" "$inst/home"
 mkdir -p "$inst/home"
-install_reset
-install_run_status "Ubuntu 24.04 installs the portable bundle, not bookworm .debs" 0 \
-	"$inst/ubuntu" --version 0.1.0
-check "it says why the .debs are not used" said 'Ubuntu 24\.04 \(noble\) is not Debian 12'
-check "no .deb was downloaded" ran_not 'releases/download/v0\.1\.0/baijiu.*\.deb'
-check "apt-get did not run" ran_not 'apt-get install'
-check "the portable bundle was downloaded" ran 'releases/download/v0\.1\.0/baijiu-0\.1\.0-x86_64\.tar\.zst'
-check "and installed for this user" said 'is installed for this user'
 
 rm -rf "$inst/data" "$inst/home"
 mkdir -p "$inst/home"
@@ -1932,7 +2196,7 @@ rm -rf "$inst/cache-noid"
 install_reset
 install_run_status "an apt machine with no ID installs the portable bundle, not bookworm .debs" 0 \
 	"$inst/debnoid" --version 0.1.0
-check "it says why the .debs are not used" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12'
+check "it says why the .debs are not used" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\)'
 check "no .deb was downloaded" ran_not 'releases/download/v0\.1\.0/baijiu.*\.deb'
 check "apt-get did not run" ran_not 'apt-get install'
 check "the portable bundle was downloaded" ran 'releases/download/v0\.1\.0/baijiu-0\.1\.0-x86_64\.tar\.zst'
@@ -2002,6 +2266,27 @@ install_run_status "a .deb named with --from on Ubuntu 24.04 is installed as giv
 check "it notes the machine is not Debian 12" said 'note: Ubuntu 24\.04\.1 LTS \(ubuntu 24\.04\) is not Debian 12'
 check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.deb$"
 FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a noble .deb named with --from is checked and installed as given" 0 \
+	"$inst/ubuntu" --from "$inst/from/baijiu_0.1.0_amd64.noble.deb"
+check "the version was read from the noble file name" said '^install:  baijiu 0\.1\.0$'
+check "the noble file was checked" said 'baijiu_0\.1\.0_amd64\.noble\.deb is the one in SHA256SUMS'
+check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.noble\.deb$"
+FAKE_LOAD=
+
+install_reset
+install_run_status "a noble file with an explicit matching --version" 0 "$inst/ubuntu" \
+	--check --version 0.1.0 --from "$inst/from/baijiu_0.1.0_amd64.noble.deb"
+check "the file was checked" said 'baijiu_0\.1\.0_amd64\.noble\.deb is the one in SHA256SUMS'
+check "and planned as the named file" said 'apt-get install .*baijiu_0\.1\.0_amd64\.noble\.deb'
+check "nothing ran as root" ran_not '^sudo '
+
+install_reset
+install_run_status "a noble file and a version of another release" 1 "$inst/ubuntu" \
+	--version 0.2.0 --from "$inst/from/baijiu_0.1.0_amd64.noble.deb"
+check "it says which version the file is" said 'is version 0\.1\.0, but --version says 0\.2\.0'
 
 install_reset
 install_run_status "a .deb on Arch" 2 "$inst/arch" \

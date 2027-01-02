@@ -492,16 +492,16 @@ for p in $(field Build-Depends | tr ',' '\n' | package_of | grep -v '^$'); do
 	esac
 done
 
-# The release is what runs all of this, so it has to call the workflow and
-# download the artifact by that name, into a directory: `baijiu-debs' is not
-# the artifact this builds.
+# The release is what runs all of this, so it has to call the workflow for both
+# flavours and download each artifact by its own name, into a directory:
+# `baijiu-debs' is not either artifact this builds.
 release=$top/.github/workflows/release.yml
-release_downloads_deb() {	# file
-	awk '
+release_downloads_artifact() {	# file artifact
+	awk -v want="$2" '
 		function report() {
 			gsub(/"/, "", name)
 			gsub(/"/, "", path)
-			if (name == "baijiu-deb" && path != "")
+			if (name == want && path != "")
 				found = 1
 		}
 		/^[ \t]*-[ \t]*uses:[ \t]*actions\/download-artifact@/ {
@@ -528,33 +528,141 @@ release_downloads_deb() {	# file
 	' "$1"
 }
 if [ -f "$release" ]; then
-	check "the release calls this workflow" grep -qE \
-		'uses:[ \t]*\./\.github/workflows/packaging-debian\.yml[ \t]*$' "$release"
+	check "the release calls this workflow for bookworm and noble" test \
+		"$(grep -cE 'uses:[ \t]*\./\.github/workflows/packaging-debian\.yml[ \t]*$' "$release")" = 2
 	check "and downloads the artifact baijiu-deb, into a path" \
-		release_downloads_deb "$release"
-	# The flavour is an input with bookworm as its default, so a release that
-	# names none builds the packages it always has; a release that named noble
-	# would publish Ubuntu packages under the bookworm names.  The call is a
-	# job: its keys are at the indentation of `uses:', and the job ends at the
-	# next line that is less indented.  Read all of it, because a `with:'
-	# behind a blank line and a comment is still a `with:'.
-	check "and names no flavour, so it builds the default" awk '
-		{ line[NR] = $0 }
-		/uses:[ \t]*\.\/\.github\/workflows\/packaging-debian\.yml[ \t]*$/ { call = NR }
-		END {
-			if (!call)
-				exit 0	# another check reports the call that is missing
-			indent = match(line[call], /[^ \t]/) - 1
-			for (i = call + 1; i <= NR; i++) {
-				if (line[i] ~ /^[ \t]*(#.*)?$/)
-					continue	# a blank line, or a comment
-				if (match(line[i], /[^ \t]/) - 1 < indent)
-					break	# the next job
-				if (line[i] ~ /^[ \t]*with:[ \t]*$/)
-					exit 1
+		release_downloads_artifact "$release" baijiu-deb
+	check "and downloads the artifact baijiu-deb-noble, into a path" \
+		release_downloads_artifact "$release" baijiu-deb-noble
+	# Each call is a job: read its own block, because a `with:' behind a blank
+	# line and a comment is still a `with:'.  One call names no flavour and gets
+	# bookworm's default; the other asks for noble, so the bookworm packages are
+	# never published under the noble flavour's name or the other way round.
+	check "one call builds the default bookworm and one asks for noble" sh -c '
+		[ "$(printf "%s\n" "$1" | LC_ALL=C sort)" = "$(printf "default\nnoble")" ]
+	' sh "$(awk '
+		function finish() {
+			if (in_call)
+				print (noble ? "noble" : has_with ? "with" : "default")
+		}
+		/^  [A-Za-z0-9_-]+:[ \t]*$/ {
+			finish()
+			in_call = 0
+			has_with = 0
+			noble = 0
+			next
+		}
+		/uses:[ \t]*\.\/\.github\/workflows\/packaging-debian\.yml[ \t]*$/ {
+			in_call = 1
+			next
+		}
+		in_call && /^[ \t]*with:[ \t]*$/ { has_with = 1; next }
+		in_call && /^[ \t]*flavour:[ \t]*noble[ \t]*$/ { noble = 1; next }
+		END { finish() }
+	' "$release")"
+	check "the release job waits for the noble build" grep -qE \
+		'^[ \t]+needs:.*\bdebian-noble\b' "$release"
+	# The guardian of the release: both flavours' packages are expected, under
+	# distinct names, and the expected count and guard list are updated with
+	# them.  A missing or misnamed noble file stops the release instead of
+	# publishing a half release or letting bookworm's file stand in for it.
+	for f in baijiu_\$\{DEBIAN_VERSION\}_amd64.noble.deb \
+		 baijiu-dkms_\$\{DEBIAN_VERSION\}_amd64.noble.deb \
+		 baijiu_\$\{DEBIAN_VERSION\}_amd64.noble.buildinfo \
+		 baijiu_\$\{DEBIAN_VERSION\}_amd64.noble.changes; do
+		check "the release expects $f" grep -qF -- "$f" "$release"
+	done
+	check "the release allows four .deb files" grep -qE \
+		'count "\.deb files"[ \t]+"\*\.deb"[ \t]+4' "$release"
+	expected_count=$(awk '
+		/expected=\$\(printf/ { in_list = 1; next }
+		in_list && /\| LC_ALL=C sort\)/ {
+			if ($0 ~ /^[ \t]*"/)
+				n++
+			exit
+		}
+		in_list && /^[ \t]*"/ { n++ }
+		END { print n + 0 }
+	' "$release")
+	check "the release guard lists fourteen payload files" test "$expected_count" = 14
+	check "and the sums cover every file it gathered" grep -qF \
+		'find . -maxdepth 1 -type f ! -name SHA256SUMS' "$release"
+
+	# Run the release job's own gather, sums and verify steps against a fake
+	# incoming tree laid out as the five artifacts are: it renames the noble
+	# files, accepts exactly the fourteen payload files and writes sums that
+	# verify.  Then take the noble pair away and check the guard refuses to
+	# publish a release without it.
+	release_run() {	# step name
+		awk -v want="$1" '
+			/^[ \t]*- [a-z]+:/ {
+				name = $0
+				sub(/^[ \t]*- name:[ \t]*/, "", name)
+				in_step = (name == want)
+				in_run = 0
+				next
 			}
-			exit 0
-		}' "$release"
+			in_step && /^[ \t]*run: \|/ { in_run = 1; next }
+			in_run { print }
+		' "$release"
+	}
+	mkfake() {	# dir
+		local d=$1
+		mkdir -p "$d/incoming/deb" "$d/incoming/deb-noble" \
+			"$d/incoming/arch" "$d/incoming/source" "$d/incoming/portable"
+		printf 'bookworm userspace\n' > "$d/incoming/deb/baijiu_0.0.0_amd64.deb"
+		printf 'bookworm module\n' > "$d/incoming/deb/baijiu-dkms_0.0.0_amd64.deb"
+		printf 'bookworm buildinfo\n' > "$d/incoming/deb/baijiu_0.0.0_amd64.buildinfo"
+		printf 'bookworm changes\n' > "$d/incoming/deb/baijiu_0.0.0_amd64.changes"
+		printf 'noble userspace\n' > "$d/incoming/deb-noble/baijiu_0.0.0_amd64.deb"
+		printf 'noble module\n' > "$d/incoming/deb-noble/baijiu-dkms_0.0.0_amd64.deb"
+		printf 'noble buildinfo\n' > "$d/incoming/deb-noble/baijiu_0.0.0_amd64.buildinfo"
+		printf 'noble changes\n' > "$d/incoming/deb-noble/baijiu_0.0.0_amd64.changes"
+		printf 'arch userspace\n' > "$d/incoming/arch/baijiu-0.0.0-1-x86_64.pkg.tar.zst"
+		printf 'arch module\n' > "$d/incoming/arch/baijiu-dkms-0.0.0-1-x86_64.pkg.tar.zst"
+		printf 'source\n' > "$d/incoming/source/baijiu-0.0.0.tar.gz"
+		printf 'portable\n' > "$d/incoming/portable/baijiu-0.0.0-x86_64.tar.zst"
+		(cd "$d/incoming/source" && sha256sum baijiu-0.0.0.tar.gz > baijiu-0.0.0.tar.gz.sha256)
+		(cd "$d/incoming/portable" && sha256sum baijiu-0.0.0-x86_64.tar.zst > baijiu-0.0.0-x86_64.tar.zst.sha256)
+		: > "$d/incoming/deb/SHA256SUMS"
+		: > "$d/incoming/deb-noble/SHA256SUMS"
+	}
+	rel_gather=$(mktemp -d) || exit 1
+	mkfake "$rel_gather"
+	release_run "Gather them as the release's assets" > "$rel_gather/gather.sh"
+	release_run "SHA256SUMS" > "$rel_gather/sums.sh"
+	release_run "And the sums are of these files" > "$rel_gather/verify.sh"
+	check "the release gathers and renames the fourteen fake artifacts" sh -c \
+		'cd "$1" && VERSION=0.0.0 DEBIAN_VERSION=0.0.0 PKGVER=0.0.0 PKGREL=1 bash gather.sh' \
+		sh "$rel_gather"
+	check "the noble .debs are in the release with .noble" test \
+		-e "$rel_gather/dist/baijiu_0.0.0_amd64.noble.deb" -a \
+		-e "$rel_gather/dist/baijiu-dkms_0.0.0_amd64.noble.deb" -a \
+		-e "$rel_gather/dist/baijiu_0.0.0_amd64.noble.buildinfo" -a \
+		-e "$rel_gather/dist/baijiu_0.0.0_amd64.noble.changes"
+	check "the bookworm .debs keep their names" test \
+		-e "$rel_gather/dist/baijiu_0.0.0_amd64.deb" -a \
+		-e "$rel_gather/dist/baijiu-dkms_0.0.0_amd64.deb"
+	check "the release has fourteen payload files" test \
+		"$(find "$rel_gather/dist" -maxdepth 1 -type f | wc -l)" = 14
+	check "the sums step writes SHA256SUMS over them" sh -c \
+		'cd "$1" && bash sums.sh' sh "$rel_gather"
+	check "and it has fourteen lines" test \
+		"$(wc -l < "$rel_gather/dist/SHA256SUMS")" = 14
+	check "and every digest verifies" sh -c \
+		'cd "$1" && bash verify.sh' sh "$rel_gather"
+	rel_missing=$(mktemp -d) || exit 1
+	cp -a "$rel_gather/incoming" "$rel_missing/"
+	rm -f "$rel_missing/incoming/deb-noble/baijiu_0.0.0_amd64.deb"
+	rel_missing_rc=0
+	(cd "$rel_missing" && VERSION=0.0.0 DEBIAN_VERSION=0.0.0 PKGVER=0.0.0 PKGREL=1 \
+		bash "$rel_gather/gather.sh") > "$rel_missing/out" 2>&1 || rel_missing_rc=$?
+	check "a release without the noble userspace .deb is stopped" \
+		test "$rel_missing_rc" != 0
+	check "and it names the missing noble file" grep -qF \
+		'the release needs one the noble userspace .deb, baijiu_0.0.0_amd64.noble.deb' \
+		"$rel_missing/out"
+	rm -rf "$rel_gather" "$rel_missing"
 else
 	echo "SKIP there is no release workflow to check the contract with"
 fi
