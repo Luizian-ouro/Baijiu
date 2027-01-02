@@ -62,13 +62,17 @@ check "the broken copy is kept" test -f /opt/lsw/0.0.3/bin/lsw
 rm -rf /opt/lsw/0.0.3 "$broken_out"
 unset LSW_SOURCE
 
-# bju update from a fake source tree: a failed smoke keeps the old tree and
-# current, and a good update switches and removes the old version.
+# bju update from a fake source tree: a failed smoke or wineboot keeps the old
+# tree and current, a warning is harmless, and a good update switches and
+# removes the old version.
 fake_src=$(mktemp -d)
 fake_prefix=$(mktemp -d)
 fake_out=$(mktemp)
+fake_log=$fake_prefix/wineboot.log
 mkdir -p "$fake_src/scripts" "$fake_prefix/1.0.0/bin" \
-	"$fake_prefix/data" "$fake_prefix/run" "$fake_prefix/home"
+	"$fake_prefix/data/lsw/prefixes/work/drive_c" \
+	"$fake_prefix/run" "$fake_prefix/home"
+: > "$fake_log"
 printf '9.9.9\n' > "$fake_src/VERSION"
 : > "$fake_src/scripts/versions.sh"
 printf 'all:\n\t@true\n' > "$fake_src/Makefile"
@@ -86,13 +90,24 @@ if [ -n "$FAKE_BROKEN" ]; then
 else
 	printf '#!/bin/sh\necho wine-9.9.9\n' > "$root/bin/wine"
 fi
+cat > "$root/bin/wineboot" <<'BOOT'
+#!/bin/sh
+echo "wineboot $* in $WINEPREFIX" >> "${FAKE_LOG:-/dev/null}"
+case ${FAKE_WINEBOOT:-good} in
+fail) echo "wineboot failed" >&2; exit 1 ;;
+warn) echo "wine: warning: failed to update prefix" >&2; exit 0 ;;
+esac
+exit 0
+BOOT
 printf '#!/bin/sh\nexit 0\n' > "$root/bin/lsw"
-chmod 755 "$root/bin/wine" "$root/bin/lsw"
+chmod 755 "$root/bin/wine" "$root/bin/wineboot" "$root/bin/lsw"
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$fake_src/scripts/install-module.sh"
 chmod 755 "$fake_src/scripts/install-user.sh" "$fake_src/scripts/install-module.sh"
 fake_update() {
-	env FAKE_BROKEN="${FAKE_BROKEN:-}" LSW_SOURCE="$fake_src" \
+	env FAKE_BROKEN="${FAKE_BROKEN:-}" \
+		FAKE_WINEBOOT="${FAKE_WINEBOOT:-good}" FAKE_LOG="$fake_log" \
+		LSW_SOURCE="$fake_src" \
 		LSW_ROOT="$fake_prefix/current" XDG_DATA_HOME="$fake_prefix/data" \
 		XDG_RUNTIME_DIR="$fake_prefix/run" HOME="$fake_prefix/home" \
 		LSW_TOOL_TIMEOUT=1 lsw update "$@"
@@ -110,9 +125,29 @@ check "the old tree is kept after a failed source update" test \
 check "the failed staging is gone" sh -c \
 	'! find "$1" -maxdepth 1 -name ".staging-*" | grep .' sh "$fake_prefix"
 check "the failed version is not in place" test ! -e "$fake_prefix/9.9.9"
-fake_update >"$fake_out" 2>&1
+check "the failed smoke did not refresh the prefix" test ! -s "$fake_log"
+
+FAKE_WINEBOOT=fail fake_update >"$fake_out" 2>&1
 got=$?
-check "a source update with a good smoke succeeds" test "$got" = 0
+check "a source update with a failed wineboot is rolled back" test "$got" = 3
+check "and says why" grep -q \
+	'^bju: the prefix refresh failed; 1\.0\.0 is still the one in use$' \
+	"$fake_out"
+check "and names the failed prefix" grep -qE \
+	'^bju: wineboot -u failed in .*prefixes/work \(status 1\)$' "$fake_out"
+check "current is back after a failed wineboot" test \
+	"$(readlink "$fake_prefix/current")" = 1.0.0
+check "the old tree is kept after a failed wineboot" test \
+	-f "$fake_prefix/1.0.0/bin/wine"
+check "the rolled-back version is not in place" test ! -e "$fake_prefix/9.9.9"
+check "no staging is left after a failed wineboot" sh -c \
+	'! find "$1" -maxdepth 1 -name ".staging-*" | grep .' sh "$fake_prefix"
+check "wineboot ran in the prefix before the rollback" grep -q \
+	"wineboot -u in .*prefixes/work" "$fake_log"
+
+FAKE_WINEBOOT=warn fake_update >"$fake_out" 2>&1
+got=$?
+check "a source update with a good smoke and a wineboot warning succeeds" test "$got" = 0
 check "current moved to the new source version" test \
 	"$(readlink "$fake_prefix/current")" = 9.9.9
 check "the old version is removed after a good update" test ! -e "$fake_prefix/1.0.0"
