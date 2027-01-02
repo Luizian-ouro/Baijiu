@@ -130,9 +130,10 @@ of the same two names, the portable bundle, and the source tarball.  A release
 publishes eleven assets: those ten files — the four packages, the source tarball
 and the portable bundle, the `.buildinfo` and `.changes` of the Debian build, and
 the `.sha256` of each tarball — and a `SHA256SUMS` over them.
-`v0.1.0` is the first release; [docs/PACKAGING.md](docs/PACKAGING.md) describes
-the portable bundle and the Debian package, what each installs and cannot do,
-and [packaging/arch/README.md](packaging/arch/README.md) the Arch package.  The
+`v0.1.0` was the first release and `v0.1.1` is the current one;
+[docs/PACKAGING.md](docs/PACKAGING.md) describes the portable bundle and the
+Debian package, what each installs and cannot do, and
+[packaging/arch/README.md](packaging/arch/README.md) the Arch package.  The
 packages are not signed, and there are no RPM packages.
 
 ```sh
