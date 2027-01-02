@@ -6539,10 +6539,11 @@ static void usage(FILE *out)
 	fprintf(out,
 		"usage: bju program.exe [arguments]\n"
 		"       bju script.cmd [arguments]\n"
-		"                               a script (.bat .vbs .vbe .js .jse .wsf),\n"
+		"                               a script (.bat .cmd .vbs .vbe .js .jse .wsf),\n"
 		"                               an installer (.msi) or a link (.lnk)\n"
 		"       bju package.msix        an app package through its installer\n"
-		"                               (.msixbundle .appx .appxbundle .appinstaller)\n"
+		"                               (.msix .msixbundle .appx .appxbundle\n"
+		"                               .appinstaller)\n"
 		"       bju name [arguments]    a program that comes with Windows, e.g. bju cmd\n"
 		"       bju library.dll entry-point [arguments]\n"
 		"       bju status              what is installed and in use\n"

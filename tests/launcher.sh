@@ -59,6 +59,20 @@ check_status() {	# name expected-status command...
 		status=1
 	fi
 }
+check_args() {	# name expected-lines command...
+	local name=$1 want=$2 out
+	shift 2
+	out=$("$@" 2>&1)
+	out=$(grep '^arg=\[' <<< "$out")
+	if [ "$out" = "$want" ]; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name: arguments do not match"
+		printf '%s\n' "$want" | sed 's/^/     want: /'
+		printf '%s\n' "${out:-<none>}" | sed 's/^/      got: /'
+		status=1
+	fi
+}
 
 steam=$HOME/.local/share/Steam
 library="$tmp/my games"
@@ -80,6 +94,20 @@ for ext in bat cmd msi vbs vbe js jse wsf lnk BAT CMD MSI VBS VBE JS JSE WSF LNK
 	printf 'script\n' > "$tmp/script.$ext"
 	check "extension .$ext" "arg=[$tmp/script.$ext]" "$lsw" "$tmp/script.$ext"
 done
+# a PE image keeps its own path when its name has a script extension
+{
+	printf 'MZ'
+	dd if=/dev/zero bs=1 count=58 2>/dev/null
+	printf '\100\000\000\000'
+	printf 'PE\000\000\144\206'
+	dd if=/dev/zero bs=1 count=16 2>/dev/null
+	printf '\000\040'
+} > "$tmp/program.dll.cmd"
+dos=$(realpath "$tmp/program.dll.cmd" | sed 's,/,\\,g')
+check "PE with a script extension runs as a DLL" 'arg=[C:\windows\system32\rundll32.exe]' \
+	"$lsw" "$tmp/program.dll.cmd" Entry x
+check "PE path and entry point" "arg=[Z:$dos,Entry]" "$lsw" "$tmp/program.dll.cmd" Entry x
+check "arguments of a PE DLL with a script extension" "arg=[x]" "$lsw" "$tmp/program.dll.cmd" Entry x
 mkdir -p "$tmp/with space" "$tmp/dir.cmd" "$tmp/dir.vbs"
 printf 'script\n' > "$tmp/with space/run scripts.cmd"
 printf 'script\n' > "$tmp/dir.vbs/run.cmd"
@@ -98,7 +126,15 @@ for ext in msix msixbundle appx appxbundle appinstaller MSIX; do
 	check "package .$ext" "arg=[$tmp/package.$ext]" "$lsw" "$tmp/package.$ext"
 done
 check "package uses start" "arg=[start]" "$lsw" "$tmp/package.msix" "ignored"
-check_not "package arguments are ignored" "arg=[ignored]" "$lsw" "$tmp/package.msix" "ignored"
+check "package waits" "arg=[/wait]" "$lsw" "$tmp/package.msix" "ignored"
+check "package uses unix paths" "arg=[/unix]" "$lsw" "$tmp/package.msix" "ignored"
+check_args "package start arguments" \
+"arg=[start]
+arg=[/wait]
+arg=[/unix]
+arg=[$tmp/package.msix]" \
+	"$lsw" "$tmp/package.msix" "ignored"
+check_not "package arguments are ignored" "arg=\[ignored\]" "$lsw" "$tmp/package.msix" "ignored"
 check "usage names scripts" "       bju script.cmd [arguments]" "$lsw" --help
 check "usage names installer and link" "                               an installer (.msi) or a link (.lnk)" "$lsw" --help
 check "usage names packages" "       bju package.msix        an app package through its installer" "$lsw" --help

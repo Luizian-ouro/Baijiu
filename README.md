@@ -358,10 +358,11 @@ Run programs directly, or with `bju` (`lsw` is a link to it, and works the same)
 
 ```
 bju program.exe arguments     the same as ./program.exe arguments
-bju script.cmd arguments      a script (.bat .vbs .vbe .js .jse .wsf),
+bju script.cmd arguments      a script (.bat .cmd .vbs .vbe .js .jse .wsf),
                               an installer (.msi) or a link (.lnk)
 bju package.msix              an app package, through its installer
-                              (.msixbundle .appx .appxbundle .appinstaller)
+                              (.msix .msixbundle .appx .appxbundle
+                              .appinstaller)
 bju cmd                       a program that comes with Windows
 bju wine winecfg              Wine's own tools: winecfg, regedit, msiexec, wineboot ...
 bju service list              the services of the prefix, and their state
