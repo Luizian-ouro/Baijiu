@@ -86,6 +86,7 @@ done
 for f in "$work"/share/wine/fonts/LICENSE.*; do
 	[ -f "$f" ] && cp "$f" "$work/LICENSES/${f##*/}"
 done
+[ -f "$work/share/wine/LICENSE.signing-roots" ] && cp "$work/share/wine/LICENSE.signing-roots" "$work/LICENSES/"
 
 # what the LGPLs ask for: where each piece came from, and where the pins are
 {
@@ -100,6 +101,7 @@ done
 	echo "ICU:           $PROTON_RAW/$ICU32 and $PROTON_RAW/$ICU64"
 	echo "Liberation:    $LIBERATION"
 	echo "Uno icons:     $ICONS_RAW/$ICONS"
+	echo "Signing roots: https://www.ccadb.org (CDLA-Permissive-2.0)"
 	echo
 	echo "The SHA-256 of each tarball and the revision of each clone are in"
 	echo "share/lsw/versions.sh; the Wine patches are in the source repository."

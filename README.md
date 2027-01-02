@@ -38,12 +38,17 @@ other half of what WSL is, the part that manages a distribution rather than runs
 that stays up and is looked after, a command line for it, the two directions of interop, and a way to
 install, update and roll it back.
 
-Its own additions to the Wine series are the patches from `1153` on, beginning with `1153` for
-`net.allow_l2` and `1154`, which spells out the names of four privileges that `icacls` looks up
-instead of the narrow-string macros it used, because the PE build does not define `UNICODE` and
-clang refuses what gcc would only warn about. Everything under `docs/` still says LSW where it
-describes the engine, which is the point: it is the same engine, and LSW's licence and copyright
-notices stay as they are.
+Its own additions to the Wine series are patches `1153` to `1161` (with `1158` unused), beginning
+with `1153` for `net.allow_l2` and `1154`, which spells out the names of four privileges that
+`icacls` looks up instead of the narrow-string macros it used, because the PE build does not define
+`UNICODE` and clang refuses what gcc would only warn about. Patches from `1162` on are standalone
+fixes backported from upstream LSW after the fork point, followed by the `WinVerifyTrust()` chain,
+time stamp and installer checks (`1196` to `1202`). The roots that vouch for signed programs come
+from the Common CA Database: `scripts/signing-roots.txt` pins each by its SHA-256 digest,
+`scripts/fetch-sources.sh` builds `src/dl/signing-roots.sst` from the certificates, and
+`scripts/install-user.sh` installs it with its licence. Everything under `docs/` still says LSW
+where it describes the engine, which is the point: it is the same engine, and LSW's licence and
+copyright notices stay as they are.
 
 The engine, LSW, is WSL turned around. A kernel module, `lsw.ko`, gives Windows code
 the kernel services it expects, underneath the Windows user space that Valve's Proton
@@ -82,6 +87,10 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
 * **diagnosis**: `bju doctor`, fourteen checks with `--json` (including a sampled watchdog of the prefix's driver hosts), `bju version` with the pins, `bju trace` for the prefix's processes, driver hosts, sampled CPU/thread state, bounded session-log tail and kernel messages, and a per-prefix session log of what `services.exe`/`winedevice.exe` wrote
 * **two things the engine had only on paper**: `max_user_mb` covers reply buffers now and is exact,
   and `bju-net` refuses to put a packet on an interface that LSW did not make
+* **signature checks of programs and installers**: the backported `WinVerifyTrust()` checks
+  certificates are for signing code, chains are complete and time stamped, installers have their
+  digests checked, and trusted roots for signed code are taken from the Common CA Database
+  (`scripts/signing-roots.txt`) and not reused for web sites
 * **CI**, and [docs/PARITY.md](docs/PARITY.md): every capability of WSL next to what this fork does,
   with the test that pins it and the gap where there is none
 
@@ -754,7 +763,10 @@ LGPL-2.1, dxvk-nvapi, Microsoft's driver framework (`kmdf/LICENSE.MIT`) and Micr
 (`libs/symcrypt`) and the texts of the errors of `esent.dll` under the MIT license, and the fonts, which are the
 Liberation fonts under the names that Windows uses, under the SIL Open Font License, and the icons of the
 Uno Platform under the Apache License 2.0. The list of games in `tools/steam-games.h` comes from Proton, under a BSD
-license. Wine's header `mi.h` is that of mingw-w64, in the public domain.
+license. Wine's header `mi.h` is that of mingw-w64, in the public domain. The list of certificate
+authorities that vouch for signed programs (`signing-roots.sst`) comes from the
+[Common CA Database](https://www.ccadb.org) under the Community Data License Agreement – Permissive –
+Version 2.0 (`scripts/CDLA-Permissive-2.0.txt`, installed as `share/wine/LICENSE.signing-roots`).
 
 Baijiu is a derivative of LSW under the same terms, with LSW's copyright notices kept and the changes
 of this fork recorded in its git history, which is what GPL-2.0 and LGPL-2.1 ask for.
