@@ -331,22 +331,40 @@ bju usb attach HOST BUSID               bring in a device that usbipd exports th
 `LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
 
 The session log of a prefix is `$XDG_RUNTIME_DIR/lsw/<prefix>.log` (with
-`/tmp/lsw-<uid>/lsw/<prefix>.log` when `XDG_RUNTIME_DIR` is not set). It is private (`0600`) and
-holds the stdout and stderr of `services.exe`, `winedevice.exe` and the other helpers that
-`lsw-session` starts, with timestamped markers for session start and stop, service start and
-restart, and driver hosts starting and ending. A new session moves the old log to `.log.1`
-(replacing an older `.log.1`) and starts a fresh one; during a session, a log that passes 256 KiB
-is truncated to its last 64 KiB with a marker. The current log and its previous rotation stay
-in the runtime directory for inspection after the session ends. `bju trace` prints the path and
-the last at most 20 lines (8 KiB, each line capped at 512 bytes) as text or in its `log` JSON
-object (`path`, `present`, `truncated`, `tail`). For live driver hosts it samples `/proc` for
-250 ms by default (`--sample MS` changes or disables it with `0`) and reports each process's
-state, CPU time and CPU percentage, its threads' states and percentages, and warnings for a
-process or thread burning at least 80% CPU or stuck in `D` (uninterruptible) state; the JSON
-adds `sample_ms` and per-process `state`, `cpu_ms`, `cpu_percent`, `busy`, `stuck`, `warning`
-and `threads`. `LSW_PROC_ROOT` points the trace's process and stat lookups at another tree, which
-the tests use with fake driver hosts.
+`/tmp/lsw-<uid>/lsw/<prefix>.log` when `XDG_RUNTIME_DIR` is not set). The runtime directory is
+created and checked to be a private directory of the user (`0700`, not a symlink); with the /tmp
+fallback `/tmp/lsw-<uid>` is checked the same way. The log is a regular file of the user with mode
+`0600`, opened without following symlinks. It holds the stdout and stderr of `services.exe`,
+`winedevice.exe` and the other helpers that `lsw-session` starts, with timestamped markers for
+session start and stop, service start/stop/restart, and driver hosts starting and ending. A new
+session moves the old log to `.log.1` (replacing an older `.log.1`) and starts a fresh one; a
+symlink or FIFO at the log path is removed instead of followed, and an error rotating `.log.1`
+(for example a non-empty directory there) fails the session before anything is opened. A
+per-prefix lock held from before rotation until exit means a concurrent second start exits with
+status 2 without touching the log. During a session, once a log passes 256 KiB (checked in the
+event loop and while waiting for helpers) it is rewritten to a marker plus the latest complete
+lines that fit in the last 64 KiB; a partial first line is dropped, and the log can grow past
+256 KiB again between checks (it is a soft cap). The tail is read before truncation, the marker
+states how many bytes were kept, and a writer that is still appending is not cut off. The current
+log and its previous rotation stay in the runtime directory for inspection after the session ends.
 
+`bju trace` prints the path and the last at most 20 lines (from the last 8 KiB, each line capped at
+512 bytes) as text or in its `log` JSON object (`path`, `present`, `truncated`, `tail`); a missing
+log is `present:false`, and a symlinked, non-regular, foreign-owned or unreadable log is not
+followed or read. Text shows the same tail with control characters and malformed UTF-8 replaced by
+`?`; JSON escapes quotes, backslashes and control bytes as standard strings. The JSON top-level
+fields are `prefix`, `module`, `sample_ms`, `log`, `processes` and `messages`. For live driver hosts
+it samples `/proc` for 250 ms by default (`--sample MS` from 0 to 60000; `0` disables the sampling
+window and all CPU/state warnings). Per process it reports `pid`, `kind`, `state`, `cpu_ms`,
+`cpu_percent`, `busy`, `stuck`, `sampled`, `warning`, `threads` and `command`; per thread `tid`,
+`state`, `cpu_ms`, `cpu_percent`, `busy`, `stuck` and `warning`. A process or thread burning at
+least 80% CPU is busy with a `burning CPU` warning; `D` is stuck (and warns `stuck (state D)`),
+`T` warns `stopped (state T)` but is not `stuck`. A process percentage is the sum over all its
+threads, so it can exceed 100% on several cores; thread percentages are per thread. Up to 32
+threads per process are listed. Samples identify processes and threads by pid/tid and start
+time: one that exits or is reused during the window is reported with state `?`, `sampled:false`
+and no stale warning or CPU time. `LSW_PROC_ROOT` points both the trace's and the session's
+`/proc` lookups at another tree, which the tests use with fake driver hosts.
 The two sides see each other's programs: a Windows command prompt has `unix`, which runs a Linux
 program and gives back its exit status (`unix -p` turns `Z:\path` into `/path`), and Windows
 programs find the directories of Linux at the end of their `PATH`, as the `Z:` drive, unless
@@ -601,8 +619,8 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds and sampled CPU/stuck states from a fake `/proc`), `usb`, `install` (with fake package managers) |
-| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, rotation and truncation) |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds and sanitization, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers) |
+| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, rotation, truncation, unsafe paths, concurrent starts and service restarts) |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |

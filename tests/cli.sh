@@ -605,7 +605,24 @@ check "the channels reach wine" grep -q '^+relay$' "$LSW_TEST_LOG.env"
 # a process that belongs to a prefix is listed with what it is
 pref=$tmp/trace-prefix
 mkdir -p "$pref"
-WINEPREFIX=$pref bash -c 'exec -a "C:\windows\system32\winedevice.exe" sleep 5' &
+mkdir -p "$XDG_RUNTIME_DIR/lsw"
+chmod 700 "$XDG_RUNTIME_DIR/lsw"
+rm -f "$XDG_RUNTIME_DIR/lsw/trace-prefix.log" "$XDG_RUNTIME_DIR/lsw/trace-prefix.log.1"
+check "trace says when there is no session log" \
+	sh -c 'LSW_PREFIX=$1 "$2" trace | grep -q "(no session log)"' sh "$pref" "$lsw"
+cat > "$tmp/check_missing_log.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw, path = sys.argv[1:4]
+out = subprocess.check_output([lsw, "trace", "--json"],
+			      env=dict(os.environ, LSW_PREFIX=prefix), text=True)
+d = json.loads(out)
+log = d["log"]
+assert log == {"path": path, "present": False, "truncated": False, "tail": []}, log
+PY
+check "the missing log is present:false with an empty tail" \
+	python3 "$tmp/check_missing_log.py" "$pref" "$lsw" "$XDG_RUNTIME_DIR/lsw/trace-prefix.log"
+WINEPREFIX=$pref bash -c 'exec -a "C:\\windows\\system32\\winedevice.exe" sleep 5' &
 trace_pid=$!
 sleep 0.2
 check "a driver host is listed" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -q "driver .*winedevice.exe"' sh "$pref" "$lsw"
@@ -614,19 +631,36 @@ check "a live driver host is sampled by default" sh -c 'LSW_PREFIX=$1 "$2" trace
 kill "$trace_pid" 2>/dev/null
 wait "$trace_pid" 2>/dev/null
 
-# the session log is shown by path and a bounded recent tail
+# the session log is shown by path and a bounded, sanitized recent tail
 mkdir -p "$XDG_RUNTIME_DIR/lsw"
+chmod 700 "$XDG_RUNTIME_DIR/lsw"
 trace_log=$XDG_RUNTIME_DIR/lsw/trace-prefix.log
-{
-	i=1
-	while [ $i -le 100 ]; do echo "old line $i"; i=$((i + 1)); done
-	echo "recent driver line"
-	head -c 700 /dev/zero | tr '\0' y
-	echo
-} > "$trace_log"
+rm -f "$trace_log" "$trace_log.1"
+python3 - "$trace_log" <<'PY'
+import sys
+
+out = []
+for i in range(100):
+    out.append(("old line %03d %s\n" % (i, "a" * 80)).encode())
+out.append(b"far-sentinel\n")
+for i in range(5):
+    out.append(("big %d %s\n" % (i, "b" * 2000)).encode())
+out.append(b"near-sentinel\n")
+out.append(b"recent driver line\n")
+out.append(b"y" * 700 + b"\n")
+out.append(b"ctrl\x01tab\tquote\"slash\\\n")
+out.append(b"bad\xffutf8\x7fend\n")
+open(sys.argv[1], "wb").write(b"".join(out))
+PY
 check "trace names the session log" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "driver log: $3"' sh "$pref" "$lsw" "$trace_log"
 check "trace shows the recent tail" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "recent driver line"' sh "$pref" "$lsw"
-check "trace marks a truncated tail" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "driver log: $3 (truncated)"' sh "$pref" "$lsw" "$trace_log"
+check "trace marks a truncated tail" sh -c 'LSW_PREFIX=$1 "$2" trace --json | grep -q "\"present\":true"' sh "$pref" "$lsw"
+check "trace sanitizes control bytes in text" \
+	sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "ctrl?tab?quote\"slash\\"' sh "$pref" "$lsw"
+check "trace sanitizes malformed UTF-8 in text" \
+	sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "bad?utf8?end"' sh "$pref" "$lsw"
+check "trace hides the far old line in text" \
+	sh -c '! LSW_PREFIX=$1 "$2" trace | grep -qF "far-sentinel"' sh "$pref" "$lsw"
 cat > "$tmp/check_trace_log.py" <<'PY'
 import json, os, subprocess, sys
 
@@ -641,36 +675,136 @@ assert log["truncated"] is True, log
 tail = log["tail"]
 assert 0 < len(tail) <= 20, len(tail)
 assert all(len(line) <= 512 for line in tail), [len(x) for x in tail]
-assert any(line == "recent driver line" for line in tail), tail
-assert not any(line == "old line 1" for line in tail), tail
+assert "far-sentinel" not in tail, tail
+assert "near-sentinel" in tail, tail
+assert "recent driver line" in tail, tail
+assert any(len(line) == 512 and line.startswith("big ") for line in tail), tail
+assert 'ctrl?tab?quote"slash\\' in tail, tail
+assert "bad?utf8?end" in tail, tail
+assert all(not any(ord(c) < 0x20 or ord(c) == 0x7f for c in line) for line in tail)
 PY
-check "the trace JSON has a bounded log tail" python3 "$tmp/check_trace_log.py" "$pref" "$lsw" "$trace_log"
+check "the trace JSON has the 8 KiB tail, line caps and sanitizing" \
+	python3 "$tmp/check_trace_log.py" "$pref" "$lsw" "$trace_log"
 
-# driver hosts and their threads: idle, burning CPU and stuck, from a fake /proc
+python3 - "$trace_log" <<'PY'
+import sys
+
+with open(sys.argv[1], "w") as f:
+    for i in range(30):
+        f.write("line %d\n" % i)
+PY
+cat > "$tmp/check_trace_lines.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw = sys.argv[1:3]
+d = json.loads(subprocess.check_output([lsw, "trace", "--json"],
+				       env=dict(os.environ, LSW_PREFIX=prefix), text=True))
+tail = d["log"]["tail"]
+assert tail == ["line %d" % i for i in range(10, 30)], tail
+assert d["log"]["truncated"] is True, d["log"]
+PY
+check "the trace tail keeps at most 20 lines" python3 "$tmp/check_trace_lines.py" "$pref" "$lsw"
+
+# a symlinked log and a FIFO are not read, and an unsafe runtime dir is refused
+printf 'VICTIM-SECRET\n' > "$tmp/victim"
+rm -f "$trace_log"
+ln -s "$tmp/victim" "$trace_log"
+check "a symlinked log is not followed" sh -c '
+	out=$(LSW_PREFIX=$1 "$2" trace --json)
+	printf "%s\n" "$out" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+assert d[\"log\"][\"present\"] is False, d[\"log\"]
+assert d[\"log\"][\"tail\"] == [], d[\"log\"]
+" && ! printf "%s" "$out" | grep -q VICTIM-SECRET
+' sh "$pref" "$lsw"
+check "and its target is untouched" test "$(cat "$tmp/victim")" = "VICTIM-SECRET"
+rm -f "$trace_log"
+mkfifo "$trace_log"
+check "a FIFO log does not hang trace" \
+	sh -c 'timeout 5 env LSW_PREFIX="$1" "$2" trace --json > "$3"' sh "$pref" "$lsw" "$tmp/fifo.json"
+check "and is reported as absent" python3 -c '
+import json
+d = json.load(open("'"$tmp/fifo.json"'"))
+assert d["log"]["present"] is False, d["log"]
+assert d["log"]["tail"] == [], d["log"]
+'
+rm -f "$trace_log"
+
+bad_runtime=$tmp/bad-runtime
+mkdir -p "$bad_runtime/lsw"
+chmod 777 "$bad_runtime/lsw"
+printf 'UNSAFE-SECRET\n' > "$bad_runtime/lsw/trace-prefix.log"
+check "an unsafe runtime dir is not read" sh -c '
+	out=$(XDG_RUNTIME_DIR=$1 LSW_PREFIX=$2 "$3" trace --json)
+	printf "%s\n" "$out" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+assert d[\"log\"][\"present\"] is False, d[\"log\"]
+assert d[\"log\"][\"tail\"] == [], d[\"log\"]
+" && ! printf "%s" "$out" | grep -q UNSAFE-SECRET
+' sh "$bad_runtime" "$pref" "$lsw"
+
+# driver hosts and their threads: idle, burning CPU, stuck, stopped, capped
 fake_proc=$tmp/proc
-mkdir -p "$fake_proc/4101/task/4101" "$fake_proc/4102/task/4102" "$fake_proc/4103/task/4103"
-fake_stat() {	# pid comm state utime stime file
-	printf '%s (%s) %s 1 1 1 0 -1 4194304 0 0 0 0 %s %s 0 20 0 1 0 100 1000 1 0\n' \
-		"$1" "$2" "$3" "$4" "$5" > "$6"
+clk=$(getconf CLK_TCK 2>/dev/null || echo 100)
+high=$((clk * 600 * 85 / 100000))
+low=$((clk * 600 * 75 / 100000))
+fake_stat() {	# pid comm state utime stime starttime file
+	printf '%s (%s) %s 1 1 1 0 -1 4194304 0 0 0 0 %s %s 0 20 0 1 0 100 %s 1 0\n' \
+		"$1" "$2" "$3" "$4" "$5" "$6" > "$7"
 }
-for fp in 4101 4102 4103; do
+for fp in 4101 4102 4103 4212 4203 4204 4206 4207 4208 4209; do
+	mkdir -p "$fake_proc/$fp"
 	printf 'C:\\windows\\system32\\winedevice.exe\0' > "$fake_proc/$fp/cmdline"
 	printf 'WINEPREFIX=%s\0' "$pref" > "$fake_proc/$fp/environ"
 done
-fake_stat 4101 winedevice.exe S 10 0 "$fake_proc/4101/stat"
-fake_stat 4101 winedevice.exe S 10 0 "$fake_proc/4101/task/4101/stat"
-fake_stat 4103 winedevice.exe D 5 0 "$fake_proc/4103/stat"
-fake_stat 4103 winedevice.exe D 5 0 "$fake_proc/4103/task/4103/stat"
+mkdir -p "$fake_proc/4101/task/4101" "$fake_proc/4102/task/4102" \
+	"$fake_proc/4103/task/4103" "$fake_proc/4212/task/4212" \
+	"$fake_proc/4203/task/4203" "$fake_proc/4204/task/42041" \
+	"$fake_proc/4204/task/42042" "$fake_proc/4209/task/42091"
+mkdir -p "$fake_proc/4206/task"
+for i in $(seq 1 40); do
+	mkdir -p "$fake_proc/4206/task/$((420600 + i))"
+done
 fake_idle() {
-	fake_stat 4102 winedevice.exe R 0 0 "$fake_proc/4102/stat"
-	fake_stat 4102 winedevice.exe R 0 0 "$fake_proc/4102/task/4102/stat"
+	fake_stat 4101 winedevice.exe S 10 5 1000 "$fake_proc/4101/stat"
+	fake_stat 4101 winedevice.exe S 10 5 1000 "$fake_proc/4101/task/4101/stat"
+	fake_stat 4102 winedevice.exe R 0 0 1000 "$fake_proc/4102/stat"
+	fake_stat 4102 winedevice.exe R 0 0 1000 "$fake_proc/4102/task/4102/stat"
+	fake_stat 4212 winedevice.exe R 0 0 1000 "$fake_proc/4212/stat"
+	fake_stat 4212 winedevice.exe R 0 0 1000 "$fake_proc/4212/task/4212/stat"
+	fake_stat 4103 winedevice.exe D 5 0 1000 "$fake_proc/4103/stat"
+	fake_stat 4103 winedevice.exe D 5 0 1000 "$fake_proc/4103/task/4103/stat"
+	fake_stat 4203 winedevice.exe T 0 0 1000 "$fake_proc/4203/stat"
+	fake_stat 4203 winedevice.exe T 0 0 1000 "$fake_proc/4203/task/4203/stat"
+	fake_stat 4204 winedevice.exe R 0 0 1000 "$fake_proc/4204/stat"
+	fake_stat 42041 winedevice.exe R 0 0 1000 "$fake_proc/4204/task/42041/stat"
+	fake_stat 42042 winedevice.exe R 0 0 1000 "$fake_proc/4204/task/42042/stat"
+	fake_stat 4206 winedevice.exe S 0 0 1000 "$fake_proc/4206/stat"
+	for i in $(seq 1 40); do
+		fake_stat "$((420600 + i))" winedevice.exe S 0 0 1000 \
+			"$fake_proc/4206/task/$((420600 + i))/stat"
+	done
+	fake_stat 4207 winedevice.exe D 0 0 1000 "$fake_proc/4207/stat"
+	fake_stat 4208 winedevice.exe D 0 0 1000 "$fake_proc/4208/stat"
+	fake_stat 4209 winedevice.exe S 0 0 1000 "$fake_proc/4209/stat"
+	fake_stat 42091 winedevice.exe D 0 0 1000 "$fake_proc/4209/task/42091/stat"
 }
-fake_busy() {
-	fake_stat 4102 winedevice.exe R 5000 0 "$fake_proc/4102/stat"
-	fake_stat 4102 winedevice.exe R 5000 0 "$fake_proc/4102/task/4102/stat"
+fake_advance() {
+	fake_stat 4102 winedevice.exe R "$high" 0 1000 "$fake_proc/4102/stat"
+	fake_stat 4102 winedevice.exe R "$high" 0 1000 "$fake_proc/4102/task/4102/stat"
+	fake_stat 4212 winedevice.exe R "$low" 0 1000 "$fake_proc/4212/stat"
+	fake_stat 4212 winedevice.exe R "$low" 0 1000 "$fake_proc/4212/task/4212/stat"
+	fake_stat 4204 winedevice.exe R "$high" 0 1000 "$fake_proc/4204/stat"
+	fake_stat 42041 winedevice.exe R "$high" 0 1000 "$fake_proc/4204/task/42041/stat"
+	fake_stat 42042 winedevice.exe S 0 0 1000 "$fake_proc/4204/task/42042/stat"
+	rm -f "$fake_proc/4207/stat"
+	fake_stat 4208 winedevice.exe D "$high" 0 2000 "$fake_proc/4208/stat"
+	fake_stat 42091 winedevice.exe D "$high" 0 2000 "$fake_proc/4209/task/42091/stat"
 }
 fake_idle
-( sleep 0.3; fake_busy ) &
+( sleep 0.3; fake_advance ) &
 spike=$!
 trace_text=$(LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --sample 600 2>&1)
 wait "$spike"
@@ -678,31 +812,91 @@ check "trace warns of a driver host burning CPU" sh -c 'printf "%s\n" "$1" | gre
 check "and of one stuck in state D" sh -c 'printf "%s\n" "$1" | grep -q "warning:.*stuck (state D)"' sh "$trace_text"
 check "the thread state is shown" sh -c 'printf "%s\n" "$1" | grep -q "thread 4103: state D"' sh "$trace_text"
 check "the idle driver host is shown too" sh -c 'printf "%s\n" "$1" | grep -q "thread 4101: state S"' sh "$trace_text"
+check "a T-state process is stopped, with its thread line" \
+	sh -c 'printf "%s\n" "$1" | grep -q "thread 4203: state T" && printf "%s\n" "$1" | grep -q "warning:.*stopped (state T)"' sh "$trace_text"
+check "the process warning names its busy thread and the thread line is shown" \
+	sh -c 'printf "%s\n" "$1" | grep -q "warning:.*thread 42041 burning CPU" && printf "%s\n" "$1" | grep -q "thread 42041: state R" && printf "%s\n" "$1" | grep -q "thread 42042: state S"' sh "$trace_text"
 fake_idle
-( sleep 0.3; fake_busy ) &
+( sleep 0.3; fake_advance ) &
 spike=$!
 LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --json --sample 600 > "$tmp/trace_proc.json" 2>&1
 wait "$spike"
 cat > "$tmp/check_trace_proc.py" <<'PY'
-import json, sys
+import json, os, sys
 
 d = json.load(open(sys.argv[1]))
+clk = os.sysconf("SC_CLK_TCK")
 assert d["sample_ms"] == 600, d["sample_ms"]
 procs = {p["pid"]: p for p in d["processes"]}
 idle, busy, stuck = procs[4101], procs[4102], procs[4103]
 assert idle["kind"] == busy["kind"] == stuck["kind"] == "driver"
 assert idle["state"] == "S" and idle["sampled"] is True
 assert idle["busy"] is False and idle["stuck"] is False
-assert idle["cpu_percent"] < 80, idle
+assert idle["cpu_ms"] == 15 * 1000 // clk, (idle["cpu_ms"], clk)
+assert idle["threads"][0]["cpu_ms"] == 15 * 1000 // clk, idle["threads"][0]
+assert 80 <= busy["cpu_percent"] < 99, busy
 assert busy["state"] == "R" and busy["sampled"] is True
 assert busy["busy"] is True and busy["cpu_percent"] >= 80, busy
 assert "burning CPU" in busy["warning"], busy
 assert any(t["busy"] and "burning CPU" in t["warning"] for t in busy["threads"]), busy["threads"]
+low = procs[4212]
+assert low["busy"] is False and 70 < low["cpu_percent"] < 80, low
+assert "burning" not in low["warning"], low
 assert stuck["state"] == "D" and stuck["stuck"] is True and stuck["busy"] is False
 assert "stuck" in stuck["warning"], stuck
 assert any(t["tid"] == 4103 and t["state"] == "D" and t["stuck"] for t in stuck["threads"]), stuck["threads"]
+stopped = procs[4203]
+assert stopped["state"] == "T" and stopped["stuck"] is False and stopped["busy"] is False, stopped
+assert "stopped (state T)" in stopped["warning"], stopped
+assert any(t["tid"] == 4203 and t["state"] == "T" and not t["stuck"] and
+           "stopped" in t["warning"] for t in stopped["threads"]), stopped["threads"]
+multi = procs[4204]
+by_tid = {t["tid"]: t for t in multi["threads"]}
+assert set(by_tid) == {42041, 42042}, by_tid
+assert by_tid[42041]["busy"] is True and by_tid[42041]["cpu_percent"] >= 80
+assert by_tid[42042]["busy"] is False and by_tid[42042]["cpu_percent"] < 80
+assert multi["busy"] is True and multi["cpu_percent"] >= 80, multi
+assert "thread 42041 burning CPU" in multi["warning"], multi
+cap = procs[4206]
+assert len(cap["threads"]) == 32, len(cap["threads"])
+exited = procs[4207]
+assert exited["state"] == "?" and exited["sampled"] is False, exited
+assert exited["cpu_ms"] == 0 and exited["busy"] is False and exited["stuck"] is False, exited
+assert exited["warning"] == "" and exited["threads"] == [], exited
+reused = procs[4208]
+assert reused["state"] == "?" and reused["sampled"] is False, reused
+assert reused["cpu_ms"] == 0 and reused["busy"] is False and reused["stuck"] is False, reused
+assert reused["warning"] == "", reused
+thread_reuse = procs[4209]
+assert thread_reuse["state"] == "S" and thread_reuse["sampled"] is True, thread_reuse
+t = [t for t in thread_reuse["threads"] if t["tid"] == 42091][0]
+assert t["state"] == "?" and t["cpu_ms"] == 0, t
+assert t["busy"] is False and t["stuck"] is False and t["warning"] == "", t
 PY
-check "the trace JSON separates idle, busy and stuck driver hosts" python3 "$tmp/check_trace_proc.py" "$tmp/trace_proc.json"
+check "the trace JSON separates idle, busy, low, stuck, stopped and reused states" python3 "$tmp/check_trace_proc.py" "$tmp/trace_proc.json"
+
+fake_idle
+cat > "$tmp/check_trace_sample0.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw, proc = sys.argv[1:4]
+env = dict(os.environ, LSW_PREFIX=prefix, LSW_PROC_ROOT=proc)
+d = json.loads(subprocess.check_output([lsw, "trace", "--json", "--sample", "0"], env=env, text=True))
+assert d["sample_ms"] == 0, d["sample_ms"]
+procs = {p["pid"]: p for p in d["processes"]}
+assert procs[4103]["state"] == "D", procs[4103]
+for p in d["processes"]:
+    assert p["sampled"] is False, p
+    assert p["cpu_percent"] == 0, p
+    assert p["busy"] is False and p["stuck"] is False, p
+    assert p["warning"] == "", p
+    for t in p["threads"]:
+        assert t["cpu_percent"] == 0 and t["busy"] is False and t["stuck"] is False, t
+        assert t["warning"] == "", t
+text = subprocess.check_output([lsw, "trace", "--sample", "0"], env=env, text=True)
+assert "warning:" not in text and "sample:" not in text, text
+PY
+check "sample 0 disables sampling and its warnings" python3 "$tmp/check_trace_sample0.py" "$pref" "$lsw" "$fake_proc"
 # ---- the devices of another machine ---------------------------------
 
 # vhci-hcd is not loaded and usbip is not run for real; a directory that looks

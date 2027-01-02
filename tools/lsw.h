@@ -66,5 +66,6 @@ char *lsw_session_dir(void);
 char *lsw_session_socket(const char *prefix);
 char *lsw_session_pidfile(const char *prefix);
 char *lsw_session_log(const char *prefix);
+int lsw_session_dir_fd(int create);
 
 #endif

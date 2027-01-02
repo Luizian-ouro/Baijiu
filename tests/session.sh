@@ -51,6 +51,13 @@ cat > "$LSW_ROOT/bin/wineserver" <<'EOF'
 echo "wineserver $*" >> "$LSW_TEST_LOG"
 exit 0
 EOF
+cat > "$LSW_ROOT/bin/wineboot" <<'EOF'
+#!/bin/sh
+echo "wineboot $*" >> "$LSW_TEST_LOG"
+sleep 0.6
+mkdir -p "$WINEPREFIX/drive_c"
+exit 0
+EOF
 cat > "$LSW_ROOT/bin/wine" <<'EOF'
 #!/bin/sh
 if [ -n "$LSW_SESSION_ADDED" ]; then echo "wine $* added" >> "$LSW_TEST_LOG"
@@ -60,16 +67,30 @@ case $1 in
 *services.exe)
 	echo "services-stdout"
 	echo "services-stderr" >&2
+	if [ -e "$WINEPREFIX/winedevice-child" ]; then
+		bash -c 'echo winedevice-stdout; echo winedevice-stderr >&2; exec -a "$1" sleep 1000' _ 'C:\windows\system32\winedevice.exe' &
+		child=$!
+		trap 'kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
+		while kill -0 "$child" 2>/dev/null; do sleep 0.1; done
+		exit 0
+	fi
 	exec sleep 1000 ;;
 cmd)
 	if [ "$3" = spam ]; then
-		head -c 400000 /dev/zero | tr '\0' x >&2
+		python3 - <<'PY' >&2
+import sys
+sys.stderr.write("early-marker\n")
+for i in range(6000):
+    sys.stderr.write("line %05d %s\n" % (i, "z" * 60))
+sys.stderr.write("RECENT-TAIL-LINE\n")
+PY
+		echo "spam done" >> "$LSW_TEST_LOG"
 	fi
 	;;
 esac
 exit 0
 EOF
-chmod 755 "$LSW_ROOT/bin/wineserver" "$LSW_ROOT/bin/wine"
+chmod 755 "$LSW_ROOT/bin/wineserver" "$LSW_ROOT/bin/wine" "$LSW_ROOT/bin/wineboot"
 
 wait_for_file() {	# file pattern
 	local i
@@ -83,6 +104,16 @@ wait_for_file() {	# file pattern
 
 wait_for_line() {	# pattern
 	wait_for_file "$LSW_TEST_LOG" "$1"
+}
+
+wait_for_count() {	# file pattern count
+	local i
+
+	for i in $(seq 200); do
+		[ "$(grep -c "$2" "$1" 2>/dev/null || true)" -ge "$3" ] && return 0
+		sleep 0.02
+	done
+	return 1
 }
 
 # ask the session something; prints the value of the reply
@@ -128,6 +159,7 @@ stop() {	# pid
 	return 1
 }
 
+touch "$LSW_PREFIX/winedevice-child"
 start 600
 check "the session starts" test -S "$sock"
 check "the pid file is there" test -s "$XDG_RUNTIME_DIR/lsw/prefix.pid"
@@ -145,6 +177,10 @@ check "the log begins with a timestamped session marker" \
 check "services.exe start is marked" wait_for_file "$logfile" "services.exe started (pid "
 check "services.exe stdout is captured" wait_for_file "$logfile" '^services-stdout$'
 check "services.exe stderr is captured" wait_for_file "$logfile" '^services-stderr$'
+check "a child of services inherits the log (stdout)" wait_for_file "$logfile" '^winedevice-stdout$'
+check "a child of services inherits the log (stderr)" wait_for_file "$logfile" '^winedevice-stderr$'
+check "that driver host is marked" sh -c 'grep -q "driver host started.*winedevice.exe" "$1"' sh "$logfile"
+rm -f "$LSW_PREFIX/winedevice-child"
 WINEPREFIX=$LSW_PREFIX bash -c 'exec -a "C:\\windows\\system32\\winedevice.exe" sleep 1000' &
 host_pid=$!
 pids+=("$host_pid")
@@ -314,14 +350,177 @@ check "the boot command runs" wait_for_line '^wine cmd /c echo booted$'
 stop "$pid"
 wait "$pid" 2>/dev/null
 
-# a driver host that writes without end is truncated, keeping the recent tail
+# a helper that writes a lot is truncated deterministically, keeping the
+# latest complete lines and a marker that counts the kept bytes
+rm -f "$LSW_PREFIX/winedevice-child"
 printf '[session]\nboot_command = spam\n' > "$LSW_PREFIX/lsw.conf"
 start 600
-check "large output keeps its recent tail" wait_for_file "$logfile" xxxxx
+check "the writer finished before truncation" wait_for_line '^spam done$'
 check "large host output is truncated" wait_for_file "$logfile" "log truncated"
+check "large output keeps its recent tail" wait_for_file "$logfile" '^RECENT-TAIL-LINE$'
 check "the log stays bounded" sh -c '[ "$(stat -c %s "$1")" -le 262144 ]' sh "$logfile"
+cat > "$tmp/check_truncation.py" <<'PY'
+import re, sys
+
+data = open(sys.argv[1], "rb").read()
+nl = data.index(b"\n") + 1
+marker = data[:nl].decode("utf-8")
+m = re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \[lsw-session\] "
+             r"log truncated, kept its last (\d+) bytes\n$", marker)
+assert m, marker
+n = int(m.group(1))
+assert 60000 < n <= 65536, n
+tail = data[nl:]
+assert len(tail) == n, (len(tail), n, marker)
+assert len(data) == nl + n, (len(data), nl, n)
+assert tail.endswith(b"RECENT-TAIL-LINE\n"), tail[-100:]
+assert b"early-marker" not in data
+lines = tail.decode("utf-8").splitlines(keepends=True)
+assert lines[-1] == "RECENT-TAIL-LINE\n"
+for line in lines[:-1]:
+    assert re.match(r"^line \d{5} z{60}\n$", line), line[:100]
+assert int(lines[0].split()[1]) > 0, lines[0]
+PY
+check "the truncated log keeps the latest complete tail with an exact marker" \
+	python3 "$tmp/check_truncation.py" "$logfile"
 stop "$pid"
 wait "$pid" 2>/dev/null
 rm -f "$LSW_PREFIX/lsw.conf"
+
+# unsafe runtime directories and logs are refused or replaced safely
+bad_run=$tmp/bad-run
+mkdir -p "$bad_run/lsw"
+chmod 777 "$bad_run/lsw"
+check "a runtime dir with unsafe mode is refused" \
+	sh -c 'timeout 5 env XDG_RUNTIME_DIR=$1 "$2" --prefix "$3" --foreground >/dev/null 2>&1; [ $? = 3 ]' \
+	sh "$bad_run" "$session" "$LSW_PREFIX"
+check "and no log is created there" test ! -e "$bad_run/lsw/prefix.log"
+bad_link=$tmp/bad-link-run
+mkdir -p "$bad_link" "$tmp/bad-target"
+ln -s "$tmp/bad-target" "$bad_link/lsw"
+check "a symlinked runtime dir is refused" \
+	sh -c 'timeout 5 env XDG_RUNTIME_DIR=$1 "$2" --prefix "$3" --foreground >/dev/null 2>&1; [ $? = 3 ]' \
+	sh "$bad_link" "$session" "$LSW_PREFIX"
+check "and nothing is made through it" test ! -e "$tmp/bad-target/prefix.log"
+
+rm -rf "$logfile.1" "$logfile"
+mkdir -p "$logfile.1"
+printf 'keep\n' > "$logfile.1/marker"
+printf 'DO NOT TOUCH\n' > "$tmp/victim"
+ln -s "$tmp/victim" "$logfile"
+check "blocked log rotation fails the session" \
+	sh -c 'timeout 5 "$1" --prefix "$2" --foreground >/dev/null 2>&1; [ $? = 3 ]' sh "$session" "$LSW_PREFIX"
+check "and the victim is untouched" test "$(cat "$tmp/victim")" = "DO NOT TOUCH"
+check "the blocked rotation is left in place" test -d "$logfile.1"
+check "and the symlink is left alone" test -L "$logfile"
+rm -rf "$logfile.1" "$logfile"
+
+printf 'VICTIM2\n' > "$tmp/victim2"
+ln -s "$tmp/victim2" "$logfile"
+start 600
+check "a symlinked log is replaced by a private regular file" \
+	sh -c '[ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %a "$1")" = 600 ]' sh "$logfile"
+check "and its target is untouched" test "$(cat "$tmp/victim2")" = "VICTIM2"
+check "the new log is real" wait_for_file "$logfile" "session start"
+stop "$pid"
+wait "$pid" 2>/dev/null
+
+rm -f "$logfile" "$logfile.1"
+mkfifo "$logfile"
+start 600
+check "a FIFO log is replaced by a private regular file" \
+	sh -c '[ -f "$1" ] && [ ! -p "$1" ] && [ "$(stat -c %a "$1")" = 600 ]' sh "$logfile"
+check "the session writes to it" wait_for_file "$logfile" "session start"
+stop "$pid"
+wait "$pid" 2>/dev/null
+
+# session proc scanning honors LSW_PROC_ROOT, matches the exact basename and
+# sanitizes newlines in the argv it writes to the log
+scan_proc=$tmp/scan-proc
+mkdir -p "$scan_proc/5001" "$scan_proc/5002"
+printf 'C:\\windows\\system32\\winedevice.exe\0bad\nline\0' > "$scan_proc/5001/cmdline"
+printf 'WINEPREFIX=%s\0' "$LSW_PREFIX" > "$scan_proc/5001/environ"
+printf 'C:\\windows\\system32\\notwinedevice.exe\0' > "$scan_proc/5002/cmdline"
+printf 'WINEPREFIX=%s\0' "$LSW_PREFIX" > "$scan_proc/5002/environ"
+LSW_PROC_ROOT=$scan_proc "$session" --prefix "$LSW_PREFIX" --foreground --idle-timeout 600 \
+	</dev/null >/dev/null 2>"$tmp/scan.err" &
+pid=$!
+pids+=("$pid")
+for i in $(seq 100); do
+	[ -S "$sock" ] && break
+	kill -0 "$pid" 2>/dev/null || break
+	sleep 0.05
+done
+check "a session with LSW_PROC_ROOT starts" test -S "$sock"
+check "a fake driver host is marked" wait_for_file "$logfile" "driver host started (pid 5001"
+check "its argv newline is sanitized in the log" \
+	sh -c 'grep -qF "driver host started (pid 5001): C:\\windows\\system32\\winedevice.exe bad?line" "$1" && ! grep -qx "line" "$1"' sh "$logfile"
+sleep 0.7
+check "a notwinedevice.exe suffix is not a driver host" \
+	sh -c '! grep -q "driver host started (pid 5002" "$1"' sh "$logfile"
+stop "$pid"
+wait "$pid" 2>/dev/null
+
+# two simultaneous starts: one wins the lock and the log, the other leaves 2
+race_pref=$tmp/raceprefix
+mkdir -p "$race_pref"
+race_log=$XDG_RUNTIME_DIR/lsw/raceprefix.log
+"$session" --prefix "$race_pref" --foreground --idle-timeout 600 >/dev/null 2>"$tmp/race1.err" &
+rp1=$!
+"$session" --prefix "$race_pref" --foreground --idle-timeout 600 >/dev/null 2>"$tmp/race2.err" &
+rp2=$!
+pids+=("$rp1" "$rp2")
+loser=0
+winner=0
+for i in $(seq 100); do
+	if ! kill -0 "$rp1" 2>/dev/null; then
+		wait "$rp1"; loser=$?
+		winner=$rp2
+		break
+	fi
+	if ! kill -0 "$rp2" 2>/dev/null; then
+		wait "$rp2"; loser=$?
+		winner=$rp1
+		break
+	fi
+	sleep 0.02
+done
+check "one concurrent start loses with status 2" test "$loser" = 2
+for i in $(seq 100); do
+	[ -S "$XDG_RUNTIME_DIR/lsw/raceprefix.sock" ] && break
+	sleep 0.05
+done
+check "the other session reaches its socket" test -S "$XDG_RUNTIME_DIR/lsw/raceprefix.sock"
+check "the loser did not open or rotate the log" test ! -e "$race_log.1"
+check "the winning session wrote one log header" \
+	sh -c '[ "$(grep -c "session start" "$1")" = 1 ]' sh "$race_log"
+kill "$winner" 2>/dev/null
+for i in $(seq 100); do
+	kill -0 "$winner" 2>/dev/null || break
+	sleep 0.05
+done
+wait "$winner" 2>/dev/null
+check "the winning session stops" test "$(kill -0 "$winner" 2>/dev/null; echo $?)" = 1
+
+# services.exe is restarted three times, with markers, and then left stopped
+start 600
+check "services start is marked once" wait_for_count "$logfile" "services.exe started (pid " 1
+for n in 1 2 3; do
+	spid=$(sed -n 's/.*services.exe started (pid \([0-9][0-9]*\)).*/\1/p' "$logfile" | tail -n 1)
+	kill "$spid"
+	check "services restart $n is marked" wait_for_file "$logfile" \
+		"services.exe stopped, starting it again in 1000 ms (restart $n)"
+	check "services starts again after $n" wait_for_count "$logfile" \
+		"services.exe started (pid " "$((n + 1))"
+done
+spid=$(sed -n 's/.*services.exe started (pid \([0-9][0-9]*\)).*/\1/p' "$logfile" | tail -n 1)
+kill "$spid"
+check "services stops being restarted after 3" wait_for_file "$logfile" \
+	"services.exe has stopped 3 times, not starting it again"
+sleep 1.2
+check "and is not started a fifth time" \
+	sh -c '[ "$(grep -c "services.exe started (pid " "$1")" = 4 ]' sh "$logfile"
+stop "$pid"
+wait "$pid" 2>/dev/null
 
 exit $status
