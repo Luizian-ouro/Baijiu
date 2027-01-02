@@ -136,12 +136,14 @@ of each tarball — and a `SHA256SUMS` over them.  The noble `.deb` files carry
 `.noble` before their extension in the release (`baijiu_<version>_amd64.noble.deb`
 and `baijiu-dkms_<version>_amd64.noble.deb`), because bookworm and noble build
 packages of the same name and version; the `.noble.buildinfo` and `.noble.changes`
-metadata are rewritten to name the `.noble` files, with the same digests and sizes.
-`v0.1.0` was the first release, `v0.1.1` the second, and `v0.1.3` is the
-current one; `v0.1.2` and earlier carried only the bookworm `.deb` pair, while
-releases from `v0.1.3` carry both Debian pairs.  `v0.1.3` also adds `bju usb
-export` and `unexport`, and smoke-tests `bju update` with the previous tree
-kept on failure.
+metadata are rewritten to name the `.noble` files: the `.deb` entries keep their
+digests and sizes, while the `.changes` entry for the rewritten `.noble.buildinfo`
+gets its new digests and size.  `v0.1.0` was the first release, `v0.1.1` the
+second, and `v0.1.3` is the current one; `v0.1.2` and earlier carried only the
+bookworm `.deb` pair, while releases from `v0.1.3` carry both Debian pairs.  That
+metadata rewrite is in the release workflow from the next release after
+`v0.1.3`; `v0.1.3` predates it.  `v0.1.3` also adds `bju usb export` and
+`unexport`, and smoke-tests `bju update` with the previous tree kept on failure.
 [docs/PACKAGING.md](docs/PACKAGING.md) describes the portable bundle and the
 Debian packages, what each installs and cannot do, and
 [packaging/arch/README.md](packaging/arch/README.md) the Arch package.  The
@@ -696,7 +698,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
 | `tests/install.sh` | two versions, `current`, `bju update --check`, broken-copy rollback, fake source-build smoke and rollback, uninstall (in the emulator) |
-| `tests/packaging/debian.sh` | the Debian packaging files and the version in them, `debian/control`, `rules` and the maintainer scripts, the packaging workflow's bookworm and noble arms, and the release workflow's calls, assets, guard list and noble metadata rewrite |
+| `tests/packaging/debian.sh` | the Debian packaging files and the version in them, `debian/control`, `rules` and the maintainer scripts, the packaging workflow's bookworm and noble arms, and the release workflow's calls, assets, guard list, noble metadata rewrite and old-filename guard |
 | `tests/packaging/arch.sh` | `packaging/arch/baijiu-dkms.install`, with a stub `dkms`, `modprobe` and a tree of kernels; the PKGBUILD itself is not run |
 
 Whole applications are not in this table: [docs/APPLICATIONS.md](docs/APPLICATIONS.md) has FFmpeg's

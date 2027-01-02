@@ -2330,9 +2330,25 @@ FAKE_LOAD=
 
 install_reset
 FAKE_LOAD=1
+install_run_status "a bookworm .deb named with --from on Debian 12 is installed as given" 0 \
+	"$inst/deb" --from "$inst/from/baijiu_0.1.0_amd64.deb"
+check "it prints no mismatch note for the bookworm .deb on Debian 12" said_not '^bju: note:'
+check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.deb$"
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
 install_run_status "a bookworm .deb named with --from on Debian 11 is installed as given" 0 \
 	"$inst/deb11" --from "$inst/from/baijiu_0.1.0_amd64.deb"
 check "it notes neither Debian 12 nor Ubuntu 24.04 is this machine" said 'note: Debian GNU/Linux 11 .* \(debian 11\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\); baijiu_0\.1\.0_amd64\.deb is installed because --from named it'
+check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.deb$"
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a bookworm .deb named with --from on an unknown apt distribution is installed as given" 0 \
+	"$inst/unknown" --from "$inst/from/baijiu_0.1.0_amd64.deb"
+check "it notes the machine is neither Debian 12 nor Ubuntu 24.04" said 'note: Mystery Linux 1 \(mystery 1\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\); baijiu_0\.1\.0_amd64\.deb is installed because --from named it'
 check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.deb$"
 FAKE_LOAD=
 

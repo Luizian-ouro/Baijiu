@@ -165,10 +165,13 @@ pairs.  It renames the noble files with `.noble` before their extension
 and likewise `.noble.buildinfo` and `.noble.changes`) because bookworm and
 noble produce packages with the same name and version; when it renames them it
 also rewrites the filenames inside the noble `.buildinfo` and `.changes`
-(`Checksums-*` and `Files`), leaving every digest and size unchanged, so the
-metadata names the published files.  The renamed `.deb` files remain ordinary
-Debian archives, and `apt-get install` reads a local `.deb`'s control data
-rather than its file name.  It is not an Ubuntu archive
+(`Checksums-*` and `Files`), so the metadata names the published files.  The
+`.deb` entries keep their digests and sizes; the rewritten `.noble.buildinfo`
+comes first, then the entries for it in `.noble.changes` get the new file's
+digests and size.  This rewrite is in the workflow from the release after
+`v0.1.3`, which predates it.  The renamed `.deb` files remain ordinary Debian
+archives, and `apt-get install` reads a local `.deb`'s control data rather than
+its file name.  It is not an Ubuntu archive
 upload: it is this native package built in an `ubuntu:noble` container, with no
 Debian revision and no upstream tarball.
 
