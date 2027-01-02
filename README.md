@@ -39,9 +39,11 @@ that stays up and is looked after, a command line for it, the two directions of 
 install, update and roll it back.
 
 Its own additions to the Wine series are the patches from `1153` on, beginning with `1153` for
-`net.allow_l2` and `1154` for a build that clang accepts. Everything under `docs/` still says LSW
-where it describes the engine, which is the point: it is the same engine, and LSW's licence and
-copyright notices stay as they are.
+`net.allow_l2` and `1154`, which spells out the names of four privileges that `icacls` looks up
+instead of the narrow-string macros it used, because the PE build does not define `UNICODE` and
+clang refuses what gcc would only warn about. Everything under `docs/` still says LSW where it
+describes the engine, which is the point: it is the same engine, and LSW's licence and copyright
+notices stay as they are.
 
 The engine, LSW, is WSL turned around. A kernel module, `lsw.ko`, gives Windows code
 the kernel services it expects, underneath the Windows user space that Valve's Proton
@@ -97,9 +99,9 @@ commands that ran them.
 ## Requirements
 
 * x86-64, Linux 6.8 or later with `CONFIG_FTRACE` and kernel headers. With Secure
-  Boot on, the module has to be signed and its key enrolled; the packages sign
-  it, and "Secure Boot" below is the step that enrols the key. Programs run
-  without the module meanwhile.
+  Boot on, the module has to be signed and its key enrolled; DKMS signs it with a
+  key it makes on the machine, and "Secure Boot" below is the step that enrols
+  the key through `mokutil`/MokManager. Programs run without the module meanwhile.
   The module also builds on 6.1 and later, Debian 12's kernel among them, but
   below 6.8 our verification is the build only: the packaging workflow compiles
   the module and checks that DKMS installed it, and does not load it or run a
@@ -148,7 +150,11 @@ cd baijiu-<version> && ./install.sh
 ```
 
 The Debian packages are built for Debian 12 and the Arch ones for Arch; the
-bundle is built on Ubuntu 24.04 and carries that distribution's libraries.
+bundle is built on Ubuntu 24.04 and carries that distribution's libraries. The
+packaging workflow can also be dispatched with `flavour=noble` to build and
+install-test the same two Debian packages on Ubuntu 24.04 as the
+`baijiu-deb-noble` artifact; it is not part of a release (see
+[docs/PACKAGING.md](docs/PACKAGING.md)).
 
 To build from a source tree:
 
@@ -325,6 +331,7 @@ bju trace                               the processes, driver hosts and kernel m
 bju trace --channels +relay -- app.exe  run a program with those WINEDEBUG channels
 bju usb list [HOST]                     devices attached here, or those that HOST exports
 bju usb attach HOST BUSID               bring in a device that usbipd exports there
+bju usb detach PORT                     detach an attached device
 ```
 
 `LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
