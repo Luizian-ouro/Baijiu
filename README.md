@@ -79,7 +79,7 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
   adapters, and `bju net status` says what is there
 * **a lifecycle**: `/opt/lsw/<version>` with `current` as a link, `bju update [--check|--version]`,
   tarballs whose SHA-256 is checked before they are unpacked, and `uninstall.sh --force`
-* **diagnosis**: `bju doctor`, thirteen checks with `--json`, `bju version` with the pins, `bju trace` for the prefix's processes, driver hosts, sampled CPU/thread state, bounded session-log tail and kernel messages, and a per-prefix session log of what `services.exe`/`winedevice.exe` wrote
+* **diagnosis**: `bju doctor`, fourteen checks with `--json` (including a sampled watchdog of the prefix's driver hosts), `bju version` with the pins, `bju trace` for the prefix's processes, driver hosts, sampled CPU/thread state, bounded session-log tail and kernel messages, and a per-prefix session log of what `services.exe`/`winedevice.exe` wrote
 * **two things the engine had only on paper**: `max_user_mb` covers reply buffers now and is exact,
   and `bju-net` refuses to put a packet on an interface that LSW did not make
 * **CI**, and [docs/PARITY.md](docs/PARITY.md): every capability of WSL next to what this fork does,
@@ -391,17 +391,21 @@ file name the daemon; a foreground session names itself. A new session moves the
 is removed instead of followed, and an error rotating `.log.1` (for example a non-empty directory
 there) fails the session before anything is opened. A per-prefix lock held from before rotation
 until exit means a concurrent second start exits with status 2 without touching the log. During a
-session, once a log passes 256 KiB (checked in the event loop and while waiting for helpers) it is
-rewritten to a marker plus the latest complete lines that fit in the last 64 KiB; a partial first
-line is dropped and a partial last line is kept. If the last 64 KiB has no complete line to start
-with (no newline, or its first newline is the window's last byte), the window is kept as a
-fragment rather than leaving only the marker. The tail is read before the old file is modified
-and only if its size is unchanged across the read; the marker states how many bytes were kept.
-The new text is written over the start of the file and the file is truncated only after that
-write succeeds, so a failed write leaves the old tail in place; a writer that appends between the
-size check and the truncation can lose those bytes. The log can grow past 256 KiB again between
-checks (it is a soft cap). The current log and its previous rotation stay in the runtime directory
-for inspection after the session ends.
+session, once a log passes 256 KiB (checked in the event loop, while waiting for helpers and
+while waiting for a synchronous `EXEC` program) it is rewritten to a marker plus the latest
+complete lines that fit in the last 64 KiB; a partial first line is dropped and a partial last
+line is kept. If the last 64 KiB has no complete line to start with (no newline, or its first
+newline is the window's last byte), the window is kept as a fragment rather than leaving only the
+marker. The tail is read before the old file is modified and only if its size is unchanged across
+the read; the marker states how many bytes were kept. The rewrite stays on the same inode, so
+open descriptors that children inherited keep writing to the same log. The bytes that will be
+overwritten are saved first; the new text is written over the start of the file and the file is
+truncated only after that write succeeds. If the write or the truncation fails, the saved old
+prefix is written back so the log keeps its earlier contents, and a failed rollback is reported.
+The rewrite is not atomic to concurrent readers, and a writer that appends between the size check
+and the truncation can lose those bytes; the log can grow past 256 KiB again between checks (it
+is a soft cap). The current log and its previous rotation stay in the runtime directory for
+inspection after the session ends.
 
 `bju trace` prints the path and the last at most 20 lines (from the last 8 KiB, each line capped at
 512 bytes) as text or in its `log` JSON object (`path`, `present`, `truncated`, `tail`); a missing
@@ -419,9 +423,15 @@ threads, so it can exceed 100% on several cores; thread percentages are per thre
 threads per process are listed. Processes and threads are identified by pid/tid and start time:
 a process that exits or is reused during the window is reported with state `?`, `sampled:false`,
 zero CPU time and no warning; a thread that exits or is reused is reported with state `?`, zero
-CPU time and no warning (threads have no `sampled` field). `LSW_PROC_ROOT` points both the
-trace's and the session's `/proc` lookups at another tree, which the tests use with fake driver
+CPU time and no warning (threads have no `sampled` field). `LSW_PROC_ROOT` points the trace's,
+doctor's and session's `/proc` lookups at another tree, which the tests use with fake driver
 hosts.
+
+`bju doctor` has a `watchdog` check that uses the same sampling, 80% CPU threshold and `D`/`T`
+state meanings over the prefix's driver hosts. With no driver host it returns `ok` at once;
+otherwise it samples for 250 ms by default (`LSW_WATCHDOG_SAMPLE_MS` from 0 to 60000; `0` reports
+that sampling is disabled) and warns if a host or thread is burning CPU, stuck in `D` or stopped
+in `T`. This is a one-shot check, not a persistent watchdog.
 
 The two sides see each other's programs: a Windows command prompt has `unix`, which runs a Linux
 program and gives back its exit status (`unix -p` turns `Z:\path` into `/path`), and Windows
@@ -447,6 +457,8 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_NET_TOOL_TIMEOUT=SECONDS` | the overall deadline (default 30 s) for the resolver helpers (`resolvectl`, `resolvconf`) of one `bju-net dns` change; for tests |
 | `LSW_NET_SCAN_ROOT=DIR` | for tests: scan `/run/lsw`, `/run/user` and `/tmp` below `DIR` with the test user as their owner; ignored by a setcap `bju-net` |
 | `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`, the `bju update` smoke test); their output is capped at 4 MiB and a helper that runs too long or prints too much is killed; `net status`, the `doctor` checks whose answer depends on a tool and `bju update` report a timeout in their output; for tests |
+| `LSW_WATCHDOG_SAMPLE_MS=MS` | the sampling window (default 250 ms, 0 to 60000) for `bju doctor`'s `watchdog` check; `0` reports that sampling is disabled; for tests |
+| `LSW_PROC_ROOT=DIR` | where `bju trace`, `bju doctor`'s `watchdog` check and `lsw-session` read `/proc`; for tests with fake driver hosts |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 | `LSW_OS_RELEASE=/path/to/os-release` | `bju install` reads this file instead of `/etc/os-release`; for tests that fake a distribution |
 
@@ -687,8 +699,8 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers), `update --version` smoke and rollback (fake Wine: success, failure, timeout, bad output, missing `bin/wine`) |
-| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, daemon pid in the start marker, rotation, truncation edge cases, unsafe paths including the /tmp fallback, concurrent starts and service restarts) |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own; the 14-check list; the `watchdog` check with a fake `/proc` for idle, spinning, stuck, stopped, low-CPU, reused and malformed processes and for bad `LSW_WATCHDOG_SAMPLE_MS` values), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers), `update --version` smoke and rollback (fake Wine: success, failure, timeout, bad output, missing `bin/wine`) |
+| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, daemon pid in the start marker, rotation, truncation edge cases, bounding during a synchronous `EXEC` wait, failed rewrite/failed truncation rollback with an `LD_PRELOAD` shim when a C compiler is available, unsafe paths including the /tmp fallback, concurrent starts and service restarts) |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |

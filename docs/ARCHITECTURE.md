@@ -729,14 +729,18 @@ acquired before rotation makes a second start exit with status 2 before it can t
 lock is taken before the slow `wineboot`, and the socket is opened after it. A background session
 forks before writing the session start marker, so that marker and the pid file name the daemon.
 A new session moves the old log to `.log.1` and replaces any older `.log.1`. While it runs, the
-event loop and blocking helper waits bound a log that passed 256 KiB: the latest complete lines
-within the last 64 KiB are read first (keeping a partial last line), checked for a stable size,
-then written over the start of the file through a non-append descriptor and truncated behind a
-marker that records the retained byte count; if the window has no complete line to start with,
-the 64 KiB window is kept as a fragment. Truncation happens only after the write succeeds, so a
-failed write leaves the old tail in place; a writer appending between the size check and the
-truncation can lose those bytes, and the cap is soft because writers can append again before the
-next check. The log stays in the runtime directory for inspection after the session ends.
+event loop, blocking helper waits and the wait for a synchronous `EXEC` program bound a log that
+passed 256 KiB: the latest complete lines within the last 64 KiB are read first (keeping a
+partial last line), checked for a stable size, then written over the start of the file through a
+non-append descriptor and truncated behind a marker that records the retained byte count; if the
+window has no complete line to start with, the 64 KiB window is kept as a fragment. The rewrite
+stays on the same inode, so descriptors inherited by children keep writing to the log at the
+path, and it first reads the bytes it will overwrite: if the write or the truncation fails, it
+writes the saved old prefix back, so a failed attempt leaves the previous log contents in place
+(unless that rollback fails too, which is reported). It is not atomic against concurrent readers,
+a writer appending between the size check and the truncation can lose those bytes, and the cap
+is soft because writers can append again before the next check. The log stays in the runtime
+directory for inspection after the session ends.
 
 `bju trace` reads the same path safely (`openat` from the validated runtime directory, `O_NOFOLLOW`
 and `O_NONBLOCK`, then regular-file and owner checks). It shows the path and the last at most 20
@@ -758,8 +762,14 @@ nested `threads`, and `sampled` tells whether the window ran for the process. Pr
 threads are identified by pid/tid plus their `starttime`: a process that exits or whose id is
 reused during the window is shown with state `?`, `sampled:false`, zero CPU and no stale warning;
 a thread that exits or is reused is shown with state `?`, zero CPU and no stale warning (threads
-have no `sampled` field). `LSW_PROC_ROOT` replaces `/proc` for both the trace's and the session's
+have no `sampled` field). `LSW_PROC_ROOT` replaces `/proc` for the trace's, doctor's and session's
 lookups so the tests can use a fake tree.
+
+`bju doctor`'s `watchdog` check reuses that process scan and sampling over the prefix's driver
+hosts: with no driver host it is `ok` at once; otherwise it samples for 250 ms by default
+(`LSW_WATCHDOG_SAMPLE_MS`, 0 to 60000; `0` reports that sampling is disabled), marks a host or
+thread at least 80% CPU as burning, `D` as stuck and `T` as stopped, and returns `warn` with
+their warnings; it is a one-shot check, not a persistent session watchdog.
 
 ### Microsoft's driver framework (`kmdf/`)
 

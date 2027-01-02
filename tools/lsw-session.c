@@ -254,14 +254,20 @@ static void note(const char *fmt, ...)
  * (no newline, or the first newline is its last byte), keep the window as a
  * fragment instead of reducing the log to the marker alone.  The tail is read
  * before the old file is touched, and only if its size is stable across the
- * read.  It is written over the start through a non-append descriptor, and
- * the file is truncated only after that write succeeded, so a failed write
- * leaves the old tail in place.  A writer that appends between the final size
- * check and the truncation can lose those bytes: the cap is best-effort. */
+ * read.  The rewrite stays on the same inode, so the descriptors that children
+ * inherited keep writing to the log that the path names.  The bytes that will
+ * be overwritten are saved first; the new marker and tail are written over the
+ * start through a non-append descriptor, and the file is truncated only after
+ * that write succeeded.  If either the write or the truncation fails, the old
+ * prefix is written back, so a failed attempt leaves the previous log contents
+ * in place (unless that rollback fails too, which is reported).  A writer that
+ * appends between the final size check and the truncation can lose those
+ * bytes, and readers can see a mixed prefix while the rewrite runs: the cap is
+ * best-effort. */
 static void bound_log(void)
 {
 	struct stat st, again;
-	char *tail = NULL, *out = NULL;
+	char *tail = NULL, *out = NULL, *old_prefix = NULL;
 	size_t keep = 0, size, off, marker_len, raw_keep, drop = 0;
 	char ts[96];
 	int stable = 0;
@@ -337,26 +343,54 @@ static void bound_log(void)
 	free(tail);
 	{
 		const char *base = strrchr(log_path, '/');
+		size_t new_len = marker_len + keep;
 		int rw = openat(session_dir_fd, base ? base + 1 : log_path,
 				O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
 
 		if (rw < 0 || fstat(rw, &again) || again.st_dev != st.st_dev ||
-		    again.st_ino != st.st_ino || !S_ISREG(again.st_mode)) {
+		    again.st_ino != st.st_ino || !S_ISREG(again.st_mode) ||
+		    (uint64_t)size < new_len) {
 			if (rw >= 0)
 				close(rw);
 			free(out);
 			fputs("bju-session: cannot reopen the session log to truncate it\n", stderr);
 			return;
 		}
-		if (pwrite_all(rw, out, marker_len + keep, 0)) {
+		old_prefix = malloc(new_len);
+		if (!old_prefix || pread_all(log_fd, old_prefix, new_len, 0)) {
 			close(rw);
+			free(old_prefix);
 			free(out);
-			fputs("bju-session: cannot rewrite the truncated session log\n", stderr);
+			fputs("bju-session: cannot read the session log to save its old prefix\n",
+			      stderr);
 			return;
 		}
-		if (ftruncate(rw, (off_t)(marker_len + keep)))
-			fputs("bju-session: cannot truncate the session log\n", stderr);
+		if (pwrite_all(rw, out, new_len, 0)) {
+			int restored = pwrite_all(rw, old_prefix, new_len, 0);
+
+			close(rw);
+			free(old_prefix);
+			free(out);
+			fputs(restored ? "bju-session: cannot rewrite the truncated session log; "
+					 "restoring its old contents also failed\n"
+				       : "bju-session: cannot rewrite the truncated session log; "
+					 "restored its old contents\n", stderr);
+			return;
+		}
+		if (ftruncate(rw, (off_t)new_len)) {
+			int restored = pwrite_all(rw, old_prefix, new_len, 0);
+
+			close(rw);
+			free(old_prefix);
+			free(out);
+			fputs(restored ? "bju-session: cannot truncate the session log; "
+					 "restoring its old contents also failed\n"
+				       : "bju-session: cannot truncate the session log; "
+					 "restored its old contents\n", stderr);
+			return;
+		}
 		close(rw);
+		free(old_prefix);
 	}
 	free(out);
 }
@@ -1152,8 +1186,16 @@ static void exec_client(struct client *c, const struct lsw_session_msg *msg, cha
 		fds[i] = -1;
 	}
 	*nfds_out = 0;
-	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-		;
+	for (;;) {
+		pid_t ret = waitpid(pid, &status, WNOHANG);
+
+		if (ret == pid)
+			break;
+		if (ret < 0 && errno != EINTR)
+			break;
+		bound_log();
+		usleep(10 * 1000);
+	}
 	reply(c, msg, status);
 	free(argv);
 	return;

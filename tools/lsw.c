@@ -5869,6 +5869,8 @@ static int check_wineserver(char *detail, size_t size)
 	return CHECK_WARN;
 }
 
+static int check_watchdog(char *detail, size_t size);
+
 static int check_dmesg(char *detail, size_t size)
 {
 	char *text, *line, *save;
@@ -5936,6 +5938,7 @@ static int doctor_command(int json)
 		{ "prefix", check_prefix },
 		{ "session", check_session },
 		{ "wineserver", check_wineserver },
+		{ "watchdog", check_watchdog },
 		{ "dmesg", check_dmesg },
 	};
 	static const char *const levels[] = { "ok", "warn", "fail" };
@@ -6577,6 +6580,90 @@ static void trace_snapshot_eval(struct traced *procs, int count, int sampled,
 			}
 		}
 	}
+}
+
+/* How long the doctor's watchdog check samples driver hosts, from
+ * LSW_WATCHDOG_SAMPLE_MS (default 250 ms, 0 to 60000; 0 disables sampling).
+ * -1 when the value is not a millisecond count. */
+static int watchdog_sample_ms(void)
+{
+	const char *value = getenv("LSW_WATCHDOG_SAMPLE_MS");
+	char *end;
+	long parsed;
+
+	if (!value || !*value)
+		return TRACE_DEFAULT_SAMPLE_MS;
+	errno = 0;
+	parsed = strtol(value, &end, 10);
+	if (errno || end == value || *end || parsed < 0 || parsed > TRACE_MAX_SAMPLE_MS)
+		return -1;
+	return (int)parsed;
+}
+
+/* The doctor check for driver hosts that spin or are stuck: the same sampling
+ * and thresholds as bju trace, over a bounded window (250 ms by default). */
+static int check_watchdog(char *detail, size_t size)
+{
+	struct traced *procs;
+	struct timespec start, end, left;
+	char found[512] = "";
+	double elapsed_ms;
+	int count, i, drivers = 0, sample_ms;
+
+	procs = calloc(TRACE_MAX_PROCS, sizeof(*procs));
+	if (!procs) {
+		snprintf(detail, size, "out of memory");
+		return CHECK_WARN;
+	}
+	count = trace_processes(prefix_path(), procs, TRACE_MAX_PROCS);
+	for (i = 0; i < count; i++)
+		if (!strcmp(procs[i].kind, "driver"))
+			drivers++;
+	if (!drivers) {
+		snprintf(detail, size, "no driver host is running");
+		free(procs);
+		return CHECK_OK;
+	}
+	sample_ms = watchdog_sample_ms();
+	if (sample_ms < 0) {
+		snprintf(detail, size, "LSW_WATCHDOG_SAMPLE_MS is not a millisecond count from 0 to %d",
+			 TRACE_MAX_SAMPLE_MS);
+		free(procs);
+		return CHECK_WARN;
+	}
+	if (!sample_ms) {
+		snprintf(detail, size, "%d driver host%s, sampling is disabled (LSW_WATCHDOG_SAMPLE_MS=0)",
+			 drivers, drivers == 1 ? "" : "s");
+		free(procs);
+		return CHECK_WARN;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	trace_snapshot_begin(procs, count);
+	left.tv_sec = sample_ms / 1000;
+	left.tv_nsec = (long)(sample_ms % 1000) * 1000000;
+	while (nanosleep(&left, &left) < 0 && errno == EINTR)
+		;
+	trace_snapshot_read_end(procs, count, 1);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	elapsed_ms = (end.tv_sec - start.tv_sec) * 1000.0 +
+		     (end.tv_nsec - start.tv_nsec) / 1000000.0;
+	trace_snapshot_eval(procs, count, 1, elapsed_ms);
+	for (i = 0; i < count; i++) {
+		struct traced *p = &procs[i];
+
+		if (strcmp(p->kind, "driver") || !p->warning[0])
+			continue;
+		warn_append(found, sizeof(found), "driver host %d: %s", p->pid, p->warning);
+	}
+	if (found[0]) {
+		snprintf(detail, size, "%s", found);
+		free(procs);
+		return CHECK_WARN;
+	}
+	snprintf(detail, size, "%d driver host%s, none spinning or stuck (%d ms sample)",
+		 drivers, drivers == 1 ? "" : "s", sample_ms);
+	free(procs);
+	return CHECK_OK;
 }
 
 static void trace_log_read(const char *prefix, struct trace_log *log)
